@@ -8,8 +8,9 @@
  *     topologies remain less exercised than the QEMU USB2 gate).
  *   - USB boot keyboard + mouse -> /run/lexinput.sock, or keyboard -> TTY in console mode
  *     using the interrupt-IN endpoint when available (GET_REPORT fallback).
- *   - USB BOT mass storage -> kernel /dev/sda block device via shared memory
- *     (SYS_LEXELL_BLK3_ATTACH / SYS_LEXELL_BLK3_KICK) generic Ring-3 block ABI, with READ/WRITE(16),
+ *   - USB BOT mass storage -> /dev/sda block device via the generic 32-slot
+ *     pipelined Ring-3 Resource Manager (SYS_LEXELL_FS_MOUNT with
+ *     LEXFS_MOUNT_F_V4 | LEXFS_MOUNT_F_RESMGR), with READ/WRITE(16),
  *     short-transfer/residue validation, reset recovery, and SYNCHRONIZE CACHE.
  *   - Multi-controller discovery with per-controller candidates; a boot-root
  *     identity in /etc/usb_root_id (GPT partition unique GUID) selects the disk
@@ -19,6 +20,7 @@
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -56,8 +58,8 @@ static void write_boot_diag_status(void) {
 #define SYS_LEXELL_VFIO_BIND_IRQ    461L
 #define SYS_LEXELL_VFIO_RELEASE     462L
 #define SYS_LEXELL_VFIO_POLL_FAULTS 463L
-#define SYS_LEXELL_BLK3_ATTACH      476L
-#define SYS_LEXELL_BLK3_KICK        477L
+#define SYS_LEXELL_FS_MOUNT         465L
+#define SYS_LEXELL_FS_POLL          466L
 #define SYS_LEXELL_TTY_INJECT       478L
 #define LEXINPUT_SOCKET_PATH        "/run/lexinput.sock"
 
@@ -150,35 +152,96 @@ static void write_boot_diag_status(void) {
 #define MAX_HUBS                    8
 #define MAX_HUB_PORTS               15
 #define MAX_OWNED_DEVS              8
-#define BLK3_MAX_REQUEST            65536U
 
-#define BLK3_SHM_MAGIC              0x4C584242U
-#define BLK3_SHM_VERSION            2U
-#define BLK3_SHM_PAGES              17
-#define BLK3_DATA_MAX               (16U * 4096U)
-#define BLK3_OP_NONE                0U
-#define BLK3_OP_READ                1U
-#define BLK3_OP_WRITE               2U
-#define BLK3_OP_FLUSH               3U
+#define MSC_OP_READ                 1U
+#define MSC_OP_WRITE                2U
+
+#define LEXFS_SHM_V4_PAGES          7U
+#define LEXFS_SHM_V4_SIZE           (LEXFS_SHM_V4_PAGES * 4096U)
+#define LEXFS_CHAN_SLOTS            32U
+#define LEXFS_PATH_SLOT_SPAN        8192U
+#define LEXFS_DATA_SLOT_SPAN        65536U
+#define LEXFS_DATA_MAX              65536U
+
+#define LEXFS_MOUNT_F_RESMGR        1UL
+#define LEXFS_MOUNT_F_V4            4UL
+#define LEXFS_POLL_CURSOR_VALID     0x10000ULL
+
+#ifndef BLKGETSIZE64
+#define BLKGETSIZE64                0x80081272U
+#endif
+#ifndef BLKSSZGET
+#define BLKSSZGET                   0x1268U
+#endif
+
+#define DEV_SDA_INO                 1U
+#define DEV_SDA_MODE                (S_IFBLK | 0660U)
+
+enum {
+    LEXFS_OP_LOOKUP      = 1,
+    LEXFS_OP_STAT        = 2,
+    LEXFS_OP_OPEN_CREATE = 3,
+    LEXFS_OP_READ        = 4,
+    LEXFS_OP_WRITE       = 5,
+    LEXFS_OP_SYNC        = 16,
+    LEXFS_OP_SHUTDOWN    = 17,
+    LEXFS_OP_CLOSE_INODE = 22,
+    LEXFS_OP_PROC_EXIT   = 23,
+    LEXFS_OP_IOCTL       = 29,
+    LEXFS_OP_POLL        = 30,
+};
 
 #define XFER_TIMEOUT_MS             5000L
 #define CTRL_TIMEOUT_MS             2000L
 #define HUB_TIMEOUT_MS              1000L
 
-struct Blk3ShmHdr {
+struct lexfs_chan_ctrl {
+    uint32_t req_head;
+    uint32_t req_tail;
+    uint32_t resp_head;
+    uint32_t resp_tail;
+    uint32_t wake_head;
+    uint32_t wake_tail;
+    uint64_t path_arena_va;
+    uint64_t data_arena_va;
+    uint64_t bulk_wr_va;
+    uint64_t bulk_rd_va;
+    uint32_t shutdown_flag;
+    uint32_t pad;
+    uint32_t req_ring[32];
+    uint32_t resp_ring[32];
+    uint64_t wake_tokens[64];
+};
+_Static_assert(sizeof(struct lexfs_chan_ctrl) == 832, "LexFsChanCtrl size mismatch");
+
+struct lexfs_shm_hdr {
     uint32_t magic;
     uint32_t version;
-    volatile uint32_t reqSeq;
-    volatile uint32_t respSeq;
+    uint32_t req_seq;
     uint32_t op;
-    int32_t  status;
+    uint32_t flags;
+    uint32_t ino;
     uint64_t offset;
-    uint32_t length;
-    uint32_t sectorSize;
-    uint64_t capacityBytes;
+    uint64_t length;
+    uint32_t mode;
+    uint32_t path_len;
+    uint32_t path2_len;
     uint32_t pad0;
-    uint32_t pad1;
+    int64_t  resp_status;
+    uint32_t resp_ino;
+    uint32_t resp_mode;
+    uint64_t resp_size;
+    uint32_t resp_nlink;
+    uint32_t resp_data_len;
+    uint64_t resp_next_cursor;
+    uint8_t  path[256];
+    uint8_t  path2[256];
+    uint64_t cache_bytes;
+    uint64_t cache_hits;
+    uint64_t cache_misses;
+    uint64_t pinned_ro_pages;
 };
+_Static_assert(sizeof(struct lexfs_shm_hdr) == 640, "LexFsShmHdr size mismatch");
 
 struct RingCtrlPage {
     volatile uint32_t sqTail;
@@ -1642,10 +1705,10 @@ static int msc_do_blocks(struct xhci_ctrl *xc, struct usb_dev_info *dev, uint32_
     if (dev->sector_size == 0U || blocks == 0U) return -22;
     uint64_t bytes = (uint64_t)blocks * (uint64_t)dev->sector_size;
     if (bytes > DMA_BULK_MAX) return -22;
-    uint32_t data_in = (op == BLK3_OP_WRITE) ? 0U : 1U;
+    uint32_t data_in = (op == MSC_OP_WRITE) ? 0U : 1U;
     uint8_t csw = 0xffU;
     uint8_t cdb[16];
-    uint8_t cdb_len = scsi_build_rw_cdb((op != BLK3_OP_WRITE) ? 1U : 0U, lba64, blocks, dev->sector_size, cdb);
+    uint8_t cdb_len = scsi_build_rw_cdb((op != MSC_OP_WRITE) ? 1U : 0U, lba64, blocks, dev->sector_size, cdb);
     int rc = bot_scsi_cmd(xc, dev, g_scsi_tag++, cdb, cdb_len, (uint32_t)bytes, (int)data_in, buf, &csw);
     if (rc != 0 || csw != 0U) return -5;
     return 0;
@@ -1781,9 +1844,9 @@ static int msc_match_boot_identity(struct xhci_ctrl *xc, struct usb_dev_info *de
 static int msc_rw(struct xhci_ctrl *xc, struct usb_dev_info *dev, uint32_t op,
                   uint64_t offset, uint32_t len, uint8_t *shm_data) {
     uint32_t ss = dev->sector_size;
-    if (ss == 0U || len == 0U || len > BLK3_DATA_MAX) return -22;
+    if (ss == 0U || len == 0U || len > LEXFS_DATA_MAX) return -22;
     if (offset >= dev->capacity_bytes || (uint64_t)len > (dev->capacity_bytes - offset)) return -22;
-    if (op != BLK3_OP_READ && op != BLK3_OP_WRITE) return -22;
+    if (op != MSC_OP_READ && op != MSC_OP_WRITE) return -22;
     uint32_t max_blocks = DMA_BULK_MAX / ss;
     if (max_blocks == 0U) return -22;
     uint64_t reqStart = offset;
@@ -1802,8 +1865,8 @@ static int msc_rw(struct xhci_ctrl *xc, struct usb_dev_info *dev, uint32_t op,
         uint64_t chunkEnd = cur + blocks * (uint64_t)ss;
         uint64_t lba = cur / (uint64_t)ss;
         int full = (chunkStart >= reqStart && chunkEnd <= reqEnd);
-        if (op == BLK3_OP_READ) {
-            if (msc_do_blocks(xc, dev, BLK3_OP_READ, lba, (uint32_t)blocks, g_bounce) != 0) return -5;
+        if (op == MSC_OP_READ) {
+            if (msc_do_blocks(xc, dev, MSC_OP_READ, lba, (uint32_t)blocks, g_bounce) != 0) return -5;
             uint64_t cs = (reqStart > chunkStart) ? reqStart : chunkStart;
             uint64_t ce = (reqEnd < chunkEnd) ? reqEnd : chunkEnd;
             if (ce > cs) {
@@ -1811,15 +1874,15 @@ static int msc_rw(struct xhci_ctrl *xc, struct usb_dev_info *dev, uint32_t op,
             }
         } else if (full) {
             uint8_t *wptr = shm_data + (size_t)(chunkStart - reqStart);
-            if (msc_do_blocks(xc, dev, BLK3_OP_WRITE, lba, (uint32_t)blocks, wptr) != 0) return -5;
+            if (msc_do_blocks(xc, dev, MSC_OP_WRITE, lba, (uint32_t)blocks, wptr) != 0) return -5;
         } else {
-            if (msc_do_blocks(xc, dev, BLK3_OP_READ, lba, (uint32_t)blocks, g_bounce) != 0) return -5;
+            if (msc_do_blocks(xc, dev, MSC_OP_READ, lba, (uint32_t)blocks, g_bounce) != 0) return -5;
             uint64_t cs = (reqStart > chunkStart) ? reqStart : chunkStart;
             uint64_t ce = (reqEnd < chunkEnd) ? reqEnd : chunkEnd;
             if (ce > cs) {
                 memcpy(g_bounce + (size_t)(cs - chunkStart), shm_data + (size_t)(cs - reqStart), (size_t)(ce - cs));
             }
-            if (msc_do_blocks(xc, dev, BLK3_OP_WRITE, lba, (uint32_t)blocks, g_bounce) != 0) return -5;
+            if (msc_do_blocks(xc, dev, MSC_OP_WRITE, lba, (uint32_t)blocks, g_bounce) != 0) return -5;
         }
         cur = chunkEnd;
     }
@@ -2519,6 +2582,158 @@ static int read_boot_identity(const char *path) {
     return 1;
 }
 
+static struct lexfs_shm_hdr *resmgr_slot_hdr(uint8_t *shm, uint32_t cslot) {
+    uint32_t page_idx = 1U + (cslot / 6U);
+    uint32_t off = (cslot % 6U) * 640U;
+    return (struct lexfs_shm_hdr *)(shm + page_idx * 4096U + off);
+}
+
+static int resmgr_is_root_path(const struct lexfs_shm_hdr *hdr) {
+    if (hdr->path_len == 0U) return 1;
+    if (hdr->path_len == 1U && hdr->path[0] == (uint8_t)'/') return 1;
+    return 0;
+}
+
+static void handle_resmgr_req(uint8_t *res_shm, uint8_t *data_arena, uint32_t cslot, int *stop_now) {
+    struct lexfs_shm_hdr *hdr = resmgr_slot_hdr(res_shm, cslot);
+    uint8_t *dbuf = data_arena + (size_t)cslot * LEXFS_DATA_SLOT_SPAN;
+
+    hdr->resp_status = 0;
+    hdr->resp_ino = DEV_SDA_INO;
+    hdr->resp_mode = DEV_SDA_MODE;
+    hdr->resp_size = g_msc->capacity_bytes;
+    hdr->resp_nlink = 1U;
+    hdr->resp_data_len = 0U;
+    hdr->resp_next_cursor = 0ULL;
+
+    switch (hdr->op) {
+    case LEXFS_OP_LOOKUP:
+    case LEXFS_OP_STAT:
+        if (!resmgr_is_root_path(hdr) && hdr->ino == 0U) {
+            hdr->resp_status = -ENOENT;
+        } else {
+            hdr->resp_status = 0;
+            hdr->resp_ino = DEV_SDA_INO;
+            hdr->resp_mode = DEV_SDA_MODE;
+            hdr->resp_size = g_msc->capacity_bytes;
+            hdr->resp_nlink = 1U;
+        }
+        break;
+
+    case LEXFS_OP_OPEN_CREATE:
+        if (!resmgr_is_root_path(hdr)) {
+            hdr->resp_status = -ENOENT;
+        } else if ((hdr->flags & (uint32_t)O_DIRECTORY) != 0U) {
+            hdr->resp_status = -ENOTDIR;
+        } else {
+            hdr->resp_status = 0;
+            hdr->resp_ino = DEV_SDA_INO;
+            hdr->resp_mode = DEV_SDA_MODE;
+            hdr->resp_size = g_msc->capacity_bytes;
+            hdr->resp_nlink = 1U;
+            hdr->resp_next_cursor = LEXFS_POLL_CURSOR_VALID | (uint64_t)(POLLIN | POLLOUT);
+        }
+        break;
+
+    case LEXFS_OP_READ:
+        if (g_msc->io_failed) {
+            hdr->resp_status = -EIO;
+        } else if (hdr->length == 0ULL || hdr->offset >= g_msc->capacity_bytes) {
+            hdr->resp_status = 0;
+            hdr->resp_data_len = 0U;
+        } else {
+            uint64_t avail = g_msc->capacity_bytes - hdr->offset;
+            uint64_t take = hdr->length;
+            if (take > avail) take = avail;
+            if (take > (uint64_t)LEXFS_DATA_MAX) take = (uint64_t)LEXFS_DATA_MAX;
+            int rc = msc_rw(g_msc->ctrl, g_msc, MSC_OP_READ, hdr->offset, (uint32_t)take, dbuf);
+            if (rc < 0) {
+                hdr->resp_status = rc;
+                hdr->resp_data_len = 0U;
+            } else {
+                hdr->resp_status = (int64_t)take;
+                hdr->resp_data_len = (uint32_t)take;
+            }
+        }
+        break;
+
+    case LEXFS_OP_WRITE:
+        if (g_msc->io_failed) {
+            hdr->resp_status = -EIO;
+        } else if (hdr->length == 0ULL) {
+            hdr->resp_status = 0;
+            hdr->resp_next_cursor = hdr->offset;
+        } else if (hdr->offset >= g_msc->capacity_bytes) {
+            hdr->resp_status = -ENOSPC;
+        } else {
+            uint64_t avail = g_msc->capacity_bytes - hdr->offset;
+            uint64_t take = hdr->length;
+            if (take > avail) take = avail;
+            if (take > (uint64_t)LEXFS_DATA_MAX) take = (uint64_t)LEXFS_DATA_MAX;
+            int rc = msc_rw(g_msc->ctrl, g_msc, MSC_OP_WRITE, hdr->offset, (uint32_t)take, dbuf);
+            if (rc < 0) {
+                hdr->resp_status = rc;
+            } else {
+                hdr->resp_status = (int64_t)take;
+                hdr->resp_next_cursor = hdr->offset + take;
+            }
+        }
+        break;
+
+    case LEXFS_OP_SYNC:
+        if (g_msc->io_failed) {
+            hdr->resp_status = -EIO;
+        } else {
+            hdr->resp_status = msc_flush(g_msc->ctrl, g_msc);
+        }
+        break;
+
+    case LEXFS_OP_IOCTL: {
+        uint32_t cmd = (uint32_t)hdr->offset;
+        if (cmd == (uint32_t)BLKGETSIZE64) {
+            if (hdr->length < sizeof(uint64_t)) {
+                hdr->resp_status = -EINVAL;
+            } else {
+                uint64_t cap = g_msc->capacity_bytes;
+                memcpy(dbuf, &cap, sizeof(cap));
+                hdr->resp_data_len = (uint32_t)sizeof(cap);
+                hdr->resp_status = 0;
+            }
+        } else if (cmd == (uint32_t)BLKSSZGET) {
+            if (hdr->length < sizeof(uint32_t)) {
+                hdr->resp_status = -EINVAL;
+            } else {
+                uint32_t ss = g_msc->sector_size;
+                memcpy(dbuf, &ss, sizeof(ss));
+                hdr->resp_data_len = (uint32_t)sizeof(ss);
+                hdr->resp_status = 0;
+            }
+        } else {
+            hdr->resp_status = -ENOTTY;
+        }
+        break;
+    }
+
+    case LEXFS_OP_POLL:
+        hdr->resp_status = (int64_t)(POLLIN | POLLOUT);
+        break;
+
+    case LEXFS_OP_CLOSE_INODE:
+    case LEXFS_OP_PROC_EXIT:
+        hdr->resp_status = 0;
+        break;
+
+    case LEXFS_OP_SHUTDOWN:
+        hdr->resp_status = 0;
+        *stop_now = 1;
+        break;
+
+    default:
+        hdr->resp_status = -ENOSYS;
+        break;
+    }
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     int ready_wr_fd = -1, stop_rd_fd = -1, numArgs = 0;
@@ -2614,25 +2829,36 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    void *blk_shm = NULL;
-    struct Blk3ShmHdr *blk_hdr = NULL;
+    uint8_t *res_shm = NULL;
+    uint8_t *res_path_arena = NULL;
+    uint8_t *res_data_arena = NULL;
+    struct lexfs_chan_ctrl *res_ctrl = NULL;
+    long fs_handle = -1;
     if (g_has_msc) {
-        blk_shm = mmap(NULL, (size_t)BLK3_SHM_PAGES * 4096U, PROT_READ | PROT_WRITE,
-                       MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-        if (blk_shm == MAP_FAILED) {
-            DIAG_FAIL("[xhci_drv] FAIL: block shm mmap errno=%d\n", errno);
+        res_shm = (uint8_t *)mmap(NULL, LEXFS_SHM_V4_SIZE, PROT_READ | PROT_WRITE,
+                                  MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        if (res_shm == MAP_FAILED) {
+            DIAG_FAIL("[xhci_drv] FAIL: resmgr shm mmap errno=%d\n", errno);
             return 1;
         }
-        memset(blk_shm, 0, (size_t)BLK3_SHM_PAGES * 4096U);
-        blk_hdr = (struct Blk3ShmHdr *)blk_shm;
-        blk_hdr->magic = BLK3_SHM_MAGIC;
-        blk_hdr->version = BLK3_SHM_VERSION;
-        blk_hdr->op = BLK3_OP_NONE;
-        blk_hdr->sectorSize = g_msc->sector_size;
-        blk_hdr->capacityBytes = g_msc->capacity_bytes;
-        if (syscall(SYS_LEXELL_BLK3_ATTACH, (long)blk_shm, 0L) != 0) {
-            DIAG_FAIL("[xhci_drv] FAIL: BLK3_ATTACH errno=%d\n", errno);
-            blk_shm = NULL;
+        memset(res_shm, 0, LEXFS_SHM_V4_SIZE);
+        res_path_arena = (uint8_t *)mmap(NULL, (size_t)LEXFS_CHAN_SLOTS * LEXFS_PATH_SLOT_SPAN,
+                                         PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        res_data_arena = (uint8_t *)mmap(NULL, (size_t)LEXFS_CHAN_SLOTS * LEXFS_DATA_SLOT_SPAN,
+                                         PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (res_path_arena == MAP_FAILED || res_data_arena == MAP_FAILED) {
+            DIAG_FAIL("[xhci_drv] FAIL: resmgr arena mmap errno=%d\n", errno);
+            return 1;
+        }
+        res_ctrl = (struct lexfs_chan_ctrl *)(res_shm + 640);
+        res_ctrl->path_arena_va = (uint64_t)(uintptr_t)res_path_arena;
+        res_ctrl->data_arena_va = (uint64_t)(uintptr_t)res_data_arena;
+        res_ctrl->bulk_wr_va = 0ULL;
+        res_ctrl->bulk_rd_va = 0ULL;
+        fs_handle = syscall(SYS_LEXELL_FS_MOUNT, "/dev/sda", res_shm,
+                            (long)(LEXFS_MOUNT_F_V4 | LEXFS_MOUNT_F_RESMGR));
+        if (fs_handle <= 0) {
+            DIAG_FAIL("[xhci_drv] FAIL: FS_MOUNT(/dev/sda) rc=%ld errno=%d\n", fs_handle, errno);
             return 1;
         }
     }
@@ -2644,7 +2870,6 @@ int main(int argc, char **argv) {
         close(ready_wr_fd);
     }
 
-    uint32_t last_req = 0U;
     uint64_t next_kbd_ns = 0ULL;
     struct timespec now_ts;
     clock_gettime(CLOCK_MONOTONIC, &now_ts);
@@ -2658,33 +2883,31 @@ int main(int argc, char **argv) {
             if (g_ctrls[ci].ring_ctrl != NULL) drain_lexring_cqs(&g_ctrls[ci]);
         }
         poll_hid_events_other(NULL);
-        if (blk_hdr != NULL) {
-            uint32_t seq = __atomic_load_n(&blk_hdr->reqSeq, __ATOMIC_ACQUIRE);
-            if (seq != last_req) {
-                uint32_t op = blk_hdr->op;
-                uint64_t off = blk_hdr->offset;
-                uint32_t len = blk_hdr->length;
-                int32_t status = 0;
-                if (g_msc->io_failed) status = -5;
-                else if (op == BLK3_OP_READ || op == BLK3_OP_WRITE) {
-                    status = msc_rw(g_msc->ctrl, g_msc, op, off, len, (uint8_t *)blk_shm + 4096U);
-                } else if (op == BLK3_OP_FLUSH) {
-                    status = msc_flush(g_msc->ctrl, g_msc);
-                } else if (op != BLK3_OP_NONE) {
-                    status = -22;
+        if (res_ctrl != NULL && fs_handle > 0) {
+            uint32_t head = __atomic_load_n(&res_ctrl->req_head, __ATOMIC_ACQUIRE);
+            uint32_t tail = __atomic_load_n(&res_ctrl->req_tail, __ATOMIC_ACQUIRE);
+            int handled = 0;
+            while (head != tail) {
+                uint32_t cslot = res_ctrl->req_ring[head & 31U];
+                head++;
+                __atomic_store_n(&res_ctrl->req_head, head, __ATOMIC_RELEASE);
+                if (cslot < LEXFS_CHAN_SLOTS) {
+                    handle_resmgr_req(res_shm, res_data_arena, cslot, &stop_now);
+                    res_ctrl->resp_ring[res_ctrl->resp_tail & 31U] = cslot;
+                    __atomic_store_n(&res_ctrl->resp_tail, res_ctrl->resp_tail + 1U, __ATOMIC_RELEASE);
+                    handled = 1;
                 }
-                blk_hdr->status = status;
-                last_req = seq;
-                __atomic_store_n(&blk_hdr->respSeq, seq, __ATOMIC_RELEASE);
-                (void)syscall(SYS_LEXELL_BLK3_KICK);
-                did_work = 1;
                 if (g_msc->io_failed) {
                     DIAG_FAIL("[xhci_drv] FAIL: storage recovery failed; detaching block backend\n");
-                    (void)syscall(SYS_LEXELL_BLK3_ATTACH, (long)blk_shm, 1L);
-                    blk_hdr = NULL;
                     storage_failed = 1;
                     stop_now = 1;
+                    break;
                 }
+                tail = __atomic_load_n(&res_ctrl->req_tail, __ATOMIC_ACQUIRE);
+            }
+            if (handled) {
+                (void)syscall(SYS_LEXELL_FS_POLL, fs_handle, 2L);
+                did_work = 1;
             }
         }
         if (g_has_kbd && !g_kbd->hid_ep_configured) {
@@ -2701,10 +2924,6 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (blk_hdr != NULL) {
-        (void)syscall(SYS_LEXELL_BLK3_ATTACH, (long)blk_shm, 1L);
-        blk_hdr = NULL;
-    }
     if (stop_rd_fd >= 0) close(stop_rd_fd);
 
     int release_ok = 1;

@@ -93,11 +93,16 @@ def ppm_pixel(px: bytes, w: int, x: int, y: int) -> tuple[int, int, int]:
     return px[off], px[off + 1], px[off + 2]
 
 
-ACCENT_RGB = (128, 168, 233)
+# 5-slot LexBar (Milestone C) places the accent "LEX" menu button at x=6..42/45,
+# followed by 20px workspace pills with 2px gaps starting at x=46..49 (pillY=3..25).
+# Sampling the top background band (y=6) at x=57/79/101 hits pure pill fill for
+# cellW in 8..10 without colliding with the menu trigger or centered digit glyphs.
+PILL1_X, PILL2_X, PILL3_X, PILL_Y = 57, 79, 101, 6
 
 
 def is_accent_rgb(px: tuple[int, int, int]) -> bool:
-    return abs(px[0] - ACCENT_RGB[0]) <= 8 and abs(px[1] - ACCENT_RGB[1]) <= 8 and abs(px[2] - ACCENT_RGB[2]) <= 8
+    # Matches Tokyo Night (0x7aa2f7 -> ~116,154,234) and Catppuccin (0x89b4fa -> ~128,168,233) active pill accent.
+    return px[2] >= 200 and px[1] >= 140 and px[0] >= 100 and (px[2] - px[0]) >= 60
 
 
 def pixel_bgrx(raw: bytes, pitch: int, x: int, y: int) -> tuple[int, int, int]:
@@ -106,11 +111,9 @@ def pixel_bgrx(raw: bytes, pitch: int, x: int, y: int) -> tuple[int, int, int]:
     return raw[off], raw[off + 1], raw[off + 2]
 
 
-ACCENT = (233, 168, 128)  # 0x89b4fa@235 over bar bg, BGRX bytes
-
-
 def is_accent(px: tuple[int, int, int]) -> bool:
-    return abs(px[0] - ACCENT[0]) <= 8 and abs(px[1] - ACCENT[1]) <= 8 and abs(px[2] - ACCENT[2]) <= 8
+    # BGRX byte order: (B, G, R)
+    return px[0] >= 200 and px[1] >= 140 and px[2] >= 100 and (px[0] - px[2]) >= 60
 
 
 def shutdown_and_fsck(proc, mon, serial_path: Path, img: Path, tmpdir: Path) -> str:
@@ -133,6 +136,46 @@ def shutdown_and_fsck(proc, mon, serial_path: Path, img: Path, tmpdir: Path) -> 
     return log
 
 
+def bgrx_to_ppm(raw: bytes, w: int, h: int, pitch: int, path: Path) -> bytes:
+    rgb = bytearray(w * h * 3)
+    for y in range(h):
+        row = y * pitch
+        out = y * w * 3
+        for x in range(w):
+            off = row + x * 4
+            rgb[out + x * 3 + 0] = raw[off + 2]
+            rgb[out + x * 3 + 1] = raw[off + 1]
+            rgb[out + x * 3 + 2] = raw[off + 0]
+    rgb_bytes = bytes(rgb)
+    path.write_bytes(f"P6\n{w} {h}\n255\n".encode("ascii") + rgb_bytes)
+    return rgb_bytes
+
+
+def ocr_bgrx(mon: base.HmpMonitor, phys: int, w: int, h: int, pitch: int,
+             tmpdir: Path, tag: str) -> tuple[bytes, str]:
+    raw = pmemsave_raw(mon, phys, pitch * h, tmpdir / f"{tag}.raw")
+    ppm_path = tmpdir / f"{tag}.ppm"
+    bgrx_to_ppm(raw, w, h, pitch, ppm_path)
+    text = base.ocr_ppm(ppm_path, tmpdir, tag) if base.OCR_AVAILABLE else ""
+    return raw, text or ""
+
+
+def wait_bgrx_ocr(mon: base.HmpMonitor, phys: int, w: int, h: int, pitch: int,
+                  tmpdir: Path, tag: str, needle: str, timeout: float = 8.0) -> tuple[bytes, str]:
+    deadline = time.monotonic() + timeout
+    last_raw = b""
+    last_text = ""
+    n = 0
+    while True:
+        last_raw, last_text = ocr_bgrx(mon, phys, w, h, pitch, tmpdir, f"{tag}_{n}")
+        if (not base.OCR_AVAILABLE) or (needle in base.normalize_ocr(last_text)):
+            return last_raw, last_text
+        if time.monotonic() >= deadline:
+            return last_raw, last_text
+        n += 1
+        time.sleep(0.35)
+
+
 def wait_screen_has(mon, tmpdir, tag, needle, timeout=8.0):
     return base.wait_screen_ocr(
         mon, tmpdir, tag,
@@ -145,7 +188,7 @@ def phase_a_dual_gop(tmpdir: Path) -> None:
     work = tmpdir / "dual"
     work.mkdir(parents=True)
     print("[MultiHead A] Building 512 MiB image with simulated 2nd GOP head...")
-    img = base.build_image(work, fbsim=True)
+    img = base.build_image(work, fbsim=True, extra_args=["--autologin", "root"])
     print("[MultiHead A] Booting dual-head LexDesk...")
     proc, mon, serial_path, serial_f = start_qemu(img, work, "dual")
     try:
@@ -187,16 +230,27 @@ def phase_a_dual_gop(tmpdir: Path) -> None:
         shot0 = work / "fb0_screen.ppm"
         sw, sh, spx = base.capture_screen(mon, shot0)
         check((sw, sh) == (w0, h0), f"QEMU screen is {sw}x{sh}, expected fb0 {w0}x{h0}")
-        check(is_accent_rgb(ppm_pixel(spx, sw, 10, 12)),
-              f"fb0 active pill 1 not accent: {ppm_pixel(spx, sw, 10, 12)}")
-        check(not is_accent_rgb(ppm_pixel(spx, sw, 35, 12)),
+        check(is_accent_rgb(ppm_pixel(spx, sw, PILL1_X, PILL_Y)),
+              f"fb0 active pill 1 not accent: {ppm_pixel(spx, sw, PILL1_X, PILL_Y)}")
+        check(not is_accent_rgb(ppm_pixel(spx, sw, PILL2_X, PILL_Y)),
               "fb0 pill 2 unexpectedly active")
         raw1 = pmemsave_raw(mon, p1, pitch1 * h1, work / "fb1.raw")
-        check(not is_accent(pixel_bgrx(raw1, pitch1, 10, 12)),
+        check(not is_accent(pixel_bgrx(raw1, pitch1, PILL1_X, PILL_Y)),
               "fb1 pill 1 unexpectedly active")
-        check(is_accent(pixel_bgrx(raw1, pitch1, 35, 12)),
-              f"fb1 active pill 2 not accent: {pixel_bgrx(raw1, pitch1, 35, 12)}")
+        check(is_accent(pixel_bgrx(raw1, pitch1, PILL2_X, PILL_Y)),
+              f"fb1 active pill 2 not accent: {pixel_bgrx(raw1, pitch1, PILL2_X, PILL_Y)}")
         print("  fb0 renders Workspace 1 (pill 1 accent), fb1 renders Workspace 2 (pill 2 accent)")
+
+        # Independent per-monitor tile trees: type unique marker on fb0 (ws1).
+        base.type_text(mon, "echo ALPHAW1\n")
+        time.sleep(0.5)
+        shot_w1, _, _, _, ocr_w1 = wait_screen_has(mon, work, "ws1_alpha", "alpha", timeout=8.0)
+        if base.OCR_AVAILABLE:
+            check("alpha" in base.normalize_ocr(ocr_w1), f"fb0 ws1 missing ALPHAW1:\n{ocr_w1}")
+        raw1_empty, ocr1_empty = ocr_bgrx(mon, p1, w1, h1, pitch1, work, "fb1_empty")
+        if base.OCR_AVAILABLE:
+            check("alpha" not in base.normalize_ocr(ocr1_empty),
+                  f"fb1 mirrored fb0 ws1 text unexpectedly:\n{ocr1_empty}")
 
         # Mouse crosses from fb0 (global x=640) to fb1 (x>=1280).
         moved = False
@@ -209,6 +263,23 @@ def phase_a_dual_gop(tmpdir: Path) -> None:
         check(moved, "mouse cursor never crossed from fb0 to fb1")
         print("  mouse crossed fb0 -> fb1, focus/workspace switched to monitor 1 / workspace 2")
 
+        # Spawn an independent terminal on fb1 (Workspace 2) and type a distinct marker.
+        mon.cmd("sendkey meta_l-ret 60")
+        time.sleep(0.8)
+        base.type_text(mon, "echo BETAW2\n")
+        time.sleep(0.6)
+        raw1_ws2, ocr1_ws2 = wait_bgrx_ocr(mon, p1, w1, h1, pitch1, work, "fb1_ws2", "beta", timeout=8.0)
+        sw_b, sh_b, px0_both = base.capture_screen(mon, work / "fb0_both.ppm")
+        ocr0_both = base.ocr_ppm(work / "fb0_both.ppm", work, "fb0_both") if base.OCR_AVAILABLE else ""
+        if base.OCR_AVAILABLE:
+            norm0 = base.normalize_ocr(ocr0_both or "")
+            norm1 = base.normalize_ocr(ocr1_ws2)
+            check("alpha" in norm0 and "beta" not in norm0,
+                  f"fb0 ws1 content wrong while ws2 active on fb1:\n{ocr0_both}")
+            check("beta" in norm1 and "alpha" not in norm1,
+                  f"fb1 ws2 content wrong (expected BETAW2 only):\n{ocr1_ws2}")
+        print("  independent tile trees verified: fb0(ws1)=ALPHAW1, fb1(ws2)=BETAW2 simultaneously")
+
         # Super+Comma/Period focus keys and Super+Shift move keys.
         mon.cmd("sendkey meta_l-comma 60")
         base.wait_serial(serial_path, "[lexdesk] focus monitor=0 workspace=1", 5.0, proc)
@@ -219,20 +290,51 @@ def phase_a_dual_gop(tmpdir: Path) -> None:
         mon.cmd("sendkey shift-meta_l-dot 60")
         base.wait_serial(serial_path, "[lexdesk] moved workspace=1 to monitor=1", 5.0, proc)
         time.sleep(0.5)
-        # Workspaces swapped: fb0 shows ws2, fb1 shows ws1.
-        raw1b = pmemsave_raw(mon, p1, pitch1 * h1, work / "fb1_after_move.raw")
-        check(is_accent(pixel_bgrx(raw1b, pitch1, 10, 12)),
-              f"fb1 did not switch to active pill 1 after move: {pixel_bgrx(raw1b, pitch1, 10, 12)}")
-        check(not is_accent(pixel_bgrx(raw1b, pitch1, 35, 12)),
+        # Workspaces swapped: fb0 shows ws2 (BETAW2), fb1 shows ws1 (resized to 640x400).
+        raw1b, ocr1b = ocr_bgrx(mon, p1, w1, h1, pitch1, work, "fb1_after_move")
+        check(is_accent(pixel_bgrx(raw1b, pitch1, PILL1_X, PILL_Y)),
+              f"fb1 did not switch to active pill 1 after move: {pixel_bgrx(raw1b, pitch1, PILL1_X, PILL_Y)}")
+        check(not is_accent(pixel_bgrx(raw1b, pitch1, PILL2_X, PILL_Y)),
               "fb1 pill 2 still active after move")
-        print("  Super+Comma/Period focus and Super+Shift+Period workspace move verified")
+        shot0_sw = work / "fb0_after_move.ppm"
+        sw_s, sh_s, spx_s = base.capture_screen(mon, shot0_sw)
+        check(not is_accent_rgb(ppm_pixel(spx_s, sw_s, PILL1_X, PILL_Y)),
+              "fb0 pill 1 still active after move")
+        check(is_accent_rgb(ppm_pixel(spx_s, sw_s, PILL2_X, PILL_Y)),
+              f"fb0 did not switch to active pill 2 after move: {ppm_pixel(spx_s, sw_s, PILL2_X, PILL_Y)}")
+        if base.OCR_AVAILABLE:
+            ocr0_sw = base.ocr_ppm(shot0_sw, work, "fb0_after_move") or ""
+            check("beta" in base.normalize_ocr(ocr0_sw) and "alpha" not in base.normalize_ocr(ocr0_sw),
+                  f"fb0 did not render ws2 BETAW2 after swap:\n{ocr0_sw}")
+            check("beta" not in base.normalize_ocr(ocr1b),
+                  f"fb1 still showed ws2 BETAW2 after swap:\n{ocr1b}")
+        print("  Super+Comma/Period focus and Super+Shift+Period workspace swap verified on BOTH heads")
 
-        # Terminal PTY and Taskman remain functional after monitor transitions.
+        # Terminal PTY (ws1, now focused on fb1) and Taskman remain functional after transitions.
         base.type_text(mon, "echo DUALALIVE\n")
         time.sleep(0.5)
-        shot, w, h, px, ocr = wait_screen_has(mon, work, "dual_alive", "dual", timeout=8.0)
+        _, ocr1_alive = wait_bgrx_ocr(mon, p1, w1, h1, pitch1, work, "dual_alive", "dual", timeout=8.0)
         if base.OCR_AVAILABLE:
-            check("dual" in base.normalize_ocr(ocr), f"terminal not alive after transitions:\n{ocr}")
+            check("dual" in base.normalize_ocr(ocr1_alive),
+                  f"ws1 terminal on fb1 not alive after transitions:\n{ocr1_alive}")
+            shot0_post = work / "fb0_post_dual.ppm"
+            base.capture_screen(mon, shot0_post)
+            ocr0_post = base.ocr_ppm(shot0_post, work, "fb0_post_dual") or ""
+            check("dual" not in base.normalize_ocr(ocr0_post),
+                  f"fb0 ws2 mirrored fb1 ws1 DUALALIVE unexpectedly:\n{ocr0_post}")
+
+        # Exercise FBIOPUT_VSCREENINFO + FBIOGET_VSCREENINFO runtime mode-change on /dev/fb1.
+        base.type_text(mon, "modeset_helper --fb-mode 1 480 320\n")
+        base.wait_serial(serial_path, "[lexdesk] mode-change output=1 480x320 pitch=1920", 10.0, proc)
+        base.wait_serial(serial_path, "[lexdesk] remapped output=1 480x320 pitch=1920", 10.0, proc)
+        time.sleep(0.5)
+        raw1_fbm = pmemsave_raw(mon, p1, 480 * 320 * 4, work / "fb1_480x320.raw")
+        check(is_accent(pixel_bgrx(raw1_fbm, 480 * 4, PILL1_X, PILL_Y)),
+              f"fb1 pill 1 not accent after FBIOPUT_VSCREENINFO 480x320: {pixel_bgrx(raw1_fbm, 480 * 4, PILL1_X, PILL_Y)}")
+        check(not is_accent(pixel_bgrx(raw1_fbm, 480 * 4, PILL2_X, PILL_Y)),
+              "fb1 pill 2 unexpectedly active after FBIOPUT_VSCREENINFO 480x320")
+        print("  FBIOPUT_VSCREENINFO live mode-change verified on /dev/fb1 (640x400 -> 480x320)")
+
         mon.cmd("sendkey meta_l-t 60")
         base.wait_serial(serial_path, "[lexdesk] launched lexui_taskman", 10.0, proc)
         time.sleep(0.8)
@@ -255,7 +357,7 @@ def phase_b_mst_hot_attach(tmpdir: Path) -> None:
     work = tmpdir / "mst"
     work.mkdir(parents=True)
     print("[MultiHead B] Building 512 MiB single-head image for MST hot-attach...")
-    img = base.build_image(work, fbsim=False)
+    img = base.build_image(work, fbsim=False, extra_args=["--autologin", "root"])
     print("[MultiHead B] Booting single-head LexDesk, then publishing LexLink descriptors...")
     proc, mon, serial_path, serial_f = start_qemu(img, work, "mst")
     try:
@@ -279,14 +381,17 @@ def phase_b_mst_hot_attach(tmpdir: Path) -> None:
         m1 = re.search(r"head=1 width=640 height=400 pitch=2560 phys=0x([0-9a-fA-F]+)", log)
         check(m1 is not None, f"missing LexLink head=1 descriptor in serial log\n{log[-3000:]}")
         phys1 = int(m1.group(1), 16)
+        m2 = re.search(r"head=2 width=480 height=320 pitch=1920 phys=0x([0-9a-fA-F]+)", log)
+        check(m2 is not None, f"missing LexLink head=2 descriptor in serial log\n{log[-3000:]}")
+        phys2 = int(m2.group(1), 16)
         time.sleep(0.6)
         raw1 = pmemsave_raw(mon, phys1, 640 * 400 * 4, work / "mst_head1.raw")
         nz = sum(1 for b in raw1 if b != 0)
         print(f"  hot-attached head1 phys=0x{phys1:x} nonzero_bytes={nz}")
-        check(not is_accent(pixel_bgrx(raw1, 640 * 4, 10, 12)),
+        check(not is_accent(pixel_bgrx(raw1, 640 * 4, PILL1_X, PILL_Y)),
               "hot-attached head 1 pill 1 unexpectedly active")
-        check(is_accent(pixel_bgrx(raw1, 640 * 4, 35, 12)),
-              f"hot-attached head 1 workspace 2 not rendered: {pixel_bgrx(raw1, 640 * 4, 35, 12)}")
+        check(is_accent(pixel_bgrx(raw1, 640 * 4, PILL2_X, PILL_Y)),
+              f"hot-attached head 1 workspace 2 not rendered: {pixel_bgrx(raw1, 640 * 4, PILL2_X, PILL_Y)}")
         print("  LexDesk hot-attached MST outputs 1/2 live and composited Workspace 2 into linear scanout")
 
         # Leak gate: modeset_helper samples live_pages three times across
@@ -311,13 +416,97 @@ def phase_b_mst_hot_attach(tmpdir: Path) -> None:
             shot, w, h, px, ocr = wait_screen_has(mon, work, "posthot", "posthot", timeout=8.0)
             check("posthot" in base.normalize_ocr(ocr), f"terminal died after hot attach:\n{ocr}")
         check(proc.poll() is None, "LexDesk crashed after LexLink hot attach")
+
+        # Spawn a live terminal on hot-attached head 1 (Workspace 2) before mode change.
+        mon.cmd("sendkey meta_l-dot 60")
+        base.wait_serial(serial_path, "[lexdesk] focus monitor=1 workspace=2", 5.0, proc)
+        mon.cmd("sendkey meta_l-ret 60")
+        time.sleep(0.8)
+        base.type_text(mon, "echo GAMMA2\n")
+        time.sleep(0.5)
+        _, ocr_ws2_pre = wait_bgrx_ocr(mon, phys1, 640, 400, 640 * 4, work, "mst_ws2_pre", "gamma", timeout=8.0)
+        if base.OCR_AVAILABLE:
+            check("gamma" in base.normalize_ocr(ocr_ws2_pre),
+                  f"head 1 ws2 terminal did not render GAMMA2 before mode change:\n{ocr_ws2_pre}")
+
+        # Runtime CRTC mode change on head 1: 640x400 -> 800x480 while its PTY is open!
+        prev_live_n = len(re.findall(r"\[modeset_helper\] live_pages=(\d+)", base.read_serial(serial_path)))
+        base.type_text(mon, "modeset_helper --simulate-mode 1 800 480\n")
+        base.wait_serial(serial_path, "[lexdesk] mode-change output=1 800x480 pitch=3200", 10.0, proc)
+        base.wait_serial(serial_path, "[lexdesk] remapped output=1 800x480 pitch=3200", 10.0, proc)
+        deadline = time.monotonic() + 8.0
+        mc_vals: list[str] = []
+        while time.monotonic() < deadline:
+            mc_vals = re.findall(r"\[modeset_helper\] live_pages=(\d+)", base.read_serial(serial_path))[prev_live_n:]
+            if len(mc_vals) >= 3:
+                break
+            time.sleep(0.1)
+        check(len(mc_vals) >= 3, f"modeset_helper --simulate-mode did not report 3 live_pages: {mc_vals}")
+        check(int(mc_vals[-2]) == int(mc_vals[-1]),
+              f"frame leak during CRTC mode change: {mc_vals[-2]} -> {mc_vals[-1]}")
+        log_mc = base.read_serial(serial_path)
+        m1_mc = re.search(r"head=1 width=800 height=480 pitch=3200 phys=0x([0-9a-fA-F]+)", log_mc)
+        check(m1_mc is not None, f"missing 800x480 LexLink descriptor in log\n{log_mc[-3000:]}")
+        phys1_mc = int(m1_mc.group(1), 16)
+        base.type_text(mon, "echo DELTA8\n")
+        time.sleep(0.6)
+        raw1_mc, ocr1_mc = wait_bgrx_ocr(mon, phys1_mc, 800, 480, 800 * 4, work, "mst_head1_800x480", "delta", timeout=8.0)
+        check(not is_accent(pixel_bgrx(raw1_mc, 800 * 4, PILL1_X, PILL_Y)),
+              "mode-changed head 1 pill 1 unexpectedly active")
+        check(is_accent(pixel_bgrx(raw1_mc, 800 * 4, PILL2_X, PILL_Y)),
+              f"mode-changed head 1 pill 2 not accent: {pixel_bgrx(raw1_mc, 800 * 4, PILL2_X, PILL_Y)}")
+        # Verify the newly expanded right region (x=760 > old 640) is actively painted in LexBar.
+        right_bar_px = pixel_bgrx(raw1_mc, 800 * 4, 760, 12)
+        check(right_bar_px != (0, 0, 0), f"mode-changed head 1 right bar x=760 is blank: {right_bar_px}")
+        if base.OCR_AVAILABLE:
+            check("delta" in base.normalize_ocr(ocr1_mc),
+                  f"head 1 PTY did not survive 800x480 mode change:\n{ocr1_mc}")
+        print(f"  live CRTC mode-change verified: output=1 640x400 -> 800x480 phys=0x{phys1_mc:x}, "
+              f"PTY alive, live_pages steady ({mc_vals[-2]} -> {mc_vals[-1]})")
+
+        # Return focus to head 0 (Workspace 1) and test live head detach!
+        mon.cmd("sendkey meta_l-comma 60")
+        base.wait_serial(serial_path, "[lexdesk] focus monitor=0 workspace=1", 5.0, proc)
+        prev_det_n = len(re.findall(r"\[modeset_helper\] live_pages=(\d+)", base.read_serial(serial_path)))
+        base.type_text(mon, "modeset_helper --simulate-detach 1\n")
+        base.wait_serial(serial_path, "[lexdesk] detach output=1", 10.0, proc)
+        deadline = time.monotonic() + 8.0
+        det_vals: list[str] = []
+        while time.monotonic() < deadline:
+            det_vals = re.findall(r"\[modeset_helper\] live_pages=(\d+)", base.read_serial(serial_path))[prev_det_n:]
+            if len(det_vals) >= 3:
+                break
+            time.sleep(0.1)
+        check(len(det_vals) >= 3, f"modeset_helper --simulate-detach did not report 3 live_pages: {det_vals}")
+        check(int(det_vals[-2]) == int(det_vals[-1]),
+              f"frame leak after head detach: {det_vals[-2]} -> {det_vals[-1]}")
+        check(int(det_vals[-1]) < int(mc_vals[-1]),
+              f"detached head frames were not reclaimed: {mc_vals[-1]} -> {det_vals[-1]}")
+        # Verify surviving head 2 kept its own workspace 3 (pill 3 active, NOT scrambled to ws 2!).
+        time.sleep(0.4)
+        raw2_post = pmemsave_raw(mon, phys2, 480 * 320 * 4, work / "mst_head2_post_detach.raw")
+        check(not is_accent(pixel_bgrx(raw2_post, 480 * 4, PILL1_X, PILL_Y)),
+              "surviving head 2 pill 1 unexpectedly active after head 1 detach")
+        check(not is_accent(pixel_bgrx(raw2_post, 480 * 4, PILL2_X, PILL_Y)),
+              "surviving head 2 scrambled to workspace 2 after head 1 detach")
+        check(is_accent(pixel_bgrx(raw2_post, 480 * 4, PILL3_X, PILL_Y)),
+              f"surviving head 2 lost workspace 3 (pill 3) after head 1 detach: {pixel_bgrx(raw2_post, 480 * 4, PILL3_X, PILL_Y)}")
+        print(f"  live head detach verified: output=1 detached, surviving head 2 preserved workspace 3, "
+              f"frames reclaimed ({mc_vals[-1]} -> {det_vals[-1]}), steady ({det_vals[-2]} -> {det_vals[-1]})")
+
+        # Desktop and original PTY must stay responsive after detach.
+        base.type_text(mon, "echo DETACHOK\n")
+        time.sleep(0.5)
+        if base.OCR_AVAILABLE:
+            shot, w, h, px, ocr = wait_screen_has(mon, work, "detachok", "detach", timeout=8.0)
+            check("detach" in base.normalize_ocr(ocr), f"terminal died after detach:\n{ocr}")
         mon.cmd("sendkey meta_l-t 60")
         base.wait_serial(serial_path, "[lexdesk] launched lexui_taskman", 10.0, proc)
         time.sleep(0.8)
-        check(proc.poll() is None, "Taskman launch failed after hot attach")
+        check(proc.poll() is None, "Taskman launch failed after detach")
 
         shutdown_and_fsck(proc, mon, serial_path, img, work)
-        print("  PASS Phase B DP MST LexLink hot-attach")
+        print("  PASS Phase B DP MST LexLink hot-attach + mode-change + detach")
     finally:
         mon.close()
         if proc.poll() is None:

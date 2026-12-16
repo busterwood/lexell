@@ -1,11 +1,11 @@
 # LexKernel Storage Spec: Ring-3 `ext2`/`ext4` Bounded Clock-LRU Cache & Zero-Copy `SHARE_RO` `mmap`
 
 **Context:** Accompanying Ring-3 `lexfsd` (`ext2` + crash-safe `ext4` + JBD2).  
-**Core Mandate:** Keep Ring 0 **100% page-cache-free forever** (zero background writeback threads, zero `kswapd` stalls, zero database double-buffering). Implement a bounded, write-through Clock-LRU block cache directly inside the Ring-3 `lexfsd` daemon, paired with zero-copy `GRANT_MODE_SHARE_RO` physical page handoffs for shared libraries and executables.
+**Core Mandate:** Keep Ring 0 **100% page-cache-free forever** (zero background writeback threads, zero `kswapd` stalls, zero database double-buffering). Implement a bounded, write-through Clock-LRU block cache directly inside the Ring-3 `lexfsd` daemon, paired with kernel-managed cross-core zero-copy `SHARE_RO` (`PTE_EXT_RO`) physical page sharing for shared libraries and executables.
 
 ## 1. Architectural Invariants
 1. **Zero Ring-0 Page Cache:** `kernel.elf` never caches filesystem blocks, never steals free RAM behind apps' backs, and never runs background dirty-page writeback timers.
-2. **Database Bypass (`LexDB`):** Native data engines (`LexDB`) talk directly to NVMe / `virtio-blk` partitions via `SYS_LEXELL_SETUP_RINGS` + `LXL_OP_VERIFY_CRC32C` with zero VFS overhead and zero double-buffering.
+2. **Database Bypass (`LexDB`):** Native data engines (`LexDB`, `lexdb_disk.lxl`) talk directly to NVMe / `virtio-blk` partitions via `SYS_LEXELL_SETUP_RINGS` `LexRing` DMA arenas with zero VFS overhead and zero double-buffering.
 3. **Explicit Bounded Budget in Ring 3:** `lexfsd` pre-allocates a fixed, configurable DMA-pinned cache arena at startup (default `32 MiB` = `8,192` × 4 KiB slots; configurable via boot/init arg) so its memory footprint is 100% deterministic and visible in `/proc/meminfo` and `htop`.
 
 ## 2. Data Layout Inside Ring-3 `lexfsd`
@@ -17,8 +17,8 @@
 - **Batched `lexring` DMA (`SYS_LEXELL_SETUP_RINGS = 450`):** Replace single-block 4 KiB POSIX `pread`/`pwrite` with batched `LXL_OP_BLK_READ_4K` / `LXL_OP_BLK_WRITE_4K` (up to 24–32 blocks in flight per doorbell flush).
 - **Write-Through Crash Consistency & Pipelined JBD2:** Submit JBD2 descriptor + dirty metadata blocks in one parallel `lexring` batch, await CQE barrier, then write the single 4 KiB JBD2 commit block (cutting per-tx disk latency from `K * RTT` to `2 * RTT` while preserving 100% `e2fsck -fn` crash ordering). Optional `async_batch` mount mode tags dirty flushes with `EnclaveTag { qosClass: QOS_BATCH_BG }` so Ring 0's 8 SLA-reserved DMA slots are never starved.
 
-## 4. Zero-Copy Shared Libraries & Executables (`GRANT_MODE_SHARE_RO`)
-- For page-aligned read-only file `mmap(..., PROT_READ [| PROT_EXEC], MAP_PRIVATE, fd, offset)` off `/mnt`: `lexfsd` ensures blocks are resident in `cacheArena`, bumps `pinCount += 1`, and grants physical frames via `LXL_OP_GRANT_PAGES` (`GRANT_MODE_SHARE_RO`) into the requesting `Tcb`.
+## 4. Zero-Copy Shared Libraries & Executables (Cross-Core `SHARE_RO`)
+- For page-aligned read-only file `mmap(..., PROT_READ [| PROT_EXEC], MAP_PRIVATE, fd, offset)` off `/mnt`: `lexfsd` ensures blocks are resident in `cacheArena`, bumps `pinCount += 1`, and returns their physical frame references (`OP_GET_CACHE_PAGES`) so Ring 0 maps them directly via kernel-managed cross-core `SHARE_RO` (`PTE_EXT_RO`) into the requesting `Tcb`.
 - Multiple processes loading `libc.so.6`, `busybox`, `python3`, or `lexdb` share the exact same physical 4 KiB frames (`PTE_PRESENT | PTE_USER`, no `PTE_WRITABLE`). Writable `MAP_PRIVATE` segments (`.data`/`.got.plt`) use COW / private copies and never mutate shared `cacheArena` frames.
 
 ## 5. Observability & Verification Gate

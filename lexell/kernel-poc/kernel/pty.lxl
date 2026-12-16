@@ -38,6 +38,8 @@ pub type PtySlot = value record {
     pub s2mTail: u16
     pub eofPending: byte
     pub pad: [7]byte
+    pub ownerUid: u32
+    pub ownerGid: u32
 }
 
 fn ringUsed(head: u16, tail: u16): int { return int(tail -% head) }
@@ -64,7 +66,14 @@ pub fn parsePtsPath(path: &[byte]): int {
 pub fn isSlotActive(core: &tcb.CoreLocal, pm: arch.PhysMapper, ptyIdx: int): bool {
     return ptyIdx >= 0 && ptyIdx < MAX_PTYS && core.ptyTablePhys != 0 && pm.sliceMut[PtySlot](core.ptyTablePhys, MAX_PTYS)[ptyIdx].inUse != 0
 }
-pub fn openMaster(core: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
+pub fn getSlotOwner(core: &tcb.CoreLocal, pm: arch.PhysMapper, ptyIdx: int, outUid: mut &u32, outGid: mut &u32): bool {
+    if !isSlotActive(core, pm, ptyIdx) { return false }
+    let s = pm.sliceMut[PtySlot](core.ptyTablePhys, MAX_PTYS)[ptyIdx]
+    outUid = s.ownerUid
+    outGid = s.ownerGid
+    return true
+}
+pub fn openMaster(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, callerIdx: int): i32 {
     var allocTab = false
     if core.ptyTablePhys == 0 {
         match core.pool.allocZeroed(pm) { Some(p) { core.ptyTablePhys = p; allocTab = true } None { return -12 } }
@@ -79,10 +88,13 @@ pub fn openMaster(core: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
         Some(p) { bp = p }
         None { if allocTab { core.pool.freeFrame(pm, tPhys); core.ptyTablePhys = 0 }; return -12 }
     }
+    let ownU = core.tcbPtrRo(callerIdx)[0].euid
+    let ownG = core.tcbPtrRo(callerIdx)[0].egid
     t[slot] = PtySlot{
         inUse: 1, locked: 1, masterRefs: 1, slaveRefs: 0, rows: 25, cols: 80, fgPgid: 0,
         lflag: ISIG | ICANON | ECHO, iflag: ICRNL, oflag: OPOST | ONLCR, cflag: 0x00bf, bufPhys: bp,
-        m2sHead: 0, m2sTail: 0, s2mHead: 0, s2mTail: 0, eofPending: 0, pad: [0; 7]
+        m2sHead: 0, m2sTail: 0, s2mHead: 0, s2mTail: 0, eofPending: 0, pad: [0; 7],
+        ownerUid: ownU, ownerGid: ownG
     }
     return i32(slot)
 }
@@ -90,6 +102,8 @@ pub fn openSlave(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, callerIdx: int, 
     if !isSlotActive(core, pm, ptyIdx) { return -2 }
     let t = pm.sliceMut[PtySlot](core.ptyTablePhys, MAX_PTYS)
     if t[ptyIdx].locked != 0 { return -5 }
+    let euid = core.tcbPtrRo(callerIdx)[0].euid
+    if euid != 0 && euid != t[ptyIdx].ownerUid { return -13 } // -EACCES
     t[ptyIdx].inUse = 2; t[ptyIdx].slaveRefs += 1
     if t[ptyIdx].fgPgid == 0 { t[ptyIdx].fgPgid = u32(if core.tcbPtr(callerIdx)[0].pgid != 0 { core.tcbPtr(callerIdx)[0].pgid } else { core.tcbPtr(callerIdx)[0].id }) }
     return 0
@@ -110,7 +124,12 @@ fn taskHoldsSlave(core: &tcb.CoreLocal, pm: arch.PhysMapper, tIdx: int, ptyIdx: 
 }
 fn signalSlave(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, callerIdx: int, ptyIdx: int, sig: int) {
     if !isSlotActive(core, pm, ptyIdx) { return }
-    let fgPgid = pm.sliceMut[PtySlot](core.ptyTablePhys, MAX_PTYS)[ptyIdx].fgPgid
+    let slot = pm.sliceMut[PtySlot](core.ptyTablePhys, MAX_PTYS)[ptyIdx]
+    let fgPgid = slot.fgPgid
+    let ownUid = slot.ownerUid
+    let hasCaller = callerIdx >= 0
+    let cUid  = if hasCaller { core.tcbPtrRo(callerIdx)[0].uid } else { ownUid }
+    let cEuid = if hasCaller { core.tcbPtrRo(callerIdx)[0].euid } else { ownUid }
     var sent = 0
     for t in 0..core.tcbLoopEnd() {
         var live = false
@@ -119,10 +138,17 @@ fn signalSlave(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, callerIdx: int, pt
         let holdsSlave = taskHoldsSlave(core, pm, t, ptyIdx)
         let tPg = u32(if core.tcbPtr(t)[0].pgid != 0 { core.tcbPtr(t)[0].pgid } else { core.tcbPtr(t)[0].id })
         if (fgPgid != 0 && tPg == fgPgid && !(t == callerIdx && !holdsSlave)) || (holdsSlave && t != callerIdx) {
-            signals.queueSignal(core, t, sig); sent += 1
+            if signals.checkSignalPermCreds(core, pm, -1, ownUid, ownUid, t) == 0 &&
+               (!hasCaller || signals.checkSignalPermCreds(core, pm, callerIdx, cUid, cEuid, t) == 0) {
+                signals.queueSignal(core, t, sig); sent += 1
+            }
         }
     }
-    if sent == 0 && callerIdx >= 0 && taskHoldsSlave(core, pm, callerIdx, ptyIdx) { signals.queueSignal(core, callerIdx, sig) }
+    if sent == 0 && callerIdx >= 0 && taskHoldsSlave(core, pm, callerIdx, ptyIdx) {
+        if signals.checkSignalPermCreds(core, pm, -1, ownUid, ownUid, callerIdx) == 0 {
+            signals.queueSignal(core, callerIdx, sig)
+        }
+    }
 }
 pub fn pollEvents(core: &tcb.CoreLocal, pm: arch.PhysMapper, ptyIdx: int, isMaster: bool): u32 {
     if !isSlotActive(core, pm, ptyIdx) { return 0x008 }
@@ -299,6 +325,8 @@ pub fn handleIoctl(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, ptyI
     }
     if cmd == 0x540e {
         if isMaster { return ~u64(24) }
+        let euid = core.tcbPtrRo(idx)[0].euid
+        if euid != 0 && euid != t[ptyIdx].ownerUid { return ~u64(0) } // -EPERM
         t[ptyIdx].fgPgid = u32(if core.tcbPtr(idx)[0].pgid != 0 { core.tcbPtr(idx)[0].pgid } else { core.tcbPtr(idx)[0].id }); return 0
     }
     if arg == 0 { return ~u64(13) }
@@ -336,7 +364,29 @@ pub fn handleIoctl(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, ptyI
             ring.putU32LE(mut &pg4, 0, pg); return if uaccess.copyToUser(mut &core.pool, pm, cr3, arg, &pg4) { 0 } else { ~u64(13) }
         }
         if !uaccess.copyFromUser(pm, cr3, arg, mut &pg4) { return ~u64(13) }
-        t[ptyIdx].fgPgid = ring.getU32LE(&pg4, 0); return 0
+        let newPg = ring.getU32LE(&pg4, 0)
+        let cUid  = core.tcbPtrRo(idx)[0].uid
+        let cEuid = core.tcbPtrRo(idx)[0].euid
+        if cEuid != 0 {
+            if cEuid != t[ptyIdx].ownerUid { return ~u64(0) } // -EPERM
+            var ownsTargetPg = false
+            var foreignInPg = false
+            for k in 0..core.tcbLoopEnd() {
+                var live = false
+                match core.tcbPtrRo(k)[0].state { tcb.TaskState.Free, tcb.TaskState.Zombie {} else { live = true } }
+                if !live { continue }
+                let kPg = u32(if core.tcbPtrRo(k)[0].pgid != 0 { core.tcbPtrRo(k)[0].pgid } else { core.tcbPtrRo(k)[0].id })
+                if kPg == newPg {
+                    if signals.checkSignalPermCreds(core, pm, idx, cUid, cEuid, k) == 0 {
+                        ownsTargetPg = true
+                    } else {
+                        foreignInPg = true
+                    }
+                }
+            }
+            if !ownsTargetPg || foreignInPg { return ~u64(0) } // -EPERM
+        }
+        t[ptyIdx].fgPgid = newPg; return 0
     }
     return ~u64(24)
 }

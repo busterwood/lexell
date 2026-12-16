@@ -16,8 +16,6 @@ import "./pty"
 import "./elf"
 import "./timerfd"
 import "./memfd"
-import "./blk3"
-import "./blk3_ops"
 import "./desktop_mod"
 
 pub const O_ACCMODE: u64           = 3
@@ -75,6 +73,7 @@ const TCSETS2: u64                 = 0x402c_542b
 const TCSETSW2: u64                = 0x402c_542c
 const TCSETSF2: u64                = 0x402c_542d
 const FBIOGET_VSCREENINFO: u64     = 0x4600
+const FBIOPUT_VSCREENINFO: u64     = 0x4601
 const FBIOGET_FSCREENINFO: u64     = 0x4602
 const BLKGETSIZE64: u64            = 0x8008_1272
 const BLKSSZGET: u64               = 0x1268
@@ -291,12 +290,90 @@ pub fn retryBlockedPipeWriters(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, pI
             core.tcbPtr(t)[0].cont     = tcb.SyscallCont.None
             core.tcbPtr(t)[0].regs.rax = u64(wTotal)
             core.enqueueReadySlot(u16(t))
+            core.clearPipePeerLease(pIdx, false)
         } else {
             core.tcbPtr(t)[0].cont = tcb.SyscallCont.WaitPipeWrite{
                 pipeIdx: u16(pIdx), bufVa: wBufVa, totalLen: wTotal, written: wWritten
             }
         }
     }
+    if core.pipes[pIdx].bufferedBytes() > 0 {
+        let _ = retryBlockedPipeReaders(core, pm, pIdx)
+    }
+}
+
+pub fn retryBlockedPipeReaders(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, pIdx: int): bool {
+    let pi = pIdx & pipe.PIPE_MASK
+    if !core.pipes[pi].allocated { return false }
+    let tEnd = core.tcbLoopEnd()
+    var anyDrained = false
+    for t in 0..tEnd {
+        var matched = false
+        var rBufVa: u64 = 0
+        var rMaxLen: u32 = 0
+        match core.tcbPtrRo(t)[0].state {
+            tcb.TaskState.Waiting {
+                match core.tcbPtrRo(t)[0].cont {
+                    tcb.SyscallCont.WaitPipeRead(rpIdx, bufVa, maxLen) {
+                        if int(rpIdx) == pi {
+                            matched = true
+                            rBufVa  = bufVa
+                            rMaxLen = maxLen
+                        }
+                    }
+                    else {}
+                }
+            }
+            else {}
+        }
+        if !matched { continue }
+        let avail = core.pipes[pi].bufferedBytes()
+        if avail > 0 {
+            match core.pipes[pi].reader {
+                pipe.PipeReader.ParkedPosix(rIdx, _, _) {
+                    if rIdx == u16(t) { core.pipes[pi].reader = pipe.PipeReader.None }
+                }
+                pipe.PipeReader.None {}
+            }
+            let cr3 = core.tcbPtrRo(t)[0].regs.cr3
+            let pageOff = rBufVa & 0xfff
+            let maxPage = u32(u64(4096) - pageOff)
+            let clampLen = if rMaxLen < maxPage { rMaxLen } else { maxPage }
+            let _ = vm.resolveDemandPage(mut &core.pool, pm, cr3, rBufVa & pmm.PAGE_MASK, true, false)
+            if vm.resolveCowPage(mut &core.pool, pm, cr3, rBufVa & pmm.PAGE_MASK) && arch.cr3Phys(core.activeCr3) == cr3 {
+                arch.writeCr3(cr3)
+            }
+            var physPage: u64 = 0
+            var ok = false
+            match vm.lookupUserWritablePage(pm, cr3, rBufVa & pmm.PAGE_MASK) {
+                Some(p) { physPage = p; ok = true }
+                None {}
+            }
+            core.tcbPtr(t)[0].cont = tcb.SyscallCont.None
+            if !ok {
+                core.tcbPtr(t)[0].regs.rax = ~u64(13) // -EFAULT
+            } else {
+                let got = core.pipes[pi].readBufferedToPhys(pm, physPage + pageOff, clampLen)
+                core.tcbPtr(t)[0].regs.rax = u64(got)
+                if got > 0 { anyDrained = true }
+            }
+            core.enqueueReadySlot(u16(t))
+            if core.pipes[pi].bufferedBytes() == 0 && !core.pipes[pi].writeEndClosed && core.pipes[pi].writers > 0 {
+                break
+            }
+        } else if core.pipes[pi].writeEndClosed || core.pipes[pi].writers == 0 {
+            match core.pipes[pi].reader {
+                pipe.PipeReader.ParkedPosix(rIdx, _, _) {
+                    if rIdx == u16(t) { core.pipes[pi].reader = pipe.PipeReader.None }
+                }
+                pipe.PipeReader.None {}
+            }
+            core.tcbPtr(t)[0].cont     = tcb.SyscallCont.None
+            core.tcbPtr(t)[0].regs.rax = u64(0)
+            core.enqueueReadySlot(u16(t))
+        }
+    }
+    return anyDrained
 }
 
 fn detachUnixAuxToQ(core: mut &tcb.CoreLocal, sIdx: int, q: mut &[u64], qt: mut &int) {
@@ -430,8 +507,11 @@ fn closeEpollResource(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, eIdx: int) 
                 core.pipeEpollNode[rid] = i32(-1)
             } else if rk == tcb.FD_EVENTFD && rid < 32 && core.efdEpollNode[rid] == head {
                 core.efdEpollNode[rid] = i32(-1)
+            } else if rk == tcb.FD_LEXFS_FILE && (wn.resId & LEXFS_RES_RID_FLAG) != 0 {
+                detachLexFsResEpoll(core, pm, wn.resId, core.coreId, head, u16(0))
             }
-        } else if rk == tcb.FD_SOCKET || rk == tcb.FD_EVENTFD || rk == tcb.FD_PIPE_READ || rk == tcb.FD_PIPE_WRITE {
+        } else if rk == tcb.FD_SOCKET || rk == tcb.FD_EVENTFD || rk == tcb.FD_PIPE_READ || rk == tcb.FD_PIPE_WRITE ||
+                  (rk == tcb.FD_LEXFS_FILE && (wn.resId & LEXFS_RES_RID_FLAG) != 0) {
             var up: [48]byte = [0; 48]
             up[0] = byte(3)
             up[1] = core.coreId
@@ -483,6 +563,7 @@ pub fn closeResourceByKind(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, kind0:
                     }
                     None {}
                 }
+                let _ = retryBlockedPipeReaders(core, pm, pIdx)
                 if core.pipes[pIdx].readers == 0 {
                     core.pipes[pIdx].destroy(mut &core.pool, pm)
                 }
@@ -697,7 +778,6 @@ pub fn isDevPath(normPath: &[byte]): byte {
     if uaccess.bytesEqStr(normPath, "/dev/vda")     { return tcb.FD_BLKDEV }
     if uaccess.bytesEqStr(normPath, "/dev/vdb")     { return tcb.FD_BLKDEV_B }
     if uaccess.bytesEqStr(normPath, "/dev/nvme0n1") { return tcb.FD_NVME_DEV }
-    if uaccess.bytesEqStr(normPath, "/dev/sda")     { return tcb.FD_BLK3 }
     if desktop_mod.fbMinorFromPath(normPath) >= 0 { return tcb.FD_DEV_FB0 }
     if uaccess.bytesEqStr(normPath, "/dev/ps2raw")  { return tcb.FD_PS2_RAW }
     if uaccess.bytesEqStr(normPath, "/dev/lexlink0") { return tcb.FD_DEV_LEXLINK }
@@ -724,6 +804,30 @@ pub fn applyChroot(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, nlen: in
     for k in 0..rlen { out[k] = sctx.rootDir[k] }
     out[rlen + add] = 0
     return i32(rlen + add)
+}
+
+pub fn clampToChroot(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, nlen: int, out: mut &[byte]): i32 {
+    if nlen < 0 || nlen >= vfs.PATH_MAX { return -36 }
+    if core.serviceCtxPhys == 0 { return i32(nlen) }
+    let sctx = core.getServiceCtx(pm, idx)
+    let rlen = int(sctx.rootLen)
+    if rlen <= 1 { return i32(nlen) }
+    let s = &out[0..nlen]
+    if (nlen == 5 && uaccess.bytesEqStr(s, "/proc")) || (nlen > 5 && uaccess.bytesEqStr(&s[0..6], "/proc/")) ||
+       (nlen == 4 && uaccess.bytesEqStr(s, "/sys"))  || (nlen > 4 && uaccess.bytesEqStr(&s[0..5], "/sys/")) ||
+       (nlen == 4 && uaccess.bytesEqStr(s, "/dev"))  || (nlen > 4 && uaccess.bytesEqStr(&s[0..5], "/dev/")) {
+        return i32(nlen)
+    }
+    if nlen >= rlen {
+        var matchRoot = true
+        for k in 0..rlen {
+            if out[k] != sctx.rootDir[k] { matchRoot = false; break }
+        }
+        if matchRoot && (nlen == rlen || out[rlen] == byte('/')) {
+            return i32(nlen)
+        }
+    }
+    return applyChroot(core, pm, idx, nlen, out)
 }
 
 pub fn stripChrootPrefix(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, buf: mut &[byte], curLen: int): int {
@@ -813,8 +917,11 @@ pub fn resolveUserPath(
         if nlen < 0 || nlen >= vfs.PATH_MAX { return -36 }
         return applyChroot(core, pm, idx, nlen, out)
     }
+    if dirfdU64 >= u64(tcb.MAX_FDS) {
+        return -9 // -EBADF
+    }
     let dirFe = core.getFd(pm, idx, int(dirfdU64))
-    if dirfdU64 >= u64(tcb.MAX_FDS) || dirFe.kind == tcb.FD_NONE {
+    if dirFe.kind == tcb.FD_NONE {
         return -9 // -EBADF
     }
     if dirFe.kind == tcb.FD_LEXFS_DIR {
@@ -832,7 +939,8 @@ pub fn resolveUserPath(
             procfs.appendU64(mut &pBase, mut &pLen, u64(pid))
         }
         let nlen = vfs.CoreVfs.normalizePath(&pBase[0..pLen], rawSlice, out)
-        return if nlen < 0 || nlen >= vfs.PATH_MAX { -36 } else { i32(nlen) }
+        if nlen < 0 || nlen >= vfs.PATH_MAX { return -36 }
+        return clampToChroot(core, pm, idx, nlen, out)
     }
     if dirFe.kind == tcb.FD_SYS_DIR {
         var sBase: [24]byte = [0; 24]
@@ -842,7 +950,8 @@ pub fn resolveUserPath(
         let sb = sStr.bytes()
         for k in 0..len(sb) { sBase[k] = sb[k]; sLen += 1 }
         let nlen = vfs.CoreVfs.normalizePath(&sBase[0..sLen], rawSlice, out)
-        return if nlen < 0 || nlen >= vfs.PATH_MAX { -36 } else { i32(nlen) }
+        if nlen < 0 || nlen >= vfs.PATH_MAX { return -36 }
+        return clampToChroot(core, pm, idx, nlen, out)
     }
     if dirFe.kind != tcb.FD_VFS_DIR {
         return -20 // -ENOTDIR
@@ -850,7 +959,8 @@ pub fn resolveUserPath(
     let dirNode = int(dirFe.targetIdx)
     let dlen = int(core.vfs.nodes()[dirNode].pathLen)
     let nlen = vfs.CoreVfs.normalizePath(&core.vfs.nodes()[dirNode].path[0..dlen], rawSlice, out)
-    return if nlen < 0 || nlen >= vfs.PATH_MAX { -36 } else { i32(nlen) }
+    if nlen < 0 || nlen >= vfs.PATH_MAX { return -36 }
+    return clampToChroot(core, pm, idx, nlen, out)
 }
 
 pub fn lookupLexFsMount(
@@ -905,8 +1015,16 @@ pub fn resolveUserPathEx(
     }
     let mtPhys = core.getMountTablePhys()
     let stopAtMnt = mtPhys != 0 || core.lexfs.mounted != 0 || core.lexfs.starting != 0 || core.lexfs.wasMounted != 0
-    let rlen = core.vfs.resolvePath(pm, core.pathScratchPhys, &rawNorm[0..int(nlen)], followLast, stopAtMnt, mtPhys, out)
-    if rlen > 0 {
+    let cEuid = core.tcbPtrRo(idx)[0].euid
+    let cEgid = core.tcbPtrRo(idx)[0].egid
+    let trav0 = core.vfs.checkTraverse(&rawNorm[0..int(nlen)], cEuid, cEgid)
+    if trav0 < 0 { return trav0 }
+    let rlen0 = core.vfs.resolvePath(pm, core.pathScratchPhys, &rawNorm[0..int(nlen)], followLast, stopAtMnt, mtPhys, out)
+    if rlen0 > 0 {
+        let rlen = clampToChroot(core, pm, idx, int(rlen0), out)
+        if rlen < 0 { return rlen }
+        let trav1 = core.vfs.checkTraverse(&out[0..int(rlen)], cEuid, cEgid)
+        if trav1 < 0 { return trav1 }
         var expBuf: [64]byte = [byte(0); 64]
         let elen = procfs.expandSelfPath(core.tcbPtr(idx)[0].id, &out[0..int(rlen)], mut &expBuf, followLast)
         if elen > 0 {
@@ -915,8 +1033,9 @@ pub fn resolveUserPathEx(
             out[elen] = 0
             return i32(elen)
         }
+        return rlen
     }
-    return rlen
+    return rlen0
 }
 
 pub fn fdPollEventsByRes(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, kind: byte, targetIdx: u16, offset: u32): u32 {
@@ -1026,15 +1145,149 @@ pub fn fdPollEventsByRes(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, ki
     return POLLIN | POLLOUT
 }
 
+pub const LEXFS_RES_RID_FLAG: u32 = 0x0080_0000
+
+pub fn lexfsPollEventsByLid(core: &tcb.CoreLocal, pm: arch.PhysMapper, lid: byte, ino: u32): u32 {
+    let mtPhys = core.mountTablePhys
+    if mtPhys == 0 {
+        return POLLIN | POLLOUT
+    }
+    var me = vfs.emptyMountEntry()
+    if !vfs.mountLookupLexFsById(mtPhys, pm, lid, mut &me) {
+        return POLLHUP | POLLERR
+    }
+    if (me.flags & lexfs.LEXFS_MOUNT_F_RESMGR) == 0 {
+        return POLLIN | POLLOUT
+    }
+    if me.active != vfs.MOUNT_ACTIVE {
+        return POLLHUP | POLLERR
+    }
+    if me.ownerCore != core.coreId {
+        return 0
+    }
+    let oSlot = int(me.ownerSlot)
+    if oSlot < 0 || oSlot >= lexfs.MAX_CORE_LEXFS_SLOTS || (oSlot > 0 && core.extraLexFsSlots[oSlot - 1] == 0) {
+        return POLLHUP | POLLERR
+    }
+    let fs = core.lexfsPtrRo(oSlot)
+    if fs.mounted == 0 || fs.chanPagesPhys == 0 {
+        return POLLHUP | POLLERR
+    }
+    let cs = &pm.sliceMut[lexfs.LexFsChanState](fs.chanPagesPhys, 1)[0]
+    var mask: u16 = 0
+    if lexfs.resReadyLookup(cs, ino, mut &mask) {
+        return u32(mask)
+    }
+    return 0
+}
+
+pub fn lexfsPollEventsByRid(core: &tcb.CoreLocal, pm: arch.PhysMapper, rid: u32): u32 {
+    if (rid & LEXFS_RES_RID_FLAG) == 0 {
+        return POLLIN | POLLOUT
+    }
+    let lid = byte((rid >> 16) & 7)
+    let ino = rid & 0xffff
+    return lexfsPollEventsByLid(core, pm, lid, ino)
+}
+
+pub fn enqueueLexFsResPollNotify(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, oSlot: int, ino: u32, wantedEvents: u32) {
+    if oSlot < 0 || oSlot >= lexfs.MAX_CORE_LEXFS_SLOTS || (oSlot > 0 && core.extraLexFsSlots[oSlot - 1] == 0) {
+        return
+    }
+    let fss = arch.virtSliceMut[lexfs.CoreLexFs](core.lexfsSlotVa(oSlot), 1)
+    if fss[0].mounted == 0 || (fss[0].mountFlags & byte(lexfs.LEXFS_MOUNT_F_RESMGR)) == 0 || fss[0].chanPagesPhys == 0 {
+        return
+    }
+    let cs = pm.sliceMut[lexfs.LexFsChanState](fss[0].chanPagesPhys, 1)
+    if !lexfs.resPollTryMarkInflight(mut &cs[0], ino) {
+        return
+    }
+    if core.pathScratchPhys == 0 {
+        lexfs.resPollClearInflight(mut &cs[0], ino)
+        return
+    }
+    let reqPhys = core.pathScratchPhys + u64(8) * 4096
+    let rw = pm.sliceMut[u64](reqPhys, 80)
+    for z in 0..80 { rw[z] = u64(0) }
+    let reqSl = pm.sliceMut[lexfs.LexFsReq](reqPhys, 1)
+    reqSl[0].used = true
+    reqSl[0].tcbIdx = byte(0xff)
+    reqSl[0].reqKind = lexfs.REQ_POLL
+    reqSl[0].op = lexfs.OP_POLL
+    reqSl[0].ino = ino
+    reqSl[0].flags = wantedEvents
+    reqSl[0].lexfsId = fss[0].lexfsId
+    reqSl[0].ownerCore = core.coreId
+    reqSl[0].ownerSlot = byte(oSlot)
+    if !fss[0].pushWaiter(mut &core.pool, pm, &reqSl[0], byte(0xff), u16(0), u64(0)) {
+        lexfs.resPollClearInflight(mut &cs[0], ino)
+    }
+}
+
+pub fn enqueueLexFsResPollNotifyByLid(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, lid: byte, ino: u32, wantedEvents: u32) {
+    let mtPhys = core.getMountTablePhys()
+    if mtPhys == 0 { return }
+    var me = vfs.emptyMountEntry()
+    if !vfs.mountLookupLexFsById(mtPhys, pm, lid, mut &me) { return }
+    if me.active != vfs.MOUNT_ACTIVE || (me.flags & lexfs.LEXFS_MOUNT_F_RESMGR) == 0 || me.ownerCore != core.coreId {
+        return
+    }
+    enqueueLexFsResPollNotify(core, pm, int(me.ownerSlot), ino, wantedEvents)
+}
+
+pub fn attachLexFsResEpoll(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, rid: u32, epC: byte, epN: i32, wGen: u16) {
+    if (rid & LEXFS_RES_RID_FLAG) == 0 { return }
+    let oSlot = int((rid >> 24) & 0xff)
+    let ino = rid & 0xffff
+    if oSlot < 0 || oSlot >= lexfs.MAX_CORE_LEXFS_SLOTS || (oSlot > 0 && core.extraLexFsSlots[oSlot - 1] == 0) {
+        return
+    }
+    let fs = core.lexfsPtrRo(oSlot)
+    if fs.mounted == 0 || fs.chanPagesPhys == 0 { return }
+    let cs = pm.sliceMut[lexfs.LexFsChanState](fs.chanPagesPhys, 1)
+    lexfs.resEpollAttach(mut &cs[0], ino, epC, epN, wGen)
+}
+
+pub fn detachLexFsResEpoll(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, rid: u32, epC: byte, epN: i32, wGen: u16) {
+    if (rid & LEXFS_RES_RID_FLAG) == 0 { return }
+    let oSlot = int((rid >> 24) & 0xff)
+    let ino = rid & 0xffff
+    if oSlot < 0 || oSlot >= lexfs.MAX_CORE_LEXFS_SLOTS || (oSlot > 0 && core.extraLexFsSlots[oSlot - 1] == 0) {
+        return
+    }
+    let fs = core.lexfsPtrRo(oSlot)
+    if fs.chanPagesPhys == 0 { return }
+    let cs = pm.sliceMut[lexfs.LexFsChanState](fs.chanPagesPhys, 1)
+    lexfs.resEpollDetach(mut &cs[0], ino, epC, epN, wGen)
+}
+
+pub fn notifyLexFsResEpoll(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, slot: int, ino: u32, rev: u32) {
+    if slot < 0 || slot >= lexfs.MAX_CORE_LEXFS_SLOTS || (slot > 0 && core.extraLexFsSlots[slot - 1] == 0) {
+        return
+    }
+    let fs = core.lexfsPtrRo(slot)
+    if fs.chanPagesPhys == 0 { return }
+    let cs = pm.sliceMut[lexfs.LexFsChanState](fs.chanPagesPhys, 1)
+    for i in 0..lexfs.LEXFS_RES_EPOLL_WATCHERS {
+        let w = cs[0].resEpollWatches[i]
+        if w.used != 0 && (ino == 0 || w.ino == ino) {
+            notifyEpollTargetWithRev(core, pm, w.epollNodeIdx, w.epollCore, w.watchGen, rev)
+        }
+    }
+}
+
 pub fn fdPollEvents(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: i32): u32 {
     if fd < 0 || fd >= i32(tcb.MAX_FDS) {
         return POLLNVAL
     }
     let fe = core.getFd(pm, idx, int(fd))
+    if fe.kind == tcb.FD_LEXFS_FILE {
+        return lexfsPollEventsByLid(core, pm, (fe.flags >> 5) & 7, u32(fe.targetIdx))
+    }
     return fdPollEventsByRes(core, pm, idx, fe.kind, fe.targetIdx, fe.offset)
 }
 
-fn notifyEpollTargetWithRev(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, epN: i32, epC: byte, wGen: u16, rev: u32) {
+pub fn notifyEpollTargetWithRev(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, epN: i32, epC: byte, wGen: u16, rev: u32) {
     if epN < 0 { return }
     if epC == core.coreId {
         if core.epollWatchDirPhys == 0 { return }
@@ -1110,7 +1363,40 @@ pub fn fillStatForBlkdevB(core: &tcb.CoreLocal, st: mut &[byte]) {
 }
 
 pub fn fillStatForNode(v: &vfs.CoreVfs, nodeIdx: int, st: mut &[byte]) {
-    lexfs.fillStatBuf(u32(nodeIdx + 100), v.nodesRo()[nodeIdx].mode, u64(v.nodesRo()[nodeIdx].size), if v.nodesRo()[nodeIdx].isDir { 2 } else { 1 }, st)
+    let n = v.nodesRo()[nodeIdx]
+    lexfs.fillStatBuf(u32(nodeIdx + 100), n.mode, u64(n.size), if n.isDir { 2 } else { 1 }, st)
+    ring.putU32LE(st, 28, n.uid)
+    ring.putU32LE(st, 32, n.gid)
+}
+
+pub fn checkVfsParentPerm(core: &tcb.CoreLocal, idx: int, normPath: &[byte], wantBits: u32): i32 {
+    let plen = len(normPath)
+    if plen == 0 || normPath[0] != byte('/') { return -22 }
+    var lastSlash = 0
+    for i in 0..plen {
+        if normPath[i] == byte('/') { lastSlash = i }
+    }
+    let rootStr: &str = "/"
+    let parentSlice = if lastSlash == 0 { rootStr.bytes() } else { &normPath[0..lastSlash] }
+    let pIdx = core.vfs.find(parentSlice)
+    if pIdx < 0 { return -2 } // -ENOENT
+    let p = core.vfs.nodesRo()[pIdx]
+    if !p.isDir { return -20 } // -ENOTDIR
+    let euid = core.tcbPtrRo(idx)[0].euid
+    let egid = core.tcbPtrRo(idx)[0].egid
+    if !vfs.dacCheck(euid, egid, p.uid, p.gid, p.mode, wantBits) {
+        return -13 // -EACCES
+    }
+    return i32(pIdx)
+}
+
+pub fn checkVfsStickyDelete(core: &tcb.CoreLocal, idx: int, parentIdx: int, targetUid: u32): bool {
+    let euid = core.tcbPtrRo(idx)[0].euid
+    if euid == 0 { return true }
+    if parentIdx < 0 || parentIdx >= vfs.VFS_MAX_NODES { return true }
+    let p = core.vfs.nodesRo()[parentIdx]
+    if (p.mode & 0x0200) == 0 { return true } // no sticky bit (01000)
+    return euid == p.uid || euid == targetUid
 }
 
 pub fn fillStatForDev(devKind: byte, st: mut &[byte]) {
@@ -1178,10 +1464,6 @@ pub fn fillStatForNvme(core: &tcb.CoreLocal, st: mut &[byte]) {
     lexfs.fillStatBuf(6, 0x6180, core.nvme.numBlocks4k * 4096, 1, st)
 }
 
-pub fn fillStatForBlk3(core: &tcb.CoreLocal, pm: arch.PhysMapper, st: mut &[byte]) {
-    lexfs.fillStatBuf(7, 0x6180, core.blk3.capacity(pm), 1, st)
-}
-
 pub fn fillStatForFd(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, fe: tcb.FdEntry, callerIdx: int, st: mut &[byte]) {
     if fe.kind == tcb.FD_VFS_FILE || fe.kind == tcb.FD_VFS_DIR {
         fillStatForNode(&core.vfs, int(fe.targetIdx), st)
@@ -1224,11 +1506,15 @@ pub fn fillStatForFd(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, fe: tcb.FdEn
         lexfs.fillStatBuf(14, 0x2180, 4096, 1, st)
     } else if fe.kind == tcb.FD_NVME_DEV {
         fillStatForNvme(core, st)
-    } else if fe.kind == tcb.FD_BLK3 {
-        fillStatForBlk3(core, pm, st)
     } else if fe.kind == tcb.FD_PTY_MASTER || fe.kind == tcb.FD_PTY_SLAVE {
         let baseIno: u32 = if fe.kind == tcb.FD_PTY_MASTER { 420 } else { 400 }
         lexfs.fillStatBuf(baseIno + u32(fe.targetIdx), 0x2190, 0, 1, st)
+        var pUid: u32 = 0
+        var pGid: u32 = 0
+        if pty.getSlotOwner(core, pm, int(fe.targetIdx), mut &pUid, mut &pGid) {
+            ring.putU32LE(st, 28, pUid)
+            ring.putU32LE(st, 32, pGid)
+        }
         if fe.kind == tcb.FD_PTY_SLAVE { ring.putU64LE(st, 40, (u64(136) << 8) | u64(fe.targetIdx)) }
     } else {
         fillStatForDev(fe.kind, st)
@@ -1287,13 +1573,6 @@ fn fillStatForPath(
             fillStatForNvme(core, st)
             return 0
         }
-        if devKind == tcb.FD_BLK3 {
-            if !core.blk3.attached {
-                return -2 // -ENOENT
-            }
-            fillStatForBlk3(core, pm, st)
-            return 0
-        }
         if devKind == tcb.FD_DEV_FB0 {
             let fbMinor = desktop_mod.fbMinorFromPath(normSlice)
             if !desktop_mod.fbHeadUsable(core, fbMinor) {
@@ -1321,6 +1600,12 @@ fn fillStatForPath(
     if ptsIdx >= 0 {
         if !pty.isSlotActive(core, pm, ptsIdx) { return -2 }
         lexfs.fillStatBuf(u32(400 + ptsIdx), 0x2190, 0, 1, st)
+        var pUid: u32 = 0
+        var pGid: u32 = 0
+        if pty.getSlotOwner(core, pm, ptsIdx, mut &pUid, mut &pGid) {
+            ring.putU32LE(st, 28, pUid)
+            ring.putU32LE(st, 32, pGid)
+        }
         ring.putU64LE(st, 40, (u64(136) << 8) | u64(ptsIdx))
         return 0
     }
@@ -1374,7 +1659,7 @@ pub fn sysOpen(
         return 0 -% u64(-nlen)
     }
     let normSlice = &normBuf[0..int(nlen)]
-    let fdFlags: byte = byte(flags & O_ACCMODE) |
+    var fdFlags: byte = byte(flags & O_ACCMODE) |
         (if (flags & O_CLOEXEC) != 0 { tcb.FD_FLAG_CLOEXEC } else { 0 }) |
         (if (flags & O_APPEND) != 0 { tcb.FD_FLAG_APPEND } else { 0 }) |
         (if (flags & O_NONBLOCK) != 0 { tcb.FD_FLAG_NONBLOCK } else { 0 })
@@ -1390,19 +1675,6 @@ pub fn sysOpen(
         if devKind == tcb.FD_NVME_DEV && !core.nvme.ready {
             return ~u64(1) // -ENOENT
         }
-        if devKind == tcb.FD_BLK3 && (!core.blk3.attached || core.coreId != 0) {
-            return ~u64(1) // -ENOENT
-        }
-        if devKind == tcb.FD_BLK3 {
-            // /dev/sda is root:root 0600: effective credentials only.
-            if core.tcbPtr(idx)[0].euid != 0 {
-                return ~u64(12) // -EACCES
-            }
-            if (fdFlags & tcb.FD_FLAG_ACCMODE_MASK) != 0 &&
-               (core.tcbPtr(idx)[0].caps & tcb.CAP_HW_VFIO) == 0 {
-                return ~u64(0) // -EPERM: raw write requires CAP_HW_VFIO
-            }
-        }
         let fbMinor = desktop_mod.fbMinorFromPath(normSlice)
         if devKind == tcb.FD_DEV_FB0 && !desktop_mod.fbHeadUsable(core, fbMinor) {
             return ~u64(1) // -ENOENT
@@ -1410,17 +1682,44 @@ pub fn sysOpen(
         if (devKind == tcb.FD_PS2_RAW || devKind == tcb.FD_DEV_LEXLINK) && !desktop_mod.available() {
             return ~u64(1) // -ENOENT
         }
-        if devKind == tcb.FD_PS2_RAW && (fdFlags & tcb.FD_FLAG_ACCMODE_MASK) != 0 {
-            return ~u64(12) // -EACCES (read-only raw PS/2 stream)
+        let callerEuid = core.tcbPtrRo(idx)[0].euid
+        let callerCaps = core.tcbPtrRo(idx)[0].caps
+        let callerSb   = core.tcbPtrRo(idx)[0].sandboxMask
+        let isRawHwDev = devKind == tcb.FD_BLKDEV || devKind == tcb.FD_BLKDEV_B ||
+            devKind == tcb.FD_NVME_DEV || devKind == tcb.FD_PS2_RAW ||
+            devKind == tcb.FD_DEV_FB0 || devKind == tcb.FD_DEV_LEXLINK
+        if isRawHwDev && (callerSb & tcb.SANDBOX_NO_RAW_DEV) != 0 {
+            return ~u64(0) // -EPERM
+        }
+        if devKind == tcb.FD_BLKDEV || devKind == tcb.FD_BLKDEV_B || devKind == tcb.FD_NVME_DEV {
+            // Raw block devices are root:root 0600; writes also require CAP_HW_VFIO.
+            if callerEuid != 0 {
+                return ~u64(12) // -EACCES
+            }
+            if (fdFlags & tcb.FD_FLAG_ACCMODE_MASK) != 0 && (callerCaps & tcb.CAP_HW_VFIO) == 0 {
+                return ~u64(0) // -EPERM: raw write requires CAP_HW_VFIO
+            }
+        }
+        if devKind == tcb.FD_PS2_RAW {
+            if (fdFlags & tcb.FD_FLAG_ACCMODE_MASK) != 0 {
+                return ~u64(12) // -EACCES (read-only raw PS/2 stream)
+            }
+            if callerEuid != 0 && (callerCaps & tcb.CAP_HW_VFIO) == 0 {
+                return ~u64(12) // -EACCES
+            }
+            fdFlags |= tcb.FD_FLAG_HW_AUTH
+        }
+        if devKind == tcb.FD_DEV_FB0 || devKind == tcb.FD_DEV_LEXLINK {
+            if callerEuid != 0 && (callerCaps & tcb.CAP_HW_VFIO) == 0 {
+                return ~u64(12) // -EACCES
+            }
+            fdFlags |= tcb.FD_FLAG_HW_AUTH
         }
         if (flags & O_DIRECTORY) != 0 {
             return ~u64(19) // -ENOTDIR
         }
         var devTarget: u16 = 0
-        if devKind == tcb.FD_BLK3 {
-            devTarget = blk3_ops.allocFdToken(core, pm)
-            if devTarget == 0 { return ~u64(23) } // -EMFILE
-        } else if devKind == tcb.FD_DEV_FB0 {
+        if devKind == tcb.FD_DEV_FB0 {
             devTarget = u16(fbMinor)
         }
         let newFd = allocAndSetFd(core, pm, idx, 0, tcb.FdEntry{kind: devKind, flags: fdFlags, targetIdx: devTarget, offset: 0})
@@ -1431,7 +1730,7 @@ pub fn sysOpen(
     }
     if uaccess.bytesEqStr(normSlice, "/dev/ptmx") {
         if (flags & O_DIRECTORY) != 0 { return ~u64(19) }
-        let slot = pty.openMaster(core, pm)
+        let slot = pty.openMaster(core, pm, idx)
         if slot < 0 { return 0 -% u64(-slot) }
         let newFd = allocAndSetFd(core, pm, idx, 0, tcb.FdEntry{kind: tcb.FD_PTY_MASTER, flags: fdFlags, targetIdx: u16(slot), offset: 0})
         if newFd < 0 { pty.closeRef(core, pm, int(slot), true); return 0 -% u64(-newFd) }
@@ -1500,15 +1799,20 @@ pub fn sysOpen(
         return ~u64(1) // -ENOENT
     }
 
+    let openEuid = core.tcbPtrRo(idx)[0].euid
+    let openEgid = core.tcbPtrRo(idx)[0].egid
     var nodeIdx = core.vfs.find(normSlice)
     if nodeIdx < 0 {
         if (flags & O_CREAT) != 0 && (flags & O_DIRECTORY) == 0 {
-            let rawPerm = u32(mode & 0x0fff)
-            let maskedPerm = if rawPerm == 0 { 0 } else { rawPerm & ~core.tcbPtr(idx)[0].umask }
-            let cr = core.vfs.createFile(normSlice, maskedPerm)
+            let pRes = checkVfsParentPerm(core, idx, normSlice, 3) // W|X
+            if pRes < 0 { return 0 -% u64(-pRes) }
+            let maskedPerm = u32(mode & 0x0fff) & ~core.tcbPtr(idx)[0].umask
+            let cr = core.vfs.createFile(normSlice, maskedPerm | vfs.S_IFREG)
             if cr < 0 {
                 return 0 -% u64(-cr)
             }
+            core.vfs.nodes()[cr].uid = openEuid
+            core.vfs.nodes()[cr].gid = openEgid
             nodeIdx = cr
         } else {
             return ~u64(1) // -ENOENT
@@ -1519,6 +1823,13 @@ pub fn sysOpen(
         }
         if core.vfs.nodes()[nodeIdx].isSymlink {
             return ~u64(39) // -ELOOP
+        }
+        let acc = flags & O_ACCMODE
+        var wantBits: u32 = if acc == 0 { 4 } else if acc == 1 { 2 } else { 6 }
+        if (flags & O_TRUNC) != 0 { wantBits |= 2 }
+        let nd = core.vfs.nodesRo()[nodeIdx]
+        if !vfs.dacCheck(openEuid, openEgid, nd.uid, nd.gid, nd.mode, wantBits) {
+            return ~u64(12) // -EACCES
         }
         if core.vfs.nodes()[nodeIdx].isDir {
             if (flags & O_ACCMODE) != 0 {
@@ -1549,28 +1860,21 @@ pub fn sysOpen(
     return u64(newFd)
 }
 
-fn blk3FdLive(core: &tcb.CoreLocal, fe: tcb.FdEntry): bool {
-    return core.blk3.attached && fe.kind == tcb.FD_BLK3 && fe.targetIdx != 0
-}
-
 pub fn statResourceByKind(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cr3: u64, kind: byte, resId: u16, statVa: u64): u64 {
     if kind == tcb.FD_NONE { return ~u64(8) }
     let fe = tcb.FdEntry{kind: kind, flags: 0, targetIdx: resId, offset: 0}
-    if fe.kind == tcb.FD_BLK3 && !blk3FdLive(core, fe) {
-        return ~u64(115) // -ESTALE (-116)
-    }
     var st: [144]byte = [0; 144]
     fillStatForFd(core, pm, fe, 0, mut &st)
     return if uaccess.copyToUser(mut &core.pool, pm, cr3, statVa, &st) { 0 } else { ~u64(13) }
 }
 
 pub fn sysFstat(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u64, statVa: u64): u64 {
-    let fe = core.getFd(pm, idx, int(fd))
-    if fd >= u64(tcb.MAX_FDS) || fe.kind == tcb.FD_NONE {
+    if fd >= u64(tcb.MAX_FDS) {
         return ~u64(8) // -EBADF
     }
-    if fe.kind == tcb.FD_BLK3 && !blk3FdLive(core, fe) {
-        return ~u64(115) // -ESTALE (-116)
+    let fe = core.getFd(pm, idx, int(fd))
+    if fe.kind == tcb.FD_NONE {
+        return ~u64(8) // -EBADF
     }
     var st: [144]byte = [0; 144]
     fillStatForFd(core, pm, fe, idx, mut &st)
@@ -1591,12 +1895,12 @@ pub fn sysStatPath(
         var peek: [2]byte = [0; 2]
         let plen = uaccess.copyCStringFromUser(pm, core.tcbPtr(idx)[0].regs.cr3, pathVa, mut &peek)
         if plen == 0 {
-            let dfe = core.getFd(pm, idx, int(dirfdU64))
-            if dirfdU64 >= u64(tcb.MAX_FDS) || dfe.kind == tcb.FD_NONE {
+            if dirfdU64 >= u64(tcb.MAX_FDS) {
                 return ~u64(8) // -EBADF
             }
-            if dfe.kind == tcb.FD_BLK3 && !blk3FdLive(core, dfe) {
-                return ~u64(115) // -ESTALE (-116)
+            let dfe = core.getFd(pm, idx, int(dirfdU64))
+            if dfe.kind == tcb.FD_NONE {
+                return ~u64(8) // -EBADF
             }
             fillStatForFd(core, pm, dfe, idx, mut &st)
             return if uaccess.copyToUser(mut &core.pool, pm, core.tcbPtr(idx)[0].regs.cr3, statVa, &st) { 0 } else { ~u64(13) }
@@ -1634,12 +1938,12 @@ pub fn sysStatx(
             }
         }
         if emptyPath {
-            let dfe = core.getFd(pm, idx, int(dirfdU64))
-            if dirfdU64 >= u64(tcb.MAX_FDS) || dfe.kind == tcb.FD_NONE {
+            if dirfdU64 >= u64(tcb.MAX_FDS) {
                 return ~u64(8) // -EBADF
             }
-            if dfe.kind == tcb.FD_BLK3 && !blk3FdLive(core, dfe) {
-                return ~u64(115) // -ESTALE (-116)
+            let dfe = core.getFd(pm, idx, int(dirfdU64))
+            if dfe.kind == tcb.FD_NONE {
+                return ~u64(8) // -EBADF
             }
             fillStatForFd(core, pm, dfe, idx, mut &st)
             handledEmpty = true
@@ -1693,9 +1997,21 @@ fn applySeekOffset(curOff: u32, sz: int, off: int, whence: u64): int {
     return newOff
 }
 
+fn lseekSmallProcSize(core: &tcb.CoreLocal, kind: byte): int {
+    if kind == tcb.FD_PROC_FB {
+        var tmp: [512]byte = [0; 512]
+        return desktop_mod.formatProcFb(core, mut &tmp)
+    }
+    var tmp: [384]byte = [0; 384]
+    return formatAcpiBuf(core, mut &tmp)
+}
+
 pub fn sysLseek(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u64, offU64: u64, whence: u64): u64 {
+    if fd >= u64(tcb.MAX_FDS) {
+        return ~u64(8) // -EBADF
+    }
     let fe = core.getFd(pm, idx, int(fd))
-    if fd >= u64(tcb.MAX_FDS) || fe.kind == tcb.FD_NONE {
+    if fe.kind == tcb.FD_NONE {
         return ~u64(8) // -EBADF
     }
     if fe.kind == tcb.FD_PIPE_READ || fe.kind == tcb.FD_PIPE_WRITE || fe.kind == tcb.FD_SERIAL ||
@@ -1704,20 +2020,6 @@ pub fn sysLseek(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u64
     }
     if fe.kind == tcb.FD_DEV_NULL || fe.kind == tcb.FD_DEV_ZERO {
         return 0
-    }
-    if fe.kind == tcb.FD_BLK3 {
-        if !blk3FdLive(core, fe) { return ~u64(115) } // -ESTALE (-116)
-        let signedOff = uaccess.u64ToSignedInt(offU64)
-        let cap = core.blk3.capacity(pm)
-        var newOff: int = 0
-        if whence == 0 { newOff = signedOff }
-        else if whence == 1 { newOff = int(fe.offset) + signedOff }
-        else if whence == 2 { newOff = int(cap) + signedOff }
-        else { return ~u64(21) }
-        if newOff < 0 { return ~u64(21) }
-        if u64(newOff) >= 0x1_0000_0000 { return ~u64(74) } // -EOVERFLOW
-        setFdOffset(core, pm, idx, int(fd), u32(newOff))
-        return u64(newOff)
     }
     let off = uaccess.u64ToSignedInt(offU64)
     var sz: int = 0
@@ -1729,12 +2031,8 @@ pub fn sysLseek(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u64
         sz = int(core.nvme.numBlocks4k * 4096)
     } else if fe.kind == tcb.FD_PROC_FFDC {
         sz = core.ffdc.formatTotalSize()
-    } else if fe.kind == tcb.FD_PROC_FB {
-        var tmp: [512]byte = [0; 512]
-        sz = desktop_mod.formatProcFb(core, mut &tmp)
-    } else if fe.kind == tcb.FD_PROC_ACPI {
-        var tmp: [384]byte = [0; 384]
-        sz = formatAcpiBuf(core, mut &tmp)
+    } else if fe.kind == tcb.FD_PROC_FB || fe.kind == tcb.FD_PROC_ACPI {
+        sz = lseekSmallProcSize(core, fe.kind)
     } else if fe.kind == tcb.FD_PROC_PCI {
         var tmp: [1]byte = [0; 1]
         sz = int(core.vfio.formatProcPciRange(mut &core.acpi, core.hhdmBase, mut &tmp, 0))
@@ -1761,7 +2059,7 @@ pub fn sysLseek(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u64
         sz = int(core.vfs.nodes()[int(fe.targetIdx)].size)
     } else if fe.kind == tcb.FD_MEMFD {
         sz = int(memfd.sizeOf(core, pm, int(fe.targetIdx)))
-    } else if (fe.kind == tcb.FD_LEXFS_FILE || fe.kind == tcb.FD_LEXFS_DIR) && whence != 2 {
+    } else if (fe.kind == tcb.FD_LEXFS_FILE || fe.kind == tcb.FD_LEXFS_DIR || fe.kind == tcb.FD_DEV_LEXLINK) && whence != 2 {
         sz = 0
     } else {
         return ~u64(21) // -EINVAL
@@ -1769,6 +2067,9 @@ pub fn sysLseek(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u64
     let res = applySeekOffset(fe.offset, sz, off, whence)
     if res < 0 {
         return ~u64(21) // -EINVAL
+    }
+    if u64(res) >= 0x1_0000_0000 {
+        return ~u64(74) // -EOVERFLOW
     }
     setFdOffset(core, pm, idx, int(fd), u32(res))
     return u64(res)
@@ -1811,6 +2112,7 @@ pub fn sysPipe2(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, pipefdV
             core.pipes[pSlot].isLocal = true
             core.pipes[pSlot].readers = 1
             core.pipes[pSlot].writers = 1
+            core.pipePeerHints[pSlot & pipe.PIPE_MASK] = 0
         }
         Err(_) {
             let _r1 = core.setFd(pm, idx, rfd, emptyFd())
@@ -1864,8 +2166,11 @@ pub fn sysDup(
     flags: u64,
     mode: int
 ): u64 {
+    if oldfd >= u64(tcb.MAX_FDS) {
+        return ~u64(8) // -EBADF
+    }
     var srcFe = core.getFd(pm, idx, int(oldfd))
-    if oldfd >= u64(tcb.MAX_FDS) || srcFe.kind == tcb.FD_NONE {
+    if srcFe.kind == tcb.FD_NONE {
         return ~u64(8) // -EBADF
     }
     if mode == 0 {
@@ -1903,8 +2208,11 @@ pub fn sysDup(
 }
 
 pub fn sysFcntl(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u64, cmd: u64, arg: u64): u64 {
+    if fd >= u64(tcb.MAX_FDS) {
+        return ~u64(8) // -EBADF
+    }
     var fe = core.getFd(pm, idx, int(fd))
-    if fd >= u64(tcb.MAX_FDS) || fe.kind == tcb.FD_NONE {
+    if fe.kind == tcb.FD_NONE {
         return ~u64(8) // -EBADF
     }
     if cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC {
@@ -1997,14 +2305,21 @@ pub fn sysGetcwd(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, bufVa:
 }
 
 pub fn sysFchdir(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u64): u64 {
+    if fd >= u64(tcb.MAX_FDS) {
+        return ~u64(8) // -EBADF
+    }
     let fe = core.getFd(pm, idx, int(fd))
-    if fd >= u64(tcb.MAX_FDS) || fe.kind == tcb.FD_NONE {
+    if fe.kind == tcb.FD_NONE {
         return ~u64(8) // -EBADF
     }
     if fe.kind == tcb.FD_VFS_DIR {
         let nodeIdx = int(fe.targetIdx)
         if nodeIdx < 0 || nodeIdx >= vfs.VFS_MAX_NODES || !core.vfs.nodes()[nodeIdx].used || !core.vfs.nodes()[nodeIdx].isDir {
             return ~u64(19) // -ENOTDIR
+        }
+        let fcNode = core.vfs.nodesRo()[nodeIdx]
+        if !vfs.dacCheck(core.tcbPtrRo(idx)[0].euid, core.tcbPtrRo(idx)[0].egid, fcNode.uid, fcNode.gid, fcNode.mode, 1) {
+            return ~u64(12) // -EACCES
         }
         let plen = int(core.vfs.nodes()[nodeIdx].pathLen)
         let cbuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys, 4096)
@@ -2057,6 +2372,10 @@ pub fn sysChdir(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, pathVa:
     if !core.vfs.nodes()[nodeIdx].isDir {
         return ~u64(19) // -ENOTDIR
     }
+    let cdNode = core.vfs.nodesRo()[nodeIdx]
+    if !vfs.dacCheck(core.tcbPtrRo(idx)[0].euid, core.tcbPtrRo(idx)[0].egid, cdNode.uid, cdNode.gid, cdNode.mode, 1) {
+        return ~u64(12) // -EACCES
+    }
     return if core.setTcbCwd(pm, idx, normSlice) { 0 } else { ~u64(11) }
 }
 
@@ -2068,10 +2387,32 @@ pub fn sysMkdir(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, dirfdU6
     }
     let normSlice = &normBuf[0..int(nlen)]
     if procfs.isSysPrefix(normSlice) { return ~u64(29) } // -EROFS
-    let rawPerm = u32(mode & 0x0fff)
-    let maskedPerm = if rawPerm == 0 { 0 } else { rawPerm & ~core.tcbPtr(idx)[0].umask }
-    let res = core.vfs.createDir(normSlice, maskedPerm)
-    return if res < 0 { 0 -% u64(-res) } else { 0 }
+    let pxRes = checkVfsParentPerm(core, idx, normSlice, 1) // X
+    if pxRes < 0 { return 0 -% u64(-pxRes) }
+    if core.vfs.find(normSlice) >= 0 { return ~u64(16) } // -EEXIST
+    let pRes = checkVfsParentPerm(core, idx, normSlice, 3) // W|X
+    if pRes < 0 { return 0 -% u64(-pRes) }
+    let maskedPerm = u32(mode & 0x0fff) & ~core.tcbPtr(idx)[0].umask
+    let res = core.vfs.createDir(normSlice, maskedPerm | vfs.S_IFDIR)
+    if res >= 0 {
+        core.vfs.nodes()[res].uid = core.tcbPtrRo(idx)[0].euid
+        core.vfs.nodes()[res].gid = core.tcbPtrRo(idx)[0].egid
+        return 0
+    }
+    return 0 -% u64(-res)
+}
+
+pub fn sysSymlink(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, linkPath: &[byte], target: &[byte]): u64 {
+    if procfs.isSysPrefix(linkPath) { return ~u64(29) } // -EROFS
+    let pRes = checkVfsParentPerm(core, idx, linkPath, 3) // W|X
+    if pRes < 0 { return 0 -% u64(-pRes) }
+    let sres = core.vfs.createSymlink(mut &core.pool, pm, linkPath, target)
+    if sres >= 0 {
+        core.vfs.nodes()[int(sres)].uid = core.tcbPtrRo(idx)[0].euid
+        core.vfs.nodes()[int(sres)].gid = core.tcbPtrRo(idx)[0].egid
+        return 0
+    }
+    return 0 -% u64(-int(sres))
 }
 
 pub fn sysChmod(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, dirfdU64: u64, pathVa: u64, mode: u64): u64 {
@@ -2081,23 +2422,111 @@ pub fn sysChmod(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, dirfdU6
         return 0 -% u64(-nlen)
     }
     let normSlice = &normBuf[0..int(nlen)]
+    let euid = core.tcbPtrRo(idx)[0].euid
     if isDevPath(normSlice) != tcb.FD_NONE {
-        return 0
+        return if euid == 0 { 0 } else { ~u64(0) } // -EPERM
     }
-    let res = core.vfs.chmod(normSlice, u32(mode & 0x0fff))
+    let nodeIdx = core.vfs.find(normSlice)
+    if nodeIdx < 0 { return ~u64(1) } // -ENOENT
+    if euid != 0 && euid != core.vfs.nodesRo()[nodeIdx].uid {
+        return ~u64(0) // -EPERM
+    }
+    let res = core.vfs.chmodNode(nodeIdx, u32(mode & 0x0fff))
     return if res < 0 { 0 -% u64(-res) } else { 0 }
 }
 
 pub fn sysFchmod(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u64, mode: u64): u64 {
+    if fd >= u64(tcb.MAX_FDS) {
+        return ~u64(8) // -EBADF
+    }
+    let fe = core.getFd(pm, idx, int(fd))
+    if fe.kind == tcb.FD_NONE {
+        return ~u64(8) // -EBADF
+    }
+    let euid = core.tcbPtrRo(idx)[0].euid
+    if fe.kind == tcb.FD_VFS_FILE || fe.kind == tcb.FD_VFS_DIR {
+        let nodeIdx = int(fe.targetIdx)
+        if nodeIdx < 0 || nodeIdx >= vfs.VFS_MAX_NODES || !core.vfs.nodesRo()[nodeIdx].used {
+            return ~u64(8)
+        }
+        if euid != 0 && euid != core.vfs.nodesRo()[nodeIdx].uid {
+            return ~u64(0) // -EPERM
+        }
+        let res = core.vfs.chmodNode(nodeIdx, u32(mode & 0x0fff))
+        return if res < 0 { 0 -% u64(-res) } else { 0 }
+    }
+    return if euid == 0 { 0 } else { ~u64(0) }
+}
+
+fn canChownNode(euid: u32, egid: u32, nodeUid: u32, nodeGid: u32, newUid: u32, newGid: u32): bool {
+    if euid == 0 { return true }
+    if euid != nodeUid { return false }
+    if newUid != 0xffff_ffff && newUid != nodeUid { return false }
+    if newGid != 0xffff_ffff && newGid != nodeGid && newGid != egid { return false }
+    return true
+}
+
+pub fn sysChown(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    idx: int,
+    dirfdU64: u64,
+    pathVa: u64,
+    newUidU64: u64,
+    newGidU64: u64,
+    followLast: bool
+): u64 {
+    let normBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(0) * 4096, 4096)
+    let nlen = resolveUserPathEx(core, pm, idx, dirfdU64, pathVa, followLast, normBuf)
+    if nlen < 0 {
+        return 0 -% u64(-nlen)
+    }
+    let normSlice = &normBuf[0..int(nlen)]
+    let euid = core.tcbPtrRo(idx)[0].euid
+    let egid = core.tcbPtrRo(idx)[0].egid
+    if isDevPath(normSlice) != tcb.FD_NONE {
+        return if euid == 0 { 0 } else { ~u64(0) }
+    }
+    let nodeIdx = core.vfs.find(normSlice)
+    if nodeIdx < 0 { return ~u64(1) } // -ENOENT
+    let newUid = u32(newUidU64 & 0xffff_ffff)
+    let newGid = u32(newGidU64 & 0xffff_ffff)
+    if (newUid != 0xffff_ffff && newUid >= 65536) || (newGid != 0xffff_ffff && newGid >= 65536) {
+        return ~u64(21) // -EINVAL
+    }
+    let nd = core.vfs.nodesRo()[nodeIdx]
+    if !canChownNode(euid, egid, nd.uid, nd.gid, newUid, newGid) {
+        return ~u64(0) // -EPERM
+    }
+    let res = core.vfs.chownNode(nodeIdx, newUid, newGid)
+    return if res < 0 { 0 -% u64(-res) } else { 0 }
+}
+
+pub fn sysFchown(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u64, newUidU64: u64, newGidU64: u64): u64 {
     let fe = core.getFd(pm, idx, int(fd))
     if fd >= u64(tcb.MAX_FDS) || fe.kind == tcb.FD_NONE {
         return ~u64(8) // -EBADF
     }
+    let newUid = u32(newUidU64 & 0xffff_ffff)
+    let newGid = u32(newGidU64 & 0xffff_ffff)
+    if (newUid != 0xffff_ffff && newUid >= 65536) || (newGid != 0xffff_ffff && newGid >= 65536) {
+        return ~u64(21) // -EINVAL
+    }
+    let euid = core.tcbPtrRo(idx)[0].euid
+    let egid = core.tcbPtrRo(idx)[0].egid
     if fe.kind == tcb.FD_VFS_FILE || fe.kind == tcb.FD_VFS_DIR {
-        let res = core.vfs.chmodNode(int(fe.targetIdx), u32(mode & 0x0fff))
+        let nodeIdx = int(fe.targetIdx)
+        if nodeIdx < 0 || nodeIdx >= vfs.VFS_MAX_NODES || !core.vfs.nodesRo()[nodeIdx].used {
+            return ~u64(8)
+        }
+        let nd = core.vfs.nodesRo()[nodeIdx]
+        if !canChownNode(euid, egid, nd.uid, nd.gid, newUid, newGid) {
+            return ~u64(0) // -EPERM
+        }
+        let res = core.vfs.chownNode(nodeIdx, newUid, newGid)
         return if res < 0 { 0 -% u64(-res) } else { 0 }
     }
-    return 0
+    return if euid == 0 { 0 } else { ~u64(0) }
 }
 
 pub fn sysTruncate(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, pathVa: u64, length: u64): u64 {
@@ -2114,6 +2543,10 @@ pub fn sysTruncate(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, path
     if nodeIdx < 0 {
         return ~u64(1) // -ENOENT
     }
+    let nd = core.vfs.nodesRo()[nodeIdx]
+    if !vfs.dacCheck(core.tcbPtrRo(idx)[0].euid, core.tcbPtrRo(idx)[0].egid, nd.uid, nd.gid, nd.mode, 2) {
+        return ~u64(12) // -EACCES
+    }
     let res = core.vfs.truncateTo(mut &core.pool, pm, nodeIdx, u32(length))
     if res == 0 {
         if core.execCachePhys != 0 { elf.invalidateExecCache(mut &core.pool, pm, mut &core.execCachePhys) }
@@ -2123,8 +2556,11 @@ pub fn sysTruncate(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, path
 }
 
 pub fn sysFtruncate(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u64, length: u64): u64 {
+    if fd >= u64(tcb.MAX_FDS) {
+        return ~u64(8) // -EBADF
+    }
     let fe = core.getFd(pm, idx, int(fd))
-    if fd >= u64(tcb.MAX_FDS) || fe.kind == tcb.FD_NONE {
+    if fe.kind == tcb.FD_NONE {
         return ~u64(8) // -EBADF
     }
     if fe.kind == tcb.FD_MEMFD {
@@ -2173,8 +2609,21 @@ pub fn sysRename(
     if isLexFsRoute(core, pm, oldSlice) || isLexFsRoute(core, pm, newSlice) {
         return ~u64(17) // -EXDEV
     }
-    if (flags & 1) != 0 && core.vfs.find(newSlice) >= 0 {
-        return ~u64(16) // -EEXIST
+    let oldPRes = checkVfsParentPerm(core, idx, oldSlice, 3) // W|X
+    if oldPRes < 0 { return 0 -% u64(-oldPRes) }
+    let newPRes = checkVfsParentPerm(core, idx, newSlice, 3) // W|X
+    if newPRes < 0 { return 0 -% u64(-newPRes) }
+    let oldNode = core.vfs.find(oldSlice)
+    if oldNode < 0 { return ~u64(1) } // -ENOENT
+    if !checkVfsStickyDelete(core, idx, int(oldPRes), core.vfs.nodesRo()[oldNode].uid) {
+        return ~u64(12) // -EACCES
+    }
+    let dstNode = core.vfs.find(newSlice)
+    if dstNode >= 0 {
+        if (flags & 1) != 0 { return ~u64(16) } // -EEXIST
+        if !checkVfsStickyDelete(core, idx, int(newPRes), core.vfs.nodesRo()[dstNode].uid) {
+            return ~u64(12) // -EACCES
+        }
     }
     let res = core.vfs.rename(mut &core.pool, pm, oldSlice, newSlice)
     if res == 0 {
@@ -2302,8 +2751,11 @@ pub fn sysIoctl(
     req: u64,
     arg: u64
 ): u64 {
+    if fd >= u64(tcb.MAX_FDS) {
+        return ~u64(8) // -EBADF
+    }
     var fe = core.getFd(pm, idx, int(fd))
-    if fd >= u64(tcb.MAX_FDS) || fe.kind == tcb.FD_NONE {
+    if fe.kind == tcb.FD_NONE {
         return ~u64(8) // -EBADF
     }
     let kind = fe.kind
@@ -2362,10 +2814,7 @@ pub fn sysIoctl(
         ring.putU32LE(mut &rdBuf, 0, avail)
         return if uaccess.copyToUser(mut &core.pool, pm, cr3, arg, &rdBuf) { 0 } else { ~u64(13) }
     }
-    if kind == tcb.FD_BLKDEV || kind == tcb.FD_BLKDEV_B || kind == tcb.FD_NVME_DEV || kind == tcb.FD_BLK3 {
-        if kind == tcb.FD_BLK3 && !blk3FdLive(core, fe) {
-            return ~u64(115) // -ESTALE (-116)
-        }
+    if kind == tcb.FD_BLKDEV || kind == tcb.FD_BLKDEV_B || kind == tcb.FD_NVME_DEV {
         if cmd == BLKGETSIZE64 {
             if arg == 0 {
                 return ~u64(13) // -EFAULT
@@ -2375,8 +2824,6 @@ pub fn sysIoctl(
                 blkdevBytes(core)
             } else if kind == tcb.FD_BLKDEV_B {
                 blkdevQueueBytes(&core.blkQueueB)
-            } else if kind == tcb.FD_BLK3 {
-                core.blk3.capacity(pm)
             } else {
                 core.nvme.numBlocks4k * 4096
             }
@@ -2386,8 +2833,7 @@ pub fn sysIoctl(
         if cmd == BLKSSZGET {
             if arg == 0 { return ~u64(13) }
             var ssBuf: [4]byte = [0; 4]
-            let ss = if kind == tcb.FD_BLK3 { core.blk3.sectorSize(pm) } else { u32(512) }
-            ring.putU32LE(mut &ssBuf, 0, ss)
+            ring.putU32LE(mut &ssBuf, 0, u32(512))
             return if uaccess.copyToUser(mut &core.pool, pm, cr3, arg, &ssBuf) { 0 } else { ~u64(13) }
         }
         return ~u64(24) // -ENOTTY
@@ -2449,6 +2895,12 @@ pub fn sysUnlink(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, dirfdU
     }
     let normSlice = &normBuf[0..int(nlen)]
     if procfs.isSysPrefix(normSlice) { return ~u64(29) } // -EROFS
+    let pRes = checkVfsParentPerm(core, idx, normSlice, 3) // W|X
+    if pRes < 0 { return 0 -% u64(-pRes) }
+    let tIdx = core.vfs.find(normSlice)
+    if tIdx >= 0 && !checkVfsStickyDelete(core, idx, int(pRes), core.vfs.nodesRo()[tIdx].uid) {
+        return ~u64(12) // -EACCES
+    }
     let expectDir = (flags & AT_REMOVEDIR) != 0
     let res = core.vfs.unlink(mut &core.pool, pm, normSlice, expectDir)
     if res == 0 {
@@ -2467,34 +2919,75 @@ pub fn sysUnlink(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, dirfdU
     return if res < 0 { 0 -% u64(-res) } else { 0 }
 }
 
-pub fn sysAccess(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, dirfdU64: u64, pathVa: u64, flags: u64): u64 {
+pub fn sysAccess(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, dirfdU64: u64, pathVa: u64, mode: u64, flags: u64): u64 {
+    if (mode & ~u64(7)) != 0 { return ~u64(21) } // -EINVAL
     let normBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(0) * 4096, 4096)
     let nlen = resolveUserPathEx(core, pm, idx, dirfdU64, pathVa, (flags & AT_SYMLINK_NOFOLLOW) == 0, normBuf)
     if nlen < 0 {
         return 0 -% u64(-nlen)
     }
     let normSlice = &normBuf[0..int(nlen)]
+    let wantBits = u32(mode & 7)
+    let euid = core.tcbPtrRo(idx)[0].euid
+    let egid = core.tcbPtrRo(idx)[0].egid
+    let caps = core.tcbPtrRo(idx)[0].caps
     let devKind = isDevPath(normSlice)
     let fbMinor = desktop_mod.fbMinorFromPath(normSlice)
-    if (devKind != tcb.FD_NONE && (devKind != tcb.FD_BLKDEV || core.blkQueue.ready) && (devKind != tcb.FD_BLKDEV_B || core.blkQueueB.ready) && (devKind != tcb.FD_NVME_DEV || core.nvme.ready) && (devKind != tcb.FD_BLK3 || core.blk3.attached) && (devKind != tcb.FD_DEV_FB0 || desktop_mod.fbHeadUsable(core, fbMinor)) && ((devKind != tcb.FD_PS2_RAW && devKind != tcb.FD_DEV_LEXLINK) || desktop_mod.available())) ||
-       uaccess.bytesEqStr(normSlice, "/dev/ptmx") ||
+    if devKind != tcb.FD_NONE {
+        if (devKind == tcb.FD_BLKDEV && !core.blkQueue.ready) ||
+           (devKind == tcb.FD_BLKDEV_B && !core.blkQueueB.ready) ||
+           (devKind == tcb.FD_NVME_DEV && !core.nvme.ready) ||
+           (devKind == tcb.FD_DEV_FB0 && !desktop_mod.fbHeadUsable(core, fbMinor)) ||
+           ((devKind == tcb.FD_PS2_RAW || devKind == tcb.FD_DEV_LEXLINK) && !desktop_mod.available()) {
+            return ~u64(1) // -ENOENT
+        }
+        if wantBits != 0 {
+            if devKind == tcb.FD_BLKDEV || devKind == tcb.FD_BLKDEV_B || devKind == tcb.FD_NVME_DEV {
+                if euid != 0 { return ~u64(12) }
+            } else if devKind == tcb.FD_PS2_RAW || devKind == tcb.FD_DEV_FB0 || devKind == tcb.FD_DEV_LEXLINK {
+                if euid != 0 && (caps & tcb.CAP_HW_VFIO) == 0 { return ~u64(12) }
+            }
+        }
+        return 0
+    }
+    if uaccess.bytesEqStr(normSlice, "/dev/ptmx") ||
        uaccess.bytesEqStr(normSlice, "/dev/pts") ||
-       pty.isSlotActive(core, pm, pty.parsePtsPath(normSlice)) ||
        uaccess.bytesEqStr(normSlice, "/proc/ffdc") ||
        uaccess.bytesEqStr(normSlice, "/proc/fb") ||
        uaccess.bytesEqStr(normSlice, "/proc/acpi") ||
        uaccess.bytesEqStr(normSlice, "/proc/pci") ||
        procfs.lookupPath(core, idx, normSlice).kind != procfs.PROC_MATCH_NONE ||
-       procfs.lookupSysPath(normSlice).kind != procfs.SYS_MATCH_NONE ||
-       core.vfs.find(normSlice) >= 0 {
+       procfs.lookupSysPath(normSlice).kind != procfs.SYS_MATCH_NONE {
+        return 0
+    }
+    let ptsIdx = pty.parsePtsPath(normSlice)
+    if ptsIdx >= 0 && pty.isSlotActive(core, pm, ptsIdx) {
+        if wantBits != 0 && euid != 0 {
+            var pUid: u32 = 0
+            var pGid: u32 = 0
+            if pty.getSlotOwner(core, pm, ptsIdx, mut &pUid, mut &pGid) && euid != pUid {
+                return ~u64(12) // -EACCES
+            }
+        }
+        return 0
+    }
+    let nodeIdx = core.vfs.find(normSlice)
+    if nodeIdx >= 0 {
+        let nd = core.vfs.nodesRo()[nodeIdx]
+        if !vfs.dacCheck(euid, egid, nd.uid, nd.gid, nd.mode, wantBits) {
+            return ~u64(12) // -EACCES
+        }
         return 0
     }
     return ~u64(1) // -ENOENT
 }
 
 pub fn sysGetdents64(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u64, dirpVa: u64, count: u64): u64 {
+    if fd >= u64(tcb.MAX_FDS) {
+        return ~u64(8) // -EBADF
+    }
     let fe = core.getFd(pm, idx, int(fd))
-    if fd >= u64(tcb.MAX_FDS) || fe.kind == tcb.FD_NONE {
+    if fe.kind == tcb.FD_NONE {
         return ~u64(8) // -EBADF
     }
     let feKind = fe.kind
@@ -2717,9 +3210,9 @@ pub fn readProcFfdc(
         let entryEnd = curOff + elen
         if entryEnd > off {
             let sOff = if off > curOff { off - curOff } else { 0 }
-            let rem = int(count) - copied
+            let remU = count - u64(copied)
             let avail = elen - sOff
-            let step = if rem < avail { rem } else { avail }
+            let step = if remU < u64(avail) { int(remU) } else { avail }
             if step > 0 {
                 if !uaccess.copyToUser(mut &core.pool, pm, cr3, userVa + u64(copied), &ebuf[sOff..(sOff + step)]) {
                     if copied > 0 { break }
@@ -2750,7 +3243,7 @@ fn copyProcSliceToUser(
         return 0
     }
     let avail = totalLen - off
-    let step = if int(count) < avail { int(count) } else { avail }
+    let step = if count < u64(avail) { int(count) } else { avail }
     if step <= 0 {
         return 0
     }
@@ -2957,7 +3450,7 @@ pub fn preadSysFile(
     if offset >= u64(totalLen) || count == 0 { return 0 }
     let off = int(offset)
     let avail = totalLen - off
-    let step = if int(count) < avail { int(count) } else { avail }
+    let step = if count < u64(avail) { int(count) } else { avail }
     if step <= 0 { return 0 }
     if !uaccess.copyToUser(mut &core.pool, pm, core.tcbPtr(idx)[0].regs.cr3, userVa, &sbuf[off..(off + step)]) {
         return ~u64(13) // -EFAULT
@@ -2991,18 +3484,25 @@ pub fn nvmeRwFromUser(
     if (startOff & 0xfff) == 0 && (userVa & 0xfff) == 0 {
         while done + 4096 <= toDo {
             let va = userVa + done
+            var physPage: u64 = 0
             if !isWrite {
                 let _d = vm.resolveDemandPage(mut &core.pool, pm, cr3, va, true, false)
                 let _ = vm.resolveCowPage(mut &core.pool, pm, cr3, va)
+                match vm.lookupUserWritablePage(pm, cr3, va) {
+                    Some(p) { physPage = p }
+                    None {
+                        if done > 0 { return done }
+                        return ~u64(13) // -EFAULT
+                    }
+                }
             } else {
                 let _ = vm.resolveDemandPage(mut &core.pool, pm, cr3, va, false, false)
-            }
-            var physPage: u64 = 0
-            match vm.lookupUserPage(pm, cr3, va) {
-                Some(p) { physPage = p }
-                None {
-                    if done > 0 { return done }
-                    return ~u64(13) // -EFAULT
+                match vm.lookupUserPage(pm, cr3, va) {
+                    Some(p) { physPage = p }
+                    None {
+                        if done > 0 { return done }
+                        return ~u64(13) // -EFAULT
+                    }
                 }
             }
             let blk = (startOff + done) / 4096
@@ -3244,11 +3744,11 @@ pub fn vfsWriteFromUser(
         outNewOff = startOff
         return 0
     }
-    let endPos = u64(startOff) + count
-    if endPos > u64(vfs.TMPFS_MAX_BYTES) {
+    if count > u64(vfs.TMPFS_MAX_BYTES) || u64(startOff) > u64(vfs.TMPFS_MAX_BYTES) - count {
         outNewOff = startOff
         return ~u64(27) // -ENOSPC
     }
+    let endPos = u64(startOff) + count
     let curSlot = core.activeSlot()
     if curSlot >= 0 {
         let mmIdx = core.fdOwner(curSlot)
@@ -3325,19 +3825,27 @@ fn blkdevRwQueueFromUser(
             var batchBytes: u64 = 0
             while batchCnt < 24 && done + batchBytes + 4096 <= toDo && (startOff + done + batchBytes + 4096) <= devBytes {
                 let va = userVa + done + batchBytes
+                var physPage: u64 = 0
                 if !isWrite {
                     let _d = vm.resolveDemandPage(pool, pm, cr3, va, true, false)
                     let _ = vm.resolveCowPage(pool, pm, cr3, va)
+                    match vm.lookupUserWritablePage(pm, cr3, va) {
+                        Some(p) { physPage = p }
+                        None {
+                            if batchCnt > 0 { break }
+                            if done > 0 { return done }
+                            return ~u64(13) // -EFAULT
+                        }
+                    }
                 } else {
                     let _ = vm.resolveDemandPage(pool, pm, cr3, va, false, false)
-                }
-                var physPage: u64 = 0
-                match vm.lookupUserPage(pm, cr3, va) {
-                    Some(p) { physPage = p }
-                    None {
-                        if batchCnt > 0 { break }
-                        if done > 0 { return done }
-                        return ~u64(13) // -EFAULT
+                    match vm.lookupUserPage(pm, cr3, va) {
+                        Some(p) { physPage = p }
+                        None {
+                            if batchCnt > 0 { break }
+                            if done > 0 { return done }
+                            return ~u64(13) // -EFAULT
+                        }
                     }
                 }
                 let sector512 = (startOff + done + batchBytes) / 512
@@ -3444,8 +3952,11 @@ pub fn sysStatfs(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, pathOr
     }
     var fsType: u64 = 0x01021994 // TMPFS_MAGIC
     if isFd {
+        if pathOrFd >= u64(tcb.MAX_FDS) {
+            return ~u64(8) // -EBADF
+        }
         let fe = core.getFd(pm, idx, int(pathOrFd))
-        if pathOrFd >= u64(tcb.MAX_FDS) || fe.kind == tcb.FD_NONE {
+        if fe.kind == tcb.FD_NONE {
             return ~u64(8) // -EBADF
         }
         let k = fe.kind

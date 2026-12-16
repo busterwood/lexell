@@ -9,6 +9,7 @@
 #define LEXLINK_MAX_HEADS 4
 #define LEXLINK_DESC_BYTES 32
 #define LEXLINK_FLAG_ALLOC 1u
+#define LEXLINK_FLAG_DETACH 2u
 
 struct lexlink_head_desc {
     uint32_t head_idx;

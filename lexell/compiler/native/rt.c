@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdarg.h>
 #include "lxlrt.h"
 
 typedef long i64;
@@ -237,6 +238,7 @@ static int str_eqn(const char* a, const char* b, size_t n) {
    the main heap's pool. */
 
 #define NCLASS 40
+#define ALIGNED_MARK 0xfe                /* a posix_memalign (>16B) block's class byte */
 #define LARGE_MARK 0xff                 /* a large block's class byte */
 static size_t class_size[NCLASS];
 #define CHUNK ((size_t)2 << 20)          /* a huge page (HUGE) */
@@ -596,12 +598,21 @@ void* malloc(size_t n) {
 }
 static size_t block_size(void* p) {
     size_t h = ((size_t*)p)[-1] & 0xff;
+    if (h == ALIGNED_MARK) {
+        size_t* base = ((size_t**)p)[-2];
+        return base[0] - (size_t)((char*)p - (char*)base);
+    }
     return h < NCLASS ? class_size[h] : ((size_t*)p)[-2] - 16;
 }
 static inline __attribute__((always_inline)) void free_h(rt_hp* hp, void* p) {
     size_t h = ((size_t*)p)[-1];
     int c = (int)(h & 0xff);
     if (__builtin_expect(c >= NCLASS, 0)) {
+        if (c == ALIGNED_MARK) {
+            size_t* base = ((size_t**)p)[-2];
+            SYS(S_MUNMAP, base, base[0], 0);
+            return;
+        }
         free_large(hp, (size_t*)((char*)p - 16));
         return;
     }
@@ -639,6 +650,11 @@ __attribute__((noinline)) static void heap_drain_remote(rt_hp* h) {
    block, or a block with a worker's tag (a worker's own, or one that came to the main thread with
    par.map's results). Only untagged blocks of the main thread take the short path. */
 __attribute__((noinline)) static void free_slow(void* p, size_t h) {
+    if ((h & 0xff) == ALIGNED_MARK) {
+        size_t* base = ((size_t**)p)[-2];
+        SYS(S_MUNMAP, base, base[0], 0);
+        return;
+    }
     if (rt_par_span) { RT_HOOK(free)(p, h); return; }   /* the pool's (worker or main thread) */
     free_large(&rt_mheap, (size_t*)((char*)p - 16));
 }
@@ -653,7 +669,7 @@ void* realloc(void* p, size_t n) {
     if (!p) return malloc(n);
     size_t have = block_size(p);
     if (n <= have) return p;
-    if ((((size_t*)p)[-1] & 0xff) >= NCLASS) {     /* a large block grows by moving its pages, not its bytes */
+    if ((((size_t*)p)[-1] & 0xff) == LARGE_MARK) {     /* a large block grows by moving its pages, not its bytes */
         size_t* k = (size_t*)((char*)p - 16);
         size_t m = (n + 16 + 4095) & ~(size_t)4095;
         if (m < n) return 0;
@@ -4674,7 +4690,14 @@ void rt_blocking(rt_dfn fn, void* a, const char* w) {
     rt_nopark(w);
     if (!rt_rq_head && !rt_nio && !rt_nheap && !rt_njobs && !rt_cc_timed()) { fn(a); return; }
     if (!rt_npool) rt_pool_start();
-    if (rt_npool < 0) { fn(a); return; }
+    if (rt_npool < 0) {
+        if (rt_rq_head) {
+            rt_enqueue(rt_cur);
+            rt_switch(rt_dequeue());
+        }
+        fn(a);
+        return;
+    }
     rt_job j = {fn, a, rt_errno, false, rt_cur, 0};
     rt_pool_lock();
     if (rt_jq_tail) rt_jq_tail->next = &j; else __atomic_store_n(&rt_jq, &j, __ATOMIC_RELAXED);
@@ -6091,4 +6114,1127 @@ void rt_str_drop_k(lxl_str s, int64_t k) {
     rt_rc_report = rt_rcs_print;
     rt_rcs[k][1][s.cap != 0]++;
     rt_str_drop(s);
+}
+
+/* ------------------------------------------------------------ static POSIX/Linux wrappers
+   Direct x86-64 Linux syscall wrappers so core OS, desktop, compiler, and CLI binaries link
+   100% statically with zero PT_INTERP. Each function is placed in its own section by
+   -ffunction-sections, so programs pay zero bytes for wrappers they do not reference. */
+
+enum {
+    S_FSTAT = 5, S_POLL = 7, S_PREAD64 = 17, S_PWRITE64 = 18, S_PIPE = 22,
+    S_RECVFROM = 45, S_UNAME = 63, S_FLOCK = 73, S_FSYNC = 74, S_FDATASYNC = 75,
+    S_FTRUNCATE = 77, S_LINK = 86, S_CHOWN = 92, S_UMASK = 95, S_SYSINFO = 99,
+    S_GETUID = 102, S_GETGID = 104, S_SETUID = 105, S_SETGID = 106,
+    S_GETEUID = 107, S_GETEGID = 108, S_SETSID = 112,
+    S_SETRESUID = 117, S_SETRESGID = 119, S_STATFS = 137,
+    S_SETPRIORITY = 141, S_CHROOT = 161,
+    S_INOTIFY_ADD_WATCH = 254, S_FALLOCATE = 285, S_INOTIFY_INIT1 = 294
+};
+
+int* __errno_location(void) { return rt_errno_at(); }
+
+/* ---- File / FD / FS */
+
+int open(const char* path, int flags, unsigned mode) {
+    unsigned m = ((flags & 0x40) || ((flags & 0x410000) == 0x410000)) ? mode : 0;
+    return (int)sysret(SYS(S_OPEN, path, flags, m));
+}
+i64 read(int fd, void* buf, size_t n) { return sysret(SYS(S_READ, fd, buf, n)); }
+i64 write(int fd, const void* buf, size_t n) { return sysret(SYS(S_WRITE, fd, buf, n)); }
+i64 lseek(int fd, i64 off, int whence) { return sysret(SYS(S_LSEEK, fd, off, whence)); }
+i64 pread(int fd, void* buf, size_t n, i64 off) { return sysret(SYS4(S_PREAD64, fd, buf, n, off)); }
+i64 pwrite(int fd, const void* buf, size_t n, i64 off) { return sysret(SYS4(S_PWRITE64, fd, buf, n, off)); }
+int fsync(int fd) { return (int)sysret(SYS(S_FSYNC, fd, 0, 0)); }
+int fdatasync(int fd) { return (int)sysret(SYS(S_FDATASYNC, fd, 0, 0)); }
+int posix_fallocate(int fd, i64 off, i64 len) {
+    if (off < 0 || len <= 0) return 22;   /* EINVAL */
+    if (off > 0x7fffffffffffffffLL - len) return 27;   /* EFBIG */
+    i64 r = SYS4(S_FALLOCATE, fd, 0, off, len);
+    if (r == -95) {   /* EOPNOTSUPP: fall back to zero-filling past EOF via pwrite */
+        struct kstat st;
+        i64 sr = SYS(S_FSTAT, fd, &st, 0);
+        if (sr < 0) return (int)-sr;
+        i64 end = off + len;
+        if (st.size < end) {
+            static const char zbuf[4096];
+            i64 pos = st.size > off ? st.size : off;
+            while (pos < end) {
+                i64 chunk = end - pos;
+                if (chunk > (i64)sizeof zbuf) chunk = (i64)sizeof zbuf;
+                i64 wr = SYS4(S_PWRITE64, fd, zbuf, chunk, pos);
+                if (wr < 0) {
+                    if (wr == -4) continue;   /* EINTR */
+                    return (int)-wr;
+                }
+                if (wr == 0) return 28;       /* ENOSPC */
+                pos += wr;
+            }
+        }
+        return 0;
+    }
+    return r < 0 ? (int)-r : 0;
+}
+int ioctl(int fd, unsigned long req, i64 arg) { return (int)sysret(SYS(S_IOCTL, fd, req, arg)); }
+int fcntl(int fd, int cmd, i64 arg) { return (int)sysret(SYS(S_FCNTL, fd, cmd, arg)); }
+int link(const char* oldp, const char* newp) { return (int)sysret(SYS(S_LINK, oldp, newp, 0)); }
+int access(const char* path, int mode) { return (int)sysret(SYS(S_ACCESS, path, mode, 0)); }
+int chown(const char* path, unsigned uid, unsigned gid) { return (int)sysret(SYS(S_CHOWN, path, uid, gid)); }
+int chroot(const char* path) { return (int)sysret(SYS(S_CHROOT, path, 0, 0)); }
+unsigned umask(unsigned mask) { return (unsigned)SYS(S_UMASK, mask, 0, 0); }
+int pipe(int fds[2]) { return (int)sysret(SYS(S_PIPE, fds, 0, 0)); }
+int dup2(int oldfd, int newfd) { return (int)sysret(SYS(S_DUP2, oldfd, newfd, 0)); }
+int flock(int fd, int op) { return (int)sysret(SYS(S_FLOCK, fd, op, 0)); }
+int fstat(int fd, void* st) { return (int)sysret(SYS(S_FSTAT, fd, st, 0)); }
+int ftruncate(int fd, i64 len) { return (int)sysret(SYS(S_FTRUNCATE, fd, len, 0)); }
+int inotify_init1(int flags) { return (int)sysret(SYS(S_INOTIFY_INIT1, flags, 0, 0)); }
+int inotify_add_watch(int fd, const char* path, uint32_t mask) {
+    return (int)sysret(SYS(S_INOTIFY_ADD_WATCH, fd, path, mask));
+}
+
+struct u_statfs {
+    i64 f_type, f_bsize;
+    u64 f_blocks, f_bfree, f_bavail, f_files, f_ffree;
+    int f_fsid[2];
+    i64 f_namelen, f_frsize, f_flags, f_spare[4];
+};
+struct u_statvfs {
+    u64 f_bsize, f_frsize, f_blocks, f_bfree, f_bavail, f_files, f_ffree, f_favail, f_fsid, f_flag, f_namemax;
+    int __f_spare[6];
+};
+_Static_assert(sizeof(struct u_statfs) == 120, "linux statfs size");
+_Static_assert(sizeof(struct u_statvfs) == 112, "linux statvfs size");
+
+int statvfs(const char* path, void* out) {
+    struct u_statfs k;
+    i64 r = sysret(SYS(S_STATFS, path, &k, 0));
+    if (r < 0) return -1;
+    struct u_statvfs* v = (struct u_statvfs*)out;
+    memset(v, 0, sizeof *v);
+    v->f_bsize = (u64)k.f_bsize;
+    v->f_frsize = k.f_frsize ? (u64)k.f_frsize : (u64)k.f_bsize;
+    v->f_blocks = k.f_blocks;
+    v->f_bfree = k.f_bfree;
+    v->f_bavail = k.f_bavail;
+    v->f_files = k.f_files;
+    v->f_ffree = k.f_ffree;
+    v->f_favail = k.f_ffree;
+    v->f_fsid = (u64)(unsigned)k.f_fsid[0] | ((u64)(unsigned)k.f_fsid[1] << 32);
+    v->f_flag = (u64)k.f_flags;
+    v->f_namemax = (u64)k.f_namelen;
+    return 0;
+}
+
+static int rt_shm_path(const char* name, char* buf, size_t bufsz) {
+    if (!name) return -1;
+    while (*name == '/') name++;
+    size_t n = strlen(name);
+    if (n == 0 || n + 10 > bufsz) return -1;
+    if (strchr(name, '/') != 0) return -1;
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) return -1;
+    memcpy(buf, "/dev/shm/", 9);
+    memcpy(buf + 9, name, n + 1);
+    return 0;
+}
+int shm_open(const char* name, int oflag, unsigned mode) {
+    char p[512];
+    if (rt_shm_path(name, p, sizeof p) < 0) { rt_errno = 22; return -1; }
+    return open(p, oflag | 0x80000 | 0x20000, mode);   /* O_CLOEXEC | O_NOFOLLOW */
+}
+int shm_unlink(const char* name) {
+    char p[512];
+    if (rt_shm_path(name, p, sizeof p) < 0) { rt_errno = 22; return -1; }
+    return unlink(p);
+}
+
+/* ---- Memory / Proc / Sys / Creds */
+
+void* mmap(void* addr, size_t len, int prot, int flags, int fd, i64 off) {
+    i64 r = sys6(S_MMAP, (i64)addr, (i64)len, prot, flags, fd, off);
+    if (r < 0 && r > -4096) { rt_errno = (int)-r; return (void*)-1; }
+    return (void*)r;
+}
+int munmap(void* addr, size_t len) { return (int)sysret(SYS(S_MUNMAP, addr, len, 0)); }
+
+int posix_memalign(void** memptr, size_t align, size_t size) {
+    if (align < sizeof(void*) || (align & (align - 1)) != 0) return 22;  /* EINVAL */
+    if (align <= 16) {
+        void* p = malloc(size ? size : 1);
+        if (!p) return 12;   /* ENOMEM */
+        *memptr = p;
+        return 0;
+    }
+    size_t pad = align >= 32 ? align : 32;
+    if (pad > ~(size_t)0 - 24 - 4095 || size > ~(size_t)0 - pad - 24 - 4095) return 12;
+    size_t total = (size + pad + 24 + 4095) & ~(size_t)4095;
+    if (total < size) return 12;
+    i64 r = sys6(S_MMAP, 0, (i64)total, 3, 0x22, -1, 0);   /* PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS */
+    if (r < 0 && r > -4096) return 12;
+    size_t* base = (size_t*)r;
+    base[0] = total;
+    uintptr_t p = ((uintptr_t)base + 24 + align - 1) & ~(align - 1);
+    ((size_t**)p)[-2] = base;
+    ((size_t*)p)[-1] = ALIGNED_MARK;
+    *memptr = (void*)p;
+    return 0;
+}
+
+int fork(void) {
+    if (rt_n_libc[4]) return ((int (*)(void))rt_n_libc[4])();
+    return (int)sysret(SYS(S_FORK, 0, 0, 0));
+}
+int setsid(void) { return (int)sysret(SYS(S_SETSID, 0, 0, 0)); }
+int waitpid(int pid, int* status, int options) {
+    return (int)sysret(SYS4(S_WAIT4, pid, status, options, 0));
+}
+int kill(int pid, int sig) { return (int)sysret(SYS(S_KILL, pid, sig, 0)); }
+long syscall(long n, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5, i64 a6) {
+    return sysret(sys6(n, a1, a2, a3, a4, a5, a6));
+}
+int uname(void* buf) { return (int)sysret(SYS(S_UNAME, buf, 0, 0)); }
+uint32_t getuid(void) { return (uint32_t)SYS(S_GETUID, 0, 0, 0); }
+uint32_t geteuid(void) { return (uint32_t)SYS(S_GETEUID, 0, 0, 0); }
+uint32_t getgid(void) { return (uint32_t)SYS(S_GETGID, 0, 0, 0); }
+uint32_t getegid(void) { return (uint32_t)SYS(S_GETEGID, 0, 0, 0); }
+int setuid(uint32_t u) { return (int)sysret(SYS(S_SETUID, u, 0, 0)); }
+int setgid(uint32_t g) { return (int)sysret(SYS(S_SETGID, g, 0, 0)); }
+int setresuid(uint32_t r, uint32_t e, uint32_t s) { return (int)sysret(SYS(S_SETRESUID, r, e, s)); }
+int setresgid(uint32_t r, uint32_t e, uint32_t s) { return (int)sysret(SYS(S_SETRESGID, r, e, s)); }
+int prctl(int opt, u64 a2, u64 a3, u64 a4, u64 a5) {
+    return (int)sysret(sys6(S_PRCTL, opt, (i64)a2, (i64)a3, (i64)a4, (i64)a5, 0));
+}
+int setpriority(int which, uint32_t who, int prio) {
+    return (int)sysret(SYS(S_SETPRIORITY, which, who, prio));
+}
+int getrlimit(int res, void* rlim) { return (int)sysret(SYS(S_GETRLIMIT, res, rlim, 0)); }
+int setrlimit(int res, const void* rlim) { return (int)sysret(SYS(S_SETRLIMIT, res, rlim, 0)); }
+i64 getrandom(void* buf, size_t n, unsigned flags) { return sysret(SYS(S_GETRANDOM, buf, n, flags)); }
+int execve(const char* path, char* const argv[], char* const envp[]) {
+    return (int)sysret(SYS(S_EXECVE, path, argv, envp));
+}
+int execv(const char* path, char* const argv[]) {
+    return execve(path, argv, rt_env_now());
+}
+int execvp(const char* file, char* const argv[]) {
+    if (!file || !*file) { rt_errno = 2; return -1; }
+    if (strchr(file, '/')) return execve(file, argv, rt_env_now());
+    const char* path = getenv("PATH");
+    if (!path) path = "/bin:/usr/bin";
+    size_t flen = strlen(file);
+    char buf[4096];
+    int saved_err = 2;   /* ENOENT */
+    const char* p = path;
+    for (;;) {
+        const char* c = strchr(p, ':');
+        size_t dlen = c ? (size_t)(c - p) : strlen(p);
+        if (dlen + 1 + flen + 1 <= sizeof buf) {
+            if (dlen == 0) {
+                memcpy(buf, file, flen + 1);
+            } else {
+                memcpy(buf, p, dlen);
+                buf[dlen] = '/';
+                memcpy(buf + dlen + 1, file, flen + 1);
+            }
+            i64 r = SYS(S_EXECVE, buf, argv, rt_env_now());
+            int e = (int)-r;
+            if (e != 2 && e != 20) saved_err = e;   /* keep non-ENOENT/ENOTDIR error */
+        }
+        if (!c) break;
+        p = c + 1;
+    }
+    rt_errno = saved_err;
+    return -1;
+}
+int execl(const char* path, const char* arg0, ...) {
+    char* stk[128];
+    int n = 0;
+    stk[n++] = (char*)arg0;
+    va_list ap;
+    va_start(ap, arg0);
+    while (arg0 && n < 127) {
+        char* a = va_arg(ap, char*);
+        stk[n++] = a;
+        if (!a) break;
+    }
+    va_end(ap);
+    stk[n < 128 ? n : 127] = 0;
+    return execve(path, stk, rt_env_now());
+}
+__attribute__((noreturn)) void _exit(int code) { sys_exit(code); }
+
+struct u_sysinfo {
+    i64 uptime;
+    u64 loads[3];
+    u64 totalram, freeram, sharedram, bufferram, totalswap, freeswap;
+    uint16_t procs, pad;
+    u64 totalhigh, freehigh;
+    uint32_t mem_unit;
+    char _f[20];
+};
+long sysconf(int name) {
+    switch (name) {
+    case 0: return 2097152;        /* _SC_ARG_MAX */
+    case 1: {                      /* _SC_CHILD_MAX */
+        u64 rl[2];
+        if (SYS(S_GETRLIMIT, 6, rl, 0) == 0 && rl[0] != ~(u64)0) return (long)rl[0];
+        return 4096;
+    }
+    case 2: return 100;            /* _SC_CLK_TCK */
+    case 4: {                      /* _SC_OPEN_MAX */
+        u64 rl[2];
+        if (SYS(S_GETRLIMIT, 7, rl, 0) == 0 && rl[0] != ~(u64)0) return (long)rl[0];
+        return 1024;
+    }
+    case 30: return 4096;          /* _SC_PAGESIZE / _SC_PAGE_SIZE */
+    case 43: return 2048;          /* _SC_LINE_MAX */
+    case 69: return 1024;          /* _SC_GETGR_R_SIZE_MAX */
+    case 70: return 1024;          /* _SC_GETPW_R_SIZE_MAX */
+    case 71: return 256;           /* _SC_LOGIN_NAME_MAX */
+    case 83:                       /* _SC_NPROCESSORS_CONF */
+    case 84: {                     /* _SC_NPROCESSORS_ONLN */
+        int n = rt_ncpu();
+        return n > 0 ? n : 1;
+    }
+    case 85:                       /* _SC_PHYS_PAGES */
+    case 86: {                     /* _SC_AVPHYS_PAGES */
+        struct u_sysinfo si;
+        if (sysret(SYS(S_SYSINFO, &si, 0, 0)) < 0) return -1;
+        u64 unit = si.mem_unit ? si.mem_unit : 1;
+        u64 v = (name == 85 ? si.totalram : si.freeram);
+        return (long)((v * unit) >> 12);
+    }
+    case 180: return 64;           /* _SC_HOST_NAME_MAX */
+    default:
+        rt_errno = 22;
+        return -1;
+    }
+}
+
+/* ---- IPC / Net / Event */
+
+int socket(int domain, int ty, int proto) { return (int)sysret(SYS(S_SOCKET, domain, ty, proto)); }
+int bind(int fd, const void* sa, unsigned len) { return (int)sysret(SYS(S_BIND, fd, sa, len)); }
+int listen(int fd, int backlog) { return (int)sysret(SYS(S_LISTEN, fd, backlog, 0)); }
+int accept4(int fd, void* sa, unsigned* len, int flags) {
+    return (int)sysret(SYS4(S_ACCEPT4, fd, sa, len, flags));
+}
+int connect(int fd, const void* sa, unsigned len) { return (int)sysret(SYS(S_CONNECT, fd, sa, len)); }
+int setsockopt(int fd, int level, int name, const void* val, unsigned len) {
+    return (int)sysret(sys6(S_SETSOCKOPT, fd, level, name, (i64)val, len, 0));
+}
+int getsockopt(int fd, int level, int name, void* val, unsigned* len) {
+    return (int)sysret(sys6(S_GETSOCKOPT, fd, level, name, (i64)val, (i64)len, 0));
+}
+int getsockname(int fd, void* sa, unsigned* len) { return (int)sysret(SYS(S_GETSOCKNAME, fd, sa, len)); }
+i64 sendto(int fd, const void* buf, size_t n, int flags, const void* sa, unsigned salen) {
+    return sysret(sys6(S_SENDTO, fd, (i64)buf, (i64)n, flags, (i64)sa, salen));
+}
+i64 send(int fd, const void* buf, size_t n, int flags) { return sendto(fd, buf, n, flags, 0, 0); }
+i64 recvfrom(int fd, void* buf, size_t n, int flags, void* sa, unsigned* salen) {
+    return sysret(sys6(S_RECVFROM, fd, (i64)buf, (i64)n, flags, (i64)sa, (i64)salen));
+}
+i64 recv(int fd, void* buf, size_t n, int flags) { return recvfrom(fd, buf, n, flags, 0, 0); }
+int poll(void* fds, unsigned long nfds, int timeout) { return (int)sysret(SYS(S_POLL, fds, nfds, timeout)); }
+int epoll_create1(int flags) { return (int)sysret(SYS(S_EPOLL_CREATE1, flags, 0, 0)); }
+int epoll_ctl(int epfd, int op, int fd, void* ev) { return (int)sysret(SYS4(S_EPOLL_CTL, epfd, op, fd, ev)); }
+int epoll_wait(int epfd, void* evs, int maxev, int timeout) {
+    return (int)sysret(SYS4(S_EPOLL_WAIT, epfd, evs, maxev, timeout));
+}
+int eventfd(unsigned initval, int flags) { return (int)sysret(SYS(S_EVENTFD2, initval, flags, 0)); }
+int eventfd_read(int fd, uint64_t* value) {
+    i64 r = sysret(SYS(S_READ, fd, value, 8));
+    return r == 8 ? 0 : -1;
+}
+int eventfd_write(int fd, uint64_t value) {
+    i64 r = sysret(SYS(S_WRITE, fd, &value, 8));
+    return r == 8 ? 0 : -1;
+}
+
+/* ---- TTY / PTY */
+
+int tcgetattr(int fd, void* t) { return (int)sysret(SYS(S_IOCTL, fd, 0x5401UL, t)); }
+int tcsetattr(int fd, int how, const void* t) {
+    unsigned long req;
+    if (how == 0) req = 0x5402UL;         /* TCSETS */
+    else if (how == 1) req = 0x5403UL;    /* TCSETSW */
+    else if (how == 2) req = 0x5404UL;    /* TCSETSF */
+    else { rt_errno = 22; return -1; }
+    return (int)sysret(SYS(S_IOCTL, fd, req, t));
+}
+void cfmakeraw(void* tp) {
+    uint32_t* f = (uint32_t*)tp;
+    f[0] &= ~(0x1u | 0x2u | 0x8u | 0x20u | 0x40u | 0x80u | 0x100u | 0x400u);
+    f[1] &= ~0x1u;
+    f[3] &= ~(0x8u | 0x40u | 0x2u | 0x1u | 0x8000u);
+    f[2] &= ~(0x30u | 0x100u);
+    f[2] |= 0x30u;
+    ((uint8_t*)tp)[17 + 6] = 1;           /* VMIN = 1 */
+    ((uint8_t*)tp)[17 + 5] = 0;           /* VTIME = 0 */
+}
+int posix_openpt(int flags) { return (int)sysret(SYS(S_OPEN, "/dev/ptmx", flags, 0)); }
+int grantpt(int fd) { (void)fd; return 0; }
+int unlockpt(int fd) {
+    int unlock = 0;
+    return (int)sysret(SYS(S_IOCTL, fd, 0x40045431UL, &unlock));   /* TIOCSPTLCK */
+}
+int ptsname_r(int fd, char* buf, size_t buflen) {
+    unsigned pty = 0;
+    i64 r = SYS(S_IOCTL, fd, 0x80045430UL, &pty);                  /* TIOCGPTN */
+    if (r < 0) { rt_errno = (int)-r; return (int)-r; }
+    char tmp[32];
+    memcpy(tmp, "/dev/pts/", 9);
+    char rev[16];
+    int n = 0;
+    unsigned v = pty;
+    do { rev[n++] = (char)('0' + (v % 10)); v /= 10; } while (v);
+    for (int i = 0; i < n; i++) tmp[9 + i] = rev[n - 1 - i];
+    size_t len = (size_t)(9 + n);
+    tmp[len] = 0;
+    if (len + 1 > buflen) { rt_errno = 34; return 34; }            /* ERANGE */
+    memcpy(buf, tmp, len + 1);
+    return 0;
+}
+
+/* ---- User database (/etc/passwd) */
+
+struct u_passwd {
+    char* pw_name;
+    char* pw_passwd;
+    uint32_t pw_uid;
+    uint32_t pw_gid;
+    char* pw_gecos;
+    char* pw_dir;
+    char* pw_shell;
+};
+_Static_assert(sizeof(struct u_passwd) == 48, "linux passwd size");
+
+static struct u_passwd rt_pw_res;
+static char rt_pw_line[1024];
+
+static int rt_pw_parse(char* line, struct u_passwd* out) {
+    char* f[7];
+    int nf = 0;
+    char* p = line;
+    f[nf++] = p;
+    while (*p && nf < 7) {
+        if (*p == ':') { *p = 0; f[nf++] = p + 1; }
+        p++;
+    }
+    if (nf != 7 || !*f[0]) return 0;
+    uint32_t uid = 0, gid = 0;
+    const char* s = f[2];
+    if (!*s) return 0;
+    while (*s >= '0' && *s <= '9') uid = uid * 10 + (uint32_t)(*s++ - '0');
+    if (*s) return 0;
+    s = f[3];
+    if (!*s) return 0;
+    while (*s >= '0' && *s <= '9') gid = gid * 10 + (uint32_t)(*s++ - '0');
+    if (*s) return 0;
+    out->pw_name = f[0];
+    out->pw_passwd = f[1];
+    out->pw_uid = uid;
+    out->pw_gid = gid;
+    out->pw_gecos = f[4];
+    out->pw_dir = f[5];
+    out->pw_shell = f[6];
+    return 1;
+}
+
+static struct u_passwd* rt_pw_fallback(int by_uid, uint32_t uid, const char* name) {
+    const char* def = 0;
+    if ((by_uid && uid == 0) || (!by_uid && name && strcmp(name, "root") == 0))
+        def = "root:x:0:0:root:/root:/bin/sh";
+    else if ((by_uid && uid == 1000) || (!by_uid && name && strcmp(name, "lex") == 0))
+        def = "lex:x:1000:1000:lex:/home/lex:/bin/sh";
+    if (!def) return 0;
+    size_t n = strlen(def);
+    memcpy(rt_pw_line, def, n + 1);
+    return rt_pw_parse(rt_pw_line, &rt_pw_res) ? &rt_pw_res : 0;
+}
+
+static struct u_passwd* rt_pw_scan(int by_uid, uint32_t uid, const char* name) {
+    i64 fd = SYS(S_OPEN, "/etc/passwd", 0x80000, 0);
+    if (fd < 0) return rt_pw_fallback(by_uid, uid, name);
+    char buf[4096];
+    size_t llen = 0;
+    int skip = 0;
+    for (;;) {
+        i64 n = SYS(S_READ, fd, buf, sizeof buf);
+        if (n <= 0) break;
+        for (i64 i = 0; i < n; i++) {
+            char c = buf[i];
+            if (c == '\n') {
+                if (!skip && llen > 0) {
+                    if (rt_pw_line[llen - 1] == '\r') llen--;
+                    rt_pw_line[llen] = 0;
+                    if (rt_pw_line[0] != '#' && rt_pw_parse(rt_pw_line, &rt_pw_res)) {
+                        if ((by_uid && rt_pw_res.pw_uid == uid) ||
+                            (!by_uid && name && strcmp(rt_pw_res.pw_name, name) == 0)) {
+                            SYS(S_CLOSE, fd, 0, 0);
+                            return &rt_pw_res;
+                        }
+                    }
+                }
+                llen = 0;
+                skip = 0;
+            } else if (!skip) {
+                if (llen + 1 < sizeof rt_pw_line) rt_pw_line[llen++] = c;
+                else skip = 1;
+            }
+        }
+    }
+    if (!skip && llen > 0) {
+        if (rt_pw_line[llen - 1] == '\r') llen--;
+        rt_pw_line[llen] = 0;
+        if (rt_pw_line[0] != '#' && rt_pw_parse(rt_pw_line, &rt_pw_res)) {
+            if ((by_uid && rt_pw_res.pw_uid == uid) ||
+                (!by_uid && name && strcmp(rt_pw_res.pw_name, name) == 0)) {
+                SYS(S_CLOSE, fd, 0, 0);
+                return &rt_pw_res;
+            }
+        }
+    }
+    SYS(S_CLOSE, fd, 0, 0);
+    return 0;
+}
+
+void* getpwuid(uint32_t uid) { return rt_pw_scan(1, uid, 0); }
+void* getpwnam(const char* name) { return name ? rt_pw_scan(0, 0, name) : 0; }
+
+static int rt_pw_fd = -1;
+static char rt_pw_ebuf[4096];
+static i64 rt_pw_epos, rt_pw_elen;
+static int rt_pw_fb_idx;
+
+void endpwent(void) {
+    if (rt_pw_fd >= 0) { SYS(S_CLOSE, rt_pw_fd, 0, 0); rt_pw_fd = -1; }
+    rt_pw_epos = rt_pw_elen = 0;
+    rt_pw_fb_idx = 0;
+}
+void setpwent(void) {
+    endpwent();
+    rt_pw_fd = (int)SYS(S_OPEN, "/etc/passwd", 0x80000, 0);
+}
+void* getpwent(void) {
+    if (rt_pw_fd < 0) {
+        if (rt_pw_fb_idx == 0) {
+            rt_pw_fd = (int)SYS(S_OPEN, "/etc/passwd", 0x80000, 0);
+            if (rt_pw_fd < 0) { rt_pw_fb_idx = 1; return rt_pw_fallback(1, 0, 0); }
+        } else if (rt_pw_fb_idx == 1) {
+            rt_pw_fb_idx = 2; return rt_pw_fallback(1, 1000, 0);
+        } else {
+            return 0;
+        }
+    }
+    for (;;) {
+        size_t llen = 0;
+        int got_any = 0, skip = 0;
+        for (;;) {
+            if (rt_pw_epos >= rt_pw_elen) {
+                rt_pw_elen = SYS(S_READ, rt_pw_fd, rt_pw_ebuf, sizeof rt_pw_ebuf);
+                rt_pw_epos = 0;
+                if (rt_pw_elen <= 0) break;
+            }
+            char c = rt_pw_ebuf[rt_pw_epos++];
+            got_any = 1;
+            if (c == '\n') break;
+            if (!skip) {
+                if (llen + 1 < sizeof rt_pw_line) rt_pw_line[llen++] = c;
+                else skip = 1;
+            }
+        }
+        if (!got_any && llen == 0) return 0;
+        if (!skip && llen > 0) {
+            if (rt_pw_line[llen - 1] == '\r') llen--;
+            rt_pw_line[llen] = 0;
+            if (rt_pw_line[0] != '#' && rt_pw_parse(rt_pw_line, &rt_pw_res)) return &rt_pw_res;
+        }
+    }
+}
+
+/* ---- getifaddrs / freeifaddrs (AF_NETLINK NETLINK_ROUTE) */
+
+struct u_ifaddrs {
+    struct u_ifaddrs* ifa_next;
+    char* ifa_name;
+    unsigned int ifa_flags;
+    void* ifa_addr;
+    void* ifa_netmask;
+    void* ifa_ifu;
+    void* ifa_data;
+};
+_Static_assert(sizeof(struct u_ifaddrs) == 56, "linux ifaddrs size");
+
+struct rt_nlhdr { uint32_t len; uint16_t type, flags; uint32_t seq, pid; };
+struct rt_ifinfo { uint8_t fam, pad; uint16_t type; int32_t idx; uint32_t flags, change; };
+struct rt_ifaddr { uint8_t fam, prefixlen, flags, scope; uint32_t idx; };
+struct rt_rta { uint16_t len, type; };
+struct rt_sin4 { uint16_t fam, port; uint8_t addr[4]; uint8_t zero[8]; };
+struct rt_sin6 { uint16_t fam, port; uint32_t flow; uint8_t addr[16]; uint32_t scope; };
+
+struct rt_ifnode {
+    struct u_ifaddrs pub;
+    union { struct rt_sin4 v4; struct rt_sin6 v6; } addr;
+    union { struct rt_sin4 v4; struct rt_sin6 v6; } mask;
+    char name[32];
+};
+
+static void rt_prefix_mask(uint8_t* dst, int nbytes, int prefix) {
+    memset(dst, 0, (size_t)nbytes);
+    for (int i = 0; i < nbytes && prefix > 0; i++) {
+        int bits = prefix >= 8 ? 8 : prefix;
+        dst[i] = (uint8_t)(0xffu << (8 - bits));
+        prefix -= bits;
+    }
+}
+
+void freeifaddrs(void* ifa) {
+    struct u_ifaddrs* p = (struct u_ifaddrs*)ifa;
+    while (p) {
+        struct u_ifaddrs* nx = p->ifa_next;
+        free(p);
+        p = nx;
+    }
+}
+
+struct rt_iflink { int idx; unsigned flags; char name[32]; };
+
+int getifaddrs(void** ifap) {
+    *ifap = 0;
+    int fd = (int)SYS(S_SOCKET, 16, 2 | 0x80000, 0);   /* AF_NETLINK, SOCK_DGRAM|SOCK_CLOEXEC, NETLINK_ROUTE */
+    if (fd < 0) return 0;   /* non-netlink kernel: empty list cleanly */
+
+    struct rt_iflink* links = malloc(128 * sizeof *links);
+    uint8_t* rbuf = malloc(16384);
+    if (!links || !rbuf) {
+        free(links);
+        free(rbuf);
+        SYS(S_CLOSE, fd, 0, 0);
+        rt_errno = 12;
+        return -1;
+    }
+    int nlinks = 0;
+
+    /* Pass 1: RTM_GETLINK (18) to map ifindex -> name + flags */
+    struct { struct rt_nlhdr nh; struct rt_ifinfo ifi; } lreq;
+    memset(&lreq, 0, sizeof lreq);
+    lreq.nh.len = sizeof lreq;
+    lreq.nh.type = 18;           /* RTM_GETLINK */
+    lreq.nh.flags = 1 | 768;     /* NLM_F_REQUEST | NLM_F_DUMP */
+    lreq.nh.seq = 1;
+    if (sys6(S_SENDTO, fd, (i64)&lreq, sizeof lreq, 0, 0, 0) > 0) {
+        int done = 0;
+        while (!done) {
+            i64 n = sys6(S_RECVFROM, fd, (i64)rbuf, 16384, 0, 0, 0);
+            if (n <= 0) break;
+            size_t off = 0;
+            while (off + sizeof(struct rt_nlhdr) <= (size_t)n) {
+                struct rt_nlhdr* nh = (struct rt_nlhdr*)(rbuf + off);
+                if (nh->len < sizeof(struct rt_nlhdr) || off + nh->len > (size_t)n) { done = 1; break; }
+                if (nh->type == 3 || nh->type == 2) { done = 1; break; }   /* NLMSG_DONE / ERROR */
+                if (nh->type == 16 && nh->len >= sizeof(struct rt_nlhdr) + sizeof(struct rt_ifinfo) && nlinks < 128) {
+                    struct rt_ifinfo* ifi = (struct rt_ifinfo*)(rbuf + off + sizeof(struct rt_nlhdr));
+                    size_t aoff = off + sizeof(struct rt_nlhdr) + sizeof(struct rt_ifinfo);
+                    size_t aend = off + nh->len;
+                    links[nlinks].idx = ifi->idx;
+                    links[nlinks].flags = ifi->flags;
+                    links[nlinks].name[0] = 0;
+                    while (aoff + 4 <= aend) {
+                        struct rt_rta* rta = (struct rt_rta*)(rbuf + aoff);
+                        if (rta->len < 4 || aoff + rta->len > aend) break;
+                        if (rta->type == 3) {   /* IFLA_IFNAME */
+                            size_t sl = rta->len - 4;
+                            if (sl >= sizeof links[nlinks].name) sl = sizeof links[nlinks].name - 1;
+                            memcpy(links[nlinks].name, rbuf + aoff + 4, sl);
+                            links[nlinks].name[sl] = 0;
+                        }
+                        aoff += (rta->len + 3u) & ~3u;
+                    }
+                    nlinks++;
+                }
+                off += (nh->len + 3u) & ~3u;
+            }
+        }
+    }
+
+    /* Pass 2: RTM_GETADDR (22) */
+    struct { struct rt_nlhdr nh; struct rt_ifaddr ifa; } areq;
+    memset(&areq, 0, sizeof areq);
+    areq.nh.len = sizeof areq;
+    areq.nh.type = 22;           /* RTM_GETADDR */
+    areq.nh.flags = 1 | 768;
+    areq.nh.seq = 2;
+    struct u_ifaddrs* head = 0;
+    struct u_ifaddrs** tail = &head;
+    if (sys6(S_SENDTO, fd, (i64)&areq, sizeof areq, 0, 0, 0) > 0) {
+        int done = 0;
+        while (!done) {
+            i64 n = sys6(S_RECVFROM, fd, (i64)rbuf, 16384, 0, 0, 0);
+            if (n <= 0) break;
+            size_t off = 0;
+            while (off + sizeof(struct rt_nlhdr) <= (size_t)n) {
+                struct rt_nlhdr* nh = (struct rt_nlhdr*)(rbuf + off);
+                if (nh->len < sizeof(struct rt_nlhdr) || off + nh->len > (size_t)n) { done = 1; break; }
+                if (nh->type == 3 || nh->type == 2) { done = 1; break; }
+                if (nh->type == 20 && nh->len >= sizeof(struct rt_nlhdr) + sizeof(struct rt_ifaddr)) {
+                    struct rt_ifaddr* ia = (struct rt_ifaddr*)(rbuf + off + sizeof(struct rt_nlhdr));
+                    if (ia->fam == 2 || ia->fam == 10) {
+                        size_t aoff = off + sizeof(struct rt_nlhdr) + sizeof(struct rt_ifaddr);
+                        size_t aend = off + nh->len;
+                        const uint8_t* addrp = 0;
+                        const uint8_t* localp = 0;
+                        const char* labelp = 0;
+                        size_t labellen = 0;
+                        size_t want = ia->fam == 2 ? 4 : 16;
+                        while (aoff + 4 <= aend) {
+                            struct rt_rta* rta = (struct rt_rta*)(rbuf + aoff);
+                            if (rta->len < 4 || aoff + rta->len > aend) break;
+                            size_t plen = rta->len - 4;
+                            if (rta->type == 2 && plen >= want) localp = rbuf + aoff + 4;
+                            else if (rta->type == 1 && plen >= want) addrp = rbuf + aoff + 4;
+                            else if (rta->type == 3 && plen > 0) { labelp = (const char*)(rbuf + aoff + 4); labellen = plen; }
+                            aoff += (rta->len + 3u) & ~3u;
+                        }
+                        const uint8_t* use = localp ? localp : addrp;
+                        if (use) {
+                            struct rt_ifnode* nd = malloc(sizeof *nd);
+                            if (nd) {
+                                memset(nd, 0, sizeof *nd);
+                                unsigned flags = 0;
+                                if (labelp) {
+                                    size_t sl = labellen < sizeof nd->name ? labellen : sizeof nd->name - 1;
+                                    memcpy(nd->name, labelp, sl);
+                                    nd->name[sl] = 0;
+                                }
+                                for (int k = 0; k < nlinks; k++) {
+                                    if (links[k].idx == (int)ia->idx) {
+                                        flags = links[k].flags;
+                                        if (!nd->name[0]) memcpy(nd->name, links[k].name, sizeof nd->name);
+                                        break;
+                                    }
+                                }
+                                nd->pub.ifa_name = nd->name;
+                                nd->pub.ifa_flags = flags;
+                                if (ia->fam == 2) {
+                                    nd->addr.v4.fam = 2;
+                                    memcpy(nd->addr.v4.addr, use, 4);
+                                    nd->mask.v4.fam = 2;
+                                    rt_prefix_mask(nd->mask.v4.addr, 4, ia->prefixlen);
+                                } else {
+                                    nd->addr.v6.fam = 10;
+                                    memcpy(nd->addr.v6.addr, use, 16);
+                                    nd->mask.v6.fam = 10;
+                                    rt_prefix_mask(nd->mask.v6.addr, 16, ia->prefixlen);
+                                }
+                                nd->pub.ifa_addr = &nd->addr;
+                                nd->pub.ifa_netmask = &nd->mask;
+                                *tail = &nd->pub;
+                                tail = &nd->pub.ifa_next;
+                            }
+                        }
+                    }
+                }
+                off += (nh->len + 3u) & ~3u;
+            }
+        }
+    }
+    free(links);
+    free(rbuf);
+    SYS(S_CLOSE, fd, 0, 0);
+    *ifap = head;
+    return 0;
+}
+
+/* ---- getaddrinfo / freeaddrinfo (IPv4/IPv6 literals, /etc/hosts, UDP DNS via /etc/resolv.conf) */
+
+struct u_addrinfo {
+    int ai_flags;
+    int ai_family;
+    int ai_socktype;
+    int ai_protocol;
+    uint32_t ai_addrlen;
+    void* ai_addr;
+    char* ai_canonname;
+    struct u_addrinfo* ai_next;
+};
+_Static_assert(sizeof(struct u_addrinfo) == 48, "linux addrinfo size");
+
+struct rt_ainode {
+    struct u_addrinfo pub;
+    union { struct rt_sin4 v4; struct rt_sin6 v6; } sa;
+};
+
+static int rt_parse_ipv4(const char* s, uint8_t out[4]) {
+    if (!s || !*s) return 0;
+    for (int i = 0; i < 4; i++) {
+        if (*s < '0' || *s > '9') return 0;
+        unsigned v = 0;
+        int d = 0;
+        while (*s >= '0' && *s <= '9') {
+            v = v * 10 + (unsigned)(*s++ - '0');
+            if (++d > 3 || v > 255) return 0;
+        }
+        out[i] = (uint8_t)v;
+        if (i < 3) { if (*s != '.') return 0; s++; }
+    }
+    return *s == 0;
+}
+
+static int rt_hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static int rt_parse_ipv6(const char* s, uint8_t out[16]) {
+    if (!s || !*s) return 0;
+    uint16_t hi[8], lo[8];
+    int nhi = 0, nlo = 0, dbl = 0;
+    if (s[0] == ':' && s[1] == ':') { dbl = 1; s += 2; }
+    while (*s && *s != '%') {
+        if (!dbl && *s == ':') return 0;
+        /* embedded IPv4 tail */
+        uint8_t v4[4];
+        if (strchr(s, '.') && rt_parse_ipv4(s, v4)) {
+            uint16_t w0 = (uint16_t)((v4[0] << 8) | v4[1]);
+            uint16_t w1 = (uint16_t)((v4[2] << 8) | v4[3]);
+            if (dbl) { if (nhi + nlo + 2 > 8) return 0; lo[nlo++] = w0; lo[nlo++] = w1; }
+            else { if (nhi + 2 > 8) return 0; hi[nhi++] = w0; hi[nhi++] = w1; }
+            while (*s) s++;
+            break;
+        }
+        unsigned val = 0;
+        int d = 0;
+        while (*s) {
+            int h = rt_hex_val(*s);
+            if (h < 0) break;
+            val = (val << 4) | (unsigned)h;
+            if (++d > 4) return 0;
+            s++;
+        }
+        if (d == 0) return 0;
+        if (dbl) { if (nhi + nlo >= 8) return 0; lo[nlo++] = (uint16_t)val; }
+        else { if (nhi >= 8) return 0; hi[nhi++] = (uint16_t)val; }
+        if (*s == 0 || *s == '%') break;
+        if (*s != ':') return 0;
+        s++;
+        if (*s == ':') {
+            if (dbl) return 0;
+            dbl = 1;
+            s++;
+            if (*s == 0 || *s == '%') break;
+        } else if (*s == 0 || *s == '%') {
+            return 0;
+        }
+    }
+    if (!dbl && nhi != 8) return 0;
+    if (dbl && nhi + nlo >= 8) return 0;
+    memset(out, 0, 16);
+    for (int i = 0; i < nhi; i++) { out[2 * i] = (uint8_t)(hi[i] >> 8); out[2 * i + 1] = (uint8_t)hi[i]; }
+    int start = 8 - nlo;
+    for (int i = 0; i < nlo; i++) { out[2 * (start + i)] = (uint8_t)(lo[i] >> 8); out[2 * (start + i) + 1] = (uint8_t)lo[i]; }
+    return 1;
+}
+
+static int rt_str_ieq(const char* a, const char* b) {
+    while (*a && *b) {
+        char ca = *a++, cb = *b++;
+        if (ca >= 'A' && ca <= 'Z') ca = (char)(ca + 32);
+        if (cb >= 'A' && cb <= 'Z') cb = (char)(cb + 32);
+        if (ca != cb) return 0;
+    }
+    return *a == 0 && *b == 0;
+}
+
+static int rt_ai_push(struct u_addrinfo*** tail, int fam, int socktype, int proto, uint16_t port, const uint8_t* addr) {
+    struct rt_ainode* nd = malloc(sizeof *nd);
+    if (!nd) return -10;   /* EAI_MEMORY */
+    memset(nd, 0, sizeof *nd);
+    nd->pub.ai_family = fam;
+    nd->pub.ai_socktype = socktype ? socktype : 1;
+    nd->pub.ai_protocol = proto ? proto : (nd->pub.ai_socktype == 2 ? 17 : 6);
+    uint16_t nport = (uint16_t)((port >> 8) | (port << 8));
+    if (fam == 2) {
+        nd->pub.ai_addrlen = sizeof(struct rt_sin4);
+        nd->sa.v4.fam = 2;
+        nd->sa.v4.port = nport;
+        memcpy(nd->sa.v4.addr, addr, 4);
+    } else {
+        nd->pub.ai_addrlen = sizeof(struct rt_sin6);
+        nd->sa.v6.fam = 10;
+        nd->sa.v6.port = nport;
+        memcpy(nd->sa.v6.addr, addr, 16);
+    }
+    nd->pub.ai_addr = &nd->sa;
+    **tail = &nd->pub;
+    *tail = &nd->pub.ai_next;
+    return 0;
+}
+
+static int rt_parse_service(const char* svc, uint16_t* out_port) {
+    if (!svc || !*svc) { *out_port = 0; return 1; }
+    if (*svc >= '0' && *svc <= '9') {
+        unsigned v = 0;
+        const char* p = svc;
+        while (*p >= '0' && *p <= '9') { v = v * 10 + (unsigned)(*p++ - '0'); if (v > 65535) return 0; }
+        if (*p == 0) { *out_port = (uint16_t)v; return 1; }
+        return 0;
+    }
+    if (rt_str_ieq(svc, "http")) { *out_port = 80; return 1; }
+    if (rt_str_ieq(svc, "https")) { *out_port = 443; return 1; }
+    if (rt_str_ieq(svc, "postgresql") || rt_str_ieq(svc, "postgres")) { *out_port = 5432; return 1; }
+    if (rt_str_ieq(svc, "domain")) { *out_port = 53; return 1; }
+    if (rt_str_ieq(svc, "ssh")) { *out_port = 22; return 1; }
+    return 0;
+}
+
+static int rt_dns_query(const uint8_t ns4[4], const char* host, uint16_t qtype,
+                        int want_fam, int socktype, int proto, uint16_t port,
+                        struct u_addrinfo*** tail) {
+    uint8_t pkt[512];
+    memset(pkt, 0, sizeof pkt);
+    uint16_t id = 0;
+    if (SYS(S_GETRANDOM, &id, 2, 0) != 2)
+        id = (uint16_t)((uintptr_t)&pkt ^ (uintptr_t)host ^ qtype);
+    pkt[0] = (uint8_t)(id >> 8); pkt[1] = (uint8_t)id;
+    pkt[2] = 0x01; pkt[3] = 0x00;   /* RD=1 */
+    pkt[5] = 1;                     /* QDCOUNT=1 */
+    size_t pos = 12;
+    const char* p = host;
+    while (*p) {
+        const char* dot = strchr(p, '.');
+        size_t ll = dot ? (size_t)(dot - p) : strlen(p);
+        if (ll == 0 || ll > 63 || pos + 1 + ll + 5 >= sizeof pkt) return 0;
+        pkt[pos++] = (uint8_t)ll;
+        memcpy(pkt + pos, p, ll);
+        pos += ll;
+        if (!dot) break;
+        p = dot + 1;
+    }
+    pkt[pos++] = 0;
+    pkt[pos++] = (uint8_t)(qtype >> 8); pkt[pos++] = (uint8_t)qtype;
+    pkt[pos++] = 0; pkt[pos++] = 1;   /* IN */
+
+    int fd = (int)SYS(S_SOCKET, 2, 2 | 0x80000, 17);
+    if (fd < 0) return 0;
+    struct rt_sin4 dst;
+    memset(&dst, 0, sizeof dst);
+    dst.fam = 2;
+    dst.port = (uint16_t)((53 >> 8) | (53 << 8));
+    memcpy(dst.addr, ns4, 4);
+    int found = 0;
+    if (SYS(S_CONNECT, fd, &dst, sizeof dst) == 0 && SYS(S_WRITE, fd, pkt, pos) == (i64)pos) {
+        struct { int fd; short events, revents; } pfd = {fd, 1, 0};
+        if (SYS(S_POLL, &pfd, 1, 2000) > 0 && (pfd.revents & 1)) {
+            uint8_t resp[512];
+            i64 rn = SYS(S_READ, fd, resp, sizeof resp);
+            if (rn >= 12 && resp[0] == pkt[0] && resp[1] == pkt[1] &&
+                (resp[2] & 0x80) != 0 && (resp[3] & 0x0f) == 0) {
+                int qd = (resp[4] << 8) | resp[5];
+                int an = (resp[6] << 8) | resp[7];
+                size_t r = 12;
+                for (int q = 0; q < qd && r < (size_t)rn; q++) {
+                    while (r < (size_t)rn && resp[r] != 0) {
+                        if ((resp[r] & 0xc0) == 0xc0) { r += 2; goto qskip; }
+                        r += 1 + resp[r];
+                    }
+                    if (r < (size_t)rn) r++;
+                qskip:
+                    r += 4;
+                }
+                for (int a = 0; a < an && r + 12 <= (size_t)rn; a++) {
+                    while (r < (size_t)rn && resp[r] != 0) {
+                        if ((resp[r] & 0xc0) == 0xc0) { r += 2; goto askip; }
+                        r += 1 + resp[r];
+                    }
+                    if (r < (size_t)rn) r++;
+                askip:
+                    if (r + 10 > (size_t)rn) break;
+                    uint16_t rtype = (uint16_t)((resp[r] << 8) | resp[r + 1]);
+                    uint16_t rdlen = (uint16_t)((resp[r + 8] << 8) | resp[r + 9]);
+                    r += 10;
+                    if (r + rdlen > (size_t)rn) break;
+                    if (rtype == 1 && rdlen == 4 && (want_fam == 0 || want_fam == 2)) {
+                        if (rt_ai_push(tail, 2, socktype, proto, port, resp + r) == 0) found++;
+                    } else if (rtype == 28 && rdlen == 16 && (want_fam == 0 || want_fam == 10)) {
+                        if (rt_ai_push(tail, 10, socktype, proto, port, resp + r) == 0) found++;
+                    }
+                    r += rdlen;
+                }
+            }
+        }
+    }
+    SYS(S_CLOSE, fd, 0, 0);
+    return found;
+}
+
+static int rt_hosts_line(char* line, const char* node, int fam, int socktype, int proto,
+                         uint16_t port, struct u_addrinfo*** tail) {
+    char* hash = strchr(line, '#');
+    if (hash) *hash = 0;
+    char* p = line;
+    while (*p == ' ' || *p == '\t' || *p == '\r') p++;
+    char* addr_tok = p;
+    while (*p && *p != ' ' && *p != '\t' && *p != '\r') p++;
+    if (!*p) return 0;
+    *p++ = 0;
+    int matched = 0;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == '\r') p++;
+        if (!*p) break;
+        char* tok = p;
+        while (*p && *p != ' ' && *p != '\t' && *p != '\r') p++;
+        char saved = *p;
+        *p = 0;
+        if (rt_str_ieq(tok, node)) matched = 1;
+        *p = saved;
+    }
+    if (!matched) return 0;
+    uint8_t ip4[4], ip6[16];
+    if ((fam == 0 || fam == 2) && rt_parse_ipv4(addr_tok, ip4)) {
+        return rt_ai_push(tail, 2, socktype, proto, port, ip4);
+    }
+    if ((fam == 0 || fam == 10) && rt_parse_ipv6(addr_tok, ip6)) {
+        return rt_ai_push(tail, 10, socktype, proto, port, ip6);
+    }
+    return 0;
+}
+
+void freeaddrinfo(void* res) {
+    struct u_addrinfo* p = (struct u_addrinfo*)res;
+    while (p) {
+        struct u_addrinfo* nx = p->ai_next;
+        free(p);
+        p = nx;
+    }
+}
+
+int getaddrinfo(const char* node, const char* service, const void* hints_p, void** res_out) {
+    *res_out = 0;
+    const struct u_addrinfo* h = (const struct u_addrinfo*)hints_p;
+    int fam = h ? h->ai_family : 0;
+    int socktype = h ? h->ai_socktype : 0;
+    int proto = h ? h->ai_protocol : 0;
+    int flags = h ? h->ai_flags : 0;
+    if (fam != 0 && fam != 2 && fam != 10) return -6;   /* EAI_FAMILY */
+
+    uint16_t port = 0;
+    if (!rt_parse_service(service, &port)) return -8;   /* EAI_SERVICE */
+
+    struct u_addrinfo* head = 0;
+    struct u_addrinfo** tail = &head;
+
+    if (!node || !*node) {
+        uint8_t ip4[4] = {127, 0, 0, 1};
+        uint8_t ip6[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
+        if (flags & 1) { ip4[0] = ip4[3] = 0; ip6[15] = 0; }   /* AI_PASSIVE */
+        if (fam == 0 || fam == 2) { int e = rt_ai_push(&tail, 2, socktype, proto, port, ip4); if (e) { freeaddrinfo(head); return e; } }
+        if (fam == 0 || fam == 10) { int e = rt_ai_push(&tail, 10, socktype, proto, port, ip6); if (e) { freeaddrinfo(head); return e; } }
+        *res_out = head;
+        return 0;
+    }
+
+    uint8_t ip4[4], ip6[16];
+    if (rt_parse_ipv4(node, ip4)) {
+        if (fam == 10) return -2;
+        int e = rt_ai_push(&tail, 2, socktype, proto, port, ip4);
+        if (e) return e;
+        *res_out = head;
+        return 0;
+    }
+    if (rt_parse_ipv6(node, ip6)) {
+        if (fam == 2) return -2;
+        int e = rt_ai_push(&tail, 10, socktype, proto, port, ip6);
+        if (e) return e;
+        *res_out = head;
+        return 0;
+    }
+    if (flags & 4) return -2;   /* AI_NUMERICHOST */
+
+    /* Scan /etc/hosts */
+    i64 hfd = SYS(S_OPEN, "/etc/hosts", 0x80000, 0);
+    if (hfd >= 0) {
+        char hbuf[4096], line[1024];
+        size_t llen = 0;
+        int skip = 0;
+        for (;;) {
+            i64 n = SYS(S_READ, hfd, hbuf, sizeof hbuf);
+            if (n <= 0) break;
+            for (i64 i = 0; i < n; i++) {
+                char c = hbuf[i];
+                if (c == '\n') {
+                    if (!skip && llen > 0) {
+                        if (line[llen - 1] == '\r') llen--;
+                        line[llen] = 0;
+                        int e = rt_hosts_line(line, node, fam, socktype, proto, port, &tail);
+                        if (e) { SYS(S_CLOSE, hfd, 0, 0); freeaddrinfo(head); return e; }
+                    }
+                    llen = 0;
+                    skip = 0;
+                } else if (!skip) {
+                    if (llen + 1 < sizeof line) line[llen++] = c;
+                    else skip = 1;
+                }
+            }
+        }
+        if (!skip && llen > 0) {
+            if (line[llen - 1] == '\r') llen--;
+            line[llen] = 0;
+            int e = rt_hosts_line(line, node, fam, socktype, proto, port, &tail);
+            if (e) { SYS(S_CLOSE, hfd, 0, 0); freeaddrinfo(head); return e; }
+        }
+        SYS(S_CLOSE, hfd, 0, 0);
+    }
+
+    if (!head) {
+        int is_local = rt_str_ieq(node, "localhost");
+        if (!is_local) {
+            struct { char sysname[65], nodename[65], release[65], version[65], machine[65], domainname[65]; } un;
+            if (SYS(S_UNAME, &un, 0, 0) == 0 && un.nodename[0] && rt_str_ieq(node, un.nodename)) is_local = 1;
+        }
+        if (is_local) {
+            uint8_t lo4[4] = {127, 0, 0, 1};
+            uint8_t lo6[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
+            if (fam == 0 || fam == 2) rt_ai_push(&tail, 2, socktype, proto, port, lo4);
+            if (fam == 0 || fam == 10) rt_ai_push(&tail, 10, socktype, proto, port, lo6);
+        }
+    }
+
+    /* UDP DNS via /etc/resolv.conf */
+    if (!head) {
+        i64 rfd = SYS(S_OPEN, "/etc/resolv.conf", 0x80000, 0);
+        if (rfd >= 0) {
+            char rbuf[2048];
+            i64 rn = SYS(S_READ, rfd, rbuf, sizeof rbuf - 1);
+            SYS(S_CLOSE, rfd, 0, 0);
+            if (rn > 0) {
+                rbuf[rn] = 0;
+                char* p = rbuf;
+                while (*p && !head) {
+                    char* nl = strchr(p, '\n');
+                    if (nl) *nl = 0;
+                    while (*p == ' ' || *p == '\t') p++;
+                    if (strncmp(p, "nameserver", 10) == 0 && (p[10] == ' ' || p[10] == '\t')) {
+                        char* ns = p + 10;
+                        while (*ns == ' ' || *ns == '\t') ns++;
+                        char* e = ns;
+                        while (*e && *e != ' ' && *e != '\t' && *e != '\r' && *e != '#') e++;
+                        *e = 0;
+                        uint8_t ns4[4];
+                        if (rt_parse_ipv4(ns, ns4)) {
+                            if (fam == 0 || fam == 2) rt_dns_query(ns4, node, 1, fam, socktype, proto, port, &tail);
+                            if (fam == 0 || fam == 10) rt_dns_query(ns4, node, 28, fam, socktype, proto, port, &tail);
+                        }
+                    }
+                    if (!nl) break;
+                    p = nl + 1;
+                }
+            }
+        }
+    }
+
+    if (!head) return -2;   /* EAI_NONAME */
+    *res_out = head;
+    return 0;
 }

@@ -1,0 +1,516 @@
+// manifest.lxl -- Declarative Workspace Manifests (~/.config/lexdesk/layouts/<name>.toml).
+// Security invariants:
+//   - Manifest names strictly validated to 1..48 chars of [A-Za-z0-9_-] (no path traversal).
+//   - App launches strictly restricted to allowlisted LexUI binaries ONLY
+//     (lexui_taskman, lexui_htop, lexui_lxa, sqlstudio) -- never executes arbitrary shell strings.
+//   - Terminal CWDs sanitized (absolute path, no "..", no quotes/control chars).
+//   - Atomic writes via fs.writeAtomic.
+
+import "fs"
+import "io"
+import "strings"
+import "./desk_theme"
+import "./mux"
+
+pub const MAX_MANIFEST_BYTES = 65536
+pub const MAX_WORKSPACES = 9
+pub const MAX_WINDOWS_PER_WS = 8
+pub const MAX_TOTAL_WINDOWS = 32
+
+pub type ManifestWindow = record {
+    pub kind: str       // "terminal" | "app"
+    pub cwd: str        // sanitized path for terminals
+    pub app: str        // strict allowlist for apps
+    pub floating: bool
+    pub x: int
+    pub y: int
+    pub w: int
+    pub h: int
+}
+
+pub type ManifestWorkspace = record {
+    pub id: int         // 1..9
+    pub mode: str       // "dwindle" | "scroll" | "master" | "floating" | "monocle"
+    pub centeredSingle: bool
+    pub masterRatioBps: int
+    pub masterVertical: bool
+    pub windows: []ManifestWindow
+}
+
+pub type WorkspaceManifest = record {
+    pub theme: str
+    pub gaps: bool
+    pub gapsIn: int
+    pub gapsOut: int
+    pub borderSize: int
+    pub barPos: str
+    pub corners: str
+    pub animations: bool
+    pub workspaces: []ManifestWorkspace
+}
+
+pub fn defaultManifest(): WorkspaceManifest {
+    let cfg = desk_theme.defaultDeskConfig()
+    return WorkspaceManifest{
+        theme: cfg.theme.clone(),
+        gaps: cfg.gaps,
+        gapsIn: cfg.gapsIn,
+        gapsOut: cfg.gapsOut,
+        borderSize: cfg.borderSize,
+        barPos: cfg.barPos.clone(),
+        corners: cfg.corners.clone(),
+        animations: cfg.animations,
+        workspaces: []
+    }
+}
+
+pub fn isValidManifestName(name: &str): bool {
+    let n = len(name)
+    if n < 1 || n > 48 { return false }
+    for i in 0..n {
+        let ch = name[i]
+        let ok = (ch >= byte('a') && ch <= byte('z')) ||
+                 (ch >= byte('A') && ch <= byte('Z')) ||
+                 (ch >= byte('0') && ch <= byte('9')) ||
+                 ch == byte('_') || ch == byte('-')
+        if !ok { return false }
+    }
+    return true
+}
+
+pub fn isAllowedManifestApp(app: &str): bool {
+    return app == "lexui_taskman" ||
+           app == "lexui_htop" ||
+           app == "lexui_lxa" ||
+           app == "sqlstudio"
+}
+
+pub fn inferAllowedAppFromTitle(title: &str): str {
+    let low = strings.toLowerAscii(&strings.trim(title))
+    if low == "lexui_taskman" || strings.contains(&low, "taskman") || strings.contains(&low, "task manager") {
+        return "lexui_taskman"
+    }
+    if low == "lexui_htop" || strings.contains(&low, "htop") {
+        return "lexui_htop"
+    }
+    if low == "lexui_lxa" || strings.contains(&low, "lxa") {
+        return "lexui_lxa"
+    }
+    if low == "sqlstudio" || strings.contains(&low, "sql studio") || strings.contains(&low, "sqlstudio") {
+        return "sqlstudio"
+    }
+    return ""
+}
+
+pub fn sanitizeManifestCwd(raw: &str): str {
+    let s = strings.trim(raw)
+    let n = len(s)
+    if n == 0 || n > 256 || s[0] != byte('/') { return "" }
+    if strings.contains(&s, "..") { return "" }
+    for i in 0..n {
+        let ch = s[i]
+        if ch < byte(32) || ch >= byte(127) || ch == byte('"') || ch == byte('\'') || ch == byte('\\') {
+            return ""
+        }
+    }
+    return s
+}
+
+pub fn layoutModeFromName(name: &str): int {
+    let low = strings.toLowerAscii(&strings.trim(name))
+    if low == "scroll" { return mux.LAYOUT_SCROLL }
+    if low == "master" { return mux.LAYOUT_MASTER }
+    if low == "floating" { return mux.LAYOUT_FLOATING }
+    if low == "monocle" { return mux.LAYOUT_MONOCLE }
+    return mux.LAYOUT_DWINDLE
+}
+
+fn validModeStr(name: &str): str {
+    let low = strings.toLowerAscii(&strings.trim(name))
+    if low == "scroll" || low == "master" || low == "floating" || low == "monocle" || low == "dwindle" {
+        return low
+    }
+    return "dwindle"
+}
+
+pub fn manifestDir(): str {
+    return desk_theme.configDir() + "/layouts"
+}
+
+pub fn manifestPath(name: &str): Option[str] {
+    if !isValidManifestName(name) { return None }
+    return Some(manifestDir() + "/" + name + ".toml")
+}
+
+fn sortNames(arr: mut &[]str) {
+    var i = 1
+    while i < len(arr) {
+        var j = i
+        while j > 0 && arr[j - 1] > arr[j] {
+            swap(arr, j - 1, j)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+pub fn discoverManifestNames(): []str {
+    var out: []str = []
+    let dir = manifestDir()
+    match fs.listNames(&dir) {
+        Ok(names) {
+            for i in 0..len(names) {
+                let nm = &names[i]
+                if !strings.endsWith(nm, ".toml") { continue }
+                let stem = nm[0..(len(nm) - 5)].clone()
+                if isValidManifestName(&stem) {
+                    append(mut &out, stem)
+                }
+            }
+            sortNames(mut &out)
+        }
+        Err(_) {}
+    }
+    return out
+}
+
+fn stripComment(line: &str): str {
+    var inQuotes = false
+    for i in 0..len(line) {
+        let ch = line[i]
+        if ch == byte('"') { inQuotes = !inQuotes }
+        else if ch == byte('#') && !inQuotes { return line[0..i].clone() }
+    }
+    return line.clone()
+}
+
+fn unquoteVal(raw: &str): str {
+    let s = strings.trim(raw)
+    if len(s) >= 2 && s[0] == byte('"') && s[len(s) - 1] == byte('"') {
+        return s[1..(len(s) - 1)].clone()
+    }
+    if len(s) >= 2 && s[0] == byte('\'') && s[len(s) - 1] == byte('\'') {
+        return s[1..(len(s) - 1)].clone()
+    }
+    return s
+}
+
+fn parseBool(raw: &str, def: bool): bool {
+    let s = strings.toLowerAscii(&unquoteVal(raw))
+    if s == "true" || s == "1" || s == "yes" || s == "on" { return true }
+    if s == "false" || s == "0" || s == "no" || s == "off" { return false }
+    return def
+}
+
+pub fn serializeWorkspaceManifest(m: &WorkspaceManifest): str {
+    let safeTheme: &str = if desk_theme.isValidThemeSlug(&m.theme) { &m.theme } else { "tokyo-night" }
+    let safeBarPos: &str = if m.barPos == "top" || m.barPos == "bottom" { &m.barPos } else { "top" }
+    let safeCorners: &str = if m.corners == "sharp" || m.corners == "rounded" || m.corners == "theme" {
+        &m.corners
+    } else {
+        "sharp"
+    }
+    var out = "# LexDesk Declarative Workspace Manifest\n"
+    out += "[desktop]\n"
+    out += "theme = \"" + safeTheme + "\"\n"
+    out += "gaps = " + (if m.gaps { "true" } else { "false" }) + "\n"
+    out += "gaps_in = " + max(0, min(64, m.gapsIn)).toStr() + "\n"
+    out += "gaps_out = " + max(0, min(64, m.gapsOut)).toStr() + "\n"
+    out += "border_size = " + max(0, min(16, m.borderSize)).toStr() + "\n"
+    out += "bar_pos = \"" + safeBarPos + "\"\n"
+    out += "corners = \"" + safeCorners + "\"\n"
+    out += "animations = " + (if m.animations { "true" } else { "false" }) + "\n"
+
+    for wi in 0..len(m.workspaces) {
+        let ws = &m.workspaces[wi]
+        if ws.id < 1 || ws.id > 9 { continue }
+        out += "\n[[workspace]]\n"
+        out += "id = " + ws.id.toStr() + "\n"
+        out += "mode = \"" + validModeStr(&ws.mode) + "\"\n"
+        out += "centered_single = " + (if ws.centeredSingle { "true" } else { "false" }) + "\n"
+        out += "master_ratio_bps = " + max(1500, min(8500, ws.masterRatioBps)).toStr() + "\n"
+        out += "master_vertical = " + (if ws.masterVertical { "true" } else { "false" }) + "\n"
+        for ki in 0..len(ws.windows) {
+            let win = &ws.windows[ki]
+            if win.kind == "terminal" {
+                let scwd = sanitizeManifestCwd(&win.cwd)
+                out += "\n[[workspace.window]]\n"
+                out += "kind = \"terminal\"\n"
+                if len(scwd) > 0 { out += "cwd = \"" + scwd + "\"\n" }
+                out += "floating = " + (if win.floating { "true" } else { "false" }) + "\n"
+                out += "x = " + max(0, min(8192, win.x)).toStr() + "\n"
+                out += "y = " + max(0, min(8192, win.y)).toStr() + "\n"
+                out += "w = " + max(0, min(8192, win.w)).toStr() + "\n"
+                out += "h = " + max(0, min(8192, win.h)).toStr() + "\n"
+            } else if win.kind == "app" && isAllowedManifestApp(&win.app) {
+                out += "\n[[workspace.window]]\n"
+                out += "kind = \"app\"\n"
+                out += "app = \"" + win.app + "\"\n"
+                out += "floating = " + (if win.floating { "true" } else { "false" }) + "\n"
+                out += "x = " + max(0, min(8192, win.x)).toStr() + "\n"
+                out += "y = " + max(0, min(8192, win.y)).toStr() + "\n"
+                out += "w = " + max(0, min(8192, win.w)).toStr() + "\n"
+                out += "h = " + max(0, min(8192, win.h)).toStr() + "\n"
+            }
+        }
+    }
+    return out
+}
+
+fn flushPendingWindow(hasWin: bool, win: &ManifestWindow, curWs: mut &ManifestWorkspace) {
+    if !hasWin { return }
+    if len(curWs.windows) >= MAX_WINDOWS_PER_WS { return }
+    if win.kind == "terminal" {
+        append(mut &curWs.windows, ManifestWindow{
+            kind: "terminal",
+            cwd: sanitizeManifestCwd(&win.cwd),
+            app: "",
+            floating: win.floating,
+            x: max(0, min(8192, win.x)),
+            y: max(0, min(8192, win.y)),
+            w: max(0, min(8192, win.w)),
+            h: max(0, min(8192, win.h))
+        })
+    } else if win.kind == "app" && isAllowedManifestApp(&win.app) {
+        append(mut &curWs.windows, ManifestWindow{
+            kind: "app",
+            cwd: "",
+            app: win.app.clone(),
+            floating: win.floating,
+            x: max(0, min(8192, win.x)),
+            y: max(0, min(8192, win.y)),
+            w: max(0, min(8192, win.w)),
+            h: max(0, min(8192, win.h))
+        })
+    }
+}
+
+fn flushPendingWs(hasWs: bool, curWs: &ManifestWorkspace, out: mut &[]ManifestWorkspace,
+                  totalWins: mut &int) {
+    if !hasWs { return }
+    if curWs.id < 1 || curWs.id > MAX_WORKSPACES { return }
+    if len(out) >= MAX_WORKSPACES { return }
+    // Deduplicate [[workspace]] blocks by id (first block wins).
+    for i in 0..len(out) {
+        if out[i].id == curWs.id { return }
+    }
+    var capped = ManifestWorkspace{
+        id: curWs.id,
+        mode: curWs.mode.clone(),
+        centeredSingle: curWs.centeredSingle,
+        masterRatioBps: curWs.masterRatioBps,
+        masterVertical: curWs.masterVertical,
+        windows: []
+    }
+    for wi in 0..len(curWs.windows) {
+        if len(capped.windows) >= MAX_WINDOWS_PER_WS || totalWins >= MAX_TOTAL_WINDOWS { break }
+        append(mut &capped.windows, curWs.windows[wi].clone())
+        totalWins += 1
+    }
+    append(out, capped)
+}
+
+pub fn parseWorkspaceManifest(text: &str): WorkspaceManifest {
+    var m = defaultManifest()
+    if len(text) > MAX_MANIFEST_BYTES { return m }
+    var totalWins = 0
+    var sec = 0 // 0=none, 1=desktop, 2=workspace, 3=workspace.window
+    var hasWs = false
+    var curWs = ManifestWorkspace{
+        id: 0, mode: "dwindle", centeredSingle: false,
+        masterRatioBps: 5500, masterVertical: false, windows: []
+    }
+    var hasWin = false
+    var curWin = ManifestWindow{
+        kind: "", cwd: "", app: "", floating: false, x: 0, y: 0, w: 0, h: 0
+    }
+
+    for rawLine in io.splitLines(text) {
+        let stripped = stripComment(&rawLine)
+        let line = strings.trim(&stripped)
+        if len(line) == 0 { continue }
+
+        if line == "[desktop]" {
+            flushPendingWindow(hasWin, &curWin, mut &curWs)
+            hasWin = false
+            flushPendingWs(hasWs, &curWs, mut &m.workspaces, mut &totalWins)
+            hasWs = false
+            sec = 1
+            continue
+        }
+        if line == "[[workspace]]" {
+            flushPendingWindow(hasWin, &curWin, mut &curWs)
+            hasWin = false
+            flushPendingWs(hasWs, &curWs, mut &m.workspaces, mut &totalWins)
+            curWs = ManifestWorkspace{
+                id: 0, mode: "dwindle", centeredSingle: false,
+                masterRatioBps: 5500, masterVertical: false, windows: []
+            }
+            hasWs = true
+            sec = 2
+            continue
+        }
+        if line == "[[workspace.window]]" {
+            if hasWs {
+                flushPendingWindow(hasWin, &curWin, mut &curWs)
+                curWin = ManifestWindow{
+                    kind: "", cwd: "", app: "", floating: false, x: 0, y: 0, w: 0, h: 0
+                }
+                hasWin = true
+                sec = 3
+            } else {
+                sec = 0
+            }
+            continue
+        }
+        if line[0] == byte('[') {
+            flushPendingWindow(hasWin, &curWin, mut &curWs)
+            hasWin = false
+            sec = 0
+            continue
+        }
+
+        let eq = strings.indexOf(&line, "=", 0)
+        if eq <= 0 { continue }
+        let key = strings.toLowerAscii(&strings.trim(&line[0..eq]))
+        let valRaw = strings.trim(&line[(eq + 1)..len(line)])
+        let valStr = unquoteVal(&valRaw)
+
+        if sec == 1 {
+            if key == "theme" && desk_theme.isValidThemeSlug(&valStr) {
+                m.theme = valStr
+            } else if key == "gaps" {
+                m.gaps = parseBool(&valRaw, m.gaps)
+            } else if key == "gaps_in" {
+                match strings.parseIntOpt(&valStr) {
+                    Some(v) { m.gapsIn = max(0, min(64, v)) }
+                    None {}
+                }
+            } else if key == "gaps_out" {
+                match strings.parseIntOpt(&valStr) {
+                    Some(v) { m.gapsOut = max(0, min(64, v)) }
+                    None {}
+                }
+            } else if key == "border_size" {
+                match strings.parseIntOpt(&valStr) {
+                    Some(v) { m.borderSize = max(0, min(16, v)) }
+                    None {}
+                }
+            } else if key == "bar_pos" {
+                let lv = strings.toLowerAscii(&valStr)
+                if lv == "top" || lv == "bottom" { m.barPos = lv }
+            } else if key == "corners" {
+                let lv = strings.toLowerAscii(&valStr)
+                if lv == "sharp" || lv == "rounded" || lv == "theme" { m.corners = lv }
+            } else if key == "animations" {
+                m.animations = parseBool(&valRaw, m.animations)
+            }
+        } else if sec == 2 && hasWs {
+            if key == "id" {
+                match strings.parseIntOpt(&valStr) {
+                    Some(v) { if v >= 1 && v <= 9 { curWs.id = v } }
+                    None {}
+                }
+            } else if key == "mode" {
+                curWs.mode = validModeStr(&valStr)
+            } else if key == "centered_single" {
+                curWs.centeredSingle = parseBool(&valRaw, curWs.centeredSingle)
+            } else if key == "master_ratio_bps" {
+                match strings.parseIntOpt(&valStr) {
+                    Some(v) { curWs.masterRatioBps = max(1500, min(8500, v)) }
+                    None {}
+                }
+            } else if key == "master_vertical" {
+                curWs.masterVertical = parseBool(&valRaw, curWs.masterVertical)
+            }
+        } else if sec == 3 && hasWin {
+            if key == "kind" {
+                let lv = strings.toLowerAscii(&valStr)
+                if lv == "terminal" || lv == "app" { curWin.kind = lv }
+            } else if key == "cwd" {
+                curWin.cwd = sanitizeManifestCwd(&valStr)
+            } else if key == "app" {
+                let av = strings.trim(&valStr)
+                if isAllowedManifestApp(&av) { curWin.app = av }
+            } else if key == "floating" {
+                curWin.floating = parseBool(&valRaw, curWin.floating)
+            } else if key == "x" {
+                match strings.parseIntOpt(&valStr) {
+                    Some(v) { curWin.x = max(0, min(8192, v)) }
+                    None {}
+                }
+            } else if key == "y" {
+                match strings.parseIntOpt(&valStr) {
+                    Some(v) { curWin.y = max(0, min(8192, v)) }
+                    None {}
+                }
+            } else if key == "w" {
+                match strings.parseIntOpt(&valStr) {
+                    Some(v) { curWin.w = max(0, min(8192, v)) }
+                    None {}
+                }
+            } else if key == "h" {
+                match strings.parseIntOpt(&valStr) {
+                    Some(v) { curWin.h = max(0, min(8192, v)) }
+                    None {}
+                }
+            }
+        }
+    }
+
+    flushPendingWindow(hasWin, &curWin, mut &curWs)
+    flushPendingWs(hasWs, &curWs, mut &m.workspaces, mut &totalWins)
+    return m
+}
+
+pub fn saveManifestFile(name: &str, m: &WorkspaceManifest): Result[str, str] {
+    let path = match manifestPath(name) {
+        Some(p) { p }
+        None { return Err("invalid manifest name: " + name) }
+    }
+    let dir = manifestDir()
+    match fs.mkdirAll(&dir) {
+        Ok(_) {}
+        Err(e) { return Err("mkdir layouts failed: " + e.toStr()) }
+    }
+    let body = serializeWorkspaceManifest(m)
+    match fs.writeAtomic(&path, &body) {
+        Ok(_) {
+            match io.open(&path) {
+                Ok(r0) {
+                    var r = r0
+                    let _sf = fs.fsync(r.rawFd())
+                    let _cl = r.close()
+                }
+                Err(_) {}
+            }
+            return Ok(path)
+        }
+        Err(e) { return Err("writeAtomic failed: " + e.toStr()) }
+    }
+}
+
+pub fn loadManifestFile(name: &str): Result[WorkspaceManifest, str] {
+    let path = match manifestPath(name) {
+        Some(p) { p }
+        None { return Err("invalid manifest name: " + name) }
+    }
+    match fs.stat(&path) {
+        Ok(st) {
+            if !st.isFile() { return Err("manifest is not a regular file: " + name) }
+            if st.size > MAX_MANIFEST_BYTES {
+                return Err("manifest exceeds max size (" + MAX_MANIFEST_BYTES.toStr() + " B): " + name)
+            }
+        }
+        Err(e) { return Err("stat manifest failed: " + e.toStr()) }
+    }
+    match io.read(&path) {
+        Ok(txt) {
+            if len(txt) > MAX_MANIFEST_BYTES {
+                return Err("manifest exceeds max size (" + MAX_MANIFEST_BYTES.toStr() + " B): " + name)
+            }
+            return Ok(parseWorkspaceManifest(&txt))
+        }
+        Err(e) { return Err("read manifest failed: " + e.toStr()) }
+    }
+}

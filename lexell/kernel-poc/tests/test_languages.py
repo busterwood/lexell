@@ -1469,6 +1469,12 @@ int main(void) {
     long live_before = -1;
     (void)read_live_pages(&live_before);
 
+    if (chown("/mnt/svc_py314/mnt/data", 1002, 1002) != 0 ||
+        chown("/mnt/svc_py314/etc/ssl/private/server.key", 1002, 1002) != 0) {
+        fprintf(stderr, "[gate65] chown svc_py314 for uid 1002 failed errno=%d\n", errno);
+        return 2;
+    }
+
     printf("[gate65 @ core 0] launching Ruby --yjit (svc=6501) + Python 3.14 (svc=6511) concurrently\n");
     pid_t ruby_srv = fork();
     if (ruby_srv < 0) return 3;
@@ -1565,6 +1571,12 @@ def test_gate65_ruby_and_python_lexcas(tmpdir: Path, kbuild: Path) -> None:
         svc_py_root, tls_bundle=tls_bundle, cas_dir=lexcas_pack_dir
     )
     dedup_stats = dedup_roots_into_lexcas([svc_ruby_root, svc_py_root], lexcas_ext4_dir)
+    # Keep per-tenant private TLS key on its own inode so uid=1002 chown does not affect uid=1000.
+    py_key_path = svc_py_root / "etc" / "ssl" / "private" / "server.key"
+    py_key_bytes = py_key_path.read_bytes()
+    py_key_path.unlink()
+    py_key_path.write_bytes(py_key_bytes)
+    os.chmod(py_key_path, 0o600)
     if dedup_stats["hardlinked_shared_files"] <= 0 or dedup_stats["dedup_saved_bytes"] <= 0:
         raise RuntimeError(f"Expected LexCAS hardlink dedup across Ruby+Python, got {dedup_stats}")
     for must_share in (

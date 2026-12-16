@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import io
 import os
@@ -1082,7 +1083,14 @@ def test_gate12_virtio_net_http(tmpdir: Path, kbuild: Path) -> None:
 def collect_host_ldd_libs(bins: list[Path]) -> dict[str, Path]:
     libs: dict[str, Path] = {}
     for b in bins:
-        res = run_checked(["ldd", str(b)])
+        res = subprocess.run(["ldd", str(b)], capture_output=True, text=True, check=False)
+        if res.returncode != 0:
+            combined = (res.stdout or "") + "\n" + (res.stderr or "")
+            if "not a dynamic executable" in combined or "statically linked" in combined:
+                continue
+            raise RuntimeError(
+                f"Command failed (rc={res.returncode}): ldd {b}\n--- stdout ---\n{res.stdout}\n--- stderr ---\n{res.stderr}"
+            )
         for line in res.stdout.splitlines():
             line = line.strip()
             if "linux-vdso" in line or not line:
@@ -1634,6 +1642,8 @@ def test_gate17_wlm_and_channel_programs(tmpdir: Path, kbuild: Path) -> None:
 
     for marker in (
         "[phase15_wlm @ core 0] PASS: nice/ioprio -> WLM EnclaveTag + /proc/self/enclave + /proc/lexkernel verified",
+        "[phase15_wlm @ core 0] PASS: EEVDF weighted CPU share verified",
+        "[phase15_wlm @ core 0] PASS: IPC weight donation verified",
         "[phase15_wlm @ core 0] PASS: sendfile(tcp_sock, vfs_file, off=123, 20357 B) verified",
         "WLM_SLA_PASS",
         "[core 0] process exited cleanly with status 0",
@@ -2444,7 +2454,7 @@ def test_gate23_curl_and_self_hotswap(tmpdir: Path, kbuild: Path) -> None:
     build_limine_iso(iso_root_b, iso_b)
 
     t_start_b = time.monotonic()
-    rc_b, log_b = run_qemu_iso(iso_b, disk_b, timeout=120)
+    rc_b, log_b = run_qemu_iso(iso_b, disk_b, timeout=120, mem="768M")
     elapsed_b = time.monotonic() - t_start_b
     if rc_b != 33:
         raise RuntimeError(f"Gate 23B QEMU exited with status {rc_b} (expected 33)\n{log_b}")
@@ -5758,59 +5768,181 @@ int main(void) {
     print(f"  PASS Gate SMP72 (72-vCPU Live KVM): 72 cores online (71 APs), ring_slots=64, /proc/cores=72 lines, counter=8000, futex={futex_cnt}, tlb={tlb_cnt}, live_pages={live_pages} (== 22), elapsed={elapsed_s:.2f}s")
 
 
+def test_gate_resmgr(tmpdir: Path, kbuild: Path) -> None:
+    """Live KVM Gate RESMGR: QNX-style Generic Ring-3 Resource Manager over 32-slot SHM channel."""
+    print("[Gate RESMGR] Running live 2-vCPU KVM Ring-3 Resource Manager test (/dev/lexres_test)...")
+    musl_gcc = shutil.which("musl-gcc")
+    if not musl_gcc:
+        raise RuntimeError("musl-gcc not found for Gate RESMGR")
+
+    work = tmpdir / "gate_resmgr"
+    work.mkdir(parents=True, exist_ok=True)
+    elf_path = work / "resmgr_test.elf"
+    run_checked([
+        musl_gcc, "-static", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+        str(KERNEL_POC / "userspace" / "resmgr_test.c"),
+        "-o", str(elf_path),
+    ])
+
+    iso_root = work / "iso_root"
+    shutil.copytree(kbuild / "iso_root", iso_root)
+    shutil.copy2(elf_path, iso_root / "boot" / "hello_wc_musl.elf")
+    (iso_root / "boot" / "limine.conf").write_text(
+        "timeout: 0\nserial: yes\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/hello_wc_musl.elf\n"
+    )
+    iso_path = work / "kernel.iso"
+    build_limine_iso(iso_root, iso_path)
+    disk_path = work / "nvm.img"
+    disk_path.write_bytes(b"\x00" * (2 * 1024 * 1024))
+
+    t_start = time.monotonic()
+    rc, log = run_qemu_iso(iso_path, disk_path, timeout=90, smp=2)
+    elapsed_s = time.monotonic() - t_start
+    if rc != 33:
+        raise RuntimeError(f"Gate RESMGR QEMU exited with status {rc} (expected 33)\n{log}")
+    for marker in (
+        "[resmgrd] mounted /dev/lexres_test",
+        "[resmgr_client] PASS open+fstat(S_IFCHR)+O_NONBLOCK(-EAGAIN)+write/read",
+        "[resmgr_client] PASS ioctl(_IOC_NONE=42, _IOW/_IOR, _IOWR=65/42, -ENOTTY)",
+        "[resmgr_client] PASS poll() async wakeup (async-event-1)",
+        "[resmgr_client] PASS epoll_wait() async wakeup (async-event-2)",
+        "[resmgr_ap] PASS cross-core ioctl+epoll+read",
+        "[resmgrd] clean shutdown",
+        "GATE RESMGR PASS: /dev/lexres_test open+fstat+rw+ioctl+poll+epoll+ap+cleanup OK",
+        "[core 0] process exited cleanly with status 0",
+    ):
+        if marker not in log:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate RESMGR log:\n{log}")
+    tel = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)",
+        log,
+        re.MULTILINE,
+    )
+    if not tel:
+        raise RuntimeError(f"Missing telemetry line in Gate RESMGR log:\n{log}")
+    live_pages = int(tel.group(5))
+    if live_pages != 22:
+        raise RuntimeError(f"Gate RESMGR frame leak: live_pages={live_pages} (expected 22)\n{log}")
+    print(f"  PASS Gate RESMGR (Live KVM): /dev/lexres_test open+fstat+rw+ioctl+poll+epoll+cross-core-ap+cleanup OK, live_pages={live_pages} (== 22), elapsed={elapsed_s:.2f}s")
+
+
 def main() -> int:
+    ap = argparse.ArgumentParser(description="LexellKernel live QEMU/KVM E2E verification suite")
+    ap.add_argument(
+        "--only",
+        default="",
+        help="Comma-separated list of gates to run (e.g. invariants,2,4,15,17,24,25a,numa,smp72)",
+    )
+    args = ap.parse_args()
+    only = {tok.strip().lower() for tok in args.only.split(",") if tok.strip()} if args.only else None
+
+    def want(*names: str) -> bool:
+        return only is None or any(n.lower() in only for n in names)
+
     had_build_dir = (KERNEL_POC / "build").exists()
     with tempfile.TemporaryDirectory(prefix="lexell-kvm-e2e-") as tmp:
         tmpdir = Path(tmp)
-        test_gate0_and_gate1()
+        if want("0", "1", "gate0", "gate1", "abi", "subsystems"):
+            test_gate0_and_gate1()
         kbuild = test_kernel_invariants(tmpdir)
-        test_gates_3_5_6_streaming(tmpdir, kbuild)
-        test_gates_2_4_compat_preempt(tmpdir, kbuild)
-        test_gate7_process_lifecycle(tmpdir, kbuild)
-        test_gate8_shell_vfs_and_native_lexell(tmpdir, kbuild)
-        test_gate9_lxlc_on_lexellkernel(tmpdir, kbuild)
-        test_gate10_persistent_ext2(tmpdir, kbuild)
-        test_gate11_4core_pthreads_futex(tmpdir, kbuild)
-        test_gate12_virtio_net_http(tmpdir, kbuild)
-        test_gate13_dynamic_elf_and_host_apps(tmpdir, kbuild)
-        test_gate14_epoll_nonblock_signals(tmpdir, kbuild)
-        test_gate15_mainframe_frr_ffdc(tmpdir, kbuild)
-        test_gate16_outbound_net_and_ext2_subdirs(tmpdir, kbuild)
-        test_gate17_wlm_and_channel_programs(tmpdir, kbuild)
-        test_gate19_hotswap(tmpdir, kbuild)
-        test_gate20_native_lexell_app(tmpdir, kbuild)
-        test_gate21_native_kernel_emit_obj(tmpdir, kbuild)
-        test_gate22_cow_ext2_bash_python3(tmpdir, kbuild)
-        test_gate23_curl_and_self_hotswap(tmpdir, kbuild)
-        test_gate24_phase19(tmpdir, kbuild)
-        test_gate25_phase20(tmpdir, kbuild)
-        test_gate26_driver_m1(tmpdir, kbuild)
-        test_gate27_driver_m2(tmpdir, kbuild)
-        test_gate28_driver_m3_e1000e(tmpdir, kbuild)
-        test_gate29_driver_m4_xhci(tmpdir, kbuild)
-        test_gate31_appliance_supervisor_dhcp(tmpdir, kbuild)
-        test_gate32_uefi_gpt_appliance(tmpdir, kbuild)
-        test_gate33_frr_commit_fence(tmpdir, kbuild)
-        test_gate34_ring3_ext4_jbd2(tmpdir, kbuild)
-        test_gate35_amd_vi_iommu(tmpdir, kbuild)
-        g36_summary = test_gate36_lexell_busybox_on_ext4(tmpdir, kbuild)
-        test_gate37_c_busybox_on_ext4(tmpdir, kbuild, g36_summary)
-        test_gate38_procfs_and_htop(tmpdir, kbuild)
-        test_gate39_tickless_idle(tmpdir, kbuild)
-        test_gate40_lexdb_and_httpd(tmpdir, kbuild)
-        test_gate41_ring3_fs_cache_and_share_ro(tmpdir, kbuild)
-        test_gate42_security_buddy_hugepage_pcid(tmpdir, kbuild)
-        test_gate43_scaling_256fds_epoll_sliding_tcp(tmpdir, kbuild)
-        test_gate44_cloud_guest_openstack(tmpdir, kbuild)
-        test_gate45_pty_and_lextaskman(tmpdir, kbuild)
-        test_gate46_lexvm_nested_svm_lexlink(tmpdir, kbuild)
-        test_gate_numa_topology(tmpdir, kbuild)
-        test_gate_smp72(tmpdir, kbuild)
+        if want("3", "5", "6", "streaming"):
+            test_gates_3_5_6_streaming(tmpdir, kbuild)
+        if want("2", "4", "preempt"):
+            test_gates_2_4_compat_preempt(tmpdir, kbuild)
+        if want("7"):
+            test_gate7_process_lifecycle(tmpdir, kbuild)
+        if want("8"):
+            test_gate8_shell_vfs_and_native_lexell(tmpdir, kbuild)
+        if want("9"):
+            test_gate9_lxlc_on_lexellkernel(tmpdir, kbuild)
+        if want("10"):
+            test_gate10_persistent_ext2(tmpdir, kbuild)
+        if want("11"):
+            test_gate11_4core_pthreads_futex(tmpdir, kbuild)
+        if want("12"):
+            test_gate12_virtio_net_http(tmpdir, kbuild)
+        if want("13"):
+            test_gate13_dynamic_elf_and_host_apps(tmpdir, kbuild)
+        if want("14"):
+            test_gate14_epoll_nonblock_signals(tmpdir, kbuild)
+        if want("15"):
+            test_gate15_mainframe_frr_ffdc(tmpdir, kbuild)
+        if want("16"):
+            test_gate16_outbound_net_and_ext2_subdirs(tmpdir, kbuild)
+        if want("17", "wlm", "eevdf"):
+            test_gate17_wlm_and_channel_programs(tmpdir, kbuild)
+        if want("19"):
+            test_gate19_hotswap(tmpdir, kbuild)
+        if want("20"):
+            test_gate20_native_lexell_app(tmpdir, kbuild)
+        if want("21"):
+            test_gate21_native_kernel_emit_obj(tmpdir, kbuild)
+        if want("22"):
+            test_gate22_cow_ext2_bash_python3(tmpdir, kbuild)
+        if want("23"):
+            test_gate23_curl_and_self_hotswap(tmpdir, kbuild)
+        if want("24", "24b"):
+            test_gate24_phase19(tmpdir, kbuild)
+        if want("25", "25a"):
+            test_gate25_phase20(tmpdir, kbuild)
+        if want("26"):
+            test_gate26_driver_m1(tmpdir, kbuild)
+        if want("27"):
+            test_gate27_driver_m2(tmpdir, kbuild)
+        if want("28"):
+            test_gate28_driver_m3_e1000e(tmpdir, kbuild)
+        if want("29"):
+            test_gate29_driver_m4_xhci(tmpdir, kbuild)
+        if want("31"):
+            test_gate31_appliance_supervisor_dhcp(tmpdir, kbuild)
+        if want("32"):
+            test_gate32_uefi_gpt_appliance(tmpdir, kbuild)
+        if want("33"):
+            test_gate33_frr_commit_fence(tmpdir, kbuild)
+        if want("34"):
+            test_gate34_ring3_ext4_jbd2(tmpdir, kbuild)
+        if want("35"):
+            test_gate35_amd_vi_iommu(tmpdir, kbuild)
+        if want("36", "37"):
+            g36_summary = test_gate36_lexell_busybox_on_ext4(tmpdir, kbuild)
+            if want("37"):
+                test_gate37_c_busybox_on_ext4(tmpdir, kbuild, g36_summary)
+        if want("38"):
+            test_gate38_procfs_and_htop(tmpdir, kbuild)
+        if want("39"):
+            test_gate39_tickless_idle(tmpdir, kbuild)
+        if want("40"):
+            test_gate40_lexdb_and_httpd(tmpdir, kbuild)
+        if want("41"):
+            test_gate41_ring3_fs_cache_and_share_ro(tmpdir, kbuild)
+        if want("42"):
+            test_gate42_security_buddy_hugepage_pcid(tmpdir, kbuild)
+        if want("43"):
+            test_gate43_scaling_256fds_epoll_sliding_tcp(tmpdir, kbuild)
+        if want("44"):
+            test_gate44_cloud_guest_openstack(tmpdir, kbuild)
+        if want("45"):
+            test_gate45_pty_and_lextaskman(tmpdir, kbuild)
+        if want("46"):
+            test_gate46_lexvm_nested_svm_lexlink(tmpdir, kbuild)
+        if want("numa"):
+            test_gate_numa_topology(tmpdir, kbuild)
+        if want("smp72"):
+            test_gate_smp72(tmpdir, kbuild)
+        if want("resmgr"):
+            test_gate_resmgr(tmpdir, kbuild)
 
     if not had_build_dir and (KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
 
-    print("ALL LIVE KVM E2E GATES (0-46) PASSED!")
+    if only is None:
+        print("ALL LIVE KVM E2E GATES (0-46) PASSED!")
+    else:
+        print(f"SELECTED LIVE KVM E2E GATES ({','.join(sorted(only))}) PASSED!")
     return 0
 
 

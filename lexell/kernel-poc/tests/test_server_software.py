@@ -288,6 +288,27 @@ int main(void) {
         return 1;
     }
 
+    if (chmod("/mnt/tmp", 01777) != 0) {
+        fprintf(stderr, "[gate54] chmod /mnt/tmp failed errno=%d\n", errno);
+        return 1;
+    }
+    if (mkdir("/mnt/pgdata", 0700) != 0 && errno != EEXIST) {
+        fprintf(stderr, "[gate54] mkdir /mnt/pgdata failed errno=%d\n", errno);
+        return 3;
+    }
+    if (mkdir("/run", 0755) != 0 && errno != EEXIST) {
+        fprintf(stderr, "[gate54] mkdir /run failed errno=%d\n", errno);
+        return 3;
+    }
+    if (mkdir("/run/pgsock", 0755) != 0 && errno != EEXIST) {
+        fprintf(stderr, "[gate54] mkdir /run/pgsock failed errno=%d\n", errno);
+        return 3;
+    }
+    if (chown("/mnt/pgdata", 1000, 1000) != 0 || chown("/run/pgsock", 1000, 1000) != 0) {
+        fprintf(stderr, "[gate54] chown pgdata/pgsock failed errno=%d\n", errno);
+        return 3;
+    }
+
     if (setgid(1000) != 0 || setuid(1000) != 0) {
         fprintf(stderr, "[gate54] setgid/setuid(1000) failed errno=%d\n", errno);
         return 2;
@@ -296,15 +317,6 @@ int main(void) {
         fprintf(stderr, "[gate54] uid/gid mismatch: uid=%u euid=%u gid=%u egid=%u\n",
                 (unsigned)getuid(), (unsigned)geteuid(), (unsigned)getgid(), (unsigned)getegid());
         return 2;
-    }
-
-    if (mkdir("/mnt/pgdata", 0700) != 0 && errno != EEXIST) {
-        fprintf(stderr, "[gate54] mkdir /mnt/pgdata failed errno=%d\n", errno);
-        return 3;
-    }
-    if (mkdir("/mnt/pgsock", 0755) != 0 && errno != EEXIST) {
-        fprintf(stderr, "[gate54] mkdir /mnt/pgsock failed errno=%d\n", errno);
-        return 3;
     }
 
     printf("[gate54 @ core 0] Step 54A: running unmodified /usr/bin/initdb (uid=%u euid=%u)\n",
@@ -340,7 +352,7 @@ int main(void) {
         char *const argv[] = {
             "/usr/bin/postgres",
             "-D", "/mnt/pgdata",
-            "-k", "/mnt/pgsock",
+            "-k", "/run/pgsock",
             "-h", "127.0.0.1",
             "-p", "5432",
             "-c", "shared_buffers=4MB",
@@ -815,7 +827,7 @@ def test_gate54_postgres18(tmpdir: Path, kbuild: Path) -> None:
     ver_m = re.search(r"^(PostgreSQL 18\.7[^\r\n]*)", log, re.MULTILINE)
     ver_line = ver_m.group(1) if ver_m else "PostgreSQL 18.7"
     print("  [Gate 54A] initdb -D /mnt/pgdata --no-locale --encoding=UTF8 -A trust -U postgres -> exit=0")
-    print("  [Gate 54B] multi-process postgres 18.7 listening on 127.0.0.1:5432 + /mnt/pgsock/.s.PGSQL.5432")
+    print("  [Gate 54B] multi-process postgres 18.7 listening on 127.0.0.1:5432 + /run/pgsock/.s.PGSQL.5432")
     print(f"  [Gate 54C] psql TCP ACID transaction -> {ver_line[:60]}... | rows=[1|alice|800, 2|bob|700] | sum=1500")
     print("  [Gate 54D] SIGTERM clean checkpoint shutdown -> exit=0")
     print(f"  [Gate 54 e2fsck -fn]", fsck_res.stdout.strip().replace("\n", " | "))

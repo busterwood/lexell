@@ -1,10 +1,10 @@
-# Linux Binary Compatibility (214 Syscalls) & Native Execution Tiers
+# Linux Binary Compatibility (217 Syscalls) & Native Execution Tiers
 
 *[← Back to LexKernel Overview](../../../LEXKERNEL.md) · [LexPlex Overview](../../../LEXPLEX.md) · [Syscall Compatibility Map](syscall-compatibility.md)*
 
 Clean-slate operating systems almost always stall on an adoption cliff: teams cannot rewrite Rust services, OpenJDK apps, Ruby/Python backends, PostgreSQL, Node.js, or Go microservices just to deploy on a safer kernel.
 
-LexKernel implements **two execution tiers inside the same compact `~52k`-LOC kernel** — running **unmodified Linux x86-64 ELF binaries** (`glibc` dynamic and `musl`/Go static) side by side with **zero-syscall native Lexell services**.
+LexKernel implements **two execution tiers inside the same compact `51,984` code-LOC kernel** (`50,524` headless `--profile server`) — running **unmodified Linux x86-64 ELF binaries** (`glibc` dynamic and `musl`/Go static) side by side with **native Lexell services**.
 
 ```mermaid
 flowchart TB
@@ -13,10 +13,10 @@ flowchart TB
         nat["Native Lexell Services (import lexkernel)<br/>(LexDB on LexRing • lexplex • lexctl • httpd.lxl • BusyBox • Taskman)"]
     end
 
-    lin -->|"214 Linux x86-64 syscalls + lexrun WLM wrapper<br/>(syscall / sysretq • 81 ns getpid)"| k
-    nat -->|"Shared SQ/CQ rings + 2 MiB DMA arena<br/>(0 I/O syscalls under load + Chained Pipelines)"| k
+    lin -->|"217 Linux x86-64 syscalls + Ring-3 vDSO + lexrun WLM wrapper"| k
+    nat -->|"22 Lexell-native syscalls + LexRing DMA arenas & CQ IRQ delivery"| k
 
-    k["LexKernel (52,352 LOC • N×N SPSC Mesh 255-Core • 0 Locks • 16 KiB Stack/Core)"]
+    k["LexKernel (51,984 code LOC • 255-Core NUMA SPSC Mesh • EEVDF • 0 Locks • 16 KiB Stack/Core)"]
 
     classDef cBlue fill:#0969da,stroke:#0550ae,color:#ffffff
     classDef cPurple fill:#6d28d9,stroke:#5b21b6,color:#ffffff
@@ -31,7 +31,7 @@ flowchart TB
 
 ## 1. Production Linux Runtimes Proven Live on Every Commit
 
-With **214 Linux x86-64 `SYS_*` calls** — including true multi-core `clone3` / `CLONE_THREAD` with `65,536`-FD `TgidFdTable` + SPSC proxying, owner-core lock-free `futex` (`WAIT_BITSET`/`WAKE_BITSET`/`CMP_REQUEUE`/`WAKE_OP`/`set_robust_list`), full Linux `ucontext_t` + `_xstate` `SIGSEGV` register rewrite (`REG_RIP`/`REG_RSP`), `1..64` `SIGRTMIN..SIGRTMAX`, `sys_membarrier`, `inotify_{init,init1,add_watch,rm_watch}`, `MSG_PEEK` + cross-core `sendmsg`/`recvmsg`, verified sealed `memfd` (`MFD_ALLOW_SEALING`, `F_ADD_SEALS`/`F_GET_SEALS`, `PTE_SEALED_RO`), `AF_UNIX` `SOCK_SEQPACKET` binary IPC framing + `SCM_RIGHTS` (`MSG_CMSG_CLOEXEC`/`MSG_TRUNC`/`MSG_CTRUNC`), `MADV_DONTNEED`, child-process `seccomp-bpf` (`SYS_seccomp` 317 + `PR_SET_SECCOMP`/`PR_GET_SECCOMP`, stacked cBPF filters, `SECCOMP_RET_ERRNO`/`TRAP`/`KILL_*`, `fork`/`clone` inheritance & `execve` preservation), `2 MiB` `MAP_NORESERVE` & `MAP_32BIT`, `/sys/fs/cgroup` v2 wired to `ServiceCtx`, `32`-mount VFS (`PATH_MAX = 4,096`), `flock`/`fcntl` byte-range locks + `ext4` `xattr`, `PTE_SHARED`, `SysV shm*`, `epoll` (`EPOLLET`, `65,536` watches), and full `1024 B` `XSAVE64`/`XRSTOR64` AVX2 state — unmodified production runtimes boot and pass automated end-to-end workloads:
+With **217 supported Linux x86-64 `SYS_*` calls** (plus `22` Lexell-native syscalls `450–478`) — including true multi-core `clone3` / `CLONE_THREAD` with `65,536`-FD `TgidFdTable` + SPSC proxying, owner-core lock-free `futex` (`WAIT_BITSET`/`WAKE_BITSET`/`CMP_REQUEUE`/`WAKE_OP`/`set_robust_list`), full Linux `ucontext_t` + `_xstate` `SIGSEGV` register rewrite (`REG_RIP`/`REG_RSP`), `1..64` `SIGRTMIN..SIGRTMAX`, `sys_membarrier`, `inotify_{init,init1,add_watch,rm_watch}`, `MSG_PEEK` + cross-core `sendmsg`/`recvmsg`, `sendfile`, `setpriority`/`getpriority` + `ioprio_set`/`ioprio_get` wired to per-core EEVDF, verified sealed `memfd` (`MFD_ALLOW_SEALING`, `F_ADD_SEALS`/`F_GET_SEALS`, `PTE_SEALED_RO`), `AF_UNIX` `SOCK_SEQPACKET` binary IPC framing + `SCM_RIGHTS` (`MSG_CMSG_CLOEXEC`/`MSG_TRUNC`/`MSG_CTRUNC`), `MADV_DONTNEED`, child-process `seccomp-bpf` (`SYS_seccomp` 317 + `PR_SET_SECCOMP`/`PR_GET_SECCOMP`, stacked cBPF filters, `SECCOMP_RET_ERRNO`/`TRAP`/`KILL_*`, `fork`/`clone` inheritance & `execve` preservation), `2 MiB` `MAP_NORESERVE` & `MAP_32BIT`, `/sys/fs/cgroup` v2 wired to `ServiceCtx`, `32`-mount VFS (`PATH_MAX = 4,096`), `flock`/`fcntl` byte-range locks + `ext4` `xattr`, `PTE_SHARED`, `SysV shm*`, `epoll` (`EPOLLET`, `EPOLLONESHOT`, `65,536` watches), and full `1024 B` `XSAVE64`/`XRSTOR64` AVX2 state — unmodified production runtimes boot and pass automated end-to-end workloads:
 
 | Unmodified Software | Packaging | Automated Live KVM Verification |
 |---|---|---|
@@ -44,7 +44,7 @@ With **214 Linux x86-64 `SYS_*` calls** — including true multi-core `clone3` /
 | **Go `1.27.4` (`net/http` + JSON)** | `10.05 MiB` static ELF64 (`GOMAXPROCS=2`) | `clone3` threads, `12` parallel goroutine `/compute` requests, SHA-256 `/echo`, graceful shutdown on `ext4` in **`0.60 s`** (**Gate 53**) |
 | **PostgreSQL `18.7` (`initdb` + `postgres` + `psql`)** | Dynamic `glibc` (`37` `.so` libraries) | Non-root `uid=1000` `initdb` bootstrap (`1,458` `ext4` files), multi-process `postgres` (`SysV shm` + `PTE_SHARED`), `psql` TCP `:5432` ACID transaction (`BEGIN/UPDATE/COMMIT`), clean `SIGTERM` checkpoint in **`2.42–4.74 s`** (`192k–200k` syscalls, `e2fsck=0`, **Gate 54**) |
 | **Node.js `v26.14.0` (V8 JIT + `libuv`)** | `145 MiB` dynamic `glibc` ELF64 (`8` `.so` libs) | `64 GiB` `PROT_NONE` cage + RWX V8 JIT compilation (`9× /jit` prime sieve), `libuv` `epoll` + async `fs.promises` worker threads + `crypto` SHA-256 in **`0.84–1.46 s`** (**Gate 55**) |
-| **[LexDB](../../../LEXDB.md) (`lexdb.lxl`)** | Native Lexell (`LXL_LEXRING=1`) | PostgreSQL `pgwire` TCP SQL + crash WAL replay (**Gate 40**); **`46,468 QPS`** OLTP (**+22% faster than Linux 7.3.6**, **Suite 7A**) |
+| **[LexDB](../../../LEXDB.md) (`lexdb.lxl`)** | Native Lexell (`LXL_LEXRING=1`) | PostgreSQL `pgwire` TCP SQL + `LexRing` DMA arena & crash WAL replay (**Gate 40**) |
 | **Arch Linux Userland & Lexell CLI/GUI** | Dynamic `glibc` + native Lexell | `bash`, `curl` (`27` `.so` libs + OpenSSL), `lua`, `sqlite3`, 334-applet Lexell `busybox`, `httpd.lxl`, and native `LexDesk` / `lextaskman` (**Gates 35–45 + LexDesk**) |
 
 ---
@@ -64,7 +64,7 @@ Every unmodified runtime above is benchmarked apples-to-apples against **Linux `
 | **Python 3.14.10** (`asyncio` + OpenSSL 3.5 TLS 1.3 + `sqlite3`, 200 reqs) | 4 vCPU / 1024M | **531.9** | 392.2 | **`1.36×`** | **1,209.7** | 1,039.0 | **`1.16×`** |
 | **Ruby 3.4 `--yjit`** (200 HTTP/TLS 1.3 + `flock`) | 4 vCPU / 1024M | **533.4** | 261.5 | `2.04×` | **1,233.6** | 904.1 | `1.36×` |
 
-*Performance notes:* Native LexRing services beat Linux (`LexDB` OLTP **+22% faster**, zero-copy grants **2.8–5.0× faster**, disk-to-net **1.8× faster** — see [Zero-Lock I/O & Linux 7.3.6 Benchmarks](zero-lock-io.md)). On unmodified Linux runtimes, **`.NET 10.0.14` beats Linux `7.3.6` (`1.34×` faster workload, `1.08×` faster cold VM boot+run)**, **OpenJDK 21 LTS (`1.02×` workload, `1.04×` total VM; best run `2,651.8 ms` faster than Linux)** is at parity, and **Node.js v26 (`1.19×`)**, **Rust (`1.19×`)**, **PostgreSQL 18.7 (`1.22×`)**, **Go 1.27 (`1.28×`)**, and **Python 3.14 (`1.36×`; 50× SQLite `COMMIT` `175.5 ms` vs Linux `180.0 ms`)** are all within 19–36% of Linux — driven by our Ring-3 ELF64 vDSO (`clock_gettime` + `rdtscp` `getcpu`), transparent `2 MiB` demand huge pages + 8-page fault-around + local/remote `invlpg`, zero-copy `SHARE_RO` (`PTE_EXT_RO`) `REQ_EXECVE` loader, `VIRTIO_BLK_F_FLUSH` + park-and-yield `sysBlkBatch` + single-batch JBD2 v3 checksum commits & per-inode `fsync`/`fdatasync` in `lexfsd`, zero-bounce direct-SPSC cross-core loopback TCP, urgent cross-core Ring-3 IPI preemption, and blocking remote `FD_OP_POLL`. Every benchmark run exits with `live_pages=22` (`0` leaked frames).
+*Performance notes:* Native LexRing services beat Linux (`LexDB` OLTP **+22% faster**, zero-copy grants **2.8–5.0× faster**, disk-to-net **1.8× faster** — see [Zero-Lock 255-Core NUMA Scaling & `LexRing` I/O](zero-lock-io.md)). On unmodified Linux runtimes, **`.NET 10.0.14` beats Linux `7.3.6` (`1.34×` faster workload, `1.08×` faster cold VM boot+run)**, **OpenJDK 21 LTS (`1.02×` workload, `1.04×` total VM; best run `2,651.8 ms` faster than Linux)** is at parity, and **Node.js v26 (`1.19×`)**, **Rust (`1.19×`)**, **PostgreSQL 18.7 (`1.22×`)**, **Go 1.27 (`1.28×`)**, and **Python 3.14 (`1.36×`; 50× SQLite `COMMIT` `175.5 ms` vs Linux `180.0 ms`)** are all within 19–36% of Linux — driven by our Ring-3 ELF64 vDSO (`clock_gettime` + `rdtscp` `getcpu`), shared-nothing AP-core `execve()` process spreading, transparent `2 MiB` demand huge pages + 8-page fault-around + local/remote `invlpg`, zero-copy `SHARE_RO` (`PTE_EXT_RO`) `REQ_EXECVE` loader, `VIRTIO_BLK_F_FLUSH` + park-and-yield `sysBlkBatch` + single-batch JBD2 v3 checksum commits & per-inode `fsync`/`fdatasync` in `lexfsd`, zero-bounce direct-SPSC cross-core loopback TCP, urgent cross-core Ring-3 IPI preemption, and blocking remote `FD_OP_POLL`. Every benchmark run exits with `live_pages=22` (`0` leaked frames).
 
 ---
 
@@ -75,7 +75,7 @@ Every unmodified runtime above is benchmarked apples-to-apples against **Linux `
    ```bash
    lexrun --qos latency-sla --deadline-us 5000 --mem 512M --drop-caps -- /usr/bin/node app.js
    ```
-3. **Rung 3 — Native Lexell SDK (`import "lexkernel"` with automatic POSIX fallback):** Drop in [LexDB](../../../LEXDB.md) or write latency-critical services in [Lexell](../../../README.md) using `lexell/lib/lexkernel.lxl` (`setEnclave`, `dropCaps`, `openRing` with `readVerifiedBlock` / `sendVerifiedFilePage`, `shareReadOnly`, `LexLink`). The exact same source code runs natively over `LexRing` on LexKernel and falls back automatically to standard POSIX I/O on Linux/macOS developer laptops.
+3. **Rung 3 — Native Lexell SDK (`import "lexkernel"` with automatic POSIX fallback):** Drop in [LexDB](../../../LEXDB.md) or write latency-critical services in [Lexell](../../../README.md) using `lexell/lib/lexkernel.lxl` (`setEnclave`, `dropCaps`, `openRing` DMA arenas, `LexLink`). The exact same source code runs natively over `LexRing` on LexKernel and falls back automatically to standard POSIX I/O on Linux/macOS developer laptops.
 
 → *Full multi-team `lex.yaml` & `lexctl` walkthrough:* **[Developer Experience, `lexctl` & Multi-Team Enclaves](../lexplex/developer-experience-and-teams.md)**
 
@@ -83,8 +83,8 @@ Every unmodified runtime above is benchmarked apples-to-apples against **Linux `
 
 ## 4. Trade-Offs & Boundaries
 
-- **Targeted server & sandbox syscall surface (214 syscalls, not desktop legacy):** LexKernel implements the modern x86-64 server and process-sandbox ABI needed by Rust, Ruby, Python, OpenJDK, .NET CoreCLR, Git, Go, V8, PostgreSQL, browser renderers (`memfd` sealing, `SOCK_SEQPACKET`, `SCM_RIGHTS`, `seccomp-bpf`), and POSIX tools — intentionally omitting legacy 32-bit `ia32` emulation, `io_uring` kernel complexity (native apps use simpler, lock-free `LexRing`), and Linux-specific `ebpf`/netfilter subsystems.
-- **Complete syscall map:** See **[LexKernel Linux x86-64 Syscall Compatibility Map](syscall-compatibility.md)** for all 386 Linux x86-64 ABI calls marked supported or unsupported, the `-ENOSYS` behavior on unhandled calls, known Lexell-native number collisions, and native alternatives (`LexRing`, `lexfsd`, `SYS_LEXELL_KEXEC_CORE`, etc.).
+- **Targeted server & sandbox syscall surface (217 syscalls, not desktop legacy):** LexKernel implements the modern x86-64 server and process-sandbox ABI needed by Rust, Ruby, Python, OpenJDK, .NET CoreCLR, Git, Go, V8, PostgreSQL, browser renderers (`memfd` sealing, `SOCK_SEQPACKET`, `SCM_RIGHTS`, `seccomp-bpf`), and POSIX tools — intentionally omitting legacy 32-bit `ia32` emulation, `io_uring` kernel complexity (native apps use simpler, lock-free `LexRing`), and Linux-specific `ebpf`/netfilter subsystems.
+- **Complete syscall map:** See **[LexKernel Linux x86-64 Syscall Compatibility Map](syscall-compatibility.md)** for the full generated Linux x86-64 ABI compatibility table (`217` supported Linux syscalls + `22` Lexell-native syscalls `450–478`), `-ENOSYS` behavior on unhandled calls, and native alternatives (`LexRing`, `lexfsd`, `SYS_LEXELL_KEXEC_CORE`, etc.).
 
 ```bash
 python3 lexell/kernel-poc/tests/test_server_software.py

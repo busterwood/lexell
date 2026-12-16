@@ -52,11 +52,11 @@
 .equ CL_FAST_CLK_LAST_NS,    34256
 .equ CL_SIG_FPU_HVA0,        34288
 .equ CL_SIG_FPU_HVA1,        34296
-.equ CL_INPUT_IRQ_PENDING,   36704
-.equ CL_PENDING_INVLPG_CR3,  37208
-.equ CL_PENDING_INVLPG_CNT,  37216
-.equ CL_PENDING_INVLPG_VA,   37224
-.equ CL_IN_USER_MODE,        37352
+.equ CL_INPUT_IRQ_PENDING,   36072
+.equ CL_PENDING_INVLPG_CR3,  36576
+.equ CL_PENDING_INVLPG_CNT,  36584
+.equ CL_PENDING_INVLPG_VA,   36592
+.equ CL_IN_USER_MODE,        36720
 
 /* SavedRegs / Tcb prefix offsets (must match kernel/tcb.lxl SavedRegs & Tcb) */
 .equ REG_RAX,          0
@@ -161,8 +161,9 @@ syscall_entry:
     mov r10, qword ptr gs:[CL_ACTIVE_TCB]
     mov r9, qword ptr [r10 + REG_CR3]
     mov r10, qword ptr gs:[CL_HHDM_BASE]
-    mov rax, rsi; shr rax, 39; and eax, 511
-    cmp eax, 256; jae .Lclk_fallback
+    mov rax, rsi; shr rax, 47
+    test rax, rax; jnz .Lclk_fallback
+    mov rax, rsi; shr rax, 39
     add r9, r10
     mov rax, qword ptr [r9 + rax * 8]
     mov edx, eax; and edx, 5; cmp edx, 5; jne .Lclk_fallback

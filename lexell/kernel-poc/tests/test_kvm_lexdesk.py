@@ -358,7 +358,7 @@ def wait_screen_ocr(mon: HmpMonitor, tmpdir: Path, tag: str, predicate,
     )
 
 
-def build_image(tmpdir: Path, fbsim: bool = False) -> Path:
+def build_image(tmpdir: Path, fbsim: bool = False, extra_args: list[str] | None = None) -> Path:
     img = tmpdir / "lexos.img"
     kbuild = tmpdir / "kbuild"
     env = os.environ.copy()
@@ -373,6 +373,8 @@ def build_image(tmpdir: Path, fbsim: bool = False) -> Path:
     ]
     if fbsim:
         args.append("--fbsim")
+    if extra_args:
+        args.extend(extra_args)
     res = subprocess.run(
         args,
         cwd=REPO_ROOT, env=env, stdin=subprocess.DEVNULL,
@@ -479,7 +481,8 @@ def run_qemu(img: Path, tmpdir: Path) -> tuple[int, str, float, dict[str, float 
         if ocr0 is not None:
             norm = normalize_ocr(ocr0)
             check("lexdesk" in norm, f"LexBar OCR missing LEXDESK:\n{ocr0}")
-            check("sla" in norm, f"LexBar OCR missing SLA badge:\n{ocr0}")
+            check(any(q in norm for q in ("sys", "sla", "int", "bg")),
+                  f"LexBar OCR missing live WLM QoS badge:\n{ocr0}")
 
             bar_text = ocr_ppm(shot0, tmpdir, "bar0_crop",
                                crop=f"{w}x40+0+0", psm=7, scale="300%")

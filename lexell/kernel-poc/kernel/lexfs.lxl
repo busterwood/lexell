@@ -20,6 +20,13 @@ pub const LEXFS_CHAN_LOCK_WAITERS: int = 64
 pub const LEXFS_CHAN_STATE_PAGES: int  = 24
 pub const LEXFS_SLOT_F_BULK_WR: u32 = 0x8000_0000
 pub const LEXFS_SLOT_F_BULK_RD: u32 = 0x4000_0000
+pub const LEXFS_MOUNT_F_RESMGR: u32 = 1
+pub const LEXFS_MOUNT_F_V4: u32     = 4
+pub const LEXFS_RW_F_NONBLOCK: u32  = 0x800
+pub const LEXFS_WAKE_F_POLL_READY: u64 = 0x8000_0000_0000_0000
+pub const LEXFS_POLL_CURSOR_VALID: u64 = 0x10000
+pub const LEXFS_RES_READY_SLOTS: int   = 64
+pub const LEXFS_RES_EPOLL_WATCHERS: int = 32
 pub const LEXFS_STATUS_LOCK_PENDING: int = -1001
 pub const MAX_CORE_LEXFS_SLOTS: int = 8
 
@@ -54,6 +61,9 @@ pub const OP_SETXATTR: u32        = 25
 pub const OP_LISTXATTR: u32       = 26
 pub const OP_REMOVEXATTR: u32     = 27
 pub const OP_FS_CANCEL_WAIT: u32  = 28
+pub const OP_IOCTL: u32           = 29
+pub const OP_POLL: u32            = 30
+pub const OP_CHOWN: u32           = 31
 
 pub const REQ_OPEN: byte          = 1
 pub const REQ_STAT: byte          = 2
@@ -86,6 +96,9 @@ pub const REQ_GETXATTR: byte      = 28
 pub const REQ_SETXATTR: byte      = 29
 pub const REQ_LISTXATTR: byte     = 30
 pub const REQ_REMOVEXATTR: byte   = 31
+pub const REQ_IOCTL: byte         = 32
+pub const REQ_POLL: byte          = 33
+pub const REQ_CHOWN: byte         = 34
 
 // Page 0 of the 64 KiB SHM channel (shared ABI with userspace/lexfsd.c)
 pub type LexFsShmHdr = extern value record {
@@ -137,6 +150,8 @@ pub type LexFsReq = value record {
     pub ownerCore: byte
     pub ownerSlot: byte
     pub isRemoteProc: byte
+    pub donorWeight: u16
+    pub donorSlice: u16
     pub offset: u64
     pub length: u64
     pub done: u64
@@ -148,7 +163,8 @@ pub type LexFsReq = value record {
     pub pathPagePhys: u64
     pub path2PagePhys: u64
     pub path: [256]byte
-    pub path2: [208]byte
+    pub path2: [204]byte
+    pub callerCreds: u32
 }
 
 pub type LexFsChanCtrl = extern value record {
@@ -169,6 +185,15 @@ pub type LexFsChanCtrl = extern value record {
     pub wakeTokens: [64]u64   // +320..831 (abs +960..1471)
 }
 
+pub type LexFsResEpollWatch = value record {
+    pub used: byte
+    pub epollCore: byte
+    pub watchGen: u16
+    pub ino: u32
+    pub epollNodeIdx: i32
+    pub pad0: u32
+}
+
 pub type LexFsChanState = value record {
     pub slots: [32]LexFsReq
     pub waiters: [64]LexFsReq
@@ -179,6 +204,10 @@ pub type LexFsChanState = value record {
     pub lockWaiterTokens: [64]u64
     pub slotBulkPages: [32]u16
     pub slotBulkKind: [32]byte
+    pub resReadyIno: [64]u32
+    pub resReadyMask: [64]u16
+    pub resReadyValid: [64]byte
+    pub resEpollWatches: [32]LexFsResEpollWatch
 }
 
 pub type CoreLexFs = value record {
@@ -189,7 +218,7 @@ pub type CoreLexFs = value record {
     pub shutdownSent: byte
     pub serverTcbIdx: byte
     pub lexfsId: byte
-    pub pad0: byte
+    pub mountFlags: byte
     pub serverGen: u16
     pub generation: u16
     pub chanPageCount: u16
@@ -213,9 +242,10 @@ pub fn emptyReq(): LexFsReq {
         clientGen: 0, op: 0, flags: 0, ino: 0, dirfd1Ino: 0, dirfd2Ino: 0,
         mode: 0, fd: 0, pathLen: 0, path2Len: 0,
         lexfsId: 0, ownerCore: 0, ownerSlot: 0, isRemoteProc: 0,
+        donorWeight: 0, donorSlice: 0,
         offset: 0, length: 0, done: 0, userVa: 0, arg0: 0, arg1: 0, arg2: 0,
         callerCr3: 0, pathPagePhys: 0, path2PagePhys: 0,
-        path: [0; 256], path2: [0; 208]
+        path: [0; 256], path2: [0; 204], callerCreds: 0
     }
 }
 
@@ -285,6 +315,104 @@ pub fn (fs: mut &CoreLexFs) freeChanState(pool: mut &pmm.FramePool, pm: arch.Phy
     fs.bulkRdVa = 0
 }
 
+pub fn resReadyFindSlot(cs: &LexFsChanState, ino: u32): int {
+    let start = int(ino) & (LEXFS_RES_READY_SLOTS - 1)
+    for k in 0..LEXFS_RES_READY_SLOTS {
+        let s = (start + k) & (LEXFS_RES_READY_SLOTS - 1)
+        if cs.resReadyValid[s] != 0 && cs.resReadyIno[s] == ino {
+            return s
+        }
+    }
+    return -1
+}
+
+fn resReadyAllocSlot(cs: mut &LexFsChanState, ino: u32): int {
+    let start = int(ino) & (LEXFS_RES_READY_SLOTS - 1)
+    var freeSlot = -1
+    for k in 0..LEXFS_RES_READY_SLOTS {
+        let s = (start + k) & (LEXFS_RES_READY_SLOTS - 1)
+        if cs.resReadyValid[s] != 0 && cs.resReadyIno[s] == ino {
+            return s
+        }
+        if cs.resReadyValid[s] == 0 && freeSlot < 0 {
+            freeSlot = s
+        }
+    }
+    if freeSlot >= 0 {
+        cs.resReadyIno[freeSlot] = ino
+        cs.resReadyMask[freeSlot] = 0
+        return freeSlot
+    }
+    cs.resReadyIno[start] = ino
+    cs.resReadyMask[start] = 0
+    cs.resReadyValid[start] = 0
+    return start
+}
+
+pub fn resReadyLookup(cs: &LexFsChanState, ino: u32, outMask: mut &u16): bool {
+    let s = resReadyFindSlot(cs, ino)
+    if s >= 0 && (cs.resReadyValid[s] & 1) != 0 {
+        outMask = cs.resReadyMask[s]
+        return true
+    }
+    outMask = 0
+    return false
+}
+
+pub fn resReadySet(cs: mut &LexFsChanState, ino: u32, mask: u16) {
+    let s = resReadyAllocSlot(cs, ino)
+    cs.resReadyIno[s] = ino
+    cs.resReadyMask[s] = mask
+    cs.resReadyValid[s] = (cs.resReadyValid[s] & byte(2)) | byte(1)
+}
+
+pub fn resPollTryMarkInflight(cs: mut &LexFsChanState, ino: u32): bool {
+    let s = resReadyAllocSlot(cs, ino)
+    if (cs.resReadyValid[s] & byte(2)) != 0 {
+        return false
+    }
+    cs.resReadyValid[s] |= byte(2)
+    return true
+}
+
+pub fn resPollClearInflight(cs: mut &LexFsChanState, ino: u32) {
+    let s = resReadyFindSlot(cs, ino)
+    if s >= 0 {
+        cs.resReadyValid[s] &= ~byte(2)
+    }
+}
+
+pub fn resEpollAttach(cs: mut &LexFsChanState, ino: u32, epC: byte, epN: i32, wGen: u16) {
+    if epN < 0 { return }
+    var freeIdx = -1
+    for i in 0..LEXFS_RES_EPOLL_WATCHERS {
+        let w = cs.resEpollWatches[i]
+        if w.used != 0 && w.epollCore == epC && w.epollNodeIdx == epN {
+            cs.resEpollWatches[i].ino = ino
+            cs.resEpollWatches[i].watchGen = wGen
+            return
+        }
+        if w.used == 0 && freeIdx < 0 {
+            freeIdx = i
+        }
+    }
+    if freeIdx >= 0 {
+        cs.resEpollWatches[freeIdx] = LexFsResEpollWatch{
+            used: byte(1), epollCore: epC, watchGen: wGen, ino: ino, epollNodeIdx: epN, pad0: u32(0)
+        }
+    }
+}
+
+pub fn resEpollDetach(cs: mut &LexFsChanState, ino: u32, epC: byte, epN: i32, wGen: u16) {
+    for i in 0..LEXFS_RES_EPOLL_WATCHERS {
+        let w = cs.resEpollWatches[i]
+        if w.used != 0 && w.epollCore == epC && w.epollNodeIdx == epN &&
+           (wGen == 0 || w.watchGen == wGen) && (ino == 0 || w.ino == ino) {
+            cs.resEpollWatches[i].used = byte(0)
+        }
+    }
+}
+
 pub fn freeReqPaths(pool: mut &pmm.FramePool, pm: arch.PhysMapper, req: mut &LexFsReq) {
     if req.pathPagePhys != 0 {
         pool.freeFrame(pm, req.pathPagePhys)
@@ -329,7 +457,7 @@ pub fn setReqPath(
         req.path2PagePhys = 0
     }
     req.path2Len = u16(n)
-    if n <= 207 {
+    if n <= 203 {
         for i in 0..n { req.path2[i] = src[i] }
         req.path2[n] = 0
         return true
@@ -359,7 +487,7 @@ pub fn readReqPath(pm: arch.PhysMapper, req: &LexFsReq, isSecond: bool, dst: mut
         for i in 0..take { dst[i] = req.path[i] }
         return take
     } else {
-        let take = if n > 207 { 207 } else { n }
+        let take = if n > 203 { 203 } else { n }
         for i in 0..take { dst[i] = req.path2[i] }
         return take
     }
@@ -410,6 +538,8 @@ fn copyReqInto(dst: mut &LexFsReq, req: &LexFsReq, tcbIdx: byte, clientGen: u16)
     dst.ownerCore = req.ownerCore
     dst.ownerSlot = req.ownerSlot
     dst.isRemoteProc = req.isRemoteProc
+    dst.donorWeight = req.donorWeight
+    dst.donorSlice = req.donorSlice
     dst.offset = req.offset
     dst.length = req.length
     dst.done = req.done
@@ -418,6 +548,7 @@ fn copyReqInto(dst: mut &LexFsReq, req: &LexFsReq, tcbIdx: byte, clientGen: u16)
     dst.arg1 = req.arg1
     dst.arg2 = req.arg2
     dst.callerCr3 = req.callerCr3
+    dst.callerCreds = req.callerCreds
     dst.pathPagePhys = req.pathPagePhys
     dst.path2PagePhys = req.path2PagePhys
     if req.pathPagePhys == 0 {
@@ -428,7 +559,7 @@ fn copyReqInto(dst: mut &LexFsReq, req: &LexFsReq, tcbIdx: byte, clientGen: u16)
         dst.path[0] = 0
     }
     if req.path2PagePhys == 0 {
-        let c2 = if l2 > 207 { 207 } else { l2 }
+        let c2 = if l2 > 203 { 203 } else { l2 }
         for i in 0..c2 { dst.path2[i] = req.path2[i] }
         dst.path2[c2] = 0
     } else {

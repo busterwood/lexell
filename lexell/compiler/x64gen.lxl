@@ -566,35 +566,106 @@ const HOOKS: []str = ["exit", "getenv", "__errno_location", "pthread_create", "f
 // runtime's own, in a dynamic program too.
 fn rtHelper(name: &str): bool { return strings.startsWith(&name, "lxl_") || strings.startsWith(&name, "lxllib_") }
 
+// Blocking externs backed by the static native runtime that may run inline in a static program
+// (rt_pool_start has no pthreads without libc). Explicit blocking C calls such as usleep or
+// sqlite3_step still require dynamic linking so the pthread helper pool runs them concurrently.
+fn staticBlockOk(name: &str): bool {
+    return rtHelper(name) ||
+        name == "pread" || name == "pwrite" || name == "fsync" || name == "fdatasync" ||
+        name == "posix_fallocate" || name == "getaddrinfo"
+}
+
+fn dynWalk(p: &ir.Ir, x: int, seenF: mut &[]bool, fWork: mut &[]int, seenG: mut &[]bool, gWork: mut &[]int) {
+    if x < 0 { return }
+    let n = p.nodes[x]
+    let kc = ir.KIDS[n.k]
+    if kc == ir.K_NONE {
+        if n.k == ir.E_FUNC {
+            if !seenF[n.a] {
+                seenF[n.a] = true
+                append(fWork, n.a)
+            }
+        } else if n.k == ir.E_GLOBAL {
+            if !seenG[n.a] {
+                seenG[n.a] = true
+                append(gWork, n.a)
+            }
+        }
+        return
+    }
+    if kc != ir.K_BLOCK && kc != ir.K_CLIT && kc != ir.K_DECL {
+        dynWalk(p, n.a, seenF, fWork, seenG, gWork)
+    }
+    if kc == ir.K_AB || kc == ir.K_ABC || kc == ir.K_FOR || kc == ir.K_DECL {
+        dynWalk(p, n.b, seenF, fWork, seenG, gWork)
+    }
+    if kc == ir.K_ABC || kc == ir.K_FOR {
+        dynWalk(p, n.c, seenF, fWork, seenG, gWork)
+    }
+    if kc == ir.K_FOR {
+        dynWalk(p, n.d, seenF, fWork, seenG, gWork)
+    }
+    let l = if kc == ir.K_CALL || kc == ir.K_CLIT { n.b } else if kc == ir.K_BLOCK { n.a } else if kc == ir.K_DECL { n.c } else { -1 }
+    if l >= 0 {
+        for j in 0..p.items[l] {
+            dynWalk(p, p.items[l + 1 + j], seenF, fWork, seenG, gWork)
+        }
+    }
+}
+
 // The C functions a dynamically linked program imports (to be looked up in its libraries),
-// or none when the program can be static: when every C function it calls is in the native
-// runtime and it calls no blocking extern but the runtime's own helpers (the helper pool needs
-// libc's threads: rt_blocking). A dynamic program imports every C function it calls (the lxl_ and lxllib_ helpers
-// of the runtime excepted), so that libc's errno, environment, heap and stdio are shared as in the
-// C backend, plus libc's entry and the runtime's HOOKS.
+// or none when the program can be static: when every reachable C function it calls is in the
+// native runtime and every reachable blocking extern is allowed inline in static mode. Walks
+// only functions and globals reachable from main (matching genLive), so dead/inlined functions
+// do not force dynamic linking. A dynamic program imports every reachable C function it calls
+// (the lxl_ and lxllib_ helpers excepted), so that libc's errno, environment, heap and stdio
+// are shared as in the C backend, plus libc's entry and the runtime's HOOKS.
 pub fn dynNames(p: &ir.Ir): []str {
+    var mainF = -1
+    for i in 0..len(p.funcs) {
+        if p.funcs[i].name == "main" { mainF = i; break }
+    }
+    if mainF < 0 { return [] }
     var rt: FastMap[str, bool] = newFastMap()
     for n in rtx.SYM_NAMES { rt.put(n.clone(), true) }
+    var seenF: []bool = array(len(p.funcs), false)
+    var seenG: []bool = array(len(p.globals), false)
+    var fWork: []int = [mainF]
+    var gWork: []int = []
+    seenF[mainF] = true
     var need = false
     var seen: FastMap[str, bool] = newFastMap()
     var out: []str = ["__libc_start_main"]
     for h in HOOKS { append(mut &out, h.clone()) }
     for n in out { seen.put(n.clone(), true) }
-    for i in 0..len(p.nodes) {
-        if p.nodes[i].k != ir.E_FUNC { continue }
-        let f = p.nodes[i].a
-        // A blocking call of a C library's function needs the helper pool, whose threads are
-        // libc's; a blocking call of the runtime's own helpers (fs's and io's lxllib_ calls) does
-        // not: a static program has no helpers and runs it inline (rt_pool_start).
-        let fname = &p.funcs[f].name
-        if p.funcs[f].body >= 0 && strings.startsWith(fname, "bk1_") && !rtHelper(&fname[4..]) { need = true }
-        if p.funcs[f].body >= 0 || !p.funcs[f].isExtern { continue }
-        let name = &p.funcs[f].asmName
-        if rtHelper(&name) { continue }
-        if !rt.has(&name) { need = true }
-        if !seen.has(&name) {
-            seen.put(name.clone(), true)
-            append(mut &out, name.clone())
+    while len(fWork) > 0 || len(gWork) > 0 {
+        while len(fWork) > 0 {
+            let f = pop(mut &fWork)
+            let fun = &p.funcs[f]
+            if fun.body >= 0 {
+                if strings.startsWith(&fun.name, "bk1_") {
+                    let base = fun.name[4..].clone()
+                    if !staticBlockOk(&base) || (!rtHelper(&base) && !rt.has(&base)) { need = true }
+                }
+                dynWalk(p, fun.body, mut &seenF, mut &fWork, mut &seenG, mut &gWork)
+            } else if fun.isExtern {
+                let name = &fun.asmName
+                if rtHelper(name) { continue }
+                if !rt.has(name) { need = true }
+                if !seen.has(name) {
+                    seen.put(name.clone(), true)
+                    append(mut &out, name.clone())
+                }
+            }
+        }
+        while len(gWork) > 0 {
+            let gi = pop(mut &gWork)
+            let l = p.globals[gi].init
+            if l >= 0 {
+                for j in 0..p.items[l] {
+                    dynWalk(p, p.items[l + 1 + j], mut &seenF, mut &fWork, mut &seenG, mut &gWork)
+                }
+            }
         }
     }
     if !need { return [] }

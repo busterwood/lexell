@@ -44,8 +44,7 @@ import "./net"
 import "./syscall_net"
 import "./pty"
 import "./vm_ept"
-import "./blk3"
-import "./blk3_ops"
+import "./shmpin"
 import "./proc"
 
 const REPORT_CR3: int          = 0
@@ -271,153 +270,86 @@ fn runStep10(
     return 0
 }
 
-pub fn runStep17Blk3(
-    core0: mut &tcb.CoreLocal,
+pub fn runStep17ShmPin(
     pm: arch.PhysMapper,
     fsPool: mut &pmm.FramePool,
-    shmBase: u64,
-    cr3Phys: u64
+    shmBase: u64
 ): i32 {
-    // USB-block / generic Ring-3 block frontend SHM contract regressions
-    // (exercise core.blk3.pinShm directly, not the LexFS pin helper).
-    core0.blk3.resetEmpty()
-    let cr3Blk = match vm.newUserPml4(mut &fsPool, pm, KERNEL_CR3_PHYS) { Ok(c) { c } Err(_) { return 1730 } }
-    for p in 0..blk3.BLK3_SHM_PAGES {
+    // Shared-SHM page pinning security contract regressions
+    // (exercise shmpin.pinSharedPages / shmpin.unpinSharedPages directly).
+    let shmPages: int = 17
+    var physArr: [17]u64 = [0; 17]
+
+    // 1. Valid 17-page writable+shared window pins and unpins cleanly.
+    let cr3Ok = match vm.newUserPml4(mut &fsPool, pm, KERNEL_CR3_PHYS) { Ok(c) { c } Err(_) { return 1730 } }
+    for p in 0..shmPages {
         let pagePhys = match fsPool.allocZeroed(pm) { Some(x) { x } None { return 1731 } }
-        match vm.mapUserPage(mut &fsPool, pm, cr3Blk, shmBase + u64(p * 4096), pagePhys, vm.PTE_WRITABLE | vm.PTE_NX | vm.PTE_SHARED) {
+        match vm.mapUserPage(mut &fsPool, pm, cr3Ok, shmBase + u64(p * 4096), pagePhys, vm.PTE_WRITABLE | vm.PTE_NX | vm.PTE_SHARED) {
             Ok(_) {}
             Err(_) { return 1732 }
         }
     }
-    if !core0.blk3.pinShm(mut &fsPool, pm, cr3Blk, shmBase) { return 1733 }
-    if core0.blk3.shmPhys[0] == 0 { return 1734 }
-    core0.blk3.unpinShm(mut &fsPool, pm)
-    let _f4 = vm.freeUserAddressSpace(mut &fsPool, pm, cr3Blk)
+    if !shmpin.pinSharedPages(mut &fsPool, pm, cr3Ok, shmBase, shmPages, mut &physArr) { return 1733 }
+    if physArr[0] == 0 || physArr[shmPages - 1] == 0 { return 1734 }
+    shmpin.unpinSharedPages(mut &fsPool, pm, mut &physArr, shmPages)
+    if physArr[0] != 0 || physArr[shmPages - 1] != 0 { return 1734 }
+    let _f4 = vm.freeUserAddressSpace(mut &fsPool, pm, cr3Ok)
 
-    let cr3BlkPriv = match vm.newUserPml4(mut &fsPool, pm, KERNEL_CR3_PHYS) { Ok(c) { c } Err(_) { return 1735 } }
-    for p in 0..blk3.BLK3_SHM_PAGES {
+    // 2. Reject private (non-PTE_SHARED) mapping.
+    let cr3Priv = match vm.newUserPml4(mut &fsPool, pm, KERNEL_CR3_PHYS) { Ok(c) { c } Err(_) { return 1735 } }
+    for p in 0..shmPages {
         let pagePhys = match fsPool.allocZeroed(pm) { Some(x) { x } None { return 1736 } }
-        match vm.mapUserPage(mut &fsPool, pm, cr3BlkPriv, shmBase + u64(p * 4096), pagePhys, vm.PTE_WRITABLE | vm.PTE_NX) {
+        match vm.mapUserPage(mut &fsPool, pm, cr3Priv, shmBase + u64(p * 4096), pagePhys, vm.PTE_WRITABLE | vm.PTE_NX) {
             Ok(_) {}
             Err(_) { return 1737 }
         }
     }
-    if core0.blk3.pinShm(mut &fsPool, pm, cr3BlkPriv, shmBase) { return 1738 }
-    let _f5 = vm.freeUserAddressSpace(mut &fsPool, pm, cr3BlkPriv)
+    if shmpin.pinSharedPages(mut &fsPool, pm, cr3Priv, shmBase, shmPages, mut &physArr) { return 1738 }
+    let _f5 = vm.freeUserAddressSpace(mut &fsPool, pm, cr3Priv)
 
-    let cr3BlkHuge = match vm.newUserPml4(mut &fsPool, pm, KERNEL_CR3_PHYS) { Ok(c) { c } Err(_) { return 1739 } }
-    let hugeB = match fsPool.allocOrderZeroed(pm, 9) { Some(x) { x } None { return 1740 } }
-    match vm.mapUserHugePage2M(mut &fsPool, pm, cr3BlkHuge, shmBase, hugeB, vm.PTE_WRITABLE | vm.PTE_NX | vm.PTE_SHARED) {
-        Ok(_) {}
-        Err(_) { return 1741 }
-    }
-    if core0.blk3.pinShm(mut &fsPool, pm, cr3BlkHuge, shmBase) { return 1742 }
-    let _f6 = vm.freeUserAddressSpace(mut &fsPool, pm, cr3BlkHuge)
-
-    let cr3BlkAlias = match vm.newUserPml4(mut &fsPool, pm, KERNEL_CR3_PHYS) { Ok(c) { c } Err(_) { return 1743 } }
-    var blkFirst: u64 = 0
-    for p in 0..blk3.BLK3_SHM_PAGES {
-        var pagePhys: u64 = 0
-        if p == 0 {
-            pagePhys = match fsPool.allocZeroed(pm) { Some(x) { x } None { return 1744 } }
-            blkFirst = pagePhys
-        } else if p == 16 {
-            pagePhys = blkFirst
-            fsPool.incRef(pm, pagePhys)
-        } else {
-            pagePhys = match fsPool.allocZeroed(pm) { Some(x) { x } None { return 1745 } }
-        }
-        match vm.mapUserPage(mut &fsPool, pm, cr3BlkAlias, shmBase + u64(p * 4096), pagePhys, vm.PTE_WRITABLE | vm.PTE_NX | vm.PTE_SHARED) {
-            Ok(_) {}
-            Err(_) { return 1746 }
-        }
-    }
-    if core0.blk3.pinShm(mut &fsPool, pm, cr3BlkAlias, shmBase) { return 1747 }
-    let _f7 = vm.freeUserAddressSpace(mut &fsPool, pm, cr3BlkAlias)
-    let lres = runStep17Blk3Lifecycle(core0, pm, mut &fsPool, cr3Phys)
-    if lres != 0 { return lres }
-    return 0
-}
-
-fn runStep17Blk3Lifecycle(
-    core0: mut &tcb.CoreLocal,
-    pm: arch.PhysMapper,
-    fsPool: mut &pmm.FramePool,
-    cr3Phys: u64
-): i32 {
-    let _ = cr3Phys
-    let shmBase: u64 = 0x0000_0040_0000
-    let cr3Win = match vm.newUserPml4(mut &fsPool, pm, KERNEL_CR3_PHYS) { Ok(c) { c } Err(_) { return 1748 } }
-    for p in 0..blk3.BLK3_SHM_PAGES {
-        let phys = match fsPool.allocZeroed(pm) { Some(x) { x } None { return 1749 } }
-        match vm.mapUserPage(mut &fsPool, pm, cr3Win, shmBase + u64(p * 4096), phys,
-                             vm.PTE_WRITABLE | vm.PTE_NX | vm.PTE_SHARED) {
+    // 3. Reject non-writable (read-only PTE_SHARED) mapping.
+    let cr3Ro = match vm.newUserPml4(mut &fsPool, pm, KERNEL_CR3_PHYS) { Ok(c) { c } Err(_) { return 1748 } }
+    for p in 0..shmPages {
+        let pagePhys = match fsPool.allocZeroed(pm) { Some(x) { x } None { return 1749 } }
+        match vm.mapUserPage(mut &fsPool, pm, cr3Ro, shmBase + u64(p * 4096), pagePhys, vm.PTE_NX | vm.PTE_SHARED) {
             Ok(_) {}
             Err(_) { return 1750 }
         }
     }
-    core0.blk3.resetEmpty()
-    if !core0.blk3.pinShm(mut &fsPool, pm, cr3Win, shmBase) { return 1751 }
-    core0.blk3.attached = true
-    core0.blk3.shmVa = shmBase
-    core0.blk3.shmCr3 = cr3Win
-    let tO = 249
-    let tA = 250
-    let tB = 251
-    core0.blk3.ownerTcbIdx = byte(tO)
-    core0.blk3.ownerGen = u16(9)
-    core0.tcbs()[tO].generation = u16(9)
-    core0.tcbs()[tO].state = tcb.TaskState.Running
-    core0.tcbs()[tO].regs.cr3 = cr3Win
-    let bhdr = pm.sliceMut[blk3.Blk3ShmHdr](core0.blk3.shmPhys[0], 1)
-    bhdr[0].magic = blk3.BLK3_SHM_MAGIC
-    bhdr[0].version = blk3.BLK3_SHM_VERSION
-    bhdr[0].sectorSize = 512
-    bhdr[0].capacityBytes = 0x2_0000_0000
-    core0.tcbs()[tA].generation = u16(7)
-    core0.tcbs()[tA].state = tcb.TaskState.Waiting
-    core0.tcbs()[tA].cont = tcb.SyscallCont.WaitBlk3
-    core0.tcbs()[tA].regs.cr3 = cr3Win
-    core0.tcbs()[tA].fds[3] = tcb.FdEntry{kind: tcb.FD_BLK3, flags: 0, targetIdx: u16(1), offset: 0xffff_fe00}
-    core0.tcbs()[tB].generation = u16(8)
-    core0.tcbs()[tB].state = tcb.TaskState.Waiting
-    core0.tcbs()[tB].cont = tcb.SyscallCont.WaitBlk3
-    core0.tcbs()[tB].regs.cr3 = cr3Win
-    core0.tcbs()[tB].fds[3] = tcb.FdEntry{kind: tcb.FD_BLK3, flags: 0, targetIdx: u16(2), offset: 0}
-    var reqB = blk3.emptyReq()
-    reqB.waiterTcbIdx = byte(tA); reqB.waiterGen = u16(7); reqB.sequential = true
-    reqB.fdToken = u16(1); reqB.fd = u16(3); reqB.count = 512; reqB.cr3 = cr3Win
-    if !blk3_ops.enqueueReq(core0, reqB) { return 1752 }
-    if blk3_ops.tryStartNext(core0, pm) { return 1753 }
-    if core0.tcbs()[tA].regs.rax != ~u64(26) { return 1754 }
-    core0.tcbs()[tA].state = tcb.TaskState.Waiting
-    core0.tcbs()[tA].cont = tcb.SyscallCont.WaitBlk3
-    reqB.count = 511
-    if !blk3_ops.enqueueReq(core0, reqB) { return 1755 }
-    if !blk3_ops.tryStartNext(core0, pm) { return 1756 }
-    if core0.blk3.phase != blk3.BLK3_PHASE_WAIT || core0.blk3.active.waiterTcbIdx != byte(tA) { return 1757 }
-    if bhdr[0].length != 511 || bhdr[0].offset != 0xffff_fe00 { return 1758 }
-    core0.blk3.phase = blk3.BLK3_PHASE_IDLE
-    core0.blk3.active = blk3.emptyReq()
-    core0.tcbs()[tA].state = tcb.TaskState.Waiting
-    core0.tcbs()[tA].cont = tcb.SyscallCont.WaitBlk3
-    var r1 = blk3.emptyReq()
-    r1.waiterTcbIdx = byte(tA); r1.waiterGen = u16(7); r1.fdToken = u16(1); r1.fd = u16(3); r1.count = 512; r1.cr3 = cr3Win
-    var r2 = blk3.emptyReq()
-    r2.waiterTcbIdx = byte(tB); r2.waiterGen = u16(8); r2.fdToken = u16(2); r2.fd = u16(3); r2.count = 512; r2.offset = 512; r2.cr3 = cr3Win
-    if !blk3_ops.enqueueReq(core0, r1) || !blk3_ops.enqueueReq(core0, r2) { return 1759 }
-    if !blk3_ops.tryStartNext(core0, pm) { return 1760 }
-    if core0.blk3.active.waiterTcbIdx != byte(tA) { return 1761 }
-    core0.blk3.unpinShm(mut &fsPool, pm)
-    core0.blk3.resetEmpty()
-    let _f8 = vm.freeUserAddressSpace(mut &fsPool, pm, cr3Win)
-    core0.tcbs()[tO].state = tcb.TaskState.Free
-    core0.tcbs()[tA].state = tcb.TaskState.Free
-    core0.tcbs()[tA].cont = tcb.SyscallCont.None
-    core0.tcbs()[tA].fds[3] = fdops.emptyFd()
-    core0.tcbs()[tB].state = tcb.TaskState.Free
-    core0.tcbs()[tB].cont = tcb.SyscallCont.None
-    core0.tcbs()[tB].fds[3] = fdops.emptyFd()
+    if shmpin.pinSharedPages(mut &fsPool, pm, cr3Ro, shmBase, shmPages, mut &physArr) { return 1751 }
+    let _fRo = vm.freeUserAddressSpace(mut &fsPool, pm, cr3Ro)
+
+    // 4. Reject 2 MiB huge-page mapping.
+    let cr3Huge = match vm.newUserPml4(mut &fsPool, pm, KERNEL_CR3_PHYS) { Ok(c) { c } Err(_) { return 1739 } }
+    let hugeB = match fsPool.allocOrderZeroed(pm, 9) { Some(x) { x } None { return 1740 } }
+    match vm.mapUserHugePage2M(mut &fsPool, pm, cr3Huge, shmBase, hugeB, vm.PTE_WRITABLE | vm.PTE_NX | vm.PTE_SHARED) {
+        Ok(_) {}
+        Err(_) { return 1741 }
+    }
+    if shmpin.pinSharedPages(mut &fsPool, pm, cr3Huge, shmBase, shmPages, mut &physArr) { return 1742 }
+    let _f6 = vm.freeUserAddressSpace(mut &fsPool, pm, cr3Huge)
+
+    // 5. Reject duplicate/aliased physical frame within the pinned window.
+    let cr3Alias = match vm.newUserPml4(mut &fsPool, pm, KERNEL_CR3_PHYS) { Ok(c) { c } Err(_) { return 1743 } }
+    var firstPhys: u64 = 0
+    for p in 0..shmPages {
+        var pagePhys: u64 = 0
+        if p == 0 {
+            pagePhys = match fsPool.allocZeroed(pm) { Some(x) { x } None { return 1744 } }
+            firstPhys = pagePhys
+        } else if p == 16 {
+            pagePhys = firstPhys
+            fsPool.incRef(pm, pagePhys)
+        } else {
+            pagePhys = match fsPool.allocZeroed(pm) { Some(x) { x } None { return 1745 } }
+        }
+        match vm.mapUserPage(mut &fsPool, pm, cr3Alias, shmBase + u64(p * 4096), pagePhys, vm.PTE_WRITABLE | vm.PTE_NX | vm.PTE_SHARED) {
+            Ok(_) {}
+            Err(_) { return 1746 }
+        }
+    }
+    if shmpin.pinSharedPages(mut &fsPool, pm, cr3Alias, shmBase, shmPages, mut &physArr) { return 1747 }
+    let _f7 = vm.freeUserAddressSpace(mut &fsPool, pm, cr3Alias)
     return 0
 }
 
@@ -533,7 +465,7 @@ fn runStep17Impl(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
     if core0.lexfs.pinShmPages(mut &fsPool, pm, cr3Alias, shmBase) { return 1724 }
     let _f3 = vm.freeUserAddressSpace(mut &fsPool, pm, cr3Alias)
 
-    let bres = runStep17Blk3(core0, pm, mut &fsPool, shmBase, cr3Phys)
+    let bres = runStep17ShmPin(pm, mut &fsPool, shmBase)
     if bres != 0 { return bres }
 
     core0.hasSerial = false
@@ -1401,12 +1333,25 @@ fn runSteps9to16(
             return 1110
         }
 
-        // 3. Tiered CoreLocal run rings + 32 ms starvation floor
+        // 3. Per-core EEVDF scheduler ordering + zero batch starvation + CRITICAL_SYS priority
         while true {
             match core0.popReady() { Some(_) {} None { break } }
         }
         core0.ticks = 10
         core0.lastBatchRunTick = 10
+        core0.eevdfVclock = 0
+        core0.eevdfResetSlot(10)
+        core0.eevdfResetSlot(11)
+        core0.eevdfResetSlot(12)
+        core0.eevdfResetSlot(13)
+        core0.tcbs()[10].state = tcb.TaskState.Free
+        core0.tcbs()[11].state = tcb.TaskState.Free
+        core0.tcbs()[12].state = tcb.TaskState.Free
+        core0.tcbs()[13].state = tcb.TaskState.Free
+        core0.tcbs()[10].niceVal = i32(0)
+        core0.tcbs()[11].niceVal = i32(0)
+        core0.tcbs()[12].niceVal = i32(0)
+        core0.tcbs()[13].niceVal = i32(0)
         core0.tcbs()[10].enclave = batchEnc
         core0.tcbs()[11].enclave = wlm.EnclaveTag.defaultInteractive()
         core0.tcbs()[12].enclave = slaEnc
@@ -1417,24 +1362,43 @@ fn runSteps9to16(
         core0.enqueueReady(12)
         core0.enqueueReady(13)
 
-        match core0.popReady() { Some(s) { if s != 12 { return 1111 } } None { return 1112 } }
-        match core0.popReady() { Some(s) { if s != 13 { return 1113 } } None { return 1114 } }
+        // Strict QoS virtual-deadline order: CRITICAL_SYS (13) -> LATENCY_SLA (12) -> INTERACTIVE (11) -> BATCH_BG (10)
+        match core0.popReady() { Some(s) { if s != 13 { return 1111 } } None { return 1112 } }
+        match core0.popReady() { Some(s) { if s != 12 { return 1113 } } None { return 1114 } }
         match core0.popReady() { Some(s) { if s != 11 { return 1115 } } None { return 1116 } }
         match core0.popReady() { Some(s) { if s != 10 { return 1117 } } None { return 1118 } }
         match core0.popReady() { Some(_) { return 1119 } None {} }
 
-        // Starvation floor check: < 32 ms favors interRing; >= 32 ms promotes batchRing (unless critRing non-empty)
+        // Zero starvation check: interactive (w=1024, slice=4) vs batch (w=128, slice=8)
+        core0.eevdfResetSlot(10)
+        core0.eevdfResetSlot(11)
+        core0.tcbs()[10].state = tcb.TaskState.Free
+        core0.tcbs()[11].state = tcb.TaskState.Free
         core0.enqueueReady(10)
         core0.enqueueReady(11)
-        core0.ticks = 41
-        match core0.popReady() { Some(s) { if s != 11 { return 1120 } } None { return 1121 } }
-        core0.enqueueReady(11)
-        core0.ticks = 42
-        match core0.popReady() { Some(s) { if s != 10 { return 1122 } } None { return 1123 } }
-        if core0.lastBatchRunTick != 42 { return 1124 }
-        match core0.popReady() { Some(s) { if s != 11 { return 1125 } } None { return 1126 } }
+        var b1Inter = 0
+        var b1Batch = 0
+        for tk in 0..36 {
+            core0.ticks = u64(11 + tk)
+            match core0.popReady() {
+                Some(s) {
+                    if s == 11 { b1Inter += 1 }
+                    else if s == 10 { b1Batch += 1 }
+                    else { return 1120 }
+                    core0.eevdfAccountTick(u16(s), 1)
+                    core0.enqueueReady(s)
+                }
+                None { return 1121 }
+            }
+        }
+        while true { match core0.popReady() { Some(_) {} None { break } } }
+        if b1Batch == 0 || b1Inter <= b1Batch * 4 { return 1122 }
 
-        // Even after >= 32 ms, critRing always beats batchRing!
+        // QOS_LATENCY_SLA always beats QOS_BATCH_BG on fresh wakeup
+        core0.eevdfResetSlot(10)
+        core0.eevdfResetSlot(12)
+        core0.tcbs()[10].state = tcb.TaskState.Free
+        core0.tcbs()[12].state = tcb.TaskState.Free
         core0.enqueueReady(10)
         core0.enqueueReady(12)
         core0.ticks = 100
@@ -1738,6 +1702,9 @@ fn bspMain(
     if step == 28 { return runStep28(core0, r01, r10, pm) }
     if step == 29 { return runStep29(core0, pm) }
     if step == 30 { return runStep30(core0, r01, r10, pm) }
+    if step == 31 { return runStep31(core0, pm) }
+    if step == 32 { return runStep32(core0, pm) }
+    if step == 33 { return runStep33(core0, pm) }
 
     return 999
 }
@@ -1757,6 +1724,11 @@ fn runStep19Impl(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, rep: mut &[u64]
         core0.critHead = 0; core0.critTail = 1
         core0.interHead = 0; core0.interTail = 2
         core0.batchHead = 0; core0.batchTail = 3
+        core0.eevdfPicks = 0
+        core0.eevdfPreempts = 0
+        core0.eevdfVclock = 0
+        core0.eevdfResetSlot(0)
+        core0.eevdfResetSlot(1)
         core0.nextPid = 4
         core0.dynArenaBase = 0
         for t in 0..tcb.MAX_TCBS {
@@ -2067,7 +2039,7 @@ fn runStep23(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, kernelCr3Phys: u64)
     core0.tcbs()[1].sigHandlers[1] = u64(0x1000)
     core0.tcbs()[1].sigPending = u64(0)
 
-    let slot = pty.openMaster(mut &core0, pm)
+    let slot = pty.openMaster(mut &core0, pm, 0)
     if slot != 0 || core0.ptyTablePhys == 0 { return 2305 }
     if pty.openSlave(mut &core0, pm, 1, 0) != -5 { return 2306 } // locked -> -EIO
     if pty.handleIoctl(mut &core0, pm, 0, 0, true, 0x4004_5431, 0) != 0 { return 2307 } // TIOCSPTLCK(0)
@@ -2753,6 +2725,533 @@ fn runStep30(
     if mp[0].srat.numaNodeForApic(96) != 3 || mp[0].srat.numaNodeForApic(127) != 3 { return 3029 }
     return 0
 }
+
+fn runStep31(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
+    // Dedicated EEVDF Host Test:
+    // (a) Weighted fairness (QOS_INTERACTIVE vs QOS_BATCH_BG + nice 0 vs nice 5)
+    // (b) Latency / short-slice deadline preference on wakeup
+    // (c) Work-conserving lone QOS_BATCH_BG
+    // (d) QOS_CRITICAL_SYS prompt dispatch + dynamic slot (>= 256) zero-leak
+    let baseline = core0.pool.livePages()
+    while true { match core0.popReady() { Some(_) {} None { break } } }
+    core0.eevdfVclock = 0
+    core0.eevdfPicks = 0
+    core0.eevdfPreempts = 0
+    core0.eevdfTotalWeight = 0
+    core0.eevdfContinueSlotPlus1 = 0
+    core0.eevdfPreemptCandPlus1 = 0
+
+    // Verify weight table monotonicity and exact powers of two at nice=0
+    let wCrit  = wlm.baseWeightFor(wlm.EnclaveTag.criticalSys(), 0)
+    let wSla0  = wlm.baseWeightFor(wlm.EnclaveTag{qosClass: wlm.QOS_LATENCY_SLA, flags: 0, deadlineTicks: 0}, 0)
+    let wSlaN5 = wlm.baseWeightFor(wlm.EnclaveTag{qosClass: wlm.QOS_LATENCY_SLA, flags: 0, deadlineTicks: 0}, -5)
+    let wInt0  = wlm.baseWeightFor(wlm.EnclaveTag.defaultInteractive(), 0)
+    let wInt5  = wlm.baseWeightFor(wlm.EnclaveTag.defaultInteractive(), 5)
+    let wBat0  = wlm.baseWeightFor(wlm.EnclaveTag{qosClass: wlm.QOS_BATCH_BG, flags: 0, deadlineTicks: 0}, 0)
+    let wBat10 = wlm.baseWeightFor(wlm.EnclaveTag{qosClass: wlm.QOS_BATCH_BG, flags: 0, deadlineTicks: 0}, 10)
+    let wBat19 = wlm.baseWeightFor(wlm.EnclaveTag{qosClass: wlm.QOS_BATCH_BG, flags: 0, deadlineTicks: 0}, 19)
+    if wCrit != 16384 || wSla0 != 4096 || wInt0 != 1024 || wBat0 != 128 { return 3101 }
+    if !(wCrit > wSlaN5 && wSlaN5 > wSla0 && wSla0 > wInt0 && wInt0 > wInt5 && wInt5 > wBat0 && wBat0 > wBat10 && wBat10 > wBat19) {
+        return 3102
+    }
+
+    // (a1) Weighted fairness: INTERACTIVE (slot 20, w=1024) vs BATCH_BG (slot 21, w=128) over 180 ticks -> ~8:1
+    for sl in 20..24 {
+        core0.eevdfResetSlot(u16(sl))
+        core0.tcbs()[sl].state = tcb.TaskState.Free
+        core0.tcbs()[sl].niceVal = i32(0)
+    }
+    core0.tcbs()[20].enclave = wlm.EnclaveTag.defaultInteractive()
+    core0.tcbs()[21].enclave = wlm.EnclaveTag{qosClass: wlm.QOS_BATCH_BG, flags: 0, deadlineTicks: 0}
+    core0.enqueueReadySlot(20)
+    core0.enqueueReadySlot(21)
+    var interTicks = 0
+    var batchTicks = 0
+    for tk in 0..180 {
+        core0.ticks = u64(1000 + tk)
+        match core0.popReadySlot() {
+            Some(s) {
+                if s == 20 { interTicks += 1 }
+                else if s == 21 { batchTicks += 1 }
+                else { return 3103 }
+                core0.eevdfAccountTick(s, 1)
+                core0.enqueueReadySlot(s)
+            }
+            None { return 3104 }
+        }
+    }
+    while true { match core0.popReadySlot() { Some(_) {} None { break } } }
+    // Expected ~160 interactive : ~20 batch (8:1 ratio), zero starvation
+    if batchTicks < 16 || batchTicks > 24 || interTicks < 156 || interTicks > 164 {
+        return 3105
+    }
+    if core0.eevdfPicks < 180 || core0.eevdfPreempts == 0 { return 3106 }
+
+    // (a2) Nice weight modulation within QOS_INTERACTIVE: nice=0 (w=1024) vs nice=5 (w=525) over 150 ticks -> ~2:1
+    core0.eevdfResetSlot(20)
+    core0.eevdfResetSlot(21)
+    core0.tcbs()[20].state = tcb.TaskState.Free
+    core0.tcbs()[21].state = tcb.TaskState.Free
+    core0.tcbs()[20].enclave = wlm.EnclaveTag.defaultInteractive()
+    core0.tcbs()[21].enclave = wlm.EnclaveTag.defaultInteractive()
+    core0.tcbs()[20].niceVal = i32(0)
+    core0.tcbs()[21].niceVal = i32(5)
+    core0.enqueueReadySlot(20)
+    core0.enqueueReadySlot(21)
+    var n0Ticks = 0
+    var n5Ticks = 0
+    for tk in 0..150 {
+        core0.ticks = u64(2000 + tk)
+        match core0.popReadySlot() {
+            Some(s) {
+                if s == 20 { n0Ticks += 1 }
+                else if s == 21 { n5Ticks += 1 }
+                else { return 3107 }
+                core0.eevdfAccountTick(s, 1)
+                core0.enqueueReadySlot(s)
+            }
+            None { return 3108 }
+        }
+    }
+    while true { match core0.popReadySlot() { Some(_) {} None { break } } }
+    // Expected ~99 : ~51 (~1.95:1)
+    if n0Ticks < 88 || n0Ticks > 112 || n5Ticks < 38 || n5Ticks > 62 {
+        return 3109
+    }
+
+    // (b) Latency / short-slice deadline preference: newly woken QOS_LATENCY_SLA preempts mid-slice QOS_INTERACTIVE
+    core0.eevdfResetSlot(20)
+    core0.eevdfResetSlot(22)
+    core0.tcbs()[20].state = tcb.TaskState.Free
+    core0.tcbs()[20].niceVal = i32(0)
+    core0.tcbs()[20].enclave = wlm.EnclaveTag.defaultInteractive()
+    core0.tcbs()[22].state = tcb.TaskState.Waiting
+    core0.tcbs()[22].niceVal = i32(0)
+    core0.tcbs()[22].enclave = wlm.EnclaveTag{qosClass: wlm.QOS_LATENCY_SLA, flags: 0, deadlineTicks: 2}
+    core0.enqueueReadySlot(20)
+    // Run interactive for 5 ticks so it is mid-slice (tick 1 of its 2nd 4-tick slice)
+    for tk in 0..5 {
+        match core0.popReadySlot() {
+            Some(s) {
+                if s != 20 { return 3110 }
+                core0.eevdfAccountTick(s, 1)
+                core0.enqueueReadySlot(s)
+            }
+            None { return 3111 }
+        }
+    }
+    // Now wake QOS_LATENCY_SLA (Waiting -> Ready); it must immediately preempt mid-slice interactive!
+    let preBefore = core0.eevdfPreempts
+    core0.enqueueReadySlot(22)
+    match core0.popReadySlot() {
+        Some(s) { if s != 22 { return 3112 } }
+        None    { return 3113 }
+    }
+    if core0.eevdfPreempts != preBefore + 1 { return 3114 }
+    while true { match core0.popReadySlot() { Some(_) {} None { break } } }
+
+    // (c) Work-conserving behavior: lone QOS_BATCH_BG runs 50/50 ticks
+    core0.eevdfResetSlot(21)
+    core0.tcbs()[21].state = tcb.TaskState.Free
+    core0.tcbs()[21].niceVal = i32(19)
+    core0.tcbs()[21].enclave = wlm.EnclaveTag{qosClass: wlm.QOS_BATCH_BG, flags: 0, deadlineTicks: 0}
+    core0.enqueueReadySlot(21)
+    for tk in 0..50 {
+        match core0.popReadySlot() {
+            Some(s) {
+                if s != 21 { return 3115 }
+                core0.eevdfAccountTick(s, 1)
+                core0.enqueueReadySlot(s)
+            }
+            None { return 3116 }
+        }
+    }
+    while true { match core0.popReadySlot() { Some(_) {} None { break } } }
+
+    // (d) QOS_CRITICAL_SYS prompt dispatch under saturation + dynamic slot (>= 256) zero-leak
+    core0.eevdfResetSlot(20)
+    core0.eevdfResetSlot(22)
+    core0.eevdfResetSlot(23)
+    core0.tcbs()[20].state = tcb.TaskState.Free
+    core0.tcbs()[22].state = tcb.TaskState.Free
+    core0.tcbs()[23].state = tcb.TaskState.Free
+    core0.tcbs()[20].enclave = wlm.EnclaveTag.defaultInteractive()
+    core0.tcbs()[22].enclave = wlm.EnclaveTag{qosClass: wlm.QOS_LATENCY_SLA, flags: 0, deadlineTicks: 1}
+    core0.tcbs()[23].enclave = wlm.EnclaveTag.criticalSys()
+    core0.enqueueReadySlot(20)
+    core0.enqueueReadySlot(22)
+    core0.enqueueReadySlot(23)
+    match core0.popReadySlot() { Some(s) { if s != 23 { return 3117 } } None { return 3118 } }
+    while true { match core0.popReadySlot() { Some(_) {} None { break } } }
+
+    // Dynamic slot (>= 256) test with schedQueuesPhys + eevdfDirPhys + reclaimDynamicTcbSlabs zero-leak
+    let savedMaxCap = core0.tcbMaxCap
+    let savedActiveCnt = core0.activeTaskCount
+    core0.tcbMaxCap = u16(512)
+    core0.activeTaskCount = u32(0)
+    if !core0.ensureTcbSlot(pm, 260) { return 3119 }
+    if core0.schedQueuesPhys == 0 || core0.eevdfDirPhys == 0 { return 3120 }
+    core0.tcbPtr(260)[0].state = tcb.TaskState.Free
+    core0.tcbPtr(260)[0].niceVal = i32(0)
+    core0.tcbPtr(260)[0].enclave = wlm.EnclaveTag{qosClass: wlm.QOS_LATENCY_SLA, flags: 0, deadlineTicks: 1}
+    core0.enqueueReadySlot(20)
+    core0.enqueueReadySlot(260)
+    match core0.popReadySlot() { Some(s) { if s != 260 { return 3121 } } None { return 3122 } }
+    core0.eevdfAccountTick(260, 1)
+    core0.tcbPtr(260)[0].state = tcb.TaskState.Free
+    core0.eevdfRemoveSlot(260)
+    while true { match core0.popReadySlot() { Some(_) {} None { break } } }
+    for sl in 20..24 {
+        core0.tcbs()[sl].state = tcb.TaskState.Free
+        core0.eevdfResetSlot(u16(sl))
+    }
+    core0.reclaimDynamicTcbSlabs(pm)
+    core0.tcbMaxCap = savedMaxCap
+    core0.activeTaskCount = savedActiveCnt
+    if core0.schedQueuesPhys != 0 || core0.eevdfDirPhys != 0 { return 3123 }
+    if core0.pool.livePages() != baseline { return 3124 }
+    return 0
+}
+
+fn runStep32(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
+    // Step 32: IPC Weight / Enclave Donation Host Test
+    // (a) Direct eevdfDonateTo boosts QOS_BATCH_BG server above QOS_INTERACTIVE hog & eevdfClearDonation unwinds
+    // (b) Exact leak-proof eevdfSyncLexFsDonation across local + remote cross-core callers & full drain to 0
+    // (c) Lease-bounded eevdfDonateLeaseTo auto-expires after N ticks even without reply
+    // (d) /proc/<pid>/enclave + /proc/lexkernel telemetry + 0 leaked frames
+    let baseline = core0.pool.livePages()
+    while true { match core0.popReadySlot() { Some(_) {} None { break } } }
+    core0.eevdfVclock = 0
+    core0.eevdfTotalWeight = 0
+    core0.eevdfContinueSlotPlus1 = 0
+    core0.eevdfPreemptCandPlus1 = 0
+    let donStart = core0.eevdfDonations
+
+    for sl in 20..24 {
+        core0.eevdfResetSlot(u16(sl))
+        core0.tcbs()[sl].state = tcb.TaskState.Free
+        core0.tcbs()[sl].niceVal = i32(0)
+        core0.tcbs()[sl].id = u16(3200 + sl)
+        core0.tcbs()[sl].generation = u16(10 + sl)
+        core0.tcbs()[sl].cont = tcb.SyscallCont.None
+    }
+
+    // (a) Direct donation: slot 20 = INTERACTIVE hog (w=1024), slot 21 = BATCH_BG server (w=128)
+    core0.tcbs()[20].enclave = wlm.EnclaveTag.defaultInteractive()
+    core0.tcbs()[21].enclave = wlm.EnclaveTag{qosClass: wlm.QOS_BATCH_BG, flags: 0, deadlineTicks: 0}
+    core0.enqueueReadySlot(20)
+    core0.enqueueReadySlot(21)
+    // Run 6 ticks so INTERACTIVE runs 4 ticks, BATCH_BG runs 1 tick (vruntime=8192), then INTERACTIVE runs 1 tick mid-slice (vruntime=5120)
+    for _tk in 0..6 {
+        match core0.popReadySlot() {
+            Some(s) {
+                core0.eevdfAccountTick(s, 1)
+                core0.enqueueReadySlot(s)
+            }
+            None { return 3202 }
+        }
+    }
+    // Verify BATCH_BG server (vruntime=8192) is behind INTERACTIVE hog (vruntime=5120) before donation
+    if core0.eevdfEntPtrRo(21)[0].vruntime <= core0.eevdfEntPtrRo(20)[0].vruntime { return 3201 }
+    if core0.eevdfTotalWeight != u64(1024 + 128) { return 3203 }
+
+    // Boost BATCH_BG server with QOS_LATENCY_SLA donor (w=4096, slice=2)
+    core0.eevdfDonateTo(21, u64(wlm.WLM_WEIGHT_SLA), wlm.WLM_SLICE_SLA)
+    if core0.eevdfEntPtrRo(21)[0].donatedWeight != u16(4096 - 128) { return 3204 }
+    if core0.eevdfSlotWeight(21) != u64(4096) || core0.eevdfSlotSlice(21) != u16(2) { return 3205 }
+    if core0.eevdfTotalWeight != u64(1024 + 4096) { return 3206 }
+    if core0.eevdfDonations != donStart + 1 { return 3207 }
+
+    // Boosted server must beat mid-slice interactive hog immediately
+    match core0.popReadySlot() {
+        Some(s) {
+            if s != 21 { return 3208 }
+            core0.eevdfAccountTick(s, 1)
+            core0.enqueueReadySlot(s)
+        }
+        None { return 3209 }
+    }
+
+    // Clear donation -> restores base weight=128, slice=8, totalWeight=1152
+    core0.eevdfClearDonation(21)
+    if core0.eevdfEntPtrRo(21)[0].donatedWeight != u16(0) || core0.eevdfEntPtrRo(21)[0].donatedSlice != u16(0) { return 3210 }
+    if core0.eevdfSlotWeight(21) != u64(128) || core0.eevdfSlotSlice(21) != u16(8) { return 3211 }
+    if core0.eevdfTotalWeight != u64(1024 + 128) { return 3212 }
+    match core0.popReadySlot() {
+        Some(s) { if s != 20 { return 3213 } }
+        None    { return 3214 }
+    }
+    while true { match core0.popReadySlot() { Some(_) {} None { break } } }
+
+    // (b) Exact leak-proof eevdfSyncLexFsDonation across local + cross-core callers
+    if !core0.lexfs.ensureChanState(mut &core0.pool, pm) { return 3215 }
+    core0.lexfs.mounted = byte(1)
+    core0.lexfs.serverTcbIdx = byte(21)
+    core0.lexfs.serverGen = core0.tcbs()[21].generation
+    core0.tcbs()[21].state = tcb.TaskState.Free
+    core0.enqueueReadySlot(21)
+
+    // Local callers: slot 22 (LATENCY_SLA, w=4096, sl=2) & slot 23 (INTERACTIVE, w=1024, sl=4)
+    core0.tcbs()[22].enclave = wlm.EnclaveTag{qosClass: wlm.QOS_LATENCY_SLA, flags: 0, deadlineTicks: 2}
+    core0.tcbs()[22].state = tcb.TaskState.Waiting
+    core0.tcbs()[22].cont = tcb.SyscallCont.LexFsClientWait
+    core0.tcbs()[23].enclave = wlm.EnclaveTag.defaultInteractive()
+    core0.tcbs()[23].state = tcb.TaskState.Waiting
+    core0.tcbs()[23].cont = tcb.SyscallCont.LexFsClientWait
+
+    let cs0 = core0.lexfs.allocChanSlot()
+    let cs1 = core0.lexfs.allocChanSlot()
+    if cs0 < 0 || cs1 < 0 { return 3216 }
+    let ch = pm.sliceMut[lexfs.LexFsChanState](core0.lexfs.chanPagesPhys, 1)
+    ch[0].slots[cs0] = lexfs.emptyReq()
+    ch[0].slots[cs0].used = true
+    ch[0].slots[cs0].tcbIdx = byte(22)
+    ch[0].slots[cs0].clientGen = core0.tcbs()[22].generation
+    ch[0].slots[cs1] = lexfs.emptyReq()
+    ch[0].slots[cs1].used = true
+    ch[0].slots[cs1].tcbIdx = byte(23)
+    ch[0].slots[cs1].clientGen = core0.tcbs()[23].generation
+
+    // Also push a cross-core remote caller waiter with weight=5096, slice=1
+    var remReq = lexfs.emptyReq()
+    remReq.used = true
+    remReq.proxyCorePlus1 = byte(2)
+    remReq.donorWeight = u16(5096)
+    remReq.donorSlice = u16(1)
+    if !core0.lexfs.pushWaiterRemote(mut &core0.pool, pm, &remReq, u16(1), u64(0x10001)) { return 3217 }
+
+    // Step b1: remote 5096 wins max
+    core0.eevdfSyncLexFsSlot(0, pm)
+    if core0.eevdfEntPtrRo(21)[0].donatedWeight != u16(5096 - 128) || core0.eevdfSlotSlice(21) != u16(1) { return 3218 }
+
+    // Step b2: pop remote waiter -> drops cleanly to local SLA 4096 (slice=2)
+    var popped = lexfs.emptyReq()
+    var popMeta: u64 = 0
+    if !core0.lexfs.popWaiter(pm, mut &popped, mut &popMeta) { return 3219 }
+    core0.eevdfSyncLexFsSlot(0, pm)
+    if core0.eevdfEntPtrRo(21)[0].donatedWeight != u16(4096 - 128) || core0.eevdfSlotSlice(21) != u16(2) { return 3220 }
+
+    // Format /proc/<pid>/enclave while boosted and verify it contains donated=3968
+    let encBuf = pm.sliceMut[byte](STAGE4_DATA_PHYS, 1024)
+    for i in 0..1024 { encBuf[i] = 0 }
+    let eLen = procfs.formatFile(core0, procfs.PROC_P_ENCLAVE, core0.tcbs()[21].id, mut &encBuf[0..1024])
+    if eLen <= 0 { return 3221 }
+
+    // Step b3: complete SLA slot -> drops cleanly to local INTERACTIVE 1024 (slice=4)
+    ch[0].slots[cs0].used = false
+    core0.lexfs.freeChanSlot(cs0)
+    core0.eevdfSyncLexFsSlot(0, pm)
+    if core0.eevdfEntPtrRo(21)[0].donatedWeight != u16(1024 - 128) || core0.eevdfSlotSlice(21) != u16(4) { return 3222 }
+
+    // Step b4: complete last slot -> drains to exact 0
+    ch[0].slots[cs1].used = false
+    core0.lexfs.freeChanSlot(cs1)
+    core0.eevdfSyncLexFsSlot(0, pm)
+    if core0.eevdfEntPtrRo(21)[0].donatedWeight != u16(0) || core0.eevdfEntPtrRo(21)[0].donatedSlice != u16(0) { return 3223 }
+    if core0.eevdfSlotWeight(21) != u64(128) || core0.eevdfSlotSlice(21) != u16(8) { return 3224 }
+
+    core0.lexfs.freeChanState(mut &core0.pool, pm)
+    core0.lexfs.mounted = byte(0)
+
+    // (c) Lease-bounded donation auto-expires cleanly after 3 ticks even without reply
+    core0.eevdfDonateLeaseTo(21, u64(wlm.WLM_WEIGHT_SLA), wlm.WLM_SLICE_SLA, u16(3))
+    if core0.eevdfEntPtrRo(21)[0].donatedWeight != u16(4096 - 128) || core0.eevdfEntPtrRo(21)[0].donatedLeaseTicks != u16(3) { return 3225 }
+    core0.eevdfAccountTick(21, 1)
+    if core0.eevdfEntPtrRo(21)[0].donatedWeight != u16(4096 - 128) || core0.eevdfEntPtrRo(21)[0].donatedLeaseTicks != u16(2) { return 3226 }
+    core0.eevdfAccountTick(21, 1)
+    if core0.eevdfEntPtrRo(21)[0].donatedWeight != u16(4096 - 128) || core0.eevdfEntPtrRo(21)[0].donatedLeaseTicks != u16(1) { return 3227 }
+    core0.eevdfAccountTick(21, 1)
+    if core0.eevdfEntPtrRo(21)[0].donatedWeight != u16(0) || core0.eevdfEntPtrRo(21)[0].donatedSlice != u16(0) || core0.eevdfEntPtrRo(21)[0].donatedLeaseTicks != u16(0) { return 3228 }
+    if core0.eevdfSlotWeight(21) != u64(128) || core0.eevdfSlotSlice(21) != u16(8) { return 3229 }
+
+    // Format /proc/lexkernel into STAGE4_DATA_PHYS + 1024 for C driver substring assertions
+    let lkBuf = pm.sliceMut[byte](STAGE4_DATA_PHYS + 1024, 2048)
+    for i in 0..2048 { lkBuf[i] = 0 }
+    let lkLen = procfs.formatFile(core0, procfs.PROC_G_LEXKERNEL, 0, mut &lkBuf[0..2048])
+    if lkLen <= 0 { return 3230 }
+
+    // Cleanup all test slots and verify zero leaked frames
+    while true { match core0.popReadySlot() { Some(_) {} None { break } } }
+    for sl in 20..24 {
+        core0.tcbs()[sl].state = tcb.TaskState.Free
+        core0.tcbs()[sl].cont = tcb.SyscallCont.None
+        core0.eevdfResetSlot(u16(sl))
+    }
+    if core0.eevdfTotalWeight != 0 { return 3231 }
+    if core0.pool.livePages() != baseline { return 3232 }
+    return 0
+}
+
+fn runStep33(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
+    // Step 33: Ring-3 Resource Manager Host Test
+    // (a) /dev/lexres_test mount registration & longest-prefix match (/dev root still -EBUSY)
+    // (b) OP_IOCTL header/data arena packing & round-trip copy
+    // (c) LEXFS_WAKE_F_POLL_READY readiness cache, OP_POLL inflight dedup & epoll wakeup
+    // (d) Clean unmount, immediate re-mount without lexfsId collision & 0 leaked frames
+    let savedPool = core0.pool
+    let prevMt = core0.mountTablePhys
+    var fsPool = pmm.FramePool.init(savedPool.bumpNext, savedPool.bumpEnd)
+    fsPool.enableCow(pm)
+    if fsPool.refBase == 0 { return 3300 }
+    core0.pool = fsPool
+    let baseline = core0.pool.livePages()
+
+    // Allocate temporary 2-page MountTable and 8-page scratch for resolvePath
+    let mtPhys = match core0.pool.allocContiguousZeroed(pm, 2) {
+        Some(p) { p }
+        None    { return 3301 }
+    }
+    let scPhys = match core0.pool.allocContiguousZeroed(pm, 8) {
+        Some(p) { p }
+        None    { return 3302 }
+    }
+    vfs.initMountTable(mtPhys, pm, false)
+    core0.mountTablePhys = mtPhys
+
+    // (a) /dev root must return -EBUSY (-16), while /dev/lexres_test mounts cleanly
+    let devRoot: &str = "/dev"
+    if vfs.mountRegisterLexFs(mtPhys, pm, devRoot.bytes(), 0, 1, 1, lexfs.LEXFS_MOUNT_F_RESMGR | lexfs.LEXFS_MOUNT_F_V4) != -16 {
+        return 3303
+    }
+    let devRes: &str = "/dev/lexres_test"
+    let lid = vfs.mountRegisterLexFs(mtPhys, pm, devRes.bytes(), 0, 1, 1, lexfs.LEXFS_MOUNT_F_RESMGR | lexfs.LEXFS_MOUNT_F_V4)
+    if lid < 0 { return 3304 }
+
+    var me = vfs.emptyMountEntry()
+    if !vfs.mountLookupLongest(mtPhys, pm, devRes.bytes(), mut &me) { return 3305 }
+    if me.kind != vfs.MOUNT_LEXFS || i32(me.lexfsId) != lid || (me.flags & lexfs.LEXFS_MOUNT_F_RESMGR) == 0 || me.pathLen != u16(16) {
+        return 3306
+    }
+    let devSub: &str = "/dev/lexres_test/ctl"
+    if !vfs.mountLookupLongest(mtPhys, pm, devSub.bytes(), mut &me) || me.kind != vfs.MOUNT_LEXFS || i32(me.lexfsId) != lid {
+        return 3307
+    }
+    let devNull: &str = "/dev/null"
+    if !vfs.mountLookupLongest(mtPhys, pm, devNull.bytes(), mut &me) || me.kind != vfs.MOUNT_DEVTMPFS {
+        return 3308
+    }
+    // resolvePath must resolve /dev/lexres_test without an initramfs/devtmpfs VfsNode
+    var resOut: [64]byte = [0; 64]
+    let rlen = core0.vfs.resolvePath(pm, scPhys, devRes.bytes(), true, true, mtPhys, mut &resOut)
+    if rlen != 16 { return 3309 }
+
+    // (b) Extra CoreLexFs slot 1 + SHM + OP_IOCTL packing + data arena copy
+    if !core0.ensureLexFsSlot(pm, 1) { return 3310 }
+    let cr3 = match vm.newUserPml4(mut &core0.pool, pm, KERNEL_CR3_PHYS) {
+        Ok(c)  { c }
+        Err(_) { return 3311 }
+    }
+    let shmVa: u64    = 0x0000_5000_0000
+    let dataVa: u64   = 0x0000_5010_0000
+    let clientVa: u64 = 0x0000_5020_0000
+    for p in 0..lexfs.LEXFS_SHM_PAGES {
+        let f = match core0.pool.allocZeroed(pm) { Some(x) { x } None { return 3312 } }
+        match vm.mapUserPage(mut &core0.pool, pm, cr3, shmVa + u64(p) * pmm.PAGE_SIZE, f, vm.PTE_WRITABLE | vm.PTE_SHARED | vm.PTE_NX) {
+            Ok(_) {}
+            Err(_) { return 3312 }
+        }
+    }
+    let dataF = match core0.pool.allocZeroed(pm) { Some(x) { x } None { return 3313 } }
+    match vm.mapUserPage(mut &core0.pool, pm, cr3, dataVa, dataF, vm.PTE_WRITABLE | vm.PTE_NX) {
+        Ok(_) {}
+        Err(_) { return 3313 }
+    }
+    let cliF = match core0.pool.allocZeroed(pm) { Some(x) { x } None { return 3314 } }
+    match vm.mapUserPage(mut &core0.pool, pm, cr3, clientVa, cliF, vm.PTE_WRITABLE | vm.PTE_NX) {
+        Ok(_) {}
+        Err(_) { return 3314 }
+    }
+
+    let fss = arch.virtSliceMut[lexfs.CoreLexFs](core0.lexfsSlotVa(1), 1)
+    if !fss[0].pinShmPages(mut &core0.pool, pm, cr3, shmVa) { return 3315 }
+    if !fss[0].ensureChanState(mut &core0.pool, pm) { return 3316 }
+    fss[0].mounted = byte(1)
+    fss[0].lexfsId = byte(lid)
+    fss[0].mountFlags = byte(lexfs.LEXFS_MOUNT_F_RESMGR | lexfs.LEXFS_MOUNT_F_V4)
+    fss[0].dataArenaVa = dataVa
+    fss[0].serverTcbIdx = byte(21)
+    core0.tcbs()[21].regs.cr3 = cr3
+
+    // Pack an _IOWR ioctl payload (8 bytes: 0x11223344, 0x55667788) and copy into slot 0 data arena
+    var inPay: [8]byte = [0; 8]
+    ring.putU32LE(mut &inPay, 0, 0x11223344)
+    ring.putU32LE(mut &inPay, 4, 0x55667788)
+    if !uaccess.copyToUser(mut &core0.pool, pm, cr3, clientVa, &inPay) { return 3317 }
+    let cSlot = fss[0].allocChanSlot()
+    if cSlot != 0 { return 3318 }
+    if !lexfs.slotDataCopyUser(&fss[0], mut &core0.pool, pm, cSlot, cr3, cr3, clientVa, 8, false, scPhys) { return 3319 }
+    let iocCmd: u64 = 0xc0084c04 // _IOWR('L', 4, uint64_t)
+    if !lexfs.writeSlotReqToShm(mut &fss[0], mut &core0.pool, pm, cSlot, cr3, lexfs.OP_IOCTL, 2, 42, iocCmd, 8, 3, false, 100, 0, 3, clientVa) {
+        return 3320
+    }
+    let sh = fss[0].slotHdr(pm, cSlot)
+    if sh.op != lexfs.OP_IOCTL || sh.ino != 42 || sh.offset != iocCmd || sh.length != 8 || sh.mode != 3 {
+        return 3321
+    }
+    var gotPay: [8]byte = [0; 8]
+    if lexfs.slotDataReadBytes(&fss[0], pm, cSlot, cr3, mut &gotPay) != 8 { return 3322 }
+    if ring.getU32LE(&gotPay, 0) != 0x11223344 || ring.getU32LE(&gotPay, 4) != 0x55667788 { return 3323 }
+    fss[0].freeChanSlot(cSlot)
+
+    // (c) Readiness cache, OP_POLL inflight dedup & LEXFS_WAKE_F_POLL_READY + epoll notification
+    if fdops.lexfsPollEventsByLid(core0, pm, byte(lid), 42) != 0 { return 3324 }
+    let cs = pm.sliceMut[lexfs.LexFsChanState](fss[0].chanPagesPhys, 1)
+    if !lexfs.resPollTryMarkInflight(mut &cs[0], 42) { return 3325 }
+    if lexfs.resPollTryMarkInflight(mut &cs[0], 42) { return 3326 } // dedup must reject 2nd inflight
+    lexfs.resPollClearInflight(mut &cs[0], 42)
+
+    let epIdx = core0.allocEpollSlot(pm)
+    if epIdx < 0 { return 3327 }
+    let wNode = core0.allocEpollWatch(pm)
+    if wNode < 0 { return 3328 }
+    let rid: u32 = fdops.LEXFS_RES_RID_FLAG | (u32(1) << 24) | (u32(lid) << 16) | u32(42)
+    core0.epollWatchPtr(pm, wNode)[0].resKind = tcb.FD_LEXFS_FILE
+    core0.epollWatchPtr(pm, wNode)[0].ownerCore = byte(0)
+    core0.epollWatchPtr(pm, wNode)[0].events = fdops.POLLIN
+    core0.epollWatchPtr(pm, wNode)[0].resId = rid
+    core0.linkEpollInstNode(pm, epIdx, wNode)
+    let wGen = core0.epollWatchPtr(pm, wNode)[0].watchGen
+    fdops.attachLexFsResEpoll(core0, pm, rid, byte(0), wNode, wGen)
+    if core0.epollPtr(pm, epIdx)[0].readyHead >= 0 { return 3329 }
+
+    // Push LEXFS_WAKE_F_POLL_READY token with POLLIN | POLLOUT for ino=42
+    let tok: u64 = lexfs.LEXFS_WAKE_F_POLL_READY | (u64(fdops.POLLIN | fdops.POLLOUT) << 32) | u64(42)
+    if (tok & lexfs.LEXFS_WAKE_F_POLL_READY) == 0 { return 3330 }
+    let wIno = u32(tok & 0xffff_ffff)
+    let wRev = u16((tok >> 32) & 0xffff)
+    lexfs.resReadySet(mut &cs[0], wIno, wRev)
+    fdops.notifyLexFsResEpoll(core0, pm, 1, wIno, u32(wRev))
+    if fdops.lexfsPollEventsByLid(core0, pm, byte(lid), 42) != (fdops.POLLIN | fdops.POLLOUT) { return 3331 }
+    if core0.epollPtr(pm, epIdx)[0].readyHead != wNode { return 3332 }
+
+    // (d) Clean unmount & immediate re-mount without lexfsId collision + 0 leaked frames
+    fdops.detachLexFsResEpoll(core0, pm, rid, byte(0), wNode, wGen)
+    core0.unlinkAndFreeEpollNode(pm, wNode)
+    core0.epollPtr(pm, epIdx)[0].used = false
+    core0.epollPtr(pm, epIdx)[0].refCount = byte(0)
+    core0.maybeFreeEpollChunks(pm)
+
+    proc.cleanupLexFsServer(core0, pm, 21)
+    if core0.extraLexFsSlots[0] != 0 { return 3333 }
+    if fdops.lexfsPollEventsByLid(core0, pm, byte(lid), 42) != (fdops.POLLHUP | fdops.POLLERR) { return 3334 }
+    if !vfs.mountLookupLongest(mtPhys, pm, devRes.bytes(), mut &me) || me.kind != vfs.MOUNT_DEVTMPFS { return 3335 }
+
+    // Re-mount /dev/lexres_test immediately and verify clean registration + unregister
+    let lid2 = vfs.mountRegisterLexFs(mtPhys, pm, devRes.bytes(), 0, 1, 2, lexfs.LEXFS_MOUNT_F_RESMGR)
+    if lid2 < 0 { return 3336 }
+    vfs.mountUnregisterLexFs(mtPhys, pm, byte(lid2), false)
+
+    // Free CR3, scratch, and MountTable; verify 0 leaked frames
+    core0.tcbs()[21].regs.cr3 = u64(0)
+    let _fcr3 = vm.freeUserAddressSpace(mut &core0.pool, pm, cr3)
+    for p in 0..8 { core0.pool.freeFrame(pm, scPhys + u64(p) * pmm.PAGE_SIZE) }
+    for p in 0..2 { core0.pool.freeFrame(pm, mtPhys + u64(p) * pmm.PAGE_SIZE) }
+    core0.mountTablePhys = prevMt
+    let leakCheck = core0.pool.livePages()
+    core0.pool = savedPool
+    if leakCheck != baseline { return 3337 }
+    return 0
+}
 """
 
 HOST_C_DRIVER = """\
@@ -2890,7 +3389,7 @@ int main(int argc, char **argv) {
     _Static_assert(offsetof(struct __CORE_TYPE__, f_inCommitSection) == 149, "CoreLocal.inCommitSection != 149");
     _Static_assert(offsetof(struct __CORE_TYPE__, f_padRec) == 150, "CoreLocal.padRec != 150");
     _Static_assert(offsetof(struct __CORE_TYPE__, f_peerTableVa) == 336, "CoreLocal.peerTableVa != 336");
-    _Static_assert(offsetof(struct __CORE_TYPE__, f_inboundPendingReady) == 36705, "CoreLocal.inboundPendingReady != 36705");
+    _Static_assert(offsetof(struct __CORE_TYPE__, f_inboundPendingReady) == 36073, "CoreLocal.inboundPendingReady != 36073");
     _Static_assert(sizeof(struct __PEER_TYPE__) <= 24576, "CorePeerTable sizeof exceeded 24576");
     _Static_assert(offsetof(struct __PEER_TYPE__, f_inboundPending) == 18944, "CorePeerTable.inboundPending != 18944");
     _Static_assert((offsetof(struct __PEER_TYPE__, f_inboundPending) % 64) == 0, "CorePeerTable.inboundPending not 64B aligned");
@@ -3066,7 +3565,7 @@ int main(int argc, char **argv) {
                  hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
                  (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
     if (rc != 0) { fprintf(stderr, "Step 11 failed rc=%d\\n", rc); return 1; }
-    printf("PASS Phase B B1: 8-slot DMA headroom, tiered WLM + 32ms floor\\n");
+    printf("PASS Phase B B1: 8-slot DMA headroom, EEVDF QoS ordering & zero batch starvation\\n");
 
     /* ---- Step 12: Phase 17 COW cloneUserAddressSpace + resolveCowPage + refcount zero-leak ---- */
     rc = bspMain(12, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
@@ -3136,7 +3635,7 @@ int main(int argc, char **argv) {
         assert(strcmp(p_up, "5.23 9.03\\n") == 0);
         assert(strcmp(p_load, "0.10 0.05 0.02 1/2 3\\n") == 0);
         assert(strstr(p_lk, "version=0.1.0-shared-nothing cpus=2 ticks=5230 syscalls=300 preempts=120") != NULL);
-        assert(strstr(p_lk, "busy_ticks=1200 idle_ticks=9030 idle_wakeups=450 tickless=0 tsc_mhz=0 hwp=0 c0_wakeups=450 c1_wakeups=0 fs_cache_hits=0 fs_cache_misses=0 fs_pinned_ro_pages=0 smep=0 umip=0 pcid=0 rdrand=0 svm=0 vmx=0 cat=0 lexvm_active=0 lexvm_vmexits=0 kernel_ver=1 hotswaps=0 schema=3 wlm_crit=1 wlm_inter=2 wlm_batch=3 wlm_dma_reserved=8 numa_nodes=1 ring_slots=256\\n") != NULL);
+        assert(strstr(p_lk, "busy_ticks=1200 idle_ticks=9030 idle_wakeups=450 tickless=0 tsc_mhz=0 hwp=0 c0_wakeups=450 c1_wakeups=0 fs_cache_hits=0 fs_cache_misses=0 fs_pinned_ro_pages=0 smep=0 umip=0 pcid=0 rdrand=0 svm=0 vmx=0 cat=0 lexvm_active=0 lexvm_vmexits=0 kernel_ver=1 hotswaps=0 schema=3 wlm_crit=1 wlm_inter=2 wlm_batch=3 wlm_dma_reserved=8 numa_nodes=1 ring_slots=256 eevdf_picks=0 eevdf_preempts=0 eevdf_vclock=0 eevdf_donations=0\\n") != NULL);
         assert(strncmp(p_pstat, "2 (htop) S 1 2 2 0 -1 0 0 0 0 0 14 0 0 0 20 0 1 0 2 655360 160 ", 61) == 0);
         /* Count space-separated fields in /proc/2/stat -> must be exactly 52 */
         int fields = 0, in_tok = 0;
@@ -3147,7 +3646,7 @@ int main(int argc, char **argv) {
         assert(strstr(p_pstatus, "Name:\\thtop\\nState:\\tS (sleeping)\\nTgid:\\t2\\nPid:\\t2\\nPPid:\\t1\\n") != NULL);
         assert(strstr(p_pstatus, "VmSize:\\t640 kB\\nVmRSS:\\t640 kB\\nThreads:\\t1\\n") != NULL);
         assert(strstr(p_pstatus, "Qos:\\t1\\nEnclave:\\tlatency-sla\\n") != NULL);
-        assert(strstr(p_penc, "qos: 2 (interactive)\\ndeadline_ticks: 0\\nflags: 0x0\\nnice: 0\\nioprio: 0x4004\\ncaps: 0x1234\\ncore: 0\\nservice_id: 0\\nteam_id: 0\\nisolation: 0x0\\nvip: 0.0.0.0\\n") != NULL);
+        assert(strstr(p_penc, "qos: 2 (interactive)\\ndeadline_ticks: 0\\nflags: 0x0\\nnice: 0\\nioprio: 0x4004\\ncaps: 0x1234\\ncore: 0\\nservice_id: 0\\nteam_id: 0\\nisolation: 0x0\\nvip: 0.0.0.0\\neevdf: weight=1024 slice=4 vruntime=0 vdeadline=0 base_weight=1024 donated=0\\n") != NULL);
         assert(strcmp(p_pstatm, "160 160 0 0 0 0 0\\n") == 0);
         assert(strcmp(p_pcmd, "/bin/htop") == 0);
         /* Verify /proc & /proc/2 getdents64 dirent names */
@@ -3266,6 +3765,36 @@ int main(int argc, char **argv) {
                  (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
     if (rc != 0) { fprintf(stderr, "Step 30 (MAX_CORES=255 scale) failed rc=%d\\n", rc); return 1; }
     printf("PASS 255-Core Scale Host: CoreMask[4]u64, adaptive 64-slot SpscRing (261 MiB @ 255c), high-word pending scan & 128-CPU SRAT\\n");
+
+    /* ---- Step 31: Per-Core EEVDF Scheduler (weighted fairness, nice, SLA preemption, work-conserving, dynamic slots zero-leak) ---- */
+    rc = bspMain(31, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                 hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                 (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+    if (rc != 0) { fprintf(stderr, "Step 31 (EEVDF Scheduler) failed rc=%d\\n", rc); return 1; }
+    printf("PASS EEVDF Host: weighted fairness (8:1 inter/batch, ~2:1 nice 0/5), SLA wakeup preemption, work-conserving batch, CRITICAL_SYS & dynamic slots (0 leaked frames)\\n");
+
+    /* ---- Step 32: IPC Weight / Enclave Donation (eevdfDonateTo, eevdfSyncLexFsDonation, lease expiry, telemetry) ---- */
+    rc = bspMain(32, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                 hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                 (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+    if (rc != 0) { fprintf(stderr, "Step 32 (IPC Weight Donation) failed rc=%d\\n", rc); return 1; }
+    {
+        const char *enc_s = (const char *)(ram + STAGE4_DATA_PHYS);
+        const char *lk_s  = (const char *)(ram + STAGE4_DATA_PHYS + 1024);
+        assert(strstr(enc_s, "weight=4096 slice=2 vruntime=") != NULL);
+        assert(strstr(enc_s, "base_weight=128 donated=3968") != NULL);
+        assert(strstr(lk_s, "eevdf_donations=") != NULL);
+        const char *dp = strstr(lk_s, "eevdf_donations=");
+        assert(dp != NULL && strtoull(dp + 16, NULL, 10) >= 3ULL);
+    }
+    printf("PASS IPC Donation Host: BATCH_BG server boosted to SLA (4096) beats INTERACTIVE hog, exact CoreLexFs sync & drain to 0, 3-tick lease auto-expiry, /proc telemetry (0 leaked frames)\\n");
+
+    /* ---- Step 33: Ring-3 Resource Manager Host Test ---- */
+    rc = bspMain(33, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                 hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                 (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+    if (rc != 0) { fprintf(stderr, "Step 33 (Ring-3 Resource Manager) failed rc=%d\\n", rc); return 1; }
+    printf("PASS Ring-3 ResMgr Host: /dev/lexres_test prefix mount (/dev -EBUSY), OP_IOCTL packing, LEXFS_WAKE_F_POLL_READY + epoll wake, clean unmount/remount (0 leaked frames)\\n");
 
     /* ---- Step 7: Verify rt_kernel_panic fires on bounds trap in child ---- */
     fflush(stdout);

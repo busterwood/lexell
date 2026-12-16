@@ -68,6 +68,7 @@ pub fn bspMain(
     y3: &net.VipRouteEntry,
     z2: &vfs.VfsNode,
     sc: &tcb.ServiceCtx,
+    ee: &tcb.EevdfEnt,
     cm: &tcb.CoreMask,
     cp: &tcb.CorePeerTable,
     c01: &ring.PipeWriteCmd,
@@ -105,7 +106,7 @@ pub fn bspMain(
         u64(n.qosClass) + o.tick + u64(p.writeSeq) +
         q.bar0Va + r.faultCount + u64(s.magic) + t.data + u.bufPhys +
         v.exitCode + w.vmcbPhys + x2.hostVmcbPhys + u64(y2.state) + u64(y3.vipIp) + u64(z2.size) + u64(sc.serviceId) +
-        cm.words[0] + u64(cp.apicIds[0]) +
+        ee.vruntime + cm.words[0] + u64(cp.apicIds[0]) +
         c01.physSrc + c02.coroPtr + c03.page0Phys + c04.rip + c05.rbx + c06.rdi +
         c07.physAddr + c08.physAddr + c09.physAddr1 + u64(c10.tcbIdx) + c11.physAddr2 +
         c12.physAddr + u64(c13.callerTcbIdx) + c14.physAddr2 + u64(c15.tcbIdx) +
@@ -282,7 +283,21 @@ ABI_SPECS = [
         "f_fsBase": 144,
         "f_cr3": 152,
     }),
-    ("Tcb", "tcb_Tcb", None, None, {
+    ("EevdfEnt", "tcb_EevdfEnt", 32, None, {
+        "f_vruntime": 0,
+        "f_vdeadline": 8,
+        "f_sliceTicks": 16,
+        "f_baseWeight": 18,
+        "f_donatedWeight": 20,
+        "f_readyPos": 22,
+        "f_inReady": 24,
+        "f_runTicksInSlice": 25,
+        "f_qosTier": 26,
+        "f_initialized": 27,
+        "f_donatedSlice": 28,
+        "f_donatedLeaseTicks": 30,
+    }),
+    ("Tcb", "tcb_Tcb", 2048, 2048, {
         "f_regs": 0,
         "f_entryMode": 160,
         "f_fpuUsed": 161,
@@ -413,18 +428,19 @@ ABI_SPECS = [
         "f_fastClkLastNs": 34256,
         "f_sigFpuHva0": 34288,
         "f_sigFpuHva1": 34296,
-        "f_inputIrqPending": 36704,
-        "f_inboundPendingReady": 36705,
-        "f_numaNode": 36706,
-        "f_l3Group": 36708,
-        "f_numaNodeCount": 36710,
-        "f_ps2": 36728,
-        "f_fbCount": 36872,
-        "f_fbHeads": 36880,
-        "f_lpar": 37008,
-        "f_pendingInvlpgCr3": 37208,
-        "f_pendingInvlpgCount": 37216,
-        "f_pendingInvlpgVa": 37224,
+        "f_inputIrqPending": 36072,
+        "f_inboundPendingReady": 36073,
+        "f_numaNode": 36074,
+        "f_l3Group": 36076,
+        "f_numaNodeCount": 36078,
+        "f_ps2": 36096,
+        "f_fbCount": 36240,
+        "f_fbHeads": 36248,
+        "f_lpar": 36376,
+        "f_pendingInvlpgCr3": 36576,
+        "f_pendingInvlpgCount": 36584,
+        "f_pendingInvlpgVa": 36592,
+        "f_inUserMode": 36720,
     }),
     ("TcpSocket", "net_TcpSocket", None, 128, {}),
     ("VfsNode", "vfs_VfsNode", None, 128, {}),
@@ -580,8 +596,9 @@ def verify_assembly_constants() -> None:
         "CL_FAST_CLK_VCPU_VA": 34240, "CL_FAST_CLK_BOOT_NS": 34248,
         "CL_FAST_CLK_LAST_NS": 34256,
         "CL_SIG_FPU_HVA0": 34288, "CL_SIG_FPU_HVA1": 34296,
-        "CL_INPUT_IRQ_PENDING": 36704,
-        "CL_PENDING_INVLPG_CR3": 37208, "CL_PENDING_INVLPG_CNT": 37216, "CL_PENDING_INVLPG_VA": 37224,
+        "CL_INPUT_IRQ_PENDING": 36072,
+        "CL_PENDING_INVLPG_CR3": 36576, "CL_PENDING_INVLPG_CNT": 36584, "CL_PENDING_INVLPG_VA": 36592,
+        "CL_IN_USER_MODE": 36720,
         "REG_RAX": 0, "REG_RBX": 8, "REG_RCX": 16, "REG_RDX": 24,
         "REG_RSI": 32, "REG_RDI": 40, "REG_RBP": 48, "REG_R8": 56,
         "REG_R9": 64, "REG_R10": 72, "REG_R11": 80, "REG_R12": 88,
@@ -607,7 +624,7 @@ def verify_assembly_constants() -> None:
         "CL_IDT_VADDR": 184, "CL_HOTSWAP_ENTER_RIP": 192, "CL_HOTSWAP_SYSCALL_RIP": 200,
         "CL_HOTSWAP_TIMER_RIP": 208, "CL_HOTSWAP_BLK_RIP": 216, "CL_HOTSWAP_UPDATE_IDT": 224,
         "CL_TCBS_PHYS": 312, "CL_SOCKETS_PHYS": 320, "CL_VFS_NODES_PHYS": 328,
-        "CL_PEER_TABLE_VA": 336, "PEER_TABLE_STRIDE": 24576,
+        "CL_PEER_TABLE_VA": 336, "CL_IN_USER_MODE": 36720, "PEER_TABLE_STRIDE": 24576,
         "TCB_SLAB_BYTES": 0x80000, "SOCK_SLAB_BYTES": 0x10000, "VFS_SLAB_BYTES": 0x10000,
         "FPU_SLAB_BYTES": 0x40000, "SLAB_PER_CORE": 0xe0000,
     }

@@ -16,6 +16,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/mman.h>
 
 #define NUM_THREADS 6
 #define ITERS_PER_THREAD 2000
@@ -94,6 +95,15 @@ int main(void) {
     }
     while (g_ready_count < NUM_THREADS) {
         pthread_cond_wait(&g_ready_cv, &g_gate_lock);
+    }
+    /* Deterministic live 4-core targeted TLB shootdown while all 6 AP threads share CR3 */
+    void *tlb_probe = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (tlb_probe == MAP_FAILED) {
+        return 1;
+    }
+    *(volatile uint64_t *)tlb_probe = 0x544c4253484f4f54ULL;
+    if (munmap(tlb_probe, 4096) != 0) {
+        return 1;
     }
     g_go = 1;
     pthread_cond_broadcast(&g_start_cv);

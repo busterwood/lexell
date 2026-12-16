@@ -7,10 +7,12 @@
 LexOS is a bootable UEFI/GPT image built from LexellKernel, a pure-Lexell PID 1
 (`lexinit`), and the native `LexUI` desktop (`lexui-host --desk`, "LexDesk").
 The desktop path has **no SDL, Vulkan, X11 or Wayland dependency**: it reads
-`/dev/input0`, writes `/dev/fb0` .. `/dev/fb3` through write-combining mappings,
-and renders with the pure-Lexell tile-hash SDF rasterizer. Multi-head GOP
-surfaces are supported natively, and DP 1.4 MST hubs can be hot-attached
-through the `LexLink` display channel (`/dev/lexlink0` + `modeset_helper`).
+PS/2 raw bytes from `/dev/ps2raw` (decoded in Ring 3 by `ps2_decode.lxl`) and
+USB HID events from `/run/lexinput.sock`, writes `/dev/fb0` .. `/dev/fb3`
+through write-combining mappings, and renders with the pure-Lexell tile-hash
+SDF rasterizer. Multi-head GOP surfaces are supported natively, and DP 1.4 MST
+hubs can be hot-attached through the `LexLink` display channel (`/dev/lexlink0`
++ `modeset_helper`).
 
 ## Image layout and boot flow
 
@@ -91,6 +93,13 @@ services:
   `lexinit` only spawns the appliance when they are provided.
 - Services can match PCI devices (`pci_class`, `pci_vendor_device`), be gated by
   `enabled_in`, and are respawned with backoff unless `respawn: false`.
+- **Ring-3 supervision (`0` Ring-0 LOC):** Services may configure
+  `watchdog_ms` (heartbeat path exposed via `LEXINIT_WATCHDOG_PATH`) for
+  automatic `SIGTERM → SIGKILL → respawn` stall recovery, plus `max_restarts` /
+  `restart_window_ms` crash-loop breaking. `lexinit` publishes atomic
+  supervision snapshots to `/run/lexinit/status`, and pairs with a
+  mutual-supervision sibling guardian (`lexinit --guardian` + `guardian.alert`),
+  all verified by `test_lexdesk_lexinit.py`.
 - A configured `lexfsd` service is skipped because the kernel already boots
   `lexfsd.elf` as mod3 owning `/mnt`; spawning another owner would duplicate the
   mount.
@@ -177,32 +186,25 @@ manifests and restores bin links swept by LexCAS GC.
 - `lexui/host/plat_lexkernel/vk_backend.lxl` writes only dirty tiles into the
   mapped framebuffer; there is no GPU acceleration or vsync in this path.
 
-### `/dev/input0`
+### Ring-3 PS/2 (`/dev/ps2raw`) & USB HID (`/run/lexinput.sock`) input
 
-- `kernel/input.lxl` exposes a 256-entry ring of 16-byte `LexInputEvent`
-  records (`kind`, `mods`, `code: u16`, `xOrCp: i32`, `yOrWheel: i32`, `msec:
-  u32`) in Core 0's `CoreLocal`. PS/2 IRQ1 (keyboard) and IRQ12 (mouse) are
-  routed through the IOAPIC; `/dev/input0` supports `read`, `write`, `epoll`,
-  and a read-only `MAP_SHARED` 8 KiB `mmap` of the ring.
-- Event kinds: `1` key down, `2` key up, `3` mouse relative motion, `4` mouse
-  absolute, `5` mouse buttons, `6` wheel. `code` is a Linux evdev key code for
-  keys or the button bitmask (1 left, 2 right, 4 middle) for kind 5. `mods`
-  bits: `1` shift, `2` ctrl, `4` alt, `8` super.
-- Ring-3 injection: `write(/dev/input0)` or `SYS_LEXELL_INPUT_PUSH (479)`
-  accepts batches of 16-byte events (multiple of 16, ≤ 4096 bytes, kind 1..6).
-  Both write access and the push syscall require `CAP_HW_VFIO` and `euid == 0`.
-- `plat_lexkernel/platform.lxl` converts evdev codes and modifier bits to the
-  SDL-compatible modifier mask used by LexUI (shift `0x1`, ctrl `0x40`, alt
-  `0x100`, super `0x400`) and emits key/pointer/IME-commit events; printable
-  shifted characters are committed as text.
+- Ring 0 keeps only a tiny 122-LOC raw PS/2 byte stream in `kernel/ps2.lxl`
+  (`/dev/ps2raw`, compiled out cleanly under `--profile server` via
+  `desktop_mod.lxl`). PS/2 IRQ1 (keyboard) and IRQ12 (mouse) deliver raw bytes
+  into `/dev/ps2raw`, and all scancode/packet state-machine decoding lives in
+  Ring 3 inside `lexui/host/plat_lexkernel/ps2_decode.lxl`.
+- `lexui/host/plat_lexkernel/platform.lxl` reads both `/dev/ps2raw` (through
+  `ps2_decode.lxl`) and the Ring-3 Unix socket `/run/lexinput.sock` (used by
+  `xhci_drv --desktop-input` for USB HID keyboards and mice), converting evdev
+  codes and modifier bits to LexUI key/pointer/IME-commit events.
 
 ### USB desktop input
 
 On desktop USB images the initrd contains `/etc/desktop_input`. `lexinit`
 starts `xhci_drv --require-boot-id --desktop-input` before mounting the USB
-root. The driver sends key transitions and mouse events to `/dev/input0`
-instead of duplicating keystrokes on the console. Without `--desktop-input`
-the driver retains keyboard-to-TTY behavior.
+root. The driver streams key transitions and mouse events directly to Ring-3
+`/run/lexinput.sock` instead of duplicating keystrokes on the console. Without
+`--desktop-input` the driver retains keyboard-to-TTY behavior.
 
 Connect one USB HID boot keyboard and a separate USB HID boot mouse before
 booting. They can share a controller with the boot stick. The driver handles
@@ -242,15 +244,15 @@ Keybindings (Super is either `Super`/`Meta` or `Alt+Shift`):
 |---|---|
 | `Super+Enter` | Split the active terminal tile (vertical divider) |
 | `Super+Space` | Toggle launcher palette (`Enter` new terminal, `T` Taskman, `A` LXA, `S` SQL Studio, `H` Htop, `Esc` close) |
-| `Super+T` | Launch `lexui_taskman` via the Unix socket (`/run/lexui.sock`) |
+| `Super+T` | Launch `lexui_taskman` via `/run/user/<uid>/lexui.sock` |
 | `Super+A` | Launch `lexui_lxa` |
-| `Super+W` | Quit the active full-screen app, or close the focused tile when no app is visible |
-| `Super+Q` | Close the focused tile (if the last tile closes, a fresh terminal spawns) |
-| `Super+H/L/K/J` | Focus previous/next tile (also arrow keys) |
-| `Super+1..9` | Switch the focused monitor's workspace/tab, spawning a terminal if that workspace is empty |
+| `Super+W` | Close the focused LexUI window or terminal tile |
+| `Super+Q` | Close the focused tile (if the workspace becomes empty, a fresh terminal spawns) |
+| `Super+H/L/K/J` | Focus previous/next tile or window (also arrow keys) |
+| `Super+1..9` | Switch the focused monitor's workspace, spawning a terminal if that workspace is empty |
 | `Super+Comma` / `Super+Period` | Move monitor focus left/right (cycles Monitor 0 ↔ Monitor 1, or more heads) |
-| `Super+Shift+Comma` / `Super+Shift+Period` | Move the focused workspace/tile to the left/right monitor (swaps the two monitors' workspace assignments and follows focus) |
-| `Super+F` / `Super+V` | Reserved monocle/floating toggles (no-op currently) |
+| `Super+Shift+Comma` / `Super+Shift+Period` | Move the focused workspace to the left/right monitor (swaps the two monitors' workspace assignments and follows focus) |
+| `Super+F` / `Super+V` | Toggle monocle mode (`Super+F`) / floating vs. tiled mode (`Super+V`) on the focused window |
 
 Per-monitor workspaces default to Workspace `1` on `fb0`, Workspace `2` on
 `fb1`, Workspace `3` on `fb2`, Workspace `4` on `fb3`. Each monitor renders its
@@ -309,13 +311,26 @@ host.
 ## Verification
 
 ```bash
-# Live kernel/desktop end-to-end gate (builds the image, boots OVMF/q35/KVM,
-# drives PS/2 input, OCRs screendumps, powers off, e2fsck -fn partition 2)
+# Live kernel/desktop end-to-end gate (unprivileged uid=1000 session, OVMF/q35/KVM,
+# PS/2 input, OCR screendumps, ACPI S5 poweroff, e2fsck -fn partition 2)
 python3 lexell/kernel-poc/tests/test_kvm_lexdesk.py
 
-# Multi-head Phase A + DP MST LexLink hot-attach Phase B gate (dual-head fbsim
-# image + single-head image running modeset_helper --simulate --once)
+# Multi-window compositor, theme/wallpaper, layout/move, chrome/toasts/PNG & lock/manifest gates
+python3 lexell/kernel-poc/tests/test_kvm_lexdesk_windows.py
+python3 lexell/kernel-poc/tests/test_kvm_lexdesk_themes.py
+python3 lexell/kernel-poc/tests/test_kvm_lexdesk_layouts.py
+python3 lexell/kernel-poc/tests/test_kvm_lexdesk_chrome.py
+python3 lexell/kernel-poc/tests/test_kvm_lexdesk_milestone_d.py
+
+# Multi-head Phase A + DP MST LexLink hot-attach / runtime mode-change / detach gate
 python3 lexell/kernel-poc/tests/test_kvm_lexdesk_multihead.py
+
+# Kernel/LexFS multi-user security + interactive lexlogin/desktop security gates
+python3 lexell/kernel-poc/tests/test_kvm_kernel_security.py
+python3 lexell/kernel-poc/tests/test_kvm_lexdesk_security.py
+
+# Deterministic DP 1.4 MST appliance initrd + kconfig + lexvmm bridge + QEMU PID-1 boot
+python3 lexell/kernel-poc/tests/test_mst_appliance.py
 
 # Kernel build invariants: 0 LOCK, 0 XMM/YMM/ZMM, required symbols, and the
 # compiler's post-opt <12 KiB stack-depth check (failure aborts the build)
@@ -347,40 +362,63 @@ interactive `lxlc hello.lxl -o hello` → `./hello` (`hello_lexell` /
 `fib(20)=6765`), and the Taskman UI; without OCR it falls back to framebuffer
 pixel-difference and color-signature checks.
 
-## Security notes and current limitations
+## Security architecture and remaining notes
 
-- **Single-user kiosk session:** `lexinit`, `lexdesk`, terminals and apps run
-  under the same root session with no login manager, account separation,
-  seccomp/namespace sandbox, or display-server authentication. Any process able
-  to connect to `/run/lexui.sock` can drive the desktop IPC; `/dev/fb0` mmap and
-  input injection require `CAP_HW_VFIO` + root, but read-only `/dev/input0` and
-  the framebuffer are shared by the session. Run only trusted applications.
-- **Package trust:** `lexpkg` verifies content hashes against the bundle
-  manifest (`sha256`/`sha384`) but does not enforce signed bundles, a trust
-  root, or repository authentication; `--root`/`--bindir` are caller-controlled.
-  Only install bundles from trusted sources.
-- **App clients are full-screen workspaces:** LexUI apps such as Taskman open
-  as a full-screen workspace over the LexBar (rendered through the host SDF
-  pipeline) instead of floating, decorated windows; there is no window
-  manager or multi-window compositor yet.
-- **Static poweroff path & initrd:** `/bin/lexpoweroff` is static musl to keep
-  shutdown independent of the dynamic loader, while `lexinit.elf` and many
-  /usr/bin apps depend on the `ldd` closure captured into `initrd.tar` (and
-  dynamic libraries copied into the rootfs). Rebuilding on a host with a
-  different glibc/loader can make dynamic apps fail; static `mini_sh` is
-  included as a shell fallback.
-- **Framebuffer resolution and multi-head:** each GOP head keeps its own
-  resolution and rasterizer surface, and per-monitor workspaces are active, but
-  the tile/workspace content layout is still driven by one shared LexUI arena
-  and the 28 px LexBar chrome; true per-monitor independent tile trees and
-  runtime CRTC mode changes are not implemented in LexDesk yet.
-- **DP MST appliance artifacts:** the C helper, LexLink descriptor
-  channel, hot-attach renderer and `lexinit` launcher hook are implemented, but
-  the minimal `drm/amdgpu` Linux kernel + static `modeset_helper` initrd image
-  is an external artifact not built by `build_lexos_image.sh`. Real-hardware
-  validation on Radeon 780M/DP 1.4 MST requires supplying those images plus a
-  LexVFIO iGPU BDF; the simulator path (`modeset_helper --simulate --once`) is
-  covered by the live KVM gate.
+- **Multi-user sessions, kernel DAC & display IPC auth (implemented):**
+  - `lexlogin` (`/usr/bin/lexlogin`, static musl) authenticates users against
+    salted PBKDF2-HMAC-SHA256 `/etc/shadow` (`0600`, `0:0`; `root` locked by
+    default; supports `--require-login` or `--autologin <user>`), creates
+    `/run/user/<uid>` (`0700`, `O_NOFOLLOW`) and a 32-byte CSPRNG `lexui.token`
+    (`0600`), and launches `lexui-host --desk --session-uid <uid> --session-gid <gid>`.
+  - The kernel and `lexfsd` enforce UID/GID/SUID/SGID, full VFS/ext4 DAC +
+    sticky bits + `chown`, `/dev/{ps2raw,fb*,lexlink0,vda,vdb,nvme0n1,pts/*}`
+    access control, `PR_SET_NO_NEW_PRIVS`, `SYS_LEXELL_SET_SANDBOX (480)`,
+    seccomp-bpf, and real Unix socket `SO_PEERCRED` + path/mode checks.
+  - `lexui-host` acquires `O_CLOEXEC` display/input FDs (`/dev/ps2raw`, `/dev/fb*`,
+    `/dev/lexlink0`) and binds root-only `/run/lexinput.sock` (`0600`) for
+    Ring-3 `xhci_drv` USB HID before dropping to the session UID/GID with zero
+    capabilities and `SANDBOX_APP_PROFILE`, then binds `/run/user/<uid>/lexui.sock`
+    (`0600`) and enforces both kernel `SO_PEERCRED` and constant-time
+    `OP_AUTH_HELLO` token verification.
+- **Multi-window compositor & independent multi-head (implemented):**
+  Each LexUI client receives an isolated `NodeArena` and renders inside a
+  managed `DeskWindow` (tiled alongside PTY terminals below the 28 px LexBar,
+  or floating via `Super+V` with titlebar/button decorations, drag-move,
+  edge-resize, z-order scissor clipping, and `Super+F` monocle). Each monitor
+  head lays out its own independent tile tree and supports runtime CRTC mode
+  changes and detach via `/dev/lexlink0` (`LEXLINK_FLAG_DETACH`) and
+  `FBIOPUT_VSCREENINFO`.
+- **Static core toolchain & zero-`.so` initrd (implemented):**
+  All 27 core boot, OS, shell (`busybox`), compiler (`lxlc`), desktop
+  (`lexlogin`, `lexui-host`, `lexui_taskman`, `lexui_htop`, `sqlstudio`,
+  `lexui-ctl`), driver, and CLI binaries are verified static ELFs
+  (`0 PT_INTERP`), `libz.so.1` is eliminated via pure-Lexell `zlib.lxl`, and
+  `initrd.tar` contains zero `.so` or `ld-linux*` files (~280 KiB). Five
+  optional partition-2 apps linking external C libraries (`lexdb`, `lexplex`,
+  `sqlsh` -> `libzstd.so.1`; `lxa`, `lexui_lxa` -> `libzstd.so.1` +
+  `libsqlite3.so.0`) copy their minimal `.so` closure into `/usr/lib` on
+  `LexOSRoot` when host static archives are absent.
+- **Themes, layouts, chrome, lock screen & manifests (implemented):**
+  Unified `colors.toml` / `config.toml` theming (9 WCAG AAA palettes + pre-scaled
+  QOI wallpapers), per-workspace layout modes (Dwindle, Scrolling, Master-Stack,
+  Floating, Monocle, Window Groups, Quake, Scratchpad, ephemeral `10..15`,
+  cross-workspace/monitor moves), live `/proc/<pid>/status` WLM QoS + Sandbox
+  trust badges, 5-slot LexBar with 1 Hz SDF micro-sparklines and popups,
+  live-indexed Omni-Palette (`Super+Space`), localized OSD/Toasts (`OP_NOTIFY` +
+  `lexui-ctl notify`), pure-Lexell PNG/QOI screenshots, declarative workspace
+  manifests (`~/.config/lexdesk/layouts/*.toml`), bounded 30 Hz overlay
+  micro-motion, and privilege-separated screen lock via `lexlogin`'s private
+  `socketpair` auth broker (`--auth-fd 3`, `FD_CLOEXEC`).
+- **In-repo DP 1.4 MST appliance builder (implemented):**
+  `configs/mst_amdgpu.config` + `scripts/build_mst_appliance.sh` produce a
+  deterministic static PID-1 `modeset_helper` initramfs (`mst-initrd.cpio.gz`)
+  and minimal `drm/amdgpu` kernel (`mst-vmlinuz`), bundled into LexOS via
+  `build_lexos_image.sh --with-mst-appliance` / `--mst-kernel` / `--mst-initrd`
+  and bridged over COM2 by `lexvmm --lpar`. Building `mst-vmlinuz` from Linux
+  source requires standard kbuild tools (including `bc`).
+- **Package trust (open):** `lexpkg` verifies content hashes against the bundle
+  manifest (`sha256`/`sha384`) but does not yet enforce signed bundles, a trust
+  root, or repository authentication.
 - **Missing configured services:** if `/etc/lexos.yaml` lists a service whose
   binary was skipped by the image builder (e.g. `lexplex` on a minimal image),
   `lexinit` keeps retrying it with backoff and logs

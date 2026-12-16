@@ -918,17 +918,19 @@ static int run_bench(void) {
         fprintf(stderr, "[postgres18] mkdir /mnt/pgdata errno=%d\n", errno);
         return 3;
     }
-    if (mkdir("/mnt/pgsock", 0755) != 0 && errno != EEXIST) {
-        fprintf(stderr, "[postgres18] mkdir /mnt/pgsock errno=%d\n", errno);
+    if (mkdir("/run", 0755) != 0 && errno != EEXIST) {
+        fprintf(stderr, "[postgres18] mkdir /run errno=%d\n", errno);
         return 3;
     }
-    if (g_is_linux) {
-        (void)chown("/mnt/pgdata", 1000, 1000);
-        (void)chmod("/mnt/pgdata", 0700);
-        (void)chown("/mnt/pgsock", 1000, 1000);
-        (void)chmod("/mnt/pgsock", 0755);
-        (void)chmod("/mnt/tmp", 01777);
+    if (mkdir("/run/pgsock", 0755) != 0 && errno != EEXIST) {
+        fprintf(stderr, "[postgres18] mkdir /run/pgsock errno=%d\n", errno);
+        return 3;
     }
+    (void)chown("/mnt/pgdata", 1000, 1000);
+    (void)chmod("/mnt/pgdata", 0700);
+    (void)chown("/run/pgsock", 1000, 1000);
+    (void)chmod("/run/pgsock", 0755);
+    (void)chmod("/mnt/tmp", 01777);
 
     double t0 = mono_ms();
 
@@ -963,7 +965,7 @@ static int run_bench(void) {
         char *const argv[] = {
             "/usr/bin/postgres",
             "-D", "/mnt/pgdata",
-            "-k", "/mnt/pgsock",
+            "-k", "/run/pgsock",
             "-h", "127.0.0.1",
             "-p", "5432",
             "-c", "shared_buffers=4MB",
