@@ -194,6 +194,13 @@ pub fn pushRingSpin(r: mut &ring.SpscRing, msg: ring.KernelMsg) {
     }
 }
 
+fn decCoreLoad(core: mut &tcb.CoreLocal, c: int) {
+    if c >= 0 && c < tcb.MAX_CORES && core.hasPeers() {
+        let mp = core.peers()
+        if mp[0].coreLoads[c] > 0 { mp[0].coreLoads[c] -= 1 }
+    }
+}
+
 pub fn sendToCore(
     core: mut &tcb.CoreLocal,
     txPeer: mut &ring.SpscRing,
@@ -204,10 +211,13 @@ pub fn sendToCore(
     if tc == int(core.coreId) {
         return
     }
-    if tc < tcb.MAX_CORES && core.peerTxPtrs[tc] != 0 {
-        let txC = arch.virtSliceMut[ring.SpscRing](core.peerTxPtrs[tc], 1)
-        pushRingSpin(mut &txC[0], msg)
-        return
+    if tc < tcb.MAX_CORES && core.hasPeers() {
+        let txPtr = core.peersRo()[0].peerTxPtrs[tc]
+        if txPtr != 0 {
+            let txC = arch.virtSliceMut[ring.SpscRing](txPtr, 1)
+            pushRingSpin(mut &txC[0], msg)
+            return
+        }
     }
     if targetCore <= 1 || core.coreId != 0 {
         pushRingSpin(txPeer, msg)
@@ -793,9 +803,12 @@ pub fn onVfioIrqForSlot(core: mut &tcb.CoreLocal, srcCore: byte, slot: int) {
         ring.putU32LE(mut &p, 4, u32(core.vfio.devs[slot].ownerTcbIdx))
         ring.putU64LE(mut &p, 8, core.vfio.devs[slot].irqCookie)
         let dst = core.vfio.devs[slot].ownerCore
-        if int(dst) < tcb.MAX_CORES && core.peerTxPtrs[int(dst)] != 0 {
-            let txC = arch.virtSliceMut[ring.SpscRing](core.peerTxPtrs[int(dst)], 1)
-            pushRingSpin(mut &txC[0], ring.msgWithPayload(ring.OP_VFIO_IRQ_DELIVER, 0, byte(16), p))
+        if int(dst) < tcb.MAX_CORES && core.hasPeers() {
+            let txPtr = core.peersRo()[0].peerTxPtrs[int(dst)]
+            if txPtr != 0 {
+                let txC = arch.virtSliceMut[ring.SpscRing](txPtr, 1)
+                pushRingSpin(mut &txC[0], ring.msgWithPayload(ring.OP_VFIO_IRQ_DELIVER, 0, byte(16), p))
+            }
         }
         return
     }
@@ -3798,7 +3811,7 @@ pub fn handleInboundMsg(
             let cmd = msg.decodeThreadExited()
             if core.remoteLiveThreads > 0 { core.remoteLiveThreads -= 1 }
             let sc = int(msg.senderCore)
-            if sc < tcb.MAX_CORES && core.coreLoads[sc] > 0 { core.coreLoads[sc] -= 1 }
+            decCoreLoad(core, sc)
             if core.coreId == 0 && cmd.cr3 != 0 {
                 var ownerIdx: int = -1
                 for t in 0..core.tcbLoopEnd() {
@@ -3817,7 +3830,7 @@ pub fn handleInboundMsg(
                         core.tcbPtr(ownerIdx)[0].remoteLiveCount -= 1
                     }
                     if core.tcbPtrRo(ownerIdx)[0].remoteLiveCount == 0 {
-                        core.tcbPtr(ownerIdx)[0].remoteCoreMask = u64(0)
+                        core.tcbPtr(ownerIdx)[0].remoteCoreMask.reset()
                         var wakeWaiter = false
                         match core.tcbPtrRo(ownerIdx)[0].state {
                             tcb.TaskState.Waiting {
@@ -4281,6 +4294,20 @@ pub fn handleInboundMsg(
     }
 }
 
+fn drainOneSpscRing(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    rxRing: mut &ring.SpscRing,
+    pm: arch.PhysMapper
+) {
+    while true {
+        match rxRing.tryPop() {
+            Some(msg) { handleInboundMsg(core, txPeer, pm, msg) }
+            None { break }
+        }
+    }
+}
+
 pub fn drainInboundSpsc(
     core: mut &tcb.CoreLocal,
     txPeer: mut &ring.SpscRing,
@@ -4289,8 +4316,9 @@ pub fn drainInboundSpsc(
 ) {
     let me = int(core.coreId)
     let nCpus = if core.cpuCount == 0 { 1 } else if int(core.cpuCount) > tcb.MAX_CORES { tcb.MAX_CORES } else { int(core.cpuCount) }
-    if core.inboundPendingReady != 0 {
-        let pendBase = arch.addrOf[byte](&core.inboundPending[0])
+    if core.inboundPendingReady != 0 && core.hasPeers() {
+        let pva = core.peerTableVa
+        let pendBase = arch.addrOf[byte](&arch.virtSlice[tcb.CorePeerTable](pva, 1)[0].inboundPending[0])
         let nWords = (nCpus + 7) >> 3
         for w in 0..nWords {
             let wordSlot = arch.virtSlice[u64](pendBase + u64(w) * 8, 1)
@@ -4300,48 +4328,36 @@ pub fn drainInboundSpsc(
                 if ((word >> (lane * 8)) & 0xff) == 0 { continue }
                 let c = w * 8 + lane
                 if c >= nCpus || c == me { continue }
-                let rxPtr = core.peerRxPtrs[c]
+                let rxPtr = arch.virtSlice[tcb.CorePeerTable](pva, 1)[0].peerRxPtrs[c]
                 if rxPtr == 0 { continue }
                 arch.mmioWrite8(pendBase + u64(c), byte(0))
                 arch.mfence()
                 let rxC = arch.virtSliceMut[ring.SpscRing](rxPtr, 1)
-                while true {
-                    match rxC[0].tryPop() {
-                        Some(msg) { handleInboundMsg(core, txPeer, pm, msg) }
-                        None { break }
-                    }
-                }
+                drainOneSpscRing(core, txPeer, mut &rxC[0], pm)
             }
         }
         return
     }
     var drainedLegacy = false
     let legacyRxPtr = arch.addrOf[ring.SpscRing](rxPeer)
-    for c in 0..nCpus {
-        if c == me { continue }
-        let rxPtr = core.peerRxPtrs[c]
-        if rxPtr != 0 {
-            if rxPtr == legacyRxPtr { drainedLegacy = true }
-            let rxC = arch.virtSliceMut[ring.SpscRing](rxPtr, 1)
-            while true {
-                match rxC[0].tryPop() {
-                    Some(msg) { handleInboundMsg(core, txPeer, pm, msg) }
-                    None { break }
-                }
+    if core.hasPeers() {
+        let pva = core.peerTableVa
+        for c in 0..nCpus {
+            if c == me { continue }
+            let rxPtr = arch.virtSlice[tcb.CorePeerTable](pva, 1)[0].peerRxPtrs[c]
+            if rxPtr != 0 {
+                if rxPtr == legacyRxPtr { drainedLegacy = true }
+                let rxC = arch.virtSliceMut[ring.SpscRing](rxPtr, 1)
+                drainOneSpscRing(core, txPeer, mut &rxC[0], pm)
             }
         }
     }
     if !drainedLegacy {
-        while true {
-            match rxPeer.tryPop() {
-                Some(msg) { handleInboundMsg(core, txPeer, pm, msg) }
-                None { break }
-            }
-        }
+        drainOneSpscRing(core, txPeer, rxPeer, pm)
     }
 }
 
-pub fn getSharedCr3Mask(core: &tcb.CoreLocal): u64 {
+pub fn getSharedCr3Mask(core: &tcb.CoreLocal): tcb.CoreMask {
     return mm.getSharedCr3Mask(core)
 }
 
@@ -4487,7 +4503,7 @@ fn buildSpawnThreadDMsg(
 }
 
 fn recomputeSharedCr3Mask(core: mut &tcb.CoreLocal) {
-    var mask: u64 = 0
+    var mask = tcb.CoreMask.empty()
     for t in 0..core.tcbLoopEnd() {
         var live = false
         match core.tcbPtrRo(t)[0].state {
@@ -4495,7 +4511,7 @@ fn recomputeSharedCr3Mask(core: mut &tcb.CoreLocal) {
             else { live = true }
         }
         if live && core.tcbPtrRo(t)[0].remoteLiveCount > 0 {
-            mask |= core.tcbPtrRo(t)[0].remoteCoreMask
+            mask.orWith(&core.tcbPtrRo(t)[0].remoteCoreMask)
         }
     }
     core.sharedCr3Mask = mask
@@ -4570,12 +4586,14 @@ fn dispatchRemoteSpawn(
     umaskVal: u32
 ) {
     core.inCommitSection = 1
-    let rMask = u64(1) | (u64(1) << int(targetCore))
+    var rMask = tcb.CoreMask.empty()
+    rMask.set(0)
+    rMask.set(int(targetCore))
     if leaderIdx >= 0 {
         core.tcbPtr(leaderIdx)[0].remoteLiveCount += 1
-        core.tcbPtr(leaderIdx)[0].remoteCoreMask |= rMask
+        core.tcbPtr(leaderIdx)[0].remoteCoreMask.orWith(&rMask)
     }
-    core.sharedCr3Mask |= rMask
+    core.sharedCr3Mask.orWith(&rMask)
     arch.mfence()
     core.remoteLiveThreads += 1
     let msgD = buildSpawnThreadDMsg(
@@ -4792,11 +4810,16 @@ fn pickLeastLoadedCore(core: mut &tcb.CoreLocal, sctx: tcb.ServiceCtx, preferLoc
     } else {
         (int(core.nextThreadCore) + 1) % nCpus
     }
+    if !core.hasPeers() {
+        core.nextThreadCore = byte(startC)
+        return byte(startC)
+    }
+    let mp = arch.virtSliceMut[tcb.CorePeerTable](core.peerTableVa, 1)
     var minGlobalLoad: u32 = 0xffff_ffff
     var globalBestC = startC
     for step in 0..nCpus {
         let c = (startC + step) % nCpus
-        var load = u32(core.coreLoads[c])
+        var load = u32(mp[0].coreLoads[c])
         if c == 1 && core.mod1Size > 0 { load += 1 }
         if load < minGlobalLoad {
             minGlobalLoad = load
@@ -4812,12 +4835,12 @@ fn pickLeastLoadedCore(core: mut &tcb.CoreLocal, sctx: tcb.ServiceCtx, preferLoc
         var bestEff: u32  = 0xffff_ffff
         for step in 0..nCpus {
             let c = (startC + step) % nCpus
-            var load = u32(core.coreLoads[c])
+            var load = u32(mp[0].coreLoads[c])
             if c == 1 && core.mod1Size > 0 { load += 1 }
             if load > minGlobalLoad + 1 { continue }
-            let tier: u32 = if core.coreNumaNode[c] == myNode && core.coreL3Group[c] == myL3 {
+            let tier: u32 = if mp[0].coreNumaNode[c] == myNode && mp[0].coreL3Group[c] == myL3 {
                 u32(0)
-            } else if core.coreNumaNode[c] == myNode {
+            } else if mp[0].coreNumaNode[c] == myNode {
                 u32(1)
             } else {
                 u32(2)
@@ -4831,7 +4854,7 @@ fn pickLeastLoadedCore(core: mut &tcb.CoreLocal, sctx: tcb.ServiceCtx, preferLoc
         }
     }
     core.nextThreadCore = byte(bestC)
-    core.coreLoads[bestC] += 1
+    mp[0].coreLoads[bestC] += 1
     return byte(bestC)
 }
 
@@ -4872,7 +4895,7 @@ fn spawnThreadDistributed(
     if targetCore == core.coreId {
         let childIdx = core.allocTcbSlot(pm)
         if childIdx < 0 {
-            if core.coreLoads[int(core.coreId)] > 0 { core.coreLoads[int(core.coreId)] -= 1 }
+            decCoreLoad(core, int(core.coreId))
             return ~u64(10) // -EAGAIN
         }
         fillLocalThreadSlot(
@@ -6001,10 +6024,17 @@ fn cleanupSiblingThreads(
         if t != idx && sharedCr3 != 0 && core.tcbPtr(t)[0].regs.cr3 == sharedCr3 {
             let rCnt = core.tcbPtrRo(t)[0].remoteLiveCount
             if rCnt > 0 {
+                let w0 = core.tcbPtrRo(t)[0].remoteCoreMask.words[0]
+                let w1 = core.tcbPtrRo(t)[0].remoteCoreMask.words[1]
+                let w2 = core.tcbPtrRo(t)[0].remoteCoreMask.words[2]
+                let w3 = core.tcbPtrRo(t)[0].remoteCoreMask.words[3]
                 core.tcbPtr(idx)[0].remoteLiveCount += rCnt
-                core.tcbPtr(idx)[0].remoteCoreMask |= core.tcbPtrRo(t)[0].remoteCoreMask
+                core.tcbPtr(idx)[0].remoteCoreMask.words[0] |= w0
+                core.tcbPtr(idx)[0].remoteCoreMask.words[1] |= w1
+                core.tcbPtr(idx)[0].remoteCoreMask.words[2] |= w2
+                core.tcbPtr(idx)[0].remoteCoreMask.words[3] |= w3
                 core.tcbPtr(t)[0].remoteLiveCount = u32(0)
-                core.tcbPtr(t)[0].remoteCoreMask = u64(0)
+                core.tcbPtr(t)[0].remoteCoreMask.reset()
             }
             match core.tcbPtrRo(t)[0].cont {
                 tcb.SyscallCont.WaitFutex(_, _, ownerC, wSeq) {
@@ -6053,7 +6083,7 @@ fn cleanupSiblingThreads(
                 tcbs[0].cont          = tcb.SyscallCont.None
                 tcbs[0].generation    = tcbs[0].generation +% 1
             }
-            if wasThr && core.coreId == 0 && core.coreLoads[0] > 0 { core.coreLoads[0] -= 1 }
+            if wasThr && core.coreId == 0 { decCoreLoad(core, 0) }
             signals.resetTcbSignals(core, t, false, false)
             if core.activeTaskCount > 0 { core.activeTaskCount -= 1 }
         }
@@ -6064,16 +6094,15 @@ fn cleanupSiblingThreads(
         kp[0] = byte(2)
         ring.putU64LE(mut &kp, 8, sharedCr3)
         let km = ring.msgWithPayload(ring.OP_THREAD_EXIT_DYN, core.coreId, byte(16), kp)
-        let rMask = core.tcbPtrRo(idx)[0].remoteCoreMask
         let nCpus = if int(core.cpuCount) > tcb.MAX_CORES { tcb.MAX_CORES } else { int(core.cpuCount) }
         for c in 1..nCpus {
-            if (rMask & (u64(1) << c)) != 0 {
+            if core.tcbPtrRo(idx)[0].remoteCoreMask.test(c) {
                 sendToCore(core, txPeer, byte(c), km)
             }
         }
     }
     if core.tcbPtrRo(idx)[0].remoteLiveCount == 0 {
-        core.tcbPtr(idx)[0].remoteCoreMask = u64(0)
+        core.tcbPtr(idx)[0].remoteCoreMask.reset()
         recomputeSharedCr3Mask(core)
         return true
     }
@@ -6173,8 +6202,37 @@ pub fn terminateTask(
         if exitCode != 0 { core.lastExitStatus = u32(exitCode) }
         else if termSig != 0 { core.lastExitStatus = u32(termSig) }
     }
-    if wasThread && core.coreId == 0 && core.coreLoads[0] > 0 { core.coreLoads[0] -= 1 }
+    if wasThread && core.coreId == 0 { decCoreLoad(core, 0) }
     reclaimCoreSlabsIfIdle(core, pm)
+}
+
+fn shutdownTelemetryAndExit(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
+    elf.invalidateExecCache(mut &core.pool, pm, mut &core.execCachePhys)
+    elf.invalidateVfsRoCache(mut &core.pool, pm, mut &core.vfsRoCachePhys)
+    shm.cleanupAll(core, pm)
+    timerfd.cleanupAll(core, pm)
+    memfd.cleanupAll(core, pm)
+    seccomp.cleanupAll(core, pm)
+    if core.procNamesPhys != 0 { core.pool.freeOrder(pm, core.procNamesPhys, 1); core.procNamesPhys = 0 }
+    if core.unixPathsPhys != 0 { core.pool.freeOrder(pm, core.unixPathsPhys, 3); core.unixPathsPhys = 0 }
+    core.freeServiceCtx(pm)
+    core.net.freeVipAndLwTables(mut &core.pool, pm)
+    core.serial.writeStr("[core 0] telemetry: ticks=")
+    core.serial.writeU64(arch.loadAcquireU64(&core.ticks))
+    core.serial.writeStr(" syscalls=")
+    core.serial.writeU64(core.syscallsHandled)
+    core.serial.writeStr(" preempts=")
+    core.serial.writeU64(core.timerPreempts)
+    core.serial.writeStr(" virtio_irqs=")
+    core.serial.writeU64(core.virtioIrqs)
+    core.serial.writeStr(" live_pages=")
+    core.serial.writeU64(core.pool.livePages())
+    core.serial.writeStr(" futex=")
+    core.serial.writeU64(core.futexOps)
+    core.serial.writeStr(" tlb_shootdowns=")
+    core.serial.writeU64(core.tlbShootdowns)
+    core.serial.writeByte('\n')
+    arch.outb(0x00f4, if core.lastExitStatus == 0 { 0x10 } else { 0x11 })
 }
 
 pub fn finishTaskOnly(
@@ -6202,32 +6260,7 @@ pub fn finishTaskOnly(
             arch.spinHint()
             spin += 1
         }
-        elf.invalidateExecCache(mut &core.pool, pm, mut &core.execCachePhys)
-        elf.invalidateVfsRoCache(mut &core.pool, pm, mut &core.vfsRoCachePhys)
-        shm.cleanupAll(core, pm)
-        timerfd.cleanupAll(core, pm)
-        memfd.cleanupAll(core, pm)
-        seccomp.cleanupAll(core, pm)
-        if core.procNamesPhys != 0 { core.pool.freeOrder(pm, core.procNamesPhys, 1); core.procNamesPhys = 0 }
-        if core.unixPathsPhys != 0 { core.pool.freeOrder(pm, core.unixPathsPhys, 3); core.unixPathsPhys = 0 }
-        core.freeServiceCtx(pm)
-        core.net.freeVipAndLwTables(mut &core.pool, pm)
-        core.serial.writeStr("[core 0] telemetry: ticks=")
-        core.serial.writeU64(arch.loadAcquireU64(&core.ticks))
-        core.serial.writeStr(" syscalls=")
-        core.serial.writeU64(core.syscallsHandled)
-        core.serial.writeStr(" preempts=")
-        core.serial.writeU64(core.timerPreempts)
-        core.serial.writeStr(" virtio_irqs=")
-        core.serial.writeU64(core.virtioIrqs)
-        core.serial.writeStr(" live_pages=")
-        core.serial.writeU64(core.pool.livePages())
-        core.serial.writeStr(" futex=")
-        core.serial.writeU64(core.futexOps)
-        core.serial.writeStr(" tlb_shootdowns=")
-        core.serial.writeU64(core.tlbShootdowns)
-        core.serial.writeByte('\n')
-        arch.outb(0x00f4, if core.lastExitStatus == 0 { 0x10 } else { 0x11 })
+        shutdownTelemetryAndExit(core, pm)
     }
 }
 
@@ -6651,7 +6684,7 @@ pub fn exitThreadOnly(
     if core.activeTaskCount > 0 { core.activeTaskCount -= 1 }
 
     if core.coreId == 0 {
-        if core.coreLoads[0] > 0 { core.coreLoads[0] -= 1 }
+        decCoreLoad(core, 0)
     } else if thrLeaderCore != core.coreId {
         sendToCore(core, txPeer, 0, ring.KernelMsg.threadExited(core.coreId, cr3, u32(tid), enc))
     }
@@ -6685,10 +6718,17 @@ fn transferLeaderToThread(core: mut &tcb.CoreLocal, idx: int, sharedCr3: u64) {
         if core.tcbPtr(owner)[0].mmapNext > core.tcbPtr(idx)[0].mmapNext {
             core.tcbPtr(idx)[0].mmapNext = core.tcbPtr(owner)[0].mmapNext
         }
+        let ow0 = core.tcbPtrRo(owner)[0].remoteCoreMask.words[0]
+        let ow1 = core.tcbPtrRo(owner)[0].remoteCoreMask.words[1]
+        let ow2 = core.tcbPtrRo(owner)[0].remoteCoreMask.words[2]
+        let ow3 = core.tcbPtrRo(owner)[0].remoteCoreMask.words[3]
         core.tcbPtr(idx)[0].remoteLiveCount += core.tcbPtrRo(owner)[0].remoteLiveCount
-        core.tcbPtr(idx)[0].remoteCoreMask |= core.tcbPtrRo(owner)[0].remoteCoreMask
+        core.tcbPtr(idx)[0].remoteCoreMask.words[0] |= ow0
+        core.tcbPtr(idx)[0].remoteCoreMask.words[1] |= ow1
+        core.tcbPtr(idx)[0].remoteCoreMask.words[2] |= ow2
+        core.tcbPtr(idx)[0].remoteCoreMask.words[3] |= ow3
         core.tcbPtr(owner)[0].remoteLiveCount = u32(0)
-        core.tcbPtr(owner)[0].remoteCoreMask = u64(0)
+        core.tcbPtr(owner)[0].remoteCoreMask.reset()
     }
     core.tcbPtr(idx)[0].isThread   = false
     core.tcbPtr(idx)[0].fdOwnerIdx = byte(0xff)
@@ -6847,8 +6887,8 @@ pub fn killAndCleanupFaultedTcb(
     }
     if core.tcbPtr(idx)[0].isThread && core.coreId > 0 {
         sendToCore(core, txPeer, 0, ring.KernelMsg.threadExited(core.coreId, taskCr3, u32(core.tcbPtr(idx)[0].id), core.tcbPtr(idx)[0].enclave))
-    } else if core.tcbPtr(idx)[0].isThread && core.coreId == 0 && core.coreLoads[0] > 0 {
-        core.coreLoads[0] -= 1
+    } else if core.tcbPtr(idx)[0].isThread && core.coreId == 0 {
+        decCoreLoad(core, 0)
     }
     core.tcbPtr(idx)[0].regs.cr3      = u64(0)
     core.tcbPtr(idx)[0].pcidValid     = byte(0)

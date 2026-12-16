@@ -87,6 +87,7 @@ def run_qemu_iso(
     *,
     timeout: int = 60,
     smp: int = 2,
+    mem: str = "512M",
     cpu: str = "host",
     extra_args: tuple[str, ...] | list[str] = (),
 ) -> tuple[int, str]:
@@ -95,7 +96,7 @@ def run_qemu_iso(
         "-enable-kvm",
         "-cpu", cpu,
         "-smp", str(smp),
-        "-m", "512M",
+        "-m", mem,
         "-serial", "stdio",
         "-no-reboot",
         "-display", "none",
@@ -5615,6 +5616,148 @@ int main(void) {
     print(f"  PASS Gate NUMA (2-Node SRAT + Disjoint Local Pools + /proc/cores): live_pages={live_pages} (== 22), elapsed={elapsed_s:.2f}s")
 
 
+def test_gate_smp72(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate SMP72] Running live 72-vCPU KVM guest (>64 cores, adaptive 64-slot SPSC rings, CoreMask[4]u64)...")
+    work = tmpdir / "gate_smp72"
+    work.mkdir(parents=True, exist_ok=True)
+    musl_gcc = MUSL_GCC
+
+    src = work / "smp72_test.c"
+    src.write_text(
+        r'''#define _GNU_SOURCE
+#include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static volatile int g_counter = 0;
+static pthread_mutex_t g_mtx = PTHREAD_MUTEX_INITIALIZER;
+
+static void *worker(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 500; i++) {
+        pthread_mutex_lock(&g_mtx);
+        g_counter++;
+        pthread_mutex_unlock(&g_mtx);
+    }
+    return NULL;
+}
+
+static int read_all(const char *path, char *buf, int cap) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    int off = 0;
+    while (off < cap - 1) {
+        ssize_t n = read(fd, buf + off, (size_t)(cap - 1 - off));
+        if (n <= 0) break;
+        off += (int)n;
+    }
+    close(fd);
+    buf[off] = 0;
+    return off;
+}
+
+int main(void) {
+    static char lk[4096];
+    static char cores[16384];
+    int nlk = read_all("/proc/lexkernel", lk, sizeof(lk));
+    int nc = read_all("/proc/cores", cores, sizeof(cores));
+    if (nlk <= 0 || nc <= 0) {
+        fprintf(stderr, "FAIL: read /proc nlk=%d nc=%d\n", nlk, nc);
+        return 1;
+    }
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof(set), &set) != 0) {
+        fprintf(stderr, "FAIL: sched_getaffinity\n");
+        return 2;
+    }
+    int aff = CPU_COUNT(&set);
+    int lines = 0;
+    for (int i = 0; i < nc; i++) {
+        if (cores[i] == '\n') lines++;
+    }
+    int has_cpus72 = strstr(lk, "cpus=72") != NULL;
+    int has_rs64   = strstr(lk, "ring_slots=64") != NULL;
+    int has_c0     = strstr(cores, "core=0 ") != NULL;
+    int has_c71    = strstr(cores, "core=71 ") != NULL;
+
+    pthread_t th[16];
+    for (int i = 0; i < 16; i++) {
+        if (pthread_create(&th[i], NULL, worker, NULL) != 0) {
+            fprintf(stderr, "FAIL: pthread_create %d\n", i);
+            return 3;
+        }
+    }
+    for (int i = 0; i < 16; i++) {
+        if (pthread_join(th[i], NULL) != 0) {
+            fprintf(stderr, "FAIL: pthread_join %d\n", i);
+            return 4;
+        }
+    }
+    printf("[smp72 @ 72-core] aff=%d lines=%d cpus72=%d rs64=%d c0=%d c71=%d counter=%d\n",
+           aff, lines, has_cpus72, has_rs64, has_c0, has_c71, g_counter);
+    if (aff != 72 || lines != 72 || !has_cpus72 || !has_rs64 || !has_c0 || !has_c71 || g_counter != 8000) {
+        fprintf(stderr, "FAIL: lk=%s\n", lk);
+        return 5;
+    }
+    printf("GATE_SMP72_PASS\n");
+    return 0;
+}
+'''
+    )
+    elf_path = work / "smp72_test.elf"
+    run_checked([musl_gcc, "-static", "-O2", "-Wall", "-Wextra", "-pthread", str(src), "-o", str(elf_path)])
+
+    iso_root = work / "iso_root"
+    shutil.copytree(kbuild / "iso_root", iso_root)
+    shutil.copy2(elf_path, iso_root / "boot" / "hello_wc_musl.elf")
+    (iso_root / "boot" / "limine.conf").write_text(
+        "timeout: 0\nserial: yes\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/hello_wc_musl.elf\n"
+    )
+    iso_path = work / "kernel.iso"
+    build_limine_iso(iso_root, iso_path)
+    disk_path = work / "nvm.img"
+    disk_path.write_bytes(b"\x00" * (2 * 1024 * 1024))
+
+    t_start = time.monotonic()
+    rc, log = run_qemu_iso(iso_path, disk_path, timeout=120, smp=72, mem="1024M")
+    elapsed_s = time.monotonic() - t_start
+    if rc != 33:
+        raise RuntimeError(f"Gate SMP72 QEMU exited with status {rc} (expected 33)\n{log}")
+    for marker in (
+        "[core 0] LexellKernel booting (shared-nothing, 72 x 16 KiB stacks, 0 kworkers)",
+        "[core 1] AP online on independent 16 KiB stack",
+        "[core 71] AP online on independent 16 KiB stack",
+        "[smp72 @ 72-core] aff=72 lines=72 cpus72=1 rs64=1 c0=1 c71=1 counter=8000",
+        "GATE_SMP72_PASS",
+        "[core 0] process exited cleanly with status 0",
+    ):
+        if marker not in log:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate SMP72 log:\n{log}")
+    ap_online = sum(1 for l in log.splitlines() if "AP online on independent 16 KiB stack" in l)
+    if ap_online != 71:
+        raise RuntimeError(f"Expected 71 APs online, got {ap_online}\n{log}")
+    tel = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\s+futex=(\d+)\s+tlb_shootdowns=(\d+)",
+        log,
+        re.MULTILINE,
+    )
+    if not tel:
+        raise RuntimeError(f"Missing telemetry line in Gate SMP72 log:\n{log}")
+    live_pages, futex_cnt, tlb_cnt = int(tel.group(5)), int(tel.group(6)), int(tel.group(7))
+    if live_pages != 22 or futex_cnt <= 0 or tlb_cnt <= 0:
+        raise RuntimeError(f"Gate SMP72 invariant failure: live_pages={live_pages} (exp 22), futex={futex_cnt}, tlb={tlb_cnt}\n{log}")
+    print(f"  PASS Gate SMP72 (72-vCPU Live KVM): 72 cores online (71 APs), ring_slots=64, /proc/cores=72 lines, counter=8000, futex={futex_cnt}, tlb={tlb_cnt}, live_pages={live_pages} (== 22), elapsed={elapsed_s:.2f}s")
+
+
 def main() -> int:
     had_build_dir = (KERNEL_POC / "build").exists()
     with tempfile.TemporaryDirectory(prefix="lexell-kvm-e2e-") as tmp:
@@ -5662,6 +5805,7 @@ def main() -> int:
         test_gate45_pty_and_lextaskman(tmpdir, kbuild)
         test_gate46_lexvm_nested_svm_lexlink(tmpdir, kbuild)
         test_gate_numa_topology(tmpdir, kbuild)
+        test_gate_smp72(tmpdir, kbuild)
 
     if not had_build_dir and (KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")

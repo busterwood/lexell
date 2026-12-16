@@ -1708,6 +1708,7 @@ fn bspMain(
     if step == 27 { return runStep27(core0, pm) }
     if step == 28 { return runStep28(core0, r01, r10, pm) }
     if step == 29 { return runStep29(core0, pm) }
+    if step == 30 { return runStep30(core0, r01, r10, pm) }
 
     return 999
 }
@@ -2366,16 +2367,17 @@ fn runStep26(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, rTest: mut &ring.Sp
     if ac.rmrrScope[1] != 2 || ac.rmrrBdfStart[1] != 0x0200 || ac.rmrrBdfEnd[1] != 0x0207 { return 2608 }
 
     // 4. u32 x2APIC IDs > 255
-    let oldA0 = core0.apicIds[0]
-    let oldA1 = core0.apicIds[1]
+    let mp = core0.peers()
+    let oldA0 = mp[0].apicIds[0]
+    let oldA1 = mp[0].apicIds[1]
     let oldCons = rTest.consumerApicId
-    core0.apicIds[0] = 0x0123
-    core0.apicIds[1] = 0x1042
-    rTest.consumerApicId = 0x8000_0000 | core0.apicIds[1]
-    let apicOk = core0.apicIds[0] == 0x0123 && core0.apicIds[1] == 0x1042 &&
+    mp[0].apicIds[0] = 0x0123
+    mp[0].apicIds[1] = 0x1042
+    rTest.consumerApicId = 0x8000_0000 | mp[0].apicIds[1]
+    let apicOk = mp[0].apicIds[0] == 0x0123 && mp[0].apicIds[1] == 0x1042 &&
                  (rTest.consumerApicId & 0x7fff_ffff) == 0x1042
-    core0.apicIds[0] = oldA0
-    core0.apicIds[1] = oldA1
+    mp[0].apicIds[0] = oldA0
+    mp[0].apicIds[1] = oldA1
     rTest.consumerApicId = oldCons
     if !apicOk { return 2614 }
     return 0
@@ -2472,10 +2474,13 @@ fn runStep28(
     pm: arch.PhysMapper
 ): i32 {
     // Zero-lock pending-ring summary: SpscRing.pendingBytePtr + drainInboundSpsc fast 8-byte scan
+    if !core0.hasPeers() { return 2800 }
+    let pva = core0.peerTableVa
+    let mp = arch.virtSliceMut[tcb.CorePeerTable](pva, 1)
     let savedCpuCount = core0.cpuCount
     let savedReady = core0.inboundPendingReady
-    let savedRx1 = core0.peerRxPtrs[1]
-    let savedRx11 = core0.peerRxPtrs[11]
+    let savedRx1 = mp[0].peerRxPtrs[1]
+    let savedRx11 = mp[0].peerRxPtrs[11]
     let savedEpoch = core0.tlbEpoch
     let savedAckCnt = core0.tlbAckCount
     let savedApic01 = r01.consumerApicId
@@ -2487,10 +2492,10 @@ fn runStep28(
 
     core0.coreId = 0
     core0.cpuCount = 16
-    for j in 0..64 { core0.inboundPending[j] = byte(0) }
-    let pendBase = arch.addrOf[byte](&core0.inboundPending[0])
-    core0.peerRxPtrs[1] = arch.addrOf[ring.SpscRing](r10)
-    core0.peerRxPtrs[11] = arch.addrOf[ring.SpscRing](r01)
+    for j in 0..256 { mp[0].inboundPending[j] = byte(0) }
+    let pendBase = arch.addrOf[byte](&mp[0].inboundPending[0])
+    mp[0].peerRxPtrs[1] = arch.addrOf[ring.SpscRing](r10)
+    mp[0].peerRxPtrs[11] = arch.addrOf[ring.SpscRing](r01)
     r10.consumerApicId = 0
     r01.consumerApicId = 0
     r10.pendingBytePtr = pendBase + u64(1)
@@ -2505,34 +2510,34 @@ fn runStep28(
 
     // Push to peer 1 (word 0, lane 1) -> sets inboundPending[1] only
     if !r10.tryPush(ring.KernelMsg.tlbAck(1, 0x55aa_1234)) { return 2802 }
-    if core0.inboundPending[1] != byte(1) { return 2803 }
-    if core0.inboundPending[11] != byte(0) { return 2804 }
+    if mp[0].inboundPending[1] != byte(1) { return 2803 }
+    if mp[0].inboundPending[11] != byte(0) { return 2804 }
 
     // Push two chained messages to peer 11 (word 1, lane 3) -> sets inboundPending[11]
     if !r01.tryPush(ring.KernelMsg.tlbAck(11, 0x55aa_1234)) { return 2805 }
     if !r01.tryPush(ring.KernelMsg.tlbAck(11, 0x55aa_1234)) { return 2806 }
-    if core0.inboundPending[11] != byte(1) { return 2807 }
+    if mp[0].inboundPending[11] != byte(1) { return 2807 }
 
     // Single drainInboundSpsc must drain both words, handle all 3 messages, and clear both bytes
     proc.drainInboundSpsc(core0, r01, r10, pm)
     if core0.tlbAckCount != 3 { return 2808 }
-    if core0.inboundPending[1] != byte(0) || core0.inboundPending[11] != byte(0) { return 2809 }
+    if mp[0].inboundPending[1] != byte(0) || mp[0].inboundPending[11] != byte(0) { return 2809 }
     if !r10.isEmpty() || !r01.isEmpty() { return 2810 }
 
     // Subsequent push after clear must re-arm pending byte and drain cleanly
     if !r01.tryPush(ring.KernelMsg.tlbAck(11, 0x55aa_1234)) { return 2811 }
-    if core0.inboundPending[11] != byte(1) { return 2812 }
+    if mp[0].inboundPending[11] != byte(1) { return 2812 }
     proc.drainInboundSpsc(core0, r01, r10, pm)
     if core0.tlbAckCount != 4 { return 2813 }
-    if core0.inboundPending[11] != byte(0) || !r01.isEmpty() { return 2814 }
+    if mp[0].inboundPending[11] != byte(0) || !r01.isEmpty() { return 2814 }
 
     // Restore state
     r10.pendingBytePtr = 0
     r01.pendingBytePtr = 0
     r01.consumerApicId = savedApic01
     r10.consumerApicId = savedApic10
-    core0.peerRxPtrs[1] = savedRx1
-    core0.peerRxPtrs[11] = savedRx11
+    mp[0].peerRxPtrs[1] = savedRx1
+    mp[0].peerRxPtrs[11] = savedRx11
     core0.tlbEpoch = savedEpoch
     core0.tlbAckCount = savedAckCnt
     core0.cpuCount = savedCpuCount
@@ -2568,14 +2573,15 @@ fn runStep29(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
     for i in 0..208 { sum = sum +% u32(tbl[i]) }
     tbl[9] = byte((256 - (sum & 0xff)) & 0xff)
 
-    var sr = acpi.SratInfo.empty()
-    acpi.parseSrat(mut &sr, &tbl)
-    if sr.numaNodeCount != 2 || sr.numaCpuCount != 4 || sr.numaMemCount != 2 { return 2901 }
-    if sr.numaNodeForApic(0) != 0 || sr.numaNodeForApic(1) != 0 { return 2902 }
-    if sr.numaNodeForApic(2) != 1 || sr.numaNodeForApic(3) != 1 { return 2903 }
-    if sr.numaNodeForApic(99) != 0 { return 2904 }
-    if sr.numaMemBase[0] != u64(0x0010_0000) || sr.numaMemNode[0] != 0 { return 2905 }
-    if sr.numaMemBase[1] != u64(0x1000_0000) || sr.numaMemNode[1] != 1 { return 2906 }
+    let mp = arch.virtSliceMut[tcb.CorePeerTable](core0.peerTableVa, 1)
+    mp[0].srat.reset()
+    acpi.parseSrat(mut &mp[0].srat, &tbl)
+    if mp[0].srat.numaNodeCount != 2 || mp[0].srat.numaCpuCount != 4 || mp[0].srat.numaMemCount != 2 { return 2901 }
+    if mp[0].srat.numaNodeForApic(0) != 0 || mp[0].srat.numaNodeForApic(1) != 0 { return 2902 }
+    if mp[0].srat.numaNodeForApic(2) != 1 || mp[0].srat.numaNodeForApic(3) != 1 { return 2903 }
+    if mp[0].srat.numaNodeForApic(99) != 0 { return 2904 }
+    if mp[0].srat.numaMemBase[0] != u64(0x0010_0000) || mp[0].srat.numaMemNode[0] != 0 { return 2905 }
+    if mp[0].srat.numaMemBase[1] != u64(0x1000_0000) || mp[0].srat.numaMemNode[1] != 1 { return 2906 }
 
     // Verify /proc/cores lookup and formatting
     let mCores = procfs.lookupPath(core0, 0, "/proc/cores".bytes())
@@ -2586,9 +2592,9 @@ fn runStep29(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
     core0.cpuCount = 4
     core0.numaNodeCount = 2
     for c in 0..4 {
-        core0.apicIds[c] = u32(c)
-        core0.coreNumaNode[c] = sr.numaNodeForApic(u32(c))
-        core0.coreL3Group[c] = sr.numaNodeForApic(u32(c))
+        mp[0].apicIds[c] = u32(c)
+        mp[0].coreNumaNode[c] = mp[0].srat.numaNodeForApic(u32(c))
+        mp[0].coreL3Group[c] = mp[0].srat.numaNodeForApic(u32(c))
     }
     let out = pm.sliceMut[byte](STAGE4_DATA_PHYS, 2048)
     for i in 0..2048 { out[i] = 0 }
@@ -2596,6 +2602,126 @@ fn runStep29(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
     core0.cpuCount = savedCpus
     core0.numaNodeCount = savedNodes
     if clen <= 0 { return 2908 }
+    return 0
+}
+
+fn runStep30(
+    core0: mut &tcb.CoreLocal,
+    r01: mut &ring.SpscRing,
+    r10: mut &ring.SpscRing,
+    pm: arch.PhysMapper
+): i32 {
+    // Step 30: MAX_CORES=255 scale tests (CoreMask, 64-slot adaptive SpscRing, high-word pending scan, 128-CPU SRAT)
+    // 1. CoreMask across all 4 u64 words (bits 0, 63, 64, 127, 199, 254)
+    var m1 = tcb.CoreMask.empty()
+    if m1.any() { return 3001 }
+    m1.set(0); m1.set(63); m1.set(64); m1.set(127); m1.set(199); m1.set(254)
+    m1.set(-1); m1.set(255) // out-of-range sentinel ignored
+    if !m1.any() { return 3002 }
+    if !m1.test(0) || !m1.test(63) || !m1.test(64) || !m1.test(127) || !m1.test(199) || !m1.test(254) { return 3003 }
+    if m1.test(1) || m1.test(65) || m1.test(255) { return 3004 }
+    var m2 = tcb.CoreMask.empty()
+    m2.set(64); m2.set(254)
+    if !m1.containsAll(&m2) || m2.containsAll(&m1) { return 3005 }
+    m1.andNot(&m2)
+    if m1.test(64) || m1.test(254) || !m1.test(199) { return 3006 }
+    m1.orWith(&m2)
+    if !m1.test(64) || !m1.test(254) { return 3007 }
+    m1.clear(199)
+    if m1.test(199) { return 3008 }
+
+    // 2. Adaptive 64-slot SpscRing (ringMask = 63) fill/overflow/wraparound FIFO check
+    while true { match r10.tryPop() { Some(_) {} None { break } } }
+    let savedMask10 = r10.ringMask
+    let savedApic10 = r10.consumerApicId
+    let savedPb10   = r10.pendingBytePtr
+    r10.ringMask = 63
+    r10.consumerApicId = 0
+    r10.pendingBytePtr = 0
+    for i in 0..64 {
+        if !r10.tryPush(ring.KernelMsg.tlbAck(byte(i), u64(1000 + i))) { return 3010 }
+    }
+    if r10.tryPush(ring.KernelMsg.tlbAck(99, 9999)) { return 3011 }
+    for i in 0..32 {
+        match r10.tryPop() {
+            Some(msg) { if ring.getU64LE(&msg.payload, 0) != u64(1000 + i) { return 3012 } }
+            None { return 3013 }
+        }
+    }
+    for i in 64..96 {
+        if !r10.tryPush(ring.KernelMsg.tlbAck(byte(i), u64(1000 + i))) { return 3014 }
+    }
+    if r10.tryPush(ring.KernelMsg.tlbAck(99, 9999)) { return 3015 }
+    for i in 32..96 {
+        match r10.tryPop() {
+            Some(msg) { if ring.getU64LE(&msg.payload, 0) != u64(1000 + i) { return 3016 } }
+            None { return 3017 }
+        }
+    }
+    if !r10.isEmpty() { return 3018 }
+    r10.ringMask = savedMask10
+    r10.consumerApicId = savedApic10
+    r10.pendingBytePtr = savedPb10
+
+    // 3. ringOffsetBytesWithStride for 128 and 255 cores (ringStride = 4224)
+    let o01 = ring.ringOffsetBytesWithStride(0, 1, 255, 4224)
+    let o10 = ring.ringOffsetBytesWithStride(1, 0, 255, 4224)
+    let oLastLo = ring.ringOffsetBytesWithStride(253, 254, 255, 4224)
+    let oLastHi = ring.ringOffsetBytesWithStride(254, 253, 255, 4224)
+    let total255 = oLastHi + 4224
+    if o01 != 0 || o10 != 4224 || oLastHi != oLastLo + 4224 { return 3019 }
+    // 255*254/2 * 8448 = 273,588,480 bytes (~261 MiB)
+    if total255 != u64(273588480) { return 3020 }
+
+    // 4. High-word inboundPending scan (sender cores 70 [word 8] and 200 [word 25] with cpuCount=255)
+    let pva = core0.peerTableVa
+    let mp = arch.virtSliceMut[tcb.CorePeerTable](pva, 1)
+    let savedCpuCount = core0.cpuCount
+    let savedReady = core0.inboundPendingReady
+    let savedEpoch = core0.tlbEpoch
+    let savedAckCnt = core0.tlbAckCount
+    while true { match r01.tryPop() { Some(_) {} None { break } } }
+    for j in 0..256 { mp[0].inboundPending[j] = byte(0) }
+    let pendBase = arch.addrOf[byte](&mp[0].inboundPending[0])
+    mp[0].peerRxPtrs[70] = arch.addrOf[ring.SpscRing](r10)
+    mp[0].peerRxPtrs[200] = arch.addrOf[ring.SpscRing](r01)
+    r10.consumerApicId = 0; r01.consumerApicId = 0
+    r10.pendingBytePtr = pendBase + u64(70)
+    r01.pendingBytePtr = pendBase + u64(200)
+    core0.coreId = 0; core0.cpuCount = 255
+    core0.tlbEpoch = 0x77bb_5678; core0.tlbAckCount = 0
+    core0.inboundPendingReady = byte(1)
+    if !r10.tryPush(ring.KernelMsg.tlbAck(70, 0x77bb_5678)) { return 3021 }
+    if !r01.tryPush(ring.KernelMsg.tlbAck(200, 0x77bb_5678)) { return 3022 }
+    if mp[0].inboundPending[70] != byte(1) || mp[0].inboundPending[200] != byte(1) { return 3023 }
+    proc.drainInboundSpsc(core0, r01, r10, pm)
+    if core0.tlbAckCount != 2 || mp[0].inboundPending[70] != byte(0) || mp[0].inboundPending[200] != byte(0) { return 3024 }
+    r10.pendingBytePtr = 0; r01.pendingBytePtr = 0
+    mp[0].peerRxPtrs[70] = 0; mp[0].peerRxPtrs[200] = 0
+    core0.cpuCount = savedCpuCount; core0.inboundPendingReady = savedReady
+    core0.tlbEpoch = savedEpoch; core0.tlbAckCount = savedAckCnt
+
+    // 5. SRAT with 128 x2APIC CPUs across 4 NUMA nodes (0..31->n0, 32..63->n1, 64..95->n2, 96..127->n3)
+    // Total length = 48 + 128 * 24 = 3120 bytes (placed in STAGE4_DATA_PHYS to keep stack small)
+    let tbl = pm.sliceMut[byte](STAGE4_DATA_PHYS, 3120)
+    for i in 0..3120 { tbl[i] = 0 }
+    tbl[0] = byte('S'); tbl[1] = byte('R'); tbl[2] = byte('A'); tbl[3] = byte('T')
+    ring.putU32LE(tbl, 4, 3120)
+    tbl[8] = 3
+    for c in 0..128 {
+        let off = 48 + c * 24
+        tbl[off] = 2; tbl[off + 1] = 24
+        ring.putU32LE(tbl, off + 4, u32(c >> 5))
+        ring.putU32LE(tbl, off + 8, u32(c))
+        ring.putU32LE(tbl, off + 12, 1)
+    }
+    mp[0].srat.reset()
+    acpi.parseSrat(mut &mp[0].srat, tbl)
+    if mp[0].srat.numaNodeCount != 4 || mp[0].srat.numaCpuCount != 128 { return 3025 }
+    if mp[0].srat.numaNodeForApic(0) != 0 || mp[0].srat.numaNodeForApic(31) != 0 { return 3026 }
+    if mp[0].srat.numaNodeForApic(32) != 1 || mp[0].srat.numaNodeForApic(63) != 1 { return 3027 }
+    if mp[0].srat.numaNodeForApic(64) != 2 || mp[0].srat.numaNodeForApic(95) != 2 { return 3028 }
+    if mp[0].srat.numaNodeForApic(96) != 3 || mp[0].srat.numaNodeForApic(127) != 3 { return 3029 }
     return 0
 }
 """
@@ -2669,6 +2795,8 @@ extern int32_t bspMain(
 
 static struct __CORE_TYPE__ g_core0;
 static struct __CORE_TYPE__ g_core1;
+static struct __PEER_TYPE__ g_peers0;
+static struct __PEER_TYPE__ g_peers1;
 static struct __RING_TYPE__ g_ring0to1;
 static struct __RING_TYPE__ g_ring1to0;
 
@@ -2723,16 +2851,23 @@ int main(int argc, char **argv) {
 
     memset(&g_core0, 0, sizeof(g_core0));
     memset(&g_core1, 0, sizeof(g_core1));
+    memset(&g_peers0, 0, sizeof(g_peers0));
+    memset(&g_peers1, 0, sizeof(g_peers1));
     memset(&g_ring0to1, 0, sizeof(g_ring0to1));
     memset(&g_ring1to0, 0, sizeof(g_ring1to0));
+    g_core0.f_peerTableVa = (uint64_t)(uintptr_t)&g_peers0;
+    g_core1.f_peerTableVa = (uint64_t)(uintptr_t)&g_peers1;
 
     _Static_assert(offsetof(struct __CORE_TYPE__, f_inCommitSection) == 149, "CoreLocal.inCommitSection != 149");
     _Static_assert(offsetof(struct __CORE_TYPE__, f_padRec) == 150, "CoreLocal.padRec != 150");
-    _Static_assert(offsetof(struct __CORE_TYPE__, f_inboundPendingReady) == 46297, "CoreLocal.inboundPendingReady != 46297");
-    _Static_assert(offsetof(struct __CORE_TYPE__, f_inboundPending) == 46336, "CoreLocal.inboundPending != 46336");
-    _Static_assert((offsetof(struct __CORE_TYPE__, f_inboundPending) % 64) == 0, "CoreLocal.inboundPending not 64B aligned");
+    _Static_assert(offsetof(struct __CORE_TYPE__, f_peerTableVa) == 336, "CoreLocal.peerTableVa != 336");
+    _Static_assert(offsetof(struct __CORE_TYPE__, f_inboundPendingReady) == 42665, "CoreLocal.inboundPendingReady != 42665");
+    _Static_assert(sizeof(struct __PEER_TYPE__) <= 24576, "CorePeerTable sizeof exceeded 24576");
+    _Static_assert(offsetof(struct __PEER_TYPE__, f_inboundPending) == 18944, "CorePeerTable.inboundPending != 18944");
+    _Static_assert((offsetof(struct __PEER_TYPE__, f_inboundPending) % 64) == 0, "CorePeerTable.inboundPending not 64B aligned");
     _Static_assert(sizeof(struct __RING_TYPE__) == 16512, "SpscRing sizeof != 16512");
     _Static_assert(offsetof(struct __RING_TYPE__, f_pendingBytePtr) == 8, "SpscRing.pendingBytePtr != 8");
+    _Static_assert(offsetof(struct __RING_TYPE__, f_ringMask) == 16, "SpscRing.ringMask != 16");
     _Static_assert(offsetof(struct __RING_TYPE__, f_tail) == 64, "SpscRing.tail != 64");
     _Static_assert(sizeof(struct __CORE_TYPE__) <= 65536, "CoreLocal sizeof exceeded 65536");
     assert(g_core0.f_inCommitSection == 0);
@@ -2972,7 +3107,7 @@ int main(int argc, char **argv) {
         assert(strcmp(p_up, "5.23 9.03\\n") == 0);
         assert(strcmp(p_load, "0.10 0.05 0.02 1/2 3\\n") == 0);
         assert(strstr(p_lk, "version=0.1.0-shared-nothing cpus=2 ticks=5230 syscalls=300 preempts=120") != NULL);
-        assert(strstr(p_lk, "busy_ticks=1200 idle_ticks=9030 idle_wakeups=450 tickless=0 tsc_mhz=0 hwp=0 c0_wakeups=450 c1_wakeups=0 fs_cache_hits=0 fs_cache_misses=0 fs_pinned_ro_pages=0 smep=0 umip=0 pcid=0 rdrand=0 svm=0 vmx=0 cat=0 lexvm_active=0 lexvm_vmexits=0 kernel_ver=1 hotswaps=0 schema=3 wlm_crit=1 wlm_inter=2 wlm_batch=3 wlm_dma_reserved=8 numa_nodes=1\\n") != NULL);
+        assert(strstr(p_lk, "busy_ticks=1200 idle_ticks=9030 idle_wakeups=450 tickless=0 tsc_mhz=0 hwp=0 c0_wakeups=450 c1_wakeups=0 fs_cache_hits=0 fs_cache_misses=0 fs_pinned_ro_pages=0 smep=0 umip=0 pcid=0 rdrand=0 svm=0 vmx=0 cat=0 lexvm_active=0 lexvm_vmexits=0 kernel_ver=1 hotswaps=0 schema=3 wlm_crit=1 wlm_inter=2 wlm_batch=3 wlm_dma_reserved=8 numa_nodes=1 ring_slots=256\\n") != NULL);
         assert(strncmp(p_pstat, "2 (htop) S 1 2 2 0 -1 0 0 0 0 0 14 0 0 0 20 0 1 0 2 655360 160 ", 61) == 0);
         /* Count space-separated fields in /proc/2/stat -> must be exactly 52 */
         int fields = 0, in_tok = 0;
@@ -3096,6 +3231,13 @@ int main(int argc, char **argv) {
     }
     printf("PASS NUMA SRAT Host: parseSrat (2 nodes, LAPIC+x2APIC+Mem) + numaNodeForApic + /proc/cores\\n");
 
+    /* ---- Step 30: MAX_CORES=255 Scale (CoreMask, 64-slot SpscRing, high-word pending scan, 128-CPU SRAT) ---- */
+    rc = bspMain(30, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                 hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                 (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+    if (rc != 0) { fprintf(stderr, "Step 30 (MAX_CORES=255 scale) failed rc=%d\\n", rc); return 1; }
+    printf("PASS 255-Core Scale Host: CoreMask[4]u64, adaptive 64-slot SpscRing (261 MiB @ 255c), high-word pending scan & 128-CPU SRAT\\n");
+
     /* ---- Step 7: Verify rt_kernel_panic fires on bounds trap in child ---- */
     fflush(stdout);
     fflush(stderr);
@@ -3203,11 +3345,13 @@ def main() -> int:
 
         c_src = patch_port_io(emit.stdout)
         core_type = find_one(r"\bstruct\s+(S\d+_tcb_CoreLocal)\b", c_src, "CoreLocal")
+        peer_type = find_one(r"\bstruct\s+(S\d+_tcb_CorePeerTable)\b", c_src, "CorePeerTable")
         ring_type = find_one(r"\bstruct\s+(S\d+_ring_SpscRing)\b", c_src, "SpscRing")
 
         driver = (
             HOST_C_DRIVER
             .replace("__CORE_TYPE__", core_type)
+            .replace("__PEER_TYPE__", peer_type)
             .replace("__RING_TYPE__", ring_type)
         )
 
