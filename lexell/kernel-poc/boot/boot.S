@@ -578,6 +578,7 @@ _start_bsp:
 
     /* Scan Limine memmap for largest USABLE (type == 0) region */
     mov rax, qword ptr [rip + limine_memmap_resp]
+    mov qword ptr [rbx + 392], rax      /* memmapRespVaddr */
     test rax, rax
     jz .Ldone_memmap
     mov rcx, qword ptr [rax + 8]        /* entry_count */
@@ -602,6 +603,7 @@ _start_bsp:
 .Lsave_mm:
     mov qword ptr [rbx + 16], r9        /* usablePhysBase */
     mov qword ptr [rbx + 24], r8        /* usablePhysLen */
+    mov qword ptr [rbx + 400], r9       /* carvedPhysBase (orig base before arena carve) */
 .Ldone_memmap:
 
     /* Extract Limine boot modules (mod0/mod1/mod2 + optional mod3 "lexfsd") */
@@ -925,6 +927,66 @@ _start_bsp:
     jz .Lsvm_probe_done
     mov byte ptr [r14 + 254], 1         /* svmCapable */
 .Lsvm_probe_done:
+    /* Probe L3/CCD cache sharing shift via CPUID 0x04 (Intel) or 0x8000001D (AMD) -> l3Shift (+408) */
+    mov byte ptr [r14 + 408], 0xff
+    mov eax, 0x80000000
+    xor ecx, ecx
+    cpuid
+    mov r9d, eax                        /* max ext leaf */
+    cmp r15d, 4
+    jb .Ll3_try_amd
+    xor r8d, r8d                        /* subleaf index */
+.Ll3_intel_loop:
+    mov eax, 4
+    mov ecx, r8d
+    cpuid
+    mov edx, eax
+    and edx, 0x1f                       /* cache type */
+    jz .Ll3_try_amd
+    mov edx, eax
+    shr edx, 5
+    and edx, 7                          /* cache level */
+    cmp edx, 3
+    je .Ll3_found
+    inc r8d
+    cmp r8d, 16
+    jl .Ll3_intel_loop
+.Ll3_try_amd:
+    cmp r9d, 0x8000001d
+    jb .Ll3_probe_done
+    xor r8d, r8d
+.Ll3_amd_loop:
+    mov eax, 0x8000001d
+    mov ecx, r8d
+    cpuid
+    mov edx, eax
+    and edx, 0x1f
+    jz .Ll3_probe_done
+    mov edx, eax
+    shr edx, 5
+    and edx, 7
+    cmp edx, 3
+    je .Ll3_found
+    inc r8d
+    cmp r8d, 16
+    jl .Ll3_amd_loop
+    jmp .Ll3_probe_done
+.Ll3_found:
+    shr eax, 14
+    and eax, 0xfff
+    inc eax                             /* maxSharing = ((EAX >> 14) & 0xfff) + 1 */
+    xor cl, cl
+    mov edx, 1
+.Ll3_shift_loop:
+    cmp edx, eax
+    jae .Ll3_store
+    shl edx, 1
+    inc cl
+    cmp cl, 16
+    jb .Ll3_shift_loop
+.Ll3_store:
+    mov byte ptr [r14 + 408], cl        /* l3Shift */
+.Ll3_probe_done:
     /* Harvest 256 bits of hardware TRNG entropy (RDSEED/RDRAND + RDTSC) into hwEntropy[0..3] (+216..247) */
     xor r8d, r8d
 .Lentropy_loop:

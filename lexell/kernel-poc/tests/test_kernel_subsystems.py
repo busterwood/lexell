@@ -1707,6 +1707,7 @@ fn bspMain(
     if step == 26 { return runStep26(core0, pm, mut &r01) }
     if step == 27 { return runStep27(core0, pm) }
     if step == 28 { return runStep28(core0, r01, r10, pm) }
+    if step == 29 { return runStep29(core0, pm) }
 
     return 999
 }
@@ -2538,6 +2539,65 @@ fn runStep28(
     core0.inboundPendingReady = savedReady
     return 0
 }
+
+fn runStep29(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
+    // Step 29: Synthetic ACPI SRAT (2 NUMA nodes, 4 CPUs: LAPIC Type-0 + x2APIC Type-2, 2 Memory Type-1) + /proc/cores
+    // Total length = 48 (hdr) + 16 + 16 + 24 + 24 + 40 + 40 = 208 bytes
+    var tbl: [208]byte = [0; 208]
+    copyLit(mut &tbl, 0, "SRAT")
+    ring.putU32LE(mut &tbl, 4, 208)
+    tbl[8] = 3
+    // Type 0 (LAPIC Affinity): APIC 0 -> node 0 (off 48, len 16)
+    tbl[48] = 0; tbl[49] = 16; tbl[50] = 0; tbl[51] = 0; ring.putU32LE(mut &tbl, 52, 1)
+    // Type 0 (LAPIC Affinity): APIC 1 -> node 0 (off 64, len 16)
+    tbl[64] = 0; tbl[65] = 16; tbl[66] = 0; tbl[67] = 1; ring.putU32LE(mut &tbl, 68, 1)
+    // Type 2 (x2APIC Affinity): APIC 2 -> node 1 (off 80, len 24)
+    tbl[80] = 2; tbl[81] = 24; ring.putU32LE(mut &tbl, 84, 1); ring.putU32LE(mut &tbl, 88, 2); ring.putU32LE(mut &tbl, 92, 1)
+    // Type 2 (x2APIC Affinity): APIC 3 -> node 1 (off 104, len 24)
+    tbl[104] = 2; tbl[105] = 24; ring.putU32LE(mut &tbl, 108, 1); ring.putU32LE(mut &tbl, 112, 3); ring.putU32LE(mut &tbl, 116, 1)
+    // Type 1 (Memory Affinity): node 0 [0x100000, +255 MiB) (off 128, len 40)
+    tbl[128] = 1; tbl[129] = 40; ring.putU32LE(mut &tbl, 130, 0)
+    ring.putU64LE(mut &tbl, 136, u64(0x0010_0000)); ring.putU64LE(mut &tbl, 144, u64(0x0ff0_0000))
+    ring.putU32LE(mut &tbl, 156, 1)
+    // Type 1 (Memory Affinity): node 1 [0x10000000, +256 MiB) (off 168, len 40)
+    tbl[168] = 1; tbl[169] = 40; ring.putU32LE(mut &tbl, 170, 1)
+    ring.putU64LE(mut &tbl, 176, u64(0x1000_0000)); ring.putU64LE(mut &tbl, 184, u64(0x1000_0000))
+    ring.putU32LE(mut &tbl, 196, 1)
+    // Compute checksum at byte 9
+    var sum: u32 = 0
+    for i in 0..208 { sum = sum +% u32(tbl[i]) }
+    tbl[9] = byte((256 - (sum & 0xff)) & 0xff)
+
+    var sr = acpi.SratInfo.empty()
+    acpi.parseSrat(mut &sr, &tbl)
+    if sr.numaNodeCount != 2 || sr.numaCpuCount != 4 || sr.numaMemCount != 2 { return 2901 }
+    if sr.numaNodeForApic(0) != 0 || sr.numaNodeForApic(1) != 0 { return 2902 }
+    if sr.numaNodeForApic(2) != 1 || sr.numaNodeForApic(3) != 1 { return 2903 }
+    if sr.numaNodeForApic(99) != 0 { return 2904 }
+    if sr.numaMemBase[0] != u64(0x0010_0000) || sr.numaMemNode[0] != 0 { return 2905 }
+    if sr.numaMemBase[1] != u64(0x1000_0000) || sr.numaMemNode[1] != 1 { return 2906 }
+
+    // Verify /proc/cores lookup and formatting
+    let mCores = procfs.lookupPath(core0, 0, "/proc/cores".bytes())
+    if mCores.kind != procfs.PROC_MATCH_G_FILE || mCores.subkind != procfs.PROC_G_CORES { return 2907 }
+    let savedCpus = core0.cpuCount
+    let savedNodes = core0.numaNodeCount
+    core0.coreId = 0
+    core0.cpuCount = 4
+    core0.numaNodeCount = 2
+    for c in 0..4 {
+        core0.apicIds[c] = u32(c)
+        core0.coreNumaNode[c] = sr.numaNodeForApic(u32(c))
+        core0.coreL3Group[c] = sr.numaNodeForApic(u32(c))
+    }
+    let out = pm.sliceMut[byte](STAGE4_DATA_PHYS, 2048)
+    for i in 0..2048 { out[i] = 0 }
+    let clen = procfs.formatFile(core0, procfs.PROC_G_CORES, 0, mut &out[0..2048])
+    core0.cpuCount = savedCpus
+    core0.numaNodeCount = savedNodes
+    if clen <= 0 { return 2908 }
+    return 0
+}
 """
 
 HOST_C_DRIVER = """\
@@ -2912,7 +2972,7 @@ int main(int argc, char **argv) {
         assert(strcmp(p_up, "5.23 9.03\\n") == 0);
         assert(strcmp(p_load, "0.10 0.05 0.02 1/2 3\\n") == 0);
         assert(strstr(p_lk, "version=0.1.0-shared-nothing cpus=2 ticks=5230 syscalls=300 preempts=120") != NULL);
-        assert(strstr(p_lk, "busy_ticks=1200 idle_ticks=9030 idle_wakeups=450 tickless=0 tsc_mhz=0 hwp=0 c0_wakeups=450 c1_wakeups=0 fs_cache_hits=0 fs_cache_misses=0 fs_pinned_ro_pages=0 smep=0 umip=0 pcid=0 rdrand=0 svm=0 vmx=0 cat=0 lexvm_active=0 lexvm_vmexits=0 kernel_ver=1 hotswaps=0 schema=3 wlm_crit=1 wlm_inter=2 wlm_batch=3 wlm_dma_reserved=8\\n") != NULL);
+        assert(strstr(p_lk, "busy_ticks=1200 idle_ticks=9030 idle_wakeups=450 tickless=0 tsc_mhz=0 hwp=0 c0_wakeups=450 c1_wakeups=0 fs_cache_hits=0 fs_cache_misses=0 fs_pinned_ro_pages=0 smep=0 umip=0 pcid=0 rdrand=0 svm=0 vmx=0 cat=0 lexvm_active=0 lexvm_vmexits=0 kernel_ver=1 hotswaps=0 schema=3 wlm_crit=1 wlm_inter=2 wlm_batch=3 wlm_dma_reserved=8 numa_nodes=1\\n") != NULL);
         assert(strncmp(p_pstat, "2 (htop) S 1 2 2 0 -1 0 0 0 0 0 14 0 0 0 20 0 1 0 2 655360 160 ", 61) == 0);
         /* Count space-separated fields in /proc/2/stat -> must be exactly 52 */
         int fields = 0, in_tok = 0;
@@ -2927,19 +2987,19 @@ int main(int argc, char **argv) {
         assert(strcmp(p_pstatm, "160 160 0 0 0 0 0\\n") == 0);
         assert(strcmp(p_pcmd, "/bin/htop") == 0);
         /* Verify /proc & /proc/2 getdents64 dirent names */
-        const char *req_root[] = { ".", "..", "stat", "meminfo", "loadavg", "uptime", "lexkernel", "ffdc", "acpi", "pci", "fb", "self", "1", "2" };
+        const char *req_root[] = { ".", "..", "stat", "meminfo", "loadavg", "uptime", "lexkernel", "ffdc", "acpi", "pci", "fb", "self", "cores", "1", "2" };
         const uint8_t *d_root = (const uint8_t *)(p_base + 13824);
         int seen_root = 0;
         for (int off = 0; off < 1536; ) {
             uint16_t rl = (uint16_t)d_root[off + 16] | ((uint16_t)d_root[off + 17] << 8);
             if (rl == 0) break;
             const char *nm = (const char *)(d_root + off + 19);
-            for (int k = 0; k < 14; k++) {
+            for (int k = 0; k < 15; k++) {
                 if (strcmp(nm, req_root[k]) == 0) seen_root |= (1 << k);
             }
             off += rl;
         }
-        assert(seen_root == ((1 << 14) - 1));
+        assert(seen_root == ((1 << 15) - 1));
         const char *req_pid[] = { ".", "..", "stat", "statm", "cmdline", "status", "enclave" };
         const uint8_t *d_pid = (const uint8_t *)(p_base + 15360);
         int seen_pid = 0;
@@ -3019,6 +3079,22 @@ int main(int argc, char **argv) {
                  (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
     if (rc != 0) { fprintf(stderr, "Step 28 (Pending-Ring Summary) failed rc=%d\\n", rc); return 1; }
     printf("PASS Pending-Ring Summary Host: SpscRing.pendingBytePtr + 64B-aligned inboundPending 8-byte scan\\n");
+
+    /* ---- Step 29: ACPI SRAT Parser (LAPIC/x2APIC + Memory Affinity) + /proc/cores ---- */
+    rc = bspMain(29, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                 hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                 (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+    if (rc != 0) { fprintf(stderr, "Step 29 (SRAT + /proc/cores) failed rc=%d\\n", rc); return 1; }
+    {
+        const char *p_cores = (const char *)(ram + STAGE4_DATA_PHYS);
+        assert(strstr(p_cores, "core=0 apic=0 numa=0 l3=0 ") != NULL);
+        assert(strstr(p_cores, "core=1 apic=1 numa=0 l3=0 ") != NULL);
+        assert(strstr(p_cores, "core=2 apic=2 numa=1 l3=1 ") != NULL);
+        assert(strstr(p_cores, "core=3 apic=3 numa=1 l3=1 ") != NULL);
+        assert(strstr(p_cores, "total_pages=") != NULL);
+        assert(strstr(p_cores, "tlb_shootdowns=") != NULL);
+    }
+    printf("PASS NUMA SRAT Host: parseSrat (2 nodes, LAPIC+x2APIC+Mem) + numaNodeForApic + /proc/cores\\n");
 
     /* ---- Step 7: Verify rt_kernel_panic fires on bounds trap in child ---- */
     fflush(stdout);

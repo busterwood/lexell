@@ -352,6 +352,131 @@ fn initPeerMeshAndCaps(
     }
 }
 
+fn considerNumaInterval(
+    sr: &acpi.SratInfo,
+    uBaseRaw: u64,
+    uEndRaw: u64,
+    bestBase: mut &[u64],
+    bestLen: mut &[u64]
+) {
+    let uBase = (uBaseRaw + 4095) & pmm.PAGE_MASK
+    let uEnd  = uEndRaw & pmm.PAGE_MASK
+    if uEnd <= uBase { return }
+    let nMem = if int(sr.numaMemCount) > acpi.MAX_NUMA_MEM_RANGES { acpi.MAX_NUMA_MEM_RANGES } else { int(sr.numaMemCount) }
+    for m in 0..nMem {
+        let nd = int(sr.numaMemNode[m])
+        if nd < 0 || nd >= 16 { continue }
+        let mBase = sr.numaMemBase[m]
+        let mEnd  = mBase + sr.numaMemLen[m]
+        let iBase = if uBase > mBase { uBase } else { mBase }
+        let iEnd  = if uEnd < mEnd { uEnd } else { mEnd }
+        let aBase = (iBase + 4095) & pmm.PAGE_MASK
+        let aEnd  = iEnd & pmm.PAGE_MASK
+        if aEnd > aBase {
+            let span = aEnd - aBase
+            if span > bestLen[nd] {
+                bestBase[nd] = aBase
+                bestLen[nd]  = span
+            }
+        }
+    }
+}
+
+fn initNumaTopologyAndPools(
+    core: mut &tcb.CoreLocal,
+    info: &tcb.BootInfo,
+    nCpus: int
+): bool {
+    let nNodes = if core.srat.numaNodeCount == 0 { u16(1) } else { core.srat.numaNodeCount }
+    core.numaNodeCount = nNodes
+    for c in 0..tcb.MAX_CORES {
+        if c < nCpus {
+            let nd = core.srat.numaNodeForApic(core.apicIds[c])
+            core.coreNumaNode[c] = nd
+            core.coreL3Group[c] = if info.l3Shift < 32 {
+                u16(core.apicIds[c] >> int(info.l3Shift))
+            } else {
+                nd
+            }
+        } else {
+            core.coreNumaNode[c] = 0
+            core.coreL3Group[c] = 0
+        }
+        core.corePoolStart[c] = 0
+        core.corePoolEnd[c]   = 0
+    }
+    core.numaNode = core.coreNumaNode[0]
+    core.l3Group  = core.coreL3Group[0]
+
+    var numaAssigned = false
+    if nNodes > 1 && info.memmapRespVaddr != 0 && core.srat.numaMemCount > 0 {
+        var bestBase: [16]u64 = [0; 16]
+        var bestLen: [16]u64  = [0; 16]
+        let resp = arch.virtSlice[u64](info.memmapRespVaddr, 3)
+        let eCount = if resp[1] > 256 { 256 } else { int(resp[1]) }
+        let ePtrsVa = resp[2]
+        if eCount > 0 && ePtrsVa != 0 {
+            let ePtrs = arch.virtSlice[u64](ePtrsVa, eCount)
+            let carvedStart = info.carvedPhysBase
+            let carvedEnd   = info.usablePhysBase
+            for i in 0..eCount {
+                if ePtrs[i] == 0 { continue }
+                let ent = arch.virtSlice[u64](ePtrs[i], 3)
+                if ent[2] != 0 { continue } // LIMINE_MEMMAP_USABLE == 0
+                let eBase = ent[0]
+                let eEnd  = eBase + ent[1]
+                if eEnd <= eBase { continue }
+                if carvedEnd > carvedStart && eBase < carvedEnd && eEnd > carvedStart {
+                    if eBase < carvedStart {
+                        considerNumaInterval(&core.srat, eBase, carvedStart, mut &bestBase, mut &bestLen)
+                    }
+                    if eEnd > carvedEnd {
+                        considerNumaInterval(&core.srat, carvedEnd, eEnd, mut &bestBase, mut &bestLen)
+                    }
+                } else {
+                    considerNumaInterval(&core.srat, eBase, eEnd, mut &bestBase, mut &bestLen)
+                }
+            }
+        }
+        let maxNodes = if int(nNodes) > 16 { 16 } else { int(nNodes) }
+        for nd in 0..maxNodes {
+            var nodeCores = 0
+            for c in 0..nCpus {
+                if int(core.coreNumaNode[c]) == nd { nodeCores += 1 }
+            }
+            if nodeCores == 0 || bestLen[nd] < u64(nodeCores) * 2 * 1024 * 1024 { continue }
+            let sliceLen = (bestLen[nd] / u64(nodeCores)) & pmm.PAGE_MASK
+            var idxInNode = 0
+            for c in 0..nCpus {
+                if int(core.coreNumaNode[c]) != nd { continue }
+                let st = bestBase[nd] + u64(idxInNode) * sliceLen
+                let en = if idxInNode + 1 == nodeCores { bestBase[nd] + bestLen[nd] } else { st + sliceLen }
+                core.corePoolStart[c] = st
+                core.corePoolEnd[c]   = en
+                idxInNode += 1
+            }
+        }
+        var allOk = true
+        for c in 0..nCpus {
+            if core.corePoolEnd[c] <= core.corePoolStart[c] + 65536 {
+                allOk = false
+                break
+            }
+        }
+        numaAssigned = allOk
+    }
+    if !numaAssigned {
+        for c in 0..nCpus {
+            var st: u64 = 0
+            var en: u64 = 0
+            computeCorePhysRange(info.usablePhysBase, info.usablePhysLen, c, nCpus, mut &st, mut &en)
+            core.corePoolStart[c] = st
+            core.corePoolEnd[c]   = en
+        }
+    }
+    return numaAssigned
+}
+
 // Core 0 (BSP): Initializes COM1 + optional FB, splits physical RAM across N cores, sets up VirtIO/NVMe/Net,
 // creates Pipe 0, loads unmodified musl binary `hello_wc_musl` onto Core 0, and enters scheduleNext.
 fn initBspCore(
@@ -393,14 +518,6 @@ fn initBspCore(
     if core.hasPge != 0 && info.kernelCr3 != 0 {
         vm.markKernelMappingsGlobal(pm, info.kernelCr3)
     }
-    if nCpus >= 2 && info.dynArenaBase != 0 {
-        let ap1 = arch.virtSliceMut[tcb.CoreLocal](info.dynArenaBase + 262144, 1)
-        for _w in 0..50_000_000 {
-            if arch.loadAcquireU64(&ap1[0].lastTsc) != 0 { break }
-            arch.spinHint()
-        }
-    }
-    arch.storeReleaseU64(mut &core.bootTsc, arch.rdtsc())
     core.mod0Vaddr    = info.mod0Vaddr
     core.mod0Size     = info.mod0Size
     core.mod1Vaddr    = info.mod1Vaddr
@@ -471,17 +588,49 @@ fn initBspCore(
         bootWriteStr(core, ")\n")
     }
 
-    // Partition usable physical RAM across `nCpus` cores via shared `computeCorePhysRange`.
-    // Carve Core 0's permanent 32 KiB path scratch + 8 KiB MountTable before FramePool.init
-    // so boot live_pages stays unchanged (0 permanent PMM debt).
-    var startPhys: u64 = 0
-    var endPhys: u64   = 0
-    computeCorePhysRange(info.usablePhysBase, info.usablePhysLen, 0, nCpus, mut &startPhys, mut &endPhys)
-    let spPhys       = startPhys
-    let mtPhys       = startPhys + 32768
-    let ioapicPtPhys = startPhys + 40960
-    core.pool        = pmm.FramePool.init(startPhys + 45056, endPhys)
+    // Carve Core 0's permanent 32 KiB path scratch + 8 KiB MountTable + 4 KiB IOAPIC PT before FramePool.init.
+    // Run HHDM root prep + ACPI/SRAT discovery BEFORE slicing NUMA-local pools and releasing APs via bootTsc.
+    let spPhys       = info.usablePhysBase
+    let mtPhys       = spPhys + 32768
+    let ioapicPtPhys = spPhys + 40960
+    core.pool        = pmm.FramePool.init(spPhys + 45056, info.usablePhysBase + info.usablePhysLen)
+    vm.ensureKernelHhdmRoots(mut &core.pool, pm, info.kernelCr3, info.hhdmBase)
+    core.acpi.initOnBsp(mut &core.pool, pm, info.kernelCr3, info.rsdpPhys, mut &core.srat)
+    let numaPoolsActive = initNumaTopologyAndPools(core, info, nCpus)
+    if core.corePoolStart[0] == info.usablePhysBase && core.corePoolEnd[0] > core.pool.bumpNext + 65536 {
+        core.pool.bumpEnd = core.corePoolEnd[0]
+    } else if core.corePoolEnd[0] > core.corePoolStart[0] + 65536 {
+        core.pool = pmm.FramePool.init(core.corePoolStart[0], core.corePoolEnd[0])
+    }
     core.pool.enableCow(pm)
+    if nCpus >= 2 && info.dynArenaBase != 0 {
+        let ap1 = arch.virtSliceMut[tcb.CoreLocal](info.dynArenaBase + 262144, 1)
+        for _w in 0..50_000_000 {
+            if arch.loadAcquireU64(&ap1[0].lastTsc) != 0 { break }
+            arch.spinHint()
+        }
+    }
+    arch.storeReleaseU64(mut &core.bootTsc, arch.rdtsc())
+    if numaPoolsActive || core.numaNodeCount > 1 {
+        bootWriteStr(core, "[core 0] numa: nodes=")
+        bootWriteU64(core, u64(core.numaNodeCount))
+        bootWriteStr(core, " local_pools=")
+        bootWriteU64(core, if numaPoolsActive { 1 } else { 0 })
+        bootWriteStr(core, " l3_shift=")
+        bootWriteU64(core, u64(info.l3Shift))
+        for c in 0..nCpus {
+            bootWriteStr(core, " c")
+            bootWriteU64(core, u64(c))
+            bootWriteStr(core, "=n")
+            bootWriteU64(core, u64(core.coreNumaNode[c]))
+            bootWriteStr(core, "[")
+            bootWriteHex64(core, core.corePoolStart[c])
+            bootWriteStr(core, "..")
+            bootWriteHex64(core, core.corePoolEnd[c])
+            bootWriteStr(core, ")")
+        }
+        bootWriteStr(core, "\n")
+    }
     if info.fbSimCount != 0 && core.fbCount < 2 {
         match core.pool.allocOrderZeroed(pm, 9) {
             Some(p) {
@@ -514,7 +663,6 @@ fn initBspCore(
             bootWriteStr(core, "\n")
         }
     }
-    vm.ensureKernelHhdmRoots(mut &core.pool, pm, info.kernelCr3, info.hhdmBase)
     let spW = pm.sliceMut[u64](spPhys, 4096)
     for w in 0..4096 { spW[w] = 0 }
     let mtW = pm.sliceMut[u64](mtPhys, 1024)
@@ -523,7 +671,6 @@ fn initBspCore(
     vfs.initMountTable(mtPhys, pm, info.mod3Vaddr != 0 && info.mod3Size > 0)
     arch.storeReleaseU64(mut &core.mountTablePhys, mtPhys)
 
-    core.acpi.initOnBsp(mut &core.pool, pm, info.kernelCr3, info.rsdpPhys)
     core.acpi.enablePowerButton()
     core.vfio.initEmpty()
     core.blk3 = blk3.CoreBlk3.empty()
@@ -978,7 +1125,24 @@ fn initAp1Core(
 
     var startPhys: u64 = 0
     var endPhys: u64   = 0
-    computeCorePhysRange(info.usablePhysBase, info.usablePhysLen, int(myCoreId), nCpus, mut &startPhys, mut &endPhys)
+    core.numaNodeCount = u16(1)
+    core.numaNode      = u16(0)
+    core.l3Group       = u16(0)
+    if info.dynArenaBase != 0 {
+        let bsp = arch.virtSlice[tcb.CoreLocal](info.dynArenaBase, 1)
+        core.numaNodeCount = bsp[0].numaNodeCount
+        core.numaNode      = bsp[0].coreNumaNode[int(myCoreId)]
+        core.l3Group       = bsp[0].coreL3Group[int(myCoreId)]
+        for c in 0..nCpus {
+            core.coreNumaNode[c] = bsp[0].coreNumaNode[c]
+            core.coreL3Group[c]  = bsp[0].coreL3Group[c]
+        }
+        startPhys = bsp[0].corePoolStart[int(myCoreId)]
+        endPhys   = bsp[0].corePoolEnd[int(myCoreId)]
+    }
+    if endPhys <= startPhys + 65536 {
+        computeCorePhysRange(info.usablePhysBase, info.usablePhysLen, int(myCoreId), nCpus, mut &startPhys, mut &endPhys)
+    }
     let spPhys = startPhys
     core.pool  = pmm.FramePool.init(startPhys + 32768, endPhys)
     let pm     = arch.PhysMapper.new(info.hhdmBase)

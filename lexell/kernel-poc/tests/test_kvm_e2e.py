@@ -5416,6 +5416,205 @@ def test_gate46_lexvm_nested_svm_lexlink(tmpdir: Path, kbuild: Path) -> None:
     )
 
 
+def test_gate_numa_topology(tmpdir: Path, kbuild: Path) -> None:
+    """Live 2-node QEMU -numa KVM test: SRAT parsing, NUMA-local RAM pools, /proc/cores & locality-aware pthreads."""
+    print("[Gate NUMA] Running live 2-node NUMA KVM guest (-smp 4, 2x256M nodes)...")
+    musl_gcc = shutil.which("musl-gcc")
+    if not musl_gcc:
+        raise RuntimeError("musl-gcc not found for Gate NUMA")
+
+    work = tmpdir / "gate_numa"
+    work.mkdir(parents=True, exist_ok=True)
+    src = work / "numa_test.c"
+    src.write_text(
+        r'''#define _GNU_SOURCE
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static atomic_int g_counter = 0;
+
+static void *worker(void *arg) {
+    int id = *(int *)arg;
+    for (int i = 0; i < 2000; i++) {
+        atomic_fetch_add_explicit(&g_counter, 1, memory_order_relaxed);
+    }
+    return (void *)(long)(id + 100);
+}
+
+static int read_all(const char *path, char *buf, size_t cap) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    ssize_t n = read(fd, buf, cap - 1);
+    close(fd);
+    if (n <= 0) return -1;
+    buf[n] = '\0';
+    return (int)n;
+}
+
+int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    char lk[2048], cores[4096], acpi[1024];
+    if (read_all("/proc/lexkernel", lk, sizeof(lk)) <= 0) {
+        fprintf(stderr, "FAIL: read /proc/lexkernel\n");
+        return 1;
+    }
+    if (!strstr(lk, "cpus=4 ") || !strstr(lk, "numa_nodes=2")) {
+        fprintf(stderr, "FAIL: /proc/lexkernel missing cpus=4 / numa_nodes=2:\n%s\n", lk);
+        return 1;
+    }
+    if (read_all("/proc/acpi", acpi, sizeof(acpi)) <= 0 || !strstr(acpi, "numa_nodes=2")) {
+        fprintf(stderr, "FAIL: /proc/acpi missing numa_nodes=2:\n%s\n", acpi);
+        return 1;
+    }
+    if (read_all("/proc/cores", cores, sizeof(cores)) <= 0) {
+        fprintf(stderr, "FAIL: read /proc/cores\n");
+        return 1;
+    }
+    printf("=== /proc/cores ===\n%s", cores);
+
+    /* Parse all 4 core lines: cores 0-1 on numa=0, cores 2-3 on numa=1, all with total_pages > 0 */
+    int seen_mask = 0;
+    char *line = cores;
+    while (line && *line) {
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = '\0';
+        int cid = -1, apic = -1, numa = -1, l3 = -1;
+        unsigned long long tot_pg = 0;
+        if (sscanf(line, "core=%d apic=%d numa=%d l3=%d", &cid, &apic, &numa, &l3) == 4) {
+            char *tp = strstr(line, "total_pages=");
+            if (tp) tot_pg = strtoull(tp + 12, NULL, 10);
+            if (cid < 0 || cid >= 4 || tot_pg == 0) {
+                fprintf(stderr, "FAIL: bad core line: %s\n", line);
+                return 1;
+            }
+            int exp_numa = (cid < 2) ? 0 : 1;
+            if (numa != exp_numa) {
+                fprintf(stderr, "FAIL: core=%d numa=%d expected=%d\n", cid, numa, exp_numa);
+                return 1;
+            }
+            seen_mask |= (1 << cid);
+        }
+        line = nl ? (nl + 1) : NULL;
+    }
+    if (seen_mask != 0xf) {
+        fprintf(stderr, "FAIL: /proc/cores seen_mask=0x%x (expected 0xf)\n", seen_mask);
+        return 1;
+    }
+
+    pthread_t th[2];
+    int ids[2] = { 1, 2 };
+    for (int i = 0; i < 2; i++) {
+        if (pthread_create(&th[i], NULL, worker, &ids[i]) != 0) {
+            fprintf(stderr, "FAIL: pthread_create %d\n", i);
+            return 1;
+        }
+    }
+    for (int i = 0; i < 2; i++) {
+        void *rv = NULL;
+        if (pthread_join(th[i], &rv) != 0 || (long)rv != (ids[i] + 100)) {
+            fprintf(stderr, "FAIL: pthread_join %d\n", i);
+            return 1;
+        }
+    }
+    int final_cnt = atomic_load(&g_counter);
+    if (final_cnt != 4000) {
+        fprintf(stderr, "FAIL: counter=%d expected=4000\n", final_cnt);
+        return 1;
+    }
+    printf("[numa_test @ 2-node] PASS: cpus=4 numa_nodes=2 cores=0..3 verified pthreads=2 counter=%d\n", final_cnt);
+    return 0;
+}
+'''
+    )
+    elf_path = work / "numa_test.elf"
+    run_checked([musl_gcc, "-static", "-O2", "-Wall", "-Wextra", "-pthread", str(src), "-o", str(elf_path)])
+
+    iso_root = work / "iso_root"
+    shutil.copytree(kbuild / "iso_root", iso_root)
+    shutil.copy2(elf_path, iso_root / "boot" / "hello_wc_musl.elf")
+    (iso_root / "boot" / "limine.conf").write_text(
+        "timeout: 0\nserial: yes\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/hello_wc_musl.elf\n"
+    )
+    iso_path = work / "kernel.iso"
+    build_limine_iso(iso_root, iso_path)
+    disk_path = work / "nvm.img"
+    disk_path.write_bytes(b"\x00" * (2 * 1024 * 1024))
+
+    t_start = time.monotonic()
+    rc, log = run_qemu_iso(
+        iso_path,
+        disk_path,
+        timeout=90,
+        smp=4,
+        extra_args=[
+            "-object", "memory-backend-ram,id=m0,size=256M",
+            "-object", "memory-backend-ram,id=m1,size=256M",
+            "-numa", "node,nodeid=0,cpus=0-1,memdev=m0",
+            "-numa", "node,nodeid=1,cpus=2-3,memdev=m1",
+        ],
+    )
+    elapsed_s = time.monotonic() - t_start
+    if rc != 33:
+        raise RuntimeError(f"Gate NUMA QEMU exited with status {rc} (expected 33)\n{log}")
+    for marker in (
+        "[core 0] numa: nodes=2 local_pools=1",
+        "[numa_test @ 2-node] PASS: cpus=4 numa_nodes=2 cores=0..3 verified pthreads=2 counter=4000",
+        "[core 0] process exited cleanly with status 0",
+    ):
+        if marker not in log:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate NUMA log:\n{log}")
+
+    # Verify strictly disjoint NUMA-local pool ranges: cores 0-1 in [0..256M), cores 2-3 in [256M..512M)
+    numa_line_m = re.search(r"^\[core 0\] numa:.*$", log, re.MULTILINE)
+    if not numa_line_m:
+        raise RuntimeError(f"Missing [core 0] numa: summary line:\n{log}")
+    numa_line = numa_line_m.group(0)
+    ranges = re.findall(r"c(\d+)=n(\d+)\[0x([0-9a-f]+)\.\.0x([0-9a-f]+)\)", numa_line)
+    if len(ranges) != 4:
+        raise RuntimeError(f"Expected 4 core ranges in NUMA log line, got {ranges!r}:\n{numa_line}")
+    parsed = [(int(c), int(n), int(s, 16), int(e, 16)) for c, n, s, e in ranges]
+    for c, n, s, e in parsed:
+        if e <= s + 0x10000:
+            raise RuntimeError(f"Core {c} pool range too small: [{hex(s)}..{hex(e)})")
+        if c < 2:
+            if n != 0 or e > 0x1000_0000:
+                raise RuntimeError(f"Core {c} not in Node 0 [0..256M): n={n} [{hex(s)}..{hex(e)})")
+        else:
+            if n != 1 or s < 0x1000_0000 or e > 0x2000_0000:
+                raise RuntimeError(f"Core {c} not in Node 1 [256M..512M): n={n} [{hex(s)}..{hex(e)})")
+    # Pairwise disjointness check
+    for i in range(len(parsed)):
+        for j in range(i + 1, len(parsed)):
+            _, _, s1, e1 = parsed[i]
+            _, _, s2, e2 = parsed[j]
+            if s1 < e2 and s2 < e1:
+                raise RuntimeError(f"Overlapping NUMA pools: {parsed[i]} vs {parsed[j]}")
+
+    tel = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
+        log,
+        re.MULTILINE,
+    )
+    if not tel:
+        raise RuntimeError(f"Missing telemetry line in Gate NUMA log:\n{log}")
+    live_pages = int(tel.group(5))
+    if live_pages != 22:
+        raise RuntimeError(f"Gate NUMA leaked frames: live_pages={live_pages} (expected 22)\n{log}")
+    for line in log.splitlines():
+        if line.strip():
+            print(f"  {line}")
+    print(f"  PASS Gate NUMA (2-Node SRAT + Disjoint Local Pools + /proc/cores): live_pages={live_pages} (== 22), elapsed={elapsed_s:.2f}s")
+
+
 def main() -> int:
     had_build_dir = (KERNEL_POC / "build").exists()
     with tempfile.TemporaryDirectory(prefix="lexell-kvm-e2e-") as tmp:
@@ -5462,6 +5661,7 @@ def main() -> int:
         test_gate44_cloud_guest_openstack(tmpdir, kbuild)
         test_gate45_pty_and_lextaskman(tmpdir, kbuild)
         test_gate46_lexvm_nested_svm_lexlink(tmpdir, kbuild)
+        test_gate_numa_topology(tmpdir, kbuild)
 
     if not had_build_dir and (KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
