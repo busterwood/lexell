@@ -9,14 +9,14 @@ LexKernel implements **two execution tiers inside the same `< 50,000`-LOC kernel
 ```mermaid
 flowchart TB
     subgraph user["User Space (SSE / AVX2 Enabled with Lazy Per-Task 1024B XSAVE64/XRSTOR64)"]
-        lin["Unmodified Linux x86-64 Binaries<br/>(Rust tokio • Ruby YJIT • Python 3.14 • OpenJDK 21 • Go 1.27 • PostgreSQL 18.7 • Node.js v26)"]
+        lin["Unmodified Linux x86-64 Binaries<br/>(Rust tokio • Ruby YJIT • Python 3.14 • OpenJDK 21 • Git 2.56 • Go 1.27 • PostgreSQL 18.7 • Node.js v26)"]
         nat["Native Lexell Services (import lexkernel)<br/>(LexDB on LexRing • lexplex • lexctl • httpd.lxl • BusyBox • Taskman)"]
     end
 
     lin -->|"209 Linux x86-64 syscalls + lexrun WLM wrapper<br/>(syscall / sysretq • 81 ns getpid)"| k
     nat -->|"Shared SQ/CQ rings + 2 MiB DMA arena<br/>(0 I/O syscalls under load + Chained Pipelines)"| k
 
-    k["LexKernel (47,727 LOC • N×N SPSC Mesh 64-Core • 0 Locks • 16 KiB Stack/Core)"]
+    k["LexKernel (48,635 LOC • N×N SPSC Mesh 64-Core • 0 Locks • 16 KiB Stack/Core)"]
 
     classDef cBlue fill:#0969da,stroke:#0550ae,color:#ffffff
     classDef cPurple fill:#6d28d9,stroke:#5b21b6,color:#ffffff
@@ -38,6 +38,7 @@ With **209 Linux x86-64 `SYS_*` calls** — including true multi-core `clone3` /
 | **Rust (`tokio` `rt-multi-thread` + `axum` + `rustls` + `parking_lot`)** | Dynamic `glibc` ELF64 | `500/500` concurrent HTTP + TLS 1.3 requests (`114` CA roots) across `5–6` CPUs, async `ext4`, `parking_lot` contention & `51` live `LexDB` `pgwire` queries in **`2.07–2.14 s`** (**Gate 64**) |
 | **Ruby `3.4.13 --yjit` & Python `3.14.10`** | Side-by-side `glibc` containers (`18` `LexCAS`-hardlinked shared files) | Ruby `--yjit` (`538k–549k` YJIT insns, `200/200` HTTP+TLS 1.3, `50/50` `ext4` `File#flock`) + Python `3.14` (`asyncio` + OpenSSL 3.5 `TLSv1.3` + `sqlite3` `50/50`, `200/200`) concurrently in **`2.34–2.45 s`** (**Gate 65**) |
 | **OpenJDK `21.0.13.1` LTS (HotSpot C1/C2 + G1GC + Virtual Threads)** | Unmodified `java` + `libjvm.so` (`jlink` runtime) | Auto-sizes heap from `/sys/fs/cgroup/memory.max` (`512 MiB` cap), **`1,000/1,000` concurrent HTTP + TLS 1.3 requests** across `1,004` Virtual Threads, `240` caught JIT implicit-null `SIGSEGV` `NullPointerException`s, `30–34` G1GC collections & `61` `LexDB` `pgwire` commits in **`7.94–10.27 s`** (**Gate 66**) |
+| **Git `2.56.1` (`git` + `git-remote-https` + `git-http-backend`)** | Dynamic `glibc` (`44` `.so` libs + OpenSSL/libcurl) | `init`/`config`/symlinks/`#!/bin/sh` pre-commit hook, branch/`merge --no-ff`/`stash`/`rebase`, multi-threaded `pack.threads=4` `repack`/`gc`/`fsck --full --strict`, `bundle` + `file://` clones, and smart HTTPS TLS 1.3 (`X25519MLKEM768`) `clone` / `commit` / `push` / `fetch` via `git-http-backend` in **`2.60–2.69 s`** (`e2fsck=0`, **Git Gate**) |
 | **Go `1.27.4` (`net/http` + JSON)** | `10.05 MiB` static ELF64 (`GOMAXPROCS=2`) | `clone3` threads, `12` parallel goroutine `/compute` requests, SHA-256 `/echo`, graceful shutdown on `ext4` in **`0.60 s`** (**Gate 53**) |
 | **PostgreSQL `18.7` (`initdb` + `postgres` + `psql`)** | Dynamic `glibc` (`37` `.so` libraries) | Non-root `uid=1000` `initdb` bootstrap (`1,458` `ext4` files), multi-process `postgres` (`SysV shm` + `PTE_SHARED`), `psql` TCP `:5432` ACID transaction (`BEGIN/UPDATE/COMMIT`), clean `SIGTERM` checkpoint in **`2.42–4.74 s`** (`192k–200k` syscalls, `e2fsck=0`, **Gate 54**) |
 | **Node.js `v26.14.0` (V8 JIT + `libuv`)** | `145 MiB` dynamic `glibc` ELF64 (`8` `.so` libs) | `64 GiB` `PROT_NONE` cage + RWX V8 JIT compilation (`9× /jit` prime sieve), `libuv` `epoll` + async `fs.promises` worker threads + `crypto` SHA-256 in **`0.84–1.46 s`** (**Gate 55**) |
@@ -67,6 +68,7 @@ With **209 Linux x86-64 `SYS_*` calls** — including true multi-core `clone3` /
 ```bash
 python3 lexell/kernel-poc/tests/test_server_software.py
 python3 lexell/kernel-poc/tests/test_languages.py
+python3 lexell/kernel-poc/tests/test_git.py
 ```
 
 *Next: [Tickless Idle, Sub-Millisecond Cloud Boot & Built-In `LexVM` Virtualization →](power-cloud-and-vm.md)*
