@@ -5,12 +5,14 @@
 // vector commands, z-index paint ordering, overflow clip stacks, 64-bit link & node
 // hit regions, and native POS_FLAG_ABS overlays ONLY for editable form controls.
 
+import "base64"
 import "io"
 import "math"
 import "strings"
 import "time"
 import "tui_gfx"
 import "../dom/arena_dom" as dom
+import "../dom/html5"
 import "./cascade"
 import "./layout"
 import "./svg_compile"
@@ -108,6 +110,7 @@ pub type PaintState = record {
     pub uploadedImages: FastMap[u32, u32]
     pub uploadedImgIds: []u32
     pub svgRasterKey: FastMap[u32, int]
+    pub maskImgCache: FastMap[str, u32]
     pub canvasCmds: FastMap[u32, []byte]
     pub inputValues: FastMap[u32, str]
     pub passwordInputs: FastMap[u32, bool]
@@ -141,7 +144,7 @@ pub fn newPaintState(): PaintState {
         webSansRegId: 0, webSansBoldId: 0, webSansItalId: 0, webSansBiId: 0,
         linkMap: newFastMap[str, u64](), nextLinkId: u64(1),
         imageRgba: newFastMap[u32, ImageRgbaAsset](), uploadedImages: newFastMap[u32, u32](),
-        uploadedImgIds: [], svgRasterKey: newFastMap[u32, int](), canvasCmds: newFastMap[u32, []byte](),
+        uploadedImgIds: [], svgRasterKey: newFastMap[u32, int](), maskImgCache: newFastMap[str, u32](), canvasCmds: newFastMap[u32, []byte](),
         inputValues: newFastMap[u32, str](), passwordInputs: newFastMap[u32, bool](),
         inputWidgets: newFastMap[u32, u32](), buttonWidgets: newFastMap[u32, u32](),
         checkboxWidgets: newFastMap[u32, u32](), selectWidgets: newFastMap[u32, u32](),
@@ -601,7 +604,8 @@ fn emitBoxSurface(
 ) {
     if bx.w <= 0.0f || bx.h <= 0.0f || cmdCount >= MAX_CANVAS_CMDS { return }
     let rad = max(0.0f, min(255.0f, st.borderRadius))
-    let bgRgba = cssRgbaToLexui(st.bgRgba, st.opacity)
+    let hasMask = st.maskImageIdx != u16(0)
+    let bgRgba = if hasMask { u32(0) } else { cssRgbaToLexui(st.bgRgba, st.opacity) }
     let hasBg = (bgRgba >> 24) != u32(0)
 
     let bT = clampBorderPt(st.borderT); let bR = clampBorderPt(st.borderR)
@@ -665,6 +669,117 @@ fn emitPlainButtonOnCanvas(
     if cmdCount < MAX_CANVAS_CMDS {
         lexui.canvasPushHitRegion(cmds, bx.x, bx.y, bx.w, bx.h, lex_arena.CANVAS_CURSOR_POINTER, lex_arena.CANVAS_HIT_NODE, u64(bx.nodeId))
         cmdCount += 1; stats.canvasOps += 1
+    }
+}
+
+fn hexDigitVal(b: byte): int {
+    if b >= '0' && b <= '9' { return int(b) - 48 }
+    if b >= 'a' && b <= 'f' { return int(b) - 87 }
+    if b >= 'A' && b <= 'F' { return int(b) - 55 }
+    return -1
+}
+
+fn percentDecodeDataUrl(s: &str): str {
+    let n = len(s)
+    var out: []byte = withCapacity(n)
+    var i = 0
+    while i < n {
+        let c = strByte(s, i)
+        if c == '%' && i + 2 < n {
+            let h1 = hexDigitVal(strByte(s, i + 1))
+            let h2 = hexDigitVal(strByte(s, i + 2))
+            if h1 >= 0 && h2 >= 0 {
+                append(mut &out, byte(h1 * 16 + h2))
+                i += 3
+                continue
+            }
+        }
+        append(mut &out, c)
+        i += 1
+    }
+    return strFromBytes(&out)
+}
+
+fn findFirstSvgNode(a: &dom.DomArena): u32 {
+    for i in 1..len(a.nodes) {
+        if a.nodes[i].tagOrKind == dom.TAG_SVG { return u32(i) }
+    }
+    return dom.NONE_NODE
+}
+
+fn emitMaskImageOnCanvas(
+    ui: mut &lexui.Ui, styles: &cascade.StyleTable, state: mut &PaintState,
+    cmds: mut &[]byte, bx: layout.LayoutBox, st: &cascade.ComputedStyle,
+    cmdCount: mut &int, stats: mut &PaintStats
+) {
+    if st.maskImageIdx == u16(0) || bx.w < 0.5f || bx.h < 0.5f || cmdCount >= MAX_CANVAS_CMDS { return }
+    let lexBg = cssRgbaToLexui(st.bgRgba, st.opacity)
+    let effBgA = int((lexBg >> 24) & u32(0xFF))
+    if effBgA <= 0 { return }
+    let url = cascade.maskImageUrlByIdx(styles, st.maskImageIdx)
+    if len(&url) < 19 { return }
+    let pref = strings.toLowerAscii(&url[0..18].clone())
+    if pref != "data:image/svg+xml" { return }
+    var commaIdx = -1
+    for i in 18..len(&url) {
+        if strByte(&url, i) == ',' { commaIdx = i; break }
+    }
+    if commaIdx < 18 || commaIdx + 1 >= len(&url) { return }
+
+    let wPt = max(4, min(512, clampPt(bx.w)))
+    let hPt = max(4, min(512, clampPt(bx.h)))
+    let cacheKey = url + "|" + intToStr(int(lexBg)) + "|" + intToStr(wPt) + "x" + intToStr(hPt)
+    var imgId = match state.maskImgCache.find(&cacheKey) {
+        Some(eid) { eid }
+        None { u32(0) }
+    }
+    if imgId == u32(0) {
+        let hdr = strings.toLowerAscii(&url[18..commaIdx].clone())
+        let payload = url[(commaIdx + 1)..len(&url)].clone()
+        let svgXml = if strings.contains(&hdr, ";base64") {
+            match base64.decodeLenient(&payload) { Ok(s) { s } Err(_) { return } }
+        } else {
+            percentDecodeDataUrl(&payload)
+        }
+        if len(&svgXml) == 0 { return }
+        var tmpDom = dom.newArena()
+        let _p = html5.parseHtmlStr(mut &tmpDom, &svgXml)
+        let svgNid = findFirstSvgNode(&tmpDom)
+        if svgNid == dom.NONE_NODE { return }
+        match svg_compile.rasterizeSvgSubtree(&tmpDom, svgNid, u32(0xFFFFFFFF), 1.0f, bx.w, bx.h, 2) {
+            Some(imgVal) {
+                var img = imgVal
+                if img.w <= 0 || img.h <= 0 || len(img.rgba) < img.w * img.h * 4 { return }
+                let bgR = byte((st.bgRgba >> 24) & u32(0xFF))
+                let bgG = byte((st.bgRgba >> 16) & u32(0xFF))
+                let bgB = byte((st.bgRgba >> 8) & u32(0xFF))
+                var rgba = replace(mut &img.rgba, [])
+                let nPx = img.w * img.h
+                for pi in 0..nPx {
+                    let off = pi * 4
+                    let a = int(rgba[off + 3])
+                    if a > 0 {
+                        rgba[off] = bgR
+                        rgba[off + 1] = bgG
+                        rgba[off + 2] = bgB
+                        rgba[off + 3] = byte((a * effBgA + 127) / 255)
+                    } else {
+                        rgba[off] = byte(0); rgba[off + 1] = byte(0); rgba[off + 2] = byte(0)
+                    }
+                }
+                let eid = allocGlobalImageId()
+                ui.defineImage(eid, img.w, img.h, &rgba)
+                state.maskImgCache.put(cacheKey, eid)
+                append(mut &state.uploadedImgIds, eid)
+                imgId = eid
+            }
+            None { return }
+        }
+    }
+    if imgId != u32(0) && cmdCount < MAX_CANVAS_CMDS {
+        let rad = max(0.0f, min(255.0f, st.borderRadius))
+        lexui.canvasPushImage(cmds, bx.x, bx.y, bx.w, bx.h, rad, imgId, lexui.IMG_FIT_CONTAIN, 0.0f, 0.0f, 1.0f, 1.0f)
+        cmdCount += 1; stats.imagesBound += 1; stats.canvasOps += 1
     }
 }
 
@@ -892,6 +1007,9 @@ fn paintBoxToCanvas(
        st.borderT > 0.0f || st.borderR > 0.0f || st.borderB > 0.0f || st.borderL > 0.0f {
         emitBoxSurface(cmds, bx, &st, cmdCount, stats)
     }
+    if !isRoot && st.maskImageIdx != u16(0) {
+        emitMaskImageOnCanvas(ui, styles, state, cmds, bx, &st, cmdCount, stats)
+    }
 
     if !isRoot && bx.w > 0.0f && bx.h > 0.0f && cmdCount < MAX_CANVAS_CMDS {
         if selfLinkId != u64(0) && bx.boxKind != layout.BOX_INLINE {
@@ -904,7 +1022,9 @@ fn paintBoxToCanvas(
     }
 
     let clipsOvf = (bx.flags & layout.BF_CLIP) != byte(0) || st.overflowX == cascade.OVF_AUTO || st.overflowY == cascade.OVF_AUTO
-    let doClip = clipsOvf && !isRoot && tag != dom.TAG_HTML && tag != dom.TAG_BODY && bx.w > 0.0f && bx.h > 0.0f
+    let doClip = clipsOvf && !isRoot && tag != dom.TAG_HTML && tag != dom.TAG_BODY &&
+                 bx.w > 0.0f && bx.h > 0.0f &&
+                 (bx.boxKind != layout.BOX_INLINE || st.isClippedHidden)
     if doClip && cmdCount < MAX_CANVAS_CMDS {
         lexui.canvasPushClip(cmds, bx.x, bx.y, bx.w, bx.h)
         cmdCount += 1; stats.canvasOps += 1
@@ -1066,6 +1186,7 @@ pub fn purgePaintCaches(ui: mut &lexui.Ui, state: mut &PaintState) {
     state.uploadedImages = newFastMap[u32, u32]()
     state.imageRgba = newFastMap[u32, ImageRgbaAsset]()
     state.svgRasterKey = newFastMap[u32, int]()
+    state.maskImgCache = newFastMap[str, u32]()
     state.canvasBgCache = u32(0); state.canvasFgCache = u32(0)
     state.resetScrollPending = true
     if state.scrollWidgetId != u32(0) {
