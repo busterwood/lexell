@@ -75,8 +75,194 @@ pub fn mapDemandPd2M(
     let pdptPhys = try walkOrAllocNext(pool, pm, pml4Phys, pml4Idx)
     let pdPhys   = try walkOrAllocNext(pool, pm, pdptPhys, int((vaddr2M >> 30) & 511))
     let pd = pm.sliceMut[u64](pdPhys, 512)
-    pd[int((vaddr2M >> 21) & 511)] = demandFlags
+    let pdIdx = int((vaddr2M >> 21) & 511)
+    let existing = pd[pdIdx]
+    if (existing & PTE_PRESENT) != 0 {
+        if (existing & PTE_HUGE) != 0 {
+            return Err("PD slot occupied by huge page")
+        }
+        let ptPhys = existing & PTE_ADDR_MASK
+        let pt = pm.sliceMut[u64](ptPhys, 512)
+        for k in 0..512 {
+            if pt[k] != 0 {
+                return Err("PD slot occupied by non-empty PT")
+            }
+        }
+        if pool.refBase == 0 || pool.ownsFrame(ptPhys) {
+            pool.freeFrame(pm, ptPhys)
+        }
+    }
+    pd[pdIdx] = demandFlags
     return Ok(true)
+}
+
+pub fn isPdEmpty2M(pm: arch.PhysMapper, pml4Phys: u64, vaddr2M: u64): bool {
+    let pml4Idx = int((vaddr2M >> 39) & 511)
+    if pml4Idx >= 256 { return false }
+    let pml4 = pm.sliceMut[u64](pml4Phys, 512)
+    let e4 = pml4[pml4Idx]
+    if (e4 & PTE_PRESENT) == 0 { return true }
+    if (e4 & PTE_USER) == 0 { return false }
+    let pdpt = pm.sliceMut[u64](e4 & PTE_ADDR_MASK, 512)
+    let e3 = pdpt[int((vaddr2M >> 30) & 511)]
+    if (e3 & PTE_PRESENT) == 0 { return true }
+    if (e3 & PTE_USER) == 0 || (e3 & PTE_HUGE) != 0 { return false }
+    let pd = pm.sliceMut[u64](e3 & PTE_ADDR_MASK, 512)
+    let e2 = pd[int((vaddr2M >> 21) & 511)]
+    return e2 == 0
+}
+
+pub fn isPdDemand2M(pm: arch.PhysMapper, pml4Phys: u64, vaddr2M: u64): bool {
+    let pml4Idx = int((vaddr2M >> 39) & 511)
+    if pml4Idx >= 256 { return false }
+    let pml4 = pm.sliceMut[u64](pml4Phys, 512)
+    let e4 = pml4[pml4Idx]
+    if (e4 & PTE_PRESENT) == 0 || (e4 & PTE_USER) == 0 { return false }
+    let pdpt = pm.sliceMut[u64](e4 & PTE_ADDR_MASK, 512)
+    let e3 = pdpt[int((vaddr2M >> 30) & 511)]
+    if (e3 & PTE_PRESENT) == 0 || (e3 & PTE_USER) == 0 || (e3 & PTE_HUGE) != 0 { return false }
+    let pd = pm.sliceMut[u64](e3 & PTE_ADDR_MASK, 512)
+    let e2 = pd[int((vaddr2M >> 21) & 511)]
+    return (e2 & PTE_PRESENT) == 0 && (e2 & PTE_DEMAND) != 0
+}
+
+fn splitHugePagePd(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    pdPhys: u64,
+    pdIdx: int,
+    e2: u64
+): Result[u64, &str] {
+    let phys2M = e2 & HUGE_PAGE_MASK
+    if (e2 & PTE_MMIO) != 0 {
+        let ptPhys = match pool.allocZeroed(pm) {
+            Some(p) { p }
+            None    { return Err("out of physical frames splitting MMIO huge page") }
+        }
+        let baseFlags = (e2 & (PTE_WRITABLE | PTE_NX | PTE_MMIO | PTE_PWT | PTE_PCD)) | PTE_PRESENT | PTE_USER
+        let pt = pm.sliceMut[u64](ptPhys, 512)
+        for k in 0..512 {
+            pt[k] = (phys2M + u64(k) * pmm.PAGE_SIZE) | baseFlags
+        }
+        let pd = pm.sliceMut[u64](pdPhys, 512)
+        pd[pdIdx & 511] = ptPhys | INTERMEDIATE_FLAGS
+        return Ok(ptPhys)
+    }
+    let isSharedRef = pool.refBase != 0 && pool.ownsFrame(phys2M) && pool.getRef(pm, phys2M) > 1
+    if isSharedRef {
+        if (e2 & PTE_SHARED) != 0 {
+            return Err("cannot split shared huge page")
+        }
+        let ptPhys = match pool.allocZeroed(pm) {
+            Some(p) { p }
+            None    { return Err("out of physical frames splitting shared huge page") }
+        }
+        var baseFlags = (e2 & (PTE_WRITABLE | PTE_NX | PTE_SEALED_RO | PTE_EXT_RO)) | PTE_PRESENT | PTE_USER
+        if (e2 & PTE_COW) != 0 { baseFlags |= PTE_WRITABLE }
+        let pt = pm.sliceMut[u64](ptPhys, 512)
+        match pool.allocOrder(pm, 9) {
+            Some(newPhys2M) {
+                let srcW = pm.sliceMut[u64](phys2M, 262144)
+                let dstW = pm.sliceMut[u64](newPhys2M, 262144)
+                for w in 0..262144 { dstW[w] = srcW[w] }
+                pool.freeOrder(pm, phys2M, 9)
+                for k in 0..512 {
+                    pt[k] = (newPhys2M + u64(k) * pmm.PAGE_SIZE) | baseFlags
+                }
+            }
+            None {
+                for k in 0..512 {
+                    match pool.allocOrder(pm, 0) {
+                        Some(nf) {
+                            let srcW = pm.sliceMut[u64](phys2M + u64(k) * pmm.PAGE_SIZE, 512)
+                            let dstW = pm.sliceMut[u64](nf, 512)
+                            for w in 0..512 { dstW[w] = srcW[w] }
+                            pt[k] = (nf & PTE_ADDR_MASK) | baseFlags
+                        }
+                        None {
+                            for q in 0..k {
+                                pool.freeFrame(pm, pt[q] & PTE_ADDR_MASK)
+                            }
+                            pool.freeFrame(pm, ptPhys)
+                            return Err("OOM splitting COW huge page")
+                        }
+                    }
+                }
+                pool.freeOrder(pm, phys2M, 9)
+            }
+        }
+        let pd = pm.sliceMut[u64](pdPhys, 512)
+        pd[pdIdx & 511] = ptPhys | INTERMEDIATE_FLAGS
+        return Ok(ptPhys)
+    }
+    let ptPhys = match pool.allocZeroed(pm) {
+        Some(p) { p }
+        None    { return Err("out of physical frames splitting huge page") }
+    }
+    let baseFlags = (e2 & (PTE_WRITABLE | PTE_NX | PTE_COW | PTE_SHARED | PTE_SEALED_RO | PTE_EXT_RO)) | PTE_PRESENT | PTE_USER
+    let pt = pm.sliceMut[u64](ptPhys, 512)
+    for k in 0..512 {
+        pt[k] = (phys2M + u64(k) * pmm.PAGE_SIZE) | baseFlags
+    }
+    let pd = pm.sliceMut[u64](pdPhys, 512)
+    pd[pdIdx & 511] = ptPhys | INTERMEDIATE_FLAGS
+    return Ok(ptPhys)
+}
+
+pub fn splitHugePage(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    pml4Phys: u64,
+    vaddr: u64
+): Result[bool, &str] {
+    let pml4Idx = int((vaddr >> 39) & 511)
+    if pml4Idx >= 256 { return Ok(false) }
+    let pml4 = pm.sliceMut[u64](pml4Phys, 512)
+    let e4 = pml4[pml4Idx]
+    if (e4 & PTE_PRESENT) == 0 || (e4 & PTE_USER) == 0 { return Ok(false) }
+    let pdpt = pm.sliceMut[u64](e4 & PTE_ADDR_MASK, 512)
+    let e3 = pdpt[int((vaddr >> 30) & 511)]
+    if (e3 & PTE_PRESENT) == 0 || (e3 & PTE_USER) == 0 { return Ok(false) }
+    let pdPhys = e3 & PTE_ADDR_MASK
+    let pdIdx = int((vaddr >> 21) & 511)
+    let pd = pm.sliceMut[u64](pdPhys, 512)
+    let e2 = pd[pdIdx]
+    if (e2 & PTE_PRESENT) != 0 && (e2 & PTE_USER) != 0 && (e2 & PTE_HUGE) != 0 {
+        let _pt = try splitHugePagePd(pool, pm, pdPhys, pdIdx, e2)
+        return Ok(true)
+    }
+    return Ok(false)
+}
+
+pub fn ensureSplit4K(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    pml4Phys: u64,
+    vaddr: u64
+): Result[bool, &str] {
+    let pml4Idx = int((vaddr >> 39) & 511)
+    if pml4Idx >= 256 { return Ok(false) }
+    let pml4 = pm.sliceMut[u64](pml4Phys, 512)
+    let e4 = pml4[pml4Idx]
+    if (e4 & PTE_PRESENT) == 0 || (e4 & PTE_USER) == 0 { return Ok(false) }
+    let pdpt = pm.sliceMut[u64](e4 & PTE_ADDR_MASK, 512)
+    let e3 = pdpt[int((vaddr >> 30) & 511)]
+    if (e3 & PTE_PRESENT) == 0 || (e3 & PTE_USER) == 0 { return Ok(false) }
+    let pdPhys = e3 & PTE_ADDR_MASK
+    let pdIdx = int((vaddr >> 21) & 511)
+    let pd = pm.sliceMut[u64](pdPhys, 512)
+    let e2 = pd[pdIdx]
+    if (e2 & PTE_PRESENT) == 0 {
+        if (e2 & PTE_DEMAND) != 0 {
+            let _pt = try splitDemandPd(pool, pm, pdPhys, pdIdx, e2)
+        }
+        return Ok(false)
+    }
+    if (e2 & PTE_USER) != 0 && (e2 & PTE_HUGE) != 0 {
+        let _pt = try splitHugePagePd(pool, pm, pdPhys, pdIdx, e2)
+        return Ok(true)
+    }
+    return Ok(false)
 }
 
 pub fn mapUserPage(
@@ -220,6 +406,48 @@ pub fn lookupUserPteRaw(pm: arch.PhysMapper, pml4Phys: u64, vaddr: u64): Option[
     return None
 }
 
+pub fn lookupUserPteRawFast(
+    pm: arch.PhysMapper, pml4Phys: u64, vaddr: u64,
+    lastPdKey: mut &u64, lastPtPhys: mut &u64
+): Option[u64] {
+    let pdKey = vaddr >> 21
+    if lastPtPhys != 0 && pdKey == lastPdKey {
+        let pt = pm.sliceMut[u64](lastPtPhys, 512)
+        let e1 = pt[int((vaddr >> 12) & 511)]
+        if ((e1 & PTE_PRESENT) != 0 && (e1 & PTE_USER) != 0) ||
+           ((e1 & PTE_PRESENT) == 0 && ((e1 & PTE_DEMAND) != 0 || (e1 & PTE_PROT_NONE) != 0)) {
+            return Some(e1)
+        }
+        return None
+    }
+    let pml4Idx = int((vaddr >> 39) & 511)
+    if pml4Idx >= 256 { return None }
+    let pml4 = pm.sliceMut[u64](pml4Phys, 512)
+    let e4 = pml4[pml4Idx]
+    if (e4 & PTE_PRESENT) == 0 || (e4 & PTE_USER) == 0 { return None }
+    let pdpt = pm.sliceMut[u64](e4 & PTE_ADDR_MASK, 512)
+    let e3 = pdpt[int((vaddr >> 30) & 511)]
+    if (e3 & PTE_PRESENT) == 0 || (e3 & PTE_USER) == 0 { return None }
+    let pd = pm.sliceMut[u64](e3 & PTE_ADDR_MASK, 512)
+    let e2 = pd[int(pdKey & 511)]
+    if (e2 & PTE_PRESENT) == 0 {
+        if (e2 & PTE_DEMAND) != 0 { return Some(e2) }
+        return None
+    }
+    if (e2 & PTE_USER) == 0 { return None }
+    if (e2 & PTE_HUGE) != 0 { return Some(e2) }
+    let ptPhys = e2 & PTE_ADDR_MASK
+    lastPdKey  = pdKey
+    lastPtPhys = ptPhys
+    let pt = pm.sliceMut[u64](ptPhys, 512)
+    let e1 = pt[int((vaddr >> 12) & 511)]
+    if ((e1 & PTE_PRESENT) != 0 && (e1 & PTE_USER) != 0) ||
+       ((e1 & PTE_PRESENT) == 0 && ((e1 & PTE_DEMAND) != 0 || (e1 & PTE_PROT_NONE) != 0)) {
+        return Some(e1)
+    }
+    return None
+}
+
 pub fn hasWritableSharedAnyFrame(pm: arch.PhysMapper, pml4Phys: u64, framesPhys: u64, numPages: int, markRo: bool): bool {
     if pml4Phys == 0 || framesPhys == 0 || numPages <= 0 { return false }
     let frames = pm.sliceMut[u64](framesPhys, numPages)
@@ -320,6 +548,88 @@ pub fn resolveDemandPage(
     if (e1 & PTE_DEMAND_NX) != 0 { flags |= PTE_NX }
     pt[ptIdx] = (frame & PTE_ADDR_MASK) | flags
     return true
+}
+
+pub fn resolveDemandFault(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    pml4Phys: u64,
+    vaddr: u64,
+    needWrite: bool,
+    needExec: bool,
+    allowHuge: bool,
+    maxBatchPages: u32
+): u32 {
+    if maxBatchPages == 0 { return 0 }
+    let pml4Idx = int((vaddr >> 39) & 511)
+    if pml4Idx >= 256 { return 0 }
+    let pml4 = pm.sliceMut[u64](pml4Phys, 512)
+    let e4 = pml4[pml4Idx]
+    if (e4 & PTE_PRESENT) == 0 || (e4 & PTE_USER) == 0 { return 0 }
+    let pdpt = pm.sliceMut[u64](e4 & PTE_ADDR_MASK, 512)
+    let e3 = pdpt[int((vaddr >> 30) & 511)]
+    if (e3 & PTE_PRESENT) == 0 || (e3 & PTE_USER) == 0 { return 0 }
+    let pdPhys = e3 & PTE_ADDR_MASK
+    let pdIdx = int((vaddr >> 21) & 511)
+    let pd = pm.sliceMut[u64](pdPhys, 512)
+    var e2 = pd[pdIdx]
+    if (e2 & PTE_PRESENT) == 0 {
+        if (e2 & PTE_DEMAND) == 0 { return 0 }
+        if needWrite && (e2 & PTE_DEMAND_W) == 0 { return 0 }
+        if needExec && (e2 & PTE_DEMAND_NX) != 0 { return 0 }
+        if allowHuge {
+            match pool.allocOrderZeroed(pm, 9) {
+                Some(phys2M) {
+                    var hFlags: u64 = PTE_PRESENT | PTE_USER | PTE_HUGE
+                    if (e2 & PTE_DEMAND_W) != 0  { hFlags |= PTE_WRITABLE }
+                    if (e2 & PTE_DEMAND_NX) != 0 { hFlags |= PTE_NX }
+                    pd[pdIdx] = (phys2M & HUGE_PAGE_MASK) | hFlags
+                    return 512
+                }
+                None {}
+            }
+        }
+        match splitDemandPd(pool, pm, pdPhys, pdIdx, e2) {
+            Ok(ptPhys) { e2 = ptPhys | INTERMEDIATE_FLAGS }
+            Err(_)     { return 0 }
+        }
+    } else if (e2 & PTE_USER) == 0 || (e2 & PTE_HUGE) != 0 {
+        return 0
+    }
+    let ptIdx = int((vaddr >> 12) & 511)
+    let pt = pm.sliceMut[u64](e2 & PTE_ADDR_MASK, 512)
+    let e1 = pt[ptIdx]
+    if (e1 & PTE_PRESENT) != 0 || (e1 & PTE_DEMAND) == 0 { return 0 }
+    if needWrite && (e1 & PTE_DEMAND_W) == 0 { return 0 }
+    if needExec && (e1 & PTE_DEMAND_NX) != 0 { return 0 }
+    let frame = match pool.allocZeroed(pm) {
+        Some(p) { p }
+        None    { return 0 }
+    }
+    var flags: u64 = PTE_PRESENT | PTE_USER
+    if (e1 & PTE_DEMAND_W) != 0  { flags |= PTE_WRITABLE }
+    if (e1 & PTE_DEMAND_NX) != 0 { flags |= PTE_NX }
+    pt[ptIdx] = (frame & PTE_ADDR_MASK) | flags
+    var resolved: u32 = 1
+    let cap: u32 = if maxBatchPages > 8 { 8 } else { maxBatchPages }
+    let demandMask: u64 = PTE_DEMAND | PTE_DEMAND_W | PTE_DEMAND_NX | PTE_PROT_NONE
+    let wantDemand: u64 = e1 & demandMask
+    var nextIdx = ptIdx + 1
+    while resolved < cap && nextIdx < 512 {
+        let ne = pt[nextIdx]
+        if (ne & PTE_PRESENT) != 0 || (ne & demandMask) != wantDemand {
+            break
+        }
+        match pool.allocZeroed(pm) {
+            Some(nf) {
+                pt[nextIdx] = (nf & PTE_ADDR_MASK) | flags
+                resolved += 1
+                nextIdx += 1
+            }
+            None { break }
+        }
+    }
+    return resolved
 }
 
 pub fn countUserPages(pm: arch.PhysMapper, pml4Phys: u64, outVmPages: mut &u64, outRssPages: mut &u64) {
@@ -517,11 +827,26 @@ pub fn detachUserStepEnd(
         return ((vaddr >> 21) + 1) << 21
     }
     if (e2 & PTE_HUGE) != 0 {
-        if !replaceWithDemand {
-            pd[pdIdx] = 0
-            outEntry = e2
+        let fullHuge = (vaddr & (HUGE_PAGE_SIZE - 1)) == 0 && endVa >= vaddr + HUGE_PAGE_SIZE
+        if fullHuge {
+            if replaceWithDemand {
+                if (e2 & (PTE_MMIO | PTE_EXT_RO | PTE_SHARED)) == 0 {
+                    var df = PTE_DEMAND
+                    if (e2 & (PTE_WRITABLE | PTE_COW)) != 0 { df |= PTE_DEMAND_W }
+                    if (e2 & PTE_NX) != 0 { df |= PTE_DEMAND_NX }
+                    pd[pdIdx] = df
+                    outEntry = e2
+                }
+            } else {
+                pd[pdIdx] = 0
+                outEntry = e2
+            }
+            return ((vaddr >> 21) + 1) << 21
         }
-        return ((vaddr >> 21) + 1) << 21
+        match splitHugePagePd(pool, pm, pdPhys, pdIdx, e2) {
+            Ok(ptPhys) { e2 = ptPhys | INTERMEDIATE_FLAGS }
+            Err(_)     { return ((vaddr >> 21) + 1) << 21 }
+        }
     }
     let ptIdx = int((vaddr >> 12) & 511)
     let pt = pm.sliceMut[u64](e2 & PTE_ADDR_MASK, 512)

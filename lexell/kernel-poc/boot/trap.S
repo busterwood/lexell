@@ -53,6 +53,9 @@
 .equ CL_SIG_FPU_HVA0,        34288
 .equ CL_SIG_FPU_HVA1,        34296
 .equ CL_INPUT_IRQ_PENDING,   36704
+.equ CL_PENDING_INVLPG_CR3,  37208
+.equ CL_PENDING_INVLPG_CNT,  37216
+.equ CL_PENDING_INVLPG_VA,   37224
 
 /* SavedRegs / Tcb prefix offsets (must match kernel/tcb.lxl SavedRegs & Tcb) */
 .equ REG_RAX,          0
@@ -307,6 +310,24 @@ isr_ipi_wake:
     mov rbp, rsp
     and rsp, -16
     call onIpiWakeFromUser
+    rdgsbase rdi
+    mov ecx, dword ptr [rdi + CL_PENDING_INVLPG_CNT]
+    test ecx, ecx
+    jz .Lipi_no_invlpg
+    mov dword ptr [rdi + CL_PENDING_INVLPG_CNT], 0
+    mov rax, qword ptr [rdi + CL_PENDING_INVLPG_CR3]
+    cmp rax, qword ptr [rdi + CL_ACTIVE_CR3]
+    jne .Lipi_no_invlpg
+    cmp ecx, 16
+    ja .Lipi_no_invlpg
+    xor r8d, r8d
+.Lipi_invlpg_loop:
+    mov r9, qword ptr [rdi + r8 * 8 + CL_PENDING_INVLPG_VA]
+    invlpg [r9]
+    inc r8d
+    cmp r8d, ecx
+    jb .Lipi_invlpg_loop
+.Lipi_no_invlpg:
     mov rsp, rbp
     pop r11
     pop r10
@@ -514,6 +535,24 @@ lxl_resume_tcb:
     cmp rsi, 4
     je lxl_do_svm_vmrun
     mov qword ptr [rdi + CL_ACTIVE_TCB], rsi
+
+    mov ecx, dword ptr [rdi + CL_PENDING_INVLPG_CNT]
+    test ecx, ecx
+    jz .Lno_pending_invlpg
+    mov dword ptr [rdi + CL_PENDING_INVLPG_CNT], 0
+    mov rax, qword ptr [rdi + CL_PENDING_INVLPG_CR3]
+    cmp rax, qword ptr [rdi + CL_ACTIVE_CR3]
+    jne .Lno_pending_invlpg
+    cmp ecx, 16
+    ja .Lno_pending_invlpg
+    xor r8d, r8d
+.Lresume_invlpg_loop:
+    mov r9, qword ptr [rdi + r8 * 8 + CL_PENDING_INVLPG_VA]
+    invlpg [r9]
+    inc r8d
+    cmp r8d, ecx
+    jb .Lresume_invlpg_loop
+.Lno_pending_invlpg:
 
     mov rax, qword ptr [rsi + REG_CR3]
     cmp byte ptr [rdi + CL_HAS_PCID], 0
