@@ -211,6 +211,162 @@ validate_image() {
         debugfs -R "stat ${req}" "${vdir}/part2.img" >/dev/null 2>&1 \
             || die "rootfs missing ${req}"
     done
+
+    # Verify initrd.tar has zero .so / ld-linux* files and all core binaries are static ELFs.
+    python3 - "${vdir}/part1.img" "${vdir}/part2.img" "${vdir}" <<'PYCHECK' || die "static ELF / initrd validation failed"
+import io, os, struct, subprocess, sys, tarfile
+from pathlib import Path
+
+p1 = Path(sys.argv[1]).read_bytes()
+p2 = sys.argv[2]
+vdir = Path(sys.argv[3])
+
+# Minimal FAT32 reader for part1.img (ESP)
+bps, spc, rsvd, nfats = struct.unpack_from("<HBHB", p1, 11)
+fatsz, = struct.unpack_from("<I", p1, 36)
+root_clus, = struct.unpack_from("<I", p1, 44)
+fat_off = rsvd * bps
+data_off = (rsvd + nfats * fatsz) * bps
+clus_sz = bps * spc
+
+def read_chain(start_clus, size=None):
+    out = bytearray()
+    c = start_clus & 0x0FFFFFFF
+    seen = set()
+    while 2 <= c < 0x0FFFFFF8 and c not in seen:
+        seen.add(c)
+        off = data_off + (c - 2) * clus_sz
+        out.extend(p1[off:off + clus_sz])
+        c, = struct.unpack_from("<I", p1, fat_off + c * 4)
+        c &= 0x0FFFFFFF
+    return bytes(out[:size] if size is not None else out)
+
+def list_fat_dir(clus):
+    raw = read_chain(clus)
+    entries = {}
+    lfn = {}
+    for i in range(0, len(raw), 32):
+        ent = raw[i:i + 32]
+        if len(ent) < 32 or ent[0] == 0x00:
+            break
+        if ent[0] == 0xE5:
+            lfn.clear()
+            continue
+        attr = ent[11]
+        if attr == 0x0F:
+            seq = ent[0] & 0x1F
+            chars = []
+            for o in (1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30):
+                u, = struct.unpack_from("<H", ent, o)
+                if u == 0x0000 or u == 0xFFFF:
+                    break
+                chars.append(chr(u))
+            lfn[seq] = "".join(chars)
+            continue
+        if attr & 0x08:
+            lfn.clear()
+            continue
+        if lfn:
+            name = "".join(lfn[k] for k in sorted(lfn))
+            lfn.clear()
+        else:
+            stem = ent[0:8].decode("ascii", errors="ignore").rstrip()
+            ext = ent[8:11].decode("ascii", errors="ignore").rstrip()
+            name = f"{stem}.{ext}" if ext else stem
+        hi, = struct.unpack_from("<H", ent, 20)
+        lo, = struct.unpack_from("<H", ent, 26)
+        fclus = (hi << 16) | lo
+        fsize, = struct.unpack_from("<I", ent, 28)
+        entries[name.lower()] = (name, attr, fclus, fsize)
+    return entries
+
+def fat_read_file(path):
+    parts = [x for x in path.strip("/").split("/") if x]
+    cur = root_clus
+    for idx, part in enumerate(parts):
+        ents = list_fat_dir(cur)
+        hit = ents.get(part.lower())
+        if not hit:
+            return None
+        _, attr, fclus, fsize = hit
+        if idx == len(parts) - 1:
+            return read_chain(fclus, fsize)
+        if not (attr & 0x10):
+            return None
+        cur = fclus
+    return None
+
+def has_pt_interp(data):
+    if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2:
+        raise RuntimeError("not an ELF64 executable")
+    phoff, = struct.unpack_from("<Q", data, 32)
+    phentsize, phnum = struct.unpack_from("<HH", data, 54)
+    for i in range(phnum):
+        ptype, = struct.unpack_from("<I", data, phoff + i * phentsize)
+        if ptype == 3:  # PT_INTERP
+            return True
+    return False
+
+# 1. Verify initrd.tar has zero .so / ld-linux* entries
+initrd = fat_read_file("/boot/initrd.tar")
+if initrd is None:
+    raise SystemExit("ESP missing /boot/initrd.tar")
+bad_initrd = []
+initrd_names = []
+with tarfile.open(fileobj=io.BytesIO(initrd), mode="r:*") as tf:
+    for m in tf.getmembers():
+        initrd_names.append(m.name)
+        base = os.path.basename(m.name)
+        if ".so" in base or "ld-linux" in base or "ld-musl" in base:
+            bad_initrd.append(m.name)
+if bad_initrd:
+    raise SystemExit(f"initrd.tar contains dynamic loader / shared libraries: {bad_initrd}")
+print(f"[lexos] initrd.tar check: clean ({len(initrd)} bytes, {len(initrd_names)} entries, 0 .so/ld-linux)")
+
+# 2. Verify ESP boot ELFs are static
+failures = []
+for esp_elf in ("/boot/lexinit.elf", "/boot/lexfsd.elf"):
+    data = fat_read_file(esp_elf)
+    if data is None:
+        failures.append(f"ESP missing {esp_elf}")
+    elif has_pt_interp(data):
+        failures.append(f"ESP {esp_elf} has PT_INTERP (not static)")
+
+# 3. Verify core rootfs binaries are static ELFs
+core_bins = [
+    "/bin/mini_sh", "/bin/lexpoweroff",
+    "/usr/bin/busybox", "/usr/bin/lxlc",
+    "/usr/bin/lexui-host", "/usr/bin/lexui_taskman", "/usr/bin/lexui_htop",
+    "/usr/bin/sqlstudio", "/usr/bin/lexpkg", "/usr/bin/lexrun",
+    "/usr/bin/htop", "/usr/bin/eza", "/usr/bin/zoxide", "/usr/bin/cmark",
+    "/usr/bin/lexctl", "/usr/bin/jq", "/usr/bin/psql", "/usr/bin/httpd",
+    "/usr/bin/xhci_drv", "/usr/bin/e1000e_drv", "/usr/bin/igc_drv",
+    "/usr/bin/lexvmm", "/usr/bin/modeset_helper",
+]
+checked = 0
+for bp in core_bins:
+    tmp = vdir / ("chk_" + bp.strip("/").replace("/", "_"))
+    r = subprocess.run(["debugfs", "-R", f"dump {bp} {tmp}", p2], capture_output=True, text=True)
+    if r.returncode != 0 or not tmp.exists() or tmp.stat().st_size == 0:
+        failures.append(f"rootfs missing {bp}")
+        continue
+    data = tmp.read_bytes()
+    tmp.unlink(missing_ok=True)
+    try:
+        if has_pt_interp(data):
+            failures.append(f"rootfs {bp} has PT_INTERP (not static)")
+        else:
+            checked += 1
+    except Exception as e:
+        failures.append(f"rootfs {bp}: {e}")
+
+if failures:
+    for f in failures:
+        print(f"[lexos] FAIL: {f}", file=sys.stderr)
+    raise SystemExit(1)
+print(f"[lexos] static ELF check: {checked + 2}/{len(core_bins) + 2} core binaries verified static (0 PT_INTERP)")
+PYCHECK
+
     debugfs -R "ls -l /usr/bin" "${vdir}/part2.img" >"${vdir}/usrbin.ls" 2>/dev/null
     log "rootfs files in /usr/bin: $(wc -l <"${vdir}/usrbin.ls") entries"
     echo "  partitions: p1=${p1_start}+${p1_size} (ESP, FAT32) p2=${p2_start}+${p2_size} (ext4 4K) p3=${p3_start}+${p3_size} (LEXCFG, FAT32)"
@@ -432,10 +588,31 @@ else
     if cand="$(artifact_candidate lexpkg)"; then install_exe lexpkg "${cand}"; else skip_item "lexpkg" "source/compiler missing"; fi
 fi
 
+# Lexell command built statically via --emit-c + musl-gcc -static (for apps that
+# need C/math/POSIX symbols outside the native runtime, e.g. jq).
+install_lxl_musl_static() {
+    local outname="$1" relsrc="$2"; shift 2
+    local srcpath="${REPO_ROOT}/${relsrc}"
+    if [ -f "${srcpath}" ] && [ -x "${LEXELLC}" ] && command -v "${MUSL_GCC}" >/dev/null 2>&1; then
+        if LXL_LIB="${LXL_LIB}" "${LEXELLC}" "${srcpath}" -L "${LXL_LIB}" --emit-c \
+                >"${WORK_DIR}/${outname}.c" 2>"${WORK_DIR}/${outname}_build.log" && \
+           "${MUSL_GCC}" -static -O2 -std=gnu11 -fno-strict-aliasing -w \
+                "${WORK_DIR}/${outname}.c" -o "${WORK_DIR}/${outname}" -lm \
+                >>"${WORK_DIR}/${outname}_build.log" 2>&1; then
+            install_exe "${outname}" "${WORK_DIR}/${outname}"
+            return
+        fi
+        echo "[lexos] WARN: ${relsrc} musl-gcc -static build failed; falling back to native lxlc" >&2
+        tail -5 "${WORK_DIR}/${outname}_build.log" >&2 || true
+    fi
+    install_lxl_cmd "${outname}" "${relsrc}" "$@"
+}
+
 # Lexell command binaries.
-for app in lxa lexdb sqlsh psql httpd jq cmark lexctl lexrun; do
+for app in lxa lexdb sqlsh psql httpd cmark lexctl lexrun; do
     install_lxl_cmd "${app}" "lexell/cmd/${app}.lxl" "${app}"
 done
+install_lxl_musl_static jq "lexell/cmd/jq.lxl" jq
 install_lxl_cmd lexplex "lexell/kernel-poc/user/lexplex.lxl" lexplex
 install_lxl_cmd eza "lexell/cmd/eza.lxl" eza
 install_lxl_cmd htop "lexell/cmd/htop.lxl" htop
@@ -446,7 +623,7 @@ install_lexui_app lexui-host lexui/host/main.lxl lexui-host-lexkernel lexui-host
 install_lexui_app lexui_taskman lexui/apps/lexui_taskman.lxl taskman-lexkernel lexui_taskman taskman
 install_lexui_app lexui_lxa lexui/apps/lexui_lxa.lxl lxa-lexkernel lexui_lxa
 install_lexui_app lexui_htop lexui/apps/lexui_htop.lxl htop-lexkernel lexui_htop
-install_app sqlstudio sqlstudio
+install_lxl_cmd sqlstudio "sqlstudio/sqlstudio.lxl" sqlstudio
 
 # Ring-3 drivers + lexfsd userspace copy (boot module already in ESP).
 if [ -x "${MUSL_GCC}" ] || command -v "${MUSL_GCC}" >/dev/null 2>&1; then
@@ -520,7 +697,15 @@ fi
 BUSYBOX_BIN="${BUSYBOX_BIN:-}"
 if [ -z "${BUSYBOX_BIN}" ]; then
     if [ -f "${REPO_ROOT}/lexell/busybox/busybox.lxl" ] && [ -x "${LEXELLC}" ]; then
-        if LXL_LIB="${LXL_LIB}" "${LEXELLC}" "${REPO_ROOT}/lexell/busybox/busybox.lxl" \
+        if command -v "${MUSL_GCC}" >/dev/null 2>&1 && \
+           LXL_LIB="${LXL_LIB}" "${LEXELLC}" "${REPO_ROOT}/lexell/busybox/busybox.lxl" \
+                -L "${LXL_LIB}" --emit-c >"${WORK_DIR}/busybox.c" 2>"${WORK_DIR}/busybox_build.log" && \
+           "${MUSL_GCC}" -static -O2 -std=gnu11 -fno-strict-aliasing -w \
+                "${WORK_DIR}/busybox.c" -o "${WORK_DIR}/busybox" -lm \
+                >>"${WORK_DIR}/busybox_build.log" 2>&1; then
+            BUSYBOX_BIN="${WORK_DIR}/busybox"
+            log "compiled static Lexell BusyBox from lexell/busybox/busybox.lxl (musl-gcc -static)"
+        elif LXL_LIB="${LXL_LIB}" "${LEXELLC}" "${REPO_ROOT}/lexell/busybox/busybox.lxl" \
                 -L "${LXL_LIB}" -O -o "${WORK_DIR}/busybox" >"${WORK_DIR}/busybox_build.log" 2>&1; then
             BUSYBOX_BIN="${WORK_DIR}/busybox"
             log "compiled Lexell BusyBox from lexell/busybox/busybox.lxl"
@@ -623,16 +808,17 @@ for p in sorted(bindir.iterdir()):
         if not dst.exists():
             shutil.copy2(src.resolve(), dst)
             copied += 1
-# Ensure the ELF interpreter path exists verbatim (e.g. /lib64/ld-linux-x86-64.so.2).
-for interp in ("/lib64/ld-linux-x86-64.so.2", "/lib/ld-linux-x86-64.so.2", "/lib/ld-musl-x86_64.so.1"):
-    src = Path(interp)
-    if not src.exists():
-        continue
-    dst = root / interp.lstrip("/")
-    if not dst.exists():
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src.resolve(), dst)
-        copied += 1
+# Ensure the ELF interpreter path exists verbatim only if any dynamic binary was installed.
+if seen:
+    for interp in ("/lib64/ld-linux-x86-64.so.2", "/lib/ld-linux-x86-64.so.2", "/lib/ld-musl-x86_64.so.1"):
+        src = Path(interp)
+        if not src.exists():
+            continue
+        dst = root / interp.lstrip("/")
+        if not dst.exists():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src.resolve(), dst)
+            copied += 1
 if missing:
     print("[lexos] WARN: unresolved library deps: " + "; ".join(missing), file=sys.stderr)
 print(f"[lexos] + dynamic libraries: {copied} copied ({len(seen)} dependencies seen, interpreter paths ensured)")
@@ -658,7 +844,7 @@ else
     RESOLVED_MODE="${MODE}"
 fi
 
-log "generating initrd.tar (ldd closure of lexinit.elf + installed binaries)"
+log "generating initrd.tar (boot modules: lexinit.elf, xhci_drv, lexfsd.elf + config)"
 python3 - "${ESP_ROOT}/boot/initrd.tar" "${PART2_ROOT}" "${ESP_ROOT}/boot/lexinit.elf" "${INITRD}" "${PART2_ROOT}/usr/bin/xhci_drv" "${ESP_ROOT}/boot/lexfsd.elf" "${PART2_ROOT}/etc/usb_root_id" "${RESOLVED_MODE}" "${DIAG_PAUSE}" <<'PYINITRD'
 import io
 import subprocess
@@ -674,14 +860,13 @@ xhci_src = sys.argv[5] if len(sys.argv) > 5 else ""
 lexfsd_src = sys.argv[6] if len(sys.argv) > 6 else ""
 rootid_src = sys.argv[7] if len(sys.argv) > 7 else ""
 
+# Only inspect early-boot binaries that run before partition 2 is mounted.
+# When lexinit.elf, xhci_drv, and lexfsd.elf are all static, initrd.tar carries
+# zero .so files and zero ld-linux* symlinks.
 targets = []
-if lexinit.is_file():
-    targets.append(lexinit)
-bindir = root / "usr/bin"
-if bindir.is_dir():
-    for p in sorted(bindir.iterdir()):
-        if p.is_file() and not p.is_symlink():
-            targets.append(p)
+for cand in (lexinit, Path(xhci_src) if xhci_src else None, Path(lexfsd_src) if lexfsd_src else None):
+    if cand is not None and cand.is_file():
+        targets.append(cand)
 
 deps = {}
 missing = []
@@ -714,11 +899,12 @@ for p in targets:
             rel = "usr/lib/" + rel[len("usr/lib64/"):]
         deps[rel] = path_s
 
-ld_host = Path("/usr/lib/ld-linux-x86-64.so.2")
-if not ld_host.exists():
-    ld_host = Path("/lib64/ld-linux-x86-64.so.2")
-if ld_host.exists():
-    deps["usr/lib/ld-linux-x86-64.so.2"] = str(ld_host)
+if deps:
+    ld_host = Path("/usr/lib/ld-linux-x86-64.so.2")
+    if not ld_host.exists():
+        ld_host = Path("/lib64/ld-linux-x86-64.so.2")
+    if ld_host.exists():
+        deps["usr/lib/ld-linux-x86-64.so.2"] = str(ld_host)
 
 def add_bytes(tf: tarfile.TarFile, name: str, data: bytes, mode: int) -> None:
     ti = tarfile.TarInfo(name=name)
@@ -779,7 +965,8 @@ with tarfile.open(out_path, "w", format=tarfile.USTAR_FORMAT) as tf:
 
 if missing:
     print("[lexos] WARN: initrd unresolved deps: " + "; ".join(missing), file=sys.stderr)
-print(f"[lexos] + /boot/initrd.tar ({len(deps)} dependency files + /lib64/ld-linux symlink" + (", merged user initrd" if user_tar else "") + ")")
+ld_note = " + /lib64/ld-linux symlink" if "usr/lib/ld-linux-x86-64.so.2" in deps else " (100% static, 0 .so)"
+print(f"[lexos] + /boot/initrd.tar ({out_path.stat().st_size} bytes, {len(deps)} dependency files{ld_note}" + (", merged user initrd" if user_tar else "") + ")")
 PYINITRD
 HAS_INITRD=1
 
