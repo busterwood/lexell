@@ -28,8 +28,12 @@ while [ $# -gt 0 ]; do
         --wpt)              RUN_WPT=1; shift ;;
         --all)              RUN_HTML5=1; RUN_TEST262=1; RUN_WPT=1; shift ;;
         --no-build)         SKIP_BUILD=1; shift ;;
-        --mem)              MEM_MAX="$2"; shift 2 ;;
-        --timeout)          TIMEOUT_SEC="$2"; shift 2 ;;
+        --mem)
+            if [ $# -lt 2 ]; then echo "Error: --mem requires a value (e.g. 1024M)" >&2; exit 2; fi
+            MEM_MAX="$2"; shift 2 ;;
+        --timeout)
+            if [ $# -lt 2 ]; then echo "Error: --timeout requires a value in seconds" >&2; exit 2; fi
+            TIMEOUT_SEC="$2"; shift 2 ;;
         -h|--help)
             cat <<EOF
 Usage: $0 [--all | --html5 | --test262 | --wpt] [--mem 1024M] [--timeout 300] [--no-build] [-- <runner-args>]
@@ -55,6 +59,12 @@ if [ "${RUN_HTML5}" -eq 0 ] && [ "${RUN_TEST262}" -eq 0 ] && [ "${RUN_WPT}" -eq 
     RUN_WPT=1
 fi
 
+SUITE_COUNT=$(( RUN_HTML5 + RUN_TEST262 + RUN_WPT ))
+if [ "${SUITE_COUNT}" -gt 1 ] && [ "${#EXTRA_ARGS[@]}" -gt 0 ]; then
+    echo "Error: runner-specific extra args (${EXTRA_ARGS[*]}) require selecting a single suite (--html5, --test262, or --wpt)." >&2
+    exit 2
+fi
+
 mkdir -p "${OUT_DIR}"
 
 # Run a command inside an isolated transient cgroup with hard RAM cap and 0 swap.
@@ -64,15 +74,17 @@ run_isolated() {
             -p "MemoryMax=${MEM_MAX}" \
             -p "MemorySwapMax=0" \
             --quiet -- \
-            timeout "${TIMEOUT_SEC}s" "$@"
+            timeout -k 5s "${TIMEOUT_SEC}s" "$@"
     else
-        # Portable fallback: virtual memory cap (in KiB) + timeout
+        # Portable fallback: virtual memory cap (in KiB) + timeout with SIGKILL follow-up
         local kb=1048576
         case "${MEM_MAX}" in
             *G|*g) kb=$(( ${MEM_MAX%[Gg]} * 1024 * 1024 )) ;;
             *M|*m) kb=$(( ${MEM_MAX%[Mm]} * 1024 )) ;;
+            *K|*k) kb=$(( ${MEM_MAX%[Kk]} )) ;;
+            *[0-9]) kb=$(( MEM_MAX / 1024 )) ;;
         esac
-        ( ulimit -v "${kb}" 2>/dev/null || true; exec timeout "${TIMEOUT_SEC}s" "$@" )
+        ( ulimit -v "${kb}" 2>/dev/null || true; exec timeout -k 5s "${TIMEOUT_SEC}s" "$@" )
     fi
 }
 

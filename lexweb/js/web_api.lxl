@@ -136,6 +136,15 @@ const HF_BROADCAST_CTOR: int   = 42
 const HF_RUN_HOST_TASK: int    = 43
 const HF_MATCH_MEDIA: int      = 44
 const HF_NOOP_FN: int          = 45
+const HF_CSS_SUPPORTS: int     = 46
+const HF_CSS_ESCAPE: int       = 47
+const HF_DOM_EXC_CTOR: int     = 48
+const HF_SHEET_INSERT: int     = 49
+const HF_SHEET_DELETE: int     = 50
+const HF_IMPL_CREATE_HTML: int = 51
+const HF_IMPL_CREATE_DOC: int  = 52
+const HF_IMPL_CREATE_DT: int   = 53
+const HF_IMPL_HAS_FEAT: int    = 54
 const HF_WASM_EXPORT_BASE: int = 1000
 
 // ---------------------------------------------------------------- Runtime Data Types
@@ -498,6 +507,9 @@ type WebEnv = record {
     sessionStore: SecureMap[str, str]
 
     domExpandos: FastMap[u32, FastMap[u32, js_value.JsVal]]
+    styleSheets: FastMap[u32, js_value.JsVal]
+    sheetProtoIdx: u32
+    domImplObj: js_value.JsVal
     customElements: SecureMap[str, js_value.JsVal]
     upgradedNodes: FastMap[u32, bool]
     fragNodes: FastMap[u32, bool]
@@ -1160,6 +1172,185 @@ fn findCustomProtoProp(vm: mut &js_vm.JsVm, env: &WebEnv, nodeId: u32, propName:
     return None
 }
 
+fn findDirectChildByTag(a: &dom.DomArena, parentId: u32, wantTag: u16): u32 {
+    if parentId == dom.NONE_NODE || int(parentId) >= len(a.nodes) { return dom.NONE_NODE }
+    var ch = a.nodes[int(parentId)].firstChild
+    while ch != dom.NONE_NODE {
+        if a.nodes[int(ch)].tagOrKind == wantTag { return ch }
+        ch = a.nodes[int(ch)].nextSibling
+    }
+    return dom.NONE_NODE
+}
+
+fn parseDoctypeParts(raw: &str): []str {
+    // Format from html5.lxl: "DOCTYPE name" or "DOCTYPE name \"pub\" \"sys\""
+    var s = strings.trim(raw)
+    if strings.startsWith(&strings.toUpperAscii(&s), "DOCTYPE") {
+        s = strings.trim(s[7..len(s)])
+    }
+    var name = ""
+    var pubId = ""
+    var sysId = ""
+    var i = 0
+    while i < len(s) && strByte(&s, i) != byte(' ') && strByte(&s, i) != byte('"') {
+        name.addByte(strByte(&s, i))
+        i += 1
+    }
+    let q1 = strings.indexOfByte(&s, byte('"'), i)
+    if q1 >= 0 {
+        let q2 = strings.indexOfByte(&s, byte('"'), q1 + 1)
+        if q2 > q1 {
+            pubId = s[(q1 + 1)..q2].clone()
+            let q3 = strings.indexOfByte(&s, byte('"'), q2 + 1)
+            if q3 >= 0 {
+                let q4 = strings.indexOfByte(&s, byte('"'), q3 + 1)
+                if q4 > q3 { sysId = s[(q3 + 1)..q4].clone() }
+            }
+        }
+    }
+    return [name, pubId, sysId]
+}
+
+type ParsedCssRule = record { ok: bool; sel: str; cssTxt: str; rType: int }
+
+fn isValidRuleSingle(ruleRaw: &str): ParsedCssRule {
+    let bad = ParsedCssRule{ok: false, sel: "", cssTxt: "", rType: 0}
+    let trimmed = strings.trim(ruleRaw)
+    if len(trimmed) == 0 { return bad }
+    let n = len(trimmed)
+    // Blockless at-rules (@import, @namespace, @charset)
+    if strByte(&trimmed, 0) == byte('@') && strings.indexOfByte(&trimmed, byte('{'), 0) < 0 {
+        let low = strings.toLowerAscii(&trimmed)
+        if strings.startsWith(&low, "@import") || strings.startsWith(&low, "@namespace") || strings.startsWith(&low, "@charset") {
+            return ParsedCssRule{ok: true, sel: trimmed.clone(), cssTxt: trimmed.clone(), rType: 3}
+        }
+        return bad
+    }
+    // Scan top-level braces to ensure exactly ONE complete rule (no trailing `b{}`)
+    var depth = 0
+    var inStr = byte(0)
+    var firstOpen = -1
+    var firstClose = -1
+    var i = 0
+    while i < n {
+        let c = strByte(&trimmed, i)
+        if inStr != byte(0) {
+            if c == byte('\\') && i + 1 < n { i += 2; continue }
+            if c == inStr { inStr = byte(0) }
+            i += 1; continue
+        }
+        if c == byte('"') || c == byte('\'') { inStr = c; i += 1; continue }
+        if c == byte('{') {
+            if depth == 0 && firstOpen < 0 { firstOpen = i }
+            depth += 1
+        } else if c == byte('}') {
+            if depth == 0 { return bad }
+            depth -= 1
+            if depth == 0 && firstClose < 0 { firstClose = i }
+        }
+        i += 1
+    }
+    if inStr != byte(0) || depth != 0 || firstOpen <= 0 || firstClose <= firstOpen { return bad }
+    // Ensure nothing non-whitespace follows the closing '}'
+    if len(strings.trim(trimmed[(firstClose + 1)..n])) > 0 { return bad }
+    let prelude = strings.trim(trimmed[0..firstOpen])
+    let body = strings.trim(trimmed[(firstOpen + 1)..firstClose])
+    if len(prelude) == 0 { return bad }
+    let isAt = strByte(&prelude, 0) == byte('@')
+    if isAt {
+        let low = strings.toLowerAscii(&prelude)
+        let okAt = strings.startsWith(&low, "@media") || strings.startsWith(&low, "@supports") ||
+                   strings.startsWith(&low, "@keyframes") || strings.startsWith(&low, "@-webkit-keyframes") ||
+                   strings.startsWith(&low, "@font-face") || strings.startsWith(&low, "@layer") ||
+                   strings.startsWith(&low, "@container") || strings.startsWith(&low, "@page") ||
+                   strings.startsWith(&low, "@scope")
+        if !okAt { return bad }
+        let cssTxt = if len(body) > 0 { prelude.clone() + " { " + body + " }" } else { prelude.clone() + " { }" }
+        return ParsedCssRule{ok: true, sel: prelude, cssTxt: cssTxt, rType: 4}
+    }
+    if len(css_parse.parseSelectorListStrict(&prelude)) == 0 { return bad }
+    let cssTxt = if len(body) > 0 { prelude.clone() + " { " + body + " }" } else { prelude.clone() + " { }" }
+    return ParsedCssRule{ok: true, sel: prelude, cssTxt: cssTxt, rType: 1}
+}
+
+fn splitTopLevelCssRules(cssText: &str): []str {
+    var out: []str = []
+    let n = len(cssText)
+    var start = 0
+    var depth = 0
+    var inStr = byte(0)
+    var i = 0
+    while i < n {
+        let c = strByte(cssText, i)
+        if inStr != byte(0) {
+            if c == byte('\\') && i + 1 < n { i += 2; continue }
+            if c == inStr { inStr = byte(0) }
+            i += 1; continue
+        }
+        if c == byte('"') || c == byte('\'') { inStr = c; i += 1; continue }
+        if c == byte('{') { depth += 1 }
+        else if c == byte('}') {
+            if depth > 0 { depth -= 1 }
+            if depth == 0 {
+                let seg = strings.trim(cssText[start..(i + 1)])
+                if len(seg) > 0 { append(mut &out, seg) }
+                start = i + 1
+            }
+        } else if c == byte(';') && depth == 0 {
+            let seg = strings.trim(cssText[start..(i + 1)])
+            if len(seg) > 0 { append(mut &out, seg) }
+            start = i + 1
+        }
+        i += 1
+    }
+    let tail = strings.trim(cssText[start..n])
+    if len(tail) > 0 { append(mut &out, tail) }
+    return out
+}
+
+fn getOrCreateStyleSheet(vm: mut &js_vm.JsVm, env: mut &WebEnv, styleNodeId: u32): js_value.JsVal {
+    match env.styleSheets.get(&styleNodeId) {
+        Some(v) { return v }
+        None {}
+    }
+    if env.arena.nodes[int(styleNodeId)].parent == dom.NONE_NODE {
+        return js_value.JS_NULL
+    }
+    let sheet = vm.heap.newPlainObj(env.sheetProtoIdx)
+    let rulesArr = vm.heap.newArrayObj(vm.arrayProtoIdx, 4)
+    let cssText = env.arena.textContent(styleNodeId)
+    let parts = splitTopLevelCssRules(&cssText)
+    for pi in 0..len(parts) {
+        let pr = isValidRuleSingle(&parts[pi])
+        if pr.ok {
+            let rObj = vm.heap.newPlainObj(vm.objectProtoIdx)
+            vm.heap.setProp(rObj, vm.heap.internProp("selectorText"), vm.heap.newStr(&pr.sel))
+            vm.heap.setProp(rObj, vm.heap.internProp("cssText"), vm.heap.newStr(&pr.cssTxt))
+            vm.heap.setProp(rObj, vm.heap.internProp("type"), js_value.valInt(i32(pr.rType)))
+            append(mut &vm.heap.objects[int(rulesArr)].elements, js_value.valObj(rObj))
+        }
+    }
+    vm.heap.setProp(sheet, vm.heap.internProp("cssRules"), js_value.valObj(rulesArr))
+    vm.heap.setProp(sheet, vm.heap.internProp("rules"), js_value.valObj(rulesArr))
+    vm.heap.setProp(sheet, vm.heap.internProp("disabled"), js_value.JS_FALSE)
+    let sv = js_value.valObj(sheet)
+    env.styleSheets.put(styleNodeId, sv)
+    return sv
+}
+
+fn collectDocStyleNodesRec(a: &dom.DomArena, nodeId: u32, out: mut &[]u32) {
+    var ch = a.nodes[int(nodeId)].firstChild
+    while ch != dom.NONE_NODE {
+        let k = a.nodes[int(ch)].tagOrKind
+        if k == dom.TAG_STYLE {
+            append(mut &out, ch)
+        } else if k >= dom.TAG_FIRST && k != dom.TAG_TEMPLATE {
+            collectDocStyleNodesRec(a, ch, out)
+        }
+        ch = a.nodes[int(ch)].nextSibling
+    }
+}
+
 fn domNodePropGet(vm: mut &js_vm.JsVm, env: mut &WebEnv, nodeId: u32, pname: &str): Result[js_value.JsVal, js_value.JsVal] {
     if nodeId == dom.NONE_NODE || int(nodeId) >= len(env.arena.nodes) { return Ok(js_value.JS_UNDEF) }
     let kind = env.arena.nodes[int(nodeId)].tagOrKind
@@ -1170,12 +1361,58 @@ fn domNodePropGet(vm: mut &js_vm.JsVm, env: mut &WebEnv, nodeId: u32, pname: &st
 
     // Document-specific properties
     if isDoc {
-        if pname == "body" { return Ok(if env.bodyId != dom.NONE_NODE { js_value.valDomNode(env.bodyId) } else { js_value.JS_NULL }) }
-        if pname == "head" { return Ok(if env.headId != dom.NONE_NODE { js_value.valDomNode(env.headId) } else { js_value.JS_NULL }) }
-        if pname == "documentElement" { return Ok(if env.htmlId != dom.NONE_NODE { js_value.valDomNode(env.htmlId) } else { js_value.JS_NULL }) }
+        if pname == "doctype" {
+            let dt = findDirectChildByTag(&env.arena, nodeId, dom.KIND_DOCTYPE)
+            return Ok(if dt != dom.NONE_NODE { js_value.valDomNode(dt) } else { js_value.JS_NULL })
+        }
+        if pname == "documentElement" {
+            if nodeId == env.docId && env.htmlId != dom.NONE_NODE && env.arena.nodes[int(env.htmlId)].parent == nodeId {
+                return Ok(js_value.valDomNode(env.htmlId))
+            }
+            var ch = env.arena.nodes[int(nodeId)].firstChild
+            while ch != dom.NONE_NODE {
+                if env.arena.nodes[int(ch)].tagOrKind >= dom.TAG_FIRST { return Ok(js_value.valDomNode(ch)) }
+                ch = env.arena.nodes[int(ch)].nextSibling
+            }
+            return Ok(js_value.JS_NULL)
+        }
+        if pname == "head" {
+            let htmlN = findDirectChildByTag(&env.arena, nodeId, dom.TAG_HTML)
+            if nodeId == env.docId && env.headId != dom.NONE_NODE && htmlN != dom.NONE_NODE && env.arena.nodes[int(env.headId)].parent == htmlN {
+                return Ok(js_value.valDomNode(env.headId))
+            }
+            let h = findDirectChildByTag(&env.arena, htmlN, dom.TAG_HEAD)
+            return Ok(if h != dom.NONE_NODE { js_value.valDomNode(h) } else { js_value.JS_NULL })
+        }
+        if pname == "body" {
+            let htmlN = findDirectChildByTag(&env.arena, nodeId, dom.TAG_HTML)
+            if nodeId == env.docId && env.bodyId != dom.NONE_NODE && htmlN != dom.NONE_NODE && env.arena.nodes[int(env.bodyId)].parent == htmlN {
+                return Ok(js_value.valDomNode(env.bodyId))
+            }
+            let b = findDirectChildByTag(&env.arena, htmlN, dom.TAG_BODY)
+            return Ok(if b != dom.NONE_NODE { js_value.valDomNode(b) } else { js_value.JS_NULL })
+        }
+        if pname == "implementation" { return Ok(env.domImplObj) }
+        if pname == "styleSheets" {
+            let arr = vm.heap.newArrayObj(vm.arrayProtoIdx, 4)
+            var styleIds: []u32 = []
+            collectDocStyleNodesRec(&env.arena, nodeId, mut &styleIds)
+            for si in 0..len(styleIds) {
+                let sv = getOrCreateStyleSheet(vm, env, styleIds[si])
+                if sv != js_value.JS_NULL { append(mut &vm.heap.objects[int(arr)].elements, sv) }
+            }
+            return Ok(js_value.valObj(arr))
+        }
         if pname == "title" {
-            if env.titleNodeId != dom.NONE_NODE {
+            if nodeId == env.docId && env.titleNodeId != dom.NONE_NODE {
                 let t = env.arena.textContent(env.titleNodeId)
+                return Ok(vm.heap.newStr(&t))
+            }
+            let htmlN = findDirectChildByTag(&env.arena, nodeId, dom.TAG_HTML)
+            let headN = findDirectChildByTag(&env.arena, htmlN, dom.TAG_HEAD)
+            let titleN = findDirectChildByTag(&env.arena, headN, dom.TAG_TITLE)
+            if titleN != dom.NONE_NODE {
+                let t = env.arena.textContent(titleN)
                 return Ok(vm.heap.newStr(&t))
             }
             return Ok(vm.heap.newStr(""))
@@ -1194,6 +1431,15 @@ fn domNodePropGet(vm: mut &js_vm.JsVm, env: mut &WebEnv, nodeId: u32, pname: &st
         if pname == "URL" || pname == "documentURI" { return Ok(vm.heap.newStr(&env.currentUrl)) }
         if pname == "location" { return Ok(allocHostObj(vm, HOST_LOCATION, 0)) }
         if pname == "defaultView" { return Ok(js_value.valObj(vm.globalObjIdx)) }
+    }
+
+    // DocumentType properties
+    if kind == dom.KIND_DOCTYPE {
+        let rawDt = env.arena.sliceToStr(env.arena.textSlice(nodeId))
+        let parts = parseDoctypeParts(&rawDt)
+        if pname == "name" || pname == "nodeName" { return Ok(vm.heap.newStr(&parts[0])) }
+        if pname == "publicId" { return Ok(vm.heap.newStr(&parts[1])) }
+        if pname == "systemId" { return Ok(vm.heap.newStr(&parts[2])) }
     }
 
     // Core Node & Element properties
@@ -1235,6 +1481,9 @@ fn domNodePropGet(vm: mut &js_vm.JsVm, env: mut &WebEnv, nodeId: u32, pname: &st
     }
     if pname == "classList" { return Ok(allocHostObj(vm, HOST_CLASSLIST, int(nodeId))) }
     if pname == "style" { return Ok(allocHostObj(vm, HOST_STYLE, int(nodeId))) }
+    if pname == "sheet" && kind == dom.TAG_STYLE {
+        return Ok(getOrCreateStyleSheet(vm, env, nodeId))
+    }
     if pname == "dataset" { return Ok(allocHostObj(vm, HOST_DATASET, int(nodeId))) }
     if pname == "textContent" || pname == "innerText" {
         let t = env.arena.textContent(nodeId)
@@ -1756,11 +2005,17 @@ fn domNodeMethodCall(vm: mut &js_vm.JsVm, nodeId: u32, mname: &str, args: &[js_v
 }
 
 fn makeDomException(vm: mut &js_vm.JsVm, name: &str, msg: &str, code: int): js_value.JsVal {
-    let errVal = vm.makeError(name, msg)
-    if js_value.isObj(errVal) {
-        vm.heap.setProp(js_value.asIdx(errVal), vm.heap.internProp("code"), js_value.valInt(i32(code)))
+    var protoIdx = vm.errorProtoIdx
+    let ctorVal = vm.heap.getProp(vm.globalObjIdx, vm.heap.internProp("DOMException"))
+    if js_value.isObj(ctorVal) {
+        let pv = vm.heap.getProp(js_value.asIdx(ctorVal), vm.heap.internProp("prototype"))
+        if js_value.isObj(pv) { protoIdx = js_value.asIdx(pv) }
     }
-    return errVal
+    let idx = vm.heap.allocObject(js_value.OBJ_ERROR, protoIdx, js_value.NO_IDX)
+    vm.heap.setProp(idx, vm.heap.internProp("name"), vm.heap.newStr(name))
+    vm.heap.setProp(idx, vm.heap.internProp("message"), vm.heap.newStr(msg))
+    vm.heap.setProp(idx, vm.heap.internProp("code"), js_value.valInt(i32(code)))
+    return js_value.valObj(idx)
 }
 
 fn domNodeMethodCallInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, nodeId: u32, mname: &str, args: &[js_value.JsVal], pendingUpgrades: mut &[]u32): Result[js_value.JsVal, js_value.JsVal] {
@@ -1779,11 +2034,17 @@ fn domNodeMethodCallInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, nodeId: u32, mn
             }
             if mname == "querySelector" {
                 let sel = vm.valToStr(argAt(args, 0))
+                if len(css_parse.parseSelectorListStrict(&sel)) == 0 {
+                    return Err(makeDomException(vm, "SyntaxError", "Failed to execute 'querySelector': invalid selector.", 12))
+                }
                 let hits = cascade.querySelectorAll(&env.arena, nodeId, &sel)
                 return Ok(if len(hits) > 0 { js_value.valDomNode(hits[0]) } else { js_value.JS_NULL })
             }
             if mname == "querySelectorAll" {
                 let sel = vm.valToStr(argAt(args, 0))
+                if len(css_parse.parseSelectorListStrict(&sel)) == 0 {
+                    return Err(makeDomException(vm, "SyntaxError", "Failed to execute 'querySelectorAll': invalid selector.", 12))
+                }
                 let hits = cascade.querySelectorAll(&env.arena, nodeId, &sel)
                 let arr = vm.heap.newArrayObj(vm.arrayProtoIdx, len(hits))
                 for i in 0..len(hits) { append(mut &vm.heap.objects[int(arr)].elements, js_value.valDomNode(hits[i])) }
@@ -1895,7 +2156,9 @@ fn domNodeMethodCallInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, nodeId: u32, mn
                 if len(args) > 0 && js_value.isDomNode(args[0]) {
                     let cid = js_value.asIdx(args[0])
                     let pk = env.arena.nodes[int(nodeId)].tagOrKind
-                    if pk == dom.KIND_TEXT || pk == dom.KIND_COMMENT || pk == dom.KIND_DOCTYPE || env.arena.isInclusiveAncestor(cid, nodeId) {
+                    let ck = env.arena.nodes[int(cid)].tagOrKind
+                    if pk == dom.KIND_TEXT || pk == dom.KIND_COMMENT || pk == dom.KIND_DOCTYPE ||
+                       ck == dom.KIND_DOCUMENT || env.arena.isInclusiveAncestor(cid, nodeId) {
                         return Err(makeDomException(vm, "HierarchyRequestError", "The operation would yield an incorrect node tree.", 3))
                     }
                     if env.fragNodes.has(&cid) {
@@ -1924,79 +2187,129 @@ fn domNodeMethodCallInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, nodeId: u32, mn
                 let cid = js_value.asIdx(args[0])
                 let refId = if js_value.isDomNode(args[1]) { js_value.asIdx(args[1]) } else { dom.NONE_NODE }
                 let pk = env.arena.nodes[int(nodeId)].tagOrKind
-                if pk == dom.KIND_TEXT || pk == dom.KIND_COMMENT || pk == dom.KIND_DOCTYPE || env.arena.isInclusiveAncestor(cid, nodeId) {
+                let ck = env.arena.nodes[int(cid)].tagOrKind
+                if pk == dom.KIND_TEXT || pk == dom.KIND_COMMENT || pk == dom.KIND_DOCTYPE ||
+                   ck == dom.KIND_DOCUMENT || env.arena.isInclusiveAncestor(cid, nodeId) {
                     return Err(makeDomException(vm, "HierarchyRequestError", "The operation would yield an incorrect node tree.", 3))
                 }
                 if refId != dom.NONE_NODE && env.arena.nodes[int(refId)].parent != nodeId {
                     return Err(makeDomException(vm, "NotFoundError", "The node before which the new node is to be inserted is not a child of this node.", 8))
                 }
-                if env.fragNodes.has(&cid) {
-                    var fc = env.arena.nodes[int(cid)].firstChild
-                    while fc != dom.NONE_NODE {
-                        let nxt = env.arena.nodes[int(fc)].nextSibling
-                        env.arena.insertBefore(nodeId, fc, refId)
-                        recordChildListMut(env, nodeId, fc, dom.NONE_NODE)
-                        collectCustomDescendants(env, fc, pendingUpgrades)
-                        fc = nxt
+                if cid != refId {
+                    if env.fragNodes.has(&cid) {
+                        var fc = env.arena.nodes[int(cid)].firstChild
+                        while fc != dom.NONE_NODE {
+                            let nxt = env.arena.nodes[int(fc)].nextSibling
+                            env.arena.insertBefore(nodeId, fc, refId)
+                            recordChildListMut(env, nodeId, fc, dom.NONE_NODE)
+                            collectCustomDescendants(env, fc, pendingUpgrades)
+                            fc = nxt
+                        }
+                    } else {
+                        env.arena.insertBefore(nodeId, cid, refId)
+                        recordChildListMut(env, nodeId, cid, dom.NONE_NODE)
+                        collectCustomDescendants(env, cid, pendingUpgrades)
                     }
-                } else {
-                    env.arena.insertBefore(nodeId, cid, refId)
-                    recordChildListMut(env, nodeId, cid, dom.NONE_NODE)
-                    collectCustomDescendants(env, cid, pendingUpgrades)
+                    env.arena.propagateBloom(nodeId)
                 }
-                env.arena.propagateBloom(nodeId)
                 retVal = args[0]
                 handled = true
             }
             if !handled && mname == "removeChild" {
-                if len(args) > 0 && js_value.isDomNode(args[0]) {
-                    let cid = js_value.asIdx(args[0])
-                    if env.arena.removeChild(nodeId, cid) {
-                        recordChildListMut(env, nodeId, dom.NONE_NODE, cid)
-                    }
-                    return Ok(args[0])
+                if len(args) == 0 || !js_value.isDomNode(args[0]) {
+                    return Err(vm.makeError("TypeError", "Failed to execute 'removeChild' on 'Node': parameter 1 is not of type 'Node'."))
                 }
-                return Ok(js_value.JS_NULL)
+                let cid = js_value.asIdx(args[0])
+                if !env.arena.removeChild(nodeId, cid) {
+                    return Err(makeDomException(vm, "NotFoundError", "The node to be removed is not a child of this node.", 8))
+                }
+                recordChildListMut(env, nodeId, dom.NONE_NODE, cid)
+                return Ok(args[0])
             }
             if !handled && mname == "replaceChild" {
                 if len(args) >= 2 && js_value.isDomNode(args[0]) && js_value.isDomNode(args[1]) {
                     let newId = js_value.asIdx(args[0])
                     let oldId = js_value.asIdx(args[1])
                     let pk = env.arena.nodes[int(nodeId)].tagOrKind
-                    if pk == dom.KIND_TEXT || pk == dom.KIND_COMMENT || pk == dom.KIND_DOCTYPE || env.arena.isInclusiveAncestor(newId, nodeId) {
+                    let nk = env.arena.nodes[int(newId)].tagOrKind
+                    if pk == dom.KIND_TEXT || pk == dom.KIND_COMMENT || pk == dom.KIND_DOCTYPE ||
+                       nk == dom.KIND_DOCUMENT || env.arena.isInclusiveAncestor(newId, nodeId) {
                         return Err(makeDomException(vm, "HierarchyRequestError", "The operation would yield an incorrect node tree.", 3))
                     }
                     if env.arena.nodes[int(oldId)].parent != nodeId {
                         return Err(makeDomException(vm, "NotFoundError", "The node to be replaced is not a child of this node.", 8))
                     }
                     if newId != oldId {
-                        env.arena.insertBefore(nodeId, newId, oldId)
+                        if env.fragNodes.has(&newId) {
+                            var fc = env.arena.nodes[int(newId)].firstChild
+                            while fc != dom.NONE_NODE {
+                                let nxt = env.arena.nodes[int(fc)].nextSibling
+                                env.arena.insertBefore(nodeId, fc, oldId)
+                                collectCustomDescendants(env, fc, pendingUpgrades)
+                                fc = nxt
+                            }
+                        } else {
+                            env.arena.insertBefore(nodeId, newId, oldId)
+                            collectCustomDescendants(env, newId, pendingUpgrades)
+                        }
                         let _rm = env.arena.removeChild(nodeId, oldId)
+                        env.arena.propagateBloom(nodeId)
+                        recordChildListMut(env, nodeId, newId, oldId)
                     }
-                    env.arena.propagateBloom(nodeId)
-                    recordChildListMut(env, nodeId, newId, oldId)
-                    collectCustomDescendants(env, newId, pendingUpgrades)
                     retVal = args[1]
                     handled = true
                 } else { return Err(vm.makeError("TypeError", "Failed to execute 'replaceChild' on 'Node': invalid arguments.")) }
             }
             if !handled && (mname == "append" || mname == "prepend") {
-                let firstRef = if mname == "prepend" { env.arena.nodes[int(nodeId)].firstChild } else { dom.NONE_NODE }
+                let pk = env.arena.nodes[int(nodeId)].tagOrKind
+                if pk == dom.KIND_TEXT || pk == dom.KIND_COMMENT || pk == dom.KIND_DOCTYPE {
+                    return Err(makeDomException(vm, "HierarchyRequestError", "The operation would yield an incorrect node tree.", 3))
+                }
+                // Validate all node arguments BEFORE mutating the tree
                 for i in 0..len(args) {
-                    var cid = dom.NONE_NODE
                     if js_value.isDomNode(args[i]) {
-                        cid = js_value.asIdx(args[i])
-                        if env.arena.isInclusiveAncestor(cid, nodeId) {
+                        let cid = js_value.asIdx(args[i])
+                        if env.arena.nodes[int(cid)].tagOrKind == dom.KIND_DOCUMENT || env.arena.isInclusiveAncestor(cid, nodeId) {
                             return Err(makeDomException(vm, "HierarchyRequestError", "The operation would yield an incorrect node tree.", 3))
                         }
-                    } else {
+                    }
+                }
+                // For prepend, find the first existing child NOT in the argument list so prepend(firstChild, other) keeps order
+                var refNode = dom.NONE_NODE
+                if mname == "prepend" {
+                    var cand = env.arena.nodes[int(nodeId)].firstChild
+                    while cand != dom.NONE_NODE {
+                        var inArgs = false
+                        for i in 0..len(args) {
+                            if js_value.isDomNode(args[i]) && js_value.asIdx(args[i]) == cand { inArgs = true; break }
+                        }
+                        if !inArgs { refNode = cand; break }
+                        cand = env.arena.nodes[int(cand)].nextSibling
+                    }
+                }
+                for i in 0..len(args) {
+                    var cid = dom.NONE_NODE
+                    if js_value.isDomNode(args[i]) { cid = js_value.asIdx(args[i]) }
+                    else {
                         let txt = vm.valToStr(args[i])
                         cid = env.arena.allocText(env.arena.allocMutStr(&txt))
                     }
-                    if mname == "prepend" { env.arena.insertBefore(nodeId, cid, firstRef) }
-                    else { env.arena.appendChild(nodeId, cid) }
-                    recordChildListMut(env, nodeId, cid, dom.NONE_NODE)
-                    collectCustomDescendants(env, cid, pendingUpgrades)
+                    if env.fragNodes.has(&cid) {
+                        var fc = env.arena.nodes[int(cid)].firstChild
+                        while fc != dom.NONE_NODE {
+                            let nxt = env.arena.nodes[int(fc)].nextSibling
+                            if mname == "prepend" { env.arena.insertBefore(nodeId, fc, refNode) }
+                            else { env.arena.appendChild(nodeId, fc) }
+                            recordChildListMut(env, nodeId, fc, dom.NONE_NODE)
+                            collectCustomDescendants(env, fc, pendingUpgrades)
+                            fc = nxt
+                        }
+                    } else {
+                        if mname == "prepend" { env.arena.insertBefore(nodeId, cid, refNode) }
+                        else { env.arena.appendChild(nodeId, cid) }
+                        recordChildListMut(env, nodeId, cid, dom.NONE_NODE)
+                        collectCustomDescendants(env, cid, pendingUpgrades)
+                    }
                 }
                 env.arena.propagateBloom(nodeId)
                 retVal = js_value.JS_UNDEF
@@ -2012,7 +2325,10 @@ fn domNodeMethodCallInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, nodeId: u32, mn
             }
             if !handled && mname == "matches" {
                 let selStr = vm.valToStr(argAt(args, 0))
-                let sels = css_parse.parseSelectorList(&selStr)
+                let sels = css_parse.parseSelectorListStrict(&selStr)
+                if len(sels) == 0 {
+                    return Err(makeDomException(vm, "SyntaxError", "Failed to execute 'matches': invalid selector.", 12))
+                }
                 for si in 0..len(sels) {
                     if cascade.matchesSelector(&env.arena, nodeId, &sels[si]) { return Ok(js_value.JS_TRUE) }
                 }
@@ -2020,7 +2336,10 @@ fn domNodeMethodCallInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, nodeId: u32, mn
             }
             if !handled && mname == "closest" {
                 let selStr = vm.valToStr(argAt(args, 0))
-                let sels = css_parse.parseSelectorList(&selStr)
+                let sels = css_parse.parseSelectorListStrict(&selStr)
+                if len(sels) == 0 {
+                    return Err(makeDomException(vm, "SyntaxError", "Failed to execute 'closest': invalid selector.", 12))
+                }
                 var cur = nodeId
                 while cur != dom.NONE_NODE && int(cur) < len(env.arena.nodes) {
                     if env.arena.isElement(cur) {
@@ -5949,7 +6268,7 @@ fn wasmValToJs(v: wasm_vm.WasmVal): js_value.JsVal {
 
 // ---------------------------------------------------------------- Global Host Functions & Constructors
 
-fn hostNativeDispatch(vm: mut &js_vm.JsVm, hostId: int, _thisVal: js_value.JsVal, args: &[js_value.JsVal]): Result[js_value.JsVal, js_value.JsVal] {
+fn hostNativeDispatch(vm: mut &js_vm.JsVm, hostId: int, thisVal: js_value.JsVal, args: &[js_value.JsVal]): Result[js_value.JsVal, js_value.JsVal] {
     if hostId == HF_RUN_HOST_TASK {
         runNextHostTask(vm)
         return Ok(js_value.JS_UNDEF)
@@ -5989,12 +6308,12 @@ fn hostNativeDispatch(vm: mut &js_vm.JsVm, hostId: int, _thisVal: js_value.JsVal
     }
 
     var envBoxH = takeActiveEnv()
-    let res = if len(envBoxH) > 0 { hostNativeDispatchInner(vm, mut &envBoxH[0], hostId, args) } else { Ok(js_value.JS_UNDEF) }
+    let res = if len(envBoxH) > 0 { hostNativeDispatchInner(vm, mut &envBoxH[0], hostId, thisVal, args) } else { Ok(js_value.JS_UNDEF) }
     putActiveEnv(envBoxH)
     return res
 }
 
-fn hostNativeDispatchInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, hostId: int, args: &[js_value.JsVal]): Result[js_value.JsVal, js_value.JsVal] {
+fn hostNativeDispatchInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, hostId: int, thisVal: js_value.JsVal, args: &[js_value.JsVal]): Result[js_value.JsVal, js_value.JsVal] {
             if hostId == HF_SET_TIMEOUT || hostId == HF_SET_INTERVAL || hostId == HF_RAF {
                 let cb = argAt(args, 0)
                 if !js_value.isObj(cb) { return Ok(js_value.valInt(i32(0))) }
@@ -6388,52 +6707,17 @@ fn hostNativeDispatchInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, hostId: int, a
                 return Ok(js_value.JS_UNDEF)
             }
             if hostId == HF_MATCH_MEDIA {
-                let q = vm.valToStr(argAt(args, 0))
-                let lowQ = strings.toLowerAscii(&q)
-                let vpW = match &env.layoutTree {
-                    Some(lt) { if lt.viewportW > 0.0f { lt.viewportW } else { 1280.0f } }
-                    None { 1280.0f }
-                }
-                var matched = false
-                if strings.contains(&lowQ, "prefers-color-scheme") {
-                    matched = strings.contains(&lowQ, "light")
-                } else if strings.contains(&lowQ, "prefers-reduced-motion") {
-                    matched = strings.contains(&lowQ, "no-preference")
-                } else if strings.contains(&lowQ, "min-width") {
-                    let ci = strings.indexOf(&lowQ, ":", 0)
-                    if ci >= 0 {
-                        let tail = strings.trim(lowQ[(ci + 1)..len(lowQ)])
-                        var numStr = ""
-                        for ti in 0..len(tail) {
-                            let ch = strByte(&tail, ti)
-                            if (ch >= byte('0') && ch <= byte('9')) || ch == byte('.') { numStr.addByte(ch) }
-                            else if len(numStr) > 0 { break }
-                        }
-                        if len(numStr) > 0 {
-                            var v = vm.toNumber(vm.heap.newStr(&numStr))
-                            if strings.contains(&tail, "rem") || strings.contains(&tail, "em") { v *= 16.0f }
-                            matched = vpW >= v
-                        }
+                let q = if len(args) > 0 && args[0] != js_value.JS_UNDEF { vm.valToStr(args[0]) } else { "" }
+                var vpW = 1280.0f
+                var vpH = 800.0f
+                match &env.layoutTree {
+                    Some(lt) {
+                        if lt.viewportW > 0.0f { vpW = lt.viewportW }
+                        if lt.viewportH > 0.0f { vpH = lt.viewportH }
                     }
-                } else if strings.contains(&lowQ, "max-width") {
-                    let ci = strings.indexOf(&lowQ, ":", 0)
-                    if ci >= 0 {
-                        let tail = strings.trim(lowQ[(ci + 1)..len(lowQ)])
-                        var numStr = ""
-                        for ti in 0..len(tail) {
-                            let ch = strByte(&tail, ti)
-                            if (ch >= byte('0') && ch <= byte('9')) || ch == byte('.') { numStr.addByte(ch) }
-                            else if len(numStr) > 0 { break }
-                        }
-                        if len(numStr) > 0 {
-                            var v = vm.toNumber(vm.heap.newStr(&numStr))
-                            if strings.contains(&tail, "rem") || strings.contains(&tail, "em") { v *= 16.0f }
-                            matched = vpW <= v
-                        }
-                    }
-                } else if strings.contains(&lowQ, "screen") || strings.contains(&lowQ, "all") {
-                    matched = true
+                    None {}
                 }
+                let matched = cascade.evalMediaAttr(&q, vpW, vpH, false)
                 let mql = vm.heap.newPlainObj(vm.objectProtoIdx)
                 let noop = vm.makeHostNativeFn(HF_NOOP_FN)
                 vm.heap.setProp(mql, vm.heap.internProp("matches"), js_value.valBool(matched))
@@ -6445,6 +6729,181 @@ fn hostNativeDispatchInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, hostId: int, a
                 vm.heap.setProp(mql, vm.heap.internProp("removeListener"), noop)
                 vm.heap.setProp(mql, vm.heap.internProp("dispatchEvent"), noop)
                 return Ok(js_value.valObj(mql))
+            }
+            if hostId == HF_CSS_SUPPORTS {
+                if len(args) == 0 { return Ok(js_value.JS_FALSE) }
+                if len(args) >= 2 {
+                    let prop = strings.toLowerAscii(&strings.trim(&vm.valToStr(args[0])))
+                    let val = strings.trim(&vm.valToStr(args[1]))
+                    if len(prop) == 0 || len(val) == 0 { return Ok(js_value.JS_FALSE) }
+                    return Ok(js_value.valBool(css_parse.isSupportsDeclSupported(&prop, &val)))
+                }
+                let cond = vm.valToStr(args[0])
+                return Ok(js_value.valBool(css_parse.evalSupportsCondition(&cond)))
+            }
+            if hostId == HF_CSS_ESCAPE {
+                let s = vm.valToStr(argAt(args, 0))
+                let slen = len(s)
+                let hex = "0123456789abcdef"
+                var out = ""
+                for ci in 0..slen {
+                    let b = strByte(&s, ci)
+                    if b == byte(0) {
+                        out.addByte(byte(0xEF)); out.addByte(byte(0xBF)); out.addByte(byte(0xBD))
+                    } else if (b >= byte(1) && b <= byte(0x1F)) || b == byte(0x7F) ||
+                              (ci == 0 && b >= byte('0') && b <= byte('9')) ||
+                              (ci == 1 && b >= byte('0') && b <= byte('9') && strByte(&s, 0) == byte('-')) {
+                        out.addByte(byte('\\'))
+                        let hi = int(b >> 4)
+                        let lo = int(b & byte(0x0F))
+                        if hi > 0 { out.addByte(strByte(hex, hi)) }
+                        out.addByte(strByte(hex, lo))
+                        out.addByte(byte(' '))
+                    } else if ci == 0 && slen == 1 && b == byte('-') {
+                        out += "\\-"
+                    } else if b >= byte(0x80) || b == byte('-') || b == byte('_') ||
+                              (b >= byte('0') && b <= byte('9')) ||
+                              (b >= byte('A') && b <= byte('Z')) ||
+                              (b >= byte('a') && b <= byte('z')) {
+                        out.addByte(b)
+                    } else {
+                        out.addByte(byte('\\'))
+                        out.addByte(b)
+                    }
+                }
+                return Ok(vm.heap.newStr(&out))
+            }
+            if hostId == HF_DOM_EXC_CTOR {
+                let msg = if len(args) > 0 && args[0] != js_value.JS_UNDEF { vm.valToStr(args[0]) } else { "" }
+                let nm = if len(args) >= 2 && args[1] != js_value.JS_UNDEF { vm.valToStr(args[1]) } else { "Error" }
+                var code = 0
+                if nm == "IndexSizeError" { code = 1 }
+                else if nm == "HierarchyRequestError" { code = 3 }
+                else if nm == "WrongDocumentError" { code = 4 }
+                else if nm == "InvalidCharacterError" { code = 5 }
+                else if nm == "NoModificationAllowedError" { code = 7 }
+                else if nm == "NotFoundError" { code = 8 }
+                else if nm == "NotSupportedError" { code = 9 }
+                else if nm == "InUseAttributeError" { code = 10 }
+                else if nm == "InvalidStateError" { code = 11 }
+                else if nm == "SyntaxError" { code = 12 }
+                else if nm == "InvalidModificationError" { code = 13 }
+                else if nm == "NamespaceError" { code = 14 }
+                else if nm == "InvalidAccessError" { code = 15 }
+                else if nm == "TypeMismatchError" { code = 17 }
+                else if nm == "SecurityError" { code = 18 }
+                else if nm == "NetworkError" { code = 19 }
+                else if nm == "AbortError" { code = 20 }
+                else if nm == "URLMismatchError" { code = 21 }
+                else if nm == "QuotaExceededError" { code = 22 }
+                else if nm == "TimeoutError" { code = 23 }
+                else if nm == "InvalidNodeTypeError" { code = 24 }
+                else if nm == "DataCloneError" { code = 25 }
+                return Ok(makeDomException(vm, &nm, &msg, code))
+            }
+            if hostId == HF_SHEET_INSERT {
+                if !js_value.isObj(thisVal) { return Err(vm.makeError("TypeError", "Invalid stylesheet")) }
+                let ruleRaw = vm.valToStr(argAt(args, 0))
+                let pr = isValidRuleSingle(&ruleRaw)
+                if !pr.ok {
+                    return Err(makeDomException(vm, "SyntaxError", "Failed to execute 'insertRule': invalid CSS rule.", 12))
+                }
+                let rulesVal = vm.heap.getProp(js_value.asIdx(thisVal), vm.heap.internProp("cssRules"))
+                if !js_value.isObj(rulesVal) || vm.heap.objects[int(js_value.asIdx(rulesVal))].kind != js_value.OBJ_ARRAY {
+                    return Err(vm.makeError("TypeError", "Invalid cssRules list"))
+                }
+                let roi = int(js_value.asIdx(rulesVal))
+                let curLen = len(vm.heap.objects[roi].elements)
+                var idx = 0
+                if len(args) >= 2 && args[1] != js_value.JS_UNDEF {
+                    let nf = vm.toNumber(args[1])
+                    if nf.isNaN() || nf.isInf() { idx = 0 }
+                    else if nf < 0.0f || nf > float(curLen) {
+                        return Err(makeDomException(vm, "IndexSizeError", "Index exceeds cssRules length", 1))
+                    } else { idx = int(nf.trunc()) }
+                }
+                if idx < 0 || idx > curLen { return Err(makeDomException(vm, "IndexSizeError", "Index exceeds cssRules length", 1)) }
+                let rObj = vm.heap.newPlainObj(vm.objectProtoIdx)
+                vm.heap.setProp(rObj, vm.heap.internProp("selectorText"), vm.heap.newStr(&pr.sel))
+                vm.heap.setProp(rObj, vm.heap.internProp("cssText"), vm.heap.newStr(&pr.cssTxt))
+                vm.heap.setProp(rObj, vm.heap.internProp("type"), js_value.valInt(i32(pr.rType)))
+                var nextEls: []js_value.JsVal = withCapacity(curLen + 1)
+                for k in 0..idx { append(mut &nextEls, vm.heap.objects[roi].elements[k]) }
+                append(mut &nextEls, js_value.valObj(rObj))
+                for k in idx..curLen { append(mut &nextEls, vm.heap.objects[roi].elements[k]) }
+                vm.heap.objects[roi].elements = nextEls
+                return Ok(js_value.valInt(i32(idx)))
+            }
+            if hostId == HF_SHEET_DELETE {
+                if !js_value.isObj(thisVal) { return Err(vm.makeError("TypeError", "Invalid stylesheet")) }
+                let rulesVal = vm.heap.getProp(js_value.asIdx(thisVal), vm.heap.internProp("cssRules"))
+                if !js_value.isObj(rulesVal) || vm.heap.objects[int(js_value.asIdx(rulesVal))].kind != js_value.OBJ_ARRAY {
+                    return Err(vm.makeError("TypeError", "Invalid cssRules list"))
+                }
+                let roi = int(js_value.asIdx(rulesVal))
+                let curLen = len(vm.heap.objects[roi].elements)
+                let nf = if len(args) > 0 && args[0] != js_value.JS_UNDEF { vm.toNumber(args[0]) } else { 0.0f }
+                var idx = 0
+                if nf.isNaN() || nf.isInf() { idx = 0 }
+                else if nf < 0.0f || nf >= float(curLen) {
+                    return Err(makeDomException(vm, "IndexSizeError", "Index exceeds cssRules length", 1))
+                } else { idx = int(nf.trunc()) }
+                if idx < 0 || idx >= curLen { return Err(makeDomException(vm, "IndexSizeError", "Index exceeds cssRules length", 1)) }
+                var nextEls: []js_value.JsVal = withCapacity(curLen - 1)
+                for k in 0..curLen { if k != idx { append(mut &nextEls, vm.heap.objects[roi].elements[k]) } }
+                vm.heap.objects[roi].elements = nextEls
+                return Ok(js_value.JS_UNDEF)
+            }
+            if hostId == HF_IMPL_CREATE_HTML {
+                let d = env.arena.allocDocument()
+                let dt = env.arena.allocDoctype(env.arena.allocMutStr("DOCTYPE html"))
+                env.arena.appendChild(d, dt)
+                let htmlN = env.arena.allocElement(dom.TAG_HTML, u16(0))
+                env.arena.appendChild(d, htmlN)
+                let headN = env.arena.allocElement(dom.TAG_HEAD, u16(0))
+                env.arena.appendChild(htmlN, headN)
+                if len(args) > 0 && args[0] != js_value.JS_UNDEF {
+                    let titleN = env.arena.allocElement(dom.TAG_TITLE, u16(0))
+                    let tStr = vm.valToStr(args[0])
+                    if len(tStr) > 0 {
+                        let tn = env.arena.allocText(env.arena.allocMutStr(&tStr))
+                        env.arena.appendChild(titleN, tn)
+                    }
+                    env.arena.appendChild(headN, titleN)
+                }
+                let bodyN = env.arena.allocElement(dom.TAG_BODY, u16(0))
+                env.arena.appendChild(htmlN, bodyN)
+                return Ok(js_value.valDomNode(d))
+            }
+            if hostId == HF_IMPL_CREATE_DOC {
+                let d = env.arena.allocDocument()
+                if len(args) >= 3 && js_value.isDomNode(args[2]) {
+                    env.arena.appendChild(d, js_value.asIdx(args[2]))
+                }
+                if len(args) >= 2 && !js_value.isNullish(args[1]) {
+                    let qn = vm.valToStr(args[1])
+                    if len(qn) > 0 {
+                        let tag = env.arena.internTag(&qn)
+                        let el = env.arena.allocElement(tag, u16(0))
+                        env.arena.appendChild(d, el)
+                    }
+                }
+                return Ok(js_value.valDomNode(d))
+            }
+            if hostId == HF_IMPL_CREATE_DT {
+                let qn = vm.valToStr(argAt(args, 0))
+                let pubId = if len(args) >= 2 && args[1] != js_value.JS_UNDEF { vm.valToStr(args[1]) } else { "" }
+                let sysId = if len(args) >= 3 && args[2] != js_value.JS_UNDEF { vm.valToStr(args[2]) } else { "" }
+                let dtStr = if len(pubId) > 0 || len(sysId) > 0 {
+                    "DOCTYPE " + qn + " \"" + pubId + "\" \"" + sysId + "\""
+                } else {
+                    "DOCTYPE " + qn
+                }
+                let dt = env.arena.allocDoctype(env.arena.allocMutStr(&dtStr))
+                return Ok(js_value.valDomNode(dt))
+            }
+            if hostId == HF_IMPL_HAS_FEAT {
+                return Ok(js_value.JS_TRUE)
             }
             if hostId == HF_MEDIA_SRC_CTOR {
                 let msId = len(env.mediaSources)
@@ -6921,6 +7380,34 @@ fn registerGlobalWebApis(vm: mut &js_vm.JsVm, docId: u32) {
     let _sc = vm.registerNativeFn("structuredClone", HF_STRUCTURED_CLONE)
     let _bc = vm.registerNativeFn("BroadcastChannel", HF_BROADCAST_CTOR)
 
+    // CSS namespace (CSS.supports / CSS.escape) & DOMException constants
+    let cssObj = vm.heap.newPlainObj(vm.objectProtoIdx)
+    vm.heap.setProp(cssObj, vm.heap.internProp("supports"), vm.makeHostNativeFn(HF_CSS_SUPPORTS))
+    vm.heap.setProp(cssObj, vm.heap.internProp("escape"), vm.makeHostNativeFn(HF_CSS_ESCAPE))
+    vm.heap.setProp(g, vm.heap.internProp("CSS"), js_value.valObj(cssObj))
+
+    let domExcCtor = vm.registerNativeFn("DOMException", HF_DOM_EXC_CTOR)
+    let dei = js_value.asIdx(domExcCtor)
+    let domExcProto = vm.heap.newPlainObj(vm.errorProtoIdx)
+    vm.heap.setProp(dei, vm.heap.internProp("prototype"), js_value.valObj(domExcProto))
+    vm.heap.setProp(domExcProto, vm.heap.internProp("constructor"), domExcCtor)
+    vm.heap.setProp(domExcProto, vm.heap.internProp("name"), vm.heap.newStr("DOMException"))
+    let domExcNames: []str = [
+        "INDEX_SIZE_ERR", "HIERARCHY_REQUEST_ERR", "WRONG_DOCUMENT_ERR", "INVALID_CHARACTER_ERR",
+        "NO_MODIFICATION_ALLOWED_ERR", "NOT_FOUND_ERR", "NOT_SUPPORTED_ERR", "INUSE_ATTRIBUTE_ERR",
+        "INVALID_STATE_ERR", "SYNTAX_ERR", "INVALID_MODIFICATION_ERR", "NAMESPACE_ERR",
+        "INVALID_ACCESS_ERR", "TYPE_MISMATCH_ERR", "SECURITY_ERR", "NETWORK_ERR",
+        "ABORT_ERR", "URL_MISMATCH_ERR", "QUOTA_EXCEEDED_ERR", "TIMEOUT_ERR",
+        "INVALID_NODE_TYPE_ERR", "DATA_CLONE_ERR"
+    ]
+    let domExcCodes: []int = [1, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19, 20, 21, 22, 23, 24, 25]
+    for ci in 0..len(domExcNames) {
+        let pid = vm.heap.internProp(&domExcNames[ci])
+        let cv = js_value.valInt(i32(domExcCodes[ci]))
+        vm.heap.setProp(dei, pid, cv)
+        vm.heap.setProp(domExcProto, pid, cv)
+    }
+
     // HTMLElement base constructor with prototype so `class Foo extends HTMLElement {}` works!
     let htmlElemCtor = vm.registerNativeFn("HTMLElement", HF_HTML_ELEM_CTOR)
     let htmlElemProto = vm.heap.newPlainObj(vm.objectProtoIdx)
@@ -6939,6 +7426,14 @@ fn newWebRuntimeCore(brokers: []net_broker.NetBroker, netFd: int, pageUrl: &str)
     var vm = js_vm.newVm()
     vm.virtualClockMs = 0
     registerGlobalWebApis(mut &vm, pr.docId)
+    let sheetProto = vm.heap.newPlainObj(vm.objectProtoIdx)
+    vm.heap.setProp(sheetProto, vm.heap.internProp("insertRule"), vm.makeHostNativeFn(HF_SHEET_INSERT))
+    vm.heap.setProp(sheetProto, vm.heap.internProp("deleteRule"), vm.makeHostNativeFn(HF_SHEET_DELETE))
+    let domImpl = vm.heap.newPlainObj(vm.objectProtoIdx)
+    vm.heap.setProp(domImpl, vm.heap.internProp("createHTMLDocument"), vm.makeHostNativeFn(HF_IMPL_CREATE_HTML))
+    vm.heap.setProp(domImpl, vm.heap.internProp("createDocument"), vm.makeHostNativeFn(HF_IMPL_CREATE_DOC))
+    vm.heap.setProp(domImpl, vm.heap.internProp("createDocumentType"), vm.makeHostNativeFn(HF_IMPL_CREATE_DT))
+    vm.heap.setProp(domImpl, vm.heap.internProp("hasFeature"), vm.makeHostNativeFn(HF_IMPL_HAS_FEAT))
 
     let env = WebEnv{
         arena: arena, events: events.newEventRegistry(), broker: brokers,
@@ -6949,6 +7444,9 @@ fn newWebRuntimeCore(brokers: []net_broker.NetBroker, netFd: int, pageUrl: &str)
         historyEntries: [HistoryEntry{url: pageUrl.clone(), state: js_value.JS_NULL}],
         historyIdx: 0, sessionStore: newSecureMap[str, str](),
         domExpandos: newFastMap[u32, FastMap[u32, js_value.JsVal]](),
+        styleSheets: newFastMap[u32, js_value.JsVal](),
+        sheetProtoIdx: sheetProto,
+        domImplObj: js_value.valObj(domImpl),
         customElements: newSecureMap[str, js_value.JsVal](),
         upgradedNodes: newFastMap[u32, bool](), fragNodes: newFastMap[u32, bool](),
         formValues: newFastMap[u32, str](), formChecked: newFastMap[u32, bool](),
@@ -7073,6 +7571,7 @@ pub fn (rt: mut &WebRuntime) loadHtml(htmlBytes: &[byte], pageUrl: &str): html5.
     e.hostTasks = []; e.hostTaskHead = 0
     e.cryptoKeys = []; e.abortSignals = []; e.formDatas = []; e.blobs = []
     e.fileReaders = []; e.broadcastChannels = []
+    e.styleSheets = newFastMap[u32, js_value.JsVal]()
     e.idbDbs = []; e.idbReqs = []; e.idbTxs = []; e.idbStores = []; e.idbIndexes = []; e.idbCursors = []
     e.csp = security.emptyCsp(&e.origin)
     e.referrerPolicy = "strict-origin-when-cross-origin"
@@ -7554,6 +8053,14 @@ fn (rt: mut &WebRuntime) collectLiveDomRoots(): []u32 {
     for i in 0..e.domExpandos.size() {
         let m = e.domExpandos.valAt(i)
         for k in 0..m.size() { append(mut &rt.vm.timerCallbacks, m.valAt(k)) }
+    }
+    append(mut &domSlots, e.sheetProtoIdx)
+    append(mut &rt.vm.timerCallbacks, e.domImplObj)
+    for i in 0..e.styleSheets.size() {
+        let sid = e.styleSheets.keyAt(i)
+        if int(sid) < len(e.arena.nodes) && e.arena.nodes[int(sid)].parent != dom.NONE_NODE {
+            append(mut &rt.vm.timerCallbacks, e.styleSheets.valAt(i))
+        }
     }
     for i in 0..len(e.historyEntries) { append(mut &rt.vm.timerCallbacks, e.historyEntries[i].state) }
     for i in 0..len(e.xhrs) { append(mut &domSlots, e.xhrs[i].objIdx) }
