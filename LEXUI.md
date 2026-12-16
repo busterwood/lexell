@@ -52,60 +52,6 @@ Switching from Obsidian to Nordic Paper changes the look of an app without resta
   <img alt="With app-specific palettes, each app decides how to restyle itself. In LexUI, the host selects from a shared catalog and apps can adapt their custom styles." src="lexell/docs/charts/lexui-themes-light.svg">
 </picture>
 
-### What goes over the wire?
-
-The protocol is a vocabulary for **describing and updating a live interface**, not a language for writing the app itself. The [wire codec](lexui/host/protocol_wire.lxl) batches binary operations into frames. Most updates and events refer to a specific element by ID, so changing a label doesn't mean rebuilding the window.
-
-| Direction | Example commands | What they do |
-|---|---|---|
-| App → host | `Mount`, `Move`, `Unmount` | Add, reorder, or remove elements in the host's tree. A `Mount` carries the element kind, its place in the tree, and sizing rules. |
-| App → host | `DefineStyle`, `PatchBox`, `PatchText`, `PatchScroll` | Define a style or change an existing element's layout, text, or scroll settings. |
-| App → host | `PatchCanvas`, `PatchImageBlob`, `BindKeys` | Supply a vector draw list or an image, or register shortcuts for the host to handle. |
-| App → host | `OpenWindow`, `SetFocus`, `SetTheme` | Ask the host to open a window, focus a control, or switch its active theme. |
-| Host → app | `Action`, `InputChanged`, `Shortcut` | Report what the user did, such as clicking a control, editing a field, or invoking a bound shortcut. |
-| Host → app | `SurfaceInfo`, `VirtualRange` | Report the surface size, scale, and theme, or ask the app for the rows that fit the viewport plus a buffer. |
-| App ↔ host | `TermWriteVt` / `TermEvent` | Write VT bytes into an embedded terminal pane and receive terminal events. That stream belongs to the pane; it doesn't describe the rest of the UI. |
-| App ↔ host | `SetRoute` / `Navigate`, `StepUpAuth` / `AuthRefresh` | Exchange navigation and authentication messages for native remote sessions. |
-| Controller ↔ host | `InspectReq` / `InspectDump`, `InjectInput`, `SetViewport` | Inspect the retained tree and drive the host through its control socket. Injected input is for automation; ordinary apps receive input events. |
-
-**What's deliberately not in the app protocol:**
-
-- **No app logic or callbacks sent to the host.** The host can edit text and detect a click, but it doesn't know how to filter logs or save an invoice. The app does that when it receives the event.
-- **No HTML, CSS, JavaScript, or window screenshots needed to describe a view.** The app sends layout rules, not the final position of every widget. `PatchCanvas` can still carry coordinates *inside a chart*, and images are supported as content. Neither is a substitute for the control tree.
-- **No opcode for every widget.** There is no `MountDatePicker` or `MountCombobox`. The [widget library](lexui/client/lexui_widgets.lxl) builds these from boxes, inputs, scrolling regions, and overlays; the app side owns the calendar or selection state. A primitive belongs in the host when it needs fast local interaction, platform integration, or rendering support. See [Spec 07's design rule](lexui/specs/07.md#1-host-primitives-vs-client-compositions).
-
-#### Example: filtering a log viewer
-
-These exchanges use real operation names in readable form, not literal wire syntax. Setup, styles, and fields unrelated to the example are omitted.
-
-```text
-App  → Host  Mount(id=10, parent=0,  kind=Box)                  // root column
-App  → Host  Mount(id=11, parent=10, kind=Input, width=Grow)
-App  → Host  Mount(id=12, parent=10, kind=Text,  width=Fit)
-App  → Host  PatchText(id=12, text="128 matches")
-
-             Host lays out and draws the tree.
-             User types “error”; host edits the field and moves the caret locally.
-
-Host → App   InputChanged(id=11, committed=false, text="error", editSeq=5)
-App  → Host  PatchText(id=12, text="3 matches")
-```
-
-The edit event describes the field's value, not just a key press. The app decides what `error` means and updates the count. The host keeps the input and its caret as they are; the unchanged controls don't need to be mounted again.
-
-A large result list adds another kind of exchange. The app describes the list's size, but the host knows how many rows actually fit:
-
-```text
-App  → Host  Mount(id=13, parent=10, kind=Scroll, height=Grow)
-App  → Host  PatchScroll(id=13, totalItems=1000000, rowHPt=24)
-Host → App   VirtualRange(scrollId=13, firstRow=0, visibleCount=20, overscan=20)
-App  → Host  Mount(id=100, parent=13, kind=Text, height=Fixed(24))  // row 0
-App  → Host  PatchText(id=100, text="09:41 Service started")
-             … remaining rows in the requested range …
-```
-
-Here the app builds rows 0–39, not a million elements. As the viewport moves, the host reports the new range and the app can keep the overlapping rows and send just the changes.
-
 ## Test the interface without watching the screen
 
 **The problem:** A UI test that clicks a fixed coordinate, sleeps, and compares a screenshot is hard to interpret and easy to break with a theme or window-size change.
@@ -152,3 +98,57 @@ Open **Commands → Jump to Row #42000** to see a virtual table jump deep into a
 *Workbench puts three kinds of UI in one host-rendered window: a virtual table, a vector chart, and a terminal pane.*
 
 Start with the [Workbench source](lexui/apps/lexui_workbench.lxl), [client SDK](lexui/client/lexui.lxl), or [composite widgets](lexui/client/lexui_widgets.lxl). See the [developer notes](lexui/README.md) for platform support and tests, or [Spec 07](lexui/specs/07.md) for the design boundary between host primitives and app-built controls.
+
+## What goes over the wire?
+
+The protocol is a vocabulary for **describing and updating a live interface**, not a language for writing the app itself. The [wire codec](lexui/host/protocol_wire.lxl) batches binary operations into frames. Most updates and events refer to a specific element by ID, so changing a label doesn't mean rebuilding the window.
+
+| Direction | Example commands | What they do |
+|---|---|---|
+| App → host | `Mount`, `Move`, `Unmount` | Add, reorder, or remove elements in the host's tree. A `Mount` carries the element kind, its place in the tree, and sizing rules. |
+| App → host | `DefineStyle`, `PatchBox`, `PatchText`, `PatchScroll` | Define a style or change an existing element's layout, text, or scroll settings. |
+| App → host | `PatchCanvas`, `PatchImageBlob`, `BindKeys` | Supply a vector draw list or an image, or register shortcuts for the host to handle. |
+| App → host | `OpenWindow`, `SetFocus`, `SetTheme` | Ask the host to open a window, focus a control, or switch its active theme. |
+| Host → app | `Action`, `InputChanged`, `Shortcut` | Report what the user did, such as clicking a control, editing a field, or invoking a bound shortcut. |
+| Host → app | `SurfaceInfo`, `VirtualRange` | Report the surface size, scale, and theme, or ask the app for the rows that fit the viewport plus a buffer. |
+| App ↔ host | `TermWriteVt` / `TermEvent` | Write VT bytes into an embedded terminal pane and receive terminal events. That stream belongs to the pane; it doesn't describe the rest of the UI. |
+| App ↔ host | `SetRoute` / `Navigate`, `StepUpAuth` / `AuthRefresh` | Exchange navigation and authentication messages for native remote sessions. |
+| Controller ↔ host | `InspectReq` / `InspectDump`, `InjectInput`, `SetViewport` | Inspect the retained tree and drive the host through its control socket. Injected input is for automation; ordinary apps receive input events. |
+
+**What's deliberately not in the app protocol:**
+
+- **No app logic or callbacks sent to the host.** The host can edit text and detect a click, but it doesn't know how to filter logs or save an invoice. The app does that when it receives the event.
+- **No HTML, CSS, JavaScript, or window screenshots needed to describe a view.** The app sends layout rules, not the final position of every widget. `PatchCanvas` can still carry coordinates *inside a chart*, and images are supported as content. Neither is a substitute for the control tree.
+- **No opcode for every widget.** There is no `MountDatePicker` or `MountCombobox`. The [widget library](lexui/client/lexui_widgets.lxl) builds these from boxes, inputs, scrolling regions, and overlays; the app side owns the calendar or selection state. A primitive belongs in the host when it needs fast local interaction, platform integration, or rendering support. See [Spec 07's design rule](lexui/specs/07.md#1-host-primitives-vs-client-compositions).
+
+### Example: filtering a log viewer
+
+These exchanges use real operation names in readable form, not literal wire syntax. Setup, styles, and fields unrelated to the example are omitted.
+
+```text
+App  → Host  Mount(id=10, parent=0,  kind=Box)                  // root column
+App  → Host  Mount(id=11, parent=10, kind=Input, width=Grow)
+App  → Host  Mount(id=12, parent=10, kind=Text,  width=Fit)
+App  → Host  PatchText(id=12, text="128 matches")
+
+             Host lays out and draws the tree.
+             User types “error”; host edits the field and moves the caret locally.
+
+Host → App   InputChanged(id=11, committed=false, text="error", editSeq=5)
+App  → Host  PatchText(id=12, text="3 matches")
+```
+
+The edit event describes the field's value, not just a key press. The app decides what `error` means and updates the count. The host keeps the input and its caret as they are; the unchanged controls don't need to be mounted again.
+
+A large result list adds another kind of exchange. The app describes the list's size, but the host knows how many rows actually fit:
+
+```text
+App  → Host  Mount(id=13, parent=10, kind=Scroll, height=Grow)
+App  → Host  PatchScroll(id=13, totalItems=1000000, rowHPt=24)
+Host → App   VirtualRange(scrollId=13, firstRow=0, visibleCount=20, overscan=20)
+App  → Host  Mount(id=100, parent=13, kind=Text, height=Fixed(24))  // row 0
+App  → Host  PatchText(id=100, text="09:41 Service started")
+             … remaining rows in the requested range …
+```
+
+Here the app builds rows 0–39, not a million elements. As the viewport moves, the host reports the new range and the app can keep the overlapping rows and send just the changes.
