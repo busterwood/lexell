@@ -1282,6 +1282,12 @@ fn (p: mut &Parser) resolveUpval(fi: int, name: &str): int {
                 return int(p.addUpvalDesc(fi, u32(0x80000000) | u32(p.fns[parent].locals[sIdx].reg))) | 0x40000000
             }
         }
+        if name == "arguments" && !p.fns[parent].isScript && (p.fns[parent].flags & js_value.FUNC_FLAG_ARROW) == u16(0) {
+            let argsReg = byte(1 + int(p.fns[parent].paramCount) + (if (p.fns[parent].flags & js_value.FUNC_FLAG_REST) != u16(0) { 1 } else { 0 }))
+            if p.fns[parent].locals[locIdx].reg == argsReg {
+                p.fns[parent].flags |= js_value.FUNC_FLAG_ARGS
+            }
+        }
         p.fns[parent].locals[locIdx].isCaptured = true
         return int(p.addUpvalDesc(fi, u32(0x80000000) | u32(p.fns[parent].locals[locIdx].reg)))
     }
@@ -1298,6 +1304,12 @@ fn (p: mut &Parser) resolveIdent(h: mut &js_value.JsHeap, src: &[byte], t: Token
     let fi = p.curFn
     let locIdx = p.findLocalIn(fi, &name)
     if locIdx >= 0 {
+        if name == "arguments" && !p.fns[fi].isScript && (p.fns[fi].flags & js_value.FUNC_FLAG_ARROW) == u16(0) {
+            let argsReg = byte(1 + int(p.fns[fi].paramCount) + (if (p.fns[fi].flags & js_value.FUNC_FLAG_REST) != u16(0) { 1 } else { 0 }))
+            if p.fns[fi].locals[locIdx].reg == argsReg {
+                p.fns[fi].flags |= js_value.FUNC_FLAG_ARGS
+            }
+        }
         if p.fns[fi].locals[locIdx].isSpilled {
             let cIdx = p.addSpanStrConst(h, src, t.start, t.length, t.hasEscape)
             return LVal{kind: LV_PROP, reg: byte(0), objReg: p.fns[fi].locals[locIdx].reg, keyReg: byte(0), idx: cIdx}
@@ -1566,8 +1578,64 @@ fn (p: mut &Parser) tryLazyPreScan(h: mut &js_value.JsHeap, src: &[byte], namePr
     return protoIdx
 }
 
+fn (p: mut &Parser) hoistDestructNames(src: &[byte], closeKind: byte) {
+    // Best-effort extraction of top-level destructuring binding identifiers (`const {a, b: c} = ...`, `const [x, y] = ...`)
+    p.nextToken(src)
+    while p.tok.kind != closeKind && p.tok.kind != TK_EOF && !p.hasErr {
+        let k = p.tok.kind
+        if k == TK_SPREAD { p.nextToken(src); continue }
+        if k == TK_LBRACE { p.hoistDestructNames(src, TK_RBRACE); continue }
+        if k == TK_LBRACK { p.hoistDestructNames(src, TK_RBRACK); continue }
+        if k == TK_IDENT {
+            let nm = tokStr(src, p.tok)
+            p.nextToken(src)
+            if p.tok.kind == TK_COLON {
+                p.nextToken(src)
+                if p.tok.kind == TK_IDENT {
+                    let alias = tokStr(src, p.tok)
+                    let _r = p.declareVarLocal(&alias)
+                    p.nextToken(src)
+                } else if p.tok.kind == TK_LBRACE {
+                    p.hoistDestructNames(src, TK_RBRACE)
+                } else if p.tok.kind == TK_LBRACK {
+                    p.hoistDestructNames(src, TK_RBRACK)
+                }
+            } else {
+                let _r = p.declareVarLocal(&nm)
+            }
+            if p.tok.kind == TK_ASSIGN {
+                // Skip default value until ',' or closeKind
+                p.nextToken(src)
+                while p.tok.kind != TK_COMMA && p.tok.kind != closeKind && p.tok.kind != TK_EOF && !p.hasErr {
+                    let dk = p.tok.kind
+                    if dk == TK_LBRACE || dk == TK_LPAREN || dk == TK_LBRACK {
+                        let oCh = if dk == TK_LBRACE { byte(123) } else if dk == TK_LPAREN { byte(40) } else { byte(91) }
+                        let cCh = if dk == TK_LBRACE { byte(125) } else if dk == TK_LPAREN { byte(41) } else { byte(93) }
+                        let sk = p.fastSkipBalanced(src, p.tok.start, p.tok.line, oCh, cCh, false)
+                        if !sk.ok { return }
+                        p.pos = sk.endPos; p.line = sk.endLine; p.nextToken(src); continue
+                    }
+                    if dk == TK_TMPL_HEAD { p.skipTemplateFromHead(src); continue }
+                    p.nextToken(src)
+                }
+            }
+            if p.tok.kind == TK_COMMA { p.nextToken(src) }
+            continue
+        }
+        if k == TK_LPAREN {
+            let sk = p.fastSkipBalanced(src, p.tok.start, p.tok.line, byte(40), byte(41), false)
+            if !sk.ok { return }
+            p.pos = sk.endPos; p.line = sk.endLine; p.nextToken(src); continue
+        }
+        if k == TK_TMPL_HEAD { p.skipTemplateFromHead(src); continue }
+        p.nextToken(src)
+    }
+    if p.tok.kind == closeKind { p.nextToken(src) }
+}
+
 fn (p: mut &Parser) hoistFunctionDecls(src: &[byte]) {
     let mark = p.saveMark()
+    let hoistVars = !p.fns[p.curFn].isScript
     var allowsRegex = true
     var prevWasCtrl = false
     var prevWasDot = false
@@ -1591,12 +1659,66 @@ fn (p: mut &Parser) hoistFunctionDecls(src: &[byte]) {
             let _re = p.lexRegexLiteral(src)
             allowsRegex = false; prevWasCtrl = false; prevWasDot = false; continue
         }
-        if k == TK_FUNCTION && !prevWasDot {
+        if (k == TK_FUNCTION || (hoistVars && k == TK_CLASS)) && !prevWasDot {
             p.nextToken(src)
-            if p.tok.kind == TK_STAR { p.nextToken(src) }
+            if k == TK_FUNCTION && p.tok.kind == TK_STAR { p.nextToken(src) }
             if p.tok.kind == TK_IDENT { let nm = tokStr(src, p.tok); let _r = p.declareVarLocal(&nm) }
             allowsRegex = false; prevWasCtrl = false; prevWasDot = false
             p.nextToken(src); continue
+        }
+        if hoistVars && !prevWasDot && (k == TK_VAR || k == TK_LET || k == TK_CONST) {
+            // Pre-declare top-level var/let/const bindings in this function scope so earlier
+            // closures (e.g. Webpack 5 `n.d(t, { A: () => re })`) capture them as upvalues
+            // instead of resolving them as globals!
+            p.nextToken(src)
+            while p.tok.kind != TK_EOF && p.tok.kind != TK_RBRACE && !p.hasErr {
+                if p.tok.kind == TK_IDENT {
+                    let nm = tokStr(src, p.tok)
+                    let _r = p.declareVarLocal(&nm)
+                    p.nextToken(src)
+                } else if p.tok.kind == TK_LBRACE {
+                    p.hoistDestructNames(src, TK_RBRACE)
+                } else if p.tok.kind == TK_LBRACK {
+                    p.hoistDestructNames(src, TK_RBRACK)
+                } else {
+                    break
+                }
+                if p.tok.kind == TK_ASSIGN {
+                    p.nextToken(src)
+                    var ar = true
+                    var pCtrl = false
+                    var pDot = false
+                    while p.tok.kind != TK_EOF && p.tok.kind != TK_RBRACE && p.tok.kind != TK_SEMI && p.tok.kind != TK_COMMA && !p.hasErr {
+                        let ik = p.tok.kind
+                        if p.tok.hadNewline && !ar && (ik == TK_VAR || ik == TK_LET || ik == TK_CONST || ik == TK_FUNCTION || ik == TK_CLASS || ik == TK_RETURN || ik == TK_IF || ik == TK_FOR || ik == TK_WHILE || ik == TK_SWITCH || ik == TK_TRY || ik == TK_THROW) {
+                            break
+                        }
+                        if ik == TK_LBRACE || ik == TK_LPAREN || ik == TK_LBRACK {
+                            let oCh = if ik == TK_LBRACE { byte(123) } else if ik == TK_LPAREN { byte(40) } else { byte(91) }
+                            let cCh = if ik == TK_LBRACE { byte(125) } else if ik == TK_LPAREN { byte(41) } else { byte(93) }
+                            let wCtrl = ik == TK_LPAREN && pCtrl && !pDot
+                            let sk = p.fastSkipBalanced(src, p.tok.start, p.tok.line, oCh, cCh, false)
+                            if !sk.ok { break }
+                            p.pos = sk.endPos; p.line = sk.endLine; p.nextToken(src)
+                            ar = (ik == TK_LBRACE) || wCtrl
+                            pCtrl = false; pDot = false; continue
+                        }
+                        if ik == TK_TMPL_HEAD { p.skipTemplateFromHead(src); ar = false; pCtrl = false; pDot = false; continue }
+                        if (ik == TK_SLASH || ik == TK_SLASH_EQ) && ar { let _re = p.lexRegexLiteral(src); ar = false; pCtrl = false; pDot = false; continue }
+                        pCtrl = !pDot && (ik == TK_IF || ik == TK_WHILE || ik == TK_FOR)
+                        ar = if pDot { false } else { tokAllowsRegexAfter(src, p.tok) }
+                        pDot = ik == TK_DOT
+                        p.nextToken(src)
+                    }
+                }
+                if p.tok.kind == TK_COMMA {
+                    p.nextToken(src)
+                    continue
+                }
+                break
+            }
+            allowsRegex = true; prevWasCtrl = false; prevWasDot = false
+            continue
         }
         prevWasCtrl = !prevWasDot && (k == TK_IF || k == TK_WHILE || k == TK_FOR || (k == TK_IDENT && tokEq(src, p.tok, "with")))
         allowsRegex = if prevWasDot { false } else { tokAllowsRegexAfter(src, p.tok) }
@@ -1653,6 +1775,9 @@ fn (p: mut &Parser) parseParamList(src: &[byte]): []DestructParam {
     if hasRest {
         p.fns[p.curFn].flags |= js_value.FUNC_FLAG_REST
         let _rr = p.declareLocal(&restName, false)
+    }
+    if !p.fns[p.curFn].isScript && (p.fns[p.curFn].flags & js_value.FUNC_FLAG_ARROW) == u16(0) && p.findLocalIn(p.curFn, "arguments") < 0 {
+        let _ar = p.declareLocal("arguments", false)
     }
     return dparams
 }
