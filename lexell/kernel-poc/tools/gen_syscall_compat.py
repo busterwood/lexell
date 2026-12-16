@@ -53,7 +53,6 @@ NATIVE_DESCRIPTIONS = {
     "SYS_LEXELL_BLK3_ATTACH": "Attach a generic Ring-3 block backend to the Ring-3 block frontend.",
     "SYS_LEXELL_BLK3_KICK": "Kick/poll the generic Ring-3 block frontend.",
     "SYS_LEXELL_TTY_INJECT": "Inject a byte into the TTY (used by Ring-3 HID drivers).",
-    "SYS_LEXELL_INPUT_PUSH": "Push a batch of 16-byte input events into /dev/input0 (Ring-3 HID drivers).",
 }
 
 # Additional guidance for unsupported Linux calls. The default behavior for an

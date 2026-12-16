@@ -31,7 +31,7 @@ import "./uart"
 import "./wlm"
 import "./sched"
 import "./vfs"
-import "./kbd"
+import "./ps2"
 import "./fb"
 import "./uaccess"
 import "./iommu"
@@ -1522,22 +1522,25 @@ fn runSteps9to16(
     }
 
     if step == 14 {
-        // Phase 20: CoreKbd.translateScancode (Shift, Ctrl-C, Enter, Backspace, symbols) & CoreFb.glyphRow
-        var k = kbd.CoreKbd{shiftHeld: false, ctrlHeld: false, e0Prefix: false, pad: [0; 5], keysRead: 0}
-        if k.translateScancode(0x1e) != byte('a') { return 1401 }
-        if k.translateScancode(0x9e) != 0 { return 1402 } // break ignored
-        if k.translateScancode(0x2a) != 0 { return 1403 } // LShift make
-        if k.translateScancode(0x1e) != byte('A') { return 1404 }
-        if k.translateScancode(0x02) != byte('!') { return 1405 } // Shift+1
-        if k.translateScancode(0x35) != byte('?') { return 1406 } // Shift+/
-        if k.translateScancode(0xaa) != 0 { return 1407 } // LShift break
-        if k.translateScancode(0x02) != byte('1') { return 1408 }
-        if k.translateScancode(0x1d) != 0 { return 1409 } // LCtrl make
-        if k.translateScancode(0x2e) != 0x03 { return 1410 } // Ctrl-C
-        if k.translateScancode(0x9d) != 0 { return 1411 } // LCtrl break
-        if k.translateScancode(0x1c) != byte('\\n') { return 1412 } // Enter
-        if k.translateScancode(0x0e) != 0x08 { return 1413 } // Backspace
-        if k.keysRead != 8 { return 1414 }
+        // Phase 20: CorePs2 raw byte ring (push/pop/wrap/overflow) & CoreFb.glyphRow
+        var ps2r = ps2.CorePs2{head: 0, tail: 0, mouseHasWheel: 1, pad: [0; 7], buf: [0; 128]}
+        if ps2.hasData(&ps2r) { return 1401 }
+        ps2.pushPair(mut &ps2r, ps2.PS2_SRC_KBD, 0x1e)
+        ps2.pushPair(mut &ps2r, ps2.PS2_SRC_MOUSE4, 0x08)
+        if !ps2.hasData(&ps2r) { return 1402 }
+        var s0: byte = 0
+        var b0: byte = 0
+        if !ps2.popPair(mut &ps2r, mut &s0, mut &b0) || s0 != ps2.PS2_SRC_KBD || b0 != 0x1e { return 1403 }
+        if !ps2.popPair(mut &ps2r, mut &s0, mut &b0) || s0 != ps2.PS2_SRC_MOUSE4 || b0 != 0x08 { return 1404 }
+        if ps2.hasData(&ps2r) || ps2.popPair(mut &ps2r, mut &s0, mut &b0) { return 1405 }
+        // Fill past 64-pair capacity and verify wraparound & drop-on-full
+        for i in 0..70 {
+            ps2.pushPair(mut &ps2r, byte(i & 1), byte(i))
+        }
+        for i in 0..64 {
+            if !ps2.popPair(mut &ps2r, mut &s0, mut &b0) || s0 != byte(i & 1) || b0 != byte(i) { return 1406 }
+        }
+        if ps2.hasData(&ps2r) { return 1407 }
 
         var fbInst = core0.fb
         if fb.CoreFb.glyphRow(byte(' '), 0) != 0x00 { return 1420 }
@@ -2887,7 +2890,7 @@ int main(int argc, char **argv) {
     _Static_assert(offsetof(struct __CORE_TYPE__, f_inCommitSection) == 149, "CoreLocal.inCommitSection != 149");
     _Static_assert(offsetof(struct __CORE_TYPE__, f_padRec) == 150, "CoreLocal.padRec != 150");
     _Static_assert(offsetof(struct __CORE_TYPE__, f_peerTableVa) == 336, "CoreLocal.peerTableVa != 336");
-    _Static_assert(offsetof(struct __CORE_TYPE__, f_inboundPendingReady) == 36721, "CoreLocal.inboundPendingReady != 36721");
+    _Static_assert(offsetof(struct __CORE_TYPE__, f_inboundPendingReady) == 36705, "CoreLocal.inboundPendingReady != 36705");
     _Static_assert(sizeof(struct __PEER_TYPE__) <= 24576, "CorePeerTable sizeof exceeded 24576");
     _Static_assert(offsetof(struct __PEER_TYPE__, f_inboundPending) == 18944, "CorePeerTable.inboundPending != 18944");
     _Static_assert((offsetof(struct __PEER_TYPE__, f_inboundPending) % 64) == 0, "CorePeerTable.inboundPending not 64B aligned");
@@ -3072,12 +3075,12 @@ int main(int argc, char **argv) {
     if (rc != 0) { fprintf(stderr, "Step 12 failed rc=%d\\n", rc); return 1; }
     printf("PASS Phase 17 COW: cloneUserAddressSpace shared-frame refcounting + resolveCowPage + zero-leak\\n");
 
-    /* ---- Step 14: Phase 20 CoreKbd.translateScancode & CoreFb.glyphRow/initRaw/writeStr/formatStatus ---- */
+    /* ---- Step 14: Phase 20 CorePs2 raw ring & CoreFb.glyphRow/initRaw/writeStr/formatStatus ---- */
     rc = bspMain(14, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
                  hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
                  (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
     if (rc != 0) { fprintf(stderr, "Step 14 failed rc=%d\\n", rc); return 1; }
-    printf("PASS Phase 20 Kbd+Fb: Set-1 scancodes (Shift/Ctrl-C/Enter/BS) + 8x8 glyphRow + pixel render + /proc/fb\\n");
+    printf("PASS Phase 20 Ps2+Fb: CorePs2 raw 64-pair ring + 8x8 glyphRow + pixel render + /proc/fb\\n");
 
     /* ---- Step 15: Driver M2 VT-d 3/4-level SLPT zero-leak & VFIO GRANT_MODE_MOVE revocation ---- */
     rc = bspMain(15, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,

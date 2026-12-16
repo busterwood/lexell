@@ -1,5 +1,5 @@
 // plat_lexkernel/platform.lxl -- LexKernel native desktop platform.
-// Pure Lexell: /dev/fb0 metadata, /dev/input0 event decoding, POSIX PTYs
+// Pure Lexell: /dev/fb0 metadata, /dev/ps2raw + /run/lexinput.sock input, POSIX PTYs
 // (Linux ABI), AF_UNIX app IPC, and local shared-memory files. Zero SDL,
 // Vulkan, X11 or Wayland dependencies.
 
@@ -8,6 +8,7 @@ import "io"
 import "os"
 import "strings"
 import "../plat_types"
+import "./ps2_decode"
 
 extern "c" fn openPath(path: &str, flags: i32, mode: i32): i32 as "open"
 extern "c" fn cClose(fd: i32): i32 as "close"
@@ -84,6 +85,16 @@ const TAG_CTRL = 3
 const TAG_CLIENT = 4
 const TAG_PTY = 5
 const TAG_INPUT = 6
+const TAG_INPUT_LISTEN = 7
+const TAG_INPUT_CLIENT = 8
+const INPUT_SOCKET_PATH = "/run/lexinput.sock"
+
+type LexInputClient = record {
+    fd: i32
+    open: bool
+    rem: [16]byte
+    remLen: int
+}
 
 type LexWindow = record {
     id: plat_types.WindowId
@@ -134,6 +145,7 @@ pub type PlatHost = record {
     epfd: i32
     wakeFd: i32
     inputFd: i32
+    inputSockFd: i32
     fbFd: i32
     listenFd: i32
     ctrlFd: i32
@@ -148,6 +160,8 @@ pub type PlatHost = record {
     windows: []LexWindow
     ptys: []LexPty
     clients: []LexClient
+    inputClients: []LexInputClient
+    ps2: ps2_decode.Ps2Decoder
     shms: []LexShm
     mouseX: int
     mouseY: int
@@ -251,7 +265,12 @@ pub fn plat_init(cfg: plat_types.WindowConfig): Result[PlatInit, str] {
     if epfd < 0 { return Err("epoll_create1 failed: " + intToStr(cErrno())) }
     let wakeFd = eventfd(0, 0x800 | 0x80000)
     if wakeFd < 0 { let _c = cClose(epfd); return Err("eventfd failed") }
-    let inputFd = openPath(&"/dev/input0", O_RDONLY | O_NONBLOCK, 0)
+    let inputFd = openPath(&"/dev/ps2raw", O_RDONLY | O_NONBLOCK, 0)
+    var inputSockFd: i32 = -1
+    match bindUnixListener(&INPUT_SOCKET_PATH) {
+        Ok(fd) { inputSockFd = fd }
+        Err(_) {}
+    }
     let heads = probeHeads()
     var totalW = 0
     for hi in 0..len(heads) { totalW += heads[hi].w }
@@ -279,6 +298,7 @@ pub fn plat_init(cfg: plat_types.WindowConfig): Result[PlatInit, str] {
     let evMem = ffi.alloc(16)
     epollAdd(epfd, &evMem, wakeFd, TAG_WAKE, 0)
     if inputFd >= 0 { epollAdd(epfd, &evMem, inputFd, TAG_INPUT, 0) }
+    if inputSockFd >= 0 { epollAdd(epfd, &evMem, inputSockFd, TAG_INPUT_LISTEN, 0) }
     if listenFd >= 0 { epollAdd(epfd, &evMem, listenFd, TAG_LISTEN, 0) }
     if ctrlFd >= 0 { epollAdd(epfd, &evMem, ctrlFd, TAG_CTRL, 0) }
 
@@ -298,12 +318,12 @@ pub fn plat_init(cfg: plat_types.WindowConfig): Result[PlatInit, str] {
     })
     let fbPitchVal = if fbPitch > 0 { fbPitch } else { fbW * 4 }
     let host = PlatHost{
-        epfd: epfd, wakeFd: wakeFd, inputFd: inputFd, fbFd: fbFd,
+        epfd: epfd, wakeFd: wakeFd, inputFd: inputFd, inputSockFd: inputSockFd, fbFd: fbFd,
         listenFd: listenFd, ctrlFd: ctrlFd,
         socketPath: cfg.socketPath.clone(), controlSocket: cfg.controlSocket.clone(),
         fbW: fbW, fbH: fbH, fbPitch: fbPitchVal,
         heads: heads, focusHead: 0, totalW: if totalW > 0 { totalW } else { fbW },
-        windows: wins, ptys: [], clients: [], shms: [],
+        windows: wins, ptys: [], clients: [], inputClients: [], ps2: ps2_decode.Ps2Decoder.new(), shms: [],
         mouseX: fbW / 2, mouseY: fbH / 2, mouseButtons: 0, mods: 0,
         cursorShape: plat_types.CursorShape.Default,
         clipboard: "", primarySelection: "",
@@ -350,6 +370,17 @@ pub fn plat_shutdown(host: mut &PlatHost) {
         let _k16 = cClose(host.ctrlFd)
         if len(host.controlSocket) > 0 { let _u = cUnlink(&host.controlSocket) }
         host.ctrlFd = -1
+    }
+    for i in 0..len(host.inputClients) {
+        if host.inputClients[i].open && host.inputClients[i].fd >= 0 {
+            let _ic = cClose(host.inputClients[i].fd)
+            host.inputClients[i].open = false
+        }
+    }
+    if host.inputSockFd >= 0 {
+        let _is = cClose(host.inputSockFd)
+        let _iu = cUnlink(&INPUT_SOCKET_PATH)
+        host.inputSockFd = -1
     }
     if host.inputFd >= 0 { let _c = cClose(host.inputFd); host.inputFd = -1 }
     for hi in 0..len(host.heads) {
@@ -696,53 +727,129 @@ fn emitTextChar(out: mut &[]plat_types.PlatformEvent, textScratch: mut &[]byte, 
     })
 }
 
-fn drainInputEvents(host: mut &PlatHost, out: mut &[]plat_types.PlatformEvent, textScratch: mut &[]byte) {
+fn dispatchInputEvent(host: mut &PlatHost, out: mut &[]plat_types.PlatformEvent,
+                      textScratch: mut &[]byte, kind: int, modsByte: byte,
+                      code: int, x: int, y: int) {
+    let mods = sdlMods(modsByte)
+    host.mods = mods
+    if kind == 1 || kind == 2 {
+        let key = evdevKey(code)
+        if key != 0 {
+            let action = if kind == 1 { 1 } else { 3 }
+            append(out, plat_types.PlatformEvent{
+                kind: plat_types.PlatformEventKind.Key, id: u32(0),
+                a: i32(key), b: 0, c: u32((action << 16) | (mods & 0xFFFF))
+            })
+            if kind == 1 && key >= 32 && key < 127 && (mods & 0x300) == 0 && (mods & 0xC00) == 0 {
+                let ch = if (mods & 0x3) != 0 { shiftedAscii(key) } else { key }
+                emitTextChar(out, textScratch, ch, mods)
+            }
+        }
+    } else if kind == 3 {
+        host.mouseX += x
+        host.mouseY += y
+        clampMouse(host)
+        if x != 0 || y != 0 { emitPointerMove(host, out) }
+    } else if kind == 5 {
+        let oldB = host.mouseButtons
+        let newB = byte(code & 0xff)
+        host.mouseButtons = newB
+        emitButtons(host, oldB, newB, out)
+    } else if kind == 6 {
+        let dy = -y * 65536
+        append(out, plat_types.PlatformEvent{
+            kind: plat_types.PlatformEventKind.PointerScroll, id: u32(0),
+            a: i32(0), b: i32(dy), c: u32(mods)
+        })
+    }
+}
+
+fn dispatchInputBytes16(host: mut &PlatHost, out: mut &[]plat_types.PlatformEvent,
+                        textScratch: mut &[]byte, b: &[byte]) {
+    let kind = int(b[0])
+    let modsByte = b[1]
+    let code = int(b[2]) | (int(b[3]) << 8)
+    let ux = int(b[4]) | (int(b[5]) << 8) | (int(b[6]) << 16) | (int(b[7]) << 24)
+    let uy = int(b[8]) | (int(b[9]) << 8) | (int(b[10]) << 16) | (int(b[11]) << 24)
+    let x = if ux >= 2147483648 { ux - 4294967296 } else { ux }
+    let y = if uy >= 2147483648 { uy - 4294967296 } else { uy }
+    dispatchInputEvent(host, out, textScratch, kind, modsByte, code, x, y)
+}
+
+fn drainPs2Raw(host: mut &PlatHost, out: mut &[]plat_types.PlatformEvent, textScratch: mut &[]byte) {
     if host.inputFd < 0 { return }
+    var decoded: []ps2_decode.DecodedEvent = []
     while true {
-        let n = int(readRaw(host.inputFd, host.epReadBuf.ptr(), 16))
-        if n < 0 {
-            if -n == 11 { return }
+        let n = int(readRaw(host.inputFd, host.epReadBuf.ptr(), 128))
+        if n < 2 { break }
+        var off = 0
+        while off + 1 < n {
+            ps2_decode.feedPair(mut &host.ps2, host.epReadBuf.get(off), host.epReadBuf.get(off + 1), mut &decoded)
+            off += 2
+        }
+    }
+    for i in 0..len(decoded) {
+        let ev = decoded[i]
+        dispatchInputEvent(host, out, textScratch, int(ev.kind), ev.mods, int(ev.code), int(ev.x), int(ev.y))
+    }
+}
+
+fn acceptInputClients(host: mut &PlatHost) {
+    while host.inputSockFd >= 0 {
+        let cfd = cAccept4(host.inputSockFd, nullPtr(), nullPtr(), SOCK_NONBLOCK | SOCK_CLOEXEC)
+        if cfd < 0 { break }
+        let ci = len(host.inputClients)
+        append(mut &host.inputClients, LexInputClient{fd: cfd, open: true, rem: [0; 16], remLen: 0})
+        epollAdd(host.epfd, &host.evMem, cfd, TAG_INPUT_CLIENT, ci)
+    }
+}
+
+fn closeInputClient(host: mut &PlatHost, ci: int) {
+    if ci >= 0 && ci < len(host.inputClients) && host.inputClients[ci].open {
+        epollDel(host.epfd, host.inputClients[ci].fd)
+        let _c = cClose(host.inputClients[ci].fd)
+        host.inputClients[ci].fd = -1
+        host.inputClients[ci].open = false
+        host.inputClients[ci].remLen = 0
+    }
+}
+
+fn drainInputClient(host: mut &PlatHost, ci: int, out: mut &[]plat_types.PlatformEvent,
+                    textScratch: mut &[]byte) {
+    if ci < 0 || ci >= len(host.inputClients) || !host.inputClients[ci].open { return }
+    var evBuf: [16]byte = [0; 16]
+    while host.inputClients[ci].open {
+        let n = int(readRaw(host.inputClients[ci].fd, host.epReadBuf.ptr(), 16 * 64))
+        if n == 0 {
+            closeInputClient(host, ci)
             return
         }
-        if n < 16 { return }
-        let b0 = host.epReadBuf.get(0)
-        let b1 = host.epReadBuf.get(1)
-        let kind = int(b0)
-        let modsByte = b1
-        let code = int(host.epReadBuf.get(2)) | (int(host.epReadBuf.get(3)) << 8)
-        let x = int(host.epReadBuf.getI32(1))
-        let y = int(host.epReadBuf.getI32(2))
-        let mods = sdlMods(modsByte)
-        host.mods = mods
-        if kind == 1 || kind == 2 {
-            let key = evdevKey(code)
-            if key != 0 {
-                let action = if kind == 1 { 1 } else { 3 }
-                append(out, plat_types.PlatformEvent{
-                    kind: plat_types.PlatformEventKind.Key, id: u32(0),
-                    a: i32(key), b: 0, c: u32((action << 16) | (mods & 0xFFFF))
-                })
-                if kind == 1 && key >= 32 && key < 127 && (mods & 0x300) == 0 && (mods & 0xC00) == 0 {
-                    let ch = if (mods & 0x3) != 0 { shiftedAscii(key) } else { key }
-                    emitTextChar(out, textScratch, ch, mods)
-                }
+        if n < 0 {
+            let e = cErrno()
+            if e != 11 { closeInputClient(host, ci) }
+            return
+        }
+        var rlen = host.inputClients[ci].remLen
+        for k in 0..rlen { evBuf[k] = host.inputClients[ci].rem[k] }
+        for i in 0..n {
+            evBuf[rlen] = host.epReadBuf.get(i)
+            rlen += 1
+            if rlen == 16 {
+                dispatchInputBytes16(host, out, textScratch, &evBuf)
+                rlen = 0
             }
-        } else if kind == 3 {
-            host.mouseX += x
-            host.mouseY += y
-            clampMouse(host)
-            if x != 0 || y != 0 { emitPointerMove(host, out) }
-        } else if kind == 5 {
-            let oldB = host.mouseButtons
-            let newB = byte(code & 0xff)
-            host.mouseButtons = newB
-            emitButtons(host, oldB, newB, out)
-        } else if kind == 6 {
-            let dy = -y * 65536
-            append(out, plat_types.PlatformEvent{
-                kind: plat_types.PlatformEventKind.PointerScroll, id: u32(0),
-                a: i32(0), b: i32(dy), c: u32(mods)
-            })
+        }
+        host.inputClients[ci].remLen = rlen
+        for k in 0..rlen { host.inputClients[ci].rem[k] = evBuf[k] }
+    }
+}
+
+fn drainInputEvents(host: mut &PlatHost, out: mut &[]plat_types.PlatformEvent, textScratch: mut &[]byte) {
+    drainPs2Raw(host, out, textScratch)
+    acceptInputClients(host)
+    for ci in 0..len(host.inputClients) {
+        if host.inputClients[ci].open {
+            drainInputClient(host, ci, out, textScratch)
         }
     }
 }
@@ -1030,8 +1137,16 @@ pub fn plat_poll(host: mut &PlatHost, timeoutMs: int, outEvents: mut &[]plat_typ
         if tag == TAG_WAKE {
             while eventfdRead(host.wakeFd, host.waitMem.ptr()) > 0 { }
         } else if tag == TAG_INPUT {
-            drainInputEvents(host, outEvents, textScratch)
+            drainPs2Raw(host, outEvents, textScratch)
             let _k35 = evMask
+        } else if tag == TAG_INPUT_LISTEN {
+            acceptInputClients(host)
+            for ci in 0..len(host.inputClients) {
+                if host.inputClients[ci].open { drainInputClient(host, ci, outEvents, textScratch) }
+            }
+        } else if tag == TAG_INPUT_CLIENT {
+            drainInputClient(host, idx, outEvents, textScratch)
+            if (evMask & (EP_POLLERR | EP_POLLHUP)) != 0 { closeInputClient(host, idx) }
         } else if tag == TAG_LISTEN {
             acceptClients(host, host.listenFd, false, outEvents)
         } else if tag == TAG_CTRL {

@@ -6,7 +6,7 @@
  *     inheritance; USB 3.x hubs use the SuperSpeed hub descriptor (0x2A),
  *     SET_HUB_DEPTH, and slot-context Hub/ports fields (physical USB3 hub
  *     topologies remain less exercised than the QEMU USB2 gate).
- *   - USB boot keyboard + mouse -> /dev/input0, or keyboard -> TTY in console mode
+ *   - USB boot keyboard + mouse -> /run/lexinput.sock, or keyboard -> TTY in console mode
  *     using the interrupt-IN endpoint when available (GET_REPORT fallback).
  *   - USB BOT mass storage -> kernel /dev/sda block device via shared memory
  *     (SYS_LEXELL_BLK3_ATTACH / SYS_LEXELL_BLK3_KICK) generic Ring-3 block ABI, with READ/WRITE(16),
@@ -25,7 +25,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -57,7 +59,7 @@ static void write_boot_diag_status(void) {
 #define SYS_LEXELL_BLK3_ATTACH      476L
 #define SYS_LEXELL_BLK3_KICK        477L
 #define SYS_LEXELL_TTY_INJECT       478L
-#define SYS_LEXELL_INPUT_PUSH       479L
+#define LEXINPUT_SOCKET_PATH        "/run/lexinput.sock"
 
 #define LXL_CQE_F_IRQ               (1U << 0)
 #define CQ_RING_MASK                255U
@@ -1867,7 +1869,7 @@ static uint8_t hid_usage_to_ascii(uint8_t code, int shift) {
     }
 }
 
-/* kernel/input.lxl: 16-byte LexInputEvent, evdev key codes. */
+/* Ring-3 LexDesk 16-byte LexInputEvent wire format (evdev key codes). */
 struct input_event {
     uint8_t kind, mods;
     uint16_t code;
@@ -1876,6 +1878,25 @@ struct input_event {
 };
 _Static_assert(sizeof(struct input_event) == 16, "input ABI");
 enum { KEY_DOWN = 1, KEY_UP = 2, MOUSE_REL = 3, MOUSE_BTN = 5, WHEEL = 6 };
+
+static int g_input_sock = -1;
+
+static int input_sock_connect(void) {
+    if (g_input_sock >= 0) return g_input_sock;
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sun_family = AF_UNIX;
+    strcpy(sa.sun_path, LEXINPUT_SOCKET_PATH);
+    socklen_t salen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + strlen(sa.sun_path) + 1);
+    if (connect(fd, (struct sockaddr *)&sa, salen) < 0) {
+        close(fd);
+        return -1;
+    }
+    g_input_sock = fd;
+    return fd;
+}
 
 static uint8_t hid_mods(uint8_t raw) {
     return ((raw & 0x22) ? 1 : 0) | ((raw & 0x11) ? 2 : 0) |
@@ -1886,10 +1907,19 @@ static void input_push(struct input_event *events, size_t n) {
     if (!n) return;
     uint32_t now = (uint32_t)mono_ms();
     for (size_t i = 0; i < n; i++) events[i].msec = now;
-    static int warned;
-    if (syscall(SYS_LEXELL_INPUT_PUSH, events, n * sizeof(*events)) < 0 && !warned) {
-        DIAG_WARN("[xhci_drv] WARN: desktop input push failed errno=%d\n", errno);
-        warned = 1;
+#ifdef XHCI_HID_TEST_HOOK
+    XHCI_HID_TEST_HOOK(events, n);
+    return;
+#endif
+    size_t bytes = n * sizeof(*events);
+    for (int attempt = 0; attempt < 2; attempt++) {
+        int fd = input_sock_connect();
+        if (fd < 0) return;
+        ssize_t wr = send(fd, events, bytes, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (wr >= 0) return;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return;
+        close(g_input_sock);
+        g_input_sock = -1;
     }
 }
 
