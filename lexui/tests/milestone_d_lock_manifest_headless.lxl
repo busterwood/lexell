@@ -1,0 +1,454 @@
+// milestone_d_lock_manifest_headless.lxl -- Headless unit & dirty-tile budget gate for Milestone D:
+// 1. easeOutQuint & MotionScheduler (30 Hz progression, completion snap, animations=false snap,
+//    0 dirty tiles steady state, and lock-shake <= 64 dirty tiles @ 1280x800)
+// 2. Declarative Workspace Manifests (manifest.lxl): save/parse round-trip, path-traversal name
+//    rejection, CWD sanitization, strict allowlist rejection of unknown app binaries, atomic file I/O
+// 3. Ephemeral workspaces (10..15): allocation, LexBar E10..E15 pill visibility/hit-testing, auto-reclaim
+// 4. Idle manager transitions (active -> dim -> lock), stayAwake inhibition, AWAKE badge & config.toml
+
+import "fs"
+import "lexterm_font"
+import "os"
+import "strings"
+import "../host/desk"
+import "../host/desk_theme"
+import "../host/fb_raster"
+import "../host/manifest"
+import "../host/motion"
+import "../host/mux"
+import "../host/vk_quads"
+
+fn fail(msg: str): never {
+    eprintln("FAIL: " + msg)
+    panic(msg)
+}
+
+fn assertTrue(label: &str, cond: bool) {
+    if !cond { fail(label.clone()) }
+}
+
+fn assertEqInt(label: &str, got: int, want: int) {
+    if got != want { fail(label + ": got " + got.toStr() + ", want " + want.toStr()) }
+}
+
+fn assertEqStr(label: &str, got: &str, want: &str) {
+    if got != want { fail(label + ": got '" + got + "', want '" + want + "'") }
+}
+
+fn loadTestFont(): lexterm_font.FontSet {
+    return match lexterm_font.loadSet(14, "", "", []) {
+        Some(f) { f }
+        None { fail("loadSet(14) failed") }
+    }
+}
+
+fn findSlot(st: &desk.DeskState, kind: int): Option[desk.BarSlotRect] {
+    for i in 0..len(st.barSlots) {
+        if st.barSlots[i].kind == kind { return Some(st.barSlots[i]) }
+    }
+    return None
+}
+
+fn testMotionAndLockShakeBudget() {
+    println("[Milestone D] Testing easeOutQuint, MotionScheduler (30 Hz) & Lock-Shake dirty-tile budget...")
+
+    // 1. easeOutQuint boundary and monotonicity checks.
+    assertTrue("ease(0) == 0", motion.easeOutQuint(0.0f) == 0.0f)
+    assertTrue("ease(1) == 1", motion.easeOutQuint(1.0f) == 1.0f)
+    assertTrue("ease(-0.5) clamped 0", motion.easeOutQuint(-0.5f) == 0.0f)
+    assertTrue("ease(1.5) clamped 1", motion.easeOutQuint(1.5f) == 1.0f)
+    let e25 = motion.easeOutQuint(0.25f)
+    let e50 = motion.easeOutQuint(0.50f)
+    let e75 = motion.easeOutQuint(0.75f)
+    assertTrue("easeOutQuint fast start (>0.75 at 0.25)", e25 > 0.75f && e25 < 0.80f)
+    assertTrue("easeOutQuint strictly increasing", e25 < e50 && e50 < e75 && e75 < 1.0f)
+
+    // 2. animations=false snaps immediately with zero active tracks.
+    var schedOff = motion.newScheduler()
+    motion.start(mut &schedOff, motion.MOT_PALETTE, 0.0f, 1.0f, 150, 1000000000, false)
+    assertTrue("animations=false not active", !motion.anyActive(&schedOff))
+    assertTrue("animations=false curVal == 1.0", motion.value(&schedOff, motion.MOT_PALETTE) == 1.0f)
+    assertTrue("animations=false step returns false", !motion.step(mut &schedOff, 1033000000))
+
+    // 3. Duration clamping (<= 200ms standard, <= 280ms lock shake) + 30 Hz stepping + completion snap.
+    var sched = motion.newScheduler()
+    let t0 = 5000000000
+    motion.start(mut &sched, motion.MOT_POPUP, 0.0f, 1.0f, 999, t0, true)
+    assertTrue("MOT_POPUP active after start", motion.isActive(&sched, motion.MOT_POPUP))
+    assertEqInt("MOT_POPUP dur clamped <= 200ms", sched.tracks[motion.MOT_POPUP].durNs, 200 * 1000000)
+
+    var prevV = 0.0f
+    var steps = 0
+    var nowNs = t0
+    while motion.anyActive(&sched) && steps < 20 {
+        nowNs += motion.FRAME_STEP_NS // 33ms (30 Hz)
+        let stepped = motion.step(mut &sched, nowNs)
+        assertTrue("step returns true while active/completing", stepped)
+        let curV = motion.value(&sched, motion.MOT_POPUP)
+        assertTrue("value monotonic", curV >= prevV && curV <= 1.0f)
+        prevV = curV
+        steps += 1
+    }
+    assertTrue("completed within <= 8 ticks at 30 Hz", steps >= 6 && steps <= 8)
+    assertTrue("snapped to 1.0", motion.value(&sched, motion.MOT_POPUP) == 1.0f)
+    assertTrue("inactive after completion", !motion.anyActive(&sched))
+    assertTrue("steady-state step returns false", !motion.step(mut &sched, nowNs + 33000000))
+
+    // 4. Lock screen rendering + steady-state 0 dirty tiles + MOT_LOCK_SHAKE <= 64 dirty tiles!
+    let W = 1280
+    let H = 800
+    var font = loadTestFont()
+    vk_quads.initFbits()
+    var fb = vk_quads.newFrameBuilder()
+    var rs = fb_raster.newRasterState(W, H)
+    let th = desk_theme.builtinTheme("tokyo-night")
+    let dcfg = desk_theme.defaultDeskConfig()
+
+    // Synthetic gradient wallpaper + pre-blurred dimmed lock backdrop.
+    var wp: []byte = array(160 * 100 * 4, byte(0))
+    for y in 0..100 {
+        for x in 0..160 {
+            let off = (y * 160 + x) * 4
+            wp[off] = byte((x * 2) & 255)
+            wp[off + 1] = byte((y * 2) & 255)
+            wp[off + 2] = byte(120)
+            wp[off + 3] = byte(255)
+        }
+    }
+    fb_raster.setWallpaperRgba(mut &rs, 160, 100, &wp)
+    fb_raster.setWallpaperDim(mut &rs, true)
+
+    // Render initial lock screen with auth error status (cold frame + settle frame).
+    fb.beginFrame(W, H)
+    desk.emitLockScreen(mut &fb, mut &font, W, H, 1.0f, 1700000000, true,
+                        "lex", 0, "Authentication failed", true, 0.0f, &th, &dcfg)
+    fb_raster.uploadAtlas(mut &rs, &fb.atlas.pending)
+    fb.atlas.pending = []
+    let _cold = fb_raster.renderFrame(mut &rs, &fb, th.bgDarker)
+
+    // Steady-state repeat frame must be 0 dirty tiles!
+    fb.beginFrame(W, H)
+    desk.emitLockScreen(mut &fb, mut &font, W, H, 1.0f, 1700000000, true,
+                        "lex", 0, "Authentication failed", true, 0.0f, &th, &dcfg)
+    fb_raster.uploadAtlas(mut &rs, &fb.atlas.pending)
+    fb.atlas.pending = []
+    let steadyDirty = fb_raster.renderFrame(mut &rs, &fb, th.bgDarker)
+    assertEqInt("lock screen steady state == 0 dirty tiles", steadyDirty, 0)
+
+    // Now run MOT_LOCK_SHAKE across all 30 Hz frames and verify max dirty tiles <= 64!
+    let shakeT0 = 9000000000
+    motion.start(mut &sched, motion.MOT_LOCK_SHAKE, 0.0f, 1.0f, 500, shakeT0, true)
+    assertEqInt("MOT_LOCK_SHAKE clamped to 280ms", sched.tracks[motion.MOT_LOCK_SHAKE].durNs, 280 * 1000000)
+    var maxShakeDirty = 0
+    var sawNonZeroShake = false
+    var stNs = shakeT0
+    var sTicks = 0
+    while motion.anyActive(&sched) && sTicks < 16 {
+        stNs += motion.FRAME_STEP_NS
+        let _ch = motion.step(mut &sched, stNs)
+        let sp = motion.value(&sched, motion.MOT_LOCK_SHAKE)
+        let offPx = motion.lockShakeOffsetPx(sp, 10.0f)
+        if offPx > 0.5f || offPx < -0.5f { sawNonZeroShake = true }
+        fb.beginFrame(W, H)
+        desk.emitLockScreen(mut &fb, mut &font, W, H, 1.0f, 1700000000, true,
+                            "lex", 0, "Authentication failed", true, offPx, &th, &dcfg)
+        fb_raster.uploadAtlas(mut &rs, &fb.atlas.pending)
+        fb.atlas.pending = []
+        let dirty = fb_raster.renderFrame(mut &rs, &fb, th.bgDarker)
+        if dirty > maxShakeDirty { maxShakeDirty = dirty }
+        sTicks += 1
+    }
+    assertTrue("lock shake produced non-zero horizontal offset", sawNonZeroShake)
+    assertTrue("lock shake finished cleanly", !motion.anyActive(&sched))
+    assertTrue("lock shake max dirty tiles <= 64 (got " + maxShakeDirty.toStr() + ")", maxShakeDirty > 0 && maxShakeDirty <= 64)
+
+    // One more repeat frame after shake ends -> must drop immediately back to 0 dirty tiles!
+    fb.beginFrame(W, H)
+    desk.emitLockScreen(mut &fb, mut &font, W, H, 1.0f, 1700000000, true,
+                        "lex", 0, "Authentication failed", true, 0.0f, &th, &dcfg)
+    fb_raster.uploadAtlas(mut &rs, &fb.atlas.pending)
+    fb.atlas.pending = []
+    let postDirty = fb_raster.renderFrame(mut &rs, &fb, th.bgDarker)
+    assertEqInt("post-shake steady state == 0 dirty tiles", postDirty, 0)
+
+    // Non-focused head emits 0 quads on lock screen (backdrop handled by rasterizer).
+    fb.beginFrame(W, H)
+    desk.emitLockScreen(mut &fb, mut &font, W, H, 1.0f, 1700000000, false,
+                        "lex", 4, "Enter password to unlock", false, 0.0f, &th, &dcfg)
+    assertEqInt("non-focused head emits 0 quads", len(fb.instances), 0)
+    println("  MotionScheduler (30 Hz) & Lock-Shake OK (max_dirty=" + maxShakeDirty.toStr() + " <= 64, steady=0)")
+}
+
+fn testManifestSecurityAndRoundTrip() {
+    println("[Milestone D] Testing manifest.lxl validation, allowlist security & round-trip...")
+
+    // 1. Name validation: accept valid, reject path traversal & bad chars.
+    assertTrue("valid 'default'", manifest.isValidManifestName("default"))
+    assertTrue("valid 'dev_work-2026'", manifest.isValidManifestName("dev_work-2026"))
+    assertTrue("reject empty", !manifest.isValidManifestName(""))
+    assertTrue("reject '../evil'", !manifest.isValidManifestName("../evil"))
+    assertTrue("reject 'a/b'", !manifest.isValidManifestName("a/b"))
+    assertTrue("reject 'a\\b'", !manifest.isValidManifestName("a\\b"))
+    assertTrue("reject 'foo.toml'", !manifest.isValidManifestName("foo.toml"))
+    assertTrue("reject space", !manifest.isValidManifestName("my layout"))
+    assertTrue("reject quote", !manifest.isValidManifestName("bad\"name"))
+    assertTrue("reject >48 chars", !manifest.isValidManifestName("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+    assertTrue("manifestPath None on traversal", manifest.manifestPath("../etc/passwd").isNone())
+
+    // 2. App allowlist & CWD sanitization.
+    assertTrue("allow lexui_taskman", manifest.isAllowedManifestApp("lexui_taskman"))
+    assertTrue("allow lexui_htop", manifest.isAllowedManifestApp("lexui_htop"))
+    assertTrue("allow lexui_lxa", manifest.isAllowedManifestApp("lexui_lxa"))
+    assertTrue("allow sqlstudio", manifest.isAllowedManifestApp("sqlstudio"))
+    assertTrue("reject /bin/sh", !manifest.isAllowedManifestApp("/bin/sh"))
+    assertTrue("reject sh -c id", !manifest.isAllowedManifestApp("sh -c id"))
+    assertTrue("reject unknown app", !manifest.isAllowedManifestApp("evil_binary"))
+    assertEqStr("valid cwd", &manifest.sanitizeManifestCwd("/mnt/home/lex"), "/mnt/home/lex")
+    assertEqStr("reject traversal cwd", &manifest.sanitizeManifestCwd("/mnt/home/../etc"), "")
+    assertEqStr("reject relative cwd", &manifest.sanitizeManifestCwd("home/lex"), "")
+    assertEqStr("reject quoted cwd", &manifest.sanitizeManifestCwd("/tmp/\"bad"), "")
+
+    // 3. Serialize -> parse round-trip.
+    let m = manifest.WorkspaceManifest{
+        theme: "catppuccin",
+        gaps: true,
+        gapsIn: 6,
+        gapsOut: 12,
+        borderSize: 3,
+        barPos: "bottom",
+        corners: "rounded",
+        animations: true,
+        workspaces: [
+            manifest.ManifestWorkspace{
+                id: 1,
+                mode: "master",
+                centeredSingle: true,
+                masterRatioBps: 6000,
+                masterVertical: true,
+                windows: [
+                    manifest.ManifestWindow{kind: "terminal", cwd: "/mnt/home/lex", app: "", floating: false, x: 0, y: 0, w: 0, h: 0},
+                    manifest.ManifestWindow{kind: "app", cwd: "", app: "lexui_taskman", floating: true, x: 100, y: 80, w: 720, h: 480}
+                ]
+            },
+            manifest.ManifestWorkspace{
+                id: 2,
+                mode: "scroll",
+                centeredSingle: false,
+                masterRatioBps: 5500,
+                masterVertical: false,
+                windows: [
+                    manifest.ManifestWindow{kind: "app", cwd: "", app: "lexui_lxa", floating: false, x: 0, y: 0, w: 0, h: 0}
+                ]
+            }
+        ]
+    }
+    let toml = manifest.serializeWorkspaceManifest(&m)
+    let rt = manifest.parseWorkspaceManifest(&toml)
+    assertEqStr("rt theme", &rt.theme, "catppuccin")
+    assertTrue("rt gaps", rt.gaps)
+    assertEqInt("rt gapsIn", rt.gapsIn, 6)
+    assertEqInt("rt gapsOut", rt.gapsOut, 12)
+    assertEqInt("rt borderSize", rt.borderSize, 3)
+    assertEqStr("rt barPos", &rt.barPos, "bottom")
+    assertEqStr("rt corners", &rt.corners, "rounded")
+    assertEqInt("rt workspaces len", len(rt.workspaces), 2)
+    assertEqInt("rt ws1 id", rt.workspaces[0].id, 1)
+    assertEqStr("rt ws1 mode", &rt.workspaces[0].mode, "master")
+    assertTrue("rt ws1 centered", rt.workspaces[0].centeredSingle)
+    assertEqInt("rt ws1 ratio", rt.workspaces[0].masterRatioBps, 6000)
+    assertTrue("rt ws1 vertical", rt.workspaces[0].masterVertical)
+    assertEqInt("rt ws1 windows", len(rt.workspaces[0].windows), 2)
+    assertEqStr("rt ws1 win0 kind", &rt.workspaces[0].windows[0].kind, "terminal")
+    assertEqStr("rt ws1 win0 cwd", &rt.workspaces[0].windows[0].cwd, "/mnt/home/lex")
+    assertEqStr("rt ws1 win1 app", &rt.workspaces[0].windows[1].app, "lexui_taskman")
+    assertTrue("rt ws1 win1 floating", rt.workspaces[0].windows[1].floating)
+    assertEqInt("rt ws1 win1 w", rt.workspaces[0].windows[1].w, 720)
+    assertEqStr("rt ws2 win0 app", &rt.workspaces[1].windows[0].app, "lexui_lxa")
+
+    // 4. Security test: malicious TOML attempting arbitrary shell/binary execution MUST be stripped!
+    let evilToml = "[desktop]\ntheme = \"../evil\"\n\n[[workspace]]\nid = 1\nmode = \"dwindle\"\n\n" +
+                   "[[workspace.window]]\nkind = \"app\"\napp = \"/bin/sh -c pwn\"\n\n" +
+                   "[[workspace.window]]\nkind = \"app\"\napp = \"curl\"\n\n" +
+                   "[[workspace.window]]\nkind = \"app\"\napp = \"lexui_htop\"\n"
+    let parsedEvil = manifest.parseWorkspaceManifest(&evilToml)
+    assertEqStr("malicious theme falls back to default", &parsedEvil.theme, "tokyo-night")
+    assertEqInt("ws1 exists", len(parsedEvil.workspaces), 1)
+    assertEqInt("unknown app binaries stripped (only lexui_htop survives)", len(parsedEvil.workspaces[0].windows), 1)
+    assertEqStr("surviving app is allowlisted", &parsedEvil.workspaces[0].windows[0].app, "lexui_htop")
+
+    // 5. Fork-bomb DoS protection: 500 windows + duplicate workspace IDs + >64 KiB cap!
+    var bomb = "[desktop]\ntheme = \"nord\"\n"
+    // Duplicate id = 1 twice, plus workspaces 1..9 with 50+ windows each (~500 windows total, <= 64 KiB).
+    for dup in 0..2 {
+        bomb += "\n[[workspace]]\nid = 1\nmode = \"master\"\n"
+        for _w in 0..20 {
+            bomb += "[[workspace.window]]\nkind = \"terminal\"\n"
+        }
+    }
+    for wid in 2..10 {
+        bomb += "\n[[workspace]]\nid = " + wid.toStr() + "\nmode = \"dwindle\"\n"
+        for _w in 0..60 {
+            bomb += "[[workspace.window]]\nkind = \"terminal\"\n"
+        }
+    }
+    assertTrue("crafted bomb fits under 64 KiB to test window caps", len(bomb) <= manifest.MAX_MANIFEST_BYTES)
+    let parsedBomb = manifest.parseWorkspaceManifest(&bomb)
+    assertTrue("bomb workspaces <= MAX_WORKSPACES", len(parsedBomb.workspaces) <= manifest.MAX_WORKSPACES)
+    var seenIds: []bool = array(10, false)
+    var bombTotalWins = 0
+    for bi in 0..len(parsedBomb.workspaces) {
+        let bws = &parsedBomb.workspaces[bi]
+        assertTrue("deduplicated workspace id " + bws.id.toStr(), !seenIds[bws.id])
+        seenIds[bws.id] = true
+        assertTrue("per-ws windows <= MAX_WINDOWS_PER_WS", len(bws.windows) <= manifest.MAX_WINDOWS_PER_WS)
+        bombTotalWins += len(bws.windows)
+    }
+    assertEqInt("bomb capped at MAX_TOTAL_WINDOWS (32)", bombTotalWins, manifest.MAX_TOTAL_WINDOWS)
+
+    // Oversized manifest (> 65536 bytes) rejected cleanly by parseWorkspaceManifest and loadManifestFile.
+    var huge = "[desktop]\ntheme = \"nord\"\n[[workspace]]\nid = 1\nmode = \"dwindle\"\n"
+    while len(huge) <= manifest.MAX_MANIFEST_BYTES + 128 {
+        huge += "# padding-line-0123456789abcdef0123456789abcdef0123456789abcdef\n"
+    }
+    let parsedHuge = manifest.parseWorkspaceManifest(&huge)
+    assertEqInt("oversized manifest returns empty workspaces", len(parsedHuge.workspaces), 0)
+
+    // 6. Atomic save/load + discoverManifestNames + oversized file rejection in isolated temp HOME.
+    let tmpHome = "/tmp/lexdesk_md_test_home"
+    let _rm0 = fs.removeAll(tmpHome)
+    let _mk0 = fs.mkdirAll(tmpHome)
+    let prevHome = os.envOr("HOME", "")
+    let _setH = os.setEnv("HOME", tmpHome)
+    match manifest.saveManifestFile("../escape", &m) {
+        Ok(_) { fail("path traversal save must fail") }
+        Err(_) {}
+    }
+    match manifest.saveManifestFile("default", &m) {
+        Ok(p) { assertTrue("saved default.toml exists", fs.exists(&p)) }
+        Err(e) { fail("saveManifestFile default failed: " + e) }
+    }
+    let hugePath = manifest.manifestDir() + "/huge.toml"
+    let _wh = fs.writeAtomic(&hugePath, &huge)
+    match manifest.loadManifestFile("huge") {
+        Ok(_) { fail("oversized manifest file must fail to load") }
+        Err(_) {}
+    }
+    let _rmHuge = fs.remove(&hugePath)
+    let names = manifest.discoverManifestNames()
+    assertEqInt("discovered 1 manifest", len(names), 1)
+    assertEqStr("discovered name is default", &names[0], "default")
+    match manifest.loadManifestFile("default") {
+        Ok(loaded) { assertEqStr("loaded theme", &loaded.theme, "catppuccin") }
+        Err(e) { fail("loadManifestFile failed: " + e) }
+    }
+    let _restH = os.setEnv("HOME", &prevHome)
+    let _rm1 = fs.removeAll(tmpHome)
+    println("  Manifest security, fork-bomb caps, allowlist, round-trip & atomic file I/O OK")
+}
+
+fn testEphemeralWorkspacesAndIdleManager() {
+    println("[Milestone D] Testing Ephemeral Workspaces (10..15) & Idle Manager...")
+
+    // 1. Ephemeral workspace layout allocation & auto-reclaim simulation.
+    var mx = mux.newMuxState()
+    var layouts: []mux.WorkspaceLayout = []
+    for _i in 0..(desk.MAX_WS + 1) {
+        append(mut &layouts, mux.newWorkspaceLayout(mut &mx))
+    }
+    assertEqInt("16 workspace layout slots (0..15)", len(layouts), 16)
+    assertTrue("ws 10 starts non-ephemeral", !layouts[10].ephemeral)
+
+    // Allocate lowest free ephemeral WS (10), then 11.
+    var alloc1 = -1
+    for w in desk.EPH_WS_START..(desk.MAX_WS + 1) {
+        if !layouts[w].ephemeral { alloc1 = w; layouts[w].ephemeral = true; break }
+    }
+    var alloc2 = -1
+    for w in desk.EPH_WS_START..(desk.MAX_WS + 1) {
+        if !layouts[w].ephemeral { alloc2 = w; layouts[w].ephemeral = true; break }
+    }
+    assertEqInt("first ephemeral WS is 10", alloc1, 10)
+    assertEqInt("second ephemeral WS is 11", alloc2, 11)
+
+    // Verify LexBar renders E10 pill ONLY when occupied/active and exposes BAR_SLOT_EPH_BASE!
+    var font = loadTestFont()
+    vk_quads.initFbits()
+    var fb = vk_quads.newFrameBuilder()
+    var dst = desk.newDeskState()
+    let th = desk_theme.builtinTheme("tokyo-night")
+    let dcfg = desk_theme.defaultDeskConfig()
+
+    // Before occupation: E10 not rendered.
+    fb.beginFrame(1280, 800)
+    desk.emitLexBar(mut &fb, mut &font, 1280, 800, 1.0f, 1, "term", 1700000000,
+                    mut &dst, true, "DWN", "INT", "SBX", 1, &th, &dcfg)
+    assertTrue("E10 hidden when unoccupied", findSlot(&dst, desk.BAR_SLOT_EPH_BASE).isNone())
+
+    // After occupation: E10 rendered & clickable!
+    dst.wsOccupied[10] = true
+    dst.stayAwake = true
+    fb.beginFrame(1280, 800)
+    desk.emitLexBar(mut &fb, mut &font, 1280, 800, 1.0f, 10, "ephem", 1700000000,
+                    mut &dst, true, "DWN", "INT", "SBX", 1, &th, &dcfg)
+    match findSlot(&dst, desk.BAR_SLOT_EPH_BASE) {
+        Some(s) {
+            assertEqInt("E10 slot arg == 10", s.arg, 10)
+            match desk.hitBarSlotPx(&dst, s.xPx + 4, s.yPx + 4) {
+                Some(hit) { assertEqInt("hitBarSlotPx hits E10", hit.arg, 10) }
+                None { fail("expected hit on E10 pill") }
+            }
+        }
+        None { fail("E10 pill missing when occupied") }
+    }
+
+    // Reclaim WS 10 -> becomes non-ephemeral and unoccupied, next allocation reuses WS 10!
+    layouts[10] = mux.newWorkspaceLayout(mut &mx)
+    dst.wsOccupied[10] = false
+    assertTrue("reclaimed WS 10 no longer ephemeral", !layouts[10].ephemeral)
+    var alloc3 = -1
+    for w in desk.EPH_WS_START..(desk.MAX_WS + 1) {
+        if !layouts[w].ephemeral { alloc3 = w; break }
+    }
+    assertEqInt("reclaimed WS 10 reused first", alloc3, 10)
+
+    // 2. Idle manager state transitions & stayAwake inhibition.
+    let sec = 1000000000
+    assertEqInt("active at 0s", desk.evaluateIdleState(0, 240, 300, false, false), desk.IDLE_ACTIVE)
+    assertEqInt("active at 239s", desk.evaluateIdleState(239 * sec, 240, 300, false, false), desk.IDLE_ACTIVE)
+    assertEqInt("dim at 240s", desk.evaluateIdleState(240 * sec, 240, 300, false, false), desk.IDLE_DIM)
+    assertEqInt("dim at 299s", desk.evaluateIdleState(299 * sec, 240, 300, false, false), desk.IDLE_DIM)
+    assertEqInt("lock at 300s", desk.evaluateIdleState(300 * sec, 240, 300, false, false), desk.IDLE_LOCK)
+    assertEqInt("stayAwake inhibits dim at 250s", desk.evaluateIdleState(250 * sec, 240, 300, true, false), desk.IDLE_ACTIVE)
+    assertEqInt("stayAwake inhibits lock at 9999s", desk.evaluateIdleState(9999 * sec, 240, 300, true, false), desk.IDLE_ACTIVE)
+    assertEqInt("alreadyLocked stays IDLE_LOCK even with stayAwake", desk.evaluateIdleState(0, 240, 300, true, true), desk.IDLE_LOCK)
+    // Edge cases: dimSec > lockSec (lock wins at lockSec), dimSec == 0 (no dim, straight to lock).
+    assertEqInt("dimSec > lockSec active before lockSec", desk.evaluateIdleState(59 * sec, 300, 60, false, false), desk.IDLE_ACTIVE)
+    assertEqInt("dimSec > lockSec locks at lockSec", desk.evaluateIdleState(60 * sec, 300, 60, false, false), desk.IDLE_LOCK)
+    assertEqInt("dimSec == 0 stays active before lockSec", desk.evaluateIdleState(299 * sec, 0, 300, false, false), desk.IDLE_ACTIVE)
+    assertEqInt("dimSec == 0 locks at lockSec", desk.evaluateIdleState(300 * sec, 0, 300, false, false), desk.IDLE_LOCK)
+    assertEqInt("both 0 disables idle", desk.evaluateIdleState(99999 * sec, 0, 0, false, false), desk.IDLE_ACTIVE)
+
+    // 3. DeskConfig TOML round-trip & negative/overflow clamping of idle_dim_sec / idle_lock_sec.
+    var cfg = desk_theme.defaultDeskConfig()
+    assertEqInt("default idleDimSec == 240", cfg.idleDimSec, 240)
+    assertEqInt("default idleLockSec == 300", cfg.idleLockSec, 300)
+    cfg.idleDimSec = 120
+    cfg.idleLockSec = 180
+    let cToml = desk_theme.serializeDeskConfigToml(&cfg)
+    let cRt = desk_theme.parseDeskConfigToml(&cToml)
+    assertEqInt("rt idleDimSec", cRt.idleDimSec, 120)
+    assertEqInt("rt idleLockSec", cRt.idleLockSec, 180)
+    let badIdleToml = "idle_dim_sec = -50\nidle_lock_sec = 9999999\n"
+    let badIdleRt = desk_theme.parseDeskConfigToml(&badIdleToml)
+    assertEqInt("negative idle_dim_sec clamped to 0", badIdleRt.idleDimSec, 0)
+    assertEqInt("overflow idle_lock_sec clamped to 86400", badIdleRt.idleLockSec, 86400)
+
+    println("  Ephemeral workspaces (10..15), Idle manager & Stay Awake OK")
+}
+
+fn main() {
+    testMotionAndLockShakeBudget()
+    testManifestSecurityAndRoundTrip()
+    testEphemeralWorkspacesAndIdleManager()
+    println("MILESTONE_D_LOCK_MANIFEST_HEADLESS_PASS")
+}

@@ -17,6 +17,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -1005,7 +1006,182 @@ static void resolve_shell_path(const char *raw_shell, char *out, size_t sz) {
     snprintf(out, sz, "%s", (raw_shell && raw_shell[0]) ? raw_shell : "/bin/sh");
 }
 
-static int run_session(const struct passwd_entry *pw) {
+/* =========================================================================
+ * Private socketpair Lock Screen Auth Broker (uid=0 parent -> unpriv child)
+ * Protocol:
+ *   Req: [u8 op=1][u8 passLen (0..127)][u8 passBytes[passLen]]
+ *   Rep: [u8 status (0x00=FAIL, 0x01=OK, 0x02=RATE_LIMIT)][u16 backoffMsLE]
+ * ========================================================================= */
+
+#define AUTH_BROKER_OP_VERIFY   1u
+#define AUTH_BROKER_FAIL        0u
+#define AUTH_BROKER_OK          1u
+#define AUTH_BROKER_RATE_LIMIT  2u
+#define AUTH_BROKER_MAX_PASS    127u
+
+struct auth_broker {
+    int      fd;
+    uint8_t  rxbuf[130];
+    size_t   rxlen;
+    uint32_t fail_count;
+    uint64_t cooldown_until_ms;
+};
+
+static uint64_t monotonic_ms(void) {
+    struct timespec ts;
+    memset(&ts, 0, sizeof(ts));
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static void auth_broker_init(struct auth_broker *b, int fd) {
+    memset(b, 0, sizeof(*b));
+    b->fd = fd;
+}
+
+static int write_all_reply(int fd, const uint8_t *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = send(fd, buf + off, len - off, MSG_NOSIGNAL);
+        if (w > 0) {
+            off += (size_t)w;
+            continue;
+        }
+        if (w < 0 && errno == EINTR) continue;
+        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd pfd;
+            pfd.fd = fd;
+            pfd.events = POLLOUT;
+            pfd.revents = 0;
+            int pr = poll(&pfd, 1, 500);
+            if (pr < 0 && errno == EINTR) continue;
+            if (pr <= 0) return -1;
+            continue;
+        }
+        return -1;
+    }
+    return 0;
+}
+
+/* Returns 0 to keep broker open, -1 on EOF / invalid framing / fatal error. */
+static int auth_broker_step(struct auth_broker *b, const char *user,
+                            const char *passwd_path, const char *shadow_path) {
+    if (b->fd < 0) return -1;
+
+    int frames_handled = 0;
+    for (;;) {
+        if (g_stop || frames_handled >= 8) break;
+        if (b->rxlen < sizeof(b->rxbuf)) {
+            ssize_t n = read(b->fd, b->rxbuf + b->rxlen, sizeof(b->rxbuf) - b->rxlen);
+            if (n > 0) {
+                b->rxlen += (size_t)n;
+            } else if (n == 0) {
+                secure_wipe(b->rxbuf, sizeof(b->rxbuf));
+                b->rxlen = 0;
+                return -1;
+            } else {
+                if (errno == EINTR) continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                secure_wipe(b->rxbuf, sizeof(b->rxbuf));
+                b->rxlen = 0;
+                return -1;
+            }
+        }
+
+        while (b->rxlen >= 2u && !g_stop && frames_handled < 8) {
+            uint8_t op = b->rxbuf[0];
+            uint8_t plen = b->rxbuf[1];
+            if (op != AUTH_BROKER_OP_VERIFY || plen > AUTH_BROKER_MAX_PASS) {
+                secure_wipe(b->rxbuf, sizeof(b->rxbuf));
+                b->rxlen = 0;
+                return -1;
+            }
+            size_t frame_len = 2u + (size_t)plen;
+            if (b->rxlen < frame_len) {
+                break;
+            }
+
+            char pass_buf[128];
+            memset(pass_buf, 0, sizeof(pass_buf));
+            if (plen > 0) {
+                memcpy(pass_buf, b->rxbuf + 2, plen);
+            }
+            pass_buf[plen] = '\0';
+
+            size_t rem_bytes = b->rxlen - frame_len;
+            if (rem_bytes > 0) {
+                memmove(b->rxbuf, b->rxbuf + frame_len, rem_bytes);
+            }
+            secure_wipe(b->rxbuf + rem_bytes, sizeof(b->rxbuf) - rem_bytes);
+            b->rxlen = rem_bytes;
+
+            /* Reject embedded NUL bytes rather than silently truncating password. */
+            if (plen > 0 && memchr(pass_buf, '\0', plen) != NULL) {
+                secure_wipe(pass_buf, sizeof(pass_buf));
+                secure_wipe(b->rxbuf, sizeof(b->rxbuf));
+                b->rxlen = 0;
+                return -1;
+            }
+
+            frames_handled++;
+            uint64_t now = monotonic_ms();
+            uint8_t reply[3];
+            if (b->cooldown_until_ms > now) {
+                uint64_t remain = b->cooldown_until_ms - now;
+                uint16_t rem16 = remain > 65535u ? 65535u : (uint16_t)remain;
+                reply[0] = AUTH_BROKER_RATE_LIMIT;
+                reply[1] = (uint8_t)(rem16 & 0xffu);
+                reply[2] = (uint8_t)((rem16 >> 8) & 0xffu);
+                secure_wipe(pass_buf, sizeof(pass_buf));
+            } else {
+                struct passwd_entry tmp_pw;
+                memset(&tmp_pw, 0, sizeof(tmp_pw));
+                int ok = authenticate_user(passwd_path, shadow_path, user, pass_buf, &tmp_pw);
+                secure_wipe(pass_buf, sizeof(pass_buf));
+                secure_wipe(&tmp_pw, sizeof(tmp_pw));
+                if (ok) {
+                    b->fail_count = 0;
+                    b->cooldown_until_ms = 0;
+                    reply[0] = AUTH_BROKER_OK;
+                    reply[1] = 0;
+                    reply[2] = 0;
+                    fprintf(stderr, "[lexlogin] lock auth ok user=%s\n", user);
+                    fflush(stderr);
+                } else {
+                    uint32_t shift = b->fail_count > 4u ? 4u : b->fail_count;
+                    if (b->fail_count < 100u) b->fail_count++;
+                    uint32_t cd = 600u * (1u << shift);
+                    if (cd > 10000u) cd = 10000u;
+                    b->cooldown_until_ms = monotonic_ms() + (uint64_t)cd;
+                    uint16_t cd16 = (uint16_t)cd;
+                    reply[0] = AUTH_BROKER_FAIL;
+                    reply[1] = (uint8_t)(cd16 & 0xffu);
+                    reply[2] = (uint8_t)((cd16 >> 8) & 0xffu);
+                    fprintf(stderr, "[lexlogin] lock auth fail user=%s\n", user);
+                    fflush(stderr);
+                }
+            }
+
+            if (write_all_reply(b->fd, reply, sizeof(reply)) != 0) {
+                secure_wipe(b->rxbuf, sizeof(b->rxbuf));
+                b->rxlen = 0;
+                return -1;
+            }
+        }
+
+        if (b->rxlen < sizeof(b->rxbuf) && !g_stop && frames_handled < 8) {
+            /* Drain until EAGAIN; break on next read returning EAGAIN. */
+            continue;
+        }
+        break;
+    }
+    return 0;
+}
+
+static int run_session(const struct passwd_entry *pw,
+                       const char *passwd_path, const char *shadow_path) {
     if (ensure_dir_exact("/run", 0755, 0, 0) != 0) {
         fprintf(stderr, "[lexlogin] failed to prepare /run: errno=%d\n", errno);
         return 1;
@@ -1062,7 +1238,7 @@ static int run_session(const struct passwd_entry *pw) {
     snprintf(env_sock,  sizeof(env_sock),  "LEXUI_SOCKET=%s", sock_path);
     snprintf(env_tok,   sizeof(env_tok),   "LEXUI_TOKEN=%s", hex_tok);
 
-    char *argv_child[10];
+    char *argv_child[14];
     int ai = 0;
     argv_child[ai++] = host_bin;
     argv_child[ai++] = "--desk";
@@ -1074,6 +1250,8 @@ static int run_session(const struct passwd_entry *pw) {
     }
     argv_child[ai++] = "--socket";
     argv_child[ai++] = sock_path;
+    argv_child[ai++] = "--auth-fd";
+    argv_child[ai++] = "3";
     argv_child[ai]   = NULL;
     char *envp_child[] = {
         env_user,
@@ -1088,12 +1266,23 @@ static int run_session(const struct passwd_entry *pw) {
         NULL
     };
 
+    int auth_sv[2] = {-1, -1};
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, auth_sv) != 0) {
+        fprintf(stderr, "[lexlogin] socketpair failed: errno=%d\n", errno);
+        (void)unlink(tok_path);
+        secure_wipe(hex_tok, sizeof(hex_tok));
+        secure_wipe(env_tok, sizeof(env_tok));
+        return 1;
+    }
+
     fflush(stdout);
     fflush(stderr);
 
     pid_t pid = fork();
     if (pid < 0) {
         fprintf(stderr, "[lexlogin] fork failed: errno=%d\n", errno);
+        close(auth_sv[0]);
+        close(auth_sv[1]);
         (void)unlink(tok_path);
         secure_wipe(hex_tok, sizeof(hex_tok));
         secure_wipe(env_tok, sizeof(env_tok));
@@ -1102,7 +1291,19 @@ static int run_session(const struct passwd_entry *pw) {
     if (pid == 0) {
         signal(SIGTERM, SIG_DFL);
         signal(SIGINT, SIG_DFL);
-        for (int fd = 3; fd < 64; fd++) {
+        signal(SIGPIPE, SIG_DFL);
+        close(auth_sv[0]);
+        if (auth_sv[1] != 3) {
+            if (dup2(auth_sv[1], 3) < 0) {
+                _exit(126);
+            }
+            close(auth_sv[1]);
+        }
+        int fdf = fcntl(3, F_GETFD);
+        if (fdf >= 0) {
+            (void)fcntl(3, F_SETFD, fdf & ~FD_CLOEXEC);
+        }
+        for (int fd = 4; fd < 64; fd++) {
             (void)close(fd);
         }
         execve(host_bin, argv_child, envp_child);
@@ -1110,21 +1311,66 @@ static int run_session(const struct passwd_entry *pw) {
         _exit(127);
     }
 
+    close(auth_sv[1]);
+    {
+        int pfd_f = fcntl(auth_sv[0], F_GETFD);
+        if (pfd_f >= 0) (void)fcntl(auth_sv[0], F_SETFD, pfd_f | FD_CLOEXEC);
+        int pfl = fcntl(auth_sv[0], F_GETFL);
+        if (pfl >= 0) (void)fcntl(auth_sv[0], F_SETFL, pfl | O_NONBLOCK);
+    }
+
+    struct auth_broker broker;
+    auth_broker_init(&broker, auth_sv[0]);
+
     g_child_pid = pid;
     if (g_stop) {
         (void)kill(pid, SIGTERM);
     }
 
     int status = 0;
-    for (;;) {
-        pid_t r = waitpid(pid, &status, 0);
-        if (r == pid) break;
-        if (r < 0 && errno == EINTR) {
-            if (g_stop) (void)kill(pid, SIGTERM);
-            continue;
+    int child_done = 0;
+    int sent_stop = g_stop ? 1 : 0;
+    while (!child_done) {
+        if (g_stop && !sent_stop) {
+            (void)kill(pid, SIGTERM);
+            sent_stop = 1;
         }
-        break;
+        pid_t r = waitpid(pid, &status, WNOHANG);
+        if (r == pid) {
+            child_done = 1;
+            break;
+        }
+        if (r < 0 && errno != EINTR) {
+            break;
+        }
+        if (broker.fd >= 0) {
+            struct pollfd pfd;
+            pfd.fd = broker.fd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            int pr = poll(&pfd, 1, 100);
+            if (pr > 0) {
+                if (pfd.revents & POLLIN) {
+                    if (auth_broker_step(&broker, pw->name, passwd_path, shadow_path) < 0) {
+                        close(broker.fd);
+                        broker.fd = -1;
+                    }
+                } else if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) {
+                    secure_wipe(broker.rxbuf, sizeof(broker.rxbuf));
+                    broker.rxlen = 0;
+                    close(broker.fd);
+                    broker.fd = -1;
+                }
+            }
+        } else {
+            sleep_ms_interruptible(50);
+        }
     }
+    if (broker.fd >= 0) {
+        close(broker.fd);
+        broker.fd = -1;
+    }
+    secure_wipe(&broker, sizeof(broker));
     g_child_pid = -1;
 
     (void)unlink(sock_path);
@@ -1270,7 +1516,7 @@ static int run_interactive_greeter(const char *fb_path, const char *input_path,
 
         if (g_stop) break;
         if (logged_in) {
-            (void)run_session(&pw);
+            (void)run_session(&pw, passwd_path, shadow_path);
         }
     }
     return 0;
@@ -1406,7 +1652,162 @@ static int run_selftest(void) {
         return 1;
     }
 
-    printf("[lexlogin] selftest PASS (SHA-256, HMAC-SHA256, PBKDF2-HMAC-SHA256, shadow/passwd verify)\n");
+    /* 8. Private socketpair auth-broker + partial read + rate-limit selftest */
+    char pw_b[] = "/tmp/lexlogin_bpw_XXXXXX";
+    char sh_b[] = "/tmp/lexlogin_bsh_XXXXXX";
+    int fd_bpw = mkstemp(pw_b);
+    int fd_bsh = mkstemp(sh_b);
+    if (fd_bpw < 0 || fd_bsh < 0) {
+        fprintf(stderr, "[lexlogin] selftest FAIL: broker mkstemp failed\n");
+        return 1;
+    }
+    dprintf(fd_bpw, "lex:x:1000:1000:Lex:/mnt/home/lex:/bin/sh\n");
+    dprintf(fd_bsh, "lex:%s:19000:0:99999:7:::\n", shadow_field);
+    close(fd_bpw);
+    close(fd_bsh);
+
+    int sv[2] = {-1, -1};
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+        unlink(pw_b);
+        unlink(sh_b);
+        fprintf(stderr, "[lexlogin] selftest FAIL: socketpair failed\n");
+        return 1;
+    }
+    int sv0fl = fcntl(sv[0], F_GETFL);
+    if (sv0fl >= 0) (void)fcntl(sv[0], F_SETFL, sv0fl | O_NONBLOCK);
+    struct auth_broker br;
+    auth_broker_init(&br, sv[0]);
+
+    /* 8a. Partial-write valid password ("lexpass") */
+    uint8_t req_ok[9] = { AUTH_BROKER_OP_VERIFY, 7, 'l','e','x','p','a','s','s' };
+    if (write(sv[1], req_ok, 4) != 4 || auth_broker_step(&br, "lex", pw_b, sh_b) != 0 ||
+        write(sv[1], req_ok + 4, 5) != 5 || auth_broker_step(&br, "lex", pw_b, sh_b) != 0) {
+        fprintf(stderr, "[lexlogin] selftest FAIL: broker valid step failed\n");
+        close(sv[0]); close(sv[1]); unlink(pw_b); unlink(sh_b);
+        return 1;
+    }
+    uint8_t rep[3];
+    if (read(sv[1], rep, 3) != 3 || rep[0] != AUTH_BROKER_OK || rep[1] != 0 || rep[2] != 0) {
+        fprintf(stderr, "[lexlogin] selftest FAIL: broker valid reply=%u,%u,%u\n", rep[0], rep[1], rep[2]);
+        close(sv[0]); close(sv[1]); unlink(pw_b); unlink(sh_b);
+        return 1;
+    }
+
+    /* 8b. Wrong password -> FAIL + >= 600ms backoff */
+    uint8_t req_bad[7] = { AUTH_BROKER_OP_VERIFY, 5, 'w','r','o','n','g' };
+    if (write(sv[1], req_bad, sizeof(req_bad)) != (ssize_t)sizeof(req_bad) ||
+        auth_broker_step(&br, "lex", pw_b, sh_b) != 0 ||
+        read(sv[1], rep, 3) != 3) {
+        fprintf(stderr, "[lexlogin] selftest FAIL: broker bad step failed\n");
+        close(sv[0]); close(sv[1]); unlink(pw_b); unlink(sh_b);
+        return 1;
+    }
+    uint16_t backoff_ms = (uint16_t)rep[1] | ((uint16_t)rep[2] << 8);
+    if (rep[0] != AUTH_BROKER_FAIL || backoff_ms < 600u) {
+        fprintf(stderr, "[lexlogin] selftest FAIL: broker bad reply=%u backoff=%u\n", rep[0], backoff_ms);
+        close(sv[0]); close(sv[1]); unlink(pw_b); unlink(sh_b);
+        return 1;
+    }
+
+    /* 8c. Immediate retry during cooldown -> RATE_LIMIT (0x02) even with correct password */
+    if (write(sv[1], req_ok, sizeof(req_ok)) != (ssize_t)sizeof(req_ok) ||
+        auth_broker_step(&br, "lex", pw_b, sh_b) != 0 ||
+        read(sv[1], rep, 3) != 3) {
+        fprintf(stderr, "[lexlogin] selftest FAIL: broker rate-limit step failed\n");
+        close(sv[0]); close(sv[1]); unlink(pw_b); unlink(sh_b);
+        return 1;
+    }
+    uint16_t rem_ms = (uint16_t)rep[1] | ((uint16_t)rep[2] << 8);
+    if (rep[0] != AUTH_BROKER_RATE_LIMIT || rem_ms == 0) {
+        fprintf(stderr, "[lexlogin] selftest FAIL: expected RATE_LIMIT got status=%u rem=%u\n", rep[0], rem_ms);
+        close(sv[0]); close(sv[1]); unlink(pw_b); unlink(sh_b);
+        return 1;
+    }
+
+    /* 8d. Wait past cooldown -> valid password succeeds and resets fail_count */
+    sleep_ms_interruptible((int)backoff_ms + 80);
+    if (write(sv[1], req_ok, sizeof(req_ok)) != (ssize_t)sizeof(req_ok) ||
+        auth_broker_step(&br, "lex", pw_b, sh_b) != 0 ||
+        read(sv[1], rep, 3) != 3 ||
+        rep[0] != AUTH_BROKER_OK || br.fail_count != 0) {
+        fprintf(stderr, "[lexlogin] selftest FAIL: post-cooldown auth failed status=%u fails=%u\n",
+                rep[0], br.fail_count);
+        close(sv[0]); close(sv[1]); unlink(pw_b); unlink(sh_b);
+        return 1;
+    }
+
+    /* 8e. Invalid op -> broker rejects (-1) */
+    uint8_t req_inv[2] = { 99, 0 };
+    if (write(sv[1], req_inv, 2) != 2 || auth_broker_step(&br, "lex", pw_b, sh_b) != -1) {
+        fprintf(stderr, "[lexlogin] selftest FAIL: invalid op not rejected\n");
+        close(sv[0]); close(sv[1]); unlink(pw_b); unlink(sh_b);
+        return 1;
+    }
+    close(sv[0]);
+    close(sv[1]);
+
+    /* 8f. plen = 128 (> MAX_PASS) -> broker rejects (-1) */
+    int sv2[2] = {-1, -1};
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv2) != 0) {
+        unlink(pw_b); unlink(sh_b);
+        return 1;
+    }
+    int sv2fl = fcntl(sv2[0], F_GETFL);
+    if (sv2fl >= 0) (void)fcntl(sv2[0], F_SETFL, sv2fl | O_NONBLOCK);
+    auth_broker_init(&br, sv2[0]);
+    uint8_t req_big[2] = { AUTH_BROKER_OP_VERIFY, 128 };
+    if (write(sv2[1], req_big, 2) != 2 || auth_broker_step(&br, "lex", pw_b, sh_b) != -1) {
+        fprintf(stderr, "[lexlogin] selftest FAIL: plen=128 not rejected\n");
+        close(sv2[0]); close(sv2[1]); unlink(pw_b); unlink(sh_b);
+        return 1;
+    }
+    close(sv2[0]);
+    close(sv2[1]);
+
+    /* 8g. Embedded NUL in password -> broker rejects (-1) without calling authenticate_user */
+    int sv3[2] = {-1, -1};
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv3) != 0) {
+        unlink(pw_b); unlink(sh_b);
+        return 1;
+    }
+    int sv3fl = fcntl(sv3[0], F_GETFL);
+    if (sv3fl >= 0) (void)fcntl(sv3[0], F_SETFL, sv3fl | O_NONBLOCK);
+    auth_broker_init(&br, sv3[0]);
+    uint8_t req_nul[10] = { AUTH_BROKER_OP_VERIFY, 8, 'l','e','x','p','a','s','s','\0' };
+    if (write(sv3[1], req_nul, sizeof(req_nul)) != (ssize_t)sizeof(req_nul) ||
+        auth_broker_step(&br, "lex", pw_b, sh_b) != -1) {
+        fprintf(stderr, "[lexlogin] selftest FAIL: embedded NUL password not rejected\n");
+        close(sv3[0]); close(sv3[1]); unlink(pw_b); unlink(sh_b);
+        return 1;
+    }
+    close(sv3[0]);
+    close(sv3[1]);
+
+    /* 8h. Peer closed before reply -> SIGPIPE survival (send MSG_NOSIGNAL returns -1 cleanly) */
+    int sv4[2] = {-1, -1};
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv4) != 0) {
+        unlink(pw_b); unlink(sh_b);
+        return 1;
+    }
+    int sv4fl = fcntl(sv4[0], F_GETFL);
+    if (sv4fl >= 0) (void)fcntl(sv4[0], F_SETFL, sv4fl | O_NONBLOCK);
+    auth_broker_init(&br, sv4[0]);
+    if (write(sv4[1], req_ok, sizeof(req_ok)) != (ssize_t)sizeof(req_ok)) {
+        close(sv4[0]); close(sv4[1]); unlink(pw_b); unlink(sh_b);
+        return 1;
+    }
+    close(sv4[1]);
+    if (auth_broker_step(&br, "lex", pw_b, sh_b) != -1) {
+        fprintf(stderr, "[lexlogin] selftest FAIL: peer-closed reply did not fail cleanly\n");
+        close(sv4[0]); unlink(pw_b); unlink(sh_b);
+        return 1;
+    }
+    close(sv4[0]);
+
+    unlink(pw_b);
+    unlink(sh_b);
+
+    printf("[lexlogin] selftest PASS (SHA-256, HMAC-SHA256, PBKDF2-HMAC-SHA256, shadow/passwd verify, auth-broker socketpair, rate-limit, NUL/plen/SIGPIPE)\n");
     return 0;
 }
 
@@ -1450,6 +1851,8 @@ int main(int argc, char **argv) {
         }
     }
 
+    signal(SIGPIPE, SIG_IGN);
+
     if (selftest) {
         return run_selftest();
     }
@@ -1472,7 +1875,7 @@ int main(int argc, char **argv) {
         }
         fprintf(stderr, "[lexlogin] autologin user=%s uid=%u gid=%u\n", pw.name, pw.uid, pw.gid);
         fflush(stderr);
-        return run_session(&pw);
+        return run_session(&pw, passwd_path, shadow_path);
     }
 
     return run_interactive_greeter(fb_path, input_path, passwd_path, shadow_path);

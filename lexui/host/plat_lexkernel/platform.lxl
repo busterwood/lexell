@@ -4,9 +4,11 @@
 // Vulkan, X11 or Wayland dependencies.
 
 import "ffi"
+import "fs"
 import "io"
 import "os"
 import "strings"
+import "time"
 import "../plat_types"
 
 extern "c" fn openPath(path: &str, flags: i32, mode: i32): i32 as "open"
@@ -169,6 +171,7 @@ pub type PlatHost = record {
     lexlinkFd: i32
     listenFd: i32
     ctrlFd: i32
+    authFd: i32
     sandboxed: bool
     socketPath: str
     controlSocket: str
@@ -354,7 +357,7 @@ pub fn plat_init(cfg: plat_types.WindowConfig): Result[PlatInit, str] {
     let fbPitchVal = if fbPitch > 0 { fbPitch } else { fbW * 4 }
     let host = PlatHost{
         epfd: epfd, wakeFd: wakeFd, inputFd: inputFd, fbFd: fbFd, lexlinkFd: lexlinkFd,
-        listenFd: listenFd, ctrlFd: ctrlFd, sandboxed: false,
+        listenFd: listenFd, ctrlFd: ctrlFd, authFd: i32(-1), sandboxed: false,
         socketPath: cfg.socketPath.clone(), controlSocket: cfg.controlSocket.clone(),
         fbW: fbW, fbH: fbH, fbPitch: fbPitchVal,
         heads: heads, focusHead: 0, totalW: if totalW > 0 { totalW } else { fbW },
@@ -408,6 +411,7 @@ pub fn plat_shutdown(host: mut &PlatHost) {
     }
     if host.inputFd >= 0 { let _c = cClose(host.inputFd); host.inputFd = -1 }
     if host.lexlinkFd >= 0 { let _c = cClose(host.lexlinkFd); host.lexlinkFd = -1 }
+    if host.authFd >= 0 { let _c = cClose(host.authFd); host.authFd = -1 }
     for hi in 0..len(host.heads) {
         if host.heads[hi].fd >= 0 {
             let _c = cClose(host.heads[hi].fd)
@@ -561,6 +565,112 @@ pub fn plat_bind_sockets(host: mut &PlatHost, sockPath: &str, ctrlPath: &str): R
         }
     }
     return Ok(Unit{})
+}
+
+pub fn plat_set_auth_fd(host: mut &PlatHost, fd: int) {
+    if fd >= 3 && fd < 64 {
+        if cFcntl(i32(fd), F_SETFD, FD_CLOEXEC) == 0 {
+            host.authFd = i32(fd)
+        } else {
+            host.authFd = i32(-1)
+        }
+    } else if fd < 0 {
+        host.authFd = i32(-1)
+    }
+}
+
+pub fn plat_verify_session_password(host: mut &PlatHost, pass: &[byte]): []int {
+    if host.authFd < 0 { return [0, 0] }
+    let plen = len(pass)
+    if plen > 127 { return [0, 0] }
+    var req: []byte = array(2 + plen, byte(0))
+    req[0] = byte(1)
+    req[1] = byte(plen)
+    for i in 0..plen { req[2 + i] = pass[i] }
+
+    let deadlineNs = time.monotonicNs() + 10000000000
+    var off = 0
+    var writeOk = true
+    while off < len(req) {
+        let w = sysWrite(int(host.authFd), &req[off..len(req)], len(req) - off)
+        if w > 0 {
+            off += w
+        } else if w < 0 && (-w == 4 || -w == 11) {
+            if -w == 11 {
+                var polled = false
+                while true {
+                    let remNs = deadlineNs - time.monotonicNs()
+                    if remNs <= 0 { break }
+                    let remMs = max(1, int(remNs / 1000000))
+                    let p = host.waitMem.ptr()
+                    ffi.pokeI32(p, 0, host.authFd)
+                    ffi.pokeI32(p, 1, 4) // POLLOUT
+                    let pr = cPoll(p, u64(1), i32(remMs))
+                    if pr > 0 { polled = true; break }
+                    if pr < 0 && cErrno() == 4 { continue }
+                    break
+                }
+                if !polled { writeOk = false; break }
+            }
+        } else {
+            writeOk = false
+            break
+        }
+    }
+    // Zero-wipe password request buffer immediately after write.
+    for i in 0..len(req) { req[i] = byte(0) }
+    if !writeOk {
+        if off > 0 && host.authFd >= 0 {
+            let _cl = cClose(host.authFd)
+            host.authFd = i32(-1)
+        }
+        return [0, 0]
+    }
+
+    var resp: []byte = array(3, byte(0))
+    var tmp: []byte = array(3, byte(0))
+    var roff = 0
+    var readOk = true
+    while roff < 3 {
+        var ready = false
+        while true {
+            let remNs = deadlineNs - time.monotonicNs()
+            if remNs <= 0 { break }
+            let remMs = max(1, int(remNs / 1000000))
+            let p = host.waitMem.ptr()
+            ffi.pokeI32(p, 0, host.authFd)
+            ffi.pokeI32(p, 1, 1) // POLLIN
+            let pr = cPoll(p, u64(1), i32(remMs))
+            if pr > 0 { ready = true; break }
+            if pr < 0 && cErrno() == 4 { continue }
+            break
+        }
+        if !ready {
+            readOk = false
+            break
+        }
+        let r = sysRead(int(host.authFd), mut &tmp, 3 - roff)
+        if r > 0 {
+            for k in 0..r { resp[roff + k] = tmp[k] }
+            roff += r
+        } else if r < 0 && (-r == 4 || -r == 11) {
+            continue
+        } else {
+            readOk = false
+            break
+        }
+    }
+    if !readOk {
+        // Fail-closed: close authFd so a late unread AUTH_BROKER_OK can never desync future attempts.
+        if host.authFd >= 0 {
+            let _cl = cClose(host.authFd)
+            host.authFd = i32(-1)
+        }
+        return [0, 0]
+    }
+    let status = int(resp[0])
+    let backoffMs = int(resp[1]) | (int(resp[2]) << 8)
+    return [status, backoffMs]
 }
 
 pub fn plat_output_buffer_path(host: &PlatHost, idx: int): str {
@@ -1195,7 +1305,11 @@ pub fn plat_pty_spawn(host: mut &PlatHost, spec: plat_types.PtySpec): Result[pla
     for ei in 0..nEnv { envpMem.setPtr(ei, envMems[ei].ptr()) }
     envpMem.setPtr(nEnv, nullPtr())
     let envpPtr = ptrToInt(envpMem.ptr())
-    let cwdMem = ffi.cstr(&envHome)
+    var spawnCwd = envHome.clone()
+    if len(spec.cwd) > 0 && len(spec.cwd) <= 256 && spec.cwd[0] == byte('/') && fs.isDir(&spec.cwd) {
+        spawnCwd = spec.cwd.clone()
+    }
+    let cwdMem = ffi.cstr(&spawnCwd)
     let cwdPtr = ptrToInt(cwdMem.ptr())
     let enforceSandbox = host.sandboxed || libcSyscall(SYS_GETEUID, 0, 0, 0, 0, 0) != 0
     let pid = i32(libcSyscall(57, 0, 0, 0, 0, 0))
