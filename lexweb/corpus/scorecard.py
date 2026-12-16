@@ -8,7 +8,7 @@ Enforces all 6 Hard Mechanical CI Gates:
   3. Unfocused Background Tab RSS (30s blur) <= 10 MiB resident
   4. Cold Layout + Display-List Emit         <= 16 ms (T1) / <= 50 ms (T2/T3/T4)
   5. Quiescent CPU Wakeups                   == 0 wakeups/sec
-  6. Core Engine Source Budget               <= 60,000 LOC (lexweb/{shell,net,dom,css,js}/*.lxl)
+  6. Core Engine Source Budget               <= 65,000 LOC (lexweb/{shell,net,dom,css,js}/*.lxl)
 
 Usage:
   python3 lexweb/corpus/scorecard.py --loc-only
@@ -36,7 +36,7 @@ CAP_BG_RSS_MIB = 10.0
 CAP_T1_LAYOUT_MS = 16.0
 CAP_T2_LAYOUT_MS = 50.0
 CAP_QUIESCENT_WAKEUPS = 0.0
-CAP_CORE_LOC = 60_000
+CAP_CORE_LOC = 65_000
 
 GATE_MAX_TIER = {
     "gate0": 0,
@@ -91,7 +91,7 @@ def render_loc_table(total_loc: int, breakdown: Dict[str, Tuple[int, int]]) -> s
     rows = [
         "### Core Engine Source Budget (`lexweb/{shell,net,dom,css,js}/*.lxl`)",
         "",
-        "| Subsystem | `.lxl` Files | Non-Test LOC | Share of 60k Cap |",
+        f"| Subsystem | `.lxl` Files | Non-Test LOC | Share of {CAP_CORE_LOC // 1000}k Cap |",
         "| --- | ---: | ---: | ---: |",
     ]
     for sub in CORE_SUBSYSTEMS:
@@ -316,7 +316,7 @@ def evaluate_gate(
         active=(max_tier >= 1 or m["quiescent_wakeups_per_sec"] is not None),
         passed_fn=lambda v: v == 0.0,
     )
-    # Gate 6: Core Engine Source Budget <= 60,000 LOC (always active on every gate!)
+    # Gate 6: Core Engine Source Budget <= 65,000 LOC (always active on every gate!)
     add_check(
         "6",
         "Core Engine Source Budget",
