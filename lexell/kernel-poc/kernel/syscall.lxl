@@ -255,6 +255,9 @@ const SYS_LEXELL_TEST_SOFT_TRAP: u64 = 459
 const SYS_LEXELL_DROP_CAPS: u64       = 468
 const SYS_LEXELL_SET_VIP_TABLE: u64   = 473
 const SYS_LEXELL_SET_SERVICE_CTX: u64 = 474
+const SYS_LEXELL_SET_SANDBOX: u64     = 480
+const SYS_LEXELL_GET_SANDBOX: u64     = 481
+const SYS_PTRACE: u64                 = 101
 
 const ARCH_SET_FS: u64         = 0x1002
 const PROT_WRITE: u64          = 2
@@ -346,15 +349,18 @@ fn tryPrepareLexFsPath(
 
 fn normalizeLexFsDirRel(
     core: mut &tcb.CoreLocal, fs: &lexfs.CoreLexFs, pm: arch.PhysMapper,
-    respLen: int, rawRel: &[byte], outRel: mut &[byte], outLen: mut &int
+    cIdx: int, cSlot: int, respLen: int, rawRel: &[byte], outRel: mut &[byte], outLen: mut &int
 ): i32 {
     let dirBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(0) * 4096, 4096)
     let dTake = if respLen > 4095 { 4095 } else if respLen < 0 { 0 } else { respLen }
-    let dRead = if dTake > 0 { lexfs.shmReadBytes(fs, pm, mut &dirBuf[0..dTake]) } else { 0 }
+    let serverCr3 = core.tcbPtrRo(int(fs.serverTcbIdx))[0].regs.cr3
+    let dRead = if dTake > 0 { lexfs.slotDataReadBytes(fs, pm, cSlot, serverCr3, mut &dirBuf[0..dTake]) } else { 0 }
     let baseBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(1) * 4096, 4096)
     let baseLen = fdops.formatMountCwd(core, pm, fs.lexfsId, &dirBuf[0..dRead], baseBuf)
     let normBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(2) * 4096, 4096)
-    let nlen = vfs.CoreVfs.normalizePath(&baseBuf[0..baseLen], rawRel, normBuf)
+    let nlen0 = vfs.CoreVfs.normalizePath(&baseBuf[0..baseLen], rawRel, normBuf)
+    if nlen0 <= 0 || nlen0 >= vfs.PATH_MAX { return -36 }
+    let nlen = fdops.clampToChroot(core, pm, cIdx, nlen0, normBuf)
     if nlen <= 0 || nlen >= vfs.PATH_MAX { return -36 }
     let normSlice = &normBuf[0..int(nlen)]
     var me = vfs.emptyMountEntry()
@@ -582,7 +588,7 @@ fn advanceLexFsDirNormPhase(
     if rPhase == 1 {
         let pLen = lexfs.readReqPath(pm, fs.slotReqRo(pm, cSlot), false, tmpPath)
         var newLen = 0
-        let rc = normalizeLexFsDirRel(core, fs, pm, respDataLen, &tmpPath[0..pLen], outPath, mut &newLen)
+        let rc = normalizeLexFsDirRel(core, fs, pm, cIdx, cSlot, respDataLen, &tmpPath[0..pLen], outPath, mut &newLen)
         if rc < 0 {
             let errR = if rKind == lexfs.REQ_RENAME { ~u64(17) } else { ~u64(1) }
             proc.finishLexFsSlotWithAux(core, pm, cIdx, slot, cSlot, errR, 0)
@@ -600,7 +606,7 @@ fn advanceLexFsDirNormPhase(
     }
     let p2Len = lexfs.readReqPath(pm, fs.slotReqRo(pm, cSlot), true, tmpPath)
     var newLen2 = 0
-    let rc2 = normalizeLexFsDirRel(core, fs, pm, respDataLen, &tmpPath[0..p2Len], outPath, mut &newLen2)
+    let rc2 = normalizeLexFsDirRel(core, fs, pm, cIdx, cSlot, respDataLen, &tmpPath[0..p2Len], outPath, mut &newLen2)
     if rc2 < 0 { proc.finishLexFsSlotWithAux(core, pm, cIdx, slot, cSlot, ~u64(17), 0); return }
     if !lexfs.setReqPath(mut &core.pool, pm, fs.slotReqMut(pm, cSlot), true, &outPath[0..newLen2]) {
         proc.finishLexFsSlotWithAux(core, pm, cIdx, slot, cSlot, ~u64(11), 0)
@@ -645,6 +651,7 @@ fn stageLexFsExecve(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cIdx: int, sl
     var respIno: u32 = 0
     var respMode: u32 = 0
     var respSize: u64 = 0
+    var respCursor: u64 = 0
     var respDataLen = 0
     {
         let hdr = fs.slotHdr(pm, cSlot)
@@ -652,11 +659,22 @@ fn stageLexFsExecve(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cIdx: int, sl
         respIno     = hdr.respIno
         respMode    = hdr.respMode
         respSize    = hdr.respSize
+        respCursor  = hdr.respNextCursor
         respDataLen = int(hdr.respDataLen)
     }
     if fs.slotReqRo(pm, cSlot).phase == 0 {
         if respStatus < 0 { proc.freeSlotExecBuf(core, pm, slot, cSlot); proc.finishLexFsSlotWithAux(core, pm, cIdx, slot, cSlot, statusToU64(respStatus), 0); return false }
         if (respMode & 0xf000) == 0x4000 { proc.freeSlotExecBuf(core, pm, slot, cSlot); proc.finishLexFsSlotWithAux(core, pm, cIdx, slot, cSlot, ~u64(12), 0); return false }
+        let reqCreds = fs.slotReqRo(pm, cSlot).callerCreds
+        let cEuid = reqCreds & 0xffff
+        let cEgid = (reqCreds >> 16) & 0xffff
+        let inoUid = u32(respCursor & 0xffff_ffff)
+        let inoGid = u32((respCursor >> 32) & 0xffff_ffff)
+        if !vfs.dacCheck(cEuid, cEgid, inoUid, inoGid, respMode, 1) {
+            proc.freeSlotExecBuf(core, pm, slot, cSlot)
+            proc.finishLexFsSlotWithAux(core, pm, cIdx, slot, cSlot, ~u64(12), 0)
+            return false
+        }
         if respSize == 0 || respSize > 256 * 1024 * 1024 { proc.freeSlotExecBuf(core, pm, slot, cSlot); proc.finishLexFsSlotWithAux(core, pm, cIdx, slot, cSlot, ~u64(7), 0); return false }
         let pages = int((respSize + 4095) / 4096)
         match core.pool.allocContiguousZeroed(pm, pages) {
@@ -1049,10 +1067,8 @@ fn completeLexFsNonExecSlot(
         } else if kind == lexfs.REQ_STAT || kind == lexfs.REQ_STATX {
             var st: [144]byte = [0; 144]
             lexfs.fillStatBuf(respIno, respMode, respSize, respNlink, mut &st)
-            if !isRem {
-                ring.putU32LE(mut &st, 28, core.tcbPtr(cIdx)[0].euid)
-                ring.putU32LE(mut &st, 32, core.tcbPtr(cIdx)[0].egid)
-            }
+            ring.putU32LE(mut &st, 28, u32(respCursor & 0xffff_ffff))
+            ring.putU32LE(mut &st, 32, u32((respCursor >> 32) & 0xffff_ffff))
             if kind == lexfs.REQ_STAT {
                 retVal = if uaccess.copyToUser(mut &core.pool, pm, cr3, rUserVa, &st) { 0 } else { ~u64(13) }
             } else {
@@ -1075,7 +1091,13 @@ fn completeLexFsNonExecSlot(
             let take = if u64(respDataLen) > rLength { int(rLength) } else { respDataLen }
             retVal = if take > 0 && !lexfs.slotDataCopyUser(fs, mut &core.pool, pm, cSlot, serverCr3, cr3, rUserVa, take, true, scratchPhys) { ~u64(13) } else { u64(take) }
         } else if kind == lexfs.REQ_CHDIR {
-            if (respMode & 0xf000) != 0x4000 { retVal = ~u64(19) } else {
+            let chCreds = fs.slotReqRo(pm, cSlot).callerCreds
+            let chUid = chCreds & 0xffff
+            let chGid = (chCreds >> 16) & 0xffff
+            if (respMode & 0xf000) != 0x4000 { retVal = ~u64(19) }
+            else if !vfs.dacCheck(chUid, chGid, u32(respCursor & 0xffff_ffff), u32((respCursor >> 32) & 0xffff_ffff), respMode, 1) {
+                retVal = ~u64(12) // -EACCES
+            } else {
                 let relBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(1) * 4096, 4096)
                 let rLen = lexfs.readReqPath(pm, fs.slotReqRo(pm, cSlot), false, relBuf)
                 let tmpCwd = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(0) * 4096, 4096)
@@ -1429,7 +1451,7 @@ fn tryDispatchLexFsOpen(
         (if (flags & fdops.O_NONBLOCK) != 0 { tcb.FD_FLAG_NONBLOCK } else { 0 })
     req.reqKind = lexfs.REQ_OPEN; req.op = lexfs.OP_OPEN_CREATE
     req.flags = u32(flags & 0xffff_ffff)
-    req.mode = if rawPerm == 0 { u32(0x1a4) } else { rawPerm & ~core.tcbPtr(idx)[0].umask }
+    req.mode = rawPerm & ~core.tcbPtr(idx)[0].umask
     req.arg0 = u64(fdFlags)
     sched.submitLexFsReq(core, txPeer, rxPeer, pm, idx, mut &req)
 }
@@ -1441,11 +1463,15 @@ fn tryStatUnixSocketPath(
     if core.unixPathsPhys == 0 || pathVa == 0 { return None }
     let uBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(0) * 4096, 4096)
     let uLen = fdops.resolveUserPathEx(core, pm, idx, dirfdU64, pathVa, (flags & fdops.AT_SYMLINK_NOFOLLOW) == 0, uBuf)
-    if uLen <= 0 || !syscall_net.hasUnixListenerPath(core, pm, &uBuf[0..int(uLen)]) { return None }
+    if uLen <= 0 { return None }
+    var uMode: u32 = 0
+    var uUid: u32 = 0
+    var uGid: u32 = 0
+    if !syscall_net.statUnixSocketPath(core, pm, &uBuf[0..int(uLen)], mut &uMode, mut &uUid, mut &uGid) { return None }
     var st: [144]byte = [0; 144]
-    lexfs.fillStatBuf(999, 0xc1ff, 0, 1, mut &st)
-    ring.putU32LE(mut &st, 28, core.tcbPtr(idx)[0].euid)
-    ring.putU32LE(mut &st, 32, core.tcbPtr(idx)[0].egid)
+    lexfs.fillStatBuf(999, uMode, 0, 1, mut &st)
+    ring.putU32LE(mut &st, 28, uUid)
+    ring.putU32LE(mut &st, 32, uGid)
     if isStatx {
         var sx: [256]byte = [0; 256]
         fdops.statToStatx(&st, mut &sx)
@@ -1513,22 +1539,35 @@ fn dispatchLexFsSimplePath(
         let uBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(1) * 4096, 4096)
         let uLen = fdops.resolveUserPathEx(core, pm, idx, dirfdU64, pathVa, followLast, uBuf)
         if uLen > 0 {
-            if reqKind == lexfs.REQ_CHMOD && syscall_net.hasUnixListenerPath(core, pm, &uBuf[0..int(uLen)]) {
-                lexfs.freeReqPaths(mut &core.pool, pm, mut &req)
-                core.tcbPtr(idx)[0].regs.rax = u64(0); proc.resumeActiveSlot(core, idx)
+            if reqKind == lexfs.REQ_CHMOD {
+                match syscall_net.chmodUnixSocketPath(core, pm, idx, &uBuf[0..int(uLen)], u32(mode & 0x0fff)) {
+                    Some(res) {
+                        lexfs.freeReqPaths(mut &core.pool, pm, mut &req)
+                        core.tcbPtr(idx)[0].regs.rax = res; proc.resumeActiveSlot(core, idx)
+                    }
+                    None {}
+                }
             }
-            if reqKind == lexfs.REQ_UNLINK && (flags & fdops.AT_REMOVEDIR) == 0 && syscall_net.unlinkUnixPath(core, pm, &uBuf[0..int(uLen)]) {
-                lexfs.freeReqPaths(mut &core.pool, pm, mut &req)
-                core.tcbPtr(idx)[0].regs.rax = u64(0); proc.resumeActiveSlot(core, idx)
+            if reqKind == lexfs.REQ_UNLINK && (flags & fdops.AT_REMOVEDIR) == 0 {
+                match syscall_net.unlinkUnixPathChecked(core, pm, idx, &uBuf[0..int(uLen)]) {
+                    Some(res) {
+                        lexfs.freeReqPaths(mut &core.pool, pm, mut &req)
+                        core.tcbPtr(idx)[0].regs.rax = res; proc.resumeActiveSlot(core, idx)
+                    }
+                    None {}
+                }
             }
         }
     }
     if r == 0 { return false }
+    if reqKind == lexfs.REQ_ACCESS && (mode & ~u64(7)) != 0 {
+        lexfs.freeReqPaths(mut &core.pool, pm, mut &req)
+        core.tcbPtr(idx)[0].regs.rax = ~u64(21); proc.resumeActiveSlot(core, idx)
+    }
     req.reqKind = reqKind; req.op = op; req.flags = u32(flags & 0xffff_ffff)
     req.mode = u32(mode & 0x0fff); req.length = extra; req.userVa = userVa
     if reqKind == lexfs.REQ_MKDIR {
-        let rawPerm = u32(mode & 0x0fff)
-        req.mode = if rawPerm == 0 { u32(0x1ed) } else { rawPerm & ~core.tcbPtr(idx)[0].umask }
+        req.mode = u32(mode & 0x0fff) & ~core.tcbPtr(idx)[0].umask
     } else if reqKind == lexfs.REQ_UNLINK && (flags & fdops.AT_REMOVEDIR) != 0 {
         req.reqKind = lexfs.REQ_RMDIR; req.op = lexfs.OP_RMDIR
     }
@@ -1562,7 +1601,7 @@ fn tryDispatchLexFsFd(
         req.reqKind = lexfs.REQ_LSEEK_END; req.op = lexfs.OP_STAT; req.arg0 = a2
     } else if sysno == SYS_FCHDIR {
         if fe.kind != tcb.FD_LEXFS_DIR { return }
-        req.reqKind = lexfs.REQ_FCHDIR; req.op = lexfs.OP_BUILD_DIR_PATH
+        req.reqKind = lexfs.REQ_FCHDIR; req.op = lexfs.OP_BUILD_DIR_PATH; req.flags = 1
     } else if sysno == SYS_FSYNC || sysno == SYS_FDATASYNC {
         req.reqKind = lexfs.REQ_SYNC; req.op = lexfs.OP_SYNC
     } else if sysno == SYS_GETDENTS64 {
@@ -1573,6 +1612,14 @@ fn tryDispatchLexFsFd(
         req.length = if a3 > u64(lexfs.LEXFS_DATA_MAX) { u64(lexfs.LEXFS_DATA_MAX) } else { a3 }
     } else if sysno == SYS_FCHMOD {
         req.reqKind = lexfs.REQ_CHMOD; req.op = lexfs.OP_CHMOD; req.mode = u32(a2 & 0x0fff)
+    } else if sysno == SYS_FCHOWN {
+        let fcU = u32(a2 & 0xffff_ffff)
+        let fcG = u32(a3 & 0xffff_ffff)
+        if (fcU != 0xffff_ffff && fcU >= 65536) || (fcG != 0xffff_ffff && fcG >= 65536) {
+            core.tcbPtr(idx)[0].regs.rax = ~u64(21); proc.resumeActiveSlot(core, idx)
+        }
+        req.reqKind = lexfs.REQ_CHOWN; req.op = lexfs.OP_CHOWN
+        req.offset = (a2 & 0xffff_ffff) | ((a3 & 0xffff_ffff) << 32)
     } else if sysno == SYS_FTRUNCATE {
         if fe.kind != tcb.FD_LEXFS_FILE { return }
         let isRemote = core.coreId != 0 && core.tcbPtrRo(idx)[0].fdTableL0Phys != 0 && core.tcbPtrRo(idx)[0].leaderCore == 0
@@ -1628,6 +1675,7 @@ fn handleSetServiceCtx(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, 
         memLim              = ring.getU32LE(&ext, 16)
         sctx.uid            = ring.getU32LE(&ext, 20)
         sctx.gid            = ring.getU32LE(&ext, 24)
+        if sctx.uid >= 65536 || sctx.gid >= 65536 { return ~u64(21) }
         sctx.maxTasks       = ring.getU16LE(&ext, 28)
         sctx.isolationFlags = ring.getU16LE(&ext, 30)
         sctx.auxPort        = if a3 >= 36 { ring.getU16LE(&ext, 32) } else { 0 }
@@ -1638,8 +1686,8 @@ fn handleSetServiceCtx(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, 
     }
     if !core.setServiceCtx(pm, idx, sctx) { return ~u64(11) }
     core.tcbPtr(idx)[0].memLimitPages = memLim
-    if sctx.uid != 0 { core.tcbPtr(idx)[0].uid = sctx.uid; core.tcbPtr(idx)[0].euid = sctx.uid }
-    if sctx.gid != 0 { core.tcbPtr(idx)[0].gid = sctx.gid; core.tcbPtr(idx)[0].egid = sctx.gid }
+    if sctx.uid != 0 { core.tcbPtr(idx)[0].uid = sctx.uid; core.tcbPtr(idx)[0].euid = sctx.uid; core.tcbPtr(idx)[0].suid = sctx.uid }
+    if sctx.gid != 0 { core.tcbPtr(idx)[0].gid = sctx.gid; core.tcbPtr(idx)[0].egid = sctx.gid; core.tcbPtr(idx)[0].sgid = sctx.gid }
     return 0
 }
 
@@ -1681,8 +1729,7 @@ fn dispatchLexFsSymlink(
         let lpBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(0) * 4096, 4096)
         let nlen = fdops.resolveUserPathEx(core, pm, idx, newDirfd, linkPathVa, false, lpBuf)
         if nlen < 0 { core.tcbPtr(idx)[0].regs.rax = u64(0) -% u64(-nlen); proc.resumeActiveSlot(core, idx) }
-        let sres = core.vfs.createSymlink(mut &core.pool, pm, &lpBuf[0..int(nlen)], &tgtBuf[0..tLen])
-        core.tcbPtr(idx)[0].regs.rax = if sres < 0 { 0 -% u64(-sres) } else { u64(0) }
+        core.tcbPtr(idx)[0].regs.rax = fdops.sysSymlink(core, pm, idx, &lpBuf[0..int(nlen)], &tgtBuf[0..tLen])
         proc.resumeActiveSlot(core, idx)
     }
     if !lexfs.setReqPath(mut &core.pool, pm, mut &req, true, &tgtBuf[0..tLen]) {
@@ -2104,6 +2151,7 @@ fn handleVfioClaim(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, rxPeer:
 }
 
 fn handleVfioRelease(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, rxPeer: mut &ring.SpscRing, pm: arch.PhysMapper, idx: int, handleArg: u64, outFaultVa: u64): never {
+    if (core.tcbPtrRo(idx)[0].caps & tcb.CAP_HW_VFIO) == 0 { core.tcbPtr(idx)[0].regs.rax = ~u64(0); proc.resumeActiveSlot(core, idx) }
     if outFaultVa != 0 && outFaultVa >= uaccess.USER_STACK_TOP { core.tcbPtr(idx)[0].regs.rax = ~u64(13); proc.resumeActiveSlot(core, idx) }
     if core.coreId != 0 {
         startVfioRemoteReq(core, txPeer, rxPeer, idx, ring.VFIO_OP_RELEASE, outFaultVa, handleArg, 0, handleArg, 0, 0)
@@ -2124,6 +2172,7 @@ fn handleVfioRelease(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, rxPee
 }
 
 fn handleVfioPollFaults(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, rxPeer: mut &ring.SpscRing, pm: arch.PhysMapper, idx: int, outFaultVa: u64): never {
+    if (core.tcbPtrRo(idx)[0].caps & tcb.CAP_HW_VFIO) == 0 { core.tcbPtr(idx)[0].regs.rax = ~u64(0); proc.resumeActiveSlot(core, idx) }
     if outFaultVa == 0 || outFaultVa >= uaccess.USER_STACK_TOP { core.tcbPtr(idx)[0].regs.rax = ~u64(13); proc.resumeActiveSlot(core, idx) }
     if core.coreId != 0 {
         startVfioRemoteReq(core, txPeer, rxPeer, idx, ring.VFIO_OP_FLR, outFaultVa, 0, 0, 0, 0, 0)
@@ -2146,28 +2195,12 @@ fn handlePrctl(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, opt: u64
     }
     if opt == PR_SET_NO_NEW_PRIVS {
         if arg2 != 1 { core.tcbPtr(idx)[0].regs.rax = ~u64(21); proc.resumeActiveSlot(core, idx) }
-        if core.procNamesPhys == 0 {
-            match core.pool.allocOrder(pm, 1) {
-                Some(p) {
-                    let zw = pm.sliceMut[u64](p, 1024)
-                    for z in 0..1024 { zw[z] = 0 }
-                    core.procNamesPhys = p
-                }
-                None    { core.tcbPtr(idx)[0].regs.rax = ~u64(11); proc.resumeActiveSlot(core, idx) }
-            }
-        }
-        let tbl = pm.sliceMut[byte](core.procNamesPhys, 8192)
-        tbl[idx * 32 + 17] = 1
+        core.tcbPtr(idx)[0].noNewPrivs = byte(1)
         core.tcbPtr(idx)[0].regs.rax = u64(0)
         proc.resumeActiveSlot(core, idx)
     }
     if opt == PR_GET_NO_NEW_PRIVS {
-        var v: u64 = 0
-        if core.procNamesPhys != 0 {
-            let tbl = pm.sliceMut[byte](core.procNamesPhys, 8192)
-            v = u64(tbl[idx * 32 + 17])
-        }
-        core.tcbPtr(idx)[0].regs.rax = v
+        core.tcbPtr(idx)[0].regs.rax = u64(core.tcbPtrRo(idx)[0].noNewPrivs)
         proc.resumeActiveSlot(core, idx)
     }
     if opt == PR_SET_NAME {
@@ -2368,6 +2401,9 @@ fn handleMmap(
     let mmIdx = core.fdOwner(idx)
 
     if !isAnon && fe.kind == tcb.FD_INPUT_DEV {
+        if (core.tcbPtrRo(idx)[0].caps & tcb.CAP_HW_VFIO) == 0 && (fe.flags & tcb.FD_FLAG_HW_AUTH) == 0 {
+            core.tcbPtr(idx)[0].regs.rax = ~u64(0); proc.resumeActiveSlot(core, idx)
+        }
         if !isShared || (a3 & PROT_WRITE) != 0 { core.tcbPtr(idx)[0].regs.rax = ~u64(0); proc.resumeActiveSlot(core, idx) }
         if a6 != 0 { core.tcbPtr(idx)[0].regs.rax = ~u64(21); proc.resumeActiveSlot(core, idx) }
         let avail = input.INPUT_MAP_BYTES
@@ -2419,7 +2455,12 @@ fn handleMmap(
     }
 
     if !isAnon && fe.kind == tcb.FD_DEV_FB0 {
-        if (core.tcbPtr(idx)[0].caps & tcb.CAP_HW_VFIO) == 0 { core.tcbPtr(idx)[0].regs.rax = ~u64(0); proc.resumeActiveSlot(core, idx) }
+        if (core.tcbPtrRo(idx)[0].caps & tcb.CAP_HW_VFIO) == 0 && (fe.flags & tcb.FD_FLAG_HW_AUTH) == 0 {
+            core.tcbPtr(idx)[0].regs.rax = ~u64(0); proc.resumeActiveSlot(core, idx)
+        }
+        if isShared && (a3 & PROT_WRITE) != 0 && (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 0 {
+            core.tcbPtr(idx)[0].regs.rax = ~u64(12); proc.resumeActiveSlot(core, idx)
+        }
         let hIdx = int(fe.targetIdx)
         if hIdx < 0 || hIdx >= fb.MAX_FB_HEADS || hIdx >= int(core.fbCount) || !core.fbHeads[hIdx].ready {
             core.tcbPtr(idx)[0].regs.rax = ~u64(18); proc.resumeActiveSlot(core, idx)
@@ -2447,13 +2488,16 @@ fn handleMmap(
         }
         core.inCommitSection = 1
         let cr3 = core.tcbPtr(idx)[0].regs.cr3
-        match vm.mapDeviceBarToUser(mut &core.pool, pm, cr3, fbBaseVa, fbPhys + a6, mapLen, true) {
+        let fbWritable = ((a3 & PROT_WRITE) != 0) && ((fe.flags & tcb.FD_FLAG_ACCMODE_MASK) != 0)
+        match vm.mapDeviceBarToUserProt(mut &core.pool, pm, cr3, fbBaseVa, fbPhys + a6, mapLen, true, fbWritable) {
             Ok(_)  {
                 if isFixed { mm.flushLocalCr3(core, cr3) }
                 // A display server now owns this GOP head: stop kernel text-console
                 // mirroring on head 0 from scribbling over composited pixels.
-                core.fbHeads[hIdx].consoleOwned = true
-                if hIdx == 0 { core.fb.consoleOwned = 1 }
+                if fbWritable {
+                    core.fbHeads[hIdx].consoleOwned = true
+                    if hIdx == 0 { core.fb.consoleOwned = 1 }
+                }
                 core.tcbPtr(idx)[0].regs.rax = fbBaseVa
             }
             Err(e) { if !isFixed { core.tcbPtr(mmIdx)[0].mmapNext = fbBaseVa }; core.tcbPtr(idx)[0].regs.rax = u64(0) -% u64(-e) }
@@ -2463,7 +2507,12 @@ fn handleMmap(
     }
 
     if !isAnon && fe.kind == tcb.FD_DEV_LEXLINK {
-        if (core.tcbPtr(idx)[0].caps & tcb.CAP_HW_VFIO) == 0 { core.tcbPtr(idx)[0].regs.rax = ~u64(0); proc.resumeActiveSlot(core, idx) }
+        if (core.tcbPtrRo(idx)[0].caps & tcb.CAP_HW_VFIO) == 0 && (fe.flags & tcb.FD_FLAG_HW_AUTH) == 0 {
+            core.tcbPtr(idx)[0].regs.rax = ~u64(0); proc.resumeActiveSlot(core, idx)
+        }
+        if isShared && (a3 & PROT_WRITE) != 0 && (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 0 {
+            core.tcbPtr(idx)[0].regs.rax = ~u64(12); proc.resumeActiveSlot(core, idx)
+        }
         if (a6 & 0xfff) != 0 { core.tcbPtr(idx)[0].regs.rax = ~u64(21); proc.resumeActiveSlot(core, idx) }
         let slot = int(a6 >> 12)
         if !core.lpar.headReady(slot) { core.tcbPtr(idx)[0].regs.rax = ~u64(18); proc.resumeActiveSlot(core, idx) }
@@ -2492,7 +2541,8 @@ fn handleMmap(
         }
         core.inCommitSection = 1
         let cr3 = core.tcbPtr(idx)[0].regs.cr3
-        match vm.mapDeviceBarToUser(mut &core.pool, pm, cr3, mapBaseVa, scanPhys, mapLen, true) {
+        let llWritable = ((a3 & PROT_WRITE) != 0) && ((fe.flags & tcb.FD_FLAG_ACCMODE_MASK) != 0)
+        match vm.mapDeviceBarToUserProt(mut &core.pool, pm, cr3, mapBaseVa, scanPhys, mapLen, true, llWritable) {
             Ok(_) {
                 if isFixed { mm.flushLocalCr3(core, cr3) }
                 core.tcbPtr(idx)[0].regs.rax = mapBaseVa
@@ -2976,6 +3026,29 @@ fn maybeProxyLeaderOp(
     )
 }
 
+fn maybeProxyOpenLeader(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    rxPeer: mut &ring.SpscRing,
+    idx: int,
+    dirfd: u64,
+    pathVa: u64,
+    flags: u64,
+    mode: u64
+) {
+    let l0 = core.tcbPtrRo(idx)[0].fdTableL0Phys
+    if l0 == 0 || core.coreId == core.tcbPtrRo(idx)[0].leaderCore { return }
+    let rawU = core.tcbPtrRo(idx)[0].euid
+    let rawG = core.tcbPtrRo(idx)[0].egid
+    let cU = if rawU >= 65536 { u32(65534) } else { rawU }
+    let cG = if rawG >= 65536 { u32(65534) } else { rawG }
+    let credPack: u32 = (cU & 0xffff) | ((cG & 0xffff) << 16)
+    let sb = u64(core.tcbPtrRo(idx)[0].sandboxMask)
+    let hwBit: u64 = if (core.tcbPtrRo(idx)[0].caps & tcb.CAP_HW_VFIO) != 0 { u64(1) } else { u64(0) }
+    let a3Pack: u64 = ((mode & 0x0fff) << 16) | (sb << 28) | (hwBit << 36) | (u64(1) << 37)
+    maybeProxyLeaderOp(core, txPeer, rxPeer, idx, ring.FD_OP_OPEN_INS, credPack, u32(flags & 0xffff_ffff), dirfd, pathVa, a3Pack)
+}
+
 fn maybeProxyExistingFd(
     core: mut &tcb.CoreLocal,
     txPeer: mut &ring.SpscRing,
@@ -3019,6 +3092,8 @@ fn maybeProxyExistingFd(
         sendRes = rid
         if fdOp == ring.FD_OP_READ || fdOp == ring.FD_OP_WRITE || fdOp == ring.FD_OP_READV || fdOp == ring.FD_OP_WRITEV {
             sendArg3 = u64(1) | nbBit
+        } else if fdOp == ring.FD_OP_BIND {
+            sendArg3 = if oc == lCore { u64(lSlot) } else { u64(0xffff) }
         } else if fdOp == ring.FD_OP_CONNECT {
             sendFlags = if nbBit != 0 { 1 } else { 0 }
         } else if fdOp == ring.FD_OP_ACCEPT {
@@ -3093,7 +3168,9 @@ fn startRemoteSignal(
     sp[7] = byte(sig & 0xff)
     ring.putU32LE(mut &sp, 8, pidOrTgid)
     ring.putU32LE(mut &sp, 12, tid)
-    let sm = ring.msgWithPayload(ring.OP_SIGNAL_REQ, core.coreId, byte(16), sp)
+    ring.putU32LE(mut &sp, 16, core.tcbPtrRo(idx)[0].uid)
+    ring.putU32LE(mut &sp, 20, core.tcbPtrRo(idx)[0].euid)
+    let sm = ring.msgWithPayload(ring.OP_SIGNAL_REQ, core.coreId, byte(24), sp)
     for c in 0..nCpus {
         if c != int(core.coreId) { proc.sendToCore(core, txPeer, byte(c), sm) }
     }
@@ -3306,6 +3383,247 @@ fn handleSysUname(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, outVa
     return if uaccess.copyToUser(mut &core.pool, pm, core.tcbPtr(idx)[0].regs.cr3, outVa, &uts) { 0 } else { ~u64(13) }
 }
 
+fn onEuidTransition(core: mut &tcb.CoreLocal, idx: int, oldEuid: u32, newEuid: u32) {
+    if oldEuid == 0 && newEuid != 0 {
+        core.tcbPtr(idx)[0].caps = u64(0)
+    }
+}
+
+fn isBlockedBySandbox(mask: byte, sysno: u64, a1: u64): bool {
+    if (mask & tcb.SANDBOX_NO_SYS_ADMIN) != 0 {
+        if sysno == SYS_REBOOT || sysno == SYS_CHROOT || sysno == SYS_SETHOSTNAME ||
+           sysno == SYS_CLOCK_SETTIME || sysno == SYS_LEXELL_KEXEC_CORE ||
+           sysno == lexfs.SYS_LEXELL_FS_MOUNT || sysno == SYS_LEXELL_SET_VIP_TABLE ||
+           sysno == SYS_LEXELL_SET_SERVICE_CTX || sysno == SYS_LEXELL_TEST_SOFT_TRAP {
+            return true
+        }
+        if sysno == SYS_LEXELL_SET_ENCLAVE && a1 <= 1 {
+            return true
+        }
+    }
+    if (mask & tcb.SANDBOX_NO_HW) != 0 {
+        if sysno == vfio.SYS_LEXELL_VFIO_CLAIM || sysno == vfio.SYS_LEXELL_VFIO_BIND_IRQ ||
+           sysno == vfio.SYS_LEXELL_VFIO_RELEASE || sysno == vfio.SYS_LEXELL_VFIO_POLL_FAULTS ||
+           sysno == lexvm.SYS_LEXELL_VM_CREATE || sysno == lexvm.SYS_LEXELL_VM_MAP_MEM ||
+           sysno == lexvm.SYS_LEXELL_VM_RUN || sysno == lexvm.SYS_LEXELL_VM_DESTROY ||
+           sysno == blk3.SYS_LEXELL_BLK3_ATTACH || sysno == blk3.SYS_LEXELL_BLK3_KICK ||
+           sysno == input.SYS_LEXELL_INPUT_PUSH || sysno == sched.SYS_LEXELL_TTY_INJECT ||
+           sysno == syscall_net.SYS_LEXELL_NETDEV_ATTACH || sysno == lexring.SYS_LEXELL_SETUP_RINGS ||
+           sysno == lexring.SYS_LEXELL_PARK || sysno == lexring.SYS_LEXELL_KICK ||
+           sysno == SYS_LEXELL_BLK_BATCH || sysno == SYS_LEXELL_RECV_GRANT ||
+           sysno == SYS_LEXELL_RELEASE_GRANT || sysno == SYS_LEXELL_SHADOW_RECV {
+            return true
+        }
+    }
+    if (mask & tcb.SANDBOX_NO_PTRACE) != 0 {
+        if sysno == SYS_PTRACE { return true }
+    }
+    return false
+}
+
+fn dispatchLexFsChown(
+    core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, rxPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper, idx: int, dirfdU64: u64, pathVa: u64,
+    newUid: u64, newGid: u64, followLast: bool
+): never {
+    let chkU = u32(newUid & 0xffff_ffff)
+    let chkG = u32(newGid & 0xffff_ffff)
+    if (chkU != 0xffff_ffff && chkU >= 65536) || (chkG != 0xffff_ffff && chkG >= 65536) {
+        core.tcbPtr(idx)[0].regs.rax = ~u64(21) // -EINVAL
+        proc.resumeActiveSlot(core, idx)
+    }
+    var req = lexfs.emptyReq()
+    var lid: byte = 0
+    let r = tryPrepareLexFsPath(core, pm, idx, dirfdU64, pathVa, followLast, mut &req, false, mut &lid)
+    if r < 0 { core.tcbPtr(idx)[0].regs.rax = u64(0) -% u64(-r); proc.resumeActiveSlot(core, idx) }
+    if core.unixPathsPhys != 0 && pathVa != 0 {
+        let uBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(1) * 4096, 4096)
+        let uLen = fdops.resolveUserPathEx(core, pm, idx, dirfdU64, pathVa, followLast, uBuf)
+        if uLen > 0 {
+            match syscall_net.chownUnixSocketPath(core, pm, idx, &uBuf[0..int(uLen)], newUid, newGid) {
+                Some(res) {
+                    lexfs.freeReqPaths(mut &core.pool, pm, mut &req)
+                    core.tcbPtr(idx)[0].regs.rax = res; proc.resumeActiveSlot(core, idx)
+                }
+                None {}
+            }
+        }
+    }
+    if r == 0 {
+        core.tcbPtr(idx)[0].regs.rax = fdops.sysChown(core, pm, idx, dirfdU64, pathVa, newUid, newGid, followLast)
+        proc.resumeActiveSlot(core, idx)
+    }
+    req.reqKind = lexfs.REQ_CHOWN
+    req.op      = lexfs.OP_CHOWN
+    req.flags   = if followLast { u32(0) } else { u32(1) }
+    req.offset  = (newUid & 0xffff_ffff) | ((newGid & 0xffff_ffff) << 32)
+    sched.submitLexFsReq(core, txPeer, rxPeer, pm, idx, mut &req)
+}
+
+fn handleCredSyscall(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, sysno: u64, a1: u64, a2: u64, a3: u64): u64 {
+    if sysno == SYS_SETUID {
+        let newUid = u32(a1 & 0xffff_ffff)
+        if newUid >= 65536 { return ~u64(21) } // -EINVAL (reject -1 and >= 65536)
+        let oldUid  = core.tcbPtrRo(idx)[0].uid
+        let oldEuid = core.tcbPtrRo(idx)[0].euid
+        let oldSuid = core.tcbPtrRo(idx)[0].suid
+        if oldEuid == 0 {
+            core.tcbPtr(idx)[0].uid  = newUid
+            core.tcbPtr(idx)[0].euid = newUid
+            core.tcbPtr(idx)[0].suid = newUid
+            onEuidTransition(core, idx, oldEuid, newUid)
+            return 0
+        }
+        if newUid == oldUid || newUid == oldEuid || newUid == oldSuid {
+            core.tcbPtr(idx)[0].euid = newUid
+            return 0
+        }
+        return ~u64(0)
+    }
+    if sysno == SYS_SETGID {
+        let newGid = u32(a1 & 0xffff_ffff)
+        if newGid >= 65536 { return ~u64(21) } // -EINVAL (reject -1 and >= 65536)
+        let oldGid  = core.tcbPtrRo(idx)[0].gid
+        let oldEgid = core.tcbPtrRo(idx)[0].egid
+        let oldSgid = core.tcbPtrRo(idx)[0].sgid
+        if core.tcbPtrRo(idx)[0].euid == 0 {
+            core.tcbPtr(idx)[0].gid  = newGid
+            core.tcbPtr(idx)[0].egid = newGid
+            core.tcbPtr(idx)[0].sgid = newGid
+            return 0
+        }
+        if newGid == oldGid || newGid == oldEgid || newGid == oldSgid {
+            core.tcbPtr(idx)[0].egid = newGid
+            return 0
+        }
+        return ~u64(0)
+    }
+    if sysno == SYS_SETREUID {
+        let ru = u32(a1 & 0xffff_ffff); let eu = u32(a2 & 0xffff_ffff)
+        if (ru != 0xffff_ffff && ru >= 65536) || (eu != 0xffff_ffff && eu >= 65536) { return ~u64(21) }
+        let oldUid  = core.tcbPtrRo(idx)[0].uid
+        let oldEuid = core.tcbPtrRo(idx)[0].euid
+        let oldSuid = core.tcbPtrRo(idx)[0].suid
+        let okR = (ru == 0xffff_ffff) || oldEuid == 0 || ru == oldUid || ru == oldEuid
+        let okE = (eu == 0xffff_ffff) || oldEuid == 0 || eu == oldUid || eu == oldEuid || eu == oldSuid
+        if !okR || !okE { return ~u64(0) }
+        if ru != 0xffff_ffff { core.tcbPtr(idx)[0].uid = ru }
+        if eu != 0xffff_ffff { core.tcbPtr(idx)[0].euid = eu }
+        let newEuid = core.tcbPtrRo(idx)[0].euid
+        if ru != 0xffff_ffff || (eu != 0xffff_ffff && eu != oldUid) {
+            core.tcbPtr(idx)[0].suid = newEuid
+        }
+        onEuidTransition(core, idx, oldEuid, newEuid)
+        return 0
+    }
+    if sysno == SYS_SETREGID {
+        let rg = u32(a1 & 0xffff_ffff); let eg = u32(a2 & 0xffff_ffff)
+        if (rg != 0xffff_ffff && rg >= 65536) || (eg != 0xffff_ffff && eg >= 65536) { return ~u64(21) }
+        let oldGid  = core.tcbPtrRo(idx)[0].gid
+        let oldEgid = core.tcbPtrRo(idx)[0].egid
+        let oldSgid = core.tcbPtrRo(idx)[0].sgid
+        let isRoot  = core.tcbPtrRo(idx)[0].euid == 0
+        let okR = (rg == 0xffff_ffff) || isRoot || rg == oldGid || rg == oldEgid
+        let okE = (eg == 0xffff_ffff) || isRoot || eg == oldGid || eg == oldEgid || eg == oldSgid
+        if !okR || !okE { return ~u64(0) }
+        if rg != 0xffff_ffff { core.tcbPtr(idx)[0].gid = rg }
+        if eg != 0xffff_ffff { core.tcbPtr(idx)[0].egid = eg }
+        if rg != 0xffff_ffff || (eg != 0xffff_ffff && eg != oldGid) {
+            core.tcbPtr(idx)[0].sgid = core.tcbPtrRo(idx)[0].egid
+        }
+        return 0
+    }
+    if sysno == SYS_SETRESUID {
+        let ru = u32(a1 & 0xffff_ffff); let eu = u32(a2 & 0xffff_ffff); let su = u32(a3 & 0xffff_ffff)
+        if (ru != 0xffff_ffff && ru >= 65536) || (eu != 0xffff_ffff && eu >= 65536) || (su != 0xffff_ffff && su >= 65536) { return ~u64(21) }
+        let oldUid  = core.tcbPtrRo(idx)[0].uid
+        let oldEuid = core.tcbPtrRo(idx)[0].euid
+        let oldSuid = core.tcbPtrRo(idx)[0].suid
+        let okR = (ru == 0xffff_ffff) || oldEuid == 0 || ru == oldUid || ru == oldEuid || ru == oldSuid
+        let okE = (eu == 0xffff_ffff) || oldEuid == 0 || eu == oldUid || eu == oldEuid || eu == oldSuid
+        let okS = (su == 0xffff_ffff) || oldEuid == 0 || su == oldUid || su == oldEuid || su == oldSuid
+        if !okR || !okE || !okS { return ~u64(0) }
+        if ru != 0xffff_ffff { core.tcbPtr(idx)[0].uid = ru }
+        if eu != 0xffff_ffff { core.tcbPtr(idx)[0].euid = eu }
+        if su != 0xffff_ffff { core.tcbPtr(idx)[0].suid = su }
+        onEuidTransition(core, idx, oldEuid, core.tcbPtrRo(idx)[0].euid)
+        return 0
+    }
+    if sysno == SYS_SETRESGID {
+        let rg = u32(a1 & 0xffff_ffff); let eg = u32(a2 & 0xffff_ffff); let sg = u32(a3 & 0xffff_ffff)
+        if (rg != 0xffff_ffff && rg >= 65536) || (eg != 0xffff_ffff && eg >= 65536) || (sg != 0xffff_ffff && sg >= 65536) { return ~u64(21) }
+        let oldGid  = core.tcbPtrRo(idx)[0].gid
+        let oldEgid = core.tcbPtrRo(idx)[0].egid
+        let oldSgid = core.tcbPtrRo(idx)[0].sgid
+        let isRoot  = core.tcbPtrRo(idx)[0].euid == 0
+        let okR = (rg == 0xffff_ffff) || isRoot || rg == oldGid || rg == oldEgid || rg == oldSgid
+        let okE = (eg == 0xffff_ffff) || isRoot || eg == oldGid || eg == oldEgid || eg == oldSgid
+        let okS = (sg == 0xffff_ffff) || isRoot || sg == oldGid || sg == oldEgid || sg == oldSgid
+        if !okR || !okE || !okS { return ~u64(0) }
+        if rg != 0xffff_ffff { core.tcbPtr(idx)[0].gid = rg }
+        if eg != 0xffff_ffff { core.tcbPtr(idx)[0].egid = eg }
+        if sg != 0xffff_ffff { core.tcbPtr(idx)[0].sgid = sg }
+        return 0
+    }
+    let cr3 = core.tcbPtrRo(idx)[0].regs.cr3
+    var bR: [4]byte = [0; 4]; var bE: [4]byte = [0; 4]; var bS: [4]byte = [0; 4]
+    if sysno == SYS_GETRESUID {
+        ring.putU32LE(mut &bR, 0, core.tcbPtrRo(idx)[0].uid)
+        ring.putU32LE(mut &bE, 0, core.tcbPtrRo(idx)[0].euid)
+        ring.putU32LE(mut &bS, 0, core.tcbPtrRo(idx)[0].suid)
+    } else {
+        ring.putU32LE(mut &bR, 0, core.tcbPtrRo(idx)[0].gid)
+        ring.putU32LE(mut &bE, 0, core.tcbPtrRo(idx)[0].egid)
+        ring.putU32LE(mut &bS, 0, core.tcbPtrRo(idx)[0].sgid)
+    }
+    if (a1 != 0 && !uaccess.copyToUser(mut &core.pool, pm, cr3, a1, &bR)) ||
+       (a2 != 0 && !uaccess.copyToUser(mut &core.pool, pm, cr3, a2, &bE)) ||
+       (a3 != 0 && !uaccess.copyToUser(mut &core.pool, pm, cr3, a3, &bS)) {
+        return ~u64(13)
+    }
+    return 0
+}
+
+fn handleSysRtSigaction(
+    core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch.PhysMapper,
+    idx: int, a1: u64, a2: u64, a3: u64, a4: u64
+): never {
+    let sr = signals.rtSigaction(core, pm, idx, a1, a2, a3, a4)
+    core.tcbPtr(idx)[0].regs.rax = sr
+    if sr == 0 && a2 != 0 && core.cpuCount > 1 &&
+       (core.tcbPtrRo(idx)[0].isThread || core.tcbPtrRo(idx)[0].remoteLiveCount > 0) {
+        let nCpus = if int(core.cpuCount) > tcb.MAX_CORES { tcb.MAX_CORES } else { int(core.cpuCount) }
+        let sigSlot = int(a1) - 1
+        let seq = core.fdProxySeq
+        core.fdProxySeq = seq +% 1
+        core.tcbPtr(idx)[0].proxyReqSeq = seq
+        core.tcbPtr(idx)[0].proxyStatus = 0
+        core.tcbPtr(idx)[0].proxyAux    = u64(nCpus - 1)
+        core.tcbPtr(idx)[0].cont        = tcb.SyscallCont.WaitSignalProxy
+        core.tcbPtr(idx)[0].state       = tcb.TaskState.Waiting
+        var sp: [48]byte = [0; 48]
+        ring.putU32LE(mut &sp, 0, seq)
+        ring.putU16LE(mut &sp, 4, u16(idx))
+        sp[6] = core.coreId
+        sp[7] = if core.coreId == 0 { byte(0) } else { byte(1) }
+        sp[8] = byte(sigSlot)
+        sp[9] = core.tcbPtrRo(idx)[0].sigFlags[sigSlot]
+        ring.putU64LE(mut &sp, 16, core.tcbPtrRo(idx)[0].regs.cr3)
+        ring.putU64LE(mut &sp, 24, core.tcbPtrRo(idx)[0].sigHandlers[sigSlot])
+        ring.putU64LE(mut &sp, 32, core.tcbPtrRo(idx)[0].sigRestorers[sigSlot])
+        let sm = ring.msgWithPayload(ring.OP_SIGACTION_SYNC, core.coreId, byte(40), sp)
+        if core.coreId == 0 {
+            for c in 1..nCpus {
+                proc.sendToCore(core, txPeer, byte(c), sm)
+            }
+        } else {
+            proc.sendToCore(core, txPeer, 0, sm)
+        }
+        arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
+    }
+    proc.resumeActiveSlot(core, idx)
+}
+
 pub fn onSyscallTrap(
     core: mut &tcb.CoreLocal,
     txPeer: mut &ring.SpscRing,
@@ -3322,6 +3640,12 @@ pub fn onSyscallTrap(
     let a4    = core.tcbPtr(idx)[0].regs.r10
     let a5    = core.tcbPtr(idx)[0].regs.r8
     let a6    = core.tcbPtr(idx)[0].regs.r9
+
+    let sbMask = core.tcbPtrRo(idx)[0].sandboxMask
+    if sbMask != 0 && isBlockedBySandbox(sbMask, sysno, a1) {
+        core.tcbPtr(idx)[0].regs.rax = ~u64(0) // -EPERM
+        proc.resumeActiveSlot(core, idx)
+    }
 
     match sysno {
         SYS_ARCH_PRCTL {
@@ -3350,40 +3674,7 @@ pub fn onSyscallTrap(
         }
         SYS_GETTID { core.tcbPtr(idx)[0].regs.rax = u64(core.tcbPtr(idx)[0].id); proc.resumeActiveSlot(core, idx) }
         SYS_RT_SIGACTION {
-            let sr = signals.rtSigaction(core, pm, idx, a1, a2, a3, a4)
-            core.tcbPtr(idx)[0].regs.rax = sr
-            if sr == 0 && a2 != 0 && core.cpuCount > 1 &&
-               (core.tcbPtrRo(idx)[0].isThread || core.tcbPtrRo(idx)[0].remoteLiveCount > 0) {
-                let nCpus = if int(core.cpuCount) > tcb.MAX_CORES { tcb.MAX_CORES } else { int(core.cpuCount) }
-                let sigSlot = int(a1) - 1
-                let seq = core.fdProxySeq
-                core.fdProxySeq = seq +% 1
-                core.tcbPtr(idx)[0].proxyReqSeq = seq
-                core.tcbPtr(idx)[0].proxyStatus = 0
-                core.tcbPtr(idx)[0].proxyAux    = u64(nCpus - 1)
-                core.tcbPtr(idx)[0].cont        = tcb.SyscallCont.WaitSignalProxy
-                core.tcbPtr(idx)[0].state       = tcb.TaskState.Waiting
-                var sp: [48]byte = [0; 48]
-                ring.putU32LE(mut &sp, 0, seq)
-                ring.putU16LE(mut &sp, 4, u16(idx))
-                sp[6] = core.coreId
-                sp[7] = if core.coreId == 0 { byte(0) } else { byte(1) }
-                sp[8] = byte(sigSlot)
-                sp[9] = core.tcbPtrRo(idx)[0].sigFlags[sigSlot]
-                ring.putU64LE(mut &sp, 16, core.tcbPtrRo(idx)[0].regs.cr3)
-                ring.putU64LE(mut &sp, 24, core.tcbPtrRo(idx)[0].sigHandlers[sigSlot])
-                ring.putU64LE(mut &sp, 32, core.tcbPtrRo(idx)[0].sigRestorers[sigSlot])
-                let sm = ring.msgWithPayload(ring.OP_SIGACTION_SYNC, core.coreId, byte(40), sp)
-                if core.coreId == 0 {
-                    for c in 1..nCpus {
-                        proc.sendToCore(core, txPeer, byte(c), sm)
-                    }
-                } else {
-                    proc.sendToCore(core, txPeer, 0, sm)
-                }
-                arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
-            }
-            proc.resumeActiveSlot(core, idx)
+            handleSysRtSigaction(core, txPeer, pm, idx, a1, a2, a3, a4)
         }
         SYS_RT_SIGPROCMASK {
             core.tcbPtr(idx)[0].regs.rax = signals.rtSigprocmask(core, pm, idx, a1, a2, a3, a4)
@@ -3493,7 +3784,7 @@ pub fn onSyscallTrap(
                 Some(er) { core.tcbPtr(idx)[0].regs.rax = er; proc.resumeActiveSlot(core, idx) }
                 None {}
             }
-            maybeProxyLeaderOp(core, txPeer, rxPeer, idx, ring.FD_OP_OPEN_INS, 0, u32(a2 & 0xffff_ffff), ~u64(99), a1, (a3 & 0xffff) << 16)
+            maybeProxyOpenLeader(core, txPeer, rxPeer, idx, ~u64(99), a1, a2, a3)
             core.tcbPtr(idx)[0].regs.rax = fdops.sysOpen(core, pm, idx, ~u64(99), a1, a2, a3); proc.resumeActiveSlot(core, idx)
         }
         SYS_OPENAT {
@@ -3501,7 +3792,7 @@ pub fn onSyscallTrap(
                 Some(er) { core.tcbPtr(idx)[0].regs.rax = er; proc.resumeActiveSlot(core, idx) }
                 None {}
             }
-            maybeProxyLeaderOp(core, txPeer, rxPeer, idx, ring.FD_OP_OPEN_INS, 0, u32(a3 & 0xffff_ffff), a1, a2, (a4 & 0xffff) << 16)
+            maybeProxyOpenLeader(core, txPeer, rxPeer, idx, a1, a2, a3, a4)
             core.tcbPtr(idx)[0].regs.rax = fdops.sysOpen(core, pm, idx, a1, a2, a3, a4); proc.resumeActiveSlot(core, idx)
         }
         SYS_CLOSE { handleSysClose(core, txPeer, rxPeer, pm, idx, a1) }
@@ -3612,16 +3903,16 @@ pub fn onSyscallTrap(
             core.tcbPtr(idx)[0].regs.rax = fdops.sysGetdents64(core, pm, idx, a1, a2, a3); proc.resumeActiveSlot(core, idx)
         }
         SYS_ACCESS {
-            let _u52 = dispatchLexFsSimplePath(core, txPeer, rxPeer, pm, idx, ~u64(99), a1, lexfs.REQ_ACCESS, lexfs.OP_LOOKUP, 0, 0, 0, 0, true)
-            core.tcbPtr(idx)[0].regs.rax = fdops.sysAccess(core, pm, idx, ~u64(99), a1, 0); proc.resumeActiveSlot(core, idx)
+            let _u52 = dispatchLexFsSimplePath(core, txPeer, rxPeer, pm, idx, ~u64(99), a1, lexfs.REQ_ACCESS, lexfs.OP_LOOKUP, 0, a2, 0, 0, true)
+            core.tcbPtr(idx)[0].regs.rax = fdops.sysAccess(core, pm, idx, ~u64(99), a1, a2, 0); proc.resumeActiveSlot(core, idx)
         }
         SYS_FACCESSAT {
-            let _u53 = dispatchLexFsSimplePath(core, txPeer, rxPeer, pm, idx, a1, a2, lexfs.REQ_ACCESS, lexfs.OP_LOOKUP, 0, 0, 0, 0, true)
-            core.tcbPtr(idx)[0].regs.rax = fdops.sysAccess(core, pm, idx, a1, a2, 0); proc.resumeActiveSlot(core, idx)
+            let _u53 = dispatchLexFsSimplePath(core, txPeer, rxPeer, pm, idx, a1, a2, lexfs.REQ_ACCESS, lexfs.OP_LOOKUP, 0, a3, 0, 0, true)
+            core.tcbPtr(idx)[0].regs.rax = fdops.sysAccess(core, pm, idx, a1, a2, a3, 0); proc.resumeActiveSlot(core, idx)
         }
         SYS_FACCESSAT2 {
-            let _u54 = dispatchLexFsSimplePath(core, txPeer, rxPeer, pm, idx, a1, a2, lexfs.REQ_ACCESS, lexfs.OP_LOOKUP, 0, 0, 0, 0, (a4 & fdops.AT_SYMLINK_NOFOLLOW) == 0)
-            core.tcbPtr(idx)[0].regs.rax = fdops.sysAccess(core, pm, idx, a1, a2, a4); proc.resumeActiveSlot(core, idx)
+            let _u54 = dispatchLexFsSimplePath(core, txPeer, rxPeer, pm, idx, a1, a2, lexfs.REQ_ACCESS, lexfs.OP_LOOKUP, if (a4 & fdops.AT_SYMLINK_NOFOLLOW) != 0 { 1 } else { 0 }, a3, 0, 0, (a4 & fdops.AT_SYMLINK_NOFOLLOW) == 0)
+            core.tcbPtr(idx)[0].regs.rax = fdops.sysAccess(core, pm, idx, a1, a2, a3, a4); proc.resumeActiveSlot(core, idx)
         }
         SYS_CHMOD {
             let _u55 = dispatchLexFsSimplePath(core, txPeer, rxPeer, pm, idx, ~u64(99), a1, lexfs.REQ_CHMOD, lexfs.OP_CHMOD, 0, a2, 0, 0, true)
@@ -3635,11 +3926,12 @@ pub fn onSyscallTrap(
             tryDispatchLexFsFd(core, txPeer, rxPeer, pm, idx, a1, a2, a3, SYS_FCHMOD)
             core.tcbPtr(idx)[0].regs.rax = fdops.sysFchmod(core, pm, idx, a1, a2); proc.resumeActiveSlot(core, idx)
         }
-        SYS_CHOWN    { core.tcbPtr(idx)[0].regs.rax = u64(0); proc.resumeActiveSlot(core, idx) }
-        SYS_LCHOWN   { core.tcbPtr(idx)[0].regs.rax = u64(0); proc.resumeActiveSlot(core, idx) }
-        SYS_FCHOWNAT { core.tcbPtr(idx)[0].regs.rax = u64(0); proc.resumeActiveSlot(core, idx) }
+        SYS_CHOWN    { dispatchLexFsChown(core, txPeer, rxPeer, pm, idx, ~u64(99), a1, a2, a3, true) }
+        SYS_LCHOWN   { dispatchLexFsChown(core, txPeer, rxPeer, pm, idx, ~u64(99), a1, a2, a3, false) }
+        SYS_FCHOWNAT { dispatchLexFsChown(core, txPeer, rxPeer, pm, idx, a1, a2, a3, a4, (a5 & fdops.AT_SYMLINK_NOFOLLOW) == 0) }
         SYS_FCHOWN {
-            core.tcbPtr(idx)[0].regs.rax = if a1 >= u64(tcb.MAX_FDS) || core.getFd(pm, idx, int(a1)).kind == tcb.FD_NONE { ~u64(8) } else { 0 }
+            tryDispatchLexFsFd(core, txPeer, rxPeer, pm, idx, a1, a2, a3, SYS_FCHOWN)
+            core.tcbPtr(idx)[0].regs.rax = fdops.sysFchown(core, pm, idx, a1, a2, a3)
             proc.resumeActiveSlot(core, idx)
         }
         SYS_UTIMENSAT {
@@ -3770,7 +4062,14 @@ pub fn onSyscallTrap(
                     }
                 }
             }
-            if target < 0 { core.tcbPtr(idx)[0].regs.rax = ~u64(2) } else {
+            if target < 0 {
+                core.tcbPtr(idx)[0].regs.rax = ~u64(2) // -ESRCH
+            } else if target != idx &&
+                      core.tcbPtrRo(idx)[0].euid != 0 &&
+                      core.tcbPtrRo(idx)[0].uid != core.tcbPtrRo(target)[0].uid &&
+                      core.tcbPtrRo(idx)[0].euid != core.tcbPtrRo(target)[0].uid {
+                core.tcbPtr(idx)[0].regs.rax = ~u64(0) // -EPERM
+            } else {
                 core.tcbPtr(target)[0].pgid = if a2 == 0 { core.tcbPtr(target)[0].id } else { u16(a2) }
                 core.tcbPtr(idx)[0].regs.rax = u64(0)
             }
@@ -3826,66 +4125,8 @@ pub fn onSyscallTrap(
             }
             core.tcbPtr(idx)[0].regs.rax = res; proc.resumeActiveSlot(core, idx)
         }
-        SYS_SETUID {
-            let newUid = u32(a1 & 0xffff_ffff)
-            if core.tcbPtr(idx)[0].euid == 0 {
-                core.tcbPtr(idx)[0].uid = newUid; core.tcbPtr(idx)[0].euid = newUid; core.tcbPtr(idx)[0].regs.rax = u64(0)
-            } else if newUid == core.tcbPtr(idx)[0].uid || newUid == core.tcbPtr(idx)[0].euid {
-                core.tcbPtr(idx)[0].euid = newUid; core.tcbPtr(idx)[0].regs.rax = u64(0)
-            } else { core.tcbPtr(idx)[0].regs.rax = ~u64(0) }
-            proc.resumeActiveSlot(core, idx)
-        }
-        SYS_SETGID {
-            let newGid = u32(a1 & 0xffff_ffff)
-            if core.tcbPtr(idx)[0].euid == 0 {
-                core.tcbPtr(idx)[0].gid = newGid; core.tcbPtr(idx)[0].egid = newGid; core.tcbPtr(idx)[0].regs.rax = u64(0)
-            } else if newGid == core.tcbPtr(idx)[0].gid || newGid == core.tcbPtr(idx)[0].egid {
-                core.tcbPtr(idx)[0].egid = newGid; core.tcbPtr(idx)[0].regs.rax = u64(0)
-            } else { core.tcbPtr(idx)[0].regs.rax = ~u64(0) }
-            proc.resumeActiveSlot(core, idx)
-        }
-        SYS_SETREUID {
-            let ru = u32(a1 & 0xffff_ffff); let eu = u32(a2 & 0xffff_ffff)
-            let okR = (ru == 0xffff_ffff) || core.tcbPtr(idx)[0].euid == 0 || ru == core.tcbPtr(idx)[0].uid || ru == core.tcbPtr(idx)[0].euid
-            let okE = (eu == 0xffff_ffff) || core.tcbPtr(idx)[0].euid == 0 || eu == core.tcbPtr(idx)[0].uid || eu == core.tcbPtr(idx)[0].euid
-            if okR && okE {
-                if ru != 0xffff_ffff { core.tcbPtr(idx)[0].uid = ru }
-                if eu != 0xffff_ffff { core.tcbPtr(idx)[0].euid = eu }
-                core.tcbPtr(idx)[0].regs.rax = u64(0)
-            } else { core.tcbPtr(idx)[0].regs.rax = ~u64(0) }
-            proc.resumeActiveSlot(core, idx)
-        }
-        SYS_SETREGID {
-            let rg = u32(a1 & 0xffff_ffff); let eg = u32(a2 & 0xffff_ffff)
-            let okR = (rg == 0xffff_ffff) || core.tcbPtr(idx)[0].euid == 0 || rg == core.tcbPtr(idx)[0].gid || rg == core.tcbPtr(idx)[0].egid
-            let okE = (eg == 0xffff_ffff) || core.tcbPtr(idx)[0].euid == 0 || eg == core.tcbPtr(idx)[0].gid || eg == core.tcbPtr(idx)[0].egid
-            if okR && okE {
-                if rg != 0xffff_ffff { core.tcbPtr(idx)[0].gid = rg }
-                if eg != 0xffff_ffff { core.tcbPtr(idx)[0].egid = eg }
-                core.tcbPtr(idx)[0].regs.rax = u64(0)
-            } else { core.tcbPtr(idx)[0].regs.rax = ~u64(0) }
-            proc.resumeActiveSlot(core, idx)
-        }
-        SYS_SETRESUID {
-            let ru = u32(a1 & 0xffff_ffff); let eu = u32(a2 & 0xffff_ffff)
-            let okR = (ru == 0xffff_ffff) || core.tcbPtr(idx)[0].euid == 0 || ru == core.tcbPtr(idx)[0].uid || ru == core.tcbPtr(idx)[0].euid
-            let okE = (eu == 0xffff_ffff) || core.tcbPtr(idx)[0].euid == 0 || eu == core.tcbPtr(idx)[0].uid || eu == core.tcbPtr(idx)[0].euid
-            if okR && okE {
-                if ru != 0xffff_ffff { core.tcbPtr(idx)[0].uid = ru }
-                if eu != 0xffff_ffff { core.tcbPtr(idx)[0].euid = eu }
-                core.tcbPtr(idx)[0].regs.rax = u64(0)
-            } else { core.tcbPtr(idx)[0].regs.rax = ~u64(0) }
-            proc.resumeActiveSlot(core, idx)
-        }
-        SYS_SETRESGID {
-            let rg = u32(a1 & 0xffff_ffff); let eg = u32(a2 & 0xffff_ffff)
-            let okR = (rg == 0xffff_ffff) || core.tcbPtr(idx)[0].euid == 0 || rg == core.tcbPtr(idx)[0].gid || rg == core.tcbPtr(idx)[0].egid
-            let okE = (eg == 0xffff_ffff) || core.tcbPtr(idx)[0].euid == 0 || eg == core.tcbPtr(idx)[0].gid || eg == core.tcbPtr(idx)[0].egid
-            if okR && okE {
-                if rg != 0xffff_ffff { core.tcbPtr(idx)[0].gid = rg }
-                if eg != 0xffff_ffff { core.tcbPtr(idx)[0].egid = eg }
-                core.tcbPtr(idx)[0].regs.rax = u64(0)
-            } else { core.tcbPtr(idx)[0].regs.rax = ~u64(0) }
+        SYS_SETUID, SYS_SETGID, SYS_SETREUID, SYS_SETREGID, SYS_SETRESUID, SYS_SETRESGID {
+            core.tcbPtr(idx)[0].regs.rax = handleCredSyscall(core, pm, idx, sysno, a1, a2, a3)
             proc.resumeActiveSlot(core, idx)
         }
         SYS_GETGROUPS { core.tcbPtr(idx)[0].regs.rax = u64(0); proc.resumeActiveSlot(core, idx) }
@@ -4002,26 +4243,8 @@ pub fn onSyscallTrap(
         SYS_GETGID  { core.tcbPtr(idx)[0].regs.rax = u64(core.tcbPtr(idx)[0].gid); proc.resumeActiveSlot(core, idx) }
         SYS_GETEUID { core.tcbPtr(idx)[0].regs.rax = u64(core.tcbPtr(idx)[0].euid); proc.resumeActiveSlot(core, idx) }
         SYS_GETEGID { core.tcbPtr(idx)[0].regs.rax = u64(core.tcbPtr(idx)[0].egid); proc.resumeActiveSlot(core, idx) }
-        SYS_GETRESUID {
-            let cr3 = core.tcbPtr(idx)[0].regs.cr3
-            var bR: [4]byte = [0; 4]; var bE: [4]byte = [0; 4]
-            ring.putU32LE(mut &bR, 0, core.tcbPtr(idx)[0].uid); ring.putU32LE(mut &bE, 0, core.tcbPtr(idx)[0].euid)
-            if (a1 != 0 && !uaccess.copyToUser(mut &core.pool, pm, cr3, a1, &bR)) ||
-               (a2 != 0 && !uaccess.copyToUser(mut &core.pool, pm, cr3, a2, &bE)) ||
-               (a3 != 0 && !uaccess.copyToUser(mut &core.pool, pm, cr3, a3, &bE)) {
-                core.tcbPtr(idx)[0].regs.rax = ~u64(13)
-            } else { core.tcbPtr(idx)[0].regs.rax = u64(0) }
-            proc.resumeActiveSlot(core, idx)
-        }
-        SYS_GETRESGID {
-            let cr3 = core.tcbPtr(idx)[0].regs.cr3
-            var bR: [4]byte = [0; 4]; var bE: [4]byte = [0; 4]
-            ring.putU32LE(mut &bR, 0, core.tcbPtr(idx)[0].gid); ring.putU32LE(mut &bE, 0, core.tcbPtr(idx)[0].egid)
-            if (a1 != 0 && !uaccess.copyToUser(mut &core.pool, pm, cr3, a1, &bR)) ||
-               (a2 != 0 && !uaccess.copyToUser(mut &core.pool, pm, cr3, a2, &bE)) ||
-               (a3 != 0 && !uaccess.copyToUser(mut &core.pool, pm, cr3, a3, &bE)) {
-                core.tcbPtr(idx)[0].regs.rax = ~u64(13)
-            } else { core.tcbPtr(idx)[0].regs.rax = u64(0) }
+        SYS_GETRESUID, SYS_GETRESGID {
+            core.tcbPtr(idx)[0].regs.rax = handleCredSyscall(core, pm, idx, sysno, a1, a2, a3)
             proc.resumeActiveSlot(core, idx)
         }
         SYS_FADVISE64 { core.tcbPtr(idx)[0].regs.rax = u64(0); proc.resumeActiveSlot(core, idx) }
@@ -4168,7 +4391,9 @@ pub fn onSyscallTrap(
         SYS_NANOSLEEP       { handleNanosleep(core, txPeer, rxPeer, pm, idx, a1, false) }
         SYS_CLOCK_NANOSLEEP { handleNanosleep(core, txPeer, rxPeer, pm, idx, a3, a2 == TIMER_ABSTIME) }
         lexring.SYS_LEXELL_SETUP_RINGS {
-            if core.nativeRing.active && core.nativeRing.ownerTcbIdx == byte(idx) {
+            if core.tcbPtrRo(idx)[0].euid != 0 && (core.tcbPtrRo(idx)[0].caps & tcb.CAP_HW_VFIO) == 0 {
+                core.tcbPtr(idx)[0].regs.rax = ~u64(0) // -EPERM
+            } else if core.nativeRing.active && core.nativeRing.ownerTcbIdx == byte(idx) {
                 core.tcbPtr(idx)[0].regs.rax = lexring.USER_RING_VADDR
             } else {
                 // The shared native ring remains replaceable per core: an
@@ -4268,7 +4493,11 @@ pub fn onSyscallTrap(
             proc.resumeActiveSlot(core, idx)
         }
         SYS_LEXELL_TEST_SOFT_TRAP {
-            core.tcbPtr(idx)[0].regs.rax = sched.handleTestSoftTrap(core, a1, a2)
+            if core.tcbPtrRo(idx)[0].euid != 0 || (core.tcbPtrRo(idx)[0].caps & tcb.CAP_SYS_HOTSWAP) == 0 {
+                core.tcbPtr(idx)[0].regs.rax = ~u64(0) // -EPERM
+            } else {
+                core.tcbPtr(idx)[0].regs.rax = sched.handleTestSoftTrap(core, a1, a2)
+            }
             proc.resumeActiveSlot(core, idx)
         }
         lexfs.SYS_LEXELL_FS_MOUNT { sched.finishSyscallOption(core, txPeer, rxPeer, idx, handleLexFsMount(core, txPeer, pm, idx, a1, a2, a3)) }
@@ -4293,6 +4522,10 @@ pub fn onSyscallTrap(
         SYS_LEXELL_BLK_BATCH      { core.tcbPtr(idx)[0].regs.rax = sched.sysBlkBatch(core, txPeer, pm, idx, a1, a2, a3); proc.resumeActiveSlot(core, idx) }
         vfio.SYS_LEXELL_VFIO_CLAIM { handleVfioClaim(core, txPeer, rxPeer, pm, idx, a1, a2) }
         vfio.SYS_LEXELL_VFIO_BIND_IRQ {
+            if (core.tcbPtrRo(idx)[0].caps & tcb.CAP_HW_VFIO) == 0 {
+                core.tcbPtr(idx)[0].regs.rax = ~u64(0) // -EPERM
+                proc.resumeActiveSlot(core, idx)
+            }
             if core.coreId != 0 {
                 startVfioRemoteReq(core, txPeer, rxPeer, idx, ring.VFIO_OP_BIND_IRQ, 0, a1, 0, a1, a2, a3)
             }
@@ -4329,11 +4562,26 @@ pub fn onSyscallTrap(
             core.tcbPtr(idx)[0].regs.rax = handleSetServiceCtx(core, pm, idx, a1, a2, a3, a4, a5)
             proc.resumeActiveSlot(core, idx)
         }
+        SYS_LEXELL_SET_SANDBOX {
+            if core.tcbPtrRo(idx)[0].noNewPrivs == 0 && core.tcbPtrRo(idx)[0].euid != 0 {
+                core.tcbPtr(idx)[0].regs.rax = ~u64(0) // -EPERM
+            } else {
+                core.tcbPtr(idx)[0].sandboxMask |= byte(a1 & 0xff)
+                core.tcbPtr(idx)[0].regs.rax = u64(0)
+            }
+            proc.resumeActiveSlot(core, idx)
+        }
+        SYS_LEXELL_GET_SANDBOX {
+            core.tcbPtr(idx)[0].regs.rax = u64(core.tcbPtrRo(idx)[0].sandboxMask)
+            proc.resumeActiveSlot(core, idx)
+        }
         SYS_FUTEX       { sched.finishSyscallOption(core, txPeer, rxPeer, idx, proc.handleFutexOption(core, txPeer, pm, idx, a1, a2, a3, a4, a5, a6)) }
         SYS_SOCKET      { handleSysSocket(core, txPeer, rxPeer, pm, idx, a1, a2, a3) }
         SYS_CONNECT     { handleSysConnect(core, txPeer, rxPeer, pm, idx, a1, a2, a3) }
         SYS_BIND        {
-            maybeProxyExistingFd(core, txPeer, rxPeer, pm, idx, ring.FD_OP_BIND, a1, 0, a2, a3, 0)
+            let isoRc = syscall_net.checkBindIsoNet(core, pm, idx, a2, a3)
+            if isoRc != 0 { core.tcbPtr(idx)[0].regs.rax = isoRc; proc.resumeActiveSlot(core, idx) }
+            maybeProxyExistingFd(core, txPeer, rxPeer, pm, idx, ring.FD_OP_BIND, a1, if (core.tcbPtrRo(idx)[0].caps & tcb.CAP_NET_PRIV) != 0 { u32(1) } else { u32(0) }, a2, a3, 0)
             core.tcbPtr(idx)[0].regs.rax = syscall_net.sysBind(core, pm, idx, a1, a2, a3); proc.resumeActiveSlot(core, idx)
         }
         SYS_LISTEN      {
@@ -4360,6 +4608,11 @@ pub fn onSyscallTrap(
                 if !core.net.createUnixPair(mut &core.pool, pm, mut &s0, mut &s1) {
                     core.tcbPtr(idx)[0].regs.rax = ~u64(22); proc.resumeActiveSlot(core, idx)
                 }
+                let spPid = u32(if core.tcbPtrRo(idx)[0].tgid != 0 { core.tcbPtrRo(idx)[0].tgid } else { core.tcbPtrRo(idx)[0].id })
+                let spUid = core.tcbPtrRo(idx)[0].euid
+                let spGid = core.tcbPtrRo(idx)[0].egid
+                core.net.sockPtr(s0)[0].setUnixPeerCred(spPid, spUid, spGid)
+                core.net.sockPtr(s1)[0].setUnixPeerCred(spPid, spUid, spGid)
                 let clo: byte = if (a2 & 0x80000) != 0 { tcb.FD_FLAG_CLOEXEC } else { 0 }
                 let nb: byte  = if (a2 & 0x800) != 0 { tcb.FD_FLAG_NONBLOCK } else { 0 }
                 startFdProxyReqRaw(
@@ -4376,7 +4629,7 @@ pub fn onSyscallTrap(
         }
         SYS_GETSOCKOPT  {
             maybeProxyExistingFd(core, txPeer, rxPeer, pm, idx, ring.FD_OP_GETSOCKOPT, a1, u32(a2 & 0xffff_ffff), a3, a4, a5)
-            core.tcbPtr(idx)[0].regs.rax = syscall_net.sysGetsockopt(core, pm, idx, a1, a3, a4, a5); proc.resumeActiveSlot(core, idx)
+            core.tcbPtr(idx)[0].regs.rax = syscall_net.sysGetsockopt(core, pm, idx, a1, a2, a3, a4, a5); proc.resumeActiveSlot(core, idx)
         }
         SYS_SHUTDOWN    {
             maybeProxyExistingFd(core, txPeer, rxPeer, pm, idx, ring.FD_OP_SHUTDOWN, a1, u32(a2 & 0xffff_ffff), 0, 0, 0)
@@ -4407,7 +4660,9 @@ pub fn onSyscallTrap(
             core.tcbPtr(idx)[0].regs.rax = sr; proc.resumeActiveSlot(core, idx)
         }
         SYS_SETHOSTNAME {
-            if a2 > 64 {
+            if core.tcbPtrRo(idx)[0].euid != 0 && (core.tcbPtrRo(idx)[0].caps & tcb.CAP_SYS_MOUNT) == 0 {
+                core.tcbPtr(idx)[0].regs.rax = ~u64(0) // -EPERM
+            } else if a2 > 64 {
                 core.tcbPtr(idx)[0].regs.rax = ~u64(21) // -EINVAL
             } else if a2 > 0 && a1 == 0 {
                 core.tcbPtr(idx)[0].regs.rax = ~u64(13) // -EFAULT
