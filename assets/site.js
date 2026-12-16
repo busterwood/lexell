@@ -34,6 +34,7 @@
       tabs.forEach((tab) => {
         tab.addEventListener("click", () => {
           const target = tab.getAttribute("data-target");
+          gallery.querySelectorAll("video").forEach((v) => v.pause());
           tabs.forEach((t) => t.classList.toggle("active", t === tab));
           panels.forEach((p) => {
             p.classList.toggle("active", p.getAttribute("data-panel") === target);
