@@ -107,9 +107,8 @@ LINUX_ALTERNATIVES = {
     "pidfd_send_signal": "No pidfd ABI; use PIDs with `kill`/`tgkill` (62/234) and `wait4` (61).",
     "pidfd_open": "No pidfd ABI; use PIDs with `wait4` (61) and signals.",
     "pidfd_getfd": "No pidfd file-descriptor transfer ABI.",
-    "memfd_secret": "`memfd_create` (319) is supported; secretmem is not.",
-    "seccomp": "No seccomp filter ABI; use irreversible capability drops (`SYS_LEXELL_DROP_CAPS` 468) and LexPlex/LexCAS isolation.",
-    "bpf": "No eBPF subsystem is implemented.",
+    "memfd_secret": "`memfd_create` (319) is supported (including `MFD_ALLOW_SEALING` and `F_ADD_SEALS`/`F_GET_SEALS`); secretmem is not.",
+    "bpf": "No eBPF subsystem is implemented (`seccomp` 317 classic BPF filters are supported).",
     "perf_event_open": "No perf-event ABI is implemented.",
     "userfaultfd": "No userfaultfd ABI is implemented.",
     "landlock_create_ruleset": "No Landlock ABI; isolation uses LexPlex/LexCAS teams and per-task capabilities.",
@@ -131,6 +130,10 @@ LINUX_ALTERNATIVES = {
 
 SUPPORTED_NOTES = {
     "arch_prctl": "Handled by the Linux ABI dispatcher (`ARCH_SET_FS`; other sub-ops return `-EINVAL`).",
+    "seccomp": "Handled by the Linux ABI dispatcher (`SECCOMP_SET_MODE_STRICT`, stacked cBPF `SECCOMP_SET_MODE_FILTER`, `SECCOMP_GET_ACTION_AVAIL`, plus `prctl(PR_SET_SECCOMP/PR_GET_SECCOMP)`).",
+    "memfd_create": "Handled by the Linux ABI dispatcher (`MFD_CLOEXEC`, `MFD_ALLOW_SEALING`, `fcntl(F_ADD_SEALS/F_GET_SEALS)` with `F_SEAL_SEAL|SHRINK|GROW|WRITE|FUTURE_WRITE`).",
+    "sendmsg": "Handled by the Linux ABI dispatcher (TCP/UDP/AF_UNIX `SOCK_STREAM` & `SOCK_SEQPACKET` binary framing, plus `SOL_SOCKET`/`SCM_RIGHTS` FD passing).",
+    "recvmsg": "Handled by the Linux ABI dispatcher (TCP/UDP/AF_UNIX `SOCK_STREAM` & `SOCK_SEQPACKET`, `MSG_PEEK`, `MSG_TRUNC`, `MSG_CTRUNC`, `SOL_SOCKET`/`SCM_RIGHTS`, `MSG_CMSG_CLOEXEC`).",
 }
 
 

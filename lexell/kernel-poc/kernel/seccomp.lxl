@@ -1,0 +1,194 @@
+// kernel/seccomp.lxl -- Per-task seccomp-bpf syscall filter (STRICT + FILTER, stacked, refcounted)
+import "arch"
+import "./ring"
+import "./tcb"
+import "./uaccess"
+
+pub const SECCOMP_SET_MODE_STRICT: u64  = 0; pub const SECCOMP_SET_MODE_FILTER: u64  = 1; pub const SECCOMP_GET_ACTION_AVAIL: u64 = 2
+pub const SECCOMP_MODE_DISABLED: byte   = 0; pub const SECCOMP_MODE_STRICT: byte     = 1; pub const SECCOMP_MODE_FILTER: byte     = 2
+pub const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000; pub const SECCOMP_RET_KILL_THREAD: u32 = 0x0000_0000
+pub const SECCOMP_RET_TRAP: u32         = 0x0003_0000; pub const SECCOMP_RET_ERRNO: u32       = 0x0005_0000
+pub const SECCOMP_RET_LOG: u32          = 0x7ffc_0000; pub const SECCOMP_RET_ALLOW: u32       = 0x7fff_0000
+pub const SECCOMP_RET_ACTION_FULL: u32  = 0xffff_0000; pub const SECCOMP_RET_DATA: u32        = 0x0000_ffff
+pub const AUDIT_ARCH_X86_64: u32        = 0xc000_003e; pub const MAX_FILTER_INSNS: int = 508; pub const MAX_FILTER_CHAIN: int = 64
+
+pub fn ensureProcNames(core: mut &tcb.CoreLocal, pm: arch.PhysMapper): bool {
+    if core.procNamesPhys != 0 { return true }
+    match core.pool.allocOrder(pm, 1) {
+        Some(p) { let zw = pm.sliceMut[u64](p, 1024); for z in 0..1024 { zw[z] = 0 }; core.procNamesPhys = p; return true }
+        None { return false }
+    }
+}
+pub fn hasFilter(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int): bool {
+    return core.procNamesPhys != 0 && idx >= 0 && idx < 256 && pm.sliceMut[byte](core.procNamesPhys, 8192)[idx * 32 + 18] != 0
+}
+pub fn getMode(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int): u64 {
+    return if core.procNamesPhys != 0 && idx >= 0 && idx < 256 { u64(pm.sliceMut[byte](core.procNamesPhys, 8192)[idx * 32 + 18]) } else { 0 }
+}
+
+pub fn validateFilter(insns: &[byte], n: int): bool {
+    if n < 1 || n > MAX_FILTER_INSNS || len(insns) < n * 8 { return false }
+    for pc in 0..n {
+        let off = pc * 8; let code = ring.getU16LE(insns, off)
+        if code > 0xff { return false }
+        let jt = int(insns[off + 2]); let jf = int(insns[off + 3])
+        let k = ring.getU32LE(insns, off + 4); let cls = code & 0x07
+        if cls == 0x00 || cls == 0x01 {
+            let ms = code & 0xf8
+            if ms == 0x20 { if k >= 64 || (k & 3) != 0 { return false } }
+            else if ms == 0x60 { if k >= 16 { return false } }
+            else if ms != 0x00 && ms != 0x80 { return false }
+        } else if cls == 0x02 || cls == 0x03 { if code > 0x03 || k >= 16 { return false } }
+        else if cls == 0x04 {
+            let op = code & 0xf0; let src = code & 0x08
+            if op > 0xa0 || (op == 0x80 && src != 0) || ((op == 0x30 || op == 0x90) && src == 0 && k == 0) { return false }
+        } else if cls == 0x05 {
+            let op = code & 0xf0
+            if code == 0x05 { if k >= u32(n - 1 - pc) { return false } }
+            else if op == 0x10 || op == 0x20 || op == 0x30 || op == 0x40 { if pc + 1 + jt >= n || pc + 1 + jf >= n { return false } }
+            else { return false }
+        } else if cls == 0x06 { if code != 0x06 && code != 0x16 { return false } }
+        else if code != 0x07 && code != 0x87 { return false }
+    }
+    return (ring.getU16LE(insns, (n - 1) * 8) & 0x07) == 0x06
+}
+
+fn actionRank(act: u32): int {
+    let k = act & SECCOMP_RET_ACTION_FULL
+    if k == SECCOMP_RET_KILL_PROCESS { return 0 } else if k == SECCOMP_RET_KILL_THREAD { return 1 }
+    else if k == SECCOMP_RET_TRAP { return 2 } else if k == SECCOMP_RET_ERRNO { return 3 }
+    else if k == SECCOMP_RET_LOG { return 4 } else if k == SECCOMP_RET_ALLOW { return 5 }
+    return 1
+}
+
+fn evalFilter(insns: &[byte], n: int, sd: &[u32]): u32 {
+    var a: u32 = 0; var x: u32 = 0; var pc = 0; var mem: [16]u32 = [0; 16]
+    while pc < n {
+        let off = pc * 8; let code = ring.getU16LE(insns, off); let cls = code & 0x07
+        let jt = int(insns[off + 2]); let jf = int(insns[off + 3]); let k = ring.getU32LE(insns, off + 4)
+        if cls == 0x00 || cls == 0x01 {
+            let m = code & 0xe0
+            let v: u32 = if m == 0x20 { sd[int((k >> 2) & 15)] } else if m == 0x00 { k }
+                else if m == 0x60 { mem[int(k & 15)] } else { u32(64) }
+            if cls == 0x00 { a = v } else { x = v }
+        } else if cls == 0x02 { mem[int(k & 15)] = a } else if cls == 0x03 { mem[int(k & 15)] = x }
+        else if cls == 0x04 {
+            let op = code & 0xf0; let v: u32 = if (code & 0x08) != 0 { x } else { k }
+            if op == 0x00 { a = a +% v } else if op == 0x10 { a = a -% v } else if op == 0x20 { a = a *% v }
+            else if op == 0x30 { if v == 0 { return 0 }; a = a / v } else if op == 0x40 { a = a | v }
+            else if op == 0x50 { a = a & v } else if op == 0x60 { a = if v >= 32 { 0 } else { a << int(v) } }
+            else if op == 0x70 { a = if v >= 32 { 0 } else { a >> int(v) } } else if op == 0x80 { a = u32(0) -% a }
+            else if op == 0x90 { if v == 0 { return 0 }; a = a % v } else if op == 0xa0 { a = a ^ v }
+        } else if cls == 0x05 {
+            let op = code & 0xf0
+            if op == 0x00 { pc += 1 + int(k); continue }
+            let v: u32 = if (code & 0x08) != 0 { x } else { k }
+            let c = if op == 0x10 { a == v } else if op == 0x20 { a > v } else if op == 0x30 { a >= v } else { (a & v) != 0 }
+            pc += 1 + (if c { jt } else { jf }); continue
+        } else if cls == 0x06 { return if (code & 0x18) == 0x10 { a } else { k } }
+        else if (code & 0xf8) == 0x00 { x = a } else { a = x }
+        pc += 1
+    }
+    return SECCOMP_RET_KILL_THREAD
+}
+
+pub fn checkSyscall(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, sysno: u64, rip: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64): u32 {
+    if core.procNamesPhys == 0 || idx < 0 || idx >= 256 { return SECCOMP_RET_ALLOW }
+    let tbl = pm.sliceMut[byte](core.procNamesPhys, 8192); let base = idx * 32; let mode = tbl[base + 18]
+    if mode == SECCOMP_MODE_DISABLED { return SECCOMP_RET_ALLOW }
+    if mode == SECCOMP_MODE_STRICT {
+        return if sysno == 0 || sysno == 1 || sysno == 15 || sysno == 60 || sysno == 231 { SECCOMP_RET_ALLOW } else { SECCOMP_RET_KILL_PROCESS }
+    }
+    var sd: [16]u32 = [0; 16]
+    sd[0] = u32(sysno & 0xffff_ffff); sd[1] = AUDIT_ARCH_X86_64
+    sd[2] = u32(rip & 0xffff_ffff); sd[3] = u32(rip >> 32); sd[4] = u32(a1 & 0xffff_ffff); sd[5] = u32(a1 >> 32)
+    sd[6] = u32(a2 & 0xffff_ffff); sd[7] = u32(a2 >> 32); sd[8] = u32(a3 & 0xffff_ffff); sd[9] = u32(a3 >> 32)
+    sd[10] = u32(a4 & 0xffff_ffff); sd[11] = u32(a4 >> 32); sd[12] = u32(a5 & 0xffff_ffff); sd[13] = u32(a5 >> 32)
+    sd[14] = u32(a6 & 0xffff_ffff); sd[15] = u32(a6 >> 32)
+    var best = SECCOMP_RET_ALLOW; var bestRank = 5; var depth = 0; var cur = ring.getU64LE(tbl, base + 24)
+    while cur != 0 && depth < MAX_FILTER_CHAIN {
+        let node = pm.sliceMut[byte](cur, 4096); let flen = int(ring.getU16LE(node, 4))
+        if flen >= 1 && flen <= MAX_FILTER_INSNS {
+            let r = evalFilter(&node[16..16 + flen * 8], flen, &sd); let rk = actionRank(r)
+            if rk < bestRank { best = r; bestRank = rk }
+        }
+        cur = ring.getU64LE(node, 8); depth += 1
+    }
+    return best
+}
+
+pub fn installStrict(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int): u64 {
+    if idx < 0 || idx >= 256 { return ~u64(21) }
+    if !ensureProcNames(core, pm) { return ~u64(11) }
+    let tbl = pm.sliceMut[byte](core.procNamesPhys, 8192)
+    if tbl[idx * 32 + 18] == SECCOMP_MODE_FILTER { return ~u64(21) }
+    tbl[idx * 32 + 18] = SECCOMP_MODE_STRICT; return 0
+}
+
+pub fn installFilter(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, flags: u64, progVa: u64): u64 {
+    if idx < 0 || idx >= 256 || (flags & ~u64(7)) != 0 { return ~u64(21) }
+    var nnp: byte = 0; var curMode: byte = 0; var curHead: u64 = 0
+    if core.procNamesPhys != 0 {
+        let tbl = pm.sliceMut[byte](core.procNamesPhys, 8192)
+        nnp = tbl[idx * 32 + 17]; curMode = tbl[idx * 32 + 18]; curHead = ring.getU64LE(tbl, idx * 32 + 24)
+    }
+    if nnp == 0 && core.tcbPtrRo(idx)[0].euid != 0 { return ~u64(12) }
+    if curMode == SECCOMP_MODE_STRICT { return ~u64(21) }
+    if progVa == 0 { return ~u64(13) }
+    var depth = 0; var walk = curHead
+    while walk != 0 && depth < MAX_FILTER_CHAIN { walk = ring.getU64LE(pm.sliceMut[byte](walk, 4096), 8); depth += 1 }
+    if depth >= MAX_FILTER_CHAIN { return ~u64(11) }
+    var hdr: [16]byte = [0; 16]; let cr3 = core.tcbPtrRo(idx)[0].regs.cr3
+    if !uaccess.copyFromUser(pm, cr3, progVa, mut &hdr) { return ~u64(13) }
+    let flen = int(ring.getU16LE(&hdr, 0)); let filterVa = ring.getU64LE(&hdr, 8)
+    if flen < 1 || flen > MAX_FILTER_INSNS { return ~u64(21) }
+    if filterVa == 0 { return ~u64(13) }
+    var nodePhys: u64 = 0
+    match core.pool.allocZeroed(pm) { Some(p) { nodePhys = p } None { return ~u64(11) } }
+    let node = pm.sliceMut[byte](nodePhys, 4096)
+    if !uaccess.copyFromUser(pm, cr3, filterVa, mut &node[16..16 + flen * 8]) { core.pool.freeFrame(pm, nodePhys); return ~u64(13) }
+    if !validateFilter(&node[16..16 + flen * 8], flen) { core.pool.freeFrame(pm, nodePhys); return ~u64(21) }
+    if !ensureProcNames(core, pm) { core.pool.freeFrame(pm, nodePhys); return ~u64(11) }
+    ring.putU32LE(node, 0, 1); ring.putU16LE(node, 4, u16(flen)); ring.putU64LE(node, 8, curHead)
+    let tbl = pm.sliceMut[byte](core.procNamesPhys, 8192)
+    tbl[idx * 32 + 18] = SECCOMP_MODE_FILTER; ring.putU64LE(tbl, idx * 32 + 24, nodePhys); return 0
+}
+
+pub fn sysSeccomp(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, op: u64, flags: u64, argsVa: u64): u64 {
+    if op == SECCOMP_SET_MODE_STRICT { return if flags != 0 || argsVa != 0 { ~u64(21) } else { installStrict(core, pm, idx) } }
+    if op == SECCOMP_SET_MODE_FILTER { return installFilter(core, pm, idx, flags, argsVa) }
+    if op == SECCOMP_GET_ACTION_AVAIL {
+        if flags != 0 { return ~u64(21) } else if argsVa == 0 { return ~u64(13) }
+        var abuf: [4]byte = [0; 4]
+        if !uaccess.copyFromUser(pm, core.tcbPtrRo(idx)[0].regs.cr3, argsVa, mut &abuf) { return ~u64(13) }
+        let act = ring.getU32LE(&abuf, 0)
+        return if act == SECCOMP_RET_KILL_PROCESS || act == SECCOMP_RET_KILL_THREAD || act == SECCOMP_RET_TRAP ||
+            act == SECCOMP_RET_ERRNO || act == SECCOMP_RET_LOG || act == SECCOMP_RET_ALLOW { 0 } else { ~u64(94) }
+    }
+    return ~u64(21)
+}
+
+pub fn inheritTask(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, parentIdx: int, childIdx: int) {
+    if core.procNamesPhys == 0 || parentIdx < 0 || parentIdx >= 256 || childIdx < 0 || childIdx >= 256 { return }
+    let tbl = pm.sliceMut[byte](core.procNamesPhys, 8192); let pBase = parentIdx * 32; let cBase = childIdx * 32
+    if ring.getU64LE(tbl, cBase + 24) != 0 { releaseTask(core, pm, childIdx) }
+    tbl[cBase + 17] = tbl[pBase + 17]; tbl[cBase + 18] = tbl[pBase + 18]
+    let head = ring.getU64LE(tbl, pBase + 24); ring.putU64LE(tbl, cBase + 24, head)
+    if head != 0 { let node = pm.sliceMut[byte](head, 4096); ring.putU32LE(node, 0, ring.getU32LE(node, 0) +% 1) }
+}
+
+pub fn releaseTask(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int) {
+    if core.procNamesPhys == 0 || idx < 0 || idx >= 256 { return }
+    let tbl = pm.sliceMut[byte](core.procNamesPhys, 8192); let base = idx * 32
+    tbl[base + 17] = 0; tbl[base + 18] = 0
+    var cur = ring.getU64LE(tbl, base + 24); ring.putU64LE(tbl, base + 24, 0); var steps = 0
+    while cur != 0 && steps < MAX_FILTER_CHAIN + 4 {
+        let node = pm.sliceMut[byte](cur, 4096); let rc = ring.getU32LE(node, 0)
+        if rc > 1 { ring.putU32LE(node, 0, rc - 1); break }
+        let prev = ring.getU64LE(node, 8); core.pool.freeFrame(pm, cur); cur = prev; steps += 1
+    }
+}
+
+pub fn cleanupAll(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
+    if core.procNamesPhys != 0 { for i in 0..256 { releaseTask(core, pm, i) } }
+}

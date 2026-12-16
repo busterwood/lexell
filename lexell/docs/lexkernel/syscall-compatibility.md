@@ -8,8 +8,8 @@
 ## Summary
 
 - **Linux x86-64 ABI calls in table:** `386` (syscall numbers `0–472`; snapshot of Linux `asm/unistd_64.h`).
-- **Supported:** `213` (55.2%) — a matching dispatch arm exists in `kernel/syscall.lxl`.
-- **Not supported:** `173` (44.8%) — no Linux ABI handler.
+- **Supported:** `214` (55.4%) — a matching dispatch arm exists in `kernel/syscall.lxl`.
+- **Not supported:** `172` (44.6%) — no Linux ABI handler.
 - **Lexell-native syscalls:** `28` (listed [below](#lexell-native-syscalls-not-linux-abi); these are not Linux ABI calls).
 - **Linux numbers shadowed by Lexell-native syscalls:** `21` (450, 451, 452, 453, 454, 455, 456, 457, 459, 460, 461, 462, 463, 465, 466, 467, 468, 469, 470, 471, 472).
 
@@ -21,7 +21,7 @@
 - **Number collisions:** Lexell-native syscalls occupy numbers `450–478`, overlapping Linux x86-64 numbers `450–472`. Those Linux rows are marked *Not supported (number collision)*: calling one invokes the Lexell-native handler, not `-ENOSYS`. (Linux `458` and `464` have no Lexell handler and do return `-ENOSYS`.)
 - Linux 32-bit `ia32` emulation is not implemented; this map covers the x86-64 ABI (`asm/unistd_64.h`) only. There is no Linux `ebpf`/netlink/netfilter stack; `setsockopt` implements only the socket options used by supported network software.
 
-## Supported Linux ABI calls (213)
+## Supported Linux ABI calls (214)
 
 The dispatched Linux syscalls in number order. The full table below maps every Linux x86-64 ABI number, including unsupported calls and their behavior.
 
@@ -47,8 +47,9 @@ tgkill, inotify_init, inotify_add_watch, inotify_rm_watch, openat, mkdirat, fcho
 unlinkat, renameat, linkat, symlinkat, readlinkat, fchmodat, faccessat, pselect6, ppoll,
 set_robust_list, get_robust_list, sync_file_range, utimensat, epoll_pwait, signalfd, timerfd_create,
 eventfd, fallocate, timerfd_settime, timerfd_gettime, accept4, signalfd4, eventfd2, epoll_create1,
-dup3, pipe2, inotify_init1, preadv, pwritev, prlimit64, getcpu, renameat2, getrandom, memfd_create,
-membarrier, copy_file_range, preadv2, pwritev2, statx, rseq, clone3, close_range, faccessat2
+dup3, pipe2, inotify_init1, preadv, pwritev, prlimit64, getcpu, renameat2, seccomp, getrandom,
+memfd_create, membarrier, copy_file_range, preadv2, pwritev2, statx, rseq, clone3, close_range,
+faccessat2
 ```
 
 ## Full Linux x86-64 syscall table
@@ -103,8 +104,8 @@ membarrier, copy_file_range, preadv2, pwritev2, statx, rseq, clone3, close_range
 | 43 | `accept` | Supported | Handled by the Linux ABI dispatcher. |
 | 44 | `sendto` | Supported | Handled by the Linux ABI dispatcher. |
 | 45 | `recvfrom` | Supported | Handled by the Linux ABI dispatcher. |
-| 46 | `sendmsg` | Supported | Handled by the Linux ABI dispatcher. |
-| 47 | `recvmsg` | Supported | Handled by the Linux ABI dispatcher. |
+| 46 | `sendmsg` | Supported | Handled by the Linux ABI dispatcher (TCP/UDP/AF_UNIX `SOCK_STREAM` & `SOCK_SEQPACKET` binary framing, plus `SOL_SOCKET`/`SCM_RIGHTS` FD passing). |
+| 47 | `recvmsg` | Supported | Handled by the Linux ABI dispatcher (TCP/UDP/AF_UNIX `SOCK_STREAM` & `SOCK_SEQPACKET`, `MSG_PEEK`, `MSG_TRUNC`, `MSG_CTRUNC`, `SOL_SOCKET`/`SCM_RIGHTS`, `MSG_CMSG_CLOEXEC`). |
 | 48 | `shutdown` | Supported | Handled by the Linux ABI dispatcher. |
 | 49 | `bind` | Supported | Handled by the Linux ABI dispatcher. |
 | 50 | `listen` | Supported | Handled by the Linux ABI dispatcher. |
@@ -368,7 +369,7 @@ membarrier, copy_file_range, preadv2, pwritev2, statx, rseq, clone3, close_range
 | 298 | `perf_event_open` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=298`. No perf-event ABI is implemented. |
 | 299 | `recvmmsg` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=299`. |
 
-### Syscalls 300–399 (11/37 supported)
+### Syscalls 300–399 (12/37 supported)
 
 | # | Linux syscall | LexKernel status | If called / LexKernel alternative |
 |---:|---|---|---|
@@ -389,11 +390,11 @@ membarrier, copy_file_range, preadv2, pwritev2, statx, rseq, clone3, close_range
 | 314 | `sched_setattr` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=314`. |
 | 315 | `sched_getattr` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=315`. |
 | 316 | `renameat2` | Supported | Handled by the Linux ABI dispatcher. |
-| 317 | `seccomp` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=317`. No seccomp filter ABI; use irreversible capability drops (`SYS_LEXELL_DROP_CAPS` 468) and LexPlex/LexCAS isolation. |
+| 317 | `seccomp` | Supported | Handled by the Linux ABI dispatcher (`SECCOMP_SET_MODE_STRICT`, stacked cBPF `SECCOMP_SET_MODE_FILTER`, `SECCOMP_GET_ACTION_AVAIL`, plus `prctl(PR_SET_SECCOMP/PR_GET_SECCOMP)`). |
 | 318 | `getrandom` | Supported | Handled by the Linux ABI dispatcher. |
-| 319 | `memfd_create` | Supported | Handled by the Linux ABI dispatcher. |
+| 319 | `memfd_create` | Supported | Handled by the Linux ABI dispatcher (`MFD_CLOEXEC`, `MFD_ALLOW_SEALING`, `fcntl(F_ADD_SEALS/F_GET_SEALS)` with `F_SEAL_SEAL|SHRINK|GROW|WRITE|FUTURE_WRITE`). |
 | 320 | `kexec_file_load` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=320`. Live kernel replacement uses signed `SYS_LEXELL_KEXEC_CORE` (456) via LexPlex operators. |
-| 321 | `bpf` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=321`. No eBPF subsystem is implemented. |
+| 321 | `bpf` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=321`. No eBPF subsystem is implemented (`seccomp` 317 classic BPF filters are supported). |
 | 322 | `execveat` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=322`. |
 | 323 | `userfaultfd` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=323`. No userfaultfd ABI is implemented. |
 | 324 | `membarrier` | Supported | Handled by the Linux ABI dispatcher. |
@@ -437,7 +438,7 @@ membarrier, copy_file_range, preadv2, pwritev2, statx, rseq, clone3, close_range
 | 444 | `landlock_create_ruleset` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=444`. No Landlock ABI; isolation uses LexPlex/LexCAS teams and per-task capabilities. |
 | 445 | `landlock_add_rule` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=445`. No Landlock ABI; isolation uses LexPlex/LexCAS teams and per-task capabilities. |
 | 446 | `landlock_restrict_self` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=446`. No Landlock ABI; isolation uses LexPlex/LexCAS teams and per-task capabilities. |
-| 447 | `memfd_secret` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=447`. `memfd_create` (319) is supported; secretmem is not. |
+| 447 | `memfd_secret` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=447`. `memfd_create` (319) is supported (including `MFD_ALLOW_SEALING` and `F_ADD_SEALS`/`F_GET_SEALS`); secretmem is not. |
 | 448 | `process_mrelease` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=448`. No process_mrelease ABI is implemented. |
 | 449 | `futex_waitv` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=449`. Use `futex` (202), which is supported. |
 | 450 | `set_mempolicy_home_node` | Not supported (number collision) | Number claimed by Lexell-native `SYS_LEXELL_SETUP_RINGS`; invokes that handler, not Linux ABI (no `-ENOSYS`). |

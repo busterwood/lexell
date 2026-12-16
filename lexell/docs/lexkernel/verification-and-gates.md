@@ -1,4 +1,4 @@
-# Verification & Live KVM Gate Matrix (Gates 0–66 + LexDesk)
+# Verification & Live KVM Gate Matrix (Gates 0–67 + Browser Sandbox + LexDesk)
 
 *[← Back to LexKernel Overview](../../../LEXKERNEL.md) · [LexPlex Overview](../../../LEXPLEX.md) · [LexDesk Overview](../../../LEXDESK.md)*
 
@@ -10,7 +10,7 @@ Every commit compiles `LexKernel` and `LexPlex` natively with `lxlc` (**zero `gc
 
 | Invariant | Verified Value | How It Is Enforced |
 |---|---|---|
-| **Ring-0 Kernel Size** | **`49,061` LOC** (`< 50,000` ceiling) | Includes 213 Linux syscalls, 64-core `N×N` SPSC mesh, multi-core `CLONE_THREAD`, owner-core futex, `inotify_*`, `MSG_PEEK`, 32-mount `lexfsd` V4, `LexVFIO`, `LexVM`, `LexWire`, `LexDesk` input/multi-head & team ACLs |
+| **Ring-0 Kernel Size** | **`49,591` LOC** (`< 50,000` target) | Includes 214 Linux syscalls, 64-core `N×N` SPSC mesh, multi-core `CLONE_THREAD`, owner-core futex, `inotify_*`, `MSG_PEEK`, sealed `memfd`, `SOCK_SEQPACKET` + `SCM_RIGHTS`, `seccomp-bpf`, 32-mount `lexfsd` V4, `LexVFIO`, `LexVM`, `LexWire`, `LexDesk` input/multi-head & team ACLs |
 | **Atomic CPU Locks in `kernel.elf`** | **`0` `LOCK`, `0` mem-`xchg`** | Hardened `objdump` verifier rejects `LOCK` and AT&T/Intel memory-operand `xchg` across `kernel.elf` & `kernel_v2.elf` |
 | **Ring-0 SIMD / FPU Clobber** | **`0` `XMM/YMM/ZMM` instructions** | Pure-GPR `--kernel` codegen (`1024B XSAVE64`/`XRSTOR64` + AVX2 `ucontext_t` `_xstate` strictly for Ring-3 tasks) |
 | **Kernel Call-Graph & Stack Depth** | **Acyclic, `< 12 KiB` worst-case** | Compiler static call-graph proof against the single `16 KiB` core stack |
@@ -35,7 +35,8 @@ Every commit compiles `LexKernel` and `LexPlex` natively with `lxlc` (**zero `gc
 | **61** | Mandatory Hybrid PQC & CNSA 2.0 | 20/20 NIST ACVP `ML-DSA-65`/`87` KATs (`LXL_CHECK=1`, `0` leaks); live 3-VM `HYBRID_DSA87` + `HYBRID_KEM1024` + `AES-256-GCM` `:9440` (`0` plaintext frames), `84 B` `HMAC-SHA-384` `:9441` gossip, `POST /auth/session`, and `cnsa2-strict` rejecting `0x01`/`sha256`. |
 | **62a, 62b** | Multi-Team Enclaves & `lexctl` UX | `HYBRID_DSA87`-signed `TeamGrant`s (`payments` + `checkout`), `lexctl up` deploying live **PostgreSQL 18.7 + Go 1.27 + Node.js v26.14** across 3 KVM VMs, Ring-0 fail-closed `-EACCES` on unauthorized VIP/underlay traffic, encrypted `/run/team-secrets`, `lexrun`, `lexctl status`/`top`/`logs`/`exec`/`quota`, and **`444 KiB`/extra container** cross-team `SHARE_RO` (`0` leaked frames). |
 | **EW1: 61–63** | `N×N` SPSC Mesh, `ucontext` `SIGSEGV`, `futex`, Cgroups & V4 `lexfsd` | Hardened `xchg` verifier + `CORE_SCHEMA_V3` + 64 signals (`SIGRTMIN..SIGRTMAX`); `-smp 8` 16-thread `glibc` (`16,384` FDs, `8,192` epoll, `749–787%` CPU); `10,000` `SIGSEGV` `REG_RIP`/XMM/YMM rewrites; owner-core `futex` + `robust_list` `EOWNERDEAD`; `MAP_NORESERVE` / `/sys/fs/cgroup` v2; 32-mount `lexfsd` V4 (`PATH_MAX=4096`, `128 MiB` stream, `flock`/`fcntl` kill recovery, `xattr`, `e2fsck=0`). |
-| **EW2: 64–66** | Rust `tokio`, Ruby `3.4 --yjit`, Python `3.14` & OpenJDK `21` LTS | Unmodified **Rust** (`tokio`+`axum`+`rustls` `500/500` HTTP+TLS 1.3 + `LexDB`, `2.14 s`); side-by-side **Ruby `3.4 --yjit`** (`538k+` YJIT insns, `200/200`) + **Python `3.14`** (`asyncio` + OpenSSL 3.5 `TLSv1.3` + `sqlite3`, `200/200`, `18` `LexCAS` hardlinks `10.78 MiB` deduped, `2.34–2.45 s`); **OpenJDK `21` LTS** (`1,000/1,000` HTTP+TLS 1.3 Virtual Threads, `240` JIT NPE `SIGSEGV`, `30–34` G1GC, cgroup heap, `61` `LexDB` commits, `7.94–10.27 s`, `live_pages=22`). |
+| **EW2: 64–67** | Rust `tokio`, Ruby `3.4 --yjit`, Python `3.14`, OpenJDK `21` & `.NET 10` | Unmodified **Rust** (`tokio`+`axum`+`rustls` `500/500` HTTP+TLS 1.3 + `LexDB`, `2.14 s`); **Ruby `3.4 --yjit`** + **Python `3.14`** (`2.34–2.45 s`); **OpenJDK `21` LTS** (`1,000/1,000` Virtual Threads, `7.94–10.27 s`); **`.NET 10.0.14` CoreCLR Kestrel** (`inotify_*`, `MSG_PEEK`, Server GC `gen2=4`, `1,000/1,000` HTTP+TLS 1.3 across `8` vCPUs, `3.98–4.20 s`, `live_pages=22`). |
+| **Browser Sandbox** | Sealed `memfd`, `SOCK_SEQPACKET`, `SCM_RIGHTS`, `MADV_DONTNEED`, `seccomp-bpf` | Parent/renderer live KVM gate: `F_SEAL_SHRINK\|GROW\|WRITE\|SEAL` + `EBUSY` + `PTE_SEALED_RO` `mprotect` guard; `SOCK_SEQPACKET` 4-frame binary IPC (`MSG_TRUNC`, 0-byte frames, `EPROTOTYPE`) + `SCM_RIGHTS` (`MSG_CMSG_CLOEXEC`); `MADV_DONTNEED` anon zeroing + shared `memfd` preservation; `SYS_seccomp` (317) + `PR_SET_SECCOMP` blocking `socket`/`openat`-write/`fork`/`vfork`/`clone`/`execve` with `EPERM`, `SIGSYS` kill, and `execve` preservation (**`0.58 s`**, `live_pages=22`). |
 | **LexDesk** | Native Desktop, Multi-Head & USB Boot | Bootable GPT/UEFI `LexOS` (`lexinit` PID 1 + `lexpkg`), `1280×800` Taskman/LexBar desktop (`2.72 s`), dual-head GOP + DP MST `LexLink` hot-attach, AMD-Vi USB HID/mouse (`5.13 s`), ACPI power-button `SIGTERM` shutdown (`e2fsck=0`). |
 
 *(For the exhaustive per-gate engineering log and low-level specifications, see [`lexell/kernel-poc/docs/VERIFICATION_AND_GATES.md`](../../kernel-poc/docs/VERIFICATION_AND_GATES.md).)*
@@ -45,7 +46,7 @@ Every commit compiles `LexKernel` and `LexPlex` natively with `lxlc` (**zero `gc
 ## 3. Reproduce the Entire Verification Suite Locally
 
 ```bash
-# 1. Verify kernel struct ABI offsets, sizes & 310 static assertions
+# 1. Verify kernel struct ABI offsets, sizes & 327 static assertions
 python3 lexell/kernel-poc/tests/verify_abi.py
 
 # 2. Run FIPS 204 ML-DSA KATs, Hybrid PQC envelope & LexKernel SDK tests (0 leaks)
@@ -67,9 +68,10 @@ python3 lexell/kernel-poc/tests/test_server_software.py
 # 7. Run Enterprise Wave 1 (SPSC mesh, ucontext SIGSEGV, futex, cgroups, V4 lexfsd; Gates 61–63)
 python3 lexell/kernel-poc/tests/test_enterprise_wave1.py
 
-# 8. Run Wave 2 Language Matrix (Rust tokio, Ruby 3.4 --yjit, Python 3.14, OpenJDK 21 LTS, .NET 10 Kestrel; Gates 64–67) & Git 2.56 Gate
+# 8. Run Wave 2 Language Matrix (Gates 64–67), Git 2.56 Gate & Browser Sandbox Gate
 python3 lexell/kernel-poc/tests/test_languages.py
 python3 lexell/kernel-poc/tests/test_git.py
+python3 lexell/kernel-poc/tests/test_browser_sandbox.py
 
 # 9. Run zero-virtio bare-metal PCIe NVMe + VT-d e1000e + GARP + SNTP gate (Gate 60)
 python3 lexell/kernel-poc/tests/test_bare_metal.py

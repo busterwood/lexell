@@ -53,6 +53,8 @@ pub const F_GETLK: u64                 = 5
 pub const F_SETLK: u64                 = 6
 pub const F_SETLKW: u64                = 7
 const F_DUPFD_CLOEXEC: u64         = 1030
+const F_ADD_SEALS: u64             = 1033
+const F_GET_SEALS: u64             = 1034
 pub const F_UNLCK: u16                 = 2
 
 const DT_DIR: byte                 = 4
@@ -82,6 +84,23 @@ const BLKSSZGET: u64               = 0x1268
 pub const RESOLVE_NEEDS_LEXFS_DIR: i32 = -1000
 
 const STATX_BASIC_STATS: u32       = 0x07ff
+
+pub type UnixRightsBatch = value record {
+    pub used: byte
+    pub count: byte
+    pub pad: u16
+    pub fds: [8]tcb.FdEntry
+}
+
+pub type UnixAuxPage = value record {
+    pub msgHead: u32
+    pub msgTail: u32
+    pub rightsHead: u32
+    pub rightsTail: u32
+    pub msgLens: [64]u32
+    pub msgRights: [64]byte
+    pub batches: [32]UnixRightsBatch
+}
 
 pub fn emptyFd(): tcb.FdEntry {
     return tcb.emptyFd()
@@ -281,7 +300,36 @@ pub fn retryBlockedPipeWriters(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, pI
     }
 }
 
-pub fn closeResourceByKind(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, kind: byte, targetIdx: u16) {
+fn detachUnixAuxToQ(core: mut &tcb.CoreLocal, sIdx: int, q: mut &[u64], qt: mut &int) {
+    let p0 = core.net.sockPtrRo(sIdx)[0].zcPhys; if p0 != 0 && qt < 4 { q[qt] = p0; qt += 1; core.net.sockPtr(sIdx)[0].zcPhys = u64(0) }
+    if core.net.sockPtrRo(sIdx)[0].state == net.SOCK_LISTEN {
+        for c in 0..core.net.sockLoopEnd() {
+            if qt < 4 && core.net.sockPtrRo(c)[0].listenParent == u16(sIdx) && !core.net.sockPtrRo(c)[0].accepted && core.net.sockPtrRo(c)[0].state != net.SOCK_FREE {
+                let cp = core.net.sockPtrRo(c)[0].zcPhys; if cp != 0 { q[qt] = cp; qt += 1; core.net.sockPtr(c)[0].zcPhys = u64(0) }
+            }
+        }
+    }
+}
+fn popNextUnixAuxFd(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, q: mut &[u64], qh: mut &int, qt: int, curB: mut &int, curK: mut &int, outK: mut &byte, outT: mut &u16): bool {
+    while qh < qt {
+        let cur = q[qh]; let aux = pm.sliceMut[UnixAuxPage](cur, 1)
+        while curB < 32 {
+            if aux[0].batches[curB].used != 0 {
+                let n = if aux[0].batches[curB].count > 8 { 8 } else { int(aux[0].batches[curB].count) }
+                if curK < n { outK = aux[0].batches[curB].fds[curK].kind; outT = aux[0].batches[curB].fds[curK].targetIdx; curK += 1; return true }
+                aux[0].batches[curB].used = byte(0)
+            }
+            curB += 1; curK = 0
+        }
+        core.pool.freeFrame(pm, cur); qh += 1; curB = 0; curK = 0
+    }
+    return false
+}
+
+pub fn closeResourceByKind(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, kind0: byte, targetIdx0: u16) {
+    var kind = kind0; var targetIdx = targetIdx0
+    var auxQ: [4]u64 = [0; 4]; var qh = 0; var qt = 0; var curB = 0; var curK = 0
+    while true {
     if kind == tcb.FD_PIPE_READ {
         let pIdx = int(targetIdx) & pipe.PIPE_MASK
         if core.pipes[pIdx].allocated {
@@ -356,6 +404,7 @@ pub fn closeResourceByKind(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, kind: 
                     ring.putU16LE(mut &fp, 4, ro.zcLen)
                     let _ = core.pushPeerMsg(ro.peerCore, ring.msgWithPayload(ring.OP_LOOPBACK_FIN, core.coreId, byte(6), fp))
                 }
+                if ro.sockKind == net.SOCK_KIND_UNIX { detachUnixAuxToQ(core, sIdx, mut &auxQ, mut &qt) }
             }
         }
         core.net.releaseSocket(mut &core.pool, pm, sIdx)
@@ -415,6 +464,8 @@ pub fn closeResourceByKind(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, kind: 
         timerfd.closeRef(core, pm, int(targetIdx))
     } else if kind == tcb.FD_MEMFD {
         memfd.closeRef(core, pm, int(targetIdx))
+    }
+    if qh >= qt || !popNextUnixAuxFd(core, pm, mut &auxQ, mut &qh, qt, mut &curB, mut &curK, mut &kind, mut &targetIdx) { return }
     }
 }
 
@@ -881,7 +932,7 @@ pub fn fdPollEventsByRes(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, ki
                     ev |= POLLOUT | POLLWRNORM
                 } else if s.peerSock != net.SOCK_NONE && int(s.peerSock) < core.net.sockLoopEnd() {
                     let p = core.net.sockPtrRo(int(s.peerSock))[0]
-                    if (p.rxTail -% p.rxHead) < u32(net.SOCK_BUF_SIZE) {
+                    if (p.rxTail -% p.rxHead) < u32(net.SOCK_BUF_SIZE) && (p.sockKind != net.SOCK_KIND_UNIX || p.reusePort == 0 || p.udpMsgLen < 64) {
                         ev |= POLLOUT | POLLWRNORM
                     }
                 }
@@ -1856,6 +1907,11 @@ pub fn sysFcntl(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u64
     }
     if cmd == F_SETLK || cmd == F_SETLKW {
         return 0
+    }
+    if cmd == F_GET_SEALS { return if fe.kind == tcb.FD_MEMFD { memfd.getSeals(core, pm, int(fe.targetIdx)) } else { ~u64(21) } }
+    if cmd == F_ADD_SEALS {
+        if fe.kind != tcb.FD_MEMFD { return ~u64(21) }
+        return if (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 0 { ~u64(0) } else { memfd.addSeals(core, pm, int(fe.targetIdx), arg) }
     }
     return ~u64(21) // -EINVAL
 }
