@@ -84,16 +84,6 @@ pub fn allocPid(core: mut &tcb.CoreLocal): u16 {
     return base
 }
 
-pub fn clearTcbGrant(core: mut &tcb.CoreLocal, idx: int) {
-    core.tcbPtr(idx)[0].grantPageCount   = u16(0)
-    core.tcbPtr(idx)[0].grantMode        = byte(0)
-    core.tcbPtr(idx)[0].grantSenderCore  = byte(0)
-    core.tcbPtr(idx)[0].grantOwnerTcbIdx = byte(0)
-    core.tcbPtr(idx)[0].grantPhysBase    = u64(0)
-    core.tcbPtr(idx)[0].grantArenaOffset = u32(0)
-    core.tcbPtr(idx)[0].grantSeq         = u32(0)
-}
-
 pub fn setExecPath(core: mut &tcb.CoreLocal, idx: int, path: &str) {
     let bytes = path.bytes()
     let n = if len(bytes) > 64 { 64 } else { len(bytes) }
@@ -179,7 +169,6 @@ pub fn spawnLoadedElf(core: mut &tcb.CoreLocal, slotIdx: byte, loaded: elf.Loade
         core.tcbPtr(idx)[0].execPath[e] = defExe[e]
     }
     core.tcbPtr(idx)[0].cont = tcb.SyscallCont.None
-    clearTcbGrant(core, idx)
     signals.resetTcbSignals(core, idx, false, false)
     core.activeTaskCount += 1
     core.enqueueReadySlot(u16(slotIdx))
@@ -745,191 +734,6 @@ pub fn checkDaemonShutdown(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
     }
 }
 
-pub fn detachAndReleaseGrant(
-    core: mut &tcb.CoreLocal,
-    txPeer: mut &ring.SpscRing,
-    pm: arch.PhysMapper,
-    idx: int
-) {
-    let pageCount = core.tcbPtr(idx)[0].grantPageCount
-    if pageCount == 0 { return }
-    let cr3 = core.tcbPtr(idx)[0].regs.cr3
-    if cr3 != 0 && cr3 != core.kernelCr3 {
-        for p in 0..int(pageCount) {
-            let va = lexring.USER_GRANT_RX_VADDR + u64(p) * pmm.PAGE_SIZE
-            let _u2 = vm.detachUserPage(pm, cr3, va)
-        }
-        if arch.readCr3() == cr3 {
-            arch.writeCr3(cr3)
-        }
-    }
-    let relMsg = ring.KernelMsg.grantRelease(core.coreId, ring.GrantReleaseCmd{
-        physBase: core.tcbPtr(idx)[0].grantPhysBase,
-        arenaOffset: core.tcbPtr(idx)[0].grantArenaOffset,
-        pageCount: u32(pageCount),
-        mode: u32(core.tcbPtr(idx)[0].grantMode),
-        ownerTcbIdx: core.tcbPtr(idx)[0].grantOwnerTcbIdx
-    }, core.tcbPtr(idx)[0].enclave)
-    sendToCore(core, txPeer, core.tcbPtr(idx)[0].grantSenderCore, relMsg)
-    clearTcbGrant(core, idx)
-}
-
-pub fn deliverGrantToTcb(
-    core: mut &tcb.CoreLocal,
-    txPeer: mut &ring.SpscRing,
-    pm: arch.PhysMapper,
-    idx: int,
-    outInfoVa: u64
-): i32 {
-    if !core.pendingGrant.valid { return -11 }
-    if core.tcbPtr(idx)[0].grantPageCount != 0 {
-        detachAndReleaseGrant(core, txPeer, pm, idx)
-    }
-    let g = core.pendingGrant
-    let cr3 = core.tcbPtr(idx)[0].regs.cr3
-    let flags: u64 = if u32(g.mode) == lexring.GRANT_MODE_MOVE {
-        vm.PTE_WRITABLE | vm.PTE_NX
-    } else {
-        vm.PTE_NX
-    }
-    for p in 0..int(g.pageCount) {
-        let va   = lexring.USER_GRANT_RX_VADDR + u64(p) * pmm.PAGE_SIZE
-        let phys = g.physBase + u64(p) * pmm.PAGE_SIZE
-        match vm.mapUserPage(mut &core.pool, pm, cr3, va, phys, flags) {
-            Ok(_) {}
-            Err(_) {
-                for q in 0..p {
-                    let qva = lexring.USER_GRANT_RX_VADDR + u64(q) * pmm.PAGE_SIZE
-                    let _u3 = vm.detachUserPage(pm, cr3, qva)
-                }
-                if arch.readCr3() == cr3 { arch.writeCr3(cr3) }
-                core.pendingGrant.valid = false
-                let ackErr = ring.KernelMsg.grantAck(core.coreId, ring.GrantAckCmd{
-                    coroPtr: g.coroPtr, result: -12, pad: 0
-                }, g.enclave)
-                sendToCore(core, txPeer, g.senderCore, ackErr)
-                return -12
-            }
-        }
-    }
-    if arch.readCr3() == cr3 { arch.writeCr3(cr3) }
-
-    var infoBuf: [32]byte = [0; 32]
-    ring.putU64LE(mut &infoBuf, 0,  lexring.USER_GRANT_RX_VADDR)
-    ring.putU32LE(mut &infoBuf, 8,  g.pageCount * 4096)
-    ring.putU32LE(mut &infoBuf, 12, u32(g.mode))
-    ring.putU32LE(mut &infoBuf, 16, g.grantSeq)
-    ring.putU32LE(mut &infoBuf, 20, g.pageCount)
-    ring.putU64LE(mut &infoBuf, 24, 0)
-    if !uaccess.copyToUser(mut &core.pool, pm, cr3, outInfoVa, &infoBuf) {
-        for p in 0..int(g.pageCount) {
-            let va = lexring.USER_GRANT_RX_VADDR + u64(p) * pmm.PAGE_SIZE
-            let _u4 = vm.detachUserPage(pm, cr3, va)
-        }
-        if arch.readCr3() == cr3 { arch.writeCr3(cr3) }
-        core.pendingGrant.valid = false
-        let ackErr = ring.KernelMsg.grantAck(core.coreId, ring.GrantAckCmd{
-            coroPtr: g.coroPtr, result: -14, pad: 0
-        }, g.enclave)
-        sendToCore(core, txPeer, g.senderCore, ackErr)
-        return -14
-    }
-
-    if true {
-        let tcbs = core.tcbPtr(idx)
-        tcbs[0].grantPageCount   = u16(g.pageCount)
-        tcbs[0].grantMode        = g.mode
-        tcbs[0].grantSenderCore  = g.senderCore
-        tcbs[0].grantOwnerTcbIdx = g.ownerTcbIdx
-        tcbs[0].grantPhysBase    = g.physBase
-        tcbs[0].grantArenaOffset = g.arenaOffset
-        tcbs[0].grantSeq         = g.grantSeq
-    }
-    core.pendingGrant.valid = false
-
-    let ackOk = ring.KernelMsg.grantAck(core.coreId, ring.GrantAckCmd{
-        coroPtr: g.coroPtr, result: i32(g.pageCount * 4096), pad: 0
-    }, g.enclave)
-    sendToCore(core, txPeer, g.senderCore, ackOk)
-    return 0
-}
-
-pub fn writeShadowEventToUser(pool: mut &pmm.FramePool, pm: arch.PhysMapper, cr3: u64, outVa: u64, ev: tcb.ShadowEvent): bool {
-    var buf: [32]byte = [0; 32]
-    ring.putU32LE(mut &buf, 0, ev.kind)
-    ring.putU32LE(mut &buf, 4, ev.seq)
-    ring.putI32LE(mut &buf, 8, ev.result)
-    ring.putU32LE(mut &buf, 12, ev.trapCode)
-    ring.putU64LE(mut &buf, 16, ev.coroPtr)
-    ring.putU64LE(mut &buf, 24, ev.failTick)
-    return uaccess.copyToUser(pool, pm, cr3, outVa, &buf)
-}
-
-pub fn pushShadowCqe(
-    core: mut &tcb.CoreLocal,
-    txPeer: mut &ring.SpscRing,
-    coroPtr: u64,
-    res: i32,
-    enc: wlm.EnclaveTag
-) {
-    core.shadowSeq = core.shadowSeq +% 1
-    let cmd = ring.ShadowCqeCmd{coroPtr: coroPtr, result: res, seq: core.shadowSeq}
-    pushRingSpin(txPeer, ring.KernelMsg.shadowCqe(core.coreId, cmd, enc))
-}
-
-pub fn postNativeCqAndTee(
-    core: mut &tcb.CoreLocal,
-    txPeer: mut &ring.SpscRing,
-    pm: arch.PhysMapper,
-    coroPtr: u64,
-    res: i32
-): bool {
-    let wake = lexring.postNativeCq(&core.nativeRing, pm, coroPtr, res)
-    if core.coreId > 0 && core.nativeRing.active {
-        let ownerIdx = int(core.nativeRing.ownerTcbIdx)
-        let enc = core.tcbPtr(ownerIdx)[0].enclave
-        if (enc.flags & wlm.ENCLAVE_F_SHADOW_PAIR) != 0 {
-            pushShadowCqe(core, txPeer, coroPtr, res, enc)
-        }
-    }
-    return wake
-}
-
-pub fn enqueueShadowEvent(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, ev: tcb.ShadowEvent) {
-    if (core.shadowTail -% core.shadowHead) < 16 {
-        core.shadowRing[int(core.shadowTail) & 15] = ev
-        core.shadowTail = core.shadowTail +% 1
-    }
-    for t in 0..core.tcbLoopEnd() {
-        var isWaitShadow = false
-        var outVa: u64 = 0
-        match core.tcbPtr(t)[0].state {
-            tcb.TaskState.Waiting {
-                match core.tcbPtr(t)[0].cont {
-                    tcb.SyscallCont.WaitShadow(va, _) {
-                        isWaitShadow = true
-                        outVa = va
-                    }
-                    else {}
-                }
-            }
-            else {}
-        }
-        if isWaitShadow && core.shadowHead != core.shadowTail {
-            let popEv = core.shadowRing[int(core.shadowHead) & 15]
-            core.tcbPtr(t)[0].cont = tcb.SyscallCont.None
-            if writeShadowEventToUser(mut &core.pool, pm, core.tcbPtr(t)[0].regs.cr3, outVa, popEv) {
-                core.shadowHead = core.shadowHead +% 1
-                core.tcbPtr(t)[0].regs.rax = u64(0)
-            } else {
-                core.tcbPtr(t)[0].regs.rax = ~u64(13) // -EFAULT
-            }
-            core.enqueueReadySlot(u16(t))
-            break
-        }
-    }
-}
-
 pub fn wakeNativeRingOwnerIfParked(core: mut &tcb.CoreLocal) {
     if !core.nativeRing.active { return }
     let oIdx = int(core.nativeRing.ownerTcbIdx)
@@ -1420,7 +1224,6 @@ fn handleSpawnThreadC(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: 
         if hasD && (psD.svcCtx.serviceId != 0 || psD.svcCtx.rootLen != 0) {
             let _u7 = core.setServiceCtx(pm, slot, psD.svcCtx)
         }
-        clearTcbGrant(core, slot)
         signals.resetTcbSignals(core, slot, false, false)
         core.activeTaskCount += 1
         core.enqueueReadySlot(u16(slot))
@@ -3812,7 +3615,7 @@ pub fn handleInboundMsg(
         ring.OP_PIPE_ACK {
             let coroPtr = ring.getU64LE(&msg.payload, 0)
             let res     = ring.getI32LE(&msg.payload, 8)
-            if postNativeCqAndTee(core, txPeer, pm, coroPtr, res) {
+            if lexring.postNativeCq(&core.nativeRing, pm, coroPtr, res) {
                 wakeNativeRingOwnerIfParked(core)
             }
         }
@@ -4100,77 +3903,6 @@ pub fn handleInboundMsg(
         ring.OP_TLB_ACK {
             let epoch = ring.getU64LE(&msg.payload, 0)
             if epoch == core.tlbEpoch { core.tlbAckCount += 1 }
-        }
-        ring.OP_GRANT_PAGES {
-            let cmd = msg.decodeGrantPages()
-            core.pendingGrant = tcb.PendingGrant{
-                valid: true, mode: byte(cmd.mode & 0xff), senderCore: cmd.senderCore,
-                ownerTcbIdx: cmd.ownerTcbIdx, pageCount: cmd.pageCount, grantSeq: cmd.grantSeq,
-                arenaOffset: cmd.arenaOffset, physBase: cmd.physBase, coroPtr: cmd.coroPtr, enclave: msg.enclave
-            }
-            for t in 0..core.tcbLoopEnd() {
-                var isWaitGrant = false
-                var outVa: u64 = 0
-                match core.tcbPtr(t)[0].state {
-                    tcb.TaskState.Waiting {
-                        match core.tcbPtr(t)[0].cont {
-                            tcb.SyscallCont.WaitGrant(outInfoVa, _) { isWaitGrant = true; outVa = outInfoVa }
-                            else {}
-                        }
-                    }
-                    else {}
-                }
-                if isWaitGrant {
-                    let res = deliverGrantToTcb(core, txPeer, pm, t, outVa)
-                    core.tcbPtr(t)[0].cont     = tcb.SyscallCont.None
-                    core.tcbPtr(t)[0].regs.rax = if res < 0 { 0 -% u64(-int(res)) } else { 0 }
-                    core.enqueueReadySlot(u16(t))
-                    break
-                }
-            }
-        }
-        ring.OP_GRANT_ACK {
-            let cmd = msg.decodeGrantAck()
-            if postNativeCqAndTee(core, txPeer, pm, cmd.coroPtr, cmd.result) {
-                wakeNativeRingOwnerIfParked(core)
-            }
-        }
-        ring.OP_GRANT_RELEASE {
-            let cmd = msg.decodeGrantRelease()
-            if core.nativeRing.active &&
-               core.nativeRing.ownerTcbIdx == cmd.ownerTcbIdx &&
-               core.nativeRing.ownerCr3 != 0 &&
-               cmd.physBase == core.nativeRing.arenaPhysBase + u64(cmd.arenaOffset) {
-                for p in 0..int(cmd.pageCount) {
-                    let va   = lexring.USER_ARENA_VADDR + u64(cmd.arenaOffset) + u64(p) * pmm.PAGE_SIZE
-                    let phys = cmd.physBase + u64(p) * pmm.PAGE_SIZE
-                    let _u14 = vm.setUserPageFlags(pm, core.nativeRing.ownerCr3, va, phys, vm.PTE_WRITABLE | vm.PTE_NX)
-                }
-                if arch.readCr3() == core.nativeRing.ownerCr3 {
-                    arch.writeCr3(core.nativeRing.ownerCr3)
-                }
-            } else if cmd.mode == lexring.GRANT_MODE_SHARE_RO {
-                let ownerCr3 = core.tcbPtr(int(cmd.ownerTcbIdx))[0].regs.cr3
-                let _u15 = vfio.restoreDmaUserRwIfOwned(&core.vfio, &core.iommu, pm, ownerCr3, cmd.ownerTcbIdx, cmd.physBase, cmd.arenaOffset)
-            } else if cmd.mode == lexring.GRANT_MODE_MOVE {
-                for p in 0..int(cmd.pageCount) {
-                    core.pool.freeFrame(pm, cmd.physBase + u64(p) * pmm.PAGE_SIZE)
-                }
-            }
-        }
-        ring.OP_SHADOW_CQE {
-            let cmd = msg.decodeShadowCqe()
-            enqueueShadowEvent(core, pm, tcb.ShadowEvent{
-                kind: tcb.SHADOW_EVENT_CQE, seq: cmd.seq, result: cmd.result,
-                trapCode: 0, coroPtr: cmd.coroPtr, failTick: 0
-            })
-        }
-        ring.OP_SHADOW_PROMOTE {
-            let cmd = msg.decodeShadowPromote()
-            enqueueShadowEvent(core, pm, tcb.ShadowEvent{
-                kind: tcb.SHADOW_EVENT_PROMOTE, seq: cmd.lastSeq, result: 0,
-                trapCode: cmd.trapCode, coroPtr: 0, failTick: cmd.failTick
-            })
         }
         ring.OP_HOTSWAP_CORE {
             hotswap.handleHotswapCoreMsg(core, txPeer, msg)
@@ -4563,11 +4295,7 @@ pub fn drainInboundSpsc(
             let rxC = arch.virtSliceMut[ring.SpscRing](rxPtr, 1)
             while true {
                 match rxC[0].tryPop() {
-                    Some(msg) {
-                        let isPromote = msg.opcode == ring.OP_SHADOW_PROMOTE
-                        handleInboundMsg(core, txPeer, pm, msg)
-                        if isPromote { break }
-                    }
+                    Some(msg) { handleInboundMsg(core, txPeer, pm, msg) }
                     None { break }
                 }
             }
@@ -4576,11 +4304,7 @@ pub fn drainInboundSpsc(
     if !drainedLegacy {
         while true {
             match rxPeer.tryPop() {
-                Some(msg) {
-                    let isPromote = msg.opcode == ring.OP_SHADOW_PROMOTE
-                    handleInboundMsg(core, txPeer, pm, msg)
-                    if isPromote { break }
-                }
+                Some(msg) { handleInboundMsg(core, txPeer, pm, msg) }
                 None { break }
             }
         }
@@ -5020,7 +4744,6 @@ fn fillLocalThreadSlot(
     if len(cwdSlice) > 0 {
         let _okCwd = core.setTcbCwd(pm, childIdx, cwdSlice)
     }
-    clearTcbGrant(core, childIdx)
     core.activeTaskCount += 1
     core.enqueueReadySlot(u16(childIdx))
     core.inCommitSection = 0
@@ -5473,7 +5196,6 @@ fn forkChildProcess(
             }
         }
     }
-    clearTcbGrant(core, childIdx)
     signals.copyTcbSignals(core, childIdx, idx, true)
     core.tcbPtr(childIdx)[0].protNoneStart[0] = core.tcbPtrRo(idx)[0].protNoneStart[0]
     core.tcbPtr(childIdx)[0].protNoneStart[1] = core.tcbPtrRo(idx)[0].protNoneStart[1]
@@ -5733,7 +5455,6 @@ fn cleanupExecvePreCr3(
         mut &core.vfio, mut &core.iommu, mut &core.pool, pm, mut &core.acpi, core.hhdmBase, core.tcbPtr(idx)[0].regs.cr3, byte(idx)
     )
     lexvm.cleanupForTcb(core, pm, idx)
-    detachAndReleaseGrant(core, txPeer, pm, idx)
     shm.detachAllForTcb(core, pm, idx)
     let selfTcbPtr = arch.addrOf[tcb.Tcb](&core.tcbPtr(idx)[0])
     if core.lastFpuTcbPtr == selfTcbPtr { core.lastFpuTcbPtr = 0 }
@@ -6250,7 +5971,6 @@ fn cleanupSiblingThreads(
             )
             lexvm.cleanupForTcb(core, pm, t)
             seccomp.releaseTask(core, pm, t)
-            detachAndReleaseGrant(core, txPeer, pm, t)
             let wasThr = core.tcbPtrRo(t)[0].isThread
             if true {
                 let tcbs = core.tcbPtr(t)
@@ -6315,7 +6035,6 @@ pub fn terminateTask(
     )
     lexvm.cleanupForTcb(core, pm, idx)
     seccomp.releaseTask(core, pm, idx)
-    detachAndReleaseGrant(core, txPeer, pm, idx)
 
     for p in 0..pipe.MAX_PIPES {
         match core.pipes[p].reader {
@@ -6834,7 +6553,6 @@ pub fn exitThreadOnly(
     }
     lexvm.cleanupForTcb(core, pm, idx)
     seccomp.releaseTask(core, pm, idx)
-    detachAndReleaseGrant(core, txPeer, pm, idx)
     shm.detachAllForTcb(core, pm, idx)
     let selfTcbPtr = arch.addrOf[tcb.Tcb](&core.tcbPtr(idx)[0])
     if core.lastFpuTcbPtr == selfTcbPtr { core.lastFpuTcbPtr = 0 }
@@ -7003,7 +6721,6 @@ pub fn killAndCleanupFaultedTcb(
     )
     lexvm.cleanupForTcb(core, pm, idx)
     seccomp.releaseTask(core, pm, idx)
-    detachAndReleaseGrant(core, txPeer, pm, idx)
     for s in 0..virtio_blk.MAX_SLOTS {
         match core.blkQueue.waiters[s] {
             virtio_blk.IoWaiter.PosixTcb(tIdx, _, _) {

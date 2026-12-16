@@ -1729,85 +1729,6 @@ def test_gate17_wlm_and_channel_programs(tmpdir: Path, kbuild: Path) -> None:
     )
 
 
-def test_gate18_zero_copy_grant_ipc(tmpdir: Path, kbuild: Path) -> None:
-    print("[Gate 18] Running Phase B Milestone B3 (Zero-Copy Arena Page Transfer IPC: SHARE_RO + MOVE)...")
-    g18_dir = tmpdir / "gate18_grant"
-    iso_root = g18_dir / "iso_root"
-    boot_dir = iso_root / "boot"
-    boot_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
-
-    run_checked([
-        MUSL_GCC, "-static", "-O2",
-        str(KERNEL_POC / "userspace" / "grant_consumer.c"),
-        "-o", str(boot_dir / "grant_consumer.elf"),
-    ])
-    run_checked([
-        CC, "-nostdlib", "-static", "-O2", "-fno-stack-protector", "-fno-pie", "-no-pie",
-        str(KERNEL_POC / "userspace" / "grant_producer.c"),
-        "-o", str(boot_dir / "grant_producer.elf"),
-    ])
-
-    (boot_dir / "limine.conf").write_text(
-        "timeout: 0\n\n"
-        "/LexellKernel\n"
-        "    protocol: limine\n"
-        "    kernel_path: boot():/boot/kernel.elf\n"
-        "    module_path: boot():/boot/grant_consumer.elf\n"
-        "    module_cmdline: grant_consumer\n"
-        "    module_path: boot():/boot/grant_producer.elf\n"
-        "    module_cmdline: grant_producer\n"
-    )
-
-    disk = g18_dir / "disk.raw"
-    blocks = bytearray(1024 * 1024)
-    for b in range(24):
-        base = b * 4096
-        for i in range(4096):
-            blocks[base + i] = (b * 37 + i * 13 + 7) & 0xff
-    disk.write_bytes(bytes(blocks))
-
-    iso_path = g18_dir / "kernel.iso"
-    build_limine_iso(iso_root, iso_path)
-
-    t_start = time.monotonic()
-    rc, log = run_qemu_iso(iso_path, disk, timeout=60)
-    elapsed_s = time.monotonic() - t_start
-    if rc != 33:
-        raise RuntimeError(f"Gate 18 QEMU exited with status {rc} (expected 33)\n{log}")
-
-    required_markers = (
-        "[grant_producer @ core 1] PASS: share_ro=65536 move=32768 io_syscalls=0 setup_syscalls=1",
-        "sig=11 vec=14",
-        "cr2=0x0000610000000000",
-        "[grant_consumer @ core 0] PASS: share_ro_sigsegv=1 move_rw=1 zero_copy=1",
-        "PHASE_B3_GATE18_PASS",
-        "[core 0] process exited cleanly with status 0",
-    )
-    for marker in required_markers:
-        if marker not in log:
-            raise RuntimeError(f"Missing marker {marker!r} in Gate 18 log:\n{log}")
-
-    tel_m = re.search(
-        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
-        log,
-        re.MULTILINE,
-    )
-    if not tel_m:
-        raise RuntimeError(f"Missing telemetry line in Gate 18 log:\n{log}")
-    ticks, syscalls, preempts, virtio_irqs, live_pages = (int(x) for x in tel_m.groups())
-    if live_pages != 22:
-        raise RuntimeError(f"Gate 18 leaked physical frames! Expected live_pages == 22, got {live_pages}\n{log}")
-
-    for line in log.splitlines():
-        if line.strip():
-            print(f"  {line}")
-    print(
-        f"  PASS Gate 18 (Grant IPC): QEMU exit=33, ticks={ticks}, syscalls={syscalls}, "
-        f"preempts={preempts}, virtio_irqs={virtio_irqs}, live_pages={live_pages} (== 22), elapsed={elapsed_s:.2f}s"
-    )
-
-
 def build_hotswap_kernel_v2(v2_dir: Path) -> Path:
     src_dir = v2_dir / "src"
     src_dir.mkdir(parents=True, exist_ok=True)
@@ -1845,84 +1766,8 @@ def build_hotswap_kernel_v2(v2_dir: Path) -> Path:
     return v2_elf
 
 
-def test_gate19_shadow_pair_and_hotswap(tmpdir: Path, kbuild: Path) -> None:
-    print("[Gate 19] Running Phase B Milestone B4 (Tandem Shadow Process Pairs + Live Per-Core Kernel Hot-Swap)...")
-
-    # --- 19A: Tandem Shadow Process Pair ---
-    g19a_dir = tmpdir / "gate19a_shadow"
-    iso_root_a = g19a_dir / "iso_root"
-    boot_dir_a = iso_root_a / "boot"
-    boot_dir_a.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir_a / "kernel.elf")
-
-    run_checked([
-        MUSL_GCC, "-static", "-O2",
-        str(KERNEL_POC / "userspace" / "shadow_standby.c"),
-        "-o", str(boot_dir_a / "shadow_standby.elf"),
-    ])
-    run_checked([
-        CC, "-nostdlib", "-static", "-O2", "-fno-stack-protector", "-fno-pie", "-no-pie",
-        str(KERNEL_POC / "userspace" / "shadow_primary.c"),
-        "-o", str(boot_dir_a / "shadow_primary.elf"),
-    ])
-
-    (boot_dir_a / "limine.conf").write_text(
-        "timeout: 0\n\n"
-        "/LexellKernel\n"
-        "    protocol: limine\n"
-        "    kernel_path: boot():/boot/kernel.elf\n"
-        "    module_path: boot():/boot/shadow_standby.elf\n"
-        "    module_cmdline: shadow_standby\n"
-        "    module_path: boot():/boot/shadow_primary.elf\n"
-        "    module_cmdline: shadow_primary\n"
-    )
-
-    disk_a = g19a_dir / "disk.raw"
-    blocks = bytearray(1024 * 1024)
-    for b in range(16):
-        base = b * 4096
-        for i in range(4096):
-            blocks[base + i] = (b * 37 + i * 13 + 7) & 0xff
-    disk_a.write_bytes(bytes(blocks))
-
-    iso_a = g19a_dir / "kernel.iso"
-    build_limine_iso(iso_root_a, iso_a)
-
-    t_start_a = time.monotonic()
-    rc_a, log_a = run_qemu_iso(iso_a, disk_a, timeout=60)
-    elapsed_a = time.monotonic() - t_start_a
-    if rc_a != 33:
-        raise RuntimeError(f"Gate 19A QEMU exited with status {rc_a} (expected 33)\n{log_a}")
-
-    for marker in (
-        "[shadow_primary @ core 1] 4 checkpoints teed (io_syscalls=0), triggering fault!",
-        "[core 1] user fault killed task",
-        "[shadow_standby @ core 0] PASS: mirrored=4 last_seq=4 trap=14",
-        "resumed_tx=4",
-        "SHADOW_PAIR_PASS",
-        "[core 0] process exited cleanly with status 0",
-    ):
-        if marker not in log_a:
-            raise RuntimeError(f"Missing marker {marker!r} in Gate 19A log:\n{log_a}")
-
-    tel_a = re.search(
-        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
-        log_a,
-        re.MULTILINE,
-    )
-    if not tel_a:
-        raise RuntimeError(f"Missing telemetry line in Gate 19A log:\n{log_a}")
-    ticks_a, syscalls_a, preempts_a, virqs_a, live_a = (int(x) for x in tel_a.groups())
-    if live_a != 22:
-        raise RuntimeError(f"Gate 19A leaked physical frames! Expected live_pages == 22, got {live_a}\n{log_a}")
-
-    for line in log_a.splitlines():
-        if line.strip():
-            print(f"  {line}")
-    print(
-        f"  PASS Gate 19A (Shadow Pair): QEMU exit=33, ticks={ticks_a}, syscalls={syscalls_a}, "
-        f"preempts={preempts_a}, virtio_irqs={virqs_a}, live_pages={live_a} (== 22), elapsed={elapsed_a:.2f}s"
-    )
+def test_gate19_hotswap(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 19B] Running Phase B Milestone B4 (Live Per-Core Kernel Hot-Swap)...")
 
     # --- 19B: Live Per-Core Kernel Hot-Swap ---
     g19b_dir = tmpdir / "gate19b_hotswap"
@@ -3419,7 +3264,7 @@ def test_gate27_driver_m2(tmpdir: Path, kbuild: Path) -> None:
 
 
 def test_gate28_driver_m3_e1000e(tmpdir: Path, kbuild: Path) -> None:
-    print("[Gate 28] Testing Driver M3 (Ring-3 IOMMU-fenced Intel 82574L e1000e over LexVFIO + zero-copy grants + kill/respawn)...")
+    print("[Gate 28] Testing Driver M3 (Ring-3 IOMMU-fenced Intel 82574L e1000e over LexVFIO + kill/respawn)...")
     g28_dir = tmpdir / "gate28_driver_m3"
     iso_root = g28_dir / "iso_root"
     boot_dir = iso_root / "boot"
@@ -3431,11 +3276,6 @@ def test_gate28_driver_m3_e1000e(tmpdir: Path, kbuild: Path) -> None:
         str(KERNEL_POC / "userspace" / "driver_m3_e1000e.c"),
         "-o", str(boot_dir / "driver_m3_e1000e.elf"),
     ])
-    run_checked([
-        MUSL_GCC, "-static", "-O2",
-        str(KERNEL_POC / "userspace" / "driver_m3_app.c"),
-        "-o", str(boot_dir / "driver_m3_app.elf"),
-    ])
 
     (boot_dir / "limine.conf").write_text(
         "timeout: 0\n\n"
@@ -3444,8 +3284,6 @@ def test_gate28_driver_m3_e1000e(tmpdir: Path, kbuild: Path) -> None:
         "    kernel_path: boot():/boot/kernel.elf\n"
         "    module_path: boot():/boot/driver_m3_e1000e.elf\n"
         "    module_cmdline: driver_m3_e1000e\n"
-        "    module_path: boot():/boot/driver_m3_app.elf\n"
-        "    module_cmdline: driver_m3_app\n"
     )
 
     disk_img = g28_dir / "disk.raw"
@@ -3565,7 +3403,7 @@ def test_gate28_driver_m3_e1000e(tmpdir: Path, kbuild: Path) -> None:
         "owner=free",
         "[driver_m3_e1000e] READY ",
         "[driver_m3_e1000e] RESPAWNED ",
-        "[driver_m3_app @ core 1] PASS: processed=6 zero-copy VFIO->App->Driver grants",
+        "[driver_m3_e1000e @ core 0] batch2 done:",
         "DRIVER_M3_GATE28_PASS",
         "[core 0] process exited cleanly with status 0",
     ):
@@ -3589,7 +3427,7 @@ def test_gate28_driver_m3_e1000e(tmpdir: Path, kbuild: Path) -> None:
         if line.strip():
             print(f"  {line}")
     print(
-        f"  PASS Gate 28 (Driver M3 Ring-3 e1000e over LexVFIO): 6 live UDP echoes + zero-copy grants + "
+        f"  PASS Gate 28 (Driver M3 Ring-3 e1000e over LexVFIO): 6 live UDP echoes + "
         f"SIGKILL/FLR/respawn verified, live_pages={live_pages}, elapsed={elapsed:.2f}s"
     )
 
@@ -3693,98 +3531,6 @@ def test_gate29_driver_m4_xhci(tmpdir: Path, kbuild: Path) -> None:
     print(
         f"  PASS Gate 29 (Driver M4 Ring-3 xHCI + HID + BOT Mass Storage over LexVFIO): "
         f"host LBA 1 verified, live_pages={live_pages}, elapsed={elapsed:.2f}s"
-    )
-
-
-def test_gate30_grant_microbench(tmpdir: Path, kbuild: Path) -> None:
-    print("[Gate 30] Running Dedicated Per-Grant Microsecond Microbenchmark (SHARE_RO 64 KiB x 100 + MOVE 32 KiB x 32)...")
-    g30_dir = tmpdir / "gate30_grant_microbench"
-    iso_root = g30_dir / "iso_root"
-    boot_dir = iso_root / "boot"
-    boot_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
-
-    run_checked([
-        MUSL_GCC, "-static", "-O2",
-        str(KERNEL_POC / "userspace" / "bench_grant_consumer.c"),
-        "-o", str(boot_dir / "bench_grant_consumer.elf"),
-    ])
-    run_checked([
-        MUSL_GCC, "-static", "-O2",
-        str(KERNEL_POC / "userspace" / "bench_grant_producer.c"),
-        "-o", str(boot_dir / "bench_grant_producer.elf"),
-    ])
-
-    (boot_dir / "limine.conf").write_text(
-        "timeout: 0\n\n"
-        "/LexellKernel\n"
-        "    protocol: limine\n"
-        "    kernel_path: boot():/boot/kernel.elf\n"
-        "    module_path: boot():/boot/bench_grant_consumer.elf\n"
-        "    module_cmdline: bench_grant_consumer\n"
-        "    module_path: boot():/boot/bench_grant_producer.elf\n"
-        "    module_cmdline: bench_grant_producer\n"
-    )
-
-    disk = g30_dir / "disk.raw"
-    disk.write_bytes(bytes(1024 * 1024))
-    iso_path = g30_dir / "kernel.iso"
-    build_limine_iso(iso_root, iso_path)
-
-    t_start = time.monotonic()
-    rc, log = run_qemu_iso(iso_path, disk, timeout=60)
-    elapsed_s = time.monotonic() - t_start
-    if rc != 33:
-        raise RuntimeError(f"Gate 30 QEMU exited with status {rc} (expected 33)\n{log}")
-
-    for marker in (
-        "[core 1] native worker exited cleanly",
-        "[core 0] process exited cleanly with status 0",
-    ):
-        if marker not in log:
-            raise RuntimeError(f"Missing marker {marker!r} in Gate 30 log:\n{log}")
-
-    bench_m = re.search(
-        r"^GRANT_BENCH_PASS\s+"
-        r"share_ro_64k_p50_us=(\d+)\s+share_ro_64k_p99_us=(\d+)\s+"
-        r"share_ro_64k_min_us=(\d+)\s+share_ro_64k_avg_ns=(\d+)\s+"
-        r"move_32k_p50_us=(\d+)\s+move_32k_p99_us=(\d+)\s+"
-        r"move_32k_min_us=(\d+)\s+move_32k_avg_ns=(\d+)\s+copies=(\d+)\b",
-        log,
-        re.MULTILINE,
-    )
-    if not bench_m:
-        raise RuntimeError(f"Gate 30 missing GRANT_BENCH_PASS line:\n{log}")
-    (
-        s_p50, s_p99, s_min, s_avg_ns,
-        m_p50, m_p99, m_min, m_avg_ns, copies,
-    ) = (int(x) for x in bench_m.groups())
-
-    if copies != 0:
-        raise RuntimeError(f"Gate 30 expected copies=0, got {copies}\n{log}")
-    if not (0 < s_p50 < 500) or not (0 < m_p50 < 500):
-        raise RuntimeError(
-            f"Gate 30 grant p50 out of bounds (<500us): share_ro={s_p50}us, move={m_p50}us\n{log}"
-        )
-
-    tel_m = re.search(
-        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
-        log,
-        re.MULTILINE,
-    )
-    if not tel_m:
-        raise RuntimeError(f"Missing telemetry line in Gate 30 log:\n{log}")
-    ticks, syscalls, preempts, virtio_irqs, live_pages = (int(x) for x in tel_m.groups())
-    if live_pages != 22:
-        raise RuntimeError(f"Gate 30 leaked physical frames! Expected live_pages == 22, got {live_pages}\n{log}")
-
-    for line in log.splitlines():
-        if line.strip():
-            print(f"  {line}")
-    print(
-        f"  PASS Gate 30 (Grant Microbench): share_ro_64k=({s_p50}/{s_p99}us, min={s_min}us, avg={s_avg_ns}ns), "
-        f"move_32k=({m_p50}/{m_p99}us, min={m_min}us, avg={m_avg_ns}ns), copies={copies}, "
-        f"live_pages={live_pages} (== 22), elapsed={elapsed_s:.2f}s"
     )
 
 
@@ -5893,8 +5639,7 @@ def main() -> int:
         test_gate15_mainframe_frr_ffdc(tmpdir, kbuild)
         test_gate16_outbound_net_and_ext2_subdirs(tmpdir, kbuild)
         test_gate17_wlm_and_channel_programs(tmpdir, kbuild)
-        test_gate18_zero_copy_grant_ipc(tmpdir, kbuild)
-        test_gate19_shadow_pair_and_hotswap(tmpdir, kbuild)
+        test_gate19_hotswap(tmpdir, kbuild)
         test_gate20_native_lexell_app(tmpdir, kbuild)
         test_gate21_native_kernel_emit_obj(tmpdir, kbuild)
         test_gate22_cow_ext2_bash_python3(tmpdir, kbuild)
@@ -5905,7 +5650,6 @@ def main() -> int:
         test_gate27_driver_m2(tmpdir, kbuild)
         test_gate28_driver_m3_e1000e(tmpdir, kbuild)
         test_gate29_driver_m4_xhci(tmpdir, kbuild)
-        test_gate30_grant_microbench(tmpdir, kbuild)
         test_gate31_appliance_supervisor_dhcp(tmpdir, kbuild)
         test_gate32_uefi_gpt_appliance(tmpdir, kbuild)
         test_gate33_frr_commit_fence(tmpdir, kbuild)

@@ -6,13 +6,13 @@
  *   1. Supervisor discovers free 8086:10d3 (e1000e) in /proc/pci, spawns Child 1.
  *   2. Child 1 claims e1000e via SYS_LEXELL_VFIO_CLAIM, sets up lexring, binds MSI-X 0 -> 0xE100,
  *      initializes 82574L RX/TX descriptor rings with VT-d IOVAs, prints READY.
- *   3. Echoes Batch 1 (3 host UDP packets) via LXL_CQE_F_IRQ + zero-copy LXL_OP_GRANT_PAGES
- *      (SQE_F_GRANT_VFIO_DMA SHARE_RO -> Core 1 driver_m3_app -> GRANT_MODE_MOVE reply -> TX).
+ *   3. Echoes Batch 1 (3 host UDP packets) via LXL_CQE_F_IRQ directly from Ring-3 e1000e driver
+ *      ("ECHO_R3_E1000E:<payload>" -> TX).
  *   4. Supervisor kills Child 1 (SIGKILL) -> Ring-0 vfio.releaseAllForTcb revokes VT-d SLPT,
  *      disables Bus Master, performs PCIe FLR, bumps generation gen1 -> gen2.
  *   5. Supervisor respawns Child 2 -> claims gen2 == gen1+1, re-inits 82574L, prints RESPAWNED,
  *      echoes Batch 2 (3 more host UDP packets), verifies faultCount == 0 & irqCount > 0,
- *      shuts down Core 1 worker cleanly, releases VFIO, prints DRIVER_M3_GATE28_PASS.
+ *      releases VFIO, prints DRIVER_M3_GATE28_PASS.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -28,20 +28,13 @@
 
 #define SYS_LEXELL_SETUP_RINGS      450L
 #define SYS_LEXELL_PARK             451L
-#define SYS_LEXELL_RECV_GRANT       453L
-#define SYS_LEXELL_RELEASE_GRANT    454L
 #define SYS_LEXELL_VFIO_CLAIM       460L
 #define SYS_LEXELL_VFIO_BIND_IRQ    461L
 #define SYS_LEXELL_VFIO_RELEASE     462L
 #define SYS_LEXELL_VFIO_POLL_FAULTS 463L
 
-#define LXL_OP_GRANT_PAGES          6U
-#define GRANT_MODE_SHARE_RO         0U
-#define GRANT_MODE_MOVE             1U
 #define LXL_CQE_F_IRQ               (1U << 0)
-#define SQE_F_GRANT_VFIO_DMA        (1U << 2)
 
-#define SQ_RING_MASK                63U
 #define CQ_RING_MASK                255U
 #define IRQ_COOKIE                  0xE100ULL
 #define UDP_LISTEN_PORT             7777U
@@ -132,15 +125,6 @@ struct CqEntry {
     uint64_t coroPtr;
     int32_t  result;
     uint32_t flags;
-};
-
-struct GrantInfo {
-    uint64_t userVaddr;
-    uint32_t byteLen;
-    uint32_t mode;
-    uint32_t grantSeq;
-    uint32_t pageCount;
-    uint64_t reserved;
 };
 
 struct VfioDeviceInfo {
@@ -243,19 +227,6 @@ static uint16_t udp_checksum(const uint8_t *src_ip, const uint8_t *dst_ip,
     }
     uint16_t csum = (uint16_t)(~sum & 0xffffU);
     return (csum == 0) ? 0xffffU : csum;
-}
-
-static void sq_push(struct RingCtrlPage *ctrl, struct SqEntry *sq, struct SqEntry e) {
-    for (;;) {
-        uint32_t tail = ctrl->sqTail;
-        uint32_t head = __atomic_load_n(&ctrl->sqHead, __ATOMIC_ACQUIRE);
-        if ((tail - head) < 64U) {
-            sq[tail & SQ_RING_MASK] = e;
-            __atomic_store_n(&ctrl->sqTail, tail + 1U, __ATOMIC_RELEASE);
-            return;
-        }
-        __builtin_ia32_pause();
-    }
 }
 
 static int find_free_e1000e(uint32_t *bdf_arg_out, uint16_t *sid_out) {
@@ -457,9 +428,7 @@ static void drain_cq_irqs(
     const struct VfioDeviceInfo *info,
     struct RingCtrlPage *ctrl,
     struct CqEntry *cq_ring,
-    uint64_t *irq_seen_out,
-    uint64_t wait_cookie,
-    int *got_cookie_out
+    uint64_t *irq_seen_out
 ) {
     for (;;) {
         uint32_t tail = __atomic_load_n(&ctrl->cqTail, __ATOMIC_ACQUIRE);
@@ -476,10 +445,6 @@ static void drain_cq_irqs(
             if (icr != 0) {
                 mmio_w32(info->bar0_va + E1000_ICR, icr);
             }
-        } else if (wait_cookie != 0 && cqe.coroPtr == wait_cookie) {
-            if (got_cookie_out) {
-                *got_cookie_out = (cqe.result == 4096) ? 1 : -1;
-            }
         }
     }
 }
@@ -487,7 +452,6 @@ static void drain_cq_irqs(
 static int run_udp_echo_batch(
     const struct VfioDeviceInfo *info,
     struct RingCtrlPage *ctrl,
-    struct SqEntry *sq_ring,
     struct CqEntry *cq_ring,
     const uint8_t my_mac[6],
     uint32_t seq_base,
@@ -500,7 +464,7 @@ static int run_udp_echo_batch(
     uint32_t echoed = 0;
 
     while (echoed < count) {
-        drain_cq_irqs(info, ctrl, cq_ring, irq_seen_out, 0, NULL);
+        drain_cq_irqs(info, ctrl, cq_ring, irq_seen_out);
 
         if ((__atomic_load_n(&rx[rx_idx].status, __ATOMIC_ACQUIRE) & RXD_STAT_DD) == 0) {
             /* Spin briefly with 0 syscalls, then park until MSI-X LXL_CQE_F_IRQ wakes us */
@@ -531,59 +495,27 @@ static int run_udp_echo_batch(
             uint32_t ihl = (uint32_t)(pkt[14] & 0x0fU) * 4U;
             uint8_t  proto = pkt[23];
             if (ihl >= 20U && proto == 17U && pkt_len >= 14U + ihl + 8U) {
-                uint16_t dport = be16(pkt + 14U + ihl + 2U);
-                if (dport == UDP_LISTEN_PORT) {
+                uint32_t udp_off = 14U + ihl;
+                uint16_t dport = be16(pkt + udp_off + 2U);
+                uint16_t rx_udp_len = be16(pkt + udp_off + 4U);
+                if (dport == UDP_LISTEN_PORT && rx_udp_len >= 8U && udp_off + rx_udp_len <= pkt_len) {
                     uint8_t  peer_mac[6];
                     uint8_t  peer_ip[4];
                     uint8_t  local_ip[4];
-                    uint16_t peer_port = be16(pkt + 14U + ihl);
+                    uint16_t peer_port = be16(pkt + udp_off);
                     memcpy(peer_mac, pkt + 6, 6);
                     memcpy(peer_ip, pkt + 26, 4);
                     memcpy(local_ip, pkt + 30, 4);
 
                     uint32_t seq = seq_base + echoed;
-                    uint64_t grant_cookie = 0xA000ULL + seq;
-                    struct SqEntry ge = {
-                        .opcode      = LXL_OP_GRANT_PAGES,
-                        .handleIdx   = 0,
-                        .arenaOffset = rx_dma_off,
-                        .byteLen     = 4096U,
-                        .sectorOrArg = ((uint64_t)GRANT_MODE_SHARE_RO << 32) | (uint64_t)seq,
-                        .coroPtr     = grant_cookie,
-                        .qosClass    = 1,
-                        .flags       = SQE_F_GRANT_VFIO_DMA
-                    };
-                    sq_push(ctrl, sq_ring, ge);
-
-                    int got_grant = 0;
-                    for (int tries = 0; tries < 20000000; tries++) {
-                        drain_cq_irqs(info, ctrl, cq_ring, irq_seen_out, grant_cookie, &got_grant);
-                        if (got_grant != 0) {
-                            break;
-                        }
-                        if ((tries & 1023) == 1023) {
-                            sched_yield();
-                        }
-                        __builtin_ia32_pause();
-                    }
-                    if (got_grant <= 0) {
-                        printf("[driver_m3_e1000e] FAIL: VFIO SHARE_RO grant failed (got=%d)\n", got_grant);
-                        return -1;
-                    }
-
-                    struct GrantInfo reply_g;
-                    memset(&reply_g, 0, sizeof(reply_g));
-                    if (syscall(SYS_LEXELL_RECV_GRANT, (long)&reply_g, 0L) != 0) {
-                        printf("[driver_m3_e1000e] FAIL: SYS_LEXELL_RECV_GRANT failed\n");
-                        return -2;
-                    }
-                    const uint8_t *rpage = (const uint8_t *)(uintptr_t)reply_g.userVaddr;
-                    uint32_t reply_len = 0;
-                    memcpy(&reply_len, rpage, 4);
+                    uint32_t payload_len = (uint32_t)rx_udp_len - 8U;
+                    const uint8_t *payload = pkt + udp_off + 8U;
+                    static const char prefix[] = "ECHO_R3_E1000E:";
+                    uint32_t prefix_len = (uint32_t)(sizeof(prefix) - 1U);
+                    uint32_t reply_len = prefix_len + payload_len;
                     if (reply_len > 1400U) {
-                        syscall(SYS_LEXELL_RELEASE_GRANT);
-                        printf("[driver_m3_e1000e] FAIL: invalid reply_len=%u\n", reply_len);
-                        return -3;
+                        reply_len = 1400U;
+                        payload_len = reply_len - prefix_len;
                     }
 
                     uint8_t tx_buf[1518];
@@ -611,13 +543,9 @@ static int run_udp_echo_batch(
                     put_be16(udp + 2, peer_port);
                     put_be16(udp + 4, udp_len);
                     put_be16(udp + 6, 0U);
-                    memcpy(udp + 8, rpage + 4, reply_len);
+                    memcpy(udp + 8, prefix, prefix_len);
+                    memcpy(udp + 8 + prefix_len, payload, payload_len);
                     put_be16(udp + 6, udp_checksum(local_ip, peer_ip, udp, udp_len));
-
-                    if (syscall(SYS_LEXELL_RELEASE_GRANT) != 0) {
-                        printf("[driver_m3_e1000e] FAIL: SYS_LEXELL_RELEASE_GRANT failed\n");
-                        return -4;
-                    }
 
                     e1000e_tx_frame(info, &tx_idx, tx_buf, (uint16_t)(14U + ip_len));
                     echoed++;
@@ -634,36 +562,6 @@ static int run_udp_echo_batch(
         rx_idx = (rx_idx + 1U) & 7U;
     }
     return 0;
-}
-
-static int send_app_shutdown_grant(struct RingCtrlPage *ctrl, struct SqEntry *sq_ring, struct CqEntry *cq_ring) {
-    struct SqEntry ge = {
-        .opcode      = LXL_OP_GRANT_PAGES,
-        .handleIdx   = 0,
-        .arenaOffset = 0x8000U,
-        .byteLen     = 4096U,
-        .sectorOrArg = ((uint64_t)GRANT_MODE_SHARE_RO << 32) | 0xFFFFULL,
-        .coroPtr     = 0xAFFFULL,
-        .qosClass    = 1,
-        .flags       = SQE_F_GRANT_VFIO_DMA
-    };
-    sq_push(ctrl, sq_ring, ge);
-    for (int tries = 0; tries < 10000000; tries++) {
-        uint32_t tail = __atomic_load_n(&ctrl->cqTail, __ATOMIC_ACQUIRE);
-        uint32_t head = ctrl->cqHead;
-        if (head != tail) {
-            struct CqEntry cqe = cq_ring[head & CQ_RING_MASK];
-            __atomic_store_n(&ctrl->cqHead, head + 1U, __ATOMIC_RELEASE);
-            if (cqe.coroPtr == 0xAFFFULL) {
-                return (cqe.result == 4096) ? 0 : -1;
-            }
-        }
-        if ((tries & 1023) == 1023) {
-            sched_yield();
-        }
-        __builtin_ia32_pause();
-    }
-    return -2;
 }
 
 static int run_driver_child(
@@ -700,7 +598,6 @@ static int run_driver_child(
         return 4;
     }
     struct RingCtrlPage *ctrl = (struct RingCtrlPage *)(uintptr_t)(ring_va + 0x0000);
-    struct SqEntry      *sq   = (struct SqEntry *)(uintptr_t)(ring_va + 0x1000);
     struct CqEntry      *cq   = (struct CqEntry *)(uintptr_t)(ring_va + 0x2000);
 
     if (syscall(SYS_LEXELL_VFIO_BIND_IRQ, (long)info.handle, 0L, (long)IRQ_COOKIE) != 0) {
@@ -729,7 +626,7 @@ static int run_driver_child(
 
     uint64_t irq_seen = 0;
     uint32_t seq_base = is_respawn ? 4U : 1U;
-    if (run_udp_echo_batch(&info, ctrl, sq, cq, mac, seq_base, 3U, &irq_seen) != 0) {
+    if (run_udp_echo_batch(&info, ctrl, cq, mac, seq_base, 3U, &irq_seen) != 0) {
         return 7;
     }
 
@@ -751,10 +648,6 @@ static int run_driver_child(
         return 10;
     }
 
-    if (send_app_shutdown_grant(ctrl, sq, cq) != 0) {
-        printf("[driver_m3_e1000e] FAIL: shutdown grant to driver_m3_app failed\n");
-        return 11;
-    }
     if (syscall(SYS_LEXELL_VFIO_RELEASE, (long)info.handle, (long)&fi) != 0) {
         printf("[driver_m3_e1000e] FAIL: SYS_LEXELL_VFIO_RELEASE failed\n");
         return 12;

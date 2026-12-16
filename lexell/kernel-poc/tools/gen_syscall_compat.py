@@ -31,10 +31,7 @@ QUIET_ENOSYS = {239, 425}
 NATIVE_DESCRIPTIONS = {
     "SYS_LEXELL_SETUP_RINGS": "Attach per-task LexRing SQ/CQ rings and the 2 MiB DMA arena.",
     "SYS_LEXELL_PARK": "Sleep until a LexRing completion, network frame, or block request arrives.",
-    "SYS_LEXELL_SET_ENCLAVE": "Set the task's WLM QoS enclave, deadline, and shadow-pair flags.",
-    "SYS_LEXELL_RECV_GRANT": "Receive a page grant into the task's address space.",
-    "SYS_LEXELL_RELEASE_GRANT": "Release received grant pages.",
-    "SYS_LEXELL_SHADOW_RECV": "Receive shadow-pair checkpoint events from a primary task.",
+    "SYS_LEXELL_SET_ENCLAVE": "Set the task's WLM QoS enclave, deadline, and trace flags.",
     "SYS_LEXELL_KEXEC_CORE": "Live hot-swap the current core to a signed same-schema kernel.",
     "SYS_LEXELL_KICK": "Submit/poll or wait on a LexRing chain.",
     "SYS_LEXELL_TEST_SOFT_TRAP": "Kernel self-test soft-trap fault-injection helper.",
@@ -96,8 +93,8 @@ LINUX_ALTERNATIVES = {
     "init_module": "No Linux kernel modules; drivers run in Ring 3 and live kernel updates use `SYS_LEXELL_KEXEC_CORE` (456).",
     "finit_module": "No Linux kernel modules; drivers run in Ring 3 and live kernel updates use `SYS_LEXELL_KEXEC_CORE` (456).",
     "delete_module": "No Linux kernel modules; drivers run in Ring 3 and live kernel updates use `SYS_LEXELL_KEXEC_CORE` (456).",
-    "process_vm_readv": "Share memory through `mmap`/`PTE_SHARED` or page grants (`SYS_LEXELL_RECV_GRANT` 453).",
-    "process_vm_writev": "Share memory through `mmap`/`PTE_SHARED` or page grants (`SYS_LEXELL_RECV_GRANT` 453).",
+    "process_vm_readv": "Share memory through `mmap`/`PTE_SHARED` or `memfd_create` (319).",
+    "process_vm_writev": "Share memory through `mmap`/`PTE_SHARED` or `memfd_create` (319).",
     "futex_waitv": "Use `futex` (202), which is supported.",
     "futex_wake": "Use `futex` (202), which is supported.",
     "futex_wait": "Use `futex` (202), which is supported.",
@@ -267,7 +264,7 @@ def render() -> str:
         "- **Number collisions:** Lexell-native syscalls occupy numbers `450–478`, "
         "overlapping Linux x86-64 numbers `450–472`. Those Linux rows are marked "
         "*Not supported (number collision)*: calling one invokes the Lexell-native "
-        "handler, not `-ENOSYS`. (Linux `458` and `464` have no Lexell handler and do "
+        "handler, not `-ENOSYS`. (Linux `453`, `454`, `455`, `458`, and `464` have no Lexell handler and do "
         "return `-ENOSYS`.)",
         "- Linux 32-bit `ia32` emulation is not implemented; this map covers the "
         "x86-64 ABI (`asm/unistd_64.h`) only. There is no Linux `ebpf`/netlink/netfilter "

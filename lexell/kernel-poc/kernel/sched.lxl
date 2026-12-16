@@ -626,7 +626,7 @@ pub fn finishSyscallOption(
     }
 }
 
-pub fn drainNativeSqAndTee(
+pub fn drainNativeSqForCore(
     core: mut &tcb.CoreLocal,
     txPeer: mut &ring.SpscRing,
     pm: arch.PhysMapper,
@@ -644,13 +644,7 @@ pub fn drainNativeSqAndTee(
             }
         }
     }
-    let doTee = core.coreId > 0 && core.nativeRing.active && ((ownerEnclave.flags & wlm.ENCLAVE_F_SHADOW_PAIR) != 0)
-    var oldCqTail: u32 = 0
-    if doTee {
-        let ctrl = pm.sliceMut[lexring.RingCtrlPage](core.nativeRing.ctrlPhys, 1)
-        oldCqTail = ctrl[0].cqTail
-    }
-    let wake = lexring.drainNativeSqWithIommu(
+    return lexring.drainNativeSqWithNvme(
         mut &core.nativeRing,
         mut &core.blkQueue,
         mut &core.nvme,
@@ -659,22 +653,8 @@ pub fn drainNativeSqAndTee(
         pm,
         ownerEnclave,
         mut &core.net,
-        &fdSockMap,
-        mut &core.iommu,
-        mut &core.vfio
+        &fdSockMap
     )
-    if doTee {
-        let ctrl = pm.sliceMut[lexring.RingCtrlPage](core.nativeRing.ctrlPhys, 1)
-        let newCqTail = ctrl[0].cqTail
-        let cq = pm.sliceMut[lexring.CqEntry](core.nativeRing.cqPhys, lexring.CQ_RING_SIZE)
-        var t = oldCqTail
-        while t != newCqTail {
-            let e = cq[int(t) & lexring.CQ_RING_MASK]
-            proc.pushShadowCqe(core, txPeer, e.coroPtr, e.result, ownerEnclave)
-            t = t +% 1
-        }
-    }
-    return wake
 }
 
 pub fn serviceNativeRingNetAndSq(
@@ -687,7 +667,7 @@ pub fn serviceNativeRingNetAndSq(
     if lexring.pollPendingNetRecv(mut &core.nativeRing, mut &core.net, mut &core.pool, pm) {
         wake = true
     }
-    if drainNativeSqAndTee(core, txPeer, pm, ownerEnclave) {
+    if drainNativeSqForCore(core, txPeer, pm, ownerEnclave) {
         wake = true
     }
     return wake
@@ -715,7 +695,7 @@ pub fn kickAndWaitOne(
     if core.nativeRing.netRecvWaiting {
         let _ = lexring.pollPendingNetRecv(mut &core.nativeRing, mut &core.net, mut &core.pool, pm)
     }
-    let _ = drainNativeSqAndTee(core, txPeer, pm, core.tcbPtr(idx)[0].enclave)
+    let _ = drainNativeSqForCore(core, txPeer, pm, core.tcbPtr(idx)[0].enclave)
     if (flags & lexring.LXL_KICK_F_WAIT_ONE) == 0 {
         core.blkQueue.flushDoorbellIfNeeded()
         core.nvme.flushDoorbellIfNeeded()
@@ -1743,13 +1723,6 @@ fn onKernelSoftTrap(
         arch.haltForever()
     }
 
-    if core.coreId > 0 && (core.tcbPtr(idx)[0].enclave.flags & wlm.ENCLAVE_F_SHADOW_PAIR) != 0 {
-        let pCmd = ring.ShadowPromoteCmd{
-            lastSeq: core.shadowSeq, trapCode: u32(trapCode), failTick: tick
-        }
-        let _ = proc.pushRingBounded(txPeer, ring.KernelMsg.shadowPromote(core.coreId, pCmd, core.tcbPtr(idx)[0].enclave), 4096)
-    }
-
     if core.coreId == 0 && !core.tcbPtrRo(idx)[0].isThread && core.tcbPtrRo(idx)[0].remoteLiveCount > 0 {
         proc.exitGroupOnly(core, txPeer, rxPeer, pm, idx, 0, 6)
         core.inRecovery = 0
@@ -1863,15 +1836,6 @@ fn handleRing3Exception(
         vec, cr2, whereStr.bytes(), msgStr.bytes()
     )
     let sig: u64 = if trapSig != 0 { u64(trapSig) } else { 11 }
-
-    if core.coreId > 0 && (core.tcbPtr(idx)[0].enclave.flags & wlm.ENCLAVE_F_SHADOW_PAIR) != 0 {
-        core.lastTsc = arch.rdtsc()
-        let faultTick = core.syncTicksFromTsc()
-        let pCmd = ring.ShadowPromoteCmd{
-            lastSeq: core.shadowSeq, trapCode: u32(ffdc.TRAP_USER_FAULT), failTick: faultTick
-        }
-        proc.pushRingSpin(txPeer, ring.KernelMsg.shadowPromote(core.coreId, pCmd, core.tcbPtr(idx)[0].enclave))
-    }
 
     if core.hasSerial {
         core.serial.writeStr("[core ")
@@ -2024,7 +1988,7 @@ fn dispatchBlkIoWaiter(
                 core.nativeRing.chainStalled = false
                 if res < 0 {
                     core.nativeRing.abortChain = true
-                    if proc.postNativeCqAndTee(core, txPeer, pm, coroPtr, res) {
+                    if lexring.postNativeCq(&core.nativeRing, pm, coroPtr, res) {
                         proc.wakeNativeRingOwnerIfParked(core)
                     }
                 } else {
@@ -2032,7 +1996,7 @@ fn dispatchBlkIoWaiter(
                     needDrain = true
                 }
             } else {
-                if proc.postNativeCqAndTee(core, txPeer, pm, coroPtr, res) {
+                if lexring.postNativeCq(&core.nativeRing, pm, coroPtr, res) {
                     proc.wakeNativeRingOwnerIfParked(core)
                 }
             }
@@ -2092,7 +2056,7 @@ pub fn completeNvmeCqs(
         arch.mmioWrite32(core.nvme.mmioBase + 0x1000 + cqDbMult * u64(core.nvme.doorbellStride), u32(core.nvme.cqHead))
         if core.nativeRing.active {
             let nrOwnerEnc = core.tcbPtr(int(core.nativeRing.ownerTcbIdx))[0].enclave
-            if drainNativeSqAndTee(core, txPeer, pm, nrOwnerEnc) {
+            if drainNativeSqForCore(core, txPeer, pm, nrOwnerEnc) {
                 proc.wakeNativeRingOwnerIfParked(core)
             }
         }
@@ -2188,7 +2152,7 @@ pub fn completeVirtioUsedRing(
             } else {
                 wlm.EnclaveTag.defaultInteractive()
             }
-            if drainNativeSqAndTee(core, txPeer, pm, nrOwnerEnc) {
+            if drainNativeSqForCore(core, txPeer, pm, nrOwnerEnc) {
                 proc.wakeNativeRingOwnerIfParked(core)
             }
         }
@@ -2196,7 +2160,7 @@ pub fn completeVirtioUsedRing(
 
     if core.nativeRing.active {
         let nrOwnerEnc = core.tcbPtr(int(core.nativeRing.ownerTcbIdx))[0].enclave
-        if drainNativeSqAndTee(core, txPeer, pm, nrOwnerEnc) {
+        if drainNativeSqForCore(core, txPeer, pm, nrOwnerEnc) {
             proc.wakeNativeRingOwnerIfParked(core)
         }
     }
@@ -2584,35 +2548,11 @@ fn serviceEventWaiters(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm:
         }
         if !isWaiting { continue }
         match core.tcbPtr(t)[0].cont {
-            tcb.SyscallCont.WaitGrant(_, deadlineTick) {
-                if deadlineTick != 0 && now >= deadlineTick {
-                    core.tcbPtr(t)[0].cont     = tcb.SyscallCont.None
-                    core.tcbPtr(t)[0].regs.rax = ~u64(109) // -ETIMEDOUT (-110)
-                    core.enqueueReadySlot(u16(t))
-                }
-            }
             tcb.SyscallCont.WaitInputRead(userBufVa, maxLen) {
                 let ring = arch.virtSliceMut[input.CoreInput](tcb.coreInputPtr(core), 1)
                 if ring[0].head != ring[0].tail {
                     core.tcbPtr(t)[0].cont = tcb.SyscallCont.None
                     core.tcbPtr(t)[0].regs.rax = inputReadToUser(core, pm, t, userBufVa, u64(maxLen))
-                    core.enqueueReadySlot(u16(t))
-                }
-            }
-            tcb.SyscallCont.WaitShadow(outEventVa, deadlineTick) {
-                if core.shadowHead != core.shadowTail {
-                    let ev = core.shadowRing[int(core.shadowHead) & 15]
-                    core.tcbPtr(t)[0].cont = tcb.SyscallCont.None
-                    if proc.writeShadowEventToUser(mut &core.pool, pm, core.tcbPtr(t)[0].regs.cr3, outEventVa, ev) {
-                        core.shadowHead = core.shadowHead +% 1
-                        core.tcbPtr(t)[0].regs.rax = u64(0)
-                    } else {
-                        core.tcbPtr(t)[0].regs.rax = ~u64(13)
-                    }
-                    core.enqueueReadySlot(u16(t))
-                } else if deadlineTick != 0 && now >= deadlineTick {
-                    core.tcbPtr(t)[0].cont     = tcb.SyscallCont.None
-                    core.tcbPtr(t)[0].regs.rax = ~u64(109)
                     core.enqueueReadySlot(u16(t))
                 }
             }
@@ -2649,8 +2589,6 @@ fn computeEarliestWakeMs(core: &tcb.CoreLocal, nowMs: u64): u64 {
             tcb.SyscallCont.WaitFutex(_, dt, _, _) { cand = dt }
             tcb.SyscallCont.WaitPoll(_, _, dt) { cand = muxWakeDeadline(core, i, nowMs, dt) }
             tcb.SyscallCont.WaitEpoll(_, _, _, dt) { cand = dt }
-            tcb.SyscallCont.WaitGrant(_, dt) { cand = dt }
-            tcb.SyscallCont.WaitShadow(_, dt) { cand = dt }
             tcb.SyscallCont.WaitSelect(_, _, _, _, dt) { cand = muxWakeDeadline(core, i, nowMs, dt) }
             tcb.SyscallCont.WaitSerialRead(_, _) { if core.hasSerial { cand = nowMs + 10 } }
             tcb.SyscallCont.WaitNetAccept(_, _, _) { if !core.net.ready || core.net.bridge.active { cand = nowMs + 1 } }

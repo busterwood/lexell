@@ -37,7 +37,7 @@
 .equ CL_TCBS_PHYS,           312
 .equ CL_SOCKETS_PHYS,        320
 .equ CL_VFS_NODES_PHYS,      328
-.equ CL_APIC_IDS,            41432
+.equ CL_APIC_IDS,            40816
 .equ TCB_SLAB_BYTES,         0x80000
 .equ SOCK_SLAB_BYTES,        0x10000
 .equ VFS_SLAB_BYTES,         0x10000

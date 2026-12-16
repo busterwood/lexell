@@ -10,15 +10,15 @@
 - **Linux x86-64 ABI calls in table:** `386` (syscall numbers `0–472`; snapshot of Linux `asm/unistd_64.h`).
 - **Supported:** `214` (55.4%) — a matching dispatch arm exists in `kernel/syscall.lxl`.
 - **Not supported:** `172` (44.6%) — no Linux ABI handler.
-- **Lexell-native syscalls:** `28` (listed [below](#lexell-native-syscalls-not-linux-abi); these are not Linux ABI calls).
-- **Linux numbers shadowed by Lexell-native syscalls:** `21` (450, 451, 452, 453, 454, 455, 456, 457, 459, 460, 461, 462, 463, 465, 466, 467, 468, 469, 470, 471, 472).
+- **Lexell-native syscalls:** `25` (listed [below](#lexell-native-syscalls-not-linux-abi); these are not Linux ABI calls).
+- **Linux numbers shadowed by Lexell-native syscalls:** `18` (450, 451, 452, 456, 457, 459, 460, 461, 462, 463, 465, 466, 467, 468, 469, 470, 471, 472).
 
 ## How to read the map
 
 - **Supported** means the number has a dispatch arm in `kernel/syscall.lxl` (`onSyscallTrap`) or a helper it calls. Some supported handlers implement a subset of Linux flags/options; check the handler when a program depends on an unusual option.
 - **Not supported** means there is no Linux ABI handler. Unless the row names a native alternative, there is no automatic fallback: it returns `-ENOSYS` (errno `38`), logs `[core 0] -ENOSYS sysno=<n>` to the serial console, and resumes the task.
 - **Serial logging is suppressed** for `get_mempolicy` (239) and `io_uring_setup` (425); both still return `-ENOSYS`.
-- **Number collisions:** Lexell-native syscalls occupy numbers `450–478`, overlapping Linux x86-64 numbers `450–472`. Those Linux rows are marked *Not supported (number collision)*: calling one invokes the Lexell-native handler, not `-ENOSYS`. (Linux `458` and `464` have no Lexell handler and do return `-ENOSYS`.)
+- **Number collisions:** Lexell-native syscalls occupy numbers `450–478`, overlapping Linux x86-64 numbers `450–472`. Those Linux rows are marked *Not supported (number collision)*: calling one invokes the Lexell-native handler, not `-ENOSYS`. (Linux `453`, `454`, `455`, `458`, and `464` have no Lexell handler and do return `-ENOSYS`.)
 - Linux 32-bit `ia32` emulation is not implemented; this map covers the x86-64 ABI (`asm/unistd_64.h`) only. There is no Linux `ebpf`/netlink/netfilter stack; `setsockopt` implements only the socket options used by supported network software.
 
 ## Supported Linux ABI calls (214)
@@ -383,8 +383,8 @@ faccessat2
 | 307 | `sendmmsg` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=307`. |
 | 308 | `setns` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=308`. |
 | 309 | `getcpu` | Supported | Handled by the Linux ABI dispatcher. |
-| 310 | `process_vm_readv` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=310`. Share memory through `mmap`/`PTE_SHARED` or page grants (`SYS_LEXELL_RECV_GRANT` 453). |
-| 311 | `process_vm_writev` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=311`. Share memory through `mmap`/`PTE_SHARED` or page grants (`SYS_LEXELL_RECV_GRANT` 453). |
+| 310 | `process_vm_readv` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=310`. Share memory through `mmap`/`PTE_SHARED` or `memfd_create` (319). |
+| 311 | `process_vm_writev` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=311`. Share memory through `mmap`/`PTE_SHARED` or `memfd_create` (319). |
 | 312 | `kcmp` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=312`. |
 | 313 | `finit_module` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=313`. No Linux kernel modules; drivers run in Ring 3 and live kernel updates use `SYS_LEXELL_KEXEC_CORE` (456). |
 | 314 | `sched_setattr` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=314`. |
@@ -444,9 +444,9 @@ faccessat2
 | 450 | `set_mempolicy_home_node` | Not supported (number collision) | Number claimed by Lexell-native `SYS_LEXELL_SETUP_RINGS`; invokes that handler, not Linux ABI (no `-ENOSYS`). |
 | 451 | `cachestat` | Not supported (number collision) | Number claimed by Lexell-native `SYS_LEXELL_PARK`; invokes that handler, not Linux ABI (no `-ENOSYS`). |
 | 452 | `fchmodat2` | Not supported (number collision) | Number claimed by Lexell-native `SYS_LEXELL_SET_ENCLAVE`; invokes that handler, not Linux ABI (no `-ENOSYS`). Use `fchmodat` (268), which is supported. |
-| 453 | `map_shadow_stack` | Not supported (number collision) | Number claimed by Lexell-native `SYS_LEXELL_RECV_GRANT`; invokes that handler, not Linux ABI (no `-ENOSYS`). |
-| 454 | `futex_wake` | Not supported (number collision) | Number claimed by Lexell-native `SYS_LEXELL_RELEASE_GRANT`; invokes that handler, not Linux ABI (no `-ENOSYS`). Use `futex` (202), which is supported. |
-| 455 | `futex_wait` | Not supported (number collision) | Number claimed by Lexell-native `SYS_LEXELL_SHADOW_RECV`; invokes that handler, not Linux ABI (no `-ENOSYS`). Use `futex` (202), which is supported. |
+| 453 | `map_shadow_stack` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=453`. |
+| 454 | `futex_wake` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=454`. Use `futex` (202), which is supported. |
+| 455 | `futex_wait` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=455`. Use `futex` (202), which is supported. |
 | 456 | `futex_requeue` | Not supported (number collision) | Number claimed by Lexell-native `SYS_LEXELL_KEXEC_CORE`; invokes that handler, not Linux ABI (no `-ENOSYS`). Use `futex` (202), which is supported. |
 | 457 | `statmount` | Not supported (number collision) | Number claimed by Lexell-native `SYS_LEXELL_KICK`; invokes that handler, not Linux ABI (no `-ENOSYS`). No mount-information API; storage is managed by Ring-3 `lexfsd` (`SYS_LEXELL_FS_MOUNT` 465). |
 | 458 | `listmount` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=458`. No new mount API; mount storage through Ring-3 `lexfsd` (`SYS_LEXELL_FS_MOUNT` 465). |
@@ -473,10 +473,7 @@ These numbers are LexellKernel's own ABI, not Linux syscalls. They are dispatche
 |---:|---|---|---|
 | 450 | `SYS_LEXELL_SETUP_RINGS` | Attach per-task LexRing SQ/CQ rings and the 2 MiB DMA arena. | `set_mempolicy_home_node` |
 | 451 | `SYS_LEXELL_PARK` | Sleep until a LexRing completion, network frame, or block request arrives. | `cachestat` |
-| 452 | `SYS_LEXELL_SET_ENCLAVE` | Set the task's WLM QoS enclave, deadline, and shadow-pair flags. | `fchmodat2` |
-| 453 | `SYS_LEXELL_RECV_GRANT` | Receive a page grant into the task's address space. | `map_shadow_stack` |
-| 454 | `SYS_LEXELL_RELEASE_GRANT` | Release received grant pages. | `futex_wake` |
-| 455 | `SYS_LEXELL_SHADOW_RECV` | Receive shadow-pair checkpoint events from a primary task. | `futex_wait` |
+| 452 | `SYS_LEXELL_SET_ENCLAVE` | Set the task's WLM QoS enclave, deadline, and trace flags. | `fchmodat2` |
 | 456 | `SYS_LEXELL_KEXEC_CORE` | Live hot-swap the current core to a signed same-schema kernel. | `futex_requeue` |
 | 457 | `SYS_LEXELL_KICK` | Submit/poll or wait on a LexRing chain. | `statmount` |
 | 459 | `SYS_LEXELL_TEST_SOFT_TRAP` | Kernel self-test soft-trap fault-injection helper. | `lsm_get_self_attr` |
