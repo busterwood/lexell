@@ -26,6 +26,9 @@ const RNG_SEED: u64 = 0x9E3779B97F4A7C15; const RNG_MULT: u64 = 0x2545F4914F6CDD
 const SIGN32_U64: u64 = 0x0000000080000000
 const MAX_CALL_DEPTH: int = 512; const DEFAULT_MAX_OPS: int = 5000000
 const DEFAULT_DEADLINE_NS: int = 50000000; const DEFAULT_MAX_HEAP_BYTES: int = 256 * 1024 * 1024
+const MAX_DENSE_ARRAY_LEN: int = 1048576      // 1M elements (8 MiB) dense cap
+const MAX_ALLOC_BYTES: int = 16777216         // 16 MiB single string/buffer cap
+const MAX_APPLY_ARGS: int = 65536             // 64K arguments cap for apply/Reflect
 
 pub const RE_FLAG_G: u16 = 1; pub const RE_FLAG_I: u16 = 2; pub const RE_FLAG_M: u16 = 4
 pub const RE_FLAG_S: u16 = 8; pub const RE_FLAG_U: u16 = 16; pub const RE_FLAG_Y: u16 = 32
@@ -199,7 +202,7 @@ pub type JsVm = record {
     pub domMethodHook: Option[DomMethodHook]
 
     pub maxOpsPerTurn: int; pub turnDeadlineNs: int; pub maxHeapBytes: int
-    pub opsExecuted: int; pub turnStartNs: int; pub virtualClockMs: int
+    pub opsExecuted: int; pub turnStartNs: int; pub virtualClockMs: int; nextQuotaOps: int
     pub perfOriginNs: int; pub consoleLog: []str; pub lastException: js_value.JsVal
     pub autoGc: bool; pub timerCallbacks: []js_value.JsVal; pub fetchCallbacks: []js_value.JsVal
 
@@ -321,7 +324,7 @@ pub fn newVm(): JsVm {
         lazyCompile: None, hostDispatcher: None, domPropGet: None, domPropSet: None, domMethodHook: None,
         maxOpsPerTurn: DEFAULT_MAX_OPS, turnDeadlineNs: DEFAULT_DEADLINE_NS,
         maxHeapBytes: DEFAULT_MAX_HEAP_BYTES, opsExecuted: 0, turnStartNs: 0,
-        virtualClockMs: -1, perfOriginNs: time.monotonicNs(),
+        virtualClockMs: -1, nextQuotaOps: 4096, perfOriginNs: time.monotonicNs(),
         consoleLog: [], lastException: js_value.JS_UNDEF, autoGc: true,
         timerCallbacks: [], fetchCallbacks: [],
         rngState: RNG_SEED, nextSymbolId: u32(16), inConstruct: false, curCalleeObjIdx: js_value.NO_IDX, turnAborted: ""
@@ -782,7 +785,7 @@ fn (vm: &JsVm) nonFuncErrMsg(pIdx: int, ip: int, calleeReg: int): str {
     return "Value is not a function"
 }
 
-fn (vm: mut &JsVm) makeError(kind: &str, msg: &str): js_value.JsVal {
+pub fn (vm: mut &JsVm) makeError(kind: &str, msg: &str): js_value.JsVal {
     let idx = vm.heap.allocObject(js_value.OBJ_ERROR, vm.errorProtoIdx, js_value.NO_IDX)
     let nv = vm.heap.newStr(kind); let mv = vm.heap.newStr(msg)
     vm.heap.setProp(idx, vm.propName, nv); vm.heap.setProp(idx, vm.propMessage, mv)
@@ -1420,7 +1423,15 @@ fn (vm: mut &JsVm) setPropWithReceiver(objVal: js_value.JsVal, propId: u32, val:
             return Ok(false)
         }
         if kind == js_value.OBJ_ARRAY && propId == vm.propLength {
-            let newLen = int(vm.toU32(val)); let curLen = len(vm.heap.objects[oi].elements)
+            let fnLen = vm.toNumber(val)
+            let uLen = vm.toU32(val)
+            if fnLen.isNaN() || fnLen.isInf() || fnLen < 0.0f || float(uLen) != fnLen {
+                return Err(vm.makeError("RangeError", "Invalid array length"))
+            }
+            let newLen = int(uLen); let curLen = len(vm.heap.objects[oi].elements)
+            if newLen > MAX_DENSE_ARRAY_LEN {
+                return Err(vm.makeError("RangeError", "Array length exceeds memory limit"))
+            }
             if newLen < curLen {
                 var trimmed: []js_value.JsVal = withCapacity(newLen)
                 for i in 0..newLen { append(mut &trimmed, vm.heap.objects[oi].elements[i]) }
@@ -1522,6 +1533,9 @@ fn (vm: mut &JsVm) setElemWithReceiver(objVal: js_value.JsVal, keyVal: js_value.
             if (vm.heap.objects[oi].flags & js_value.OBJ_FLAG_FROZEN) != byte(0) { return Ok(false) }
             let curLen = len(vm.heap.objects[oi].elements)
             if idx < curLen { vm.heap.objects[oi].elements[idx] = val }
+            else if idx >= MAX_DENSE_ARRAY_LEN {
+                return vm.setPropWithReceiver(objVal, vm.keyValToPropId(keyVal), val, receiver, js_value.NO_IDX, -1)
+            }
             else {
                 if (vm.heap.objects[oi].flags & (js_value.OBJ_FLAG_SEALED | js_value.OBJ_FLAG_NON_EXTENSIBLE)) != byte(0) { return Ok(false) }
                 for _i in curLen..idx { append(mut &vm.heap.objects[oi].elements, js_value.JS_HOLE) }
@@ -1564,6 +1578,11 @@ fn (vm: mut &JsVm) iterInit(iterable: js_value.JsVal): Result[js_value.JsVal, js
 }
 
 fn (vm: mut &JsVm) iterNext(iterVal: js_value.JsVal): Result[IterStep, js_value.JsVal] {
+    vm.opsExecuted += 1
+    if vm.opsExecuted >= vm.nextQuotaOps {
+        vm.nextQuotaOps = vm.opsExecuted + 4096
+        if !vm.checkQuota() { return Err(vm.makeError("Error", &vm.turnAborted.clone())) }
+    }
     let doneStep = IterStep{val: js_value.JS_UNDEF, done: true}
     if !js_value.isObj(iterVal) { return Ok(doneStep) }
     let ioi = int(js_value.asIdx(iterVal))
@@ -1790,7 +1809,7 @@ fn (vm: mut &JsVm) promiseThen(pObjIdx: u32, onFul: js_value.JsVal, onRej: js_va
 }
 
 pub fn (vm: mut &JsVm) drainMicrotasks(): Result[int, str] {
-    vm.turnStartNs = time.monotonicNs(); vm.opsExecuted = 0; vm.turnAborted = ""
+    vm.turnStartNs = time.monotonicNs(); vm.opsExecuted = 0; vm.nextQuotaOps = 4096; vm.turnAborted = ""
     var count = 0
     while vm.microtaskHead < len(vm.microtasks) {
         if count >= 2048 || ((count & 63) == 0 && count > 0 && !vm.checkQuota()) {
@@ -1934,7 +1953,7 @@ fn (vm: mut &JsVm) checkQuota(): bool {
 }
 
 pub fn (vm: mut &JsVm) runProto(protoIdx: u32): Result[js_value.JsVal, str] {
-    vm.turnStartNs = time.monotonicNs(); vm.opsExecuted = 0; vm.turnAborted = ""
+    vm.turnStartNs = time.monotonicNs(); vm.opsExecuted = 0; vm.nextQuotaOps = 4096; vm.turnAborted = ""
     let minDepth = len(vm.frames)
     match vm.pushFrame(protoIdx, js_value.NO_IDX, js_value.valObj(vm.globalObjIdx), &[], -1, false, js_value.JS_UNDEF) {
         Ok(_) {} Err(exc) { return Err(vm.valToStr(exc)) }
@@ -1946,7 +1965,7 @@ pub fn (vm: mut &JsVm) runProto(protoIdx: u32): Result[js_value.JsVal, str] {
 }
 
 pub fn (vm: mut &JsVm) callVal(fnVal: js_value.JsVal, thisVal: js_value.JsVal, args: &[js_value.JsVal]): Result[js_value.JsVal, str] {
-    vm.turnStartNs = time.monotonicNs(); vm.opsExecuted = 0; vm.turnAborted = ""
+    vm.turnStartNs = time.monotonicNs(); vm.opsExecuted = 0; vm.nextQuotaOps = 4096; vm.turnAborted = ""
     match vm.callValRaw(fnVal, thisVal, args) {
         Ok(v) { return Ok(v) }
         Err(exc) { return Err(if len(vm.turnAborted) > 0 { vm.turnAborted.clone() } else { vm.valToStr(exc) }) }
@@ -2223,7 +2242,6 @@ fn (vm: mut &JsVm) execLoop(minDepth: int): Result[js_value.JsVal, js_value.JsVa
     var ip = vm.frames[curDepth].ip
     var codeLen = len(vm.heap.protos[pIdx].code)
     var localOps = 0
-    var nextQuotaOps = vm.opsExecuted + 4096
 
     while true {
         if ip >= codeLen {
@@ -2241,9 +2259,9 @@ fn (vm: mut &JsVm) execLoop(minDepth: int): Result[js_value.JsVal, js_value.JsVa
         }
 
         localOps += 1
-        if vm.opsExecuted + localOps >= nextQuotaOps {
+        if vm.opsExecuted + localOps >= vm.nextQuotaOps {
             vm.opsExecuted += localOps; localOps = 0; vm.frames[curDepth].ip = ip
-            nextQuotaOps = vm.opsExecuted + 4096
+            vm.nextQuotaOps = vm.opsExecuted + 4096
             if !vm.checkQuota() {
                 let qErr = vm.makeError("Error", &vm.turnAborted.clone())
                 while len(vm.frames) > minDepth {
@@ -2496,7 +2514,7 @@ fn (vm: mut &JsVm) execLoop(minDepth: int): Result[js_value.JsVal, js_value.JsVa
                                 curDepth = len(vm.frames) - 1; pIdx = int(vm.frames[curDepth].protoIdx)
                                 base = vm.frames[curDepth].base; ip = 0; codeLen = len(vm.heap.protos[pIdx].code); continue
                             }
-                            Err(exc) { errVal = exc }
+                            Err(exc) { if len(vm.turnAborted) > 0 { return Err(exc) }; errVal = exc }
                         }
                     } else if ck == js_value.OBJ_NATIVE_FN {
                         vm.opsExecuted += localOps; localOps = 0
@@ -2546,7 +2564,7 @@ fn (vm: mut &JsVm) execLoop(minDepth: int): Result[js_value.JsVal, js_value.JsVa
                         base = vm.frames[curDepth].base; ip = vm.frames[curDepth].ip; codeLen = len(vm.heap.protos[pIdx].code)
                         continue
                     }
-                    Err(exc) { errVal = exc }
+                    Err(exc) { if len(vm.turnAborted) > 0 { return Err(exc) }; errVal = exc }
                 }
             }
         }
@@ -3001,7 +3019,16 @@ fn (vm: mut &JsVm) sortArraySlice(elems: mut &[]js_value.JsVal, cmpFn: js_value.
 fn (vm: mut &JsVm) callArrayBuiltin(natId: int, thisVal: js_value.JsVal, args: &[js_value.JsVal]): Result[js_value.JsVal, js_value.JsVal] {
     if natId == NAT_ARR_CTOR || natId == NAT_ARR_OF {
         if natId == NAT_ARR_CTOR && len(args) == 1 && js_value.isNumber(args[0]) {
-            let n = int(vm.toU32(args[0])); let arr = vm.heap.newArrayObj(vm.arrayProtoIdx, n)
+            let fnLen = vm.toNumber(args[0])
+            let uLen = vm.toU32(args[0])
+            if fnLen.isNaN() || fnLen.isInf() || fnLen < 0.0f || float(uLen) != fnLen {
+                return Err(vm.makeError("RangeError", "Invalid array length"))
+            }
+            let n = int(uLen)
+            if n > MAX_DENSE_ARRAY_LEN {
+                return Err(vm.makeError("RangeError", "Array length exceeds memory limit"))
+            }
+            let arr = vm.heap.newArrayObj(vm.arrayProtoIdx, n)
             for _i in 0..n { append(mut &vm.heap.objects[int(arr)].elements, js_value.JS_HOLE) }
             return Ok(js_value.valObj(arr))
         }
@@ -3577,13 +3604,19 @@ fn (vm: mut &JsVm) callStringBuiltin(natId: int, thisVal: js_value.JsVal, args: 
     if natId == NAT_STR_TO_LOWER { let r = asciiCase(&s, false); return Ok(vm.heap.newStr(&r)) }
     if natId == NAT_STR_TO_UPPER { let r = asciiCase(&s, true); return Ok(vm.heap.newStr(&r)) }
     if natId == NAT_STR_REPEAT {
-        let cnt = if len(args) > 0 { int(vm.toI32(args[0])) } else { 0 }
-        if cnt < 0 { return Err(vm.makeError("RangeError", "Invalid count value")) }
+        let cf = if len(args) > 0 { vm.toNumber(args[0]) } else { 0.0f }
+        if cf.isInf() || cf < 0.0f { return Err(vm.makeError("RangeError", "Invalid count value")) }
+        let cnt = if cf.isNaN() { 0 } else { int(cf.trunc()) }
+        if len(s) > 0 && cnt > MAX_ALLOC_BYTES / len(s) {
+            return Err(vm.makeError("RangeError", "Invalid string length"))
+        }
         let r = strings.repeat(&s, cnt); return Ok(vm.heap.newStr(&r))
     }
     if natId == NAT_STR_PAD_START || natId == NAT_STR_PAD_END {
-        let target = if len(args) > 0 { int(vm.toI32(args[0])) } else { 0 }
+        let tf = if len(args) > 0 { vm.toNumber(args[0]) } else { 0.0f }
+        let target = if tf.isNaN() || tf <= 0.0f { 0 } else if tf > float(MAX_ALLOC_BYTES) { MAX_ALLOC_BYTES + 1 } else { int(tf.trunc()) }
         if target <= n { return Ok(vm.heap.newStr(&s)) }
+        if target > MAX_ALLOC_BYTES { return Err(vm.makeError("RangeError", "Invalid string length")) }
         let pad = if len(args) >= 2 && args[1] != js_value.JS_UNDEF { vm.valToStr(args[1]) } else { " " }
         if len(pad) == 0 { return Ok(vm.heap.newStr(&s)) }
         let need = target - n; var fill = ""; while len(fill) < need { fill += pad }
@@ -4005,13 +4038,24 @@ fn (vm: mut &JsVm) callTypedArrayBuiltin(natId: int, thisVal: js_value.JsVal, ar
             else { js_value.TA_U8 }
         let eb = taElemBytes(kind)
         if natId == NAT_AB_CTOR {
-            let bl = if len(args) > 0 && js_value.isNumber(args[0]) { int(vm.toU32(args[0])) } else { 0 }
+            let blf = if len(args) > 0 && args[0] != js_value.JS_UNDEF { vm.toNumber(args[0]) } else { 0.0f }
+            if blf.isInf() || blf < 0.0f || blf > float(MAX_ALLOC_BYTES) {
+                return Err(vm.makeError("RangeError", "Invalid ArrayBuffer length"))
+            }
+            let bl = if blf.isNaN() { 0 } else { int(blf.trunc()) }
             let abObj = vm.heap.allocTypedArray(js_value.TA_U8, bl, vm.typedArrayProtoIdx)
             vm.heap.typedArrays[int(vm.heap.objects[int(abObj)].auxIdx)].flags |= js_value.TA_FLAG_BUFFER
             return Ok(js_value.valObj(abObj))
         }
         if len(args) == 0 { return Ok(js_value.valObj(vm.heap.allocTypedArray(kind, 0, vm.typedArrayProtoIdx))) }
-        if js_value.isNumber(args[0]) { return Ok(js_value.valObj(vm.heap.allocTypedArray(kind, int(vm.toU32(args[0])) * eb, vm.typedArrayProtoIdx))) }
+        if js_value.isNumber(args[0]) {
+            let nf = vm.toNumber(args[0])
+            if nf.isInf() || nf < 0.0f || nf * float(eb) > float(MAX_ALLOC_BYTES) {
+                return Err(vm.makeError("RangeError", "Invalid typed array length"))
+            }
+            let nElem = if nf.isNaN() { 0 } else { int(nf.trunc()) }
+            return Ok(js_value.valObj(vm.heap.allocTypedArray(kind, nElem * eb, vm.typedArrayProtoIdx)))
+        }
         if js_value.isObj(args[0]) {
             let soi = int(js_value.asIdx(args[0]))
             if vm.heap.objects[soi].kind == js_value.OBJ_ARRAY {
@@ -4204,6 +4248,7 @@ fn (vm: mut &JsVm) extractArgList(v: js_value.JsVal): Result[[]js_value.JsVal, j
     }
     let lv = try vm.getPropSlow(v, vm.propLength, js_value.NO_IDX, -1)
     let n = int(vm.toU32(lv))
+    if n > MAX_APPLY_ARGS { return Err(vm.makeError("RangeError", "Maximum call stack size exceeded")) }
     var out: []js_value.JsVal = withCapacity(n)
     for i in 0..n { append(mut &out, try vm.getElemSlow(v, js_value.valInt(i32(i)))) }
     return Ok(out)
