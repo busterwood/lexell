@@ -1,0 +1,281 @@
+// screenshot.lxl -- Pure-Lexell framebuffer screenshot pipeline (PNG + QOI encoders,
+// POLICY_SCREEN_CAPTURE_PROTECT redaction, focused-window cropping, atomic save).
+
+import "fs"
+import "io"
+import "strings"
+import "zlib"
+
+pub const MAX_SHOT_DIM = 8192
+pub const DEFAULT_REDACT_BGRX: u32 = 0x0016161E
+
+pub type RedactRect = value record {
+    pub xPx: int
+    pub yPx: int
+    pub wPx: int
+    pub hPx: int
+}
+
+fn appendBe32(out: mut &[]byte, v: int) {
+    append(out, byte((v >> 24) & 0xFF))
+    append(out, byte((v >> 16) & 0xFF))
+    append(out, byte((v >> 8) & 0xFF))
+    append(out, byte(v & 0xFF))
+}
+
+fn appendBe32U(out: mut &[]byte, v: u32) {
+    append(out, byte(int((v >> 24) & u32(0xFF))))
+    append(out, byte(int((v >> 16) & u32(0xFF))))
+    append(out, byte(int((v >> 8) & u32(0xFF))))
+    append(out, byte(int(v & u32(0xFF))))
+}
+
+fn s8Diff(cur: int, prev: int): int {
+    var d = (cur - prev) & 255
+    if d >= 128 { d -= 256 }
+    return d
+}
+
+// Redacts every protected window rectangle in-place with a solid dark BGRX fill.
+pub fn redactPixelsBgrx(px: mut &[]u32, w: int, h: int, rects: &[]RedactRect, fillBgrx: u32) {
+    if w <= 0 || h <= 0 || w > MAX_SHOT_DIM || h > MAX_SHOT_DIM || len(px) < w * h { return }
+    for ri in 0..len(rects) {
+        let r = rects[ri]
+        if r.wPx <= 0 || r.hPx <= 0 { continue }
+        let x0 = max(0, min(w, r.xPx))
+        let y0 = max(0, min(h, r.yPx))
+        let x1 = max(x0, min(w, r.xPx + r.wPx))
+        let y1 = max(y0, min(h, r.yPx + r.hPx))
+        var y = y0
+        while y < y1 {
+            let row = y * w
+            var x = x0
+            while x < x1 {
+                px[row + x] = fillBgrx
+                x += 1
+            }
+            y += 1
+        }
+    }
+}
+
+// Crops a sub-rectangle out of a BGRX pixel buffer (clamped to bounds).
+pub fn cropPixelsBgrx(px: &[]u32, w: int, h: int,
+                      x0In: int, y0In: int, cwIn: int, chIn: int,
+                      outW: mut &int, outH: mut &int): []u32 {
+    outW = 0
+    outH = 0
+    if w <= 0 || h <= 0 || w > MAX_SHOT_DIM || h > MAX_SHOT_DIM || len(px) < w * h || cwIn <= 0 || chIn <= 0 {
+        return []
+    }
+    let x0 = max(0, min(w, x0In))
+    let y0 = max(0, min(h, y0In))
+    let x1 = max(x0, min(w, x0In + cwIn))
+    let y1 = max(y0, min(h, y0In + chIn))
+    let cw = x1 - x0
+    let ch = y1 - y0
+    if cw <= 0 || ch <= 0 { return [] }
+    var out: []u32 = array(cw * ch, u32(0))
+    var y = 0
+    while y < ch {
+        let srcRow = (y0 + y) * w + x0
+        let dstRow = y * cw
+        var x = 0
+        while x < cw {
+            out[dstRow + x] = px[srcRow + x]
+            x += 1
+        }
+        y += 1
+    }
+    outW = cw
+    outH = ch
+    return out
+}
+
+// Pure-Lexell QOI encoder for opaque BGRX pixel buffers (channels=3, sRGB).
+pub fn encodeQoiBgrx(px: &[]u32, w: int, h: int): []byte {
+    if w <= 0 || h <= 0 || w > MAX_SHOT_DIM || h > MAX_SHOT_DIM || len(px) < w * h {
+        return []
+    }
+    var out: []byte = []
+    append(mut &out, byte('q'))
+    append(mut &out, byte('o'))
+    append(mut &out, byte('i'))
+    append(mut &out, byte('f'))
+    appendBe32(mut &out, w)
+    appendBe32(mut &out, h)
+    append(mut &out, byte(3)) // RGB
+    append(mut &out, byte(0)) // sRGB with linear alpha
+
+    var index: []byte = array(256, byte(0))
+    var pr = 0
+    var pg = 0
+    var pb = 0
+    let pa = 255
+    var run = 0
+    let total = w * h
+    let last = total - 1
+    var i = 0
+    while i < total {
+        let v = px[i]
+        let b = int(v & u32(0xFF))
+        let g = int((v >> 8) & u32(0xFF))
+        let r = int((v >> 16) & u32(0xFF))
+        if r == pr && g == pg && b == pb {
+            run += 1
+            if run == 62 || i == last {
+                append(mut &out, byte(0xC0 | (run - 1)))
+                run = 0
+            }
+        } else {
+            if run > 0 {
+                append(mut &out, byte(0xC0 | (run - 1)))
+                run = 0
+            }
+            let hIdx = ((r * 3 + g * 5 + b * 7 + pa * 11) % 64) * 4
+            if int(index[hIdx]) == r && int(index[hIdx + 1]) == g &&
+               int(index[hIdx + 2]) == b && int(index[hIdx + 3]) == pa {
+                append(mut &out, byte(hIdx / 4))
+            } else {
+                index[hIdx] = byte(r)
+                index[hIdx + 1] = byte(g)
+                index[hIdx + 2] = byte(b)
+                index[hIdx + 3] = byte(pa)
+                let dr = s8Diff(r, pr)
+                let dg = s8Diff(g, pg)
+                let db = s8Diff(b, pb)
+                if dr >= -2 && dr <= 1 && dg >= -2 && dg <= 1 && db >= -2 && db <= 1 {
+                    append(mut &out, byte(0x40 | ((dr + 2) << 4) | ((dg + 2) << 2) | (db + 2)))
+                } else {
+                    let drg = dr - dg
+                    let dbg = db - dg
+                    if dg >= -32 && dg <= 31 && drg >= -8 && drg <= 7 && dbg >= -8 && dbg <= 7 {
+                        append(mut &out, byte(0x80 | (dg + 32)))
+                        append(mut &out, byte(((drg + 8) << 4) | (dbg + 8)))
+                    } else {
+                        append(mut &out, byte(0xFE))
+                        append(mut &out, byte(r))
+                        append(mut &out, byte(g))
+                        append(mut &out, byte(b))
+                    }
+                }
+            }
+            pr = r
+            pg = g
+            pb = b
+        }
+        i += 1
+    }
+    for _z in 0..7 { append(mut &out, byte(0)) }
+    append(mut &out, byte(1))
+    return out
+}
+
+fn appendPngChunk(out: mut &[]byte, tag: &str, payload: &[byte]) {
+    appendBe32(out, len(payload))
+    var crcBuf: []byte = array(4 + len(payload), byte(0))
+    for i in 0..4 {
+        let ch = byte(tag[i])
+        append(out, ch)
+        crcBuf[i] = ch
+    }
+    for i in 0..len(payload) {
+        let b = payload[i]
+        append(out, b)
+        crcBuf[4 + i] = b
+    }
+    let crc = zlib.crc32(strFromBytes(&crcBuf))
+    appendBe32U(out, crc)
+}
+
+// Pure-Lexell PNG encoder (8-bit RGB truecolor, Sub scanline filter + zlib LEVEL_FAST).
+pub fn encodePngBgrx(px: &[]u32, w: int, h: int): []byte {
+    if w <= 0 || h <= 0 || w > MAX_SHOT_DIM || h > MAX_SHOT_DIM || len(px) < w * h {
+        return []
+    }
+    let stride = w * 3
+    var raw: []byte = array((stride + 1) * h, byte(0))
+    var y = 0
+    while y < h {
+        let dst = y * (stride + 1)
+        let src = y * w
+        raw[dst] = byte(1) // PNG filter 1 (Sub) for fast high-ratio UI compression
+        var pr = 0
+        var pg = 0
+        var pb = 0
+        var x = 0
+        while x < w {
+            let v = px[src + x]
+            let b = int(v & u32(0xFF))
+            let g = int((v >> 8) & u32(0xFF))
+            let r = int((v >> 16) & u32(0xFF))
+            let o = dst + 1 + x * 3
+            raw[o] = byte((r - pr) & 255)
+            raw[o + 1] = byte((g - pg) & 255)
+            raw[o + 2] = byte((b - pb) & 255)
+            pr = r
+            pg = g
+            pb = b
+            x += 1
+        }
+        y += 1
+    }
+
+    let zData = match zlib.zlibCompressLevel(strFromBytes(&raw), zlib.LEVEL_FAST) {
+        Ok(s) { strToBytes(&s) }
+        Err(_) { return [] }
+    }
+
+    var out: []byte = []
+    let sig = [byte(137), byte(80), byte(78), byte(71), byte(13), byte(10), byte(26), byte(10)]
+    for i in 0..8 { append(mut &out, sig[i]) }
+
+    var ihdr: []byte = []
+    appendBe32(mut &ihdr, w)
+    appendBe32(mut &ihdr, h)
+    append(mut &ihdr, byte(8)) // bit depth 8
+    append(mut &ihdr, byte(2)) // color type 2 (RGB)
+    append(mut &ihdr, byte(0)) // deflate compression
+    append(mut &ihdr, byte(0)) // standard filtering
+    append(mut &ihdr, byte(0)) // non-interlaced
+    appendPngChunk(mut &out, "IHDR", &ihdr)
+    appendPngChunk(mut &out, "IDAT", &zData)
+    let empty: []byte = []
+    appendPngChunk(mut &out, "IEND", &empty)
+    return out
+}
+
+// Atomically saves an encoded screenshot to <dir>/<prefix>-<unixTs>.png.
+pub fn saveScreenshotAtomic(dir: &str, prefix: &str, unixTs: int, pngBytes: &[byte]): Result[str, str] {
+    if len(pngBytes) == 0 { return Err("empty screenshot payload") }
+    if len(prefix) == 0 || strings.contains(prefix, "/") ||
+       strings.contains(prefix, "\\") || strings.contains(prefix, "..") {
+        return Err("invalid screenshot prefix")
+    }
+    let _mk = fs.mkdirAll(dir)
+    let ts = if unixTs > 0 { unixTs } else { 0 }
+    var path = dir + "/" + prefix + "-" + ts.toStr() + ".png"
+    var suffix = 1
+    while fs.exists(&path) && suffix < 1000 {
+        path = dir + "/" + prefix + "-" + ts.toStr() + "-" + suffix.toStr() + ".png"
+        suffix += 1
+    }
+    if fs.exists(&path) {
+        return Err("screenshot filename space exhausted")
+    }
+    let dataStr = strFromBytes(pngBytes)
+    match fs.writeAtomic(&path, &dataStr) {
+        Ok(_) {
+            match io.open(&path) {
+                Ok(r0) {
+                    var r = r0
+                    let _sf = fs.fsync(r.rawFd())
+                    let _cl = r.close()
+                }
+                Err(_) {}
+            }
+            return Ok(path)
+        }
+        Err(e) { return Err(e.toStr()) }
+    }
+}

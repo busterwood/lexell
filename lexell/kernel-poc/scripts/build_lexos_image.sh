@@ -33,8 +33,16 @@ set -euo pipefail
 #   --initrd PATH          extra tar entries merged into the generated initrd.tar
 #   --rootfs-dir DIR       overlay a rootfs directory onto the generated ext4 tree
 #   --lexcfg-conffile PATH content for the LEXCFG FAT partition config files
+#   --mst-kernel PATH      bundle LexLPAR MST Linux kernel (/usr/lib/lexos/lpar/vmlinuz)
+#   --mst-initrd PATH      bundle LexLPAR MST initramfs (/usr/lib/lexos/lpar/initrd.cpio.gz)
+#   --mst-vfio-bdf BDF     pin iGPU PCI BDF in /etc/lexos.yaml (e.g. 0000:c1:00.0)
+#   --with-mst-appliance DIR  pick up DIR/mst-vmlinuz and DIR/mst-initrd.cpio.gz
+#   --build-mst-initrd     build mst-initrd.cpio.gz via build_mst_appliance.sh --initrd-only
 #   --fbsim                add a test-only fbsim module (simulated 2nd GOP head)
 #   --diag-pause           pause before LexDesk until a key is pressed; add native-video diagnostic entry
+#   --require-login        disable autologin; lexlogin prompts interactively on framebuffer
+#   --autologin USER       autologin user for desktop images (default: lex)
+#   --user-pass PASS       password hashed into /etc/shadow for user lex (default: lex)
 #   --check                validate an existing --out image and exit
 #   -h, --help             show this help
 #
@@ -69,9 +77,17 @@ LEXINIT_ELF="${LEXINIT_ELF:-}"
 INITRD="${INITRD:-}"
 ROOTFS_EXTRA=""
 LEXCFG_CONFFILE=""
+MST_KERNEL="${MST_KERNEL:-}"
+MST_INITRD="${MST_INITRD:-}"
+MST_VFIO_BDF="${MST_VFIO_BDF:-}"
+MST_APPLIANCE_DIR=""
+BUILD_MST_INITRD=0
 CHECK_ONLY=0
 FBSIM=0
 DIAG_PAUSE=0
+REQUIRE_LOGIN=0
+AUTOLOGIN_USER="lex"
+USER_PASS="lex"
 SKIPPED=()
 
 usage() { sed -n '4,45p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
@@ -104,8 +120,22 @@ while [ $# -gt 0 ]; do
         --rootfs-dir=*) ROOTFS_EXTRA="${1#*=}"; shift ;;
         --lexcfg-conffile) [ $# -ge 2 ] || die "--lexcfg-conffile needs a value"; LEXCFG_CONFFILE="$2"; shift 2 ;;
         --lexcfg-conffile=*) LEXCFG_CONFFILE="${1#*=}"; shift ;;
+        --mst-kernel) [ $# -ge 2 ] || die "--mst-kernel needs a value"; MST_KERNEL="$2"; shift 2 ;;
+        --mst-kernel=*) MST_KERNEL="${1#*=}"; shift ;;
+        --mst-initrd) [ $# -ge 2 ] || die "--mst-initrd needs a value"; MST_INITRD="$2"; shift 2 ;;
+        --mst-initrd=*) MST_INITRD="${1#*=}"; shift ;;
+        --mst-vfio-bdf) [ $# -ge 2 ] || die "--mst-vfio-bdf needs a value"; MST_VFIO_BDF="$2"; shift 2 ;;
+        --mst-vfio-bdf=*) MST_VFIO_BDF="${1#*=}"; shift ;;
+        --with-mst-appliance) [ $# -ge 2 ] || die "--with-mst-appliance needs a value"; MST_APPLIANCE_DIR="$2"; shift 2 ;;
+        --with-mst-appliance=*) MST_APPLIANCE_DIR="${1#*=}"; shift ;;
+        --build-mst-initrd) BUILD_MST_INITRD=1; shift ;;
         --fbsim) FBSIM=1; shift ;;
         --diag-pause) DIAG_PAUSE=1; shift ;;
+        --require-login) REQUIRE_LOGIN=1; shift ;;
+        --autologin) [ $# -ge 2 ] || die "--autologin needs a value"; AUTOLOGIN_USER="$2"; REQUIRE_LOGIN=0; shift 2 ;;
+        --autologin=*) AUTOLOGIN_USER="${1#*=}"; REQUIRE_LOGIN=0; shift ;;
+        --user-pass) [ $# -ge 2 ] || die "--user-pass needs a value"; USER_PASS="$2"; shift 2 ;;
+        --user-pass=*) USER_PASS="${1#*=}"; shift ;;
         --check) CHECK_ONLY=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) die "unknown option: $1 (try --help)" ;;
@@ -125,6 +155,9 @@ fi
 case "$MODE" in auto|desktop|server) ;; *) die "invalid --mode '$MODE' (expected auto|desktop|server)" ;; esac
 if [[ ! "$RESOLUTION" =~ ^[0-9]+x[0-9]+x[0-9]+$ ]]; then
     die "invalid --resolution '$RESOLUTION' (expected WxHxB, e.g. 1920x1080x32)"
+fi
+if [[ ! "$AUTOLOGIN_USER" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
+    die "invalid --autologin user '$AUTOLOGIN_USER'"
 fi
 
 export LXL_LIB="${LXL_LIB:-${REPO_ROOT}/lexell/lib}"
@@ -204,13 +237,331 @@ validate_image() {
             fi
         done
     fi
-    for req in /etc/lexos.yaml /usr/bin/lxlc /usr/lib/lexell/lib/fs.lxl \
+    for req in /etc/lexos.yaml /etc/passwd /etc/group /etc/shadow \
+               /usr/bin/lxlc /usr/lib/lexell/lib/fs.lxl \
                /usr/bin/eza /usr/bin/htop /usr/bin/zoxide \
-               /usr/bin/lexplex /usr/bin/lexui-host \
-               /home/lex/.config/lexdesk/config.yaml /var/lexcas; do
+               /usr/bin/lexplex /usr/bin/lexui-host /usr/bin/lexlogin \
+               /usr/share/lexdesk/backgrounds/tokyo-night/1-default.qoi \
+               /usr/share/lexdesk/backgrounds/tokyo-night/2-alt.qoi \
+               /usr/share/lexdesk/backgrounds/flexoki-light/1-default.qoi \
+               /home/lex/.config/lexdesk/config.yaml \
+               /home/lex/.config/lexdesk/config.toml \
+               /home/guest /var/lexcas; do
         debugfs -R "stat ${req}" "${vdir}/part2.img" >/dev/null 2>&1 \
             || die "rootfs missing ${req}"
     done
+
+    # Verify initrd.tar has zero .so / ld-linux* files and all core binaries are static ELFs.
+    python3 - "${vdir}/part1.img" "${vdir}/part2.img" "${vdir}" <<'PYCHECK' || die "static ELF / initrd validation failed"
+import gzip, io, os, struct, subprocess, sys, tarfile
+from pathlib import Path
+
+p1 = Path(sys.argv[1]).read_bytes()
+p2 = sys.argv[2]
+vdir = Path(sys.argv[3])
+
+# Minimal FAT32 reader for part1.img (ESP)
+bps, spc, rsvd, nfats = struct.unpack_from("<HBHB", p1, 11)
+fatsz, = struct.unpack_from("<I", p1, 36)
+root_clus, = struct.unpack_from("<I", p1, 44)
+fat_off = rsvd * bps
+data_off = (rsvd + nfats * fatsz) * bps
+clus_sz = bps * spc
+
+def read_chain(start_clus, size=None):
+    out = bytearray()
+    c = start_clus & 0x0FFFFFFF
+    seen = set()
+    while 2 <= c < 0x0FFFFFF8 and c not in seen:
+        seen.add(c)
+        off = data_off + (c - 2) * clus_sz
+        out.extend(p1[off:off + clus_sz])
+        c, = struct.unpack_from("<I", p1, fat_off + c * 4)
+        c &= 0x0FFFFFFF
+    return bytes(out[:size] if size is not None else out)
+
+def list_fat_dir(clus):
+    raw = read_chain(clus)
+    entries = {}
+    lfn = {}
+    for i in range(0, len(raw), 32):
+        ent = raw[i:i + 32]
+        if len(ent) < 32 or ent[0] == 0x00:
+            break
+        if ent[0] == 0xE5:
+            lfn.clear()
+            continue
+        attr = ent[11]
+        if attr == 0x0F:
+            seq = ent[0] & 0x1F
+            chars = []
+            for o in (1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30):
+                u, = struct.unpack_from("<H", ent, o)
+                if u == 0x0000 or u == 0xFFFF:
+                    break
+                chars.append(chr(u))
+            lfn[seq] = "".join(chars)
+            continue
+        if attr & 0x08:
+            lfn.clear()
+            continue
+        if lfn:
+            name = "".join(lfn[k] for k in sorted(lfn))
+            lfn.clear()
+        else:
+            stem = ent[0:8].decode("ascii", errors="ignore").rstrip()
+            ext = ent[8:11].decode("ascii", errors="ignore").rstrip()
+            name = f"{stem}.{ext}" if ext else stem
+        hi, = struct.unpack_from("<H", ent, 20)
+        lo, = struct.unpack_from("<H", ent, 26)
+        fclus = (hi << 16) | lo
+        fsize, = struct.unpack_from("<I", ent, 28)
+        entries[name.lower()] = (name, attr, fclus, fsize)
+    return entries
+
+def fat_read_file(path):
+    parts = [x for x in path.strip("/").split("/") if x]
+    cur = root_clus
+    for idx, part in enumerate(parts):
+        ents = list_fat_dir(cur)
+        hit = ents.get(part.lower())
+        if not hit:
+            return None
+        _, attr, fclus, fsize = hit
+        if idx == len(parts) - 1:
+            return read_chain(fclus, fsize)
+        if not (attr & 0x10):
+            return None
+        cur = fclus
+    return None
+
+def has_pt_interp(data):
+    if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2:
+        raise RuntimeError("not an ELF64 executable")
+    phoff, = struct.unpack_from("<Q", data, 32)
+    phentsize, phnum = struct.unpack_from("<HH", data, 54)
+    for i in range(phnum):
+        ptype, = struct.unpack_from("<I", data, phoff + i * phentsize)
+        if ptype == 3:  # PT_INTERP
+            return True
+    return False
+
+# 1. Verify initrd.tar has zero .so / ld-linux* entries
+initrd = fat_read_file("/boot/initrd.tar")
+if initrd is None:
+    raise SystemExit("ESP missing /boot/initrd.tar")
+bad_initrd = []
+initrd_names = []
+with tarfile.open(fileobj=io.BytesIO(initrd), mode="r:*") as tf:
+    for m in tf.getmembers():
+        initrd_names.append(m.name)
+        base = os.path.basename(m.name)
+        if ".so" in base or "ld-linux" in base or "ld-musl" in base:
+            bad_initrd.append(m.name)
+if bad_initrd:
+    raise SystemExit(f"initrd.tar contains dynamic loader / shared libraries: {bad_initrd}")
+print(f"[lexos] initrd.tar check: clean ({len(initrd)} bytes, {len(initrd_names)} entries, 0 .so/ld-linux)")
+
+# 2. Verify ESP boot ELFs are static
+failures = []
+for esp_elf in ("/boot/lexinit.elf", "/boot/lexfsd.elf"):
+    data = fat_read_file(esp_elf)
+    if data is None:
+        failures.append(f"ESP missing {esp_elf}")
+    elif has_pt_interp(data):
+        failures.append(f"ESP {esp_elf} has PT_INTERP (not static)")
+
+# 3. Verify core rootfs binaries are static ELFs
+core_bins = [
+    "/bin/mini_sh", "/bin/lexpoweroff",
+    "/usr/bin/busybox", "/usr/bin/lxlc",
+    "/usr/bin/lexui-host", "/usr/bin/lexui-ctl", "/usr/bin/lexui_taskman", "/usr/bin/lexui_htop",
+    "/usr/bin/lexlogin",
+    "/usr/bin/sqlstudio", "/usr/bin/lexpkg", "/usr/bin/lexrun",
+    "/usr/bin/htop", "/usr/bin/eza", "/usr/bin/zoxide", "/usr/bin/cmark",
+    "/usr/bin/lexctl", "/usr/bin/jq", "/usr/bin/psql", "/usr/bin/httpd",
+    "/usr/bin/xhci_drv", "/usr/bin/e1000e_drv", "/usr/bin/igc_drv",
+    "/usr/bin/lexvmm", "/usr/bin/modeset_helper",
+]
+checked = 0
+for bp in core_bins:
+    tmp = vdir / ("chk_" + bp.strip("/").replace("/", "_"))
+    r = subprocess.run(["debugfs", "-R", f"dump {bp} {tmp}", p2], capture_output=True, text=True)
+    if r.returncode != 0 or not tmp.exists() or tmp.stat().st_size == 0:
+        failures.append(f"rootfs missing {bp}")
+        continue
+    data = tmp.read_bytes()
+    tmp.unlink(missing_ok=True)
+    try:
+        if has_pt_interp(data):
+            failures.append(f"rootfs {bp} has PT_INTERP (not static)")
+        else:
+            checked += 1
+    except Exception as e:
+        failures.append(f"rootfs {bp}: {e}")
+
+if failures:
+    for f in failures:
+        print(f"[lexos] FAIL: {f}", file=sys.stderr)
+    raise SystemExit(1)
+print(f"[lexos] static ELF check: {checked + 2}/{len(core_bins) + 2} core binaries verified static (0 PT_INTERP)")
+
+# 3b. Verify full-tree ext4 multi-user ownership & permissions via debugfs ls -p
+import re
+from collections import deque
+
+def debugfs_ls_p(img_path, dir_spec):
+    r = subprocess.run(["debugfs", "-R", f"ls -p {dir_spec}", img_path], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise SystemExit(f"debugfs ls -p {dir_spec} failed: {r.stderr}")
+    bad_err = [ln for ln in r.stderr.splitlines() if ln.strip() and not re.match(r"^debugfs\s+\d", ln.strip())]
+    if bad_err:
+        raise SystemExit(f"debugfs ls -p {dir_spec} stderr error: {bad_err}")
+    ents = []
+    for ln in r.stdout.splitlines():
+        if not ln.startswith("/") or not ln.endswith("/"):
+            continue
+        parts = ln.split("/")
+        # /<ino>/<mode_oct>/<uid>/<gid>/<name>/<size>/
+        if len(parts) < 8:
+            continue
+        ino = int(parts[1])
+        mode = int(parts[2], 8)
+        uid = int(parts[3])
+        gid = int(parts[4])
+        name = "/".join(parts[5:-2])
+        ents.append((ino, mode, uid, gid, name))
+    return ents
+
+def check_ext4_stat(path, exp_uid, exp_gid, exp_mode=None):
+    r = subprocess.run(["debugfs", "-R", f"stat {path}", p2], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise SystemExit(f"debugfs stat {path} failed")
+    out = r.stdout
+    m_ug = re.search(r"User:\s*(\d+)\s+Group:\s*(\d+)", out)
+    m_md = re.search(r"Mode:\s*0([0-7]+)", out)
+    if not m_ug or not m_md:
+        raise SystemExit(f"could not parse debugfs stat for {path}:\n{out}")
+    uid, gid = int(m_ug.group(1)), int(m_ug.group(2))
+    mode = int(m_md.group(1), 8)
+    if uid != exp_uid or gid != exp_gid:
+        raise SystemExit(f"{path} owner is {uid}:{gid}, expected {exp_uid}:{exp_gid}")
+    if exp_mode is not None and (mode & 0o7777) != exp_mode:
+        raise SystemExit(f"{path} mode is {oct(mode & 0o7777)}, expected {oct(exp_mode)}")
+
+# Walk entire ext4 tree by inode (never following symlinks) and verify every inode's uid/gid.
+visited_dirs = set()
+checked_inodes = {}
+q = deque([("/", 2)])
+while q:
+    cur_path, cur_ino = q.popleft()
+    if cur_ino in visited_dirs:
+        continue
+    visited_dirs.add(cur_ino)
+    for ino, mode, uid, gid, name in debugfs_ls_p(p2, f"<{cur_ino}>"):
+        if name == "..":
+            continue
+        if name == ".":
+            rel = cur_path
+        else:
+            rel = ("/" + name) if cur_path == "/" else (cur_path + "/" + name)
+        if rel == "/home/lex" or rel.startswith("/home/lex/"):
+            exp_u, exp_g = 1000, 1000
+        elif rel == "/home/guest" or rel.startswith("/home/guest/"):
+            exp_u, exp_g = 1001, 1001
+        else:
+            exp_u, exp_g = 0, 0
+        if uid != exp_u or gid != exp_g:
+            raise SystemExit(
+                f"ext4 ownership violation: {rel} (inode {ino}, mode {oct(mode)}) "
+                f"owned by {uid}:{gid}, expected {exp_u}:{exp_g}"
+            )
+        checked_inodes[ino] = rel
+        if name != "." and (mode & 0o170000) == 0o040000:
+            q.append((rel, ino))
+
+check_ext4_stat("/etc/shadow", 0, 0, 0o600)
+check_ext4_stat("/root", 0, 0, 0o700)
+check_ext4_stat("/home/lex", 1000, 1000, 0o750)
+check_ext4_stat("/home/guest", 1001, 1001, 0o700)
+check_ext4_stat("/tmp", 0, 0, 0o1777)
+check_ext4_stat("/usr/bin/lexlogin", 0, 0)
+print(
+    f"[lexos] ext4 ownership check: {len(checked_inodes)}/{len(checked_inodes)} inodes verified "
+    "(/etc/shadow=0600 0:0, /root=0700 0:0, /home/lex=0750 1000:1000, /home/guest=0700 1001:1001, all system=0:0)"
+)
+
+# 4. Verify optional MST LPAR appliance artifacts if configured in /etc/lexos.yaml
+yaml_tmp = vdir / "chk_lexos.yaml"
+r = subprocess.run(["debugfs", "-R", f"dump /etc/lexos.yaml {yaml_tmp}", p2], capture_output=True, text=True)
+if r.returncode == 0 and yaml_tmp.exists():
+    mst_k = ""
+    mst_i = ""
+    for ln in yaml_tmp.read_text(errors="replace").splitlines():
+        s = ln.strip()
+        if s.startswith("mst_kernel:"):
+            mst_k = s.split(":", 1)[1].strip().strip('"').strip("'")
+        elif s.startswith("mst_initrd:"):
+            mst_i = s.split(":", 1)[1].strip().strip('"').strip("'")
+    yaml_tmp.unlink(missing_ok=True)
+    if mst_k or mst_i:
+        if not mst_k or not mst_i:
+            raise SystemExit(f"incomplete MST LPAR config in /etc/lexos.yaml: mst_kernel={mst_k!r} mst_initrd={mst_i!r}")
+        k_tmp = vdir / "chk_mst_vmlinuz"
+        i_tmp = vdir / "chk_mst_initrd"
+        rk = subprocess.run(["debugfs", "-R", f"dump {mst_k} {k_tmp}", p2], capture_output=True, text=True)
+        ri = subprocess.run(["debugfs", "-R", f"dump {mst_i} {i_tmp}", p2], capture_output=True, text=True)
+        if rk.returncode != 0 or not k_tmp.exists() or k_tmp.stat().st_size == 0:
+            raise SystemExit(f"rootfs missing or empty MST kernel {mst_k}")
+        if ri.returncode != 0 or not i_tmp.exists() or i_tmp.stat().st_size == 0:
+            raise SystemExit(f"rootfs missing or empty MST initrd {mst_i}")
+        k_bytes = k_tmp.read_bytes()
+        k_size = len(k_bytes)
+        i_bytes = i_tmp.read_bytes()
+        k_tmp.unlink(missing_ok=True)
+        i_tmp.unlink(missing_ok=True)
+        if k_size < 0x268 or k_bytes[0x1fe:0x200] != b"\x55\xaa" or k_bytes[0x202:0x206] != b"HdrS":
+            raise SystemExit(f"MST kernel {mst_k} is not a valid Linux x86-64 bzImage (missing 0x55aa/HdrS)")
+        try:
+            raw_cpio = gzip.decompress(i_bytes)
+        except Exception as e:
+            raise SystemExit(f"MST initrd {mst_i} invalid gzip: {e}")
+        pos = 0
+        cpio_entries = {}
+        saw_trailer = False
+        while pos + 110 <= len(raw_cpio):
+            if raw_cpio[pos:pos + 6] != b"070701":
+                raise SystemExit(f"MST initrd {mst_i} bad cpio newc magic at {pos}")
+            mode = int(raw_cpio[pos + 14:pos + 22], 16)
+            fsize = int(raw_cpio[pos + 54:pos + 62], 16)
+            nsize = int(raw_cpio[pos + 94:pos + 102], 16)
+            nstart = pos + 110
+            nend = nstart + nsize
+            dstart = (nend + 3) & ~3
+            dend = dstart + fsize
+            if nend > len(raw_cpio) or dend > len(raw_cpio):
+                raise SystemExit(f"MST initrd {mst_i} truncated cpio entry at offset {pos}")
+            name = raw_cpio[nstart:nend].rstrip(b"\x00").decode("utf-8", errors="replace")
+            if name == "TRAILER!!!":
+                saw_trailer = True
+                break
+            cpio_entries[name] = (mode, raw_cpio[dstart:dend])
+            pos = (dend + 3) & ~3
+        if not saw_trailer:
+            raise SystemExit(f"MST initrd {mst_i} missing CPIO TRAILER!!!")
+        if "init" not in cpio_entries:
+            raise SystemExit(f"MST initrd {mst_i} missing /init")
+        init_mode, init_data = cpio_entries["init"]
+        if (init_mode & 0o111) == 0:
+            raise SystemExit(f"MST initrd {mst_i} /init is not executable (mode={oct(init_mode)})")
+        if has_pt_interp(init_data):
+            raise SystemExit(f"MST initrd {mst_i} /init has PT_INTERP (not static)")
+        e_machine, = struct.unpack_from("<H", init_data, 18)
+        if e_machine != 62:
+            raise SystemExit(f"MST initrd {mst_i} /init e_machine={e_machine}, expected 62 (x86_64)")
+        print(f"[lexos] MST LPAR appliance check: clean ({mst_k}={k_size}B bzImage, {mst_i}={len(i_bytes)}B, /init static x86_64 ELF)")
+PYCHECK
+
     debugfs -R "ls -l /usr/bin" "${vdir}/part2.img" >"${vdir}/usrbin.ls" 2>/dev/null
     log "rootfs files in /usr/bin: $(wc -l <"${vdir}/usrbin.ls") entries"
     echo "  partitions: p1=${p1_start}+${p1_size} (ESP, FAT32) p2=${p2_start}+${p2_size} (ext4 4K) p3=${p3_start}+${p3_size} (LEXCFG, FAT32)"
@@ -229,6 +580,32 @@ if [ -n "${LEXINIT_ELF}" ] && [ ! -f "${LEXINIT_ELF}" ]; then die "--lexinit-elf
 if [ -n "${INITRD}" ] && [ ! -f "${INITRD}" ]; then die "--initrd not found: ${INITRD}"; fi
 if [ -n "${ROOTFS_EXTRA}" ] && [ ! -d "${ROOTFS_EXTRA}" ]; then die "--rootfs-dir not a directory: ${ROOTFS_EXTRA}"; fi
 if [ -n "${LEXCFG_CONFFILE}" ] && [ ! -f "${LEXCFG_CONFFILE}" ]; then die "--lexcfg-conffile not found: ${LEXCFG_CONFFILE}"; fi
+if [ -n "${MST_APPLIANCE_DIR}" ]; then
+    [ -d "${MST_APPLIANCE_DIR}" ] || die "--with-mst-appliance not a directory: ${MST_APPLIANCE_DIR}"
+    MST_FOUND_ANY=0
+    if [ -f "${MST_APPLIANCE_DIR}/mst-vmlinuz" ]; then
+        MST_FOUND_ANY=1
+        if [ -z "${MST_KERNEL}" ]; then MST_KERNEL="${MST_APPLIANCE_DIR}/mst-vmlinuz"; fi
+    fi
+    if [ -f "${MST_APPLIANCE_DIR}/mst-initrd.cpio.gz" ]; then
+        MST_FOUND_ANY=1
+        if [ -z "${MST_INITRD}" ]; then MST_INITRD="${MST_APPLIANCE_DIR}/mst-initrd.cpio.gz"; fi
+    fi
+    if [ "${MST_FOUND_ANY}" -eq 0 ]; then
+        die "--with-mst-appliance '${MST_APPLIANCE_DIR}' contains neither mst-vmlinuz nor mst-initrd.cpio.gz"
+    fi
+fi
+if [ "${BUILD_MST_INITRD}" -eq 1 ] && [ -z "${MST_INITRD}" ]; then
+    log "building MST appliance initramfs via build_mst_appliance.sh --initrd-only"
+    bash "${SCRIPT_DIR}/build_mst_appliance.sh" --initrd-only --out-dir "${WORK_DIR}/mst-appliance" \
+        || die "build_mst_appliance.sh --initrd-only failed"
+    MST_INITRD="${WORK_DIR}/mst-appliance/mst-initrd.cpio.gz"
+fi
+if [ -n "${MST_KERNEL}" ] && [ ! -f "${MST_KERNEL}" ]; then die "--mst-kernel not found: ${MST_KERNEL}"; fi
+if [ -n "${MST_INITRD}" ] && [ ! -f "${MST_INITRD}" ]; then die "--mst-initrd not found: ${MST_INITRD}"; fi
+if [ -n "${MST_VFIO_BDF}" ] && [[ ! "${MST_VFIO_BDF}" =~ ^([0-9a-fA-F]{4}:)?[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]$ ]]; then
+    die "invalid --mst-vfio-bdf '${MST_VFIO_BDF}' (expected BB:DD.F or SSSS:BB:DD.F)"
+fi
 
 ESP_ROOT="${WORK_DIR}/esp"
 PART2_ROOT="${WORK_DIR}/rootfs"
@@ -236,7 +613,7 @@ LEXCFG_ROOT="${WORK_DIR}/lexcfg"
 mkdir -p "${ESP_ROOT}/EFI/BOOT" "${ESP_ROOT}/boot" "${LEXCFG_ROOT}"
 mkdir -p \
     "${PART2_ROOT}/bin" "${PART2_ROOT}/usr/bin" "${PART2_ROOT}/usr/lib/lexell/lib" \
-    "${PART2_ROOT}/etc" "${PART2_ROOT}/home/lex/.config/lexdesk" \
+    "${PART2_ROOT}/etc" "${PART2_ROOT}/home/lex/.config/lexdesk" "${PART2_ROOT}/home/guest" \
     "${PART2_ROOT}/usr/share/fonts" \
     "${PART2_ROOT}/var/lexcas/chunks" "${PART2_ROOT}/var/lexcas/manifests" \
     "${PART2_ROOT}/var/lexcas/bin" "${PART2_ROOT}/var/lexcas/r" \
@@ -432,10 +809,31 @@ else
     if cand="$(artifact_candidate lexpkg)"; then install_exe lexpkg "${cand}"; else skip_item "lexpkg" "source/compiler missing"; fi
 fi
 
+# Lexell command built statically via --emit-c + musl-gcc -static (for apps that
+# need C/math/POSIX symbols outside the native runtime, e.g. jq).
+install_lxl_musl_static() {
+    local outname="$1" relsrc="$2"; shift 2
+    local srcpath="${REPO_ROOT}/${relsrc}"
+    if [ -f "${srcpath}" ] && [ -x "${LEXELLC}" ] && command -v "${MUSL_GCC}" >/dev/null 2>&1; then
+        if LXL_LIB="${LXL_LIB}" "${LEXELLC}" "${srcpath}" -L "${LXL_LIB}" --emit-c \
+                >"${WORK_DIR}/${outname}.c" 2>"${WORK_DIR}/${outname}_build.log" && \
+           "${MUSL_GCC}" -static -O2 -std=gnu11 -fno-strict-aliasing -w \
+                "${WORK_DIR}/${outname}.c" -o "${WORK_DIR}/${outname}" -lm \
+                >>"${WORK_DIR}/${outname}_build.log" 2>&1; then
+            install_exe "${outname}" "${WORK_DIR}/${outname}"
+            return
+        fi
+        echo "[lexos] WARN: ${relsrc} musl-gcc -static build failed; falling back to native lxlc" >&2
+        tail -5 "${WORK_DIR}/${outname}_build.log" >&2 || true
+    fi
+    install_lxl_cmd "${outname}" "${relsrc}" "$@"
+}
+
 # Lexell command binaries.
-for app in lxa lexdb sqlsh psql httpd jq cmark lexctl lexrun; do
+for app in lxa lexdb sqlsh psql httpd cmark lexctl lexrun; do
     install_lxl_cmd "${app}" "lexell/cmd/${app}.lxl" "${app}"
 done
+install_lxl_musl_static jq "lexell/cmd/jq.lxl" jq
 install_lxl_cmd lexplex "lexell/kernel-poc/user/lexplex.lxl" lexplex
 install_lxl_cmd eza "lexell/cmd/eza.lxl" eza
 install_lxl_cmd htop "lexell/cmd/htop.lxl" htop
@@ -443,10 +841,11 @@ install_lxl_cmd zoxide "lexell/cmd/zoxide.lxl" zoxide
 
 # LexUI apps (build.sh names the taskman executable "taskman").
 install_lexui_app lexui-host lexui/host/main.lxl lexui-host-lexkernel lexui-host
+install_lexui_app lexui-ctl lexui/tools/lexui_ctl.lxl lexui-ctl-lexkernel lexui-ctl
 install_lexui_app lexui_taskman lexui/apps/lexui_taskman.lxl taskman-lexkernel lexui_taskman taskman
 install_lexui_app lexui_lxa lexui/apps/lexui_lxa.lxl lxa-lexkernel lexui_lxa
 install_lexui_app lexui_htop lexui/apps/lexui_htop.lxl htop-lexkernel lexui_htop
-install_app sqlstudio sqlstudio
+install_lxl_cmd sqlstudio "sqlstudio/sqlstudio.lxl" sqlstudio
 
 # Ring-3 drivers + lexfsd userspace copy (boot module already in ESP).
 if [ -x "${MUSL_GCC}" ] || command -v "${MUSL_GCC}" >/dev/null 2>&1; then
@@ -495,7 +894,7 @@ fi
 
 # LexLPAR VMM launcher (optional MST micro-VM; only iGPU BDF passes via LexVFIO).
 if [ -f "${KERNEL_POC}/userspace/lexvmm.c" ] && command -v "${MUSL_GCC}" >/dev/null 2>&1; then
-    if "${MUSL_GCC}" -static -O2 "${KERNEL_POC}/userspace/lexvmm.c" -o "${PART2_ROOT}/usr/bin/lexvmm" \
+    if "${MUSL_GCC}" -static -O2 -I"${KERNEL_POC}/userspace" "${KERNEL_POC}/userspace/lexvmm.c" -o "${PART2_ROOT}/usr/bin/lexvmm" \
             >"${WORK_DIR}/lexvmm_build.log" 2>&1; then
         chmod 0755 "${PART2_ROOT}/usr/bin/lexvmm"
         log "+ /usr/bin/lexvmm (static)"
@@ -504,6 +903,25 @@ if [ -f "${KERNEL_POC}/userspace/lexvmm.c" ] && command -v "${MUSL_GCC}" >/dev/n
     fi
 else
     skip_item "lexvmm" "lexvmm.c or musl-gcc missing"
+fi
+
+# Optional headless LexLPAR DP 1.4 MST appliance artifacts.
+MST_BUNDLED=0
+if [ -n "${MST_KERNEL}" ] || [ -n "${MST_INITRD}" ]; then
+    mkdir -p "${PART2_ROOT}/usr/lib/lexos/lpar"
+    if [ -n "${MST_KERNEL}" ]; then
+        cp "${MST_KERNEL}" "${PART2_ROOT}/usr/lib/lexos/lpar/vmlinuz"
+        chmod 0644 "${PART2_ROOT}/usr/lib/lexos/lpar/vmlinuz"
+        log "+ /usr/lib/lexos/lpar/vmlinuz (${MST_KERNEL})"
+    fi
+    if [ -n "${MST_INITRD}" ]; then
+        cp "${MST_INITRD}" "${PART2_ROOT}/usr/lib/lexos/lpar/initrd.cpio.gz"
+        chmod 0644 "${PART2_ROOT}/usr/lib/lexos/lpar/initrd.cpio.gz"
+        log "+ /usr/lib/lexos/lpar/initrd.cpio.gz (${MST_INITRD})"
+    fi
+    if [ -f "${PART2_ROOT}/usr/lib/lexos/lpar/vmlinuz" ] && [ -f "${PART2_ROOT}/usr/lib/lexos/lpar/initrd.cpio.gz" ]; then
+        MST_BUNDLED=1
+    fi
 fi
 
 # Static ACPI S5 poweroff helper for lexinit.
@@ -516,11 +934,33 @@ if [ -f "${KERNEL_POC}/userspace/lexpoweroff.c" ] && command -v "${MUSL_GCC}" >/
     fi
 fi
 
+# Native framebuffer login manager (/usr/bin/lexlogin).
+if [ -f "${KERNEL_POC}/userspace/lexlogin.c" ] && command -v "${MUSL_GCC}" >/dev/null 2>&1; then
+    if "${MUSL_GCC}" -static -O2 -Wall -Wextra -Werror "${KERNEL_POC}/userspace/lexlogin.c" \
+            -o "${PART2_ROOT}/usr/bin/lexlogin" >"${WORK_DIR}/lexlogin_build.log" 2>&1; then
+        chmod 0755 "${PART2_ROOT}/usr/bin/lexlogin"
+        log "+ /usr/bin/lexlogin (static)"
+    else
+        tail -10 "${WORK_DIR}/lexlogin_build.log" >&2 || true
+        die "lexlogin.c compile failed"
+    fi
+else
+    die "lexlogin.c or musl-gcc missing"
+fi
+
 # BusyBox (Lexell port) + hard-linked applets in /bin and /usr/bin.
 BUSYBOX_BIN="${BUSYBOX_BIN:-}"
 if [ -z "${BUSYBOX_BIN}" ]; then
     if [ -f "${REPO_ROOT}/lexell/busybox/busybox.lxl" ] && [ -x "${LEXELLC}" ]; then
-        if LXL_LIB="${LXL_LIB}" "${LEXELLC}" "${REPO_ROOT}/lexell/busybox/busybox.lxl" \
+        if command -v "${MUSL_GCC}" >/dev/null 2>&1 && \
+           LXL_LIB="${LXL_LIB}" "${LEXELLC}" "${REPO_ROOT}/lexell/busybox/busybox.lxl" \
+                -L "${LXL_LIB}" --emit-c >"${WORK_DIR}/busybox.c" 2>"${WORK_DIR}/busybox_build.log" && \
+           "${MUSL_GCC}" -static -O2 -std=gnu11 -fno-strict-aliasing -w \
+                "${WORK_DIR}/busybox.c" -o "${WORK_DIR}/busybox" -lm \
+                >>"${WORK_DIR}/busybox_build.log" 2>&1; then
+            BUSYBOX_BIN="${WORK_DIR}/busybox"
+            log "compiled static Lexell BusyBox from lexell/busybox/busybox.lxl (musl-gcc -static)"
+        elif LXL_LIB="${LXL_LIB}" "${LEXELLC}" "${REPO_ROOT}/lexell/busybox/busybox.lxl" \
                 -L "${LXL_LIB}" -O -o "${WORK_DIR}/busybox" >"${WORK_DIR}/busybox_build.log" 2>&1; then
             BUSYBOX_BIN="${WORK_DIR}/busybox"
             log "compiled Lexell BusyBox from lexell/busybox/busybox.lxl"
@@ -623,16 +1063,17 @@ for p in sorted(bindir.iterdir()):
         if not dst.exists():
             shutil.copy2(src.resolve(), dst)
             copied += 1
-# Ensure the ELF interpreter path exists verbatim (e.g. /lib64/ld-linux-x86-64.so.2).
-for interp in ("/lib64/ld-linux-x86-64.so.2", "/lib/ld-linux-x86-64.so.2", "/lib/ld-musl-x86_64.so.1"):
-    src = Path(interp)
-    if not src.exists():
-        continue
-    dst = root / interp.lstrip("/")
-    if not dst.exists():
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src.resolve(), dst)
-        copied += 1
+# Ensure the ELF interpreter path exists verbatim only if any dynamic binary was installed.
+if seen:
+    for interp in ("/lib64/ld-linux-x86-64.so.2", "/lib/ld-linux-x86-64.so.2", "/lib/ld-musl-x86_64.so.1"):
+        src = Path(interp)
+        if not src.exists():
+            continue
+        dst = root / interp.lstrip("/")
+        if not dst.exists():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src.resolve(), dst)
+            copied += 1
 if missing:
     print("[lexos] WARN: unresolved library deps: " + "; ".join(missing), file=sys.stderr)
 print(f"[lexos] + dynamic libraries: {copied} copied ({len(seen)} dependencies seen, interpreter paths ensured)")
@@ -658,7 +1099,7 @@ else
     RESOLVED_MODE="${MODE}"
 fi
 
-log "generating initrd.tar (ldd closure of lexinit.elf + installed binaries)"
+log "generating initrd.tar (boot modules: lexinit.elf, xhci_drv, lexfsd.elf + config)"
 python3 - "${ESP_ROOT}/boot/initrd.tar" "${PART2_ROOT}" "${ESP_ROOT}/boot/lexinit.elf" "${INITRD}" "${PART2_ROOT}/usr/bin/xhci_drv" "${ESP_ROOT}/boot/lexfsd.elf" "${PART2_ROOT}/etc/usb_root_id" "${RESOLVED_MODE}" "${DIAG_PAUSE}" <<'PYINITRD'
 import io
 import subprocess
@@ -674,14 +1115,13 @@ xhci_src = sys.argv[5] if len(sys.argv) > 5 else ""
 lexfsd_src = sys.argv[6] if len(sys.argv) > 6 else ""
 rootid_src = sys.argv[7] if len(sys.argv) > 7 else ""
 
+# Only inspect early-boot binaries that run before partition 2 is mounted.
+# When lexinit.elf, xhci_drv, and lexfsd.elf are all static, initrd.tar carries
+# zero .so files and zero ld-linux* symlinks.
 targets = []
-if lexinit.is_file():
-    targets.append(lexinit)
-bindir = root / "usr/bin"
-if bindir.is_dir():
-    for p in sorted(bindir.iterdir()):
-        if p.is_file() and not p.is_symlink():
-            targets.append(p)
+for cand in (lexinit, Path(xhci_src) if xhci_src else None, Path(lexfsd_src) if lexfsd_src else None):
+    if cand is not None and cand.is_file():
+        targets.append(cand)
 
 deps = {}
 missing = []
@@ -714,11 +1154,12 @@ for p in targets:
             rel = "usr/lib/" + rel[len("usr/lib64/"):]
         deps[rel] = path_s
 
-ld_host = Path("/usr/lib/ld-linux-x86-64.so.2")
-if not ld_host.exists():
-    ld_host = Path("/lib64/ld-linux-x86-64.so.2")
-if ld_host.exists():
-    deps["usr/lib/ld-linux-x86-64.so.2"] = str(ld_host)
+if deps:
+    ld_host = Path("/usr/lib/ld-linux-x86-64.so.2")
+    if not ld_host.exists():
+        ld_host = Path("/lib64/ld-linux-x86-64.so.2")
+    if ld_host.exists():
+        deps["usr/lib/ld-linux-x86-64.so.2"] = str(ld_host)
 
 def add_bytes(tf: tarfile.TarFile, name: str, data: bytes, mode: int) -> None:
     ti = tarfile.TarInfo(name=name)
@@ -779,7 +1220,8 @@ with tarfile.open(out_path, "w", format=tarfile.USTAR_FORMAT) as tf:
 
 if missing:
     print("[lexos] WARN: initrd unresolved deps: " + "; ".join(missing), file=sys.stderr)
-print(f"[lexos] + /boot/initrd.tar ({len(deps)} dependency files + /lib64/ld-linux symlink" + (", merged user initrd" if user_tar else "") + ")")
+ld_note = " + /lib64/ld-linux symlink" if "usr/lib/ld-linux-x86-64.so.2" in deps else " (100% static, 0 .so)"
+print(f"[lexos] + /boot/initrd.tar ({out_path.stat().st_size} bytes, {len(deps)} dependency files{ld_note}" + (", merged user initrd" if user_tar else "") + ")")
 PYINITRD
 HAS_INITRD=1
 
@@ -868,6 +1310,15 @@ if [ -n "${FONT_PATH}" ] && [ -f "${PART2_ROOT}${FONT_PATH}" ]; then
     cp -f "${PART2_ROOT}${FONT_PATH}" "${PART2_ROOT}/usr/share/fonts/TTF/DejaVuSansMono.ttf"
 fi
 
+# ---- Rootfs: curated LexDesk QOI wallpapers ---------------------------------
+if [ -f "${SCRIPT_DIR}/gen_lexdesk_wallpapers.py" ]; then
+    mkdir -p "${PART2_ROOT}/usr/share/lexdesk/backgrounds" "${PART2_ROOT}/usr/share/lexdesk/themes"
+    python3 "${SCRIPT_DIR}/gen_lexdesk_wallpapers.py" \
+        --out "${PART2_ROOT}/usr/share/lexdesk/backgrounds" \
+        || die "gen_lexdesk_wallpapers.py failed"
+    log "+ /usr/share/lexdesk/backgrounds ($(find "${PART2_ROOT}/usr/share/lexdesk/backgrounds" -type f -name '*.qoi' | wc -l) QOI wallpapers)"
+fi
+
 # ---- Rootfs: /etc, /home/lex, /var/lexcas -----------------------------------
 cat > "${PART2_ROOT}/etc/lexos.yaml" <<EOF
 # LexOS system configuration (consumed by lexinit and the desktop session)
@@ -876,6 +1327,13 @@ mode: ${RESOLVED_MODE}
 keymap: us
 font: ${FONT_PATH}
 font_size_px: 16
+$(if [ "${MST_BUNDLED}" -eq 1 ]; then
+    printf 'mst_kernel: /usr/lib/lexos/lpar/vmlinuz\n'
+    printf 'mst_initrd: /usr/lib/lexos/lpar/initrd.cpio.gz\n'
+    if [ -n "${MST_VFIO_BDF}" ]; then
+        printf 'mst_vfio_bdf: "%s"\n' "${MST_VFIO_BDF}"
+    fi
+fi)
 network:
   dhcp: true
 services:
@@ -907,7 +1365,7 @@ services:
       - desktop
       - server
   - name: lexdesk
-    cmd: /usr/bin/lexui-host --desk
+    cmd: $(if [ "${REQUIRE_LOGIN}" -eq 1 ]; then printf '/usr/bin/lexlogin --require-login'; else printf '/usr/bin/lexlogin --autologin %s' "${AUTOLOGIN_USER}"; fi)
     critical: true
     respawn: true
     qos: latency-sla
@@ -916,8 +1374,36 @@ services:
 EOF
 
 printf 'lexos\n' > "${PART2_ROOT}/etc/hostname"
-printf 'root:x:0:0:root:/root:/bin/sh\nlex:x:1000:1000:Lex:/home/lex:/bin/sh\n' > "${PART2_ROOT}/etc/passwd"
-printf 'root:x:0:\nlex:x:1000:\n' > "${PART2_ROOT}/etc/group"
+cat > "${PART2_ROOT}/etc/passwd" <<'EOF'
+root:x:0:0:root:/root:/bin/sh
+lex:x:1000:1000:Lex:/mnt/home/lex:/bin/sh
+guest:x:1001:1001:Guest:/mnt/home/guest:/bin/sh
+EOF
+cat > "${PART2_ROOT}/etc/group" <<'EOF'
+root:x:0:
+lex:x:1000:
+guest:x:1001:
+EOF
+python3 - "${PART2_ROOT}/etc/shadow" "${USER_PASS}" <<'PYSHADOW'
+import hashlib, os, sys
+from pathlib import Path
+
+out = Path(sys.argv[1])
+user_pass = sys.argv[2]
+iters = 10000
+
+def mk_entry(user: str, password: str) -> str:
+    salt = os.urandom(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iters, dklen=32)
+    return f"{user}:$lexpbkdf2${iters}${salt.hex()}${dk.hex()}:19000:0:99999:7:::\n"
+
+lines = [
+    "root:!:19000:0:99999:7:::\n",
+    mk_entry("lex", user_pass),
+    mk_entry("guest", "guest"),
+]
+out.write_text("".join(lines), encoding="utf-8")
+PYSHADOW
 printf 'NAME="LexOS"\nID=lexos\nPRETTY_NAME="LexOS (LexellKernel + LexDesk)"\n' > "${PART2_ROOT}/etc/os-release"
 printf '{"packages":[]}\n' > "${PART2_ROOT}/var/lexcas/installed.json"
 
@@ -932,16 +1418,31 @@ if [ -f "${KERNEL_POC}/userspace/hello_lexell.lxl" ]; then
 fi
 cat > "${PART2_ROOT}/home/lex/.config/lexdesk/config.yaml" <<EOF
 # LexDesk user configuration
-theme: dark
+theme: tokyo-night
 mode: ${RESOLVED_MODE}
 font: ${FONT_PATH}
 fontSize: 16
 shell: /bin/sh
 EOF
+cat > "${PART2_ROOT}/home/lex/.config/lexdesk/config.toml" <<'EOF'
+# LexDesk appearance configuration
+theme = "tokyo-night"
+wallpaper = ""
+corners = "sharp"
+gaps = true
+gaps_in = 5
+gaps_out = 10
+border_size = 2
+bar_pos = "top"
+bar_bg = "opaque"
+window_opacity = "opaque"
+animations = true
+EOF
 chmod 0644 "${PART2_ROOT}/etc/lexos.yaml" "${PART2_ROOT}/etc/usb_root_id" "${PART2_ROOT}/etc/hostname" \
     "${PART2_ROOT}/etc/passwd" "${PART2_ROOT}/etc/group" "${PART2_ROOT}/etc/os-release" \
     "${PART2_ROOT}/var/lexcas/installed.json" "${PART2_ROOT}/home/lex/welcome.txt" \
-    "${PART2_ROOT}/home/lex/.config/lexdesk/config.yaml"
+    "${PART2_ROOT}/home/lex/.config/lexdesk/config.yaml" \
+    "${PART2_ROOT}/home/lex/.config/lexdesk/config.toml"
 
 if [ -n "${ROOTFS_EXTRA}" ]; then
     cp -a "${ROOTFS_EXTRA}/." "${PART2_ROOT}/"
@@ -950,9 +1451,12 @@ fi
 
 find "${PART2_ROOT}" -type d -exec chmod 0755 {} +
 chmod 1777 "${PART2_ROOT}/tmp"
+chmod 0700 "${PART2_ROOT}/root" "${PART2_ROOT}/home/guest"
+chmod 0750 "${PART2_ROOT}/home/lex"
 find "${PART2_ROOT}/usr/bin" "${PART2_ROOT}/bin" -maxdepth 1 -type f -exec chmod 0755 {} +
 find "${PART2_ROOT}/etc" "${PART2_ROOT}/home" "${PART2_ROOT}/usr/share" "${PART2_ROOT}/var/lexcas" \
     -type f -exec chmod 0644 {} + 2>/dev/null || true
+chmod 0600 "${PART2_ROOT}/etc/shadow"
 
 # ---- Build partitions and GPT image -----------------------------------------
 PART1_MB=64
@@ -971,6 +1475,97 @@ python3 "${SCRIPT_DIR}/make_fat32_esp.py" "${WORK_DIR}/part1.img" "${PART1_MB}" 
 log "building rootfs (${PART2_MB} MiB ext4 4 KiB journaled)"
 mke2fs -q -t ext4 -b 4096 -L LexOSRoot -d "${PART2_ROOT}" "${WORK_DIR}/part2.img" "${PART2_MB}M"
 truncate -s "${PART2_MB}M" "${WORK_DIR}/part2.img"
+
+# Rootless ext4 ownership & mode fixup by raw inode number (mke2fs -d copies build host UID/GID;
+# using <ino> via `debugfs ls -p` guarantees symlinks are NEVER dereferenced).
+python3 - "${WORK_DIR}/part2.img" "${WORK_DIR}/debugfs_chown.cmds" <<'PYCHOWN'
+import re, subprocess, sys
+from collections import deque
+from pathlib import Path
+
+img_path = sys.argv[1]
+cmd_out = Path(sys.argv[2])
+
+def ls_p(ino_num: int):
+    r = subprocess.run(["debugfs", "-R", f"ls -p <{ino_num}>", img_path], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise SystemExit(f"debugfs ls -p <{ino_num}> failed: {r.stderr}")
+    bad = [ln for ln in r.stderr.splitlines() if ln.strip() and not re.match(r"^debugfs\s+\d", ln.strip())]
+    if bad:
+        raise SystemExit(f"debugfs ls -p <{ino_num}> stderr: {bad}")
+    out = []
+    for ln in r.stdout.splitlines():
+        if not ln.startswith("/") or not ln.endswith("/"):
+            continue
+        parts = ln.split("/")
+        if len(parts) < 8:
+            continue
+        ino = int(parts[1])
+        mode = int(parts[2], 8)
+        name = "/".join(parts[5:-2])
+        out.append((ino, mode, name))
+    return out
+
+inode_owner: dict[int, tuple[int, int]] = {}
+inode_mode: dict[int, str] = {}
+visited_dirs: set[int] = set()
+q = deque([("/", 2)])
+
+while q:
+    cur_path, cur_ino = q.popleft()
+    if cur_ino in visited_dirs:
+        continue
+    visited_dirs.add(cur_ino)
+    for ino, mode, name in ls_p(cur_ino):
+        if name == "..":
+            continue
+        rel = cur_path if name == "." else (("/" + name) if cur_path == "/" else (cur_path + "/" + name))
+        if rel == "/home/lex" or rel.startswith("/home/lex/"):
+            uid, gid = 1000, 1000
+        elif rel == "/home/guest" or rel.startswith("/home/guest/"):
+            uid, gid = 1001, 1001
+        else:
+            uid, gid = 0, 0
+        # If an inode is hardlinked both outside and inside /home/*, system ownership (0:0) wins.
+        if ino not in inode_owner or (uid == 0 and gid == 0):
+            inode_owner[ino] = (uid, gid)
+        if rel == "/etc/shadow":
+            inode_mode[ino] = "0100600"
+        elif rel == "/root":
+            inode_mode[ino] = "040700"
+        elif rel == "/home/lex":
+            inode_mode[ino] = "040750"
+        elif rel == "/home/guest":
+            inode_mode[ino] = "040700"
+        elif rel == "/tmp":
+            inode_mode[ino] = "041777"
+        elif rel == "/lost+found":
+            inode_mode[ino] = "040700"
+        if name != "." and (mode & 0o170000) == 0o040000:
+            q.append((rel, ino))
+
+cmds = []
+for ino in sorted(inode_owner):
+    uid, gid = inode_owner[ino]
+    cmds.append(f"sif <{ino}> uid {uid}")
+    cmds.append(f"sif <{ino}> gid {gid}")
+    if ino in inode_mode:
+        cmds.append(f"sif <{ino}> mode {inode_mode[ino]}")
+
+cmd_out.write_text("\n".join(cmds) + "\n", encoding="utf-8")
+PYCHOWN
+debugfs -w -f "${WORK_DIR}/debugfs_chown.cmds" "${WORK_DIR}/part2.img" >/dev/null 2>"${WORK_DIR}/debugfs_chown.err" \
+    || { cat "${WORK_DIR}/debugfs_chown.err" >&2; die "debugfs ownership fixup failed"; }
+python3 - "${WORK_DIR}/debugfs_chown.err" <<'PYCHKERR' || die "debugfs ownership fixup reported errors"
+import re, sys
+from pathlib import Path
+lines = Path(sys.argv[1]).read_text(errors="replace").splitlines()
+bad = [ln for ln in lines if ln.strip() and not re.match(r"^debugfs\s+\d", ln.strip())]
+if bad:
+    for b in bad:
+        print(f"[lexos] debugfs error: {b}", file=sys.stderr)
+    raise SystemExit(1)
+PYCHKERR
 log "building LEXCFG (${PART3_MB} MiB FAT32, GPT name LEXCFG)"
 python3 "${SCRIPT_DIR}/make_fat32_esp.py" "${WORK_DIR}/part3.img" "${PART3_MB}" "${LEXCFG_ROOT}" allow-small "LEXCFG" \
     2>/dev/null
@@ -996,6 +1591,9 @@ echo "  kernel: ${KERNEL_SOURCE}"
 echo "  lexinit: ${LEXINIT_SOURCE}"
 echo "  lexfsd: ${LEXFSD_ELF:-userspace/lexfsd.c (musl-gcc -static)}"
 echo "  fonts: ${FONT_PATH}"
+if [ "${MST_BUNDLED}" -eq 1 ]; then
+    echo "  mst_appliance: /usr/lib/lexos/lpar/{vmlinuz,initrd.cpio.gz}${MST_VFIO_BDF:+ (vfio_bdf=${MST_VFIO_BDF})}"
+fi
 if [ "${#SKIPPED[@]}" -gt 0 ]; then
     echo "  SKIPPED (${#SKIPPED[@]}): ${SKIPPED[*]}"
 else

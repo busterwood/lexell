@@ -1,0 +1,547 @@
+// phase3_wm_headless: Verifies Phase 3 multi-window compositor primitives:
+// - Per-client isolated NodeArenas (overlapping style IDs & widget IDs without collision)
+// - Tiled DeskWindow leaves alongside PTY terminal leaves in MuxState split tree
+// - Placeholder KIND_BOX slot layout -> DeskWindow geometry sync
+// - Float/tile toggle (removeDeskWinLeaf + savedFloat* + re-tile)
+// - Monocle effectiveWindowRect & rebuildWorkspaceArenaMonocle
+// - Titlebar button, titlebar body, resize-edge, and workspace pill hit-testing
+// - Scissor-clipped z-order compositing via emitWindowChrome + appendWindowSubtreeQuads
+
+import "math"
+import "lexterm_font"
+import "../host/arena"
+import "../host/desk"
+import "../host/grid_vt"
+import "../host/layout_clay"
+import "../host/mux"
+import "../host/plat_types"
+import "../host/platform_headless"
+import "../host/protocol_host"
+import "../host/protocol_wire"
+import "../host/vk_quads"
+
+fn fail(msg: str): never {
+    eprintln("FAIL: " + msg)
+    panic(msg)
+}
+
+fn assertTrue(label: &str, cond: bool) {
+    if !cond { fail(label.clone()) }
+}
+
+fn assertEqInt(label: &str, got: int, want: int) {
+    if got != want { fail(label + ": got " + got.toStr() + ", want " + want.toStr()) }
+}
+
+fn testIsolatedClientArenas() {
+    var proto = protocol_host.newProtoHostState()
+    proto.deskMode = true
+    let cfg = plat_types.WindowConfig{
+        title: "p3-wm", widthPt: 1280, heightPt: 800, appId: "p3",
+        socketPath: "", controlSocket: "", headless: true
+    }
+    var initRes = match platform_headless.plat_init(cfg) {
+        Ok(v) { v }
+        Err(e) { fail("plat_init: " + e) }
+    }
+    var metrics = initRes.metrics
+    var host = initRes.host
+
+    var clientArenas: []arena.NodeArena = [arena.newArena(), arena.newArena()]
+    var fb = vk_quads.newFrameBuilder()
+    var grids: []grid_vt.GridState = []
+    var ptyGridMap = newFastMap[int, int]()
+    var ptyWidgetMap = newFastMap[int, u32]()
+    let pal: []int = []
+
+    let cid1 = u32(101)
+    let cid2 = u32(102)
+    protocol_host.onClientConnected(mut &proto, mut &host, cid1, false, metrics)
+    protocol_host.setClientSlot(mut &proto, cid1, 0)
+    protocol_host.onClientConnected(mut &proto, mut &host, cid2, false, metrics)
+    protocol_host.setClientSlot(mut &proto, cid2, 1)
+
+    // Both clients define STYLE_BG = 1 with DIFFERENT colors and mount SAME widget IDs 100/101!
+    var w1 = protocol_wire.newWireWriter()
+    w1.opPatchWindow(0, 1, &"taskman", 0, 0, 0)
+    w1.opDefineStyle(1, arena.StyleDef{
+        bgRgba: arena.rgbColor(0x112233, 255), fgRgba: arena.rgbColor(0xffffff, 255),
+        borderRgba: u32(0), hoverBgRgba: u32(0), activeBgRgba: u32(0),
+        radiusPt: 0, borderPt: 0, fontSizePt: 14, fontFlags: 0
+    })
+    w1.opMount(u32(100), u32(0), u32(0), arena.KIND_BOX, arena.NF_DIR_COL, 1,
+               u32(0), 0, arena.axisFixed(400), arena.axisFixed(300))
+    w1.opMount(u32(101), u32(100), u32(0), arena.KIND_TEXT, 0, 1,
+               u32(0), 0, arena.axisFit(), arena.axisFit())
+    w1.opPatchText(u32(101), &"TaskmanRoot")
+    let f1 = w1.finishFrame()
+
+    var w2 = protocol_wire.newWireWriter()
+    w2.opPatchWindow(0, 1, &"htop", 0, 0, 0)
+    w2.opDefineStyle(1, arena.StyleDef{
+        bgRgba: arena.rgbColor(0x445566, 255), fgRgba: arena.rgbColor(0xabcdef, 255),
+        borderRgba: u32(0), hoverBgRgba: u32(0), activeBgRgba: u32(0),
+        radiusPt: 0, borderPt: 0, fontSizePt: 14, fontFlags: 0
+    })
+    w2.opMount(u32(100), u32(0), u32(0), arena.KIND_BOX, arena.NF_DIR_COL, 1,
+               u32(0), 0, arena.axisFixed(400), arena.axisFixed(300))
+    w2.opMount(u32(101), u32(100), u32(0), arena.KIND_TEXT, 0, 1,
+               u32(0), 0, arena.axisFit(), arena.axisFit())
+    w2.opPatchText(u32(101), &"HtopRoot")
+    let f2 = w2.finishFrame()
+
+    assertTrue("apply client 1", protocol_host.applyRawFrame(
+        mut &proto, mut &host, cid1, &f1, mut &clientArenas[0], mut &fb,
+        mut &grids, mut &ptyGridMap, mut &ptyWidgetMap, u32(1), mut &metrics,
+        8, 16, 16, 100, 0xffffff, 0x000000, 0xffffff, &pal))
+    assertTrue("apply client 2", protocol_host.applyRawFrame(
+        mut &proto, mut &host, cid2, &f2, mut &clientArenas[1], mut &fb,
+        mut &grids, mut &ptyGridMap, mut &ptyWidgetMap, u32(1), mut &metrics,
+        8, 16, 16, 100, 0xffffff, 0x000000, 0xffffff, &pal))
+
+    // Verify 100% style & text isolation despite identical IDs.
+    assertEqInt("client 1 style bg", int(clientArenas[0].getStyle(1).bgRgba), int(arena.rgbColor(0x112233, 255)))
+    assertEqInt("client 2 style bg", int(clientArenas[1].getStyle(1).bgRgba), int(arena.rgbColor(0x445566, 255)))
+    let idx1 = clientArenas[0].lookup(u32(101))
+    let idx2 = clientArenas[1].lookup(u32(101))
+    assertTrue("client 1 text", clientArenas[0].texts[clientArenas[0].nodes[int(idx1)].payloadIdx()].text == "TaskmanRoot")
+    assertTrue("client 2 text", clientArenas[1].texts[clientArenas[1].nodes[int(idx2)].payloadIdx()].text == "HtopRoot")
+
+    // Verify deskEvents recorded both primary mounts and titles.
+    var mountCount = 0
+    for i in 0..len(proto.deskEvents) {
+        if proto.deskEvents[i].kind == protocol_host.DESK_EV_PRIMARY_MOUNT { mountCount += 1 }
+    }
+    assertEqInt("desk primary mount events", mountCount, 2)
+
+    // Secondary OP_OPEN_WINDOW must not emit primary mount.
+    proto.deskEvents = []
+    var w3 = protocol_wire.newWireWriter()
+    w3.opOpenWindow(7, u32(200), 1, 320, 200, &"Inspector")
+    w3.opMount(u32(200), u32(0), u32(0), arena.KIND_BOX, arena.NF_DIR_COL, 1,
+               u32(0), 0, arena.axisFixed(320), arena.axisFixed(200))
+    let f3 = w3.finishFrame()
+    assertTrue("apply secondary window", protocol_host.applyRawFrame(
+        mut &proto, mut &host, cid1, &f3, mut &clientArenas[0], mut &fb,
+        mut &grids, mut &ptyGridMap, mut &ptyWidgetMap, u32(1), mut &metrics,
+        8, 16, 16, 100, 0xffffff, 0x000000, 0xffffff, &pal))
+    assertEqInt("secondary open event count", len(proto.deskEvents), 1)
+    assertEqInt("secondary event kind", proto.deskEvents[0].kind, protocol_host.DESK_EV_OPEN_WINDOW)
+    assertEqInt("secondary protoWinId", proto.deskEvents[0].protoWinId, 7)
+
+    platform_headless.plat_shutdown(mut &host)
+}
+
+fn testTiledMuxFloatMonocleComposite() {
+    var fs = match lexterm_font.loadSet(14, "", "", []) {
+        Some(v) { v }
+        None { fail("lexterm_font.loadSet failed") }
+    }
+    var mx = mux.newMuxState()
+    var headAr = arena.newArena()
+    mux.initStyles(mut &headAr, 0xcdd6f4, 0x1e1e2e)
+
+    // Workspace 1 starts with 1 terminal pane (pane 0).
+    let ti = mx.addTab(u32(1), 0)
+    mx.tabs[ti].workspace = 1
+
+    // Tile Taskman (winId=1) horizontally beside terminal, then Htop (winId=2) vertically under Taskman.
+    assertTrue("split terminal with win 1", mx.splitLeafWithDeskWin(ti, 0, false, 1))
+    assertTrue("split win 1 with win 2", mx.splitLeafWithDeskWin(ti, 1, true, 2))
+
+    let leaves = mx.tabLeaves(ti)
+    assertEqInt("3 leaves in workspace 1", len(leaves), 3)
+    assertEqInt("leaf 0 is pane 0", leaves[0].paneIdx, 0)
+    assertEqInt("leaf 1 is win 1", leaves[1].deskWinId, 1)
+    assertEqInt("leaf 2 is win 2", leaves[2].deskWinId, 2)
+
+    mx.rebuildWorkspaceArena(mut &headAr, ti, 1280, 800, desk.BAR_H_PT, false)
+    let _ls = layout_clay.runLayoutForRoot(mut &headAr, headAr.lookup(mx.rootWidgetId),
+                                           1280.0f, 800.0f, layout_clay.headlessTextMetrics())
+
+    let slot1 = mx.deskWinSlotWidgetId(1)
+    let slot2 = mx.deskWinSlotWidgetId(2)
+    assertTrue("slot1 valid", slot1 != u32(0))
+    assertTrue("slot2 valid", slot2 != u32(0))
+    let n1 = headAr.nodes[int(headAr.lookup(slot1))]
+    let n2 = headAr.nodes[int(headAr.lookup(slot2))]
+    assertTrue("win 1 starts below LexBar", n1.ry() >= float(desk.BAR_H_PT) - 0.5f)
+    assertTrue("win 1 right half", n1.rx() > 600.0f && n1.rw() > 600.0f)
+    assertTrue("win 2 below win 1", n2.ry() > n1.ry() + 300.0f && n2.rw() > 600.0f)
+
+    var win1 = desk.DeskWindow{
+        id: 1, clientId: u32(101), clientSlot: 0, protoWinId: 0, rootId: u32(100),
+        alive: true, workspace: 1, title: "taskman", floating: false, maximized: false,
+        pinned: false, scratchpad: false, zOrder: 1,
+        xPt: int(n1.rx() + 0.5f), yPt: int(n1.ry() + 0.5f),
+        wPt: int(n1.rw() + 0.5f), hPt: int(n1.rh() + 0.5f),
+        savedFloatX: 0, savedFloatY: 0, savedFloatW: 0, savedFloatH: 0,
+        sentContentW: 0, sentContentH: 0, sentScaleQ16: u32(0),
+        peerPid: 0, peerUid: -1, qosClass: -1, sandboxMask: -1,
+        noNewPrivs: false, capEff: u64(0), trustValid: false
+    }
+    var win2 = desk.DeskWindow{
+        id: 2, clientId: u32(102), clientSlot: 1, protoWinId: 0, rootId: u32(100),
+        alive: true, workspace: 1, title: "htop", floating: false, maximized: false,
+        pinned: false, scratchpad: false, zOrder: 2,
+        xPt: int(n2.rx() + 0.5f), yPt: int(n2.ry() + 0.5f),
+        wPt: int(n2.rw() + 0.5f), hPt: int(n2.rh() + 0.5f),
+        savedFloatX: 0, savedFloatY: 0, savedFloatW: 0, savedFloatH: 0,
+        sentContentW: 0, sentContentH: 0, sentScaleQ16: u32(0),
+        peerPid: 0, peerUid: -1, qosClass: -1, sandboxMask: -1,
+        noNewPrivs: false, capEff: u64(0), trustValid: false
+    }
+
+    // Verify content rect excludes borders + titlebar.
+    let cr1 = desk.windowContentRect(&win1)
+    assertEqInt("tiled content x", cr1.xPt, win1.xPt + desk.BORDER_PT)
+    assertEqInt("tiled content y", cr1.yPt, win1.yPt + desk.BORDER_PT + desk.TILED_TITLE_H_PT)
+    assertEqInt("tiled content w", cr1.wPt, win1.wPt - desk.BORDER_PT * 2)
+    assertEqInt("tiled content h", cr1.hPt, win1.hPt - desk.BORDER_PT * 2 - desk.TILED_TITLE_H_PT)
+
+    // Simulate Super+V floating toggle on win2.
+    let emptyAfterFloat = mx.removeDeskWinLeaf(2)
+    assertTrue("tab not empty after floating win2", !emptyAfterFloat)
+    assertEqInt("2 tiled leaves remain", len(mx.tabLeaves(ti)), 2)
+    win2.floating = true
+    win2.xPt = 200; win2.yPt = 100; win2.wPt = 600; win2.hPt = 400
+    win2.zOrder = 10
+
+    // Verify hit-testing on floating window buttons, titlebar, and resize edges.
+    let closeBtnX = float(win2.xPt + win2.wPt - desk.BORDER_PT - desk.WIN_BTN_PAD_R_PT - desk.WIN_BTN_W_PT / 2)
+    let btnY = float(win2.yPt + desk.BORDER_PT + desk.TITLE_H_PT / 2)
+    assertEqInt("hit close btn", desk.hitWindowButton(win2.xPt, win2.yPt, win2.wPt, win2.hPt, true, closeBtnX, btnY), desk.WIN_BTN_CLOSE)
+    assertEqInt("hit max btn", desk.hitWindowButton(win2.xPt, win2.yPt, win2.wPt, win2.hPt, true, closeBtnX - float(desk.WIN_BTN_W_PT + desk.WIN_BTN_GAP_PT), btnY), desk.WIN_BTN_MAX)
+    assertEqInt("hit float btn", desk.hitWindowButton(win2.xPt, win2.yPt, win2.wPt, win2.hPt, true, closeBtnX - float(2 * (desk.WIN_BTN_W_PT + desk.WIN_BTN_GAP_PT)), btnY), desk.WIN_BTN_FLOAT)
+    assertTrue("hit titlebar", desk.hitWindowTitlebar(win2.xPt, win2.yPt, win2.wPt, win2.hPt, true, float(win2.xPt + 40), btnY))
+    assertEqInt("hit bottom-right corner", desk.hitWindowResizeEdges(win2.xPt, win2.yPt, win2.wPt, win2.hPt, float(win2.xPt + win2.wPt - 2), float(win2.yPt + win2.hPt - 2)), desk.EDGE_RIGHT | desk.EDGE_BOTTOM)
+    assertEqInt("hit top-left corner", desk.hitWindowResizeEdges(win2.xPt, win2.yPt, win2.wPt, win2.hPt, float(win2.xPt + 1), float(win2.yPt + 1)), desk.EDGE_LEFT | desk.EDGE_TOP)
+    assertEqInt("hit workspace pill 1", desk.hitWorkspacePillPx(10, 12, 1.0f), 1)
+    assertEqInt("hit workspace pill 2", desk.hitWorkspacePillPx(35, 12, 1.0f), 2)
+
+    // Verify monocle effective rect fills below LexBar without overwriting win2's floating geometry.
+    let monoR = desk.effectiveWindowRect(&win2, true, 1280, 800)
+    assertEqInt("monocle x", monoR.xPt, 0)
+    assertEqInt("monocle y", monoR.yPt, desk.BAR_H_PT)
+    assertEqInt("monocle w", monoR.wPt, 1280)
+    assertEqInt("monocle h", monoR.hPt, 800 - desk.BAR_H_PT)
+    assertEqInt("floating x preserved", win2.xPt, 200)
+
+    // Verify monocle terminal rebuild.
+    mx.rebuildWorkspaceArenaMonocle(mut &headAr, ti, 1280, 800, desk.BAR_H_PT, true)
+    let _lsM = layout_clay.runLayoutForRoot(mut &headAr, headAr.lookup(mx.rootWidgetId),
+                                            1280.0f, 800.0f, layout_clay.headlessTextMetrics())
+    let p0n = headAr.nodes[int(headAr.lookup(mx.panes[0].widgetId))]
+    assertEqInt("monocle terminal width", int(p0n.rw() + 0.5f), 1280)
+    assertEqInt("monocle terminal height", int(p0n.rh() + 0.5f), 800 - desk.BAR_H_PT)
+
+    // Verify scissor-clipped offset compositing.
+    vk_quads.initFbits()
+    var fb = vk_quads.newFrameBuilder()
+    var appAr = arena.newArena()
+    appAr.defineStyle(1, arena.StyleDef{
+        bgRgba: arena.rgbColor(0x223344, 255), fgRgba: arena.rgbColor(0xffffff, 255),
+        borderRgba: u32(0), hoverBgRgba: u32(0), activeBgRgba: u32(0),
+        radiusPt: 0, borderPt: 0, fontSizePt: 14, fontFlags: 0
+    })
+    let appRoot = appAr.mount(u32(100), u32(0), u32(0), arena.KIND_BOX, arena.NF_DIR_COL, 1,
+                              u32(0), 0, arena.axisFixed(596), arena.axisFixed(372))
+    let _lsA = layout_clay.runLayoutForRoot(mut &appAr, appRoot, 596.0f, 372.0f, layout_clay.headlessTextMetrics())
+    let grids: []grid_vt.GridState = []
+    var shapers: []vk_quads.Shaper = []
+    var fonts: []vk_quads.SizingFont = []
+    let fallbacks: []str = []
+    let th = vk_quads.VkTheme{bg: 0x1e1e2e, fg: 0xcdd6f4, cursor: 0xffffff, selection: 0x45475a, progress: false, blinkOn: false, debugShape: false}
+
+    fb.beginFrame(1280, 800)
+    desk.emitWindowChrome(mut &fb, mut &fs, float(win2.xPt), float(win2.yPt),
+                          float(win2.wPt), float(win2.hPt), float(desk.TITLE_H_PT),
+                          float(desk.BORDER_PT), 1.0f, &win2.title, true, true, false)
+    let beforeSubtree = len(fb.instances)
+    assertTrue("chrome emitted shadow+frame+titlebar+buttons", beforeSubtree >= 6)
+    let cr2 = desk.windowContentRect(&win2)
+    vk_quads.appendWindowSubtreeQuads(mut &fb, &appAr, appRoot,
+                                      float(cr2.xPt), float(cr2.yPt),
+                                      float(cr2.wPt), float(cr2.hPt),
+                                      1.0f, &grids, -1, 0, mut &fs,
+                                      mut &shapers, mut &fonts, &"", &"", &fallbacks, &"", false, th, 0)
+    assertTrue("subtree emitted quads", len(fb.instances) > beforeSubtree)
+    let qSub = fb.instances[beforeSubtree]
+    assertEqInt("offset subtree quad X", int(math.fromBits32(qSub.posX) + 0.5f), cr2.xPt)
+    assertEqInt("offset subtree quad Y", int(math.fromBits32(qSub.posY) + 0.5f), cr2.yPt)
+    let clipIdx = int(qSub.clipTexSlot & u32(0xFFFF))
+    assertTrue("subtree quad uses window clip rect", clipIdx > 0 && clipIdx < len(fb.clips))
+    assertEqInt("clip minX", int(fb.clips[clipIdx].minX + 0.5f), cr2.xPt)
+    assertEqInt("clip minY", int(fb.clips[clipIdx].minY + 0.5f), cr2.yPt)
+
+    // Re-tile win2, then close win2 and win1 cleanly.
+    assertTrue("re-tile win2", mx.splitLeafWithDeskWin(ti, 0, false, 2))
+    assertEqInt("3 leaves after re-tile", len(mx.tabLeaves(ti)), 3)
+    let _e2 = mx.removeDeskWinLeaf(2)
+    let _e1 = mx.removeDeskWinLeaf(1)
+    assertEqInt("1 terminal leaf left after closing both windows", len(mx.tabLeaves(ti)), 1)
+    assertEqInt("surviving leaf is pane 0", mx.tabLeaves(ti)[0].paneIdx, 0)
+}
+
+fn testEarlyWindowlessDisconnectReleasesSlot() {
+    var proto = protocol_host.newProtoHostState()
+    proto.deskMode = true
+    let cfg = plat_types.WindowConfig{
+        title: "p3-disc", widthPt: 1280, heightPt: 800, appId: "p3",
+        socketPath: "", controlSocket: "", headless: true
+    }
+    var initRes = match platform_headless.plat_init(cfg) {
+        Ok(v) { v }
+        Err(e) { fail("plat_init: " + e) }
+    }
+    var metrics = initRes.metrics
+    var host = initRes.host
+    var clientArenas: []arena.NodeArena = [arena.newArena(), arena.newArena()]
+    var clientArenaUsed: []bool = [true, true]
+    var fb = vk_quads.newFrameBuilder()
+    var grids: []grid_vt.GridState = []
+    var ptyGridMap = newFastMap[int, int]()
+    var ptyWidgetMap = newFastMap[int, u32]()
+
+    let cid1 = u32(201)
+    let cid2 = u32(202)
+    protocol_host.onClientConnected(mut &proto, mut &host, cid1, false, metrics)
+    protocol_host.setClientSlot(mut &proto, cid1, 0)
+    protocol_host.onClientConnected(mut &proto, mut &host, cid2, false, metrics)
+    protocol_host.setClientSlot(mut &proto, cid2, 1)
+
+    // Simulate partial buffered rx/tx bytes on cid1, then disconnect BEFORE any OP_MOUNT.
+    append(mut &proto.clients[0].rxBuf, byte(0x55))
+    proto.clients[0].rxPos = 1
+    append(mut &proto.clients[0].txBuf, byte(0xaa))
+
+    protocol_host.onClientClosed(mut &proto, mut &host, cid1)
+
+    assertEqInt("closedClients len", len(proto.closedClients), 1)
+    assertEqInt("closedClients[0].clientId", int(proto.closedClients[0].clientId), int(cid1))
+    assertEqInt("closedClients[0].clientSlot", proto.closedClients[0].clientSlot, 0)
+    assertTrue("cid1 closed", !proto.clients[0].open)
+    assertEqInt("cid1 clientSlot cleared", proto.clients[0].clientSlot, -1)
+    assertEqInt("cid1 rxBuf cleared", len(proto.clients[0].rxBuf), 0)
+    assertEqInt("cid1 txBuf cleared", len(proto.clients[0].txBuf), 0)
+    assertEqInt("cid1 rxPos cleared", proto.clients[0].rxPos, 0)
+
+    // Host drains closedClients and reclaims slot 0 even though cid1 never mounted a window.
+    for i in 0..len(proto.closedClients) {
+        let slot = proto.closedClients[i].clientSlot
+        if slot >= 0 && slot < len(clientArenaUsed) {
+            clientArenaUsed[slot] = false
+            clientArenas[slot] = arena.newArena()
+        }
+    }
+    proto.closedClients = []
+    assertTrue("slot 0 reclaimed", !clientArenaUsed[0])
+    assertTrue("slot 1 still in use", clientArenaUsed[1])
+    assertTrue("cid2 still open", proto.clients[1].open)
+    assertEqInt("cid2 clientSlot intact", proto.clients[1].clientSlot, 1)
+
+    platform_headless.plat_shutdown(mut &host)
+}
+
+fn testCrossClientUnmountAndIsolation() {
+    var proto = protocol_host.newProtoHostState()
+    proto.deskMode = true
+    let cfg = plat_types.WindowConfig{
+        title: "p3-iso", widthPt: 1280, heightPt: 800, appId: "p3",
+        socketPath: "", controlSocket: "", headless: true
+    }
+    var initRes = match platform_headless.plat_init(cfg) {
+        Ok(v) { v }
+        Err(e) { fail("plat_init: " + e) }
+    }
+    var metrics = initRes.metrics
+    var host = initRes.host
+    var clientArenas: []arena.NodeArena = [arena.newArena(), arena.newArena()]
+    var fb = vk_quads.newFrameBuilder()
+    var grids: []grid_vt.GridState = []
+    var ptyGridMap = newFastMap[int, int]()
+    var ptyWidgetMap = newFastMap[int, u32]()
+    let pal: []int = []
+
+    let cid1 = u32(301)
+    let cid2 = u32(302)
+    protocol_host.onClientConnected(mut &proto, mut &host, cid1, false, metrics)
+    protocol_host.setClientSlot(mut &proto, cid1, 0)
+    protocol_host.onClientConnected(mut &proto, mut &host, cid2, false, metrics)
+    protocol_host.setClientSlot(mut &proto, cid2, 1)
+
+    // Both clients mount the SAME root widget ID 100 and child 101.
+    var w1 = protocol_wire.newWireWriter()
+    w1.opMount(u32(100), u32(0), u32(0), arena.KIND_BOX, arena.NF_DIR_COL, 0,
+               u32(0), 0, arena.axisFixed(300), arena.axisFixed(200))
+    w1.opMount(u32(101), u32(100), u32(0), arena.KIND_TEXT, 0, 0,
+               u32(0), 0, arena.axisFit(), arena.axisFit())
+    w1.opPatchText(u32(101), &"AppOne")
+    let f1 = w1.finishFrame()
+
+    var w2 = protocol_wire.newWireWriter()
+    w2.opMount(u32(100), u32(0), u32(0), arena.KIND_BOX, arena.NF_DIR_COL, 0,
+               u32(0), 0, arena.axisFixed(300), arena.axisFixed(200))
+    w2.opMount(u32(101), u32(100), u32(0), arena.KIND_TEXT, 0, 0,
+               u32(0), 0, arena.axisFit(), arena.axisFit())
+    w2.opPatchText(u32(101), &"AppTwo")
+    let f2 = w2.finishFrame()
+
+    assertTrue("mount cid1", protocol_host.applyRawFrame(
+        mut &proto, mut &host, cid1, &f1, mut &clientArenas[0], mut &fb,
+        mut &grids, mut &ptyGridMap, mut &ptyWidgetMap, u32(1), mut &metrics,
+        8, 16, 16, 100, 0xffffff, 0x000000, 0xffffff, &pal))
+    assertTrue("mount cid2", protocol_host.applyRawFrame(
+        mut &proto, mut &host, cid2, &f2, mut &clientArenas[1], mut &fb,
+        mut &grids, mut &ptyGridMap, mut &ptyWidgetMap, u32(1), mut &metrics,
+        8, 16, 16, 100, 0xffffff, 0x000000, 0xffffff, &pal))
+
+    // Focus cid2 as active app with rootId 100.
+    proto.activeAppClientId = cid2
+    proto.appRootId = u32(100)
+    assertEqInt("2 appRoots before unmount", len(proto.appRoots), 2)
+
+    // Seed per-client pending VR commits and SHM slots with colliding slotIdx=0.
+    append(mut &proto.vrCommits, protocol_host.PendingVrCommit{
+        clientId: cid1, seq: u32(1), scrollId: u32(100), mountedFirst: 0
+    })
+    append(mut &proto.vrCommits, protocol_host.PendingVrCommit{
+        clientId: cid2, seq: u32(2), scrollId: u32(100), mountedFirst: 5
+    })
+    append(mut &proto.shmSlots, protocol_host.ShmSlot{
+        active: true, clientId: cid1, slotIdx: 0, shmId: u32(10), ptr: nullPtr(), byteLen: 4096, token: "s1"
+    })
+    append(mut &proto.shmSlots, protocol_host.ShmSlot{
+        active: true, clientId: cid2, slotIdx: 0, shmId: u32(20), ptr: nullPtr(), byteLen: 8192, token: "s2"
+    })
+
+    // cid1 sends OP_UNMOUNT(100): must NOT disturb cid2's appRoot binding, appRootId, or arena!
+    var wu = protocol_wire.newWireWriter()
+    wu.opUnmount(u32(100))
+    let fu = wu.finishFrame()
+    assertTrue("unmount cid1", protocol_host.applyRawFrame(
+        mut &proto, mut &host, cid1, &fu, mut &clientArenas[0], mut &fb,
+        mut &grids, mut &ptyGridMap, mut &ptyWidgetMap, u32(1), mut &metrics,
+        8, 16, 16, 100, 0xffffff, 0x000000, 0xffffff, &pal))
+
+    assertEqInt("only cid2 appRoot remains", len(proto.appRoots), 1)
+    assertEqInt("remaining appRoot clientId", int(proto.appRoots[0].clientId), int(cid2))
+    assertEqInt("remaining appRoot rootId", int(proto.appRoots[0].rootId), 100)
+    assertEqInt("active appRootId preserved for cid2", int(proto.appRootId), 100)
+    assertTrue("cid1 root 100 unmounted", clientArenas[0].lookup(u32(100)) == arena.NULL_IDX)
+    assertTrue("cid2 root 100 intact", clientArenas[1].lookup(u32(100)) != arena.NULL_IDX)
+    let idx2 = clientArenas[1].lookup(u32(101))
+    assertTrue("cid2 text intact", clientArenas[1].texts[clientArenas[1].nodes[int(idx2)].payloadIdx()].text == "AppTwo")
+
+    // Closing cid1 drops only cid1's VR commits and deactivates only cid1's SHM slots; cid2's remain intact.
+    protocol_host.onClientClosed(mut &proto, mut &host, cid1)
+    assertEqInt("1 vrCommit remains", len(proto.vrCommits), 1)
+    assertEqInt("remaining vrCommit clientId", int(proto.vrCommits[0].clientId), int(cid2))
+    assertEqInt("remaining vrCommit mountedFirst", proto.vrCommits[0].mountedFirst, 5)
+    assertTrue("cid1 shmSlot deactivated", !proto.shmSlots[0].active)
+    assertTrue("cid2 shmSlot still active", proto.shmSlots[1].active)
+    assertEqInt("cid2 shmSlot clientId", int(proto.shmSlots[1].clientId), int(cid2))
+    assertEqInt("cid2 shmSlot byteLen", proto.shmSlots[1].byteLen, 8192)
+
+    platform_headless.plat_shutdown(mut &host)
+}
+
+fn testFractionalScaleHitAndCompositeConsistency() {
+    var fs = match lexterm_font.loadSet(14, "", "", []) {
+        Some(v) { v }
+        None { fail("lexterm_font.loadSet failed") }
+    }
+    let scale = 1.5f
+    // At scale=1.5: barH=42, pad=9, pillW=33, gap=4.
+    // Pill 1: [9, 42), Pill 2: [46, 79), Pill 9: [9 + 8*37, 9 + 8*37 + 33) = [305, 338).
+    assertEqInt("scale 1.5 pill 1 start", desk.hitWorkspacePillPx(9, 20, scale), 1)
+    assertEqInt("scale 1.5 pill 1 end", desk.hitWorkspacePillPx(41, 41, scale), 1)
+    assertEqInt("scale 1.5 gap between 1 and 2", desk.hitWorkspacePillPx(43, 20, scale), 0)
+    assertEqInt("scale 1.5 pill 2 start", desk.hitWorkspacePillPx(46, 20, scale), 2)
+    assertEqInt("scale 1.5 pill 9", desk.hitWorkspacePillPx(320, 20, scale), 9)
+    assertEqInt("scale 1.5 below bar returns 0", desk.hitWorkspacePillPx(15, 42, scale), 0)
+
+    // Floating window at odd logical coordinates to exercise fractional-scale snapping.
+    let win = desk.DeskWindow{
+        id: 7, clientId: u32(401), clientSlot: 0, protoWinId: 0, rootId: u32(100),
+        alive: true, workspace: 1, title: "scaled", floating: true, maximized: false,
+        pinned: false, scratchpad: false, zOrder: 5,
+        xPt: 101, yPt: 53, wPt: 401, hPt: 301,
+        savedFloatX: 101, savedFloatY: 53, savedFloatW: 401, savedFloatH: 301,
+        sentContentW: 0, sentContentH: 0, sentScaleQ16: u32(0),
+        peerPid: 0, peerUid: -1, qosClass: -1, sandboxMask: -1,
+        noNewPrivs: false, capEff: u64(0), trustValid: false
+    }
+    let crPt = desk.windowContentRect(&win)
+
+    // Verify pointer px -> pt hit-testing on buttons & titlebar at scale = 1.5f.
+    let closeBtnCenterPx = int((float(win.xPt + win.wPt - desk.BORDER_PT - desk.WIN_BTN_PAD_R_PT) - float(desk.WIN_BTN_W_PT) * 0.5f) * scale + 0.5f)
+    let titleMidPx = int(float(win.yPt + desk.BORDER_PT + desk.TITLE_H_PT / 2) * scale + 0.5f)
+    assertEqInt("scale 1.5 close btn hit",
+                desk.hitWindowButton(win.xPt, win.yPt, win.wPt, win.hPt, true,
+                                     float(closeBtnCenterPx) / scale, float(titleMidPx) / scale),
+                desk.WIN_BTN_CLOSE)
+    let titleBodyPx = int(float(win.xPt + 40) * scale + 0.5f)
+    assertTrue("scale 1.5 titlebar hit",
+               desk.hitWindowTitlebar(win.xPt, win.yPt, win.wPt, win.hPt, true,
+                                      float(titleBodyPx) / scale, float(titleMidPx) / scale))
+
+    // Verify snapped frame px and derived content rect px have zero 1px seam with emitWindowChrome + appendWindowSubtreeQuads.
+    let fxPx = int(float(win.xPt) * scale + 0.5f)
+    let fyPx = int(float(win.yPt) * scale + 0.5f)
+    let fwPx = max(1, int(float(win.wPt) * scale + 0.5f))
+    let fhPx = max(1, int(float(win.hPt) * scale + 0.5f))
+    let borderPx = max(1, int(float(desk.BORDER_PT) * scale + 0.5f))
+    let titleHPx = max(1, int(float(desk.TITLE_H_PT) * scale + 0.5f))
+    let cxPx = fxPx + borderPx
+    let cyPx = fyPx + borderPx + titleHPx
+    let cwPx = max(1, fwPx - borderPx * 2)
+    let chPx = max(1, fhPx - borderPx * 2 - titleHPx)
+    assertEqInt("no right seam", cxPx + cwPx, fxPx + fwPx - borderPx)
+    assertEqInt("no bottom seam", cyPx + chPx, fyPx + fhPx - borderPx)
+
+    vk_quads.initFbits()
+    var fb = vk_quads.newFrameBuilder()
+    var appAr = arena.newArena()
+    appAr.defineStyle(1, arena.StyleDef{
+        bgRgba: arena.rgbColor(0x334455, 255), fgRgba: arena.rgbColor(0xffffff, 255),
+        borderRgba: u32(0), hoverBgRgba: u32(0), activeBgRgba: u32(0),
+        radiusPt: 0, borderPt: 0, fontSizePt: 14, fontFlags: 0
+    })
+    let appRoot = appAr.mount(u32(100), u32(0), u32(0), arena.KIND_BOX, arena.NF_DIR_COL, 1,
+                              u32(0), 0, arena.axisFixed(crPt.wPt), arena.axisFixed(crPt.hPt))
+    let _ls = layout_clay.runLayoutForRoot(mut &appAr, appRoot, float(crPt.wPt), float(crPt.hPt), layout_clay.headlessTextMetrics())
+    let grids: []grid_vt.GridState = []
+    var shapers: []vk_quads.Shaper = []
+    var fonts: []vk_quads.SizingFont = []
+    let fallbacks: []str = []
+    let th = vk_quads.VkTheme{bg: 0x1e1e2e, fg: 0xcdd6f4, cursor: 0xffffff, selection: 0x45475a, progress: false, blinkOn: false, debugShape: false}
+
+    fb.beginFrame(1920, 1200)
+    desk.emitWindowChrome(mut &fb, mut &fs, float(fxPx), float(fyPx), float(fwPx), float(fhPx),
+                          float(titleHPx), float(borderPx), scale, &win.title, true, true, false)
+    let beforeSubtree = len(fb.instances)
+    vk_quads.appendWindowSubtreeQuads(mut &fb, &appAr, appRoot,
+                                      float(cxPx), float(cyPx), float(cwPx), float(chPx),
+                                      scale, &grids, -1, 0, mut &fs,
+                                      mut &shapers, mut &fonts, &"", &"", &fallbacks, &"", false, th, 0)
+    assertTrue("scaled subtree emitted", len(fb.instances) > beforeSubtree)
+    let qSub = fb.instances[beforeSubtree]
+    assertEqInt("scaled subtree posX == cxPx", int(math.fromBits32(qSub.posX) + 0.5f), cxPx)
+    assertEqInt("scaled subtree posY == cyPx", int(math.fromBits32(qSub.posY) + 0.5f), cyPx)
+    let clipIdx = int(qSub.clipTexSlot & u32(0xFFFF))
+    assertTrue("scaled clip valid", clipIdx > 0 && clipIdx < len(fb.clips))
+    assertEqInt("scaled clip minX", int(fb.clips[clipIdx].minX + 0.5f), cxPx)
+    assertEqInt("scaled clip minY", int(fb.clips[clipIdx].minY + 0.5f), cyPx)
+    assertEqInt("scaled clip maxX", int(fb.clips[clipIdx].maxX + 0.5f), cxPx + cwPx)
+    assertEqInt("scaled clip maxY", int(fb.clips[clipIdx].maxY + 0.5f), cyPx + chPx)
+}
+
+fn main() {
+    testIsolatedClientArenas()
+    testTiledMuxFloatMonocleComposite()
+    testEarlyWindowlessDisconnectReleasesSlot()
+    testCrossClientUnmountAndIsolation()
+    testFractionalScaleHitAndCompositeConsistency()
+    println("phase3_wm_headless ok")
+}

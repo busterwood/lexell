@@ -4,9 +4,11 @@
 // Vulkan, X11 or Wayland dependencies.
 
 import "ffi"
+import "fs"
 import "io"
 import "os"
 import "strings"
+import "time"
 import "../plat_types"
 import "./ps2_decode"
 
@@ -70,14 +72,40 @@ const SOCK_CLOEXEC: i32 = 0x80000
 
 const O_RDONLY: i32 = 0
 const O_RDWR: i32 = 2
-const O_NONBLOCK: i32 = 0x800
+const O_CREAT: i32 = 0x40
+const O_EXCL: i32 = 0x80
 const O_NOCTTY: i32 = 0x100
+const O_NONBLOCK: i32 = 0x800
+const O_NOFOLLOW: i32 = 0x20000
+const O_CLOEXEC: i32 = 0x80000
+const F_SETFD: i32 = 2
+const FD_CLOEXEC: i32 = 1
 const F_GETFL: i32 = 3
 const F_SETFL: i32 = 4
 const TIOCSWINSZ: u64 = 0x5414
 const WNOHANG: i32 = 1
 const FBIOGET_VSCREENINFO: u64 = 0x4600
 const FBIOGET_FSCREENINFO: u64 = 0x4602
+const SOL_SOCKET: int = 1
+const SO_PEERCRED: int = 17
+const PR_SET_NO_NEW_PRIVS: int = 38
+const SYS_FSTAT: int = 5
+const SYS_LSEEK: int = 8
+const SHM_MAX_BYTES: int = 64 * 1024 * 1024
+const SYS_GETSOCKOPT: int = 55
+const SYS_CHDIR: int = 80
+const SYS_CHMOD: int = 90
+const SYS_UMASK: int = 95
+const SYS_GETUID: int = 102
+const SYS_GETGID: int = 104
+const SYS_GETEUID: int = 107
+const SYS_GETEGID: int = 108
+const SYS_SETRESUID: int = 117
+const SYS_SETRESGID: int = 119
+const SYS_PRCTL: int = 157
+const SYS_LEXELL_DROP_CAPS: int = 468
+const SYS_LEXELL_SET_SANDBOX: int = 480
+const SANDBOX_APP_PROFILE: int = 0x0f
 
 const TAG_WAKE = 1
 const TAG_LISTEN = 2
@@ -118,6 +146,9 @@ type LexClient = record {
     fd: i32
     isControl: bool
     open: bool
+    peerPid: int
+    peerUid: int
+    peerGid: int
 }
 
 type LexShm = record {
@@ -138,6 +169,8 @@ pub type OutputHead = record {
     pub mmapOff: int
     pub fromLink: bool
     pub seq: int
+    pub phys: str
+    pub generation: int
     pub ready: bool
 }
 
@@ -147,8 +180,11 @@ pub type PlatHost = record {
     inputFd: i32
     inputSockFd: i32
     fbFd: i32
+    lexlinkFd: i32
     listenFd: i32
     ctrlFd: i32
+    authFd: i32
+    sandboxed: bool
     socketPath: str
     controlSocket: str
     fbW: int
@@ -212,13 +248,23 @@ fn bindUnixListener(path: &str): Result[i32, str] {
     let _k3 = cUnlink(&path)
     var sa = ffi.alloc(112)
     let alen = buildSockAddr(&path, mut &sa)
-    if cBind(fd, sa.ptr(), alen) != 0 {
+    let oldUmask = libcSyscall(SYS_UMASK, 0x3f, 0, 0, 0, 0) // 0077
+    let bindRc = cBind(fd, sa.ptr(), alen)
+    let _rm = libcSyscall(SYS_UMASK, oldUmask, 0, 0, 0, 0)
+    if bindRc != 0 {
         let e = cErrno()
         let _k4 = cClose(fd)
         return Err("bind(" + path + "): errno " + intToStr(e))
     }
+    let pathC = ffi.cstr(path)
+    if libcSyscall(SYS_CHMOD, ptrToInt(pathC.ptr()), 0x180, 0, 0, 0) != 0 { // 0600
+        let _k4b = cClose(fd)
+        let _u4b = cUnlink(&path)
+        return Err("chmod(" + path + ") failed")
+    }
     if cListen(fd, 32) != 0 {
         let _k5 = cClose(fd)
+        let _u5 = cUnlink(&path)
         return Err("listen: errno " + intToStr(cErrno()))
     }
     return Ok(fd)
@@ -228,7 +274,7 @@ fn probeHeads(): []OutputHead {
     var out: []OutputHead = []
     for idx in 0..4 {
         let path = "/dev/fb" + idx.toStr()
-        let fd = openPath(&path, O_RDWR, 0)
+        let fd = openPath(&path, O_RDWR | O_CLOEXEC, 0)
         if fd < 0 { continue }
         var viBuf: []byte = array(160, 0)
         if ioctlWinsize(fd, int(FBIOGET_VSCREENINFO), mut &viBuf) != 0 {
@@ -249,7 +295,8 @@ fn probeHeads(): []OutputHead {
         }
         append(mut &out, OutputHead{
             idx: idx, fd: fd, w: w, h: h, pitch: pitch, x0: 0,
-            path: path, mmapOff: 0, fromLink: false, seq: 0, ready: true
+            path: path, mmapOff: 0, fromLink: false, seq: 0,
+            phys: "", generation: 1, ready: true
         })
     }
     var x = 0
@@ -265,7 +312,8 @@ pub fn plat_init(cfg: plat_types.WindowConfig): Result[PlatInit, str] {
     if epfd < 0 { return Err("epoll_create1 failed: " + intToStr(cErrno())) }
     let wakeFd = eventfd(0, 0x800 | 0x80000)
     if wakeFd < 0 { let _c = cClose(epfd); return Err("eventfd failed") }
-    let inputFd = openPath(&"/dev/ps2raw", O_RDONLY | O_NONBLOCK, 0)
+    let inputFd = openPath(&"/dev/ps2raw", O_RDONLY | O_NONBLOCK | O_CLOEXEC, 0)
+    let lexlinkFd = openPath(&"/dev/lexlink0", O_RDWR | O_CLOEXEC, 0)
     var inputSockFd: i32 = -1
     match bindUnixListener(&INPUT_SOCKET_PATH) {
         Ok(fd) { inputSockFd = fd }
@@ -282,13 +330,25 @@ pub fn plat_init(cfg: plat_types.WindowConfig): Result[PlatInit, str] {
     var listenFd: i32 = -1
     match bindUnixListener(&cfg.socketPath) {
         Ok(fd) { listenFd = fd }
-        Err(msg) { let _c = cClose(wakeFd); let _e = cClose(epfd); return Err(msg) }
+        Err(msg) {
+            if inputSockFd >= 0 { let _is = cClose(inputSockFd); let _iu = cUnlink(&INPUT_SOCKET_PATH) }
+            if inputFd >= 0 { let _ci = cClose(inputFd) }
+            if lexlinkFd >= 0 { let _cl = cClose(lexlinkFd) }
+            for hi in 0..len(heads) { if heads[hi].fd >= 0 { let _ch = cClose(heads[hi].fd) } }
+            let _c = cClose(wakeFd)
+            let _e = cClose(epfd)
+            return Err(msg)
+        }
     }
     var ctrlFd: i32 = -1
     match bindUnixListener(&cfg.controlSocket) {
         Ok(fd) { ctrlFd = fd }
         Err(msg) {
-            if listenFd >= 0 { let _c = cClose(listenFd) }
+            if listenFd >= 0 { let _c = cClose(listenFd); if len(cfg.socketPath) > 0 { let _u = cUnlink(&cfg.socketPath) } }
+            if inputSockFd >= 0 { let _is = cClose(inputSockFd); let _iu = cUnlink(&INPUT_SOCKET_PATH) }
+            if inputFd >= 0 { let _ci = cClose(inputFd) }
+            if lexlinkFd >= 0 { let _cl = cClose(lexlinkFd) }
+            for hi in 0..len(heads) { if heads[hi].fd >= 0 { let _ch = cClose(heads[hi].fd) } }
             let _k7 = cClose(wakeFd)
             let _k8 = cClose(epfd)
             return Err(msg)
@@ -318,8 +378,8 @@ pub fn plat_init(cfg: plat_types.WindowConfig): Result[PlatInit, str] {
     })
     let fbPitchVal = if fbPitch > 0 { fbPitch } else { fbW * 4 }
     let host = PlatHost{
-        epfd: epfd, wakeFd: wakeFd, inputFd: inputFd, inputSockFd: inputSockFd, fbFd: fbFd,
-        listenFd: listenFd, ctrlFd: ctrlFd,
+        epfd: epfd, wakeFd: wakeFd, inputFd: inputFd, inputSockFd: inputSockFd, fbFd: fbFd, lexlinkFd: lexlinkFd,
+        listenFd: listenFd, ctrlFd: ctrlFd, authFd: i32(-1), sandboxed: false,
         socketPath: cfg.socketPath.clone(), controlSocket: cfg.controlSocket.clone(),
         fbW: fbW, fbH: fbH, fbPitch: fbPitchVal,
         heads: heads, focusHead: 0, totalW: if totalW > 0 { totalW } else { fbW },
@@ -383,6 +443,8 @@ pub fn plat_shutdown(host: mut &PlatHost) {
         host.inputSockFd = -1
     }
     if host.inputFd >= 0 { let _c = cClose(host.inputFd); host.inputFd = -1 }
+    if host.lexlinkFd >= 0 { let _c = cClose(host.lexlinkFd); host.lexlinkFd = -1 }
+    if host.authFd >= 0 { let _c = cClose(host.authFd); host.authFd = -1 }
     for hi in 0..len(host.heads) {
         if host.heads[hi].fd >= 0 {
             let _c = cClose(host.heads[hi].fd)
@@ -470,6 +532,180 @@ pub fn plat_output_geometry(host: &PlatHost, idx: int): []int {
     return [0, 0, host.fbW, host.fbH, host.fbPitch]
 }
 
+pub fn plat_output_fd(host: &PlatHost, idx: int): i32 {
+    if idx >= 0 && idx < len(host.heads) {
+        if host.heads[idx].fromLink { return host.lexlinkFd }
+        return host.heads[idx].fd
+    }
+    return host.fbFd
+}
+
+pub fn plat_drop_privs(host: mut &PlatHost, uid: int, gid: int): Result[Unit, str] {
+    if uid <= 0 || gid <= 0 {
+        return Err("invalid uid/gid for privilege drop: uid=" + uid.toStr() + " gid=" + gid.toStr())
+    }
+    if libcSyscall(SYS_SETRESGID, gid, gid, gid, 0, 0) != 0 {
+        return Err("setresgid(" + gid.toStr() + ") failed")
+    }
+    if libcSyscall(SYS_SETRESUID, uid, uid, uid, 0, 0) != 0 {
+        return Err("setresuid(" + uid.toStr() + ") failed")
+    }
+    if libcSyscall(SYS_LEXELL_DROP_CAPS, -1, 0, 0, 0, 0) != 0 {
+        return Err("SYS_LEXELL_DROP_CAPS failed")
+    }
+    if libcSyscall(SYS_PRCTL, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+        return Err("prctl(PR_SET_NO_NEW_PRIVS) failed")
+    }
+    if libcSyscall(SYS_LEXELL_SET_SANDBOX, SANDBOX_APP_PROFILE, 0, 0, 0, 0) != 0 {
+        return Err("SYS_LEXELL_SET_SANDBOX failed")
+    }
+    let rUid = libcSyscall(SYS_GETUID, 0, 0, 0, 0, 0)
+    let eUid = libcSyscall(SYS_GETEUID, 0, 0, 0, 0, 0)
+    let rGid = libcSyscall(SYS_GETGID, 0, 0, 0, 0, 0)
+    let eGid = libcSyscall(SYS_GETEGID, 0, 0, 0, 0, 0)
+    if rUid != uid || eUid != uid || rGid != gid || eGid != gid {
+        return Err("credential verification failed after priv drop")
+    }
+    host.sandboxed = true
+    let home = os.envOr("HOME", "")
+    if len(home) > 0 {
+        let homeC = ffi.cstr(&home)
+        let _cd = libcSyscall(SYS_CHDIR, ptrToInt(homeC.ptr()), 0, 0, 0, 0)
+    }
+    eprintln("[lexdesk] dropped privs uid=" + uid.toStr() + " gid=" + gid.toStr())
+    return Ok(Unit{})
+}
+
+pub fn plat_bind_sockets(host: mut &PlatHost, sockPath: &str, ctrlPath: &str): Result[Unit, str] {
+    if len(sockPath) > 0 && host.listenFd < 0 {
+        match bindUnixListener(sockPath) {
+            Ok(fd) {
+                host.listenFd = fd
+                host.socketPath = sockPath.clone()
+                if fd >= 0 { epollAdd(host.epfd, &host.evMem, fd, TAG_LISTEN, 0) }
+            }
+            Err(msg) { return Err(msg) }
+        }
+    }
+    if len(ctrlPath) > 0 && host.ctrlFd < 0 {
+        match bindUnixListener(ctrlPath) {
+            Ok(fd) {
+                host.ctrlFd = fd
+                host.controlSocket = ctrlPath.clone()
+                if fd >= 0 { epollAdd(host.epfd, &host.evMem, fd, TAG_CTRL, 0) }
+            }
+            Err(msg) { return Err(msg) }
+        }
+    }
+    return Ok(Unit{})
+}
+
+pub fn plat_set_auth_fd(host: mut &PlatHost, fd: int) {
+    if fd >= 3 && fd < 64 {
+        if cFcntl(i32(fd), F_SETFD, FD_CLOEXEC) == 0 {
+            host.authFd = i32(fd)
+        } else {
+            host.authFd = i32(-1)
+        }
+    } else if fd < 0 {
+        host.authFd = i32(-1)
+    }
+}
+
+pub fn plat_verify_session_password(host: mut &PlatHost, pass: &[byte]): []int {
+    if host.authFd < 0 { return [0, 0] }
+    let plen = len(pass)
+    if plen > 127 { return [0, 0] }
+    var req: []byte = array(2 + plen, byte(0))
+    req[0] = byte(1)
+    req[1] = byte(plen)
+    for i in 0..plen { req[2 + i] = pass[i] }
+
+    let deadlineNs = time.monotonicNs() + 10000000000
+    var off = 0
+    var writeOk = true
+    while off < len(req) {
+        let w = sysWrite(int(host.authFd), &req[off..len(req)], len(req) - off)
+        if w > 0 {
+            off += w
+        } else if w < 0 && (-w == 4 || -w == 11) {
+            if -w == 11 {
+                var polled = false
+                while true {
+                    let remNs = deadlineNs - time.monotonicNs()
+                    if remNs <= 0 { break }
+                    let remMs = max(1, int(remNs / 1000000))
+                    let p = host.waitMem.ptr()
+                    ffi.pokeI32(p, 0, host.authFd)
+                    ffi.pokeI32(p, 1, 4) // POLLOUT
+                    let pr = cPoll(p, u64(1), i32(remMs))
+                    if pr > 0 { polled = true; break }
+                    if pr < 0 && cErrno() == 4 { continue }
+                    break
+                }
+                if !polled { writeOk = false; break }
+            }
+        } else {
+            writeOk = false
+            break
+        }
+    }
+    // Zero-wipe password request buffer immediately after write.
+    for i in 0..len(req) { req[i] = byte(0) }
+    if !writeOk {
+        if off > 0 && host.authFd >= 0 {
+            let _cl = cClose(host.authFd)
+            host.authFd = i32(-1)
+        }
+        return [0, 0]
+    }
+
+    var resp: []byte = array(3, byte(0))
+    var tmp: []byte = array(3, byte(0))
+    var roff = 0
+    var readOk = true
+    while roff < 3 {
+        var ready = false
+        while true {
+            let remNs = deadlineNs - time.monotonicNs()
+            if remNs <= 0 { break }
+            let remMs = max(1, int(remNs / 1000000))
+            let p = host.waitMem.ptr()
+            ffi.pokeI32(p, 0, host.authFd)
+            ffi.pokeI32(p, 1, 1) // POLLIN
+            let pr = cPoll(p, u64(1), i32(remMs))
+            if pr > 0 { ready = true; break }
+            if pr < 0 && cErrno() == 4 { continue }
+            break
+        }
+        if !ready {
+            readOk = false
+            break
+        }
+        let r = sysRead(int(host.authFd), mut &tmp, 3 - roff)
+        if r > 0 {
+            for k in 0..r { resp[roff + k] = tmp[k] }
+            roff += r
+        } else if r < 0 && (-r == 4 || -r == 11) {
+            continue
+        } else {
+            readOk = false
+            break
+        }
+    }
+    if !readOk {
+        // Fail-closed: close authFd so a late unread AUTH_BROKER_OK can never desync future attempts.
+        if host.authFd >= 0 {
+            let _cl = cClose(host.authFd)
+            host.authFd = i32(-1)
+        }
+        return [0, 0]
+    }
+    let status = int(resp[0])
+    let backoffMs = int(resp[1]) | (int(resp[2]) << 8)
+    return [status, backoffMs]
+}
+
 pub fn plat_output_buffer_path(host: &PlatHost, idx: int): str {
     if idx >= 0 && idx < len(host.heads) { return host.heads[idx].path.clone() }
     return "/dev/fb0"
@@ -480,12 +716,89 @@ pub fn plat_output_mmap_offset(host: &PlatHost, idx: int): int {
     return 0
 }
 
+pub fn plat_output_generation(host: &PlatHost, idx: int): int {
+    if idx >= 0 && idx < len(host.heads) { return host.heads[idx].generation }
+    return 0
+}
+
+fn recomputeVirtualDesktop(host: mut &PlatHost) {
+    var x = 0
+    for i in 0..len(host.heads) {
+        host.heads[i].x0 = x
+        x += host.heads[i].w
+    }
+    if len(host.heads) > 0 {
+        host.totalW = x
+        host.fbW = host.heads[0].w
+        host.fbH = host.heads[0].h
+        host.fbPitch = host.heads[0].pitch
+        if host.mouseX < 0 { host.mouseX = 0 }
+        if host.mouseX >= host.totalW { host.mouseX = max(0, host.totalW - 1) }
+        host.focusHead = outputAtX(host, host.mouseX)
+        if host.focusHead < 0 { host.focusHead = 0 }
+        if host.focusHead >= len(host.heads) { host.focusHead = len(host.heads) - 1 }
+        let fh = host.focusHead
+        let hh = host.heads[fh].h
+        if host.mouseY < 0 { host.mouseY = 0 }
+        if host.mouseY >= hh { host.mouseY = max(0, hh - 1) }
+        if len(host.windows) > 0 {
+            host.windows[0].metrics.widthPx = host.heads[fh].w
+            host.windows[0].metrics.heightPx = host.heads[fh].h
+            host.windows[0].metrics.widthPt = host.heads[fh].w
+            host.windows[0].metrics.heightPt = host.heads[fh].h
+        }
+    } else {
+        host.totalW = host.fbW
+        host.focusHead = 0
+    }
+}
 
 pub fn plat_poll_output_links(host: mut &PlatHost): bool {
-    match io.read("/dev/lexlink0") {
-        Err(_) { return false }
-        Ok(text) {
-            var added = false
+    var changed = false
+
+    // 1. Re-probe non-link /dev/fbN heads for FBIOPUT_VSCREENINFO mode changes.
+    for i in 0..len(host.heads) {
+        if host.heads[i].fromLink || host.heads[i].fd < 0 { continue }
+        var viBuf: []byte = array(160, 0)
+        if ioctlWinsize(host.heads[i].fd, int(FBIOGET_VSCREENINFO), mut &viBuf) == 0 {
+            let nw = int(viBuf[0]) | (int(viBuf[1]) << 8) | (int(viBuf[2]) << 16) | (int(viBuf[3]) << 24)
+            let nh = int(viBuf[4]) | (int(viBuf[5]) << 8) | (int(viBuf[6]) << 16) | (int(viBuf[7]) << 24)
+            if nw >= 8 && nh >= 10 {
+                var npitch = nw * 4
+                var fiBuf: []byte = array(80, 0)
+                if ioctlWinsize(host.heads[i].fd, int(FBIOGET_FSCREENINFO), mut &fiBuf) == 0 {
+                    let pl = int(fiBuf[48]) | (int(fiBuf[49]) << 8) | (int(fiBuf[50]) << 16) | (int(fiBuf[51]) << 24)
+                    if pl >= nw * 3 { npitch = pl }
+                }
+                if nw != host.heads[i].w || nh != host.heads[i].h || npitch != host.heads[i].pitch {
+                    host.heads[i].w = nw
+                    host.heads[i].h = nh
+                    host.heads[i].pitch = npitch
+                    host.heads[i].generation += 1
+                    eprintln("[lexdesk] mode-change output=" + i.toStr() + " " +
+                             nw.toStr() + "x" + nh.toStr() + " pitch=" + npitch.toStr() +
+                             " seq=" + host.heads[i].generation.toStr())
+                    changed = true
+                }
+            }
+        }
+    }
+
+    // 2. Poll pre-opened /dev/lexlink0 FD for hot-attach, mode-change, and detach.
+    var linkText = ""
+    var linkOk = false
+    if host.lexlinkFd >= 0 {
+        let _sk = libcSyscall(SYS_LSEEK, int(host.lexlinkFd), 0, 0, 0, 0)
+        var lbuf: []byte = array(1024, byte(0))
+        let ln = sysRead(int(host.lexlinkFd), mut &lbuf, len(lbuf))
+        if ln >= 0 {
+            linkText = if ln > 0 { strFromBytes(&lbuf[0..ln]) } else { "" }
+            linkOk = true
+        }
+    }
+    if linkOk {
+        let text = linkText
+            var seenMask = 0
             let lines = io.splitLines(&text)
             for li in 0..len(lines) {
                 let line = &lines[li]
@@ -495,6 +808,7 @@ pub fn plat_poll_output_links(host: mut &PlatHost): bool {
                 var h = 0
                 var pitch = 0
                 var seq = 0
+                var phys = ""
                 for tok in strings.fields(line) {
                     if strings.startsWith(&tok, "head=") {
                         hIdx = strings.parseIntOpt(&strings.substr(&tok, 5, len(&tok))).unwrapOr(-1)
@@ -504,31 +818,71 @@ pub fn plat_poll_output_links(host: mut &PlatHost): bool {
                         h = strings.parseIntOpt(&strings.substr(&tok, 7, len(&tok))).unwrapOr(0)
                     } else if strings.startsWith(&tok, "pitch=") {
                         pitch = strings.parseIntOpt(&strings.substr(&tok, 6, len(&tok))).unwrapOr(0)
+                    } else if strings.startsWith(&tok, "phys=") {
+                        phys = strings.substr(&tok, 5, len(&tok))
                     } else if strings.startsWith(&tok, "seq=") {
                         seq = strings.parseIntOpt(&strings.substr(&tok, 4, len(&tok))).unwrapOr(0)
                     }
                 }
-                if hIdx < 0 || w <= 0 || h <= 0 || pitch < w * 4 { continue }
-                var exists = false
+                if hIdx < 0 || hIdx >= 16 || w <= 0 || h <= 0 || pitch < w * 4 { continue }
+                seenMask |= (1 << hIdx)
+                var foundIdx = -1
                 for ei in 0..len(host.heads) {
                     if host.heads[ei].fromLink && host.heads[ei].idx == hIdx {
-                        host.heads[ei].seq = seq
-                        exists = true
+                        foundIdx = ei
                         break
                     }
                 }
-                if exists { continue }
+                if foundIdx >= 0 {
+                    let modeChanged = seq != host.heads[foundIdx].seq ||
+                                      w != host.heads[foundIdx].w ||
+                                      h != host.heads[foundIdx].h ||
+                                      pitch != host.heads[foundIdx].pitch ||
+                                      phys != host.heads[foundIdx].phys
+                    if modeChanged {
+                        host.heads[foundIdx].w = w
+                        host.heads[foundIdx].h = h
+                        host.heads[foundIdx].pitch = pitch
+                        host.heads[foundIdx].seq = seq
+                        host.heads[foundIdx].phys = phys
+                        host.heads[foundIdx].generation += 1
+                        eprintln("[lexdesk] mode-change output=" + foundIdx.toStr() + " " +
+                                 w.toStr() + "x" + h.toStr() + " pitch=" + pitch.toStr() +
+                                 " seq=" + seq.toStr())
+                        changed = true
+                    }
+                    continue
+                }
                 append(mut &host.heads, OutputHead{
                     idx: hIdx, fd: i32(-1), w: w, h: h, pitch: pitch, x0: host.totalW,
                     path: "/dev/lexlink0", mmapOff: hIdx * 4096,
-                    fromLink: true, seq: seq, ready: true
+                    fromLink: true, seq: seq, phys: phys, generation: 1, ready: true
                 })
-                host.totalW += w
-                added = true
+                changed = true
             }
-            return added
-        }
+
+            var di = 0
+            while di < len(host.heads) {
+                if host.heads[di].fromLink {
+                    let slot = host.heads[di].idx
+                    if slot < 0 || slot >= 16 || (seenMask & (1 << slot)) == 0 {
+                        eprintln("[lexdesk] detach output=" + di.toStr())
+                        for j in di..(len(host.heads) - 1) {
+                            swap(mut &host.heads, j, j + 1)
+                        }
+                        let _dead = pop(mut &host.heads)
+                        changed = true
+                        continue
+                    }
+                }
+                di += 1
+            }
     }
+
+    if changed {
+        recomputeVirtualDesktop(host)
+    }
+    return changed
 }
 
 pub fn plat_output_metrics(host: &PlatHost, idx: int): plat_types.SurfaceMetrics {
@@ -642,6 +996,7 @@ fn evdevKey(code: int): int {
     if code >= 59 && code <= 68 { return 0x4000003A + (code - 59) } // F1..F10
     if code == 96 { return 0x0D }
     if code == 98 { return 47 }
+    if code == 99 { return 0x40000046 } // KEY_SYSRQ / PrintScreen -> SDLK_PRINTSCREEN
     if code == 102 { return 0x4000004A }
     if code == 103 { return 0x40000052 }
     if code == 104 { return 0x4000004B }
@@ -798,6 +1153,20 @@ fn acceptInputClients(host: mut &PlatHost) {
     while host.inputSockFd >= 0 {
         let cfd = cAccept4(host.inputSockFd, nullPtr(), nullPtr(), SOCK_NONBLOCK | SOCK_CLOEXEC)
         if cfd < 0 { break }
+        let ucred = ffi.alloc(12)
+        let ulen = ffi.alloc(4)
+        ffi.pokeI32(ulen.ptr(), 0, i32(12))
+        let gsr = libcSyscall(SYS_GETSOCKOPT, int(cfd), SOL_SOCKET, SO_PEERCRED,
+                              ptrToInt(ucred.ptr()), ptrToInt(ulen.ptr()))
+        let peerPid = int(ffi.peekI32(ucred.ptr(), 0))
+        let peerUid = int(ffi.peekI32(ucred.ptr(), 1))
+        let gotLen = int(ffi.peekI32(ulen.ptr(), 0))
+        if gsr != 0 || gotLen < 12 || peerUid != 0 {
+            eprintln("[lexdesk] lexinput reject peercred pid=" + peerPid.toStr() +
+                     " uid=" + peerUid.toStr() + " want=0")
+            let _c = cClose(cfd)
+            continue
+        }
         let ci = len(host.inputClients)
         append(mut &host.inputClients, LexInputClient{fd: cfd, open: true, rem: [0; 16], remLen: 0})
         epollAdd(host.epfd, &host.evMem, cfd, TAG_INPUT_CLIENT, ci)
@@ -858,11 +1227,30 @@ fn drainInputEvents(host: mut &PlatHost, out: mut &[]plat_types.PlatformEvent, t
 
 fn acceptClients(host: mut &PlatHost, listenFd: i32, isCtrl: bool,
                  out: mut &[]plat_types.PlatformEvent) {
+    let expectedUid = libcSyscall(SYS_GETEUID, 0, 0, 0, 0, 0)
     while listenFd >= 0 {
         let cfd = cAccept4(listenFd, nullPtr(), nullPtr(), SOCK_NONBLOCK | SOCK_CLOEXEC)
         if cfd < 0 { break }
+        let ucred = ffi.alloc(12)
+        let ulen = ffi.alloc(4)
+        ffi.pokeI32(ulen.ptr(), 0, i32(12))
+        let gsr = libcSyscall(SYS_GETSOCKOPT, int(cfd), SOL_SOCKET, SO_PEERCRED,
+                              ptrToInt(ucred.ptr()), ptrToInt(ulen.ptr()))
+        let peerPid = int(ffi.peekI32(ucred.ptr(), 0))
+        let peerUid = int(ffi.peekI32(ucred.ptr(), 1))
+        let peerGid = int(ffi.peekI32(ucred.ptr(), 2))
+        let gotLen = int(ffi.peekI32(ulen.ptr(), 0))
+        if gsr != 0 || gotLen < 12 || peerUid != expectedUid {
+            eprintln("[lexdesk] auth reject peercred pid=" + peerPid.toStr() +
+                     " uid=" + peerUid.toStr() + " want=" + expectedUid.toStr())
+            let _c = cClose(cfd)
+            continue
+        }
         let cid = u32(len(host.clients))
-        append(mut &host.clients, LexClient{id: cid, fd: cfd, isControl: isCtrl, open: true})
+        append(mut &host.clients, LexClient{
+            id: cid, fd: cfd, isControl: isCtrl, open: true,
+            peerPid: peerPid, peerUid: peerUid, peerGid: peerGid
+        })
         epollAdd(host.epfd, &host.evMem, cfd, TAG_CLIENT, int(cid))
         append(out, plat_types.PlatformEvent{
             kind: plat_types.PlatformEventKind.ClientConnected, id: cid,
@@ -905,8 +1293,26 @@ pub fn plat_client_close(host: mut &PlatHost, id: plat_types.ClientId) {
     }
 }
 
+pub fn plat_client_peer_cred(host: &PlatHost, id: plat_types.ClientId): []int {
+    let idx = int(id)
+    if idx >= 0 && idx < len(host.clients) && host.clients[idx].open {
+        return [host.clients[idx].peerPid, host.clients[idx].peerUid, host.clients[idx].peerGid]
+    }
+    return [0, -1, -1]
+}
+
+pub fn plat_pty_pid(host: &PlatHost, id: plat_types.PtyId): int {
+    let idx = int(id)
+    if idx >= 0 && idx < len(host.ptys) && host.ptys[idx].alive {
+        return int(host.ptys[idx].pid)
+    }
+    return 0
+}
+
 fn makeShmPath(token: &str): str {
-    var out = "/tmp/lexshm_"
+    var base = os.envOr("XDG_RUNTIME_DIR", "/tmp")
+    if len(base) == 0 { base = "/tmp" }
+    var out = base + "/lexshm_"
     var start = 0
     if len(token) > 0 && token[0] == '/' { start = 1 }
     for i in start..len(token) {
@@ -918,12 +1324,29 @@ fn makeShmPath(token: &str): str {
 
 pub fn plat_shm_map_readonly(host: mut &PlatHost, tokenName: &str,
                              expectedLen: int): Result[plat_types.ShmMapping, str] {
+    if expectedLen <= 0 || expectedLen > SHM_MAX_BYTES {
+        return Err("shm length out of bounds")
+    }
     let path = makeShmPath(tokenName)
-    let fd = openPath(&path, O_RDONLY, 0)
+    let fd = openPath(&path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC, 0)
     if fd < 0 { return Err("shm open failed: " + path) }
+    var stBuf = ffi.alloc(144)
+    if libcSyscall(SYS_FSTAT, int(fd), ptrToInt(stBuf.ptr()), 0, 0, 0) != 0 {
+        let _k21a = cClose(fd)
+        return Err("shm fstat failed")
+    }
+    let stMode = int(ffi.peekI32(stBuf.ptr(), 6))
+    var stSize = 0
+    for bi in 0..8 {
+        stSize |= (int(stBuf.get(48 + bi)) << (bi * 8))
+    }
+    if (stMode & 0xF000) != 0x8000 || stSize < expectedLen {
+        let _k21b = cClose(fd)
+        return Err("shm invalid file type or size")
+    }
     let addr = cMmap(nullPtr(), expectedLen, 1, 1, fd, 0)
     let _k21 = cClose(fd)
-    if isNull(addr) { return Err("shm mmap failed") }
+    if isNull(addr) || ptrToInt(addr) == -1 { return Err("shm mmap failed") }
     let id = u32(len(host.shms))
     append(mut &host.shms, LexShm{id: id, addr: addr, len: expectedLen, mapped: true})
     return Ok(plat_types.ShmMapping{id: id, ptr: addr, len: expectedLen})
@@ -940,6 +1363,7 @@ pub fn plat_shm_unmap(host: mut &PlatHost, id: plat_types.ShmId) {
 pub fn plat_pty_spawn(host: mut &PlatHost, spec: plat_types.PtySpec): Result[plat_types.PtyId, str] {
     let master = posixOpenpt(O_RDWR | O_NOCTTY)
     if master < 0 { return Err("posix_openpt failed") }
+    let _clo = cFcntl(master, F_SETFD, FD_CLOEXEC)
     let _k23 = grantpt(master)
     let _k24 = unlockpt(master)
     let nameBuf = ffi.alloc(128)
@@ -980,18 +1404,37 @@ pub fn plat_pty_spawn(host: mut &PlatHost, spec: plat_types.PtySpec): Result[pla
     let shellPtr = ptrToInt(shellMem.ptr())
     let slavePtr = ptrToInt(slaveMem.ptr())
     let argvPtr = ptrToInt(argvMem.ptr())
+    let envHome = os.envOr("HOME", "/mnt/home/lex")
+    let envUser = os.envOr("USER", "lex")
+    let envShell = os.envOr("SHELL", shell)
+    let envPath = os.envOr("PATH", "/mnt/usr/bin:/mnt/bin:/usr/bin:/bin")
+    let envTerm = os.envOr("TERM", "xterm-256color")
+    let envLxlLib = os.envOr("LXL_LIB", "/mnt/usr/lib/lexell/lib")
+    let envXdg = os.envOr("XDG_RUNTIME_DIR", "")
+    let envSock = os.envOr("LEXUI_SOCKET", host.socketPath)
+    let envTok = os.envOr("LEXUI_TOKEN", "")
     var envMems: []ffi.Mem = []
-    var envpMem = ffi.alloc(6 * 8)
-    append(mut &envMems, ffi.cstr("HOME=/mnt/home/lex"))
-    append(mut &envMems, ffi.cstr("PATH=/mnt/usr/bin:/mnt/bin:/usr/bin:/bin"))
-    append(mut &envMems, ffi.cstr("TERM=xterm-256color"))
-    append(mut &envMems, ffi.cstr("LXL_LIB=/mnt/usr/lib/lexell/lib"))
-    append(mut &envMems, ffi.cstr("SHELL=/mnt/bin/mini_sh"))
-    for ei in 0..5 { envpMem.setPtr(ei, envMems[ei].ptr()) }
-    envpMem.setPtr(5, nullPtr())
+    append(mut &envMems, ffi.cstr(&("HOME=" + envHome)))
+    append(mut &envMems, ffi.cstr(&("USER=" + envUser)))
+    append(mut &envMems, ffi.cstr(&("SHELL=" + envShell)))
+    append(mut &envMems, ffi.cstr(&("PATH=" + envPath)))
+    append(mut &envMems, ffi.cstr(&("TERM=" + envTerm)))
+    append(mut &envMems, ffi.cstr(&("LXL_LIB=" + envLxlLib)))
+    if len(envXdg) > 0 { append(mut &envMems, ffi.cstr(&("XDG_RUNTIME_DIR=" + envXdg))) }
+    if len(envSock) > 0 { append(mut &envMems, ffi.cstr(&("LEXUI_SOCKET=" + envSock))) }
+    if len(envTok) > 0 { append(mut &envMems, ffi.cstr(&("LEXUI_TOKEN=" + envTok))) }
+    let nEnv = len(envMems)
+    var envpMem = ffi.alloc((nEnv + 1) * 8)
+    for ei in 0..nEnv { envpMem.setPtr(ei, envMems[ei].ptr()) }
+    envpMem.setPtr(nEnv, nullPtr())
     let envpPtr = ptrToInt(envpMem.ptr())
-    let cwdMem = ffi.cstr("/mnt/home/lex")
+    var spawnCwd = envHome.clone()
+    if len(spec.cwd) > 0 && len(spec.cwd) <= 256 && spec.cwd[0] == byte('/') && fs.isDir(&spec.cwd) {
+        spawnCwd = spec.cwd.clone()
+    }
+    let cwdMem = ffi.cstr(&spawnCwd)
     let cwdPtr = ptrToInt(cwdMem.ptr())
+    let enforceSandbox = host.sandboxed || libcSyscall(SYS_GETEUID, 0, 0, 0, 0, 0) != 0
     let pid = i32(libcSyscall(57, 0, 0, 0, 0, 0))
     if pid == 0 {
         let _s = libcSyscall(112, 0, 0, 0, 0, 0)
@@ -1004,6 +1447,17 @@ pub fn plat_pty_spawn(host: mut &PlatHost, spec: plat_types.PtySpec): Result[pla
         if d0 < 0 || d1 < 0 || d2 < 0 { let _e1 = libcSyscall(231, 125, 0, 0, 0, 0) }
         if sfd > 2 { let _c0 = libcSyscall(3, int(sfd), 0, 0, 0, 0) }
         if master > 2 { let _c1 = libcSyscall(3, int(master), 0, 0, 0, 0) }
+        for f in 3..64 {
+            let _cf = libcSyscall(3, f, 0, 0, 0, 0)
+        }
+        if enforceSandbox {
+            if libcSyscall(SYS_PRCTL, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                let _e3 = libcSyscall(231, 124, 0, 0, 0, 0)
+            }
+            if libcSyscall(SYS_LEXELL_SET_SANDBOX, SANDBOX_APP_PROFILE, 0, 0, 0, 0) != 0 {
+                let _e4 = libcSyscall(231, 123, 0, 0, 0, 0)
+            }
+        }
         let _x = libcSyscall(59, shellPtr, argvPtr, envpPtr, 0, 0)
         let _e2 = libcSyscall(231, 127, 0, 0, 0, 0)
     }
@@ -1267,10 +1721,10 @@ pub fn plat_ipc_close(c: mut &IpcConn) {
 }
 
 pub fn plat_shm_create_write(tokenName: &str, data: &[byte]): Result[ShmWriter, str] {
-    if len(data) <= 0 { return Err("shm length <= 0") }
+    if len(data) <= 0 || len(data) > SHM_MAX_BYTES { return Err("shm length out of bounds") }
     let path = makeShmPath(tokenName)
     let _k39 = cUnlink(&path)
-    let fd = openPath(&path, 0x42, 0x180) // O_CREAT|O_RDWR, 0600
+    let fd = openPath(&path, O_CREAT | O_EXCL | O_NOFOLLOW | O_RDWR | O_CLOEXEC, 0x180) // 0600
     if fd < 0 { return Err("shm open failed: " + path) }
     if cFtruncate(fd, len(data)) != 0 {
         let _k40 = cClose(fd)
@@ -1279,7 +1733,7 @@ pub fn plat_shm_create_write(tokenName: &str, data: &[byte]): Result[ShmWriter, 
     }
     let addr = cMmap(nullPtr(), len(data), 3, 1, fd, 0) // PROT_READ|WRITE, MAP_SHARED
     let _k42 = cClose(fd)
-    if isNull(addr) { let _un = cUnlink(&path); return Err("shm mmap failed") }
+    if isNull(addr) || ptrToInt(addr) == -1 { let _un = cUnlink(&path); return Err("shm mmap failed") }
     for ci in 0..len(data) { ffi.poke(addr, ci, data[ci]) }
     let _k43 = cMunmap(addr, len(data))
     return Ok(ShmWriter{token: tokenName.clone(), active: true})

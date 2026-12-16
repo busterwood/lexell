@@ -546,12 +546,24 @@ static void *scen_b_vm_worker(void *raw) {
             break;
         }
 
-        if (mprotect(p, len, PROT_READ | PROT_WRITE) != 0) {
-            snprintf(arg->fail_reason, sizeof(arg->fail_reason), "mprotect(RW) failed errno=%d", errno);
-            munmap(p, len);
-            if (mfd >= 0) close(mfd);
-            arg->failed = 1;
-            break;
+        if (use_memfd) {
+            /* Kernel security invariant: RO PTE_SHARED mappings refuse mprotect -> RW (-EACCES). */
+            errno = 0;
+            if (mprotect(p, len, PROT_READ | PROT_WRITE) != -1 || errno != EACCES) {
+                snprintf(arg->fail_reason, sizeof(arg->fail_reason),
+                         "memfd mprotect(RO->RW) expected EACCES, got errno=%d", errno);
+                munmap(p, len);
+                if (mfd >= 0) close(mfd);
+                arg->failed = 1;
+                break;
+            }
+        } else {
+            if (mprotect(p, len, PROT_READ | PROT_WRITE) != 0) {
+                snprintf(arg->fail_reason, sizeof(arg->fail_reason), "mprotect(RW) failed errno=%d", errno);
+                munmap(p, len);
+                arg->failed = 1;
+                break;
+            }
         }
 
         if (!use_memfd) {
@@ -570,7 +582,13 @@ static void *scen_b_vm_worker(void *raw) {
             }
             bytes[0] = 0xEE;
         } else {
-            bytes[0] = (uint8_t)(pat ^ 0xFF);
+            if (bytes[(pages - 1) * 4096U + 4095U] != (uint8_t)(pat + (uint8_t)(pages - 1))) {
+                snprintf(arg->fail_reason, sizeof(arg->fail_reason), "memfd RO tail readback mismatch");
+                munmap(p, len);
+                if (mfd >= 0) close(mfd);
+                arg->failed = 1;
+                break;
+            }
         }
 
         if (munmap(p, len) != 0) {

@@ -2039,7 +2039,7 @@ fn runStep23(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, kernelCr3Phys: u64)
     core0.tcbs()[1].sigHandlers[1] = u64(0x1000)
     core0.tcbs()[1].sigPending = u64(0)
 
-    let slot = pty.openMaster(mut &core0, pm)
+    let slot = pty.openMaster(mut &core0, pm, 0)
     if slot != 0 || core0.ptyTablePhys == 0 { return 2305 }
     if pty.openSlave(mut &core0, pm, 1, 0) != -5 { return 2306 } // locked -> -EIO
     if pty.handleIoctl(mut &core0, pm, 0, 0, true, 0x4004_5431, 0) != 0 { return 2307 } // TIOCSPTLCK(0)
