@@ -156,8 +156,9 @@ syscall_entry:
     mov r10, qword ptr gs:[CL_ACTIVE_TCB]
     mov r9, qword ptr [r10 + REG_CR3]
     mov r10, qword ptr gs:[CL_HHDM_BASE]
-    mov rax, rsi; shr rax, 39; and eax, 511
-    cmp eax, 256; jae .Lclk_fallback
+    mov rax, rsi; shr rax, 47
+    test rax, rax; jnz .Lclk_fallback
+    mov rax, rsi; shr rax, 39
     add r9, r10
     mov rax, qword ptr [r9 + rax * 8]
     mov edx, eax; and edx, 5; cmp edx, 5; jne .Lclk_fallback

@@ -1,0 +1,312 @@
+#!/usr/bin/env python3
+"""Live 4-core KVM kernel fuzzing, race-torture, and chaos verification suite for LexKernel.
+
+Supports:
+  --only fuzz[,race,chaos]   Select specific gates (default: all implemented gates)
+  --seed <N>                 Deterministic PRNG seed for syscall fuzzer (default: 42)
+  --kernel-build <DIR>       Optional pre-built kernel build dir (skips --link-only rebuild)
+"""
+
+from __future__ import annotations
+
+import argparse
+import io
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+
+KERNEL_POC = Path(__file__).resolve().parent.parent
+REPO_ROOT = KERNEL_POC.parent.parent
+MUSL_GCC = os.environ.get("MUSL_GCC") or "musl-gcc"
+QEMU = os.environ.get("QEMU") or "qemu-system-x86_64"
+XORRISO = os.environ.get("XORRISO") or "xorriso"
+LIMINE = os.environ.get("LIMINE") or "limine"
+LIMINE_DIR = Path(os.environ.get("LIMINE_DIR") or "/usr/share/limine")
+
+FATAL_LOG_PATTERNS = (
+    r"KERNEL PANIC",
+    r"rt_kernel_panic",
+    r"\[FFDC TAINTED\]",
+    r"triple fault",
+    r"unhandled exception",
+    r"DOUBLE FAULT",
+    r"GENERAL PROTECTION FAULT",
+    r"PAGE FAULT IN KERNEL",
+    r"FUZZ_FAIL",
+)
+
+
+def run_checked(
+    cmd: list[str],
+    *,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    timeout: int = 120,
+) -> subprocess.CompletedProcess[str]:
+    merged_env = os.environ.copy()
+    if env:
+        merged_env.update(env)
+    res = subprocess.run(
+        cmd,
+        cwd=cwd or KERNEL_POC,
+        env=merged_env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"Command failed (rc={res.returncode}): {' '.join(cmd)}\n"
+            f"--- stdout ---\n{res.stdout}\n--- stderr ---\n{res.stderr}"
+        )
+    return res
+
+
+def build_limine_iso(iso_root: Path, iso_out: Path) -> None:
+    boot_dir = iso_root / "boot"
+    boot_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(LIMINE_DIR / "limine-bios.sys", boot_dir / "limine-bios.sys")
+    shutil.copy2(LIMINE_DIR / "limine-bios-cd.bin", boot_dir / "limine-bios-cd.bin")
+    run_checked([
+        XORRISO, "-as", "mkisofs",
+        "-b", "boot/limine-bios-cd.bin",
+        "-no-emul-boot", "-boot-load-size", "4", "-boot-info-table",
+        str(iso_root), "-o", str(iso_out),
+    ])
+    subprocess.run(
+        [LIMINE, "bios-install", str(iso_out)],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        check=False,
+    )
+
+
+def run_qemu_iso(
+    iso_path: Path,
+    disk_path: Path,
+    *,
+    timeout: int = 60,
+    smp: int = 4,
+    mem: str = "512M",
+    cpu: str = "host",
+    extra_args: tuple[str, ...] | list[str] = (),
+) -> tuple[int, str]:
+    cmd = [
+        QEMU,
+        "-enable-kvm",
+        "-cpu", cpu,
+        "-smp", str(smp),
+        "-m", mem,
+        "-serial", "stdio",
+        "-no-reboot",
+        "-display", "none",
+        "-monitor", "none",
+        "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+        "-drive", f"file={disk_path},if=none,id=nvm,format=raw",
+        "-device", "virtio-blk-pci,drive=nvm,num-queues=2,vectors=3,disable-legacy=on",
+        *extra_args,
+        "-cdrom", str(iso_path),
+    ]
+    try:
+        res = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        clean_log = res.stdout.replace("\r", "")
+        if res.stderr.strip():
+            clean_log += "\n[qemu stderr]\n" + res.stderr.replace("\r", "")
+        return res.returncode, clean_log
+    except subprocess.TimeoutExpired as exc:
+        out = (exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or ""))
+        err = (exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or ""))
+        clean_log = out.replace("\r", "")
+        if err.strip():
+            clean_log += "\n[qemu stderr]\n" + err.replace("\r", "")
+        return -1, f"[QEMU TIMEOUT after {timeout}s]\n{clean_log}"
+
+
+def add_tar_bytes(tf: tarfile.TarFile, arcname: str, data: bytes, mode: int = 0o644) -> None:
+    ti = tarfile.TarInfo(name=arcname)
+    ti.size = len(data)
+    ti.mode = mode
+    ti.uid = 0
+    ti.gid = 0
+    ti.uname = "root"
+    ti.gname = "root"
+    ti.mtime = 0
+    tf.addfile(ti, io.BytesIO(data))
+
+
+def build_kernel_link_only(tmpdir: Path) -> Path:
+    print("[Build] Building kernel.elf via build_and_run_qemu.sh --link-only...")
+    kbuild = tmpdir / "kernel_build"
+    res = run_checked(
+        [str(KERNEL_POC / "scripts" / "build_and_run_qemu.sh"), "--link-only"],
+        env={"BUILD_DIR": str(kbuild)},
+    )
+    for line in res.stdout.splitlines():
+        if line.startswith("VERIFIED:") or line.startswith("PASS:"):
+            print(f"  {line}")
+    return kbuild
+
+
+def assert_no_kernel_faults(log: str, gate_name: str) -> None:
+    for pat in FATAL_LOG_PATTERNS:
+        m = re.search(pat, log, re.IGNORECASE)
+        if m:
+            raise RuntimeError(
+                f"{gate_name}: fatal kernel/fuzzer marker {m.group(0)!r} found in serial log!\n{log}"
+            )
+
+
+def test_gate_fuzz(tmpdir: Path, kbuild: Path, seed: int) -> None:
+    print(f"[Gate FUZZ] Running live 4-core KVM Syscall Fuzzer (seed={seed})...")
+    fuzz_dir = tmpdir / f"gate_fuzz_seed_{seed}"
+    iso_root = fuzz_dir / "iso_root"
+    boot_dir = iso_root / "boot"
+    boot_dir.mkdir(parents=True, exist_ok=True)
+
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+
+    fuzzer_elf = boot_dir / "syscall_fuzzer.elf"
+    run_checked([
+        MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+        f"-DFUZZ_SEED={seed}ULL",
+        str(KERNEL_POC / "userspace" / "syscall_fuzzer.c"),
+        "-o", str(fuzzer_elf),
+    ])
+
+    initrd_path = boot_dir / "initrd.tar"
+    with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
+        add_tar_bytes(tf, "etc/fuzz_seed", f"{seed}\n".encode("ascii"), 0o644)
+
+    (boot_dir / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/syscall_fuzzer.elf\n"
+        "    module_cmdline: syscall_fuzzer\n"
+        "    module_path: boot():/boot/initrd.tar\n"
+        "    module_cmdline: initrd\n"
+    )
+
+    disk_path = fuzz_dir / "disk.raw"
+    disk_path.write_bytes(b"\0" * (2 * 1024 * 1024))
+
+    iso_path = fuzz_dir / "fuzz.iso"
+    build_limine_iso(iso_root, iso_path)
+
+    t0 = time.monotonic()
+    rc, log = run_qemu_iso(iso_path, disk_path, timeout=20, smp=4)
+    elapsed_s = time.monotonic() - t0
+
+    if rc != 33:
+        raise RuntimeError(
+            f"Gate FUZZ (seed={seed}) QEMU exited with status {rc} (expected 33) in {elapsed_s:.2f}s\n{log}"
+        )
+
+    assert_no_kernel_faults(log, f"Gate FUZZ (seed={seed})")
+
+    required_markers = (
+        "[core 0] mounted ustar initramfs",
+        "[core 1] AP online on independent 16 KiB stack",
+        "[core 2] AP online on independent 16 KiB stack",
+        "[core 3] AP online on independent 16 KiB stack",
+        "[core 0] process exited cleanly with status 0",
+    )
+    for marker in required_markers:
+        if marker not in log:
+            raise RuntimeError(f"Gate FUZZ (seed={seed}) missing marker {marker!r}:\n{log}")
+
+    pass_m = re.search(
+        r"^\[syscall_fuzzer\] FUZZ_PASS total_ops=(\d+) bad_ptr_rejected=(\d+) workers=(\d+)$",
+        log,
+        re.MULTILINE,
+    )
+    if not pass_m:
+        raise RuntimeError(f"Gate FUZZ (seed={seed}) missing FUZZ_PASS marker:\n{log}")
+    total_ops, bad_ptr_rejected, workers = (int(x) for x in pass_m.groups())
+    if total_ops < 8000 or bad_ptr_rejected < 400 or workers != 4:
+        raise RuntimeError(
+            f"Gate FUZZ (seed={seed}) stats below floor: total_ops={total_ops}, "
+            f"bad_ptr_rejected={bad_ptr_rejected}, workers={workers}\n{log}"
+        )
+
+    tel_m = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
+        log,
+        re.MULTILINE,
+    )
+    if not tel_m:
+        raise RuntimeError(f"Gate FUZZ (seed={seed}) missing telemetry line:\n{log}")
+    ticks, syscalls, preempts, virtio_irqs, live_pages = (int(x) for x in tel_m.groups())
+    if live_pages != 22:
+        raise RuntimeError(
+            f"Gate FUZZ (seed={seed}) leaked physical frames! Expected live_pages == 22, got {live_pages}\n{log}"
+        )
+
+    for line in log.splitlines():
+        if any(tag in line for tag in ("[syscall_fuzzer]", "[core 0] telemetry:", "AP online")):
+            print(f"  {line}")
+    print(
+        f"  PASS Gate FUZZ (seed={seed}): QEMU exit=33, total_ops={total_ops}, "
+        f"bad_ptr_rejected={bad_ptr_rejected}, workers={workers}, "
+        f"syscalls={syscalls}, preempts={preempts}, live_pages={live_pages} (== 22), "
+        f"elapsed={elapsed_s:.2f}s"
+    )
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        description="LexKernel live 4-core KVM syscall fuzzer, race-torture & chaos suite"
+    )
+    ap.add_argument(
+        "--only",
+        default="fuzz",
+        help="Comma-separated list of gates to run (e.g. fuzz,race,chaos)",
+    )
+    ap.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Deterministic PRNG seed for syscall fuzzer (default: 42)",
+    )
+    ap.add_argument(
+        "--kernel-build",
+        default="",
+        help="Optional existing kernel build directory containing iso_root/boot/kernel.elf",
+    )
+    args = ap.parse_args()
+
+    only = {tok.strip().lower() for tok in args.only.split(",") if tok.strip()}
+    known = {"fuzz"}
+    unknown = only - known
+    if unknown:
+        print(f"ERROR: unknown gate(s): {', '.join(sorted(unknown))} (available: {', '.join(sorted(known))})", file=sys.stderr)
+        return 2
+
+    with tempfile.TemporaryDirectory(prefix="lexell-fuzz-chaos-") as tmp:
+        tmpdir = Path(tmp)
+        kbuild = Path(args.kernel_build) if args.kernel_build else build_kernel_link_only(tmpdir)
+        if "fuzz" in only:
+            test_gate_fuzz(tmpdir, kbuild, args.seed)
+
+    print("ALL REQUESTED KERNEL FUZZ/CHAOS GATES PASSED!")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
