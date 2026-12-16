@@ -8,6 +8,8 @@ A terminal program can write text and a few escape sequences to say “move the 
 
 For a tool that needs a resizable table, an editable field, and an interactive chart, the grid can be too restrictive. But writing a web frontend or tying the app to a desktop windowing API can be more machinery than the tool needs. LexUI takes the terminal's **program and display host** split and gives it an **HTML-like tree of elements**. It doesn't implement HTML, CSS, or JavaScript. It has its own small set of primitives for layout, text, input, scrolling, and drawing.
 
+X11 already let applications run on one machine and display on another. Its core protocol deals in windows, drawing, and input events; the application's toolkit generally owns widget layout. Display PostScript moved drawing to the display server by sending PostScript programs, but those programs described marks on the screen, not controls. LexUI moves the boundary up a level: the host knows that an element is a text field, not just where to draw its letters. That lets it edit text locally and expose the field to a test.
+
 ## An app is a program that speaks a protocol
 
 Say you're building a log viewer. Your program knows how to read logs, apply a filter, and decide what a selected row means. It describes a search field and a list of rows; the host decides where they fit, handles focus and the caret, and draws them. When the filter changes, the host sends an input event back to your program. Your program updates the result list. The [client SDK](lexui/client/lexui.lxl) compares the new view with the old one and sends changes rather than resending the whole tree.
@@ -20,7 +22,47 @@ flowchart LR
     host --> test[Headless test surface]
 ```
 
-The app doesn't need a windowing or graphics API. It can ask which rows are visible and build just those plus a buffer. And the host can move a caret or draw a chart crosshair immediately, without asking the app where to put it. The design rule is to keep application decisions in the app and put display work and latency-sensitive interactions in the host.
+### The host owns layout, not just drawing
+
+The app says **“fit the label to its text, let the filter field grow, and give the scrolling results the remaining height.”** It doesn't send a rectangle for each control. The host's [Clay-inspired layout engine](lexui/host/layout_clay.lxl) measures how wide things want to be, distributes the available width, wraps text at that width, then resolves heights and positions. Width comes before height because a label that fits on one line in a wide window might need three lines in a narrow one.
+
+When the window changes size, the host can lay out the tree it already has. The app doesn't have to recalculate coordinates or resend the tree. If the resize or scroll changes which rows are visible, the host can ask for that range; the app supplies those rows plus a small buffer. The same division lets the host move a caret or draw a chart crosshair without a round trip.
+
+### The host owns themes, too
+
+Switching from Obsidian to Nordic Paper changes the look of an app without restarting it or changing what it does. The host owns the [shared theme catalog](lexui/host/themes.lxl) and tells the app when the active theme changes. That gives every LexUI app the same way to switch themes instead of requiring each one to invent a light and dark palette. An app that defines its own chart colors or custom styles can update them from the selected palette.
+
+### What goes over the wire?
+
+Here's an illustrative exchange for a log viewer with a filter field and a result count. These are real operation names shown in readable form, not literal wire syntax: the [binary protocol](lexui/host/protocol_wire.lxl) batches operations into frames. Setup, styles, and fields unrelated to the example are omitted.
+
+```text
+App  → Host  Mount(id=10, parent=0,  kind=Box)                  // root column
+App  → Host  Mount(id=11, parent=10, kind=Input, width=Grow)
+App  → Host  Mount(id=12, parent=10, kind=Text,  width=Fit)
+App  → Host  PatchText(id=12, text="128 matches")
+
+             Host lays out and draws the tree.
+             User types “error”; host edits the field and moves the caret locally.
+
+Host → App   InputChanged(id=11, committed=false, text="error", editSeq=5)
+App  → Host  PatchText(id=12, text="3 matches")
+```
+
+The edit event describes the field's value, not just a key press. The app decides what `error` means and updates the count. The host keeps the input and its caret as they are; the unchanged controls don't need to be mounted again.
+
+A large result list adds another kind of exchange. The app describes the list's size, but the host knows how many rows actually fit:
+
+```text
+App  → Host  Mount(id=13, parent=10, kind=Scroll, height=Grow)
+App  → Host  PatchScroll(id=13, totalItems=1000000, rowHPt=24)
+Host → App   VirtualRange(scrollId=13, firstRow=0, visibleCount=20, overscan=20)
+App  → Host  Mount(id=100, parent=13, kind=Text, height=Fixed(24))  // row 0
+App  → Host  PatchText(id=100, text="09:41 Service started")
+             … remaining rows in the requested range …
+```
+
+Here the app builds rows 0–39, not a million elements. As the viewport moves, the host reports the new range and the app can keep the overlapping rows and send just the changes.
 
 ![Taskman showing a vector CPU chart, process table, and a row detail drawer](lexell/docs/lexui/taskman-cpu-scrubbed.png)
 
