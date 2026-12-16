@@ -479,7 +479,7 @@ static uint32_t detect_cache_mb(void) {
     }
     if (total_mb == 0) return 16U;
     uint64_t max_mb = 64ULL;
-    if (total_mb > 1280ULL) max_mb = 256ULL;
+    if (total_mb > 1152ULL) max_mb = 256ULL;
     else if (total_mb > 640ULL) max_mb = 128ULL;
     uint64_t target = total_mb / 4ULL; /* up to 25% of pool/guest RAM */
     if (free_mb > 8ULL && target > free_mb / 2ULL) target = free_mb / 2ULL;
@@ -652,6 +652,30 @@ static uint8_t *cache_get_ex(uint64_t blk, int for_write, int is_meta, int skip_
     if (slot >= 0) {
         G.cache_hits++;
         struct cache_slot_meta *m = &G.cache_meta[slot];
+        if (for_write && m->pin_count > 0) {
+            /* Pinned SHARE_RO frame is mapped directly via PTE_EXT_RO into live
+             * processes; never mutate it in-place. Detach from block hash while
+             * keeping valid=1 & pin_count>0 so it is never evicted or reused. */
+            int32_t nslot = alloc_cache_slot();
+            if (nslot < 0) return NULL;
+            uint8_t *nbuf = slot_ptr((uint32_t)nslot);
+            if (!skip_read) memcpy(nbuf, slot_ptr((uint32_t)slot), 4096);
+            cache_hash_remove((uint32_t)slot, blk);
+            clear_slot_dirty(m);
+            m->blk_no = UINT64_MAX;
+            m->is_meta = 0;
+            struct cache_slot_meta *nm = &G.cache_meta[nslot];
+            nm->blk_no = blk;
+            nm->valid = 1;
+            nm->dirty = 0;
+            mark_slot_dirty(nm);
+            nm->is_meta = (uint8_t)(is_meta ? 1 : 0);
+            nm->ref_bit = 1;
+            nm->pin_count = 0;
+            G.valid_slots++;
+            cache_hash_insert((uint32_t)nslot, blk);
+            return nbuf;
+        }
         m->ref_bit = 1;
         if (for_write) mark_slot_dirty(m);
         if (is_meta) m->is_meta = 1;
@@ -1113,7 +1137,8 @@ static void ext4_idx_set(uint8_t *ei, uint32_t lblk, uint64_t leaf) {
     put16(ei, 10, 0);
 }
 
-static uint64_t extent_lookup_node(const uint8_t *hdr, uint32_t lblk) {
+static uint64_t extent_lookup_node_span(const uint8_t *hdr, uint32_t lblk, uint32_t *out_run) {
+    *out_run = 1U;
     if (get16(hdr, 0) != EXT4_EXT_MAGIC) return 0;
     uint16_t entries = get16(hdr, 2);
     uint16_t depth = get16(hdr, 6);
@@ -1121,9 +1146,15 @@ static uint64_t extent_lookup_node(const uint8_t *hdr, uint32_t lblk) {
         for (uint16_t i = 0; i < entries; i++) {
             const uint8_t *ee = hdr + 12 + (size_t)i * 12;
             uint32_t eb = get32(ee, 0);
-            uint16_t el = get16(ee, 4) & 0x7fffU; /* handle unwritten mask cleanly */
-            if (lblk >= eb && lblk < eb + el) {
-                if (get16(ee, 4) > 32768U) return 0; /* unwritten extent reads zero */
+            uint16_t raw_el = get16(ee, 4);
+            uint16_t el = raw_el & 0x7fffU; /* handle unwritten mask cleanly */
+            if (lblk < eb) {
+                *out_run = eb - lblk;
+                return 0;
+            }
+            if (lblk < eb + el) {
+                *out_run = (eb + el) - lblk;
+                if (raw_el > 32768U) return 0; /* unwritten extent reads zero */
                 return ext4_extent_pblk(ee) + (lblk - eb);
             }
         }
@@ -1138,14 +1169,15 @@ static uint64_t extent_lookup_node(const uint8_t *hdr, uint32_t lblk) {
     if (best < 0) return 0;
     uint64_t child = ext4_idx_leaf(hdr + 12 + (size_t)best * 12);
     const uint8_t *cb = blk_get_ro(child);
-    return cb ? extent_lookup_node(cb, lblk) : 0;
+    return cb ? extent_lookup_node_span(cb, lblk, out_run) : 0;
 }
 
-static uint64_t inode_get_block(const uint8_t *inop, uint32_t lblk) {
+static uint64_t inode_get_block_span(const uint8_t *inop, uint32_t lblk, uint32_t *out_run) {
     uint32_t iflags = get32(inop, 0x20);
     if (iflags & EXT4_EXTENTS_FL) {
-        return extent_lookup_node(inop + 0x28, lblk);
+        return extent_lookup_node_span(inop + 0x28, lblk, out_run);
     }
+    *out_run = 1U;
     if (lblk < 12U) return get32(inop, 0x28 + lblk * 4U);
     lblk -= 12U;
     if (lblk < 1024U) {
@@ -1166,6 +1198,11 @@ static uint64_t inode_get_block(const uint8_t *inop, uint32_t lblk) {
         return b2 ? get32(b2, (lblk % 1024U) * 4U) : 0;
     }
     return 0;
+}
+
+static uint64_t inode_get_block(const uint8_t *inop, uint32_t lblk) {
+    uint32_t run = 1U;
+    return inode_get_block_span(inop, lblk, &run);
 }
 
 static void inode_add_i_blocks(uint8_t *inop, int64_t delta_4k) {
@@ -2413,6 +2450,8 @@ static void cache_prefetch_range(const uint8_t *inop, uint64_t off, uint64_t len
     uint32_t lblk_end   = (uint32_t)((off + len - 1ULL) / 4096ULL);
     uint32_t cur = lblk_start;
     uint32_t total_fetched = 0U;
+    uint32_t span_base = 0U, span_end = 0U;
+    uint64_t span_pblk = 0ULL;
     while (cur <= lblk_end && total_fetched < max_misses) {
         uint64_t miss_blks[MAX_BLK_BATCH];
         int32_t  miss_slots[MAX_BLK_BATCH];
@@ -2422,7 +2461,13 @@ static void cache_prefetch_range(const uint8_t *inop, uint64_t off, uint64_t len
         uint32_t rem_budget = max_misses - total_fetched;
         int batch_lim = rem_budget < (uint32_t)MAX_BLK_BATCH ? (int)rem_budget : MAX_BLK_BATCH;
         while (cur <= lblk_end && n < batch_lim) {
-            uint64_t pblk = inode_get_block(inop, cur);
+            if (cur >= span_end) {
+                uint32_t run = 1U;
+                span_pblk = inode_get_block_span(inop, cur, &run);
+                span_base = cur;
+                span_end  = cur + (run > 0U ? run : 1U);
+            }
+            uint64_t pblk = span_pblk ? (span_pblk + (uint64_t)(cur - span_base)) : 0ULL;
             cur++;
             if (!pblk || cache_lookup_slot(pblk) >= 0) continue;
             int dup = 0;
@@ -2509,12 +2554,20 @@ static int op_read_ino(uint32_t ino, uint64_t off, uint64_t len, uint8_t *dst, u
     }
 
     uint64_t done = 0;
+    uint32_t r_span_base = 0U, r_span_end = 0U;
+    uint64_t r_span_pblk = 0ULL;
     while (done < len) {
         uint32_t lblk = (uint32_t)((off + done) / 4096ULL);
         size_t boff = (size_t)((off + done) & 4095ULL);
         size_t step = 4096U - boff;
         if (step > (size_t)(len - done)) step = (size_t)(len - done);
-        uint64_t pblk = inode_get_block(inop, lblk);
+        if (lblk < r_span_base || lblk >= r_span_end) {
+            uint32_t run = 1U;
+            r_span_pblk = inode_get_block_span(inop, lblk, &run);
+            r_span_base = lblk;
+            r_span_end  = lblk + (run > 0U ? run : 1U);
+        }
+        uint64_t pblk = r_span_pblk ? (r_span_pblk + (uint64_t)(lblk - r_span_base)) : 0ULL;
         if (!pblk) {
             memset(dst + done, 0, step);
         } else {
@@ -3766,7 +3819,7 @@ static void handle_request_inner(
         if ((get16(inop, 0) & EXT2_S_IFMT) == EXT2_S_IFDIR) { hdr->resp_status = -EISDIR; return; }
         uint64_t fsz = inode_get_size(inop);
         uint32_t npages = (uint32_t)(hdr->length / 4096ULL);
-        if (npages > 512U) npages = 512U;
+        if (npages > 4096U) npages = 4096U;
         uint64_t pin_cap = (uint64_t)G.num_slots * 3ULL / 4ULL;
         if (npages >= 2U && hdr->offset < fsz && G.pinned_ro_pages < pin_cap) {
             uint64_t read_len = (uint64_t)npages * 4096ULL;
@@ -3779,25 +3832,43 @@ static void handle_request_inner(
             }
         }
         uint64_t *out_vas = (uint64_t *)data_buf;
+        uint32_t g_span_base = 0U, g_span_end = 0U;
+        uint64_t g_span_pblk = 0ULL;
         for (uint32_t i = 0; i < npages; i++) {
             uint64_t foff = hdr->offset + (uint64_t)i * 4096ULL;
             if (foff >= fsz) {
                 out_vas[i] = 0ULL;
                 continue;
             }
-            uint64_t pblk = inode_get_block(inop, (uint32_t)(foff / 4096ULL));
+            uint32_t lblk = (uint32_t)(foff / 4096ULL);
+            if (lblk < g_span_base || lblk >= g_span_end) {
+                uint32_t run = 1U;
+                g_span_pblk = inode_get_block_span(inop, lblk, &run);
+                g_span_base = lblk;
+                g_span_end  = lblk + (run > 0U ? run : 1U);
+            }
+            uint64_t pblk = g_span_pblk ? (g_span_pblk + (uint64_t)(lblk - g_span_base)) : 0ULL;
             if (!pblk) {
                 out_vas[i] = 0ULL;
                 continue;
             }
             int32_t existing = cache_lookup_slot(pblk);
-            if ((existing < 0 || G.cache_meta[existing].pin_count == 0) && G.pinned_ro_pages >= pin_cap) {
-                hdr->resp_status = -ENOMEM;
-                return;
+            if (existing >= 0) {
+                struct cache_slot_meta *m = &G.cache_meta[existing];
+                if (m->pin_count == 0) {
+                    if (G.pinned_ro_pages >= pin_cap) { hdr->resp_status = -ENOMEM; return; }
+                    G.pinned_ro_pages++;
+                }
+                m->pin_count++;
+                m->ref_bit = 1;
+                G.cache_hits++;
+                out_vas[i] = (uint64_t)(uintptr_t)slot_ptr((uint32_t)existing);
+            } else {
+                if (G.pinned_ro_pages >= pin_cap) { hdr->resp_status = -ENOMEM; return; }
+                uint8_t *slot_va = blk_get_ro_pin(pblk);
+                if (!slot_va) { hdr->resp_status = -ENOMEM; return; }
+                out_vas[i] = (uint64_t)(uintptr_t)slot_va;
             }
-            uint8_t *slot_va = blk_get_ro_pin(pblk);
-            if (!slot_va) { hdr->resp_status = -ENOMEM; return; }
-            out_vas[i] = (uint64_t)(uintptr_t)slot_va;
         }
         hdr->resp_data_len = npages * 8U;
         break;

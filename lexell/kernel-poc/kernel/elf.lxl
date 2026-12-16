@@ -888,6 +888,14 @@ fn mapElfSegments(
             let fileEndPage = (pVaddr + pFilesz + (pmm.PAGE_SIZE - 1)) & pmm.PAGE_MASK
             var pageVa = pVaddr & pmm.PAGE_MASK
             while pageVa < segEndPage {
+                if (pFlags & PF_W) != 0 && pageVa >= fileEndPage &&
+                   (pageVa & (vm.HUGE_PAGE_SIZE - 1)) == 0 && (segEndPage - pageVa) >= vm.HUGE_PAGE_SIZE &&
+                   vm.isUserRangeUnmapped(pm, userCr3, pageVa, pageVa + vm.HUGE_PAGE_SIZE) {
+                    match vm.mapDemandPd2M(pool, pm, userCr3, pageVa, demandFlags) {
+                        Ok(_)  { pageVa += vm.HUGE_PAGE_SIZE; continue }
+                        Err(_) {}
+                    }
+                }
                 match vm.lookupUserPage(pm, userCr3, pageVa) {
                     Some(existingPhys) {
                         match vm.mapUserPage(pool, pm, userCr3, pageVa, existingPhys, pteFlags | vm.PTE_WRITABLE) {
@@ -1536,4 +1544,434 @@ pub fn patchAuxvCreds(pm: arch.PhysMapper, cr3: u64, initialRsp: u64, uid: u32, 
         else if k == AT_EGID { pageWords[w + 1] = u64(egid) }
         w += 2
     }
+}
+
+// =========================================================================
+// Zero-Copy SHARE_RO (PTE_EXT_RO) ELF64 loader backed by LexFS page dir
+// =========================================================================
+
+pub fn freeExecDir(pool: mut &pmm.FramePool, pm: arch.PhysMapper, dirPhys: u64) {
+    if dirPhys == 0 { return }
+    let dir = pm.sliceMut[u64](dirPhys, 512)
+    let totalPages = int(dir[510])
+    let leafCount = (totalPages + 511) >> 9
+    let lim = if leafCount > 256 { 256 } else { leafCount }
+    for i in 0..lim {
+        if dir[i] != 0 {
+            pool.freeFrame(pm, dir[i])
+            dir[i] = 0
+        }
+    }
+    pool.freeFrame(pm, dirPhys)
+}
+
+pub fn computeZeroCopyFetchLen(page0: &[byte], fileSize: u64): u64 {
+    var eType: u16      = 0
+    var eEntry: u64     = 0
+    var ePhoff: u64     = 0
+    var ePhentsize: u16 = 0
+    var ePhnum: u16     = 0
+    if validateElfHeader(page0, mut &eType, mut &eEntry, mut &ePhoff, mut &ePhentsize, mut &ePhnum) != 0 {
+        return 0
+    }
+    if ePhnum == 0 { return 0 }
+    let phBytes = u64(ePhnum) * u64(ePhentsize)
+    if ePhoff > 4096 || phBytes > 4096 - ePhoff {
+        return fileSize
+    }
+    var maxEnd: u64 = ePhoff + phBytes
+    for i in 0..int(ePhnum) {
+        let phOff = int(ePhoff) + i * int(ePhentsize)
+        let pType = readU32LE(page0, phOff + 0)
+        if pType == PT_LOAD || pType == PT_INTERP {
+            let pOffset = readU64LE(page0, phOff + 8)
+            let pFilesz = readU64LE(page0, phOff + 32)
+            if pFilesz > 0 {
+                if pOffset > fileSize || pFilesz > fileSize - pOffset {
+                    return fileSize
+                }
+                let segEnd = pOffset + pFilesz
+                if segEnd > maxEnd { maxEnd = segEnd }
+            }
+        }
+    }
+    if maxEnd > fileSize || maxEnd == 0 { return fileSize }
+    return maxEnd
+}
+
+fn getDirPagePhys(pm: arch.PhysMapper, dirPhys: u64, fetchPages: int, pageIdx: int): u64 {
+    if dirPhys == 0 || pageIdx < 0 || pageIdx >= fetchPages { return 0 }
+    let leafIdx = pageIdx >> 9
+    if leafIdx >= 256 { return 0 }
+    let dir = pm.sliceMut[u64](dirPhys, 512)
+    let leafPhys = dir[leafIdx]
+    if leafPhys == 0 { return 0 }
+    let leaf = pm.sliceMut[u64](leafPhys, 512)
+    return leaf[pageIdx & 511]
+}
+
+fn readDirBytes(
+    pm: arch.PhysMapper, dirPhys: u64, fetchPages: int, fileSize: u64,
+    fileOff: u64, dst: mut &[byte]
+): bool {
+    let want = len(dst)
+    if want == 0 { return true }
+    if fileOff > fileSize || u64(want) > fileSize - fileOff { return false }
+    var copied = 0
+    while copied < want {
+        let curOff = fileOff + u64(copied)
+        let pIdx   = int(curOff >> 12)
+        let pOff   = int(curOff & 0xfff)
+        let rem    = want - copied
+        let step   = if rem < (4096 - pOff) { rem } else { 4096 - pOff }
+        let phys   = getDirPagePhys(pm, dirPhys, fetchPages, pIdx)
+        if phys != 0 {
+            let src = pm.sliceMut[byte](phys, 4096)
+            for b in 0..step { dst[copied + b] = src[pOff + b] }
+        } else {
+            for b in 0..step { dst[copied + b] = 0 }
+        }
+        copied += step
+    }
+    return true
+}
+
+pub fn extractInterpPathFromDir(
+    pm: arch.PhysMapper, dirPhys: u64, fetchPages: int, fileSize: u64, outBuf: mut &[byte]
+): int {
+    var ehdr: [64]byte = [0; 64]
+    if !readDirBytes(pm, dirPhys, fetchPages, fileSize, 0, mut &ehdr) { return -1 }
+    var eType: u16      = 0
+    var eEntry: u64     = 0
+    var ePhoff: u64     = 0
+    var ePhentsize: u16 = 0
+    var ePhnum: u16     = 0
+    let hdrErr = validateElfHeader(&ehdr, mut &eType, mut &eEntry, mut &ePhoff, mut &ePhentsize, mut &ePhnum)
+    if hdrErr != 0 { return -int(hdrErr) }
+    var phdr: [56]byte = [0; 56]
+    for i in 0..int(ePhnum) {
+        let phOff = ePhoff + u64(i) * u64(ePhentsize)
+        if !readDirBytes(pm, dirPhys, fetchPages, fileSize, phOff, mut &phdr) { return -5 }
+        if readU32LE(&phdr, 0) == PT_INTERP {
+            let pOffset = readU64LE(&phdr, 8)
+            let pFilesz = readU64LE(&phdr, 32)
+            if pFilesz > fileSize || pOffset > fileSize - pFilesz { return -6 }
+            let cap = len(outBuf)
+            let readN = if pFilesz > u64(cap) { cap } else { int(pFilesz) }
+            if !readDirBytes(pm, dirPhys, fetchPages, fileSize, pOffset, mut &outBuf[0..readN]) { return -6 }
+            var slen = 0
+            while slen < readN && outBuf[slen] != 0 { slen += 1 }
+            if slen == cap && pFilesz > u64(cap) { return -7 }
+            if slen < cap { outBuf[slen] = 0 }
+            return slen
+        }
+    }
+    return 0
+}
+
+fn mapZeroCopyPureDemand(
+    pool: mut &pmm.FramePool, pm: arch.PhysMapper, userCr3: u64,
+    startVa: u64, endVa: u64, demandFlags: u64,
+    lastPdKey: mut &u64, lastPtPhys: mut &u64
+): bool {
+    var va = startVa
+    while va < endVa {
+        if (va & (vm.HUGE_PAGE_SIZE - 1)) == 0 && (endVa - va) >= vm.HUGE_PAGE_SIZE &&
+           vm.isUserRangeUnmapped(pm, userCr3, va, va + vm.HUGE_PAGE_SIZE) {
+            match vm.mapDemandPd2M(pool, pm, userCr3, va, demandFlags) {
+                Ok(_)  { va += vm.HUGE_PAGE_SIZE; lastPdKey = ~u64(0); lastPtPhys = 0; continue }
+                Err(_) {}
+            }
+        }
+        if vm.lookupUserPteRawFast(pm, userCr3, va, lastPdKey, lastPtPhys).isNone() {
+            match vm.mapDemandPageFast(pool, pm, userCr3, va, demandFlags, lastPdKey, lastPtPhys) {
+                Ok(_)  {}
+                Err(_) { return false }
+            }
+        }
+        va += pmm.PAGE_SIZE
+    }
+    return true
+}
+
+fn mapElfSegmentsZeroCopy(
+    pool: mut &pmm.FramePool, pm: arch.PhysMapper, userCr3: u64,
+    dirPhys: u64, fetchPages: int, fileSize: u64, baseBias: u64,
+    ePhoff: u64, ePhentsize: u16, ePhnum: u16
+): Result[MappedElf, u32] {
+    var highestBrk: u64    = 0
+    var phdrUserVaddr: u64 = 0
+    var ptPhdrVaddr: u64   = 0
+    var lastPdKey: u64     = ~u64(0)
+    var lastPtPhys: u64    = 0
+    var phdr: [56]byte     = [0; 56]
+    let fetchLimitBytes    = u64(fetchPages) * pmm.PAGE_SIZE
+
+    for i in 0..int(ePhnum) {
+        let phOff = ePhoff + u64(i) * u64(ePhentsize)
+        if !readDirBytes(pm, dirPhys, fetchPages, fileSize, phOff, mut &phdr) { return Err(5) }
+        let pType = readU32LE(&phdr, 0)
+        if pType == PT_PHDR {
+            ptPhdrVaddr = readU64LE(&phdr, 16) + baseBias
+            continue
+        }
+        if pType != PT_LOAD { continue }
+        let pFlags  = readU32LE(&phdr, 4)
+        let pOffset = readU64LE(&phdr, 8)
+        let pVaddr  = readU64LE(&phdr, 16) + baseBias
+        let pFilesz = readU64LE(&phdr, 32)
+        let pMemsz  = readU64LE(&phdr, 40)
+
+        if pFilesz > pMemsz || pOffset > fileSize || pFilesz > fileSize - pOffset {
+            return Err(6)
+        }
+        if pFilesz > 0 && pOffset + pFilesz > fetchLimitBytes {
+            return Err(6)
+        }
+        if ePhoff >= pOffset && (ePhoff + u64(ePhnum) * u64(ePhentsize)) <= (pOffset + pFilesz) {
+            phdrUserVaddr = pVaddr + (ePhoff - pOffset)
+        }
+        let segEndPage = (pVaddr + pMemsz + (pmm.PAGE_SIZE - 1)) & pmm.PAGE_MASK
+        if segEndPage > highestBrk { highestBrk = segEndPage }
+        if pMemsz == 0 { continue }
+
+        let isW = (pFlags & PF_W) != 0
+        var pteFlags: u64 = 0
+        if isW { pteFlags |= vm.PTE_WRITABLE }
+        if (pFlags & PF_X) == 0 { pteFlags |= vm.PTE_NX }
+        var demandFlags: u64 = vm.PTE_DEMAND
+        if isW { demandFlags |= vm.PTE_DEMAND_W }
+        if (pFlags & PF_X) == 0 { demandFlags |= vm.PTE_DEMAND_NX }
+
+        let segStartPage = pVaddr & pmm.PAGE_MASK
+        let fileEndVa    = pVaddr + pFilesz
+        let fileEndPage  = (fileEndVa + (pmm.PAGE_SIZE - 1)) & pmm.PAGE_MASK
+        let aligned      = (pVaddr & 0xfff) == (pOffset & 0xfff)
+        let fBasePage    = pOffset >> 12
+
+        var pageVa = segStartPage
+        while pageVa < fileEndPage {
+            let existingOpt = vm.lookupUserPteRawFast(pm, userCr3, pageVa, mut &lastPdKey, mut &lastPtPhys)
+            if !isW && aligned && existingOpt.isNone() {
+                let needsTailZero = pMemsz > pFilesz && (fileEndVa & 0xfff) != 0 && pageVa == (fileEndVa & pmm.PAGE_MASK)
+                if !needsTailZero {
+                    let fPageIdx = int(fBasePage + ((pageVa - segStartPage) >> 12))
+                    let srcPhys  = getDirPagePhys(pm, dirPhys, fetchPages, fPageIdx)
+                    if srcPhys != 0 {
+                        match vm.mapUserPageFast(pool, pm, userCr3, pageVa, srcPhys, pteFlags | vm.PTE_EXT_RO, mut &lastPdKey, mut &lastPtPhys) {
+                            Ok(_)  { pageVa += pmm.PAGE_SIZE; continue }
+                            Err(_) { return Err(7) }
+                        }
+                    } else {
+                        match vm.mapDemandPageFast(pool, pm, userCr3, pageVa, demandFlags, mut &lastPdKey, mut &lastPtPhys) {
+                            Ok(_)  { pageVa += pmm.PAGE_SIZE; continue }
+                            Err(_) { return Err(7) }
+                        }
+                    }
+                }
+            }
+            if isW && aligned && existingOpt.isNone() && pageVa >= pVaddr && (pageVa + pmm.PAGE_SIZE) <= fileEndVa {
+                let fPageIdx = int(fBasePage + ((pageVa - segStartPage) >> 12))
+                let srcPhys  = getDirPagePhys(pm, dirPhys, fetchPages, fPageIdx)
+                let nf = match pool.allocOrder(pm, 0) {
+                    Some(f) { f }
+                    None    { return Err(7) }
+                }
+                let dstW = pm.sliceMut[u64](nf, 512)
+                if srcPhys != 0 {
+                    let srcW = pm.sliceMut[u64](srcPhys, 512)
+                    for w in 0..512 { dstW[w] = srcW[w] }
+                } else {
+                    for w in 0..512 { dstW[w] = 0 }
+                }
+                match vm.mapUserPageFast(pool, pm, userCr3, pageVa, nf, pteFlags, mut &lastPdKey, mut &lastPtPhys) {
+                    Ok(_)  { pageVa += pmm.PAGE_SIZE; continue }
+                    Err(_) { pool.freeFrame(pm, nf); return Err(7) }
+                }
+            }
+
+            var dstPhys: u64 = 0
+            match existingOpt {
+                Some(e1) {
+                    if (e1 & vm.PTE_PRESENT) != 0 {
+                        let mergedFlags = (e1 & vm.PTE_WRITABLE) | (pteFlags & vm.PTE_WRITABLE) | ((e1 & vm.PTE_NX) & (pteFlags & vm.PTE_NX))
+                        if (e1 & vm.PTE_EXT_RO) != 0 {
+                            let nf = match pool.allocOrder(pm, 0) {
+                                Some(f) { f }
+                                None    { return Err(7) }
+                            }
+                            let srcW = pm.sliceMut[u64](e1 & vm.PTE_ADDR_MASK, 512)
+                            let dstW = pm.sliceMut[u64](nf, 512)
+                            for w in 0..512 { dstW[w] = srcW[w] }
+                            match vm.mapUserPageFast(pool, pm, userCr3, pageVa, nf, mergedFlags, mut &lastPdKey, mut &lastPtPhys) {
+                                Ok(_)  { dstPhys = nf }
+                                Err(_) { pool.freeFrame(pm, nf); return Err(7) }
+                            }
+                        } else {
+                            dstPhys = e1 & vm.PTE_ADDR_MASK
+                            match vm.mapUserPageFast(pool, pm, userCr3, pageVa, dstPhys, mergedFlags, mut &lastPdKey, mut &lastPtPhys) {
+                                Ok(_)  {}
+                                Err(_) { return Err(7) }
+                            }
+                        }
+                    } else {
+                        let nf = match pool.allocZeroed(pm) {
+                            Some(f) { f }
+                            None    { return Err(7) }
+                        }
+                        match vm.mapUserPageFast(pool, pm, userCr3, pageVa, nf, pteFlags, mut &lastPdKey, mut &lastPtPhys) {
+                            Ok(_)  { dstPhys = nf }
+                            Err(_) { pool.freeFrame(pm, nf); return Err(7) }
+                        }
+                    }
+                }
+                None {
+                    let nf = match pool.allocZeroed(pm) {
+                        Some(f) { f }
+                        None    { return Err(7) }
+                    }
+                    match vm.mapUserPageFast(pool, pm, userCr3, pageVa, nf, pteFlags, mut &lastPdKey, mut &lastPtPhys) {
+                        Ok(_)  { dstPhys = nf }
+                        Err(_) { pool.freeFrame(pm, nf); return Err(7) }
+                    }
+                }
+            }
+            let copyStartVa = if pageVa < pVaddr { pVaddr } else { pageVa }
+            let copyEndVa   = if pageVa + pmm.PAGE_SIZE > fileEndVa { fileEndVa } else { pageVa + pmm.PAGE_SIZE }
+            if copyEndVa > copyStartVa {
+                let dstOff  = int(copyStartVa - pageVa)
+                let copyLen = int(copyEndVa - copyStartVa)
+                let srcOff  = pOffset + (copyStartVa - pVaddr)
+                let dstB    = pm.sliceMut[byte](dstPhys, 4096)
+                if !readDirBytes(pm, dirPhys, fetchPages, fileSize, srcOff, mut &dstB[dstOff..(dstOff + copyLen)]) {
+                    return Err(8)
+                }
+            }
+            pageVa += pmm.PAGE_SIZE
+        }
+
+        if fileEndPage < segEndPage {
+            if !mapZeroCopyPureDemand(pool, pm, userCr3, fileEndPage, segEndPage, demandFlags, mut &lastPdKey, mut &lastPtPhys) {
+                return Err(7)
+            }
+        }
+    }
+
+    if phdrUserVaddr == 0 { phdrUserVaddr = ptPhdrVaddr }
+    return Ok(MappedElf{phdrUserVaddr: phdrUserVaddr, highestBrk: highestBrk})
+}
+
+fn minElfLoadVaddrFromDir(
+    pm: arch.PhysMapper, dirPhys: u64, fetchPages: int, fileSize: u64,
+    ePhoff: u64, ePhentsize: u16, ePhnum: u16
+): u64 {
+    var minVa: u64 = ~u64(0)
+    var phdr: [56]byte = [0; 56]
+    for i in 0..int(ePhnum) {
+        let phOff = ePhoff + u64(i) * u64(ePhentsize)
+        if !readDirBytes(pm, dirPhys, fetchPages, fileSize, phOff, mut &phdr) { break }
+        if readU32LE(&phdr, 0) == PT_LOAD {
+            let va = readU64LE(&phdr, 16)
+            if va < minVa { minVa = va }
+        }
+    }
+    return minVa
+}
+
+pub fn loadZeroCopyElf(
+    pool: mut &pmm.FramePool, pm: arch.PhysMapper, kernelCr3: u64,
+    dirPhys: u64, fetchPages: int, fileSize: u64,
+    hasInterp: bool, interpImage: &[byte],
+    argvBuf: &[byte], argvLens: &[u16], argc: int,
+    envpBuf: &[byte], envpLens: &[u16], envc: int,
+    randSeed: u64, execCachePhys: mut &u64,
+    vdsoVvarPhys: u64, vdsoCodePhys: u64
+): Result[LoadedElf, &str] {
+    var ehdr: [64]byte = [0; 64]
+    if !readDirBytes(pm, dirPhys, fetchPages, fileSize, 0, mut &ehdr) {
+        return Err(elfErrMsg(1))
+    }
+    var mainType: u16      = 0
+    var mainEntry: u64     = 0
+    var mainPhoff: u64     = 0
+    var mainPhentsize: u16 = 0
+    var mainPhnum: u16     = 0
+    let mainErr = validateElfHeader(&ehdr, mut &mainType, mut &mainEntry, mut &mainPhoff, mut &mainPhentsize, mut &mainPhnum)
+    if mainErr != 0 { return Err(elfErrMsg(mainErr)) }
+
+    var interpType: u16      = 0
+    var interpEntry: u64     = 0
+    var interpPhoff: u64     = 0
+    var interpPhentsize: u16 = 0
+    var interpPhnum: u16     = 0
+    var interpBias: u64      = 0
+    if hasInterp {
+        let interpErr = validateElfHeader(
+            interpImage, mut &interpType, mut &interpEntry, mut &interpPhoff, mut &interpPhentsize, mut &interpPhnum
+        )
+        if interpErr != 0 { return Err(elfErrMsg(interpErr)) }
+        let minInterpVa = minElfLoadVaddr(interpImage, interpPhoff, interpPhentsize, interpPhnum)
+        interpBias = if interpType == ET_DYN && (interpEntry < INTERP_BASE || minInterpVa < INTERP_BASE) { INTERP_BASE } else { 0 }
+    }
+
+    let minMainVa = minElfLoadVaddrFromDir(pm, dirPhys, fetchPages, fileSize, mainPhoff, mainPhentsize, mainPhnum)
+    let mainBias: u64 = if mainType == ET_DYN && (mainEntry < PIE_BASE || minMainVa < PIE_BASE) { PIE_BASE } else { 0 }
+
+    let userCr3 = match vm.newUserPml4(pool, pm, kernelCr3) {
+        Ok(c)  { c }
+        Err(_) { return Err(elfErrMsg(7)) }
+    }
+
+    var mainMapped = MappedElf{phdrUserVaddr: 0, highestBrk: 0}
+    match mapElfSegmentsZeroCopy(pool, pm, userCr3, dirPhys, fetchPages, fileSize, mainBias, mainPhoff, mainPhentsize, mainPhnum) {
+        Ok(m)     { mainMapped = m }
+        Err(code) { let _ = vm.freeUserAddressSpace(pool, pm, userCr3); return Err(elfErrMsg(code)) }
+    }
+
+    if hasInterp {
+        let execCachePtr = arch.addrOf[u64](execCachePhys)
+        let interpHitSlot = findExecCacheSlot(pool, pm, execCachePtr, interpImage, interpBias)
+        match mapElfSegments(pool, pm, userCr3, interpImage, interpBias, interpPhoff, interpPhentsize, interpPhnum, interpHitSlot >= 0) {
+            Ok(_)     {}
+            Err(code) { let _ = vm.freeUserAddressSpace(pool, pm, userCr3); return Err(elfErrMsg(code)) }
+        }
+        if interpHitSlot >= 0 {
+            if !mapExecCacheSlotPages(pool, pm, userCr3, execCachePtr, interpHitSlot) {
+                let _ = vm.freeUserAddressSpace(pool, pm, userCr3)
+                return Err(elfErrMsg(7))
+            }
+        } else if execCachePtr != 0 && pool.refBase != 0 {
+            tryCacheElfRoPages(pool, pm, userCr3, interpImage, interpBias, interpPhoff, interpPhentsize, interpPhnum, execCachePtr)
+        }
+    }
+
+    var vdsoVa: u64 = 0
+    if vdsoVvarPhys != 0 && vdsoCodePhys != 0 {
+        if !mapVdsoPages(pool, pm, userCr3, vdsoVvarPhys, vdsoCodePhys) {
+            let _ = vm.freeUserAddressSpace(pool, pm, userCr3)
+            return Err(elfErrMsg(7))
+        }
+        vdsoVa = VDSO_CODE_VA
+    }
+
+    var topPagePhys: u64 = 0
+    match allocUserStack(pool, pm, userCr3) {
+        Some(p) { topPagePhys = p }
+        None    { let _ = vm.freeUserAddressSpace(pool, pm, userCr3); return Err(elfErrMsg(9)) }
+    }
+
+    let initialRsp = buildMuslStackTopPageArgvEnvp(
+        pm, topPagePhys, USER_STACK_TOP,
+        argvBuf, argvLens, argc, envpBuf, envpLens, envc,
+        hasInterp, interpBias,
+        mainMapped.phdrUserVaddr, u64(mainPhentsize), u64(mainPhnum),
+        mainEntry + mainBias, randSeed, vdsoVa
+    )
+
+    return Ok(LoadedElf{
+        cr3: userCr3,
+        entryRip: if hasInterp { interpEntry + interpBias } else { mainEntry + mainBias },
+        initialRsp: initialRsp,
+        initialBrk: mainMapped.highestBrk
+    })
 }

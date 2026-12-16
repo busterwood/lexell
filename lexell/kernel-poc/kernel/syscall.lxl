@@ -386,6 +386,7 @@ fn prepareLexFsExecve(
     let bufPhys = reqRo.arg1
     let pages   = int(reqRo.arg2)
     let isize   = int(reqRo.length)
+    let isZc    = reqRo.phase == 4
     let prevScPhys = reqRo.arg0
     let prevArgc   = int(reqRo.dirfd2Ino)
     let prevEnvc   = int(reqRo.mode)
@@ -396,13 +397,26 @@ fn prepareLexFsExecve(
     var outScPhys: u64 = 0
     var outArgc = 0
     var outEnvc = 0
-    let st = proc.prepareLexFsExecveFromBuf(
-        core, pm, cIdx, lid, &relBuf[0..rLen], bufPhys, isize, cr3,
-        prevScPhys, prevArgc, prevEnvc,
-        outLoaded, outPathBuf, outPathLen,
-        mut &outScPhys, mut &outArgc, mut &outEnvc
-    )
-    for p in 0..pages { core.pool.freeFrame(pm, bufPhys + u64(p) * pmm.PAGE_SIZE) }
+    let st = if isZc {
+        proc.prepareLexFsExecveFromDir(
+            core, pm, cIdx, lid, &relBuf[0..rLen], bufPhys, u64(isize), cr3,
+            prevScPhys, prevArgc, prevEnvc,
+            outLoaded, outPathBuf, outPathLen,
+            mut &outScPhys, mut &outArgc, mut &outEnvc
+        )
+    } else {
+        proc.prepareLexFsExecveFromBuf(
+            core, pm, cIdx, lid, &relBuf[0..rLen], bufPhys, isize, cr3,
+            prevScPhys, prevArgc, prevEnvc,
+            outLoaded, outPathBuf, outPathLen,
+            mut &outScPhys, mut &outArgc, mut &outEnvc
+        )
+    }
+    if isZc {
+        elf.freeExecDir(mut &core.pool, pm, bufPhys)
+    } else {
+        for p in 0..pages { core.pool.freeFrame(pm, bufPhys + u64(p) * pmm.PAGE_SIZE) }
+    }
     let fs2 = mut &arch.virtSliceMut[lexfs.CoreLexFs](core.lexfsSlotVa(slot), 1)[0]
     let reqMut = fs2.slotReqMut(pm, cSlot)
     reqMut.arg1 = 0
@@ -640,6 +654,60 @@ fn parkLockWaiterSlot(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cIdx: int, 
     fss[0].freeChanSlot(cSlot)
 }
 
+fn resolveServerCachePagePhysFast(
+    pool: mut &pmm.FramePool, pm: arch.PhysMapper, serverCr3: u64, srvVa: u64,
+    lastPdKey: mut &u64, lastPtPhys: mut &u64, didSplitAny: mut &bool
+): u64 {
+    match vm.lookupUserPteRawFast(pm, serverCr3, srvVa, lastPdKey, lastPtPhys) {
+        Some(e1) {
+            if (e1 & vm.PTE_PRESENT) != 0 && (e1 & (vm.PTE_HUGE | vm.PTE_COW | vm.PTE_MMIO)) == 0 {
+                return e1 & vm.PTE_ADDR_MASK
+            }
+        }
+        None {}
+    }
+    let _c = vm.resolveCowPage(pool, pm, serverCr3, srvVa)
+    let _d = vm.resolveDemandPage(pool, pm, serverCr3, srvVa, false, false)
+    match vm.splitHugePage(pool, pm, serverCr3, srvVa) {
+        Ok(didSplit) { if didSplit { didSplitAny = true } }
+        Err(_) { return 0 }
+    }
+    lastPdKey = ~u64(0); lastPtPhys = 0
+    match vm.lookupUserPteRawFast(pm, serverCr3, srvVa, lastPdKey, lastPtPhys) {
+        Some(sPte) {
+            if (sPte & vm.PTE_PRESENT) == 0 || (sPte & (vm.PTE_HUGE | vm.PTE_MMIO)) != 0 { return 0 }
+            return sPte & vm.PTE_ADDR_MASK
+        }
+        None { return 0 }
+    }
+}
+
+fn startExecvePhase1Fallback(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cIdx: int, slot: int, cSlot: int,
+    respIno: u32, respSize: u64
+): bool {
+    let fss = arch.virtSliceMut[lexfs.CoreLexFs](core.lexfsSlotVa(slot), 1)
+    let fs = mut &fss[0]
+    let pages = int((respSize + 4095) / 4096)
+    match core.pool.allocContiguous(pm, pages) {
+        Some(bufPhys) {
+            let tailOff = int(respSize & 4095)
+            if tailOff != 0 {
+                let lastPage = pm.sliceMut[byte](bufPhys + u64(pages - 1) * pmm.PAGE_SIZE, 4096)
+                for i in tailOff..4096 { lastPage[i] = 0 }
+            }
+            let reqMut = fs.slotReqMut(pm, cSlot)
+            reqMut.arg1 = bufPhys; reqMut.arg2 = u64(pages)
+            reqMut.ino = respIno; reqMut.length = respSize
+            reqMut.done = 0; reqMut.phase = 1
+            let rq = requeueSlot(core, pm, slot, cSlot)
+            if rq != 0 { proc.freeSlotExecBuf(core, pm, slot, cSlot); proc.finishLexFsSlotWithAux(core, pm, cIdx, slot, cSlot, rq, 0) }
+            return false
+        }
+        None { proc.freeSlotExecBuf(core, pm, slot, cSlot); proc.finishLexFsSlotWithAux(core, pm, cIdx, slot, cSlot, ~u64(11), 0); return false }
+    }
+}
+
 fn stageLexFsExecve(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cIdx: int, slot: int, cSlot: int): bool {
     let fss = arch.virtSliceMut[lexfs.CoreLexFs](core.lexfsSlotVa(slot), 1)
     let fs = mut &fss[0]
@@ -658,28 +726,154 @@ fn stageLexFsExecve(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cIdx: int, sl
         respDataLen = int(hdr.respDataLen)
         hdrFlags    = hdr.flags
     }
-    if fs.slotReqRo(pm, cSlot).phase == 0 {
+    let curPhase = fs.slotReqRo(pm, cSlot).phase
+    if curPhase == 0 {
         if respStatus < 0 { proc.freeSlotExecBuf(core, pm, slot, cSlot); proc.finishLexFsSlotWithAux(core, pm, cIdx, slot, cSlot, statusToU64(respStatus), 0); return false }
         if (respMode & 0xf000) == 0x4000 { proc.freeSlotExecBuf(core, pm, slot, cSlot); proc.finishLexFsSlotWithAux(core, pm, cIdx, slot, cSlot, ~u64(12), 0); return false }
         if respSize == 0 || respSize > 256 * 1024 * 1024 { proc.freeSlotExecBuf(core, pm, slot, cSlot); proc.finishLexFsSlotWithAux(core, pm, cIdx, slot, cSlot, ~u64(7), 0); return false }
-        let pages = int((respSize + 4095) / 4096)
-        match core.pool.allocContiguous(pm, pages) {
-            Some(bufPhys) {
-                let tailOff = int(respSize & 4095)
-                if tailOff != 0 {
-                    let lastPage = pm.sliceMut[byte](bufPhys + u64(pages - 1) * pmm.PAGE_SIZE, 4096)
-                    for i in tailOff..4096 { lastPage[i] = 0 }
+        if respSize <= u64(lexfs.LEXFS_DATA_MAX) {
+            return startExecvePhase1Fallback(core, pm, cIdx, slot, cSlot, respIno, respSize)
+        }
+        let reqMut = fs.slotReqMut(pm, cSlot)
+        reqMut.arg1 = 0; reqMut.arg2 = 0
+        reqMut.ino = respIno; reqMut.length = respSize
+        reqMut.done = 0; reqMut.phase = 3
+        let rq = requeueSlot(core, pm, slot, cSlot)
+        if rq != 0 { proc.freeSlotExecBuf(core, pm, slot, cSlot); proc.finishLexFsSlotWithAux(core, pm, cIdx, slot, cSlot, rq, 0) }
+        return false
+    }
+    if curPhase == 3 {
+        let curIno = fs.slotReqRo(pm, cSlot).ino
+        let curLen = fs.slotReqRo(pm, cSlot).length
+        if respStatus == -12 {
+            return startExecvePhase1Fallback(core, pm, cIdx, slot, cSlot, curIno, curLen)
+        }
+        if respStatus < 0 { proc.freeSlotExecBuf(core, pm, slot, cSlot); proc.finishLexFsSlotWithAux(core, pm, cIdx, slot, cSlot, statusToU64(respStatus), 0); return false }
+        let serverCr3 = core.tcbPtrRo(int(fs.serverTcbIdx))[0].regs.cr3
+        let vaArrPhys: u64 = match vm.lookupUserPage(pm, serverCr3, fs.dataArenaVa + u64(cSlot) * lexfs.LEXFS_DATA_SLOT_SPAN) {
+            Some(p) { p }
+            None    { 0 }
+        }
+        if vaArrPhys == 0 || respDataLen < 8 {
+            return startExecvePhase1Fallback(core, pm, cIdx, slot, cSlot, curIno, curLen)
+        }
+        let srvVa0 = pm.sliceMut[u64](vaArrPhys, 512)[0]
+        if srvVa0 == 0 {
+            return startExecvePhase1Fallback(core, pm, cIdx, slot, cSlot, curIno, curLen)
+        }
+        var sPdKey: u64 = ~u64(0)
+        var sPtPhys: u64 = 0
+        var didSplit = false
+        let page0Phys = resolveServerCachePagePhysFast(mut &core.pool, pm, serverCr3, srvVa0, mut &sPdKey, mut &sPtPhys, mut &didSplit)
+        if didSplit { proc.flushLocalCr3(core, serverCr3) }
+        if page0Phys == 0 {
+            return startExecvePhase1Fallback(core, pm, cIdx, slot, cSlot, curIno, curLen)
+        }
+        let p0 = pm.sliceMut[byte](page0Phys, 4096)
+        if p0[0] == byte('#') && p0[1] == byte('!') {
+            match core.pool.allocZeroed(pm) {
+                Some(bp) {
+                    let take = if curLen < 4096 { int(curLen) } else { 4096 }
+                    let dst = pm.sliceMut[byte](bp, 4096)
+                    for i in 0..take { dst[i] = p0[i] }
+                    let reqMut = fs.slotReqMut(pm, cSlot)
+                    reqMut.phase = 1; reqMut.arg1 = bp; reqMut.arg2 = 1
+                    reqMut.length = u64(take); reqMut.done = u64(take)
+                    return true
                 }
+                None { proc.freeSlotExecBuf(core, pm, slot, cSlot); proc.finishLexFsSlotWithAux(core, pm, cIdx, slot, cSlot, ~u64(11), 0); return false }
+            }
+        }
+        let fetchLen = elf.computeZeroCopyFetchLen(p0, curLen)
+        if fetchLen == 0 {
+            proc.freeSlotExecBuf(core, pm, slot, cSlot)
+            proc.finishLexFsSlotWithAux(core, pm, cIdx, slot, cSlot, ~u64(7), 0)
+            return false
+        }
+        let fetchPages = int((fetchLen + 4095) >> 12)
+        let fetchBytes = u64(fetchPages) * pmm.PAGE_SIZE
+        match core.pool.allocZeroed(pm) {
+            Some(dirPhys) {
+                let dir = pm.sliceMut[u64](dirPhys, 512)
+                dir[510] = u64(fetchPages)
+                dir[511] = curLen
                 let reqMut = fs.slotReqMut(pm, cSlot)
-                reqMut.arg1 = bufPhys; reqMut.arg2 = u64(pages)
-                reqMut.ino = respIno; reqMut.length = respSize
-                reqMut.done = 0; reqMut.phase = 1
+                reqMut.phase = 4; reqMut.arg1 = dirPhys; reqMut.arg2 = fetchBytes; reqMut.done = 0
                 let rq = requeueSlot(core, pm, slot, cSlot)
                 if rq != 0 { proc.freeSlotExecBuf(core, pm, slot, cSlot); proc.finishLexFsSlotWithAux(core, pm, cIdx, slot, cSlot, rq, 0) }
                 return false
             }
             None { proc.freeSlotExecBuf(core, pm, slot, cSlot); proc.finishLexFsSlotWithAux(core, pm, cIdx, slot, cSlot, ~u64(11), 0); return false }
         }
+    }
+    if curPhase == 4 {
+        let curIno     = fs.slotReqRo(pm, cSlot).ino
+        let curLen     = fs.slotReqRo(pm, cSlot).length
+        let curDirPhys = fs.slotReqRo(pm, cSlot).arg1
+        let fetchBytes = fs.slotReqRo(pm, cSlot).arg2
+        let curDone    = fs.slotReqRo(pm, cSlot).done
+        if respStatus == -12 {
+            elf.freeExecDir(mut &core.pool, pm, curDirPhys)
+            let reqMut = fs.slotReqMut(pm, cSlot)
+            reqMut.arg1 = 0; reqMut.arg2 = 0
+            return startExecvePhase1Fallback(core, pm, cIdx, slot, cSlot, curIno, curLen)
+        }
+        if respStatus < 0 { proc.freeSlotExecBuf(core, pm, slot, cSlot); proc.finishLexFsSlotWithAux(core, pm, cIdx, slot, cSlot, statusToU64(respStatus), 0); return false }
+        let numPages = respDataLen >> 3
+        let serverCr3 = core.tcbPtrRo(int(fs.serverTcbIdx))[0].regs.cr3
+        let dataBase  = fs.dataArenaVa + u64(cSlot) * lexfs.LEXFS_DATA_SLOT_SPAN
+        let startPage = int(curDone >> 12)
+        let nDataPages = (numPages + 511) >> 9
+        let dir = pm.sliceMut[u64](curDirPhys, 512)
+        var sPdKey: u64 = ~u64(0)
+        var sPtPhys: u64 = 0
+        var didSplit = false
+        var okBatch = true
+        for pg in 0..nDataPages {
+            let leafIdx = (startPage >> 9) + pg
+            if leafIdx >= 256 { okBatch = false; break }
+            let vaArrPhys: u64 = match vm.lookupUserPage(pm, serverCr3, dataBase + u64(pg) * pmm.PAGE_SIZE) {
+                Some(p) { p }
+                None    { 0 }
+            }
+            if vaArrPhys == 0 { okBatch = false; break }
+            var leafPhys = dir[leafIdx]
+            if leafPhys == 0 {
+                match core.pool.allocZeroed(pm) {
+                    Some(lp) { leafPhys = lp; dir[leafIdx] = lp }
+                    None     { okBatch = false; break }
+                }
+            }
+            let vaArr = pm.sliceMut[u64](vaArrPhys, 512)
+            let leaf  = pm.sliceMut[u64](leafPhys, 512)
+            let remP  = numPages - pg * 512
+            let chunk = if remP < 512 { remP } else { 512 }
+            for k in 0..chunk {
+                let srvVa = vaArr[k]
+                if srvVa != 0 {
+                    let phys = resolveServerCachePagePhysFast(mut &core.pool, pm, serverCr3, srvVa, mut &sPdKey, mut &sPtPhys, mut &didSplit)
+                    if phys == 0 { okBatch = false; break }
+                    leaf[k] = phys
+                } else {
+                    leaf[k] = u64(0)
+                }
+            }
+            if !okBatch { break }
+        }
+        if didSplit { proc.flushLocalCr3(core, serverCr3) }
+        if !okBatch {
+            proc.freeSlotExecBuf(core, pm, slot, cSlot)
+            proc.finishLexFsSlotWithAux(core, pm, cIdx, slot, cSlot, ~u64(11), 0)
+            return false
+        }
+        let reqMut = fs.slotReqMut(pm, cSlot)
+        reqMut.done += u64(numPages) * pmm.PAGE_SIZE
+        if reqMut.done < fetchBytes && numPages > 0 {
+            let rq = requeueSlot(core, pm, slot, cSlot)
+            if rq != 0 { proc.freeSlotExecBuf(core, pm, slot, cSlot); proc.finishLexFsSlotWithAux(core, pm, cIdx, slot, cSlot, rq, 0) }
+            return false
+        }
+        return true
     }
     if respStatus < 0 { proc.freeSlotExecBuf(core, pm, slot, cSlot); proc.finishLexFsSlotWithAux(core, pm, cIdx, slot, cSlot, statusToU64(respStatus), 0); return false }
     let curDone = fs.slotReqRo(pm, cSlot).done
@@ -746,9 +940,11 @@ fn completeOrAdvanceLexFsSlot(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRi
         if rProxy != 0 {
             let isize = cs[0].slots[cSlot].length
             let bufPhys = cs[0].slots[cSlot].arg1
+            let isZc = cs[0].slots[cSlot].phase == 4
             cs[0].slots[cSlot].arg1 = 0
             cs[0].slots[cSlot].arg2 = 0
-            proc.finishLexFsSlotWithAux(core, pm, cIdx, slot, cSlot, isize, bufPhys)
+            let auxOut = if isZc { bufPhys | u64(1) } else { bufPhys }
+            proc.finishLexFsSlotWithAux(core, pm, cIdx, slot, cSlot, isize, auxOut)
             return
         }
         finalizeLexFsExecve(core, txPeer, rxPeer, pm, cIdx, slot, cSlot)
@@ -899,27 +1095,21 @@ fn completeLexFsNonExecSlot(
             }
             let vaArr = pm.sliceMut[u64](vaArrPhys, 512)
             let physArr = pm.sliceMut[u64](physArrPhys, 512)
+            var sPdKey: u64 = ~u64(0)
+            var sPtPhys: u64 = 0
+            var didSplit = false
             var okRem = true
             for p in 0..numPages {
                 let srvVa = vaArr[p]
                 if srvVa != 0 {
-                    let _c = vm.resolveCowPage(mut &core.pool, pm, serverCr3, srvVa)
-                    let _d = vm.resolveDemandPage(mut &core.pool, pm, serverCr3, srvVa, false, false)
-                    match vm.splitHugePage(mut &core.pool, pm, serverCr3, srvVa) {
-                        Ok(didSplit) { if didSplit { proc.flushLocalCr3(core, serverCr3) } }
-                        Err(_) { okRem = false; break }
-                    }
-                    match vm.lookupUserPte(pm, serverCr3, srvVa) {
-                        Some(sPte) {
-                            if (sPte & vm.PTE_MMIO) != 0 { okRem = false; break }
-                            physArr[p] = sPte & vm.PTE_ADDR_MASK
-                        }
-                        None { okRem = false; break }
-                    }
+                    let phys = resolveServerCachePagePhysFast(mut &core.pool, pm, serverCr3, srvVa, mut &sPdKey, mut &sPtPhys, mut &didSplit)
+                    if phys == 0 { okRem = false; break }
+                    physArr[p] = phys
                 } else {
                     physArr[p] = u64(0)
                 }
             }
+            if didSplit { proc.flushLocalCr3(core, serverCr3) }
             if !okRem {
                 proc.finishLexFsSlotWithAux(core, pm, cIdx, slot, cSlot, ~u64(11), u64(4) << 60)
                 return
@@ -1008,6 +1198,11 @@ fn completeLexFsNonExecSlot(
             return
         }
         let vaArr = pm.sliceMut[u64](vaArrPhys, 512)
+        var sPdKey: u64 = ~u64(0)
+        var sPtPhys: u64 = 0
+        var didSplit = false
+        var dPdKey: u64 = ~u64(0)
+        var dPtPhys: u64 = 0
         var mapOk = true
         var mapped: u64 = 0
         var overwrotePresent = false
@@ -1022,30 +1217,20 @@ fn completeLexFsNonExecSlot(
                 if vm.unmapUserPageWasPresent(mut &core.pool, pm, cr3, dstVa) {
                     overwrotePresent = true
                 }
+                dPdKey = ~u64(0); dPtPhys = 0
             }
             if srvVa != 0 {
-                let _c = vm.resolveCowPage(mut &core.pool, pm, serverCr3, srvVa)
-                let _d = vm.resolveDemandPage(mut &core.pool, pm, serverCr3, srvVa, false, false)
-                match vm.splitHugePage(mut &core.pool, pm, serverCr3, srvVa) {
-                    Ok(didSplit) { if didSplit { proc.flushLocalCr3(core, serverCr3) } }
-                    Err(_) { mapOk = false; break }
-                }
-                match vm.lookupUserPte(pm, serverCr3, srvVa) {
-                    Some(sPte) {
-                        if (sPte & vm.PTE_MMIO) != 0 { mapOk = false; break }
-                        let phys = sPte & vm.PTE_ADDR_MASK
-                        core.pool.incRef(pm, phys)
-                        match vm.mapUserPage(mut &core.pool, pm, cr3, dstVa, phys, pteFlags) {
-                            Ok(_) { mapped += pmm.PAGE_SIZE }
-                            Err(_) { core.pool.freeFrame(pm, phys); mapOk = false; break }
-                        }
-                    }
-                    None { mapOk = false; break }
+                let phys = resolveServerCachePagePhysFast(mut &core.pool, pm, serverCr3, srvVa, mut &sPdKey, mut &sPtPhys, mut &didSplit)
+                if phys == 0 { mapOk = false; break }
+                core.pool.incRef(pm, phys)
+                match vm.mapUserPageFast(mut &core.pool, pm, cr3, dstVa, phys, pteFlags, mut &dPdKey, mut &dPtPhys) {
+                    Ok(_) { mapped += pmm.PAGE_SIZE }
+                    Err(_) { core.pool.freeFrame(pm, phys); mapOk = false; break }
                 }
             } else {
                 match core.pool.allocZeroed(pm) {
                     Some(newFrame) {
-                        match vm.mapUserPage(mut &core.pool, pm, cr3, dstVa, newFrame, pteFlags) {
+                        match vm.mapUserPageFast(mut &core.pool, pm, cr3, dstVa, newFrame, pteFlags, mut &dPdKey, mut &dPtPhys) {
                             Ok(_) { mapped += pmm.PAGE_SIZE }
                             Err(_) { core.pool.freeFrame(pm, newFrame); mapOk = false; break }
                         }
@@ -1054,6 +1239,7 @@ fn completeLexFsNonExecSlot(
                 }
             }
         }
+        if didSplit { proc.flushLocalCr3(core, serverCr3) }
         if !mapOk {
             var undoVa = rUserVa
             let undoEnd = rUserVa + rDone + mapped

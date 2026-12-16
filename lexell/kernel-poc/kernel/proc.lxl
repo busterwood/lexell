@@ -454,6 +454,10 @@ pub fn freeSlotExecBuf(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, slot: int,
             }
             cs[0].slots[cSlot].arg1 = 0
             cs[0].slots[cSlot].arg2 = 0
+        } else if cs[0].slots[cSlot].phase == 4 && cs[0].slots[cSlot].arg1 != 0 {
+            elf.freeExecDir(mut &core.pool, pm, cs[0].slots[cSlot].arg1)
+            cs[0].slots[cSlot].arg1 = 0
+            cs[0].slots[cSlot].arg2 = 0
         }
         if cs[0].slots[cSlot].arg0 != 0 {
             core.pool.freeFrame(pm, cs[0].slots[cSlot].arg0)
@@ -2568,8 +2572,12 @@ fn handleFdProxyReq(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: ar
     }
     if fdOp == ring.FD_OP_FREE_FRAMES {
         if cmd.arg1 != 0 {
-            for p in 0..int(cmd.lenOrFlags) {
-                core.pool.freeFrame(pm, cmd.arg1 + u64(p) * pmm.PAGE_SIZE)
+            if (cmd.arg1 & u64(1)) != 0 {
+                elf.freeExecDir(mut &core.pool, pm, cmd.arg1 & ~u64(1))
+            } else {
+                for p in 0..int(cmd.lenOrFlags) {
+                    core.pool.freeFrame(pm, cmd.arg1 + u64(p) * pmm.PAGE_SIZE)
+                }
             }
         }
         return
@@ -3262,14 +3270,28 @@ fn tryPrepareRemoteLexFsExecve(
     var outScPhys: u64 = 0
     var outArgc = 0
     var outEnvc = 0
-    let st = prepareLexFsExecveFromBuf(
-        core, pm, callerSlot, lid, &relBuf[0..rLen], auxVal, isize, cr3,
-        prevScPhys, prevArgc, prevEnvc,
-        outLoaded, outExecPath, outExecLen,
-        mut &outScPhys, mut &outArgc, mut &outEnvc
-    )
+    let isZeroCopy = (auxVal & u64(1)) != 0
+    let st = if isZeroCopy {
+        prepareLexFsExecveFromDir(
+            core, pm, callerSlot, lid, &relBuf[0..rLen], auxVal & ~u64(1), u64(isize), cr3,
+            prevScPhys, prevArgc, prevEnvc,
+            outLoaded, outExecPath, outExecLen,
+            mut &outScPhys, mut &outArgc, mut &outEnvc
+        )
+    } else {
+        prepareLexFsExecveFromBuf(
+            core, pm, callerSlot, lid, &relBuf[0..rLen], auxVal, isize, cr3,
+            prevScPhys, prevArgc, prevEnvc,
+            outLoaded, outExecPath, outExecLen,
+            mut &outScPhys, mut &outArgc, mut &outEnvc
+        )
+    }
 
-    sendFreeFramesMsg(core, txPeer, senderCore, auxVal, (isize + 4095) / 4096)
+    if isZeroCopy {
+        sendFreeFramesMsg(core, txPeer, senderCore, auxVal, 0)
+    } else {
+        sendFreeFramesMsg(core, txPeer, senderCore, auxVal, (isize + 4095) / 4096)
+    }
 
     if st == ~u64(99) {
         requeueRemoteLexFsExecveShebang(
@@ -3429,6 +3451,10 @@ fn handleRemoteShareRoBatchAck(
             var lastPtPhys: u64 = 0
             while pageVa < endVa {
                 if isFixed {
+                    match vm.ensureSplit4K(mut &core.pool, pm, cr3, pageVa) {
+                        Ok(wasHuge) { if wasHuge { overwrotePresent = true } }
+                        Err(_) { ok = false; break }
+                    }
                     if vm.unmapUserPageWasPresent(mut &core.pool, pm, cr3, pageVa) { overwrotePresent = true }
                     lastPdKey = ~u64(0); lastPtPhys = 0
                 }
@@ -3506,6 +3532,10 @@ fn handleRemoteShareRoBatchAck(
     for p in 0..numPages {
         let dstVa = baseVa + prevDone + u64(p) * pmm.PAGE_SIZE
         if isFixed {
+            match vm.ensureSplit4K(mut &core.pool, pm, cr3, dstVa) {
+                Ok(wasHuge) { if wasHuge { overwrotePresent = true } }
+                Err(_) { mapOk = false; break }
+            }
             if vm.unmapUserPageWasPresent(mut &core.pool, pm, cr3, dstVa) { overwrotePresent = true }
             lastPdKey = ~u64(0); lastPtPhys = 0
         }
@@ -3559,6 +3589,10 @@ fn handleRemoteShareRoBatchAck(
     let endVa2 = baseVa + totalLen
     while tailVa < endVa2 {
         if isFixed {
+            match vm.ensureSplit4K(mut &core.pool, pm, cr3, tailVa) {
+                Ok(wasHuge) { if wasHuge { bReq[0].arg2 |= u64(2) } }
+                Err(_) { break }
+            }
             if vm.unmapUserPageWasPresent(mut &core.pool, pm, cr3, tailVa) { bReq[0].arg2 |= u64(2) }
             lastPdKey = ~u64(0); lastPtPhys = 0
         }
@@ -6223,16 +6257,12 @@ pub fn handleWait4Option(
     return None
 }
 
-fn resolveElfInterpVfsIdx(
-    core: mut &tcb.CoreLocal, pm: arch.PhysMapper, img: &[byte], outErr: mut &u64
+fn resolveInterpPathToVfsIdx(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper, interpSlice: &[byte], outErr: mut &u64
 ): int {
-    var interpBuf: [64]byte = [byte(0); 64]
-    let ilen = elf.extractInterpPath(img, mut &interpBuf)
-    if ilen < 0 { outErr = ~u64(7); return -2 }
-    if ilen == 0 { return -1 }
     var normInterp: [64]byte = [byte(0); 64]
     let rootStr: &str = "/"
-    let nlen = vfs.CoreVfs.normalizePath(rootStr.bytes(), &interpBuf[0..ilen], mut &normInterp)
+    let nlen = vfs.CoreVfs.normalizePath(rootStr.bytes(), interpSlice, mut &normInterp)
     if nlen <= 0 { outErr = ~u64(1); return -2 }
     var resInterp: [64]byte = [byte(0); 64]
     let rlen = core.vfs.resolvePath(pm, core.pathScratchPhys, &normInterp[0..nlen], true, false, core.getMountTablePhys(), mut &resInterp)
@@ -6243,6 +6273,26 @@ fn resolveElfInterpVfsIdx(
         outErr = ~u64(7); return -2
     }
     return iIdx
+}
+
+fn resolveElfInterpVfsIdx(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper, img: &[byte], outErr: mut &u64
+): int {
+    var interpBuf: [64]byte = [byte(0); 64]
+    let ilen = elf.extractInterpPath(img, mut &interpBuf)
+    if ilen < 0 { outErr = ~u64(7); return -2 }
+    if ilen == 0 { return -1 }
+    return resolveInterpPathToVfsIdx(core, pm, &interpBuf[0..ilen], outErr)
+}
+
+fn resolveElfInterpFromDirVfsIdx(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper, dirPhys: u64, fetchPages: int, fileSize: u64, outErr: mut &u64
+): int {
+    var interpBuf: [64]byte = [byte(0); 64]
+    let ilen = elf.extractInterpPathFromDir(pm, dirPhys, fetchPages, fileSize, mut &interpBuf)
+    if ilen < 0 { outErr = ~u64(7); return -2 }
+    if ilen == 0 { return -1 }
+    return resolveInterpPathToVfsIdx(core, pm, &interpBuf[0..ilen], outErr)
 }
 
 fn allocReadPagedVfs(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, vIdx: int, outPages: mut &int, outErr: mut &u64): u64 {
@@ -6640,6 +6690,105 @@ pub fn prepareLexFsExecveFromBuf(
     if scPhys != 0 {
         core.pool.freeFrame(pm, scPhys)
     }
+    outScPhys = 0
+    return if loadOk { u64(0) } else { loadErr }
+}
+
+fn loadElfDirFromScratch(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper,
+    dirPhys: u64, fetchPages: int, fileSize: u64,
+    sc: &ExecArgsScratch, argc: int, envc: int,
+    outLoaded: mut &elf.LoadedElf, outErr: mut &u64
+): bool {
+    let seed = uaccess.nextRand64(mut &core.rngState, arch.rdtsc())
+    let iIdx = resolveElfInterpFromDirVfsIdx(core, pm, dirPhys, fetchPages, fileSize, outErr)
+    if iIdx == -2 { return false }
+    if iIdx == -1 {
+        var emptyInterp: [1]byte = [0; 1]
+        match elf.loadZeroCopyElf(
+            mut &core.pool, pm, core.kernelCr3, dirPhys, fetchPages, fileSize,
+            false, &emptyInterp,
+            &sc.argvBuf, &sc.argvLens, argc, &sc.envpBuf, &sc.envpLens, envc,
+            seed, mut &core.execCachePhys, core.vdsoVvarPhys, core.vdsoCodePhys
+        ) {
+            Ok(l)  { outLoaded = l; return true }
+            Err(_) { outErr = ~u64(7); return false }
+        }
+    }
+    var vaddr: u64 = 0
+    var tmpP: u64 = 0
+    var ipages = 0
+    let isz = getVfsNodeVirtRange(core, pm, iIdx, mut &vaddr, mut &tmpP, mut &ipages, outErr)
+    if isz < 0 { return false }
+    let interpImg = arch.virtBytes(vaddr, isz)
+    var ok = false
+    match elf.loadZeroCopyElf(
+        mut &core.pool, pm, core.kernelCr3, dirPhys, fetchPages, fileSize,
+        true, interpImg,
+        &sc.argvBuf, &sc.argvLens, argc, &sc.envpBuf, &sc.envpLens, envc,
+        seed, mut &core.execCachePhys, core.vdsoVvarPhys, core.vdsoCodePhys
+    ) {
+        Ok(l)  { outLoaded = l; ok = true }
+        Err(_) { outErr = ~u64(7) }
+    }
+    for p in 0..ipages { core.pool.freeFrame(pm, tmpP + u64(p) * pmm.PAGE_SIZE) }
+    return ok
+}
+
+pub fn prepareLexFsExecveFromDir(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cIdx: int,
+    lexfsId: byte, relSlice: &[byte], dirPhys: u64, fileSize: u64, cr3: u64,
+    prevScPhys: u64, prevArgc: int, prevEnvc: int,
+    outLoaded: mut &elf.LoadedElf, outPathBuf: mut &[byte], outPathLen: mut &int,
+    outScPhys: mut &u64, outArgc: mut &int, outEnvc: mut &int
+): u64 {
+    let normBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(0) * 4096, 4096)
+    var normLen = fdops.formatMountCwd(core, pm, lexfsId, relSlice, normBuf)
+    normLen = fdops.stripChrootPrefix(core, pm, cIdx, normBuf, normLen)
+    let copyN = if normLen > len(outPathBuf) { len(outPathBuf) } else { normLen }
+    for i in 0..copyN { outPathBuf[i] = normBuf[i] }
+    outPathLen = copyN
+    let dir = pm.sliceMut[u64](dirPhys, 512)
+    let fetchPages = int(dir[510])
+    var loadOk = false
+    var loadErr: u64 = ~u64(11)
+    var scPhys: u64 = prevScPhys
+    var argc = prevArgc
+    var envc = prevEnvc
+    if scPhys == 0 {
+        match core.pool.allocZeroed(pm) {
+            Some(p) { scPhys = p }
+            None {}
+        }
+    }
+    if scPhys != 0 {
+        let sc = pm.sliceMut[ExecArgsScratch](scPhys, 1)
+        var argsOk = true
+        if prevScPhys == 0 {
+            loadErr = ~u64(13)
+            let argcRes = uaccess.copyUserStrArray(pm, cr3, core.tcbPtr(cIdx)[0].regs.rsi, mut &sc[0].argvBuf, mut &sc[0].argvLens)
+            let envcRes = uaccess.copyUserStrArray(pm, cr3, core.tcbPtr(cIdx)[0].regs.rdx, mut &sc[0].envpBuf, mut &sc[0].envpLens)
+            if argcRes < 0 || envcRes < 0 {
+                argsOk = false
+            } else {
+                argc = int(argcRes)
+                if argc == 0 {
+                    let take = if normLen > 2048 { 2048 } else { normLen }
+                    for k in 0..take { sc[0].argvBuf[k] = normBuf[k] }
+                    sc[0].argvLens[0] = u16(take)
+                    argc = 1
+                }
+                envc = int(envcRes)
+            }
+        }
+        if argsOk {
+            loadOk = loadElfDirFromScratch(
+                core, pm, dirPhys, fetchPages, fileSize,
+                &sc[0], argc, envc, outLoaded, mut &loadErr
+            )
+        }
+    }
+    if scPhys != 0 { core.pool.freeFrame(pm, scPhys) }
     outScPhys = 0
     return if loadOk { u64(0) } else { loadErr }
 }
