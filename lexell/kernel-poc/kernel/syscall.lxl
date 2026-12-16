@@ -654,6 +654,7 @@ fn stageLexFsExecve(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cIdx: int, sl
     var respMode: u32 = 0
     var respSize: u64 = 0
     var respDataLen = 0
+    var hdrFlags: u32 = 0
     {
         let hdr = fs.slotHdr(pm, cSlot)
         respStatus  = int(hdr.respStatus)
@@ -661,14 +662,20 @@ fn stageLexFsExecve(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cIdx: int, sl
         respMode    = hdr.respMode
         respSize    = hdr.respSize
         respDataLen = int(hdr.respDataLen)
+        hdrFlags    = hdr.flags
     }
     if fs.slotReqRo(pm, cSlot).phase == 0 {
         if respStatus < 0 { proc.freeSlotExecBuf(core, pm, slot, cSlot); proc.finishLexFsSlotWithAux(core, pm, cIdx, slot, cSlot, statusToU64(respStatus), 0); return false }
         if (respMode & 0xf000) == 0x4000 { proc.freeSlotExecBuf(core, pm, slot, cSlot); proc.finishLexFsSlotWithAux(core, pm, cIdx, slot, cSlot, ~u64(12), 0); return false }
         if respSize == 0 || respSize > 256 * 1024 * 1024 { proc.freeSlotExecBuf(core, pm, slot, cSlot); proc.finishLexFsSlotWithAux(core, pm, cIdx, slot, cSlot, ~u64(7), 0); return false }
         let pages = int((respSize + 4095) / 4096)
-        match core.pool.allocContiguousZeroed(pm, pages) {
+        match core.pool.allocContiguous(pm, pages) {
             Some(bufPhys) {
+                let tailOff = int(respSize & 4095)
+                if tailOff != 0 {
+                    let lastPage = pm.sliceMut[byte](bufPhys + u64(pages - 1) * pmm.PAGE_SIZE, 4096)
+                    for i in tailOff..4096 { lastPage[i] = 0 }
+                }
                 let reqMut = fs.slotReqMut(pm, cSlot)
                 reqMut.arg1 = bufPhys; reqMut.arg2 = u64(pages)
                 reqMut.ino = respIno; reqMut.length = respSize
@@ -681,16 +688,30 @@ fn stageLexFsExecve(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cIdx: int, sl
         }
     }
     if respStatus < 0 { proc.freeSlotExecBuf(core, pm, slot, cSlot); proc.finishLexFsSlotWithAux(core, pm, cIdx, slot, cSlot, statusToU64(respStatus), 0); return false }
-    if respDataLen > 0 {
+    let curDone = fs.slotReqRo(pm, cSlot).done
+    let curLen  = fs.slotReqRo(pm, cSlot).length
+    if respDataLen > 0 && curDone < curLen {
+        let rem = curLen - curDone
+        let take = if u64(respDataLen) > rem { int(rem) } else { respDataLen }
         let serverCr3 = core.tcbPtrRo(int(fs.serverTcbIdx))[0].regs.cr3
-        let dstPhys = fs.slotReqRo(pm, cSlot).arg1 + fs.slotReqRo(pm, cSlot).done
-        let _ok = lexfs.slotDataReadToPhys(fs, pm, cSlot, serverCr3, dstPhys, respDataLen)
-        fs.slotReqMut(pm, cSlot).done += u64(respDataLen)
+        let dstPhys = fs.slotReqRo(pm, cSlot).arg1 + curDone
+        let ok = if fs.isV4() && (hdrFlags & lexfs.LEXFS_SLOT_F_BULK_RD) != 0 {
+            lexfs.slotBulkRdReadToPhys(fs, pm, cSlot, serverCr3, dstPhys, take)
+        } else {
+            lexfs.slotDataReadToPhys(fs, pm, cSlot, serverCr3, dstPhys, take)
+        }
+        if !ok { proc.freeSlotExecBuf(core, pm, slot, cSlot); proc.finishLexFsSlotWithAux(core, pm, cIdx, slot, cSlot, ~u64(13), 0); return false }
+        fs.slotReqMut(pm, cSlot).done += u64(take)
     }
-    if fs.slotReqRo(pm, cSlot).done < fs.slotReqRo(pm, cSlot).length && respDataLen > 0 {
+    let doneAfter = fs.slotReqRo(pm, cSlot).done
+    if doneAfter < curLen && respDataLen > 0 {
         let rq = requeueSlotIfV4(core, pm, slot, cSlot)
         if rq != 0 { proc.freeSlotExecBuf(core, pm, slot, cSlot); proc.finishLexFsSlotWithAux(core, pm, cIdx, slot, cSlot, rq, 0) }
         return false
+    }
+    if doneAfter < curLen {
+        if doneAfter == 0 { proc.freeSlotExecBuf(core, pm, slot, cSlot); proc.finishLexFsSlotWithAux(core, pm, cIdx, slot, cSlot, ~u64(7), 0); return false }
+        fs.slotReqMut(pm, cSlot).length = doneAfter
     }
     return true
 }
@@ -876,11 +897,14 @@ fn completeLexFsNonExecSlot(
                 var pageVa = baseVa + prevDone
                 let endVa  = baseVa + totalLen
                 var ok     = true
+                var overwrotePresent = false
                 var lastPdKey: u64  = ~u64(0)
                 var lastPtPhys: u64 = 0
                 while pageVa < endVa {
                     if isFixed {
-                        let _u6 = vm.unmapUserPage(mut &core.pool, pm, cr3, pageVa)
+                        if vm.unmapUserPageWasPresent(mut &core.pool, pm, cr3, pageVa) {
+                            overwrotePresent = true
+                        }
                         lastPdKey = ~u64(0); lastPtPhys = 0
                     }
                     match core.pool.allocZeroed(pm) {
@@ -894,8 +918,11 @@ fn completeLexFsNonExecSlot(
                     }
                 }
                 if ok {
-                    if isFixed { proc.flushLocalCr3(core, cr3) }
                     let reqMut = fs.slotReqMut(pm, cSlot)
+                    if overwrotePresent {
+                        proc.flushLocalCr3(core, cr3)
+                        reqMut.arg2 = rArg2 | u64(2)
+                    }
                     reqMut.reqKind = lexfs.REQ_MMAP
                     reqMut.op      = lexfs.OP_READ
                     reqMut.length  = totalLen
@@ -910,7 +937,11 @@ fn completeLexFsNonExecSlot(
                 if !isRem && !isFixed && core.tcbPtr(cIdx)[0].mmapNext == baseVa + totalLen {
                     core.tcbPtr(cIdx)[0].mmapNext = baseVa
                 }
-                if isFixed { proc.flushLocalCr3(core, cr3) }
+                if ((rArg2 & u64(2)) != 0) || overwrotePresent {
+                    proc.flushLocalCr3(core, cr3)
+                    if !isRem { mm.performTlbShootdownForTask(core, core.fdOwner(cIdx), cr3) }
+                    else { mm.performTlbShootdown(core, cr3) }
+                }
                 proc.finishLexFsSlotWithAux(core, pm, cIdx, slot, cSlot, ~u64(11), 0)
                 return
             }
@@ -943,10 +974,13 @@ fn completeLexFsNonExecSlot(
         let vaArr = pm.sliceMut[u64](vaArrPhys, 512)
         var mapOk = true
         var mapped: u64 = 0
+        var overwrotePresent = false
         for p in 0..numPages {
             let srvVa = vaArr[p]
             let dstVa = rUserVa + rDone + u64(p) * pmm.PAGE_SIZE
-            if rArg2 != 0 { let _u10 = vm.unmapUserPage(mut &core.pool, pm, cr3, dstVa) }
+            if rArg2 != 0 && vm.unmapUserPageWasPresent(mut &core.pool, pm, cr3, dstVa) {
+                overwrotePresent = true
+            }
             if srvVa != 0 {
                 let _c = vm.resolveCowPage(mut &core.pool, pm, serverCr3, srvVa)
                 let _d = vm.resolveDemandPage(mut &core.pool, pm, serverCr3, srvVa, false, false)
@@ -984,19 +1018,25 @@ fn completeLexFsNonExecSlot(
             if !isRem && rArg2 == 0 && core.tcbPtr(cIdx)[0].mmapNext == rUserVa + rArg0 {
                 core.tcbPtr(cIdx)[0].mmapNext = rUserVa
             }
-            if rArg2 != 0 { proc.flushLocalCr3(core, cr3) }
+            if ((rArg2 & u64(2)) != 0) || overwrotePresent {
+                proc.flushLocalCr3(core, cr3)
+                if !isRem { mm.performTlbShootdownForTask(core, core.fdOwner(cIdx), cr3) }
+                else { mm.performTlbShootdown(core, cr3) }
+            }
             proc.finishLexFsSlotWithAux(core, pm, cIdx, slot, cSlot, ~u64(11), 0)
             return
         }
         let reqMut = fs.slotReqMut(pm, cSlot)
+        if overwrotePresent { reqMut.arg2 = rArg2 | u64(2) }
         reqMut.done += u64(numPages) * pmm.PAGE_SIZE
         if reqMut.done < rArg0 && numPages == 512 {
             let _u12 = requeueSlotIfV4(core, pm, slot, cSlot)
             return
         }
-        if rArg2 != 0 {
+        if ((rArg2 & u64(2)) != 0) || overwrotePresent {
             proc.flushLocalCr3(core, cr3)
-            if mm.getSharedCr3Mask(core) != 0 { mm.performTlbShootdown(core, cr3) }
+            if !isRem { mm.performTlbShootdownForTask(core, core.fdOwner(cIdx), cr3) }
+            else { mm.performTlbShootdown(core, cr3) }
         }
         proc.finishLexFsSlotWithAux(core, pm, cIdx, slot, cSlot, rUserVa, 0)
         return
@@ -1019,9 +1059,10 @@ fn completeLexFsNonExecSlot(
         if rDoneAfter < rArg0 && respDataLen == lexfs.LEXFS_DATA_MAX {
             let _u13 = requeueSlotIfV4(core, pm, slot, cSlot); return
         }
-        if rArg2 != 0 {
+        if (rArg2 & u64(2)) != 0 {
             proc.flushLocalCr3(core, cr3)
-            if mm.getSharedCr3Mask(core) != 0 { mm.performTlbShootdown(core, cr3) }
+            if !isRem { mm.performTlbShootdownForTask(core, core.fdOwner(cIdx), cr3) }
+            else { mm.performTlbShootdown(core, cr3) }
         }
         proc.finishLexFsSlotWithAux(core, pm, cIdx, slot, cSlot, rUserVa, 0)
         return
@@ -3256,6 +3297,9 @@ fn handleSysConnect(
                                     wpC[0].pad1 = 0
                                 }
                             }
+                            if (sRoC.reuseGroupPad & tcb.SOCK_HAS_MULTI_EPOLL) != 0 {
+                                core.clearSockEpollExtraForSock(pm, sIdxC)
+                            }
                             core.net.freeUnconnectedSocket(mut &core.pool, pm, sIdxC)
                             let feC = core.getFd(pm, idx, int(a1))
                             let encEpN: u64 = if epN >= 0 { u64(u32(epN)) } else { u64(0xffff_ffff) }
@@ -4191,9 +4235,10 @@ pub fn onSyscallTrap(
             var needFlush = false
             let rc = shm.sysShmdt(core, pm, idx, a1, mut &needFlush)
             if needFlush {
-                let cr3 = core.tcbPtr(idx)[0].regs.cr3
+                let mmIdx = core.fdOwner(idx)
+                let cr3 = core.tcbPtr(mmIdx)[0].regs.cr3
                 proc.flushLocalCr3(core, cr3)
-                if proc.getSharedCr3Mask(core) != 0 { proc.performTlbShootdown(core, txPeer, rxPeer, pm, cr3) }
+                mm.performTlbShootdownForTask(core, mmIdx, cr3)
             }
             core.tcbPtr(idx)[0].regs.rax = rc; proc.resumeActiveSlot(core, idx)
         }

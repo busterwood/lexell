@@ -236,6 +236,20 @@ pub type SyscallCont = value closed {
     WaitInotify { fd: i32 }
 }
 
+pub const EPOLL_LASTEV_DISARMED: byte = 0x80
+pub const SOCK_HAS_MULTI_EPOLL: byte  = 0x80
+pub const SOCK_EPOLL_EXTRA_SLOTS: int = 256
+
+pub type SockEpollExtra = value record {
+    pub used: byte
+    pub epollCore: byte
+    pub sockIdx: u16
+    pub epollGen: u16
+    pub pad: u16
+    pub epollNodeIdx: i32
+    pub pad2: u32
+}
+
 pub type EpollWatchNode = value record {
     pub used: bool
     pub inReady: byte
@@ -628,7 +642,10 @@ pub type CoreLocal = extern value record {
     pub epollWatchNextBump: u32
     pub epollCap: u16
     pub epollNumChunks: u16
-    pub epollPad: [92]byte
+    pub sockEpollExtraCount: u16
+    pub sockEpollExtraPad: u16
+    pub sockEpollExtraPhys: u64
+    pub epollPad: [80]byte
     pub eventfds: [32]EventFdSlot
     pub ffdc: ffdc.FfdcRing
     pub nvme: nvme.CoreNvme
@@ -1591,7 +1608,7 @@ pub fn (c: mut &CoreLocal) pushEpollReady(pm: arch.PhysMapper, eIdx: int, nodeId
     let dir = pm.sliceMut[u64](c.epollWatchDirPhys, 512)
     let wSl = pm.sliceMut[EpollWatchNode](dir[int(nodeIdx) >> 7], EPOLL_WATCH_CHUNK)
     let wSub = int(nodeIdx) & EPOLL_WATCH_MASK
-    if !wSl[wSub].used || wSl[wSub].inReady != 0 { return }
+    if !wSl[wSub].used || wSl[wSub].inReady != 0 || (wSl[wSub].lastEv & EPOLL_LASTEV_DISARMED) != 0 { return }
     let oldTail = epSl[epSub].readyTail
     wSl[wSub].inReady = 1
     wSl[wSub].readyPrev = oldTail
@@ -1715,8 +1732,8 @@ pub fn (c: mut &CoreLocal) removeFdFromAllEpolls(pm: arch.PhysMapper, fd: i32, o
                 let rid = int(wn.resId)
                 let wg = wn.watchGen
                 if oc == c.coreId {
-                    if rk == FD_SOCKET && rid < c.net.sockLoopEnd() && c.net.sockPtrRo(rid)[0].epollNodeIdx == n {
-                        c.net.sockPtr(rid)[0].epollNodeIdx = i32(-1)
+                    if rk == FD_SOCKET {
+                        c.detachSockEpollWatcher(pm, rid, c.coreId, n, u16(0))
                     } else if (rk == FD_PIPE_READ || rk == FD_PIPE_WRITE) && rid < 16 && c.pipeEpollNode[rid] == n {
                         c.pipeEpollNode[rid] = i32(-1)
                     } else if rk == FD_EVENTFD && rid < 32 && c.efdEpollNode[rid] == n {
@@ -1736,6 +1753,86 @@ pub fn (c: mut &CoreLocal) removeFdFromAllEpolls(pm: arch.PhysMapper, fd: i32, o
             }
         }
     }
+}
+
+pub fn (c: mut &CoreLocal) freeSockEpollExtra(pm: arch.PhysMapper) {
+    if c.sockEpollExtraPhys != 0 {
+        c.pool.freeFrame(pm, c.sockEpollExtraPhys); c.sockEpollExtraPhys = u64(0); c.sockEpollExtraCount = u16(0)
+    }
+}
+
+pub fn (c: mut &CoreLocal) attachSockEpollWatcher(pm: arch.PhysMapper, sIdx: int, epC: byte, epN: i32, wGen: u16): bool {
+    if sIdx < 0 || sIdx >= c.net.sockLoopEnd() || epN < 0 { return false }
+    let ro = c.net.sockPtrRo(sIdx)[0]
+    if ro.epollNodeIdx < 0 || (ro.epollNodeIdx == epN && ro.epollCore == epC) {
+        c.net.sockPtr(sIdx)[0].epollNodeIdx = epN; c.net.sockPtr(sIdx)[0].epollCore = epC; c.net.sockPtr(sIdx)[0].epollGen = wGen
+        return true
+    }
+    if c.sockEpollExtraPhys == 0 {
+        match c.pool.allocZeroed(pm) { Some(p) { c.sockEpollExtraPhys = p } None { return false } }
+    }
+    let tbl = pm.sliceMut[SockEpollExtra](c.sockEpollExtraPhys, SOCK_EPOLL_EXTRA_SLOTS)
+    var freeSlot: int = -1
+    for i in 0..SOCK_EPOLL_EXTRA_SLOTS {
+        if tbl[i].used != 0 {
+            if int(tbl[i].sockIdx) == sIdx && tbl[i].epollCore == epC && tbl[i].epollNodeIdx == epN {
+                tbl[i].epollGen = wGen; c.net.sockPtr(sIdx)[0].reuseGroupPad |= SOCK_HAS_MULTI_EPOLL; return true
+            }
+        } else if freeSlot < 0 { freeSlot = i }
+    }
+    if freeSlot < 0 { return false }
+    tbl[freeSlot] = SockEpollExtra{used: byte(1), epollCore: epC, sockIdx: u16(sIdx), epollGen: wGen, pad: u16(0), epollNodeIdx: epN, pad2: u32(0)}
+    c.sockEpollExtraCount += 1; c.net.sockPtr(sIdx)[0].reuseGroupPad |= SOCK_HAS_MULTI_EPOLL
+    return true
+}
+
+pub fn (c: mut &CoreLocal) detachSockEpollWatcher(pm: arch.PhysMapper, sIdx: int, epC: byte, epN: i32, wGen: u16) {
+    if sIdx < 0 || sIdx >= c.net.sockLoopEnd() || epN < 0 { return }
+    let ro = c.net.sockPtrRo(sIdx)[0]
+    let inlineHit = ro.epollNodeIdx == epN && ro.epollCore == epC && (wGen == 0 || ro.epollGen == wGen)
+    if inlineHit { c.net.sockPtr(sIdx)[0].epollNodeIdx = i32(-1) }
+    if (ro.reuseGroupPad & SOCK_HAS_MULTI_EPOLL) == 0 || c.sockEpollExtraPhys == 0 { return }
+    let tbl = pm.sliceMut[SockEpollExtra](c.sockEpollExtraPhys, SOCK_EPOLL_EXTRA_SLOTS)
+    var promoted = false
+    var anyLeft = false
+    for i in 0..SOCK_EPOLL_EXTRA_SLOTS {
+        if tbl[i].used == 0 || int(tbl[i].sockIdx) != sIdx { continue }
+        if inlineHit && !promoted {
+            c.net.sockPtr(sIdx)[0].epollNodeIdx = tbl[i].epollNodeIdx
+            c.net.sockPtr(sIdx)[0].epollCore = tbl[i].epollCore; c.net.sockPtr(sIdx)[0].epollGen = tbl[i].epollGen
+            tbl[i].used = byte(0); if c.sockEpollExtraCount > 0 { c.sockEpollExtraCount -= 1 }; promoted = true
+        } else if !inlineHit && tbl[i].epollCore == epC && tbl[i].epollNodeIdx == epN && (wGen == 0 || tbl[i].epollGen == wGen) {
+            tbl[i].used = byte(0); if c.sockEpollExtraCount > 0 { c.sockEpollExtraCount -= 1 }
+        } else { anyLeft = true }
+    }
+    if !anyLeft { c.net.sockPtr(sIdx)[0].reuseGroupPad &= ~SOCK_HAS_MULTI_EPOLL }
+    if c.sockEpollExtraCount == 0 { c.freeSockEpollExtra(pm) }
+}
+
+pub fn (c: mut &CoreLocal) updateSockEpollGen(pm: arch.PhysMapper, sIdx: int, epC: byte, epN: i32, wGen: u16) {
+    if sIdx < 0 || sIdx >= c.net.sockLoopEnd() || epN < 0 { return }
+    let ro = c.net.sockPtrRo(sIdx)[0]
+    if ro.epollNodeIdx == epN && ro.epollCore == epC { c.net.sockPtr(sIdx)[0].epollGen = wGen; return }
+    if (ro.reuseGroupPad & SOCK_HAS_MULTI_EPOLL) == 0 || c.sockEpollExtraPhys == 0 { return }
+    let tbl = pm.sliceMut[SockEpollExtra](c.sockEpollExtraPhys, SOCK_EPOLL_EXTRA_SLOTS)
+    for i in 0..SOCK_EPOLL_EXTRA_SLOTS {
+        if tbl[i].used != 0 && int(tbl[i].sockIdx) == sIdx && tbl[i].epollCore == epC && tbl[i].epollNodeIdx == epN {
+            tbl[i].epollGen = wGen; return
+        }
+    }
+}
+
+pub fn (c: mut &CoreLocal) clearSockEpollExtraForSock(pm: arch.PhysMapper, sIdx: int) {
+    if sIdx < 0 || sIdx >= c.net.sockLoopEnd() { return }
+    c.net.sockPtr(sIdx)[0].reuseGroupPad &= ~SOCK_HAS_MULTI_EPOLL
+    if c.sockEpollExtraPhys == 0 { return }
+    let tbl = pm.sliceMut[SockEpollExtra](c.sockEpollExtraPhys, SOCK_EPOLL_EXTRA_SLOTS)
+    for i in 0..SOCK_EPOLL_EXTRA_SLOTS {
+        if tbl[i].used != 0 && int(tbl[i].sockIdx) == sIdx {
+            tbl[i].used = byte(0); if c.sockEpollExtraCount > 0 { c.sockEpollExtraCount -= 1 }
+        }
+    }
+    if c.sockEpollExtraCount == 0 { c.freeSockEpollExtra(pm) }
 }
 
 pub fn (c: mut &CoreLocal) maybeFreeEpollChunks(pm: arch.PhysMapper) {

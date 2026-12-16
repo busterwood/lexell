@@ -22,6 +22,7 @@ const EPOLL_CTL_ADD: u64       = 1
 const EPOLL_CTL_DEL: u64       = 2
 const EPOLL_CTL_MOD: u64       = 3
 const EPOLLET: u32             = 0x8000_0000
+const EPOLLONESHOT: u32        = 0x4000_0000
 
 fn requireSocketFd(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u64): i32 {
     if fd >= u64(tcb.MAX_FDS) {
@@ -2111,7 +2112,7 @@ pub fn pollNetwork(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
             core.net.epollNotifyOverflow = 0
             let sEnd = core.net.sockLoopEnd()
             for s in 0..sEnd {
-                if core.net.sockPtrRo(s)[0].epollNodeIdx >= 0 {
+                if core.net.sockPtrRo(s)[0].epollNodeIdx >= 0 || (core.net.sockPtrRo(s)[0].reuseGroupPad & tcb.SOCK_HAS_MULTI_EPOLL) != 0 {
                     fdops.notifySocketEpoll(core, pm, s)
                 }
             }
@@ -2134,7 +2135,7 @@ pub fn pollNetwork(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
                 core.net.epollNotifyOverflow = 0
                 let sEnd = core.net.sockLoopEnd()
                 for s in 0..sEnd {
-                    if core.net.sockPtrRo(s)[0].epollNodeIdx >= 0 {
+                    if core.net.sockPtrRo(s)[0].epollNodeIdx >= 0 || (core.net.sockPtrRo(s)[0].reuseGroupPad & tcb.SOCK_HAS_MULTI_EPOLL) != 0 {
                         fdops.notifySocketEpoll(core, pm, s)
                     }
                 }
@@ -2729,6 +2730,7 @@ fn sysPollWithDeadline(
     if res > 0 || isImmediate {
         return Some(u64(res))
     }
+    core.tcbPtr(idx)[0].proxyAux = u64(0)
     core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
     core.tcbPtr(idx)[0].cont  = tcb.SyscallCont.WaitPoll{
         fdsUserVa: fdsVa,
@@ -2911,6 +2913,7 @@ pub fn trySelectOrRemote(
     let res  = tryCompleteSelect(core, pm, idx, nfds, rVa, wVa, eVa, isImm)
     if res < 0 { return Some(0 -% u64(-res)) }
     if res > 0 || isImm { return Some(u64(res)) }
+    core.tcbPtr(idx)[0].proxyAux = u64(0)
     core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
     core.tcbPtr(idx)[0].cont  = tcb.SyscallCont.WaitSelect{nfds: nfds, readFdsVa: rVa, writeFdsVa: wVa, exceptFdsVa: eVa, deadlineTick: deadline}
     return None
@@ -2951,10 +2954,11 @@ pub fn sysEpollCreate(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, f
 
 fn findSockWatchInEpoll(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, eIdx: int, targetFd: i32, rk: byte, oc: byte, rid: u32): i32 {
     if rk == tcb.FD_SOCKET && oc == core.coreId && int(rid) < core.net.sockLoopEnd() {
-        let sEp = core.net.sockPtrRo(int(rid))[0].epollNodeIdx
-        let sEc = core.net.sockPtrRo(int(rid))[0].epollCore
-        if sEp < 0 { return -1 }
-        if sEc == core.coreId && core.epollWatchDirPhys != 0 {
+        let sRo = core.net.sockPtrRo(int(rid))[0]
+        let sEp = sRo.epollNodeIdx
+        let sEc = sRo.epollCore
+        if sEp < 0 && (sRo.reuseGroupPad & tcb.SOCK_HAS_MULTI_EPOLL) == 0 { return -1 }
+        if sEp >= 0 && sEc == core.coreId && core.epollWatchDirPhys != 0 {
             let wn = core.epollWatchPtr(pm, sEp)[0]
             if wn.used && int(wn.epollIdx) == eIdx && wn.fd == targetFd { return sEp }
         }
@@ -2970,7 +2974,7 @@ fn evalWatchEvents(
     l0Phys: u64
 ): u32 {
     let w = core.epollWatchPtr(pm, nodeIdx)[0]
-    if !w.used { return 0 }
+    if !w.used || (w.lastEv & tcb.EPOLL_LASTEV_DISARMED) != 0 { return 0 }
     var rawEv: u32 = 0
     if w.ownerCore == core.coreId {
         let wfd = int(w.fd)
@@ -3016,10 +3020,10 @@ fn sendRemoteEpollSubOp(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, oc: byte,
 
 fn attachLocalEpollHook(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, eIdx: int, nodeIdx: i32, rk: byte, rid: u32) {
     let wGen = if nodeIdx >= 0 && core.epollWatchDirPhys != 0 { core.epollWatchPtr(pm, nodeIdx)[0].watchGen } else { u16(0) }
-    if rk == tcb.FD_SOCKET && int(rid) < core.net.sockLoopEnd() && core.net.sockPtrRo(int(rid))[0].epollNodeIdx < 0 {
-        core.net.sockPtr(int(rid))[0].epollNodeIdx = nodeIdx
-        core.net.sockPtr(int(rid))[0].epollCore    = core.coreId
-        core.net.sockPtr(int(rid))[0].epollGen     = wGen
+    if rk == tcb.FD_SOCKET && int(rid) < core.net.sockLoopEnd() {
+        if !core.attachSockEpollWatcher(pm, int(rid), core.coreId, nodeIdx, wGen) {
+            core.epollPtr(pm, eIdx)[0].hasMultiWatch = byte(1)
+        }
     } else if rk == tcb.FD_EVENTFD && int(rid) < 32 && core.efdEpollNode[int(rid)] < 0 {
         core.efdEpollNode[int(rid)] = nodeIdx
         core.efdEpollCore[int(rid)] = core.coreId
@@ -3067,8 +3071,8 @@ pub fn sysEpollCtl(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, epfd
         let nodeIdx = findSockWatchInEpoll(core, pm, eIdx, targetFd, rk, oc, rid)
         if nodeIdx < 0 { return ~u64(1) } // -ENOENT
         if oc == core.coreId {
-            if rk == tcb.FD_SOCKET && int(rid) < core.net.sockLoopEnd() && core.net.sockPtrRo(int(rid))[0].epollNodeIdx == nodeIdx {
-                core.net.sockPtr(int(rid))[0].epollNodeIdx = i32(-1)
+            if rk == tcb.FD_SOCKET {
+                core.detachSockEpollWatcher(pm, int(rid), core.coreId, nodeIdx, u16(0))
             } else if (rk == tcb.FD_PIPE_READ || rk == tcb.FD_PIPE_WRITE) && int(rid) < 16 && core.pipeEpollNode[int(rid)] == nodeIdx {
                 core.pipeEpollNode[int(rid)] = i32(-1)
             } else if rk == tcb.FD_EVENTFD && int(rid) < 32 && core.efdEpollNode[int(rid)] == nodeIdx {
@@ -3179,6 +3183,15 @@ pub fn clearEpollEdgeBySock(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx:
     if sIdx < 0 || sIdx >= core.net.sockLoopEnd() { return }
     let ro = core.net.sockPtrRo(sIdx)[0]
     clearEpollWatchNode(core, pm, ro.epollNodeIdx, ro.epollCore, ro.epollGen, edgeBit)
+    if (ro.reuseGroupPad & tcb.SOCK_HAS_MULTI_EPOLL) != 0 && core.sockEpollExtraPhys != 0 {
+        let tbl = pm.sliceMut[tcb.SockEpollExtra](core.sockEpollExtraPhys, tcb.SOCK_EPOLL_EXTRA_SLOTS)
+        for i in 0..tcb.SOCK_EPOLL_EXTRA_SLOTS {
+            let e = tbl[i]
+            if e.used != 0 && int(e.sockIdx) == sIdx {
+                clearEpollWatchNode(core, pm, e.epollNodeIdx, e.epollCore, e.epollGen, edgeBit)
+            }
+        }
+    }
 }
 
 pub fn clearEpollEdgeByEventFd(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, eIdx: int, edgeBit: byte) {
@@ -3266,7 +3279,9 @@ fn epollWaitCore(
                 }
                 chunkCount = 0
             }
-            if (evMask & EPOLLET) == 0 {
+            if (evMask & EPOLLONESHOT) != 0 {
+                core.epollWatchPtr(pm, cur)[0].lastEv |= tcb.EPOLL_LASTEV_DISARMED
+            } else if (evMask & EPOLLET) == 0 {
                 core.epollWatchPtr(pm, cur)[0].inReady = byte(1)
                 core.epollWatchPtr(pm, cur)[0].readyPrev = keepTail
                 core.epollWatchPtr(pm, cur)[0].readyNext = i32(-1)
@@ -3311,6 +3326,10 @@ fn epollWaitCore(
             if core.epollWatchPtr(pm, walk)[0].ownerCore == core.coreId {
                 let ev = evalWatchEvents(core, pm, idx, walk, l0Phys)
                 if ev != 0 {
+                    if (core.epollWatchPtr(pm, walk)[0].events & EPOLLONESHOT) != 0 {
+                        core.epollWatchPtr(pm, walk)[0].lastEv |= tcb.EPOLL_LASTEV_DISARMED
+                        core.unlinkEpollReady(pm, eIdx, walk)
+                    }
                     let evData = core.epollWatchPtr(pm, walk)[0].data
                     let off = chunkCount * 12
                     ring.putU32LE(mut &outBuf, off, ev)
@@ -3502,6 +3521,9 @@ pub fn checkWaitMuxTask(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, t: int, n
     match core.tcbPtr(t)[0].cont {
         tcb.SyscallCont.WaitPoll(fdsVa, nfds, deadlineTick) {
             let timedOut = (deadlineTick != 0 && now >= deadlineTick)
+            if !timedOut && core.tcbPtrRo(t)[0].proxyAux == (now +% 1) {
+                return
+            }
             if hasRemotePollFds(core, pm, t, fdsVa, nfds) {
                 let rc = prepareRemotePollState(core, pm, t, false, false, timedOut, nfds, fdsVa, 0, 0, deadlineTick)
                 if rc < 0 {
@@ -3522,6 +3544,9 @@ pub fn checkWaitMuxTask(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, t: int, n
         }
         tcb.SyscallCont.WaitSelect(nfds, rVa, wVa, eVa, deadlineTick) {
             let timedOut = (deadlineTick != 0 && now >= deadlineTick)
+            if !timedOut && core.tcbPtrRo(t)[0].proxyAux == (now +% 1) {
+                return
+            }
             if hasRemoteSelectFds(core, pm, t, nfds, rVa, wVa, eVa) {
                 let rc = prepareRemotePollState(core, pm, t, true, false, timedOut, nfds, rVa, wVa, eVa, deadlineTick)
                 if rc < 0 {
@@ -4102,8 +4127,8 @@ pub fn proxyEpollCtl(
     if op == EPOLL_CTL_DEL {
         let nodeIdx = findSockWatchInEpoll(core, pm, eIdx, targetFd, rk, oc, rid)
         if nodeIdx < 0 { return ~u64(1) }
-        if oc == core.coreId && rk == tcb.FD_SOCKET && int(rid) < core.net.sockLoopEnd() && core.net.sockPtrRo(int(rid))[0].epollNodeIdx == nodeIdx {
-            core.net.sockPtr(int(rid))[0].epollNodeIdx = i32(-1)
+        if oc == core.coreId && rk == tcb.FD_SOCKET {
+            core.detachSockEpollWatcher(pm, int(rid), core.coreId, nodeIdx, u16(0))
         } else if oc == core.coreId && rk == tcb.FD_EVENTFD && int(rid) < 32 && core.efdEpollNode[int(rid)] == nodeIdx {
             core.efdEpollNode[int(rid)] = i32(-1)
         } else if oc == core.coreId && (rk == tcb.FD_PIPE_READ || rk == tcb.FD_PIPE_WRITE) && int(rid) < 16 && core.pipeEpollNode[int(rid)] == nodeIdx {
