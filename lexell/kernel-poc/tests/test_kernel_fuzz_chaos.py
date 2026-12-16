@@ -23,6 +23,8 @@ import time
 
 KERNEL_POC = Path(__file__).resolve().parent.parent
 REPO_ROOT = KERNEL_POC.parent.parent
+LXLC = Path(os.environ.get("LXLC") or (REPO_ROOT / "lexell" / "compiler" / "out" / "lxlc"))
+LXL_LIB = Path(os.environ.get("LXL_LIB") or (REPO_ROOT / "lexell" / "lib"))
 MUSL_GCC = os.environ.get("MUSL_GCC") or "musl-gcc"
 QEMU = os.environ.get("QEMU") or "qemu-system-x86_64"
 XORRISO = os.environ.get("XORRISO") or "xorriso"
@@ -40,6 +42,7 @@ FATAL_LOG_PATTERNS = (
     r"PAGE FAULT IN KERNEL",
     r"FUZZ_FAIL",
     r"RACE_FAIL",
+    r"CHAOS_FAIL",
 )
 
 
@@ -417,20 +420,192 @@ def test_gate_race(tmpdir: Path, kbuild: Path, seed: int) -> None:
     )
 
 
+def test_gate_chaos(tmpdir: Path, kbuild: Path, seed: int) -> None:
+    print(f"[Gate CHAOS] Running live 4-core KVM Self-Healing Chaos Agent (seed={seed})...")
+    chaos_dir = tmpdir / f"gate_chaos_seed_{seed}"
+    iso_root = chaos_dir / "iso_root"
+    boot_dir = iso_root / "boot"
+    boot_dir.mkdir(parents=True, exist_ok=True)
+
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+    shutil.copy2(ensure_lexfsd_elf(tmpdir, kbuild), boot_dir / "lexfsd.elf")
+
+    # Build pure-Lexell lexinit supervisor to static ELF64 via lxlc --native -O
+    lexinit_elf = chaos_dir / "lexinit.elf"
+    run_checked(
+        [
+            str(LXLC),
+            str(KERNEL_POC / "userspace" / "lexinit.lxl"),
+            "--native", "-O",
+            "-L", str(LXL_LIB),
+            "-o", str(lexinit_elf),
+        ],
+        env={"LXL_LIB": str(LXL_LIB)},
+    )
+
+    chaos_svc_elf = chaos_dir / "chaos_svc.elf"
+    run_checked([
+        MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror",
+        str(KERNEL_POC / "userspace" / "chaos_svc.c"),
+        "-o", str(chaos_svc_elf),
+    ])
+
+    chaos_monkey_elf = boot_dir / "chaos_monkey.elf"
+    run_checked([
+        MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+        f"-DCHAOS_SEED={seed}ULL",
+        str(KERNEL_POC / "userspace" / "chaos_monkey.c"),
+        "-o", str(chaos_monkey_elf),
+    ])
+
+    chaos_yaml = (
+        "hostname: lexchaos\n"
+        "mode: server\n"
+        "guardian: true\n"
+        "guardian_timeout_ms: 4000\n"
+        "services:\n"
+        "  - name: resmgr_svc\n"
+        "    cmd: [\"/bin/chaos_svc\", \"resmgr\"]\n"
+        "    respawn: true\n"
+        "    qos: latency-sla\n"
+        "  - name: watched_worker\n"
+        "    cmd: [\"/bin/chaos_svc\", \"watched\"]\n"
+        "    respawn: true\n"
+        "    qos: interactive\n"
+        "    watchdog_ms: 400\n"
+        "    watchdog_grace_ms: 600\n"
+        "  - name: http_svc\n"
+        "    cmd: [\"/bin/chaos_svc\", \"http\"]\n"
+        "    respawn: true\n"
+        "    qos: critical\n"
+    ).encode("ascii")
+
+    initrd_path = boot_dir / "initrd.tar"
+    with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
+        add_tar_bytes(tf, "etc/chaos_seed", f"{seed}\n".encode("ascii"), 0o644)
+        add_tar_bytes(tf, "etc/chaos_lexos.yaml", chaos_yaml, 0o644)
+        add_tar_bytes(tf, "bin/lexinit", lexinit_elf.read_bytes(), 0o755)
+        add_tar_bytes(tf, "bin/chaos_svc", chaos_svc_elf.read_bytes(), 0o755)
+
+    (boot_dir / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/lexfsd.elf\n"
+        "    module_cmdline: lexfsd\n"
+        "    module_path: boot():/boot/chaos_monkey.elf\n"
+        "    module_cmdline: chaos_monkey\n"
+        "    module_path: boot():/boot/initrd.tar\n"
+        "    module_cmdline: initrd\n"
+    )
+
+    ext4_img = chaos_dir / "chaos_ext4.img"
+    ext4_img.write_bytes(b"\0" * (8 * 1024 * 1024))
+    run_checked(["mke2fs", "-q", "-t", "ext4", "-b", "4096", "-F", "-L", "chaos_ext4", str(ext4_img)])
+
+    iso_path = chaos_dir / "chaos.iso"
+    build_limine_iso(iso_root, iso_path)
+
+    t0 = time.monotonic()
+    rc, log = run_qemu_iso(iso_path, ext4_img, timeout=25, smp=4)
+    elapsed_s = time.monotonic() - t0
+
+    if rc != 33:
+        raise RuntimeError(
+            f"Gate CHAOS (seed={seed}) QEMU exited with status {rc} (expected 33) in {elapsed_s:.2f}s\n{log}"
+        )
+
+    assert_no_kernel_faults(log, f"Gate CHAOS (seed={seed})")
+
+    required_markers = (
+        "[core 0] mounted ustar initramfs",
+        "[lexfsd] mounted persistent ext4 filesystem at /mnt",
+        "[core 1] AP online on independent 16 KiB stack",
+        "[core 2] AP online on independent 16 KiB stack",
+        "[core 3] AP online on independent 16 KiB stack",
+        "[lexinit] watchdog timeout for watched_worker",
+        "[lexinit] watchdog escalating SIGKILL for watched_worker",
+        "[lexinit] guardian exited pid=",
+        "[lexinit] received signal 15; shutting down",
+        "[core 0] process exited cleanly with status 0",
+    )
+    for marker in required_markers:
+        if marker not in log:
+            raise RuntimeError(f"Gate CHAOS (seed={seed}) missing marker {marker!r}:\n{log}")
+
+    pass_m = re.search(
+        r"^\[chaos_monkey\] CHAOS_PASS seed=(\d+) http_ok=(\d+) resmgr_recoveries=(\d+) "
+        r"wd_kills=(\d+) guardian_respawns=(\d+) segv_isolated=(\d+) ext4_files=(\d+)$",
+        log,
+        re.MULTILINE,
+    )
+    if not pass_m:
+        raise RuntimeError(f"Gate CHAOS (seed={seed}) missing CHAOS_PASS marker:\n{log}")
+    (
+        got_seed, http_ok, resmgr_recoveries, wd_kills,
+        guardian_respawns, segv_isolated, ext4_files,
+    ) = (int(x) for x in pass_m.groups())
+    if (
+        got_seed != seed
+        or http_ok < 50
+        or resmgr_recoveries != 2
+        or wd_kills < 1
+        or guardian_respawns != 1
+        or segv_isolated != 1
+        or ext4_files < 10
+    ):
+        raise RuntimeError(
+            f"Gate CHAOS (seed={seed}) stats below floor: seed={got_seed} http_ok={http_ok} "
+            f"resmgr_recoveries={resmgr_recoveries} wd_kills={wd_kills} "
+            f"guardian_respawns={guardian_respawns} segv_isolated={segv_isolated} "
+            f"ext4_files={ext4_files}\n{log}"
+        )
+
+    tel_m = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+"
+        r"virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
+        log,
+        re.MULTILINE,
+    )
+    if not tel_m:
+        raise RuntimeError(f"Gate CHAOS (seed={seed}) missing telemetry line:\n{log}")
+    ticks, syscalls, preempts, virtio_irqs, live_pages = (int(x) for x in tel_m.groups())
+    if live_pages != 22:
+        raise RuntimeError(
+            f"Gate CHAOS (seed={seed}) leaked physical frames! Expected live_pages == 22, got {live_pages}\n{log}"
+        )
+
+    fsck_res = run_checked(["e2fsck", "-fn", str(ext4_img)])
+    fsck_summary = fsck_res.stdout.strip().replace("\n", " | ")
+
+    for line in log.splitlines():
+        if any(tag in line for tag in ("[chaos_monkey]", "[core 0] telemetry:", "[lexfsd] mounted", "AP online")):
+            print(f"  {line}")
+    print(f"  [host e2fsck -fn] {fsck_summary}")
+    print(
+        f"  PASS Gate CHAOS (seed={seed}): QEMU exit=33, http_ok={http_ok}, "
+        f"resmgr_recoveries={resmgr_recoveries}, wd_kills={wd_kills}, "
+        f"guardian_respawns={guardian_respawns}, segv_isolated={segv_isolated}, "
+        f"ext4_files={ext4_files}, syscalls={syscalls}, preempts={preempts}, "
+        f"live_pages={live_pages} (== 22), e2fsck=0, elapsed={elapsed_s:.2f}s"
+    )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
         description="LexKernel live 4-core KVM syscall fuzzer, race-torture & chaos suite"
     )
     ap.add_argument(
         "--only",
-        default="fuzz,race",
+        default="fuzz,race,chaos",
         help="Comma-separated list of gates to run (e.g. fuzz,race,chaos)",
     )
     ap.add_argument(
         "--seed",
         type=int,
         default=42,
-        help="Deterministic PRNG seed for syscall fuzzer & race torture (default: 42)",
+        help="Deterministic PRNG seed for syscall fuzzer, race torture & chaos agent (default: 42)",
     )
     ap.add_argument(
         "--kernel-build",
@@ -440,7 +615,7 @@ def main() -> int:
     args = ap.parse_args()
 
     only = {tok.strip().lower() for tok in args.only.split(",") if tok.strip()}
-    known = {"fuzz", "race"}
+    known = {"fuzz", "race", "chaos"}
     unknown = only - known
     if unknown:
         print(f"ERROR: unknown gate(s): {', '.join(sorted(unknown))} (available: {', '.join(sorted(known))})", file=sys.stderr)
@@ -453,6 +628,8 @@ def main() -> int:
             test_gate_fuzz(tmpdir, kbuild, args.seed)
         if "race" in only:
             test_gate_race(tmpdir, kbuild, args.seed)
+        if "chaos" in only:
+            test_gate_chaos(tmpdir, kbuild, args.seed)
 
     print("ALL REQUESTED KERNEL FUZZ/CHAOS GATES PASSED!")
     return 0
