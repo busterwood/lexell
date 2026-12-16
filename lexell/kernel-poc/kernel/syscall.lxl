@@ -1670,6 +1670,30 @@ fn handleLexFsPoll(
     }
     core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
     core.tcbPtr(idx)[0].cont = tcb.SyscallCont.LexFsServerWait
+    if core.coreId == 0 && (core.syscallsHandled & 31) != 0 &&
+       core.net.activeCount == 0 && core.blkQueue.freeSlotMask == 0xffff_ffff &&
+       !sched.anyInboundPending(core, rxPeer) {
+        match core.popReadySlot() {
+            Some(nextIdx) {
+                let n = int(nextIdx)
+                var isReady = false
+                match core.tcbPtrRo(n)[0].state {
+                    tcb.TaskState.Ready { isReady = true }
+                    else {}
+                }
+                var isWaitExit = false
+                match core.tcbPtrRo(n)[0].cont {
+                    tcb.SyscallCont.WaitRemoteExit(_, _) { isWaitExit = true }
+                    else {}
+                }
+                if isReady && !isWaitExit && core.tcbPtrRo(n)[0].sigPending == 0 {
+                    proc.resumeActiveSlotDirect(core, n)
+                }
+                if isReady { core.enqueueReadySlot(nextIdx) }
+            }
+            None {}
+        }
+    }
     arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
 }
 
@@ -1835,6 +1859,7 @@ fn tryDispatchLexFsFd(
         reqSl[0].reqKind = lexfs.REQ_FCHDIR; reqSl[0].op = lexfs.OP_BUILD_DIR_PATH
     } else if sysno == SYS_FSYNC || sysno == SYS_FDATASYNC {
         reqSl[0].reqKind = lexfs.REQ_SYNC; reqSl[0].op = lexfs.OP_SYNC
+        reqSl[0].flags = if sysno == SYS_FDATASYNC { u32(1) } else { u32(0) }
     } else if sysno == SYS_GETDENTS64 {
         if fe.kind != tcb.FD_LEXFS_DIR { return }
         if a2 == 0 { core.tcbPtr(idx)[0].regs.rax = ~u64(13); proc.resumeActiveSlot(core, idx) }
@@ -2253,6 +2278,28 @@ fn canMigrateExecToAp(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, p
        pSlice[plen - 3] == byte('f') && pSlice[plen - 2] == byte('s') && pSlice[plen - 1] == byte('d') { return false }
     if plen >= 4 && pSlice[plen - 4] == byte('_') && pSlice[plen - 3] == byte('d') &&
        pSlice[plen - 2] == byte('r') && pSlice[plen - 1] == byte('v') { return false }
+    // Keep a standalone non-ServiceCtx user process on Core 0 (zero cross-core IPIs to lexfsd)
+    // and migrate concurrent sibling / ServiceCtx processes to AP cores for full SMP scaling.
+    if core.getServiceCtx(pm, idx).serviceId == 0 {
+        let myParent = tp[0].parentIdx
+        var core0HasOtherUserProc = false
+        for t in 0..core.tcbLoopEnd() {
+            if t == idx || t == int(myParent) { continue }
+            let ot = core.tcbPtrRo(t)
+            if ot[0].isDaemon { continue }
+            match ot[0].state {
+                tcb.TaskState.Free, tcb.TaskState.Zombie { continue }
+                else {}
+            }
+            match ot[0].cont {
+                tcb.SyscallCont.WaitRemoteProc(_, _, _) { continue }
+                else {}
+            }
+            core0HasOtherUserProc = true
+            break
+        }
+        if !core0HasOtherUserProc { return false }
+    }
     var me = vfs.emptyMountEntry()
     if fdops.lookupLexFsMount(core, pm, pSlice, mut &me) { return true }
     let vIdx = core.vfs.find(pSlice)
@@ -3871,7 +3918,7 @@ fn dispatchLexellSyscall(
             }
             proc.resumeActiveSlot(core, idx)
         }
-        SYS_LEXELL_BLK_BATCH      { core.tcbPtr(idx)[0].regs.rax = sched.sysBlkBatch(core, txPeer, pm, idx, a1, a2, a3); proc.resumeActiveSlot(core, idx) }
+        SYS_LEXELL_BLK_BATCH      { sched.sysBlkBatch(core, txPeer, pm, idx, a1, a2, a3) }
         vfio.SYS_LEXELL_VFIO_CLAIM { handleVfioClaim(core, txPeer, rxPeer, pm, idx, a1, a2) }
         vfio.SYS_LEXELL_VFIO_BIND_IRQ {
             if core.coreId != 0 {
@@ -4035,28 +4082,44 @@ fn dispatchLinuxLow(
         }
         SYS_FSYNC {
             tryDispatchLexFsFd(core, txPeer, rxPeer, pm, idx, a1, a2, a3, SYS_FSYNC)
-            if a1 < u64(tcb.MAX_FDS) && core.getFd(pm, idx, int(a1)).kind == tcb.FD_BLK3 {
-                let frc = sched.enqueueBlk3Flush(core, pm, idx, a1)
-                if frc != 0 {
-                    core.tcbPtr(idx)[0].regs.rax = frc
-                    proc.resumeActiveSlot(core, idx)
+            if a1 < u64(tcb.MAX_FDS) {
+                let fk = core.getFd(pm, idx, int(a1)).kind
+                if fk == tcb.FD_BLKDEV {
+                    sched.sysBlkFlush(core, txPeer, pm, idx, a1)
                 }
-                arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
+                if fk == tcb.FD_BLK3 {
+                    let frc = sched.enqueueBlk3Flush(core, pm, idx, a1)
+                    if frc != 0 {
+                        core.tcbPtr(idx)[0].regs.rax = frc
+                        proc.resumeActiveSlot(core, idx)
+                    }
+                    arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
+                }
+                core.tcbPtr(idx)[0].regs.rax = if fk == tcb.FD_NONE { ~u64(8) } else { 0 }
+                proc.resumeActiveSlot(core, idx)
             }
-            core.tcbPtr(idx)[0].regs.rax = if a1 >= u64(tcb.MAX_FDS) || core.getFd(pm, idx, int(a1)).kind == tcb.FD_NONE { ~u64(8) } else { 0 }
+            core.tcbPtr(idx)[0].regs.rax = ~u64(8)
             proc.resumeActiveSlot(core, idx)
         }
         SYS_FDATASYNC {
             tryDispatchLexFsFd(core, txPeer, rxPeer, pm, idx, a1, a2, a3, SYS_FDATASYNC)
-            if a1 < u64(tcb.MAX_FDS) && core.getFd(pm, idx, int(a1)).kind == tcb.FD_BLK3 {
-                let frc = sched.enqueueBlk3Flush(core, pm, idx, a1)
-                if frc != 0 {
-                    core.tcbPtr(idx)[0].regs.rax = frc
-                    proc.resumeActiveSlot(core, idx)
+            if a1 < u64(tcb.MAX_FDS) {
+                let fk = core.getFd(pm, idx, int(a1)).kind
+                if fk == tcb.FD_BLKDEV {
+                    sched.sysBlkFlush(core, txPeer, pm, idx, a1)
                 }
-                arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
+                if fk == tcb.FD_BLK3 {
+                    let frc = sched.enqueueBlk3Flush(core, pm, idx, a1)
+                    if frc != 0 {
+                        core.tcbPtr(idx)[0].regs.rax = frc
+                        proc.resumeActiveSlot(core, idx)
+                    }
+                    arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
+                }
+                core.tcbPtr(idx)[0].regs.rax = if fk == tcb.FD_NONE { ~u64(8) } else { 0 }
+                proc.resumeActiveSlot(core, idx)
             }
-            core.tcbPtr(idx)[0].regs.rax = if a1 >= u64(tcb.MAX_FDS) || core.getFd(pm, idx, int(a1)).kind == tcb.FD_NONE { ~u64(8) } else { 0 }
+            core.tcbPtr(idx)[0].regs.rax = ~u64(8)
             proc.resumeActiveSlot(core, idx)
         }
         SYS_MKDIR {
