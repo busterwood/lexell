@@ -1,16 +1,16 @@
 # LexKernel
 
-**Mainframe uptime, zero-reboot security upgrades, and twice the usable capacity per server — on standard x86-64 hardware running your existing Linux software.**
+**Mainframe-inspired uptime, zero-reboot security upgrades, and predictable tail latency under load — on standard x86-64 hardware running your existing Linux software.**
 
-Linux powers most of the internet because it runs everywhere — and because engineering teams have learned to work around its limits by **buying twice as many servers as they need, rebooting machines for updates, and building sprawling clusters to survive crashes**.
+Linux powers most of the internet because it runs everywhere — and because engineering teams have learned to work around its limits by **leaving large CPU/I/O headroom margins, rebooting machines for kernel updates, and building sprawling clusters to survive crashes**.
 
-Those everyday workarounds carry a huge hidden cost:
+Those everyday workarounds carry a real operational cost:
 
 - **Security updates force downtime and reboots** — patching a traditional OS kernel means draining active users off the server, rebooting, and waiting minutes for apps and caches to warm back up.
 - **One OS or driver bug crashes the whole machine** — with 30+ million lines of device drivers, filesystems, and core OS code sharing one giant pool of memory, a single bug takes down every app and user on the host.
-- **You pay for twice the servers you actually need** — production Linux fleets routinely add new servers at **50%–60% CPU** because beyond that point, internal lock contention and background disk writes cause customer response times to spike unpredictably.
+- **Background I/O and lock contention spike tail latency** — when backups, log compaction, or analytics jobs saturate disk queues and shared kernel locks, foreground P99 latency degrades unless you keep generous spare headroom on every server.
 
-Fifty years ago, mainframes solved these exact problems because **rebooting was unacceptable and leaving half your hardware idle was unthinkable**. **LexKernel** brings those proven ideas to ordinary x86-64 servers in a clean, memory-safe kernel written in [Lexell](README.md) (**`48,217` code LOC** full / **`46,698` code LOC** headless `--profile server`, `50,815` total lines), without mainframe prices and without forcing you to rewrite your existing Linux programs. *(And when you run multiple servers, LexKernel pairs directly with **[LexPlex](LEXPLEX.md)** to replace Kubernetes and Docker in under 1 MB of RAM.)*
+Fifty years ago, mainframes tackled these problems because **rebooting was unacceptable and foreground SLAs had to hold even under heavy batch load**. **LexKernel** brings those proven ideas to ordinary x86-64 servers in a clean, memory-safe kernel written in [Lexell](README.md) (**`48,217` code LOC** full / **`46,698` code LOC** headless `--profile server`, `50,815` total lines), without mainframe prices and without forcing you to rewrite your existing Linux programs. *(And when you run multiple servers, LexKernel pairs directly with **[LexPlex](LEXPLEX.md)** to replace Kubernetes and Docker in under 1 MB of RAM.)*
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexkernel-compare-dark.svg">
@@ -66,11 +66,11 @@ sequenceDiagram
 
 ---
 
-## 3. Cut your server bill in half — predictable speed even at high load
+## 3. Predictable tail latency even under heavy background load
 
-**The problem today:** Most cloud fleets buy twice as many servers as their average traffic requires so CPUs hover around 50% utilization. Why? Because as soon as a background backup, log compaction, or analytics job kicks in, it floods the solid-state drive queue — forcing urgent customer requests to wait behind bulk background writes.
+**The problem today:** On mixed workloads, foreground P99 latency often degrades well before a server reaches peak utilization — once a background backup, log compaction, or analytics job floods the SSD hardware queue or starves a shared server process, urgent customer requests stall behind bulk work.
 
-**How LexKernel solves it:** Every piece of work in LexKernel runs under a **lock-free per-core EEVDF scheduler** (Earliest Eligible Virtual Deadline First, pure `u64` integer math) that unifies explicit **WLM Service Classes** (`QOS_CRITICAL_SYS`, `QOS_LATENCY_SLA`, `QOS_INTERACTIVE`, `QOS_BATCH_BG`), standard Linux `nice` / `ioprio`, and **IPC weight donation** for Ring-3 servers (so urgent requests never stall behind background work inside `lexfsd`, Resource Managers, or local sockets/pipes). Down at the storage layer, LexKernel **permanently reserves 25% of hardware SSD slots** exclusively for urgent requests — so even when background jobs run flat-out at 100%, customer response times stay fast and predictable.
+**How LexKernel solves it:** Every piece of work in LexKernel runs under a **lock-free per-core EEVDF scheduler** (Earliest Eligible Virtual Deadline First, pure `u64` integer math) that unifies explicit **WLM Service Classes** (`QOS_CRITICAL_SYS`, `QOS_LATENCY_SLA`, `QOS_INTERACTIVE`, `QOS_BATCH_BG`), standard Linux `nice` / `ioprio`, and **IPC weight donation** for Ring-3 servers (so urgent requests never stall behind background work inside `lexfsd`, Resource Managers, or local sockets/pipes). Down at the storage layer, LexKernel **permanently reserves 25% of hardware SSD slots** exclusively for urgent requests — keeping foreground P99 latency essentially flat in live KVM saturation gates (`Gate 17A`, `Gate 24B`) even while background jobs saturate disk and CPU at 100%.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexkernel-wlm-dma-dark.svg">
@@ -129,7 +129,7 @@ When you scale from a single machine to a rack of **3 to 16 servers**, **[LexPle
 |---|---|---|
 | **OS kernel security updates** | Drain traffic & reboot (or fragile livepatch) | **~1 ms post-quantum signed live update** (`0` dropped requests, `0` reboot) |
 | **OS or driver bug blast radius** | Whole server panics & drops all users | **1 task stopped**; drivers & `ext4` restart in milliseconds |
-| **Safe server CPU utilization** | Often capped at 50–60% to protect tail latency | **High utilization** via per-core EEVDF + IPC weight donation + 25% reserved SSD slots |
+| **Tail latency under background load** | Requires careful `cgroup` + `io.latency` tuning to avoid queue stalls | **Bounded P99 under saturation** via per-core EEVDF + IPC weight donation + 25% reserved SSD slots |
 | **Multi-core internal locks** | Thousands of contended spinlocks & mutexes | **Zero locks** (`0` `LOCK`, `0` mem-`xchg`, NUMA-aware up to `255` cores) |
 | **Core kernel codebase size** | 30,000,000+ lines in privileged kernel mode | **`48,217` code LOC** (`50,815` total lines full; **`46,698`** headless `--profile server`; drivers & filesystems in user space) |
 | **Post-quantum security** | Manual opt-in; classical crypto by default | **Mandatory Hybrid PQC (`ML-DSA-87` + `ML-KEM-1024`, CNSA 2.0 ready)** + fail-closed Ring-0 ACLs |

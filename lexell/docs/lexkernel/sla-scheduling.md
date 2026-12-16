@@ -2,7 +2,7 @@
 
 *[← Back to LexKernel Overview](../../../LEXKERNEL.md) · [LexPlex Overview](../../../LEXPLEX.md)*
 
-Why do production Linux servers routinely autoscale at **50%–60% CPU utilization**? Because Linux `cgroups` and `nice` priorities stop at the user/kernel boundary. Once a background backup, log compaction, or bulk analytics scan submits thousands of dirty 4 KiB pages into the block layer, those background writes fill the NVMe/VirtIO hardware submission queue — forcing an urgent foreground user query to stall behind bulk I/O (**hardware priority inversion**). Likewise, in microkernel-style systems with user-space filesystems and drivers, a high-priority request can stall if the Ring-3 server handling it runs at a lower priority (**IPC priority inversion**).
+Mixed production servers often suffer foreground tail-latency spikes well before hardware is exhausted: once a background backup, log compaction, or bulk analytics scan floods the NVMe/VirtIO hardware submission queue, urgent foreground queries can stall behind bulk I/O (**hardware priority inversion**) unless carefully throttled. Likewise, in microkernel-style systems with user-space filesystems and drivers, a high-priority request can stall if the Ring-3 server handling it runs at a lower priority (**IPC priority inversion**).
 
 Inspired by IBM z/OS Workload Manager (`WLM`), LexKernel combines a **lock-free per-core EEVDF scheduler**, **IPC weight donation** for Ring-3 servers, and **permanently reserved hardware SSD slots** driven by a unified 4-byte `EnclaveTag`.
 
