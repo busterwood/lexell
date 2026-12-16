@@ -3455,6 +3455,48 @@ pub fn sysStatfs(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, pathOr
     return if uaccess.copyToUser(mut &core.pool, pm, core.tcbPtr(idx)[0].regs.cr3, bufVa, &sf) { 0 } else { ~u64(13) }
 }
 
+fn sendfileWriteSocketChunk(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    sIdx: int,
+    data: &[byte]
+): i32 {
+    if sIdx < 0 || sIdx >= core.net.sockLoopEnd() { return -9 }
+    let ro = core.net.sockPtrRo(sIdx)[0]
+    if ro.sockKind == net.SOCK_KIND_UDP || (ro.sockKind == net.SOCK_KIND_UNIX && ro.reusePort == 1) {
+        return -22 // -EINVAL for datagram/seqpacket
+    }
+    if (ro.reuseGroupPad & byte(2)) != 0 { return -32 }
+    if (ro.sockKind == net.SOCK_KIND_UNIX || ro.isLoopback) && ro.peerCore != byte(0xff) {
+        if ro.state == net.SOCK_CLOSED || ro.state == net.SOCK_FREE { return -32 }
+        if ro.state != net.SOCK_ESTABLISHED && ro.state != net.SOCK_CLOSE_WAIT { return -107 }
+        if ro.peerSock == net.SOCK_NONE { return -32 }
+        let n = len(data)
+        if n == 0 { return 0 }
+        let pg = match core.pool.allocZeroed(pm) { Some(p) { p } None { return -12 } }
+        let dst = pm.sliceMut[byte](pg, n)
+        for i in 0..n { dst[i] = data[i] }
+        var lp: [48]byte = [0; 48]
+        ring.putU16LE(mut &lp, 0, ro.peerSock)
+        lp[2] = byte(1)
+        ring.putU16LE(mut &lp, 4, u16(n))
+        ring.putU16LE(mut &lp, 6, ro.zcLen)
+        ring.putU64LE(mut &lp, 8, pg)
+        let _u = core.pushPeerMsg(ro.peerCore, ring.msgWithPayload(ring.OP_LOOPBACK_DATA, core.coreId, byte(16), lp))
+        return i32(n)
+    }
+    let sent = core.net.tcpQueueData(mut &core.pool, pm, sIdx, data)
+    if sent > 0 {
+        let ro2 = core.net.sockPtrRo(sIdx)[0]
+        if (ro2.sockKind == net.SOCK_KIND_UNIX || ro2.isLoopback) && ro2.peerCore == byte(0xff) && ro2.peerSock != net.SOCK_NONE {
+            notifySocketEpoll(core, pm, int(ro2.peerSock))
+        } else {
+            core.net.txDrain(pm, sIdx)
+        }
+    }
+    return sent
+}
+
 pub fn sysSendfile(
     core: mut &tcb.CoreLocal,
     pm: arch.PhysMapper,
@@ -3475,8 +3517,12 @@ pub fn sysSendfile(
     if (inFe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 1 || (outFe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 0 {
         return ~u64(8) // -EBADF
     }
-    if inFe.kind != tcb.FD_VFS_FILE || (outFe.kind != tcb.FD_VFS_FILE && outFe.kind != tcb.FD_DEV_NULL) {
+    if inFe.kind != tcb.FD_VFS_FILE ||
+       (outFe.kind != tcb.FD_VFS_FILE && outFe.kind != tcb.FD_DEV_NULL && outFe.kind != tcb.FD_SOCKET) {
         return ~u64(21) // -EINVAL (caller falls back to read/write loop)
+    }
+    if outFe.kind == tcb.FD_SOCKET && core.net.ready {
+        let _p = core.net.poll(mut &core.pool, pm)
     }
     let cr3 = core.tcbPtr(idx)[0].regs.cr3
     var curOff: u32 = inFe.offset
@@ -3489,11 +3535,14 @@ pub fn sysSendfile(
         if (v >> 63) != 0 || v > 0xffff_ffff { return ~u64(21) }
         curOff = u32(v)
     }
-    var kbuf: [512]byte = [0; 512]
+    if core.pathScratchPhys == 0 {
+        return ~u64(11) // -ENOMEM
+    }
+    let kbuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(7) * 4096, 4096)
     var total: u64 = 0
     while total < count {
         let rem = count - total
-        let step = if rem > 512 { 512 } else { int(rem) }
+        let step = if rem > 4096 { 4096 } else { int(rem) }
         let got = core.vfs.readFile(pm, int(inFe.targetIdx), curOff, mut &kbuf[0..step])
         if got == 0 { break }
         if outFe.kind == tcb.FD_VFS_FILE {
@@ -3508,6 +3557,15 @@ pub fn sysSendfile(
             curOff += u32(wres)
             total += u64(wres)
             if u32(wres) < got { break }
+        } else if outFe.kind == tcb.FD_SOCKET {
+            let sent = sendfileWriteSocketChunk(core, pm, int(outFe.targetIdx), &kbuf[0..int(got)])
+            if sent < 0 {
+                if total > 0 { break }
+                return 0 -% u64(-int(sent))
+            }
+            curOff += u32(sent)
+            total += u64(sent)
+            if u32(sent) < got { break }
         } else {
             curOff += got
             total += u64(got)

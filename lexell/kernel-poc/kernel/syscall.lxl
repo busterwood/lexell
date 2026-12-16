@@ -202,6 +202,8 @@ const SYS_EPOLL_WAIT: u64      = 232
 const SYS_EPOLL_CTL: u64       = 233
 const SYS_TGKILL: u64          = 234
 const SYS_INOTIFY_INIT: u64      = 253
+const SYS_IOPRIO_SET: u64      = 251
+const SYS_IOPRIO_GET: u64      = 252
 const SYS_INOTIFY_ADD_WATCH: u64 = 254
 const SYS_INOTIFY_RM_WATCH: u64  = 255
 const SYS_OPENAT: u64          = 257
@@ -3383,6 +3385,89 @@ fn enforceSeccomp(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch
     arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
 }
 
+fn findPriorityTarget(core: &tcb.CoreLocal, idx: int, which: u64, who: u64, isIoprio: bool): int {
+    let minW: u64 = if isIoprio { 1 } else { 0 }
+    let maxW: u64 = if isIoprio { 3 } else { 2 }
+    if which < minW || which > maxW { return -22 }
+    if who == 0 { return idx }
+    let kind = which - minW
+    for t in 0..core.tcbLoopEnd() {
+        var alive = false
+        match core.tcbPtrRo(t)[0].state {
+            tcb.TaskState.Ready, tcb.TaskState.Running, tcb.TaskState.Waiting { alive = true }
+            else {}
+        }
+        if !alive { continue }
+        let ro = core.tcbPtrRo(t)[0]
+        if kind == 0 && (u64(ro.id) == who || u64(ro.tgid) == who) { return t }
+        if kind == 1 && u64(ro.pgid) == who { return t }
+        if kind == 2 && u64(ro.uid) == who { return t }
+    }
+    return -3 // -ESRCH
+}
+
+fn handleGetPriority(core: &tcb.CoreLocal, idx: int, which: u64, who: u64): u64 {
+    let t = findPriorityTarget(core, idx, which, who, false)
+    if t < 0 { return 0 -% u64(-t) }
+    return u64(20 - int(core.tcbPtrRo(t)[0].niceVal))
+}
+
+fn handleSetPriority(core: mut &tcb.CoreLocal, idx: int, which: u64, who: u64, prio: u64): u64 {
+    let t = findPriorityTarget(core, idx, which, who, false)
+    if t < 0 { return 0 -% u64(-t) }
+    let raw32 = prio & 0xffff_ffff
+    var newNice: i32 = if (raw32 & 0x8000_0000) != 0 { i32(int(raw32) - 0x1_0000_0000) } else { i32(raw32) }
+    if newNice < -20 { newNice = -20 }
+    if newNice > 19 { newNice = 19 }
+    let caller = core.tcbPtrRo(idx)[0]
+    let oldNice = core.tcbPtrRo(t)[0].niceVal
+    let isPriv = caller.euid == 0 || (caller.caps & tcb.CAP_WLM_ADMIN) != 0
+    if t != idx && !isPriv && caller.euid != core.tcbPtrRo(t)[0].uid { return ~u64(0) } // -EPERM
+    if newNice < oldNice && newNice < 0 && !isPriv { return ~u64(12) } // -EACCES
+    let qos: byte = if newNice < 0 {
+        wlm.QOS_LATENCY_SLA
+    } else if newNice >= 10 {
+        wlm.QOS_BATCH_BG
+    } else {
+        wlm.QOS_INTERACTIVE
+    }
+    let tp = core.tcbPtr(t)
+    tp[0].niceVal = newNice
+    tp[0].enclave.qosClass = qos
+    return 0
+}
+
+fn handleIoprioSet(core: mut &tcb.CoreLocal, idx: int, which: u64, who: u64, ioprio: u64): u64 {
+    let t = findPriorityTarget(core, idx, which, who, true)
+    if t < 0 { return 0 -% u64(-t) }
+    if ioprio > 0xffff { return ~u64(21) }
+    let cls  = (ioprio >> 13) & 7
+    let data = ioprio & 0x1fff
+    if cls > 3 || data > 7 { return ~u64(21) }
+    let caller = core.tcbPtrRo(idx)[0]
+    let isPriv = caller.euid == 0 || (caller.caps & tcb.CAP_WLM_ADMIN) != 0
+    if t != idx && !isPriv && caller.euid != core.tcbPtrRo(t)[0].uid { return ~u64(0) } // -EPERM
+    if cls == 1 && !isPriv { return ~u64(0) } // -EPERM for IOPRIO_CLASS_RT
+    let qos: byte = if cls == 1 {
+        wlm.QOS_LATENCY_SLA
+    } else if cls == 3 || (cls == 2 && data >= 6) {
+        wlm.QOS_BATCH_BG
+    } else {
+        wlm.QOS_INTERACTIVE
+    }
+    let tp = core.tcbPtr(t)
+    tp[0].ioprioVal = u16(ioprio)
+    tp[0].enclave.qosClass = qos
+    return 0
+}
+
+fn handleIoprioGet(core: &tcb.CoreLocal, idx: int, which: u64, who: u64): u64 {
+    let t = findPriorityTarget(core, idx, which, who, true)
+    if t < 0 { return 0 -% u64(-t) }
+    let v = core.tcbPtrRo(t)[0].ioprioVal
+    return if v == 0 { u64((2 << 13) | 4) } else { u64(v) }
+}
+
 pub fn onSyscallTrap(
     core: mut &tcb.CoreLocal,
     txPeer: mut &ring.SpscRing,
@@ -3996,8 +4081,10 @@ pub fn onSyscallTrap(
         }
         SYS_CAPGET { core.tcbPtr(idx)[0].regs.rax = handleCapGetSet(core, pm, idx, false, a1, a2); proc.resumeActiveSlot(core, idx) }
         SYS_CAPSET { core.tcbPtr(idx)[0].regs.rax = handleCapGetSet(core, pm, idx, true, a1, a2); proc.resumeActiveSlot(core, idx) }
-        SYS_GETPRIORITY { core.tcbPtr(idx)[0].regs.rax = if a1 > 2 { ~u64(21) } else { 20 }; proc.resumeActiveSlot(core, idx) }
-        SYS_SETPRIORITY { core.tcbPtr(idx)[0].regs.rax = if a1 > 2 { ~u64(21) } else { 0 }; proc.resumeActiveSlot(core, idx) }
+        SYS_GETPRIORITY { core.tcbPtr(idx)[0].regs.rax = handleGetPriority(core, idx, a1, a2); proc.resumeActiveSlot(core, idx) }
+        SYS_SETPRIORITY { core.tcbPtr(idx)[0].regs.rax = handleSetPriority(core, idx, a1, a2, a3); proc.resumeActiveSlot(core, idx) }
+        SYS_IOPRIO_SET  { core.tcbPtr(idx)[0].regs.rax = handleIoprioSet(core, idx, a1, a2, a3); proc.resumeActiveSlot(core, idx) }
+        SYS_IOPRIO_GET  { core.tcbPtr(idx)[0].regs.rax = handleIoprioGet(core, idx, a1, a2); proc.resumeActiveSlot(core, idx) }
         SYS_SCHED_SETPARAM { core.tcbPtr(idx)[0].regs.rax = if a2 == 0 { ~u64(21) } else { 0 }; proc.resumeActiveSlot(core, idx) }
         SYS_SCHED_GETPARAM {
             if a2 == 0 { core.tcbPtr(idx)[0].regs.rax = ~u64(21) }

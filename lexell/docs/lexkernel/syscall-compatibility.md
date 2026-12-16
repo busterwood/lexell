@@ -8,8 +8,8 @@
 ## Summary
 
 - **Linux x86-64 ABI calls in table:** `386` (syscall numbers `0–472`; snapshot of Linux `asm/unistd_64.h`).
-- **Supported:** `214` (55.4%) — a matching dispatch arm exists in `kernel/syscall.lxl`.
-- **Not supported:** `172` (44.6%) — no Linux ABI handler.
+- **Supported:** `216` (56.0%) — a matching dispatch arm exists in `kernel/syscall.lxl`.
+- **Not supported:** `170` (44.0%) — no Linux ABI handler.
 - **Lexell-native syscalls:** `25` (listed [below](#lexell-native-syscalls-not-linux-abi); these are not Linux ABI calls).
 - **Linux numbers shadowed by Lexell-native syscalls:** `18` (450, 451, 452, 456, 457, 459, 460, 461, 462, 463, 465, 466, 467, 468, 469, 470, 471, 472).
 
@@ -21,7 +21,7 @@
 - **Number collisions:** Lexell-native syscalls occupy numbers `450–478`, overlapping Linux x86-64 numbers `450–472`. Those Linux rows are marked *Not supported (number collision)*: calling one invokes the Lexell-native handler, not `-ENOSYS`. (Linux `453`, `454`, `455`, `458`, and `464` have no Lexell handler and do return `-ENOSYS`.)
 - Linux 32-bit `ia32` emulation is not implemented; this map covers the x86-64 ABI (`asm/unistd_64.h`) only. There is no Linux `ebpf`/netlink/netfilter stack; `setsockopt` implements only the socket options used by supported network software.
 
-## Supported Linux ABI calls (214)
+## Supported Linux ABI calls (216)
 
 The dispatched Linux syscalls in number order. The full table below maps every Linux x86-64 ABI number, including unsupported calls and their behavior.
 
@@ -43,13 +43,13 @@ sethostname, gettid, setxattr, lsetxattr, fsetxattr, getxattr, lgetxattr, fgetxa
 llistxattr, flistxattr, removexattr, lremovexattr, fremovexattr, tkill, time, futex,
 sched_setaffinity, sched_getaffinity, epoll_create, getdents64, set_tid_address, fadvise64,
 clock_settime, clock_gettime, clock_getres, clock_nanosleep, exit_group, epoll_wait, epoll_ctl,
-tgkill, inotify_init, inotify_add_watch, inotify_rm_watch, openat, mkdirat, fchownat, newfstatat,
-unlinkat, renameat, linkat, symlinkat, readlinkat, fchmodat, faccessat, pselect6, ppoll,
-set_robust_list, get_robust_list, sync_file_range, utimensat, epoll_pwait, signalfd, timerfd_create,
-eventfd, fallocate, timerfd_settime, timerfd_gettime, accept4, signalfd4, eventfd2, epoll_create1,
-dup3, pipe2, inotify_init1, preadv, pwritev, prlimit64, getcpu, renameat2, seccomp, getrandom,
-memfd_create, membarrier, copy_file_range, preadv2, pwritev2, statx, rseq, clone3, close_range,
-faccessat2
+tgkill, ioprio_set, ioprio_get, inotify_init, inotify_add_watch, inotify_rm_watch, openat, mkdirat,
+fchownat, newfstatat, unlinkat, renameat, linkat, symlinkat, readlinkat, fchmodat, faccessat,
+pselect6, ppoll, set_robust_list, get_robust_list, sync_file_range, utimensat, epoll_pwait,
+signalfd, timerfd_create, eventfd, fallocate, timerfd_settime, timerfd_gettime, accept4, signalfd4,
+eventfd2, epoll_create1, dup3, pipe2, inotify_init1, preadv, pwritev, prlimit64, getcpu, renameat2,
+seccomp, getrandom, memfd_create, membarrier, copy_file_range, preadv2, pwritev2, statx, rseq,
+clone3, close_range, faccessat2
 ```
 
 ## Full Linux x86-64 syscall table
@@ -98,7 +98,7 @@ faccessat2
 | 37 | `alarm` | Supported | Handled by the Linux ABI dispatcher. |
 | 38 | `setitimer` | Supported | Handled by the Linux ABI dispatcher. |
 | 39 | `getpid` | Supported | Handled by the Linux ABI dispatcher. |
-| 40 | `sendfile` | Supported | Handled by the Linux ABI dispatcher. |
+| 40 | `sendfile` | Supported | Handled by the Linux ABI dispatcher (4 KiB scratch transfers for VFS file→file, file→`/dev/null`, and file→TCP/UNIX stream socket). |
 | 41 | `socket` | Supported | Handled by the Linux ABI dispatcher. |
 | 42 | `connect` | Supported | Handled by the Linux ABI dispatcher. |
 | 43 | `accept` | Supported | Handled by the Linux ABI dispatcher. |
@@ -204,7 +204,7 @@ faccessat2
 | 138 | `fstatfs` | Supported | Handled by the Linux ABI dispatcher. |
 | 139 | `sysfs` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=139`. |
 | 140 | `getpriority` | Supported | Handled by the Linux ABI dispatcher. |
-| 141 | `setpriority` | Supported | Handled by the Linux ABI dispatcher. |
+| 141 | `setpriority` | Supported | Handled by the Linux ABI dispatcher; maps Linux nice values (`-20..19`) directly to WLM `EnclaveTag` QoS (`<0` → `QOS_LATENCY_SLA`, `0..9` → `QOS_INTERACTIVE`, `>=10` → `QOS_BATCH_BG`). |
 | 142 | `sched_setparam` | Supported | Handled by the Linux ABI dispatcher. |
 | 143 | `sched_getparam` | Supported | Handled by the Linux ABI dispatcher. |
 | 144 | `sched_setscheduler` | Supported | Handled by the Linux ABI dispatcher. |
@@ -264,7 +264,7 @@ faccessat2
 | 198 | `lremovexattr` | Supported | Handled by the Linux ABI dispatcher. |
 | 199 | `fremovexattr` | Supported | Handled by the Linux ABI dispatcher. |
 
-### Syscalls 200–299 (53/100 supported)
+### Syscalls 200–299 (55/100 supported)
 
 | # | Linux syscall | LexKernel status | If called / LexKernel alternative |
 |---:|---|---|---|
@@ -319,8 +319,8 @@ faccessat2
 | 248 | `add_key` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=248`. |
 | 249 | `request_key` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=249`. |
 | 250 | `keyctl` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=250`. |
-| 251 | `ioprio_set` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=251`. |
-| 252 | `ioprio_get` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=252`. |
+| 251 | `ioprio_set` | Supported | Handled by the Linux ABI dispatcher; maps `IOPRIO_CLASS_RT`/`BE`/`IDLE` directly to WLM `EnclaveTag` QoS (`RT` → `QOS_LATENCY_SLA`, `BE 6..7`/`IDLE` → `QOS_BATCH_BG`). |
+| 252 | `ioprio_get` | Supported | Handled by the Linux ABI dispatcher. |
 | 253 | `inotify_init` | Supported | Handled by the Linux ABI dispatcher. |
 | 254 | `inotify_add_watch` | Supported | Handled by the Linux ABI dispatcher. |
 | 255 | `inotify_rm_watch` | Supported | Handled by the Linux ABI dispatcher. |
