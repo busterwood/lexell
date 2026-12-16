@@ -299,6 +299,70 @@ pub fn mapUserPageFast(
     return mapDemandPageFast(pool, pm, pml4Phys, vaddr, (physFrame & PTE_ADDR_MASK) | flags | PTE_PRESENT | PTE_USER, lastPdKey, lastPtPhys)
 }
 
+pub fn ensureUserPtPage(
+    pool: mut &pmm.FramePool, pm: arch.PhysMapper, pml4Phys: u64, vaddr: u64,
+    lastPdKey: mut &u64, lastPtPhys: mut &u64
+): Result[u64, &str] {
+    if vaddr >= USER_CANONICAL_LIMIT { return Err("refusing to map user page outside canonical lower half") }
+    let pdKey = vaddr >> 21
+    if lastPtPhys != 0 && pdKey == lastPdKey {
+        return Ok(lastPtPhys)
+    }
+    let pdptPhys = try walkOrAllocNext(pool, pm, pml4Phys, int((vaddr >> 39) & 511))
+    let pdPhys   = try walkOrAllocNext(pool, pm, pdptPhys, int((vaddr >> 30) & 511))
+    let ptPhys   = try walkOrAllocNext(pool, pm, pdPhys,   int(pdKey & 511))
+    lastPdKey  = pdKey
+    lastPtPhys = ptPhys
+    return Ok(ptPhys)
+}
+
+// Fast 4 KiB page mapping with cached PD/PT walk that handles MAP_FIXED
+// overwrites (PROT_NONE / present / 2 MiB split) once per 2 MiB PD instead of
+// repeating 3 full 4-level walks per page.
+pub fn mapUserPageFixedFast(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    pml4Phys: u64,
+    vaddr: u64,
+    phys: u64,
+    flags: u64,
+    isFixed: bool,
+    lastPdKey: mut &u64,
+    lastPtPhys: mut &u64,
+    overwrotePresent: mut &bool
+): bool {
+    if vaddr >= USER_CANONICAL_LIMIT { return false }
+    let pdKey = vaddr >> 21
+    var ptPhys: u64 = u64(lastPtPhys)
+    if ptPhys == 0 || pdKey != lastPdKey {
+        if isFixed {
+            match ensureSplit4K(pool, pm, pml4Phys, vaddr) {
+                Ok(wasHuge) { if wasHuge { overwrotePresent = true } }
+                Err(_)      { return false }
+            }
+        }
+        ptPhys = match ensureUserPtPage(pool, pm, pml4Phys, vaddr, mut &lastPdKey, mut &lastPtPhys) {
+            Ok(p)  { p }
+            Err(_) { return false }
+        }
+    }
+    let pt = pm.sliceMut[u64](ptPhys, 512)
+    let ptIdx = int((vaddr >> 12) & 511)
+    if isFixed {
+        let old = pt[ptIdx]
+        if (old & PTE_PRESENT) != 0 {
+            overwrotePresent = true
+            if (old & (PTE_MMIO | PTE_EXT_RO)) == 0 {
+                pool.freeFrame(pm, old & PTE_ADDR_MASK)
+            }
+        } else if (old & PTE_PROT_NONE) != 0 && (old & PTE_PROT_BACKED) != 0 && (old & PTE_EXT_RO) == 0 {
+            pool.freeFrame(pm, old & PTE_ADDR_MASK)
+        }
+    }
+    pt[ptIdx] = (phys & PTE_ADDR_MASK) | PTE_PRESENT | PTE_USER | flags
+    return true
+}
+
 pub fn mapDemandPageFast(
     pool: mut &pmm.FramePool, pm: arch.PhysMapper, pml4Phys: u64, vaddr: u64, demandFlags: u64,
     lastPdKey: mut &u64, lastPtPhys: mut &u64
@@ -549,6 +613,64 @@ pub fn resolveDemandPage(
     if (e1 & PTE_DEMAND_NX) != 0 { flags |= PTE_NX }
     pt[ptIdx] = (frame & PTE_ADDR_MASK) | flags
     return true
+}
+
+// Fast single-pass user writable page resolution for full-page (4 KiB) DMA reads.
+// Uses cached PD/PT walk and unzeroed page allocation on demand pages since DMA
+// overwrites all 4,096 bytes. Returns 0 on failure or COW (caller falls back).
+pub fn resolveUserDmaReadPageFast(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    pml4Phys: u64,
+    vaddr: u64,
+    lastPdKey: mut &u64,
+    lastPtPhys: mut &u64
+): u64 {
+    if vaddr >= USER_CANONICAL_LIMIT { return 0 }
+    let pdKey = vaddr >> 21
+    var ptPhys: u64 = 0
+    if pdKey == lastPdKey && lastPtPhys != 0 {
+        ptPhys = lastPtPhys
+    } else {
+        let pml4 = pm.sliceMut[u64](pml4Phys, 512)
+        let e4 = pml4[int((vaddr >> 39) & 511)]
+        if (e4 & PTE_PRESENT) == 0 || (e4 & PTE_USER) == 0 { return 0 }
+        let pdpt = pm.sliceMut[u64](e4 & PTE_ADDR_MASK, 512)
+        let e3 = pdpt[int((vaddr >> 30) & 511)]
+        if (e3 & PTE_PRESENT) == 0 || (e3 & PTE_USER) == 0 { return 0 }
+        let pdPhys = e3 & PTE_ADDR_MASK
+        let pdIdx = int(pdKey & 511)
+        let pd = pm.sliceMut[u64](pdPhys, 512)
+        var e2 = pd[pdIdx]
+        if (e2 & PTE_PRESENT) == 0 {
+            if (e2 & PTE_DEMAND) == 0 || (e2 & PTE_DEMAND_W) == 0 { return 0 }
+            match splitDemandPd(pool, pm, pdPhys, pdIdx, e2) {
+                Ok(newPt) { e2 = newPt | INTERMEDIATE_FLAGS }
+                Err(_)    { return 0 }
+            }
+        } else if (e2 & PTE_USER) == 0 || (e2 & PTE_HUGE) != 0 {
+            return 0
+        }
+        ptPhys = e2 & PTE_ADDR_MASK
+        lastPdKey = pdKey
+        lastPtPhys = ptPhys
+    }
+    let ptIdx = int((vaddr >> 12) & 511)
+    let pt = pm.sliceMut[u64](ptPhys, 512)
+    let e1 = pt[ptIdx]
+    if (e1 & PTE_PRESENT) != 0 {
+        if (e1 & PTE_USER) == 0 || (e1 & PTE_WRITABLE) == 0 || (e1 & PTE_COW) != 0 { return 0 }
+        return e1 & PTE_ADDR_MASK
+    }
+    if (e1 & PTE_DEMAND) == 0 || (e1 & PTE_DEMAND_W) == 0 { return 0 }
+    let frame = match pool.allocOrder(pm, 0) {
+        Some(p) { p }
+        None    { return 0 }
+    }
+    var flags: u64 = PTE_PRESENT | PTE_USER | PTE_WRITABLE
+    if (e1 & PTE_DEMAND_NX) != 0 { flags |= PTE_NX }
+    pt[ptIdx] = (frame & PTE_ADDR_MASK) | flags
+    return frame
 }
 
 pub fn resolveDemandFault(

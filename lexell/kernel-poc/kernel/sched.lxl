@@ -581,6 +581,15 @@ pub fn submitLexFsReq(
     let lCore = core.tcbPtrRo(idx)[0].leaderCore
     let isLocalCr3Owner = l0 == 0 || lCore == core.coreId
     if (ownerCore != core.coreId || !isLocalCr3Owner) && core.cpuCount > 1 {
+        if ownerCore == 0 && ownerSlot == 0 && core.coreId != 0 {
+            var apRet: u64 = 0
+            if proc.tryServeLexFsMetaCacheAp(core, pm, reqIn, idx, isLocalCr3Owner, mut &apRet) {
+                core.tcbPtr(idx)[0].lexFsLockWaiting = byte(0)
+                lexfs.freeReqPaths(mut &core.pool, pm, reqIn)
+                core.tcbPtr(idx)[0].regs.rax = apRet
+                proc.resumeActiveSlot(core, idx)
+            }
+        }
         let rk = reqIn.reqKind
         if rk == lexfs.REQ_READ && reqIn.length > u64(512 * 1024) && (l0 == 0 || lCore != ownerCore) {
             reqIn.length = u64(512 * 1024)
@@ -610,7 +619,7 @@ pub fn submitLexFsReq(
             core.tcbPtr(idx)[0].regs.rax = errR
             proc.resumeActiveSlot(core, idx)
         }
-        match core.pool.allocZeroed(pm) {
+        match core.pool.allocOrder(pm, 0) {
             Some(bp) {
                 let p1 = reqIn.pathPagePhys
                 let p2 = reqIn.path2PagePhys
@@ -1977,7 +1986,7 @@ pub fn onIpiPreempt(
     let aSlot = core.activeSlot()
     let pm = arch.PhysMapper.new(core.hhdmBase)
     let curTick = core.syncTicksFromTsc()
-    let hadReadyBefore = core.hasAnyReady()
+    let readyBefore = core.eevdfReadyCount
     proc.drainUrgentTlb(core)
     proc.drainInboundSpsc(core, txPeer, rxPeer, pm)
     var lexfsWoken = false
@@ -2000,7 +2009,7 @@ pub fn onIpiPreempt(
         proc.serviceProxyWaiters(core, txPeer, pm, curTick)
     }
     serviceEventWaiters(core, txPeer, pm, curTick)
-    let wokeFreshTask = lexfsWoken || (!hadReadyBefore && core.hasAnyReady())
+    let wokeFreshTask = lexfsWoken || (core.eevdfReadyCount > readyBefore)
     if aSlot >= 0 && !wokeFreshTask && core.activeSlot() == aSlot && core.pendingExitGroupFlag == 0 {
         var stillRunning = false
         match core.tcbPtrRo(aSlot)[0].state {
@@ -2365,18 +2374,53 @@ fn advanceVirtioBlkBatch(
         return false
     }
 
+    var submittedMask: u32 = 0
+    var batchDone = 0
+    var errRet: u64 = 0
+
     if (done + 1) < total && (core.blkQueue.freeSlotMask & 1) != 0 {
-        var runPhys: [64]u64 = [0; 64]
+        let runPhys = pm.sliceMut[u64](core.pathScratchPhys + u64(7) * pmm.PAGE_SIZE, 512)
         var runLen = 0
-        let maxRun = if core.blkQueue.freeSlotMask == 0xffff_ffff { 64 } else { 30 }
+        var nSegs = 0
+        let maxSegs = if core.blkQueue.freeSlotMask == 0xffff_ffff { 120 } else { 30 }
         var firstOff: u64 = 0
         var firstWrite = false
-        while (done + runLen) < total && runLen < maxRun {
+        var lastPdKey: u64 = ~u64(0)
+        var lastPtPhys: u64 = 0
+        var entPageVa: u64 = ~u64(0)
+        var entPagePhys: u64 = 0
+        while (done + runLen) < total && runLen < 512 {
             let entVa = entriesVa + u64(done + runLen) * 24
-            if !uaccess.copyFromUser(pm, cr3, entVa, mut &ebuf) { break }
-            let byteOff = ring.getU64LE(&ebuf, 0)
-            let bufVa   = ring.getU64LE(&ebuf, 8)
-            let isWrite = (ring.getU32LE(&ebuf, 16) != 0)
+            let eOff  = int(entVa & 0xfff)
+            var byteOff: u64 = 0
+            var bufVa: u64   = 0
+            var isWrite = false
+            if eOff <= 4072 {
+                let epVa = entVa & pmm.PAGE_MASK
+                if epVa != entPageVa {
+                    entPageVa = epVa
+                    entPagePhys = match vm.lookupUserPage(pm, cr3, epVa) {
+                        Some(p) { p }
+                        None    { 0 }
+                    }
+                }
+                if entPagePhys != 0 {
+                    let eSl = pm.sliceMut[byte](entPagePhys, 4096)
+                    byteOff = ring.getU64LE(&eSl, eOff)
+                    bufVa   = ring.getU64LE(&eSl, eOff + 8)
+                    isWrite = (ring.getU32LE(&eSl, eOff + 16) != 0)
+                } else {
+                    if !uaccess.copyFromUser(pm, cr3, entVa, mut &ebuf) { break }
+                    byteOff = ring.getU64LE(&ebuf, 0)
+                    bufVa   = ring.getU64LE(&ebuf, 8)
+                    isWrite = (ring.getU32LE(&ebuf, 16) != 0)
+                }
+            } else {
+                if !uaccess.copyFromUser(pm, cr3, entVa, mut &ebuf) { break }
+                byteOff = ring.getU64LE(&ebuf, 0)
+                bufVa   = ring.getU64LE(&ebuf, 8)
+                isWrite = (ring.getU32LE(&ebuf, 16) != 0)
+            }
             if (isWrite && accMode == 0) || (!isWrite && accMode == 1) { break }
             if (byteOff & 0x1ff) != 0 || (bufVa & 0xfff) != 0 || byteOff >= devBytes || (devBytes - byteOff) < 4096 { break }
             if runLen == 0 {
@@ -2385,42 +2429,49 @@ fn advanceVirtioBlkBatch(
             } else if isWrite != firstWrite || byteOff != firstOff + u64(runLen) * 4096 {
                 break
             }
+            var pagePhys: u64 = 0
             if !isWrite {
-                let _d = vm.resolveDemandPage(mut &core.pool, pm, cr3, bufVa, true, false)
-                if vm.resolveCowPage(mut &core.pool, pm, cr3, bufVa) && arch.cr3Phys(core.activeCr3) == cr3 {
-                    arch.writeCr3(cr3)
-                }
-                match vm.lookupUserWritablePage(pm, cr3, bufVa) {
-                    Some(p) { runPhys[runLen] = p; runLen += 1 }
-                    None    { break }
+                let fastP = vm.resolveUserDmaReadPageFast(mut &core.pool, pm, cr3, bufVa, mut &lastPdKey, mut &lastPtPhys)
+                if fastP != 0 {
+                    pagePhys = fastP
+                } else {
+                    lastPdKey = ~u64(0); lastPtPhys = 0
+                    let _d = vm.resolveDemandPage(mut &core.pool, pm, cr3, bufVa, true, false)
+                    if vm.resolveCowPage(mut &core.pool, pm, cr3, bufVa) && arch.cr3Phys(core.activeCr3) == cr3 {
+                        arch.writeCr3(cr3)
+                    }
+                    match vm.lookupUserWritablePage(pm, cr3, bufVa) {
+                        Some(p) { pagePhys = p }
+                        None    { break }
+                    }
                 }
             } else {
                 let _ = vm.resolveDemandPage(mut &core.pool, pm, cr3, bufVa, false, false)
                 match vm.lookupUserPage(pm, cr3, bufVa) {
-                    Some(p) { runPhys[runLen] = p; runLen += 1 }
+                    Some(p) { pagePhys = p }
                     None    { break }
                 }
             }
+            if runLen == 0 {
+                nSegs = 1
+            } else if pagePhys != runPhys[runLen - 1] + 4096 {
+                if nSegs >= maxSegs { break }
+                nSegs += 1
+            }
+            runPhys[runLen] = pagePhys
+            runLen += 1
         }
         if runLen >= 2 {
             let waiter = virtio_blk.IoWaiter.BlkBatch{tcbIdx: u16(idx)}
             if core.blkQueue.trySubmitContigWaiter(pm, firstWrite, firstOff / 512, &runPhys[0..runLen], runLen, waiter) {
-                core.blkQueue.flushDoorbellIfNeeded()
-                core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
-                core.tcbPtr(idx)[0].cont  = tcb.SyscallCont.WaitBlkBatch{
-                    entriesVa: entriesVa, total: u16(total), done: u16(done),
-                    stepDone: u16(runLen), accMode: accMode, errFlag: 0,
-                    waitMask: u32(1)
-                }
-                return true
+                submittedMask = u32(1)
+                batchDone = runLen
             }
         }
     }
 
-    var submittedMask: u32 = 0
-    var batchDone = 0
-    var errRet: u64 = 0
-    while (done + batchDone) < total && batchDone < 31 {
+    var tailSubmitted = 0
+    while (done + batchDone) < total && tailSubmitted < 31 {
         if core.blkQueue.freeSlotMask == 0 { break }
         let entVa = entriesVa + u64(done + batchDone) * 24
         if !uaccess.copyFromUser(pm, cr3, entVa, mut &ebuf) {
@@ -2438,7 +2489,7 @@ fn advanceVirtioBlkBatch(
             errRet = ~u64(21)
             break
         }
-        if batchDone > 0 && ((core.blkQueue.freeSlotMask | submittedMask) & 1) != 0 && (done + batchDone + 1) < total {
+        if tailSubmitted > 0 && (core.blkQueue.freeSlotMask & 1) != 0 && (done + batchDone + 1) < total {
             if uaccess.copyFromUser(pm, cr3, entriesVa + u64(done + batchDone + 1) * 24, mut &ebuf) {
                 let nextOff   = ring.getU64LE(&ebuf, 0)
                 let nextBufVa = ring.getU64LE(&ebuf, 8)
@@ -2477,6 +2528,7 @@ fn advanceVirtioBlkBatch(
         if slot < 0 { break }
         submittedMask |= (u32(1) << slot)
         batchDone += 1
+        tailSubmitted += 1
     }
 
     if submittedMask != 0 {
@@ -2548,7 +2600,7 @@ pub fn sysBlkBatch(
         core.tcbPtr(idx)[0].regs.rax = u64(0)
         proc.resumeActiveSlot(core, idx)
     }
-    if count > 256 || entriesVa == 0 || entriesVa >= uaccess.USER_STACK_TOP {
+    if count > 512 || entriesVa == 0 || entriesVa >= uaccess.USER_STACK_TOP {
         core.tcbPtr(idx)[0].regs.rax = ~u64(21)
         proc.resumeActiveSlot(core, idx)
     }
@@ -2948,6 +3000,49 @@ fn servicePowerButton(core: mut &tcb.CoreLocal) {
 }
 
 // Single-stack per-core dispatch loop
+fn kvmIdlePoll(core: mut &tcb.CoreLocal, rxPeer: mut &ring.SpscRing, pm: arch.PhysMapper): bool {
+    let pollBlk = core.blkQueue.ready && core.blkQueue.freeSlotMask != 0xffff_ffff
+    if pollBlk {
+        let availHdr = pm.sliceMut[u16](core.blkQueue.page0Phys + virtio_blk.OFF_AVAIL, 2)
+        availHdr[0] = 1
+        arch.mfence()
+    }
+    let pollEnd = arch.rdtsc() +% (core.tscPerUs * u64(40))
+    var pollWork = false
+    while arch.rdtsc() < pollEnd {
+        proc.drainUrgentTlb(core)
+        if pollBlk {
+            let usedHdr32 = pm.sliceMut[u32](core.blkQueue.page1Phys, 1)
+            let devUsed = u16(arch.loadAcquireU32(&usedHdr32[0]) >> 16)
+            if devUsed != core.blkQueue.lastUsedIdx {
+                pollWork = true
+                break
+            }
+        }
+        if anyInboundPending(core, rxPeer) {
+            pollWork = true
+            break
+        }
+        if core.nativeRing.active {
+            let ctrl = pm.sliceMut[lexring.RingCtrlPage](core.nativeRing.ctrlPhys, 1)
+            if arch.loadAcquireU32(&ctrl[0].sqTail) != ctrl[0].sqHead {
+                pollWork = true
+                break
+            }
+        }
+        arch.spinHint()
+    }
+    if pollBlk {
+        let availHdr = pm.sliceMut[u16](core.blkQueue.page0Phys + virtio_blk.OFF_AVAIL, 2)
+        availHdr[0] = 0
+        arch.mfence()
+        let usedHdr32 = pm.sliceMut[u32](core.blkQueue.page1Phys, 1)
+        let devUsed = u16(arch.loadAcquireU32(&usedHdr32[0]) >> 16)
+        if devUsed != core.blkQueue.lastUsedIdx { pollWork = true }
+    }
+    return pollWork
+}
+
 pub fn scheduleNext(
     core: mut &tcb.CoreLocal,
     txPeer: mut &ring.SpscRing,
@@ -3102,28 +3197,10 @@ pub fn scheduleNext(
                     continue
                 }
                 if core.hvKind == 1 && core.cpuCount > 1 && core.activeTaskCount > 0 && core.tscPerUs != 0 &&
-                   core.blkQueue.freeSlotMask == 0xffff_ffff &&
                    (!core.blkQueueB.ready || core.blkQueueB.freeSlotMask == 0xffff_ffff) &&
-                   core.nvme.freeSlotMask == 0xffff_ffff && !core.net.ready &&
+                   (!core.nvme.ready || core.nvme.freeSlotMask == 0xffff_ffff) && !core.net.ready &&
                    (earliestMs == 0 || earliestMs > curTick) {
-                    let pollEnd = arch.rdtsc() +% (core.tscPerUs * u64(40))
-                    var pollWork = false
-                    while arch.rdtsc() < pollEnd {
-                        proc.drainUrgentTlb(core)
-                        if anyInboundPending(core, rxPeer) {
-                            pollWork = true
-                            break
-                        }
-                        if core.nativeRing.active {
-                            let ctrl = pm.sliceMut[lexring.RingCtrlPage](core.nativeRing.ctrlPhys, 1)
-                            if arch.loadAcquireU32(&ctrl[0].sqTail) != ctrl[0].sqHead {
-                                pollWork = true
-                                break
-                            }
-                        }
-                        arch.spinHint()
-                    }
-                    if pollWork {
+                    if kvmIdlePoll(core, rxPeer, pm) {
                         core.lastTsc = arch.rdtsc()
                         continue
                     }

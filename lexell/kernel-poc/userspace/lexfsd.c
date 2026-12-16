@@ -184,7 +184,7 @@ _Static_assert(sizeof(struct lexfs_shm_hdr) == 640, "LexFsShmHdr size mismatch")
 
 #define DEFAULT_CACHE_MB 0U
 #define MAX_TX_DIRTY     224
-#define MAX_BLK_BATCH    256
+#define MAX_BLK_BATCH    512
 
 static volatile sig_atomic_t g_stop = 0;
 static void sig_handler(int s) { (void)s; g_stop = 1; }
@@ -482,8 +482,8 @@ static int blk_write_raw(uint64_t blk, const void *in) {
 }
 
 static void sort_blk_batch(struct blk_batch_req *reqs, int count) {
-    /* In-place Ciura-gap shell sort on <= 256 elements (zero heap alloc) */
-    static const int gaps[] = { 132, 57, 23, 10, 4, 1 };
+    /* In-place Ciura-gap shell sort on <= 512 elements (zero heap alloc) */
+    static const int gaps[] = { 301, 132, 57, 23, 10, 4, 1 };
     for (size_t g = 0; g < sizeof(gaps) / sizeof(gaps[0]); g++) {
         int gap = gaps[g];
         if (gap >= count) continue;
@@ -2350,6 +2350,18 @@ static int ext4_dac_check(uint32_t caller_uid, uint32_t caller_gid, const uint8_
     return (perms & want_rwx) == want_rwx;
 }
 
+static int g_resolve_world_x = 1;
+
+static int ext4_traverse_check_ino(uint32_t caller_uid, uint32_t caller_gid, uint32_t ino) {
+    uint64_t iblk = 0; size_t ioff = 0;
+    int rc = locate_inode(ino, &iblk, &ioff);
+    if (rc != 0) return rc;
+    const uint8_t *ip = blk_get_ro(iblk);
+    if (!ip) return -EIO;
+    if ((get16(ip + ioff, 0) & 0111U) != 0111U) g_resolve_world_x = 0;
+    return ext4_dac_check(caller_uid, caller_gid, ip + ioff, 1U) ? 0 : -EACCES;
+}
+
 static int ext4_dac_check_ino(uint32_t caller_uid, uint32_t caller_gid, uint32_t ino, uint32_t want_rwx) {
     uint64_t iblk = 0; size_t ioff = 0;
     int rc = locate_inode(ino, &iblk, &ioff);
@@ -2420,7 +2432,7 @@ static int resolve_path_ex(const char *path, int follow_last, uint32_t *out_ino,
     char cur_dir_path[LEXFS_PATH_MAX];
     cur_dir_path[0] = '\0';
     while (*p) {
-        int trc = ext4_dac_check_ino(g_req_uid, g_req_gid, cur, 1U);
+        int trc = ext4_traverse_check_ino(g_req_uid, g_req_gid, cur);
         if (trc != 0) return trc;
         const char *slash = strchr(p, '/');
         size_t clen = slash ? (size_t)(slash - p) : strlen(p);
@@ -3719,6 +3731,7 @@ static void handle_request_inner(
         g_req_gid = (hdr->pad0 >> 16) & 0xffffU;
     }
 
+    g_resolve_world_x = 1;
     switch (hdr->op) {
     case OP_LOOKUP:
     case OP_STAT: {
@@ -3726,7 +3739,11 @@ static void handle_request_inner(
         if (ino == 0) {
             int follow = (hdr->flags & 1U) ? 0 : 1;
             int rc = resolve_path_ex(p1, follow, &ino, 0);
-            if (rc != 0) { hdr->resp_status = rc; return; }
+            if (rc != 0) {
+                hdr->resp_status = rc;
+                if (g_resolve_world_x) hdr->resp_nlink = 0x80000000U;
+                return;
+            }
         }
         uint64_t iblk = 0; size_t ioff = 0;
         int rc = locate_inode(ino, &iblk, &ioff);
@@ -3742,7 +3759,7 @@ static void handle_request_inner(
         }
         hdr->resp_ino = ino;
         hdr->resp_mode = get16(inop, 0);
-        hdr->resp_nlink = get16(inop, 0x1A);
+        hdr->resp_nlink = (uint32_t)get16(inop, 0x1A) | (g_resolve_world_x ? 0x80000000U : 0U);
         hdr->resp_size = inode_get_size(inop);
         hdr->resp_next_cursor = ((uint64_t)inode_get_gid(inop) << 32) | (uint64_t)inode_get_uid(inop);
         break;
@@ -3779,7 +3796,9 @@ static void handle_request_inner(
                 if (rc != 0) { hdr->resp_status = rc; return; }
                 if (mark_tx_dirty() != 0) { hdr->resp_status = -EIO; return; }
             } else {
-                hdr->resp_status = -ENOENT; return;
+                hdr->resp_status = -ENOENT;
+                if (g_resolve_world_x) hdr->resp_nlink = 0x80000000U;
+                return;
             }
         } else if (rc != 0) {
             hdr->resp_status = rc; return;
@@ -3814,7 +3833,7 @@ static void handle_request_inner(
         if (!ip) { hdr->resp_status = -EIO; return; }
         hdr->resp_ino = ino;
         hdr->resp_mode = get16(ip + ioff, 0);
-        hdr->resp_nlink = get16(ip + ioff, 0x1A);
+        hdr->resp_nlink = (uint32_t)get16(ip + ioff, 0x1A) | (g_resolve_world_x ? 0x80000000U : 0U);
         hdr->resp_size = inode_get_size(ip + ioff);
         hdr->resp_next_cursor = ((uint64_t)inode_get_gid(ip + ioff) << 32) | (uint64_t)inode_get_uid(ip + ioff);
         break;
@@ -4301,12 +4320,21 @@ static void handle_request_inner(
     case OP_READLINK: {
         uint32_t ino = 0;
         int rc = resolve_path_ex(p1, 0, &ino, 0);
-        if (rc != 0) { hdr->resp_status = rc; return; }
+        if (rc != 0) {
+            hdr->resp_status = rc;
+            if (g_resolve_world_x) hdr->resp_nlink = 0x80000000U;
+            return;
+        }
         static char tgt[LEXFS_PATH_MAX]; size_t tlen = 0;
         rc = read_symlink_target(ino, tgt, sizeof(tgt), &tlen);
-        if (rc != 0) { hdr->resp_status = rc; return; }
+        if (rc != 0) {
+            hdr->resp_status = rc;
+            if (g_resolve_world_x) hdr->resp_nlink = 0x80000000U;
+            return;
+        }
         memcpy(data_buf, tgt, tlen);
         hdr->resp_data_len = (uint32_t)tlen;
+        if (g_resolve_world_x) hdr->resp_nlink = 0x80000000U;
         break;
     }
     case OP_SYNC:
@@ -4878,32 +4906,85 @@ int main(int argc, char **argv) {
     long rc = syscall(SYS_LEXELL_FS_POLL, handle, 0L);
     while (!g_stop && rc > 0 && !G.dev_stale) {
         uint32_t head = *(volatile uint32_t *)&ctrl->req_head;
-        uint32_t tail = *(volatile uint32_t *)&ctrl->req_tail;
-        __asm__ volatile("" ::: "memory");
         int got_shutdown = 0;
-        while (head != tail) {
-            uint32_t s = ctrl->req_ring[head & 31U];
-            head++;
-            if (s < LEXFS_CHAN_SLOTS) {
-                struct lexfs_shm_hdr *sh = slot_hdr(shm, s);
-                if (sh->op == OP_SHUTDOWN) got_shutdown = 1;
-                handle_request(
-                    sh,
-                    path_arena + (size_t)s * LEXFS_PATH_SLOT_SPAN,
-                    path_arena + (size_t)s * LEXFS_PATH_SLOT_SPAN + 4096U,
-                    data_arena + (size_t)s * LEXFS_DATA_SLOT_SPAN,
-                    bulk_wr    + (size_t)s * LEXFS_BULK_MAX,
-                    bulk_rd    + (size_t)s * LEXFS_BULK_MAX
-                );
-                hdr->cache_bytes     = sh->cache_bytes;
-                hdr->cache_hits      = sh->cache_hits;
-                hdr->cache_misses    = sh->cache_misses;
-                hdr->pinned_ro_pages = sh->pinned_ro_pages;
+        uint32_t sync_slots[32];
+        int sync_cnt = 0;
+        for (int pass = 0; pass < 2 && !got_shutdown && !G.dev_stale; pass++) {
+            uint32_t tail = *(volatile uint32_t *)&ctrl->req_tail;
+            __asm__ volatile("" ::: "memory");
+            if (head == tail) break;
+            while (head != tail) {
+                uint32_t s = ctrl->req_ring[head & 31U];
+                head++;
+                if (s < LEXFS_CHAN_SLOTS) {
+                    struct lexfs_shm_hdr *sh = slot_hdr(shm, s);
+                    if (sh->op == OP_SYNC && sync_cnt < 32) {
+                        sync_slots[sync_cnt++] = s;
+                        continue;
+                    }
+                    if (sh->op == OP_SHUTDOWN) {
+                        got_shutdown = 1;
+                        if (sync_cnt > 0) {
+                            int grp_rc = (sync_cnt == 1)
+                                ? sync_ino(slot_hdr(shm, sync_slots[0])->ino, (slot_hdr(shm, sync_slots[0])->flags & 1U) != 0)
+                                : sync_tx(0);
+                            for (int si = 0; si < sync_cnt; si++) {
+                                struct lexfs_shm_hdr *ssh = slot_hdr(shm, sync_slots[si]);
+                                ssh->resp_status = (grp_rc != 0) ? -EIO : 0;
+                                ssh->resp_data_len = 0;
+                                ssh->cache_bytes = (uint64_t)G.valid_slots * 4096ULL;
+                                ssh->cache_hits = G.cache_hits;
+                                ssh->cache_misses = G.cache_misses;
+                                ssh->pinned_ro_pages = G.pinned_ro_pages;
+                                uint32_t rt = *(volatile uint32_t *)&ctrl->resp_tail;
+                                ctrl->resp_ring[rt & 31U] = sync_slots[si];
+                                __asm__ volatile("" ::: "memory");
+                                *(volatile uint32_t *)&ctrl->resp_tail = rt + 1U;
+                            }
+                            sync_cnt = 0;
+                        }
+                    }
+                    handle_request(
+                        sh,
+                        path_arena + (size_t)s * LEXFS_PATH_SLOT_SPAN,
+                        path_arena + (size_t)s * LEXFS_PATH_SLOT_SPAN + 4096U,
+                        data_arena + (size_t)s * LEXFS_DATA_SLOT_SPAN,
+                        bulk_wr    + (size_t)s * LEXFS_BULK_MAX,
+                        bulk_rd    + (size_t)s * LEXFS_BULK_MAX
+                    );
+                    hdr->cache_bytes     = sh->cache_bytes;
+                    hdr->cache_hits      = sh->cache_hits;
+                    hdr->cache_misses    = sh->cache_misses;
+                    hdr->pinned_ro_pages = sh->pinned_ro_pages;
+                    uint32_t rt = *(volatile uint32_t *)&ctrl->resp_tail;
+                    ctrl->resp_ring[rt & 31U] = s;
+                    __asm__ volatile("" ::: "memory");
+                    *(volatile uint32_t *)&ctrl->resp_tail = rt + 1U;
+                }
+            }
+            if (sync_cnt == 0) break;
+        }
+        if (sync_cnt > 0 && !G.dev_stale) {
+            int grp_rc = (sync_cnt == 1)
+                ? sync_ino(slot_hdr(shm, sync_slots[0])->ino, (slot_hdr(shm, sync_slots[0])->flags & 1U) != 0)
+                : sync_tx(0);
+            for (int si = 0; si < sync_cnt; si++) {
+                struct lexfs_shm_hdr *ssh = slot_hdr(shm, sync_slots[si]);
+                ssh->resp_status = (grp_rc != 0) ? -EIO : 0;
+                ssh->resp_data_len = 0;
+                ssh->cache_bytes = (uint64_t)G.valid_slots * 4096ULL;
+                ssh->cache_hits = G.cache_hits;
+                ssh->cache_misses = G.cache_misses;
+                ssh->pinned_ro_pages = G.pinned_ro_pages;
                 uint32_t rt = *(volatile uint32_t *)&ctrl->resp_tail;
-                ctrl->resp_ring[rt & 31U] = s;
+                ctrl->resp_ring[rt & 31U] = sync_slots[si];
                 __asm__ volatile("" ::: "memory");
                 *(volatile uint32_t *)&ctrl->resp_tail = rt + 1U;
             }
+            hdr->cache_bytes     = (uint64_t)G.valid_slots * 4096ULL;
+            hdr->cache_hits      = G.cache_hits;
+            hdr->cache_misses    = G.cache_misses;
+            hdr->pinned_ro_pages = G.pinned_ro_pages;
         }
         __asm__ volatile("" ::: "memory");
         *(volatile uint32_t *)&ctrl->req_head = head;
