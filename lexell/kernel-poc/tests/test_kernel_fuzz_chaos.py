@@ -39,6 +39,7 @@ FATAL_LOG_PATTERNS = (
     r"GENERAL PROTECTION FAULT",
     r"PAGE FAULT IN KERNEL",
     r"FUZZ_FAIL",
+    r"RACE_FAIL",
 )
 
 
@@ -269,20 +270,167 @@ def test_gate_fuzz(tmpdir: Path, kbuild: Path, seed: int) -> None:
     )
 
 
+def ensure_lexfsd_elf(tmpdir: Path, kbuild: Path) -> Path:
+    prebuilt = kbuild / "iso_root" / "boot" / "lexfsd.elf"
+    if prebuilt.exists():
+        return prebuilt
+    out = tmpdir / "lexfsd.elf"
+    if not out.exists():
+        run_checked([
+            MUSL_GCC, "-static", "-O2",
+            str(KERNEL_POC / "userspace" / "lexfsd.c"),
+            "-o", str(out),
+        ])
+    return out
+
+
+def test_gate_race(tmpdir: Path, kbuild: Path, seed: int) -> None:
+    print(f"[Gate RACE] Running live 4-core KVM Concurrency & Mid-Syscall SIGKILL Torture (seed={seed})...")
+    race_dir = tmpdir / f"gate_race_seed_{seed}"
+    iso_root = race_dir / "iso_root"
+    boot_dir = iso_root / "boot"
+    boot_dir.mkdir(parents=True, exist_ok=True)
+
+    shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+    shutil.copy2(ensure_lexfsd_elf(tmpdir, kbuild), boot_dir / "lexfsd.elf")
+
+    race_elf = boot_dir / "race_torture.elf"
+    run_checked([
+        MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+        f"-DRACE_SEED={seed}ULL",
+        str(KERNEL_POC / "userspace" / "race_torture.c"),
+        "-o", str(race_elf),
+        "-lm",
+    ])
+
+    exec_target_elf = race_dir / "exec_target.elf"
+    run_checked([
+        MUSL_GCC, "-static", "-O2",
+        str(KERNEL_POC / "userspace" / "exec_target.c"),
+        "-o", str(exec_target_elf),
+    ])
+
+    initrd_path = boot_dir / "initrd.tar"
+    with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
+        add_tar_bytes(tf, "etc/race_seed", f"{seed}\n".encode("ascii"), 0o644)
+        add_tar_bytes(tf, "bin/exec_target", exec_target_elf.read_bytes(), 0o755)
+
+    (boot_dir / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/lexfsd.elf\n"
+        "    module_cmdline: lexfsd\n"
+        "    module_path: boot():/boot/race_torture.elf\n"
+        "    module_cmdline: race_torture\n"
+        "    module_path: boot():/boot/initrd.tar\n"
+        "    module_cmdline: initrd\n"
+    )
+
+    ext4_img = race_dir / "race_ext4.img"
+    ext4_img.write_bytes(b"\0" * (8 * 1024 * 1024))
+    run_checked(["mke2fs", "-q", "-t", "ext4", "-b", "4096", "-F", "-L", "race_ext4", str(ext4_img)])
+
+    iso_path = race_dir / "race.iso"
+    build_limine_iso(iso_root, iso_path)
+
+    t0 = time.monotonic()
+    rc, log = run_qemu_iso(iso_path, ext4_img, timeout=30, smp=4)
+    elapsed_s = time.monotonic() - t0
+
+    if rc != 33:
+        raise RuntimeError(
+            f"Gate RACE (seed={seed}) QEMU exited with status {rc} (expected 33) in {elapsed_s:.2f}s\n{log}"
+        )
+
+    assert_no_kernel_faults(log, f"Gate RACE (seed={seed})")
+
+    required_markers = (
+        "[core 0] mounted ustar initramfs",
+        "[lexfsd] mounted persistent ext4 filesystem at /mnt",
+        "[core 1] AP online on independent 16 KiB stack",
+        "[core 2] AP online on independent 16 KiB stack",
+        "[core 3] AP online on independent 16 KiB stack",
+        "[core 0] process exited cleanly with status 0",
+    )
+    for marker in required_markers:
+        if marker not in log:
+            raise RuntimeError(f"Gate RACE (seed={seed}) missing marker {marker!r}:\n{log}")
+
+    pass_m = re.search(
+        r"^\[race_torture\] RACE_TORTURE_PASS seed=(\d+) waves=(\d+) killed=(\d+) "
+        r"vm_ops=(\d+) fd_ops=(\d+) sigusr1=(\d+) cpus=(\d+) cow_waves=(\d+) "
+        r"exec_ok=(\d+) lexfs_kills=(\d+) locks=(\d+)$",
+        log,
+        re.MULTILINE,
+    )
+    if not pass_m:
+        raise RuntimeError(f"Gate RACE (seed={seed}) missing RACE_TORTURE_PASS marker:\n{log}")
+    (
+        got_seed, waves, killed, vm_ops, fd_ops, sigusr1, cpus,
+        cow_waves, exec_ok, lexfs_kills, locks,
+    ) = (int(x) for x in pass_m.groups())
+    if got_seed != seed or waves < 40 or killed < 160 or vm_ops < 200 or fd_ops < 200 or cpus < 2:
+        raise RuntimeError(
+            f"Gate RACE (seed={seed}) stats below floor: seed={got_seed} waves={waves} "
+            f"killed={killed} vm_ops={vm_ops} fd_ops={fd_ops} cpus={cpus}\n{log}"
+        )
+
+    tel_m = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+"
+        r"virtio_irqs=(\d+)\s+live_pages=(\d+)\s+futex=(\d+)\s+tlb_shootdowns=(\d+)$",
+        log,
+        re.MULTILINE,
+    )
+    if not tel_m:
+        raise RuntimeError(f"Gate RACE (seed={seed}) missing full telemetry line:\n{log}")
+    ticks, syscalls, preempts, virtio_irqs, live_pages, futex_ops, tlb_shootdowns = (
+        int(x) for x in tel_m.groups()
+    )
+    if tlb_shootdowns <= 0:
+        raise RuntimeError(
+            f"Gate RACE (seed={seed}) expected tlb_shootdowns > 0, got {tlb_shootdowns}\n{log}"
+        )
+    if futex_ops <= 0:
+        raise RuntimeError(
+            f"Gate RACE (seed={seed}) expected futex > 0, got {futex_ops}\n{log}"
+        )
+    if live_pages != 22:
+        raise RuntimeError(
+            f"Gate RACE (seed={seed}) leaked physical frames! Expected live_pages == 22, got {live_pages}\n{log}"
+        )
+
+    fsck_res = run_checked(["e2fsck", "-fn", str(ext4_img)])
+    fsck_summary = fsck_res.stdout.strip().replace("\n", " | ")
+
+    for line in log.splitlines():
+        if any(tag in line for tag in ("[race_torture]", "[core 0] telemetry:", "[lexfsd] mounted", "AP online")):
+            print(f"  {line}")
+    print(f"  [host e2fsck -fn] {fsck_summary}")
+    print(
+        f"  PASS Gate RACE (seed={seed}): QEMU exit=33, waves={waves}, killed={killed}, "
+        f"vm_ops={vm_ops}, fd_ops={fd_ops}, sigusr1={sigusr1}, cpus={cpus}, "
+        f"cow_waves={cow_waves}, exec_ok={exec_ok}, lexfs_kills={lexfs_kills}, locks={locks}, "
+        f"futex={futex_ops}, tlb_shootdowns={tlb_shootdowns}, live_pages={live_pages} (== 22), "
+        f"e2fsck=0, elapsed={elapsed_s:.2f}s"
+    )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
         description="LexKernel live 4-core KVM syscall fuzzer, race-torture & chaos suite"
     )
     ap.add_argument(
         "--only",
-        default="fuzz",
+        default="fuzz,race",
         help="Comma-separated list of gates to run (e.g. fuzz,race,chaos)",
     )
     ap.add_argument(
         "--seed",
         type=int,
         default=42,
-        help="Deterministic PRNG seed for syscall fuzzer (default: 42)",
+        help="Deterministic PRNG seed for syscall fuzzer & race torture (default: 42)",
     )
     ap.add_argument(
         "--kernel-build",
@@ -292,7 +440,7 @@ def main() -> int:
     args = ap.parse_args()
 
     only = {tok.strip().lower() for tok in args.only.split(",") if tok.strip()}
-    known = {"fuzz"}
+    known = {"fuzz", "race"}
     unknown = only - known
     if unknown:
         print(f"ERROR: unknown gate(s): {', '.join(sorted(unknown))} (available: {', '.join(sorted(known))})", file=sys.stderr)
@@ -303,6 +451,8 @@ def main() -> int:
         kbuild = Path(args.kernel_build) if args.kernel_build else build_kernel_link_only(tmpdir)
         if "fuzz" in only:
             test_gate_fuzz(tmpdir, kbuild, args.seed)
+        if "race" in only:
+            test_gate_race(tmpdir, kbuild, args.seed)
 
     print("ALL REQUESTED KERNEL FUZZ/CHAOS GATES PASSED!")
     return 0
