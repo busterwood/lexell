@@ -247,6 +247,8 @@ ABI_SPECS = [
         "f_peerStride": 424,
         "f_ringSlots": 428,
         "f_ringStride": 432,
+        "f_vdsoVvarVaddr": 440,
+        "f_vdsoCodeVaddr": 448,
     }),
     ("FbHeadInfo", "tcb_FbHeadInfo", 32, None, {
         "f_physBase": 0,

@@ -22,23 +22,27 @@ pub const HOTSWAP_VADDR_MAX: u64 = 0xffff_ffff_8300_0000
 
 const PIE_BASE: u64         = 0x0000_0000_0040_0000
 const INTERP_BASE: u64      = 0x0000_7e00_0000_0000
+pub const VDSO_VVAR_VA: u64 = 0x0000_7fff_ff00_0000
+pub const VDSO_CODE_VA: u64 = 0x0000_7fff_ff00_1000
+pub const VDSO_END_VA: u64  = 0x0000_7fff_ff00_2000
 const USER_STACK_TOP: u64   = 0x0000_7fff_ffff_0000
 const USER_STACK_PAGES: int = 8
 
-const AT_NULL: u64   = 0
-const AT_PHDR: u64   = 3
-const AT_PHENT: u64  = 4
-const AT_PHNUM: u64  = 5
-const AT_PAGESZ: u64 = 6
-const AT_BASE: u64   = 7
-const AT_FLAGS: u64  = 8
-const AT_ENTRY: u64  = 9
-const AT_UID: u64    = 11
-const AT_EUID: u64   = 12
-const AT_GID: u64    = 13
-const AT_EGID: u64   = 14
-const AT_SECURE: u64 = 23
-const AT_RANDOM: u64 = 25
+const AT_NULL: u64          = 0
+const AT_PHDR: u64          = 3
+const AT_PHENT: u64         = 4
+const AT_PHNUM: u64         = 5
+const AT_PAGESZ: u64        = 6
+const AT_BASE: u64          = 7
+const AT_FLAGS: u64         = 8
+const AT_ENTRY: u64         = 9
+const AT_UID: u64           = 11
+const AT_EUID: u64          = 12
+const AT_GID: u64           = 13
+const AT_EGID: u64          = 14
+const AT_SECURE: u64        = 23
+const AT_RANDOM: u64        = 25
+const AT_SYSINFO_EHDR: u64  = 33
 
 const EXEC_CACHE_SLOTS: int     = 8
 const EXEC_CACHE_STRIDE: int    = 16
@@ -291,6 +295,143 @@ pub fn loadKernelHotswapElf(
     return Ok(true)
 }
 
+pub fn mapVdsoPages(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    userCr3: u64,
+    vdsoVvarPhys: u64,
+    vdsoCodePhys: u64
+): bool {
+    if vdsoVvarPhys == 0 || vdsoCodePhys == 0 { return true }
+    match vm.mapUserPage(pool, pm, userCr3, VDSO_VVAR_VA, vdsoVvarPhys, vm.PTE_NX | vm.PTE_MMIO) {
+        Ok(_)  {}
+        Err(_) { return false }
+    }
+    match vm.mapUserPage(pool, pm, userCr3, VDSO_CODE_VA, vdsoCodePhys, vm.PTE_MMIO) {
+        Ok(_)  {}
+        Err(_) { return false }
+    }
+    return true
+}
+
+pub fn writeVdsoVvar(
+    pm: arch.PhysMapper,
+    vvarPhys: u64,
+    baseTsc: u64,
+    tscMult: u64,
+    tscShift: u64,
+    baseSysTime: u64,
+    bootNs: u64,
+    realOffSec: u64,
+    realOffNsec: u64,
+    readyFlags: u64,
+    pvVer: u64
+) {
+    if vvarPhys == 0 { return }
+    let w = pm.sliceMut[u64](vvarPhys, 16)
+    let curSeq = w[0]
+    arch.storeReleaseU64(mut &w[0], (curSeq +% 1) | 1)
+    arch.mfence()
+    w[1] = baseTsc
+    w[2] = tscMult
+    w[3] = tscShift
+    w[4] = baseSysTime
+    w[5] = bootNs
+    w[6] = realOffSec
+    w[7] = realOffNsec
+    w[8] = readyFlags
+    w[9] = pvVer
+    arch.mfence()
+    arch.storeReleaseU64(mut &w[0], ((curSeq +% 1) | 1) +% 1)
+}
+
+pub fn updateVdsoWallOffset(pm: arch.PhysMapper, vvarPhys: u64, wallOffsetNs: int, slewPpm: i32) {
+    if vvarPhys == 0 { return }
+    let w = pm.sliceMut[u64](vvarPhys, 16)
+    let curSeq = w[0]
+    arch.storeReleaseU64(mut &w[0], (curSeq +% 1) | 1)
+    arch.mfence()
+    let monoReady = w[8] & 1
+    if wallOffsetNs >= 0 && slewPpm == 0 && monoReady != 0 {
+        w[6] = u64(wallOffsetNs) / 1_000_000_000
+        w[7] = u64(wallOffsetNs) % 1_000_000_000
+        w[8] = monoReady | 2
+    } else {
+        w[8] = monoReady
+    }
+    arch.mfence()
+    arch.storeReleaseU64(mut &w[0], ((curSeq +% 1) | 1) +% 1)
+}
+
+pub fn syncVdsoFromPvclock(
+    pm: arch.PhysMapper,
+    vvarPhys: u64,
+    pvclockVcpuVa: u64,
+    pvclockWallVa: u64,
+    pvclockBootNs: u64,
+    wallClockSet: byte,
+    wallOffsetNs: int,
+    slewPpm: i32,
+    force: bool
+) {
+    if vvarPhys == 0 || pvclockVcpuVa == 0 { return }
+    let info = arch.virtSliceMut[arch.PvclockVcpuTimeInfo](pvclockVcpuVa, 1)
+    let w = pm.sliceMut[u64](vvarPhys, 16)
+    if !force {
+        let curVer = u64(arch.loadAcquireU32(&info[0].version))
+        if (curVer & 1) != 0 || curVer == w[9] { return }
+    }
+    var gotSnap = false
+    var snapVer: u64 = 0
+    var tscTs: u64 = 0
+    var sysTime: u64 = 0
+    var mul: u32 = 0
+    var sByte: byte = 0
+    for _attempt in 0..1024 {
+        let v1 = arch.loadAcquireU32(&info[0].version)
+        if (v1 & 1) != 0 { arch.spinHint(); continue }
+        let t = info[0].tscTimestamp
+        let s = info[0].systemTime
+        let m = info[0].tscToSystemMul
+        let sh = info[0].tscShift
+        let v2 = arch.loadAcquireU32(&info[0].version)
+        if v1 == v2 {
+            snapVer = u64(v1)
+            tscTs = t
+            sysTime = s
+            mul = m
+            sByte = sh
+            gotSnap = true
+            break
+        }
+    }
+    if !gotSnap || mul == 0 { return }
+    var realOffSec: u64 = 0
+    var realOffNsec: u64 = 0
+    var readyFlags: u64 = 1
+    if wallClockSet != 0 {
+        if wallOffsetNs >= 0 && slewPpm == 0 {
+            realOffSec = u64(wallOffsetNs) / 1_000_000_000
+            realOffNsec = u64(wallOffsetNs) % 1_000_000_000
+            readyFlags = 3
+        }
+    } else if pvclockWallVa != 0 {
+        var wSec: u64 = 0
+        var wNs: u64 = 0
+        arch.readPvclockWall(pvclockWallVa, mut &wSec, mut &wNs)
+        if wSec != 0 {
+            let totOff = wNs + pvclockBootNs
+            realOffSec = wSec + totOff / 1_000_000_000
+            realOffNsec = totOff % 1_000_000_000
+        } else {
+            realOffSec = pvclockBootNs / 1_000_000_000
+            realOffNsec = pvclockBootNs % 1_000_000_000
+        }
+        readyFlags = 3
+    }
+    writeVdsoVvar(pm, vvarPhys, tscTs, u64(mul), u64(sByte), sysTime, pvclockBootNs, realOffSec, realOffNsec, readyFlags, snapVer)
+}
+
 pub fn loadStaticElf(
     pool: mut &pmm.FramePool,
     pm: arch.PhysMapper,
@@ -298,7 +439,7 @@ pub fn loadStaticElf(
     image: &[byte],
     argv0: &str
 ): Result[LoadedElf, &str] {
-    return loadStaticElfSeeded(pool, pm, kernelCr3, image, argv0, 0)
+    return loadStaticElfSeeded(pool, pm, kernelCr3, image, argv0, 0, 0, 0)
 }
 
 pub fn loadStaticElfSeeded(
@@ -307,7 +448,9 @@ pub fn loadStaticElfSeeded(
     kernelCr3: u64,
     image: &[byte],
     argv0: &str,
-    randSeed: u64
+    randSeed: u64,
+    vdsoVvarPhys: u64,
+    vdsoCodePhys: u64
 ): Result[LoadedElf, &str] {
     var argvBuf: [512]byte = [0; 512]
     var argvLens: [8]u16 = [0; 8]
@@ -319,7 +462,7 @@ pub fn loadStaticElfSeeded(
     argvLens[0] = u16(n)
     var envpBuf: [1]byte = [0; 1]
     var envpLens: [1]u16 = [0; 1]
-    match loadStaticElfCore(pool, pm, kernelCr3, image, &argvBuf, &argvLens, 1, &envpBuf, &envpLens, 0, randSeed, 0) {
+    match loadStaticElfCore(pool, pm, kernelCr3, image, &argvBuf, &argvLens, 1, &envpBuf, &envpLens, 0, randSeed, 0, vdsoVvarPhys, vdsoCodePhys) {
         Ok(loaded) { return Ok(loaded) }
         Err(code)  { return Err(elfErrMsg(code)) }
     }
@@ -336,7 +479,7 @@ pub fn loadStaticElfArgv(
 ): Result[LoadedElf, &str] {
     var envpBuf: [1]byte = [0; 1]
     var envpLens: [1]u16 = [0; 1]
-    match loadStaticElfCore(pool, pm, kernelCr3, image, argvBuf, argvLens, argc, &envpBuf, &envpLens, 0, 0, 0) {
+    match loadStaticElfCore(pool, pm, kernelCr3, image, argvBuf, argvLens, argc, &envpBuf, &envpLens, 0, 0, 0, 0, 0) {
         Ok(loaded) { return Ok(loaded) }
         Err(code)  { return Err(elfErrMsg(code)) }
     }
@@ -354,7 +497,7 @@ pub fn loadStaticElfArgvEnvp(
     envpLens: &[u16],
     envc: int
 ): Result[LoadedElf, &str] {
-    match loadStaticElfCore(pool, pm, kernelCr3, image, argvBuf, argvLens, argc, envpBuf, envpLens, envc, 0, 0) {
+    match loadStaticElfCore(pool, pm, kernelCr3, image, argvBuf, argvLens, argc, envpBuf, envpLens, envc, 0, 0, 0, 0) {
         Ok(loaded) { return Ok(loaded) }
         Err(code)  { return Err(elfErrMsg(code)) }
     }
@@ -373,7 +516,7 @@ pub fn loadStaticElfArgvEnvpSeeded(
     envc: int,
     randSeed: u64
 ): Result[LoadedElf, &str] {
-    match loadStaticElfCore(pool, pm, kernelCr3, image, argvBuf, argvLens, argc, envpBuf, envpLens, envc, randSeed, 0) {
+    match loadStaticElfCore(pool, pm, kernelCr3, image, argvBuf, argvLens, argc, envpBuf, envpLens, envc, randSeed, 0, 0, 0) {
         Ok(loaded) { return Ok(loaded) }
         Err(code)  { return Err(elfErrMsg(code)) }
     }
@@ -393,7 +536,7 @@ pub fn loadDynamicElfArgvEnvp(
     envc: int
 ): Result[LoadedElf, &str] {
     match loadDynamicElfCore(
-        pool, pm, kernelCr3, image, interpImage, argvBuf, argvLens, argc, envpBuf, envpLens, envc, 0, 0
+        pool, pm, kernelCr3, image, interpImage, argvBuf, argvLens, argc, envpBuf, envpLens, envc, 0, 0, 0, 0
     ) {
         Ok(loaded) { return Ok(loaded) }
         Err(code)  { return Err(elfErrMsg(code)) }
@@ -412,11 +555,12 @@ pub fn loadDynamicElfArgvEnvpSeeded(
     envpBuf: &[byte],
     envpLens: &[u16],
     envc: int,
-    randSeed: u64
+    randSeed: u64,
+    vdsoVvarPhys: u64,
+    vdsoCodePhys: u64
 ): Result[LoadedElf, &str] {
-    var dummyCache: u64 = 0
     match loadDynamicElfCore(
-        pool, pm, kernelCr3, image, interpImage, argvBuf, argvLens, argc, envpBuf, envpLens, envc, randSeed, 0
+        pool, pm, kernelCr3, image, interpImage, argvBuf, argvLens, argc, envpBuf, envpLens, envc, randSeed, 0, vdsoVvarPhys, vdsoCodePhys
     ) {
         Ok(loaded) { return Ok(loaded) }
         Err(code)  { return Err(elfErrMsg(code)) }
@@ -435,10 +579,12 @@ pub fn loadStaticElfArgvEnvpCached(
     envpLens: &[u16],
     envc: int,
     randSeed: u64,
-    execCachePhys: mut &u64
+    execCachePhys: mut &u64,
+    vdsoVvarPhys: u64,
+    vdsoCodePhys: u64
 ): Result[LoadedElf, &str] {
     match loadStaticElfCore(
-        pool, pm, kernelCr3, image, argvBuf, argvLens, argc, envpBuf, envpLens, envc, randSeed, arch.addrOf[u64](execCachePhys)
+        pool, pm, kernelCr3, image, argvBuf, argvLens, argc, envpBuf, envpLens, envc, randSeed, arch.addrOf[u64](execCachePhys), vdsoVvarPhys, vdsoCodePhys
     ) {
         Ok(loaded) { return Ok(loaded) }
         Err(code)  { return Err(elfErrMsg(code)) }
@@ -458,10 +604,12 @@ pub fn loadDynamicElfArgvEnvpCached(
     envpLens: &[u16],
     envc: int,
     randSeed: u64,
-    execCachePhys: mut &u64
+    execCachePhys: mut &u64,
+    vdsoVvarPhys: u64,
+    vdsoCodePhys: u64
 ): Result[LoadedElf, &str] {
     match loadDynamicElfCore(
-        pool, pm, kernelCr3, image, interpImage, argvBuf, argvLens, argc, envpBuf, envpLens, envc, randSeed, arch.addrOf[u64](execCachePhys)
+        pool, pm, kernelCr3, image, interpImage, argvBuf, argvLens, argc, envpBuf, envpLens, envc, randSeed, arch.addrOf[u64](execCachePhys), vdsoVvarPhys, vdsoCodePhys
     ) {
         Ok(loaded) { return Ok(loaded) }
         Err(code)  { return Err(elfErrMsg(code)) }
@@ -1006,7 +1154,9 @@ fn loadStaticElfCore(
     envpLens: &[u16],
     envc: int,
     randSeed: u64,
-    execCachePtr: u64
+    execCachePtr: u64,
+    vdsoVvarPhys: u64,
+    vdsoCodePhys: u64
 ): Result[LoadedElf, u32] {
     var eType: u16      = 0
     var eEntry: u64     = 0
@@ -1043,6 +1193,15 @@ fn loadStaticElfCore(
         tryCacheElfRoPages(pool, pm, userCr3, image, baseBias, ePhoff, ePhentsize, ePhnum, execCachePtr)
     }
 
+    var vdsoVa: u64 = 0
+    if vdsoVvarPhys != 0 && vdsoCodePhys != 0 {
+        if !mapVdsoPages(pool, pm, userCr3, vdsoVvarPhys, vdsoCodePhys) {
+            let _ = vm.freeUserAddressSpace(pool, pm, userCr3)
+            return Err(7)
+        }
+        vdsoVa = VDSO_CODE_VA
+    }
+
     var topPagePhys: u64 = 0
     match allocUserStack(pool, pm, userCr3) {
         Some(p) { topPagePhys = p }
@@ -1068,7 +1227,8 @@ fn loadStaticElfCore(
         u64(ePhentsize),
         u64(ePhnum),
         eEntry + baseBias,
-        randSeed
+        randSeed,
+        vdsoVa
     )
 
     return Ok(LoadedElf{
@@ -1092,7 +1252,9 @@ fn loadDynamicElfCore(
     envpLens: &[u16],
     envc: int,
     randSeed: u64,
-    execCachePtr: u64
+    execCachePtr: u64,
+    vdsoVvarPhys: u64,
+    vdsoCodePhys: u64
 ): Result[LoadedElf, u32] {
     var mainType: u16      = 0
     var mainEntry: u64     = 0
@@ -1157,6 +1319,15 @@ fn loadDynamicElfCore(
         tryCacheElfRoPages(pool, pm, userCr3, interpImage, interpBias, interpPhoff, interpPhentsize, interpPhnum, execCachePtr)
     }
 
+    var vdsoVa: u64 = 0
+    if vdsoVvarPhys != 0 && vdsoCodePhys != 0 {
+        if !mapVdsoPages(pool, pm, userCr3, vdsoVvarPhys, vdsoCodePhys) {
+            let _ = vm.freeUserAddressSpace(pool, pm, userCr3)
+            return Err(7)
+        }
+        vdsoVa = VDSO_CODE_VA
+    }
+
     var topPagePhys: u64 = 0
     match allocUserStack(pool, pm, userCr3) {
         Some(p) { topPagePhys = p }
@@ -1182,7 +1353,8 @@ fn loadDynamicElfCore(
         u64(mainPhentsize),
         u64(mainPhnum),
         mainEntry + mainBias,
-        randSeed
+        randSeed,
+        vdsoVa
     )
 
     return Ok(LoadedElf{
@@ -1242,7 +1414,8 @@ fn buildMuslStackTopPageArgvEnvp(
     phent: u64,
     phnum: u64,
     entryVa: u64,
-    randSeed: u64
+    randSeed: u64,
+    vdsoVa: u64
 ): u64 {
     let pageBaseVa = stackTopVa - pmm.PAGE_SIZE
     let pageBytes  = pm.sliceMut[byte](topPagePhys, 4096)
@@ -1265,33 +1438,40 @@ fn buildMuslStackTopPageArgvEnvp(
 
     let nArgs      = if argc < 0 { 0 } else if argc > 48 { 48 } else { argc }
     let nEnvs      = if envc < 0 { 0 } else if envc > 64 { 64 } else { envc }
-    let auxWords   = if isDynamic { 28 } else { 14 }
+    let hasVdso    = (vdsoVa != 0)
+    let auxWords   = (if isDynamic { 28 } else { 14 }) + (if hasVdso { 2 } else { 0 })
     let totalWords = 3 + auxWords + nArgs + nEnvs
     let minCursor  = totalWords * 8 + 32
 
-    var argVas: [48]u64 = [0; 48]
-    var envVas: [64]u64 = [0; 64]
-    cursor = pushStackStrings(pageBytes, pageBaseVa, cursor, minCursor, argvBuf, argvLens, nArgs, mut &argVas)
-    cursor = pushStackStrings(pageBytes, pageBaseVa, cursor, minCursor, envpBuf, envpLens, nEnvs, mut &envVas)
+    let pageWords  = pm.sliceMut[u64](topPagePhys, 512)
+    cursor = pushStackStrings(pageBytes, pageBaseVa, cursor, minCursor, argvBuf, argvLens, nArgs, mut &pageWords[0..nArgs])
+    cursor = pushStackStrings(pageBytes, pageBaseVa, cursor, minCursor, envpBuf, envpLens, nEnvs, mut &pageWords[nArgs..(nArgs + nEnvs)])
 
     cursor = cursor & ~7
 
-    let pageWords  = pm.sliceMut[u64](topPagePhys, 512)
     var wIdx       = (cursor >> 3) - totalWords
     if (wIdx & 1) != 0 {
         wIdx -= 1
     }
     let finalRsp   = pageBaseVa + u64(wIdx << 3)
 
+    // wIdx >= 2, so envDstBase = wIdx + 2 + nArgs > nArgs and wIdx + 1 + i > i:
+    // backwards copy is strictly non-overlapping.
+    let envDstBase = wIdx + 2 + nArgs
+    var j = nEnvs - 1
+    while j >= 0 {
+        pageWords[envDstBase + j] = pageWords[nArgs + j]
+        j -= 1
+    }
+    var i = nArgs - 1
+    while i >= 0 {
+        pageWords[wIdx + 1 + i] = pageWords[i]
+        i -= 1
+    }
     pageWords[wIdx + 0] = u64(nArgs)
-    for i in 0..nArgs {
-        pageWords[wIdx + 1 + i] = argVas[i]
-    }
     pageWords[wIdx + 1 + nArgs] = 0
-    for j in 0..nEnvs {
-        pageWords[wIdx + 2 + nArgs + j] = envVas[j]
-    }
     pageWords[wIdx + 2 + nArgs + nEnvs] = 0
+    for z in 0..wIdx { pageWords[z] = u64(0) }
 
     let auxBase = wIdx + 3 + nArgs + nEnvs
     if isDynamic {
@@ -1308,7 +1488,12 @@ fn buildMuslStackTopPageArgvEnvp(
         pageWords[auxBase + 20] = AT_EGID;    pageWords[auxBase + 21] = 0
         pageWords[auxBase + 22] = AT_SECURE;  pageWords[auxBase + 23] = 0
         pageWords[auxBase + 24] = AT_RANDOM;  pageWords[auxBase + 25] = randomVa
-        pageWords[auxBase + 26] = AT_NULL;    pageWords[auxBase + 27] = 0
+        if hasVdso {
+            pageWords[auxBase + 26] = AT_SYSINFO_EHDR; pageWords[auxBase + 27] = vdsoVa
+            pageWords[auxBase + 28] = AT_NULL;         pageWords[auxBase + 29] = 0
+        } else {
+            pageWords[auxBase + 26] = AT_NULL;         pageWords[auxBase + 27] = 0
+        }
     } else {
         pageWords[auxBase + 0]  = AT_PAGESZ;  pageWords[auxBase + 1]  = 4096
         pageWords[auxBase + 2]  = AT_PHDR;    pageWords[auxBase + 3]  = phdrVa
@@ -1316,7 +1501,12 @@ fn buildMuslStackTopPageArgvEnvp(
         pageWords[auxBase + 6]  = AT_PHNUM;   pageWords[auxBase + 7]  = phnum
         pageWords[auxBase + 8]  = AT_ENTRY;   pageWords[auxBase + 9]  = entryVa
         pageWords[auxBase + 10] = AT_RANDOM;  pageWords[auxBase + 11] = randomVa
-        pageWords[auxBase + 12] = AT_NULL;    pageWords[auxBase + 13] = 0
+        if hasVdso {
+            pageWords[auxBase + 12] = AT_SYSINFO_EHDR; pageWords[auxBase + 13] = vdsoVa
+            pageWords[auxBase + 14] = AT_NULL;         pageWords[auxBase + 15] = 0
+        } else {
+            pageWords[auxBase + 12] = AT_NULL;         pageWords[auxBase + 13] = 0
+        }
     }
 
     return finalRsp

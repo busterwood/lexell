@@ -955,3 +955,329 @@ default_mxcsr:
 .align 64
 default_xsave_zero:
     .zero 832
+
+/* =========================================================================
+ * 5. RING-3 ELF64 vDSO (4 KiB .rodata.vdso) + vvar PAGE (4 KiB .bss)
+ *    Exports __vdso_clock_gettime/clock_gettime, __vdso_gettimeofday/
+ *    gettimeofday, __vdso_time/time, __vdso_getcpu/getcpu with LINUX_2.6
+ *    symbol versioning (0 LOCK, 0 mem-xchg, 0 XMM/YMM/ZMM, 0 relocations).
+ *    Mapped at VDSO_VVAR_VA = 0x7fffff000000, VDSO_CODE_VA = 0x7fffff001000.
+ * ========================================================================= */
+.section .bss
+.balign 4096
+.global lex_vvar_page
+lex_vvar_page:
+    .zero 4096
+
+.section .rodata.vdso, "a", @progbits
+.balign 4096
+.global lex_vdso_page
+lex_vdso_page:
+.Lvdso_start:
+    /* Elf64_Ehdr (64 bytes) */
+    .byte 0x7f, 'E', 'L', 'F'
+    .byte 2, 1, 1, 0
+    .byte 0, 0, 0, 0, 0, 0, 0, 0
+    .word 3                                     /* ET_DYN */
+    .word 62                                    /* EM_X86_64 */
+    .long 1                                     /* EV_CURRENT */
+    .quad 0                                     /* e_entry */
+    .quad .Lvdso_phdr - .Lvdso_start            /* e_phoff = 64 */
+    .quad 0                                     /* e_shoff = 0 */
+    .long 0                                     /* e_flags */
+    .word 64                                    /* e_ehsize */
+    .word 56                                    /* e_phentsize */
+    .word 3                                     /* e_phnum */
+    .word 0                                     /* e_shentsize */
+    .word 0                                     /* e_shnum */
+    .word 0                                     /* e_shstrndx */
+
+    /* Elf64_Phdr[3] (168 bytes) */
+.Lvdso_phdr:
+    /* PT_LOAD (R-X, 4096 B at vaddr 0) */
+    .long 1, 5
+    .quad 0, 0, 0, 4096, 4096, 4096
+    /* PT_DYNAMIC (R--) */
+    .long 2, 4
+    .quad .Lvdso_dynamic - .Lvdso_start
+    .quad .Lvdso_dynamic - .Lvdso_start
+    .quad .Lvdso_dynamic - .Lvdso_start
+    .quad .Lvdso_dynamic_end - .Lvdso_dynamic
+    .quad .Lvdso_dynamic_end - .Lvdso_dynamic
+    .quad 8
+    /* PT_GNU_STACK (RW-) */
+    .long 0x6474e551, 6
+    .quad 0, 0, 0, 0, 0, 8
+
+    /* .dynamic */
+.balign 8
+.Lvdso_dynamic:
+    .quad 14, .Lvdso_str_soname - .Lvdso_dynstr         /* DT_SONAME */
+    .quad 4,  .Lvdso_hash - .Lvdso_start                /* DT_HASH */
+    .quad 5,  .Lvdso_dynstr - .Lvdso_start              /* DT_STRTAB */
+    .quad 6,  .Lvdso_dynsym - .Lvdso_start              /* DT_SYMTAB */
+    .quad 10, .Lvdso_dynstr_end - .Lvdso_dynstr         /* DT_STRSZ */
+    .quad 11, 24                                        /* DT_SYMENT */
+    .quad 0x6ffffff0, .Lvdso_versym - .Lvdso_start      /* DT_VERSYM */
+    .quad 0x6ffffffc, .Lvdso_verdef - .Lvdso_start      /* DT_VERDEF */
+    .quad 0x6ffffffd, 2                                 /* DT_VERDEFNUM */
+    .quad 0,  0                                         /* DT_NULL */
+.Lvdso_dynamic_end:
+
+    /* .hash (SysV ELF hash: nbucket=1, nchain=10) */
+.balign 4
+.Lvdso_hash:
+    .long 1, 10
+    .long 1
+    .long 0, 2, 3, 4, 5, 6, 7, 8, 9, 0
+
+    /* .dynsym (10 Elf64_Sym entries) */
+.balign 8
+.Lvdso_dynsym:
+    /* [0] STN_UNDEF */
+    .long 0; .byte 0, 0; .word 0; .quad 0; .quad 0
+    /* [1] __vdso_clock_gettime */
+    .long .Lvdso_str_vcg - .Lvdso_dynstr; .byte 0x12, 0; .word 1
+    .quad .Lvdso_clock_gettime - .Lvdso_start
+    .quad .Lvdso_clock_gettime_end - .Lvdso_clock_gettime
+    /* [2] clock_gettime (WEAK) */
+    .long .Lvdso_str_cg - .Lvdso_dynstr; .byte 0x22, 0; .word 1
+    .quad .Lvdso_clock_gettime - .Lvdso_start
+    .quad .Lvdso_clock_gettime_end - .Lvdso_clock_gettime
+    /* [3] __vdso_gettimeofday */
+    .long .Lvdso_str_vgtod - .Lvdso_dynstr; .byte 0x12, 0; .word 1
+    .quad .Lvdso_gettimeofday - .Lvdso_start
+    .quad .Lvdso_gettimeofday_end - .Lvdso_gettimeofday
+    /* [4] gettimeofday (WEAK) */
+    .long .Lvdso_str_gtod - .Lvdso_dynstr; .byte 0x22, 0; .word 1
+    .quad .Lvdso_gettimeofday - .Lvdso_start
+    .quad .Lvdso_gettimeofday_end - .Lvdso_gettimeofday
+    /* [5] __vdso_time */
+    .long .Lvdso_str_vtime - .Lvdso_dynstr; .byte 0x12, 0; .word 1
+    .quad .Lvdso_time - .Lvdso_start
+    .quad .Lvdso_time_end - .Lvdso_time
+    /* [6] time (WEAK) */
+    .long .Lvdso_str_time - .Lvdso_dynstr; .byte 0x22, 0; .word 1
+    .quad .Lvdso_time - .Lvdso_start
+    .quad .Lvdso_time_end - .Lvdso_time
+    /* [7] __vdso_getcpu */
+    .long .Lvdso_str_vgetcpu - .Lvdso_dynstr; .byte 0x12, 0; .word 1
+    .quad .Lvdso_getcpu - .Lvdso_start
+    .quad .Lvdso_getcpu_end - .Lvdso_getcpu
+    /* [8] getcpu (WEAK) */
+    .long .Lvdso_str_getcpu - .Lvdso_dynstr; .byte 0x22, 0; .word 1
+    .quad .Lvdso_getcpu - .Lvdso_start
+    .quad .Lvdso_getcpu_end - .Lvdso_getcpu
+    /* [9] LINUX_2.6 (ABS) */
+    .long .Lvdso_str_ver - .Lvdso_dynstr; .byte 0x11, 0; .word 0xfff1
+    .quad 0; .quad 0
+
+    /* .gnu.version */
+.balign 2
+.Lvdso_versym:
+    .word 0
+    .word 2, 2, 2, 2, 2, 2, 2, 2, 2
+
+    /* .gnu.version_d */
+.balign 4
+.Lvdso_verdef:
+    /* BASE: linux-vdso.so.1 (ndx=1) */
+    .word 1, 1, 1, 1
+    .long 0x0deebfa1, 20, 28
+    .long .Lvdso_str_soname - .Lvdso_dynstr, 0
+    /* LINUX_2.6 (ndx=2) */
+    .word 1, 0, 2, 1
+    .long 0x03ae75f6, 20, 0
+    .long .Lvdso_str_ver - .Lvdso_dynstr, 0
+
+    /* .dynstr */
+.Lvdso_dynstr:
+    .byte 0
+.Lvdso_str_soname:
+    .asciz "linux-vdso.so.1"
+.Lvdso_str_ver:
+    .asciz "LINUX_2.6"
+.Lvdso_str_vcg:
+    .asciz "__vdso_clock_gettime"
+.Lvdso_str_cg:
+    .asciz "clock_gettime"
+.Lvdso_str_vgtod:
+    .asciz "__vdso_gettimeofday"
+.Lvdso_str_gtod:
+    .asciz "gettimeofday"
+.Lvdso_str_vtime:
+    .asciz "__vdso_time"
+.Lvdso_str_time:
+    .asciz "time"
+.Lvdso_str_vgetcpu:
+    .asciz "__vdso_getcpu"
+.Lvdso_str_getcpu:
+    .asciz "getcpu"
+.Lvdso_dynstr_end:
+
+    /* Ring-3 vDSO code (GPR-only, 0 LOCK, 0 XMM, 0 relocations)
+     * VvarData layout at [r8 = .Lvdso_start - 4096]:
+     *   +0:  seq (u64, even = stable)
+     *   +8:  baseTsc (u64)
+     *   +16: tscMult (u64)
+     *   +24: tscShift (i64, signed shift in low byte)
+     *   +32: baseSysTime (u64)
+     *   +40: bootNs (u64)
+     *   +48: realOffsetSec (u64)
+     *   +56: realOffsetNsec (u64, < 1_000_000_000)
+     *   +64: ready (u64: bit 0 = mono valid, bit 1 = real valid)
+     */
+.balign 16, 0x90
+.Lvdso_read_sec_ns:
+.Lvdso_retry:
+    mov r9, qword ptr [r8 + 0]
+    test r9b, 1
+    jnz .Lvdso_spin
+    lfence
+    rdtsc
+    shl rdx, 32
+    or  rax, rdx
+    sub rax, qword ptr [r8 + 8]
+    jae .Lvdso_pos
+    xor eax, eax
+.Lvdso_pos:
+    mov cl, byte ptr [r8 + 24]
+    test cl, cl
+    jz  .Lvdso_mul
+    js  .Lvdso_rsh
+    shl rax, cl
+    jmp .Lvdso_mul
+.Lvdso_rsh:
+    neg cl
+    shr rax, cl
+.Lvdso_mul:
+    mul qword ptr [r8 + 16]
+    shrd rax, rdx, 32
+    add rax, qword ptr [r8 + 32]
+    sub rax, qword ptr [r8 + 40]
+    jae .Lvdso_mono_ok
+    xor eax, eax
+.Lvdso_mono_ok:
+    test r11d, r11d
+    jz .Lvdso_check_seq
+    mov r10, qword ptr [r8 + 48]
+    mov rcx, qword ptr [r8 + 56]
+.Lvdso_check_seq:
+    lfence
+    cmp r9, qword ptr [r8 + 0]
+    jne .Lvdso_retry
+
+    xor edx, edx
+    mov r9d, 1000000000
+    div r9
+    test r11d, r11d
+    jz .Lvdso_done
+    add rax, r10
+    add rdx, rcx
+    cmp rdx, r9
+    jb .Lvdso_done
+    sub rdx, r9
+    inc rax
+.Lvdso_done:
+    ret
+.Lvdso_spin:
+    pause
+    jmp .Lvdso_retry
+
+.balign 16, 0x90
+.Lvdso_clock_gettime:
+    test rsi, rsi
+    jz .Lvdso_cg_sys
+    lea r8, [rip + .Lvdso_start - 4096]
+    cmp edi, 1                          /* CLOCK_MONOTONIC */
+    je .Lvdso_cg_mono
+    cmp edi, 0                          /* CLOCK_REALTIME */
+    je .Lvdso_cg_real
+    cmp edi, 6                          /* CLOCK_MONOTONIC_COARSE */
+    je .Lvdso_cg_mono
+    cmp edi, 7                          /* CLOCK_BOOTTIME */
+    je .Lvdso_cg_mono
+    cmp edi, 4                          /* CLOCK_MONOTONIC_RAW */
+    je .Lvdso_cg_mono
+    cmp edi, 5                          /* CLOCK_REALTIME_COARSE */
+    je .Lvdso_cg_real
+.Lvdso_cg_sys:
+    mov eax, 228
+    syscall
+    ret
+.Lvdso_cg_mono:
+    test byte ptr [r8 + 64], 1
+    jz .Lvdso_cg_sys
+    xor r11d, r11d
+    call .Lvdso_read_sec_ns
+    mov qword ptr [rsi + 0], rax
+    mov qword ptr [rsi + 8], rdx
+    xor eax, eax
+    ret
+.Lvdso_cg_real:
+    test byte ptr [r8 + 64], 2
+    jz .Lvdso_cg_sys
+    mov r11d, 1
+    call .Lvdso_read_sec_ns
+    mov qword ptr [rsi + 0], rax
+    mov qword ptr [rsi + 8], rdx
+    xor eax, eax
+    ret
+.Lvdso_clock_gettime_end:
+
+.balign 16, 0x90
+.Lvdso_gettimeofday:
+    lea r8, [rip + .Lvdso_start - 4096]
+    test byte ptr [r8 + 64], 2
+    jz .Lvdso_gtod_sys
+    test rdi, rdi
+    jz .Lvdso_gtod_tz
+    mov r11d, 1
+    call .Lvdso_read_sec_ns
+    mov qword ptr [rdi + 0], rax
+    mov rax, rdx
+    xor edx, edx
+    mov r9d, 1000
+    div r9
+    mov qword ptr [rdi + 8], rax
+.Lvdso_gtod_tz:
+    test rsi, rsi
+    jz .Lvdso_gtod_ok
+    mov qword ptr [rsi + 0], 0
+.Lvdso_gtod_ok:
+    xor eax, eax
+    ret
+.Lvdso_gtod_sys:
+    mov eax, 96
+    syscall
+    ret
+.Lvdso_gettimeofday_end:
+
+.balign 16, 0x90
+.Lvdso_time:
+    lea r8, [rip + .Lvdso_start - 4096]
+    test byte ptr [r8 + 64], 2
+    jz .Lvdso_time_sys
+    mov r11d, 1
+    call .Lvdso_read_sec_ns
+    test rdi, rdi
+    jz .Lvdso_time_ret
+    mov qword ptr [rdi], rax
+.Lvdso_time_ret:
+    ret
+.Lvdso_time_sys:
+    mov eax, 201
+    syscall
+    ret
+.Lvdso_time_end:
+
+.balign 16, 0x90
+.Lvdso_getcpu:
+    mov eax, 309
+    syscall
+    ret
+.Lvdso_getcpu_end:
+
+    .space 4096 - (. - .Lvdso_start), 0
+.global lex_vdso_page_end
+lex_vdso_page_end:

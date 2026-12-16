@@ -4,7 +4,7 @@
 
 Clean-slate operating systems almost always stall on an adoption cliff: teams cannot rewrite Rust services, OpenJDK apps, Ruby/Python backends, PostgreSQL, Node.js, or Go microservices just to deploy on a safer kernel.
 
-LexKernel implements **two execution tiers inside the same `< 50,000`-LOC kernel** — running **unmodified Linux x86-64 ELF binaries** (`glibc` dynamic and `musl`/Go static) side by side with **zero-syscall native Lexell services**.
+LexKernel implements **two execution tiers inside the same compact `~52k`-LOC kernel** — running **unmodified Linux x86-64 ELF binaries** (`glibc` dynamic and `musl`/Go static) side by side with **zero-syscall native Lexell services**.
 
 ```mermaid
 flowchart TB
@@ -16,7 +16,7 @@ flowchart TB
     lin -->|"214 Linux x86-64 syscalls + lexrun WLM wrapper<br/>(syscall / sysretq • 81 ns getpid)"| k
     nat -->|"Shared SQ/CQ rings + 2 MiB DMA arena<br/>(0 I/O syscalls under load + Chained Pipelines)"| k
 
-    k["LexKernel (49,591 LOC • N×N SPSC Mesh 64-Core • 0 Locks • 16 KiB Stack/Core)"]
+    k["LexKernel (51,955 LOC • N×N SPSC Mesh 64-Core • 0 Locks • 16 KiB Stack/Core)"]
 
     classDef cBlue fill:#0969da,stroke:#0550ae,color:#ffffff
     classDef cPurple fill:#6d28d9,stroke:#5b21b6,color:#ffffff
@@ -37,8 +37,8 @@ With **214 Linux x86-64 `SYS_*` calls** — including true multi-core `clone3` /
 |---|---|---|
 | **Rust (`tokio` `rt-multi-thread` + `axum` + `rustls` + `parking_lot`)** | Dynamic `glibc` ELF64 | `500/500` concurrent HTTP + TLS 1.3 requests (`114` CA roots) across `5–6` CPUs, async `ext4`, `parking_lot` contention & `51` live `LexDB` `pgwire` queries in **`2.07–2.14 s`** (**Gate 64**) |
 | **Ruby `3.4.13 --yjit` & Python `3.14.10`** | Side-by-side `glibc` containers (`18` `LexCAS`-hardlinked shared files) | Ruby `--yjit` (`538k–549k` YJIT insns, `200/200` HTTP+TLS 1.3, `50/50` `ext4` `File#flock`) + Python `3.14` (`asyncio` + OpenSSL 3.5 `TLSv1.3` + `sqlite3` `50/50`, `200/200`) concurrently in **`2.34–2.45 s`** (**Gate 65**) |
-| **OpenJDK `21.0.13.1` LTS (HotSpot C1/C2 + G1GC + Virtual Threads)** | Unmodified `java` + `libjvm.so` (`jlink` runtime) | Auto-sizes heap from `/sys/fs/cgroup/memory.max` (`512 MiB` cap), **`1,000/1,000` concurrent HTTP + TLS 1.3 requests** across `1,004` Virtual Threads, `240` caught JIT implicit-null `SIGSEGV` `NullPointerException`s, `30–34` G1GC collections & `61` `LexDB` `pgwire` commits in **`7.94–10.27 s`** (**Gate 66**) |
-| **`.NET 10.0.14` (`CoreCLR` + RyuJIT + Server GC + ASP.NET Core Kestrel)** | Unmodified self-contained `linux-x64` (`libcoreclr.so`, `libclrjit.so`, `libssl.so.3`) | CoreCLR PAL + `inotify` `FileSystemWatcher` + Server GC (`sys_membarrier`, `GC.Collect(2)` `gen2=4`) + Tiered RyuJIT + Kestrel **`1,000/1,000` concurrent HTTP + TLS 1.3 requests** (`500` HTTP + `500` TLS 1.3) + `50` async `ext4` ops across `8` vCPUs in **`3.98–4.20 s`** (`live_pages=22`, `e2fsck=0`, **Gate 67**) |
+| **OpenJDK `21.0.13.1` LTS (HotSpot C1/C2 + G1GC + Virtual Threads)** | Unmodified `java` + `libjvm.so` (`jlink` runtime) | Auto-sizes heap from `/sys/fs/cgroup/memory.max` (`512 MiB` cap), **`1,000/1,000` concurrent HTTP + TLS 1.3 requests** across `1,004` Virtual Threads (`EPOLLONESHOT` + multi-watcher `epfd`), `240` caught JIT implicit-null `SIGSEGV` `NullPointerException`s, `30–40` G1GC collections & `61` `LexDB` `pgwire` commits in **`4.97 s`** (`1.13×` Linux `7.3.6` workload, **Gate 66**) |
+| **`.NET 10.0.14` (`CoreCLR` + RyuJIT + Server GC + ASP.NET Core Kestrel)** | Unmodified self-contained `linux-x64` (`libcoreclr.so`, `libclrjit.so`, `libssl.so.3`) | CoreCLR PAL + `inotify` `FileSystemWatcher` + vDSO `clock_gettime` + AP-core parallel `execve` + Server GC (`sys_membarrier`, `GC.Collect(2)` `gen2=4`) + Tiered RyuJIT + Kestrel **`1,000/1,000` concurrent HTTP + TLS 1.3 requests** (`500` HTTP + `500` TLS 1.3) + `50` async `ext4` ops across `8` vCPUs in **`1.47 s`** (**`1.15×` faster than Linux `7.3.6`**, `live_pages=22`, `e2fsck=0`, **Gate 67**) |
 | **Multi-Process Browser Sandbox** | Unmodified static `musl` parent + renderer child ELF64 | Verified sealed `memfd` (`F_SEAL_SHRINK\|GROW\|WRITE\|SEAL`, `EBUSY` on active RW `MAP_SHARED`, `EACCES` on `mprotect` via `PTE_SEALED_RO`), `AF_UNIX` `SOCK_SEQPACKET` 4-frame binary IPC + `SCM_RIGHTS` (`MSG_CMSG_CLOEXEC`, `MSG_TRUNC`, 0-byte frames), `MADV_DONTNEED` (zeroes anon `MAP_PRIVATE`, preserves `MAP_SHARED` `memfd`), and child `seccomp-bpf` blocking `socket`/`openat`-write/`fork`/`vfork`/`clone`/`execve` with `EPERM`, `SIGSYS` kill, and `execve` filter preservation in **`0.58 s`** (`live_pages=22`, **Browser Sandbox Gate**) |
 | **Git `2.56.1` (`git` + `git-remote-https` + `git-http-backend`)** | Dynamic `glibc` (`44` `.so` libs + OpenSSL/libcurl) | `init`/`config`/symlinks/`#!/bin/sh` pre-commit hook, branch/`merge --no-ff`/`stash`/`rebase`, multi-threaded `pack.threads=4` `repack`/`gc`/`fsck --full --strict`, `bundle` + `file://` clones, and smart HTTPS TLS 1.3 (`X25519MLKEM768`) `clone` / `commit` / `push` / `fetch` via `git-http-backend` in **`2.60–2.69 s`** (`e2fsck=0`, **Git Gate**) |
 | **Go `1.27.4` (`net/http` + JSON)** | `10.05 MiB` static ELF64 (`GOMAXPROCS=2`) | `clone3` threads, `12` parallel goroutine `/compute` requests, SHA-256 `/echo`, graceful shutdown on `ext4` in **`0.60 s`** (**Gate 53**) |
@@ -55,16 +55,16 @@ Every unmodified runtime above is benchmarked apples-to-apples against **Linux `
 
 | Unmodified Runtime Workload | VM Config | LexKernel Workload (ms) | Linux 7.3.6 Workload (ms) | Workload Ratio | LexKernel Total VM (ms) | Linux 7.3.6 Total VM (ms) | Total VM Ratio |
 |---|---|---:|---:|---|---:|---:|---|
-| **OpenJDK 21 LTS** (G1GC + VThreads + 1,000 HTTP/TLS 1.3 + 240 NPE + LexDB) | 8 vCPU / 2048M | 4,362.0 | 3,082.1 | `1.42×` slower | 6,204.3 | 3,808.8 | `1.63×` slower |
-| **Rust** (`tokio` + `axum` + `rustls` TLS 1.3, 500 reqs + LexDB) | 4 vCPU / 1024M | 599.2 | 336.6 | `1.78×` slower | 2,328.8 | 1,038.2 | `2.24×` slower |
-| **Go 1.27.4** (`net/http` 500 reqs) | 4 vCPU / 1024M | 63.4 | 24.2 | `2.62×` slower | 725.3 | 675.3 | `1.07×` slower |
-| **Node.js v26.14** (V8 JIT + HTTP + SHA-256 + `fs.promises`) | 4 vCPU / 1536M | 373.4 | 118.2 | `3.16×` slower | 1,079.8 | 771.2 | `1.40×` slower |
-| **Python 3.14.10** (`asyncio` + OpenSSL 3.5 TLS 1.3 + `sqlite3`, 200 reqs) | 4 vCPU / 1024M | 1,386.1 | 423.9 | `3.27×` slower | 2,106.1 | 1,092.8 | `1.93×` slower |
-| **PostgreSQL 18.7** (`initdb` + `postgres` + `psql` ACID SQL) | 4 vCPU / 1024M | 2,049.5 | 615.7 | `3.33×` slower | 2,972.6 | 1,312.0 | `2.27×` slower |
-| **Ruby 3.4 `--yjit`** (200 HTTP/TLS 1.3 + `flock`) | 4 vCPU / 1024M | 933.4 | 270.1 | `3.46×` slower | 1,604.9 | 931.8 | `1.72×` slower |
-| **`.NET 10.0.14`** (Kestrel + Server GC + 1,000 HTTP/TLS 1.3 + 50 `ext4`) | 8 vCPU / 2048M | 3,579.2 | 898.6 | `3.98×` slower | 4,314.6 | 1,568.9 | `2.75×` slower |
+| **`.NET 10.0.14`** (Kestrel + Server GC + 1,000 HTTP/TLS 1.3 + 50 `ext4`) | 8 vCPU / 2048M | **780.4** | 899.7 | **`1.15×` faster** | **1,510.8** | 1,548.9 | **`1.03×` faster** |
+| **OpenJDK 21 LTS** (G1GC + VThreads + 1,000 HTTP/TLS 1.3 + 240 NPE + LexDB) | 8 vCPU / 2048M | **3,558.9** | 3,134.9 | **`1.14×`** | **5,341.8** | 3,834.7 | `1.39×` |
+| **Rust** (`tokio` + `axum` + `rustls` TLS 1.3, 500 reqs + LexDB) | 4 vCPU / 1024M | **539.6** | 342.0 | **`1.58×`** | **2,285.9** | 1,049.8 | `2.18×` |
+| **Go 1.27.4** (`net/http` 500 reqs) | 4 vCPU / 1024M | **59.3** | 30.4 | `1.95×` | **712.9** | 673.5 | **`1.06×`** |
+| **Node.js v26.14** (V8 JIT + HTTP + SHA-256 + `fs.promises`) | 4 vCPU / 1536M | **258.6** | 126.2 | `2.05×` | **975.9** | 803.6 | **`1.21×`** |
+| **Ruby 3.4 `--yjit`** (200 HTTP/TLS 1.3 + `flock`) | 4 vCPU / 1024M | **617.7** | 286.2 | `2.16×` | **1,291.9** | 937.8 | `1.38×` |
+| **Python 3.14.10** (`asyncio` + OpenSSL 3.5 TLS 1.3 + `sqlite3`, 200 reqs) | 4 vCPU / 1024M | **1,087.7** | 419.6 | `2.59×` | **1,779.1** | 1,109.5 | `1.60×` |
+| **PostgreSQL 18.7** (`initdb` + `postgres` + `psql` ACID SQL) | 4 vCPU / 1024M | **1,766.5** | 613.3 | `2.88×` | **2,677.3** | 1,324.0 | `2.02×` |
 
-*Baseline transparency note:* While native LexRing services beat Linux (`LexDB` OLTP **+22% faster**, zero-copy grants **2.8–5.0× faster**, disk-to-net **1.8× faster** — see [Zero-Lock I/O & Linux 7.3.6 Benchmarks](zero-lock-io.md)), unmodified Linux runtimes currently run `1.42×–3.98×` slower than Linux `7.3.6` in pure workload time. The measured drivers are eager full-file `mmap` + unbatched Ring-3 `lexfsd` reads on cold startup (`.NET 10`, `Node.js`, `Ruby`, `Python`), synchronous `lexfsd` `ext4` writes (`PostgreSQL`, `sqlite3`), multi-core JIT `mprotect` TLB shootdowns, and cross-core loopback TCP/epoll proxy hops (`Go`, `Rust`, `OpenJDK 21` tail variance) — active optimization targets tracked directly against this suite.
+*Performance notes:* Native LexRing services beat Linux (`LexDB` OLTP **+22% faster**, zero-copy grants **2.8–5.0× faster**, disk-to-net **1.8× faster** — see [Zero-Lock I/O & Linux 7.3.6 Benchmarks](zero-lock-io.md)). On unmodified Linux runtimes, **`.NET 10.0.14` now beats Linux `7.3.6` (`1.15×` faster workload, `1.03×` faster cold VM boot+run)** and **OpenJDK 21 LTS (`1.14×`)** is right behind, driven by our Ring-3 ELF64 vDSO (`AT_SYSINFO_EHDR`), shared-nothing AP-core `execve()` process spreading, zero-copy cross-core `SHARE_RO` (`PTE_EXT_RO`), `lexfsd` batched 256 KiB DMA coalescing + dentry cache + `dev_needs_flush`/dirty-list tracking, targeted `remoteCoreMask` TLB shootdowns with `mprotect` upgrade elision and single-shootdown `munmap`, `EPOLLONESHOT` + multi-watcher `TcpSocket` epoll, and 2 MiB `BULK_RD` `REQ_EXECVE`. Remaining gaps on `PostgreSQL 18.7`, `Python 3.14` (`sqlite3`), `Ruby 3.4` (YJIT W^X `mprotect`), and `Node.js` (eager 145 MiB `execve` staging) are our next optimization targets.
 
 ---
 

@@ -22,6 +22,7 @@ const EPOLL_CTL_ADD: u64       = 1
 const EPOLL_CTL_DEL: u64       = 2
 const EPOLL_CTL_MOD: u64       = 3
 const EPOLLET: u32             = 0x8000_0000
+const EPOLLONESHOT: u32        = 0x4000_0000
 
 fn requireSocketFd(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u64): i32 {
     if fd >= u64(tcb.MAX_FDS) {
@@ -468,7 +469,8 @@ pub fn sysConnect(
                 ring.putU16LE(mut &cp, 4, tSock)
                 ring.putU16LE(mut &cp, 6, dstPort)
                 ring.putU16LE(mut &cp, 8, core.net.sockPtrRo(sIdx)[0].ackTick)
-                let _u3 = core.pushPeerMsg(tCore, ring.msgWithPayload(ring.OP_LOOPBACK_CONN, core.coreId, byte(10), cp))
+                ring.putU16LE(mut &cp, 10, core.net.sockPtrRo(sIdx)[0].localPort)
+                let _u3 = core.pushPeerMsg(tCore, ring.msgWithPayload(ring.OP_LOOPBACK_CONN, core.coreId, byte(12), cp))
                 if (fe.flags & tcb.FD_FLAG_NONBLOCK) != 0 {
                     return Some(~u64(114))
                 }
@@ -986,6 +988,25 @@ fn sendLoopbackSliceCrossCore(
     return i32(step)
 }
 
+fn maybeSendLoopbackCredit(core: mut &tcb.CoreLocal, sockIdx: int, consumed: u32) {
+    if consumed == 0 || sockIdx < 0 || sockIdx >= core.net.sockLoopEnd() { return }
+    let ro = core.net.sockPtrRo(sockIdx)[0]
+    if !ro.isLoopback || ro.peerCore == byte(0xff) || ro.peerSock == net.SOCK_NONE { return }
+    let sp = core.net.sockPtr(sockIdx)
+    sp[0].rcvNxt = sp[0].rcvNxt +% consumed
+    let rem = sp[0].rxTail -% sp[0].rxHead
+    if sp[0].rcvNxt >= u32(8192) || rem == 0 {
+        let credit = sp[0].rcvNxt
+        sp[0].rcvNxt = u32(0)
+        var fp: [48]byte = [0; 48]
+        fp[0] = byte(2)
+        ring.putU16LE(mut &fp, 2, ro.peerSock)
+        ring.putU16LE(mut &fp, 4, ro.zcLen)
+        ring.putU32LE(mut &fp, 8, credit)
+        let _uCr = core.pushPeerMsg(ro.peerCore, ring.msgWithPayload(ring.OP_LOOPBACK_FIN, core.coreId, byte(12), fp))
+    }
+}
+
 fn queueDataOrCrossCore(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sockIdx: int, data: &[byte]): i32 {
     if sockIdx >= 0 && sockIdx < core.net.sockLoopEnd() {
         let ro = core.net.sockPtrRo(sockIdx)[0]
@@ -994,7 +1015,13 @@ fn queueDataOrCrossCore(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sockIdx: 
             if ro.state == net.SOCK_CLOSED || ro.state == net.SOCK_FREE { return -32 }
             if ro.state != net.SOCK_ESTABLISHED && ro.state != net.SOCK_CLOSE_WAIT { return -107 }
             if ro.peerSock == net.SOCK_NONE { return -32 }
-            return sendLoopbackSliceCrossCore(core, pm, ro.peerCore, ro.peerSock, ro.zcLen, data)
+            let inFlight = ro.sndWriteSeq -% ro.sndUna
+            let avail = if inFlight >= u32(net.SOCK_BUF_SIZE) { 0 } else { net.SOCK_BUF_SIZE - int(inFlight) }
+            if avail == 0 { return -11 }
+            let take = if len(data) < avail { len(data) } else { avail }
+            let sent = sendLoopbackSliceCrossCore(core, pm, ro.peerCore, ro.peerSock, ro.zcLen, &data[0..take])
+            if sent > 0 { core.net.sockPtr(sockIdx)[0].sndWriteSeq = ro.sndWriteSeq +% u32(sent) }
+            return sent
         }
     }
     let sent = core.net.tcpQueueData(mut &core.pool, pm, sockIdx, data)
@@ -1005,6 +1032,58 @@ fn queueDataOrCrossCore(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sockIdx: 
         }
     }
     return sent
+}
+
+fn tcpWriteCrossCoreLoopback(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    cr3: u64,
+    sockIdx: int,
+    userVa: u64,
+    count: u64
+): u64 {
+    let ro = core.net.sockPtrRo(sockIdx)[0]
+    if ro.state == net.SOCK_CLOSED || ro.state == net.SOCK_FREE { return ~u64(31) }
+    if ro.state != net.SOCK_ESTABLISHED && ro.state != net.SOCK_CLOSE_WAIT { return ~u64(106) }
+    if ro.peerSock == net.SOCK_NONE { return ~u64(31) }
+    if count == 0 { return 0 }
+    let inFlight = ro.sndWriteSeq -% ro.sndUna
+    let avail: u64 = if inFlight >= u32(net.SOCK_BUF_SIZE) { 0 } else { u64(u32(net.SOCK_BUF_SIZE) - inFlight) }
+    if avail == 0 { return ~u64(10) }
+    let lim = if count < avail { count } else { avail }
+    if lim <= 36 {
+        var ibuf: [36]byte = [0; 36]
+        if !uaccess.copyFromUser(pm, cr3, userVa, mut &ibuf[0..int(lim)]) { return ~u64(13) }
+        let sent = sendLoopbackSliceCrossCore(core, pm, ro.peerCore, ro.peerSock, ro.zcLen, &ibuf[0..int(lim)])
+        if sent > 0 { core.net.sockPtr(sockIdx)[0].sndWriteSeq = ro.sndWriteSeq +% u32(sent) }
+        return if sent < 0 { 0 -% u64(-sent) } else { u64(sent) }
+    }
+    var done: u64 = 0
+    while done < lim {
+        let rem = lim - done
+        let step = if rem > 4096 { 4096 } else { int(rem) }
+        let pg = match core.pool.allocZeroed(pm) { Some(p) { p } None { break } }
+        let dst = pm.sliceMut[byte](pg, step)
+        if !uaccess.copyFromUser(pm, cr3, userVa + done, mut &dst) {
+            core.pool.freeFrame(pm, pg)
+            if done > 0 {
+                core.net.sockPtr(sockIdx)[0].sndWriteSeq = ro.sndWriteSeq +% u32(done)
+                return done
+            }
+            return ~u64(13)
+        }
+        var lp: [48]byte = [0; 48]
+        ring.putU16LE(mut &lp, 0, ro.peerSock)
+        lp[2] = byte(1)
+        ring.putU16LE(mut &lp, 4, u16(step))
+        ring.putU16LE(mut &lp, 6, ro.zcLen)
+        ring.putU64LE(mut &lp, 8, pg)
+        let _u11 = core.pushPeerMsg(ro.peerCore, ring.msgWithPayload(ring.OP_LOOPBACK_DATA, core.coreId, byte(16), lp))
+        done += u64(step)
+    }
+    if done == 0 { return ~u64(11) }
+    core.net.sockPtr(sockIdx)[0].sndWriteSeq = ro.sndWriteSeq +% u32(done)
+    return done
 }
 
 fn tcpWriteKbuf(
@@ -1019,36 +1098,7 @@ fn tcpWriteKbuf(
         let ro = core.net.sockPtrRo(sockIdx)[0]
         if (ro.reuseGroupPad & byte(2)) != 0 { return ~u64(31) }
         if (ro.sockKind == net.SOCK_KIND_UNIX || ro.isLoopback) && ro.peerCore != byte(0xff) {
-            if ro.state == net.SOCK_CLOSED || ro.state == net.SOCK_FREE { return ~u64(31) }
-            if ro.state != net.SOCK_ESTABLISHED && ro.state != net.SOCK_CLOSE_WAIT { return ~u64(106) }
-            if ro.peerSock == net.SOCK_NONE { return ~u64(31) }
-            if count == 0 { return 0 }
-            if count <= 36 {
-                var ibuf: [36]byte = [0; 36]
-                if !uaccess.copyFromUser(pm, cr3, userVa, mut &ibuf[0..int(count)]) { return ~u64(13) }
-                let sent = sendLoopbackSliceCrossCore(core, pm, ro.peerCore, ro.peerSock, ro.zcLen, &ibuf[0..int(count)])
-                return if sent < 0 { 0 -% u64(-sent) } else { u64(sent) }
-            }
-            var done: u64 = 0
-            while done < count {
-                let rem = count - done
-                let step = if rem > 4096 { 4096 } else { int(rem) }
-                let pg = match core.pool.allocZeroed(pm) { Some(p) { p } None { return if done > 0 { done } else { ~u64(11) } } }
-                let dst = pm.sliceMut[byte](pg, step)
-                if !uaccess.copyFromUser(pm, cr3, userVa + done, mut &dst) {
-                    core.pool.freeFrame(pm, pg)
-                    return if done > 0 { done } else { ~u64(13) }
-                }
-                var lp: [48]byte = [0; 48]
-                ring.putU16LE(mut &lp, 0, ro.peerSock)
-                lp[2] = byte(1)
-                ring.putU16LE(mut &lp, 4, u16(step))
-                ring.putU16LE(mut &lp, 6, ro.zcLen)
-                ring.putU64LE(mut &lp, 8, pg)
-                let _u11 = core.pushPeerMsg(ro.peerCore, ring.msgWithPayload(ring.OP_LOOPBACK_DATA, core.coreId, byte(16), lp))
-                done += u64(step)
-            }
-            return done
+            return tcpWriteCrossCoreLoopback(core, pm, cr3, sockIdx, userVa, count)
         }
     }
     var kbuf: [256]byte = [0; 256]
@@ -1405,14 +1455,21 @@ fn socketReadTcpKbuf(
         let step = if rem > 256 { 256 } else { int(rem) }
         let got  = core.net.tcpRead(pm, sockIdx, mut &kbuf[0..step])
         if got < 0 {
-            if done > 0 { return done }
+            if done > 0 {
+                maybeSendLoopbackCredit(core, sockIdx, u32(done))
+                return done
+            }
             return 0 -% u64(-got)
         }
         if got == 0 {
+            if done > 0 { maybeSendLoopbackCredit(core, sockIdx, u32(done)) }
             return done
         }
         if !uaccess.copyToUser(mut &core.pool, pm, cr3, userVa + done, &kbuf[0..int(got)]) {
-            if done > 0 { return done }
+            if done > 0 {
+                maybeSendLoopbackCredit(core, sockIdx, u32(done))
+                return done
+            }
             return ~u64(13) // -EFAULT
         }
         done += u64(got)
@@ -1420,6 +1477,7 @@ fn socketReadTcpKbuf(
             break
         }
     }
+    if done > 0 { maybeSendLoopbackCredit(core, sockIdx, u32(done)) }
     return done
 }
 
@@ -1437,10 +1495,12 @@ fn socketReadTcpNoPark(
         var rxTail: u32 = 0
         var useFast = false
         var eofFast = false
+        var isLb = false
         if true {
             let ro = core.net.sockPtrRo(sockIdx)[0]
             rxBufPhys = ro.rxBufPhys
-            if ro.sockKind == net.SOCK_KIND_TCP && !ro.isLoopback && rxBufPhys != 0 {
+            isLb = ro.isLoopback
+            if ro.sockKind == net.SOCK_KIND_TCP && rxBufPhys != 0 {
                 useFast = true
                 rxHead = ro.rxHead
                 rxTail = ro.rxTail
@@ -1469,13 +1529,18 @@ fn socketReadTcpNoPark(
                 let src2 = pm.sliceMut[byte](rxBufPhys, n2)
                 if !uaccess.copyToUser(mut &core.pool, pm, cr3, userVa + u64(n1), src2) {
                     core.net.sockPtr(sockIdx)[0].rxHead = rxHead +% u32(n1)
+                    if isLb { maybeSendLoopbackCredit(core, sockIdx, u32(n1)) }
                     return u64(n1)
                 }
             }
             core.net.sockPtr(sockIdx)[0].rxHead = rxHead +% u32(take)
-            let newAvail = rxTail -% (rxHead +% u32(take))
-            let newFree  = if newAvail >= u32(net.SOCK_BUF_SIZE) { 0 } else { net.SOCK_BUF_SIZE - int(newAvail) }
-            core.net.maybeSendWindowAck(pm, sockIdx, prevFree, newFree)
+            if isLb && core.net.sockPtrRo(sockIdx)[0].peerCore != byte(0xff) {
+                maybeSendLoopbackCredit(core, sockIdx, u32(take))
+            } else {
+                let newAvail = rxTail -% (rxHead +% u32(take))
+                let newFree  = if newAvail >= u32(net.SOCK_BUF_SIZE) { 0 } else { net.SOCK_BUF_SIZE - int(newAvail) }
+                core.net.maybeSendWindowAck(pm, sockIdx, prevFree, newFree)
+            }
             return u64(take)
         }
     }
@@ -1594,6 +1659,9 @@ pub fn isSocketTxFull(core: &tcb.CoreLocal, sockIdx: int): bool {
     if sockIdx < 0 || sockIdx >= core.net.sockLoopEnd() { return false }
     let sRo = core.net.sockPtrRo(sockIdx)[0]
     if sRo.sockKind == net.SOCK_KIND_TCP && !sRo.isLoopback {
+        return (sRo.sndWriteSeq -% sRo.sndUna) >= u32(net.SOCK_BUF_SIZE)
+    }
+    if (sRo.sockKind == net.SOCK_KIND_UNIX || sRo.isLoopback) && sRo.peerCore != byte(0xff) {
         return (sRo.sndWriteSeq -% sRo.sndUna) >= u32(net.SOCK_BUF_SIZE)
     }
     if (sRo.sockKind == net.SOCK_KIND_UNIX || sRo.isLoopback) && sRo.peerCore == byte(0xff) && sRo.peerSock != net.SOCK_NONE && int(sRo.peerSock) < core.net.sockLoopEnd() {
@@ -2114,7 +2182,7 @@ pub fn pollNetwork(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
             core.net.epollNotifyOverflow = 0
             let sEnd = core.net.sockLoopEnd()
             for s in 0..sEnd {
-                if core.net.sockPtrRo(s)[0].epollNodeIdx >= 0 {
+                if core.net.sockPtrRo(s)[0].epollNodeIdx >= 0 || (core.net.sockPtrRo(s)[0].reuseGroupPad & tcb.SOCK_HAS_MULTI_EPOLL) != 0 {
                     fdops.notifySocketEpoll(core, pm, s)
                 }
             }
@@ -2137,7 +2205,7 @@ pub fn pollNetwork(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
                 core.net.epollNotifyOverflow = 0
                 let sEnd = core.net.sockLoopEnd()
                 for s in 0..sEnd {
-                    if core.net.sockPtrRo(s)[0].epollNodeIdx >= 0 {
+                    if core.net.sockPtrRo(s)[0].epollNodeIdx >= 0 || (core.net.sockPtrRo(s)[0].reuseGroupPad & tcb.SOCK_HAS_MULTI_EPOLL) != 0 {
                         fdops.notifySocketEpoll(core, pm, s)
                     }
                 }
@@ -2732,6 +2800,7 @@ fn sysPollWithDeadline(
     if res > 0 || isImmediate {
         return Some(u64(res))
     }
+    core.tcbPtr(idx)[0].proxyAux = u64(0)
     core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
     core.tcbPtr(idx)[0].cont  = tcb.SyscallCont.WaitPoll{
         fdsUserVa: fdsVa,
@@ -2914,6 +2983,7 @@ pub fn trySelectOrRemote(
     let res  = tryCompleteSelect(core, pm, idx, nfds, rVa, wVa, eVa, isImm)
     if res < 0 { return Some(0 -% u64(-res)) }
     if res > 0 || isImm { return Some(u64(res)) }
+    core.tcbPtr(idx)[0].proxyAux = u64(0)
     core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
     core.tcbPtr(idx)[0].cont  = tcb.SyscallCont.WaitSelect{nfds: nfds, readFdsVa: rVa, writeFdsVa: wVa, exceptFdsVa: eVa, deadlineTick: deadline}
     return None
@@ -2954,10 +3024,11 @@ pub fn sysEpollCreate(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, f
 
 fn findSockWatchInEpoll(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, eIdx: int, targetFd: i32, rk: byte, oc: byte, rid: u32): i32 {
     if rk == tcb.FD_SOCKET && oc == core.coreId && int(rid) < core.net.sockLoopEnd() {
-        let sEp = core.net.sockPtrRo(int(rid))[0].epollNodeIdx
-        let sEc = core.net.sockPtrRo(int(rid))[0].epollCore
-        if sEp < 0 { return -1 }
-        if sEc == core.coreId && core.epollWatchDirPhys != 0 {
+        let sRo = core.net.sockPtrRo(int(rid))[0]
+        let sEp = sRo.epollNodeIdx
+        let sEc = sRo.epollCore
+        if sEp < 0 && (sRo.reuseGroupPad & tcb.SOCK_HAS_MULTI_EPOLL) == 0 { return -1 }
+        if sEp >= 0 && sEc == core.coreId && core.epollWatchDirPhys != 0 {
             let wn = core.epollWatchPtr(pm, sEp)[0]
             if wn.used && int(wn.epollIdx) == eIdx && wn.fd == targetFd { return sEp }
         }
@@ -2973,7 +3044,7 @@ fn evalWatchEvents(
     l0Phys: u64
 ): u32 {
     let w = core.epollWatchPtr(pm, nodeIdx)[0]
-    if !w.used { return 0 }
+    if !w.used || (w.lastEv & tcb.EPOLL_LASTEV_DISARMED) != 0 { return 0 }
     var rawEv: u32 = 0
     if w.ownerCore == core.coreId {
         let wfd = int(w.fd)
@@ -3019,10 +3090,10 @@ fn sendRemoteEpollSubOp(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, oc: byte,
 
 fn attachLocalEpollHook(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, eIdx: int, nodeIdx: i32, rk: byte, rid: u32) {
     let wGen = if nodeIdx >= 0 && core.epollWatchDirPhys != 0 { core.epollWatchPtr(pm, nodeIdx)[0].watchGen } else { u16(0) }
-    if rk == tcb.FD_SOCKET && int(rid) < core.net.sockLoopEnd() && core.net.sockPtrRo(int(rid))[0].epollNodeIdx < 0 {
-        core.net.sockPtr(int(rid))[0].epollNodeIdx = nodeIdx
-        core.net.sockPtr(int(rid))[0].epollCore    = core.coreId
-        core.net.sockPtr(int(rid))[0].epollGen     = wGen
+    if rk == tcb.FD_SOCKET && int(rid) < core.net.sockLoopEnd() {
+        if !core.attachSockEpollWatcher(pm, int(rid), core.coreId, nodeIdx, wGen) {
+            core.epollPtr(pm, eIdx)[0].hasMultiWatch = byte(1)
+        }
     } else if rk == tcb.FD_EVENTFD && int(rid) < 32 && core.efdEpollNode[int(rid)] < 0 {
         core.efdEpollNode[int(rid)] = nodeIdx
         core.efdEpollCore[int(rid)] = core.coreId
@@ -3070,8 +3141,8 @@ pub fn sysEpollCtl(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, epfd
         let nodeIdx = findSockWatchInEpoll(core, pm, eIdx, targetFd, rk, oc, rid)
         if nodeIdx < 0 { return ~u64(1) } // -ENOENT
         if oc == core.coreId {
-            if rk == tcb.FD_SOCKET && int(rid) < core.net.sockLoopEnd() && core.net.sockPtrRo(int(rid))[0].epollNodeIdx == nodeIdx {
-                core.net.sockPtr(int(rid))[0].epollNodeIdx = i32(-1)
+            if rk == tcb.FD_SOCKET {
+                core.detachSockEpollWatcher(pm, int(rid), core.coreId, nodeIdx, u16(0))
             } else if (rk == tcb.FD_PIPE_READ || rk == tcb.FD_PIPE_WRITE) && int(rid) < 16 && core.pipeEpollNode[int(rid)] == nodeIdx {
                 core.pipeEpollNode[int(rid)] = i32(-1)
             } else if rk == tcb.FD_EVENTFD && int(rid) < 32 && core.efdEpollNode[int(rid)] == nodeIdx {
@@ -3182,6 +3253,15 @@ pub fn clearEpollEdgeBySock(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx:
     if sIdx < 0 || sIdx >= core.net.sockLoopEnd() { return }
     let ro = core.net.sockPtrRo(sIdx)[0]
     clearEpollWatchNode(core, pm, ro.epollNodeIdx, ro.epollCore, ro.epollGen, edgeBit)
+    if (ro.reuseGroupPad & tcb.SOCK_HAS_MULTI_EPOLL) != 0 && core.sockEpollExtraPhys != 0 {
+        let tbl = pm.sliceMut[tcb.SockEpollExtra](core.sockEpollExtraPhys, tcb.SOCK_EPOLL_EXTRA_SLOTS)
+        for i in 0..tcb.SOCK_EPOLL_EXTRA_SLOTS {
+            let e = tbl[i]
+            if e.used != 0 && int(e.sockIdx) == sIdx {
+                clearEpollWatchNode(core, pm, e.epollNodeIdx, e.epollCore, e.epollGen, edgeBit)
+            }
+        }
+    }
 }
 
 pub fn clearEpollEdgeByEventFd(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, eIdx: int, edgeBit: byte) {
@@ -3269,7 +3349,9 @@ fn epollWaitCore(
                 }
                 chunkCount = 0
             }
-            if (evMask & EPOLLET) == 0 {
+            if (evMask & EPOLLONESHOT) != 0 {
+                core.epollWatchPtr(pm, cur)[0].lastEv |= tcb.EPOLL_LASTEV_DISARMED
+            } else if (evMask & EPOLLET) == 0 {
                 core.epollWatchPtr(pm, cur)[0].inReady = byte(1)
                 core.epollWatchPtr(pm, cur)[0].readyPrev = keepTail
                 core.epollWatchPtr(pm, cur)[0].readyNext = i32(-1)
@@ -3314,6 +3396,10 @@ fn epollWaitCore(
             if core.epollWatchPtr(pm, walk)[0].ownerCore == core.coreId {
                 let ev = evalWatchEvents(core, pm, idx, walk, l0Phys)
                 if ev != 0 {
+                    if (core.epollWatchPtr(pm, walk)[0].events & EPOLLONESHOT) != 0 {
+                        core.epollWatchPtr(pm, walk)[0].lastEv |= tcb.EPOLL_LASTEV_DISARMED
+                        core.unlinkEpollReady(pm, eIdx, walk)
+                    }
                     let evData = core.epollWatchPtr(pm, walk)[0].data
                     let off = chunkCount * 12
                     ring.putU32LE(mut &outBuf, off, ev)
@@ -3505,6 +3591,9 @@ pub fn checkWaitMuxTask(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, t: int, n
     match core.tcbPtr(t)[0].cont {
         tcb.SyscallCont.WaitPoll(fdsVa, nfds, deadlineTick) {
             let timedOut = (deadlineTick != 0 && now >= deadlineTick)
+            if !timedOut && core.tcbPtrRo(t)[0].proxyAux == (now +% 1) {
+                return
+            }
             if hasRemotePollFds(core, pm, t, fdsVa, nfds) {
                 let rc = prepareRemotePollState(core, pm, t, false, false, timedOut, nfds, fdsVa, 0, 0, deadlineTick)
                 if rc < 0 {
@@ -3525,6 +3614,9 @@ pub fn checkWaitMuxTask(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, t: int, n
         }
         tcb.SyscallCont.WaitSelect(nfds, rVa, wVa, eVa, deadlineTick) {
             let timedOut = (deadlineTick != 0 && now >= deadlineTick)
+            if !timedOut && core.tcbPtrRo(t)[0].proxyAux == (now +% 1) {
+                return
+            }
             if hasRemoteSelectFds(core, pm, t, nfds, rVa, wVa, eVa) {
                 let rc = prepareRemotePollState(core, pm, t, true, false, timedOut, nfds, rVa, wVa, eVa, deadlineTick)
                 if rc < 0 {
@@ -3947,6 +4039,7 @@ pub fn proxySockBind(
     var port: u16 = 0
     let pr = parseSockAddrIn(pm, cr3, addrVa, addrLen, mut &ip, mut &port)
     if pr < 0 { return 0 -% u64(-pr) }
+    if port == 0 { port = core.net.assignEphemeralPort() }
     core.net.sockPtr(sIdx)[0].localIp   = ip
     core.net.sockPtr(sIdx)[0].localPort = port
     core.net.sockPtr(sIdx)[0].state     = net.SOCK_BOUND
@@ -4006,7 +4099,8 @@ pub fn proxySockConnect(
             ring.putU16LE(mut &cp, 4, tSock)
             ring.putU16LE(mut &cp, 6, dstPort)
             ring.putU16LE(mut &cp, 8, core.net.sockPtrRo(sIdx)[0].ackTick)
-            let _u33 = core.pushPeerMsg(tCore, ring.msgWithPayload(ring.OP_LOOPBACK_CONN, core.coreId, byte(10), cp))
+            ring.putU16LE(mut &cp, 10, core.net.sockPtrRo(sIdx)[0].localPort)
+            let _u33 = core.pushPeerMsg(tCore, ring.msgWithPayload(ring.OP_LOOPBACK_CONN, core.coreId, byte(12), cp))
             return 1 // in progress
         }
     }
@@ -4101,8 +4195,8 @@ pub fn proxyEpollCtl(
     if op == EPOLL_CTL_DEL {
         let nodeIdx = findSockWatchInEpoll(core, pm, eIdx, targetFd, rk, oc, rid)
         if nodeIdx < 0 { return ~u64(1) }
-        if oc == core.coreId && rk == tcb.FD_SOCKET && int(rid) < core.net.sockLoopEnd() && core.net.sockPtrRo(int(rid))[0].epollNodeIdx == nodeIdx {
-            core.net.sockPtr(int(rid))[0].epollNodeIdx = i32(-1)
+        if oc == core.coreId && rk == tcb.FD_SOCKET {
+            core.detachSockEpollWatcher(pm, int(rid), core.coreId, nodeIdx, u16(0))
         } else if oc == core.coreId && rk == tcb.FD_EVENTFD && int(rid) < 32 && core.efdEpollNode[int(rid)] == nodeIdx {
             core.efdEpollNode[int(rid)] = i32(-1)
         } else if oc == core.coreId && (rk == tcb.FD_PIPE_READ || rk == tcb.FD_PIPE_WRITE) && int(rid) < 16 && core.pipeEpollNode[int(rid)] == nodeIdx {
