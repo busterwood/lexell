@@ -313,8 +313,12 @@ host.
 # PS/2 input, OCR screendumps, ACPI S5 poweroff, e2fsck -fn partition 2)
 python3 lexell/kernel-poc/tests/test_kvm_lexdesk.py
 
-# Multi-window compositor gate (tiled + floating + drag/resize + monocle + close)
+# Multi-window compositor, theme/wallpaper, layout/move, chrome/toasts/PNG & lock/manifest gates
 python3 lexell/kernel-poc/tests/test_kvm_lexdesk_windows.py
+python3 lexell/kernel-poc/tests/test_kvm_lexdesk_themes.py
+python3 lexell/kernel-poc/tests/test_kvm_lexdesk_layouts.py
+python3 lexell/kernel-poc/tests/test_kvm_lexdesk_chrome.py
+python3 lexell/kernel-poc/tests/test_kvm_lexdesk_milestone_d.py
 
 # Multi-head Phase A + DP MST LexLink hot-attach / runtime mode-change / detach gate
 python3 lexell/kernel-poc/tests/test_kvm_lexdesk_multihead.py
@@ -381,14 +385,26 @@ pixel-difference and color-signature checks.
   changes and detach via `/dev/lexlink0` (`LEXLINK_FLAG_DETACH`) and
   `FBIOPUT_VSCREENINFO`.
 - **Static core toolchain & zero-`.so` initrd (implemented):**
-  All 26 core boot, OS, shell (`busybox`), compiler (`lxlc`), desktop
-  (`lexlogin`, `lexui-host`, `lexui_taskman`, `lexui_htop`, `sqlstudio`),
-  driver, and CLI binaries are verified static ELFs (`0 PT_INTERP`), `libz.so.1`
-  is eliminated via pure-Lexell `zlib.lxl`, and `initrd.tar` contains zero `.so`
-  or `ld-linux*` files (~280 KiB). Five optional partition-2 apps linking
-  external C libraries (`lexdb`, `lexplex`, `sqlsh` -> `libzstd.so.1`; `lxa`,
-  `lexui_lxa` -> `libzstd.so.1` + `libsqlite3.so.0`) copy their minimal `.so`
-  closure into `/usr/lib` on `LexOSRoot` when host static archives are absent.
+  All 27 core boot, OS, shell (`busybox`), compiler (`lxlc`), desktop
+  (`lexlogin`, `lexui-host`, `lexui_taskman`, `lexui_htop`, `sqlstudio`,
+  `lexui-ctl`), driver, and CLI binaries are verified static ELFs
+  (`0 PT_INTERP`), `libz.so.1` is eliminated via pure-Lexell `zlib.lxl`, and
+  `initrd.tar` contains zero `.so` or `ld-linux*` files (~280 KiB). Five
+  optional partition-2 apps linking external C libraries (`lexdb`, `lexplex`,
+  `sqlsh` -> `libzstd.so.1`; `lxa`, `lexui_lxa` -> `libzstd.so.1` +
+  `libsqlite3.so.0`) copy their minimal `.so` closure into `/usr/lib` on
+  `LexOSRoot` when host static archives are absent.
+- **Themes, layouts, chrome, lock screen & manifests (implemented):**
+  Unified `colors.toml` / `config.toml` theming (9 WCAG AAA palettes + pre-scaled
+  QOI wallpapers), per-workspace layout modes (Dwindle, Scrolling, Master-Stack,
+  Floating, Monocle, Window Groups, Quake, Scratchpad, ephemeral `10..15`,
+  cross-workspace/monitor moves), live `/proc/<pid>/status` WLM QoS + Sandbox
+  trust badges, 5-slot LexBar with 1 Hz SDF micro-sparklines and popups,
+  live-indexed Omni-Palette (`Super+Space`), localized OSD/Toasts (`OP_NOTIFY` +
+  `lexui-ctl notify`), pure-Lexell PNG/QOI screenshots, declarative workspace
+  manifests (`~/.config/lexdesk/layouts/*.toml`), bounded 30 Hz overlay
+  micro-motion, and privilege-separated screen lock via `lexlogin`'s private
+  `socketpair` auth broker (`--auth-fd 3`, `FD_CLOEXEC`).
 - **In-repo DP 1.4 MST appliance builder (implemented):**
   `configs/mst_amdgpu.config` + `scripts/build_mst_appliance.sh` produce a
   deterministic static PID-1 `modeset_helper` initramfs (`mst-initrd.cpio.gz`)
