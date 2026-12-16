@@ -200,6 +200,9 @@ const SYS_EXIT_GROUP: u64      = 231
 const SYS_EPOLL_WAIT: u64      = 232
 const SYS_EPOLL_CTL: u64       = 233
 const SYS_TGKILL: u64          = 234
+const SYS_INOTIFY_INIT: u64      = 253
+const SYS_INOTIFY_ADD_WATCH: u64 = 254
+const SYS_INOTIFY_RM_WATCH: u64  = 255
 const SYS_OPENAT: u64          = 257
 const SYS_MKDIRAT: u64         = 258
 const SYS_FCHOWNAT: u64        = 260
@@ -230,6 +233,7 @@ const SYS_EVENTFD2: u64        = 290
 const SYS_EPOLL_CREATE1: u64   = 291
 const SYS_DUP3: u64            = 292
 const SYS_PIPE2: u64           = 293
+const SYS_INOTIFY_INIT1: u64   = 294
 const SYS_PREADV: u64          = 295
 const SYS_PWRITEV: u64         = 296
 const SYS_PRLIMIT64: u64       = 302
@@ -1977,6 +1981,30 @@ fn handleSignalfd(
     return fdArg
 }
 
+fn handleInotifyInit(
+    core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, rxPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper, idx: int, flags: u64
+): never {
+    if (flags & ~(fdops.O_CLOEXEC | fdops.O_NONBLOCK)) != 0 {
+        core.tcbPtr(idx)[0].regs.rax = ~u64(21)
+        proc.resumeActiveSlot(core, idx)
+    }
+    let cloFlag: byte = if (flags & fdops.O_CLOEXEC) != 0 { tcb.FD_FLAG_CLOEXEC } else { 0 }
+    let nbFlag: byte  = if (flags & fdops.O_NONBLOCK) != 0 { tcb.FD_FLAG_NONBLOCK } else { 0 }
+    let l0 = core.tcbPtrRo(idx)[0].fdTableL0Phys
+    let lCore = core.tcbPtrRo(idx)[0].leaderCore
+    if l0 != 0 && core.coreId != lCore {
+        startFdProxyReqRaw(
+            core, txPeer, rxPeer, idx, lCore,
+            ring.FD_OP_INSERT, 0, 0, 0, 0, u64(core.tcbPtrRo(idx)[0].fdLeaderIdx),
+            0, 0, true, cloFlag | nbFlag, tcb.FD_INOTIFY, 0, lCore
+        )
+    }
+    let fd = fdops.allocAndSetFd(core, pm, idx, 0, tcb.FdEntry{ kind: tcb.FD_INOTIFY, flags: cloFlag | nbFlag, targetIdx: 0, offset: 0 })
+    core.tcbPtr(idx)[0].regs.rax = if fd < 0 { 0 -% u64(-fd) } else { u64(fd) }
+    proc.resumeActiveSlot(core, idx)
+}
+
 fn writeVfioFaultInfo(
     core: mut &tcb.CoreLocal,
     pm: arch.PhysMapper,
@@ -3025,7 +3053,7 @@ fn maybeProxyExistingFd(
             sendArg3 = (u64(lCore) << 48) | (u64(lSlot) << 32) | (if nbBit != 0 { u64(1) } else { u64(0) })
         } else if fdOp == ring.FD_OP_SETSOCKOPT || fdOp == ring.FD_OP_GETSOCKOPT {
             sendArg3 = arg3
-        } else if fdOp == ring.FD_OP_RECVFROM {
+        } else if fdOp == ring.FD_OP_RECVFROM || fdOp == ring.FD_OP_RECVMSG {
             if nbBit != 0 { sendFlags |= u32(0x8000_0000) }
         }
     } else if rk == tcb.FD_EPOLL {
@@ -3683,6 +3711,17 @@ pub fn onSyscallTrap(
         SYS_FSTATFS   { core.tcbPtr(idx)[0].regs.rax = fdops.sysStatfs(core, pm, idx, a1, a2, true); proc.resumeActiveSlot(core, idx) }
         SYS_SIGNALFD  { core.tcbPtr(idx)[0].regs.rax = handleSignalfd(core, pm, idx, a1, a2, a3, 0); proc.resumeActiveSlot(core, idx) }
         SYS_SIGNALFD4 { core.tcbPtr(idx)[0].regs.rax = handleSignalfd(core, pm, idx, a1, a2, a3, a4); proc.resumeActiveSlot(core, idx) }
+        SYS_INOTIFY_INIT  { handleInotifyInit(core, txPeer, rxPeer, pm, idx, 0) }
+        SYS_INOTIFY_INIT1 { handleInotifyInit(core, txPeer, rxPeer, pm, idx, a1) }
+        SYS_INOTIFY_ADD_WATCH {
+            maybeProxyLeaderOp(core, txPeer, rxPeer, idx, ring.FD_OP_INOTIFY_ADD, u32(a1 & 0xffff_ffff), 0, a2, a3, 0)
+            core.tcbPtr(idx)[0].regs.rax = fdops.sysInotifyAddWatch(core, pm, idx, a1, a2, a3)
+            proc.resumeActiveSlot(core, idx)
+        }
+        SYS_INOTIFY_RM_WATCH {
+            core.tcbPtr(idx)[0].regs.rax = fdops.sysInotifyRmWatch(core, pm, idx, a1, a2)
+            proc.resumeActiveSlot(core, idx)
+        }
         SYS_UMASK {
             let oldMask = core.tcbPtr(idx)[0].umask
             core.tcbPtr(idx)[0].umask = u32(a1 & 0x1ff)
@@ -4387,11 +4426,18 @@ pub fn onSyscallTrap(
             sched.finishSyscallOption(core, txPeer, rxPeer, idx, syscall_net.sysSendTo(core, pm, idx, a1, a2, a3, a4, a5, a6))
         }
         SYS_RECVFROM    {
-            maybeProxyExistingFd(core, txPeer, rxPeer, pm, idx, ring.FD_OP_RECVFROM, a1, u32(a3 & 0x7fff_ffff), a2, a5, a6)
+            let rfFl = u32(a3 & 0x3fff_ffff) | (if (a4 & 0x40) != 0 { u32(0x8000_0000) } else { u32(0) }) | (if (a4 & 0x02) != 0 { u32(0x4000_0000) } else { u32(0) })
+            maybeProxyExistingFd(core, txPeer, rxPeer, pm, idx, ring.FD_OP_RECVFROM, a1, rfFl, a2, a5, a6)
             sched.finishSyscallOption(core, txPeer, rxPeer, idx, syscall_net.sysRecvFrom(core, pm, idx, a1, a2, a3, a4, a5, a6))
         }
-        SYS_SENDMSG     { core.tcbPtr(idx)[0].regs.rax = syscall_net.sysSendMsg(core, pm, idx, a1, a2, a3); proc.resumeActiveSlot(core, idx) }
-        SYS_RECVMSG     { sched.finishSyscallOption(core, txPeer, rxPeer, idx, syscall_net.sysRecvMsg(core, pm, idx, a1, a2, a3)) }
+        SYS_SENDMSG     {
+            maybeProxyExistingFd(core, txPeer, rxPeer, pm, idx, ring.FD_OP_SENDMSG, a1, u32(a3 & 0xffff_ffff), a2, 0, 0)
+            core.tcbPtr(idx)[0].regs.rax = syscall_net.sysSendMsg(core, pm, idx, a1, a2, a3); proc.resumeActiveSlot(core, idx)
+        }
+        SYS_RECVMSG     {
+            maybeProxyExistingFd(core, txPeer, rxPeer, pm, idx, ring.FD_OP_RECVMSG, a1, u32(a3 & 0x7fff_ffff), a2, 0, 0)
+            sched.finishSyscallOption(core, txPeer, rxPeer, idx, syscall_net.sysRecvMsg(core, pm, idx, a1, a2, a3))
+        }
         SYS_TKILL       {
             let sr = signals.sysTkill(core, pm, idx, a1, a2, false, 0)
             if sr == ~u64(2) && core.cpuCount > 1 {

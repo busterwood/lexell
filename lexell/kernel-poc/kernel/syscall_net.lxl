@@ -1287,6 +1287,37 @@ fn socketReadTcpNoPark(
     return socketReadTcpKbuf(core, pm, cr3, sockIdx, userVa, count)
 }
 
+fn socketPeekTcpNoPark(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    cr3: u64,
+    sockIdx: int,
+    userVa: u64,
+    count: u64,
+    skipOff: u32
+): u64 {
+    if count == 0 { return 0 }
+    var kbuf: [256]byte = [0; 256]
+    var done: u64 = 0
+    while done < count {
+        let rem  = count - done
+        let step = if rem > 256 { 256 } else { int(rem) }
+        let got  = core.net.tcpPeek(pm, sockIdx, mut &kbuf[0..step], skipOff +% u32(done))
+        if got < 0 {
+            if done > 0 { return done }
+            return 0 -% u64(-got)
+        }
+        if got == 0 { break }
+        if !uaccess.copyToUser(mut &core.pool, pm, cr3, userVa + done, &kbuf[0..int(got)]) {
+            if done > 0 { return done }
+            return ~u64(13)
+        }
+        done += u64(got)
+        if int(got) < step { break }
+    }
+    return done
+}
+
 pub fn socketReadNoPark(
     core: mut &tcb.CoreLocal,
     pm: arch.PhysMapper,
@@ -1446,6 +1477,15 @@ pub fn sysRecvFrom(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: 
         }
         return Some(res)
     }
+    let isPeek = (flags & 0x02) != 0
+    if isPeek {
+        let res = socketPeekTcpNoPark(core, pm, core.tcbPtr(idx)[0].regs.cr3, sIdx, bufVa, count, 0)
+        if res == ~u64(10) { clearEpollEdge(core, pm, fd, 1) }
+        if (res >> 63) == 0 && addrVa != 0 && addrLenVa != 0 && core.net.sockPtr(sIdx)[0].sockKind == net.SOCK_KIND_TCP {
+            let _u15p = writeSockAddrInToUser(mut &core.pool, pm, core.tcbPtr(idx)[0].regs.cr3, addrVa, addrLenVa, core.net.sockPtr(sIdx)[0].remoteIp, core.net.sockPtr(sIdx)[0].remotePort)
+        }
+        return Some(res)
+    }
     match trySocketReadOrPark(core, pm, idx, sIdx, bufVa, count, !nonBlock) {
         Some(res) {
             if res == ~u64(10) || !core.net.hasRxOrEof(sIdx) { clearEpollEdge(core, pm, fd, 1) }
@@ -1509,17 +1549,17 @@ fn sendMsgUdpFromUser(
     return if sent < 0 { 0 -% u64(-sent) } else { u64(sent) }
 }
 
-fn sendMsgTcpFromUser(
+fn sendMsgTcpWithBuf(
     core: mut &tcb.CoreLocal,
     pm: arch.PhysMapper,
     cr3: u64,
     sIdx: int,
     msgIov: u64,
-    msgIovLen: u64
+    msgIovLen: u64,
+    kbuf: mut &[byte]
 ): u64 {
-    var kbuf: [1400]byte = [0; 1400]
-    var koff: int        = 0
-    var total: u64       = 0
+    var koff: int  = 0
+    var total: u64 = 0
     for i in 0..int(msgIovLen) {
         var iov: [16]byte = [0; 16]
         if !uaccess.copyFromUser(pm, cr3, msgIov +% u64(i * 16), mut &iov) {
@@ -1583,6 +1623,24 @@ fn sendMsgTcpFromUser(
     return total
 }
 
+fn sendMsgTcpChecked(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    cr3: u64,
+    sIdx: int,
+    msgIov: u64,
+    msgIovLen: u64
+): u64 {
+    let tmpPhys = match core.pool.allocZeroed(pm) { Some(p) { p } None { return ~u64(11) } }
+    let kbuf = pm.sliceMut[byte](tmpPhys, 1400)
+    let rv = sendMsgTcpWithBuf(core, pm, cr3, sIdx, msgIov, msgIovLen, mut &kbuf)
+    core.pool.freeFrame(pm, tmpPhys)
+    if rv == ~u64(10) || isSocketTxFull(core, sIdx) {
+        clearEpollEdgeBySock(core, pm, sIdx, 4)
+    }
+    return rv
+}
+
 pub fn sysSendMsg(
     core: mut &tcb.CoreLocal,
     pm: arch.PhysMapper,
@@ -1628,7 +1686,7 @@ pub fn sysSendMsg(
             if trc != 0 { return trc }
         }
     }
-    return sendMsgTcpFromUser(core, pm, cr3, sIdx, msgIov, msgIovLen)
+    return sendMsgTcpChecked(core, pm, cr3, sIdx, msgIov, msgIovLen)
 }
 
 fn tryCompleteUdpRecvMsg(
@@ -1640,7 +1698,8 @@ fn tryCompleteUdpRecvMsg(
     msgName: u64,
     msgNameLen: u32,
     msgIov: u64,
-    msgIovLen: u64
+    msgIovLen: u64,
+    isPeek: bool
 ): u64 {
     if sockIdx < 0 || sockIdx >= core.net.sockLoopEnd() { return ~u64(8) }
     var avail: int = 0
@@ -1679,7 +1738,7 @@ fn tryCompleteUdpRecvMsg(
             copied += step
         }
     }
-    if true {
+    if !isPeek {
         let socks = core.net.sockPtr(sockIdx)
         socks[0].udpMsgLen = u16(0)
         socks[0].rxHead    = u32(0)
@@ -1696,14 +1755,15 @@ fn tryCompleteUdpRecvMsg(
     return u64(copied)
 }
 
-fn tryCompleteRecvMsg(
+fn tryCompleteRecvMsgCr3(
     core: mut &tcb.CoreLocal,
     pm: arch.PhysMapper,
-    idx: int,
+    cr3: u64,
     sockIdx: int,
-    msgVa: u64
+    msgVa: u64,
+    flags: u32
 ): u64 {
-    let cr3 = core.tcbPtr(idx)[0].regs.cr3
+    if sockIdx < 0 || sockIdx >= core.net.sockLoopEnd() { return ~u64(8) }
     var hdr: [56]byte = [0; 56]
     if !uaccess.copyFromUser(pm, cr3, msgVa, mut &hdr) {
         return ~u64(13) // -EFAULT
@@ -1712,12 +1772,16 @@ fn tryCompleteRecvMsg(
     let msgNameLen = ring.getU32LE(&hdr, 8)
     let msgIov     = ring.getU64LE(&hdr, 16)
     let msgIovLen  = ring.getU64LE(&hdr, 24)
+    let msgControl = ring.getU64LE(&hdr, 32)
+    let isPeek     = (flags & 0x02) != 0
     if msgIovLen > 64 {
         return ~u64(21) // -EINVAL
     }
 
     if core.net.sockPtr(sockIdx)[0].sockKind == net.SOCK_KIND_UDP {
-        return tryCompleteUdpRecvMsg(core, pm, cr3, sockIdx, msgVa, msgName, msgNameLen, msgIov, msgIovLen)
+        let urv = tryCompleteUdpRecvMsg(core, pm, cr3, sockIdx, msgVa, msgName, msgNameLen, msgIov, msgIovLen, isPeek)
+        if urv == ~u64(10) || (!isPeek && !core.net.hasRxOrEof(sockIdx)) { clearEpollEdgeBySock(core, pm, sockIdx, 1) }
+        return urv
     }
 
     var total: u64 = 0
@@ -1730,9 +1794,14 @@ fn tryCompleteRecvMsg(
         let base = ring.getU64LE(&iov, 0)
         let blen = ring.getU64LE(&iov, 8)
         if blen > 0 {
-            let rres = socketReadNoPark(core, pm, idx, sockIdx, base, blen)
+            let rres = if isPeek {
+                socketPeekTcpNoPark(core, pm, cr3, sockIdx, base, blen, u32(total))
+            } else {
+                proxySockRead(core, pm, cr3, sockIdx, base, blen)
+            }
             if (rres >> 63) != 0 {
                 if total > 0 { break }
+                if isPeek && rres == ~u64(10) { clearEpollEdgeBySock(core, pm, sockIdx, 1) }
                 return rres
             }
             total += rres
@@ -1747,9 +1816,25 @@ fn tryCompleteRecvMsg(
             core.net.sockPtr(sockIdx)[0].remoteIp, core.net.sockPtr(sockIdx)[0].remotePort
         )
     }
+    if msgControl != 0 {
+        var z8: [8]byte = [0; 8]
+        let _u19b = uaccess.copyToUser(mut &core.pool, pm, cr3, msgVa + 40, &z8)
+    }
     var f4: [4]byte = [0; 4]
     let _u20 = uaccess.copyToUser(mut &core.pool, pm, cr3, msgVa + 48, &f4)
+    if !isPeek && !core.net.hasRxOrEof(sockIdx) { clearEpollEdgeBySock(core, pm, sockIdx, 1) }
     return total
+}
+
+fn tryCompleteRecvMsg(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    idx: int,
+    sockIdx: int,
+    msgVa: u64,
+    flags: u32
+): u64 {
+    return tryCompleteRecvMsgCr3(core, pm, core.tcbPtr(idx)[0].regs.cr3, sockIdx, msgVa, flags)
 }
 
 pub fn sysRecvMsg(
@@ -1773,7 +1858,7 @@ pub fn sysRecvMsg(
     if core.net.ready {
         let _u21 = core.net.poll(mut &core.pool, pm)
     }
-    let res = tryCompleteRecvMsg(core, pm, idx, sIdx, msgVa)
+    let res = tryCompleteRecvMsg(core, pm, idx, sIdx, msgVa, u32(flags & 0xffff_ffff))
     if res == ~u64(10) && !nonBlock {
         core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
         core.tcbPtr(idx)[0].cont  = tcb.SyscallCont.WaitNetRecvMsg{
@@ -1952,7 +2037,7 @@ pub fn pollNetwork(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
             tcb.SyscallCont.WaitNetRecvMsg(sockIdx, msgVa, msgFlags) {
                 let _unused = msgFlags
                 if core.net.hasRxOrEof(int(sockIdx)) {
-                    let got = tryCompleteRecvMsg(core, pm, t, int(sockIdx), msgVa)
+                    let got = tryCompleteRecvMsg(core, pm, t, int(sockIdx), msgVa, msgFlags)
                     core.tcbPtr(t)[0].cont     = tcb.SyscallCont.None
                     core.tcbPtr(t)[0].regs.rax = got
                     core.enqueueReadySlot(u16(t))
@@ -2057,7 +2142,7 @@ fn checkRemoteFdTarget(core: &tcb.CoreLocal, pm: arch.PhysMapper, l0Phys: u64, f
     }
     let oc = ring.fdTargetCore(tw)
     let rk = ring.fdTargetKind(tw)
-    if oc == core.coreId || rk == tcb.FD_SIGNALFD {
+    if oc == core.coreId || rk == tcb.FD_SIGNALFD || rk == tcb.FD_INOTIFY {
         outMeta = 0
         return false
     }
@@ -3501,6 +3586,7 @@ pub fn proxySockRecvFrom(
     sockIdx: int,
     bufVa: u64,
     count: u64,
+    isPeek: bool,
     addrVa: u64,
     addrLenVa: u64
 ): u64 {
@@ -3533,7 +3619,13 @@ pub fn proxySockRecvFrom(
         }
         return u64(n)
     }
-    let got = proxySockRead(core, pm, cr3, sockIdx, bufVa, count)
+    var got: u64 = 0
+    if isPeek {
+        got = socketPeekTcpNoPark(core, pm, cr3, sockIdx, bufVa, count, 0)
+        if got == ~u64(10) { clearEpollEdgeBySock(core, pm, sockIdx, 1) }
+    } else {
+        got = proxySockRead(core, pm, cr3, sockIdx, bufVa, count)
+    }
     if (got >> 63) == 0 && addrVa != 0 && addrLenVa != 0 {
         let _u31 = writeSockAddrInToUser(mut &core.pool, pm, cr3, addrVa, addrLenVa,
             core.net.sockPtrRo(sockIdx)[0].remoteIp, core.net.sockPtrRo(sockIdx)[0].remotePort)
@@ -3552,11 +3644,14 @@ pub fn proxySockSendTo(
     addrLen: u64
 ): u64 {
     if sockIdx < 0 || sockIdx >= core.net.sockLoopEnd() { return ~u64(8) }
-    if core.net.sockPtrRo(sockIdx)[0].sockKind == net.SOCK_KIND_UDP && addrVa != 0 && addrLen >= 8 {
-        var dstIp: u32 = 0
-        var dstPort: u16 = 0
-        let pr = parseSockAddrIn(pm, cr3, addrVa, addrLen, mut &dstIp, mut &dstPort)
-        if pr < 0 { return 0 -% u64(-pr) }
+    if core.net.sockPtrRo(sockIdx)[0].sockKind == net.SOCK_KIND_UDP {
+        var dstIp   = core.net.sockPtrRo(sockIdx)[0].remoteIp
+        var dstPort = core.net.sockPtrRo(sockIdx)[0].remotePort
+        if addrVa != 0 && addrLen >= 8 {
+            let pr = parseSockAddrIn(pm, cr3, addrVa, addrLen, mut &dstIp, mut &dstPort)
+            if pr < 0 { return 0 -% u64(-pr) }
+        }
+        if dstIp == 0 || dstPort == 0 { return ~u64(88) }
         if count == 0 { return 0 }
         let step = if count > 4096 { 4096 } else { int(count) }
         let tmpPhys = match core.pool.allocZeroed(pm) { Some(p) { p } None { return ~u64(11) } }
@@ -3569,7 +3664,99 @@ pub fn proxySockSendTo(
         core.pool.freeFrame(pm, tmpPhys)
         return if sent < 0 { 0 -% u64(-sent) } else { u64(sent) }
     }
-    return proxySockWrite(core, pm, cr3, sockIdx, bufVa, count)
+    if count == 0 { return 0 }
+    let rv = tcpWriteFromUser(core, pm, cr3, sockIdx, bufVa, count)
+    if rv == ~u64(10) || isSocketTxFull(core, sockIdx) { clearEpollEdgeBySock(core, pm, sockIdx, 4) }
+    return rv
+}
+
+fn copyUdpMsgFromUser(
+    pm: arch.PhysMapper,
+    cr3: u64,
+    msgVa: u64,
+    ubuf: mut &[byte],
+    dstIp: mut &u32,
+    dstPort: mut &u16
+): i32 {
+    var hdr: [56]byte = [0; 56]
+    if !uaccess.copyFromUser(pm, cr3, msgVa, mut &hdr) { return -14 }
+    let msgName    = ring.getU64LE(&hdr, 0)
+    let msgNameLen = u64(ring.getU32LE(&hdr, 8))
+    let msgIov     = ring.getU64LE(&hdr, 16)
+    let msgIovLen  = ring.getU64LE(&hdr, 24)
+    if msgIovLen > 64 { return -22 }
+    if msgName != 0 && msgNameLen >= 8 {
+        let pr = parseSockAddrIn(pm, cr3, msgName, msgNameLen, dstIp, dstPort)
+        if pr < 0 { return pr }
+    }
+    var uoff: int = 0
+    for i in 0..int(msgIovLen) {
+        var iov: [16]byte = [0; 16]
+        if !uaccess.copyFromUser(pm, cr3, msgIov +% u64(i * 16), mut &iov) { return -14 }
+        let base = ring.getU64LE(&iov, 0)
+        let blen = ring.getU64LE(&iov, 8)
+        if blen > 0 {
+            if u64(uoff) + blen > 1472 { return -90 }
+            if !uaccess.copyFromUser(pm, cr3, base, mut &ubuf[uoff..(uoff + int(blen))]) { return -14 }
+            uoff += int(blen)
+        }
+    }
+    return i32(uoff)
+}
+
+pub fn proxySockSendMsgUdp(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    cr3: u64,
+    sockIdx: int,
+    msgVa: u64
+): u64 {
+    if msgVa == 0 { return ~u64(13) }
+    var dstIp   = core.net.sockPtrRo(sockIdx)[0].remoteIp
+    var dstPort = core.net.sockPtrRo(sockIdx)[0].remotePort
+    let tmpPhys = match core.pool.allocZeroed(pm) { Some(p) { p } None { return ~u64(11) } }
+    let ubuf = pm.sliceMut[byte](tmpPhys, 1472)
+    let uoff = copyUdpMsgFromUser(pm, cr3, msgVa, mut &ubuf, mut &dstIp, mut &dstPort)
+    if uoff < 0 {
+        core.pool.freeFrame(pm, tmpPhys)
+        return 0 -% u64(-int(uoff))
+    }
+    if dstIp == 0 || dstPort == 0 {
+        core.pool.freeFrame(pm, tmpPhys)
+        return ~u64(88)
+    }
+    let sent = core.net.udpSendTo(mut &core.pool, pm, sockIdx, &ubuf[0..int(uoff)], dstIp, dstPort)
+    core.pool.freeFrame(pm, tmpPhys)
+    return if sent < 0 { 0 -% u64(-sent) } else { u64(sent) }
+}
+
+pub fn proxySockSendMsg(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    cr3: u64,
+    sockIdx: int,
+    msgVa: u64
+): u64 {
+    if sockIdx < 0 || sockIdx >= core.net.sockLoopEnd() { return ~u64(8) }
+    if msgVa == 0 { return ~u64(13) }
+    var hdr: [56]byte = [0; 56]
+    if !uaccess.copyFromUser(pm, cr3, msgVa, mut &hdr) { return ~u64(13) }
+    let msgIov     = ring.getU64LE(&hdr, 16)
+    let msgIovLen  = ring.getU64LE(&hdr, 24)
+    if msgIovLen > 64 { return ~u64(21) }
+    return sendMsgTcpChecked(core, pm, cr3, sockIdx, msgIov, msgIovLen)
+}
+
+pub fn proxySockRecvMsg(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    cr3: u64,
+    sockIdx: int,
+    msgVa: u64,
+    flags: u32
+): u64 {
+    if msgVa == 0 { return ~u64(13) }
+    return tryCompleteRecvMsgCr3(core, pm, cr3, sockIdx, msgVa, flags)
 }
 
 pub fn proxySockBind(

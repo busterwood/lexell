@@ -10,7 +10,7 @@ Every commit compiles `LexKernel` and `LexPlex` natively with `lxlc` (**zero `gc
 
 | Invariant | Verified Value | How It Is Enforced |
 |---|---|---|
-| **Ring-0 Kernel Size** | **`48,635` LOC** (`< 50,000` ceiling) | Includes 209 Linux syscalls, 64-core `N×N` SPSC mesh, multi-core `CLONE_THREAD`, owner-core futex, 32-mount `lexfsd` V4, `LexVFIO`, `LexVM`, `LexWire`, `LexDesk` input/multi-head & team ACLs |
+| **Ring-0 Kernel Size** | **`49,061` LOC** (`< 50,000` ceiling) | Includes 213 Linux syscalls, 64-core `N×N` SPSC mesh, multi-core `CLONE_THREAD`, owner-core futex, `inotify_*`, `MSG_PEEK`, 32-mount `lexfsd` V4, `LexVFIO`, `LexVM`, `LexWire`, `LexDesk` input/multi-head & team ACLs |
 | **Atomic CPU Locks in `kernel.elf`** | **`0` `LOCK`, `0` mem-`xchg`** | Hardened `objdump` verifier rejects `LOCK` and AT&T/Intel memory-operand `xchg` across `kernel.elf` & `kernel_v2.elf` |
 | **Ring-0 SIMD / FPU Clobber** | **`0` `XMM/YMM/ZMM` instructions** | Pure-GPR `--kernel` codegen (`1024B XSAVE64`/`XRSTOR64` + AVX2 `ucontext_t` `_xstate` strictly for Ring-3 tasks) |
 | **Kernel Call-Graph & Stack Depth** | **Acyclic, `< 12 KiB` worst-case** | Compiler static call-graph proof against the single `16 KiB` core stack |
@@ -67,7 +67,7 @@ python3 lexell/kernel-poc/tests/test_server_software.py
 # 7. Run Enterprise Wave 1 (SPSC mesh, ucontext SIGSEGV, futex, cgroups, V4 lexfsd; Gates 61–63)
 python3 lexell/kernel-poc/tests/test_enterprise_wave1.py
 
-# 8. Run Wave 2 Language Matrix (Rust tokio, Ruby 3.4 --yjit, Python 3.14, OpenJDK 21 LTS; Gates 64–66) & Git 2.56 Gate
+# 8. Run Wave 2 Language Matrix (Rust tokio, Ruby 3.4 --yjit, Python 3.14, OpenJDK 21 LTS, .NET 10 Kestrel; Gates 64–67) & Git 2.56 Gate
 python3 lexell/kernel-poc/tests/test_languages.py
 python3 lexell/kernel-poc/tests/test_git.py
 
