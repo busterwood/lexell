@@ -34,11 +34,23 @@ flowchart LR
 
 The app says **“fit the label to its text, let the filter field grow, and give the scrolling results the remaining height.”** It doesn't send a rectangle for each control. The host's [Clay-inspired layout engine](lexui/host/layout_clay.lxl) measures how wide things want to be, distributes the available width, wraps text at that width, then resolves heights and positions. Width comes before height because a label that fits on one line in a wide window might need three lines in a narrow one.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexui-layout-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexui-layout-light.svg">
+  <img alt="An in-process GUI toolkit measures and places controls inside the app. A LexUI app sends layout rules; the host computes the geometry and can reflow it on resize." src="lexell/docs/charts/lexui-layout-light.svg">
+</picture>
+
 When the window changes size, the host can lay out the tree it already has. The app doesn't have to recalculate coordinates or resend the tree. If the resize or scroll changes which rows are visible, the host can ask for that range; the app supplies those rows plus a small buffer. The same division lets the host move a caret or draw a chart crosshair without a round trip.
 
 ### The host owns themes, too
 
 Switching from Obsidian to Nordic Paper changes the look of an app without restarting it or changing what it does. The host owns the [shared theme catalog](lexui/host/themes.lxl) and tells the app when the active theme changes. That gives every LexUI app the same way to switch themes instead of requiring each one to invent a light and dark palette. An app that defines its own chart colors or custom styles can update them from the selected palette.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexui-themes-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexui-themes-light.svg">
+  <img alt="With app-specific palettes, each app decides how to restyle itself. In LexUI, the host selects from a shared catalog and apps can adapt their custom styles." src="lexell/docs/charts/lexui-themes-light.svg">
+</picture>
 
 ### What goes over the wire?
 
@@ -78,6 +90,12 @@ Here the app builds rows 0–39, not a million elements. As the viewport moves, 
 
 **What the split buys you:** The host retains the element tree, so a test can click a button by label, type into an input, resize the viewport, and inspect the resulting layout. [`lexui-ctl`](lexui/tools/lexui_ctl.lxl) can wait for the host to process the interaction instead of guessing how long to sleep. The same UI code can run against a headless host in CI, without a desktop session. You can still use screenshots to check appearance; you don't need them to check that a control worked.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexui-testing-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexui-testing-light.svg">
+  <img alt="A coordinate-based test clicks a screen position and checks pixels. A LexUI headless test clicks by label, waits for the host, and inspects the resulting element tree." src="lexell/docs/charts/lexui-testing-light.svg">
+</picture>
+
 ![Graphical Htop showing CPU meters, a filtered process tree, and keyboard shortcuts](lexell/docs/lexui/htop-filtered-tree.png)
 
 *Graphical Htop is an example: its [headless UI test](lexui/tests/htop_ui_headless.lxl) checks filtering, the process inspector, and responsive layout without reading pixels.*
@@ -87,6 +105,12 @@ Here the app builds rows 0–39, not a million elements. As the viewport moves, 
 If you need to run arbitrary existing desktop software remotely, a system like Citrix has a job to do. But if you're writing the app and only need to keep its data and logic on a server, why provision a remote desktop just to show one window?
 
 LexUI can carry the **same UI protocol** over a local Unix socket or over **HTTP/3**. The native host on your machine lays out and draws the remote app's interface. It receives element updates rather than a video of a remote desktop, and sends input and actions back. Moving a caret or a crosshair can stay local; a query against server data still takes a round trip. The app has to speak LexUI, and the endpoint needs a LexUI host. This is an alternative architecture for apps built that way, not a way to publish arbitrary desktop apps or a drop-in Citrix replacement.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexui-remote-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexui-remote-light.svg">
+  <img alt="A pixel-streamed desktop draws the UI on the server and sends frames. A remote LexUI app sends UI updates; the local host lays out and draws the controls and returns events." src="lexell/docs/charts/lexui-remote-light.svg">
+</picture>
 
 The [native remote specification](lexui/specs/06.md) covers transport, session resume, authentication, and clipboard policy. There's also a separate WebGL2 browser mirror for local monitoring. It shows a shared running view rather than providing a native remote session. The current mirror is unauthenticated; keep it on loopback in a trusted environment. See the [browser mirror security notes](TASKMAN.md#security-implications).
 
