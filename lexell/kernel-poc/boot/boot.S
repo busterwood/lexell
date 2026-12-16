@@ -279,7 +279,17 @@ load_cpu_features_and_gs:
     mov eax, 0x0d
     xor ecx, ecx
     cpuid
+    mov r10d, eax
+    and r10d, 0xe4
+    cmp r10d, 0xe4
+    jne .Lxcr0_avx_only
+    cmp ecx, 4096
+    ja  .Lxcr0_avx_only
+    and eax, 0xe7
+    jmp .Lxcr0_set
+.Lxcr0_avx_only:
     and eax, 7
+.Lxcr0_set:
     or  eax, 3
     xor edx, edx
     xor ecx, ecx

@@ -760,3 +760,205 @@ pub fn (fs: mut &CoreLexFs) unpinShmPages(pool: mut &pmm.FramePool, pm: arch.Phy
     shmpin.unpinSharedPages(pool, pm, mut &physArr, LEXFS_SHM_PAGES)
     for p in 0..LEXFS_SHM_PAGES { fs.shmPhys[p] = 0 }
 }
+
+// =========================================================================
+// Single-core-owned in-kernel LexFS read-only metadata & readlink cache
+// (slot 0 regular ext4 only, 64 KiB order-4 allocation, freed on shutdown).
+// =========================================================================
+pub const LEXFS_MC_INO_SLOTS: int  = 256
+pub const LEXFS_MC_PATH_SLOTS: int = 256
+pub const LEXFS_MC_PATH_MAX: int   = 112
+pub const LEXFS_MC_TGT_MAX: int    = 60
+
+pub const MC_KIND_STAT_FOLLOW: byte   = 1
+pub const MC_KIND_STAT_NOFOLLOW: byte = 2
+pub const MC_KIND_READLINK: byte      = 3
+
+pub type LexFsInoMeta = extern value record {
+    pub ino: u32
+    pub gen: u32
+    pub mode: u32
+    pub nlink: u32
+    pub uid: u32
+    pub gid: u32
+    pub size: u64
+}
+
+pub type LexFsPathMeta = extern value record {
+    pub hash: u64
+    pub size: u64
+    pub gen: u32
+    pub creds: u32
+    pub ino: u32
+    pub mode: u32
+    pub nlink: u32
+    pub uid: u32
+    pub gid: u32
+    pub status: i32
+    pub kind: byte
+    pub pathLen: byte
+    pub tgtLen: byte
+    pub pad: byte
+    pub path: [112]byte
+    pub target: [60]byte
+}
+
+pub type LexFsMetaCache = extern value record {
+    pub inos: [256]LexFsInoMeta
+    pub paths: [256]LexFsPathMeta
+}
+
+pub fn mcHashPath(kind: byte, creds: u32, path: &[byte]): u64 {
+    var h: u64 = 0xcbf2_9ce4_8422_2325
+    h = (h ^ u64(kind)) *% 0x0000_0100_0000_01b3
+    h = (h ^ u64(creds & 0xffff)) *% 0x0000_0100_0000_01b3
+    h = (h ^ u64(creds >> 16)) *% 0x0000_0100_0000_01b3
+    for i in 0..len(path) {
+        h = (h ^ u64(path[i])) *% 0x0000_0100_0000_01b3
+    }
+    return h
+}
+
+pub fn mcEnsure(pool: mut &pmm.FramePool, pm: arch.PhysMapper, cachePhys: mut &u64, inoGen: mut &u32, pathGen: mut &u32): bool {
+    if inoGen == 0 { inoGen = 1 }
+    if pathGen == 0 { pathGen = 1 }
+    if cachePhys != 0 { return true }
+    match pool.allocOrderZeroed(pm, 4) {
+        Some(p) { cachePhys = p; return true }
+        None    { return false }
+    }
+}
+
+pub fn mcFree(pool: mut &pmm.FramePool, pm: arch.PhysMapper, cachePhys: mut &u64, inoGen: mut &u32, pathGen: mut &u32) {
+    if cachePhys != 0 {
+        pool.freeOrder(pm, cachePhys, 4)
+        cachePhys = 0
+    }
+    inoGen = inoGen +% 1
+    if inoGen == 0 { inoGen = 1 }
+    pathGen = pathGen +% 1
+    if pathGen == 0 { pathGen = 1 }
+}
+
+pub fn mcInvalidateAll(inoGen: mut &u32, pathGen: mut &u32) {
+    inoGen = inoGen +% 1
+    if inoGen == 0 { inoGen = 1 }
+    pathGen = pathGen +% 1
+    if pathGen == 0 { pathGen = 1 }
+}
+
+pub fn mcInvalidateWriteIno(pm: arch.PhysMapper, cachePhys: u64, ino: u32, pathGen: mut &u32) {
+    if cachePhys != 0 && ino != 0 {
+        let mc = pm.sliceMut[LexFsMetaCache](cachePhys, 1)
+        let idx = int(ino & u32(LEXFS_MC_INO_SLOTS - 1))
+        if mc[0].inos[idx].ino == ino {
+            mc[0].inos[idx].gen = 0
+        }
+    }
+    pathGen = pathGen +% 1
+    if pathGen == 0 { pathGen = 1 }
+}
+
+pub fn mcIsMutatingOp(op: u32, flags: u32): bool {
+    if op == OP_WRITE || op == OP_TRUNCATE || op == OP_MKDIR || op == OP_RMDIR ||
+       op == OP_UNLINK || op == OP_RENAME || op == OP_CHMOD || op == OP_CHOWN ||
+       op == OP_SYMLINK || op == OP_LINK || op == OP_SETXATTR || op == OP_REMOVEXATTR ||
+       op == OP_IOCTL || op == OP_SHUTDOWN {
+        return true
+    }
+    if op == OP_OPEN_CREATE && (flags & u32(0x40 | 0x200)) != 0 {
+        return true
+    }
+    return false
+}
+
+pub fn mcInvalidateForOp(pm: arch.PhysMapper, cachePhys: u64, op: u32, flags: u32, ino: u32, inoGen: mut &u32, pathGen: mut &u32) {
+    if op == OP_WRITE || op == OP_TRUNCATE {
+        if ino != 0 {
+            mcInvalidateWriteIno(pm, cachePhys, ino, mut &pathGen)
+        } else {
+            mcInvalidateAll(mut &inoGen, mut &pathGen)
+        }
+        return
+    }
+    if mcIsMutatingOp(op, flags) {
+        mcInvalidateAll(mut &inoGen, mut &pathGen)
+    }
+}
+
+pub fn mcPutIno(
+    pool: mut &pmm.FramePool, pm: arch.PhysMapper, cachePhys: mut &u64,
+    inoGen: mut &u32, pathGen: mut &u32,
+    ino: u32, mode: u32, nlink: u32, uid: u32, gid: u32, size: u64
+) {
+    if ino == 0 || ino >= u32(0x7fff_0000) { return }
+    let ft = mode & 0xf000
+    if ft != 0x8000 && ft != 0x4000 && ft != 0xa000 { return }
+    if !mcEnsure(pool, pm, mut &cachePhys, mut &inoGen, mut &pathGen) { return }
+    let mc = pm.sliceMut[LexFsMetaCache](cachePhys, 1)
+    let idx = int(ino & u32(LEXFS_MC_INO_SLOTS - 1))
+    mc[0].inos[idx].ino   = ino
+    mc[0].inos[idx].gen   = inoGen
+    mc[0].inos[idx].mode  = mode
+    mc[0].inos[idx].nlink = nlink
+    mc[0].inos[idx].uid   = uid
+    mc[0].inos[idx].gid   = gid
+    mc[0].inos[idx].size  = size
+}
+
+pub fn mcFindIno(pm: arch.PhysMapper, cachePhys: u64, inoGen: u32, ino: u32): int {
+    if cachePhys == 0 || inoGen == 0 || ino == 0 { return -1 }
+    let mc = pm.sliceMut[LexFsMetaCache](cachePhys, 1)
+    let idx = int(ino & u32(LEXFS_MC_INO_SLOTS - 1))
+    if mc[0].inos[idx].gen == inoGen && mc[0].inos[idx].ino == ino { return idx }
+    return -1
+}
+
+pub fn mcPutPath(
+    pool: mut &pmm.FramePool, pm: arch.PhysMapper, cachePhys: mut &u64,
+    inoGen: mut &u32, pathGen: mut &u32,
+    kind: byte, creds: u32, path: &[byte], status: i32,
+    ino: u32, mode: u32, nlink: u32, uid: u32, gid: u32, size: u64, tgt: &[byte]
+) {
+    let plen = len(path)
+    if plen == 0 || plen > LEXFS_MC_PATH_MAX { return }
+    if status == 0 && (ino >= u32(0x7fff_0000)) { return }
+    let tlen = len(tgt)
+    if tlen > LEXFS_MC_TGT_MAX { return }
+    if !mcEnsure(pool, pm, mut &cachePhys, mut &inoGen, mut &pathGen) { return }
+    let h = mcHashPath(kind, creds, path)
+    let idx = int(h & u64(LEXFS_MC_PATH_SLOTS - 1))
+    let mc = pm.sliceMut[LexFsMetaCache](cachePhys, 1)
+    mc[0].paths[idx].hash    = h
+    mc[0].paths[idx].size    = size
+    mc[0].paths[idx].gen     = pathGen
+    mc[0].paths[idx].creds   = creds
+    mc[0].paths[idx].ino     = ino
+    mc[0].paths[idx].mode    = mode
+    mc[0].paths[idx].nlink   = nlink
+    mc[0].paths[idx].uid     = uid
+    mc[0].paths[idx].gid     = gid
+    mc[0].paths[idx].status  = status
+    mc[0].paths[idx].kind    = kind
+    mc[0].paths[idx].pathLen = byte(plen)
+    mc[0].paths[idx].tgtLen  = byte(tlen)
+    for i in 0..plen { mc[0].paths[idx].path[i] = path[i] }
+    for i in 0..tlen { mc[0].paths[idx].target[i] = tgt[i] }
+}
+
+pub fn mcFindPath(pm: arch.PhysMapper, cachePhys: u64, pathGen: u32, kind: byte, creds: u32, path: &[byte]): int {
+    let plen = len(path)
+    if cachePhys == 0 || pathGen == 0 || plen == 0 || plen > LEXFS_MC_PATH_MAX { return -1 }
+    let h = mcHashPath(kind, creds, path)
+    let idx = int(h & u64(LEXFS_MC_PATH_SLOTS - 1))
+    let mc = pm.sliceMut[LexFsMetaCache](cachePhys, 1)
+    if mc[0].paths[idx].gen != pathGen || mc[0].paths[idx].hash != h ||
+       mc[0].paths[idx].kind != kind || mc[0].paths[idx].creds != creds ||
+       int(mc[0].paths[idx].pathLen) != plen {
+        return -1
+    }
+    for i in 0..plen {
+        if mc[0].paths[idx].path[i] != path[i] { return -1 }
+    }
+    return idx
+}

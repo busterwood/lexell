@@ -114,10 +114,23 @@ pub fn drainUrgentTlb(core: mut &tcb.CoreLocal) {
     let mp = arch.virtSliceMut[tcb.CorePeerTable](myPeersVa, 1)
     for s in 0..nCpus {
         if s == me { continue }
-        let seq = arch.loadAcquireU64(&mp[0].tlbReqSeq[s])
+        var seq = arch.loadAcquireU64(&mp[0].tlbReqSeq[s])
         if seq != mp[0].tlbSeenSeq[s] {
-            let reqCr3 = mp[0].tlbReqCr3[s]
-            let reqVa  = mp[0].tlbReqVa[s]
+            var reqCr3: u64 = 0
+            var reqVa: u64  = 0
+            while true {
+                if (seq & 1) != 0 {
+                    arch.spinHint()
+                    seq = arch.loadAcquireU64(&mp[0].tlbReqSeq[s])
+                    continue
+                }
+                reqCr3 = mp[0].tlbReqCr3[s]
+                reqVa  = mp[0].tlbReqVa[s]
+                let seq2 = arch.loadAcquireU64(&mp[0].tlbReqSeq[s])
+                if seq2 == seq { break }
+                seq = seq2
+            }
+            let coalesced = seq != (mp[0].tlbSeenSeq[s] +% 2)
             if reqCr3 == ~u64(0) {
                 core.pendingInvlpgCount = 0
                 if core.hasPcid != 0 {
@@ -154,6 +167,21 @@ pub fn drainUrgentTlb(core: mut &tcb.CoreLocal) {
                 } else if core.activeCr3 != 0 {
                     arch.writeCr3(core.activeCr3)
                 }
+            } else if coalesced {
+                core.pendingInvlpgCount = 0
+                if core.hasPcid != 0 {
+                    for t in 0..core.tcbLoopEnd() { core.tcbPtr(t)[0].pcidValid = byte(0) }
+                }
+                if core.activeCr3 != 0 && core.activeCr3 != core.kernelCr3 {
+                    if core.activeSlot() >= 0 {
+                        arch.writeCr3(core.activeCr3)
+                    } else if core.kernelCr3 != 0 {
+                        arch.writeCr3(core.kernelCr3)
+                        core.activeCr3 = core.kernelCr3
+                    } else {
+                        arch.writeCr3(core.activeCr3)
+                    }
+                }
             } else if reqCr3 != 0 {
                 if reqVa != 0 && core.activeSlot() >= 0 && arch.cr3Phys(core.activeCr3) == reqCr3 {
                     let baseVa = reqVa & pmm.PAGE_MASK
@@ -171,7 +199,7 @@ pub fn drainUrgentTlb(core: mut &tcb.CoreLocal) {
                     if arch.cr3Phys(core.activeCr3) == reqCr3 {
                         core.pendingInvlpgCount = 0
                         if core.activeSlot() >= 0 {
-                            arch.writeCr3(reqCr3)
+                            arch.writeCr3(core.activeCr3)
                         } else if core.kernelCr3 != 0 {
                             arch.writeCr3(core.kernelCr3)
                             core.activeCr3 = core.kernelCr3
@@ -210,21 +238,32 @@ pub fn performTlbShootdownMaskVa(core: mut &tcb.CoreLocal, cr3: u64, mask: tcb.C
     let me = int(core.coreId)
     if me >= tcb.MAX_CORES { return }
     let nCpus = if core.cpuCount == 0 { 1 } else if int(core.cpuCount) > tcb.MAX_CORES { tcb.MAX_CORES } else { int(core.cpuCount) }
-    core.tlbEpoch = core.tlbEpoch +% 1
-    if core.tlbEpoch == 0 { core.tlbEpoch = 1 }
+    core.tlbEpoch = core.tlbEpoch +% 2
+    if core.tlbEpoch == 0 { core.tlbEpoch = 2 }
     let epoch = core.tlbEpoch
     let myPeersVa = core.peerTableVa
-    var targetMask = tcb.CoreMask.empty()
     for c in 0..nCpus {
         if c == me { continue }
         if mask.test(c) {
-            targetMask.set(c)
             let dstPeers = core.peerTableForCore(c)
+            arch.storeReleaseU64(mut &dstPeers[0].tlbReqSeq[me], epoch - 1)
             dstPeers[0].tlbReqCr3[me] = cr3
             dstPeers[0].tlbReqVa[me]  = reqVa
             arch.storeReleaseU64(mut &dstPeers[0].tlbReqSeq[me], epoch)
-            let apicId = arch.virtSlice[tcb.CorePeerTable](myPeersVa, 1)[0].apicIds[c]
-            arch.sendX2ApicIpi(apicId, arch.IPI_WAKE_VECTOR)
+        }
+    }
+    arch.mfence()
+    var targetMask = tcb.CoreMask.empty()
+    let cr3P = arch.cr3Phys(cr3)
+    for c in 0..nCpus {
+        if c == me { continue }
+        if mask.test(c) {
+            let dstPeers = core.peerTableForCore(c)
+            if arch.loadAcquireU64(&dstPeers[0].activeUserCr3) == cr3P {
+                targetMask.set(c)
+                let apicId = arch.virtSlice[tcb.CorePeerTable](myPeersVa, 1)[0].apicIds[c]
+                arch.sendX2ApicIpi(apicId, arch.IPI_WAKE_VECTOR)
+            }
         }
     }
     if !targetMask.any() { return }
@@ -282,8 +321,8 @@ pub fn broadcastTlbFlushAll(core: mut &tcb.CoreLocal) {
     let me = int(core.coreId)
     if me >= tcb.MAX_CORES { return }
     let nCpus = if core.cpuCount == 0 { 1 } else if int(core.cpuCount) > tcb.MAX_CORES { tcb.MAX_CORES } else { int(core.cpuCount) }
-    core.tlbEpoch = core.tlbEpoch +% 1
-    if core.tlbEpoch == 0 { core.tlbEpoch = 1 }
+    core.tlbEpoch = core.tlbEpoch +% 2
+    if core.tlbEpoch == 0 { core.tlbEpoch = 2 }
     let epoch = core.tlbEpoch
     let myPeersVa = core.peerTableVa
     var targetMask = tcb.CoreMask.empty()
@@ -291,6 +330,7 @@ pub fn broadcastTlbFlushAll(core: mut &tcb.CoreLocal) {
         if c == me { continue }
         targetMask.set(c)
         let dstPeers = core.peerTableForCore(c)
+        arch.storeReleaseU64(mut &dstPeers[0].tlbReqSeq[me], epoch - 1)
         dstPeers[0].tlbReqCr3[me] = ~u64(0)
         dstPeers[0].tlbReqVa[me]  = 0
         arch.storeReleaseU64(mut &dstPeers[0].tlbReqSeq[me], epoch)
@@ -534,6 +574,37 @@ pub fn mmMadvise(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, a1: u6
     return mmUnmapOrDontneed(core, pm, idx, a1, a2, true)
 }
 
+pub fn mmMprotectIsNoop(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, a1: u64, a2: u64, a3: u64): bool {
+    if (a1 & 0xfff) != 0 || a1 >= uaccess.USER_STACK_TOP || a2 == 0 || a2 > 65536 || a3 == 0 || (a3 & ~u64(7)) != 0 {
+        return false
+    }
+    let startVa = a1 & pmm.PAGE_MASK
+    let endVa   = (a1 + a2 + (pmm.PAGE_SIZE - 1)) & pmm.PAGE_MASK
+    if endVa <= startVa || endVa > uaccess.USER_STACK_TOP { return false }
+    if startVa < elf.VDSO_END_VA && endVa > elf.VDSO_VVAR_VA && (a3 & PROT_WRITE) != 0 { return false }
+    let cr3 = core.tcbPtrRo(idx)[0].regs.cr3
+    let wantW  = (a3 & PROT_WRITE) != 0
+    let wantNx = (a3 & PROT_EXEC) == 0
+    var lastPdKey: u64  = ~u64(0)
+    var lastPtPhys: u64 = 0
+    var pageVa = startVa
+    while pageVa < endVa {
+        match vm.lookupUserPteRawFast(pm, cr3, pageVa, mut &lastPdKey, mut &lastPtPhys) {
+            Some(e1) {
+                if (e1 & vm.PTE_PRESENT) == 0 || (e1 & (vm.PTE_HUGE | vm.PTE_MMIO | vm.PTE_EXT_RO | vm.PTE_SHARED | vm.PTE_COW)) != 0 {
+                    return false
+                }
+                if ((e1 & vm.PTE_WRITABLE) != 0) != wantW || ((e1 & vm.PTE_NX) != 0) != wantNx {
+                    return false
+                }
+            }
+            None { return false }
+        }
+        pageVa += pmm.PAGE_SIZE
+    }
+    return true
+}
+
 pub fn mmMprotect(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, a1: u64, a2: u64, a3: u64): u64 {
     if (a1 & 0xfff) != 0 { return ~u64(21) }
     if a1 >= uaccess.USER_STACK_TOP || a2 > uaccess.USER_STACK_TOP - a1 { return ~u64(11) }
@@ -559,6 +630,11 @@ pub fn mmMprotect(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, a1: u
     while pageVa < endVa {
         match vm.lookupUserPteRawFast(pm, cr3, pageVa, mut &lastPdKey, mut &lastPtPhys) {
             Some(e1) {
+                if a3 != 0 && (e1 & vm.PTE_PRESENT) != 0 &&
+                   (e1 & (vm.PTE_HUGE | vm.PTE_MMIO | vm.PTE_EXT_RO | vm.PTE_SHARED | vm.PTE_COW)) == 0 &&
+                   (e1 & (vm.PTE_WRITABLE | vm.PTE_NX)) == pteFlags {
+                    pageVa += pmm.PAGE_SIZE; continue
+                }
                 if a3 == 0 && (e1 & vm.PTE_MMIO) == 0 && (e1 & vm.PTE_SHARED) == 0 {
                     if (e1 & vm.PTE_HUGE) != 0 {
                         var splitOk = false
@@ -840,26 +916,32 @@ pub fn mmBrk(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, a1: u64): 
     }
     let targetEnd = (a1 + (pmm.PAGE_SIZE - 1)) & pmm.PAGE_MASK
     let cr3       = core.tcbPtr(mmIdx)[0].regs.cr3
+    var lastPdKey: u64  = ~u64(0)
+    var lastPtPhys: u64 = 0
     var pageVa    = cur
     var ok        = true
     while pageVa < targetEnd {
-        match vm.lookupUserPage(pm, cr3, pageVa) {
-            Some(_) { pageVa += pmm.PAGE_SIZE }
-            None {
-                match core.pool.allocZeroed(pm) {
-                    Some(frame) {
-                        match vm.mapUserPage(mut &core.pool, pm, cr3, pageVa, frame, vm.PTE_WRITABLE | vm.PTE_NX) {
-                            Ok(_)  { pageVa += pmm.PAGE_SIZE }
-                            Err(_) { core.pool.freeFrame(pm, frame); ok = false; break }
-                        }
-                    }
-                    None { ok = false; break }
+        match vm.lookupUserPteRawFast(pm, cr3, pageVa, mut &lastPdKey, mut &lastPtPhys) {
+            Some(e) {
+                if (e & vm.PTE_PRESENT) != 0 {
+                    pageVa += pmm.PAGE_SIZE
+                    continue
                 }
             }
+            None {}
+        }
+        match core.pool.allocZeroed(pm) {
+            Some(frame) {
+                match vm.mapUserPageFast(mut &core.pool, pm, cr3, pageVa, frame, vm.PTE_WRITABLE | vm.PTE_NX, mut &lastPdKey, mut &lastPtPhys) {
+                    Ok(_)  { pageVa += pmm.PAGE_SIZE }
+                    Err(_) { core.pool.freeFrame(pm, frame); ok = false; break }
+                }
+            }
+            None { ok = false; break }
         }
     }
     if ok {
-        core.tcbPtr(mmIdx)[0].brkCurrent = targetEnd
+        arch.storeReleaseU64(mut &core.tcbPtr(mmIdx)[0].brkCurrent, targetEnd)
         return a1
     }
     return cur
