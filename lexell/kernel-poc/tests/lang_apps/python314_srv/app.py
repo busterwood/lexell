@@ -427,7 +427,7 @@ async def wait_for_servers(ssl_ctx: ssl.SSLContext) -> None:
             last_err = f"{type(exc).__name__}: {exc}"
         if time.monotonic() >= deadline:
             raise RuntimeError(f"Timeout waiting for python314_srv: last_err={last_err}")
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0.005)
 
 
 async def run_client_async() -> None:
