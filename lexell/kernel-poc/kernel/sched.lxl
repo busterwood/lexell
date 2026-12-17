@@ -1200,9 +1200,7 @@ pub fn readFromFd(
         }
         if isNonBlock { return ~u64(10) }
         if !canPark { return 0 }
-        let clamped = if count > 0xffff_ffff { u32(0xffff_ffff) } else { u32(count) }
-        core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
-        core.setCont(idx, tcb.SyscallCont.WaitSerialRead{userBufVa: userVa, maxLen: clamped})
+        core.parkReplay(idx, tcb.WAIT_CAT_TTY, tcb.REPLAY_SERIAL_READ, u32(0))
         arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
     }
 
@@ -1214,8 +1212,7 @@ pub fn readFromFd(
             syscall_net.clearEpollEdgeByEventFd(core, pm, eIdx, 1)
             if isNonBlock { return ~u64(10) }
             if !canPark { return 0 }
-            core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
-            core.setCont(idx, tcb.SyscallCont.WaitEventFd{efdIdx: u16(eIdx), userBufVa: userVa})
+            core.parkReplay(idx, tcb.WAIT_CAT_EFD, tcb.REPLAY_EVENTFD, u32(eIdx))
             arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
         }
         let isSem      = (core.eventfds[eIdx].flags & 1) != 0
@@ -1277,8 +1274,7 @@ pub fn readFromFd(
         if count < 16 { return ~u64(21) }
         if isNonBlock { return ~u64(10) }
         if !canPark { return 0 }
-        core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
-        core.setCont(idx, tcb.SyscallCont.WaitInotify{fd: i32(fd)})
+        core.parkReplay(idx, tcb.WAIT_CAT_OTHER, tcb.REPLAY_INOTIFY, u32(fd))
         arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
     }
 
@@ -1350,9 +1346,7 @@ pub fn readFromFd(
         if res != -11 { return if res >= 0 { u64(res) } else { 0 -% u64(-res) } }
         if isNonBlock { return ~u64(10) }
         if !canPark { return 0 }
-        let clamped = if count > 0xffff_ffff { u32(0xffff_ffff) } else { u32(count) }
-        core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
-        core.setCont(idx, tcb.SyscallCont.WaitPtyRead{ ptyIdx: u16(pIdx), isMaster: if isM { 1 } else { 0 }, userBufVa: userVa, maxLen: clamped })
+        core.parkReplay(idx, tcb.WAIT_CAT_PTY, tcb.REPLAY_PTY_READ, u32(pIdx) | (if isM { u32(0x10000) } else { u32(0) }))
         arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
     }
 
@@ -1386,6 +1380,9 @@ pub fn readFromFd(
                 }
             }
             let allowPark = canPark && totalRead == 0
+            if allowPark && core.pipes[pIdx].bufferedBytes() == 0 && !core.pipes[pIdx].writeEndClosed && core.hasDeliverableSignal(idx) {
+                return ~u64(3)
+            }
             match core.pipes[pIdx].posixReadEx(pm, txPeer, u16(idx), physPage + pageOff, clampLen, allowPark) {
                 pipe.PipeReadResult.ImmediateBytes(n) {
                     if n == 0 { break }
@@ -1398,10 +1395,7 @@ pub fn readFromFd(
                     if !allowPark { break }
                     if core.pipes[pIdx].isLocal { core.donateToPipePeer(pIdx, idx, true) }
                     core.pipes[pIdx].waitReaderCount += 1
-                    core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
-                    core.setCont(idx, tcb.SyscallCont.WaitPipeRead{
-                        pipeIdx: u16(pIdx), bufVa: va, maxLen: clampLen
-                    })
+                    core.parkReplay(idx, tcb.WAIT_CAT_PIPE, tcb.REPLAY_PIPE_READ, u32(pIdx))
                     arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
                 }
             }
@@ -1575,10 +1569,7 @@ pub fn writeToFd(
             var wb: u32 = 0
             match core.pipes[pIdx].localWrite(pm, physPage + pageOff, clampLen, mut &wb) {
                 Some(rTcb) {
-                    let rSlot = int(rTcb)
-                    core.clearCont(rSlot)
-                    core.tcbPtr(rSlot)[0].regs.rax = u64(wb)
-                    core.enqueueReadySlot(rTcb)
+                    core.wakeTask(int(rTcb), u64(wb))
                     core.eevdfClearLeaseDonation(u16(idx))
                 }
                 None {}
@@ -2144,11 +2135,7 @@ fn dispatchBlkIoWaiter(
             }
         }
         virtio_blk.IoWaiter.RemoteNvmeProxy(callerCore, callerSlot, reqSeq) {
-            var p: [48]byte = [0; 48]
-            ring.putU32LE(mut &p, 0, reqSeq)
-            ring.putU16LE(mut &p, 4, callerSlot)
-            p[6] = if okStatus { 1 } else { 0 }
-            proc.sendToCore(core, txPeer, callerCore, ring.msgWithPayload(ring.OP_NVME_PROXY_ACK, core.coreId, byte(7), p))
+            proc.sendRpcAck(core, txPeer, callerCore, ring.RPC_NVME_PROXY, reqSeq, callerSlot, byte(0), if okStatus { u64(1) } else { u64(0) }, false)
         }
         virtio_blk.IoWaiter.Empty {}
         virtio_blk.IoWaiter.SyncKernel {
@@ -2298,15 +2285,11 @@ fn startNvmeProxyOrDirect(
     } else {
         phase = 0
     }
-    core.parkTask(idx, tcb.SyscallCont.WaitNvmeProxy {
-        userBufVa: userVa,
-        curOff: startOff,
-        totalLen: toDo,
-        doneLen: 0,
-        fdToUpdate: i32(fdToUpdate),
-        isWrite: isWrite,
-        phase: phase
-    })
+    let nvFlags: byte = phase | (if isWrite { byte(4) } else { byte(0) }) | (if fdToUpdate >= 0 { byte(8) } else { byte(0) })
+    core.tcbPtr(idx)[0].proxyStatus = int(toDo)
+    core.tcbPtr(idx)[0].proxyAux    = userVa
+    core.tcbPtr(idx)[0].proxyOp     = if fdToUpdate >= 0 { u16(fdToUpdate) } else { u16(0) }
+    core.parkRpcWithSeq(idx, byte(0), u32(0), ring.RPC_NVME_PROXY, nvFlags, startOff, u64(0))
     proc.sendNextNvmeProxyReq(core, txPeer, idx, startOff, phase, bouncePhys)
     arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
 }
@@ -2862,31 +2845,9 @@ fn processTtyInputByte(core: mut &tcb.CoreLocal, chIn: byte) {
 }
 
 fn wakeTtyReaders(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
-    if arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].ttyLineCount > 0 && core.hasWaiters(tcb.WAIT_CAT_TTY) {
-        var nextT = core.nextWaitingSlot(0)
-        while nextT >= 0 {
-            let t = nextT
-            nextT = core.nextWaitingSlot(t + 1)
-            if arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].ttyLineCount == 0 { break }
-            var matched = false
-            var bufVa: u64 = 0
-            var maxLen: u32 = 0
-            match core.tcbPtr(t)[0].state {
-                tcb.TaskState.Waiting {
-                    match core.tcbPtr(t)[0].cont {
-                        tcb.SyscallCont.WaitSerialRead(uVa, mLen) {
-                            matched = true; bufVa = uVa; maxLen = mLen
-                        }
-                        else {}
-                    }
-                }
-                else {}
-            }
-            if matched {
-                let got = fdops.consumeSerialLine(core, pm, core.tcbPtr(t)[0].regs.cr3, bufVa, u64(maxLen))
-                core.wakeTask(t, got)
-            }
-        }
+    let lines = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].ttyLineCount
+    if lines > 0 && core.hasWaiters(tcb.WAIT_CAT_TTY) {
+        core.wakeReplayWaiters(tcb.WAIT_CAT_TTY, tcb.REPLAY_SERIAL_READ, u32(0), int(lines))
     }
 }
 
@@ -2940,13 +2901,11 @@ fn computeEarliestWakeMs(core: &tcb.CoreLocal, nowMs: u64): u64 {
             tcb.SyscallCont.WaitPoll(_, _, dt) { cand = muxWakeDeadline(core, i, nowMs, dt) }
             tcb.SyscallCont.WaitEpoll(_, _, _, dt) { cand = dt }
             tcb.SyscallCont.WaitSelect(_, _, _, _, dt) { cand = muxWakeDeadline(core, i, nowMs, dt) }
-            tcb.SyscallCont.WaitSerialRead(_, _) { if core.hasSerial { cand = nowMs + 10 } }
-            tcb.SyscallCont.WaitNetAccept(_, _, _) { if !core.net.ready || core.net.bridge.active { cand = nowMs + 1 } }
             tcb.SyscallCont.WaitNetConnect(_) { if !core.net.ready || core.net.bridge.active { cand = nowMs + 1 } }
-            tcb.SyscallCont.WaitNetSend(_, _, _) { if !core.net.ready || core.net.bridge.active { cand = nowMs + 1 } }
-            tcb.SyscallCont.WaitNetRecv(_, _, _) { if !core.net.ready || core.net.bridge.active { cand = nowMs + 1 } }
-            tcb.SyscallCont.WaitNetRecvFrom(_, _, _, _, _) { if !core.net.ready || core.net.bridge.active { cand = nowMs + 1 } }
-            tcb.SyscallCont.WaitNetRecvMsg(_, _, _) { if !core.net.ready || core.net.bridge.active { cand = nowMs + 1 } }
+            tcb.SyscallCont.WaitReplay(cat, _, _) {
+                if cat == byte(tcb.WAIT_CAT_TTY) { if core.hasSerial { cand = nowMs + 10 } }
+                else if cat == byte(tcb.WAIT_CAT_NET) { if !core.net.ready || core.net.bridge.active { cand = nowMs + 1 } }
+            }
             else {}
         }
         if cand != 0 && (earliest == 0 || cand < earliest) { earliest = cand }
@@ -3231,7 +3190,10 @@ pub fn scheduleNext(
                         }
                         var termSig: u64 = 0
                         let pend = core.tcbPtr(n)[0].sigPending
-                        if pend != 0 {
+                        if core.tcbPtrRo(n)[0].replayOnWake != 0 && (pend & (u64(1) << 8)) != 0 {
+                            core.tcbPtr(n)[0].replayOnWake = byte(0)
+                        }
+                        if core.tcbPtrRo(n)[0].replayOnWake == 0 && pend != 0 {
                             let eff = pend & (~core.tcbPtr(n)[0].sigMask | (u64(1) << 8))
                             if eff != 0 {
                                 termSig = signals.deliverPendingSignals(core, n)

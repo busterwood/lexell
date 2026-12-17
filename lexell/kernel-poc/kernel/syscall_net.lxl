@@ -1176,14 +1176,7 @@ pub fn sysAccept(
         return Some(~u64(10)) // -EAGAIN
     }
 
-    let cloBit: u16 = if cloFlag != 0 { u16(0x8000) } else { 0 }
-    let nbBit: u16  = if nbFlag != 0 { u16(0x4000) } else { 0 }
-    core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
-    core.setCont(idx, tcb.SyscallCont.WaitNetAccept{
-        sockIdx: u16(listenIdx) | cloBit | nbBit,
-        addrUserVa: addrVa,
-        addrLenUserVa: addrLenVa
-    })
+    core.parkReplay(idx, tcb.WAIT_CAT_NET, tcb.REPLAY_NET_ACCEPT, u32(listenIdx))
     return None
 }
 
@@ -1757,15 +1750,12 @@ pub fn trySocketWriteOrPark(
         tcpWriteFromUser(core, pm, cr3, sockIdx, userVa, count)
     }
     if res == ~u64(10) && canPark { // -EAGAIN (-11)
-        let clamped = if count > 0xffff_ffff { u32(0xffff_ffff) } else { u32(count) }
         donateToLocalSockPeer(core, idx, sockIdx)
-        core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
-        core.setCont(idx, tcb.SyscallCont.WaitNetSend{
-            sockIdx: u16(sockIdx),
-            userBufVa: userVa,
-            maxLen: clamped
-        })
+        core.parkReplay(idx, tcb.WAIT_CAT_NET, tcb.REPLAY_NET_SEND, u32(sockIdx))
         return None
+    }
+    if (res >> 63) == 0 && res > 0 {
+        clearLocalSockPeerLease(core, sockIdx)
     }
     return Some(res)
 }
@@ -1974,14 +1964,8 @@ pub fn trySocketReadOrPark(
     }
     let res = socketReadNoPark(core, pm, idx, sockIdx, userVa, count)
     if res == ~u64(10) && canPark { // -EAGAIN (-11)
-        let clamped = if count > 0xffff_ffff { u32(0xffff_ffff) } else { u32(count) }
         donateToLocalSockPeer(core, idx, sockIdx)
-        core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
-        core.setCont(idx, tcb.SyscallCont.WaitNetRecv{
-            sockIdx: u16(sockIdx),
-            userBufVa: userVa,
-            maxLen: clamped
-        })
+        core.parkReplay(idx, tcb.WAIT_CAT_NET, tcb.REPLAY_NET_RECV, u32(sockIdx))
         return None
     }
     if (res >> 63) == 0 && res > 0 {
@@ -2098,9 +2082,7 @@ pub fn sysRecvFrom(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: 
     if core.net.sockPtr(sIdx)[0].sockKind == net.SOCK_KIND_UDP {
         let res = tryCompleteUdpRecvFrom(core, pm, idx, sIdx, bufVa, count, addrVa, addrLenVa)
         if res == ~u64(10) && !nonBlock {
-            let clamped = if count > 0xffff_ffff { u32(0xffff_ffff) } else { u32(count) }
-            core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
-            core.setCont(idx, tcb.SyscallCont.WaitNetRecvFrom{sockIdx: u16(sIdx), userBufVa: bufVa, maxLen: clamped, addrUserVa: addrVa, addrLenUserVa: addrLenVa})
+            core.parkReplay(idx, tcb.WAIT_CAT_NET, tcb.REPLAY_NET_RECV, u32(sIdx))
             return None
         }
         return Some(res)
@@ -2483,64 +2465,13 @@ pub fn sysRecvMsg(
     let res = tryCompleteRecvMsg(core, pm, idx, sIdx, msgVa, u32(flags & 0xffff_ffff))
     if res == ~u64(10) && !nonBlock {
         donateToLocalSockPeer(core, idx, sIdx)
-        core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
-        core.setCont(idx, tcb.SyscallCont.WaitNetRecvMsg{
-            sockIdx: u16(sIdx),
-            msgUserVa: msgVa,
-            flags: u32(flags & 0xffff_ffff)
-        })
+        core.parkReplay(idx, tcb.WAIT_CAT_NET, tcb.REPLAY_NET_RECV, u32(sIdx))
         return None
     }
     if (res >> 63) == 0 && res > 0 {
         clearLocalSockPeerLease(core, sIdx)
     }
     return Some(res)
-}
-
-pub fn tryWakeAcceptSlot(
-    core: mut &tcb.CoreLocal,
-    pm: arch.PhysMapper,
-    t: int,
-    sockIdxEnc: u16,
-    addrVa: u64,
-    addrLenVa: u64
-): bool {
-    let listenIdx = int(sockIdxEnc & 0x3fff)
-    let cloFlag: byte = if (sockIdxEnc & 0x8000) != 0 { tcb.FD_FLAG_CLOEXEC } else { 0 }
-    let nbFlag: byte  = if (sockIdxEnc & 0x4000) != 0 { tcb.FD_FLAG_NONBLOCK } else { 0 }
-    let tp = core.tcbPtrRo(t)[0]
-    if tp.fdTableL0Phys != 0 && core.coreId != tp.leaderCore {
-        let cRes = proxyAcceptReady(core, pm, tp.regs.cr3, listenIdx, addrVa, addrLenVa)
-        if cRes >= 0 {
-            let seq = core.fdProxySeq
-            core.fdProxySeq = seq +% 1
-            core.tcbPtr(t)[0].proxyReqSeq   = seq
-            core.tcbPtr(t)[0].proxyWaitCore = tp.leaderCore
-            core.tcbPtr(t)[0].proxyOp       = ring.FD_OP_INSERT
-            core.setCont(t, tcb.SyscallCont.WaitFdProxy {
-                userBufVa: 0, userBufVa2: 0, reqOp: ring.FD_OP_INSERT, outLen: 0, dirWriteToUser: false
-            })
-            let meta = ring.packInsertMeta(byte(2) | cloFlag | nbFlag, tcb.FD_SOCKET, 0, core.coreId, 0)
-            let _u23 = core.pushPeerMsg(tp.leaderCore, ring.KernelMsg.fdProxyReq(core.coreId, ring.FdProxyReqCmd{
-                cr3: meta, arg1: 0, arg2: 0, arg3: u64(tp.fdLeaderIdx),
-                seq: seq, fdOrResId: u32(cRes), lenOrFlags: 0, callerSlot: u16(t), fdOp: ring.FD_OP_INSERT
-            }))
-            return true
-        } else if cRes != -11 {
-            core.wakeTask(t, 0 -% u64(-int(cRes)))
-            return true
-        }
-        return false
-    }
-    match tryAcceptReady(core, pm, t, listenIdx, addrVa, addrLenVa, cloFlag | nbFlag) {
-        Some(res) {
-            if core.net.findReadyChild(listenIdx) < 0 { clearEpollEdgeBySock(core, pm, listenIdx, 1) }
-            core.wakeTask(t, res)
-            return true
-        }
-        None {}
-    }
-    return false
 }
 
 pub fn pollNetwork(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
@@ -2614,9 +2545,6 @@ pub fn pollNetwork(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
             continue
         }
         match core.tcbPtr(t)[0].cont {
-            tcb.SyscallCont.WaitNetAccept(sockIdxEnc, addrVa, addrLenVa) {
-                let _wa = tryWakeAcceptSlot(core, pm, t, sockIdxEnc, addrVa, addrLenVa)
-            }
             tcb.SyscallCont.WaitNetConnect(sockIdx) {
                 let s = core.net.sockPtr(int(sockIdx))[0]
                 if s.state == net.SOCK_ESTABLISHED {
@@ -2625,35 +2553,24 @@ pub fn pollNetwork(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
                     core.wakeTask(t, if core.net.isSockStale(pm, int(sockIdx)) { ~u64(103) } else { ~u64(110) })
                 }
             }
-            tcb.SyscallCont.WaitNetSend(sockIdx, bufVa, maxLen) {
-                if core.net.hasTxSpaceOrClosed(int(sockIdx)) {
-                    let cr3   = core.tcbPtr(t)[0].regs.cr3
-                    let wrote = tcpWriteFromUser(core, pm, cr3, int(sockIdx), bufVa, u64(maxLen))
-                    if wrote != ~u64(10) {
-                        core.wakeTask(t, wrote)
-                        clearLocalSockPeerLease(core, int(sockIdx))
+            tcb.SyscallCont.WaitReplay(cat, subKind, objId) {
+                if cat == byte(tcb.WAIT_CAT_NET) {
+                    let sIdx = int(objId)
+                    if subKind == tcb.REPLAY_NET_ACCEPT {
+                        if core.net.findReadyChild(sIdx) >= 0 || core.net.sockPtrRo(sIdx)[0].state != net.SOCK_LISTEN {
+                            core.wakeReplay(t)
+                        }
+                    } else if subKind == tcb.REPLAY_NET_SEND {
+                        if core.net.hasTxSpaceOrClosed(sIdx) {
+                            core.wakeReplay(t)
+                            clearLocalSockPeerLease(core, sIdx)
+                        }
+                    } else if subKind == tcb.REPLAY_NET_RECV {
+                        if core.net.hasRxOrEof(sIdx) {
+                            core.wakeReplay(t)
+                            clearLocalSockPeerLease(core, sIdx)
+                        }
                     }
-                }
-            }
-            tcb.SyscallCont.WaitNetRecv(sockIdx, bufVa, maxLen) {
-                if core.net.hasRxOrEof(int(sockIdx)) {
-                    let got = socketReadNoPark(core, pm, t, int(sockIdx), bufVa, u64(maxLen))
-                    core.wakeTask(t, got)
-                    clearLocalSockPeerLease(core, int(sockIdx))
-                }
-            }
-            tcb.SyscallCont.WaitNetRecvFrom(sockIdx, bufVa, maxLen, addrVa, addrLenVa) {
-                if core.net.hasRxOrEof(int(sockIdx)) {
-                    let got = tryCompleteUdpRecvFrom(core, pm, t, int(sockIdx), bufVa, u64(maxLen), addrVa, addrLenVa)
-                    core.wakeTask(t, got)
-                }
-            }
-            tcb.SyscallCont.WaitNetRecvMsg(sockIdx, msgVa, msgFlags) {
-                let _unused = msgFlags
-                if core.net.hasRxOrEof(int(sockIdx)) {
-                    let got = tryCompleteRecvMsg(core, pm, t, int(sockIdx), msgVa, msgFlags)
-                    core.wakeTask(t, got)
-                    clearLocalSockPeerLease(core, int(sockIdx))
                 }
             }
             else {}
@@ -3926,39 +3843,19 @@ pub fn sysEventfd(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, initv
     return u64(fd)
 }
 
-fn completeEventFdWaiter(
-    core: mut &tcb.CoreLocal,
-    pm: arch.PhysMapper,
-    t: int,
-    eIdx: int,
-    userBufVa: u64
-) {
-    if !core.eventfds[eIdx].used {
-        core.wakeTask(t, ~u64(8)) // -EBADF
-    } else if core.eventfds[eIdx].counter > 0 {
-        let isSem      = (core.eventfds[eIdx].flags & 1) != 0
-        let oldCounter = core.eventfds[eIdx].counter
-        let val: u64   = if isSem { 1 } else { oldCounter }
-        core.eventfds[eIdx].counter = if isSem { oldCounter - 1 } else { 0 }
-        var outBuf: [8]byte = [0; 8]
-        ring.putU64LE(mut &outBuf, 0, val)
-        core.clearCont(t)
-        if uaccess.copyToUser(mut &core.pool, pm, core.tcbPtr(t)[0].regs.cr3, userBufVa, &outBuf) {
-            core.tcbPtr(t)[0].regs.rax = u64(8)
-        } else {
-            core.eventfds[eIdx].counter = oldCounter
-            core.tcbPtr(t)[0].regs.rax = ~u64(13) // -EFAULT
-        }
-        core.enqueueReadySlot(u16(t))
-        if core.eventfds[eIdx].counter == 0 {
-            clearEpollEdgeByEventFd(core, pm, eIdx, 1)
-        }
-        fdops.notifyEventFdEpoll(core, pm, eIdx)
-    }
-}
-
-pub fn serviceEventFdWaiters(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, targetEfdIdx: int) {
+pub fn serviceEventFdWaiters(core: mut &tcb.CoreLocal, _pm: arch.PhysMapper, targetEfdIdx: int) {
     if !core.hasWaiters(tcb.WAIT_CAT_EFD) { return }
+    if targetEfdIdx >= 0 {
+        let eIdx = targetEfdIdx & tcb.EVENTFD_MASK
+        if !core.eventfds[eIdx].used || core.eventfds[eIdx].counter > 0 {
+            let isSem = (core.eventfds[eIdx].flags & 1) != 0
+            let maxW = if !core.eventfds[eIdx].used { 0 } else if isSem {
+                if core.eventfds[eIdx].counter > 256 { 256 } else { int(core.eventfds[eIdx].counter) }
+            } else { 1 }
+            core.wakeReplayWaiters(tcb.WAIT_CAT_EFD, tcb.REPLAY_EVENTFD, u32(eIdx), maxW)
+        }
+        return
+    }
     var nextT = core.nextWaitingSlot(0)
     while nextT >= 0 {
         let t = nextT
@@ -3968,16 +3865,15 @@ pub fn serviceEventFdWaiters(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, targ
             tcb.TaskState.Waiting { isWaiting = true }
             else {}
         }
-        if !isWaiting {
-            continue
-        }
+        if !isWaiting { continue }
         match core.tcbPtr(t)[0].cont {
-            tcb.SyscallCont.WaitEventFd(efdIdx, userBufVa) {
-                let eIdx = int(efdIdx) & tcb.EVENTFD_MASK
-                if targetEfdIdx >= 0 && eIdx != targetEfdIdx {
-                    continue
+            tcb.SyscallCont.WaitReplay(cat, _, objId) {
+                if cat == byte(tcb.WAIT_CAT_EFD) {
+                    let eIdx = int(objId) & tcb.EVENTFD_MASK
+                    if !core.eventfds[eIdx].used || core.eventfds[eIdx].counter > 0 {
+                        core.wakeReplay(t)
+                    }
                 }
-                completeEventFdWaiter(core, pm, t, eIdx, userBufVa)
             }
             else {}
         }
@@ -4039,9 +3935,13 @@ pub fn checkWaitMuxTask(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, t: int, n
                 core.wakeTask(t, if res < 0 { 0 -% u64(-res) } else { u64(res) })
             }
         }
-        tcb.SyscallCont.WaitEventFd(efdIdx, userBufVa) {
-            let eIdx = int(efdIdx) & tcb.EVENTFD_MASK
-            completeEventFdWaiter(core, pm, t, eIdx, userBufVa)
+        tcb.SyscallCont.WaitReplay(cat, _, objId) {
+            if cat == byte(tcb.WAIT_CAT_EFD) {
+                let eIdx = int(objId) & tcb.EVENTFD_MASK
+                if !core.eventfds[eIdx].used || core.eventfds[eIdx].counter > 0 {
+                    core.wakeReplay(t)
+                }
+            }
         }
         else {}
     }

@@ -598,6 +598,8 @@ lxl_resume_tcb:
     je lxl_do_svm_vmrun
     cmp rsi, 5
     je lxl_drain_and_resume
+    cmp rsi, 6
+    je lxl_replay_syscall
     mov qword ptr [rdi + CL_ACTIVE_TCB], rsi
 
     mov ecx, dword ptr [rdi + CL_PENDING_INVLPG_CNT]
@@ -888,6 +890,15 @@ lxl_drain_and_resume:
     xor r9d, r9d
     and rsp, -16
     call onUserFault
+
+.align 16
+lxl_replay_syscall:
+    cli
+    mov rsp, qword ptr [rdi + CL_KERNEL_RSP]
+    mov rsi, qword ptr [rdi + CL_TX_RING_PTR]
+    mov rdx, qword ptr [rdi + CL_RX_RING_PTR]
+    and rsp, -16
+    call onSyscallTrap
 
 .global lxl_do_mwait_idle
 .align 16

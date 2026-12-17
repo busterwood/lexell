@@ -91,12 +91,11 @@ pub fn bspMain(
     c14: &ring.FutexRequeueNotifyCmd,
     c15: &ring.FutexCancelCmd,
     c16: &ring.GetRobustReqCmd,
-    c17: &ring.GetRobustAckCmd,
+    c17: &ring.RpcAckCmd,
     c18: &ring.ThreadExitedCmd,
     c19: &ring.TlbShootdownCmd,
     c20: &ring.TlbAckCmd,
     c21: &ring.CloneThreadReqCmd,
-    c22: &ring.CloneThreadAckCmd,
     c23: &ring.HotswapCoreCmd,
     c24: &ring.HotswapAckCmd,
     c25: &ring.VfioIrqCmd,
@@ -115,8 +114,8 @@ pub fn bspMain(
         c01.physSrc + c02.coroPtr + c03.page0Phys + c04.handoffPhys +
         c07.physAddr + c08.physAddr + c09.physAddr1 + u64(c10.tcbIdx) + c11.physAddr2 +
         c12.physAddr + u64(c13.callerTcbIdx) + c14.physAddr2 + u64(c15.tcbIdx) +
-        u64(c16.callerSlot) + c17.head + c18.cr3 + c19.cr3 + c20.epoch +
-        c21.childRsp + c22.result + c23.enterRip + u64(c24.coreId) + u64(c25.vec) +
+        u64(c16.callerSlot) + c17.status + c18.cr3 + c19.cr3 + c20.epoch +
+        c21.childRsp + c23.enterRip + u64(c24.coreId) + u64(c25.vec) +
         c26.cr3 + c27.retRax
 }
 """
@@ -180,14 +179,23 @@ ABI_SPECS = [
         "f_waitSeq": 4,
     }),
     ("GetRobustReqCmd", "ring_GetRobustReqCmd", None, 48, {}),
-    ("GetRobustAckCmd", "ring_GetRobustAckCmd", None, 48, {}),
+    ("RpcAckCmd", "ring_RpcAckCmd", 48, 48, {
+        "f_seq": 0,
+        "f_callerSlot": 4,
+        "f_kind": 6,
+        "f_flags": 7,
+        "f_status": 8,
+        "f_aux0": 16,
+        "f_aux1": 24,
+        "f_aux2": 32,
+        "f_aux3": 40,
+    }),
     ("ThreadExitedCmd", "ring_ThreadExitedCmd", None, 48, {}),
     ("TlbShootdownCmd", "ring_TlbShootdownCmd", None, 48, {}),
     ("TlbAckCmd", "ring_TlbAckCmd", None, 48, {
         "f_epoch": 0,
     }),
     ("CloneThreadReqCmd", "ring_CloneThreadReqCmd", None, 48, {}),
-    ("CloneThreadAckCmd", "ring_CloneThreadAckCmd", None, 48, {}),
     ("HotswapCoreCmd", "ring_HotswapCoreCmd", None, 48, {}),
     ("HotswapAckCmd", "ring_HotswapAckCmd", None, 48, {}),
     ("VfioIrqCmd", "ring_VfioIrqCmd", None, 48, {
