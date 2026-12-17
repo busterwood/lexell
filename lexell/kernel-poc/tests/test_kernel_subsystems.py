@@ -1954,10 +1954,12 @@ fn runStep21(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, kernelCr3Phys: u64)
 }
 
 fn runStep22(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, kernelCr3Phys: u64): i32 {
-    // H1B Host: Tcb 256-FD overflow frame alloc/clone/free + EpollInst 256-watch frame zero-leak
+    // H1B Host: Unified 2-tier FD table (inline 0..31 -> TgidFdTable >= 32) clone/demote/free + EpollInst 256-watch zero-leak
     let baseLive = core0.pool.livePages()
-    core0.tcbs()[0].extraFdsPhys = u64(0)
-    core0.tcbs()[1].extraFdsPhys = u64(0)
+    core0.tcbs()[0].fdTableL0Phys = u64(0)
+    core0.tcbs()[0].fdMetaL0Phys  = u64(0)
+    core0.tcbs()[1].fdTableL0Phys = u64(0)
+    core0.tcbs()[1].fdMetaL0Phys  = u64(0)
     for f in 0..tcb.INLINE_FDS {
         core0.tcbs()[0].fds[f] = tcb.emptyFd()
         core0.tcbs()[1].fds[f] = tcb.emptyFd()
@@ -1967,30 +1969,30 @@ fn runStep22(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, kernelCr3Phys: u64)
     if !core0.setFd(pm, 0, 5, tcb.FdEntry{kind: tcb.FD_DEV_NULL, flags: 0, targetIdx: 0, offset: 0}) {
         return 2201
     }
-    if core0.tcbs()[0].extraFdsPhys != 0 || core0.pool.livePages() != baseLive { return 2202 }
+    if core0.tcbs()[0].fdTableL0Phys != 0 || core0.pool.livePages() != baseLive { return 2202 }
     let _c5 = core0.setFd(pm, 0, 5, tcb.emptyFd())
 
-    // 2. Overflow FD (>= 32) allocates exactly 1 lazy 4 KiB frame
+    // 2. Overflow FD (>= 32) promotes directly to TgidFdTable (tL0 + mL0 + tL1[0] + mL1[0] = 4 frames)
     if !core0.setFd(pm, 0, 200, tcb.FdEntry{kind: tcb.FD_DEV_ZERO, flags: 2, targetIdx: 77, offset: 1234}) {
         return 2203
     }
-    if core0.tcbs()[0].extraFdsPhys == 0 || core0.pool.livePages() != baseLive + 1 { return 2204 }
+    if core0.tcbs()[0].fdTableL0Phys == 0 || core0.pool.livePages() != baseLive + 4 { return 2204 }
     let g200 = core0.getFd(pm, 0, 200)
     if g200.kind != tcb.FD_DEV_ZERO || g200.targetIdx != 77 || g200.offset != 1234 { return 2205 }
 
-    // 3. cloneExtraFds clones overflow frame + freeExtraFds frees cleanly
+    // 3. cloneExtraFds clones TgidFdTable + freeExtraFds frees cleanly
     if !core0.cloneExtraFds(pm, 1, 0) { return 2206 }
-    if core0.tcbs()[1].extraFdsPhys == 0 || core0.tcbs()[1].extraFdsPhys == core0.tcbs()[0].extraFdsPhys { return 2207 }
-    if core0.pool.livePages() != baseLive + 2 { return 2208 }
+    if core0.tcbs()[1].fdTableL0Phys == 0 || core0.tcbs()[1].fdTableL0Phys == core0.tcbs()[0].fdTableL0Phys { return 2207 }
+    if core0.pool.livePages() != baseLive + 8 { return 2208 }
     let c200 = core0.getFd(pm, 1, 200)
     if c200.kind != tcb.FD_DEV_ZERO || c200.targetIdx != 77 || c200.offset != 1234 { return 2209 }
     core0.freeExtraFds(pm, 1)
-    if core0.tcbs()[1].extraFdsPhys != 0 || core0.pool.livePages() != baseLive + 1 { return 2210 }
+    if core0.tcbs()[1].fdTableL0Phys != 0 || core0.pool.livePages() != baseLive + 4 { return 2210 }
 
-    // 4. maybeFreeExtraFdsIfEmpty reclaims frame when all >= 32 FDs are cleared
+    // 4. maybeFreeExtraFdsIfEmpty demotes back to inline and reclaims frames when all >= 32 FDs are cleared
     let _ = core0.setFd(pm, 0, 200, tcb.emptyFd())
     core0.maybeFreeExtraFdsIfEmpty(pm, 0)
-    if core0.tcbs()[0].extraFdsPhys != 0 || core0.pool.livePages() != baseLive { return 2211 }
+    if core0.tcbs()[0].fdTableL0Phys != 0 || core0.pool.livePages() != baseLive { return 2211 }
 
     // 5. Open 200 FDs + EpollInst 256-watch frame + 180 epoll watches + closeAllFds zero-leak
     let uCr3 = match vm.newUserPml4(mut &core0.pool, pm, kernelCr3Phys) { Ok(c) { c } Err(_) { return 2212 } }
@@ -2020,7 +2022,7 @@ fn runStep22(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, kernelCr3Phys: u64)
     fdops.closeAllFds(mut &core0, pm, 0)
     let _uf = vm.freeUserAddressSpace(mut &core0.pool, pm, uCr3)
     core0.tcbs()[0].regs.cr3 = u64(0)
-    if core0.tcbs()[0].extraFdsPhys != 0 || core0.epollValid(eIdx) || core0.epollWatchActive != 0 || core0.epollWatchDirPhys != 0 {
+    if core0.tcbs()[0].fdTableL0Phys != 0 || core0.epollValid(eIdx) || core0.epollWatchActive != 0 || core0.epollWatchDirPhys != 0 {
         return 2220
     }
     if core0.pool.livePages() != baseLive { return 2221 }

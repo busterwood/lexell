@@ -59,6 +59,7 @@ pub fn bspMain(
     q: &vfio.VfioDeviceInfo,
     r: &vfio.VfioFaultInfo,
     s: &lexfs.LexFsShmHdr,
+    wt: &tcb.WaitTracker,
     t: &tcb.EpollWatchNode,
     t2: &tcb.EpollInst,
     u: &pty.PtySlot,
@@ -437,6 +438,7 @@ ABI_SPECS = [
         "f_pathScratchPhys": 1056,
         "f_lockedInoBloom": 1064,
         "f_coldVa": 1096,
+        "f_waits": 1152,
     }),
     ("CoreColdState", "cold_CoreColdState", None, 32768, {
         "f_ffdc": 0,
@@ -458,6 +460,13 @@ ABI_SPECS = [
         "f_execDirIno": 128,
         "f_execDirGen": 144,
         "f_dataInoBits": 192,
+    }),
+    ("WaitTracker", "tcb_WaitTracker", 64, 64, {
+        "f_counts": 0,
+        "f_totalWaiting": 20,
+        "f_highWaiting": 22,
+        "f_reserved": 24,
+        "f_mask": 32,
     }),
     ("TcpSocket", "net_TcpSocket", None, 128, {}),
     ("VfsNode", "vfs_VfsNode", None, 128, {}),
@@ -788,6 +797,17 @@ def main() -> int:
                 body = m_struct.group(1)
                 if "(*" in body or "lxl_clo" in body:
                     raise RuntimeError(f"Task A3 violation: raw fn ptr/closure in {suffix}:\n{body}")
+
+        # Verify WaitTracker choke-point invariant: zero direct `.cont =` writes outside kernel/tcb.lxl
+        for lxl_path in sorted((Path(__file__).resolve().parent.parent / "kernel").glob("*.lxl")):
+            if lxl_path.name == "tcb.lxl":
+                continue
+            for lineno, line in enumerate(lxl_path.read_text().splitlines(), 1):
+                if re.search(r"\.cont\s*=", line):
+                    raise RuntimeError(
+                        f"WaitTracker violation: direct `.cont =` write in {lxl_path.name}:{lineno}; "
+                        f"use core.setCont/clearCont/parkTask/wakeTask instead:\n  {line.strip()}"
+                    )
 
         assertions.append(
             '__attribute__((section(".abi_sizes"), used)) '

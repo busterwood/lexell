@@ -216,7 +216,6 @@ pub const TCB_MASK = 255
 pub const MAX_FUTEX_WAITERS = 256
 
 pub const INLINE_FDS        = 32
-pub const LEGACY_MAX_FDS    = 544
 pub const MAX_FDS           = 65536
 pub const TGID_FD_L0_SLOTS  = 128
 pub const TGID_FD_L1_SLOTS  = 512
@@ -439,6 +438,51 @@ pub type SyscallCont = value closed {
     WaitRemoteProc { dstCore: byte; phase: byte; handoffPhys: u64 }
 }
 
+pub const WAIT_CAT_OTHER: int   = 0
+pub const WAIT_CAT_NET: int     = 1
+pub const WAIT_CAT_MUX: int     = 2
+pub const WAIT_CAT_EFD: int     = 3
+pub const WAIT_CAT_TIMER: int   = 4
+pub const WAIT_CAT_PIPE: int    = 5
+pub const WAIT_CAT_TTY: int     = 6
+pub const WAIT_CAT_PTY: int     = 7
+pub const WAIT_CAT_TIMERFD: int = 8
+pub const WAIT_CAT_CHILD: int   = 9
+
+pub type WaitTracker = extern value record {
+    pub counts: [10]u16        // +0..19: live waiter counts by WAIT_CAT_*
+    pub totalWaiting: u16      // +20..21: total tasks with non-None SyscallCont
+    pub highWaiting: u16       // +22..23: waiting tasks with slot >= 256
+    pub reserved: u64          // +24..31
+    pub mask: [4]u64           // +32..63: 256-bit mask of waiting TCB slots 0..255
+}
+
+pub fn contWaitCat(cont: SyscallCont): int {
+    match cont {
+        SyscallCont.None { return -1 }
+        SyscallCont.WaitNetConnect(_) { return WAIT_CAT_NET }
+        SyscallCont.WaitNetAccept(_, _, _) { return WAIT_CAT_NET }
+        SyscallCont.WaitNetSend(_, _, _) { return WAIT_CAT_NET }
+        SyscallCont.WaitNetRecv(_, _, _) { return WAIT_CAT_NET }
+        SyscallCont.WaitNetRecvFrom(_, _, _, _, _) { return WAIT_CAT_NET }
+        SyscallCont.WaitNetRecvMsg(_, _, _) { return WAIT_CAT_NET }
+        SyscallCont.WaitPoll(_, _, _) { return WAIT_CAT_MUX }
+        SyscallCont.WaitSelect(_, _, _, _, _) { return WAIT_CAT_MUX }
+        SyscallCont.WaitEpoll(_, _, _, _) { return WAIT_CAT_MUX }
+        SyscallCont.WaitEventFd(_, _) { return WAIT_CAT_EFD }
+        SyscallCont.SleepUntil(_) { return WAIT_CAT_TIMER }
+        SyscallCont.WaitFutex(_, _, _, _) { return WAIT_CAT_TIMER }
+        SyscallCont.WaitPipeRead(_, _, _) { return WAIT_CAT_PIPE }
+        SyscallCont.WaitPipeWrite(_, _, _, _) { return WAIT_CAT_PIPE }
+        SyscallCont.WaitSerialRead(_, _) { return WAIT_CAT_TTY }
+        SyscallCont.WaitPtyRead(_, _, _, _) { return WAIT_CAT_PTY }
+        SyscallCont.WaitPtyWrite(_, _, _, _, _) { return WAIT_CAT_PTY }
+        SyscallCont.WaitTimerFd(_, _) { return WAIT_CAT_TIMERFD }
+        SyscallCont.WaitChild(_, _) { return WAIT_CAT_CHILD }
+        else { return WAIT_CAT_OTHER }
+    }
+}
+
 pub const EPOLL_LASTEV_DISARMED: byte = 0x80
 pub const SOCK_EPOLL_EXTRA_SLOTS: int = 256
 
@@ -572,7 +616,7 @@ pub type Tcb = extern value record {
     pub alarmTick: u64
     pub alarmIntervalTicks: u64
     pub caps: u64
-    pub extraFdsPhys: u64
+    pub padExtraFds: u64
     pub memLimitPages: u32
     pub memUsedPages: u32
     pub uid: u32
@@ -797,6 +841,7 @@ pub type CoreLocal = extern value record {
     pub mod1Size: u64
     pub mod2Vaddr: u64
     pub mod2Size: u64
+    pub waits: WaitTracker         // +1152..1215 (64 B = 1 exact cache line in Page 0)
     pub mod3Vaddr: u64
     pub mod3Size: u64
     pub daemonTaskCount: u16
@@ -1698,6 +1743,89 @@ pub fn (c: mut &CoreLocal) clearPipePeerLease(pIdx: int, peerIsWriter: bool) {
     c.eevdfClearLeaseDonation(u16(pSlot))
 }
 
+pub fn (c: &CoreLocal) hasWaiters(cat: int): bool {
+    return c.waits.counts[cat] != 0
+}
+
+pub fn (c: &CoreLocal) nextWaitingSlot(from: int): int {
+    var s = from
+    if s < 256 {
+        var w = s >> 6
+        var m = c.waits.mask[w] & (~u64(0) << (s & 63))
+        while true {
+            if m != 0 {
+                return (w << 6) + int(m.trailingZeros())
+            }
+            w += 1
+            if w >= 4 { break }
+            m = c.waits.mask[w]
+        }
+        s = 256
+    }
+    if c.waits.highWaiting == 0 { return -1 }
+    let end = c.tcbLoopEnd()
+    while s < end {
+        if contWaitCat(c.tcbPtrRo(s)[0].cont) >= 0 { return s }
+        s += 1
+    }
+    return -1
+}
+
+pub fn (c: mut &CoreLocal) syncMuxWaiterCount() {
+    let total = u32(c.waits.counts[WAIT_CAT_MUX]) + u32(c.waits.counts[WAIT_CAT_NET]) + u32(c.proxyWaiterCount)
+    if c.muxWaiterCount != total {
+        arch.storeReleaseU32(mut &c.muxWaiterCount, total)
+    }
+}
+
+pub fn (c: mut &CoreLocal) setCont(idx: int, next: SyscallCont) {
+    let oldCat = contWaitCat(c.tcbPtrRo(idx)[0].cont)
+    let newCat = contWaitCat(next)
+    if oldCat != newCat {
+        if oldCat >= 0 {
+            if c.waits.counts[oldCat] > 0 { c.waits.counts[oldCat] -= 1 }
+            if newCat < 0 {
+                if c.waits.totalWaiting > 0 { c.waits.totalWaiting -= 1 }
+                if idx < 256 {
+                    c.waits.mask[idx >> 6] &= ~(u64(1) << (idx & 63))
+                } else if c.waits.highWaiting > 0 {
+                    c.waits.highWaiting -= 1
+                }
+            }
+        }
+        if newCat >= 0 {
+            c.waits.counts[newCat] += 1
+            if oldCat < 0 {
+                c.waits.totalWaiting += 1
+                if idx < 256 {
+                    c.waits.mask[idx >> 6] |= (u64(1) << (idx & 63))
+                } else {
+                    c.waits.highWaiting += 1
+                }
+            }
+        }
+        if oldCat == WAIT_CAT_MUX || oldCat == WAIT_CAT_NET || newCat == WAIT_CAT_MUX || newCat == WAIT_CAT_NET {
+            c.syncMuxWaiterCount()
+        }
+    }
+    c.tcbPtr(idx)[0].cont = next
+}
+
+pub fn (c: mut &CoreLocal) clearCont(idx: int) {
+    c.setCont(idx, SyscallCont.None)
+}
+
+pub fn (c: mut &CoreLocal) parkTask(idx: int, next: SyscallCont) {
+    c.setCont(idx, next)
+    c.tcbPtr(idx)[0].state = TaskState.Waiting
+}
+
+pub fn (c: mut &CoreLocal) wakeTask(idx: int, rax: u64) {
+    c.setCont(idx, SyscallCont.None)
+    c.tcbPtr(idx)[0].regs.rax = rax
+    c.enqueueReadySlot(u16(idx))
+}
+
 pub fn (c: mut &CoreLocal) eevdfAccountTick(slot: u16, dtTicks: u64) {
     let s = int(slot)
     let enc = c.tcbPtrRo(s)[0].enclave
@@ -2149,27 +2277,18 @@ pub fn (c: mut &CoreLocal) ensureTgidFdTable(pm: arch.PhysMapper, leaderSlot: in
     c.tcbPtr(leaderSlot)[0].fdMetaL0Phys = mL0
     c.tcbPtr(leaderSlot)[0].leaderCore = c.coreId
     c.tcbPtr(leaderSlot)[0].fdLeaderIdx = u16(leaderSlot)
-    for f in 0..LEGACY_MAX_FDS {
-        var fe = emptyFd()
-        if f < INLINE_FDS {
-            fe = c.tcbPtrRo(leaderSlot)[0].fds[f]
-        } else if c.tcbPtrRo(leaderSlot)[0].extraFdsPhys != 0 {
-            let ex = pm.sliceMut[FdEntry](c.tcbPtrRo(leaderSlot)[0].extraFdsPhys, LEGACY_MAX_FDS - INLINE_FDS)
-            fe = ex[f - INLINE_FDS]
-        }
+    for f in 0..INLINE_FDS {
+        let fe = c.tcbPtrRo(leaderSlot)[0].fds[f]
         if fe.kind != FD_NONE {
-            let tw = (u64(1) << 48) | (u64(fe.kind) << 40) | (u64(c.coreId) << 32) | u64(fe.targetIdx)
+            let tw = ring.makeFdTarget(1, fe.kind, c.coreId, u32(fe.targetIdx))
             if !c.setTgidFd(pm, leaderSlot, f, tw, fe.flags, fe.offset) {
+                c.freeTgidFdTable(pm, leaderSlot)
                 return false
             }
         }
     }
     for f in 0..INLINE_FDS {
         c.tcbPtr(leaderSlot)[0].fds[f] = emptyFd()
-    }
-    if c.tcbPtrRo(leaderSlot)[0].extraFdsPhys != 0 {
-        c.pool.freeFrame(pm, c.tcbPtrRo(leaderSlot)[0].extraFdsPhys)
-        c.tcbPtr(leaderSlot)[0].extraFdsPhys = u64(0)
     }
     return true
 }
@@ -2220,17 +2339,10 @@ pub fn (c: &CoreLocal) getFd(pm: arch.PhysMapper, idx: int, fd: int): FdEntry {
         }
         return FdEntry{kind: byte((tw >> 40) & 0xff), flags: byte((tw >> 48) & 0xff), targetIdx: u16(tw & 0xffff), offset: 0}
     }
-    if fd >= LEGACY_MAX_FDS {
-        return emptyFd()
-    }
     if fd < INLINE_FDS {
         return c.tcbPtrRo(owner)[0].fds[fd]
     }
-    if c.tcbPtrRo(owner)[0].extraFdsPhys == 0 {
-        return emptyFd()
-    }
-    let extra = pm.sliceMut[FdEntry](c.tcbPtrRo(owner)[0].extraFdsPhys, LEGACY_MAX_FDS - INLINE_FDS)
-    return extra[fd - INLINE_FDS]
+    return emptyFd()
 }
 
 pub fn (c: &CoreLocal) hasOtherLexFsInodeFd(pm: arch.PhysMapper, idx: int, ino: u32, lid: byte): bool {
@@ -2273,16 +2385,6 @@ pub fn (c: &CoreLocal) hasOtherLexFsInodeFd(pm: arch.PhysMapper, idx: int, ino: 
             return true
         }
     }
-    let exPhys = c.tcbPtrRo(owner)[0].extraFdsPhys
-    if exPhys != 0 {
-        let ex = pm.sliceMut[FdEntry](exPhys, LEGACY_MAX_FDS - INLINE_FDS)
-        for f in 0..(LEGACY_MAX_FDS - INLINE_FDS) {
-            let fe = ex[f]
-            if (fe.kind == FD_LEXFS_FILE || fe.kind == FD_LEXFS_DIR) && u32(fe.targetIdx) == ino && ((fe.flags >> 5) & 7) == lid {
-                return true
-            }
-        }
-    }
     return false
 }
 
@@ -2293,9 +2395,7 @@ pub fn (c: &CoreLocal) fdChunkPresent(pm: arch.PhysMapper, idx: int, chunkIdx: i
     if l0Phys != 0 {
         return arch.loadAcquireU64(&pm.sliceMut[u64](l0Phys, TGID_FD_L0_SLOTS)[chunkIdx]) != 0
     }
-    if chunkIdx == 0 { return true }
-    if chunkIdx == 1 { return c.tcbPtrRo(owner)[0].extraFdsPhys != 0 }
-    return false
+    return chunkIdx == 0
 }
 
 pub fn (c: mut &CoreLocal) setFd(pm: arch.PhysMapper, idx: int, fd: int, entry: FdEntry): bool {
@@ -2304,7 +2404,7 @@ pub fn (c: mut &CoreLocal) setFd(pm: arch.PhysMapper, idx: int, fd: int, entry: 
     }
     let owner = c.fdOwner(idx)
     var l0Phys = c.tcbPtrRo(owner)[0].fdTableL0Phys
-    if l0Phys == 0 && fd >= LEGACY_MAX_FDS {
+    if l0Phys == 0 && fd >= INLINE_FDS {
         if entry.kind == FD_NONE { return true }
         if !c.ensureTgidFdTable(pm, owner) { return false }
         l0Phys = c.tcbPtrRo(owner)[0].fdTableL0Phys
@@ -2321,53 +2421,48 @@ pub fn (c: mut &CoreLocal) setFd(pm: arch.PhysMapper, idx: int, fd: int, entry: 
         } else if prevTw != 0 && byte((prevTw >> 40) & 0xff) == entry.kind && u16(prevTw & 0xffff) == entry.targetIdx {
             prevTw
         } else {
-            (u64(1) << 48) | (u64(entry.kind) << 40) | (u64(c.coreId) << 32) | u64(entry.targetIdx)
+            ring.makeFdTarget(1, entry.kind, c.coreId, u32(entry.targetIdx))
         }
         return c.setTgidFd(pm, owner, fd, tw, entry.flags, entry.offset)
     }
-    if fd >= LEGACY_MAX_FDS {
-        return false
-    }
-    if fd < INLINE_FDS {
-        c.tcbPtr(owner)[0].fds[fd] = entry
-        return true
-    }
-    if c.tcbPtrRo(owner)[0].extraFdsPhys == 0 {
-        if entry.kind == FD_NONE {
-            return true
-        }
-        match c.pool.allocZeroed(pm) {
-            Some(p) { c.tcbPtr(owner)[0].extraFdsPhys = p }
-            None    { return false }
-        }
-    }
-    let extra = pm.sliceMut[FdEntry](c.tcbPtrRo(owner)[0].extraFdsPhys, LEGACY_MAX_FDS - INLINE_FDS)
-    extra[fd - INLINE_FDS] = entry
+    c.tcbPtr(owner)[0].fds[fd] = entry
     return true
 }
 
 pub fn (c: mut &CoreLocal) freeExtraFds(pm: arch.PhysMapper, idx: int) {
-    if c.tcbPtrRo(idx)[0].extraFdsPhys != 0 {
-        c.pool.freeFrame(pm, c.tcbPtrRo(idx)[0].extraFdsPhys)
-        c.tcbPtr(idx)[0].extraFdsPhys = u64(0)
-    }
     if c.tcbPtrRo(idx)[0].fdTableL0Phys != 0 && !c.tcbPtrRo(idx)[0].isThread {
         c.freeTgidFdTable(pm, idx)
     }
 }
 
 pub fn (c: mut &CoreLocal) maybeFreeExtraFdsIfEmpty(pm: arch.PhysMapper, idx: int) {
-    if c.tcbPtrRo(idx)[0].extraFdsPhys == 0 {
+    let l0Phys = c.tcbPtrRo(idx)[0].fdTableL0Phys
+    if l0Phys == 0 || c.tcbPtrRo(idx)[0].isThread || c.tcbPtrRo(idx)[0].remoteLiveCount != 0 || c.sharedCr3Mask.any() {
         return
     }
-    let extra = pm.sliceMut[FdEntry](c.tcbPtrRo(idx)[0].extraFdsPhys, LEGACY_MAX_FDS - INLINE_FDS)
-    for i in 0..(LEGACY_MAX_FDS - INLINE_FDS) {
-        if extra[i].kind != FD_NONE {
-            return
+    let m0Phys = c.tcbPtrRo(idx)[0].fdMetaL0Phys
+    if m0Phys == 0 { return }
+    let l0 = pm.sliceMut[u64](l0Phys, TGID_FD_L0_SLOTS)
+    if l0[0] != 0 {
+        let l1_0 = pm.sliceMut[u64](l0[0], TGID_FD_L1_SLOTS)
+        for f in 0..INLINE_FDS {
+            if l1_0[f] != 0 && ring.fdTargetCore(l1_0[f]) != c.coreId {
+                return
+            }
         }
     }
-    c.pool.freeFrame(pm, c.tcbPtrRo(idx)[0].extraFdsPhys)
-    c.tcbPtr(idx)[0].extraFdsPhys = u64(0)
+    for d in 0..TGID_FD_L0_SLOTS {
+        if l0[d] == 0 { continue }
+        let l1 = pm.sliceMut[u64](l0[d], TGID_FD_L1_SLOTS)
+        let jStart = if d == 0 { INLINE_FDS } else { 0 }
+        for j in jStart..TGID_FD_L1_SLOTS {
+            if l1[j] != 0 { return }
+        }
+    }
+    for f in 0..INLINE_FDS {
+        c.tcbPtr(idx)[0].fds[f] = c.getFd(pm, idx, f)
+    }
+    c.freeTgidFdTable(pm, idx)
 }
 
 pub fn (c: &CoreLocal) getServiceCtx(pm: arch.PhysMapper, idx: int): ServiceCtx {
@@ -2853,20 +2948,6 @@ pub fn (c: mut &CoreLocal) cloneExtraFds(pm: arch.PhysMapper, dstIdx: int, srcId
     }
     for f in 0..INLINE_FDS {
         c.tcbPtr(dstIdx)[0].fds[f] = c.tcbPtrRo(srcIdx)[0].fds[f]
-    }
-    c.tcbPtr(dstIdx)[0].extraFdsPhys = u64(0)
-    if c.tcbPtrRo(srcIdx)[0].extraFdsPhys == 0 {
-        return true
-    }
-    let dstPhys = match c.pool.allocZeroed(pm) {
-        Some(p) { p }
-        None    { return false }
-    }
-    c.tcbPtr(dstIdx)[0].extraFdsPhys = dstPhys
-    let srcExtra = pm.sliceMut[FdEntry](c.tcbPtrRo(srcIdx)[0].extraFdsPhys, LEGACY_MAX_FDS - INLINE_FDS)
-    let dstExtra = pm.sliceMut[FdEntry](dstPhys, LEGACY_MAX_FDS - INLINE_FDS)
-    for i in 0..(LEGACY_MAX_FDS - INLINE_FDS) {
-        dstExtra[i] = srcExtra[i]
     }
     return true
 }
