@@ -3670,6 +3670,40 @@ fn handleFdProxyReq(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: ar
         fdops.closeResourceByKind(core, pm, byte(cmd.lenOrFlags & 0xff), u16(cmd.fdOrResId))
         return
     }
+    if fdOp == ring.FD_OP_CLOSE_FD {
+        let lSlot = int(cmd.arg3 & 0xffff)
+        let res = fdops.closeFd(core, pm, lSlot, int(cmd.fdOrResId))
+        if res == 0 && core.proxyWaiterCount > 0 { serviceProxyWaiters(core, txPeer, pm, core.ticks) }
+        return
+    }
+    if fdOp == ring.FD_OP_EPOLL_CTL_ASYNC {
+        let _uEp = syscall_net.proxyEpollCtl(core, pm, cmd.cr3, cmd.arg2, int(cmd.fdOrResId), u64(cmd.lenOrFlags), cmd.arg1, 0)
+        return
+    }
+    if fdOp == ring.FD_OP_SHUTDOWN_ASYNC {
+        let sIdx = int(cmd.fdOrResId)
+        if sIdx >= 0 && sIdx < core.net.sockLoopEnd() && core.net.sockPtrRo(sIdx)[0].state != net.SOCK_FREE {
+            let _uSh = syscall_net.sockShutdownCore(core, pm, sIdx, u64(cmd.lenOrFlags))
+        }
+        return
+    }
+    if fdOp == ring.FD_OP_SOCK_OPT {
+        let sIdx = int(cmd.fdOrResId)
+        if sIdx >= 0 && sIdx < core.net.sockLoopEnd() && core.net.sockPtrRo(sIdx)[0].state != net.SOCK_FREE {
+            let lvl = (cmd.lenOrFlags >> 16) & 0xffff
+            let opt = cmd.lenOrFlags & 0xffff
+            let val = u32(cmd.arg1 & 0xffff_ffff)
+            if lvl == 6 && opt == 1 {
+                core.net.setNoDelay(pm, sIdx, val != 0)
+            } else if lvl == 1 && opt == 15 {
+                let skOpt = core.net.sockPtrRo(sIdx)[0].sockKind
+                if skOpt != net.SOCK_KIND_UNIX && skOpt != net.SOCK_KIND_NETLINK && skOpt != net.SOCK_KIND_RAW {
+                    core.net.sockPtr(sIdx)[0].reusePort = if val != 0 { byte(1) } else { byte(0) }
+                }
+            }
+        }
+        return
+    }
     if fdOp == ring.FD_OP_ADD_REF {
         fdops.addResourceRefByKind(core, byte(cmd.lenOrFlags & 0xff), u16(cmd.fdOrResId))
         return
@@ -5066,6 +5100,9 @@ fn handleFdProxyAckMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm:
         else {}
     }
     if !matched { return }
+    if core.tcbPtrRo(callerSlot)[0].proxyWaitCore == msg.senderCore {
+        core.retireAsyncFdDirty(msg.senderCore, reqSeq)
+    }
     let bPhys = core.tcbPtrRo(callerSlot)[0].proxyBouncePhys
     if rOp == ring.FD_OP_LEXFS_REQ && bPhys != 0 && pm.sliceMut[lexfs.LexFsReq](bPhys, 1)[0].reqKind == lexfs.REQ_EXECVE {
         handleRemoteLexFsExecveAck(core, txPeer, pm, msg.senderCore, callerSlot, retRax, auxVal, uVa1, uVa2, bPhys)
@@ -6711,6 +6748,9 @@ fn tryHandleLightInboundMsg(
                         else {}
                     }
                     if matchW {
+                        if core.tcbPtrRo(slot)[0].proxyWaitCore == msg.senderCore {
+                            core.retireAsyncFdDirty(msg.senderCore, ack.seq)
+                        }
                         core.wakeTask(slot, ack.retRax)
                         return true
                     }
@@ -6789,6 +6829,7 @@ pub fn tryFastPollFdProxy(
                     if ack.seq == seq && int(ack.callerSlot) == idx && ack.auxVal == 0 && ack.retRax != ~u64(31) {
                         let _pop = rxC[0].tryPop()
                         clearFastRxEmptyFlags(core, tc, mut &rxC[0])
+                        core.retireAsyncFdDirty(targetCore, seq)
                         core.clearCont(idx)
                         core.tcbPtr(idx)[0].regs.rax = ack.retRax
                         return true
@@ -6842,6 +6883,7 @@ fn tryFastPollRpcAck(
                     if cmd.kind == rpcKind && cmd.seq == seq && int(cmd.callerSlot) == idx {
                         let _pop = rxC[0].tryPop()
                         clearFastRxEmptyFlags(core, tc, mut &rxC[0])
+                        core.retireAsyncFdDirty(targetCore, seq)
                         core.clearCont(idx)
                         outStatus = cmd.status
                         return true
@@ -8821,7 +8863,7 @@ pub fn finishTaskOnly(
     }
 }
 
-fn futexClockMs(core: &tcb.CoreLocal, isRealtime: bool): u64 {
+fn futexClockNs(core: &tcb.CoreLocal, isRealtime: bool): u64 {
     if core.pvclockActive != 0 && core.pvclockVcpuVa != 0 && !(isRealtime && core.wallClockSet != 0) {
         let pvNs = arch.readPvclockNsTsc(core.pvclockVcpuVa, core.lastTsc)
         if isRealtime && core.pvclockWallVa != 0 {
@@ -8829,11 +8871,10 @@ fn futexClockMs(core: &tcb.CoreLocal, isRealtime: bool): u64 {
             var wNs: u64  = 0
             arch.readPvclockWall(core.pvclockWallVa, mut &wSec, mut &wNs)
             if wSec != 0 {
-                return wSec * 1000 + (wNs + pvNs) / 1_000_000
+                return wSec * 1_000_000_000 + wNs + pvNs
             }
         }
-        let monoNs = if pvNs >= core.pvclockBootNs { pvNs - core.pvclockBootNs } else { 0 }
-        return monoNs / 1_000_000
+        return if pvNs >= core.pvclockBootNs { pvNs - core.pvclockBootNs } else { 0 }
     }
     var monoNs: u64 = 0
     if core.pvclockActive != 0 && core.pvclockVcpuVa != 0 {
@@ -8852,10 +8893,13 @@ fn futexClockMs(core: &tcb.CoreLocal, isRealtime: bool): u64 {
             adj = (int(monoNs - core.wallSlewBaseMonoNs) * int(core.wallSlewPpm)) / 1_000_000
         }
         let realNs = int(monoNs) + core.wallEpochOffsetNs + adj
-        let finalNs: u64 = if realNs >= 0 { u64(realNs) } else { monoNs }
-        return finalNs / 1_000_000
+        return if realNs >= 0 { u64(realNs) } else { monoNs }
     }
-    return monoNs / 1_000_000
+    return monoNs
+}
+
+fn futexClockMs(core: &tcb.CoreLocal, isRealtime: bool): u64 {
+    return futexClockNs(core, isRealtime) / 1_000_000
 }
 
 fn handleFutexDeath(
@@ -9012,17 +9056,41 @@ pub fn handleFutexOption(
             }
             let _u30 = core.syncTicksFromTsc()
             let nowTicks   = arch.loadAcquireU64(&core.ticks)
-            let secClamped = if tvSec > 10_000_000_000_000 { u64(10_000_000_000_000) } else { tvSec }
-            let ms         = secClamped * 1000 + (tvNsec + 999_999) / 1_000_000
             if cmd == FUTEX_WAIT {
                 if tvSec == 0 && tvNsec == 0 {
                     immediateTimeout = true
+                } else if tvSec == 0 && tvNsec < 1_000_000 &&
+                          core.hasTscDeadline != 0 && core.tscPerUs != 0 && core.lastTsc != 0 {
+                    let us = (tvNsec + 999) / 1000
+                    let targetTsc = (core.lastTsc +% us * core.tscPerUs) & u64(0x7fff_ffff_ffff_ffff)
+                    deadline = targetTsc | (u64(1) << 63)
                 } else {
+                    let secClamped = if tvSec > 10_000_000_000_000 { u64(10_000_000_000_000) } else { tvSec }
+                    let ms         = secClamped * 1000 + (tvNsec + 999_999) / 1_000_000
                     let waitMs = if ms == 0 { u64(1) } else { ms }
                     deadline = nowTicks +% waitMs
                     if deadline == 0 { deadline = 1 }
                 }
+            } else if tvSec < 18_000_000_000 {
+                let targetNs = tvSec * 1_000_000_000 + tvNsec
+                let curClkNs = futexClockNs(core, (a2 & FUTEX_CLOCK_REALTIME) != 0)
+                if targetNs <= curClkNs {
+                    immediateTimeout = true
+                } else {
+                    let deltaNs = targetNs - curClkNs
+                    if deltaNs < 1_000_000 && core.hasTscDeadline != 0 && core.tscPerUs != 0 && core.lastTsc != 0 {
+                        let us = (deltaNs + 999) / 1000
+                        let targetTsc = (core.lastTsc +% us * core.tscPerUs) & u64(0x7fff_ffff_ffff_ffff)
+                        deadline = targetTsc | (u64(1) << 63)
+                    } else {
+                        let deltaMs = (deltaNs + 999_999) / 1_000_000
+                        deadline = nowTicks +% deltaMs
+                        if deadline == 0 { deadline = 1 }
+                    }
+                }
             } else {
+                let secClamped = if tvSec > 10_000_000_000_000 { u64(10_000_000_000_000) } else { tvSec }
+                let ms         = secClamped * 1000 + (tvNsec + 999_999) / 1_000_000
                 let curClkMs = futexClockMs(core, (a2 & FUTEX_CLOCK_REALTIME) != 0)
                 if ms <= curClkMs {
                     immediateTimeout = true
