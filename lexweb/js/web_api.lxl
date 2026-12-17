@@ -177,6 +177,13 @@ const HF_URL_CAN_PARSE: int     = 69
 const HF_URL_PARSE: int         = 70
 const HF_REPORT_ERROR: int      = 71
 const HF_IMG_CTOR: int          = 72
+const HF_DOM_PARSER_CTOR: int   = 73
+const HF_DOM_PARSER_PARSE: int  = 74
+const HF_XML_SER_CTOR: int      = 75
+const HF_XML_SER_SER: int       = 76
+const HF_HOST_ITER: int         = 77
+const HF_TEXT_DEC_STREAM_CTOR: int = 78
+const HF_STREAM_ASYNC_ITER: int = 79
 const MAX_PERF_OBSERVERS: int   = 256
 const HF_WASM_EXPORT_BASE: int = 1000
 
@@ -206,6 +213,7 @@ type FetchResponseData = record {
     status: int
     statusText: str
     ok: bool
+    respType: str
     url: str
     headers: []HeaderPair
     bodyBytes: []byte
@@ -217,6 +225,7 @@ type StreamState = record {
     chunks: [][]byte
     cursor: int
     isClosed: bool
+    decodeText: bool
 }
 
 type XhrState = record {
@@ -448,6 +457,10 @@ type WebEnv = record {
     currentUrl: str
     origin: str
     layoutTree: Option[layout.LayoutTree]
+    vpW: float
+    vpH: float
+    scrollX: float
+    scrollY: float
     computedStyles: Option[cascade.StyleTable]
     lastStyledDoc: u32
     lastLayoutDoc: u32
@@ -486,6 +499,7 @@ type WebEnv = record {
     traversalInstalled: bool
     onDomRemoveFn: js_value.JsVal
     pendingDomRemovals: []DomRemoveNote
+    pendingSlotChanges: []u32
     fragNodes: FastMap[u32, bool]
 
     responses: []FetchResponseData
@@ -768,12 +782,95 @@ fn parseHtmlFragmentInto(
     env.stylesDirty = true
 }
 
+fn queueSlotId(env: mut &WebEnv, slotId: u32) {
+    if slotId == dom.NONE_NODE { return }
+    for i in 0..len(env.pendingSlotChanges) {
+        if env.pendingSlotChanges[i] == slotId { return }
+    }
+    append(mut &env.pendingSlotChanges, slotId)
+}
+
+fn findSlotInShadowByName(a: &dom.DomArena, shadowId: u32, wantName: &str): u32 {
+    var cur = a.nodes[int(shadowId)].firstChild
+    var guard = 0
+    while cur != dom.NONE_NODE && guard < 4096 {
+        guard += 1
+        if a.nodes[int(cur)].tagOrKind == dom.TAG_SLOT {
+            let sn = match a.getAttrByName(cur, "name") { Some(v) { v } None { "" } }
+            if sn == wantName { return cur }
+        }
+        let fc = a.nodes[int(cur)].firstChild
+        if fc != dom.NONE_NODE {
+            cur = fc
+        } else {
+            while cur != dom.NONE_NODE && cur != shadowId && a.nodes[int(cur)].nextSibling == dom.NONE_NODE {
+                cur = a.nodes[int(cur)].parent
+            }
+            if cur == shadowId || cur == dom.NONE_NODE { break }
+            cur = a.nodes[int(cur)].nextSibling
+        }
+    }
+    return dom.NONE_NODE
+}
+
+fn queueSlotChangesForMutation(env: mut &WebEnv, parentId: u32, addedId: u32, removedId: u32) {
+    if parentId == dom.NONE_NODE || int(parentId) >= len(env.arena.nodes) { return }
+    // Case 1: Light-DOM child added/removed directly on a shadow host
+    let sr = env.arena.getShadowRoot(parentId)
+    if sr != dom.NONE_NODE {
+        let ch = if addedId != dom.NONE_NODE { addedId } else { removedId }
+        if ch != dom.NONE_NODE && int(ch) < len(env.arena.nodes) {
+            let sname = if env.arena.isElement(ch) {
+                match env.arena.getAttrByName(ch, "slot") { Some(v) { v } None { "" } }
+            } else { "" }
+            let slotN = findSlotInShadowByName(&env.arena, sr, &sname)
+            if slotN != dom.NONE_NODE { queueSlotId(env, slotN) }
+        }
+    }
+    // Case 2: Subtree containing <slot> inserted inside a ShadowRoot
+    if addedId != dom.NONE_NODE && int(addedId) < len(env.arena.nodes) {
+        let rootId = dom.rootOfNode(&env.arena, parentId)
+        if rootId != dom.NONE_NODE && int(rootId) < len(env.arena.nodes) && env.arena.nodes[int(rootId)].tagOrKind == dom.KIND_SHADOW_ROOT {
+            let hostId = env.arena.nodes[int(rootId)].parent
+            if hostId != dom.NONE_NODE && env.arena.nodes[int(hostId)].firstChild != dom.NONE_NODE {
+                var cur = addedId
+                var guard = 0
+                while cur != dom.NONE_NODE && guard < 2048 {
+                    guard += 1
+                    if env.arena.nodes[int(cur)].tagOrKind == dom.TAG_SLOT {
+                        let sn = match env.arena.getAttrByName(cur, "name") { Some(v) { v } None { "" } }
+                        var hc = env.arena.nodes[int(hostId)].firstChild
+                        while hc != dom.NONE_NODE {
+                            let hs = if env.arena.isElement(hc) {
+                                match env.arena.getAttrByName(hc, "slot") { Some(v) { v } None { "" } }
+                            } else { "" }
+                            if hs == sn { queueSlotId(env, cur); break }
+                            hc = env.arena.nodes[int(hc)].nextSibling
+                        }
+                    }
+                    let fc = env.arena.nodes[int(cur)].firstChild
+                    if fc != dom.NONE_NODE {
+                        cur = fc
+                    } else {
+                        while cur != dom.NONE_NODE && cur != addedId && env.arena.nodes[int(cur)].nextSibling == dom.NONE_NODE {
+                            cur = env.arena.nodes[int(cur)].parent
+                        }
+                        if cur == addedId || cur == dom.NONE_NODE { break }
+                        cur = env.arena.nodes[int(cur)].nextSibling
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn recordChildListMut(env: mut &WebEnv, parentId: u32, addedId: u32, removedId: u32) {
     env.stylesDirty = true
     env.events.recordMutation(&env.arena, events.MutationRecord{
         kind: events.MUT_CHILD_LIST, targetId: parentId, addedNodeId: addedId,
         removedNodeId: removedId, attrNameId: dom.ATTR_NONE, oldValue: dom.emptySlice()
     })
+    queueSlotChangesForMutation(env, parentId, addedId, removedId)
 }
 
 fn recordAttrMut(env: mut &WebEnv, nodeId: u32, attrNameId: u16, oldVal: dom.StrSlice) {
@@ -1062,7 +1159,7 @@ const DP_INSERT_CELL: u16 = 35; const DP_DELETE_CELL: u16 = 36
 
 // 37..149: Hot DOM node / document / classList / style properties
 const DP_CORE_FIRST: u16 = 37
-const DP_CORE_NAMES: str = "__proto__|nodeType|nodeName|tagName|localName|prefix|namespaceURI|isConnected|nodeValue|data|length|className|classList|style|dataset|textContent|innerText|innerHTML|outerHTML|value|checked|disabled|hidden|width|height|shadowRoot|assignedSlot|host|mode|ownerDocument|parentNode|parentElement|firstChild|lastChild|nextSibling|previousSibling|firstElementChild|lastElementChild|nextElementSibling|previousElementSibling|children|childNodes|sheet|baseURI|content|shadowRootMode|shadowRootDelegatesFocus|shadowRootClonable|shadowRootSerializable|contentDocument|contentWindow|characterSet|charset|inputEncoding|compatMode|contentType|URL|documentURI|referrer|domain|forms|images|links|fonts|doctype|documentElement|head|body|implementation|styleSheets|readyState|cookie|location|currentScript|activeElement|defaultView|publicId|systemId|noModule|async|defer|text|tHead|tFoot|caption|tBodies|rows|cells|rowIndex|sectionRowIndex|elements|options|selectedIndex|defaultSelected|selected|htmlFor|httpEquiv|paused|muted|currentTime|duration|videoWidth|videoHeight|toggle|replace|item|toString|supports|cssText|getPropertyValue|setProperty|removeProperty|attributes|scrollLeft|scrollTop"
+const DP_CORE_NAMES: str = "__proto__|nodeType|nodeName|tagName|localName|prefix|namespaceURI|isConnected|nodeValue|data|length|className|classList|style|dataset|textContent|innerText|innerHTML|outerHTML|value|checked|disabled|hidden|width|height|shadowRoot|assignedSlot|host|mode|ownerDocument|parentNode|parentElement|firstChild|lastChild|nextSibling|previousSibling|firstElementChild|lastElementChild|nextElementSibling|previousElementSibling|children|childNodes|sheet|baseURI|content|shadowRootMode|shadowRootDelegatesFocus|shadowRootClonable|shadowRootSerializable|contentDocument|contentWindow|characterSet|charset|inputEncoding|compatMode|contentType|URL|documentURI|referrer|domain|forms|images|links|fonts|doctype|documentElement|head|body|implementation|styleSheets|readyState|cookie|location|currentScript|activeElement|defaultView|publicId|systemId|noModule|async|defer|text|tHead|tFoot|caption|tBodies|rows|cells|rowIndex|sectionRowIndex|elements|options|selectedIndex|defaultSelected|selected|htmlFor|httpEquiv|paused|muted|currentTime|duration|videoWidth|videoHeight|toggle|replace|item|toString|supports|cssText|getPropertyValue|setProperty|removeProperty|attributes|scrollLeft|scrollTop|scrollingElement"
 
 const DP_PROTO: u16 = 37; const DP_NODE_TYPE: u16 = 38; const DP_NODE_NAME: u16 = 39
 const DP_TAG_NAME: u16 = 40; const DP_LOCAL_NAME: u16 = 41; const DP_PREFIX: u16 = 42; const DP_NAMESPACE_URI: u16 = 43
@@ -1093,7 +1190,7 @@ const DP_DEF_SELECTED: u16 = 130; const DP_SELECTED: u16 = 131; const DP_HTML_FO
 const DP_PAUSED: u16 = 134; const DP_MUTED: u16 = 135; const DP_CURRENT_TIME: u16 = 136; const DP_DURATION: u16 = 137
 const DP_VIDEO_W: u16 = 138; const DP_VIDEO_H: u16 = 139
 const DP_TOGGLE: u16 = 140; const DP_REPLACE: u16 = 141; const DP_ITEM: u16 = 142; const DP_TO_STRING: u16 = 143; const DP_SUPPORTS: u16 = 144
-const DP_CSS_TEXT: u16 = 145; const DP_GET_PROP_VAL: u16 = 146; const DP_SET_PROP: u16 = 147; const DP_REM_PROP: u16 = 148; const DP_ATTRIBUTES: u16 = 149; const DP_SCROLL_LEFT: u16 = 150; const DP_SCROLL_TOP: u16 = 151
+const DP_CSS_TEXT: u16 = 145; const DP_GET_PROP_VAL: u16 = 146; const DP_SET_PROP: u16 = 147; const DP_REM_PROP: u16 = 148; const DP_ATTRIBUTES: u16 = 149; const DP_SCROLL_LEFT: u16 = 150; const DP_SCROLL_TOP: u16 = 151; const DP_SCROLLING_ELEM: u16 = 152
 
 // 160..244: All 85 DOM methods (all carry DP_FLAG_DOM_METHOD)
 const DP_METH_FIRST: u16 = 160
@@ -1616,9 +1713,16 @@ fn subtreeScrollExtent(tree: &layout.LayoutTree, bid: u32, maxR: mut &float, max
 }
 
 fn domNodePropGetOffset(env: mut &WebEnv, nodeId: u32, oi: int): js_value.JsVal {
+    if nodeId == env.htmlId && (oi == 2 || oi == 3) {
+        return roundCssInt(if oi == 2 { env.vpW } else { env.vpH })
+    }
     ensureLayout(env)
     match &env.layoutTree {
         Some(tree) {
+            if nodeId == env.htmlId && oi == 10 {
+                let h = if tree.contentHeight > env.vpH { tree.contentHeight } else { env.vpH }
+                return roundCssInt(h)
+            }
             let bid = env.arena.nodes[int(nodeId)].layoutBoxId
             if bid != layout.BOX_NONE && int(bid) < len(tree.boxes) {
                 let bx = tree.boxes[int(bid)]; let bd = nodeBorders(env, bx.styleId)
@@ -1757,7 +1861,7 @@ fn isDomCorePropForNode(kind: u16, isFrag: bool, raw: u16): bool {
     // ShadowRoot
     if isShadow { return dp == DP_HOST || dp == DP_MODE || dp == DP_INNER_HTML || dp == DP_ACTIVE_ELEM }
     // Document
-    if isDoc { return dp >= DP_CHARSET1 && dp <= DP_DEFAULT_VIEW }
+    if isDoc { return (dp >= DP_CHARSET1 && dp <= DP_DEFAULT_VIEW) || dp == DP_SCROLLING_ELEM }
     // Element
     if isElem {
         if dp == DP_TAG_NAME || dp == DP_LOCAL_NAME || dp == DP_PREFIX || dp == DP_NAMESPACE_URI ||
@@ -1959,6 +2063,9 @@ fn domNodePropGet(vm: mut &js_vm.JsVm, env: mut &WebEnv, nodeId: u32, propId: js
                 Some(v) { if js_value.isNumber(v) { return Ok(v) } }
                 None {}
             }
+            if nodeId == env.htmlId || nodeId == env.bodyId {
+                return Ok(js_value.valNum(if dp == DP_SCROLL_LEFT { env.scrollX } else { env.scrollY }))
+            }
             return Ok(js_value.valInt(i32(0)))
         }
         if dp == DP_PROTO {
@@ -2050,7 +2157,7 @@ fn domNodePropGet(vm: mut &js_vm.JsVm, env: mut &WebEnv, nodeId: u32, propId: js
                 let dt = findDirectChildByTag(&env.arena, nodeId, dom.KIND_DOCTYPE)
                 return Ok(if dt != dom.NONE_NODE { js_value.valDomNode(dt) } else { js_value.JS_NULL })
             }
-            if dp == DP_DOC_ELEM {
+            if dp == DP_DOC_ELEM || dp == DP_SCROLLING_ELEM {
                 if nodeId == env.docId && env.htmlId != dom.NONE_NODE && env.arena.nodes[int(env.htmlId)].parent == nodeId {
                     return Ok(js_value.valDomNode(env.htmlId))
                 }
@@ -2684,6 +2791,8 @@ fn dispatchJsEventOnNode(vm: mut &js_vm.JsVm, targetNodeId: u32, evObjVal: js_va
         putActiveEnv(envBox1)
         if stopped { break }
 
+        let stepRootMark = vm.pushTempRoot(if idlHandlerSlot != js_value.NO_IDX { js_value.valObj(idlHandlerSlot) } else { js_value.JS_UNDEF })
+        for mi in 0..len(matchedSlots) { let _r = vm.pushTempRoot(js_value.valObj(matchedSlots[mi])) }
         if idlHandlerSlot != js_value.NO_IDX {
             let hRes = invokeJsEventListener(vm, idlHandlerSlot, js_value.valDomNode(curNode), evObjVal)
             match hRes {
@@ -2722,6 +2831,7 @@ fn dispatchJsEventOnNode(vm: mut &js_vm.JsVm, targetNodeId: u32, evObjVal: js_va
             putActiveEnv(envBox3)
             match callRes { Ok(_) {} Err(exc) { thrownErr = Some(exc); break } }
         }
+        vm.popTempRootsTo(stepRootMark)
         if thrownErr.isSome() { break }
     }
 
@@ -3004,7 +3114,20 @@ fn domNodeMethodCallInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, nodeId: u32, dp
                 } else {
                     env.arena.queryByIdInScope(env.arena.nodes[int(nodeId)].treeScopeId, &idStr)
                 }
-                return Ok(if found != dom.NONE_NODE { js_value.valDomNode(found) } else { js_value.JS_NULL })
+                if found != dom.NONE_NODE && isNodeConnected(&env.arena, nodeId, found) {
+                    return Ok(js_value.valDomNode(found))
+                }
+                var cur = nextInSubtree(&env.arena, nodeId, nodeId)
+                while cur != dom.NONE_NODE {
+                    if env.arena.isElement(cur) {
+                        match env.arena.getAttr(cur, dom.ATTR_ID) {
+                            Some(sl) { if env.arena.sliceToStr(sl) == idStr { return Ok(js_value.valDomNode(cur)) } }
+                            None {}
+                        }
+                    }
+                    cur = nextInSubtree(&env.arena, nodeId, cur)
+                }
+                return Ok(js_value.JS_NULL)
             }
             if dp == DP_M_QS || dp == DP_M_QSA {
                 let sel = vm.valToStr(argAt(args, 0))
@@ -3129,6 +3252,18 @@ fn domNodeMethodCallInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, nodeId: u32, dp
                 let oldStr = if oldOpt.isSome() { env.arena.sliceToStr(oldSl) } else { "" }
                 env.arena.setAttrStr(nodeId, &aname, &aval)
                 if aid == dom.ATTR_ID || aid == dom.ATTR_CLASS { env.arena.propagateBloom(nodeId) }
+                if aname == "slot" {
+                    let par = env.arena.nodes[int(nodeId)].parent
+                    if par != dom.NONE_NODE {
+                        let sr = env.arena.getShadowRoot(par)
+                        if sr != dom.NONE_NODE {
+                            let sOld = findSlotInShadowByName(&env.arena, sr, &oldStr)
+                            if sOld != dom.NONE_NODE { queueSlotId(env, sOld) }
+                            let sNew = findSlotInShadowByName(&env.arena, sr, &aval)
+                            if sNew != dom.NONE_NODE { queueSlotId(env, sNew) }
+                        }
+                    }
+                }
                 recordAttrMut(env, nodeId, aid, oldSl)
                 enqueueCeAttr(env, nodeId, &aname, &oldStr, &aval, oldOpt.isSome(), true)
                 return Ok(js_value.JS_UNDEF)
@@ -3581,7 +3716,7 @@ fn domNodeMethodCallInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, nodeId: u32, dp
                         let bid = env.arena.nodes[int(nodeId)].layoutBoxId
                         if bid != u32(0) && int(bid) < len(tree.boxes) {
                             let rc = layout.boxRect(tree, bid)
-                            rx = rc.x; ry = rc.y; rw = rc.w; rh = rc.h
+                            rx = rc.x - env.scrollX; ry = rc.y - env.scrollY; rw = rc.w; rh = rc.h
                         } else {
                             rw = parseAttrFloatOr(&env.arena, nodeId, "width", 0.0f)
                             rh = parseAttrFloatOr(&env.arena, nodeId, "height", 0.0f)
@@ -3611,15 +3746,16 @@ fn domNodeMethodCallInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, nodeId: u32, dp
                         let bid = env.arena.nodes[int(nodeId)].layoutBoxId
                         if bid != u32(0) && int(bid) < len(tree.boxes) {
                             let rc = layout.boxRect(tree, bid)
+                            let cx = rc.x - env.scrollX; let cy = rc.y - env.scrollY
                             let o = vm.heap.newPlainObj(vm.objectProtoIdx)
-                            vm.heap.setProp(o, vm.heap.internProp("x"), js_value.valNum(rc.x))
-                            vm.heap.setProp(o, vm.heap.internProp("y"), js_value.valNum(rc.y))
+                            vm.heap.setProp(o, vm.heap.internProp("x"), js_value.valNum(cx))
+                            vm.heap.setProp(o, vm.heap.internProp("y"), js_value.valNum(cy))
                             vm.heap.setProp(o, vm.heap.internProp("width"), js_value.valNum(rc.w))
                             vm.heap.setProp(o, vm.heap.internProp("height"), js_value.valNum(rc.h))
-                            vm.heap.setProp(o, vm.heap.internProp("top"), js_value.valNum(rc.y))
-                            vm.heap.setProp(o, vm.heap.internProp("left"), js_value.valNum(rc.x))
-                            vm.heap.setProp(o, vm.heap.internProp("right"), js_value.valNum(rc.x + rc.w))
-                            vm.heap.setProp(o, vm.heap.internProp("bottom"), js_value.valNum(rc.y + rc.h))
+                            vm.heap.setProp(o, vm.heap.internProp("top"), js_value.valNum(cy))
+                            vm.heap.setProp(o, vm.heap.internProp("left"), js_value.valNum(cx))
+                            vm.heap.setProp(o, vm.heap.internProp("right"), js_value.valNum(cx + rc.w))
+                            vm.heap.setProp(o, vm.heap.internProp("bottom"), js_value.valNum(cy + rc.h))
                             append(mut &vm.heap.objects[int(arr)].elements, js_value.valObj(o))
                         }
                     }
@@ -4264,10 +4400,10 @@ fn doFetchIntoResponseOpts(
                         append(mut &hdrs, HeaderPair{name: "content-type", value: env.aux[0].blobs[bid].mimeType.clone()})
                     }
                     let streamId = len(env.streams)
-                    append(mut &env.streams, StreamState{chunks: splitIntoStreamChunks(&bodyBytes, false), cursor: 0, isClosed: true})
+                    append(mut &env.streams, StreamState{chunks: splitIntoStreamChunks(&bodyBytes, false), cursor: 0, isClosed: true, decodeText: false})
                     let respId = len(env.responses)
                     append(mut &env.responses, FetchResponseData{
-                        status: 200, statusText: "OK", ok: true, url: reqUrl.clone(),
+                        status: 200, statusText: "OK", ok: true, respType: "basic", url: reqUrl.clone(),
                         headers: hdrs, bodyBytes: bodyBytes, bodyStreamId: streamId, used: false
                     })
                     return Ok(allocHostObjEnv(vm, env, HOST_RESPONSE, respId))
@@ -4294,12 +4430,20 @@ fn doFetchIntoResponseOpts(
             let streamId = len(env.streams)
             append(mut &env.streams, StreamState{
                 chunks: splitIntoStreamChunks(&bodyBytes, isSse),
-                cursor: 0, isClosed: true
+                cursor: 0, isClosed: true, decodeText: false
             })
+            let reqOrig = originOfUrl(&resolved)
+            let rType = if reqOrig == env.origin || len(reqOrig) == 0 {
+                "basic"
+            } else if opts.mode == net_broker.MODE_NO_CORS {
+                "opaque"
+            } else {
+                "cors"
+            }
             let respId = len(env.responses)
             append(mut &env.responses, FetchResponseData{
                 status: res.status, statusText: statusTextForCode(res.status),
-                ok: res.status >= 200 && res.status < 300, url: resolved,
+                ok: res.status >= 200 && res.status < 300, respType: rType, url: resolved,
                 headers: hdrs, bodyBytes: bodyBytes, bodyStreamId: streamId, used: false
             })
             return Ok(allocHostObjEnv(vm, env, HOST_RESPONSE, respId))
@@ -4862,6 +5006,8 @@ fn domPropGetInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, auxIdx: u32, propId: j
         if pname == "ok" { return Ok(js_value.valBool(env.responses[id].ok)) }
         if pname == "status" { return Ok(js_value.valInt(i32(env.responses[id].status))) }
         if pname == "statusText" { return Ok(vm.heap.newStr(&env.responses[id].statusText)) }
+        if pname == "type" { return Ok(vm.heap.newStr(&env.responses[id].respType)) }
+        if pname == "redirected" { return Ok(js_value.JS_FALSE) }
         if pname == "url" { return Ok(vm.heap.newStr(&env.responses[id].url)) }
         if pname == "bodyUsed" { return Ok(js_value.valBool(env.responses[id].used)) }
         if pname == "headers" { return Ok(allocHostObjEnv(vm, env, HOST_HEADERS, id)) }
@@ -5455,11 +5601,14 @@ fn domMethodHook(vm: mut &js_vm.JsVm, auxIdx: u32, propId: js_value.PropId, args
             if len(dupErr) > 0 {
                 return Err(makeDomException(vm, "NotSupportedError", "Failed to execute 'define' on 'CustomElementRegistry': " + dupErr, 9))
             }
+            let rmDef = vm.pushTempRoot(ctor)
+            if js_value.isObj(resolveWhenFn) { let _r2 = vm.pushTempRoot(resolveWhenFn) }
             upgradeNodesList(vm, &toUpgrade)
             if js_value.isObj(resolveWhenFn) {
                 let ra: []js_value.JsVal = [ctor]
                 let _rr = vm.callValRaw(resolveWhenFn, js_value.JS_UNDEF, &ra)
             }
+            vm.popTempRootsTo(rmDef)
             return Ok(js_value.JS_UNDEF)
         }
         if mname == "get" {
@@ -5760,6 +5909,25 @@ fn domMethodHookInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, tag: u32, id: int, 
                     env.responses[id].used = true
                     return Ok(makeResolvedPromise(vm, js_value.valObj(makeArrayBuffer(vm, &env.responses[id].bodyBytes))))
                 }
+                if mname == "clone" {
+                    let src = &env.responses[id]
+                    var cBody: []byte = withCapacity(len(src.bodyBytes))
+                    for bi in 0..len(src.bodyBytes) { append(mut &cBody, src.bodyBytes[bi]) }
+                    var cHdrs: []HeaderPair = []
+                    for hi in 0..len(src.headers) {
+                        append(mut &cHdrs, HeaderPair{name: src.headers[hi].name.clone(), value: src.headers[hi].value.clone()})
+                    }
+                    let cSt = src.status; let cStTxt = src.statusText.clone(); let cOk = src.ok
+                    let cType = src.respType.clone(); let cUrl = src.url.clone()
+                    let sid = len(env.streams)
+                    append(mut &env.streams, StreamState{chunks: splitIntoStreamChunks(&cBody, false), cursor: 0, isClosed: true, decodeText: false})
+                    let cid = len(env.responses)
+                    append(mut &env.responses, FetchResponseData{
+                        status: cSt, statusText: cStTxt, ok: cOk, respType: cType,
+                        url: cUrl, headers: cHdrs, bodyBytes: cBody, bodyStreamId: sid, used: false
+                    })
+                    return Ok(allocHostObjEnv(vm, env, HOST_RESPONSE, cid))
+                }
                 return Ok(js_value.JS_UNDEF)
             }
             if tag == HOST_HEADERS {
@@ -5775,6 +5943,53 @@ fn domMethodHookInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, tag: u32, id: int, 
             }
             if tag == HOST_STREAM {
                 if mname == "getReader" { return Ok(allocHostObjEnv(vm, env, HOST_READER, id)) }
+                if mname == "pipeThrough" && id >= 0 && id < len(env.streams) {
+                    let tObj = argAt(args, 0)
+                    var isTds = false
+                    if js_value.isObj(tObj) {
+                        isTds = vm.heap.getProp(js_value.asIdx(tObj), vm.heap.internProp("__tds")) == js_value.JS_TRUE
+                    }
+                    if isTds {
+                        var cloned: [][]byte = []
+                        let cur = env.streams[id].cursor
+                        for ci in cur..len(env.streams[id].chunks) {
+                            var cb: []byte = withCapacity(len(env.streams[id].chunks[ci]))
+                            for bi in 0..len(env.streams[id].chunks[ci]) { append(mut &cb, env.streams[id].chunks[ci][bi]) }
+                            append(mut &cloned, cb)
+                        }
+                        let isCl = env.streams[id].isClosed
+                        env.streams[id].cursor = len(env.streams[id].chunks)
+                        let nid = len(env.streams)
+                        append(mut &env.streams, StreamState{chunks: cloned, cursor: 0, isClosed: isCl, decodeText: true})
+                        return Ok(allocHostObjEnv(vm, env, HOST_STREAM, nid))
+                    }
+                    if js_value.isObj(tObj) {
+                        let rd = vm.heap.getProp(js_value.asIdx(tObj), vm.heap.internProp("readable"))
+                        if !js_value.isNullish(rd) { return Ok(rd) }
+                    }
+                    return Ok(allocHostObjEnv(vm, env, HOST_STREAM, id))
+                }
+                if mname == "tee" && id >= 0 && id < len(env.streams) {
+                    let cur = env.streams[id].cursor
+                    let isCl = env.streams[id].isClosed
+                    let dec = env.streams[id].decodeText
+                    var c1: [][]byte = []; var c2: [][]byte = []
+                    for ci in cur..len(env.streams[id].chunks) {
+                        let ch = &env.streams[id].chunks[ci]
+                        var b1: []byte = withCapacity(len(ch)); var b2: []byte = withCapacity(len(ch))
+                        for bi in 0..len(ch) { append(mut &b1, ch[bi]); append(mut &b2, ch[bi]) }
+                        append(mut &c1, b1); append(mut &c2, b2)
+                    }
+                    env.streams[id].cursor = len(env.streams[id].chunks)
+                    let id1 = len(env.streams)
+                    append(mut &env.streams, StreamState{chunks: c1, cursor: 0, isClosed: isCl, decodeText: dec})
+                    let id2 = len(env.streams)
+                    append(mut &env.streams, StreamState{chunks: c2, cursor: 0, isClosed: isCl, decodeText: dec})
+                    let arr = vm.heap.newArrayObj(vm.arrayProtoIdx, 2)
+                    append(mut &vm.heap.objects[int(arr)].elements, allocHostObjEnv(vm, env, HOST_STREAM, id1))
+                    append(mut &vm.heap.objects[int(arr)].elements, allocHostObjEnv(vm, env, HOST_STREAM, id2))
+                    return Ok(js_value.valObj(arr))
+                }
                 if mname == "cancel" && id >= 0 && id < len(env.streams) {
                     env.streams[id].cursor = len(env.streams[id].chunks)
                     env.streams[id].isClosed = true
@@ -5783,18 +5998,31 @@ fn domMethodHookInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, tag: u32, id: int, 
                 return Ok(js_value.JS_UNDEF)
             }
             if tag == HOST_READER {
-                if mname == "read" {
+                if mname == "read" || mname == "next" {
                     let resObj = vm.heap.newPlainObj(vm.objectProtoIdx)
                     if id >= 0 && id < len(env.streams) && env.streams[id].cursor < len(env.streams[id].chunks) {
                         let ci = env.streams[id].cursor
                         env.streams[id].cursor += 1
-                        let u8v = makeU8Array(vm, &env.streams[id].chunks[ci])
-                        vm.heap.setProp(resObj, vm.heap.internProp("value"), u8v)
+                        var v = js_value.JS_UNDEF
+                        if env.streams[id].decodeText {
+                            let s = strFromBytes(&env.streams[id].chunks[ci])
+                            v = vm.heap.newStr(&s)
+                        } else {
+                            v = makeU8Array(vm, &env.streams[id].chunks[ci])
+                        }
+                        vm.heap.setProp(resObj, vm.heap.internProp("value"), v)
                         vm.heap.setProp(resObj, vm.heap.internProp("done"), js_value.JS_FALSE)
                     } else {
                         vm.heap.setProp(resObj, vm.heap.internProp("value"), js_value.JS_UNDEF)
                         vm.heap.setProp(resObj, vm.heap.internProp("done"), js_value.JS_TRUE)
                     }
+                    return Ok(makeResolvedPromise(vm, js_value.valObj(resObj)))
+                }
+                if mname == "return" {
+                    if id >= 0 && id < len(env.streams) { env.streams[id].cursor = len(env.streams[id].chunks); env.streams[id].isClosed = true }
+                    let resObj = vm.heap.newPlainObj(vm.objectProtoIdx)
+                    vm.heap.setProp(resObj, vm.heap.internProp("value"), js_value.JS_UNDEF)
+                    vm.heap.setProp(resObj, vm.heap.internProp("done"), js_value.JS_TRUE)
                     return Ok(makeResolvedPromise(vm, js_value.valObj(resObj)))
                 }
                 if mname == "cancel" { return Ok(makeResolvedPromise(vm, js_value.JS_UNDEF)) }
@@ -6146,7 +6374,7 @@ fn hostNativeDispatch(vm: mut &js_vm.JsVm, hostId: int, thisVal: js_value.JsVal,
             ctrlProto = envBoxS[0].hostProto(HOST_STREAM_CTRL)
             streamProto = envBoxS[0].hostProto(HOST_STREAM)
             streamId = len(envBoxS[0].streams)
-            append(mut &envBoxS[0].streams, StreamState{chunks: [], cursor: 0, isClosed: false})
+            append(mut &envBoxS[0].streams, StreamState{chunks: [], cursor: 0, isClosed: false, decodeText: false})
         }
         putActiveEnv(envBoxS)
         if len(args) > 0 && js_value.isObj(args[0]) {
@@ -6451,16 +6679,19 @@ fn hostNativeDispatchInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, hostId: int, t
             if hostId == HF_RESPONSE_CTOR {
                 let bodyBs = if len(args) > 0 && !js_value.isNullish(args[0]) { extractBytesFromJsVal(vm, args[0]) } else { [] }
                 var st = 200
+                var initHdrs: []HeaderPair = []
                 if len(args) >= 2 && js_value.isObj(args[1]) {
                     let sv = vm.heap.getProp(js_value.asIdx(args[1]), vm.heap.internProp("status"))
                     if js_value.isNumber(sv) { st = toSafeInt(vm, sv) }
+                    let hv = vm.heap.getProp(js_value.asIdx(args[1]), vm.heap.internProp("headers"))
+                    if js_value.isObj(hv) { extractHeadersFromVal(vm, env, hv, mut &initHdrs) }
                 }
                 let sid = len(env.streams)
-                append(mut &env.streams, StreamState{chunks: splitIntoStreamChunks(&bodyBs, false), cursor: 0, isClosed: true})
+                append(mut &env.streams, StreamState{chunks: splitIntoStreamChunks(&bodyBs, false), cursor: 0, isClosed: true, decodeText: false})
                 let rid = len(env.responses)
                 append(mut &env.responses, FetchResponseData{
-                    status: st, statusText: statusTextForCode(st), ok: st >= 200 && st < 300,
-                    url: "", headers: [], bodyBytes: bodyBs, bodyStreamId: sid, used: false
+                    status: st, statusText: statusTextForCode(st), ok: st >= 200 && st < 300, respType: "default",
+                    url: "", headers: initHdrs, bodyBytes: bodyBs, bodyStreamId: sid, used: false
                 })
                 return Ok(allocHostObjEnv(vm, env, HOST_RESPONSE, rid))
             }
@@ -6491,11 +6722,67 @@ fn hostNativeDispatchInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, hostId: int, t
                 let cb = argAt(args, 0)
                 if !js_value.isObj(cb) { return Err(makeJsError(vm, "TypeError", "IntersectionObserver requires callback")) }
                 var thresh = 0.0f
+                var rootId = dom.NONE_NODE
+                var rmTop = 0.0f; var rmRight = 0.0f; var rmBottom = 0.0f; var rmLeft = 0.0f
+                var rmMask = byte(0)
                 if len(args) >= 2 && js_value.isObj(args[1]) {
-                    let tv = vm.heap.getProp(js_value.asIdx(args[1]), vm.heap.internProp("threshold"))
-                    if js_value.isNumber(tv) { thresh = vm.toNumber(tv) }
+                    let oi = js_value.asIdx(args[1])
+                    let tv = vm.heap.getProp(oi, vm.heap.internProp("threshold"))
+                    if js_value.isNumber(tv) {
+                        thresh = vm.toNumber(tv)
+                    } else if js_value.isObj(tv) {
+                        let els = &vm.heap.objects[int(js_value.asIdx(tv))].elements
+                        if len(els) > 0 {
+                            thresh = vm.toNumber(els[0])
+                            for ei in 1..len(els) {
+                                let v = vm.toNumber(els[ei])
+                                if v < thresh { thresh = v }
+                            }
+                        }
+                    }
+                    let rv = vm.heap.getProp(oi, vm.heap.internProp("root"))
+                    if js_value.isDomNode(rv) { rootId = js_value.asIdx(rv) }
+                    let rmv = vm.heap.getProp(oi, vm.heap.internProp("rootMargin"))
+                    if js_value.isStr(rmv) {
+                        let rms = strings.trim(&vm.heap.strToLex(rmv))
+                        var vals: []float = []
+                        var pcts: []bool = []
+                        var p = 0; let n = len(&rms)
+                        while p < n && len(vals) < 4 {
+                            while p < n && (strByte(&rms, p) == byte(' ') || strByte(&rms, p) == byte('\t')) { p += 1 }
+                            let st = p
+                            while p < n && strByte(&rms, p) != byte(' ') && strByte(&rms, p) != byte('\t') { p += 1 }
+                            if p > st {
+                                let tok = strings.substr(&rms, st, p)
+                                let isPct = strings.endsWith(&tok, "%")
+                                let numStr = if isPct { tok[0..(len(&tok) - 1)].clone() } else if strings.endsWith(&tok, "px") { tok[0..(len(&tok) - 2)].clone() } else { tok }
+                                append(mut &vals, parseCssFloat(&numStr))
+                                append(mut &pcts, isPct)
+                            }
+                        }
+                        let nv = len(vals)
+                        if nv == 1 {
+                            rmTop = vals[0]; rmRight = vals[0]; rmBottom = vals[0]; rmLeft = vals[0]
+                            if pcts[0] { rmMask = byte(0x0F) }
+                        } else if nv == 2 {
+                            rmTop = vals[0]; rmBottom = vals[0]; rmRight = vals[1]; rmLeft = vals[1]
+                            if pcts[0] { rmMask |= byte(0x05) }
+                            if pcts[1] { rmMask |= byte(0x0A) }
+                        } else if nv == 3 {
+                            rmTop = vals[0]; rmRight = vals[1]; rmLeft = vals[1]; rmBottom = vals[2]
+                            if pcts[0] { rmMask |= byte(0x01) }
+                            if pcts[1] { rmMask |= byte(0x0A) }
+                            if pcts[2] { rmMask |= byte(0x04) }
+                        } else if nv >= 4 {
+                            rmTop = vals[0]; rmRight = vals[1]; rmBottom = vals[2]; rmLeft = vals[3]
+                            if pcts[0] { rmMask |= byte(0x01) }
+                            if pcts[1] { rmMask |= byte(0x02) }
+                            if pcts[2] { rmMask |= byte(0x04) }
+                            if pcts[3] { rmMask |= byte(0x08) }
+                        }
+                    }
                 }
-                let obsId = env.events.createIntersectionObserver(js_value.asIdx(cb), thresh)
+                let obsId = env.events.createIntersectionObserverFull(js_value.asIdx(cb), thresh, rootId, rmTop, rmRight, rmBottom, rmLeft, rmMask)
                 let objVal = allocHostObjEnv(vm, env, HOST_INTER_OBS, int(obsId))
                 append(mut &env.interObsList, ObserverBinding{regId: obsId, jsObjIdx: js_value.asIdx(objVal)})
                 return Ok(objVal)
@@ -6969,6 +7256,104 @@ fn hostNativeDispatchExtra(vm: mut &js_vm.JsVm, env: mut &WebEnv, hostId: int, t
                 append(mut &aux.blobs, web_data.BlobState{data: data, mimeType: mime, isFile: false, name: "", lastModified: 0})
                 return Ok(allocHostObjProto(vm, bProto, HOST_BLOB, bid))
             }
+            if hostId == HF_DOM_PARSER_CTOR {
+                let obj = vm.heap.newPlainObj(vm.objectProtoIdx)
+                vm.heap.setProp(obj, vm.heap.internProp("parseFromString"), vm.makeHostNativeFn(HF_DOM_PARSER_PARSE))
+                return Ok(js_value.valObj(obj))
+            }
+            if hostId == HF_DOM_PARSER_PARSE {
+                let srcStr = vm.valToStr(argAt(args, 0))
+                let mimeStr = strings.toLowerAscii(&strings.trim(&vm.valToStr(argAt(args, 1))))
+                let d = env.arena.allocDocument()
+                let isXml = strings.contains(&mimeStr, "xml") || strings.contains(&mimeStr, "svg")
+                if isXml { ensureAux(env).xmlDocs.put(d, mimeStr.clone()) }
+                if strings.contains(&mimeStr, "html") || !isXml {
+                    let htmlN = env.arena.allocElement(dom.TAG_HTML, u16(0))
+                    env.arena.appendChild(d, htmlN)
+                    let headN = env.arena.allocElement(dom.TAG_HEAD, u16(0))
+                    env.arena.appendChild(htmlN, headN)
+                    let bodyN = env.arena.allocElement(dom.TAG_BODY, u16(0))
+                    env.arena.appendChild(htmlN, bodyN)
+                    var upg: []u32 = []
+                    parseHtmlFragmentInto(env, bodyN, dom.NONE_NODE, &srcStr, true, mut &upg, false)
+                } else {
+                    var upg: []u32 = []
+                    parseHtmlFragmentInto(env, d, dom.NONE_NODE, &srcStr, false, mut &upg, false)
+                }
+                return Ok(js_value.valDomNode(d))
+            }
+            if hostId == HF_XML_SER_CTOR {
+                let obj = vm.heap.newPlainObj(vm.objectProtoIdx)
+                vm.heap.setProp(obj, vm.heap.internProp("serializeToString"), vm.makeHostNativeFn(HF_XML_SER_SER))
+                return Ok(js_value.valObj(obj))
+            }
+            if hostId == HF_XML_SER_SER {
+                let nd = argAt(args, 0)
+                if !js_value.isDomNode(nd) { return Ok(vm.heap.newStr("")) }
+                let nid = js_value.asIdx(nd)
+                if !isValidNode(env, nid) { return Ok(vm.heap.newStr("")) }
+                let kind = env.arena.nodes[int(nid)].tagOrKind
+                let isContainer = kind == dom.KIND_DOCUMENT || kind == dom.KIND_DOC_FRAGMENT || kind == dom.KIND_SHADOW_ROOT || env.fragNodes.has(&nid)
+                let out = if isContainer { html5.serializeChildrenHtml(&env.arena, nid) } else { html5.serializeOuterHtml(&env.arena, nid) }
+                return Ok(vm.heap.newStr(&out))
+            }
+            if hostId == HF_TEXT_DEC_STREAM_CTOR {
+                let enc = if len(args) > 0 && !js_value.isNullish(args[0]) { vm.valToStr(args[0]) } else { "utf-8" }
+                let obj = vm.heap.newPlainObj(vm.objectProtoIdx)
+                vm.heap.setProp(obj, vm.heap.internProp("encoding"), vm.heap.newStr(&enc))
+                vm.heap.setProp(obj, vm.heap.internProp("fatal"), js_value.JS_FALSE)
+                vm.heap.setProp(obj, vm.heap.internProp("ignoreBOM"), js_value.JS_FALSE)
+                vm.heap.setProp(obj, vm.heap.internProp("__tds"), js_value.JS_TRUE)
+                return Ok(js_value.valObj(obj))
+            }
+            if hostId == HF_STREAM_ASYNC_ITER {
+                if js_value.isObj(thisVal) {
+                    let oi = int(js_value.asIdx(thisVal))
+                    if vm.heap.objects[oi].kind == js_value.OBJ_HOST {
+                        let hTag = vm.heap.objects[oi].auxIdx & HOST_MASK
+                        let hId = int(vm.heap.objects[oi].auxIdx & HOST_ID_MASK)
+                        if hTag == HOST_STREAM { return Ok(allocHostObjEnv(vm, env, HOST_READER, hId)) }
+                        if hTag == HOST_READER { return Ok(thisVal) }
+                    }
+                }
+                return Ok(thisVal)
+            }
+            if hostId == HF_HOST_ITER {
+                if !js_value.isObj(thisVal) { return Err(makeJsError(vm, "TypeError", "Value is not iterable")) }
+                let oi = int(js_value.asIdx(thisVal))
+                if vm.heap.objects[oi].kind != js_value.OBJ_HOST { return Err(makeJsError(vm, "TypeError", "Value is not iterable")) }
+                let aux = vm.heap.objects[oi].auxIdx
+                let tag = aux & HOST_MASK
+                let id = int(aux & HOST_ID_MASK)
+                var arr = js_value.valObj(vm.heap.newArrayObj(vm.arrayProtoIdx, 0))
+                if tag == HOST_FORM_DATA && len(env.aux) > 0 {
+                    let cfg = dataHostCfg(env)
+                    let a0 = mut &env.aux[0]
+                    arr = web_data.formDataMethodCall(vm, mut &a0.formDatas, &a0.blobs, &cfg, id, &"entries", &[])
+                } else if tag == HOST_URL_PARAMS {
+                    arr = web_url.urlParamsMethodCall(vm, mut &env.urls, mut &env.searchParams, id, &"entries", &[])
+                } else if tag == HOST_HEADERS {
+                    let isSt = (id & 0x02000000) != 0; let ri = id & 0x01FFFFFF
+                    let hArr = vm.heap.newArrayObj(vm.arrayProtoIdx, 4)
+                    if isSt && ri >= 0 && ri < len(env.standaloneHeaders) {
+                        for hi in 0..len(env.standaloneHeaders[ri]) {
+                            let p = vm.heap.newArrayObj(vm.arrayProtoIdx, 2)
+                            append(mut &vm.heap.objects[int(p)].elements, vm.heap.newStr(&strings.toLowerAscii(&env.standaloneHeaders[ri][hi].name)))
+                            append(mut &vm.heap.objects[int(p)].elements, vm.heap.newStr(&env.standaloneHeaders[ri][hi].value))
+                            append(mut &vm.heap.objects[int(hArr)].elements, js_value.valObj(p))
+                        }
+                    } else if !isSt && ri >= 0 && ri < len(env.responses) {
+                        for hi in 0..len(env.responses[ri].headers) {
+                            let p = vm.heap.newArrayObj(vm.arrayProtoIdx, 2)
+                            append(mut &vm.heap.objects[int(p)].elements, vm.heap.newStr(&strings.toLowerAscii(&env.responses[ri].headers[hi].name)))
+                            append(mut &vm.heap.objects[int(p)].elements, vm.heap.newStr(&env.responses[ri].headers[hi].value))
+                            append(mut &vm.heap.objects[int(hArr)].elements, js_value.valObj(p))
+                        }
+                    }
+                    arr = js_value.valObj(hArr)
+                }
+                return Ok(vm.makeArrayIterator(arr))
+            }
             if hostId == HF_FILE_CTOR {
                 let cfg = dataHostCfg(env)
                 let data = if len(args) > 0 && !js_value.isNullish(args[0]) {
@@ -7202,6 +7587,11 @@ fn flushObserversActive(vm: mut &js_vm.JsVm): Result[int, str] {
         }
     }
     putActiveEnv(envBox3)
+    let obsRm = vm.pushTempRoot(js_value.JS_UNDEF)
+    for i in 0..len(ioSlots) {
+        let _r1 = vm.pushTempRoot(js_value.valObj(ioSlots[i]))
+        if ioObsObjs[i] != js_value.NO_IDX { let _r2 = vm.pushTempRoot(js_value.valObj(ioObsObjs[i])) }
+    }
     for i in 0..len(ioSlots) {
         let arr = vm.heap.newArrayObj(vm.arrayProtoIdx, len(ioBatches[i]))
         var obsVal = js_value.JS_UNDEF
@@ -7214,18 +7604,29 @@ fn flushObserversActive(vm: mut &js_vm.JsVm): Result[int, str] {
             }
             putActiveEnv(envBox3b)
         }
+        let arrRm = vm.pushTempRoot(js_value.valObj(arr))
+        let _oRm = vm.pushTempRoot(obsVal)
         for k in 0..len(ioBatches[i]) {
             let ie = ioBatches[i][k]
             let entryObj = vm.heap.newPlainObj(vm.objectProtoIdx)
             vm.heap.setProp(entryObj, vm.heap.internProp("target"), js_value.valDomNode(ie.targetId))
             vm.heap.setProp(entryObj, vm.heap.internProp("intersectionRatio"), js_value.valNum(ie.ratio))
             vm.heap.setProp(entryObj, vm.heap.internProp("isIntersecting"), js_value.valBool(ie.isIntersecting))
+            vm.heap.setProp(entryObj, vm.heap.internProp("time"), js_value.valNum(float(vm.virtualClockMs)))
+            vm.heap.setProp(entryObj, vm.heap.internProp("boundingClientRect"), makeDomRectObj(vm, ie.bx, ie.by, ie.bw, ie.bh))
+            vm.heap.setProp(entryObj, vm.heap.internProp("intersectionRect"), makeDomRectObj(vm, ie.ix, ie.iy, ie.iw, ie.ih))
+            vm.heap.setProp(entryObj, vm.heap.internProp("rootBounds"), makeDomRectObj(vm, ie.rx, ie.ry, ie.rw, ie.rh))
             append(mut &vm.heap.objects[int(arr)].elements, js_value.valObj(entryObj))
         }
         let ca: []js_value.JsVal = [js_value.valObj(arr), obsVal]
-        let _r = try vm.callVal(js_value.valObj(ioSlots[i]), obsVal, &ca)
+        match vm.callVal(js_value.valObj(ioSlots[i]), obsVal, &ca) {
+            Ok(_) {}
+            Err(e) { vm.popTempRootsTo(obsRm); return Err(e) }
+        }
+        vm.popTempRootsTo(arrRm)
         delivered += 1
     }
+    vm.popTempRootsTo(obsRm)
 
     // 4. EventSource (SSE) pending events
     var esIndices: []int = []
@@ -7283,6 +7684,22 @@ fn flushObserversActive(vm: mut &js_vm.JsVm): Result[int, str] {
             for fi in 0..len(matchedSlots) { let _r = try vm.callVal(js_value.valObj(matchedSlots[fi]), thisV, &ca) }
             delivered += 1
         }
+    }
+
+    // 5. Shadow DOM <slot> slotchange events (microtask checkpoint delivery)
+    var slotIds: []u32 = []
+    var envBox5 = takeActiveEnv()
+    if len(envBox5) > 0 {
+        if len(envBox5[0].pendingSlotChanges) > 0 {
+            let emptySlots: []u32 = []
+            slotIds = replace(mut &envBox5[0].pendingSlotChanges, emptySlots)
+        }
+    }
+    putActiveEnv(envBox5)
+    for si in 0..len(slotIds) {
+        let evVal = createHostEvent(vm, "slotchange", true, false, false, js_value.JS_UNDEF)
+        let _sr = dispatchJsEventOnNode(vm, slotIds[si], evVal)
+        delivered += 1
     }
 
     return Ok(delivered)
@@ -7428,6 +7845,94 @@ fn buildEventComposedPath(vm: mut &js_vm.JsVm, env: &WebEnv, evIdx: int): js_val
     return js_value.valObj(arr)
 }
 
+fn parseCssFloat(s: &str): float {
+    let t = strings.trim(s)
+    let n = len(&t)
+    if n == 0 { return 0.0f }
+    var i = 0; var neg = false
+    if strByte(&t, 0) == byte('-') { neg = true; i = 1 }
+    else if strByte(&t, 0) == byte('+') { i = 1 }
+    var acc = 0.0f
+    while i < n && strByte(&t, i) >= byte('0') && strByte(&t, i) <= byte('9') {
+        acc = acc * 10.0f + float(int(strByte(&t, i)) - 48)
+        i += 1
+    }
+    if i < n && strByte(&t, i) == byte('.') {
+        i += 1; var sc = 0.1f
+        while i < n && strByte(&t, i) >= byte('0') && strByte(&t, i) <= byte('9') {
+            acc += float(int(strByte(&t, i)) - 48) * sc
+            sc *= 0.1f; i += 1
+        }
+    }
+    return if neg { -acc } else { acc }
+}
+
+fn makeDomRectObj(vm: mut &js_vm.JsVm, x: float, y: float, w: float, h: float): js_value.JsVal {
+    let o = vm.heap.newPlainObj(vm.objectProtoIdx)
+    vm.heap.setProp(o, vm.heap.internProp("x"), js_value.valNum(x))
+    vm.heap.setProp(o, vm.heap.internProp("y"), js_value.valNum(y))
+    vm.heap.setProp(o, vm.heap.internProp("width"), js_value.valNum(w))
+    vm.heap.setProp(o, vm.heap.internProp("height"), js_value.valNum(h))
+    vm.heap.setProp(o, vm.heap.internProp("top"), js_value.valNum(y))
+    vm.heap.setProp(o, vm.heap.internProp("left"), js_value.valNum(x))
+    vm.heap.setProp(o, vm.heap.internProp("right"), js_value.valNum(x + w))
+    vm.heap.setProp(o, vm.heap.internProp("bottom"), js_value.valNum(y + h))
+    return js_value.valObj(o)
+}
+
+fn syncWindowViewportProps(vm: mut &js_vm.JsVm, vpW: float, vpH: float, scrollX: float, scrollY: float) {
+    let g = vm.globalObjIdx
+    let wVal = js_value.valNum(vpW); let hVal = js_value.valNum(vpH)
+    let sxVal = js_value.valNum(scrollX); let syVal = js_value.valNum(scrollY)
+    vm.heap.setProp(g, vm.heap.internProp("innerWidth"), wVal)
+    vm.heap.setProp(g, vm.heap.internProp("innerHeight"), hVal)
+    vm.heap.setProp(g, vm.heap.internProp("outerWidth"), wVal)
+    vm.heap.setProp(g, vm.heap.internProp("outerHeight"), hVal)
+    vm.heap.setProp(g, vm.heap.internProp("devicePixelRatio"), js_value.valInt(i32(1)))
+    vm.heap.setProp(g, vm.heap.internProp("scrollX"), sxVal)
+    vm.heap.setProp(g, vm.heap.internProp("scrollY"), syVal)
+    vm.heap.setProp(g, vm.heap.internProp("pageXOffset"), sxVal)
+    vm.heap.setProp(g, vm.heap.internProp("pageYOffset"), syVal)
+    let pScreen = vm.heap.internProp("screen")
+    let curScr = vm.heap.getProp(g, pScreen)
+    var scrObj = js_value.NO_IDX
+    if js_value.isObj(curScr) {
+        scrObj = js_value.asIdx(curScr)
+    } else {
+        scrObj = vm.heap.newPlainObj(vm.objectProtoIdx)
+        vm.heap.setProp(scrObj, vm.heap.internProp("colorDepth"), js_value.valInt(i32(24)))
+        vm.heap.setProp(scrObj, vm.heap.internProp("pixelDepth"), js_value.valInt(i32(24)))
+        let ori = vm.heap.newPlainObj(vm.objectProtoIdx)
+        vm.heap.setProp(ori, vm.heap.internProp("type"), vm.heap.newStr("landscape-primary"))
+        vm.heap.setProp(ori, vm.heap.internProp("angle"), js_value.valInt(i32(0)))
+        vm.heap.setProp(scrObj, vm.heap.internProp("orientation"), js_value.valObj(ori))
+        vm.heap.setProp(g, pScreen, js_value.valObj(scrObj))
+    }
+    vm.heap.setProp(scrObj, vm.heap.internProp("width"), wVal)
+    vm.heap.setProp(scrObj, vm.heap.internProp("height"), hVal)
+    vm.heap.setProp(scrObj, vm.heap.internProp("availWidth"), wVal)
+    vm.heap.setProp(scrObj, vm.heap.internProp("availHeight"), hVal)
+    let pVv = vm.heap.internProp("visualViewport")
+    let curVv = vm.heap.getProp(g, pVv)
+    var vvObj = js_value.NO_IDX
+    if js_value.isObj(curVv) {
+        vvObj = js_value.asIdx(curVv)
+    } else {
+        vvObj = vm.heap.newPlainObj(vm.objectProtoIdx)
+        let noop = vm.makeHostNativeFn(HF_NOOP_FN)
+        vm.heap.setProp(vvObj, vm.heap.internProp("offsetLeft"), js_value.valInt(i32(0)))
+        vm.heap.setProp(vvObj, vm.heap.internProp("offsetTop"), js_value.valInt(i32(0)))
+        vm.heap.setProp(vvObj, vm.heap.internProp("scale"), js_value.valInt(i32(1)))
+        vm.heap.setProp(vvObj, vm.heap.internProp("addEventListener"), noop)
+        vm.heap.setProp(vvObj, vm.heap.internProp("removeEventListener"), noop)
+        vm.heap.setProp(g, pVv, js_value.valObj(vvObj))
+    }
+    vm.heap.setProp(vvObj, vm.heap.internProp("width"), wVal)
+    vm.heap.setProp(vvObj, vm.heap.internProp("height"), hVal)
+    vm.heap.setProp(vvObj, vm.heap.internProp("pageLeft"), sxVal)
+    vm.heap.setProp(vvObj, vm.heap.internProp("pageTop"), syVal)
+}
+
 fn registerLightDomCtor(vm: mut &js_vm.JsVm, name: &str, hostId: int, parentCtor: js_value.JsVal, sharedProtoIdx: u32) {
     let ctorVal = vm.registerNativeFn(name, hostId)
     let ci = js_value.asIdx(ctorVal)
@@ -7511,6 +8016,7 @@ fn registerGlobalWebApis(vm: mut &js_vm.JsVm, docId: u32): DomProtoBundle {
     vm.setDomHasPropHook(Some(domHasPropHook))
     vm.setHostDispatcher(hostNativeDispatch)
     vm.setHostGcRootsHook(Some(webHostGcRoots))
+    vm.setHostGcBusyHook(Some(webHostGcBusy))
     vm.lazyCompile = Some(js_parse.compileLazy)
 
     var hostProtos = array(HOST_PROTO_COUNT, vm.objectProtoIdx)
@@ -7521,6 +8027,7 @@ fn registerGlobalWebApis(vm: mut &js_vm.JsVm, docId: u32): DomProtoBundle {
     vm.heap.setProp(g, vm.heap.internProp("top"), wVal)
     vm.heap.setProp(g, vm.heap.internProp("parent"), wVal)
     vm.heap.setProp(g, vm.heap.internProp("document"), js_value.valDomNode(docId))
+    syncWindowViewportProps(vm, 1280.0f, 800.0f, 0.0f, 0.0f)
 
     let fnIds: []int = [
         HF_SET_TIMEOUT, HF_CLEAR_TIMEOUT, HF_SET_INTERVAL, HF_CLEAR_INTERVAL, HF_RAF, HF_CANCEL_RAF,
@@ -7592,8 +8099,20 @@ fn registerGlobalWebApis(vm: mut &js_vm.JsVm, docId: u32): DomProtoBundle {
     let _pUrl = attachCtorHostProto(vm, mut &hostProtos, "URL", HOST_URL, vm.objectProtoIdx, "toString")
     let _pUsp = attachCtorHostProto(vm, mut &hostProtos, "URLSearchParams", HOST_URL_PARAMS, vm.objectProtoIdx, "get|getAll|has|append|set|delete|toString|entries|keys|values|forEach|sort")
     let _pHdr = attachCtorHostProto(vm, mut &hostProtos, "Headers", HOST_HEADERS, vm.objectProtoIdx, "get|has|set|append|delete")
+    let _dpCtor = vm.registerNativeFn("DOMParser", HF_DOM_PARSER_CTOR)
+    let _xsCtor = vm.registerNativeFn("XMLSerializer", HF_XML_SER_CTOR)
+    var iterKey = ""; iterKey.addByte(byte(1)); iterKey += "sym:1"
+    let iterPid = vm.heap.internProp(&iterKey)
+    let hostIterFn = vm.makeHostNativeFn(HF_HOST_ITER)
+    vm.heap.setProp(_pUsp, iterPid, hostIterFn)
+    vm.heap.setProp(_pHdr, iterPid, hostIterFn)
     let _pRsp = attachCtorHostProto(vm, mut &hostProtos, "Response", HOST_RESPONSE, vm.objectProtoIdx, "text|json|arrayBuffer|clone")
-    let _pStrm = attachCtorHostProto(vm, mut &hostProtos, "ReadableStream", HOST_STREAM, vm.objectProtoIdx, "getReader|cancel")
+    let _pStrm = attachCtorHostProto(vm, mut &hostProtos, "ReadableStream", HOST_STREAM, vm.objectProtoIdx, "getReader|cancel|pipeThrough|tee")
+    let _tdsCtor = vm.registerNativeFn("TextDecoderStream", HF_TEXT_DEC_STREAM_CTOR)
+    var aIterKey = ""; aIterKey.addByte(byte(1)); aIterKey += "sym:2"
+    let aIterPid = vm.heap.internProp(&aIterKey)
+    let strmAIterFn = vm.makeHostNativeFn(HF_STREAM_ASYNC_ITER)
+    vm.heap.setProp(_pStrm, aIterPid, strmAIterFn)
     let _pTd = attachCtorHostProto(vm, mut &hostProtos, "TextDecoder", HOST_TEXT_DEC, vm.objectProtoIdx, web_crypto.TEXT_DEC_METHODS_PIPE)
     let _pTe = attachCtorHostProto(vm, mut &hostProtos, "TextEncoder", HOST_TEXT_ENC, vm.objectProtoIdx, web_crypto.TEXT_ENC_METHODS_PIPE)
     let _pMo = attachCtorHostProto(vm, mut &hostProtos, "MutationObserver", HOST_MUT_OBS, vm.objectProtoIdx, "observe|disconnect|takeRecords|unobserve")
@@ -7607,6 +8126,7 @@ fn registerGlobalWebApis(vm: mut &js_vm.JsVm, docId: u32): DomProtoBundle {
     let _pAc = attachCtorHostProto(vm, mut &hostProtos, "AbortController", HOST_ABORT_CTRL, vm.objectProtoIdx, "abort")
     let _pAs = attachCtorHostProto(vm, mut &hostProtos, "AbortSignal", HOST_ABORT_SIG, etPair.protoIdx, "throwIfAborted")
     let _pFd = attachCtorHostProto(vm, mut &hostProtos, "FormData", HOST_FORM_DATA, vm.objectProtoIdx, "append|set|get|getAll|has|delete|entries|keys|values|forEach")
+    vm.heap.setProp(_pFd, iterPid, hostIterFn)
     let blobProto = attachCtorHostProto(vm, mut &hostProtos, "Blob", HOST_BLOB, vm.objectProtoIdx, "text|arrayBuffer|bytes|slice")
     let fileCtorV = vm.heap.getProp(g, vm.heap.internProp("File"))
     if js_value.isObj(fileCtorV) {
@@ -7626,7 +8146,8 @@ fn registerGlobalWebApis(vm: mut &js_vm.JsVm, docId: u32): DomProtoBundle {
     let _pSto = newHostProto(vm, mut &hostProtos, HOST_STORAGE, vm.objectProtoIdx, "getItem|setItem|removeItem|clear|key")
     let _pLoc = newHostProto(vm, mut &hostProtos, HOST_LOCATION, vm.objectProtoIdx, "toString|assign|replace|reload")
     let _pHis = newHostProto(vm, mut &hostProtos, HOST_HISTORY, vm.objectProtoIdx, "pushState|replaceState|back|forward|go")
-    let _pRdr = newHostProto(vm, mut &hostProtos, HOST_READER, vm.objectProtoIdx, "read|releaseLock|cancel")
+    let _pRdr = newHostProto(vm, mut &hostProtos, HOST_READER, vm.objectProtoIdx, "read|releaseLock|cancel|next|return")
+    vm.heap.setProp(_pRdr, aIterPid, strmAIterFn)
     let _pSc = newHostProto(vm, mut &hostProtos, HOST_STREAM_CTRL, vm.objectProtoIdx, "enqueue|close")
     let _pWns = newHostProto(vm, mut &hostProtos, HOST_WASM_NS, vm.objectProtoIdx, "validate|compile|instantiate|instantiateStreaming")
     let _pWm = newHostProto(vm, mut &hostProtos, HOST_WASM_MEM, vm.objectProtoIdx, "grow")
@@ -7673,6 +8194,9 @@ fn registerGlobalWebApis(vm: mut &js_vm.JsVm, docId: u32): DomProtoBundle {
 
     let docPair = registerDomCtor(vm, "Document", HF_DOC_CTOR, nodePair.ctor, nodePair.protoIdx)
     vm.heap.makeDictShape(docPair.protoIdx)
+    vm.heap.setProp(docPair.protoIdx, vm.heap.internProp("hasFocus"), vm.makeHostNativeFn(HF_IMPL_HAS_FEAT))
+    vm.heap.setProp(docPair.protoIdx, vm.heap.internProp("hidden"), js_value.JS_FALSE)
+    vm.heap.setProp(docPair.protoIdx, vm.heap.internProp("visibilityState"), vm.heap.newStr("visible"))
     var gehS = 0
     for gi in 0..(len(globalEvHandlers) + 1) {
         if gi == len(globalEvHandlers) || strByte(globalEvHandlers, gi) == byte('|') {
@@ -7906,7 +8430,7 @@ fn newWebRuntimeCore(net: net_client.NetClient, pageUrl: &str): WebRuntime {
         arena: arena, events: events.newEventRegistry(), net: net,
         docId: pr.docId, htmlId: pr.htmlId, headId: pr.headId, bodyId: pr.bodyId, titleNodeId: pr.titleNodeId,
         readyState: "complete", currentUrl: pageUrl.clone(), origin: orig,
-        layoutTree: None, computedStyles: None, lastStyledDoc: pr.docId, lastLayoutDoc: dom.NONE_NODE, externalSheets: [], stylesDirty: true, layoutDirty: true, focusedNodeId: dom.NONE_NODE, currentScriptNodeId: dom.NONE_NODE,
+        layoutTree: None, vpW: 1280.0f, vpH: 800.0f, scrollX: 0.0f, scrollY: 0.0f, computedStyles: None, lastStyledDoc: pr.docId, lastLayoutDoc: dom.NONE_NODE, externalSheets: [], stylesDirty: true, layoutDirty: true, focusedNodeId: dom.NONE_NODE, currentScriptNodeId: dom.NONE_NODE,
         namedWindowProps: [], eventTargets: [],
         lastCapturedResolve: js_value.JS_UNDEF,
         timers: [], nextTimerId: 1, backgroundFrozen: false, virtualNowMs: 0,
@@ -7929,6 +8453,7 @@ fn newWebRuntimeCore(net: net_client.NetClient, pageUrl: &str): WebRuntime {
         traversalInstalled: false,
         onDomRemoveFn: js_value.JS_UNDEF,
         pendingDomRemovals: [],
+        pendingSlotChanges: [],
         fragNodes: newFastMap[u32, bool](),
         responses: [], standaloneHeaders: [], streams: [], xhrs: [], eventSources: [],
         webSockets: [], urls: [], searchParams: [], jsEvents: [],
@@ -8690,23 +9215,61 @@ pub fn (rt: mut &WebRuntime) dispatchSimpleEvent(targetNodeId: u32, evName: &str
     }
 }
 
+pub fn (rt: mut &WebRuntime) setViewportScroll(vpW: float, vpH: float, scrollX: float, scrollY: float) {
+    let w = if vpW > 0.0f { vpW } else { rt.env[0].vpW }
+    let h = if vpH > 0.0f { vpH } else { rt.env[0].vpH }
+    let sx = if scrollX > 0.0f { scrollX } else { 0.0f }
+    let sy = if scrollY > 0.0f { scrollY } else { 0.0f }
+    rt.env[0].vpW = w
+    rt.env[0].vpH = h
+    rt.env[0].scrollX = sx
+    rt.env[0].scrollY = sy
+    syncWindowViewportProps(mut &rt.vm, w, h, sx, sy)
+}
+
 /// Evaluates all active IntersectionObserver targets against the current layout tree & viewport
-/// `[0..vpW] x [scrollY..(scrollY + vpH)]` and delivers any initial or changed entries.
+/// `[0..vpW] x [scrollY..(scrollY + vpH)]` (expanded by rootMargin) and delivers initial/changed entries.
 pub fn (rt: mut &WebRuntime) updateIntersections(scrollY: float, vpW: float, vpH: float): int {
+    rt.setViewportScroll(vpW, vpH, rt.env[0].scrollX, scrollY)
     let nObs = len(rt.env[0].events.intersectObservers)
     if nObs == 0 { return 0 }
     if rt.env[0].layoutTree.isNone() { return 0 }
     var queued = 0
-    let vpTop = scrollY
-    let vpBot = scrollY + vpH
     for oi in 0..nObs {
         if !rt.env[0].events.intersectObservers[oi].active { continue }
-        let thresh = rt.env[0].events.intersectObservers[oi].threshold
+        let obs = &rt.env[0].events.intersectObservers[oi]
+        let thresh = obs.threshold
+        let rootId = obs.rootId
+        let rmT = obs.rmTop; let rmR = obs.rmRight; let rmB = obs.rmBottom; let rmL = obs.rmLeft
+        let rmMask = obs.rmPctMask
+        var baseX0 = 0.0f; var baseY0 = scrollY; var baseW = vpW; var baseH = vpH
+        if rootId != dom.NONE_NODE && int(rootId) < len(rt.env[0].arena.nodes) {
+            let rbid = rt.env[0].arena.nodes[int(rootId)].layoutBoxId
+            match &rt.env[0].layoutTree {
+                Some(lt) {
+                    if rbid != layout.BOX_NONE && int(rbid) < len(lt.boxes) {
+                        let rbx = lt.boxes[int(rbid)]
+                        baseX0 = rbx.x; baseY0 = rbx.y; baseW = rbx.w; baseH = rbx.h
+                    }
+                }
+                None {}
+            }
+        }
+        let mT = if (rmMask & byte(0x01)) != byte(0) { baseH * (rmT / 100.0f) } else { rmT }
+        let mR = if (rmMask & byte(0x02)) != byte(0) { baseW * (rmR / 100.0f) } else { rmR }
+        let mB = if (rmMask & byte(0x04)) != byte(0) { baseH * (rmB / 100.0f) } else { rmB }
+        let mL = if (rmMask & byte(0x08)) != byte(0) { baseW * (rmL / 100.0f) } else { rmL }
+        let rX0 = baseX0 - mL; let rX1 = baseX0 + baseW + mR
+        let rY0 = baseY0 - mT; let rY1 = baseY0 + baseH + mB
+        let rW = if rX1 > rX0 { rX1 - rX0 } else { 0.0f }
+        let rH = if rY1 > rY0 { rY1 - rY0 } else { 0.0f }
         let nTgt = len(rt.env[0].events.intersectObservers[oi].targets)
         for ti in 0..nTgt {
             let tid = rt.env[0].events.intersectObservers[oi].targets[ti]
             var isInt = false
             var ratio = 0.0f
+            var bX = 0.0f; var bY = 0.0f; var bW = 0.0f; var bH = 0.0f
+            var iX = 0.0f; var iY = 0.0f; var iW = 0.0f; var iH = 0.0f
             if tid != dom.NONE_NODE && int(tid) < len(rt.env[0].arena.nodes) {
                 let bid = rt.env[0].arena.nodes[int(tid)].layoutBoxId
                 match &rt.env[0].layoutTree {
@@ -8715,17 +9278,19 @@ pub fn (rt: mut &WebRuntime) updateIntersections(scrollY: float, vpW: float, vpH
                             let bx = lt.boxes[int(bid)]
                             let x0 = bx.x; let x1 = bx.x + bx.w
                             let y0 = bx.y; let y1 = bx.y + bx.h
-                            let overlaps = x1 >= 0.0f && x0 <= vpW && y1 >= vpTop && y0 <= vpBot
+                            bX = x0 - rt.env[0].scrollX; bY = y0 - scrollY; bW = bx.w; bH = bx.h
+                            let overlaps = x1 >= rX0 && x0 <= rX1 && y1 >= rY0 && y0 <= rY1
                             if overlaps {
-                                let ix0 = if x0 > 0.0f { x0 } else { 0.0f }
-                                let ix1 = if x1 < vpW { x1 } else { vpW }
-                                let iy0 = if y0 > vpTop { y0 } else { vpTop }
-                                let iy1 = if y1 < vpBot { y1 } else { vpBot }
-                                let iw = if ix1 > ix0 { ix1 - ix0 } else { 0.0f }
-                                let ih = if iy1 > iy0 { iy1 - iy0 } else { 0.0f }
+                                let ix0 = if x0 > rX0 { x0 } else { rX0 }
+                                let ix1 = if x1 < rX1 { x1 } else { rX1 }
+                                let iy0 = if y0 > rY0 { y0 } else { rY0 }
+                                let iy1 = if y1 < rY1 { y1 } else { rY1 }
+                                iW = if ix1 > ix0 { ix1 - ix0 } else { 0.0f }
+                                iH = if iy1 > iy0 { iy1 - iy0 } else { 0.0f }
+                                iX = ix0 - rt.env[0].scrollX; iY = iy0 - scrollY
                                 let area = bx.w * bx.h
                                 if area > 0.0f {
-                                    ratio = (iw * ih) / area
+                                    ratio = (iW * iH) / area
                                     if ratio > 1.0f { ratio = 1.0f }
                                 } else {
                                     ratio = 1.0f
@@ -8737,7 +9302,12 @@ pub fn (rt: mut &WebRuntime) updateIntersections(scrollY: float, vpW: float, vpH
                     None {}
                 }
             }
-            if rt.env[0].events.updateTargetIntersection(oi, ti, isInt, ratio) {
+            if rt.env[0].events.updateTargetIntersectionRects(
+                oi, ti, isInt, ratio,
+                bX, bY, bW, bH,
+                rX0 - rt.env[0].scrollX, rY0 - scrollY, rW, rH,
+                iX, iY, iW, iH
+            ) {
                 queued += 1
             }
         }
@@ -8746,6 +9316,8 @@ pub fn (rt: mut &WebRuntime) updateIntersections(scrollY: float, vpW: float, vpH
     enterEnv(rt)
     let _fo = flushObserversActive(mut &rt.vm)
     let _dm = rt.vm.drainMicrotasks()
+    let _fo2 = flushObserversActive(mut &rt.vm)
+    let _dm2 = rt.vm.drainMicrotasks()
     leaveEnv(rt)
     return queued
 }
@@ -8971,6 +9543,12 @@ fn webHostGcRoots(extraVals: mut &[]js_value.JsVal, domSlots: mut &[]u32) {
     withActiveEnv(fn(slot: mut &[]WebEnv) {
         if len(slot) > 0 { collectEnvGcRoots(&slot[0], extraVals, domSlots) }
     })
+}
+
+fn webHostGcBusy(): bool {
+    var busy = false
+    withActiveEnv(fn(slot: mut &[]WebEnv) { busy = len(slot) == 0 })
+    return busy
 }
 
 pub fn (rt: mut &WebRuntime) gcCollect(): js_gc.GcStats {

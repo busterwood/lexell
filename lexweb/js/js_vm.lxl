@@ -21,6 +21,7 @@ pub type DomPropSetHook = fn(mut &JsVm, u32, js_value.PropId, js_value.JsVal): R
 pub type DomMethodHook = fn(mut &JsVm, u32, js_value.PropId, &[js_value.JsVal]): Result[js_value.JsVal, js_value.JsVal]
 pub type DomHasPropHook = fn(mut &JsVm, u32, js_value.PropId): Result[bool, js_value.JsVal]
 pub type HostGcRootsHook = fn(mut &[]js_value.JsVal, mut &[]u32)
+pub type HostGcBusyHook = fn(): bool
 pub type LazyCompileHook = fn(mut &js_value.JsHeap, u32): Result[bool, str]
 pub type ModuleLoaderHook = fn(mut &JsVm, &str, &str): Result[str, str]
 pub type ModuleResolverHook = fn(mut &JsVm, &str, &str): Result[str, str]
@@ -311,6 +312,7 @@ pub type JsVm = record {
     pub domMethodHook: Option[DomMethodHook]
     pub domHasProp: Option[DomHasPropHook]
     pub hostGcRoots: Option[HostGcRootsHook]
+    pub hostGcBusy: Option[HostGcBusyHook]
 
     pub maxOpsPerTurn: int; pub turnDeadlineNs: int; pub maxHeapBytes: int
     pub opsExecuted: int; pub turnStartNs: int; pub virtualClockMs: int; nextQuotaOps: int
@@ -631,7 +633,7 @@ pub fn newVm(): JsVm {
         constPropCache: newFastMap(), domMethodCache: newFastMap(), tmplSiteCache: newFastMap(), regexCache: newFastMap(), regexPool: [], typeofStrs: typeofStrs,
         symbolDescs: symDescs, symbolRegistry: newSecureMap(), symbolKeyFor: newFastMap(),
         moduleCache: newSecureMap(), moduleLoader: None, moduleResolver: None, currentModuleUrl: "", moduleLoadDepth: 0, moduleContexts: [], turnIoCreditNs: 0,
-        lazyCompile: None, hostDispatcher: None, domPropGet: None, domPropSet: None, domMethodHook: None, domHasProp: None, hostGcRoots: None,
+        lazyCompile: None, hostDispatcher: None, domPropGet: None, domPropSet: None, domMethodHook: None, domHasProp: None, hostGcRoots: None, hostGcBusy: None,
         maxOpsPerTurn: DEFAULT_MAX_OPS, turnDeadlineNs: DEFAULT_DEADLINE_NS,
         maxHeapBytes: DEFAULT_MAX_HEAP_BYTES, opsExecuted: 0, turnStartNs: 0,
         virtualClockMs: -1, nextQuotaOps: 4096, perfOriginNs: time.monotonicNs(),
@@ -1037,6 +1039,7 @@ pub fn (vm: mut &JsVm) setDomHooks(getH: Option[DomPropGetHook], setH: Option[Do
 }
 pub fn (vm: mut &JsVm) setDomHasPropHook(hasH: Option[DomHasPropHook]) { vm.domHasProp = hasH }
 pub fn (vm: mut &JsVm) setHostGcRootsHook(cb: Option[HostGcRootsHook]) { vm.hostGcRoots = cb }
+pub fn (vm: mut &JsVm) setHostGcBusyHook(cb: Option[HostGcBusyHook]) { vm.hostGcBusy = cb }
 pub fn (vm: &JsVm) saveTurnBudget(): TurnBudget {
     return TurnBudget{ maxOpsPerTurn: vm.maxOpsPerTurn, turnDeadlineNs: vm.turnDeadlineNs }
 }
@@ -3410,7 +3413,9 @@ fn (vm: mut &JsVm) checkQuota(): bool {
     if vm.turnDeadlineNs > 0 && (time.monotonicNs() - vm.turnStartNs) >= vm.turnDeadlineNs {
         vm.turnAborted = "turn quota exceeded: deadline reached"; return false
     }
-    if vm.autoGc && js_gc.shouldCollect(&vm.heap) {
+    var gcBusy = false
+    match vm.hostGcBusy { Some(hb) { gcBusy = hb() } None {} }
+    if !gcBusy && vm.autoGc && js_gc.shouldCollect(&vm.heap) {
         vm.autoGcRuns += 1
         if vm.gcCollect(&[]).liveBytesAfter > vm.maxHeapBytes { vm.turnAborted = "turn quota exceeded: heap cap reached"; return false }
     }
@@ -3433,6 +3438,12 @@ fn (vm: mut &JsVm) runProtoWithModuleCtx(protoIdx: u32, moduleCtxIdx: int): Resu
         Ok(v) { return Ok(v) }
         Err(exc) { return Err(if len(vm.turnAborted) > 0 { vm.turnAborted.clone() } else { vm.valToStr(exc) }) }
     }
+}
+
+pub fn (vm: mut &JsVm) makeArrayIterator(arrVal: js_value.JsVal): js_value.JsVal {
+    let iterObj = vm.heap.newPlainObj(vm.builtinIterProtoIdx)
+    vm.heap.objects[int(iterObj)].elements = [arrVal, js_value.valInt(i32(0)), js_value.valInt(ITER_ARRAY)]
+    return js_value.valObj(iterObj)
 }
 
 pub fn (vm: mut &JsVm) runProto(protoIdx: u32): Result[js_value.JsVal, str] {
@@ -3459,8 +3470,12 @@ pub fn (vm: mut &JsVm) callValRaw(fnVal: js_value.JsVal, thisVal: js_value.JsVal
     if k == js_value.OBJ_NATIVE_FN {
         let natId = vm.heap.nativeFns[int(vm.heap.objects[int(objIdx)].auxIdx)]
         let prevCallee = vm.curCalleeObjIdx; let prevCtor = vm.inConstruct
+        let rm = len(vm.tempRoots)
+        append(mut &vm.tempRoots, fnVal); append(mut &vm.tempRoots, thisVal)
+        for ai in 0..len(args) { append(mut &vm.tempRoots, args[ai]) }
         vm.curCalleeObjIdx = objIdx; vm.inConstruct = false
         let res = vm.dispatchNative(natId, thisVal, args)
+        vm.popTempRootsTo(rm)
         vm.curCalleeObjIdx = prevCallee; vm.inConstruct = prevCtor
         return res
     }
@@ -3496,8 +3511,12 @@ fn (vm: mut &JsVm) constructValRaw(ctorVal: js_value.JsVal, args: &[js_value.JsV
         let natId = vm.heap.nativeFns[int(vm.heap.objects[int(objIdx)].auxIdx)]
         if !isNativeCtor(natId) { return Err(vm.typeErr("Value is not a constructor")) }
         let prevCallee = vm.curCalleeObjIdx; let prevCtor = vm.inConstruct
+        let rm = len(vm.tempRoots)
+        append(mut &vm.tempRoots, ctorVal); append(mut &vm.tempRoots, newTarget)
+        for ai in 0..len(args) { append(mut &vm.tempRoots, args[ai]) }
         vm.curCalleeObjIdx = objIdx; vm.inConstruct = true
         let res = vm.dispatchNative(natId, js_value.JS_UNDEF, args)
+        vm.popTempRootsTo(rm)
         vm.curCalleeObjIdx = prevCallee; vm.inConstruct = prevCtor
         if res.isOk() && js_value.isObj(newTarget) && newTarget != ctorVal {
             let rv = res.unwrap()
@@ -4283,8 +4302,11 @@ fn (vm: mut &JsVm) execLoop(minDepth: int): Result[js_value.JsVal, js_value.JsVa
                             var argCopy: []js_value.JsVal = withCapacity(c)
                             for i in 0..c { append(mut &argCopy, vm.regs[argStart + i]) }
                             let prevC = vm.curCalleeObjIdx; let prevNew = vm.inConstruct
+                            let rm = len(vm.tempRoots)
+                            append(mut &vm.tempRoots, js_value.valObj(calObjIdx))
                             vm.curCalleeObjIdx = calObjIdx; vm.inConstruct = isNew
                             let res = vm.dispatchNative(natId, thisVal, &argCopy)
+                            vm.popTempRootsTo(rm)
                             vm.curCalleeObjIdx = prevC; vm.inConstruct = prevNew
                             match res { Ok(v) { vm.regs[base + a] = v; continue } Err(exc) { errVal = exc } }
                         }
@@ -8206,9 +8228,14 @@ fn (vm: mut &JsVm) callIntlBuiltin(natId: int, thisVal: js_value.JsVal, args: &[
     if natId == NAT_INTL_DTF_FORMAT || natId == NAT_INTL_DTF_PARTS {
         var ms = if vm.virtualClockMs >= 0 { vm.virtualClockMs } else { time.unixMillis() }
         if len(args) > 0 && args[0] != js_value.JS_UNDEF {
+            var numMs = 0.0f
             if js_value.isObj(args[0]) && len(vm.heap.objects[int(js_value.asIdx(args[0]))].elements) > 0 && vm.heap.objects[int(js_value.asIdx(args[0]))].protoIdx == vm.dateProtoIdx {
-                ms = int(vm.toNumber(vm.heap.objects[int(js_value.asIdx(args[0]))].elements[0]))
-            } else { ms = int(vm.toNumber(args[0])) }
+                numMs = vm.toNumber(vm.heap.objects[int(js_value.asIdx(args[0]))].elements[0])
+            } else { numMs = vm.toNumber(args[0]) }
+            if numMs.isNaN() || numMs.isInf() || numMs < -8.64e15f || numMs > 8.64e15f {
+                return Err(vm.rangeErr("Invalid time value"))
+            }
+            ms = int(numMs)
         }
         let cd = msToCivilUtc(ms)
         let loc = vm.optStr(thisVal, "locale", "en-US")
