@@ -1,8 +1,9 @@
-// multiproc: Multi-process browser supervisor for `lexweb-shell`.
-// Spawns and supervises ONE `lexweb-net` broker child and per-origin sandboxed
-// `lexweb-tab` renderer children mounted via `OP_MOUNT_PORTAL` (`lexui+unix://`).
-// Handles cross-origin process swaps, instant SIGKILL crash isolation & reaping,
-// shared SQLite profile RPCs over `lexweb-net`, and zero-orphan clean shutdown.
+// multiproc: Multi-process Site-Instance browser supervisor for `lexweb-shell`.
+// Spawns and supervises ONE `lexweb-net` broker child and one sandboxed `lexweb-tab`
+// renderer worker per distinct origin, mounted via `OP_MOUNT_PORTAL` (`lexui+unix://`).
+// Same-origin tabs multiplex cleanly inside their shared `lexweb-tab` worker (sharing
+// one `lexweb-net` connection, one portal socket, and one process baseline), while
+// distinct origins remain isolated in separate sandboxed `lexweb-tab` processes.
 
 import "binary"
 import "fs"
@@ -15,17 +16,27 @@ import "../net/storage"
 import "./proto"
 import "./shm"
 
-pub type TabProc = record {
-    pub tabId: int
+pub type WorkerProc = record {
+    pub workerId: int
     pub pid: int
     pub origin: str
     pub ctrlFd: int
     pub portalSockPath: str
     pub portalUri: str
     pub alive: bool
+    pub tabIds: []int
+    pub cmdTabId: int
+    pub activeTabId: int
+    child: Option[proc.Child]
+}
+
+pub type TabBinding = record {
+    pub tabId: int
+    pub workerId: int
+    pub origin: str
+    pub portalUri: str
     pub crashed: bool
     pub crashReason: str
-    child: Option[proc.Child]
 }
 
 pub type TabUpdate = record {
@@ -53,11 +64,13 @@ pub type MultiProcMgr = record {
     pub tabBin: str
     pub sockDir: str
     nextGen: int
+    nextWorkerId: int
     nextReqId: u32
     netChild: Option[proc.Child]
     pub netPid: int
     pub netCtrlFd: int
-    pub tabs: []TabProc
+    pub workers: []WorkerProc
+    pub bindings: []TabBinding
 }
 
 fn emptyTabState(): proto.TabStateMsg {
@@ -66,7 +79,7 @@ fn emptyTabState(): proto.TabStateMsg {
         blockedTrackers: u32(0), scriptsExecuted: u32(0), trimmed: false,
         layoutMsX100: u32(0), loadingDone: true, domBytes: u32(0),
         uniqueStyles: u32(0), layoutBoxes: u32(0), casHits: u32(0),
-        hstsActive: false, cspSummary: ""
+        hstsActive: false, cspSummary: "", tabId: u32(0)
     }
 }
 
@@ -74,19 +87,27 @@ fn emptyTabUpdate(tabId: int): TabUpdate {
     return TabUpdate{
         tabId: tabId,
         hasState: false, state: emptyTabState(),
-        hasEvents: false, events: proto.TabEventsMsg{console: [], net: []},
-        hasNavReq: false, navReq: proto.TabNavReqMsg{url: "", method: "", body: "", contentType: "", navKind: byte(0)},
+        hasEvents: false, events: proto.TabEventsMsg{console: [], net: [], tabId: u32(0)},
+        hasNavReq: false, navReq: proto.TabNavReqMsg{url: "", method: "", body: "", contentType: "", navKind: byte(0), tabId: u32(0)},
         hasDevToolsSnap: false, snapHtml: "",
         hasDisplayWire: false, displayWireLen: 0,
         crashed: false, crashReason: ""
     }
 }
 
+fn emptyWorkerPlaceholder(): WorkerProc {
+    return WorkerProc{
+        workerId: 0, pid: 0, origin: "", ctrlFd: -1, portalSockPath: "",
+        portalUri: "", alive: false, tabIds: [], cmdTabId: 0, activeTabId: 0,
+        child: None
+    }
+}
+
 pub fn disabled(): MultiProcMgr {
     return MultiProcMgr{
         enabled: false, sandboxOn: true, portalMode: false, liveNetwork: false,
-        netBin: "", tabBin: "", sockDir: "", nextGen: 1, nextReqId: u32(1),
-        netChild: None, netPid: 0, netCtrlFd: -1, tabs: []
+        netBin: "", tabBin: "", sockDir: "", nextGen: 1, nextWorkerId: 1, nextReqId: u32(1),
+        netChild: None, netPid: 0, netCtrlFd: -1, workers: [], bindings: []
     }
 }
 
@@ -190,89 +211,223 @@ pub fn start(
         tabBin: tabBin,
         sockDir: sockDir,
         nextGen: 1,
+        nextWorkerId: 1,
         nextReqId: u32(1),
         netChild: Some(netChild),
         netPid: netPid,
         netCtrlFd: sp.a,
-        tabs: []
+        workers: [],
+        bindings: []
     }
     // Verify lexweb-net responds to NRPC_STATS
     let _st = mgr.netStats()
     return Ok(mgr)
 }
 
-pub fn (m: &MultiProcMgr) findTabIdx(tabId: int): int {
-    for i in 0..len(m.tabs) {
-        if m.tabs[i].tabId == tabId { return i }
+pub fn (m: &MultiProcMgr) findBindingIdx(tabId: int): int {
+    for i in 0..len(m.bindings) {
+        if m.bindings[i].tabId == tabId { return i }
     }
     return -1
 }
 
+fn (m: &MultiProcMgr) findWorkerIdxById(workerId: int): int {
+    for i in 0..len(m.workers) {
+        if m.workers[i].workerId == workerId { return i }
+    }
+    return -1
+}
+
+fn (m: &MultiProcMgr) findLiveWorkerIdxByOrigin(origin: &str): int {
+    if len(origin) == 0 { return -1 }
+    for i in 0..len(m.workers) {
+        if m.workers[i].alive && m.workers[i].ctrlFd >= 0 && m.workers[i].origin == origin {
+            return i
+        }
+    }
+    return -1
+}
+
+fn (m: &MultiProcMgr) tabWorkerIdx(tabId: int): int {
+    let bIdx = m.findBindingIdx(tabId)
+    if bIdx < 0 || m.bindings[bIdx].crashed { return -1 }
+    let wIdx = m.findWorkerIdxById(m.bindings[bIdx].workerId)
+    if wIdx < 0 || !m.workers[wIdx].alive || m.workers[wIdx].ctrlFd < 0 { return -1 }
+    return wIdx
+}
+
 pub fn (m: &MultiProcMgr) tabPid(tabId: int): int {
-    let idx = m.findTabIdx(tabId)
-    if idx < 0 || !m.tabs[idx].alive { return 0 }
-    return m.tabs[idx].pid
+    let wIdx = m.tabWorkerIdx(tabId)
+    if wIdx < 0 { return 0 }
+    return m.workers[wIdx].pid
 }
 
 pub fn (m: &MultiProcMgr) tabOrigin(tabId: int): str {
-    let idx = m.findTabIdx(tabId)
-    if idx < 0 { return "" }
-    return m.tabs[idx].origin.clone()
+    let bIdx = m.findBindingIdx(tabId)
+    if bIdx < 0 { return "" }
+    return m.bindings[bIdx].origin.clone()
 }
 
 pub fn (m: &MultiProcMgr) tabPortalUri(tabId: int): str {
-    let idx = m.findTabIdx(tabId)
-    if idx < 0 || !m.tabs[idx].alive { return "" }
-    return m.tabs[idx].portalUri.clone()
+    let wIdx = m.tabWorkerIdx(tabId)
+    if wIdx < 0 { return "" }
+    return m.workers[wIdx].portalUri.clone()
 }
 
 pub fn (m: &MultiProcMgr) liveTabCount(): int {
     var n = 0
-    for i in 0..len(m.tabs) {
-        if m.tabs[i].alive { n += 1 }
+    for i in 0..len(m.bindings) {
+        if m.tabWorkerIdx(m.bindings[i].tabId) >= 0 { n += 1 }
     }
     return n
 }
 
-pub fn (m: mut &MultiProcMgr) stopTab(tabId: int) {
-    let idx = m.findTabIdx(tabId)
-    if idx < 0 { return }
-    if m.tabs[idx].ctrlFd >= 0 {
-        let _sh = proto.writeFrame(m.tabs[idx].ctrlFd, &proto.Frame{
+pub fn (m: &MultiProcMgr) liveWorkerCount(): int {
+    var n = 0
+    for i in 0..len(m.workers) {
+        if m.workers[i].alive { n += 1 }
+    }
+    return n
+}
+
+fn (m: mut &MultiProcMgr) shutdownWorkerAt(wIdx: int) {
+    if wIdx < 0 || wIdx >= len(m.workers) { return }
+    if m.workers[wIdx].ctrlFd >= 0 {
+        let _sh = proto.writeFrame(m.workers[wIdx].ctrlFd, &proto.Frame{
             msgType: proto.MSG_SHUTDOWN, reqId: m.allocReqId(), payload: []
         })
-        shm.closeFd(m.tabs[idx].ctrlFd)
-        m.tabs[idx].ctrlFd = -1
+        shm.closeFd(m.workers[wIdx].ctrlFd)
+        m.workers[wIdx].ctrlFd = -1
     }
-    let _ex = reapChildWithGrace(mut &m.tabs[idx].child, 250)
-    shm.unlinkPath(&m.tabs[idx].portalSockPath)
-    m.tabs[idx].alive = false
-    m.tabs[idx].pid = 0
+    let _ex = reapChildWithGrace(mut &m.workers[wIdx].child, 250)
+    shm.unlinkPath(&m.workers[wIdx].portalSockPath)
+    m.workers[wIdx].alive = false
+    m.workers[wIdx].pid = 0
 
-    // Compact removed slot out of m.tabs
-    var kept: []TabProc = []
-    for i in 0..len(m.tabs) {
-        if i != idx {
-            let placeholder = TabProc{
-                tabId: 0, pid: 0, origin: "", ctrlFd: -1, portalSockPath: "",
-                portalUri: "", alive: false, crashed: false, crashReason: "", child: None
-            }
-            append(mut &kept, replace(mut &m.tabs[i], placeholder))
+    var kept: []WorkerProc = []
+    for i in 0..len(m.workers) {
+        if i != wIdx {
+            append(mut &kept, replace(mut &m.workers[i], emptyWorkerPlaceholder()))
         }
     }
-    m.tabs = kept
+    m.workers = kept
+}
+
+fn (m: mut &MultiProcMgr) selectWorkerTab(wIdx: int, tabId: int, makeActive: bool): Result[bool, str] {
+    if wIdx < 0 || wIdx >= len(m.workers) || !m.workers[wIdx].alive || m.workers[wIdx].ctrlFd < 0 {
+        return Err("tab worker not running")
+    }
+    if !makeActive && m.workers[wIdx].cmdTabId == tabId {
+        return Ok(true)
+    }
+    if makeActive && m.workers[wIdx].cmdTabId == tabId && m.workers[wIdx].activeTabId == tabId {
+        return Ok(true)
+    }
+    let pl = proto.encodeTabCmd(&proto.TabCmdMsg{
+        cmd: proto.TCMD_SELECT_TAB,
+        argA: i32(tabId),
+        argB: i32(if makeActive { 1 } else { 0 }),
+        text: "",
+        extra: ""
+    })
+    let _w = try proto.writeFrame(m.workers[wIdx].ctrlFd, &proto.Frame{
+        msgType: proto.MSG_TAB_CMD, reqId: m.allocReqId(), payload: pl
+    })
+    m.workers[wIdx].cmdTabId = tabId
+    if makeActive { m.workers[wIdx].activeTabId = tabId }
+    return Ok(true)
+}
+
+pub fn (m: mut &MultiProcMgr) selectTab(tabId: int, makeActive: bool): Result[bool, str] {
+    let wIdx = m.tabWorkerIdx(tabId)
+    if wIdx < 0 { return Err("tab worker not running") }
+    return m.selectWorkerTab(wIdx, tabId, makeActive)
+}
+
+pub fn (m: mut &MultiProcMgr) stopTab(tabId: int) {
+    let bIdx = m.findBindingIdx(tabId)
+    if bIdx < 0 { return }
+    let wid = m.bindings[bIdx].workerId
+
+    // Compact removed binding out of m.bindings
+    var keptB: []TabBinding = []
+    for i in 0..len(m.bindings) {
+        if i != bIdx {
+            append(mut &keptB, TabBinding{
+                tabId: m.bindings[i].tabId,
+                workerId: m.bindings[i].workerId,
+                origin: m.bindings[i].origin.clone(),
+                portalUri: m.bindings[i].portalUri.clone(),
+                crashed: m.bindings[i].crashed,
+                crashReason: m.bindings[i].crashReason.clone()
+            })
+        }
+    }
+    m.bindings = keptB
+
+    let wIdx = m.findWorkerIdxById(wid)
+    if wIdx < 0 { return }
+
+    // Detach tabId from worker.tabIds
+    var keptTids: []int = []
+    for i in 0..len(m.workers[wIdx].tabIds) {
+        if m.workers[wIdx].tabIds[i] != tabId {
+            append(mut &keptTids, m.workers[wIdx].tabIds[i])
+        }
+    }
+    m.workers[wIdx].tabIds = keptTids
+
+    if len(m.workers[wIdx].tabIds) == 0 {
+        // Last tab on this site-instance worker -> shut down and reap cleanly!
+        m.shutdownWorkerAt(wIdx)
+        return
+    }
+
+    // Sibling tabs remain on this shared worker -> only close this tab's slot!
+    if m.workers[wIdx].alive && m.workers[wIdx].ctrlFd >= 0 {
+        let pl = proto.encodeTabCmd(&proto.TabCmdMsg{
+            cmd: proto.TCMD_CLOSE_TAB, argA: i32(tabId), argB: i32(0), text: "", extra: ""
+        })
+        let _w = proto.writeFrame(m.workers[wIdx].ctrlFd, &proto.Frame{
+            msgType: proto.MSG_TAB_CMD, reqId: m.allocReqId(), payload: pl
+        })
+    }
+    if m.workers[wIdx].cmdTabId == tabId { m.workers[wIdx].cmdTabId = 0 }
+    if m.workers[wIdx].activeTabId == tabId { m.workers[wIdx].activeTabId = 0 }
 }
 
 pub fn (m: mut &MultiProcMgr) ensureTabForOrigin(tabId: int, origin: &str, warcPath: &str): Result[str, str] {
     if !m.enabled || m.netCtrlFd < 0 { return Err("multiproc manager not started") }
-    let existingIdx = m.findTabIdx(tabId)
-    if existingIdx >= 0 && m.tabs[existingIdx].alive && !m.tabs[existingIdx].crashed && m.tabs[existingIdx].origin == origin {
-        return Ok(m.tabs[existingIdx].portalUri.clone())
-    }
-    if existingIdx >= 0 {
+
+    // 1. Already attached to a live worker matching this exact origin?
+    let existingB = m.findBindingIdx(tabId)
+    if existingB >= 0 {
+        let oldW = m.findWorkerIdxById(m.bindings[existingB].workerId)
+        if !m.bindings[existingB].crashed && oldW >= 0 && m.workers[oldW].alive && m.workers[oldW].origin == origin {
+            return Ok(m.workers[oldW].portalUri.clone())
+        }
+        // Detach from previous origin/crashed worker (reaps old worker only if empty!)
         m.stopTab(tabId)
     }
 
+    // 2. Site-Instance sharing: reuse an existing live worker for the SAME origin!
+    let sharedW = m.findLiveWorkerIdxByOrigin(origin)
+    if sharedW >= 0 {
+        append(mut &m.workers[sharedW].tabIds, tabId)
+        let pUri = m.workers[sharedW].portalUri.clone()
+        append(mut &m.bindings, TabBinding{
+            tabId: tabId,
+            workerId: m.workers[sharedW].workerId,
+            origin: origin.clone(),
+            portalUri: pUri.clone(),
+            crashed: false,
+            crashReason: ""
+        })
+        let _sel = try m.selectWorkerTab(sharedW, tabId, false)
+        return Ok(pUri)
+    }
+
+    // 3. No existing live worker for this origin -> spawn a fresh sandboxed lexweb-tab worker
     let ctrlSp = try shm.socketPair()
     let netSpRes = shm.socketPair()
     if netSpRes.isErr() {
@@ -281,7 +436,7 @@ pub fn (m: mut &MultiProcMgr) ensureTabForOrigin(tabId: int, origin: &str, warcP
     }
     let netSp = netSpRes.unwrap()
 
-    // 1. Register pinned-origin netSp.a with lexweb-net via SCM_RIGHTS
+    // Register pinned-origin netSp.a with lexweb-net via SCM_RIGHTS
     let rid = m.allocReqId()
     let addPl = proto.encodeNetAddClient(&proto.NetAddClientMsg{
         origin: origin.clone(), warcPath: warcPath.clone()
@@ -307,13 +462,15 @@ pub fn (m: mut &MultiProcMgr) ensureTabForOrigin(tabId: int, origin: &str, warcP
         return Err("ack MSG_NET_ADD_CLIENT: " + ackRes.unwrapErr())
     }
 
-    // 2. Spawn sandboxed lexweb-tab inheriting ctrlSp.b and netSp.b
+    // Spawn sandboxed lexweb-tab inheriting ctrlSp.b and netSp.b
     let _c1 = shm.clearCloexec(ctrlSp.b)
     let _c2 = shm.clearCloexec(netSp.b)
     let gen = m.nextGen
     m.nextGen += 1
+    let workerId = m.nextWorkerId
+    m.nextWorkerId += 1
     let sockPath = if m.portalMode {
-        m.sockDir.clone() + "/t" + intToStr(tabId) + "_" + intToStr(gen) + ".sock"
+        m.sockDir.clone() + "/w" + intToStr(workerId) + "_" + intToStr(gen) + ".sock"
     } else { "" }
     let portalUri = if len(&sockPath) > 0 { "lexui+unix://" + sockPath.clone() } else { "" }
 
@@ -341,7 +498,7 @@ pub fn (m: mut &MultiProcMgr) ensureTabForOrigin(tabId: int, origin: &str, warcP
     var child = started.unwrap()
     let pid = child.pid()
 
-    // 3. In portal mode, wait for MSG_TAB_READY (guarantees --portal-sock is bound & sandbox active)
+    // In portal mode, wait for MSG_TAB_READY (guarantees --portal-sock is bound & sandbox active)
     if len(&sockPath) > 0 {
         let rev = shm.pollReadFds(&[ctrlSp.a], 5000)
         if (rev[0] & shm.POLLIN) == 0 {
@@ -365,64 +522,79 @@ pub fn (m: mut &MultiProcMgr) ensureTabForOrigin(tabId: int, origin: &str, warcP
         }
     }
 
-    append(mut &m.tabs, TabProc{
-        tabId: tabId, pid: pid, origin: origin.clone(), ctrlFd: ctrlSp.a,
+    var initTids: []int = []
+    append(mut &initTids, tabId)
+    let newWIdx = len(m.workers)
+    append(mut &m.workers, WorkerProc{
+        workerId: workerId, pid: pid, origin: origin.clone(), ctrlFd: ctrlSp.a,
         portalSockPath: sockPath, portalUri: portalUri.clone(),
-        alive: true, crashed: false, crashReason: "", child: Some(child)
+        alive: true, tabIds: initTids, cmdTabId: 0, activeTabId: 0,
+        child: Some(child)
     })
+    append(mut &m.bindings, TabBinding{
+        tabId: tabId, workerId: workerId, origin: origin.clone(),
+        portalUri: portalUri.clone(), crashed: false, crashReason: ""
+    })
+    let _sel = try m.selectWorkerTab(newWIdx, tabId, true)
     return Ok(portalUri)
 }
 
 pub fn (m: mut &MultiProcMgr) sendNavigate(tabId: int, targetUrl: &str, vpW: int, vpH: int): Result[bool, str] {
-    let idx = m.findTabIdx(tabId)
-    if idx < 0 || !m.tabs[idx].alive || m.tabs[idx].ctrlFd < 0 { return Err("tab worker not running") }
+    let wIdx = m.tabWorkerIdx(tabId)
+    if wIdx < 0 { return Err("tab worker not running") }
+    let _sel = try m.selectWorkerTab(wIdx, tabId, false)
     let pl = proto.encodeNavigateReq(&proto.NavigateReq{
         url: targetUrl.clone(), viewportW: u16(max(200, vpW)), viewportH: u16(max(160, vpH))
     })
-    let _w = try proto.writeFrame(m.tabs[idx].ctrlFd, &proto.Frame{
+    let _w = try proto.writeFrame(m.workers[wIdx].ctrlFd, &proto.Frame{
         msgType: proto.MSG_NAVIGATE, reqId: m.allocReqId(), payload: pl
     })
     return Ok(true)
 }
 
 pub fn (m: mut &MultiProcMgr) sendTabCmd(tabId: int, cmd: byte, argA: int, argB: int, text: &str, extra: &str): Result[bool, str] {
-    let idx = m.findTabIdx(tabId)
-    if idx < 0 || !m.tabs[idx].alive || m.tabs[idx].ctrlFd < 0 { return Err("tab worker not running") }
+    let wIdx = m.tabWorkerIdx(tabId)
+    if wIdx < 0 { return Err("tab worker not running") }
+    let _sel = try m.selectWorkerTab(wIdx, tabId, false)
     let pl = proto.encodeTabCmd(&proto.TabCmdMsg{
         cmd: cmd, argA: i32(argA), argB: i32(argB), text: text.clone(), extra: extra.clone()
     })
-    let _w = try proto.writeFrame(m.tabs[idx].ctrlFd, &proto.Frame{
+    let _w = try proto.writeFrame(m.workers[wIdx].ctrlFd, &proto.Frame{
         msgType: proto.MSG_TAB_CMD, reqId: m.allocReqId(), payload: pl
     })
     return Ok(true)
 }
 
 pub fn (m: mut &MultiProcMgr) sendBlurTrim(tabId: int): Result[bool, str] {
-    let idx = m.findTabIdx(tabId)
-    if idx < 0 || !m.tabs[idx].alive || m.tabs[idx].ctrlFd < 0 { return Err("tab worker not running") }
-    let _w = try proto.writeFrame(m.tabs[idx].ctrlFd, &proto.Frame{
-        msgType: proto.MSG_BLUR_TRIM, reqId: m.allocReqId(), payload: []
+    let wIdx = m.tabWorkerIdx(tabId)
+    if wIdx < 0 { return Err("tab worker not running") }
+    let pl = proto.encodeTabIdPayload(u32(tabId))
+    let _w = try proto.writeFrame(m.workers[wIdx].ctrlFd, &proto.Frame{
+        msgType: proto.MSG_BLUR_TRIM, reqId: m.allocReqId(), payload: pl
     })
     return Ok(true)
 }
 
 pub fn (m: mut &MultiProcMgr) sendFocus(tabId: int): Result[bool, str] {
-    let idx = m.findTabIdx(tabId)
-    if idx < 0 || !m.tabs[idx].alive || m.tabs[idx].ctrlFd < 0 { return Err("tab worker not running") }
-    let _w = try proto.writeFrame(m.tabs[idx].ctrlFd, &proto.Frame{
-        msgType: proto.MSG_FOCUS, reqId: m.allocReqId(), payload: []
+    let wIdx = m.tabWorkerIdx(tabId)
+    if wIdx < 0 { return Err("tab worker not running") }
+    let pl = proto.encodeTabIdPayload(u32(tabId))
+    let _w = try proto.writeFrame(m.workers[wIdx].ctrlFd, &proto.Frame{
+        msgType: proto.MSG_FOCUS, reqId: m.allocReqId(), payload: pl
     })
+    m.workers[wIdx].activeTabId = tabId
+    m.workers[wIdx].cmdTabId = tabId
     return Ok(true)
 }
 
-/// Polls lexuiFd (if >= 0) plus all live tab ctrlFds simultaneously with timeoutMs (-1 = 0 wakeups).
+/// Polls lexuiFd (if >= 0) plus all live worker ctrlFds simultaneously with timeoutMs (-1 = 0 wakeups).
 /// Returns true if lexuiFd is readable or hung up.
 pub fn (m: &MultiProcMgr) waitEvents(lexuiFd: int, timeoutMs: int): bool {
     var fds: []int = []
     if lexuiFd >= 0 { append(mut &fds, lexuiFd) }
-    for i in 0..len(m.tabs) {
-        if m.tabs[i].alive && m.tabs[i].ctrlFd >= 0 {
-            append(mut &fds, m.tabs[i].ctrlFd)
+    for i in 0..len(m.workers) {
+        if m.workers[i].alive && m.workers[i].ctrlFd >= 0 {
+            append(mut &fds, m.workers[i].ctrlFd)
         }
     }
     if len(&fds) == 0 {
@@ -436,15 +608,21 @@ pub fn (m: &MultiProcMgr) waitEvents(lexuiFd: int, timeoutMs: int): bool {
     return false
 }
 
-/// Drains all ready control frames from live `lexweb-tab` children and detects/reaps crashed tabs.
+fn fallbackTabId(w: &WorkerProc): int {
+    if w.activeTabId > 0 { return w.activeTabId }
+    if len(w.tabIds) > 0 { return w.tabIds[0] }
+    return 0
+}
+
+/// Drains all ready control frames from live `lexweb-tab` workers and detects/reaps crashed workers.
 pub fn (m: mut &MultiProcMgr) pumpTabs(): []TabUpdate {
     var updates: []TabUpdate = []
-    if !m.enabled || len(m.tabs) == 0 { return updates }
+    if !m.enabled || len(m.workers) == 0 { return updates }
 
-    for i in 0..len(m.tabs) {
-        if !m.tabs[i].alive || m.tabs[i].ctrlFd < 0 { continue }
-        let fd = m.tabs[i].ctrlFd
-        let tid = m.tabs[i].tabId
+    for i in 0..len(m.workers) {
+        if !m.workers[i].alive || m.workers[i].ctrlFd < 0 { continue }
+        let fd = m.workers[i].ctrlFd
+        let defTid = fallbackTabId(&m.workers[i])
 
         // Drain all available frames non-blockingly using 0ms poll
         var guard = 0
@@ -455,29 +633,54 @@ pub fn (m: mut &MultiProcMgr) pumpTabs(): []TabUpdate {
             if (rev[0] & shm.POLLIN) != 0 {
                 match proto.readFrame(fd) {
                     Ok(fr) {
-                        var u = emptyTabUpdate(tid)
                         if fr.msgType == proto.MSG_TAB_STATE {
                             match proto.decodeTabState(&fr.payload) {
-                                Ok(st) { u.hasState = true; u.state = st; append(mut &updates, u) }
+                                Ok(st) {
+                                    let tid = if int(st.tabId) > 0 { int(st.tabId) } else { defTid }
+                                    var u = emptyTabUpdate(tid)
+                                    u.hasState = true
+                                    u.state = st
+                                    append(mut &updates, u)
+                                }
                                 Err(_) {}
                             }
                         } else if fr.msgType == proto.MSG_TAB_EVENTS {
                             match proto.decodeTabEvents(&fr.payload) {
-                                Ok(ev) { u.hasEvents = true; u.events = ev; append(mut &updates, u) }
+                                Ok(ev) {
+                                    let tid = if int(ev.tabId) > 0 { int(ev.tabId) } else { defTid }
+                                    var u = emptyTabUpdate(tid)
+                                    u.hasEvents = true
+                                    u.events = ev
+                                    append(mut &updates, u)
+                                }
                                 Err(_) {}
                             }
                         } else if fr.msgType == proto.MSG_TAB_NAV_REQ {
                             match proto.decodeTabNavReq(&fr.payload) {
-                                Ok(nr) { u.hasNavReq = true; u.navReq = nr; append(mut &updates, u) }
+                                Ok(nr) {
+                                    let tid = if int(nr.tabId) > 0 { int(nr.tabId) } else { defTid }
+                                    var u = emptyTabUpdate(tid)
+                                    u.hasNavReq = true
+                                    u.navReq = nr
+                                    append(mut &updates, u)
+                                }
                                 Err(_) {}
                             }
                         } else if fr.msgType == proto.MSG_DEVTOOLS_SNAPSHOT {
+                            let snap = proto.decodeDevToolsSnap(&fr.payload)
+                            let tid = if int(snap.tabId) > 0 { int(snap.tabId) } else { defTid }
+                            var u = emptyTabUpdate(tid)
                             u.hasDevToolsSnap = true
-                            u.snapHtml = strFromBytes(&fr.payload)
+                            u.snapHtml = snap.html
                             append(mut &updates, u)
                         } else if fr.msgType == proto.MSG_DISPLAY_FRAME {
                             match proto.decodeDisplayFrame(&fr.payload) {
-                                Ok(df) { u.hasDisplayWire = true; u.displayWireLen = len(df.wireBytes); append(mut &updates, u) }
+                                Ok(df) {
+                                    var u = emptyTabUpdate(defTid)
+                                    u.hasDisplayWire = true
+                                    u.displayWireLen = len(df.wireBytes)
+                                    append(mut &updates, u)
+                                }
                                 Err(_) {}
                             }
                         }
@@ -488,20 +691,26 @@ pub fn (m: mut &MultiProcMgr) pumpTabs(): []TabUpdate {
                     }
                 }
             }
-            // POLLHUP / POLLERR / EOF: reap child and report crash!
+            // POLLHUP / POLLERR / EOF: reap worker and report crash for EVERY bound tabId!
             shm.closeFd(fd)
-            m.tabs[i].ctrlFd = -1
-            m.tabs[i].alive = false
-            m.tabs[i].crashed = true
-            shm.unlinkPath(&m.tabs[i].portalSockPath)
-            let exReason = reapChildWithGrace(mut &m.tabs[i].child, 50)
+            m.workers[i].ctrlFd = -1
+            m.workers[i].alive = false
+            shm.unlinkPath(&m.workers[i].portalSockPath)
+            let exReason = reapChildWithGrace(mut &m.workers[i].child, 50)
             let reason = if len(&exReason) > 0 { exReason } else { "unexpected exit (SIGKILL/crash)" }
-            m.tabs[i].crashReason = reason.clone()
-            m.tabs[i].pid = 0
-            var cu = emptyTabUpdate(tid)
-            cu.crashed = true
-            cu.crashReason = reason
-            append(mut &updates, cu)
+            m.workers[i].pid = 0
+            for ti in 0..len(m.workers[i].tabIds) {
+                let cTid = m.workers[i].tabIds[ti]
+                let bIdx = m.findBindingIdx(cTid)
+                if bIdx >= 0 {
+                    m.bindings[bIdx].crashed = true
+                    m.bindings[bIdx].crashReason = reason.clone()
+                }
+                var cu = emptyTabUpdate(cTid)
+                cu.crashed = true
+                cu.crashReason = reason.clone()
+                append(mut &updates, cu)
+            }
             break
         }
     }
@@ -654,13 +863,15 @@ pub fn (m: mut &MultiProcMgr) netSeedBookmarks(defs: &[storage.BookmarkEntry]): 
     }
 }
 
-/// Cleanly terminates and reaps ALL `lexweb-tab` and `lexweb-net` children (ZERO orphans!).
+/// Cleanly terminates and reaps ALL `lexweb-tab` workers and `lexweb-net` (ZERO orphans!).
 pub fn (m: mut &MultiProcMgr) shutdown() {
     if !m.enabled { return }
-    // Stop all tabs first so they drop their net FDs cleanly
-    while len(m.tabs) > 0 {
-        let tid = m.tabs[0].tabId
+    while len(m.bindings) > 0 {
+        let tid = m.bindings[0].tabId
         m.stopTab(tid)
+    }
+    while len(m.workers) > 0 {
+        m.shutdownWorkerAt(0)
     }
     if m.netCtrlFd >= 0 {
         let _sh = proto.writeFrame(m.netCtrlFd, &proto.Frame{
