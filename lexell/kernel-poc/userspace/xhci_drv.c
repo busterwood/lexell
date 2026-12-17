@@ -34,6 +34,7 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include "scsi_cdb.h"
+#include "lexaudio_proto.h"
 
 static int g_diag_issues = 0;
 #define DIAG_WARN(...) do { g_diag_issues++; printf(__VA_ARGS__); } while (0)
@@ -106,6 +107,7 @@ static void write_boot_diag_status(void) {
 #define TRB_TYPE_SETUP_STAGE        2U
 #define TRB_TYPE_DATA_STAGE         3U
 #define TRB_TYPE_STATUS_STAGE       4U
+#define TRB_TYPE_ISOCH              5U
 #define TRB_TYPE_LINK               6U
 #define TRB_TYPE_ENABLE_SLOT        9U
 #define TRB_TYPE_DISABLE_SLOT       10U
@@ -141,6 +143,7 @@ static void write_boot_diag_status(void) {
 #define DMA_OFF_CBW_BUF             0xD400U
 #define DMA_OFF_CSW_BUF             0xD440U
 #define DMA_OFF_HID_BUF             0xD480U
+#define DMA_OFF_UAC_BUF             0xD800U
 #define DMA_OFF_BULK_BUF            0xE000U
 #define DMA_BULK_MAX                0x2000U
 #define DMA_OFF_SP_BASE             0x10000U
@@ -393,6 +396,15 @@ struct usb_dev_info {
     uint64_t capacity_bytes;
     uint64_t part_lba;
     uint64_t part_sectors;
+    int      has_uac;
+    uint8_t  uac_iface;
+    uint8_t  uac_alt;
+    uint8_t  uac_ep_addr;
+    uint8_t  uac_ep_dci;
+    uint16_t uac_mps;
+    uint8_t  uac_interval;
+    uint8_t  uac_configured;
+    struct xhci_ring uac_ring;
 };
 
 static struct usb_dev_info g_dev_pool[MAX_OWNED_DEVS];
@@ -413,6 +425,16 @@ static int g_ambiguous_msc = 0;
 static int g_duplicate_msc = 0;
 static int g_msc_match_count = 0;
 static struct usb_dev_info *g_mouse = NULL;
+static struct usb_dev_info *g_uac = NULL;
+static int g_has_uac = 0;
+static int g_uac_listen_fd = -1;
+static int g_uac_client_fd = -1;
+static int g_uac_running = 0;
+static uint8_t g_uac_pcm[16384];
+static uint32_t g_uac_pcm_rd = 0;
+static uint32_t g_uac_pcm_wr = 0;
+static uint32_t g_uac_dma_slot = 0;
+static uint64_t g_uac_next_ns = 0;
 static uint8_t g_mouse_buttons;
 static int g_desktop_input;
 static uint8_t g_bounce[DMA_BULK_MAX];
@@ -1211,6 +1233,7 @@ static void write_slot_ctx_ex(uint32_t *dw, const struct usb_dev_info *dev, uint
 static uint8_t dev_max_dci(const struct usb_dev_info *dev) {
     uint8_t m = 1U;
     if (dev->hid_ep_configured && dev->hid_ep_dci > m) m = dev->hid_ep_dci;
+    if (dev->uac_configured && dev->uac_ep_dci > m) m = dev->uac_ep_dci;
     if (dev->msc_configured) {
         if (dev->bulk_in_dci > m) m = dev->bulk_in_dci;
         if (dev->bulk_out_dci > m) m = dev->bulk_out_dci;
@@ -1278,6 +1301,7 @@ static int address_usb_device(
     out_dev->bulk_in_ring.ring_idx = -1;
     out_dev->bulk_out_ring.ring_idx = -1;
     out_dev->hid_ring.ring_idx = -1;
+    out_dev->uac_ring.ring_idx = -1;
     out_dev->ctrl = xc;
     out_dev->root_port = root_port;
     out_dev->parent_slot = parent_slot;
@@ -1367,6 +1391,7 @@ static int address_usb_device(
     }
 
     uint8_t cur_iface = 0, cur_cls = 0, cur_sub = 0, cur_proto = 0, last_ep_is_in = 0;
+    uint8_t uac_cur_iface = 0, uac_cur_alt = 0;
     int last_ep_was_bulk = 0;
     for (uint16_t off = 0; off + 2U <= total_len;) {
         uint8_t dlen = cfg_buf[off], dtype = cfg_buf[off + 1U];
@@ -1374,8 +1399,15 @@ static int address_usb_device(
         if (dtype == 4U && dlen >= 9U) {
             cur_iface = cfg_buf[off + 2U]; cur_cls = cfg_buf[off + 5U];
             cur_sub = cfg_buf[off + 6U]; cur_proto = cfg_buf[off + 7U];
+            uint8_t alt = cfg_buf[off + 3U];
             last_ep_was_bulk = 0;
-            if (cfg_buf[off + 3U] != 0U) { cur_cls = 0; } /* alternate setting */
+            if (cur_cls == 0x01U && cur_sub == 0x02U && alt != 0U) {
+                uac_cur_iface = cur_iface;
+                uac_cur_alt   = alt;
+            } else {
+                uac_cur_alt = 0U;
+            }
+            if (alt != 0U) { cur_cls = 0; } /* alternate setting */
             if (cur_cls == 3U && cur_sub == 1U && !out_dev->has_hid_kbd && !out_dev->has_hid_mouse &&
                 ((cur_proto == 1U && !g_kbd) || (cur_proto == 2U && g_desktop_input && !g_mouse))) {
                 out_dev->has_hid_kbd = cur_proto == 1U;
@@ -1404,6 +1436,16 @@ static int address_usb_device(
                 out_dev->hid_ep_dci = (uint8_t)(ep_num * 2U + 1U);
                 out_dev->hid_mps = ep_mps & 0x7ffU;
                 out_dev->hid_interval = cfg_buf[off + 6U];
+                last_ep_was_bulk = 0;
+            } else if (uac_cur_alt != 0U && ep_num != 0U && bm_attr == 1U &&
+                       !last_ep_is_in && !out_dev->has_uac) {
+                out_dev->has_uac      = 1;
+                out_dev->uac_iface    = uac_cur_iface;
+                out_dev->uac_alt      = uac_cur_alt;
+                out_dev->uac_ep_addr  = ep_addr;
+                out_dev->uac_ep_dci   = (uint8_t)(ep_num * 2U);
+                out_dev->uac_mps      = ep_mps & 0x7ffU;
+                out_dev->uac_interval = cfg_buf[off + 6U];
                 last_ep_was_bulk = 0;
             } else {
                 last_ep_was_bulk = 0;
@@ -1438,6 +1480,224 @@ static uint32_t hid_offset(const struct usb_dev_info *dev) {
     return DMA_OFF_HID_BUF + (dev->has_hid_mouse ? 64U : 0U);
 }
 _Static_assert(DMA_OFF_HID_BUF + 128U <= DMA_OFF_BULK_BUF, "HID overlaps storage");
+_Static_assert(DMA_OFF_UAC_BUF + 1024U <= DMA_OFF_BULK_BUF, "UAC overlaps storage");
+
+static int uac_init(struct xhci_ctrl *xc, struct usb_dev_info *dev) {
+    if (!dev->has_uac || dev->uac_ep_dci == 0U || dev->uac_mps == 0U) return -1;
+    if (alloc_transfer_ring(xc, &dev->uac_ring) != 0) return -1;
+    uint8_t max_dci = dev_max_dci(dev);
+    if (dev->uac_ep_dci > max_dci) max_dci = dev->uac_ep_dci;
+    uint8_t interval = hid_interval_to_xhci(dev->speed, dev->uac_interval);
+    memset((void *)(uintptr_t)(xc->info.dma_va + DMA_OFF_INPUT_CTX), 0, 33U * xc->ctx_stride);
+    input_ctx_dw(xc, 0U)[1] = (1U << 0) | (1U << dev->uac_ep_dci);
+    write_slot_ctx_ex(input_ctx_dw(xc, 1U), dev, max_dci);
+    uint32_t *ep = input_ctx_dw(xc, 1U + dev->uac_ep_dci);
+    uint16_t mps = dev->uac_mps;
+    if (mps > 256U) mps = 256U;
+    /* Isoch OUT: EP Type = 1, CErr = 0 (spec §4.8.2), Interval, Max ESIT Payload */
+    ep[0] = ((uint32_t)interval << 16);
+    ep[1] = ((uint32_t)mps << 16) | (1U << 3);
+    ep[2] = (uint32_t)(dev->uac_ring.iova | 1ULL);
+    ep[3] = (uint32_t)(dev->uac_ring.iova >> 32);
+    ep[4] = ((uint32_t)mps << 16) | (uint32_t)mps;
+    struct xhci_trb ev;
+    if (xhci_run_cmd(xc, xc->info.dma_iova + DMA_OFF_INPUT_CTX, 0U,
+                     ((uint32_t)dev->slot_id << 24) | (TRB_TYPE_CONFIG_EP << 10), 0, &ev) != 0) {
+        return -1;
+    }
+    /* Keep alt-setting 0 (zero bandwidth) until lexaudiod sends HW_OP_START */
+    (void)usb_control_xfer(xc, dev, 0x01U, 0x0BU, 0U, dev->uac_iface, 0U, NULL);
+    dev->uac_configured = 1U;
+    return 0;
+}
+
+static void uac_setup_socket(void) {
+    if (!g_has_uac || g_uac_listen_fd >= 0) return;
+    (void)mkdir(LEXAUDIO_HW_DIR, 0755);
+    char path[108];
+    snprintf(path, sizeof(path), "%s/usb-uac.sock", LEXAUDIO_HW_DIR);
+    (void)unlink(path);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) return;
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sun_family = AF_UNIX;
+    memcpy(sa.sun_path, path, strlen(path) + 1U);
+    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0 || listen(fd, 2) != 0) {
+        close(fd);
+        return;
+    }
+    (void)chmod(path, 0666);
+    (void)chmod(LEXAUDIO_HW_DIR, 0755);
+    {
+        char reg_path[128];
+        snprintf(reg_path, sizeof(reg_path), "%s/usb-uac.reg", LEXAUDIO_HW_DIR);
+        int rfd = open(reg_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (rfd >= 0) {
+            (void)write(rfd, path, strlen(path));
+            close(rfd);
+            (void)chmod(reg_path, 0644);
+        }
+    }
+    g_uac_listen_fd = fd;
+}
+
+static void uac_send_pkt(int fd, uint16_t op, uint32_t seq, const void *pay, uint32_t len) {
+    struct lexaudio_msg_hdr h = { LEXAUDIO_MAGIC, LEXAUDIO_VERSION, op, len, seq };
+    (void)send(fd, &h, sizeof(h), MSG_NOSIGNAL);
+    if (len > 0 && pay) (void)send(fd, pay, len, MSG_NOSIGNAL);
+}
+
+struct uac_ucred {
+    int32_t  pid;
+    uint32_t uid;
+    uint32_t gid;
+};
+
+static bool uac_peer_authorized(int fd) {
+    struct uac_ucred cred;
+    memset(&cred, 0, sizeof(cred));
+    socklen_t clen = sizeof(cred);
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &clen) != 0 || clen < sizeof(cred)) return false;
+    if (cred.uid == 0U) return true;
+    if (cred.pid <= 0) return false;
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/status", (int)cred.pid);
+    int sfd = open(path, O_RDONLY | O_CLOEXEC);
+    if (sfd < 0) return false;
+    char buf[1024];
+    ssize_t n = read(sfd, buf, sizeof(buf) - 1);
+    close(sfd);
+    if (n <= 0) return false;
+    buf[n] = '\0';
+    const char *sb = strstr(buf, "Sandbox:\t");
+    if (sb && strtoul(sb + 9, NULL, 0) != 0UL) return false;
+    if (strstr(buf, "Seccomp:\t2")) return false;
+    return true;
+}
+
+static uint8_t  g_uac_rx[sizeof(struct lexaudio_msg_hdr) + 4096U];
+static uint32_t g_uac_rx_len = 0U;
+
+static void uac_service(void) {
+    if (!g_has_uac || !g_uac) return;
+    if (g_uac_listen_fd < 0) uac_setup_socket();
+    if (g_uac_listen_fd >= 0) {
+        int nfd = accept4(g_uac_listen_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        if (nfd >= 0) {
+            if (!uac_peer_authorized(nfd)) {
+                close(nfd);
+            } else {
+                bool replace = true;
+                if (g_uac_client_fd >= 0) {
+                    struct pollfd cchk = { g_uac_client_fd, POLLHUP | POLLERR, 0 };
+                    if (poll(&cchk, 1, 0) <= 0) {
+                        close(nfd);
+                        replace = false;
+                    } else {
+                        close(g_uac_client_fd);
+                    }
+                }
+                if (replace) {
+                    g_uac_client_fd = nfd;
+                    g_uac_rx_len = 0U;
+                    struct lexaudio_hw_info info;
+                    memset(&info, 0, sizeof(info));
+                    info.kind          = LEXAUDIO_DEV_USB_UAC;
+                    info.directions    = 1U;
+                    info.sample_rate   = LEXAUDIO_CANON_RATE;
+                    info.channels      = 2U;
+                    info.format        = LEXAUDIO_FMT_S16LE;
+                    info.period_frames = 256U;
+                    info.plugged       = 1U;
+                    snprintf(info.name, sizeof(info.name), "USB Audio (UAC)");
+                    uac_send_pkt(g_uac_client_fd, LEXAUDIO_HW_OP_INFO, 0, &info, sizeof(info));
+                }
+            }
+        }
+    }
+    if (g_uac_client_fd >= 0) {
+        for (int tries = 0; tries < 8; tries++) {
+            size_t space = sizeof(g_uac_rx) - g_uac_rx_len;
+            if (space > 0) {
+                ssize_t r = recv(g_uac_client_fd, g_uac_rx + g_uac_rx_len, space, MSG_DONTWAIT);
+                if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                    close(g_uac_client_fd); g_uac_client_fd = -1; g_uac_rx_len = 0U;
+                    if (g_uac_running) {
+                        (void)usb_control_xfer(g_uac->ctrl, g_uac, 0x01U, 0x0BU, 0U, g_uac->uac_iface, 0U, NULL);
+                        g_uac_running = 0;
+                    }
+                    break;
+                }
+                if (r > 0) g_uac_rx_len += (uint32_t)r;
+            }
+            if (g_uac_rx_len < sizeof(struct lexaudio_msg_hdr)) break;
+            struct lexaudio_msg_hdr h;
+            memcpy(&h, g_uac_rx, sizeof(h));
+            if (h.magic != LEXAUDIO_MAGIC || h.len > 4096U) {
+                close(g_uac_client_fd); g_uac_client_fd = -1; g_uac_rx_len = 0U;
+                break;
+            }
+            uint32_t total = (uint32_t)sizeof(h) + h.len;
+            if (g_uac_rx_len < total) break;
+            const uint8_t *pay = g_uac_rx + sizeof(h);
+            if (h.op == LEXAUDIO_HW_OP_OPEN) {
+                struct lexaudio_stream_ready_rep rep;
+                memset(&rep, 0, sizeof(rep));
+                rep.stream_id = 1U; rep.sample_rate = LEXAUDIO_CANON_RATE;
+                rep.channels = 2U; rep.format = LEXAUDIO_FMT_S16LE;
+                rep.capacity_frames = LEXAUDIO_RING_FRAMES; rep.quantum_frames = 256U;
+                uac_send_pkt(g_uac_client_fd, LEXAUDIO_OP_STREAM_READY, h.seq, &rep, sizeof(rep));
+            } else if (h.op == LEXAUDIO_HW_OP_START && !g_uac_running) {
+                (void)usb_control_xfer(g_uac->ctrl, g_uac, 0x01U, 0x0BU, g_uac->uac_alt, g_uac->uac_iface, 0U, NULL);
+                uint8_t rate3[3] = { 0x80U, 0xBBU, 0x00U }; /* 48000 Hz UAC1 SET_CUR */
+                (void)usb_control_xfer(g_uac->ctrl, g_uac, 0x22U, 0x01U, 0x0100U, g_uac->uac_ep_addr, 3U, rate3);
+                g_uac_running = 1;
+                g_uac_next_ns = 0ULL;
+            } else if (h.op == LEXAUDIO_HW_OP_STOP && g_uac_running) {
+                (void)usb_control_xfer(g_uac->ctrl, g_uac, 0x01U, 0x0BU, 0U, g_uac->uac_iface, 0U, NULL);
+                g_uac_running = 0;
+                g_uac_pcm_rd = g_uac_pcm_wr = 0U;
+            } else if (h.op == LEXAUDIO_HW_OP_PCM) {
+                for (uint32_t i = 0; i < h.len; i++) {
+                    if ((g_uac_pcm_wr - g_uac_pcm_rd) >= sizeof(g_uac_pcm)) break;
+                    g_uac_pcm[g_uac_pcm_wr & (sizeof(g_uac_pcm) - 1U)] = pay[i];
+                    g_uac_pcm_wr++;
+                }
+            }
+            if (g_uac_rx_len > total) {
+                memmove(g_uac_rx, g_uac_rx + total, g_uac_rx_len - total);
+            }
+            g_uac_rx_len -= total;
+        }
+    }
+    if (g_uac_running && g_uac->uac_configured) {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        uint64_t now = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+        if (g_uac_next_ns == 0ULL || now > g_uac_next_ns + 20000000ULL) g_uac_next_ns = now;
+        /* Push 1 ms (48 frames = 192 B @ 48 kHz s16le stereo) Isoch OUT TRBs (no IOC -> no Event Ring stall) */
+        int burst = 0;
+        while (now >= g_uac_next_ns && (g_uac_pcm_wr - g_uac_pcm_rd) >= 192U && burst++ < 4) {
+            uint32_t off = DMA_OFF_UAC_BUF + (g_uac_dma_slot & 3U) * 256U;
+            g_uac_dma_slot++;
+            uint8_t *dst = (uint8_t *)(uintptr_t)(g_uac->ctrl->info.dma_va + off);
+            for (uint32_t i = 0; i < 192U; i++) {
+                dst[i] = g_uac_pcm[(g_uac_pcm_rd + i) & (sizeof(g_uac_pcm) - 1U)];
+            }
+            g_uac_pcm_rd += 192U;
+            for (uint32_t co = 0; co < 192U; co += 64U) {
+                __asm__ volatile("clflush (%0)" :: "r"(dst + co) : "memory");
+            }
+            __sync_synchronize();
+            /* TRB_TYPE_ISOCH (5), SIA (bit 31 = Start Isoch ASAP), no IOC (C6) */
+            (void)ring_push_trb(&g_uac->uac_ring, g_uac->ctrl->info.dma_iova + off, 192U,
+                                (1U << 31) | (TRB_TYPE_ISOCH << 10));
+            ring_doorbell(g_uac->ctrl, g_uac->slot_id, g_uac->uac_ep_dci);
+            g_uac_next_ns += 1000000ULL;
+        }
+    }
+}
 
 static uint32_t hid_length(const struct usb_dev_info *dev) {
     return dev->has_hid_mouse && dev->hid_mps < 8U ? dev->hid_mps : 8U;
@@ -2002,13 +2262,14 @@ static void hid_mouse_report(const uint8_t *r, unsigned len) {
 }
 
 static void hid_desktop_keys(const uint8_t *report) {
-    static const uint8_t keys[0x68] = {
+    static const uint8_t keys[0x82] = {
         [0x04] = 30,48,46,32,18,33,34,35,23,36,37,38,50,49,24,25,16,19,31,20,22,47,17,45,21,44,
         [0x1e] = 2,3,4,5,6,7,8,9,10,11,
         [0x28] = 28,1,14,15,57,12,13,26,27,43,43,39,40,41,51,52,53,58,
         [0x3a] = 59,60,61,62,63,64,65,66,67,68,87,88,
         [0x46] = 99,70,119,110,102,104,111,107,109,106,105,108,103,
-        [0x53] = 69,98,55,74,78,96,79,80,81,75,76,77,71,72,73,82,83,86,127,116,117
+        [0x53] = 69,98,55,74,78,96,79,80,81,75,76,77,71,72,73,82,83,86,127,116,117,
+        [0x7f] = 113,115,114 /* USB HID Mute (0x7F), Volume Up (0x80), Volume Down (0x81) */
     };
     static const uint8_t modifiers[] = {29,42,56,125,97,54,100,126};
     uint8_t mods = hid_mods(report[0]);
@@ -2081,9 +2342,15 @@ static void hid_poll_and_inject(struct xhci_ctrl *xc, struct usb_dev_info *dev) 
 static int hid_dispatch_event(struct xhci_ctrl *xc, const struct xhci_trb *ev) {
     if (((ev->control >> 10) & 0x3fU) != TRB_TYPE_TRANSFER_EVENT) return 0;
     uint8_t slot = ev->control >> 24;
+    uint8_t ep_dci = (uint8_t)((ev->control >> 16) & 31U);
+    /* Consume any USB Audio Isoch Transfer Events so the Event Ring never stalls (C6) */
+    if (g_uac && g_uac->ctrl == xc && g_uac->uac_configured &&
+        slot == g_uac->slot_id && ep_dci == g_uac->uac_ep_dci) {
+        return 1;
+    }
     struct usb_dev_info *dev = g_kbd && g_kbd->ctrl == xc && g_kbd->slot_id == slot ? g_kbd : g_mouse;
     if (!dev || !dev->hid_ep_configured || dev->ctrl != xc || dev->slot_id != slot ||
-        ((ev->control >> 16) & 31U) != dev->hid_ep_dci || ev->param != dev->hid_trb_iova) return 0;
+        ep_dci != dev->hid_ep_dci || ev->param != dev->hid_trb_iova) return 0;
     uint32_t cc = ev->status >> 24, resid = ev->status & 0xffffffU;
     if (cc == TRB_CC_SUCCESS || cc == TRB_CC_SHORT_PACKET) {
         uint32_t len = hid_length(dev);
@@ -2106,7 +2373,8 @@ static void poll_hid_events_other(struct xhci_ctrl *skip) {
         struct xhci_ctrl *xc = &g_ctrls[i];
         if (xc == skip) continue;
         if (!(g_kbd && g_kbd->ctrl == xc && g_kbd->hid_ep_configured) &&
-            !(g_mouse && g_mouse->ctrl == xc && g_mouse->hid_ep_configured)) continue;
+            !(g_mouse && g_mouse->ctrl == xc && g_mouse->hid_ep_configured) &&
+            !(g_uac && g_uac->ctrl == xc && g_uac->uac_configured)) continue;
         if (xc->ev_ring == NULL) continue;
         for (;;) {
         uint32_t ctrl = __atomic_load_n(&xc->ev_ring[xc->ev_deq].control, __ATOMIC_ACQUIRE);
@@ -2229,7 +2497,14 @@ static struct usb_dev_info *store_adopted(struct usb_dev_info *dev) {
 
 static void adopt_child_device(struct xhci_ctrl *xc, struct usb_dev_info *dev) {
     int keep = dev->is_hub ? 1 : 0;
-    int hid_ok = 0, msc_ok = 0;
+    int hid_ok = 0, msc_ok = 0, uac_ok = 0;
+    if (dev->has_uac && !g_uac) {
+        if (uac_init(xc, dev) == 0) {
+            uac_ok = 1;
+        } else {
+            DIAG_WARN("[xhci_drv] WARN: UAC audio init failed slot=%u\n", dev->slot_id);
+        }
+    }
     if ((dev->has_hid_kbd && !g_kbd) || (dev->has_hid_mouse && !g_mouse)) {
         if (hid_boot_init(xc, dev) == 0) {
             hid_ok = 1;
@@ -2271,12 +2546,19 @@ static void adopt_child_device(struct xhci_ctrl *xc, struct usb_dev_info *dev) {
             DIAG_WARN("[xhci_drv] WARN: BOT MSC init failed slot=%u\n", dev->slot_id);
         }
     }
-    if (hid_ok || msc_ok) {
+    if (hid_ok || msc_ok || uac_ok) {
         struct usb_dev_info *canon = store_adopted(dev);
         if (canon == NULL) {
             DIAG_WARN("[xhci_drv] WARN: device table full; dropping slot=%u\n", dev->slot_id);
             release_device_slot(xc, dev);
             return;
+        }
+        if (uac_ok) {
+            g_uac = canon;
+            g_has_uac = 1;
+            keep = 1;
+            printf("[xhci_drv] USB Audio (UAC) slot=%u iface=%u alt=%u ep_dci=%u mps=%u\n",
+                   canon->slot_id, canon->uac_iface, canon->uac_alt, canon->uac_ep_dci, canon->uac_mps);
         }
         if (hid_ok) {
             if (canon->has_hid_mouse) g_mouse = canon;
@@ -2824,8 +3106,8 @@ int main(int argc, char **argv) {
         DIAG_FAIL("[xhci_drv] FAIL: required boot storage not found (kbd=%d msc=%d)\n", g_has_kbd, g_has_msc);
         return 1;
     }
-    if (!g_has_kbd && !g_mouse && !g_has_msc) {
-        DIAG_FAIL("[xhci_drv] FAIL: missing device (kbd=%d msc=%d)\n", g_has_kbd, g_has_msc);
+    if (!g_has_kbd && !g_mouse && !g_has_msc && !g_has_uac) {
+        DIAG_FAIL("[xhci_drv] FAIL: missing device (kbd=%d msc=%d uac=%d)\n", g_has_kbd, g_has_msc, g_has_uac);
         return 1;
     }
 
@@ -2864,7 +3146,8 @@ int main(int argc, char **argv) {
     }
 
     write_boot_diag_status();
-    printf("[xhci_drv] READY hid=%d storage=%d\n", g_has_kbd ? 1 : 0, g_has_msc ? 1 : 0);
+    if (g_has_uac) uac_setup_socket();
+    printf("[xhci_drv] READY hid=%d storage=%d uac=%d\n", g_has_kbd ? 1 : 0, g_has_msc ? 1 : 0, g_has_uac ? 1 : 0);
     if (ready_wr_fd >= 0) {
         (void)write(ready_wr_fd, "READY\n", 6);
         close(ready_wr_fd);
@@ -2883,6 +3166,7 @@ int main(int argc, char **argv) {
             if (g_ctrls[ci].ring_ctrl != NULL) drain_lexring_cqs(&g_ctrls[ci]);
         }
         poll_hid_events_other(NULL);
+        if (g_has_uac) uac_service();
         if (res_ctrl != NULL && fs_handle > 0) {
             uint32_t head = __atomic_load_n(&res_ctrl->req_head, __ATOMIC_ACQUIRE);
             uint32_t tail = __atomic_load_n(&res_ctrl->req_tail, __ATOMIC_ACQUIRE);

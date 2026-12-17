@@ -15,12 +15,24 @@ pub const VFIO_BAR_USER_BASE: u64 = 0x0000_6300_0000_0000
 pub const VFIO_DMA_IOVA_BASE: u64 = 0x0000_0000_1000_0000
 pub const VFIO_DMA_PAGES: int     = 128
 pub const VFIO_MAX_BAR_MAP: u64   = 262144
-pub const MAX_VFIO_DEVS: int      = 4
+pub const MAX_VFIO_DEVS: int      = 8
 pub const VFIO_MSIX_VECTOR: byte  = 0x35
-pub const VFIO_MSIX_VECTOR_MAX: byte = 0x38
+pub const VFIO_MSIX_VECTOR_MAX: byte = 0x3e
 
+const PCI_CAP_ID_MSI: byte  = 0x05
 const PCI_CAP_ID_PCIE: byte = 0x10
 const PCI_CAP_ID_MSIX: byte = 0x11
+
+pub fn vectorForSlot(s: int): byte {
+    if s < 4 { return byte(0x35 + s) }
+    return byte(0x3b + (s - 4))
+}
+
+pub fn slotForVector(vec: byte): int {
+    if vec >= 0x35 && vec <= 0x38 { return int(vec - 0x35) }
+    if vec >= 0x3b && vec <= 0x3e { return 4 + int(vec - 0x3b) }
+    return -1
+}
 
 pub type VfioDeviceInfo = extern value record {
     pub bar0Va: u64       // +0
@@ -74,7 +86,10 @@ pub type VfioDevSlot = value record {
     pub dmaUserVa: u64
     pub dmaIovaBase: u64
     pub dmaPages: u16
-    pub pad1: [4]byte
+    pub hasMsi: bool
+    pub msiCapOff: byte
+    pub useMsi: bool
+    pub pad1: byte
     pub ownerCore: byte
     pub remoteOwned: bool
     pub slptRootPhys: u64
@@ -93,8 +108,39 @@ pub type CoreVfio = value record {
     pub liveUsb: bool
     pub pad0: byte
     pub apicIdsPtr: u64
-    pub ring0ClaimedBdfs: [16]u16
+    pub extraDevsVa: u64
+    pub ring0ClaimedBdfs: [12]u16
     pub devs: [4]VfioDevSlot
+}
+
+pub fn (vf: &CoreVfio) slotCount(): int {
+    return if vf.extraDevsVa != 0 { MAX_VFIO_DEVS } else { 4 }
+}
+
+pub fn (vf: &CoreVfio) slotPtrRo(s: int): &[VfioDevSlot] {
+    if s < 4 {
+        return arch.virtSlice[VfioDevSlot](arch.addrOf[VfioDevSlot](&vf.devs[s]), 1)
+    }
+    let extra = arch.virtSlice[VfioDevSlot](vf.extraDevsVa, 4)
+    return arch.virtSlice[VfioDevSlot](arch.addrOf[VfioDevSlot](&extra[s - 4]), 1)
+}
+
+pub fn (vf: mut &CoreVfio) slotPtr(s: int): mut &[VfioDevSlot] {
+    if s < 4 {
+        return arch.virtSliceMut[VfioDevSlot](arch.addrOf[VfioDevSlot](&vf.devs[s]), 1)
+    }
+    let extra = arch.virtSliceMut[VfioDevSlot](vf.extraDevsVa, 4)
+    return arch.virtSliceMut[VfioDevSlot](arch.addrOf[VfioDevSlot](&extra[s - 4]), 1)
+}
+
+pub fn (vf: mut &CoreVfio) attachExtraDevs(va: u64) {
+    vf.extraDevsVa = va
+    if va != 0 {
+        for s in 4..MAX_VFIO_DEVS {
+            let sp = vf.slotPtr(s)
+            resetSlot(mut &sp[0], 0)
+        }
+    }
 }
 
 pub fn (vf: &CoreVfio) apicIdForCore(targetCore: byte): u32 {
@@ -130,11 +176,15 @@ fn resetSlot(slot: mut &VfioDevSlot, gen: u16) {
     slot.dmaUserVa      = 0
     slot.dmaIovaBase    = 0
     slot.dmaPages       = 0
+    slot.hasMsi         = false
+    slot.msiCapOff      = 0
+    slot.useMsi         = false
+    slot.pad1           = 0
     slot.slptRootPhys   = 0
     slot.ownerCore      = 0
     slot.remoteOwned    = false
     for p in 0..16 {
-        slot.dmaFramePhys[p] = 0
+        slot.dmaFramePhys[p] = u64(0)
     }
     slot.irqCookie      = 0
     slot.irqCount       = 0
@@ -151,12 +201,12 @@ fn slotDmaFrame(
     s: int,
     p: int
 ): u64 {
-    let root = vf.devs[s].slptRootPhys
+    let root = vf.slotPtrRo(s)[0].slptRootPhys
     if root != 0 {
-        let f = iom.lookupSlptPage(pm, root, vf.devs[s].dmaIovaBase + u64(p) * pmm.PAGE_SIZE)
+        let f = iom.lookupSlptPage(pm, root, vf.slotPtrRo(s)[0].dmaIovaBase + u64(p) * pmm.PAGE_SIZE)
         if f != 0 { return f }
     }
-    if p < 16 { return vf.devs[s].dmaFramePhys[p] }
+    if p < 16 { return vf.slotPtrRo(s)[0].dmaFramePhys[p] }
     return 0
 }
 
@@ -169,10 +219,11 @@ pub fn (vf: mut &CoreVfio) initEmpty() {
     vf.liveUsb           = false
     vf.pad0              = 0
     vf.apicIdsPtr        = 0
-    for i in 0..16 {
+    vf.extraDevsVa       = 0
+    for i in 0..12 {
         vf.ring0ClaimedBdfs[i] = 0
     }
-    for s in 0..MAX_VFIO_DEVS {
+    for s in 0..4 {
         resetSlot(mut &vf.devs[s], 0)
     }
 }
@@ -182,7 +233,7 @@ pub fn (vf: mut &CoreVfio) markRing0ClaimedBdf(bus: byte, dev: byte, func: byte)
     for i in 0..int(vf.ring0ClaimedCount) {
         if vf.ring0ClaimedBdfs[i] == bdf { return }
     }
-    if int(vf.ring0ClaimedCount) < 16 {
+    if int(vf.ring0ClaimedCount) < 12 {
         vf.ring0ClaimedBdfs[int(vf.ring0ClaimedCount)] = bdf
         vf.ring0ClaimedCount += 1
     }
@@ -208,8 +259,8 @@ pub fn (vf: &CoreVfio) isRing0Claimed(dev: byte, func: byte): bool {
 }
 
 fn findVfioSlotByBdf(vf: &CoreVfio, bus: byte, dev: byte, func: byte): int {
-    for s in 0..MAX_VFIO_DEVS {
-        if vf.devs[s].inUse && vf.devs[s].bus == bus && vf.devs[s].dev == dev && vf.devs[s].func == func {
+    for s in 0..vf.slotCount() {
+        if vf.slotPtrRo(s)[0].inUse && vf.slotPtrRo(s)[0].bus == bus && vf.slotPtrRo(s)[0].dev == dev && vf.slotPtrRo(s)[0].func == func {
             return s
         }
     }
@@ -224,10 +275,12 @@ fn findPciCaps(
     func: byte,
     pcieOffOut: mut &byte,
     msixOffOut: mut &byte,
+    msiOffOut: mut &byte,
     hasFlrOut: mut &bool
 ) {
     pcieOffOut = 0
     msixOffOut = 0
+    msiOffOut  = 0
     hasFlrOut  = false
     let status = acpi.pciCfgRead16(ac, hhdmBase, bus, dev, func, 0x06)
     if (status & 0x0010) == 0 {
@@ -244,9 +297,50 @@ fn findPciCaps(
             hasFlrOut  = (devCap & (u32(1) << 28)) != 0
         } else if capId == PCI_CAP_ID_MSIX {
             msixOffOut = capPtr
+        } else if capId == PCI_CAP_ID_MSI {
+            msiOffOut = capPtr
         }
         capPtr = acpi.pciCfgRead8(ac, hhdmBase, bus, dev, func, u16(capPtr + 1)) & 0xfc
     }
+}
+
+fn programMsiSingle(
+    ac: mut &acpi.AcpiInfo,
+    hhdmBase: u64,
+    bus: byte,
+    dev: byte,
+    func: byte,
+    cap: byte,
+    apicId: u32,
+    vec: byte
+) {
+    let capOff = u16(cap)
+    if capOff < 0x40 || capOff > 0xf4 || apicId > 255 { return }
+    let hdr = acpi.pciCfgRead32(ac, hhdmBase, bus, dev, func, capOff)
+    let ctrl = (hdr >> 16) & 0xffff
+    let is64 = (ctrl & 0x0080) != 0
+    let hasMask = (ctrl & 0x0100) != 0
+    let needed: u16 = if is64 { if hasMask { 16 } else { 12 } } else { if hasMask { 12 } else { 8 } }
+    if capOff + needed > 0xfc { return }
+    acpi.pciCfgWrite32(ac, hhdmBase, bus, dev, func, capOff, hdr & ~u32(0x0001_0000))
+    let msgAddrLo = u32(0xfee0_0000) | ((apicId & 0xff) << 12)
+    acpi.pciCfgWrite32(ac, hhdmBase, bus, dev, func, capOff + 4, msgAddrLo)
+    if is64 {
+        acpi.pciCfgWrite32(ac, hhdmBase, bus, dev, func, capOff + 8, 0)
+        let oldData = acpi.pciCfgRead32(ac, hhdmBase, bus, dev, func, capOff + 12)
+        acpi.pciCfgWrite32(ac, hhdmBase, bus, dev, func, capOff + 12, (oldData & 0xffff_0000) | u32(vec))
+        if hasMask {
+            acpi.pciCfgWrite32(ac, hhdmBase, bus, dev, func, capOff + 16, 0)
+        }
+    } else {
+        let oldData = acpi.pciCfgRead32(ac, hhdmBase, bus, dev, func, capOff + 8)
+        acpi.pciCfgWrite32(ac, hhdmBase, bus, dev, func, capOff + 8, (oldData & 0xffff_0000) | u32(vec))
+        if hasMask {
+            acpi.pciCfgWrite32(ac, hhdmBase, bus, dev, func, capOff + 12, 0)
+        }
+    }
+    let newCtrl = (ctrl & ~u32(0x0470)) | u32(0x0001)
+    acpi.pciCfgWrite32(ac, hhdmBase, bus, dev, func, capOff, (hdr & 0xffff) | (newCtrl << 16))
 }
 
 fn readPciBar64(
@@ -314,20 +408,24 @@ fn probeBar0Size(
 }
 
 fn performFlr(vf: mut &CoreVfio, ac: mut &acpi.AcpiInfo, hhdmBase: u64, s: int) {
-    let bus  = vf.devs[s].bus
-    let dev  = vf.devs[s].dev
-    let func = vf.devs[s].func
+    let bus  = vf.slotPtr(s)[0].bus
+    let dev  = vf.slotPtr(s)[0].dev
+    let func = vf.slotPtr(s)[0].func
 
     let cmd = acpi.pciCfgRead32(ac, hhdmBase, bus, dev, func, 0x04)
     acpi.pciCfgWrite32(ac, hhdmBase, bus, dev, func, 0x04, cmd & ~u32(0x0004))
 
-    if vf.devs[s].hasMsix && vf.devs[s].msixCapOff != 0 {
-        let mctrl = acpi.pciCfgRead32(ac, hhdmBase, bus, dev, func, u16(vf.devs[s].msixCapOff))
-        acpi.pciCfgWrite32(ac, hhdmBase, bus, dev, func, u16(vf.devs[s].msixCapOff), mctrl & ~u32(0x8000_0000))
+    if vf.slotPtr(s)[0].hasMsix && vf.slotPtr(s)[0].msixCapOff != 0 {
+        let mctrl = acpi.pciCfgRead32(ac, hhdmBase, bus, dev, func, u16(vf.slotPtr(s)[0].msixCapOff))
+        acpi.pciCfgWrite32(ac, hhdmBase, bus, dev, func, u16(vf.slotPtr(s)[0].msixCapOff), mctrl & ~u32(0x8000_0000))
+    }
+    if vf.slotPtr(s)[0].hasMsi && vf.slotPtr(s)[0].msiCapOff != 0 {
+        let mctrl = acpi.pciCfgRead32(ac, hhdmBase, bus, dev, func, u16(vf.slotPtr(s)[0].msiCapOff))
+        acpi.pciCfgWrite32(ac, hhdmBase, bus, dev, func, u16(vf.slotPtr(s)[0].msiCapOff), mctrl & ~u32(0x0001_0000))
     }
 
-    if vf.devs[s].hasFlr && vf.devs[s].pcieCapOff != 0 {
-        let ctlReg = u16(vf.devs[s].pcieCapOff + 0x08)
+    if vf.slotPtr(s)[0].hasFlr && vf.slotPtr(s)[0].pcieCapOff != 0 {
+        let ctlReg = u16(vf.slotPtr(s)[0].pcieCapOff + 0x08)
         let devCtl = acpi.pciCfgRead32(ac, hhdmBase, bus, dev, func, ctlReg)
         acpi.pciCfgWrite32(ac, hhdmBase, bus, dev, func, ctlReg, (devCtl & 0xffff) | 0x8000)
 
@@ -344,10 +442,10 @@ fn performFlr(vf: mut &CoreVfio, ac: mut &acpi.AcpiInfo, hhdmBase: u64, s: int) 
         }
 
         let curLo = acpi.pciCfgRead32(ac, hhdmBase, bus, dev, func, 0x10)
-        if (curLo & 0xffff_fff0) != (vf.devs[s].bar0LoSaved & 0xffff_fff0) {
-            acpi.pciCfgWrite32(ac, hhdmBase, bus, dev, func, 0x10, vf.devs[s].bar0LoSaved)
-            if vf.devs[s].bar0Is64 {
-                acpi.pciCfgWrite32(ac, hhdmBase, bus, dev, func, 0x14, vf.devs[s].bar0HiSaved)
+        if (curLo & 0xffff_fff0) != (vf.slotPtr(s)[0].bar0LoSaved & 0xffff_fff0) {
+            acpi.pciCfgWrite32(ac, hhdmBase, bus, dev, func, 0x10, vf.slotPtr(s)[0].bar0LoSaved)
+            if vf.slotPtr(s)[0].bar0Is64 {
+                acpi.pciCfgWrite32(ac, hhdmBase, bus, dev, func, 0x14, vf.slotPtr(s)[0].bar0HiSaved)
             }
         }
         vf.flrCount += 1
@@ -394,8 +492,8 @@ pub fn (vf: mut &CoreVfio) claimDevice(
     acpi.pciCfgWrite32(ac, hhdmBase, bus, dev, func, 0x04, cmd0 & ~u32(0x04))
 
     var slotIdx = -1
-    for s in 0..MAX_VFIO_DEVS {
-        if !vf.devs[s].inUse {
+    for s in 0..vf.slotCount() {
+        if !vf.slotPtr(s)[0].inUse {
             slotIdx = s
             break
         }
@@ -425,8 +523,9 @@ pub fn (vf: mut &CoreVfio) claimDevice(
 
     var pcieCapOff: byte = 0
     var msixCapOff: byte = 0
+    var msiCapOff: byte  = 0
     var hasFlr = false
-    findPciCaps(ac, hhdmBase, bus, dev, func, mut &pcieCapOff, mut &msixCapOff, mut &hasFlr)
+    findPciCaps(ac, hhdmBase, bus, dev, func, mut &pcieCapOff, mut &msixCapOff, mut &msiCapOff, mut &hasFlr)
 
     let slptRootPhys = match pool.allocZeroed(pm) {
         Some(p) { p }
@@ -440,7 +539,7 @@ pub fn (vf: mut &CoreVfio) claimDevice(
     var mappedDma = 0
     var ok = true
     for p in 0..16 {
-        vf.devs[slotIdx].dmaFramePhys[p] = 0
+        vf.slotPtr(slotIdx)[0].dmaFramePhys[p] = u64(0)
     }
     for p in 0..VFIO_DMA_PAGES {
         let fPhys = match pool.allocZeroed(pm) {
@@ -465,7 +564,7 @@ pub fn (vf: mut &CoreVfio) claimDevice(
             break
         }
         if p < 16 {
-            vf.devs[slotIdx].dmaFramePhys[p] = fPhys
+            vf.slotPtr(slotIdx)[0].dmaFramePhys[p] = fPhys
         }
         mappedDma += 1
     }
@@ -509,11 +608,11 @@ pub fn (vf: mut &CoreVfio) claimDevice(
         for p in 0..VFIO_DMA_PAGES {
             if p < mappedDma {
                 let _ = vm.unmapUserPage(pool, pm, userCr3, dmaUserVa + u64(p) * pmm.PAGE_SIZE)
-            } else if p < 16 && vf.devs[slotIdx].dmaFramePhys[p] != 0 {
-                pool.freeFrame(pm, vf.devs[slotIdx].dmaFramePhys[p])
+            } else if p < 16 && vf.slotPtr(slotIdx)[0].dmaFramePhys[p] != 0 {
+                pool.freeFrame(pm, vf.slotPtr(slotIdx)[0].dmaFramePhys[p])
             }
             if p < 16 {
-                vf.devs[slotIdx].dmaFramePhys[p] = 0
+                vf.slotPtr(slotIdx)[0].dmaFramePhys[p] = u64(0)
             }
         }
         iom.freeSlptTables(pool, pm, slptRootPhys)
@@ -534,39 +633,42 @@ pub fn (vf: mut &CoreVfio) claimDevice(
         arch.writeCr3(curCr3Ok)
     }
 
-    var gen = vf.devs[slotIdx].generation
+    var gen = vf.slotPtr(slotIdx)[0].generation
     if gen == 0 {
         gen = 1
     }
-    vf.devs[slotIdx].inUse          = true
-    vf.devs[slotIdx].ownerTcbIdx    = tcbIdx
-    vf.devs[slotIdx].bus            = bus
-    vf.devs[slotIdx].dev            = dev
-    vf.devs[slotIdx].func           = func
-    vf.devs[slotIdx].hasFlr         = hasFlr
-    vf.devs[slotIdx].hasMsix        = msixCapOff != 0
-    vf.devs[slotIdx].msixEnabled    = false
-    vf.devs[slotIdx].pcieCapOff     = pcieCapOff
-    vf.devs[slotIdx].msixCapOff     = msixCapOff
-    vf.devs[slotIdx].generation     = gen
-    vf.devs[slotIdx].domainId       = domainId
-    vf.devs[slotIdx].bar0Is64       = bar0Is64
-    vf.devs[slotIdx].bar0LoSaved    = bar0Lo
-    vf.devs[slotIdx].bar0HiSaved    = bar0Hi
-    vf.devs[slotIdx].bar0Phys       = bar0Phys
-    vf.devs[slotIdx].bar0Size       = bar0Size
-    vf.devs[slotIdx].bar0MappedSize = mapBarSize
-    vf.devs[slotIdx].bar0UserVa     = bar0UserVa
-    vf.devs[slotIdx].dmaUserVa      = dmaUserVa
-    vf.devs[slotIdx].dmaIovaBase    = dmaIova
-    vf.devs[slotIdx].dmaPages       = u16(VFIO_DMA_PAGES)
-    vf.devs[slotIdx].slptRootPhys   = slptRootPhys
-    vf.devs[slotIdx].irqCookie      = 0
-    vf.devs[slotIdx].irqCount       = 0
-    vf.devs[slotIdx].targetCore     = 0
-    vf.devs[slotIdx].ownerCore      = 0
-    vf.devs[slotIdx].remoteOwned    = false
-    vf.devs[slotIdx].msixTablePhys  = 0
+    vf.slotPtr(slotIdx)[0].inUse          = true
+    vf.slotPtr(slotIdx)[0].ownerTcbIdx    = tcbIdx
+    vf.slotPtr(slotIdx)[0].bus            = bus
+    vf.slotPtr(slotIdx)[0].dev            = dev
+    vf.slotPtr(slotIdx)[0].func           = func
+    vf.slotPtr(slotIdx)[0].hasFlr         = hasFlr
+    vf.slotPtr(slotIdx)[0].hasMsix        = msixCapOff != 0
+    vf.slotPtr(slotIdx)[0].hasMsi         = msiCapOff != 0
+    vf.slotPtr(slotIdx)[0].msiCapOff      = msiCapOff
+    vf.slotPtr(slotIdx)[0].useMsi         = false
+    vf.slotPtr(slotIdx)[0].msixEnabled    = false
+    vf.slotPtr(slotIdx)[0].pcieCapOff     = pcieCapOff
+    vf.slotPtr(slotIdx)[0].msixCapOff     = msixCapOff
+    vf.slotPtr(slotIdx)[0].generation     = gen
+    vf.slotPtr(slotIdx)[0].domainId       = domainId
+    vf.slotPtr(slotIdx)[0].bar0Is64       = bar0Is64
+    vf.slotPtr(slotIdx)[0].bar0LoSaved    = bar0Lo
+    vf.slotPtr(slotIdx)[0].bar0HiSaved    = bar0Hi
+    vf.slotPtr(slotIdx)[0].bar0Phys       = bar0Phys
+    vf.slotPtr(slotIdx)[0].bar0Size       = bar0Size
+    vf.slotPtr(slotIdx)[0].bar0MappedSize = mapBarSize
+    vf.slotPtr(slotIdx)[0].bar0UserVa     = bar0UserVa
+    vf.slotPtr(slotIdx)[0].dmaUserVa      = dmaUserVa
+    vf.slotPtr(slotIdx)[0].dmaIovaBase    = dmaIova
+    vf.slotPtr(slotIdx)[0].dmaPages       = u16(VFIO_DMA_PAGES)
+    vf.slotPtr(slotIdx)[0].slptRootPhys   = slptRootPhys
+    vf.slotPtr(slotIdx)[0].irqCookie      = u64(0)
+    vf.slotPtr(slotIdx)[0].irqCount       = u64(0)
+    vf.slotPtr(slotIdx)[0].targetCore     = byte(0)
+    vf.slotPtr(slotIdx)[0].ownerCore      = byte(0)
+    vf.slotPtr(slotIdx)[0].remoteOwned    = false
+    vf.slotPtr(slotIdx)[0].msixTablePhys  = u64(0)
 
     let handle = u32(slotIdx) | (u32(gen) << 16)
     let sid    = (u16(bus) << 8) | (u16(dev) << 3) | u16(func)
@@ -582,7 +684,7 @@ pub fn (vf: mut &CoreVfio) claimDevice(
         deviceId: u16((id >> 16) & 0xffff),
         generation: gen,
         classCode: classCode,
-        hasMsix: if msixCapOff != 0 { 1 } else { 0 },
+        hasMsix: if msixCapOff != 0 || msiCapOff != 0 { 1 } else { 0 },
         hasFlr: if hasFlr { 1 } else { 0 },
         domainId: domainId,
         bar0Mapped: mapBarSize,
@@ -621,8 +723,8 @@ pub fn (vf: mut &CoreVfio) claimDeviceRemote(
     let cmd0 = acpi.pciCfgRead32(ac, hhdmBase, bus, dev, func, 0x04)
     acpi.pciCfgWrite32(ac, hhdmBase, bus, dev, func, 0x04, cmd0 & ~u32(0x04))
     var slotIdx = -1
-    for s in 0..MAX_VFIO_DEVS {
-        if !vf.devs[s].inUse { slotIdx = s; break }
+    for s in 0..vf.slotCount() {
+        if !vf.slotPtr(s)[0].inUse { slotIdx = s; break }
     }
     if slotIdx < 0 { return -12 }
     var bar0Is64 = false
@@ -635,8 +737,9 @@ pub fn (vf: mut &CoreVfio) claimDeviceRemote(
     let mapBarSize = if bar0Size > VFIO_MAX_BAR_MAP { VFIO_MAX_BAR_MAP } else if bar0Size < pmm.PAGE_SIZE { pmm.PAGE_SIZE } else { bar0Size }
     var pcieCapOff: byte = 0
     var msixCapOff: byte = 0
+    var msiCapOff: byte  = 0
     var hasFlr = false
-    findPciCaps(ac, hhdmBase, bus, dev, func, mut &pcieCapOff, mut &msixCapOff, mut &hasFlr)
+    findPciCaps(ac, hhdmBase, bus, dev, func, mut &pcieCapOff, mut &msixCapOff, mut &msiCapOff, mut &hasFlr)
     let slptRootPhys = match pool.allocZeroed(pm) {
         Some(p) { p }
         None    { return -12 }
@@ -647,12 +750,12 @@ pub fn (vf: mut &CoreVfio) claimDeviceRemote(
     let physArr = pm.sliceMut[u64](dmaPhysListPage, VFIO_DMA_PAGES)
     var ok = true
     for p in 0..VFIO_DMA_PAGES {
-        if p < 16 { vf.devs[slotIdx].dmaFramePhys[p] = 0 }
+        if p < 16 { vf.slotPtr(slotIdx)[0].dmaFramePhys[p] = u64(0) }
         if physArr[p] == 0 { ok = false; break }
         if !iom.mapSlptPage(pool, pm, slptRootPhys, dmaIova + u64(p) * pmm.PAGE_SIZE, physArr[p], true) {
             ok = false; break
         }
-        if p < 16 { vf.devs[slotIdx].dmaFramePhys[p] = physArr[p] }
+        if p < 16 { vf.slotPtr(slotIdx)[0].dmaFramePhys[p] = physArr[p] }
     }
     let domainId = u16(2 + slotIdx)
     let dmaEnd = dmaIova + u64(VFIO_DMA_PAGES) * pmm.PAGE_SIZE
@@ -677,37 +780,40 @@ pub fn (vf: mut &CoreVfio) claimDeviceRemote(
     }
     let cmd = acpi.pciCfgRead32(ac, hhdmBase, bus, dev, func, 0x04)
     acpi.pciCfgWrite32(ac, hhdmBase, bus, dev, func, 0x04, (cmd | 0x0006) | 0x0400)
-    var gen = vf.devs[slotIdx].generation
+    var gen = vf.slotPtr(slotIdx)[0].generation
     if gen == 0 { gen = 1 }
-    vf.devs[slotIdx].inUse          = true
-    vf.devs[slotIdx].ownerTcbIdx    = tcbIdx
-    vf.devs[slotIdx].ownerCore      = ownerCore
-    vf.devs[slotIdx].remoteOwned    = true
-    vf.devs[slotIdx].bus            = bus
-    vf.devs[slotIdx].dev            = dev
-    vf.devs[slotIdx].func           = func
-    vf.devs[slotIdx].hasFlr         = hasFlr
-    vf.devs[slotIdx].hasMsix        = msixCapOff != 0
-    vf.devs[slotIdx].msixEnabled    = false
-    vf.devs[slotIdx].pcieCapOff     = pcieCapOff
-    vf.devs[slotIdx].msixCapOff     = msixCapOff
-    vf.devs[slotIdx].generation     = gen
-    vf.devs[slotIdx].domainId       = domainId
-    vf.devs[slotIdx].bar0Is64       = bar0Is64
-    vf.devs[slotIdx].bar0LoSaved    = bar0Lo
-    vf.devs[slotIdx].bar0HiSaved    = bar0Hi
-    vf.devs[slotIdx].bar0Phys       = bar0Phys
-    vf.devs[slotIdx].bar0Size       = bar0Size
-    vf.devs[slotIdx].bar0MappedSize = mapBarSize
-    vf.devs[slotIdx].bar0UserVa     = bar0UserVa
-    vf.devs[slotIdx].dmaUserVa      = dmaUserVa
-    vf.devs[slotIdx].dmaIovaBase    = dmaIova
-    vf.devs[slotIdx].dmaPages       = u16(VFIO_DMA_PAGES)
-    vf.devs[slotIdx].slptRootPhys   = slptRootPhys
-    vf.devs[slotIdx].irqCookie      = 0
-    vf.devs[slotIdx].irqCount       = 0
-    vf.devs[slotIdx].targetCore     = ownerCore
-    vf.devs[slotIdx].msixTablePhys  = 0
+    vf.slotPtr(slotIdx)[0].inUse          = true
+    vf.slotPtr(slotIdx)[0].ownerTcbIdx    = tcbIdx
+    vf.slotPtr(slotIdx)[0].ownerCore      = ownerCore
+    vf.slotPtr(slotIdx)[0].remoteOwned    = true
+    vf.slotPtr(slotIdx)[0].bus            = bus
+    vf.slotPtr(slotIdx)[0].dev            = dev
+    vf.slotPtr(slotIdx)[0].func           = func
+    vf.slotPtr(slotIdx)[0].hasFlr         = hasFlr
+    vf.slotPtr(slotIdx)[0].hasMsix        = msixCapOff != 0
+    vf.slotPtr(slotIdx)[0].hasMsi         = msiCapOff != 0
+    vf.slotPtr(slotIdx)[0].msiCapOff      = msiCapOff
+    vf.slotPtr(slotIdx)[0].useMsi         = false
+    vf.slotPtr(slotIdx)[0].msixEnabled    = false
+    vf.slotPtr(slotIdx)[0].pcieCapOff     = pcieCapOff
+    vf.slotPtr(slotIdx)[0].msixCapOff     = msixCapOff
+    vf.slotPtr(slotIdx)[0].generation     = gen
+    vf.slotPtr(slotIdx)[0].domainId       = domainId
+    vf.slotPtr(slotIdx)[0].bar0Is64       = bar0Is64
+    vf.slotPtr(slotIdx)[0].bar0LoSaved    = bar0Lo
+    vf.slotPtr(slotIdx)[0].bar0HiSaved    = bar0Hi
+    vf.slotPtr(slotIdx)[0].bar0Phys       = bar0Phys
+    vf.slotPtr(slotIdx)[0].bar0Size       = bar0Size
+    vf.slotPtr(slotIdx)[0].bar0MappedSize = mapBarSize
+    vf.slotPtr(slotIdx)[0].bar0UserVa     = bar0UserVa
+    vf.slotPtr(slotIdx)[0].dmaUserVa      = dmaUserVa
+    vf.slotPtr(slotIdx)[0].dmaIovaBase    = dmaIova
+    vf.slotPtr(slotIdx)[0].dmaPages       = u16(VFIO_DMA_PAGES)
+    vf.slotPtr(slotIdx)[0].slptRootPhys   = slptRootPhys
+    vf.slotPtr(slotIdx)[0].irqCookie      = u64(0)
+    vf.slotPtr(slotIdx)[0].irqCount       = u64(0)
+    vf.slotPtr(slotIdx)[0].targetCore     = ownerCore
+    vf.slotPtr(slotIdx)[0].msixTablePhys  = u64(0)
     outBar0Phys = bar0Phys
     let handle = u32(slotIdx) | (u32(gen) << 16)
     let sid    = (u16(bus) << 8) | (u16(dev) << 3) | u16(func)
@@ -716,7 +822,7 @@ pub fn (vf: mut &CoreVfio) claimDeviceRemote(
         dmaSize: u32(VFIO_DMA_PAGES) * u32(pmm.PAGE_SIZE), handle: handle, bdf: sid,
         vendorId: u16(id & 0xffff), deviceId: u16((id >> 16) & 0xffff),
         generation: gen, classCode: classCode,
-        hasMsix: if msixCapOff != 0 { 1 } else { 0 }, hasFlr: if hasFlr { 1 } else { 0 },
+        hasMsix: if msixCapOff != 0 || msiCapOff != 0 { 1 } else { 0 }, hasFlr: if hasFlr { 1 } else { 0 },
         domainId: domainId, bar0Mapped: mapBarSize,
     }
     return i32(handle)
@@ -726,61 +832,63 @@ pub fn (vf: mut &CoreVfio) recordLocalShadowClaim(
     slotIdx: int, tcbIdx: byte, ownerCore: byte, handle: u32,
     bar0Phys: u64, bar0Size: u64, mapBarSize: u64, dmaPhysListPage: u64, pm: arch.PhysMapper
 ) {
-    if slotIdx < 0 || slotIdx >= MAX_VFIO_DEVS { return }
-    vf.devs[slotIdx].inUse          = true
-    vf.devs[slotIdx].ownerTcbIdx    = tcbIdx
-    vf.devs[slotIdx].ownerCore      = ownerCore
-    vf.devs[slotIdx].remoteOwned    = true
-    vf.devs[slotIdx].generation     = u16((handle >> 16) & 0xffff)
-    vf.devs[slotIdx].bar0Phys       = bar0Phys
-    vf.devs[slotIdx].bar0Size       = bar0Size
-    vf.devs[slotIdx].bar0MappedSize = mapBarSize
-    vf.devs[slotIdx].bar0UserVa     = VFIO_BAR_USER_BASE + u64(slotIdx) * 0x0010_0000
-    vf.devs[slotIdx].dmaUserVa      = VFIO_DMA_USER_BASE + u64(slotIdx) * 0x0010_0000
-    vf.devs[slotIdx].dmaIovaBase    = VFIO_DMA_IOVA_BASE
-    vf.devs[slotIdx].dmaPages       = u16(VFIO_DMA_PAGES)
-    vf.devs[slotIdx].slptRootPhys   = 0
+    if slotIdx < 0 || slotIdx >= vf.slotCount() { return }
+    vf.slotPtr(slotIdx)[0].inUse          = true
+    vf.slotPtr(slotIdx)[0].ownerTcbIdx    = tcbIdx
+    vf.slotPtr(slotIdx)[0].ownerCore      = ownerCore
+    vf.slotPtr(slotIdx)[0].remoteOwned    = true
+    vf.slotPtr(slotIdx)[0].generation     = u16((handle >> 16) & 0xffff)
+    vf.slotPtr(slotIdx)[0].bar0Phys       = bar0Phys
+    vf.slotPtr(slotIdx)[0].bar0Size       = bar0Size
+    vf.slotPtr(slotIdx)[0].bar0MappedSize = mapBarSize
+    vf.slotPtr(slotIdx)[0].bar0UserVa     = VFIO_BAR_USER_BASE + u64(slotIdx) * 0x0010_0000
+    vf.slotPtr(slotIdx)[0].dmaUserVa      = VFIO_DMA_USER_BASE + u64(slotIdx) * 0x0010_0000
+    vf.slotPtr(slotIdx)[0].dmaIovaBase    = VFIO_DMA_IOVA_BASE
+    vf.slotPtr(slotIdx)[0].dmaPages       = u16(VFIO_DMA_PAGES)
+    vf.slotPtr(slotIdx)[0].slptRootPhys   = u64(0)
     let physArr = pm.sliceMut[u64](dmaPhysListPage, VFIO_DMA_PAGES)
     for p in 0..16 {
-        vf.devs[slotIdx].dmaFramePhys[p] = physArr[p]
+        vf.slotPtr(slotIdx)[0].dmaFramePhys[p] = physArr[p]
     }
 }
 
 pub fn (vf: mut &CoreVfio) releaseLocalShadowSlot(
     pool: mut &pmm.FramePool, pm: arch.PhysMapper, userCr3: u64, tcbIdx: byte, slotIdx: int
 ) {
-    if slotIdx < 0 || slotIdx >= MAX_VFIO_DEVS || !vf.devs[slotIdx].inUse { return }
+    if slotIdx < 0 || slotIdx >= vf.slotCount() || !vf.slotPtr(slotIdx)[0].inUse { return }
     if userCr3 != 0 {
         var off: u64 = 0
-        while off < vf.devs[slotIdx].bar0MappedSize {
-            let _ = vm.unmapUserPage(pool, pm, userCr3, vf.devs[slotIdx].bar0UserVa + off)
+        while off < vf.slotPtr(slotIdx)[0].bar0MappedSize {
+            let _ = vm.unmapUserPage(pool, pm, userCr3, vf.slotPtr(slotIdx)[0].bar0UserVa + off)
             off += pmm.PAGE_SIZE
         }
-        for p in 0..int(vf.devs[slotIdx].dmaPages) {
-            let _ = vm.unmapUserPage(pool, pm, userCr3, vf.devs[slotIdx].dmaUserVa + u64(p) * pmm.PAGE_SIZE)
-            if p < 16 { vf.devs[slotIdx].dmaFramePhys[p] = 0 }
+        for p in 0..int(vf.slotPtr(slotIdx)[0].dmaPages) {
+            let _ = vm.unmapUserPage(pool, pm, userCr3, vf.slotPtr(slotIdx)[0].dmaUserVa + u64(p) * pmm.PAGE_SIZE)
+            if p < 16 { vf.slotPtr(slotIdx)[0].dmaFramePhys[p] = u64(0) }
         }
         let curCr3Unmap = arch.readCr3()
         if arch.cr3Phys(curCr3Unmap) == arch.cr3Phys(userCr3) { arch.writeCr3(curCr3Unmap) }
     } else {
         for p in 0..16 {
-            if vf.devs[slotIdx].dmaFramePhys[p] != 0 {
-                pool.freeFrame(pm, vf.devs[slotIdx].dmaFramePhys[p])
-                vf.devs[slotIdx].dmaFramePhys[p] = 0
+            if vf.slotPtr(slotIdx)[0].dmaFramePhys[p] != 0 {
+                pool.freeFrame(pm, vf.slotPtr(slotIdx)[0].dmaFramePhys[p])
+                vf.slotPtr(slotIdx)[0].dmaFramePhys[p] = u64(0)
             }
         }
     }
-    resetSlot(mut &vf.devs[slotIdx], vf.devs[slotIdx].generation)
+    let gen = vf.slotPtrRo(slotIdx)[0].generation
+    let sp = vf.slotPtr(slotIdx)
+    resetSlot(mut &sp[0], gen)
 }
 
 fn validateHandleEx(vf: &CoreVfio, handle: u64, ownerCore: byte, tcbIdx: byte): int {
     let slotIdx = int(handle & 0xffff)
     let gen     = u16((handle >> 16) & 0xffff)
-    if slotIdx < 0 || slotIdx >= MAX_VFIO_DEVS {
+    if slotIdx < 0 || slotIdx >= vf.slotCount() {
         return -9 // -EBADF
     }
-    if !vf.devs[slotIdx].inUse || vf.devs[slotIdx].ownerCore != ownerCore ||
-       vf.devs[slotIdx].ownerTcbIdx != tcbIdx || vf.devs[slotIdx].generation != gen {
+    if !vf.slotPtrRo(slotIdx)[0].inUse || vf.slotPtrRo(slotIdx)[0].ownerCore != ownerCore ||
+       vf.slotPtrRo(slotIdx)[0].ownerTcbIdx != tcbIdx || vf.slotPtrRo(slotIdx)[0].generation != gen {
         return -9 // -EBADF
     }
     return slotIdx
@@ -804,14 +912,24 @@ pub fn (vf: mut &CoreVfio) bindIrqRemote(
 ): i32 {
     let s = validateHandleEx(vf, handle, ownerCore, tcbIdx)
     if s < 0 { return i32(s) }
-    if !vf.devs[s].hasMsix || vf.devs[s].msixCapOff == 0 { return -19 }
     let msixEntryIdx = msixArg & 0xffff
     let targetCore   = byte((msixArg >> 16) & 0xff)
     if int(targetCore) >= int(vf.cpuCount) { return -22 }
-    let bus  = vf.devs[s].bus
-    let dev  = vf.devs[s].dev
-    let func = vf.devs[s].func
-    let cap  = vf.devs[s].msixCapOff
+    if !vf.slotPtr(s)[0].hasMsix || vf.slotPtr(s)[0].msixCapOff == 0 {
+        if !vf.slotPtr(s)[0].hasMsi || vf.slotPtr(s)[0].msiCapOff == 0 { return -19 }
+        if msixEntryIdx != 0 { return -22 }
+        vf.slotPtr(s)[0].useMsi        = true
+        vf.slotPtr(s)[0].msixTablePhys = u64(0)
+        vf.slotPtr(s)[0].irqCookie     = irqCookie
+        vf.slotPtr(s)[0].targetCore    = targetCore
+        vf.slotPtr(s)[0].msixEnabled   = false
+        return 0
+    }
+    vf.slotPtr(s)[0].useMsi = false
+    let bus  = vf.slotPtr(s)[0].bus
+    let dev  = vf.slotPtr(s)[0].dev
+    let func = vf.slotPtr(s)[0].func
+    let cap  = vf.slotPtr(s)[0].msixCapOff
     let msixCtrl  = acpi.pciCfgRead32(ac, hhdmBase, bus, dev, func, u16(cap))
     let tableSize = ((msixCtrl >> 16) & 0x07ff) + 1
     if msixEntryIdx >= u64(tableSize) { return -22 }
@@ -829,10 +947,10 @@ pub fn (vf: mut &CoreVfio) bindIrqRemote(
         Ok(_)  {}
         Err(_) { return -12 }
     }
-    vf.devs[s].msixTablePhys = msixTablePhys + msixEntryIdx * 16
-    vf.devs[s].irqCookie     = irqCookie
-    vf.devs[s].targetCore    = targetCore
-    vf.devs[s].msixEnabled   = false
+    vf.slotPtr(s)[0].msixTablePhys = msixTablePhys + msixEntryIdx * 16
+    vf.slotPtr(s)[0].irqCookie     = irqCookie
+    vf.slotPtr(s)[0].targetCore    = targetCore
+    vf.slotPtr(s)[0].msixEnabled   = false
     return 0
 }
 
@@ -845,21 +963,28 @@ pub fn (vf: mut &CoreVfio) programIrqRemote(
 ): i32 {
     let s = validateHandleEx(vf, handle, ownerCore, tcbIdx)
     if s < 0 { return i32(s) }
-    let targetCore = vf.devs[s].targetCore
+    let targetCore = vf.slotPtr(s)[0].targetCore
     let targetApicId = vf.apicIdForCore(targetCore)
-    let bus  = vf.devs[s].bus
-    let dev  = vf.devs[s].dev
-    let func = vf.devs[s].func
-    let cap  = vf.devs[s].msixCapOff
+    let bus  = vf.slotPtr(s)[0].bus
+    let dev  = vf.slotPtr(s)[0].dev
+    let func = vf.slotPtr(s)[0].func
+    let slotVec = vectorForSlot(s)
+    if vf.slotPtr(s)[0].useMsi {
+        if !vf.slotPtr(s)[0].hasMsi || vf.slotPtr(s)[0].msiCapOff == 0 { return -19 }
+        programMsiSingle(ac, hhdmBase, bus, dev, func, vf.slotPtr(s)[0].msiCapOff, targetApicId, slotVec)
+        vf.slotPtr(s)[0].msixEnabled = true
+        return 0
+    }
+    let cap  = vf.slotPtr(s)[0].msixCapOff
     let msixCtrl = acpi.pciCfgRead32(ac, hhdmBase, bus, dev, func, u16(cap))
-    let entryVa = hhdmBase + vf.devs[s].msixTablePhys
+    let entryVa = hhdmBase + vf.slotPtr(s)[0].msixTablePhys
     acpi.pciCfgWrite32(ac, hhdmBase, bus, dev, func, u16(cap), msixCtrl | 0xc000_0000)
     arch.mmioWrite32(entryVa + 0, 0xfee0_0000 | (targetApicId << 12))
     arch.mmioWrite32(entryVa + 4, 0)
-    arch.mmioWrite32(entryVa + 8, u32(VFIO_MSIX_VECTOR) + u32(s))
+    arch.mmioWrite32(entryVa + 8, u32(slotVec))
     arch.mmioWrite32(entryVa + 12, 0)
     acpi.pciCfgWrite32(ac, hhdmBase, bus, dev, func, u16(cap), (msixCtrl | 0x8000_0000) & ~u32(0x4000_0000))
-    vf.devs[s].msixEnabled = true
+    vf.slotPtr(s)[0].msixEnabled = true
     return 0
 }
 
@@ -876,7 +1001,7 @@ pub fn (vf: mut &CoreVfio) releaseByHandleRemote(
 ): i32 {
     let s = validateHandleEx(vf, handle, ownerCore, tcbIdx)
     if s < 0 { return i32(s) }
-    outIrqCount = vf.devs[s].irqCount
+    outIrqCount = vf.slotPtr(s)[0].irqCount
     if !releaseSlot(vf, iom, pool, pm, ac, hhdmBase, 0, s) { return -5 }
     return 0
 }
@@ -896,19 +1021,31 @@ pub fn (vf: mut &CoreVfio) bindIrq(
     if s < 0 {
         return i32(s)
     }
-    if !vf.devs[s].hasMsix || vf.devs[s].msixCapOff == 0 {
-        return -19 // -ENODEV
-    }
     let msixEntryIdx = msixArg & 0xffff
     let targetCore   = byte((msixArg >> 16) & 0xff)
     if int(targetCore) >= int(vf.cpuCount) {
         return -22 // -EINVAL
     }
+    if !vf.slotPtr(s)[0].hasMsix || vf.slotPtr(s)[0].msixCapOff == 0 {
+        if !vf.slotPtr(s)[0].hasMsi || vf.slotPtr(s)[0].msiCapOff == 0 {
+            return -19 // -ENODEV
+        }
+        if msixEntryIdx != 0 {
+            return -22 // -EINVAL
+        }
+        vf.slotPtr(s)[0].useMsi        = true
+        vf.slotPtr(s)[0].msixTablePhys = u64(0)
+        vf.slotPtr(s)[0].irqCookie     = irqCookie
+        vf.slotPtr(s)[0].targetCore    = targetCore
+        vf.slotPtr(s)[0].msixEnabled   = false
+        return 0
+    }
+    vf.slotPtr(s)[0].useMsi = false
     let targetApicId = vf.apicIdForCore(targetCore)
-    let bus  = vf.devs[s].bus
-    let dev  = vf.devs[s].dev
-    let func = vf.devs[s].func
-    let cap  = vf.devs[s].msixCapOff
+    let bus  = vf.slotPtr(s)[0].bus
+    let dev  = vf.slotPtr(s)[0].dev
+    let func = vf.slotPtr(s)[0].func
+    let cap  = vf.slotPtr(s)[0].msixCapOff
 
     let msixCtrl  = acpi.pciCfgRead32(ac, hhdmBase, bus, dev, func, u16(cap))
     let tableSize = ((msixCtrl >> 16) & 0x07ff) + 1
@@ -933,10 +1070,10 @@ pub fn (vf: mut &CoreVfio) bindIrq(
         Err(_) { return -12 }
     }
 
-    vf.devs[s].msixTablePhys = msixTablePhys + msixEntryIdx * 16
-    vf.devs[s].irqCookie     = irqCookie
-    vf.devs[s].targetCore    = targetCore
-    vf.devs[s].msixEnabled   = false
+    vf.slotPtr(s)[0].msixTablePhys = msixTablePhys + msixEntryIdx * 16
+    vf.slotPtr(s)[0].irqCookie     = irqCookie
+    vf.slotPtr(s)[0].targetCore    = targetCore
+    vf.slotPtr(s)[0].msixEnabled   = false
     return 0
 }
 
@@ -950,21 +1087,27 @@ pub fn (vf: mut &CoreVfio) programIrq(
 ): i32 {
     let s = validateHandle(vf, handle, tcbIdx)
     if s < 0 { return i32(s) }
-    if !vf.devs[s].hasMsix || vf.devs[s].msixCapOff == 0 || vf.devs[s].msixTablePhys == 0 {
+    let bus = vf.slotPtr(s)[0].bus
+    let dev = vf.slotPtr(s)[0].dev
+    let func = vf.slotPtr(s)[0].func
+    let slotVec = vectorForSlot(s)
+    let targetCore = vf.slotPtr(s)[0].targetCore
+    let apicId = vf.apicIdForCore(targetCore)
+    if vf.slotPtr(s)[0].useMsi {
+        if !vf.slotPtr(s)[0].hasMsi || vf.slotPtr(s)[0].msiCapOff == 0 { return -19 }
+        programMsiSingle(ac, hhdmBase, bus, dev, func, vf.slotPtr(s)[0].msiCapOff, apicId, slotVec)
+        vf.slotPtr(s)[0].msixEnabled = true
+        return 0
+    }
+    if !vf.slotPtr(s)[0].hasMsix || vf.slotPtr(s)[0].msixCapOff == 0 || vf.slotPtr(s)[0].msixTablePhys == 0 {
         return -19
     }
-    let bus = vf.devs[s].bus
-    let dev = vf.devs[s].dev
-    let func = vf.devs[s].func
-    let cap = vf.devs[s].msixCapOff
+    let cap = vf.slotPtr(s)[0].msixCapOff
     let msixCtrl = acpi.pciCfgRead32(ac, hhdmBase, bus, dev, func, u16(cap))
     acpi.pciCfgWrite32(ac, hhdmBase, bus, dev, func, u16(cap), msixCtrl | 0xc000_0000)
-    let slotVec = byte(int(VFIO_MSIX_VECTOR) + s)
-    let targetCore = vf.devs[s].targetCore
-    let apicId = vf.apicIdForCore(targetCore)
-    arch.programMsixVector(hhdmBase, vf.devs[s].msixTablePhys, 0, apicId, slotVec)
+    arch.programMsixVector(hhdmBase, vf.slotPtr(s)[0].msixTablePhys, 0, apicId, slotVec)
     acpi.pciCfgWrite32(ac, hhdmBase, bus, dev, func, u16(cap), (msixCtrl | 0x8000_0000) & ~u32(0x4000_0000))
-    vf.devs[s].msixEnabled = true
+    vf.slotPtr(s)[0].msixEnabled = true
     return 0
 }
 
@@ -978,57 +1121,61 @@ fn releaseSlot(
     userCr3: u64,
     s: int
 ): bool {
-    if !vf.devs[s].inUse {
+    if !vf.slotPtr(s)[0].inUse {
         return true
     }
     // Quiesce the device before relaxing its translation: disable bus
     // mastering first, then detach with confirmed invalidations, then FLR.
-    let cmd = acpi.pciCfgRead32(ac, hhdmBase, vf.devs[s].bus, vf.devs[s].dev, vf.devs[s].func, 0x04)
-    acpi.pciCfgWrite32(ac, hhdmBase, vf.devs[s].bus, vf.devs[s].dev, vf.devs[s].func, 0x04, cmd & ~u32(0x04))
+    let bus = vf.slotPtrRo(s)[0].bus
+    let dev = vf.slotPtrRo(s)[0].dev
+    let func = vf.slotPtrRo(s)[0].func
+    let cmd = acpi.pciCfgRead32(ac, hhdmBase, bus, dev, func, 0x04)
+    acpi.pciCfgWrite32(ac, hhdmBase, bus, dev, func, 0x04, cmd & ~u32(0x04))
     iom.pollFaults()
-    let detached = iom.detachDevice(pm, vf.devs[s].bus, vf.devs[s].dev, vf.devs[s].func)
+    let detached = iom.detachDevice(pm, bus, dev, func)
     performFlr(vf, ac, hhdmBase, s)
     if !detached {
-        vf.devs[s].msixEnabled = false
+        vf.slotPtr(s)[0].msixEnabled = false
         return false
     }
 
     if userCr3 != 0 {
         var off: u64 = 0
-        while off < vf.devs[s].bar0MappedSize {
-            let _ = vm.unmapUserPage(pool, pm, userCr3, vf.devs[s].bar0UserVa + off)
+        while off < vf.slotPtr(s)[0].bar0MappedSize {
+            let _ = vm.unmapUserPage(pool, pm, userCr3, vf.slotPtr(s)[0].bar0UserVa + off)
             off += pmm.PAGE_SIZE
         }
-        for p in 0..int(vf.devs[s].dmaPages) {
+        for p in 0..int(vf.slotPtr(s)[0].dmaPages) {
             if slotDmaFrame(vf, iom, pm, s, p) != 0 {
-                let _ = vm.unmapUserPage(pool, pm, userCr3, vf.devs[s].dmaUserVa + u64(p) * pmm.PAGE_SIZE)
-                if p < 16 { vf.devs[s].dmaFramePhys[p] = 0 }
+                let _ = vm.unmapUserPage(pool, pm, userCr3, vf.slotPtr(s)[0].dmaUserVa + u64(p) * pmm.PAGE_SIZE)
+                if p < 16 { vf.slotPtr(s)[0].dmaFramePhys[p] = u64(0) }
             }
         }
         let curCr3Err = arch.readCr3()
         if arch.cr3Phys(curCr3Err) == arch.cr3Phys(userCr3) {
             arch.writeCr3(curCr3Err)
         }
-    } else if !vf.devs[s].remoteOwned {
-        for p in 0..int(vf.devs[s].dmaPages) {
+    } else if !vf.slotPtr(s)[0].remoteOwned {
+        for p in 0..int(vf.slotPtr(s)[0].dmaPages) {
             let f = slotDmaFrame(vf, iom, pm, s, p)
             if f != 0 {
                 pool.freeFrame(pm, f)
-                if p < 16 { vf.devs[s].dmaFramePhys[p] = 0 }
+                if p < 16 { vf.slotPtr(s)[0].dmaFramePhys[p] = u64(0) }
             }
         }
     }
 
-    if vf.devs[s].slptRootPhys != 0 {
-        iom.freeSlptTables(pool, pm, vf.devs[s].slptRootPhys)
-        vf.devs[s].slptRootPhys = 0
+    if vf.slotPtr(s)[0].slptRootPhys != 0 {
+        iom.freeSlptTables(pool, pm, vf.slotPtr(s)[0].slptRootPhys)
+        vf.slotPtr(s)[0].slptRootPhys = u64(0)
     }
 
-    var nextGen = vf.devs[s].generation +% 1
+    var nextGen = vf.slotPtr(s)[0].generation +% 1
     if nextGen == 0 {
         nextGen = 1
     }
-    resetSlot(mut &vf.devs[s], nextGen)
+    let sp = vf.slotPtr(s)
+    resetSlot(mut &sp[0], nextGen)
     return true
 }
 
@@ -1047,7 +1194,7 @@ pub fn (vf: mut &CoreVfio) releaseByHandle(
     if s < 0 {
         return i32(s)
     }
-    outIrqCount = vf.devs[s].irqCount
+    outIrqCount = vf.slotPtr(s)[0].irqCount
     if !releaseSlot(vf, iom, pool, pm, ac, hhdmBase, userCr3, s) {
         return -5 // -EIO: DMA isolation could not be confirmed detached
     }
@@ -1055,8 +1202,8 @@ pub fn (vf: mut &CoreVfio) releaseByHandle(
 }
 
 pub fn hasOwnedByTcb(vf: &CoreVfio, tcbIdx: byte): bool {
-    for s in 0..MAX_VFIO_DEVS {
-        if vf.devs[s].inUse && !vf.devs[s].remoteOwned && vf.devs[s].ownerTcbIdx == tcbIdx {
+    for s in 0..vf.slotCount() {
+        if vf.slotPtrRo(s)[0].inUse && !vf.slotPtrRo(s)[0].remoteOwned && vf.slotPtrRo(s)[0].ownerTcbIdx == tcbIdx {
             return true
         }
     }
@@ -1073,8 +1220,8 @@ pub fn releaseAllForTcb(
     userCr3: u64,
     tcbIdx: byte
 ) {
-    for s in 0..MAX_VFIO_DEVS {
-        if vf.devs[s].inUse && !vf.devs[s].remoteOwned && vf.devs[s].ownerTcbIdx == tcbIdx {
+    for s in 0..vf.slotCount() {
+        if vf.slotPtr(s)[0].inUse && !vf.slotPtr(s)[0].remoteOwned && vf.slotPtr(s)[0].ownerTcbIdx == tcbIdx {
             let _ = releaseSlot(vf, iom, pool, pm, ac, hhdmBase, userCr3, s)
         }
     }
@@ -1087,14 +1234,14 @@ pub fn revokeDmaFrameIfOwned(
     tcbIdx: byte,
     framePhys: u64
 ) {
-    for s in 0..MAX_VFIO_DEVS {
-        if vf.devs[s].inUse && vf.devs[s].ownerTcbIdx == tcbIdx && vf.devs[s].slptRootPhys != 0 {
-            let n = int(vf.devs[s].dmaPages)
+    for s in 0..vf.slotCount() {
+        if vf.slotPtr(s)[0].inUse && vf.slotPtr(s)[0].ownerTcbIdx == tcbIdx && vf.slotPtr(s)[0].slptRootPhys != 0 {
+            let n = int(vf.slotPtr(s)[0].dmaPages)
             for p in 0..n {
                 if slotDmaFrame(vf, iom, pm, s, p) == framePhys {
-                    let iova = vf.devs[s].dmaIovaBase + u64(p) * pmm.PAGE_SIZE
-                    let _    = iom.unmapSlptPage(pm, vf.devs[s].slptRootPhys, iova)
-                    if p < 16 { vf.devs[s].dmaFramePhys[p] = 0 }
+                    let iova = vf.slotPtr(s)[0].dmaIovaBase + u64(p) * pmm.PAGE_SIZE
+                    let _    = iom.unmapSlptPage(pm, vf.slotPtr(s)[0].slptRootPhys, iova)
+                    if p < 16 { vf.slotPtr(s)[0].dmaFramePhys[p] = u64(0) }
                 }
             }
         }
@@ -1104,9 +1251,9 @@ pub fn revokeDmaFrameIfOwned(
 pub fn (vf: &CoreVfio) fillFaultInfo(iom: &iommu.CoreIommu, irqCount: u64): VfioFaultInfo {
     var totalIrqs = irqCount
     if totalIrqs == 0 {
-        for s in 0..MAX_VFIO_DEVS {
-            if vf.devs[s].inUse {
-                totalIrqs += vf.devs[s].irqCount
+        for s in 0..vf.slotCount() {
+            if vf.slotPtrRo(s)[0].inUse {
+                totalIrqs += vf.slotPtrRo(s)[0].irqCount
             }
         }
     }
@@ -1208,8 +1355,9 @@ pub fn (vf: &CoreVfio) formatProcPciRange(
                 let bar0      = readPciBar64(ac, hhdmBase, byte(bus), byte(slot), byte(func), 0, mut &is64, mut &lo, mut &hi)
                 var pcieOff: byte = 0
                 var msixOff: byte = 0
+                var msiOff: byte  = 0
                 var hasFlr        = false
-                findPciCaps(ac, hhdmBase, byte(bus), byte(slot), byte(func), mut &pcieOff, mut &msixOff, mut &hasFlr)
+                findPciCaps(ac, hhdmBase, byte(bus), byte(slot), byte(func), mut &pcieOff, mut &msixOff, mut &msiOff, mut &hasFlr)
 
                 let vfSlot = findVfioSlotByBdf(vf, byte(bus), byte(slot), byte(func))
                 let ownerStr: &str = if vf.isRing0ClaimedBdf(byte(bus), byte(slot), byte(func)) {
@@ -1247,11 +1395,11 @@ pub fn (vf: &CoreVfio) formatProcPciRange(
                 lp = appendStr(mut &line, lp, ownerStr)
                 if vfSlot >= 0 {
                     lp = appendStr(mut &line, lp, " dma0=")
-                    lp = appendHexVar(mut &line, lp, vf.devs[vfSlot].dmaFramePhys[0])
+                    lp = appendHexVar(mut &line, lp, vf.slotPtrRo(vfSlot)[0].dmaFramePhys[0])
                     lp = appendStr(mut &line, lp, " dma2=")
-                    lp = appendHexVar(mut &line, lp, vf.devs[vfSlot].dmaFramePhys[2])
+                    lp = appendHexVar(mut &line, lp, vf.slotPtrRo(vfSlot)[0].dmaFramePhys[2])
                     lp = appendStr(mut &line, lp, " slpt=")
-                    lp = appendHexVar(mut &line, lp, vf.devs[vfSlot].slptRootPhys)
+                    lp = appendHexVar(mut &line, lp, vf.slotPtrRo(vfSlot)[0].slptRootPhys)
                 }
                 if lp < len(line) {
                     line[lp] = byte('\n')
