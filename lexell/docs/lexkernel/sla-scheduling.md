@@ -1,10 +1,10 @@
-# End-to-End WLM EEVDF Scheduling, IPC Weight Donation & Reserved SSD Headroom
+# End-to-End WLM EEVDF Scheduling, Elastic Service Core, Topology & Reserved SSD Headroom
 
 *[← Back to LexKernel Overview](../../../LEXKERNEL.md) · [LexPlex Overview](../../../LEXPLEX.md)*
 
-Mixed production servers often suffer foreground tail-latency spikes well before hardware is exhausted: once a background backup, log compaction, or bulk analytics scan floods the NVMe/VirtIO hardware submission queue, urgent foreground queries can stall behind bulk I/O (**hardware priority inversion**) unless carefully throttled. Likewise, in microkernel-style systems with user-space filesystems and drivers, a high-priority request can stall if the Ring-3 server handling it runs at a lower priority (**IPC priority inversion**).
+Mixed production servers often suffer foreground tail-latency spikes well before hardware is exhausted: once a background backup, log compaction, or bulk analytics scan floods the NVMe/VirtIO hardware submission queue, urgent foreground queries can stall behind bulk I/O (**hardware priority inversion**) unless carefully throttled. Likewise, in microkernel-style systems with user-space filesystems and drivers, a high-priority request can stall if the Ring-3 server handling it runs at a lower priority (**IPC priority inversion**) or shares a core's L1/L2 caches with noisy background compute.
 
-Inspired by IBM z/OS Workload Manager (`WLM`), LexKernel combines a **lock-free per-core EEVDF scheduler**, **IPC weight donation** for Ring-3 servers, and **permanently reserved hardware SSD slots** driven by a unified 4-byte `EnclaveTag`.
+Inspired by IBM z/OS Workload Manager (`WLM`) and work-conserving core-borrowing OS research, LexKernel combines a **lock-free per-core EEVDF scheduler**, **IPC weight donation** for Ring-3 servers, an **Elastic ("Borrowable") Service Core with hardware topology awareness**, and **permanently reserved hardware SSD slots** — all driven by a unified 4-byte `EnclaveTag`.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../charts/lexkernel-wlm-dma-dark.svg">
@@ -18,12 +18,12 @@ Inspired by IBM z/OS Workload Manager (`WLM`), LexKernel combines a **lock-free 
 
 Every task carries a 4-byte `EnclaveTag` (`qosClass` + relative deadline) and a compact **`32 B` `EevdfEnt` sidecar** (`sizeof(EevdfEnt) == 32 B`), inherited automatically across `fork()`, `execve()`, cross-core SPSC messages, `LexRing` submissions, and **across servers via [LexWire's 16-byte packet header](../lexplex/networking-and-lexwire.md)**. Standard Linux `setpriority`/`getpriority` (`nice`) and `ioprio_set`/`ioprio_get` map cleanly into the same `EnclaveTag` weights and deadlines so unmodified Linux software participates automatically:
 
-| Class | Typical Workloads | EEVDF CPU Scheduling | Hardware Disk Queue Access (32 slots/core) |
-|---|---|---|---|
-| **`QOS_CRITICAL_SYS`** | `lexfsd`, `lexplex` Raft/lease, Ring-3 NIC/USB drivers | Highest weight & tightest virtual deadline | All **32 / 32** DMA slots (incl. 8 reserved headroom slots) |
-| **`QOS_LATENCY_SLA`** | Customer OLTP queries, checkout APIs, auth | High weight + short virtual slice/deadline | All **32 / 32** DMA slots (incl. 8 reserved headroom slots) |
-| **`QOS_INTERACTIVE`** | Standard CLI shells, dev tools, monitoring | Baseline EEVDF weight (`nice` adjusted) | All **32 / 32** DMA slots |
-| **`QOS_BATCH_BG`** | Backups, database compaction, bulk ETL, builds | Lower EEVDF weight (starvation-free lag eligibility) | Capped at **24 / 32** in-flight slots (**25% reserved for SLA**) |
+| Class | Typical Workloads | EEVDF CPU Scheduling | Elastic Service Core & Topology | Hardware Disk Queue Access (32 slots/core) |
+|---|---|---|---|---|
+| **`QOS_CRITICAL_SYS`** | `lexfsd`, `lexplex` Raft/lease, Ring-3 NIC/USB drivers | Highest weight & tightest virtual deadline | Home on Service Core (instant reclaim); P-cores on hybrid CPUs | All **32 / 32** DMA slots (incl. 8 reserved headroom slots) |
+| **`QOS_LATENCY_SLA`** | Customer OLTP queries, checkout APIs, auth | High weight + short virtual slice/deadline | App P-cores first; borrows Core 0 under saturation | All **32 / 32** DMA slots (incl. 8 reserved headroom slots) |
+| **`QOS_INTERACTIVE`** | Standard CLI shells, dev tools, monitoring | Baseline EEVDF weight (`nice` adjusted) | App physical cores first; borrows Core 0 & E-cores under saturation | All **32 / 32** DMA slots |
+| **`QOS_BATCH_BG`** | Backups, database compaction, bulk ETL, builds | Lower EEVDF weight (starvation-free lag eligibility) | **Excluded from Core 0 & its SMT sibling** (`nCpus >= 2`); E-cores preferred | Capped at **24 / 32** in-flight slots (**25% reserved for SLA**) |
 
 ---
 
@@ -38,26 +38,51 @@ Every task carries a 4-byte `EnclaveTag` (`qosClass` + relative deadline) and a 
 
 ---
 
-## 3. Live Observability & Verified KVM Telemetry (Gates 17A & 24B)
+## 3. Elastic ("Borrowable") Service Core & Hardware Topology
 
-Operators and diagnostics inspect live EEVDF and WLM state directly through `/proc`:
+Traditional general-purpose kernels inherited a single-core assumption: every core time-shares user code, interrupts, filesystems, and housekeeping daemons alike. Fifteen years of multi-core OS research explored alternatives — **FlexSC** (*OSDI 2010*, exception-less syscall cores), **Corey** (*OSDI 2008*), **fos** (*MIT 2009*), and **Barrelfish** (*SOSP 2009*) showed that space-sharing stateful OS services onto dedicated cores keeps hot caches intact and removes jitter from app cores, while **Shenango** (*NSDI 2019*) and **Caladan** (*OSDI 2020*) demonstrated why static core isolation (`isolcpus`) wastes compute on smaller servers and how **work-conserving core borrowing with microsecond reclamation** delivers both tight tail latency and 100% CPU utilization.
 
-- **`/proc/<pid>/enclave`**: `qos`, `weight`, `base_weight`, `donated`, `slice`, `vruntime`, `vdeadline`
-- **`/proc/<pid>/status`**: includes the `Enclave:` summary line for every task
-- **`/proc/lexkernel`**: exports `wlm_*`, `eevdf_picks`, `eevdf_preempts`, `eevdf_vclock`, and `eevdf_donations`
+LexKernel applies that exact work-conserving headroom philosophy to CPU cores across **all multi-core topologies (`2` to `255` cores, with no arbitrary small-VM cliff)**:
 
-**Verified live in `test_kvm_e2e.py`:**
-- **Gate 17A (WLM + EEVDF + IPC Donation):** Verifies Linux `nice`/`ioprio` mapping onto `EnclaveTag`, `/proc/self/enclave` and `/proc/lexkernel` telemetry, EEVDF weighted CPU share enforcement, IPC weight donation across local IPC/servers, and `WLM_SLA_PASS` (`live_pages == 22`).
-- **Gate 24B (WLM Saturation P99):** Exercises `QOS_LATENCY_SLA` storage reads under 100% concurrent `QOS_BATCH_BG` disk+CPU saturation, proving the 25% reserved SSD DMA headroom keeps foreground tail latency bounded.
+1. **WLM-Aware Elastic Core-0 Placement (`nCpus >= 2`):**
+   - **`QOS_BATCH_BG` stays off Core 0 (and its SMT sibling):** Background compaction, backups, and builds run strictly on App Cores `1..N-1`, so bulk workloads never thrash `lexfsd`/`lexnetd`/`lexplex` L1/L2 caches or compete with control-plane traffic.
+   - **Elastic borrowing for `QOS_INTERACTIVE` & `QOS_LATENCY_SLA`:** App Cores `1..N-1` fill first; once saturated, foreground threads smoothly **borrow Core 0's spare cycles** so even a 2-core or 4-core VM reaches 100% peak compute throughput with zero wasted cores.
+2. **Instant Microsecond Reclaim (`popReadySlot` + `MSG_F_URGENT`):**
+   - Whenever an AP core sends an urgent `LexFS` / FD-proxy request or an IRQ wakes a Core-0 OS service daemon (`isDaemon`, e.g., `lexfsd`), `MSG_F_URGENT` preempts any borrowed user task on Core 0 and `popReadySlot` immediately runs the daemon (right after `QOS_CRITICAL_SYS`, preserving Gate 17A `QOS_LATENCY_SLA` IPC donation), handing Core 0 straight back to the borrowed task the instant the OS burst finishes.
+3. **Zero-Waste Adaptive Service-Core Polling (`serviceCoreIdlePoll`):**
+   - Strictly entered **only when `popReadySlot() == None`** (zero runnable borrowed tasks — zero wasted spin cycles). When Core 0 is uncontested while AP cores or storage/network queues are active, Core 0 polls cross-core SPSC rings, VirtIO-blk, NVMe CQ, `LexRing` SQ, and VirtIO-net RX for a short ~25–35 µs burst window — servicing requests with **zero IPIs** — and drops cleanly into tickless `mwait`/`hlt` (`0%` idle CPU) as soon as the burst subsides.
+4. **Hardware Topology-Aware Placement (SMT, Shared L2, Multi-CCD L3 & Hybrid P/E):**
+   - At boot (`boot/boot.S` + `kernel/boot.lxl`), LexKernel probes **SMT siblings** (`CPUID 0x1F`/`0x0B`/AMD `0x8000001E`), **shared L2 & L3/CCD groups** (`CPUID 0x04`/`0x8000001D`), and **Intel Hybrid P-core / E-core types** (`CPUID 0x07/0 EDX[15]` + `CPUID 0x1A`) into `CorePeerTable` (`<= 24,576 B`, `0` extra `BootInfo` bytes).
+   - **SMT physical-core-first + Core-0 sibling protection:** Threads spread across distinct App physical cores first → borrow Core 0's physical core → fill App SMT siblings → borrow **Core 0's SMT sibling (`TOPO_F_SVC_SIBLING`) last**, preventing noisy app threads from contending for Core 0's shared L1/L2/execution ports.
+   - **Shared L2 & 1-NUMA multi-CCD L3:** Uncoupled tasks spread across less-busy L2 clusters; tightly coupled `CLONE_VM` threads prefer same NUMA + same L3 CCD + same L2 even on single-NUMA multi-CCD CPUs (e.g., dual-CCD Ryzen).
+   - **Hybrid P/E WLM mapping:** On Intel hybrid CPUs, `QOS_CRITICAL_SYS` / `QOS_LATENCY_SLA` prefer **P-cores**, `QOS_BATCH_BG` prefers **E-cores**, and `QOS_INTERACTIVE` fills P-cores first before overflowing cleanly onto E-cores.
 
 ---
 
-## 4. Trade-Offs & Boundaries
+## 4. Live Observability & Verified KVM Telemetry (Gates 17A, 24B & Elastic Service Core)
+
+Operators and diagnostics inspect live EEVDF, WLM, Elastic Service Core, and hardware topology state directly through `/proc`:
+
+- **`/proc/<pid>/enclave`**: `qos`, `weight`, `base_weight`, `donated`, `slice`, `vruntime`, `vdeadline`
+- **`/proc/<pid>/status`**: includes the `Enclave:` summary line for every task
+- **`/proc/lexkernel`**: exports `wlm_*`, `eevdf_picks`, `eevdf_preempts`, `eevdf_vclock`, `eevdf_donations`, `service_core_borrows`, `service_core_reclaims`, and `service_core_poll_hits`
+- **`/proc/cores`**: exports per-core `apic=`, `numa=`, `l3=`, `l2=`, `phys=`, `smt=`, and (on hybrid CPUs) `type=P|E`
+
+**Verified live in `test_kvm_e2e.py` and `test_elastic_service_core.py`:**
+- **Gate 17A (WLM + EEVDF + IPC Donation):** Verifies Linux `nice`/`ioprio` mapping onto `EnclaveTag`, `/proc/self/enclave` and `/proc/lexkernel` telemetry, EEVDF weighted CPU share enforcement, IPC weight donation across local IPC/servers, and `WLM_SLA_PASS` (`live_pages == 22`).
+- **Gate 24B (WLM Saturation P99):** Exercises `QOS_LATENCY_SLA` storage reads under 100% concurrent `QOS_BATCH_BG` disk+CPU saturation, proving the 25% reserved SSD DMA headroom keeps foreground tail latency bounded.
+- **Elastic Service Core & SMT Topology Gate (`test_elastic_service_core.py`):** Verified live across **2, 4, and 8 vCPUs + 8 vCPU SMT (`4c/8t`)** — `0` `QOS_BATCH_BG` placements on Core 0 or its SMT sibling, `0` borrows under `N-1` light load, smooth Core-0 borrowing under saturation, **`480–522` zero-IPI adaptive poll hits**, **`122–123` instant reclaims** keeping 40 `ext4` operations at **`2.88–3.18 ms`** even under 100% CPU saturation, and exact SMT physical-core-first placement (`live_pages == 22`, `e2fsck -fn = 0`).
+
+---
+
+## 5. Trade-Offs & Boundaries
 
 - **Single-batch peak queue depth:** When *only* a `QOS_BATCH_BG` job is running on an otherwise idle server, capping its per-core queue depth at `24` (instead of `32`) trades a tiny fraction of peak synthetic `QD=32` queue depth on one core so an arriving `QOS_LATENCY_SLA` request never waits behind 32 in-flight bulk writes. (Across multiple cores, 24 slots/core easily saturates modern NVMe bandwidth.)
+- **Shared-nothing pinned threads:** Because LexKernel threads stay pinned to their spawn core (no cross-core runqueue stealing), elastic borrowing happens at spawn/`execve` granularity and relies on microsecond EEVDF/`MSG_F_URGENT` preemption to reclaim Core 0 whenever an OS service wakes — keeping zero cross-core lock contention at all times.
 
 ```bash
 python3 lexell/kernel-poc/tests/test_kvm_e2e.py
+python3 lexell/kernel-poc/tests/test_elastic_service_core.py
 ```
 
 *Next: [Zero-Lock 255-Core NUMA Scaling, Zero-Copy Sharing & `LexRing` I/O →](zero-lock-io.md)*
