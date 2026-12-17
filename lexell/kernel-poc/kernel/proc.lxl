@@ -275,6 +275,37 @@ fn completeSelfLexFsProxyAck(
     let auxTag = (auxVal >> 60) & 0x0f
     let l0 = core.tcbPtrRo(slot)[0].fdTableL0Phys
     let lCore = core.tcbPtrRo(slot)[0].leaderCore
+    if rOp == ring.FD_OP_LEXFS_REQ && auxTag == 4 && bPhys != 0 && l0 != 0 && lCore != core.coreId {
+        let bReq = pm.sliceMut[lexfs.LexFsReq](bPhys, 1)
+        if bReq[0].reqKind == lexfs.REQ_FAULT_SHARE_RO {
+            let physArrPhys = bReq[0].arg2 & pmm.PAGE_MASK
+            let cr3 = core.tcbPtrRo(slot)[0].regs.cr3
+            let lSlot = u64(core.tcbPtrRo(slot)[0].fdLeaderIdx)
+            let seqN = core.fdProxySeq
+            core.fdProxySeq = seqN +% 1
+            core.tcbPtr(slot)[0].proxyReqSeq   = seqN
+            core.tcbPtr(slot)[0].proxyWaitCore = lCore
+            core.tcbPtr(slot)[0].proxyOp       = ring.FD_OP_MM_FAULT
+            core.tcbPtr(slot)[0].cont          = tcb.SyscallCont.WaitFdProxy {
+                userBufVa: 0, userBufVa2: 0, reqOp: ring.FD_OP_MM_FAULT, outLen: 0, dirWriteToUser: false
+            }
+            var mapCnt: u64 = 0
+            if (retRax >> 63) == 0 && physArrPhys != 0 {
+                mapCnt = retRax
+            } else {
+                if physArrPhys != 0 { core.pool.freeFrame(pm, physArrPhys) }
+                bReq[0].op     = lexfs.OP_READ
+                bReq[0].length = pmm.PAGE_SIZE
+                bReq[0].done   = 0
+                bReq[0].arg2   = u64(1)
+            }
+            let _uM = core.pushPeerMsg(lCore, ring.KernelMsg.fdProxyReq(core.coreId, ring.FdProxyReqCmd{
+                cr3: cr3, arg1: bPhys, arg2: mapCnt, arg3: lSlot,
+                seq: seqN, fdOrResId: 0, lenOrFlags: u32(1), callerSlot: callerSlot, fdOp: ring.FD_OP_MM_FAULT
+            }))
+            return
+        }
+    }
     if rOp == ring.FD_OP_LEXFS_REQ && (auxTag == 1 || auxTag == 3) && l0 != 0 && lCore != core.coreId {
         if auxTag == 1 && (retRax >> 63) != 0 {
         } else {
@@ -543,7 +574,9 @@ pub fn cleanupLexFsServer(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: in
             }
             fs.freeChanState(mut &core.pool, pm)
             core.mcSeqBegin()
-            lexfs.mcInvalidateAll(mut &core.lexfsMetaInoGen, mut &core.lexfsMetaPathGen)
+            core.lexfsCleanSynced = 0
+            core.lexfsUnlinkPending = 0
+            lexfs.mcInvalidateAll(mut &core.lexfsMetaInoGen, mut &core.lexfsMetaPathGen, mut &core.lexfsMetaNegGen, mut &core.lexfsMetaSizeGen)
             core.mcSeqEnd()
             if core.execDirCachePhys != 0 {
                 elf.freeExecDir(mut &core.pool, pm, core.execDirCachePhys)
@@ -604,7 +637,9 @@ pub fn cleanupLexFsServer(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: in
             fs2.freeChanState(mut &core.pool, pm)
             if slot == 0 {
                 core.mcSeqBegin()
-                lexfs.mcInvalidateAll(mut &core.lexfsMetaInoGen, mut &core.lexfsMetaPathGen)
+                core.lexfsCleanSynced = 0
+                core.lexfsUnlinkPending = 0
+                lexfs.mcInvalidateAll(mut &core.lexfsMetaInoGen, mut &core.lexfsMetaPathGen, mut &core.lexfsMetaNegGen, mut &core.lexfsMetaSizeGen)
                 core.mcSeqEnd()
                 if core.execDirCachePhys != 0 {
                     elf.freeExecDir(mut &core.pool, pm, core.execDirCachePhys)
@@ -2491,6 +2526,77 @@ fn handleFdProxyStreamRwOp(
     sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, rv, 0)
 }
 
+pub fn buildFileRoFaultReq(
+    core: &tcb.CoreLocal, pm: arch.PhysMapper, cr3: u64, err: u64, cr2: u64,
+    reqOut: mut &lexfs.LexFsReq
+): bool {
+    if cr3 == 0 || (err & 1) != 0 || (err & 2) != 0 || (err & 8) != 0 || cr2 >= uaccess.USER_STACK_TOP {
+        return false
+    }
+    var lxId: byte = 0
+    if core.coreId == 0 {
+        if core.lexfs.mounted == 0 || (core.lexfs.mountFlags & byte(lexfs.LEXFS_MOUNT_F_RESMGR)) != 0 {
+            return false
+        }
+        lxId = core.lexfs.lexfsId
+    } else {
+        if core.dynArenaBase == 0 { return false }
+        let c0 = arch.virtSlice[tcb.CoreLocal](core.dynArenaBase, 1)
+        if c0[0].lexfs.mounted == 0 || (c0[0].lexfs.mountFlags & byte(lexfs.LEXFS_MOUNT_F_RESMGR)) != 0 {
+            return false
+        }
+        lxId = c0[0].lexfs.lexfsId
+    }
+    let pageVa = cr2 & pmm.PAGE_MASK
+    var lPd: u64 = ~u64(0)
+    var lPt: u64 = 0
+    let e1: u64 = match vm.lookupUserPteRawFast(pm, cr3, pageVa, mut &lPd, mut &lPt) {
+        Some(v) { v }
+        None { return false }
+    }
+    if (e1 & vm.PTE_PRESENT) != 0 || (e1 & vm.PTE_FILE_RO) == 0 || (e1 & vm.PTE_PROT_NONE) != 0 {
+        return false
+    }
+    let isNx = (e1 & vm.PTE_DEMAND_NX) != 0
+    if (err & 16) != 0 && isNx {
+        return false
+    }
+    let ino = vm.fileRoIno(e1)
+    let fPg = vm.fileRoPageIdx(e1)
+    if ino == 0 { return false }
+    let maxCluster: u64 = if isNx { 64 } else { 128 }
+    var cluster: u64 = 1
+    while cluster < maxCluster {
+        let nVa = pageVa + cluster * pmm.PAGE_SIZE
+        if nVa >= uaccess.USER_STACK_TOP { break }
+        match vm.lookupUserPteRawFast(pm, cr3, nVa, mut &lPd, mut &lPt) {
+            Some(ne) {
+                if (ne & vm.PTE_PRESENT) == 0 && (ne & vm.PTE_FILE_RO) != 0 && (ne & vm.PTE_PROT_NONE) == 0 &&
+                   vm.fileRoIno(ne) == ino && ((ne & vm.PTE_DEMAND_NX) != 0) == isNx &&
+                   vm.fileRoPageIdx(ne) == (fPg + cluster) {
+                    cluster += 1
+                } else {
+                    break
+                }
+            }
+            None { break }
+        }
+    }
+    reqOut.reqKind   = lexfs.REQ_FAULT_SHARE_RO
+    reqOut.op        = lexfs.OP_GET_CACHE_PAGES
+    reqOut.ownerCore = 0
+    reqOut.ownerSlot = 0
+    reqOut.lexfsId   = lxId
+    reqOut.ino       = ino
+    reqOut.offset    = fPg << 12
+    reqOut.length    = cluster << 12
+    reqOut.userVa    = pageVa
+    reqOut.arg1      = if isNx { vm.PTE_NX } else { u64(0) }
+    reqOut.arg2      = 0
+    reqOut.callerCr3 = cr3
+    return true
+}
+
 fn handleFdProxyMmAuxOp(
     core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch.PhysMapper,
     senderCore: byte, cmd: ring.FdProxyReqCmd
@@ -2498,9 +2604,96 @@ fn handleFdProxyMmAuxOp(
     let lSlot = int(cmd.arg3 & 0xffff)
     var rv: u64 = ~u64(37)
     if cmd.fdOp == ring.FD_OP_MM_FAULT {
+        let mmIdx = core.fdOwner(lSlot)
+        let cr3 = core.tcbPtrRo(mmIdx)[0].regs.cr3
+        if cmd.lenOrFlags == u32(1) {
+            let bReq = pm.sliceMut[lexfs.LexFsReq](cmd.arg1, 1)
+            let baseVa = bReq[0].userVa
+            let roFlags = bReq[0].arg1
+            let physArrPhys = bReq[0].arg2 & pmm.PAGE_MASK
+            if cmd.arg2 > 0 && physArrPhys != 0 {
+                let numPages = int(cmd.arg2)
+                let physArr = pm.sliceMut[u64](physArrPhys, 512)
+                var lastPdKey: u64 = ~u64(0)
+                var lastPtPhys: u64 = 0
+                for p in 0..numPages {
+                    let dstVa = baseVa + u64(p) * pmm.PAGE_SIZE
+                    var stillLazy = false
+                    match vm.lookupUserPteRawFast(pm, cr3, dstVa, mut &lastPdKey, mut &lastPtPhys) {
+                        Some(pe) {
+                            if (pe & vm.PTE_PRESENT) == 0 && (pe & vm.PTE_FILE_RO) != 0 && (pe & vm.PTE_PROT_NONE) == 0 {
+                                stillLazy = true
+                            }
+                        }
+                        None {}
+                    }
+                    if !stillLazy { continue }
+                    let extPhys = physArr[p]
+                    if extPhys != 0 {
+                        match vm.mapUserPageFast(mut &core.pool, pm, cr3, dstVa, extPhys, roFlags | vm.PTE_EXT_RO, mut &lastPdKey, mut &lastPtPhys) {
+                            Ok(_) {}
+                            Err(_) { break }
+                        }
+                    } else {
+                        match core.pool.allocZeroed(pm) {
+                            Some(nf) {
+                                match vm.mapUserPageFast(mut &core.pool, pm, cr3, dstVa, nf, roFlags, mut &lastPdKey, mut &lastPtPhys) {
+                                    Ok(_) {}
+                                    Err(_) { core.pool.freeFrame(pm, nf); break }
+                                }
+                            }
+                            None { break }
+                        }
+                    }
+                }
+            } else {
+                var stillLazy = false
+                match vm.lookupUserPteRaw(pm, cr3, baseVa) {
+                    Some(pe) {
+                        if (pe & vm.PTE_PRESENT) == 0 && (pe & vm.PTE_FILE_RO) != 0 && (pe & vm.PTE_PROT_NONE) == 0 {
+                            stillLazy = true
+                        }
+                    }
+                    None {}
+                }
+                if stillLazy {
+                    match core.pool.allocZeroed(pm) {
+                        Some(nf) {
+                            match vm.mapUserPage(mut &core.pool, pm, cr3, baseVa, nf, roFlags) {
+                                Ok(_) {}
+                                Err(_) { core.pool.freeFrame(pm, nf) }
+                            }
+                        }
+                        None {}
+                    }
+                }
+            }
+            sendFdProxyAck(core, txPeer, senderCore, cmd.seq, cmd.callerSlot, u64(0), u64(6) << 60)
+            return
+        }
         if mm.mmResolveFault(core, pm, lSlot, cmd.arg2, cmd.arg1) {
             rv = u64(0)
         } else {
+            let reqPhys = core.pathScratchPhys + u64(8) * pmm.PAGE_SIZE
+            let rw = pm.sliceMut[u64](reqPhys, 80)
+            for z in 0..80 { rw[z] = 0 }
+            let fReq = pm.sliceMut[lexfs.LexFsReq](reqPhys, 1)
+            if buildFileRoFaultReq(core, pm, cr3, cmd.arg2, cmd.arg1, mut &fReq[0]) {
+                if core.coreId == 0 {
+                    fReq[0].arg0 = 0
+                    fReq[0].isRemoteProc = 1
+                    fReq[0].proxyCorePlus1 = senderCore + 1
+                    let pMeta = (u64(cmd.seq) << 32) | (u64(cmd.callerSlot) << 16) | u64(lSlot)
+                    let fss = arch.virtSliceMut[lexfs.CoreLexFs](core.lexfsSlotVa(0), 1)
+                    if fss[0].pushWaiterRemote(mut &core.pool, pm, &fReq[0], u16(lSlot), pMeta) {
+                        core.eevdfSyncLexFsSlot(0, pm)
+                        return
+                    }
+                } else {
+                    sendFdProxyAck(core, txPeer, senderCore, cmd.seq, cmd.callerSlot, u64(0), u64(5) << 60)
+                    return
+                }
+            }
             rv = u64(mm.classifySegvCode(core, pm, lSlot, cmd.arg2, cmd.arg1))
         }
     } else if cmd.fdOp == ring.FD_OP_MMAP_FILE_PREP {
@@ -2562,14 +2755,14 @@ fn copyStatToUserFromMeta(
     return if uaccess.copyToUser(mut &core.pool, pm, cr3, userVa, &sx) { 0 } else { ~u64(13) }
 }
 
-fn findPathMetaFromReq(pm: arch.PhysMapper, cachePhys: u64, pathGen: u32, kind: byte, req: &lexfs.LexFsReq): int {
+fn findPathMetaFromReq(pm: arch.PhysMapper, cachePhys: u64, pathGen: u32, negGen: u32, kind: byte, req: &lexfs.LexFsReq): int {
     let plen = int(req.pathLen)
     if plen <= 0 || plen > lexfs.LEXFS_MC_PATH_MAX { return -1 }
     if req.pathPagePhys != 0 {
         let ps = pm.sliceMut[byte](req.pathPagePhys, 4096)
-        return lexfs.mcFindPath(pm, cachePhys, pathGen, kind, req.callerCreds, &ps[0..plen])
+        return lexfs.mcFindPath(pm, cachePhys, pathGen, negGen, kind, req.callerCreds, &ps[0..plen])
     }
-    return lexfs.mcFindPath(pm, cachePhys, pathGen, kind, req.callerCreds, &req.path[0..plen])
+    return lexfs.mcFindPath(pm, cachePhys, pathGen, negGen, kind, req.callerCreds, &req.path[0..plen])
 }
 
 pub fn tryServeLexFsMetaCache(
@@ -2586,16 +2779,63 @@ pub fn tryServeLexFsMetaCache(
     }
     if lexfs.mcIsMutatingOp(req.op, req.flags) {
         core.mcSeqBegin()
-        lexfs.mcInvalidateForOp(pm, core.lexfsMetaCachePhys, req.op, req.flags, req.ino, mut &core.lexfsMetaInoGen, mut &core.lexfsMetaPathGen)
+        core.lexfsCleanSynced = 0
+        if req.op == lexfs.OP_UNLINK || req.op == lexfs.OP_RENAME {
+            core.lexfsUnlinkPending = 1
+        } else {
+            if ((req.op == lexfs.OP_WRITE || req.op == lexfs.OP_TRUNCATE) && (req.ino == 0 || req.ino == core.execDirCacheIno)) ||
+               (req.op == lexfs.OP_OPEN_CREATE && (req.flags & u32(0x200)) != 0) {
+                core.execDirCacheGen = 0
+            }
+            lexfs.mcInvalidateForOp(pm, core.lexfsMetaCachePhys, req.op, req.flags, req.ino, mut &core.lexfsMetaInoGen, mut &core.lexfsMetaPathGen, mut &core.lexfsMetaNegGen, mut &core.lexfsMetaSizeGen)
+        }
         core.mcSeqEnd()
         return false
     }
-    if req.phase != 0 || req.dirfd1Ino != 0 || core.lexfsMetaCachePhys == 0 {
+    if req.phase != 0 || req.dirfd1Ino != 0 {
         return false
     }
+    if core.lexfsUnlinkPending != 0 {
+        if core.lexfs.activeMask != 0 || core.lexfs.waitCount != 0 {
+            return false
+        }
+        core.mcSeqBegin()
+        core.lexfsUnlinkPending = 0
+        core.mcSeqEnd()
+    }
     let rk  = req.reqKind
-    let cr3 = req.callerCr3
     outAux  = 0
+    if rk == lexfs.REQ_SYNC && req.op == lexfs.OP_SYNC &&
+       core.lexfsCleanSynced != 0 && core.lexfs.activeMask == 0 && core.lexfs.waitCount == 0 {
+        outRet = 0
+        return true
+    }
+    if core.lexfsMetaCachePhys == 0 {
+        return false
+    }
+    let cr3 = req.callerCr3
+    if rk == lexfs.REQ_LSEEK_END && req.op == lexfs.OP_STAT && req.ino != 0 {
+        let iSlot = lexfs.mcFindIno(pm, core.lexfsMetaCachePhys, core.lexfsMetaInoGen, req.ino)
+        if iSlot >= 0 {
+            let mc = pm.sliceMut[lexfs.LexFsMetaCache](core.lexfsMetaCachePhys, 1)
+            let eSz = mc[0].inos[iSlot].size
+            let newOff = int(eSz) + uaccess.u64ToSignedInt(req.arg0)
+            if newOff < 0 {
+                outRet = ~u64(21)
+            } else if u64(newOff) >= 0x1_0000_0000 {
+                outRet = ~u64(74)
+            } else {
+                if isRemProc {
+                    outAux = (u64(3) << 60) | (u64(req.fd) << 32) | u64(u32(newOff))
+                } else if localIdx >= 0 {
+                    fdops.setFdOffset(core, pm, localIdx, int(req.fd), u32(newOff))
+                }
+                outRet = u64(newOff)
+            }
+            return true
+        }
+        return false
+    }
     if (rk == lexfs.REQ_STAT || rk == lexfs.REQ_STATX) && req.op == lexfs.OP_STAT {
         let isSx = rk == lexfs.REQ_STATX
         if req.ino != 0 {
@@ -2614,7 +2854,7 @@ pub fn tryServeLexFsMetaCache(
             return false
         }
         let kind = if (req.flags & 1) != 0 { lexfs.MC_KIND_STAT_NOFOLLOW } else { lexfs.MC_KIND_STAT_FOLLOW }
-        let pSlot = findPathMetaFromReq(pm, core.lexfsMetaCachePhys, core.lexfsMetaPathGen, kind, req)
+        let pSlot = findPathMetaFromReq(pm, core.lexfsMetaCachePhys, core.lexfsMetaPathGen, core.lexfsMetaNegGen, kind, req)
         if pSlot >= 0 {
             let mc = pm.sliceMut[lexfs.LexFsMetaCache](core.lexfsMetaCachePhys, 1)
             let st = int(mc[0].paths[pSlot].status)
@@ -2624,17 +2864,24 @@ pub fn tryServeLexFsMetaCache(
             }
             let eIno = mc[0].paths[pSlot].ino
             let eMod = mc[0].paths[pSlot].mode
-            let eSz  = mc[0].paths[pSlot].size
+            var eSz  = mc[0].paths[pSlot].size
+            let pSGen = mc[0].paths[pSlot].sizeGen
             let eNl  = mc[0].paths[pSlot].nlink
             let eUid = mc[0].paths[pSlot].uid
             let eGid = mc[0].paths[pSlot].gid
+            let iSlot = lexfs.mcFindIno(pm, core.lexfsMetaCachePhys, core.lexfsMetaInoGen, eIno)
+            if iSlot >= 0 {
+                eSz = mc[0].inos[iSlot].size
+            } else if pSGen != core.lexfsMetaSizeGen {
+                return false
+            }
             outRet = copyStatToUserFromMeta(core, pm, cr3, req.userVa, isSx, eIno, eMod, eSz, eNl, eUid, eGid)
             return true
         }
         return false
     }
     if rk == lexfs.REQ_READLINK && req.op == lexfs.OP_READLINK {
-        let pSlot = findPathMetaFromReq(pm, core.lexfsMetaCachePhys, core.lexfsMetaPathGen, lexfs.MC_KIND_READLINK, req)
+        let pSlot = findPathMetaFromReq(pm, core.lexfsMetaCachePhys, core.lexfsMetaPathGen, core.lexfsMetaNegGen, lexfs.MC_KIND_READLINK, req)
         if pSlot >= 0 {
             let mc = pm.sliceMut[lexfs.LexFsMetaCache](core.lexfsMetaCachePhys, 1)
             let st = int(mc[0].paths[pSlot].status)
@@ -2658,9 +2905,9 @@ pub fn tryServeLexFsMetaCache(
         return false
     }
     if rk == lexfs.REQ_OPEN && req.op == lexfs.OP_OPEN_CREATE &&
-       (u64(req.flags) & (fdops.O_ACCMODE | fdops.O_CREAT | fdops.O_TRUNC | fdops.O_EXCL)) == 0 {
+       (u64(req.flags) & (fdops.O_CREAT | fdops.O_TRUNC | fdops.O_EXCL)) == 0 {
         let kind = if (u64(req.flags) & fdops.O_NOFOLLOW) != 0 { lexfs.MC_KIND_STAT_NOFOLLOW } else { lexfs.MC_KIND_STAT_FOLLOW }
-        let pSlot = findPathMetaFromReq(pm, core.lexfsMetaCachePhys, core.lexfsMetaPathGen, kind, req)
+        let pSlot = findPathMetaFromReq(pm, core.lexfsMetaCachePhys, core.lexfsMetaPathGen, core.lexfsMetaNegGen, kind, req)
         if pSlot >= 0 {
             let mc = pm.sliceMut[lexfs.LexFsMetaCache](core.lexfsMetaCachePhys, 1)
             let st = int(mc[0].paths[pSlot].status)
@@ -2677,12 +2924,19 @@ pub fn tryServeLexFsMetaCache(
                     outRet = ~u64(39) // -ELOOP
                     return true
                 }
-                if (u64(req.flags) & fdops.O_DIRECTORY) != 0 && (eMod & 0xf000) != 0x4000 {
-                    outRet = ~u64(19) // -ENOTDIR
+                let acc = u64(req.flags) & fdops.O_ACCMODE
+                let want: u32 = if acc == 0 { 4 } else if acc == 1 { 2 } else { 6 }
+                if !vfs.dacCheck(req.callerCreds & 0xffff, (req.callerCreds >> 16) & 0xffff, eUid, eGid, eMod, want) {
+                    outRet = ~u64(12) // -EACCES
                     return true
                 }
-                if !vfs.dacCheck(req.callerCreds & 0xffff, (req.callerCreds >> 16) & 0xffff, eUid, eGid, eMod, 4) {
-                    outRet = ~u64(12) // -EACCES
+                if (eMod & 0xf000) == 0x4000 {
+                    if acc != 0 {
+                        outRet = ~u64(20) // -EISDIR
+                        return true
+                    }
+                } else if (u64(req.flags) & fdops.O_DIRECTORY) != 0 {
+                    outRet = ~u64(19) // -ENOTDIR
                     return true
                 }
                 if isRemProc {
@@ -2705,7 +2959,7 @@ pub fn tryServeLexFsMetaCache(
     }
     if rk == lexfs.REQ_ACCESS && req.op == lexfs.OP_LOOKUP {
         let kind = if (req.flags & 1) != 0 { lexfs.MC_KIND_STAT_NOFOLLOW } else { lexfs.MC_KIND_STAT_FOLLOW }
-        let pSlot = findPathMetaFromReq(pm, core.lexfsMetaCachePhys, core.lexfsMetaPathGen, kind, req)
+        let pSlot = findPathMetaFromReq(pm, core.lexfsMetaCachePhys, core.lexfsMetaPathGen, core.lexfsMetaNegGen, kind, req)
         if pSlot >= 0 {
             let mc = pm.sliceMut[lexfs.LexFsMetaCache](core.lexfsMetaCachePhys, 1)
             let st = int(mc[0].paths[pSlot].status)
@@ -2738,21 +2992,36 @@ pub fn tryServeLexFsMetaCacheAp(
     if core.coreId == 0 || core.dynArenaBase == 0 || req.ownerCore != 0 || req.ownerSlot != 0 { return false }
     if req.phase != 0 || req.dirfd1Ino != 0 || lexfs.mcIsMutatingOp(req.op, req.flags) { return false }
     let rk = req.reqKind
+    let isSync = rk == lexfs.REQ_SYNC && req.op == lexfs.OP_SYNC
+    let isLseek = isLocalCr3Owner && rk == lexfs.REQ_LSEEK_END && req.op == lexfs.OP_STAT && req.ino != 0
     let isStat = (rk == lexfs.REQ_STAT || rk == lexfs.REQ_STATX) && req.op == lexfs.OP_STAT
     let isRl   = rk == lexfs.REQ_READLINK && req.op == lexfs.OP_READLINK
     let isAcc  = rk == lexfs.REQ_ACCESS && req.op == lexfs.OP_LOOKUP
     let isRoOpen = isLocalCr3Owner && rk == lexfs.REQ_OPEN && req.op == lexfs.OP_OPEN_CREATE &&
-        (u64(req.flags) & (fdops.O_ACCMODE | fdops.O_CREAT | fdops.O_TRUNC | fdops.O_EXCL)) == 0
-    if !isStat && !isRl && !isAcc && !isRoOpen { return false }
+        (u64(req.flags) & (fdops.O_CREAT | fdops.O_TRUNC | fdops.O_EXCL)) == 0
+    if !isSync && !isLseek && !isStat && !isRl && !isAcc && !isRoOpen { return false }
 
     let c0 = arch.virtSlice[tcb.CoreLocal](core.dynArenaBase, 1)
     let s1 = arch.loadAcquireU64(&c0[0].lexfsMetaSeq)
     if s1 == 0 || (s1 & 1) != 0 { return false }
     if c0[0].lexfs.mounted == 0 || (c0[0].lexfs.mountFlags & byte(lexfs.LEXFS_MOUNT_F_RESMGR)) != 0 { return false }
+    if c0[0].lexfsUnlinkPending != 0 && (c0[0].lexfs.activeMask != 0 || c0[0].lexfs.waitCount != 0) { return false }
+    if isSync {
+        let cleanOk = c0[0].lexfsCleanSynced != 0 && c0[0].lexfs.activeMask == 0 && c0[0].lexfs.waitCount == 0
+        arch.mfence()
+        let s2 = arch.loadAcquireU64(&c0[0].lexfsMetaSeq)
+        if cleanOk && s2 == s1 {
+            outRet = 0
+            return true
+        }
+        return false
+    }
     let cPhys = arch.loadAcquireU64(&c0[0].lexfsMetaCachePhys)
     if cPhys == 0 { return false }
     let iGen = c0[0].lexfsMetaInoGen
     let pGen = c0[0].lexfsMetaPathGen
+    let nGen = c0[0].lexfsMetaNegGen
+    let szGen = c0[0].lexfsMetaSizeGen
     let lxId = c0[0].lexfs.lexfsId
 
     var hit = false
@@ -2766,7 +3035,7 @@ pub fn tryServeLexFsMetaCacheAp(
     var eTlen: int = 0
     var tBuf: [60]byte = [0; 60]
 
-    if isStat && req.ino != 0 {
+    if (isStat || isLseek) && req.ino != 0 {
         let iSlot = lexfs.mcFindIno(pm, cPhys, iGen, req.ino)
         if iSlot >= 0 {
             let mc = pm.sliceMut[lexfs.LexFsMetaCache](cPhys, 1)
@@ -2786,13 +3055,14 @@ pub fn tryServeLexFsMetaCacheAp(
         } else {
             if (req.flags & 1) != 0 { lexfs.MC_KIND_STAT_NOFOLLOW } else { lexfs.MC_KIND_STAT_FOLLOW }
         }
-        let pSlot = findPathMetaFromReq(pm, cPhys, pGen, kind, req)
+        let pSlot = findPathMetaFromReq(pm, cPhys, pGen, nGen, kind, req)
         if pSlot >= 0 {
             let mc = pm.sliceMut[lexfs.LexFsMetaCache](cPhys, 1)
             eSt   = mc[0].paths[pSlot].status
             eIno  = mc[0].paths[pSlot].ino
             eMod  = mc[0].paths[pSlot].mode
             eSz   = mc[0].paths[pSlot].size
+            let pSGen = mc[0].paths[pSlot].sizeGen
             eNl   = mc[0].paths[pSlot].nlink
             eUid  = mc[0].paths[pSlot].uid
             eGid  = mc[0].paths[pSlot].gid
@@ -2801,7 +3071,16 @@ pub fn tryServeLexFsMetaCacheAp(
             if isRl && eSt == 0 && eTlen > 0 {
                 for i in 0..eTlen { tBuf[i] = mc[0].paths[pSlot].target[i] }
             }
-            hit = true
+            var sizeOk = true
+            if isStat && eSt == 0 {
+                let iSlot = lexfs.mcFindIno(pm, cPhys, iGen, eIno)
+                if iSlot >= 0 {
+                    eSz = mc[0].inos[iSlot].size
+                } else if pSGen != szGen {
+                    sizeOk = false
+                }
+            }
+            hit = sizeOk
         }
     }
 
@@ -2809,6 +3088,18 @@ pub fn tryServeLexFsMetaCacheAp(
     let s2 = arch.loadAcquireU64(&c0[0].lexfsMetaSeq)
     if !hit || s2 != s1 { return false }
 
+    if isLseek {
+        let newOff = int(eSz) + uaccess.u64ToSignedInt(req.arg0)
+        if newOff < 0 {
+            outRet = ~u64(21)
+        } else if u64(newOff) >= 0x1_0000_0000 {
+            outRet = ~u64(74)
+        } else {
+            fdops.setFdOffset(core, pm, localIdx, int(req.fd), u32(newOff))
+            outRet = u64(newOff)
+        }
+        return true
+    }
     let cr3 = req.callerCr3
     if isStat {
         if eSt < 0 { outRet = u64(0) -% u64(-int(eSt)); return true }
@@ -2841,8 +3132,14 @@ pub fn tryServeLexFsMetaCacheAp(
         if eSt == -2 { outRet = ~u64(1); return true }
         if eSt != 0 { return false }
         if (u64(req.flags) & fdops.O_NOFOLLOW) != 0 && (eMod & 0xf000) == 0xa000 { outRet = ~u64(39); return true }
-        if (u64(req.flags) & fdops.O_DIRECTORY) != 0 && (eMod & 0xf000) != 0x4000 { outRet = ~u64(19); return true }
-        if !vfs.dacCheck(req.callerCreds & 0xffff, (req.callerCreds >> 16) & 0xffff, eUid, eGid, eMod, 4) { outRet = ~u64(12); return true }
+        let acc = u64(req.flags) & fdops.O_ACCMODE
+        let want: u32 = if acc == 0 { 4 } else if acc == 1 { 2 } else { 6 }
+        if !vfs.dacCheck(req.callerCreds & 0xffff, (req.callerCreds >> 16) & 0xffff, eUid, eGid, eMod, want) { outRet = ~u64(12); return true }
+        if (eMod & 0xf000) == 0x4000 {
+            if acc != 0 { outRet = ~u64(20); return true }
+        } else if (u64(req.flags) & fdops.O_DIRECTORY) != 0 {
+            outRet = ~u64(19); return true
+        }
         let fdFl = (byte(req.arg0) & 0x1f) | ((lxId & 7) << 5)
         let newFd = fdops.allocAndSetFd(core, pm, localIdx, 0, tcb.FdEntry{
             kind: if (eMod & 0xf000) == 0x4000 { tcb.FD_LEXFS_DIR } else { tcb.FD_LEXFS_FILE },
@@ -3942,6 +4239,130 @@ fn handleRemoteShareRoBatchAck(
     let prevDone = bReq[0].done
     let roFlags  = bReq[0].arg1
     let cr3      = core.tcbPtrRo(callerSlot)[0].regs.cr3
+    if bReq[0].reqKind == lexfs.REQ_FAULT_SHARE_RO {
+        let l0 = core.tcbPtrRo(callerSlot)[0].fdTableL0Phys
+        let lCore = core.tcbPtrRo(callerSlot)[0].leaderCore
+        let isLocalCr3Owner = l0 == 0 || lCore == core.coreId
+        if (retRax >> 63) == 0 && physArrPhys != 0 {
+            if !isLocalCr3Owner {
+                let lSlot = u64(core.tcbPtrRo(callerSlot)[0].fdLeaderIdx)
+                let seq = core.fdProxySeq
+                core.fdProxySeq = seq +% 1
+                core.tcbPtr(callerSlot)[0].proxyReqSeq   = seq
+                core.tcbPtr(callerSlot)[0].proxyWaitCore = lCore
+                core.tcbPtr(callerSlot)[0].proxyOp       = ring.FD_OP_MM_FAULT
+                core.tcbPtr(callerSlot)[0].cont = tcb.SyscallCont.WaitFdProxy {
+                    userBufVa: 0, userBufVa2: 0, reqOp: ring.FD_OP_MM_FAULT, outLen: 0, dirWriteToUser: false
+                }
+                core.tcbPtr(callerSlot)[0].state = tcb.TaskState.Waiting
+                sendToCore(core, txPeer, lCore, ring.KernelMsg.fdProxyReq(core.coreId, ring.FdProxyReqCmd{
+                    cr3: cr3, arg1: bPhys, arg2: retRax, arg3: lSlot,
+                    seq: seq, fdOrResId: 0, lenOrFlags: u32(1), callerSlot: u16(callerSlot), fdOp: ring.FD_OP_MM_FAULT
+                }))
+                return
+            }
+            let numPages = int(retRax)
+            let physArr = pm.sliceMut[u64](physArrPhys, 512)
+            var lastPdKey: u64 = ~u64(0)
+            var lastPtPhys: u64 = 0
+            for p in 0..numPages {
+                let dstVa = baseVa + u64(p) * pmm.PAGE_SIZE
+                var stillLazy = false
+                match vm.lookupUserPteRawFast(pm, cr3, dstVa, mut &lastPdKey, mut &lastPtPhys) {
+                    Some(pe) {
+                        if (pe & vm.PTE_PRESENT) == 0 && (pe & vm.PTE_FILE_RO) != 0 && (pe & vm.PTE_PROT_NONE) == 0 {
+                            stillLazy = true
+                        }
+                    }
+                    None {}
+                }
+                if !stillLazy { continue }
+                let extPhys = physArr[p]
+                if extPhys != 0 {
+                    match vm.mapUserPageFast(mut &core.pool, pm, cr3, dstVa, extPhys, roFlags | vm.PTE_EXT_RO, mut &lastPdKey, mut &lastPtPhys) {
+                        Ok(_) {}
+                        Err(_) { break }
+                    }
+                } else {
+                    match core.pool.allocZeroed(pm) {
+                        Some(nf) {
+                            match vm.mapUserPageFast(mut &core.pool, pm, cr3, dstVa, nf, roFlags, mut &lastPdKey, mut &lastPtPhys) {
+                                Ok(_) {}
+                                Err(_) { core.pool.freeFrame(pm, nf); break }
+                            }
+                        }
+                        None { break }
+                    }
+                }
+            }
+            core.pool.freeFrame(pm, physArrPhys)
+            core.pool.freeFrame(pm, bPhys)
+            core.tcbPtr(callerSlot)[0].proxyBouncePhys = u64(0)
+            core.tcbPtr(callerSlot)[0].cont = tcb.SyscallCont.None
+            core.tcbPtr(callerSlot)[0].regs.rax = totalLen
+            flushLocalCr3(core, cr3)
+            core.enqueueReadySlot(u16(callerSlot))
+            return
+        }
+        if physArrPhys != 0 { core.pool.freeFrame(pm, physArrPhys) }
+        bReq[0].op     = lexfs.OP_READ
+        bReq[0].length = pmm.PAGE_SIZE
+        bReq[0].done   = 0
+        bReq[0].arg2   = u64(1)
+        if !isLocalCr3Owner {
+            let lSlot = u64(core.tcbPtrRo(callerSlot)[0].fdLeaderIdx)
+            let seq = core.fdProxySeq
+            core.fdProxySeq = seq +% 1
+            core.tcbPtr(callerSlot)[0].proxyReqSeq   = seq
+            core.tcbPtr(callerSlot)[0].proxyWaitCore = lCore
+            core.tcbPtr(callerSlot)[0].proxyOp       = ring.FD_OP_MM_FAULT
+            core.tcbPtr(callerSlot)[0].cont = tcb.SyscallCont.WaitFdProxy {
+                userBufVa: 0, userBufVa2: 0, reqOp: ring.FD_OP_MM_FAULT, outLen: 0, dirWriteToUser: false
+            }
+            core.tcbPtr(callerSlot)[0].state = tcb.TaskState.Waiting
+            sendToCore(core, txPeer, lCore, ring.KernelMsg.fdProxyReq(core.coreId, ring.FdProxyReqCmd{
+                cr3: cr3, arg1: bPhys, arg2: 0, arg3: lSlot,
+                seq: seq, fdOrResId: 0, lenOrFlags: u32(1), callerSlot: u16(callerSlot), fdOp: ring.FD_OP_MM_FAULT
+            }))
+            return
+        }
+        var stillLazy = false
+        match vm.lookupUserPteRaw(pm, cr3, baseVa) {
+            Some(pe) {
+                if (pe & vm.PTE_PRESENT) == 0 && (pe & vm.PTE_FILE_RO) != 0 && (pe & vm.PTE_PROT_NONE) == 0 {
+                    stillLazy = true
+                }
+            }
+            None {}
+        }
+        if !stillLazy {
+            core.pool.freeFrame(pm, bPhys)
+            core.tcbPtr(callerSlot)[0].proxyBouncePhys = u64(0)
+            core.tcbPtr(callerSlot)[0].cont = tcb.SyscallCont.None
+            core.tcbPtr(callerSlot)[0].regs.rax = totalLen
+            flushLocalCr3(core, cr3)
+            core.enqueueReadySlot(u16(callerSlot))
+            return
+        }
+        match core.pool.allocZeroed(pm) {
+            Some(nf) {
+                match vm.mapUserPage(mut &core.pool, pm, cr3, baseVa, nf, roFlags) {
+                    Ok(_) {
+                        dispatchBounceLexFsFromAck(core, txPeer, pm, callerSlot, bPhys, 0, 0)
+                        return
+                    }
+                    Err(_) { core.pool.freeFrame(pm, nf) }
+                }
+            }
+            None {}
+        }
+        core.pool.freeFrame(pm, bPhys)
+        core.tcbPtr(callerSlot)[0].proxyBouncePhys = u64(0)
+        core.tcbPtr(callerSlot)[0].cont = tcb.SyscallCont.None
+        core.tcbPtr(callerSlot)[0].regs.rax = totalLen
+        core.enqueueReadySlot(u16(callerSlot))
+        return
+    }
     if (retRax >> 63) != 0 {
         if retRax == ~u64(11) {
             var pageVa = baseVa + prevDone
@@ -4172,6 +4593,50 @@ fn handleFdProxyNonExecAck(
         bReq[0].mode   = u32(0)
         bReq[0].flags  = u32(0)
         dispatchBounceLexFsFromAck(core, txPeer, pm, callerSlot, bPhys, 0, 0)
+        return
+    }
+    if rOp == ring.FD_OP_MM_FAULT && ((auxVal >> 60) & 0x0f) == 5 {
+        let fCr3 = core.tcbPtrRo(callerSlot)[0].regs.cr3
+        let fErr = core.tcbPtrRo(callerSlot)[0].faultErr
+        let fCr2 = core.tcbPtrRo(callerSlot)[0].faultAddr
+        match core.pool.allocZeroed(pm) {
+            Some(nbPhys) {
+                let bReq = pm.sliceMut[lexfs.LexFsReq](nbPhys, 1)
+                if buildFileRoFaultReq(core, pm, fCr3, fErr, fCr2, mut &bReq[0]) {
+                    match core.pool.allocZeroed(pm) {
+                        Some(physArrPhys) {
+                            bReq[0].arg0 = core.tcbPtrRo(callerSlot)[0].regs.rax
+                            bReq[0].arg2 = physArrPhys
+                            dispatchBounceLexFsFromAck(core, txPeer, pm, callerSlot, nbPhys, 0, 0)
+                            return
+                        }
+                        None {}
+                    }
+                }
+                core.pool.freeFrame(pm, nbPhys)
+            }
+            None {}
+        }
+        core.tcbPtr(callerSlot)[0].cont = tcb.SyscallCont.None
+        flushLocalCr3(core, fCr3)
+        core.enqueueReadySlot(u16(callerSlot))
+        return
+    }
+    if rOp == ring.FD_OP_MM_FAULT && ((auxVal >> 60) & 0x0f) == 6 && bPhys != 0 {
+        let bReq = pm.sliceMut[lexfs.LexFsReq](bPhys, 1)
+        if bReq[0].arg2 == u64(1) {
+            dispatchBounceLexFsFromAck(core, txPeer, pm, callerSlot, bPhys, 0, 0)
+            return
+        }
+        let savedRax = bReq[0].arg0
+        let physArrPhys = bReq[0].arg2 & pmm.PAGE_MASK
+        if physArrPhys != 0 { core.pool.freeFrame(pm, physArrPhys) }
+        core.pool.freeFrame(pm, bPhys)
+        core.tcbPtr(callerSlot)[0].proxyBouncePhys = u64(0)
+        core.tcbPtr(callerSlot)[0].cont = tcb.SyscallCont.None
+        core.tcbPtr(callerSlot)[0].regs.rax = savedRax
+        flushLocalCr3(core, core.tcbPtrRo(callerSlot)[0].regs.cr3)
+        core.enqueueReadySlot(u16(callerSlot))
         return
     }
     if rOp == ring.FD_OP_LEXFS_REQ && bPhys != 0 && ((auxVal >> 60) & 0x0f) == 4 {
@@ -6413,7 +6878,8 @@ fn pickLeastLoadedCore(core: mut &tcb.CoreLocal, leaderIdx: int, sctx: tcb.Servi
             // so saturated multi-threaded servers can utilize all CPUs while light apps keep Core 0 clean.
             load += if peerBusy >= 60 { u32(3) } else { u32(1) }
         } else if c != int(core.coreId) && realAct > 0 {
-            if core.futexOps >= 4 && peerBusy >= 20 && mp[0].coreLoads[c] > 0 {
+            if core.coreId != 0 && core.futexOps >= 4 && peerBusy >= 20 && mp[0].coreLoads[c] > 0 &&
+               (leaderIdx < 0 || core.tcbPtrRo(leaderIdx)[0].remoteLiveCount <= 2) {
                 load += u32(6)
             } else {
                 load += u32(1)
@@ -6445,7 +6911,8 @@ fn pickLeastLoadedCore(core: mut &tcb.CoreLocal, leaderIdx: int, sctx: tcb.Servi
             if c == 0 && core.coreId != 0 && nCpus > 2 {
                 load += if peerBusy >= 60 { u32(3) } else { u32(1) }
             } else if c != int(core.coreId) && realAct > 0 {
-                if core.futexOps >= 4 && peerBusy >= 20 && mp[0].coreLoads[c] > 0 {
+                if core.coreId != 0 && core.futexOps >= 4 && peerBusy >= 20 && mp[0].coreLoads[c] > 0 &&
+                   (leaderIdx < 0 || core.tcbPtrRo(leaderIdx)[0].remoteLiveCount <= 2) {
                     load += u32(6)
                 } else {
                     load += u32(1)
@@ -7997,7 +8464,7 @@ fn shutdownTelemetryAndExit(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
         core.execDirCachePhys = 0
         core.execDirCacheIno  = 0
     }
-    lexfs.mcFree(mut &core.pool, pm, mut &core.lexfsMetaCachePhys, mut &core.lexfsMetaInoGen, mut &core.lexfsMetaPathGen)
+    lexfs.mcFree(mut &core.pool, pm, mut &core.lexfsMetaCachePhys, mut &core.lexfsMetaInoGen, mut &core.lexfsMetaPathGen, mut &core.lexfsMetaNegGen)
     shm.cleanupAll(core, pm)
     timerfd.cleanupAll(core, pm)
     memfd.cleanupAll(core, pm)
