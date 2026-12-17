@@ -1708,6 +1708,7 @@ fn bspMain(
     if step == 34 { return runStep34(core0, pm) }
     if step == 35 { return runStep35(core0, pm) }
     if step == 36 { return runStep36(core0, core1, pm, rep) }
+    if step == 37 { return runStep37(core0, pm) }
 
     return 999
 }
@@ -5100,6 +5101,242 @@ fn runStep36(core0: mut &tcb.CoreLocal, core1: mut &tcb.CoreLocal, pm: arch.Phys
     if leak0 != base0 || leak1 != base1 { return 3691 }
     return 0
 }
+
+fn s37MakeNlReq(buf: mut &[byte], msgLen: u32, msgType: u16, flags: u16, seq: u32, pid: u32) {
+    ring.putU32LE(buf, 0, msgLen)
+    ring.putU16LE(buf, 4, msgType)
+    ring.putU16LE(buf, 6, flags)
+    ring.putU32LE(buf, 8, seq)
+    ring.putU32LE(buf, 12, pid)
+}
+
+fn runStep37(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
+    let savedPool = core0.pool
+    var p0 = pmm.FramePool.init(savedPool.bumpNext, savedPool.bumpEnd)
+    p0.enableCow(pm)
+    if p0.refBase == 0 { return 3701 }
+    core0.pool = p0
+    let baseLive = core0.pool.livePages()
+
+    let savedReady   = core0.net.ready
+    let savedIp      = core0.net.guestIp
+    let savedMask    = core0.net.netmask
+    let savedGw      = core0.net.gatewayIp
+    let savedMac     = core0.net.mac
+    let savedIp6     = core0.net.guestIp6
+    let savedPfx6    = core0.net.guestIp6PrefixLen
+    let savedGw6     = core0.net.gatewayIp6
+    let savedLl6     = core0.net.linkLocalIp6
+
+    core0.net.ready = true
+    core0.net.mac[0] = 0x52; core0.net.mac[1] = 0x54; core0.net.mac[2] = 0x00
+    core0.net.mac[3] = 0x12; core0.net.mac[4] = 0x34; core0.net.mac[5] = 0x56
+    core0.net.guestIp   = 0x0a00_020f // 10.0.2.15
+    core0.net.netmask   = 0xffff_ff00 // /24
+    core0.net.gatewayIp = 0x0a00_0202 // 10.0.2.2
+    core0.net.initIpv6Defaults()
+    core0.net.guestIp6  = net.ipv6FromU64BE(0xfec0_0000_0000_0000, 0x15)
+    core0.net.guestIp6PrefixLen = byte(64)
+    core0.net.gatewayIp6 = net.ipv6FromU64BE(0xfec0_0000_0000_0000, 0x02)
+
+    let s0 = core0.net.allocSocketWithKind(mut &core0.pool, pm, net.SOCK_KIND_NETLINK)
+    let s1 = core0.net.allocSocketWithKind(mut &core0.pool, pm, net.SOCK_KIND_NETLINK)
+    let s2 = core0.net.allocSocketWithKind(mut &core0.pool, pm, net.SOCK_KIND_NETLINK)
+    if s0 < 0 || s1 < 0 || s2 < 0 { return 3702 }
+
+    // 1. Bind auto-pid + uniqueness + conflict checks + poll readiness
+    if core0.net.netlinkBind(s0, u32(0), u32(0), u32(4242)) != 0 { return 3703 }
+    if core0.net.sockPtrRo(s0)[0].localIp != u32(4242) { return 3704 }
+    if core0.net.netlinkBind(s1, u32(0), u32(0), u32(4242)) != 0 { return 3705 }
+    if core0.net.sockPtrRo(s1)[0].localIp == u32(0) || core0.net.sockPtrRo(s1)[0].localIp == u32(4242) { return 3706 }
+    if core0.net.netlinkBind(s2, u32(4242), u32(0), u32(4242)) != -98 { return 3707 } // -EADDRINUSE
+    if core0.net.hasRxOrEof(s0) { return 3708 }
+    if !core0.net.hasTxSpaceOrClosed(s0) { return 3709 }
+
+    let ifInfo = core0.net.snapshotNetlinkIfInfo()
+    var rxBuf: [1024]byte = [0; 1024]
+    var trunc = false
+
+    // 2. RTM_GETLINK dump (lo + eth0 + NLMSG_DONE) + MSG_PEEK|MSG_TRUNC size probe
+    var reqLink: [32]byte = [0; 32]
+    s37MakeNlReq(mut &reqLink, u32(32), net.RTM_GETLINK, net.NLM_F_REQUEST | net.NLM_F_DUMP, u32(101), u32(0))
+    if core0.net.netlinkProcessRequest(mut &core0.pool, pm, s0, &ifInfo, &reqLink, u32(4242)) != 32 { return 3710 }
+    if !core0.net.hasRxOrEof(s0) { return 3711 }
+    let probeLen = core0.net.netlinkRecv(pm, s0, mut &rxBuf[0..0], true, true, mut &trunc)
+    if probeLen <= 60 || !trunc { return 3712 }
+    let gotLink = core0.net.netlinkRecv(pm, s0, mut &rxBuf, false, false, mut &trunc)
+    if gotLink != probeLen || trunc { return 3713 }
+    var off = 0
+    var seenLo = false
+    var seenEth0 = false
+    var seenDone = false
+    while off + 16 <= int(gotLink) {
+        let mLen   = int(ring.getU32LE(&rxBuf, off))
+        let mType  = ring.getU16LE(&rxBuf, off + 4)
+        let mFlags = ring.getU16LE(&rxBuf, off + 6)
+        let mSeq   = ring.getU32LE(&rxBuf, off + 8)
+        let mPid   = ring.getU32LE(&rxBuf, off + 12)
+        if mLen < 16 || off + mLen > int(gotLink) { return 3714 }
+        if mSeq != u32(101) || mPid != u32(4242) { return 3715 }
+        if mType == net.RTM_NEWLINK {
+            if (mFlags & net.NLM_F_MULTI) == 0 { return 3716 }
+            let ifType = ring.getU16LE(&rxBuf, off + 18)
+            let ifIdx  = ring.getU32LE(&rxBuf, off + 20)
+            let ifFl   = ring.getU32LE(&rxBuf, off + 24)
+            if ifIdx == u32(1) && ifType == net.ARPHRD_LOOPBACK && ifFl == u32(0x49) {
+                seenLo = true
+            } else if ifIdx == u32(2) && ifType == net.ARPHRD_ETHER && ifFl == u32(0x1043) {
+                seenEth0 = true
+            } else {
+                return 3717
+            }
+        } else if mType == net.NLMSG_DONE {
+            if mLen != 20 || ring.getU32LE(&rxBuf, off + 16) != u32(0) { return 3718 }
+            seenDone = true
+        }
+        off += ((mLen + 3) >> 2) << 2
+    }
+    if !seenLo || !seenEth0 || !seenDone { return 3719 }
+    if core0.net.hasRxOrEof(s0) { return 3720 }
+    if core0.net.netlinkRecv(pm, s0, mut &rxBuf, false, false, mut &trunc) != -11 { return 3721 }
+
+    // 3. Non-dump RTM_GETLINK by index (2 -> eth0, 99 -> -ENODEV)
+    var reqSingle: [32]byte = [0; 32]
+    s37MakeNlReq(mut &reqSingle, u32(32), net.RTM_GETLINK, net.NLM_F_REQUEST, u32(102), u32(0))
+    ring.putU32LE(mut &reqSingle, 20, u32(2))
+    let _u1 = core0.net.netlinkProcessRequest(mut &core0.pool, pm, s0, &ifInfo, &reqSingle, u32(4242))
+    let gotSingle = core0.net.netlinkRecv(pm, s0, mut &rxBuf, false, false, mut &trunc)
+    if gotSingle < 32 || ring.getU16LE(&rxBuf, 4) != net.RTM_NEWLINK || ring.getU32LE(&rxBuf, 20) != u32(2) || (ring.getU16LE(&rxBuf, 6) & net.NLM_F_MULTI) != 0 {
+        return 3722
+    }
+    ring.putU32LE(mut &reqSingle, 20, u32(99))
+    let _u2 = core0.net.netlinkProcessRequest(mut &core0.pool, pm, s0, &ifInfo, &reqSingle, u32(4242))
+    let gotNoDev = core0.net.netlinkRecv(pm, s0, mut &rxBuf, false, false, mut &trunc)
+    if gotNoDev != 36 || ring.getU16LE(&rxBuf, 4) != net.NLMSG_ERROR || ring.getI32LE(&rxBuf, 16) != -19 {
+        return 3723
+    }
+
+    // 4. RTM_GETADDR (AF_INET, AF_INET6, AF_UNSPEC)
+    var reqAddr: [24]byte = [0; 24]
+    // 4a. AF_INET only -> 2 addrs + DONE
+    s37MakeNlReq(mut &reqAddr, u32(24), net.RTM_GETADDR, net.NLM_F_REQUEST | net.NLM_F_DUMP, u32(201), u32(0))
+    reqAddr[16] = 2 // AF_INET
+    let _u3 = core0.net.netlinkProcessRequest(mut &core0.pool, pm, s0, &ifInfo, &reqAddr, u32(4242))
+    let gotA4 = core0.net.netlinkRecv(pm, s0, mut &rxBuf, false, false, mut &trunc)
+    var cA4 = 0; var doneA4 = false; off = 0
+    while off + 16 <= int(gotA4) {
+        let mLen = int(ring.getU32LE(&rxBuf, off))
+        let mType = ring.getU16LE(&rxBuf, off + 4)
+        if mType == net.RTM_NEWADDR {
+            if rxBuf[off + 16] != 2 { return 3724 }
+            cA4 += 1
+        } else if mType == net.NLMSG_DONE { doneA4 = true }
+        off += ((mLen + 3) >> 2) << 2
+    }
+    if cA4 != 2 || !doneA4 { return 3725 }
+
+    // 4b. AF_INET6 only -> 3 addrs (::1, fec0::15, fe80::...) + DONE
+    s37MakeNlReq(mut &reqAddr, u32(24), net.RTM_GETADDR, net.NLM_F_REQUEST | net.NLM_F_DUMP, u32(202), u32(0))
+    reqAddr[16] = 10 // AF_INET6
+    let _u4 = core0.net.netlinkProcessRequest(mut &core0.pool, pm, s0, &ifInfo, &reqAddr, u32(4242))
+    let gotA6 = core0.net.netlinkRecv(pm, s0, mut &rxBuf, false, false, mut &trunc)
+    var cA6 = 0; var doneA6 = false; off = 0
+    while off + 16 <= int(gotA6) {
+        let mLen = int(ring.getU32LE(&rxBuf, off))
+        let mType = ring.getU16LE(&rxBuf, off + 4)
+        if mType == net.RTM_NEWADDR {
+            if rxBuf[off + 16] != 10 { return 3726 }
+            cA6 += 1
+        } else if mType == net.NLMSG_DONE { doneA6 = true }
+        off += ((mLen + 3) >> 2) << 2
+    }
+    if cA6 != 3 || !doneA6 { return 3727 }
+
+    // 4c. AF_UNSPEC -> 5 addrs + DONE, verified with SMALL 96-byte buffer pagination!
+    s37MakeNlReq(mut &reqAddr, u32(24), net.RTM_GETADDR, net.NLM_F_REQUEST | net.NLM_F_DUMP, u32(203), u32(0))
+    reqAddr[16] = 0 // AF_UNSPEC
+    let _u5 = core0.net.netlinkProcessRequest(mut &core0.pool, pm, s0, &ifInfo, &reqAddr, u32(4242))
+    var smallBuf: [96]byte = [0; 96]
+    var pagCalls = 0
+    var pagAddrs = 0
+    var pagDone  = false
+    while pagCalls < 16 {
+        let n = core0.net.netlinkRecv(pm, s0, mut &smallBuf, false, false, mut &trunc)
+        if n == -11 { break }
+        if n < 16 || trunc { return 3728 }
+        pagCalls += 1
+        var pOff = 0
+        while pOff + 16 <= int(n) {
+            let mLen = int(ring.getU32LE(&smallBuf, pOff))
+            let mType = ring.getU16LE(&smallBuf, pOff + 4)
+            if mLen < 16 || pOff + mLen > int(n) { return 3729 }
+            if mType == net.RTM_NEWADDR { pagAddrs += 1 }
+            else if mType == net.NLMSG_DONE { pagDone = true }
+            pOff += ((mLen + 3) >> 2) << 2
+        }
+        if pOff != int(n) { return 3730 }
+    }
+    if pagCalls < 4 || pagAddrs != 5 || !pagDone { return 3731 }
+
+    // 5. RTM_GETROUTE (AF_UNSPEC): IPv4 default + on-link, IPv6 default + on-link + DONE
+    var reqRt: [28]byte = [0; 28]
+    s37MakeNlReq(mut &reqRt, u32(28), net.RTM_GETROUTE, net.NLM_F_REQUEST | net.NLM_F_DUMP, u32(301), u32(0))
+    reqRt[16] = 0 // AF_UNSPEC
+    let _u6 = core0.net.netlinkProcessRequest(mut &core0.pool, pm, s0, &ifInfo, &reqRt, u32(4242))
+    let gotRt = core0.net.netlinkRecv(pm, s0, mut &rxBuf, false, false, mut &trunc)
+    var seenDef4 = false; var seenSub4 = false; var seenDef6 = false; var seenSub6 = false; var doneRt = false
+    off = 0
+    while off + 16 <= int(gotRt) {
+        let mLen = int(ring.getU32LE(&rxBuf, off))
+        let mType = ring.getU16LE(&rxBuf, off + 4)
+        if mType == net.RTM_NEWROUTE {
+            let fam = rxBuf[off + 16]
+            let dstLen = rxBuf[off + 17]
+            let tbl = rxBuf[off + 20]
+            let rtp = rxBuf[off + 23]
+            if tbl != net.RT_TABLE_MAIN || rtp != net.RTN_UNICAST { return 3732 }
+            if fam == 2 && dstLen == 0 { seenDef4 = true }
+            else if fam == 2 && dstLen == 24 { seenSub4 = true }
+            else if fam == 10 && dstLen == 0 { seenDef6 = true }
+            else if fam == 10 && dstLen == 64 { seenSub6 = true }
+        } else if mType == net.NLMSG_DONE {
+            doneRt = true
+        }
+        off += ((mLen + 3) >> 2) << 2
+    }
+    if !seenDef4 || !seenSub4 || !seenDef6 || !seenSub6 || !doneRt { return 3733 }
+
+    // 6. Unsupported nlmsg_type -> NLMSG_ERROR (-EOPNOTSUPP = -95)
+    var reqBad: [16]byte = [0; 16]
+    s37MakeNlReq(mut &reqBad, u32(16), u16(99), net.NLM_F_REQUEST, u32(404), u32(0))
+    let _u7 = core0.net.netlinkProcessRequest(mut &core0.pool, pm, s0, &ifInfo, &reqBad, u32(4242))
+    let gotErr = core0.net.netlinkRecv(pm, s0, mut &rxBuf, false, false, mut &trunc)
+    if gotErr != 36 || ring.getU16LE(&rxBuf, 4) != net.NLMSG_ERROR ||
+       ring.getU32LE(&rxBuf, 8) != u32(404) || ring.getI32LE(&rxBuf, 16) != -95 ||
+       ring.getU16LE(&rxBuf, 24) != u16(99) {
+        return 3734
+    }
+
+    // 7. Release all sockets & verify 0 leaked frames (including 64 KiB RX ring reclamation!)
+    core0.net.releaseSocket(mut &core0.pool, pm, s0)
+    core0.net.releaseSocket(mut &core0.pool, pm, s1)
+    core0.net.releaseSocket(mut &core0.pool, pm, s2)
+    let endLive = core0.pool.livePages()
+
+    core0.net.ready = savedReady
+    core0.net.guestIp = savedIp
+    core0.net.netmask = savedMask
+    core0.net.gatewayIp = savedGw
+    core0.net.mac = savedMac
+    core0.net.guestIp6 = savedIp6
+    core0.net.guestIp6PrefixLen = savedPfx6
+    core0.net.gatewayIp6 = savedGw6
+    core0.net.linkLocalIp6 = savedLl6
+    core0.pool = savedPool
+
+    if core0.net.activeCount != 0 || endLive != baseLive { return 3735 }
+    return 0
+}
 """
 
 HOST_C_DRIVER = """\
@@ -5675,6 +5912,13 @@ int main(int argc, char **argv) {
                (unsigned long long)r[8], (unsigned long long)r[9], (unsigned long long)r[10],
                (unsigned long long)r[11], (unsigned long long)r[12], (unsigned long long)r[13]);
     }
+
+    /* ---- Step 37: Stage 5 AF_NETLINK (NETLINK_ROUTE / rtnetlink) ---- */
+    rc = bspMain(37, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                 hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                 (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+    if (rc != 0) { fprintf(stderr, "Step 37 (Stage 5 AF_NETLINK / rtnetlink) failed rc=%d\\n", rc); return 1; }
+    printf("PASS Stage 5 AF_NETLINK Host: bind auto-pid/conflict, RTM_GETLINK (lo+eth0+single+ENODEV), RTM_GETADDR (v4/v6/UNSPEC), RTM_GETROUTE (v4+v6), 96B multi-recv pagination, NLMSG_DONE, NLMSG_ERROR (-EOPNOTSUPP), 0 leaked frames\\n");
 
     /* ---- Step 7: Verify rt_kernel_panic fires on bounds trap in child ---- */
     fflush(stdout);

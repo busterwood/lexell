@@ -28,6 +28,8 @@ const EPOLLONESHOT: u32        = 0x4000_0000
 const AF_UNIX: u16             = 1
 const AF_INET: u16             = 2
 const AF_INET6: u16            = 10
+const AF_NETLINK: u16          = 16
+const NETLINK_ROUTE: u64       = 0
 const IPPROTO_IPV6: u64        = 41
 const IPV6_UNICAST_HOPS: u64   = 16
 const IPV6_V6ONLY: u64         = 26
@@ -112,6 +114,476 @@ fn writeSockAddrInToUser(
         return -14 // -EFAULT
     }
     return 0
+}
+
+fn parseSockAddrNl(
+    pm: arch.PhysMapper,
+    cr3: u64,
+    addrVa: u64,
+    addrLen: u64,
+    pidOut: mut &u32,
+    groupsOut: mut &u32
+): i32 {
+    if addrVa == 0 {
+        return -14 // -EFAULT
+    }
+    if addrLen < 12 {
+        return -22 // -EINVAL
+    }
+    var sa: [12]byte = [0; 12]
+    if !uaccess.copyFromUser(pm, cr3, addrVa, mut &sa) {
+        return -14 // -EFAULT
+    }
+    let fam = u16(sa[0]) | (u16(sa[1]) << 8)
+    if fam != AF_NETLINK {
+        return -22 // -EINVAL
+    }
+    pidOut    = ring.getU32LE(&sa, 4)
+    groupsOut = ring.getU32LE(&sa, 8)
+    return 0
+}
+
+fn writeSockAddrNlToUser(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    cr3: u64,
+    addrVa: u64,
+    addrLenVa: u64,
+    nlPid: u32,
+    nlGroups: u32
+): i32 {
+    if addrVa == 0 || addrLenVa == 0 {
+        return -14 // -EFAULT
+    }
+    var lenBuf: [4]byte = [0; 4]
+    if !uaccess.copyFromUser(pm, cr3, addrLenVa, mut &lenBuf) {
+        return -14 // -EFAULT
+    }
+    let userLen = ring.getU32LE(&lenBuf, 0)
+    var sa: [12]byte = [0; 12]
+    sa[0] = byte(AF_NETLINK & 0xff)
+    sa[1] = byte((AF_NETLINK >> 8) & 0xff)
+    sa[2] = 0
+    sa[3] = 0
+    ring.putU32LE(mut &sa, 4, nlPid)
+    ring.putU32LE(mut &sa, 8, nlGroups)
+    let copyLen = if userLen < 12 { int(userLen) } else { 12 }
+    if copyLen > 0 {
+        if !uaccess.copyToUser(pool, pm, cr3, addrVa, &sa[0..copyLen]) {
+            return -14 // -EFAULT
+        }
+    }
+    ring.putU32LE(mut &lenBuf, 0, 12)
+    if !uaccess.copyToUser(pool, pm, cr3, addrLenVa, &lenBuf) {
+        return -14 // -EFAULT
+    }
+    return 0
+}
+
+fn snapshotNetlinkIfInfoForCore(core: &tcb.CoreLocal): net.NetlinkIfInfo {
+    if !core.net.ready && core.dynArenaBase != 0 {
+        return tcb.remoteCoreRoAt(core.dynArenaBase, 0)[0].net.snapshotNetlinkIfInfo()
+    }
+    return core.net.snapshotNetlinkIfInfo()
+}
+
+fn netlinkCallerPid(core: &tcb.CoreLocal, idx: int): u32 {
+    if idx < 0 || idx >= core.tcbLoopEnd() { return 0 }
+    let ro = core.tcbPtrRo(idx)[0]
+    return u32(if ro.tgid != 0 { ro.tgid } else { ro.id })
+}
+
+fn netlinkCopyRingToUser(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    cr3: u64,
+    rxP: u64,
+    pos: u32,
+    userVa: u64,
+    n: int
+): bool {
+    if n <= 0 { return true }
+    let startOff = int(pos & u32(net.SOCK_BUF_MASK))
+    let firstCap = net.SOCK_BUF_SIZE - startOff
+    let n1 = if n < firstCap { n } else { firstCap }
+    let src1 = pm.sliceMut[byte](rxP + u64(startOff), n1)
+    if !uaccess.copyToUser(mut &core.pool, pm, cr3, userVa, src1) {
+        return false
+    }
+    if n > n1 {
+        let n2 = n - n1
+        let src2 = pm.sliceMut[byte](rxP, n2)
+        if !uaccess.copyToUser(mut &core.pool, pm, cr3, userVa + u64(n1), src2) {
+            return false
+        }
+    }
+    return true
+}
+
+fn netlinkSendSliceFromUser(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    cr3: u64,
+    sIdx: int,
+    callerPid: u32,
+    bufVa: u64,
+    count: u64,
+    addrVa: u64,
+    addrLen: u64
+): u64 {
+    if addrVa != 0 {
+        var dstPid: u32 = 0
+        var dstGrp: u32 = 0
+        let pr = parseSockAddrNl(pm, cr3, addrVa, addrLen, mut &dstPid, mut &dstGrp)
+        if pr < 0 { return 0 -% u64(-int(pr)) }
+    }
+    if count == 0 {
+        let _ = core.net.netlinkEnsureBound(sIdx, callerPid)
+        return 0
+    }
+    if bufVa == 0 { return ~u64(13) } // -EFAULT
+    if count > 4096 { return ~u64(89) } // -EMSGSIZE
+    let ifInfo = snapshotNetlinkIfInfoForCore(core)
+    if count <= 256 {
+        var kbuf: [256]byte = [0; 256]
+        if !uaccess.copyFromUser(pm, cr3, bufVa, mut &kbuf[0..int(count)]) {
+            return ~u64(13) // -EFAULT
+        }
+        let rc = core.net.netlinkProcessRequest(mut &core.pool, pm, sIdx, &ifInfo, &kbuf[0..int(count)], callerPid)
+        return if rc < 0 { 0 -% u64(-int(rc)) } else { u64(rc) }
+    }
+    let tmpPhys = match core.pool.allocZeroed(pm) { Some(p) { p } None { return ~u64(11) } }
+    let ubuf = pm.sliceMut[byte](tmpPhys, int(count))
+    if !uaccess.copyFromUser(pm, cr3, bufVa, mut &ubuf) {
+        core.pool.freeFrame(pm, tmpPhys)
+        return ~u64(13) // -EFAULT
+    }
+    let rc = core.net.netlinkProcessRequest(mut &core.pool, pm, sIdx, &ifInfo, ubuf, callerPid)
+    core.pool.freeFrame(pm, tmpPhys)
+    return if rc < 0 { 0 -% u64(-int(rc)) } else { u64(rc) }
+}
+
+fn netlinkWriteFromUser(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    idx: int,
+    sockIdx: int,
+    userVa: u64,
+    count: u64
+): u64 {
+    return netlinkSendSliceFromUser(core, pm, core.tcbPtrRo(idx)[0].regs.cr3, sockIdx, netlinkCallerPid(core, idx), userVa, count, 0, 0)
+}
+
+fn netlinkSendMsgFromUser(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    cr3: u64,
+    sIdx: int,
+    callerPid: u32,
+    msgName: u64,
+    msgNameLen: u64,
+    msgIov: u64,
+    msgIovLen: u64
+): u64 {
+    if msgName != 0 {
+        var dstPid: u32 = 0
+        var dstGrp: u32 = 0
+        let pr = parseSockAddrNl(pm, cr3, msgName, msgNameLen, mut &dstPid, mut &dstGrp)
+        if pr < 0 { return 0 -% u64(-int(pr)) }
+    }
+    if msgIovLen == 0 {
+        let _ = core.net.netlinkEnsureBound(sIdx, callerPid)
+        return 0
+    }
+    if msgIov == 0 { return ~u64(13) } // -EFAULT
+    if msgIovLen == 1 {
+        var iov0: [16]byte = [0; 16]
+        if !uaccess.copyFromUser(pm, cr3, msgIov, mut &iov0) { return ~u64(13) }
+        return netlinkSendSliceFromUser(core, pm, cr3, sIdx, callerPid, ring.getU64LE(&iov0, 0), ring.getU64LE(&iov0, 8), 0, 0)
+    }
+    let tmpPhys = match core.pool.allocZeroed(pm) { Some(p) { p } None { return ~u64(11) } }
+    let ubuf = pm.sliceMut[byte](tmpPhys, 4096)
+    var uoff: int = 0
+    for i in 0..int(msgIovLen) {
+        var iov: [16]byte = [0; 16]
+        if !uaccess.copyFromUser(pm, cr3, msgIov +% u64(i * 16), mut &iov) {
+            core.pool.freeFrame(pm, tmpPhys)
+            return ~u64(13)
+        }
+        let base = ring.getU64LE(&iov, 0)
+        let blen = ring.getU64LE(&iov, 8)
+        if blen > 0 {
+            if u64(uoff) + blen > 4096 {
+                core.pool.freeFrame(pm, tmpPhys)
+                return ~u64(89) // -EMSGSIZE
+            }
+            if !uaccess.copyFromUser(pm, cr3, base, mut &ubuf[uoff..(uoff + int(blen))]) {
+                core.pool.freeFrame(pm, tmpPhys)
+                return ~u64(13)
+            }
+            uoff += int(blen)
+        }
+    }
+    let ifInfo = snapshotNetlinkIfInfoForCore(core)
+    let rc = core.net.netlinkProcessRequest(mut &core.pool, pm, sIdx, &ifInfo, &ubuf[0..uoff], callerPid)
+    core.pool.freeFrame(pm, tmpPhys)
+    return if rc < 0 { 0 -% u64(-int(rc)) } else { u64(rc) }
+}
+
+fn netlinkRecvFlatToUser(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    cr3: u64,
+    sockIdx: int,
+    userVa: u64,
+    count: u64,
+    isPeek: bool,
+    isTrunc: bool,
+    addrVa: u64,
+    addrLenVa: u64
+): u64 {
+    if sockIdx < 0 || sockIdx >= core.net.sockLoopEnd() { return ~u64(8) }
+    var rxP: u64 = 0
+    var rxHead: u32 = 0
+    var rxTail: u32 = 0
+    if true {
+        let ro = core.net.sockPtrRo(sockIdx)[0]
+        if ro.sockKind != net.SOCK_KIND_NETLINK { return ~u64(94) }
+        if ro.rxTail == ro.rxHead || ro.rxBufPhys == 0 { return ~u64(10) } // -EAGAIN
+        rxP    = ro.rxBufPhys
+        rxHead = ro.rxHead
+        rxTail = ro.rxTail
+    }
+    var cur = rxHead
+    var retLen: u64 = 0
+    if count == 0 {
+        let full = net.nlBatchBytes(pm, rxP, cur, rxTail)
+        if !isPeek {
+            var rLen0: u32 = 0
+            var rType0: u16 = 0
+            var rFlags0: u16 = 0
+            net.nlPeekRecHdr(pm, rxP, cur, mut &rLen0, mut &rType0, mut &rFlags0)
+            if rLen0 >= u32(16) && u32(4) + rLen0 <= (rxTail -% cur) {
+                core.net.sockPtr(sockIdx)[0].rxHead = cur +% (u32(4) + rLen0)
+            } else {
+                core.net.sockPtr(sockIdx)[0].rxHead = rxTail
+            }
+        }
+        retLen = if isTrunc { u64(full) } else { u64(0) }
+    } else {
+        if userVa == 0 { return ~u64(13) } // -EFAULT
+        var copied: u64 = 0
+        while cur != rxTail {
+            let avail = rxTail -% cur
+            if avail < u32(20) {
+                cur = rxTail
+                break
+            }
+            var rLenU32: u32 = 0
+            var rType: u16 = 0
+            var rFlags: u16 = 0
+            net.nlPeekRecHdr(pm, rxP, cur, mut &rLenU32, mut &rType, mut &rFlags)
+            let rLen = u64(rLenU32)
+            if rLen < 16 || u32(4) + rLenU32 > avail {
+                cur = rxTail
+                break
+            }
+            if copied == 0 {
+                let take = if count < rLen { int(count) } else { int(rLen) }
+                if !netlinkCopyRingToUser(core, pm, cr3, rxP, cur +% u32(4), userVa, take) {
+                    return ~u64(13) // -EFAULT
+                }
+                cur = cur +% (u32(4) + rLenU32)
+                if rLen > count {
+                    retLen = if isTrunc { rLen } else { count }
+                    break
+                }
+                copied = rLen
+                retLen = rLen
+                if rType == net.NLMSG_DONE || rType == net.NLMSG_ERROR || (rFlags & net.NLM_F_MULTI) == 0 {
+                    break
+                }
+            } else {
+                if copied + rLen > count {
+                    break
+                }
+                if !netlinkCopyRingToUser(core, pm, cr3, rxP, cur +% u32(4), userVa + copied, int(rLen)) {
+                    break
+                }
+                cur = cur +% (u32(4) + rLenU32)
+                copied += rLen
+                retLen = copied
+                if rType == net.NLMSG_DONE || rType == net.NLMSG_ERROR || (rFlags & net.NLM_F_MULTI) == 0 {
+                    break
+                }
+            }
+        }
+        if !isPeek {
+            core.net.sockPtr(sockIdx)[0].rxHead = cur
+        }
+    }
+    if addrVa != 0 && addrLenVa != 0 {
+        let wr = writeSockAddrNlToUser(mut &core.pool, pm, cr3, addrVa, addrLenVa, u32(0), u32(0))
+        if wr < 0 { return 0 -% u64(-int(wr)) }
+    }
+    return retLen
+}
+
+fn netlinkCopyRingToIov(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    cr3: u64,
+    rxP: u64,
+    ringPos: u32,
+    nBytes: int,
+    msgIov: u64,
+    msgIovLen: int,
+    iovIdx: mut &int,
+    iovOff: mut &u64
+): bool {
+    var done: int = 0
+    while done < nBytes && iovIdx < msgIovLen {
+        var iov: [16]byte = [0; 16]
+        if !uaccess.copyFromUser(pm, cr3, msgIov +% u64(iovIdx * 16), mut &iov) {
+            return false
+        }
+        let base = ring.getU64LE(&iov, 0)
+        let blen = ring.getU64LE(&iov, 8)
+        if iovOff >= blen {
+            iovIdx += 1
+            iovOff = 0
+            continue
+        }
+        let iovRem = blen - iovOff
+        let need   = u64(nBytes - done)
+        let step   = if iovRem < need { int(iovRem) } else { int(need) }
+        if !netlinkCopyRingToUser(core, pm, cr3, rxP, ringPos +% u32(done), base + iovOff, step) {
+            return false
+        }
+        done += step
+        iovOff += u64(step)
+        if iovOff >= blen {
+            iovIdx += 1
+            iovOff = 0
+        }
+    }
+    return done == nBytes
+}
+
+fn tryCompleteNetlinkRecvMsg(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    cr3: u64,
+    sockIdx: int,
+    msgVa: u64,
+    msgName: u64,
+    msgNameLen: u32,
+    msgIov: u64,
+    msgIovLen: u64,
+    flags: u32
+): u64 {
+    if sockIdx < 0 || sockIdx >= core.net.sockLoopEnd() { return ~u64(8) }
+    var rxP: u64 = 0
+    var rxHead: u32 = 0
+    var rxTail: u32 = 0
+    if true {
+        let ro = core.net.sockPtrRo(sockIdx)[0]
+        if ro.sockKind != net.SOCK_KIND_NETLINK { return ~u64(94) }
+        if ro.rxTail == ro.rxHead || ro.rxBufPhys == 0 { return ~u64(10) } // -EAGAIN
+        rxP    = ro.rxBufPhys
+        rxHead = ro.rxHead
+        rxTail = ro.rxTail
+    }
+    let isPeek  = (flags & 0x02) != 0
+    let isTrunc = (flags & 0x20) != 0
+    var totalCap: u64 = 0
+    for i in 0..int(msgIovLen) {
+        var iov: [16]byte = [0; 16]
+        if !uaccess.copyFromUser(pm, cr3, msgIov +% u64(i * 16), mut &iov) {
+            return ~u64(13) // -EFAULT
+        }
+        totalCap += ring.getU64LE(&iov, 8)
+    }
+    var cur = rxHead
+    var retLen: u64 = 0
+    var wasTrunc = false
+    if totalCap == 0 {
+        let full = net.nlBatchBytes(pm, rxP, cur, rxTail)
+        wasTrunc = (full > u32(0))
+        if !isPeek {
+            var rLen0: u32 = 0
+            var rType0: u16 = 0
+            var rFlags0: u16 = 0
+            net.nlPeekRecHdr(pm, rxP, cur, mut &rLen0, mut &rType0, mut &rFlags0)
+            if rLen0 >= u32(16) && u32(4) + rLen0 <= (rxTail -% cur) {
+                core.net.sockPtr(sockIdx)[0].rxHead = cur +% (u32(4) + rLen0)
+            } else {
+                core.net.sockPtr(sockIdx)[0].rxHead = rxTail
+            }
+        }
+        retLen = if isTrunc { u64(full) } else { u64(0) }
+    } else {
+        var iovIdx: int = 0
+        var iovOff: u64 = 0
+        var copied: u64 = 0
+        while cur != rxTail {
+            let avail = rxTail -% cur
+            if avail < u32(20) {
+                cur = rxTail
+                break
+            }
+            var rLenU32: u32 = 0
+            var rType: u16 = 0
+            var rFlags: u16 = 0
+            net.nlPeekRecHdr(pm, rxP, cur, mut &rLenU32, mut &rType, mut &rFlags)
+            let rLen = u64(rLenU32)
+            if rLen < 16 || u32(4) + rLenU32 > avail {
+                cur = rxTail
+                break
+            }
+            if copied == 0 {
+                let take = if totalCap < rLen { int(totalCap) } else { int(rLen) }
+                if !netlinkCopyRingToIov(core, pm, cr3, rxP, cur +% u32(4), take, msgIov, int(msgIovLen), mut &iovIdx, mut &iovOff) {
+                    return ~u64(13) // -EFAULT
+                }
+                cur = cur +% (u32(4) + rLenU32)
+                if rLen > totalCap {
+                    wasTrunc = true
+                    retLen = if isTrunc { rLen } else { totalCap }
+                    break
+                }
+                copied = rLen
+                retLen = rLen
+                if rType == net.NLMSG_DONE || rType == net.NLMSG_ERROR || (rFlags & net.NLM_F_MULTI) == 0 {
+                    break
+                }
+            } else {
+                if copied + rLen > totalCap {
+                    break
+                }
+                if !netlinkCopyRingToIov(core, pm, cr3, rxP, cur +% u32(4), int(rLen), msgIov, int(msgIovLen), mut &iovIdx, mut &iovOff) {
+                    break
+                }
+                cur = cur +% (u32(4) + rLenU32)
+                copied += rLen
+                retLen = copied
+                if rType == net.NLMSG_DONE || rType == net.NLMSG_ERROR || (rFlags & net.NLM_F_MULTI) == 0 {
+                    break
+                }
+            }
+        }
+        if !isPeek {
+            core.net.sockPtr(sockIdx)[0].rxHead = cur
+        }
+    }
+    if msgName != 0 && msgNameLen > 0 {
+        let _uNl = writeSockAddrNlToUser(mut &core.pool, pm, cr3, msgName, msgVa + 8, u32(0), u32(0))
+    } else {
+        var z4: [4]byte = [0; 4]
+        let _uNl2 = uaccess.copyToUser(mut &core.pool, pm, cr3, msgVa + 8, &z4)
+    }
+    writeMsgCtrlFlags(core, pm, cr3, msgVa, 0, if wasTrunc { u32(0x20) } else { u32(0) })
+    return retLen
 }
 
 fn parseSockAddrIn6(
@@ -297,8 +769,7 @@ fn hasBindConflictV6Aware(
 }
 
 pub fn sysSocket(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, domain: u64, stype: u64, proto: u64): u64 {
-    let _unused = proto
-    if domain != 1 && domain != 2 && domain != 10 {
+    if domain != 1 && domain != 2 && domain != 10 && domain != u64(AF_NETLINK) {
         return ~u64(96) // -EAFNOSUPPORT (-97)
     }
     let rawType = stype & 0x0f
@@ -311,6 +782,11 @@ pub fn sysSocket(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, domain
         } else {
             return ~u64(92) // -EPROTONOSUPPORT (-93)
         }
+    } else if domain == u64(AF_NETLINK) {
+        if (rawType != 2 && rawType != 3) || proto != NETLINK_ROUTE {
+            return ~u64(92) // -EPROTONOSUPPORT (-93)
+        }
+        kind = net.SOCK_KIND_NETLINK
     } else {
         if rawType != 1 && rawType != 5 {
             return ~u64(92) // -EPROTONOSUPPORT (-93)
@@ -326,6 +802,10 @@ pub fn sysSocket(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, domain
         return ~u64(22) // -ENFILE (-23)
     }
     if kind == net.SOCK_KIND_UNIX && rawType == 5 { core.net.sockPtr(sIdx)[0].reusePort = byte(1) }
+    if kind == net.SOCK_KIND_NETLINK {
+        core.net.sockPtr(sIdx)[0].reusePort = byte(rawType)
+        core.net.sockPtr(sIdx)[0].localPort = u16(proto)
+    }
     let cloFlag: byte = if (stype & SOCK_CLOEXEC) != 0 { tcb.FD_FLAG_CLOEXEC } else { 0 }
     let nbFlag: byte  = if (stype & SOCK_NONBLOCK) != 0 { tcb.FD_FLAG_NONBLOCK } else { 0 }
     let fd = fdops.allocAndSetFd(core, pm, idx, 0, tcb.FdEntry{
@@ -636,6 +1116,14 @@ pub fn sysBind(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u64,
         return 0 -% u64(-sRes)
     }
     let sIdx = int(sRes)
+    if core.net.sockPtrRo(sIdx)[0].sockKind == net.SOCK_KIND_NETLINK {
+        var reqPid: u32 = 0
+        var reqGrp: u32 = 0
+        let prNl = parseSockAddrNl(pm, core.tcbPtr(idx)[0].regs.cr3, addrVa, addrLen, mut &reqPid, mut &reqGrp)
+        if prNl < 0 { return 0 -% u64(-int(prNl)) }
+        let rcNl = core.net.netlinkBind(sIdx, reqPid, reqGrp, netlinkCallerPid(core, idx))
+        return if rcNl < 0 { 0 -% u64(-int(rcNl)) } else { 0 }
+    }
     if core.net.sockPtr(sIdx)[0].sockKind == net.SOCK_KIND_UNIX {
         if core.net.sockPtrRo(sIdx)[0].state != net.SOCK_UNBOUND {
             return ~u64(21) // -EINVAL
@@ -822,6 +1310,14 @@ pub fn sysConnect(
         return Some(0 -% u64(-sRes))
     }
     let sIdx = int(sRes)
+    if core.net.sockPtrRo(sIdx)[0].sockKind == net.SOCK_KIND_NETLINK {
+        var dstPid: u32 = 0
+        var dstGrp: u32 = 0
+        let prNl = parseSockAddrNl(pm, core.tcbPtr(idx)[0].regs.cr3, addrVa, addrLen, mut &dstPid, mut &dstGrp)
+        if prNl < 0 { return Some(0 -% u64(-int(prNl))) }
+        let _ = core.net.netlinkEnsureBound(sIdx, netlinkCallerPid(core, idx))
+        return Some(0)
+    }
     if core.net.sockPtr(sIdx)[0].sockKind == net.SOCK_KIND_UNIX {
         var pathBuf: [64]byte = [0; 64]
         let plen = parseUnixPath(core, pm, idx, addrVa, addrLen, mut &pathBuf)
@@ -1105,6 +1601,13 @@ pub fn sysGetSockOrPeerName(
     let s    = core.net.sockPtr(sIdx)[0]
     let cr3  = core.tcbPtr(idx)[0].regs.cr3
 
+    if s.sockKind == net.SOCK_KIND_NETLINK {
+        let nlPid = if isPeer { u32(0) } else { s.localIp }
+        let nlGrp = if isPeer { u32(0) } else { s.remoteIp }
+        let wrNl = writeSockAddrNlToUser(mut &core.pool, pm, cr3, addrVa, addrLenVa, nlPid, nlGrp)
+        return if wrNl < 0 { 0 -% u64(-int(wrNl)) } else { 0 }
+    }
+
     if s.sockKind == net.SOCK_KIND_UNIX {
         if isPeer && s.peerSock == net.SOCK_NONE && s.state != net.SOCK_ESTABLISHED {
             return ~u64(106) // -ENOTCONN
@@ -1285,7 +1788,8 @@ pub fn sockSetsockoptCore(
             let rcBuf  = core.net.setSockBufSize(mut &core.pool, pm, sIdx, optname == 7, reqSz)
             if rcBuf < 0 { return 0 -% u64(-rcBuf) }
         } else if level == 1 && optname == 15 && optlen >= 4 {
-            if core.net.sockPtrRo(sIdx)[0].sockKind != net.SOCK_KIND_UNIX {
+            let skOpt = core.net.sockPtrRo(sIdx)[0].sockKind
+            if skOpt != net.SOCK_KIND_UNIX && skOpt != net.SOCK_KIND_NETLINK {
                 core.net.sockPtr(sIdx)[0].reusePort = if ring.getU32LE(&probeBuf, 0) != 0 { byte(1) } else { byte(0) }
             }
         } else if level == IPPROTO_IPV6 {
@@ -1457,20 +1961,42 @@ pub fn sockGetsockoptCore(
             ring.putU32LE(mut &valBuf, 0, if core.net.sockPtrRo(sIdx)[0].noDelay { u32(1) } else { u32(0) })
         } else if level == 1 && optname == 3 {
             let sRo = core.net.sockPtrRo(sIdx)[0]
-            let styp: u32 = if sRo.sockKind == net.SOCK_KIND_UDP { 2 } else if sRo.sockKind == net.SOCK_KIND_UNIX && sRo.reusePort == 1 { 5 } else { 1 }
+            let styp: u32 = if sRo.sockKind == net.SOCK_KIND_UDP {
+                2
+            } else if sRo.sockKind == net.SOCK_KIND_NETLINK {
+                if sRo.reusePort == 2 { 2 } else { 3 }
+            } else if sRo.sockKind == net.SOCK_KIND_UNIX && sRo.reusePort == 1 {
+                5
+            } else {
+                1
+            }
             ring.putU32LE(mut &valBuf, 0, styp)
         } else if level == 1 && optname == 7 {
             ring.putU32LE(mut &valBuf, 0, u32(core.net.sockTxBufSize(sIdx)))
         } else if level == 1 && optname == 8 {
             ring.putU32LE(mut &valBuf, 0, u32(core.net.sockRxBufSize(sIdx)))
         } else if level == 1 && optname == 15 {
-            ring.putU32LE(mut &valBuf, 0, u32(core.net.sockPtrRo(sIdx)[0].reusePort))
+            let sRoRp = core.net.sockPtrRo(sIdx)[0]
+            let rpVal: u32 = if sRoRp.sockKind == net.SOCK_KIND_NETLINK || sRoRp.sockKind == net.SOCK_KIND_UNIX { u32(0) } else { u32(sRoRp.reusePort) }
+            ring.putU32LE(mut &valBuf, 0, rpVal)
         } else if level == 1 && optname == 30 {
             let isL: u32 = if core.net.sockPtr(sIdx)[0].state == net.SOCK_LISTEN { 1 } else { 0 }
             ring.putU32LE(mut &valBuf, 0, isL)
+        } else if level == 1 && optname == 38 {
+            let sRoPr = core.net.sockPtrRo(sIdx)[0]
+            let prVal: u32 = if sRoPr.sockKind == net.SOCK_KIND_NETLINK { u32(sRoPr.localPort) } else { u32(0) }
+            ring.putU32LE(mut &valBuf, 0, prVal)
         } else if level == 1 && optname == 39 {
             let sRo = core.net.sockPtrRo(sIdx)[0]
-            let dom: u32 = if sRo.sockKind == net.SOCK_KIND_UNIX { u32(AF_UNIX) } else if core.net.isIpv6Sock(sIdx) { u32(AF_INET6) } else { u32(AF_INET) }
+            let dom: u32 = if sRo.sockKind == net.SOCK_KIND_NETLINK {
+                u32(AF_NETLINK)
+            } else if sRo.sockKind == net.SOCK_KIND_UNIX {
+                u32(AF_UNIX)
+            } else if core.net.isIpv6Sock(sIdx) {
+                u32(AF_INET6)
+            } else {
+                u32(AF_INET)
+            }
             ring.putU32LE(mut &valBuf, 0, dom)
         } else if level == 1 && optname == 4 {
             var errVal: u32 = u32(core.net.sockPtr(sIdx)[0].pendingErr)
@@ -2271,12 +2797,16 @@ pub fn trySocketWriteOrPark(
     count: u64,
     canPark: bool
 ): Option[u64] {
+    let kind = core.net.sockPtrRo(sockIdx)[0].sockKind
+    if kind == net.SOCK_KIND_NETLINK {
+        return Some(netlinkWriteFromUser(core, pm, idx, sockIdx, userVa, count))
+    }
     if count == 0 && !isUnixSeqpacket(core, sockIdx) {
         return Some(0)
     }
     recordLocalSockOwner(core, sockIdx, idx)
     let cr3 = core.tcbPtr(idx)[0].regs.cr3
-    let res = if core.net.sockPtr(sockIdx)[0].sockKind == net.SOCK_KIND_UDP {
+    let res = if kind == net.SOCK_KIND_UDP {
         socketWriteUdpFromUser(core, pm, cr3, sockIdx, userVa, count)
     } else {
         tcpWriteFromUser(core, pm, cr3, sockIdx, userVa, count)
@@ -2485,6 +3015,9 @@ pub fn socketReadNoPark(
     if core.net.sockPtr(sockIdx)[0].sockKind == net.SOCK_KIND_UDP {
         return socketReadUdpNoPark(core, pm, cr3, sockIdx, userVa, count)
     }
+    if core.net.sockPtrRo(sockIdx)[0].sockKind == net.SOCK_KIND_NETLINK {
+        return netlinkRecvFlatToUser(core, pm, cr3, sockIdx, userVa, count, false, false, 0, 0)
+    }
     return socketReadTcpNoPark(core, pm, cr3, sockIdx, userVa, count)
 }
 
@@ -2607,6 +3140,9 @@ pub fn sysSendTo(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u6
     let sIdx = int(sRes)
     let nonBlock = ((fe.flags & tcb.FD_FLAG_NONBLOCK) != 0) || ((flags & 0x40) != 0)
     if core.net.sockPtr(sIdx)[0].sockKind == net.SOCK_KIND_UDP { return Some(sendToUdpFromUser(core, pm, idx, sIdx, bufVa, count, addrVa, addrLen)) }
+    if core.net.sockPtrRo(sIdx)[0].sockKind == net.SOCK_KIND_NETLINK {
+        return Some(netlinkSendSliceFromUser(core, pm, core.tcbPtr(idx)[0].regs.cr3, sIdx, netlinkCallerPid(core, idx), bufVa, count, addrVa, addrLen))
+    }
     let rPort = core.net.sockPtr(sIdx)[0].remotePort
     let tcpBlocked = if core.net.isLwEnabled(pm, sIdx) { isTenantMgmtPortBlocked(core, pm, idx, rPort) } else { isTenantUnderlayPortBlocked(core, pm, idx, rPort) }
     if tcpBlocked { return Some(~u64(12)) }
@@ -2671,6 +3207,23 @@ pub fn sysRecvFrom(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: 
     let sIdx = int(sRes)
     let nonBlock = ((fe.flags & tcb.FD_FLAG_NONBLOCK) != 0) || ((flags & 0x40) != 0)
     if core.net.ready { let _u14 = core.net.poll(mut &core.pool, pm) }
+    if core.net.sockPtrRo(sIdx)[0].sockKind == net.SOCK_KIND_NETLINK {
+        let isPeekNl  = (flags & 0x02) != 0
+        let isTruncNl = (flags & 0x20) != 0
+        let resNl = netlinkRecvFlatToUser(core, pm, core.tcbPtr(idx)[0].regs.cr3, sIdx, bufVa, count, isPeekNl, isTruncNl, addrVa, addrLenVa)
+        if resNl == ~u64(10) {
+            clearEpollEdge(core, pm, fd, 1)
+            if !nonBlock {
+                let clamped = if count > 0xffff_ffff { u32(0xffff_ffff) } else { u32(count) }
+                core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
+                core.tcbPtr(idx)[0].cont = tcb.SyscallCont.WaitNetRecvFrom{sockIdx: u16(sIdx), userBufVa: bufVa, maxLen: clamped, addrUserVa: addrVa, addrLenUserVa: addrLenVa}
+                return None
+            }
+        } else if !isPeekNl && !core.net.hasRxOrEof(sIdx) {
+            clearEpollEdge(core, pm, fd, 1)
+        }
+        return Some(resNl)
+    }
     if core.net.sockPtr(sIdx)[0].sockKind == net.SOCK_KIND_UDP {
         let res = tryCompleteUdpRecvFrom(core, pm, idx, sIdx, bufVa, count, addrVa, addrLenVa)
         if res == ~u64(10) && !nonBlock {
@@ -2911,6 +3464,9 @@ pub fn sysSendMsg(
     if core.net.sockPtr(sIdx)[0].sockKind == net.SOCK_KIND_UDP {
         return sendMsgUdpFromUser(core, pm, idx, cr3, sIdx, msgName, msgNameLen, msgIov, msgIovLen)
     }
+    if core.net.sockPtrRo(sIdx)[0].sockKind == net.SOCK_KIND_NETLINK {
+        return netlinkSendMsgFromUser(core, pm, cr3, sIdx, netlinkCallerPid(core, idx), msgName, msgNameLen, msgIov, msgIovLen)
+    }
     if core.net.sockPtrRo(sIdx)[0].sockKind == net.SOCK_KIND_UNIX {
         recordLocalSockOwner(core, sIdx, idx)
         return sendMsgUnix(core, pm, idx, cr3, sIdx, msgIov, msgIovLen, ring.getU64LE(&hdr, 32), ring.getU64LE(&hdr, 40))
@@ -3036,6 +3592,11 @@ fn tryCompleteRecvMsgCr3(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cr3: u64
         let urv = tryCompleteUdpRecvMsg(core, pm, cr3, sockIdx, msgVa, msgName, msgNameLen, msgIov, msgIovLen, isPeek)
         if urv == ~u64(10) || (!isPeek && !core.net.hasRxOrEof(sockIdx)) { clearEpollEdgeBySock(core, pm, sockIdx, 1) }
         return urv
+    }
+    if core.net.sockPtrRo(sockIdx)[0].sockKind == net.SOCK_KIND_NETLINK {
+        let nrv = tryCompleteNetlinkRecvMsg(core, pm, cr3, sockIdx, msgVa, msgName, msgNameLen, msgIov, msgIovLen, flags)
+        if nrv == ~u64(10) || (!isPeek && !core.net.hasRxOrEof(sockIdx)) { clearEpollEdgeBySock(core, pm, sockIdx, 1) }
+        return nrv
     }
 
     var total: u64 = 0
@@ -3278,7 +3839,11 @@ pub fn pollNetwork(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
             }
             tcb.SyscallCont.WaitNetRecvFrom(sockIdx, bufVa, maxLen, addrVa, addrLenVa) {
                 if core.net.hasRxOrEof(int(sockIdx)) {
-                    let got = tryCompleteUdpRecvFrom(core, pm, t, int(sockIdx), bufVa, u64(maxLen), addrVa, addrLenVa)
+                    let got = if core.net.sockPtrRo(int(sockIdx))[0].sockKind == net.SOCK_KIND_NETLINK {
+                        netlinkRecvFlatToUser(core, pm, core.tcbPtr(t)[0].regs.cr3, int(sockIdx), bufVa, u64(maxLen), false, false, addrVa, addrLenVa)
+                    } else {
+                        tryCompleteUdpRecvFrom(core, pm, t, int(sockIdx), bufVa, u64(maxLen), addrVa, addrLenVa)
+                    }
                     core.tcbPtr(t)[0].cont     = tcb.SyscallCont.None
                     core.tcbPtr(t)[0].regs.rax = got
                     core.enqueueReadySlot(u16(t))
@@ -5083,7 +5648,14 @@ pub fn proxySockRead(
     if count == 0 && !isUnixSeqpacket(core, sockIdx) { return 0 }
     if sockIdx < 0 || sockIdx >= core.net.sockLoopEnd() { return ~u64(8) }
     if isUnixSeqpacket(core, sockIdx) { var pr: u64 = 0; let r = unixRecvFramed(core, pm, cr3, sockIdx, 0, bufVa, count, 0, mut &pr); discardUnixRights(core, pm, pr); return r }
-    let rv = if core.net.sockPtrRo(sockIdx)[0].sockKind == net.SOCK_KIND_UDP { socketReadUdpNoPark(core, pm, cr3, sockIdx, bufVa, count) } else { socketReadTcpNoPark(core, pm, cr3, sockIdx, bufVa, count) }
+    let skRd = core.net.sockPtrRo(sockIdx)[0].sockKind
+    let rv = if skRd == net.SOCK_KIND_UDP {
+        socketReadUdpNoPark(core, pm, cr3, sockIdx, bufVa, count)
+    } else if skRd == net.SOCK_KIND_NETLINK {
+        netlinkRecvFlatToUser(core, pm, cr3, sockIdx, bufVa, count, false, false, 0, 0)
+    } else {
+        socketReadTcpNoPark(core, pm, cr3, sockIdx, bufVa, count)
+    }
     if rv == ~u64(10) || !core.net.hasRxOrEof(sockIdx) { clearEpollEdgeBySock(core, pm, sockIdx, 1) }
     return rv
 }
@@ -5098,8 +5670,11 @@ pub fn proxySockWrite(
 ): u64 {
     if count == 0 && !isUnixSeqpacket(core, sockIdx) { return 0 }
     if sockIdx < 0 || sockIdx >= core.net.sockLoopEnd() { return ~u64(8) }
-    let rv = if core.net.sockPtrRo(sockIdx)[0].sockKind == net.SOCK_KIND_UDP {
+    let skWr = core.net.sockPtrRo(sockIdx)[0].sockKind
+    let rv = if skWr == net.SOCK_KIND_UDP {
         socketWriteUdpFromUser(core, pm, cr3, sockIdx, bufVa, count)
+    } else if skWr == net.SOCK_KIND_NETLINK {
+        netlinkSendSliceFromUser(core, pm, cr3, sockIdx, u32(0), bufVa, count, 0, 0)
     } else {
         tcpWriteFromUser(core, pm, cr3, sockIdx, bufVa, count)
     }
@@ -5119,6 +5694,11 @@ pub fn proxySockRecvFrom(
     addrLenVa: u64
 ): u64 {
     if sockIdx < 0 || sockIdx >= core.net.sockLoopEnd() { return ~u64(8) }
+    if core.net.sockPtrRo(sockIdx)[0].sockKind == net.SOCK_KIND_NETLINK {
+        let nrv = netlinkRecvFlatToUser(core, pm, cr3, sockIdx, bufVa, count, isPeek, false, addrVa, addrLenVa)
+        if nrv == ~u64(10) || (!isPeek && !core.net.hasRxOrEof(sockIdx)) { clearEpollEdgeBySock(core, pm, sockIdx, 1) }
+        return nrv
+    }
     if core.net.sockPtrRo(sockIdx)[0].sockKind == net.SOCK_KIND_UDP {
         if !core.net.hasRxOrEof(sockIdx) {
             clearEpollEdgeBySock(core, pm, sockIdx, 1)
@@ -5183,6 +5763,9 @@ pub fn proxySockSendTo(
     addrLen: u64
 ): u64 {
     if sockIdx < 0 || sockIdx >= core.net.sockLoopEnd() { return ~u64(8) }
+    if core.net.sockPtrRo(sockIdx)[0].sockKind == net.SOCK_KIND_NETLINK {
+        return netlinkSendSliceFromUser(core, pm, cr3, sockIdx, u32(0), bufVa, count, addrVa, addrLen)
+    }
     if core.net.sockPtrRo(sockIdx)[0].sockKind == net.SOCK_KIND_UDP {
         let isV6 = core.net.isIpv6Sock(sockIdx)
         var dstIp   = core.net.sockPtrRo(sockIdx)[0].remoteIp
@@ -5311,6 +5894,9 @@ pub fn proxySockSendMsg(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, senderIdx
     if !uaccess.copyFromUser(pm, cr3, msgVa, mut &hdr) { return ~u64(13) }
     let msgIov = ring.getU64LE(&hdr, 16); let msgIovLen = ring.getU64LE(&hdr, 24)
     if msgIovLen > 64 { return ~u64(21) }
+    if core.net.sockPtrRo(sockIdx)[0].sockKind == net.SOCK_KIND_NETLINK {
+        return netlinkSendMsgFromUser(core, pm, cr3, sockIdx, netlinkCallerPid(core, senderIdx), ring.getU64LE(&hdr, 0), u64(ring.getU32LE(&hdr, 8)), msgIov, msgIovLen)
+    }
     if core.net.sockPtrRo(sockIdx)[0].sockKind == net.SOCK_KIND_UNIX { return sendMsgUnix(core, pm, senderIdx, cr3, sockIdx, msgIov, msgIovLen, ring.getU64LE(&hdr, 32), ring.getU64LE(&hdr, 40)) }
     return sendMsgTcpChecked(core, pm, cr3, sockIdx, msgIov, msgIovLen)
 }
@@ -5335,6 +5921,14 @@ pub fn proxySockBind(
 ): u64 {
     if sIdx < 0 || sIdx >= core.net.sockLoopEnd() { return ~u64(8) }
     let ro = core.net.sockPtrRo(sIdx)[0]
+    if ro.sockKind == net.SOCK_KIND_NETLINK {
+        var reqPid: u32 = 0
+        var reqGrp: u32 = 0
+        let prNl = parseSockAddrNl(pm, cr3, addrVa, addrLen, mut &reqPid, mut &reqGrp)
+        if prNl < 0 { return 0 -% u64(-int(prNl)) }
+        let rcNl = core.net.netlinkBind(sIdx, reqPid, reqGrp, netlinkCallerPid(core, lSlot))
+        return if rcNl < 0 { 0 -% u64(-int(rcNl)) } else { 0 }
+    }
     if ro.sockKind == net.SOCK_KIND_UNIX {
         return ~u64(21)
     }
@@ -5430,6 +6024,14 @@ pub fn proxySockConnect(
     addrLen: u64
 ): int {
     if sIdx < 0 || sIdx >= core.net.sockLoopEnd() { return -9 }
+    if core.net.sockPtrRo(sIdx)[0].sockKind == net.SOCK_KIND_NETLINK {
+        var dstPid: u32 = 0
+        var dstGrp: u32 = 0
+        let prNl = parseSockAddrNl(pm, cr3, addrVa, addrLen, mut &dstPid, mut &dstGrp)
+        if prNl < 0 { return int(prNl) }
+        let _ = core.net.netlinkEnsureBound(sIdx, u32(0))
+        return 0
+    }
     if core.net.isIpv6Sock(sIdx) {
         var dstIp6 = net.ipv6Zero()
         var dstPort: u16 = 0
@@ -5620,6 +6222,12 @@ pub fn proxySockGetName(
 ): u64 {
     if sIdx < 0 || sIdx >= core.net.sockLoopEnd() { return ~u64(8) }
     let s = core.net.sockPtrRo(sIdx)[0]
+    if s.sockKind == net.SOCK_KIND_NETLINK {
+        let nlPid = if isPeer { u32(0) } else { s.localIp }
+        let nlGrp = if isPeer { u32(0) } else { s.remoteIp }
+        let wrNl = writeSockAddrNlToUser(mut &core.pool, pm, cr3, addrVa, addrLenVa, nlPid, nlGrp)
+        return if wrNl < 0 { 0 -% u64(-int(wrNl)) } else { 0 }
+    }
     if isPeer && s.state != net.SOCK_ESTABLISHED && s.state != net.SOCK_CLOSE_WAIT {
         return ~u64(106)
     }

@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -459,6 +460,310 @@ static void test_tcp_info_cubic_and_bufs(void) {
            ti.tcpi_snd_cwnd, ti.tcpi_rto, ti.tcpi_snd_mss);
 }
 
+struct nl_sockaddr {
+    uint16_t nl_family;
+    uint16_t nl_pad;
+    uint32_t nl_pid;
+    uint32_t nl_groups;
+};
+
+struct nl_hdr {
+    uint32_t nlmsg_len;
+    uint16_t nlmsg_type;
+    uint16_t nlmsg_flags;
+    uint32_t nlmsg_seq;
+    uint32_t nlmsg_pid;
+};
+
+struct nl_ifinfo {
+    uint8_t  ifi_family;
+    uint8_t  ifi_pad;
+    uint16_t ifi_type;
+    int32_t  ifi_index;
+    uint32_t ifi_flags;
+    uint32_t ifi_change;
+};
+
+struct nl_ifaddr {
+    uint8_t  ifa_family;
+    uint8_t  ifa_prefixlen;
+    uint8_t  ifa_flags;
+    uint8_t  ifa_scope;
+    uint32_t ifa_index;
+};
+
+struct nl_rtmsg {
+    uint8_t  rtm_family;
+    uint8_t  rtm_dst_len;
+    uint8_t  rtm_src_len;
+    uint8_t  rtm_tos;
+    uint8_t  rtm_table;
+    uint8_t  rtm_protocol;
+    uint8_t  rtm_scope;
+    uint8_t  rtm_type;
+    uint32_t rtm_flags;
+};
+
+struct nl_rta {
+    uint16_t rta_len;
+    uint16_t rta_type;
+};
+
+#define LXL_AF_NETLINK   16
+#define LXL_NL_ROUTE     0
+#define LXL_NLMSG_ERROR  2
+#define LXL_NLMSG_DONE   3
+#define LXL_NLM_F_REQ    0x0001
+#define LXL_NLM_F_MULTI  0x0002
+#define LXL_NLM_F_DUMP   0x0300
+#define LXL_RTM_NEWLINK  16
+#define LXL_RTM_GETLINK  18
+#define LXL_RTM_NEWADDR  20
+#define LXL_RTM_GETADDR  22
+#define LXL_RTM_NEWROUTE 24
+#define LXL_RTM_GETROUTE 26
+#define LXL_NL_ALIGN(x)  (((x) + 3u) & ~3u)
+
+static void test_netlink_rtnetlink(void) {
+    // 1. Socket creation, error check, SO_DOMAIN / SO_TYPE
+    int bad = socket(LXL_AF_NETLINK, SOCK_RAW, 99);
+    CHECK(bad < 0 && errno == EPROTONOSUPPORT, "netlink unknown proto EPROTONOSUPPORT");
+
+    int sdg = socket(LXL_AF_NETLINK, SOCK_DGRAM, LXL_NL_ROUTE);
+    CHECK(sdg >= 0, "netlink SOCK_DGRAM socket");
+    int styp = 0;
+    socklen_t slen = sizeof(styp);
+    CHECK(getsockopt(sdg, SOL_SOCKET, SO_TYPE, &styp, &slen) == 0 && styp == SOCK_DGRAM, "netlink SO_TYPE DGRAM");
+    close(sdg);
+
+    int nl = socket(LXL_AF_NETLINK, SOCK_RAW, LXL_NL_ROUTE);
+    CHECK(nl >= 0, "netlink SOCK_RAW socket");
+    int sdom = 0;
+    slen = sizeof(sdom);
+    CHECK(getsockopt(nl, SOL_SOCKET, SO_DOMAIN, &sdom, &slen) == 0 && sdom == LXL_AF_NETLINK, "netlink SO_DOMAIN == 16");
+    slen = sizeof(styp);
+    CHECK(getsockopt(nl, SOL_SOCKET, SO_TYPE, &styp, &slen) == 0 && styp == SOCK_RAW, "netlink SO_TYPE RAW");
+
+    // 2. bind(nl_pid=0 -> auto-assigned) + getsockname + getpeername
+    struct nl_sockaddr sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.nl_family = LXL_AF_NETLINK;
+    sa.nl_pid = 0;
+    sa.nl_groups = 0;
+    CHECK(bind(nl, (struct sockaddr *)&sa, sizeof(sa)) == 0, "netlink bind");
+
+    struct nl_sockaddr bound;
+    memset(&bound, 0, sizeof(bound));
+    socklen_t blen = sizeof(bound);
+    CHECK(getsockname(nl, (struct sockaddr *)&bound, &blen) == 0, "netlink getsockname");
+    CHECK(blen == sizeof(struct nl_sockaddr) && bound.nl_family == LXL_AF_NETLINK && bound.nl_pid != 0,
+          "netlink getsockname pid assigned");
+
+    struct nl_sockaddr peer;
+    memset(&peer, 0xff, sizeof(peer));
+    socklen_t plen = sizeof(peer);
+    CHECK(getpeername(nl, (struct sockaddr *)&peer, &plen) == 0, "netlink getpeername");
+    CHECK(plen == sizeof(struct nl_sockaddr) && peer.nl_family == LXL_AF_NETLINK && peer.nl_pid == 0 && peer.nl_groups == 0,
+          "netlink getpeername kernel");
+
+    // Poll before send: writable, not readable
+    struct pollfd pfd = { .fd = nl, .events = POLLIN | POLLOUT, .revents = 0 };
+    CHECK(poll(&pfd, 1, 0) == 1 && (pfd.revents & POLLOUT) != 0 && (pfd.revents & POLLIN) == 0, "netlink poll before send");
+
+    struct nl_sockaddr kdst;
+    memset(&kdst, 0, sizeof(kdst));
+    kdst.nl_family = LXL_AF_NETLINK;
+
+    // 3. RTM_GETLINK dump (lo + eth0 + NLMSG_DONE)
+    struct {
+        struct nl_hdr h;
+        struct nl_ifinfo ifi;
+    } req_link;
+    memset(&req_link, 0, sizeof(req_link));
+    req_link.h.nlmsg_len = sizeof(req_link);
+    req_link.h.nlmsg_type = LXL_RTM_GETLINK;
+    req_link.h.nlmsg_flags = LXL_NLM_F_REQ | LXL_NLM_F_DUMP;
+    req_link.h.nlmsg_seq = 1;
+    CHECK(sendto(nl, &req_link, sizeof(req_link), 0, (struct sockaddr *)&kdst, sizeof(kdst)) == (ssize_t)sizeof(req_link),
+          "netlink sendto RTM_GETLINK");
+
+    pfd.revents = 0;
+    CHECK(poll(&pfd, 1, 0) == 1 && (pfd.revents & POLLIN) != 0, "netlink poll readable after send");
+
+    uint8_t buf[4096];
+    struct nl_sockaddr from;
+    socklen_t flen = sizeof(from);
+    memset(&from, 0xff, sizeof(from));
+    ssize_t n = recvfrom(nl, buf, sizeof(buf), 0, (struct sockaddr *)&from, &flen);
+    CHECK(n > 0, "netlink recvfrom RTM_GETLINK");
+    CHECK(flen == sizeof(struct nl_sockaddr) && from.nl_family == LXL_AF_NETLINK && from.nl_pid == 0, "netlink recvfrom kernel src");
+
+    int seen_lo = 0, seen_eth0 = 0, seen_done = 0;
+    for (size_t off = 0; off + sizeof(struct nl_hdr) <= (size_t)n; ) {
+        struct nl_hdr h;
+        memcpy(&h, buf + off, sizeof(h));
+        CHECK(h.nlmsg_len >= sizeof(h) && off + h.nlmsg_len <= (size_t)n, "link nlmsg_len bounds");
+        CHECK(h.nlmsg_seq == 1 && h.nlmsg_pid == bound.nl_pid, "link seq/pid match");
+        if (h.nlmsg_type == LXL_RTM_NEWLINK) {
+            struct nl_ifinfo ifi;
+            memcpy(&ifi, buf + off + sizeof(h), sizeof(ifi));
+            char ifname[16] = {0};
+            uint32_t mtu = 0;
+            uint8_t oper = 255;
+            size_t aoff = off + sizeof(h) + sizeof(ifi);
+            while (aoff + sizeof(struct nl_rta) <= off + h.nlmsg_len) {
+                struct nl_rta rta;
+                memcpy(&rta, buf + aoff, sizeof(rta));
+                if (rta.rta_len < sizeof(rta) || aoff + rta.rta_len > off + h.nlmsg_len) break;
+                const uint8_t *val = buf + aoff + sizeof(rta);
+                size_t vlen = rta.rta_len - sizeof(rta);
+                if (rta.rta_type == 3 && vlen < sizeof(ifname)) memcpy(ifname, val, vlen);
+                else if (rta.rta_type == 4 && vlen == 4) memcpy(&mtu, val, 4);
+                else if (rta.rta_type == 16 && vlen == 1) oper = val[0];
+                aoff += LXL_NL_ALIGN(rta.rta_len);
+            }
+            if (ifi.ifi_index == 1 && strcmp(ifname, "lo") == 0 && mtu == 65536) seen_lo = 1;
+            if (ifi.ifi_index == 2 && strcmp(ifname, "eth0") == 0 && mtu == 1500 && oper == 6) seen_eth0 = 1;
+        } else if (h.nlmsg_type == LXL_NLMSG_DONE) {
+            seen_done = 1;
+        }
+        off += LXL_NL_ALIGN(h.nlmsg_len);
+    }
+    CHECK(seen_lo && seen_eth0 && seen_done, "RTM_GETLINK saw lo + eth0 + NLMSG_DONE");
+
+    // 4. RTM_GETADDR (AF_UNSPEC) via sendmsg/recvmsg: 127.0.0.1, 10.0.2.15, ::1, fec0::15, fe80::...
+    struct {
+        struct nl_hdr h;
+        struct nl_ifaddr ifa;
+    } req_addr;
+    memset(&req_addr, 0, sizeof(req_addr));
+    req_addr.h.nlmsg_len = sizeof(req_addr);
+    req_addr.h.nlmsg_type = LXL_RTM_GETADDR;
+    req_addr.h.nlmsg_flags = LXL_NLM_F_REQ | LXL_NLM_F_DUMP;
+    req_addr.h.nlmsg_seq = 2;
+    req_addr.ifa.ifa_family = AF_UNSPEC;
+
+    struct iovec siov = { .iov_base = &req_addr, .iov_len = sizeof(req_addr) };
+    struct msghdr smsg;
+    memset(&smsg, 0, sizeof(smsg));
+    smsg.msg_name = &kdst;
+    smsg.msg_namelen = sizeof(kdst);
+    smsg.msg_iov = &siov;
+    smsg.msg_iovlen = 1;
+    CHECK(sendmsg(nl, &smsg, 0) == (ssize_t)sizeof(req_addr), "netlink sendmsg RTM_GETADDR");
+
+    struct iovec riov = { .iov_base = buf, .iov_len = sizeof(buf) };
+    struct msghdr rmsg;
+    memset(&rmsg, 0, sizeof(rmsg));
+    memset(&from, 0xff, sizeof(from));
+    rmsg.msg_name = &from;
+    rmsg.msg_namelen = sizeof(from);
+    rmsg.msg_iov = &riov;
+    rmsg.msg_iovlen = 1;
+    n = recvmsg(nl, &rmsg, 0);
+    CHECK(n > 0 && rmsg.msg_namelen == sizeof(from) && from.nl_family == LXL_AF_NETLINK && from.nl_pid == 0,
+          "netlink recvmsg RTM_GETADDR");
+
+    int seen_127 = 0, seen_10 = 0, seen_v6lo = 0, seen_fec0 = 0, seen_fe80 = 0;
+    char v6_global_str[INET6_ADDRSTRLEN] = "none";
+    seen_done = 0;
+    uint8_t exp_127[4] = {127, 0, 0, 1};
+    uint8_t exp_10[4]  = {10, 0, 2, 15};
+    for (size_t off = 0; off + sizeof(struct nl_hdr) <= (size_t)n; ) {
+        struct nl_hdr h;
+        memcpy(&h, buf + off, sizeof(h));
+        CHECK(h.nlmsg_seq == 2 && h.nlmsg_pid == bound.nl_pid, "addr seq/pid match");
+        if (h.nlmsg_type == LXL_RTM_NEWADDR) {
+            struct nl_ifaddr ifa;
+            memcpy(&ifa, buf + off + sizeof(h), sizeof(ifa));
+            size_t aoff = off + sizeof(h) + sizeof(ifa);
+            while (aoff + sizeof(struct nl_rta) <= off + h.nlmsg_len) {
+                struct nl_rta rta;
+                memcpy(&rta, buf + aoff, sizeof(rta));
+                if (rta.rta_len < sizeof(rta) || aoff + rta.rta_len > off + h.nlmsg_len) break;
+                const uint8_t *val = buf + aoff + sizeof(rta);
+                size_t vlen = rta.rta_len - sizeof(rta);
+                if (rta.rta_type == 1) {
+                    if (ifa.ifa_family == AF_INET && vlen == 4) {
+                        if (memcmp(val, exp_127, 4) == 0 && ifa.ifa_index == 1 && ifa.ifa_prefixlen == 8) seen_127 = 1;
+                        if (memcmp(val, exp_10, 4) == 0 && ifa.ifa_index == 2 && ifa.ifa_prefixlen == 24) seen_10 = 1;
+                    } else if (ifa.ifa_family == AF_INET6 && vlen == 16) {
+                        if (memcmp(val, &in6addr_loopback, 16) == 0 && ifa.ifa_index == 1 && ifa.ifa_prefixlen == 128) seen_v6lo = 1;
+                        if (val[0] == 0xfe && val[1] == 0xc0 && ifa.ifa_index == 2 && ifa.ifa_scope == 0 && ifa.ifa_prefixlen == 64) {
+                            seen_fec0 = 1;
+                            inet_ntop(AF_INET6, val, v6_global_str, sizeof(v6_global_str));
+                        }
+                        if (val[0] == 0xfe && val[1] == 0x80 && ifa.ifa_index == 2 && ifa.ifa_scope == 253 && ifa.ifa_prefixlen == 64) seen_fe80 = 1;
+                    }
+                }
+                aoff += LXL_NL_ALIGN(rta.rta_len);
+            }
+        } else if (h.nlmsg_type == LXL_NLMSG_DONE) {
+            seen_done = 1;
+        }
+        off += LXL_NL_ALIGN(h.nlmsg_len);
+    }
+    CHECK(seen_127 && seen_10 && seen_v6lo && seen_fec0 && seen_fe80 && seen_done,
+          "RTM_GETADDR saw 127.0.0.1 + 10.0.2.15 + ::1 + fec0::/64 + fe80::/64 + NLMSG_DONE");
+
+    // 5. RTM_GETROUTE (AF_UNSPEC): IPv4 & IPv6 default routes + NLMSG_DONE
+    struct {
+        struct nl_hdr h;
+        struct nl_rtmsg rt;
+    } req_rt;
+    memset(&req_rt, 0, sizeof(req_rt));
+    req_rt.h.nlmsg_len = sizeof(req_rt);
+    req_rt.h.nlmsg_type = LXL_RTM_GETROUTE;
+    req_rt.h.nlmsg_flags = LXL_NLM_F_REQ | LXL_NLM_F_DUMP;
+    req_rt.h.nlmsg_seq = 3;
+    req_rt.rt.rtm_family = AF_UNSPEC;
+    CHECK(sendto(nl, &req_rt, sizeof(req_rt), 0, (struct sockaddr *)&kdst, sizeof(kdst)) == (ssize_t)sizeof(req_rt),
+          "netlink sendto RTM_GETROUTE");
+
+    n = recvfrom(nl, buf, sizeof(buf), 0, NULL, NULL);
+    CHECK(n > 0, "netlink recvfrom RTM_GETROUTE");
+    int seen_def4 = 0, seen_def6 = 0;
+    char v6_gw_str[INET6_ADDRSTRLEN] = "none";
+    seen_done = 0;
+    uint8_t exp_gw4[4]  = {10, 0, 2, 2};
+    for (size_t off = 0; off + sizeof(struct nl_hdr) <= (size_t)n; ) {
+        struct nl_hdr h;
+        memcpy(&h, buf + off, sizeof(h));
+        CHECK(h.nlmsg_seq == 3 && h.nlmsg_pid == bound.nl_pid, "route seq/pid match");
+        if (h.nlmsg_type == LXL_RTM_NEWROUTE) {
+            struct nl_rtmsg rt;
+            memcpy(&rt, buf + off + sizeof(h), sizeof(rt));
+            uint32_t oif = 0;
+            int gw4_ok = 0, gw6_ok = 0;
+            size_t aoff = off + sizeof(h) + sizeof(rt);
+            while (aoff + sizeof(struct nl_rta) <= off + h.nlmsg_len) {
+                struct nl_rta rta;
+                memcpy(&rta, buf + aoff, sizeof(rta));
+                if (rta.rta_len < sizeof(rta) || aoff + rta.rta_len > off + h.nlmsg_len) break;
+                const uint8_t *val = buf + aoff + sizeof(rta);
+                size_t vlen = rta.rta_len - sizeof(rta);
+                if (rta.rta_type == 4 && vlen == 4) memcpy(&oif, val, 4);
+                else if (rta.rta_type == 5 && vlen == 4 && memcmp(val, exp_gw4, 4) == 0) gw4_ok = 1;
+                else if (rta.rta_type == 5 && vlen == 16 && val[0] == 0xfe && (val[1] == 0xc0 || val[1] == 0x80)) {
+                    gw6_ok = 1;
+                    inet_ntop(AF_INET6, val, v6_gw_str, sizeof(v6_gw_str));
+                }
+                aoff += LXL_NL_ALIGN(rta.rta_len);
+            }
+            if (rt.rtm_family == AF_INET && rt.rtm_dst_len == 0 && gw4_ok && oif == 2) seen_def4 = 1;
+            if (rt.rtm_family == AF_INET6 && rt.rtm_dst_len == 0 && gw6_ok && oif == 2) seen_def6 = 1;
+        } else if (h.nlmsg_type == LXL_NLMSG_DONE) {
+            seen_done = 1;
+        }
+        off += LXL_NL_ALIGN(h.nlmsg_len);
+    }
+    CHECK(seen_def4 && seen_def6 && seen_done, "RTM_GETROUTE saw IPv4+IPv6 default routes + NLMSG_DONE");
+
+    close(nl);
+    printf("[ipv6_test] PASS Test 7: AF_NETLINK NETLINK_ROUTE (pid=%u, lo+eth0, v6=%s gw6=%s, RTM_GETLINK/GETADDR/GETROUTE + NLMSG_DONE)\n",
+           bound.nl_pid, v6_global_str, v6_gw_str);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     test_native_v6_loopback_and_sockopts();
@@ -466,6 +771,7 @@ int main(void) {
     test_udp6_and_dual_stack_udp();
     test_cross_core_v6_and_epoll();
     test_tcp_info_cubic_and_bufs();
+    test_netlink_rtnetlink();
     printf("GATE IPV6 PASS: AF_INET6 + dual-stack + V6ONLY + UDP6 + 2-vCPU cross-core epoll OK\n");
     return 0;
 }
