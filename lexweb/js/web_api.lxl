@@ -219,6 +219,7 @@ type FetchResponseData = record {
     bodyBytes: []byte
     bodyStreamId: int
     used: bool
+    isSse: bool
 }
 
 type StreamState = record {
@@ -226,6 +227,19 @@ type StreamState = record {
     cursor: int
     isClosed: bool
     decodeText: bool
+    respId: int
+}
+
+fn consumeRespBody(env: mut &WebEnv, id: int) {
+    if id < 0 || id >= len(env.responses) { return }
+    env.responses[id].used = true
+    env.responses[id].bodyBytes = []
+    let sid = env.responses[id].bodyStreamId
+    if sid >= 0 && sid < len(env.streams) {
+        env.streams[sid].chunks = []
+        env.streams[sid].cursor = 0
+        env.streams[sid].isClosed = true
+    }
 }
 
 type XhrState = record {
@@ -4399,12 +4413,10 @@ fn doFetchIntoResponseOpts(
                     if len(env.aux[0].blobs[bid].mimeType) > 0 {
                         append(mut &hdrs, HeaderPair{name: "content-type", value: env.aux[0].blobs[bid].mimeType.clone()})
                     }
-                    let streamId = len(env.streams)
-                    append(mut &env.streams, StreamState{chunks: splitIntoStreamChunks(&bodyBytes, false), cursor: 0, isClosed: true, decodeText: false})
                     let respId = len(env.responses)
                     append(mut &env.responses, FetchResponseData{
                         status: 200, statusText: "OK", ok: true, respType: "basic", url: reqUrl.clone(),
-                        headers: hdrs, bodyBytes: bodyBytes, bodyStreamId: streamId, used: false
+                        headers: hdrs, bodyBytes: bodyBytes, bodyStreamId: -1, used: false, isSse: false
                     })
                     return Ok(allocHostObjEnv(vm, env, HOST_RESPONSE, respId))
                 }
@@ -4427,11 +4439,6 @@ fn doFetchIntoResponseOpts(
                 append(mut &hdrs, HeaderPair{name: res.headers[i].name.clone(), value: res.headers[i].value.clone()})
             }
             let isSse = strings.contains(&strings.toLowerAscii(&res.contentType), "text/event-stream")
-            let streamId = len(env.streams)
-            append(mut &env.streams, StreamState{
-                chunks: splitIntoStreamChunks(&bodyBytes, isSse),
-                cursor: 0, isClosed: true, decodeText: false
-            })
             let reqOrig = originOfUrl(&resolved)
             let rType = if reqOrig == env.origin || len(reqOrig) == 0 {
                 "basic"
@@ -4444,7 +4451,7 @@ fn doFetchIntoResponseOpts(
             append(mut &env.responses, FetchResponseData{
                 status: res.status, statusText: statusTextForCode(res.status),
                 ok: res.status >= 200 && res.status < 300, respType: rType, url: resolved,
-                headers: hdrs, bodyBytes: bodyBytes, bodyStreamId: streamId, used: false
+                headers: hdrs, bodyBytes: bodyBytes, bodyStreamId: -1, used: false, isSse: isSse
             })
             return Ok(allocHostObjEnv(vm, env, HOST_RESPONSE, respId))
         }
@@ -5011,7 +5018,15 @@ fn domPropGetInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, auxIdx: u32, propId: j
         if pname == "url" { return Ok(vm.heap.newStr(&env.responses[id].url)) }
         if pname == "bodyUsed" { return Ok(js_value.valBool(env.responses[id].used)) }
         if pname == "headers" { return Ok(allocHostObjEnv(vm, env, HOST_HEADERS, id)) }
-        if pname == "body" { return Ok(allocHostObjEnv(vm, env, HOST_STREAM, env.responses[id].bodyStreamId)) }
+        if pname == "body" {
+            if env.responses[id].bodyStreamId < 0 {
+                let sid = len(env.streams)
+                let chunks: [][]byte = if env.responses[id].used { [] } else { splitIntoStreamChunks(&env.responses[id].bodyBytes, env.responses[id].isSse) }
+                append(mut &env.streams, StreamState{chunks: chunks, cursor: 0, isClosed: true, decodeText: false, respId: id})
+                env.responses[id].bodyStreamId = sid
+            }
+            return Ok(allocHostObjEnv(vm, env, HOST_STREAM, env.responses[id].bodyStreamId))
+        }
         return Ok(js_value.JS_UNDEF)
     }
     if tag == HOST_STREAM {
@@ -5893,23 +5908,27 @@ fn domMethodHookInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, tag: u32, id: int, 
             if tag == HOST_RESPONSE {
                 if id < 0 || id >= len(env.responses) { return Ok(makeRejectedPromise(vm, makeJsError(vm, "TypeError", "Invalid Response"))) }
                 if mname == "text" {
-                    env.responses[id].used = true
                     let s = strFromBytes(&env.responses[id].bodyBytes)
+                    consumeRespBody(env, id)
                     return Ok(makeResolvedPromise(vm, vm.heap.newStr(&s)))
                 }
                 if mname == "json" {
-                    env.responses[id].used = true
                     let s = strFromBytes(&env.responses[id].bodyBytes)
+                    consumeRespBody(env, id)
                     match json.parse(&s) {
                         Ok(j) { return Ok(makeResolvedPromise(vm, jsonToJsVal(vm, &j))) }
                         Err(_) { return Ok(makeRejectedPromise(vm, makeJsError(vm, "SyntaxError", "Response.json parse failed"))) }
                     }
                 }
                 if mname == "arrayBuffer" {
-                    env.responses[id].used = true
-                    return Ok(makeResolvedPromise(vm, js_value.valObj(makeArrayBuffer(vm, &env.responses[id].bodyBytes))))
+                    let ab = makeArrayBuffer(vm, &env.responses[id].bodyBytes)
+                    consumeRespBody(env, id)
+                    return Ok(makeResolvedPromise(vm, js_value.valObj(ab)))
                 }
                 if mname == "clone" {
+                    if env.responses[id].used {
+                        return Err(makeJsError(vm, "TypeError", "Response body is already used"))
+                    }
                     let src = &env.responses[id]
                     var cBody: []byte = withCapacity(len(src.bodyBytes))
                     for bi in 0..len(src.bodyBytes) { append(mut &cBody, src.bodyBytes[bi]) }
@@ -5918,13 +5937,11 @@ fn domMethodHookInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, tag: u32, id: int, 
                         append(mut &cHdrs, HeaderPair{name: src.headers[hi].name.clone(), value: src.headers[hi].value.clone()})
                     }
                     let cSt = src.status; let cStTxt = src.statusText.clone(); let cOk = src.ok
-                    let cType = src.respType.clone(); let cUrl = src.url.clone()
-                    let sid = len(env.streams)
-                    append(mut &env.streams, StreamState{chunks: splitIntoStreamChunks(&cBody, false), cursor: 0, isClosed: true, decodeText: false})
+                    let cType = src.respType.clone(); let cUrl = src.url.clone(); let cSse = src.isSse
                     let cid = len(env.responses)
                     append(mut &env.responses, FetchResponseData{
                         status: cSt, statusText: cStTxt, ok: cOk, respType: cType,
-                        url: cUrl, headers: cHdrs, bodyBytes: cBody, bodyStreamId: sid, used: false
+                        url: cUrl, headers: cHdrs, bodyBytes: cBody, bodyStreamId: -1, used: false, isSse: cSse
                     })
                     return Ok(allocHostObjEnv(vm, env, HOST_RESPONSE, cid))
                 }
@@ -5942,7 +5959,13 @@ fn domMethodHookInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, tag: u32, id: int, 
                 return Ok(js_value.JS_UNDEF)
             }
             if tag == HOST_STREAM {
-                if mname == "getReader" { return Ok(allocHostObjEnv(vm, env, HOST_READER, id)) }
+                if mname == "getReader" {
+                    if id >= 0 && id < len(env.streams) && env.streams[id].respId >= 0 {
+                        let rid = env.streams[id].respId
+                        if rid < len(env.responses) { env.responses[rid].used = true; env.responses[rid].bodyBytes = [] }
+                    }
+                    return Ok(allocHostObjEnv(vm, env, HOST_READER, id))
+                }
                 if mname == "pipeThrough" && id >= 0 && id < len(env.streams) {
                     let tObj = argAt(args, 0)
                     var isTds = false
@@ -5953,14 +5976,15 @@ fn domMethodHookInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, tag: u32, id: int, 
                         var cloned: [][]byte = []
                         let cur = env.streams[id].cursor
                         for ci in cur..len(env.streams[id].chunks) {
-                            var cb: []byte = withCapacity(len(env.streams[id].chunks[ci]))
-                            for bi in 0..len(env.streams[id].chunks[ci]) { append(mut &cb, env.streams[id].chunks[ci][bi]) }
-                            append(mut &cloned, cb)
+                            append(mut &cloned, replace(mut &env.streams[id].chunks[ci], []))
                         }
                         let isCl = env.streams[id].isClosed
-                        env.streams[id].cursor = len(env.streams[id].chunks)
+                        let rid = env.streams[id].respId
+                        env.streams[id].chunks = []
+                        env.streams[id].cursor = 0
+                        if rid >= 0 && rid < len(env.responses) { env.responses[rid].used = true; env.responses[rid].bodyBytes = [] }
                         let nid = len(env.streams)
-                        append(mut &env.streams, StreamState{chunks: cloned, cursor: 0, isClosed: isCl, decodeText: true})
+                        append(mut &env.streams, StreamState{chunks: cloned, cursor: 0, isClosed: isCl, decodeText: true, respId: -1})
                         return Ok(allocHostObjEnv(vm, env, HOST_STREAM, nid))
                     }
                     if js_value.isObj(tObj) {
@@ -5973,6 +5997,7 @@ fn domMethodHookInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, tag: u32, id: int, 
                     let cur = env.streams[id].cursor
                     let isCl = env.streams[id].isClosed
                     let dec = env.streams[id].decodeText
+                    let rid = env.streams[id].respId
                     var c1: [][]byte = []; var c2: [][]byte = []
                     for ci in cur..len(env.streams[id].chunks) {
                         let ch = &env.streams[id].chunks[ci]
@@ -5980,19 +6005,24 @@ fn domMethodHookInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, tag: u32, id: int, 
                         for bi in 0..len(ch) { append(mut &b1, ch[bi]); append(mut &b2, ch[bi]) }
                         append(mut &c1, b1); append(mut &c2, b2)
                     }
-                    env.streams[id].cursor = len(env.streams[id].chunks)
+                    env.streams[id].chunks = []
+                    env.streams[id].cursor = 0
+                    if rid >= 0 && rid < len(env.responses) { env.responses[rid].used = true; env.responses[rid].bodyBytes = [] }
                     let id1 = len(env.streams)
-                    append(mut &env.streams, StreamState{chunks: c1, cursor: 0, isClosed: isCl, decodeText: dec})
+                    append(mut &env.streams, StreamState{chunks: c1, cursor: 0, isClosed: isCl, decodeText: dec, respId: -1})
                     let id2 = len(env.streams)
-                    append(mut &env.streams, StreamState{chunks: c2, cursor: 0, isClosed: isCl, decodeText: dec})
+                    append(mut &env.streams, StreamState{chunks: c2, cursor: 0, isClosed: isCl, decodeText: dec, respId: -1})
                     let arr = vm.heap.newArrayObj(vm.arrayProtoIdx, 2)
                     append(mut &vm.heap.objects[int(arr)].elements, allocHostObjEnv(vm, env, HOST_STREAM, id1))
                     append(mut &vm.heap.objects[int(arr)].elements, allocHostObjEnv(vm, env, HOST_STREAM, id2))
                     return Ok(js_value.valObj(arr))
                 }
                 if mname == "cancel" && id >= 0 && id < len(env.streams) {
-                    env.streams[id].cursor = len(env.streams[id].chunks)
+                    let rid = env.streams[id].respId
+                    env.streams[id].chunks = []
+                    env.streams[id].cursor = 0
                     env.streams[id].isClosed = true
+                    if rid >= 0 && rid < len(env.responses) { env.responses[rid].used = true; env.responses[rid].bodyBytes = [] }
                     return Ok(makeResolvedPromise(vm, js_value.JS_UNDEF))
                 }
                 return Ok(js_value.JS_UNDEF)
@@ -6010,6 +6040,11 @@ fn domMethodHookInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, tag: u32, id: int, 
                         } else {
                             v = makeU8Array(vm, &env.streams[id].chunks[ci])
                         }
+                        env.streams[id].chunks[ci] = []
+                        if env.streams[id].cursor >= len(env.streams[id].chunks) && env.streams[id].isClosed {
+                            env.streams[id].chunks = []
+                            env.streams[id].cursor = 0
+                        }
                         vm.heap.setProp(resObj, vm.heap.internProp("value"), v)
                         vm.heap.setProp(resObj, vm.heap.internProp("done"), js_value.JS_FALSE)
                     } else {
@@ -6019,7 +6054,13 @@ fn domMethodHookInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, tag: u32, id: int, 
                     return Ok(makeResolvedPromise(vm, js_value.valObj(resObj)))
                 }
                 if mname == "return" {
-                    if id >= 0 && id < len(env.streams) { env.streams[id].cursor = len(env.streams[id].chunks); env.streams[id].isClosed = true }
+                    if id >= 0 && id < len(env.streams) {
+                        let rid = env.streams[id].respId
+                        env.streams[id].chunks = []
+                        env.streams[id].cursor = 0
+                        env.streams[id].isClosed = true
+                        if rid >= 0 && rid < len(env.responses) { env.responses[rid].used = true; env.responses[rid].bodyBytes = [] }
+                    }
                     let resObj = vm.heap.newPlainObj(vm.objectProtoIdx)
                     vm.heap.setProp(resObj, vm.heap.internProp("value"), js_value.JS_UNDEF)
                     vm.heap.setProp(resObj, vm.heap.internProp("done"), js_value.JS_TRUE)
@@ -6374,7 +6415,7 @@ fn hostNativeDispatch(vm: mut &js_vm.JsVm, hostId: int, thisVal: js_value.JsVal,
             ctrlProto = envBoxS[0].hostProto(HOST_STREAM_CTRL)
             streamProto = envBoxS[0].hostProto(HOST_STREAM)
             streamId = len(envBoxS[0].streams)
-            append(mut &envBoxS[0].streams, StreamState{chunks: [], cursor: 0, isClosed: false, decodeText: false})
+            append(mut &envBoxS[0].streams, StreamState{chunks: [], cursor: 0, isClosed: false, decodeText: false, respId: -1})
         }
         putActiveEnv(envBoxS)
         if len(args) > 0 && js_value.isObj(args[0]) {
@@ -6686,12 +6727,10 @@ fn hostNativeDispatchInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, hostId: int, t
                     let hv = vm.heap.getProp(js_value.asIdx(args[1]), vm.heap.internProp("headers"))
                     if js_value.isObj(hv) { extractHeadersFromVal(vm, env, hv, mut &initHdrs) }
                 }
-                let sid = len(env.streams)
-                append(mut &env.streams, StreamState{chunks: splitIntoStreamChunks(&bodyBs, false), cursor: 0, isClosed: true, decodeText: false})
                 let rid = len(env.responses)
                 append(mut &env.responses, FetchResponseData{
                     status: st, statusText: statusTextForCode(st), ok: st >= 200 && st < 300, respType: "default",
-                    url: "", headers: initHdrs, bodyBytes: bodyBs, bodyStreamId: sid, used: false
+                    url: "", headers: initHdrs, bodyBytes: bodyBs, bodyStreamId: -1, used: false, isSse: false
                 })
                 return Ok(allocHostObjEnv(vm, env, HOST_RESPONSE, rid))
             }
@@ -7312,7 +7351,13 @@ fn hostNativeDispatchExtra(vm: mut &js_vm.JsVm, env: mut &WebEnv, hostId: int, t
                     if vm.heap.objects[oi].kind == js_value.OBJ_HOST {
                         let hTag = vm.heap.objects[oi].auxIdx & HOST_MASK
                         let hId = int(vm.heap.objects[oi].auxIdx & HOST_ID_MASK)
-                        if hTag == HOST_STREAM { return Ok(allocHostObjEnv(vm, env, HOST_READER, hId)) }
+                        if hTag == HOST_STREAM {
+                            if hId >= 0 && hId < len(env.streams) && env.streams[hId].respId >= 0 {
+                                let rid = env.streams[hId].respId
+                                if rid < len(env.responses) { env.responses[rid].used = true; env.responses[rid].bodyBytes = [] }
+                            }
+                            return Ok(allocHostObjEnv(vm, env, HOST_READER, hId))
+                        }
                         if hTag == HOST_READER { return Ok(thisVal) }
                     }
                 }
@@ -8786,12 +8831,7 @@ fn evalScriptWithCachedOpt(
     match cachedOpt {
         Some(cachedBytes) {
             let newBase = len(rt.vm.heap.protos)
-            var casRoId = u16(0)
-            match shm.newRoBufFromBytes(&cachedBytes, "lexjs_cas") {
-                Ok(rb) { casRoId = rt.vm.heap.addRoBuf(rb) }
-                Err(_) {}
-            }
-            match js_value.deserializeProtoBundleWithRo(mut &rt.vm.heap, &cachedBytes, casRoId) {
+            match js_value.deserializeProtoBundleWithRo(mut &rt.vm.heap, &cachedBytes, u16(0)) {
                 Ok(idxs) {
                     if len(idxs) > 0 {
                         relocateProtoClosures(mut &rt.vm.heap, &idxs, newBase)
@@ -8813,10 +8853,11 @@ fn evalScriptWithCachedOpt(
     }
     if !gotCached {
         let startProto = len(rt.vm.heap.protos)
+        let useLazy = actualRoId > u16(0)
         let compRes = if isModule {
-            js_parse.compileModule(mut &rt.vm.heap, src, actualRoId, true)
+            js_parse.compileModule(mut &rt.vm.heap, src, actualRoId, useLazy)
         } else {
-            js_parse.compileScript(mut &rt.vm.heap, src, actualRoId, true)
+            js_parse.compileScript(mut &rt.vm.heap, src, actualRoId, useLazy)
         }
         match compRes {
             Ok(p) { rootProto = p; rt.scriptsCompiled += 1 }
@@ -8865,6 +8906,7 @@ fn evalScriptWithCachedOpt(
         let _g = rt.gcCollect()
         if gcRm >= 0 { rt.vm.popTempRootsTo(gcRm) }
     }
+    let _rr = rt.vm.heap.releaseUnusedRoBufs()
     return runRes
 }
 
@@ -8879,7 +8921,7 @@ fn evalWithBrokerCore(
         }
     }
     var actualRoId = roBufId
-    if useCas && actualRoId == u16(0) {
+    if useCas && actualRoId == u16(0) && len(src) > 65536 {
         match shm.newRoBufFromBytes(src, "lexjs_src") {
             Ok(rb) { actualRoId = rt.vm.heap.addRoBuf(rb) }
             Err(_) {}
@@ -8904,7 +8946,7 @@ fn evalLocalCore(
         }
     }
     var actualRoId = roBufId
-    if useCas && actualRoId == u16(0) {
+    if useCas && actualRoId == u16(0) && len(src) > 65536 {
         match shm.newRoBufFromBytes(src, "lexjs_src") {
             Ok(rb) { actualRoId = rt.vm.heap.addRoBuf(rb) }
             Err(_) {}
@@ -9102,6 +9144,7 @@ pub fn (rt: mut &WebRuntime) tickTimers(nowMs: int): Result[int, str] {
     rt.vm.restoreTurnBudget(prevBudget)
 
     leaveEnv(rt)
+    if fired > 0 && js_gc.shouldCollect(&rt.vm.heap) { let _g = rt.gcCollect() }
     if hasErr { return Err(errOut) }
     return Ok(fired)
 }
@@ -9400,7 +9443,7 @@ pub fn (rt: mut &WebRuntime) loadWarcPage(warcPath: &str, pageUrl: &str): Result
                                         }
                                     }
                                 }
-                                let roId = rt.vm.heap.addRoBuf(res.roBody)
+                                let roId = if bl > 65536 { rt.vm.heap.addRoBuf(res.roBody) } else { u16(0) }
                                 var evalRes: Result[js_value.JsVal, str] = Err("uninitialized")
                                 if isModule {
                                     rt.setCurrentScript(dom.NONE_NODE)
@@ -9551,6 +9594,16 @@ fn webHostGcBusy(): bool {
     return busy
 }
 
+pub fn (rt: &WebRuntime) retainedFetchBytes(): int {
+    if len(rt.env) == 0 { return 0 }
+    var tot = 0
+    for i in 0..len(rt.env[0].responses) { tot += len(rt.env[0].responses[i].bodyBytes) }
+    for i in 0..len(rt.env[0].streams) {
+        for j in 0..len(rt.env[0].streams[i].chunks) { tot += len(rt.env[0].streams[i].chunks[j]) }
+    }
+    return tot
+}
+
 pub fn (rt: mut &WebRuntime) gcCollect(): js_gc.GcStats {
     if len(rt.env) > 0 {
         enterEnv(rt)
@@ -9588,6 +9641,10 @@ pub fn (rt: mut &WebRuntime) trimForBackground(): js_gc.GcStats {
     e.responses = []
     e.standaloneHeaders = []
     e.streams = []
+    for i in 0..len(e.xhrs) {
+        if e.xhrs[i].readyState == 4 { e.xhrs[i].responseText = ""; e.xhrs[i].respHeaders = [] }
+    }
+    e.arena.adviseDontNeed()
     if len(e.aux) > 0 { e.aux[0].wasmModules = [] }
     e.externalSheets = []
     if len(e.ce) > 0 { e.ce[0].reactions = [] }

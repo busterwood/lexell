@@ -57,10 +57,10 @@ type TopHit = value record {
 
 pub type Store = record {
     db: sqlite.Db
-    casIndex: SecureMap[str, []byte]
     hstsCache: FastMap[str, HstsEntry]
     historyItems: []HistoryEntry
     historyIdx: FastMap[str, int]
+    casEntries: int
     casHits: int
     casMisses: int
     casTotalBytes: int
@@ -292,7 +292,7 @@ pub fn openStore(dbPath: &str): Result[Store, str] {
         Err(e) { return Err("storage: open sqlite failed: " + e.toStr()) }
     }
     if dbPath != ":memory:" && len(dbPath) > 0 {
-        match db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;") {
+        match db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA cache_size=-1024; PRAGMA journal_size_limit=4194304;") {
             Ok(_) {}
             Err(e) { return Err("storage: pragma failed: " + e.toStr()) }
         }
@@ -302,30 +302,14 @@ pub fn openStore(dbPath: &str): Result[Store, str] {
         Err(e) { return Err("storage: schema failed: " + e.toStr()) }
     }
     let _mig = try ensureCookiesSchemaMigration(&db)
-    var casMap: SecureMap[str, []byte] = newSecureMap()
+    var casEntries = 0
     var totalBytes = 0
     let emptyArgs: []sqlite.Value = []
-    match db.queryAll("SELECT sha256, bytecode FROM bytecode_cas", &emptyArgs) {
+    match db.queryAll("SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM bytecode_cas", &emptyArgs) {
         Ok(rows) {
-            let cnt = rows.rowCount()
-            var i = 0
-            while i < cnt {
-                let kRes = rows.text(i, 0)
-                let bRes = rows.bytes(i, 1)
-                match kRes {
-                    Ok(k) {
-                        match bRes {
-                            Ok(raw) {
-                                let bs = copyBytes(raw.bytes())
-                                totalBytes += len(bs)
-                                casMap.put(k, bs)
-                            }
-                            Err(_) {}
-                        }
-                    }
-                    Err(_) {}
-                }
-                i += 1
+            if rows.rowCount() > 0 {
+                casEntries = match rows.int(0, 0) { Ok(v) { v } Err(_) { 0 } }
+                totalBytes = match rows.int(0, 1) { Ok(v) { v } Err(_) { 0 } }
             }
         }
         Err(_) {}
@@ -379,14 +363,18 @@ pub fn openStore(dbPath: &str): Result[Store, str] {
     }
     return Ok(Store{
         db: db,
-        casIndex: casMap,
         hstsCache: hstsMap,
         historyItems: histItems,
         historyIdx: histMap,
+        casEntries: casEntries,
         casHits: 0,
         casMisses: 0,
         casTotalBytes: totalBytes,
     })
+}
+
+pub fn (s: &Store) shrinkMemory() {
+    let _r = s.db.exec("PRAGMA shrink_memory;")
 }
 
 // ------------------------------------------------------------ Cookie parsing & matching
@@ -995,31 +983,14 @@ pub fn (s: &Store) cacheGet(partitionKey: &str, urlStr: &str, nowSec: int): Opti
 
 pub fn (s: mut &Store) casLookup(sourceSha256: &str): Option[[]byte] {
     let key = strings.toLowerAscii(sourceSha256)
-    var foundMem = false
-    var memCopy: []byte = []
-    match s.casIndex.find(&key) {
-        Some(bufRef) {
-            foundMem = true
-            memCopy = copyBytes(bufRef)
-        }
-        None {}
-    }
-    if foundMem {
-        s.casHits += 1
-        return Some(memCopy)
-    }
-    let args = [sqlite.Value.Text(key.clone())]
+    let args = [sqlite.Value.Text(key)]
     match s.db.queryAll("SELECT bytecode FROM bytecode_cas WHERE sha256 = ?", &args) {
         Ok(rows) {
             if rows.rowCount() > 0 {
                 match rows.bytes(0, 0) {
                     Ok(raw) {
-                        let bs = copyBytes(raw.bytes())
-                        let ret = copyBytes(&bs)
-                        s.casTotalBytes += len(bs)
-                        s.casIndex.put(key, bs)
                         s.casHits += 1
-                        return Some(ret)
+                        return Some(copyBytes(raw.bytes()))
                     }
                     Err(_) {}
                 }
@@ -1033,11 +1004,23 @@ pub fn (s: mut &Store) casLookup(sourceSha256: &str): Option[[]byte] {
 
 pub fn (s: mut &Store) casStore(sourceSha256: &str, bytecode: &[byte]): Result[bool, str] {
     let key = strings.toLowerAscii(sourceSha256)
+    var existed = false
+    var prevSz = 0
+    let chkArgs = [sqlite.Value.Text(key.clone())]
+    match s.db.queryAll("SELECT size_bytes FROM bytecode_cas WHERE sha256 = ?", &chkArgs) {
+        Ok(rows) {
+            if rows.rowCount() > 0 {
+                existed = true
+                prevSz = match rows.int(0, 0) { Ok(v) { v } Err(_) { 0 } }
+            }
+        }
+        Err(_) {}
+    }
     let blob = strFromBytes(bytecode)
     let sz = len(bytecode)
     let now = time.unixSeconds()
     let args = [
-        sqlite.Value.Text(key.clone()),
+        sqlite.Value.Text(key),
         sqlite.Value.Bytes(blob),
         sqlite.Value.Int(sz),
         sqlite.Value.Int(now),
@@ -1046,14 +1029,8 @@ pub fn (s: mut &Store) casStore(sourceSha256: &str, bytecode: &[byte]): Result[b
         Ok(_) {}
         Err(e) { return Err("storage: casStore failed: " + e.toStr()) }
     }
-    var prevSz = 0
-    match s.casIndex.find(&key) {
-        Some(prev) { prevSz = len(prev) }
-        None {}
-    }
-    s.casTotalBytes -= prevSz
-    s.casIndex.put(key, copyBytes(bytecode))
-    s.casTotalBytes += sz
+    if !existed { s.casEntries += 1 }
+    s.casTotalBytes = s.casTotalBytes - prevSz + sz
     return Ok(true)
 }
 
@@ -1061,7 +1038,7 @@ pub fn (s: &Store) casStats(): CasStats {
     return CasStats{
         hits: s.casHits,
         misses: s.casMisses,
-        entries: s.casIndex.size(),
+        entries: s.casEntries,
         totalBytes: s.casTotalBytes,
     }
 }
