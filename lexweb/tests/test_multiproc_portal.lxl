@@ -233,10 +233,28 @@ fn waitForTabDomTextContains(
     return false
 }
 
+fn waitForTabScrollY(
+    app: mut &shell_ui.ShellApp, ui: mut &lexui.Ui, tabIdx: int, wantY: int, timeoutMs: int
+): bool {
+    let deadline = time.monotonicNs() + timeoutMs * 1000000
+    while time.monotonicNs() < deadline {
+        let nowMs = time.monotonicNs() / 1000000
+        let _n = shell_ui.pumpMultiProc(app, ui, nowMs)
+        if tabIdx >= 0 && tabIdx < len(app.tabs) {
+            let curY = int(app.tabs[tabIdx].page.scrollY + 0.5f)
+            if curY == wantY && app.tabs[tabIdx].pendingScrollToY <= 0.0f {
+                return true
+            }
+        }
+        let _sl = task.sleep(5, here())
+    }
+    return false
+}
+
 // ================================================================ 1. Live Multi-Process Supervision Tests
 
 fn testLiveMultiProcessSupervision() {
-    println("[1/3] Testing live multi-process supervision (distinct origins, PID swap, SIGKILL crash recovery, trim, 0 orphans)...")
+    println("[1/4] Testing live multi-process supervision (distinct origins, PID swap, SIGKILL crash recovery, trim, 0 orphans)...")
     task.scope(fn(sc: mut &task.Scope) {
         let lnA = match net.listen("127.0.0.1:0") {
             Ok(l) { l }
@@ -389,7 +407,7 @@ fn testLiveMultiProcessSupervision() {
 // ================================================================ 2. Site-Instance Same-Origin Process Sharing Tests
 
 fn testSameOriginSiteInstanceSharing() {
-    println("[2/3] Testing Site-Instance same-origin lexweb-tab process sharing, focus isolation, ref-counted close & crash recovery...")
+    println("[2/4] Testing Site-Instance same-origin lexweb-tab process sharing, focus isolation, ref-counted close & crash recovery...")
     task.scope(fn(sc: mut &task.Scope) {
         let lnA = match net.listen("127.0.0.1:0") {
             Ok(l) { l }
@@ -561,7 +579,145 @@ fn testSameOriginSiteInstanceSharing() {
     })
 }
 
-// ================================================================ 2. Cross-Portal Font / Image / Link Isolation
+// ================================================================ 3. Sleeping-Tab Eviction & Scroll-Preserving Wake
+
+fn testSleepingTabEvictionAndWake() {
+    println("[3/4] Testing sleeping-tab eviction (RAM-budget LRU, idle timeout, 0 wakeups, scroll/zoom/history wake)...")
+    task.scope(fn(sc: mut &task.Scope) {
+        let lnA = match net.listen("127.0.0.1:0") {
+            Ok(l) { l }
+            Err(e) { fail(&("sleep listen A: " + e.toStr())) }
+        }
+        let lnB = match net.listen("127.0.0.1:0") {
+            Ok(l) { l }
+            Err(e) { fail(&("sleep listen B: " + e.toStr())) }
+        }
+        let addrA = lnA.localAddr()
+        let addrB = lnB.localAddr()
+        let urlA1 = "http://" + addrA.clone() + "/"
+        let urlA2 = "http://" + addrA.clone() + "/page2"
+        let urlB1 = "http://" + addrB.clone() + "/"
+
+        sc.spawn(runAlphaServer, lnA)
+        sc.spawn(runBetaServer, lnB)
+
+        var ui = lexui.newHeadless()
+        shell_ui.initStyles(mut &ui)
+        var app = match shell_ui.newMultiProcShellApp(true, &"lexweb/corpus/warc", &":memory:", &"", true, true) {
+            Ok(a) { a }
+            Err(e) { fail(&("sleep newMultiProcShellApp: " + e)) }
+        }
+        let netPid = app.mp.netPid
+
+        // (a) Open Tab 0 on Origin A (with 2-entry history & 125% zoom) and Tab 1 on Origin B
+        shell_ui.navigateTab(mut &app, mut &ui, 0, &urlA1)
+        assertTrue(waitForTabTitle(mut &app, mut &ui, 0, &"Origin Alpha Page", 8000),
+                   "SLEEP: Tab 0 loaded Origin A /")
+        shell_ui.navigateTab(mut &app, mut &ui, 0, &urlA2)
+        assertTrue(waitForTabTitle(mut &app, mut &ui, 0, &"Alpha Page 2", 8000),
+                   "SLEEP: Tab 0 navigated to Origin A /page2")
+        shell_ui.setTabZoom(mut &app, mut &ui, 0, 125)
+        let histLenBefore = len(app.tabs[0].history)
+        let histIdxBefore = app.tabs[0].historyIdx
+
+        // Scroll Tab 0 to Y = 420 and verify scrollYPx syncs back to shell
+        let tab0Id = app.tabs[0].id
+        app.tabs[0].pendingScrollToY = -1.0f
+        let _sc0 = app.mp.sendTabCmd(tab0Id, proto.TCMD_SCROLL_TO, 420, 0, &"", &"")
+        assertTrue(waitForTabScrollY(mut &app, mut &ui, 0, 420, 5000),
+                   "SLEEP: Tab 0 scrollYPx=420 synced from lexweb-tab to shell")
+
+        let now0 = time.monotonicNs() / 1000000
+        let tab1Idx = shell_ui.openTab(mut &app, mut &ui, &urlB1, now0)
+        assertEqInt(tab1Idx, 1, "SLEEP: opened Tab 1 on Origin B")
+        assertTrue(waitForTabTitle(mut &app, mut &ui, 1, &"Origin Beta Page", 8000),
+                   "SLEEP: Tab 1 loaded Origin B")
+        let tab1Id = app.tabs[1].id
+
+        let pidA = app.mp.tabPid(tab0Id)
+        let pidB = app.mp.tabPid(tab1Id)
+        assertTrue(pidA > 0 && pidB > 0 && pidA != pidB, "SLEEP: two distinct live lexweb-tab PIDs")
+        assertEqInt(app.mp.liveWorkerCount(), 2, "SLEEP: 2 live workers before eviction")
+        let rssBefore = app.mp.totalWorkerRssKiB()
+        assertTrue(rssBefore > 0, "SLEEP: totalWorkerRssKiB() > 0 before eviction")
+        assertTrue(shm.pidRssKiB(pidA) > 0 && shm.pidRssKiB(pidB) > 0, "SLEEP: per-PID /proc/<pid>/statm RSS > 0")
+
+        // (b) Trigger RAM-budget LRU eviction on unfocused Tab 0 (Tab 1 stays active!)
+        app.tabRamBudgetKiB = 1024 // 1 MiB budget -> forces eviction of unfocused Tab 0
+        app.sleepBudgetGraceMs = 0
+        let evictNow = now0 + 500
+        let evicted = shell_ui.checkBackgroundTrim(mut &app, mut &ui, evictNow)
+        assertTrue(evicted >= 1, "SLEEP: RAM-budget checkBackgroundTrim evicted Tab 0")
+        assertTrue(app.tabs[0].sleeping, "SLEEP: Tab 0 transitioned to sleeping=true")
+        assertTrue(app.tabs[0].page.trimmedForBg, "SLEEP: sleeping Tab 0 shows trimmed/sleeping indicator")
+        assertEqInt(app.tabs[0].rssKiB, 0, "SLEEP: sleeping Tab 0 reports 0 KiB RSS")
+        assertTrue(!app.tabs[0].useExternalPortal, "SLEEP: sleeping Tab 0 unmounted portal")
+        assertTrue(waitForPidGone(pidA, 2000), "SLEEP: old Tab 0 lexweb-tab PID terminated and reaped")
+        assertEqInt(app.mp.liveWorkerCount(), 1, "SLEEP: liveWorkerCount dropped 2 -> 1")
+        let rssAfter = app.mp.totalWorkerRssKiB()
+        assertTrue(rssAfter > 0 && rssAfter < rssBefore,
+                   "SLEEP: totalWorkerRssKiB dropped cleanly (" + intToStr(rssBefore) + " -> " + intToStr(rssAfter) + " KiB)")
+        assertTrue(!app.tabs[1].sleeping && pidExists(pidB) && app.mp.tabPid(tab1Id) == pidB,
+                   "SLEEP: active Tab 1 untouched and alive during RAM-budget eviction")
+        assertEqInt(shell_ui.nextWakeupMs(&app, evictNow), -1,
+                    "SLEEP: nextWakeupMs == -1 when all background tabs are sleeping (0 wakeups/s!)")
+
+        // Render one frame to confirm sleeping [Z] badge renders cleanly without panic
+        shell_ui.renderFrame(mut &ui, mut &app, evictNow)
+        let _cfS = ui.commitFrame()
+        let _dwS = ui.takeDownstreamBytes()
+
+        // (c) Switch back to sleeping Tab 0 -> wakes seamlessly with fresh PID, URL, title, history, zoom & scrollY=420!
+        app.tabRamBudgetKiB = 262144 // Restore 256 MiB budget before waking
+        app.sleepBudgetGraceMs = 10000
+        let wakeNow = evictNow + 1000
+        shell_ui.switchTab(mut &app, mut &ui, 0, wakeNow)
+        assertTrue(!app.tabs[0].sleeping, "SLEEP: switchTab cleared sleeping=false on Tab 0")
+        assertTrue(waitForTabTitle(mut &app, mut &ui, 0, &"Alpha Page 2", 8000),
+                   "SLEEP: woken Tab 0 reloaded Alpha Page 2")
+        let pidA2 = app.mp.tabPid(tab0Id)
+        assertTrue(pidA2 > 0 && pidA2 != pidA && pidA2 != pidB,
+                   "SLEEP: woken Tab 0 spawned a fresh lexweb-tab PID")
+        assertEqInt(app.mp.liveWorkerCount(), 2, "SLEEP: liveWorkerCount restored to 2 after wake")
+        assertEqStr(&app.tabs[0].page.url, &urlA2, "SLEEP: woken Tab 0 preserved URL")
+        assertEqInt(len(app.tabs[0].history), histLenBefore, "SLEEP: woken Tab 0 preserved history length")
+        assertEqInt(app.tabs[0].historyIdx, histIdxBefore, "SLEEP: woken Tab 0 preserved historyIdx")
+        assertEqInt(app.tabs[0].zoomPct, 125, "SLEEP: woken Tab 0 preserved zoomPct=125")
+        assertTrue(waitForTabScrollY(mut &app, mut &ui, 0, 420, 5000),
+                   "SLEEP: woken Tab 0 restored scrollY == 420 via TCMD_SCROLL_TO")
+
+        // (d) Idle-timeout sleep: Tab 1 (now unfocused at wakeNow) soft-trims at 30s, then sleeps at sleepIdleMs!
+        app.sleepIdleMs = 60000
+        let wBeforeTrim = shell_ui.nextWakeupMs(&app, wakeNow)
+        assertTrue(wBeforeTrim > 0 && wBeforeTrim <= 30000,
+                   "SLEEP: nextWakeupMs schedules 30s soft-trim deadline for unfocused Tab 1")
+        let trimN = shell_ui.checkBackgroundTrim(mut &app, mut &ui, wakeNow + 31000)
+        assertEqInt(trimN, 1, "SLEEP: Tab 1 soft-trimmed at 31s")
+        assertTrue(waitForTabTrimmed(mut &app, mut &ui, 1, true, 5000), "SLEEP: Tab 1 acknowledged soft trim")
+        assertTrue(!app.tabs[1].sleeping, "SLEEP: Tab 1 still alive (not hard-slept) at 31s")
+
+        let wBeforeSleep = shell_ui.nextWakeupMs(&app, wakeNow + 31000)
+        assertTrue(wBeforeSleep > 0 && wBeforeSleep <= 29000,
+                   "SLEEP: nextWakeupMs schedules exact sleepIdleMs deadline after soft trim")
+        let sleepN = shell_ui.checkBackgroundTrim(mut &app, mut &ui, wakeNow + 61000)
+        assertEqInt(sleepN, 1, "SLEEP: Tab 1 hard-slept once idle >= sleepIdleMs")
+        assertTrue(app.tabs[1].sleeping, "SLEEP: Tab 1 transitioned to sleeping=true on idle timeout")
+        assertTrue(waitForPidGone(pidB, 2000), "SLEEP: idle-slept Tab 1 lexweb-tab PID reaped")
+        assertEqInt(app.mp.liveWorkerCount(), 1, "SLEEP: liveWorkerCount dropped to 1 after idle sleep")
+        assertEqInt(shell_ui.nextWakeupMs(&app, wakeNow + 61000), -1,
+                    "SLEEP: nextWakeupMs == -1 after idle sleep (0.00 quiescent wakeups/s!)")
+
+        // (e) Clean shutdown -> 0 orphan processes!
+        shell_ui.shutdownMultiProc(mut &app)
+        assertTrue(waitForPidGone(pidA2, 3000), "SLEEP: woken Tab 0 worker reaped on shutdown")
+        assertTrue(waitForPidGone(netPid, 3000), "SLEEP: lexweb-net reaped on shutdown")
+
+        sendQuitSignal(&addrA)
+        sendQuitSignal(&addrB)
+    })
+}
+
+// ================================================================ 4. Cross-Portal Font / Image / Link Isolation
 
 fn noopModal(_m: plat_types.SurfaceMetrics) {}
 
@@ -630,7 +786,7 @@ fn pumpHostWire(
 }
 
 fn testCrossPortalResourceIsolation() {
-    println("[3/3] Testing lexui-host cross-portal font, image, and link ID isolation...")
+    println("[4/4] Testing lexui-host cross-portal font, image, and link ID isolation...")
     let ttfBytes = findTestTtf()
     assertTrue(len(&ttfBytes) > 256, "system TTF available for portal font isolation check")
 
@@ -749,6 +905,7 @@ fn testCrossPortalResourceIsolation() {
 fn main() {
     testLiveMultiProcessSupervision()
     testSameOriginSiteInstanceSharing()
+    testSleepingTabEvictionAndWake()
     testCrossPortalResourceIsolation()
     if FAILURES > 0 {
         fail(&("completed with " + intToStr(FAILURES) + " failure(s) out of " + intToStr(CHECKS) + " checks"))
