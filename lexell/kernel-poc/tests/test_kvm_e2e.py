@@ -5830,6 +5830,72 @@ def test_gate_resmgr(tmpdir: Path, kbuild: Path) -> None:
     print(f"  PASS Gate RESMGR (Live KVM): /dev/lexres_test open+fstat+rw+ioctl+poll+epoll+cross-core-ap+cleanup OK, live_pages={live_pages} (== 22), elapsed={elapsed_s:.2f}s")
 
 
+def test_gate_ipv6(tmpdir: Path, kbuild: Path) -> None:
+    """Live 2-vCPU KVM Gate IPV6: AF_INET6 + dual-stack [::] + IPV6_V6ONLY + UDP6 + cross-core epoll + 0 leaks."""
+    print("[Gate IPV6] Running live 2-vCPU KVM AF_INET6 + dual-stack + cross-core loopback test...")
+    musl_gcc = shutil.which("musl-gcc")
+    if not musl_gcc:
+        raise RuntimeError("musl-gcc not found for Gate IPV6")
+
+    work = tmpdir / "gate_ipv6"
+    work.mkdir(parents=True, exist_ok=True)
+    elf_path = work / "phase_ipv6_test.elf"
+    run_checked([
+        musl_gcc, "-static", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+        str(KERNEL_POC / "userspace" / "phase_ipv6_test.c"),
+        "-o", str(elf_path),
+    ])
+
+    iso_root = work / "iso_root"
+    shutil.copytree(kbuild / "iso_root", iso_root)
+    shutil.copy2(elf_path, iso_root / "boot" / "hello_wc_musl.elf")
+    (iso_root / "boot" / "limine.conf").write_text(
+        "timeout: 0\nserial: yes\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/hello_wc_musl.elf\n"
+    )
+    iso_path = work / "kernel.iso"
+    build_limine_iso(iso_root, iso_path)
+    disk_path = work / "nvm.img"
+    disk_path.write_bytes(b"\x00" * (2 * 1024 * 1024))
+
+    t_start = time.monotonic()
+    rc, log = run_qemu_iso(
+        iso_path,
+        disk_path,
+        timeout=90,
+        smp=2,
+        extra_args=["-netdev", "user,id=n0", "-device", "virtio-net-pci,netdev=n0,disable-legacy=on"],
+    )
+    elapsed_s = time.monotonic() - t_start
+    if rc != 33:
+        raise RuntimeError(f"Gate IPV6 QEMU exited with status {rc} (expected 33)\n{log}")
+    for marker in (
+        "[core 0] virtio-net-pci online (ip=10.0.2.15)",
+        "[ipv6_test] PASS Test 1: native [::1] TCP + getsockname/getpeername + IPPROTO_IPV6 sockopts",
+        "[ipv6_test] PASS Test 2 & 3: dual-stack [::] (IPv4 ::ffff:127.0.0.1 + [::1]) & IPV6_V6ONLY=1",
+        "[ipv6_test] PASS Test 4: AF_INET6 UDP loopback, dual-stack IPv4->IPv6 UDP & sendmsg/recvmsg",
+        "[ipv6_test] PASS Test 5: 2-vCPU cross-core [::1] + dual-stack TCP loopback + epoll_wait (4 KiB x2)",
+        "GATE IPV6 PASS: AF_INET6 + dual-stack + V6ONLY + UDP6 + 2-vCPU cross-core epoll OK",
+        "[core 0] process exited cleanly with status 0",
+    ):
+        if marker not in log:
+            raise RuntimeError(f"Missing marker {marker!r} in Gate IPV6 log:\n{log}")
+    tel = re.search(
+        r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)",
+        log,
+        re.MULTILINE,
+    )
+    if not tel:
+        raise RuntimeError(f"Missing telemetry line in Gate IPV6 log:\n{log}")
+    live_pages = int(tel.group(5))
+    if live_pages != 58:
+        raise RuntimeError(f"Gate IPV6 leaked physical frames! Expected live_pages == 58, got {live_pages}\n{log}")
+    print(f"  PASS Gate IPV6 (Live 2-vCPU KVM): AF_INET6 + dual-stack + V6ONLY + UDP6 + cross-core epoll OK, live_pages={live_pages} (== 58), elapsed={elapsed_s:.2f}s")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="LexellKernel live QEMU/KVM E2E verification suite")
     ap.add_argument(
@@ -5935,6 +6001,8 @@ def main() -> int:
             test_gate_smp72(tmpdir, kbuild)
         if want("resmgr"):
             test_gate_resmgr(tmpdir, kbuild)
+        if want("ipv6"):
+            test_gate_ipv6(tmpdir, kbuild)
 
     if not had_build_dir and (KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")

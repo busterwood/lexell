@@ -1497,6 +1497,7 @@ fn wakeNetRecvWaiter(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sockIdx: int
         var kind = 0
         var va1: u64 = 0
         var va2: u64 = 0
+        var va3: u64 = 0
         var mlen: u32 = 0
         match core.tcbPtrRo(t)[0].state {
             tcb.TaskState.Waiting {
@@ -1505,7 +1506,7 @@ fn wakeNetRecvWaiter(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sockIdx: int
                         if int(s) == sockIdx { kind = 1; va1 = bVa; mlen = l }
                     }
                     tcb.SyscallCont.WaitNetRecvFrom(s, bVa, l, aVa, alVa) {
-                        if int(s) == sockIdx { kind = 2; va1 = bVa; va2 = aVa; mlen = l }
+                        if int(s) == sockIdx { kind = 2; va1 = bVa; va2 = aVa; va3 = alVa; mlen = l }
                     }
                     else {}
                 }
@@ -1522,7 +1523,7 @@ fn wakeNetRecvWaiter(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sockIdx: int
             }
         } else if kind == 2 {
             let cr3 = core.tcbPtrRo(t)[0].regs.cr3
-            let got = syscall_net.proxySockRecvFrom(core, pm, cr3, sockIdx, va1, u64(mlen), false, va2, 0)
+            let got = syscall_net.proxySockRecvFrom(core, pm, cr3, sockIdx, va1, u64(mlen), false, va2, va3)
             if got != ~u64(10) {
                 core.tcbPtr(t)[0].cont     = tcb.SyscallCont.None
                 core.tcbPtr(t)[0].regs.rax = got
@@ -2504,15 +2505,22 @@ fn handleFdProxySockAsyncOp(
             let fd = int(fdOrResId)
             addrLenArg = u64(lenOrFlags)
             let fdFlags = byte(arg2 & 0xff)
+            let relV6 = ((arg2 >> 8) & 1) != 0
+            let relV6Only = ((arg2 >> 9) & 1) != 0
             let epC = byte((arg2 >> 16) & 0xff)
             let epRaw = (arg2 >> 32) & 0xffff_ffff
             let lSlot = int(arg3 & 0xffff)
             isNonBlk = (fdFlags & tcb.FD_FLAG_NONBLOCK) != 0
-            sIdx = core.net.allocSocketWithKind(mut &core.pool, pm, net.SOCK_KIND_TCP)
+            sIdx = if relV6 {
+                core.net.allocSocketV6(mut &core.pool, pm, net.SOCK_KIND_TCP)
+            } else {
+                core.net.allocSocketWithKind(mut &core.pool, pm, net.SOCK_KIND_TCP)
+            }
             if sIdx < 0 {
                 sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, ~u64(22), 0)
                 return
             }
+            if relV6 && relV6Only { core.net.setSockV6Only(sIdx, true) }
             if isNonBlk { core.net.sockPtr(sIdx)[0].sockFlags |= net.SOCK_F_NONBLOCK }
             let tw = ring.makeFdTarget(1, tcb.FD_SOCKET, core.coreId, u32(sIdx))
             let _uRel = core.setTgidFd(pm, lSlot, fd, tw, fdFlags, 0)
@@ -5263,6 +5271,7 @@ fn handleFdProxyAckMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm:
 
 fn handleLoopbackConnMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch.PhysMapper, msg: ring.KernelMsg) {
     let isAck = msg.payload[0]
+    let connIsV6 = msg.payload[1] != 0
     let cSock = ring.getU16LE(&msg.payload, 2)
     let lSock = ring.getU16LE(&msg.payload, 4)
     let port  = ring.getU16LE(&msg.payload, 6)
@@ -5276,31 +5285,70 @@ fn handleLoopbackConnMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, p
         var chGen: u16 = 0
         var chRx: u64 = 0
         if li < core.net.sockLoopEnd() && core.net.sockPtrRo(li)[0].state == net.SOCK_LISTEN {
-            childIdx = core.net.allocSocketWithKind(mut &core.pool, pm, net.SOCK_KIND_TCP)
+            let lIsV6   = core.net.isIpv6Sock(li)
+            let lV6Only = core.net.isV6Only(li)
+            var compat  = true
+            if connIsV6 {
+                if !lIsV6 {
+                    compat = false
+                } else if core.net.hasSockExt(li) {
+                    let lip6 = core.net.sockExtPtrRo(li)[0].localIp6
+                    if !lip6.isUnspecified() && !lip6.isLoopback() && !core.net.isLocalIpv6(lip6) {
+                        compat = false
+                    }
+                }
+            } else if lIsV6 {
+                if lV6Only {
+                    compat = false
+                } else if core.net.hasSockExt(li) {
+                    let lip6 = core.net.sockExtPtrRo(li)[0].localIp6
+                    if !lip6.isUnspecified() && !(lip6.isV4Mapped() && (lip6.toV4() == net.LOOPBACK_IP || lip6.toV4() == core.net.guestIp)) {
+                        compat = false
+                    }
+                }
+            }
+            if compat {
+                childIdx = if lIsV6 {
+                    core.net.allocSocketV6(mut &core.pool, pm, net.SOCK_KIND_TCP)
+                } else {
+                    core.net.allocSocketWithKind(mut &core.pool, pm, net.SOCK_KIND_TCP)
+                }
+            }
             if childIdx >= 0 {
                 chRx = core.net.ensureRxBuf(mut &core.pool, pm, childIdx)
-                let ch = core.net.sockPtr(childIdx)
-                chGen                = ch[0].ackTick
-                ch[0].state        = net.SOCK_ESTABLISHED
-                ch[0].listenParent = lSock
-                ch[0].accepted     = false
-                ch[0].isLoopback   = true
-                ch[0].peerCore     = msg.senderCore
-                ch[0].peerSock     = cSock
-                ch[0].zcLen        = cGen
-                ch[0].zcPhys       = cRx
-                ch[0].localIp      = net.LOOPBACK_IP
-                ch[0].localPort    = port
-                ch[0].remoteIp     = net.LOOPBACK_IP
-                ch[0].remotePort   = if cLocalPort != 0 { cLocalPort } else { port }
-                ch[0].sndWriteSeq  = u32(0)
-                ch[0].sndUna       = u32(0)
-                ch[0].rcvNxt       = u32(0)
+                if true {
+                    let ch = core.net.sockPtr(childIdx)
+                    chGen                = ch[0].ackTick
+                    ch[0].state        = net.SOCK_ESTABLISHED
+                    ch[0].listenParent = lSock
+                    ch[0].accepted     = false
+                    ch[0].isLoopback   = true
+                    ch[0].peerCore     = msg.senderCore
+                    ch[0].peerSock     = cSock
+                    ch[0].zcLen        = cGen
+                    ch[0].zcPhys       = cRx
+                    ch[0].localIp      = if connIsV6 { u32(0) } else { net.LOOPBACK_IP }
+                    ch[0].localPort    = port
+                    ch[0].remoteIp     = if connIsV6 { u32(0) } else { net.LOOPBACK_IP }
+                    ch[0].remotePort   = if cLocalPort != 0 { cLocalPort } else { port }
+                    if lIsV6 && connIsV6 {
+                        ch[0].sockFlags = ch[0].sockFlags | net.SOCK_F_IPV6_WIRE
+                    }
+                    ch[0].sndWriteSeq  = u32(0)
+                    ch[0].sndUna       = u32(0)
+                    ch[0].rcvNxt       = u32(0)
+                }
+                if lIsV6 && core.net.hasSockExt(childIdx) {
+                    let addr6 = if connIsV6 { net.ipv6Loopback() } else { net.ipv6FromV4(net.LOOPBACK_IP) }
+                    core.net.sockExtPtr(childIdx)[0].localIp6  = addr6
+                    core.net.sockExtPtr(childIdx)[0].remoteIp6 = addr6
+                }
                 ok = true
             }
         }
         var ackP: [48]byte = [0; 48]
         ackP[0] = if ok { byte(1) } else { byte(2) }
+        ackP[1] = msg.payload[1]
         ring.putU16LE(mut &ackP, 2, cSock)
         ring.putU16LE(mut &ackP, 4, if ok { u16(childIdx) } else { u16(0) })
         ring.putU16LE(mut &ackP, 6, port)
@@ -5331,19 +5379,29 @@ fn handleLoopbackConnMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, p
             return
         }
         if isAck == 1 {
-            let cl = core.net.sockPtr(ci)
-            cl[0].state      = net.SOCK_ESTABLISHED
-            cl[0].isLoopback = true
-            cl[0].peerCore   = msg.senderCore
-            cl[0].peerSock   = lSock
-            cl[0].zcLen      = chGen
-            cl[0].zcPhys     = chRx
-            cl[0].localIp    = net.LOOPBACK_IP
-            cl[0].remoteIp   = net.LOOPBACK_IP
-            cl[0].remotePort = port
-            cl[0].sndWriteSeq = u32(0)
-            cl[0].sndUna      = u32(0)
-            cl[0].rcvNxt      = u32(0)
+            if true {
+                let cl = core.net.sockPtr(ci)
+                cl[0].state      = net.SOCK_ESTABLISHED
+                cl[0].isLoopback = true
+                cl[0].peerCore   = msg.senderCore
+                cl[0].peerSock   = lSock
+                cl[0].zcLen      = chGen
+                cl[0].zcPhys     = chRx
+                cl[0].localIp    = if connIsV6 { u32(0) } else { net.LOOPBACK_IP }
+                cl[0].remoteIp   = if connIsV6 { u32(0) } else { net.LOOPBACK_IP }
+                cl[0].remotePort = port
+                if connIsV6 {
+                    cl[0].sockFlags = cl[0].sockFlags | net.SOCK_F_IPV6_WIRE
+                }
+                cl[0].sndWriteSeq = u32(0)
+                cl[0].sndUna      = u32(0)
+                cl[0].rcvNxt      = u32(0)
+            }
+            if core.net.isIpv6Sock(ci) && core.net.hasSockExt(ci) {
+                let addr6 = if connIsV6 { net.ipv6Loopback() } else { net.ipv6FromV4(net.LOOPBACK_IP) }
+                core.net.sockExtPtr(ci)[0].localIp6  = addr6
+                core.net.sockExtPtr(ci)[0].remoteIp6 = addr6
+            }
             fdops.notifySocketEpoll(core, pm, ci)
             wakeNetConnectWaiter(core, cSock, 0)
         } else {
