@@ -165,6 +165,15 @@ pub fn addResourceRefByKind(core: mut &tcb.CoreLocal, kind: byte, targetIdx: u16
         core.pipes[pIdx].writers += 1
     } else if kind == tcb.FD_SOCKET {
         let sIdx = int(targetIdx)
+        if sIdx >= 0 && sIdx < core.net.sockLoopEnd() && core.net.sockPtrRo(sIdx)[0].state == net.SOCK_MIGRATED {
+            let mRo = core.net.sockPtrRo(sIdx)[0]
+            let _af = core.pushPeerMsg(mRo.migTargetCore(), ring.KernelMsg.fdProxyReq(core.coreId, ring.FdProxyReqCmd{
+                cr3: 0, arg1: 0, arg2: 0, arg3: 0,
+                seq: 0, fdOrResId: u32(mRo.migTargetSock()), lenOrFlags: u32(tcb.FD_SOCKET), callerSlot: 0, fdOp: ring.FD_OP_ADD_REF
+            }))
+            core.sockMigForwards += 1
+            return
+        }
         core.net.addSocketRef(sIdx)
     } else if kind == tcb.FD_EPOLL {
         let eIdx = int(targetIdx)
@@ -369,7 +378,26 @@ fn popNextUnixAuxFd(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, q: mut &[u64]
 fn closeSocketResource(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int, auxQ: mut &[u64], qt: mut &int) {
     if sIdx < core.net.sockLoopEnd() {
         let ro = core.net.sockPtrRo(sIdx)[0]
+        if ro.state == net.SOCK_MIGRATED {
+            let _cf = core.pushPeerMsg(ro.migTargetCore(), ring.KernelMsg.fdProxyReq(core.coreId, ring.FdProxyReqCmd{
+                cr3: 0, arg1: 0, arg2: 0, arg3: 0,
+                seq: 0, fdOrResId: u32(ro.migTargetSock()), lenOrFlags: u32(tcb.FD_SOCKET), callerSlot: 0, fdOp: ring.FD_OP_CLOSE_RES
+            }))
+            core.sockMigForwards += 1
+            return
+        }
         if ro.refCount <= 1 {
+            if ro.isLoopback && ro.sockKind == net.SOCK_KIND_TCP && (ro.sockFlags & net.SOCK_F_MIGRATING) != 0 &&
+               ro.migTargetSock() != net.SOCK_NONE && ro.migTargetCore() != core.coreId {
+                var ap: [48]byte = [0; 48]
+                ap[0] = ring.SOCK_MIG_ABORT
+                ring.putU16LE(mut &ap, 2, ro.migTargetSock())
+                ring.putU16LE(mut &ap, 4, ro.migTargetGen())
+                let _ab = core.pushPeerMsg(ro.migTargetCore(), ring.msgWithPayload(ring.OP_SOCK_MIGRATE, core.coreId, byte(6), ap))
+                core.net.sockPtr(sIdx)[0].setMigTarget(byte(0), net.SOCK_NONE, u16(0))
+            }
+            let isForeignRx = ro.isLoopback && ro.sockKind == net.SOCK_KIND_TCP && (ro.migFlags() & net.MIG_F_FOREIGN_RX_POOL) != 0
+            let rxOrigCore = if isForeignRx { ro.migRxOrigCore() } else { core.coreId }
             if ro.waitHead.hasWatchers() {
                 var wh = ro.waitHead
                 core.waitHeadUnlinkAll(pm, mut &wh, ring.WH_OBJ_SOCK, u16(sIdx))
@@ -440,9 +468,17 @@ fn closeSocketResource(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int,
                     fp[0] = byte(0)
                     ring.putU16LE(mut &fp, 2, ro.peerSock)
                     ring.putU16LE(mut &fp, 4, ro.zcLen)
+                    if defRx != 0 && isForeignRx { fp[6] = rxOrigCore + 1 }
                     ring.putU64LE(mut &fp, 8, defRx)
                     let _ = core.pushPeerMsg(ro.peerCore, ring.msgWithPayloadMuxUrgent(ring.OP_LOOPBACK_FIN, core.coreId, byte(16), fp))
                 }
+            } else if isForeignRx && core.net.sockPtrRo(sIdx)[0].rxBufPhys != 0 {
+                let fRx = core.net.sockPtrRo(sIdx)[0].rxBufPhys
+                core.net.sockPtr(sIdx)[0].rxBufPhys = u64(0)
+                var rp: [48]byte = [0; 48]
+                rp[0] = byte(3)
+                ring.putU64LE(mut &rp, 8, fRx)
+                let _ = core.pushPeerMsg(rxOrigCore, ring.msgWithPayload(ring.OP_LOOPBACK_FIN, core.coreId, byte(16), rp))
             }
             if ro.sockKind == net.SOCK_KIND_UNIX { detachUnixAuxToQ(core, sIdx, auxQ, qt) }
         }
@@ -1040,6 +1076,9 @@ pub fn fdPollEventsByRes(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, ki
         if st == net.SOCK_FREE {
             return POLLERR
         }
+        if st == net.SOCK_MIGRATED || st == net.SOCK_MIG_RESERVED {
+            return 0
+        }
         if st == net.SOCK_LISTEN {
             return if core.net.findReadyChild(sIdx) >= 0 { POLLIN } else { 0 }
         }
@@ -1061,17 +1100,19 @@ pub fn fdPollEventsByRes(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, ki
         } else if sp[0].sockKind == net.SOCK_KIND_UDP || sp[0].sockKind == net.SOCK_KIND_NETLINK || sp[0].sockKind == net.SOCK_KIND_RAW {
             ev |= POLLOUT | POLLWRNORM
         } else if st == net.SOCK_ESTABLISHED || st == net.SOCK_CLOSE_WAIT {
-            if sp[0].sockKind == net.SOCK_KIND_UNIX || sp[0].isLoopback {
-                if sp[0].peerCore != 0xff {
-                    ev |= POLLOUT | POLLWRNORM
-                } else if sp[0].peerSock != net.SOCK_NONE && int(sp[0].peerSock) < core.net.sockLoopEnd() {
-                    let pp = core.net.sockPtrRo(int(sp[0].peerSock))
-                    if (pp[0].rxTail -% pp[0].rxHead) < u32(net.SOCK_BUF_SIZE) && (pp[0].sockKind != net.SOCK_KIND_UNIX || pp[0].reusePort == 0 || pp[0].udpMsgLen < 64) {
+            if (sp[0].sockFlags & net.SOCK_F_MIGRATING) == 0 {
+                if sp[0].sockKind == net.SOCK_KIND_UNIX || sp[0].isLoopback {
+                    if sp[0].peerCore != 0xff {
                         ev |= POLLOUT | POLLWRNORM
+                    } else if sp[0].peerSock != net.SOCK_NONE && int(sp[0].peerSock) < core.net.sockLoopEnd() {
+                        let pp = core.net.sockPtrRo(int(sp[0].peerSock))
+                        if (pp[0].rxTail -% pp[0].rxHead) < u32(net.SOCK_BUF_SIZE) && (pp[0].sockKind != net.SOCK_KIND_UNIX || pp[0].reusePort == 0 || pp[0].udpMsgLen < 64) {
+                            ev |= POLLOUT | POLLWRNORM
+                        }
                     }
+                } else if (sp[0].sndWriteSeq -% sp[0].sndUna) < u32(net.SOCK_BUF_SIZE) {
+                    ev |= POLLOUT | POLLWRNORM
                 }
-            } else if (sp[0].sndWriteSeq -% sp[0].sndUna) < u32(net.SOCK_BUF_SIZE) {
-                ev |= POLLOUT | POLLWRNORM
             }
         }
         return ev
@@ -3947,6 +3988,7 @@ fn sendfileWriteSocketChunk(
         return -22 // -EINVAL for datagram/seqpacket
     }
     if (ro.sockFlags & net.SOCK_F_SHUT_WR) != 0 { return -32 }
+    if (ro.sockFlags & net.SOCK_F_MIGRATING) != 0 { return -11 }
     if (ro.sockKind == net.SOCK_KIND_UNIX || ro.isLoopback) && ro.peerCore != byte(0xff) {
         if ro.state == net.SOCK_CLOSED || ro.state == net.SOCK_FREE { return -32 }
         if ro.state != net.SOCK_ESTABLISHED && ro.state != net.SOCK_CLOSE_WAIT { return -107 }

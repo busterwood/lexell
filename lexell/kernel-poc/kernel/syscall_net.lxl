@@ -2652,6 +2652,8 @@ pub fn sockShutdownCore(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int
             let _u6 = core.pushPeerMsg(ro.peerCore, ring.msgWithPayloadMuxUrgent(ring.OP_LOOPBACK_FIN, core.coreId, byte(16), fp))
         } else {
             var defRx: u64 = 0
+            let isForeignRx = ro.isLoopback && ro.sockKind == net.SOCK_KIND_TCP && (ro.migFlags() & net.MIG_F_FOREIGN_RX_POOL) != 0
+            let rxOrigCore = if isForeignRx { ro.migRxOrigCore() } else { core.coreId }
             if ro.sockKind == net.SOCK_KIND_TCP && ro.isLoopback {
                 defRx = core.net.sockPtrRo(sIdx)[0].rxBufPhys
                 core.net.sockPtr(sIdx)[0].rxBufPhys = u64(0)
@@ -2660,6 +2662,7 @@ pub fn sockShutdownCore(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int
             fp[0] = byte(0)
             ring.putU16LE(mut &fp, 2, ro.peerSock)
             ring.putU16LE(mut &fp, 4, ro.zcLen)
+            if defRx != 0 && isForeignRx { fp[6] = rxOrigCore + 1 }
             ring.putU64LE(mut &fp, 8, defRx)
             let _u6 = core.pushPeerMsg(ro.peerCore, ring.msgWithPayloadMuxUrgent(ring.OP_LOOPBACK_FIN, core.coreId, byte(16), fp))
         }
@@ -2859,12 +2862,31 @@ fn sendLoopbackSliceCrossCore(
     return i32(step)
 }
 
+pub fn flushLoopbackCreditIfNeeded(core: mut &tcb.CoreLocal, sockIdx: int) {
+    if sockIdx < 0 || sockIdx >= core.net.sockLoopEnd() { return }
+    let ro = core.net.sockPtrRo(sockIdx)[0]
+    if !ro.isLoopback || ro.peerCore == byte(0xff) || ro.peerSock == net.SOCK_NONE { return }
+    if (ro.sockFlags & net.SOCK_F_MIGRATING) != 0 { return }
+    if ro.rcvNxt >= u32(16384) {
+        let credit = ro.rcvNxt
+        core.net.sockPtr(sockIdx)[0].rcvNxt = u32(0)
+        var fp: [48]byte = [0; 48]
+        fp[0] = byte(2)
+        ring.putU16LE(mut &fp, 2, ro.peerSock)
+        ring.putU16LE(mut &fp, 4, ro.zcLen)
+        ring.putU32LE(mut &fp, 8, credit)
+        let fl = if credit >= u32(8192) { ring.MSG_F_MUX_URGENT } else { byte(0) }
+        let _uCr = core.pushPeerMsg(ro.peerCore, ring.msgWithPayloadFlags(ring.OP_LOOPBACK_FIN, core.coreId, fl, byte(12), fp))
+    }
+}
+
 fn maybeSendLoopbackCredit(core: mut &tcb.CoreLocal, sockIdx: int, consumed: u32) {
     if consumed == 0 || sockIdx < 0 || sockIdx >= core.net.sockLoopEnd() { return }
     let ro = core.net.sockPtrRo(sockIdx)[0]
     if !ro.isLoopback || ro.peerCore == byte(0xff) || ro.peerSock == net.SOCK_NONE { return }
     let sp = core.net.sockPtr(sockIdx)
     sp[0].rcvNxt = sp[0].rcvNxt +% consumed
+    if (ro.sockFlags & net.SOCK_F_MIGRATING) != 0 { return }
     if sp[0].rcvNxt >= u32(16384) {
         let credit = sp[0].rcvNxt
         sp[0].rcvNxt = u32(0)
@@ -2882,6 +2904,7 @@ fn queueDataOrCrossCore(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sockIdx: 
     if sockIdx >= 0 && sockIdx < core.net.sockLoopEnd() {
         let ro = core.net.sockPtrRo(sockIdx)[0]
         if (ro.sockFlags & net.SOCK_F_SHUT_WR) != 0 { return -32 }
+        if (ro.sockFlags & net.SOCK_F_MIGRATING) != 0 { return -11 }
         if (ro.sockKind == net.SOCK_KIND_UNIX || ro.isLoopback) && ro.peerCore != byte(0xff) {
             if ro.state == net.SOCK_CLOSED || ro.state == net.SOCK_FREE { return -32 }
             if ro.state != net.SOCK_ESTABLISHED && ro.state != net.SOCK_CLOSE_WAIT { return -107 }
@@ -2952,6 +2975,7 @@ fn tcpWriteCrossCoreLoopback(
     count: u64
 ): u64 {
     let ro = core.net.sockPtrRo(sockIdx)[0]
+    if (ro.sockFlags & net.SOCK_F_MIGRATING) != 0 { return ~u64(10) }
     if ro.state == net.SOCK_CLOSED || ro.state == net.SOCK_FREE { return ~u64(31) }
     if ro.state != net.SOCK_ESTABLISHED && ro.state != net.SOCK_CLOSE_WAIT { return ~u64(106) }
     if ro.peerSock == net.SOCK_NONE { return ~u64(31) }
@@ -3029,6 +3053,7 @@ fn tcpWriteKbuf(
     if sockIdx >= 0 && sockIdx < core.net.sockLoopEnd() {
         let ro = core.net.sockPtrRo(sockIdx)[0]
         if (ro.sockFlags & net.SOCK_F_SHUT_WR) != 0 { return ~u64(31) }
+        if (ro.sockFlags & net.SOCK_F_MIGRATING) != 0 { return ~u64(10) }
         if (ro.sockKind == net.SOCK_KIND_UNIX || ro.isLoopback) && ro.peerCore != byte(0xff) {
             return tcpWriteCrossCoreLoopback(core, pm, cr3, sockIdx, userVa, count)
         }
@@ -3362,6 +3387,9 @@ pub fn trySocketWriteOrPark(
         return Some(0)
     }
     recordLocalSockOwner(core, sockIdx, idx)
+    if core.net.sockPtrRo(sockIdx)[0].isLoopback && core.net.sockPtrRo(sockIdx)[0].sockKind == net.SOCK_KIND_TCP {
+        core.net.sockPtr(sockIdx)[0].resetMigStreak()
+    }
     let cr3 = core.tcbPtr(idx)[0].regs.cr3
     let res = if kind == net.SOCK_KIND_UDP {
         socketWriteUdpFromUser(core, pm, cr3, sockIdx, userVa, count)
@@ -3591,6 +3619,9 @@ pub fn trySocketReadOrPark(
         return Some(0)
     }
     recordLocalSockOwner(core, sockIdx, idx)
+    if core.net.sockPtrRo(sockIdx)[0].isLoopback && core.net.sockPtrRo(sockIdx)[0].sockKind == net.SOCK_KIND_TCP {
+        core.net.sockPtr(sockIdx)[0].resetMigStreak()
+    }
     if core.net.ready {
         let _u13 = core.net.poll(mut &core.pool, pm)
     }
@@ -5908,7 +5939,7 @@ pub fn tryFastLoopbackWriteV(
     if sockIdx < 0 || sockIdx >= core.net.sockLoopEnd() { return None }
     let ro = core.net.sockPtrRo(sockIdx)[0]
     let cnt = if iovCnt > 64 { 64 } else { iovCnt }
-    if ro.sockKind != net.SOCK_KIND_TCP || !ro.isLoopback || (ro.sockFlags & net.SOCK_F_SHUT_WR) != 0 ||
+    if ro.sockKind != net.SOCK_KIND_TCP || !ro.isLoopback || (ro.sockFlags & (net.SOCK_F_SHUT_WR | net.SOCK_F_MIGRATING)) != 0 ||
        (ro.state != net.SOCK_ESTABLISHED && ro.state != net.SOCK_CLOSE_WAIT) ||
        ro.peerSock == net.SOCK_NONE {
         return None

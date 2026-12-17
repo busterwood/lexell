@@ -1677,6 +1677,10 @@ fn tryRunProxyWaiter(
     if op == ring.FD_OP_READ {
         if (w.arg3 & 1) != 0 {
             let sIdx = int(w.fdOrResId)
+            if isSockMigratedOrFree(core, sIdx) {
+                sendFdProxyAck(core, txPeer, w.senderCore, w.seq, w.callerSlot, 0, ring.FD_PROXY_AUX_RETRY_MIGRATED)
+                return true
+            }
             let res = syscall_net.proxySockRead(core, pm, cr3, sIdx, w.arg1, w.arg2)
             if res != ~u64(10) {
                 sendFdProxyAck(core, txPeer, w.senderCore, w.seq, w.callerSlot, res, 0)
@@ -1711,7 +1715,12 @@ fn tryRunProxyWaiter(
     }
     if op == ring.FD_OP_RECVFROM {
         let sIdx = int(w.fdOrResId)
-        let r2 = syscall_net.proxySockRecvFrom(core, pm, cr3, sIdx, w.arg1, u64(w.lenOrFlags & 0x3fff_ffff), (w.lenOrFlags & 0x4000_0000) != 0, w.arg2, w.arg3)
+        if isSockMigratedOrFree(core, sIdx) {
+            sendFdProxyAck(core, txPeer, w.senderCore, w.seq, w.callerSlot, 0, ring.FD_PROXY_AUX_RETRY_MIGRATED)
+            return true
+        }
+        let addrLenArg = if (w.arg3 >> 63) != 0 { u64(0) } else { w.arg3 }
+        let r2 = syscall_net.proxySockRecvFrom(core, pm, cr3, sIdx, w.arg1, u64(w.lenOrFlags & 0x3fff_ffff), (w.lenOrFlags & 0x4000_0000) != 0, w.arg2, addrLenArg)
         if r2 != ~u64(10) {
             sendFdProxyAck(core, txPeer, w.senderCore, w.seq, w.callerSlot, r2, 0)
             return true
@@ -1720,6 +1729,10 @@ fn tryRunProxyWaiter(
     }
     if op == ring.FD_OP_RECVMSG {
         let sIdx = int(w.fdOrResId)
+        if isSockMigratedOrFree(core, sIdx) {
+            sendFdProxyAck(core, txPeer, w.senderCore, w.seq, w.callerSlot, 0, ring.FD_PROXY_AUX_RETRY_MIGRATED)
+            return true
+        }
         let r2 = syscall_net.proxySockRecvMsg(core, pm, int(w.arg3), cr3, sIdx, w.arg1, w.lenOrFlags)
         if r2 != ~u64(10) {
             sendFdProxyAck(core, txPeer, w.senderCore, w.seq, w.callerSlot, r2, 0)
@@ -1759,6 +1772,10 @@ pub fn serviceProxyWaiters(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing,
             if tryRunProxyWaiter(core, txPeer, pm, entry, now) {
                 pw[i].used = 0
                 if core.proxyWaiterCount > 0 { core.proxyWaiterCount -= 1 }
+                let eop = u16(entry.fdOp)
+                if (eop == ring.FD_OP_READ && (entry.arg3 & 1) != 0) || eop == ring.FD_OP_RECVFROM {
+                    recordRemoteSockOpAndMaybeMigrate(core, txPeer, pm, entry.senderCore, int(entry.fdOrResId), entry.arg3)
+                }
             }
             rem -= 1
             if rem <= 0 { break }
@@ -2143,6 +2160,12 @@ fn handleRemoteSyncSyscall(
     let isRemoteRes = (cmd.arg3 >> 63) != 0
     if isRemoteRes {
         let rid = int(cmd.fdOrResId)
+        let rKind = byte(cmd.lenOrFlags & 0xff)
+        if rKind == tcb.FD_SOCKET && isSockMigratedOrFree(core, rid) {
+            core.sockMigForwards += 1
+            sendFdProxyAck(core, txPeer, senderCore, cmd.seq, cmd.callerSlot, 0, ring.FD_PROXY_AUX_RETRY_MIGRATED)
+            return
+        }
         let cr3 = cmd.cr3
         let bindLSlot = if callerTcb[0].leaderCore == core.coreId { int(cmd.arg3 & 0xffff) } else { -1 }
         let bindNetPriv = callerTcb[0].euid == 0 && (callerTcb[0].caps & tcb.CAP_NET_PRIV) != 0
@@ -2350,12 +2373,26 @@ fn handleFdProxyIoVecOp(
 ) {
     let isSock = (arg3 & 1) != 0
     let nonBlk = (arg3 & 2) != 0
-    let rv = if isSock {
-        tryFdProxySockIoVec(core, pm, fdOp, fdOrResId, cr3, arg1, arg2)
-    } else {
-        tryFdProxyNonSockIoVec(core, txPeer, pm, fdOp, fdOrResId, cr3, arg1, arg2, arg3)
+    if isSock {
+        let sIdx = int(fdOrResId)
+        if isSockMigratedOrFree(core, sIdx) {
+            core.sockMigForwards += 1
+            sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, 0, ring.FD_PROXY_AUX_RETRY_MIGRATED)
+            return
+        }
+        let rv = tryFdProxySockIoVec(core, pm, fdOp, fdOrResId, cr3, arg1, arg2)
+        if rv == ~u64(10) && sIdx >= 0 && sIdx < core.net.sockLoopEnd() && (core.net.sockPtrRo(sIdx)[0].sockFlags & net.SOCK_F_MIGRATING) != 0 {
+            sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, 0, ring.FD_PROXY_AUX_RETRY_MIGRATED)
+            return
+        }
+        sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, rv, 0)
+        if (rv >> 63) == 0 {
+            recordRemoteSockOpAndMaybeMigrate(core, txPeer, pm, senderCore, sIdx, arg3)
+        }
+        return
     }
-    if !isSock && rv == ~u64(10) && !nonBlk {
+    let rv = tryFdProxyNonSockIoVec(core, txPeer, pm, fdOp, fdOrResId, cr3, arg1, arg2, arg3)
+    if rv == ~u64(10) && !nonBlk {
         if !enqueueProxyWaiter(core, pm, senderCore, callerSlot, seq, fdOp, 0, fdOrResId, 0, cr3, arg1, arg2, arg3, 0) {
             sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, ~u64(10), 0)
         }
@@ -2471,14 +2508,27 @@ fn handleFdProxyStreamRwOp(
         let isSock = (arg3 & 1) != 0
         let nonBlk = (arg3 & 2) != 0
         if isSock {
-            let res = syscall_net.proxySockRead(core, pm, cr3, int(fdOrResId), arg1, arg2)
+            let sIdx = int(fdOrResId)
+            if isSockMigratedOrFree(core, sIdx) {
+                core.sockMigForwards += 1
+                sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, 0, ring.FD_PROXY_AUX_RETRY_MIGRATED)
+                return
+            }
+            let res = syscall_net.proxySockRead(core, pm, cr3, sIdx, arg1, arg2)
             if res == ~u64(10) && !nonBlk {
+                if sIdx >= 0 && sIdx < core.net.sockLoopEnd() && (core.net.sockPtrRo(sIdx)[0].sockFlags & net.SOCK_F_MIGRATING) != 0 {
+                    sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, 0, ring.FD_PROXY_AUX_RETRY_MIGRATED)
+                    return
+                }
                 if !enqueueProxyWaiter(core, pm, senderCore, callerSlot, seq, fdOp, slaClass, fdOrResId, lenOrFlags, cr3, arg1, arg2, arg3, 0) {
                     sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, ~u64(10), 0)
                 }
                 return
             }
             sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, res, 0)
+            if (res >> 63) == 0 {
+                recordRemoteSockOpAndMaybeMigrate(core, txPeer, pm, senderCore, sIdx, arg3)
+            }
             return
         }
         let lSlot = int((arg3 >> 32) & 0xffff)
@@ -2496,8 +2546,21 @@ fn handleFdProxyStreamRwOp(
     let isSock = (arg3 & 1) != 0
     let nonBlk = (arg3 & 2) != 0
     if isSock {
-        let res = syscall_net.proxySockWrite(core, pm, cr3, int(fdOrResId), arg1, arg2)
+        let sIdx = int(fdOrResId)
+        if isSockMigratedOrFree(core, sIdx) {
+            core.sockMigForwards += 1
+            sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, 0, ring.FD_PROXY_AUX_RETRY_MIGRATED)
+            return
+        }
+        let res = syscall_net.proxySockWrite(core, pm, cr3, sIdx, arg1, arg2)
+        if res == ~u64(10) && sIdx >= 0 && sIdx < core.net.sockLoopEnd() && (core.net.sockPtrRo(sIdx)[0].sockFlags & net.SOCK_F_MIGRATING) != 0 {
+            sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, 0, ring.FD_PROXY_AUX_RETRY_MIGRATED)
+            return
+        }
         sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, res, 0)
+        if (res >> 63) == 0 {
+            recordRemoteSockOpAndMaybeMigrate(core, txPeer, pm, senderCore, sIdx, arg3)
+        }
         return
     }
     let lSlot = int((arg3 >> 32) & 0xffff)
@@ -3687,9 +3750,16 @@ fn handleFdProxyReq(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: ar
     if fdOp == ring.FD_OP_SHUTDOWN_ASYNC {
         let sIdx = int(cmd.fdOrResId)
         if sIdx >= 0 && sIdx < core.net.sockLoopEnd() {
-            let sState = core.net.sockPtrRo(sIdx)[0].state
-            let sGen   = u64(core.net.sockPtrRo(sIdx)[0].ackTick)
-            if sState != net.SOCK_FREE && sGen == cmd.arg2 {
+            let roSh = core.net.sockPtrRo(sIdx)[0]
+            let sState = roSh.state
+            let sGen   = u64(roSh.ackTick)
+            if sState == net.SOCK_MIGRATED && (cmd.arg2 == 0 || sGen == cmd.arg2) {
+                core.sockMigForwards += 1
+                sendToCore(core, txPeer, roSh.migTargetCore(), ring.KernelMsg.fdProxyReq(core.coreId, ring.FdProxyReqCmd{
+                    cr3: 0, arg1: 0, arg2: u64(roSh.migTargetGen()), arg3: 0,
+                    seq: 0, fdOrResId: u32(roSh.migTargetSock()), lenOrFlags: cmd.lenOrFlags, callerSlot: 0, fdOp: ring.FD_OP_SHUTDOWN_ASYNC
+                }))
+            } else if sState != net.SOCK_FREE && sState != net.SOCK_MIG_RESERVED && sGen == cmd.arg2 {
                 let _uSh = syscall_net.sockShutdownCore(core, pm, sIdx, u64(cmd.lenOrFlags))
             }
         }
@@ -3698,10 +3768,17 @@ fn handleFdProxyReq(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: ar
     if fdOp == ring.FD_OP_SOCK_OPT {
         let sIdx = int(cmd.fdOrResId)
         if sIdx >= 0 && sIdx < core.net.sockLoopEnd() {
-            let sState = core.net.sockPtrRo(sIdx)[0].state
-            let sGen   = u64(core.net.sockPtrRo(sIdx)[0].ackTick)
-            let skOpt  = core.net.sockPtrRo(sIdx)[0].sockKind
-            if sState != net.SOCK_FREE && sGen == cmd.arg2 {
+            let roOpt = core.net.sockPtrRo(sIdx)[0]
+            let sState = roOpt.state
+            let sGen   = u64(roOpt.ackTick)
+            let skOpt  = roOpt.sockKind
+            if sState == net.SOCK_MIGRATED && (cmd.arg2 == 0 || sGen == cmd.arg2) {
+                core.sockMigForwards += 1
+                sendToCore(core, txPeer, roOpt.migTargetCore(), ring.KernelMsg.fdProxyReq(core.coreId, ring.FdProxyReqCmd{
+                    cr3: 0, arg1: cmd.arg1, arg2: u64(roOpt.migTargetGen()), arg3: 0,
+                    seq: 0, fdOrResId: u32(roOpt.migTargetSock()), lenOrFlags: cmd.lenOrFlags, callerSlot: 0, fdOp: ring.FD_OP_SOCK_OPT
+                }))
+            } else if sState != net.SOCK_FREE && sState != net.SOCK_MIG_RESERVED && sGen == cmd.arg2 {
                 let lvl = (cmd.lenOrFlags >> 16) & 0xffff
                 let opt = cmd.lenOrFlags & 0xffff
                 let val = u32(cmd.arg1 & 0xffff_ffff)
@@ -3809,24 +3886,42 @@ fn handleFdProxyDatagramOp(
     arg2: u64,
     arg3: u64
 ) {
+    let sIdxD = int(fdOrResId)
+    if isSockMigratedOrFree(core, sIdxD) {
+        core.sockMigForwards += 1
+        sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, 0, ring.FD_PROXY_AUX_RETRY_MIGRATED)
+        return
+    }
     if fdOp == ring.FD_OP_SENDTO {
-        let res = syscall_net.proxySockSendTo(core, pm, cr3, int(fdOrResId), arg1, u64(lenOrFlags), arg2, arg3)
+        let addrLenArg = if (arg3 >> 63) != 0 { u64(0) } else { arg3 }
+        let res = syscall_net.proxySockSendTo(core, pm, cr3, sIdxD, arg1, u64(lenOrFlags), arg2, addrLenArg)
+        if res == ~u64(10) && sIdxD >= 0 && sIdxD < core.net.sockLoopEnd() && (core.net.sockPtrRo(sIdxD)[0].sockFlags & net.SOCK_F_MIGRATING) != 0 {
+            sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, 0, ring.FD_PROXY_AUX_RETRY_MIGRATED)
+            return
+        }
         sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, res, 0)
+        if (res >> 63) == 0 {
+            recordRemoteSockOpAndMaybeMigrate(core, txPeer, pm, senderCore, sIdxD, arg3)
+        }
         return
     }
     if fdOp == ring.FD_OP_SENDMSG {
-        let sIdx = int(fdOrResId)
+        let sIdx = sIdxD
         let res = if sIdx >= 0 && sIdx < core.net.sockLoopEnd() && core.net.sockPtrRo(sIdx)[0].sockKind == net.SOCK_KIND_UDP {
             syscall_net.proxySockSendMsgUdp(core, pm, cr3, sIdx, arg1)
         } else {
             syscall_net.proxySockSendMsg(core, pm, int(arg3), cr3, sIdx, arg1)
+        }
+        if res == ~u64(10) && sIdx >= 0 && sIdx < core.net.sockLoopEnd() && (core.net.sockPtrRo(sIdx)[0].sockFlags & net.SOCK_F_MIGRATING) != 0 {
+            sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, 0, ring.FD_PROXY_AUX_RETRY_MIGRATED)
+            return
         }
         sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, res, 0)
         return
     }
     if fdOp == ring.FD_OP_RECVMSG {
         let mFl = lenOrFlags & 0x7fff_ffff
-        let res = syscall_net.proxySockRecvMsg(core, pm, int(arg3), cr3, int(fdOrResId), arg1, mFl)
+        let res = syscall_net.proxySockRecvMsg(core, pm, int(arg3), cr3, sIdxD, arg1, mFl)
         if res == ~u64(10) && (lenOrFlags & 0x8000_0000) == 0 && (mFl & 0x40) == 0 {
             if !enqueueProxyWaiter(core, pm, senderCore, callerSlot, seq, fdOp, slaClass, fdOrResId, mFl, cr3, arg1, arg2, arg3, 0) {
                 sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, ~u64(10), 0)
@@ -3836,16 +3931,24 @@ fn handleFdProxyDatagramOp(
         sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, res, 0)
         return
     }
-    let sIdx = int(fdOrResId)
+    let sIdx = sIdxD
     let isPeek = (lenOrFlags & 0x4000_0000) != 0
-    let res = syscall_net.proxySockRecvFrom(core, pm, cr3, sIdx, arg1, u64(lenOrFlags & 0x3fff_ffff), isPeek, arg2, arg3)
+    let addrLenArg = if (arg3 >> 63) != 0 { u64(0) } else { arg3 }
+    let res = syscall_net.proxySockRecvFrom(core, pm, cr3, sIdx, arg1, u64(lenOrFlags & 0x3fff_ffff), isPeek, arg2, addrLenArg)
     if res == ~u64(10) && (lenOrFlags & 0x8000_0000) == 0 {
+        if sIdx >= 0 && sIdx < core.net.sockLoopEnd() && (core.net.sockPtrRo(sIdx)[0].sockFlags & net.SOCK_F_MIGRATING) != 0 {
+            sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, 0, ring.FD_PROXY_AUX_RETRY_MIGRATED)
+            return
+        }
         if !enqueueProxyWaiter(core, pm, senderCore, callerSlot, seq, fdOp, slaClass, fdOrResId, lenOrFlags & 0x7fff_ffff, cr3, arg1, arg2, arg3, 0) {
             sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, ~u64(10), 0)
         }
         return
     }
     sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, res, 0)
+    if (res >> 63) == 0 {
+        recordRemoteSockOpAndMaybeMigrate(core, txPeer, pm, senderCore, sIdx, arg3)
+    }
 }
 
 pub fn sendRpcAckFull(
@@ -4864,6 +4967,16 @@ fn handleFdProxyNonExecAck(
     core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch.PhysMapper,
     callerSlot: int, retRax: u64, auxVal: u64, uVa1: u64, uVa2: u64, rOp: u16, bPhys: u64
 ) {
+    if auxVal == ring.FD_PROXY_AUX_RETRY_MIGRATED {
+        if bPhys != 0 {
+            core.pool.freeFrame(pm, bPhys)
+            core.tcbPtr(callerSlot)[0].proxyBouncePhys = u64(0)
+        }
+        core.clearCont(callerSlot)
+        core.tcbPtr(callerSlot)[0].regs.rip = core.tcbPtrRo(callerSlot)[0].regs.rip -% 2
+        core.enqueueReadySlot(u16(callerSlot))
+        return
+    }
     if rOp == ring.FD_OP_POLL {
         if bPhys == 0 {
             core.wakeTask(callerSlot, ~u64(13))
@@ -5123,6 +5236,890 @@ fn handleFdProxyAckMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm:
     handleFdProxyNonExecAck(core, txPeer, pm, callerSlot, retRax, auxVal, uVa1, uVa2, rOp, bPhys)
 }
 
+type SockMigrateHandoff = extern value record {
+    pub rxBufPhys: u64
+    pub zcPhys: u64
+    pub rxHead: u32
+    pub rxTail: u32
+    pub sndNxt: u32
+    pub sndUna: u32
+    pub sndWriteSeq: u32
+    pub rcvNxt: u32
+    pub localIp: u32
+    pub remoteIp: u32
+    pub fd: u32
+    pub lSlot: u32
+    pub localPort: u16
+    pub remotePort: u16
+    pub peerSock: u16
+    pub peerGen: u16
+    pub oldSock: u16
+    pub oldGen: u16
+    pub oldCore: byte
+    pub peerCore: byte
+    pub rxBufOrigCore: byte
+    pub lCore: byte
+    pub sockFlags: byte
+    pub peerAlreadyUpdated: byte
+    pub reusePort: byte
+    pub pad0: byte
+    pub waitHead: ring.WaitHead
+}
+
+fn isSockMigratedOrFree(core: &tcb.CoreLocal, sIdx: int): bool {
+    if sIdx < 0 || sIdx >= core.net.sockLoopEnd() { return false }
+    let st = core.net.sockPtrRo(sIdx)[0].state
+    return st == net.SOCK_MIGRATED || st == net.SOCK_MIG_RESERVED || st == net.SOCK_FREE
+}
+
+fn hasLocalNetWaiterForSock(core: &tcb.CoreLocal, sIdx: int): bool {
+    if !core.hasWaiters(tcb.WAIT_CAT_NET) { return false }
+    var nextT = core.nextWaitingSlot(0)
+    while nextT >= 0 {
+        let t = nextT
+        nextT = core.nextWaitingSlot(t + 1)
+        match core.tcbPtrRo(t)[0].cont {
+            tcb.SyscallCont.WaitReplay(wCat, _, wObj) {
+                if int(wCat) == tcb.WAIT_CAT_NET && wObj == u32(sIdx) {
+                    return true
+                }
+            }
+            else {}
+        }
+    }
+    return false
+}
+
+fn hasProxyWaiterForSock(core: &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int): bool {
+    if core.proxyWaiterCount == 0 || core.proxyWaitersPhys == 0 { return false }
+    let pw = pm.sliceMut[tcb.ProxyWaiter](core.proxyWaitersPhys, 64)
+    var rem = int(core.proxyWaiterCount)
+    for i in 0..64 {
+        if pw[i].used != 0 {
+            let op = u16(pw[i].fdOp)
+            if pw[i].fdOrResId == u32(sIdx) &&
+               (((op == ring.FD_OP_READ || op == ring.FD_OP_WRITE || op == ring.FD_OP_READV || op == ring.FD_OP_WRITEV) && (pw[i].arg3 & 1) != 0) ||
+                op == ring.FD_OP_RECVFROM || op == ring.FD_OP_RECVMSG || op == ring.FD_OP_CONNECT) {
+                return true
+            }
+            rem -= 1
+            if rem <= 0 { break }
+        }
+    }
+    return false
+}
+
+fn sendSockMigMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, dstCore: byte, urgent: bool, plen: byte, p: [48]byte) {
+    let m = if urgent {
+        ring.msgWithPayloadUrgent(ring.OP_SOCK_MIGRATE, core.coreId, plen, p)
+    } else {
+        ring.msgWithPayload(ring.OP_SOCK_MIGRATE, core.coreId, plen, p)
+    }
+    sendToCore(core, txPeer, dstCore, m)
+}
+
+fn recordRemoteSockOpAndMaybeMigrate(
+    core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch.PhysMapper,
+    senderCore: byte, sIdx: int, arg3: u64
+) {
+    if core.cpuCount <= 1 || senderCore == core.coreId || int(senderCore) >= int(core.cpuCount) { return }
+    if sIdx < 0 || sIdx >= core.net.sockLoopEnd() { return }
+    let ro = core.net.sockPtrRo(sIdx)[0]
+    if ro.state != net.SOCK_ESTABLISHED || !ro.isLoopback || ro.sockKind != net.SOCK_KIND_TCP ||
+       ro.peerFin || (ro.sockFlags & (net.SOCK_F_SHUT_WR | net.SOCK_F_MIGRATING)) != 0 {
+        return
+    }
+    let scP1 = senderCore + 1
+    var streak: byte = 1
+    if ro.migLastRemoteCorePlus1() == scP1 {
+        let cur = ro.migRemoteStreak()
+        streak = if cur < byte(255) { cur + 1 } else { byte(255) }
+    }
+    core.net.sockPtr(sIdx)[0].setMigStreak(scP1, streak)
+    if streak < net.MIG_STREAK_THRESH { return }
+    if (arg3 >> 63) == 0 { return }
+    let lCore = byte((arg3 >> 8) & 0xff)
+    let lSlot = u32((arg3 >> 16) & 0xffff)
+    let fd    = u32((arg3 >> 32) & 0xffff)
+    if int(lCore) >= int(core.cpuCount) || fd >= u32(tcb.MAX_FDS) { return }
+    if ro.refCount != 1 || ro.txBufPhys != 0 || core.net.hasSockExt(sIdx) || core.net.isLwEnabled(pm, sIdx) { return }
+    if (ro.waitHead.flags & ring.WH_F_OVERFLOW) != 0 { return }
+    if ro.peerSock == net.SOCK_NONE { return }
+    if ro.peerCore == byte(0xff) {
+        let pIdx = int(ro.peerSock)
+        if pIdx >= core.net.sockLoopEnd() { return }
+        let pRo = core.net.sockPtrRo(pIdx)[0]
+        if pRo.state != net.SOCK_ESTABLISHED || pRo.peerFin || (pRo.sockFlags & net.SOCK_F_MIGRATING) != 0 ||
+           pRo.peerCore != byte(0xff) || pRo.peerSock != u16(sIdx) {
+            return
+        }
+    } else {
+        if int(ro.peerCore) >= int(core.cpuCount) || ro.rxBufPhys == 0 { return }
+    }
+    if hasLocalNetWaiterForSock(core, sIdx) || hasProxyWaiterForSock(core, pm, sIdx) { return }
+
+    var oldGen: u16 = 0
+    if true {
+        let sp = core.net.sockPtr(sIdx)
+        oldGen = sp[0].ackTick
+        sp[0].sockFlags |= net.SOCK_F_MIGRATING
+        sp[0].setMigFdMeta(lCore, lSlot, fd)
+        sp[0].setMigTarget(senderCore, net.SOCK_NONE, u16(0))
+    }
+    var mp: [48]byte = [0; 48]
+    mp[0] = ring.SOCK_MIG_PREP
+    mp[1] = lCore
+    ring.putU16LE(mut &mp, 2, u16(sIdx))
+    ring.putU16LE(mut &mp, 4, oldGen)
+    ring.putU16LE(mut &mp, 6, u16(lSlot))
+    ring.putU32LE(mut &mp, 8, fd)
+    sendSockMigMsg(core, txPeer, senderCore, true, byte(12), mp)
+}
+
+fn maybeRetireMigTombstone(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int) {
+    if sIdx < 0 || sIdx >= core.net.sockLoopEnd() { return }
+    let ro = core.net.sockPtrRo(sIdx)[0]
+    if ro.state != net.SOCK_MIGRATED { return }
+    let need = net.MIG_F_PEER_ACKED | net.MIG_F_LEADER_ACKED
+    if (ro.migFlags() & need) == need {
+        core.net.retireMigratedSlot(mut &core.pool, pm, sIdx)
+    }
+}
+
+fn updateTgidFdForMigration(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper,
+    lSlot: int, fd: int, oldCore: byte, oldSock: u16, newCore: byte, newSock: u16
+) {
+    if lSlot < 0 || lSlot >= int(core.tcbCap) { return }
+    match core.tcbPtrRo(lSlot)[0].state {
+        tcb.TaskState.Free, tcb.TaskState.Zombie { return }
+        else {}
+    }
+    let l0Phys = core.tcbPtrRo(lSlot)[0].fdTableL0Phys
+    let m0Phys = core.tcbPtrRo(lSlot)[0].fdMetaL0Phys
+    if l0Phys == 0 || m0Phys == 0 { return }
+    let l0 = pm.sliceMut[u64](l0Phys, tcb.TGID_FD_L0_SLOTS)
+    for ch in 0..tcb.TGID_FD_L0_SLOTS {
+        let l1Phys = arch.loadAcquireU64(&l0[ch])
+        if l1Phys == 0 { continue }
+        let l1 = pm.sliceMut[u64](l1Phys, tcb.TGID_FD_L1_SLOTS)
+        for j in 0..tcb.TGID_FD_L1_SLOTS {
+            let tw = arch.loadAcquireU64(&l1[j])
+            if tw != 0 && ring.fdTargetKind(tw) == tcb.FD_SOCKET &&
+               ring.fdTargetCore(tw) == oldCore && ring.fdTargetResId(tw) == u32(oldSock) {
+                let curFd = (ch << 9) + j
+                let fl = ring.fdTargetFlags(tw)
+                let off = tcb.getTgidFdMeta(pm, m0Phys, curFd).offset
+                let og = ring.fdTargetGen(tw)
+                let ng: u16 = if og >= 255 { u16(1) } else { og + 1 }
+                let newTw = ring.makeFdTarget(ng, tcb.FD_SOCKET, newCore, u32(newSock))
+                let _u = core.setTgidFd(pm, lSlot, curFd, newTw, fl, off)
+            }
+        }
+    }
+}
+
+fn commitSocketMigration(
+    core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch.PhysMapper,
+    oldSock: int, localPeer: bool
+): bool {
+    let handoffPhys = match core.pool.allocZeroed(pm) {
+        Some(p) { p }
+        None    { return false }
+    }
+    let ro0 = core.net.sockPtrRo(oldSock)[0]
+    let newCore = ro0.migTargetCore()
+    let newSock = ro0.migTargetSock()
+    let newGen  = ro0.migTargetGen()
+    var aRxPhys = ro0.rxBufPhys
+    var bRxPhys: u64 = ro0.zcPhys
+    var peerCoreOut = ro0.peerCore
+    var peerSockOut = ro0.peerSock
+    var peerGenOut  = ro0.zcLen
+    var sndWriteSeqOut = ro0.sndWriteSeq
+    var sndUnaOut      = ro0.sndUna
+    var rcvNxtOut      = ro0.rcvNxt
+
+    if localPeer {
+        let pIdx = int(ro0.peerSock)
+        aRxPhys = core.net.ensureRxBuf(mut &core.pool, pm, oldSock)
+        if aRxPhys == 0 {
+            core.pool.freeFrame(pm, handoffPhys)
+            return false
+        }
+        bRxPhys = core.net.ensureRxBuf(mut &core.pool, pm, pIdx)
+        if bRxPhys == 0 {
+            core.pool.freeFrame(pm, handoffPhys)
+            return false
+        }
+        let aRo = core.net.sockPtrRo(oldSock)[0]
+        let bRo = core.net.sockPtrRo(pIdx)[0]
+        let bSp = core.net.sockPtr(pIdx)
+        bSp[0].sndWriteSeq = aRo.rxTail
+        bSp[0].sndUna      = aRo.rxHead
+        bSp[0].rcvNxt      = u32(0)
+        bSp[0].peerCore    = newCore
+        bSp[0].peerSock    = newSock
+        bSp[0].zcLen       = newGen
+        bSp[0].zcPhys      = aRxPhys
+        peerCoreOut    = core.coreId
+        peerSockOut    = u16(pIdx)
+        peerGenOut     = bRo.ackTick
+        sndWriteSeqOut = bRo.rxTail
+        sndUnaOut      = bRo.rxHead
+        rcvNxtOut      = u32(0)
+    }
+
+    let ro = core.net.sockPtrRo(oldSock)[0]
+    let aRxOrig = if (ro.migFlags() & net.MIG_F_FOREIGN_RX_POOL) != 0 { ro.migRxOrigCore() } else { core.coreId }
+    let h = pm.sliceMut[SockMigrateHandoff](handoffPhys, 1)
+    h[0] = SockMigrateHandoff{
+        rxBufPhys: aRxPhys,
+        zcPhys: bRxPhys,
+        rxHead: ro.rxHead,
+        rxTail: ro.rxTail,
+        sndNxt: ro.sndNxt,
+        sndUna: sndUnaOut,
+        sndWriteSeq: sndWriteSeqOut,
+        rcvNxt: rcvNxtOut,
+        localIp: ro.localIp,
+        remoteIp: ro.remoteIp,
+        fd: ro.migFd(),
+        lSlot: ro.migLeaderSlot(),
+        localPort: ro.localPort,
+        remotePort: ro.remotePort,
+        peerSock: peerSockOut,
+        peerGen: peerGenOut,
+        oldSock: u16(oldSock),
+        oldGen: ro.ackTick,
+        oldCore: core.coreId,
+        peerCore: peerCoreOut,
+        rxBufOrigCore: aRxOrig,
+        lCore: ro.migLeaderCore(),
+        sockFlags: ro.sockFlags & ~net.SOCK_F_MIGRATING,
+        peerAlreadyUpdated: if localPeer { byte(1) } else { byte(0) },
+        reusePort: ro.reusePort,
+        pad0: byte(0),
+        waitHead: ro.waitHead
+    }
+
+    if true {
+        let sp = core.net.sockPtr(oldSock)
+        sp[0].state     = net.SOCK_MIGRATED
+        sp[0].sockFlags = byte(0)
+        sp[0].rxBufPhys = u64(0)
+        sp[0].txBufPhys = u64(0)
+        sp[0].zcPhys    = u64(0)
+        sp[0].localPort = u16(0)
+        sp[0].peerCore  = byte(0xff)
+        sp[0].peerSock  = net.SOCK_NONE
+        sp[0].waitHead  = ring.emptyWaitHead()
+        sp[0].setMigFlags(if localPeer { net.MIG_F_PEER_ACKED } else { byte(0) })
+    }
+
+    var cp: [48]byte = [0; 48]
+    cp[0] = ring.SOCK_MIG_COMMIT
+    ring.putU16LE(mut &cp, 2, newSock)
+    ring.putU16LE(mut &cp, 4, newGen)
+    ring.putU64LE(mut &cp, 8, handoffPhys)
+    sendSockMigMsg(core, txPeer, newCore, true, byte(16), cp)
+    return true
+}
+
+fn abortLocalSockMig(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch.PhysMapper, sIdx: int, resetStreak: byte) {
+    if sIdx < 0 || sIdx >= core.net.sockLoopEnd() { return }
+    let ro = core.net.sockPtrRo(sIdx)[0]
+    let newC = ro.migTargetCore()
+    let newS = ro.migTargetSock()
+    let newG = ro.migTargetGen()
+    if true {
+        let sp = core.net.sockPtr(sIdx)
+        sp[0].sockFlags &= ~net.SOCK_F_MIGRATING
+        sp[0].setMigTarget(byte(0), net.SOCK_NONE, u16(0))
+        if resetStreak == 0 {
+            sp[0].resetMigStreak()
+        } else {
+            sp[0].setMigStreak(ro.migLastRemoteCorePlus1(), resetStreak)
+        }
+    }
+    if newS != net.SOCK_NONE && newC != core.coreId {
+        var ap: [48]byte = [0; 48]
+        ap[0] = ring.SOCK_MIG_ABORT
+        ring.putU16LE(mut &ap, 2, newS)
+        ring.putU16LE(mut &ap, 4, newG)
+        sendSockMigMsg(core, txPeer, newC, false, byte(6), ap)
+    }
+    syscall_net.flushLoopbackCreditIfNeeded(core, sIdx)
+    fdops.notifySocketEpoll(core, pm, sIdx)
+    core.wakeReplayWaiters(tcb.WAIT_CAT_NET, tcb.REPLAY_NET_SEND, u32(sIdx), 0)
+}
+
+fn handleSockMigrateMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch.PhysMapper, msg: ring.KernelMsg) {
+    let subOp = msg.payload[0]
+    if subOp == ring.SOCK_MIG_PREP {
+        let oldSock = ring.getU16LE(&msg.payload, 2)
+        let oldGen  = ring.getU16LE(&msg.payload, 4)
+        let newIdx  = core.net.allocSocketMigReserved(mut &core.pool, pm)
+        var ack: [48]byte = [0; 48]
+        ack[0] = ring.SOCK_MIG_PREP_ACK
+        ack[1] = if newIdx >= 0 { byte(1) } else { byte(0) }
+        ring.putU16LE(mut &ack, 2, oldSock)
+        ring.putU16LE(mut &ack, 4, oldGen)
+        if newIdx >= 0 {
+            ring.putU16LE(mut &ack, 6, u16(newIdx))
+            ring.putU16LE(mut &ack, 8, core.net.sockPtrRo(newIdx)[0].ackTick)
+        }
+        sendSockMigMsg(core, txPeer, msg.senderCore, true, byte(10), ack)
+        return
+    }
+    if subOp == ring.SOCK_MIG_PREP_ACK {
+        let ok      = msg.payload[1] != 0
+        let oldSock = int(ring.getU16LE(&msg.payload, 2))
+        let oldGen  = ring.getU16LE(&msg.payload, 4)
+        let newSock = ring.getU16LE(&msg.payload, 6)
+        let newGen  = ring.getU16LE(&msg.payload, 8)
+        let validSlot = oldSock >= 0 && oldSock < core.net.sockLoopEnd() &&
+                        core.net.sockPtrRo(oldSock)[0].state == net.SOCK_ESTABLISHED &&
+                        core.net.sockPtrRo(oldSock)[0].ackTick == oldGen &&
+                        (core.net.sockPtrRo(oldSock)[0].sockFlags & net.SOCK_F_MIGRATING) != 0
+        if !ok {
+            if validSlot { abortLocalSockMig(core, txPeer, pm, oldSock, byte(0)) }
+            return
+        }
+        if !validSlot {
+            var ap: [48]byte = [0; 48]
+            ap[0] = ring.SOCK_MIG_ABORT
+            ring.putU16LE(mut &ap, 2, newSock)
+            ring.putU16LE(mut &ap, 4, newGen)
+            sendSockMigMsg(core, txPeer, msg.senderCore, false, byte(6), ap)
+            return
+        }
+        core.net.sockPtr(oldSock)[0].setMigTarget(msg.senderCore, newSock, newGen)
+        let ro = core.net.sockPtrRo(oldSock)[0]
+        if ro.peerFin || ro.refCount != 1 || (ro.sockFlags & net.SOCK_F_SHUT_WR) != 0 ||
+           (ro.waitHead.flags & ring.WH_F_OVERFLOW) != 0 || ro.peerSock == net.SOCK_NONE ||
+           hasLocalNetWaiterForSock(core, oldSock) || hasProxyWaiterForSock(core, pm, oldSock) {
+            abortLocalSockMig(core, txPeer, pm, oldSock, byte(0))
+            return
+        }
+        if ro.peerCore == byte(0xff) {
+            let pIdx = int(ro.peerSock)
+            if pIdx >= core.net.sockLoopEnd() {
+                abortLocalSockMig(core, txPeer, pm, oldSock, byte(0))
+                return
+            }
+            let pRo = core.net.sockPtrRo(pIdx)[0]
+            if pRo.state != net.SOCK_ESTABLISHED || pRo.peerFin || (pRo.sockFlags & net.SOCK_F_MIGRATING) != 0 ||
+               pRo.peerCore != byte(0xff) || pRo.peerSock != u16(oldSock) {
+                abortLocalSockMig(core, txPeer, pm, oldSock, byte(0))
+                return
+            }
+            if !commitSocketMigration(core, txPeer, pm, oldSock, true) {
+                abortLocalSockMig(core, txPeer, pm, oldSock, byte(0))
+            }
+            return
+        }
+        var hp: [48]byte = [0; 48]
+        hp[0] = ring.SOCK_MIG_PEER_HOLD
+        hp[1] = msg.senderCore
+        ring.putU16LE(mut &hp, 2, ro.peerSock)
+        ring.putU16LE(mut &hp, 4, ro.zcLen)
+        ring.putU16LE(mut &hp, 6, u16(oldSock))
+        ring.putU16LE(mut &hp, 8, oldGen)
+        ring.putU16LE(mut &hp, 10, newSock)
+        ring.putU16LE(mut &hp, 12, newGen)
+        sendSockMigMsg(core, txPeer, ro.peerCore, true, byte(14), hp)
+        return
+    }
+    if subOp == ring.SOCK_MIG_ABORT {
+        let newSock = int(ring.getU16LE(&msg.payload, 2))
+        let newGen  = ring.getU16LE(&msg.payload, 4)
+        if newSock >= 0 && newSock < core.net.sockLoopEnd() &&
+           core.net.sockPtrRo(newSock)[0].state == net.SOCK_MIG_RESERVED &&
+           core.net.sockPtrRo(newSock)[0].ackTick == newGen {
+            core.net.retireMigratedSlot(mut &core.pool, pm, newSock)
+        }
+        return
+    }
+    if subOp == ring.SOCK_MIG_PEER_HOLD {
+        let peerSock = int(ring.getU16LE(&msg.payload, 2))
+        let peerGen  = ring.getU16LE(&msg.payload, 4)
+        let oldSock  = ring.getU16LE(&msg.payload, 6)
+        let oldGen   = ring.getU16LE(&msg.payload, 8)
+        var ok = false
+        if peerSock >= 0 && peerSock < core.net.sockLoopEnd() {
+            let bRo = core.net.sockPtrRo(peerSock)[0]
+            if bRo.state == net.SOCK_ESTABLISHED && !bRo.peerFin && bRo.isLoopback && bRo.sockKind == net.SOCK_KIND_TCP &&
+               (bRo.sockFlags & net.SOCK_F_MIGRATING) == 0 && bRo.peerCore == msg.senderCore && bRo.peerSock == oldSock &&
+               (peerGen == 0 || bRo.ackTick == peerGen) && (bRo.zcLen == 0 || bRo.zcLen == oldGen) {
+                core.net.sockPtr(peerSock)[0].sockFlags |= net.SOCK_F_MIGRATING
+                ok = true
+            }
+        }
+        var rp: [48]byte = [0; 48]
+        rp[0] = ring.SOCK_MIG_PEER_HELD
+        rp[1] = if ok { byte(1) } else { byte(0) }
+        ring.putU16LE(mut &rp, 2, oldSock)
+        ring.putU16LE(mut &rp, 4, oldGen)
+        ring.putU16LE(mut &rp, 6, u16(peerSock))
+        ring.putU16LE(mut &rp, 8, peerGen)
+        sendSockMigMsg(core, txPeer, msg.senderCore, true, byte(10), rp)
+        return
+    }
+    if subOp == ring.SOCK_MIG_PEER_HELD {
+        let ok       = msg.payload[1] != 0
+        let oldSock  = int(ring.getU16LE(&msg.payload, 2))
+        let oldGen   = ring.getU16LE(&msg.payload, 4)
+        let peerSock = ring.getU16LE(&msg.payload, 6)
+        let peerGen  = ring.getU16LE(&msg.payload, 8)
+        var stillValid = false
+        if oldSock >= 0 && oldSock < core.net.sockLoopEnd() {
+            let ro = core.net.sockPtrRo(oldSock)[0]
+            if ro.state == net.SOCK_ESTABLISHED && ro.ackTick == oldGen &&
+               (ro.sockFlags & net.SOCK_F_MIGRATING) != 0 && !ro.peerFin &&
+               (ro.sockFlags & net.SOCK_F_SHUT_WR) == 0 && ro.refCount == 1 &&
+               (ro.waitHead.flags & ring.WH_F_OVERFLOW) == 0 &&
+               ro.peerCore == msg.senderCore && ro.peerSock == peerSock &&
+               !hasLocalNetWaiterForSock(core, oldSock) && !hasProxyWaiterForSock(core, pm, oldSock) {
+                stillValid = true
+            }
+        }
+        if !ok || !stillValid {
+            if oldSock >= 0 && oldSock < core.net.sockLoopEnd() &&
+               core.net.sockPtrRo(oldSock)[0].state == net.SOCK_ESTABLISHED &&
+               core.net.sockPtrRo(oldSock)[0].ackTick == oldGen &&
+               (core.net.sockPtrRo(oldSock)[0].sockFlags & net.SOCK_F_MIGRATING) != 0 {
+                let rst = if core.coreId < msg.senderCore { byte(2) } else { byte(0) }
+                abortLocalSockMig(core, txPeer, pm, oldSock, rst)
+            }
+            if ok {
+                var rp: [48]byte = [0; 48]
+                rp[0] = ring.SOCK_MIG_PEER_RESUME
+                ring.putU16LE(mut &rp, 2, peerSock)
+                ring.putU16LE(mut &rp, 4, peerGen)
+                sendSockMigMsg(core, txPeer, msg.senderCore, true, byte(6), rp)
+            }
+            return
+        }
+        if !commitSocketMigration(core, txPeer, pm, oldSock, false) {
+            abortLocalSockMig(core, txPeer, pm, oldSock, byte(0))
+            var rp: [48]byte = [0; 48]
+            rp[0] = ring.SOCK_MIG_PEER_RESUME
+            ring.putU16LE(mut &rp, 2, peerSock)
+            ring.putU16LE(mut &rp, 4, peerGen)
+            sendSockMigMsg(core, txPeer, msg.senderCore, true, byte(6), rp)
+        }
+        return
+    }
+    if subOp == ring.SOCK_MIG_PEER_RESUME {
+        let peerSock = int(ring.getU16LE(&msg.payload, 2))
+        let peerGen  = ring.getU16LE(&msg.payload, 4)
+        if peerSock >= 0 && peerSock < core.net.sockLoopEnd() {
+            let bRo = core.net.sockPtrRo(peerSock)[0]
+            if bRo.state != net.SOCK_FREE && (peerGen == 0 || bRo.ackTick == peerGen) {
+                core.net.sockPtr(peerSock)[0].sockFlags &= ~net.SOCK_F_MIGRATING
+                syscall_net.flushLoopbackCreditIfNeeded(core, peerSock)
+                fdops.notifySocketEpoll(core, pm, peerSock)
+                core.wakeReplayWaiters(tcb.WAIT_CAT_NET, tcb.REPLAY_NET_SEND, u32(peerSock), 0)
+            }
+        }
+        return
+    }
+    if subOp == ring.SOCK_MIG_COMMIT {
+        let newSock     = int(ring.getU16LE(&msg.payload, 2))
+        let newGen      = ring.getU16LE(&msg.payload, 4)
+        let handoffPhys = ring.getU64LE(&msg.payload, 8)
+        let h = pm.sliceMut[SockMigrateHandoff](handoffPhys, 1)[0]
+        sendFreeFramesMsg(core, txPeer, h.oldCore, handoffPhys, 1)
+        if newSock < 0 || newSock >= core.net.sockLoopEnd() ||
+           core.net.sockPtrRo(newSock)[0].state != net.SOCK_MIG_RESERVED ||
+           core.net.sockPtrRo(newSock)[0].ackTick != newGen {
+            return
+        }
+        let myCore = core.coreId
+        if true {
+            let ns = core.net.sockPtr(newSock)
+            ns[0].state       = net.SOCK_ESTABLISHED
+            ns[0].sockKind    = net.SOCK_KIND_TCP
+            ns[0].isLoopback  = true
+            ns[0].accepted    = true
+            ns[0].peerFin     = false
+            ns[0].refCount    = byte(1)
+            ns[0].ackTick     = newGen
+            ns[0].rxBufPhys   = h.rxBufPhys
+            ns[0].rxHead      = h.rxHead
+            ns[0].rxTail      = h.rxTail
+            ns[0].sndNxt      = h.sndNxt
+            ns[0].sndUna      = h.sndUna
+            ns[0].sndWriteSeq = h.sndWriteSeq
+            ns[0].rcvNxt      = h.rcvNxt
+            ns[0].localIp     = h.localIp
+            ns[0].remoteIp    = h.remoteIp
+            ns[0].localPort   = h.localPort
+            ns[0].remotePort  = h.remotePort
+            ns[0].sockFlags   = h.sockFlags & ~net.SOCK_F_MIGRATING
+            ns[0].reusePort   = h.reusePort
+            ns[0].waitHead    = h.waitHead
+            ns[0].setMigRxOrig(h.rxBufOrigCore, h.rxBufPhys != 0 && h.rxBufOrigCore != myCore)
+            ns[0].resetMigStreak()
+        }
+        if h.peerCore == core.coreId {
+            let pIdx = int(h.peerSock)
+            var peerAlive = false
+            if pIdx >= 0 && pIdx < core.net.sockLoopEnd() {
+                let pRo = core.net.sockPtrRo(pIdx)[0]
+                if pRo.state == net.SOCK_ESTABLISHED && (h.peerGen == 0 || pRo.ackTick == h.peerGen) {
+                    if true {
+                        let pSp = core.net.sockPtr(pIdx)
+                        pSp[0].peerCore  = byte(0xff)
+                        pSp[0].peerSock  = u16(newSock)
+                        pSp[0].zcLen     = newGen
+                        pSp[0].zcPhys    = u64(0)
+                        pSp[0].rcvNxt    = u32(0)
+                        pSp[0].sockFlags &= ~net.SOCK_F_MIGRATING
+                    }
+                    if true {
+                        let ns2 = core.net.sockPtr(newSock)
+                        ns2[0].peerCore = byte(0xff)
+                        ns2[0].peerSock = h.peerSock
+                        ns2[0].zcLen    = pRo.ackTick
+                        ns2[0].zcPhys   = u64(0)
+                        ns2[0].rcvNxt   = u32(0)
+                    }
+                    peerAlive = true
+                    fdops.notifySocketEpoll(core, pm, pIdx)
+                    core.wakeReplayWaiters(tcb.WAIT_CAT_NET, tcb.REPLAY_NET_SEND, u32(pIdx), 0)
+                }
+            }
+            if !peerAlive {
+                let ns2 = core.net.sockPtr(newSock)
+                ns2[0].peerFin  = true
+                ns2[0].peerCore = byte(0xff)
+                ns2[0].peerSock = net.SOCK_NONE
+                ns2[0].zcPhys   = u64(0)
+                ns2[0].state    = net.SOCK_CLOSE_WAIT
+            }
+            var pa: [48]byte = [0; 48]
+            pa[0] = ring.SOCK_MIG_PEER_ACK
+            ring.putU16LE(mut &pa, 2, h.oldSock)
+            ring.putU16LE(mut &pa, 4, h.oldGen)
+            sendSockMigMsg(core, txPeer, h.oldCore, false, byte(6), pa)
+        } else if h.peerAlreadyUpdated != 0 {
+            let ns2 = core.net.sockPtr(newSock)
+            ns2[0].peerCore = h.peerCore
+            ns2[0].peerSock = h.peerSock
+            ns2[0].zcLen    = h.peerGen
+            ns2[0].zcPhys   = h.zcPhys
+        } else {
+            if true {
+                let ns2 = core.net.sockPtr(newSock)
+                ns2[0].peerCore = h.peerCore
+                ns2[0].peerSock = h.peerSock
+                ns2[0].zcLen    = h.peerGen
+                ns2[0].zcPhys   = h.zcPhys
+            }
+            var pc: [48]byte = [0; 48]
+            pc[0] = ring.SOCK_MIG_PEER_COMMIT
+            pc[1] = h.oldCore
+            ring.putU16LE(mut &pc, 2, h.peerSock)
+            ring.putU16LE(mut &pc, 4, h.peerGen)
+            ring.putU16LE(mut &pc, 6, h.oldSock)
+            ring.putU16LE(mut &pc, 8, h.oldGen)
+            ring.putU16LE(mut &pc, 10, u16(newSock))
+            ring.putU16LE(mut &pc, 12, newGen)
+            sendSockMigMsg(core, txPeer, h.peerCore, true, byte(14), pc)
+            syscall_net.flushLoopbackCreditIfNeeded(core, newSock)
+        }
+
+        if h.lCore == core.coreId {
+            updateTgidFdForMigration(core, pm, int(h.lSlot), int(h.fd), h.oldCore, h.oldSock, core.coreId, u16(newSock))
+            var fa: [48]byte = [0; 48]
+            fa[0] = ring.SOCK_MIG_FD_UPDATE_ACK
+            ring.putU16LE(mut &fa, 2, h.oldSock)
+            ring.putU16LE(mut &fa, 4, h.oldGen)
+            sendSockMigMsg(core, txPeer, h.oldCore, false, byte(6), fa)
+        } else {
+            var fu: [48]byte = [0; 48]
+            fu[0] = ring.SOCK_MIG_FD_UPDATE
+            fu[1] = h.oldCore
+            ring.putU16LE(mut &fu, 2, u16(h.lSlot))
+            ring.putU16LE(mut &fu, 4, h.oldSock)
+            ring.putU16LE(mut &fu, 6, h.oldGen)
+            ring.putU16LE(mut &fu, 8, u16(newSock))
+            ring.putU16LE(mut &fu, 10, newGen)
+            ring.putU32LE(mut &fu, 12, h.fd)
+            sendSockMigMsg(core, txPeer, h.lCore, true, byte(16), fu)
+        }
+
+        if h.waitHead.nodeIdx >= 0 && (h.waitHead.flags & ring.WH_F_OVERFLOW) == 0 {
+            let epC = h.waitHead.core
+            let epN = h.waitHead.nodeIdx
+            let epG = h.waitHead.gen
+            let rev = fdops.fdPollEventsByRes(core, pm, 0, tcb.FD_SOCKET, u16(newSock), u32(0))
+            if epC == core.coreId {
+                var rebound = false
+                var pushEpId = -1
+                if core.epollWatchDirPhys != 0 {
+                    let wp = core.epollWatchPtr(pm, epN)
+                    if wp[0].used && (epG == 0 || wp[0].watchGen == epG) &&
+                       wp[0].ownerCore == h.oldCore && wp[0].resId == u32(h.oldSock) {
+                        wp[0].ownerCore = myCore
+                        wp[0].resId     = u32(newSock)
+                        wp[0].pad1      = u16(rev & 0xffff)
+                        if (wp[0].lastEv & tcb.EPOLL_LASTEV_DISARMED) == 0 && (rev & (u32(wp[0].events) | fdops.POLLERR | fdops.POLLHUP)) != 0 {
+                            pushEpId = int(wp[0].epollIdx)
+                        }
+                        rebound = true
+                    }
+                }
+                if pushEpId >= 0 { core.pushEpollReady(pm, pushEpId, epN) }
+                if !rebound {
+                    core.net.sockPtr(newSock)[0].waitHead = ring.emptyWaitHead()
+                }
+            } else {
+                var ep: [48]byte = [0; 48]
+                ep[0] = byte(7)
+                ep[1] = h.oldCore
+                ep[2] = core.coreId
+                ring.putU32LE(mut &ep, 4, u32(epN))
+                ring.putU32LE(mut &ep, 8, u32(newSock))
+                ring.putU16LE(mut &ep, 12, epG)
+                ring.putU16LE(mut &ep, 14, h.oldSock)
+                ring.putU32LE(mut &ep, 16, rev)
+                sendToCore(core, txPeer, epC, ring.msgWithPayloadMuxUrgent(ring.OP_EPOLL_NOTIFY, core.coreId, byte(20), ep))
+            }
+        }
+        core.sockMigrations += 1
+        return
+    }
+    if subOp == ring.SOCK_MIG_PEER_COMMIT {
+        let oldCore  = msg.payload[1]
+        let peerSock = int(ring.getU16LE(&msg.payload, 2))
+        let peerGen  = ring.getU16LE(&msg.payload, 4)
+        let oldSock  = ring.getU16LE(&msg.payload, 6)
+        let oldGen   = ring.getU16LE(&msg.payload, 8)
+        let newSock  = ring.getU16LE(&msg.payload, 10)
+        let newGen   = ring.getU16LE(&msg.payload, 12)
+        if peerSock >= 0 && peerSock < core.net.sockLoopEnd() {
+            let bRo = core.net.sockPtrRo(peerSock)[0]
+            if bRo.state != net.SOCK_FREE && (peerGen == 0 || bRo.ackTick == peerGen) &&
+               bRo.peerCore == oldCore && bRo.peerSock == oldSock {
+                if true {
+                    let bSp = core.net.sockPtr(peerSock)
+                    bSp[0].peerCore  = msg.senderCore
+                    bSp[0].peerSock  = newSock
+                    bSp[0].zcLen     = newGen
+                    bSp[0].sockFlags &= ~net.SOCK_F_MIGRATING
+                }
+                syscall_net.flushLoopbackCreditIfNeeded(core, peerSock)
+                fdops.notifySocketEpoll(core, pm, peerSock)
+                core.wakeReplayWaiters(tcb.WAIT_CAT_NET, tcb.REPLAY_NET_SEND, u32(peerSock), 0)
+            }
+        }
+        var pa: [48]byte = [0; 48]
+        pa[0] = ring.SOCK_MIG_PEER_ACK
+        ring.putU16LE(mut &pa, 2, oldSock)
+        ring.putU16LE(mut &pa, 4, oldGen)
+        sendSockMigMsg(core, txPeer, oldCore, false, byte(6), pa)
+        return
+    }
+    if subOp == ring.SOCK_MIG_PEER_ACK {
+        let oldSock = int(ring.getU16LE(&msg.payload, 2))
+        let oldGen  = ring.getU16LE(&msg.payload, 4)
+        if oldSock >= 0 && oldSock < core.net.sockLoopEnd() &&
+           core.net.sockPtrRo(oldSock)[0].state == net.SOCK_MIGRATED &&
+           core.net.sockPtrRo(oldSock)[0].ackTick == oldGen {
+            core.net.sockPtr(oldSock)[0].orMigFlags(net.MIG_F_PEER_ACKED)
+            maybeRetireMigTombstone(core, pm, oldSock)
+        }
+        return
+    }
+    if subOp == ring.SOCK_MIG_FD_UPDATE {
+        let oldCore = msg.payload[1]
+        let lSlot   = int(ring.getU16LE(&msg.payload, 2))
+        let oldSock = ring.getU16LE(&msg.payload, 4)
+        let oldGen  = ring.getU16LE(&msg.payload, 6)
+        let newSock = ring.getU16LE(&msg.payload, 8)
+        let fd      = int(ring.getU32LE(&msg.payload, 12))
+        updateTgidFdForMigration(core, pm, lSlot, fd, oldCore, oldSock, msg.senderCore, newSock)
+        if oldCore == core.coreId {
+            let os = int(oldSock)
+            if os >= 0 && os < core.net.sockLoopEnd() &&
+               core.net.sockPtrRo(os)[0].state == net.SOCK_MIGRATED &&
+               core.net.sockPtrRo(os)[0].ackTick == oldGen {
+                core.net.sockPtr(os)[0].orMigFlags(net.MIG_F_LEADER_ACKED)
+                maybeRetireMigTombstone(core, pm, os)
+            }
+        } else {
+            var fa: [48]byte = [0; 48]
+            fa[0] = ring.SOCK_MIG_FD_UPDATE_ACK
+            ring.putU16LE(mut &fa, 2, oldSock)
+            ring.putU16LE(mut &fa, 4, oldGen)
+            sendSockMigMsg(core, txPeer, oldCore, false, byte(6), fa)
+        }
+        return
+    }
+    if subOp == ring.SOCK_MIG_FD_UPDATE_ACK {
+        let oldSock = int(ring.getU16LE(&msg.payload, 2))
+        let oldGen  = ring.getU16LE(&msg.payload, 4)
+        if oldSock >= 0 && oldSock < core.net.sockLoopEnd() &&
+           core.net.sockPtrRo(oldSock)[0].state == net.SOCK_MIGRATED &&
+           core.net.sockPtrRo(oldSock)[0].ackTick == oldGen {
+            core.net.sockPtr(oldSock)[0].orMigFlags(net.MIG_F_LEADER_ACKED)
+            maybeRetireMigTombstone(core, pm, oldSock)
+        }
+        return
+    }
+}
+
+fn handleEpollNotifyMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch.PhysMapper, msg: ring.KernelMsg) {
+    let subOp  = msg.payload[0]
+    let nIdx   = i32(ring.getU32LE(&msg.payload, 4))
+    let msgGen = ring.getU16LE(&msg.payload, 12)
+    if subOp == 0 {
+        let rev = ring.getU32LE(&msg.payload, 8)
+        if nIdx >= 0 && core.epollWatchDirPhys != 0 {
+            let wp = core.epollWatchPtr(pm, nIdx)
+            if wp[0].used && wp[0].ownerCore == msg.senderCore && (msgGen == 0 || wp[0].watchGen == msgGen) {
+                wp[0].pad1 = u16(rev & 0xffff)
+                let eId = int(wp[0].epollIdx)
+                if (wp[0].lastEv & tcb.EPOLL_LASTEV_DISARMED) == 0 && (rev & (u32(wp[0].events) | fdops.POLLERR | fdops.POLLHUP)) != 0 {
+                    core.pushEpollReady(pm, eId, nIdx)
+                }
+            }
+        }
+    } else if subOp == 1 {
+        let epC = msg.payload[1]
+        let rk  = msg.payload[2]
+        let ridU32 = ring.getU32LE(&msg.payload, 8)
+        if rk == tcb.FD_SOCKET && int(ridU32) < core.net.sockLoopEnd() &&
+           core.net.sockPtrRo(int(ridU32))[0].state == net.SOCK_MIGRATED {
+            let mRo = core.net.sockPtrRo(int(ridU32))[0]
+            let tgtC = mRo.migTargetCore()
+            let tgtS = mRo.migTargetSock()
+            var fp1: [48]byte = msg.payload
+            ring.putU32LE(mut &fp1, 8, u32(tgtS))
+            core.sockMigForwards += 1
+            sendToCore(core, txPeer, tgtC, ring.msgWithPayload(ring.OP_EPOLL_NOTIFY, core.coreId, msg.payloadLen, fp1))
+            if epC == core.coreId {
+                let myEpC = core.coreId
+                if nIdx >= 0 && core.epollWatchDirPhys != 0 {
+                    let wp = core.epollWatchPtr(pm, nIdx)
+                    if wp[0].used && (msgGen == 0 || wp[0].watchGen == msgGen) && wp[0].ownerCore == myEpC && wp[0].resId == ridU32 {
+                        wp[0].ownerCore = tgtC
+                        wp[0].resId = u32(tgtS)
+                    }
+                }
+            } else {
+                var rb: [48]byte = [0; 48]
+                rb[0] = byte(7); rb[1] = core.coreId; rb[2] = tgtC
+                ring.putU32LE(mut &rb, 4, u32(nIdx))
+                ring.putU32LE(mut &rb, 8, u32(tgtS))
+                ring.putU16LE(mut &rb, 12, msgGen)
+                ring.putU16LE(mut &rb, 14, u16(ridU32))
+                ring.putU32LE(mut &rb, 16, u32(0))
+                sendToCore(core, txPeer, epC, ring.msgWithPayloadMuxUrgent(ring.OP_EPOLL_NOTIFY, core.coreId, byte(20), rb))
+            }
+        } else {
+            let _ = fdops.attachLocalWaitHead(core, pm, rk, ridU32, epC, nIdx, msgGen)
+            if rk == tcb.FD_LEXFS_FILE && (ridU32 & fdops.LEXFS_RES_RID_FLAG) != 0 {
+                let rev = fdops.lexfsPollEventsByRid(core, pm, ridU32)
+                if rev != 0 {
+                    core.notifyOneEpollWatch(pm, nIdx, epC, msgGen, rev)
+                } else {
+                    fdops.enqueueLexFsResPollNotify(core, pm, int((ridU32 >> 24) & 0xff), ridU32 & 0xffff, u32(fdops.POLLIN | fdops.POLLOUT))
+                }
+            } else if fdops.isWaitHeadKind(rk, ridU32) {
+                let rev = fdops.fdPollEventsByRes(core, pm, 0, rk, u16(ridU32), u32(0))
+                core.notifyOneEpollWatch(pm, nIdx, epC, msgGen, rev)
+            }
+        }
+    } else if subOp == 2 {
+        let g2 = ring.getU16LE(&msg.payload, 8)
+        if nIdx >= 0 && core.epollWatchDirPhys != 0 {
+            let wp = core.epollWatchPtr(pm, nIdx)
+            if wp[0].used && (g2 == 0 || wp[0].watchGen == g2) {
+                core.unlinkAndFreeEpollNode(pm, nIdx)
+            }
+        }
+    } else if subOp == 3 {
+        let epC = msg.payload[1]
+        let rk  = msg.payload[2]
+        let ridU32 = ring.getU32LE(&msg.payload, 8)
+        if rk == tcb.FD_SOCKET && int(ridU32) < core.net.sockLoopEnd() &&
+           core.net.sockPtrRo(int(ridU32))[0].state == net.SOCK_MIGRATED {
+            let mRo = core.net.sockPtrRo(int(ridU32))[0]
+            var fp3: [48]byte = msg.payload
+            ring.putU32LE(mut &fp3, 8, u32(mRo.migTargetSock()))
+            core.sockMigForwards += 1
+            sendToCore(core, txPeer, mRo.migTargetCore(), ring.msgWithPayload(ring.OP_EPOLL_NOTIFY, core.coreId, msg.payloadLen, fp3))
+        } else {
+            fdops.detachLocalWaitHead(core, pm, rk, ridU32, epC, nIdx, msgGen)
+        }
+    } else if subOp == 4 {
+        let edgeBit = msg.payload[2]
+        if nIdx >= 0 && core.epollWatchDirPhys != 0 {
+            let wp = core.epollWatchPtr(pm, nIdx)
+            if wp[0].used && wp[0].ownerCore == msg.senderCore && (msgGen == 0 || wp[0].watchGen == msgGen) {
+                wp[0].lastEv &= ~edgeBit
+                var clr: u16 = 0
+                if (edgeBit & 1) != 0 { clr |= u16(fdops.POLLIN | fdops.POLLRDNORM) }
+                if (edgeBit & 4) != 0 { clr |= u16(fdops.POLLOUT | fdops.POLLWRNORM) }
+                wp[0].pad1 &= ~clr
+            }
+        }
+    } else if subOp == 5 {
+        let newOwner = msg.payload[1]
+        let newRid   = ring.getU32LE(&msg.payload, 8)
+        if nIdx >= 0 && core.epollWatchDirPhys != 0 {
+            let wp = core.epollWatchPtr(pm, nIdx)
+            if wp[0].used {
+                wp[0].ownerCore = newOwner
+                wp[0].resId = newRid
+                wp[0].lastEv = 0
+                wp[0].pad1 = 0
+                let wGen = wp[0].watchGen
+                var sp6: [48]byte = [0; 48]
+                sp6[0] = byte(6); sp6[1] = core.coreId; sp6[2] = tcb.FD_SOCKET
+                ring.putU32LE(mut &sp6, 4, u32(nIdx))
+                ring.putU32LE(mut &sp6, 8, newRid)
+                ring.putU16LE(mut &sp6, 12, wGen)
+                sendToCore(core, txPeer, newOwner, ring.msgWithPayloadMuxUrgent(ring.OP_EPOLL_NOTIFY, core.coreId, byte(14), sp6))
+            }
+        }
+    } else if subOp == 6 {
+        let epC = msg.payload[1]
+        let rid = int(ring.getU32LE(&msg.payload, 8))
+        if rid >= 0 && rid < core.net.sockLoopEnd() {
+            var wh = core.net.sockPtrRo(rid)[0].waitHead
+            core.waitHeadUpdateGen(pm, mut &wh, ring.WH_OBJ_SOCK, u16(rid), epC, nIdx, msgGen)
+            core.net.sockPtr(rid)[0].waitHead = wh
+        }
+    } else if subOp == 7 {
+        let oldOwner = msg.payload[1]
+        let newOwner = msg.payload[2]
+        let newRid   = ring.getU32LE(&msg.payload, 8)
+        let oldSock  = ring.getU16LE(&msg.payload, 14)
+        let rev      = ring.getU32LE(&msg.payload, 16)
+        if nIdx >= 0 && core.epollWatchDirPhys != 0 {
+            var pushEpId7 = -1
+            if true {
+                let wp = core.epollWatchPtr(pm, nIdx)
+                if wp[0].used && (msgGen == 0 || wp[0].watchGen == msgGen) &&
+                   wp[0].ownerCore == oldOwner && wp[0].resId == u32(oldSock) {
+                    wp[0].ownerCore = newOwner
+                    wp[0].resId     = newRid
+                    wp[0].pad1      = u16(rev & 0xffff)
+                    if (wp[0].lastEv & tcb.EPOLL_LASTEV_DISARMED) == 0 && (rev & (u32(wp[0].events) | fdops.POLLERR | fdops.POLLHUP)) != 0 {
+                        pushEpId7 = int(wp[0].epollIdx)
+                    }
+                }
+            }
+            if pushEpId7 >= 0 { core.pushEpollReady(pm, pushEpId7, nIdx) }
+        }
+    }
+}
+
 fn handleLoopbackConnMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch.PhysMapper, msg: ring.KernelMsg) {
     let isAck = msg.payload[0]
     let connIsV6 = msg.payload[1] != 0
@@ -5278,14 +6275,24 @@ fn handleLoopbackDataMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, p
     let tGen  = ring.getU16LE(&msg.payload, 6)
     var valid = false
     if dSock >= 0 && dSock < core.net.sockLoopEnd() {
-        let sp = core.net.sockPtr(dSock)
-        let st = sp[0].state
-        if st != net.SOCK_FREE && st != net.SOCK_CLOSED && (tGen == 0 || sp[0].ackTick == tGen) {
+        let roD = core.net.sockPtrRo(dSock)[0]
+        let st = roD.state
+        if st == net.SOCK_MIGRATED && (tGen == 0 || roD.ackTick == tGen) {
+            if mode == 2 || mode == 0 {
+                var fp: [48]byte = msg.payload
+                ring.putU16LE(mut &fp, 0, roD.migTargetSock())
+                ring.putU16LE(mut &fp, 6, roD.migTargetGen())
+                core.sockMigForwards += 1
+                sendToCore(core, txPeer, roD.migTargetCore(), ring.msgWithPayloadMuxUrgent(ring.OP_LOOPBACK_DATA, core.coreId, msg.payloadLen, fp))
+                return
+            }
+        }
+        if st != net.SOCK_FREE && st != net.SOCK_CLOSED && st != net.SOCK_MIGRATED && st != net.SOCK_MIG_RESERVED && (tGen == 0 || roD.ackTick == tGen) {
             valid = true
             if mode == 2 {
                 let dLen32 = ring.getU32LE(&msg.payload, 8)
-                if dLen32 > 0 && dLen32 <= u32(net.SOCK_BUF_SIZE) && sp[0].rxBufPhys != 0 {
-                    sp[0].rxTail = sp[0].rxTail +% dLen32
+                if dLen32 > 0 && dLen32 <= u32(net.SOCK_BUF_SIZE) && roD.rxBufPhys != 0 {
+                    core.net.sockPtr(dSock)[0].rxTail = roD.rxTail +% dLen32
                 }
             }
         }
@@ -5358,7 +6365,15 @@ fn handleLoopbackFinMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm
         let credit = ring.getU32LE(&msg.payload, 8)
         if dSock < core.net.sockLoopEnd() && credit > 0 {
             let ro = core.net.sockPtrRo(dSock)[0]
-            if ro.state != net.SOCK_FREE && ro.state != net.SOCK_CLOSED && (tGen == 0 || ro.ackTick == tGen) {
+            if ro.state == net.SOCK_MIGRATED && (tGen == 0 || ro.ackTick == tGen) {
+                var fp: [48]byte = msg.payload
+                ring.putU16LE(mut &fp, 2, ro.migTargetSock())
+                ring.putU16LE(mut &fp, 4, ro.migTargetGen())
+                core.sockMigForwards += 1
+                sendToCore(core, txPeer, ro.migTargetCore(), ring.msgWithPayloadFlags(ring.OP_LOOPBACK_FIN, core.coreId, msg.flags, msg.payloadLen, fp))
+                return
+            }
+            if ro.state != net.SOCK_FREE && ro.state != net.SOCK_CLOSED && ro.state != net.SOCK_MIG_RESERVED && (tGen == 0 || ro.ackTick == tGen) {
                 core.net.sockPtr(dSock)[0].sndUna = ro.sndUna +% credit
                 fdops.notifySocketEpoll(core, pm, dSock)
                 core.wakeReplayWaiters(tcb.WAIT_CAT_NET, tcb.REPLAY_NET_SEND, u32(dSock), 1)
@@ -5372,9 +6387,19 @@ fn handleLoopbackFinMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm
     let defRx = if msg.payloadLen >= 16 { ring.getU64LE(&msg.payload, 8) } else { u64(0) }
     if dSock < core.net.sockLoopEnd() {
         let ro = core.net.sockPtrRo(dSock)[0]
-        if ro.state != net.SOCK_FREE && (tGen == 0 || ro.ackTick == tGen) {
+        if ro.state == net.SOCK_MIGRATED && (tGen == 0 || ro.ackTick == tGen) {
+            var fp: [48]byte = msg.payload
+            ring.putU16LE(mut &fp, 2, ro.migTargetSock())
+            ring.putU16LE(mut &fp, 4, ro.migTargetGen())
+            if defRx != 0 && fp[6] == 0 { fp[6] = msg.senderCore + 1 }
+            core.sockMigForwards += 1
+            sendToCore(core, txPeer, ro.migTargetCore(), ring.msgWithPayloadMuxUrgent(ring.OP_LOOPBACK_FIN, core.coreId, msg.payloadLen, fp))
+            return
+        }
+        if ro.state != net.SOCK_FREE && ro.state != net.SOCK_MIG_RESERVED && (tGen == 0 || ro.ackTick == tGen) {
             let sp = core.net.sockPtr(dSock)
             sp[0].peerFin  = true
+            sp[0].sockFlags &= ~net.SOCK_F_MIGRATING
             if !shutWrOnly {
                 sp[0].peerSock = net.SOCK_NONE
                 sp[0].peerCore = byte(0xff)
@@ -5387,10 +6412,15 @@ fn handleLoopbackFinMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm
         }
     }
     if defRx != 0 {
-        var rp: [48]byte = [0; 48]
-        rp[0] = byte(3)
-        ring.putU64LE(mut &rp, 8, defRx)
-        sendToCore(core, txPeer, msg.senderCore, ring.msgWithPayload(ring.OP_LOOPBACK_FIN, core.coreId, byte(16), rp))
+        let freeCore = if msg.payload[6] != 0 { msg.payload[6] - 1 } else { msg.senderCore }
+        if freeCore == core.coreId {
+            core.pool.freeOrder(pm, defRx, 4)
+        } else {
+            var rp: [48]byte = [0; 48]
+            rp[0] = byte(3)
+            ring.putU64LE(mut &rp, 8, defRx)
+            sendToCore(core, txPeer, freeCore, ring.msgWithPayload(ring.OP_LOOPBACK_FIN, core.coreId, byte(16), rp))
+        }
     }
 }
 
@@ -6333,92 +7363,8 @@ fn handleInboundMsg(
         ring.OP_LOOPBACK_CONN   { handleLoopbackConnMsg(core, txPeer, pm, msg) }
         ring.OP_LOOPBACK_DATA   { handleLoopbackDataMsg(core, txPeer, pm, msg) }
         ring.OP_LOOPBACK_FIN    { handleLoopbackFinMsg(core, txPeer, pm, msg) }
-        ring.OP_EPOLL_NOTIFY {
-            let subOp  = msg.payload[0]
-            let nIdx   = i32(ring.getU32LE(&msg.payload, 4))
-            let msgGen = ring.getU16LE(&msg.payload, 12)
-            if subOp == 0 {
-                let rev = ring.getU32LE(&msg.payload, 8)
-                if nIdx >= 0 && core.epollWatchDirPhys != 0 {
-                    let wp = core.epollWatchPtr(pm, nIdx)
-                    if wp[0].used && wp[0].ownerCore == msg.senderCore && (msgGen == 0 || wp[0].watchGen == msgGen) {
-                        wp[0].pad1 = u16(rev & 0xffff)
-                        let eId = int(wp[0].epollIdx)
-                        if (wp[0].lastEv & tcb.EPOLL_LASTEV_DISARMED) == 0 && (rev & (u32(wp[0].events) | fdops.POLLERR | fdops.POLLHUP)) != 0 {
-                            core.pushEpollReady(pm, eId, nIdx)
-                        }
-                    }
-                }
-            } else if subOp == 1 {
-                let epC = msg.payload[1]
-                let rk  = msg.payload[2]
-                let ridU32 = ring.getU32LE(&msg.payload, 8)
-                let _ = fdops.attachLocalWaitHead(core, pm, rk, ridU32, epC, nIdx, msgGen)
-                if rk == tcb.FD_LEXFS_FILE && (ridU32 & fdops.LEXFS_RES_RID_FLAG) != 0 {
-                    let rev = fdops.lexfsPollEventsByRid(core, pm, ridU32)
-                    if rev != 0 {
-                        core.notifyOneEpollWatch(pm, nIdx, epC, msgGen, rev)
-                    } else {
-                        fdops.enqueueLexFsResPollNotify(core, pm, int((ridU32 >> 24) & 0xff), ridU32 & 0xffff, u32(fdops.POLLIN | fdops.POLLOUT))
-                    }
-                } else if fdops.isWaitHeadKind(rk, ridU32) {
-                    let rev = fdops.fdPollEventsByRes(core, pm, 0, rk, u16(ridU32), u32(0))
-                    core.notifyOneEpollWatch(pm, nIdx, epC, msgGen, rev)
-                }
-            } else if subOp == 2 {
-                let g2 = ring.getU16LE(&msg.payload, 8)
-                if nIdx >= 0 && core.epollWatchDirPhys != 0 {
-                    let wp = core.epollWatchPtr(pm, nIdx)
-                    if wp[0].used && (g2 == 0 || wp[0].watchGen == g2) {
-                        core.unlinkAndFreeEpollNode(pm, nIdx)
-                    }
-                }
-            } else if subOp == 3 {
-                let epC = msg.payload[1]
-                let rk  = msg.payload[2]
-                let ridU32 = ring.getU32LE(&msg.payload, 8)
-                fdops.detachLocalWaitHead(core, pm, rk, ridU32, epC, nIdx, msgGen)
-            } else if subOp == 4 {
-                let edgeBit = msg.payload[2]
-                if nIdx >= 0 && core.epollWatchDirPhys != 0 {
-                    let wp = core.epollWatchPtr(pm, nIdx)
-                    if wp[0].used && wp[0].ownerCore == msg.senderCore && (msgGen == 0 || wp[0].watchGen == msgGen) {
-                        wp[0].lastEv &= ~edgeBit
-                        var clr: u16 = 0
-                        if (edgeBit & 1) != 0 { clr |= u16(fdops.POLLIN | fdops.POLLRDNORM) }
-                        if (edgeBit & 4) != 0 { clr |= u16(fdops.POLLOUT | fdops.POLLWRNORM) }
-                        wp[0].pad1 &= ~clr
-                    }
-                }
-            } else if subOp == 5 {
-                let newOwner = msg.payload[1]
-                let newRid   = ring.getU32LE(&msg.payload, 8)
-                if nIdx >= 0 && core.epollWatchDirPhys != 0 {
-                    let wp = core.epollWatchPtr(pm, nIdx)
-                    if wp[0].used {
-                        wp[0].ownerCore = newOwner
-                        wp[0].resId = newRid
-                        wp[0].lastEv = 0
-                        wp[0].pad1 = 0
-                        let wGen = wp[0].watchGen
-                        var sp6: [48]byte = [0; 48]
-                        sp6[0] = byte(6); sp6[1] = core.coreId; sp6[2] = tcb.FD_SOCKET
-                        ring.putU32LE(mut &sp6, 4, u32(nIdx))
-                        ring.putU32LE(mut &sp6, 8, newRid)
-                        ring.putU16LE(mut &sp6, 12, wGen)
-                        sendToCore(core, txPeer, newOwner, ring.msgWithPayloadMuxUrgent(ring.OP_EPOLL_NOTIFY, core.coreId, byte(14), sp6))
-                    }
-                }
-            } else if subOp == 6 {
-                let epC = msg.payload[1]
-                let rid = int(ring.getU32LE(&msg.payload, 8))
-                if rid >= 0 && rid < core.net.sockLoopEnd() {
-                    var wh = core.net.sockPtrRo(rid)[0].waitHead
-                    core.waitHeadUpdateGen(pm, mut &wh, ring.WH_OBJ_SOCK, u16(rid), epC, nIdx, msgGen)
-                    core.net.sockPtr(rid)[0].waitHead = wh
-                }
-            }
-        }
+        ring.OP_SOCK_MIGRATE    { handleSockMigrateMsg(core, txPeer, pm, msg) }
+        ring.OP_EPOLL_NOTIFY    { handleEpollNotifyMsg(core, txPeer, pm, msg) }
         ring.OP_SIGNAL_REQ {
             let seq        = ring.getU32LE(&msg.payload, 0)
             let callerSlot = ring.getU16LE(&msg.payload, 4)

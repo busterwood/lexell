@@ -25,6 +25,12 @@ pub const SOCK_F_V6ONLY: byte      = 0x08
 pub const SOCK_F_HAS_EXT: byte     = 0x10
 pub const SOCK_F_IPV6_WIRE: byte   = 0x20
 pub const SOCK_F_NODELAY: byte     = 0x40
+pub const SOCK_F_MIGRATING: byte   = 0x80
+
+pub const MIG_STREAK_THRESH: byte     = 4
+pub const MIG_F_FOREIGN_RX_POOL: byte = 0x01
+pub const MIG_F_PEER_ACKED: byte      = 0x02
+pub const MIG_F_LEADER_ACKED: byte    = 0x04
 
 pub const SOCK_KIND_TCP: byte     = 1
 pub const SOCK_KIND_UDP: byte     = 2
@@ -41,6 +47,8 @@ pub const SOCK_ESTABLISHED: byte = 5
 pub const SOCK_CLOSE_WAIT: byte  = 6
 pub const SOCK_CLOSED: byte      = 7
 pub const SOCK_SYN_SENT: byte    = 8
+pub const SOCK_MIGRATED: byte    = 9
+pub const SOCK_MIG_RESERVED: byte = 10
 
 const ETHERTYPE_ARP: u16  = 0x0806
 const ETHERTYPE_IPV4: u16 = 0x0800
@@ -270,6 +278,58 @@ pub fn (s: mut &TcpSocket) setUnixOwner(uid: u32, gid: u32, mode: u32) {
 
 pub fn (s: mut &TcpSocket) setUnixOwnPid(pid: u32) {
     s.txRetryTick = pid
+}
+
+// Typed accessors for loopback TCP hysteresis & lock-free socket migration.
+// Reuses fields unused on (isLoopback && sockKind == SOCK_KIND_TCP), keeping sizeof(TcpSocket) == 128.
+pub fn (s: &TcpSocket) migLastRemoteCorePlus1(): byte { return s.remoteMac[0] }
+pub fn (s: &TcpSocket) migRemoteStreak(): byte        { return s.remoteMac[1] }
+pub fn (s: &TcpSocket) migRxOrigCore(): byte          { return s.remoteMac[2] }
+pub fn (s: &TcpSocket) migFlags(): byte               { return s.remoteMac[3] }
+pub fn (s: &TcpSocket) migTargetCore(): byte          { return s.remoteMac[4] }
+pub fn (s: &TcpSocket) migLeaderCore(): byte          { return s.remoteMac[5] }
+pub fn (s: &TcpSocket) migTargetSock(): u16           { return s.udpSrcPort }
+pub fn (s: &TcpSocket) migTargetGen(): u16            { return s.udpMsgLen }
+pub fn (s: &TcpSocket) migFd(): u32                   { return s.synTick }
+pub fn (s: &TcpSocket) migLeaderSlot(): u32           { return s.txRetryTick }
+
+pub fn (s: mut &TcpSocket) resetMigStreak() {
+    s.remoteMac[0] = byte(0)
+    s.remoteMac[1] = byte(0)
+}
+
+pub fn (s: mut &TcpSocket) setMigStreak(corePlus1: byte, streak: byte) {
+    s.remoteMac[0] = corePlus1
+    s.remoteMac[1] = streak
+}
+
+pub fn (s: mut &TcpSocket) setMigRxOrig(origCore: byte, isForeign: bool) {
+    s.remoteMac[2] = origCore
+    if isForeign {
+        s.remoteMac[3] = s.remoteMac[3] | MIG_F_FOREIGN_RX_POOL
+    } else {
+        s.remoteMac[3] = s.remoteMac[3] & ~MIG_F_FOREIGN_RX_POOL
+    }
+}
+
+pub fn (s: mut &TcpSocket) setMigFlags(fl: byte) {
+    s.remoteMac[3] = fl
+}
+
+pub fn (s: mut &TcpSocket) orMigFlags(fl: byte) {
+    s.remoteMac[3] = s.remoteMac[3] | fl
+}
+
+pub fn (s: mut &TcpSocket) setMigTarget(targetCore: byte, targetSock: u16, targetGen: u16) {
+    s.remoteMac[4] = targetCore
+    s.udpSrcPort   = targetSock
+    s.udpMsgLen    = targetGen
+}
+
+pub fn (s: mut &TcpSocket) setMigFdMeta(leaderCore: byte, leaderSlot: u32, fd: u32) {
+    s.remoteMac[5] = leaderCore
+    s.txRetryTick  = leaderSlot
+    s.synTick      = fd
 }
 
 pub type NetBridgeCtrl = extern value record {
@@ -1481,6 +1541,38 @@ pub fn (net: mut &CoreNet) allocSocket(
     return net.allocSocketWithKind(pool, pm, SOCK_KIND_TCP)
 }
 
+pub fn (net: mut &CoreNet) allocSocketMigReserved(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper
+): int {
+    let i = net.allocSocketSlotGrow(pool, pm)
+    if i < 0 { return -1 }
+    var g = net.sockNextGen +% 1
+    if g == 0 { g = 1 }
+    net.sockNextGen = g
+    net.sockPtr(i)[0].state      = SOCK_MIG_RESERVED
+    net.sockPtr(i)[0].sockKind   = SOCK_KIND_TCP
+    net.sockPtr(i)[0].isLoopback = true
+    net.sockPtr(i)[0].refCount   = byte(1)
+    net.sockPtr(i)[0].ackTick    = g
+    net.activeCount += 1
+    return i
+}
+
+pub fn (net: mut &CoreNet) retireMigratedSlot(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    sockIdx: int
+) {
+    if sockIdx < 0 || sockIdx >= net.sockLoopEnd() { return }
+    let st = net.sockPtrRo(sockIdx)[0].state
+    if st != SOCK_MIGRATED && st != SOCK_MIG_RESERVED { return }
+    net.sockPtr(sockIdx)[0].rxBufPhys = u64(0)
+    net.sockPtr(sockIdx)[0].txBufPhys = u64(0)
+    net.sockPtr(sockIdx)[0].zcPhys    = u64(0)
+    net.freeSocketSlot(pool, pm, sockIdx)
+}
+
 pub fn (net: mut &CoreNet) allocSocketV6(
     pool: mut &pmm.FramePool,
     pm: arch.PhysMapper,
@@ -1747,6 +1839,9 @@ pub fn (net: &CoreNet) hasRxOrEof(sockIdx: int): bool {
         return true
     }
     let s = net.sockPtrRo(sockIdx)[0]
+    if s.state == SOCK_MIGRATED || s.state == SOCK_MIG_RESERVED {
+        return false
+    }
     if s.rxTail != s.rxHead || (s.sockKind == SOCK_KIND_UNIX && s.reusePort == 1 && s.udpMsgLen != 0) {
         return true
     }
@@ -1759,6 +1854,9 @@ pub fn (net: &CoreNet) hasTxSpaceOrClosed(sockIdx: int): bool {
         return true
     }
     let s = net.sockPtrRo(sockIdx)[0]
+    if s.state == SOCK_MIGRATED || s.state == SOCK_MIG_RESERVED || (s.sockFlags & SOCK_F_MIGRATING) != 0 {
+        return false
+    }
     if s.state == SOCK_FREE || s.state == SOCK_CLOSED {
         return true
     }
@@ -2651,6 +2749,9 @@ pub fn (net: mut &CoreNet) tcpQueueData(
     let s = net.sockPtrRo(sockIdx)[0]
     if (s.sockFlags & SOCK_F_SHUT_WR) != 0 {
         return -32 // -EPIPE
+    }
+    if (s.sockFlags & SOCK_F_MIGRATING) != 0 {
+        return -11 // -EAGAIN
     }
     if s.state == SOCK_CLOSED || s.state == SOCK_FREE {
         if net.isSockStale(pm, sockIdx) { return -104 }
