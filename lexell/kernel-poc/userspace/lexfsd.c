@@ -3795,12 +3795,14 @@ struct lock_waiter_entry {
     uint64_t start;
     uint64_t end;
     uint64_t wait_token;
+    uint64_t seq;
 };
 
 static struct lexfs_chan_ctrl *g_chan_ctrl = NULL;
 static struct flock_entry      g_flocks[MAX_FLOCK_ENTRIES];
 static struct fcntl_lock_entry g_fcntl_locks[MAX_FCNTL_LOCKS];
 static struct lock_waiter_entry g_lock_waiters[MAX_LOCK_WAITERS];
+static uint64_t g_lock_waiter_seq = 0;
 
 static void push_wake_token(uint64_t tok) {
     if (!g_chan_ctrl || tok == 0ULL) return;
@@ -3912,10 +3914,24 @@ static int fcntl_apply_range(uint32_t ino, uint32_t pid, uint8_t l_type, uint64_
 }
 
 static void wake_eligible_waiters(uint32_t ino) {
-    for (int i = 0; i < MAX_LOCK_WAITERS; i++) {
-        struct lock_waiter_entry *w = &g_lock_waiters[i];
-        if (!w->used) continue;
-        if (ino != 0U && w->ino != ino) continue;
+    /* Wake eligible lock waiters in strict FIFO enqueue order to prevent
+     * lower-slot starvation under lock contention. */
+    uint8_t skipped[MAX_LOCK_WAITERS];
+    memset(skipped, 0, sizeof(skipped));
+    for (;;) {
+        int best = -1;
+        uint64_t best_seq = UINT64_MAX;
+        for (int i = 0; i < MAX_LOCK_WAITERS; i++) {
+            struct lock_waiter_entry *w = &g_lock_waiters[i];
+            if (!w->used || skipped[i]) continue;
+            if (ino != 0U && w->ino != ino) continue;
+            if (w->seq < best_seq) {
+                best_seq = w->seq;
+                best = i;
+            }
+        }
+        if (best < 0) break;
+        struct lock_waiter_entry *w = &g_lock_waiters[best];
         int rc = w->is_flock
             ? flock_apply(w->ino, w->pid, w->fd, w->op_or_type)
             : fcntl_apply_range(w->ino, w->pid, (uint8_t)w->op_or_type, w->start, w->end);
@@ -3923,6 +3939,8 @@ static void wake_eligible_waiters(uint32_t ino) {
             uint64_t tok = w->wait_token;
             w->used = 0;
             push_wake_token(tok);
+        } else {
+            skipped[best] = 1;
         }
     }
 }
@@ -3942,6 +3960,7 @@ static int enqueue_lock_waiter(
             g_lock_waiters[i].start = start;
             g_lock_waiters[i].end = end;
             g_lock_waiters[i].wait_token = tok;
+            g_lock_waiters[i].seq = ++g_lock_waiter_seq;
             return 0;
         }
     }

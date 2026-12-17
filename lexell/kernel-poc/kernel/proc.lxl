@@ -7139,7 +7139,8 @@ fn evalCorePlacementLoad(
     myCr3: u64,
     myOwnedCores: int,
     foreignOnlyCores: int,
-    isSvcCtx: bool
+    isSvcCtx: bool,
+    offloadReactorPool: bool
 ): u32 {
     let isBatch = qosClass >= wlm.QOS_BATCH_BG
     let tFlags = mp[0].coreTopoFlags[c]
@@ -7168,12 +7169,13 @@ fn evalCorePlacementLoad(
     }
     let isSelf = (c == int(core.coreId))
     let isMine = isSelf || core.sharedCr3Mask.test(c) || (myCr3 != 0 && peerCr3 == myCr3)
-    // When 2 concurrent non-ServiceCtx processes partition the machine (e.g. go_server +
-    // go_client), account for the leader's own main thread so leader and worker cores
-    // balance evenly; leave ServiceCtx (e.g. Python GIL / Tokio), single-process, and SMT
-    // topology scoring unchanged.
-    if isSelf && !isSvcCtx && leaderIdx >= 0 && foreignOnlyCores == 1 {
-        load += u32(2)
+    let reactorOffload = offloadReactorPool && foreignOnlyCores == 1
+    if isSelf && leaderIdx >= 0 && foreignOnlyCores == 1 {
+        if reactorOffload {
+            load += u32(24)
+        } else if !isSvcCtx {
+            load += u32(2)
+        }
     }
 
     // 1. Elastic Service Core 0 + Core 0 SMT Sibling protection (all nCpus >= 2)
@@ -7194,6 +7196,8 @@ fn evalCorePlacementLoad(
             } else {
                 u32(7)
             }
+        } else if !isSelf && core0HasServices && reactorOffload {
+            load += u32(24)
         } else if core0HasServices && peerBusy >= 60 && (peerBusy >= peerIdle || c0FsBusy) {
             load += u32(3)
         } else {
@@ -7308,12 +7312,27 @@ pub fn pickLeastLoadedCore(core: mut &tcb.CoreLocal, leaderIdx: int, sctx: tcb.S
         return byte(fb)
     }
     let mp = arch.virtSliceMut[tcb.CorePeerTable](core.peerTableVa, 1)
-    if core.coreId != 0 && nCpus <= 4 && leaderIdx >= 0 && core.tcbPtrRo(leaderIdx)[0].remoteLiveCount == 0 && core.mprotectOps >= 64 {
+    if core.coreId != 0 && nCpus <= 4 && leaderIdx >= 0 && core.tcbPtrRo(leaderIdx)[0].remoteLiveCount <= 1 && core.mprotectOps >= 64 {
         core.nextThreadCore = core.coreId
         mp[0].coreLoads[int(core.coreId)] += 1
         return core.coreId
     }
-    if core.coreId != 0 && core.dynArenaBase != 0 && leaderIdx >= 0 && core.futexOps >= 4 && core.busyTicks >= 20 {
+    // Detect a pure single-threaded listening event-loop reactor on an AP core (epoll +
+    // active SOCK_LISTEN, no worker threads placed on leader core yet, not a JIT/GVL
+    // runtime) so lazy blocking/worker pools offload onto our dedicated sibling AP core
+    // instead of contending with the event-loop / TLS reactor or Service Core 0.
+    var offloadReactorPool = false
+    if core.coreId != 0 && nCpus <= 4 && leaderIdx >= 0 && core.busyTicks >= 20 &&
+       core.mprotectOps < 64 && core.epollNumChunks > 0 && core.net.activeCount > 0 &&
+       mp[0].coreLoads[int(core.coreId)] == 0 {
+        for si in 0..core.net.sockLoopEnd() {
+            if core.net.sockPtrRo(si)[0].state == net.SOCK_LISTEN {
+                offloadReactorPool = true
+                break
+            }
+        }
+    }
+    if core.coreId != 0 && core.dynArenaBase != 0 && leaderIdx >= 0 && core.futexOps >= 4 && core.busyTicks >= 20 && !offloadReactorPool {
         let curRem = core.tcbPtrRo(leaderIdx)[0].remoteLiveCount
         if curRem <= 1 {
             var idleAp: int = 0
@@ -7362,7 +7381,7 @@ pub fn pickLeastLoadedCore(core: mut &tcb.CoreLocal, leaderIdx: int, sctx: tcb.S
     var globalBestC = if startC == 0 { 1 } else { startC }
     for step in 0..nCpus {
         let c = (startC + step) % nCpus
-        let load = evalCorePlacementLoad(core, mp, nCpus, leaderIdx, c, qosClass, core0HasServices, myCr3, myOwnedCores, foreignOnlyCores, isSvcCtx)
+        let load = evalCorePlacementLoad(core, mp, nCpus, leaderIdx, c, qosClass, core0HasServices, myCr3, myOwnedCores, foreignOnlyCores, isSvcCtx, offloadReactorPool)
         let l2Busy = evalL2ClusterPeersBusy(core, mp, nCpus, c)
         if load < minGlobalLoad || (load == minGlobalLoad && !preferLocal && l2Busy < minL2Busy) {
             minGlobalLoad = load
@@ -7379,7 +7398,7 @@ pub fn pickLeastLoadedCore(core: mut &tcb.CoreLocal, leaderIdx: int, sctx: tcb.S
         var bestLoad: u32 = 0xffff_ffff
         for step in 0..nCpus {
             let c = (startC + step) % nCpus
-            let load = evalCorePlacementLoad(core, mp, nCpus, leaderIdx, c, qosClass, core0HasServices, myCr3, myOwnedCores, foreignOnlyCores, isSvcCtx)
+            let load = evalCorePlacementLoad(core, mp, nCpus, leaderIdx, c, qosClass, core0HasServices, myCr3, myOwnedCores, foreignOnlyCores, isSvcCtx, offloadReactorPool)
             if load > minGlobalLoad { continue }
             let tier: u32 = if mp[0].coreNumaNode[c] == myNode && mp[0].coreL3Group[c] == myL3 && mp[0].coreL2Group[c] == myL2 {
                 u32(0)
