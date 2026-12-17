@@ -1,0 +1,376 @@
+// web_canvas: HTML5 Canvas 2D rendering context state, CSS color/font parsing,
+// path/transform stack, and native LexUI OP_PATCH_CANVAS binary command encoder.
+
+import "math"
+import "strings"
+import "../dom/arena_dom" as dom
+import "../css/css_parse"
+import "./js_value"
+import "./js_vm"
+
+pub const CANVAS_CMD_STROKE_POLYLINE: int = 0x01
+pub const CANVAS_CMD_FILL_RECTS: int      = 0x02
+pub const CANVAS_CMD_FILL_POLYGON: int    = 0x04
+pub const CANVAS_CMD_DRAW_CIRCLES: int    = 0x05
+pub const CANVAS_CMD_DRAW_TEXT: int       = 0x06
+
+pub const CANVAS2D_METHODS_PIPE: str = "clearRect|fillRect|strokeRect|beginPath|moveTo|lineTo|closePath|arc|stroke|fill|fillText|save|restore|translate|scale"
+
+pub type CanvasSaveFrame = record {
+    pub fillStyle: str
+    pub strokeStyle: str
+    pub fillRgba: u32
+    pub strokeRgba: u32
+    pub lineWidth: float
+    pub font: str
+    pub fontSizePt: int
+    pub tx: float
+    pub ty: float
+    pub sx: float
+    pub sy: float
+}
+
+pub type Canvas2dState = record {
+    pub nodeId: u32
+    pub fillStyle: str
+    pub strokeStyle: str
+    pub fillRgba: u32
+    pub strokeRgba: u32
+    pub lineWidth: float
+    pub font: str
+    pub fontSizePt: int
+    pub tx: float
+    pub ty: float
+    pub sx: float
+    pub sy: float
+    pub saved: []CanvasSaveFrame
+    pub pathPts: []float
+    pub hasArc: bool
+    pub arcCx: float
+    pub arcCy: float
+    pub arcR: float
+    pub cmds: []byte
+}
+
+pub type CanvasSub = record {
+    pub contexts: []Canvas2dState
+    pub nodeToCtx: FastMap[u32, int]
+}
+
+pub fn newCanvasSub(): CanvasSub {
+    return CanvasSub{contexts: [], nodeToCtx: newFastMap[u32, int]()}
+}
+
+pub fn getOrCreateContext(cv: mut &CanvasSub, nodeId: u32): int {
+    match cv.nodeToCtx.get(&nodeId) {
+        Some(cid) { return cid }
+        None {
+            let cid = len(cv.contexts)
+            append(mut &cv.contexts, Canvas2dState{
+                nodeId: nodeId, fillStyle: "#000000", strokeStyle: "#000000",
+                fillRgba: u32(0xFF000000), strokeRgba: u32(0xFF000000),
+                lineWidth: 1.0f, font: "14px sans-serif", fontSizePt: 14,
+                tx: 0.0f, ty: 0.0f, sx: 1.0f, sy: 1.0f,
+                saved: [], pathPts: [], hasArc: false, arcCx: 0.0f, arcCy: 0.0f, arcR: 0.0f,
+                cmds: withCapacity(128)
+            })
+            cv.nodeToCtx.put(nodeId, cid)
+            return cid
+        }
+    }
+}
+
+pub fn canvasCmdsFor(cv: &CanvasSub, nodeId: u32): []byte {
+    match cv.nodeToCtx.get(&nodeId) {
+        Some(cid) {
+            var out: []byte = withCapacity(len(cv.contexts[cid].cmds))
+            for i in 0..len(cv.contexts[cid].cmds) { append(mut &out, cv.contexts[cid].cmds[i]) }
+            return out
+        }
+        None { return [] }
+    }
+}
+
+pub fn canvasNodeIds(cv: &CanvasSub): []u32 {
+    var out: []u32 = withCapacity(len(cv.contexts))
+    for i in 0..len(cv.contexts) { append(mut &out, cv.contexts[i].nodeId) }
+    return out
+}
+
+pub fn trimCanvas(cv: mut &CanvasSub) {
+    for i in 0..len(cv.contexts) {
+        cv.contexts[i].pathPts = []
+        cv.contexts[i].saved = []
+        cv.contexts[i].cmds = []
+    }
+}
+
+// ---------------------------------------------------------------- Color, Font & Binary Command Encoding
+
+fn argAt(args: &[js_value.JsVal], i: int): js_value.JsVal {
+    return if i < len(args) { args[i] } else { js_value.JS_UNDEF }
+}
+
+fn parseFontSizePt(fontStr: &str): int {
+    let n = len(fontStr)
+    var i = 0
+    while i < n {
+        let c = strByte(fontStr, i)
+        if c >= byte('0') && c <= byte('9') {
+            var acc = 0
+            while i < n && strByte(fontStr, i) >= byte('0') && strByte(fontStr, i) <= byte('9') {
+                acc = acc * 10 + int(strByte(fontStr, i) - byte('0'))
+                i += 1
+            }
+            if acc >= 6 && acc <= 144 { return acc }
+        }
+        i += 1
+    }
+    return 14
+}
+
+fn cssRgbaToLexui(c: u32): u32 {
+    if c == u32(0) { return u32(0) }
+    let r = (c >> 24) & u32(0xFF)
+    let g = (c >> 16) & u32(0xFF)
+    let b = (c >> 8) & u32(0xFF)
+    let a = c & u32(0xFF)
+    return (a << 24) | (b << 16) | (g << 8) | r
+}
+
+fn parseCssColorLexui(raw: &str): u32 {
+    match css_parse.parseColor(raw) {
+        Some(c) { return cssRgbaToLexui(c) }
+        None { return u32(0xFF000000) }
+    }
+}
+
+fn parseAttrFloatOr(a: &dom.DomArena, nid: u32, attrName: &str, fallback: float): float {
+    match a.getAttrByName(nid, attrName) {
+        Some(s) {
+            let t = strings.trim(&s)
+            match math.parse(&t) { Some(f) { return f } None { return fallback } }
+        }
+        None { return fallback }
+    }
+}
+
+fn pushU8(b: mut &[]byte, v: int) { append(mut &b, byte(v & 0xFF)) }
+fn pushU16(b: mut &[]byte, v: int) { append(mut &b, byte(v & 0xFF)); append(mut &b, byte((v >> 8) & 0xFF)) }
+fn pushU32(b: mut &[]byte, v: u32) {
+    let x = int(v)
+    append(mut &b, byte(x & 0xFF)); append(mut &b, byte((x >> 8) & 0xFF))
+    append(mut &b, byte((x >> 16) & 0xFF)); append(mut &b, byte((x >> 24) & 0xFF))
+}
+fn pushF32(b: mut &[]byte, v: float) { pushU32(mut &b, u32(int(math.bitsOf32(v)) & 0xFFFFFFFF)) }
+
+fn emitCanvasFillRect(b: mut &[]byte, x: float, y: float, w: float, h: float, rad: float, rgba: u32) {
+    pushU8(mut &b, CANVAS_CMD_FILL_RECTS); pushU16(mut &b, 1)
+    pushF32(mut &b, x); pushF32(mut &b, y); pushF32(mut &b, w); pushF32(mut &b, h); pushF32(mut &b, rad)
+    pushU32(mut &b, rgba)
+}
+
+fn emitCanvasStrokePolyline(b: mut &[]byte, rgba: u32, strokeW: float, pts: &[float]) {
+    let nPts = len(pts) / 2
+    if nPts < 2 { return }
+    pushU8(mut &b, CANVAS_CMD_STROKE_POLYLINE); pushU32(mut &b, rgba); pushF32(mut &b, strokeW); pushU16(mut &b, nPts)
+    for i in 0..nPts { pushF32(mut &b, pts[i * 2]); pushF32(mut &b, pts[i * 2 + 1]) }
+}
+
+fn emitCanvasFillPolygon(b: mut &[]byte, rgba: u32, pts: &[float]) {
+    let nPts = len(pts) / 2
+    if nPts < 3 { return }
+    pushU8(mut &b, CANVAS_CMD_FILL_POLYGON); pushU32(mut &b, rgba); pushU16(mut &b, nPts)
+    for i in 0..nPts { pushF32(mut &b, pts[i * 2]); pushF32(mut &b, pts[i * 2 + 1]) }
+}
+
+fn emitCanvasDrawCircle(b: mut &[]byte, cx: float, cy: float, r: float, strokeW: float, fillRgba: u32, strokeRgba: u32) {
+    pushU8(mut &b, CANVAS_CMD_DRAW_CIRCLES); pushU16(mut &b, 1)
+    pushF32(mut &b, cx); pushF32(mut &b, cy); pushF32(mut &b, r); pushF32(mut &b, strokeW)
+    pushU32(mut &b, fillRgba); pushU32(mut &b, strokeRgba)
+}
+
+fn emitCanvasDrawText(b: mut &[]byte, x: float, y: float, alignByte: int, sizePt: int, rgba: u32, txt: &str) {
+    pushU8(mut &b, CANVAS_CMD_DRAW_TEXT); pushF32(mut &b, x); pushF32(mut &b, y)
+    pushU8(mut &b, alignByte); pushU8(mut &b, sizePt); pushU32(mut &b, rgba)
+    let n = if len(txt) > 65535 { 65535 } else { len(txt) }
+    pushU16(mut &b, n)
+    for i in 0..n { append(mut &b, strByte(txt, i)) }
+}
+
+// ---------------------------------------------------------------- Canvas 2D Property & Method Dispatch
+
+pub fn canvasPropGet(vm: mut &js_vm.JsVm, cv: &CanvasSub, cid: int, pname: &str): js_value.JsVal {
+    if cid < 0 || cid >= len(cv.contexts) { return js_value.JS_UNDEF }
+    let ctx = &cv.contexts[cid]
+    if pname == "fillStyle" { return vm.heap.newStr(&ctx.fillStyle) }
+    if pname == "strokeStyle" { return vm.heap.newStr(&ctx.strokeStyle) }
+    if pname == "lineWidth" { return js_value.valNum(ctx.lineWidth) }
+    if pname == "font" { return vm.heap.newStr(&ctx.font) }
+    if pname == "canvas" { return js_value.valDomNode(ctx.nodeId) }
+    return js_value.JS_UNDEF
+}
+
+pub fn canvasPropSet(vm: mut &js_vm.JsVm, cv: mut &CanvasSub, cid: int, pname: &str, val: js_value.JsVal): bool {
+    if cid < 0 || cid >= len(cv.contexts) { return true }
+    let ctx = mut &cv.contexts[cid]
+    if pname == "fillStyle" {
+        let s = vm.valToStr(val)
+        ctx.fillRgba = parseCssColorLexui(&s)
+        ctx.fillStyle = s
+        return true
+    }
+    if pname == "strokeStyle" {
+        let s = vm.valToStr(val)
+        ctx.strokeRgba = parseCssColorLexui(&s)
+        ctx.strokeStyle = s
+        return true
+    }
+    if pname == "lineWidth" {
+        let w = vm.toNumber(val)
+        if w > 0.0f && w.isFinite() { ctx.lineWidth = w }
+        return true
+    }
+    if pname == "font" {
+        let s = vm.valToStr(val)
+        ctx.fontSizePt = parseFontSizePt(&s)
+        ctx.font = s
+        return true
+    }
+    return false
+}
+
+pub fn canvasMethodCall(
+    vm: mut &js_vm.JsVm, cv: mut &CanvasSub, arena: &dom.DomArena, cid: int, mname: &str, args: &[js_value.JsVal]
+): js_value.JsVal {
+    if cid < 0 || cid >= len(cv.contexts) { return js_value.JS_UNDEF }
+    let tx = cv.contexts[cid].tx; let ty = cv.contexts[cid].ty
+    let sx = cv.contexts[cid].sx; let sy = cv.contexts[cid].sy
+    if mname == "clearRect" {
+        let x = tx + vm.toNumber(argAt(args, 0)) * sx
+        let y = ty + vm.toNumber(argAt(args, 1)) * sy
+        let w = vm.toNumber(argAt(args, 2)) * sx
+        let h = vm.toNumber(argAt(args, 3)) * sy
+        let cw = parseAttrFloatOr(arena, cv.contexts[cid].nodeId, "width", 300.0f)
+        let ch = parseAttrFloatOr(arena, cv.contexts[cid].nodeId, "height", 150.0f)
+        if x <= 0.0f && y <= 0.0f && w >= cw && h >= ch {
+            cv.contexts[cid].cmds = []
+        } else {
+            emitCanvasFillRect(mut &cv.contexts[cid].cmds, x, y, w, h, 0.0f, u32(0))
+        }
+        return js_value.JS_UNDEF
+    }
+    let ctx = mut &cv.contexts[cid]
+
+    if mname == "fillRect" {
+        let x = tx + vm.toNumber(argAt(args, 0)) * sx
+        let y = ty + vm.toNumber(argAt(args, 1)) * sy
+        let w = vm.toNumber(argAt(args, 2)) * sx
+        let h = vm.toNumber(argAt(args, 3)) * sy
+        let col = ctx.fillRgba
+        emitCanvasFillRect(mut &ctx.cmds, x, y, w, h, 0.0f, col)
+        return js_value.JS_UNDEF
+    }
+    if mname == "strokeRect" {
+        let x = tx + vm.toNumber(argAt(args, 0)) * sx
+        let y = ty + vm.toNumber(argAt(args, 1)) * sy
+        let w = vm.toNumber(argAt(args, 2)) * sx
+        let h = vm.toNumber(argAt(args, 3)) * sy
+        let pts: []float = [x, y, x + w, y, x + w, y + h, x, y + h, x, y]
+        let col = ctx.strokeRgba
+        let lw = ctx.lineWidth
+        emitCanvasStrokePolyline(mut &ctx.cmds, col, lw, &pts)
+        return js_value.JS_UNDEF
+    }
+    if mname == "beginPath" {
+        ctx.pathPts = []
+        ctx.hasArc = false
+        return js_value.JS_UNDEF
+    }
+    if mname == "moveTo" || mname == "lineTo" {
+        let x = tx + vm.toNumber(argAt(args, 0)) * sx
+        let y = ty + vm.toNumber(argAt(args, 1)) * sy
+        append(mut &ctx.pathPts, x)
+        append(mut &ctx.pathPts, y)
+        return js_value.JS_UNDEF
+    }
+    if mname == "closePath" {
+        if len(ctx.pathPts) >= 4 {
+            let x0 = ctx.pathPts[0]
+            let y0 = ctx.pathPts[1]
+            append(mut &ctx.pathPts, x0)
+            append(mut &ctx.pathPts, y0)
+        }
+        return js_value.JS_UNDEF
+    }
+    if mname == "arc" {
+        ctx.hasArc = true
+        ctx.arcCx = tx + vm.toNumber(argAt(args, 0)) * sx
+        ctx.arcCy = ty + vm.toNumber(argAt(args, 1)) * sy
+        ctx.arcR = vm.toNumber(argAt(args, 2)) * ((sx.abs() + sy.abs()) * 0.5f)
+        return js_value.JS_UNDEF
+    }
+    if mname == "stroke" {
+        let col = ctx.strokeRgba
+        let lw = ctx.lineWidth
+        if ctx.hasArc {
+            emitCanvasDrawCircle(mut &ctx.cmds, ctx.arcCx, ctx.arcCy, ctx.arcR, lw, u32(0), col)
+        }
+        if len(ctx.pathPts) >= 4 {
+            let ptsCopy = ctx.pathPts.clone()
+            emitCanvasStrokePolyline(mut &ctx.cmds, col, lw, &ptsCopy)
+        }
+        return js_value.JS_UNDEF
+    }
+    if mname == "fill" {
+        let col = ctx.fillRgba
+        if ctx.hasArc {
+            emitCanvasDrawCircle(mut &ctx.cmds, ctx.arcCx, ctx.arcCy, ctx.arcR, 0.0f, col, u32(0))
+        }
+        if len(ctx.pathPts) >= 6 {
+            let ptsCopy = ctx.pathPts.clone()
+            emitCanvasFillPolygon(mut &ctx.cmds, col, &ptsCopy)
+        }
+        return js_value.JS_UNDEF
+    }
+    if mname == "fillText" {
+        let txt = vm.valToStr(argAt(args, 0))
+        let x = tx + vm.toNumber(argAt(args, 1)) * sx
+        let y = ty + vm.toNumber(argAt(args, 2)) * sy
+        let col = ctx.fillRgba
+        let sz = ctx.fontSizePt
+        emitCanvasDrawText(mut &ctx.cmds, x, y, 0, sz, col, &txt)
+        return js_value.JS_UNDEF
+    }
+    if mname == "save" {
+        let fr = CanvasSaveFrame{
+            fillStyle: ctx.fillStyle.clone(), strokeStyle: ctx.strokeStyle.clone(),
+            fillRgba: ctx.fillRgba, strokeRgba: ctx.strokeRgba,
+            lineWidth: ctx.lineWidth, font: ctx.font.clone(), fontSizePt: ctx.fontSizePt,
+            tx: tx, ty: ty, sx: sx, sy: sy
+        }
+        append(mut &ctx.saved, fr)
+        return js_value.JS_UNDEF
+    }
+    if mname == "restore" {
+        if len(ctx.saved) > 0 {
+            let fr = pop(mut &ctx.saved)
+            ctx.fillStyle = fr.fillStyle.clone(); ctx.strokeStyle = fr.strokeStyle.clone()
+            ctx.fillRgba = fr.fillRgba; ctx.strokeRgba = fr.strokeRgba
+            ctx.lineWidth = fr.lineWidth; ctx.font = fr.font.clone(); ctx.fontSizePt = fr.fontSizePt
+            ctx.tx = fr.tx; ctx.ty = fr.ty; ctx.sx = fr.sx; ctx.sy = fr.sy
+        }
+        return js_value.JS_UNDEF
+    }
+    if mname == "translate" {
+        ctx.tx += vm.toNumber(argAt(args, 0)) * sx
+        ctx.ty += vm.toNumber(argAt(args, 1)) * sy
+        return js_value.JS_UNDEF
+    }
+    if mname == "scale" {
+        ctx.sx *= vm.toNumber(argAt(args, 0))
+        ctx.sy *= vm.toNumber(argAt(args, 1))
+        return js_value.JS_UNDEF
+    }
+    return js_value.JS_UNDEF
+}

@@ -3,18 +3,15 @@
 // CLI:
 //   lexweb-tab [--sandbox] [--origin <origin>] [--ctrl-fd <N>] [--net-fd <N>] [--warc <path>] [--self-test]
 //
-// Security & lifecycle architecture:
+// Architecture:
 // - Enters strict seccomp-BPF / LexKernel sandbox (`sandbox.enterTabSandbox()`) when `--sandbox`
 //   is enabled: zero raw network sockets, zero filesystem writes, zero fork/exec.
-// - All network fetches and SHA-256 Bytecode CAS lookups/stores route over `--net-fd` via
-//   framed `ipc/proto` + kernel-sealed `SCM_RIGHTS` `SHARE_RO` memfds (or read-only `--warc`).
-// - Owns a complete `WebRuntime` (DOM + CSS + Layout + lexjs + WebAssembly + Canvas 2D) and
-//   emits retained LexUI `0x4C58` display-list wire frames back to the browser shell over `--ctrl-fd`.
-// - On `MSG_BLUR_TRIM`, freezes timers, compacts JS heap, purges paint caches, drops offscreen
-//   LayoutTree scratch buffers, demotes QoS, trims glibc arenas, and reports post-trim RSS (<= 8 MiB).
+// - All network fetches and SHA-256 Bytecode CAS lookups/stores route through `net_client.NetClient`
+//   over `--net-fd` (`ipc/proto` + kernel-sealed `SCM_RIGHTS` `SHARE_RO` memfds) or local `--warc`.
+// - Delegates ALL document state (DOM, CSS, cosmetic filter, CSP/SRI, `@font-face` metrics,
+//   `srcset`/images, Layout, Paint, single-parse JS execution, background trim) to the shared
+//   `page_session.PageSession` module — full feature parity with `shell_ui` and zero duplication.
 
-import "binary"
-import "io"
 import "math"
 import "os"
 import "strings"
@@ -22,18 +19,16 @@ import "time"
 import "../../lexui/host/arena" as lex_arena
 import "../../lexui/client/lexui"
 import "../dom/arena_dom" as dom
-import "../dom/html5"
-import "../css/css_parse" as css
-import "../css/cascade" as cas
 import "../css/layout"
 import "../css/paint_lexui" as paint
 import "../ipc/proto"
 import "../ipc/sandbox"
 import "../ipc/shm"
-import "../js/web_api"
 import "../net/filter"
-import "../net/whatwg_url"
 import "../net/net_broker"
+import "../net/net_client"
+import "../net/whatwg_url"
+import "../shell/page_session"
 
 type TabCli = value record {
     sandboxOn: bool
@@ -46,25 +41,14 @@ type TabCli = value record {
 }
 
 type TabWorker = record {
-    rt: web_api.WebRuntime
+    session: page_session.PageSession
+    net: net_client.NetClient
     ui: lexui.Ui
-    paintState: paint.PaintState
-    sheets: []css.Stylesheet
-    styles: cas.StyleTable
-    layoutTree: layout.LayoutTree
     lockedOrigin: str
-    currentUrl: str
-    title: str
     ctrlFd: int
     frameSeq: u32
     vpW: float
     vpH: float
-    scrollY: float
-    blockedTrackers: int
-    scriptsExecuted: int
-    lastLayoutMs: float
-    trimmed: bool
-    warcLoaded: bool
 }
 
 fn die(msg: &str): never {
@@ -147,67 +131,41 @@ fn parseCli(args: &[]str): Result[TabCli, str] {
     return Ok(cfg)
 }
 
-fn emptyLayoutTree(vw: float, vh: float): layout.LayoutTree {
-    return layout.newEmptyLayoutTree(vw, vh)
-}
-
 fn newTabWorker(cfg: &TabCli): Result[TabWorker, str] {
     // Warm the tiny 4x128 process font-metrics cache BEFORE any page/WebRuntime heap allocations
     // (and before entering seccomp sandbox), then trim temporary TTF buffers back to the OS.
     let _fm = layout.defaultFontMetrics()
     let _ht0 = shm.adviseHeapTrim()
-    var rt = if len(cfg.warcPath) > 0 && cfg.netFd < 0 {
-        try web_api.newWebRuntime("about:blank")
-    } else {
-        try web_api.newWebRuntimeNetIpc(cfg.netFd, "about:blank")
-    }
-    var warcLoaded = false
+
+    var net = net_client.disconnected()
     if len(cfg.warcPath) > 0 && cfg.netFd < 0 {
-        let _cnt = try rt.brokerMut().loadWarc(&cfg.warcPath)
-        warcLoaded = true
+        var broker = try net_broker.newOfflineBroker(":memory:")
+        let _cnt = try broker.loadWarc(&cfg.warcPath)
+        net = net_client.fromBroker(broker)
+    } else if cfg.netFd >= 0 {
+        net = net_client.fromSocketFd(cfg.netFd)
     }
+
     var ui = lexui.newHeadless()
     lexui.setInstanceSalt(os.pid())
     return Ok(TabWorker{
-        rt: rt, ui: ui, paintState: paint.newPaintState(),
-        sheets: [], styles: cas.newStyleTable(), layoutTree: emptyLayoutTree(1280.0f, 800.0f),
-        lockedOrigin: cfg.origin.clone(), currentUrl: "about:blank", title: "New Tab",
+        session: page_session.newPageSession(1280.0f, 800.0f),
+        net: net,
+        ui: ui,
+        lockedOrigin: cfg.origin.clone(),
         ctrlFd: cfg.ctrlFd,
-        frameSeq: u32(0), vpW: 1280.0f, vpH: 800.0f, scrollY: 0.0f,
-        blockedTrackers: 0, scriptsExecuted: 0, lastLayoutMs: 0.0f,
-        trimmed: false, warcLoaded: warcLoaded
+        frameSeq: u32(0),
+        vpW: 1280.0f,
+        vpH: 800.0f
     })
 }
 
-fn fetchResource(w: mut &TabWorker, reqUrl: &str, pageOrigin: &str, resType: int): Result[net_broker.FetchResult, str] {
-    return w.rt.netMut().fetch(reqUrl, pageOrigin, resType, "GET")
-}
-
-fn syncCanvasCommands(w: mut &TabWorker) {
-    let cNodes = w.rt.canvasNodeIds()
-    for i in 0..len(cNodes) {
-        let cmds = w.rt.canvasCommands(cNodes[i])
-        if len(cmds) > 0 { w.paintState.setCanvasCmds(cNodes[i], &cmds) }
-    }
-}
-
-fn rebuildLayoutAndEmitFrame(w: mut &TabWorker): []byte {
-    let t0 = time.monotonicNs()
-    let env = cas.MediaEnv{viewportW: w.vpW, viewportH: w.vpH, darkMode: false}
-    w.styles = cas.computeStyles(w.rt.arenaMut(), &w.sheets, env)
-    w.layoutTree = layout.computeLayout(w.rt.arenaMut(), &w.styles, w.vpW, w.vpH)
-    w.lastLayoutMs = float(time.monotonicNs() - t0) / 1000000.0f
-    w.trimmed = false
-    syncCanvasCommands(w)
-
+fn emitDisplayFrame(w: mut &TabWorker): []byte {
     w.ui.beginFrame()
     let vpFlags = lex_arena.NF_DIR_COL | lex_arena.NF_LAYOUT_BOUNDARY | lex_arena.NF_CLIP_CHILDREN
     let _vp = w.ui.beginBox(lexui.tag(&"tab-vp-root"), vpFlags, 0, u32(0), 0,
                             lex_arena.axisFixed(int(w.vpW)), lex_arena.axisFixed(int(w.vpH)))
-    let _ps = paint.paintViewport(
-        mut &w.ui, w.rt.arena(), &w.styles, &w.layoutTree, mut &w.paintState,
-        w.scrollY, 200.0f
-    )
+    let _ps = w.session.paintViewport(mut &w.ui, w.session.scrollY, 200.0f)
     w.ui.endBox()
     let _ok = w.ui.commitFrame()
     w.frameSeq = w.frameSeq +% u32(1)
@@ -216,16 +174,16 @@ fn rebuildLayoutAndEmitFrame(w: mut &TabWorker): []byte {
 
 fn buildTabStateMsg(w: &TabWorker): proto.TabStateMsg {
     let rss = shm.currentRssKiB()
-    let ms100 = int(w.lastLayoutMs * 100.0f + 0.5f)
+    let ms100 = int(w.session.lastLayoutMs * 100.0f + 0.5f)
     return proto.TabStateMsg{
-        title: w.title.clone(),
-        url: w.currentUrl.clone(),
-        origin: w.rt.origin(),
+        title: w.session.title.clone(),
+        url: w.session.url.clone(),
+        origin: w.session.origin.clone(),
         rssKiB: u32(if rss > 0 { rss } else { 0 }),
-        domNodes: u32(w.rt.arena().nodeCount()),
-        blockedTrackers: u32(w.blockedTrackers),
-        scriptsExecuted: u32(w.scriptsExecuted),
-        trimmed: w.trimmed,
+        domNodes: u32(w.session.arena().nodeCount()),
+        blockedTrackers: u32(w.session.blockedTrackers),
+        scriptsExecuted: u32(w.session.scriptsExecuted),
+        trimmed: w.session.trimmedForBg,
         layoutMsX100: u32(if ms100 > 0 { ms100 } else { 0 })
     }
 }
@@ -234,7 +192,7 @@ fn sendDisplayAndState(w: &TabWorker, reqId: u32, wireBytes: &[byte]): Result[bo
     if w.ctrlFd < 0 { return Ok(true) }
     var wireCopy: []byte = withCapacity(len(wireBytes))
     for i in 0..len(wireBytes) { append(mut &wireCopy, wireBytes[i]) }
-    let chPx = int(w.layoutTree.contentHeight + 0.5f)
+    let chPx = int(w.session.layoutTree.contentHeight + 0.5f)
     let dfPl = proto.encodeDisplayFrame(&proto.DisplayFrameMsg{
         frameSeq: w.frameSeq,
         contentHeightPx: u32(if chPx > 0 { chPx } else { 0 }),
@@ -272,128 +230,35 @@ fn navigateWorker(w: mut &TabWorker, nav: &proto.NavigateReq): Result[[]byte, st
         w.lockedOrigin = targetOrig.clone()
     }
 
-    paint.purgePaintCaches(mut &w.ui, mut &w.paintState)
-    w.currentUrl = nav.url.clone()
-    w.scrollY = 0.0f
-    w.blockedTrackers = 0
-    w.scriptsExecuted = 0
-    w.sheets = []
+    paint.purgePaintCaches(mut &w.ui, mut &w.session.paintState)
+    w.session.blockedTrackers = 0
+    w.session.requestsCount = 0
 
-    var htmlBytes: []byte = []
     if nav.url == "about:blank" {
-        htmlBytes = strToBytes("<!DOCTYPE html><html><head><title>New Tab</title></head><body><h1>LexWeb</h1></body></html>")
-    } else {
-        let mainRes = try fetchResource(w, &nav.url, &targetOrig, filter.RES_DOCUMENT)
-        if mainRes.roBody.len() > 0 {
-            htmlBytes = mainRes.roBody.sliceCopy(0, mainRes.roBody.len())
-        }
+        w.session.url = "about:blank"
+        w.session.origin = "about:blank"
+        w.session.title = "New Tab"
+        w.session.loadStaticHtmlStr(
+            &"<!DOCTYPE html><html><head><title>New Tab</title></head><body><h1>LexWeb</h1></body></html>",
+            &"", w.vpW, w.vpH
+        )
+        return Ok(emitDisplayFrame(w))
     }
 
-    let pr = w.rt.loadHtml(&htmlBytes, &nav.url)
-    // 1. Collect inline <style> and linked <link rel="stylesheet"> CSS
-    for si in 0..len(pr.styleNodes) {
-        let sTxt = w.rt.arena().textContent(pr.styleNodes[si])
-        if len(sTxt) > 0 { append(mut &w.sheets, css.parseStylesheet(&sTxt, css.ORIGIN_AUTHOR)) }
+    let loadStartNs = time.monotonicNs()
+    let nowMs = loadStartNs / 1000000
+    let stBefore = if w.net.hasBroker() { w.net.brokerRef().stats().blockedCount } else { 0 }
+    let mainRes = try w.net.fetch(&nav.url, &targetOrig, filter.RES_DOCUMENT, "GET")
+    var ev = page_session.newPageEvents(false)
+    w.session.loadFetchedDocument(
+        mut &w.net, mut &w.ui, &nav.url, mainRes, &"GET",
+        w.vpW, w.vpH, loadStartNs, nowMs, false, mut &ev
+    )
+    if w.net.hasBroker() {
+        let stAfter = w.net.brokerRef().stats().blockedCount
+        w.session.blockedTrackers += max(0, stAfter - stBefore)
     }
-    for li in 0..len(pr.stylesheets) {
-        if pr.stylesheets[li].media.len > u32(0) {
-            let mStr = w.rt.arena().sliceToStr(pr.stylesheets[li].media)
-            if !cas.evalMediaAttr(&mStr, w.vpW, w.vpH, false) { continue }
-        }
-        let rawHref = w.rt.arena().sliceToStr(pr.stylesheets[li].href)
-        let cssUrl = whatwg_url.resolveHref(&nav.url, &rawHref)
-        match fetchResource(w, &cssUrl, &targetOrig, filter.RES_STYLESHEET) {
-            Ok(cResp) {
-                if cResp.blocked { w.blockedTrackers += 1 }
-                else if cResp.roBody.len() > 0 {
-                    let cTxt = cResp.roBody.strSlice(0, cResp.roBody.len())
-                    append(mut &w.sheets, css.parseStylesheet(&cTxt, css.ORIGIN_AUTHOR))
-                }
-            }
-            Err(_) {}
-        }
-    }
-
-    // 2. Initial CSS cascade + layout so JS getBoundingClientRect() sees real geometry
-    let env = cas.MediaEnv{viewportW: w.vpW, viewportH: w.vpH, darkMode: false}
-    let initStyles = cas.computeStyles(w.rt.arenaMut(), &w.sheets, env)
-    let initTree = layout.computeLayout(w.rt.arenaMut(), &initStyles, w.vpW, w.vpH)
-    w.rt.setLayoutTree(initTree)
-
-    // 3. Fetch & execute <script> elements with SHA-256 Bytecode CAS
-    for sci in 0..len(pr.scriptNodes) {
-        let sNode = pr.scriptNodes[sci]
-        if w.rt.arena().getAttrByName(sNode, "nomodule").isSome() { continue }
-        let typeAttr = w.rt.arena().getAttrByName(sNode, "type")
-        var isModule = false
-        var isImportMap = false
-        match &typeAttr {
-            Some(tp) {
-                let low = strings.toLowerAscii(tp)
-                if low == "importmap" { isImportMap = true }
-                else if low == "module" { isModule = true }
-                else if len(low) > 0 && !strings.contains(&low, "javascript") { continue }
-            }
-            None {}
-        }
-        if isImportMap {
-            if w.rt.arena().getAttrByName(sNode, "src").isNone() {
-                let imJson = w.rt.arena().textContent(sNode)
-                if len(strings.trim(&imJson)) > 0 { let _im = w.rt.registerImportMap(&imJson, &nav.url) }
-            }
-            continue
-        }
-        let srcAttr = w.rt.arena().getAttrByName(sNode, "src")
-        match srcAttr {
-            Some(rawSrc) {
-                let scUrl = whatwg_url.resolveHref(&nav.url, &rawSrc)
-                match fetchResource(w, &scUrl, &targetOrig, filter.RES_SCRIPT) {
-                    Ok(sResp) {
-                        if sResp.blocked {
-                            w.blockedTrackers += 1
-                        } else if sResp.roBody.len() > 0 {
-                            let bl = sResp.roBody.len()
-                            let codeBytes = sResp.roBody.sliceCopy(0, bl)
-                            let roId = w.rt.vm.heap.addRoBuf(sResp.roBody)
-                            if isModule {
-                                w.rt.setCurrentScript(dom.NONE_NODE)
-                                if w.rt.evalModule(&codeBytes, roId, true, &scUrl, true).isOk() { w.scriptsExecuted += 1 }
-                            } else {
-                                w.rt.setCurrentScript(sNode)
-                                if w.rt.evalScript(&codeBytes, roId, true).isOk() { w.scriptsExecuted += 1 }
-                                w.rt.setCurrentScript(dom.NONE_NODE)
-                            }
-                        }
-                    }
-                    Err(_) {}
-                }
-            }
-            None {
-                let inlineCode = w.rt.arena().textContent(sNode)
-                if len(strings.trim(&inlineCode)) > 0 {
-                    let bs = strToBytes(&inlineCode)
-                    if isModule {
-                        w.rt.setCurrentScript(dom.NONE_NODE)
-                        if w.rt.evalModule(&bs, u16(0), false, &nav.url, false).isOk() { w.scriptsExecuted += 1 }
-                    } else {
-                        w.rt.setCurrentScript(sNode)
-                        if w.rt.evalScript(&bs, u16(0), false).isOk() { w.scriptsExecuted += 1 }
-                        w.rt.setCurrentScript(dom.NONE_NODE)
-                    }
-                }
-            }
-        }
-    }
-    let _dm = w.rt.drainMicrotasks()
-    let _fo = w.rt.flushObservers()
-
-    // 4. Extract updated <title> after scripts run, then emit final retained LexUI 0x4C58 frame
-    w.title = targetOrig.clone()
-    if pr.titleNodeId != dom.NONE_NODE {
-        let tTxt = strings.trim(&w.rt.arena().textContent(pr.titleNodeId))
-        if len(tTxt) > 0 { w.title = tTxt }
-    }
-    return Ok(rebuildLayoutAndEmitFrame(w))
+    return Ok(emitDisplayFrame(w))
 }
 
 fn hitTestDomNode(tree: &layout.LayoutTree, x: float, y: float): u32 {
@@ -409,41 +274,37 @@ fn hitTestDomNode(tree: &layout.LayoutTree, x: float, y: float): u32 {
     return best
 }
 
-fn handleInputEvent(w: mut &TabWorker, ev: &proto.InputEventMsg): []byte {
-    var target = if ev.nodeId != u32(0) { ev.nodeId } else { dom.NONE_NODE }
-    if target == dom.NONE_NODE && ev.widgetId != u32(0) {
-        match w.paintState.formWidgets.get(&ev.widgetId) {
+fn handleInputEvent(w: mut &TabWorker, evMsg: &proto.InputEventMsg): []byte {
+    var target = if evMsg.nodeId != u32(0) { evMsg.nodeId } else { dom.NONE_NODE }
+    if target == dom.NONE_NODE && evMsg.widgetId != u32(0) {
+        match w.session.paintState.formWidgets.get(&evMsg.widgetId) {
             Some(nid) { target = nid }
             None {}
         }
     }
-    if target == dom.NONE_NODE && (ev.kind == proto.INPUT_CLICK || ev.kind == proto.INPUT_TEXT) {
-        target = hitTestDomNode(&w.layoutTree, float(int(ev.x)), float(int(ev.y)) + w.scrollY)
+    if target == dom.NONE_NODE && (evMsg.kind == proto.INPUT_CLICK || evMsg.kind == proto.INPUT_TEXT) {
+        target = hitTestDomNode(&w.session.layoutTree, float(int(evMsg.x)), float(int(evMsg.y)) + w.session.scrollY)
     }
 
-    if ev.kind == proto.INPUT_CLICK && target != dom.NONE_NODE {
-        let _r = w.rt.dispatchClick(target)
-    } else if ev.kind == proto.INPUT_TEXT && target != dom.NONE_NODE {
-        w.rt.arenaMut().setControlValue(target, &ev.text)
-    } else if ev.kind == proto.INPUT_SUBMIT && target != dom.NONE_NODE {
-        let _r = w.rt.dispatchSubmit(target)
-    } else if ev.kind == proto.INPUT_SCROLL {
-        let nextY = float(int(ev.y))
-        w.scrollY = if nextY < 0.0f { 0.0f } else { nextY }
+    var ev = page_session.newPageEvents(false)
+    if evMsg.kind == proto.INPUT_CLICK && target != dom.NONE_NODE {
+        let _mut = w.session.dispatchClick(mut &w.net, target, w.vpW, w.vpH, mut &ev)
+    } else if evMsg.kind == proto.INPUT_TEXT && target != dom.NONE_NODE {
+        w.session.arenaMut().setControlValue(target, &evMsg.text)
+        w.session.recomputeStylesAndLayout(w.vpW, w.vpH, true)
+    } else if evMsg.kind == proto.INPUT_SUBMIT && target != dom.NONE_NODE {
+        let _np = w.session.dispatchSubmit(mut &w.net, target, w.vpW, w.vpH, mut &ev)
+    } else if evMsg.kind == proto.INPUT_SCROLL {
+        let nextY = float(int(evMsg.y))
+        w.session.scrollY = if nextY < 0.0f { 0.0f } else { nextY }
+        let _prom = w.session.promoteLazyImages()
     }
-    return rebuildLayoutAndEmitFrame(w)
+    return emitDisplayFrame(w)
 }
 
 fn handleBlurTrim(w: mut &TabWorker) {
-    let _gc = w.rt.trimForBackground()
-    paint.purgePaintCaches(mut &w.ui, mut &w.paintState)
+    w.session.trimForBackground(mut &w.ui, true)
     let _dropWire = w.ui.takeDownstreamBytes()
-    w.layoutTree = emptyLayoutTree(w.vpW, w.vpH)
-    w.rt.setLayoutTree(emptyLayoutTree(w.vpW, w.vpH))
-    w.styles = cas.newStyleTable()
-    w.trimmed = true
-    let _ht = shm.adviseHeapTrim()
-    let _qos = sandbox.setBackgroundQoS()
 }
 
 fn runEventLoop(w: mut &TabWorker): Result[int, str] {
@@ -464,14 +325,15 @@ fn runEventLoop(w: mut &TabWorker): Result[int, str] {
             let wire = try navigateWorker(w, &nav)
             let _s = try sendDisplayAndState(w, frame.reqId, &wire)
         } else if frame.msgType == proto.MSG_INPUT_EVENT {
-            let ev = try proto.decodeInputEvent(&frame.payload)
-            let wire = handleInputEvent(w, &ev)
+            let evMsg = try proto.decodeInputEvent(&frame.payload)
+            let wire = handleInputEvent(w, &evMsg)
             let _s = try sendDisplayAndState(w, frame.reqId, &wire)
         } else if frame.msgType == proto.MSG_BLUR_TRIM {
             handleBlurTrim(w)
             let _s = try sendStateOnly(w, frame.reqId)
         } else if frame.msgType == proto.MSG_FOCUS {
-            let wire = rebuildLayoutAndEmitFrame(w)
+            w.session.recomputeStylesAndLayout(w.vpW, w.vpH, true)
+            let wire = emitDisplayFrame(w)
             let _s = try sendDisplayAndState(w, frame.reqId, &wire)
         } else {
             return Err("lexweb-tab: unsupported msgType " + proto.msgTypeName(frame.msgType))
@@ -487,27 +349,28 @@ fn runSelfTest(cfg: &TabCli): Result[bool, str] {
     }
     let testHtml = "<!DOCTYPE html><html><head><title>Tab SelfTest</title><style>body{padding:16px;}#btn{width:120px;height:36px;}</style></head><body><button id=\"btn\">Click</button><span id=\"out\">init</span><script>document.getElementById('btn').addEventListener('click', () => { document.getElementById('out').textContent = 'clicked'; });</script></body></html>"
     let htmlBs = strToBytes(testHtml)
-    let pr = w.rt.loadHtml(&htmlBs, "https://selftest.lexweb.local/")
-    for si in 0..len(pr.styleNodes) {
-        let sTxt = w.rt.arena().textContent(pr.styleNodes[si])
-        if len(sTxt) > 0 { append(mut &w.sheets, css.parseStylesheet(&sTxt, css.ORIGIN_AUTHOR)) }
+    let ro = try shm.newRoBufFromBytes(&htmlBs, &"selftest")
+    let resp = net_broker.FetchResult{
+        status: 200, blocked: false, fromCache: false, fromWarc: false,
+        finalUrl: "https://selftest.lexweb.local/", contentType: "text/html; charset=utf-8",
+        etag: "", headers: [], roBody: ro
     }
-    for sci in 0..len(pr.scriptNodes) {
-        let code = w.rt.arena().textContent(pr.scriptNodes[sci])
-        let bs = strToBytes(&code)
-        let _r = try w.rt.evalScript(&bs, u16(0), false)
-        w.scriptsExecuted += 1
-    }
-    let wire1 = rebuildLayoutAndEmitFrame(mut &w)
+    let t0 = time.monotonicNs()
+    var ev = page_session.newPageEvents(false)
+    w.session.loadFetchedDocument(
+        mut &w.net, mut &w.ui, &"https://selftest.lexweb.local/", resp, &"GET",
+        w.vpW, w.vpH, t0, t0 / 1000000, false, mut &ev
+    )
+    let wire1 = emitDisplayFrame(mut &w)
     if len(wire1) < 4 || wire1[0] != byte(0x58) || wire1[1] != byte(0x4C) {
         return Err("self-test: display frame missing LexUI 0x4C58 magic")
     }
-    let btnId = w.rt.arena().queryById("btn")
+    let btnId = w.session.arena().queryById("btn")
     let wire2 = handleInputEvent(mut &w, &proto.InputEventMsg{
         kind: proto.INPUT_CLICK, widgetId: u32(0), nodeId: btnId, x: i32(0), y: i32(0), text: ""
     })
     if len(wire2) < 4 { return Err("self-test: empty post-click display frame") }
-    let outTxt = w.rt.arena().textContent(w.rt.arena().queryById("out"))
+    let outTxt = w.session.arena().textContent(w.session.arena().queryById("out"))
     if outTxt != "clicked" { return Err("self-test: click dispatch failed, got " + outTxt) }
     handleBlurTrim(mut &w)
     let rssKiB = shm.currentRssKiB()
@@ -547,7 +410,7 @@ fn main() {
     }
     let loopRes = runEventLoop(mut &worker)
     shm.closeFd(worker.ctrlFd)
-    worker.rt.netMut().closeSocket()
+    worker.net.closeSocket()
     match loopRes {
         Ok(_) {}
         Err(e) { die(&e) }
