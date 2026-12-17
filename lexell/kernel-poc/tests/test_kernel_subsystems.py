@@ -1705,6 +1705,7 @@ fn bspMain(
     if step == 31 { return runStep31(core0, pm) }
     if step == 32 { return runStep32(core0, pm) }
     if step == 33 { return runStep33(core0, pm) }
+    if step == 34 { return runStep34(core0, pm) }
 
     return 999
 }
@@ -3252,6 +3253,571 @@ fn runStep33(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
     if leakCheck != baseline { return 3337 }
     return 0
 }
+
+fn s34GetU16BE(buf: &[byte], off: int): u16 {
+    return (u16(buf[off]) << 8) | u16(buf[off + 1])
+}
+
+fn s34PutU16BE(buf: mut &[byte], off: int, v: u16) {
+    buf[off + 0] = byte((v >> 8) & 0xff)
+    buf[off + 1] = byte(v & 0xff)
+}
+
+fn s34PutU32BE(buf: mut &[byte], off: int, v: u32) {
+    buf[off + 0] = byte((v >> 24) & 0xff)
+    buf[off + 1] = byte((v >> 16) & 0xff)
+    buf[off + 2] = byte((v >> 8) & 0xff)
+    buf[off + 3] = byte(v & 0xff)
+}
+
+fn s34OnesComp(initSum: u32, data: &[byte]): u32 {
+    var sum = initSum
+    var i = 0
+    let n = len(data)
+    while i + 1 < n {
+        sum += (u32(data[i]) << 8) | u32(data[i + 1])
+        i += 2
+    }
+    if i < n { sum += (u32(data[i]) << 8) }
+    return sum
+}
+
+fn s34FinishCsum(sIn: u32): u16 {
+    var s = sIn
+    while (s >> 16) != 0 { s = (s & 0xffff) + (s >> 16) }
+    return u16((~s) & 0xffff)
+}
+
+fn s34WriteEthV6Hdr(
+    pkt: mut &[byte],
+    dstMac: &[byte],
+    srcMac: &[byte],
+    srcIp6: net.Ipv6Addr,
+    dstIp6: net.Ipv6Addr,
+    nextHdr: byte,
+    payLen: int,
+    hopLim: byte
+) {
+    for i in 0..6 {
+        pkt[i]     = dstMac[i]
+        pkt[6 + i] = srcMac[i]
+    }
+    s34PutU16BE(pkt, 12, net.ETHERTYPE_IPV6)
+    pkt[14] = 0x60; pkt[15] = 0; pkt[16] = 0; pkt[17] = 0
+    s34PutU16BE(pkt, 18, u16(payLen))
+    pkt[20] = nextHdr
+    pkt[21] = hopLim
+    net.ipv6WriteBytes(pkt, 22, srcIp6)
+    net.ipv6WriteBytes(pkt, 38, dstIp6)
+}
+
+fn s34BridgePushRx(pm: arch.PhysMapper, ctrlPhys: u64, rxPages: &[u64], frame: &[byte]) {
+    let ctrl = pm.sliceMut[net.NetBridgeCtrl](ctrlPhys, 1)
+    let rxT  = ctrl[0].rxTail
+    let slot = rxT & 3
+    let slotPhys = rxPages[int(slot >> 1)] + u64((slot & 1) * 2048)
+    let flen = len(frame)
+    let lw = pm.sliceMut[u32](slotPhys, 1)
+    lw[0] = u32(flen)
+    let dst = pm.sliceMut[byte](slotPhys + 16, flen)
+    for i in 0..flen { dst[i] = frame[i] }
+    arch.storeReleaseU32(mut &ctrl[0].rxTail, rxT +% 1)
+}
+
+fn s34BridgePopTx(pm: arch.PhysMapper, ctrlPhys: u64, txPages: &[u64], outBuf: mut &[byte]): int {
+    let ctrl = pm.sliceMut[net.NetBridgeCtrl](ctrlPhys, 1)
+    let txT  = arch.loadAcquireU32(&ctrl[0].txTail)
+    let txH  = ctrl[0].txHead
+    if txH == txT { return -1 }
+    let slot = txH & 3
+    let slotPhys = txPages[int(slot >> 1)] + u64((slot & 1) * 2048)
+    let flen = int(pm.sliceMut[u32](slotPhys, 1)[0])
+    let src  = pm.sliceMut[byte](slotPhys + 16, flen)
+    let take = if flen < len(outBuf) { flen } else { len(outBuf) }
+    for i in 0..take { outBuf[i] = src[i] }
+    arch.storeReleaseU32(mut &ctrl[0].txHead, txH +% 1)
+    return flen
+}
+
+fn s34TestAddrAndCsum(): i32 {
+    let z6 = net.ipv6Zero()
+    if !z6.isUnspecified() || z6.isLoopback() || z6.isLinkLocal() || z6.isMulticast() || z6.isV4Mapped() {
+        return 3401
+    }
+    let lb6 = net.ipv6Loopback()
+    if !lb6.isLoopback() || lb6.isUnspecified() || lb6.b[15] != 1 { return 3402 }
+    let v4m = net.ipv6FromV4(net.LOOPBACK_IP)
+    if !v4m.isV4Mapped() || v4m.toV4() != net.LOOPBACK_IP || v4m.b[10] != 0xff || v4m.b[11] != 0xff || v4m.b[12] != 127 || v4m.b[15] != 1 {
+        return 3403
+    }
+    var myMac: [6]byte = [0; 6]
+    myMac[0] = 0x52; myMac[1] = 0x54; myMac[2] = 0x00; myMac[3] = 0x12; myMac[4] = 0x34; myMac[5] = 0x56
+    let ll6 = net.ipv6FromMacEui64(&myMac)
+    if !ll6.isLinkLocal() || ll6.b[0] != 0xfe || ll6.b[1] != 0x80 ||
+       ll6.b[8] != 0x50 || ll6.b[9] != 0x54 || ll6.b[10] != 0x00 ||
+       ll6.b[11] != 0xff || ll6.b[12] != 0xfe || ll6.b[13] != 0x12 ||
+       ll6.b[14] != 0x34 || ll6.b[15] != 0x56 {
+        return 3404
+    }
+    let sn6 = ll6.solicitedNode()
+    if !sn6.isMulticast() || sn6.b[0] != 0xff || sn6.b[1] != 0x02 || sn6.b[11] != 0x01 ||
+       sn6.b[12] != 0xff || sn6.b[13] != 0x12 || sn6.b[14] != 0x34 || sn6.b[15] != 0x56 {
+        return 3405
+    }
+    var snMac: [6]byte = [0; 6]
+    net.ipv6MulticastMac(sn6, mut &snMac)
+    if snMac[0] != 0x33 || snMac[1] != 0x33 || snMac[2] != 0xff ||
+       snMac[3] != 0x12 || snMac[4] != 0x34 || snMac[5] != 0x56 {
+        return 3406
+    }
+    let pfx = net.ipv6FromU64BE(0x2001_0db8_abcd_0001, 0)
+    let slaac = net.ipv6SlaacFromPrefix(pfx, &myMac)
+    if !net.ipv6PrefixMatch(slaac, pfx, 64) || slaac.b[8] != 0x50 || slaac.b[15] != 0x56 {
+        return 3407
+    }
+    let otherPfx = net.ipv6FromU64BE(0x2001_0db8_abcd_0002, 0)
+    if net.ipv6PrefixMatch(slaac, otherPfx, 64) || !net.ipv6PrefixMatch(slaac, otherPfx, 48) {
+        return 3408
+    }
+
+    let cSrc = net.ipv6FromU64BE(0x2001_0db8_0000_0000, 1)
+    let cDst = net.ipv6FromU64BE(0x2001_0db8_0000_0000, 2)
+    // 0x2001+0x0db8+1 + 0x2001+0x0db8+2 + 20 + 6 = 0x5b75 + 0x1a = 0x5b8f
+    if net.tcp6PseudoChecksum(cSrc, cDst, 20) != u16(0x5b8f) { return 3409 }
+    // UDP proto=17 (+11 over TCP) = 0x5b9a
+    if net.udp6PseudoChecksum(cSrc, cDst, 20) != u16(0x5b9a) { return 3410 }
+    var icmpPay: [12]byte = [0; 12]
+    icmpPay[0] = net.ICMPV6_ECHO_REQUEST
+    icmpPay[4] = 0x12; icmpPay[5] = 0x34; icmpPay[6] = 0x00; icmpPay[7] = 0x01
+    icmpPay[8] = 0x41; icmpPay[9] = 0x42; icmpPay[10] = 0x43; icmpPay[11] = 0x44
+    let ck = net.icmpv6Checksum(cSrc, cDst, &icmpPay)
+    if ck == 0 { return 3411 }
+    s34PutU16BE(mut &icmpPay, 2, ck)
+    if net.icmpv6Checksum(cSrc, cDst, &icmpPay) != 0 { return 3412 }
+    return 0
+}
+
+fn s34TestNdpAndIcmp(
+    core0: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    ctrlPhys: u64,
+    txPages: &[u64],
+    rxPages: &[u64]
+): i32 {
+    var myMac: [6]byte = [0; 6]
+    myMac[0] = 0x52; myMac[1] = 0x54; myMac[2] = 0x00; myMac[3] = 0x12; myMac[4] = 0x34; myMac[5] = 0x56
+    let ll6 = net.ipv6FromMacEui64(&myMac)
+    let pfx = net.ipv6FromU64BE(0x2001_0db8_abcd_0001, 0)
+    let slaac = net.ipv6SlaacFromPrefix(pfx, &myMac)
+
+    var txBuf: [128]byte = [0; 128]
+    let f0 = s34BridgePopTx(pm, ctrlPhys, txPages, mut &txBuf)
+    let f1 = s34BridgePopTx(pm, ctrlPhys, txPages, mut &txBuf)
+    let f2 = s34BridgePopTx(pm, ctrlPhys, txPages, mut &txBuf)
+    if f0 != 42 || f1 != 42 || f2 != 70 { return 3415 }
+    if s34GetU16BE(&txBuf, 12) != net.ETHERTYPE_IPV6 || txBuf[20] != net.IP_PROTO_ICMPV6 || txBuf[21] != 255 {
+        return 3416
+    }
+    if txBuf[54] != net.ICMPV6_ROUTER_SOL || txBuf[62] != 1 || txBuf[63] != 1 { return 3417 }
+    let rsSrc = net.ipv6FromBytes(&txBuf, 22)
+    let rsDst = net.ipv6FromBytes(&txBuf, 38)
+    if !net.ipv6Eq(rsSrc, ll6) || !net.ipv6Eq(rsDst, net.ipv6AllRoutersMulticast()) { return 3418 }
+    if net.icmpv6Checksum(rsSrc, rsDst, &txBuf[54..70]) != 0 { return 3419 }
+
+    // Inject RA (type 134) from fe80::1 advertising 2001:db8:abcd:1::/64
+    var rtrMac: [6]byte = [0; 6]
+    rtrMac[0] = 0xaa; rtrMac[1] = 0xbb; rtrMac[2] = 0xcc; rtrMac[3] = 0xdd; rtrMac[4] = 0xee; rtrMac[5] = 0x01
+    let rtrLl = net.ipv6FromU64BE(0xfe80_0000_0000_0000, 1)
+    var mcastAllMac: [6]byte = [0; 6]
+    net.ipv6MulticastMac(net.ipv6AllNodesMulticast(), mut &mcastAllMac)
+    var frame: [110]byte = [0; 110]
+    s34WriteEthV6Hdr(mut &frame, &mcastAllMac, &rtrMac, rtrLl, net.ipv6AllNodesMulticast(), net.IP_PROTO_ICMPV6, 56, 255)
+    frame[54] = net.ICMPV6_ROUTER_ADV
+    frame[58] = 64
+    s34PutU16BE(mut &frame, 60, 1800)
+    frame[70] = 1; frame[71] = 1
+    for i in 0..6 { frame[72 + i] = rtrMac[i] }
+    frame[78] = 3; frame[79] = 4; frame[80] = 64; frame[81] = 0xc0
+    s34PutU32BE(mut &frame, 82, 3600)
+    s34PutU32BE(mut &frame, 86, 1800)
+    net.ipv6WriteBytes(mut &frame, 94, pfx)
+    s34PutU16BE(mut &frame, 56, net.icmpv6Checksum(rtrLl, net.ipv6AllNodesMulticast(), &frame[54..110]))
+    s34BridgePushRx(pm, ctrlPhys, rxPages, &frame)
+    if !core0.net.poll(mut &core0.pool, pm) { return 3420 }
+    if !core0.net.hasSlaacIp6 || !net.ipv6Eq(core0.net.guestIp6, slaac) { return 3421 }
+    if !core0.net.hasGatewayMac6 || !net.ipv6Eq(core0.net.gatewayIp6, rtrLl) || core0.net.gatewayMac6[5] != 0x01 {
+        return 3422
+    }
+
+    // Inject ICMPv6 Echo Request -> Echo Reply
+    let peerIp6 = net.ipv6FromU64BE(0x2001_0db8_abcd_0001, 0x99)
+    var peerMac: [6]byte = [0; 6]
+    peerMac[0] = 0xcc; peerMac[1] = 0xdd; peerMac[2] = 0xee; peerMac[3] = 0x00; peerMac[4] = 0x00; peerMac[5] = 0x99
+    for i in 0..68 { frame[i] = 0 }
+    s34WriteEthV6Hdr(mut &frame[0..68], &myMac, &peerMac, peerIp6, slaac, net.IP_PROTO_ICMPV6, 14, 64)
+    frame[54] = net.ICMPV6_ECHO_REQUEST
+    frame[58] = 0x00; frame[59] = 0x42; frame[60] = 0x00; frame[61] = 0x07
+    frame[62] = 0x50; frame[63] = 0x49; frame[64] = 0x4e; frame[65] = 0x47; frame[66] = 0x36; frame[67] = 0x21
+    s34PutU16BE(mut &frame[0..68], 56, net.icmpv6Checksum(peerIp6, slaac, &frame[54..68]))
+    s34BridgePushRx(pm, ctrlPhys, rxPages, &frame[0..68])
+    let _p1 = core0.net.poll(mut &core0.pool, pm)
+    let erLen = s34BridgePopTx(pm, ctrlPhys, txPages, mut &txBuf)
+    if erLen != 68 || txBuf[54] != net.ICMPV6_ECHO_REPLY || txBuf[55] != 0 || txBuf[62] != 0x50 || txBuf[67] != 0x21 {
+        return 3423
+    }
+    if net.icmpv6Checksum(slaac, peerIp6, &txBuf[54..68]) != 0 { return 3424 }
+
+    // Inject NDP Neighbor Solicitation -> Neighbor Advertisement
+    let peer2Ip6 = net.ipv6FromU64BE(0x2001_0db8_abcd_0001, 0x77)
+    peerMac[5] = 0x77
+    let ourSn = slaac.solicitedNode()
+    net.ipv6MulticastMac(ourSn, mut &mcastAllMac)
+    for i in 0..86 { frame[i] = 0 }
+    s34WriteEthV6Hdr(mut &frame[0..86], &mcastAllMac, &peerMac, peer2Ip6, ourSn, net.IP_PROTO_ICMPV6, 32, 255)
+    frame[54] = net.ICMPV6_NEIGHBOR_SOL
+    net.ipv6WriteBytes(mut &frame[0..86], 62, slaac)
+    frame[78] = 1; frame[79] = 1
+    for i in 0..6 { frame[80 + i] = peerMac[i] }
+    s34PutU16BE(mut &frame[0..86], 56, net.icmpv6Checksum(peer2Ip6, ourSn, &frame[54..86]))
+    s34BridgePushRx(pm, ctrlPhys, rxPages, &frame[0..86])
+    let _p2 = core0.net.poll(mut &core0.pool, pm)
+    let naLen = s34BridgePopTx(pm, ctrlPhys, txPages, mut &txBuf)
+    if naLen != 86 || txBuf[21] != 255 || txBuf[54] != net.ICMPV6_NEIGHBOR_ADV || txBuf[58] != 0x60 {
+        return 3425
+    }
+    if txBuf[78] != 2 || txBuf[79] != 1 || txBuf[80] != 0x52 || txBuf[85] != 0x56 { return 3426 }
+    if net.icmpv6Checksum(slaac, peer2Ip6, &txBuf[54..86]) != 0 { return 3427 }
+    return 0
+}
+
+fn s34TestDualStack(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
+    let z6 = net.ipv6Zero()
+    let lb6 = net.ipv6Loopback()
+    let v4m = net.ipv6FromV4(net.LOOPBACK_IP)
+    var rBuf: [32]byte = [0; 32]
+
+    let lstDual = core0.net.allocSocketV6(mut &core0.pool, pm, net.SOCK_KIND_TCP)
+    if lstDual < 0 { return 3428 }
+    if core0.net.bindSocket6(mut &core0.pool, pm, lstDual, z6, 9001) != 0 { return 3429 }
+    core0.net.sockPtr(lstDual)[0].state = net.SOCK_LISTEN
+
+    let cli6 = core0.net.allocSocketV6(mut &core0.pool, pm, net.SOCK_KIND_TCP)
+    if cli6 < 0 { return 3430 }
+    if core0.net.tcpConnect6(mut &core0.pool, pm, cli6, lb6, 9001) != 0 { return 3431 }
+    let srv6 = core0.net.findReadyChild(lstDual)
+    if srv6 < 0 || !core0.net.isIpv6Sock(srv6) || !core0.net.isIpv6Wire(srv6) { return 3432 }
+    core0.net.sockPtr(srv6)[0].accepted = true
+    let msgV6: &str = "hello-v6"
+    if core0.net.tcpSendData(mut &core0.pool, pm, cli6, msgV6.bytes()) != 8 { return 3433 }
+    if core0.net.tcpRead(pm, srv6, mut &rBuf) != 8 || rBuf[0] != 0x68 || rBuf[7] != 0x36 { return 3434 }
+
+    let cli4 = core0.net.allocSocket(mut &core0.pool, pm)
+    if cli4 < 0 { return 3435 }
+    if core0.net.tcpConnect(mut &core0.pool, pm, cli4, net.LOOPBACK_IP, 9001) != 0 { return 3436 }
+    let srv4on6 = core0.net.findReadyChild(lstDual)
+    if srv4on6 < 0 || !core0.net.isIpv6Sock(srv4on6) || core0.net.isIpv6Wire(srv4on6) { return 3437 }
+    if !net.ipv6Eq(core0.net.sockExtPtrRo(srv4on6)[0].remoteIp6, v4m) { return 3438 }
+    core0.net.sockPtr(srv4on6)[0].accepted = true
+    let msgDual: &str = "dual-v4"
+    if core0.net.tcpSendData(mut &core0.pool, pm, cli4, msgDual.bytes()) != 7 { return 3439 }
+    if core0.net.tcpRead(pm, srv4on6, mut &rBuf) != 7 || rBuf[0] != 0x64 || rBuf[6] != 0x34 { return 3440 }
+
+    let lstV6Only = core0.net.allocSocketV6(mut &core0.pool, pm, net.SOCK_KIND_TCP)
+    if lstV6Only < 0 { return 3441 }
+    core0.net.setSockV6Only(lstV6Only, true)
+    if core0.net.bindSocket6(mut &core0.pool, pm, lstV6Only, z6, 9002) != 0 { return 3442 }
+    core0.net.sockPtr(lstV6Only)[0].state = net.SOCK_LISTEN
+    let cli4Rej = core0.net.allocSocket(mut &core0.pool, pm)
+    if cli4Rej < 0 { return 3443 }
+    if core0.net.tcpConnect(mut &core0.pool, pm, cli4Rej, net.LOOPBACK_IP, 9002) != -111 { return 3444 }
+    let cli6Only = core0.net.allocSocketV6(mut &core0.pool, pm, net.SOCK_KIND_TCP)
+    if cli6Only < 0 { return 3445 }
+    core0.net.setSockV6Only(cli6Only, true)
+    if core0.net.tcpConnect6(mut &core0.pool, pm, cli6Only, v4m, 9001) != -101 { return 3446 }
+    if core0.net.tcpConnect6(mut &core0.pool, pm, cli6Only, lb6, 9002) != 0 { return 3447 }
+    let srv6Only = core0.net.findReadyChild(lstV6Only)
+    if srv6Only < 0 { return 3448 }
+    core0.net.sockPtr(srv6Only)[0].accepted = true
+
+    core0.net.releaseSocket(mut &core0.pool, pm, cli6)
+    core0.net.releaseSocket(mut &core0.pool, pm, srv6)
+    core0.net.releaseSocket(mut &core0.pool, pm, cli4)
+    core0.net.releaseSocket(mut &core0.pool, pm, srv4on6)
+    core0.net.releaseSocket(mut &core0.pool, pm, cli4Rej)
+    core0.net.releaseSocket(mut &core0.pool, pm, cli6Only)
+    core0.net.releaseSocket(mut &core0.pool, pm, srv6Only)
+    core0.net.releaseSocket(mut &core0.pool, pm, lstDual)
+    core0.net.releaseSocket(mut &core0.pool, pm, lstV6Only)
+    return 0
+}
+
+fn s34TestExtTcp6(
+    core0: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    ctrlPhys: u64,
+    txPages: &[u64],
+    rxPages: &[u64]
+): i32 {
+    var myMac: [6]byte = [0; 6]
+    myMac[0] = 0x52; myMac[1] = 0x54; myMac[2] = 0x00; myMac[3] = 0x12; myMac[4] = 0x34; myMac[5] = 0x56
+    let slaac = core0.net.guestIp6
+    let z6 = net.ipv6Zero()
+    let extDst = net.ipv6FromU64BE(0x2001_0db8_abcd_0001, 0x88)
+    var extMac: [6]byte = [0; 6]
+    extMac[0] = 0xcc; extMac[1] = 0xdd; extMac[2] = 0xee; extMac[3] = 0x00; extMac[4] = 0x00; extMac[5] = 0x88
+    var txBuf: [128]byte = [0; 128]
+    var frame: [96]byte = [0; 96]
+    var rBuf: [32]byte = [0; 32]
+
+    // Active open: NDP NS -> NA -> queued TCP6 SYN -> SYN-ACK -> DATA -> FIN
+    let extCli = core0.net.allocSocketV6(mut &core0.pool, pm, net.SOCK_KIND_TCP)
+    if extCli < 0 { return 3449 }
+    if core0.net.tcpConnect6(mut &core0.pool, pm, extCli, extDst, 8080) != 1 { return 3450 }
+    if core0.net.sockPtrRo(extCli)[0].synSent { return 3451 }
+    let nsOutLen = s34BridgePopTx(pm, ctrlPhys, txPages, mut &txBuf)
+    if nsOutLen != 86 || txBuf[54] != net.ICMPV6_NEIGHBOR_SOL { return 3452 }
+
+    for i in 0..86 { frame[i] = 0 }
+    s34WriteEthV6Hdr(mut &frame[0..86], &myMac, &extMac, extDst, slaac, net.IP_PROTO_ICMPV6, 32, 255)
+    frame[54] = net.ICMPV6_NEIGHBOR_ADV; frame[58] = 0x60
+    net.ipv6WriteBytes(mut &frame[0..86], 62, extDst)
+    frame[78] = 2; frame[79] = 1
+    for i in 0..6 { frame[80 + i] = extMac[i] }
+    s34PutU16BE(mut &frame[0..86], 56, net.icmpv6Checksum(extDst, slaac, &frame[54..86]))
+    s34BridgePushRx(pm, ctrlPhys, rxPages, &frame[0..86])
+    let _p1 = core0.net.poll(mut &core0.pool, pm)
+    if !core0.net.sockPtrRo(extCli)[0].synSent { return 3453 }
+    let synLen = s34BridgePopTx(pm, ctrlPhys, txPages, mut &txBuf)
+    if synLen != 74 || s34GetU16BE(&txBuf, 12) != net.ETHERTYPE_IPV6 || txBuf[20] != 6 { return 3454 }
+    let cliPort = s34GetU16BE(&txBuf, 54)
+    let synSeq  = net.getU32BE(&txBuf, 58)
+    if s34GetU16BE(&txBuf, 56) != 8080 || txBuf[67] != 0x02 { return 3455 }
+    if s34FinishCsum(s34OnesComp(u32(net.tcp6PseudoChecksum(slaac, extDst, 20)), &txBuf[54..74])) != 0 {
+        return 3456
+    }
+
+    for i in 0..74 { frame[i] = 0 }
+    s34WriteEthV6Hdr(mut &frame[0..74], &myMac, &extMac, extDst, slaac, 6, 20, 64)
+    s34PutU16BE(mut &frame[0..74], 54, 8080)
+    s34PutU16BE(mut &frame[0..74], 56, cliPort)
+    s34PutU32BE(mut &frame[0..74], 58, 0x5000_0001)
+    s34PutU32BE(mut &frame[0..74], 62, synSeq +% 1)
+    frame[66] = 0x50; frame[67] = 0x12
+    s34PutU16BE(mut &frame[0..74], 68, 32768)
+    s34BridgePushRx(pm, ctrlPhys, rxPages, &frame[0..74])
+    let _p2 = core0.net.poll(mut &core0.pool, pm)
+    if core0.net.sockPtrRo(extCli)[0].state != net.SOCK_ESTABLISHED { return 3457 }
+    let ackLen = s34BridgePopTx(pm, ctrlPhys, txPages, mut &txBuf)
+    if ackLen != 74 || txBuf[67] != 0x10 { return 3458 }
+
+    let req6: &str = "GET /v6"
+    if core0.net.tcpSendData(mut &core0.pool, pm, extCli, req6.bytes()) != 7 { return 3459 }
+    let dataOutLen = s34BridgePopTx(pm, ctrlPhys, txPages, mut &txBuf)
+    if dataOutLen != 81 || txBuf[74] != 0x47 || txBuf[80] != 0x36 { return 3460 }
+    if s34FinishCsum(s34OnesComp(u32(net.tcp6PseudoChecksum(slaac, extDst, 27)), &txBuf[54..81])) != 0 {
+        return 3461
+    }
+
+    for i in 0..80 { frame[i] = 0 }
+    s34WriteEthV6Hdr(mut &frame[0..80], &myMac, &extMac, extDst, slaac, 6, 26, 64)
+    s34PutU16BE(mut &frame[0..80], 54, 8080)
+    s34PutU16BE(mut &frame[0..80], 56, cliPort)
+    s34PutU32BE(mut &frame[0..80], 58, 0x5000_0002)
+    s34PutU32BE(mut &frame[0..80], 62, synSeq +% 8)
+    frame[66] = 0x50; frame[67] = 0x19
+    s34PutU16BE(mut &frame[0..80], 68, 32768)
+    frame[74] = 0x32; frame[75] = 0x30; frame[76] = 0x30; frame[77] = 0x20; frame[78] = 0x4f; frame[79] = 0x4b
+    s34BridgePushRx(pm, ctrlPhys, rxPages, &frame[0..80])
+    let _p3 = core0.net.poll(mut &core0.pool, pm)
+    if core0.net.sockPtrRo(extCli)[0].state != net.SOCK_CLOSE_WAIT { return 3462 }
+    if core0.net.tcpRead(pm, extCli, mut &rBuf) != 6 || rBuf[0] != 0x32 || rBuf[5] != 0x4b { return 3463 }
+    let _t1 = s34BridgePopTx(pm, ctrlPhys, txPages, mut &txBuf)
+    core0.net.releaseSocket(mut &core0.pool, pm, extCli)
+    let finLen = s34BridgePopTx(pm, ctrlPhys, txPages, mut &txBuf)
+    if finLen != 74 || (txBuf[67] & 0x01) == 0 { return 3464 }
+
+    // Passive open over external IPv6
+    let extSrv = core0.net.allocSocketV6(mut &core0.pool, pm, net.SOCK_KIND_TCP)
+    if extSrv < 0 { return 3480 }
+    if core0.net.bindSocket6(mut &core0.pool, pm, extSrv, z6, 9080) != 0 { return 3481 }
+    core0.net.sockPtr(extSrv)[0].state = net.SOCK_LISTEN
+    let peer2Ip6 = net.ipv6FromU64BE(0x2001_0db8_abcd_0001, 0x77)
+    extMac[5] = 0x77
+    for i in 0..74 { frame[i] = 0 }
+    s34WriteEthV6Hdr(mut &frame[0..74], &myMac, &extMac, peer2Ip6, slaac, 6, 20, 64)
+    s34PutU16BE(mut &frame[0..74], 54, 55555)
+    s34PutU16BE(mut &frame[0..74], 56, 9080)
+    s34PutU32BE(mut &frame[0..74], 58, 0x7000_0001)
+    frame[66] = 0x50; frame[67] = 0x02
+    s34PutU16BE(mut &frame[0..74], 68, 32768)
+    s34BridgePushRx(pm, ctrlPhys, rxPages, &frame[0..74])
+    let _p4 = core0.net.poll(mut &core0.pool, pm)
+    let saOutLen = s34BridgePopTx(pm, ctrlPhys, txPages, mut &txBuf)
+    if saOutLen != 74 || txBuf[67] != 0x12 || s34GetU16BE(&txBuf, 54) != 9080 || s34GetU16BE(&txBuf, 56) != 55555 {
+        return 3482
+    }
+    let srvIsn = net.getU32BE(&txBuf, 58)
+    s34PutU32BE(mut &frame[0..74], 58, 0x7000_0002)
+    s34PutU32BE(mut &frame[0..74], 62, srvIsn +% 1)
+    frame[67] = 0x10
+    s34BridgePushRx(pm, ctrlPhys, rxPages, &frame[0..74])
+    let _p5 = core0.net.poll(mut &core0.pool, pm)
+    let extChild = core0.net.findReadyChild(extSrv)
+    if extChild < 0 || !core0.net.isIpv6Wire(extChild) || !net.ipv6Eq(core0.net.sockExtPtrRo(extChild)[0].remoteIp6, peer2Ip6) {
+        return 3483
+    }
+    core0.net.sockPtr(extChild)[0].accepted = true
+    core0.net.releaseSocket(mut &core0.pool, pm, extChild)
+    let _t2 = s34BridgePopTx(pm, ctrlPhys, txPages, mut &txBuf)
+    core0.net.releaseSocket(mut &core0.pool, pm, extSrv)
+    return 0
+}
+
+fn s34TestUdp6(
+    core0: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    ctrlPhys: u64,
+    txPages: &[u64],
+    rxPages: &[u64]
+): i32 {
+    var myMac: [6]byte = [0; 6]
+    myMac[0] = 0x52; myMac[1] = 0x54; myMac[2] = 0x00; myMac[3] = 0x12; myMac[4] = 0x34; myMac[5] = 0x56
+    var extMac: [6]byte = [0; 6]
+    extMac[0] = 0xcc; extMac[1] = 0xdd; extMac[2] = 0xee; extMac[3] = 0x00; extMac[4] = 0x00; extMac[5] = 0x88
+    let slaac  = core0.net.guestIp6
+    let extDst = net.ipv6FromU64BE(0x2001_0db8_abcd_0001, 0x88)
+    let z6     = net.ipv6Zero()
+    let lb6    = net.ipv6Loopback()
+    let v4m    = net.ipv6FromV4(net.LOOPBACK_IP)
+    var rBuf: [32]byte = [0; 32]
+    var txBuf: [96]byte = [0; 96]
+
+    let uSrv  = core0.net.allocSocketV6(mut &core0.pool, pm, net.SOCK_KIND_UDP)
+    let uCli  = core0.net.allocSocketV6(mut &core0.pool, pm, net.SOCK_KIND_UDP)
+    let uCli4 = core0.net.allocSocketWithKind(mut &core0.pool, pm, net.SOCK_KIND_UDP)
+    if uSrv < 0 || uCli < 0 || uCli4 < 0 { return 3465 }
+    if core0.net.bindSocket6(mut &core0.pool, pm, uSrv, z6, 9053) != 0 { return 3466 }
+
+    let d6: &str = "dns6"
+    if core0.net.udpSendTo6(mut &core0.pool, pm, uCli, d6.bytes(), lb6, 9053) != 4 { return 3467 }
+    var uSrc6 = net.ipv6Zero()
+    var uSrcPort: u16 = 0
+    if core0.net.udpRecvFrom6(pm, uSrv, mut &rBuf, mut &uSrc6, mut &uSrcPort) != 4 || !uSrc6.isLoopback() || rBuf[3] != 0x36 {
+        return 3468
+    }
+
+    let d4: &str = "dns4"
+    if core0.net.udpSendTo(mut &core0.pool, pm, uCli4, d4.bytes(), net.LOOPBACK_IP, 9053) != 4 { return 3469 }
+    if core0.net.udpRecvFrom6(pm, uSrv, mut &rBuf, mut &uSrc6, mut &uSrcPort) != 4 || !net.ipv6Eq(uSrc6, v4m) || rBuf[3] != 0x34 {
+        return 3470
+    }
+
+    let q6: &str = "qry6"
+    if core0.net.udpSendTo6(mut &core0.pool, pm, uCli, q6.bytes(), extDst, 53) != 4 { return 3471 }
+    let uOutLen = s34BridgePopTx(pm, ctrlPhys, txPages, mut &txBuf)
+    if uOutLen != 66 || txBuf[20] != 17 || s34GetU16BE(&txBuf, 56) != 53 || s34GetU16BE(&txBuf, 60) == 0 {
+        return 3472
+    }
+    if s34FinishCsum(s34OnesComp(u32(net.udp6PseudoChecksum(slaac, extDst, 12)), &txBuf[54..66])) != 0 {
+        return 3473
+    }
+
+    var uInFrame: [66]byte = [0; 66]
+    s34WriteEthV6Hdr(mut &uInFrame, &myMac, &extMac, extDst, slaac, 17, 12, 64)
+    s34PutU16BE(mut &uInFrame, 54, 53)
+    s34PutU16BE(mut &uInFrame, 56, 9053)
+    s34PutU16BE(mut &uInFrame, 58, 12)
+    uInFrame[62] = 0x61; uInFrame[63] = 0x6e; uInFrame[64] = 0x73; uInFrame[65] = 0x36
+    s34BridgePushRx(pm, ctrlPhys, rxPages, &uInFrame)
+    let _p1 = core0.net.poll(mut &core0.pool, pm)
+    if core0.net.udpRecvFrom6(pm, uSrv, mut &rBuf, mut &uSrc6, mut &uSrcPort) != 4 ||
+       !net.ipv6Eq(uSrc6, extDst) || uSrcPort != 53 || rBuf[0] != 0x61 || rBuf[3] != 0x36 {
+        return 3474
+    }
+
+    core0.net.releaseSocket(mut &core0.pool, pm, uSrv)
+    core0.net.releaseSocket(mut &core0.pool, pm, uCli)
+    core0.net.releaseSocket(mut &core0.pool, pm, uCli4)
+    return 0
+}
+
+fn s34TestGrowReclaim(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
+    let idBuf = pm.sliceMut[u16](STAGE4_DATA_PHYS, 520)
+    core0.net.sockMaxCap = u16(1024)
+    for k in 0..520 {
+        let s = if k == 0 || k == 33 || k == 515 {
+            core0.net.allocSocketV6(mut &core0.pool, pm, net.SOCK_KIND_TCP)
+        } else {
+            core0.net.allocSocket(mut &core0.pool, pm)
+        }
+        if s < 0 { return 3476 }
+        idBuf[k] = u16(s)
+    }
+    if core0.net.sockExtDirPhys == 0 || core0.net.extraSockDirPhys == 0 || core0.net.sockExtActiveCount != 3 {
+        return 3477
+    }
+    for k in 0..520 {
+        core0.net.releaseSocket(mut &core0.pool, pm, int(idBuf[k]))
+    }
+    if core0.net.activeCount != 0 || core0.net.sockExtActiveCount != 0 ||
+       core0.net.sockExtDirPhys != 0 || core0.net.extraSockDirPhys != 0 {
+        return 3478
+    }
+    return 0
+}
+
+fn runStep34(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
+    let r0 = s34TestAddrAndCsum()
+    if r0 != 0 { return r0 }
+
+    let savedPool = core0.pool
+    let savedMaxCap = core0.net.sockMaxCap
+    var netPool = pmm.FramePool.init(savedPool.bumpNext, savedPool.bumpEnd)
+    netPool.enableCow(pm)
+    if netPool.refBase == 0 { return 3400 }
+    core0.pool = netPool
+    let baseline = core0.pool.livePages()
+
+    let ctrlPhys = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 3413 } }
+    var txPages: [2]u64 = [0; 2]
+    var rxPages: [2]u64 = [0; 2]
+    for i in 0..2 {
+        txPages[i] = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 3414 } }
+        rxPages[i] = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 3414 } }
+    }
+    var myMac: [6]byte = [0; 6]
+    myMac[0] = 0x52; myMac[1] = 0x54; myMac[2] = 0x00; myMac[3] = 0x12; myMac[4] = 0x34; myMac[5] = 0x56
+    core0.net.initIpv6Defaults()
+    core0.net.attachBridge(mut &core0.pool, pm, 0, 1, ctrlPhys, &txPages, &rxPages, 2, 4, 1500, &myMac)
+
+    let r1 = s34TestNdpAndIcmp(core0, pm, ctrlPhys, &txPages, &rxPages)
+    if r1 != 0 { return r1 }
+    let r2 = s34TestDualStack(core0, pm)
+    if r2 != 0 { return r2 }
+    let r3 = s34TestExtTcp6(core0, pm, ctrlPhys, &txPages, &rxPages)
+    if r3 != 0 { return r3 }
+    let r4 = s34TestUdp6(core0, pm, ctrlPhys, &txPages, &rxPages)
+    if r4 != 0 { return r4 }
+
+    core0.net.detachBridge(mut &core0.pool, pm)
+    core0.pool.freeFrame(pm, ctrlPhys)
+    for i in 0..2 {
+        core0.pool.freeFrame(pm, txPages[i])
+        core0.pool.freeFrame(pm, rxPages[i])
+    }
+    if core0.net.activeCount != 0 || core0.net.sockExtActiveCount != 0 || core0.net.sockExtDirPhys != 0 {
+        return 3475
+    }
+
+    let r5 = s34TestGrowReclaim(core0, pm)
+    core0.net.sockMaxCap = savedMaxCap
+    if r5 != 0 { return r5 }
+
+    let leakCheck = core0.pool.livePages()
+    core0.pool = savedPool
+    if leakCheck != baseline { return 3479 }
+    return 0
+}
 """
 
 HOST_C_DRIVER = """\
@@ -3796,6 +4362,14 @@ int main(int argc, char **argv) {
     if (rc != 0) { fprintf(stderr, "Step 33 (Ring-3 Resource Manager) failed rc=%d\\n", rc); return 1; }
     printf("PASS Ring-3 ResMgr Host: /dev/lexres_test prefix mount (/dev -EBUSY), OP_IOCTL packing, LEXFS_WAKE_F_POLL_READY + epoll wake, clean unmount/remount (0 leaked frames)\\n");
 
+    /* ---- Step 34: Stage 1 IPv6 Core Stack, NDP, Dual-Stack TCP/UDP & Lazy SockExt Slab ---- */
+    _Static_assert(sizeof(struct __SOCKEXT_TYPE__) == 256, "SockExt sizeof != 256");
+    rc = bspMain(34, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                 hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                 (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+    if (rc != 0) { fprintf(stderr, "Step 34 (IPv6 Core Stack & SockExt) failed rc=%d\\n", rc); return 1; }
+    printf("PASS Stage 1 IPv6 Host: addr helpers, v6/ICMPv6 csums, RS/RA SLAAC, Echo, NS->NA, ::1 & dual-stack TCP/UDP, V6ONLY, ext TCP6 handshake, 520-sock SockExt slab (sizeof==256, 0 leaked frames)\\n");
+
     /* ---- Step 7: Verify rt_kernel_panic fires on bounds trap in child ---- */
     fflush(stdout);
     fflush(stderr);
@@ -3905,12 +4479,14 @@ def main() -> int:
         core_type = find_one(r"\bstruct\s+(S\d+_tcb_CoreLocal)\b", c_src, "CoreLocal")
         peer_type = find_one(r"\bstruct\s+(S\d+_tcb_CorePeerTable)\b", c_src, "CorePeerTable")
         ring_type = find_one(r"\bstruct\s+(S\d+_ring_SpscRing)\b", c_src, "SpscRing")
+        sockext_type = find_one(r"\bstruct\s+(S\d+_net_SockExt)\b", c_src, "SockExt")
 
         driver = (
             HOST_C_DRIVER
             .replace("__CORE_TYPE__", core_type)
             .replace("__PEER_TYPE__", peer_type)
             .replace("__RING_TYPE__", ring_type)
+            .replace("__SOCKEXT_TYPE__", sockext_type)
         )
 
         combined_c = tmpdir / "subsys_host.c"
