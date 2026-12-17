@@ -480,11 +480,11 @@ isr_nvme_irq:
     iretq
 
 /* =========================================================================
- * 3C. VECTORS 0x35..0x38: LEXVFIO RING-3 MSI-X FORWARDING (LXL_CQE_IRQ)
- * Each VFIO device slot gets a distinct LAPIC vector so kernel IRQ accounting
- * and LXL_CQE_IRQ routing identify the exact controller/device.
+ * 3C. VECTORS 0x35..0x38 & 0x3b..0x3e: LEXVFIO RING-3 MSI/MSI-X FORWARDING
+ * Each VFIO device slot (0..7) gets a distinct LAPIC vector so kernel IRQ
+ * accounting and LXL_CQE_IRQ routing identify the exact controller/device.
  * ========================================================================= */
-.macro VFIO_ISR_STUB vec, sym
+.macro VFIO_ISR_STUB vec, slot, sym
 .global \sym
 .align 16
 \sym:
@@ -495,7 +495,7 @@ isr_nvme_irq:
     push rax; push rcx; push rdx
     RDTSC_STORE
     inc qword ptr gs:[CL_VFIO_IRQS]
-    mov al, (1 << (\vec - 0x35))
+    mov al, (1 << \slot)
     or byte ptr gs:[CL_VFIO_IRQ_PENDING], al
     EOI_X2APIC
     pop rdx; pop rcx; pop rax
@@ -546,10 +546,14 @@ isr_nvme_irq:
     call onUserFault
 .endm
 
-VFIO_ISR_STUB 0x35, isr_vfio_irq
-VFIO_ISR_STUB 0x36, isr_vfio_irq1
-VFIO_ISR_STUB 0x37, isr_vfio_irq2
-VFIO_ISR_STUB 0x38, isr_vfio_irq3
+VFIO_ISR_STUB 0x35, 0, isr_vfio_irq
+VFIO_ISR_STUB 0x36, 1, isr_vfio_irq1
+VFIO_ISR_STUB 0x37, 2, isr_vfio_irq2
+VFIO_ISR_STUB 0x38, 3, isr_vfio_irq3
+VFIO_ISR_STUB 0x3b, 4, isr_vfio_irq4
+VFIO_ISR_STUB 0x3c, 5, isr_vfio_irq5
+VFIO_ISR_STUB 0x3d, 6, isr_vfio_irq6
+VFIO_ISR_STUB 0x3e, 7, isr_vfio_irq7
 
 /* =========================================================================
  * 3D. VECTORS 0x39/0x3a: i8042 PS/2 keyboard + mouse IRQ pending latch.

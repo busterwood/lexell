@@ -11,6 +11,10 @@
 .extern isr_vfio_irq1
 .extern isr_vfio_irq2
 .extern isr_vfio_irq3
+.extern isr_vfio_irq4
+.extern isr_vfio_irq5
+.extern isr_vfio_irq6
+.extern isr_vfio_irq7
 .extern isr_i8042
 .extern onUserFault
 .extern lex_vvar_page
@@ -578,6 +582,22 @@ _start_bsp:
 
     mov rdi, 0x3a
     lea rsi, [rip + isr_i8042]
+    call set_idt_gate
+
+    mov rdi, 0x3b
+    lea rsi, [rip + isr_vfio_irq4]
+    call set_idt_gate
+
+    mov rdi, 0x3c
+    lea rsi, [rip + isr_vfio_irq5]
+    call set_idt_gate
+
+    mov rdi, 0x3d
+    lea rsi, [rip + isr_vfio_irq6]
+    call set_idt_gate
+
+    mov rdi, 0x3e
+    lea rsi, [rip + isr_vfio_irq7]
     call set_idt_gate
 
     /* Extract Limine responses into KernelBootInfo (+0..+159) */
