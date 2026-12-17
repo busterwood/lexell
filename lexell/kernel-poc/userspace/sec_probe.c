@@ -662,10 +662,30 @@ static void test_unix_peercred_and_dac(void) {
     close(sp[0]);
     close(sp[1]);
 
-    /* Shadowing existing VFS file & binding under /mnt must be rejected */
+    /* Shadowing existing VFS/LexFS file & unprivileged bind under root-owned /mnt must be rejected */
     int vf = open("/tmp/sec_vfs_shadow", O_CREAT | O_RDWR | O_TRUNC, 0644);
     CHECK(vf >= 0, "create /tmp/sec_vfs_shadow");
     if (vf >= 0) close(vf);
+    unlink("/mnt/sec_lexfs_shadow");
+    int lf = open("/mnt/sec_lexfs_shadow", O_CREAT | O_RDWR | O_TRUNC, 0644);
+    CHECK(lf >= 0, "create /mnt/sec_lexfs_shadow");
+    if (lf >= 0) close(lf);
+    mkdir("/mnt/sockdir", 01777);
+    chmod("/mnt/sockdir", 01777);
+
+    /* Root bind shadowing existing /mnt file -> EADDRINUSE; missing parent -> ENOENT */
+    {
+        int sr = socket(AF_UNIX, SOCK_STREAM, 0);
+        struct sockaddr_un sar;
+        memset(&sar, 0, sizeof(sar));
+        sar.sun_family = AF_UNIX;
+        strcpy(sar.sun_path, "/mnt/sec_lexfs_shadow");
+        CHECK_ERR(bind(sr, (struct sockaddr *)&sar, sizeof(sar)), EADDRINUSE, "unix bind shadowing LexFS file EADDRINUSE");
+        strcpy(sar.sun_path, "/mnt/no_such_dir/a.sock");
+        CHECK_ERR(bind(sr, (struct sockaddr *)&sar, sizeof(sar)), ENOENT, "unix bind missing LexFS parent ENOENT");
+        close(sr);
+    }
+
     pid_t ub = fork();
     CHECK(ub >= 0, "fork unix bind bypass checks");
     if (ub == 0) {
@@ -679,7 +699,7 @@ static void test_unix_peercred_and_dac(void) {
         strcpy(sa1.sun_path, "/tmp/sec_vfs_shadow");
         CHECK_ERR(bind(s1, (struct sockaddr *)&sa1, sizeof(sa1)), EADDRINUSE, "unix bind shadowing VFS file EADDRINUSE");
         strcpy(sa1.sun_path, "/mnt/bad_lexfs.sock");
-        CHECK_ERR(bind(s1, (struct sockaddr *)&sa1, sizeof(sa1)), EOPNOTSUPP, "unix bind under /mnt EOPNOTSUPP");
+        CHECK_ERR(bind(s1, (struct sockaddr *)&sa1, sizeof(sa1)), EACCES, "unix bind under root-owned /mnt EACCES");
         strcpy(sa1.sun_path, "/tmp/sec_rebind.sock");
         CHECK(bind(s1, (struct sockaddr *)&sa1, sizeof(sa1)) == 0, "first bind ok");
         strcpy(sa1.sun_path, "/tmp/sec_rebind2.sock");
@@ -690,8 +710,89 @@ static void test_unix_peercred_and_dac(void) {
     }
     wait_child_ok(ub, "unix_bind_bypass");
     unlink("/tmp/sec_vfs_shadow");
+    unlink("/mnt/sec_lexfs_shadow");
 
-    printf("[sec_probe] PASS: real Unix SO_PEERCRED & path/mode DAC\n");
+    /* Full persistent LexFS (/mnt/sockdir) AF_UNIX lifecycle + DAC + sticky unlink + data + SO_PEERCRED */
+    const char *m_sock = "/mnt/sockdir/app.sock";
+    unlink(m_sock);
+    int lp1[2], lp2[2];
+    CHECK(pipe(lp1) == 0 && pipe(lp2) == 0, "lexfs sock sync pipes");
+    pid_t l_srv = fork();
+    CHECK(l_srv >= 0, "fork lexfs unix server");
+    if (l_srv == 0) {
+        g_fails = 0;
+        close(lp1[0]); close(lp2[1]);
+        CHECK(setresgid(1000, 1000, 1000) == 0, "l_srv setresgid");
+        CHECK(setresuid(1000, 1000, 1000) == 0, "l_srv setresuid");
+        int sfd = socket(AF_UNIX, SOCK_STREAM, 0);
+        CHECK(sfd >= 0, "l_srv socket");
+        struct sockaddr_un lsa;
+        memset(&lsa, 0, sizeof(lsa));
+        lsa.sun_family = AF_UNIX;
+        strcpy(lsa.sun_path, m_sock);
+        CHECK(bind(sfd, (struct sockaddr *)&lsa, sizeof(lsa)) == 0, "u1000 bind /mnt/sockdir/app.sock");
+        struct stat st_s;
+        CHECK(stat(m_sock, &st_s) == 0 && S_ISSOCK(st_s.st_mode) && st_s.st_uid == 1000, "stat /mnt/sockdir/app.sock S_ISSOCK");
+        CHECK_ERR(open(m_sock, O_RDONLY), ENXIO, "open S_IFSOCK on LexFS ENXIO");
+        CHECK(listen(sfd, 4) == 0, "l_srv listen");
+        CHECK(chmod(m_sock, 0600) == 0, "l_srv chmod 0600");
+        char b = '1';
+        CHECK(write(lp1[1], &b, 1) == 1, "signal l_srv 0600 ready");
+        CHECK(read(lp2[0], &b, 1) == 1 && b == '2', "wait intruder checks done");
+        CHECK(chmod(m_sock, 0666) == 0, "l_srv chmod 0666");
+        b = '3';
+        CHECK(write(lp1[1], &b, 1) == 1, "signal l_srv 0666 ready");
+        int afd = accept(sfd, NULL, NULL);
+        CHECK(afd >= 0, "l_srv accept");
+        if (afd >= 0) {
+            struct my_ucred lc;
+            socklen_t lcl = sizeof(lc);
+            CHECK(getsockopt(afd, SOL_SOCKET, SO_PEERCRED, &lc, &lcl) == 0 && lc.uid == 1001, "l_srv SO_PEERCRED uid==1001");
+            char msg[8] = {0};
+            CHECK(read(afd, msg, 4) == 4 && memcmp(msg, "PING", 4) == 0, "l_srv read PING");
+            CHECK(write(afd, "PONG", 4) == 4, "l_srv write PONG");
+            close(afd);
+        }
+        close(sfd);
+        CHECK(unlink(m_sock) == 0, "l_srv unlink /mnt/sockdir/app.sock");
+        CHECK_ERR(stat(m_sock, &st_s), ENOENT, "stat after unlink ENOENT");
+        close(lp1[1]); close(lp2[0]);
+        _exit(g_fails ? 1 : 0);
+    }
+    close(lp1[1]); close(lp2[0]);
+    char sigb = 0;
+    CHECK(read(lp1[0], &sigb, 1) == 1 && sigb == '1', "wait l_srv 0600 ready");
+
+    pid_t l_cli = fork();
+    CHECK(l_cli >= 0, "fork lexfs unix u1001 client");
+    if (l_cli == 0) {
+        g_fails = 0;
+        CHECK(setresgid(1001, 1001, 1001) == 0, "l_cli setresgid");
+        CHECK(setresuid(1001, 1001, 1001) == 0, "l_cli setresuid");
+        int cfd = socket(AF_UNIX, SOCK_STREAM, 0);
+        struct sockaddr_un lsa;
+        memset(&lsa, 0, sizeof(lsa));
+        lsa.sun_family = AF_UNIX;
+        strcpy(lsa.sun_path, m_sock);
+        CHECK_ERR(connect(cfd, (struct sockaddr *)&lsa, sizeof(lsa)), EACCES, "u1001 connect /mnt 0600 sock EACCES");
+        CHECK_ERR(chmod(m_sock, 0666), EPERM, "u1001 chmod /mnt u1000 sock EPERM");
+        CHECK_ERR(unlink(m_sock), EACCES, "u1001 unlink /mnt sticky sock EACCES");
+        char b2 = '2';
+        CHECK(write(lp2[1], &b2, 1) == 1, "signal l_srv open perms");
+        CHECK(read(lp1[0], &b2, 1) == 1 && b2 == '3', "wait l_srv 0666 ready");
+        CHECK(connect(cfd, (struct sockaddr *)&lsa, sizeof(lsa)) == 0, "u1001 connect /mnt 0666 sock ok");
+        CHECK(write(cfd, "PING", 4) == 4, "l_cli write PING");
+        char resp[8] = {0};
+        CHECK(read(cfd, resp, 4) == 4 && memcmp(resp, "PONG", 4) == 0, "l_cli read PONG");
+        close(cfd);
+        _exit(g_fails ? 1 : 0);
+    }
+    close(lp1[0]); close(lp2[1]);
+    wait_child_ok(l_cli, "lexfs_unix_u1001_client");
+    wait_child_ok(l_srv, "lexfs_unix_u1000_server");
+    CHECK(rmdir("/mnt/sockdir") == 0, "rmdir /mnt/sockdir");
+
+    printf("[sec_probe] PASS: real Unix SO_PEERCRED & path/mode DAC (VFS + persistent LexFS ext4)\n");
     fflush(stdout);
 }
 

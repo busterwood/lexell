@@ -10,6 +10,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -423,6 +424,98 @@ static int test_ext2_subdirs(void) {
     return 0;
 }
 
+static int test_unix_on_ext2(void) {
+    const char *spath = "/mnt/pg.sock";
+    unlink(spath);
+
+    int lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (lfd < 0) return fail("socket(AF_UNIX) for /mnt/pg.sock failed");
+
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sun_family = AF_UNIX;
+    strcpy(sa.sun_path, spath);
+    if (bind(lfd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        close(lfd);
+        return fail("bind(/mnt/pg.sock) failed");
+    }
+
+    struct stat st;
+    if (stat(spath, &st) != 0 || !S_ISSOCK(st.st_mode)) {
+        close(lfd);
+        unlink(spath);
+        return fail("stat(/mnt/pg.sock) did not report S_IFSOCK");
+    }
+
+    DIR *d = opendir("/mnt");
+    if (!d) { close(lfd); unlink(spath); return fail("opendir(/mnt) failed"); }
+    int saw_sock = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, "pg.sock") == 0 && de->d_type == DT_SOCK) {
+            saw_sock = 1;
+        }
+    }
+    closedir(d);
+    if (!saw_sock) {
+        close(lfd);
+        unlink(spath);
+        return fail("readdir(/mnt) did not see pg.sock with DT_SOCK");
+    }
+
+    if (listen(lfd, 4) != 0) {
+        close(lfd);
+        unlink(spath);
+        return fail("listen(/mnt/pg.sock) failed");
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) { close(lfd); unlink(spath); return fail("fork() for /mnt/pg.sock failed"); }
+    if (pid == 0) {
+        close(lfd);
+        int cfd = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (cfd < 0) _exit(30);
+        if (connect(cfd, (struct sockaddr *)&sa, sizeof(sa)) != 0) _exit(31);
+        if (write(cfd, "EXT2_PING", 9) != 9) _exit(32);
+        char buf[16];
+        memset(buf, 0, sizeof(buf));
+        if (read(cfd, buf, 9) != 9 || memcmp(buf, "EXT2_PONG", 9) != 0) _exit(33);
+        close(cfd);
+        _exit(0);
+    }
+
+    int afd = accept(lfd, NULL, NULL);
+    if (afd < 0) { close(lfd); unlink(spath); return fail("accept(/mnt/pg.sock) failed"); }
+    char rbuf[16];
+    memset(rbuf, 0, sizeof(rbuf));
+    if (read(afd, rbuf, 9) != 9 || memcmp(rbuf, "EXT2_PING", 9) != 0) {
+        close(afd); close(lfd); unlink(spath);
+        return fail("server read(/mnt/pg.sock) mismatch");
+    }
+    if (write(afd, "EXT2_PONG", 9) != 9) {
+        close(afd); close(lfd); unlink(spath);
+        return fail("server write(/mnt/pg.sock) failed");
+    }
+    close(afd);
+    close(lfd);
+
+    int cstat = 0;
+    if (waitpid(pid, &cstat, 0) != pid || !WIFEXITED(cstat) || WEXITSTATUS(cstat) != 0) {
+        unlink(spath);
+        return fail("client child for /mnt/pg.sock failed");
+    }
+    if (unlink(spath) != 0) {
+        return fail("unlink(/mnt/pg.sock) failed");
+    }
+    if (stat(spath, &st) == 0 || errno != ENOENT) {
+        return fail("stat(/mnt/pg.sock) after unlink expected ENOENT");
+    }
+
+    printf("[phase14_net_ext2 @ core 0] PASS: AF_UNIX S_IFSOCK on persistent ext2 (/mnt/pg.sock bind/stat/DT_SOCK/connect/accept/unlink)\n");
+    fflush(stdout);
+    return 0;
+}
+
 int main(void) {
     int host_port = read_host_port();
     if (host_port <= 0) {
@@ -433,6 +526,7 @@ int main(void) {
     if (test_udp_loopback() != 0) return 1;
     if (test_unix_socketpair() != 0) return 1;
     if (test_ext2_subdirs() != 0) return 1;
+    if (test_unix_on_ext2() != 0) return 1;
 
     printf("PHASE14_GATE16_PASS\n");
     fflush(stdout);

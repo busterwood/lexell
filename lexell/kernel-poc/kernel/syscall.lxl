@@ -351,6 +351,25 @@ fn tryPrepareLexFsPath(
     return 1
 }
 
+fn prepareLexFsRelPathFromNorm(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper,
+    normSlice: &[byte], outReq: mut &lexfs.LexFsReq
+): i32 {
+    var me = vfs.emptyMountEntry()
+    if !fdops.lookupLexFsMount(core, pm, normSlice, mut &me) { return 0 }
+    if me.active == vfs.MOUNT_WAS_MOUNTED { return -5 }
+    let nlen = len(normSlice)
+    let mpLen = int(me.pathLen)
+    let rel = if nlen <= mpLen + 1 { &normSlice[nlen..nlen] } else { &normSlice[(mpLen + 1)..nlen] }
+    if !lexfs.setReqPath(mut &core.pool, pm, outReq, false, rel) {
+        return -12 // -ENOMEM
+    }
+    outReq.lexfsId   = me.lexfsId
+    outReq.ownerCore = me.ownerCore
+    outReq.ownerSlot = me.ownerSlot
+    return 1
+}
+
 fn normalizeLexFsDirRel(
     core: mut &tcb.CoreLocal, fs: &lexfs.CoreLexFs, pm: arch.PhysMapper,
     cIdx: int, cSlot: int, serverCr3: u64,
@@ -2031,9 +2050,46 @@ fn completeLexFsNonExecSlot(
                     retVal = ~u64(13)
                 }
             }
+        } else if kind == lexfs.REQ_UNIX_BIND || kind == lexfs.REQ_UNIX_CONNECT ||
+                  (core.unixPathsPhys != 0 && (kind == lexfs.REQ_UNLINK || kind == lexfs.REQ_CHMOD || kind == lexfs.REQ_CHOWN)) {
+            retVal = finishLexFsUnixOp(core, pm, fs, cIdx, cSlot, kind, respMode, rArg0, retVal)
         }
+    } else if kind == lexfs.REQ_UNIX_BIND && respStatus == -17 {
+        retVal = ~u64(97) // -EEXIST -> -EADDRINUSE (-98)
     }
     proc.finishLexFsSlotWithAux(core, pm, cIdx, slot, cSlot, retVal, ackAux)
+}
+
+fn finishLexFsUnixOp(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper,
+    fs: &lexfs.CoreLexFs, cIdx: int, cSlot: int,
+    kind: byte, respMode: u32, rArg0: u64, curRet: u64
+): u64 {
+    let relBuf  = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(1) * 4096, 4096)
+    let rLen    = lexfs.readReqPath(pm, fs.slotReqRo(pm, cSlot), false, relBuf)
+    let fullBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(0) * 4096, 4096)
+    let fullLen = fdops.formatMountCwd(core, pm, fs.lexfsId, &relBuf[0..rLen], fullBuf)
+    if fullLen <= 0 || fullLen > 63 {
+        if kind == lexfs.REQ_UNIX_BIND || kind == lexfs.REQ_UNIX_CONNECT { return ~u64(35) }
+        return curRet
+    }
+    let pSlice = &fullBuf[0..fullLen]
+    if kind == lexfs.REQ_UNIX_BIND {
+        let reqMode = fs.slotReqRo(pm, cSlot).mode
+        return syscall_net.finishLexFsUnixBind(core, pm, cIdx, int(rArg0), pSlice, reqMode)
+    }
+    if kind == lexfs.REQ_UNIX_CONNECT {
+        return syscall_net.finishLexFsUnixConnect(core, pm, cIdx, int(rArg0), pSlice, respMode)
+    }
+    if kind == lexfs.REQ_UNLINK {
+        let _uUnl = syscall_net.unlinkUnixPath(core, pm, pSlice)
+    } else if kind == lexfs.REQ_CHMOD {
+        syscall_net.syncUnixSocketMode(core, pm, pSlice, fs.slotReqRo(pm, cSlot).mode)
+    } else if kind == lexfs.REQ_CHOWN {
+        let reqOff = fs.slotReqRo(pm, cSlot).offset
+        syscall_net.syncUnixSocketOwner(core, pm, pSlice, u32(reqOff & 0xffff_ffff), u32((reqOff >> 32) & 0xffff_ffff))
+    }
+    return curRet
 }
 
 
@@ -2385,14 +2441,14 @@ fn dispatchLexFsStat(
     var lid: byte = 0
     let r = tryPrepareLexFsPath(core, pm, idx, dirfdU64, pathVa, (flags & fdops.AT_SYMLINK_NOFOLLOW) == 0, mut &reqSl[0], false, mut &lid)
     if r < 0 { return 0 -% u64(-r) }
-    match tryStatUnixSocketPath(core, pm, idx, dirfdU64, pathVa, outVa, flags, isStatx) {
-        Some(res) {
-            lexfs.freeReqPaths(mut &core.pool, pm, mut &reqSl[0])
-            return res
-        }
-        None {}
-    }
     if r == 0 {
+        match tryStatUnixSocketPath(core, pm, idx, dirfdU64, pathVa, outVa, flags, isStatx) {
+            Some(res) {
+                lexfs.freeReqPaths(mut &core.pool, pm, mut &reqSl[0])
+                return res
+            }
+            None {}
+        }
         return if isStatx { fdops.sysStatx(core, pm, idx, dirfdU64, pathVa, flags, outVa) }
                else { fdops.sysStatPath(core, pm, idx, dirfdU64, pathVa, outVa, flags) }
     }
@@ -2411,31 +2467,33 @@ fn dispatchLexFsSimplePath(
     var lid: byte = 0
     let r = tryPrepareLexFsPath(core, pm, idx, dirfdU64, pathVa, followLast, mut &reqSl[0], false, mut &lid)
     if r < 0 { core.tcbPtr(idx)[0].regs.rax = u64(0) -% u64(-r); proc.resumeActiveSlot(core, idx) }
-    if core.unixPathsPhys != 0 && pathVa != 0 && (reqKind == lexfs.REQ_CHMOD || reqKind == lexfs.REQ_UNLINK) {
-        let uBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(1) * 4096, 4096)
-        let uLen = fdops.resolveUserPathEx(core, pm, idx, dirfdU64, pathVa, followLast, uBuf)
-        if uLen > 0 {
-            if reqKind == lexfs.REQ_CHMOD {
-                match syscall_net.chmodUnixSocketPath(core, pm, idx, &uBuf[0..int(uLen)], u32(mode & 0x0fff)) {
-                    Some(res) {
-                        lexfs.freeReqPaths(mut &core.pool, pm, mut &reqSl[0])
-                        core.tcbPtr(idx)[0].regs.rax = res; proc.resumeActiveSlot(core, idx)
+    if r == 0 {
+        if core.unixPathsPhys != 0 && pathVa != 0 && (reqKind == lexfs.REQ_CHMOD || reqKind == lexfs.REQ_UNLINK) {
+            let uBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(1) * 4096, 4096)
+            let uLen = fdops.resolveUserPathEx(core, pm, idx, dirfdU64, pathVa, followLast, uBuf)
+            if uLen > 0 {
+                if reqKind == lexfs.REQ_CHMOD {
+                    match syscall_net.chmodUnixSocketPath(core, pm, idx, &uBuf[0..int(uLen)], u32(mode & 0x0fff)) {
+                        Some(res) {
+                            lexfs.freeReqPaths(mut &core.pool, pm, mut &reqSl[0])
+                            core.tcbPtr(idx)[0].regs.rax = res; proc.resumeActiveSlot(core, idx)
+                        }
+                        None {}
                     }
-                    None {}
                 }
-            }
-            if reqKind == lexfs.REQ_UNLINK && (flags & fdops.AT_REMOVEDIR) == 0 {
-                match syscall_net.unlinkUnixPathChecked(core, pm, idx, &uBuf[0..int(uLen)]) {
-                    Some(res) {
-                        lexfs.freeReqPaths(mut &core.pool, pm, mut &reqSl[0])
-                        core.tcbPtr(idx)[0].regs.rax = res; proc.resumeActiveSlot(core, idx)
+                if reqKind == lexfs.REQ_UNLINK && (flags & fdops.AT_REMOVEDIR) == 0 {
+                    match syscall_net.unlinkUnixPathChecked(core, pm, idx, &uBuf[0..int(uLen)]) {
+                        Some(res) {
+                            lexfs.freeReqPaths(mut &core.pool, pm, mut &reqSl[0])
+                            core.tcbPtr(idx)[0].regs.rax = res; proc.resumeActiveSlot(core, idx)
+                        }
+                        None {}
                     }
-                    None {}
                 }
             }
         }
+        return false
     }
-    if r == 0 { return false }
     if reqKind == lexfs.REQ_ACCESS && (mode & ~u64(7)) != 0 {
         lexfs.freeReqPaths(mut &core.pool, pm, mut &reqSl[0])
         core.tcbPtr(idx)[0].regs.rax = ~u64(21); proc.resumeActiveSlot(core, idx)
@@ -4709,8 +4767,56 @@ fn handleSysConnect(
             }
         }
     }
+    var uSockIdx: int = -1
+    var uPathBuf: [64]byte = [0; 64]
+    var uPathLen: int = 0
+    let uRc = syscall_net.tryParseLexFsUnixConnect(core, pm, idx, a1, a2, a3, mut &uSockIdx, mut &uPathBuf, mut &uPathLen)
+    if uRc < 0 { core.tcbPtr(idx)[0].regs.rax = u64(0) -% u64(-int(uRc)); proc.resumeActiveSlot(core, idx) }
+    if uRc == 1 {
+        let reqSl = pm.sliceMut[lexfs.LexFsReq](zeroScratchLexFsReqPhys(core.pathScratchPhys, pm), 1)
+        let pr = prepareLexFsRelPathFromNorm(core, pm, &uPathBuf[0..uPathLen], mut &reqSl[0])
+        if pr < 0 { core.tcbPtr(idx)[0].regs.rax = u64(0) -% u64(-int(pr)); proc.resumeActiveSlot(core, idx) }
+        if pr == 1 {
+            reqSl[0].reqKind = lexfs.REQ_UNIX_CONNECT
+            reqSl[0].op      = lexfs.OP_LOOKUP
+            reqSl[0].mode    = u32(6) // R|W permission check on socket inode
+            reqSl[0].flags   = u32(0)
+            reqSl[0].arg0    = u64(uSockIdx)
+            sched.submitLexFsReq(core, txPeer, rxPeer, pm, idx, mut &reqSl[0])
+        }
+    }
     let coRes = syscall_net.sysConnect(core, pm, idx, a1, a2, a3)
     sched.finishSyscallOption(core, txPeer, rxPeer, idx, coRes)
+}
+
+fn handleSysBind(
+    core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, rxPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper, idx: int, a1: u64, a2: u64, a3: u64
+): never {
+    let isoRc = syscall_net.checkBindIsoNet(core, pm, idx, a2, a3)
+    if isoRc != 0 { core.tcbPtr(idx)[0].regs.rax = isoRc; proc.resumeActiveSlot(core, idx) }
+    maybeProxyExistingFdSync(core, txPeer, pm, idx, a1, SYS_BIND, 0, 0)
+    var uSockIdx: int = -1
+    var uPathBuf: [64]byte = [0; 64]
+    var uPathLen: int = 0
+    let uRc = syscall_net.tryParseLexFsUnixBind(core, pm, idx, a1, a2, a3, mut &uSockIdx, mut &uPathBuf, mut &uPathLen)
+    if uRc < 0 { core.tcbPtr(idx)[0].regs.rax = u64(0) -% u64(-int(uRc)); proc.resumeActiveSlot(core, idx) }
+    if uRc == 1 {
+        let reqSl = pm.sliceMut[lexfs.LexFsReq](zeroScratchLexFsReqPhys(core.pathScratchPhys, pm), 1)
+        let pr = prepareLexFsRelPathFromNorm(core, pm, &uPathBuf[0..uPathLen], mut &reqSl[0])
+        if pr < 0 { core.tcbPtr(idx)[0].regs.rax = u64(0) -% u64(-int(pr)); proc.resumeActiveSlot(core, idx) }
+        if pr == 1 {
+            let bindMode = u32(0x1ff) & ~core.tcbPtrRo(idx)[0].umask
+            reqSl[0].reqKind = lexfs.REQ_UNIX_BIND
+            reqSl[0].op      = lexfs.OP_MKNOD_SOCK
+            reqSl[0].mode    = bindMode
+            reqSl[0].flags   = u32(0)
+            reqSl[0].arg0    = u64(uSockIdx)
+            sched.submitLexFsReq(core, txPeer, rxPeer, pm, idx, mut &reqSl[0])
+        }
+    }
+    core.tcbPtr(idx)[0].regs.rax = syscall_net.sysBind(core, pm, idx, a1, a2, a3)
+    proc.resumeActiveSlot(core, idx)
 }
 
 fn handleSysAccept(
@@ -4816,20 +4922,20 @@ fn dispatchLexFsChown(
     var lid: byte = 0
     let r = tryPrepareLexFsPath(core, pm, idx, dirfdU64, pathVa, followLast, mut &reqSl[0], false, mut &lid)
     if r < 0 { core.tcbPtr(idx)[0].regs.rax = u64(0) -% u64(-r); proc.resumeActiveSlot(core, idx) }
-    if core.unixPathsPhys != 0 && pathVa != 0 {
-        let uBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(1) * 4096, 4096)
-        let uLen = fdops.resolveUserPathEx(core, pm, idx, dirfdU64, pathVa, followLast, uBuf)
-        if uLen > 0 {
-            match syscall_net.chownUnixSocketPath(core, pm, idx, &uBuf[0..int(uLen)], newUid, newGid) {
-                Some(res) {
-                    lexfs.freeReqPaths(mut &core.pool, pm, mut &reqSl[0])
-                    core.tcbPtr(idx)[0].regs.rax = res; proc.resumeActiveSlot(core, idx)
+    if r == 0 {
+        if core.unixPathsPhys != 0 && pathVa != 0 {
+            let uBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(1) * 4096, 4096)
+            let uLen = fdops.resolveUserPathEx(core, pm, idx, dirfdU64, pathVa, followLast, uBuf)
+            if uLen > 0 {
+                match syscall_net.chownUnixSocketPath(core, pm, idx, &uBuf[0..int(uLen)], newUid, newGid) {
+                    Some(res) {
+                        lexfs.freeReqPaths(mut &core.pool, pm, mut &reqSl[0])
+                        core.tcbPtr(idx)[0].regs.rax = res; proc.resumeActiveSlot(core, idx)
+                    }
+                    None {}
                 }
-                None {}
             }
         }
-    }
-    if r == 0 {
         core.tcbPtr(idx)[0].regs.rax = fdops.sysChown(core, pm, idx, dirfdU64, pathVa, newUid, newGid, followLast)
         proc.resumeActiveSlot(core, idx)
     }
@@ -5678,12 +5784,7 @@ fn dispatchLinuxLow(
         SYS_NANOSLEEP       { handleNanosleep(core, txPeer, rxPeer, pm, idx, a1, false) }
         SYS_SOCKET      { handleSysSocket(core, txPeer, rxPeer, pm, idx, a1, a2, a3) }
         SYS_CONNECT     { handleSysConnect(core, txPeer, rxPeer, pm, idx, a1, a2, a3) }
-        SYS_BIND        {
-            let isoRc = syscall_net.checkBindIsoNet(core, pm, idx, a2, a3)
-            if isoRc != 0 { core.tcbPtr(idx)[0].regs.rax = isoRc; proc.resumeActiveSlot(core, idx) }
-            maybeProxyExistingFdSync(core, txPeer, pm, idx, a1, SYS_BIND, 0, 0)
-            core.tcbPtr(idx)[0].regs.rax = syscall_net.sysBind(core, pm, idx, a1, a2, a3); proc.resumeActiveSlot(core, idx)
-        }
+        SYS_BIND        { handleSysBind(core, txPeer, rxPeer, pm, idx, a1, a2, a3) }
         SYS_LISTEN      {
             maybeProxyExistingFdSync(core, txPeer, pm, idx, a1, SYS_LISTEN, 0, 0)
             core.tcbPtr(idx)[0].regs.rax = syscall_net.sysListen(core, pm, idx, a1, a2); proc.resumeActiveSlot(core, idx)
