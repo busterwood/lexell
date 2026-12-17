@@ -72,9 +72,63 @@ pub const TCP_OPT_F_WSCALE: byte    = 0x01
 pub const TCP_OPT_F_SACK_PERM: byte = 0x02
 pub const TCP_OPT_F_TS: byte        = 0x04
 
+pub const TCP_OPT_EOL: byte       = 0
+pub const TCP_OPT_NOP: byte       = 1
+pub const TCP_OPT_MSS: byte       = 2
+pub const TCP_OPT_WSCALE: byte    = 3
+pub const TCP_OPT_SACK_PERM: byte = 4
+pub const TCP_OPT_SACK: byte      = 5
+pub const TCP_OPT_TS: byte        = 8
+
+pub const EXT_F_DSACK_PEND: byte = 0x01
+pub const EXT_F_FIN_PEND: byte   = 0x02
+pub const EXT_F_SYN_COOKIE: byte = 0x04
+
+pub const SYN_COOKIE_THRESHOLD: u16 = 16
+
 pub const TCP_CA_OPEN: byte     = 0
 pub const TCP_CA_RECOVERY: byte = 1
 pub const TCP_CA_LOSS: byte     = 2
+
+pub type ParsedTcpOpts = value record {
+    pub hasMss: bool
+    pub hasWscale: bool
+    pub hasSackPerm: bool
+    pub hasTs: bool
+    pub wscale: byte
+    pub sackCount: byte
+    pub mss: u16
+    pub tsVal: u32
+    pub tsEcr: u32
+    pub sackLeft: [4]u32
+    pub sackRight: [4]u32
+}
+
+pub fn emptyParsedTcpOpts(): ParsedTcpOpts {
+    return ParsedTcpOpts{
+        hasMss: false, hasWscale: false, hasSackPerm: false, hasTs: false,
+        wscale: 0, sackCount: 0, mss: 0, tsVal: 0, tsEcr: 0,
+        sackLeft: [0; 4], sackRight: [0; 4]
+    }
+}
+
+pub fn seqLt(a: u32, b: u32): bool {
+    let d = b -% a
+    return d != 0 && d < 0x8000_0000
+}
+
+pub fn seqLeq(a: u32, b: u32): bool {
+    return a == b || (b -% a) < 0x8000_0000
+}
+
+pub fn seqGt(a: u32, b: u32): bool {
+    let d = a -% b
+    return d != 0 && d < 0x8000_0000
+}
+
+pub fn seqGeq(a: u32, b: u32): bool {
+    return a == b || (a -% b) < 0x8000_0000
+}
 
 pub const SOCK_EXT_PER_CHUNK: int = 32
 pub const VIP_MAX_ENTRIES: int = 1024
@@ -252,6 +306,22 @@ pub fn ipv6FromU64BE(hi: u64, lo: u64): Ipv6Addr {
         a.b[8 + i] = byte((lo >> sh) & 0xff)
     }
     return a
+}
+
+pub fn ipv6Hi(a: Ipv6Addr): u64 {
+    var v: u64 = 0
+    for i in 0..8 {
+        v = (v << 8) | u64(a.b[i])
+    }
+    return v
+}
+
+pub fn ipv6Lo(a: Ipv6Addr): u64 {
+    var v: u64 = 0
+    for i in 0..8 {
+        v = (v << 8) | u64(a.b[8 + i])
+    }
+    return v
 }
 
 pub fn ipv6GuestDefault(): Ipv6Addr {
@@ -483,18 +553,20 @@ pub type SockExt = extern value record {
     pub sackRight: [4]u32
     pub rxSackLeft: [4]u32
     pub rxSackRight: [4]u32
-    // --- Buffer scaling, pacing & reserved (48 bytes: 208..256) ---
+    // --- Buffer scaling, pacing & SACK/FIN/TS scratch (48 bytes: 208..256) ---
     pub rxSackCount: byte
     pub rxBufOrder: byte
     pub txBufOrder: byte
     pub extFlags: byte
     pub rxBufSize: u32
     pub txBufSize: u32
-    pub rsvU32: u32
+    pub highRxt: u32
     pub pacingRateBps: u64
     pub nextPaceTick: u64
-    pub rsv0: u64
-    pub rsv1: u64
+    pub dsackLeft: u32
+    pub dsackRight: u32
+    pub pendingFinSeq: u32
+    pub lastTsEcr: u32
 }
 
 pub fn emptySockExt(): SockExt {
@@ -544,11 +616,13 @@ pub fn emptySockExt(): SockExt {
         extFlags: 0,
         rxBufSize: 0,
         txBufSize: 0,
-        rsvU32: 0,
+        highRxt: 0,
         pacingRateBps: 0,
         nextPaceTick: 0,
-        rsv0: 0,
-        rsv1: 0
+        dsackLeft: 0,
+        dsackRight: 0,
+        pendingFinSeq: 0,
+        lastTsEcr: 0
     }
 }
 
@@ -600,6 +674,10 @@ pub type CoreNet = value record {
     pub epollNotifyCount: u32
     pub freeTail: u16
     pub epollNotifyOverflow: byte
+    pub synCookiesForce: bool
+    pub synCookieThreshold: u16
+    synCookiePad: u16
+    pub synCookieSecret: u64
     pub epollNotifySocks: [32]i32
 }
 
@@ -1027,6 +1105,9 @@ pub fn (net: mut &CoreNet) initOnBsp(
     net.arpValid          = [0; 16]
     net.sockExtDirPhys    = 0
     net.sockExtActiveCount = 0
+    net.synCookiesForce   = false
+    net.synCookieThreshold = SYN_COOKIE_THRESHOLD
+    net.synCookieSecret   = (net.isnSeed ^ 0x6a09_e667_f3bc_c908) | 1
     net.initIpv6Defaults()
     net.dev               = virtio_net.CoreNetDev.empty()
     net.bridge            = NetBridge.empty()
@@ -1248,10 +1329,86 @@ fn (net: mut &CoreNet) allocSocketSlotGrow(pool: mut &pmm.FramePool, pm: arch.Ph
     return i
 }
 
+pub fn (net: &CoreNet) sockRxBufOrder(sockIdx: int): int {
+    if sockIdx < 0 || sockIdx >= net.sockLoopEnd() || net.sockExtDirPhys == 0 { return 4 }
+    let roP = net.sockPtrRo(sockIdx)
+    if roP[0].isLoopback || roP[0].sockKind != SOCK_KIND_TCP || (roP[0].sockFlags & SOCK_F_HAS_EXT) == 0 {
+        return 4
+    }
+    let o = int(net.sockExtPtrRo(sockIdx)[0].rxBufOrder)
+    return if o >= 4 && o <= 6 { o } else { 4 }
+}
+
+pub fn (net: &CoreNet) sockTxBufOrder(sockIdx: int): int {
+    if sockIdx < 0 || sockIdx >= net.sockLoopEnd() || net.sockExtDirPhys == 0 { return 4 }
+    let roP = net.sockPtrRo(sockIdx)
+    if roP[0].isLoopback || roP[0].sockKind != SOCK_KIND_TCP || (roP[0].sockFlags & SOCK_F_HAS_EXT) == 0 {
+        return 4
+    }
+    let o = int(net.sockExtPtrRo(sockIdx)[0].txBufOrder)
+    return if o >= 4 && o <= 6 { o } else { 4 }
+}
+
+pub fn (net: &CoreNet) sockRxBufSize(sockIdx: int): int {
+    return 4096 << net.sockRxBufOrder(sockIdx)
+}
+
+pub fn (net: &CoreNet) sockTxBufSize(sockIdx: int): int {
+    return 4096 << net.sockTxBufOrder(sockIdx)
+}
+
+fn calcRcvWscaleForOrder(ord: int): byte {
+    if ord >= 6 { return byte(4) }
+    if ord == 5 { return byte(3) }
+    return byte(2)
+}
+
+pub fn (net: mut &CoreNet) setSockBufSize(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    sockIdx: int,
+    isTx: bool,
+    reqBytes: u32
+): i32 {
+    if sockIdx < 0 || sockIdx >= net.sockLoopEnd() { return -9 }
+    var alreadyAlloc = false
+    if true {
+        let roP = net.sockPtrRo(sockIdx)
+        if roP[0].state == SOCK_FREE { return -9 }
+        if roP[0].sockKind != SOCK_KIND_TCP || roP[0].isLoopback { return 0 }
+        alreadyAlloc = if isTx { roP[0].txBufPhys != 0 } else { roP[0].rxBufPhys != 0 }
+    }
+    var ord: int = 4
+    if reqBytes > 131072 {
+        ord = 6
+    } else if reqBytes > 65536 {
+        ord = 5
+    }
+    if ord == 4 && !net.hasSockExt(sockIdx) {
+        return 0
+    }
+    if alreadyAlloc {
+        return 0
+    }
+    if !net.ensureSockExt(pool, pm, sockIdx) { return -12 }
+    let sz = u32(4096 << ord)
+    let ext = net.sockExtPtr(sockIdx)
+    if isTx {
+        ext[0].txBufOrder = byte(ord)
+        ext[0].txBufSize  = sz
+    } else {
+        ext[0].rxBufOrder = byte(ord)
+        ext[0].rxBufSize  = sz
+        ext[0].rcvWscale  = calcRcvWscaleForOrder(ord)
+    }
+    return 0
+}
+
 pub fn (net: mut &CoreNet) ensureRxBuf(pool: mut &pmm.FramePool, pm: arch.PhysMapper, sockIdx: int): u64 {
     let cur = net.sockPtrRo(sockIdx)[0].rxBufPhys
     if cur != 0 { return cur }
-    match pool.allocOrder(pm, 4) {
+    let ord = net.sockRxBufOrder(sockIdx)
+    match pool.allocOrder(pm, ord) {
         Some(p) {
             net.sockPtr(sockIdx)[0].rxBufPhys = p
             return p
@@ -1263,7 +1420,8 @@ pub fn (net: mut &CoreNet) ensureRxBuf(pool: mut &pmm.FramePool, pm: arch.PhysMa
 fn (net: mut &CoreNet) ensureTxBuf(pool: mut &pmm.FramePool, pm: arch.PhysMapper, sockIdx: int): u64 {
     let cur = net.sockPtrRo(sockIdx)[0].txBufPhys
     if cur != 0 { return cur }
-    match pool.allocOrder(pm, 4) {
+    let ord = net.sockTxBufOrder(sockIdx)
+    match pool.allocOrder(pm, ord) {
         Some(p) {
             net.sockPtr(sockIdx)[0].txBufPhys = p
             return p
@@ -1367,13 +1525,15 @@ fn (net: mut &CoreNet) freeSocketSlot(
             spins += 1
         }
     }
+    let rxOrd = net.sockRxBufOrder(sockIdx)
+    let txOrd = net.sockTxBufOrder(sockIdx)
     let rxP = net.sockPtrRo(sockIdx)[0].rxBufPhys
     if rxP != 0 {
-        pool.freeOrder(pm, rxP, 4)
+        pool.freeOrder(pm, rxP, rxOrd)
     }
     let txP = net.sockPtrRo(sockIdx)[0].txBufPhys
     if txP != 0 {
-        pool.freeOrder(pm, txP, 4)
+        pool.freeOrder(pm, txP, txOrd)
     }
     if net.sockPtrRo(sockIdx)[0].sockKind == SOCK_KIND_UNIX && net.sockPtrRo(sockIdx)[0].zcPhys != 0 { pool.freeFrame(pm, net.sockPtrRo(sockIdx)[0].zcPhys) }
     let hadExt = (net.sockPtrRo(sockIdx)[0].sockFlags & SOCK_F_HAS_EXT) != 0
@@ -1595,7 +1755,7 @@ pub fn (net: &CoreNet) hasTxSpaceOrClosed(sockIdx: int): bool {
         return (p.rxTail -% p.rxHead) < u32(SOCK_BUF_SIZE) && (p.sockKind != SOCK_KIND_UNIX || p.reusePort == 0 || p.udpMsgLen < 64)
     }
     if s.sockKind == SOCK_KIND_TCP {
-        return (s.sndWriteSeq -% s.sndUna) < u32(SOCK_BUF_SIZE)
+        return (s.sndWriteSeq -% s.sndUna) < u32(net.sockTxBufSize(sockIdx))
     }
     return true
 }
@@ -1639,16 +1799,254 @@ fn (net: mut &CoreNet) writeEthIpHdr(
     putU16BE(hdr, 24, finishChecksum(onesCompAdd(0, &hdr[14..34])))
 }
 
-fn (net: &CoreNet) writeTcpHdrAt(hdr: mut &[byte], off: int, sockIdx: int, flags: byte, seqNum: u32) {
+pub fn parseTcpOptions(frame: &[byte], tcpOff: int, dataOff: int): ParsedTcpOpts {
+    var out = emptyParsedTcpOpts()
+    if dataOff <= 20 || tcpOff + dataOff > len(frame) {
+        return out
+    }
+    var pos = tcpOff + 20
+    let end = tcpOff + dataOff
+    while pos < end {
+        let kind = frame[pos]
+        if kind == TCP_OPT_EOL { break }
+        if kind == TCP_OPT_NOP {
+            pos += 1
+            continue
+        }
+        if pos + 1 >= end { break }
+        let olen = int(frame[pos + 1])
+        if olen < 2 || pos + olen > end { break }
+        if kind == TCP_OPT_MSS && olen == 4 {
+            out.hasMss = true
+            out.mss = getU16BE(frame, pos + 2)
+        } else if kind == TCP_OPT_WSCALE && olen == 3 {
+            out.hasWscale = true
+            let ws = frame[pos + 2]
+            out.wscale = if ws > 14 { byte(14) } else { ws }
+        } else if kind == TCP_OPT_SACK_PERM && olen == 2 {
+            out.hasSackPerm = true
+        } else if kind == TCP_OPT_TS && olen == 10 {
+            out.hasTs = true
+            out.tsVal = getU32BE(frame, pos + 2)
+            out.tsEcr = getU32BE(frame, pos + 6)
+        } else if kind == TCP_OPT_SACK && olen >= 10 && ((olen - 2) & 7) == 0 {
+            let cnt = (olen - 2) >> 3
+            for b in 0..cnt {
+                let idx = int(out.sackCount)
+                if idx < 4 {
+                    out.sackLeft[idx]  = getU32BE(frame, pos + 2 + b * 8)
+                    out.sackRight[idx] = getU32BE(frame, pos + 6 + b * 8)
+                    out.sackCount      = byte(idx + 1)
+                }
+            }
+        }
+        pos += olen
+    }
+    return out
+}
+
+pub fn (net: &CoreNet) tcpOptLenFor(sockIdx: int, flags: byte, includeSack: bool): int {
+    if !net.hasSockExt(sockIdx) { return 0 }
+    let optF = net.sockExtPtrRo(sockIdx)[0].tcpOptFlags
+    if (flags & TCP_SYN) != 0 {
+        var n: int = 4 // MSS (4 B)
+        let hasSack = (optF & TCP_OPT_F_SACK_PERM) != 0
+        let hasTs   = (optF & TCP_OPT_F_TS) != 0
+        let hasWs   = (optF & TCP_OPT_F_WSCALE) != 0
+        if hasSack { n += 2 }
+        if hasTs {
+            if !hasSack { n += 2 } // 2 NOPs to align TS
+            n += 10
+        } else if hasSack {
+            n += 2 // 2 NOPs to align to 4B
+        }
+        if hasWs { n += 4 } // NOP + WScale(3)
+        return n
+    }
+    var n: int = 0
+    let hasTs = (optF & TCP_OPT_F_TS) != 0
+    if hasTs { n += 12 } // NOP + NOP + TS(10)
+    if includeSack && (flags & TCP_ACK) != 0 && (optF & TCP_OPT_F_SACK_PERM) != 0 {
+        let hasDsack = (net.sockExtPtrRo(sockIdx)[0].extFlags & EXT_F_DSACK_PEND) != 0
+        let oooCnt   = int(net.sockExtPtrRo(sockIdx)[0].rxSackCount)
+        let rawCnt   = (if hasDsack { 1 } else { 0 }) + oooCnt
+        let maxB     = if hasTs { 3 } else { 4 }
+        let nb       = if rawCnt > maxB { maxB } else { rawCnt }
+        if nb > 0 {
+            n += 4 + nb * 8 // NOP + NOP + SACK hdr(2) + 8*nb
+        }
+    }
+    return n
+}
+
+pub fn (net: mut &CoreNet) writeTcpOptionsAt(
+    buf: mut &[byte],
+    off: int,
+    sockIdx: int,
+    flags: byte,
+    includeSack: bool
+): int {
+    if net.sockExtDirPhys == 0 { return 0 }
+    var isV6Wire = false
+    var rcvNxt: u32 = 0
+    if true {
+        let roP = net.sockPtrRo(sockIdx)
+        if (roP[0].sockFlags & SOCK_F_HAS_EXT) == 0 { return 0 }
+        isV6Wire = (roP[0].sockFlags & SOCK_F_IPV6_WIRE) != 0
+        rcvNxt   = roP[0].rcvNxt
+    }
+    var optF: byte = 0
+    var tsVal: u32 = 0
+    var tsRecent: u32 = 0
+    var rcvWs: byte = 0
+    if true {
+        let extRo = net.sockExtPtrRo(sockIdx)
+        optF     = extRo[0].tcpOptFlags
+        tsVal    = net.tick +% extRo[0].tsOffset
+        tsRecent = extRo[0].tsRecent
+        rcvWs    = extRo[0].rcvWscale
+    }
+    var pos      = off
+
+    if (flags & TCP_SYN) != 0 {
+        let advMss = if isV6Wire { u16(TCP6_MAX_MSS) } else { u16(TCP_MAX_MSS) }
+        buf[pos + 0] = TCP_OPT_MSS
+        buf[pos + 1] = byte(4)
+        putU16BE(buf, pos + 2, advMss)
+        pos += 4
+        let hasSack = (optF & TCP_OPT_F_SACK_PERM) != 0
+        let hasTs   = (optF & TCP_OPT_F_TS) != 0
+        let hasWs   = (optF & TCP_OPT_F_WSCALE) != 0
+        if hasSack {
+            buf[pos + 0] = TCP_OPT_SACK_PERM
+            buf[pos + 1] = byte(2)
+            pos += 2
+        }
+        if hasTs {
+            if !hasSack {
+                buf[pos + 0] = TCP_OPT_NOP
+                buf[pos + 1] = TCP_OPT_NOP
+                pos += 2
+            }
+            buf[pos + 0] = TCP_OPT_TS
+            buf[pos + 1] = byte(10)
+            putU32BE(buf, pos + 2, tsVal)
+            putU32BE(buf, pos + 6, if (flags & TCP_ACK) != 0 { tsRecent } else { u32(0) })
+            pos += 10
+        } else if hasSack {
+            buf[pos + 0] = TCP_OPT_NOP
+            buf[pos + 1] = TCP_OPT_NOP
+            pos += 2
+        }
+        if hasWs {
+            buf[pos + 0] = TCP_OPT_NOP
+            buf[pos + 1] = TCP_OPT_WSCALE
+            buf[pos + 2] = byte(3)
+            buf[pos + 3] = rcvWs
+            pos += 4
+        }
+        if (flags & TCP_ACK) != 0 {
+            net.sockExtPtr(sockIdx)[0].tsLastAckSent = rcvNxt
+        }
+        return pos - off
+    }
+
+    let hasTs = (optF & TCP_OPT_F_TS) != 0
+    if hasTs {
+        buf[pos + 0] = TCP_OPT_NOP
+        buf[pos + 1] = TCP_OPT_NOP
+        buf[pos + 2] = TCP_OPT_TS
+        buf[pos + 3] = byte(10)
+        putU32BE(buf, pos + 4, tsVal)
+        putU32BE(buf, pos + 8, tsRecent)
+        pos += 12
+    }
+    if includeSack && (flags & TCP_ACK) != 0 && (optF & TCP_OPT_F_SACK_PERM) != 0 {
+        let extF     = net.sockExtPtrRo(sockIdx)[0].extFlags
+        let hasDsack = (extF & EXT_F_DSACK_PEND) != 0
+        let oooCnt   = int(net.sockExtPtrRo(sockIdx)[0].rxSackCount)
+        let rawCnt   = (if hasDsack { 1 } else { 0 }) + oooCnt
+        let maxB     = if hasTs { 3 } else { 4 }
+        let nb       = if rawCnt > maxB { maxB } else { rawCnt }
+        if nb > 0 {
+            buf[pos + 0] = TCP_OPT_NOP
+            buf[pos + 1] = TCP_OPT_NOP
+            buf[pos + 2] = TCP_OPT_SACK
+            buf[pos + 3] = byte(2 + nb * 8)
+            pos += 4
+            var written = 0
+            if hasDsack {
+                let dL = net.sockExtPtrRo(sockIdx)[0].dsackLeft
+                let dR = net.sockExtPtrRo(sockIdx)[0].dsackRight
+                putU32BE(buf, pos + 0, dL)
+                putU32BE(buf, pos + 4, dR)
+                pos += 8
+                written += 1
+                net.sockExtPtr(sockIdx)[0].extFlags = extF & ~EXT_F_DSACK_PEND
+            }
+            var k = 0
+            while written < nb && k < oooCnt {
+                let sL = net.sockExtPtrRo(sockIdx)[0].rxSackLeft[k]
+                let sR = net.sockExtPtrRo(sockIdx)[0].rxSackRight[k]
+                putU32BE(buf, pos + 0, sL)
+                putU32BE(buf, pos + 4, sR)
+                pos += 8
+                written += 1
+                k += 1
+            }
+        }
+    }
+    if (flags & TCP_ACK) != 0 {
+        net.sockExtPtr(sockIdx)[0].tsLastAckSent = rcvNxt
+    }
+    return pos - off
+}
+
+pub fn (net: &CoreNet) effectiveMss(sockIdx: int, isV6: bool, isLw: bool): int {
+    let baseMax = if isLw { TCP_VIP_MSS } else if isV6 { TCP6_MAX_MSS } else { TCP_MAX_MSS }
+    if isLw || net.sockExtDirPhys == 0 || (net.sockPtrRo(sockIdx)[0].sockFlags & SOCK_F_HAS_EXT) == 0 {
+        return baseMax
+    }
+    let extRo  = net.sockExtPtrRo(sockIdx)
+    let optLen = if (extRo[0].tcpOptFlags & TCP_OPT_F_TS) != 0 { 12 } else { 0 }
+    let l2l3   = if isV6 { 54 } else { 34 }
+    let mtuCap = 1514 - l2l3 - 20 - optLen
+    var mss    = if baseMax < mtuCap { baseMax } else { mtuCap }
+    let pmss   = int(extRo[0].peerMss)
+    if pmss >= 64 {
+        let adj = if pmss > optLen + 64 { pmss - optLen } else { 64 }
+        if adj < mss { mss = adj }
+    }
+    if mss < 64 { mss = 64 }
+    return mss
+}
+
+fn (net: &CoreNet) writeTcpHdrAt(hdr: mut &[byte], off: int, sockIdx: int, flags: byte, seqNum: u32, optLen: int) {
     let roP = net.sockPtrRo(sockIdx)
     putU16BE(hdr, off + 0, roP[0].localPort)
     putU16BE(hdr, off + 2, roP[0].remotePort)
     putU32BE(hdr, off + 4, seqNum)
     putU32BE(hdr, off + 8, roP[0].rcvNxt)
-    hdr[off + 12] = 0x50; hdr[off + 13] = flags
+    hdr[off + 12] = byte(((20 + optLen) >> 2) << 4)
+    hdr[off + 13] = flags
+    let hasExt = net.sockExtDirPhys != 0 && (roP[0].sockFlags & SOCK_F_HAS_EXT) != 0
+    var rxCap: u32 = u32(SOCK_BUF_SIZE)
+    var rcvWs: int = 0
+    if hasExt {
+        let extRo = net.sockExtPtrRo(sockIdx)
+        if !roP[0].isLoopback && roP[0].sockKind == SOCK_KIND_TCP {
+            let ord = int(extRo[0].rxBufOrder)
+            if ord >= 4 && ord <= 6 { rxCap = u32(4096 << ord) }
+        }
+        if (flags & TCP_SYN) == 0 && (extRo[0].tcpOptFlags & TCP_OPT_F_WSCALE) != 0 {
+            let ws = int(extRo[0].rcvWscale)
+            if ws > 0 && ws <= 14 { rcvWs = ws }
+        }
+    }
     let used = roP[0].rxTail -% roP[0].rxHead
-    let free = if used >= u32(SOCK_BUF_SIZE) { u32(0) } else { u32(SOCK_BUF_SIZE) - used }
-    let win  = if free > 65535 { u16(65535) } else { u16(free) }
+    let free = if used >= rxCap { u32(0) } else { rxCap - used }
+    let scaled = if rcvWs > 0 { free >> rcvWs } else { free }
+    let win = if scaled > 65535 { u16(65535) } else { u16(scaled) }
     putU16BE(hdr, off + 14, win)
     putU16BE(hdr, off + 16, 0); putU16BE(hdr, off + 18, 0)
 }
@@ -1689,8 +2087,10 @@ fn (net: mut &CoreNet) txTcpPayload6(
     plen: int
 ): bool {
     if !net.hasSockExt(sockIdx) { return false }
-    let hdrLen   = 74
+    let optLen   = net.tcpOptLenFor(sockIdx, flags, true)
+    let tcpHdrL  = 20 + optLen
     let tcpOff   = 54
+    let hdrLen   = tcpOff + tcpHdrL
     let totalEth = hdrLen + plen
     if totalEth > 1514 { return false }
     let bufPhys = if net.bridge.active {
@@ -1711,11 +2111,18 @@ fn (net: mut &CoreNet) txTcpPayload6(
     }
 
     let pkt = pm.sliceMut[byte](bufPhys + net.pktOff(), totalEth)
-    net.writeEthIpv6Hdr(pkt, &dmac, srcIp6, dstIp6, IP_PROTO_TCP, 20 + plen, hopLim)
-    net.writeTcpHdrAt(pkt, tcpOff, sockIdx, flags, seqNum)
+    net.writeEthIpv6Hdr(pkt, &dmac, srcIp6, dstIp6, IP_PROTO_TCP, tcpHdrL + plen, hopLim)
+    net.writeTcpHdrAt(pkt, tcpOff, sockIdx, flags, seqNum, optLen)
+    if optLen > 0 {
+        let _wOpt = net.writeTcpOptionsAt(pkt, tcpOff + 20, sockIdx, flags, true)
+    } else if (flags & TCP_ACK) != 0 {
+        net.sockExtPtr(sockIdx)[0].tsLastAckSent = net.sockPtrRo(sockIdx)[0].rcvNxt
+    }
     if ringPhys != 0 {
-        let txRing = pm.sliceMut[byte](ringPhys, SOCK_BUF_SIZE)
-        for i in 0..plen { pkt[hdrLen + i] = txRing[int(ringOff +% u32(i)) & SOCK_BUF_MASK] }
+        let txSz   = net.sockTxBufSize(sockIdx)
+        let txMask = txSz - 1
+        let txRing = pm.sliceMut[byte](ringPhys, txSz)
+        for i in 0..plen { pkt[hdrLen + i] = txRing[int(ringOff +% u32(i)) & txMask] }
     } else {
         for i in 0..plen { pkt[hdrLen + i] = data[i] }
     }
@@ -1723,11 +2130,11 @@ fn (net: mut &CoreNet) txTcpPayload6(
         let vhdr = pm.sliceMut[virtio_net.VirtioNetHdr](bufPhys, 1)
         vhdr[0] = virtio_net.VirtioNetHdr{
             flags: virtio_net.VIRTIO_NET_HDR_F_NEEDS_CSUM, gsoType: virtio_net.VIRTIO_NET_HDR_GSO_NONE,
-            hdrLen: 74, gsoSize: 0, csumStart: 54, csumOffset: 16, numBuffers: 0
+            hdrLen: u16(hdrLen), gsoSize: 0, csumStart: 54, csumOffset: 16, numBuffers: 0
         }
-        putU16BE(pkt, 70, tcp6PseudoChecksum(srcIp6, dstIp6, u32(20 + plen)))
+        putU16BE(pkt, 70, tcp6PseudoChecksum(srcIp6, dstIp6, u32(tcpHdrL + plen)))
     } else {
-        var psum: u32 = u32(tcp6PseudoChecksum(srcIp6, dstIp6, u32(20 + plen)))
+        var psum: u32 = u32(tcp6PseudoChecksum(srcIp6, dstIp6, u32(tcpHdrL + plen)))
         psum = onesCompAdd(psum, &pkt[tcpOff..totalEth])
         putU16BE(pkt, tcpOff + 16, finishChecksum(psum))
     }
@@ -1751,10 +2158,12 @@ fn (net: mut &CoreNet) txTcpPayload4(
     plen: int
 ): bool {
     let remoteIp = net.sockPtrRo(sockIdx)[0].remoteIp
-    let lw     = net.getSockLw(pm, sockIdx)
-    let isLw   = lw.lwEnabled != 0
-    let hdrLen = if isLw { 78 } else { 54 }
-    let tcpOff = if isLw { 58 } else { 34 }
+    let lw       = net.getSockLw(pm, sockIdx)
+    let isLw     = lw.lwEnabled != 0
+    let optLen   = if isLw { 0 } else { net.tcpOptLenFor(sockIdx, flags, true) }
+    let tcpHdrL  = 20 + optLen
+    let tcpOff   = if isLw { 58 } else { 34 }
+    let hdrLen   = tcpOff + tcpHdrL
     let totalEth = hdrLen + plen
     if totalEth > 1514 { return false }
     let bufPhys = if net.bridge.active {
@@ -1773,12 +2182,19 @@ fn (net: mut &CoreNet) txTcpPayload4(
         putU16BE(pkt, 46, lw.lwEnclaveId); putU16BE(pkt, 48, 0)
         putU32BE(pkt, 50, lw.lwServiceId); putU32BE(pkt, 54, lw.lwGen)
     } else {
-        net.writeEthIpHdr(pkt, sockIdx, 0, IP_PROTO_TCP, 40 + plen)
+        net.writeEthIpHdr(pkt, sockIdx, 0, IP_PROTO_TCP, 20 + tcpHdrL + plen)
     }
-    net.writeTcpHdrAt(pkt, tcpOff, sockIdx, flags, seqNum)
+    net.writeTcpHdrAt(pkt, tcpOff, sockIdx, flags, seqNum, optLen)
+    if optLen > 0 {
+        let _wOpt = net.writeTcpOptionsAt(pkt, tcpOff + 20, sockIdx, flags, true)
+    } else if !isLw && (flags & TCP_ACK) != 0 && net.hasSockExt(sockIdx) {
+        net.sockExtPtr(sockIdx)[0].tsLastAckSent = net.sockPtrRo(sockIdx)[0].rcvNxt
+    }
     if ringPhys != 0 {
-        let txRing = pm.sliceMut[byte](ringPhys, SOCK_BUF_SIZE)
-        for i in 0..plen { pkt[hdrLen + i] = txRing[int(ringOff +% u32(i)) & SOCK_BUF_MASK] }
+        let txSz   = net.sockTxBufSize(sockIdx)
+        let txMask = txSz - 1
+        let txRing = pm.sliceMut[byte](ringPhys, txSz)
+        for i in 0..plen { pkt[hdrLen + i] = txRing[int(ringOff +% u32(i)) & txMask] }
     } else {
         for i in 0..plen { pkt[hdrLen + i] = data[i] }
     }
@@ -1786,11 +2202,11 @@ fn (net: mut &CoreNet) txTcpPayload4(
         let vhdr = pm.sliceMut[virtio_net.VirtioNetHdr](bufPhys, 1)
         vhdr[0] = virtio_net.VirtioNetHdr{
             flags: virtio_net.VIRTIO_NET_HDR_F_NEEDS_CSUM, gsoType: virtio_net.VIRTIO_NET_HDR_GSO_NONE,
-            hdrLen: 54, gsoSize: 0, csumStart: 34, csumOffset: 16, numBuffers: 0
+            hdrLen: u16(hdrLen), gsoSize: 0, csumStart: 34, csumOffset: 16, numBuffers: 0
         }
-        putU16BE(pkt, 50, tcpPseudoChecksum(net.guestIp, remoteIp, u16(20 + plen)))
+        putU16BE(pkt, 50, tcpPseudoChecksum(net.guestIp, remoteIp, u16(tcpHdrL + plen)))
     } else {
-        var psum: u32 = u32(tcpPseudoChecksum(net.guestIp, remoteIp, u16(20 + plen)))
+        var psum: u32 = u32(tcpPseudoChecksum(net.guestIp, remoteIp, u16(tcpHdrL + plen)))
         psum = onesCompAdd(psum, &pkt[tcpOff..totalEth])
         putU16BE(pkt, tcpOff + 16, finishChecksum(psum))
     }
@@ -1811,6 +2227,86 @@ fn (net: mut &CoreNet) sendTcpSegment(pm: arch.PhysMapper, sockIdx: int, flags: 
     return net.txTcpPayload4(pm, sockIdx, flags, nxt, payload, 0, 0, len(payload))
 }
 
+fn (net: mut &CoreNet) buildScatter6Hdr(
+    sockIdx: int,
+    seqNum: u32,
+    payloadLen: int,
+    hdr: mut &[byte],
+    gsoSizeOut: mut &u16
+): int {
+    if net.sockExtDirPhys == 0 { return 0 }
+    var dmac: [6]byte = [0; 6]
+    var lPort: u16 = 0
+    var rPort: u16 = 0
+    var rcvNxt: u32 = 0
+    var rxUsed: u32 = 0
+    if true {
+        let roP = net.sockPtrRo(sockIdx)
+        if (roP[0].sockFlags & SOCK_F_HAS_EXT) == 0 { return 0 }
+        for m in 0..6 { dmac[m] = roP[0].remoteMac[m] }
+        lPort  = roP[0].localPort
+        rPort  = roP[0].remotePort
+        rcvNxt = roP[0].rcvNxt
+        rxUsed = roP[0].rxTail -% roP[0].rxHead
+    }
+    var optLen: int = 0
+    var tsVal: u32 = 0
+    var tsRec: u32 = 0
+    var rawHop: byte = 64
+    var rxCap: u32 = u32(SOCK_BUF_SIZE)
+    var rcvWs: int = 0
+    var mss: int = TCP6_MAX_MSS
+    let dstIp6 = net.sockExtPtrRo(sockIdx)[0].remoteIp6
+    var srcIp6 = net.sockExtPtrRo(sockIdx)[0].localIp6
+    if srcIp6.isUnspecified() { srcIp6 = net.selectSrcIp6(dstIp6) }
+    if true {
+        let extRo = net.sockExtPtrRo(sockIdx)
+        rawHop = extRo[0].ipv6HopLimit
+        let ord = int(extRo[0].rxBufOrder)
+        if ord >= 4 && ord <= 6 { rxCap = u32(4096 << ord) }
+        if (extRo[0].tcpOptFlags & TCP_OPT_F_WSCALE) != 0 {
+            let ws = int(extRo[0].rcvWscale)
+            if ws > 0 && ws <= 14 { rcvWs = ws }
+        }
+        if (extRo[0].tcpOptFlags & TCP_OPT_F_TS) != 0 {
+            optLen = 12
+            tsVal  = net.tick +% extRo[0].tsOffset
+            tsRec  = extRo[0].tsRecent
+        }
+        let pmss = int(extRo[0].peerMss)
+        if pmss >= 64 {
+            let adj = if pmss > optLen + 64 { pmss - optLen } else { 64 }
+            if adj < mss { mss = adj }
+        }
+    }
+    let tcpHdrL = 20 + optLen
+    let hdrLen  = 54 + tcpHdrL
+    let rxFree  = if rxUsed >= rxCap { u32(0) } else { rxCap - rxUsed }
+    let scaledW = if rcvWs > 0 { rxFree >> rcvWs } else { rxFree }
+    let advWin  = if scaledW > 65535 { u16(65535) } else { u16(scaledW) }
+    net.writeEthIpv6Hdr(hdr, &dmac, srcIp6, dstIp6, IP_PROTO_TCP, tcpHdrL + payloadLen, if rawHop != 0 { rawHop } else { byte(64) })
+    putU16BE(hdr, 54, lPort)
+    putU16BE(hdr, 56, rPort)
+    putU32BE(hdr, 58, seqNum)
+    putU32BE(hdr, 62, rcvNxt)
+    hdr[66] = byte((tcpHdrL >> 2) << 4)
+    hdr[67] = TCP_PSH | TCP_ACK
+    putU16BE(hdr, 68, advWin)
+    putU16BE(hdr, 72, 0)
+    if optLen == 12 {
+        hdr[74] = TCP_OPT_NOP; hdr[75] = TCP_OPT_NOP
+        hdr[76] = TCP_OPT_TS;  hdr[77] = byte(10)
+        putU32BE(hdr, 78, tsVal)
+        putU32BE(hdr, 82, tsRec)
+    }
+    net.sockExtPtr(sockIdx)[0].tsLastAckSent = rcvNxt
+    let gso = payloadLen > mss
+    gsoSizeOut = if gso { u16(mss) } else { u16(0) }
+    let csumTcpLen: u32 = if gso { u32(0) } else { u32(tcpHdrL + payloadLen) }
+    putU16BE(hdr, 70, tcp6PseudoChecksum(srcIp6, dstIp6, csumTcpLen))
+    return hdrLen
+}
+
 fn (net: mut &CoreNet) sendTcpZeroCopyScatter6(
     pm: arch.PhysMapper,
     sockIdx: int,
@@ -1818,29 +2314,14 @@ fn (net: mut &CoreNet) sendTcpZeroCopyScatter6(
     payloadPhys: u64,
     payloadLen: int
 ): bool {
-    if !net.hasSockExt(sockIdx) { return false }
-    let dstIp6 = net.sockExtPtrRo(sockIdx)[0].remoteIp6
-    let locIp6 = net.sockExtPtrRo(sockIdx)[0].localIp6
-    let srcIp6 = if !locIp6.isUnspecified() { locIp6 } else { net.selectSrcIp6(dstIp6) }
-    let rawHop = net.sockExtPtrRo(sockIdx)[0].ipv6HopLimit
-    let hopLim = if rawHop != 0 { rawHop } else { byte(64) }
-    var dmac: [6]byte = [0; 6]
-    if true {
-        let roP = net.sockPtrRo(sockIdx)
-        for m in 0..6 { dmac[m] = roP[0].remoteMac[m] }
-    }
-
-    var hdr: [74]byte = [0; 74]
-    net.writeEthIpv6Hdr(mut &hdr[0..74], &dmac, srcIp6, dstIp6, IP_PROTO_TCP, 20 + payloadLen, hopLim)
-    net.writeTcpHdrAt(mut &hdr[0..74], 54, sockIdx, TCP_PSH | TCP_ACK, seqNum)
-    let gso = payloadLen > 1440
-    let gsoType: byte   = if gso { virtio_net.VIRTIO_NET_HDR_GSO_TCPV6 } else { virtio_net.VIRTIO_NET_HDR_GSO_NONE }
-    let gsoSize: u16    = if gso { 1440 } else { 0 }
-    let csumTcpLen: u32 = if gso { 0 } else { u32(20 + payloadLen) }
-    putU16BE(mut &hdr[0..74], 70, tcp6PseudoChecksum(srcIp6, dstIp6, csumTcpLen))
+    var hdr: [86]byte = [0; 86]
+    var gsoSize: u16 = 0
+    let hdrLen = net.buildScatter6Hdr(sockIdx, seqNum, payloadLen, mut &hdr, mut &gsoSize)
+    if hdrLen == 0 { return false }
+    let gsoType: byte = if gsoSize != 0 { virtio_net.VIRTIO_NET_HDR_GSO_TCPV6 } else { virtio_net.VIRTIO_NET_HDR_GSO_NONE }
     let sentOk = net.dev.txFrameScatter(
-        pm, &hdr[0..74], payloadPhys, payloadLen,
-        virtio_net.VIRTIO_NET_HDR_F_NEEDS_CSUM, gsoType, 74, gsoSize, 54, 16
+        pm, &hdr[0..hdrLen], payloadPhys, payloadLen,
+        virtio_net.VIRTIO_NET_HDR_F_NEEDS_CSUM, gsoType, u16(hdrLen), gsoSize, 54, 16
     )
     if sentOk {
         net.sockPtr(sockIdx)[0].ackPending = false
@@ -1855,17 +2336,41 @@ fn (net: mut &CoreNet) sendTcpZeroCopyScatter4(
     payloadPhys: u64,
     payloadLen: int
 ): bool {
-    var hdr: [54]byte = [0; 54]
-    net.writeEthIpHdr(mut &hdr[0..54], sockIdx, 0, IP_PROTO_TCP, 40 + payloadLen)
-    net.writeTcpHdrAt(mut &hdr[0..54], 34, sockIdx, TCP_PSH | TCP_ACK, seqNum)
-    let gso = payloadLen > 1460
+    let hasExt = net.sockExtDirPhys != 0 && (net.sockPtrRo(sockIdx)[0].sockFlags & SOCK_F_HAS_EXT) != 0
+    var optLen: int = 0
+    var tsVal: u32 = 0
+    var tsRec: u32 = 0
+    if hasExt {
+        let extRo = net.sockExtPtrRo(sockIdx)
+        if (extRo[0].tcpOptFlags & TCP_OPT_F_TS) != 0 {
+            optLen = 12
+            tsVal  = net.tick +% extRo[0].tsOffset
+            tsRec  = extRo[0].tsRecent
+        }
+    }
+    let tcpHdrL = 20 + optLen
+    let hdrLen  = 34 + tcpHdrL
+    var hdr: [66]byte = [0; 66]
+    net.writeEthIpHdr(mut &hdr[0..hdrLen], sockIdx, 0, IP_PROTO_TCP, 20 + tcpHdrL + payloadLen)
+    net.writeTcpHdrAt(mut &hdr[0..hdrLen], 34, sockIdx, TCP_PSH | TCP_ACK, seqNum, optLen)
+    if optLen == 12 {
+        hdr[54] = TCP_OPT_NOP; hdr[55] = TCP_OPT_NOP
+        hdr[56] = TCP_OPT_TS;  hdr[57] = byte(10)
+        putU32BE(mut &hdr[0..hdrLen], 58, tsVal)
+        putU32BE(mut &hdr[0..hdrLen], 62, tsRec)
+    }
+    if hasExt {
+        net.sockExtPtr(sockIdx)[0].tsLastAckSent = net.sockPtrRo(sockIdx)[0].rcvNxt
+    }
+    let mss = net.effectiveMss(sockIdx, false, false)
+    let gso = payloadLen > mss
     let gsoType: byte = if gso { virtio_net.VIRTIO_NET_HDR_GSO_TCPV4 } else { virtio_net.VIRTIO_NET_HDR_GSO_NONE }
-    let gsoSize: u16  = if gso { 1460 } else { 0 }
-    let csumTcpLen: u16 = if gso { 0 } else { u16(20 + payloadLen) }
-    putU16BE(mut &hdr[0..54], 50, tcpPseudoChecksum(net.guestIp, net.sockPtrRo(sockIdx)[0].remoteIp, csumTcpLen))
+    let gsoSize: u16  = if gso { u16(mss) } else { 0 }
+    let csumTcpLen: u16 = if gso { 0 } else { u16(tcpHdrL + payloadLen) }
+    putU16BE(mut &hdr[0..hdrLen], 50, tcpPseudoChecksum(net.guestIp, net.sockPtrRo(sockIdx)[0].remoteIp, csumTcpLen))
     let sentOk = net.dev.txFrameScatter(
-        pm, &hdr[0..54], payloadPhys, payloadLen,
-        virtio_net.VIRTIO_NET_HDR_F_NEEDS_CSUM, gsoType, 54, gsoSize, 34, 16
+        pm, &hdr[0..hdrLen], payloadPhys, payloadLen,
+        virtio_net.VIRTIO_NET_HDR_F_NEEDS_CSUM, gsoType, u16(hdrLen), gsoSize, 34, 16
     )
     if sentOk {
         net.sockPtr(sockIdx)[0].ackPending = false
@@ -1889,6 +2394,12 @@ fn (net: mut &CoreNet) sendTcpZeroCopyScatter(
 pub fn (net: &CoreNet) canZeroCopySend(pm: arch.PhysMapper, sockIdx: int, payloadLen: int): bool {
     if sockIdx < 0 || sockIdx >= net.sockLoopEnd() || payloadLen <= 0 || payloadLen > 4096 {
         return false
+    }
+    if net.hasSockExt(sockIdx) {
+        let extRo = net.sockExtPtrRo(sockIdx)
+        if extRo[0].caState != TCP_CA_OPEN || extRo[0].rxSackCount != 0 || (extRo[0].extFlags & EXT_F_DSACK_PEND) != 0 {
+            return false
+        }
     }
     let s = net.sockPtrRo(sockIdx)[0]
     let isV6 = (s.sockFlags & SOCK_F_IPV6_WIRE) != 0
@@ -1941,11 +2452,25 @@ pub fn (net: mut &CoreNet) txDrain(pm: arch.PhysMapper, sockIdx: int) {
         pw = s0P[0].peerWnd
         isV6 = (s0P[0].sockFlags & SOCK_F_IPV6_WIRE) != 0
     }
-    let effWnd: u32 = if pw < 32768 { pw } else { 32768 }
+    let txCap  = net.sockTxBufSize(sockIdx)
+    let txMask = u32(txCap - 1)
+    var effWnd: u32 = if pw < u32(txCap) { pw } else { u32(txCap) }
+    var hasSackPend = false
+    if net.hasSockExt(sockIdx) {
+        let extRo = net.sockExtPtrRo(sockIdx)
+        if extRo[0].caState == TCP_CA_RECOVERY {
+            return
+        }
+        let cw = extRo[0].cwnd
+        if cw > 0 && cw < effWnd {
+            effWnd = cw
+        }
+        hasSackPend = extRo[0].rxSackCount != 0 || (extRo[0].extFlags & EXT_F_DSACK_PEND) != 0
+    }
     let isLw        = net.isLwEnabled(pm, sockIdx)
     let hasTso      = if isV6 { net.dev.txTso6 } else { net.dev.txTso4 }
-    let useTso      = !net.bridge.active && net.dev.txCsumOffload && hasTso && !isLw
-    let maxMss      = if isLw { u32(TCP_VIP_MSS) } else if isV6 { u32(TCP6_MAX_MSS) } else { u32(TCP_MAX_MSS) }
+    let useTso      = !net.bridge.active && net.dev.txCsumOffload && hasTso && !isLw && !hasSackPend
+    let maxMss      = u32(net.effectiveMss(sockIdx, isV6, isLw))
     var empty: [1]byte = [0; 1]
     while true {
         var curNxt: u32 = 0
@@ -1970,8 +2495,8 @@ pub fn (net: mut &CoreNet) txDrain(pm: arch.PhysMapper, sockIdx: int) {
         let wndRem  = effWnd - inFlight
         var stepU32 = if unsent < wndRem { unsent } else { wndRem }
         if useTso {
-            let ringOff = int((curHead +% inFlight) & u32(SOCK_BUF_MASK))
-            let contig  = u32(SOCK_BUF_SIZE - ringOff)
+            let ringOff = int((curHead +% inFlight) & txMask)
+            let contig  = u32(txCap - ringOff)
             if stepU32 > 16384 { stepU32 = 16384 }
             if stepU32 > contig { stepU32 = contig }
             let ok = if isV6 {
@@ -2115,15 +2640,17 @@ pub fn (net: mut &CoreNet) tcpQueueData(
     if total == 0 {
         return 0
     }
+    let txCap = net.sockTxBufSize(sockIdx)
+    let txMask = u32(txCap - 1)
     let used = s.sndWriteSeq -% s.sndUna
-    let free = if used >= u32(SOCK_BUF_SIZE) { 0 } else { SOCK_BUF_SIZE - int(used) }
+    let free = if used >= u32(txCap) { 0 } else { txCap - int(used) }
     if free == 0 {
         net.txDrain(pm, sockIdx)
         return -11 // -EAGAIN
     }
     let toQueue  = if total < free { total } else { free }
-    let startOff = int((s.txHead +% used) & u32(SOCK_BUF_MASK))
-    let firstCap = SOCK_BUF_SIZE - startOff
+    let startOff = int((s.txHead +% used) & txMask)
+    let firstCap = txCap - startOff
     let n1       = if toQueue < firstCap { toQueue } else { firstCap }
     copyToPhysFast(pm, txP + u64(startOff), data, 0, n1)
     if toQueue > n1 {
@@ -2188,8 +2715,9 @@ pub fn (net: mut &CoreNet) tcpClose(pm: arch.PhysMapper, sockIdx: int) {
 
 pub fn (net: mut &CoreNet) maybeSendWindowAck(pm: arch.PhysMapper, sockIdx: int, prevFree: int, newFree: int) {
     let ro = net.sockPtrRo(sockIdx)[0]
+    let thresh = net.sockRxBufSize(sockIdx) >> 2
     if !ro.isLoopback && ro.sockKind == SOCK_KIND_TCP && ro.state == SOCK_ESTABLISHED &&
-       prevFree < 16384 && newFree >= 16384 {
+       prevFree < thresh && newFree >= thresh {
         var empty: [1]byte = [0; 1]
         let _ = net.sendTcpSegment(pm, sockIdx, TCP_ACK, &empty[0..0])
     } else if (ro.isLoopback || ro.sockKind == SOCK_KIND_UNIX) && ro.peerCore == byte(0xff) && ro.peerSock != SOCK_NONE && newFree > prevFree {
@@ -2221,16 +2749,18 @@ pub fn (net: mut &CoreNet) tcpRead(
         }
         return -11 // -EAGAIN
     }
-    let prevFree = if avail >= u32(SOCK_BUF_SIZE) { 0 } else { SOCK_BUF_SIZE - int(avail) }
+    let rxCap    = net.sockRxBufSize(sockIdx)
+    let rxMask   = rxCap - 1
+    let prevFree = if avail >= u32(rxCap) { 0 } else { rxCap - int(avail) }
     let req  = len(dst)
     let take = if req < int(avail) { req } else { int(avail) }
-    let ring = pm.sliceMut[byte](rxBuf, SOCK_BUF_SIZE)
+    let ring = pm.sliceMut[byte](rxBuf, rxCap)
     for i in 0..take {
-        dst[i] = ring[int(head +% u32(i)) & SOCK_BUF_MASK]
+        dst[i] = ring[int(head +% u32(i)) & rxMask]
     }
     net.sockPtr(sockIdx)[0].rxHead = head +% u32(take)
     let newAvail = tail -% (head +% u32(take))
-    let newFree  = if newAvail >= u32(SOCK_BUF_SIZE) { 0 } else { SOCK_BUF_SIZE - int(newAvail) }
+    let newFree  = if newAvail >= u32(rxCap) { 0 } else { rxCap - int(newAvail) }
     net.maybeSendWindowAck(pm, sockIdx, prevFree, newFree)
     return i32(take)
 }
@@ -2254,13 +2784,15 @@ pub fn (net: &CoreNet) tcpPeek(
         return -11
     }
     if skipOff >= avail { return 0 }
+    let rxCap  = net.sockRxBufSize(sockIdx)
+    let rxMask = rxCap - 1
     let rem = int(avail - skipOff)
     let req = len(dst)
     let take = if req < rem { req } else { rem }
-    let ring = pm.sliceMut[byte](ro0.rxBufPhys, SOCK_BUF_SIZE)
+    let ring = pm.sliceMut[byte](ro0.rxBufPhys, rxCap)
     let base = head +% skipOff
     for i in 0..take {
-        dst[i] = ring[int(base +% u32(i)) & SOCK_BUF_MASK]
+        dst[i] = ring[int(base +% u32(i)) & rxMask]
     }
     return i32(take)
 }
@@ -2623,6 +3155,9 @@ pub fn (net: mut &CoreNet) tcpConnect(
     let isn = net.nextTcpIsn()
     net.tick += 1
     let curTick = net.tick
+    if !net.isLwEnabled(pm, sockIdx) {
+        net.initWanExtForSyn(pool, pm, sockIdx, false)
+    }
     if true {
         let sMut = net.sockPtr(sockIdx)
         sMut[0].localIp       = gIp
@@ -2794,6 +3329,7 @@ pub fn (net: mut &CoreNet) tcpConnect6(
     let isn = net.nextTcpIsn()
     net.tick += 1
     let curTick = net.tick
+    net.initWanExtForSyn(pool, pm, sockIdx, true)
     if true {
         let ext = net.sockExtPtr(sockIdx)
         ext[0].localIp6  = srcIp6
@@ -2900,6 +3436,13 @@ pub fn (net: mut &CoreNet) tickRetransmit(pm: arch.PhysMapper) {
                     } else {
                         net.sockPtr(i)[0].txRetries  += 1
                         net.sockPtr(i)[0].txRetryTick = net.tick
+                        if net.hasSockExt(i) {
+                            let extM = net.sockExtPtr(i)
+                            extM[0].caState        = TCP_CA_LOSS
+                            extM[0].dupAckCount    = byte(0)
+                            extM[0].sackBlockCount = byte(0)
+                            extM[0].highRxt        = s.sndUna
+                        }
                         if s.zcPending {
                             let _ = net.sendTcpZeroCopyScatter(pm, i, s.zcSeq, s.zcPhys, int(s.zcLen))
                         } else if s.peerWnd == 0 && (s.sndWriteSeq -% s.sndUna) > 0 {
@@ -3446,8 +3989,653 @@ fn (net: mut &CoreNet) sendLwStaleNack(pm: arch.PhysMapper, dstIp: u32, dstMac: 
     let _ = net.submitEthTx(pm, bufPhys, 58)
 }
 
+fn (net: mut &CoreNet) initWanExtForSyn(pool: mut &pmm.FramePool, pm: arch.PhysMapper, sockIdx: int, isV6: bool) {
+    if !net.ensureSockExt(pool, pm, sockIdx) { return }
+    let rOrd = net.sockRxBufOrder(sockIdx)
+    let tsOff = net.nextTcpIsn() & 0x00ff_ffff
+    let ext = net.sockExtPtr(sockIdx)
+    ext[0].peerMss        = if isV6 { u16(TCP6_MAX_MSS) } else { u16(TCP_MAX_MSS) }
+    ext[0].sndWscale      = byte(0)
+    ext[0].rcvWscale      = calcRcvWscaleForOrder(rOrd)
+    ext[0].tcpOptFlags    = TCP_OPT_F_WSCALE | TCP_OPT_F_SACK_PERM | TCP_OPT_F_TS
+    ext[0].dupAckCount    = byte(0)
+    ext[0].caState        = TCP_CA_OPEN
+    ext[0].sackBlockCount = byte(0)
+    ext[0].rxSackCount    = byte(0)
+    ext[0].tsRecent       = u32(0)
+    ext[0].tsLastAckSent  = u32(0)
+    ext[0].tsOffset       = tsOff
+    ext[0].recoverSeq     = u32(0)
+    ext[0].highRxt        = u32(0)
+    ext[0].extFlags       = byte(0)
+    ext[0].dsackLeft      = u32(0)
+    ext[0].dsackRight     = u32(0)
+    ext[0].pendingFinSeq  = u32(0)
+    ext[0].lastTsEcr      = u32(0)
+}
+
+fn (net: mut &CoreNet) inheritListenBufOrders(pool: mut &pmm.FramePool, pm: arch.PhysMapper, listenIdx: int, childIdx: int) {
+    if !net.hasSockExt(listenIdx) { return }
+    let lRxOrd = net.sockExtPtrRo(listenIdx)[0].rxBufOrder
+    let lTxOrd = net.sockExtPtrRo(listenIdx)[0].txBufOrder
+    let lRxSz  = net.sockExtPtrRo(listenIdx)[0].rxBufSize
+    let lTxSz  = net.sockExtPtrRo(listenIdx)[0].txBufSize
+    if lRxOrd >= 4 && lRxOrd <= 6 {
+        if net.ensureSockExt(pool, pm, childIdx) {
+            let ext = net.sockExtPtr(childIdx)
+            ext[0].rxBufOrder = lRxOrd
+            ext[0].rxBufSize  = lRxSz
+        }
+    }
+    if lTxOrd >= 4 && lTxOrd <= 6 {
+        if net.ensureSockExt(pool, pm, childIdx) {
+            let ext = net.sockExtPtr(childIdx)
+            ext[0].txBufOrder = lTxOrd
+            ext[0].txBufSize  = lTxSz
+        }
+    }
+}
+
+fn (net: mut &CoreNet) applySynOptsToChild(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    childIdx: int,
+    opts: ParsedTcpOpts,
+    isV6: bool,
+    rcvNxt: u32
+) {
+    if !net.ensureSockExt(pool, pm, childIdx) { return }
+    let rOrd  = net.sockRxBufOrder(childIdx)
+    let tsOff = net.nextTcpIsn() & 0x00ff_ffff
+    var negFlags: byte = 0
+    if opts.hasWscale   { negFlags = negFlags | TCP_OPT_F_WSCALE }
+    if opts.hasSackPerm { negFlags = negFlags | TCP_OPT_F_SACK_PERM }
+    if opts.hasTs       { negFlags = negFlags | TCP_OPT_F_TS }
+    let defMss = if isV6 { u16(TCP6_MAX_MSS) } else { u16(TCP_MAX_MSS) }
+    var pmss = defMss
+    if opts.hasMss && opts.mss >= 64 {
+        pmss = if opts.mss < defMss { opts.mss } else { defMss }
+    }
+    let ext = net.sockExtPtr(childIdx)
+    ext[0].peerMss        = pmss
+    ext[0].sndWscale      = if opts.hasWscale { opts.wscale } else { byte(0) }
+    ext[0].rcvWscale      = if opts.hasWscale { calcRcvWscaleForOrder(rOrd) } else { byte(0) }
+    ext[0].tcpOptFlags    = negFlags
+    ext[0].dupAckCount    = byte(0)
+    ext[0].caState        = TCP_CA_OPEN
+    ext[0].sackBlockCount = byte(0)
+    ext[0].rxSackCount    = byte(0)
+    ext[0].tsRecent       = if opts.hasTs { opts.tsVal } else { u32(0) }
+    ext[0].tsLastAckSent  = rcvNxt
+    ext[0].tsOffset       = tsOff
+    ext[0].extFlags       = byte(0)
+    ext[0].lastTsEcr      = u32(0)
+}
+
+fn (net: mut &CoreNet) applySynAckOpts(sockIdx: int, opts: ParsedTcpOpts, isV6: bool, rcvNxt: u32) {
+    if !net.hasSockExt(sockIdx) { return }
+    let offered = net.sockExtPtrRo(sockIdx)[0].tcpOptFlags
+    var negFlags: byte = 0
+    if (offered & TCP_OPT_F_WSCALE) != 0 && opts.hasWscale     { negFlags = negFlags | TCP_OPT_F_WSCALE }
+    if (offered & TCP_OPT_F_SACK_PERM) != 0 && opts.hasSackPerm { negFlags = negFlags | TCP_OPT_F_SACK_PERM }
+    if (offered & TCP_OPT_F_TS) != 0 && opts.hasTs             { negFlags = negFlags | TCP_OPT_F_TS }
+    let defMss = if isV6 { u16(TCP6_MAX_MSS) } else { u16(TCP_MAX_MSS) }
+    var pmss = defMss
+    if opts.hasMss && opts.mss >= 64 {
+        pmss = if opts.mss < defMss { opts.mss } else { defMss }
+    }
+    let ext = net.sockExtPtr(sockIdx)
+    ext[0].peerMss        = pmss
+    ext[0].tcpOptFlags    = negFlags
+    ext[0].sndWscale      = if (negFlags & TCP_OPT_F_WSCALE) != 0 { opts.wscale } else { byte(0) }
+    if (negFlags & TCP_OPT_F_WSCALE) == 0 {
+        ext[0].rcvWscale = byte(0)
+    }
+    ext[0].tsRecent       = if (negFlags & TCP_OPT_F_TS) != 0 { opts.tsVal } else { u32(0) }
+    ext[0].lastTsEcr      = if (negFlags & TCP_OPT_F_TS) != 0 { opts.tsEcr } else { u32(0) }
+    ext[0].tsLastAckSent  = rcvNxt
+}
+
+fn synCookieMix64(hIn: u64, v: u64): u64 {
+    var z = (hIn ^ v) +% 0x9e37_79b9_7f4a_7c15
+    z = (z ^ (z >> 30)) *% 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) *% 0x94d0_49bb_1331_11eb
+    return z ^ (z >> 31)
+}
+
+fn (net: mut &CoreNet) synCookieSecretVal(): u64 {
+    if net.synCookieSecret == 0 {
+        net.synCookieSecret = synCookieMix64(net.isnSeed ^ 0x6a09_e667_f3bc_c908, u64(net.tick) | 1) | 1
+    }
+    return net.synCookieSecret
+}
+
+fn synCookieMssForIdx(idx: u32): u16 {
+    let i = idx & 7
+    if i == 0 { return 536 }
+    if i == 1 { return 1024 }
+    if i == 2 { return 1220 }
+    if i == 3 { return 1280 }
+    if i == 4 { return 1360 }
+    if i == 5 { return 1380 }
+    if i == 6 { return 1400 }
+    return 1440
+}
+
+fn encodeSynCookieMss(mss: u16, isV6: bool): u32 {
+    let v = if mss == 0 { if isV6 { u16(TCP6_MAX_MSS) } else { u16(TCP_MAX_MSS) } } else { mss }
+    if v >= 1440 { return 7 }
+    if v >= 1400 { return 6 }
+    if v >= 1380 { return 5 }
+    if v >= 1360 { return 4 }
+    if v >= 1280 { return 3 }
+    if v >= 1220 { return 2 }
+    if v >= 1024 { return 1 }
+    return 0
+}
+
+fn synCookieHash24V4(secret: u64, bucket: u32, srcIp: u32, dstIp: u32, srcPort: u16, dstPort: u16, clientSeq: u32): u32 {
+    var h = synCookieMix64(secret, u64(bucket) | (u64(0x4) << 32))
+    h = synCookieMix64(h, (u64(srcIp) << 32) | u64(dstIp))
+    h = synCookieMix64(h, (u64(srcPort) << 48) | (u64(dstPort) << 32) | u64(clientSeq))
+    return u32(h & 0x00ff_ffff)
+}
+
+fn synCookieHash24V6(secret: u64, bucket: u32, srcIp6: Ipv6Addr, dstIp6: Ipv6Addr, srcPort: u16, dstPort: u16, clientSeq: u32): u32 {
+    var h = synCookieMix64(secret, u64(bucket) | (u64(0x6) << 32))
+    h = synCookieMix64(h, ipv6Hi(srcIp6))
+    h = synCookieMix64(h, ipv6Lo(srcIp6))
+    h = synCookieMix64(h, ipv6Hi(dstIp6))
+    h = synCookieMix64(h, ipv6Lo(dstIp6))
+    h = synCookieMix64(h, (u64(srcPort) << 48) | (u64(dstPort) << 32) | u64(clientSeq))
+    return u32(h & 0x00ff_ffff)
+}
+
+fn (net: mut &CoreNet) makeSynCookie4(srcIp: u32, dstIp: u32, srcPort: u16, dstPort: u16, clientSeq: u32, peerMss: u16): u32 {
+    let sec    = net.synCookieSecretVal()
+    let bucket = (net.tick >> 10) & 0x1f
+    let mssIdx = encodeSynCookieMss(peerMss, false)
+    let tag    = synCookieHash24V4(sec, bucket, srcIp, dstIp, srcPort, dstPort, clientSeq)
+    return (bucket << 27) | (mssIdx << 24) | tag
+}
+
+fn (net: mut &CoreNet) verifySynCookie4(srcIp: u32, dstIp: u32, srcPort: u16, dstPort: u16, clientSeq: u32, cookie: u32, outMss: mut &u16): bool {
+    let sec       = net.synCookieSecretVal()
+    let curBucket = (net.tick >> 10) & 0x1f
+    let bucket    = (cookie >> 27) & 0x1f
+    let age       = (curBucket -% bucket) & 0x1f
+    if age > 2 { return false }
+    let tag = cookie & 0x00ff_ffff
+    let exp = synCookieHash24V4(sec, bucket, srcIp, dstIp, srcPort, dstPort, clientSeq)
+    if tag != exp { return false }
+    outMss = synCookieMssForIdx((cookie >> 24) & 7)
+    return true
+}
+
+fn (net: mut &CoreNet) makeSynCookie6(srcIp6: Ipv6Addr, dstIp6: Ipv6Addr, srcPort: u16, dstPort: u16, clientSeq: u32, peerMss: u16): u32 {
+    let sec    = net.synCookieSecretVal()
+    let bucket = (net.tick >> 10) & 0x1f
+    let mssIdx = encodeSynCookieMss(peerMss, true)
+    let tag    = synCookieHash24V6(sec, bucket, srcIp6, dstIp6, srcPort, dstPort, clientSeq)
+    return (bucket << 27) | (mssIdx << 24) | tag
+}
+
+fn (net: mut &CoreNet) verifySynCookie6(srcIp6: Ipv6Addr, dstIp6: Ipv6Addr, srcPort: u16, dstPort: u16, clientSeq: u32, cookie: u32, outMss: mut &u16): bool {
+    let sec       = net.synCookieSecretVal()
+    let curBucket = (net.tick >> 10) & 0x1f
+    let bucket    = (cookie >> 27) & 0x1f
+    let age       = (curBucket -% bucket) & 0x1f
+    if age > 2 { return false }
+    let tag = cookie & 0x00ff_ffff
+    let exp = synCookieHash24V6(sec, bucket, srcIp6, dstIp6, srcPort, dstPort, clientSeq)
+    if tag != exp { return false }
+    outMss = synCookieMssForIdx((cookie >> 24) & 7)
+    return true
+}
+
+fn (net: &CoreNet) countHalfOpenForListener(listenIdx: int): int {
+    let sEnd = net.sockLoopEnd()
+    var cnt = 0
+    for i in 0..sEnd {
+        let roP = net.sockPtrRo(i)
+        if roP[0].state == SOCK_SYN_RCVD && roP[0].listenParent == u16(listenIdx) {
+            cnt += 1
+        }
+    }
+    return cnt
+}
+
+fn (net: mut &CoreNet) sendStatelessSynAck4(
+    pm: arch.PhysMapper,
+    dstMac: &[byte],
+    dstIp: u32,
+    srcPort: u16,
+    dstPort: u16,
+    cookieSeq: u32,
+    ackNum: u32,
+    advWin: u16
+) {
+    let totalEth = 58 // 14 Eth + 20 IPv4 + 24 TCP (20 + 4B MSS)
+    let bufPhys = net.allocEthTx(pm, totalEth)
+    if bufPhys == 0 { return }
+    let pkt = pm.sliceMut[byte](bufPhys + net.pktOff(), totalEth)
+    for i in 0..6 { pkt[i] = dstMac[i]; pkt[6 + i] = net.mac[i] }
+    putU16BE(pkt, 12, ETHERTYPE_IPV4)
+    pkt[14] = 0x45; pkt[15] = 0
+    putU16BE(pkt, 16, 44)
+    putU16BE(pkt, 18, net.nextIpId); net.nextIpId = net.nextIpId +% 1
+    putU16BE(pkt, 20, 0x4000); pkt[22] = 64; pkt[23] = IP_PROTO_TCP
+    putU16BE(pkt, 24, 0)
+    putU32BE(pkt, 26, net.guestIp); putU32BE(pkt, 30, dstIp)
+    putU16BE(pkt, 24, finishChecksum(onesCompAdd(0, &pkt[14..34])))
+    putU16BE(pkt, 34, srcPort)
+    putU16BE(pkt, 36, dstPort)
+    putU32BE(pkt, 38, cookieSeq)
+    putU32BE(pkt, 42, ackNum)
+    pkt[46] = 0x60 // 24B TCP header
+    pkt[47] = TCP_SYN | TCP_ACK
+    putU16BE(pkt, 48, advWin)
+    putU16BE(pkt, 50, 0); putU16BE(pkt, 52, 0)
+    pkt[54] = TCP_OPT_MSS; pkt[55] = 4; putU16BE(pkt, 56, u16(TCP_MAX_MSS))
+    var psum: u32 = u32(tcpPseudoChecksum(net.guestIp, dstIp, 24))
+    psum = onesCompAdd(psum, &pkt[34..totalEth])
+    putU16BE(pkt, 50, finishChecksum(psum))
+    let _ = net.submitEthTx(pm, bufPhys, totalEth)
+}
+
+fn (net: mut &CoreNet) sendStatelessSynAck6(
+    pm: arch.PhysMapper,
+    dstMac: &[byte],
+    srcIp6: Ipv6Addr,
+    dstIp6: Ipv6Addr,
+    srcPort: u16,
+    dstPort: u16,
+    cookieSeq: u32,
+    ackNum: u32,
+    advWin: u16
+) {
+    let totalEth = 78 // 14 Eth + 40 IPv6 + 24 TCP (20 + 4B MSS)
+    let bufPhys = net.allocEthTx(pm, totalEth)
+    if bufPhys == 0 { return }
+    let pkt = pm.sliceMut[byte](bufPhys + net.pktOff(), totalEth)
+    net.writeEthIpv6Hdr(pkt, dstMac, srcIp6, dstIp6, IP_PROTO_TCP, 24, 64)
+    putU16BE(pkt, 54, srcPort)
+    putU16BE(pkt, 56, dstPort)
+    putU32BE(pkt, 58, cookieSeq)
+    putU32BE(pkt, 62, ackNum)
+    pkt[66] = 0x60
+    pkt[67] = TCP_SYN | TCP_ACK
+    putU16BE(pkt, 68, advWin)
+    putU16BE(pkt, 70, 0); putU16BE(pkt, 72, 0)
+    pkt[74] = TCP_OPT_MSS; pkt[75] = 4; putU16BE(pkt, 76, u16(TCP6_MAX_MSS))
+    var psum: u32 = u32(tcp6PseudoChecksum(srcIp6, dstIp6, 24))
+    psum = onesCompAdd(psum, &pkt[54..totalEth])
+    putU16BE(pkt, 70, finishChecksum(psum))
+    let _ = net.submitEthTx(pm, bufPhys, totalEth)
+}
+
+fn (net: mut &CoreNet) rxOooCovered(sockIdx: int, segL: u32, segR: u32): int {
+    let extRo = net.sockExtPtrRo(sockIdx)
+    let cnt = int(extRo[0].rxSackCount)
+    for k in 0..cnt {
+        if seqLeq(extRo[0].rxSackLeft[k], segL) && seqGeq(extRo[0].rxSackRight[k], segR) {
+            return k
+        }
+    }
+    return -1
+}
+
+fn (net: mut &CoreNet) rxOooPromote(sockIdx: int, idx: int) {
+    if idx <= 0 { return }
+    let ext = net.sockExtPtr(sockIdx)
+    let l = ext[0].rxSackLeft[idx]
+    let r = ext[0].rxSackRight[idx]
+    var k = idx
+    while k > 0 {
+        ext[0].rxSackLeft[k]  = ext[0].rxSackLeft[k - 1]
+        ext[0].rxSackRight[k] = ext[0].rxSackRight[k - 1]
+        k -= 1
+    }
+    ext[0].rxSackLeft[0]  = l
+    ext[0].rxSackRight[0] = r
+}
+
+fn (net: mut &CoreNet) rxOooInsert(sockIdx: int, segL: u32, segR: u32) {
+    let ext = net.sockExtPtr(sockIdx)
+    let cnt = int(ext[0].rxSackCount)
+    var newL = segL
+    var newR = segR
+    var keepL: [4]u32 = [0; 4]
+    var keepR: [4]u32 = [0; 4]
+    var keepN: int = 0
+    for k in 0..cnt {
+        let bl = ext[0].rxSackLeft[k]
+        let br = ext[0].rxSackRight[k]
+        if seqLeq(bl, newR) && seqGeq(br, newL) {
+            if seqLt(bl, newL) { newL = bl }
+            if seqGt(br, newR) { newR = br }
+        } else if keepN < 3 {
+            keepL[keepN] = bl
+            keepR[keepN] = br
+            keepN += 1
+        }
+    }
+    ext[0].rxSackLeft[0]  = newL
+    ext[0].rxSackRight[0] = newR
+    for k in 0..keepN {
+        ext[0].rxSackLeft[k + 1]  = keepL[k]
+        ext[0].rxSackRight[k + 1] = keepR[k]
+    }
+    ext[0].rxSackCount = byte(keepN + 1)
+}
+
+fn (net: mut &CoreNet) rxOooDrainContig(sockIdx: int, rcvNxtIn: u32, rxTailIn: u32, rcvNxtOut: mut &u32, rxTailOut: mut &u32): bool {
+    var curNxt  = rcvNxtIn
+    var curTail = rxTailIn
+    var drained = false
+    let ext = net.sockExtPtr(sockIdx)
+    var guard = 0
+    while guard < 4 {
+        guard += 1
+        let cnt = int(ext[0].rxSackCount)
+        var hit = -1
+        for k in 0..cnt {
+            if seqLeq(ext[0].rxSackLeft[k], curNxt) {
+                hit = k
+                break
+            }
+        }
+        if hit < 0 { break }
+        let br = ext[0].rxSackRight[hit]
+        if seqGt(br, curNxt) {
+            let delta = br -% curNxt
+            curNxt  = br
+            curTail = curTail +% delta
+            drained = true
+        }
+        var j = hit
+        while j + 1 < cnt {
+            ext[0].rxSackLeft[j]  = ext[0].rxSackLeft[j + 1]
+            ext[0].rxSackRight[j] = ext[0].rxSackRight[j + 1]
+            j += 1
+        }
+        ext[0].rxSackCount = byte(cnt - 1)
+    }
+    rcvNxtOut = curNxt
+    rxTailOut = curTail
+    return drained
+}
+
+fn (net: mut &CoreNet) txSackTrim(sockIdx: int, una: u32) {
+    let ext = net.sockExtPtr(sockIdx)
+    let cnt = int(ext[0].sackBlockCount)
+    var outN = 0
+    for k in 0..cnt {
+        var bl = ext[0].sackLeft[k]
+        let br = ext[0].sackRight[k]
+        if seqLeq(br, una) { continue }
+        if seqLt(bl, una) { bl = una }
+        ext[0].sackLeft[outN]  = bl
+        ext[0].sackRight[outN] = br
+        outN += 1
+    }
+    ext[0].sackBlockCount = byte(outN)
+}
+
+fn (net: mut &CoreNet) txSackMergeOne(sockIdx: int, una: u32, nxt: u32, inL: u32, inR: u32) {
+    if !seqLt(inL, inR) { return }
+    var bl = inL
+    var br = inR
+    if seqLeq(br, una) || seqGeq(bl, nxt) { return }
+    if seqLt(bl, una) { bl = una }
+    if seqGt(br, nxt) { br = nxt }
+    if !seqLt(bl, br) { return }
+    let ext = net.sockExtPtr(sockIdx)
+    let cnt = int(ext[0].sackBlockCount)
+    var tmpL: [5]u32 = [0; 5]
+    var tmpR: [5]u32 = [0; 5]
+    var tn = 0
+    for k in 0..cnt {
+        let el = ext[0].sackLeft[k]
+        let er = ext[0].sackRight[k]
+        if seqLeq(el, br) && seqGeq(er, bl) {
+            if seqLt(el, bl) { bl = el }
+            if seqGt(er, br) { br = er }
+        } else {
+            tmpL[tn] = el
+            tmpR[tn] = er
+            tn += 1
+        }
+    }
+    // Insert [bl, br) in sorted ascending order by left edge
+    var ins = tn
+    for k in 0..tn {
+        if seqLt(bl, tmpL[k]) {
+            ins = k
+            break
+        }
+    }
+    var m = tn
+    while m > ins {
+        tmpL[m] = tmpL[m - 1]
+        tmpR[m] = tmpR[m - 1]
+        m -= 1
+    }
+    tmpL[ins] = bl
+    tmpR[ins] = br
+    tn += 1
+    let finalN = if tn > 4 { 4 } else { tn }
+    for k in 0..finalN {
+        ext[0].sackLeft[k]  = tmpL[k]
+        ext[0].sackRight[k] = tmpR[k]
+    }
+    ext[0].sackBlockCount = byte(finalN)
+}
+
+fn (net: &CoreNet) txSackedBytes(sockIdx: int): u32 {
+    let extRo = net.sockExtPtrRo(sockIdx)
+    let cnt = int(extRo[0].sackBlockCount)
+    var total: u32 = 0
+    for k in 0..cnt {
+        total = total +% (extRo[0].sackRight[k] -% extRo[0].sackLeft[k])
+    }
+    return total
+}
+
+fn (net: mut &CoreNet) retransmitNextHole(pm: arch.PhysMapper, sockIdx: int, allowWithoutSack: bool): bool {
+    if !net.hasSockExt(sockIdx) { return false }
+    var una: u32 = 0
+    var nxt: u32 = 0
+    var txHead: u32 = 0
+    var txBufPhys: u64 = 0
+    var isV6 = false
+    if true {
+        let roP = net.sockPtrRo(sockIdx)
+        if roP[0].zcPending || roP[0].txBufPhys == 0 { return false }
+        una       = roP[0].sndUna
+        nxt       = roP[0].sndNxt
+        txHead    = roP[0].txHead
+        txBufPhys = roP[0].txBufPhys
+        isV6      = (roP[0].sockFlags & SOCK_F_IPV6_WIRE) != 0
+    }
+    var cur: u32 = 0
+    var limit: u32 = 0
+    var scnt: int = 0
+    var highSack: u32 = una
+    if true {
+        let extRo = net.sockExtPtrRo(sockIdx)
+        limit = extRo[0].recoverSeq
+        if seqGt(limit, nxt) { limit = nxt }
+        cur = extRo[0].highRxt
+        if seqLt(cur, una) { cur = una }
+        scnt = int(extRo[0].sackBlockCount)
+        if scnt > 0 {
+            highSack = extRo[0].sackRight[scnt - 1]
+        }
+        // Skip over any SACKed intervals covering cur
+        for k in 0..scnt {
+            let sl = extRo[0].sackLeft[k]
+            let sr = extRo[0].sackRight[k]
+            if seqLeq(sr, cur) { continue }
+            if seqLeq(sl, cur) {
+                cur = sr
+            } else {
+                break
+            }
+        }
+    }
+    if seqGeq(cur, limit) { return false }
+    if !allowWithoutSack && (scnt == 0 || !seqLt(cur, highSack)) {
+        return false
+    }
+    // Bound holeEnd by next SACK left edge or limit
+    var holeEnd = limit
+    if true {
+        let extRo = net.sockExtPtrRo(sockIdx)
+        for k in 0..scnt {
+            let sl = extRo[0].sackLeft[k]
+            if seqGt(sl, cur) && seqLt(sl, holeEnd) {
+                holeEnd = sl
+                break
+            }
+        }
+    }
+    let isLw = net.isLwEnabled(pm, sockIdx)
+    let mss  = u32(net.effectiveMss(sockIdx, isV6, isLw))
+    var segLen = holeEnd -% cur
+    if segLen > mss { segLen = mss }
+    if segLen == 0 { return false }
+    let ringOff = txHead +% (cur -% una)
+    var empty: [1]byte = [0; 1]
+    let ok = if isV6 {
+        net.txTcpPayload6(pm, sockIdx, TCP_PSH | TCP_ACK, cur, &empty[0..0], txBufPhys, ringOff, int(segLen))
+    } else {
+        net.txTcpPayload4(pm, sockIdx, TCP_PSH | TCP_ACK, cur, &empty[0..0], txBufPhys, ringOff, int(segLen))
+    }
+    if !ok { return false }
+    net.sockExtPtr(sockIdx)[0].highRxt = cur +% segLen
+    let curTick = net.tick
+    let sMut = net.sockPtr(sockIdx)
+    sMut[0].txRetryTick   = curTick
+    sMut[0].txTimerActive = true
+    return true
+}
+
+fn (net: mut &CoreNet) handleSynCookieAck4(
+    pool: mut &pmm.FramePool, pm: arch.PhysMapper, frame: &[byte],
+    srcIp: u32, tcpOff: int, srcPort: u16, dstPort: u16,
+    seq: u32, ack: u32
+): int {
+    let listenIdx = net.matchListenV4(net.guestIp, dstPort)
+    if listenIdx < 0 { return -1 }
+    if net.getSockLw(pm, listenIdx).lwEnabled != 0 { return -1 }
+    var peerMss: u16 = 0
+    if !net.verifySynCookie4(srcIp, net.guestIp, srcPort, dstPort, seq -% 1, ack -% 1, mut &peerMss) {
+        return -1
+    }
+    let listenIsV6 = (net.sockPtrRo(listenIdx)[0].sockFlags & SOCK_F_IPV6) != 0
+    let childIdx = net.allocSocketSlotGrow(pool, pm)
+    if childIdx < 0 { return -1 }
+    if !net.ensureSockExt(pool, pm, childIdx) {
+        net.freeSocketSlot(pool, pm, childIdx)
+        return -1
+    }
+    let gIp4     = net.guestIp
+    let lNoDelay = net.sockPtrRo(listenIdx)[0].noDelay
+    if listenIsV6 {
+        net.sockPtr(childIdx)[0].sockFlags = net.sockPtrRo(childIdx)[0].sockFlags | SOCK_F_IPV6
+        let chExt = net.sockExtPtr(childIdx)
+        chExt[0].isIpv6       = true
+        chExt[0].v6Only       = false
+        chExt[0].ipv6HopLimit = byte(64)
+        chExt[0].localIp6     = ipv6FromV4(gIp4)
+        chExt[0].remoteIp6    = ipv6FromV4(srcIp)
+    }
+    net.inheritListenBufOrders(pool, pm, listenIdx, childIdx)
+    if true {
+        let chExt = net.sockExtPtr(childIdx)
+        chExt[0].peerMss     = peerMss
+        chExt[0].tcpOptFlags = byte(0)
+        chExt[0].extFlags    = EXT_F_SYN_COOKIE
+    }
+    net.clearSockLw(pm, childIdx)
+    if true {
+        let ch = net.sockPtr(childIdx)
+        ch[0].state        = SOCK_ESTABLISHED
+        ch[0].noDelay      = lNoDelay
+        ch[0].sockKind     = SOCK_KIND_TCP
+        ch[0].listenParent = u16(listenIdx)
+        ch[0].accepted     = false
+        ch[0].isLoopback   = false
+        ch[0].localIp      = gIp4
+        ch[0].localPort    = dstPort
+        ch[0].remoteIp     = srcIp
+        ch[0].remotePort   = srcPort
+        for m in 0..6 { ch[0].remoteMac[m] = frame[6 + m] }
+        ch[0].rcvNxt       = seq
+        ch[0].peerWnd      = u32(getU16BE(frame, tcpOff + 14))
+        ch[0].sndNxt       = ack
+        ch[0].sndUna       = ack
+        ch[0].sndWriteSeq  = ack
+        ch[0].txHead       = u32(0)
+    }
+    net.activeCount += 1
+    net.recordEpollNotify(listenIdx)
+    net.recordEpollNotify(childIdx)
+    return childIdx
+}
+
+fn (net: mut &CoreNet) handleSynCookieAck6(
+    pool: mut &pmm.FramePool, pm: arch.PhysMapper, frame: &[byte],
+    srcIp6: Ipv6Addr, dstIp6: Ipv6Addr, tcpOff: int, srcPort: u16, dstPort: u16,
+    seq: u32, ack: u32
+): int {
+    let listenIdx = net.matchListenV6(dstIp6, dstPort)
+    if listenIdx < 0 { return -1 }
+    var peerMss: u16 = 0
+    if !net.verifySynCookie6(srcIp6, dstIp6, srcPort, dstPort, seq -% 1, ack -% 1, mut &peerMss) {
+        return -1
+    }
+    let childIdx = net.allocSocketV6(pool, pm, SOCK_KIND_TCP)
+    if childIdx < 0 { return -1 }
+    let lNoDelay = net.sockPtrRo(listenIdx)[0].noDelay
+    net.inheritListenBufOrders(pool, pm, listenIdx, childIdx)
+    if true {
+        let chExt = net.sockExtPtr(childIdx)
+        chExt[0].localIp6    = dstIp6
+        chExt[0].remoteIp6   = srcIp6
+        chExt[0].peerMss     = peerMss
+        chExt[0].tcpOptFlags = byte(0)
+        chExt[0].extFlags    = EXT_F_SYN_COOKIE
+    }
+    if true {
+        let ch = net.sockPtr(childIdx)
+        ch[0].state        = SOCK_ESTABLISHED
+        ch[0].noDelay      = lNoDelay
+        ch[0].sockKind     = SOCK_KIND_TCP
+        ch[0].sockFlags    = ch[0].sockFlags | SOCK_F_IPV6_WIRE
+        ch[0].listenParent = u16(listenIdx)
+        ch[0].accepted     = false
+        ch[0].isLoopback   = false
+        ch[0].localIp      = u32(0)
+        ch[0].remoteIp     = u32(0)
+        ch[0].localPort    = dstPort
+        ch[0].remotePort   = srcPort
+        for m in 0..6 { ch[0].remoteMac[m] = frame[6 + m] }
+        ch[0].rcvNxt       = seq
+        ch[0].peerWnd      = u32(getU16BE(frame, tcpOff + 14))
+        ch[0].sndNxt       = ack
+        ch[0].sndUna       = ack
+        ch[0].sndWriteSeq  = ack
+        ch[0].txHead       = u32(0)
+    }
+    net.recordEpollNotify(listenIdx)
+    net.recordEpollNotify(childIdx)
+    return childIdx
+}
+
 fn (net: mut &CoreNet) handleTcpSyn(
-    pool: mut &pmm.FramePool, pm: arch.PhysMapper, frame: &[byte], srcIp: u32, tcpOff: int,
+    pool: mut &pmm.FramePool, pm: arch.PhysMapper, frame: &[byte], srcIp: u32, tcpOff: int, dataOff: int,
     srcPort: u16, dstPort: u16, seq: u32, flags: byte,
     fromLw: bool, lwSvcId: u32, lwGen: u32, lwQos: byte, lwEncId: u16
 ) {
@@ -3464,9 +4652,30 @@ fn (net: mut &CoreNet) handleTcpSyn(
             }
             if lwQos == 1 { net.markSlaBoost(lLw.ownerTcb) }
         } else if lLw.lwEnabled != 0 { return }
+
+        let opts = if !fromLw { parseTcpOptions(frame, tcpOff, dataOff) } else { emptyParsedTcpOpts() }
+        if !fromLw {
+            let thresh = if net.synCookieThreshold != 0 { int(net.synCookieThreshold) } else { int(SYN_COOKIE_THRESHOLD) }
+            if net.synCookiesForce || net.countHalfOpenForListener(listenIdx) >= thresh {
+                let peerMss = if opts.hasMss { opts.mss } else { u16(TCP_MAX_MSS) }
+                let cookie  = net.makeSynCookie4(srcIp, net.guestIp, srcPort, dstPort, seq, peerMss)
+                let rxSz    = net.sockRxBufSize(listenIdx)
+                let advWin  = if rxSz > 65535 { u16(65535) } else { u16(rxSz) }
+                net.sendStatelessSynAck4(pm, &frame[6..12], srcIp, dstPort, srcPort, cookie, seq +% 1, advWin)
+                return
+            }
+        }
+
         let listenIsV6 = (net.sockPtrRo(listenIdx)[0].sockFlags & SOCK_F_IPV6) != 0
         let childIdx = net.allocSocketSlotGrow(pool, pm)
-        if childIdx < 0 { return }
+        if childIdx < 0 {
+            if !fromLw {
+                let peerMss = if opts.hasMss { opts.mss } else { u16(TCP_MAX_MSS) }
+                let cookie  = net.makeSynCookie4(srcIp, net.guestIp, srcPort, dstPort, seq, peerMss)
+                net.sendStatelessSynAck4(pm, &frame[6..12], srcIp, dstPort, srcPort, cookie, seq +% 1, u16(65535))
+            }
+            return
+        }
         if listenIsV6 {
             if !net.ensureSockExt(pool, pm, childIdx) {
                 net.freeSocketSlot(pool, pm, childIdx)
@@ -3487,6 +4696,9 @@ fn (net: mut &CoreNet) handleTcpSyn(
             childLw.lwQos = lwQos
             childLw.lwEnclaveId = lwEncId
             let _ = net.setSockLw(pool, pm, childIdx, childLw)
+        } else {
+            net.inheritListenBufOrders(pool, pm, listenIdx, childIdx)
+            net.applySynOptsToChild(pool, pm, childIdx, opts, false, seq +% 1)
         }
         let isn = net.nextTcpIsn()
         let guestIp = net.guestIp
@@ -3522,98 +4734,313 @@ fn (net: mut &CoreNet) handleTcpSyn(
     }
 }
 
-fn (net: mut &CoreNet) handleTcpEstablished(
-    pool: mut &pmm.FramePool, pm: arch.PhysMapper, frame: &[byte], tcpOff: int,
-    matchIdx: int, seq: u32, ack: u32, flags: byte, payloadOff: int, payloadLen: int
-) {
-    if (flags & TCP_ACK) != 0 {
-        var doDrain = false
-        var txFreed = false
-        let curTick = net.tick
-        if true {
-            let s = net.sockPtr(matchIdx)
-            s[0].peerWnd = u32(getU16BE(frame, tcpOff + 14))
-            let una = s[0].sndUna
-            let nxt = s[0].sndNxt
-            if (ack -% una) > 0 && (ack -% una) < 0x8000_0000 && (nxt -% ack) < 0x8000_0000 {
-                let acked = ack -% una
-                s[0].sndUna = ack
-                s[0].txHead = s[0].txHead +% acked
-                txFreed = true
-                if s[0].zcPending {
-                    let endSeq = s[0].zcSeq +% u32(s[0].zcLen)
-                    if (ack -% endSeq) < 0x8000_0000 {
-                        s[0].zcPending = false
-                        s[0].zcPhys    = 0
-                    }
-                }
-                if s[0].sndUna == s[0].sndNxt && !s[0].zcPending {
-                    s[0].txTimerActive = false
-                    s[0].txRetries     = 0
-                } else {
-                    s[0].txRetryTick   = curTick
-                    s[0].txRetries     = 0
-                    s[0].txTimerActive = true
-                }
+fn (net: mut &CoreNet) handleTcpEstAck(
+    pm: arch.PhysMapper, frame: &[byte], tcpOff: int, dataOff: int,
+    matchIdx: int, seq: u32, ack: u32, flags: byte, payloadLen: int
+): u32 {
+    let hasExt = net.hasSockExt(matchIdx)
+    let opts   = if dataOff > 20 { parseTcpOptions(frame, tcpOff, dataOff) } else { emptyParsedTcpOpts() }
+
+    // RFC 7323 PAWS check & Timestamp update
+    if hasExt && opts.hasTs {
+        let optF = net.sockExtPtrRo(matchIdx)[0].tcpOptFlags
+        if (optF & TCP_OPT_F_TS) != 0 {
+            let tsRec = net.sockExtPtrRo(matchIdx)[0].tsRecent
+            if seqLt(opts.tsVal, tsRec) {
+                return u32(0x08) // PAWS drop -> send dup-ACK
             }
-            let remUnsent = s[0].sndWriteSeq -% s[0].sndNxt
-            if !s[0].zcPending && remUnsent > 0 && remUnsent < 0x8000_0000 {
-                doDrain = true
+            let lastAck = net.sockExtPtrRo(matchIdx)[0].tsLastAckSent
+            if seqLeq(seq, lastAck) {
+                net.sockExtPtr(matchIdx)[0].tsRecent = opts.tsVal
+            }
+            if (flags & TCP_ACK) != 0 {
+                net.sockExtPtr(matchIdx)[0].lastTsEcr = opts.tsEcr
             }
         }
-        if txFreed { net.recordEpollNotify(matchIdx) }
-        if doDrain { net.txDrain(pm, matchIdx) }
     }
+
+    if (flags & TCP_ACK) == 0 {
+        return u32(0)
+    }
+
+    var action: u32 = 0
+    var txFreed = false
+    let curTick = net.tick
+    let rawWin = u32(getU16BE(frame, tcpOff + 14))
+    var scaledWin = rawWin
+    if hasExt {
+        let extRo = net.sockExtPtrRo(matchIdx)
+        if (extRo[0].tcpOptFlags & TCP_OPT_F_WSCALE) != 0 {
+            let sws = int(extRo[0].sndWscale)
+            if sws > 0 && sws <= 14 {
+                scaledWin = rawWin << sws
+            }
+        }
+    }
+    var oldPw: u32 = 0
+    var una: u32 = 0
+    var nxt: u32 = 0
+    var isNewAck = false
+    var isDupAck = false
+    if true {
+        let s = net.sockPtr(matchIdx)
+        oldPw = s[0].peerWnd
+        s[0].peerWnd = scaledWin
+        una = s[0].sndUna
+        nxt = s[0].sndNxt
+        if seqGt(ack, una) && seqLeq(ack, nxt) {
+            isNewAck = true
+            let acked = ack -% una
+            s[0].sndUna = ack
+            s[0].txHead = s[0].txHead +% acked
+            txFreed = true
+            if s[0].zcPending {
+                let endSeq = s[0].zcSeq +% u32(s[0].zcLen)
+                if seqGeq(ack, endSeq) {
+                    s[0].zcPending = false
+                    s[0].zcPhys    = 0
+                }
+            }
+            if s[0].sndUna == s[0].sndNxt && !s[0].zcPending {
+                s[0].txTimerActive = false
+                s[0].txRetries     = 0
+            } else {
+                s[0].txRetryTick   = curTick
+                s[0].txRetries     = 0
+                s[0].txTimerActive = true
+            }
+        } else if ack == una && seqGt(nxt, una) && payloadLen == 0 && (flags & TCP_FIN) == 0 &&
+                  (scaledWin == oldPw || opts.sackCount > 0) {
+            isDupAck = true
+        }
+    }
+    if hasExt {
+        let curUna = net.sockPtrRo(matchIdx)[0].sndUna
+        let curNxt = net.sockPtrRo(matchIdx)[0].sndNxt
+        if isNewAck {
+            net.txSackTrim(matchIdx, curUna)
+        }
+        if opts.sackCount > 0 && (net.sockExtPtrRo(matchIdx)[0].tcpOptFlags & TCP_OPT_F_SACK_PERM) != 0 {
+            let sc = int(opts.sackCount)
+            for b in 0..sc {
+                net.txSackMergeOne(matchIdx, curUna, curNxt, opts.sackLeft[b], opts.sackRight[b])
+            }
+        }
+        if isNewAck {
+            let caSt = net.sockExtPtrRo(matchIdx)[0].caState
+            if caSt == TCP_CA_RECOVERY {
+                let recSeq = net.sockExtPtrRo(matchIdx)[0].recoverSeq
+                if seqGeq(curUna, recSeq) {
+                    let extM = net.sockExtPtr(matchIdx)
+                    extM[0].caState        = TCP_CA_OPEN
+                    extM[0].dupAckCount    = byte(0)
+                    extM[0].sackBlockCount = byte(0)
+                    extM[0].highRxt        = curUna
+                } else {
+                    if seqLt(net.sockExtPtrRo(matchIdx)[0].highRxt, curUna) {
+                        net.sockExtPtr(matchIdx)[0].highRxt = curUna
+                    }
+                    action = action | u32(0x06) // doFastRetrans + allowNoSack
+                }
+            } else {
+                let extM = net.sockExtPtr(matchIdx)
+                extM[0].caState     = TCP_CA_OPEN
+                extM[0].dupAckCount = byte(0)
+            }
+        } else if isDupAck {
+            let oldDup = net.sockExtPtrRo(matchIdx)[0].dupAckCount
+            let newDup = if oldDup < 255 { oldDup + 1 } else { byte(255) }
+            net.sockExtPtr(matchIdx)[0].dupAckCount = newDup
+            let caSt   = net.sockExtPtrRo(matchIdx)[0].caState
+            let isV6   = (net.sockPtrRo(matchIdx)[0].sockFlags & SOCK_F_IPV6_WIRE) != 0
+            let isLw   = net.isLwEnabled(pm, matchIdx)
+            let mss    = u32(net.effectiveMss(matchIdx, isV6, isLw))
+            let sBytes = net.txSackedBytes(matchIdx)
+            let sCnt   = net.sockExtPtrRo(matchIdx)[0].sackBlockCount
+            if caSt != TCP_CA_RECOVERY {
+                if newDup >= 3 || (sCnt > 0 && sBytes >= mss * 3) {
+                    let extM = net.sockExtPtr(matchIdx)
+                    extM[0].caState    = TCP_CA_RECOVERY
+                    extM[0].recoverSeq = curNxt
+                    extM[0].highRxt    = curUna
+                    action = action | u32(0x06)
+                }
+            } else if sCnt > 0 {
+                action = action | u32(0x02) // doFastRetrans (SACK only)
+            }
+        }
+    }
+    if txFreed { net.recordEpollNotify(matchIdx) }
+    if true {
+        let sRo = net.sockPtrRo(matchIdx)
+        let remUnsent = sRo[0].sndWriteSeq -% sRo[0].sndNxt
+        if !sRo[0].zcPending && remUnsent > 0 && remUnsent < 0x8000_0000 {
+            action = action | u32(0x01)
+        }
+    }
+    return action
+}
+
+fn (net: mut &CoreNet) handleTcpEstRx(
+    pool: mut &pmm.FramePool, pm: arch.PhysMapper, frame: &[byte],
+    matchIdx: int, seq: u32, flags: byte, payloadOff: int, payloadLen: int
+): bool {
+    let hasExt = net.hasSockExt(matchIdx)
     var needAck = false
     if payloadLen > 0 {
-        var toCopy: int = 0
-        var tail: u32 = 0
+        let rxCap  = net.sockRxBufSize(matchIdx)
+        let rxMask = rxCap - 1
+        var rcvNxt: u32 = 0
+        var rxTail: u32 = 0
+        var rxHead: u32 = 0
         if true {
-            let ro = net.sockPtrRo(matchIdx)[0]
-            if seq == ro.rcvNxt {
-                let used = ro.rxTail -% ro.rxHead
-                let free = if used >= u32(SOCK_BUF_SIZE) { 0 } else { SOCK_BUF_SIZE - int(used) }
-                toCopy = if payloadLen < free { payloadLen } else { free }
-                tail = ro.rxTail
-            } else {
-                needAck = true
-            }
+            let roP = net.sockPtrRo(matchIdx)
+            rcvNxt = roP[0].rcvNxt
+            rxTail = roP[0].rxTail
+            rxHead = roP[0].rxHead
         }
-        if toCopy > 0 {
-            let rxP = net.ensureRxBuf(pool, pm, matchIdx)
-            if rxP == 0 { return }
-            let ring = pm.sliceMut[byte](rxP, SOCK_BUF_SIZE)
-            for i in 0..toCopy {
-                ring[int(tail +% u32(i)) & SOCK_BUF_MASK] = frame[payloadOff + i]
+        let used   = rxTail -% rxHead
+        let rcvWnd = if used >= u32(rxCap) { u32(0) } else { u32(rxCap) - used }
+        let segEnd = seq +% u32(payloadLen)
+        let sackPerm = hasExt && (net.sockExtPtrRo(matchIdx)[0].tcpOptFlags & TCP_OPT_F_SACK_PERM) != 0
+
+        if seqLeq(segEnd, rcvNxt) {
+            if sackPerm {
+                let extM = net.sockExtPtr(matchIdx)
+                extM[0].dsackLeft  = seq
+                extM[0].dsackRight = segEnd
+                extM[0].extFlags   = extM[0].extFlags | EXT_F_DSACK_PEND
             }
+            needAck = true
+        } else if seqLeq(seq, rcvNxt) {
+            if seqLt(seq, rcvNxt) && sackPerm {
+                let extM = net.sockExtPtr(matchIdx)
+                extM[0].dsackLeft  = seq
+                extM[0].dsackRight = rcvNxt
+                extM[0].extFlags   = extM[0].extFlags | EXT_F_DSACK_PEND
+            }
+            let skip     = int(rcvNxt -% seq)
+            let availNew = payloadLen - skip
+            let toCopy   = if u32(availNew) < rcvWnd { availNew } else { int(rcvWnd) }
+            var drainedOoo = false
+            if toCopy > 0 {
+                let rxP = net.ensureRxBuf(pool, pm, matchIdx)
+                if rxP == 0 { return false }
+                let ring = pm.sliceMut[byte](rxP, rxCap)
+                for i in 0..toCopy {
+                    ring[int(rxTail +% u32(i)) & rxMask] = frame[payloadOff + skip + i]
+                }
+                var newNxt  = rcvNxt +% u32(toCopy)
+                var newTail = rxTail +% u32(toCopy)
+                if hasExt && net.sockExtPtrRo(matchIdx)[0].rxSackCount != 0 {
+                    drainedOoo = net.rxOooDrainContig(matchIdx, newNxt, newTail, mut &newNxt, mut &newTail)
+                }
+                if true {
+                    let sMut = net.sockPtr(matchIdx)
+                    sMut[0].rxTail = newTail
+                    sMut[0].rcvNxt = newNxt
+                }
+                net.recordEpollNotify(matchIdx)
+                if hasExt && (net.sockExtPtrRo(matchIdx)[0].extFlags & EXT_F_FIN_PEND) != 0 &&
+                   net.sockExtPtrRo(matchIdx)[0].pendingFinSeq == newNxt &&
+                   net.sockPtrRo(matchIdx)[0].state == SOCK_ESTABLISHED {
+                    let curExtF = net.sockExtPtrRo(matchIdx)[0].extFlags
+                    net.sockExtPtr(matchIdx)[0].extFlags = curExtF & ~EXT_F_FIN_PEND
+                    if true {
+                        let sf = net.sockPtr(matchIdx)
+                        sf[0].rcvNxt  = newNxt +% 1
+                        sf[0].peerFin = true
+                        sf[0].state   = SOCK_CLOSE_WAIT
+                    }
+                    needAck = true
+                }
+            }
+            let curTick = net.tick
             let s = net.sockPtr(matchIdx)
-            s[0].rxTail = tail +% u32(toCopy)
-            s[0].rcvNxt = s[0].rcvNxt +% u32(toCopy)
-            net.recordEpollNotify(matchIdx)
-        }
-        let curTick = net.tick
-        let s = net.sockPtr(matchIdx)
-        if s[0].noDelay || s[0].ackPending || payloadLen >= 1024 {
+            if drainedOoo || s[0].noDelay || s[0].ackPending || payloadLen >= 1024 {
+                needAck = true
+            } else if !needAck {
+                s[0].ackPending = true
+                s[0].ackTick    = u16(curTick & 0xffff)
+            }
+        } else {
+            let gap = seq -% rcvNxt
+            if hasExt && gap < rcvWnd {
+                let maxWrite = int(rcvWnd - gap)
+                let toCopy   = if payloadLen < maxWrite { payloadLen } else { maxWrite }
+                if toCopy > 0 {
+                    let oooEnd = seq +% u32(toCopy)
+                    let covIdx = net.rxOooCovered(matchIdx, seq, oooEnd)
+                    if covIdx >= 0 {
+                        if sackPerm {
+                            let extM = net.sockExtPtr(matchIdx)
+                            extM[0].dsackLeft  = seq
+                            extM[0].dsackRight = oooEnd
+                            extM[0].extFlags   = extM[0].extFlags | EXT_F_DSACK_PEND
+                        }
+                        net.rxOooPromote(matchIdx, covIdx)
+                    } else {
+                        let rxP = net.ensureRxBuf(pool, pm, matchIdx)
+                        if rxP != 0 {
+                            let ring = pm.sliceMut[byte](rxP, rxCap)
+                            let baseOff = rxTail +% gap
+                            for i in 0..toCopy {
+                                ring[int(baseOff +% u32(i)) & rxMask] = frame[payloadOff + i]
+                            }
+                            net.rxOooInsert(matchIdx, seq, oooEnd)
+                        }
+                    }
+                }
+            }
             needAck = true
-        } else if !needAck {
-            s[0].ackPending = true
-            s[0].ackTick    = u16(curTick & 0xffff)
         }
     }
+
     if (flags & TCP_FIN) != 0 {
-        let s = net.sockPtr(matchIdx)
-        if s[0].state == SOCK_ESTABLISHED && (seq +% u32(payloadLen)) == s[0].rcvNxt {
-            s[0].rcvNxt  = s[0].rcvNxt +% 1
-            s[0].peerFin = true
-            s[0].state   = SOCK_CLOSE_WAIT
-            needAck = true
-            net.recordEpollNotify(matchIdx)
+        let finSeq = seq +% u32(payloadLen)
+        let st     = net.sockPtrRo(matchIdx)[0].state
+        let curNxt = net.sockPtrRo(matchIdx)[0].rcvNxt
+        if st == SOCK_ESTABLISHED {
+            if finSeq == curNxt {
+                if true {
+                    let s = net.sockPtr(matchIdx)
+                    s[0].rcvNxt  = curNxt +% 1
+                    s[0].peerFin = true
+                    s[0].state   = SOCK_CLOSE_WAIT
+                }
+                needAck = true
+                net.recordEpollNotify(matchIdx)
+            } else if seqGt(finSeq, curNxt) && hasExt {
+                let extM = net.sockExtPtr(matchIdx)
+                extM[0].pendingFinSeq = finSeq
+                extM[0].extFlags      = extM[0].extFlags | EXT_F_FIN_PEND
+            }
         }
     }
-    if needAck {
+    return needAck
+}
+
+fn (net: mut &CoreNet) handleTcpEstablished(
+    pool: mut &pmm.FramePool, pm: arch.PhysMapper, frame: &[byte], tcpOff: int, dataOff: int,
+    matchIdx: int, seq: u32, ack: u32, flags: byte, payloadOff: int, payloadLen: int
+) {
+    let act = net.handleTcpEstAck(pm, frame, tcpOff, dataOff, matchIdx, seq, ack, flags, payloadLen)
+    if (act & u32(0x08)) != 0 {
         net.sockPtr(matchIdx)[0].ackPending = false
-        var empty: [1]byte = [0; 1]
-        let _ = net.sendTcpSegment(pm, matchIdx, TCP_ACK, &empty[0..0])
+        var emptyP: [1]byte = [0; 1]
+        let _ = net.sendTcpSegment(pm, matchIdx, TCP_ACK, &emptyP[0..0])
+        return
+    }
+    if (act & u32(0x02)) != 0 {
+        let _rxm = net.retransmitNextHole(pm, matchIdx, (act & u32(0x04)) != 0)
+    }
+    if (act & u32(0x01)) != 0 {
+        net.txDrain(pm, matchIdx)
+    }
+    if net.handleTcpEstRx(pool, pm, frame, matchIdx, seq, flags, payloadOff, payloadLen) {
+        net.sockPtr(matchIdx)[0].ackPending = false
+        var emptyA: [1]byte = [0; 1]
+        let _ = net.sendTcpSegment(pm, matchIdx, TCP_ACK, &emptyA[0..0])
     }
 }
 
@@ -3646,7 +5073,14 @@ fn (net: mut &CoreNet) handleTcp(
         }
     }
     if matchIdx < 0 {
-        net.handleTcpSyn(pool, pm, frame, srcIp, tcpOff, srcPort, dstPort, seq, flags, fromLw, lwSvcId, lwGen, lwQos, lwEncId)
+        if !fromLw && (flags & TCP_ACK) != 0 && (flags & (TCP_SYN | TCP_RST)) == 0 {
+            let ckIdx = net.handleSynCookieAck4(pool, pm, frame, srcIp, tcpOff, srcPort, dstPort, seq, ack)
+            if ckIdx >= 0 && (payloadLen > 0 || (flags & TCP_FIN) != 0) {
+                net.handleTcpEstablished(pool, pm, frame, tcpOff, dataOff, ckIdx, seq, ack, flags, payloadOff, payloadLen)
+            }
+            return
+        }
+        net.handleTcpSyn(pool, pm, frame, srcIp, tcpOff, dataOff, srcPort, dstPort, seq, flags, fromLw, lwSvcId, lwGen, lwQos, lwEncId)
         return
     }
     let mlw = net.getSockLw(pm, matchIdx)
@@ -3686,6 +5120,10 @@ fn (net: mut &CoreNet) handleTcp(
             }
         }
         if ackNow {
+            if !fromLw {
+                let saOpts = parseTcpOptions(frame, tcpOff, dataOff)
+                net.applySynAckOpts(matchIdx, saOpts, false, seq +% 1)
+            }
             let _ = net.sendTcpSegment(pm, matchIdx, TCP_ACK, &empty[0..0])
             net.recordEpollNotify(matchIdx)
         }
@@ -3724,7 +5162,7 @@ fn (net: mut &CoreNet) handleTcp(
     }
 
     if net.sockPtrRo(matchIdx)[0].state == SOCK_ESTABLISHED || net.sockPtrRo(matchIdx)[0].state == SOCK_CLOSE_WAIT {
-        net.handleTcpEstablished(pool, pm, frame, tcpOff, matchIdx, seq, ack, flags, payloadOff, payloadLen)
+        net.handleTcpEstablished(pool, pm, frame, tcpOff, dataOff, matchIdx, seq, ack, flags, payloadOff, payloadLen)
     }
 }
 
@@ -3991,16 +5429,33 @@ fn (net: mut &CoreNet) handleIcmpv6(
 
 fn (net: mut &CoreNet) handleTcpSyn6(
     pool: mut &pmm.FramePool, pm: arch.PhysMapper, frame: &[byte],
-    srcIp6: Ipv6Addr, dstIp6: Ipv6Addr, tcpOff: int,
+    srcIp6: Ipv6Addr, dstIp6: Ipv6Addr, tcpOff: int, dataOff: int,
     srcPort: u16, dstPort: u16, seq: u32, flags: byte
 ) {
     if (flags & TCP_SYN) == 0 || (flags & TCP_ACK) != 0 { return }
     let listenIdx = net.matchListenV6(dstIp6, dstPort)
     if listenIdx < 0 { return }
+    let opts = parseTcpOptions(frame, tcpOff, dataOff)
+    let thresh = if net.synCookieThreshold != 0 { int(net.synCookieThreshold) } else { int(SYN_COOKIE_THRESHOLD) }
+    if net.synCookiesForce || net.countHalfOpenForListener(listenIdx) >= thresh {
+        let peerMss = if opts.hasMss { opts.mss } else { u16(TCP6_MAX_MSS) }
+        let cookie  = net.makeSynCookie6(srcIp6, dstIp6, srcPort, dstPort, seq, peerMss)
+        let rxSz    = net.sockRxBufSize(listenIdx)
+        let advWin  = if rxSz > 65535 { u16(65535) } else { u16(rxSz) }
+        net.sendStatelessSynAck6(pm, &frame[6..12], dstIp6, srcIp6, dstPort, srcPort, cookie, seq +% 1, advWin)
+        return
+    }
     let childIdx = net.allocSocketV6(pool, pm, SOCK_KIND_TCP)
-    if childIdx < 0 { return }
+    if childIdx < 0 {
+        let peerMss = if opts.hasMss { opts.mss } else { u16(TCP6_MAX_MSS) }
+        let cookie  = net.makeSynCookie6(srcIp6, dstIp6, srcPort, dstPort, seq, peerMss)
+        net.sendStatelessSynAck6(pm, &frame[6..12], dstIp6, srcIp6, dstPort, srcPort, cookie, seq +% 1, u16(65535))
+        return
+    }
     let isn = net.nextTcpIsn()
     let lNoDelay = net.sockPtrRo(listenIdx)[0].noDelay
+    net.inheritListenBufOrders(pool, pm, listenIdx, childIdx)
+    net.applySynOptsToChild(pool, pm, childIdx, opts, true, seq +% 1)
     if true {
         let chExt = net.sockExtPtr(childIdx)
         chExt[0].localIp6  = dstIp6
@@ -4066,7 +5521,14 @@ fn (net: mut &CoreNet) handleTcp6(
         }
     }
     if matchIdx < 0 {
-        net.handleTcpSyn6(pool, pm, frame, srcIp6, dstIp6, tcpOff, srcPort, dstPort, seq, flags)
+        if (flags & TCP_ACK) != 0 && (flags & (TCP_SYN | TCP_RST)) == 0 {
+            let ckIdx = net.handleSynCookieAck6(pool, pm, frame, srcIp6, dstIp6, tcpOff, srcPort, dstPort, seq, ack)
+            if ckIdx >= 0 && (payloadLen > 0 || (flags & TCP_FIN) != 0) {
+                net.handleTcpEstablished(pool, pm, frame, tcpOff, dataOff, ckIdx, seq, ack, flags, payloadOff, payloadLen)
+            }
+            return
+        }
+        net.handleTcpSyn6(pool, pm, frame, srcIp6, dstIp6, tcpOff, dataOff, srcPort, dstPort, seq, flags)
         return
     }
 
@@ -4099,6 +5561,8 @@ fn (net: mut &CoreNet) handleTcp6(
             }
         }
         if ackNow {
+            let saOpts = parseTcpOptions(frame, tcpOff, dataOff)
+            net.applySynAckOpts(matchIdx, saOpts, true, seq +% 1)
             let _ = net.sendTcpSegment(pm, matchIdx, TCP_ACK, &empty[0..0])
             net.recordEpollNotify(matchIdx)
         }
@@ -4137,7 +5601,7 @@ fn (net: mut &CoreNet) handleTcp6(
     }
 
     if net.sockPtrRo(matchIdx)[0].state == SOCK_ESTABLISHED || net.sockPtrRo(matchIdx)[0].state == SOCK_CLOSE_WAIT {
-        net.handleTcpEstablished(pool, pm, frame, tcpOff, matchIdx, seq, ack, flags, payloadOff, payloadLen)
+        net.handleTcpEstablished(pool, pm, frame, tcpOff, dataOff, matchIdx, seq, ack, flags, payloadOff, payloadLen)
     }
 }
 

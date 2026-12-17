@@ -1706,6 +1706,7 @@ fn bspMain(
     if step == 32 { return runStep32(core0, pm) }
     if step == 33 { return runStep33(core0, pm) }
     if step == 34 { return runStep34(core0, pm) }
+    if step == 35 { return runStep35(core0, pm) }
 
     return 999
 }
@@ -3588,11 +3589,11 @@ fn s34TestExtTcp6(
     let _p1 = core0.net.poll(mut &core0.pool, pm)
     if !core0.net.sockPtrRo(extCli)[0].synSent { return 3453 }
     let synLen = s34BridgePopTx(pm, ctrlPhys, txPages, mut &txBuf)
-    if synLen != 74 || s34GetU16BE(&txBuf, 12) != net.ETHERTYPE_IPV6 || txBuf[20] != 6 { return 3454 }
+    if synLen != 94 || s34GetU16BE(&txBuf, 12) != net.ETHERTYPE_IPV6 || txBuf[20] != 6 { return 3454 }
     let cliPort = s34GetU16BE(&txBuf, 54)
     let synSeq  = net.getU32BE(&txBuf, 58)
     if s34GetU16BE(&txBuf, 56) != 8080 || txBuf[67] != 0x02 { return 3455 }
-    if s34FinishCsum(s34OnesComp(u32(net.tcp6PseudoChecksum(slaac, extDst, 20)), &txBuf[54..74])) != 0 {
+    if s34FinishCsum(s34OnesComp(u32(net.tcp6PseudoChecksum(slaac, extDst, 40)), &txBuf[54..94])) != 0 {
         return 3456
     }
 
@@ -3653,7 +3654,7 @@ fn s34TestExtTcp6(
     s34BridgePushRx(pm, ctrlPhys, rxPages, &frame[0..74])
     let _p4 = core0.net.poll(mut &core0.pool, pm)
     let saOutLen = s34BridgePopTx(pm, ctrlPhys, txPages, mut &txBuf)
-    if saOutLen != 74 || txBuf[67] != 0x12 || s34GetU16BE(&txBuf, 54) != 9080 || s34GetU16BE(&txBuf, 56) != 55555 {
+    if saOutLen != 78 || txBuf[67] != 0x12 || s34GetU16BE(&txBuf, 54) != 9080 || s34GetU16BE(&txBuf, 56) != 55555 {
         return 3482
     }
     let srvIsn = net.getU32BE(&txBuf, 58)
@@ -3816,6 +3817,677 @@ fn runStep34(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
     let leakCheck = core0.pool.livePages()
     core0.pool = savedPool
     if leakCheck != baseline { return 3479 }
+    return 0
+}
+
+// =========================================================================
+// Step 35: Stage 3 WAN-Grade TCP (Options, WScale, TS/PAWS, OOO/SACK/DSACK,
+//          Sender SACK Selective Fast Recovery, Stateless SYN Cookies v4/v6)
+// =========================================================================
+
+fn s35WriteEthV4Hdr(
+    buf: mut &[byte],
+    dstMac: &[byte],
+    srcMac: &[byte],
+    srcIp: u32,
+    dstIp: u32,
+    proto: byte,
+    ipPayloadLen: int
+) {
+    for i in 0..6 { buf[i] = dstMac[i]; buf[6 + i] = srcMac[i] }
+    s34PutU16BE(buf, 12, 0x0800)
+    buf[14] = 0x45; buf[15] = 0
+    s34PutU16BE(buf, 16, u16(20 + ipPayloadLen))
+    s34PutU16BE(buf, 18, 1)
+    s34PutU16BE(buf, 20, 0x4000)
+    buf[22] = 64; buf[23] = proto
+    s34PutU16BE(buf, 24, 0)
+    s34PutU32BE(buf, 26, srcIp)
+    s34PutU32BE(buf, 30, dstIp)
+    s34PutU16BE(buf, 24, s34FinishCsum(s34OnesComp(0, &buf[14..34])))
+}
+
+fn s35WriteTcp4Frame(
+    buf: mut &[byte],
+    dstMac: &[byte],
+    srcMac: &[byte],
+    srcIp: u32,
+    dstIp: u32,
+    srcPort: u16,
+    dstPort: u16,
+    seq: u32,
+    ack: u32,
+    flags: byte,
+    win: u16,
+    optBytes: &[byte],
+    payBytes: &[byte]
+): int {
+    let optLen = len(optBytes)
+    let payLen = len(payBytes)
+    let tcpLen = 20 + optLen + payLen
+    let totLen = 34 + tcpLen
+    for i in 0..totLen { buf[i] = 0 }
+    s35WriteEthV4Hdr(buf, dstMac, srcMac, srcIp, dstIp, 6, tcpLen)
+    s34PutU16BE(buf, 34, srcPort)
+    s34PutU16BE(buf, 36, dstPort)
+    s34PutU32BE(buf, 38, seq)
+    s34PutU32BE(buf, 42, ack)
+    buf[46] = byte(((20 + optLen) >> 2) << 4)
+    buf[47] = flags
+    s34PutU16BE(buf, 48, win)
+    for i in 0..optLen { buf[54 + i] = optBytes[i] }
+    for i in 0..payLen { buf[54 + optLen + i] = payBytes[i] }
+    let psum = s34OnesComp(u32(net.tcpPseudoChecksum(srcIp, dstIp, u16(tcpLen))), &buf[34..totLen])
+    s34PutU16BE(buf, 50, s34FinishCsum(psum))
+    return totLen
+}
+
+fn s35BridgePushRx(pm: arch.PhysMapper, ctrlPhys: u64, rxPages: &[u64], frame: &[byte]) {
+    let ctrl = pm.sliceMut[net.NetBridgeCtrl](ctrlPhys, 1)
+    let rxT  = ctrl[0].rxTail
+    let slot = rxT & 15
+    let slotPhys = rxPages[int(slot >> 1)] + u64((slot & 1) * 2048)
+    let flen = len(frame)
+    let lw = pm.sliceMut[u32](slotPhys, 1)
+    lw[0] = u32(flen)
+    let dst = pm.sliceMut[byte](slotPhys + 16, flen)
+    for i in 0..flen { dst[i] = frame[i] }
+    arch.storeReleaseU32(mut &ctrl[0].rxTail, rxT +% 1)
+}
+
+fn s35BridgePopTx(pm: arch.PhysMapper, ctrlPhys: u64, txPages: &[u64], outBuf: mut &[byte]): int {
+    let ctrl = pm.sliceMut[net.NetBridgeCtrl](ctrlPhys, 1)
+    let txT  = arch.loadAcquireU32(&ctrl[0].txTail)
+    let txH  = ctrl[0].txHead
+    if txH == txT { return 0 }
+    let slot = txH & 15
+    let slotPhys = txPages[int(slot >> 1)] + u64((slot & 1) * 2048)
+    let flen = int(pm.sliceMut[u32](slotPhys, 1)[0])
+    let src  = pm.sliceMut[byte](slotPhys + 16, flen)
+    let take = if flen < len(outBuf) { flen } else { len(outBuf) }
+    for i in 0..take { outBuf[i] = src[i] }
+    arch.storeReleaseU32(mut &ctrl[0].txHead, txH +% 1)
+    return flen
+}
+
+fn s35InjectArpReply(
+    core0: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    ctrlPhys: u64,
+    rxPages: &[u64],
+    peerIp: u32,
+    peerMac: &[byte],
+    myMac: &[byte]
+) {
+    var arp: [42]byte = [0; 42]
+    for i in 0..6 {
+        arp[i] = myMac[i]; arp[6 + i] = peerMac[i]
+        arp[22 + i] = peerMac[i]; arp[32 + i] = myMac[i]
+    }
+    s34PutU16BE(mut &arp, 12, 0x0806)
+    s34PutU16BE(mut &arp, 14, 1)
+    s34PutU16BE(mut &arp, 16, 0x0800)
+    arp[18] = 6; arp[19] = 4
+    s34PutU16BE(mut &arp, 20, 2)
+    s34PutU32BE(mut &arp, 28, peerIp)
+    s34PutU32BE(mut &arp, 38, core0.net.guestIp)
+    s35BridgePushRx(pm, ctrlPhys, rxPages, &arp)
+    let _pa = core0.net.poll(mut &core0.pool, pm)
+}
+
+fn s35DrainTxRing(pm: arch.PhysMapper, ctrlPhys: u64, txPages: &[u64]) {
+    var sink: [128]byte = [0; 128]
+    for _k in 0..16 {
+        if s35BridgePopTx(pm, ctrlPhys, txPages, mut &sink) == 0 { break }
+    }
+}
+
+fn s35TestOptsRoundTrip(): i32 {
+    // 1. SYN options: MSS(1400) + SACK_PERM + TS(0x11223344, 0x55667788) + NOP + WScale(20->clamped 14)
+    var buf: [64]byte = [0; 64]
+    buf[20] = 2; buf[21] = 4; s34PutU16BE(mut &buf, 22, 1400)
+    buf[24] = 4; buf[25] = 2
+    buf[26] = 8; buf[27] = 10
+    s34PutU32BE(mut &buf, 28, 0x1122_3344)
+    s34PutU32BE(mut &buf, 32, 0x5566_7788)
+    buf[36] = 1
+    buf[37] = 3; buf[38] = 3; buf[39] = 20
+    let o1 = net.parseTcpOptions(&buf, 0, 40)
+    if !o1.hasMss || o1.mss != 1400 { return 3501 }
+    if !o1.hasSackPerm { return 3502 }
+    if !o1.hasTs || o1.tsVal != 0x1122_3344 || o1.tsEcr != 0x5566_7788 { return 3503 }
+    if !o1.hasWscale || o1.wscale != 14 { return 3504 }
+
+    // 2. SACK option with 3 blocks + TSopt (40B options = 60B TCP header)
+    var buf2: [64]byte = [0; 64]
+    buf2[20] = 1; buf2[21] = 1; buf2[22] = 8; buf2[23] = 10
+    s34PutU32BE(mut &buf2, 24, 9001); s34PutU32BE(mut &buf2, 28, 8002)
+    buf2[32] = 1; buf2[33] = 1; buf2[34] = 5; buf2[35] = 26
+    s34PutU32BE(mut &buf2, 36, 100); s34PutU32BE(mut &buf2, 40, 200)
+    s34PutU32BE(mut &buf2, 44, 300); s34PutU32BE(mut &buf2, 48, 400)
+    s34PutU32BE(mut &buf2, 52, 500); s34PutU32BE(mut &buf2, 56, 600)
+    let o2 = net.parseTcpOptions(&buf2, 0, 60)
+    if !o2.hasTs || o2.tsVal != 9001 || o2.tsEcr != 8002 { return 3505 }
+    if o2.sackCount != 3 || o2.sackLeft[0] != 100 || o2.sackRight[2] != 600 { return 3506 }
+    return 0
+}
+
+fn s35TestWscaleAndTsPaws(
+    core0: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    ctrlPhys: u64,
+    txPages: &[u64],
+    rxPages: &[u64],
+    myMac: &[byte],
+    peerMac: &[byte],
+    peerIp: u32
+): i32 {
+    s35DrainTxRing(pm, ctrlPhys, txPages)
+    let cli = core0.net.allocSocket(mut &core0.pool, pm)
+    if cli < 0 { return 3510 }
+    // Scale both RX and TX buffers to Order-6 = 256 KiB
+    if core0.net.setSockBufSize(mut &core0.pool, pm, cli, false, 262144) != 0 { return 3511 }
+    if core0.net.setSockBufSize(mut &core0.pool, pm, cli, true, 262144) != 0 { return 3512 }
+    if core0.net.sockRxBufSize(cli) != 262144 || core0.net.sockTxBufSize(cli) != 262144 { return 3513 }
+
+    if core0.net.tcpConnect(mut &core0.pool, pm, cli, peerIp, 8080) != 1 { return 3514 }
+    var txBuf: [128]byte = [0; 128]
+    let synLen = s35BridgePopTx(pm, ctrlPhys, txPages, mut &txBuf)
+    if synLen != 74 || txBuf[46] != 0xa0 || txBuf[47] != 0x02 { return 3515 }
+    // RFC 7323 §2.2: SYN window MUST be unscaled (65535 for 256 KiB buffer)
+    if s34GetU16BE(&txBuf, 48) != 65535 { return 3516 }
+    let synOpts = net.parseTcpOptions(&txBuf, 34, 40)
+    if !synOpts.hasMss || synOpts.mss != 1400 || !synOpts.hasSackPerm || !synOpts.hasTs || !synOpts.hasWscale || synOpts.wscale != 4 {
+        return 3517
+    }
+    let cliPort  = s34GetU16BE(&txBuf, 34)
+    let cliIsn   = net.getU32BE(&txBuf, 38)
+    let synTsVal = synOpts.tsVal
+
+    // Peer sends SYN-ACK with WScale=4, SACK-Perm, TS(5000, synTsVal), rawWin=16384
+    var saOpt: [20]byte = [0; 20]
+    saOpt[0] = 2; saOpt[1] = 4; s34PutU16BE(mut &saOpt, 2, 1460)
+    saOpt[4] = 4; saOpt[5] = 2
+    saOpt[6] = 8; saOpt[7] = 10; s34PutU32BE(mut &saOpt, 8, 5000); s34PutU32BE(mut &saOpt, 12, synTsVal)
+    saOpt[16] = 1; saOpt[17] = 3; saOpt[18] = 3; saOpt[19] = 4
+    var frame: [128]byte = [0; 128]
+    var noPay: [1]byte = [0; 1]
+    let saLen = s35WriteTcp4Frame(mut &frame, myMac, peerMac, peerIp, core0.net.guestIp, 8080, cliPort, 0x3000_0001, cliIsn +% 1, 0x12, 16384, &saOpt, &noPay[0..0])
+    s35BridgePushRx(pm, ctrlPhys, rxPages, &frame[0..saLen])
+    let _p1 = core0.net.poll(mut &core0.pool, pm)
+    if core0.net.sockPtrRo(cli)[0].state != net.SOCK_ESTABLISHED { return 3518 }
+    // SYN-ACK window MUST remain unscaled (16384)
+    if core0.net.sockPtrRo(cli)[0].peerWnd != 16384 { return 3519 }
+    // Check outgoing 3rd-handshake ACK: TSopt (12B -> total 66B), TSecr == 5000, scaled window == 262144 >> 4 == 16384
+    let ackLen = s35BridgePopTx(pm, ctrlPhys, txPages, mut &txBuf)
+    if ackLen != 66 || txBuf[46] != 0x80 || s34GetU16BE(&txBuf, 48) != 16384 { return 3520 }
+    let ackOpts = net.parseTcpOptions(&txBuf, 34, 32)
+    if !ackOpts.hasTs || ackOpts.tsEcr != 5000 { return 3521 }
+
+    // Peer sends established ACK with rawWin=16384 -> scaled peerWnd MUST be 16384 << 4 == 262144 (> 64 KiB!)
+    var tsOpt: [12]byte = [0; 12]
+    tsOpt[0] = 1; tsOpt[1] = 1; tsOpt[2] = 8; tsOpt[3] = 10
+    s34PutU32BE(mut &tsOpt, 4, 5010); s34PutU32BE(mut &tsOpt, 8, ackOpts.tsVal)
+    let wLen = s35WriteTcp4Frame(mut &frame, myMac, peerMac, peerIp, core0.net.guestIp, 8080, cliPort, 0x3000_0002, cliIsn +% 1, 0x10, 16384, &tsOpt, &noPay[0..0])
+    s35BridgePushRx(pm, ctrlPhys, rxPages, &frame[0..wLen])
+    let _p2 = core0.net.poll(mut &core0.pool, pm)
+    if core0.net.sockPtrRo(cli)[0].peerWnd != 262144 { return 3522 }
+    if core0.net.sockExtPtrRo(cli)[0].tsRecent != 5010 || core0.net.sockExtPtrRo(cli)[0].lastTsEcr != ackOpts.tsVal {
+        return 3523
+    }
+
+    // PAWS: inject stale wrapped-TS segment (TSval = 4990 < 5010) -> MUST be dropped + dup-ACK emitted
+    s34PutU32BE(mut &tsOpt, 4, 4990)
+    let stalePay: &str = "OLD!"
+    let stLen = s35WriteTcp4Frame(mut &frame, myMac, peerMac, peerIp, core0.net.guestIp, 8080, cliPort, 0x3000_0002, cliIsn +% 1, 0x18, 16384, &tsOpt, stalePay.bytes())
+    s35BridgePushRx(pm, ctrlPhys, rxPages, &frame[0..stLen])
+    let _p3 = core0.net.poll(mut &core0.pool, pm)
+    if core0.net.sockPtrRo(cli)[0].rxTail != core0.net.sockPtrRo(cli)[0].rxHead { return 3524 }
+    let dupLen = s35BridgePopTx(pm, ctrlPhys, txPages, mut &txBuf)
+    if dupLen != 66 || net.getU32BE(&txBuf, 42) != 0x3000_0002 { return 3525 }
+    let dupOpts = net.parseTcpOptions(&txBuf, 34, 32)
+    if !dupOpts.hasTs || dupOpts.tsEcr != 5010 { return 3526 }
+
+    // Valid TS segment (TSval = 5020) -> MUST be accepted and echoed
+    core0.net.sockPtr(cli)[0].noDelay = true
+    s34PutU32BE(mut &tsOpt, 4, 5020)
+    let okPay: &str = "NEW!"
+    let okLen = s35WriteTcp4Frame(mut &frame, myMac, peerMac, peerIp, core0.net.guestIp, 8080, cliPort, 0x3000_0002, cliIsn +% 1, 0x18, 16384, &tsOpt, okPay.bytes())
+    s35BridgePushRx(pm, ctrlPhys, rxPages, &frame[0..okLen])
+    let _p4 = core0.net.poll(mut &core0.pool, pm)
+    var rBuf: [8]byte = [0; 8]
+    if core0.net.tcpRead(pm, cli, mut &rBuf) != 4 || rBuf[0] != 0x4e || rBuf[3] != 0x21 { return 3527 }
+    let a2Len = s35BridgePopTx(pm, ctrlPhys, txPages, mut &txBuf)
+    if a2Len != 66 || net.parseTcpOptions(&txBuf, 34, 32).tsEcr != 5020 { return 3528 }
+
+    core0.net.releaseSocket(mut &core0.pool, pm, cli)
+    s35DrainTxRing(pm, ctrlPhys, txPages)
+    return 0
+}
+
+fn s35TestOooReassemblyAndDsack(
+    core0: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    ctrlPhys: u64,
+    txPages: &[u64],
+    rxPages: &[u64],
+    myMac: &[byte],
+    peerMac: &[byte],
+    peerIp: u32
+): i32 {
+    s35DrainTxRing(pm, ctrlPhys, txPages)
+    let cli = core0.net.allocSocket(mut &core0.pool, pm)
+    if cli < 0 { return 3530 }
+    if core0.net.tcpConnect(mut &core0.pool, pm, cli, peerIp, 8081) != 1 { return 3531 }
+    var txBuf: [128]byte = [0; 128]
+    let _sl = s35BridgePopTx(pm, ctrlPhys, txPages, mut &txBuf)
+    let cliPort = s34GetU16BE(&txBuf, 34)
+    let cliIsn  = net.getU32BE(&txBuf, 38)
+    let synTs   = net.parseTcpOptions(&txBuf, 34, 40).tsVal
+
+    // Negotiate SACK-Perm + TSopt
+    var saOpt: [16]byte = [0; 16]
+    saOpt[0] = 2; saOpt[1] = 4; s34PutU16BE(mut &saOpt, 2, 1460)
+    saOpt[4] = 4; saOpt[5] = 2
+    saOpt[6] = 8; saOpt[7] = 10; s34PutU32BE(mut &saOpt, 8, 7000); s34PutU32BE(mut &saOpt, 12, synTs)
+    var frame: [128]byte = [0; 128]
+    var noPay: [1]byte = [0; 1]
+    let baseSeq: u32 = 0x4000_0001
+    let saLen = s35WriteTcp4Frame(mut &frame, myMac, peerMac, peerIp, core0.net.guestIp, 8081, cliPort, baseSeq -% 1, cliIsn +% 1, 0x12, 32768, &saOpt, &noPay[0..0])
+    s35BridgePushRx(pm, ctrlPhys, rxPages, &frame[0..saLen])
+    let _p0 = core0.net.poll(mut &core0.pool, pm)
+    let _al = s35BridgePopTx(pm, ctrlPhys, txPages, mut &txBuf)
+
+    var tsOpt: [12]byte = [0; 12]
+    tsOpt[0] = 1; tsOpt[1] = 1; tsOpt[2] = 8; tsOpt[3] = 10
+    s34PutU32BE(mut &tsOpt, 4, 7010); s34PutU32BE(mut &tsOpt, 8, synTs)
+
+    // Deliver Seg 2 ("BBBB" @ +4) out of order
+    let s2: &str = "BBBB"
+    let l2 = s35WriteTcp4Frame(mut &frame, myMac, peerMac, peerIp, core0.net.guestIp, 8081, cliPort, baseSeq +% 4, cliIsn +% 1, 0x18, 32768, &tsOpt, s2.bytes())
+    s35BridgePushRx(pm, ctrlPhys, rxPages, &frame[0..l2])
+    let _p1 = core0.net.poll(mut &core0.pool, pm)
+    if core0.net.sockPtrRo(cli)[0].rxTail != core0.net.sockPtrRo(cli)[0].rxHead { return 3532 }
+    let a1Len = s35BridgePopTx(pm, ctrlPhys, txPages, mut &txBuf)
+    let a1Opts = net.parseTcpOptions(&txBuf, 34, a1Len - 34)
+    if net.getU32BE(&txBuf, 42) != baseSeq || a1Opts.sackCount != 1 ||
+       a1Opts.sackLeft[0] != (baseSeq +% 4) || a1Opts.sackRight[0] != (baseSeq +% 8) {
+        return 3533
+    }
+    let liveAfterFirstOoo = core0.pool.livePages()
+
+    // Deliver Seg 4 ("DDDD" @ +12) -> 2 SACK blocks, newest [+12,+16) FIRST!
+    s34PutU32BE(mut &tsOpt, 4, 7011)
+    let s4: &str = "DDDD"
+    let l4 = s35WriteTcp4Frame(mut &frame, myMac, peerMac, peerIp, core0.net.guestIp, 8081, cliPort, baseSeq +% 12, cliIsn +% 1, 0x18, 32768, &tsOpt, s4.bytes())
+    s35BridgePushRx(pm, ctrlPhys, rxPages, &frame[0..l4])
+    let _p2 = core0.net.poll(mut &core0.pool, pm)
+    let a2Len = s35BridgePopTx(pm, ctrlPhys, txPages, mut &txBuf)
+    let a2Opts = net.parseTcpOptions(&txBuf, 34, a2Len - 34)
+    if a2Opts.sackCount != 2 || a2Opts.sackLeft[0] != (baseSeq +% 12) || a2Opts.sackRight[0] != (baseSeq +% 16) ||
+       a2Opts.sackLeft[1] != (baseSeq +% 4) || a2Opts.sackRight[1] != (baseSeq +% 8) {
+        return 3534
+    }
+
+    // Deliver Seg 3 ("CCCC" @ +8) -> coalesces into single SACK block [+4,+16)
+    s34PutU32BE(mut &tsOpt, 4, 7012)
+    let s3: &str = "CCCC"
+    let l3 = s35WriteTcp4Frame(mut &frame, myMac, peerMac, peerIp, core0.net.guestIp, 8081, cliPort, baseSeq +% 8, cliIsn +% 1, 0x18, 32768, &tsOpt, s3.bytes())
+    s35BridgePushRx(pm, ctrlPhys, rxPages, &frame[0..l3])
+    let _p3 = core0.net.poll(mut &core0.pool, pm)
+    let a3Len = s35BridgePopTx(pm, ctrlPhys, txPages, mut &txBuf)
+    let a3Opts = net.parseTcpOptions(&txBuf, 34, a3Len - 34)
+    if a3Opts.sackCount != 1 || a3Opts.sackLeft[0] != (baseSeq +% 4) || a3Opts.sackRight[0] != (baseSeq +% 16) {
+        return 3535
+    }
+
+    // Deliver duplicate of Seg 2 -> DSACK block [+4,+8) FIRST, then [+4,+16)
+    s34PutU32BE(mut &tsOpt, 4, 7013)
+    let l2d = s35WriteTcp4Frame(mut &frame, myMac, peerMac, peerIp, core0.net.guestIp, 8081, cliPort, baseSeq +% 4, cliIsn +% 1, 0x18, 32768, &tsOpt, s2.bytes())
+    s35BridgePushRx(pm, ctrlPhys, rxPages, &frame[0..l2d])
+    let _p4 = core0.net.poll(mut &core0.pool, pm)
+    let a4Len = s35BridgePopTx(pm, ctrlPhys, txPages, mut &txBuf)
+    let a4Opts = net.parseTcpOptions(&txBuf, 34, a4Len - 34)
+    if a4Opts.sackCount != 2 || a4Opts.sackLeft[0] != (baseSeq +% 4) || a4Opts.sackRight[0] != (baseSeq +% 8) ||
+       a4Opts.sackLeft[1] != (baseSeq +% 4) || a4Opts.sackRight[1] != (baseSeq +% 16) {
+        return 3536
+    }
+
+    // Zero extra frame allocations during OOO buffering!
+    if core0.pool.livePages() != liveAfterFirstOoo { return 3537 }
+
+    // Deliver missing Seg 1 ("AAAA" @ +0) -> drains all 16 bytes contiguously with 0 extra copies/frames!
+    s34PutU32BE(mut &tsOpt, 4, 7014)
+    let s1: &str = "AAAA"
+    let l1 = s35WriteTcp4Frame(mut &frame, myMac, peerMac, peerIp, core0.net.guestIp, 8081, cliPort, baseSeq, cliIsn +% 1, 0x18, 32768, &tsOpt, s1.bytes())
+    s35BridgePushRx(pm, ctrlPhys, rxPages, &frame[0..l1])
+    let _p5 = core0.net.poll(mut &core0.pool, pm)
+    if core0.net.sockExtPtrRo(cli)[0].rxSackCount != 0 || core0.net.sockPtrRo(cli)[0].rcvNxt != (baseSeq +% 16) {
+        return 3538
+    }
+    let a5Len = s35BridgePopTx(pm, ctrlPhys, txPages, mut &txBuf)
+    if net.getU32BE(&txBuf, 42) != (baseSeq +% 16) || net.parseTcpOptions(&txBuf, 34, a5Len - 34).sackCount != 0 {
+        return 3539
+    }
+    var outBuf: [16]byte = [0; 16]
+    if core0.net.tcpRead(pm, cli, mut &outBuf) != 16 { return 3540 }
+    if outBuf[0] != 0x41 || outBuf[3] != 0x41 || outBuf[4] != 0x42 || outBuf[8] != 0x43 || outBuf[12] != 0x44 || outBuf[15] != 0x44 {
+        return 3541
+    }
+
+    // Old duplicate Seg 1 -> RFC 2883 DSACK [baseSeq, baseSeq+4)
+    s34PutU32BE(mut &tsOpt, 4, 7015)
+    let l1d = s35WriteTcp4Frame(mut &frame, myMac, peerMac, peerIp, core0.net.guestIp, 8081, cliPort, baseSeq, cliIsn +% 1, 0x18, 32768, &tsOpt, s1.bytes())
+    s35BridgePushRx(pm, ctrlPhys, rxPages, &frame[0..l1d])
+    let _p6 = core0.net.poll(mut &core0.pool, pm)
+    let a6Len = s35BridgePopTx(pm, ctrlPhys, txPages, mut &txBuf)
+    let a6Opts = net.parseTcpOptions(&txBuf, 34, a6Len - 34)
+    if a6Opts.sackCount != 1 || a6Opts.sackLeft[0] != baseSeq || a6Opts.sackRight[0] != (baseSeq +% 4) {
+        return 3542
+    }
+
+    core0.net.releaseSocket(mut &core0.pool, pm, cli)
+    s35DrainTxRing(pm, ctrlPhys, txPages)
+    return 0
+}
+
+fn s35TestSenderSackFastRecovery(
+    core0: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    ctrlPhys: u64,
+    txPages: &[u64],
+    rxPages: &[u64],
+    myMac: &[byte],
+    peerMac: &[byte],
+    peerIp: u32
+): i32 {
+    s35DrainTxRing(pm, ctrlPhys, txPages)
+    let cli = core0.net.allocSocket(mut &core0.pool, pm)
+    if cli < 0 { return 3550 }
+    if core0.net.tcpConnect(mut &core0.pool, pm, cli, peerIp, 8082) != 1 { return 3551 }
+    var txBuf: [1100]byte = [0; 1100]
+    let _sl = s35BridgePopTx(pm, ctrlPhys, txPages, mut &txBuf)
+    let cliPort = s34GetU16BE(&txBuf, 34)
+    let cliIsn  = net.getU32BE(&txBuf, 38)
+    let synTs   = net.parseTcpOptions(&txBuf, 34, 40).tsVal
+
+    // Peer advertises MSS=1012 (so with 12B TSopt, effMss == 1000!), SACK-Perm, TSopt
+    var saOpt: [16]byte = [0; 16]
+    saOpt[0] = 2; saOpt[1] = 4; s34PutU16BE(mut &saOpt, 2, 1012)
+    saOpt[4] = 4; saOpt[5] = 2
+    saOpt[6] = 8; saOpt[7] = 10; s34PutU32BE(mut &saOpt, 8, 9000); s34PutU32BE(mut &saOpt, 12, synTs)
+    var frame: [128]byte = [0; 128]
+    var noPay: [1]byte = [0; 1]
+    let saLen = s35WriteTcp4Frame(mut &frame, myMac, peerMac, peerIp, core0.net.guestIp, 8082, cliPort, 0x6000_0001, cliIsn +% 1, 0x12, 65535, &saOpt, &noPay[0..0])
+    s35BridgePushRx(pm, ctrlPhys, rxPages, &frame[0..saLen])
+    let _p0 = core0.net.poll(mut &core0.pool, pm)
+    let _al = s35BridgePopTx(pm, ctrlPhys, txPages, mut &txBuf)
+
+    // Send 6000 bytes (6 segments of 1000B each, tagged 0x30..0x35)
+    let baseSeq = cliIsn +% 1
+    let scratch = pm.sliceMut[byte](STAGE4_DATA_PHYS, 6000)
+    for seg in 0..6 {
+        for j in 0..1000 { scratch[seg * 1000 + j] = byte(0x30 + seg) }
+    }
+    if core0.net.tcpSendData(mut &core0.pool, pm, cli, &scratch[0..6000]) != 6000 { return 3552 }
+    // Verify 6 segments of 1000B payload (66B hdr + 1000B = 1066B) transmitted
+    for seg in 0..6 {
+        let fl = s35BridgePopTx(pm, ctrlPhys, txPages, mut &txBuf)
+        if fl != 1066 || net.getU32BE(&txBuf, 38) != (baseSeq +% u32(seg * 1000)) { return 3553 }
+    }
+    if s35BridgePopTx(pm, ctrlPhys, txPages, mut &txBuf) != 0 { return 3554 }
+
+    // Simulate dropping Seg 0 ([+0,+1000)) and Seg 3 ([+3000,+4000))
+    // DupACK 1: SACK [+1000,+2000) -> no retransmit yet
+    var dOpt1: [24]byte = [0; 24]
+    dOpt1[0] = 1; dOpt1[1] = 1; dOpt1[2] = 8; dOpt1[3] = 10; s34PutU32BE(mut &dOpt1, 4, 9010); s34PutU32BE(mut &dOpt1, 8, synTs)
+    dOpt1[12] = 1; dOpt1[13] = 1; dOpt1[14] = 5; dOpt1[15] = 10
+    s34PutU32BE(mut &dOpt1, 16, baseSeq +% 1000); s34PutU32BE(mut &dOpt1, 20, baseSeq +% 2000)
+    let dl1 = s35WriteTcp4Frame(mut &frame, myMac, peerMac, peerIp, core0.net.guestIp, 8082, cliPort, 0x6000_0002, baseSeq, 0x10, 65535, &dOpt1, &noPay[0..0])
+    s35BridgePushRx(pm, ctrlPhys, rxPages, &frame[0..dl1])
+    let _p1 = core0.net.poll(mut &core0.pool, pm)
+    if s35BridgePopTx(pm, ctrlPhys, txPages, mut &txBuf) != 0 { return 3555 }
+
+    // DupACK 2: SACK [+1000,+3000) -> no retransmit yet
+    s34PutU32BE(mut &dOpt1, 4, 9011)
+    s34PutU32BE(mut &dOpt1, 20, baseSeq +% 3000)
+    let dl2 = s35WriteTcp4Frame(mut &frame, myMac, peerMac, peerIp, core0.net.guestIp, 8082, cliPort, 0x6000_0002, baseSeq, 0x10, 65535, &dOpt1, &noPay[0..0])
+    s35BridgePushRx(pm, ctrlPhys, rxPages, &frame[0..dl2])
+    let _p2 = core0.net.poll(mut &core0.pool, pm)
+    if s35BridgePopTx(pm, ctrlPhys, txPages, mut &txBuf) != 0 { return 3556 }
+
+    // DupACK 3: SACK [+4000,+5000), [+1000,+3000) -> MUST enter TCP_CA_RECOVERY and retransmit ONLY Seg 0!
+    var dOpt2: [32]byte = [0; 32]
+    dOpt2[0] = 1; dOpt2[1] = 1; dOpt2[2] = 8; dOpt2[3] = 10; s34PutU32BE(mut &dOpt2, 4, 9012); s34PutU32BE(mut &dOpt2, 8, synTs)
+    dOpt2[12] = 1; dOpt2[13] = 1; dOpt2[14] = 5; dOpt2[15] = 18
+    s34PutU32BE(mut &dOpt2, 16, baseSeq +% 4000); s34PutU32BE(mut &dOpt2, 20, baseSeq +% 5000)
+    s34PutU32BE(mut &dOpt2, 24, baseSeq +% 1000); s34PutU32BE(mut &dOpt2, 28, baseSeq +% 3000)
+    let dl3 = s35WriteTcp4Frame(mut &frame, myMac, peerMac, peerIp, core0.net.guestIp, 8082, cliPort, 0x6000_0002, baseSeq, 0x10, 65535, &dOpt2, &noPay[0..0])
+    s35BridgePushRx(pm, ctrlPhys, rxPages, &frame[0..dl3])
+    let _p3 = core0.net.poll(mut &core0.pool, pm)
+    if core0.net.sockExtPtrRo(cli)[0].caState != net.TCP_CA_RECOVERY { return 3557 }
+    let r0Len = s35BridgePopTx(pm, ctrlPhys, txPages, mut &txBuf)
+    if r0Len != 1066 || net.getU32BE(&txBuf, 38) != baseSeq || txBuf[66] != 0x30 { return 3558 }
+    if s35BridgePopTx(pm, ctrlPhys, txPages, mut &txBuf) != 0 { return 3559 }
+
+    // DupACK 4: SACK [+4000,+6000), [+1000,+3000) -> MUST skip SACKed Seg 1 & Seg 2 and selectively retransmit Seg 3!
+    s34PutU32BE(mut &dOpt2, 4, 9013)
+    s34PutU32BE(mut &dOpt2, 20, baseSeq +% 6000)
+    let dl4 = s35WriteTcp4Frame(mut &frame, myMac, peerMac, peerIp, core0.net.guestIp, 8082, cliPort, 0x6000_0002, baseSeq, 0x10, 65535, &dOpt2, &noPay[0..0])
+    s35BridgePushRx(pm, ctrlPhys, rxPages, &frame[0..dl4])
+    let _p4 = core0.net.poll(mut &core0.pool, pm)
+    let r3Len = s35BridgePopTx(pm, ctrlPhys, txPages, mut &txBuf)
+    if r3Len != 1066 || net.getU32BE(&txBuf, 38) != (baseSeq +% 3000) || txBuf[66] != 0x33 { return 3560 }
+    if s35BridgePopTx(pm, ctrlPhys, txPages, mut &txBuf) != 0 { return 3561 }
+
+    // Partial ACK: ack = baseSeq + 3000, SACK [+4000,+6000) -> Seg 3 already retransmitted, NO extra retransmit!
+    s34PutU32BE(mut &dOpt1, 4, 9014)
+    s34PutU32BE(mut &dOpt1, 16, baseSeq +% 4000); s34PutU32BE(mut &dOpt1, 20, baseSeq +% 6000)
+    let pl1 = s35WriteTcp4Frame(mut &frame, myMac, peerMac, peerIp, core0.net.guestIp, 8082, cliPort, 0x6000_0002, baseSeq +% 3000, 0x10, 65535, &dOpt1, &noPay[0..0])
+    s35BridgePushRx(pm, ctrlPhys, rxPages, &frame[0..pl1])
+    let _p5 = core0.net.poll(mut &core0.pool, pm)
+    if core0.net.sockExtPtrRo(cli)[0].caState != net.TCP_CA_RECOVERY { return 3562 }
+    if s35BridgePopTx(pm, ctrlPhys, txPages, mut &txBuf) != 0 { return 3563 }
+
+    // Full ACK: ack = baseSeq + 6000 -> exit TCP_CA_RECOVERY cleanly without waiting for RTO!
+    var tsOnly: [12]byte = [0; 12]
+    tsOnly[0] = 1; tsOnly[1] = 1; tsOnly[2] = 8; tsOnly[3] = 10; s34PutU32BE(mut &tsOnly, 4, 9015); s34PutU32BE(mut &tsOnly, 8, synTs)
+    let fl1 = s35WriteTcp4Frame(mut &frame, myMac, peerMac, peerIp, core0.net.guestIp, 8082, cliPort, 0x6000_0002, baseSeq +% 6000, 0x10, 65535, &tsOnly, &noPay[0..0])
+    s35BridgePushRx(pm, ctrlPhys, rxPages, &frame[0..fl1])
+    let _p6 = core0.net.poll(mut &core0.pool, pm)
+    if core0.net.sockExtPtrRo(cli)[0].caState != net.TCP_CA_OPEN ||
+       core0.net.sockExtPtrRo(cli)[0].dupAckCount != 0 ||
+       core0.net.sockExtPtrRo(cli)[0].sackBlockCount != 0 ||
+       core0.net.sockPtrRo(cli)[0].txTimerActive {
+        return 3564
+    }
+
+    core0.net.releaseSocket(mut &core0.pool, pm, cli)
+    s35DrainTxRing(pm, ctrlPhys, txPages)
+    return 0
+}
+
+fn s35TestSynCookiesV4AndV6(
+    core0: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    ctrlPhys: u64,
+    txPages: &[u64],
+    rxPages: &[u64],
+    myMac: &[byte],
+    peerMac: &[byte],
+    peerIp: u32
+): i32 {
+    s35DrainTxRing(pm, ctrlPhys, txPages)
+    core0.net.synCookiesForce = true
+    var frame: [128]byte = [0; 128]
+    var txBuf: [128]byte = [0; 128]
+    var noPay: [1]byte = [0; 1]
+
+    // --- IPv4 Stateless SYN Cookie ---
+    let srv4 = core0.net.allocSocket(mut &core0.pool, pm)
+    if srv4 < 0 { core0.net.synCookiesForce = false; return 3570 }
+    core0.net.sockPtr(srv4)[0].localPort = u16(8884)
+    core0.net.sockPtr(srv4)[0].state = net.SOCK_LISTEN
+    let activeBefore4 = core0.net.activeCount
+
+    var mssOpt4: [4]byte = [0; 4]
+    mssOpt4[0] = 2; mssOpt4[1] = 4; s34PutU16BE(mut &mssOpt4, 2, 1280)
+    let syn4Len = s35WriteTcp4Frame(mut &frame, myMac, peerMac, peerIp, core0.net.guestIp, 41234, 8884, 0x8100_0001, 0, 0x02, 32768, &mssOpt4, &noPay[0..0])
+    s35BridgePushRx(pm, ctrlPhys, rxPages, &frame[0..syn4Len])
+    let _p1 = core0.net.poll(mut &core0.pool, pm)
+    // Zero SOCK_SYN_RCVD slots allocated!
+    if core0.net.activeCount != activeBefore4 { core0.net.synCookiesForce = false; return 3571 }
+    let sa4Len = s35BridgePopTx(pm, ctrlPhys, txPages, mut &txBuf)
+    if sa4Len != 58 || txBuf[47] != 0x12 || net.getU32BE(&txBuf, 42) != 0x8100_0002 {
+        core0.net.synCookiesForce = false; return 3572
+    }
+    let cookie4 = net.getU32BE(&txBuf, 38)
+
+    // Forged ACK -> MUST be rejected (0 sockets allocated!)
+    let badAck4 = s35WriteTcp4Frame(mut &frame, myMac, peerMac, peerIp, core0.net.guestIp, 41234, 8884, 0x8100_0002, cookie4 +% 2, 0x10, 32768, &noPay[0..0], &noPay[0..0])
+    s35BridgePushRx(pm, ctrlPhys, rxPages, &frame[0..badAck4])
+    let _p2 = core0.net.poll(mut &core0.pool, pm)
+    if core0.net.activeCount != activeBefore4 || core0.net.findReadyChild(srv4) >= 0 {
+        core0.net.synCookiesForce = false; return 3573
+    }
+
+    // Valid ACK -> MUST allocate SOCK_ESTABLISHED child with decoded MSS=1280
+    let okAck4 = s35WriteTcp4Frame(mut &frame, myMac, peerMac, peerIp, core0.net.guestIp, 41234, 8884, 0x8100_0002, cookie4 +% 1, 0x10, 32768, &noPay[0..0], &noPay[0..0])
+    s35BridgePushRx(pm, ctrlPhys, rxPages, &frame[0..okAck4])
+    let _p3 = core0.net.poll(mut &core0.pool, pm)
+    let ch4 = core0.net.findReadyChild(srv4)
+    if ch4 < 0 || core0.net.sockPtrRo(ch4)[0].state != net.SOCK_ESTABLISHED ||
+       core0.net.sockExtPtrRo(ch4)[0].peerMss != 1280 ||
+       (core0.net.sockExtPtrRo(ch4)[0].extFlags & net.EXT_F_SYN_COOKIE) == 0 {
+        core0.net.synCookiesForce = false; return 3574
+    }
+    core0.net.sockPtr(ch4)[0].accepted = true
+    core0.net.releaseSocket(mut &core0.pool, pm, ch4)
+    core0.net.releaseSocket(mut &core0.pool, pm, srv4)
+    s35DrainTxRing(pm, ctrlPhys, txPages)
+
+    // --- IPv6 Stateless SYN Cookie ---
+    let srv6 = core0.net.allocSocketV6(mut &core0.pool, pm, net.SOCK_KIND_TCP)
+    if srv6 < 0 { core0.net.synCookiesForce = false; return 3575 }
+    if core0.net.bindSocket6(mut &core0.pool, pm, srv6, net.ipv6Zero(), 8886) != 0 {
+        core0.net.synCookiesForce = false; return 3576
+    }
+    core0.net.sockPtr(srv6)[0].state = net.SOCK_LISTEN
+    let activeBefore6 = core0.net.activeCount
+    let peerIp6 = net.ipv6FromU64BE(0x2001_0db8_abcd_0001, 0x99)
+    let dstIp6  = core0.net.guestIp6
+
+    // IPv6 SYN with MSS=1220 (total 78B)
+    for i in 0..78 { frame[i] = 0 }
+    s34WriteEthV6Hdr(mut &frame[0..78], myMac, peerMac, peerIp6, dstIp6, 6, 24, 64)
+    s34PutU16BE(mut &frame[0..78], 54, 41236)
+    s34PutU16BE(mut &frame[0..78], 56, 8886)
+    s34PutU32BE(mut &frame[0..78], 58, 0x9200_0001)
+    frame[66] = 0x60; frame[67] = 0x02
+    s34PutU16BE(mut &frame[0..78], 68, 32768)
+    frame[74] = 2; frame[75] = 4; s34PutU16BE(mut &frame[0..78], 76, 1220)
+    s35BridgePushRx(pm, ctrlPhys, rxPages, &frame[0..78])
+    let _p4 = core0.net.poll(mut &core0.pool, pm)
+    if core0.net.activeCount != activeBefore6 { core0.net.synCookiesForce = false; return 3577 }
+    let sa6Len = s35BridgePopTx(pm, ctrlPhys, txPages, mut &txBuf)
+    if sa6Len != 78 || txBuf[67] != 0x12 || net.getU32BE(&txBuf, 62) != 0x9200_0002 {
+        core0.net.synCookiesForce = false; return 3578
+    }
+    let cookie6 = net.getU32BE(&txBuf, 58)
+
+    // Forged IPv6 ACK -> rejected
+    for i in 0..74 { frame[i] = 0 }
+    s34WriteEthV6Hdr(mut &frame[0..74], myMac, peerMac, peerIp6, dstIp6, 6, 20, 64)
+    s34PutU16BE(mut &frame[0..74], 54, 41236)
+    s34PutU16BE(mut &frame[0..74], 56, 8886)
+    s34PutU32BE(mut &frame[0..74], 58, 0x9200_0002)
+    s34PutU32BE(mut &frame[0..74], 62, cookie6 +% 5)
+    frame[66] = 0x50; frame[67] = 0x10
+    s34PutU16BE(mut &frame[0..74], 68, 32768)
+    s35BridgePushRx(pm, ctrlPhys, rxPages, &frame[0..74])
+    let _p5 = core0.net.poll(mut &core0.pool, pm)
+    if core0.net.activeCount != activeBefore6 || core0.net.findReadyChild(srv6) >= 0 {
+        core0.net.synCookiesForce = false; return 3579
+    }
+
+    // Valid IPv6 ACK with piggybacked "hi" payload -> SOCK_ESTABLISHED + readable data!
+    for i in 0..76 { frame[i] = 0 }
+    s34WriteEthV6Hdr(mut &frame[0..76], myMac, peerMac, peerIp6, dstIp6, 6, 22, 64)
+    s34PutU16BE(mut &frame[0..76], 54, 41236)
+    s34PutU16BE(mut &frame[0..76], 56, 8886)
+    s34PutU32BE(mut &frame[0..76], 58, 0x9200_0002)
+    s34PutU32BE(mut &frame[0..76], 62, cookie6 +% 1)
+    frame[66] = 0x50; frame[67] = 0x18
+    s34PutU16BE(mut &frame[0..76], 68, 32768)
+    frame[74] = 0x68; frame[75] = 0x69
+    s35BridgePushRx(pm, ctrlPhys, rxPages, &frame[0..76])
+    let _p6 = core0.net.poll(mut &core0.pool, pm)
+    let ch6 = core0.net.findReadyChild(srv6)
+    if ch6 < 0 || !core0.net.isIpv6Wire(ch6) || core0.net.sockPtrRo(ch6)[0].state != net.SOCK_ESTABLISHED ||
+       core0.net.sockExtPtrRo(ch6)[0].peerMss != 1220 {
+        core0.net.synCookiesForce = false; return 3580
+    }
+    var r6: [4]byte = [0; 4]
+    if core0.net.tcpRead(pm, ch6, mut &r6) != 2 || r6[0] != 0x68 || r6[1] != 0x69 {
+        core0.net.synCookiesForce = false; return 3581
+    }
+    core0.net.sockPtr(ch6)[0].accepted = true
+    core0.net.releaseSocket(mut &core0.pool, pm, ch6)
+    core0.net.releaseSocket(mut &core0.pool, pm, srv6)
+    core0.net.synCookiesForce = false
+    s35DrainTxRing(pm, ctrlPhys, txPages)
+    return 0
+}
+
+fn runStep35(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
+    let r0 = s35TestOptsRoundTrip()
+    if r0 != 0 { return r0 }
+
+    let savedPool = core0.pool
+    var netPool = pmm.FramePool.init(savedPool.bumpNext, savedPool.bumpEnd)
+    netPool.enableCow(pm)
+    if netPool.refBase == 0 { return 3500 }
+    core0.pool = netPool
+    let baseline = core0.pool.livePages()
+
+    let ctrlPhys = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 3507 } }
+    var txPages: [8]u64 = [0; 8]
+    var rxPages: [8]u64 = [0; 8]
+    for i in 0..8 {
+        txPages[i] = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 3508 } }
+        rxPages[i] = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 3508 } }
+    }
+    var myMac: [6]byte = [0; 6]
+    myMac[0] = 0x52; myMac[1] = 0x54; myMac[2] = 0x00; myMac[3] = 0x12; myMac[4] = 0x34; myMac[5] = 0x56
+    var peerMac: [6]byte = [0; 6]
+    peerMac[0] = 0xaa; peerMac[1] = 0xbb; peerMac[2] = 0xcc; peerMac[3] = 0x00; peerMac[4] = 0x00; peerMac[5] = 0x35
+    let peerIp: u32 = 0x0a00_0235 // 10.0.2.53 (same subnet as 10.0.2.15/24)
+
+    core0.net.initIpv6Defaults()
+    core0.net.attachBridge(mut &core0.pool, pm, 0, 1, ctrlPhys, &txPages, &rxPages, 8, 16, 1500, &myMac)
+    s35InjectArpReply(core0, pm, ctrlPhys, &rxPages, peerIp, &peerMac, &myMac)
+
+    let r1 = s35TestWscaleAndTsPaws(core0, pm, ctrlPhys, &txPages, &rxPages, &myMac, &peerMac, peerIp)
+    if r1 != 0 { return r1 }
+    let r2 = s35TestOooReassemblyAndDsack(core0, pm, ctrlPhys, &txPages, &rxPages, &myMac, &peerMac, peerIp)
+    if r2 != 0 { return r2 }
+    let r3 = s35TestSenderSackFastRecovery(core0, pm, ctrlPhys, &txPages, &rxPages, &myMac, &peerMac, peerIp)
+    if r3 != 0 { return r3 }
+    let r4 = s35TestSynCookiesV4AndV6(core0, pm, ctrlPhys, &txPages, &rxPages, &myMac, &peerMac, peerIp)
+    if r4 != 0 { return r4 }
+
+    core0.net.detachBridge(mut &core0.pool, pm)
+    core0.pool.freeFrame(pm, ctrlPhys)
+    for i in 0..8 {
+        core0.pool.freeFrame(pm, txPages[i])
+        core0.pool.freeFrame(pm, rxPages[i])
+    }
+    if core0.net.activeCount != 0 || core0.net.sockExtActiveCount != 0 || core0.net.sockExtDirPhys != 0 {
+        return 3590
+    }
+    let leakCheck = core0.pool.livePages()
+    core0.pool = savedPool
+    if leakCheck != baseline { return 3591 }
     return 0
 }
 """
@@ -4369,6 +5041,13 @@ int main(int argc, char **argv) {
                  (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
     if (rc != 0) { fprintf(stderr, "Step 34 (IPv6 Core Stack & SockExt) failed rc=%d\\n", rc); return 1; }
     printf("PASS Stage 1 IPv6 Host: addr helpers, v6/ICMPv6 csums, RS/RA SLAAC, Echo, NS->NA, ::1 & dual-stack TCP/UDP, V6ONLY, ext TCP6 handshake, 520-sock SockExt slab (sizeof==256, 0 leaked frames)\\n");
+
+    /* ---- Step 35: Stage 3 WAN TCP (Options, WScale >64K, TS/PAWS, Zero-Copy OOO/SACK/DSACK, SACK Fast Recovery, SYN Cookies v4/v6) ---- */
+    rc = bspMain(35, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                 hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                 (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+    if (rc != 0) { fprintf(stderr, "Step 35 (WAN TCP Options/WScale/SACK/OOO/SYN Cookies) failed rc=%d\\n", rc); return 1; }
+    printf("PASS Stage 3 WAN TCP Host: opts round-trip, WScale 256KiB, TS/PAWS, zero-copy OOO/SACK/DSACK, SACK selective fast recovery (2/6 holes), SYN cookies v4+v6 (0 leaked frames)\\n");
 
     /* ---- Step 7: Verify rt_kernel_panic fires on bounds trap in child ---- */
     fflush(stdout);
