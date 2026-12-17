@@ -12,6 +12,7 @@
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define CHECK(cond, msg)                                                                  \
@@ -764,6 +765,172 @@ static void test_netlink_rtnetlink(void) {
            bound.nl_pid, v6_global_str, v6_gw_str);
 }
 
+static uint16_t icmp_be16(const uint8_t *p) {
+    return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
+}
+
+static void put_be16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v >> 8);
+    p[1] = (uint8_t)(v & 0xff);
+}
+
+static void test_icmp_and_icmpv6_ping(void) {
+    // 1. IPv4 SOCK_RAW ICMP ping to 127.0.0.1 AND live external QEMU gateway 10.0.2.2
+    int raw4 = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP);
+    CHECK(raw4 >= 0, "socket AF_INET SOCK_RAW IPPROTO_ICMP");
+    int optv = 0;
+    socklen_t optl = sizeof(optv);
+    CHECK(getsockopt(raw4, SOL_SOCKET, SO_TYPE, &optv, &optl) == 0 && optv == SOCK_RAW, "raw4 SO_TYPE");
+    optl = sizeof(optv);
+    CHECK(getsockopt(raw4, SOL_SOCKET, SO_PROTOCOL, &optv, &optl) == 0 && optv == IPPROTO_ICMP, "raw4 SO_PROTOCOL");
+
+    uint8_t req[24];
+    memset(req, 0, sizeof(req));
+    req[0] = 8; req[1] = 0;
+    put_be16(req + 4, 0x1122);
+    put_be16(req + 6, 1);
+    memcpy(req + 8, "LEXPING4_LO_TEST", 16);
+
+    struct sockaddr_in dst4;
+    memset(&dst4, 0, sizeof(dst4));
+    dst4.sin_family = AF_INET;
+    dst4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(sendto(raw4, req, sizeof(req), 0, (struct sockaddr *)&dst4, sizeof(dst4)) == (ssize_t)sizeof(req),
+          "raw4 sendto 127.0.0.1");
+
+    struct pollfd pfd = { .fd = raw4, .events = POLLIN | POLLOUT, .revents = 0 };
+    CHECK(poll(&pfd, 1, 1000) == 1 && (pfd.revents & POLLIN) != 0 && (pfd.revents & POLLOUT) != 0,
+          "raw4 poll loopback");
+
+    uint8_t rbuf[128];
+    struct sockaddr_in from4;
+    socklen_t flen4 = sizeof(from4);
+    memset(&from4, 0, sizeof(from4));
+    ssize_t n = recvfrom(raw4, rbuf, sizeof(rbuf), 0, (struct sockaddr *)&from4, &flen4);
+    CHECK(n == 44 && from4.sin_family == AF_INET && ntohl(from4.sin_addr.s_addr) == INADDR_LOOPBACK,
+          "raw4 recvfrom 127.0.0.1 len/src");
+    CHECK(rbuf[0] == 0x45 && rbuf[9] == IPPROTO_ICMP, "raw4 20B IPv4 header");
+    CHECK(rbuf[20] == 0 && rbuf[21] == 0 && icmp_be16(rbuf + 24) == 0x1122 && icmp_be16(rbuf + 26) == 1,
+          "raw4 loopback Echo Reply hdr");
+    CHECK(memcmp(rbuf + 28, "LEXPING4_LO_TEST", 16) == 0, "raw4 loopback payload");
+
+    // Live external ICMP Echo to QEMU SLIRP gateway 10.0.2.2 over VirtIO-net
+    put_be16(req + 4, 0x3344);
+    put_be16(req + 6, 2);
+    memcpy(req + 8, "LEXPING4_GW_TEST", 16);
+    dst4.sin_addr.s_addr = htonl(0x0a000202u); // 10.0.2.2
+    CHECK(sendto(raw4, req, sizeof(req), 0, (struct sockaddr *)&dst4, sizeof(dst4)) == (ssize_t)sizeof(req),
+          "raw4 sendto 10.0.2.2");
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    CHECK(poll(&pfd, 1, 3000) == 1 && (pfd.revents & POLLIN) != 0, "raw4 poll 10.0.2.2 reply");
+    flen4 = sizeof(from4);
+    n = recvfrom(raw4, rbuf, sizeof(rbuf), 0, (struct sockaddr *)&from4, &flen4);
+    CHECK(n == 44 && ntohl(from4.sin_addr.s_addr) == 0x0a000202u, "raw4 recvfrom 10.0.2.2 len/src");
+    CHECK(rbuf[0] == 0x45 && rbuf[9] == IPPROTO_ICMP && rbuf[20] == 0 && rbuf[21] == 0, "raw4 gw Echo Reply");
+    CHECK(icmp_be16(rbuf + 24) == 0x3344 && icmp_be16(rbuf + 26) == 2 &&
+          memcmp(rbuf + 28, "LEXPING4_GW_TEST", 16) == 0, "raw4 gw id/seq/payload");
+    close(raw4);
+
+    // 2. IPv4 SOCK_DGRAM unprivileged ping to 127.0.0.1 + getsockname ICMP ID
+    int dg4 = socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP);
+    CHECK(dg4 >= 0, "socket AF_INET SOCK_DGRAM IPPROTO_ICMP");
+    put_be16(req + 4, 0xdead);
+    put_be16(req + 6, 5);
+    memcpy(req + 8, "LEXDGRAM4_PING!!", 16);
+    dst4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(sendto(dg4, req, sizeof(req), 0, (struct sockaddr *)&dst4, sizeof(dst4)) == (ssize_t)sizeof(req),
+          "dg4 sendto 127.0.0.1");
+    struct sockaddr_in bound4;
+    socklen_t blen4 = sizeof(bound4);
+    memset(&bound4, 0, sizeof(bound4));
+    CHECK(getsockname(dg4, (struct sockaddr *)&bound4, &blen4) == 0 && ntohs(bound4.sin_port) != 0,
+          "dg4 getsockname assigned ICMP id");
+    uint16_t dg4_id = ntohs(bound4.sin_port);
+    flen4 = sizeof(from4);
+    n = recvfrom(dg4, rbuf, sizeof(rbuf), 0, (struct sockaddr *)&from4, &flen4);
+    CHECK(n == 24 && rbuf[0] == 0 && rbuf[1] == 0 && icmp_be16(rbuf + 4) == dg4_id && icmp_be16(rbuf + 6) == 5,
+          "dg4 recvfrom Echo Reply without IPv4 hdr + kernel ID");
+    CHECK(memcmp(rbuf + 8, "LEXDGRAM4_PING!!", 16) == 0, "dg4 payload");
+    close(dg4);
+
+    // 3. IPv6 SOCK_RAW & SOCK_DGRAM ICMPv6 ping to ::1 + poll()
+    int raw6 = socket(AF_INET6, SOCK_RAW, IPPROTO_ICMPV6);
+    CHECK(raw6 >= 0, "socket AF_INET6 SOCK_RAW IPPROTO_ICMPV6");
+    req[0] = 128; req[1] = 0; // ICMPv6 Echo Request
+    put_be16(req + 4, 0x5566);
+    put_be16(req + 6, 3);
+    memcpy(req + 8, "LEXPING6_RAW_LO!", 16);
+    struct sockaddr_in6 dst6;
+    memset(&dst6, 0, sizeof(dst6));
+    dst6.sin6_family = AF_INET6;
+    dst6.sin6_addr = in6addr_loopback;
+    CHECK(sendto(raw6, req, sizeof(req), 0, (struct sockaddr *)&dst6, sizeof(dst6)) == (ssize_t)sizeof(req),
+          "raw6 sendto ::1");
+    pfd.fd = raw6; pfd.revents = 0;
+    CHECK(poll(&pfd, 1, 1000) == 1 && (pfd.revents & POLLIN) != 0, "raw6 poll ::1");
+    struct sockaddr_in6 from6;
+    socklen_t flen6 = sizeof(from6);
+    n = recvfrom(raw6, rbuf, sizeof(rbuf), 0, (struct sockaddr *)&from6, &flen6);
+    CHECK(n == 24 && is_v6_loopback(&from6.sin6_addr) && rbuf[0] == 129 && rbuf[1] == 0 &&
+          icmp_be16(rbuf + 4) == 0x5566 && icmp_be16(rbuf + 6) == 3 &&
+          memcmp(rbuf + 8, "LEXPING6_RAW_LO!", 16) == 0, "raw6 ::1 Echo Reply");
+    close(raw6);
+
+    int dg6 = socket(AF_INET6, SOCK_DGRAM, IPPROTO_ICMPV6);
+    CHECK(dg6 >= 0, "socket AF_INET6 SOCK_DGRAM IPPROTO_ICMPV6");
+    put_be16(req + 4, 0xbeef);
+    put_be16(req + 6, 4);
+    memcpy(req + 8, "LEXDGRAM6_PING!!", 16);
+    CHECK(sendto(dg6, req, sizeof(req), 0, (struct sockaddr *)&dst6, sizeof(dst6)) == (ssize_t)sizeof(req),
+          "dg6 sendto ::1");
+    struct sockaddr_in6 bound6;
+    socklen_t blen6 = sizeof(bound6);
+    memset(&bound6, 0, sizeof(bound6));
+    CHECK(getsockname(dg6, (struct sockaddr *)&bound6, &blen6) == 0 && ntohs(bound6.sin6_port) != 0,
+          "dg6 getsockname assigned ICMPv6 id");
+    uint16_t dg6_id = ntohs(bound6.sin6_port);
+    flen6 = sizeof(from6);
+    n = recvfrom(dg6, rbuf, sizeof(rbuf), 0, (struct sockaddr *)&from6, &flen6);
+    CHECK(n == 24 && is_v6_loopback(&from6.sin6_addr) && rbuf[0] == 129 && rbuf[1] == 0 &&
+          icmp_be16(rbuf + 4) == dg6_id && icmp_be16(rbuf + 6) == 4 &&
+          memcmp(rbuf + 8, "LEXDGRAM6_PING!!", 16) == 0, "dg6 ::1 Echo Reply + kernel ID");
+    close(dg6);
+
+    // 4. Non-root child: SOCK_RAW -> EPERM, unprivileged SOCK_DGRAM ICMP/ICMPv6 ping -> OK!
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork non-root ping check");
+    if (pid == 0) {
+        CHECK(setuid(1000) == 0, "child setuid(1000)");
+        int r4 = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP);
+        CHECK(r4 < 0 && errno == EPERM, "non-root AF_INET SOCK_RAW EPERM");
+        int r6 = socket(AF_INET6, SOCK_RAW, IPPROTO_ICMPV6);
+        CHECK(r6 < 0 && errno == EPERM, "non-root AF_INET6 SOCK_RAW EPERM");
+
+        int u4 = socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP);
+        CHECK(u4 >= 0, "non-root SOCK_DGRAM IPPROTO_ICMP");
+        req[0] = 8; req[1] = 0; put_be16(req + 6, 9);
+        CHECK(sendto(u4, req, sizeof(req), 0, (struct sockaddr *)&dst4, sizeof(dst4)) == (ssize_t)sizeof(req),
+              "non-root dg4 sendto");
+        CHECK(recvfrom(u4, rbuf, sizeof(rbuf), 0, NULL, NULL) == 24 && rbuf[0] == 0, "non-root dg4 recvfrom");
+        close(u4);
+
+        int u6 = socket(AF_INET6, SOCK_DGRAM, IPPROTO_ICMPV6);
+        CHECK(u6 >= 0, "non-root SOCK_DGRAM IPPROTO_ICMPV6");
+        req[0] = 128; req[1] = 0; put_be16(req + 6, 10);
+        CHECK(sendto(u6, req, sizeof(req), 0, (struct sockaddr *)&dst6, sizeof(dst6)) == (ssize_t)sizeof(req),
+              "non-root dg6 sendto");
+        CHECK(recvfrom(u6, rbuf, sizeof(rbuf), 0, NULL, NULL) == 24 && rbuf[0] == 129, "non-root dg6 recvfrom");
+        close(u6);
+        _exit(0);
+    }
+    int st = 0;
+    CHECK(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0, "non-root child exit 0");
+
+    printf("[ipv6_test] PASS Test 8: ICMP/ICMPv6 SOCK_RAW (127.0.0.1 + live 10.0.2.2 + ::1) & unprivileged SOCK_DGRAM ping (id4=%u id6=%u, non-root SOCK_RAW=EPERM)\n",
+           dg4_id, dg6_id);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     test_native_v6_loopback_and_sockopts();
@@ -772,6 +939,7 @@ int main(void) {
     test_cross_core_v6_and_epoll();
     test_tcp_info_cubic_and_bufs();
     test_netlink_rtnetlink();
+    test_icmp_and_icmpv6_ping();
     printf("GATE IPV6 PASS: AF_INET6 + dual-stack + V6ONLY + UDP6 + 2-vCPU cross-core epoll OK\n");
     return 0;
 }

@@ -29,6 +29,7 @@ pub const SOCK_KIND_TCP: byte     = 1
 pub const SOCK_KIND_UDP: byte     = 2
 pub const SOCK_KIND_UNIX: byte    = 3
 pub const SOCK_KIND_NETLINK: byte = 4
+pub const SOCK_KIND_RAW: byte     = 5
 
 pub const SOCK_FREE: byte        = 0
 pub const SOCK_UNBOUND: byte     = 1
@@ -43,7 +44,7 @@ pub const SOCK_SYN_SENT: byte    = 8
 const ETHERTYPE_ARP: u16  = 0x0806
 const ETHERTYPE_IPV4: u16 = 0x0800
 pub const ETHERTYPE_IPV6: u16 = 0x86dd
-const IP_PROTO_ICMP: byte = 1
+pub const IP_PROTO_ICMP: byte = 1
 const IP_PROTO_TCP: byte  = 6
 const IP_PROTO_UDP: byte  = 17
 pub const IP_PROTO_ICMPV6: byte = 58
@@ -3998,13 +3999,19 @@ fn (net: mut &CoreNet) handleArp(pm: arch.PhysMapper, frame: &[byte]) {
 }
 
 fn (net: mut &CoreNet) handleIcmp(
+    pool: mut &pmm.FramePool,
     pm: arch.PhysMapper,
     frame: &[byte],
     srcIp: u32,
+    dstIp: u32,
     ipOff: int,
     icmpLen: int
 ) {
-    if icmpLen < 8 || 34 + icmpLen > 1514 {
+    if icmpLen < 8 || ipOff + icmpLen > len(frame) {
+        return
+    }
+    net.deliverRawIcmp4(pool, pm, srcIp, dstIp, &frame[14..ipOff], &frame[ipOff..(ipOff + icmpLen)])
+    if 34 + icmpLen > 1514 {
         return
     }
     if frame[ipOff] != 8 || frame[ipOff + 1] != 0 {
@@ -5641,7 +5648,7 @@ fn (net: mut &CoreNet) handleIpv4(pool: mut &pmm.FramePool, pm: arch.PhysMapper,
     let ipPayloadLen = totalLen - ihl
 
     if proto == IP_PROTO_ICMP {
-        net.handleIcmp(pm, frame, srcIp, ipPayloadOff, ipPayloadLen)
+        net.handleIcmp(pool, pm, frame, srcIp, dstIp, ipPayloadOff, ipPayloadLen)
     } else if proto == IP_PROTO_TCP {
         net.handleTcp(pool, pm, frame, srcIp, ipPayloadOff, ipPayloadLen, false, 0, 0, 0, 0)
     } else if proto == IP_PROTO_UDP {
@@ -5664,6 +5671,7 @@ fn (net: mut &CoreNet) handleIpv4(pool: mut &pmm.FramePool, pm: arch.PhysMapper,
 }
 
 fn (net: mut &CoreNet) handleIcmpv6(
+    pool: mut &pmm.FramePool,
     pm: arch.PhysMapper,
     frame: &[byte],
     srcIp6: Ipv6Addr,
@@ -5672,7 +5680,8 @@ fn (net: mut &CoreNet) handleIcmpv6(
     icmpOff: int,
     icmpLen: int
 ) {
-    if icmpLen < 8 { return }
+    if icmpLen < 8 || icmpOff + icmpLen > len(frame) { return }
+    net.deliverRawIcmp6(pool, pm, srcIp6, dstIp6, &frame[icmpOff..(icmpOff + icmpLen)])
     let icmpType = frame[icmpOff]
     let icmpCode = frame[icmpOff + 1]
 
@@ -6083,7 +6092,7 @@ fn (net: mut &CoreNet) handleIpv6(pool: mut &pmm.FramePool, pm: arch.PhysMapper,
     }
 
     if nextHdr == IP_PROTO_ICMPV6 {
-        net.handleIcmpv6(pm, frame, srcIp6, dstIp6, hopLimit, payOff, remLen)
+        net.handleIcmpv6(pool, pm, frame, srcIp6, dstIp6, hopLimit, payOff, remLen)
     } else if nextHdr == IP_PROTO_TCP {
         if !dstIp6.isMulticast() {
             net.handleTcp6(pool, pm, frame, srcIp6, dstIp6, payOff, remLen)
@@ -7002,4 +7011,409 @@ pub fn (net: mut &CoreNet) netlinkRecv(
         net.sockPtr(sockIdx)[0].rxHead = cur
     }
     return i32(fullRet)
+}
+
+// =========================================================================
+// Stage 6: SOCK_RAW & Unprivileged SOCK_DGRAM ICMP / ICMPv6 Ping Sockets
+// =========================================================================
+
+pub const RAW_REC_HDR_LEN: u32 = 24
+
+fn (net: mut &CoreNet) rawEnqueueParts(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    sockIdx: int,
+    srcIp4: u32,
+    srcIp6: Ipv6Addr,
+    part1: &[byte],
+    part2: &[byte]
+): bool {
+    let pktLen = len(part1) + len(part2)
+    if pktLen <= 0 || pktLen > 2048 { return false }
+    let rxP = net.ensureRxBuf(pool, pm, sockIdx)
+    if rxP == 0 { return false }
+    let ro = net.sockPtrRo(sockIdx)[0]
+    let used = ro.rxTail -% ro.rxHead
+    let need = RAW_REC_HDR_LEN + u32(pktLen)
+    if used + need > u32(SOCK_BUF_SIZE) { return false }
+    var hdr: [24]byte = [0; 24]
+    nlPutU32LE(mut &hdr, 0, u32(pktLen))
+    nlPutU32LE(mut &hdr, 4, srcIp4)
+    for i in 0..16 { hdr[8 + i] = srcIp6.b[i] }
+    nlRingWrite(pm, rxP, ro.rxTail, &hdr)
+    if len(part1) > 0 {
+        nlRingWrite(pm, rxP, ro.rxTail +% RAW_REC_HDR_LEN, part1)
+    }
+    if len(part2) > 0 {
+        nlRingWrite(pm, rxP, ro.rxTail +% RAW_REC_HDR_LEN +% u32(len(part1)), part2)
+    }
+    net.sockPtr(sockIdx)[0].rxTail = ro.rxTail +% need
+    net.recordEpollNotify(sockIdx)
+    return true
+}
+
+pub fn rawPeekRecHdr(
+    pm: arch.PhysMapper,
+    rxPhys: u64,
+    pos: u32,
+    outPktLen: mut &u32,
+    outSrcIp4: mut &u32,
+    outSrcIp6: mut &Ipv6Addr
+) {
+    var hdr: [24]byte = [0; 24]
+    nlRingRead(pm, rxPhys, pos, mut &hdr)
+    outPktLen = nlGetU32LE(&hdr, 0)
+    outSrcIp4 = nlGetU32LE(&hdr, 4)
+    var ip6 = ipv6Zero()
+    for i in 0..16 { ip6.b[i] = hdr[8 + i] }
+    outSrcIp6 = ip6
+}
+
+pub fn (net: mut &CoreNet) deliverRawIcmp4(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    srcIp: u32,
+    dstIp: u32,
+    ipHdr: &[byte],
+    icmpData: &[byte]
+) {
+    if net.activeCount == 0 || len(icmpData) < 8 { return }
+    let icmpType = icmpData[0]
+    let icmpCode = icmpData[1]
+    let icmpId   = getU16BE(icmpData, 4)
+    var emptyPart: [1]byte = [0; 1]
+    let sEnd = net.sockLoopEnd()
+    for i in 0..sEnd {
+        let ro = net.sockPtrRo(i)[0]
+        if ro.state == SOCK_FREE || ro.sockKind != SOCK_KIND_RAW { continue }
+        if (ro.sockFlags & SOCK_F_IPV6) != 0 || ro.remotePort != u16(IP_PROTO_ICMP) { continue }
+        if ro.localIp != 0 && ro.localIp != dstIp { continue }
+        if ro.state == SOCK_ESTABLISHED && ro.remoteIp != 0 && ro.remoteIp != srcIp { continue }
+        if ro.reusePort == 3 {
+            // AF_INET SOCK_RAW: deliver 20-byte IPv4 header + ICMP payload
+            let _ = net.rawEnqueueParts(pool, pm, i, srcIp, ipv6Zero(), ipHdr, icmpData)
+        } else if ro.reusePort == 2 {
+            // AF_INET SOCK_DGRAM ping: Echo Reply only, matching kernel-assigned ID, NO IPv4 header
+            if icmpType == 0 && icmpCode == 0 && ro.localPort != 0 && icmpId == ro.localPort {
+                let _ = net.rawEnqueueParts(pool, pm, i, srcIp, ipv6Zero(), &emptyPart[0..0], icmpData)
+            }
+        }
+    }
+}
+
+pub fn (net: mut &CoreNet) deliverRawIcmp6(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    srcIp6: Ipv6Addr,
+    dstIp6: Ipv6Addr,
+    icmp6Data: &[byte]
+) {
+    if net.activeCount == 0 || len(icmp6Data) < 8 { return }
+    let icmpType = icmp6Data[0]
+    let icmpCode = icmp6Data[1]
+    let icmpId   = getU16BE(icmp6Data, 4)
+    var emptyPart: [1]byte = [0; 1]
+    let sEnd = net.sockLoopEnd()
+    for i in 0..sEnd {
+        let ro = net.sockPtrRo(i)[0]
+        if ro.state == SOCK_FREE || ro.sockKind != SOCK_KIND_RAW { continue }
+        if (ro.sockFlags & SOCK_F_IPV6) == 0 || ro.remotePort != u16(IP_PROTO_ICMPV6) { continue }
+        if net.hasSockExt(i) {
+            let loc6 = net.sockExtPtrRo(i)[0].localIp6
+            if !loc6.isUnspecified() && !ipv6Eq(loc6, dstIp6) { continue }
+            if ro.state == SOCK_ESTABLISHED {
+                let rem6 = net.sockExtPtrRo(i)[0].remoteIp6
+                if !rem6.isUnspecified() && !ipv6Eq(rem6, srcIp6) { continue }
+            }
+        }
+        if ro.reusePort == 3 {
+            // AF_INET6 SOCK_RAW (RFC 3542): ICMPv6 header + payload ONLY (no 40B IPv6 header)
+            let _ = net.rawEnqueueParts(pool, pm, i, u32(0), srcIp6, &emptyPart[0..0], icmp6Data)
+        } else if ro.reusePort == 2 {
+            // AF_INET6 SOCK_DGRAM ping6: Echo Reply (129) only, matching ID
+            if icmpType == ICMPV6_ECHO_REPLY && icmpCode == 0 && ro.localPort != 0 && icmpId == ro.localPort {
+                let _ = net.rawEnqueueParts(pool, pm, i, u32(0), srcIp6, &emptyPart[0..0], icmp6Data)
+            }
+        }
+    }
+}
+
+fn (net: mut &CoreNet) rawSendIcmp4Ext(
+    pm: arch.PhysMapper,
+    data: &[byte],
+    dstMac: &[byte],
+    dstIp: u32,
+    isDgram: bool,
+    echoId: u16
+): i32 {
+    let plen     = len(data)
+    let totalIp  = 20 + plen
+    let totalEth = 14 + totalIp
+    if totalEth > 1514 { return -90 } // -EMSGSIZE
+    let bufPhys = net.allocEthTx(pm, totalEth)
+    if bufPhys == 0 { return -5 } // -EIO
+    let pkt = pm.sliceMut[byte](bufPhys + net.pktOff(), totalEth)
+    for i in 0..6 {
+        pkt[i]     = dstMac[i]
+        pkt[6 + i] = net.mac[i]
+    }
+    putU16BE(pkt, 12, ETHERTYPE_IPV4)
+    pkt[14] = 0x45
+    pkt[15] = 0x00
+    putU16BE(pkt, 16, u16(totalIp))
+    putU16BE(pkt, 18, net.nextIpId)
+    net.nextIpId = net.nextIpId +% 1
+    putU16BE(pkt, 20, 0x4000)
+    pkt[22] = 64
+    pkt[23] = IP_PROTO_ICMP
+    putU16BE(pkt, 24, 0)
+    putU32BE(pkt, 26, net.guestIp)
+    putU32BE(pkt, 30, dstIp)
+    putU16BE(pkt, 24, finishChecksum(onesCompAdd(0, &pkt[14..34])))
+    for i in 0..plen { pkt[34 + i] = data[i] }
+    if isDgram {
+        putU16BE(pkt, 38, echoId)
+    }
+    putU16BE(pkt, 36, 0)
+    putU16BE(pkt, 36, finishChecksum(onesCompAdd(0, &pkt[34..totalEth])))
+    if !net.submitEthTx(pm, bufPhys, totalEth) { return -5 }
+    return i32(plen)
+}
+
+fn (net: mut &CoreNet) rawSendTo4Loopback(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    data: &[byte],
+    dstIp: u32,
+    isDgram: bool,
+    echoId: u16
+): i32 {
+    let plen = len(data)
+    let tmpPhys = match pool.allocZeroed(pm) { Some(p) { p } None { return -12 } }
+    let buf = pm.sliceMut[byte](tmpPhys, plen)
+    for i in 0..plen { buf[i] = data[i] }
+    if isDgram {
+        putU16BE(buf, 4, echoId)
+    }
+    if buf[0] == 8 && buf[1] == 0 {
+        buf[0] = 0
+        buf[1] = 0
+    }
+    putU16BE(buf, 2, 0)
+    putU16BE(buf, 2, finishChecksum(onesCompAdd(0, &buf[0..plen])))
+    var ipHdr: [20]byte = [0; 20]
+    ipHdr[0] = 0x45
+    ipHdr[1] = 0x00
+    putU16BE(mut &ipHdr, 2, u16(20 + plen))
+    putU16BE(mut &ipHdr, 4, net.nextIpId)
+    net.nextIpId = net.nextIpId +% 1
+    putU16BE(mut &ipHdr, 6, 0x4000)
+    ipHdr[8] = 64
+    ipHdr[9] = IP_PROTO_ICMP
+    putU16BE(mut &ipHdr, 10, 0)
+    putU32BE(mut &ipHdr, 12, dstIp)
+    putU32BE(mut &ipHdr, 16, dstIp)
+    putU16BE(mut &ipHdr, 10, finishChecksum(onesCompAdd(0, &ipHdr)))
+    net.deliverRawIcmp4(pool, pm, dstIp, dstIp, &ipHdr, &buf[0..plen])
+    pool.freeFrame(pm, tmpPhys)
+    return i32(plen)
+}
+
+pub fn (net: mut &CoreNet) rawSendTo4(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    sockIdx: int,
+    data: &[byte],
+    dstIp: u32
+): i32 {
+    if sockIdx < 0 || sockIdx >= net.sockLoopEnd() { return -9 }
+    var isDgram = false
+    var echoId: u16 = 0
+    if true {
+        let roP = net.sockPtrRo(sockIdx)
+        if roP[0].state == SOCK_FREE || roP[0].sockKind != SOCK_KIND_RAW { return -95 }
+        if (roP[0].sockFlags & SOCK_F_IPV6) != 0 || roP[0].remotePort != u16(IP_PROTO_ICMP) { return -97 }
+        isDgram = (roP[0].reusePort == 2)
+        echoId  = roP[0].localPort
+    }
+    if dstIp == 0 { return -22 }
+    let plen = len(data)
+    if plen < 8 { return -22 }
+    if plen > 1480 { return -90 }
+    if isDgram {
+        if data[0] != 8 || data[1] != 0 { return -22 }
+        if echoId == 0 {
+            echoId = net.assignEphemeralPort()
+            net.sockPtr(sockIdx)[0].localPort = echoId
+        }
+    }
+    if (dstIp >> 24) == u32(127) || (net.guestIp != 0 && dstIp == net.guestIp) {
+        return net.rawSendTo4Loopback(pool, pm, data, dstIp, isDgram, echoId)
+    }
+    if !net.ready { return -101 }
+    let hop = net.nextHopIp(dstIp)
+    var dstMac: [6]byte = [0; 6]
+    if !net.lookupArp(hop, mut &dstMac) {
+        net.sendArpRequest(pm, hop)
+        for attempt in 0..2000 {
+            let _ = net.poll(pool, pm)
+            if net.lookupArp(hop, mut &dstMac) { break }
+            arch.spinHint()
+        }
+        if !net.lookupArp(hop, mut &dstMac) { return -11 }
+    }
+    return net.rawSendIcmp4Ext(pm, data, &dstMac, dstIp, isDgram, echoId)
+}
+
+fn (net: mut &CoreNet) rawSendTo6Loopback(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    data: &[byte],
+    dstIp6: Ipv6Addr,
+    isDgram: bool,
+    echoId: u16
+): i32 {
+    let plen = len(data)
+    let tmpPhys = match pool.allocZeroed(pm) { Some(p) { p } None { return -12 } }
+    let buf = pm.sliceMut[byte](tmpPhys, plen)
+    for i in 0..plen { buf[i] = data[i] }
+    if isDgram {
+        putU16BE(buf, 4, echoId)
+    }
+    if buf[0] == ICMPV6_ECHO_REQUEST && buf[1] == 0 {
+        buf[0] = ICMPV6_ECHO_REPLY
+        buf[1] = 0
+    }
+    putU16BE(buf, 2, 0)
+    putU16BE(buf, 2, icmpv6Checksum(dstIp6, dstIp6, &buf[0..plen]))
+    net.deliverRawIcmp6(pool, pm, dstIp6, dstIp6, &buf[0..plen])
+    pool.freeFrame(pm, tmpPhys)
+    return i32(plen)
+}
+
+fn (net: mut &CoreNet) rawSendIcmp6Ext(
+    pm: arch.PhysMapper,
+    data: &[byte],
+    dstMac: &[byte],
+    srcIp6: Ipv6Addr,
+    dstIp6: Ipv6Addr,
+    hopLim: byte,
+    isDgram: bool,
+    echoId: u16
+): i32 {
+    let plen     = len(data)
+    let totalEth = 54 + plen
+    if totalEth > 1514 { return -90 } // -EMSGSIZE
+    let bufPhys = net.allocEthTx(pm, totalEth)
+    if bufPhys == 0 { return -5 } // -EIO
+    let pkt = pm.sliceMut[byte](bufPhys + net.pktOff(), totalEth)
+    net.writeEthIpv6Hdr(pkt, dstMac, srcIp6, dstIp6, IP_PROTO_ICMPV6, plen, hopLim)
+    for i in 0..plen { pkt[54 + i] = data[i] }
+    if isDgram {
+        putU16BE(pkt, 58, echoId)
+    }
+    putU16BE(pkt, 56, 0)
+    putU16BE(pkt, 56, icmpv6Checksum(srcIp6, dstIp6, &pkt[54..totalEth]))
+    if !net.submitEthTx(pm, bufPhys, totalEth) { return -5 }
+    return i32(plen)
+}
+
+pub fn (net: mut &CoreNet) rawSendTo6(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    sockIdx: int,
+    data: &[byte],
+    dstIp6: Ipv6Addr
+): i32 {
+    if sockIdx < 0 || sockIdx >= net.sockLoopEnd() { return -9 }
+    var isDgram = false
+    var echoId: u16 = 0
+    if true {
+        let roP = net.sockPtrRo(sockIdx)
+        if roP[0].state == SOCK_FREE || roP[0].sockKind != SOCK_KIND_RAW { return -95 }
+        if (roP[0].sockFlags & SOCK_F_IPV6) == 0 || roP[0].remotePort != u16(IP_PROTO_ICMPV6) { return -97 }
+        isDgram = (roP[0].reusePort == 2)
+        echoId  = roP[0].localPort
+    }
+    if dstIp6.isUnspecified() { return -22 }
+    let plen = len(data)
+    if plen < 8 { return -22 }
+    if plen > 1460 { return -90 }
+    if isDgram {
+        if data[0] != ICMPV6_ECHO_REQUEST || data[1] != 0 { return -22 }
+        if echoId == 0 {
+            echoId = net.assignEphemeralPort()
+            net.sockPtr(sockIdx)[0].localPort = echoId
+        }
+    }
+    if dstIp6.isLoopback() || net.isLocalIpv6(dstIp6) {
+        return net.rawSendTo6Loopback(pool, pm, data, dstIp6, isDgram, echoId)
+    }
+    if !net.ready { return -101 }
+    var srcIp6 = net.selectSrcIp6(dstIp6)
+    var hopLim: byte = 64
+    if net.hasSockExt(sockIdx) {
+        let locIp6 = net.sockExtPtrRo(sockIdx)[0].localIp6
+        let rawHop = net.sockExtPtrRo(sockIdx)[0].ipv6HopLimit
+        if !locIp6.isUnspecified() && !locIp6.isV4Mapped() {
+            srcIp6 = locIp6
+        }
+        if rawHop != 0 { hopLim = rawHop }
+    }
+    if srcIp6.isUnspecified() { return -101 }
+    let hop6 = net.nextHopIp6(dstIp6)
+    var dstMac: [6]byte = [0; 6]
+    if !net.lookupNdp(hop6, mut &dstMac) {
+        net.sendNeighborSolicitation(pm, hop6)
+        for attempt in 0..2000 {
+            let _ = net.poll(pool, pm)
+            if net.lookupNdp(hop6, mut &dstMac) { break }
+            arch.spinHint()
+        }
+        if !net.lookupNdp(hop6, mut &dstMac) { return -11 }
+    }
+    return net.rawSendIcmp6Ext(pm, data, &dstMac, srcIp6, dstIp6, hopLim, isDgram, echoId)
+}
+
+pub fn (net: mut &CoreNet) rawRecvPacket(
+    pm: arch.PhysMapper,
+    sockIdx: int,
+    dst: mut &[byte],
+    isPeek: bool,
+    isTrunc: bool,
+    outSrcIp4: mut &u32,
+    outSrcIp6: mut &Ipv6Addr,
+    outTruncated: mut &bool
+): i32 {
+    outSrcIp4 = 0
+    outSrcIp6 = ipv6Zero()
+    outTruncated = false
+    if sockIdx < 0 || sockIdx >= net.sockLoopEnd() { return -9 }
+    let ro = net.sockPtrRo(sockIdx)[0]
+    if ro.state == SOCK_FREE || ro.sockKind != SOCK_KIND_RAW { return -95 }
+    if ro.rxTail == ro.rxHead || ro.rxBufPhys == 0 { return -11 } // -EAGAIN
+    let avail = ro.rxTail -% ro.rxHead
+    if avail < RAW_REC_HDR_LEN {
+        if !isPeek { net.sockPtr(sockIdx)[0].rxHead = ro.rxTail }
+        return -11
+    }
+    var pktLenU32: u32 = 0
+    rawPeekRecHdr(pm, ro.rxBufPhys, ro.rxHead, mut &pktLenU32, outSrcIp4, outSrcIp6)
+    let pktLen = int(pktLenU32)
+    if pktLen <= 0 || RAW_REC_HDR_LEN + pktLenU32 > avail {
+        if !isPeek { net.sockPtr(sockIdx)[0].rxHead = ro.rxTail }
+        return -11
+    }
+    let cap  = len(dst)
+    let take = if cap < pktLen { cap } else { pktLen }
+    if take > 0 {
+        nlRingRead(pm, ro.rxBufPhys, ro.rxHead +% RAW_REC_HDR_LEN, mut &dst[0..take])
+    }
+    if pktLen > cap {
+        outTruncated = true
+    }
+    if !isPeek {
+        net.sockPtr(sockIdx)[0].rxHead = ro.rxHead +% (RAW_REC_HDR_LEN + pktLenU32)
+    }
+    return if isTrunc && pktLen > cap { i32(pktLen) } else { i32(take) }
 }

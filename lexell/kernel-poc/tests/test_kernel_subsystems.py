@@ -1709,6 +1709,7 @@ fn bspMain(
     if step == 35 { return runStep35(core0, pm) }
     if step == 36 { return runStep36(core0, core1, pm, rep) }
     if step == 37 { return runStep37(core0, pm) }
+    if step == 38 { return runStep38(core0, pm) }
 
     return 999
 }
@@ -5337,6 +5338,243 @@ fn runStep37(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
     if core0.net.activeCount != 0 || endLive != baseLive { return 3735 }
     return 0
 }
+
+fn s38PutU16BE(buf: mut &[byte], off: int, v: u16) {
+    buf[off]     = byte((v >> 8) & 0xff)
+    buf[off + 1] = byte(v & 0xff)
+}
+
+fn s38PutU32BE(buf: mut &[byte], off: int, v: u32) {
+    buf[off + 0] = byte((v >> 24) & 0xff)
+    buf[off + 1] = byte((v >> 16) & 0xff)
+    buf[off + 2] = byte((v >> 8) & 0xff)
+    buf[off + 3] = byte(v & 0xff)
+}
+
+fn s38GetU16BE(buf: &[byte], off: int): u16 {
+    return (u16(buf[off]) << 8) | u16(buf[off + 1])
+}
+
+fn s38Csum(data: &[byte]): u16 {
+    var sum: u32 = 0
+    var i = 0
+    let n = len(data)
+    while i + 1 < n {
+        sum += (u32(data[i]) << 8) | u32(data[i + 1])
+        i += 2
+    }
+    if i < n { sum += u32(data[i]) << 8 }
+    while (sum >> 16) != 0 { sum = (sum & 0xffff) + (sum >> 16) }
+    return u16((~sum) & 0xffff)
+}
+
+fn s38InjectIcmp4Frame(
+    core0: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    srcIp: u32,
+    dstIp: u32,
+    icmpType: byte,
+    echoId: u16,
+    echoSeq: u16,
+    tagByte: byte
+) {
+    var f: [50]byte = [0; 50] // 14 Eth + 20 IPv4 + 16 ICMP
+    for i in 0..6 { f[i] = core0.net.mac[i]; f[6 + i] = byte(0x20 + i) }
+    s38PutU16BE(mut &f, 12, u16(0x0800))
+    f[14] = 0x45; f[15] = 0
+    s38PutU16BE(mut &f, 16, u16(36))
+    s38PutU16BE(mut &f, 18, u16(1))
+    s38PutU16BE(mut &f, 20, u16(0x4000))
+    f[22] = 64; f[23] = net.IP_PROTO_ICMP
+    s38PutU32BE(mut &f, 26, srcIp)
+    s38PutU32BE(mut &f, 30, dstIp)
+    s38PutU16BE(mut &f, 24, s38Csum(&f[14..34]))
+    f[34] = icmpType; f[35] = 0
+    s38PutU16BE(mut &f, 38, echoId)
+    s38PutU16BE(mut &f, 40, echoSeq)
+    for k in 0..8 { f[42 + k] = tagByte +% byte(k) }
+    s38PutU16BE(mut &f, 36, s38Csum(&f[34..50]))
+    core0.net.rxFrame(mut &core0.pool, pm, &f)
+}
+
+fn s38InjectIcmp6Frame(
+    core0: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    srcIp6: net.Ipv6Addr,
+    dstIp6: net.Ipv6Addr,
+    icmpType: byte,
+    echoId: u16,
+    echoSeq: u16,
+    tagByte: byte
+) {
+    var f: [70]byte = [0; 70] // 14 Eth + 40 IPv6 + 16 ICMPv6
+    for i in 0..6 { f[i] = core0.net.mac[i]; f[6 + i] = byte(0x30 + i) }
+    s38PutU16BE(mut &f, 12, net.ETHERTYPE_IPV6)
+    f[14] = 0x60
+    s38PutU16BE(mut &f, 18, u16(16)) // payload len
+    f[20] = net.IP_PROTO_ICMPV6
+    f[21] = 64
+    for i in 0..16 { f[22 + i] = srcIp6.b[i]; f[38 + i] = dstIp6.b[i] }
+    f[54] = icmpType; f[55] = 0
+    s38PutU16BE(mut &f, 58, echoId)
+    s38PutU16BE(mut &f, 60, echoSeq)
+    for k in 0..8 { f[62 + k] = tagByte +% byte(k) }
+    s38PutU16BE(mut &f, 56, net.icmpv6Checksum(srcIp6, dstIp6, &f[54..70]))
+    core0.net.rxFrame(mut &core0.pool, pm, &f)
+}
+
+fn runStep38(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
+    let savedPool = core0.pool
+    var p0 = pmm.FramePool.init(savedPool.bumpNext, savedPool.bumpEnd)
+    p0.enableCow(pm)
+    if p0.refBase == 0 { return 3801 }
+    core0.pool = p0
+    let baseLive = core0.pool.livePages()
+
+    let savedReady = core0.net.ready
+    let savedIp    = core0.net.guestIp
+    let savedMask  = core0.net.netmask
+    let savedGw    = core0.net.gatewayIp
+    let savedMac   = core0.net.mac
+    let savedIp6   = core0.net.guestIp6
+    let savedGw6   = core0.net.gatewayIp6
+    let savedLl6   = core0.net.linkLocalIp6
+
+    core0.net.ready = true
+    core0.net.mac[0] = 0x52; core0.net.mac[1] = 0x54; core0.net.mac[2] = 0x00
+    core0.net.mac[3] = 0x12; core0.net.mac[4] = 0x34; core0.net.mac[5] = 0x56
+    core0.net.guestIp   = 0x0a00_020f
+    core0.net.netmask   = 0xffff_ff00
+    core0.net.gatewayIp = 0x0a00_0202
+    core0.net.initIpv6Defaults()
+    let v6Guest = net.ipv6FromU64BE(0xfec0_0000_0000_0000, 0x15)
+    let v6Gw    = net.ipv6FromU64BE(0xfec0_0000_0000_0000, 0x02)
+    core0.net.guestIp6   = v6Guest
+    core0.net.gatewayIp6 = v6Gw
+
+    let raw4 = core0.net.allocSocketWithKind(mut &core0.pool, pm, net.SOCK_KIND_RAW)
+    let dg4  = core0.net.allocSocketWithKind(mut &core0.pool, pm, net.SOCK_KIND_RAW)
+    let raw6 = core0.net.allocSocketV6(mut &core0.pool, pm, net.SOCK_KIND_RAW)
+    let dg6  = core0.net.allocSocketV6(mut &core0.pool, pm, net.SOCK_KIND_RAW)
+    if raw4 < 0 || dg4 < 0 || raw6 < 0 || dg6 < 0 { return 3802 }
+
+    core0.net.sockPtr(raw4)[0].reusePort = byte(3); core0.net.sockPtr(raw4)[0].remotePort = u16(net.IP_PROTO_ICMP)
+    core0.net.sockPtr(dg4)[0].reusePort  = byte(2); core0.net.sockPtr(dg4)[0].remotePort  = u16(net.IP_PROTO_ICMP)
+    core0.net.sockPtr(raw6)[0].reusePort = byte(3); core0.net.sockPtr(raw6)[0].remotePort = u16(net.IP_PROTO_ICMPV6)
+    core0.net.sockPtr(dg6)[0].reusePort  = byte(2); core0.net.sockPtr(dg6)[0].remotePort  = u16(net.IP_PROTO_ICMPV6)
+
+    var rxBuf: [128]byte = [0; 128]
+    var srcIp4: u32 = 0
+    var srcIp6 = net.ipv6Zero()
+    var trunc = false
+
+    // 1. IPv4 SOCK_RAW Echo Request -> loopback reply (with 20B IPv4 header!)
+    var pkt4: [16]byte = [0; 16]
+    pkt4[0] = 8; pkt4[1] = 0 // Echo Request
+    s38PutU16BE(mut &pkt4, 4, u16(0x1234))
+    s38PutU16BE(mut &pkt4, 6, u16(1))
+    for k in 0..8 { pkt4[8 + k] = byte(0x41 + k) }
+    if core0.net.rawSendTo4(mut &core0.pool, pm, raw4, &pkt4, net.LOOPBACK_IP) != 16 { return 3803 }
+    let nRaw4 = core0.net.rawRecvPacket(pm, raw4, mut &rxBuf, false, false, mut &srcIp4, mut &srcIp6, mut &trunc)
+    if nRaw4 != 36 || trunc || srcIp4 != net.LOOPBACK_IP { return 3804 }
+    if rxBuf[0] != 0x45 || rxBuf[9] != net.IP_PROTO_ICMP || s38Csum(&rxBuf[0..20]) != 0 { return 3805 }
+    if rxBuf[20] != 0 || rxBuf[21] != 0 || s38GetU16BE(&rxBuf, 24) != u16(0x1234) || s38GetU16BE(&rxBuf, 26) != u16(1) { return 3806 }
+    if s38Csum(&rxBuf[20..36]) != 0 || rxBuf[28] != 0x41 || rxBuf[35] != 0x48 { return 3807 }
+    // SOCK_DGRAM ping should NOT have received raw4's reply (no localPort yet / mismatched ID)
+    if core0.net.rawRecvPacket(pm, dg4, mut &rxBuf, false, false, mut &srcIp4, mut &srcIp6, mut &trunc) != -11 { return 3808 }
+
+    // 2. IPv4 SOCK_DGRAM ping: non-Echo rejected, Echo auto-assigns ID & overwrites, NO IPv4 hdr
+    var badDg4: [16]byte = [0; 16]
+    badDg4[0] = 3 // Dest Unreachable -> rejected on SOCK_DGRAM ping
+    if core0.net.rawSendTo4(mut &core0.pool, pm, dg4, &badDg4, net.LOOPBACK_IP) != -22 { return 3809 }
+    s38PutU16BE(mut &pkt4, 4, u16(0xdead))
+    s38PutU16BE(mut &pkt4, 6, u16(7))
+    if core0.net.rawSendTo4(mut &core0.pool, pm, dg4, &pkt4, net.LOOPBACK_IP) != 16 { return 3810 }
+    let dg4Id = core0.net.sockPtrRo(dg4)[0].localPort
+    if dg4Id == 0 { return 3811 }
+    let nDg4 = core0.net.rawRecvPacket(pm, dg4, mut &rxBuf, false, false, mut &srcIp4, mut &srcIp6, mut &trunc)
+    if nDg4 != 16 || srcIp4 != net.LOOPBACK_IP || rxBuf[0] != 0 || rxBuf[1] != 0 { return 3812 }
+    if s38GetU16BE(&rxBuf, 4) != dg4Id || s38GetU16BE(&rxBuf, 6) != u16(7) || s38Csum(&rxBuf[0..16]) != 0 { return 3813 }
+    // Drain the loopback echo also delivered to raw4
+    let _dr0 = core0.net.rawRecvPacket(pm, raw4, mut &rxBuf, false, false, mut &srcIp4, mut &srcIp6, mut &trunc)
+
+    // 3. External IPv4 ICMP Echo Reply injection: ID filtering on dg4 + 20B hdr on raw4
+    s38InjectIcmp4Frame(core0, pm, core0.net.gatewayIp, core0.net.guestIp, 0, dg4Id ^ u16(1), u16(9), 0x60)
+    if core0.net.rawRecvPacket(pm, dg4, mut &rxBuf, false, false, mut &srcIp4, mut &srcIp6, mut &trunc) != -11 { return 3814 }
+    let nExtRaw4 = core0.net.rawRecvPacket(pm, raw4, mut &rxBuf, false, false, mut &srcIp4, mut &srcIp6, mut &trunc)
+    if nExtRaw4 != 36 || srcIp4 != core0.net.gatewayIp || rxBuf[20] != 0 || rxBuf[28] != 0x60 { return 3815 }
+
+    s38InjectIcmp4Frame(core0, pm, core0.net.gatewayIp, core0.net.guestIp, 0, dg4Id, u16(10), 0x70)
+    let nExtDg4 = core0.net.rawRecvPacket(pm, dg4, mut &rxBuf, false, false, mut &srcIp4, mut &srcIp6, mut &trunc)
+    if nExtDg4 != 16 || srcIp4 != core0.net.gatewayIp || rxBuf[0] != 0 || s38GetU16BE(&rxBuf, 4) != dg4Id || s38GetU16BE(&rxBuf, 6) != u16(10) { return 3816 }
+    let _dr1 = core0.net.rawRecvPacket(pm, raw4, mut &rxBuf, false, false, mut &srcIp4, mut &srcIp6, mut &trunc)
+
+    // 4. Multi-packet FIFO queueing (3 sequential replies before reading)
+    for seq in 1..4 {
+        s38PutU16BE(mut &pkt4, 6, u16(100 + seq))
+        pkt4[8] = byte(0x30 + seq)
+        if core0.net.rawSendTo4(mut &core0.pool, pm, dg4, &pkt4, net.LOOPBACK_IP) != 16 { return 3817 }
+    }
+    for seq in 1..4 {
+        let nQ = core0.net.rawRecvPacket(pm, dg4, mut &rxBuf, false, false, mut &srcIp4, mut &srcIp6, mut &trunc)
+        if nQ != 16 || s38GetU16BE(&rxBuf, 6) != u16(100 + seq) || rxBuf[8] != byte(0x30 + seq) { return 3818 }
+    }
+    if core0.net.rawRecvPacket(pm, dg4, mut &rxBuf, false, false, mut &srcIp4, mut &srcIp6, mut &trunc) != -11 { return 3819 }
+
+    // 5. IPv6 SOCK_RAW ICMPv6 Echo Request -> loopback reply (NO 40B IPv6 header, valid checksum)
+    var pkt6: [16]byte = [0; 16]
+    pkt6[0] = net.ICMPV6_ECHO_REQUEST; pkt6[1] = 0
+    s38PutU16BE(mut &pkt6, 4, u16(0x5678))
+    s38PutU16BE(mut &pkt6, 6, u16(2))
+    for k in 0..8 { pkt6[8 + k] = byte(0x51 + k) }
+    if core0.net.rawSendTo6(mut &core0.pool, pm, raw6, &pkt6, net.ipv6Loopback()) != 16 { return 3820 }
+    let nRaw6 = core0.net.rawRecvPacket(pm, raw6, mut &rxBuf, false, false, mut &srcIp4, mut &srcIp6, mut &trunc)
+    if nRaw6 != 16 || !srcIp6.isLoopback() || rxBuf[0] != net.ICMPV6_ECHO_REPLY || rxBuf[1] != 0 { return 3821 }
+    if s38GetU16BE(&rxBuf, 4) != u16(0x5678) || s38GetU16BE(&rxBuf, 6) != u16(2) || rxBuf[8] != 0x51 { return 3822 }
+    if net.icmpv6Checksum(net.ipv6Loopback(), net.ipv6Loopback(), &rxBuf[0..16]) != 0 { return 3823 }
+
+    // 6. IPv6 SOCK_DGRAM ping6: auto-ID overwrite + external ID filtering
+    s38PutU16BE(mut &pkt6, 4, u16(0xbeef))
+    s38PutU16BE(mut &pkt6, 6, u16(3))
+    if core0.net.rawSendTo6(mut &core0.pool, pm, dg6, &pkt6, net.ipv6Loopback()) != 16 { return 3824 }
+    let dg6Id = core0.net.sockPtrRo(dg6)[0].localPort
+    if dg6Id == 0 { return 3825 }
+    let nDg6 = core0.net.rawRecvPacket(pm, dg6, mut &rxBuf, false, false, mut &srcIp4, mut &srcIp6, mut &trunc)
+    if nDg6 != 16 || !srcIp6.isLoopback() || rxBuf[0] != net.ICMPV6_ECHO_REPLY || s38GetU16BE(&rxBuf, 4) != dg6Id { return 3826 }
+    if net.icmpv6Checksum(net.ipv6Loopback(), net.ipv6Loopback(), &rxBuf[0..16]) != 0 { return 3827 }
+    let _dr6 = core0.net.rawRecvPacket(pm, raw6, mut &rxBuf, false, false, mut &srcIp4, mut &srcIp6, mut &trunc)
+
+    s38InjectIcmp6Frame(core0, pm, v6Gw, v6Guest, net.ICMPV6_ECHO_REPLY, dg6Id ^ u16(1), u16(11), 0x80)
+    if core0.net.rawRecvPacket(pm, dg6, mut &rxBuf, false, false, mut &srcIp4, mut &srcIp6, mut &trunc) != -11 { return 3828 }
+    let nExtRaw6 = core0.net.rawRecvPacket(pm, raw6, mut &rxBuf, false, false, mut &srcIp4, mut &srcIp6, mut &trunc)
+    if nExtRaw6 != 16 || !net.ipv6Eq(srcIp6, v6Gw) || rxBuf[0] != net.ICMPV6_ECHO_REPLY || rxBuf[8] != 0x80 { return 3829 }
+
+    s38InjectIcmp6Frame(core0, pm, v6Gw, v6Guest, net.ICMPV6_ECHO_REPLY, dg6Id, u16(12), 0x90)
+    let nExtDg6 = core0.net.rawRecvPacket(pm, dg6, mut &rxBuf, false, false, mut &srcIp4, mut &srcIp6, mut &trunc)
+    if nExtDg6 != 16 || !net.ipv6Eq(srcIp6, v6Gw) || rxBuf[0] != net.ICMPV6_ECHO_REPLY || s38GetU16BE(&rxBuf, 4) != dg6Id || s38GetU16BE(&rxBuf, 6) != u16(12) { return 3830 }
+
+    // 7. Release all sockets & verify 0 leaked frames (including RX rings & SockExt slab!)
+    core0.net.releaseSocket(mut &core0.pool, pm, raw4)
+    core0.net.releaseSocket(mut &core0.pool, pm, dg4)
+    core0.net.releaseSocket(mut &core0.pool, pm, raw6)
+    core0.net.releaseSocket(mut &core0.pool, pm, dg6)
+    let endLive = core0.pool.livePages()
+
+    core0.net.ready = savedReady
+    core0.net.guestIp = savedIp
+    core0.net.netmask = savedMask
+    core0.net.gatewayIp = savedGw
+    core0.net.mac = savedMac
+    core0.net.guestIp6 = savedIp6
+    core0.net.gatewayIp6 = savedGw6
+    core0.net.linkLocalIp6 = savedLl6
+    core0.pool = savedPool
+
+    if core0.net.activeCount != 0 || core0.net.sockExtActiveCount != 0 || core0.net.sockExtDirPhys != 0 || endLive != baseLive {
+        return 3831
+    }
+    return 0
+}
 """
 
 HOST_C_DRIVER = """\
@@ -5919,6 +6157,13 @@ int main(int argc, char **argv) {
                  (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
     if (rc != 0) { fprintf(stderr, "Step 37 (Stage 5 AF_NETLINK / rtnetlink) failed rc=%d\\n", rc); return 1; }
     printf("PASS Stage 5 AF_NETLINK Host: bind auto-pid/conflict, RTM_GETLINK (lo+eth0+single+ENODEV), RTM_GETADDR (v4/v6/UNSPEC), RTM_GETROUTE (v4+v6), 96B multi-recv pagination, NLMSG_DONE, NLMSG_ERROR (-EOPNOTSUPP), 0 leaked frames\\n");
+
+    /* ---- Step 38: Stage 6 SOCK_RAW & Unprivileged SOCK_DGRAM ICMP / ICMPv6 Ping Sockets ---- */
+    rc = bspMain(38, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                 hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                 (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+    if (rc != 0) { fprintf(stderr, "Step 38 (Stage 6 ICMP/ICMPv6 Ping) failed rc=%d\\n", rc); return 1; }
+    printf("PASS Stage 6 ICMP/ICMPv6 Host: IPv4/IPv6 SOCK_RAW (20B v4 hdr / 0B v6 hdr) + SOCK_DGRAM ping (auto-ID overwrite, ID filter, FIFO x3), external frame RX, 0 leaked frames\\n");
 
     /* ---- Step 7: Verify rt_kernel_panic fires on bounds trap in child ---- */
     fflush(stdout);
