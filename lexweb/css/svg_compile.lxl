@@ -13,6 +13,11 @@ import "../dom/arena_dom" as dom
 import "./css_parse" as css
 import "../../lexui/host/arena" as lex_arena
 
+pub type SvgSize = value record {
+    pub w: float
+    pub h: float
+}
+
 pub type SvgCompiled = record {
     pub logicalW: float
     pub logicalH: float
@@ -635,12 +640,17 @@ fn isNonRenderContainer(a: &dom.DomArena, tag: u16): bool {
     return false
 }
 
+const MAX_SVG_COMPILE_OPS: int = 4096
+const MAX_SVG_VISIT_NODES: int = 8192
+const MAX_SVG_CMD_BYTES: int = 262144
+
 fn compileNodeRec(
     a: &dom.DomArena, nid: u32, idMap: &FastMap[str, u32],
-    parentMat: Mat2D, parentStyle: SvgStyle, depth: int, allowSymbol: bool,
-    cmds: mut &[]byte
+    parentMat: Mat2D, parentStyle: SvgStyle, depth: int, allowSymbol: bool, textOnly: bool,
+    budget: mut &int, totalOps: mut &int, cmds: mut &[]byte
 ): int {
-    if depth > 12 || nid == dom.NONE_NODE { return 0 }
+    if depth > 12 || nid == dom.NONE_NODE || budget <= 0 || totalOps >= MAX_SVG_COMPILE_OPS || len(cmds) >= MAX_SVG_CMD_BYTES { return 0 }
+    budget -= 1
     let tag = a.nodes[int(nid)].tagOrKind
     if tag < dom.TAG_FIRST { return 0 }
     let customLower = if tag >= dom.TAG_CUSTOM { strings.toLowerAscii(&a.tagName(tag)) } else { "" }
@@ -669,8 +679,8 @@ fn compileNodeRec(
         }
         var ops = 0
         var ch = a.nodes[int(nid)].firstChild
-        while ch != dom.NONE_NODE {
-            ops += compileNodeRec(a, ch, idMap, mat, st, depth + 1, false, mut &cmds)
+        while ch != dom.NONE_NODE && budget > 0 && totalOps < MAX_SVG_COMPILE_OPS {
+            ops += compileNodeRec(a, ch, idMap, mat, st, depth + 1, false, textOnly, mut &budget, mut &totalOps, mut &cmds)
             ch = a.nodes[int(ch)].nextSibling
         }
         return ops
@@ -689,11 +699,26 @@ fn compileNodeRec(
         if targetNode == dom.NONE_NODE || targetNode == nid { return 0 }
         let ux = attrFloat(a, nid, "x", 0.0f); let uy = attrFloat(a, nid, "y", 0.0f)
         let useMat = if ux != 0.0f || uy != 0.0f { matMul(mat, matTranslate(ux, uy)) } else { mat }
-        return compileNodeRec(a, targetNode, idMap, useMat, st, depth + 1, true, mut &cmds)
+        return compileNodeRec(a, targetNode, idMap, useMat, st, depth + 1, true, textOnly, mut &budget, mut &totalOps, mut &cmds)
     }
 
     if st.hidden { return 0 }
     let fillCol = effectiveFill(st); let strokeCol = effectiveStroke(st)
+    if customLower == "text" {
+        let tx = attrFloat(a, nid, "x", 0.0f); let ty = attrFloat(a, nid, "y", st.fontSize)
+        let txt = strings.trim(&a.textContent(nid))
+        let rawSz = st.fontSize * matScaleAvg(mat)
+        if len(txt) > 0 && fillCol != u32(0) && rawSz > 0.0f {
+            let clampedSz = fmax(6.0f, fmin(200.0f, rawSz))
+            let szPt = int(clampedSz + 0.5f)
+            let ab = (st.textAlign & 0x0F) | (if st.fontBold { 0x10 } else { 0 })
+            emitDrawText(mut &cmds, matX(mat, tx, ty), matY(mat, tx, ty), ab, szPt, fillCol, &txt)
+            totalOps += 1
+            return 1
+        }
+        return 0
+    }
+    if textOnly { return 0 }
     let scaledStrokeW = st.strokeWidth * matScaleAvg(mat)
 
     if tag == dom.TAG_RECT {
@@ -717,6 +742,7 @@ fn compileNodeRec(
                 emitStrokePolyline(mut &cmds, strokeCol, scaledStrokeW, &pts); ops += 1
             }
         }
+        totalOps += ops
         return ops
     }
     if tag == dom.TAG_CIRCLE {
@@ -725,16 +751,18 @@ fn compileNodeRec(
         if matIsUniformScale(mat) {
             if fillCol != u32(0) || (strokeCol != u32(0) && scaledStrokeW > 0.0f) {
                 emitDrawCircle(mut &cmds, matX(mat, cx, cy), matY(mat, cx, cy), r * mat.a, scaledStrokeW, fillCol, strokeCol)
-                return 1
+                totalOps += 1; return 1
             }
             return 0
         }
-        return compileEllipseShape(mat, cx, cy, r, r, fillCol, strokeCol, scaledStrokeW, mut &cmds)
+        let eOps = compileEllipseShape(mat, cx, cy, r, r, fillCol, strokeCol, scaledStrokeW, mut &cmds)
+        totalOps += eOps; return eOps
     }
     if tag == dom.TAG_ELLIPSE {
-        return compileEllipseShape(mat, attrFloat(a, nid, "cx", 0.0f), attrFloat(a, nid, "cy", 0.0f),
-                                   attrFloat(a, nid, "rx", 0.0f), attrFloat(a, nid, "ry", 0.0f),
-                                   fillCol, strokeCol, scaledStrokeW, mut &cmds)
+        let eOps = compileEllipseShape(mat, attrFloat(a, nid, "cx", 0.0f), attrFloat(a, nid, "cy", 0.0f),
+                                       attrFloat(a, nid, "rx", 0.0f), attrFloat(a, nid, "ry", 0.0f),
+                                       fillCol, strokeCol, scaledStrokeW, mut &cmds)
+        totalOps += eOps; return eOps
     }
     if tag == dom.TAG_LINE {
         let col = if strokeCol != u32(0) { strokeCol } else { fillCol }
@@ -743,7 +771,7 @@ fn compileNodeRec(
             let x2 = attrFloat(a, nid, "x2", 0.0f); let y2 = attrFloat(a, nid, "y2", 0.0f)
             let pts = [matX(mat, x1, y1), matY(mat, x1, y1), matX(mat, x2, y2), matY(mat, x2, y2)]
             emitStrokePolyline(mut &cmds, col, scaledStrokeW, &pts)
-            return 1
+            totalOps += 1; return 1
         }
         return 0
     }
@@ -764,27 +792,24 @@ fn compileNodeRec(
                     if tag == dom.TAG_POLYGON { append(mut &pts, pts[0]); append(mut &pts, pts[1]) }
                     emitStrokePolyline(mut &cmds, strokeCol, scaledStrokeW, &pts); ops += 1
                 }
-                return ops
+                totalOps += ops; return ops
             }
         }
     }
     if tag == dom.TAG_PATH {
-        return match a.getAttr(nid, dom.ATTR_D) {
+        let pOps = match a.getAttr(nid, dom.ATTR_D) {
             None { 0 }
             Some(dSl) { compilePathD(&a.sliceToStr(dSl), mat, fillCol, strokeCol, scaledStrokeW, mut &cmds) }
         }
-    }
-    if customLower == "text" {
-        let tx = attrFloat(a, nid, "x", 0.0f); let ty = attrFloat(a, nid, "y", st.fontSize)
-        let txt = strings.trim(&a.textContent(nid))
-        if len(txt) > 0 && fillCol != u32(0) {
-            let szPt = max(6, min(200, int(st.fontSize * matScaleAvg(mat) + 0.5f)))
-            let ab = (st.textAlign & 0x0F) | (if st.fontBold { 0x10 } else { 0 })
-            emitDrawText(mut &cmds, matX(mat, tx, ty), matY(mat, tx, ty), ab, szPt, fillCol, &txt)
-            return 1
-        }
+        totalOps += pOps
+        return pOps
     }
     return 0
+}
+
+fn clampSvgDim(v: float): float {
+    if !(v >= 0.0f) { return 0.0f }
+    return if v <= 16384.0f { v } else { 16384.0f }
 }
 
 fn attrDimNoPct(a: &dom.DomArena, nid: u32, name: &str, fallback: float): float {
@@ -792,15 +817,37 @@ fn attrDimNoPct(a: &dom.DomArena, nid: u32, name: &str, fallback: float): float 
         None { return fallback }
         Some(v) {
             if strings.indexOfByte(&v, byte('%'), 0) >= 0 { return fallback }
-            return parseSvgLength(&v, fallback)
+            let pv = parseSvgLength(&v, fallback)
+            return if pv >= 0.0f && pv <= 1.0e7f { pv } else { fallback }
         }
     }
 }
 
-/// Compiles an inline `<svg>` DOM subtree into LexUI `OP_PATCH_CANVAS` binary vector commands.
-pub fn compileSvgSubtree(
+/// Returns the true intrinsic `(w, h)` of an `<svg>` from its `width`/`height`/`viewBox` attributes.
+pub fn svgIntrinsicSize(a: &dom.DomArena, svgNodeId: u32): SvgSize {
+    var w = attrDimNoPct(a, svgNodeId, "width", -1.0f)
+    var h = attrDimNoPct(a, svgNodeId, "height", -1.0f)
+    if w >= 0.0f && h >= 0.0f { return SvgSize{w: clampSvgDim(w), h: clampSvgDim(h)} }
+    match a.getViewBoxSlice(svgNodeId) {
+        Some(sl) {
+            let vb = parseFloatList(&a.sliceToStr(sl))
+            if len(vb) >= 4 && vb[2] > 0.0f && vb[3] > 0.0f && vb[2] <= 1.0e7f && vb[3] <= 1.0e7f {
+                if w >= 0.0f && h < 0.0f { h = w * (vb[3] / vb[2]) }
+                else if h >= 0.0f && w < 0.0f { w = h * (vb[2] / vb[3]) }
+                else { w = vb[2]; h = vb[3] }
+            }
+        }
+        None {}
+    }
+    return SvgSize{
+        w: if w >= 0.0f { clampSvgDim(w) } else { 300.0f },
+        h: if h >= 0.0f { clampSvgDim(h) } else { 150.0f }
+    }
+}
+
+fn compileSvgSubtreeCore(
     a: &dom.DomArena, svgNodeId: u32, cssColorRgba: u32,
-    baseOpacity: float, boxW: float, boxH: float
+    baseOpacity: float, boxW: float, boxH: float, textOnly: bool
 ): SvgCompiled {
     var logW = attrDimNoPct(a, svgNodeId, "width", if boxW > 0.0f { boxW } else { 100.0f })
     var logH = attrDimNoPct(a, svgNodeId, "height", if boxH > 0.0f { boxH } else { 100.0f })
@@ -823,14 +870,25 @@ pub fn compileSvgSubtree(
     let rootSt = resolveElemStyle(a, svgNodeId, rootSvgStyle(cssColorRgba, baseOpacity))
     var cmds: []byte = []
     var ops = 0
+    var budget = MAX_SVG_VISIT_NODES
+    var totalOps = 0
     if !rootSt.displayNone {
         var ch = a.nodes[int(svgNodeId)].firstChild
-        while ch != dom.NONE_NODE {
-            ops += compileNodeRec(a, ch, &idMap, rootMat, rootSt, 0, false, mut &cmds)
+        while ch != dom.NONE_NODE && budget > 0 && totalOps < MAX_SVG_COMPILE_OPS {
+            ops += compileNodeRec(a, ch, &idMap, rootMat, rootSt, 0, false, textOnly, mut &budget, mut &totalOps, mut &cmds)
             ch = a.nodes[int(ch)].nextSibling
         }
     }
     return SvgCompiled{logicalW: logW, logicalH: logH, cmds: cmds, ops: ops}
+}
+
+pub fn compileSvgSubtree(a: &dom.DomArena, svgNodeId: u32, cssColorRgba: u32, baseOpacity: float, boxW: float, boxH: float): SvgCompiled {
+    return compileSvgSubtreeCore(a, svgNodeId, cssColorRgba, baseOpacity, boxW, boxH, false)
+}
+
+/// Compiles only `<text>` elements from an `<svg>` subtree (used to overlay crisp TTF labels atop rasterized compound paths).
+pub fn compileSvgTextOnly(a: &dom.DomArena, svgNodeId: u32, cssColorRgba: u32, baseOpacity: float, boxW: float, boxH: float): SvgCompiled {
+    return compileSvgSubtreeCore(a, svgNodeId, cssColorRgba, baseOpacity, boxW, boxH, true)
 }
 
 // ---------------------------------------------------------------- Compound-Path Detection & Transparent 4x-AA RGBA Rasterizer
@@ -1256,19 +1314,18 @@ pub fn rasterizeSvgSubtree(
         }
         None {}
     }
-    if logW <= 0.0f || logH <= 0.0f { return None }
-    let dispW = if boxW > 0.5f { boxW } else { logW }
-    let dispH = if boxH > 0.5f { boxH } else { logH }
-    let sc = if dpiScale > 0 { dpiScale } else { 2 }
-    var pxW = int(dispW * float(sc) + 0.5f)
-    var pxH = int(dispH * float(sc) + 0.5f)
-    if pxW < 4 { pxW = 4 }
-    if pxH < 4 { pxH = 4 }
-    if pxW > 512 || pxH > 512 {
-        let capSc = fmin(512.0f / float(pxW), 512.0f / float(pxH))
-        pxW = max(1, int(float(pxW) * capSc + 0.5f))
-        pxH = max(1, int(float(pxH) * capSc + 0.5f))
+    if !(logW > 0.0f && logW <= 1.0e7f) || !(logH > 0.0f && logH <= 1.0e7f) { return None }
+    let dispW = if boxW > 0.5f && boxW <= 1.0e7f { boxW } else { logW }
+    let dispH = if boxH > 0.5f && boxH <= 1.0e7f { boxH } else { logH }
+    let sc = if dpiScale > 0 && dpiScale <= 4 { dpiScale } else { 2 }
+    var fW = dispW * float(sc); var fH = dispH * float(sc)
+    if !(fW > 0.0f && fW <= 1.0e9f) || !(fH > 0.0f && fH <= 1.0e9f) { return None }
+    if fW > 1024.0f || fH > 1024.0f {
+        let capSc = fmin(1024.0f / fW, 1024.0f / fH)
+        fW = fW * capSc; fH = fH * capSc
     }
+    let pxW = max(4, min(1024, int(fW + 0.5f)))
+    let pxH = max(4, min(1024, int(fH + 0.5f)))
 
     let fitSc = fmin(float(pxW) / logW, float(pxH) / logH)
     let offX = (float(pxW) - logW * fitSc) * 0.5f
