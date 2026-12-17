@@ -224,7 +224,7 @@ This also prints `24.49`. The repository includes [other command-line tools, a R
 
 ## LexKernel
 
-[LexKernel](LEXKERNEL.md) is a shared-nothing x86-64 operating system kernel written in Lexell in ~55,000 lines of code (`55,634` code LOC / `58,576` total LOC full; `54,165` code LOC headless server profile), with zero locks and zero background kernel threads. It scales to 255 NUMA-aware cores with lock-free per-core EEVDF scheduling, applies OS security patches live in ~1 ms without rebooting or dropping connections, isolates kernel faults to a single task, reserves hardware SSD headroom for latency-sensitive requests, and runs unmodified Linux x86-64 binaries (Rust, Ruby, Python, OpenJDK, .NET 10, Git, Go, PostgreSQL, Node.js, plus multi-process browser sandboxes with sealed `memfd`, `SOCK_SEQPACKET`/`SCM_RIGHTS`, and `seccomp-bpf`) alongside zero-syscall native Lexell services.
+[LexKernel](LEXKERNEL.md) is a shared-nothing x86-64 operating system kernel written in Lexell in ~55,000 lines of code (`55,149` code LOC / `58,133` total LOC full; `53,680` code LOC headless server profile), with zero locks and zero background kernel threads. It scales to 255 NUMA-aware cores with lock-free per-core EEVDF scheduling, applies OS security patches live in ~1 ms without rebooting or dropping connections, isolates kernel faults to a single task, reserves hardware SSD headroom for latency-sensitive requests, and runs unmodified Linux x86-64 binaries (Rust, Ruby, Python, OpenJDK, .NET 10, Git, Go, PostgreSQL, Node.js, plus multi-process browser sandboxes with sealed `memfd`, `SOCK_SEQPACKET`/`SCM_RIGHTS`, and `seccomp-bpf`) alongside zero-syscall native Lexell services.
 
 ## LexDesk
 
