@@ -1715,6 +1715,7 @@ fn bspMain(
     if step == 37 { return runStep37(core0, pm) }
     if step == 38 { return runStep38(core0, pm) }
     if step == 39 { return runStep39(core0, pm) }
+    if step == 40 { return runStep40(core0, pm) }
 
     return 999
 }
@@ -5588,6 +5589,10 @@ fn s39ResetLoads(core0: mut &tcb.CoreLocal, mp: mut &[tcb.CorePeerTable], nCpus:
     core0.nextThreadCore = 0
 }
 
+fn s39Enc(qos: byte): wlm.EnclaveTag {
+    return wlm.EnclaveTag{qosClass: qos, flags: 0, deadlineTicks: 0}
+}
+
 fn runStep39(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
     if !core0.hasPeers() { return 3901 }
     let mp = arch.virtSliceMut[tcb.CorePeerTable](core0.peerTableVa, 1)
@@ -5633,26 +5638,26 @@ fn runStep39(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
     s39ResetLoads(core0, mp, 8)
     var m3: u32 = 0
     for _i in 0..3 {
-        let p = proc.pickLeastLoadedCore(core0, -1, emptySvc, wlm.QOS_INTERACTIVE, true)
+        let p = proc.pickLeastLoadedCore(core0, -1, emptySvc, s39Enc(wlm.QOS_INTERACTIVE), true)
         m3 |= (u32(1) << int(p))
     }
     if m3 != u32(0x54) { return 3910 } // must be App physical primaries {2, 4, 6}
-    let p4 = proc.pickLeastLoadedCore(core0, -1, emptySvc, wlm.QOS_INTERACTIVE, true)
+    let p4 = proc.pickLeastLoadedCore(core0, -1, emptySvc, s39Enc(wlm.QOS_INTERACTIVE), true)
     if p4 != 0 { return 3911 } // 4th thread borrows Core 0 physical core before any SMT sibling
     var m567: u32 = 0
     for _i in 0..3 {
-        let p = proc.pickLeastLoadedCore(core0, -1, emptySvc, wlm.QOS_INTERACTIVE, true)
+        let p = proc.pickLeastLoadedCore(core0, -1, emptySvc, s39Enc(wlm.QOS_INTERACTIVE), true)
         m567 |= (u32(1) << int(p))
     }
     if m567 != u32(0xa8) { return 3912 } // 5..7 fill App SMT siblings {3, 5, 7}
-    let p8 = proc.pickLeastLoadedCore(core0, -1, emptySvc, wlm.QOS_INTERACTIVE, true)
+    let p8 = proc.pickLeastLoadedCore(core0, -1, emptySvc, s39Enc(wlm.QOS_INTERACTIVE), true)
     if p8 != 1 { return 3913 } // 8th thread borrows Core-0 SMT sibling last
 
     // QOS_BATCH_BG must avoid BOTH Core 0 and Core-0 SMT sibling (1)
     s39ResetLoads(core0, mp, 8)
     var mb: u32 = 0
     for _i in 0..12 {
-        let p = proc.pickLeastLoadedCore(core0, -1, emptySvc, wlm.QOS_BATCH_BG, true)
+        let p = proc.pickLeastLoadedCore(core0, -1, emptySvc, s39Enc(wlm.QOS_BATCH_BG), true)
         if p == 0 || p == 1 { return 3914 }
         mb |= (u32(1) << int(p))
     }
@@ -5673,8 +5678,8 @@ fn runStep39(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
     }
     // Spread (!preferLocal): 1st picks cluster 0 (c=1), 2nd must pick cluster 1 (c in 4..7)!
     s39ResetLoads(core0, mp, 8)
-    let sp1 = proc.pickLeastLoadedCore(core0, -1, emptySvc, wlm.QOS_INTERACTIVE, false)
-    let sp2 = proc.pickLeastLoadedCore(core0, -1, emptySvc, wlm.QOS_INTERACTIVE, false)
+    let sp1 = proc.pickLeastLoadedCore(core0, -1, emptySvc, s39Enc(wlm.QOS_INTERACTIVE), false)
+    let sp2 = proc.pickLeastLoadedCore(core0, -1, emptySvc, s39Enc(wlm.QOS_INTERACTIVE), false)
     if mp[0].coreL2Group[int(sp1)] == mp[0].coreL2Group[int(sp2)] { return 3920 }
 
     // 1-NUMA multi-CCD L3 locality (preferLocal=true, caller on Core 0 / CCD 0):
@@ -5682,7 +5687,7 @@ fn runStep39(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
     s39ResetLoads(core0, mp, 8)
     var mccd0: u32 = 0
     for _i in 0..3 {
-        let p = proc.pickLeastLoadedCore(core0, -1, emptySvc, wlm.QOS_INTERACTIVE, true)
+        let p = proc.pickLeastLoadedCore(core0, -1, emptySvc, s39Enc(wlm.QOS_INTERACTIVE), true)
         mccd0 |= (u32(1) << int(p))
     }
     if mccd0 != u32(0x0e) { return 3921 }
@@ -5703,7 +5708,7 @@ fn runStep39(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
     s39ResetLoads(core0, mp, 8)
     var msla: u32 = 0
     for _i in 0..3 {
-        let p = proc.pickLeastLoadedCore(core0, -1, emptySvc, wlm.QOS_LATENCY_SLA, true)
+        let p = proc.pickLeastLoadedCore(core0, -1, emptySvc, s39Enc(wlm.QOS_LATENCY_SLA), true)
         if p >= 4 { return 3930 }
         msla |= (u32(1) << int(p))
     }
@@ -5713,7 +5718,7 @@ fn runStep39(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
     s39ResetLoads(core0, mp, 8)
     var mbg: u32 = 0
     for _i in 0..4 {
-        let p = proc.pickLeastLoadedCore(core0, -1, emptySvc, wlm.QOS_BATCH_BG, true)
+        let p = proc.pickLeastLoadedCore(core0, -1, emptySvc, s39Enc(wlm.QOS_BATCH_BG), true)
         if p < 4 { return 3932 }
         mbg |= (u32(1) << int(p))
     }
@@ -5723,13 +5728,13 @@ fn runStep39(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
     s39ResetLoads(core0, mp, 8)
     var mip: u32 = 0
     for _i in 0..4 {
-        let p = proc.pickLeastLoadedCore(core0, -1, emptySvc, wlm.QOS_INTERACTIVE, true)
+        let p = proc.pickLeastLoadedCore(core0, -1, emptySvc, s39Enc(wlm.QOS_INTERACTIVE), true)
         mip |= (u32(1) << int(p))
     }
     if mip != u32(0x0f) { return 3934 }
     var mie: u32 = 0
     for _i in 0..4 {
-        let p = proc.pickLeastLoadedCore(core0, -1, emptySvc, wlm.QOS_INTERACTIVE, true)
+        let p = proc.pickLeastLoadedCore(core0, -1, emptySvc, s39Enc(wlm.QOS_INTERACTIVE), true)
         mie |= (u32(1) << int(p))
     }
     if mie != u32(0xf0) { return 3935 }
@@ -5749,6 +5754,239 @@ fn runStep39(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
     core0.l3GroupCount    = savedL3Cnt
     core0.hasSmt          = savedHasSmt
     core0.hasHybrid       = savedHasHybrid
+    return 0
+}
+
+fn runStep40(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
+    // Step 40: Declarative EnclaveTag PlacementHint (HiperDispatch-style cache-coupling policy)
+    // on simulated 16-core 2-NUMA / 4-CCD / shared-L2 / SMT topologies.
+    if !core0.hasPeers() { return 4001 }
+    let mp = arch.virtSliceMut[tcb.CorePeerTable](core0.peerTableVa, 1)
+    let emptySvc = tcb.zeroServiceCtx()
+
+    // 40.0 Verify EnclaveTag bit encoding preserves ENCLAVE_F_TRACE and round-trips cleanly
+    let baseTr = wlm.EnclaveTag{qosClass: wlm.QOS_INTERACTIVE, flags: wlm.ENCLAVE_F_TRACE, deadlineTicks: 5}
+    if wlm.placementOf(baseTr) != wlm.PLACE_AUTO { return 4002 }
+    let ePack  = wlm.withPlacement(baseTr, wlm.PLACE_PACK_CACHE)
+    let eSprd  = wlm.withPlacement(baseTr, wlm.PLACE_SPREAD_BW)
+    let eReact = wlm.withPlacement(baseTr, wlm.PLACE_ISOLATE_REACTOR)
+    if wlm.placementOf(ePack) != wlm.PLACE_PACK_CACHE || (ePack.flags & wlm.ENCLAVE_F_TRACE) == 0 { return 4003 }
+    if wlm.placementOf(eSprd) != wlm.PLACE_SPREAD_BW  || (eSprd.flags & wlm.ENCLAVE_F_TRACE) == 0 { return 4004 }
+    if wlm.placementOf(eReact) != wlm.PLACE_ISOLATE_REACTOR || (eReact.flags & wlm.ENCLAVE_F_TRACE) == 0 { return 4005 }
+    if ePack.qosClass != wlm.QOS_INTERACTIVE || ePack.deadlineTicks != 5 { return 4006 }
+
+    // Save mutable core0 topology fields
+    let savedDynBase   = core0.dynArenaBase
+    let savedCpuCount  = core0.cpuCount
+    let savedCoreId    = core0.coreId
+    let savedDaemonCnt = core0.daemonTaskCount
+    let savedNumaCnt   = core0.numaNodeCount
+    let savedL3Cnt     = core0.l3GroupCount
+    let savedNumaNode  = core0.numaNode
+    let savedL3Group   = core0.l3Group
+    let savedL2Group   = core0.l2Group
+    let savedPhysId    = core0.physCoreId
+    let savedHasSmt    = core0.hasSmt
+    let savedHasHybrid = core0.hasHybrid
+    let savedActCnt    = core0.activeTaskCount
+
+    // --- Setup Topology A: 16-core, 2-NUMA (0..7, 8..15), 4-CCD (0..3, 4..7, 8..11, 12..15), 8 shared-L2 pairs ---
+    core0.dynArenaBase    = 0
+    core0.cpuCount        = 16
+    core0.coreId          = 0
+    core0.daemonTaskCount = 1
+    core0.activeTaskCount = 0
+    core0.numaNodeCount   = 2
+    core0.l3GroupCount    = 4
+    core0.numaNode        = 0
+    core0.l3Group         = 0
+    core0.l2Group         = 0
+    core0.physCoreId      = 0
+    core0.hasSmt          = 0
+    core0.hasHybrid       = 0
+    for c in 0..16 {
+        mp[0].apicIds[c]       = u32(c)
+        mp[0].coreNumaNode[c]  = u16(c >> 3)
+        mp[0].coreL3Group[c]   = u16(c >> 2)
+        mp[0].coreL2Group[c]   = u16(c >> 1)
+        mp[0].corePhysId[c]    = u16(c)
+        mp[0].coreTopoFlags[c] = 0
+    }
+
+    // 40A: PLACE_PACK_CACHE packs 4 threads strictly inside CCD 0 / Node 0 (filling same L2 first!)
+    s39ResetLoads(core0, mp, 16)
+    let packInter = wlm.withPlacement(s39Enc(wlm.QOS_INTERACTIVE), wlm.PLACE_PACK_CACHE)
+    var packMask: u32 = 0
+    let pk0 = proc.pickLeastLoadedCore(core0, -1, emptySvc, packInter, true)
+    let pk1 = proc.pickLeastLoadedCore(core0, -1, emptySvc, packInter, true)
+    let pk2 = proc.pickLeastLoadedCore(core0, -1, emptySvc, packInter, true)
+    let pk3 = proc.pickLeastLoadedCore(core0, -1, emptySvc, packInter, true)
+    // First 2 picks must fill L2_0 ({0, 1}), next 2 fill L2_1 ({2, 3}), all 4 strictly in CCD 0!
+    if mp[0].coreL2Group[int(pk0)] != u16(0) || mp[0].coreL2Group[int(pk1)] != u16(0) { return 4010 }
+    packMask = (u32(1) << int(pk0)) | (u32(1) << int(pk1)) | (u32(1) << int(pk2)) | (u32(1) << int(pk3))
+    if packMask != u32(0x000f) { return 4011 }
+
+    // QOS_BATCH_BG + PLACE_PACK_CACHE: avoids Core 0, stays strictly inside CCD 0 ({1, 2, 3})
+    s39ResetLoads(core0, mp, 16)
+    let packBatch = wlm.withPlacement(s39Enc(wlm.QOS_BATCH_BG), wlm.PLACE_PACK_CACHE)
+    var packBatchMask: u32 = 0
+    for _i in 0..4 {
+        let p = proc.pickLeastLoadedCore(core0, -1, emptySvc, packBatch, true)
+        if p == 0 || mp[0].coreL3Group[int(p)] != u16(0) { return 4012 }
+        packBatchMask |= (u32(1) << int(p))
+    }
+    if packBatchMask != u32(0x000e) { return 4013 }
+
+    // 40B: PLACE_SPREAD_BW spreads 4 threads across ALL 4 distinct L3 CCDs & BOTH NUMA nodes,
+    // and next 4 threads hit ALL 8 distinct L2 clusters!
+    s39ResetLoads(core0, mp, 16)
+    let spreadInter = wlm.withPlacement(s39Enc(wlm.QOS_INTERACTIVE), wlm.PLACE_SPREAD_BW)
+    var ccdMask: u32 = 0
+    var l2Mask4: u32 = 0
+    var node0Cnt = 0
+    var node1Cnt = 0
+    for _i in 0..4 {
+        let p = proc.pickLeastLoadedCore(core0, -1, emptySvc, spreadInter, true)
+        ccdMask |= (u32(1) << int(mp[0].coreL3Group[int(p)]))
+        l2Mask4 |= (u32(1) << int(mp[0].coreL2Group[int(p)]))
+        if mp[0].coreNumaNode[int(p)] == u16(0) { node0Cnt += 1 } else { node1Cnt += 1 }
+    }
+    if ccdMask != u32(0x0f) || node0Cnt != 2 || node1Cnt != 2 { return 4020 }
+    var l2Mask8 = l2Mask4
+    for _i in 0..4 {
+        let p = proc.pickLeastLoadedCore(core0, -1, emptySvc, spreadInter, true)
+        l2Mask8 |= (u32(1) << int(mp[0].coreL2Group[int(p)]))
+    }
+    if l2Mask8 != u32(0xff) { return 4021 }
+
+    // 40C: PLACE_ISOLATE_REACTOR keeps Core 1 (the reactor) completely clear while offloading
+    // 4 workers onto Cores 2..N without hitting Core 0 (QOS_BATCH_BG or daemon service core) or Core 1!
+    core0.coreId     = 1
+    core0.numaNode   = 0
+    core0.l3Group    = 0
+    core0.l2Group    = 0
+    core0.physCoreId = 1
+    s39ResetLoads(core0, mp, 16)
+    let reactBatch = wlm.withPlacement(s39Enc(wlm.QOS_BATCH_BG), wlm.PLACE_ISOLATE_REACTOR)
+    for _i in 0..4 {
+        let p = proc.pickLeastLoadedCore(core0, -1, emptySvc, reactBatch, true)
+        if p == 0 || p == 1 { return 4030 }
+    }
+    // Also interactive reactor on Core 1 with Core-0 services (on 4-core subset 0..3):
+    // all 4 workers must land strictly on sibling App Cores {2, 3} (0 on Core 0, 0 on Core 1)!
+    core0.cpuCount      = 4
+    core0.numaNodeCount = 1
+    core0.l3GroupCount  = 1
+    s39ResetLoads(core0, mp, 4)
+    let reactInter = wlm.withPlacement(s39Enc(wlm.QOS_INTERACTIVE), wlm.PLACE_ISOLATE_REACTOR)
+    var reactMask: u32 = 0
+    for _i in 0..4 {
+        let p = proc.pickLeastLoadedCore(core0, -1, emptySvc, reactInter, true)
+        if p == 0 || p == 1 { return 4031 }
+        reactMask |= (u32(1) << int(p))
+    }
+    if reactMask != u32(0x0c) { return 4032 } // strictly {2, 3}
+
+    // --- Setup Topology B: 16-CPU SMT (8 phys x 2 SMT), 2-NUMA, 4-CCD ---
+    core0.cpuCount      = 16
+    core0.numaNodeCount = 2
+    core0.l3GroupCount  = 4
+    core0.hasSmt        = 1
+    for c in 0..16 {
+        mp[0].apicIds[c]       = u32(c)
+        mp[0].coreNumaNode[c]  = u16(c >> 3)
+        mp[0].coreL3Group[c]   = u16(c >> 2)
+        mp[0].coreL2Group[c]   = u16(c >> 2)
+        mp[0].corePhysId[c]    = u16(c >> 1)
+        var tf: byte = 0
+        if (c & 1) == 1 {
+            tf |= tcb.TOPO_F_SMT_SIBLING
+            if c == 1 { tf |= tcb.TOPO_F_SVC_SIBLING }
+        }
+        mp[0].coreTopoFlags[c] = tf
+    }
+    // 40D: PLACE_PACK_CACHE on SMT (caller on Core 2, CCD 0) fills phys cores in CCD 0 then SMT siblings in CCD 0 BEFORE spilling to CCD 1!
+    core0.coreId     = 2
+    core0.numaNode   = 0
+    core0.l3Group    = 0
+    core0.l2Group    = 0
+    core0.physCoreId = 1
+    s39ResetLoads(core0, mp, 16)
+    var smtPackMask: u32 = 0
+    for _i in 0..4 {
+        let p = proc.pickLeastLoadedCore(core0, -1, emptySvc, packInter, true)
+        if mp[0].coreL3Group[int(p)] != u16(0) { return 4040 }
+        smtPackMask |= (u32(1) << int(p))
+    }
+    if smtPackMask != u32(0x000f) { return 4041 }
+
+    // 40E: PLACE_SPREAD_BW on SMT fills all 7 distinct App physical primaries {2,4,6,8,10,12,14} first (0 SMT siblings)!
+    core0.coreId     = 0
+    core0.numaNode   = 0
+    core0.l3Group    = 0
+    core0.l2Group    = 0
+    core0.physCoreId = 0
+    s39ResetLoads(core0, mp, 16)
+    var smtSpreadMask: u32 = 0
+    for _i in 0..7 {
+        let p = proc.pickLeastLoadedCore(core0, -1, emptySvc, spreadInter, true)
+        if (mp[0].coreTopoFlags[int(p)] & tcb.TOPO_F_SMT_SIBLING) != 0 || p == 0 { return 4042 }
+        smtSpreadMask |= (u32(1) << int(p))
+    }
+    if smtSpreadMask != u32(0x5554) { return 4043 } // bits 2,4,6,8,10,12,14
+
+    // 40F: PLACE_ISOLATE_REACTOR on SMT protects BOTH reactor Core 2 and its SMT sibling Core 3!
+    core0.coreId     = 2
+    core0.numaNode   = 0
+    core0.l3Group    = 0
+    core0.l2Group    = 0
+    core0.physCoreId = 1
+    s39ResetLoads(core0, mp, 16)
+    for _i in 0..4 {
+        let p = proc.pickLeastLoadedCore(core0, -1, emptySvc, reactBatch, true)
+        if p == 0 || p == 1 || p == 2 || p == 3 { return 4044 }
+    }
+
+    // 40G: PLACE_AUTO matches existing default behavior cleanly on 16-CPU SMT (phys-first on CCD 0 -> CCD 1 -> Node 1)
+    core0.coreId     = 0
+    core0.numaNode   = 0
+    core0.l3Group    = 0
+    core0.l2Group    = 0
+    core0.physCoreId = 0
+    s39ResetLoads(core0, mp, 16)
+    let autoP1 = proc.pickLeastLoadedCore(core0, -1, emptySvc, s39Enc(wlm.QOS_INTERACTIVE), true)
+    if autoP1 != 2 { return 4045 } // App physical primary in CCD 0
+
+    // 40H: Verify /proc/<pid>/enclave & /proc/<pid>/status format placement=packed|spread|reactor
+    let savedEnc = core0.tcbs()[2].enclave
+    let savedId  = core0.tcbs()[2].id
+    let savedSt  = core0.tcbs()[2].state
+    core0.tcbs()[2].id = u16(4040)
+    core0.tcbs()[2].state = tcb.TaskState.Running
+    core0.tcbs()[2].enclave = wlm.withPlacement(s39Enc(wlm.QOS_LATENCY_SLA), wlm.PLACE_SPREAD_BW)
+    let pOut = pm.sliceMut[byte](STAGE4_DATA_PHYS, 2048)
+    for i in 0..2048 { pOut[i] = 0 }
+    let nEnc = procfs.formatFile(core0, procfs.PROC_P_ENCLAVE, u16(4040), mut &pOut[0..1024])
+    let nSt  = procfs.formatFile(core0, procfs.PROC_P_STATUS,  u16(4040), mut &pOut[1024..2048])
+    core0.tcbs()[2].enclave = savedEnc
+    core0.tcbs()[2].id      = savedId
+    core0.tcbs()[2].state   = savedSt
+    if nEnc <= 0 || nSt <= 0 { return 4050 }
+
+    // Restore state
+    core0.dynArenaBase    = savedDynBase
+    core0.cpuCount        = savedCpuCount
+    core0.coreId          = savedCoreId
+    core0.daemonTaskCount = savedDaemonCnt
+    core0.numaNodeCount   = savedNumaCnt
+    core0.l3GroupCount    = savedL3Cnt
+    core0.numaNode        = savedNumaNode
+    core0.l3Group         = savedL3Group
+    core0.l2Group         = savedL2Group
+    core0.physCoreId      = savedPhysId
+    core0.hasSmt          = savedHasSmt
+    core0.hasHybrid       = savedHasHybrid
+    core0.activeTaskCount = savedActCnt
     return 0
 }
 """
@@ -6151,8 +6389,8 @@ int main(int argc, char **argv) {
         assert(fields == 52);
         assert(strstr(p_pstatus, "Name:\\thtop\\nState:\\tS (sleeping)\\nTgid:\\t2\\nPid:\\t2\\nPPid:\\t1\\n") != NULL);
         assert(strstr(p_pstatus, "VmSize:\\t640 kB\\nVmRSS:\\t640 kB\\nThreads:\\t1\\n") != NULL);
-        assert(strstr(p_pstatus, "Qos:\\t1\\nEnclave:\\tlatency-sla\\n") != NULL);
-        assert(strstr(p_penc, "qos: 2 (interactive)\\ndeadline_ticks: 0\\nflags: 0x0\\nnice: 0\\nioprio: 0x4004\\ncaps: 0x1234\\ncore: 0\\nservice_id: 0\\nteam_id: 0\\nisolation: 0x0\\nvip: 0.0.0.0\\neevdf: weight=1024 slice=4 vruntime=0 vdeadline=0 base_weight=1024 donated=0\\n") != NULL);
+        assert(strstr(p_pstatus, "Qos:\\t1\\nEnclave:\\tlatency-sla\\nPlacement:\\tauto\\n") != NULL);
+        assert(strstr(p_penc, "qos: 2 (interactive)\\ndeadline_ticks: 0\\nflags: 0x0\\nnice: 0\\nioprio: 0x4004\\ncaps: 0x1234\\ncore: 0\\nservice_id: 0\\nteam_id: 0\\nisolation: 0x0\\nvip: 0.0.0.0\\neevdf: weight=1024 slice=4 vruntime=0 vdeadline=0 base_weight=1024 donated=0\\nplacement=auto\\n") != NULL);
         assert(strcmp(p_pstatm, "160 160 0 0 0 0 0\\n") == 0);
         assert(strcmp(p_pcmd, "/bin/htop") == 0);
         /* Verify /proc & /proc/2 getdents64 dirent names */
@@ -6359,6 +6597,20 @@ int main(int argc, char **argv) {
         assert(strstr(p_cores, "core=4 apic=4 numa=0 l3=0 l2=4 phys=4 smt=0 type=E ") != NULL);
     }
     printf("PASS Elastic Service Core & Topology Host: SMT 4c/8t phys-first + Core-0 sibling protection, L2 cluster spread, 1-NUMA multi-CCD L3 locality, Intel Hybrid P/E WLM + /proc/cores\\n");
+
+    /* ---- Step 40: Declarative EnclaveTag PlacementHint (HiperDispatch Cache-Coupling Policy) ---- */
+    rc = bspMain(40, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                 hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                 (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+    if (rc != 0) { fprintf(stderr, "Step 40 (EnclaveTag PlacementHint) failed rc=%d\\n", rc); return 1; }
+    {
+        const char *p_enc = (const char *)(ram + STAGE4_DATA_PHYS);
+        const char *p_st  = (const char *)(ram + STAGE4_DATA_PHYS + 1024);
+        assert(strstr(p_enc, "flags: 0x8\\n") != NULL);
+        assert(strstr(p_enc, "placement=spread\\n") != NULL);
+        assert(strstr(p_st, "Enclave:\\tlatency-sla\\nPlacement:\\tspread\\n") != NULL);
+    }
+    printf("PASS EnclaveTag PlacementHint Host (Step 40): 16-core 2-NUMA/4-CCD/shared-L2/SMT PACK_CACHE, SPREAD_BW, ISOLATE_REACTOR, AUTO & /proc/enclave\\n");
 
     /* ---- Step 7: Verify rt_kernel_panic fires on bounds trap in child ---- */
     fflush(stdout);

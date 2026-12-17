@@ -57,14 +57,27 @@ LexKernel applies that exact work-conserving headroom philosophy to CPU cores ac
    - **Shared L2 & 1-NUMA multi-CCD L3:** Uncoupled tasks spread across less-busy L2 clusters; tightly coupled `CLONE_VM` threads prefer same NUMA + same L3 CCD + same L2 even on single-NUMA multi-CCD CPUs (e.g., dual-CCD Ryzen).
    - **Hybrid P/E WLM mapping:** On Intel hybrid CPUs, `QOS_CRITICAL_SYS` / `QOS_LATENCY_SLA` prefer **P-cores**, `QOS_BATCH_BG` prefers **E-cores**, and `QOS_INTERACTIVE` fills P-cores first before overflowing cleanly onto E-cores.
 
+### 3.1 Declarative `EnclaveTag` `PlacementHint` (HiperDispatch Cache-Coupling Policy)
+
+Inspired by IBM z/OS **`HiperDispatch`** vertical vs. horizontal core polarization, LexKernel encodes a declarative 2-bit **`PlacementHint`** directly inside bits `2..3` of `EnclaveTag.flags` (`sizeof(EnclaveTag) == 4 B` unchanged, zero struct growth) via `SYS_LEXELL_SET_ENCLAVE` (452), `lexkernel.setEnclavePlacement()`, `lexrun --coupling`, or `lex.yaml` (`coupling: auto|packed|spread|reactor` in `LexPlex`):
+
+| Hint (`EnclaveTag.flags` bits `2..3`) | `lex.yaml` / `/proc` Name | Polarization & Core Placement Policy | Ideal Workloads |
+|---|---|---|---|
+| **`PLACE_AUTO` (`0`)** | `auto` *(default)* | Exact default WLM + Elastic Service Core + topology heuristic | General-purpose / unspecified workloads |
+| **`PLACE_PACK_CACHE` (`1`)** | `packed` | **Vertical polarization:** packs threads tightly inside the caller's shared L2 → shared L3 CCD → local NUMA node (filling idle physical cores then SMT siblings inside the local chiplet before ever spilling across a CCD or NUMA boundary) | Stateful, lock-heavy, shared-heap / shared-`CR3` databases & caches |
+| **`PLACE_SPREAD_BW` (`2`)** | `spread` | **Horizontal polarization:** fans threads across distinct physical cores (heavy SMT sibling penalty), distinct NUMA nodes, distinct L3 CCDs, and least-loaded L2 clusters, and allows clean `execve` migration off Core 0 | Stateless HTTP/TLS handlers, crypto, AI, video & memory-bandwidth workers |
+| **`PLACE_ISOLATE_REACTOR` (`3`)** | `reactor` | **Reactor + worker pool isolation:** strongly protects the caller's event-loop core (and its SMT sibling) plus Service Core 0, offloading spawned blocking workers cleanly onto sibling App Cores | Event-loop reactors + blocking pools (e.g. Python `asyncio` + `ThreadPoolExecutor`, `libuv`, `tokio`) |
+
+All four modes strictly preserve `QOS_BATCH_BG` exclusion from Core 0 (and its SMT sibling), inherit cleanly across `fork()`, `clone()`, and `execve()` (including cross-core `MIGRATE_EXEC` and unmodified OCI containers deployed by `LexPlex` with `coupling:`), and survive `setpriority()` / `ioprio_set()` updates untouched. Inspect live placement policy via `/proc/<pid>/enclave` (`placement=auto|packed|spread|reactor`) and `/proc/<pid>/status` (`Placement:`).
+
 ---
 
 ## 4. Live Observability & Verified KVM Telemetry (Gates 17A, 24B & Elastic Service Core)
 
 Operators and diagnostics inspect live EEVDF, WLM, Elastic Service Core, and hardware topology state directly through `/proc`:
 
-- **`/proc/<pid>/enclave`**: `qos`, `weight`, `base_weight`, `donated`, `slice`, `vruntime`, `vdeadline`
-- **`/proc/<pid>/status`**: includes the `Enclave:` summary line for every task
+- **`/proc/<pid>/enclave`**: `qos`, `weight`, `base_weight`, `donated`, `slice`, `vruntime`, `vdeadline`, `placement=auto|packed|spread|reactor`
+- **`/proc/<pid>/status`**: includes `Enclave:` and `Placement:` summary lines for every task
 - **`/proc/lexkernel`**: exports `wlm_*`, `eevdf_picks`, `eevdf_preempts`, `eevdf_vclock`, `eevdf_donations`, `service_core_borrows`, `service_core_reclaims`, and `service_core_poll_hits`
 - **`/proc/cores`**: exports per-core `apic=`, `numa=`, `l3=`, `l2=`, `phys=`, `smt=`, and (on hybrid CPUs) `type=P|E`
 
@@ -72,6 +85,7 @@ Operators and diagnostics inspect live EEVDF, WLM, Elastic Service Core, and har
 - **Gate 17A (WLM + EEVDF + IPC Donation):** Verifies Linux `nice`/`ioprio` mapping onto `EnclaveTag`, `/proc/self/enclave` and `/proc/lexkernel` telemetry, EEVDF weighted CPU share enforcement, IPC weight donation across local IPC/servers, and `WLM_SLA_PASS` (`live_pages == 22`).
 - **Gate 24B (WLM Saturation P99):** Exercises `QOS_LATENCY_SLA` storage reads under 100% concurrent `QOS_BATCH_BG` disk+CPU saturation, proving the 25% reserved SSD DMA headroom keeps foreground tail latency bounded.
 - **Elastic Service Core & SMT Topology Gate (`test_elastic_service_core.py`):** Verified live across **2, 4, and 8 vCPUs + 8 vCPU SMT (`4c/8t`)** — `0` `QOS_BATCH_BG` placements on Core 0 or its SMT sibling, `0` borrows under `N-1` light load, smooth Core-0 borrowing under saturation, **`480–522` zero-IPI adaptive poll hits**, **`122–123` instant reclaims** keeping 40 `ext4` operations at **`2.88–3.18 ms`** even under 100% CPU saturation, and exact SMT physical-core-first placement (`live_pages == 22`, `e2fsck -fn = 0`).
+- **Declarative `EnclaveTag` `PlacementHint` Gate (`test_enclave_placement.py` + `test_kernel_subsystems.py` Step 40):** Verified on simulated 16-core 2-NUMA / 4-CCD / shared-L2 / SMT topologies and live **2-NUMA `-smp 8`** + **4-vCPU** KVM — proving `PLACE_PACK_CACHE` keeps threads strictly on the caller's NUMA node (`mask=0xe`), `PLACE_SPREAD_BW` spreads evenly across both NUMA nodes (`mask=0x36`, 2+2), and `PLACE_ISOLATE_REACTOR` keeps both the AP reactor core and Service Core 0 uncontended (`mask=0xc`, `live_pages == 22`, `e2fsck -fn = 0`).
 
 ---
 
@@ -92,6 +106,7 @@ Building on the SMT, L2, L3/CCD, and P/E topology table already in `CorePeerTabl
 ```bash
 python3 lexell/kernel-poc/tests/test_kvm_e2e.py
 python3 lexell/kernel-poc/tests/test_elastic_service_core.py
+python3 lexell/kernel-poc/tests/test_enclave_placement.py
 ```
 
 *Next: [Zero-Lock 255-Core NUMA Scaling, Zero-Copy Sharing & `LexRing` I/O →](zero-lock-io.md)*
