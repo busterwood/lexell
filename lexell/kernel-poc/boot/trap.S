@@ -729,7 +729,7 @@ lxl_resume_tcb:
     mov rcx, qword ptr [r8 + TCB_FPU_PTR]
     test rcx, rcx
     jz .Lload_new_fpu
-    mov eax, 7
+    mov eax, 0xe7
     xor edx, edx
     xsave64 [rcx]
     mov byte ptr [r8 + TCB_FPU_USED], 1
@@ -747,17 +747,17 @@ lxl_resume_tcb:
     xor ecx, ecx
     xgetbv
     pop rcx
-    and eax, 7
+    and eax, 0xe7
     and qword ptr [rcx + 512], rax
 .Lxrstor_ready:
-    mov eax, 7
+    mov eax, 0xe7
     xor edx, edx
     xrstor64 [rcx]
     jmp .Ldone_fpu
 
 .Linit_new_fpu:
     lea rcx, [rip + default_xsave_zero]
-    mov eax, 7
+    mov eax, 0xe7
     xor edx, edx
     xrstor64 [rcx]
     ldmxcsr dword ptr [rip + default_mxcsr]
@@ -981,7 +981,7 @@ lxl_do_svm_vmrun:
     mov rcx, qword ptr [r8 + TCB_FPU_PTR]
     test rcx, rcx
     jz .Lsvm_clear_fpu
-    mov eax, 7
+    mov eax, 0xe7
     xor edx, edx
     xsave64 [rcx]
     mov byte ptr [r8 + TCB_FPU_USED], 1
@@ -1064,7 +1064,7 @@ default_mxcsr:
     .long 0x1f80
 .align 64
 default_xsave_zero:
-    .zero 832
+    .zero 3072
 
 /* =========================================================================
  * 5. RING-3 ELF64 vDSO (4 KiB .rodata.vdso) + vvar PAGE (4 KiB .bss)

@@ -92,6 +92,18 @@ pub fn setExecPath(core: mut &tcb.CoreLocal, idx: int, path: &str) {
     for e in 0..n { core.tcbPtr(idx)[0].execPath[e] = bytes[e] }
 }
 
+const INLINE_FPU_SLOTS: int = 64
+
+fn allocFpuSlotPtr(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, slot: int): u64 {
+    if slot < INLINE_FPU_SLOTS {
+        return if core.fpuPoolPtr != 0 { core.fpuPoolPtr + u64(slot) * 4096 } else { 0 }
+    }
+    match core.pool.allocZeroed(pm) {
+        Some(fp) { return core.hhdmBase + fp }
+        None     { return 0 }
+    }
+}
+
 pub fn spawnLoadedElf(core: mut &tcb.CoreLocal, slotIdx: byte, loaded: elf.LoadedElf) {
     let idx = int(slotIdx)
     let pid = allocPid(core)
@@ -134,11 +146,7 @@ pub fn spawnLoadedElf(core: mut &tcb.CoreLocal, slotIdx: byte, loaded: elf.Loade
     core.tcbPtr(idx)[0].brkCurrent    = loaded.initialBrk
     core.tcbPtr(idx)[0].mmapNext      = uaccess.USER_MMAP_BASE
     core.tcbPtr(idx)[0].memUsedPages  = u32(0)
-    core.tcbPtr(idx)[0].fpuStatePtr   = if core.fpuPoolPtr != 0 {
-        core.fpuPoolPtr + u64(idx) * 1024
-    } else {
-        0
-    }
+    core.tcbPtr(idx)[0].fpuStatePtr   = allocFpuSlotPtr(core, arch.PhysMapper.new(core.hhdmBase), idx)
     core.tcbPtr(idx)[0].parentIdx     = byte(0xff)
     core.tcbPtr(idx)[0].waitStatus    = u32(0)
     core.tcbPtr(idx)[0].enclave       = wlm.EnclaveTag.defaultInteractive()
@@ -267,6 +275,37 @@ fn completeSelfLexFsProxyAck(
     let auxTag = (auxVal >> 60) & 0x0f
     let l0 = core.tcbPtrRo(slot)[0].fdTableL0Phys
     let lCore = core.tcbPtrRo(slot)[0].leaderCore
+    if rOp == ring.FD_OP_LEXFS_REQ && auxTag == 4 && bPhys != 0 && l0 != 0 && lCore != core.coreId {
+        let bReq = pm.sliceMut[lexfs.LexFsReq](bPhys, 1)
+        if bReq[0].reqKind == lexfs.REQ_FAULT_SHARE_RO {
+            let physArrPhys = bReq[0].arg2 & pmm.PAGE_MASK
+            let cr3 = core.tcbPtrRo(slot)[0].regs.cr3
+            let lSlot = u64(core.tcbPtrRo(slot)[0].fdLeaderIdx)
+            let seqN = core.fdProxySeq
+            core.fdProxySeq = seqN +% 1
+            core.tcbPtr(slot)[0].proxyReqSeq   = seqN
+            core.tcbPtr(slot)[0].proxyWaitCore = lCore
+            core.tcbPtr(slot)[0].proxyOp       = ring.FD_OP_MM_FAULT
+            core.tcbPtr(slot)[0].cont          = tcb.SyscallCont.WaitFdProxy {
+                userBufVa: 0, userBufVa2: 0, reqOp: ring.FD_OP_MM_FAULT, outLen: 0, dirWriteToUser: false
+            }
+            var mapCnt: u64 = 0
+            if (retRax >> 63) == 0 && physArrPhys != 0 {
+                mapCnt = retRax
+            } else {
+                if physArrPhys != 0 { core.pool.freeFrame(pm, physArrPhys) }
+                bReq[0].op     = lexfs.OP_READ
+                bReq[0].length = pmm.PAGE_SIZE
+                bReq[0].done   = 0
+                bReq[0].arg2   = u64(1)
+            }
+            let _uM = core.pushPeerMsg(lCore, ring.KernelMsg.fdProxyReq(core.coreId, ring.FdProxyReqCmd{
+                cr3: cr3, arg1: bPhys, arg2: mapCnt, arg3: lSlot,
+                seq: seqN, fdOrResId: 0, lenOrFlags: u32(1), callerSlot: callerSlot, fdOp: ring.FD_OP_MM_FAULT
+            }))
+            return
+        }
+    }
     if rOp == ring.FD_OP_LEXFS_REQ && (auxTag == 1 || auxTag == 3) && l0 != 0 && lCore != core.coreId {
         if auxTag == 1 && (retRax >> 63) != 0 {
         } else {
@@ -534,6 +573,16 @@ pub fn cleanupLexFsServer(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: in
                 lexfs.freeReqPaths(mut &core.pool, pm, mut &w)
             }
             fs.freeChanState(mut &core.pool, pm)
+            core.mcSeqBegin()
+            core.lexfsCleanSynced = 0
+            core.lexfsUnlinkPending = 0
+            lexfs.mcInvalidateAll(mut &core.lexfsMetaInoGen, mut &core.lexfsMetaPathGen, mut &core.lexfsMetaNegGen, mut &core.lexfsMetaSizeGen)
+            core.mcSeqEnd()
+            if core.execDirCachePhys != 0 {
+                elf.freeExecDir(mut &core.pool, pm, core.execDirCachePhys)
+                core.execDirCachePhys = 0
+                core.execDirCacheIno  = 0
+            }
             continue
         }
         if fs.mounted != 0 && byte(idx) == fs.serverTcbIdx {
@@ -586,6 +635,18 @@ pub fn cleanupLexFsServer(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: in
                 lexfs.freeReqPaths(mut &core.pool, pm, mut &w)
             }
             fs2.freeChanState(mut &core.pool, pm)
+            if slot == 0 {
+                core.mcSeqBegin()
+                core.lexfsCleanSynced = 0
+                core.lexfsUnlinkPending = 0
+                lexfs.mcInvalidateAll(mut &core.lexfsMetaInoGen, mut &core.lexfsMetaPathGen, mut &core.lexfsMetaNegGen, mut &core.lexfsMetaSizeGen)
+                core.mcSeqEnd()
+                if core.execDirCachePhys != 0 {
+                    elf.freeExecDir(mut &core.pool, pm, core.execDirCachePhys)
+                    core.execDirCachePhys = 0
+                    core.execDirCacheIno  = 0
+                }
+            }
             fs2.unpinShmPages(mut &core.pool, pm)
             fs2.mounted = 0
             fs2.starting = 0
@@ -864,6 +925,18 @@ pub fn futexOwnerCore(core: &tcb.CoreLocal, physAddr: u64): byte {
     return byte(int(h % u64(n)))
 }
 
+fn privFutexOwnerCore(core: &tcb.CoreLocal, idx: int): byte {
+    if core.tcbPtrRo(idx)[0].fdTableL0Phys != 0 {
+        return core.tcbPtrRo(idx)[0].leaderCore
+    }
+    return core.coreId
+}
+
+fn futexOwnerForPte(core: &tcb.CoreLocal, privOwner: byte, physAddr: u64, pte: u64): byte {
+    if (pte & vm.PTE_SHARED) == 0 { return privOwner }
+    return futexOwnerCore(core, physAddr)
+}
+
 fn nextFutexSeq(core: mut &tcb.CoreLocal): u32 {
     core.futexSeq = core.futexSeq +% 1
     if core.futexSeq == 0 { core.futexSeq = 1 }
@@ -987,6 +1060,7 @@ pub fn futexRequeueCore(
     txPeer: mut &ring.SpscRing,
     phys1: u64,
     phys2: u64,
+    owner2: byte,
     maxWake: u32,
     maxRequeue: u32,
     outRequeued: mut &u32
@@ -995,7 +1069,6 @@ pub fn futexRequeueCore(
     let b1 = tcb.futexBucket(phys1)
     if core.futexBucketCounts[b1] == 0 { return 0 }
     let b2 = tcb.futexBucket(phys2)
-    let owner2 = futexOwnerCore(core, phys2)
     let sameOwner = (owner2 == core.coreId)
     let start1 = b1 * 4
     var woken: u32 = 0
@@ -1198,15 +1271,7 @@ fn handleSpawnThreadC(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: 
         let coreId     = core.coreId
         let ps         = core.pendingSpawn
         let spawnUmask = core.spawnUmask
-        var dynFpuPtr: u64 = 0
-        if slot < tcb.BOOT_TCBS {
-            dynFpuPtr = if fpuPoolPtr != 0 { fpuPoolPtr + u64(slot) * 1024 } else { 0 }
-        } else {
-            match core.pool.allocZeroed(pm) {
-                Some(fp) { dynFpuPtr = core.hhdmBase + fp }
-                None     { dynFpuPtr = 0 }
-            }
-        }
+        let dynFpuPtr = allocFpuSlotPtr(core, pm, slot)
         if true {
             let tp = core.tcbPtr(slot)
             tp[0].regs = tcb.SavedRegs{
@@ -2079,16 +2144,7 @@ fn proxyCloseLexFsLocks(
     req.proxyCorePlus1 = senderCore + 1
     let pid = if core.tcbPtrRo(lSlot)[0].tgid != 0 { u64(core.tcbPtrRo(lSlot)[0].tgid) } else { u64(core.tcbPtrRo(lSlot)[0].id) }
     req.arg0 = pid
-    var hasOtherFd = false
-    let owner = core.fdOwner(lSlot)
-    let limit = if core.tcbPtrRo(owner)[0].extraFdsPhys == 0 && core.tcbPtrRo(owner)[0].fdTableL0Phys == 0 { tcb.INLINE_FDS } else { tcb.MAX_FDS }
-    for f in 0..limit {
-        let feO = core.getFd(pm, lSlot, f)
-        if (feO.kind == tcb.FD_LEXFS_FILE || feO.kind == tcb.FD_LEXFS_DIR) && u32(feO.targetIdx) == closeIno && ((feO.flags >> 5) & 7) == closeLid {
-            hasOtherFd = true
-            break
-        }
-    }
+    let hasOtherFd = core.hasOtherLexFsInodeFd(pm, lSlot, closeIno, closeLid)
     req.flags = if hasOtherFd { 1 } else { 0 }
     let pMeta = (u64(seq) << 32) | (u64(callerSlot) << 16) | u64(lSlot)
     return fss[0].pushWaiterRemote(mut &core.pool, pm, &req, u16(lSlot), pMeta)
@@ -2201,6 +2257,13 @@ fn handleRemoteSyncSyscall(
         290 { rv = syscall_net.sysEventfd(core, pm, lSlot, a1, a2) }                  // SYS_EVENTFD2
         292 { rv = fdops.sysDup(core, pm, lSlot, a1, a2, a3, 2) }                     // SYS_DUP3
         293 { rv = fdops.sysPipe2(core, pm, lSlot, a1, a2) }                          // SYS_PIPE2
+        318 {                                                                         // SYS_GETRANDOM
+            if a2 == 0 { rv = 0 }
+            else {
+                let total = if a2 > 4096 { 4096 } else { int(a2) }
+                rv = uaccess.fillRandomBytes(mut &core.pool, mut &core.rngState, arch.loadAcquireU64(&core.ticks), core.coreId, pm, core.tcbPtrRo(lSlot)[0].regs.cr3, a1, total)
+            }
+        }
         319 {                                                                         // SYS_MEMFD_CREATE
             let mSlot = memfd.sysCreate(core, pm, lSlot, a1, a2)
             if mSlot < 0 { rv = u64(0) -% u64(-mSlot) }
@@ -2214,7 +2277,12 @@ fn handleRemoteSyncSyscall(
         324 { rv = mm.mmMembarrier(core, pm, lSlot, a1, a2) }                         // SYS_MEMBARRIER
         436 {                                                                         // SYS_CLOSE_RANGE
             var cFd = a1 & 0xffff_ffff
-            while cFd <= a2 && cFd < u64(tcb.MAX_FDS) {
+            let endFd = if a2 >= u64(tcb.MAX_FDS) { u64(tcb.MAX_FDS - 1) } else { a2 }
+            while cFd <= endFd {
+                if (cFd & 511) == 0 && !core.fdChunkPresent(pm, lSlot, int(cFd >> 9)) {
+                    cFd += 512
+                    continue
+                }
                 let _u13 = fdops.closeFd(core, pm, lSlot, int(cFd))
                 cFd += 1
             }
@@ -2270,8 +2338,14 @@ fn tryFdProxySockIoVec(
     core: mut &tcb.CoreLocal, pm: arch.PhysMapper,
     fdOp: u16, fdOrResId: u32, cr3: u64, arg1: u64, arg2: u64
 ): u64 {
-    var total: u64 = 0
     let cnt = if arg2 > 64 { 64 } else { int(arg2) }
+    if fdOp == ring.FD_OP_WRITEV {
+        match syscall_net.tryFastLoopbackWriteV(core, pm, cr3, int(fdOrResId), arg1, cnt) {
+            Some(rv) { return rv }
+            None     {}
+        }
+    }
+    var total: u64 = 0
     for i in 0..cnt {
         var base: u64 = 0
         var blen: u64 = 0
@@ -2452,6 +2526,77 @@ fn handleFdProxyStreamRwOp(
     sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, rv, 0)
 }
 
+pub fn buildFileRoFaultReq(
+    core: &tcb.CoreLocal, pm: arch.PhysMapper, cr3: u64, err: u64, cr2: u64,
+    reqOut: mut &lexfs.LexFsReq
+): bool {
+    if cr3 == 0 || (err & 1) != 0 || (err & 2) != 0 || (err & 8) != 0 || cr2 >= uaccess.USER_STACK_TOP {
+        return false
+    }
+    var lxId: byte = 0
+    if core.coreId == 0 {
+        if core.lexfs.mounted == 0 || (core.lexfs.mountFlags & byte(lexfs.LEXFS_MOUNT_F_RESMGR)) != 0 {
+            return false
+        }
+        lxId = core.lexfs.lexfsId
+    } else {
+        if core.dynArenaBase == 0 { return false }
+        let c0 = arch.virtSlice[tcb.CoreLocal](core.dynArenaBase, 1)
+        if c0[0].lexfs.mounted == 0 || (c0[0].lexfs.mountFlags & byte(lexfs.LEXFS_MOUNT_F_RESMGR)) != 0 {
+            return false
+        }
+        lxId = c0[0].lexfs.lexfsId
+    }
+    let pageVa = cr2 & pmm.PAGE_MASK
+    var lPd: u64 = ~u64(0)
+    var lPt: u64 = 0
+    let e1: u64 = match vm.lookupUserPteRawFast(pm, cr3, pageVa, mut &lPd, mut &lPt) {
+        Some(v) { v }
+        None { return false }
+    }
+    if (e1 & vm.PTE_PRESENT) != 0 || (e1 & vm.PTE_FILE_RO) == 0 || (e1 & vm.PTE_PROT_NONE) != 0 {
+        return false
+    }
+    let isNx = (e1 & vm.PTE_DEMAND_NX) != 0
+    if (err & 16) != 0 && isNx {
+        return false
+    }
+    let ino = vm.fileRoIno(e1)
+    let fPg = vm.fileRoPageIdx(e1)
+    if ino == 0 { return false }
+    let maxCluster: u64 = if isNx { 64 } else { 128 }
+    var cluster: u64 = 1
+    while cluster < maxCluster {
+        let nVa = pageVa + cluster * pmm.PAGE_SIZE
+        if nVa >= uaccess.USER_STACK_TOP { break }
+        match vm.lookupUserPteRawFast(pm, cr3, nVa, mut &lPd, mut &lPt) {
+            Some(ne) {
+                if (ne & vm.PTE_PRESENT) == 0 && (ne & vm.PTE_FILE_RO) != 0 && (ne & vm.PTE_PROT_NONE) == 0 &&
+                   vm.fileRoIno(ne) == ino && ((ne & vm.PTE_DEMAND_NX) != 0) == isNx &&
+                   vm.fileRoPageIdx(ne) == (fPg + cluster) {
+                    cluster += 1
+                } else {
+                    break
+                }
+            }
+            None { break }
+        }
+    }
+    reqOut.reqKind   = lexfs.REQ_FAULT_SHARE_RO
+    reqOut.op        = lexfs.OP_GET_CACHE_PAGES
+    reqOut.ownerCore = 0
+    reqOut.ownerSlot = 0
+    reqOut.lexfsId   = lxId
+    reqOut.ino       = ino
+    reqOut.offset    = fPg << 12
+    reqOut.length    = cluster << 12
+    reqOut.userVa    = pageVa
+    reqOut.arg1      = if isNx { vm.PTE_NX } else { u64(0) }
+    reqOut.arg2      = 0
+    reqOut.callerCr3 = cr3
+    return true
+}
+
 fn handleFdProxyMmAuxOp(
     core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch.PhysMapper,
     senderCore: byte, cmd: ring.FdProxyReqCmd
@@ -2459,9 +2604,96 @@ fn handleFdProxyMmAuxOp(
     let lSlot = int(cmd.arg3 & 0xffff)
     var rv: u64 = ~u64(37)
     if cmd.fdOp == ring.FD_OP_MM_FAULT {
+        let mmIdx = core.fdOwner(lSlot)
+        let cr3 = core.tcbPtrRo(mmIdx)[0].regs.cr3
+        if cmd.lenOrFlags == u32(1) {
+            let bReq = pm.sliceMut[lexfs.LexFsReq](cmd.arg1, 1)
+            let baseVa = bReq[0].userVa
+            let roFlags = bReq[0].arg1
+            let physArrPhys = bReq[0].arg2 & pmm.PAGE_MASK
+            if cmd.arg2 > 0 && physArrPhys != 0 {
+                let numPages = int(cmd.arg2)
+                let physArr = pm.sliceMut[u64](physArrPhys, 512)
+                var lastPdKey: u64 = ~u64(0)
+                var lastPtPhys: u64 = 0
+                for p in 0..numPages {
+                    let dstVa = baseVa + u64(p) * pmm.PAGE_SIZE
+                    var stillLazy = false
+                    match vm.lookupUserPteRawFast(pm, cr3, dstVa, mut &lastPdKey, mut &lastPtPhys) {
+                        Some(pe) {
+                            if (pe & vm.PTE_PRESENT) == 0 && (pe & vm.PTE_FILE_RO) != 0 && (pe & vm.PTE_PROT_NONE) == 0 {
+                                stillLazy = true
+                            }
+                        }
+                        None {}
+                    }
+                    if !stillLazy { continue }
+                    let extPhys = physArr[p]
+                    if extPhys != 0 {
+                        match vm.mapUserPageFast(mut &core.pool, pm, cr3, dstVa, extPhys, roFlags | vm.PTE_EXT_RO, mut &lastPdKey, mut &lastPtPhys) {
+                            Ok(_) {}
+                            Err(_) { break }
+                        }
+                    } else {
+                        match core.pool.allocZeroed(pm) {
+                            Some(nf) {
+                                match vm.mapUserPageFast(mut &core.pool, pm, cr3, dstVa, nf, roFlags, mut &lastPdKey, mut &lastPtPhys) {
+                                    Ok(_) {}
+                                    Err(_) { core.pool.freeFrame(pm, nf); break }
+                                }
+                            }
+                            None { break }
+                        }
+                    }
+                }
+            } else {
+                var stillLazy = false
+                match vm.lookupUserPteRaw(pm, cr3, baseVa) {
+                    Some(pe) {
+                        if (pe & vm.PTE_PRESENT) == 0 && (pe & vm.PTE_FILE_RO) != 0 && (pe & vm.PTE_PROT_NONE) == 0 {
+                            stillLazy = true
+                        }
+                    }
+                    None {}
+                }
+                if stillLazy {
+                    match core.pool.allocZeroed(pm) {
+                        Some(nf) {
+                            match vm.mapUserPage(mut &core.pool, pm, cr3, baseVa, nf, roFlags) {
+                                Ok(_) {}
+                                Err(_) { core.pool.freeFrame(pm, nf) }
+                            }
+                        }
+                        None {}
+                    }
+                }
+            }
+            sendFdProxyAck(core, txPeer, senderCore, cmd.seq, cmd.callerSlot, u64(0), u64(6) << 60)
+            return
+        }
         if mm.mmResolveFault(core, pm, lSlot, cmd.arg2, cmd.arg1) {
             rv = u64(0)
         } else {
+            let reqPhys = core.pathScratchPhys + u64(8) * pmm.PAGE_SIZE
+            let rw = pm.sliceMut[u64](reqPhys, 80)
+            for z in 0..80 { rw[z] = 0 }
+            let fReq = pm.sliceMut[lexfs.LexFsReq](reqPhys, 1)
+            if buildFileRoFaultReq(core, pm, cr3, cmd.arg2, cmd.arg1, mut &fReq[0]) {
+                if core.coreId == 0 {
+                    fReq[0].arg0 = 0
+                    fReq[0].isRemoteProc = 1
+                    fReq[0].proxyCorePlus1 = senderCore + 1
+                    let pMeta = (u64(cmd.seq) << 32) | (u64(cmd.callerSlot) << 16) | u64(lSlot)
+                    let fss = arch.virtSliceMut[lexfs.CoreLexFs](core.lexfsSlotVa(0), 1)
+                    if fss[0].pushWaiterRemote(mut &core.pool, pm, &fReq[0], u16(lSlot), pMeta) {
+                        core.eevdfSyncLexFsSlot(0, pm)
+                        return
+                    }
+                } else {
+                    sendFdProxyAck(core, txPeer, senderCore, cmd.seq, cmd.callerSlot, u64(0), u64(5) << 60)
+                    return
+                }
+            }
             rv = u64(mm.classifySegvCode(core, pm, lSlot, cmd.arg2, cmd.arg1))
         }
     } else if cmd.fdOp == ring.FD_OP_MMAP_FILE_PREP {
@@ -2507,6 +2739,418 @@ fn handleFdProxyMmAuxOp(
     }
     sendFdProxyAck(core, txPeer, senderCore, cmd.seq, cmd.callerSlot, rv, 0)
 }
+fn copyStatToUserFromMeta(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cr3: u64, userVa: u64, isStatx: bool,
+    ino: u32, mode: u32, size: u64, nlink: u32, uid: u32, gid: u32
+): u64 {
+    var st: [144]byte = [0; 144]
+    lexfs.fillStatBuf(ino, mode, size, nlink, mut &st)
+    ring.putU32LE(mut &st, 28, uid)
+    ring.putU32LE(mut &st, 32, gid)
+    if !isStatx {
+        return if uaccess.copyToUser(mut &core.pool, pm, cr3, userVa, &st) { 0 } else { ~u64(13) }
+    }
+    var sx: [256]byte = [0; 256]
+    fdops.statToStatx(&st, mut &sx)
+    return if uaccess.copyToUser(mut &core.pool, pm, cr3, userVa, &sx) { 0 } else { ~u64(13) }
+}
+
+fn findPathMetaFromReq(pm: arch.PhysMapper, cachePhys: u64, pathGen: u32, negGen: u32, kind: byte, req: &lexfs.LexFsReq): int {
+    let plen = int(req.pathLen)
+    if plen <= 0 || plen > lexfs.LEXFS_MC_PATH_MAX { return -1 }
+    if req.pathPagePhys != 0 {
+        let ps = pm.sliceMut[byte](req.pathPagePhys, 4096)
+        return lexfs.mcFindPath(pm, cachePhys, pathGen, negGen, kind, req.callerCreds, &ps[0..plen])
+    }
+    return lexfs.mcFindPath(pm, cachePhys, pathGen, negGen, kind, req.callerCreds, &req.path[0..plen])
+}
+
+pub fn tryServeLexFsMetaCache(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    req: &lexfs.LexFsReq,
+    localIdx: int,
+    isRemProc: bool,
+    outRet: mut &u64,
+    outAux: mut &u64
+): bool {
+    if req.ownerSlot != 0 || core.lexfs.mounted == 0 || (core.lexfs.mountFlags & byte(lexfs.LEXFS_MOUNT_F_RESMGR)) != 0 {
+        return false
+    }
+    if lexfs.mcIsMutatingOp(req.op, req.flags) {
+        core.mcSeqBegin()
+        core.lexfsCleanSynced = 0
+        if req.op == lexfs.OP_UNLINK || req.op == lexfs.OP_RENAME {
+            core.lexfsUnlinkPending = 1
+        } else {
+            if ((req.op == lexfs.OP_WRITE || req.op == lexfs.OP_TRUNCATE) && (req.ino == 0 || req.ino == core.execDirCacheIno)) ||
+               (req.op == lexfs.OP_OPEN_CREATE && (req.flags & u32(0x200)) != 0) {
+                core.execDirCacheGen = 0
+            }
+            lexfs.mcInvalidateForOp(pm, core.lexfsMetaCachePhys, req.op, req.flags, req.ino, mut &core.lexfsMetaInoGen, mut &core.lexfsMetaPathGen, mut &core.lexfsMetaNegGen, mut &core.lexfsMetaSizeGen)
+        }
+        core.mcSeqEnd()
+        return false
+    }
+    if req.phase != 0 || req.dirfd1Ino != 0 {
+        return false
+    }
+    if core.lexfsUnlinkPending != 0 {
+        if core.lexfs.activeMask != 0 || core.lexfs.waitCount != 0 {
+            return false
+        }
+        core.mcSeqBegin()
+        core.lexfsUnlinkPending = 0
+        core.mcSeqEnd()
+    }
+    let rk  = req.reqKind
+    outAux  = 0
+    if rk == lexfs.REQ_SYNC && req.op == lexfs.OP_SYNC &&
+       core.lexfsCleanSynced != 0 && core.lexfs.activeMask == 0 && core.lexfs.waitCount == 0 {
+        outRet = 0
+        return true
+    }
+    if core.lexfsMetaCachePhys == 0 {
+        return false
+    }
+    let cr3 = req.callerCr3
+    if rk == lexfs.REQ_LSEEK_END && req.op == lexfs.OP_STAT && req.ino != 0 {
+        let iSlot = lexfs.mcFindIno(pm, core.lexfsMetaCachePhys, core.lexfsMetaInoGen, req.ino)
+        if iSlot >= 0 {
+            let mc = pm.sliceMut[lexfs.LexFsMetaCache](core.lexfsMetaCachePhys, 1)
+            let eSz = mc[0].inos[iSlot].size
+            let newOff = int(eSz) + uaccess.u64ToSignedInt(req.arg0)
+            if newOff < 0 {
+                outRet = ~u64(21)
+            } else if u64(newOff) >= 0x1_0000_0000 {
+                outRet = ~u64(74)
+            } else {
+                if isRemProc {
+                    outAux = (u64(3) << 60) | (u64(req.fd) << 32) | u64(u32(newOff))
+                } else if localIdx >= 0 {
+                    fdops.setFdOffset(core, pm, localIdx, int(req.fd), u32(newOff))
+                }
+                outRet = u64(newOff)
+            }
+            return true
+        }
+        return false
+    }
+    if (rk == lexfs.REQ_STAT || rk == lexfs.REQ_STATX) && req.op == lexfs.OP_STAT {
+        let isSx = rk == lexfs.REQ_STATX
+        if req.ino != 0 {
+            let iSlot = lexfs.mcFindIno(pm, core.lexfsMetaCachePhys, core.lexfsMetaInoGen, req.ino)
+            if iSlot >= 0 {
+                let mc = pm.sliceMut[lexfs.LexFsMetaCache](core.lexfsMetaCachePhys, 1)
+                let eIno = mc[0].inos[iSlot].ino
+                let eMod = mc[0].inos[iSlot].mode
+                let eSz  = mc[0].inos[iSlot].size
+                let eNl  = mc[0].inos[iSlot].nlink
+                let eUid = mc[0].inos[iSlot].uid
+                let eGid = mc[0].inos[iSlot].gid
+                outRet = copyStatToUserFromMeta(core, pm, cr3, req.userVa, isSx, eIno, eMod, eSz, eNl, eUid, eGid)
+                return true
+            }
+            return false
+        }
+        let kind = if (req.flags & 1) != 0 { lexfs.MC_KIND_STAT_NOFOLLOW } else { lexfs.MC_KIND_STAT_FOLLOW }
+        let pSlot = findPathMetaFromReq(pm, core.lexfsMetaCachePhys, core.lexfsMetaPathGen, core.lexfsMetaNegGen, kind, req)
+        if pSlot >= 0 {
+            let mc = pm.sliceMut[lexfs.LexFsMetaCache](core.lexfsMetaCachePhys, 1)
+            let st = int(mc[0].paths[pSlot].status)
+            if st < 0 {
+                outRet = u64(0) -% u64(-st)
+                return true
+            }
+            let eIno = mc[0].paths[pSlot].ino
+            let eMod = mc[0].paths[pSlot].mode
+            var eSz  = mc[0].paths[pSlot].size
+            let pSGen = mc[0].paths[pSlot].sizeGen
+            let eNl  = mc[0].paths[pSlot].nlink
+            let eUid = mc[0].paths[pSlot].uid
+            let eGid = mc[0].paths[pSlot].gid
+            let iSlot = lexfs.mcFindIno(pm, core.lexfsMetaCachePhys, core.lexfsMetaInoGen, eIno)
+            if iSlot >= 0 {
+                eSz = mc[0].inos[iSlot].size
+            } else if pSGen != core.lexfsMetaSizeGen {
+                return false
+            }
+            outRet = copyStatToUserFromMeta(core, pm, cr3, req.userVa, isSx, eIno, eMod, eSz, eNl, eUid, eGid)
+            return true
+        }
+        return false
+    }
+    if rk == lexfs.REQ_READLINK && req.op == lexfs.OP_READLINK {
+        let pSlot = findPathMetaFromReq(pm, core.lexfsMetaCachePhys, core.lexfsMetaPathGen, core.lexfsMetaNegGen, lexfs.MC_KIND_READLINK, req)
+        if pSlot >= 0 {
+            let mc = pm.sliceMut[lexfs.LexFsMetaCache](core.lexfsMetaCachePhys, 1)
+            let st = int(mc[0].paths[pSlot].status)
+            if st < 0 {
+                outRet = u64(0) -% u64(-st)
+                return true
+            }
+            let tlen = int(mc[0].paths[pSlot].tgtLen)
+            let take = if u64(tlen) > req.length { int(req.length) } else { tlen }
+            if take > 0 {
+                var tBuf: [60]byte = [0; 60]
+                for i in 0..take { tBuf[i] = mc[0].paths[pSlot].target[i] }
+                if !uaccess.copyToUser(mut &core.pool, pm, cr3, req.userVa, &tBuf[0..take]) {
+                    outRet = ~u64(13)
+                    return true
+                }
+            }
+            outRet = u64(take)
+            return true
+        }
+        return false
+    }
+    if rk == lexfs.REQ_OPEN && req.op == lexfs.OP_OPEN_CREATE &&
+       (u64(req.flags) & (fdops.O_CREAT | fdops.O_TRUNC | fdops.O_EXCL)) == 0 {
+        let kind = if (u64(req.flags) & fdops.O_NOFOLLOW) != 0 { lexfs.MC_KIND_STAT_NOFOLLOW } else { lexfs.MC_KIND_STAT_FOLLOW }
+        let pSlot = findPathMetaFromReq(pm, core.lexfsMetaCachePhys, core.lexfsMetaPathGen, core.lexfsMetaNegGen, kind, req)
+        if pSlot >= 0 {
+            let mc = pm.sliceMut[lexfs.LexFsMetaCache](core.lexfsMetaCachePhys, 1)
+            let st = int(mc[0].paths[pSlot].status)
+            if st == -2 {
+                outRet = ~u64(1) // -ENOENT
+                return true
+            }
+            if st == 0 {
+                let eIno = mc[0].paths[pSlot].ino
+                let eMod = mc[0].paths[pSlot].mode
+                let eUid = mc[0].paths[pSlot].uid
+                let eGid = mc[0].paths[pSlot].gid
+                if (u64(req.flags) & fdops.O_NOFOLLOW) != 0 && (eMod & 0xf000) == 0xa000 {
+                    outRet = ~u64(39) // -ELOOP
+                    return true
+                }
+                let acc = u64(req.flags) & fdops.O_ACCMODE
+                let want: u32 = if acc == 0 { 4 } else if acc == 1 { 2 } else { 6 }
+                if !vfs.dacCheck(req.callerCreds & 0xffff, (req.callerCreds >> 16) & 0xffff, eUid, eGid, eMod, want) {
+                    outRet = ~u64(12) // -EACCES
+                    return true
+                }
+                if (eMod & 0xf000) == 0x4000 {
+                    if acc != 0 {
+                        outRet = ~u64(20) // -EISDIR
+                        return true
+                    }
+                } else if (u64(req.flags) & fdops.O_DIRECTORY) != 0 {
+                    outRet = ~u64(19) // -ENOTDIR
+                    return true
+                }
+                if isRemProc {
+                    let isD = if (eMod & 0xf000) == 0x4000 { u64(1) } else { u64(0) }
+                    outAux = (u64(1) << 60) | ((req.arg0 & 0x1f) << 24) | ((u64(core.lexfs.lexfsId) & 7) << 20) | (isD << 16) | u64(eIno & 0xffff)
+                    outRet = 0
+                    return true
+                }
+                if localIdx >= 0 {
+                    let fdFl = (byte(req.arg0) & 0x1f) | ((core.lexfs.lexfsId & 7) << 5)
+                    let newFd = fdops.allocAndSetFd(core, pm, localIdx, 0, tcb.FdEntry{
+                        kind: if (eMod & 0xf000) == 0x4000 { tcb.FD_LEXFS_DIR } else { tcb.FD_LEXFS_FILE },
+                        flags: fdFl, targetIdx: u16(eIno), offset: 0
+                    })
+                    outRet = if newFd < 0 { 0 -% u64(-newFd) } else { u64(newFd) }
+                    return true
+                }
+            }
+        }
+    }
+    if rk == lexfs.REQ_ACCESS && req.op == lexfs.OP_LOOKUP {
+        let kind = if (req.flags & 1) != 0 { lexfs.MC_KIND_STAT_NOFOLLOW } else { lexfs.MC_KIND_STAT_FOLLOW }
+        let pSlot = findPathMetaFromReq(pm, core.lexfsMetaCachePhys, core.lexfsMetaPathGen, core.lexfsMetaNegGen, kind, req)
+        if pSlot >= 0 {
+            let mc = pm.sliceMut[lexfs.LexFsMetaCache](core.lexfsMetaCachePhys, 1)
+            let st = int(mc[0].paths[pSlot].status)
+            if st < 0 {
+                outRet = u64(0) -% u64(-st)
+                return true
+            }
+            let accMask = req.mode & 7
+            if accMask == 0 || vfs.dacCheck(req.callerCreds & 0xffff, (req.callerCreds >> 16) & 0xffff, mc[0].paths[pSlot].uid, mc[0].paths[pSlot].gid, mc[0].paths[pSlot].mode, accMask) {
+                outRet = 0
+            } else {
+                outRet = ~u64(12)
+            }
+            return true
+        }
+        return false
+    }
+    return false
+}
+
+// Lock-free seqlock-guarded AP read of Core 0's read-only LexFsMetaCache (0 LOCK, single-writer Core 0).
+pub fn tryServeLexFsMetaCacheAp(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    req: &lexfs.LexFsReq,
+    localIdx: int,
+    isLocalCr3Owner: bool,
+    outRet: mut &u64
+): bool {
+    if core.coreId == 0 || core.dynArenaBase == 0 || req.ownerCore != 0 || req.ownerSlot != 0 { return false }
+    if req.phase != 0 || req.dirfd1Ino != 0 || lexfs.mcIsMutatingOp(req.op, req.flags) { return false }
+    let rk = req.reqKind
+    let isSync = rk == lexfs.REQ_SYNC && req.op == lexfs.OP_SYNC
+    let isLseek = isLocalCr3Owner && rk == lexfs.REQ_LSEEK_END && req.op == lexfs.OP_STAT && req.ino != 0
+    let isStat = (rk == lexfs.REQ_STAT || rk == lexfs.REQ_STATX) && req.op == lexfs.OP_STAT
+    let isRl   = rk == lexfs.REQ_READLINK && req.op == lexfs.OP_READLINK
+    let isAcc  = rk == lexfs.REQ_ACCESS && req.op == lexfs.OP_LOOKUP
+    let isRoOpen = isLocalCr3Owner && rk == lexfs.REQ_OPEN && req.op == lexfs.OP_OPEN_CREATE &&
+        (u64(req.flags) & (fdops.O_CREAT | fdops.O_TRUNC | fdops.O_EXCL)) == 0
+    if !isSync && !isLseek && !isStat && !isRl && !isAcc && !isRoOpen { return false }
+
+    let c0 = arch.virtSlice[tcb.CoreLocal](core.dynArenaBase, 1)
+    let s1 = arch.loadAcquireU64(&c0[0].lexfsMetaSeq)
+    if s1 == 0 || (s1 & 1) != 0 { return false }
+    if c0[0].lexfs.mounted == 0 || (c0[0].lexfs.mountFlags & byte(lexfs.LEXFS_MOUNT_F_RESMGR)) != 0 { return false }
+    if c0[0].lexfsUnlinkPending != 0 && (c0[0].lexfs.activeMask != 0 || c0[0].lexfs.waitCount != 0) { return false }
+    if isSync {
+        let cleanOk = c0[0].lexfsCleanSynced != 0 && c0[0].lexfs.activeMask == 0 && c0[0].lexfs.waitCount == 0
+        arch.mfence()
+        let s2 = arch.loadAcquireU64(&c0[0].lexfsMetaSeq)
+        if cleanOk && s2 == s1 {
+            outRet = 0
+            return true
+        }
+        return false
+    }
+    let cPhys = arch.loadAcquireU64(&c0[0].lexfsMetaCachePhys)
+    if cPhys == 0 { return false }
+    let iGen = c0[0].lexfsMetaInoGen
+    let pGen = c0[0].lexfsMetaPathGen
+    let nGen = c0[0].lexfsMetaNegGen
+    let szGen = c0[0].lexfsMetaSizeGen
+    let lxId = c0[0].lexfs.lexfsId
+
+    var hit = false
+    var eSt: i32   = 0
+    var eIno: u32  = 0
+    var eMod: u32  = 0
+    var eSz: u64   = 0
+    var eNl: u32   = 0
+    var eUid: u32  = 0
+    var eGid: u32  = 0
+    var eTlen: int = 0
+    var tBuf: [60]byte = [0; 60]
+
+    if (isStat || isLseek) && req.ino != 0 {
+        let iSlot = lexfs.mcFindIno(pm, cPhys, iGen, req.ino)
+        if iSlot >= 0 {
+            let mc = pm.sliceMut[lexfs.LexFsMetaCache](cPhys, 1)
+            eIno = mc[0].inos[iSlot].ino
+            eMod = mc[0].inos[iSlot].mode
+            eSz  = mc[0].inos[iSlot].size
+            eNl  = mc[0].inos[iSlot].nlink
+            eUid = mc[0].inos[iSlot].uid
+            eGid = mc[0].inos[iSlot].gid
+            hit  = true
+        }
+    } else {
+        let kind: byte = if isRl {
+            lexfs.MC_KIND_READLINK
+        } else if isRoOpen {
+            if (u64(req.flags) & fdops.O_NOFOLLOW) != 0 { lexfs.MC_KIND_STAT_NOFOLLOW } else { lexfs.MC_KIND_STAT_FOLLOW }
+        } else {
+            if (req.flags & 1) != 0 { lexfs.MC_KIND_STAT_NOFOLLOW } else { lexfs.MC_KIND_STAT_FOLLOW }
+        }
+        let pSlot = findPathMetaFromReq(pm, cPhys, pGen, nGen, kind, req)
+        if pSlot >= 0 {
+            let mc = pm.sliceMut[lexfs.LexFsMetaCache](cPhys, 1)
+            eSt   = mc[0].paths[pSlot].status
+            eIno  = mc[0].paths[pSlot].ino
+            eMod  = mc[0].paths[pSlot].mode
+            eSz   = mc[0].paths[pSlot].size
+            let pSGen = mc[0].paths[pSlot].sizeGen
+            eNl   = mc[0].paths[pSlot].nlink
+            eUid  = mc[0].paths[pSlot].uid
+            eGid  = mc[0].paths[pSlot].gid
+            eTlen = int(mc[0].paths[pSlot].tgtLen)
+            if eTlen > lexfs.LEXFS_MC_TGT_MAX { eTlen = lexfs.LEXFS_MC_TGT_MAX }
+            if isRl && eSt == 0 && eTlen > 0 {
+                for i in 0..eTlen { tBuf[i] = mc[0].paths[pSlot].target[i] }
+            }
+            var sizeOk = true
+            if isStat && eSt == 0 {
+                let iSlot = lexfs.mcFindIno(pm, cPhys, iGen, eIno)
+                if iSlot >= 0 {
+                    eSz = mc[0].inos[iSlot].size
+                } else if pSGen != szGen {
+                    sizeOk = false
+                }
+            }
+            hit = sizeOk
+        }
+    }
+
+    arch.mfence()
+    let s2 = arch.loadAcquireU64(&c0[0].lexfsMetaSeq)
+    if !hit || s2 != s1 { return false }
+
+    if isLseek {
+        let newOff = int(eSz) + uaccess.u64ToSignedInt(req.arg0)
+        if newOff < 0 {
+            outRet = ~u64(21)
+        } else if u64(newOff) >= 0x1_0000_0000 {
+            outRet = ~u64(74)
+        } else {
+            fdops.setFdOffset(core, pm, localIdx, int(req.fd), u32(newOff))
+            outRet = u64(newOff)
+        }
+        return true
+    }
+    let cr3 = req.callerCr3
+    if isStat {
+        if eSt < 0 { outRet = u64(0) -% u64(-int(eSt)); return true }
+        if !isLocalCr3Owner && uaccess.needsPretouchUserWrite(pm, cr3, req.userVa, if rk == lexfs.REQ_STATX { u64(256) } else { u64(144) }) { return false }
+        outRet = copyStatToUserFromMeta(core, pm, cr3, req.userVa, rk == lexfs.REQ_STATX, eIno, eMod, eSz, eNl, eUid, eGid)
+        return true
+    }
+    if isRl {
+        if eSt < 0 { outRet = u64(0) -% u64(-int(eSt)); return true }
+        let take = if u64(eTlen) > req.length { int(req.length) } else { eTlen }
+        if take > 0 && !isLocalCr3Owner && uaccess.needsPretouchUserWrite(pm, cr3, req.userVa, u64(take)) { return false }
+        if take > 0 && !uaccess.copyToUser(mut &core.pool, pm, cr3, req.userVa, &tBuf[0..take]) {
+            outRet = ~u64(13)
+            return true
+        }
+        outRet = u64(take)
+        return true
+    }
+    if isAcc {
+        if eSt < 0 { outRet = u64(0) -% u64(-int(eSt)); return true }
+        let accMask = req.mode & 7
+        if accMask == 0 || vfs.dacCheck(req.callerCreds & 0xffff, (req.callerCreds >> 16) & 0xffff, eUid, eGid, eMod, accMask) {
+            outRet = 0
+        } else {
+            outRet = ~u64(12)
+        }
+        return true
+    }
+    if isRoOpen {
+        if eSt == -2 { outRet = ~u64(1); return true }
+        if eSt != 0 { return false }
+        if (u64(req.flags) & fdops.O_NOFOLLOW) != 0 && (eMod & 0xf000) == 0xa000 { outRet = ~u64(39); return true }
+        let acc = u64(req.flags) & fdops.O_ACCMODE
+        let want: u32 = if acc == 0 { 4 } else if acc == 1 { 2 } else { 6 }
+        if !vfs.dacCheck(req.callerCreds & 0xffff, (req.callerCreds >> 16) & 0xffff, eUid, eGid, eMod, want) { outRet = ~u64(12); return true }
+        if (eMod & 0xf000) == 0x4000 {
+            if acc != 0 { outRet = ~u64(20); return true }
+        } else if (u64(req.flags) & fdops.O_DIRECTORY) != 0 {
+            outRet = ~u64(19); return true
+        }
+        let fdFl = (byte(req.arg0) & 0x1f) | ((lxId & 7) << 5)
+        let newFd = fdops.allocAndSetFd(core, pm, localIdx, 0, tcb.FdEntry{
+            kind: if (eMod & 0xf000) == 0x4000 { tcb.FD_LEXFS_DIR } else { tcb.FD_LEXFS_FILE },
+            flags: fdFl, targetIdx: u16(eIno), offset: 0
+        })
+        outRet = if newFd < 0 { 0 -% u64(-newFd) } else { u64(newFd) }
+        return true
+    }
+    return false
+}
+
 fn handleFdProxyLexFsReq(
     core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch.PhysMapper,
     senderCore: byte, callerSlot: u16, seq: u32, lSlot: u16, isRemoteFlag: u32, bouncePhys: u64
@@ -2619,6 +3263,14 @@ fn handleFdProxyLexFsReq(
         }
     } else if localReq.reqKind == lexfs.REQ_CHDIR || localReq.reqKind == lexfs.REQ_FCHDIR {
         localReq.arg1 = bouncePhys
+    }
+    if oSlot == 0 {
+        var cRet: u64 = 0
+        var cAux: u64 = 0
+        if tryServeLexFsMetaCache(core, pm, &localReq, if isRemoteFlag == 0 { int(lSlot) } else { -1 }, isRemoteFlag != 0, mut &cRet, mut &cAux) {
+            sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, cRet, cAux)
+            return
+        }
     }
     if localReq.pathPagePhys != 0 {
         let s1 = pm.sliceMut[byte](localReq.pathPagePhys, 4096)
@@ -3587,6 +4239,130 @@ fn handleRemoteShareRoBatchAck(
     let prevDone = bReq[0].done
     let roFlags  = bReq[0].arg1
     let cr3      = core.tcbPtrRo(callerSlot)[0].regs.cr3
+    if bReq[0].reqKind == lexfs.REQ_FAULT_SHARE_RO {
+        let l0 = core.tcbPtrRo(callerSlot)[0].fdTableL0Phys
+        let lCore = core.tcbPtrRo(callerSlot)[0].leaderCore
+        let isLocalCr3Owner = l0 == 0 || lCore == core.coreId
+        if (retRax >> 63) == 0 && physArrPhys != 0 {
+            if !isLocalCr3Owner {
+                let lSlot = u64(core.tcbPtrRo(callerSlot)[0].fdLeaderIdx)
+                let seq = core.fdProxySeq
+                core.fdProxySeq = seq +% 1
+                core.tcbPtr(callerSlot)[0].proxyReqSeq   = seq
+                core.tcbPtr(callerSlot)[0].proxyWaitCore = lCore
+                core.tcbPtr(callerSlot)[0].proxyOp       = ring.FD_OP_MM_FAULT
+                core.tcbPtr(callerSlot)[0].cont = tcb.SyscallCont.WaitFdProxy {
+                    userBufVa: 0, userBufVa2: 0, reqOp: ring.FD_OP_MM_FAULT, outLen: 0, dirWriteToUser: false
+                }
+                core.tcbPtr(callerSlot)[0].state = tcb.TaskState.Waiting
+                sendToCore(core, txPeer, lCore, ring.KernelMsg.fdProxyReq(core.coreId, ring.FdProxyReqCmd{
+                    cr3: cr3, arg1: bPhys, arg2: retRax, arg3: lSlot,
+                    seq: seq, fdOrResId: 0, lenOrFlags: u32(1), callerSlot: u16(callerSlot), fdOp: ring.FD_OP_MM_FAULT
+                }))
+                return
+            }
+            let numPages = int(retRax)
+            let physArr = pm.sliceMut[u64](physArrPhys, 512)
+            var lastPdKey: u64 = ~u64(0)
+            var lastPtPhys: u64 = 0
+            for p in 0..numPages {
+                let dstVa = baseVa + u64(p) * pmm.PAGE_SIZE
+                var stillLazy = false
+                match vm.lookupUserPteRawFast(pm, cr3, dstVa, mut &lastPdKey, mut &lastPtPhys) {
+                    Some(pe) {
+                        if (pe & vm.PTE_PRESENT) == 0 && (pe & vm.PTE_FILE_RO) != 0 && (pe & vm.PTE_PROT_NONE) == 0 {
+                            stillLazy = true
+                        }
+                    }
+                    None {}
+                }
+                if !stillLazy { continue }
+                let extPhys = physArr[p]
+                if extPhys != 0 {
+                    match vm.mapUserPageFast(mut &core.pool, pm, cr3, dstVa, extPhys, roFlags | vm.PTE_EXT_RO, mut &lastPdKey, mut &lastPtPhys) {
+                        Ok(_) {}
+                        Err(_) { break }
+                    }
+                } else {
+                    match core.pool.allocZeroed(pm) {
+                        Some(nf) {
+                            match vm.mapUserPageFast(mut &core.pool, pm, cr3, dstVa, nf, roFlags, mut &lastPdKey, mut &lastPtPhys) {
+                                Ok(_) {}
+                                Err(_) { core.pool.freeFrame(pm, nf); break }
+                            }
+                        }
+                        None { break }
+                    }
+                }
+            }
+            core.pool.freeFrame(pm, physArrPhys)
+            core.pool.freeFrame(pm, bPhys)
+            core.tcbPtr(callerSlot)[0].proxyBouncePhys = u64(0)
+            core.tcbPtr(callerSlot)[0].cont = tcb.SyscallCont.None
+            core.tcbPtr(callerSlot)[0].regs.rax = totalLen
+            flushLocalCr3(core, cr3)
+            core.enqueueReadySlot(u16(callerSlot))
+            return
+        }
+        if physArrPhys != 0 { core.pool.freeFrame(pm, physArrPhys) }
+        bReq[0].op     = lexfs.OP_READ
+        bReq[0].length = pmm.PAGE_SIZE
+        bReq[0].done   = 0
+        bReq[0].arg2   = u64(1)
+        if !isLocalCr3Owner {
+            let lSlot = u64(core.tcbPtrRo(callerSlot)[0].fdLeaderIdx)
+            let seq = core.fdProxySeq
+            core.fdProxySeq = seq +% 1
+            core.tcbPtr(callerSlot)[0].proxyReqSeq   = seq
+            core.tcbPtr(callerSlot)[0].proxyWaitCore = lCore
+            core.tcbPtr(callerSlot)[0].proxyOp       = ring.FD_OP_MM_FAULT
+            core.tcbPtr(callerSlot)[0].cont = tcb.SyscallCont.WaitFdProxy {
+                userBufVa: 0, userBufVa2: 0, reqOp: ring.FD_OP_MM_FAULT, outLen: 0, dirWriteToUser: false
+            }
+            core.tcbPtr(callerSlot)[0].state = tcb.TaskState.Waiting
+            sendToCore(core, txPeer, lCore, ring.KernelMsg.fdProxyReq(core.coreId, ring.FdProxyReqCmd{
+                cr3: cr3, arg1: bPhys, arg2: 0, arg3: lSlot,
+                seq: seq, fdOrResId: 0, lenOrFlags: u32(1), callerSlot: u16(callerSlot), fdOp: ring.FD_OP_MM_FAULT
+            }))
+            return
+        }
+        var stillLazy = false
+        match vm.lookupUserPteRaw(pm, cr3, baseVa) {
+            Some(pe) {
+                if (pe & vm.PTE_PRESENT) == 0 && (pe & vm.PTE_FILE_RO) != 0 && (pe & vm.PTE_PROT_NONE) == 0 {
+                    stillLazy = true
+                }
+            }
+            None {}
+        }
+        if !stillLazy {
+            core.pool.freeFrame(pm, bPhys)
+            core.tcbPtr(callerSlot)[0].proxyBouncePhys = u64(0)
+            core.tcbPtr(callerSlot)[0].cont = tcb.SyscallCont.None
+            core.tcbPtr(callerSlot)[0].regs.rax = totalLen
+            flushLocalCr3(core, cr3)
+            core.enqueueReadySlot(u16(callerSlot))
+            return
+        }
+        match core.pool.allocZeroed(pm) {
+            Some(nf) {
+                match vm.mapUserPage(mut &core.pool, pm, cr3, baseVa, nf, roFlags) {
+                    Ok(_) {
+                        dispatchBounceLexFsFromAck(core, txPeer, pm, callerSlot, bPhys, 0, 0)
+                        return
+                    }
+                    Err(_) { core.pool.freeFrame(pm, nf) }
+                }
+            }
+            None {}
+        }
+        core.pool.freeFrame(pm, bPhys)
+        core.tcbPtr(callerSlot)[0].proxyBouncePhys = u64(0)
+        core.tcbPtr(callerSlot)[0].cont = tcb.SyscallCont.None
+        core.tcbPtr(callerSlot)[0].regs.rax = totalLen
+        core.enqueueReadySlot(u16(callerSlot))
+        return
+    }
     if (retRax >> 63) != 0 {
         if retRax == ~u64(11) {
             var pageVa = baseVa + prevDone
@@ -3677,26 +4453,20 @@ fn handleRemoteShareRoBatchAck(
     var lastPtPhys: u64 = 0
     for p in 0..numPages {
         let dstVa = baseVa + prevDone + u64(p) * pmm.PAGE_SIZE
-        if isFixed {
-            match vm.ensureSplit4K(mut &core.pool, pm, cr3, dstVa) {
-                Ok(wasHuge) { if wasHuge { overwrotePresent = true } }
-                Err(_) { mapOk = false; break }
-            }
-            if vm.unmapUserPageWasPresent(mut &core.pool, pm, cr3, dstVa) { overwrotePresent = true }
-            lastPdKey = ~u64(0); lastPtPhys = 0
-        }
         let extPhys = physArr[p]
         if extPhys != 0 {
-            match vm.mapUserPageFast(mut &core.pool, pm, cr3, dstVa, extPhys, roFlags | vm.PTE_EXT_RO, mut &lastPdKey, mut &lastPtPhys) {
-                Ok(_)  { mapped += pmm.PAGE_SIZE }
-                Err(_) { mapOk = false; break }
+            if vm.mapUserPageFixedFast(mut &core.pool, pm, cr3, dstVa, extPhys, roFlags | vm.PTE_EXT_RO, isFixed, mut &lastPdKey, mut &lastPtPhys, mut &overwrotePresent) {
+                mapped += pmm.PAGE_SIZE
+            } else {
+                mapOk = false; break
             }
         } else {
             match core.pool.allocZeroed(pm) {
                 Some(nf) {
-                    match vm.mapUserPageFast(mut &core.pool, pm, cr3, dstVa, nf, roFlags, mut &lastPdKey, mut &lastPtPhys) {
-                        Ok(_)  { mapped += pmm.PAGE_SIZE }
-                        Err(_) { core.pool.freeFrame(pm, nf); mapOk = false; break }
+                    if vm.mapUserPageFixedFast(mut &core.pool, pm, cr3, dstVa, nf, roFlags, isFixed, mut &lastPdKey, mut &lastPtPhys, mut &overwrotePresent) {
+                        mapped += pmm.PAGE_SIZE
+                    } else {
+                        core.pool.freeFrame(pm, nf); mapOk = false; break
                     }
                 }
                 None { mapOk = false; break }
@@ -3787,6 +4557,14 @@ fn handleFdProxyNonExecAck(
             dispatchBounceLexFsFromAck(core, txPeer, pm, callerSlot, bPhys, uVa1, uVa2)
             return
         }
+        if uVa1 == 1 {
+            flushLocalCr3(core, core.tcbPtrRo(callerSlot)[0].regs.cr3)
+            core.tcbPtr(callerSlot)[0].cont = tcb.SyscallCont.None
+            core.tcbPtr(callerSlot)[0].regs.rip = core.tcbPtrRo(callerSlot)[0].regs.rip -% 2
+            core.tcbPtr(callerSlot)[0].regs.rax = uVa2
+            core.enqueueReadySlot(u16(callerSlot))
+            return
+        }
         core.tcbPtr(callerSlot)[0].cont = tcb.SyscallCont.None
         core.tcbPtr(callerSlot)[0].regs.rax = ~u64(11)
         core.enqueueReadySlot(u16(callerSlot))
@@ -3815,6 +4593,50 @@ fn handleFdProxyNonExecAck(
         bReq[0].mode   = u32(0)
         bReq[0].flags  = u32(0)
         dispatchBounceLexFsFromAck(core, txPeer, pm, callerSlot, bPhys, 0, 0)
+        return
+    }
+    if rOp == ring.FD_OP_MM_FAULT && ((auxVal >> 60) & 0x0f) == 5 {
+        let fCr3 = core.tcbPtrRo(callerSlot)[0].regs.cr3
+        let fErr = core.tcbPtrRo(callerSlot)[0].faultErr
+        let fCr2 = core.tcbPtrRo(callerSlot)[0].faultAddr
+        match core.pool.allocZeroed(pm) {
+            Some(nbPhys) {
+                let bReq = pm.sliceMut[lexfs.LexFsReq](nbPhys, 1)
+                if buildFileRoFaultReq(core, pm, fCr3, fErr, fCr2, mut &bReq[0]) {
+                    match core.pool.allocZeroed(pm) {
+                        Some(physArrPhys) {
+                            bReq[0].arg0 = core.tcbPtrRo(callerSlot)[0].regs.rax
+                            bReq[0].arg2 = physArrPhys
+                            dispatchBounceLexFsFromAck(core, txPeer, pm, callerSlot, nbPhys, 0, 0)
+                            return
+                        }
+                        None {}
+                    }
+                }
+                core.pool.freeFrame(pm, nbPhys)
+            }
+            None {}
+        }
+        core.tcbPtr(callerSlot)[0].cont = tcb.SyscallCont.None
+        flushLocalCr3(core, fCr3)
+        core.enqueueReadySlot(u16(callerSlot))
+        return
+    }
+    if rOp == ring.FD_OP_MM_FAULT && ((auxVal >> 60) & 0x0f) == 6 && bPhys != 0 {
+        let bReq = pm.sliceMut[lexfs.LexFsReq](bPhys, 1)
+        if bReq[0].arg2 == u64(1) {
+            dispatchBounceLexFsFromAck(core, txPeer, pm, callerSlot, bPhys, 0, 0)
+            return
+        }
+        let savedRax = bReq[0].arg0
+        let physArrPhys = bReq[0].arg2 & pmm.PAGE_MASK
+        if physArrPhys != 0 { core.pool.freeFrame(pm, physArrPhys) }
+        core.pool.freeFrame(pm, bPhys)
+        core.tcbPtr(callerSlot)[0].proxyBouncePhys = u64(0)
+        core.tcbPtr(callerSlot)[0].cont = tcb.SyscallCont.None
+        core.tcbPtr(callerSlot)[0].regs.rax = savedRax
+        flushLocalCr3(core, core.tcbPtrRo(callerSlot)[0].regs.cr3)
+        core.enqueueReadySlot(u16(callerSlot))
         return
     }
     if rOp == ring.FD_OP_LEXFS_REQ && bPhys != 0 && ((auxVal >> 60) & 0x0f) == 4 {
@@ -4463,18 +5285,11 @@ fn handleMigrateExecMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm
         sendMigrateExecAck(core, txPeer, originCore, stubSlot, ~u64(10))
         return
     }
-    var dynFpuPtr: u64 = 0
-    if slot < tcb.BOOT_TCBS {
-        dynFpuPtr = if core.fpuPoolPtr != 0 { core.fpuPoolPtr + u64(slot) * 1024 } else { 0 }
-    } else {
-        match core.pool.allocZeroed(pm) {
-            Some(fp) { dynFpuPtr = core.hhdmBase + fp }
-            None     {
-                core.tcbPtr(slot)[0].state = tcb.TaskState.Free
-                sendMigrateExecAck(core, txPeer, originCore, stubSlot, ~u64(11))
-                return
-            }
-        }
+    let dynFpuPtr = allocFpuSlotPtr(core, pm, slot)
+    if slot >= INLINE_FPU_SLOTS && dynFpuPtr == 0 {
+        core.tcbPtr(slot)[0].state = tcb.TaskState.Free
+        sendMigrateExecAck(core, txPeer, originCore, stubSlot, ~u64(11))
+        return
     }
     initMigratedExecSlot(core, pm, slot, handoffPhys, originCore, stubSlot, dynFpuPtr)
 
@@ -4690,6 +5505,7 @@ pub fn handleInboundMsg(
                     fdops.retryBlockedPipeWriters(core, pm, pIdx)
                 }
             }
+            fdops.notifyPipeEpoll(core, pm, pIdx)
         }
         ring.OP_PIPE_EOF {
             let packed = ring.getU32LE(&msg.payload, 0)
@@ -4704,6 +5520,7 @@ pub fn handleInboundMsg(
                 None {}
             }
             let _ = fdops.retryBlockedPipeReaders(core, pm, pIdx)
+            fdops.notifyPipeEpoll(core, pm, pIdx)
         }
         ring.OP_PIPE_ACK {
             let coroPtr = ring.getU64LE(&msg.payload, 0)
@@ -4787,12 +5604,12 @@ pub fn handleInboundMsg(
                 let curVal   = arch.loadAcquireU32(&words[int(cmd.physAddr1 & 0xfff) >> 2])
                 if curVal != cmd.cmpVal { cmpFail = true }
             }
+            let owner2 = cmd.ownerCore2
             if cmpFail {
                 res = -11 // -EAGAIN
             } else {
-                res = i32(futexRequeueCore(core, txPeer, cmd.physAddr1, cmd.physAddr2, cmd.maxWake, cmd.maxRequeue, mut &reqCnt))
+                res = i32(futexRequeueCore(core, txPeer, cmd.physAddr1, cmd.physAddr2, owner2, cmd.maxWake, cmd.maxRequeue, mut &reqCnt))
             }
-            let owner2 = futexOwnerCore(core, cmd.physAddr2)
             if !cmpFail && reqCnt > 0 && owner2 != core.coreId {
                 sendToCore(core, txPeer, owner2, ring.KernelMsg.futexRequeueBarrier(core.coreId, cmd.callerCore, cmd.callerTcbIdx, res, cmd.waitSeq))
             } else if cmd.waitSeq != 0 {
@@ -4818,7 +5635,7 @@ pub fn handleInboundMsg(
                 if cmpOk && cmd.maxWake2 > 0 {
                     w2 = futexWakeBitset(core, txPeer, cmd.physAddr2, cmd.maxWake2, 0xffff_ffff)
                 }
-                let owner1 = futexOwnerCore(core, cmd.physAddr1)
+                let owner1 = cmd.ownerCore1
                 if owner1 == core.coreId {
                     let w1 = futexWakeBitset(core, txPeer, cmd.physAddr1, cmd.maxWake1, 0xffff_ffff)
                     let tot = i32(w1 + w2)
@@ -5530,6 +6347,15 @@ pub fn resumeActiveSlotDirect(core: mut &tcb.CoreLocal, masked: int): never {
     }
     core.setActiveSlot(masked)
     core.tcbPtr(masked)[0].state = tcb.TaskState.Running
+    if core.hasPeers() {
+        let userCr3 = arch.cr3Phys(core.tcbPtrRo(masked)[0].regs.cr3)
+        let mp = core.peers()
+        if mp[0].activeUserCr3 != userCr3 {
+            arch.storeReleaseU64(mut &mp[0].activeUserCr3, userCr3)
+            arch.mfence()
+            mm.drainUrgentTlb(core)
+        }
+    }
     virt_mod.applyCatCos(core, core.tcbPtr(masked)[0].enclave.qosClass)
     if core.ticklessEnabled != 0 {
         if core.hasTscDeadline != 0 {
@@ -5572,6 +6398,47 @@ fn hasPendingInboundFast(core: &tcb.CoreLocal): bool {
             let rxC = arch.virtSlice[ring.SpscRing](mp[0].peerRxPtrs[c], 1)
             if !rxC[0].isEmpty() { return true }
         }
+    }
+    return false
+}
+
+pub fn tryFastPollFdProxy(
+    core: mut &tcb.CoreLocal,
+    targetCore: byte,
+    seq: u32,
+    idx: int
+): bool {
+    let tc = int(targetCore)
+    if core.hvKind != 1 || core.cpuCount <= 1 || !core.hasPeers() || core.tscPerUs == 0 || tc >= tcb.MAX_CORES {
+        return false
+    }
+    if core.hasAnyReady() || (core.coreId == 0 && core.lexfs.waitCount != 0) { return false }
+    let rxPtr = core.peersRo()[0].peerRxPtrs[tc]
+    if rxPtr == 0 { return false }
+    let rxC = arch.virtSliceMut[ring.SpscRing](rxPtr, 1)
+    let pollEnd = arch.rdtsc() +% (core.tscPerUs * u64(12))
+    while arch.rdtsc() < pollEnd {
+        drainUrgentTlb(core)
+        match rxC[0].peekHead() {
+            Some(peek) {
+                if peek.opcode == ring.OP_FD_PROXY_ACK {
+                    let ack = peek.decodeFdProxyAck()
+                    if ack.seq == seq && int(ack.callerSlot) == idx && ack.auxVal == 0 && ack.retRax != ~u64(31) {
+                        let _pop = rxC[0].tryPop()
+                        if core.inboundPendingReady != 0 && rxC[0].isEmpty() {
+                            let pendBase = arch.addrOf[byte](&arch.virtSlice[tcb.CorePeerTable](core.peerTableVa, 1)[0].inboundPending[0])
+                            arch.mmioWrite8(pendBase + u64(tc), byte(0))
+                        }
+                        core.tcbPtr(idx)[0].cont     = tcb.SyscallCont.None
+                        core.tcbPtr(idx)[0].regs.rax = ack.retRax
+                        return true
+                    }
+                }
+                return false
+            }
+            None {}
+        }
+        arch.spinHint()
     }
     return false
 }
@@ -5874,15 +6741,7 @@ fn fillLocalThreadSlot(
     core.inCommitSection = 1
     let hasPcid = core.hasPcid
     let fpuPoolPtr = core.fpuPoolPtr
-    var dynFpuPtr: u64 = 0
-    if childIdx < tcb.BOOT_TCBS {
-        dynFpuPtr = if fpuPoolPtr != 0 { fpuPoolPtr + u64(childIdx) * 1024 } else { 0 }
-    } else {
-        match core.pool.allocZeroed(pm) {
-            Some(fp) { dynFpuPtr = core.hhdmBase + fp }
-            None     { dynFpuPtr = 0 }
-        }
-    }
+    let dynFpuPtr = allocFpuSlotPtr(core, pm, childIdx)
     let leaderMmapNext: u64 = if mmapBase != 0 {
         mmapBase
     } else if leaderIdx >= 0 {
@@ -5971,7 +6830,7 @@ fn fillLocalThreadSlot(
     core.inCommitSection = 0
 }
 
-fn pickLeastLoadedCore(core: mut &tcb.CoreLocal, sctx: tcb.ServiceCtx, preferLocal: bool): byte {
+fn pickLeastLoadedCore(core: mut &tcb.CoreLocal, leaderIdx: int, sctx: tcb.ServiceCtx, preferLocal: bool): byte {
     let nCpus = if core.cpuCount == 0 { 1 } else if int(core.cpuCount) > tcb.MAX_CORES { tcb.MAX_CORES } else { int(core.cpuCount) }
     if nCpus <= 1 { return 0 }
     let startC = if sctx.serviceId != 0 && sctx.teamId != 0 {
@@ -5985,12 +6844,47 @@ fn pickLeastLoadedCore(core: mut &tcb.CoreLocal, sctx: tcb.ServiceCtx, preferLoc
         return byte(fb)
     }
     let mp = arch.virtSliceMut[tcb.CorePeerTable](core.peerTableVa, 1)
+    if core.coreId != 0 && core.dynArenaBase != 0 && leaderIdx >= 0 && core.futexOps >= 4 && core.busyTicks >= 20 {
+        let curRem = core.tcbPtrRo(leaderIdx)[0].remoteLiveCount
+        if curRem <= 1 {
+            var idleAp: int = 0
+            for ic in 1..nCpus {
+                if ic == int(core.coreId) { continue }
+                let ip = core.dynArenaBase + u64(ic) * 262144
+                if arch.virtSlice[tcb.CoreLocal](ip, 1)[0].activeTaskCount == 0 { idleAp += 1 }
+            }
+            if idleAp == 0 {
+                core.nextThreadCore = core.coreId
+                mp[0].coreLoads[int(core.coreId)] += 1
+                return core.coreId
+            }
+        }
+    }
     var minGlobalLoad: u32 = 0xffff_ffff
     var globalBestC = if core.coreId != 0 && nCpus > 2 { int(core.coreId) } else { startC }
     for step in 0..nCpus {
         let c = (startC + step) % nCpus
-        if c == 0 && core.coreId != 0 && nCpus > 2 { continue }
         var load = u32(mp[0].coreLoads[c])
+        var realAct: u32 = 0
+        var peerBusy: u64 = 0
+        if core.dynArenaBase != 0 {
+            let cpAddr = core.dynArenaBase + u64(c) * 262144
+            let cl = arch.virtSlice[tcb.CoreLocal](cpAddr, 1)
+            realAct = u32(cl[0].activeTaskCount)
+            peerBusy = cl[0].busyTicks
+        }
+        if c == 0 && core.coreId != 0 && nCpus > 2 {
+            // Bias Core 0 lightly for lexfsd/init headroom instead of hard-excluding it,
+            // so saturated multi-threaded servers can utilize all CPUs while light apps keep Core 0 clean.
+            load += if peerBusy >= 60 { u32(3) } else { u32(1) }
+        } else if c != int(core.coreId) && realAct > 0 {
+            if core.coreId != 0 && core.futexOps >= 4 && peerBusy >= 20 && mp[0].coreLoads[c] > 0 &&
+               (leaderIdx < 0 || core.tcbPtrRo(leaderIdx)[0].remoteLiveCount <= 2) {
+                load += u32(6)
+            } else {
+                load += u32(1)
+            }
+        }
         if c == 1 && core.mod1Size > 0 { load += 1 }
         if load < minGlobalLoad {
             minGlobalLoad = load
@@ -6005,8 +6899,25 @@ fn pickLeastLoadedCore(core: mut &tcb.CoreLocal, sctx: tcb.ServiceCtx, preferLoc
         var bestLoad: u32 = 0xffff_ffff
         for step in 0..nCpus {
             let c = (startC + step) % nCpus
-            if c == 0 && core.coreId != 0 && nCpus > 2 { continue }
             var load = u32(mp[0].coreLoads[c])
+            var realAct: u32 = 0
+            var peerBusy: u64 = 0
+            if core.dynArenaBase != 0 {
+                let cpAddr = core.dynArenaBase + u64(c) * 262144
+                let cl = arch.virtSlice[tcb.CoreLocal](cpAddr, 1)
+                realAct = u32(cl[0].activeTaskCount)
+                peerBusy = cl[0].busyTicks
+            }
+            if c == 0 && core.coreId != 0 && nCpus > 2 {
+                load += if peerBusy >= 60 { u32(3) } else { u32(1) }
+            } else if c != int(core.coreId) && realAct > 0 {
+                if core.coreId != 0 && core.futexOps >= 4 && peerBusy >= 20 && mp[0].coreLoads[c] > 0 &&
+                   (leaderIdx < 0 || core.tcbPtrRo(leaderIdx)[0].remoteLiveCount <= 2) {
+                    load += u32(6)
+                } else {
+                    load += u32(1)
+                }
+            }
             if c == 1 && core.mod1Size > 0 { load += 1 }
             if load > minGlobalLoad { continue }
             let tier: u32 = if mp[0].coreNumaNode[c] == myNode && mp[0].coreL3Group[c] == myL3 {
@@ -6066,7 +6977,7 @@ fn spawnThreadDistributed(
     let childFs  = if (flags & CLONE_SETTLS) != 0 && a5Tls != 0 { a5Tls } else { srcRegs.fsBase }
     writeCloneTids(core, pm, srcRegs.cr3, flags, a3Ptid, a4Ctid, tid)
 
-    let targetCore = pickLeastLoadedCore(core, sctx, true)
+    let targetCore = pickLeastLoadedCore(core, leaderIdx, sctx, true)
     if targetCore == core.coreId {
         let childIdx = core.allocTcbSlot(pm)
         if childIdx < 0 {
@@ -6381,15 +7292,7 @@ fn forkChildProcess(
     let childId = allocPid(core)
     let hasPcid = core.hasPcid
     let fpuPoolPtr = core.fpuPoolPtr
-    var dynFpuPtr: u64 = 0
-    if childIdx < tcb.BOOT_TCBS {
-        dynFpuPtr = if fpuPoolPtr != 0 { fpuPoolPtr + u64(childIdx) * 1024 } else { 0 }
-    } else {
-        match core.pool.allocZeroed(pm) {
-            Some(fp) { dynFpuPtr = core.hhdmBase + fp }
-            None     { dynFpuPtr = 0 }
-        }
-    }
+    let dynFpuPtr = allocFpuSlotPtr(core, pm, childIdx)
     if true {
         core.tcbPtr(childIdx)[0].regs          = core.tcbPtrRo(idx)[0].regs
         core.tcbPtr(childIdx)[0].regs.cr3      = childCr3
@@ -7321,7 +8224,7 @@ fn reclaimCoreSlabsIfIdle(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
 }
 
 fn freeDynFpuIfNeeded(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int) {
-    if idx >= tcb.BOOT_TCBS {
+    if idx >= INLINE_FPU_SLOTS {
         let fp = core.tcbPtrRo(idx)[0].fpuStatePtr
         if fp != 0 {
             core.pool.freeFrame(pm, fp - core.hhdmBase)
@@ -7556,6 +8459,12 @@ fn shutdownTelemetryAndExit(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
     }
     elf.invalidateExecCache(mut &core.pool, pm, mut &core.execCachePhys)
     elf.invalidateVfsRoCache(mut &core.pool, pm, mut &core.vfsRoCachePhys)
+    if core.execDirCachePhys != 0 {
+        elf.freeExecDir(mut &core.pool, pm, core.execDirCachePhys)
+        core.execDirCachePhys = 0
+        core.execDirCacheIno  = 0
+    }
+    lexfs.mcFree(mut &core.pool, pm, mut &core.lexfsMetaCachePhys, mut &core.lexfsMetaInoGen, mut &core.lexfsMetaPathGen, mut &core.lexfsMetaNegGen)
     shm.cleanupAll(core, pm)
     timerfd.cleanupAll(core, pm)
     memfd.cleanupAll(core, pm)
@@ -7582,6 +8491,18 @@ fn shutdownTelemetryAndExit(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
     arch.outb(0x00f4, if core.lastExitStatus == 0 { 0x10 } else { 0x11 })
 }
 
+fn allApsIdleForShutdown(core: &tcb.CoreLocal): bool {
+    if core.dynArenaBase == 0 || hasPendingInboundFast(core) || core.net.activeCount != 0 {
+        return false
+    }
+    let nc = if int(core.cpuCount) > tcb.MAX_CORES { tcb.MAX_CORES } else { int(core.cpuCount) }
+    for ac in 1..nc {
+        let acl = arch.virtSlice[tcb.CoreLocal](core.dynArenaBase + u64(ac) * 262144, 1)
+        if acl[0].activeTaskCount != 0 || hasPendingInboundFast(&acl[0]) { return false }
+    }
+    return true
+}
+
 pub fn finishTaskOnly(
     core: mut &tcb.CoreLocal,
     txPeer: mut &ring.SpscRing,
@@ -7602,11 +8523,12 @@ pub fn finishTaskOnly(
 
     if core.coreId == 0 && core.activeTaskCount == 0 {
         var spin = 0
-        while spin < 50000 {
+        while spin < 200000 {
             drainInboundSpsc(core, txPeer, rxPeer, pm)
             if core.proxyWaiterCount > 0 {
                 serviceProxyWaiters(core, txPeer, pm, arch.loadAcquireU64(&core.ticks))
             }
+            if spin >= 50000 && allApsIdleForShutdown(core) { break }
             arch.spinHint()
             spin += 1
         }
@@ -7658,12 +8580,15 @@ fn handleFutexDeath(
     cr3: u64,
     tid: u16,
     uaddr: u64,
+    privOwner: byte,
     enc: wlm.EnclaveTag
 ) {
     if uaddr == 0 || (uaddr & 3) != 0 || uaddr >= uaccess.USER_STACK_TOP { return }
     let pageVa = uaddr & pmm.PAGE_MASK
-    let _d = vm.resolveDemandPage(mut &core.pool, pm, cr3, pageVa, true, false)
-    let _c = vm.resolveCowPage(mut &core.pool, pm, cr3, pageVa)
+    if core.pool.ownsFrame(cr3) {
+        let _d = vm.resolveDemandPage(mut &core.pool, pm, cr3, pageVa, true, false)
+        let _c = vm.resolveCowPage(mut &core.pool, pm, cr3, pageVa)
+    }
     let pte = match vm.lookupUserPte(pm, cr3, pageVa) {
         Some(e) { e }
         None    { return }
@@ -7681,7 +8606,7 @@ fn handleFutexDeath(
     let nval = (uval & FUTEX_WAITERS) | FUTEX_OWNER_DIED
     arch.storeReleaseU32(mut &words[wIdx], nval)
     let phys = pagePhys + (uaddr & 0xfff)
-    let owner = futexOwnerCore(core, phys)
+    let owner = futexOwnerForPte(core, privOwner, phys, pte)
     if owner == core.coreId {
         let _w = futexWakeBitset(core, txPeer, phys, 1, 0xffff_ffff)
     } else {
@@ -7700,6 +8625,7 @@ pub fn exitRobustList(
     let cr3     = core.tcbPtrRo(idx)[0].regs.cr3
     let tid     = core.tcbPtrRo(idx)[0].id
     let enc     = core.tcbPtrRo(idx)[0].enclave
+    let privOwner = privFutexOwnerCore(core, idx)
     core.tcbPtr(idx)[0].robustListHead = u64(0)
     core.tcbPtr(idx)[0].robustListLen  = u64(0)
     if headVa == 0 || headLen != 24 || cr3 == 0 || cr3 == core.kernelCr3 || tid == 0 { return }
@@ -7720,7 +8646,7 @@ pub fn exitRobustList(
         let nxt = ring.getU64LE(&nextBuf, 0) & ~u64(1)
         if curr != pendClean {
             let uaddr = curr +% futexOff
-            handleFutexDeath(core, txPeer, pm, cr3, tid, uaddr, enc)
+            handleFutexDeath(core, txPeer, pm, cr3, tid, uaddr, privOwner, enc)
         }
         if nxt == curr { break }
         curr = nxt
@@ -7728,7 +8654,7 @@ pub fn exitRobustList(
     }
     if pendClean != 0 && pendClean != headVa {
         let pUaddr = pendClean +% futexOff
-        handleFutexDeath(core, txPeer, pm, cr3, tid, pUaddr, enc)
+        handleFutexDeath(core, txPeer, pm, cr3, tid, pUaddr, privOwner, enc)
     }
 }
 
@@ -7761,14 +8687,22 @@ pub fn handleFutexOption(
         return Some(~u64(21)) // -EINVAL
     }
     let cr3 = core.tcbPtr(idx)[0].regs.cr3
-    let _d1 = vm.resolveDemandPage(mut &core.pool, pm, cr3, a1 & pmm.PAGE_MASK, false, false)
-    var pagePhys1: u64 = 0
-    match vm.lookupUserPage(pm, cr3, a1 & pmm.PAGE_MASK) {
-        Some(p) { pagePhys1 = p }
+    let isLocalCr3 = !core.tcbPtrRo(idx)[0].isThread || core.tcbPtrRo(idx)[0].leaderCore == core.coreId
+    if isLocalCr3 {
+        let _d1 = vm.resolveDemandPage(mut &core.pool, pm, cr3, a1 & pmm.PAGE_MASK, false, false)
+    }
+    let pte1 = match vm.lookupUserPte(pm, cr3, a1 & pmm.PAGE_MASK) {
+        Some(e) { e }
         None    { return Some(~u64(13)) }
     }
+    let pagePhys1 = if (pte1 & vm.PTE_HUGE) != 0 {
+        (pte1 & vm.HUGE_PAGE_MASK) + (a1 & 0x001f_f000)
+    } else {
+        pte1 & vm.PTE_ADDR_MASK
+    }
+    let privOwner = privFutexOwnerCore(core, idx)
     let phys1  = pagePhys1 + (a1 & 0xfff)
-    let owner1 = futexOwnerCore(core, phys1)
+    let owner1 = futexOwnerForPte(core, privOwner, phys1, pte1)
     let enc    = core.tcbPtrRo(idx)[0].enclave
 
     if cmd == FUTEX_WAIT || cmd == FUTEX_WAIT_BITSET {
@@ -7871,14 +8805,20 @@ pub fn handleFutexOption(
         if a5 == 0 || (a5 & 3) != 0 || a5 >= uaccess.USER_STACK_TOP {
             return Some(~u64(21))
         }
-        let _d2 = vm.resolveDemandPage(mut &core.pool, pm, cr3, a5 & pmm.PAGE_MASK, false, false)
-        var pagePhys2: u64 = 0
-        match vm.lookupUserPage(pm, cr3, a5 & pmm.PAGE_MASK) {
-            Some(p) { pagePhys2 = p }
+        if isLocalCr3 {
+            let _d2 = vm.resolveDemandPage(mut &core.pool, pm, cr3, a5 & pmm.PAGE_MASK, false, false)
+        }
+        let pte2r = match vm.lookupUserPte(pm, cr3, a5 & pmm.PAGE_MASK) {
+            Some(e) { e }
             None    { return Some(~u64(13)) }
         }
+        let pagePhys2 = if (pte2r & vm.PTE_HUGE) != 0 {
+            (pte2r & vm.HUGE_PAGE_MASK) + (a5 & 0x001f_f000)
+        } else {
+            pte2r & vm.PTE_ADDR_MASK
+        }
         let phys2   = pagePhys2 + (a5 & 0xfff)
-        let owner2  = futexOwnerCore(core, phys2)
+        let owner2  = futexOwnerForPte(core, privOwner, phys2, pte2r)
         let maxWake = u32(a3 & 0xffff_ffff)
         let maxReq  = u32(a4 & 0xffff_ffff)
         let hasCmp  = (cmd == FUTEX_CMP_REQUEUE)
@@ -7890,7 +8830,7 @@ pub fn handleFutexOption(
                 if curVal != cmpVal { return Some(~u64(10)) } // -EAGAIN
             }
             var reqCnt: u32 = 0
-            let tot = futexRequeueCore(core, txPeer, phys1, phys2, maxWake, maxReq, mut &reqCnt)
+            let tot = futexRequeueCore(core, txPeer, phys1, phys2, owner2, maxWake, maxReq, mut &reqCnt)
             if reqCnt > 0 && owner2 != core.coreId {
                 let wSeq = nextFutexSeq(core)
                 core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
@@ -7904,7 +8844,7 @@ pub fn handleFutexOption(
         core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
         core.tcbPtr(idx)[0].cont  = tcb.SyscallCont.WaitFutexAck{waitSeq: wSeq}
         sendToCore(core, txPeer, owner1, ring.KernelMsg.futexRequeue(
-            core.coreId, phys1, phys2, maxWake, maxReq, hasCmp, cmpVal, core.coreId, u32(idx), wSeq, enc
+            core.coreId, phys1, phys2, maxWake, maxReq, hasCmp, cmpVal, core.coreId, u32(idx), wSeq, owner2, enc
         ))
         return None
     }
@@ -7913,8 +8853,10 @@ pub fn handleFutexOption(
         if a5 == 0 || (a5 & 3) != 0 || a5 >= uaccess.USER_STACK_TOP {
             return Some(~u64(21))
         }
-        let _d2 = vm.resolveDemandPage(mut &core.pool, pm, cr3, a5 & pmm.PAGE_MASK, true, false)
-        let _c2 = vm.resolveCowPage(mut &core.pool, pm, cr3, a5 & pmm.PAGE_MASK)
+        if isLocalCr3 {
+            let _d2 = vm.resolveDemandPage(mut &core.pool, pm, cr3, a5 & pmm.PAGE_MASK, true, false)
+            let _c2 = vm.resolveCowPage(mut &core.pool, pm, cr3, a5 & pmm.PAGE_MASK)
+        }
         let pte2 = match vm.lookupUserPte(pm, cr3, a5 & pmm.PAGE_MASK) {
             Some(e) { e }
             None    { return Some(~u64(13)) }
@@ -7926,7 +8868,7 @@ pub fn handleFutexOption(
             pte2 & vm.PTE_ADDR_MASK
         }
         let phys2    = pagePhys2 + (a5 & 0xfff)
-        let owner2   = futexOwnerCore(core, phys2)
+        let owner2   = futexOwnerForPte(core, privOwner, phys2, pte2)
         let maxWake1 = u32(a3 & 0xffff_ffff)
         let maxWake2 = u32(a4 & 0xffff_ffff)
         let opVal    = u32(a6 & 0xffff_ffff)
@@ -7956,7 +8898,7 @@ pub fn handleFutexOption(
         core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
         core.tcbPtr(idx)[0].cont  = tcb.SyscallCont.WaitFutexAck{waitSeq: wSeq}
         sendToCore(core, txPeer, owner2, ring.KernelMsg.futexWakeOp(
-            core.coreId, phys2, phys1, maxWake1, maxWake2, opVal, core.coreId, u32(idx), wSeq, enc
+            core.coreId, phys2, phys1, maxWake1, maxWake2, opVal, core.coreId, u32(idx), wSeq, owner1, enc
         ))
         return None
     }
@@ -7976,14 +8918,22 @@ pub fn exitThreadOnly(
     let enc  = core.tcbPtr(idx)[0].enclave
 
     if ctid != 0 && (ctid & 3) == 0 && ctid < uaccess.USER_STACK_TOP && cr3 != 0 {
-        let _d = vm.resolveDemandPage(mut &core.pool, pm, cr3, ctid & pmm.PAGE_MASK, true, false)
-        let _u31 = vm.resolveCowPage(mut &core.pool, pm, cr3, ctid & pmm.PAGE_MASK)
-        match vm.lookupUserPage(pm, cr3, ctid & pmm.PAGE_MASK) {
-            Some(pagePhys) {
+        let isLocalCr3 = !core.tcbPtrRo(idx)[0].isThread || core.tcbPtrRo(idx)[0].leaderCore == core.coreId
+        if isLocalCr3 {
+            let _d = vm.resolveDemandPage(mut &core.pool, pm, cr3, ctid & pmm.PAGE_MASK, true, false)
+            let _u31 = vm.resolveCowPage(mut &core.pool, pm, cr3, ctid & pmm.PAGE_MASK)
+        }
+        match vm.lookupUserPte(pm, cr3, ctid & pmm.PAGE_MASK) {
+            Some(cPte) {
+                let pagePhys = if (cPte & vm.PTE_HUGE) != 0 {
+                    (cPte & vm.HUGE_PAGE_MASK) + (ctid & 0x001f_f000)
+                } else {
+                    cPte & vm.PTE_ADDR_MASK
+                }
                 let words = pm.sliceMut[u32](pagePhys, 1024)
                 arch.storeReleaseU32(mut &words[int(ctid & 0xfff) >> 2], 0)
                 let ctidPhys = pagePhys + (ctid & 0xfff)
-                let ownerCtid = futexOwnerCore(core, ctidPhys)
+                let ownerCtid = futexOwnerForPte(core, privFutexOwnerCore(core, idx), ctidPhys, cPte)
                 if ownerCtid == core.coreId {
                     let _w = futexWakeBitset(core, txPeer, ctidPhys, 1, 0xffff_ffff)
                 } else {
