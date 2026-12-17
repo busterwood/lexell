@@ -25,6 +25,8 @@ type LexwebCli = value record {
     pub headless: bool
     pub offline: bool
     pub ephemeral: bool
+    pub inProcess: bool
+    pub noSandbox: bool
     pub help: bool
 }
 
@@ -43,6 +45,8 @@ fn printHelp() {
     println("  --ephemeral        Use in-memory profile DB (do not persist history/cookies)")
     println("  --theme SLUG       Initial LexUI theme (" + themes.themeSlugsHelp() + ")")
     println("  --offline          Disable live network fetches (WARC/cache only)")
+    println("  --in-process       Run single-process mode (default is multi-process lexweb-net + lexweb-tab)")
+    println("  --no-sandbox       Disable Landlock + seccomp-BPF sandbox on lexweb-tab workers")
     println("  --headless         Render initial page headlessly, print summary, and exit")
     println("  -h, --help         Show this help message")
 }
@@ -58,6 +62,8 @@ fn parseCli(args: &[]str): Result[LexwebCli, str] {
         headless: false,
         offline: false,
         ephemeral: false,
+        inProcess: false,
+        noSandbox: false,
         help: false
     }
     var i = 0
@@ -72,6 +78,10 @@ fn parseCli(args: &[]str): Result[LexwebCli, str] {
             cfg.offline = true
         } else if a == "--ephemeral" {
             cfg.ephemeral = true
+        } else if a == "--in-process" {
+            cfg.inProcess = true
+        } else if a == "--no-sandbox" {
+            cfg.noSandbox = true
         } else if a == "--db" {
             if i + 1 >= len(args) { return Err("--db requires a PATH") }
             i += 1
@@ -163,29 +173,52 @@ fn runHeadless(cfg: &LexwebCli) {
     shell_ui.initStyles(mut &ui)
     let live = !cfg.offline && len(cfg.warcPath) == 0
     let dbPath = resolveProfileDbPath(cfg)
-    var app = match shell_ui.newShellAppWithDb(live, &cfg.corpusDir, &dbPath) {
-        Ok(a) { a }
-        Err(e) { die(&e) }
+    var app = if cfg.inProcess {
+        match shell_ui.newShellAppWithDb(live, &cfg.corpusDir, &dbPath) {
+            Ok(a) { a }
+            Err(e) { die(&e) }
+        }
+    } else {
+        match shell_ui.newMultiProcShellApp(live, &cfg.corpusDir, &dbPath, &cfg.warcPath, false, !cfg.noSandbox) {
+            Ok(a) { a }
+            Err(e) { die(&e) }
+        }
     }
     if cfg.themeId >= 0 { app.pendingThemeId = cfg.themeId }
 
     loadInitialTarget(mut &app, mut &ui, cfg)
     let nowMs = time.monotonicNs() / 1000000
-    let _drained = shell_ui.drainProgressiveWork(mut &app, mut &ui, app.activeTabIdx, nowMs)
-    shell_ui.renderFrame(mut &ui, mut &app, nowMs)
+    if app.mp.enabled {
+        let deadline = time.monotonicNs() + 5000000000
+        while time.monotonicNs() < deadline {
+            let _w = app.mp.waitEvents(-1, 50)
+            let _u = shell_ui.pumpMultiProc(mut &app, mut &ui, time.monotonicNs() / 1000000)
+            let t = &app.tabs[app.activeTabIdx]
+            if t.crashed || t.page.loadingDone { break }
+        }
+    } else {
+        let _drained = shell_ui.drainProgressiveWork(mut &app, mut &ui, app.activeTabIdx, nowMs)
+    }
+    shell_ui.renderFrame(mut &ui, mut &app, time.monotonicNs() / 1000000)
     let _ok = ui.commitFrame()
     let wire = ui.takeDownstreamBytes()
 
     let tab = &app.tabs[app.activeTabIdx]
-    let rssMib = float(shm.currentRssKiB()) / 1024.0f
+    let rssKiB = if app.mp.enabled && tab.rssKiB > 0 { tab.rssKiB } else { shm.currentRssKiB() }
+    let rssMib = float(rssKiB) / 1024.0f
+    let domN = if app.mp.enabled && tab.remoteDomNodes > 0 { tab.remoteDomNodes } else { tab.arena().nodeCount() }
+    let styN = if app.mp.enabled && tab.remoteUniqueStyles > 0 { tab.remoteUniqueStyles } else { len(tab.page.styles.styles) }
+    let boxN = if app.mp.enabled && tab.remoteLayoutBoxes > 0 { tab.remoteLayoutBoxes } else { len(tab.page.layoutTree.boxes) }
     println("LexWeb headless ready: title=\"" + tab.page.title.clone() + "\" url=" + tab.page.url.clone())
-    println("  dom_nodes=" + intToStr(tab.arena().nodeCount()) +
-            " styles=" + intToStr(len(tab.page.styles.styles)) +
-            " boxes=" + intToStr(len(tab.page.layoutTree.boxes)) +
+    println("  mode=" + (if app.mp.enabled { "multiproc(net=" + intToStr(app.mp.netPid) + ",tab=" + intToStr(app.mp.tabPid(tab.id)) + ")" } else { "in-process" }) +
+            " dom_nodes=" + intToStr(domN) +
+            " styles=" + intToStr(styN) +
+            " boxes=" + intToStr(boxN) +
             " layout_ms=" + math.fixed(tab.page.lastLayoutMs, 2) +
             " blocked=" + intToStr(app.totalBlockedTrackers) +
             " wire_bytes=" + intToStr(len(wire)) +
             " rss_mib=" + math.fixed(rssMib, 1))
+    shell_ui.shutdownMultiProc(mut &app)
 }
 
 fn main() {
@@ -214,7 +247,11 @@ fn main() {
 
     let live = !cfg.offline && len(cfg.warcPath) == 0
     let dbPath = resolveProfileDbPath(&cfg)
-    let appRes = shell_ui.newShellAppWithDb(live, &cfg.corpusDir, &dbPath)
+    let appRes = if cfg.inProcess {
+        shell_ui.newShellAppWithDb(live, &cfg.corpusDir, &dbPath)
+    } else {
+        shell_ui.newMultiProcShellApp(live, &cfg.corpusDir, &dbPath, &cfg.warcPath, true, !cfg.noSandbox)
+    }
     if appRes.isErr() {
         let e = appRes.unwrapErr()
         launch_linux.close(mut &ui, mut &ownedHost)
@@ -232,24 +269,32 @@ fn main() {
     ui.setWindowTitle(&lastTitle)
     shell_ui.renderFrame(mut &ui, mut &app, initMs)
     if !ui.commitFrame() {
+        shell_ui.shutdownMultiProc(mut &app)
         launch_linux.close(mut &ui, mut &ownedHost)
         die(&"initial commitFrame failed")
     }
 
     // Pure event-driven loop: blocks indefinitely (-1) when quiescent (0 wakeups/sec),
-    // waking only for upstream LexUI events, progressive asset chunks, active JS timers,
-    // or an exact 30s background tab trim deadline.
+    // waking on upstream LexUI events, lexweb-tab control updates / crashes,
+    // progressive asset chunks, active JS timers, or an exact 30s background trim deadline.
     while !ui.isClosed && !ui.closeRequested {
         let nowMs = time.monotonicNs() / 1000000
         let waitMs = shell_ui.nextWakeupMs(&app, nowMs)
-        let got = ui.pumpUpstream(waitMs)
+        var got = false
+        if app.mp.enabled {
+            let uiReady = app.mp.waitEvents(ui.connFd(), waitMs)
+            if uiReady { got = ui.pumpUpstream(0) }
+        } else {
+            got = ui.pumpUpstream(waitMs)
+        }
         if ui.isClosed || ui.closeRequested { break }
 
         let afterMs = time.monotonicNs() / 1000000
+        let mpUpdates = shell_ui.pumpMultiProc(mut &app, mut &ui, afterMs)
         let trimmed = shell_ui.checkBackgroundTrim(mut &app, mut &ui, afterMs)
         let ticked = shell_ui.tickTabTimers(mut &app, mut &ui, afterMs)
         let prog = shell_ui.pumpProgressiveWork(mut &app, mut &ui, app.activeTabIdx, 2, afterMs)
-        if got || trimmed > 0 || ticked > 0 || prog > 0 {
+        if got || mpUpdates > 0 || trimmed > 0 || ticked > 0 || prog > 0 {
             shell_ui.handleEvents(mut &ui, mut &app, afterMs)
             if app.quitRequested { break }
             let wantTitle = app.tabs[app.activeTabIdx].page.title.clone() + " — LexWeb"
@@ -263,5 +308,6 @@ fn main() {
         }
     }
 
+    shell_ui.shutdownMultiProc(mut &app)
     launch_linux.close(mut &ui, mut &ownedHost)
 }

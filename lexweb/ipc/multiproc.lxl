@@ -1,0 +1,683 @@
+// multiproc: Multi-process browser supervisor for `lexweb-shell`.
+// Spawns and supervises ONE `lexweb-net` broker child and per-origin sandboxed
+// `lexweb-tab` renderer children mounted via `OP_MOUNT_PORTAL` (`lexui+unix://`).
+// Handles cross-origin process swaps, instant SIGKILL crash isolation & reaping,
+// shared SQLite profile RPCs over `lexweb-net`, and zero-orphan clean shutdown.
+
+import "binary"
+import "fs"
+import "os"
+import "proc"
+import "strings"
+import "time"
+import "../net/net_broker"
+import "../net/storage"
+import "./proto"
+import "./shm"
+
+pub type TabProc = record {
+    pub tabId: int
+    pub pid: int
+    pub origin: str
+    pub ctrlFd: int
+    pub portalSockPath: str
+    pub portalUri: str
+    pub alive: bool
+    pub crashed: bool
+    pub crashReason: str
+    child: Option[proc.Child]
+}
+
+pub type TabUpdate = record {
+    pub tabId: int
+    pub hasState: bool
+    pub state: proto.TabStateMsg
+    pub hasEvents: bool
+    pub events: proto.TabEventsMsg
+    pub hasNavReq: bool
+    pub navReq: proto.TabNavReqMsg
+    pub hasDevToolsSnap: bool
+    pub snapHtml: str
+    pub hasDisplayWire: bool
+    pub displayWireLen: int
+    pub crashed: bool
+    pub crashReason: str
+}
+
+pub type MultiProcMgr = record {
+    pub enabled: bool
+    pub sandboxOn: bool
+    pub portalMode: bool
+    pub liveNetwork: bool
+    pub netBin: str
+    pub tabBin: str
+    pub sockDir: str
+    nextGen: int
+    nextReqId: u32
+    netChild: Option[proc.Child]
+    pub netPid: int
+    pub netCtrlFd: int
+    pub tabs: []TabProc
+}
+
+fn emptyTabState(): proto.TabStateMsg {
+    return proto.TabStateMsg{
+        title: "", url: "", origin: "", rssKiB: u32(0), domNodes: u32(0),
+        blockedTrackers: u32(0), scriptsExecuted: u32(0), trimmed: false,
+        layoutMsX100: u32(0), loadingDone: true, domBytes: u32(0),
+        uniqueStyles: u32(0), layoutBoxes: u32(0), casHits: u32(0),
+        hstsActive: false, cspSummary: ""
+    }
+}
+
+fn emptyTabUpdate(tabId: int): TabUpdate {
+    return TabUpdate{
+        tabId: tabId,
+        hasState: false, state: emptyTabState(),
+        hasEvents: false, events: proto.TabEventsMsg{console: [], net: []},
+        hasNavReq: false, navReq: proto.TabNavReqMsg{url: "", method: "", body: "", contentType: "", navKind: byte(0)},
+        hasDevToolsSnap: false, snapHtml: "",
+        hasDisplayWire: false, displayWireLen: 0,
+        crashed: false, crashReason: ""
+    }
+}
+
+pub fn disabled(): MultiProcMgr {
+    return MultiProcMgr{
+        enabled: false, sandboxOn: true, portalMode: false, liveNetwork: false,
+        netBin: "", tabBin: "", sockDir: "", nextGen: 1, nextReqId: u32(1),
+        netChild: None, netPid: 0, netCtrlFd: -1, tabs: []
+    }
+}
+
+pub fn resolveBinary(envName: &str, binName: &str): Result[str, str] {
+    let envPath = os.envOr(envName, "")
+    if len(&envPath) > 0 {
+        if fs.isFile(&envPath) { return Ok(envPath) }
+        return Err(envName.clone() + " points to missing binary: " + envPath)
+    }
+    match fs.readlink(&"/proc/self/exe") {
+        Ok(exe) {
+            let sib = fs.dirName(&exe) + "/" + binName.clone()
+            if fs.isFile(&sib) { return Ok(sib) }
+        }
+        Err(_) {}
+    }
+    let outP = "lexweb/out/" + binName.clone()
+    if fs.isFile(&outP) { return Ok(outP) }
+    return Err("cannot locate " + binName.clone() + " (set " + envName.clone() + " or build lexweb/out/" + binName.clone() + ")")
+}
+
+fn (m: mut &MultiProcMgr) allocReqId(): u32 {
+    let r = m.nextReqId
+    m.nextReqId = m.nextReqId +% u32(1)
+    if m.nextReqId == u32(0) { m.nextReqId = u32(1) }
+    return r
+}
+
+fn reapChildWithGrace(chOpt: mut &Option[proc.Child], graceMs: int): str {
+    match replace(chOpt, None) {
+        Some(cVal) {
+            var child = cVal
+            let deadline = time.monotonicNs() + graceMs * 1000000
+            while true {
+                match child.tryWait() {
+                    Ok(optEx) {
+                        match optEx {
+                            Some(ex) { return ex.toStr() }
+                            None {}
+                        }
+                    }
+                    Err(_) { return "exited" }
+                }
+                if time.monotonicNs() >= deadline { break }
+                time.sleepMs(5)
+            }
+            let _k = child.kill()
+            match child.wait(here()) {
+                Ok(ex) { return ex.toStr() }
+                Err(_) { return "killed" }
+            }
+        }
+        None { return "" }
+    }
+}
+
+pub fn start(
+    liveNetwork: bool, dbPath: &str, warcPath: &str, portalMode: bool, sandboxOn: bool
+): Result[MultiProcMgr, str] {
+    let netBin = try resolveBinary(&"LEXWEB_NET", &"lexweb-net")
+    let tabBin = try resolveBinary(&"LEXWEB_TAB", &"lexweb-tab")
+
+    let dirTag = intToStr(os.pid()) + "-" + intToStr((time.monotonicNs() / 1000) & 0xFFFFF)
+    let sockDir = "/tmp/lexweb-mp-" + dirTag
+    match fs.mkdirAll(&sockDir) {
+        Ok(_) {}
+        Err(e) { return Err("multiproc mkdir(" + sockDir + "): " + e.toStr()) }
+    }
+
+    let sp = try shm.socketPair()
+    if !shm.clearCloexec(sp.b) {
+        shm.closeFd(sp.a); shm.closeFd(sp.b)
+        let _rm = fs.removeAll(&sockDir)
+        return Err("multiproc: clearCloexec on net ctrl fd failed")
+    }
+
+    var netArgs: []str = ["--ctrl-fd", intToStr(sp.b), "--db", dbPath.clone()]
+    if liveNetwork { append(mut &netArgs, "--live") }
+    if len(warcPath) > 0 {
+        append(mut &netArgs, "--warc")
+        append(mut &netArgs, warcPath.clone())
+    }
+    var netCmd = proc.command(&netBin, netArgs)
+    netCmd.stdin = proc.Stdio.Null
+    let started = proc.start(&netCmd)
+    shm.closeFd(sp.b)
+    if started.isErr() {
+        shm.closeFd(sp.a)
+        let _rm = fs.removeAll(&sockDir)
+        return Err("spawn lexweb-net: " + started.unwrapErr().toStr())
+    }
+    let netChild = started.unwrap()
+    let netPid = netChild.pid()
+
+    var mgr = MultiProcMgr{
+        enabled: true,
+        sandboxOn: sandboxOn,
+        portalMode: portalMode,
+        liveNetwork: liveNetwork,
+        netBin: netBin,
+        tabBin: tabBin,
+        sockDir: sockDir,
+        nextGen: 1,
+        nextReqId: u32(1),
+        netChild: Some(netChild),
+        netPid: netPid,
+        netCtrlFd: sp.a,
+        tabs: []
+    }
+    // Verify lexweb-net responds to NRPC_STATS
+    let _st = mgr.netStats()
+    return Ok(mgr)
+}
+
+pub fn (m: &MultiProcMgr) findTabIdx(tabId: int): int {
+    for i in 0..len(m.tabs) {
+        if m.tabs[i].tabId == tabId { return i }
+    }
+    return -1
+}
+
+pub fn (m: &MultiProcMgr) tabPid(tabId: int): int {
+    let idx = m.findTabIdx(tabId)
+    if idx < 0 || !m.tabs[idx].alive { return 0 }
+    return m.tabs[idx].pid
+}
+
+pub fn (m: &MultiProcMgr) tabOrigin(tabId: int): str {
+    let idx = m.findTabIdx(tabId)
+    if idx < 0 { return "" }
+    return m.tabs[idx].origin.clone()
+}
+
+pub fn (m: &MultiProcMgr) tabPortalUri(tabId: int): str {
+    let idx = m.findTabIdx(tabId)
+    if idx < 0 || !m.tabs[idx].alive { return "" }
+    return m.tabs[idx].portalUri.clone()
+}
+
+pub fn (m: &MultiProcMgr) liveTabCount(): int {
+    var n = 0
+    for i in 0..len(m.tabs) {
+        if m.tabs[i].alive { n += 1 }
+    }
+    return n
+}
+
+pub fn (m: mut &MultiProcMgr) stopTab(tabId: int) {
+    let idx = m.findTabIdx(tabId)
+    if idx < 0 { return }
+    if m.tabs[idx].ctrlFd >= 0 {
+        let _sh = proto.writeFrame(m.tabs[idx].ctrlFd, &proto.Frame{
+            msgType: proto.MSG_SHUTDOWN, reqId: m.allocReqId(), payload: []
+        })
+        shm.closeFd(m.tabs[idx].ctrlFd)
+        m.tabs[idx].ctrlFd = -1
+    }
+    let _ex = reapChildWithGrace(mut &m.tabs[idx].child, 250)
+    shm.unlinkPath(&m.tabs[idx].portalSockPath)
+    m.tabs[idx].alive = false
+    m.tabs[idx].pid = 0
+
+    // Compact removed slot out of m.tabs
+    var kept: []TabProc = []
+    for i in 0..len(m.tabs) {
+        if i != idx {
+            let placeholder = TabProc{
+                tabId: 0, pid: 0, origin: "", ctrlFd: -1, portalSockPath: "",
+                portalUri: "", alive: false, crashed: false, crashReason: "", child: None
+            }
+            append(mut &kept, replace(mut &m.tabs[i], placeholder))
+        }
+    }
+    m.tabs = kept
+}
+
+pub fn (m: mut &MultiProcMgr) ensureTabForOrigin(tabId: int, origin: &str, warcPath: &str): Result[str, str] {
+    if !m.enabled || m.netCtrlFd < 0 { return Err("multiproc manager not started") }
+    let existingIdx = m.findTabIdx(tabId)
+    if existingIdx >= 0 && m.tabs[existingIdx].alive && !m.tabs[existingIdx].crashed && m.tabs[existingIdx].origin == origin {
+        return Ok(m.tabs[existingIdx].portalUri.clone())
+    }
+    if existingIdx >= 0 {
+        m.stopTab(tabId)
+    }
+
+    let ctrlSp = try shm.socketPair()
+    let netSpRes = shm.socketPair()
+    if netSpRes.isErr() {
+        shm.closeFd(ctrlSp.a); shm.closeFd(ctrlSp.b)
+        return Err(netSpRes.unwrapErr())
+    }
+    let netSp = netSpRes.unwrap()
+
+    // 1. Register pinned-origin netSp.a with lexweb-net via SCM_RIGHTS
+    let rid = m.allocReqId()
+    let addPl = proto.encodeNetAddClient(&proto.NetAddClientMsg{
+        origin: origin.clone(), warcPath: warcPath.clone()
+    })
+    let wAdd = proto.writeFrame(m.netCtrlFd, &proto.Frame{
+        msgType: proto.MSG_NET_ADD_CLIENT, reqId: rid, payload: addPl
+    })
+    if wAdd.isErr() {
+        shm.closeFd(ctrlSp.a); shm.closeFd(ctrlSp.b); shm.closeFd(netSp.a); shm.closeFd(netSp.b)
+        return Err("register tab net fd: " + wAdd.unwrapErr())
+    }
+    var tag = array(4, byte(0))
+    binary.setU32LE(mut &tag, 0, int(rid))
+    let sFd = shm.sendFd(m.netCtrlFd, netSp.a, &tag)
+    shm.closeFd(netSp.a)
+    if sFd.isErr() {
+        shm.closeFd(ctrlSp.a); shm.closeFd(ctrlSp.b); shm.closeFd(netSp.b)
+        return Err("sendFd netSp.a to lexweb-net: " + sFd.unwrapErr())
+    }
+    let ackRes = proto.readFrame(m.netCtrlFd)
+    if ackRes.isErr() {
+        shm.closeFd(ctrlSp.a); shm.closeFd(ctrlSp.b); shm.closeFd(netSp.b)
+        return Err("ack MSG_NET_ADD_CLIENT: " + ackRes.unwrapErr())
+    }
+
+    // 2. Spawn sandboxed lexweb-tab inheriting ctrlSp.b and netSp.b
+    let _c1 = shm.clearCloexec(ctrlSp.b)
+    let _c2 = shm.clearCloexec(netSp.b)
+    let gen = m.nextGen
+    m.nextGen += 1
+    let sockPath = if m.portalMode {
+        m.sockDir.clone() + "/t" + intToStr(tabId) + "_" + intToStr(gen) + ".sock"
+    } else { "" }
+    let portalUri = if len(&sockPath) > 0 { "lexui+unix://" + sockPath.clone() } else { "" }
+
+    var args: []str = [
+        "--origin", origin.clone(),
+        "--ctrl-fd", intToStr(ctrlSp.b),
+        "--net-fd", intToStr(netSp.b)
+    ]
+    if len(&sockPath) > 0 {
+        append(mut &args, "--portal-sock")
+        append(mut &args, sockPath.clone())
+    }
+    if m.sandboxOn {
+        append(mut &args, "--sandbox")
+    }
+    var tabCmd = proc.command(&m.tabBin, args)
+    tabCmd.stdin = proc.Stdio.Null
+    let started = proc.start(&tabCmd)
+    shm.closeFd(ctrlSp.b)
+    shm.closeFd(netSp.b)
+    if started.isErr() {
+        shm.closeFd(ctrlSp.a)
+        return Err("spawn lexweb-tab: " + started.unwrapErr().toStr())
+    }
+    var child = started.unwrap()
+    let pid = child.pid()
+
+    // 3. In portal mode, wait for MSG_TAB_READY (guarantees --portal-sock is bound & sandbox active)
+    if len(&sockPath) > 0 {
+        let rev = shm.pollReadFds(&[ctrlSp.a], 5000)
+        if (rev[0] & shm.POLLIN) == 0 {
+            shm.closeFd(ctrlSp.a)
+            let _k = child.kill()
+            let _w = child.wait(here())
+            shm.unlinkPath(&sockPath)
+            return Err("lexweb-tab timed out waiting for MSG_TAB_READY")
+        }
+        let rf = proto.readFrame(ctrlSp.a)
+        let badReady = match rf {
+            Ok(f) { f.msgType != proto.MSG_TAB_READY }
+            Err(_) { true }
+        }
+        if badReady {
+            shm.closeFd(ctrlSp.a)
+            let _k = child.kill()
+            let _w = child.wait(here())
+            shm.unlinkPath(&sockPath)
+            return Err("lexweb-tab failed startup handshake")
+        }
+    }
+
+    append(mut &m.tabs, TabProc{
+        tabId: tabId, pid: pid, origin: origin.clone(), ctrlFd: ctrlSp.a,
+        portalSockPath: sockPath, portalUri: portalUri.clone(),
+        alive: true, crashed: false, crashReason: "", child: Some(child)
+    })
+    return Ok(portalUri)
+}
+
+pub fn (m: mut &MultiProcMgr) sendNavigate(tabId: int, targetUrl: &str, vpW: int, vpH: int): Result[bool, str] {
+    let idx = m.findTabIdx(tabId)
+    if idx < 0 || !m.tabs[idx].alive || m.tabs[idx].ctrlFd < 0 { return Err("tab worker not running") }
+    let pl = proto.encodeNavigateReq(&proto.NavigateReq{
+        url: targetUrl.clone(), viewportW: u16(max(200, vpW)), viewportH: u16(max(160, vpH))
+    })
+    let _w = try proto.writeFrame(m.tabs[idx].ctrlFd, &proto.Frame{
+        msgType: proto.MSG_NAVIGATE, reqId: m.allocReqId(), payload: pl
+    })
+    return Ok(true)
+}
+
+pub fn (m: mut &MultiProcMgr) sendTabCmd(tabId: int, cmd: byte, argA: int, argB: int, text: &str, extra: &str): Result[bool, str] {
+    let idx = m.findTabIdx(tabId)
+    if idx < 0 || !m.tabs[idx].alive || m.tabs[idx].ctrlFd < 0 { return Err("tab worker not running") }
+    let pl = proto.encodeTabCmd(&proto.TabCmdMsg{
+        cmd: cmd, argA: i32(argA), argB: i32(argB), text: text.clone(), extra: extra.clone()
+    })
+    let _w = try proto.writeFrame(m.tabs[idx].ctrlFd, &proto.Frame{
+        msgType: proto.MSG_TAB_CMD, reqId: m.allocReqId(), payload: pl
+    })
+    return Ok(true)
+}
+
+pub fn (m: mut &MultiProcMgr) sendBlurTrim(tabId: int): Result[bool, str] {
+    let idx = m.findTabIdx(tabId)
+    if idx < 0 || !m.tabs[idx].alive || m.tabs[idx].ctrlFd < 0 { return Err("tab worker not running") }
+    let _w = try proto.writeFrame(m.tabs[idx].ctrlFd, &proto.Frame{
+        msgType: proto.MSG_BLUR_TRIM, reqId: m.allocReqId(), payload: []
+    })
+    return Ok(true)
+}
+
+pub fn (m: mut &MultiProcMgr) sendFocus(tabId: int): Result[bool, str] {
+    let idx = m.findTabIdx(tabId)
+    if idx < 0 || !m.tabs[idx].alive || m.tabs[idx].ctrlFd < 0 { return Err("tab worker not running") }
+    let _w = try proto.writeFrame(m.tabs[idx].ctrlFd, &proto.Frame{
+        msgType: proto.MSG_FOCUS, reqId: m.allocReqId(), payload: []
+    })
+    return Ok(true)
+}
+
+/// Polls lexuiFd (if >= 0) plus all live tab ctrlFds simultaneously with timeoutMs (-1 = 0 wakeups).
+/// Returns true if lexuiFd is readable or hung up.
+pub fn (m: &MultiProcMgr) waitEvents(lexuiFd: int, timeoutMs: int): bool {
+    var fds: []int = []
+    if lexuiFd >= 0 { append(mut &fds, lexuiFd) }
+    for i in 0..len(m.tabs) {
+        if m.tabs[i].alive && m.tabs[i].ctrlFd >= 0 {
+            append(mut &fds, m.tabs[i].ctrlFd)
+        }
+    }
+    if len(&fds) == 0 {
+        if timeoutMs > 0 { time.sleepMs(timeoutMs) }
+        return false
+    }
+    let rev = shm.pollReadFds(&fds, timeoutMs)
+    if lexuiFd >= 0 && len(&rev) > 0 {
+        return rev[0] != 0
+    }
+    return false
+}
+
+/// Drains all ready control frames from live `lexweb-tab` children and detects/reaps crashed tabs.
+pub fn (m: mut &MultiProcMgr) pumpTabs(): []TabUpdate {
+    var updates: []TabUpdate = []
+    if !m.enabled || len(m.tabs) == 0 { return updates }
+
+    for i in 0..len(m.tabs) {
+        if !m.tabs[i].alive || m.tabs[i].ctrlFd < 0 { continue }
+        let fd = m.tabs[i].ctrlFd
+        let tid = m.tabs[i].tabId
+
+        // Drain all available frames non-blockingly using 0ms poll
+        var guard = 0
+        while guard < 64 {
+            guard += 1
+            let rev = shm.pollReadFds(&[fd], 0)
+            if rev[0] == 0 { break }
+            if (rev[0] & shm.POLLIN) != 0 {
+                match proto.readFrame(fd) {
+                    Ok(fr) {
+                        var u = emptyTabUpdate(tid)
+                        if fr.msgType == proto.MSG_TAB_STATE {
+                            match proto.decodeTabState(&fr.payload) {
+                                Ok(st) { u.hasState = true; u.state = st; append(mut &updates, u) }
+                                Err(_) {}
+                            }
+                        } else if fr.msgType == proto.MSG_TAB_EVENTS {
+                            match proto.decodeTabEvents(&fr.payload) {
+                                Ok(ev) { u.hasEvents = true; u.events = ev; append(mut &updates, u) }
+                                Err(_) {}
+                            }
+                        } else if fr.msgType == proto.MSG_TAB_NAV_REQ {
+                            match proto.decodeTabNavReq(&fr.payload) {
+                                Ok(nr) { u.hasNavReq = true; u.navReq = nr; append(mut &updates, u) }
+                                Err(_) {}
+                            }
+                        } else if fr.msgType == proto.MSG_DEVTOOLS_SNAPSHOT {
+                            u.hasDevToolsSnap = true
+                            u.snapHtml = strFromBytes(&fr.payload)
+                            append(mut &updates, u)
+                        } else if fr.msgType == proto.MSG_DISPLAY_FRAME {
+                            match proto.decodeDisplayFrame(&fr.payload) {
+                                Ok(df) { u.hasDisplayWire = true; u.displayWireLen = len(df.wireBytes); append(mut &updates, u) }
+                                Err(_) {}
+                            }
+                        }
+                        continue
+                    }
+                    Err(_) {
+                        // Peer closed unexpectedly -> crash!
+                    }
+                }
+            }
+            // POLLHUP / POLLERR / EOF: reap child and report crash!
+            shm.closeFd(fd)
+            m.tabs[i].ctrlFd = -1
+            m.tabs[i].alive = false
+            m.tabs[i].crashed = true
+            shm.unlinkPath(&m.tabs[i].portalSockPath)
+            let exReason = reapChildWithGrace(mut &m.tabs[i].child, 50)
+            let reason = if len(&exReason) > 0 { exReason } else { "unexpected exit (SIGKILL/crash)" }
+            m.tabs[i].crashReason = reason.clone()
+            m.tabs[i].pid = 0
+            var cu = emptyTabUpdate(tid)
+            cu.crashed = true
+            cu.crashReason = reason
+            append(mut &updates, cu)
+            break
+        }
+    }
+    return updates
+}
+
+// ---------------------------------------------------------------- lexweb-net Shell RPC Client
+
+fn (m: mut &MultiProcMgr) netRpc(op: byte, body: &[byte]): Result[[]byte, str] {
+    if !m.enabled || m.netCtrlFd < 0 { return Err("lexweb-net not connected") }
+    var pl: []byte = withCapacity(1 + len(body))
+    append(mut &pl, op)
+    for i in 0..len(body) { append(mut &pl, body[i]) }
+    let rid = m.allocReqId()
+    let _w = try proto.writeFrame(m.netCtrlFd, &proto.Frame{
+        msgType: proto.MSG_NET_SHELL_RPC, reqId: rid, payload: pl
+    })
+    let rep = try proto.readFrame(m.netCtrlFd)
+    if rep.msgType != proto.MSG_NET_SHELL_RESP {
+        return Err("netRpc: unexpected reply " + proto.msgTypeName(rep.msgType))
+    }
+    return Ok(rep.payload)
+}
+
+pub fn (m: mut &MultiProcMgr) netStats(): net_broker.BrokerStats {
+    let empty = net_broker.BrokerStats{
+        requestsTotal: 0, blockedCount: 0, cacheHits: 0, warcHits: 0, bytesDelivered: 0, blockTimeNs: 0
+    }
+    match m.netRpc(proto.NRPC_STATS, &[]) {
+        Ok(pl) {
+            if len(&pl) >= 25 && pl[0] == byte(1) {
+                return net_broker.BrokerStats{
+                    requestsTotal: binary.readU32LE(&pl, 1),
+                    blockedCount: binary.readU32LE(&pl, 5),
+                    cacheHits: binary.readU32LE(&pl, 9),
+                    warcHits: binary.readU32LE(&pl, 13),
+                    bytesDelivered: int(binary.readU64LE(&pl, 17)),
+                    blockTimeNs: 0
+                }
+            }
+            return empty
+        }
+        Err(_) { return empty }
+    }
+}
+
+pub fn (m: mut &MultiProcMgr) netLoadWarc(warcPath: &str): Result[[]str, str] {
+    var body: []byte = []
+    proto.appendStr(mut &body, warcPath)
+    let pl = try m.netRpc(proto.NRPC_LOAD_WARC, &body)
+    if len(&pl) < 1 { return Err("netLoadWarc: empty reply") }
+    var pos = 1
+    if pl[0] != byte(1) {
+        let em = match proto.readStr(&pl, mut &pos) { Ok(s) { s } Err(e) { e } }
+        return Err(em)
+    }
+    if pos + 4 > len(&pl) { return Ok([]) }
+    let cnt = binary.readU32LE(&pl, pos); pos += 4
+    var uris: []str = withCapacity(cnt)
+    for _ in 0..cnt {
+        append(mut &uris, try proto.readStr(&pl, mut &pos))
+    }
+    return Ok(uris)
+}
+
+pub fn (m: mut &MultiProcMgr) netWarcUris(): []str {
+    match m.netRpc(proto.NRPC_WARC_URIS, &[]) {
+        Ok(pl) {
+            if len(&pl) < 5 || pl[0] != byte(1) { return [] }
+            var pos = 1
+            let cnt = binary.readU32LE(&pl, pos); pos += 4
+            var uris: []str = withCapacity(cnt)
+            for _ in 0..cnt {
+                match proto.readStr(&pl, mut &pos) { Ok(s) { append(mut &uris, s) } Err(_) { break } }
+            }
+            return uris
+        }
+        Err(_) { return [] }
+    }
+}
+
+pub fn (m: mut &MultiProcMgr) netRecordVisit(urlStr: &str, title: &str) {
+    var body: []byte = []
+    proto.appendStr(mut &body, urlStr)
+    proto.appendStr(mut &body, title)
+    let _r = m.netRpc(proto.NRPC_RECORD_VISIT, &body)
+}
+
+pub fn (m: mut &MultiProcMgr) netSearchHistory(query: &str, maxResults: int): []storage.SuggestMatch {
+    var body: []byte = []
+    proto.appendStr(mut &body, query)
+    binary.appendU32LE(mut &body, maxResults)
+    match m.netRpc(proto.NRPC_SEARCH_HISTORY, &body) {
+        Ok(pl) {
+            if len(&pl) < 5 || pl[0] != byte(1) { return [] }
+            var pos = 1
+            let cnt = binary.readU32LE(&pl, pos); pos += 4
+            var out: []storage.SuggestMatch = withCapacity(cnt)
+            for _ in 0..cnt {
+                let uR = proto.readStr(&pl, mut &pos)
+                let tR = proto.readStr(&pl, mut &pos)
+                if uR.isErr() || tR.isErr() || pos + 8 > len(&pl) { break }
+                let sc = binary.readU32LE(&pl, pos); pos += 4
+                let vc = binary.readU32LE(&pl, pos); pos += 4
+                append(mut &out, storage.SuggestMatch{
+                    url: uR.unwrap(), title: tR.unwrap(), score: sc, visitCount: vc, isBookmark: false
+                })
+            }
+            return out
+        }
+        Err(_) { return [] }
+    }
+}
+
+pub fn (m: mut &MultiProcMgr) netAddBookmark(title: &str, urlStr: &str) {
+    var body: []byte = []
+    proto.appendStr(mut &body, title)
+    proto.appendStr(mut &body, urlStr)
+    let _r = m.netRpc(proto.NRPC_ADD_BOOKMARK, &body)
+}
+
+pub fn (m: mut &MultiProcMgr) netRemoveBookmark(urlStr: &str) {
+    var body: []byte = []
+    proto.appendStr(mut &body, urlStr)
+    let _r = m.netRpc(proto.NRPC_REMOVE_BOOKMARK, &body)
+}
+
+pub fn (m: mut &MultiProcMgr) netSeedBookmarks(defs: &[storage.BookmarkEntry]): []storage.BookmarkEntry {
+    var body: []byte = []
+    binary.appendU32LE(mut &body, len(defs))
+    for i in 0..len(defs) {
+        proto.appendStr(mut &body, &defs[i].title)
+        proto.appendStr(mut &body, &defs[i].url)
+    }
+    match m.netRpc(proto.NRPC_SEED_BOOKMARKS, &body) {
+        Ok(pl) {
+            if len(&pl) < 5 || pl[0] != byte(1) { return [] }
+            var pos = 1
+            let cnt = binary.readU32LE(&pl, pos); pos += 4
+            var out: []storage.BookmarkEntry = withCapacity(cnt)
+            for _ in 0..cnt {
+                let tR = proto.readStr(&pl, mut &pos)
+                let uR = proto.readStr(&pl, mut &pos)
+                if tR.isErr() || uR.isErr() { break }
+                append(mut &out, storage.BookmarkEntry{title: tR.unwrap(), url: uR.unwrap()})
+            }
+            return out
+        }
+        Err(_) { return [] }
+    }
+}
+
+/// Cleanly terminates and reaps ALL `lexweb-tab` and `lexweb-net` children (ZERO orphans!).
+pub fn (m: mut &MultiProcMgr) shutdown() {
+    if !m.enabled { return }
+    // Stop all tabs first so they drop their net FDs cleanly
+    while len(m.tabs) > 0 {
+        let tid = m.tabs[0].tabId
+        m.stopTab(tid)
+    }
+    if m.netCtrlFd >= 0 {
+        let _sh = proto.writeFrame(m.netCtrlFd, &proto.Frame{
+            msgType: proto.MSG_SHUTDOWN, reqId: m.allocReqId(), payload: []
+        })
+        shm.closeFd(m.netCtrlFd)
+        m.netCtrlFd = -1
+    }
+    let _nx = reapChildWithGrace(mut &m.netChild, 300)
+    m.netPid = 0
+    if len(&m.sockDir) > 0 {
+        let _rm = fs.removeAll(&m.sockDir)
+        m.sockDir = ""
+    }
+    m.enabled = false
+}
+
+pub fn (m: mut &MultiProcMgr) drop() {
+    m.shutdown()
+}

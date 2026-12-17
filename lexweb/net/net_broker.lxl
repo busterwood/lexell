@@ -411,7 +411,7 @@ pub type NetBroker = record {
     pub blockTimeNs: int
 }
 
-fn buildHttpClient(): http.Client {
+pub fn buildHttpClient(): http.Client {
     var opts = http.defaults()
     opts.http2 = true
     opts.http3 = true
@@ -1292,12 +1292,129 @@ pub fn (b: mut &NetBroker) seedBookmarksIfEmpty(defaults: &[storage.BookmarkEntr
 
 // ------------------------------------------------------------ AF_UNIX IPC Server & Codecs
 
+pub fn (b: &NetBroker) isLiveMode(): bool { return b.liveMode }
+
+pub fn (b: mut &NetBroker) sendFetchReply(sockFd: int, reqId: u32, origUrl: &str, fetchRes: Result[FetchResult, str]): Result[Unit, str] {
+    match fetchRes {
+        Ok(rVal) {
+            var res = rVal
+            let hasFd = !res.blocked && res.roBody.rawFd() >= 0
+            var hdrs = replace(mut &res.headers, [])
+            if len(&res.finalUrl) > 0 && res.finalUrl != origUrl {
+                append(mut &hdrs, proto.Header{name: "X-LexWeb-Final-Url", value: res.finalUrl.clone()})
+            }
+            let respPayload = proto.encodeFetchResp(&proto.FetchResp{
+                status: u16(res.status), blocked: res.blocked, hasRoFd: hasFd,
+                bodyLen: u64(res.roBody.len()), headers: hdrs,
+            })
+            let _w = try writeReply(sockFd, proto.MSG_FETCH_RESP, reqId, respPayload)
+            if hasFd {
+                var tag = array(4, byte(0))
+                binary.setU32LE(mut &tag, 0, int(reqId))
+                let _s = try shm.sendFd(sockFd, res.roBody.rawFd(), &tag)
+            }
+            return Ok(Unit{})
+        }
+        Err(msg) {
+            let isSecErr = strings.contains(&msg, "CORS") || strings.contains(&msg, "CORP") ||
+                strings.contains(&msg, "mixed content") || strings.contains(&msg, "nosniff") ||
+                strings.contains(&msg, "security:")
+            var errHdrs: []proto.Header = []
+            append(mut &errHdrs, proto.Header{name: "X-LexWeb-Error", value: msg})
+            let respPayload = proto.encodeFetchResp(&proto.FetchResp{
+                status: u16(if isSecErr { 403 } else { 502 }), blocked: isSecErr,
+                hasRoFd: false, bodyLen: u64(0), headers: errHdrs,
+            })
+            return writeReply(sockFd, proto.MSG_FETCH_RESP, reqId, respPayload)
+        }
+    }
+}
+
+pub fn (b: mut &NetBroker) fetchOfflineOnly(reqUrl: &str, pageUrl: &str, resType: int, opts: &FetchOpts): Result[Option[FetchResult], str] {
+    let savedLive = b.liveMode
+    b.liveMode = false
+    let r = b.fetchWithPolicy(reqUrl, pageUrl, resType, opts)
+    b.liveMode = savedLive
+    match r {
+        Ok(fr) { return Ok(Some(fr)) }
+        Err(e) {
+            if savedLive && strings.contains(&e, "URL not found in offline WARC") { return Ok(None) }
+            return Err(e)
+        }
+    }
+}
+
+pub fn (b: mut &NetBroker) prepareLiveHeaders(reqUrl: &str, pageUrl: &str, resType: int, opts: &FetchOpts): []proto.Header {
+    let nowSec = time.unixSeconds()
+    let methodUpper = if len(opts.method) > 0 { strings.toUpperAscii(&opts.method) } else { "GET" }
+    let reqMeta = parseUrlMeta(reqUrl, pageUrl)
+    let pageMeta = parseUrlMeta(pageUrl, &reqMeta.origin)
+    let topSite = if opts.isTopLevelNav && len(reqMeta.topSite) > 0 { reqMeta.topSite.clone() }
+        else if len(pageMeta.topSite) > 0 { pageMeta.topSite.clone() } else { reqMeta.topSite.clone() }
+    let sameOrig = len(pageUrl) == 0 || security.isSameOrigin(pageUrl, reqUrl)
+    let sameSite = len(pageUrl) == 0 || security.isSameSite(pageUrl, reqUrl)
+    let isSafe = methodUpper == "GET" || methodUpper == "HEAD" || methodUpper == "OPTIONS"
+    let sendCreds = opts.credentials == CRED_INCLUDE || (opts.credentials == CRED_SAME_ORIGIN && sameOrig)
+    var out: []proto.Header = []
+    if sendCreds {
+        let ck = b.store.cookieHeaderForContext(&topSite, &reqMeta.origin, &reqMeta.path, reqMeta.isHttps, true, sameSite, opts.isTopLevelNav, isSafe, nowSec)
+        if len(&ck) > 0 { append(mut &out, proto.Header{name: "Cookie", value: ck}) }
+    }
+    let rf = security.computeReferer(&opts.referrerPolicy, pageUrl, reqUrl)
+    if len(&rf) > 0 { append(mut &out, proto.Header{name: "Referer", value: rf}) }
+    append(mut &out, proto.Header{name: "Sec-Fetch-Site", value: security.secFetchSite(pageUrl, reqUrl)})
+    append(mut &out, proto.Header{name: "Sec-Fetch-Dest", value: security.secFetchDest(resType)})
+    let secMode = if opts.mode == MODE_CORS { "cors" } else if opts.mode == MODE_NO_CORS { "no-cors" }
+        else if opts.mode == MODE_SAME_ORIGIN { "same-origin" } else { "navigate" }
+    append(mut &out, proto.Header{name: "Sec-Fetch-Mode", value: secMode.clone()})
+    if len(pageUrl) > 0 {
+        let po = security.originOf(pageUrl)
+        if len(&po) > 0 && po != "null" && (secMode == "cors" || (methodUpper != "GET" && methodUpper != "HEAD")) {
+            append(mut &out, proto.Header{name: "Origin", value: po})
+        }
+    }
+    return out
+}
+
+pub fn (b: mut &NetBroker) commitLiveResponse(
+    reqUrl: &str, finalUrl: &str, pageUrl: &str, methodUpper: &str, resType: int, opts: &FetchOpts,
+    status: int, contentType: &str, etag: &str, cacheControl: &str,
+    setCookies: &[]str, respHeaders: &[]proto.Header, bodyBytes: &[byte]
+): Result[FetchResult, str] {
+    let nowSec = time.unixSeconds()
+    let meta = parseUrlMeta(finalUrl, pageUrl)
+    let pageMeta = parseUrlMeta(pageUrl, &meta.origin)
+    let topSite = if opts.isTopLevelNav && len(meta.topSite) > 0 { meta.topSite.clone() }
+        else if len(pageMeta.topSite) > 0 { pageMeta.topSite.clone() } else { meta.topSite.clone() }
+    let partKey = topSite + "|" + meta.origin
+    b.recordHstsHeaders(&meta.host, respHeaders, meta.isHttps, nowSec)
+    b.storeCookiesAndCache(finalUrl, methodUpper, status, contentType, etag, cacheControl,
+        setCookies, respHeaders, bodyBytes, &topSite, &meta.origin, &partKey, nowSec)
+    let _vs = try validateResponseSecurity(respHeaders, pageUrl, finalUrl, resType, opts)
+    let ro = try shm.newRoBufFromBytes(bodyBytes, "lexweb-http")
+    b.bytesDelivered += len(bodyBytes)
+    var hCopy: []proto.Header = withCapacity(len(respHeaders))
+    for hi in 0..len(respHeaders) { append(mut &hCopy, proto.Header{name: respHeaders[hi].name.clone(), value: respHeaders[hi].value.clone()}) }
+    return Ok(FetchResult{
+        status: status, blocked: false, fromCache: false, fromWarc: false,
+        finalUrl: finalUrl.clone(), contentType: contentType.clone(), etag: etag.clone(),
+        headers: hCopy, roBody: ro,
+    })
+}
+
 pub fn encodeFetchReq(method: &str, reqUrl: &str, pageOrigin: &str, resType: int): []byte {
     var out: []byte = []
     proto.appendStr(mut &out, method)
     proto.appendStr(mut &out, reqUrl)
     proto.appendStr(mut &out, pageOrigin)
     binary.appendU32LE(mut &out, resType)
+    return out
+}
+
+pub fn encodeFetchReqWithBody(method: &str, reqUrl: &str, pageOrigin: &str, resType: int, body: &str, contentType: &str): []byte {
+    var out = encodeFetchReq(method, reqUrl, pageOrigin, resType)
+    proto.appendStr(mut &out, body)
+    proto.appendStr(mut &out, contentType)
     return out
 }
 
@@ -1335,61 +1452,43 @@ fn handleFetchIpc(b: mut &NetBroker, sockFd: int, reqId: u32, payload: &[byte], 
     let reqUrl = try proto.readStr(payload, mut &pos)
     let clientOrigin = try proto.readStr(payload, mut &pos)
     if pos + 4 > len(payload) { return Err("net_broker ipc: truncated FETCH_REQ resType") }
-    let resType = binary.readU32LE(payload, pos)
-
-    var fetchRes: Result[FetchResult, str] = Err("uninitialized")
-    if len(pinnedOrigin) > 0 {
-        // Compromised tab defense: ignore client-supplied pageOrigin; force pinnedOrigin + CORS/Mixed-Content/CORP!
-        let mode = if resType == filter.RES_XHR { MODE_CORS }
-            else if resType == filter.RES_DOCUMENT { MODE_NAVIGATE }
-            else { MODE_NO_CORS }
-        let creds = if resType == filter.RES_XHR { CRED_SAME_ORIGIN } else { CRED_INCLUDE }
-        let opts = FetchOpts{
-            method: if len(method) > 0 { method.clone() } else { "GET" },
-            mode: mode,
-            credentials: creds,
-            extraHeaders: [],
-            referrerPolicy: "strict-origin-when-cross-origin",
-            enforceSecurity: true,
-            isTopLevelNav: resType == filter.RES_DOCUMENT,
-            body: [],
-            contentType: "",
-        }
-        fetchRes = b.fetchWithPolicy(&reqUrl, pinnedOrigin, resType, &opts)
-    } else {
-        fetchRes = b.fetch(&reqUrl, &clientOrigin, resType, &method)
+    let resType = binary.readU32LE(payload, pos); pos += 4
+    var reqBody = ""
+    var reqCt = ""
+    if pos + 4 <= len(payload) {
+        reqBody = try proto.readStr(payload, mut &pos)
+        if pos + 4 <= len(payload) { reqCt = try proto.readStr(payload, mut &pos) }
     }
 
-    match fetchRes {
-        Ok(rVal) {
-            var res = rVal
-            let hasFd = !res.blocked && res.roBody.rawFd() >= 0
-            let hdrs = replace(mut &res.headers, [])
-            let respPayload = proto.encodeFetchResp(&proto.FetchResp{
-                status: u16(res.status), blocked: res.blocked, hasRoFd: hasFd,
-                bodyLen: u64(res.roBody.len()), headers: hdrs,
-            })
-            let _w = try writeReply(sockFd, proto.MSG_FETCH_RESP, reqId, respPayload)
-            if hasFd {
-                var tag = array(4, byte(0))
-                binary.setU32LE(mut &tag, 0, int(reqId))
-                let _s = try shm.sendFd(sockFd, res.roBody.rawFd(), &tag)
-            }
-            return Ok(Unit{})
-        }
-        Err(msg) {
-            let isSecErr = strings.contains(&msg, "CORS") || strings.contains(&msg, "CORP") ||
-                strings.contains(&msg, "mixed content") || strings.contains(&msg, "nosniff") ||
-                strings.contains(&msg, "security:")
-            var errHdrs: []proto.Header = []
-            append(mut &errHdrs, proto.Header{name: "X-LexWeb-Error", value: msg})
-            let respPayload = proto.encodeFetchResp(&proto.FetchResp{
-                status: u16(if isSecErr { 403 } else { 502 }), blocked: isSecErr,
-                hasRoFd: false, bodyLen: u64(0), headers: errHdrs,
-            })
-            return writeReply(sockFd, proto.MSG_FETCH_RESP, reqId, respPayload)
-        }
+    let effOrigin = if len(pinnedOrigin) > 0 { pinnedOrigin.clone() } else { clientOrigin.clone() }
+    let mode = if resType == filter.RES_XHR { MODE_CORS }
+        else if resType == filter.RES_DOCUMENT { MODE_NAVIGATE }
+        else { MODE_NO_CORS }
+    let creds = if resType == filter.RES_XHR { CRED_SAME_ORIGIN } else { CRED_INCLUDE }
+    let opts = FetchOpts{
+        method: if len(method) > 0 { method.clone() } else { "GET" },
+        mode: mode, credentials: creds, extraHeaders: [],
+        referrerPolicy: "strict-origin-when-cross-origin", enforceSecurity: true,
+        isTopLevelNav: resType == filter.RES_DOCUMENT,
+        body: if len(&reqBody) > 0 { strToBytes(&reqBody) } else { [] },
+        contentType: reqCt,
     }
+    let fetchRes = b.fetchWithPolicy(&reqUrl, &effOrigin, resType, &opts)
+    return b.sendFetchReply(sockFd, reqId, &reqUrl, fetchRes)
+}
+
+pub fn (b: mut &NetBroker) handleSyncIpcFrame(sockFd: int, frame: &proto.Frame, pinnedOrigin: &str): Result[bool, str] {
+    if frame.msgType == proto.MSG_CAS_LOOKUP {
+        let _u = try handleCasLookupIpc(b, sockFd, frame.reqId, &frame.payload)
+        return Ok(true)
+    } else if frame.msgType == proto.MSG_CAS_STORE {
+        let _u = try handleCasStoreIpc(b, sockFd, frame.reqId, &frame.payload)
+        return Ok(true)
+    } else if frame.msgType == proto.MSG_STORAGE_REQ {
+        let _u = try handleStorageIpc(b, sockFd, frame.reqId, &frame.payload, pinnedOrigin)
+        return Ok(true)
+    }
+    return Ok(false)
 }
 
 fn handleCasLookupIpc(b: mut &NetBroker, sockFd: int, reqId: u32, payload: &[byte]): Result[Unit, str] {
