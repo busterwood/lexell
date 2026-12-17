@@ -92,6 +92,7 @@ const HOST_IDB_INDEX: u32    = 0xB4000000
 const HOST_IDB_CURSOR: u32   = 0xB8000000
 const HOST_EVENT_TARGET: u32 = 0xBC000000
 const HOST_COMP_STYLE: u32   = 0xC0000000
+const HOST_PERF_OBS: u32     = 0xC4000000
 
 // Global host native function IDs (dispatched via hostNativeDispatch)
 const HF_SET_TIMEOUT: int      = 1
@@ -160,6 +161,12 @@ const HF_EVENT_STOP: int        = 63
 const HF_EVENT_STOP_IMM: int    = 64
 const HF_EVENT_INIT: int        = 65
 const HF_CAPTURE_RESOLVER: int  = 66
+const HF_PERF_OBS_CTOR: int     = 67
+const HF_REQUEST_CTOR: int      = 68
+const HF_URL_CAN_PARSE: int     = 69
+const HF_URL_PARSE: int         = 70
+const HF_REPORT_ERROR: int      = 71
+const MAX_PERF_OBSERVERS: int   = 256
 const HF_WASM_EXPORT_BASE: int = 1000
 
 // ---------------------------------------------------------------- Runtime Data Types
@@ -308,6 +315,34 @@ fn formatUrlHref(u: &UrlState): str {
     return out + u.pathname.clone() + u.search.clone() + u.hash.clone()
 }
 
+fn extractHeadersFromVal(vm: mut &js_vm.JsVm, env: &WebEnv, hv: js_value.JsVal, out: mut &[]HeaderPair) {
+    if !js_value.isObj(hv) { return }
+    let hoi = int(js_value.asIdx(hv))
+    if vm.heap.objects[hoi].kind == js_value.OBJ_HOST && (vm.heap.objects[hoi].auxIdx & HOST_MASK) == HOST_HEADERS {
+        let hRaw = int(vm.heap.objects[hoi].auxIdx & HOST_ID_MASK); let isSt = (hRaw & 0x02000000) != 0; let hIdx = hRaw & 0x01FFFFFF
+        if isSt && hIdx >= 0 && hIdx < len(env.standaloneHeaders) {
+            for i in 0..len(env.standaloneHeaders[hIdx]) { append(mut &out, HeaderPair{name: env.standaloneHeaders[hIdx][i].name.clone(), value: env.standaloneHeaders[hIdx][i].value.clone()}) }
+        } else if !isSt && hIdx >= 0 && hIdx < len(env.responses) {
+            for i in 0..len(env.responses[hIdx].headers) { append(mut &out, HeaderPair{name: env.responses[hIdx].headers[i].name.clone(), value: env.responses[hIdx].headers[i].value.clone()}) }
+        }
+        return
+    }
+    let pm = &vm.heap.shapes[int(vm.heap.objects[hoi].shapeId)].propMap
+    for i in 0..pm.size() { let v = vm.heap.objects[hoi].slots[int(pm.valAt(i))]; if v != js_value.JS_HOLE { append(mut &out, HeaderPair{name: vm.heap.propNames[int(pm.keyAt(i))].clone(), value: vm.valToStr(v)}) } }
+}
+
+fn urlArgToStr(vm: mut &js_vm.JsVm, env: &WebEnv, v: js_value.JsVal): str {
+    if js_value.isObj(v) {
+        let oi = int(js_value.asIdx(v))
+        if vm.heap.objects[oi].kind == js_value.OBJ_HOST {
+            let tag = vm.heap.objects[oi].auxIdx & HOST_MASK; let id = int(vm.heap.objects[oi].auxIdx & HOST_ID_MASK)
+            if tag == HOST_LOCATION { return env.currentUrl.clone() }
+            if tag == HOST_URL && id >= 0 && id < len(env.urls) { return formatUrlHref(&env.urls[id]) }
+        }
+    }
+    return vm.valToStr(v)
+}
+
 type SearchParamsState = record {
     entries: []HeaderPair
     ownerUrlId: int
@@ -368,6 +403,8 @@ type ObserverBinding = value record {
     regId: u32
     jsObjIdx: u32
 }
+
+type PerfObserverState = record { objIdx: u32; callback: js_value.JsVal; entryTypes: []str; active: bool; lastSeq: int }
 
 type WasmJsInst = record {
     inst: wasm_vm.WasmInstance
@@ -655,6 +692,7 @@ type WebEnv = record {
     mutObsList: []ObserverBinding
     resizeObsList: []ObserverBinding
     interObsList: []ObserverBinding
+    perfObsList: []PerfObserverState
     textDecEncodings: []str
     pendingUpgradeNodes: []u32
     wasmModules: [][]byte
@@ -1472,6 +1510,16 @@ fn popFetchRoots(vm: mut &js_vm.JsVm, mark: int) {
     while len(vm.fetchCallbacks) > mark { let _p = pop(mut &vm.fetchCallbacks) }
 }
 
+fn getProtoChainProp(vm: mut &js_vm.JsVm, protoIdx: u32, pname: &str): js_value.JsVal {
+    let pid = vm.heap.internProp(pname); var cur = protoIdx; var d = 0
+    while cur != js_value.NO_IDX && cur != vm.objectProtoIdx && d < 32 {
+        let sl = vm.heap.lookupSlot(vm.heap.objects[int(cur)].shapeId, pid)
+        if sl >= 0 { let v = vm.heap.objects[int(cur)].slots[sl]; if v != js_value.JS_HOLE { return v } }
+        cur = vm.heap.objects[int(cur)].protoIdx; d += 1
+    }
+    return js_value.JS_UNDEF
+}
+
 fn upgradeNodeNow(vm: mut &js_vm.JsVm, nodeId: u32) {
     if vmQuotaHit(vm) { return }
     var ctorVal = js_value.JS_UNDEF
@@ -1526,7 +1574,7 @@ fn upgradeNodeNow(vm: mut &js_vm.JsVm, nodeId: u32) {
     let protoVal = vm.heap.getProp(js_value.asIdx(ctorVal), vm.heap.internProp("prototype"))
     if !js_value.isObj(protoVal) { popFetchRoots(vm, rMark); return }
     append(mut &vm.fetchCallbacks, protoVal)
-    let attrCb = vm.heap.getProp(js_value.asIdx(protoVal), vm.heap.internProp("attributeChangedCallback"))
+    let attrCb = getProtoChainProp(vm, js_value.asIdx(protoVal), "attributeChangedCallback")
     if js_value.isObj(attrCb) && len(initAttrNames) > 0 && len(obsPacked) > 0 {
         append(mut &vm.fetchCallbacks, attrCb)
         var ai = len(initAttrNames) - 1
@@ -1539,7 +1587,7 @@ fn upgradeNodeNow(vm: mut &js_vm.JsVm, nodeId: u32) {
         }
     }
     if connected && !vmQuotaHit(vm) {
-        let cb = vm.heap.getProp(js_value.asIdx(protoVal), vm.heap.internProp("connectedCallback"))
+        let cb = getProtoChainProp(vm, js_value.asIdx(protoVal), "connectedCallback")
         if js_value.isObj(cb) {
             append(mut &vm.fetchCallbacks, cb)
             let _res = vm.callValRaw(cb, js_value.valDomNode(nodeId), &[])
@@ -1593,10 +1641,10 @@ fn upgradeNodesList(vm: mut &js_vm.JsVm, nodes: &[u32]) {
                 append(mut &vm.fetchCallbacks, protoVal)
                 if r.kind == byte(1) || r.kind == byte(2) {
                     let cbName = if r.kind == byte(1) { "connectedCallback" } else { "disconnectedCallback" }
-                    let cb = vm.heap.getProp(js_value.asIdx(protoVal), vm.heap.internProp(cbName))
+                    let cb = getProtoChainProp(vm, js_value.asIdx(protoVal), cbName)
                     if js_value.isObj(cb) { append(mut &vm.fetchCallbacks, cb); let _cr = vm.callValRaw(cb, js_value.valDomNode(r.nodeId), &[]) }
                 } else if r.kind == byte(3) && obsHasAttr(&obsPacked, &r.name) {
-                    let cb = vm.heap.getProp(js_value.asIdx(protoVal), vm.heap.internProp("attributeChangedCallback"))
+                    let cb = getProtoChainProp(vm, js_value.asIdx(protoVal), "attributeChangedCallback")
                     if js_value.isObj(cb) {
                         append(mut &vm.fetchCallbacks, cb)
                         let ov = if r.hasOld { vm.heap.newStr(&r.oldVal) } else { js_value.JS_NULL }
@@ -1692,14 +1740,39 @@ fn cloneSubtreeInArena(env: mut &WebEnv, srcId: u32, deep: bool, pendingUpgrades
     return dom.NONE_NODE
 }
 
+fn findCustomProtoAccessor(vm: mut &js_vm.JsVm, env: &WebEnv, nodeId: u32, propName: &str, wantSetter: bool): Option[js_value.JsVal] {
+    match findCustomDefForNode(env, nodeId) {
+        Some(ctorVal) {
+            if js_value.isObj(ctorVal) {
+                let pVal = vm.heap.getProp(js_value.asIdx(ctorVal), vm.heap.internProp("prototype"))
+                if js_value.isObj(pVal) {
+                    let pid = vm.heap.internProp(propName); var cur = js_value.asIdx(pVal); var d = 0
+                    while cur != js_value.NO_IDX && cur != vm.objectProtoIdx && cur != env.elemProtoIdx && cur != env.nodeProtoIdx && cur != env.eventTargetProtoIdx && d < 32 {
+                        match vm.heap.getPropDesc(cur, pid) { Some(desc) { if (desc.flags & js_value.DESC_ACCESSOR) != byte(0) { return Some(if wantSetter { desc.setter } else { desc.getter }) } } None {} }
+                        let sl = vm.heap.lookupSlot(vm.heap.objects[int(cur)].shapeId, pid)
+                        if sl >= 0 && vm.heap.objects[int(cur)].slots[sl] != js_value.JS_HOLE { return None }
+                        cur = vm.heap.objects[int(cur)].protoIdx; d += 1
+                    }
+                }
+            }
+        }
+        None {}
+    }
+    return None
+}
+
 fn findCustomProtoProp(vm: mut &js_vm.JsVm, env: &WebEnv, nodeId: u32, propName: &str): Option[js_value.JsVal] {
     match findCustomDefForNode(env, nodeId) {
         Some(ctorVal) {
             if js_value.isObj(ctorVal) {
                 let pVal = vm.heap.getProp(js_value.asIdx(ctorVal), vm.heap.internProp("prototype"))
                 if js_value.isObj(pVal) {
-                    let v = vm.heap.getProp(js_value.asIdx(pVal), vm.heap.internProp(propName))
-                    if v != js_value.JS_UNDEF { return Some(v) }
+                    let pid = vm.heap.internProp(propName); var cur = js_value.asIdx(pVal); var d = 0
+                    while cur != js_value.NO_IDX && cur != vm.objectProtoIdx && cur != env.elemProtoIdx && cur != env.nodeProtoIdx && cur != env.eventTargetProtoIdx && d < 32 {
+                        let sl = vm.heap.lookupSlot(vm.heap.objects[int(cur)].shapeId, pid)
+                        if sl >= 0 { let v = vm.heap.objects[int(cur)].slots[sl]; if v != js_value.JS_HOLE { return Some(v) } }
+                        cur = vm.heap.objects[int(cur)].protoIdx; d += 1
+                    }
                 }
             }
         }
@@ -2416,6 +2489,20 @@ fn domNodePropGet(vm: mut &js_vm.JsVm, env: mut &WebEnv, nodeId: u32, pname: &st
     let isShadow = kind == dom.KIND_SHADOW_ROOT
     let isFrag = kind == dom.KIND_DOC_FRAGMENT || env.fragNodes.has(&nodeId)
 
+    if pname == "__proto__" {
+        match findCustomDefForNode(env, nodeId) {
+            Some(cv) {
+                if js_value.isObj(cv) {
+                    let pv = vm.heap.getProp(js_value.asIdx(cv), vm.heap.internProp("prototype"))
+                    if js_value.isObj(pv) { return Ok(pv) }
+                }
+            }
+            None {}
+        }
+        let ip = if isDoc { env.docProtoIdx } else if isElem && !isFrag { env.elemProtoIdx } else { env.nodeProtoIdx }
+        return Ok(if ip != js_value.NO_IDX { js_value.valObj(ip) } else { js_value.valObj(vm.objectProtoIdx) })
+    }
+
     if pname == "content" && kind == dom.TAG_TEMPLATE && !isFrag {
         return Ok(js_value.valDomNode(ensureTemplateContent(mut &env.arena, nodeId)))
     }
@@ -2458,9 +2545,17 @@ fn domNodePropGet(vm: mut &js_vm.JsVm, env: mut &WebEnv, nodeId: u32, pname: &st
                 None { return Ok(vm.heap.newStr("text/html")) }
             }
         }
-        if pname == "URL" || pname == "documentURI" {
+        if pname == "URL" || pname == "documentURI" || pname == "baseURI" {
             if nodeId != env.docId { return Ok(vm.heap.newStr("about:blank")) }
             return Ok(vm.heap.newStr(&env.currentUrl))
+        }
+        if pname == "referrer" { return Ok(vm.heap.newStr("")) }
+        if pname == "domain" {
+            if nodeId != env.docId { return Ok(vm.heap.newStr("")) }
+            match parseUrlParts(&env.currentUrl, "") {
+                Ok(u) { return Ok(vm.heap.newStr(&u.hostname)) }
+                Err(_) { return Ok(vm.heap.newStr("")) }
+            }
         }
         if pname == "createNodeIterator" || pname == "createTreeWalker" || pname == "createRange" {
             return Ok(vm.heap.getProp(env.docProtoIdx, vm.heap.internProp(pname)))
@@ -2484,8 +2579,7 @@ fn domNodePropGet(vm: mut &js_vm.JsVm, env: mut &WebEnv, nodeId: u32, pname: &st
         }
         if pname == "fonts" {
             let fo = vm.heap.newPlainObj(vm.objectProtoIdx)
-            let pr = makeResolvedPromise(vm, js_value.JS_UNDEF)
-            vm.heap.setProp(fo, vm.heap.internProp("ready"), pr)
+            vm.heap.setProp(fo, vm.heap.internProp("ready"), makeResolvedPromise(vm, js_value.JS_UNDEF))
             return Ok(js_value.valObj(fo))
         }
         if pname == "doctype" {
@@ -2670,6 +2764,7 @@ fn domNodePropGet(vm: mut &js_vm.JsVm, env: mut &WebEnv, nodeId: u32, pname: &st
         return Ok(vm.heap.newStr(&s))
     }
     if pname == "hidden" { return Ok(js_value.valBool(env.arena.getAttrByName(nodeId, "hidden").isSome())) }
+    if pname == "baseURI" { return Ok(vm.heap.newStr(&env.currentUrl)) }
     if pname == "nodeName" {
         if isFrag || isShadow { return Ok(vm.heap.newStr("#document-fragment")) }
         if isDoc { return Ok(vm.heap.newStr("#document")) }
@@ -4547,8 +4642,8 @@ fn ensureComputedStyles(env: mut &WebEnv) {
         let txt = env.arena.textContent(styleNodes[i])
         if len(txt) > 0 { append(mut &sheets, css_parse.parseStylesheet(&txt, css_parse.ORIGIN_AUTHOR)) }
     }
-    var vpW = 800.0f
-    var vpH = 600.0f
+    var vpW = 1280.0f
+    var vpH = 800.0f
     match &env.layoutTree {
         Some(lt) { if lt.viewportW > 0.0f { vpW = lt.viewportW }; if lt.viewportH > 0.0f { vpH = lt.viewportH } }
         None {}
@@ -4565,8 +4660,8 @@ fn ensureLayout(env: mut &WebEnv) {
     if env.layoutTree.isSome() && env.computedStyles.isNone() && len(env.externalSheets) == 0 { return }
     ensureComputedStyles(env)
     if !env.layoutDirty && env.layoutTree.isSome() && env.lastLayoutDoc == env.docId { return }
-    var vpW = 800.0f
-    var vpH = 600.0f
+    var vpW = 1280.0f
+    var vpH = 800.0f
     match &env.layoutTree {
         Some(lt) { if lt.viewportW > 0.0f { vpW = lt.viewportW }; if lt.viewportH > 0.0f { vpH = lt.viewportH } }
         None {}
@@ -7378,7 +7473,7 @@ fn domPropGetInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, auxIdx: u32, pname: &s
                 }
                 return Ok(js_value.JS_UNDEF)
             }
-            if tag == HOST_MUT_OBS || tag == HOST_RESIZE_OBS || tag == HOST_INTER_OBS {
+            if tag == HOST_MUT_OBS || tag == HOST_RESIZE_OBS || tag == HOST_INTER_OBS || tag == HOST_PERF_OBS {
                 if pname == "observe" || pname == "disconnect" || pname == "takeRecords" || pname == "unobserve" {
                     return Ok(js_value.JS_HOLE)
                 }
@@ -7703,10 +7798,21 @@ fn domPropGetHook(vm: mut &js_vm.JsVm, auxIdx: u32, pname: &str): Result[js_valu
             putActiveEnv(envB1)
         }
     }
-    var envBox = takeActiveEnv()
-    let res = if len(envBox) > 0 { domPropGetInner(vm, mut &envBox[0], auxIdx, pname) } else { Ok(js_value.JS_UNDEF) }
+    var ceAcc: Option[js_value.JsVal] = None; var envBox = takeActiveEnv(); var res: Result[js_value.JsVal, js_value.JsVal] = Ok(js_value.JS_UNDEF)
+    if len(envBox) > 0 {
+        var hasExpando = false
+        if (auxIdx & HOST_MASK) == HOST_DOM_NODE {
+            let ek = (u64(auxIdx) << 32) | u64(vm.heap.internProp(pname))
+            for ei in 0..len(envBox[0].domExpandos) { if envBox[0].domExpandos[ei].key == ek { res = Ok(envBox[0].domExpandos[ei].val); hasExpando = true; break } }
+            if !hasExpando { ceAcc = findCustomProtoAccessor(vm, &envBox[0], auxIdx, pname, false) }
+        }
+        if !hasExpando && ceAcc.isNone() { res = domPropGetInner(vm, mut &envBox[0], auxIdx, pname) }
+    }
     putActiveEnv(envBox)
-    return res
+    match ceAcc {
+        Some(g) { return if js_value.isObj(g) { vm.callValRaw(g, js_value.valDomNode(auxIdx), &[]) } else { Ok(js_value.JS_UNDEF) } }
+        None { return res }
+    }
 }
 
 fn domPropSetInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, auxIdx: u32, pname: &str, val: js_value.JsVal): Result[bool, js_value.JsVal] {
@@ -7806,7 +7912,15 @@ fn domPropSetInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, auxIdx: u32, pname: &s
 }
 
 fn domPropSetHook(vm: mut &js_vm.JsVm, auxIdx: u32, pname: &str, val: js_value.JsVal): Result[bool, js_value.JsVal] {
-    if (auxIdx & HOST_MASK) == HOST_DOM_NODE { return domNodePropSet(vm, auxIdx, pname, val) }
+    if (auxIdx & HOST_MASK) == HOST_DOM_NODE {
+        var ceAcc: Option[js_value.JsVal] = None; var envBs = takeActiveEnv()
+        if len(envBs) > 0 { ceAcc = findCustomProtoAccessor(vm, &envBs[0], auxIdx, pname, true) }
+        putActiveEnv(envBs)
+        match ceAcc {
+            Some(s) { if js_value.isObj(s) { let _sr = try vm.callValRaw(s, js_value.valDomNode(auxIdx), &[val]) }; return Ok(true) }
+            None { return domNodePropSet(vm, auxIdx, pname, val) }
+        }
+    }
     var envBox = takeActiveEnv()
     let res = if len(envBox) > 0 { domPropSetInner(vm, mut &envBox[0], auxIdx, pname, val) } else { Ok(false) }
     let hasCe = len(envBox) > 0 && len(envBox[0].ceReactions) > 0
@@ -8487,6 +8601,47 @@ fn domMethodHookInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, tag: u32, id: int, 
                 }
                 return Ok(js_value.JS_UNDEF)
             }
+            if tag == HOST_PERF_OBS {
+                if id < 0 || id >= len(env.perfObsList) { return Ok(js_value.JS_UNDEF) }
+                if mname == "observe" {
+                    if len(args) == 0 || !js_value.isObj(args[0]) { return Err(makeJsError(vm, "TypeError", "PerformanceObserver.observe requires an options object")) }
+                    let oi = js_value.asIdx(args[0])
+                    let etv = vm.heap.getProp(oi, vm.heap.internProp("entryTypes")); let tv = vm.heap.getProp(oi, vm.heap.internProp("type"))
+                    let hasEt = etv != js_value.JS_UNDEF; let hasT = tv != js_value.JS_UNDEF && tv != js_value.JS_NULL
+                    if !hasEt && !hasT { return Err(makeJsError(vm, "TypeError", "PerformanceObserver.observe requires 'entryTypes' or 'type'")) }
+                    if hasEt && hasT { return Err(makeJsError(vm, "TypeError", "PerformanceObserver.observe cannot specify both 'entryTypes' and 'type'")) }
+                    let buffered = js_value.isTruthy(vm.heap.getProp(oi, vm.heap.internProp("buffered")), &vm.heap)
+                    let wasActive = env.perfObsList[id].active
+                    if hasEt {
+                        if !js_value.isObj(etv) { return Err(makeJsError(vm, "TypeError", "entryTypes must be an array")) }
+                        var types: []str = []; let eti = int(js_value.asIdx(etv))
+                        for k in 0..len(vm.heap.objects[eti].elements) { append(mut &types, vm.valToStr(vm.heap.objects[eti].elements[k])) }
+                        env.perfObsList[id].entryTypes = types
+                    } else {
+                        let ts = vm.valToStr(tv); var seen = false
+                        for k in 0..len(env.perfObsList[id].entryTypes) { if env.perfObsList[id].entryTypes[k] == ts { seen = true; break } }
+                        if !seen { append(mut &env.perfObsList[id].entryTypes, ts) }
+                    }
+                    env.perfObsList[id].active = true
+                    if buffered { env.perfObsList[id].lastSeq = 0 } else if !wasActive { env.perfObsList[id].lastSeq = vm.perfEntrySeq }
+                    return Ok(js_value.JS_UNDEF)
+                }
+                if mname == "disconnect" { env.perfObsList[id].active = false; env.perfObsList[id].entryTypes = []; env.perfObsList[id].lastSeq = vm.perfEntrySeq; return Ok(js_value.JS_UNDEF) }
+                if mname == "takeRecords" {
+                    let arr = vm.heap.newArrayObj(vm.arrayProtoIdx, 4)
+                    if env.perfObsList[id].active && len(env.perfObsList[id].entryTypes) > 0 {
+                        let lastSeq = env.perfObsList[id].lastSeq; let wantTypes = env.perfObsList[id].entryTypes.clone()
+                        for k in 0..len(vm.perfEntries) {
+                            if vm.perfEntries[k].seq <= lastSeq { continue }
+                            var matched = false; for ti in 0..len(wantTypes) { if vm.perfEntries[k].entryType == wantTypes[ti] { matched = true; break } }
+                            if matched { let pe = vm.perfEntries[k].clone(); append(mut &vm.heap.objects[int(arr)].elements, vm.materializePerfEntry(&pe)) }
+                        }
+                        env.perfObsList[id].lastSeq = vm.perfEntrySeq
+                    }
+                    return Ok(js_value.valObj(arr))
+                }
+                return Ok(js_value.JS_UNDEF)
+            }
             if tag == HOST_XHR {
                 if id < 0 || id >= len(env.xhrs) { return Ok(js_value.JS_UNDEF) }
                 if mname == "open" {
@@ -9121,76 +9276,43 @@ fn hostNativeDispatchInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, hostId: int, t
                 return Ok(js_value.JS_UNDEF)
             }
             if hostId == HF_FETCH {
-                let reqUrl = vm.valToStr(argAt(args, 0))
-                var method = "GET"
-                var mode = net_broker.MODE_CORS
-                var creds = net_broker.CRED_SAME_ORIGIN
-                var extraHdrs: []security.HeaderKV = []
-                var bodyBytes: []byte = []
-                var contentType = ""
-                if len(args) >= 2 && js_value.isObj(args[1]) {
-                    let oi = js_value.asIdx(args[1])
+                var reqUrl = ""; let arg0 = argAt(args, 0); var isReqObj = false
+                if js_value.isObj(arg0) && vm.heap.objects[int(js_value.asIdx(arg0))].kind == js_value.OBJ_PLAIN {
+                    let uv = vm.heap.getProp(js_value.asIdx(arg0), vm.heap.internProp("url"))
+                    if js_value.isStr(uv) { reqUrl = vm.heap.strToLex(uv); isReqObj = true }
+                }
+                if !isReqObj { reqUrl = urlArgToStr(vm, env, arg0) }
+                var method = "GET"; var mode = net_broker.MODE_CORS; var creds = net_broker.CRED_SAME_ORIGIN
+                var extraHdrs: []security.HeaderKV = []; var bodyBytes: []byte = []; var contentType = ""
+                var initObjs: []u32 = []
+                if isReqObj { append(mut &initObjs, js_value.asIdx(arg0)) }
+                if len(args) >= 2 && js_value.isObj(args[1]) { append(mut &initObjs, js_value.asIdx(args[1])) }
+                for ioi in 0..len(initObjs) {
+                    let oi = initObjs[ioi]
                     let sigV = vm.heap.getProp(oi, vm.heap.internProp("signal"))
                     if js_value.isObj(sigV) {
                         let soi = int(js_value.asIdx(sigV))
                         if vm.heap.objects[soi].kind == js_value.OBJ_HOST && (vm.heap.objects[soi].auxIdx & HOST_MASK) == HOST_ABORT_SIG {
                             let sid = int(vm.heap.objects[soi].auxIdx & HOST_ID_MASK)
                             if sid >= 0 && sid < len(env.abortSignals) && env.abortSignals[sid].aborted {
-                                let rsn = if env.abortSignals[sid].reason != js_value.JS_UNDEF { env.abortSignals[sid].reason }
-                                          else { makeJsError(vm, "AbortError", "The operation was aborted.") }
+                                let rsn = if env.abortSignals[sid].reason != js_value.JS_UNDEF { env.abortSignals[sid].reason } else { makeJsError(vm, "AbortError", "The operation was aborted.") }
                                 return Ok(makeRejectedPromise(vm, rsn))
                             }
                         }
                     }
-                    let mv = vm.heap.getProp(oi, vm.heap.internProp("method"))
-                    if js_value.isStr(mv) { method = strings.toUpperAscii(&vm.heap.strToLex(mv)) }
+                    let mv = vm.heap.getProp(oi, vm.heap.internProp("method")); if js_value.isStr(mv) { method = strings.toUpperAscii(&vm.heap.strToLex(mv)) }
                     let modeV = vm.heap.getProp(oi, vm.heap.internProp("mode"))
-                    if js_value.isStr(modeV) {
-                        let ms = strings.toLowerAscii(&vm.heap.strToLex(modeV))
-                        if ms == "no-cors" { mode = net_broker.MODE_NO_CORS }
-                        else if ms == "same-origin" { mode = net_broker.MODE_SAME_ORIGIN }
-                        else if ms == "cors" { mode = net_broker.MODE_CORS }
-                    }
+                    if js_value.isStr(modeV) { let ms = strings.toLowerAscii(&vm.heap.strToLex(modeV)); if ms == "no-cors" { mode = net_broker.MODE_NO_CORS } else if ms == "same-origin" { mode = net_broker.MODE_SAME_ORIGIN } else if ms == "cors" { mode = net_broker.MODE_CORS } }
                     let credV = vm.heap.getProp(oi, vm.heap.internProp("credentials"))
-                    if js_value.isStr(credV) {
-                        let cs = strings.toLowerAscii(&vm.heap.strToLex(credV))
-                        if cs == "include" { creds = net_broker.CRED_INCLUDE }
-                        else if cs == "omit" { creds = net_broker.CRED_OMIT }
-                        else if cs == "same-origin" { creds = net_broker.CRED_SAME_ORIGIN }
-                    }
+                    if js_value.isStr(credV) { let cs = strings.toLowerAscii(&vm.heap.strToLex(credV)); if cs == "include" { creds = net_broker.CRED_INCLUDE } else if cs == "omit" { creds = net_broker.CRED_OMIT } else if cs == "same-origin" { creds = net_broker.CRED_SAME_ORIGIN } }
                     let hdrV = vm.heap.getProp(oi, vm.heap.internProp("headers"))
                     if js_value.isObj(hdrV) {
-                        let hoi = js_value.asIdx(hdrV)
-                        if vm.heap.objects[int(hoi)].kind == js_value.OBJ_HOST && (vm.heap.objects[int(hoi)].auxIdx & HOST_MASK) == HOST_HEADERS {
-                            let hRaw = int(vm.heap.objects[int(hoi)].auxIdx & HOST_ID_MASK)
-                            let isSt = (hRaw & 0x02000000) != 0
-                            let hIdx = hRaw & 0x01FFFFFF
-                            if isSt && hIdx >= 0 && hIdx < len(env.standaloneHeaders) {
-                                for hi in 0..len(env.standaloneHeaders[hIdx]) {
-                                    let hn = env.standaloneHeaders[hIdx][hi].name.clone()
-                                    let hv2 = env.standaloneHeaders[hIdx][hi].value.clone()
-                                    if strings.toLowerAscii(&hn) == "content-type" { contentType = hv2.clone() }
-                                    append(mut &extraHdrs, security.HeaderKV{name: hn, value: hv2})
-                                }
-                            }
-                        } else {
-                            let sid = int(vm.heap.objects[int(hoi)].shapeId)
-                            let pm = &vm.heap.shapes[sid].propMap
-                            for hi in 0..pm.size() {
-                                let pid = pm.keyAt(hi)
-                                let sl = int(pm.valAt(hi))
-                                let hv = vm.heap.objects[int(hoi)].slots[sl]
-                                if hv != js_value.JS_HOLE {
-                                    let hn = vm.heap.propNames[int(pid)].clone()
-                                    let hvStr = vm.valToStr(hv)
-                                    if strings.toLowerAscii(&hn) == "content-type" { contentType = hvStr.clone() }
-                                    append(mut &extraHdrs, security.HeaderKV{name: hn, value: hvStr})
-                                }
-                            }
-                        }
+                        extraHdrs = []; contentType = ""; var hp: []HeaderPair = []; extractHeadersFromVal(vm, env, hdrV, mut &hp)
+                        for hi in 0..len(hp) { if strings.toLowerAscii(&hp[hi].name) == "content-type" { contentType = hp[hi].value.clone() }; append(mut &extraHdrs, security.HeaderKV{name: hp[hi].name.clone(), value: hp[hi].value.clone()}) }
                     }
                     let bodyV = vm.heap.getProp(oi, vm.heap.internProp("body"))
                     if !js_value.isNullish(bodyV) {
+                        bodyBytes = []
                         if js_value.isObj(bodyV) {
                             let boi = int(js_value.asIdx(bodyV))
                             if vm.heap.objects[boi].kind == js_value.OBJ_HOST {
@@ -9300,16 +9422,25 @@ fn hostNativeDispatchInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, hostId: int, t
                 })
                 return Ok(objVal)
             }
-            if hostId == HF_URL_CTOR {
-                let raw = vm.valToStr(argAt(args, 0))
-                let base = if len(args) >= 2 && !js_value.isNullish(args[1]) { vm.valToStr(args[1]) } else { "" }
+            if hostId == HF_URL_CTOR || hostId == HF_URL_CAN_PARSE || hostId == HF_URL_PARSE {
+                if len(args) == 0 {
+                    if hostId == HF_URL_CAN_PARSE { return Ok(js_value.JS_FALSE) }
+                    if hostId == HF_URL_PARSE { return Ok(js_value.JS_NULL) }
+                }
+                let raw = urlArgToStr(vm, env, argAt(args, 0))
+                let base = if len(args) >= 2 && args[1] != js_value.JS_UNDEF { urlArgToStr(vm, env, args[1]) } else { "" }
                 match parseUrlParts(&raw, &base) {
                     Ok(us) {
+                        if hostId == HF_URL_CAN_PARSE { return Ok(js_value.JS_TRUE) }
                         let uid = len(env.urls)
                         append(mut &env.urls, us)
                         return Ok(allocHostObj(vm, HOST_URL, uid))
                     }
-                    Err(e) { return Err(makeJsError(vm, "TypeError", &e)) }
+                    Err(e) {
+                        if hostId == HF_URL_CAN_PARSE { return Ok(js_value.JS_FALSE) }
+                        if hostId == HF_URL_PARSE { return Ok(js_value.JS_NULL) }
+                        return Err(makeJsError(vm, "TypeError", &e))
+                    }
                 }
             }
             if hostId == HF_URL_PARAMS_CTOR {
@@ -9378,19 +9509,7 @@ fn hostNativeDispatchInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, hostId: int, t
             if hostId == HF_HEADERS_CTOR {
                 let hid = len(env.standaloneHeaders)
                 var hs: []HeaderPair = []
-                if len(args) > 0 && js_value.isObj(args[0]) {
-                    let oi = js_value.asIdx(args[0])
-                    let sid = int(vm.heap.objects[int(oi)].shapeId)
-                    let pm = &vm.heap.shapes[sid].propMap
-                    for i in 0..pm.size() {
-                        let pid = pm.keyAt(i)
-                        let sl = int(pm.valAt(i))
-                        let v = vm.heap.objects[int(oi)].slots[sl]
-                        if v != js_value.JS_HOLE {
-                            append(mut &hs, HeaderPair{name: vm.heap.propNames[int(pid)].clone(), value: vm.valToStr(v)})
-                        }
-                    }
-                }
+                if len(args) > 0 { extractHeadersFromVal(vm, env, args[0], mut &hs) }
                 append(mut &env.standaloneHeaders, hs)
                 return Ok(allocHostObj(vm, HOST_HEADERS, hid | 0x02000000))
             }
@@ -9445,6 +9564,52 @@ fn hostNativeDispatchInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, hostId: int, t
                 let objVal = allocHostObj(vm, HOST_INTER_OBS, int(obsId))
                 append(mut &env.interObsList, ObserverBinding{regId: obsId, jsObjIdx: js_value.asIdx(objVal)})
                 return Ok(objVal)
+            }
+            if hostId == HF_PERF_OBS_CTOR {
+                let cb = argAt(args, 0)
+                if !js_value.isObj(cb) { return Err(makeJsError(vm, "TypeError", "PerformanceObserver requires callback")) }
+                if len(env.perfObsList) >= MAX_PERF_OBSERVERS { return Err(makeJsError(vm, "RangeError", "PerformanceObserver limit exceeded")) }
+                let pid = len(env.perfObsList); let objVal = allocHostObj(vm, HOST_PERF_OBS, pid)
+                append(mut &env.perfObsList, PerfObserverState{objIdx: js_value.asIdx(objVal), callback: cb, entryTypes: [], active: false, lastSeq: vm.perfEntrySeq})
+                return Ok(objVal)
+            }
+            if hostId == HF_REPORT_ERROR {
+                if len(args) > 0 { append(mut &vm.consoleLog, "[error] " + vm.valToStr(args[0])) }
+                return Ok(js_value.JS_UNDEF)
+            }
+            if hostId == HF_REQUEST_CTOR {
+                let a0 = argAt(args, 0); var reqUrl = ""; var method = "GET"; var initHeaders: []HeaderPair = []
+                var bodyVal = js_value.JS_NULL; var modeStr = "cors"; var credStr = "same-origin"; var cacheStr = "default"
+                var isReqInput = false
+                if js_value.isObj(a0) && vm.heap.objects[int(js_value.asIdx(a0))].kind == js_value.OBJ_PLAIN {
+                    let aoi = js_value.asIdx(a0); let uv = vm.heap.getProp(aoi, vm.heap.internProp("url"))
+                    if js_value.isStr(uv) {
+                        isReqInput = true; reqUrl = vm.heap.strToLex(uv)
+                        let mv0 = vm.heap.getProp(aoi, vm.heap.internProp("method")); if js_value.isStr(mv0) { method = strings.toUpperAscii(&vm.heap.strToLex(mv0)) }
+                        let bv0 = vm.heap.getProp(aoi, vm.heap.internProp("body")); if bv0 != js_value.JS_UNDEF { bodyVal = bv0 }
+                        let hv0 = vm.heap.getProp(aoi, vm.heap.internProp("headers")); if js_value.isObj(hv0) { extractHeadersFromVal(vm, env, hv0, mut &initHeaders) }
+                    }
+                }
+                if !isReqInput { reqUrl = resolveAgainstUrl(&env.currentUrl, &urlArgToStr(vm, env, a0)) }
+                if len(args) >= 2 && js_value.isObj(args[1]) {
+                    let oi = js_value.asIdx(args[1])
+                    let mv = vm.heap.getProp(oi, vm.heap.internProp("method")); if js_value.isStr(mv) { method = strings.toUpperAscii(&vm.heap.strToLex(mv)) }
+                    let bv = vm.heap.getProp(oi, vm.heap.internProp("body")); if bv != js_value.JS_UNDEF { bodyVal = bv }
+                    let modv = vm.heap.getProp(oi, vm.heap.internProp("mode")); if js_value.isStr(modv) { modeStr = vm.heap.strToLex(modv) }
+                    let crv = vm.heap.getProp(oi, vm.heap.internProp("credentials")); if js_value.isStr(crv) { credStr = vm.heap.strToLex(crv) }
+                    let cav = vm.heap.getProp(oi, vm.heap.internProp("cache")); if js_value.isStr(cav) { cacheStr = vm.heap.strToLex(cav) }
+                    let hv = vm.heap.getProp(oi, vm.heap.internProp("headers")); if js_value.isObj(hv) { initHeaders = []; extractHeadersFromVal(vm, env, hv, mut &initHeaders) }
+                }
+                let hid = len(env.standaloneHeaders); append(mut &env.standaloneHeaders, initHeaders)
+                let hdrObj = allocHostObj(vm, HOST_HEADERS, hid | 0x02000000)
+                let reqCtor = vm.heap.getProp(vm.globalObjIdx, vm.heap.internProp("Request")); var reqProto = vm.objectProtoIdx
+                if js_value.isObj(reqCtor) { let pv = vm.heap.getProp(js_value.asIdx(reqCtor), vm.heap.internProp("prototype")); if js_value.isObj(pv) { reqProto = js_value.asIdx(pv) } }
+                let obj = vm.heap.newPlainObj(reqProto)
+                vm.heap.setProp(obj, vm.heap.internProp("url"), vm.heap.newStr(&reqUrl)); vm.heap.setProp(obj, vm.heap.internProp("method"), vm.heap.newStr(&method))
+                vm.heap.setProp(obj, vm.heap.internProp("headers"), hdrObj); vm.heap.setProp(obj, vm.heap.internProp("body"), bodyVal)
+                vm.heap.setProp(obj, vm.heap.internProp("mode"), vm.heap.newStr(&modeStr)); vm.heap.setProp(obj, vm.heap.internProp("credentials"), vm.heap.newStr(&credStr))
+                vm.heap.setProp(obj, vm.heap.internProp("cache"), vm.heap.newStr(&cacheStr))
+                return Ok(js_value.valObj(obj))
             }
             return hostNativeDispatchExtra(vm, env, hostId, thisVal, args)
 }
@@ -10376,17 +10541,32 @@ fn registerGlobalWebApis(vm: mut &js_vm.JsVm, docId: u32): DomProtoBundle {
         HF_HEADERS_CTOR, HF_RESPONSE_CTOR, HF_STREAM_CTOR, HF_TEXT_DEC_CTOR, HF_TEXT_ENC_CTOR,
         HF_MUT_OBS_CTOR, HF_RESIZE_OBS_CTOR, HF_INTER_OBS_CTOR,
         HF_WIN_ADD_LISTENER, HF_WIN_REM_LISTENER, HF_WIN_DISPATCH, HF_GET_COMP_STYLE, HF_MATCH_MEDIA,
-        HF_NOOP_FN, HF_NOOP_FN, HF_NOOP_FN, HF_NOOP_FN,
+        HF_NOOP_FN, HF_NOOP_FN, HF_NOOP_FN, HF_NOOP_FN, HF_REPORT_ERROR,
         HF_ABORT_CTRL_CTOR, HF_FORM_DATA_CTOR, HF_BLOB_CTOR, HF_FILE_CTOR, HF_FILE_READER_CTOR, HF_STRUCTURED_CLONE, HF_BROADCAST_CTOR
     ]
-    regPipeNativeFns(vm, js_value.NO_IDX, "setTimeout|clearTimeout|setInterval|clearInterval|requestAnimationFrame|cancelAnimationFrame|fetch|XMLHttpRequest|EventSource|WebSocket|URLSearchParams|Headers|Response|ReadableStream|TextDecoder|TextEncoder|MutationObserver|ResizeObserver|IntersectionObserver|addEventListener|removeEventListener|dispatchEvent|getComputedStyle|matchMedia|scrollTo|scrollBy|scroll|cancelIdleCallback|AbortController|FormData|Blob|File|FileReader|structuredClone|BroadcastChannel", &fnIds)
+    regPipeNativeFns(vm, js_value.NO_IDX, "setTimeout|clearTimeout|setInterval|clearInterval|requestAnimationFrame|cancelAnimationFrame|fetch|XMLHttpRequest|EventSource|WebSocket|URLSearchParams|Headers|Response|ReadableStream|TextDecoder|TextEncoder|MutationObserver|ResizeObserver|IntersectionObserver|addEventListener|removeEventListener|dispatchEvent|getComputedStyle|matchMedia|scrollTo|scrollBy|scroll|cancelIdleCallback|reportError|AbortController|FormData|Blob|File|FileReader|structuredClone|BroadcastChannel", &fnIds)
 
     let urlCtor = vm.registerNativeFn("URL", HF_URL_CTOR)
-    regPipeNativeFns(vm, js_value.asIdx(urlCtor), "createObjectURL|revokeObjectURL", &[HF_URL_CREATE_OBJ, HF_URL_REVOKE_OBJ])
+    regPipeNativeFns(vm, js_value.asIdx(urlCtor), "createObjectURL|revokeObjectURL|canParse|parse", &[HF_URL_CREATE_OBJ, HF_URL_REVOKE_OBJ, HF_URL_CAN_PARSE, HF_URL_PARSE])
     let msCtor = vm.registerNativeFn("MediaSource", HF_MEDIA_SRC_CTOR)
     vm.heap.setProp(js_value.asIdx(msCtor), vm.heap.internProp("isTypeSupported"), vm.makeHostNativeFn(HF_MEDIA_SRC_SUPP))
     let asCtor = vm.registerNativeFn("AbortSignal", HF_ABORT_SIG_CTOR)
     regPipeNativeFns(vm, js_value.asIdx(asCtor), "abort|timeout", &[HF_ABORT_SIG_ABORT, HF_ABORT_SIG_TIMEOUT])
+    let poCtor = vm.registerNativeFn("PerformanceObserver", HF_PERF_OBS_CTOR)
+    let poTypes = vm.heap.newArrayObj(vm.arrayProtoIdx, 2)
+    append(mut &vm.heap.objects[int(poTypes)].elements, vm.heap.newStr("mark")); append(mut &vm.heap.objects[int(poTypes)].elements, vm.heap.newStr("measure"))
+    vm.heap.objects[int(poTypes)].flags |= js_value.OBJ_FLAG_FROZEN
+    vm.heap.setProp(js_value.asIdx(poCtor), vm.heap.internProp("supportedEntryTypes"), js_value.valObj(poTypes))
+    let _reqPair = registerDomCtor(vm, "Request", HF_REQUEST_CTOR, js_value.JS_UNDEF, vm.objectProtoIdx)
+    let protoCtors = "XMLHttpRequest|EventSource|WebSocket|URL|URLSearchParams|Headers|Response|ReadableStream|TextDecoder|TextEncoder|MutationObserver|ResizeObserver|IntersectionObserver|PerformanceObserver|AbortController|AbortSignal|FormData|Blob|File|FileReader|BroadcastChannel"
+    var pcs = 0
+    for i in 0..(len(protoCtors) + 1) {
+        if i == len(protoCtors) || strByte(protoCtors, i) == byte('|') {
+            let cv = vm.heap.getProp(g, vm.heap.internProp(&strings.substr(protoCtors, pcs, i)))
+            if js_value.isObj(cv) { let pObj = vm.heap.newPlainObj(vm.objectProtoIdx); vm.heap.setProp(js_value.asIdx(cv), vm.heap.internProp("prototype"), js_value.valObj(pObj)); vm.heap.setProp(pObj, vm.heap.internProp("constructor"), cv) }
+            pcs = i + 1
+        }
+    }
 
     let evPair = registerDomCtor(vm, "Event", HF_EVENT_CTOR, js_value.JS_UNDEF, vm.objectProtoIdx)
     regPipeNativeFns(vm, evPair.protoIdx, "composedPath|preventDefault|stopPropagation|stopImmediatePropagation|initEvent", &[HF_EVENT_COMPOSED_PATH, HF_EVENT_PREVENT, HF_EVENT_STOP, HF_EVENT_STOP_IMM, HF_EVENT_INIT])
@@ -10672,7 +10852,7 @@ fn newWebRuntimeCore(brokers: []net_broker.NetBroker, netFd: int, pageUrl: &str)
         canvasContexts: [], canvasNodeToCtx: newFastMap[u32, int](),
         responses: [], standaloneHeaders: [], streams: [], xhrs: [], eventSources: [],
         webSockets: [], urls: [], searchParams: [], jsEvents: [],
-        mutObsList: [], resizeObsList: [], interObsList: [], textDecEncodings: [],
+        mutObsList: [], resizeObsList: [], interObsList: [], perfObsList: [], textDecEncodings: [],
         pendingUpgradeNodes: [],
         wasmModules: [], wasmInstances: [], wasmExportFns: [],
         mediaSources: [], sourceBuffers: [],
@@ -10824,6 +11004,7 @@ pub fn (rt: mut &WebRuntime) loadHtml(htmlBytes: &[byte], pageUrl: &str): html5.
     e.externalSheets = []
     e.jsEvents = []
     e.eventTargets = []
+    e.perfObsList = []
     e.pendingCtorNodeId = dom.NONE_NODE
     e.focusedNodeId = dom.NONE_NODE
     e.arena.focusedNodeId = dom.NONE_NODE
@@ -10897,6 +11078,7 @@ pub fn (rt: mut &WebRuntime) loadHtml(htmlBytes: &[byte], pageUrl: &str): html5.
     }
     rt.env[0].namedWindowProps = installedNamed
     rt.vm.clearModuleCache()
+    rt.vm.clearPerfEntries()
     return pr
 }
 
@@ -11630,6 +11812,12 @@ fn (rt: mut &WebRuntime) collectLiveDomRoots(): []u32 {
     for i in 0..len(e.mutObsList) { append(mut &domSlots, e.mutObsList[i].jsObjIdx) }
     for i in 0..len(e.resizeObsList) { append(mut &domSlots, e.resizeObsList[i].jsObjIdx) }
     for i in 0..len(e.interObsList) { append(mut &domSlots, e.interObsList[i].jsObjIdx) }
+    for i in 0..len(e.perfObsList) {
+        if e.perfObsList[i].active {
+            append(mut &domSlots, e.perfObsList[i].objIdx)
+            append(mut &rt.vm.timerCallbacks, e.perfObsList[i].callback)
+        }
+    }
     for i in 0..len(e.wasmInstances) {
         if e.wasmInstances[i].memBufObjIdx != js_value.NO_IDX { append(mut &domSlots, e.wasmInstances[i].memBufObjIdx) }
         if e.wasmInstances[i].exportsObjIdx != js_value.NO_IDX { append(mut &domSlots, e.wasmInstances[i].exportsObjIdx) }
