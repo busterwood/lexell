@@ -80,6 +80,15 @@ Operators and diagnostics inspect live EEVDF, WLM, Elastic Service Core, and har
 - **Single-batch peak queue depth:** When *only* a `QOS_BATCH_BG` job is running on an otherwise idle server, capping its per-core queue depth at `24` (instead of `32`) trades a tiny fraction of peak synthetic `QD=32` queue depth on one core so an arriving `QOS_LATENCY_SLA` request never waits behind 32 in-flight bulk writes. (Across multiple cores, 24 slots/core easily saturates modern NVMe bandwidth.)
 - **Shared-nothing pinned threads:** Because LexKernel threads stay pinned to their spawn core (no cross-core runqueue stealing), elastic borrowing happens at spawn/`execve` granularity and relies on microsecond EEVDF/`MSG_F_URGENT` preemption to reclaim Core 0 whenever an OS service wakes — keeping zero cross-core lock contention at all times.
 
+### Future Multi-Chiplet & Big-Iron Extensions (`16–255` Cores)
+
+Building on the SMT, L2, L3/CCD, and P/E topology table already in `CorePeerTable`, four natural extensions target multi-CCD / multi-socket servers (Ryzen 9 / Threadripper / EPYC / Xeon):
+
+1. **Per-Chiplet / Per-NUMA Elastic Service Cores:** Promote 1 Elastic Service Core per L3 chiplet or NUMA node (local `lexnetd` RSS queue, local NVMe queue, local `LexFsDataCache` shard) so 95%+ of OS service IPC stays inside the local L3 chiplet without crossing Infinity Fabric / UPI.
+2. **Chiplet-Scoped `ServiceCtx` Enclaves:** Pack all threads of a service (plus co-located sidecars like `LexDB`) into a single L3 chiplet whenever they fit — keeping shared `CR3` page tables, `TgidFdTable`, futexes, and loopback buffers resident in one L3 while isolating neighboring tenants on separate chiplets.
+3. **Receiver-NUMA `SpscRing` Placement:** Allocate each peer `SpscRing` (`ring[src][dst]`) from receiver `dst`'s NUMA/chiplet RAM rather than one contiguous Core-0 block, reducing cross-socket cache coherence traffic on every cross-core message.
+4. **Shared-L2 Producer/Consumer Affinity:** Optionally co-locate tightly coupled ping-pong IPC pairs inside one shared L2 cluster while continuing to spread memory-bandwidth-bound threads across distinct L2 clusters.
+
 ```bash
 python3 lexell/kernel-poc/tests/test_kvm_e2e.py
 python3 lexell/kernel-poc/tests/test_elastic_service_core.py
