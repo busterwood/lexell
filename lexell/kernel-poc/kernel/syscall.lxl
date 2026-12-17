@@ -3023,7 +3023,9 @@ fn canMigrateExecToAp(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, p
     // Keep desktop sessions (after a display server actually claims /dev/fb0 via consoleOwned,
     // NOT merely when Limine exposes an unused VGA framebuffer in headless QEMU) and active
     // Core-0 named AF_UNIX / NIC workloads co-located on Core 0.
-    if core.net.ready || core.unixPathsPhys != 0 || cold.ofRo(core)[0].fb.consoleOwned != 0 { return false }
+    let sctxMig = core.getServiceCtx(pm, idx)
+    let isChrootSvc = sctxMig.serviceId != 0 && sctxMig.rootLen > 0
+    if core.net.ready || (core.unixPathsPhys != 0 && !isChrootSvc) || cold.ofRo(core)[0].fb.consoleOwned != 0 { return false }
     if len(pSlice) == 0 || len(pSlice) > 512 { return false }
     if isCore0SystemExec(pSlice) { return false }
     let tp = core.tcbPtrRo(idx)
@@ -3173,6 +3175,15 @@ fn tryStartMigrateExecToAp(
     let nCpus = if int(core.cpuCount) > tcb.MAX_CORES { tcb.MAX_CORES } else { int(core.cpuCount) }
     var nextC = int(core.nextExecCore)
     if nextC < 1 || nextC >= nCpus { nextC = 1 }
+    if core.dynArenaBase != 0 {
+        for off in 0..(nCpus - 1) {
+            let cand = 1 + ((nextC - 1 + off) % (nCpus - 1))
+            if tcb.remoteCoreRoAt(core.dynArenaBase, cand)[0].activeTaskCount == 0 {
+                nextC = cand
+                break
+            }
+        }
+    }
     let dstCore = byte(nextC)
     core.nextExecCore = if nextC + 1 >= nCpus { byte(1) } else { byte(nextC + 1) }
 
@@ -3600,6 +3611,21 @@ fn handleNanosleep(
     }
     if !isAbs && tvSec == 0 && tvNsec == 0 {
         core.tcbPtr(idx)[0].regs.rax = u64(0); proc.resumeActiveSlot(core, idx)
+    }
+    if !isAbs && tvSec == 0 && tvNsec < 1_000_000 {
+        if tvNsec <= 30_000 && core.eevdfReadyCount > 0 {
+            core.tcbPtr(idx)[0].regs.rax = u64(0)
+            core.eevdfOnYield(u16(idx))
+            core.enqueueReadySlot(u16(idx))
+            arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
+        }
+        if core.hasTscDeadline != 0 && core.tscPerUs != 0 && core.lastTsc != 0 {
+            let us = (tvNsec + 999) / 1000
+            let targetTsc = (core.lastTsc +% us * core.tscPerUs) & u64(0x7fff_ffff_ffff_ffff)
+            core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
+            core.setCont(idx, tcb.SyscallCont.SleepUntil{wakeTick: targetTsc | (u64(1) << 63)})
+            arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
+        }
     }
     let secClamped = if tvSec > 1_000_000_000 { u64(1_000_000_000) } else { tvSec }
     let ms         = secClamped * 1000 + (tvNsec + 999_999) / 1_000_000
@@ -4228,14 +4254,19 @@ fn startFdProxyCmd(
     core.parkTask(idx, tcb.SyscallCont.WaitFdProxy {
         userBufVa: uVa1, userBufVa2: uVa2, reqOp: fdOp, outLen: 0, dirWriteToUser: false
     })
-    let isFastProxy = (uVa1 == 0 && uVa2 == 0 && core.tcbPtrRo(idx)[0].proxyBouncePhys == 0 &&
+    let isFastProxyBase = (uVa1 == 0 && uVa2 == 0 && core.tcbPtrRo(idx)[0].proxyBouncePhys == 0 &&
         (fdOp == ring.FD_OP_SYNC_SYSCALL || fdOp == ring.FD_OP_INSERT ||
         fdOp == ring.FD_OP_SENDTO || fdOp == ring.FD_OP_SENDMSG || fdOp == ring.FD_OP_RECVMSG ||
-        ((fdOp == ring.FD_OP_READ || fdOp == ring.FD_OP_WRITE || fdOp == ring.FD_OP_READV || fdOp == ring.FD_OP_WRITEV) && (arg3 & 2) != 0) ||
+        ((fdOp == ring.FD_OP_READ || fdOp == ring.FD_OP_READV) && (arg3 & 2) != 0) ||
+        ((fdOp == ring.FD_OP_WRITE || fdOp == ring.FD_OP_WRITEV) && ((arg3 & 3) != 0)) ||
         (fdOp == ring.FD_OP_RECVFROM && (lenOrFlags & u32(0x8000_0000)) != 0) ||
         (fdOp == ring.FD_OP_ACCEPT && (arg3 & 1) != 0) ||
         (fdOp == ring.FD_OP_CONNECT && lenOrFlags == 1) ||
         (fdOp == ring.FD_OP_EPOLL_WAIT && arg2 == 0)))
+    // Strictly work-conserving fast-poll: only spin for an inline ACK when no other
+    // runnable thread is ready on this core; otherwise switch immediately to overlap
+    // cross-core RPC latency with useful local work.
+    let isFastProxy = isFastProxyBase && !core.hasAnyReady()
     if !isFastProxy && core.hasPeers() {
         let mp = core.peers()
         if mp[0].activeUserCr3 != 0 {
@@ -4247,7 +4278,7 @@ fn startFdProxyCmd(
         seq: seq, fdOrResId: fdOrResId, lenOrFlags: lenOrFlags, callerSlot: u16(idx), fdOp: fdOp
     }))
     if isFastProxy {
-        if proc.tryFastPollFdProxy(core, targetCore, seq, idx) {
+        if proc.tryFastPollFdProxy(core, txPeer, arch.PhysMapper.new(core.hhdmBase), targetCore, seq, idx) {
             proc.resumeActiveSlot(core, idx)
         }
         if core.hasPeers() {
@@ -4304,13 +4335,13 @@ fn maybeProxyExistingFdSync(
         let oCore = arch.virtSlice[tcb.CoreLocal](core.dynArenaBase + u64(oc) * 262144, 1)
         let sIdx = int(rid)
         if sIdx >= 0 && sIdx < oCore[0].net.sockLoopEnd() {
-            let s = oCore[0].net.sockPtrRo(sIdx)[0]
+            let sp = oCore[0].net.sockPtrRo(sIdx)
             if sysno == SYS_SETSOCKOPT {
                 let lvl = core.tcbPtrRo(idx)[0].regs.rsi
                 let opt = core.tcbPtrRo(idx)[0].regs.rdx
                 let oval = core.tcbPtrRo(idx)[0].regs.r10
                 let olen = core.tcbPtrRo(idx)[0].regs.r8
-                let isNoop = (lvl != 1 || opt != 15) && (lvl != 6 || opt != 1 || s.isLoopback)
+                let isNoop = (lvl != 1 || opt != 15) && (lvl != 6 || opt != 1 || sp[0].isLoopback)
                 if isNoop && (olen & 0x8000_0000) == 0 && olen <= 65536 {
                     var okProbe = true
                     if olen > 0 {
@@ -4331,8 +4362,8 @@ fn maybeProxyExistingFdSync(
                 let opt  = core.tcbPtrRo(idx)[0].regs.rdx
                 let oval = core.tcbPtrRo(idx)[0].regs.r10
                 let olenVa = core.tcbPtrRo(idx)[0].regs.r8
-                if lvl == 1 && opt == 4 && s.sockKind == net.SOCK_KIND_TCP &&
-                   s.state == net.SOCK_ESTABLISHED && s.pendingErr == byte(0) &&
+                if lvl == 1 && opt == 4 && sp[0].sockKind == net.SOCK_KIND_TCP &&
+                   sp[0].state == net.SOCK_ESTABLISHED && sp[0].pendingErr == byte(0) &&
                    oval != 0 && olenVa != 0 {
                     let cr3g = core.tcbPtrRo(idx)[0].regs.cr3
                     var lb: [4]byte = [0; 4]
@@ -4349,6 +4380,43 @@ fn maybeProxyExistingFdSync(
                                             let lSl = pm.sliceMut[byte](lp, 4096)
                                             let lo = int(olenVa & 0xfff)
                                             lSl[lo] = 4; lSl[lo + 1] = 0; lSl[lo + 2] = 0; lSl[lo + 3] = 0
+                                            core.tcbPtr(idx)[0].regs.rax = u64(0)
+                                            proc.resumeActiveSlot(core, idx)
+                                        }
+                                        None {}
+                                    }
+                                }
+                                None {}
+                            }
+                        }
+                    }
+                }
+            } else if (sysno == SYS_GETSOCKNAME || sysno == SYS_GETPEERNAME) &&
+                      sp[0].sockKind == net.SOCK_KIND_TCP && sp[0].state == net.SOCK_ESTABLISHED && !oCore[0].net.isIpv6Sock(sIdx) {
+                let addrVa = core.tcbPtrRo(idx)[0].regs.rsi
+                let alenVa = core.tcbPtrRo(idx)[0].regs.rdx
+                if addrVa != 0 && alenVa != 0 && (addrVa & 0xfff) <= 4080 && (alenVa & 0xfff) <= 4092 {
+                    let cr3g = core.tcbPtrRo(idx)[0].regs.cr3
+                    var lb: [4]byte = [0; 4]
+                    if uaccess.copyFromUser(pm, cr3g, alenVa, mut &lb) {
+                        let reqLen = ring.getU32LE(&lb, 0)
+                        if reqLen >= 16 && (reqLen & 0x8000_0000) == 0 {
+                            match vm.lookupUserWritablePage(pm, cr3g, addrVa & pmm.PAGE_MASK) {
+                                Some(ap) {
+                                    match vm.lookupUserWritablePage(pm, cr3g, alenVa & pmm.PAGE_MASK) {
+                                        Some(lp) {
+                                            let ip = if sysno == SYS_GETPEERNAME { sp[0].remoteIp } else { sp[0].localIp }
+                                            let port = if sysno == SYS_GETPEERNAME { sp[0].remotePort } else { sp[0].localPort }
+                                            let aSl = pm.sliceMut[byte](ap, 4096)
+                                            let ao = int(addrVa & 0xfff)
+                                            aSl[ao + 0] = 2; aSl[ao + 1] = 0
+                                            aSl[ao + 2] = byte((port >> 8) & 0xff); aSl[ao + 3] = byte(port & 0xff)
+                                            aSl[ao + 4] = byte((ip >> 24) & 0xff); aSl[ao + 5] = byte((ip >> 16) & 0xff)
+                                            aSl[ao + 6] = byte((ip >> 8) & 0xff);  aSl[ao + 7] = byte(ip & 0xff)
+                                            for z in 8..16 { aSl[ao + z] = 0 }
+                                            let lSl = pm.sliceMut[byte](lp, 4096)
+                                            let lo = int(alenVa & 0xfff)
+                                            lSl[lo] = 16; lSl[lo + 1] = 0; lSl[lo + 2] = 0; lSl[lo + 3] = 0
                                             core.tcbPtr(idx)[0].regs.rax = u64(0)
                                             proc.resumeActiveSlot(core, idx)
                                         }
@@ -4398,14 +4466,14 @@ fn tryFastRemoteSockEagain(core: &tcb.CoreLocal, pm: arch.PhysMapper, oc: byte, 
     let oCore = arch.virtSlice[tcb.CoreLocal](core.dynArenaBase + u64(oc) * 262144, 1)
     let sIdx = int(rid)
     if sIdx < 0 || sIdx >= oCore[0].net.sockLoopEnd() { return false }
-    let s = oCore[0].net.sockPtrRo(sIdx)[0]
-    if s.sockKind != net.SOCK_KIND_TCP || s.state != net.SOCK_ESTABLISHED || s.peerFin { return false }
-    if s.rxHead != s.rxTail { return false }
-    if (s.waitHead.flags & ring.WH_F_OVERFLOW) != 0 { return false }
-    let epN = s.waitHead.nodeIdx
+    let sp = oCore[0].net.sockPtrRo(sIdx)
+    if sp[0].sockKind != net.SOCK_KIND_TCP || sp[0].state != net.SOCK_ESTABLISHED || sp[0].peerFin { return false }
+    if sp[0].rxHead != sp[0].rxTail { return false }
+    if (sp[0].waitHead.flags & ring.WH_F_OVERFLOW) != 0 { return false }
+    let epN = sp[0].waitHead.nodeIdx
     if epN < 0 { return true }
-    if int(s.waitHead.core) >= tcb.MAX_CORES { return false }
-    let epCore = arch.virtSlice[tcb.CoreLocal](core.dynArenaBase + u64(s.waitHead.core) * 262144, 1)
+    if int(sp[0].waitHead.core) >= tcb.MAX_CORES { return false }
+    let epCore = arch.virtSlice[tcb.CoreLocal](core.dynArenaBase + u64(sp[0].waitHead.core) * 262144, 1)
     if epCore[0].epollWatchDirPhys == 0 { return false }
     let ch = int(epN) >> 7
     if ch < 0 || ch >= 512 { return false }
@@ -4606,6 +4674,9 @@ fn handleSysFcntl(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, rxPeer: 
             dispatchLexFsFcntl(core, txPeer, rxPeer, pm, idx, a1, a2, a3)
         }
     }
+    if a2 == 1 || a2 == 3 { // F_GETFD / F_GETFL (read-only via TgidFdTable)
+        core.tcbPtr(idx)[0].regs.rax = fdops.sysFcntl(core, pm, idx, a1, a2, a3); proc.resumeActiveSlot(core, idx)
+    }
     maybeProxyLeaderSync(core, txPeer, idx)
     core.tcbPtr(idx)[0].regs.rax = fdops.sysFcntl(core, pm, idx, a1, a2, a3); proc.resumeActiveSlot(core, idx)
 }
@@ -4627,6 +4698,7 @@ fn handleSysWritevReadv(
     pm: arch.PhysMapper, idx: int, isWrite: bool, fd: u64, iovPtr: u64, iovCnt: u64
 ): never {
     maybeProxyExistingFd(core, txPeer, pm, idx, if isWrite { ring.FD_OP_WRITEV } else { ring.FD_OP_READV }, fd, 0, iovPtr, iovCnt, 0)
+    if !isWrite && proc.hasPendingInboundFast(core) { proc.drainInboundSpsc(core, txPeer, rxPeer, pm) }
     let cntSigned = uaccess.u64ToSignedInt(iovCnt)
     if cntSigned < 0 || cntSigned > 1024 {
         core.tcbPtr(idx)[0].regs.rax = ~u64(21) // -EINVAL
@@ -4718,10 +4790,13 @@ fn handleSysSocket(
             maybeProxyLeaderSync(core, txPeer, idx)
         }
         if sk == net.SOCK_KIND_TCP && !core.net.ready && core.dynArenaBase != 0 &&
-           core.epollNumChunks == 0 && int(core.tcbPtrRo(idx)[0].leaderCore) < tcb.MAX_CORES {
-            let lc = tcb.remoteCoreRoAt(core.dynArenaBase, int(core.tcbPtrRo(idx)[0].leaderCore))
-            if lc[0].epollNumChunks > 0 {
-                maybeProxyLeaderSync(core, txPeer, idx)
+           int(core.tcbPtrRo(idx)[0].leaderCore) < tcb.MAX_CORES {
+            let tgidS = u32(if core.tcbPtrRo(idx)[0].tgid != 0 { core.tcbPtrRo(idx)[0].tgid } else { core.tcbPtrRo(idx)[0].id })
+            if !core.hasLocalEpollForTgid(pm, tgidS) {
+                let lc = tcb.remoteCoreRoAt(core.dynArenaBase, int(core.tcbPtrRo(idx)[0].leaderCore))
+                if lc[0].epollNumChunks > 0 {
+                    maybeProxyLeaderSync(core, txPeer, idx)
+                }
             }
         }
         let sIdx = if a1 == 10 {
@@ -5927,6 +6002,10 @@ fn dispatchLinuxHigh(
             if i32(u32(a1)) <= 0 { core.tcbPtr(idx)[0].regs.rax = ~u64(21); proc.resumeActiveSlot(core, idx) }
             let l0 = core.tcbPtrRo(idx)[0].fdTableL0Phys
             if l0 != 0 && core.coreId != core.tcbPtrRo(idx)[0].leaderCore {
+                if core.dynArenaBase != 0 && int(core.tcbPtrRo(idx)[0].leaderCore) < tcb.MAX_CORES &&
+                   tcb.remoteCoreRoAt(core.dynArenaBase, int(core.tcbPtrRo(idx)[0].leaderCore))[0].epollNumChunks == 0 {
+                    maybeProxyLeaderSync(core, txPeer, idx)
+                }
                 let eIdx = core.allocEpollSlot(pm)
                 if eIdx < 0 { core.tcbPtr(idx)[0].regs.rax = ~u64(23); proc.resumeActiveSlot(core, idx) }
                 let tgidVal = u32(if core.tcbPtrRo(idx)[0].tgid != 0 { core.tcbPtrRo(idx)[0].tgid } else { core.tcbPtrRo(idx)[0].id })
@@ -5939,6 +6018,10 @@ fn dispatchLinuxHigh(
             if (a1 & ~u64(0x80000)) != 0 { core.tcbPtr(idx)[0].regs.rax = ~u64(21); proc.resumeActiveSlot(core, idx) }
             let l0 = core.tcbPtrRo(idx)[0].fdTableL0Phys
             if l0 != 0 && core.coreId != core.tcbPtrRo(idx)[0].leaderCore {
+                if core.dynArenaBase != 0 && int(core.tcbPtrRo(idx)[0].leaderCore) < tcb.MAX_CORES &&
+                   tcb.remoteCoreRoAt(core.dynArenaBase, int(core.tcbPtrRo(idx)[0].leaderCore))[0].epollNumChunks == 0 {
+                    maybeProxyLeaderSync(core, txPeer, idx)
+                }
                 let eIdx = core.allocEpollSlot(pm)
                 if eIdx < 0 { core.tcbPtr(idx)[0].regs.rax = ~u64(23); proc.resumeActiveSlot(core, idx) }
                 let tgidVal = u32(if core.tcbPtrRo(idx)[0].tgid != 0 { core.tcbPtrRo(idx)[0].tgid } else { core.tcbPtrRo(idx)[0].id })

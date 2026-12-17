@@ -1752,6 +1752,7 @@ fn tryRunProxyWaiter(
 pub fn serviceProxyWaiters(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch.PhysMapper, now: u64) {
     if core.proxyWaiterCount == 0 || core.proxyWaitersPhys == 0 { return }
     let pw = pm.sliceMut[tcb.ProxyWaiter](core.proxyWaitersPhys, 64)
+    var rem = int(core.proxyWaiterCount)
     for i in 0..64 {
         if pw[i].used != 0 {
             let entry = pw[i]
@@ -1759,9 +1760,11 @@ pub fn serviceProxyWaiters(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing,
                 pw[i].used = 0
                 if core.proxyWaiterCount > 0 { core.proxyWaiterCount -= 1 }
             }
+            rem -= 1
+            if rem <= 0 { break }
         }
     }
-    if core.proxyWaiterCount == 0 && core.proxyWaitersPhys != 0 {
+    if core.proxyWaiterCount == 0 && core.activeTaskCount == 0 && core.proxyWaitersPhys != 0 {
         core.pool.freeFrame(pm, core.proxyWaitersPhys)
         core.proxyWaitersPhys = 0
     }
@@ -2210,6 +2213,7 @@ fn handleRemoteSyncSyscall(
         41  { rv = syscall_net.sysSocket(core, pm, lSlot, a1, a2, a3) }               // SYS_SOCKET
         72  { rv = fdops.sysFcntl(core, pm, lSlot, a1, a2, a3) }                      // SYS_FCNTL
         77  { rv = fdops.sysFtruncate(core, pm, lSlot, a1, a2) }                      // SYS_FTRUNCATE
+        213 { rv = syscall_net.sysEpollCreate(core, pm, lSlot, 0) }                   // SYS_EPOLL_CREATE
         217 { rv = fdops.sysGetdents64(core, pm, lSlot, a1, a2, a3) }                 // SYS_GETDENTS64
         254 { rv = fdops.sysInotifyAddWatch(core, pm, lSlot, a1, a2, a3) }            // SYS_INOTIFY_ADD_WATCH
         257 { rv = fdops.sysOpen(core, pm, lSlot, a1, a2, a3, a4) }                   // SYS_OPENAT
@@ -2228,6 +2232,7 @@ fn handleRemoteSyncSyscall(
         286 { rv = timerfd.sysSettime(core, pm, lSlot, a1, a2, a3, a4) }              // SYS_TIMERFD_SETTIME
         287 { rv = timerfd.sysGettime(core, pm, lSlot, a1, a2) }                      // SYS_TIMERFD_GETTIME
         290 { rv = syscall_net.sysEventfd(core, pm, lSlot, a1, a2) }                  // SYS_EVENTFD2
+        291 { rv = syscall_net.sysEpollCreate(core, pm, lSlot, a1) }                  // SYS_EPOLL_CREATE1
         292 { rv = fdops.sysDup(core, pm, lSlot, a1, a2, a3, 2) }                     // SYS_DUP3
         293 { rv = fdops.sysPipe2(core, pm, lSlot, a1, a2) }                          // SYS_PIPE2
         318 {                                                                         // SYS_GETRANDOM
@@ -5222,21 +5227,25 @@ fn handleLoopbackDataMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, p
     let mode  = msg.payload[2]
     let dLen  = int(ring.getU16LE(&msg.payload, 4))
     let tGen  = ring.getU16LE(&msg.payload, 6)
-    let valid = dSock >= 0 && dSock < core.net.sockLoopEnd() &&
-                core.net.sockPtrRo(dSock)[0].state != net.SOCK_FREE &&
-                core.net.sockPtrRo(dSock)[0].state != net.SOCK_CLOSED &&
-                (tGen == 0 || core.net.sockPtrRo(dSock)[0].ackTick == tGen)
-    if mode == 2 {
-        let dLen32 = ring.getU32LE(&msg.payload, 8)
-        if valid && dLen32 > 0 && dLen32 <= u32(net.SOCK_BUF_SIZE) && core.net.sockPtrRo(dSock)[0].rxBufPhys != 0 {
-            let sp = core.net.sockPtr(dSock)
-            sp[0].rxTail = sp[0].rxTail +% dLen32
+    var valid = false
+    if dSock >= 0 && dSock < core.net.sockLoopEnd() {
+        let sp = core.net.sockPtr(dSock)
+        let st = sp[0].state
+        if st != net.SOCK_FREE && st != net.SOCK_CLOSED && (tGen == 0 || sp[0].ackTick == tGen) {
+            valid = true
+            if mode == 2 {
+                let dLen32 = ring.getU32LE(&msg.payload, 8)
+                if dLen32 > 0 && dLen32 <= u32(net.SOCK_BUF_SIZE) && sp[0].rxBufPhys != 0 {
+                    sp[0].rxTail = sp[0].rxTail +% dLen32
+                }
+            }
         }
-    } else if mode == 0 {
+    }
+    if mode == 0 {
         if valid && dLen > 0 && dLen <= 36 {
             let _u19 = core.net.pushRxRingBytes(mut &core.pool, pm, dSock, &msg.payload[8..(8 + dLen)])
         }
-    } else {
+    } else if mode != 2 {
         let pg = ring.getU64LE(&msg.payload, 8)
         if valid && pg != 0 && dLen > 0 && dLen <= 4096 {
             let srcSl = pm.sliceMut[byte](pg, dLen)
@@ -6627,21 +6636,149 @@ pub fn hasPendingInboundFast(core: &tcb.CoreLocal): bool {
     return false
 }
 
+fn isSlotWaiting(core: &tcb.CoreLocal, idx: int): bool {
+    match core.tcbPtrRo(idx)[0].state {
+        tcb.TaskState.Waiting { return true }
+        else { return false }
+    }
+}
+
+fn clearFastRxEmptyFlags(core: &tcb.CoreLocal, tc: int, rxRing: mut &ring.SpscRing) {
+    if rxRing.isEmpty() {
+        if core.inboundPendingReady != 0 && core.peerTableVa != 0 {
+            let pendBase = arch.addrOf[byte](&arch.virtSlice[tcb.CorePeerTable](core.peerTableVa, 1)[0].inboundPending[0])
+            arch.mmioWrite8(pendBase + u64(tc), byte(0))
+        }
+        if arch.loadAcquireU32(&rxRing.consumerBusyKicked) != 0 {
+            arch.storeReleaseU32(mut &rxRing.consumerBusyKicked, 0)
+        }
+        arch.mfence()
+        if !rxRing.isEmpty() && core.inboundPendingReady != 0 && core.peerTableVa != 0 {
+            let pendBase = arch.addrOf[byte](&arch.virtSlice[tcb.CorePeerTable](core.peerTableVa, 1)[0].inboundPending[0])
+            arch.mmioWrite8(pendBase + u64(tc), byte(1))
+        }
+    }
+}
+
+fn tryHandleLightInboundMsg(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper,
+    msg: ring.KernelMsg
+): bool {
+    match msg.opcode {
+        ring.OP_LOOPBACK_DATA {
+            if core.muxWaiterCount != 0 || core.proxyWaiterCount != 0 { return false }
+            handleLoopbackDataMsg(core, txPeer, pm, msg)
+            return true
+        }
+        ring.OP_LOOPBACK_FIN {
+            if core.muxWaiterCount != 0 || core.proxyWaiterCount != 0 { return false }
+            handleLoopbackFinMsg(core, txPeer, pm, msg)
+            return true
+        }
+        ring.OP_FUTEX_WAKE_TCB {
+            let cmd = msg.decodeFutexWakeTcb()
+            wakeLocalFutexWaiter(core, int(cmd.tcbIdx), cmd.result, cmd.waitSeq)
+            return true
+        }
+        ring.OP_FD_PROXY_ACK {
+            let ack = msg.decodeFdProxyAck()
+            if ack.auxVal == 0 && ack.retRax != ~u64(31) {
+                let slot = int(ack.callerSlot)
+                if slot >= 0 && slot < core.tcbLoopEnd() {
+                    var matchW = false
+                    match core.tcbPtrRo(slot)[0].state {
+                        tcb.TaskState.Waiting {
+                            match core.tcbPtrRo(slot)[0].cont {
+                                tcb.SyscallCont.WaitFdProxy(uv1, uv2, rOp, _, _) {
+                                    let simpleOp = (rOp == ring.FD_OP_READ || rOp == ring.FD_OP_WRITE ||
+                                        rOp == ring.FD_OP_READV || rOp == ring.FD_OP_WRITEV ||
+                                        rOp == ring.FD_OP_RECVFROM || rOp == ring.FD_OP_SENDTO ||
+                                        rOp == ring.FD_OP_RECVMSG || rOp == ring.FD_OP_SENDMSG ||
+                                        rOp == ring.FD_OP_EPOLL_WAIT || rOp == ring.FD_OP_ACCEPT ||
+                                        rOp == ring.FD_OP_CONNECT || rOp == ring.FD_OP_RELOC_CONNECT ||
+                                        rOp == ring.FD_OP_SYNC_SYSCALL || rOp == ring.FD_OP_INSERT ||
+                                        rOp == ring.FD_OP_SET_OFF)
+                                    if simpleOp && uv1 == 0 && uv2 == 0 && core.tcbPtrRo(slot)[0].proxyReqSeq == ack.seq &&
+                                       core.tcbPtrRo(slot)[0].proxyBouncePhys == 0 {
+                                        matchW = true
+                                    }
+                                }
+                                else {}
+                            }
+                        }
+                        else {}
+                    }
+                    if matchW {
+                        core.wakeTask(slot, ack.retRax)
+                        return true
+                    }
+                }
+            }
+            return false
+        }
+        ring.OP_RPC_ACK {
+            let cmd = msg.decodeRpcAck()
+            if cmd.kind == ring.RPC_FUTEX_ACK {
+                let slot = int(cmd.callerSlot)
+                if core.matchRpcWaiter(slot, ring.RPC_FUTEX_ACK, cmd.seq) {
+                    core.wakeTask(slot, cmd.status)
+                }
+                return true
+            }
+            return false
+        }
+        ring.OP_EPOLL_NOTIFY {
+            let subOp = msg.payload[0]
+            if (subOp == 0 && core.muxWaiterCount == 0 && core.proxyWaiterCount == 0) || subOp == 4 {
+                let nIdx = i32(ring.getU32LE(&msg.payload, 4))
+                let msgGen = ring.getU16LE(&msg.payload, 12)
+                if nIdx >= 0 && core.epollWatchDirPhys != 0 {
+                    let wp = core.epollWatchPtr(pm, nIdx)
+                    if wp[0].used && wp[0].ownerCore == msg.senderCore && (msgGen == 0 || wp[0].watchGen == msgGen) {
+                        if subOp == 0 {
+                            let rev = ring.getU32LE(&msg.payload, 8)
+                            wp[0].pad1 = u16(rev & 0xffff)
+                            let eId = int(wp[0].epollIdx)
+                            if (wp[0].lastEv & tcb.EPOLL_LASTEV_DISARMED) == 0 && (rev & (u32(wp[0].events) | fdops.POLLERR | fdops.POLLHUP)) != 0 {
+                                core.pushEpollReady(pm, eId, nIdx)
+                            }
+                        } else {
+                            let edgeBit = msg.payload[2]
+                            wp[0].lastEv &= ~edgeBit
+                            var clr: u16 = 0
+                            if (edgeBit & 1) != 0 { clr |= u16(fdops.POLLIN | fdops.POLLRDNORM) }
+                            if (edgeBit & 4) != 0 { clr |= u16(fdops.POLLOUT | fdops.POLLWRNORM) }
+                            wp[0].pad1 &= ~clr
+                        }
+                    }
+                }
+                return true
+            }
+            return false
+        }
+        else { return false }
+    }
+}
+
 pub fn tryFastPollFdProxy(
     core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper,
     targetCore: byte,
     seq: u32,
     idx: int
 ): bool {
     let tc = int(targetCore)
-    if core.hvKind != 1 || core.cpuCount <= 1 || !core.hasPeers() || core.tscPerUs == 0 || tc >= tcb.MAX_CORES {
+    if core.hvKind != 1 || core.cpuCount <= 1 || !core.hasPeers() || core.tscPerUs == 0 || tc >= tcb.MAX_CORES || core.hasAnyReady() {
         return false
     }
     if core.coreId == 0 && core.lexfs.waitCount != 0 { return false }
     let rxPtr = core.peersRo()[0].peerRxPtrs[tc]
     if rxPtr == 0 { return false }
     let rxC = arch.virtSliceMut[ring.SpscRing](rxPtr, 1)
-    let maxSpins: u32 = if core.hasAnyReady() { 45 } else { 800 }
+    let maxSpins: u32 = 1200
     var spins: u32 = 0
     while spins < maxSpins {
         drainUrgentTlb(core)
@@ -6651,14 +6788,73 @@ pub fn tryFastPollFdProxy(
                     let ack = peek.decodeFdProxyAck()
                     if ack.seq == seq && int(ack.callerSlot) == idx && ack.auxVal == 0 && ack.retRax != ~u64(31) {
                         let _pop = rxC[0].tryPop()
-                        if core.inboundPendingReady != 0 && rxC[0].isEmpty() {
-                            let pendBase = arch.addrOf[byte](&arch.virtSlice[tcb.CorePeerTable](core.peerTableVa, 1)[0].inboundPending[0])
-                            arch.mmioWrite8(pendBase + u64(tc), byte(0))
-                        }
+                        clearFastRxEmptyFlags(core, tc, mut &rxC[0])
                         core.clearCont(idx)
                         core.tcbPtr(idx)[0].regs.rax = ack.retRax
                         return true
                     }
+                }
+                if tryHandleLightInboundMsg(core, txPeer, pm, peek) {
+                    let _popOther = rxC[0].tryPop()
+                    clearFastRxEmptyFlags(core, tc, mut &rxC[0])
+                    if core.pendingExitGroupFlag != 0 || !isSlotWaiting(core, idx) {
+                        return false
+                    }
+                    spins += 1
+                    continue
+                }
+                return false
+            }
+            None {}
+        }
+        arch.spinHint()
+        spins += 1
+    }
+    return false
+}
+
+fn tryFastPollRpcAck(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper,
+    targetCore: byte,
+    rpcKind: byte,
+    seq: u32,
+    idx: int,
+    outStatus: mut &u64
+): bool {
+    let tc = int(targetCore)
+    if core.hvKind != 1 || core.cpuCount <= 1 || !core.hasPeers() || core.tscPerUs == 0 || tc >= tcb.MAX_CORES || core.hasAnyReady() {
+        return false
+    }
+    if core.coreId == 0 && core.lexfs.waitCount != 0 { return false }
+    let rxPtr = core.peersRo()[0].peerRxPtrs[tc]
+    if rxPtr == 0 { return false }
+    let rxC = arch.virtSliceMut[ring.SpscRing](rxPtr, 1)
+    let maxSpins: u32 = 1200
+    var spins: u32 = 0
+    while spins < maxSpins {
+        drainUrgentTlb(core)
+        match rxC[0].peekHead() {
+            Some(peek) {
+                if peek.opcode == ring.OP_RPC_ACK {
+                    let cmd = peek.decodeRpcAck()
+                    if cmd.kind == rpcKind && cmd.seq == seq && int(cmd.callerSlot) == idx {
+                        let _pop = rxC[0].tryPop()
+                        clearFastRxEmptyFlags(core, tc, mut &rxC[0])
+                        core.clearCont(idx)
+                        outStatus = cmd.status
+                        return true
+                    }
+                }
+                if tryHandleLightInboundMsg(core, txPeer, pm, peek) {
+                    let _popOther = rxC[0].tryPop()
+                    clearFastRxEmptyFlags(core, tc, mut &rxC[0])
+                    if core.pendingExitGroupFlag != 0 || !isSlotWaiting(core, idx) {
+                        return false
+                    }
+                    spins += 1
+                    continue
                 }
                 return false
             }
@@ -6886,7 +7082,11 @@ fn evalCorePlacementLoad(
     leaderIdx: int,
     c: int,
     qosClass: byte,
-    core0HasServices: bool
+    core0HasServices: bool,
+    myCr3: u64,
+    myOwnedCores: int,
+    foreignOnlyCores: int,
+    isSvcCtx: bool
 ): u32 {
     let isBatch = qosClass >= wlm.QOS_BATCH_BG
     let tFlags = mp[0].coreTopoFlags[c]
@@ -6895,17 +7095,32 @@ fn evalCorePlacementLoad(
     var peerBusy: u64 = 0
     var peerIdle: u64 = 0
     var c0FsBusy = false
+    var peerCr3: u64 = 0
+    var peerHasIo = false
     if core.dynArenaBase != 0 {
         let cl = core.remoteCoreRo(c)
         realAct = u32(cl[0].activeTaskCount)
         peerBusy = cl[0].busyTicks
         peerIdle = cl[0].idleTicks
+        peerCr3 = arch.cr3Phys(cl[0].activeCr3)
+        peerHasIo = cl[0].epollNumChunks > 0 || cl[0].net.activeCount > 0
         if c == 0 { c0FsBusy = cl[0].lexfs.activeMask != 0 }
     } else if c == int(core.coreId) {
         realAct = u32(core.activeTaskCount)
         peerBusy = core.busyTicks
         peerIdle = core.idleTicks
+        peerCr3 = arch.cr3Phys(core.activeCr3)
+        peerHasIo = core.epollNumChunks > 0 || core.net.activeCount > 0
         if c == 0 { c0FsBusy = core.lexfs.activeMask != 0 }
+    }
+    let isSelf = (c == int(core.coreId))
+    let isMine = isSelf || core.sharedCr3Mask.test(c) || (myCr3 != 0 && peerCr3 == myCr3)
+    // When 2 concurrent non-ServiceCtx processes partition the machine (e.g. go_server +
+    // go_client), account for the leader's own main thread so leader and worker cores
+    // balance evenly; leave ServiceCtx (e.g. Python GIL / Tokio), single-process, and SMT
+    // topology scoring unchanged.
+    if isSelf && !isSvcCtx && leaderIdx >= 0 && foreignOnlyCores == 1 {
+        load += u32(2)
     }
 
     // 1. Elastic Service Core 0 + Core 0 SMT Sibling protection (all nCpus >= 2)
@@ -6913,6 +7128,19 @@ fn evalCorePlacementLoad(
     if c == 0 {
         if isBatch {
             load += u32(1024)
+        } else if !isSelf && core.dynArenaBase != 0 &&
+                  (core.remoteCoreRo(0)[0].remoteLiveThreads > 0 || peerHasIo) {
+            // Core 0 is hosting a foreign user process: keep multi-threaded foreign servers
+            // (e.g. go_server / node_server with remoteLiveThreads > 0) completely isolated
+            // from AP peers, while allowing balanced sharing when >= 3 concurrent processes
+            // share a 4-core machine (e.g. lexdb + rust_tokio_srv + rust_tokio_cli).
+            load += if core.remoteCoreRo(0)[0].remoteLiveThreads > 0 {
+                u32(24)
+            } else if foreignOnlyCores >= 2 {
+                u32(3)
+            } else {
+                u32(7)
+            }
         } else if core0HasServices && peerBusy >= 60 && (peerBusy >= peerIdle || c0FsBusy) {
             load += u32(3)
         } else {
@@ -6924,12 +7152,30 @@ fn evalCorePlacementLoad(
         } else {
             load += if core0HasServices { u32(3) } else { u32(2) }
         }
-    } else if c != int(core.coreId) && realAct > 0 {
-        if core.coreId != 0 && core.futexOps >= 4 && peerBusy >= 20 && mp[0].coreLoads[c] > 0 &&
+    } else if !isSelf && realAct > 0 {
+        if !isMine {
+            // Foreign active process owns this AP core: when 2 processes fit cleanly in
+            // dedicated halves (foreignOnlyCores == 1 on 4 cores), hard-partition to eliminate
+            // cross-core FD_PROXY RPCs, KVM IPIs, and CR3 thrash. When >= 3 processes share
+            // the machine (foreignOnlyCores >= 2), keep foreign I/O leader cores lightly
+            // protected (+5) while freely sharing worker cores (+2).
+            if foreignOnlyCores >= 2 {
+                load += if peerHasIo || mp[0].coreLoads[c] == 0 { u32(5) } else { u32(2) }
+            } else {
+                load += if peerHasIo || mp[0].coreLoads[c] == 0 { u32(24) } else { u32(18) }
+            }
+        } else if core.coreId != 0 && core.futexOps >= 4 && peerBusy >= 20 && mp[0].coreLoads[c] > 0 &&
            (leaderIdx < 0 || core.tcbPtrRo(leaderIdx)[0].remoteLiveCount <= 2) {
             load += u32(10)
         } else {
             load += u32(1)
+        }
+    } else if !isSelf && realAct == 0 && mp[0].coreLoads[c] == 0 && foreignOnlyCores == 1 {
+        // Reserve remaining idle AP cores for the concurrent foreign process once we already
+        // hold our fair share of cores (e.g., 2 of 4 cores for 2 concurrent processes).
+        let fairCores = (nCpus + 1) / 2
+        if myOwnedCores >= fairCores {
+            load += u32(16)
         }
     }
 
@@ -6998,7 +7244,7 @@ fn evalL2ClusterPeersBusy(core: &tcb.CoreLocal, mp: &[tcb.CorePeerTable], nCpus:
 pub fn pickLeastLoadedCore(core: mut &tcb.CoreLocal, leaderIdx: int, sctx: tcb.ServiceCtx, qosClass: byte, preferLocal: bool): byte {
     let nCpus = if core.cpuCount == 0 { 1 } else if int(core.cpuCount) > tcb.MAX_CORES { tcb.MAX_CORES } else { int(core.cpuCount) }
     if nCpus <= 1 { return 0 }
-    let startC = if sctx.serviceId != 0 && sctx.teamId != 0 {
+    let startC = if sctx.serviceId != 0 && sctx.teamId != 0 && (leaderIdx < 0 || core.tcbPtrRo(leaderIdx)[0].remoteLiveCount == 0) {
         int(sctx.teamId) % nCpus
     } else {
         (int(core.nextThreadCore) + 1) % nCpus
@@ -7036,12 +7282,34 @@ pub fn pickLeastLoadedCore(core: mut &tcb.CoreLocal, leaderIdx: int, sctx: tcb.S
     } else if core.coreId == 0 {
         core0HasServices = core.daemonTaskCount > 0 || core.lexfs.mounted != 0 || core.net.ready
     }
+    let myCr3 = if leaderIdx >= 0 { arch.cr3Phys(core.tcbPtrRo(leaderIdx)[0].regs.cr3) } else { u64(0) }
+    var myOwnedCores = 1
+    var foreignOnlyCores = 0
+    if core.dynArenaBase != 0 {
+        for oc in 0..nCpus {
+            if oc == int(core.coreId) { continue }
+            let ocl = core.remoteCoreRo(oc)
+            let oMine = core.sharedCr3Mask.test(oc) || (myCr3 != 0 && arch.cr3Phys(ocl[0].activeCr3) == myCr3)
+            if oMine { myOwnedCores += 1 }
+            // Count peer cores hosting a distinct foreign process leader (persists even if
+            // we later spill a worker thread onto that core).
+            if oc == 0 {
+                if ocl[0].epollNumChunks > 0 || ocl[0].net.activeCount > 0 || ocl[0].remoteLiveThreads > 0 {
+                    foreignOnlyCores += 1
+                }
+            } else if ocl[0].epollNumChunks > 0 || ocl[0].net.activeCount > 0 || ocl[0].remoteLiveThreads > 0 ||
+                      (ocl[0].activeTaskCount > 0 && mp[0].coreLoads[oc] == 0) {
+                foreignOnlyCores += 1
+            }
+        }
+    }
+    let isSvcCtx = sctx.serviceId != 0
     var minGlobalLoad: u32 = 0xffff_ffff
     var minL2Busy: u32 = 0xffff_ffff
     var globalBestC = if startC == 0 { 1 } else { startC }
     for step in 0..nCpus {
         let c = (startC + step) % nCpus
-        let load = evalCorePlacementLoad(core, mp, nCpus, leaderIdx, c, qosClass, core0HasServices)
+        let load = evalCorePlacementLoad(core, mp, nCpus, leaderIdx, c, qosClass, core0HasServices, myCr3, myOwnedCores, foreignOnlyCores, isSvcCtx)
         let l2Busy = evalL2ClusterPeersBusy(core, mp, nCpus, c)
         if load < minGlobalLoad || (load == minGlobalLoad && !preferLocal && l2Busy < minL2Busy) {
             minGlobalLoad = load
@@ -7058,7 +7326,7 @@ pub fn pickLeastLoadedCore(core: mut &tcb.CoreLocal, leaderIdx: int, sctx: tcb.S
         var bestLoad: u32 = 0xffff_ffff
         for step in 0..nCpus {
             let c = (startC + step) % nCpus
-            let load = evalCorePlacementLoad(core, mp, nCpus, leaderIdx, c, qosClass, core0HasServices)
+            let load = evalCorePlacementLoad(core, mp, nCpus, leaderIdx, c, qosClass, core0HasServices, myCr3, myOwnedCores, foreignOnlyCores, isSvcCtx)
             if load > minGlobalLoad { continue }
             let tier: u32 = if mp[0].coreNumaNode[c] == myNode && mp[0].coreL3Group[c] == myL3 && mp[0].coreL2Group[c] == myL2 {
                 u32(0)
@@ -8705,12 +8973,17 @@ pub fn handleFutexOption(
     }
     let cr3 = core.tcbPtr(idx)[0].regs.cr3
     let isLocalCr3 = !core.tcbPtrRo(idx)[0].isThread || core.tcbPtrRo(idx)[0].leaderCore == core.coreId
-    if isLocalCr3 {
-        let _d1 = vm.resolveDemandPage(mut &core.pool, pm, cr3, a1 & pmm.PAGE_MASK, false, false)
-    }
-    let pte1 = match vm.lookupUserPte(pm, cr3, a1 & pmm.PAGE_MASK) {
-        Some(e) { e }
-        None    { return Some(~u64(13)) }
+    var pte1: u64 = 0
+    match vm.lookupUserPte(pm, cr3, a1 & pmm.PAGE_MASK) {
+        Some(e) { pte1 = e }
+        None {
+            if !isLocalCr3 { return Some(~u64(13)) }
+            let _d1 = vm.resolveDemandPage(mut &core.pool, pm, cr3, a1 & pmm.PAGE_MASK, false, false)
+            match vm.lookupUserPte(pm, cr3, a1 & pmm.PAGE_MASK) {
+                Some(e2) { pte1 = e2 }
+                None     { return Some(~u64(13)) }
+            }
+        }
     }
     let pagePhys1 = if (pte1 & vm.PTE_HUGE) != 0 {
         (pte1 & vm.HUGE_PAGE_MASK) + (a1 & 0x001f_f000)
@@ -8813,6 +9086,10 @@ pub fn handleFutexOption(
         let wSeq = nextFutexSeq(core)
         core.parkRpcWithSeq(idx, owner1, wSeq, ring.RPC_FUTEX_ACK, byte(0), u64(0), u64(0))
         sendToCore(core, txPeer, owner1, ring.KernelMsg.futexWake(core.coreId, phys1, maxWake, bitset, core.coreId, u32(idx), wSeq, 0, enc))
+        var wakeStatus: u64 = 0
+        if tryFastPollRpcAck(core, txPeer, pm, owner1, ring.RPC_FUTEX_ACK, wSeq, idx, mut &wakeStatus) {
+            return Some(wakeStatus)
+        }
         return None
     }
 

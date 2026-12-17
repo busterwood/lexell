@@ -1187,6 +1187,19 @@ pub fn readFromFd(
     let cr3        = core.tcbPtr(idx)[0].regs.cr3
     let isNonBlock = (fe.flags & tcb.FD_FLAG_NONBLOCK) != 0
 
+    if fe.kind == tcb.FD_SOCKET {
+        let sIdx = int(fe.targetIdx)
+        match syscall_net.trySocketReadOrPark(core, pm, idx, sIdx, userVa, count, canPark && !isNonBlock) {
+            Some(res) {
+                if res == ~u64(10) || !core.net.hasRxOrEof(sIdx) {
+                    syscall_net.clearEpollEdgeBySock(core, pm, sIdx, 1)
+                }
+                return res
+            }
+            None      { arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core)) }
+        }
+    }
+
     if fe.kind == tcb.FD_PS2_RAW {
         let got = desktop_mod.ps2ReadToUser(core, pm, idx, userVa, count)
         if got != 0 { return got }
@@ -1325,19 +1338,6 @@ pub fn readFromFd(
         submitLexFsRead(core, txPeer, rxPeer, pm, idx, fd, fe, u64(fe.offset), userVa, count, true)
     }
 
-    if fe.kind == tcb.FD_SOCKET {
-        let sIdx = int(fe.targetIdx)
-        match syscall_net.trySocketReadOrPark(core, pm, idx, sIdx, userVa, count, canPark && !isNonBlock) {
-            Some(res) {
-                if res == ~u64(10) || !core.net.hasRxOrEof(sIdx) {
-                    syscall_net.clearEpollEdge(core, pm, fd, 1)
-                }
-                return res
-            }
-            None      { arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core)) }
-        }
-    }
-
     if fe.kind == tcb.FD_PTY_MASTER || fe.kind == tcb.FD_PTY_SLAVE {
         let isM = (fe.kind == tcb.FD_PTY_MASTER)
         let pIdx = int(fe.targetIdx)
@@ -1436,6 +1436,22 @@ pub fn writeToFd(
     let cr3        = core.tcbPtr(idx)[0].regs.cr3
     let isNonBlock = (fe.flags & tcb.FD_FLAG_NONBLOCK) != 0
 
+    if fe.kind == tcb.FD_SOCKET {
+        let sIdx = int(fe.targetIdx)
+        match syscall_net.trySocketWriteOrPark(core, pm, idx, sIdx, userVa, count, canPark && !isNonBlock) {
+            Some(res) {
+                if res == ~u64(10) || syscall_net.isSocketTxFull(core, sIdx) {
+                    syscall_net.clearEpollEdgeBySock(core, pm, sIdx, 4)
+                }
+                if core.proxyWaiterCount > 0 && res < 0xffff_ffff_ffff_f000 && res > 0 {
+                    proc.serviceProxyWaiters(core, txPeer, pm, core.ticks)
+                }
+                return res
+            }
+            None      { arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core)) }
+        }
+    }
+
     if fe.kind == tcb.FD_SERIAL {
         return writeUserBufToConsole(core, txPeer, pm, cr3, userVa, count)
     }
@@ -1504,22 +1520,6 @@ pub fn writeToFd(
     if fe.kind == tcb.FD_LEXFS_FILE {
         if !canPark { return 0 }
         submitLexFsWrite(core, txPeer, rxPeer, pm, idx, fd, fe, u64(fe.offset), userVa, count, true)
-    }
-
-    if fe.kind == tcb.FD_SOCKET {
-        let sIdx = int(fe.targetIdx)
-        match syscall_net.trySocketWriteOrPark(core, pm, idx, sIdx, userVa, count, canPark && !isNonBlock) {
-            Some(res) {
-                if res == ~u64(10) || syscall_net.isSocketTxFull(core, sIdx) {
-                    syscall_net.clearEpollEdge(core, pm, fd, 4)
-                }
-                if core.proxyWaiterCount > 0 && res < 0xffff_ffff_ffff_f000 && res > 0 {
-                    proc.serviceProxyWaiters(core, txPeer, pm, core.ticks)
-                }
-                return res
-            }
-            None      { arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core)) }
-        }
     }
 
     if fe.kind == tcb.FD_PTY_MASTER || fe.kind == tcb.FD_PTY_SLAVE {
@@ -2751,8 +2751,10 @@ pub fn sysBlkBatch(
     proc.resumeActiveSlot(core, idx)
 }
 
-fn wakeExpiredTimers(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, now: u64) {
-    timerfd.tickAll(core, arch.PhysMapper.new(core.hhdmBase), now)
+fn wakeExpiredTimers(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, now: u64, tickChanged: bool) {
+    if tickChanged {
+        timerfd.tickAll(core, arch.PhysMapper.new(core.hhdmBase), now)
+    }
     if !core.hasWaiters(tcb.WAIT_CAT_TIMER) { return }
     var nextI = core.nextWaitingSlot(0)
     while nextI >= 0 {
@@ -2760,7 +2762,12 @@ fn wakeExpiredTimers(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, now: 
         nextI = core.nextWaitingSlot(i + 1)
         match core.tcbPtr(i)[0].cont {
             tcb.SyscallCont.SleepUntil(wakeTick) {
-                if now >= wakeTick {
+                if (wakeTick >> 63) != 0 {
+                    let targetTsc = wakeTick & u64(0x7fff_ffff_ffff_ffff)
+                    if core.lastTsc >= targetTsc {
+                        core.wakeTask(i, u64(0))
+                    }
+                } else if now >= wakeTick {
                     core.wakeTask(i, u64(0))
                 }
             }
@@ -2881,8 +2888,9 @@ fn muxWakeDeadline(core: &tcb.CoreLocal, idx: int, nowMs: u64, dt: u64): u64 {
     return if dt != 0 && dt < pollAt { dt } else { pollAt }
 }
 
-fn computeEarliestWakeMs(core: &tcb.CoreLocal, nowMs: u64): u64 {
+fn computeEarliestWakeMs(core: &tcb.CoreLocal, nowMs: u64, outEarliestTsc: mut &u64): u64 {
     var earliest: u64 = 0
+    outEarliestTsc = 0
     for i in 0..core.tcbLoopEnd() {
         var isLive = false
         var isWaiting = false
@@ -2897,7 +2905,14 @@ fn computeEarliestWakeMs(core: &tcb.CoreLocal, nowMs: u64): u64 {
         if !isWaiting { continue }
         var cand: u64 = 0
         match core.tcbPtrRo(i)[0].cont {
-            tcb.SyscallCont.SleepUntil(wt) { cand = wt }
+            tcb.SyscallCont.SleepUntil(wt) {
+                if (wt >> 63) != 0 {
+                    let t = wt & u64(0x7fff_ffff_ffff_ffff)
+                    if outEarliestTsc == 0 || t < outEarliestTsc { outEarliestTsc = t }
+                } else {
+                    cand = wt
+                }
+            }
             tcb.SyscallCont.WaitFutex(_, dt, _, _) { cand = dt }
             tcb.SyscallCont.WaitPoll(_, _, dt) { cand = muxWakeDeadline(core, i, nowMs, dt) }
             tcb.SyscallCont.WaitEpoll(_, _, _, dt) { cand = dt }
@@ -2978,10 +2993,13 @@ pub fn anyInboundPending(core: &tcb.CoreLocal, rxPeer: &ring.SpscRing): bool {
     return false
 }
 
-fn programIdleTimer(core: mut &tcb.CoreLocal, curTick: u64, earliestMs: u64) {
+fn programIdleTimer(core: mut &tcb.CoreLocal, curTick: u64, earliestMs: u64, earliestTsc: u64) {
     if core.ticklessEnabled == 0 { return }
     if core.hasTscDeadline != 0 {
-        let targetTsc: u64 = if earliestMs == 0 { u64(0) } else { core.bootTsc + earliestMs * core.tscPerMs }
+        var targetTsc: u64 = if earliestMs == 0 { u64(0) } else { core.bootTsc + earliestMs * core.tscPerMs }
+        if earliestTsc != 0 && (targetTsc == 0 || earliestTsc < targetTsc) {
+            targetTsc = earliestTsc
+        }
         if targetTsc != core.armedDeadlineTsc {
             if targetTsc != 0 && core.armedDeadlineTsc != 0 && core.armedDeadlineTsc <= targetTsc {
                 return
@@ -3041,13 +3059,10 @@ fn serviceCoreIdlePoll(core: mut &tcb.CoreLocal, rxPeer: mut &ring.SpscRing, pm:
         arch.mfence()
     }
     let maxSpins: u32 = if isServiceCore {
-        if pollBlk || pollNvme { 3200 } else { 2400 }
+        if pollBlk || pollNvme || pollNet { 2400 } else { 900 }
     } else {
-        if pollBlk || pollNvme { 2400 } else { 1600 }
+        if pollBlk || pollNvme { 1200 } else { 600 }
     }
-    let budgetUs: u64 = if pollBlk || pollNvme { u64(35) } else { u64(25) }
-    let budgetTsc: u64 = if core.tscPerUs != 0 { core.tscPerUs * budgetUs } else { u64(0) }
-    let startTsc: u64 = if budgetTsc != 0 { arch.rdtsc() } else { u64(0) }
     var spins: u32 = 0
     var pollWork = false
     while spins < maxSpins {
@@ -3082,9 +3097,6 @@ fn serviceCoreIdlePoll(core: mut &tcb.CoreLocal, rxPeer: mut &ring.SpscRing, pm:
                 pollWork = true
                 break
             }
-        }
-        if budgetTsc != 0 && (spins & 31) == 31 && (arch.rdtsc() -% startTsc) >= budgetTsc {
-            break
         }
         arch.spinHint()
         spins += 1
@@ -3169,7 +3181,7 @@ pub fn scheduleNext(
         if core.net.ready && (core.net.activeCount > 0 || core.net.hasRxPending(pm)) {
             core.net.reclaimEthTx(pm)
             syscall_net.pollNetwork(core, pm)
-        } else if core.net.activeCount > 0 || core.net.epollNotifyCount > 0 {
+        } else if core.net.epollNotifyCount > 0 || core.net.epollNotifyOverflow != 0 || (core.net.activeCount > 0 && core.hasWaiters(tcb.WAIT_CAT_NET)) {
             syscall_net.pollNetwork(core, pm)
         }
         proc.drainUrgentTlb(core)
@@ -3198,9 +3210,11 @@ pub fn scheduleNext(
                 proc.wakeNativeRingOwnerIfParked(core)
             }
         }
-        if tickChanged {
-            wakeExpiredTimers(core, txPeer, curTick)
-            signals.checkAlarmTimers(core)
+        if tickChanged || core.hasWaiters(tcb.WAIT_CAT_TIMER) {
+            wakeExpiredTimers(core, txPeer, curTick, tickChanged)
+            if tickChanged {
+                signals.checkAlarmTimers(core)
+            }
         }
         serviceEventWaiters(core, txPeer, pm, curTick)
 
@@ -3252,9 +3266,10 @@ pub fn scheduleNext(
             None {
                 core.clearActiveSlot()
                 core.activeTcbPtr = 0
-                let earliestMs = computeEarliestWakeMs(core, curTick)
-                if earliestMs != 0 && earliestMs <= curTick {
-                    wakeExpiredTimers(core, txPeer, curTick)
+                var earliestTsc: u64 = 0
+                let earliestMs = computeEarliestWakeMs(core, curTick, mut &earliestTsc)
+                if (earliestMs != 0 && earliestMs <= curTick) || (earliestTsc != 0 && core.lastTsc >= earliestTsc) {
+                    wakeExpiredTimers(core, txPeer, curTick, tickChanged)
                     signals.checkAlarmTimers(core)
                     serviceEventWaiters(core, txPeer, pm, curTick)
                     proc.serviceProxyWaiters(core, txPeer, pm, curTick)
@@ -3283,7 +3298,7 @@ pub fn scheduleNext(
                     }
                     idlePollStreak = 0
                 }
-                programIdleTimer(core, curTick, earliestMs)
+                programIdleTimer(core, curTick, earliestMs, earliestTsc)
                 setInboundSleeping(core, rxPeer, 1)
                 if core.nativeRing.active {
                     let ctrl = pm.sliceMut[lexring.RingCtrlPage](core.nativeRing.ctrlPhys, 1)
@@ -3311,7 +3326,7 @@ pub fn scheduleNext(
                     core.lastTransitionTsc = sleepEnterTsc
                     core.busyTicks = core.busyTscTotal / core.tscPerMs
                 }
-                if core.hasMwait != 0 && (earliestMs == 0 || (earliestMs - curTick) * 1000 > 200) {
+                if core.hasMwait != 0 && earliestTsc == 0 && (earliestMs == 0 || (earliestMs - curTick) * 1000 > 200) {
                     if core.inboundPendingReady != 0 && core.hasPeers() {
                         core.mwaitAddr = arch.addrOf[byte](&core.peersRo()[0].inboundPending[0])
                         core.mwaitExpected = 0
