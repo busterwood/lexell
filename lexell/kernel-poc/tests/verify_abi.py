@@ -27,6 +27,7 @@ PROBE_LXL = """\
 import "./ring"
 import "./pmm"
 import "./tcb"
+import "./cold"
 import "./lexring"
 import "./virtio_blk"
 import "./wlm"
@@ -71,6 +72,7 @@ pub fn bspMain(
     ee: &tcb.EevdfEnt,
     cm: &tcb.CoreMask,
     cp: &tcb.CorePeerTable,
+    cs: &cold.CoreColdState,
     c01: &ring.PipeWriteCmd,
     c02: &ring.PipeAckCmd,
     c03: &ring.VqHandoffCmd,
@@ -104,7 +106,7 @@ pub fn bspMain(
         u64(n.qosClass) + o.tick + u64(p.writeSeq) +
         q.bar0Va + r.faultCount + u64(s.magic) + t.data + u.bufPhys +
         v.exitCode + w.vmcbPhys + x2.hostVmcbPhys + u64(y2.state) + u64(y3.vipIp) + u64(z2.size) + u64(sc.serviceId) +
-        ee.vruntime + cm.words[0] + u64(cp.apicIds[0]) +
+        ee.vruntime + cm.words[0] + u64(cp.apicIds[0]) + u64(cs.ffdc.writeSeq) +
         c01.physSrc + c02.coroPtr + c03.page0Phys + c04.handoffPhys +
         c07.physAddr + c08.physAddr + c09.physAddr1 + u64(c10.tcbIdx) + c11.physAddr2 +
         c12.physAddr + u64(c13.callerTcbIdx) + c14.physAddr2 + u64(c15.tcbIdx) +
@@ -362,7 +364,7 @@ ABI_SPECS = [
         "f_srat": 19200,
         "f_tlbReqVa": 21032,
     }),
-    ("CoreLocal", "tcb_CoreLocal", None, 65536, {
+    ("CoreLocal", "tcb_CoreLocal", None, 20480, {
         "f_ticks": 0,
         "f_kernelRsp": 8,
         "f_activeTcbPtr": 16,
@@ -434,6 +436,10 @@ ABI_SPECS = [
         "f_mountTablePhys": 1048,
         "f_pathScratchPhys": 1056,
         "f_lockedInoBloom": 1064,
+        "f_coldVa": 1096,
+    }),
+    ("CoreColdState", "cold_CoreColdState", None, 32768, {
+        "f_ffdc": 0,
     }),
     ("CoreLexFsCache", "lexfs_CoreLexFsCache", 320, 320, {
         "f_seq": 0,
@@ -659,8 +665,75 @@ def verify_assembly_constants() -> None:
             raise RuntimeError(f"boot/boot.S missing {req_label}")
 
 
+def verify_import_graph() -> None:
+    """Section 4 guardrail: enforce strictly acyclic kernel/*.lxl import DAG and tier boundaries."""
+    kdir = KERNEL_POC / "kernel"
+    graph: dict[str, list[str]] = {}
+    for p in sorted(kdir.glob("*.lxl")):
+        txt = p.read_text()
+        imps = re.findall(r'^import\s+"\./([A-Za-z0-9_]+)"', txt, re.M)
+        graph[p.stem] = imps
+
+    # 1. Verify strict DAG (0 cycles) via Kahn's algorithm.
+    indeg = {m: 0 for m in graph}
+    rev: dict[str, list[str]] = {m: [] for m in graph}
+    for m, imps in graph.items():
+        for dep in imps:
+            if dep not in graph:
+                raise RuntimeError(f"Import graph error: {m}.lxl imports missing module ./{dep}")
+            indeg[m] += 1
+            rev[dep].append(m)
+    ready = sorted(m for m, d in indeg.items() if d == 0)
+    visited = 0
+    while ready:
+        cur = ready.pop(0)
+        visited += 1
+        for nxt in rev[cur]:
+            indeg[nxt] -= 1
+            if indeg[nxt] == 0:
+                ready.append(nxt)
+        ready.sort()
+    if visited != len(graph):
+        cyc = sorted(m for m, d in indeg.items() if d > 0)
+        raise RuntimeError(f"Import graph cycle detected among kernel modules: {cyc}")
+
+    # 2. Prevent tcb.lxl fan-in regressions (cold/device structs must live in cold.lxl).
+    tcb_imps = set(graph.get("tcb", []))
+    if len(tcb_imps) > 10:
+        raise RuntimeError(f"tcb.lxl import fan-in regression: {len(tcb_imps)} > 10 ({sorted(tcb_imps)})")
+    forbidden_tcb = {"ffdc", "vfio", "iommu", "nvme", "virtio_blk", "cold", "proc", "sched", "syscall", "fdops"}
+    bad_tcb = sorted(tcb_imps & forbidden_tcb)
+    if bad_tcb:
+        raise RuntimeError(f"tcb.lxl must not import cold/upper modules: {bad_tcb}")
+
+    # 3. Leaf/device/substrate tier must never import CoreLocal/cold or upper kernel orchestration.
+    lower_tier = {
+        "pmm", "vm", "vm_ept", "uart", "wlm", "ffdc", "ring", "acpi",
+        "iommu", "vfio", "nvme", "virtio_blk", "virtio_net", "net",
+        "pipe", "vfs", "lexfs", "lexring", "elf", "uaccess", "shmpin",
+    }
+    upper_tier = {
+        "tcb", "cold", "proc", "sched", "syscall", "syscall_net",
+        "fdops", "boot", "desktop_mod", "virt_mod", "hotswap", "procfs",
+    }
+    for m in sorted(lower_tier):
+        if m in graph:
+            bad = sorted(set(graph[m]) & upper_tier)
+            if bad:
+                raise RuntimeError(f"Module tier violation: lower-tier {m}.lxl imports {bad}")
+
+    # 4. cold.lxl must remain strictly below desktop/orchestration modules.
+    cold_forbidden = {"proc", "sched", "syscall", "syscall_net", "fdops", "boot", "desktop_mod", "virt_mod", "fb", "lpar", "ps2"}
+    bad_cold = sorted(set(graph.get("cold", [])) & cold_forbidden)
+    if bad_cold:
+        raise RuntimeError(f"Module tier violation: cold.lxl imports upper-tier {bad_cold}")
+
+    print(f"PASS import-graph DAG ({len(graph)} modules, 0 cycles, tcb fan-in={len(tcb_imps)} <= 10, tier boundaries clean)")
+
+
 def main() -> int:
     verify_assembly_constants()
+    verify_import_graph()
     lib_dir = KERNEL_POC / "lib"
 
     with tempfile.TemporaryDirectory(prefix="lxl-abi-verify-") as tmp:
@@ -704,8 +777,8 @@ def main() -> int:
                     f'"{label}.{field} offset mismatch");'
                 )
 
-        # Task A3: verify zero raw function pointers or closures inside CoreLocal or VFS/FD state structs
-        for suffix in ("tcb_CoreLocal", "tcb_Tcb", "tcb_FdEntry", "vfs_CoreVfs", "vfs_VfsNode"):
+        # Task A3: verify zero raw function pointers or closures inside CoreLocal, CoreColdState, or VFS/FD state structs
+        for suffix in ("tcb_CoreLocal", "cold_CoreColdState", "tcb_Tcb", "tcb_FdEntry", "vfs_CoreVfs", "vfs_VfsNode"):
             m_struct = re.search(
                 rf"\bstruct\s+S\d+_{re.escape(suffix)}\s*\{{(.*?)\}};",
                 c_src,

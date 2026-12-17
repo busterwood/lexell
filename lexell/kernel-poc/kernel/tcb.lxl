@@ -3,18 +3,13 @@ import "arch"
 import "./pmm"
 import "./ring"
 import "./uart"
-import "./virtio_blk"
 import "./lexring"
 import "./pipe"
 import "./vfs"
 import "./lexfs"
 import "./net"
 import "./wlm"
-import "./ffdc"
-import "./nvme"
 import "./acpi"
-import "./iommu"
-import "./vfio"
 
 pub const MAX_FB_HEADS: int = 4
 pub const LEXLINK_MAX_HEADS: int = 4
@@ -95,17 +90,25 @@ pub const CORE_SCHEMA_V3: u32 = 3
 pub const MAX_CORES = 255
 pub const PEER_TABLE_STRIDE: u64 = 24576
 pub const CORE_ARENA_STRIDE: u64 = 262144
+pub const CORE_COLD_OFFSET: u64  = 32768
+pub const CORE_COLD_SIZE: u64    = 32768
 
-// Per-core 9-page pathScratchPhys ownership map (each slot = 4096 B):
-//   0 (SCRATCH_PATH_A)       : Primary normalized/resolved path output / CWD buffer
-//   1 (SCRATCH_PATH_B)       : Secondary path buffer (rename new, symlink target, relBuf)
-//   2 (SCRATCH_PATH_RAW)     : Raw user path input / execPathBuf
-//   3 (SCRATCH_RESOLVE_NORM) : resolveUserPath pre-symlink normalization / interp scratch
-//   4 (SCRATCH_RESOLVE_CWD)  : resolveUserPath CWD lookup / outPath
+// LOCK-FREE INVARIANT (5/5): Per-core 9-page pathScratchPhys ownership contract.
+// Disjoint per-core HHDM pages carved once at boot (0 PMM debt, 0 cross-core sharing);
+// because Ring-0 runs single-stack non-preemptible per core, slot ownership is strictly
+// scoped to the active syscall/dispatch call chain — NEVER reuse a slot across a callee
+// that also uses it:
+//   0 (SCRATCH_PATH_A)       : Primary normalized/resolved path output / CWD buffer (callers of resolveUserPath)
+//   1 (SCRATCH_PATH_B)       : Secondary path buffer (rename new, symlink target, relBuf, readlink)
+//   2 (SCRATCH_PATH_RAW)     : Raw user path input / execPathBuf (syscall -> fdops -> proc)
+//   3 (SCRATCH_RESOLVE_NORM) : resolveUserPath pre-symlink normalization / execve interp scratch
+//   4 (SCRATCH_RESOLVE_CWD)  : resolveUserPath CWD lookup / outPath (owned inside resolveUserPath)
 //   5 (SCRATCH_SYMLINK_A)    : vfs.resolvePath symlink scratch / LexFS SHM bounce page
-//   6 (SCRATCH_SYMLINK_B)    : vfs.resolvePath secondary symlink scratch
-//   7 (SCRATCH_IO_BOUNCE)    : Kernel I/O bounce / DMA run-phys scratch
-//   8 (SCRATCH_LEXFS_REQ)    : Temporary LexFsReq (+0..+639) + MountEntry (+1024)
+//   6 (SCRATCH_SYMLINK_B)    : vfs.resolvePath secondary symlink scratch (must not alias slot 5)
+//   7 (SCRATCH_IO_BOUNCE)    : Kernel I/O bounce / DMA run-phys scratch (read/write/preadv/pwritev)
+//   8 (SCRATCH_LEXFS_REQ)    : Temporary LexFsReq (+0..+639) + MountEntry (+1024, SCRATCH_MOUNT_OFF)
+// Invariant: any helper taking a scratch buffer must either receive a caller-owned slice
+// or use a slot strictly disjoint from its callers' live slots; never park across a slot.
 pub const SCRATCH_PATH_A: int       = 0
 pub const SCRATCH_PATH_B: int       = 1
 pub const SCRATCH_PATH_RAW: int     = 2
@@ -657,7 +660,21 @@ pub type EevdfEnt = extern value record {
     pub donatedLeaseTicks: u16 // +30 (0 = persistent/none; >0 = remaining lease ticks)
 }
 
-// Prefix offsets +0..+79 MUST match trap.S `.equ CL_*` constants!
+// LOCK-FREE INVARIANT (1/5): CoreLocal Page-0 ABI & FRR inCommitSection contract.
+// 1. Single-core ownership: Core k is the SOLE writer of CoreLocal(k) (zero LOCK/xchg).
+//    Remote cores may only load-acquire immutable/seqlock/monotonic counters via remoteCoreRo(k).
+// 2. Page-0 hot prefix (+0..+1023 B):
+//    - +0..+423 B is ABI-frozen across boot.S, trap.S, and hotswap_v2.S (CORE_SCHEMA_V3).
+//    - ALL boot.S / trap.S CL_* offsets MUST remain < 1024 B (enforced by verify_abi.py).
+//    - CoreLexFsCache sits at 64B-aligned +640 so AP seqlock reads hit 1 cache line.
+//    - Low-frequency device/error/display/pipe-overflow state lives in CoreColdState at
+//      core.coldVa (CoreLocal + CORE_COLD_OFFSET) to keep CoreLocal <= 20 KiB.
+// 3. FRR soft-trap recovery (inCommitSection @ +149, inRecovery @ +148):
+//    - rt_kernel_panic recovers a task-context kernel soft-trap ONLY when schemaVersion==3,
+//      activeIdx!=0xff, inRecovery==0; onUserFault checks inCommitSection:
+//      * inCommitSection == 0: kill/recover faulting task, keep core & peers alive.
+//      * inCommitSection != 0: core was mutating PMM/VFS/VFIO/page-table invariants — halt
+//        instead of resuming corrupt state. Always bracket commit sections symmetrically.
 pub type CoreLocal = extern value record {
     pub ticks: u64             // +0  : CL_TICKS
     pub kernelRsp: u64         // +8  : CL_KERNEL_RSP
@@ -773,6 +790,7 @@ pub type CoreLocal = extern value record {
     pub schedQueuesPhys: u64       // +1072
     pub extraSvcDirPhys: u64       // +1080
     pub usablePhysLenBytes: u64    // +1088
+    pub coldVa: u64                // +1096 (per-core CoreColdState at CoreLocal + CORE_COLD_OFFSET)
     pub mod0Vaddr: u64
     pub mod0Size: u64
     pub mod1Vaddr: u64
@@ -792,15 +810,8 @@ pub type CoreLocal = extern value record {
     pub lastBatchRunTick: u64
     pub lastMaintTick: u64
 
-    pub ttyRxHead: u32
-    pub ttyRxTail: u32
-    pub ttyLineCount: u32
-    pub interactiveMode: bool
-    pub ttyRxBuf: [256]byte
-
     pub serial: uart.Uart16550
     pub pool: pmm.FramePool
-    pub blkQueue: virtio_blk.CoreBlkQueue
     pub nativeRing: lexring.AttachedNativeRing
     pub pipes: [16]pipe.CorePipe
     pub vfs: vfs.CoreVfs
@@ -818,13 +829,7 @@ pub type CoreLocal = extern value record {
     pub sockEpollExtraPad: u16
     pub sockEpollExtraPhys: u64
     pub eventfds: [32]EventFdSlot
-    pub ffdc: ffdc.FfdcRing
-    pub nvme: nvme.CoreNvme
-    pub fb: CoreFb
     pub dynArenaBase: u64
-    pub acpi: acpi.AcpiInfo
-    pub iommu: iommu.CoreIommu
-    pub vfio: vfio.CoreVfio
     pub busyTicks: u64
     pub idleTicks: u64
     pub idleWakeups: u64
@@ -847,13 +852,11 @@ pub type CoreLocal = extern value record {
     pub hasRdseed: byte
     pub hasPge: byte
     pub padSec: [3]byte
-    pub blkQueueB: virtio_blk.CoreBlkQueue
     pub hvKind: byte
     pub pvclockActive: byte
     pub virtioRngReady: byte
     pub netMqPairs: byte
-    pub hostnameLen: byte
-    pub padCloud: [3]byte
+    pub padCloud: [4]byte
     pub kvmFeatures: u32
     pub pvclockVcpuVa: u64
     pub pvclockWallVa: u64
@@ -861,7 +864,6 @@ pub type CoreLocal = extern value record {
     pub lastPvclockNs: u64
     pub pvclockVcpuBuf: [64]byte
     pub pvclockWallBuf: [32]byte
-    pub hostname: [64]byte
     pub ptyTablePhys: u64
     pub lexVmHsavePhys: u64
     pub svmCapable: byte
@@ -911,11 +913,6 @@ pub type CoreLocal = extern value record {
     pub l3Group: u16
     pub numaNodeCount: u16
     pub padNuma: u16
-    pub ps2: CorePs2
-    pub fbCount: u32
-    pub padFbHeads: u32
-    pub fbHeads: [4]FbHead
-    pub lpar: CoreLpar
     pub vdsoVvarPhys: u64
     pub vdsoCodePhys: u64
     pub nextExecCore: byte
