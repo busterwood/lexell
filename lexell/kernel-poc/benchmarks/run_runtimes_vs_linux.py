@@ -5,11 +5,11 @@ Compares LexellKernel (LexKernel) against host Linux (vmlinuz) on identical
 QEMU/KVM virtual hardware and identical ext4 disk images across 8 unmodified
 production runtimes:
 
-  1. go127       - Go 1.27.4 net/http server + concurrent client (500 reqs)
+  1. go127       - Go 1.27.4 net/http server + concurrent client (25,000 reqs)
   2. postgres18  - PostgreSQL 18.7 initdb + multi-process postgres + psql ACID txns on ext4
-  3. node26      - Node.js v26.14 V8 JIT + libuv + HTTP + SHA-256 + fs.promises on ext4
-  4. rust_tokio  - Rust tokio + axum + rustls TLS 1.3 (500 reqs) + ext4 + LexDB
-  5. ruby34_yjit - Ruby 3.4 --yjit + OpenSSL TLS 1.3 (200 reqs) + ext4 flock
+  3. node26      - Node.js v26.14 V8 JIT + libuv + HTTP (2,500 JIT + 500 SHA-256 fs.promises) on ext4
+  4. rust_tokio  - Rust tokio + axum + rustls TLS 1.3 (1,000 reqs) + ext4 + LexDB
+  5. ruby34_yjit - Ruby 3.4 --yjit + OpenSSL TLS 1.3 (800 reqs) + ext4 flock
   6. python314   - Python 3.14.10 asyncio + OpenSSL 3.5 TLS 1.3 + sqlite3 (200 reqs)
   7. openjdk21   - OpenJDK 21 LTS HotSpot C1/C2 + G1GC + Virtual Threads + 1,000 reqs + 240 NPE SIGSEGV + LexDB
   8. dotnet10    - .NET 10.0.14 CoreCLR + RyuJIT + Server GC + ASP.NET Core Kestrel 1,000 reqs + 50 ext4 ops
@@ -65,11 +65,11 @@ ALL_BENCHES = (
 )
 
 BENCH_LABELS = {
-    "go127": "Go 1.27.4 (`net/http` 500 reqs)",
+    "go127": "Go 1.27.4 (`net/http` 25,000 reqs)",
     "postgres18": "PostgreSQL 18.7 (`initdb` + ACID SQL)",
-    "node26": "Node.js v26.14 (V8 JIT + `fs.promises`)",
-    "rust_tokio": "Rust (`tokio` + `axum` + `rustls` TLS 1.3 + `LexDB`)",
-    "ruby34_yjit": "Ruby 3.4 `--yjit` (200 HTTP/TLS 1.3 + `flock`)",
+    "node26": "Node.js v26.14 (2,500 V8 JIT + 500 `fs.promises`)",
+    "rust_tokio": "Rust (`tokio` + `axum` + `rustls` 1,000 reqs + `LexDB`)",
+    "ruby34_yjit": "Ruby 3.4 `--yjit` (800 HTTP/TLS 1.3 + `flock`)",
     "python314": "Python 3.14.10 (`asyncio` + TLS 1.3 + `sqlite3`)",
     "openjdk21": "OpenJDK 21 LTS (G1GC + VThreads + 1,000 reqs + NPE)",
     "dotnet10": ".NET 10.0.14 (Kestrel + Server GC + 1,000 reqs)",
@@ -149,7 +149,7 @@ func main() {
 	}
 
 	const (
-		totalReqs   = 500
+		totalReqs   = 25000
 		concurrency = 12
 		expectedSum = 2870 // sum(i*i for i in 1..20)
 	)
@@ -358,10 +358,10 @@ async function main() {
     }
   };
 
-  // Warmup + 40 concurrent V8 JIT invocations (4 workers)
+  // Warmup + 2499 concurrent V8 JIT invocations (4 workers) = 2500 total /jit requests
   await runJit();
   let nextIdx = 0;
-  const jitTotal = 40;
+  const jitTotal = 2499;
   const workers = Array.from({ length: 4 }, async () => {
     while (true) {
       const cur = nextIdx++;
@@ -371,10 +371,11 @@ async function main() {
   });
   await Promise.all(workers);
 
-  // 10 sequential /hash requests exercising fs.promises write/read/unlink + SHA-256 on ext4
+  // 500 sequential /hash requests exercising fs.promises write/read/unlink + SHA-256 on ext4
+  const hashTotal = 500;
   const payload = Buffer.from('lexell-node26-v8-libuv-fspromises-sha256-payload-0123456789abcdef-'.repeat(96));
   const expSha = crypto.createHash('sha256').update(payload).digest('hex');
-  for (let i = 0; i < 10; i++) {
+  for (let i = 0; i < hashTotal; i++) {
     const r = await httpReq('POST', '/hash', payload);
     if (r.status !== 200 || r.json.len !== payload.length || r.json.sha256 !== expSha) {
       throw new Error(`bad /hash[${i}] response: ` + JSON.stringify(r));
@@ -387,7 +388,7 @@ async function main() {
   }
 
   agent.destroy();
-  process.stdout.write(`[node_client] NODE26_BENCH_CLIENT_PASS jit=${jitTotal + 1} hash=10 version=${health.node_version}\n`);
+  process.stdout.write(`[node_client] NODE26_BENCH_CLIENT_PASS jit=${jitTotal + 1} hash=${hashTotal} version=${health.node_version}\n`);
 }
 
 main().catch((err) => {
@@ -835,7 +836,7 @@ static int run_bench(void) {
     }
 
     double t1 = mono_ms();
-    emit_pass("go127", t1 - t0, "reqs=500");
+    emit_pass("go127", t1 - t0, "reqs=25000");
     return 0;
 }
 #endif
@@ -1113,7 +1114,7 @@ static int run_bench(void) {
     if (g_is_linux) sync();
 
     double t1 = mono_ms();
-    emit_pass("node26", t1 - t0, "jit=41,hash=10");
+    emit_pass("node26", t1 - t0, "jit=2500,hash=500");
     return 0;
 }
 #endif
@@ -1155,6 +1156,7 @@ static char *const RUST_ENVP[] = {
     "HOME=/tmp",
     "LD_LIBRARY_PATH=/usr/lib:/lib",
     "TOKIO_WORKERS=6",
+    "RUST_BENCH_REQS=1000",
     "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt",
     NULL
 };
@@ -1222,7 +1224,7 @@ static int run_bench(void) {
     if (g_is_linux) sync();
 
     double t1 = mono_ms();
-    emit_pass("rust_tokio", t1 - t0, "reqs=500,tls13=250,lexdb=51");
+    emit_pass("rust_tokio", t1 - t0, "reqs=1000,tls13=500,lexdb=101");
     return 0;
 }
 #endif
@@ -1236,6 +1238,7 @@ static char *const RUBY_ENVP[] = {
     "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt",
     "RUBY_WORKERS=8",
     "RUBY_CLIENT_CONCURRENCY=10",
+    "RUBY_BENCH_REQS=800",
     NULL
 };
 
@@ -1286,7 +1289,7 @@ static int run_bench(void) {
     if (g_is_linux) sync();
 
     double t1 = mono_ms();
-    emit_pass("ruby34_yjit", t1 - t0, "reqs=200,tls13=100,yjit=1");
+    emit_pass("ruby34_yjit", t1 - t0, "reqs=800,tls13=400,yjit=1");
     return 0;
 }
 #endif
@@ -1694,7 +1697,7 @@ def build_go127_bundle(work_dir: Path, kernel_elf: Path, lexfsd_elf: Path, launc
         lex_iso=lex_iso,
         linux_initrd=linux_initrd,
         required_markers=(
-            "GO127_BENCH_CLIENT_PASS total=500 ok=500",
+            "GO127_BENCH_CLIENT_PASS total=25000 ok=25000",
             "[go_server] shutdown complete",
         ),
     )
@@ -1849,7 +1852,7 @@ def build_node26_bundle(work_dir: Path, kernel_elf: Path, lexfsd_elf: Path, laun
         lex_iso=lex_iso,
         linux_initrd=linux_initrd,
         required_markers=(
-            "NODE26_BENCH_CLIENT_PASS jit=41 hash=10",
+            "NODE26_BENCH_CLIENT_PASS jit=2500 hash=500",
             "[node_server] shutdown complete",
         ),
     )
@@ -1915,7 +1918,7 @@ def build_rust_tokio_bundle(
         lex_iso=lex_iso,
         linux_initrd=linux_initrd,
         required_markers=(
-            "GATE64_RUST_CLIENT_PASS total=500 ok=500 http=250 https_tls13=250",
+            "GATE64_RUST_CLIENT_PASS total=1000 ok=1000 http=500 https_tls13=500",
             "[rust_tokio_srv] clean shutdown",
         ),
     )
@@ -1947,7 +1950,7 @@ def build_ruby34_bundle(work_dir: Path, kernel_elf: Path, lexfsd_elf: Path, laun
         lex_iso=lex_iso,
         linux_initrd=linux_initrd,
         required_markers=(
-            "GATE65A_RUBY_CLIENT_PASS total=200 ok=200 http=100 https_tls13=100 flock=50 yjit_enabled=true",
+            "GATE65A_RUBY_CLIENT_PASS total=800 ok=800 http=400 https_tls13=400 flock=200 yjit_enabled=true",
             "[ruby_yjit_srv] clean shutdown",
         ),
     )

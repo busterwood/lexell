@@ -375,10 +375,15 @@ def run_client
 
   wait_for_servers(tls_ctx)
 
-  # 200 concurrent requests: 100 HTTP + 100 TLS 1.3 HTTPS
-  # Mix: 100 /health (50 HTTP + 50 HTTPS), 50 /compute (25 HTTP + 25 HTTPS), 50 POST /flock (25 HTTP + 25 HTTPS)
+  req_env = ENV["RUBY_BENCH_REQS"].to_i
+  total_reqs = (req_env >= 4 && (req_env % 4) == 0) ? req_env : 200
+  half_reqs = total_reqs / 2
+  flock_exp = total_reqs / 4
+
+  # total_reqs concurrent requests: half HTTP + half TLS 1.3 HTTPS
+  # Mix: 50% /health, 25% /compute, 25% POST /flock
   jobs = Queue.new
-  200.times do |i|
+  total_reqs.times do |i|
     use_tls = (i % 2) == 1
     kind = i % 4
     case kind
@@ -435,11 +440,11 @@ def run_client
 
   threads.each(&:join)
 
-  raise "Load test errors (ok=#{ok_count}/200): #{errors.first(5).join('; ')}" unless errors.empty? && ok_count == 200 && http_ok == 100 && https_ok == 100
+  raise "Load test errors (ok=#{ok_count}/#{total_reqs}): #{errors.first(5).join('; ')}" unless errors.empty? && ok_count == total_reqs && http_ok == half_reqs && https_ok == half_reqs
 
-  # Verify exact flock counter == 50
+  # Verify exact flock counter == flock_exp
   st_fl, fl_data, _ = send_request("GET", "/flock", use_tls: true, tls_ctx: tls_ctx)
-  raise "GET /flock failed status=#{st_fl} data=#{fl_data.inspect}" unless st_fl == 200 && fl_data["counter"] == 50
+  raise "GET /flock failed status=#{st_fl} data=#{fl_data.inspect}" unless st_fl == 200 && fl_data["counter"] == flock_exp
 
   # Verify YJIT stats on server
   st_yj, yj, _ = send_request("GET", "/yjit", use_tls: true, tls_ctx: tls_ctx)
@@ -455,7 +460,7 @@ def run_client
   raise "POST /shutdown failed status=#{st_sd}" unless st_sd == 200
 
   puts(
-    "[ruby_yjit_client] GATE65A_RUBY_CLIENT_PASS total=200 ok=#{ok_count} http=#{http_ok} https_tls13=#{https_ok} " \
+    "[ruby_yjit_client] GATE65A_RUBY_CLIENT_PASS total=#{total_reqs} ok=#{ok_count} http=#{http_ok} https_tls13=#{https_ok} " \
     "flock=#{fl_data['counter']} yjit_enabled=#{yj['enabled']} compiled_iseq=#{yj['compiled_iseq_count']} " \
     "compiled_block=#{yj['compiled_block_count']} inline_code_size=#{yj['inline_code_size']} " \
     "yjit_insns=#{yj['yjit_insns_count']} distinct_tids=#{yj['distinct_tids']}"

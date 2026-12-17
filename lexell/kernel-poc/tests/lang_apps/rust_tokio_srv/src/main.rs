@@ -590,18 +590,30 @@ async fn run_client() -> Result<(), String> {
         .with_no_client_auth();
     let tls_conn = TlsConnector::from(Arc::new(client_cfg));
 
-    wait_for_server(&tls_conn).await?;
-    println!("[rust_tokio_client] server ready (ca_certs={ca_certs_loaded}), starting 500 concurrent requests...");
+    let total_reqs: usize = std::env::var("RUST_BENCH_REQS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&n| n >= 20 && n % 20 == 0)
+        .unwrap_or(500);
+    let half_reqs = total_reqs / 2;
+    let fs_ops_exp = (total_reqs / 10) as u64;
+    let db_ops_exp = (total_reqs / 10 + 1) as u64;
+    let db_sum_exp = db_ops_exp * 10;
+    let health_min = ((total_reqs * 4) / 5) as u64;
+    let prog_step = if total_reqs >= 1000 { 200 } else { 100 };
 
-    // Build 500 concurrent requests: 250 HTTP + 250 TLS 1.3
-    // Mix: 200+200 /health, 25+25 /fs, 25+25 /db
+    wait_for_server(&tls_conn).await?;
+    println!("[rust_tokio_client] server ready (ca_certs={ca_certs_loaded}), starting {total_reqs} concurrent requests...");
+
+    // Build total_reqs concurrent requests: half HTTP + half TLS 1.3
+    // Mix: 80% /health, 10% /fs, 10% /db
     let sem = Arc::new(Semaphore::new(24));
     let mut set: JoinSet<Result<(), String>> = JoinSet::new();
 
     let mut ok_count = 0usize;
     let mut err_msgs: Vec<String> = Vec::new();
 
-    for i in 0..500usize {
+    for i in 0..total_reqs {
         let kind = i % 10; // 0..7 => /health (400), 8 => /fs (50), 9 => /db (50)
         let use_tls = if kind >= 8 { ((i / 10) % 2) == 1 } else { (i % 2) == 1 };
         let permit = sem.clone().acquire_owned().await.map_err(|e| format!("sem: {e}"))?;
@@ -663,17 +675,17 @@ async fn run_client() -> Result<(), String> {
         match res {
             Ok(Ok(())) => {
                 ok_count += 1;
-                if ok_count % 100 == 0 {
-                    println!("[rust_tokio_client] progress ok={ok_count}/500");
+                if ok_count % prog_step == 0 {
+                    println!("[rust_tokio_client] progress ok={ok_count}/{total_reqs}");
                 }
             }
             Ok(Err(e)) => err_msgs.push(e),
             Err(e) => err_msgs.push(format!("join error: {e}")),
         }
     }
-    if !err_msgs.is_empty() || ok_count != 500 {
+    if !err_msgs.is_empty() || ok_count != total_reqs {
         return Err(format!(
-            "load test failures: ok={ok_count}/500 errs={}",
+            "load test failures: ok={ok_count}/{total_reqs} errs={}",
             err_msgs.into_iter().take(5).collect::<Vec<_>>().join("; ")
         ));
     }
@@ -685,9 +697,11 @@ async fn run_client() -> Result<(), String> {
         return Err(format!("final GET /db status={db_st}"));
     }
     let final_db: DbResp = serde_json::from_slice(&db_body).map_err(|e| format!("final db json: {e}"))?;
-    if final_db.count != "51" || final_db.sum != "510" {
+    let exp_db_cnt_s = db_ops_exp.to_string();
+    let exp_db_sum_s = db_sum_exp.to_string();
+    if final_db.count != exp_db_cnt_s || final_db.sum != exp_db_sum_s {
         return Err(format!(
-            "final /db mismatch: got count={} sum={}, expected count=51 sum=510",
+            "final /db mismatch: got count={} sum={}, expected count={db_ops_exp} sum={db_sum_exp}",
             final_db.count, final_db.sum
         ));
     }
@@ -700,7 +714,7 @@ async fn run_client() -> Result<(), String> {
     if stats.cpus.len() < 3 {
         return Err(format!("expected >= 3 distinct CPUs, got {:?}", stats.cpus));
     }
-    if stats.fs_ops != 50 || stats.db_ops != 51 || stats.counter < 400 {
+    if stats.fs_ops != fs_ops_exp || stats.db_ops != db_ops_exp || stats.counter < health_min {
         return Err(format!(
             "unexpected stats: counter={} fs_ops={} db_ops={}",
             stats.counter, stats.fs_ops, stats.db_ops
@@ -713,8 +727,12 @@ async fn run_client() -> Result<(), String> {
     }
 
     println!(
-        "[rust_tokio_client] GATE64_RUST_CLIENT_PASS total=500 ok=500 http=250 https_tls13=250 \
+        "[rust_tokio_client] GATE64_RUST_CLIENT_PASS total={} ok={} http={} https_tls13={} \
          ca_certs={} fs_ops={} db_ops={} db_final={}/{} distinct_cpus={} distinct_tids={} cpus={:?}",
+        total_reqs,
+        ok_count,
+        half_reqs,
+        half_reqs,
         ca_certs_loaded,
         stats.fs_ops,
         stats.db_ops,
