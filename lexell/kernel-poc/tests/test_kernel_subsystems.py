@@ -1707,6 +1707,7 @@ fn bspMain(
     if step == 33 { return runStep33(core0, pm) }
     if step == 34 { return runStep34(core0, pm) }
     if step == 35 { return runStep35(core0, pm) }
+    if step == 36 { return runStep36(core0, core1, pm, rep) }
 
     return 999
 }
@@ -4490,6 +4491,615 @@ fn runStep35(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
     if leakCheck != baseline { return 3591 }
     return 0
 }
+
+// =========================================================================
+// Step 36: Stage 4 RFC 6298 RTT/RTO + Integer-Only CUBIC (RFC 8312/9438) +
+//          Deterministic 2-CoreNet WAN Simulator (20-tick RTT, loss & reorder)
+// =========================================================================
+
+fn s36TestIcbrt(): i32 {
+    if net.icbrt64(0) != 0 { return 3601 }
+    if net.icbrt64(1) != 1 { return 3602 }
+    if net.icbrt64(7) != 1 { return 3603 }
+    if net.icbrt64(8) != 2 { return 3604 }
+    if net.icbrt64(26) != 2 { return 3605 }
+    if net.icbrt64(27) != 3 { return 3606 }
+    if net.icbrt64(1000) != 10 { return 3607 }
+    if net.icbrt64(1_000_000_000) != 1000 { return 3608 }
+    if net.icbrt64(1_000_000_000_000_000) != 100_000 { return 3609 }
+    // 2^60 = (2^20)^3 = 1048576^3
+    let p60 = u64(1) << 60
+    if net.icbrt64(p60) != u32(1048576) { return 3610 }
+    if net.icbrt64(p60 - u64(1)) != u32(1048575) { return 3611 }
+    // CUBIC K for deltaSegs=30: cbrt(30 * 2.5e9) = cbrt(75e9) == 4217
+    if net.icbrt64(u64(75_000_000_000)) != u32(4217) { return 3612 }
+    return 0
+}
+
+fn s36TestCubicCurve(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
+    // Deterministic RFC 8312/9438 CUBIC curve test:
+    // IW10 -> Slow Start -> Loss (0.70*Wmax) -> Concave (t < K) -> Plateau (t == K) -> Convex (t > K past Wmax!)
+    let s = core0.net.allocSocket(mut &core0.pool, pm)
+    if s < 0 { return 3670 }
+    if core0.net.setSockBufSize(mut &core0.pool, pm, s, true, 262144) != 0 { return 3671 }
+    core0.net.initCubicState(s, false)
+    let mss: u32 = 1400
+    core0.net.sockExtPtr(s)[0].peerMss = u16(1400)
+    core0.net.sockExtPtr(s)[0].minRttUs = u32(20000) // 20 ms
+    if core0.net.sockExtPtrRo(s)[0].cwnd != u32(14000) { return 3672 } // IW10
+
+    // Slow start growth up to 100 MSS (140,000 B)
+    core0.net.tick = u32(100)
+    for _i in 0..90 {
+        core0.net.onCubicAck(s, mss, mss)
+    }
+    let wmaxPre = core0.net.sockExtPtrRo(s)[0].cwnd
+    if wmaxPre != u32(140000) { return 3673 }
+
+    // 1st loss -> beta = 717/1024 (~0.70 * 140000 = 98027 B)
+    core0.net.onCubicLoss(s, mss, false)
+    let cwndLoss = core0.net.sockExtPtrRo(s)[0].cwnd
+    let wmax1    = core0.net.sockExtPtrRo(s)[0].cubicWmax
+    if wmax1 != u32(140000) || cwndLoss < u32(97000) || cwndLoss > u32(99000) { return 3674 }
+
+    // Start epoch at t=100; advance to t = K/2 (~2100 ms): concave rise toward Wmax
+    core0.net.onCubicAck(s, mss, mss)
+    let kTicks = core0.net.sockExtPtrRo(s)[0].cubicK
+    if kTicks < u32(4100) || kTicks > u32(4350) { return 3675 } // ~4217 ms
+
+    core0.net.tick = u32(100) +% (kTicks >> 1)
+    for _c in 0..80 { core0.net.onCubicAck(s, mss, mss) }
+    let cwndConcave = core0.net.sockExtPtrRo(s)[0].cwnd
+    if cwndConcave <= cwndLoss + u32(15000) || cwndConcave >= wmax1 { return 3676 }
+
+    // Advance past K (t = K + 3000 ms): convex probing MUST push cwnd PAST Wmax (140,000 B)!
+    core0.net.tick = u32(100) +% kTicks +% u32(3000)
+    for _x in 0..200 { core0.net.onCubicAck(s, mss, mss) }
+    let cwndConvex = core0.net.sockExtPtrRo(s)[0].cwnd
+    if cwndConvex <= wmax1 + u32(4000) { return 3677 }
+
+    // Fast convergence check: if loss occurs at cwnd < WlastMax, Wmax = 0.85 * cwnd
+    core0.net.sockExtPtr(s)[0].cwnd = u32(120000)
+    core0.net.onCubicLoss(s, mss, false)
+    let fcWmax = core0.net.sockExtPtrRo(s)[0].cubicWmax
+    // 120000 * (1024 + 717) / 2048 = 102011 (~0.85 * 120000)
+    if fcWmax < u32(100000) || fcWmax > u32(104000) { return 3678 }
+
+    core0.net.releaseSocket(mut &core0.pool, pm, s)
+    return 0
+}
+
+// Wire queue backed by Order-6 PMM block (256 KiB = 128 slots of 2048 B)
+// Slot layout: [0..4] used(u32), [4..8] deliverTick(u32), [8..12] flen(u32), [12..16] dir(u32: 0=A->B, 1=B->A), [16..2048] frame
+fn s36WireEnqueue(pm: arch.PhysMapper, wirePhys: u64, dir: u32, deliverTick: u32, frame: &[byte], flen: int): bool {
+    if flen <= 0 || flen > 2000 { return false }
+    for slot in 0..128 {
+        let base = wirePhys + u64(slot * 2048)
+        let hdr  = pm.sliceMut[u32](base, 4)
+        if hdr[0] == 0 {
+            hdr[0] = u32(1)
+            hdr[1] = deliverTick
+            hdr[2] = u32(flen)
+            hdr[3] = dir
+            let dst = pm.sliceMut[byte](base + 16, flen)
+            for i in 0..flen { dst[i] = frame[i] }
+            return true
+        }
+    }
+    return false
+}
+
+fn s36WireDeliverDue(
+    pm: arch.PhysMapper,
+    wirePhys: u64,
+    curTick: u32,
+    ctrlA: u64,
+    rxA: &[u64],
+    ctrlB: u64,
+    rxB: &[u64]
+): bool {
+    var delivered = false
+    for slot in 0..128 {
+        let base = wirePhys + u64(slot * 2048)
+        let hdr  = pm.sliceMut[u32](base, 4)
+        if hdr[0] != 0 && net.seqLeq(hdr[1], curTick) {
+            let flen = int(hdr[2])
+            let dir  = hdr[3]
+            let cPhys = if dir == 0 { ctrlB } else { ctrlA }
+            let ctrl  = pm.sliceMut[net.NetBridgeCtrl](cPhys, 1)
+            if (ctrl[0].rxTail -% arch.loadAcquireU32(&ctrl[0].rxHead)) >= u32(15) {
+                continue
+            }
+            let src = pm.sliceMut[byte](base + 16, flen)
+            if dir == 0 {
+                s35BridgePushRx(pm, ctrlB, rxB, src)
+            } else {
+                s35BridgePushRx(pm, ctrlA, rxA, src)
+            }
+            hdr[0] = u32(0)
+            delivered = true
+        }
+    }
+    return delivered
+}
+
+fn s36WireClear(pm: arch.PhysMapper, wirePhys: u64) {
+    for slot in 0..128 {
+        pm.sliceMut[u32](wirePhys + u64(slot * 2048), 1)[0] = u32(0)
+    }
+}
+
+fn s36IsTcpDataFrame(frame: &[byte], flen: int, isV6: bool): bool {
+    let tcpOff = if isV6 { 54 } else { 34 }
+    if flen < tcpOff + 20 { return false }
+    let etype = s34GetU16BE(frame, 12)
+    if isV6 {
+        if etype != net.ETHERTYPE_IPV6 || frame[20] != 6 { return false }
+        let payLen = int(s34GetU16BE(frame, 18))
+        let doff   = int((frame[tcpOff + 12] >> 4) & 0x0f) * 4
+        return payLen > doff
+    }
+    if etype != 0x0800 || frame[23] != 6 { return false }
+    let totIp = int(s34GetU16BE(frame, 16))
+    let doff  = int((frame[tcpOff + 12] >> 4) & 0x0f) * 4
+    return totIp > (20 + doff)
+}
+
+fn s36PumpTxToWire(
+    pm: arch.PhysMapper,
+    wirePhys: u64,
+    curTick: u32,
+    oneWayDelay: u32,
+    ctrlA: u64,
+    txA: &[u64],
+    ctrlB: u64,
+    txB: &[u64],
+    isV6: bool,
+    enableLossReorder: bool,
+    blackout: bool,
+    dataPktNo: mut &u32,
+    dropCnt: mut &u32,
+    reorderCnt: mut &u32
+) {
+    let scratch = pm.sliceMut[byte](STAGE4_DATA_PHYS, 2048)
+    // A -> B (with realistic bottleneck link serialization: 1 tick per 2 packets => ~22 Mbps @ 20ms RTT)
+    var burstIdx: u32 = 0
+    for _k in 0..16 {
+        let flen = s35BridgePopTx(pm, ctrlA, txA, mut &scratch)
+        if flen <= 0 { break }
+        if blackout { continue }
+        var extraDelay: u32 = 0
+        if enableLossReorder && s36IsTcpDataFrame(&scratch[0..flen], flen, isV6) {
+            dataPktNo += 1
+            burstIdx += 1
+            // Allow initial slow-start ramp (first 19 data packets), then drop ~6.7% (every 15th
+            // during pkts 20..115 = 7 drops), then clean probing RTTs while reordering 20% throughout!
+            if dataPktNo >= 20 && dataPktNo <= 115 && (dataPktNo % 15) == 5 {
+                dropCnt += 1
+                continue
+            }
+            extraDelay = burstIdx >> 1
+            if dataPktNo >= 10 && (dataPktNo % 5) == 2 {
+                reorderCnt += 1
+                extraDelay += u32(1)
+            }
+        }
+        let _q = s36WireEnqueue(pm, wirePhys, u32(0), curTick +% oneWayDelay +% extraDelay, &scratch[0..flen], flen)
+    }
+    // B -> A (ACKs / SYN-ACK / ARP / NDP)
+    for _k2 in 0..16 {
+        let flen = s35BridgePopTx(pm, ctrlB, txB, mut &scratch)
+        if flen <= 0 { break }
+        if blackout { continue }
+        let _q2 = s36WireEnqueue(pm, wirePhys, u32(1), curTick +% oneWayDelay, &scratch[0..flen], flen)
+    }
+}
+
+fn s36TestRttAndBackoff(
+    core0: mut &tcb.CoreLocal,
+    core1: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    wirePhys: u64,
+    ctrlA: u64, txA: &[u64], rxA: &[u64],
+    ctrlB: u64, txB: &[u64], rxB: &[u64],
+    rep: mut &[u64]
+): i32 {
+    s36WireClear(pm, wirePhys)
+    s35DrainTxRing(pm, ctrlA, txA)
+    s35DrainTxRing(pm, ctrlB, txB)
+
+    let srv = core1.net.allocSocket(mut &core1.pool, pm)
+    let cli = core0.net.allocSocket(mut &core0.pool, pm)
+    if srv < 0 || cli < 0 { return 3620 }
+    core1.net.sockPtr(srv)[0].localPort = u16(7700)
+    core1.net.sockPtr(srv)[0].state     = net.SOCK_LISTEN
+    core1.net.sockPtr(srv)[0].noDelay   = true
+    core0.net.sockPtr(cli)[0].noDelay   = true
+
+    var curTick: u32 = 100
+    core0.net.tick = curTick
+    core1.net.tick = curTick
+    if core0.net.tcpConnect(mut &core0.pool, pm, cli, core1.net.guestIp, 7700) != 1 { return 3621 }
+
+    var dPkt: u32 = 0
+    var dDrop: u32 = 0
+    var dReord: u32 = 0
+    let oneWay: u32 = 10 // 20-tick RTT (20,000 us)
+
+    // Handshake + 8 ping-pong data exchanges to converge SRTT to ~20 ms
+    var child: int = -1
+    var sentRounds: int = 0
+    var pingBuf: [16]byte = [0; 16]
+    pingBuf[0] = 0x50; pingBuf[1] = 0x49; pingBuf[2] = 0x4e; pingBuf[3] = 0x47
+    var rxTmp: [64]byte = [0; 64]
+    for _step in 0..400 {
+        s36PumpTxToWire(pm, wirePhys, curTick, oneWay, ctrlA, txA, ctrlB, txB, false, false, false, mut &dPkt, mut &dDrop, mut &dReord)
+        curTick += 1
+        core0.net.tick = curTick
+        core1.net.tick = curTick
+        let _wd1 = s36WireDeliverDue(pm, wirePhys, curTick, ctrlA, rxA, ctrlB, rxB)
+        let _pa = core0.net.poll(mut &core0.pool, pm)
+        let _pb = core1.net.poll(mut &core1.pool, pm)
+        core0.net.tickRetransmit(pm)
+        core1.net.tickRetransmit(pm)
+        if child < 0 {
+            child = core1.net.findReadyChild(srv)
+            if child >= 0 {
+                core1.net.sockPtr(child)[0].accepted = true
+                core1.net.sockPtr(child)[0].noDelay  = true
+            }
+        }
+        if child >= 0 {
+            let _rr = core1.net.tcpRead(pm, child, mut &rxTmp)
+        }
+        if core0.net.sockPtrRo(cli)[0].state == net.SOCK_ESTABLISHED &&
+           core0.net.sockPtrRo(cli)[0].sndUna == core0.net.sockPtrRo(cli)[0].sndNxt &&
+           sentRounds < 10 {
+            let _ws = core0.net.tcpSendData(mut &core0.pool, pm, cli, &pingBuf[0..16])
+            sentRounds += 1
+        }
+        if sentRounds >= 10 && core0.net.sockPtrRo(cli)[0].sndUna == core0.net.sockPtrRo(cli)[0].sndNxt {
+            break
+        }
+    }
+    if child < 0 || sentRounds < 10 { return 3622 }
+    let srtt = core0.net.sockExtPtrRo(cli)[0].srttUs
+    let rto0 = core0.net.sockExtPtrRo(cli)[0].rtoTicks
+    // 20-tick RTT = 20,000 us (allow tolerance 18,000..23,000 us)
+    if srtt < 18000 || srtt > 23000 { return 3623 }
+    if rto0 < net.RTO_MIN_TICKS || rto0 > 60 { return 3624 }
+    rep[0] = u64(srtt)
+    rep[1] = u64(rto0)
+
+    // Forced blackout: send 16 bytes, drop ALL packets, verify exponential RTO backoff!
+    // 1st RTO fires at rto0 ticks, 2nd at +2*rto0 ticks, 3rd at +4*rto0 ticks
+    let sendTick = curTick
+    if core0.net.tcpSendData(mut &core0.pool, pm, cli, &pingBuf[0..16]) != 16 { return 3625 }
+    s35DrainTxRing(pm, ctrlA, txA)
+    var rtoTick1: u32 = 0
+    var rtoTick2: u32 = 0
+    var rtoTick3: u32 = 0
+    var prevRetries: byte = 0
+    for _b in 0..400 {
+        curTick += 1
+        core0.net.tick = curTick
+        core0.net.tickRetransmit(pm)
+        s35DrainTxRing(pm, ctrlA, txA)
+        let r = core0.net.sockPtrRo(cli)[0].txRetries
+        if r != prevRetries {
+            if r == 1 { rtoTick1 = curTick }
+            else if r == 2 { rtoTick2 = curTick }
+            else if r == 3 { rtoTick3 = curTick; break }
+            prevRetries = r
+        }
+    }
+    if rtoTick1 == 0 || rtoTick2 == 0 || rtoTick3 == 0 { return 3626 }
+    let d1 = rtoTick1 -% sendTick
+    let d2 = rtoTick2 -% rtoTick1
+    let d3 = rtoTick3 -% rtoTick2
+    if d1 != rto0 || d2 != (rto0 << 1) || d3 != (rto0 << 2) { return 3627 }
+    // RTO must also have entered TCP_CA_LOSS and reset cwnd to 1 MSS
+    if core0.net.sockExtPtrRo(cli)[0].caState != net.TCP_CA_LOSS { return 3628 }
+    let effMss = u32(core0.net.effectiveMss(cli, false, false))
+    if core0.net.sockExtPtrRo(cli)[0].cwnd != effMss { return 3629 }
+
+    core0.net.releaseSocket(mut &core0.pool, pm, cli)
+    core1.net.releaseSocket(mut &core1.pool, pm, child)
+    core1.net.releaseSocket(mut &core1.pool, pm, srv)
+    s36WireClear(pm, wirePhys)
+    s35DrainTxRing(pm, ctrlA, txA)
+    s35DrainTxRing(pm, ctrlB, txB)
+    return 0
+}
+
+fn s36TestWanCubicTransfer(
+    core0: mut &tcb.CoreLocal,
+    core1: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    wirePhys: u64,
+    ctrlA: u64, txA: &[u64], rxA: &[u64],
+    ctrlB: u64, txB: &[u64], rxB: &[u64],
+    isV6: bool,
+    port: u16,
+    rep: mut &[u64],
+    repBase: int
+): i32 {
+    s36WireClear(pm, wirePhys)
+    s35DrainTxRing(pm, ctrlA, txA)
+    s35DrainTxRing(pm, ctrlB, txB)
+
+    let srv = if isV6 {
+        core1.net.allocSocketV6(mut &core1.pool, pm, net.SOCK_KIND_TCP)
+    } else {
+        core1.net.allocSocket(mut &core1.pool, pm)
+    }
+    let cli = if isV6 {
+        core0.net.allocSocketV6(mut &core0.pool, pm, net.SOCK_KIND_TCP)
+    } else {
+        core0.net.allocSocket(mut &core0.pool, pm)
+    }
+    if srv < 0 || cli < 0 { return 3630 }
+
+    // 256 KiB Order-6 buffers (WScale=4) on both sides for high-BDP WAN transfer!
+    if core1.net.setSockBufSize(mut &core1.pool, pm, srv, false, 262144) != 0 { return 3631 }
+    if core0.net.setSockBufSize(mut &core0.pool, pm, cli, true, 262144) != 0 { return 3632 }
+    if core0.net.setSockBufSize(mut &core0.pool, pm, cli, false, 262144) != 0 { return 3633 }
+
+    if isV6 {
+        if core1.net.bindSocket6(mut &core1.pool, pm, srv, net.ipv6Zero(), port) != 0 { return 3634 }
+    } else {
+        core1.net.sockPtr(srv)[0].localPort = port
+    }
+    core1.net.sockPtr(srv)[0].state = net.SOCK_LISTEN
+
+    var curTick: u32 = 1000
+    core0.net.tick = curTick
+    core1.net.tick = curTick
+
+    let crc = if isV6 {
+        core0.net.tcpConnect6(mut &core0.pool, pm, cli, core1.net.guestIp6, port)
+    } else {
+        core0.net.tcpConnect(mut &core0.pool, pm, cli, core1.net.guestIp, port)
+    }
+    if crc != 1 { return 3635 }
+
+    let totalBytes: u32 = 262144 // 256 KiB transfer
+    var queuedBytes: u32 = 0
+    var recvdBytes: u32  = 0
+    var child: int = -1
+    var dPkt: u32 = 0
+    var dDrop: u32 = 0
+    var dReord: u32 = 0
+    let oneWay: u32 = 10 // 20-tick RTT
+
+    var maxSlowStartCwnd: u32 = 0
+    var sawRecovery = false
+    var firstLossWmax: u32 = 0
+    var firstLossSs: u32 = 0
+    var lastLossSs: u32 = 0
+    var postRecMaxCwnd: u32 = 0
+    var rtoEvents: u32 = 0
+    var prevCa: byte = net.TCP_CA_OPEN
+
+    let chunkBuf = pm.sliceMut[byte](STAGE4_DATA_PHYS + 2048, 4096)
+    let rxBuf    = pm.sliceMut[byte](STAGE4_DATA_PHYS + 6144, 4096)
+
+    for _tick in 0..8000 {
+        s36PumpTxToWire(pm, wirePhys, curTick, oneWay, ctrlA, txA, ctrlB, txB, isV6, true, false, mut &dPkt, mut &dDrop, mut &dReord)
+        curTick += 1
+        core0.net.tick = curTick
+        core1.net.tick = curTick
+        for _d in 0..6 {
+            if !s36WireDeliverDue(pm, wirePhys, curTick, ctrlA, rxA, ctrlB, rxB) { break }
+            let _pa = core0.net.poll(mut &core0.pool, pm)
+            let _pb = core1.net.poll(mut &core1.pool, pm)
+            s36PumpTxToWire(pm, wirePhys, curTick, oneWay, ctrlA, txA, ctrlB, txB, isV6, true, false, mut &dPkt, mut &dDrop, mut &dReord)
+        }
+        core0.net.tickRetransmit(pm)
+        core1.net.tickRetransmit(pm)
+
+        if child < 0 {
+            child = core1.net.findReadyChild(srv)
+            if child >= 0 { core1.net.sockPtr(child)[0].accepted = true }
+        }
+
+        // Feed sender up to 256 KiB
+        if core0.net.sockPtrRo(cli)[0].state == net.SOCK_ESTABLISHED {
+            let caNow   = core0.net.sockExtPtrRo(cli)[0].caState
+            let cwndNow = core0.net.sockExtPtrRo(cli)[0].cwnd
+            if !sawRecovery {
+                if cwndNow > maxSlowStartCwnd { maxSlowStartCwnd = cwndNow }
+                if caNow == net.TCP_CA_RECOVERY {
+                    sawRecovery   = true
+                    firstLossWmax = core0.net.sockExtPtrRo(cli)[0].cubicWmax
+                    firstLossSs   = core0.net.sockExtPtrRo(cli)[0].ssthresh
+                    lastLossSs    = firstLossSs
+                }
+            } else {
+                if caNow == net.TCP_CA_RECOVERY && prevCa != net.TCP_CA_RECOVERY {
+                    lastLossSs     = core0.net.sockExtPtrRo(cli)[0].ssthresh
+                    postRecMaxCwnd = lastLossSs
+                } else if caNow == net.TCP_CA_OPEN {
+                    if cwndNow > postRecMaxCwnd { postRecMaxCwnd = cwndNow }
+                }
+            }
+            if caNow == net.TCP_CA_LOSS && prevCa != net.TCP_CA_LOSS {
+                rtoEvents += 1
+            }
+            prevCa = caNow
+
+            if queuedBytes < totalBytes {
+                let rem = totalBytes - queuedBytes
+                let n   = if rem > 4096 { 4096 } else { int(rem) }
+                for j in 0..n {
+                    chunkBuf[j] = byte(((queuedBytes +% u32(j)) *% u32(31) +% u32(17)) & u32(0xff))
+                }
+                let q = core0.net.tcpSendData(mut &core0.pool, pm, cli, &chunkBuf[0..n])
+                if q > 0 { queuedBytes += u32(q) }
+            } else {
+                core0.net.txDrain(pm, cli)
+            }
+        }
+
+        // Drain receiver & verify 100% byte-for-byte integrity!
+        if child >= 0 {
+            for _r in 0..8 {
+                let got = core1.net.tcpRead(pm, child, mut &rxBuf)
+                if got <= 0 { break }
+                for j in 0..int(got) {
+                    let exp = byte(((recvdBytes +% u32(j)) *% u32(31) +% u32(17)) & u32(0xff))
+                    if rxBuf[j] != exp { return 3640 }
+                }
+                recvdBytes += u32(got)
+            }
+        }
+
+        if recvdBytes == totalBytes && core0.net.sockPtrRo(cli)[0].sndUna == core0.net.sockPtrRo(cli)[0].sndWriteSeq {
+            break
+        }
+    }
+
+    if recvdBytes != totalBytes { return 3641 }
+    if child < 0 { return 3642 }
+
+    let effMss = u32(core0.net.effectiveMss(cli, isV6, false))
+    // 1. Slow start grew cleanly above IW10 (10 * effMss)
+    if maxSlowStartCwnd <= u32(10) * effMss { return 3643 }
+    // 2. Drops & reorders actually occurred and triggered SACK Fast Recovery (not pure RTO!)
+    if dDrop < 5 || dReord < 15 || !sawRecovery { return 3644 }
+    // 3. CUBIC multiplicative decrease dropped to ~0.70 * Wmax (NOT 0.5x and NOT 1 MSS!)
+    let minExpSs = (firstLossWmax * u32(65)) / u32(100)
+    let maxExpSs = (firstLossWmax * u32(75)) / u32(100)
+    if firstLossSs < minExpSs || firstLossSs > maxExpSs { return 3645 }
+    // 4. Post-recovery CUBIC growth climbed back above post-loss ssthresh!
+    if postRecMaxCwnd <= lastLossSs { return 3646 }
+    // 5. Verify fillTcpInfo diagnostics on live connection
+    var tiBuf: [104]byte = [0; 104]
+    let tiN = core0.net.fillTcpInfo(pm, cli, mut &tiBuf)
+    if tiN != 104 || tiBuf[0] != 1 || tiBuf[5] != 7 { return 3647 } // ESTABLISHED + TS|SACK|WSCALE
+    let tiRtt  = ring.getU32LE(&tiBuf, 68)
+    let tiCwnd = ring.getU32LE(&tiBuf, 80)
+    if tiRtt < 15000 || tiCwnd < 2 { return 3648 }
+
+    rep[repBase + 0] = u64(maxSlowStartCwnd)
+    rep[repBase + 1] = u64(firstLossSs)
+    rep[repBase + 2] = u64(postRecMaxCwnd)
+    rep[repBase + 3] = u64(dDrop)
+    rep[repBase + 4] = u64(dReord)
+    rep[repBase + 5] = u64(rtoEvents)
+
+    core0.net.releaseSocket(mut &core0.pool, pm, cli)
+    core1.net.releaseSocket(mut &core1.pool, pm, child)
+    core1.net.releaseSocket(mut &core1.pool, pm, srv)
+    s36WireClear(pm, wirePhys)
+    s35DrainTxRing(pm, ctrlA, txA)
+    s35DrainTxRing(pm, ctrlB, txB)
+    return 0
+}
+
+fn runStep36(core0: mut &tcb.CoreLocal, core1: mut &tcb.CoreLocal, pm: arch.PhysMapper, rep: mut &[u64]): i32 {
+    let r0 = s36TestIcbrt()
+    if r0 != 0 { return r0 }
+
+    let savedPool0 = core0.pool
+    let savedPool1 = core1.pool
+    // Split bump pool cleanly so core0 and core1 have disjoint PMM frame pools
+    let midPhys = (savedPool0.bumpNext + ((savedPool0.bumpEnd - savedPool0.bumpNext) >> 1)) & ~u64(4095)
+    var p0 = pmm.FramePool.init(savedPool0.bumpNext, midPhys)
+    p0.enableCow(pm)
+    var p1 = pmm.FramePool.init(midPhys, savedPool0.bumpEnd)
+    p1.enableCow(pm)
+    if p0.refBase == 0 || p1.refBase == 0 { return 3613 }
+    core0.pool = p0
+    core1.pool = p1
+    let base0 = core0.pool.livePages()
+    let base1 = core1.pool.livePages()
+
+    // Ensure core1.net has its own socketsPhys slab if not initialized yet
+    let savedS1Phys = core1.net.socketsPhys
+    let savedS1Hhdm = core1.net.hhdmBase
+    let savedS1Max  = core1.net.sockMaxCap
+    var allocS1Phys: u64 = 0
+    if core1.net.socketsPhys == 0 {
+        allocS1Phys = match core1.pool.allocOrderZeroed(pm, 4) { Some(p) { p } None { return 3614 } }
+        core1.net.socketsPhys = allocS1Phys
+        core1.net.hhdmBase    = core0.net.hhdmBase
+        core1.net.sockMaxCap  = u16(512)
+        core1.net.initSockets()
+    }
+
+    // Allocate 2 bridges (16 slots each) + 128-slot wire delay queue (Order-6)
+    let ctrlA = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 3615 } }
+    let ctrlB = match core1.pool.allocZeroed(pm) { Some(p) { p } None { return 3615 } }
+    let wirePhys = match core0.pool.allocOrderZeroed(pm, 6) { Some(p) { p } None { return 3616 } }
+    var txA: [8]u64 = [0; 8]; var rxA: [8]u64 = [0; 8]
+    var txB: [8]u64 = [0; 8]; var rxB: [8]u64 = [0; 8]
+    for i in 0..8 {
+        txA[i] = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 3617 } }
+        rxA[i] = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 3617 } }
+        txB[i] = match core1.pool.allocZeroed(pm) { Some(p) { p } None { return 3617 } }
+        rxB[i] = match core1.pool.allocZeroed(pm) { Some(p) { p } None { return 3617 } }
+    }
+
+    var macA: [6]byte = [0; 6]
+    macA[0] = 0x52; macA[1] = 0x54; macA[2] = 0x00; macA[3] = 0x12; macA[4] = 0x34; macA[5] = 0x0a
+    var macB: [6]byte = [0; 6]
+    macB[0] = 0x52; macB[1] = 0x54; macB[2] = 0x00; macB[3] = 0x12; macB[4] = 0x34; macB[5] = 0x0b
+
+    core0.net.guestIp = 0x0a00_020f // 10.0.2.15
+    core0.net.netmask = 0xffff_ff00
+    core0.net.gatewayIp = 0x0a00_0202
+    core0.net.initIpv6Defaults()
+    core0.net.guestIp6 = net.ipv6FromU64BE(0xfec0_0000_0000_0000, 0x15)
+    core0.net.attachBridge(mut &core0.pool, pm, 0, 1, ctrlA, &txA, &rxA, 8, 16, 1500, &macA)
+
+    core1.net.guestIp = 0x0a00_0210 // 10.0.2.16
+    core1.net.netmask = 0xffff_ff00
+    core1.net.gatewayIp = 0x0a00_0202
+    core1.net.initIpv6Defaults()
+    core1.net.guestIp6 = net.ipv6FromU64BE(0xfec0_0000_0000_0000, 0x16)
+    core1.net.attachBridge(mut &core1.pool, pm, 0, 1, ctrlB, &txB, &rxB, 8, 16, 1500, &macB)
+
+    // Pre-populate ARP on both sides (NDP resolves naturally or via NS/NA across the wire!)
+    s35InjectArpReply(core0, pm, ctrlA, &rxA, core1.net.guestIp, &macB, &macA)
+    s35InjectArpReply(core1, pm, ctrlB, &rxB, core0.net.guestIp, &macA, &macB)
+
+    let r1 = s36TestRttAndBackoff(core0, core1, pm, wirePhys, ctrlA, &txA, &rxA, ctrlB, &txB, &rxB, rep)
+    if r1 != 0 { return r1 }
+    let rC = s36TestCubicCurve(core0, pm)
+    if rC != 0 { return rC }
+    let r2 = s36TestWanCubicTransfer(core0, core1, pm, wirePhys, ctrlA, &txA, &rxA, ctrlB, &txB, &rxB, false, 7804, rep, 2)
+    if r2 != 0 { return r2 }
+    let r3 = s36TestWanCubicTransfer(core0, core1, pm, wirePhys, ctrlA, &txA, &rxA, ctrlB, &txB, &rxB, true, 7806, rep, 8)
+    if r3 != 0 { return r3 }
+
+    // Teardown & strict zero-leak verification on BOTH CoreNet endpoints!
+    core0.net.detachBridge(mut &core0.pool, pm)
+    core1.net.detachBridge(mut &core1.pool, pm)
+    core0.pool.freeOrder(pm, wirePhys, 6)
+    core0.pool.freeFrame(pm, ctrlA)
+    core1.pool.freeFrame(pm, ctrlB)
+    for i in 0..8 {
+        core0.pool.freeFrame(pm, txA[i]); core0.pool.freeFrame(pm, rxA[i])
+        core1.pool.freeFrame(pm, txB[i]); core1.pool.freeFrame(pm, rxB[i])
+    }
+    if allocS1Phys != 0 {
+        core1.pool.freeOrder(pm, allocS1Phys, 4)
+        core1.net.socketsPhys = savedS1Phys
+        core1.net.hhdmBase    = savedS1Hhdm
+        core1.net.sockMaxCap  = savedS1Max
+    }
+    if core0.net.activeCount != 0 || core0.net.sockExtActiveCount != 0 || core0.net.sockExtDirPhys != 0 ||
+       core1.net.activeCount != 0 || core1.net.sockExtActiveCount != 0 || core1.net.sockExtDirPhys != 0 {
+        return 3690
+    }
+    let leak0 = core0.pool.livePages()
+    let leak1 = core1.pool.livePages()
+    core0.pool = savedPool0
+    core1.pool = savedPool1
+    if leak0 != base0 || leak1 != base1 { return 3691 }
+    return 0
+}
 """
 
 HOST_C_DRIVER = """\
@@ -5048,6 +5658,23 @@ int main(int argc, char **argv) {
                  (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
     if (rc != 0) { fprintf(stderr, "Step 35 (WAN TCP Options/WScale/SACK/OOO/SYN Cookies) failed rc=%d\\n", rc); return 1; }
     printf("PASS Stage 3 WAN TCP Host: opts round-trip, WScale 256KiB, TS/PAWS, zero-copy OOO/SACK/DSACK, SACK selective fast recovery (2/6 holes), SYN cookies v4+v6 (0 leaked frames)\\n");
+
+    /* ---- Step 36: Stage 4 RFC 6298 RTT/RTO + Integer-Only CUBIC + 2-CoreNet WAN Simulator (v4 + v6, 256 KiB w/ loss & reorder) ---- */
+    rc = bspMain(36, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                 hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                 (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+    if (rc != 0) { fprintf(stderr, "Step 36 (Stage 4 CUBIC & WAN Simulator) failed rc=%d\\n", rc); return 1; }
+    {
+        const uint64_t *r = (const uint64_t *)(ram + REPORT_PHYS);
+        printf("PASS Stage 4 WAN CUBIC Host: icbrt64 exact, SRTT=%lluus RTO=%lluticks (+exp backoff), "
+               "IPv4 256KiB (ss_max=%lluB beta_ss=%lluB post_rec=%lluB drops=%llu reorders=%llu rtos=%llu), "
+               "IPv6 256KiB (ss_max=%lluB beta_ss=%lluB post_rec=%lluB drops=%llu reorders=%llu rtos=%llu), 0 leaked frames\\n",
+               (unsigned long long)r[0], (unsigned long long)r[1],
+               (unsigned long long)r[2], (unsigned long long)r[3], (unsigned long long)r[4],
+               (unsigned long long)r[5], (unsigned long long)r[6], (unsigned long long)r[7],
+               (unsigned long long)r[8], (unsigned long long)r[9], (unsigned long long)r[10],
+               (unsigned long long)r[11], (unsigned long long)r[12], (unsigned long long)r[13]);
+    }
 
     /* ---- Step 7: Verify rt_kernel_panic fires on bounds trap in child ---- */
     fflush(stdout);

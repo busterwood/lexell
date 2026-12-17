@@ -426,12 +426,46 @@ static void test_cross_core_v6_and_epoll(void) {
     printf("[ipv6_test] PASS Test 5: 2-vCPU cross-core [::1] + dual-stack TCP loopback + epoll_wait (4 KiB x2)\n");
 }
 
+static void test_tcp_info_cubic_and_bufs(void) {
+    int s = socket(AF_INET6, SOCK_STREAM, 0);
+    CHECK(s >= 0, "tcp_info socket");
+
+    char cc[16];
+    socklen_t cclen = sizeof(cc);
+    memset(cc, 0, sizeof(cc));
+    CHECK(getsockopt(s, IPPROTO_TCP, TCP_CONGESTION, cc, &cclen) == 0, "getsockopt TCP_CONGESTION");
+    CHECK(strcmp(cc, "cubic") == 0, "TCP_CONGESTION == cubic");
+    CHECK(setsockopt(s, IPPROTO_TCP, TCP_CONGESTION, "cubic", 6) == 0, "setsockopt TCP_CONGESTION cubic");
+    CHECK(setsockopt(s, IPPROTO_TCP, TCP_CONGESTION, "bogus", 6) < 0 && errno == ENOENT, "setsockopt unknown CC fails ENOENT");
+
+    int req = 262144;
+    CHECK(setsockopt(s, SOL_SOCKET, SO_RCVBUF, &req, sizeof(req)) == 0, "setsockopt SO_RCVBUF 256K");
+    CHECK(setsockopt(s, SOL_SOCKET, SO_SNDBUF, &req, sizeof(req)) == 0, "setsockopt SO_SNDBUF 256K");
+    int got = 0;
+    socklen_t glen = sizeof(got);
+    CHECK(getsockopt(s, SOL_SOCKET, SO_RCVBUF, &got, &glen) == 0 && got == 262144, "getsockopt SO_RCVBUF == 256K");
+    glen = sizeof(got);
+    CHECK(getsockopt(s, SOL_SOCKET, SO_SNDBUF, &got, &glen) == 0 && got == 262144, "getsockopt SO_SNDBUF == 256K");
+
+    struct tcp_info ti;
+    socklen_t tilen = sizeof(ti);
+    memset(&ti, 0, sizeof(ti));
+    CHECK(getsockopt(s, IPPROTO_TCP, TCP_INFO, &ti, &tilen) == 0, "getsockopt TCP_INFO");
+    CHECK(tilen >= 104, "TCP_INFO len >= 104");
+    CHECK(ti.tcpi_snd_cwnd >= 10 && ti.tcpi_rto >= 20000 && ti.tcpi_snd_mss >= 1300, "TCP_INFO IW10/RTO/MSS");
+
+    close(s);
+    printf("[ipv6_test] PASS Test 6: TCP_CONGESTION=cubic, SO_RCVBUF/SO_SNDBUF=256KiB & TCP_INFO (cwnd=%u rto=%uus mss=%u)\n",
+           ti.tcpi_snd_cwnd, ti.tcpi_rto, ti.tcpi_snd_mss);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     test_native_v6_loopback_and_sockopts();
     test_dual_stack_and_v6only();
     test_udp6_and_dual_stack_udp();
     test_cross_core_v6_and_epoll();
+    test_tcp_info_cubic_and_bufs();
     printf("GATE IPV6 PASS: AF_INET6 + dual-stack + V6ONLY + UDP6 + 2-vCPU cross-core epoll OK\n");
     return 0;
 }
