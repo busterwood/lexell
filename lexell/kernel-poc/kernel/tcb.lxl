@@ -190,6 +190,11 @@ pub fn (m: &CoreMask) containsAll(req: &CoreMask): bool {
            (m.words[3] & req.words[3]) == req.words[3]
 }
 
+pub const TOPO_F_SMT_SIBLING: byte = 0x01
+pub const TOPO_F_SVC_SIBLING: byte = 0x02
+pub const TOPO_F_ECORE: byte       = 0x04
+pub const TOPO_F_PCORE: byte       = 0x08
+
 pub type CorePeerTable = extern value record {
     pub apicIds: [256]u32        // +0..1023
     pub peerTxPtrs: [256]u64     // +1024..3071
@@ -207,6 +212,9 @@ pub type CorePeerTable = extern value record {
     pub srat: acpi.SratInfo      // +19200..21031
     pub tlbReqVa: [256]u64       // +21032..23079 (non-zero => single-VA invlpg shootdown)
     pub activeUserCr3: u64       // +23080..23087 (CR3 currently active in Ring-3, or 0 if idle/parked)
+    pub corePhysId: [256]u16     // +23088..23599 (physical core ID = apicId >> smtShift)
+    pub coreL2Group: [256]u16    // +23600..24111 (shared L2 cluster ID = apicId >> l2Shift)
+    pub coreTopoFlags: [256]byte // +24112..24367 (TOPO_F_* SMT/SvcSibling/E-core/P-core flags)
 }
 pub const BOOT_TCBS = 256
 pub const MAX_TCBS = 256
@@ -399,7 +407,10 @@ pub type BootInfo = extern value record {
     pub l3Shift: byte          // +408 (CPUID L3 sharing shift, 0xff=unknown)
     pub hasRdtscp: byte        // +409 (CPUID 0x80000001 EDX[27] RDTSCP / IA32_TSC_AUX)
     pub hasXsaveopt: byte      // +410 (CPUID 0x0d/1 EAX[0] XSAVEOPT)
-    pub padTopo: [5]byte       // +411..415
+    pub smtShift: byte         // +411 (CPUID SMT/thread shift, 0=no SMT, 0xff=unknown)
+    pub l2Shift: byte          // +412 (CPUID L2 sharing shift, 0xff=unknown)
+    pub hasHybrid: byte        // +413 (CPUID 0x07/0 EDX[15] Intel Hybrid P/E cores)
+    pub padTopo: [2]byte       // +414..415
     pub dynPeerBase: u64       // +416 (base VA of cpuCount * CorePeerTable)
     pub peerStride: u32        // +424 (24576)
     pub ringSlots: u32         // +428 (256 for <=64 cores, 64 for 65..255 cores)
@@ -878,7 +889,7 @@ pub type CoreLocal = extern value record {
     pub cpuCount: byte
     pub nextThreadCore: byte
     pub hasXsaveopt: byte      // +252 : CL_HAS_XSAVEOPT
-    pub padSharedCr3: byte     // +253
+    pub coreType: byte         // +253 : Intel Hybrid CPUID 0x1A EAX[31:24] (0x40=P, 0x20=E, 0=homog)
     pub vfioIrqPending: byte   // +254
     pub hasPcid: byte          // +255 : CL_HAS_PCID
     pub remoteLiveThreads: u32
@@ -1061,7 +1072,12 @@ pub type CoreLocal = extern value record {
     pub numaNode: u16
     pub l3Group: u16
     pub numaNodeCount: u16
-    pub padNuma: u16
+    pub l3GroupCount: u16
+    pub l2Group: u16
+    pub physCoreId: u16
+    pub hasSmt: byte
+    pub hasHybrid: byte
+    pub padTopoLocal: [2]byte
     pub vdsoVvarPhys: u64
     pub vdsoCodePhys: u64
     pub nextExecCore: byte
@@ -1069,6 +1085,9 @@ pub type CoreLocal = extern value record {
     pub eevdfReadySlots: [256]u16
     pub eevdfEnts: [256]EevdfEnt
     pub pipePeerHints: [16]u64
+    pub serviceCoreBorrows: u64
+    pub serviceCoreReclaims: u64
+    pub serviceCorePollHits: u64
 }
 
 pub fn remoteCoreRoAt(dynArenaBase: u64, targetCore: int): &[CoreLocal] {
@@ -2240,12 +2259,20 @@ pub fn (c: mut &CoreLocal) popReadySlot(): Option[u16] {
 
     let contSlot: int = if c.eevdfContinueSlotPlus1 != 0 { int(c.eevdfContinueSlotPlus1) - 1 } else { -1 }
 
-    // 3. Pick QOS_CRITICAL_SYS first (earliest vdeadline), otherwise earliest
-    //    eligible EEVDF vdeadline (vruntime <= avgV or protected mid-slice),
-    //    with min-vruntime fallback.
+    // 3. Pick QOS_CRITICAL_SYS first (earliest vdeadline), then on Core 0
+    //    (when SMP is active) allow OS service daemons (e.g. lexfsd) to
+    //    immediately reclaim Core 0 ahead of borrowed user tasks, otherwise
+    //    pick earliest eligible EEVDF vdeadline (vruntime <= avgV or protected
+    //    mid-slice), with min-vruntime fallback.
+    let isServiceCore = (c.coreId == 0) && (c.cpuCount > 1)
     var critPos: int = -1
     var critBestVd: u64 = 0
     var critBestVr: u64 = 0
+
+    var daemonPos: int = -1
+    var daemonBestVd: u64 = 0
+    var daemonBestVr: u64 = 0
+    var hasNonDaemonReady = false
 
     var eligPos: int = -1
     var eligBestVd: u64 = 0
@@ -2258,6 +2285,8 @@ pub fn (c: mut &CoreLocal) popReadySlot(): Option[u16] {
         let s = int(c.readySlotGet(k))
         let er = c.eevdfEntPtrRo(s)[0]
         let qos = c.tcbPtrRo(s)[0].enclave.qosClass
+        let isDmn = c.tcbPtrRo(s)[0].isDaemon
+        if !isDmn { hasNonDaemonReady = true }
 
         if er.vruntime < minVrVal {
             minVrVal = er.vruntime
@@ -2271,6 +2300,17 @@ pub fn (c: mut &CoreLocal) popReadySlot(): Option[u16] {
                 critPos = k
                 critBestVd = er.vdeadline
                 critBestVr = er.vruntime
+            }
+            continue
+        }
+
+        if isServiceCore && isDmn {
+            if daemonPos < 0 ||
+               er.vdeadline < daemonBestVd ||
+               (er.vdeadline == daemonBestVd && (s == contSlot || er.vruntime < daemonBestVr)) {
+                daemonPos = k
+                daemonBestVd = er.vdeadline
+                daemonBestVr = er.vruntime
             }
             continue
         }
@@ -2296,7 +2336,18 @@ pub fn (c: mut &CoreLocal) popReadySlot(): Option[u16] {
         }
     }
 
-    let pickPos = if critPos >= 0 { critPos } else if eligPos >= 0 { eligPos } else { minVrPos }
+    let pickPos = if critPos >= 0 {
+        critPos
+    } else if daemonPos >= 0 {
+        daemonPos
+    } else if eligPos >= 0 {
+        eligPos
+    } else {
+        minVrPos
+    }
+    if critPos < 0 && daemonPos >= 0 && hasNonDaemonReady {
+        c.serviceCoreReclaims += 1
+    }
     let pickSlot = c.readySlotGet(pickPos)
     c.eevdfRemoveReadyAt(pickPos)
 

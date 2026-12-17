@@ -305,6 +305,7 @@ load_cpu_features_and_gs:
     mov eax, 7
     xor ecx, ecx
     cpuid
+    mov r10d, edx                       /* save CPUID.7.0:EDX (bit 15 = Hybrid) */
     mov rax, cr4
     test ebx, 1                         /* FSGSBASE (bit 16) */
     jz .Lno_fsgsbase_bit
@@ -319,6 +320,16 @@ load_cpu_features_and_gs:
     or  rax, (1 << 11)
 .Lno_umip_bit:
     mov cr4, rax
+    /* Probe Intel Hybrid core type (CPUID 0x1A EAX[31:24]: 0x40=P-core, 0x20=E-core) -> CoreLocal.coreType (+253) */
+    test r10d, (1 << 15)
+    jz .Lskip_leaf7_cr4
+    cmp r8d, 0x1a
+    jb .Lskip_leaf7_cr4
+    mov eax, 0x1a
+    xor ecx, ecx
+    cpuid
+    shr eax, 24
+    mov byte ptr [rsi + 253], al
 .Lskip_leaf7_cr4:
     /* Enable CR4.PCID (bit 17) ONLY after verifying CR3[11:0] == 0 */
     test r9d, (1 << 17)
@@ -922,8 +933,12 @@ _start_bsp:
     mov byte ptr [r14 + 252], 1
 .Lno_rdseed_flag:
     test ecx, (1 << 2)                  /* UMIP */
-    jz .Lchk_rdt_cat
+    jz .Lchk_hybrid_flag
     mov byte ptr [r14 + 249], 1
+.Lchk_hybrid_flag:
+    test edx, (1 << 15)                 /* Intel Hybrid P/E cores */
+    jz .Lchk_rdt_cat
+    mov byte ptr [r14 + 413], 1
 .Lchk_rdt_cat:
     test ebx, (1 << 15)                 /* RDT-A / PQoS */
     jz .Lsec_flags_done
@@ -990,66 +1005,184 @@ _start_bsp:
     jz .Lno_xsaveopt_flag
     mov byte ptr [r14 + 410], 1
 .Lno_xsaveopt_flag:
-    /* Probe L3/CCD cache sharing shift via CPUID 0x04 (Intel) or 0x8000001D (AMD) -> l3Shift (+408) */
-    mov byte ptr [r14 + 408], 0xff
+    /* Probe L3/CCD (+408), L2 (+412), and SMT (+411) sharing shifts via CPUID */
+    mov byte ptr [r14 + 408], 0xff      /* l3Shift */
+    mov byte ptr [r14 + 411], 0xff      /* smtShift */
+    mov byte ptr [r14 + 412], 0xff      /* l2Shift */
     mov eax, 0x80000000
     xor ecx, ecx
     cpuid
     mov r9d, eax                        /* max ext leaf */
     cmp r15d, 4
-    jb .Ll3_try_amd
+    jb .Lcache_try_amd
     xor r8d, r8d                        /* subleaf index */
-.Ll3_intel_loop:
+.Lcache_intel_loop:
     mov eax, 4
     mov ecx, r8d
     cpuid
     mov edx, eax
     and edx, 0x1f                       /* cache type */
-    jz .Ll3_try_amd
+    jz .Lcache_try_amd
     mov edx, eax
     shr edx, 5
     and edx, 7                          /* cache level */
+    cmp edx, 2
+    je .Lcache_intel_l2
     cmp edx, 3
-    je .Ll3_found
-    inc r8d
-    cmp r8d, 16
-    jl .Ll3_intel_loop
-.Ll3_try_amd:
-    cmp r9d, 0x8000001d
-    jb .Ll3_probe_done
-    xor r8d, r8d
-.Ll3_amd_loop:
-    mov eax, 0x8000001d
-    mov ecx, r8d
-    cpuid
-    mov edx, eax
-    and edx, 0x1f
-    jz .Ll3_probe_done
-    mov edx, eax
-    shr edx, 5
-    and edx, 7
-    cmp edx, 3
-    je .Ll3_found
-    inc r8d
-    cmp r8d, 16
-    jl .Ll3_amd_loop
-    jmp .Ll3_probe_done
-.Ll3_found:
+    jne .Lcache_intel_next
+    cmp byte ptr [r14 + 408], 0xff
+    jne .Lcache_intel_next
     shr eax, 14
     and eax, 0xfff
     inc eax                             /* maxSharing = ((EAX >> 14) & 0xfff) + 1 */
     xor cl, cl
     mov edx, 1
-.Ll3_shift_loop:
+.Ll3i_shift:
     cmp edx, eax
-    jae .Ll3_store
+    jae .Ll3i_store
     shl edx, 1
     inc cl
     cmp cl, 16
-    jb .Ll3_shift_loop
-.Ll3_store:
+    jb .Ll3i_shift
+.Ll3i_store:
     mov byte ptr [r14 + 408], cl        /* l3Shift */
-.Ll3_probe_done:
+    jmp .Lcache_intel_next
+.Lcache_intel_l2:
+    cmp byte ptr [r14 + 412], 0xff
+    jne .Lcache_intel_next
+    shr eax, 14
+    and eax, 0xfff
+    inc eax
+    xor cl, cl
+    mov edx, 1
+.Ll2i_shift:
+    cmp edx, eax
+    jae .Ll2i_store
+    shl edx, 1
+    inc cl
+    cmp cl, 16
+    jb .Ll2i_shift
+.Ll2i_store:
+    mov byte ptr [r14 + 412], cl        /* l2Shift */
+.Lcache_intel_next:
+    inc r8d
+    cmp r8d, 16
+    jl .Lcache_intel_loop
+.Lcache_try_amd:
+    cmp byte ptr [r14 + 408], 0xff
+    je .Lcache_amd_go
+    cmp byte ptr [r14 + 412], 0xff
+    jne .Lcache_probe_done
+.Lcache_amd_go:
+    cmp r9d, 0x8000001d
+    jb .Lcache_probe_done
+    xor r8d, r8d
+.Lcache_amd_loop:
+    mov eax, 0x8000001d
+    mov ecx, r8d
+    cpuid
+    mov edx, eax
+    and edx, 0x1f
+    jz .Lcache_probe_done
+    mov edx, eax
+    shr edx, 5
+    and edx, 7
+    cmp edx, 2
+    je .Lcache_amd_l2
+    cmp edx, 3
+    jne .Lcache_amd_next
+    cmp byte ptr [r14 + 408], 0xff
+    jne .Lcache_amd_next
+    shr eax, 14
+    and eax, 0xfff
+    inc eax
+    xor cl, cl
+    mov edx, 1
+.Ll3a_shift:
+    cmp edx, eax
+    jae .Ll3a_store
+    shl edx, 1
+    inc cl
+    cmp cl, 16
+    jb .Ll3a_shift
+.Ll3a_store:
+    mov byte ptr [r14 + 408], cl        /* l3Shift */
+    jmp .Lcache_amd_next
+.Lcache_amd_l2:
+    cmp byte ptr [r14 + 412], 0xff
+    jne .Lcache_amd_next
+    shr eax, 14
+    and eax, 0xfff
+    inc eax
+    xor cl, cl
+    mov edx, 1
+.Ll2a_shift:
+    cmp edx, eax
+    jae .Ll2a_store
+    shl edx, 1
+    inc cl
+    cmp cl, 16
+    jb .Ll2a_shift
+.Ll2a_store:
+    mov byte ptr [r14 + 412], cl        /* l2Shift */
+.Lcache_amd_next:
+    inc r8d
+    cmp r8d, 16
+    jl .Lcache_amd_loop
+.Lcache_probe_done:
+    /* Probe SMT shift -> smtShift (+411) via CPUID 0x1F, 0x0B, or AMD 0x8000001E */
+    cmp r15d, 0x1f
+    jb .Lsmt_try_0b
+    mov eax, 0x1f
+    xor ecx, ecx
+    cpuid
+    test ebx, 0xffff
+    jz .Lsmt_try_0b
+    mov edx, ecx
+    shr edx, 8
+    and edx, 0xff
+    cmp edx, 1
+    jne .Lsmt_try_0b
+    and eax, 0x1f
+    mov byte ptr [r14 + 411], al
+    jmp .Lsmt_probe_done
+.Lsmt_try_0b:
+    cmp r15d, 0x0b
+    jb .Lsmt_try_amd
+    mov eax, 0x0b
+    xor ecx, ecx
+    cpuid
+    test ebx, 0xffff
+    jz .Lsmt_try_amd
+    mov edx, ecx
+    shr edx, 8
+    and edx, 0xff
+    cmp edx, 1
+    jne .Lsmt_try_amd
+    and eax, 0x1f
+    mov byte ptr [r14 + 411], al
+    jmp .Lsmt_probe_done
+.Lsmt_try_amd:
+    cmp r9d, 0x8000001e
+    jb .Lsmt_probe_done
+    mov eax, 0x8000001e
+    xor ecx, ecx
+    cpuid
+    shr ebx, 8
+    and ebx, 0xff
+    inc ebx                             /* threadsPerCore = EBX[15:8] + 1 */
+    xor cl, cl
+    mov edx, 1
+.Lsmt_amd_shift:
+    cmp edx, ebx
+    jae .Lsmt_amd_store
+    shl edx, 1
+    inc cl
+    cmp cl, 8
+    jb .Lsmt_amd_shift
+.Lsmt_amd_store:
+    mov byte ptr [r14 + 411], cl
+.Lsmt_probe_done:
     /* Harvest 256 bits of hardware TRNG entropy (RDSEED/RDRAND + RDTSC) into hwEntropy[0..3] (+216..247) */
     xor r8d, r8d
 .Lentropy_loop:

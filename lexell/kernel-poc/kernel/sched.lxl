@@ -3017,28 +3017,62 @@ fn servicePowerButton(core: mut &tcb.CoreLocal) {
     }
 }
 
-// Single-stack per-core dispatch loop
-fn kvmIdlePoll(core: mut &tcb.CoreLocal, rxPeer: mut &ring.SpscRing, pm: arch.PhysMapper): bool {
-    let pollBlk = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.ready && arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.freeSlotMask != 0xffff_ffff
+fn hasActiveApTask(core: &tcb.CoreLocal): bool {
+    if core.dynArenaBase == 0 || core.cpuCount <= 1 { return false }
+    let nCpus = if int(core.cpuCount) > tcb.MAX_CORES { tcb.MAX_CORES } else { int(core.cpuCount) }
+    for c in 1..nCpus {
+        if core.remoteCoreRo(c)[0].activeTaskCount > 0 {
+            return true
+        }
+    }
+    return false
+}
+
+// Single-stack per-core adaptive idle poll (zero-waste: entered ONLY when popReadySlot() == None).
+fn serviceCoreIdlePoll(core: mut &tcb.CoreLocal, rxPeer: mut &ring.SpscRing, pm: arch.PhysMapper): bool {
+    let cd = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)
+    let pollBlk  = cd[0].blkQueue.ready && cd[0].blkQueue.freeSlotMask != 0xffff_ffff
+    let pollNvme = cd[0].nvme.ready && cd[0].nvme.localQid != 0 && cd[0].nvme.cqPhys != 0 && cd[0].nvme.freeSlotMask != 0xffff_ffff
+    let pollNet  = core.net.ready
+    let isServiceCore = (core.coreId == 0) && (core.cpuCount > 1)
     if pollBlk {
-        let availHdr = pm.sliceMut[u16](arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.page0Phys + virtio_blk.OFF_AVAIL, 2)
+        let availHdr = pm.sliceMut[u16](cd[0].blkQueue.page0Phys + virtio_blk.OFF_AVAIL, 2)
         availHdr[0] = 1
         arch.mfence()
     }
-    let maxSpins: u32 = if pollBlk { 2400 } else { 1600 }
+    let maxSpins: u32 = if isServiceCore {
+        if pollBlk || pollNvme { 3200 } else { 2400 }
+    } else {
+        if pollBlk || pollNvme { 2400 } else { 1600 }
+    }
+    let budgetUs: u64 = if pollBlk || pollNvme { u64(35) } else { u64(25) }
+    let budgetTsc: u64 = if core.tscPerUs != 0 { core.tscPerUs * budgetUs } else { u64(0) }
+    let startTsc: u64 = if budgetTsc != 0 { arch.rdtsc() } else { u64(0) }
     var spins: u32 = 0
     var pollWork = false
     while spins < maxSpins {
         proc.drainUrgentTlb(core)
         if pollBlk {
-            let usedHdr32 = pm.sliceMut[u32](arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.page1Phys, 1)
+            let usedHdr32 = pm.sliceMut[u32](cd[0].blkQueue.page1Phys, 1)
             let devUsed = u16(arch.loadAcquireU32(&usedHdr32[0]) >> 16)
-            if devUsed != arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.lastUsedIdx {
+            if devUsed != cd[0].blkQueue.lastUsedIdx {
+                pollWork = true
+                break
+            }
+        }
+        if pollNvme {
+            let cqEntryVa = pm.hhdmBase + cd[0].nvme.cqPhys + u64(cd[0].nvme.cqHead) * 16 + 12
+            let dw3 = arch.mmioRead32(cqEntryVa)
+            if ((dw3 >> 16) & 1) == u32(cd[0].nvme.phase) {
                 pollWork = true
                 break
             }
         }
         if anyInboundPending(core, rxPeer) {
+            pollWork = true
+            break
+        }
+        if pollNet && core.net.hasRxPending(pm) {
             pollWork = true
             break
         }
@@ -3049,16 +3083,22 @@ fn kvmIdlePoll(core: mut &tcb.CoreLocal, rxPeer: mut &ring.SpscRing, pm: arch.Ph
                 break
             }
         }
+        if budgetTsc != 0 && (spins & 31) == 31 && (arch.rdtsc() -% startTsc) >= budgetTsc {
+            break
+        }
         arch.spinHint()
         spins += 1
     }
     if pollBlk {
-        let availHdr = pm.sliceMut[u16](arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.page0Phys + virtio_blk.OFF_AVAIL, 2)
+        let availHdr = pm.sliceMut[u16](cd[0].blkQueue.page0Phys + virtio_blk.OFF_AVAIL, 2)
         availHdr[0] = 0
         arch.mfence()
-        let usedHdr32 = pm.sliceMut[u32](arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.page1Phys, 1)
+        let usedHdr32 = pm.sliceMut[u32](cd[0].blkQueue.page1Phys, 1)
         let devUsed = u16(arch.loadAcquireU32(&usedHdr32[0]) >> 16)
-        if devUsed != arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.lastUsedIdx { pollWork = true }
+        if devUsed != cd[0].blkQueue.lastUsedIdx { pollWork = true }
+    }
+    if pollWork && isServiceCore {
+        core.serviceCorePollHits += 1
     }
     return pollWork
 }
@@ -3220,10 +3260,20 @@ pub fn scheduleNext(
                     proc.serviceProxyWaiters(core, txPeer, pm, curTick)
                     continue
                 }
-                if core.hvKind == 1 && core.cpuCount > 1 && core.activeTaskCount > 0 && core.tscPerUs != 0 &&
-                   cold.secondaryIoIdle(core) && !core.net.ready &&
-                   (earliestMs == 0 || earliestMs > curTick) {
-                    if kvmIdlePoll(core, rxPeer, pm) {
+                let cdIdle = arch.virtSlice[cold.CoreColdState](core.coldVa, 1)
+                let blkBIdle = !cdIdle[0].blkQueueB.ready || cdIdle[0].blkQueueB.freeSlotMask == 0xffff_ffff
+                let c0HasIo = (cdIdle[0].blkQueue.ready && cdIdle[0].blkQueue.freeSlotMask != 0xffff_ffff) ||
+                              (cdIdle[0].nvme.ready && cdIdle[0].nvme.localQid != 0 && cdIdle[0].nvme.freeSlotMask != 0xffff_ffff) ||
+                              core.nativeRing.active
+                let isServiceCore = (core.coreId == 0) && (core.cpuCount > 1)
+                let shouldPoll = if isServiceCore {
+                    blkBIdle && (earliestMs == 0 || earliestMs > curTick) && (hasActiveApTask(core) || c0HasIo)
+                } else {
+                    core.hvKind == 1 && core.cpuCount > 1 && core.activeTaskCount > 0 && core.tscPerUs != 0 &&
+                    blkBIdle && !core.net.ready && (earliestMs == 0 || earliestMs > curTick)
+                }
+                if shouldPoll {
+                    if serviceCoreIdlePoll(core, rxPeer, pm) {
                         idlePollStreak += 1
                         if idlePollStreak >= 4 {
                             core.lastTsc = arch.rdtsc()

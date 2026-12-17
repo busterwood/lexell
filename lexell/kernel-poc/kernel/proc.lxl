@@ -1429,6 +1429,9 @@ fn handleSpawnThreadMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm
         }
         // Strictly FIFO-reclaim handoff pages BEFORE starting the spawned thread.
         sendFreeFramesMsg(core, txPeer, msg.senderCore, cmd.handoffPhys, int(cmd.pages))
+        if core.coreId == 0 && core.cpuCount > 1 {
+            core.serviceCoreBorrows += 1
+        }
         core.activeTaskCount += 1
         core.eevdfResetSlot(u16(slot))
         core.enqueueReadySlot(u16(slot))
@@ -6876,7 +6879,123 @@ fn fillLocalThreadSlot(
     core.inCommitSection = 0
 }
 
-fn pickLeastLoadedCore(core: mut &tcb.CoreLocal, leaderIdx: int, sctx: tcb.ServiceCtx, preferLocal: bool): byte {
+fn evalCorePlacementLoad(
+    core: &tcb.CoreLocal,
+    mp: &[tcb.CorePeerTable],
+    nCpus: int,
+    leaderIdx: int,
+    c: int,
+    qosClass: byte,
+    core0HasServices: bool
+): u32 {
+    let isBatch = qosClass >= wlm.QOS_BATCH_BG
+    let tFlags = mp[0].coreTopoFlags[c]
+    var load = u32(mp[0].coreLoads[c]) * u32(3)
+    var realAct: u32 = 0
+    var peerBusy: u64 = 0
+    var peerIdle: u64 = 0
+    var c0FsBusy = false
+    if core.dynArenaBase != 0 {
+        let cl = core.remoteCoreRo(c)
+        realAct = u32(cl[0].activeTaskCount)
+        peerBusy = cl[0].busyTicks
+        peerIdle = cl[0].idleTicks
+        if c == 0 { c0FsBusy = cl[0].lexfs.activeMask != 0 }
+    } else if c == int(core.coreId) {
+        realAct = u32(core.activeTaskCount)
+        peerBusy = core.busyTicks
+        peerIdle = core.idleTicks
+        if c == 0 { c0FsBusy = core.lexfs.activeMask != 0 }
+    }
+
+    // 1. Elastic Service Core 0 + Core 0 SMT Sibling protection (all nCpus >= 2)
+    let isSvcSib = (tFlags & tcb.TOPO_F_SVC_SIBLING) != 0
+    if c == 0 {
+        if isBatch {
+            load += u32(1024)
+        } else if core0HasServices && peerBusy >= 60 && (peerBusy >= peerIdle || c0FsBusy) {
+            load += u32(3)
+        } else {
+            load += u32(1)
+        }
+    } else if isSvcSib {
+        if isBatch {
+            load += u32(1024)
+        } else {
+            load += if core0HasServices { u32(3) } else { u32(2) }
+        }
+    } else if c != int(core.coreId) && realAct > 0 {
+        if core.coreId != 0 && core.futexOps >= 4 && peerBusy >= 20 && mp[0].coreLoads[c] > 0 &&
+           (leaderIdx < 0 || core.tcbPtrRo(leaderIdx)[0].remoteLiveCount <= 2) {
+            load += u32(10)
+        } else {
+            load += u32(1)
+        }
+    }
+
+    // 2. SMT physical-core-first placement: spread across distinct physical cores before
+    //    doubling up on busy SMT siblings (and prefer primary over secondary when both idle).
+    if core.hasSmt != 0 && c != 0 && !isSvcSib {
+        let myPhys = mp[0].corePhysId[c]
+        var sibBusy = false
+        for s in 0..nCpus {
+            if s == c || mp[0].corePhysId[s] != myPhys { continue }
+            var sAct: u32 = 0
+            if core.dynArenaBase != 0 { sAct = u32(core.remoteCoreRo(s)[0].activeTaskCount) }
+            if mp[0].coreLoads[s] > 0 || sAct > 0 {
+                sibBusy = true
+                break
+            }
+        }
+        if sibBusy {
+            load += u32(2)
+        } else if (tFlags & tcb.TOPO_F_SMT_SIBLING) != 0 {
+            load += u32(1)
+        }
+    }
+
+    // 3. Intel Hybrid P-core / E-core WLM mapping (when CPUID 0x07/0 EDX[15] Hybrid is set)
+    if core.hasHybrid != 0 {
+        var cType: byte = if (tFlags & tcb.TOPO_F_PCORE) != 0 {
+            byte(0x40)
+        } else if (tFlags & tcb.TOPO_F_ECORE) != 0 {
+            byte(0x20)
+        } else if c == int(core.coreId) {
+            core.coreType
+        } else if core.dynArenaBase != 0 {
+            core.remoteCoreRo(c)[0].coreType
+        } else {
+            byte(0)
+        }
+        if qosClass <= wlm.QOS_LATENCY_SLA {
+            if cType == 0x20 { load += u32(9) }
+        } else if isBatch {
+            if cType == 0x40 { load += u32(6) }
+        } else {
+            if cType == 0x20 { load += u32(2) }
+        }
+    }
+
+    if c == 1 && core.mod1Size > 0 { load += u32(3) }
+    return load
+}
+
+fn evalL2ClusterPeersBusy(core: &tcb.CoreLocal, mp: &[tcb.CorePeerTable], nCpus: int, c: int): u32 {
+    let myL2 = mp[0].coreL2Group[c]
+    let myPhys = mp[0].corePhysId[c]
+    var busy: u32 = 0
+    for o in 0..nCpus {
+        if o == c || mp[0].coreL2Group[o] != myL2 || mp[0].corePhysId[o] == myPhys { continue }
+        var oAct: u32 = 0
+        if core.dynArenaBase != 0 { oAct = u32(core.remoteCoreRo(o)[0].activeTaskCount) }
+        if mp[0].coreLoads[o] > 0 || oAct > 0 {
+            busy += u32(mp[0].coreLoads[o]) + (if oAct > 0 { u32(1) } else { u32(0) })
+        }
+    }
+    return busy
+}
+
+pub fn pickLeastLoadedCore(core: mut &tcb.CoreLocal, leaderIdx: int, sctx: tcb.ServiceCtx, qosClass: byte, preferLocal: bool): byte {
     let nCpus = if core.cpuCount == 0 { 1 } else if int(core.cpuCount) > tcb.MAX_CORES { tcb.MAX_CORES } else { int(core.cpuCount) }
     if nCpus <= 1 { return 0 }
     let startC = if sctx.serviceId != 0 && sctx.teamId != 0 {
@@ -6885,7 +7004,7 @@ fn pickLeastLoadedCore(core: mut &tcb.CoreLocal, leaderIdx: int, sctx: tcb.Servi
         (int(core.nextThreadCore) + 1) % nCpus
     }
     if !core.hasPeers() {
-        let fb = if core.coreId != 0 && nCpus > 2 && startC == 0 { int(core.coreId) } else { startC }
+        let fb = if startC == 0 { 1 } else { startC }
         core.nextThreadCore = byte(fb)
         return byte(fb)
     }
@@ -6910,70 +7029,45 @@ fn pickLeastLoadedCore(core: mut &tcb.CoreLocal, leaderIdx: int, sctx: tcb.Servi
             }
         }
     }
+    var core0HasServices = false
+    if core.dynArenaBase != 0 {
+        let cl0 = core.remoteCoreRo(0)
+        core0HasServices = cl0[0].daemonTaskCount > 0 || cl0[0].lexfs.mounted != 0 || cl0[0].net.ready
+    } else if core.coreId == 0 {
+        core0HasServices = core.daemonTaskCount > 0 || core.lexfs.mounted != 0 || core.net.ready
+    }
     var minGlobalLoad: u32 = 0xffff_ffff
-    var globalBestC = if core.coreId != 0 && nCpus > 2 { int(core.coreId) } else { startC }
+    var minL2Busy: u32 = 0xffff_ffff
+    var globalBestC = if startC == 0 { 1 } else { startC }
     for step in 0..nCpus {
         let c = (startC + step) % nCpus
-        var load = u32(mp[0].coreLoads[c])
-        var realAct: u32 = 0
-        var peerBusy: u64 = 0
-        if core.dynArenaBase != 0 {
-            let cl = core.remoteCoreRo(c)
-            realAct = u32(cl[0].activeTaskCount)
-            peerBusy = cl[0].busyTicks
-        }
-        if c == 0 && core.coreId != 0 && nCpus > 2 {
-            // Bias Core 0 lightly for lexfsd/init headroom instead of hard-excluding it,
-            // so saturated multi-threaded servers can utilize all CPUs while light apps keep Core 0 clean.
-            load += if peerBusy >= 60 { u32(3) } else { u32(1) }
-        } else if c != int(core.coreId) && realAct > 0 {
-            if core.coreId != 0 && core.futexOps >= 4 && peerBusy >= 20 && mp[0].coreLoads[c] > 0 &&
-               (leaderIdx < 0 || core.tcbPtrRo(leaderIdx)[0].remoteLiveCount <= 2) {
-                load += u32(6)
-            } else {
-                load += u32(1)
-            }
-        }
-        if c == 1 && core.mod1Size > 0 { load += 1 }
-        if load < minGlobalLoad {
+        let load = evalCorePlacementLoad(core, mp, nCpus, leaderIdx, c, qosClass, core0HasServices)
+        let l2Busy = evalL2ClusterPeersBusy(core, mp, nCpus, c)
+        if load < minGlobalLoad || (load == minGlobalLoad && !preferLocal && l2Busy < minL2Busy) {
             minGlobalLoad = load
+            minL2Busy = l2Busy
             globalBestC = c
         }
     }
     var bestC = globalBestC
-    if preferLocal && core.numaNodeCount > 1 {
+    if preferLocal && (core.numaNodeCount > 1 || core.l3GroupCount > 1) {
         let myNode = core.numaNode
         let myL3   = core.l3Group
+        let myL2   = core.l2Group
         var bestTier: u32 = 99
         var bestLoad: u32 = 0xffff_ffff
         for step in 0..nCpus {
             let c = (startC + step) % nCpus
-            var load = u32(mp[0].coreLoads[c])
-            var realAct: u32 = 0
-            var peerBusy: u64 = 0
-            if core.dynArenaBase != 0 {
-                let cl = core.remoteCoreRo(c)
-                realAct = u32(cl[0].activeTaskCount)
-                peerBusy = cl[0].busyTicks
-            }
-            if c == 0 && core.coreId != 0 && nCpus > 2 {
-                load += if peerBusy >= 60 { u32(3) } else { u32(1) }
-            } else if c != int(core.coreId) && realAct > 0 {
-                if core.coreId != 0 && core.futexOps >= 4 && peerBusy >= 20 && mp[0].coreLoads[c] > 0 &&
-                   (leaderIdx < 0 || core.tcbPtrRo(leaderIdx)[0].remoteLiveCount <= 2) {
-                    load += u32(6)
-                } else {
-                    load += u32(1)
-                }
-            }
-            if c == 1 && core.mod1Size > 0 { load += 1 }
+            let load = evalCorePlacementLoad(core, mp, nCpus, leaderIdx, c, qosClass, core0HasServices)
             if load > minGlobalLoad { continue }
-            let tier: u32 = if mp[0].coreNumaNode[c] == myNode && mp[0].coreL3Group[c] == myL3 {
+            let tier: u32 = if mp[0].coreNumaNode[c] == myNode && mp[0].coreL3Group[c] == myL3 && mp[0].coreL2Group[c] == myL2 {
                 u32(0)
-            } else if mp[0].coreNumaNode[c] == myNode {
+            } else if mp[0].coreNumaNode[c] == myNode && mp[0].coreL3Group[c] == myL3 {
                 u32(1)
-            } else {
+            } else if mp[0].coreNumaNode[c] == myNode {
                 u32(2)
+            } else {
+                u32(3)
             }
             if tier < bestTier || (tier == bestTier && load < bestLoad) {
                 bestTier = tier
@@ -7008,7 +7102,7 @@ fn spawnThreadDistributed(
     if (flags & CLONE_SETTLS) != 0 && a5Tls != 0 { meta.regs.fsBase = a5Tls }
     writeCloneTids(core, pm, meta.regs.cr3, flags, a3Ptid, a4Ctid, tid)
 
-    let targetCore = pickLeastLoadedCore(core, leaderIdx, meta.svcCtx, true)
+    let targetCore = pickLeastLoadedCore(core, leaderIdx, meta.svcCtx, meta.enclave.qosClass, true)
     if targetCore == core.coreId {
         let childIdx = core.allocTcbSlot(pm)
         if childIdx < 0 {
@@ -7016,6 +7110,9 @@ fn spawnThreadDistributed(
             return ~u64(10) // -EAGAIN
         }
         fillLocalThreadSlot(core, pm, childIdx, templateIdx, leaderIdx, meta, cwdSlice)
+        if core.coreId == 0 && core.cpuCount > 1 {
+            core.serviceCoreBorrows += 1
+        }
     } else {
         if !dispatchRemoteSpawn(core, txPeer, pm, targetCore, leaderIdx, meta, cwdSlice) {
             decCoreLoad(core, int(targetCore))

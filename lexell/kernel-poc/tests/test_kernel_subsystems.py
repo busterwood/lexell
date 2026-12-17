@@ -1714,6 +1714,7 @@ fn bspMain(
     if step == 36 { return runStep36(core0, core1, pm, rep) }
     if step == 37 { return runStep37(core0, pm) }
     if step == 38 { return runStep38(core0, pm) }
+    if step == 39 { return runStep39(core0, pm) }
 
     return 999
 }
@@ -2379,7 +2380,7 @@ fn runStep26(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, rTest: mut &ring.Sp
     if ac.rmrrScope[1] != 2 || ac.rmrrBdfStart[1] != 0x0200 || ac.rmrrBdfEnd[1] != 0x0207 { return 2608 }
 
     // 4. u32 x2APIC IDs > 255
-    let mp = core0.peers()
+    let mp = arch.virtSliceMut[tcb.CorePeerTable](core0.peerTableVa, 1)
     let oldA0 = mp[0].apicIds[0]
     let oldA1 = mp[0].apicIds[1]
     let oldCons = rTest.consumerApicId
@@ -5581,6 +5582,175 @@ fn runStep38(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
     }
     return 0
 }
+
+fn s39ResetLoads(core0: mut &tcb.CoreLocal, mp: mut &[tcb.CorePeerTable], nCpus: int) {
+    for c in 0..nCpus { mp[0].coreLoads[c] = 0 }
+    core0.nextThreadCore = 0
+}
+
+fn runStep39(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
+    if !core0.hasPeers() { return 3901 }
+    let mp = arch.virtSliceMut[tcb.CorePeerTable](core0.peerTableVa, 1)
+    let emptySvc = tcb.zeroServiceCtx()
+
+    // Save state we mutate
+    let savedDynBase   = core0.dynArenaBase
+    let savedCpuCount  = core0.cpuCount
+    let savedCoreId    = core0.coreId
+    let savedDaemonCnt = core0.daemonTaskCount
+    let savedNumaCnt   = core0.numaNodeCount
+    let savedL3Cnt     = core0.l3GroupCount
+    let savedHasSmt    = core0.hasSmt
+    let savedHasHybrid = core0.hasHybrid
+
+    core0.dynArenaBase    = 0
+    core0.cpuCount        = 8
+    core0.coreId          = 0
+    core0.daemonTaskCount = 1
+    core0.numaNodeCount   = 1
+    core0.numaNode        = 0
+    core0.l3Group         = 0
+    core0.l2Group         = 0
+    core0.physCoreId      = 0
+
+    // --- 39A: SMT 4c/8t physical-core-first + Core-0 SMT sibling protection ---
+    core0.l3GroupCount = 1
+    core0.hasSmt       = 1
+    core0.hasHybrid    = 0
+    for c in 0..8 {
+        mp[0].apicIds[c]       = u32(c)
+        mp[0].coreNumaNode[c]  = 0
+        mp[0].coreL3Group[c]   = 0
+        mp[0].corePhysId[c]    = u16(c >> 1)
+        mp[0].coreL2Group[c]   = u16(c >> 1)
+        var tf: byte = 0
+        if (c & 1) == 1 {
+            tf |= tcb.TOPO_F_SMT_SIBLING
+            if c == 1 { tf |= tcb.TOPO_F_SVC_SIBLING }
+        }
+        mp[0].coreTopoFlags[c] = tf
+    }
+    s39ResetLoads(core0, mp, 8)
+    var m3: u32 = 0
+    for _i in 0..3 {
+        let p = proc.pickLeastLoadedCore(core0, -1, emptySvc, wlm.QOS_INTERACTIVE, true)
+        m3 |= (u32(1) << int(p))
+    }
+    if m3 != u32(0x54) { return 3910 } // must be App physical primaries {2, 4, 6}
+    let p4 = proc.pickLeastLoadedCore(core0, -1, emptySvc, wlm.QOS_INTERACTIVE, true)
+    if p4 != 0 { return 3911 } // 4th thread borrows Core 0 physical core before any SMT sibling
+    var m567: u32 = 0
+    for _i in 0..3 {
+        let p = proc.pickLeastLoadedCore(core0, -1, emptySvc, wlm.QOS_INTERACTIVE, true)
+        m567 |= (u32(1) << int(p))
+    }
+    if m567 != u32(0xa8) { return 3912 } // 5..7 fill App SMT siblings {3, 5, 7}
+    let p8 = proc.pickLeastLoadedCore(core0, -1, emptySvc, wlm.QOS_INTERACTIVE, true)
+    if p8 != 1 { return 3913 } // 8th thread borrows Core-0 SMT sibling last
+
+    // QOS_BATCH_BG must avoid BOTH Core 0 and Core-0 SMT sibling (1)
+    s39ResetLoads(core0, mp, 8)
+    var mb: u32 = 0
+    for _i in 0..12 {
+        let p = proc.pickLeastLoadedCore(core0, -1, emptySvc, wlm.QOS_BATCH_BG, true)
+        if p == 0 || p == 1 { return 3914 }
+        mb |= (u32(1) << int(p))
+    }
+    if mb != u32(0xfc) { return 3915 }
+
+    // --- 39B: Shared L2 cluster spread (!preferLocal) + 1-NUMA multi-CCD L3 locality (preferLocal) ---
+    core0.hasSmt       = 0
+    core0.hasHybrid    = 0
+    core0.numaNodeCount = 1
+    core0.l3GroupCount  = 2
+    for c in 0..8 {
+        mp[0].apicIds[c]       = u32(c)
+        mp[0].coreNumaNode[c]  = 0
+        mp[0].coreL3Group[c]   = if c < 4 { u16(0) } else { u16(1) }
+        mp[0].corePhysId[c]    = u16(c)
+        mp[0].coreL2Group[c]   = if c < 4 { u16(0) } else { u16(1) }
+        mp[0].coreTopoFlags[c] = 0
+    }
+    // Spread (!preferLocal): 1st picks cluster 0 (c=1), 2nd must pick cluster 1 (c in 4..7)!
+    s39ResetLoads(core0, mp, 8)
+    let sp1 = proc.pickLeastLoadedCore(core0, -1, emptySvc, wlm.QOS_INTERACTIVE, false)
+    let sp2 = proc.pickLeastLoadedCore(core0, -1, emptySvc, wlm.QOS_INTERACTIVE, false)
+    if mp[0].coreL2Group[int(sp1)] == mp[0].coreL2Group[int(sp2)] { return 3920 }
+
+    // 1-NUMA multi-CCD L3 locality (preferLocal=true, caller on Core 0 / CCD 0):
+    // First 3 interactive threads must stay on CCD 0 ({1, 2, 3}) before touching CCD 1 ({4..7})!
+    s39ResetLoads(core0, mp, 8)
+    var mccd0: u32 = 0
+    for _i in 0..3 {
+        let p = proc.pickLeastLoadedCore(core0, -1, emptySvc, wlm.QOS_INTERACTIVE, true)
+        mccd0 |= (u32(1) << int(p))
+    }
+    if mccd0 != u32(0x0e) { return 3921 }
+
+    // --- 39C: Intel Hybrid P-core (0..3) / E-core (4..7) WLM mapping + /proc/cores ---
+    core0.hasSmt       = 0
+    core0.hasHybrid    = 1
+    core0.l3GroupCount = 1
+    for c in 0..8 {
+        mp[0].apicIds[c]       = u32(c)
+        mp[0].coreNumaNode[c]  = 0
+        mp[0].coreL3Group[c]   = 0
+        mp[0].corePhysId[c]    = u16(c)
+        mp[0].coreL2Group[c]   = if c < 4 { u16(c) } else { u16(4) }
+        mp[0].coreTopoFlags[c] = if c < 4 { tcb.TOPO_F_PCORE } else { tcb.TOPO_F_ECORE }
+    }
+    // LATENCY_SLA -> P-cores {1, 2, 3} first (0 E-cores)
+    s39ResetLoads(core0, mp, 8)
+    var msla: u32 = 0
+    for _i in 0..3 {
+        let p = proc.pickLeastLoadedCore(core0, -1, emptySvc, wlm.QOS_LATENCY_SLA, true)
+        if p >= 4 { return 3930 }
+        msla |= (u32(1) << int(p))
+    }
+    if msla != u32(0x0e) { return 3931 }
+
+    // BATCH_BG -> E-cores {4, 5, 6, 7} first (0 P-cores, 0 Core 0)
+    s39ResetLoads(core0, mp, 8)
+    var mbg: u32 = 0
+    for _i in 0..4 {
+        let p = proc.pickLeastLoadedCore(core0, -1, emptySvc, wlm.QOS_BATCH_BG, true)
+        if p < 4 { return 3932 }
+        mbg |= (u32(1) << int(p))
+    }
+    if mbg != u32(0xf0) { return 3933 }
+
+    // INTERACTIVE -> P-cores {1,2,3}, then borrow Core 0 (P-core!), then overflow to E-cores {4,5,6,7}
+    s39ResetLoads(core0, mp, 8)
+    var mip: u32 = 0
+    for _i in 0..4 {
+        let p = proc.pickLeastLoadedCore(core0, -1, emptySvc, wlm.QOS_INTERACTIVE, true)
+        mip |= (u32(1) << int(p))
+    }
+    if mip != u32(0x0f) { return 3934 }
+    var mie: u32 = 0
+    for _i in 0..4 {
+        let p = proc.pickLeastLoadedCore(core0, -1, emptySvc, wlm.QOS_INTERACTIVE, true)
+        mie |= (u32(1) << int(p))
+    }
+    if mie != u32(0xf0) { return 3935 }
+
+    // Format /proc/cores with hybrid P/E + L2 + phys + smt into STAGE4_DATA_PHYS for C driver assertion
+    let outBuf = pm.sliceMut[byte](STAGE4_DATA_PHYS, 4096)
+    let nOut = procfs.formatFile(core0, procfs.PROC_G_CORES, 0, outBuf)
+    if nOut <= 0 || nOut >= 4095 { return 3936 }
+    outBuf[nOut] = 0
+
+    // Restore state
+    core0.dynArenaBase    = savedDynBase
+    core0.cpuCount        = savedCpuCount
+    core0.coreId          = savedCoreId
+    core0.daemonTaskCount = savedDaemonCnt
+    core0.numaNodeCount   = savedNumaCnt
+    core0.l3GroupCount    = savedL3Cnt
+    core0.hasSmt          = savedHasSmt
+    core0.hasHybrid       = savedHasHybrid
+    return 0
+}
 """
 
 HOST_C_DRIVER = """\
@@ -5971,7 +6141,7 @@ int main(int argc, char **argv) {
         assert(strcmp(p_up, "5.23 9.03\\n") == 0);
         assert(strcmp(p_load, "0.10 0.05 0.02 1/2 3\\n") == 0);
         assert(strstr(p_lk, "version=0.1.0-shared-nothing cpus=2 ticks=5230 syscalls=300 preempts=120") != NULL);
-        assert(strstr(p_lk, "busy_ticks=1200 idle_ticks=9030 idle_wakeups=450 tickless=0 tsc_mhz=0 hwp=0 c0_wakeups=450 c1_wakeups=0 fs_cache_hits=0 fs_cache_misses=0 fs_pinned_ro_pages=0 smep=0 umip=0 pcid=0 rdrand=0 svm=0 vmx=0 cat=0 lexvm_active=0 lexvm_vmexits=0 kernel_ver=1 hotswaps=0 schema=3 wlm_crit=1 wlm_inter=2 wlm_batch=3 wlm_dma_reserved=8 numa_nodes=1 ring_slots=256 eevdf_picks=0 eevdf_preempts=0 eevdf_vclock=0 eevdf_donations=0\\n") != NULL);
+        assert(strstr(p_lk, "busy_ticks=1200 idle_ticks=9030 idle_wakeups=450 tickless=0 tsc_mhz=0 hwp=0 c0_wakeups=450 c1_wakeups=0 fs_cache_hits=0 fs_cache_misses=0 fs_pinned_ro_pages=0 smep=0 umip=0 pcid=0 rdrand=0 svm=0 vmx=0 cat=0 lexvm_active=0 lexvm_vmexits=0 kernel_ver=1 hotswaps=0 schema=3 wlm_crit=1 wlm_inter=2 wlm_batch=3 wlm_dma_reserved=8 numa_nodes=1 ring_slots=256 eevdf_picks=0 eevdf_preempts=0 eevdf_vclock=0 eevdf_donations=0 service_core_borrows=0 service_core_reclaims=0 service_core_poll_hits=0\\n") != NULL);
         assert(strncmp(p_pstat, "2 (htop) S 1 2 2 0 -1 0 0 0 0 0 14 0 0 0 20 0 1 0 2 655360 160 ", 61) == 0);
         /* Count space-separated fields in /proc/2/stat -> must be exactly 52 */
         int fields = 0, in_tok = 0;
@@ -6177,6 +6347,18 @@ int main(int argc, char **argv) {
                  (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
     if (rc != 0) { fprintf(stderr, "Step 38 (Stage 6 ICMP/ICMPv6 Ping) failed rc=%d\\n", rc); return 1; }
     printf("PASS Stage 6 ICMP/ICMPv6 Host: IPv4/IPv6 SOCK_RAW (20B v4 hdr / 0B v6 hdr) + SOCK_DGRAM ping (auto-ID overwrite, ID filter, FIFO x3), external frame RX, 0 leaked frames\\n");
+
+    /* ---- Step 39: Elastic Service Core + Full Hardware Topology Placement (SMT, Core-0 Sibling, L2 Cluster, 1-NUMA Multi-CCD L3, Hybrid P/E) ---- */
+    rc = bspMain(39, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                 hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                 (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+    if (rc != 0) { fprintf(stderr, "Step 39 (Elastic Service Core + Hardware Topology) failed rc=%d\\n", rc); return 1; }
+    {
+        const char *p_cores = (const char *)(ram + STAGE4_DATA_PHYS);
+        assert(strstr(p_cores, "core=0 apic=0 numa=0 l3=0 l2=0 phys=0 smt=0 type=P ") != NULL);
+        assert(strstr(p_cores, "core=4 apic=4 numa=0 l3=0 l2=4 phys=4 smt=0 type=E ") != NULL);
+    }
+    printf("PASS Elastic Service Core & Topology Host: SMT 4c/8t phys-first + Core-0 sibling protection, L2 cluster spread, 1-NUMA multi-CCD L3 locality, Intel Hybrid P/E WLM + /proc/cores\\n");
 
     /* ---- Step 7: Verify rt_kernel_panic fires on bounds trap in child ---- */
     fflush(stdout);
