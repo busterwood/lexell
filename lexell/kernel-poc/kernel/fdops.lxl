@@ -410,21 +410,10 @@ fn closeSocketResource(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int,
     if sIdx < core.net.sockLoopEnd() {
         let ro = core.net.sockPtrRo(sIdx)[0]
         if ro.refCount <= 1 {
-            if ro.epollNodeIdx >= 0 {
-                core.net.sockPtr(sIdx)[0].epollNodeIdx = i32(-1)
-                unlinkClosedSockWatch(core, pm, ro.epollNodeIdx, ro.epollCore, ro.epollGen)
-            }
-            if (ro.sockFlags & net.SOCK_F_MULTI_EPOLL) != 0 && core.sockEpollExtraPhys != 0 {
-                core.net.sockPtr(sIdx)[0].sockFlags &= ~net.SOCK_F_MULTI_EPOLL
-                let tbl = pm.sliceMut[tcb.SockEpollExtra](core.sockEpollExtraPhys, tcb.SOCK_EPOLL_EXTRA_SLOTS)
-                for ei in 0..tcb.SOCK_EPOLL_EXTRA_SLOTS {
-                    if tbl[ei].used != 0 && int(tbl[ei].sockIdx) == sIdx {
-                        let e = tbl[ei]; tbl[ei].used = byte(0)
-                        if core.sockEpollExtraCount > 0 { core.sockEpollExtraCount -= 1 }
-                        unlinkClosedSockWatch(core, pm, e.epollNodeIdx, e.epollCore, e.epollGen)
-                    }
-                }
-                if core.sockEpollExtraCount == 0 { core.freeSockEpollExtra(pm) }
+            if ro.waitHead.hasWatchers() {
+                var wh = ro.waitHead
+                core.waitHeadUnlinkAll(pm, mut &wh, ring.WH_OBJ_SOCK, u16(sIdx))
+                core.net.sockPtr(sIdx)[0].waitHead = wh
             }
             if ro.state == net.SOCK_LISTEN && ro.sockKind == net.SOCK_KIND_TCP && core.cpuCount > 1 {
                 core.regReusePortLocal(pm, core.coreId, u16(sIdx), ro.localPort, false)
@@ -501,6 +490,21 @@ fn closeSocketResource(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int,
     core.net.releaseSocket(mut &core.pool, pm, sIdx)
 }
 
+fn detachAndUnlinkEpollNode(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, nodeIdx: i32) {
+    let wn = core.epollWatchPtr(pm, nodeIdx)[0]
+    if wn.ownerCore == core.coreId {
+        detachLocalWaitHead(core, pm, wn.resKind, wn.resId, core.coreId, nodeIdx, u16(0))
+    } else if isWaitHeadKind(wn.resKind, wn.resId) {
+        var up: [48]byte = [0; 48]
+        up[0] = byte(3); up[1] = core.coreId; up[2] = wn.resKind
+        ring.putU32LE(mut &up, 4, u32(nodeIdx))
+        ring.putU32LE(mut &up, 8, wn.resId)
+        ring.putU16LE(mut &up, 12, wn.watchGen)
+        let _ = core.pushPeerMsg(wn.ownerCore, ring.msgWithPayload(ring.OP_EPOLL_NOTIFY, core.coreId, byte(14), up))
+    }
+    core.unlinkAndFreeEpollNode(pm, nodeIdx)
+}
+
 fn closeEpollResource(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, eIdx: int) {
     if !core.epollValid(eIdx) || !core.epollPtr(pm, eIdx)[0].used { return }
     if core.epollPtr(pm, eIdx)[0].refCount > 1 {
@@ -510,36 +514,26 @@ fn closeEpollResource(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, eIdx: int) 
     while true {
         let head = core.epollPtr(pm, eIdx)[0].instHead
         if head < 0 { break }
-        let wn = core.epollWatchPtr(pm, head)[0]
-        let rk = wn.resKind
-        let oc = wn.ownerCore
-        let rid = int(wn.resId)
-        if oc == core.coreId {
-            if rk == tcb.FD_SOCKET {
-                core.detachSockEpollWatcher(pm, rid, core.coreId, head, u16(0))
-            } else if (rk == tcb.FD_PIPE_READ || rk == tcb.FD_PIPE_WRITE) && rid < 16 && core.pipeEpollNode[rid] == head {
-                core.pipeEpollNode[rid] = i32(-1)
-            } else if rk == tcb.FD_EVENTFD && rid < 32 && core.efdEpollNode[rid] == head {
-                core.efdEpollNode[rid] = i32(-1)
-            } else if rk == tcb.FD_LEXFS_FILE && (wn.resId & LEXFS_RES_RID_FLAG) != 0 {
-                detachLexFsResEpoll(core, pm, wn.resId, core.coreId, head, u16(0))
-            }
-        } else if rk == tcb.FD_SOCKET || rk == tcb.FD_EVENTFD || rk == tcb.FD_PIPE_READ || rk == tcb.FD_PIPE_WRITE ||
-                  (rk == tcb.FD_LEXFS_FILE && (wn.resId & LEXFS_RES_RID_FLAG) != 0) {
-            var up: [48]byte = [0; 48]
-            up[0] = byte(3)
-            up[1] = core.coreId
-            up[2] = rk
-            ring.putU32LE(mut &up, 4, u32(head))
-            ring.putU32LE(mut &up, 8, u32(rid))
-            ring.putU16LE(mut &up, 12, wn.watchGen)
-            let _ = core.pushPeerMsg(oc, ring.msgWithPayload(ring.OP_EPOLL_NOTIFY, core.coreId, byte(14), up))
-        }
-        core.unlinkAndFreeEpollNode(pm, head)
+        detachAndUnlinkEpollNode(core, pm, head)
     }
     core.epollPtr(pm, eIdx)[0].used = false
     core.epollPtr(pm, eIdx)[0].refCount = byte(0)
     core.maybeFreeEpollChunks(pm)
+}
+
+pub fn removeFdFromAllEpolls(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, fd: i32, ownerTgid: u32) {
+    if core.epollWatchActive == 0 || core.epollWatchDirPhys == 0 { return }
+    for ch in 0..16 {
+        if core.epollChunksPhys[ch] == 0 { continue }
+        for j in 0..tcb.EPOLL_CHUNK_SLOTS {
+            let eIdx = (ch << 6) + j
+            let ep = core.epollPtr(pm, eIdx)[0]
+            if !ep.used { continue }
+            if ownerTgid != 0 && ep.ownerTgid != 0 && ep.ownerTgid != ownerTgid { continue }
+            let n = core.findEpollNodeForFd(pm, eIdx, fd)
+            if n >= 0 { detachAndUnlinkEpollNode(core, pm, n) }
+        }
+    }
 }
 
 pub fn closeResourceByKind(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, kind0: byte, targetIdx0: u16) {
@@ -556,6 +550,9 @@ pub fn closeResourceByKind(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, kind0:
                 core.pipes[pIdx].readEndClosed = true
                 retryBlockedPipeWriters(core, pm, pIdx)
                 if core.pipes[pIdx].writers == 0 {
+                    var wh = core.pipes[pIdx].waitHead
+                    core.waitHeadUnlinkAll(pm, mut &wh, ring.WH_OBJ_PIPE, u16(pIdx))
+                    core.pipes[pIdx].waitHead = wh
                     core.pipes[pIdx].destroy(mut &core.pool, pm)
                 }
             }
@@ -579,6 +576,9 @@ pub fn closeResourceByKind(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, kind0:
                 }
                 let _ = retryBlockedPipeReaders(core, pm, pIdx)
                 if core.pipes[pIdx].readers == 0 {
+                    var wh = core.pipes[pIdx].waitHead
+                    core.waitHeadUnlinkAll(pm, mut &wh, ring.WH_OBJ_PIPE, u16(pIdx))
+                    core.pipes[pIdx].waitHead = wh
                     core.pipes[pIdx].destroy(mut &core.pool, pm)
                 }
             }
@@ -594,6 +594,9 @@ pub fn closeResourceByKind(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, kind0:
             if core.eventfds[eIdx].refCount > 1 {
                 core.eventfds[eIdx].refCount -= 1
             } else {
+                var wh = core.eventfds[eIdx].waitHead
+                core.waitHeadUnlinkAll(pm, mut &wh, ring.WH_OBJ_EFD, u16(eIdx))
+                core.eventfds[eIdx].waitHead = ring.emptyWaitHead()
                 core.eventfds[eIdx].used     = false
                 core.eventfds[eIdx].refCount = 0
                 core.eventfds[eIdx].flags    = 0
@@ -611,31 +614,18 @@ pub fn closeResourceByKind(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, kind0:
     }
 }
 
-fn unlinkClosedSockWatch(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, epN: i32, epC: byte, wGen: u16) {
-    if epC == core.coreId { core.unlinkAndFreeEpollNode(pm, epN); return }
-    var ep: [48]byte = [0; 48]; ep[0] = byte(2); ring.putU32LE(mut &ep, 4, u32(epN)); ring.putU16LE(mut &ep, 8, wGen)
-    let _ = core.pushPeerMsg(epC, ring.msgWithPayloadMuxUrgent(ring.OP_EPOLL_NOTIFY, core.coreId, byte(10), ep))
-}
-
-fn cleanupHookedEpollNode(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, myTgid: u32, n: i32, epC: byte, wGen: u16): bool {
-    if n < 0 { return false }
-    if epC == core.coreId && core.epollWatchDirPhys != 0 {
-        let w = core.epollWatchPtr(pm, n)[0]
-        let epTg = if core.epollValid(int(w.epollIdx)) { core.epollPtr(pm, int(w.epollIdx))[0].ownerTgid } else { u32(0) }
-        if epTg == 0 || myTgid == 0 || epTg == myTgid {
-            core.unlinkAndFreeEpollNode(pm, n)
-            return true
-        }
-        return false
-    } else if epC != core.coreId {
-        var ep: [48]byte = [0; 48]
-        ep[0] = byte(2)
-        ring.putU32LE(mut &ep, 4, u32(n))
-        ring.putU16LE(mut &ep, 8, wGen)
-        let _u = core.pushPeerMsg(epC, ring.msgWithPayloadMuxUrgent(ring.OP_EPOLL_NOTIFY, core.coreId, byte(10), ep))
-        return true
-    }
-    return false
+fn tryFastCloseWaitHead(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, rk: byte, targetIdx: u16, fd: i32, myTgid: u32): bool {
+    if core.epollWatchDirPhys == 0 { return false }
+    var ok: byte = 0; var oi: u16 = 0; var aux: u32 = 0; var wh = ring.emptyWaitHead()
+    if !readLocalWaitHead(core, pm, rk, u32(targetIdx), mut &ok, mut &oi, mut &aux, mut &wh) { return false }
+    if wh.nodeIdx < 0 || (wh.flags & ring.WH_F_OVERFLOW) != 0 || wh.core != core.coreId { return false }
+    let w = core.epollWatchPtr(pm, wh.nodeIdx)[0]
+    if !w.used || w.fd != fd { return false }
+    let epTg = if core.epollValid(int(w.epollIdx)) { core.epollPtr(pm, int(w.epollIdx))[0].ownerTgid } else { u32(0) }
+    if epTg != 0 && myTgid != 0 && epTg != myTgid { return false }
+    detachLocalWaitHead(core, pm, rk, u32(targetIdx), core.coreId, wh.nodeIdx, u16(0))
+    core.unlinkAndFreeEpollNode(pm, wh.nodeIdx)
+    return true
 }
 
 pub fn closeFd(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: int): i32 {
@@ -690,29 +680,8 @@ pub fn closeFd(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: int)
     if fe.kind != tcb.FD_EPOLL && core.epollWatchActive > 0 {
         let myOwner = core.fdOwner(idx)
         let myTgid = u32(if core.tcbPtrRo(myOwner)[0].tgid != 0 { core.tcbPtrRo(myOwner)[0].tgid } else { core.tcbPtrRo(myOwner)[0].id })
-        if fe.kind == tcb.FD_PIPE_READ || fe.kind == tcb.FD_PIPE_WRITE {
-            let pIdx = int(fe.targetIdx) & pipe.PIPE_MASK
-            if cleanupHookedEpollNode(core, pm, myTgid, core.pipeEpollNode[pIdx], core.pipeEpollCore[pIdx], core.pipeEpollGen[pIdx]) {
-                core.pipeEpollNode[pIdx] = i32(-1)
-            }
-        } else if fe.kind == tcb.FD_EVENTFD {
-            let eIdx = int(fe.targetIdx) & tcb.EVENTFD_MASK
-            if cleanupHookedEpollNode(core, pm, myTgid, core.efdEpollNode[eIdx], core.efdEpollCore[eIdx], core.efdEpollGen[eIdx]) {
-                core.efdEpollNode[eIdx] = i32(-1)
-            }
-        } else {
-            if remoteOwner == core.coreId && fe.kind == tcb.FD_SOCKET && int(fe.targetIdx) < core.net.sockLoopEnd() {
-                let epN = core.net.sockPtrRo(int(fe.targetIdx))[0].epollNodeIdx
-                let epC = core.net.sockPtrRo(int(fe.targetIdx))[0].epollCore
-                if epN >= 0 && epC == core.coreId && core.epollWatchDirPhys != 0 {
-                    let w = core.epollWatchPtr(pm, epN)[0]
-                    let epTg = if core.epollValid(int(w.epollIdx)) { core.epollPtr(pm, int(w.epollIdx))[0].ownerTgid } else { u32(0) }
-                    if epTg == 0 || myTgid == 0 || epTg == myTgid {
-                        core.detachSockEpollWatcher(pm, int(fe.targetIdx), epC, epN, u16(0))
-                    }
-                }
-            }
-            core.removeFdFromAllEpolls(pm, i32(fd), myTgid)
+        if !(remoteOwner == core.coreId && tryFastCloseWaitHead(core, pm, fe.kind, fe.targetIdx, i32(fd), myTgid)) {
+            removeFdFromAllEpolls(core, pm, i32(fd), myTgid)
         }
     }
     return 0
@@ -1276,30 +1245,88 @@ pub fn enqueueLexFsResPollNotifyByLid(core: mut &tcb.CoreLocal, pm: arch.PhysMap
     enqueueLexFsResPollNotify(core, pm, int(me.ownerSlot), ino, wantedEvents)
 }
 
-pub fn attachLexFsResEpoll(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, rid: u32, epC: byte, epN: i32, wGen: u16) {
-    if (rid & LEXFS_RES_RID_FLAG) == 0 { return }
-    let oSlot = int((rid >> 24) & 0xff)
-    let ino = rid & 0xffff
-    if oSlot < 0 || oSlot >= lexfs.MAX_CORE_LEXFS_SLOTS || (oSlot > 0 && core.extraLexFsSlots[oSlot - 1] == 0) {
-        return
-    }
-    let fs = core.lexfsPtrRo(oSlot)
-    if fs.mounted == 0 || fs.chanPagesPhys == 0 { return }
-    let cs = pm.sliceMut[lexfs.LexFsChanState](fs.chanPagesPhys, 1)
-    lexfs.resEpollAttach(mut &cs[0], ino, epC, epN, wGen)
+pub fn isWaitHeadKind(rk: byte, rid: u32): bool {
+    return rk == tcb.FD_SOCKET || rk == tcb.FD_EVENTFD || rk == tcb.FD_PIPE_READ || rk == tcb.FD_PIPE_WRITE ||
+           rk == tcb.FD_PTY_MASTER || rk == tcb.FD_PTY_SLAVE || rk == tcb.FD_TIMERFD ||
+           (rk == tcb.FD_LEXFS_FILE && (rid & LEXFS_RES_RID_FLAG) != 0)
 }
 
-pub fn detachLexFsResEpoll(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, rid: u32, epC: byte, epN: i32, wGen: u16) {
-    if (rid & LEXFS_RES_RID_FLAG) == 0 { return }
-    let oSlot = int((rid >> 24) & 0xff)
-    let ino = rid & 0xffff
-    if oSlot < 0 || oSlot >= lexfs.MAX_CORE_LEXFS_SLOTS || (oSlot > 0 && core.extraLexFsSlots[oSlot - 1] == 0) {
-        return
+fn readLocalWaitHead(
+    core: &tcb.CoreLocal, pm: arch.PhysMapper, rk: byte, rid: u32,
+    outKind: mut &byte, outIdx: mut &u16, outAux: mut &u32, outWh: mut &ring.WaitHead
+): bool {
+    outAux = u32(0)
+    if rk == tcb.FD_SOCKET && int(rid) < core.net.sockLoopEnd() {
+        outKind = ring.WH_OBJ_SOCK; outIdx = u16(rid); outWh = core.net.sockPtrRo(int(rid))[0].waitHead; return true
     }
-    let fs = core.lexfsPtrRo(oSlot)
-    if fs.chanPagesPhys == 0 { return }
-    let cs = pm.sliceMut[lexfs.LexFsChanState](fs.chanPagesPhys, 1)
-    lexfs.resEpollDetach(mut &cs[0], ino, epC, epN, wGen)
+    if (rk == tcb.FD_PIPE_READ || rk == tcb.FD_PIPE_WRITE) && int(rid) < 16 {
+        let p = int(rid) & pipe.PIPE_MASK
+        outKind = ring.WH_OBJ_PIPE; outIdx = u16(p); outWh = core.pipes[p].waitHead; return true
+    }
+    if rk == tcb.FD_EVENTFD && int(rid) < 32 {
+        let e = int(rid) & tcb.EVENTFD_MASK
+        outKind = ring.WH_OBJ_EFD; outIdx = u16(e); outWh = core.eventfds[e].waitHead; return true
+    }
+    if (rk == tcb.FD_PTY_MASTER || rk == tcb.FD_PTY_SLAVE) && pty.isSlotActive(core, pm, int(rid)) {
+        let s = pm.sliceMut[pty.PtySlot](core.ptyTablePhys, pty.MAX_PTYS)[int(rid)]
+        outKind = if rk == tcb.FD_PTY_MASTER { ring.WH_OBJ_PTY_MASTER } else { ring.WH_OBJ_PTY_SLAVE }
+        outIdx = u16(rid); outWh = if rk == tcb.FD_PTY_MASTER { s.masterWait } else { s.slaveWait }; return true
+    }
+    if rk == tcb.FD_TIMERFD && core.timerfdTablePhys != 0 && int(rid) < tcb.MAX_TIMERFDS {
+        let t = int(rid) & tcb.TIMERFD_MASK
+        let sl = pm.sliceMut[timerfd.TimerFdSlot](core.timerfdTablePhys, tcb.MAX_TIMERFDS)[t]
+        if !sl.used { return false }
+        outKind = ring.WH_OBJ_TIMERFD; outIdx = u16(t); outWh = sl.waitHead; return true
+    }
+    if rk == tcb.FD_LEXFS_FILE && (rid & LEXFS_RES_RID_FLAG) != 0 {
+        let oSlot = int((rid >> 24) & 0xff)
+        if oSlot >= 0 && oSlot < lexfs.MAX_CORE_LEXFS_SLOTS && (oSlot == 0 || core.extraLexFsSlots[oSlot - 1] != 0) {
+            let fs = core.lexfsPtrRo(oSlot)
+            if fs.chanPagesPhys != 0 {
+                let cs = pm.sliceMut[lexfs.LexFsChanState](fs.chanPagesPhys, 1)
+                outKind = ring.WH_OBJ_LEXFS; outIdx = u16(oSlot)
+                outAux = cs[0].resWaitIno; outWh = cs[0].resWaitHead; return true
+            }
+        }
+    }
+    return false
+}
+
+fn writeLocalWaitHead(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, objKind: byte, objIdx: u16, wh: ring.WaitHead, aux: u32) {
+    let i = int(objIdx)
+    if objKind == ring.WH_OBJ_SOCK { core.net.sockPtr(i)[0].waitHead = wh }
+    else if objKind == ring.WH_OBJ_PIPE { core.pipes[i].waitHead = wh }
+    else if objKind == ring.WH_OBJ_EFD { core.eventfds[i].waitHead = wh }
+    else if objKind == ring.WH_OBJ_PTY_MASTER { pm.sliceMut[pty.PtySlot](core.ptyTablePhys, pty.MAX_PTYS)[i].masterWait = wh }
+    else if objKind == ring.WH_OBJ_PTY_SLAVE { pm.sliceMut[pty.PtySlot](core.ptyTablePhys, pty.MAX_PTYS)[i].slaveWait = wh }
+    else if objKind == ring.WH_OBJ_TIMERFD { pm.sliceMut[timerfd.TimerFdSlot](core.timerfdTablePhys, tcb.MAX_TIMERFDS)[i].waitHead = wh }
+    else if objKind == ring.WH_OBJ_LEXFS {
+        let cs = pm.sliceMut[lexfs.LexFsChanState](core.lexfsPtrRo(i).chanPagesPhys, 1)
+        cs[0].resWaitHead = wh; cs[0].resWaitIno = aux
+    }
+}
+
+pub fn attachLocalWaitHead(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, rk: byte, rid: u32, epC: byte, epN: i32, wGen: u16): bool {
+    var ok: byte = 0; var oi: u16 = 0; var aux: u32 = 0; var wh = ring.emptyWaitHead()
+    if !readLocalWaitHead(core, pm, rk, rid, mut &ok, mut &oi, mut &aux, mut &wh) { return false }
+    let objAux = if ok == ring.WH_OBJ_LEXFS { rid & 0xffff } else { u32(0) }
+    let res = core.waitHeadAttach(pm, mut &wh, mut &aux, ok, oi, objAux, epC, epN, wGen)
+    writeLocalWaitHead(core, pm, ok, oi, wh, aux)
+    return res
+}
+
+pub fn detachLocalWaitHead(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, rk: byte, rid: u32, epC: byte, epN: i32, wGen: u16) {
+    var ok: byte = 0; var oi: u16 = 0; var aux: u32 = 0; var wh = ring.emptyWaitHead()
+    if !readLocalWaitHead(core, pm, rk, rid, mut &ok, mut &oi, mut &aux, mut &wh) { return }
+    core.waitHeadDetach(pm, mut &wh, mut &aux, ok, oi, epC, epN, wGen)
+    writeLocalWaitHead(core, pm, ok, oi, wh, aux)
+}
+
+pub fn clearLocalWaitHeadEdge(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, rk: byte, rid: u16, edgeBit: byte): bool {
+    var ok: byte = 0; var oi: u16 = 0; var aux: u32 = 0; var wh = ring.emptyWaitHead()
+    if !readLocalWaitHead(core, pm, rk, u32(rid), mut &ok, mut &oi, mut &aux, mut &wh) { return false }
+    core.waitHeadClearEdge(pm, wh, ok, oi, edgeBit)
+    return true
 }
 
 pub fn notifyLexFsResEpoll(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, slot: int, ino: u32, rev: u32) {
@@ -1309,12 +1336,9 @@ pub fn notifyLexFsResEpoll(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, slot: 
     let fs = core.lexfsPtrRo(slot)
     if fs.chanPagesPhys == 0 { return }
     let cs = pm.sliceMut[lexfs.LexFsChanState](fs.chanPagesPhys, 1)
-    for i in 0..lexfs.LEXFS_RES_EPOLL_WATCHERS {
-        let w = cs[0].resEpollWatches[i]
-        if w.used != 0 && (ino == 0 || w.ino == ino) {
-            notifyEpollTargetWithRev(core, pm, w.epollNodeIdx, w.epollCore, w.watchGen, rev)
-        }
-    }
+    let wh = cs[0].resWaitHead
+    if !wh.hasWatchers() { return }
+    core.waitHeadNotifyAux(pm, wh, cs[0].resWaitIno, ring.WH_OBJ_LEXFS, u16(slot), ino, rev)
 }
 
 pub fn fdPollEvents(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: i32): u32 {
@@ -1328,63 +1352,29 @@ pub fn fdPollEvents(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: i32
     return fdPollEventsByRes(core, pm, idx, fe.kind, fe.targetIdx, fe.offset)
 }
 
-pub fn notifyEpollTargetWithRev(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, epN: i32, epC: byte, wGen: u16, rev: u32) {
-    if epN < 0 { return }
-    if epC == core.coreId {
-        if core.epollWatchDirPhys == 0 { return }
-        let wn = core.epollWatchPtr(pm, epN)[0]
-        if wn.used && (wn.lastEv & tcb.EPOLL_LASTEV_DISARMED) == 0 && (rev & (u32(wn.events) | POLLERR | POLLHUP)) != 0 {
-            core.pushEpollReady(pm, int(wn.epollIdx), epN)
-        }
-    } else {
-        var p: [48]byte = [0; 48]
-        p[0] = byte(0)
-        ring.putU32LE(mut &p, 4, u32(epN))
-        ring.putU32LE(mut &p, 8, rev)
-        ring.putU16LE(mut &p, 12, wGen)
-        let _ = core.pushPeerMsg(epC, ring.msgWithPayloadMuxUrgent(ring.OP_EPOLL_NOTIFY, core.coreId, byte(14), p))
-    }
-}
-
-pub fn notifySingleEpollTarget(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, rk: byte, rid: int, epN: i32, epC: byte, wGen: u16) {
-    if epN < 0 { return }
-    let rev = if rk == tcb.FD_PIPE_READ || rk == tcb.FD_PIPE_WRITE {
-        fdPollEventsByRes(core, pm, 0, tcb.FD_PIPE_READ, u16(rid), u32(0)) |
-        fdPollEventsByRes(core, pm, 0, tcb.FD_PIPE_WRITE, u16(rid), u32(0))
-    } else {
-        fdPollEventsByRes(core, pm, 0, rk, u16(rid), u32(0))
-    }
-    notifyEpollTargetWithRev(core, pm, epN, epC, wGen, rev)
-}
-
 pub fn notifySocketEpoll(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int) {
     if sIdx < 0 || sIdx >= core.net.sockLoopEnd() { return }
-    let ro = core.net.sockPtrRo(sIdx)[0]
-    let hasMulti = (ro.sockFlags & net.SOCK_F_MULTI_EPOLL) != 0 && core.sockEpollExtraPhys != 0
-    if ro.epollNodeIdx < 0 && !hasMulti { return }
+    let wh = core.net.sockPtrRo(sIdx)[0].waitHead
+    if !wh.hasWatchers() { return }
     let rev = fdPollEventsByRes(core, pm, 0, tcb.FD_SOCKET, u16(sIdx), u32(0))
-    if ro.epollNodeIdx >= 0 {
-        notifyEpollTargetWithRev(core, pm, ro.epollNodeIdx, ro.epollCore, ro.epollGen, rev)
-    }
-    if hasMulti {
-        let tbl = pm.sliceMut[tcb.SockEpollExtra](core.sockEpollExtraPhys, tcb.SOCK_EPOLL_EXTRA_SLOTS)
-        for i in 0..tcb.SOCK_EPOLL_EXTRA_SLOTS {
-            let e = tbl[i]
-            if e.used != 0 && int(e.sockIdx) == sIdx {
-                notifyEpollTargetWithRev(core, pm, e.epollNodeIdx, e.epollCore, e.epollGen, rev)
-            }
-        }
-    }
+    core.waitHeadNotify(pm, wh, ring.WH_OBJ_SOCK, u16(sIdx), rev)
 }
 
 pub fn notifyEventFdEpoll(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, eIdx: int) {
     if eIdx < 0 || eIdx >= 32 { return }
-    notifySingleEpollTarget(core, pm, tcb.FD_EVENTFD, eIdx, core.efdEpollNode[eIdx], core.efdEpollCore[eIdx], core.efdEpollGen[eIdx])
+    let wh = core.eventfds[eIdx].waitHead
+    if !wh.hasWatchers() { return }
+    let rev = fdPollEventsByRes(core, pm, 0, tcb.FD_EVENTFD, u16(eIdx), u32(0))
+    core.waitHeadNotify(pm, wh, ring.WH_OBJ_EFD, u16(eIdx), rev)
 }
 
 pub fn notifyPipeEpoll(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, pIdx: int) {
     if pIdx < 0 || pIdx >= 16 { return }
-    notifySingleEpollTarget(core, pm, tcb.FD_PIPE_READ, pIdx, core.pipeEpollNode[pIdx], core.pipeEpollCore[pIdx], core.pipeEpollGen[pIdx])
+    let wh = core.pipes[pIdx].waitHead
+    if !wh.hasWatchers() { return }
+    let rev = fdPollEventsByRes(core, pm, 0, tcb.FD_PIPE_READ, u16(pIdx), u32(0)) |
+              fdPollEventsByRes(core, pm, 0, tcb.FD_PIPE_WRITE, u16(pIdx), u32(0))
+    core.waitHeadNotify(pm, wh, ring.WH_OBJ_PIPE, u16(pIdx), rev)
 }
 
 pub fn blkdevQueueBytes(q: &virtio_blk.CoreBlkQueue): u64 {

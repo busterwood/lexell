@@ -17,10 +17,14 @@ pub type TimerFdSlot = value record {
     pub expireTick: u64
     pub intervalTicks: u64
     pub expirations: u64
+    pub waitHead: ring.WaitHead
 }
 
 fn emptySlot(): TimerFdSlot {
-    return TimerFdSlot{ used: false, refCount: 0, clockId: 0, pad: 0, pad2: 0, expireTick: 0, intervalTicks: 0, expirations: 0 }
+    return TimerFdSlot{
+        used: false, refCount: 0, clockId: 0, pad: 0, pad2: 0,
+        expireTick: 0, intervalTicks: 0, expirations: 0, waitHead: ring.emptyWaitHead()
+    }
 }
 
 fn ensureTable(core: mut &tcb.CoreLocal, pm: arch.PhysMapper): bool {
@@ -50,7 +54,7 @@ fn clockNowMs(core: mut &tcb.CoreLocal, clockId: byte): u64 {
     return monoMs
 }
 
-fn advanceSlot(s: mut &TimerFdSlot, nowTicks: u64) {
+fn advanceSlot(s: mut &TimerFdSlot, nowTicks: u64): bool {
     if s.used && s.expireTick != 0 && nowTicks >= s.expireTick {
         if s.intervalTicks == 0 {
             s.expirations += 1
@@ -60,7 +64,9 @@ fn advanceSlot(s: mut &TimerFdSlot, nowTicks: u64) {
             s.expirations += missed
             s.expireTick += missed * s.intervalTicks
         }
+        return true
     }
+    return false
 }
 
 fn writeItimerspec(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cr3: u64, va: u64, s: &TimerFdSlot, nowTicks: u64): bool {
@@ -86,7 +92,7 @@ pub fn sysCreate(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, clocki
     if slot < 0 { return -24 } // -EMFILE
     slots[slot] = TimerFdSlot{
         used: true, refCount: 1, clockId: byte(clockid), pad: 0, pad2: 0,
-        expireTick: 0, intervalTicks: 0, expirations: 0
+        expireTick: 0, intervalTicks: 0, expirations: 0, waitHead: ring.emptyWaitHead()
     }
     return slot
 }
@@ -114,7 +120,7 @@ pub fn sysSettime(
     let nowTicks = core.syncTicksFromTsc()
     let slots = pm.sliceMut[TimerFdSlot](core.timerfdTablePhys, tcb.MAX_TIMERFDS)
     if !slots[tIdx].used { return ~u64(8) }
-    advanceSlot(mut &slots[tIdx], nowTicks)
+    let _ = advanceSlot(mut &slots[tIdx], nowTicks)
     if oldVa != 0 {
         let cur = slots[tIdx]
         if !writeItimerspec(core, pm, cr3, oldVa, &cur, nowTicks) { return ~u64(13) }
@@ -123,6 +129,7 @@ pub fn sysSettime(
     let valMs = nsToMsCeil(valSec, valNs)
     slots[tIdx].expirations = 0
     slots[tIdx].intervalTicks = if (intSec != 0 || intNs != 0) && intMs == 0 { 1 } else { intMs }
+    var immFired = false
     if valSec == 0 && valNs == 0 {
         slots[tIdx].expireTick = 0
     } else if (flags & 1) != 0 {
@@ -130,12 +137,21 @@ pub fn sysSettime(
         if valMs <= clkNow {
             slots[tIdx].expirations = 1
             slots[tIdx].expireTick = if slots[tIdx].intervalTicks > 0 { nowTicks +% slots[tIdx].intervalTicks } else { 0 }
+            immFired = true
         } else {
             slots[tIdx].expireTick = nowTicks +% (valMs - clkNow)
         }
     } else {
         let d = if valMs == 0 { u64(1) } else { valMs }
         slots[tIdx].expireTick = nowTicks +% d
+    }
+    let wh = slots[tIdx].waitHead
+    if wh.hasWatchers() {
+        if immFired {
+            core.waitHeadNotify(pm, wh, ring.WH_OBJ_TIMERFD, u16(tIdx), u32(0x0041))
+        } else {
+            core.waitHeadClearEdge(pm, wh, ring.WH_OBJ_TIMERFD, u16(tIdx), byte(1))
+        }
     }
     return 0
 }
@@ -149,7 +165,7 @@ pub fn sysGettime(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fdU64
     let nowTicks = core.syncTicksFromTsc()
     let slots = pm.sliceMut[TimerFdSlot](core.timerfdTablePhys, tcb.MAX_TIMERFDS)
     if !slots[tIdx].used { return ~u64(8) }
-    advanceSlot(mut &slots[tIdx], nowTicks)
+    let _ = advanceSlot(mut &slots[tIdx], nowTicks)
     let cur = slots[tIdx]
     return if writeItimerspec(core, pm, core.tcbPtr(idx)[0].regs.cr3, currVa, &cur, nowTicks) { 0 } else { ~u64(13) }
 }
@@ -173,7 +189,7 @@ pub fn readFd(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fe: tcb.F
     let nowTicks = core.syncTicksFromTsc()
     let slots = pm.sliceMut[TimerFdSlot](core.timerfdTablePhys, tcb.MAX_TIMERFDS)
     if !slots[tIdx].used { return Some(~u64(8)) }
-    advanceSlot(mut &slots[tIdx], nowTicks)
+    let _ = advanceSlot(mut &slots[tIdx], nowTicks)
     if slots[tIdx].expirations > 0 {
         let exps = slots[tIdx].expirations
         var outBuf: [8]byte = [0; 8]
@@ -182,6 +198,10 @@ pub fn readFd(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fe: tcb.F
             return Some(~u64(13))
         }
         slots[tIdx].expirations = 0
+        let wh = slots[tIdx].waitHead
+        if wh.hasWatchers() {
+            core.waitHeadClearEdge(pm, wh, ring.WH_OBJ_TIMERFD, u16(tIdx), byte(1))
+        }
         return Some(8)
     }
     if (fe.flags & tcb.FD_FLAG_NONBLOCK) != 0 { return Some(~u64(10)) }
@@ -194,7 +214,12 @@ pub fn tickAll(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, now: u64) {
     if core.timerfdTablePhys == 0 { return }
     let slots = pm.sliceMut[TimerFdSlot](core.timerfdTablePhys, tcb.MAX_TIMERFDS)
     for i in 0..tcb.MAX_TIMERFDS {
-        advanceSlot(mut &slots[i], now)
+        if advanceSlot(mut &slots[i], now) {
+            let wh = slots[i].waitHead
+            if wh.hasWatchers() {
+                core.waitHeadNotify(pm, wh, ring.WH_OBJ_TIMERFD, u16(i), u32(0x0041))
+            }
+        }
     }
     if !core.hasWaiters(tcb.WAIT_CAT_TIMERFD) { return }
     var nextT = core.nextWaitingSlot(0)
@@ -234,12 +259,26 @@ pub fn addRef(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, tIdxRaw: int) {
     if slots[tIdx].used { slots[tIdx].refCount += 1 }
 }
 
+pub fn earliestExpireTick(core: &tcb.CoreLocal, pm: arch.PhysMapper): u64 {
+    if core.timerfdTablePhys == 0 { return 0 }
+    let slots = pm.sliceMut[TimerFdSlot](core.timerfdTablePhys, tcb.MAX_TIMERFDS)
+    var earliest: u64 = 0
+    for i in 0..tcb.MAX_TIMERFDS {
+        if slots[i].used && slots[i].expireTick != 0 {
+            if earliest == 0 || slots[i].expireTick < earliest { earliest = slots[i].expireTick }
+        }
+    }
+    return earliest
+}
+
 pub fn closeRef(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, tIdxRaw: int) {
     if core.timerfdTablePhys == 0 { return }
     let tIdx = tIdxRaw & tcb.TIMERFD_MASK
     let slots = pm.sliceMut[TimerFdSlot](core.timerfdTablePhys, tcb.MAX_TIMERFDS)
     if !slots[tIdx].used { return }
     if slots[tIdx].refCount > 1 { slots[tIdx].refCount -= 1; return }
+    var wh = slots[tIdx].waitHead
+    core.waitHeadUnlinkAll(pm, mut &wh, ring.WH_OBJ_TIMERFD, u16(tIdx))
     slots[tIdx] = emptySlot()
 }
 

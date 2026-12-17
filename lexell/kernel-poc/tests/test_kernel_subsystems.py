@@ -3217,7 +3217,7 @@ fn runStep33(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
     core0.epollWatchPtr(pm, wNode)[0].resId = rid
     core0.linkEpollInstNode(pm, epIdx, wNode)
     let wGen = core0.epollWatchPtr(pm, wNode)[0].watchGen
-    fdops.attachLexFsResEpoll(core0, pm, rid, byte(0), wNode, wGen)
+    let _whOk = fdops.attachLocalWaitHead(core0, pm, tcb.FD_LEXFS_FILE, rid, byte(0), wNode, wGen)
     if core0.epollPtr(pm, epIdx)[0].readyHead >= 0 { return 3329 }
 
     // Push LEXFS_WAKE_F_POLL_READY token with POLLIN | POLLOUT for ino=42
@@ -3231,7 +3231,7 @@ fn runStep33(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
     if core0.epollPtr(pm, epIdx)[0].readyHead != wNode { return 3332 }
 
     // (d) Clean unmount & immediate re-mount without lexfsId collision + 0 leaked frames
-    fdops.detachLexFsResEpoll(core0, pm, rid, byte(0), wNode, wGen)
+    fdops.detachLocalWaitHead(core0, pm, tcb.FD_LEXFS_FILE, rid, byte(0), wNode, wGen)
     core0.unlinkAndFreeEpollNode(pm, wNode)
     core0.epollPtr(pm, epIdx)[0].used = false
     core0.epollPtr(pm, epIdx)[0].refCount = byte(0)

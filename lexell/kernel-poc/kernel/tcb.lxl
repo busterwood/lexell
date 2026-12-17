@@ -526,16 +526,17 @@ pub fn contWaitCat(cont: SyscallCont): int {
 }
 
 pub const EPOLL_LASTEV_DISARMED: byte = 0x80
-pub const SOCK_EPOLL_EXTRA_SLOTS: int = 256
+pub const WATCH_EXTRA_SLOTS: int      = 256
 
-pub type SockEpollExtra = value record {
+pub type WatchExtra = value record {
     pub used: byte
+    pub objKind: byte
     pub epollCore: byte
-    pub sockIdx: u16
+    pub pad0: byte
+    pub objIdx: u16
     pub epollGen: u16
-    pub pad: u16
     pub epollNodeIdx: i32
-    pub pad2: u32
+    pub objAux: u32
 }
 
 pub type EpollWatchNode = value record {
@@ -580,6 +581,8 @@ pub type EventFdSlot = value record {
     pub used: bool
     pub refCount: byte
     pub flags: byte
+    pub pad: byte
+    pub waitHead: ring.WaitHead
     pub counter: u64
 }
 
@@ -990,9 +993,9 @@ pub type CoreLocal = extern value record {
     pub epollWatchNextBump: u32
     pub epollCap: u16
     pub epollNumChunks: u16
-    pub sockEpollExtraCount: u16
-    pub sockEpollExtraPad: u16
-    pub sockEpollExtraPhys: u64
+    pub watchExtraCount: u16
+    pub watchExtraPad: u16
+    pub watchExtraPhys: u64
     pub eventfds: [32]EventFdSlot
     pub dynArenaBase: u64
     pub busyTicks: u64
@@ -1055,12 +1058,6 @@ pub type CoreLocal = extern value record {
     pub fdProxySeq: u32
     pub reusePortCount: u16
     pub epollWatchGen: u16
-    pub pipeEpollNode: [16]i32
-    pub pipeEpollCore: [16]byte
-    pub pipeEpollGen: [16]u16
-    pub efdEpollNode: [32]i32
-    pub efdEpollCore: [32]byte
-    pub efdEpollGen: [32]u16
     pub proxyWaitersPhys: u64
     pub proxyWaiterCount: u16
     pub pendingExitGroupSlot: u16
@@ -2888,135 +2885,214 @@ pub fn (c: mut &CoreLocal) findEpollNodeForFd(pm: arch.PhysMapper, eIdx: int, fd
     return -1
 }
 
-pub fn (c: mut &CoreLocal) removeFdFromAllEpolls(pm: arch.PhysMapper, fd: i32, ownerTgid: u32) {
-    if c.epollWatchActive == 0 || c.epollWatchDirPhys == 0 { return }
-    for ch in 0..16 {
-        if c.epollChunksPhys[ch] == 0 { continue }
-        for j in 0..EPOLL_CHUNK_SLOTS {
-            let eIdx = (ch << 6) + j
-            let ep = c.epollPtr(pm, eIdx)[0]
-            if !ep.used { continue }
-            if ownerTgid != 0 && ep.ownerTgid != 0 && ep.ownerTgid != ownerTgid { continue }
-            let n = c.findEpollNodeForFd(pm, eIdx, fd)
-            if n >= 0 {
-                let wn = c.epollWatchPtr(pm, n)[0]
-                let rk = wn.resKind
-                let oc = wn.ownerCore
-                let rid = int(wn.resId)
-                let wg = wn.watchGen
-                if oc == c.coreId {
-                    if rk == FD_SOCKET {
-                        c.detachSockEpollWatcher(pm, rid, c.coreId, n, u16(0))
-                    } else if (rk == FD_PIPE_READ || rk == FD_PIPE_WRITE) && rid < 16 && c.pipeEpollNode[rid] == n {
-                        c.pipeEpollNode[rid] = i32(-1)
-                    } else if rk == FD_EVENTFD && rid < 32 && c.efdEpollNode[rid] == n {
-                        c.efdEpollNode[rid] = i32(-1)
-                    } else if rk == FD_LEXFS_FILE && (wn.resId & 0x0080_0000) != 0 {
-                        let oSlot = int((wn.resId >> 24) & 0xff)
-                        let ino = wn.resId & 0xffff
-                        if oSlot >= 0 && oSlot < lexfs.MAX_CORE_LEXFS_SLOTS && (oSlot == 0 || c.extraLexFsSlots[oSlot - 1] != 0) {
-                            let fs = c.lexfsPtrRo(oSlot)
-                            if fs.chanPagesPhys != 0 {
-                                let cs = pm.sliceMut[lexfs.LexFsChanState](fs.chanPagesPhys, 1)
-                                lexfs.resEpollDetach(mut &cs[0], ino, c.coreId, n, u16(0))
-                            }
-                        }
-                    }
-                } else if rk == FD_SOCKET || rk == FD_EVENTFD || rk == FD_PIPE_READ || rk == FD_PIPE_WRITE ||
-                          (rk == FD_LEXFS_FILE && (wn.resId & 0x0080_0000) != 0) {
-                    var up: [48]byte = [0; 48]
-                    up[0] = byte(3)
-                    up[1] = c.coreId
-                    up[2] = rk
-                    ring.putU32LE(mut &up, 4, u32(n))
-                    ring.putU32LE(mut &up, 8, u32(rid))
-                    ring.putU16LE(mut &up, 12, wg)
-                    let _u = c.pushPeerMsg(oc, ring.msgWithPayload(ring.OP_EPOLL_NOTIFY, c.coreId, byte(14), up))
-                }
-                c.unlinkAndFreeEpollNode(pm, n)
-            }
-        }
+pub fn (c: mut &CoreLocal) freeWatchExtra(pm: arch.PhysMapper) {
+    if c.watchExtraPhys != 0 {
+        c.pool.freeFrame(pm, c.watchExtraPhys); c.watchExtraPhys = u64(0); c.watchExtraCount = u16(0)
     }
 }
 
-pub fn (c: mut &CoreLocal) freeSockEpollExtra(pm: arch.PhysMapper) {
-    if c.sockEpollExtraPhys != 0 {
-        c.pool.freeFrame(pm, c.sockEpollExtraPhys); c.sockEpollExtraPhys = u64(0); c.sockEpollExtraCount = u16(0)
-    }
-}
-
-pub fn (c: mut &CoreLocal) attachSockEpollWatcher(pm: arch.PhysMapper, sIdx: int, epC: byte, epN: i32, wGen: u16): bool {
-    if sIdx < 0 || sIdx >= c.net.sockLoopEnd() || epN < 0 { return false }
-    let ro = c.net.sockPtrRo(sIdx)[0]
-    if ro.epollNodeIdx < 0 || (ro.epollNodeIdx == epN && ro.epollCore == epC) {
-        c.net.sockPtr(sIdx)[0].epollNodeIdx = epN; c.net.sockPtr(sIdx)[0].epollCore = epC; c.net.sockPtr(sIdx)[0].epollGen = wGen
+pub fn (c: mut &CoreLocal) waitHeadAttach(
+    pm: arch.PhysMapper,
+    wh: mut &ring.WaitHead,
+    inlineAux: mut &u32,
+    objKind: byte,
+    objIdx: u16,
+    objAux: u32,
+    epC: byte,
+    epN: i32,
+    wGen: u16
+): bool {
+    if epN < 0 { return false }
+    if wh.nodeIdx < 0 || (wh.nodeIdx == epN && wh.core == epC) {
+        wh.nodeIdx = epN; wh.core = epC; wh.gen = wGen
+        inlineAux = objAux
         return true
     }
-    if c.sockEpollExtraPhys == 0 {
-        match c.pool.allocZeroed(pm) { Some(p) { c.sockEpollExtraPhys = p } None { return false } }
+    if c.watchExtraPhys == 0 {
+        match c.pool.allocZeroed(pm) { Some(p) { c.watchExtraPhys = p } None { return false } }
     }
-    let tbl = pm.sliceMut[SockEpollExtra](c.sockEpollExtraPhys, SOCK_EPOLL_EXTRA_SLOTS)
+    let tbl = pm.sliceMut[WatchExtra](c.watchExtraPhys, WATCH_EXTRA_SLOTS)
     var freeSlot: int = -1
-    for i in 0..SOCK_EPOLL_EXTRA_SLOTS {
+    for i in 0..WATCH_EXTRA_SLOTS {
         if tbl[i].used != 0 {
-            if int(tbl[i].sockIdx) == sIdx && tbl[i].epollCore == epC && tbl[i].epollNodeIdx == epN {
-                tbl[i].epollGen = wGen; c.net.sockPtr(sIdx)[0].sockFlags |= net.SOCK_F_MULTI_EPOLL; return true
+            if tbl[i].objKind == objKind && tbl[i].objIdx == objIdx && tbl[i].epollCore == epC && tbl[i].epollNodeIdx == epN {
+                tbl[i].epollGen = wGen; tbl[i].objAux = objAux; wh.flags |= ring.WH_F_OVERFLOW; return true
             }
         } else if freeSlot < 0 { freeSlot = i }
     }
     if freeSlot < 0 { return false }
-    tbl[freeSlot] = SockEpollExtra{used: byte(1), epollCore: epC, sockIdx: u16(sIdx), epollGen: wGen, pad: u16(0), epollNodeIdx: epN, pad2: u32(0)}
-    c.sockEpollExtraCount += 1; c.net.sockPtr(sIdx)[0].sockFlags |= net.SOCK_F_MULTI_EPOLL
+    tbl[freeSlot] = WatchExtra{
+        used: byte(1), objKind: objKind, epollCore: epC, pad0: byte(0),
+        objIdx: objIdx, epollGen: wGen, epollNodeIdx: epN, objAux: objAux
+    }
+    c.watchExtraCount += 1; wh.flags |= ring.WH_F_OVERFLOW
     return true
 }
 
-pub fn (c: mut &CoreLocal) detachSockEpollWatcher(pm: arch.PhysMapper, sIdx: int, epC: byte, epN: i32, wGen: u16) {
-    if sIdx < 0 || sIdx >= c.net.sockLoopEnd() || epN < 0 { return }
-    let ro = c.net.sockPtrRo(sIdx)[0]
-    let inlineHit = ro.epollNodeIdx == epN && ro.epollCore == epC && (wGen == 0 || ro.epollGen == wGen)
-    if inlineHit { c.net.sockPtr(sIdx)[0].epollNodeIdx = i32(-1) }
-    if (ro.sockFlags & net.SOCK_F_MULTI_EPOLL) == 0 || c.sockEpollExtraPhys == 0 { return }
-    let tbl = pm.sliceMut[SockEpollExtra](c.sockEpollExtraPhys, SOCK_EPOLL_EXTRA_SLOTS)
+pub fn (c: mut &CoreLocal) waitHeadDetach(
+    pm: arch.PhysMapper,
+    wh: mut &ring.WaitHead,
+    inlineAux: mut &u32,
+    objKind: byte,
+    objIdx: u16,
+    epC: byte,
+    epN: i32,
+    wGen: u16
+) {
+    if epN < 0 { return }
+    let inlineHit = wh.nodeIdx == epN && wh.core == epC && (wGen == 0 || wh.gen == wGen)
+    if inlineHit { wh.nodeIdx = i32(-1) }
+    if (wh.flags & ring.WH_F_OVERFLOW) == 0 || c.watchExtraPhys == 0 { return }
+    let tbl = pm.sliceMut[WatchExtra](c.watchExtraPhys, WATCH_EXTRA_SLOTS)
     var promoted = false
     var anyLeft = false
-    for i in 0..SOCK_EPOLL_EXTRA_SLOTS {
-        if tbl[i].used == 0 || int(tbl[i].sockIdx) != sIdx { continue }
+    for i in 0..WATCH_EXTRA_SLOTS {
+        if tbl[i].used == 0 || tbl[i].objKind != objKind || tbl[i].objIdx != objIdx { continue }
         if inlineHit && !promoted {
-            c.net.sockPtr(sIdx)[0].epollNodeIdx = tbl[i].epollNodeIdx
-            c.net.sockPtr(sIdx)[0].epollCore = tbl[i].epollCore; c.net.sockPtr(sIdx)[0].epollGen = tbl[i].epollGen
-            tbl[i].used = byte(0); if c.sockEpollExtraCount > 0 { c.sockEpollExtraCount -= 1 }; promoted = true
+            wh.nodeIdx = tbl[i].epollNodeIdx
+            wh.core = tbl[i].epollCore; wh.gen = tbl[i].epollGen
+            inlineAux = tbl[i].objAux
+            tbl[i].used = byte(0); if c.watchExtraCount > 0 { c.watchExtraCount -= 1 }; promoted = true
         } else if !inlineHit && tbl[i].epollCore == epC && tbl[i].epollNodeIdx == epN && (wGen == 0 || tbl[i].epollGen == wGen) {
-            tbl[i].used = byte(0); if c.sockEpollExtraCount > 0 { c.sockEpollExtraCount -= 1 }
+            tbl[i].used = byte(0); if c.watchExtraCount > 0 { c.watchExtraCount -= 1 }
         } else { anyLeft = true }
     }
-    if !anyLeft { c.net.sockPtr(sIdx)[0].sockFlags &= ~net.SOCK_F_MULTI_EPOLL }
-    if c.sockEpollExtraCount == 0 { c.freeSockEpollExtra(pm) }
+    if !anyLeft { wh.flags &= ~ring.WH_F_OVERFLOW }
+    if c.watchExtraCount == 0 { c.freeWatchExtra(pm) }
 }
 
-pub fn (c: mut &CoreLocal) updateSockEpollGen(pm: arch.PhysMapper, sIdx: int, epC: byte, epN: i32, wGen: u16) {
-    if sIdx < 0 || sIdx >= c.net.sockLoopEnd() || epN < 0 { return }
-    let ro = c.net.sockPtrRo(sIdx)[0]
-    if ro.epollNodeIdx == epN && ro.epollCore == epC { c.net.sockPtr(sIdx)[0].epollGen = wGen; return }
-    if (ro.sockFlags & net.SOCK_F_MULTI_EPOLL) == 0 || c.sockEpollExtraPhys == 0 { return }
-    let tbl = pm.sliceMut[SockEpollExtra](c.sockEpollExtraPhys, SOCK_EPOLL_EXTRA_SLOTS)
-    for i in 0..SOCK_EPOLL_EXTRA_SLOTS {
-        if tbl[i].used != 0 && int(tbl[i].sockIdx) == sIdx && tbl[i].epollCore == epC && tbl[i].epollNodeIdx == epN {
+pub fn (c: mut &CoreLocal) waitHeadUpdateGen(
+    pm: arch.PhysMapper, wh: mut &ring.WaitHead, objKind: byte, objIdx: u16, epC: byte, epN: i32, wGen: u16
+) {
+    if epN < 0 { return }
+    if wh.nodeIdx == epN && wh.core == epC { wh.gen = wGen; return }
+    if (wh.flags & ring.WH_F_OVERFLOW) == 0 || c.watchExtraPhys == 0 { return }
+    let tbl = pm.sliceMut[WatchExtra](c.watchExtraPhys, WATCH_EXTRA_SLOTS)
+    for i in 0..WATCH_EXTRA_SLOTS {
+        if tbl[i].used != 0 && tbl[i].objKind == objKind && tbl[i].objIdx == objIdx &&
+           tbl[i].epollCore == epC && tbl[i].epollNodeIdx == epN {
             tbl[i].epollGen = wGen; return
         }
     }
 }
 
-pub fn (c: mut &CoreLocal) clearSockEpollExtraForSock(pm: arch.PhysMapper, sIdx: int) {
-    if sIdx < 0 || sIdx >= c.net.sockLoopEnd() { return }
-    c.net.sockPtr(sIdx)[0].sockFlags &= ~net.SOCK_F_MULTI_EPOLL
-    if c.sockEpollExtraPhys == 0 { return }
-    let tbl = pm.sliceMut[SockEpollExtra](c.sockEpollExtraPhys, SOCK_EPOLL_EXTRA_SLOTS)
-    for i in 0..SOCK_EPOLL_EXTRA_SLOTS {
-        if tbl[i].used != 0 && int(tbl[i].sockIdx) == sIdx {
-            tbl[i].used = byte(0); if c.sockEpollExtraCount > 0 { c.sockEpollExtraCount -= 1 }
+pub fn (c: mut &CoreLocal) waitHeadPurge(pm: arch.PhysMapper, wh: mut &ring.WaitHead, objKind: byte, objIdx: u16, unlinkNodes: bool) {
+    if unlinkNodes && wh.nodeIdx >= 0 {
+        let n = wh.nodeIdx; let ec = wh.core; let g = wh.gen
+        wh.nodeIdx = i32(-1)
+        c.unlinkClosedWatch(pm, n, ec, g)
+    }
+    if (wh.flags & ring.WH_F_OVERFLOW) != 0 && c.watchExtraPhys != 0 {
+        wh.flags &= ~ring.WH_F_OVERFLOW
+        let tbl = pm.sliceMut[WatchExtra](c.watchExtraPhys, WATCH_EXTRA_SLOTS)
+        for i in 0..WATCH_EXTRA_SLOTS {
+            if tbl[i].used != 0 && tbl[i].objKind == objKind && tbl[i].objIdx == objIdx {
+                let e = tbl[i]; tbl[i].used = byte(0)
+                if c.watchExtraCount > 0 { c.watchExtraCount -= 1 }
+                if unlinkNodes { c.unlinkClosedWatch(pm, e.epollNodeIdx, e.epollCore, e.epollGen) }
+            }
+        }
+        if c.watchExtraCount == 0 { c.freeWatchExtra(pm) }
+    } else {
+        wh.flags &= ~ring.WH_F_OVERFLOW
+    }
+}
+
+pub fn (c: mut &CoreLocal) waitHeadClearOverflow(pm: arch.PhysMapper, wh: mut &ring.WaitHead, objKind: byte, objIdx: u16) {
+    c.waitHeadPurge(pm, wh, objKind, objIdx, false)
+}
+
+pub fn (c: mut &CoreLocal) unlinkClosedWatch(pm: arch.PhysMapper, epN: i32, epC: byte, wGen: u16) {
+    if epN < 0 { return }
+    if epC == c.coreId { c.unlinkAndFreeEpollNode(pm, epN); return }
+    var ep: [48]byte = [0; 48]; ep[0] = byte(2); ring.putU32LE(mut &ep, 4, u32(epN)); ring.putU16LE(mut &ep, 8, wGen)
+    let _ = c.pushPeerMsg(epC, ring.msgWithPayloadMuxUrgent(ring.OP_EPOLL_NOTIFY, c.coreId, byte(10), ep))
+}
+
+pub fn (c: mut &CoreLocal) waitHeadUnlinkAll(pm: arch.PhysMapper, wh: mut &ring.WaitHead, objKind: byte, objIdx: u16) {
+    c.waitHeadPurge(pm, wh, objKind, objIdx, true)
+}
+
+pub fn (c: mut &CoreLocal) notifyOneEpollWatch(pm: arch.PhysMapper, epN: i32, epC: byte, wGen: u16, rev: u32) {
+    if epN < 0 { return }
+    if epC == c.coreId {
+        if c.epollWatchDirPhys == 0 { return }
+        let wn = c.epollWatchPtr(pm, epN)[0]
+        if wn.used && (wn.lastEv & EPOLL_LASTEV_DISARMED) == 0 && (rev & (u32(wn.events) | u32(0x18))) != 0 {
+            c.pushEpollReady(pm, int(wn.epollIdx), epN)
+        }
+    } else {
+        var p: [48]byte = [0; 48]
+        p[0] = byte(0)
+        ring.putU32LE(mut &p, 4, u32(epN))
+        ring.putU32LE(mut &p, 8, rev)
+        ring.putU16LE(mut &p, 12, wGen)
+        let _ = c.pushPeerMsg(epC, ring.msgWithPayloadMuxUrgent(ring.OP_EPOLL_NOTIFY, c.coreId, byte(14), p))
+    }
+}
+
+pub fn (c: mut &CoreLocal) waitHeadNotify(pm: arch.PhysMapper, wh: ring.WaitHead, objKind: byte, objIdx: u16, rev: u32) {
+    c.waitHeadNotifyAux(pm, wh, u32(0), objKind, objIdx, u32(0), rev)
+}
+
+pub fn (c: mut &CoreLocal) waitHeadNotifyAux(
+    pm: arch.PhysMapper, wh: ring.WaitHead, inlineAux: u32, objKind: byte, objIdx: u16, filterAux: u32, rev: u32
+) {
+    if wh.nodeIdx >= 0 && (filterAux == 0 || inlineAux == filterAux) {
+        c.notifyOneEpollWatch(pm, wh.nodeIdx, wh.core, wh.gen, rev)
+    }
+    if (wh.flags & ring.WH_F_OVERFLOW) != 0 && c.watchExtraPhys != 0 {
+        let tbl = pm.sliceMut[WatchExtra](c.watchExtraPhys, WATCH_EXTRA_SLOTS)
+        for i in 0..WATCH_EXTRA_SLOTS {
+            let e = tbl[i]
+            if e.used != 0 && e.objKind == objKind && e.objIdx == objIdx && (filterAux == 0 || e.objAux == filterAux) {
+                c.notifyOneEpollWatch(pm, e.epollNodeIdx, e.epollCore, e.epollGen, rev)
+            }
         }
     }
-    if c.sockEpollExtraCount == 0 { c.freeSockEpollExtra(pm) }
+}
+
+pub fn (c: mut &CoreLocal) clearOneWatchEdge(pm: arch.PhysMapper, epN: i32, epC: byte, wGen: u16, edgeBit: byte) {
+    if epN < 0 { return }
+    if epC == c.coreId {
+        if c.epollWatchDirPhys == 0 { return }
+        if !c.epollWatchPtr(pm, epN)[0].used { return }
+        c.epollWatchPtr(pm, epN)[0].lastEv &= ~edgeBit
+        let eIdx = int(c.epollWatchPtr(pm, epN)[0].epollIdx)
+        if !c.epollValid(eIdx) || c.epollPtr(pm, eIdx)[0].hasMultiWatch == 0 { return }
+        let targetFd = c.epollWatchPtr(pm, epN)[0].fd
+        for ch in 0..16 {
+            if c.epollChunksPhys[ch] == 0 { continue }
+            for j in 0..EPOLL_CHUNK_SLOTS {
+                let ei = (ch << 6) + j
+                if c.epollPtr(pm, ei)[0].used && c.epollPtr(pm, ei)[0].watchCount > 0 {
+                    let n = c.findEpollNodeForFd(pm, ei, targetFd)
+                    if n >= 0 { c.epollWatchPtr(pm, n)[0].lastEv &= ~edgeBit }
+                }
+            }
+        }
+        return
+    }
+    var sp: [48]byte = [0; 48]
+    sp[0] = byte(4); sp[1] = c.coreId; sp[2] = edgeBit
+    ring.putU32LE(mut &sp, 4, u32(epN))
+    ring.putU16LE(mut &sp, 12, wGen)
+    let _u = c.pushPeerMsg(epC, ring.msgWithPayloadMuxUrgent(ring.OP_EPOLL_NOTIFY, c.coreId, byte(14), sp))
+}
+
+pub fn (c: mut &CoreLocal) waitHeadClearEdge(pm: arch.PhysMapper, wh: ring.WaitHead, objKind: byte, objIdx: u16, edgeBit: byte) {
+    if wh.nodeIdx >= 0 {
+        c.clearOneWatchEdge(pm, wh.nodeIdx, wh.core, wh.gen, edgeBit)
+    }
+    if (wh.flags & ring.WH_F_OVERFLOW) != 0 && c.watchExtraPhys != 0 {
+        let tbl = pm.sliceMut[WatchExtra](c.watchExtraPhys, WATCH_EXTRA_SLOTS)
+        for i in 0..WATCH_EXTRA_SLOTS {
+            let e = tbl[i]
+            if e.used != 0 && e.objKind == objKind && e.objIdx == objIdx {
+                c.clearOneWatchEdge(pm, e.epollNodeIdx, e.epollCore, e.epollGen, edgeBit)
+            }
+        }
+    }
 }
 
 pub fn (c: mut &CoreLocal) maybeFreeEpollChunks(pm: arch.PhysMapper) {

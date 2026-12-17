@@ -61,6 +61,8 @@ pub fn bspMain(
     s: &lexfs.LexFsShmHdr,
     wt: &tcb.WaitTracker,
     as0: &tcb.AddressSpace,
+    wh0: &ring.WaitHead,
+    we0: &tcb.WatchExtra,
     t: &tcb.EpollWatchNode,
     t2: &tcb.EpollInst,
     u: &pty.PtySlot,
@@ -103,6 +105,7 @@ pub fn bspMain(
 ): u64 {
     let x = match b.tryPop() { Some(msg) { u64(msg.opcode) } None { 0 } }
     return x + u64(a.opcode) + u64(c.hhdmBase) + u64(d.rax) + u64(e.mm.brkBase) + u64(as0.brkBase) +
+        u64(wh0.flags) + u64(we0.objKind) +
         u64(f.ticks) + u64(g.sqTail) + u64(h.opcode) + u64(i.coroPtr) +
         u64(j.addr) + u64(k.id) + u64(l.reqType) + m.livePages() +
         u64(n.qosClass) + o.tick + u64(p.writeSeq) +
@@ -349,6 +352,21 @@ ABI_SPECS = [
         "f_ownerTeamId": 26,
         "f_rsv": 28,
         "f_allowedTeamsMask": 32,
+    }),
+    ("WaitHead", "ring_WaitHead", 8, 8, {
+        "f_nodeIdx": 0,
+        "f_gen": 4,
+        "f_core": 6,
+        "f_flags": 7,
+    }),
+    ("WatchExtra", "tcb_WatchExtra", 16, 16, {
+        "f_used": 0,
+        "f_objKind": 1,
+        "f_epollCore": 2,
+        "f_objIdx": 4,
+        "f_epollGen": 6,
+        "f_epollNodeIdx": 8,
+        "f_objAux": 12,
     }),
     ("EpollWatchNode", "tcb_EpollWatchNode", 64, None, {}),
     ("EpollInst", "tcb_EpollInst", 64, None, {}),
