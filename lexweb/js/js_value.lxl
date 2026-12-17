@@ -192,14 +192,20 @@ pub type IcSlot = value record {
 
 pub fn newIcSlot(): IcSlot { return IcSlot{shapeId: NO_SHAPE, slotIdx: u16(0), hits: u32(0)} }
 
-/// Hidden-class shape node in the transition tree.
-pub type Shape = record {
-    pub id: u16
-    pub parentId: u16
-    pub propId: u32
-    pub slotIdx: u16
+pub const SHAPE_MAP_THRESHOLD: u16 = 8
+pub const SHAPE_DICT_PROMOTE:  u16 = 32
+pub const NO_SHAPE_MAP:        i32 = -1
+
+/// Compact 16-byte hidden-class shape node in the transition tree (value record, zero inline FastMap).
+/// Small non-dict shapes (`propCount <= 8`) leave `mapIdx == -1` and walk the parent chain linearly;
+/// larger shapes (`propCount > 8`) and dictionary shapes (`isDict == true`) index into `JsHeap.shapeMaps`.
+pub type Shape = value record {
+    pub propId:    u32
+    pub mapIdx:    i32
+    pub parentId:  u16
+    pub slotIdx:   u16
     pub propCount: u16
-    pub propMap: FastMap[u32, u16]
+    pub isDict:    bool
 }
 
 // ---------------------------------------------------------------- Object Kinds, Flags & Side-Slabs
@@ -425,6 +431,7 @@ pub type JsHeap = record {
     pub propNames: []str
     pub propDescs: FastMap[u64, PropDesc]
     pub shapeTransitions: FastMap[u64, u16]
+    pub shapeMaps: []FastMap[u32, u16]
 
     pub freeObjects: []u32
     pub freeStrings: []u32
@@ -447,8 +454,7 @@ pub type JsHeap = record {
 pub fn newJsHeap(): JsHeap {
     var shapes: []Shape = withCapacity(64)
     append(mut &shapes, Shape{
-        id: u16(0), parentId: NO_SHAPE, propId: NO_IDX, slotIdx: u16(0), propCount: u16(0),
-        propMap: newFastMap()
+        propId: NO_IDX, mapIdx: NO_SHAPE_MAP, parentId: NO_SHAPE, slotIdx: u16(0), propCount: u16(0), isDict: false
     })
     return JsHeap{
         roBuffers: [], mutStrPool: withCapacity(512), strings: withCapacity(64),
@@ -456,7 +462,7 @@ pub fn newJsHeap(): JsHeap {
         closures: withCapacity(16), upvalues: withCapacity(16), promises: [],
         maps: [], sets: [], typedArrays: [], regexps: [], generators: [], nativeFns: [],
         bigints: [], bigintFlags: [], propIntern: newSecureMap(), propNames: withCapacity(128),
-        propDescs: newFastMap(), shapeTransitions: newFastMap(),
+        propDescs: newFastMap(), shapeTransitions: newFastMap(), shapeMaps: withCapacity(16),
         freeObjects: [], freeStrings: [], freeClosures: [], freeUpvals: [],
         freePromises: [], freeMaps: [], freeSets: [], freeTypedArrays: [],
         freeRegExps: [], freeGenerators: [], freeBigints: [], gcWorklist: [],
@@ -806,13 +812,68 @@ pub fn (h: mut &JsHeap) addProto(p: FuncProto): u32 {
 // ---------------------------------------------------------------- Shape Transitions & IC Access
 
 pub fn (h: &JsHeap) lookupSlot(shapeId: u16, propId: PropId): int {
-    match h.shapes[int(shapeId)].propMap.find(&propId) {
-        Some(slotRef) { return int(slotRef) }
-        None { return -1 }
+    let sh = h.shapes[int(shapeId)]
+    if sh.mapIdx >= i32(0) {
+        match h.shapeMaps[int(sh.mapIdx)].find(&propId) {
+            Some(slotRef) { return int(slotRef) }
+            None { return -1 }
+        }
     }
+    var cur = shapeId
+    while cur != u16(0) && cur != NO_SHAPE {
+        let s = h.shapes[int(cur)]
+        if s.propId == propId { return int(s.slotIdx) }
+        cur = s.parentId
+    }
+    return -1
+}
+
+/// Returns a dense slot-ordered array of PropIds (`result[slot] = propId`, or `NO_IDX` if unassigned)
+/// for `shapeId` (works uniformly for linear-chain, indexed-map, and dictionary shapes).
+pub fn (h: &JsHeap) shapeSlotProps(shapeId: u16): []u32 {
+    let sh = h.shapes[int(shapeId)]
+    let cnt = int(sh.propCount)
+    if cnt == 0 { return [] }
+    var ordered: []u32 = array(cnt, NO_IDX)
+    if sh.mapIdx >= i32(0) {
+        let pm = &h.shapeMaps[int(sh.mapIdx)]
+        let sz = pm.size()
+        for i in 0..sz {
+            let sl = int(pm.valAt(i))
+            if sl < cnt { ordered[sl] = pm.keyAt(i) }
+        }
+        return ordered
+    }
+    var cur = shapeId
+    while cur != u16(0) && cur != NO_SHAPE {
+        let s = h.shapes[int(cur)]
+        let sl = int(s.slotIdx)
+        if sl < cnt { ordered[sl] = s.propId }
+        cur = s.parentId
+    }
+    return ordered
+}
+
+fn (h: &JsHeap) materializeShapeMap(shapeId: u16): FastMap[u32, u16] {
+    var out: FastMap[u32, u16] = newFastMap()
+    let sh = h.shapes[int(shapeId)]
+    if sh.mapIdx >= i32(0) {
+        let pm = &h.shapeMaps[int(sh.mapIdx)]
+        let sz = pm.size()
+        for i in 0..sz { out.put(pm.keyAt(i), pm.valAt(i)) }
+        return out
+    }
+    var cur = shapeId
+    while cur != u16(0) && cur != NO_SHAPE {
+        let s = h.shapes[int(cur)]
+        out.put(s.propId, s.slotIdx)
+        cur = s.parentId
+    }
+    return out
 }
 
 /// O(1) hidden-class transition on adding property `propId` to `shapeId`.
+/// Shapes with `propCount <= SHAPE_MAP_THRESHOLD` allocate zero FastMaps (linear parent walk).
 pub fn (h: mut &JsHeap) transitionShape(shapeId: u16, propId: PropId): u16 {
     let tk = (u64(shapeId) << 32) | u64(propId)
     match h.shapeTransitions.find(&tk) {
@@ -823,17 +884,19 @@ pub fn (h: mut &JsHeap) transitionShape(shapeId: u16, propId: PropId): u16 {
     if len(h.shapes) >= MAX_SHAPES || int(parentCount) >= MAX_OBJECT_SLOTS {
         return shapeId
     }
-    var nextPropMap: FastMap[u32, u16] = newFastMap()
-    let pSize = h.shapes[int(shapeId)].propMap.size()
-    for i in 0..pSize {
-        nextPropMap.put(h.shapes[int(shapeId)].propMap.keyAt(i), h.shapes[int(shapeId)].propMap.valAt(i))
+    let nextCount = parentCount + u16(1)
+    var nextMapIdx = NO_SHAPE_MAP
+    if nextCount > SHAPE_MAP_THRESHOLD {
+        var nextPropMap = h.materializeShapeMap(shapeId)
+        nextPropMap.put(propId, parentCount)
+        nextMapIdx = i32(len(h.shapeMaps))
+        append(mut &h.shapeMaps, nextPropMap)
     }
-    nextPropMap.put(propId, parentCount)
 
     let nextId = u16(len(h.shapes))
     append(mut &h.shapes, Shape{
-        id: nextId, parentId: shapeId, propId: propId, slotIdx: parentCount,
-        propCount: parentCount + u16(1), propMap: nextPropMap
+        propId: propId, mapIdx: nextMapIdx, parentId: shapeId, slotIdx: parentCount,
+        propCount: nextCount, isDict: false
     })
     h.shapeTransitions.put(tk, nextId)
     return nextId
@@ -905,27 +968,36 @@ pub fn (h: &JsHeap) getPropIc(objIdx: u32, propId: PropId, ic: mut &IcSlot): JsV
     return h.getProp(h.objects[int(objIdx)].protoIdx, propId)
 }
 
-/// Convert a permanent singleton object (globalObj, builtin prototypes, namespaces)
+/// Convert an object (globalObj, builtin/DOM prototypes, namespaces, or wide dict objects)
 /// to an unshared in-place dictionary shape so adding properties mutates its own
-/// Shape.propMap without allocating/cloning hundreds of dead intermediate Shapes.
+/// shapeMaps entry without allocating/cloning intermediate Shapes.
 pub fn (h: mut &JsHeap) makeDictShape(objIdx: u32) {
     let oi = int(objIdx)
     if (h.objects[oi].flags & OBJ_FLAG_DICT_SHAPE) != byte(0) { return }
     if len(h.shapes) >= MAX_SHAPES { return }
     let curSid = h.objects[oi].shapeId
     let pCount = h.shapes[int(curSid)].propCount
-    var dictMap: FastMap[u32, u16] = newFastMap()
-    let pSize = h.shapes[int(curSid)].propMap.size()
-    for i in 0..pSize {
-        dictMap.put(h.shapes[int(curSid)].propMap.keyAt(i), h.shapes[int(curSid)].propMap.valAt(i))
-    }
+    let dictMap = h.materializeShapeMap(curSid)
+    let mapIdx = i32(len(h.shapeMaps))
+    append(mut &h.shapeMaps, dictMap)
     let nextId = u16(len(h.shapes))
     append(mut &h.shapes, Shape{
-        id: nextId, parentId: curSid, propId: u32(0), slotIdx: u16(0),
-        propCount: pCount, propMap: dictMap
+        propId: u32(0), mapIdx: mapIdx, parentId: curSid, slotIdx: u16(0),
+        propCount: pCount, isDict: true
     })
     h.objects[oi].shapeId = nextId
     h.objects[oi].flags |= OBJ_FLAG_DICT_SHAPE
+}
+
+fn (h: mut &JsHeap) addDictProp(oi: int, sid: u16, propId: PropId, val: JsVal): u16 {
+    let dsid = int(sid)
+    let newSlot = u16(len(h.objects[oi].slots))
+    let mIdx = int(h.shapes[dsid].mapIdx)
+    h.shapeMaps[mIdx].put(propId, newSlot)
+    h.shapes[dsid].propCount = newSlot + u16(1)
+    append(mut &h.objects[oi].slots, val)
+    h.allocBytes += 8
+    return newSlot
 }
 
 pub fn (h: mut &JsHeap) setProp(objIdx: u32, propId: PropId, val: JsVal) {
@@ -938,13 +1010,19 @@ pub fn (h: mut &JsHeap) setProp(objIdx: u32, propId: PropId, val: JsVal) {
     }
     if len(h.objects[oi].slots) >= MAX_OBJECT_SLOTS { return }
     if (h.objects[oi].flags & OBJ_FLAG_DICT_SHAPE) != byte(0) {
-        let dsid = int(sid)
-        let newSlot = u16(len(h.objects[oi].slots))
-        h.shapes[dsid].propMap.put(propId, newSlot)
-        h.shapes[dsid].propCount = newSlot + u16(1)
-        append(mut &h.objects[oi].slots, val)
-        h.allocBytes += 8
+        let _ = h.addDictProp(oi, sid, propId, val)
         return
+    }
+    // Auto-promote wide dynamic objects on a transition miss to avoid O(K^2) shape/map cloning.
+    if h.shapes[int(sid)].propCount >= SHAPE_DICT_PROMOTE {
+        let tk = (u64(sid) << 32) | u64(propId)
+        if h.shapeTransitions.find(&tk).isNone() {
+            h.makeDictShape(objIdx)
+            if (h.objects[oi].flags & OBJ_FLAG_DICT_SHAPE) != byte(0) {
+                let _ = h.addDictProp(oi, h.objects[oi].shapeId, propId, val)
+                return
+            }
+        }
     }
     let nextShape = h.transitionShape(sid, propId)
     if nextShape == sid { return }
@@ -971,15 +1049,23 @@ pub fn (h: mut &JsHeap) setPropIc(objIdx: u32, propId: PropId, val: JsVal, ic: m
     }
     if len(h.objects[oi].slots) >= MAX_OBJECT_SLOTS { return }
     if (h.objects[oi].flags & OBJ_FLAG_DICT_SHAPE) != byte(0) {
-        let dsid = sid
-        let newSlot = u16(len(h.objects[oi].slots))
-        h.shapes[int(dsid)].propMap.put(propId, newSlot)
-        h.shapes[int(dsid)].propCount = newSlot + u16(1)
-        append(mut &h.objects[oi].slots, val)
-        ic.shapeId = dsid
+        let newSlot = h.addDictProp(oi, sid, propId, val)
+        ic.shapeId = sid
         ic.slotIdx = newSlot
-        h.allocBytes += 8
         return
+    }
+    if h.shapes[int(sid)].propCount >= SHAPE_DICT_PROMOTE {
+        let tk = (u64(sid) << 32) | u64(propId)
+        if h.shapeTransitions.find(&tk).isNone() {
+            h.makeDictShape(objIdx)
+            if (h.objects[oi].flags & OBJ_FLAG_DICT_SHAPE) != byte(0) {
+                let dsid = h.objects[oi].shapeId
+                let newSlot = h.addDictProp(oi, dsid, propId, val)
+                ic.shapeId = dsid
+                ic.slotIdx = newSlot
+                return
+            }
+        }
     }
     let nextShape = h.transitionShape(sid, propId)
     if nextShape == sid { return }

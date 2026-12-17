@@ -17,7 +17,6 @@ import "task"
 import "time"
 import "url"
 import "uuid"
-import "../ipc/proto"
 import "../ipc/shm"
 import "../dom/arena_dom" as dom
 import "../dom/events"
@@ -29,6 +28,7 @@ import "../media/media_worker"
 import "../media/wasm_vm"
 import "../net/filter"
 import "../net/net_broker"
+import "../net/net_client"
 import "../net/security"
 import "../net/storage"
 import "../net/whatwg_url"
@@ -328,8 +328,14 @@ fn extractHeadersFromVal(vm: mut &js_vm.JsVm, env: &WebEnv, hv: js_value.JsVal, 
         }
         return
     }
-    let pm = &vm.heap.shapes[int(vm.heap.objects[hoi].shapeId)].propMap
-    for i in 0..pm.size() { let v = vm.heap.objects[hoi].slots[int(pm.valAt(i))]; if v != js_value.JS_HOLE { append(mut &out, HeaderPair{name: vm.heap.propNames[int(pm.keyAt(i))].clone(), value: vm.valToStr(v)}) } }
+    let ordered = vm.heap.shapeSlotProps(vm.heap.objects[hoi].shapeId)
+    for sl in 0..len(ordered) {
+        let pid = ordered[sl]
+        if pid != js_value.NO_IDX && sl < len(vm.heap.objects[hoi].slots) {
+            let v = vm.heap.objects[hoi].slots[sl]
+            if v != js_value.JS_HOLE { append(mut &out, HeaderPair{name: vm.heap.propNames[int(pid)].clone(), value: vm.valToStr(v)}) }
+        }
+    }
 }
 
 fn urlArgToStr(vm: mut &js_vm.JsVm, env: &WebEnv, v: js_value.JsVal): str {
@@ -615,7 +621,7 @@ type CeReaction = value record {
 type WebEnv = record {
     arena: dom.DomArena
     events: events.EventRegistry
-    broker: []net_broker.NetBroker
+    net: net_client.NetClient
     docId: u32
     htmlId: u32
     headId: u32
@@ -718,8 +724,6 @@ type WebEnv = record {
     idbMemVer: SecureMap[str, u32]
     idbMemMeta: SecureMap[str, str]
     idbMemRecs: SecureMap[str, str]
-    netFd: int
-    nextNetReqId: u32
     csp: security.CspPolicy
     referrerPolicy: str
 }
@@ -2436,13 +2440,13 @@ fn domNodePropGet(vm: mut &js_vm.JsVm, env: mut &WebEnv, nodeId: u32, pname: &st
         }
         if pname == "readyState" { return Ok(vm.heap.newStr(&env.readyState)) }
         if pname == "cookie" {
-            if len(env.broker) == 0 { return Ok(vm.heap.newStr("")) }
+            if !env.net.hasBroker() { return Ok(vm.heap.newStr("")) }
             let nowSec = if env.virtualNowMs > 0 { env.virtualNowMs / 1000 } else { time.unixSeconds() }
             let isHttps = strings.startsWith(&env.currentUrl, "https://")
             let topS = security.registrableSiteOf(&env.origin)
             let topSite = if len(topS) > 0 { topS } else { env.origin.clone() }
             // HttpOnly cookies are NEVER exposed to JS document.cookie (includeHttpOnly = false)
-            let ck = env.broker[0].store.cookieHeader(&topSite, &env.origin, "/", isHttps, false, nowSec)
+            let ck = env.net.cookieHeader(&topSite, &env.origin, "/", isHttps, false, nowSec)
             return Ok(vm.heap.newStr(&ck))
         }
         if pname == "location" { return Ok(allocHostObj(vm, HOST_LOCATION, 0)) }
@@ -2757,14 +2761,14 @@ fn domNodePropSetInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, nodeId: u32, pname
                     return Ok(true)
                 }
                 if pname == "cookie" {
-                    if len(env.broker) > 0 {
+                    if env.net.hasBroker() {
                         let s = vm.valToStr(val)
                         // RFC 6265: non-HTTP API (document.cookie) cannot set HttpOnly cookies
                         if !strings.contains(&strings.toLowerAscii(&s), "httponly") {
                             let nowSec = if env.virtualNowMs > 0 { env.virtualNowMs / 1000 } else { time.unixSeconds() }
                             let topS = security.registrableSiteOf(&env.origin)
                             let topSite = if len(topS) > 0 { topS } else { env.origin.clone() }
-                            let _r = env.broker[0].store.setCookie(&topSite, &env.origin, &s, nowSec)
+                            env.net.cookieSet(&topSite, &env.origin, &s, nowSec)
                         }
                     }
                     return Ok(true)
@@ -4321,7 +4325,7 @@ fn isValidFlexBasisTok(t: &str): bool {
     if strings.startsWith(t, "calc(") || strings.startsWith(t, "min(") || strings.startsWith(t, "max(") || strings.startsWith(t, "clamp(") { return true }
     if len(t) == 0 || strByte(t, 0) == byte('-') { return false }
     let d = css_parse.parsePropertyDecls("flex-basis", t, false)
-    return len(d) > 0
+    return len(d.decls) > 0
 }
 
 fn canonFlexBasisTok(t: &str): str {
@@ -4528,13 +4532,13 @@ fn compStylePropStr(env: mut &WebEnv, nodeId: u32, propKebab: &str): str {
             let stId = int(env.arena.nodes[int(nodeId)].styleId)
             if stId < 0 || stId >= len(tbl.styles) { return "" }
             let st = &tbl.styles[stId]
-            return compStyleFromStruct(env, nodeId, st, propKebab)
+            return compStyleFromStruct(env, tbl, nodeId, st, propKebab)
         }
         None { return "" }
     }
 }
 
-fn compStyleFromStruct(env: &WebEnv, nodeId: u32, st: &cascade.ComputedStyle, propKebab: &str): str {
+fn compStyleFromStruct(env: &WebEnv, tbl: &cascade.StyleTable, nodeId: u32, st: &cascade.ComputedStyle, propKebab: &str): str {
     if css_parse.isColorPropName(propKebab) {
         let rawSt = match env.arena.getAttrByName(nodeId, "style") { Some(v) { v } None { "" } }
         if len(&rawSt) > 0 {
@@ -4586,7 +4590,7 @@ fn compStyleFromStruct(env: &WebEnv, nodeId: u32, st: &cascade.ComputedStyle, pr
             None {}
         }
     }
-    match cascade.formatComputedProp(st, propKebab) {
+    match cascade.formatComputedProp(tbl, st, propKebab) {
         Some(v) { return v }
         None {}
     }
@@ -5069,29 +5073,6 @@ fn splitIntoStreamChunks(body: &[byte], isSse: bool): [][]byte {
     return chunks
 }
 
-fn netFdFetchRaw(netFd: int, reqId: u32, method: &str, reqUrl: &str, pageOrigin: &str, resType: int): Result[net_broker.FetchResult, str] {
-    let reqPl = net_broker.encodeFetchReq(method, reqUrl, pageOrigin, resType)
-    let _w = try proto.writeFrame(netFd, &proto.Frame{msgType: proto.MSG_FETCH_REQ, reqId: reqId, payload: reqPl})
-    let respFrame = try proto.readFrame(netFd)
-    if respFrame.msgType != proto.MSG_FETCH_RESP { return Err("netFd: unexpected reply " + proto.msgTypeName(respFrame.msgType)) }
-    var fr = try proto.decodeFetchResp(&respFrame.payload)
-    var ct = ""
-    for i in 0..len(fr.headers) {
-        if strings.toLowerAscii(&fr.headers[i].name) == "content-type" { ct = fr.headers[i].value.clone(); break }
-    }
-    var ro = try shm.newRoBufFromBytes(&[], "netfd-empty")
-    if fr.hasRoFd {
-        let rx = try shm.recvFd(netFd, 16)
-        ro = try shm.mapRoFd(rx.fd, int(fr.bodyLen))
-    }
-    let hdrs = replace(mut &fr.headers, [])
-    return Ok(net_broker.FetchResult{
-        status: int(fr.status), blocked: fr.blocked, fromCache: false, fromWarc: false,
-        finalUrl: reqUrl.clone(),
-        contentType: ct, etag: "", headers: hdrs, roBody: ro
-    })
-}
-
 fn isLocalUrlScheme(u: &str): bool {
     let low = strings.toLowerAscii(u)
     return strings.startsWith(&low, "data:") || strings.startsWith(&low, "blob:")
@@ -5112,44 +5093,7 @@ fn envFetchWithOpts(env: mut &WebEnv, resolved: &str, resType: int, opts: &net_b
         }
     }
     let _mc = try security.checkMixedContent(&env.currentUrl, &effUrl, resType)
-
-    if len(effUrl) >= 5 && strings.equalFoldAscii(&effUrl[0..5], "data:") {
-        let dec = try net_broker.decodeDataUri(&effUrl)
-        let ro = try shm.newRoBufFromBytes(&dec.body, "lexweb-data")
-        return Ok(net_broker.FetchResult{
-            status: 200, blocked: false, fromCache: false, fromWarc: false,
-            finalUrl: effUrl,
-            contentType: dec.contentType.clone(), etag: "",
-            headers: [proto.Header{name: "content-type", value: dec.contentType.clone()}],
-            roBody: ro,
-        })
-    }
-
-    if env.netFd >= 0 {
-        let rid = env.nextNetReqId
-        env.nextNetReqId = env.nextNetReqId +% u32(1)
-        let res = try netFdFetchRaw(env.netFd, rid, &opts.method, &effUrl, &env.origin, resType)
-        if res.blocked && res.status == 403 {
-            for hi in 0..len(res.headers) {
-                if strings.equalFoldAscii(&res.headers[hi].name, "x-lexweb-error") {
-                    return Err(res.headers[hi].value.clone())
-                }
-            }
-            return Err("security: request blocked by broker")
-        }
-        if opts.enforceSecurity && opts.mode == net_broker.MODE_CORS && !security.isSameOrigin(&env.currentUrl, &effUrl) {
-            var secHdrs: []security.HeaderKV = withCapacity(len(res.headers))
-            for hi in 0..len(res.headers) {
-                append(mut &secHdrs, security.HeaderKV{name: res.headers[hi].name.clone(), value: res.headers[hi].value.clone()})
-            }
-            let _cors = try security.checkCorsResponse(&env.origin, &effUrl, opts.credentials == net_broker.CRED_INCLUDE, &secHdrs)
-        }
-        return Ok(res)
-    }
-    if len(env.broker) > 0 {
-        return env.broker[0].fetchWithPolicy(&effUrl, &env.currentUrl, resType, opts)
-    }
-    return Err("no network broker available")
+    return env.net.fetchWithPolicy(&effUrl, &env.currentUrl, &env.origin, resType, opts)
 }
 
 fn envFetch(env: mut &WebEnv, resolved: &str, resType: int, method: &str): Result[net_broker.FetchResult, str] {
@@ -5165,27 +5109,6 @@ fn envFetch(env: mut &WebEnv, resolved: &str, resType: int, method: &str): Resul
         contentType: "",
     }
     return envFetchWithOpts(env, resolved, resType, &opts)
-}
-
-fn netFdStorageOp(netFd: int, reqId: u32, op: byte, origin: &str, key: &str, val: &str): Option[str] {
-    let pl = net_broker.encodeStorageReq(op, origin, key, val)
-    match proto.writeFrame(netFd, &proto.Frame{msgType: proto.MSG_STORAGE_REQ, reqId: reqId, payload: pl}) {
-        Err(_) { return None }
-        Ok(_) {}
-    }
-    match proto.readFrame(netFd) {
-        Ok(f) {
-            if f.msgType == proto.MSG_STORAGE_RESP && len(f.payload) >= 1 && f.payload[0] == byte(1) {
-                var pos = 1
-                match proto.readStr(&f.payload, mut &pos) {
-                    Ok(s) { return Some(s) }
-                    Err(_) { return Some("") }
-                }
-            }
-            return None
-        }
-        Err(_) { return None }
-    }
 }
 
 fn doFetchIntoResponseOpts(
@@ -5252,31 +5175,21 @@ fn storagePropGet(vm: mut &js_vm.JsVm, env: mut &WebEnv, isSession: bool, pname:
         return js_value.JS_HOLE
     }
     if pname == "length" {
-        if isSession || len(env.broker) == 0 { return js_value.valInt(i32(env.sessionStore.size())) }
-        let ks = env.broker[0].lsKeys(&env.origin)
-        return js_value.valInt(i32(len(ks)))
+        if !isSession {
+            match env.net.storageKeys(&env.origin) {
+                Some(ks) { return js_value.valInt(i32(len(ks))) }
+                None {}
+            }
+        }
+        return js_value.valInt(i32(env.sessionStore.size()))
     }
-    if isSession {
+    if isSession || !env.net.isConnected() {
         match env.sessionStore.get(pname) {
             Some(v) { return vm.heap.newStr(&v) }
             None { return js_value.JS_UNDEF }
         }
     }
-    if env.netFd >= 0 {
-        let rid = env.nextNetReqId
-        env.nextNetReqId = env.nextNetReqId +% u32(1)
-        match netFdStorageOp(env.netFd, rid, net_broker.STORAGE_OP_GET, &env.origin, pname, "") {
-            Some(v) { return vm.heap.newStr(&v) }
-            None { return js_value.JS_UNDEF }
-        }
-    }
-    if len(env.broker) > 0 {
-        match env.broker[0].lsGet(&env.origin, pname) {
-            Some(v) { return vm.heap.newStr(&v) }
-            None { return js_value.JS_UNDEF }
-        }
-    }
-    match env.sessionStore.get(pname) {
+    match env.net.storageGet(&env.origin, pname) {
         Some(v) { return vm.heap.newStr(&v) }
         None { return js_value.JS_UNDEF }
     }
@@ -5285,63 +5198,44 @@ fn storagePropGet(vm: mut &js_vm.JsVm, env: mut &WebEnv, isSession: bool, pname:
 fn storageMethodCall(vm: mut &js_vm.JsVm, env: mut &WebEnv, isSession: bool, mname: &str, args: &[js_value.JsVal]): js_value.JsVal {
     if mname == "getItem" {
         let k = vm.valToStr(argAt(args, 0))
-        if isSession {
+        if isSession || !env.net.isConnected() {
             match env.sessionStore.get(&k) { Some(v) { return vm.heap.newStr(&v) } None { return js_value.JS_NULL } }
         }
-        if env.netFd >= 0 {
-            let rid = env.nextNetReqId
-            env.nextNetReqId = env.nextNetReqId +% u32(1)
-            match netFdStorageOp(env.netFd, rid, net_broker.STORAGE_OP_GET, &env.origin, &k, "") {
-                Some(v) { return vm.heap.newStr(&v) }
-                None { return js_value.JS_NULL }
-            }
+        match env.net.storageGet(&env.origin, &k) {
+            Some(v) { return vm.heap.newStr(&v) }
+            None { return js_value.JS_NULL }
         }
-        if len(env.broker) > 0 {
-            match env.broker[0].lsGet(&env.origin, &k) { Some(v) { return vm.heap.newStr(&v) } None { return js_value.JS_NULL } }
-        }
-        match env.sessionStore.get(&k) { Some(v) { return vm.heap.newStr(&v) } None { return js_value.JS_NULL } }
     }
     if mname == "setItem" {
         let k = vm.valToStr(argAt(args, 0))
         let v = vm.valToStr(argAt(args, 1))
-        if isSession { env.sessionStore.put(k, v) }
-        else if env.netFd >= 0 {
-            let rid = env.nextNetReqId
-            env.nextNetReqId = env.nextNetReqId +% u32(1)
-            let _r = netFdStorageOp(env.netFd, rid, net_broker.STORAGE_OP_SET, &env.origin, &k, &v)
-        } else if len(env.broker) > 0 { let _r = env.broker[0].lsSet(&env.origin, &k, &v) }
-        else { env.sessionStore.put(k, v) }
+        if isSession || !env.net.isConnected() { env.sessionStore.put(k, v) }
+        else { let _r = env.net.storageSet(&env.origin, &k, &v) }
         return js_value.JS_UNDEF
     }
     if mname == "removeItem" {
         let k = vm.valToStr(argAt(args, 0))
-        if isSession { let _rm = env.sessionStore.remove(&k) }
-        else if env.netFd >= 0 {
-            let rid = env.nextNetReqId
-            env.nextNetReqId = env.nextNetReqId +% u32(1)
-            let _r = netFdStorageOp(env.netFd, rid, net_broker.STORAGE_OP_REMOVE, &env.origin, &k, "")
-        } else if len(env.broker) > 0 { let _r = env.broker[0].lsRemove(&env.origin, &k) }
-        else { let _rm = env.sessionStore.remove(&k) }
+        if isSession || !env.net.isConnected() { let _rm = env.sessionStore.remove(&k) }
+        else { let _r = env.net.storageRemove(&env.origin, &k) }
         return js_value.JS_UNDEF
     }
     if mname == "clear" {
-        if isSession { env.sessionStore.clear() }
-        else if env.netFd >= 0 {
-            let rid = env.nextNetReqId
-            env.nextNetReqId = env.nextNetReqId +% u32(1)
-            let _r = netFdStorageOp(env.netFd, rid, net_broker.STORAGE_OP_CLEAR, &env.origin, "", "")
-        } else if len(env.broker) > 0 { let _r = env.broker[0].lsClear(&env.origin) }
-        else { env.sessionStore.clear() }
+        if isSession || !env.net.isConnected() { env.sessionStore.clear() }
+        else { let _r = env.net.storageClear(&env.origin) }
         return js_value.JS_UNDEF
     }
     if mname == "key" {
         let idx = toSafeInt(vm, argAt(args, 0))
-        if isSession || len(env.broker) == 0 {
-            if idx >= 0 && idx < env.sessionStore.size() { return vm.heap.newStr(env.sessionStore.keyAt(idx)) }
-            return js_value.JS_NULL
+        if !isSession {
+            match env.net.storageKeys(&env.origin) {
+                Some(ks) {
+                    if idx >= 0 && idx < len(ks) { return vm.heap.newStr(&ks[idx]) }
+                    return js_value.JS_NULL
+                }
+                None {}
+            }
         }
-        let ks = env.broker[0].lsKeys(&env.origin)
-        if idx >= 0 && idx < len(ks) { return vm.heap.newStr(&ks[idx]) }
+        if idx >= 0 && idx < env.sessionStore.size() { return vm.heap.newStr(env.sessionStore.keyAt(idx)) }
         return js_value.JS_NULL
     }
     return js_value.JS_UNDEF
@@ -5635,12 +5529,11 @@ fn jsValToJsonStr(vm: &js_vm.JsVm, v: js_value.JsVal, depth: int): str {
         }
         if k == js_value.OBJ_PLAIN || k == js_value.OBJ_ERROR {
             var out = "{"
-            let sid = int(vm.heap.objects[oi].shapeId)
-            let pm = &vm.heap.shapes[sid].propMap
+            let ordered = vm.heap.shapeSlotProps(vm.heap.objects[oi].shapeId)
             var first = true
-            for i in 0..pm.size() {
-                let pid = pm.keyAt(i)
-                let sl = int(pm.valAt(i))
+            for sl in 0..len(ordered) {
+                let pid = ordered[sl]
+                if pid == js_value.NO_IDX || sl >= len(vm.heap.objects[oi].slots) { continue }
                 let pv = vm.heap.objects[oi].slots[sl]
                 if pv == js_value.JS_HOLE || pv == js_value.JS_UNDEF { continue }
                 if js_value.isObj(pv) {
@@ -6201,11 +6094,10 @@ fn structuredCloneInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, v: js_value.JsVal
     seen.put(srcIdx, dst)
     var propIds: []u32 = []
     var propVals: []js_value.JsVal = []
-    let sid = int(vm.heap.objects[oi].shapeId)
-    let pm = &vm.heap.shapes[sid].propMap
-    for i in 0..pm.size() {
-        let pid = pm.keyAt(i)
-        let sl = int(pm.valAt(i))
+    let ordered = vm.heap.shapeSlotProps(vm.heap.objects[oi].shapeId)
+    for sl in 0..len(ordered) {
+        let pid = ordered[sl]
+        if pid == js_value.NO_IDX || sl >= len(vm.heap.objects[oi].slots) { continue }
         let pv = vm.heap.objects[oi].slots[sl]
         if pv != js_value.JS_HOLE {
             append(mut &propIds, pid)
@@ -6394,7 +6286,7 @@ fn idbMemDbKey(origin: &str, dbName: &str): str { return origin.clone() + "\x01"
 fn idbMemRecPrefix(origin: &str, dbName: &str, storeName: &str): str { return origin.clone() + "\x01" + dbName.clone() + "\x01" + storeName.clone() + "\x01" }
 
 fn envIdbGetMeta(env: &WebEnv, dbName: &str): Option[storage.IdbDbMeta] {
-    if len(env.broker) > 0 { return env.broker[0].store.idbGetDbMeta(&env.origin, dbName) }
+    if env.net.hasBroker() { return env.net.brokerRef().store.idbGetDbMeta(&env.origin, dbName) }
     let dk = idbMemDbKey(&env.origin, dbName)
     match env.idbMemVer.get(&dk) {
         Some(ver) {
@@ -6406,8 +6298,8 @@ fn envIdbGetMeta(env: &WebEnv, dbName: &str): Option[storage.IdbDbMeta] {
 }
 
 fn envIdbPutMeta(env: mut &WebEnv, dbName: &str, ver: int, storesJson: &str) {
-    if len(env.broker) > 0 {
-        let _r = env.broker[0].store.idbPutDbMeta(&env.origin, dbName, ver, storesJson)
+    if env.net.hasBroker() {
+        let _r = env.net.brokerMut().store.idbPutDbMeta(&env.origin, dbName, ver, storesJson)
         return
     }
     let dk = idbMemDbKey(&env.origin, dbName)
@@ -6416,8 +6308,8 @@ fn envIdbPutMeta(env: mut &WebEnv, dbName: &str, ver: int, storesJson: &str) {
 }
 
 fn envIdbDeleteDb(env: mut &WebEnv, dbName: &str) {
-    if len(env.broker) > 0 {
-        let _r = env.broker[0].store.idbDeleteDb(&env.origin, dbName)
+    if env.net.hasBroker() {
+        let _r = env.net.brokerMut().store.idbDeleteDb(&env.origin, dbName)
         return
     }
     let dk = idbMemDbKey(&env.origin, dbName)
@@ -6433,15 +6325,15 @@ fn envIdbDeleteDb(env: mut &WebEnv, dbName: &str) {
 }
 
 fn envIdbPutRec(env: mut &WebEnv, dbName: &str, storeName: &str, key: &str, valJson: &str) {
-    if len(env.broker) > 0 {
-        let _r = env.broker[0].store.idbPutRecord(&env.origin, dbName, storeName, key, valJson)
+    if env.net.hasBroker() {
+        let _r = env.net.brokerMut().store.idbPutRecord(&env.origin, dbName, storeName, key, valJson)
         return
     }
     env.idbMemRecs.put(idbMemRecPrefix(&env.origin, dbName, storeName) + key.clone(), valJson.clone())
 }
 
 fn envIdbGetRec(env: &WebEnv, dbName: &str, storeName: &str, key: &str): Option[str] {
-    if len(env.broker) > 0 { return env.broker[0].store.idbGetRecord(&env.origin, dbName, storeName, key) }
+    if env.net.hasBroker() { return env.net.brokerRef().store.idbGetRecord(&env.origin, dbName, storeName, key) }
     match env.idbMemRecs.get(&(idbMemRecPrefix(&env.origin, dbName, storeName) + key.clone())) {
         Some(v) { return Some(v.clone()) }
         None { return None }
@@ -6449,7 +6341,7 @@ fn envIdbGetRec(env: &WebEnv, dbName: &str, storeName: &str, key: &str): Option[
 }
 
 fn envIdbGetAllRecs(env: &WebEnv, dbName: &str, storeName: &str): []storage.IdbRecord {
-    if len(env.broker) > 0 { return env.broker[0].store.idbGetAllRecords(&env.origin, dbName, storeName) }
+    if env.net.hasBroker() { return env.net.brokerRef().store.idbGetAllRecords(&env.origin, dbName, storeName) }
     var out: []storage.IdbRecord = []
     let pfx = idbMemRecPrefix(&env.origin, dbName, storeName)
     for i in 0..env.idbMemRecs.size() {
@@ -6462,12 +6354,12 @@ fn envIdbGetAllRecs(env: &WebEnv, dbName: &str, storeName: &str): []storage.IdbR
 }
 
 fn envIdbDelRec(env: mut &WebEnv, dbName: &str, storeName: &str, key: &str) {
-    if len(env.broker) > 0 { let _r = env.broker[0].store.idbDeleteRecord(&env.origin, dbName, storeName, key); return }
+    if env.net.hasBroker() { let _r = env.net.brokerMut().store.idbDeleteRecord(&env.origin, dbName, storeName, key); return }
     let _rm = env.idbMemRecs.remove(&(idbMemRecPrefix(&env.origin, dbName, storeName) + key.clone()))
 }
 
 fn envIdbClearStore(env: mut &WebEnv, dbName: &str, storeName: &str) {
-    if len(env.broker) > 0 { let _r = env.broker[0].store.idbClearStore(&env.origin, dbName, storeName); return }
+    if env.net.hasBroker() { let _r = env.net.brokerMut().store.idbClearStore(&env.origin, dbName, storeName); return }
     let pfx = idbMemRecPrefix(&env.origin, dbName, storeName)
     var delKs: []str = []
     for i in 0..env.idbMemRecs.size() {
@@ -6478,7 +6370,7 @@ fn envIdbClearStore(env: mut &WebEnv, dbName: &str, storeName: &str) {
 }
 
 fn envIdbCountStore(env: &WebEnv, dbName: &str, storeName: &str): int {
-    if len(env.broker) > 0 { return env.broker[0].store.idbCountStore(&env.origin, dbName, storeName) }
+    if env.net.hasBroker() { return env.net.brokerRef().store.idbCountStore(&env.origin, dbName, storeName) }
     return len(envIdbGetAllRecs(env, dbName, storeName))
 }
 
@@ -7508,13 +7400,8 @@ fn domPropSetInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, auxIdx: u32, pname: &s
             if tag == HOST_CANVAS2D { return Ok(canvasPropSet(vm, env, id, pname, val)) }
             if tag == HOST_STORAGE {
                 let v = vm.valToStr(val)
-                if id != 0 { env.sessionStore.put(pname.clone(), v) }
-                else if env.netFd >= 0 {
-                    let rid = env.nextNetReqId
-                    env.nextNetReqId = env.nextNetReqId +% u32(1)
-                    let _r = netFdStorageOp(env.netFd, rid, net_broker.STORAGE_OP_SET, &env.origin, pname, &v)
-                } else if len(env.broker) > 0 { let _r = env.broker[0].lsSet(&env.origin, pname, &v) }
-                else { env.sessionStore.put(pname.clone(), v) }
+                if id != 0 || !env.net.isConnected() { env.sessionStore.put(pname.clone(), v) }
+                else { let _r = env.net.storageSet(&env.origin, pname, &v) }
                 return Ok(true)
             }
             if tag == HOST_XHR && pname == "withCredentials" {
@@ -9130,10 +9017,10 @@ fn hostNativeDispatchInner(vm: mut &js_vm.JsVm, env: mut &WebEnv, hostId: int, t
                                 }
                             }
                         } else if vm.heap.objects[oi].kind == js_value.OBJ_PLAIN {
-                            let sid = int(vm.heap.objects[oi].shapeId)
-                            let pm = &vm.heap.shapes[sid].propMap
-                            for i in 0..pm.size() {
-                                let pid = pm.keyAt(i); let sl = int(pm.valAt(i))
+                            let ordered = vm.heap.shapeSlotProps(vm.heap.objects[oi].shapeId)
+                            for sl in 0..len(ordered) {
+                                let pid = ordered[sl]
+                                if pid == js_value.NO_IDX || sl >= len(vm.heap.objects[oi].slots) { continue }
                                 let pv = vm.heap.objects[oi].slots[sl]
                                 if pv != js_value.JS_HOLE {
                                     append(mut &ents, HeaderPair{name: vm.heap.propNames[int(pid)].clone(), value: vm.valToStr(pv)})
@@ -10259,6 +10146,7 @@ fn registerGlobalWebApis(vm: mut &js_vm.JsVm, docId: u32): DomProtoBundle {
     }
 
     let evPair = registerDomCtor(vm, "Event", HF_EVENT_CTOR, js_value.JS_UNDEF, vm.objectProtoIdx)
+    vm.heap.makeDictShape(js_value.asIdx(evPair.ctor)); vm.heap.makeDictShape(evPair.protoIdx)
     regPipeNativeFns(vm, evPair.protoIdx, "composedPath|preventDefault|stopPropagation|stopImmediatePropagation|initEvent", &[HF_EVENT_COMPOSED_PATH, HF_EVENT_PREVENT, HF_EVENT_STOP, HF_EVENT_STOP_IMM, HF_EVENT_INIT])
     regPipeIntConsts(vm, js_value.asIdx(evPair.ctor), evPair.protoIdx, "NONE|CAPTURING_PHASE|AT_TARGET|BUBBLING_PHASE", &[])
     let custEvPair = registerDomCtor(vm, "CustomEvent", HF_CUSTOM_EVENT_CTOR, evPair.ctor, evPair.protoIdx)
@@ -10285,6 +10173,7 @@ fn registerGlobalWebApis(vm: mut &js_vm.JsVm, docId: u32): DomProtoBundle {
 
     var hasInstKey = ""; hasInstKey.addByte(byte(1)); hasInstKey += "sym:4"
     let etPair = registerDomCtor(vm, "EventTarget", HF_EVENT_TARGET_CTOR, js_value.JS_UNDEF, vm.objectProtoIdx)
+    vm.heap.makeDictShape(etPair.protoIdx)
     vm.heap.setProp(js_value.asIdx(etPair.ctor), vm.heap.internProp(&hasInstKey), vm.makeHostNativeFn(HF_DOM_HAS_INSTANCE))
     regPipeDomMeths(vm, etPair.protoIdx, "addEventListener|removeEventListener|dispatchEvent")
 
@@ -10314,6 +10203,7 @@ fn registerGlobalWebApis(vm: mut &js_vm.JsVm, docId: u32): DomProtoBundle {
     registerLightDomCtor(vm, "Window", HF_HTML_ELEM_CTOR, etPair.ctor, etPair.protoIdx)
 
     let cerPair = registerDomCtor(vm, "CustomElementRegistry", HF_HTML_ELEM_CTOR, js_value.JS_UNDEF, vm.objectProtoIdx)
+    vm.heap.makeDictShape(cerPair.protoIdx)
     regPipeDomMeths(vm, cerPair.protoIdx, "define|get|getName|whenDefined|upgrade")
     vm.heap.setProp(g, vm.heap.internProp("customElements"), allocHostObjProto(vm, cerPair.protoIdx, HOST_CUST_ELEMS, 0))
 
@@ -10487,7 +10377,7 @@ fn webModuleLoader(vm: mut &js_vm.JsVm, resolvedUrl: &str, referrer: &str): Resu
     }
 }
 
-fn newWebRuntimeCore(brokers: []net_broker.NetBroker, netFd: int, pageUrl: &str): WebRuntime {
+fn newWebRuntimeCore(net: net_client.NetClient, pageUrl: &str): WebRuntime {
     var arena = dom.newArena()
     let pr = html5.parseHtmlStr(mut &arena, "<!DOCTYPE html><html><head></head><body></body></html>")
     arena.propagateBloom(pr.docId)
@@ -10506,7 +10396,7 @@ fn newWebRuntimeCore(brokers: []net_broker.NetBroker, netFd: int, pageUrl: &str)
     vm.heap.setProp(domImpl, vm.heap.internProp("hasFeature"), vm.makeHostNativeFn(HF_IMPL_HAS_FEAT))
 
     let env = WebEnv{
-        arena: arena, events: events.newEventRegistry(), broker: brokers,
+        arena: arena, events: events.newEventRegistry(), net: net,
         docId: pr.docId, htmlId: pr.htmlId, headId: pr.headId, bodyId: pr.bodyId, titleNodeId: pr.titleNodeId,
         readyState: "complete", currentUrl: pageUrl.clone(), origin: orig,
         layoutTree: None, computedStyles: None, lastStyledDoc: pr.docId, lastLayoutDoc: dom.NONE_NODE, externalSheets: [], stylesDirty: true, layoutDirty: true, focusedNodeId: dom.NONE_NODE, currentScriptNodeId: dom.NONE_NODE, importMapImports: newSecureMap[str, str](),
@@ -10556,7 +10446,6 @@ fn newWebRuntimeCore(brokers: []net_broker.NetBroker, netFd: int, pageUrl: &str)
         idbMemVer: newSecureMap[str, u32](),
         idbMemMeta: newSecureMap[str, str](),
         idbMemRecs: newSecureMap[str, str](),
-        netFd: netFd, nextNetReqId: u32(1),
         csp: security.emptyCsp(&orig),
         referrerPolicy: "strict-origin-when-cross-origin",
     }
@@ -10565,17 +10454,17 @@ fn newWebRuntimeCore(brokers: []net_broker.NetBroker, netFd: int, pageUrl: &str)
 
 pub fn newWebRuntimeWithDb(dbPath: &str, pageUrl: &str): Result[WebRuntime, str] {
     let broker = try net_broker.newOfflineBroker(dbPath)
-    return Ok(newWebRuntimeCore([broker], -1, pageUrl))
+    return Ok(newWebRuntimeCore(net_client.fromBroker(broker), pageUrl))
 }
 
 pub fn newWebRuntimeLive(dbPath: &str, pageUrl: &str): Result[WebRuntime, str] {
     let broker = try net_broker.newLiveBroker(dbPath)
-    return Ok(newWebRuntimeCore([broker], -1, pageUrl))
+    return Ok(newWebRuntimeCore(net_client.fromBroker(broker), pageUrl))
 }
 
-/// Lean multi-process WebRuntime: zero local SQLite/EasyList/HTTP client (routes fetch/CAS/storage over netFd).
+/// Lean multi-process WebRuntime: zero local SQLite/EasyList/HTTP client (routes fetch/CAS/storage over NetClient IPC).
 pub fn newWebRuntimeNetIpc(netFd: int, pageUrl: &str): Result[WebRuntime, str] {
-    return Ok(newWebRuntimeCore([], netFd, pageUrl))
+    return Ok(newWebRuntimeCore(net_client.fromSocketFd(netFd), pageUrl))
 }
 
 pub fn newWebRuntime(pageUrl: &str): Result[WebRuntime, str] {
@@ -10588,8 +10477,10 @@ pub fn (rt: &WebRuntime) arena(): &dom.DomArena { return &rt.env[0].arena }
 pub fn (rt: mut &WebRuntime) arenaMut(): mut &dom.DomArena { return mut &rt.env[0].arena }
 pub fn (rt: &WebRuntime) events(): &events.EventRegistry { return &rt.env[0].events }
 pub fn (rt: mut &WebRuntime) eventsMut(): mut &events.EventRegistry { return mut &rt.env[0].events }
-pub fn (rt: &WebRuntime) broker(): &net_broker.NetBroker { return &rt.env[0].broker[0] }
-pub fn (rt: mut &WebRuntime) brokerMut(): mut &net_broker.NetBroker { return mut &rt.env[0].broker[0] }
+pub fn (rt: &WebRuntime) net(): &net_client.NetClient { return &rt.env[0].net }
+pub fn (rt: mut &WebRuntime) netMut(): mut &net_client.NetClient { return mut &rt.env[0].net }
+pub fn (rt: &WebRuntime) broker(): &net_broker.NetBroker { return rt.env[0].net.brokerRef() }
+pub fn (rt: mut &WebRuntime) brokerMut(): mut &net_broker.NetBroker { return rt.env[0].net.brokerMut() }
 pub fn (rt: mut &WebRuntime) setLayoutTree(tree: layout.LayoutTree) {
     rt.env[0].layoutTree = Some(tree)
     rt.env[0].lastLayoutDoc = rt.env[0].docId
@@ -10634,7 +10525,7 @@ pub fn (rt: &WebRuntime) consoleLog(): []str {
 
 pub fn (rt: mut &WebRuntime) clearConsoleLog() { rt.vm.consoleLog = [] }
 
-pub fn (rt: mut &WebRuntime) setNetFd(fd: int) { rt.env[0].netFd = fd }
+pub fn (rt: mut &WebRuntime) setNetFd(fd: int) { rt.env[0].net.setSocketFd(fd) }
 pub fn (rt: mut &WebRuntime) setCspHeader(headerVal: &str) {
     let parsed = security.parseCsp(headerVal, &rt.env[0].origin)
     rt.env[0].csp = security.mergeCsp(&rt.env[0].csp, &parsed)
@@ -10775,36 +10666,6 @@ pub fn (rt: mut &WebRuntime) loadHtmlStr(html: &str, pageUrl: &str): html5.Parse
     return rt.loadHtml(&bs, pageUrl)
 }
 
-fn netFdCasLookup(netFd: int, reqId: u32, sha: &str): Option[[]byte] {
-    let pl = net_broker.encodeCasLookup(sha)
-    match proto.writeFrame(netFd, &proto.Frame{msgType: proto.MSG_CAS_LOOKUP, reqId: reqId, payload: pl}) {
-        Err(_) { return None }
-        Ok(_) {}
-    }
-    match proto.readFrame(netFd) {
-        Ok(f) {
-            if f.msgType == proto.MSG_CAS_RESULT && len(f.payload) >= 5 && f.payload[0] == byte(1) {
-                let n = binary.readU32LE(&f.payload, 1)
-                if n > 0 && 5 + n <= len(f.payload) {
-                    var bc = array(n, byte(0))
-                    for i in 0..n { bc[i] = f.payload[5 + i] }
-                    return Some(bc)
-                }
-            }
-            return None
-        }
-        Err(_) { return None }
-    }
-}
-
-fn netFdCasStore(netFd: int, reqId: u32, sha: &str, blob: &[byte]) {
-    let pl = net_broker.encodeCasStore(sha, blob)
-    match proto.writeFrame(netFd, &proto.Frame{msgType: proto.MSG_CAS_STORE, reqId: reqId, payload: pl}) {
-        Ok(_) { let _r = proto.readFrame(netFd) }
-        Err(_) {}
-    }
-}
-
 pub fn (rt: mut &WebRuntime) setCurrentScript(nodeId: u32) {
     rt.env[0].currentScriptNodeId = nodeId
 }
@@ -10813,13 +10674,12 @@ pub fn (rt: &WebRuntime) focusedNodeId(): u32 {
     return rt.env[0].focusedNodeId
 }
 
-pub fn (rt: mut &WebRuntime) attachBroker(b: net_broker.NetBroker) {
-    append(mut &rt.env[0].broker, b)
+pub fn (rt: mut &WebRuntime) attachNet(c: net_client.NetClient) {
+    rt.env[0].net = c
 }
 
-pub fn (rt: mut &WebRuntime) detachBroker(): Option[net_broker.NetBroker] {
-    if len(rt.env[0].broker) == 0 { return None }
-    return Some(pop(mut &rt.env[0].broker))
+pub fn (rt: mut &WebRuntime) detachNet(): net_client.NetClient {
+    return replace(mut &rt.env[0].net, net_client.disconnected())
 }
 
 pub fn (rt: mut &WebRuntime) takeStylesDirty(): bool {
@@ -11013,26 +10873,11 @@ fn evalLocalCore(
         }
     }
     let sha = if useCas { (if isModule { "mod:" } else { "" }) + storage.sha256Hex(src) } else { "" }
-    var cachedOpt: Option[[]byte] = None
-    if useCas {
-        if rt.env[0].netFd >= 0 {
-            let rid = rt.env[0].nextNetReqId
-            rt.env[0].nextNetReqId = rt.env[0].nextNetReqId +% u32(1)
-            cachedOpt = netFdCasLookup(rt.env[0].netFd, rid, &sha)
-        } else if len(rt.env[0].broker) > 0 {
-            cachedOpt = rt.env[0].broker[0].casLookup(&sha)
-        }
-    }
+    let cachedOpt = if useCas { rt.env[0].net.casLookup(&sha) } else { None }
     var newBlob: []byte = []
     let runRes = evalScriptWithCachedOpt(rt, src, actualRoId, cachedOpt, useCas, mut &newBlob, isModule, moduleUrl, cacheKey)
     if useCas && len(newBlob) > 0 {
-        if rt.env[0].netFd >= 0 {
-            let rid = rt.env[0].nextNetReqId
-            rt.env[0].nextNetReqId = rt.env[0].nextNetReqId +% u32(1)
-            netFdCasStore(rt.env[0].netFd, rid, &sha, &newBlob)
-        } else if len(rt.env[0].broker) > 0 {
-            let _st = rt.env[0].broker[0].casStore(&sha, &newBlob)
-        }
+        rt.env[0].net.casPut(&sha, &newBlob)
     }
     return runRes
 }
@@ -11310,9 +11155,9 @@ pub fn (rt: mut &WebRuntime) dispatchSubmit(formNodeId: u32): Result[bool, str] 
 
 /// Boots a complete WARC page: fetches main HTML, parses DOM, fetches & executes scripts with EasyList & CAS!
 pub fn (rt: mut &WebRuntime) loadWarcPage(warcPath: &str, pageUrl: &str): Result[WarcBootReport, str] {
-    let _cnt = try rt.env[0].broker[0].loadWarc(warcPath)
+    let _cnt = try rt.env[0].net.brokerMut().loadWarc(warcPath)
     let pageOrig = originOfUrl(pageUrl)
-    let mainRes = try rt.env[0].broker[0].fetch(pageUrl, &pageOrig, filter.RES_DOCUMENT, "GET")
+    let mainRes = try rt.env[0].net.fetch(pageUrl, &pageOrig, filter.RES_DOCUMENT, "GET")
     let htmlBytes = mainRes.roBody.sliceCopy(0, mainRes.roBody.len())
 
     let pr = rt.loadHtml(&htmlBytes, pageUrl)
@@ -11368,7 +11213,7 @@ pub fn (rt: mut &WebRuntime) loadWarcPage(warcPath: &str, pageUrl: &str): Result
                     scriptsBlocked += 1
                     continue
                 }
-                match rt.env[0].broker[0].fetch(&resolved, &pageOrig, filter.RES_SCRIPT, "GET") {
+                match rt.env[0].net.fetch(&resolved, &pageOrig, filter.RES_SCRIPT, "GET") {
                     Ok(res) {
                         if res.blocked {
                             scriptsBlocked += 1
