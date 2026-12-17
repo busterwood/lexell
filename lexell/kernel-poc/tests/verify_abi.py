@@ -74,9 +74,7 @@ pub fn bspMain(
     c01: &ring.PipeWriteCmd,
     c02: &ring.PipeAckCmd,
     c03: &ring.VqHandoffCmd,
-    c04: &ring.SpawnThreadACmd,
-    c05: &ring.SpawnThreadBCmd,
-    c06: &ring.SpawnThreadCCmd,
+    c04: &ring.SpawnThreadCmd,
     c07: &ring.FutexWaitCmd,
     c08: &ring.FutexWakeCmd,
     c09: &ring.FutexRequeueCmd,
@@ -107,7 +105,7 @@ pub fn bspMain(
         q.bar0Va + r.faultCount + u64(s.magic) + t.data + u.bufPhys +
         v.exitCode + w.vmcbPhys + x2.hostVmcbPhys + u64(y2.state) + u64(y3.vipIp) + u64(z2.size) + u64(sc.serviceId) +
         ee.vruntime + cm.words[0] + u64(cp.apicIds[0]) +
-        c01.physSrc + c02.coroPtr + c03.page0Phys + c04.rip + c05.rbx + c06.rdi +
+        c01.physSrc + c02.coroPtr + c03.page0Phys + c04.handoffPhys +
         c07.physAddr + c08.physAddr + c09.physAddr1 + u64(c10.tcbIdx) + c11.physAddr2 +
         c12.physAddr + u64(c13.callerTcbIdx) + c14.physAddr2 + u64(c15.tcbIdx) +
         u64(c16.callerSlot) + c17.head + c18.cr3 + c19.cr3 + c20.epoch +
@@ -146,7 +144,8 @@ ABI_SPECS = [
         "f_opcode": 0,
         "f_senderCore": 4,
         "f_payloadLen": 5,
-        "f_reserved": 6,
+        "f_flags": 6,
+        "f_logMode": 7,
         "f_tick": 8,
         "f_enclave": 12,
         "f_payload": 16,
@@ -157,9 +156,10 @@ ABI_SPECS = [
         "f_res": 8,
     }),
     ("VqHandoffCmd", "ring_VqHandoffCmd", None, 48, {}),
-    ("SpawnThreadACmd", "ring_SpawnThreadACmd", None, 48, {}),
-    ("SpawnThreadBCmd", "ring_SpawnThreadBCmd", None, 48, {}),
-    ("SpawnThreadCCmd", "ring_SpawnThreadCCmd", None, 48, {}),
+    ("SpawnThreadCmd", "ring_SpawnThreadCmd", None, 48, {
+        "f_handoffPhys": 0,
+        "f_pages": 8,
+    }),
     ("FutexWaitCmd", "ring_FutexWaitCmd", None, 48, {}),
     ("FutexWakeCmd", "ring_FutexWakeCmd", None, 48, {}),
     ("FutexRequeueCmd", "ring_FutexRequeueCmd", None, 48, {}),
@@ -388,11 +388,11 @@ ABI_SPECS = [
         "f_hotswapTimerRip": 208,
         "f_hotswapBlkRip": 216,
         "f_hotswapUpdateIdt": 224,
-        "f_hotswapAckedCores": 225,
         "f_kernelVersion": 228,
         "f_hotswapCount": 232,
         "f_hotswapMappedPages": 236,
         "f_nvmeIrqs": 240,
+        "f_hasXsaveopt": 252,
         "f_vfioIrqPending": 254,
         "f_hasPcid": 255,
         "f_vfioIrqs": 264,
@@ -412,35 +412,46 @@ ABI_SPECS = [
         "f_hotswapAckedMask": 360,
         "f_sharedCr3Mask": 392,
         "f_hhdmBase": 112,
-        "f_ptyTablePhys": 34184,
-        "f_lexVmHsavePhys": 34192,
-        "f_lexVmTablePhys": 34200,
-        "f_lexVmExits": 34208,
-        "f_svmCapable": 34216,
-        "f_vmxCapable": 34217,
-        "f_catCapable": 34218,
-        "f_catCosCount": 34219,
-        "f_lexVmActiveCount": 34220,
-        "f_lexVmPendingExit": 34222,
-        "f_lexVmCurCos": 34223,
-        "f_fastClkVcpuVa": 34240,
-        "f_fastClkBootNs": 34248,
-        "f_fastClkLastNs": 34256,
-        "f_sigFpuHva0": 34288,
-        "f_sigFpuHva1": 34296,
-        "f_inputIrqPending": 36072,
-        "f_inboundPendingReady": 36073,
-        "f_numaNode": 36074,
-        "f_l3Group": 36076,
-        "f_numaNodeCount": 36078,
-        "f_ps2": 36096,
-        "f_fbCount": 36240,
-        "f_fbHeads": 36248,
-        "f_lpar": 36376,
-        "f_pendingInvlpgCr3": 36576,
-        "f_pendingInvlpgCount": 36584,
-        "f_pendingInvlpgVa": 36592,
-        "f_inUserMode": 36720,
+        "f_inUserMode": 424,
+        "f_muxWaiterCount": 428,
+        "f_pendingInvlpgCr3": 432,
+        "f_pendingInvlpgVa": 440,
+        "f_pendingInvlpgCount": 568,
+        "f_ipiNeedsSched": 572,
+        "f_fastClkVcpuVa": 576,
+        "f_fastClkBootNs": 584,
+        "f_fastClkLastNs": 592,
+        "f_sigFpuHva0": 600,
+        "f_sigFpuHva1": 608,
+        "f_lexVmTablePhys": 616,
+        "f_lexVmExits": 624,
+        "f_inputIrqPending": 632,
+        "f_lexVmPendingExit": 633,
+        "f_inboundPendingReady": 634,
+        "f_fsCache": 640,
+        "f_eevdfVclock": 960,
+        "f_eevdfTierReady": 1020,
+        "f_mountTablePhys": 1048,
+        "f_pathScratchPhys": 1056,
+        "f_lockedInoBloom": 1064,
+    }),
+    ("CoreLexFsCache", "lexfs_CoreLexFsCache", 320, 320, {
+        "f_seq": 0,
+        "f_metaPhys": 8,
+        "f_dataPhys": 16,
+        "f_inoGen": 24,
+        "f_pathGen": 28,
+        "f_negGen": 32,
+        "f_sizeGen": 36,
+        "f_dataGen": 40,
+        "f_cleanSynced": 44,
+        "f_unlinkPending": 48,
+        "f_execDirNext": 52,
+        "f_execDirPhys": 64,
+        "f_execDirFetchLen": 96,
+        "f_execDirIno": 128,
+        "f_execDirGen": 144,
+        "f_dataInoBits": 192,
     }),
     ("TcpSocket", "net_TcpSocket", None, 128, {}),
     ("VfsNode", "vfs_VfsNode", None, 128, {}),
@@ -591,14 +602,13 @@ def verify_assembly_constants() -> None:
         "CL_NVME_IRQS": 240, "CL_HAS_XSAVEOPT": 252, "CL_VFIO_IRQ_PENDING": 254, "CL_HAS_PCID": 255, "CL_VFIO_IRQS": 264,
         "CL_LAST_TSC": 272, "CL_NEXT_QUANTUM_TSC": 280, "CL_MWAIT_ADDR": 288,
         "CL_MWAIT_HINT": 296, "CL_MWAIT_EXPECTED": 300, "CL_ARMED_DEADLINE_TSC": 304,
-        "CL_HHDM_BASE": 112, "CL_LEXVM_TABLE_PHYS": 34200,
-        "CL_LEXVM_VMEXITS": 34208, "CL_LEXVM_PENDING_EXIT": 34222,
-        "CL_FAST_CLK_VCPU_VA": 34240, "CL_FAST_CLK_BOOT_NS": 34248,
-        "CL_FAST_CLK_LAST_NS": 34256,
-        "CL_SIG_FPU_HVA0": 34288, "CL_SIG_FPU_HVA1": 34296,
-        "CL_INPUT_IRQ_PENDING": 36072,
-        "CL_PENDING_INVLPG_CR3": 36576, "CL_PENDING_INVLPG_CNT": 36584, "CL_PENDING_INVLPG_VA": 36592,
-        "CL_IN_USER_MODE": 36720,
+        "CL_HHDM_BASE": 112,
+        "CL_IN_USER_MODE": 424,
+        "CL_PENDING_INVLPG_CR3": 432, "CL_PENDING_INVLPG_VA": 440, "CL_PENDING_INVLPG_CNT": 568,
+        "CL_FAST_CLK_VCPU_VA": 576, "CL_FAST_CLK_BOOT_NS": 584, "CL_FAST_CLK_LAST_NS": 592,
+        "CL_SIG_FPU_HVA0": 600, "CL_SIG_FPU_HVA1": 608,
+        "CL_LEXVM_TABLE_PHYS": 616, "CL_LEXVM_VMEXITS": 624,
+        "CL_INPUT_IRQ_PENDING": 632, "CL_LEXVM_PENDING_EXIT": 633,
         "REG_RAX": 0, "REG_RBX": 8, "REG_RCX": 16, "REG_RDX": 24,
         "REG_RSI": 32, "REG_RDI": 40, "REG_RBP": 48, "REG_R8": 56,
         "REG_R9": 64, "REG_R10": 72, "REG_R11": 80, "REG_R12": 88,
@@ -610,6 +620,9 @@ def verify_assembly_constants() -> None:
     for k, v in expected_trap.items():
         if trap_equs.get(k) != v:
             raise RuntimeError(f"boot/trap.S {k}={trap_equs.get(k)} != expected {v}")
+    for k, v in trap_equs.items():
+        if k.startswith("CL_") and v >= 1024:
+            raise RuntimeError(f"Page-0 hot-prefix gate violation: boot/trap.S {k}={v} >= 1024")
 
     boot_s = (KERNEL_POC / "boot" / "boot.S").read_text()
     boot_equs = {
@@ -624,13 +637,16 @@ def verify_assembly_constants() -> None:
         "CL_IDT_VADDR": 184, "CL_HOTSWAP_ENTER_RIP": 192, "CL_HOTSWAP_SYSCALL_RIP": 200,
         "CL_HOTSWAP_TIMER_RIP": 208, "CL_HOTSWAP_BLK_RIP": 216, "CL_HOTSWAP_UPDATE_IDT": 224,
         "CL_TCBS_PHYS": 312, "CL_SOCKETS_PHYS": 320, "CL_VFS_NODES_PHYS": 328,
-        "CL_PEER_TABLE_VA": 336, "CL_IN_USER_MODE": 36720, "PEER_TABLE_STRIDE": 24576,
+        "CL_PEER_TABLE_VA": 336, "CL_IN_USER_MODE": 424, "PEER_TABLE_STRIDE": 24576,
         "TCB_SLAB_BYTES": 0x80000, "SOCK_SLAB_BYTES": 0x10000, "VFS_SLAB_BYTES": 0x10000,
         "FPU_SLAB_BYTES": 0x40000, "SLAB_PER_CORE": 0xe0000,
     }
     for k, v in expected_boot_cl.items():
         if boot_equs.get(k) != v:
             raise RuntimeError(f"boot/boot.S {k}={boot_equs.get(k)} != expected {v}")
+    for k, v in boot_equs.items():
+        if k.startswith("CL_") and v >= 1024:
+            raise RuntimeError(f"Page-0 hot-prefix gate violation: boot/boot.S {k}={v} >= 1024")
     for sym, expected_skip in [
         ("boot_stack_bottom", 4096),
         ("KernelBootInfo", 512),

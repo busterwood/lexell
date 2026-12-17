@@ -33,9 +33,6 @@ pub fn handleHotswapAckMsg(core: mut &tcb.CoreLocal, msg: ring.KernelMsg) {
     let cmd = msg.decodeHotswapAck()
     if cmd.coreId > 0 && int(cmd.coreId) < tcb.MAX_CORES {
         core.hotswapAckedMask.set(int(cmd.coreId))
-        if cmd.coreId < 8 {
-            core.hotswapAckedCores = core.hotswapAckedCores | byte(1 << int(cmd.coreId))
-        }
     }
 }
 
@@ -85,56 +82,35 @@ pub fn handleHotswapCoreMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing
     }
 }
 
-fn handleWaitAckMsg(core: mut &tcb.CoreLocal, msg: ring.KernelMsg) {
-    if msg.opcode == ring.OP_HOTSWAP_ACK {
-        handleHotswapAckMsg(core, msg)
-    } else if msg.opcode == ring.OP_TLB_ACK {
-        let epoch = ring.getU64LE(&msg.payload, 0)
-        if epoch == core.tlbEpoch {
-            core.tlbAckCount += 1
-        }
+pub type HotswapPlan = value record {
+    pub enterRip: u64
+    pub syscallRip: u64
+    pub timerRip: u64
+    pub blkRip: u64
+    pub versionTag: u32
+    pub pad: u32
+    pub expectedMask: tcb.CoreMask
+}
+
+pub fn emptyHotswapPlan(): HotswapPlan {
+    return HotswapPlan{
+        enterRip: 0, syscallRip: 0, timerRip: 0, blkRip: 0,
+        versionTag: 0, pad: 0, expectedMask: tcb.CoreMask.empty()
     }
 }
 
-fn drainHotswapAcks(core: mut &tcb.CoreLocal, rxPeer: mut &ring.SpscRing) {
-    while true {
-        match rxPeer.tryPop() {
-            Some(msg) { handleWaitAckMsg(core, msg) }
-            None { break }
-        }
-    }
-    if core.hasPeers() {
-        let me = int(core.coreId)
-        let nCpus = if int(core.cpuCount) > tcb.MAX_CORES { tcb.MAX_CORES } else { int(core.cpuCount) }
-        let pva = core.peerTableVa
-        for c in 0..nCpus {
-            if c == me { continue }
-            let rxPtr = arch.virtSlice[tcb.CorePeerTable](pva, 1)[0].peerRxPtrs[c]
-            if rxPtr != 0 {
-                let rxC = arch.virtSliceMut[ring.SpscRing](rxPtr, 1)
-                while true {
-                    match rxC[0].tryPop() {
-                        Some(msg) { handleWaitAckMsg(core, msg) }
-                        None { break }
-                    }
-                }
-            }
-        }
-    }
-}
-
-pub fn tryKexecCore(
+pub fn prepareKexecCore(
     core: mut &tcb.CoreLocal,
     txPeer: mut &ring.SpscRing,
-    rxPeer: mut &ring.SpscRing,
     pm: arch.PhysMapper,
     idx: int,
-    pathVa: u64
+    pathVa: u64,
+    outPlan: mut &HotswapPlan
 ): u64 {
     if core.coreId != 0 || (core.tcbPtr(idx)[0].caps & tcb.CAP_SYS_HOTSWAP) == 0 {
         return ~u64(0) // -EPERM
     }
-    let normBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys, 4096)
+    let normBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhysOf(tcb.SCRATCH_PATH_A), 4096)
     let nlen = fdops.resolveUserPath(core, pm, idx, ~u64(99), pathVa, normBuf)
     if nlen < 0 {
         return 0 -% u64(-nlen)
@@ -207,9 +183,9 @@ pub fn tryKexecCore(
         return ~u64(21) // -EINVAL
     }
 
+    var expectedMask = tcb.CoreMask.empty()
     if core.cpuCount > 1 {
-        core.hotswapAckedCores = 0
-        core.hotswapAckedMask  = tcb.CoreMask.empty()
+        core.hotswapAckedMask = tcb.CoreMask.empty()
         let cmd = ring.HotswapCoreCmd{
             enterRip: enterRip,
             syscallRip: syscallRip,
@@ -225,18 +201,25 @@ pub fn tryKexecCore(
                 sendHotswapToCore(core, txPeer, byte(c), msg)
             }
         }
-        var expectedMask = tcb.CoreMask.empty()
         for c in 1..tcb.MAX_CORES {
             if c < int(core.cpuCount) {
                 expectedMask.set(c)
             }
         }
-        while !core.hotswapAckedMask.containsAll(&expectedMask) {
-            drainHotswapAcks(core, rxPeer)
-            arch.spinHint()
-        }
     }
+    outPlan = HotswapPlan{
+        enterRip: enterRip,
+        syscallRip: syscallRip,
+        timerRip: timerRip,
+        blkRip: blkRip,
+        versionTag: versionTag,
+        pad: 0,
+        expectedMask: expectedMask
+    }
+    return u64(0)
+}
 
+pub fn finishKexecCore(core: mut &tcb.CoreLocal, idx: int, plan: &HotswapPlan): never {
     core.serial.writeStr("[core 0] live hot-swap -> kernel v2 (0xffffffff82000000, mapped ")
     core.serial.writeU64(u64(core.hotswapMappedPages))
     core.serial.writeStr(" pages, 0 dropped tasks)\n")
@@ -245,12 +228,12 @@ pub fn tryKexecCore(
     core.enqueueReadySlot(u16(idx))
     core.clearActiveSlot()
     core.activeTcbPtr      = 0
-    core.hotswapEnterRip   = enterRip
-    core.hotswapSyscallRip = syscallRip
-    core.hotswapTimerRip   = timerRip
-    core.hotswapBlkRip     = blkRip
+    core.hotswapEnterRip   = plan.enterRip
+    core.hotswapSyscallRip = plan.syscallRip
+    core.hotswapTimerRip   = plan.timerRip
+    core.hotswapBlkRip     = plan.blkRip
     core.hotswapUpdateIdt  = 1
-    core.kernelVersion     = versionTag
+    core.kernelVersion     = plan.versionTag
     core.hotswapCount     += 1
     markInboundPendingForHotswap(core)
     arch.jumpHotswapRaw(arch.addrOf[tcb.CoreLocal](core))

@@ -40,7 +40,7 @@
 .equ CL_SOCKETS_PHYS,        320
 .equ CL_VFS_NODES_PHYS,      328
 .equ CL_PEER_TABLE_VA,       336
-.equ CL_IN_USER_MODE,        36720
+.equ CL_IN_USER_MODE,        424
 .equ PEER_TABLE_STRIDE,      24576
 .equ TCB_SLAB_BYTES,         0x80000
 .equ SOCK_SLAB_BYTES,        0x10000

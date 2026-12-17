@@ -814,56 +814,88 @@ pub fn mcHashPath(kind: byte, creds: u32, path: &[byte]): u64 {
     return h
 }
 
-pub fn mcEnsure(pool: mut &pmm.FramePool, pm: arch.PhysMapper, cachePhys: mut &u64, inoGen: mut &u32, pathGen: mut &u32, negGen: mut &u32): bool {
-    if inoGen == 0 { inoGen = 1 }
-    if pathGen == 0 { pathGen = 1 }
-    if negGen == 0 { negGen = 1 }
-    if cachePhys != 0 { return true }
+// 320-byte (5 x 64B cache lines) per-core LexFS metadata, execDir & data cache header.
+// Placed at a 64B-aligned offset (+640) in CoreLocal Page 0:
+//   CL 0 (+0..+63)   : Hot AP lock-free seqlock scalars (all AP reads hit 1 cache line)
+//   CL 1-2 (+64..+191): 4-slot 2 MiB execDirCache metadata
+//   CL 3-4 (+192..+319): Core-0 LexFsDataCache inode Bloom filter (isolated from CL 0!)
+pub type CoreLexFsCache = extern value record {
+    pub seq: u64                 // +0  (seqlock for lock-free AP reads)
+    pub metaPhys: u64            // +8  (256 KiB Order-6 LexFsMetaCache slab)
+    pub dataPhys: u64            // +16 (256 KiB Order-6 LexFsDataCache slab)
+    pub inoGen: u32              // +24
+    pub pathGen: u32             // +28
+    pub negGen: u32              // +32
+    pub sizeGen: u32             // +36
+    pub dataGen: u32             // +40
+    pub cleanSynced: u32         // +44
+    pub unlinkPending: u32       // +48
+    pub execDirNext: u32         // +52
+    pub padHdr: u64              // +56..+63 (pads hot AP seqlock header to exact 64B)
+    pub execDirPhys: [4]u64      // +64..+95
+    pub execDirFetchLen: [4]u64  // +96..+127
+    pub execDirIno: [4]u32       // +128..+143
+    pub execDirGen: [4]u32       // +144..+159
+    pub padExecDir: [32]byte     // +160..+191 (aligns dataInoBits to CL boundary +192)
+    pub dataInoBits: [16]u64     // +192..+319
+}
+
+pub fn (c: mut &CoreLexFsCache) seqBegin() {
+    let next = c.seq +% 1
+    arch.storeReleaseU64(mut &c.seq, next)
+    arch.mfence()
+}
+
+pub fn (c: mut &CoreLexFsCache) seqEnd() {
+    let next = c.seq +% 1
+    arch.storeReleaseU64(mut &c.seq, next)
+}
+
+pub fn (c: mut &CoreLexFsCache) ensure(pool: mut &pmm.FramePool, pm: arch.PhysMapper): bool {
+    if c.inoGen == 0 { c.inoGen = 1 }
+    if c.pathGen == 0 { c.pathGen = 1 }
+    if c.negGen == 0 { c.negGen = 1 }
+    if c.metaPhys != 0 { return true }
     match pool.allocOrderZeroed(pm, 6) {
-        Some(p) { cachePhys = p; return true }
+        Some(p) { c.metaPhys = p; return true }
         None    { return false }
     }
 }
 
-pub fn mcFree(pool: mut &pmm.FramePool, pm: arch.PhysMapper, cachePhys: mut &u64, inoGen: mut &u32, pathGen: mut &u32, negGen: mut &u32) {
-    if cachePhys != 0 {
-        pool.freeOrder(pm, cachePhys, 6)
-        cachePhys = 0
+pub fn (c: mut &CoreLexFsCache) freeMeta(pool: mut &pmm.FramePool, pm: arch.PhysMapper) {
+    if c.metaPhys != 0 {
+        pool.freeOrder(pm, c.metaPhys, 6)
+        c.metaPhys = 0
     }
-    inoGen = inoGen +% 1
-    if inoGen == 0 { inoGen = 1 }
-    pathGen = pathGen +% 1
-    if pathGen == 0 { pathGen = 1 }
-    negGen = negGen +% 1
-    if negGen == 0 { negGen = 1 }
+    c.invalidateAll()
 }
 
-pub fn mcInvalidateAll(inoGen: mut &u32, pathGen: mut &u32, negGen: mut &u32, sizeGen: mut &u32) {
-    inoGen = inoGen +% 1
-    if inoGen == 0 { inoGen = 1 }
-    pathGen = pathGen +% 1
-    if pathGen == 0 { pathGen = 1 }
-    negGen = negGen +% 1
-    if negGen == 0 { negGen = 1 }
-    sizeGen = sizeGen +% 1
-    if sizeGen == 0 { sizeGen = 1 }
+pub fn (c: mut &CoreLexFsCache) invalidateAll() {
+    c.inoGen = c.inoGen +% 1
+    if c.inoGen == 0 { c.inoGen = 1 }
+    c.pathGen = c.pathGen +% 1
+    if c.pathGen == 0 { c.pathGen = 1 }
+    c.negGen = c.negGen +% 1
+    if c.negGen == 0 { c.negGen = 1 }
+    c.sizeGen = c.sizeGen +% 1
+    if c.sizeGen == 0 { c.sizeGen = 1 }
 }
 
-pub fn mcInvalidateWriteIno(pm: arch.PhysMapper, cachePhys: u64, ino: u32, sizeGen: mut &u32) {
-    if cachePhys != 0 && ino != 0 {
-        let mc = pm.sliceMut[LexFsMetaCache](cachePhys, 1)
+pub fn (c: mut &CoreLexFsCache) invalidateWriteIno(pm: arch.PhysMapper, ino: u32) {
+    if c.metaPhys != 0 && ino != 0 {
+        let mc = pm.sliceMut[LexFsMetaCache](c.metaPhys, 1)
         let idx = int(ino & u32(LEXFS_MC_INO_SLOTS - 1))
         if mc[0].inos[idx].ino == ino {
             mc[0].inos[idx].gen = 0
         }
     }
-    sizeGen = sizeGen +% 1
-    if sizeGen == 0 { sizeGen = 1 }
+    c.sizeGen = c.sizeGen +% 1
+    if c.sizeGen == 0 { c.sizeGen = 1 }
 }
 
-pub fn mcInvalidateUnlinkIno(pm: arch.PhysMapper, cachePhys: u64, ino: u32, sizeGen: mut &u32) {
-    if cachePhys != 0 && ino != 0 {
-        let mc = pm.sliceMut[LexFsMetaCache](cachePhys, 1)
+pub fn (c: mut &CoreLexFsCache) invalidateUnlinkIno(pm: arch.PhysMapper, ino: u32) {
+    if c.metaPhys != 0 && ino != 0 {
+        let mc = pm.sliceMut[LexFsMetaCache](c.metaPhys, 1)
         let idx = int(ino & u32(LEXFS_MC_INO_SLOTS - 1))
         if mc[0].inos[idx].ino == ino {
             mc[0].inos[idx].gen = 0
@@ -874,8 +906,8 @@ pub fn mcInvalidateUnlinkIno(pm: arch.PhysMapper, cachePhys: u64, ino: u32, size
             }
         }
     }
-    sizeGen = sizeGen +% 1
-    if sizeGen == 0 { sizeGen = 1 }
+    c.sizeGen = c.sizeGen +% 1
+    if c.sizeGen == 0 { c.sizeGen = 1 }
 }
 
 pub fn mcIsMutatingOp(op: u32, flags: u32): bool {
@@ -891,62 +923,58 @@ pub fn mcIsMutatingOp(op: u32, flags: u32): bool {
     return false
 }
 
-pub fn mcInvalidateForOp(
-    pm: arch.PhysMapper, cachePhys: u64, op: u32, flags: u32, ino: u32,
-    inoGen: mut &u32, pathGen: mut &u32, negGen: mut &u32, sizeGen: mut &u32
-) {
+pub fn (c: mut &CoreLexFsCache) invalidateForOp(pm: arch.PhysMapper, op: u32, flags: u32, ino: u32) {
     if op == OP_WRITE || op == OP_TRUNCATE {
         if ino != 0 {
-            mcInvalidateWriteIno(pm, cachePhys, ino, mut &sizeGen)
+            c.invalidateWriteIno(pm, ino)
         } else {
-            mcInvalidateAll(mut &inoGen, mut &pathGen, mut &negGen, mut &sizeGen)
+            c.invalidateAll()
         }
         return
     }
     if op == OP_OPEN_CREATE {
         if (flags & u32(0x200)) != 0 {
-            inoGen = inoGen +% 1
-            if inoGen == 0 { inoGen = 1 }
-            negGen = negGen +% 1
-            if negGen == 0 { negGen = 1 }
-            sizeGen = sizeGen +% 1
-            if sizeGen == 0 { sizeGen = 1 }
+            c.inoGen = c.inoGen +% 1
+            if c.inoGen == 0 { c.inoGen = 1 }
+            c.negGen = c.negGen +% 1
+            if c.negGen == 0 { c.negGen = 1 }
+            c.sizeGen = c.sizeGen +% 1
+            if c.sizeGen == 0 { c.sizeGen = 1 }
             return
         }
         if (flags & u32(0x40)) != 0 {
-            negGen = negGen +% 1
-            if negGen == 0 { negGen = 1 }
-            sizeGen = sizeGen +% 1
-            if sizeGen == 0 { sizeGen = 1 }
+            c.negGen = c.negGen +% 1
+            if c.negGen == 0 { c.negGen = 1 }
+            c.sizeGen = c.sizeGen +% 1
+            if c.sizeGen == 0 { c.sizeGen = 1 }
             return
         }
         return
     }
     if op == OP_MKDIR {
-        negGen = negGen +% 1
-        if negGen == 0 { negGen = 1 }
-        sizeGen = sizeGen +% 1
-        if sizeGen == 0 { sizeGen = 1 }
+        c.negGen = c.negGen +% 1
+        if c.negGen == 0 { c.negGen = 1 }
+        c.sizeGen = c.sizeGen +% 1
+        if c.sizeGen == 0 { c.sizeGen = 1 }
         return
     }
     if mcIsMutatingOp(op, flags) {
-        mcInvalidateAll(mut &inoGen, mut &pathGen, mut &negGen, mut &sizeGen)
+        c.invalidateAll()
     }
 }
 
-pub fn mcPutIno(
-    pool: mut &pmm.FramePool, pm: arch.PhysMapper, cachePhys: mut &u64,
-    inoGen: mut &u32, pathGen: mut &u32, negGen: mut &u32,
+pub fn (c: mut &CoreLexFsCache) putIno(
+    pool: mut &pmm.FramePool, pm: arch.PhysMapper,
     ino: u32, mode: u32, nlink: u32, uid: u32, gid: u32, size: u64
 ) {
     if ino == 0 || ino >= u32(0x7fff_0000) { return }
     let ft = mode & 0xf000
     if ft != 0x8000 && ft != 0xa000 { return }
-    if !mcEnsure(pool, pm, mut &cachePhys, mut &inoGen, mut &pathGen, mut &negGen) { return }
-    let mc = pm.sliceMut[LexFsMetaCache](cachePhys, 1)
+    if !c.ensure(pool, pm) { return }
+    let mc = pm.sliceMut[LexFsMetaCache](c.metaPhys, 1)
     let idx = int(ino & u32(LEXFS_MC_INO_SLOTS - 1))
     mc[0].inos[idx].ino   = ino
-    mc[0].inos[idx].gen   = inoGen
+    mc[0].inos[idx].gen   = c.inoGen
     mc[0].inos[idx].mode  = mode
     mc[0].inos[idx].nlink = nlink
     mc[0].inos[idx].uid   = uid
@@ -962,9 +990,12 @@ pub fn mcFindIno(pm: arch.PhysMapper, cachePhys: u64, inoGen: u32, ino: u32): in
     return -1
 }
 
-pub fn mcPutPath(
-    pool: mut &pmm.FramePool, pm: arch.PhysMapper, cachePhys: mut &u64,
-    inoGen: mut &u32, pathGen: mut &u32, negGen: mut &u32, sizeGen: u32,
+pub fn (c: &CoreLexFsCache) findIno(pm: arch.PhysMapper, ino: u32): int {
+    return mcFindIno(pm, c.metaPhys, c.inoGen, ino)
+}
+
+pub fn (c: mut &CoreLexFsCache) putPath(
+    pool: mut &pmm.FramePool, pm: arch.PhysMapper,
     kind: byte, creds: u32, path: &[byte], status: i32,
     ino: u32, mode: u32, nlink: u32, uid: u32, gid: u32, size: u64, tgt: &[byte]
 ) {
@@ -973,18 +1004,18 @@ pub fn mcPutPath(
     if status == 0 && (ino >= u32(0x7fff_0000)) { return }
     let tlen = len(tgt)
     if tlen > LEXFS_MC_TGT_MAX { return }
-    if !mcEnsure(pool, pm, mut &cachePhys, mut &inoGen, mut &pathGen, mut &negGen) { return }
+    if !c.ensure(pool, pm) { return }
     let h = mcHashPath(kind, creds, path)
     let base = int((h & u64((LEXFS_MC_PATH_SLOTS >> 1) - 1)) << 1)
-    let mc = pm.sliceMut[LexFsMetaCache](cachePhys, 1)
+    let mc = pm.sliceMut[LexFsMetaCache](c.metaPhys, 1)
     var idx = base
-    let w0Gen = if mc[0].paths[base].status < 0 { negGen } else { pathGen }
+    let w0Gen = if mc[0].paths[base].status < 0 { c.negGen } else { c.pathGen }
     let w0Live = mc[0].paths[base].gen == w0Gen && w0Gen != 0
     if w0Live && mc[0].paths[base].hash == h && mc[0].paths[base].kind == kind &&
        mc[0].paths[base].creds == creds && int(mc[0].paths[base].pathLen) == plen {
         idx = base
     } else {
-        let w1Gen = if mc[0].paths[base + 1].status < 0 { negGen } else { pathGen }
+        let w1Gen = if mc[0].paths[base + 1].status < 0 { c.negGen } else { c.pathGen }
         let w1Live = mc[0].paths[base + 1].gen == w1Gen && w1Gen != 0
         if w1Live && mc[0].paths[base + 1].hash == h && mc[0].paths[base + 1].kind == kind &&
            mc[0].paths[base + 1].creds == creds && int(mc[0].paths[base + 1].pathLen) == plen {
@@ -999,8 +1030,8 @@ pub fn mcPutPath(
     }
     mc[0].paths[idx].hash    = h
     mc[0].paths[idx].size    = size
-    mc[0].paths[idx].gen     = if status < 0 { negGen } else { pathGen }
-    mc[0].paths[idx].sizeGen = sizeGen
+    mc[0].paths[idx].gen     = if status < 0 { c.negGen } else { c.pathGen }
+    mc[0].paths[idx].sizeGen = c.sizeGen
     mc[0].paths[idx].creds   = creds
     mc[0].paths[idx].ino     = ino
     mc[0].paths[idx].mode    = mode
@@ -1013,6 +1044,21 @@ pub fn mcPutPath(
     mc[0].paths[idx].tgtLen  = byte(tlen)
     for i in 0..plen { mc[0].paths[idx].path[i] = path[i] }
     for i in 0..tlen { mc[0].paths[idx].target[i] = tgt[i] }
+}
+
+pub fn (c: mut &CoreLexFsCache) putReqPath(
+    pool: mut &pmm.FramePool, pm: arch.PhysMapper, req: &LexFsReq,
+    kind: byte, creds: u32, status: i32,
+    ino: u32, mode: u32, nlink: u32, uid: u32, gid: u32, size: u64, tgt: &[byte]
+) {
+    let plen = int(req.pathLen)
+    if plen <= 0 || plen > LEXFS_MC_PATH_MAX { return }
+    if req.pathPagePhys != 0 {
+        let ps = pm.sliceMut[byte](req.pathPagePhys, 4096)
+        c.putPath(pool, pm, kind, creds, &ps[0..plen], status, ino, mode, nlink, uid, gid, size, tgt)
+    } else {
+        c.putPath(pool, pm, kind, creds, &req.path[0..plen], status, ino, mode, nlink, uid, gid, size, tgt)
+    }
 }
 
 fn mcProbePath(pm: arch.PhysMapper, cachePhys: u64, pathGen: u32, negGen: u32, kind: byte, creds: u32, path: &[byte]): int {
@@ -1045,12 +1091,22 @@ pub fn mcFindPath(pm: arch.PhysMapper, cachePhys: u64, pathGen: u32, negGen: u32
     return mcProbePath(pm, cachePhys, pathGen, negGen, kind, creds, path)
 }
 
+pub fn (c: &CoreLexFsCache) findReqPath(pm: arch.PhysMapper, kind: byte, req: &LexFsReq): int {
+    let plen = int(req.pathLen)
+    if plen <= 0 || plen > LEXFS_MC_PATH_MAX { return -1 }
+    if req.pathPagePhys != 0 {
+        let ps = pm.sliceMut[byte](req.pathPagePhys, 4096)
+        return mcFindPath(pm, c.metaPhys, c.pathGen, c.negGen, kind, req.callerCreds, &ps[0..plen])
+    }
+    return mcFindPath(pm, c.metaPhys, c.pathGen, c.negGen, kind, req.callerCreds, &req.path[0..plen])
+}
+
 // =========================================================================
 // Single-core-owned in-kernel HHDM read-only page cache (LexFsDataCache)
 // 16,384 entries x 16 B = 256 KiB (order-6), 2-way set-associative (8,192 sets).
 // Stores pinned immutable CoW-protected physical frames from lexfsd for
 // zero-copy HHDM read()/pread64() and in-kernel PTE_FILE_RO fault hits.
-// Core 0 is sole writer guarded by lexfsMetaSeq seqlock for lock-free AP reads.
+// Core 0 is sole writer guarded by CoreLexFsCache.seq seqlock for lock-free AP reads.
 // =========================================================================
 pub const LEXFS_DC_SLOTS: int = 16384
 pub const LEXFS_DC_SETS: int  = 8192
@@ -1066,38 +1122,36 @@ fn dcSetIdx(ino: u32, pageIdx: u32): int {
     return int((h ^ (h >> 13)) & u64(LEXFS_DC_SETS - 1))
 }
 
-pub fn dcEnsure(pool: mut &pmm.FramePool, pm: arch.PhysMapper, dcPhys: mut &u64, dataGen: mut &u32): bool {
-    if (dataGen & 0xffff) == 0 { dataGen = 1 }
-    if dcPhys != 0 { return true }
+pub fn (c: mut &CoreLexFsCache) dcEnsure(pool: mut &pmm.FramePool, pm: arch.PhysMapper): bool {
+    if (c.dataGen & 0xffff) == 0 { c.dataGen = 1 }
+    if c.dataPhys != 0 { return true }
     match pool.allocOrderZeroed(pm, 6) {
-        Some(p) { dcPhys = p; return true }
+        Some(p) { c.dataPhys = p; return true }
         None    { return false }
     }
 }
 
-pub fn dcFree(pool: mut &pmm.FramePool, pm: arch.PhysMapper, dcPhys: mut &u64, dataGen: mut &u32, inoBits: mut &[16]u64) {
-    if dcPhys != 0 {
-        pool.freeOrder(pm, dcPhys, 6)
-        dcPhys = 0
+pub fn (c: mut &CoreLexFsCache) dcFree(pool: mut &pmm.FramePool, pm: arch.PhysMapper) {
+    if c.dataPhys != 0 {
+        pool.freeOrder(pm, c.dataPhys, 6)
+        c.dataPhys = 0
     }
-    dataGen = (dataGen +% 1) & 0xffff
-    if dataGen == 0 { dataGen = 1 }
-    for i in 0..16 { inoBits[i] = 0 }
+    c.dcInvalidateAll()
 }
 
-pub fn dcInvalidateAll(dataGen: mut &u32, inoBits: mut &[16]u64) {
-    dataGen = (dataGen +% 1) & 0xffff
-    if dataGen == 0 { dataGen = 1 }
-    for i in 0..16 { inoBits[i] = 0 }
+pub fn (c: mut &CoreLexFsCache) dcInvalidateAll() {
+    c.dataGen = (c.dataGen +% 1) & 0xffff
+    if c.dataGen == 0 { c.dataGen = 1 }
+    for i in 0..16 { c.dataInoBits[i] = 0 }
 }
 
-pub fn dcInvalidateIno(pm: arch.PhysMapper, dcPhys: u64, dataGen: u32, inoBits: mut &[16]u64, ino: u32) {
-    if dcPhys == 0 || ino == 0 { return }
+pub fn (c: mut &CoreLexFsCache) dcInvalidateIno(pm: arch.PhysMapper, ino: u32) {
+    if c.dataPhys == 0 || ino == 0 { return }
     let b = int(((ino *% u32(2654435761)) >> 22) & u32(1023))
     let mask = u64(1) << (b & 63)
-    if (inoBits[b >> 6] & mask) == 0 { return }
-    let g = u64(dataGen & 0xffff)
-    let ents = pm.sliceMut[LexFsDataEnt](dcPhys, LEXFS_DC_SLOTS)
+    if (c.dataInoBits[b >> 6] & mask) == 0 { return }
+    let g = u64(c.dataGen & 0xffff)
+    let ents = pm.sliceMut[LexFsDataEnt](c.dataPhys, LEXFS_DC_SLOTS)
     var otherSameBit = false
     for i in 0..LEXFS_DC_SLOTS {
         let pg = ents[i].physAndGen
@@ -1110,22 +1164,21 @@ pub fn dcInvalidateIno(pm: arch.PhysMapper, dcPhys: u64, dataGen: u32, inoBits: 
         }
     }
     if !otherSameBit {
-        inoBits[b >> 6] &= ~mask
+        c.dataInoBits[b >> 6] &= ~mask
     }
 }
 
-pub fn dcPutPage(
+pub fn (c: mut &CoreLexFsCache) dcPutPage(
     pool: mut &pmm.FramePool, pm: arch.PhysMapper,
-    dcPhys: mut &u64, dataGen: mut &u32, inoBits: mut &[16]u64,
     ino: u32, pageIdx: u32, phys: u64
 ) {
     if ino == 0 || ino >= u32(0x7fff_0000) || phys == 0 || (phys & 0xfff) != 0 { return }
     if (phys >> 48) != 0 { return }
-    if !dcEnsure(pool, pm, mut &dcPhys, mut &dataGen) { return }
-    let g = u64(dataGen & 0xffff)
+    if !c.dcEnsure(pool, pm) { return }
+    let g = u64(c.dataGen & 0xffff)
     let packed = (phys & 0x0000_ffff_ffff_f000) | (g << 48)
     let base = dcSetIdx(ino, pageIdx) << 1
-    let ents = pm.sliceMut[LexFsDataEnt](dcPhys, LEXFS_DC_SLOTS)
+    let ents = pm.sliceMut[LexFsDataEnt](c.dataPhys, LEXFS_DC_SLOTS)
     var idx = base
     let e0 = ents[base]
     let e0Live = (e0.physAndGen >> 48) == g
@@ -1148,7 +1201,7 @@ pub fn dcPutPage(
     ents[idx].pageIdx = pageIdx
     ents[idx].physAndGen = packed
     let b = int(((ino *% u32(2654435761)) >> 22) & u32(1023))
-    inoBits[b >> 6] |= (u64(1) << (b & 63))
+    c.dataInoBits[b >> 6] |= (u64(1) << (b & 63))
 }
 
 pub fn dcFindPage(pm: arch.PhysMapper, dcPhys: u64, dataGen: u32, ino: u32, pageIdx: u32): u64 {
@@ -1164,5 +1217,39 @@ pub fn dcFindPage(pm: arch.PhysMapper, dcPhys: u64, dataGen: u32, ino: u32, page
     if (e1.physAndGen >> 48) == g && e1.ino == ino && e1.pageIdx == pageIdx {
         return e1.physAndGen & 0x0000_ffff_ffff_f000
     }
+    return 0
+}
+
+pub fn (c: &CoreLexFsCache) dcFindPage(pm: arch.PhysMapper, ino: u32, pageIdx: u32): u64 {
+    return dcFindPage(pm, c.dataPhys, c.dataGen, ino, pageIdx)
+}
+
+pub fn (c: mut &CoreLexFsCache) execDirInvalidateAll() {
+    for i in 0..4 {
+        c.execDirGen[i] = 0
+    }
+}
+
+pub fn (c: mut &CoreLexFsCache) execDirInvalidateIno(ino: u32) {
+    if ino == 0 {
+        c.execDirInvalidateAll()
+        return
+    }
+    for i in 0..4 {
+        if c.execDirIno[i] == ino {
+            c.execDirGen[i] = 0
+        }
+    }
+}
+
+pub fn (c: &CoreLexFsCache) execDirLookup(ino: u32, outFetchLen: mut &u64): u64 {
+    for i in 0..4 {
+        if c.execDirPhys[i] != 0 && c.execDirIno[i] == ino &&
+           c.execDirGen[i] != 0 && c.execDirFetchLen[i] > 0 {
+            outFetchLen = c.execDirFetchLen[i]
+            return c.execDirPhys[i]
+        }
+    }
+    outFetchLen = 0
     return 0
 }

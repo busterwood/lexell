@@ -1721,9 +1721,9 @@ fn runStep19Impl(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, rep: mut &[u64]
         core0.kernelVersion = 1
         core0.hotswapCount = 0
         core0.schemaVersion = 3
-        core0.critHead = 0; core0.critTail = 1
-        core0.interHead = 0; core0.interTail = 2
-        core0.batchHead = 0; core0.batchTail = 3
+        core0.eevdfTierReady[0] = 1
+        core0.eevdfTierReady[1] = 2
+        core0.eevdfTierReady[2] = 3
         core0.eevdfPicks = 0
         core0.eevdfPreempts = 0
         core0.eevdfVclock = 0
@@ -1823,7 +1823,7 @@ fn runStep19Impl(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, rep: mut &[u64]
         let l7 = procfs.formatFile(core0, procfs.PROC_P_STATM, 2, mut &out[10752..12288])
         let l8 = procfs.formatFile(core0, procfs.PROC_P_CMDLINE, 2, mut &out[12288..13824])
         let l9 = procfs.formatFile(core0, procfs.PROC_P_ENCLAVE, 1, mut &out[16384..17920])
-        core0.critTail = 0; core0.interTail = 0; core0.batchTail = 0
+        core0.eevdfTierReady[0] = 0; core0.eevdfTierReady[1] = 0; core0.eevdfTierReady[2] = 0
         if l0 <= 0 || l1 <= 0 || l2 <= 0 || l3 <= 0 || l4 <= 0 || l5 <= 0 || l6 <= 0 || l7 <= 0 || l8 <= 0 || l9 <= 0 {
             return 1907
         }
@@ -3389,7 +3389,7 @@ int main(int argc, char **argv) {
     _Static_assert(offsetof(struct __CORE_TYPE__, f_inCommitSection) == 149, "CoreLocal.inCommitSection != 149");
     _Static_assert(offsetof(struct __CORE_TYPE__, f_padRec) == 150, "CoreLocal.padRec != 150");
     _Static_assert(offsetof(struct __CORE_TYPE__, f_peerTableVa) == 336, "CoreLocal.peerTableVa != 336");
-    _Static_assert(offsetof(struct __CORE_TYPE__, f_inboundPendingReady) == 36073, "CoreLocal.inboundPendingReady != 36073");
+    _Static_assert(offsetof(struct __CORE_TYPE__, f_inboundPendingReady) == 634, "CoreLocal.inboundPendingReady != 634");
     _Static_assert(sizeof(struct __PEER_TYPE__) <= 24576, "CorePeerTable sizeof exceeded 24576");
     _Static_assert(offsetof(struct __PEER_TYPE__, f_inboundPending) == 18944, "CorePeerTable.inboundPending != 18944");
     _Static_assert((offsetof(struct __PEER_TYPE__, f_inboundPending) % 64) == 0, "CorePeerTable.inboundPending not 64B aligned");
