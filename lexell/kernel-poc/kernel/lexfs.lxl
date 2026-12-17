@@ -27,7 +27,6 @@ pub const LEXFS_READ_F_WANT_PIN: u32 = 0x0001_0000
 pub const LEXFS_WAKE_F_POLL_READY: u64 = 0x8000_0000_0000_0000
 pub const LEXFS_POLL_CURSOR_VALID: u64 = 0x10000
 pub const LEXFS_RES_READY_SLOTS: int   = 64
-pub const LEXFS_RES_EPOLL_WATCHERS: int = 32
 pub const LEXFS_STATUS_LOCK_PENDING: int = -1001
 pub const MAX_CORE_LEXFS_SLOTS: int = 8
 
@@ -190,15 +189,6 @@ pub type LexFsChanCtrl = extern value record {
     pub wakeTokens: [64]u64   // +320..831 (abs +960..1471)
 }
 
-pub type LexFsResEpollWatch = value record {
-    pub used: byte
-    pub epollCore: byte
-    pub watchGen: u16
-    pub ino: u32
-    pub epollNodeIdx: i32
-    pub pad0: u32
-}
-
 pub type LexFsChanState = value record {
     pub slots: [32]LexFsReq
     pub waiters: [64]LexFsReq
@@ -212,7 +202,8 @@ pub type LexFsChanState = value record {
     pub resReadyIno: [64]u32
     pub resReadyMask: [64]u16
     pub resReadyValid: [64]byte
-    pub resEpollWatches: [32]LexFsResEpollWatch
+    pub resWaitHead: ring.WaitHead
+    pub resWaitIno: u32
 }
 
 pub type CoreLexFs = value record {
@@ -295,6 +286,9 @@ pub fn (fs: mut &CoreLexFs) ensureChanState(pool: mut &pmm.FramePool, pm: arch.P
             fs.waitCount = 0
             fs.activeMask = 0
             fs.lockSeq = 1
+            let cs = pm.sliceMut[LexFsChanState](p, 1)
+            cs[0].resWaitHead = ring.emptyWaitHead()
+            cs[0].resWaitIno = u32(0)
             return true
         }
         None { return false }
@@ -384,37 +378,6 @@ pub fn resPollClearInflight(cs: mut &LexFsChanState, ino: u32) {
     let s = resReadyFindSlot(cs, ino)
     if s >= 0 {
         cs.resReadyValid[s] &= ~byte(2)
-    }
-}
-
-pub fn resEpollAttach(cs: mut &LexFsChanState, ino: u32, epC: byte, epN: i32, wGen: u16) {
-    if epN < 0 { return }
-    var freeIdx = -1
-    for i in 0..LEXFS_RES_EPOLL_WATCHERS {
-        let w = cs.resEpollWatches[i]
-        if w.used != 0 && w.epollCore == epC && w.epollNodeIdx == epN {
-            cs.resEpollWatches[i].ino = ino
-            cs.resEpollWatches[i].watchGen = wGen
-            return
-        }
-        if w.used == 0 && freeIdx < 0 {
-            freeIdx = i
-        }
-    }
-    if freeIdx >= 0 {
-        cs.resEpollWatches[freeIdx] = LexFsResEpollWatch{
-            used: byte(1), epollCore: epC, watchGen: wGen, ino: ino, epollNodeIdx: epN, pad0: u32(0)
-        }
-    }
-}
-
-pub fn resEpollDetach(cs: mut &LexFsChanState, ino: u32, epC: byte, epN: i32, wGen: u16) {
-    for i in 0..LEXFS_RES_EPOLL_WATCHERS {
-        let w = cs.resEpollWatches[i]
-        if w.used != 0 && w.epollCore == epC && w.epollNodeIdx == epN &&
-           (wGen == 0 || w.watchGen == wGen) && (ino == 0 || w.ino == ino) {
-            cs.resEpollWatches[i].used = byte(0)
-        }
     }
 }
 
@@ -817,11 +780,22 @@ pub fn mcHashPath(kind: byte, creds: u32, path: &[byte]): u64 {
     return h
 }
 
-// 320-byte (5 x 64B cache lines) per-core LexFS metadata, execDir & data cache header.
-// Placed at a 64B-aligned offset (+640) in CoreLocal Page 0:
-//   CL 0 (+0..+63)   : Hot AP lock-free seqlock scalars (all AP reads hit 1 cache line)
-//   CL 1-2 (+64..+191): 4-slot 2 MiB execDirCache metadata
-//   CL 3-4 (+192..+319): Core-0 LexFsDataCache inode Bloom filter (isolated from CL 0!)
+// LOCK-FREE INVARIANT (2/5): CoreLexFsCache seqlock & CoW-pinning contract.
+// 1. Sole writer: Core 0 is the ONLY writer of CoreLocal(0).fsCache, LexFsMetaCache,
+//    and LexFsDataCache. Every Core-0 mutation wraps writes in seqBegin() (odd seq +
+//    release store + mfence) .. seqEnd() (even seq + release store).
+// 2. Lock-free AP readers: AP cores load-acquire seq (retry/fallback if odd), verify
+//    mounted!=0 && !RESMGR && !(unlinkPending && active), read metaPhys/dataPhys +
+//    generation tags + cache entries, and re-verify load-acquire seq == s1 BEFORE
+//    consuming any cached metadata or mapping any cached data frame.
+// 3. CoW-pinning safety: Every physical frame in LexFsDataCache is an immutable
+//    lexfsd cache page pinned read-only; writers NEVER mutate pinned frames in place
+//    (demand CoW copies on write fault), and mutating ops bump generations / clear
+//    inode entries under seqBegin..seqEnd before releasing the completion.
+// 4. Cache-line layout (320 B = 5 x 64B cache lines at CoreLocal +640):
+//    - CL 0 (+0..+63)    : Hot AP seqlock scalars (all AP reads touch 1 cache line)
+//    - CL 1-2 (+64..+191): 4-slot 2 MiB execDirCache metadata
+//    - CL 3-4 (+192..+319): Core-0 LexFsDataCache inode Bloom filter (isolated from CL 0!)
 pub type CoreLexFsCache = extern value record {
     pub seq: u64                 // +0  (seqlock for lock-free AP reads)
     pub metaPhys: u64            // +8  (256 KiB Order-6 LexFsMetaCache slab)

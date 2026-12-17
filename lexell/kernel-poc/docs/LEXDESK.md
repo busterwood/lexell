@@ -29,17 +29,22 @@ rootless (FAT32 via `make_fat32_esp.py`, ext4 via `mke2fs -d`, GPT via
 Limine entries: **LexOS Desktop** (`lexinit desktop`), **LexOS Headless
 Server** (`lexinit server`), **LexOS Recovery Shell** (`lexinit recovery`).
 Modules: `lexinit.elf` (mod0), `lexfsd.elf` with cmdline `lexfsd` (mod3), and
-the generated `initrd.tar` with cmdline `initrd` (mod2, dynamic-loader closure
-of `lexinit` and installed apps). The builder compiles the kernel with
-`build_and_run_qemu.sh --link-only --emit-obj` (zero `gcc`), `lexinit.lxl` with
-`lxlc --native` (fallback `lexinit.c` via `musl-gcc`), and `lexfsd`, drivers,
-`mini_sh`, and `lexpoweroff` as static musl binaries.
+the generated `initrd.tar` with cmdline `initrd` (mod2 — 100% static, `0 .so` /
+`0 ld-linux*`, carrying early-boot `xhci_drv`, `lexfsd`, and boot config). The
+builder compiles the kernel with `build_and_run_qemu.sh --link-only --emit-obj`
+(zero `gcc`), `lexinit.lxl` with `lxlc --native` (fallback `lexinit.c` via
+`musl-gcc`), and `lexfsd`, drivers, `mini_sh`, `lexlogin`, and `lexpoweroff` as
+static musl binaries. After mounting `LexOSRoot` at `/mnt`, `lexinit` stages
+`/mnt/lib64/ld-linux-x86-64.so.2` into root VFS (`0755`) and symlinks
+`/usr/{lib,bin,share}` to `/mnt/usr/...` so partition-2 dynamic ELFs (`lxa`,
+`lexui_lxa`, `sqlsh`, `lexdb`, `lexplex`) run seamlessly while keeping
+`initrd.tar` zero-`.so`.
 
 ### Build and validate
 
 ```bash
-export LEXELLC=/home/chris/Work/lexell/lexell/compiler/out/lxlc
-export LXL_LIB=/home/chris/Work/lexell-lexdesk/lexell/lib
+export LEXELLC="$PWD/lexell/compiler/out/lxlc"
+export LXL_LIB="$PWD/lexell/lib"
 
 bash lexell/kernel-poc/scripts/build_lexos_image.sh \
   --size 512M --mode desktop --resolution 1280x800x32 \
@@ -88,9 +93,11 @@ services:
   `--lpar --qos batch-bg --kernel ... --initrd ... --vfio-bdf <bdf>`. The BDF is
   taken from `mst_vfio_bdf` or auto-detected from `/proc/pci` as the AMD Radeon
   (`vendor=1002`, class `0300xx`) iGPU; xHCI/USB4/NVMe/Ethernet are never
-  passed to the appliance. The tiny Linux `drm/amdgpu` kernel and static
-  `modeset_helper` initrd are deployment artifacts built outside this repo;
-  `lexinit` only spawns the appliance when they are provided.
+  passed to the appliance. The minimal `drm/amdgpu` kernel and static PID-1
+  `modeset_helper` initrd are built reproducibly in-repo via
+  `lexell/kernel-poc/scripts/build_mst_appliance.sh` (using
+  `configs/mst_amdgpu.config`) and bundled with `--with-mst-appliance`;
+  `lexinit` only spawns the appliance when those artifacts are present.
 - Services can match PCI devices (`pci_class`, `pci_vendor_device`), be gated by
   `enabled_in`, and are respawned with backoff unless `respawn: false`.
 - **Ring-3 supervision (`0` Ring-0 LOC):** Services may configure
@@ -232,27 +239,47 @@ visible for inspection. Normal builds omit this option and launch directly.
 
 ## LexDesk (`lexui-host --desk`)
 
-Starting `lexui-host --desk` (as `lexinit` does in desktop mode) prints
-`[lexdesk] LEXDESK_READY`, selects a shell (`/mnt/bin/mini_sh`, `/mnt/bin/sh`,
-`/bin/sh`, ...), and opens a PTY-backed terminal workspace. The 28 px top bar
-(LexBar) shows workspace pills `1..9`, the focused title, an `SLA` QoS badge,
-`LEXDESK CPU -- RAM -- 10.0.2.15`, and a clock.
+Starting `lexui-host --desk` (launched by `lexlogin` in desktop mode after
+acquiring `O_CLOEXEC` display/input FDs and dropping to the session user's
+UID/GID) prints `[lexdesk] LEXDESK_READY`, selects a shell (`/mnt/bin/mini_sh`,
+`/mnt/bin/sh`, `/bin/sh`, ...), loads `~/.config/lexdesk/config.toml` + the
+active `colors.toml` theme and QOI wallpaper, and opens a PTY-backed terminal
+workspace. The 28 px 5-slot LexBar (top or bottom, toggleable with
+`Super+Shift+Space`) displays workspace pills `1..9` + active ephemeral
+workspaces `E10..E15`, a clickable layout-mode chip (`[DWN|SCR|MST|FLT|MON]`),
+the focused title with live `/proc/<pid>/status` WLM QoS (`SYS|SLA|INT|BG`) and
+sandbox trust (`SBX|PRIV|UNSBX`) badges, a centered clock with Calendar popup,
+1 Hz SDF vector CPU/RAM micro-sparklines, display geometry, session user, and
+anchored Telemetry / Display / Network / Power popup cards.
 
-Keybindings (Super is either `Super`/`Meta` or `Alt+Shift`):
+Keybindings (`Super` is either `Super`/`Meta` or `Alt+Shift`):
 
 | Keys | Action |
 |---|---|
-| `Super+Enter` | Split the active terminal tile (vertical divider) |
-| `Super+Space` | Toggle launcher palette (`Enter` new terminal, `T` Taskman, `A` LXA, `S` SQL Studio, `H` Htop, `Esc` close) |
-| `Super+T` | Launch `lexui_taskman` via `/run/user/<uid>/lexui.sock` |
-| `Super+A` | Launch `lexui_lxa` |
-| `Super+W` | Close the focused LexUI window or terminal tile |
-| `Super+Q` | Close the focused tile (if the workspace becomes empty, a fresh terminal spawns) |
-| `Super+H/L/K/J` | Focus previous/next tile or window (also arrow keys) |
-| `Super+1..9` | Switch the focused monitor's workspace, spawning a terminal if that workspace is empty |
-| `Super+Comma` / `Super+Period` | Move monitor focus left/right (cycles Monitor 0 ↔ Monitor 1, or more heads) |
-| `Super+Shift+Comma` / `Super+Shift+Period` | Move the focused workspace to the left/right monitor (swaps the two monitors' workspace assignments and follows focus) |
-| `Super+F` / `Super+V` | Toggle monocle mode (`Super+F`) / floating vs. tiled mode (`Super+V`) on the focused window |
+| `Super+Enter` | Spawn/split terminal (auto-dwindle / Scroll column / Master stack) |
+| `Super+Space` / `Super+Alt+Space` | Toggle live-indexed Omni-Palette (`@`/`#`/`>`/`:`) / Fuzzy App Launcher |
+| `Super+K` | Toggle searchable Keybindings Cheatsheet |
+| `Super+T` / `Super+A` | Launch `lexui_taskman` / `lexui_lxa` over `/run/user/<uid>/lexui.sock` |
+| `Super+W` / `Super+Q` | Close the focused LexUI window or terminal tile |
+| `Super+Alt+L` | Cycle workspace layout (`Dwindle -> Scroll -> Master -> Floating -> Monocle`) |
+| `Super+Alt+J` / `Super+Backslash` | Flip split orientation / Master orientation / Scroll column stacking |
+| `Super+H/J/K/L` (or Arrows) | Geometric directional focus (Left/Down/Up/Right; pans Scroll columns) |
+| `Super+Shift+H/J/K/L` (or Shift+Arrows) | Geometric window swap (`Super+Shift+Enter` swaps with Master) |
+| `Super+-` / `Super+=` | Shrink / grow split ratio, Master ratio, or Scroll column width |
+| `Super+F` / `Super+Alt+F` | Toggle monocle (`Super+F`) / true fullscreen hiding LexBar (`Super+Alt+F`) |
+| `Super+V` / `Super+O` | Toggle floating (`Super+V`) / float & pin across workspaces (`Super+O`) |
+| `Super+G` / `Super+Alt+G` / `Super+Alt+Tab` | Toggle window group / absorb neighbor / cycle group tab |
+| `Super+S` / `Super+Alt+S` / `Super+\`` | Toggle Scratchpad / stow to Scratchpad / toggle Quake terminal |
+| `Super+1..9` / `Super+Tab` | Switch workspace / cycle occupied workspaces (`Super+Alt+N` new ephemeral WS `10..15`) |
+| `Super+Shift+1..9` / `Super+Ctrl+Shift+1..9` | Non-destructively move focused window/pane to workspace `N` (follow / silent) |
+| `Super+Comma` / `Super+Period` | Move monitor focus left/right across connected heads |
+| `Super+Shift+Comma/Period` / `Super+Alt+Comma/Period` | Swap monitor workspaces / move focused window to neighbor monitor |
+| `Super+Ctrl+T` / `Super+Ctrl+Space` | Live Theme Picker (9 palettes) / Cycle theme QOI wallpaper |
+| `Super+Shift+Backspace` / `Super+Ctrl+Backspace` | Toggle gaps / Toggle centered single-window mode |
+| `Super+Shift+Space` | Toggle LexBar visibility |
+| `Print` / `Super+Shift+S` | Save fullscreen / focused-window pure-Lexell PNG screenshot to `~/Pictures/` |
+| `Super+N` / `Super+Ctrl+Shift+N` / `Super+Ctrl+D` | Dismiss toast / Dismiss all toasts / Toggle Do Not Disturb (`DND`) |
+| `Super+Ctrl+L` / `Super+Ctrl+I` / `Super+Escape` | Authenticated Lock Screen / Toggle Stay-Awake / Session & Power popup |
 
 Per-monitor workspaces default to Workspace `1` on `fb0`, Workspace `2` on
 `fb1`, Workspace `3` on `fb2`, Workspace `4` on `fb3`. Each monitor renders its

@@ -381,6 +381,7 @@ core_bins = [
     "/usr/bin/htop", "/usr/bin/eza", "/usr/bin/zoxide", "/usr/bin/cmark",
     "/usr/bin/lexctl", "/usr/bin/jq", "/usr/bin/psql", "/usr/bin/httpd",
     "/usr/bin/xhci_drv", "/usr/bin/e1000e_drv", "/usr/bin/igc_drv",
+    "/usr/bin/hda_drv", "/usr/bin/lexaudiod", "/usr/bin/lexaudio-ctl", "/usr/bin/lexaudio_oss",
     "/usr/bin/lexvmm", "/usr/bin/modeset_helper",
 ]
 checked = 0
@@ -850,7 +851,7 @@ install_lxl_cmd sqlstudio "sqlstudio/sqlstudio.lxl" sqlstudio
 # Ring-3 drivers + lexfsd userspace copy (boot module already in ESP).
 if [ -x "${MUSL_GCC}" ] || command -v "${MUSL_GCC}" >/dev/null 2>&1; then
     if install_exe lexfsd "${ESP_ROOT}/boot/lexfsd.elf"; then :; else skip_item "lexfsd" "binary missing"; fi
-    for drv in xhci_drv e1000e_drv igc_drv; do
+    for drv in xhci_drv e1000e_drv igc_drv hda_drv lexaudio_oss; do
         src="${KERNEL_POC}/userspace/${drv}.c"
         if [ -f "${src}" ]; then
             if "${MUSL_GCC}" -static -O2 "${src}" -o "${WORK_DIR}/${drv}" >"${WORK_DIR}/${drv}_build.log" 2>&1; then
@@ -863,6 +864,36 @@ if [ -x "${MUSL_GCC}" ] || command -v "${MUSL_GCC}" >/dev/null 2>&1; then
             skip_item "${drv}" "source missing"
         fi
     done
+    # LexAudio server (lexaudiod) and CLI (lexaudio-ctl), both static ELFs
+    if [ -f "${KERNEL_POC}/userspace/lexaudiod.c" ]; then
+        if "${MUSL_GCC}" -static -O2 "${KERNEL_POC}/userspace/lexaudiod.c" -o "${WORK_DIR}/lexaudiod" -lm >"${WORK_DIR}/lexaudiod_build.log" 2>&1; then
+            install_exe "lexaudiod" "${WORK_DIR}/lexaudiod"
+        else
+            tail -5 "${WORK_DIR}/lexaudiod_build.log" >&2 || true
+            skip_item "lexaudiod" "compile failed"
+        fi
+    fi
+    if [ -f "${KERNEL_POC}/userspace/lexaudio_ctl.c" ]; then
+        if "${MUSL_GCC}" -static -O2 "${KERNEL_POC}/userspace/lexaudio_ctl.c" -o "${WORK_DIR}/lexaudio-ctl" -lm >"${WORK_DIR}/lexaudio_ctl_build.log" 2>&1; then
+            install_exe "lexaudio-ctl" "${WORK_DIR}/lexaudio-ctl"
+        else
+            tail -5 "${WORK_DIR}/lexaudio_ctl_build.log" >&2 || true
+            skip_item "lexaudio-ctl" "compile failed"
+        fi
+    fi
+    # Thin Ring-3 ALSA drop-in shim (/usr/lib/libasound.so.2) for dynamic partition-2 Linux apps
+    if [ -f "${KERNEL_POC}/userspace/libasound_lex.c" ] && command -v gcc >/dev/null 2>&1; then
+        mkdir -p "${PART2_ROOT}/usr/lib"
+        if gcc -shared -fPIC -O2 -Wl,-soname,libasound.so.2 "${KERNEL_POC}/userspace/libasound_lex.c" \
+                -o "${PART2_ROOT}/usr/lib/libasound.so.2" >"${WORK_DIR}/libasound_build.log" 2>&1; then
+            chmod 0755 "${PART2_ROOT}/usr/lib/libasound.so.2"
+            ln -sf libasound.so.2 "${PART2_ROOT}/usr/lib/libasound.so"
+            log "+ /usr/lib/libasound.so.2 (Ring-3 ALSA shim)"
+        else
+            tail -5 "${WORK_DIR}/libasound_build.log" >&2 || true
+            skip_item "libasound.so.2" "compile failed"
+        fi
+    fi
 else
     for drv in lexfsd xhci_drv e1000e_drv igc_drv; do skip_item "${drv}" "musl-gcc missing"; done
 fi
@@ -1364,6 +1395,19 @@ services:
     enabled_in:
       - desktop
       - server
+  - name: hda_drv
+    cmd: /usr/bin/hda_drv
+    pci_class: "0x040300"
+    respawn: true
+    qos: critical
+    enabled_in:
+      - desktop
+  - name: lexaudio_oss
+    cmd: /usr/bin/lexaudio_oss
+    respawn: true
+    qos: latency-sla
+    enabled_in:
+      - desktop
   - name: lexdesk
     cmd: $(if [ "${REQUIRE_LOGIN}" -eq 1 ]; then printf '/usr/bin/lexlogin --require-login'; else printf '/usr/bin/lexlogin --autologin %s' "${AUTOLOGIN_USER}"; fi)
     critical: true

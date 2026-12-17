@@ -3,18 +3,13 @@ import "arch"
 import "./pmm"
 import "./ring"
 import "./uart"
-import "./virtio_blk"
 import "./lexring"
 import "./pipe"
 import "./vfs"
 import "./lexfs"
 import "./net"
 import "./wlm"
-import "./ffdc"
-import "./nvme"
 import "./acpi"
-import "./iommu"
-import "./vfio"
 
 pub const MAX_FB_HEADS: int = 4
 pub const LEXLINK_MAX_HEADS: int = 4
@@ -95,17 +90,25 @@ pub const CORE_SCHEMA_V3: u32 = 3
 pub const MAX_CORES = 255
 pub const PEER_TABLE_STRIDE: u64 = 24576
 pub const CORE_ARENA_STRIDE: u64 = 262144
+pub const CORE_COLD_OFFSET: u64  = 32768
+pub const CORE_COLD_SIZE: u64    = 32768
 
-// Per-core 9-page pathScratchPhys ownership map (each slot = 4096 B):
-//   0 (SCRATCH_PATH_A)       : Primary normalized/resolved path output / CWD buffer
-//   1 (SCRATCH_PATH_B)       : Secondary path buffer (rename new, symlink target, relBuf)
-//   2 (SCRATCH_PATH_RAW)     : Raw user path input / execPathBuf
-//   3 (SCRATCH_RESOLVE_NORM) : resolveUserPath pre-symlink normalization / interp scratch
-//   4 (SCRATCH_RESOLVE_CWD)  : resolveUserPath CWD lookup / outPath
+// LOCK-FREE INVARIANT (5/5): Per-core 9-page pathScratchPhys ownership contract.
+// Disjoint per-core HHDM pages carved once at boot (0 PMM debt, 0 cross-core sharing);
+// because Ring-0 runs single-stack non-preemptible per core, slot ownership is strictly
+// scoped to the active syscall/dispatch call chain — NEVER reuse a slot across a callee
+// that also uses it:
+//   0 (SCRATCH_PATH_A)       : Primary normalized/resolved path output / CWD buffer (callers of resolveUserPath)
+//   1 (SCRATCH_PATH_B)       : Secondary path buffer (rename new, symlink target, relBuf, readlink)
+//   2 (SCRATCH_PATH_RAW)     : Raw user path input / execPathBuf (syscall -> fdops -> proc)
+//   3 (SCRATCH_RESOLVE_NORM) : resolveUserPath pre-symlink normalization / execve interp scratch
+//   4 (SCRATCH_RESOLVE_CWD)  : resolveUserPath CWD lookup / outPath (owned inside resolveUserPath)
 //   5 (SCRATCH_SYMLINK_A)    : vfs.resolvePath symlink scratch / LexFS SHM bounce page
-//   6 (SCRATCH_SYMLINK_B)    : vfs.resolvePath secondary symlink scratch
-//   7 (SCRATCH_IO_BOUNCE)    : Kernel I/O bounce / DMA run-phys scratch
-//   8 (SCRATCH_LEXFS_REQ)    : Temporary LexFsReq (+0..+639) + MountEntry (+1024)
+//   6 (SCRATCH_SYMLINK_B)    : vfs.resolvePath secondary symlink scratch (must not alias slot 5)
+//   7 (SCRATCH_IO_BOUNCE)    : Kernel I/O bounce / DMA run-phys scratch (read/write/preadv/pwritev)
+//   8 (SCRATCH_LEXFS_REQ)    : Temporary LexFsReq (+0..+639) + MountEntry (+1024, SCRATCH_MOUNT_OFF)
+// Invariant: any helper taking a scratch buffer must either receive a caller-owned slice
+// or use a slot strictly disjoint from its callers' live slots; never park across a slot.
 pub const SCRATCH_PATH_A: int       = 0
 pub const SCRATCH_PATH_B: int       = 1
 pub const SCRATCH_PATH_RAW: int     = 2
@@ -213,7 +216,6 @@ pub const TCB_MASK = 255
 pub const MAX_FUTEX_WAITERS = 256
 
 pub const INLINE_FDS        = 32
-pub const LEGACY_MAX_FDS    = 544
 pub const MAX_FDS           = 65536
 pub const TGID_FD_L0_SLOTS  = 128
 pub const TGID_FD_L1_SLOTS  = 512
@@ -224,34 +226,76 @@ pub const FD_PIPE_WRITE: byte = 3
 pub const FD_BLKDEV: byte     = 4
 pub const FD_VFS_FILE: byte   = 5
 pub const FD_VFS_DIR: byte    = 6
-pub const FD_DEV_NULL: byte   = 7
-pub const FD_DEV_ZERO: byte   = 8
+pub const FD_SYNTH: byte      = 7
 pub const FD_LEXFS_FILE: byte = 9
 pub const FD_LEXFS_DIR: byte  = 10
 pub const FD_SOCKET: byte     = 11
-pub const FD_DEV_URANDOM: byte = 12
 pub const FD_EPOLL: byte      = 13
 pub const FD_EVENTFD: byte    = 14
-pub const FD_PROC_FFDC: byte  = 15
 pub const FD_NVME_DEV: byte   = 16
-pub const FD_PROC_FB: byte    = 17
 pub const FD_DEV_FB0: byte    = 18
-pub const FD_PROC_ACPI: byte  = 19
-pub const FD_PROC_PCI: byte   = 20
 pub const FD_SIGNALFD: byte   = 21
-pub const FD_PROC_DIR: byte   = 22
-pub const FD_PROC_FILE: byte  = 23
 pub const FD_BLKDEV_B: byte   = 24
 pub const FD_PTY_MASTER: byte = 25
 pub const FD_PTY_SLAVE: byte  = 26
 pub const FD_TIMERFD: byte    = 27
 pub const FD_MEMFD: byte      = 28
-pub const FD_SYS_DIR: byte     = 30
-pub const FD_SYS_FILE: byte    = 31
-pub const FD_PS2_RAW: byte     = 32
+pub const FD_PS2_RAW: byte    = 32
 pub const FD_DEV_LEXLINK: byte = 33
-pub const FD_INOTIFY: byte     = 34
-pub const FD_PROC_FILE_EXT: byte = 35
+pub const FD_INOTIFY: byte    = 34
+
+// Unified FD_SYNTH 19-bit code encoding: ((flags >> 5) & 7) << 16 | targetIdx.
+// Bits 0..4 of FdEntry.flags remain standard POSIX open/FD flags (ACCMODE/CLOEXEC/APPEND/NONBLOCK).
+//   0x00000..0x0000F : singleton pseudo-devices & legacy /proc/* files
+//   0x00010..0x0001F : /sys directories (SYNTH_SYS_DIR_BASE + dirId)
+//   0x00020..0x0003F : /sys files (SYNTH_SYS_FILE_BASE + fileId)
+//   0x00040..0x0004F : global /proc/* files with pid==0 (SYNTH_PROC_GFILE_BASE + subkind)
+//   0x10000..0x1FFFF : /proc and /proc/<pid> directories (full 16-bit pid in targetIdx)
+//   0x20000..0x7FFFF : /proc/<pid>/<file> (subkind in 0..9, pid in 0..36863; max allocPid = 32777)
+pub const SYNTH_DEV_NULL: u32        = 0
+pub const SYNTH_DEV_ZERO: u32        = 1
+pub const SYNTH_DEV_URANDOM: u32     = 2
+pub const SYNTH_PROC_FFDC: u32       = 3
+pub const SYNTH_PROC_FB: u32         = 4
+pub const SYNTH_PROC_ACPI: u32       = 5
+pub const SYNTH_PROC_PCI: u32        = 6
+pub const SYNTH_SYS_DIR_BASE: u32    = 16
+pub const SYNTH_SYS_FILE_BASE: u32   = 32
+pub const SYNTH_PROC_GFILE_BASE: u32 = 64
+pub const SYNTH_PROC_DIR_BASE: u32   = 0x1_0000
+pub const SYNTH_PROC_PFILE_BASE: u32 = 0x2_0000
+pub const SYNTH_PID_STRIDE: u32      = 36864
+
+pub fn makeSynthFd(fdFlags: byte, code: u32): FdEntry {
+    return FdEntry{kind: FD_SYNTH, flags: (fdFlags & 0x1f) | (byte((code >> 16) & 7) << 5), targetIdx: u16(code & 0xffff), offset: 0}
+}
+
+pub fn makeProcFileFd(fdFlags: byte, subkind: byte, pid: u16): FdEntry {
+    let code = if pid == 0 { SYNTH_PROC_GFILE_BASE + u32(subkind) } else { SYNTH_PROC_PFILE_BASE + u32(subkind) * SYNTH_PID_STRIDE + u32(pid) }
+    return makeSynthFd(fdFlags, code)
+}
+
+pub fn synthCode(fe: FdEntry): u32 { return (u32((fe.flags >> 5) & 7) << 16) | u32(fe.targetIdx) }
+pub fn synthIsDev(fe: FdEntry): bool { return synthCode(fe) <= SYNTH_DEV_URANDOM }
+pub fn synthIsSys(fe: FdEntry): bool { let c = synthCode(fe); return c >= SYNTH_SYS_DIR_BASE && c < SYNTH_PROC_GFILE_BASE }
+pub fn synthIsDir(fe: FdEntry): bool {
+    let c = synthCode(fe)
+    return (c >= SYNTH_PROC_DIR_BASE && c < SYNTH_PROC_PFILE_BASE) || (c >= SYNTH_SYS_DIR_BASE && c < SYNTH_SYS_FILE_BASE)
+}
+pub fn synthSysId(fe: FdEntry): u16 {
+    let c = synthCode(fe)
+    return if c >= SYNTH_SYS_FILE_BASE { u16(c - SYNTH_SYS_FILE_BASE) } else { u16(c - SYNTH_SYS_DIR_BASE) }
+}
+pub fn synthProcPid(fe: FdEntry): u16 {
+    let c = synthCode(fe)
+    if c >= SYNTH_PROC_PFILE_BASE { return u16((c - SYNTH_PROC_PFILE_BASE) % SYNTH_PID_STRIDE) }
+    return if c >= SYNTH_PROC_DIR_BASE { fe.targetIdx } else { u16(0) }
+}
+pub fn synthProcSubkind(fe: FdEntry): byte {
+    let c = synthCode(fe)
+    if c >= SYNTH_PROC_PFILE_BASE { return byte((c - SYNTH_PROC_PFILE_BASE) / SYNTH_PID_STRIDE) }
+    return if c >= SYNTH_PROC_GFILE_BASE && c < 80 { byte(c - SYNTH_PROC_GFILE_BASE) } else { byte(0) }
+}
 
 pub const FD_FLAG_ACCMODE_MASK: byte = 0x03
 pub const FD_FLAG_CLOEXEC: byte      = 0x04
@@ -397,56 +441,86 @@ pub type TaskState = value closed {
     Zombie
 }
 
+pub const REPLAY_NET_ACCEPT: byte  = 1
+pub const REPLAY_NET_RECV: byte    = 2
+pub const REPLAY_NET_SEND: byte    = 3
+pub const REPLAY_EVENTFD: byte     = 4
+pub const REPLAY_TIMERFD: byte     = 5
+pub const REPLAY_PTY_READ: byte    = 6
+pub const REPLAY_SERIAL_READ: byte = 7
+pub const REPLAY_PIPE_READ: byte   = 8
+pub const REPLAY_CHILD: byte       = 9
+pub const REPLAY_INOTIFY: byte     = 10
+
 pub type SyscallCont = value closed {
     None
     SleepUntil { wakeTick: u64 }
     WaitVirtioBlk { physDst: u64; len: u32 }
     WaitBlkBatch { entriesVa: u64; total: u16; done: u16; stepDone: u16; accMode: byte; errFlag: byte; waitMask: u32 }
-    WaitChild { targetPid: i32; statusUserVa: u64 }
-    WaitPipeRead { pipeIdx: u16; bufVa: u64; maxLen: u32 }
     WaitPipeWrite { pipeIdx: u16; bufVa: u64; totalLen: u32; written: u32 }
-    WaitSerialRead { userBufVa: u64; maxLen: u32 }
     WaitFutex { physAddr: u64; deadlineTick: u64; ownerCore: byte; waitSeq: u32 }
-    WaitFutexAck { waitSeq: u32 }
-    WaitRobustGet { headPtrVa: u64; lenPtrVa: u64 }
-    WaitClone
-    WaitNetAccept { sockIdx: u16; addrUserVa: u64; addrLenUserVa: u64 }
     WaitNetConnect { sockIdx: u16 }
-    WaitNetSend { sockIdx: u16; userBufVa: u64; maxLen: u32 }
-    WaitNetRecv { sockIdx: u16; userBufVa: u64; maxLen: u32 }
-    WaitNetRecvFrom { sockIdx: u16; userBufVa: u64; maxLen: u32; addrUserVa: u64; addrLenUserVa: u64 }
-    WaitNetRecvMsg { sockIdx: u16; msgUserVa: u64; flags: u32 }
     WaitPoll { fdsUserVa: u64; nfds: u32; deadlineTick: u64 }
     WaitSelect { nfds: u32; readFdsVa: u64; writeFdsVa: u64; exceptFdsVa: u64; deadlineTick: u64 }
     WaitEpoll { epollIdx: u16; eventsUserVa: u64; maxEvents: u32; deadlineTick: u64 }
-    WaitEventFd { efdIdx: u16; userBufVa: u64 }
     LexFsServerWait
     LexFsClientWait
-    WaitPtyRead { ptyIdx: u16; isMaster: byte; userBufVa: u64; maxLen: u32 }
     WaitPtyWrite { ptyIdx: u16; isMaster: byte; bufVa: u64; totalLen: u32; written: u32 }
     WaitLexVmExit { vmId: u16; stateVa: u64 }
-    WaitTimerFd { tfdIdx: u16; userBufVa: u64 }
     WaitFdProxy { userBufVa: u64; userBufVa2: u64; reqOp: u16; outLen: u32; dirWriteToUser: bool }
-    WaitNvmeProxy { userBufVa: u64; curOff: u64; totalLen: u64; doneLen: u64; fdToUpdate: i32; isWrite: bool; phase: byte }
-    WaitVfioProxy { userArgVa: u64; subOp: u16; handleOrBdf: u64; auxPhys: u64 }
-    WaitSignalProxy
     WaitRemoteExit { exitCode: u64; termSig: u64 }
-    WaitMountReg
-    WaitInotify { fd: i32 }
     WaitRemoteProc { dstCore: byte; phase: byte; handoffPhys: u64 }
+    WaitRpc { kind: byte; flags: byte; arg0: u64; arg1: u64 }
+    WaitReplay { cat: byte; subKind: byte; objId: u32 }
+}
+
+pub const WAIT_CAT_OTHER: int   = 0
+pub const WAIT_CAT_NET: int     = 1
+pub const WAIT_CAT_MUX: int     = 2
+pub const WAIT_CAT_EFD: int     = 3
+pub const WAIT_CAT_TIMER: int   = 4
+pub const WAIT_CAT_PIPE: int    = 5
+pub const WAIT_CAT_TTY: int     = 6
+pub const WAIT_CAT_PTY: int     = 7
+pub const WAIT_CAT_TIMERFD: int = 8
+pub const WAIT_CAT_CHILD: int   = 9
+
+pub type WaitTracker = extern value record {
+    pub counts: [10]u16        // +0..19: live waiter counts by WAIT_CAT_*
+    pub totalWaiting: u16      // +20..21: total tasks with non-None SyscallCont
+    pub highWaiting: u16       // +22..23: waiting tasks with slot >= 256
+    pub reserved: u64          // +24..31
+    pub mask: [4]u64           // +32..63: 256-bit mask of waiting TCB slots 0..255
+}
+
+pub fn contWaitCat(cont: SyscallCont): int {
+    match cont {
+        SyscallCont.None { return -1 }
+        SyscallCont.WaitReplay(cat, _, _) { return int(cat) }
+        SyscallCont.WaitNetConnect(_) { return WAIT_CAT_NET }
+        SyscallCont.WaitPoll(_, _, _) { return WAIT_CAT_MUX }
+        SyscallCont.WaitSelect(_, _, _, _, _) { return WAIT_CAT_MUX }
+        SyscallCont.WaitEpoll(_, _, _, _) { return WAIT_CAT_MUX }
+        SyscallCont.SleepUntil(_) { return WAIT_CAT_TIMER }
+        SyscallCont.WaitFutex(_, _, _, _) { return WAIT_CAT_TIMER }
+        SyscallCont.WaitPipeWrite(_, _, _, _) { return WAIT_CAT_PIPE }
+        SyscallCont.WaitPtyWrite(_, _, _, _, _) { return WAIT_CAT_PTY }
+        else { return WAIT_CAT_OTHER }
+    }
 }
 
 pub const EPOLL_LASTEV_DISARMED: byte = 0x80
-pub const SOCK_EPOLL_EXTRA_SLOTS: int = 256
+pub const WATCH_EXTRA_SLOTS: int      = 256
 
-pub type SockEpollExtra = value record {
+pub type WatchExtra = value record {
     pub used: byte
+    pub objKind: byte
     pub epollCore: byte
-    pub sockIdx: u16
+    pub pad0: byte
+    pub objIdx: u16
     pub epollGen: u16
-    pub pad: u16
     pub epollNodeIdx: i32
-    pub pad2: u32
+    pub objAux: u32
 }
 
 pub type EpollWatchNode = value record {
@@ -491,6 +565,8 @@ pub type EventFdSlot = value record {
     pub used: bool
     pub refCount: byte
     pub flags: byte
+    pub pad: byte
+    pub waitHead: ring.WaitHead
     pub counter: u64
 }
 
@@ -527,6 +603,90 @@ pub type FdEntry = value record {
     pub offset: u32
 }
 
+pub const MAX_RESERVED_RANGES: int = 2
+
+pub type ReservedRange = extern value record {
+    pub start: u64
+    pub end: u64
+}
+
+// Per-process PTE-centric address-space metadata (exact 64 B = 1 cache line).
+pub type AddressSpace = extern value record {
+    pub brkBase: u64                 // +0
+    pub brkCurrent: u64              // +8
+    pub mmapNext: u64                // +16
+    pub memLimitPages: u32           // +24
+    pub memUsedPages: u32            // +28
+    pub reserved: [2]ReservedRange   // +32..+63
+}
+
+pub fn zeroAddressSpace(): AddressSpace {
+    return AddressSpace{
+        brkBase: u64(0), brkCurrent: u64(0), mmapNext: u64(0),
+        memLimitPages: u32(0), memUsedPages: u32(0),
+        reserved: [ReservedRange{start: u64(0), end: u64(0)}; 2]
+    }
+}
+
+pub fn (a: &AddressSpace) isInReservedRange(va: u64): bool {
+    for r in 0..MAX_RESERVED_RANGES {
+        let rr = a.reserved[r]
+        if rr.end > rr.start && va >= rr.start && va < rr.end { return true }
+    }
+    return false
+}
+
+pub fn (a: mut &AddressSpace) addReservedRange(start: u64, end: u64): bool {
+    for r in 0..MAX_RESERVED_RANGES {
+        if a.reserved[r].end <= a.reserved[r].start {
+            a.reserved[r].start = start; a.reserved[r].end = end; return true
+        }
+    }
+    return false
+}
+
+pub fn (a: mut &AddressSpace) clearReservedRange(start: u64, end: u64) {
+    for r in 0..MAX_RESERVED_RANGES {
+        let ps = a.reserved[r].start; let pe = a.reserved[r].end
+        if pe > ps {
+            if start <= ps && end >= pe { a.reserved[r].start = u64(0); a.reserved[r].end = u64(0) }
+            else if start <= ps && end > ps { a.reserved[r].start = end }
+            else if start < pe && end >= pe { a.reserved[r].end = start }
+        }
+    }
+}
+
+pub fn (a: mut &AddressSpace) clearAllReserved() {
+    for r in 0..MAX_RESERVED_RANGES { a.reserved[r].start = u64(0); a.reserved[r].end = u64(0) }
+}
+
+pub fn (a: &AddressSpace) hasMemHeadroom(pages: u32): bool {
+    return a.memLimitPages == 0 || (a.memUsedPages < a.memLimitPages && pages <= a.memLimitPages - a.memUsedPages)
+}
+
+pub fn (a: mut &AddressSpace) chargePages(pages: u32) { a.memUsedPages += pages }
+
+pub fn (a: mut &AddressSpace) unchargePages(pages: u32) {
+    a.memUsedPages = if a.memUsedPages >= pages { a.memUsedPages - pages } else { u32(0) }
+}
+
+pub fn (a: mut &AddressSpace) resetForExec(initialBrk: u64, mmapBase: u64, clearLimit: bool) {
+    a.brkBase = initialBrk; a.brkCurrent = initialBrk; a.mmapNext = mmapBase; a.memUsedPages = u32(0)
+    if clearLimit { a.memLimitPages = u32(0) }
+    a.clearAllReserved()
+}
+
+pub fn (a: mut &AddressSpace) cloneForFork(src: &AddressSpace, copyUsed: bool) {
+    a.brkBase = src.brkBase; a.brkCurrent = src.brkCurrent; a.mmapNext = src.mmapNext
+    a.memLimitPages = src.memLimitPages
+    a.memUsedPages = if copyUsed { src.memUsedPages } else { u32(0) }
+    for r in 0..MAX_RESERVED_RANGES { a.reserved[r] = src.reserved[r] }
+}
+
+pub fn (a: mut &AddressSpace) rollbackMmapNext(expectedEnd: u64, prevBase: u64) {
+    if a.mmapNext == expectedEnd { a.mmapNext = prevBase }
+}
+
 pub type Tcb = extern value record {
     pub regs: SavedRegs        // +0..159
     pub entryMode: byte        // +160 (MODE_IRET=0, MODE_SYSRET=1)
@@ -534,9 +694,9 @@ pub type Tcb = extern value record {
     pub generation: u16        // +162
     pub id: u16                // +164
     pub pgid: u16              // +166
-    pub brkBase: u64           // +168
-    pub brkCurrent: u64        // +176
-    pub mmapNext: u64          // +184
+    pub robustListHead: u64    // +168
+    pub robustListLen: u64     // +176
+    pub cwdPagePhys: u64       // +184
     pub fpuStatePtr: u64       // +192 (16-byte aligned 512-byte fxsave64 buffer)
     pub parentIdx: byte        // +200 (0xff = no parent / top-level boot task)
     pub pcidValid: byte        // +201 : TCB_PCID_VALID
@@ -569,9 +729,10 @@ pub type Tcb = extern value record {
     pub alarmTick: u64
     pub alarmIntervalTicks: u64
     pub caps: u64
-    pub extraFdsPhys: u64
-    pub memLimitPages: u32
-    pub memUsedPages: u32
+    pub replayOnWake: byte
+    pub padReplay: byte
+    pub parkedSysno: u16
+    pub padExtraFds: u32
     pub uid: u32
     pub euid: u32
     pub gid: u32
@@ -606,11 +767,7 @@ pub type Tcb = extern value record {
     pub hasLexFsLocks: byte
     pub lexFsLockWaiting: byte
     pub padFault: [4]byte
-    pub protNoneStart: [2]u64
-    pub protNoneEnd: [2]u64
-    pub robustListHead: u64
-    pub robustListLen: u64
-    pub cwdPagePhys: u64
+    pub mm: AddressSpace
 }
 
 pub const SVC_ISO_PROC: u16   = 1
@@ -657,7 +814,21 @@ pub type EevdfEnt = extern value record {
     pub donatedLeaseTicks: u16 // +30 (0 = persistent/none; >0 = remaining lease ticks)
 }
 
-// Prefix offsets +0..+79 MUST match trap.S `.equ CL_*` constants!
+// LOCK-FREE INVARIANT (1/5): CoreLocal Page-0 ABI & FRR inCommitSection contract.
+// 1. Single-core ownership: Core k is the SOLE writer of CoreLocal(k) (zero LOCK/xchg).
+//    Remote cores may only load-acquire immutable/seqlock/monotonic counters via remoteCoreRo(k).
+// 2. Page-0 hot prefix (+0..+1023 B):
+//    - +0..+423 B is ABI-frozen across boot.S, trap.S, and hotswap_v2.S (CORE_SCHEMA_V3).
+//    - ALL boot.S / trap.S CL_* offsets MUST remain < 1024 B (enforced by verify_abi.py).
+//    - CoreLexFsCache sits at 64B-aligned +640 so AP seqlock reads hit 1 cache line.
+//    - Low-frequency device/error/display/pipe-overflow state lives in CoreColdState at
+//      core.coldVa (CoreLocal + CORE_COLD_OFFSET) to keep CoreLocal <= 20 KiB.
+// 3. FRR soft-trap recovery (inCommitSection @ +149, inRecovery @ +148):
+//    - rt_kernel_panic recovers a task-context kernel soft-trap ONLY when schemaVersion==3,
+//      activeIdx!=0xff, inRecovery==0; onUserFault checks inCommitSection:
+//      * inCommitSection == 0: kill/recover faulting task, keep core & peers alive.
+//      * inCommitSection != 0: core was mutating PMM/VFS/VFIO/page-table invariants — halt
+//        instead of resuming corrupt state. Always bracket commit sections symmetrically.
 pub type CoreLocal = extern value record {
     pub ticks: u64             // +0  : CL_TICKS
     pub kernelRsp: u64         // +8  : CL_KERNEL_RSP
@@ -773,12 +944,14 @@ pub type CoreLocal = extern value record {
     pub schedQueuesPhys: u64       // +1072
     pub extraSvcDirPhys: u64       // +1080
     pub usablePhysLenBytes: u64    // +1088
+    pub coldVa: u64                // +1096 (per-core CoreColdState at CoreLocal + CORE_COLD_OFFSET)
     pub mod0Vaddr: u64
     pub mod0Size: u64
     pub mod1Vaddr: u64
     pub mod1Size: u64
     pub mod2Vaddr: u64
     pub mod2Size: u64
+    pub waits: WaitTracker         // +1152..1215 (64 B = 1 exact cache line in Page 0)
     pub mod3Vaddr: u64
     pub mod3Size: u64
     pub daemonTaskCount: u16
@@ -792,15 +965,8 @@ pub type CoreLocal = extern value record {
     pub lastBatchRunTick: u64
     pub lastMaintTick: u64
 
-    pub ttyRxHead: u32
-    pub ttyRxTail: u32
-    pub ttyLineCount: u32
-    pub interactiveMode: bool
-    pub ttyRxBuf: [256]byte
-
     pub serial: uart.Uart16550
     pub pool: pmm.FramePool
-    pub blkQueue: virtio_blk.CoreBlkQueue
     pub nativeRing: lexring.AttachedNativeRing
     pub pipes: [16]pipe.CorePipe
     pub vfs: vfs.CoreVfs
@@ -814,17 +980,11 @@ pub type CoreLocal = extern value record {
     pub epollWatchNextBump: u32
     pub epollCap: u16
     pub epollNumChunks: u16
-    pub sockEpollExtraCount: u16
-    pub sockEpollExtraPad: u16
-    pub sockEpollExtraPhys: u64
+    pub watchExtraCount: u16
+    pub watchExtraPad: u16
+    pub watchExtraPhys: u64
     pub eventfds: [32]EventFdSlot
-    pub ffdc: ffdc.FfdcRing
-    pub nvme: nvme.CoreNvme
-    pub fb: CoreFb
     pub dynArenaBase: u64
-    pub acpi: acpi.AcpiInfo
-    pub iommu: iommu.CoreIommu
-    pub vfio: vfio.CoreVfio
     pub busyTicks: u64
     pub idleTicks: u64
     pub idleWakeups: u64
@@ -847,13 +1007,11 @@ pub type CoreLocal = extern value record {
     pub hasRdseed: byte
     pub hasPge: byte
     pub padSec: [3]byte
-    pub blkQueueB: virtio_blk.CoreBlkQueue
     pub hvKind: byte
     pub pvclockActive: byte
     pub virtioRngReady: byte
     pub netMqPairs: byte
-    pub hostnameLen: byte
-    pub padCloud: [3]byte
+    pub padCloud: [4]byte
     pub kvmFeatures: u32
     pub pvclockVcpuVa: u64
     pub pvclockWallVa: u64
@@ -861,7 +1019,6 @@ pub type CoreLocal = extern value record {
     pub lastPvclockNs: u64
     pub pvclockVcpuBuf: [64]byte
     pub pvclockWallBuf: [32]byte
-    pub hostname: [64]byte
     pub ptyTablePhys: u64
     pub lexVmHsavePhys: u64
     pub svmCapable: byte
@@ -888,12 +1045,6 @@ pub type CoreLocal = extern value record {
     pub fdProxySeq: u32
     pub reusePortCount: u16
     pub epollWatchGen: u16
-    pub pipeEpollNode: [16]i32
-    pub pipeEpollCore: [16]byte
-    pub pipeEpollGen: [16]u16
-    pub efdEpollNode: [32]i32
-    pub efdEpollCore: [32]byte
-    pub efdEpollGen: [32]u16
     pub proxyWaitersPhys: u64
     pub proxyWaiterCount: u16
     pub pendingExitGroupSlot: u16
@@ -911,11 +1062,6 @@ pub type CoreLocal = extern value record {
     pub l3Group: u16
     pub numaNodeCount: u16
     pub padNuma: u16
-    pub ps2: CorePs2
-    pub fbCount: u32
-    pub padFbHeads: u32
-    pub fbHeads: [4]FbHead
-    pub lpar: CoreLpar
     pub vdsoVvarPhys: u64
     pub vdsoCodePhys: u64
     pub nextExecCore: byte
@@ -1701,6 +1847,178 @@ pub fn (c: mut &CoreLocal) clearPipePeerLease(pIdx: int, peerIsWriter: bool) {
     c.eevdfClearLeaseDonation(u16(pSlot))
 }
 
+pub fn (c: &CoreLocal) hasWaiters(cat: int): bool {
+    return c.waits.counts[cat] != 0
+}
+
+pub fn (c: &CoreLocal) nextWaitingSlot(from: int): int {
+    var s = from
+    if s < 256 {
+        var w = s >> 6
+        var m = c.waits.mask[w] & (~u64(0) << (s & 63))
+        while true {
+            if m != 0 {
+                return (w << 6) + int(m.trailingZeros())
+            }
+            w += 1
+            if w >= 4 { break }
+            m = c.waits.mask[w]
+        }
+        s = 256
+    }
+    if c.waits.highWaiting == 0 { return -1 }
+    let end = c.tcbLoopEnd()
+    while s < end {
+        if contWaitCat(c.tcbPtrRo(s)[0].cont) >= 0 { return s }
+        s += 1
+    }
+    return -1
+}
+
+pub fn (c: mut &CoreLocal) syncMuxWaiterCount() {
+    let total = u32(c.waits.counts[WAIT_CAT_MUX]) + u32(c.waits.counts[WAIT_CAT_NET]) + u32(c.proxyWaiterCount)
+    if c.muxWaiterCount != total {
+        arch.storeReleaseU32(mut &c.muxWaiterCount, total)
+    }
+}
+
+pub fn (c: mut &CoreLocal) setCont(idx: int, next: SyscallCont) {
+    let oldCat = contWaitCat(c.tcbPtrRo(idx)[0].cont)
+    let newCat = contWaitCat(next)
+    if oldCat != newCat {
+        if oldCat >= 0 {
+            if c.waits.counts[oldCat] > 0 { c.waits.counts[oldCat] -= 1 }
+            if newCat < 0 {
+                if c.waits.totalWaiting > 0 { c.waits.totalWaiting -= 1 }
+                if idx < 256 {
+                    c.waits.mask[idx >> 6] &= ~(u64(1) << (idx & 63))
+                } else if c.waits.highWaiting > 0 {
+                    c.waits.highWaiting -= 1
+                }
+            }
+        }
+        if newCat >= 0 {
+            c.waits.counts[newCat] += 1
+            if oldCat < 0 {
+                c.waits.totalWaiting += 1
+                if idx < 256 {
+                    c.waits.mask[idx >> 6] |= (u64(1) << (idx & 63))
+                } else {
+                    c.waits.highWaiting += 1
+                }
+            }
+        }
+        if oldCat == WAIT_CAT_MUX || oldCat == WAIT_CAT_NET || newCat == WAIT_CAT_MUX || newCat == WAIT_CAT_NET {
+            c.syncMuxWaiterCount()
+        }
+    }
+    c.tcbPtr(idx)[0].replayOnWake = byte(0)
+    c.tcbPtr(idx)[0].cont = next
+}
+
+pub fn (c: mut &CoreLocal) clearCont(idx: int) {
+    c.setCont(idx, SyscallCont.None)
+}
+
+pub fn (c: mut &CoreLocal) parkTask(idx: int, next: SyscallCont) {
+    c.setCont(idx, next)
+    c.tcbPtr(idx)[0].state = TaskState.Waiting
+}
+
+pub fn (c: mut &CoreLocal) wakeTask(idx: int, rax: u64) {
+    c.setCont(idx, SyscallCont.None)
+    c.tcbPtr(idx)[0].regs.rax = rax
+    c.enqueueReadySlot(u16(idx))
+}
+
+pub fn (c: &CoreLocal) hasDeliverableSignal(idx: int): bool {
+    let pend = c.tcbPtrRo(idx)[0].sigPending
+    if pend == 0 { return false }
+    let eff = pend & (~c.tcbPtrRo(idx)[0].sigMask | (u64(1) << 8))
+    return eff != 0
+}
+
+pub fn (c: mut &CoreLocal) allocRpcSeq(): u32 {
+    var seq = c.fdProxySeq +% 1
+    if seq == 0 { seq = 1 }
+    c.fdProxySeq = seq
+    return seq
+}
+
+pub fn (c: mut &CoreLocal) parkRpcWithSeq(
+    idx: int, targetCore: byte, seq: u32, kind: byte, flags: byte, arg0: u64, arg1: u64
+) {
+    c.tcbPtr(idx)[0].proxyReqSeq = seq
+    c.tcbPtr(idx)[0].proxyWaitCore = targetCore
+    c.parkTask(idx, SyscallCont.WaitRpc { kind: kind, flags: flags, arg0: arg0, arg1: arg1 })
+}
+
+pub fn (c: mut &CoreLocal) parkRpc(
+    idx: int, targetCore: byte, kind: byte, flags: byte, arg0: u64, arg1: u64
+): u32 {
+    let seq = c.allocRpcSeq()
+    c.parkRpcWithSeq(idx, targetCore, seq, kind, flags, arg0, arg1)
+    return seq
+}
+
+pub fn (c: &CoreLocal) matchRpcWaiter(slot: int, kind: byte, seq: u32): bool {
+    if slot < 0 || slot >= c.tcbCapEnd() { return false }
+    if seq != 0 && c.tcbPtrRo(slot)[0].proxyReqSeq != seq { return false }
+    match c.tcbPtrRo(slot)[0].state {
+        TaskState.Waiting {
+            match c.tcbPtrRo(slot)[0].cont {
+                SyscallCont.WaitRpc(k, _, _, _) { return k == kind }
+                else { return false }
+            }
+        }
+        else { return false }
+    }
+}
+
+pub fn (c: mut &CoreLocal) parkReplay(idx: int, cat: int, subKind: byte, objId: u32) {
+    if c.hasDeliverableSignal(idx) {
+        c.wakeTask(idx, ~u64(3)) // -EINTR
+        return
+    }
+    c.tcbPtr(idx)[0].parkedSysno = u16(c.lastSyscallNo)
+    c.parkTask(idx, SyscallCont.WaitReplay { cat: byte(cat), subKind: subKind, objId: objId })
+}
+
+pub fn (c: mut &CoreLocal) wakeReplay(idx: int) {
+    c.setCont(idx, SyscallCont.None)
+    c.tcbPtr(idx)[0].replayOnWake = byte(1)
+    c.enqueueReadySlot(u16(idx))
+}
+
+pub fn (c: mut &CoreLocal) wakeReplayWaiters(cat: int, subKind: byte, objId: u32, maxWake: int) {
+    if !c.hasWaiters(cat) { return }
+    var woken: int = 0
+    var nextT = c.nextWaitingSlot(0)
+    while nextT >= 0 {
+        let t = nextT
+        nextT = c.nextWaitingSlot(t + 1)
+        var matched = false
+        match c.tcbPtrRo(t)[0].state {
+            TaskState.Waiting {
+                match c.tcbPtrRo(t)[0].cont {
+                    SyscallCont.WaitReplay(wCat, wSub, wObj) {
+                        if int(wCat) == cat && (subKind == 0 || wSub == subKind) && wObj == objId {
+                            matched = true
+                        }
+                    }
+                    else {}
+                }
+            }
+            else {}
+        }
+        if matched {
+            c.wakeReplay(t)
+            woken += 1
+            if maxWake > 0 && woken >= maxWake { return }
+        }
+    }
+}
+
 pub fn (c: mut &CoreLocal) eevdfAccountTick(slot: u16, dtTicks: u64) {
     let s = int(slot)
     let enc = c.tcbPtrRo(s)[0].enclave
@@ -2152,27 +2470,18 @@ pub fn (c: mut &CoreLocal) ensureTgidFdTable(pm: arch.PhysMapper, leaderSlot: in
     c.tcbPtr(leaderSlot)[0].fdMetaL0Phys = mL0
     c.tcbPtr(leaderSlot)[0].leaderCore = c.coreId
     c.tcbPtr(leaderSlot)[0].fdLeaderIdx = u16(leaderSlot)
-    for f in 0..LEGACY_MAX_FDS {
-        var fe = emptyFd()
-        if f < INLINE_FDS {
-            fe = c.tcbPtrRo(leaderSlot)[0].fds[f]
-        } else if c.tcbPtrRo(leaderSlot)[0].extraFdsPhys != 0 {
-            let ex = pm.sliceMut[FdEntry](c.tcbPtrRo(leaderSlot)[0].extraFdsPhys, LEGACY_MAX_FDS - INLINE_FDS)
-            fe = ex[f - INLINE_FDS]
-        }
+    for f in 0..INLINE_FDS {
+        let fe = c.tcbPtrRo(leaderSlot)[0].fds[f]
         if fe.kind != FD_NONE {
-            let tw = (u64(1) << 48) | (u64(fe.kind) << 40) | (u64(c.coreId) << 32) | u64(fe.targetIdx)
+            let tw = ring.makeFdTarget(1, fe.kind, c.coreId, u32(fe.targetIdx))
             if !c.setTgidFd(pm, leaderSlot, f, tw, fe.flags, fe.offset) {
+                c.freeTgidFdTable(pm, leaderSlot)
                 return false
             }
         }
     }
     for f in 0..INLINE_FDS {
         c.tcbPtr(leaderSlot)[0].fds[f] = emptyFd()
-    }
-    if c.tcbPtrRo(leaderSlot)[0].extraFdsPhys != 0 {
-        c.pool.freeFrame(pm, c.tcbPtrRo(leaderSlot)[0].extraFdsPhys)
-        c.tcbPtr(leaderSlot)[0].extraFdsPhys = u64(0)
     }
     return true
 }
@@ -2223,17 +2532,10 @@ pub fn (c: &CoreLocal) getFd(pm: arch.PhysMapper, idx: int, fd: int): FdEntry {
         }
         return FdEntry{kind: byte((tw >> 40) & 0xff), flags: byte((tw >> 48) & 0xff), targetIdx: u16(tw & 0xffff), offset: 0}
     }
-    if fd >= LEGACY_MAX_FDS {
-        return emptyFd()
-    }
     if fd < INLINE_FDS {
         return c.tcbPtrRo(owner)[0].fds[fd]
     }
-    if c.tcbPtrRo(owner)[0].extraFdsPhys == 0 {
-        return emptyFd()
-    }
-    let extra = pm.sliceMut[FdEntry](c.tcbPtrRo(owner)[0].extraFdsPhys, LEGACY_MAX_FDS - INLINE_FDS)
-    return extra[fd - INLINE_FDS]
+    return emptyFd()
 }
 
 pub fn (c: &CoreLocal) hasOtherLexFsInodeFd(pm: arch.PhysMapper, idx: int, ino: u32, lid: byte): bool {
@@ -2276,16 +2578,6 @@ pub fn (c: &CoreLocal) hasOtherLexFsInodeFd(pm: arch.PhysMapper, idx: int, ino: 
             return true
         }
     }
-    let exPhys = c.tcbPtrRo(owner)[0].extraFdsPhys
-    if exPhys != 0 {
-        let ex = pm.sliceMut[FdEntry](exPhys, LEGACY_MAX_FDS - INLINE_FDS)
-        for f in 0..(LEGACY_MAX_FDS - INLINE_FDS) {
-            let fe = ex[f]
-            if (fe.kind == FD_LEXFS_FILE || fe.kind == FD_LEXFS_DIR) && u32(fe.targetIdx) == ino && ((fe.flags >> 5) & 7) == lid {
-                return true
-            }
-        }
-    }
     return false
 }
 
@@ -2296,9 +2588,7 @@ pub fn (c: &CoreLocal) fdChunkPresent(pm: arch.PhysMapper, idx: int, chunkIdx: i
     if l0Phys != 0 {
         return arch.loadAcquireU64(&pm.sliceMut[u64](l0Phys, TGID_FD_L0_SLOTS)[chunkIdx]) != 0
     }
-    if chunkIdx == 0 { return true }
-    if chunkIdx == 1 { return c.tcbPtrRo(owner)[0].extraFdsPhys != 0 }
-    return false
+    return chunkIdx == 0
 }
 
 pub fn (c: mut &CoreLocal) setFd(pm: arch.PhysMapper, idx: int, fd: int, entry: FdEntry): bool {
@@ -2307,7 +2597,7 @@ pub fn (c: mut &CoreLocal) setFd(pm: arch.PhysMapper, idx: int, fd: int, entry: 
     }
     let owner = c.fdOwner(idx)
     var l0Phys = c.tcbPtrRo(owner)[0].fdTableL0Phys
-    if l0Phys == 0 && fd >= LEGACY_MAX_FDS {
+    if l0Phys == 0 && fd >= INLINE_FDS {
         if entry.kind == FD_NONE { return true }
         if !c.ensureTgidFdTable(pm, owner) { return false }
         l0Phys = c.tcbPtrRo(owner)[0].fdTableL0Phys
@@ -2324,53 +2614,48 @@ pub fn (c: mut &CoreLocal) setFd(pm: arch.PhysMapper, idx: int, fd: int, entry: 
         } else if prevTw != 0 && byte((prevTw >> 40) & 0xff) == entry.kind && u16(prevTw & 0xffff) == entry.targetIdx {
             prevTw
         } else {
-            (u64(1) << 48) | (u64(entry.kind) << 40) | (u64(c.coreId) << 32) | u64(entry.targetIdx)
+            ring.makeFdTarget(1, entry.kind, c.coreId, u32(entry.targetIdx))
         }
         return c.setTgidFd(pm, owner, fd, tw, entry.flags, entry.offset)
     }
-    if fd >= LEGACY_MAX_FDS {
-        return false
-    }
-    if fd < INLINE_FDS {
-        c.tcbPtr(owner)[0].fds[fd] = entry
-        return true
-    }
-    if c.tcbPtrRo(owner)[0].extraFdsPhys == 0 {
-        if entry.kind == FD_NONE {
-            return true
-        }
-        match c.pool.allocZeroed(pm) {
-            Some(p) { c.tcbPtr(owner)[0].extraFdsPhys = p }
-            None    { return false }
-        }
-    }
-    let extra = pm.sliceMut[FdEntry](c.tcbPtrRo(owner)[0].extraFdsPhys, LEGACY_MAX_FDS - INLINE_FDS)
-    extra[fd - INLINE_FDS] = entry
+    c.tcbPtr(owner)[0].fds[fd] = entry
     return true
 }
 
 pub fn (c: mut &CoreLocal) freeExtraFds(pm: arch.PhysMapper, idx: int) {
-    if c.tcbPtrRo(idx)[0].extraFdsPhys != 0 {
-        c.pool.freeFrame(pm, c.tcbPtrRo(idx)[0].extraFdsPhys)
-        c.tcbPtr(idx)[0].extraFdsPhys = u64(0)
-    }
     if c.tcbPtrRo(idx)[0].fdTableL0Phys != 0 && !c.tcbPtrRo(idx)[0].isThread {
         c.freeTgidFdTable(pm, idx)
     }
 }
 
 pub fn (c: mut &CoreLocal) maybeFreeExtraFdsIfEmpty(pm: arch.PhysMapper, idx: int) {
-    if c.tcbPtrRo(idx)[0].extraFdsPhys == 0 {
+    let l0Phys = c.tcbPtrRo(idx)[0].fdTableL0Phys
+    if l0Phys == 0 || c.tcbPtrRo(idx)[0].isThread || c.tcbPtrRo(idx)[0].remoteLiveCount != 0 || c.sharedCr3Mask.any() {
         return
     }
-    let extra = pm.sliceMut[FdEntry](c.tcbPtrRo(idx)[0].extraFdsPhys, LEGACY_MAX_FDS - INLINE_FDS)
-    for i in 0..(LEGACY_MAX_FDS - INLINE_FDS) {
-        if extra[i].kind != FD_NONE {
-            return
+    let m0Phys = c.tcbPtrRo(idx)[0].fdMetaL0Phys
+    if m0Phys == 0 { return }
+    let l0 = pm.sliceMut[u64](l0Phys, TGID_FD_L0_SLOTS)
+    if l0[0] != 0 {
+        let l1_0 = pm.sliceMut[u64](l0[0], TGID_FD_L1_SLOTS)
+        for f in 0..INLINE_FDS {
+            if l1_0[f] != 0 && ring.fdTargetCore(l1_0[f]) != c.coreId {
+                return
+            }
         }
     }
-    c.pool.freeFrame(pm, c.tcbPtrRo(idx)[0].extraFdsPhys)
-    c.tcbPtr(idx)[0].extraFdsPhys = u64(0)
+    for d in 0..TGID_FD_L0_SLOTS {
+        if l0[d] == 0 { continue }
+        let l1 = pm.sliceMut[u64](l0[d], TGID_FD_L1_SLOTS)
+        let jStart = if d == 0 { INLINE_FDS } else { 0 }
+        for j in jStart..TGID_FD_L1_SLOTS {
+            if l1[j] != 0 { return }
+        }
+    }
+    for f in 0..INLINE_FDS {
+        c.tcbPtr(idx)[0].fds[f] = c.getFd(pm, idx, f)
+    }
+    c.freeTgidFdTable(pm, idx)
 }
 
 pub fn (c: &CoreLocal) getServiceCtx(pm: arch.PhysMapper, idx: int): ServiceCtx {
@@ -2676,135 +2961,214 @@ pub fn (c: mut &CoreLocal) findEpollNodeForFd(pm: arch.PhysMapper, eIdx: int, fd
     return -1
 }
 
-pub fn (c: mut &CoreLocal) removeFdFromAllEpolls(pm: arch.PhysMapper, fd: i32, ownerTgid: u32) {
-    if c.epollWatchActive == 0 || c.epollWatchDirPhys == 0 { return }
-    for ch in 0..16 {
-        if c.epollChunksPhys[ch] == 0 { continue }
-        for j in 0..EPOLL_CHUNK_SLOTS {
-            let eIdx = (ch << 6) + j
-            let ep = c.epollPtr(pm, eIdx)[0]
-            if !ep.used { continue }
-            if ownerTgid != 0 && ep.ownerTgid != 0 && ep.ownerTgid != ownerTgid { continue }
-            let n = c.findEpollNodeForFd(pm, eIdx, fd)
-            if n >= 0 {
-                let wn = c.epollWatchPtr(pm, n)[0]
-                let rk = wn.resKind
-                let oc = wn.ownerCore
-                let rid = int(wn.resId)
-                let wg = wn.watchGen
-                if oc == c.coreId {
-                    if rk == FD_SOCKET {
-                        c.detachSockEpollWatcher(pm, rid, c.coreId, n, u16(0))
-                    } else if (rk == FD_PIPE_READ || rk == FD_PIPE_WRITE) && rid < 16 && c.pipeEpollNode[rid] == n {
-                        c.pipeEpollNode[rid] = i32(-1)
-                    } else if rk == FD_EVENTFD && rid < 32 && c.efdEpollNode[rid] == n {
-                        c.efdEpollNode[rid] = i32(-1)
-                    } else if rk == FD_LEXFS_FILE && (wn.resId & 0x0080_0000) != 0 {
-                        let oSlot = int((wn.resId >> 24) & 0xff)
-                        let ino = wn.resId & 0xffff
-                        if oSlot >= 0 && oSlot < lexfs.MAX_CORE_LEXFS_SLOTS && (oSlot == 0 || c.extraLexFsSlots[oSlot - 1] != 0) {
-                            let fs = c.lexfsPtrRo(oSlot)
-                            if fs.chanPagesPhys != 0 {
-                                let cs = pm.sliceMut[lexfs.LexFsChanState](fs.chanPagesPhys, 1)
-                                lexfs.resEpollDetach(mut &cs[0], ino, c.coreId, n, u16(0))
-                            }
-                        }
-                    }
-                } else if rk == FD_SOCKET || rk == FD_EVENTFD || rk == FD_PIPE_READ || rk == FD_PIPE_WRITE ||
-                          (rk == FD_LEXFS_FILE && (wn.resId & 0x0080_0000) != 0) {
-                    var up: [48]byte = [0; 48]
-                    up[0] = byte(3)
-                    up[1] = c.coreId
-                    up[2] = rk
-                    ring.putU32LE(mut &up, 4, u32(n))
-                    ring.putU32LE(mut &up, 8, u32(rid))
-                    ring.putU16LE(mut &up, 12, wg)
-                    let _u = c.pushPeerMsg(oc, ring.msgWithPayload(ring.OP_EPOLL_NOTIFY, c.coreId, byte(14), up))
-                }
-                c.unlinkAndFreeEpollNode(pm, n)
-            }
-        }
+pub fn (c: mut &CoreLocal) freeWatchExtra(pm: arch.PhysMapper) {
+    if c.watchExtraPhys != 0 {
+        c.pool.freeFrame(pm, c.watchExtraPhys); c.watchExtraPhys = u64(0); c.watchExtraCount = u16(0)
     }
 }
 
-pub fn (c: mut &CoreLocal) freeSockEpollExtra(pm: arch.PhysMapper) {
-    if c.sockEpollExtraPhys != 0 {
-        c.pool.freeFrame(pm, c.sockEpollExtraPhys); c.sockEpollExtraPhys = u64(0); c.sockEpollExtraCount = u16(0)
-    }
-}
-
-pub fn (c: mut &CoreLocal) attachSockEpollWatcher(pm: arch.PhysMapper, sIdx: int, epC: byte, epN: i32, wGen: u16): bool {
-    if sIdx < 0 || sIdx >= c.net.sockLoopEnd() || epN < 0 { return false }
-    let ro = c.net.sockPtrRo(sIdx)[0]
-    if ro.epollNodeIdx < 0 || (ro.epollNodeIdx == epN && ro.epollCore == epC) {
-        c.net.sockPtr(sIdx)[0].epollNodeIdx = epN; c.net.sockPtr(sIdx)[0].epollCore = epC; c.net.sockPtr(sIdx)[0].epollGen = wGen
+pub fn (c: mut &CoreLocal) waitHeadAttach(
+    pm: arch.PhysMapper,
+    wh: mut &ring.WaitHead,
+    inlineAux: mut &u32,
+    objKind: byte,
+    objIdx: u16,
+    objAux: u32,
+    epC: byte,
+    epN: i32,
+    wGen: u16
+): bool {
+    if epN < 0 { return false }
+    if wh.nodeIdx < 0 || (wh.nodeIdx == epN && wh.core == epC) {
+        wh.nodeIdx = epN; wh.core = epC; wh.gen = wGen
+        inlineAux = objAux
         return true
     }
-    if c.sockEpollExtraPhys == 0 {
-        match c.pool.allocZeroed(pm) { Some(p) { c.sockEpollExtraPhys = p } None { return false } }
+    if c.watchExtraPhys == 0 {
+        match c.pool.allocZeroed(pm) { Some(p) { c.watchExtraPhys = p } None { return false } }
     }
-    let tbl = pm.sliceMut[SockEpollExtra](c.sockEpollExtraPhys, SOCK_EPOLL_EXTRA_SLOTS)
+    let tbl = pm.sliceMut[WatchExtra](c.watchExtraPhys, WATCH_EXTRA_SLOTS)
     var freeSlot: int = -1
-    for i in 0..SOCK_EPOLL_EXTRA_SLOTS {
+    for i in 0..WATCH_EXTRA_SLOTS {
         if tbl[i].used != 0 {
-            if int(tbl[i].sockIdx) == sIdx && tbl[i].epollCore == epC && tbl[i].epollNodeIdx == epN {
-                tbl[i].epollGen = wGen; c.net.sockPtr(sIdx)[0].sockFlags |= net.SOCK_F_MULTI_EPOLL; return true
+            if tbl[i].objKind == objKind && tbl[i].objIdx == objIdx && tbl[i].epollCore == epC && tbl[i].epollNodeIdx == epN {
+                tbl[i].epollGen = wGen; tbl[i].objAux = objAux; wh.flags |= ring.WH_F_OVERFLOW; return true
             }
         } else if freeSlot < 0 { freeSlot = i }
     }
     if freeSlot < 0 { return false }
-    tbl[freeSlot] = SockEpollExtra{used: byte(1), epollCore: epC, sockIdx: u16(sIdx), epollGen: wGen, pad: u16(0), epollNodeIdx: epN, pad2: u32(0)}
-    c.sockEpollExtraCount += 1; c.net.sockPtr(sIdx)[0].sockFlags |= net.SOCK_F_MULTI_EPOLL
+    tbl[freeSlot] = WatchExtra{
+        used: byte(1), objKind: objKind, epollCore: epC, pad0: byte(0),
+        objIdx: objIdx, epollGen: wGen, epollNodeIdx: epN, objAux: objAux
+    }
+    c.watchExtraCount += 1; wh.flags |= ring.WH_F_OVERFLOW
     return true
 }
 
-pub fn (c: mut &CoreLocal) detachSockEpollWatcher(pm: arch.PhysMapper, sIdx: int, epC: byte, epN: i32, wGen: u16) {
-    if sIdx < 0 || sIdx >= c.net.sockLoopEnd() || epN < 0 { return }
-    let ro = c.net.sockPtrRo(sIdx)[0]
-    let inlineHit = ro.epollNodeIdx == epN && ro.epollCore == epC && (wGen == 0 || ro.epollGen == wGen)
-    if inlineHit { c.net.sockPtr(sIdx)[0].epollNodeIdx = i32(-1) }
-    if (ro.sockFlags & net.SOCK_F_MULTI_EPOLL) == 0 || c.sockEpollExtraPhys == 0 { return }
-    let tbl = pm.sliceMut[SockEpollExtra](c.sockEpollExtraPhys, SOCK_EPOLL_EXTRA_SLOTS)
+pub fn (c: mut &CoreLocal) waitHeadDetach(
+    pm: arch.PhysMapper,
+    wh: mut &ring.WaitHead,
+    inlineAux: mut &u32,
+    objKind: byte,
+    objIdx: u16,
+    epC: byte,
+    epN: i32,
+    wGen: u16
+) {
+    if epN < 0 { return }
+    let inlineHit = wh.nodeIdx == epN && wh.core == epC && (wGen == 0 || wh.gen == wGen)
+    if inlineHit { wh.nodeIdx = i32(-1) }
+    if (wh.flags & ring.WH_F_OVERFLOW) == 0 || c.watchExtraPhys == 0 { return }
+    let tbl = pm.sliceMut[WatchExtra](c.watchExtraPhys, WATCH_EXTRA_SLOTS)
     var promoted = false
     var anyLeft = false
-    for i in 0..SOCK_EPOLL_EXTRA_SLOTS {
-        if tbl[i].used == 0 || int(tbl[i].sockIdx) != sIdx { continue }
+    for i in 0..WATCH_EXTRA_SLOTS {
+        if tbl[i].used == 0 || tbl[i].objKind != objKind || tbl[i].objIdx != objIdx { continue }
         if inlineHit && !promoted {
-            c.net.sockPtr(sIdx)[0].epollNodeIdx = tbl[i].epollNodeIdx
-            c.net.sockPtr(sIdx)[0].epollCore = tbl[i].epollCore; c.net.sockPtr(sIdx)[0].epollGen = tbl[i].epollGen
-            tbl[i].used = byte(0); if c.sockEpollExtraCount > 0 { c.sockEpollExtraCount -= 1 }; promoted = true
+            wh.nodeIdx = tbl[i].epollNodeIdx
+            wh.core = tbl[i].epollCore; wh.gen = tbl[i].epollGen
+            inlineAux = tbl[i].objAux
+            tbl[i].used = byte(0); if c.watchExtraCount > 0 { c.watchExtraCount -= 1 }; promoted = true
         } else if !inlineHit && tbl[i].epollCore == epC && tbl[i].epollNodeIdx == epN && (wGen == 0 || tbl[i].epollGen == wGen) {
-            tbl[i].used = byte(0); if c.sockEpollExtraCount > 0 { c.sockEpollExtraCount -= 1 }
+            tbl[i].used = byte(0); if c.watchExtraCount > 0 { c.watchExtraCount -= 1 }
         } else { anyLeft = true }
     }
-    if !anyLeft { c.net.sockPtr(sIdx)[0].sockFlags &= ~net.SOCK_F_MULTI_EPOLL }
-    if c.sockEpollExtraCount == 0 { c.freeSockEpollExtra(pm) }
+    if !anyLeft { wh.flags &= ~ring.WH_F_OVERFLOW }
+    if c.watchExtraCount == 0 { c.freeWatchExtra(pm) }
 }
 
-pub fn (c: mut &CoreLocal) updateSockEpollGen(pm: arch.PhysMapper, sIdx: int, epC: byte, epN: i32, wGen: u16) {
-    if sIdx < 0 || sIdx >= c.net.sockLoopEnd() || epN < 0 { return }
-    let ro = c.net.sockPtrRo(sIdx)[0]
-    if ro.epollNodeIdx == epN && ro.epollCore == epC { c.net.sockPtr(sIdx)[0].epollGen = wGen; return }
-    if (ro.sockFlags & net.SOCK_F_MULTI_EPOLL) == 0 || c.sockEpollExtraPhys == 0 { return }
-    let tbl = pm.sliceMut[SockEpollExtra](c.sockEpollExtraPhys, SOCK_EPOLL_EXTRA_SLOTS)
-    for i in 0..SOCK_EPOLL_EXTRA_SLOTS {
-        if tbl[i].used != 0 && int(tbl[i].sockIdx) == sIdx && tbl[i].epollCore == epC && tbl[i].epollNodeIdx == epN {
+pub fn (c: mut &CoreLocal) waitHeadUpdateGen(
+    pm: arch.PhysMapper, wh: mut &ring.WaitHead, objKind: byte, objIdx: u16, epC: byte, epN: i32, wGen: u16
+) {
+    if epN < 0 { return }
+    if wh.nodeIdx == epN && wh.core == epC { wh.gen = wGen; return }
+    if (wh.flags & ring.WH_F_OVERFLOW) == 0 || c.watchExtraPhys == 0 { return }
+    let tbl = pm.sliceMut[WatchExtra](c.watchExtraPhys, WATCH_EXTRA_SLOTS)
+    for i in 0..WATCH_EXTRA_SLOTS {
+        if tbl[i].used != 0 && tbl[i].objKind == objKind && tbl[i].objIdx == objIdx &&
+           tbl[i].epollCore == epC && tbl[i].epollNodeIdx == epN {
             tbl[i].epollGen = wGen; return
         }
     }
 }
 
-pub fn (c: mut &CoreLocal) clearSockEpollExtraForSock(pm: arch.PhysMapper, sIdx: int) {
-    if sIdx < 0 || sIdx >= c.net.sockLoopEnd() { return }
-    c.net.sockPtr(sIdx)[0].sockFlags &= ~net.SOCK_F_MULTI_EPOLL
-    if c.sockEpollExtraPhys == 0 { return }
-    let tbl = pm.sliceMut[SockEpollExtra](c.sockEpollExtraPhys, SOCK_EPOLL_EXTRA_SLOTS)
-    for i in 0..SOCK_EPOLL_EXTRA_SLOTS {
-        if tbl[i].used != 0 && int(tbl[i].sockIdx) == sIdx {
-            tbl[i].used = byte(0); if c.sockEpollExtraCount > 0 { c.sockEpollExtraCount -= 1 }
+pub fn (c: mut &CoreLocal) waitHeadPurge(pm: arch.PhysMapper, wh: mut &ring.WaitHead, objKind: byte, objIdx: u16, unlinkNodes: bool) {
+    if unlinkNodes && wh.nodeIdx >= 0 {
+        let n = wh.nodeIdx; let ec = wh.core; let g = wh.gen
+        wh.nodeIdx = i32(-1)
+        c.unlinkClosedWatch(pm, n, ec, g)
+    }
+    if (wh.flags & ring.WH_F_OVERFLOW) != 0 && c.watchExtraPhys != 0 {
+        wh.flags &= ~ring.WH_F_OVERFLOW
+        let tbl = pm.sliceMut[WatchExtra](c.watchExtraPhys, WATCH_EXTRA_SLOTS)
+        for i in 0..WATCH_EXTRA_SLOTS {
+            if tbl[i].used != 0 && tbl[i].objKind == objKind && tbl[i].objIdx == objIdx {
+                let e = tbl[i]; tbl[i].used = byte(0)
+                if c.watchExtraCount > 0 { c.watchExtraCount -= 1 }
+                if unlinkNodes { c.unlinkClosedWatch(pm, e.epollNodeIdx, e.epollCore, e.epollGen) }
+            }
+        }
+        if c.watchExtraCount == 0 { c.freeWatchExtra(pm) }
+    } else {
+        wh.flags &= ~ring.WH_F_OVERFLOW
+    }
+}
+
+pub fn (c: mut &CoreLocal) waitHeadClearOverflow(pm: arch.PhysMapper, wh: mut &ring.WaitHead, objKind: byte, objIdx: u16) {
+    c.waitHeadPurge(pm, wh, objKind, objIdx, false)
+}
+
+pub fn (c: mut &CoreLocal) unlinkClosedWatch(pm: arch.PhysMapper, epN: i32, epC: byte, wGen: u16) {
+    if epN < 0 { return }
+    if epC == c.coreId { c.unlinkAndFreeEpollNode(pm, epN); return }
+    var ep: [48]byte = [0; 48]; ep[0] = byte(2); ring.putU32LE(mut &ep, 4, u32(epN)); ring.putU16LE(mut &ep, 8, wGen)
+    let _ = c.pushPeerMsg(epC, ring.msgWithPayloadMuxUrgent(ring.OP_EPOLL_NOTIFY, c.coreId, byte(10), ep))
+}
+
+pub fn (c: mut &CoreLocal) waitHeadUnlinkAll(pm: arch.PhysMapper, wh: mut &ring.WaitHead, objKind: byte, objIdx: u16) {
+    c.waitHeadPurge(pm, wh, objKind, objIdx, true)
+}
+
+pub fn (c: mut &CoreLocal) notifyOneEpollWatch(pm: arch.PhysMapper, epN: i32, epC: byte, wGen: u16, rev: u32) {
+    if epN < 0 { return }
+    if epC == c.coreId {
+        if c.epollWatchDirPhys == 0 { return }
+        let wn = c.epollWatchPtr(pm, epN)[0]
+        if wn.used && (wn.lastEv & EPOLL_LASTEV_DISARMED) == 0 && (rev & (u32(wn.events) | u32(0x18))) != 0 {
+            c.pushEpollReady(pm, int(wn.epollIdx), epN)
+        }
+    } else {
+        var p: [48]byte = [0; 48]
+        p[0] = byte(0)
+        ring.putU32LE(mut &p, 4, u32(epN))
+        ring.putU32LE(mut &p, 8, rev)
+        ring.putU16LE(mut &p, 12, wGen)
+        let _ = c.pushPeerMsg(epC, ring.msgWithPayloadMuxUrgent(ring.OP_EPOLL_NOTIFY, c.coreId, byte(14), p))
+    }
+}
+
+pub fn (c: mut &CoreLocal) waitHeadNotify(pm: arch.PhysMapper, wh: ring.WaitHead, objKind: byte, objIdx: u16, rev: u32) {
+    c.waitHeadNotifyAux(pm, wh, u32(0), objKind, objIdx, u32(0), rev)
+}
+
+pub fn (c: mut &CoreLocal) waitHeadNotifyAux(
+    pm: arch.PhysMapper, wh: ring.WaitHead, inlineAux: u32, objKind: byte, objIdx: u16, filterAux: u32, rev: u32
+) {
+    if wh.nodeIdx >= 0 && (filterAux == 0 || inlineAux == filterAux) {
+        c.notifyOneEpollWatch(pm, wh.nodeIdx, wh.core, wh.gen, rev)
+    }
+    if (wh.flags & ring.WH_F_OVERFLOW) != 0 && c.watchExtraPhys != 0 {
+        let tbl = pm.sliceMut[WatchExtra](c.watchExtraPhys, WATCH_EXTRA_SLOTS)
+        for i in 0..WATCH_EXTRA_SLOTS {
+            let e = tbl[i]
+            if e.used != 0 && e.objKind == objKind && e.objIdx == objIdx && (filterAux == 0 || e.objAux == filterAux) {
+                c.notifyOneEpollWatch(pm, e.epollNodeIdx, e.epollCore, e.epollGen, rev)
+            }
         }
     }
-    if c.sockEpollExtraCount == 0 { c.freeSockEpollExtra(pm) }
+}
+
+pub fn (c: mut &CoreLocal) clearOneWatchEdge(pm: arch.PhysMapper, epN: i32, epC: byte, wGen: u16, edgeBit: byte) {
+    if epN < 0 { return }
+    if epC == c.coreId {
+        if c.epollWatchDirPhys == 0 { return }
+        if !c.epollWatchPtr(pm, epN)[0].used { return }
+        c.epollWatchPtr(pm, epN)[0].lastEv &= ~edgeBit
+        let eIdx = int(c.epollWatchPtr(pm, epN)[0].epollIdx)
+        if !c.epollValid(eIdx) || c.epollPtr(pm, eIdx)[0].hasMultiWatch == 0 { return }
+        let targetFd = c.epollWatchPtr(pm, epN)[0].fd
+        for ch in 0..16 {
+            if c.epollChunksPhys[ch] == 0 { continue }
+            for j in 0..EPOLL_CHUNK_SLOTS {
+                let ei = (ch << 6) + j
+                if c.epollPtr(pm, ei)[0].used && c.epollPtr(pm, ei)[0].watchCount > 0 {
+                    let n = c.findEpollNodeForFd(pm, ei, targetFd)
+                    if n >= 0 { c.epollWatchPtr(pm, n)[0].lastEv &= ~edgeBit }
+                }
+            }
+        }
+        return
+    }
+    var sp: [48]byte = [0; 48]
+    sp[0] = byte(4); sp[1] = c.coreId; sp[2] = edgeBit
+    ring.putU32LE(mut &sp, 4, u32(epN))
+    ring.putU16LE(mut &sp, 12, wGen)
+    let _u = c.pushPeerMsg(epC, ring.msgWithPayloadMuxUrgent(ring.OP_EPOLL_NOTIFY, c.coreId, byte(14), sp))
+}
+
+pub fn (c: mut &CoreLocal) waitHeadClearEdge(pm: arch.PhysMapper, wh: ring.WaitHead, objKind: byte, objIdx: u16, edgeBit: byte) {
+    if wh.nodeIdx >= 0 {
+        c.clearOneWatchEdge(pm, wh.nodeIdx, wh.core, wh.gen, edgeBit)
+    }
+    if (wh.flags & ring.WH_F_OVERFLOW) != 0 && c.watchExtraPhys != 0 {
+        let tbl = pm.sliceMut[WatchExtra](c.watchExtraPhys, WATCH_EXTRA_SLOTS)
+        for i in 0..WATCH_EXTRA_SLOTS {
+            let e = tbl[i]
+            if e.used != 0 && e.objKind == objKind && e.objIdx == objIdx {
+                c.clearOneWatchEdge(pm, e.epollNodeIdx, e.epollCore, e.epollGen, edgeBit)
+            }
+        }
+    }
 }
 
 pub fn (c: mut &CoreLocal) maybeFreeEpollChunks(pm: arch.PhysMapper) {
@@ -2856,20 +3220,6 @@ pub fn (c: mut &CoreLocal) cloneExtraFds(pm: arch.PhysMapper, dstIdx: int, srcId
     }
     for f in 0..INLINE_FDS {
         c.tcbPtr(dstIdx)[0].fds[f] = c.tcbPtrRo(srcIdx)[0].fds[f]
-    }
-    c.tcbPtr(dstIdx)[0].extraFdsPhys = u64(0)
-    if c.tcbPtrRo(srcIdx)[0].extraFdsPhys == 0 {
-        return true
-    }
-    let dstPhys = match c.pool.allocZeroed(pm) {
-        Some(p) { p }
-        None    { return false }
-    }
-    c.tcbPtr(dstIdx)[0].extraFdsPhys = dstPhys
-    let srcExtra = pm.sliceMut[FdEntry](c.tcbPtrRo(srcIdx)[0].extraFdsPhys, LEGACY_MAX_FDS - INLINE_FDS)
-    let dstExtra = pm.sliceMut[FdEntry](dstPhys, LEGACY_MAX_FDS - INLINE_FDS)
-    for i in 0..(LEGACY_MAX_FDS - INLINE_FDS) {
-        dstExtra[i] = srcExtra[i]
     }
     return true
 }

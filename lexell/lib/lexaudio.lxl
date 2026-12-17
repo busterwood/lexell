@@ -1,0 +1,361 @@
+// lexell/lib/lexaudio.lxl -- Native pure-Lexell client SDK for LexAudio (lexaudiod).
+// Speaks the binary LexAudio wire protocol over /run/user/<uid>/lexaudio.sock
+// with SO_PEERCRED + token authentication and inline PCM playback/control.
+
+import "net"
+import "fs"
+import "os"
+import "io"
+import "ffi"
+
+pub const MAGIC: u32   = 0x5541584C // "LXAU"
+pub const VERSION: u16 = 1
+
+pub const OP_HELLO: u16           = 1
+pub const OP_OPEN_STREAM: u16     = 2
+pub const OP_STREAM_CTL: u16      = 3
+pub const OP_GET_STATE: u16       = 4
+pub const OP_SET_VOLUME: u16      = 5
+pub const OP_SET_MUTE: u16        = 6
+pub const OP_SET_DEFAULT_DEV: u16 = 7
+pub const OP_MOVE_STREAM: u16     = 8
+pub const OP_SET_DND: u16         = 9
+pub const OP_SUBSCRIBE: u16       = 10
+pub const OP_PCM_WRITE: u16       = 12
+
+pub const OP_REPLY_OK: u16        = 0x8001
+pub const OP_REPLY_ERR: u16       = 0x8002
+pub const OP_STREAM_READY: u16    = 0x8003
+pub const OP_STATE_SNAP: u16      = 0x8004
+
+pub const TGT_MASTER_OUT: u32 = 0
+pub const TGT_MASTER_IN: u32  = 1
+pub const TGT_DEVICE: u32     = 2
+pub const TGT_STREAM: u32     = 3
+pub const TGT_MIC_KILL: u32   = 4
+
+pub const DIR_PLAYBACK: u32 = 1
+pub const DIR_CAPTURE: u32  = 2
+
+pub const FMT_F32LE: u16 = 1
+pub const FMT_S16LE: u16 = 2
+
+pub const ROLE_MEDIA: u32        = 0
+pub const ROLE_CALL: u32         = 1
+pub const ROLE_NOTIFICATION: u32 = 2
+
+pub const RING_F_INLINE: u32 = 8
+
+pub const ACT_START: u32 = 1
+pub const ACT_PAUSE: u32 = 2
+pub const ACT_DRAIN: u32 = 3
+pub const ACT_CLOSE: u32 = 4
+
+pub type AudioDev = record {
+    pub devId: u32
+    pub kind: u32
+    pub directions: u32
+    pub sampleRate: u32
+    pub volumePct: int
+    pub muted: bool
+    pub plugged: bool
+    pub running: bool
+    pub isDefault: bool
+    pub name: str
+}
+
+pub type AudioStreamInfo = record {
+    pub streamId: u32
+    pub pid: u32
+    pub devId: u32
+    pub direction: u32
+    pub role: u32
+    pub volumePct: int
+    pub peakL: int
+    pub peakR: int
+    pub muted: bool
+    pub state: int
+    pub qosClass: int
+    pub sandboxed: int
+    pub appName: str
+}
+
+pub type AudioState = record {
+    pub masterOutPct: int
+    pub masterInPct: int
+    pub defaultSinkId: u32
+    pub defaultSourceId: u32
+    pub masterOutMute: bool
+    pub masterInMute: bool
+    pub micKill: bool
+    pub dnd: bool
+    pub captureActive: bool
+    pub hwActive: bool
+    pub masterPeakL: int
+    pub masterPeakR: int
+    pub devs: []AudioDev
+    pub streams: []AudioStreamInfo
+}
+
+pub type AudioClient = record {
+    conn: net.Conn
+    seq: u32
+}
+
+fn putU16(b: mut &[]byte, off: int, v: u16) {
+    b[off]     = byte(v & 0xff)
+    b[off + 1] = byte((v >> 8) & 0xff)
+}
+
+fn putU32(b: mut &[]byte, off: int, v: u32) {
+    b[off]     = byte(v & 0xff)
+    b[off + 1] = byte((v >> 8) & 0xff)
+    b[off + 2] = byte((v >> 16) & 0xff)
+    b[off + 3] = byte((v >> 24) & 0xff)
+}
+
+fn getU16(b: &[byte], off: int): u16 {
+    return u16(b[off]) | (u16(b[off + 1]) << 8)
+}
+
+fn getU32(b: &[byte], off: int): u32 {
+    return u32(b[off]) | (u32(b[off + 1]) << 8) | (u32(b[off + 2]) << 16) | (u32(b[off + 3]) << 24)
+}
+
+fn cstrFrom(b: &[byte], off: int, maxLen: int): str {
+    var end = 0
+    while end < maxLen && off + end < len(b) && b[off + end] != 0 {
+        end += 1
+    }
+    if end == 0 { return "" }
+    var m = ffi.alloc(end)
+    for i in 0..end { m.set(i, b[off + i]) }
+    return ffi.bytes(m.ptr(), end)
+}
+
+fn readExact(c: &net.Conn, dst: mut &[]byte, want: int, w: Where): bool {
+    var got = 0
+    while got < want {
+        match c.readFor(mut &dst[got..want], 1500, w) {
+            Ok(n) {
+                if n <= 0 { return false }
+                got += n
+            }
+            Err(_) { return false }
+        }
+    }
+    return true
+}
+
+fn sendMsg(c: mut &AudioClient, op: u16, payload: &[byte], w: Where): bool {
+    c.seq = c.seq +% 1
+    var hdr: []byte = array(16, byte(0))
+    putU32(mut &hdr, 0, MAGIC)
+    putU16(mut &hdr, 4, VERSION)
+    putU16(mut &hdr, 6, op)
+    putU32(mut &hdr, 8, u32(len(payload)))
+    putU32(mut &hdr, 12, c.seq)
+    match c.conn.writeFor(&hdr, 1500, w) {
+        Ok(_) {}
+        Err(_) { return false }
+    }
+    if len(payload) > 0 {
+        match c.conn.writeFor(payload, 1500, w) {
+            Ok(_) {}
+            Err(_) { return false }
+        }
+    }
+    return true
+}
+
+fn recvMsg(c: &AudioClient, outOp: mut &u16, outPayload: mut &[]byte, w: Where): bool {
+    var hdr: []byte = array(16, byte(0))
+    if !readExact(&c.conn, mut &hdr, 16, w) { return false }
+    if getU32(&hdr, 0) != MAGIC || getU16(&hdr, 4) != VERSION { return false }
+    outOp = getU16(&hdr, 6)
+    let plen = int(getU32(&hdr, 8))
+    if plen < 0 || plen > 65536 { return false }
+    outPayload = array(plen, byte(0))
+    if plen > 0 {
+        if !readExact(&c.conn, mut &outPayload, plen, w) { return false }
+    }
+    return true
+}
+
+fn hexVal(ch: byte): int {
+    if ch >= byte('0') && ch <= byte('9') { return int(ch - byte('0')) }
+    if ch >= byte('a') && ch <= byte('f') { return int(ch - byte('a')) + 10 }
+    if ch >= byte('A') && ch <= byte('F') { return int(ch - byte('A')) + 10 }
+    return -1
+}
+
+pub fn connect(sockPath: &str, tokenPath: &str, appName: &str, w: Where): Result[AudioClient, str] {
+    let conn = match net.connectUnixFor(sockPath, 1500, w) {
+        Ok(c) { c }
+        Err(_) { return Err("lexaudio: connect failed") }
+    }
+    var cl = AudioClient{ conn: conn, seq: 0 }
+    var req: []byte = array(72, byte(0))
+    var hasTok = false
+    if len(tokenPath) > 0 {
+        var rawStr = ""
+        var gotRaw = false
+        if len(tokenPath) >= 68 && tokenPath[0] == byte('h') && tokenPath[1] == byte('e') &&
+           tokenPath[2] == byte('x') && tokenPath[3] == byte(':') {
+            rawStr = tokenPath[4..len(tokenPath)].clone()
+            gotRaw = true
+        } else if readFile(tokenPath, mut &rawStr) == 0 {
+            gotRaw = true
+        }
+        if gotRaw {
+            let raw = rawStr.bytes()
+            if len(raw) >= 64 {
+                var okHex = true
+                for i in 0..64 {
+                    if hexVal(raw[i]) < 0 { okHex = false; break }
+                }
+                if okHex {
+                    for i in 0..32 {
+                        req[i] = byte((hexVal(raw[i * 2]) << 4) | hexVal(raw[i * 2 + 1]))
+                    }
+                    hasTok = true
+                }
+            }
+            if !hasTok && len(raw) >= 32 {
+                for i in 0..32 { req[i] = raw[i] }
+                hasTok = true
+            }
+        }
+    }
+    let ab = appName.bytes()
+    let an = if len(ab) > 31 { 31 } else { len(ab) }
+    for i in 0..an { req[32 + i] = ab[i] }
+    putU32(mut &req, 64, ROLE_MEDIA)
+    putU32(mut &req, 68, if hasTok { 1 } else { 0 })
+    if !sendMsg(mut &cl, OP_HELLO, &req, w) { return Err("lexaudio: hello send failed") }
+    var rop: u16 = 0
+    var rpay: []byte = []
+    if !recvMsg(&cl, mut &rop, mut &rpay, w) || rop != OP_REPLY_OK {
+        return Err("lexaudio: hello rejected")
+    }
+    return Ok(cl)
+}
+
+pub fn (c: mut &AudioClient) getState(w: Where): Result[AudioState, str] {
+    var empty: []byte = []
+    if !sendMsg(c, OP_GET_STATE, &empty, w) { return Err("lexaudio: send failed") }
+    var rop: u16 = 0
+    var pay: []byte = []
+    if !recvMsg(c, mut &rop, mut &pay, w) || rop != OP_STATE_SNAP || len(pay) < 48 {
+        return Err("lexaudio: bad state snap")
+    }
+    var devs: []AudioDev = []
+    var devCount = int(getU16(&pay, 26))
+    var stCount  = int(getU16(&pay, 28))
+    if devCount > 16 { devCount = 16 }
+    if stCount > 32 { stCount = 32 }
+    // struct lexaudio_state_snap: devs[] starts at +48, each 76 bytes; streams[] after 16*76 = +1264, each 72 bytes
+    let devsBase = 48
+    for i in 0..devCount {
+        let o = devsBase + i * 76
+        if o + 76 > len(pay) { break }
+        append(mut &devs, AudioDev{
+            devId: getU32(&pay, o),
+            kind: getU32(&pay, o + 4),
+            directions: getU32(&pay, o + 8),
+            sampleRate: getU32(&pay, o + 12),
+            volumePct: int(getU32(&pay, o + 20) / 100),
+            muted: pay[o + 24] != 0,
+            plugged: pay[o + 25] != 0,
+            running: pay[o + 26] != 0,
+            isDefault: pay[o + 27] != 0,
+            name: cstrFrom(&pay, o + 28, 48),
+        })
+    }
+    var streams: []AudioStreamInfo = []
+    let stBase = devsBase + 16 * 76
+    for i in 0..stCount {
+        let o = stBase + i * 72
+        if o + 72 > len(pay) { break }
+        append(mut &streams, AudioStreamInfo{
+            streamId: getU32(&pay, o),
+            pid: getU32(&pay, o + 4),
+            devId: getU32(&pay, o + 12),
+            direction: getU32(&pay, o + 16),
+            role: getU32(&pay, o + 20),
+            volumePct: int(getU32(&pay, o + 28) / 100),
+            peakL: int(getU16(&pay, o + 32)),
+            peakR: int(getU16(&pay, o + 34)),
+            muted: pay[o + 36] != 0,
+            state: int(pay[o + 37]),
+            qosClass: int(pay[o + 38]),
+            sandboxed: int(pay[o + 39]),
+            appName: cstrFrom(&pay, o + 40, 32),
+        })
+    }
+    return Ok(AudioState{
+        masterOutPct: int(getU32(&pay, 0) / 100),
+        masterInPct: int(getU32(&pay, 4) / 100),
+        defaultSinkId: getU32(&pay, 8),
+        defaultSourceId: getU32(&pay, 12),
+        masterOutMute: pay[16] != 0,
+        masterInMute: pay[17] != 0,
+        micKill: pay[18] != 0,
+        dnd: pay[19] != 0,
+        captureActive: pay[20] != 0,
+        hwActive: pay[21] != 0,
+        masterPeakL: int(getU16(&pay, 22)),
+        masterPeakR: int(getU16(&pay, 24)),
+        devs: devs,
+        streams: streams,
+    })
+}
+
+pub fn (c: mut &AudioClient) setVolume(targetKind: u32, targetId: u32, pct: int, w: Where): bool {
+    var clamped = pct
+    if clamped < 0 { clamped = 0 }
+    if clamped > 100 { clamped = 100 }
+    var req: []byte = array(12, byte(0))
+    putU32(mut &req, 0, targetKind)
+    putU32(mut &req, 4, targetId)
+    putU32(mut &req, 8, u32(clamped * 100))
+    if !sendMsg(c, OP_SET_VOLUME, &req, w) { return false }
+    var rop: u16 = 0
+    var pay: []byte = []
+    return recvMsg(c, mut &rop, mut &pay, w) && rop == OP_REPLY_OK
+}
+
+pub fn (c: mut &AudioClient) setMute(targetKind: u32, targetId: u32, muted: bool, w: Where): bool {
+    var req: []byte = array(12, byte(0))
+    putU32(mut &req, 0, targetKind)
+    putU32(mut &req, 4, targetId)
+    putU32(mut &req, 8, if muted { 1 } else { 0 })
+    if !sendMsg(c, OP_SET_MUTE, &req, w) { return false }
+    var rop: u16 = 0
+    var pay: []byte = []
+    return recvMsg(c, mut &rop, mut &pay, w) && rop == OP_REPLY_OK
+}
+
+pub fn (c: mut &AudioClient) setDnd(on: bool, w: Where): bool {
+    var req: []byte = array(4, byte(0))
+    putU32(mut &req, 0, if on { 1 } else { 0 })
+    if !sendMsg(c, OP_SET_DND, &req, w) { return false }
+    var rop: u16 = 0
+    var pay: []byte = []
+    return recvMsg(c, mut &rop, mut &pay, w) && rop == OP_REPLY_OK
+}
+
+pub fn (c: mut &AudioClient) setDefaultSink(devId: u32, w: Where): bool {
+    var req: []byte = array(12, byte(0))
+    putU32(mut &req, 0, TGT_MASTER_OUT)
+    putU32(mut &req, 4, devId)
+    putU32(mut &req, 8, 0)
+    if !sendMsg(c, OP_SET_DEFAULT_DEV, &req, w) { return false }
+    var rop: u16 = 0
+    var pay: []byte = []
+    return recvMsg(c, mut &rop, mut &pay, w) && rop == OP_REPLY_OK
+}
+
+pub fn (c: mut &AudioClient) close() {
+    let _ = c.conn.closeWrite()
+}

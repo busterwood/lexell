@@ -1208,14 +1208,65 @@ static int run_session(const struct passwd_entry *pw,
 
     char tok_path[192];
     char sock_path[192];
+    char aud_tok_path[192];
+    char aud_sock_path[192];
+    char aud_hex_tok[65];
     snprintf(tok_path, sizeof(tok_path), "%s/lexui.token", runtime_dir);
     snprintf(sock_path, sizeof(sock_path), "%s/lexui.sock", runtime_dir);
+    snprintf(aud_tok_path, sizeof(aud_tok_path), "%s/lexaudio.token", runtime_dir);
+    snprintf(aud_sock_path, sizeof(aud_sock_path), "%s/lexaudio.sock", runtime_dir);
     (void)unlink(sock_path);
+    (void)unlink(aud_sock_path);
 
     if (write_token_file(tok_path, hex_tok, pw->uid, pw->gid) != 0) {
         fprintf(stderr, "[lexlogin] failed to write %s: errno=%d\n", tok_path, errno);
         secure_wipe(hex_tok, sizeof(hex_tok));
         return 1;
+    }
+
+    int have_aud_tok = 0;
+    int have_aud_admin = 0;
+    char aud_admin_hex[65];
+    char env_aadmin[128];
+    memset(aud_hex_tok, 0, sizeof(aud_hex_tok));
+    memset(aud_admin_hex, 0, sizeof(aud_admin_hex));
+    env_aadmin[0] = '\0';
+    if (read_random_bytes(raw_tok, sizeof(raw_tok)) == 0) {
+        hex_encode(raw_tok, sizeof(raw_tok), aud_hex_tok);
+        secure_wipe(raw_tok, sizeof(raw_tok));
+        if (write_token_file(aud_tok_path, aud_hex_tok, pw->uid, pw->gid) == 0) {
+            have_aud_tok = 1;
+        }
+    }
+    if (read_random_bytes(raw_tok, sizeof(raw_tok)) == 0) {
+        hex_encode(raw_tok, sizeof(raw_tok), aud_admin_hex);
+        secure_wipe(raw_tok, sizeof(raw_tok));
+        snprintf(env_aadmin, sizeof(env_aadmin), "LEXAUDIO_ADMIN_TOKEN=%s", aud_admin_hex);
+        have_aud_admin = 1;
+    }
+
+    /* Spawn privilege-separated session lexaudiod (unprivileged session UID/GID) */
+    pid_t aud_pid = -1;
+    char aud_bin[256];
+    resolve_exec_path(aud_bin, sizeof(aud_bin), "/mnt/usr/bin/lexaudiod", "/usr/bin/lexaudiod");
+    if (have_aud_tok && access(aud_bin, X_OK) == 0) {
+        aud_pid = fork();
+        if (aud_pid == 0) {
+            signal(SIGTERM, SIG_DFL);
+            signal(SIGINT, SIG_DFL);
+            signal(SIGPIPE, SIG_DFL);
+            if (pw->gid > 0 && setgid(pw->gid) != 0) _exit(126);
+            if (pw->uid > 0 && setuid(pw->uid) != 0) _exit(126);
+            for (int fd = 3; fd < 64; fd++) (void)close(fd);
+            char *a_argv[] = { aud_bin, "--socket", aud_sock_path, "--token-file", aud_tok_path, NULL };
+            char *a_envp[] = {
+                "PATH=/mnt/usr/bin:/mnt/bin:/usr/bin:/bin",
+                have_aud_admin ? env_aadmin : NULL,
+                NULL
+            };
+            execve(aud_bin, a_argv, a_envp);
+            _exit(127);
+        }
     }
 
     char host_bin[256];
@@ -1230,13 +1281,15 @@ static int run_session(const struct passwd_entry *pw,
     snprintf(gid_str, sizeof(gid_str), "%u", pw->gid);
 
     char env_user[128], env_home[320], env_shell[280], env_xdg[160];
-    char env_sock[224], env_tok[128];
+    char env_sock[224], env_tok[128], env_asock[224], env_atok[224];
     snprintf(env_user,  sizeof(env_user),  "USER=%s", pw->name);
     snprintf(env_home,  sizeof(env_home),  "HOME=%s", home_dir);
     snprintf(env_shell, sizeof(env_shell), "SHELL=%s", shell_path);
     snprintf(env_xdg,   sizeof(env_xdg),   "XDG_RUNTIME_DIR=%s", runtime_dir);
     snprintf(env_sock,  sizeof(env_sock),  "LEXUI_SOCKET=%s", sock_path);
     snprintf(env_tok,   sizeof(env_tok),   "LEXUI_TOKEN=%s", hex_tok);
+    snprintf(env_asock, sizeof(env_asock), "LEXAUDIO_SOCKET=%s", aud_sock_path);
+    snprintf(env_atok,  sizeof(env_atok),  "LEXAUDIO_TOKEN_FILE=%s", aud_tok_path);
 
     char *argv_child[14];
     int ai = 0;
@@ -1260,17 +1313,26 @@ static int run_session(const struct passwd_entry *pw,
         env_xdg,
         env_sock,
         env_tok,
+        env_asock,
+        env_atok,
         "PATH=/mnt/usr/bin:/mnt/bin:/usr/bin:/bin",
         "LXL_LIB=/mnt/usr/lib/lexell/lib",
         "TERM=xterm-256color",
+        have_aud_admin ? env_aadmin : NULL,
         NULL
     };
 
     int auth_sv[2] = {-1, -1};
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, auth_sv) != 0) {
         fprintf(stderr, "[lexlogin] socketpair failed: errno=%d\n", errno);
+        if (aud_pid > 0) { (void)kill(aud_pid, SIGTERM); (void)waitpid(aud_pid, NULL, 0); }
         (void)unlink(tok_path);
+        (void)unlink(aud_sock_path);
+        (void)unlink(aud_tok_path);
         secure_wipe(hex_tok, sizeof(hex_tok));
+        secure_wipe(aud_hex_tok, sizeof(aud_hex_tok));
+        secure_wipe(aud_admin_hex, sizeof(aud_admin_hex));
+        secure_wipe(env_aadmin, sizeof(env_aadmin));
         secure_wipe(env_tok, sizeof(env_tok));
         return 1;
     }
@@ -1283,8 +1345,14 @@ static int run_session(const struct passwd_entry *pw,
         fprintf(stderr, "[lexlogin] fork failed: errno=%d\n", errno);
         close(auth_sv[0]);
         close(auth_sv[1]);
+        if (aud_pid > 0) { (void)kill(aud_pid, SIGTERM); (void)waitpid(aud_pid, NULL, 0); }
         (void)unlink(tok_path);
+        (void)unlink(aud_sock_path);
+        (void)unlink(aud_tok_path);
         secure_wipe(hex_tok, sizeof(hex_tok));
+        secure_wipe(aud_hex_tok, sizeof(aud_hex_tok));
+        secure_wipe(aud_admin_hex, sizeof(aud_admin_hex));
+        secure_wipe(env_aadmin, sizeof(env_aadmin));
         secure_wipe(env_tok, sizeof(env_tok));
         return 1;
     }
@@ -1373,9 +1441,25 @@ static int run_session(const struct passwd_entry *pw,
     secure_wipe(&broker, sizeof(broker));
     g_child_pid = -1;
 
+    if (aud_pid > 0) {
+        (void)kill(aud_pid, SIGTERM);
+        int astat = 0;
+        bool reaped = false;
+        for (int w = 0; w < 40; w++) {
+            if (waitpid(aud_pid, &astat, WNOHANG) == aud_pid) { reaped = true; break; }
+            sleep_ms_interruptible(25);
+        }
+        if (!reaped) {
+            (void)kill(aud_pid, SIGKILL);
+            (void)waitpid(aud_pid, &astat, 0);
+        }
+    }
     (void)unlink(sock_path);
     (void)unlink(tok_path);
+    (void)unlink(aud_sock_path);
+    (void)unlink(aud_tok_path);
     secure_wipe(hex_tok, sizeof(hex_tok));
+    secure_wipe(aud_hex_tok, sizeof(aud_hex_tok));
     secure_wipe(env_tok, sizeof(env_tok));
     fprintf(stderr, "[lexlogin] cleaned up session runtime uid=%u\n", pw->uid);
     fflush(stderr);

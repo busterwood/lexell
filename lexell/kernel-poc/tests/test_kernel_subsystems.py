@@ -27,6 +27,7 @@ import "./lexring"
 import "./pipe"
 import "./ring"
 import "./tcb"
+import "./cold"
 import "./uart"
 import "./wlm"
 import "./sched"
@@ -354,6 +355,7 @@ pub fn runStep17ShmPin(
 }
 
 fn runStep17Impl(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
+    let coldVa = core0.coldVa
     var fsPool = pmm.FramePool.init(core0.pool.bumpNext, core0.pool.bumpEnd)
     fsPool.enableCow(pm)
     if fsPool.refBase == 0 { return 1700 }
@@ -469,20 +471,20 @@ fn runStep17Impl(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
     if bres != 0 { return bres }
 
     core0.hasSerial = false
-    core0.fb.ready = false
-    core0.interactiveMode = false
-    core0.ttyRxHead = 0
-    core0.ttyRxTail = 0
-    core0.ttyLineCount = 0
+    arch.virtSliceMut[cold.CoreColdState](coldVa, 1)[0].fb.ready = false
+    arch.virtSliceMut[cold.CoreColdState](coldVa, 1)[0].interactiveMode = false
+    arch.virtSliceMut[cold.CoreColdState](coldVa, 1)[0].ttyRxHead = u32(0)
+    arch.virtSliceMut[cold.CoreColdState](coldVa, 1)[0].ttyRxTail = u32(0)
+    arch.virtSliceMut[cold.CoreColdState](coldVa, 1)[0].ttyLineCount = u32(0)
     for i in 0..300 {
         sched.injectTtyByte(core0, pm, byte('a'))
     }
-    if (core0.ttyRxTail -% core0.ttyRxHead) != 255 { return 1725 }
+    if (arch.virtSliceMut[cold.CoreColdState](coldVa, 1)[0].ttyRxTail -% arch.virtSliceMut[cold.CoreColdState](coldVa, 1)[0].ttyRxHead) != 255 { return 1725 }
     sched.injectTtyByte(core0, pm, byte(0x7f))
-    if (core0.ttyRxTail -% core0.ttyRxHead) != 254 { return 1726 }
-    core0.ttyRxHead = 0
-    core0.ttyRxTail = 0
-    core0.ttyLineCount = 0
+    if (arch.virtSliceMut[cold.CoreColdState](coldVa, 1)[0].ttyRxTail -% arch.virtSliceMut[cold.CoreColdState](coldVa, 1)[0].ttyRxHead) != 254 { return 1726 }
+    arch.virtSliceMut[cold.CoreColdState](coldVa, 1)[0].ttyRxHead = u32(0)
+    arch.virtSliceMut[cold.CoreColdState](coldVa, 1)[0].ttyRxTail = u32(0)
+    arch.virtSliceMut[cold.CoreColdState](coldVa, 1)[0].ttyLineCount = u32(0)
     core0.hasSerial = true
 
     if fsPool.livePages() != liveBefore { return 1710 }
@@ -505,6 +507,8 @@ fn runSteps1to4(
 ): i32 {
     if step == 1 {
         // Stage 3: PMM + 4-level VM + real static ELF64 loader
+        cold.bindPipeQueues(core0)
+        cold.bindPipeQueues(core1)
         core0.coreId       = 0
         core0.hasSerial    = true
         core0.activeIdx    = 0xff
@@ -639,20 +643,20 @@ fn runSteps1to4(
         let p1 = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 202 } }
         initQueueDescriptors(pm, p0)
 
-        core0.blkQueue.initFromHandoff(p0, p1, db0Va, 0)
+        arch.virtSliceMut[cold.CoreColdState](core0.coldVa, 1)[0].blkQueue.initFromHandoff(p0, p1, db0Va, 0)
         core0.tcbs()[3].state = tcb.TaskState.Waiting
         core0.tcbs()[3].cont  = tcb.SyscallCont.WaitVirtioBlk{physDst: STAGE4_DATA_PHYS, len: 4096}
 
         let waiter = virtio_blk.IoWaiter.PosixTcb{tcbIdx: 3, byteLen: 4096, enclave: wlm.EnclaveTag.defaultInteractive()}
-        if !core0.blkQueue.trySubmit4k(pm, false, 17, STAGE4_DATA_PHYS, waiter, wlm.EnclaveTag.defaultInteractive()) {
+        if !arch.virtSliceMut[cold.CoreColdState](core0.coldVa, 1)[0].blkQueue.trySubmit4k(pm, false, 17, STAGE4_DATA_PHYS, waiter, wlm.EnclaveTag.defaultInteractive()) {
             return 203
         }
-        if !core0.blkQueue.pendingDoorbell { return 204 }
-        if core0.blkQueue.availIdx != 1 { return 205 }
-        if core0.blkQueue.freeSlotMask != 0xffff_fffe { return 206 }
+        if !arch.virtSliceMut[cold.CoreColdState](core0.coldVa, 1)[0].blkQueue.pendingDoorbell { return 204 }
+        if arch.virtSliceMut[cold.CoreColdState](core0.coldVa, 1)[0].blkQueue.availIdx != 1 { return 205 }
+        if arch.virtSliceMut[cold.CoreColdState](core0.coldVa, 1)[0].blkQueue.freeSlotMask != 0xffff_fffe { return 206 }
 
-        core0.blkQueue.flushDoorbellIfNeeded()
-        if core0.blkQueue.pendingDoorbell { return 207 }
+        arch.virtSliceMut[cold.CoreColdState](core0.coldVa, 1)[0].blkQueue.flushDoorbellIfNeeded()
+        if arch.virtSliceMut[cold.CoreColdState](core0.coldVa, 1)[0].blkQueue.pendingDoorbell { return 207 }
 
         rep[REPORT_VQ0_P0] = p0
         rep[REPORT_VQ0_P1] = p1
@@ -663,8 +667,8 @@ fn runSteps1to4(
         // Stage 4b: VirtIO-Blk completion wakes TCB 3 onto readyRing with rax == 4096
         sched.completeVirtioUsedRing(core0, r01, pm)
 
-        if core0.blkQueue.lastUsedIdx != 1 { return 301 }
-        if core0.blkQueue.freeSlotMask != 0xffff_ffff { return 302 }
+        if arch.virtSliceMut[cold.CoreColdState](core0.coldVa, 1)[0].blkQueue.lastUsedIdx != 1 { return 301 }
+        if arch.virtSliceMut[cold.CoreColdState](core0.coldVa, 1)[0].blkQueue.freeSlotMask != 0xffff_ffff { return 302 }
         if core0.tcbs()[3].regs.rax != 4096 { return 303 }
         match core0.tcbs()[3].cont {
             tcb.SyscallCont.None {}
@@ -691,7 +695,7 @@ fn runSteps1to4(
         let q1P0 = match core1.pool.allocZeroed(pm) { Some(p) { p } None { return 402 } }
         let q1P1 = match core1.pool.allocZeroed(pm) { Some(p) { p } None { return 403 } }
         initQueueDescriptors(pm, q1P0)
-        core1.blkQueue.initFromHandoff(q1P0, q1P1, db1Va, 1)
+        arch.virtSliceMut[cold.CoreColdState](core1.coldVa, 1)[0].blkQueue.initFromHandoff(q1P0, q1P1, db1Va, 1)
         core1.defaultPipeHandle = packedPipe0
 
         let workerCr3 = match vm.newUserPml4(mut &core1.pool, pm, KERNEL_CR3_PHYS) {
@@ -740,9 +744,9 @@ fn runSteps1to4(
         }
         arch.storeReleaseU32(mut &ctrl[0].sqTail, 1)
 
-        let _w0 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive())
+        let _w0 = lexring.drainNativeSq(mut &core1.nativeRing, mut &arch.virtSliceMut[cold.CoreColdState](core1.coldVa, 1)[0].blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive())
         if ctrl[0].sqHead != 1 { return 415 }
-        if core1.blkQueue.availIdx != 1 { return 416 }
+        if arch.virtSliceMut[cold.CoreColdState](core1.coldVa, 1)[0].blkQueue.availIdx != 1 { return 416 }
 
         rep[REPORT_VQ1_P0]     = q1P0
         rep[REPORT_VQ1_P1]     = q1P1
@@ -840,7 +844,7 @@ fn runStep6(
         }
         sqT = sqT +% 1
         arch.storeReleaseU32(mut &ctrl[0].sqTail, sqT)
-        let _w1 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive())
+        let _w1 = lexring.drainNativeSq(mut &core1.nativeRing, mut &arch.virtSliceMut[cold.CoreColdState](core1.coldVa, 1)[0].blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive())
 
         // Core 0 pops OP_PIPE_WRITE from r10 -> direct rendezvous into POSIX_READER_PHYS
         let wMsg = match r10.tryPop() { Some(m) { m } None { return 607 } }
@@ -883,7 +887,7 @@ fn runStep6(
         }
         sqT = sqT +% 1
         arch.storeReleaseU32(mut &ctrl[0].sqTail, sqT)
-        let _w2 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive())
+        let _w2 = lexring.drainNativeSq(mut &core1.nativeRing, mut &arch.virtSliceMut[cold.CoreColdState](core1.coldVa, 1)[0].blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive())
 
         let wMsg2 = match r10.tryPop() { Some(m) { m } None { return 616 } }
         var woken2: u32 = 0
@@ -920,7 +924,7 @@ fn runStep6(
             }
             sqT = sqT +% 1
             arch.storeReleaseU32(mut &ctrl[0].sqTail, sqT)
-            let _w3 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive())
+            let _w3 = lexring.drainNativeSq(mut &core1.nativeRing, mut &arch.virtSliceMut[cold.CoreColdState](core1.coldVa, 1)[0].blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive())
 
             let wm = match r10.tryPop() { Some(m) { m } None { return 623 } }
             var wb: u32 = 0
@@ -946,7 +950,7 @@ fn runStep6(
         }
         sqT = sqT +% 1
         arch.storeReleaseU32(mut &ctrl[0].sqTail, sqT)
-        let _w4 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive())
+        let _w4 = lexring.drainNativeSq(mut &core1.nativeRing, mut &arch.virtSliceMut[cold.CoreColdState](core1.coldVa, 1)[0].blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive())
 
         let wm17 = match r10.tryPop() { Some(m) { m } None { return 627 } }
         var wb17: u32 = 0
@@ -993,7 +997,7 @@ fn runStep6(
         }
         sqT = sqT +% 1
         arch.storeReleaseU32(mut &ctrl[0].sqTail, sqT)
-        let _w5 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive())
+        let _w5 = lexring.drainNativeSq(mut &core1.nativeRing, mut &arch.virtSliceMut[cold.CoreColdState](core1.coldVa, 1)[0].blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive())
 
         let badMsg = match r10.tryPop() { Some(m) { m } None { return 638 } }
         var wbBad: u32 = 0
@@ -1025,7 +1029,7 @@ fn runStep6(
         }
         sqT = sqT +% 1
         arch.storeReleaseU32(mut &ctrl[0].sqTail, sqT)
-        let _w6 = lexring.drainNativeSq(mut &core1.nativeRing, mut &core1.blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive())
+        let _w6 = lexring.drainNativeSq(mut &core1.nativeRing, mut &arch.virtSliceMut[cold.CoreColdState](core1.coldVa, 1)[0].blkQueue, r10, pm, wlm.EnclaveTag.defaultInteractive())
 
         let eofMsg = match r10.tryPop() { Some(m) { m } None { return 644 } }
         if eofMsg.opcode != ring.OP_PIPE_EOF { return 645 }
@@ -1301,35 +1305,35 @@ fn runSteps9to16(
         let hqP0 = match core1.pool.allocZeroed(pm) { Some(p) { p } None { return 1102 } }
         let hqP1 = match core1.pool.allocZeroed(pm) { Some(p) { p } None { return 1103 } }
         initQueueDescriptors(pm, hqP0)
-        core1.blkQueue.initFromHandoff(hqP0, hqP1, db1Va, 1)
+        arch.virtSliceMut[cold.CoreColdState](core1.coldVa, 1)[0].blkQueue.initFromHandoff(hqP0, hqP1, db1Va, 1)
         let batchEnc = wlm.EnclaveTag{qosClass: wlm.QOS_BATCH_BG, flags: 0, deadlineTicks: 0}
         let slaEnc   = wlm.EnclaveTag{qosClass: wlm.QOS_LATENCY_SLA, flags: 0, deadlineTicks: 5}
 
         for k in 0..24 {
             let w = virtio_blk.IoWaiter.PosixTcb{tcbIdx: u16(k), byteLen: 4096, enclave: batchEnc}
-            if !core1.blkQueue.trySubmit4k(pm, true, u64(k * 8), STAGE4_DATA_PHYS, w, batchEnc) {
+            if !arch.virtSliceMut[cold.CoreColdState](core1.coldVa, 1)[0].blkQueue.trySubmit4k(pm, true, u64(k * 8), STAGE4_DATA_PHYS, w, batchEnc) {
                 return 1104
             }
         }
-        if core1.blkQueue.batchDeferredCount != 0 { return 1105 }
+        if arch.virtSliceMut[cold.CoreColdState](core1.coldVa, 1)[0].blkQueue.batchDeferredCount != 0 { return 1105 }
         // 25th QOS_BATCH_BG request must be deferred to preserve 8 headroom slots
         let w25 = virtio_blk.IoWaiter.PosixTcb{tcbIdx: 24, byteLen: 4096, enclave: batchEnc}
-        if core1.blkQueue.trySubmit4k(pm, true, 192, STAGE4_DATA_PHYS, w25, batchEnc) {
+        if arch.virtSliceMut[cold.CoreColdState](core1.coldVa, 1)[0].blkQueue.trySubmit4k(pm, true, 192, STAGE4_DATA_PHYS, w25, batchEnc) {
             return 1106
         }
-        if core1.blkQueue.batchDeferredCount != 1 { return 1107 }
+        if arch.virtSliceMut[cold.CoreColdState](core1.coldVa, 1)[0].blkQueue.batchDeferredCount != 1 { return 1107 }
 
         // 8 QOS_LATENCY_SLA requests must succeed into the 8 reserved slots (24..31)
         for k in 0..8 {
             let ws = virtio_blk.IoWaiter.PosixTcb{tcbIdx: u16(24 + k), byteLen: 4096, enclave: slaEnc}
-            if !core1.blkQueue.trySubmit4k(pm, false, u64((24 + k) * 8), STAGE4_DATA_PHYS, ws, slaEnc) {
+            if !arch.virtSliceMut[cold.CoreColdState](core1.coldVa, 1)[0].blkQueue.trySubmit4k(pm, false, u64((24 + k) * 8), STAGE4_DATA_PHYS, ws, slaEnc) {
                 return 1108
             }
         }
-        if core1.blkQueue.freeSlotMask != 0 { return 1109 }
+        if arch.virtSliceMut[cold.CoreColdState](core1.coldVa, 1)[0].blkQueue.freeSlotMask != 0 { return 1109 }
         // 9th QOS_LATENCY_SLA fails because all 32 slots are genuinely full
         let ws9 = virtio_blk.IoWaiter.PosixTcb{tcbIdx: 32, byteLen: 4096, enclave: slaEnc}
-        if core1.blkQueue.trySubmit4k(pm, false, 256, STAGE4_DATA_PHYS, ws9, slaEnc) {
+        if arch.virtSliceMut[cold.CoreColdState](core1.coldVa, 1)[0].blkQueue.trySubmit4k(pm, false, 256, STAGE4_DATA_PHYS, ws9, slaEnc) {
             return 1110
         }
 
@@ -1506,7 +1510,7 @@ fn runSteps9to16(
         }
         if ps2.hasData(&ps2r) { return 1407 }
 
-        var fbInst = core0.fb
+        var fbInst = arch.virtSliceMut[cold.CoreColdState](core0.coldVa, 1)[0].fb
         if fb.glyphRow(byte(' '), 0) != 0x00 { return 1420 }
         if fb.glyphRow(byte('A'), 0) != 0x18 { return 1421 }
         if fb.glyphRow(byte('A'), 4) != 0x7e { return 1422 }
@@ -1574,22 +1578,22 @@ fn runSteps9to16(
 
         // Test revokeDmaFrameIfOwned unmaps SLPT entry and clears dmaFramePhys slot
         iom.aw = 2
-        core0.vfio.initEmpty()
+        arch.virtSliceMut[cold.CoreColdState](core0.coldVa, 1)[0].vfio.initEmpty()
         let vRoot = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 1512 } }
         let dFrame = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 1513 } }
         if !iom.mapSlptPage(mut &core0.pool, pm, vRoot, 0x1000_0000, dFrame, true) { return 1514 }
-        core0.vfio.devs[0].inUse = true
-        core0.vfio.devs[0].ownerTcbIdx = 3
-        core0.vfio.devs[0].dmaIovaBase = 0x1000_0000
-        core0.vfio.devs[0].dmaPages = 1
-        core0.vfio.devs[0].slptRootPhys = vRoot
-        core0.vfio.devs[0].dmaFramePhys[0] = dFrame
-        vfio.revokeDmaFrameIfOwned(mut &core0.vfio, mut &iom, pm, 3, dFrame)
-        if core0.vfio.devs[0].dmaFramePhys[0] != 0 { return 1515 }
+        arch.virtSliceMut[cold.CoreColdState](core0.coldVa, 1)[0].vfio.devs[0].inUse = true
+        arch.virtSliceMut[cold.CoreColdState](core0.coldVa, 1)[0].vfio.devs[0].ownerTcbIdx = byte(3)
+        arch.virtSliceMut[cold.CoreColdState](core0.coldVa, 1)[0].vfio.devs[0].dmaIovaBase = u64(0x1000_0000)
+        arch.virtSliceMut[cold.CoreColdState](core0.coldVa, 1)[0].vfio.devs[0].dmaPages = u16(1)
+        arch.virtSliceMut[cold.CoreColdState](core0.coldVa, 1)[0].vfio.devs[0].slptRootPhys = vRoot
+        arch.virtSliceMut[cold.CoreColdState](core0.coldVa, 1)[0].vfio.devs[0].dmaFramePhys[0] = dFrame
+        vfio.revokeDmaFrameIfOwned(mut &arch.virtSliceMut[cold.CoreColdState](core0.coldVa, 1)[0].vfio, mut &iom, pm, 3, dFrame)
+        if arch.virtSliceMut[cold.CoreColdState](core0.coldVa, 1)[0].vfio.devs[0].dmaFramePhys[0] != 0 { return 1515 }
         if iom.unmapSlptPage(pm, vRoot, 0x1000_0000) { return 1516 }
         iom.freeSlptTables(mut &core0.pool, pm, vRoot)
         core0.pool.freeFrame(pm, dFrame)
-        core0.vfio.initEmpty()
+        arch.virtSliceMut[cold.CoreColdState](core0.coldVa, 1)[0].vfio.initEmpty()
         if core0.pool.livePages() != baseline { return 1517 }
         return 0
     }
@@ -1638,15 +1642,15 @@ fn runSteps9to16(
         if !hasIvrs || !hasVfio { return 1604 }
 
         // Check bindIrq rejects targetCore >= cpuCount with -EINVAL (-22)
-        core0.vfio.initEmpty()
-        core0.vfio.cpuCount = 2
-        core0.vfio.devs[0].inUse = true
-        core0.vfio.devs[0].ownerTcbIdx = 0
-        core0.vfio.devs[0].generation = 1
-        core0.vfio.devs[0].hasMsix = true
-        core0.vfio.devs[0].msixCapOff = 0x50
-        let badRes = core0.vfio.bindIrq(mut &core0.pool, pm, mut &ac, KERNEL_CR3_PHYS, pm.hhdmBase, 0, 0x0001_0000, (u64(2) << 16), 0x1234)
-        core0.vfio.initEmpty()
+        arch.virtSliceMut[cold.CoreColdState](core0.coldVa, 1)[0].vfio.initEmpty()
+        arch.virtSliceMut[cold.CoreColdState](core0.coldVa, 1)[0].vfio.cpuCount = byte(2)
+        arch.virtSliceMut[cold.CoreColdState](core0.coldVa, 1)[0].vfio.devs[0].inUse = true
+        arch.virtSliceMut[cold.CoreColdState](core0.coldVa, 1)[0].vfio.devs[0].ownerTcbIdx = byte(0)
+        arch.virtSliceMut[cold.CoreColdState](core0.coldVa, 1)[0].vfio.devs[0].generation = u16(1)
+        arch.virtSliceMut[cold.CoreColdState](core0.coldVa, 1)[0].vfio.devs[0].hasMsix = true
+        arch.virtSliceMut[cold.CoreColdState](core0.coldVa, 1)[0].vfio.devs[0].msixCapOff = byte(0x50)
+        let badRes = arch.virtSliceMut[cold.CoreColdState](core0.coldVa, 1)[0].vfio.bindIrq(mut &core0.pool, pm, mut &ac, KERNEL_CR3_PHYS, pm.hhdmBase, 0, 0x0001_0000, (u64(2) << 16), 0x1234)
+        arch.virtSliceMut[cold.CoreColdState](core0.coldVa, 1)[0].vfio.initEmpty()
         if badRes != -22 { return 1605 }
         return 0
     }
@@ -1747,8 +1751,8 @@ fn runStep19Impl(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, rep: mut &[u64]
         core0.tcbs()[0].parentIdx = byte(0xff)
         core0.tcbs()[0].generation = u16(1)
         core0.tcbs()[0].utimeTicks = u32(250)
-        core0.tcbs()[0].brkBase = u64(0x400000)
-        core0.tcbs()[0].brkCurrent = u64(0x410000)
+        core0.tcbs()[0].mm.brkBase = u64(0x400000)
+        core0.tcbs()[0].mm.brkCurrent = u64(0x410000)
         core0.tcbs()[0].enclave = wlm.EnclaveTag.defaultInteractive()
         core0.tcbs()[0].niceVal = i32(0)
         core0.tcbs()[0].ioprioVal = u16(0)
@@ -1763,8 +1767,8 @@ fn runStep19Impl(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, rep: mut &[u64]
         core0.tcbs()[1].parentIdx = byte(0)
         core0.tcbs()[1].generation = u16(2)
         core0.tcbs()[1].utimeTicks = u32(140)
-        core0.tcbs()[1].brkBase = u64(0x500000)
-        core0.tcbs()[1].brkCurrent = u64(0x520000)
+        core0.tcbs()[1].mm.brkBase = u64(0x500000)
+        core0.tcbs()[1].mm.brkCurrent = u64(0x520000)
         core0.tcbs()[1].enclave = wlm.EnclaveTag{qosClass: wlm.QOS_LATENCY_SLA, flags: 0, deadlineTicks: 5}
         core0.tcbs()[1].niceVal = i32(0)
         core0.tcbs()[1].ioprioVal = u16(0)
@@ -1802,7 +1806,7 @@ fn runStep19Impl(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, rep: mut &[u64]
             Ok(_) {} Err(_) { return 1908 }
         }
         core0.tcbs()[0].regs.cr3 = dirCr3
-        core0.tcbs()[0].fds[5] = tcb.FdEntry{kind: tcb.FD_PROC_DIR, flags: 0, targetIdx: 0, offset: 0}
+        core0.tcbs()[0].fds[5] = tcb.makeSynthFd(0, tcb.SYNTH_PROC_DIR_BASE)
         let dRootLen = procfs.getdents(core0, pm, 0, 5, 0x400000, 4096)
         if dRootLen == 0 || dRootLen > 4096 { return 1909 }
         let dRootSlice = pm.sliceMut[byte](dirPhys, 4096)
@@ -1810,7 +1814,7 @@ fn runStep19Impl(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, rep: mut &[u64]
         let out = pm.sliceMut[byte](STAGE4_DATA_PHYS, 18432)
         for i in 0..18432 { out[i] = 0 }
         for i in 0..int(dRootLen) { out[13824 + i] = dRootSlice[i] }
-        core0.tcbs()[0].fds[5] = tcb.FdEntry{kind: tcb.FD_PROC_DIR, flags: 0, targetIdx: 2, offset: 0}
+        core0.tcbs()[0].fds[5] = tcb.makeSynthFd(0, tcb.SYNTH_PROC_DIR_BASE | 2)
         let dPidLen = procfs.getdents(core0, pm, 0, 5, 0x400000, 4096)
         if dPidLen == 0 || dPidLen > 1024 { return 1910 }
         for i in 0..int(dPidLen) { out[15360 + i] = dRootSlice[i] }
@@ -1955,43 +1959,45 @@ fn runStep21(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, kernelCr3Phys: u64)
 }
 
 fn runStep22(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, kernelCr3Phys: u64): i32 {
-    // H1B Host: Tcb 256-FD overflow frame alloc/clone/free + EpollInst 256-watch frame zero-leak
+    // H1B Host: Unified 2-tier FD table (inline 0..31 -> TgidFdTable >= 32) clone/demote/free + EpollInst 256-watch zero-leak
     let baseLive = core0.pool.livePages()
-    core0.tcbs()[0].extraFdsPhys = u64(0)
-    core0.tcbs()[1].extraFdsPhys = u64(0)
+    core0.tcbs()[0].fdTableL0Phys = u64(0)
+    core0.tcbs()[0].fdMetaL0Phys  = u64(0)
+    core0.tcbs()[1].fdTableL0Phys = u64(0)
+    core0.tcbs()[1].fdMetaL0Phys  = u64(0)
     for f in 0..tcb.INLINE_FDS {
         core0.tcbs()[0].fds[f] = tcb.emptyFd()
         core0.tcbs()[1].fds[f] = tcb.emptyFd()
     }
 
     // 1. Inline FD (< 32) allocates 0 overflow frames
-    if !core0.setFd(pm, 0, 5, tcb.FdEntry{kind: tcb.FD_DEV_NULL, flags: 0, targetIdx: 0, offset: 0}) {
+    if !core0.setFd(pm, 0, 5, tcb.makeSynthFd(0, tcb.SYNTH_DEV_NULL)) {
         return 2201
     }
-    if core0.tcbs()[0].extraFdsPhys != 0 || core0.pool.livePages() != baseLive { return 2202 }
+    if core0.tcbs()[0].fdTableL0Phys != 0 || core0.pool.livePages() != baseLive { return 2202 }
     let _c5 = core0.setFd(pm, 0, 5, tcb.emptyFd())
 
-    // 2. Overflow FD (>= 32) allocates exactly 1 lazy 4 KiB frame
-    if !core0.setFd(pm, 0, 200, tcb.FdEntry{kind: tcb.FD_DEV_ZERO, flags: 2, targetIdx: 77, offset: 1234}) {
+    // 2. Overflow FD (>= 32) promotes directly to TgidFdTable (tL0 + mL0 + tL1[0] + mL1[0] = 4 frames)
+    if !core0.setFd(pm, 0, 200, tcb.FdEntry{kind: tcb.FD_SYNTH, flags: 2, targetIdx: 77, offset: 1234}) {
         return 2203
     }
-    if core0.tcbs()[0].extraFdsPhys == 0 || core0.pool.livePages() != baseLive + 1 { return 2204 }
+    if core0.tcbs()[0].fdTableL0Phys == 0 || core0.pool.livePages() != baseLive + 4 { return 2204 }
     let g200 = core0.getFd(pm, 0, 200)
-    if g200.kind != tcb.FD_DEV_ZERO || g200.targetIdx != 77 || g200.offset != 1234 { return 2205 }
+    if g200.kind != tcb.FD_SYNTH || g200.targetIdx != 77 || g200.offset != 1234 { return 2205 }
 
-    // 3. cloneExtraFds clones overflow frame + freeExtraFds frees cleanly
+    // 3. cloneExtraFds clones TgidFdTable + freeExtraFds frees cleanly
     if !core0.cloneExtraFds(pm, 1, 0) { return 2206 }
-    if core0.tcbs()[1].extraFdsPhys == 0 || core0.tcbs()[1].extraFdsPhys == core0.tcbs()[0].extraFdsPhys { return 2207 }
-    if core0.pool.livePages() != baseLive + 2 { return 2208 }
+    if core0.tcbs()[1].fdTableL0Phys == 0 || core0.tcbs()[1].fdTableL0Phys == core0.tcbs()[0].fdTableL0Phys { return 2207 }
+    if core0.pool.livePages() != baseLive + 8 { return 2208 }
     let c200 = core0.getFd(pm, 1, 200)
-    if c200.kind != tcb.FD_DEV_ZERO || c200.targetIdx != 77 || c200.offset != 1234 { return 2209 }
+    if c200.kind != tcb.FD_SYNTH || c200.targetIdx != 77 || c200.offset != 1234 { return 2209 }
     core0.freeExtraFds(pm, 1)
-    if core0.tcbs()[1].extraFdsPhys != 0 || core0.pool.livePages() != baseLive + 1 { return 2210 }
+    if core0.tcbs()[1].fdTableL0Phys != 0 || core0.pool.livePages() != baseLive + 4 { return 2210 }
 
-    // 4. maybeFreeExtraFdsIfEmpty reclaims frame when all >= 32 FDs are cleared
+    // 4. maybeFreeExtraFdsIfEmpty demotes back to inline and reclaims frames when all >= 32 FDs are cleared
     let _ = core0.setFd(pm, 0, 200, tcb.emptyFd())
     core0.maybeFreeExtraFdsIfEmpty(pm, 0)
-    if core0.tcbs()[0].extraFdsPhys != 0 || core0.pool.livePages() != baseLive { return 2211 }
+    if core0.tcbs()[0].fdTableL0Phys != 0 || core0.pool.livePages() != baseLive { return 2211 }
 
     // 5. Open 200 FDs + EpollInst 256-watch frame + 180 epoll watches + closeAllFds zero-leak
     let uCr3 = match vm.newUserPml4(mut &core0.pool, pm, kernelCr3Phys) { Ok(c) { c } Err(_) { return 2212 } }
@@ -2001,7 +2007,7 @@ fn runStep22(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, kernelCr3Phys: u64)
     }
     core0.tcbs()[0].regs.cr3 = uCr3
     for f in 0..200 {
-        let slot = fdops.allocAndSetFd(mut &core0, pm, 0, 0, tcb.FdEntry{kind: tcb.FD_DEV_NULL, flags: 0, targetIdx: 0, offset: 0})
+        let slot = fdops.allocAndSetFd(mut &core0, pm, 0, 0, tcb.makeSynthFd(0, tcb.SYNTH_DEV_NULL))
         if slot < 0 { return 2215 }
     }
     let epfd = syscall_net.sysEpollCreate(mut &core0, pm, 0, 0)
@@ -2021,7 +2027,7 @@ fn runStep22(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, kernelCr3Phys: u64)
     fdops.closeAllFds(mut &core0, pm, 0)
     let _uf = vm.freeUserAddressSpace(mut &core0.pool, pm, uCr3)
     core0.tcbs()[0].regs.cr3 = u64(0)
-    if core0.tcbs()[0].extraFdsPhys != 0 || core0.epollValid(eIdx) || core0.epollWatchActive != 0 || core0.epollWatchDirPhys != 0 {
+    if core0.tcbs()[0].fdTableL0Phys != 0 || core0.epollValid(eIdx) || core0.epollWatchActive != 0 || core0.epollWatchDirPhys != 0 {
         return 2220
     }
     if core0.pool.livePages() != baseLive { return 2221 }
@@ -2242,13 +2248,13 @@ fn runStep25(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
 fn runStep26BigRmrrt(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, baseLive: u64): i32 {
     // RMRR/IVMD ranges larger than 16 MiB must map completely (4097 pages),
     // rather than being silently truncated to 4096 pages.
-    core0.iommu.resetEmpty()
-    core0.iommu.kind = iommu.IOMMU_VTD
-    core0.iommu.aw = 2
+    arch.virtSliceMut[cold.CoreColdState](core0.coldVa, 1)[0].iommu.resetEmpty()
+    arch.virtSliceMut[cold.CoreColdState](core0.coldVa, 1)[0].iommu.kind = iommu.IOMMU_VTD
+    arch.virtSliceMut[cold.CoreColdState](core0.coldVa, 1)[0].iommu.aw = byte(2)
     let bigRoot = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 2614 } }
     let bigBase: u64 = 0x0100_0000
     let bigLimit: u64 = bigBase + u64(4097) * 4096 - 1
-    if !core0.iommu.mapIdentityRange(mut &core0.pool, pm, bigRoot, bigBase, bigLimit) { return 2615 }
+    if !arch.virtSliceMut[cold.CoreColdState](core0.coldVa, 1)[0].iommu.mapIdentityRange(mut &core0.pool, pm, bigRoot, bigBase, bigLimit) { return 2615 }
     let leafMask: u64 = 0x000f_ffff_ffff_f000
     let bPml4 = pm.sliceMut[u64](bigRoot, 512)
     let bPdpt = pm.sliceMut[u64](bPml4[0] & leafMask, 512)
@@ -2257,8 +2263,8 @@ fn runStep26BigRmrrt(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, baseLive: u
     let bLastPt  = pm.sliceMut[u64](bPd[16] & leafMask, 512)
     if (bFirstPt[0] & leafMask) != 0x0100_0000 || (bFirstPt[0] & 3) != 3 { return 2616 }
     if (bLastPt[0] & leafMask) != 0x0200_0000 || (bLastPt[0] & 3) != 3 { return 2617 }
-    core0.iommu.freeSlptTables(mut &core0.pool, pm, bigRoot)
-    core0.iommu.resetEmpty()
+    arch.virtSliceMut[cold.CoreColdState](core0.coldVa, 1)[0].iommu.freeSlptTables(mut &core0.pool, pm, bigRoot)
+    arch.virtSliceMut[cold.CoreColdState](core0.coldVa, 1)[0].iommu.resetEmpty()
     if core0.pool.livePages() != baseLive { return 2618 }
     return 0
 }
@@ -2331,11 +2337,11 @@ fn runStep26(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, rTest: mut &ring.Sp
     if ac.rmrrScope[0] != 1 || ac.rmrrBdfStart[0] != 0x0200 { return 2605 }
 
     // 2. Verify 1:1 mapIdentityRange in VT-d 4-level SLPT with zero leaked frames
-    core0.iommu.resetEmpty()
-    core0.iommu.kind = iommu.IOMMU_VTD
-    core0.iommu.aw = 2
+    arch.virtSliceMut[cold.CoreColdState](core0.coldVa, 1)[0].iommu.resetEmpty()
+    arch.virtSliceMut[cold.CoreColdState](core0.coldVa, 1)[0].iommu.kind = iommu.IOMMU_VTD
+    arch.virtSliceMut[cold.CoreColdState](core0.coldVa, 1)[0].iommu.aw = byte(2)
     let slptRoot = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 2609 } }
-    if !core0.iommu.mapIdentityRange(mut &core0.pool, pm, slptRoot, ac.rmrrBase[0], ac.rmrrLimit[0]) { return 2610 }
+    if !arch.virtSliceMut[cold.CoreColdState](core0.coldVa, 1)[0].iommu.mapIdentityRange(mut &core0.pool, pm, slptRoot, ac.rmrrBase[0], ac.rmrrLimit[0]) { return 2610 }
     let mask: u64 = 0x000f_ffff_ffff_f000
     let sPml4 = pm.sliceMut[u64](slptRoot, 512)
     let sPdpt = pm.sliceMut[u64](sPml4[0] & mask, 512)
@@ -2343,8 +2349,8 @@ fn runStep26(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, rTest: mut &ring.Sp
     let sPt   = pm.sliceMut[u64](sPd[0] & mask, 512)
     if (sPt[0xa0] & mask) != 0x000a_0000 || (sPt[0xa0] & 3) != 3 { return 2611 }
     if (sPt[0xa1] & mask) != 0x000a_1000 || (sPt[0xa1] & 3) != 3 { return 2612 }
-    core0.iommu.freeSlptTables(mut &core0.pool, pm, slptRoot)
-    core0.iommu.resetEmpty()
+    arch.virtSliceMut[cold.CoreColdState](core0.coldVa, 1)[0].iommu.freeSlptTables(mut &core0.pool, pm, slptRoot)
+    arch.virtSliceMut[cold.CoreColdState](core0.coldVa, 1)[0].iommu.resetEmpty()
     if core0.pool.livePages() != baseLive { return 2613 }
 
     if runStep26BigRmrrt(core0, pm, baseLive) != 0 { return 2615 }
@@ -3216,7 +3222,7 @@ fn runStep33(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
     core0.epollWatchPtr(pm, wNode)[0].resId = rid
     core0.linkEpollInstNode(pm, epIdx, wNode)
     let wGen = core0.epollWatchPtr(pm, wNode)[0].watchGen
-    fdops.attachLexFsResEpoll(core0, pm, rid, byte(0), wNode, wGen)
+    let _whOk = fdops.attachLocalWaitHead(core0, pm, tcb.FD_LEXFS_FILE, rid, byte(0), wNode, wGen)
     if core0.epollPtr(pm, epIdx)[0].readyHead >= 0 { return 3329 }
 
     // Push LEXFS_WAKE_F_POLL_READY token with POLLIN | POLLOUT for ino=42
@@ -3230,7 +3236,7 @@ fn runStep33(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
     if core0.epollPtr(pm, epIdx)[0].readyHead != wNode { return 3332 }
 
     // (d) Clean unmount & immediate re-mount without lexfsId collision + 0 leaked frames
-    fdops.detachLexFsResEpoll(core0, pm, rid, byte(0), wNode, wGen)
+    fdops.detachLocalWaitHead(core0, pm, tcb.FD_LEXFS_FILE, rid, byte(0), wNode, wGen)
     core0.unlinkAndFreeEpollNode(pm, wNode)
     core0.epollPtr(pm, epIdx)[0].used = false
     core0.epollPtr(pm, epIdx)[0].refCount = byte(0)
@@ -4052,7 +4058,7 @@ fn s35TestWscaleAndTsPaws(
     if !dupOpts.hasTs || dupOpts.tsEcr != 5010 { return 3526 }
 
     // Valid TS segment (TSval = 5020) -> MUST be accepted and echoed
-    core0.net.sockPtr(cli)[0].noDelay = true
+    core0.net.sockPtr(cli)[0].sockFlags |= net.SOCK_F_NODELAY
     s34PutU32BE(mut &tsOpt, 4, 5020)
     let okPay: &str = "NEW!"
     let okLen = s35WriteTcp4Frame(mut &frame, myMac, peerMac, peerIp, core0.net.guestIp, 8080, cliPort, 0x3000_0002, cliIsn +% 1, 0x18, 16384, &tsOpt, okPay.bytes())
@@ -4715,8 +4721,8 @@ fn s36TestRttAndBackoff(
     if srv < 0 || cli < 0 { return 3620 }
     core1.net.sockPtr(srv)[0].localPort = u16(7700)
     core1.net.sockPtr(srv)[0].state     = net.SOCK_LISTEN
-    core1.net.sockPtr(srv)[0].noDelay   = true
-    core0.net.sockPtr(cli)[0].noDelay   = true
+    core1.net.sockPtr(srv)[0].sockFlags |= net.SOCK_F_NODELAY
+    core0.net.sockPtr(cli)[0].sockFlags |= net.SOCK_F_NODELAY
 
     var curTick: u32 = 100
     core0.net.tick = curTick
@@ -4748,7 +4754,7 @@ fn s36TestRttAndBackoff(
             child = core1.net.findReadyChild(srv)
             if child >= 0 {
                 core1.net.sockPtr(child)[0].accepted = true
-                core1.net.sockPtr(child)[0].noDelay  = true
+                core1.net.sockPtr(child)[0].sockFlags |= net.SOCK_F_NODELAY
             }
         }
         if child >= 0 {
@@ -5646,6 +5652,8 @@ extern int32_t bspMain(
 
 static struct __CORE_TYPE__ g_core0;
 static struct __CORE_TYPE__ g_core1;
+static struct __COLD_TYPE__ g_cold0;
+static struct __COLD_TYPE__ g_cold1;
 static struct __PEER_TYPE__ g_peers0;
 static struct __PEER_TYPE__ g_peers1;
 static struct __RING_TYPE__ g_ring0to1;
@@ -5702,10 +5710,14 @@ int main(int argc, char **argv) {
 
     memset(&g_core0, 0, sizeof(g_core0));
     memset(&g_core1, 0, sizeof(g_core1));
+    memset(&g_cold0, 0, sizeof(g_cold0));
+    memset(&g_cold1, 0, sizeof(g_cold1));
     memset(&g_peers0, 0, sizeof(g_peers0));
     memset(&g_peers1, 0, sizeof(g_peers1));
     memset(&g_ring0to1, 0, sizeof(g_ring0to1));
     memset(&g_ring1to0, 0, sizeof(g_ring1to0));
+    g_core0.f_coldVa = (uint64_t)(uintptr_t)&g_cold0;
+    g_core1.f_coldVa = (uint64_t)(uintptr_t)&g_cold1;
     g_core0.f_peerTableVa = (uint64_t)(uintptr_t)&g_peers0;
     g_core1.f_peerTableVa = (uint64_t)(uintptr_t)&g_peers1;
 
@@ -5720,7 +5732,8 @@ int main(int argc, char **argv) {
     _Static_assert(offsetof(struct __RING_TYPE__, f_pendingBytePtr) == 8, "SpscRing.pendingBytePtr != 8");
     _Static_assert(offsetof(struct __RING_TYPE__, f_ringMask) == 16, "SpscRing.ringMask != 16");
     _Static_assert(offsetof(struct __RING_TYPE__, f_tail) == 64, "SpscRing.tail != 64");
-    _Static_assert(sizeof(struct __CORE_TYPE__) <= 65536, "CoreLocal sizeof exceeded 65536");
+    _Static_assert(sizeof(struct __CORE_TYPE__) <= 20480, "CoreLocal sizeof exceeded 20480");
+    _Static_assert(sizeof(struct __COLD_TYPE__) <= 32768, "CoreColdState sizeof exceeded 32768");
     assert(g_core0.f_inCommitSection == 0);
     assert(g_core1.f_inCommitSection == 0);
     printf("PASS CoreLocal.inCommitSection ABI/default: offset=149, sizeof=%zu, default=0\\n", sizeof(struct __CORE_TYPE__));
@@ -6272,6 +6285,7 @@ def main() -> int:
 
         c_src = patch_port_io(emit.stdout)
         core_type = find_one(r"\bstruct\s+(S\d+_tcb_CoreLocal)\b", c_src, "CoreLocal")
+        cold_type = find_one(r"\bstruct\s+(S\d+_cold_CoreColdState)\b", c_src, "CoreColdState")
         peer_type = find_one(r"\bstruct\s+(S\d+_tcb_CorePeerTable)\b", c_src, "CorePeerTable")
         ring_type = find_one(r"\bstruct\s+(S\d+_ring_SpscRing)\b", c_src, "SpscRing")
         sockext_type = find_one(r"\bstruct\s+(S\d+_net_SockExt)\b", c_src, "SockExt")
@@ -6279,6 +6293,7 @@ def main() -> int:
         driver = (
             HOST_C_DRIVER
             .replace("__CORE_TYPE__", core_type)
+            .replace("__COLD_TYPE__", cold_type)
             .replace("__PEER_TYPE__", peer_type)
             .replace("__RING_TYPE__", ring_type)
             .replace("__SOCKEXT_TYPE__", sockext_type)

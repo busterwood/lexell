@@ -3,6 +3,7 @@ import "arch"
 import "./pmm"
 import "./vm"
 import "./tcb"
+import "./cold"
 import "./ring"
 import "./pipe"
 import "./vfs"
@@ -135,20 +136,7 @@ pub fn allocFd(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, minFd: int):
             return f
         }
     }
-    let extraStart = if start > tcb.INLINE_FDS { start } else { tcb.INLINE_FDS }
-    if extraStart >= tcb.LEGACY_MAX_FDS {
-        return extraStart
-    }
-    if core.tcbPtrRo(o)[0].extraFdsPhys == 0 {
-        return extraStart
-    }
-    let extra = pm.sliceMut[tcb.FdEntry](core.tcbPtrRo(o)[0].extraFdsPhys, tcb.LEGACY_MAX_FDS - tcb.INLINE_FDS)
-    for f in extraStart..tcb.LEGACY_MAX_FDS {
-        if extra[f - tcb.INLINE_FDS].kind == tcb.FD_NONE {
-            return f
-        }
-    }
-    return tcb.LEGACY_MAX_FDS
+    return if start > tcb.INLINE_FDS { start } else { tcb.INLINE_FDS }
 }
 
 pub fn allocAndSetFd(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, minFd: int, entry: tcb.FdEntry): int {
@@ -203,8 +191,11 @@ pub fn dupFdRef(core: mut &tcb.CoreLocal, fe: tcb.FdEntry) {
 }
 
 pub fn retryBlockedPipeWriters(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, pIdx: int) {
-    let tEnd = core.tcbLoopEnd()
-    for t in 0..tEnd {
+    if !core.hasWaiters(tcb.WAIT_CAT_PIPE) { return }
+    var nextT = core.nextWaitingSlot(0)
+    while nextT >= 0 {
+        let t = nextT
+        nextT = core.nextWaitingSlot(t + 1)
         var matched = false
         var wBufVa: u64 = 0
         var wTotal: u32 = 0
@@ -229,7 +220,7 @@ pub fn retryBlockedPipeWriters(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, pI
             continue
         }
         if !core.pipes[pIdx].allocated || core.pipes[pIdx].readEndClosed || core.pipes[pIdx].readers == 0 {
-            core.tcbPtr(t)[0].cont = tcb.SyscallCont.None
+            core.clearCont(t)
             if wWritten > 0 {
                 core.tcbPtr(t)[0].regs.rax = u64(wWritten)
             } else {
@@ -262,7 +253,7 @@ pub fn retryBlockedPipeWriters(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, pI
             match core.pipes[pIdx].localWrite(pm, physPage + pageOff, clampLen, mut &wb) {
                 Some(rTcb) {
                     let rSlot = int(rTcb)
-                    core.tcbPtr(rSlot)[0].cont     = tcb.SyscallCont.None
+                    core.clearCont(rSlot)
                     core.tcbPtr(rSlot)[0].regs.rax = u64(wb)
                     core.enqueueReadySlot(rTcb)
                 }
@@ -283,18 +274,14 @@ pub fn retryBlockedPipeWriters(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, pI
         }
 
         if faulted {
-            core.tcbPtr(t)[0].cont     = tcb.SyscallCont.None
-            core.tcbPtr(t)[0].regs.rax = if wWritten > 0 { u64(wWritten) } else { ~u64(13) }
-            core.enqueueReadySlot(u16(t))
+            core.wakeTask(t, if wWritten > 0 { u64(wWritten) } else { ~u64(13) })
         } else if wWritten >= wTotal {
-            core.tcbPtr(t)[0].cont     = tcb.SyscallCont.None
-            core.tcbPtr(t)[0].regs.rax = u64(wTotal)
-            core.enqueueReadySlot(u16(t))
+            core.wakeTask(t, u64(wTotal))
             core.clearPipePeerLease(pIdx, false)
         } else {
-            core.tcbPtr(t)[0].cont = tcb.SyscallCont.WaitPipeWrite{
+            core.setCont(t, tcb.SyscallCont.WaitPipeWrite{
                 pipeIdx: u16(pIdx), bufVa: wBufVa, totalLen: wTotal, written: wWritten
-            }
+            })
         }
     }
     if core.pipes[pIdx].bufferedBytes() > 0 {
@@ -305,23 +292,24 @@ pub fn retryBlockedPipeWriters(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, pI
 pub fn retryBlockedPipeReaders(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, pIdx: int): bool {
     let pi = pIdx & pipe.PIPE_MASK
     if !core.pipes[pi].allocated || core.pipes[pi].waitReaderCount == 0 { return false }
-    let tEnd = core.tcbLoopEnd()
+    if !core.hasWaiters(tcb.WAIT_CAT_PIPE) {
+        core.pipes[pi].waitReaderCount = 0
+        return false
+    }
     var anyDrained = false
     var woken: u16 = 0
     var stillWaiting: u16 = 0
-    var brokeEarly = false
-    for t in 0..tEnd {
+    var nextT = core.nextWaitingSlot(0)
+    while nextT >= 0 {
+        let t = nextT
+        nextT = core.nextWaitingSlot(t + 1)
         var matched = false
-        var rBufVa: u64 = 0
-        var rMaxLen: u32 = 0
         match core.tcbPtrRo(t)[0].state {
             tcb.TaskState.Waiting {
                 match core.tcbPtrRo(t)[0].cont {
-                    tcb.SyscallCont.WaitPipeRead(rpIdx, bufVa, maxLen) {
-                        if int(rpIdx) == pi {
+                    tcb.SyscallCont.WaitReplay(cat, subKind, objId) {
+                        if cat == byte(tcb.WAIT_CAT_PIPE) && subKind == tcb.REPLAY_PIPE_READ && int(objId) == pi {
                             matched = true
-                            rBufVa  = bufVa
-                            rMaxLen = maxLen
                         }
                     }
                     else {}
@@ -331,61 +319,24 @@ pub fn retryBlockedPipeReaders(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, pI
         }
         if !matched { continue }
         let avail = core.pipes[pi].bufferedBytes()
-        if avail > 0 {
+        if avail > 0 || core.pipes[pi].writeEndClosed || core.pipes[pi].writers == 0 {
             match core.pipes[pi].reader {
                 pipe.PipeReader.ParkedPosix(rIdx, _, _) {
                     if rIdx == u16(t) { core.pipes[pi].reader = pipe.PipeReader.None }
                 }
                 pipe.PipeReader.None {}
             }
-            let cr3 = core.tcbPtrRo(t)[0].regs.cr3
-            let pageOff = rBufVa & 0xfff
-            let maxPage = u32(u64(4096) - pageOff)
-            let clampLen = if rMaxLen < maxPage { rMaxLen } else { maxPage }
-            let _ = vm.resolveDemandPage(mut &core.pool, pm, cr3, rBufVa & pmm.PAGE_MASK, true, false)
-            if vm.resolveCowPage(mut &core.pool, pm, cr3, rBufVa & pmm.PAGE_MASK) && arch.cr3Phys(core.activeCr3) == cr3 {
-                arch.writeCr3(core.activeCr3)
-            }
-            var physPage: u64 = 0
-            var ok = false
-            match vm.lookupUserWritablePage(pm, cr3, rBufVa & pmm.PAGE_MASK) {
-                Some(p) { physPage = p; ok = true }
-                None {}
-            }
-            core.tcbPtr(t)[0].cont = tcb.SyscallCont.None
-            if !ok {
-                core.tcbPtr(t)[0].regs.rax = ~u64(13) // -EFAULT
+            if avail > 0 {
+                core.wakeReplay(t)
             } else {
-                let got = core.pipes[pi].readBufferedToPhys(pm, physPage + pageOff, clampLen)
-                core.tcbPtr(t)[0].regs.rax = u64(got)
-                if got > 0 { anyDrained = true }
+                core.wakeTask(t, u64(0))
             }
-            core.enqueueReadySlot(u16(t))
-            woken += 1
-            if core.pipes[pi].bufferedBytes() == 0 && !core.pipes[pi].writeEndClosed && core.pipes[pi].writers > 0 {
-                brokeEarly = true
-                break
-            }
-        } else if core.pipes[pi].writeEndClosed || core.pipes[pi].writers == 0 {
-            match core.pipes[pi].reader {
-                pipe.PipeReader.ParkedPosix(rIdx, _, _) {
-                    if rIdx == u16(t) { core.pipes[pi].reader = pipe.PipeReader.None }
-                }
-                pipe.PipeReader.None {}
-            }
-            core.tcbPtr(t)[0].cont     = tcb.SyscallCont.None
-            core.tcbPtr(t)[0].regs.rax = u64(0)
-            core.enqueueReadySlot(u16(t))
             woken += 1
         } else {
             stillWaiting += 1
         }
     }
-    if !brokeEarly {
-        core.pipes[pi].waitReaderCount = stillWaiting
-    } else if woken > 0 {
-        core.pipes[pi].waitReaderCount = if core.pipes[pi].waitReaderCount > woken { core.pipes[pi].waitReaderCount - woken } else { 0 }
-    }
+    core.pipes[pi].waitReaderCount = stillWaiting
     return anyDrained
 }
 
@@ -419,21 +370,10 @@ fn closeSocketResource(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int,
     if sIdx < core.net.sockLoopEnd() {
         let ro = core.net.sockPtrRo(sIdx)[0]
         if ro.refCount <= 1 {
-            if ro.epollNodeIdx >= 0 {
-                core.net.sockPtr(sIdx)[0].epollNodeIdx = i32(-1)
-                unlinkClosedSockWatch(core, pm, ro.epollNodeIdx, ro.epollCore, ro.epollGen)
-            }
-            if (ro.sockFlags & net.SOCK_F_MULTI_EPOLL) != 0 && core.sockEpollExtraPhys != 0 {
-                core.net.sockPtr(sIdx)[0].sockFlags &= ~net.SOCK_F_MULTI_EPOLL
-                let tbl = pm.sliceMut[tcb.SockEpollExtra](core.sockEpollExtraPhys, tcb.SOCK_EPOLL_EXTRA_SLOTS)
-                for ei in 0..tcb.SOCK_EPOLL_EXTRA_SLOTS {
-                    if tbl[ei].used != 0 && int(tbl[ei].sockIdx) == sIdx {
-                        let e = tbl[ei]; tbl[ei].used = byte(0)
-                        if core.sockEpollExtraCount > 0 { core.sockEpollExtraCount -= 1 }
-                        unlinkClosedSockWatch(core, pm, e.epollNodeIdx, e.epollCore, e.epollGen)
-                    }
-                }
-                if core.sockEpollExtraCount == 0 { core.freeSockEpollExtra(pm) }
+            if ro.waitHead.hasWatchers() {
+                var wh = ro.waitHead
+                core.waitHeadUnlinkAll(pm, mut &wh, ring.WH_OBJ_SOCK, u16(sIdx))
+                core.net.sockPtr(sIdx)[0].waitHead = wh
             }
             if ro.state == net.SOCK_LISTEN && ro.sockKind == net.SOCK_KIND_TCP && core.cpuCount > 1 {
                 core.regReusePortLocal(pm, core.coreId, u16(sIdx), ro.localPort, false)
@@ -447,21 +387,31 @@ fn closeSocketResource(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int,
                     if j != int(core.coreId) { let _ = core.pushPeerMsg(byte(j), rm) }
                 }
                 for c in 0..core.net.sockLoopEnd() {
-                    let ch = core.net.sockPtrRo(c)[0]
-                    if ch.listenParent == u16(sIdx) && !ch.accepted && ch.state != net.SOCK_FREE &&
-                       ch.isLoopback && ch.sockKind == net.SOCK_KIND_TCP &&
-                       ch.peerCore != byte(0xff) && ch.peerSock != net.SOCK_NONE {
-                        let defRx = ch.rxBufPhys
+                    var sendFin = false
+                    var defRx: u64 = 0
+                    var peerSock: u16 = 0
+                    var peerCore: byte = 0xff
+                    var peerGen: u16 = 0
+                    if core.net.sockPtrRo(c)[0].listenParent == u16(sIdx) && !core.net.sockPtrRo(c)[0].accepted &&
+                       core.net.sockPtrRo(c)[0].state != net.SOCK_FREE && core.net.sockPtrRo(c)[0].isLoopback &&
+                       core.net.sockPtrRo(c)[0].sockKind == net.SOCK_KIND_TCP &&
+                       core.net.sockPtrRo(c)[0].peerCore != byte(0xff) && core.net.sockPtrRo(c)[0].peerSock != net.SOCK_NONE {
+                        defRx    = core.net.sockPtrRo(c)[0].rxBufPhys
+                        peerSock = core.net.sockPtrRo(c)[0].peerSock
+                        peerCore = core.net.sockPtrRo(c)[0].peerCore
+                        peerGen  = core.net.sockPtrRo(c)[0].zcLen
                         core.net.sockPtr(c)[0].rxBufPhys = u64(0)
                         core.net.sockPtr(c)[0].zcPhys    = u64(0)
                         core.net.sockPtr(c)[0].peerCore  = byte(0xff)
                         core.net.sockPtr(c)[0].peerSock  = net.SOCK_NONE
-                        var cfp: [48]byte = [0; 48]
-                        cfp[0] = byte(0)
-                        ring.putU16LE(mut &cfp, 2, ch.peerSock)
-                        ring.putU16LE(mut &cfp, 4, ch.zcLen)
-                        ring.putU64LE(mut &cfp, 8, defRx)
-                        let _ = core.pushPeerMsg(ch.peerCore, ring.msgWithPayloadMuxUrgent(ring.OP_LOOPBACK_FIN, core.coreId, byte(16), cfp))
+                        sendFin = true
+                    }
+                    if sendFin {
+                        for bi in 0..16 { rp[bi] = byte(0) }
+                        ring.putU16LE(mut &rp, 2, peerSock)
+                        ring.putU16LE(mut &rp, 4, peerGen)
+                        ring.putU64LE(mut &rp, 8, defRx)
+                        let _ = core.pushPeerMsg(peerCore, ring.msgWithPayloadMuxUrgent(ring.OP_LOOPBACK_FIN, core.coreId, byte(16), rp))
                     }
                 }
             }
@@ -500,6 +450,21 @@ fn closeSocketResource(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int,
     core.net.releaseSocket(mut &core.pool, pm, sIdx)
 }
 
+fn detachAndUnlinkEpollNode(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, nodeIdx: i32) {
+    let wn = core.epollWatchPtr(pm, nodeIdx)[0]
+    if wn.ownerCore == core.coreId {
+        detachLocalWaitHead(core, pm, wn.resKind, wn.resId, core.coreId, nodeIdx, u16(0))
+    } else if isWaitHeadKind(wn.resKind, wn.resId) {
+        var up: [48]byte = [0; 48]
+        up[0] = byte(3); up[1] = core.coreId; up[2] = wn.resKind
+        ring.putU32LE(mut &up, 4, u32(nodeIdx))
+        ring.putU32LE(mut &up, 8, wn.resId)
+        ring.putU16LE(mut &up, 12, wn.watchGen)
+        let _ = core.pushPeerMsg(wn.ownerCore, ring.msgWithPayload(ring.OP_EPOLL_NOTIFY, core.coreId, byte(14), up))
+    }
+    core.unlinkAndFreeEpollNode(pm, nodeIdx)
+}
+
 fn closeEpollResource(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, eIdx: int) {
     if !core.epollValid(eIdx) || !core.epollPtr(pm, eIdx)[0].used { return }
     if core.epollPtr(pm, eIdx)[0].refCount > 1 {
@@ -509,36 +474,26 @@ fn closeEpollResource(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, eIdx: int) 
     while true {
         let head = core.epollPtr(pm, eIdx)[0].instHead
         if head < 0 { break }
-        let wn = core.epollWatchPtr(pm, head)[0]
-        let rk = wn.resKind
-        let oc = wn.ownerCore
-        let rid = int(wn.resId)
-        if oc == core.coreId {
-            if rk == tcb.FD_SOCKET {
-                core.detachSockEpollWatcher(pm, rid, core.coreId, head, u16(0))
-            } else if (rk == tcb.FD_PIPE_READ || rk == tcb.FD_PIPE_WRITE) && rid < 16 && core.pipeEpollNode[rid] == head {
-                core.pipeEpollNode[rid] = i32(-1)
-            } else if rk == tcb.FD_EVENTFD && rid < 32 && core.efdEpollNode[rid] == head {
-                core.efdEpollNode[rid] = i32(-1)
-            } else if rk == tcb.FD_LEXFS_FILE && (wn.resId & LEXFS_RES_RID_FLAG) != 0 {
-                detachLexFsResEpoll(core, pm, wn.resId, core.coreId, head, u16(0))
-            }
-        } else if rk == tcb.FD_SOCKET || rk == tcb.FD_EVENTFD || rk == tcb.FD_PIPE_READ || rk == tcb.FD_PIPE_WRITE ||
-                  (rk == tcb.FD_LEXFS_FILE && (wn.resId & LEXFS_RES_RID_FLAG) != 0) {
-            var up: [48]byte = [0; 48]
-            up[0] = byte(3)
-            up[1] = core.coreId
-            up[2] = rk
-            ring.putU32LE(mut &up, 4, u32(head))
-            ring.putU32LE(mut &up, 8, u32(rid))
-            ring.putU16LE(mut &up, 12, wn.watchGen)
-            let _ = core.pushPeerMsg(oc, ring.msgWithPayload(ring.OP_EPOLL_NOTIFY, core.coreId, byte(14), up))
-        }
-        core.unlinkAndFreeEpollNode(pm, head)
+        detachAndUnlinkEpollNode(core, pm, head)
     }
     core.epollPtr(pm, eIdx)[0].used = false
     core.epollPtr(pm, eIdx)[0].refCount = byte(0)
     core.maybeFreeEpollChunks(pm)
+}
+
+pub fn removeFdFromAllEpolls(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, fd: i32, ownerTgid: u32) {
+    if core.epollWatchActive == 0 || core.epollWatchDirPhys == 0 { return }
+    for ch in 0..16 {
+        if core.epollChunksPhys[ch] == 0 { continue }
+        for j in 0..tcb.EPOLL_CHUNK_SLOTS {
+            let eIdx = (ch << 6) + j
+            let ep = core.epollPtr(pm, eIdx)[0]
+            if !ep.used { continue }
+            if ownerTgid != 0 && ep.ownerTgid != 0 && ep.ownerTgid != ownerTgid { continue }
+            let n = core.findEpollNodeForFd(pm, eIdx, fd)
+            if n >= 0 { detachAndUnlinkEpollNode(core, pm, n) }
+        }
+    }
 }
 
 pub fn closeResourceByKind(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, kind0: byte, targetIdx0: u16) {
@@ -555,6 +510,9 @@ pub fn closeResourceByKind(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, kind0:
                 core.pipes[pIdx].readEndClosed = true
                 retryBlockedPipeWriters(core, pm, pIdx)
                 if core.pipes[pIdx].writers == 0 {
+                    var wh = core.pipes[pIdx].waitHead
+                    core.waitHeadUnlinkAll(pm, mut &wh, ring.WH_OBJ_PIPE, u16(pIdx))
+                    core.pipes[pIdx].waitHead = wh
                     core.pipes[pIdx].destroy(mut &core.pool, pm)
                 }
             }
@@ -570,7 +528,7 @@ pub fn closeResourceByKind(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, kind0:
                 match core.pipes[pIdx].onRemoteCloseWrite() {
                     Some(readerTcbIdx) {
                         let slot = int(readerTcbIdx)
-                        core.tcbPtr(slot)[0].cont     = tcb.SyscallCont.None
+                        core.clearCont(slot)
                         core.tcbPtr(slot)[0].regs.rax = u64(0)
                         core.enqueueReadySlot(readerTcbIdx)
                     }
@@ -578,6 +536,9 @@ pub fn closeResourceByKind(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, kind0:
                 }
                 let _ = retryBlockedPipeReaders(core, pm, pIdx)
                 if core.pipes[pIdx].readers == 0 {
+                    var wh = core.pipes[pIdx].waitHead
+                    core.waitHeadUnlinkAll(pm, mut &wh, ring.WH_OBJ_PIPE, u16(pIdx))
+                    core.pipes[pIdx].waitHead = wh
                     core.pipes[pIdx].destroy(mut &core.pool, pm)
                 }
             }
@@ -593,6 +554,9 @@ pub fn closeResourceByKind(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, kind0:
             if core.eventfds[eIdx].refCount > 1 {
                 core.eventfds[eIdx].refCount -= 1
             } else {
+                var wh = core.eventfds[eIdx].waitHead
+                core.waitHeadUnlinkAll(pm, mut &wh, ring.WH_OBJ_EFD, u16(eIdx))
+                core.eventfds[eIdx].waitHead = ring.emptyWaitHead()
                 core.eventfds[eIdx].used     = false
                 core.eventfds[eIdx].refCount = 0
                 core.eventfds[eIdx].flags    = 0
@@ -610,31 +574,18 @@ pub fn closeResourceByKind(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, kind0:
     }
 }
 
-fn unlinkClosedSockWatch(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, epN: i32, epC: byte, wGen: u16) {
-    if epC == core.coreId { core.unlinkAndFreeEpollNode(pm, epN); return }
-    var ep: [48]byte = [0; 48]; ep[0] = byte(2); ring.putU32LE(mut &ep, 4, u32(epN)); ring.putU16LE(mut &ep, 8, wGen)
-    let _ = core.pushPeerMsg(epC, ring.msgWithPayloadMuxUrgent(ring.OP_EPOLL_NOTIFY, core.coreId, byte(10), ep))
-}
-
-fn cleanupHookedEpollNode(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, myTgid: u32, n: i32, epC: byte, wGen: u16): bool {
-    if n < 0 { return false }
-    if epC == core.coreId && core.epollWatchDirPhys != 0 {
-        let w = core.epollWatchPtr(pm, n)[0]
-        let epTg = if core.epollValid(int(w.epollIdx)) { core.epollPtr(pm, int(w.epollIdx))[0].ownerTgid } else { u32(0) }
-        if epTg == 0 || myTgid == 0 || epTg == myTgid {
-            core.unlinkAndFreeEpollNode(pm, n)
-            return true
-        }
-        return false
-    } else if epC != core.coreId {
-        var ep: [48]byte = [0; 48]
-        ep[0] = byte(2)
-        ring.putU32LE(mut &ep, 4, u32(n))
-        ring.putU16LE(mut &ep, 8, wGen)
-        let _u = core.pushPeerMsg(epC, ring.msgWithPayloadMuxUrgent(ring.OP_EPOLL_NOTIFY, core.coreId, byte(10), ep))
-        return true
-    }
-    return false
+fn tryFastCloseWaitHead(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, rk: byte, targetIdx: u16, fd: i32, myTgid: u32): bool {
+    if core.epollWatchDirPhys == 0 { return false }
+    var ok: byte = 0; var oi: u16 = 0; var aux: u32 = 0; var wh = ring.emptyWaitHead()
+    if !readLocalWaitHead(core, pm, rk, u32(targetIdx), mut &ok, mut &oi, mut &aux, mut &wh) { return false }
+    if wh.nodeIdx < 0 || (wh.flags & ring.WH_F_OVERFLOW) != 0 || wh.core != core.coreId { return false }
+    let w = core.epollWatchPtr(pm, wh.nodeIdx)[0]
+    if !w.used || w.fd != fd { return false }
+    let epTg = if core.epollValid(int(w.epollIdx)) { core.epollPtr(pm, int(w.epollIdx))[0].ownerTgid } else { u32(0) }
+    if epTg != 0 && myTgid != 0 && epTg != myTgid { return false }
+    detachLocalWaitHead(core, pm, rk, u32(targetIdx), core.coreId, wh.nodeIdx, u16(0))
+    core.unlinkAndFreeEpollNode(pm, wh.nodeIdx)
+    return true
 }
 
 pub fn closeFd(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: int): i32 {
@@ -674,11 +625,9 @@ pub fn closeFd(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: int)
             match core.tcbPtrRo(t)[0].state {
                 tcb.TaskState.Waiting {
                     match core.tcbPtrRo(t)[0].cont {
-                        tcb.SyscallCont.WaitInotify(wFd) {
-                            if int(wFd) == fd {
-                                core.tcbPtr(t)[0].cont     = tcb.SyscallCont.None
-                                core.tcbPtr(t)[0].regs.rax = ~u64(8)
-                                core.enqueueReadySlot(u16(t))
+                        tcb.SyscallCont.WaitReplay(_, subKind, wFd) {
+                            if subKind == tcb.REPLAY_INOTIFY && int(wFd) == fd {
+                                core.wakeTask(t, ~u64(8))
                             }
                         }
                         else {}
@@ -691,29 +640,8 @@ pub fn closeFd(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: int)
     if fe.kind != tcb.FD_EPOLL && core.epollWatchActive > 0 {
         let myOwner = core.fdOwner(idx)
         let myTgid = u32(if core.tcbPtrRo(myOwner)[0].tgid != 0 { core.tcbPtrRo(myOwner)[0].tgid } else { core.tcbPtrRo(myOwner)[0].id })
-        if fe.kind == tcb.FD_PIPE_READ || fe.kind == tcb.FD_PIPE_WRITE {
-            let pIdx = int(fe.targetIdx) & pipe.PIPE_MASK
-            if cleanupHookedEpollNode(core, pm, myTgid, core.pipeEpollNode[pIdx], core.pipeEpollCore[pIdx], core.pipeEpollGen[pIdx]) {
-                core.pipeEpollNode[pIdx] = i32(-1)
-            }
-        } else if fe.kind == tcb.FD_EVENTFD {
-            let eIdx = int(fe.targetIdx) & tcb.EVENTFD_MASK
-            if cleanupHookedEpollNode(core, pm, myTgid, core.efdEpollNode[eIdx], core.efdEpollCore[eIdx], core.efdEpollGen[eIdx]) {
-                core.efdEpollNode[eIdx] = i32(-1)
-            }
-        } else {
-            if remoteOwner == core.coreId && fe.kind == tcb.FD_SOCKET && int(fe.targetIdx) < core.net.sockLoopEnd() {
-                let epN = core.net.sockPtrRo(int(fe.targetIdx))[0].epollNodeIdx
-                let epC = core.net.sockPtrRo(int(fe.targetIdx))[0].epollCore
-                if epN >= 0 && epC == core.coreId && core.epollWatchDirPhys != 0 {
-                    let w = core.epollWatchPtr(pm, epN)[0]
-                    let epTg = if core.epollValid(int(w.epollIdx)) { core.epollPtr(pm, int(w.epollIdx))[0].ownerTgid } else { u32(0) }
-                    if epTg == 0 || myTgid == 0 || epTg == myTgid {
-                        core.detachSockEpollWatcher(pm, int(fe.targetIdx), epC, epN, u16(0))
-                    }
-                }
-            }
-            core.removeFdFromAllEpolls(pm, i32(fd), myTgid)
+        if !(remoteOwner == core.coreId && tryFastCloseWaitHead(core, pm, fe.kind, fe.targetIdx, i32(fd), myTgid)) {
+            removeFdFromAllEpolls(core, pm, i32(fd), myTgid)
         }
     }
     return 0
@@ -737,15 +665,16 @@ pub fn closeAllFds(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int) {
                 }
             }
         }
+        if !core.tcbPtrRo(idx)[0].isThread {
+            core.freeTgidFdTable(pm, o)
+        }
         return
     }
-    let limit = if core.tcbPtrRo(o)[0].extraFdsPhys == 0 { tcb.INLINE_FDS } else { tcb.LEGACY_MAX_FDS }
-    for f in 0..limit {
-        if core.getFd(pm, idx, f).kind != tcb.FD_NONE {
+    for f in 0..tcb.INLINE_FDS {
+        if core.tcbPtrRo(o)[0].fds[f].kind != tcb.FD_NONE {
             let _ = closeFd(core, pm, idx, f)
         }
     }
-    core.freeExtraFds(pm, o)
 }
 
 pub fn closeCloexecFds(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int) {
@@ -770,24 +699,59 @@ pub fn closeCloexecFds(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int) 
                 }
             }
         }
+        core.maybeFreeExtraFdsIfEmpty(pm, o)
         return
     }
-    let limit = if core.tcbPtrRo(o)[0].extraFdsPhys == 0 { tcb.INLINE_FDS } else { tcb.LEGACY_MAX_FDS }
-    for f in 0..limit {
-        let fe = core.getFd(pm, idx, f)
+    for f in 0..tcb.INLINE_FDS {
+        let fe = core.tcbPtrRo(o)[0].fds[f]
         if fe.kind != tcb.FD_NONE && (fe.flags & tcb.FD_FLAG_CLOEXEC) != 0 {
             let _ = closeFd(core, pm, idx, f)
         }
     }
-    core.maybeFreeExtraFdsIfEmpty(pm, o)
+}
+
+pub fn synthDevCode(normPath: &[byte]): i32 {
+    if uaccess.bytesEqStr(normPath, "/dev/null")    { return i32(tcb.SYNTH_DEV_NULL) }
+    if uaccess.bytesEqStr(normPath, "/dev/zero")    { return i32(tcb.SYNTH_DEV_ZERO) }
+    if uaccess.bytesEqStr(normPath, "/dev/urandom") || uaccess.bytesEqStr(normPath, "/dev/random") {
+        return i32(tcb.SYNTH_DEV_URANDOM)
+    }
+    return -1
+}
+
+fn synthSpecialProcCode(normPath: &[byte]): i32 {
+    if uaccess.bytesEqStr(normPath, "/proc/ffdc") { return i32(tcb.SYNTH_PROC_FFDC) }
+    if uaccess.bytesEqStr(normPath, "/proc/fb")   { return i32(tcb.SYNTH_PROC_FB) }
+    if uaccess.bytesEqStr(normPath, "/proc/acpi") { return i32(tcb.SYNTH_PROC_ACPI) }
+    if uaccess.bytesEqStr(normPath, "/proc/pci")  { return i32(tcb.SYNTH_PROC_PCI) }
+    return -1
+}
+
+fn synthDirPath(fe: tcb.FdEntry, out: mut &[byte]): int {
+    let code = tcb.synthCode(fe)
+    var pLen = 0
+    if code >= tcb.SYNTH_PROC_DIR_BASE && code < tcb.SYNTH_PROC_PFILE_BASE {
+        let pStr: &str = "/proc"
+        let ps = pStr.bytes()
+        for k in 0..len(ps) { out[k] = ps[k]; pLen += 1 }
+        if fe.targetIdx > 0 {
+            out[pLen] = byte('/'); pLen += 1
+            procfs.appendU64(out, mut &pLen, u64(fe.targetIdx))
+        }
+        return pLen
+    }
+    if code >= tcb.SYNTH_SYS_DIR_BASE && code < tcb.SYNTH_SYS_FILE_BASE {
+        let dId = tcb.synthSysId(fe)
+        let sStr: &str = if dId == procfs.SYS_DIR_SYS { "/sys" } else if dId == procfs.SYS_DIR_FS { "/sys/fs" } else { "/sys/fs/cgroup" }
+        let sb = sStr.bytes()
+        for k in 0..len(sb) { out[k] = sb[k]; pLen += 1 }
+        return pLen
+    }
+    return -1
 }
 
 pub fn isDevPath(normPath: &[byte]): byte {
-    if uaccess.bytesEqStr(normPath, "/dev/null")    { return tcb.FD_DEV_NULL }
-    if uaccess.bytesEqStr(normPath, "/dev/zero")    { return tcb.FD_DEV_ZERO }
-    if uaccess.bytesEqStr(normPath, "/dev/urandom") || uaccess.bytesEqStr(normPath, "/dev/random") {
-        return tcb.FD_DEV_URANDOM
-    }
+    if synthDevCode(normPath) >= 0                  { return tcb.FD_SYNTH }
     if uaccess.bytesEqStr(normPath, "/dev/vda")     { return tcb.FD_BLKDEV }
     if uaccess.bytesEqStr(normPath, "/dev/vdb")     { return tcb.FD_BLKDEV_B }
     if uaccess.bytesEqStr(normPath, "/dev/nvme0n1") { return tcb.FD_NVME_DEV }
@@ -940,28 +904,10 @@ pub fn resolveUserPath(
     if dirFe.kind == tcb.FD_LEXFS_DIR {
         return RESOLVE_NEEDS_LEXFS_DIR
     }
-    if dirFe.kind == tcb.FD_PROC_DIR {
-        var pBase: [16]byte = [0; 16]
-        var pLen = 0
-        let pid = dirFe.targetIdx
-        let pStr: &str = "/proc"
-        let ps = pStr.bytes()
-        for k in 0..len(ps) { pBase[k] = ps[k]; pLen += 1 }
-        if pid > 0 {
-            pBase[pLen] = byte('/'); pLen += 1
-            procfs.appendU64(mut &pBase, mut &pLen, u64(pid))
-        }
-        let nlen = vfs.CoreVfs.normalizePath(&pBase[0..pLen], rawSlice, out)
-        if nlen < 0 || nlen >= vfs.PATH_MAX { return -36 }
-        return clampToChroot(core, pm, idx, nlen, out)
-    }
-    if dirFe.kind == tcb.FD_SYS_DIR {
+    if dirFe.kind == tcb.FD_SYNTH {
         var sBase: [24]byte = [0; 24]
-        var sLen = 0
-        let dId = dirFe.targetIdx
-        let sStr: &str = if dId == procfs.SYS_DIR_SYS { "/sys" } else if dId == procfs.SYS_DIR_FS { "/sys/fs" } else { "/sys/fs/cgroup" }
-        let sb = sStr.bytes()
-        for k in 0..len(sb) { sBase[k] = sb[k]; sLen += 1 }
+        let sLen = synthDirPath(dirFe, mut &sBase)
+        if sLen < 0 { return -20 } // -ENOTDIR
         let nlen = vfs.CoreVfs.normalizePath(&sBase[0..sLen], rawSlice, out)
         if nlen < 0 || nlen >= vfs.PATH_MAX { return -36 }
         return clampToChroot(core, pm, idx, nlen, out)
@@ -1057,7 +1003,7 @@ pub fn fdPollEventsByRes(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, ki
     }
     if kind == tcb.FD_SERIAL {
         var ev: u32 = POLLOUT
-        if core.ttyLineCount > 0 || core.ttyRxHead != core.ttyRxTail {
+        if cold.ofRo(core)[0].ttyLineCount > 0 || cold.ofRo(core)[0].ttyRxHead != cold.ofRo(core)[0].ttyRxTail {
             ev |= POLLIN
         }
         return ev
@@ -1155,6 +1101,17 @@ pub fn fdPollEventsByRes(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, ki
     if kind == tcb.FD_PS2_RAW {
         return if desktop_mod.ps2HasData(core) { POLLIN | POLLRDNORM } else { 0 }
     }
+    if kind == tcb.FD_SYNTH {
+        return synthPoll()
+    }
+    return POLLIN | POLLOUT
+}
+
+pub fn synthIsDir(fe: tcb.FdEntry): bool {
+    return fe.kind == tcb.FD_SYNTH && tcb.synthIsDir(fe)
+}
+
+pub fn synthPoll(): u32 {
     return POLLIN | POLLOUT
 }
 
@@ -1248,30 +1205,88 @@ pub fn enqueueLexFsResPollNotifyByLid(core: mut &tcb.CoreLocal, pm: arch.PhysMap
     enqueueLexFsResPollNotify(core, pm, int(me.ownerSlot), ino, wantedEvents)
 }
 
-pub fn attachLexFsResEpoll(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, rid: u32, epC: byte, epN: i32, wGen: u16) {
-    if (rid & LEXFS_RES_RID_FLAG) == 0 { return }
-    let oSlot = int((rid >> 24) & 0xff)
-    let ino = rid & 0xffff
-    if oSlot < 0 || oSlot >= lexfs.MAX_CORE_LEXFS_SLOTS || (oSlot > 0 && core.extraLexFsSlots[oSlot - 1] == 0) {
-        return
-    }
-    let fs = core.lexfsPtrRo(oSlot)
-    if fs.mounted == 0 || fs.chanPagesPhys == 0 { return }
-    let cs = pm.sliceMut[lexfs.LexFsChanState](fs.chanPagesPhys, 1)
-    lexfs.resEpollAttach(mut &cs[0], ino, epC, epN, wGen)
+pub fn isWaitHeadKind(rk: byte, rid: u32): bool {
+    return rk == tcb.FD_SOCKET || rk == tcb.FD_EVENTFD || rk == tcb.FD_PIPE_READ || rk == tcb.FD_PIPE_WRITE ||
+           rk == tcb.FD_PTY_MASTER || rk == tcb.FD_PTY_SLAVE || rk == tcb.FD_TIMERFD ||
+           (rk == tcb.FD_LEXFS_FILE && (rid & LEXFS_RES_RID_FLAG) != 0)
 }
 
-pub fn detachLexFsResEpoll(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, rid: u32, epC: byte, epN: i32, wGen: u16) {
-    if (rid & LEXFS_RES_RID_FLAG) == 0 { return }
-    let oSlot = int((rid >> 24) & 0xff)
-    let ino = rid & 0xffff
-    if oSlot < 0 || oSlot >= lexfs.MAX_CORE_LEXFS_SLOTS || (oSlot > 0 && core.extraLexFsSlots[oSlot - 1] == 0) {
-        return
+fn readLocalWaitHead(
+    core: &tcb.CoreLocal, pm: arch.PhysMapper, rk: byte, rid: u32,
+    outKind: mut &byte, outIdx: mut &u16, outAux: mut &u32, outWh: mut &ring.WaitHead
+): bool {
+    outAux = u32(0)
+    if rk == tcb.FD_SOCKET && int(rid) < core.net.sockLoopEnd() {
+        outKind = ring.WH_OBJ_SOCK; outIdx = u16(rid); outWh = core.net.sockPtrRo(int(rid))[0].waitHead; return true
     }
-    let fs = core.lexfsPtrRo(oSlot)
-    if fs.chanPagesPhys == 0 { return }
-    let cs = pm.sliceMut[lexfs.LexFsChanState](fs.chanPagesPhys, 1)
-    lexfs.resEpollDetach(mut &cs[0], ino, epC, epN, wGen)
+    if (rk == tcb.FD_PIPE_READ || rk == tcb.FD_PIPE_WRITE) && int(rid) < 16 {
+        let p = int(rid) & pipe.PIPE_MASK
+        outKind = ring.WH_OBJ_PIPE; outIdx = u16(p); outWh = core.pipes[p].waitHead; return true
+    }
+    if rk == tcb.FD_EVENTFD && int(rid) < 32 {
+        let e = int(rid) & tcb.EVENTFD_MASK
+        outKind = ring.WH_OBJ_EFD; outIdx = u16(e); outWh = core.eventfds[e].waitHead; return true
+    }
+    if (rk == tcb.FD_PTY_MASTER || rk == tcb.FD_PTY_SLAVE) && pty.isSlotActive(core, pm, int(rid)) {
+        let s = pm.sliceMut[pty.PtySlot](core.ptyTablePhys, pty.MAX_PTYS)[int(rid)]
+        outKind = if rk == tcb.FD_PTY_MASTER { ring.WH_OBJ_PTY_MASTER } else { ring.WH_OBJ_PTY_SLAVE }
+        outIdx = u16(rid); outWh = if rk == tcb.FD_PTY_MASTER { s.masterWait } else { s.slaveWait }; return true
+    }
+    if rk == tcb.FD_TIMERFD && core.timerfdTablePhys != 0 && int(rid) < tcb.MAX_TIMERFDS {
+        let t = int(rid) & tcb.TIMERFD_MASK
+        let sl = pm.sliceMut[timerfd.TimerFdSlot](core.timerfdTablePhys, tcb.MAX_TIMERFDS)[t]
+        if !sl.used { return false }
+        outKind = ring.WH_OBJ_TIMERFD; outIdx = u16(t); outWh = sl.waitHead; return true
+    }
+    if rk == tcb.FD_LEXFS_FILE && (rid & LEXFS_RES_RID_FLAG) != 0 {
+        let oSlot = int((rid >> 24) & 0xff)
+        if oSlot >= 0 && oSlot < lexfs.MAX_CORE_LEXFS_SLOTS && (oSlot == 0 || core.extraLexFsSlots[oSlot - 1] != 0) {
+            let fs = core.lexfsPtrRo(oSlot)
+            if fs.chanPagesPhys != 0 {
+                let cs = pm.sliceMut[lexfs.LexFsChanState](fs.chanPagesPhys, 1)
+                outKind = ring.WH_OBJ_LEXFS; outIdx = u16(oSlot)
+                outAux = cs[0].resWaitIno; outWh = cs[0].resWaitHead; return true
+            }
+        }
+    }
+    return false
+}
+
+fn writeLocalWaitHead(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, objKind: byte, objIdx: u16, wh: ring.WaitHead, aux: u32) {
+    let i = int(objIdx)
+    if objKind == ring.WH_OBJ_SOCK { core.net.sockPtr(i)[0].waitHead = wh }
+    else if objKind == ring.WH_OBJ_PIPE { core.pipes[i].waitHead = wh }
+    else if objKind == ring.WH_OBJ_EFD { core.eventfds[i].waitHead = wh }
+    else if objKind == ring.WH_OBJ_PTY_MASTER { pm.sliceMut[pty.PtySlot](core.ptyTablePhys, pty.MAX_PTYS)[i].masterWait = wh }
+    else if objKind == ring.WH_OBJ_PTY_SLAVE { pm.sliceMut[pty.PtySlot](core.ptyTablePhys, pty.MAX_PTYS)[i].slaveWait = wh }
+    else if objKind == ring.WH_OBJ_TIMERFD { pm.sliceMut[timerfd.TimerFdSlot](core.timerfdTablePhys, tcb.MAX_TIMERFDS)[i].waitHead = wh }
+    else if objKind == ring.WH_OBJ_LEXFS {
+        let cs = pm.sliceMut[lexfs.LexFsChanState](core.lexfsPtrRo(i).chanPagesPhys, 1)
+        cs[0].resWaitHead = wh; cs[0].resWaitIno = aux
+    }
+}
+
+pub fn attachLocalWaitHead(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, rk: byte, rid: u32, epC: byte, epN: i32, wGen: u16): bool {
+    var ok: byte = 0; var oi: u16 = 0; var aux: u32 = 0; var wh = ring.emptyWaitHead()
+    if !readLocalWaitHead(core, pm, rk, rid, mut &ok, mut &oi, mut &aux, mut &wh) { return false }
+    let objAux = if ok == ring.WH_OBJ_LEXFS { rid & 0xffff } else { u32(0) }
+    let res = core.waitHeadAttach(pm, mut &wh, mut &aux, ok, oi, objAux, epC, epN, wGen)
+    writeLocalWaitHead(core, pm, ok, oi, wh, aux)
+    return res
+}
+
+pub fn detachLocalWaitHead(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, rk: byte, rid: u32, epC: byte, epN: i32, wGen: u16) {
+    var ok: byte = 0; var oi: u16 = 0; var aux: u32 = 0; var wh = ring.emptyWaitHead()
+    if !readLocalWaitHead(core, pm, rk, rid, mut &ok, mut &oi, mut &aux, mut &wh) { return }
+    core.waitHeadDetach(pm, mut &wh, mut &aux, ok, oi, epC, epN, wGen)
+    writeLocalWaitHead(core, pm, ok, oi, wh, aux)
+}
+
+pub fn clearLocalWaitHeadEdge(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, rk: byte, rid: u16, edgeBit: byte): bool {
+    var ok: byte = 0; var oi: u16 = 0; var aux: u32 = 0; var wh = ring.emptyWaitHead()
+    if !readLocalWaitHead(core, pm, rk, u32(rid), mut &ok, mut &oi, mut &aux, mut &wh) { return false }
+    core.waitHeadClearEdge(pm, wh, ok, oi, edgeBit)
+    return true
 }
 
 pub fn notifyLexFsResEpoll(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, slot: int, ino: u32, rev: u32) {
@@ -1281,12 +1296,9 @@ pub fn notifyLexFsResEpoll(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, slot: 
     let fs = core.lexfsPtrRo(slot)
     if fs.chanPagesPhys == 0 { return }
     let cs = pm.sliceMut[lexfs.LexFsChanState](fs.chanPagesPhys, 1)
-    for i in 0..lexfs.LEXFS_RES_EPOLL_WATCHERS {
-        let w = cs[0].resEpollWatches[i]
-        if w.used != 0 && (ino == 0 || w.ino == ino) {
-            notifyEpollTargetWithRev(core, pm, w.epollNodeIdx, w.epollCore, w.watchGen, rev)
-        }
-    }
+    let wh = cs[0].resWaitHead
+    if !wh.hasWatchers() { return }
+    core.waitHeadNotifyAux(pm, wh, cs[0].resWaitIno, ring.WH_OBJ_LEXFS, u16(slot), ino, rev)
 }
 
 pub fn fdPollEvents(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: i32): u32 {
@@ -1300,63 +1312,29 @@ pub fn fdPollEvents(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: i32
     return fdPollEventsByRes(core, pm, idx, fe.kind, fe.targetIdx, fe.offset)
 }
 
-pub fn notifyEpollTargetWithRev(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, epN: i32, epC: byte, wGen: u16, rev: u32) {
-    if epN < 0 { return }
-    if epC == core.coreId {
-        if core.epollWatchDirPhys == 0 { return }
-        let wn = core.epollWatchPtr(pm, epN)[0]
-        if wn.used && (wn.lastEv & tcb.EPOLL_LASTEV_DISARMED) == 0 && (rev & (u32(wn.events) | POLLERR | POLLHUP)) != 0 {
-            core.pushEpollReady(pm, int(wn.epollIdx), epN)
-        }
-    } else {
-        var p: [48]byte = [0; 48]
-        p[0] = byte(0)
-        ring.putU32LE(mut &p, 4, u32(epN))
-        ring.putU32LE(mut &p, 8, rev)
-        ring.putU16LE(mut &p, 12, wGen)
-        let _ = core.pushPeerMsg(epC, ring.msgWithPayloadMuxUrgent(ring.OP_EPOLL_NOTIFY, core.coreId, byte(14), p))
-    }
-}
-
-pub fn notifySingleEpollTarget(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, rk: byte, rid: int, epN: i32, epC: byte, wGen: u16) {
-    if epN < 0 { return }
-    let rev = if rk == tcb.FD_PIPE_READ || rk == tcb.FD_PIPE_WRITE {
-        fdPollEventsByRes(core, pm, 0, tcb.FD_PIPE_READ, u16(rid), u32(0)) |
-        fdPollEventsByRes(core, pm, 0, tcb.FD_PIPE_WRITE, u16(rid), u32(0))
-    } else {
-        fdPollEventsByRes(core, pm, 0, rk, u16(rid), u32(0))
-    }
-    notifyEpollTargetWithRev(core, pm, epN, epC, wGen, rev)
-}
-
 pub fn notifySocketEpoll(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int) {
     if sIdx < 0 || sIdx >= core.net.sockLoopEnd() { return }
-    let ro = core.net.sockPtrRo(sIdx)[0]
-    let hasMulti = (ro.sockFlags & net.SOCK_F_MULTI_EPOLL) != 0 && core.sockEpollExtraPhys != 0
-    if ro.epollNodeIdx < 0 && !hasMulti { return }
+    let wh = core.net.sockPtrRo(sIdx)[0].waitHead
+    if !wh.hasWatchers() { return }
     let rev = fdPollEventsByRes(core, pm, 0, tcb.FD_SOCKET, u16(sIdx), u32(0))
-    if ro.epollNodeIdx >= 0 {
-        notifyEpollTargetWithRev(core, pm, ro.epollNodeIdx, ro.epollCore, ro.epollGen, rev)
-    }
-    if hasMulti {
-        let tbl = pm.sliceMut[tcb.SockEpollExtra](core.sockEpollExtraPhys, tcb.SOCK_EPOLL_EXTRA_SLOTS)
-        for i in 0..tcb.SOCK_EPOLL_EXTRA_SLOTS {
-            let e = tbl[i]
-            if e.used != 0 && int(e.sockIdx) == sIdx {
-                notifyEpollTargetWithRev(core, pm, e.epollNodeIdx, e.epollCore, e.epollGen, rev)
-            }
-        }
-    }
+    core.waitHeadNotify(pm, wh, ring.WH_OBJ_SOCK, u16(sIdx), rev)
 }
 
 pub fn notifyEventFdEpoll(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, eIdx: int) {
     if eIdx < 0 || eIdx >= 32 { return }
-    notifySingleEpollTarget(core, pm, tcb.FD_EVENTFD, eIdx, core.efdEpollNode[eIdx], core.efdEpollCore[eIdx], core.efdEpollGen[eIdx])
+    let wh = core.eventfds[eIdx].waitHead
+    if !wh.hasWatchers() { return }
+    let rev = fdPollEventsByRes(core, pm, 0, tcb.FD_EVENTFD, u16(eIdx), u32(0))
+    core.waitHeadNotify(pm, wh, ring.WH_OBJ_EFD, u16(eIdx), rev)
 }
 
 pub fn notifyPipeEpoll(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, pIdx: int) {
     if pIdx < 0 || pIdx >= 16 { return }
-    notifySingleEpollTarget(core, pm, tcb.FD_PIPE_READ, pIdx, core.pipeEpollNode[pIdx], core.pipeEpollCore[pIdx], core.pipeEpollGen[pIdx])
+    let wh = core.pipes[pIdx].waitHead
+    if !wh.hasWatchers() { return }
+    let rev = fdPollEventsByRes(core, pm, 0, tcb.FD_PIPE_READ, u16(pIdx), u32(0)) |
+              fdPollEventsByRes(core, pm, 0, tcb.FD_PIPE_WRITE, u16(pIdx), u32(0))
+    core.waitHeadNotify(pm, wh, ring.WH_OBJ_PIPE, u16(pIdx), rev)
 }
 
 pub fn blkdevQueueBytes(q: &virtio_blk.CoreBlkQueue): u64 {
@@ -1364,7 +1342,7 @@ pub fn blkdevQueueBytes(q: &virtio_blk.CoreBlkQueue): u64 {
 }
 
 pub fn blkdevBytes(core: &tcb.CoreLocal): u64 {
-    return blkdevQueueBytes(&core.blkQueue)
+    return blkdevQueueBytes(&cold.ofRo(core)[0].blkQueue)
 }
 
 pub fn fillStatForBlkdev(core: &tcb.CoreLocal, st: mut &[byte]) {
@@ -1372,7 +1350,7 @@ pub fn fillStatForBlkdev(core: &tcb.CoreLocal, st: mut &[byte]) {
 }
 
 pub fn fillStatForBlkdevB(core: &tcb.CoreLocal, st: mut &[byte]) {
-    lexfs.fillStatBuf(8, 0x6180, blkdevQueueBytes(&core.blkQueueB), 1, st)
+    lexfs.fillStatBuf(8, 0x6180, blkdevQueueBytes(&cold.ofRo(core)[0].blkQueueB), 1, st)
 }
 
 pub fn fillStatForNode(v: &vfs.CoreVfs, nodeIdx: int, st: mut &[byte]) {
@@ -1413,10 +1391,7 @@ pub fn checkVfsStickyDelete(core: &tcb.CoreLocal, idx: int, parentIdx: int, targ
 }
 
 pub fn fillStatForDev(devKind: byte, st: mut &[byte]) {
-    if devKind == tcb.FD_DEV_NULL || devKind == tcb.FD_DEV_ZERO || devKind == tcb.FD_DEV_URANDOM {
-        let ino: u32 = if devKind == tcb.FD_DEV_NULL { 2 } else if devKind == tcb.FD_DEV_ZERO { 3 } else { 5 }
-        lexfs.fillStatBuf(ino, 0x21b6, 0, 1, st)
-    } else if devKind == tcb.FD_PS2_RAW {
+    if devKind == tcb.FD_PS2_RAW {
         lexfs.fillStatBuf(12, 0x2180, 0, 1, st)
     } else if devKind == tcb.FD_DEV_LEXLINK {
         lexfs.fillStatBuf(14, 0x2180, 4096, 1, st)
@@ -1425,12 +1400,26 @@ pub fn fillStatForDev(devKind: byte, st: mut &[byte]) {
     }
 }
 
-pub fn fillStatForProcFfdc(core: &tcb.CoreLocal, st: mut &[byte]) {
-    lexfs.fillStatBuf(300, 0x8124, u64(core.ffdc.formatTotalSize()), 1, st)
-}
-
-pub fn fillStatForProcFb(core: &tcb.CoreLocal, st: mut &[byte]) {
-    desktop_mod.fillStatForProcFb(core, st)
+pub fn synthStat(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, callerIdx: int, fe: tcb.FdEntry, st: mut &[byte]) {
+    let code = tcb.synthCode(fe)
+    if code <= tcb.SYNTH_DEV_URANDOM {
+        let ino: u32 = if code == tcb.SYNTH_DEV_NULL { 2 } else if code == tcb.SYNTH_DEV_ZERO { 3 } else { 5 }
+        lexfs.fillStatBuf(ino, 0x21b6, 0, 1, st)
+    } else if code == tcb.SYNTH_PROC_FFDC {
+        lexfs.fillStatBuf(300, 0x8124, u64(cold.ofRo(core)[0].ffdc.formatTotalSize()), 1, st)
+    } else if code == tcb.SYNTH_PROC_FB {
+        desktop_mod.fillStatForProcFb(core, st)
+    } else if code == tcb.SYNTH_PROC_ACPI {
+        lexfs.fillStatBuf(302, 0x8124, u64(lseekSmallProcSize(core, code)), 1, st)
+    } else if code == tcb.SYNTH_PROC_PCI {
+        var tmp: [1]byte = [0; 1]
+        let total = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].vfio.formatProcPciRange(mut &arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].acpi, core.hhdmBase, mut &tmp, 0)
+        lexfs.fillStatBuf(303, 0x8124, total, 1, st)
+    } else if tcb.synthIsSys(fe) {
+        procfs.fillStatForSysEntry(core, pm, callerIdx, fe, st)
+    } else {
+        procfs.fillStatForEntry(core, pm, fe, st)
+    }
 }
 
 fn collectCoreIrqs(core: &tcb.CoreLocal, isVfio: bool, fallback: u64, outC0: mut &u64, outC1: mut &u64): u64 {
@@ -1463,22 +1452,11 @@ fn formatAcpiBuf(core: &tcb.CoreLocal, out: mut &[byte]): int {
     var vfC1: u64 = 0
     let vfTotal = collectCoreIrqs(core, true, core.vfioIrqs, mut &vfC0, mut &vfC1)
     let patVal = arch.rdmsr(arch.MSR_IA32_PAT)
-    return core.acpi.formatProcAcpi(core.nvme.ioQueues, nvTotal, nvC0, nvC1, vfTotal, vfC0, vfC1, patVal, out)
-}
-
-pub fn fillStatForProcAcpi(core: &tcb.CoreLocal, st: mut &[byte]) {
-    var tmp: [384]byte = [0; 384]
-    lexfs.fillStatBuf(302, 0x8124, u64(formatAcpiBuf(core, mut &tmp)), 1, st)
-}
-
-pub fn fillStatForProcPci(core: mut &tcb.CoreLocal, st: mut &[byte]) {
-    var tmp: [1]byte = [0; 1]
-    let total = core.vfio.formatProcPciRange(mut &core.acpi, core.hhdmBase, mut &tmp, 0)
-    lexfs.fillStatBuf(303, 0x8124, total, 1, st)
+    return cold.ofRo(core)[0].acpi.formatProcAcpi(cold.ofRo(core)[0].nvme.ioQueues, nvTotal, nvC0, nvC1, vfTotal, vfC0, vfC1, patVal, out)
 }
 
 pub fn fillStatForNvme(core: &tcb.CoreLocal, st: mut &[byte]) {
-    lexfs.fillStatBuf(6, 0x6180, core.nvme.numBlocks4k * 4096, 1, st)
+    lexfs.fillStatBuf(6, 0x6180, arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.numBlocks4k * 4096, 1, st)
 }
 
 pub fn fillStatForFd(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, fe: tcb.FdEntry, callerIdx: int, st: mut &[byte]) {
@@ -1505,18 +1483,8 @@ pub fn fillStatForFd(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, fe: tcb.FdEn
         ring.putU64LE(st, 56, 4096)
     } else if fe.kind == tcb.FD_MEMFD {
         lexfs.fillStatBuf(3000 + u32(fe.targetIdx), 0x81a4, memfd.sizeOf(core, pm, int(fe.targetIdx)), 1, st)
-    } else if fe.kind == tcb.FD_PROC_FFDC {
-        fillStatForProcFfdc(core, st)
-    } else if fe.kind == tcb.FD_PROC_FB {
-        fillStatForProcFb(core, st)
-    } else if fe.kind == tcb.FD_PROC_ACPI {
-        fillStatForProcAcpi(core, st)
-    } else if fe.kind == tcb.FD_PROC_PCI {
-        fillStatForProcPci(core, st)
-    } else if fe.kind == tcb.FD_PROC_DIR || procfs.isProcFileKind(fe.kind) {
-        procfs.fillStatForEntry(core, pm, fe, st)
-    } else if fe.kind == tcb.FD_SYS_DIR || fe.kind == tcb.FD_SYS_FILE {
-        procfs.fillStatForSysEntry(core, pm, callerIdx, fe, st)
+    } else if fe.kind == tcb.FD_SYNTH {
+        synthStat(core, pm, callerIdx, fe, st)
     } else if fe.kind == tcb.FD_DEV_FB0 {
         desktop_mod.fillStatForFbHead(core, int(fe.targetIdx), st)
     } else if fe.kind == tcb.FD_DEV_LEXLINK {
@@ -1570,21 +1538,21 @@ fn fillStatForPath(
     let devKind = isDevPath(normSlice)
     if devKind != tcb.FD_NONE {
         if devKind == tcb.FD_BLKDEV {
-            if !core.blkQueue.ready {
+            if !arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.ready {
                 return -2 // -ENOENT
             }
             fillStatForBlkdev(core, st)
             return 0
         }
         if devKind == tcb.FD_BLKDEV_B {
-            if !core.blkQueueB.ready {
+            if !arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueueB.ready {
                 return -2 // -ENOENT
             }
             fillStatForBlkdevB(core, st)
             return 0
         }
         if devKind == tcb.FD_NVME_DEV {
-            if !core.nvme.ready {
+            if !arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.ready {
                 return -2 // -ENOENT
             }
             fillStatForNvme(core, st)
@@ -1600,6 +1568,10 @@ fn fillStatForPath(
         }
         if (devKind == tcb.FD_PS2_RAW || devKind == tcb.FD_DEV_LEXLINK) && !desktop_mod.available() {
             return -2 // -ENOENT
+        }
+        if devKind == tcb.FD_SYNTH {
+            synthStat(core, pm, idx, tcb.makeSynthFd(0, u32(synthDevCode(normSlice))), st)
+            return 0
         }
         fillStatForDev(devKind, st)
         return 0
@@ -1626,20 +1598,9 @@ fn fillStatForPath(
         ring.putU64LE(st, 40, (u64(136) << 8) | u64(ptsIdx))
         return 0
     }
-    if uaccess.bytesEqStr(normSlice, "/proc/ffdc") {
-        fillStatForProcFfdc(core, st)
-        return 0
-    }
-    if uaccess.bytesEqStr(normSlice, "/proc/fb") {
-        fillStatForProcFb(core, st)
-        return 0
-    }
-    if uaccess.bytesEqStr(normSlice, "/proc/acpi") {
-        fillStatForProcAcpi(core, st)
-        return 0
-    }
-    if uaccess.bytesEqStr(normSlice, "/proc/pci") {
-        fillStatForProcPci(core, st)
+    let spCode = synthSpecialProcCode(normSlice)
+    if spCode >= 0 {
+        synthStat(core, pm, idx, tcb.makeSynthFd(0, u32(spCode)), st)
         return 0
     }
     let pmRes = procfs.lookupPath(core, idx, normSlice)
@@ -1683,13 +1644,13 @@ pub fn sysOpen(
 
     let devKind = isDevPath(normSlice)
     if devKind != tcb.FD_NONE {
-        if devKind == tcb.FD_BLKDEV && !core.blkQueue.ready {
+        if devKind == tcb.FD_BLKDEV && !arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.ready {
             return ~u64(1) // -ENOENT
         }
-        if devKind == tcb.FD_BLKDEV_B && !core.blkQueueB.ready {
+        if devKind == tcb.FD_BLKDEV_B && !arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueueB.ready {
             return ~u64(1) // -ENOENT
         }
-        if devKind == tcb.FD_NVME_DEV && !core.nvme.ready {
+        if devKind == tcb.FD_NVME_DEV && !arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.ready {
             return ~u64(1) // -ENOENT
         }
         let fbMinor = desktop_mod.fbMinorFromPath(normSlice)
@@ -1738,6 +1699,9 @@ pub fn sysOpen(
         var devTarget: u16 = 0
         if devKind == tcb.FD_DEV_FB0 {
             devTarget = u16(fbMinor)
+        } else if devKind == tcb.FD_SYNTH {
+            devTarget = u16(synthDevCode(normSlice))
+            fdFlags &= 0x1f
         }
         let newFd = allocAndSetFd(core, pm, idx, 0, tcb.FdEntry{kind: devKind, flags: fdFlags, targetIdx: devTarget, offset: 0})
         if newFd < 0 {
@@ -1763,31 +1727,25 @@ pub fn sysOpen(
         return u64(newFd)
     }
 
-    var procKind: byte = tcb.FD_NONE
-    if uaccess.bytesEqStr(normSlice, "/proc/ffdc") { procKind = tcb.FD_PROC_FFDC }
-    else if uaccess.bytesEqStr(normSlice, "/proc/fb") { procKind = tcb.FD_PROC_FB }
-    else if uaccess.bytesEqStr(normSlice, "/proc/acpi") { procKind = tcb.FD_PROC_ACPI }
-    else if uaccess.bytesEqStr(normSlice, "/proc/pci") { procKind = tcb.FD_PROC_PCI }
-    if procKind != tcb.FD_NONE {
+    let procSynth = synthSpecialProcCode(normSlice)
+    if procSynth >= 0 {
         if (flags & O_DIRECTORY) != 0 { return ~u64(19) }
         if (flags & O_ACCMODE) != 0 { return ~u64(12) }
-        let newFd = allocAndSetFd(core, pm, idx, 0, tcb.FdEntry{kind: procKind, flags: fdFlags, targetIdx: 0, offset: 0})
+        let newFd = allocAndSetFd(core, pm, idx, 0, tcb.makeSynthFd(fdFlags, u32(procSynth)))
         if newFd < 0 { return 0 -% u64(-newFd) }
         return u64(newFd)
     }
     let pmRes = procfs.lookupPath(core, idx, normSlice)
     if pmRes.kind == procfs.PROC_MATCH_ROOT || pmRes.kind == procfs.PROC_MATCH_PID_DIR {
         if (flags & O_ACCMODE) != 0 { return ~u64(20) }
-        let newFd = allocAndSetFd(core, pm, idx, 0, tcb.FdEntry{kind: tcb.FD_PROC_DIR, flags: fdFlags, targetIdx: pmRes.pid, offset: 0})
+        let newFd = allocAndSetFd(core, pm, idx, 0, tcb.makeSynthFd(fdFlags, tcb.SYNTH_PROC_DIR_BASE | u32(pmRes.pid)))
         if newFd < 0 { return 0 -% u64(-newFd) }
         return u64(newFd)
     }
     if pmRes.kind == procfs.PROC_MATCH_G_FILE || pmRes.kind == procfs.PROC_MATCH_P_FILE {
         if (flags & O_DIRECTORY) != 0 { return ~u64(19) }
         if (flags & O_ACCMODE) != 0 { return ~u64(12) }
-        let pKind = if pmRes.subkind >= 8 { tcb.FD_PROC_FILE_EXT } else { tcb.FD_PROC_FILE }
-        let pFlags = (fdFlags & 0x1f) | ((pmRes.subkind & 7) << 5)
-        let newFd = allocAndSetFd(core, pm, idx, 0, tcb.FdEntry{kind: pKind, flags: pFlags, targetIdx: pmRes.pid, offset: 0})
+        let newFd = allocAndSetFd(core, pm, idx, 0, tcb.makeProcFileFd(fdFlags, pmRes.subkind, pmRes.pid))
         if newFd < 0 { return 0 -% u64(-newFd) }
         return u64(newFd)
     }
@@ -1800,14 +1758,14 @@ pub fn sysOpen(
     let smRes = procfs.lookupSysPath(normSlice)
     if smRes.kind == procfs.SYS_MATCH_DIR {
         if (flags & O_ACCMODE) != 0 { return ~u64(20) } // -EISDIR
-        let newFd = allocAndSetFd(core, pm, idx, 0, tcb.FdEntry{kind: tcb.FD_SYS_DIR, flags: fdFlags, targetIdx: u16(smRes.subkind), offset: 0})
+        let newFd = allocAndSetFd(core, pm, idx, 0, tcb.makeSynthFd(fdFlags, tcb.SYNTH_SYS_DIR_BASE + u32(smRes.subkind)))
         if newFd < 0 { return 0 -% u64(-newFd) }
         return u64(newFd)
     }
     if smRes.kind == procfs.SYS_MATCH_FILE {
         if (flags & O_DIRECTORY) != 0 { return ~u64(19) } // -ENOTDIR
         if (flags & O_ACCMODE) != 0 || (flags & O_TRUNC) != 0 { return ~u64(29) } // -EROFS
-        let newFd = allocAndSetFd(core, pm, idx, 0, tcb.FdEntry{kind: tcb.FD_SYS_FILE, flags: fdFlags, targetIdx: u16(smRes.subkind), offset: 0})
+        let newFd = allocAndSetFd(core, pm, idx, 0, tcb.makeSynthFd(fdFlags, tcb.SYNTH_SYS_FILE_BASE + u32(smRes.subkind)))
         if newFd < 0 { return 0 -% u64(-newFd) }
         return u64(newFd)
     }
@@ -2014,13 +1972,44 @@ fn applySeekOffset(curOff: u32, sz: int, off: int, whence: u64): int {
     return newOff
 }
 
-fn lseekSmallProcSize(core: &tcb.CoreLocal, kind: byte): int {
-    if kind == tcb.FD_PROC_FB {
+fn lseekSmallProcSize(core: &tcb.CoreLocal, code: u32): int {
+    if code == tcb.SYNTH_PROC_FB {
         var tmp: [512]byte = [0; 512]
         return desktop_mod.formatProcFb(core, mut &tmp)
     }
     var tmp: [384]byte = [0; 384]
     return formatAcpiBuf(core, mut &tmp)
+}
+
+pub fn synthLseek(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: int, fe: tcb.FdEntry, offU64: u64, whence: u64): u64 {
+    let code = tcb.synthCode(fe)
+    if code == tcb.SYNTH_DEV_NULL || code == tcb.SYNTH_DEV_ZERO {
+        return 0
+    }
+    var sz: int = 0
+    if code == tcb.SYNTH_PROC_FFDC {
+        sz = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].ffdc.formatTotalSize()
+    } else if code == tcb.SYNTH_PROC_FB || code == tcb.SYNTH_PROC_ACPI {
+        sz = lseekSmallProcSize(core, code)
+    } else if code == tcb.SYNTH_PROC_PCI {
+        var tmp: [1]byte = [0; 1]
+        sz = int(arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].vfio.formatProcPciRange(mut &arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].acpi, core.hhdmBase, mut &tmp, 0))
+    } else if (code >= tcb.SYNTH_PROC_GFILE_BASE && code < 80) || code >= tcb.SYNTH_PROC_PFILE_BASE {
+        sz = int(procfs.measureFormattedSize(core, pm, tcb.synthProcSubkind(fe), tcb.synthProcPid(fe)))
+    } else if tcb.synthIsDir(fe) {
+        sz = 0
+    } else if code >= tcb.SYNTH_SYS_FILE_BASE && code < tcb.SYNTH_PROC_GFILE_BASE {
+        var tmp: [64]byte = [0; 64]
+        sz = procfs.formatSysFile(core, pm, idx, tcb.synthSysId(fe), mut &tmp)
+    } else {
+        return ~u64(21) // -EINVAL
+    }
+    let off = uaccess.u64ToSignedInt(offU64)
+    let res = applySeekOffset(fe.offset, sz, off, whence)
+    if res < 0 { return ~u64(21) }
+    if u64(res) >= 0x1_0000_0000 { return ~u64(74) }
+    setFdOffset(core, pm, idx, fd, u32(res))
+    return u64(res)
 }
 
 pub fn sysLseek(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u64, offU64: u64, whence: u64): u64 {
@@ -2035,43 +2024,17 @@ pub fn sysLseek(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u64
        fe.kind == tcb.FD_PTY_MASTER || fe.kind == tcb.FD_PTY_SLAVE || fe.kind == tcb.FD_PS2_RAW {
         return ~u64(28) // -ESPIPE (-29)
     }
-    if fe.kind == tcb.FD_DEV_NULL || fe.kind == tcb.FD_DEV_ZERO {
-        return 0
+    if fe.kind == tcb.FD_SYNTH {
+        return synthLseek(core, pm, idx, int(fd), fe, offU64, whence)
     }
     let off = uaccess.u64ToSignedInt(offU64)
     var sz: int = 0
     if fe.kind == tcb.FD_BLKDEV {
         sz = int(blkdevBytes(core))
     } else if fe.kind == tcb.FD_BLKDEV_B {
-        sz = int(blkdevQueueBytes(&core.blkQueueB))
+        sz = int(blkdevQueueBytes(&arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueueB))
     } else if fe.kind == tcb.FD_NVME_DEV {
-        sz = int(core.nvme.numBlocks4k * 4096)
-    } else if fe.kind == tcb.FD_PROC_FFDC {
-        sz = core.ffdc.formatTotalSize()
-    } else if fe.kind == tcb.FD_PROC_FB || fe.kind == tcb.FD_PROC_ACPI {
-        sz = lseekSmallProcSize(core, fe.kind)
-    } else if fe.kind == tcb.FD_PROC_PCI {
-        var tmp: [1]byte = [0; 1]
-        sz = int(core.vfio.formatProcPciRange(mut &core.acpi, core.hhdmBase, mut &tmp, 0))
-    } else if procfs.isProcFileKind(fe.kind) {
-        let sk = procfs.subkindOf(fe)
-        var ord = procBufOrder(core.cpuCount, sk)
-        var tmpPhys: u64 = 0
-        match core.pool.allocOrderZeroed(pm, ord) {
-            Some(p) { tmpPhys = p }
-            None    { ord = 0 }
-        }
-        if tmpPhys == 0 {
-            tmpPhys = match core.pool.allocZeroed(pm) { Some(p) { p } None { return ~u64(11) } }
-        }
-        let tmp = pm.sliceMut[byte](tmpPhys, 4096 << ord)
-        sz = procfs.formatFile(core, sk, fe.targetIdx, mut &tmp)
-        if ord > 0 { core.pool.freeOrder(pm, tmpPhys, ord) } else { core.pool.freeFrame(pm, tmpPhys) }
-    } else if fe.kind == tcb.FD_PROC_DIR || fe.kind == tcb.FD_SYS_DIR {
-        sz = 0
-    } else if fe.kind == tcb.FD_SYS_FILE {
-        var tmp: [64]byte = [0; 64]
-        sz = procfs.formatSysFile(core, pm, idx, fe.targetIdx, mut &tmp)
+        sz = int(arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.numBlocks4k * 4096)
     } else if fe.kind == tcb.FD_VFS_FILE || fe.kind == tcb.FD_VFS_DIR {
         sz = int(core.vfs.nodes()[int(fe.targetIdx)].size)
     } else if fe.kind == tcb.FD_MEMFD {
@@ -2344,22 +2307,11 @@ pub fn sysFchdir(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u6
         let _ok = core.setTcbCwd(pm, idx, &cbuf[0..plen])
         return 0
     }
-    if fe.kind == tcb.FD_PROC_DIR {
-        var pBuf: [32]byte = [0; 32]
-        var pLen = 0
-        let pStr: &str = "/proc"
-        let ps = pStr.bytes()
-        for k in 0..len(ps) { pBuf[k] = ps[k]; pLen += 1 }
-        if fe.targetIdx > 0 {
-            pBuf[pLen] = byte('/'); pLen += 1
-            procfs.appendU64(mut &pBuf, mut &pLen, u64(fe.targetIdx))
-        }
-        let _ok = core.setTcbCwd(pm, idx, &pBuf[0..pLen])
-        return 0
-    }
-    if fe.kind == tcb.FD_SYS_DIR {
-        let sStr: &str = if fe.targetIdx == procfs.SYS_DIR_SYS { "/sys" } else if fe.targetIdx == procfs.SYS_DIR_FS { "/sys/fs" } else { "/sys/fs/cgroup" }
-        let _ok = core.setTcbCwd(pm, idx, sStr.bytes())
+    if fe.kind == tcb.FD_SYNTH {
+        var sBuf: [32]byte = [0; 32]
+        let sLen = synthDirPath(fe, mut &sBuf)
+        if sLen < 0 { return ~u64(19) } // -ENOTDIR
+        let _ok = core.setTcbCwd(pm, idx, &sBuf[0..sLen])
         return 0
     }
     return ~u64(19) // -ENOTDIR
@@ -2719,7 +2671,7 @@ pub fn sysReadlink(
             ~u64(13) // -EFAULT
         }
     }
-    if isDevPath(normSlice) != tcb.FD_NONE || uaccess.bytesEqStr(normSlice, "/proc/ffdc") || uaccess.bytesEqStr(normSlice, "/proc/fb") || uaccess.bytesEqStr(normSlice, "/proc/acpi") || uaccess.bytesEqStr(normSlice, "/proc/pci") {
+    if isDevPath(normSlice) != tcb.FD_NONE || synthSpecialProcCode(normSlice) >= 0 {
         return ~u64(21) // -EINVAL
     }
     return ~u64(1) // -ENOENT
@@ -2840,9 +2792,9 @@ pub fn sysIoctl(
             let bsz = if kind == tcb.FD_BLKDEV {
                 blkdevBytes(core)
             } else if kind == tcb.FD_BLKDEV_B {
-                blkdevQueueBytes(&core.blkQueueB)
+                blkdevQueueBytes(&arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueueB)
             } else {
-                core.nvme.numBlocks4k * 4096
+                arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.numBlocks4k * 4096
             }
             ring.putU64LE(mut &szBuf, 0, bsz)
             return if uaccess.copyToUser(mut &core.pool, pm, cr3, arg, &szBuf) { 0 } else { ~u64(13) }
@@ -2951,9 +2903,9 @@ pub fn sysAccess(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, dirfdU
     let devKind = isDevPath(normSlice)
     let fbMinor = desktop_mod.fbMinorFromPath(normSlice)
     if devKind != tcb.FD_NONE {
-        if (devKind == tcb.FD_BLKDEV && !core.blkQueue.ready) ||
-           (devKind == tcb.FD_BLKDEV_B && !core.blkQueueB.ready) ||
-           (devKind == tcb.FD_NVME_DEV && !core.nvme.ready) ||
+        if (devKind == tcb.FD_BLKDEV && !arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.ready) ||
+           (devKind == tcb.FD_BLKDEV_B && !arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueueB.ready) ||
+           (devKind == tcb.FD_NVME_DEV && !arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.ready) ||
            (devKind == tcb.FD_DEV_FB0 && !desktop_mod.fbHeadUsable(core, fbMinor)) ||
            ((devKind == tcb.FD_PS2_RAW || devKind == tcb.FD_DEV_LEXLINK) && !desktop_mod.available()) {
             return ~u64(1) // -ENOENT
@@ -2969,10 +2921,7 @@ pub fn sysAccess(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, dirfdU
     }
     if uaccess.bytesEqStr(normSlice, "/dev/ptmx") ||
        uaccess.bytesEqStr(normSlice, "/dev/pts") ||
-       uaccess.bytesEqStr(normSlice, "/proc/ffdc") ||
-       uaccess.bytesEqStr(normSlice, "/proc/fb") ||
-       uaccess.bytesEqStr(normSlice, "/proc/acpi") ||
-       uaccess.bytesEqStr(normSlice, "/proc/pci") ||
+       synthSpecialProcCode(normSlice) >= 0 ||
        procfs.lookupPath(core, idx, normSlice).kind != procfs.PROC_MATCH_NONE ||
        procfs.lookupSysPath(normSlice).kind != procfs.SYS_MATCH_NONE {
         return 0
@@ -2999,6 +2948,19 @@ pub fn sysAccess(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, dirfdU
     return ~u64(1) // -ENOENT
 }
 
+pub fn synthGetdents(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: int, fe: tcb.FdEntry, dirpVa: u64, count: u64): u64 {
+    let code = tcb.synthCode(fe)
+    if code >= tcb.SYNTH_PROC_DIR_BASE && code < tcb.SYNTH_PROC_PFILE_BASE {
+        if dirpVa == 0 { return ~u64(13) }
+        return procfs.getdents(core, pm, idx, fd, dirpVa, count)
+    }
+    if code >= tcb.SYNTH_SYS_DIR_BASE && code < tcb.SYNTH_SYS_FILE_BASE {
+        if dirpVa == 0 { return ~u64(13) }
+        return procfs.sysGetdents(core, pm, idx, fd, dirpVa, count)
+    }
+    return ~u64(19) // -ENOTDIR
+}
+
 pub fn sysGetdents64(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u64, dirpVa: u64, count: u64): u64 {
     if fd >= u64(tcb.MAX_FDS) {
         return ~u64(8) // -EBADF
@@ -3008,13 +2970,8 @@ pub fn sysGetdents64(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd
         return ~u64(8) // -EBADF
     }
     let feKind = fe.kind
-    if feKind == tcb.FD_PROC_DIR {
-        if dirpVa == 0 { return ~u64(13) }
-        return procfs.getdents(core, pm, idx, int(fd), dirpVa, count)
-    }
-    if feKind == tcb.FD_SYS_DIR {
-        if dirpVa == 0 { return ~u64(13) }
-        return procfs.sysGetdents(core, pm, idx, int(fd), dirpVa, count)
+    if feKind == tcb.FD_SYNTH {
+        return synthGetdents(core, pm, idx, int(fd), fe, dirpVa, count)
     }
     if feKind != tcb.FD_VFS_DIR {
         return ~u64(19) // -ENOTDIR
@@ -3170,14 +3127,14 @@ pub fn consumeSerialLine(
         return 0
     }
     var kbuf: [256]byte = [0; 256]
-    var head = core.ttyRxHead
-    let tail = core.ttyRxTail
+    var head = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].ttyRxHead
+    let tail = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].ttyRxTail
     var copied = 0
     var sawNewline = false
     let limit = if maxLen > 256 { 256 } else { int(maxLen) }
 
     while head != tail && copied < limit {
-        let ch = core.ttyRxBuf[int(head) & 255]
+        let ch = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].ttyRxBuf[int(head) & 255]
         kbuf[copied] = ch
         copied += 1
         head = head +% 1
@@ -3192,38 +3149,25 @@ pub fn consumeSerialLine(
     if !uaccess.copyToUser(mut &core.pool, pm, cr3, userVa, &kbuf[0..copied]) {
         return ~u64(13) // -EFAULT
     }
-    core.ttyRxHead = head
-    if sawNewline && core.ttyLineCount > 0 {
-        core.ttyLineCount -= 1
+    arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].ttyRxHead = head
+    if sawNewline && arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].ttyLineCount > 0 {
+        arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].ttyLineCount -= 1
     }
     return u64(copied)
 }
 
-pub fn readProcFfdc(
-    core: mut &tcb.CoreLocal,
-    pm: arch.PhysMapper,
-    idx: int,
-    fd: int,
-    userVa: u64,
-    count: u64
-): u64 {
-    let total = core.ffdc.writeSeq
+fn readProcFfdc(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: int, userVa: u64, count: u64): u64 {
+    let total = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].ffdc.writeSeq
     let off = int(core.getFd(pm, idx, fd).offset)
-    if total == 0 {
-        return 0
-    }
-    let startSeq: u32 = if total > u32(ffdc.FFDC_RING_SIZE) {
-        total - u32(ffdc.FFDC_RING_SIZE)
-    } else {
-        0
-    }
+    if total == 0 { return 0 }
+    let startSeq: u32 = if total > u32(ffdc.FFDC_RING_SIZE) { total - u32(ffdc.FFDC_RING_SIZE) } else { 0 }
     var ebuf: [320]byte = [0; 320]
     var curOff = 0
     var copied = 0
     var seq = startSeq
     let cr3 = core.tcbPtr(idx)[0].regs.cr3
     while seq != total && u64(copied) < count {
-        let elen = core.ffdc.formatEntry(seq, mut &ebuf)
+        let elen = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].ffdc.formatEntry(seq, mut &ebuf)
         let entryEnd = curOff + elen
         if entryEnd > off {
             let sOff = if off > curOff { off - curOff } else { 0 }
@@ -3245,25 +3189,12 @@ pub fn readProcFfdc(
     return u64(copied)
 }
 
-fn copyProcSliceToUser(
-    core: mut &tcb.CoreLocal,
-    pm: arch.PhysMapper,
-    idx: int,
-    fd: int,
-    userVa: u64,
-    count: u64,
-    sbuf: &[byte],
-    totalLen: int
-): u64 {
+fn copyProcSliceToUser(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: int, userVa: u64, count: u64, sbuf: &[byte], totalLen: int): u64 {
     let off = int(core.getFd(pm, idx, fd).offset)
-    if off >= totalLen || count == 0 {
-        return 0
-    }
+    if off >= totalLen || count == 0 { return 0 }
     let avail = totalLen - off
     let step = if count < u64(avail) { int(count) } else { avail }
-    if step <= 0 {
-        return 0
-    }
+    if step <= 0 { return 0 }
     if !uaccess.copyToUser(mut &core.pool, pm, core.tcbPtr(idx)[0].regs.cr3, userVa, &sbuf[off..(off + step)]) {
         return ~u64(13) // -EFAULT
     }
@@ -3271,87 +3202,36 @@ fn copyProcSliceToUser(
     return u64(step)
 }
 
-pub fn readLexLink(
-    core: mut &tcb.CoreLocal,
-    pm: arch.PhysMapper,
-    idx: int,
-    fd: int,
-    userVa: u64,
-    count: u64
-): u64 {
+pub fn readLexLink(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: int, userVa: u64, count: u64): u64 {
     var sbuf: [512]byte = [0; 512]
     let totalLen = desktop_mod.formatLexLink(core, mut &sbuf)
     return copyProcSliceToUser(core, pm, idx, fd, userVa, count, &sbuf, totalLen)
 }
 
-pub fn writeLexLink(
-    core: mut &tcb.CoreLocal,
-    pm: arch.PhysMapper,
-    idx: int,
-    userVa: u64,
-    count: u64
-): u64 {
+pub fn writeLexLink(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, userVa: u64, count: u64): u64 {
     return desktop_mod.writeLexLink(core, pm, idx, userVa, count)
 }
 
-pub fn readProcFb(
-    core: mut &tcb.CoreLocal,
-    pm: arch.PhysMapper,
-    idx: int,
-    fd: int,
-    userVa: u64,
-    count: u64
-): u64 {
+fn readSmallProc(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: int, userVa: u64, count: u64, isFb: bool): u64 {
     var sbuf: [512]byte = [0; 512]
-    let totalLen = desktop_mod.formatProcFb(core, mut &sbuf)
+    let totalLen = if isFb { desktop_mod.formatProcFb(core, mut &sbuf) } else { formatAcpiBuf(core, mut &sbuf) }
     return copyProcSliceToUser(core, pm, idx, fd, userVa, count, &sbuf, totalLen)
 }
 
-pub fn readProcAcpi(
-    core: mut &tcb.CoreLocal,
-    pm: arch.PhysMapper,
-    idx: int,
-    fd: int,
-    userVa: u64,
-    count: u64
-): u64 {
-    var sbuf: [384]byte = [0; 384]
-    let totalLen = formatAcpiBuf(core, mut &sbuf)
-    return copyProcSliceToUser(core, pm, idx, fd, userVa, count, &sbuf, totalLen)
-}
-
-pub fn readProcPci(
-    core: mut &tcb.CoreLocal,
-    pm: arch.PhysMapper,
-    idx: int,
-    fd: int,
-    userVa: u64,
-    count: u64
-): u64 {
+fn readProcPci(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: int, userVa: u64, count: u64): u64 {
     let off = u64(core.getFd(pm, idx, fd).offset)
     if count == 0 { return u64(0) }
-    let bufPhys = match core.pool.allocZeroed(pm) {
-        Some(p) { p }
-        None    { return ~u64(11) }
-    }
+    let bufPhys = match core.pool.allocZeroed(pm) { Some(p) { p } None { return ~u64(11) } }
     let sbuf = pm.sliceMut[byte](bufPhys, 4096)
-    let totalLen = core.vfio.formatProcPciRange(mut &core.acpi, core.hhdmBase, mut &sbuf, off)
-    if totalLen <= off {
-        core.pool.freeFrame(pm, bufPhys)
-        return u64(0)
-    }
+    let totalLen = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].vfio.formatProcPciRange(mut &arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].acpi, core.hhdmBase, mut &sbuf, off)
+    if totalLen <= off { core.pool.freeFrame(pm, bufPhys); return u64(0) }
     let avail = totalLen - off
     let cap = if avail > u64(4096) { u64(4096) } else { avail }
     let step = if count < cap { int(count) } else { int(cap) }
-    if step <= 0 {
-        core.pool.freeFrame(pm, bufPhys)
-        return u64(0)
-    }
+    if step <= 0 { core.pool.freeFrame(pm, bufPhys); return u64(0) }
     let ok = uaccess.copyToUser(mut &core.pool, pm, core.tcbPtr(idx)[0].regs.cr3, userVa, &sbuf[0..step])
     core.pool.freeFrame(pm, bufPhys)
-    if !ok {
-        return ~u64(13) // -EFAULT
-    }
+    if !ok { return ~u64(13) }
     setFdOffset(core, pm, idx, fd, u32(off + u64(step)))
     return u64(step)
 }
@@ -3400,70 +3280,24 @@ pub fn sysClockSettime(
     return 0
 }
 
-fn procBufOrder(cpuCount: byte, subkind: byte): int {
-    if subkind == procfs.PROC_G_CORES || subkind == procfs.PROC_G_STAT || subkind == procfs.PROC_G_CPUINFO {
-        if cpuCount > 128 { return 3 }
-        if cpuCount > 48  { return 2 }
-    }
-    return 1
-}
-
-pub fn readProcFile(
-    core: mut &tcb.CoreLocal,
-    pm: arch.PhysMapper,
-    idx: int,
-    fd: int,
-    userVa: u64,
-    count: u64
-): u64 {
-    let fe = core.getFd(pm, idx, fd)
-    let sk = procfs.subkindOf(fe)
-    var ord = procBufOrder(core.cpuCount, sk)
+fn readProcFile(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: int, fe: tcb.FdEntry, userVa: u64, count: u64): u64 {
+    let sk = tcb.synthProcSubkind(fe)
+    var ord = procfs.procBufOrder(core.cpuCount, sk)
     var bufPhys: u64 = 0
-    match core.pool.allocOrderZeroed(pm, ord) {
-        Some(p) { bufPhys = p }
-        None    { ord = 0 }
-    }
+    match core.pool.allocOrderZeroed(pm, ord) { Some(p) { bufPhys = p } None { ord = 0 } }
     if bufPhys == 0 {
-        bufPhys = match core.pool.allocZeroed(pm) {
-            Some(p) { p }
-            None    { return ~u64(11) }
-        }
+        bufPhys = match core.pool.allocZeroed(pm) { Some(p) { p } None { return ~u64(11) } }
     }
-    let cap = 4096 << ord
-    let sbuf = pm.sliceMut[byte](bufPhys, cap)
-    let totalLen = procfs.formatFile(core, sk, fe.targetIdx, mut &sbuf)
+    let sbuf = pm.sliceMut[byte](bufPhys, 4096 << ord)
+    let totalLen = procfs.formatFile(core, sk, tcb.synthProcPid(fe), mut &sbuf)
     let res = copyProcSliceToUser(core, pm, idx, fd, userVa, count, &sbuf, totalLen)
     if ord > 0 { core.pool.freeOrder(pm, bufPhys, ord) } else { core.pool.freeFrame(pm, bufPhys) }
     return res
 }
 
-pub fn readSysFile(
-    core: mut &tcb.CoreLocal,
-    pm: arch.PhysMapper,
-    idx: int,
-    fd: int,
-    userVa: u64,
-    count: u64
-): u64 {
-    let fe = core.getFd(pm, idx, fd)
+fn readSysFileAt(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: int, fe: tcb.FdEntry, userVa: u64, count: u64, offset: u64, updateOff: bool): u64 {
     var sbuf: [128]byte = [0; 128]
-    let totalLen = procfs.formatSysFile(core, pm, idx, fe.targetIdx, mut &sbuf)
-    return copyProcSliceToUser(core, pm, idx, fd, userVa, count, &sbuf, totalLen)
-}
-
-pub fn preadSysFile(
-    core: mut &tcb.CoreLocal,
-    pm: arch.PhysMapper,
-    idx: int,
-    fd: int,
-    userVa: u64,
-    count: u64,
-    offset: u64
-): u64 {
-    let fe = core.getFd(pm, idx, fd)
-    var sbuf: [128]byte = [0; 128]
-    let totalLen = procfs.formatSysFile(core, pm, idx, fe.targetIdx, mut &sbuf)
+    let totalLen = procfs.formatSysFile(core, pm, idx, tcb.synthSysId(fe), mut &sbuf)
     if offset >= u64(totalLen) || count == 0 { return 0 }
     let off = int(offset)
     let avail = totalLen - off
@@ -3472,7 +3306,84 @@ pub fn preadSysFile(
     if !uaccess.copyToUser(mut &core.pool, pm, core.tcbPtr(idx)[0].regs.cr3, userVa, &sbuf[off..(off + step)]) {
         return ~u64(13) // -EFAULT
     }
+    if updateOff { setFdOffset(core, pm, idx, fd, u32(off + step)) }
     return u64(step)
+}
+
+fn readDevZeroToUser(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cr3: u64, userVa: u64, count: u64): u64 {
+    var zeros: [512]byte = [0; 512]
+    var done: u64 = 0
+    while done < count {
+        let step = if (count - done) > 512 { 512 } else { int(count - done) }
+        if !uaccess.copyToUser(mut &core.pool, pm, cr3, userVa + done, &zeros[0..step]) {
+            return if done > 0 { done } else { ~u64(13) }
+        }
+        done += u64(step)
+    }
+    return done
+}
+
+fn mixDevUrandomFromUser(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cr3: u64, userVa: u64, count: u64) {
+    var seedBuf: [64]byte = [0; 64]
+    let mixN = if count > 64 { 64 } else { int(count) }
+    if mixN > 0 && uaccess.copyFromUser(pm, cr3, userVa, mut &seedBuf[0..mixN]) {
+        var acc: u64 = arch.rdtsc()
+        for i in 0..mixN { acc = (acc *% 131) ^ u64(seedBuf[i]) }
+        let _ = uaccess.nextRand64(mut &core.rngState, acc)
+    }
+}
+
+pub fn synthRead(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, cr3: u64, fd: int, fe: tcb.FdEntry, userVa: u64, count: u64, isDirect: bool): u64 {
+    let code = tcb.synthCode(fe)
+    if code == tcb.SYNTH_DEV_NULL { return 0 }
+    if code == tcb.SYNTH_DEV_ZERO { return readDevZeroToUser(core, pm, cr3, userVa, count) }
+    if code == tcb.SYNTH_DEV_URANDOM {
+        var done: u64 = 0
+        let tNow = arch.loadAcquireU64(&core.ticks)
+        while done < count {
+            let step = if (count - done) > 4096 { 4096 } else { int(count - done) }
+            let got  = uaccess.fillRandomBytes(mut &core.pool, mut &core.rngState, tNow, core.coreId, pm, cr3, userVa + done, step)
+            if got >= 0xffff_ffff_ffff_f000 { return if done > 0 { done } else { got } }
+            done += got
+            if int(got) < step { break }
+        }
+        return done
+    }
+    if tcb.synthIsDir(fe) { return ~u64(20) } // -EISDIR
+    if isDirect { return ~u64(37) }           // -ENOSYS
+    if code == tcb.SYNTH_PROC_FFDC { return readProcFfdc(core, pm, idx, fd, userVa, count) }
+    if code == tcb.SYNTH_PROC_FB || code == tcb.SYNTH_PROC_ACPI {
+        return readSmallProc(core, pm, idx, fd, userVa, count, code == tcb.SYNTH_PROC_FB)
+    }
+    if code == tcb.SYNTH_PROC_PCI { return readProcPci(core, pm, idx, fd, userVa, count) }
+    if code >= tcb.SYNTH_SYS_FILE_BASE && code < tcb.SYNTH_PROC_GFILE_BASE {
+        return readSysFileAt(core, pm, idx, fd, fe, userVa, count, u64(fe.offset), true)
+    }
+    if (code >= tcb.SYNTH_PROC_GFILE_BASE && code < 80) || code >= tcb.SYNTH_PROC_PFILE_BASE {
+        return readProcFile(core, pm, idx, fd, fe, userVa, count)
+    }
+    return ~u64(21) // -EINVAL
+}
+
+pub fn synthWrite(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cr3: u64, fe: tcb.FdEntry, userVa: u64, count: u64): u64 {
+    if tcb.synthIsSys(fe) { return ~u64(29) } // -EROFS
+    if (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 0 { return ~u64(8) } // -EBADF
+    if count == 0 { return 0 }
+    let code = tcb.synthCode(fe)
+    if code == tcb.SYNTH_DEV_NULL || code == tcb.SYNTH_DEV_ZERO { return count }
+    if code == tcb.SYNTH_DEV_URANDOM { mixDevUrandomFromUser(core, pm, cr3, userVa, count); return count }
+    return ~u64(21) // -EINVAL
+}
+
+pub fn synthPreadWrite(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: int, fe: tcb.FdEntry, bufVa: u64, count: u64, offset: u64, isWrite: bool): u64 {
+    let code = tcb.synthCode(fe)
+    if code >= tcb.SYNTH_SYS_FILE_BASE && code < tcb.SYNTH_PROC_GFILE_BASE {
+        return if isWrite { ~u64(29) } else { readSysFileAt(core, pm, idx, fd, fe, bufVa, count, offset, false) }
+    }
+    if code >= tcb.SYNTH_SYS_DIR_BASE && code < tcb.SYNTH_SYS_FILE_BASE {
+        return if isWrite { ~u64(29) } else { ~u64(20) }
+    }
+    return ~u64(21) // -EINVAL
 }
 
 pub fn nvmeRwFromUser(
@@ -3484,10 +3395,10 @@ pub fn nvmeRwFromUser(
     userVa: u64,
     count: u64
 ): u64 {
-    if !core.nvme.ready {
+    if !arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.ready {
         return ~u64(4) // -EIO
     }
-    let devBytes = core.nvme.numBlocks4k * 4096
+    let devBytes = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.numBlocks4k * 4096
     if startOff >= devBytes {
         return if isWrite { ~u64(27) } else { 0 }
     }
@@ -3523,7 +3434,7 @@ pub fn nvmeRwFromUser(
                 }
             }
             let blk = (startOff + done) / 4096
-            if !core.nvme.io4kOnQueue(pm, 0, isWrite, blk, physPage) {
+            if !arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.io4kOnQueue(pm, 0, isWrite, blk, physPage) {
                 if done > 0 { return done }
                 return ~u64(4) // -EIO
             }
@@ -3550,7 +3461,7 @@ pub fn nvmeRwFromUser(
             let scratchSlice = pm.sliceMut[byte](scratchPhys, 4096)
             if isWrite {
                 if blkOff != 0 || step < 4096 {
-                    if !core.nvme.io4kOnQueue(pm, 0, false, blk, scratchPhys) {
+                    if !arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.io4kOnQueue(pm, 0, false, blk, scratchPhys) {
                         core.pool.freeFrame(pm, scratchPhys)
                         if done > 0 { return done }
                         return ~u64(4) // -EIO
@@ -3561,13 +3472,13 @@ pub fn nvmeRwFromUser(
                     if done > 0 { return done }
                     return ~u64(13) // -EFAULT
                 }
-                if !core.nvme.io4kOnQueue(pm, 0, true, blk, scratchPhys) {
+                if !arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.io4kOnQueue(pm, 0, true, blk, scratchPhys) {
                     core.pool.freeFrame(pm, scratchPhys)
                     if done > 0 { return done }
                     return ~u64(4) // -EIO
                 }
             } else {
-                if !core.nvme.io4kOnQueue(pm, 0, false, blk, scratchPhys) {
+                if !arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.io4kOnQueue(pm, 0, false, blk, scratchPhys) {
                     core.pool.freeFrame(pm, scratchPhys)
                     if done > 0 { return done }
                     return ~u64(4) // -EIO
@@ -3769,13 +3680,13 @@ pub fn vfsWriteFromUser(
     let curSlot = core.activeSlot()
     if curSlot >= 0 {
         let mmIdx = core.fdOwner(curSlot)
-        let mLim = core.tcbPtrRo(mmIdx)[0].memLimitPages
+        let mLim = core.tcbPtrRo(mmIdx)[0].mm.memLimitPages
         if mLim > 0 {
             let endPages = (endPos + 4095) / 4096
             let oldPages = u64(core.vfs.nodes()[nodeIdx].capBytes) / 4096
             if endPages > oldPages {
                 let need = endPages - oldPages
-                if u64(core.tcbPtrRo(mmIdx)[0].memUsedPages) + need > u64(mLim) {
+                if u64(core.tcbPtrRo(mmIdx)[0].mm.memUsedPages) + need > u64(mLim) {
                     outNewOff = startOff
                     return ~u64(27) // -ENOSPC
                 }
@@ -3948,7 +3859,7 @@ pub fn blkdevRwFromUser(
     userVa: u64,
     count: u64
 ): u64 {
-    return blkdevRwQueueFromUser(mut &core.pool, mut &core.blkQueue, pm, cr3, isWrite, startOff, userVa, count)
+    return blkdevRwQueueFromUser(mut &core.pool, mut &arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue, pm, cr3, isWrite, startOff, userVa, count)
 }
 
 pub fn blkdevBRwFromUser(
@@ -3960,7 +3871,7 @@ pub fn blkdevBRwFromUser(
     userVa: u64,
     count: u64
 ): u64 {
-    return blkdevRwQueueFromUser(mut &core.pool, mut &core.blkQueueB, pm, cr3, isWrite, startOff, userVa, count)
+    return blkdevRwQueueFromUser(mut &core.pool, mut &arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueueB, pm, cr3, isWrite, startOff, userVa, count)
 }
 
 pub fn sysStatfs(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, pathOrFd: u64, bufVa: u64, isFd: bool): u64 {
@@ -3979,10 +3890,13 @@ pub fn sysStatfs(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, pathOr
         let k = fe.kind
         if k == tcb.FD_LEXFS_FILE || k == tcb.FD_LEXFS_DIR {
             fsType = 0xef53
-        } else if k == tcb.FD_PROC_DIR || procfs.isProcFileKind(k) {
-            fsType = 0x9fa0
-        } else if k == tcb.FD_SYS_DIR || k == tcb.FD_SYS_FILE {
-            fsType = if k == tcb.FD_SYS_DIR && fe.targetIdx < 2 { u64(0x62656572) } else { u64(0x63677270) }
+        } else if k == tcb.FD_SYNTH {
+            let sc = tcb.synthCode(fe)
+            if sc >= tcb.SYNTH_PROC_GFILE_BASE {
+                fsType = 0x9fa0
+            } else if tcb.synthIsSys(fe) {
+                fsType = if tcb.synthIsDir(fe) && tcb.synthSysId(fe) < 2 { u64(0x62656572) } else { u64(0x63677270) }
+            }
         }
     } else {
         let normBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(0) * 4096, 4096)
@@ -4106,7 +4020,8 @@ pub fn sysSendfile(
         return ~u64(8) // -EBADF
     }
     if inFe.kind != tcb.FD_VFS_FILE ||
-       (outFe.kind != tcb.FD_VFS_FILE && outFe.kind != tcb.FD_DEV_NULL && outFe.kind != tcb.FD_SOCKET) {
+       (outFe.kind != tcb.FD_VFS_FILE && outFe.kind != tcb.FD_SOCKET &&
+        !(outFe.kind == tcb.FD_SYNTH && tcb.synthCode(outFe) == tcb.SYNTH_DEV_NULL)) {
         return ~u64(21) // -EINVAL (caller falls back to read/write loop)
     }
     if outFe.kind == tcb.FD_SOCKET && core.net.ready {

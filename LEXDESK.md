@@ -9,21 +9,25 @@
 **A native tiling desktop for LexellKernel — no SDL, Vulkan, X11 or Wayland.**
 
 LexDesk is the desktop environment in [LexOS](#lexos), the bootable
-UEFI/GPT distribution built from [LexellKernel](LEXKERNEL.md). It turns a
-framebuffer (`/dev/fb0` .. `/dev/fb3`) and `/dev/input0` into a working desktop:
-a 28 px **LexBar**, keyboard-driven **workspaces 1–9**, tiled PTY terminals,
-a launcher palette, and native **LexUI** applications (Taskman, LXA, SQL
-Studio, Htop) rendered through the same pure-Lexell SDF rasterizer.
+UEFI/GPT distribution built from [LexellKernel](LEXKERNEL.md). It turns up to
+four framebuffers (`/dev/fb0` .. `/dev/fb3`) and Ring-3 PS/2 + USB HID input
+(`/dev/ps2raw` + `/run/lexinput.sock`) into a complete tiling desktop: a 5-slot
+28 px **LexBar**, keyboard-driven **workspaces 1–9** plus ephemeral workspaces
+(`E10..E15`), per-workspace tiling/scrolling/master/group layouts, 9 WCAG AAA
+unified palettes with QOI wallpapers, a live-indexed **Omni-Palette**, an
+authenticated **Lock Screen**, and native **LexUI** applications (Taskman, LXA
+Agent, Htop) rendered through the same pure-Lexell SDF rasterizer.
 
-![LexDesk desktop with LexBar and a terminal running Lexell BusyBox ash, uname, and eza](lexell/docs/lexdesk/lexdesk-desktop.png)
+![LexDesk desktop with Tokyo Night QOI wallpaper, 5-slot LexBar, and unprivileged terminal running id, uname -a, and eza](lexell/docs/lexdesk/lexdesk-desktop.png)
 
 ## What it does
 
 - **Native framebuffer desktop, zero display server.** `lexui-host --desk`
-  reads input from `/dev/input0` (PS/2 or USB HID via `xhci_drv`), maps
-  `/dev/fb0..3` write-combined, and paints through the pure-Lexell dirty-tile
-  SDF rasterizer (`lexui/host/fb_raster.lxl`). There is no SDL, Vulkan, X11 or
-  Wayland layer.
+  reads Ring-3 PS/2 raw bytes from `/dev/ps2raw` (decoded by `ps2_decode.lxl`)
+  and USB HID events from `/run/lexinput.sock` (`xhci_drv --desktop-input`),
+  maps `/dev/fb0..3` write-combined, and paints through the zero-clone
+  pure-Lexell dirty-tile SDF rasterizer (`lexui/host/fb_raster.lxl`). There is
+  no SDL, Vulkan, X11 or Wayland layer.
 - **Precision 5-slot LexBar & popups.** The 28 px bar (`top` or `bottom`,
   toggleable via `Super+Shift+Space`) shows workspace pills `1..9` plus active
   ephemeral workspaces (`E10..E15`), a clickable layout-mode chip
@@ -57,12 +61,14 @@ Studio, Htop) rendered through the same pure-Lexell SDF rasterizer.
   saves pure-Lexell PNG screenshots (honoring `POLICY_SCREEN_CAPTURE_PROTECT`
   redaction); `Super+Ctrl+L` locks the screen over a pre-blurred dimmed
   backdrop authenticated via `lexlogin`'s private `socketpair` broker.
-- **Multi-window LexUI compositor.** Taskman, LXA, SQL Studio and Htop are
-  LexUI clients that connect over the per-user authenticated socket
-  (`/run/user/<uid>/lexui.sock`) with isolated per-client arenas and render into
-  the same host SDF pipeline below the 28 px LexBar—tiled alongside PTY
-  terminals or floating (`Super+V`) with decorated titlebars, drag-move,
-  edge/corner resize, z-order clipping and monocle (`Super+F`).
+- **Multi-window LexUI compositor.** Taskman (`lexui_taskman`), LXA Agent
+  (`lexui_lxa`), and Htop (`lexui_htop`) are LexUI clients that connect over the
+  per-user authenticated socket (`/run/user/<uid>/lexui.sock`) with isolated
+  per-client arenas and render into the same host SDF pipeline below the 28 px
+  LexBar—tiled alongside PTY terminals or floating (`Super+V`) with decorated
+  titlebars (`INT`/`SBX` trust badges, `[^][+][x]` buttons), 45° active border
+  gradients, SDF drop shadows, drag-move, edge/corner resize, z-order clipping
+  and monocle (`Super+F`).
 - **Independent multi-head & live CRTC mode changes.** Up to four UEFI GOP
   framebuffers (`/dev/fb0..3`) render independent per-monitor tile trees at each
   head's native resolution, and a DP 1.4 MST `LexLPAR` appliance built in-repo
@@ -79,47 +85,75 @@ Studio, Htop) rendered through the same pure-Lexell SDF rasterizer.
 
 ## Screenshots
 
-All screenshots are framebuffer captures from a 512 MiB LexOS desktop image
-(1280×800×32) booted under QEMU/KVM with OVMF.
+All screenshots are live `1280×800×32` framebuffer captures from a 512 MiB
+LexOS desktop image booted under QEMU/KVM with OVMF into an unprivileged
+`uid=1000` sandboxed session.
 
-### Desktop and terminal
+### Desktop, 5-slot LexBar & Tokyo Night wallpaper
 
-The initial workspace is a PTY-backed shell. Here Lexell BusyBox ash runs
-`echo`, `uname -a` and `eza`; the LexBar shows workspace 1 active, the `SLA`
-badge and desktop status.
+The initial workspace opens a PTY terminal framed by Tokyo Night QOI wallpaper
+in the outer/inner gaps and a 45° active border gradient. The 5-slot LexBar
+displays workspaces `1..9`, the layout-mode chip (`[DWN]`), focused title with
+live kernel WLM QoS (`INT`) and sandbox trust (`SBX`) badges, centered clock,
+1 Hz SDF vector CPU/RAM micro-sparkline, display geometry, session user, and
+Power menu button.
 
-![LexDesk desktop showing workspace pills, SLA badge, status, and a terminal running echo, uname and eza](lexell/docs/lexdesk/lexdesk-desktop.png)
+![LexDesk desktop showing Tokyo Night wallpaper, 5-slot LexBar with sparkline and INT/SBX badges, and terminal running id, uname -a, and eza](lexell/docs/lexdesk/lexdesk-desktop.png)
 
-### Launcher palette (`Super+Space`)
+### Split terminal panes, `htop` & `OP_NOTIFY` toasts (`Super+Enter`)
 
-The launcher overlays the workspace and lists the built-in apps: `Enter` opens
-a new terminal tile, `T` Taskman, `A` LXA Agent, `S` SQL Studio, `H` Htop and
-`Esc` closes it.
+`Super+Enter` tiles a new PTY pane beside the active terminal (here running TUI
+`htop` on the right), while `lexui-ctl notify` delivers localized top-right
+toast notifications with a countdown progress bar over the compositor without
+full-screen repaints.
 
-![LexDesk launcher palette open over the terminal workspace](lexell/docs/lexdesk/lexdesk-launcher.png)
+![LexDesk split terminal with TUI htop in the right pane and an OP_NOTIFY toast notification in the top-right corner](lexell/docs/lexdesk/lexdesk-split-htop.png)
 
-### Taskman workspace (`Super+T`)
+### Multi-window compositor: tiled Taskman & floating Htop (`Super+T`, `Super+V`)
 
-Taskman opens through `/run/lexui.sock` as a full-screen LexUI workspace over
-the LexBar, with live CPU, memory and disk cards, process/service views and
-30-second vector graphs.
+LexUI clients run in isolated per-client arenas and composite side-by-side with
+PTY terminals or float freely (`Super+V`) with decorated titlebars, live
+`INT`/`SBX` trust badges, SDF drop shadows, drag-move, and edge/corner resize.
+Here the terminal (left) and tiled Taskman (right, live CPU/Mem cards and 30 s
+vector graphs) sit behind a floating graphical Htop window.
 
-![Taskman running as a LexDesk workspace, showing live overview cards and metrics](lexell/docs/lexdesk/lexdesk-taskman.png)
+![Multi-window LexDesk compositor with terminal, tiled Taskman, and floating decorated LexUI Htop](lexell/docs/lexdesk/lexdesk-taskman.png)
 
-### Split terminal panes and `htop` (`Super+Enter`)
+### Live-indexed Omni-Palette (`Super+Space`)
 
-`Super+Enter` splits the active terminal vertically. The new pane runs the
-`htop` process viewer in raw mode inside the PTY, with the LexBar title
-tracking the focused pane.
+`Super+Space` opens a fuzzy command palette live-indexing open `INT/SBX`
+windows, PTY terminals, internal `NodeArena` headings (`@`), built-in GUI apps
+and CLI tools (`BIN`), all 9 themes + Theme Picker (`#`), layouts/actions
+(`>`), and workspaces (`:`).
 
-![LexDesk split terminal with htop running in the right pane](lexell/docs/lexdesk/lexdesk-split-htop.png)
+![LexDesk live-indexed Omni-Palette showing open INT/SBX windows, PTYs, apps, and CLI tools](lexell/docs/lexdesk/lexdesk-launcher.png)
 
-### LexUI Htop app (`Super+Space`, then `H`)
+### Atomic live theme switching (`Super+Ctrl+T` — Flexoki Light)
 
-The graphical LexUI Htop client runs as a LexDesk workspace with CPU core
-cards, memory/swap bars, load average and the process table.
+Picking a theme in the live Theme Picker (or Omni-Palette) atomically switches
+the QOI wallpaper, LexBar, borders, terminals, and every connected LexUI app in
+one frame via `upSurfaceTheme`—here switching the entire desktop and tiled
+graphical Htop from dark Tokyo Night to WCAG AAA **Flexoki Light**.
 
-![LexUI Htop application running as a LexDesk workspace](lexell/docs/lexdesk/lexdesk-htop.png)
+![LexDesk and LexUI Htop switched live to Flexoki Light theme with light QOI wallpaper](lexell/docs/lexdesk/lexdesk-htop.png)
+
+### Searchable Keybindings Cheatsheet (`Super+K`)
+
+`Super+K` opens a live-filterable, scrollable keybindings cheatsheet grouped by
+Windows & Focus, Layouts, Workspaces & Moves, Overlays & Tools, and Appearance
+& System.
+
+![LexDesk searchable Keybindings Cheatsheet overlay](lexell/docs/lexdesk/lexdesk-cheatsheet.png)
+
+### Privilege-separated Lock Screen (`Super+Ctrl+L`)
+
+`Super+Ctrl+L` (or idle timeout unless Stay-Awake `Super+Ctrl+I` is enabled)
+locks the session over a pre-blurred dimmed copy of the active wallpaper with
+SDF password-mask dots, verifying credentials over a private `socketpair`
+(`--auth-fd 3`) to root-owned `lexlogin` so `lexui-host` never reads
+`/etc/shadow`.
+
+![LexDesk authenticated Lock Screen over pre-blurred Tokyo Night wallpaper](lexell/docs/lexdesk/lexdesk-lock.png)
 
 ## Build and boot
 
@@ -226,19 +260,21 @@ children, runs `lexpoweroff`, and powers off via ACPI S5. `lexpkg` manages
 immutable LexCAS packages under `/var/lexcas`.
 
 The rootfs ships the Lexell BusyBox port (`/usr/bin/busybox` with `/bin`
-applets hard-linked), `lxlc`, the Lexell stdlib, Lexell commands including
-`eza`, `htop`, `zoxide`, `lxa`, `lexdb`, `sqlsh`, `psql`, `httpd`, `jq`,
-`cmark`, `lexctl`, `lexrun`, `lexplex` and `lexpkg`, plus LexUI apps
-`lexui-host`, `lexui_taskman`, `lexui_lxa`, `lexui_htop` and `sqlstudio`.
+applets hard-linked), `mini_sh`, `lxlc`, the Lexell stdlib, Lexell commands
+including `eza`, `htop`, `zoxide`, `lxa`, `lexdb`, `sqlsh`, `sqlstudio`,
+`psql`, `httpd`, `jq`, `cmark`, `lexctl`, `lexrun`, `lexplex` and `lexpkg`,
+plus native LexUI apps `lexui-host`, `lexui-ctl`, `lexui_taskman`, `lexui_lxa`
+and `lexui_htop`.
 
 ```mermaid
 flowchart LR
-    input["/dev/input0<br/>PS/2 + USB HID"] --> desk["LexDesk<br/>lexui-host --desk"]
-    desk --> bar["28 px LexBar<br/>workspaces 1..9 / launcher"]
-    desk --> term["PTY terminals<br/>Lexell BusyBox ash"]
-    desk --> apps["LexUI apps<br/>Taskman · LXA · SQL Studio · Htop"]
+    input["Ring-3 Input<br/>/dev/ps2raw + /run/lexinput.sock"] --> desk["LexDesk<br/>lexui-host --desk"]
+    desk --> bar["5-slot 28 px LexBar<br/>WS 1..9 / E10..E15 · Sparklines · Popups"]
+    desk --> term["PTY terminals<br/>mini_sh / BusyBox ash"]
+    desk --> apps["LexUI apps<br/>Taskman · LXA · Htop"]
     desk --> fb0["/dev/fb0 .. /dev/fb3<br/>write-combined GOP heads"]
     apps -. "/run/user/<uid>/lexui.sock<br/>SO_PEERCRED + token" .-> desk
+    login["lexlogin<br/>PBKDF2 auth broker"] -. "private socketpair<br/>--auth-fd 3" .-> desk
     mst["modeset_helper<br/>DP 1.4 MST micro-VM"] -. "/dev/lexlink0" .-> desk
     fb0 --> screen["framebuffer<br/>dirty-tile SDF rasterizer"]
 ```
@@ -282,9 +318,12 @@ flowchart LR
   binaries are verified static ELFs (`0 PT_INTERP`), `libz.so.1` is replaced by
   pure-Lexell `zlib.lxl`, and `initrd.tar` carries zero `.so` / `ld-linux*`
   files (~280 KiB). Five optional partition-2 apps linking external C libraries
-  (`lexdb`, `lexplex`, `sqlsh` using `libzstd.so.1`; `lxa`, `lexui_lxa` using
-  `libzstd.so.1` + `libsqlite3.so.0`) still copy their minimal `.so` closure
-  into `/usr/lib` on `LexOSRoot` when host static `.a` archives are absent.
+  (`lexdb`, `lexplex`, `sqlsh` using `libzstd.so.1`/`libsqlite3.so.0`; `lxa`,
+  `lexui_lxa` using `libsqlite3.so.0`) copy their minimal `.so` closure into
+  `/usr/lib` on `LexOSRoot`; after mounting `/mnt`, `lexinit` stages
+  `/mnt/lib64/ld-linux-x86-64.so.2` into root VFS (`0755`) and symlinks
+  `/usr/{lib,bin,share}` to `/mnt/usr/...` so all dynamic partition-2 apps
+  launch cleanly while keeping `initrd.tar` 100% static.
 - **Reproducible DP 1.4 MST appliance builder (implemented).**
   `lexell/kernel-poc/configs/mst_amdgpu.config` and
   `scripts/build_mst_appliance.sh` build a deterministic static PID-1
@@ -300,7 +339,7 @@ flowchart LR
 ## More documentation
 
 - [LexOS & LexDesk technical reference](lexell/kernel-poc/docs/LEXDESK.md) —
-  image layout, `lexinit`, `lexpkg`/LexCAS, `/dev/fb0`/`/dev/input0`/`/dev/lexlink0`,
+  image layout, `lexinit`, `lexpkg`/LexCAS, `/dev/fb0`/`/dev/ps2raw`/`/run/lexinput.sock`/`/dev/lexlink0`,
   verification gates and implementation invariants.
 - [LexKernel](LEXKERNEL.md) — the shared-nothing kernel underneath.
 - [LexUI](lexui/README.md) — the native UI toolkit and app clients.

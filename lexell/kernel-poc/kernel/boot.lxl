@@ -5,6 +5,7 @@ import "./ring"
 import "./pmm"
 import "./vm"
 import "./tcb"
+import "./cold"
 import "./elf"
 import "./uaccess"
 import "./virtio_blk"
@@ -92,7 +93,7 @@ fn bootWriteStr(core: mut &tcb.CoreLocal, s: &str) {
 
 fn bootWriteU64(core: mut &tcb.CoreLocal, v: u64) {
     core.serial.writeU64(v)
-    if core.fb.ready {
+    if arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].fb.ready {
         var tmp: [24]byte = [0; 24]
         var n = 0
         var x = v
@@ -363,19 +364,17 @@ fn initPeerMeshAndCaps(
     core.epollWatchNextBump = 0
     core.epollCap           = 0
     core.epollNumChunks     = 0
-    core.sockEpollExtraCount = 0
-    core.sockEpollExtraPad   = 0
-    core.sockEpollExtraPhys  = 0
+    core.watchExtraCount    = 0
+    core.watchExtraPad      = 0
+    core.watchExtraPhys     = 0
     core.nextExecCore        = 0
     core.pendingInvlpgCr3    = 0
     core.pendingInvlpgCount  = 0
     for p in 0..16 {
-        core.pipeEpollNode[p] = i32(-1)
-        core.pipeEpollCore[p] = byte(0)
+        core.pipes[p].waitHead = ring.emptyWaitHead()
     }
     for e in 0..32 {
-        core.efdEpollNode[e] = i32(-1)
-        core.efdEpollCore[e] = byte(0)
+        core.eventfds[e].waitHead = ring.emptyWaitHead()
     }
 }
 
@@ -511,279 +510,192 @@ fn initNumaTopologyAndPools(
     return numaAssigned
 }
 
-// Core 0 (BSP): Initializes COM1 + optional FB, splits physical RAM across N cores, sets up VirtIO/NVMe/Net,
-// creates Pipe 0, loads unmodified musl binary `hello_wc_musl` onto Core 0, and enters scheduleNext.
-fn initBspCore(
+fn initBspAcpiAndIommu(
     core: mut &tcb.CoreLocal,
-    txToCore1: mut &ring.SpscRing,
-    rxFromCore1: mut &ring.SpscRing,
-    info: &tcb.BootInfo
+    pm: arch.PhysMapper,
+    info: &tcb.BootInfo,
+    nCpus: int,
+    bspPeersVa: u64
 ) {
-    core.coreId       = 0
-    core.hasSerial    = true
-    core.activeIdx    = 0xff
-    core.schemaVersion = tcb.CORE_SCHEMA_V3
-    core.inRecovery   = 0
-    core.inCommitSection = 0
-    core.kernelVersion = 1
-    core.hotswapCount = 0
-    core.hotswapMappedPages = 0
-    core.busyTicks = 0
-    core.idleTicks = 0
-    core.idleWakeups = 0
-    core.ffdc.reset()
-    core.nextPid      = 1
-    let nCpus = if info.cpuCount == 0 { 1 } else if info.cpuCount > u32(tcb.MAX_CORES) { tcb.MAX_CORES } else { int(info.cpuCount) }
-    core.cpuCount     = byte(nCpus)
-    core.nextThreadCore = 0
-    core.sharedCr3Mask = tcb.CoreMask.empty()
-    core.hotswapAckedMask = tcb.CoreMask.empty()
-    core.hhdmBase     = info.hhdmBase
-    core.kernelCr3    = info.kernelCr3
-    core.dynArenaBase = info.dynArenaBase
-    core.hasSmep      = info.hasSmep
-    core.hasUmip      = info.hasUmip
-    core.hasPcid      = info.hasPcid
-    core.hasXsaveopt  = info.hasXsaveopt
-    core.hasRdrand    = info.hasRdrand
-    core.hasRdseed    = info.hasRdseed
-    core.hasPge       = info.hasPge
-    core.rngState     = info.hwEntropy[0] ^ info.hwEntropy[1] ^ info.hwEntropy[2] ^ info.hwEntropy[3] ^ arch.rdtsc() ^ 1
-    let _seedWarm = uaccess.nextRand64(mut &core.rngState, info.hwEntropy[0])
-    let pm            = arch.PhysMapper.new(info.hhdmBase)
-    if core.hasPge != 0 && info.kernelCr3 != 0 {
-        vm.markKernelMappingsGlobal(pm, info.kernelCr3)
-    }
-    core.mod0Vaddr    = info.mod0Vaddr
-    core.mod0Size     = info.mod0Size
-    core.mod1Vaddr    = info.mod1Vaddr
-    core.mod1Size     = info.mod1Size
-    core.mod2Vaddr    = info.mod2Vaddr
-    core.mod2Size     = info.mod2Size
-    core.mod3Vaddr    = info.mod3Vaddr
-    core.mod3Size     = info.mod3Size
-    core.daemonTaskCount = 0
-    core.interactiveMode = (info.mod1Size == 0)
-    core.txRingPtr    = arch.addrOf[ring.SpscRing](txToCore1)
-    core.rxRingPtr    = arch.addrOf[ring.SpscRing](rxFromCore1)
-    initPeerMeshAndCaps(core, info, txToCore1, rxFromCore1, nCpus)
-    core.serial       = uart.Uart16550.initCom1()
-    desktop_mod.initHeads(core, info)
-    core.vfs.hhdmBase = info.hhdmBase
-    core.vfs.nodesPhys = core.vfsNodesPhys
-    core.vfs.init()
-    core.net.hhdmBase = info.hhdmBase
-    core.net.socketsPhys = core.socketsPhys
-    core.net.initSockets()
-
-    bootWriteStr(core, "[core 0] LexellKernel booting (shared-nothing, ")
-    bootWriteU64(core, u64(nCpus))
-    bootWriteStr(core, " x 16 KiB stacks, 0 kworkers)\n")
-    if core.fb.ready {
-        bootWriteStr(core, "[core 0] limine framebuffer console online (")
-        bootWriteU64(core, u64(core.fb.width))
-        bootWriteStr(core, "x")
-        bootWriteU64(core, u64(core.fb.height))
-        bootWriteStr(core, "x")
-        bootWriteU64(core, u64(core.fb.bpp))
-        bootWriteStr(core, ")\n")
-    }
-
-    // Carve Core 0's permanent 36 KiB path scratch + 8 KiB MountTable + 4 KiB IOAPIC PT before FramePool.init.
-    // Run HHDM root prep + ACPI/SRAT discovery BEFORE slicing NUMA-local pools and releasing APs via bootTsc.
-    let spPhys       = info.usablePhysBase
-    let mtPhys       = spPhys + 36864
-    let ioapicPtPhys = spPhys + 45056
-    core.pool        = pmm.FramePool.init(spPhys + 49152, info.usablePhysBase + info.usablePhysLen)
-    vm.ensureKernelHhdmRoots(mut &core.pool, pm, info.kernelCr3, info.hhdmBase)
-    let bspPeersVa = core.peerTableVa
-    if bspPeersVa != 0 {
-        let bp = arch.virtSliceMut[tcb.CorePeerTable](bspPeersVa, 1)
-        core.acpi.initOnBsp(mut &core.pool, pm, info.kernelCr3, info.rsdpPhys, mut &bp[0].srat)
-    }
-    let numaPoolsActive = initNumaTopologyAndPools(core, info, nCpus)
-    if info.hasRdtscp != 0 {
-        arch.wrmsr(MSR_IA32_TSC_AUX, u64(core.coreId) | (u64(core.numaNode) << 12))
-    }
-    if bspPeersVa != 0 {
-        let bp = arch.virtSlice[tcb.CorePeerTable](bspPeersVa, 1)
-        let c0Start = bp[0].corePoolStart[0]
-        let c0End   = bp[0].corePoolEnd[0]
-        if c0Start == info.usablePhysBase && c0End > core.pool.bumpNext + 65536 {
-            core.pool.bumpEnd = c0End
-        } else if c0End > c0Start + 65536 {
-            core.pool = pmm.FramePool.init(c0Start, c0End)
-        }
-    }
-    core.pool.enableCow(pm)
-    if nCpus >= 2 && info.dynArenaBase != 0 {
-        let ap1 = arch.virtSliceMut[tcb.CoreLocal](info.dynArenaBase + 262144, 1)
-        for _w in 0..50_000_000 {
-            if arch.loadAcquireU64(&ap1[0].lastTsc) != 0 { break }
-            arch.spinHint()
-        }
-    }
-    arch.storeReleaseU64(mut &core.bootTsc, arch.rdtsc())
-    if (numaPoolsActive || core.numaNodeCount > 1) && bspPeersVa != 0 {
-        let bp = arch.virtSlice[tcb.CorePeerTable](bspPeersVa, 1)
-        bootWriteStr(core, "[core 0] numa: nodes=")
-        bootWriteU64(core, u64(core.numaNodeCount))
-        bootWriteStr(core, " local_pools=")
-        bootWriteU64(core, if numaPoolsActive { 1 } else { 0 })
-        bootWriteStr(core, " l3_shift=")
-        bootWriteU64(core, u64(info.l3Shift))
-        let printCpus = if nCpus > 16 { 16 } else { nCpus }
-        for c in 0..printCpus {
-            bootWriteStr(core, " c")
-            bootWriteU64(core, u64(c))
-            bootWriteStr(core, "=n")
-            bootWriteU64(core, u64(bp[0].coreNumaNode[c]))
-            bootWriteStr(core, "[")
-            bootWriteHex64(core, bp[0].corePoolStart[c])
-            bootWriteStr(core, "..")
-            bootWriteHex64(core, bp[0].corePoolEnd[c])
-            bootWriteStr(core, ")")
-        }
-        bootWriteStr(core, "\n")
-    }
-    if desktop_mod.initSimHead(core, pm, info) {
-        bootWriteStr(core, "[core 0] fbsim: simulated /dev/fb1 640x400x32\n")
-    }
-    for hi in 0..int(core.fbCount) {
-        if core.fbHeads[hi].ready {
-            let fva = core.fbHeads[hi].addr
-            let fphys = if info.hhdmBase != 0 && fva >= info.hhdmBase { fva - info.hhdmBase } else { fva }
-            bootWriteStr(core, "[core 0] fb")
-            bootWriteU64(core, u64(hi))
-            bootWriteStr(core, " phys=")
-            bootWriteHex64(core, fphys)
-            bootWriteStr(core, " ")
-            bootWriteU64(core, u64(core.fbHeads[hi].width))
-            bootWriteStr(core, "x")
-            bootWriteU64(core, u64(core.fbHeads[hi].height))
-            bootWriteStr(core, " pitch=")
-            bootWriteU64(core, u64(core.fbHeads[hi].pitch))
-            bootWriteStr(core, "\n")
-        }
-    }
-    let spW = pm.sliceMut[u64](spPhys, 4608)
-    for w in 0..4608 { spW[w] = 0 }
-    let mtW = pm.sliceMut[u64](mtPhys, 1024)
-    for w in 0..1024 { mtW[w] = 0 }
-    core.pathScratchPhys = spPhys
-    vfs.initMountTable(mtPhys, pm, info.mod3Vaddr != 0 && info.mod3Size > 0)
-    arch.storeReleaseU64(mut &core.mountTablePhys, mtPhys)
-
-    core.acpi.enablePowerButton()
-    core.vfio.initEmpty()
-    core.vfio.bspApicId = if bspPeersVa != 0 { arch.virtSlice[tcb.CorePeerTable](bspPeersVa, 1)[0].apicIds[0] } else { u32(info.bspApicId) }
-    core.vfio.cpuCount  = byte(nCpus)
-    core.vfio.apicIdsPtr = bspPeersVa
+    let cdInit = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)
+    cdInit[0].acpi.enablePowerButton()
+    cdInit[0].vfio.initEmpty()
+    cdInit[0].vfio.attachExtraDevs(arch.addrOf[vfio.VfioDevSlot](&cdInit[0].vfioExtraDevs[0]))
+    cdInit[0].vfio.bspApicId = if bspPeersVa != 0 { arch.virtSlice[tcb.CorePeerTable](bspPeersVa, 1)[0].apicIds[0] } else { u32(info.bspApicId) }
+    cdInit[0].vfio.cpuCount  = byte(nCpus)
+    cdInit[0].vfio.apicIdsPtr = bspPeersVa
     var pciBusMask: [32]byte = [0; 32]
-    acpi.discoverActivePciBuses(mut &core.acpi, info.hhdmBase, mut &pciBusMask)
-    let _iommuOk = core.iommu.initMultiWithAcpi(
-        mut &core.pool, pm, info.kernelCr3, info.hhdmBase, &core.acpi, &pciBusMask
+    acpi.discoverActivePciBuses(mut &arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].acpi, info.hhdmBase, mut &pciBusMask)
+    let _iommuOk = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].iommu.initMultiWithAcpi(
+        mut &core.pool, pm, info.kernelCr3, info.hhdmBase, &arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].acpi, &pciBusMask
     )
-    if core.acpi.madtFound || core.acpi.mcfgFound || core.acpi.dmarFound || core.acpi.ivrsFound {
+    let cd = arch.virtSlice[cold.CoreColdState](core.coldVa, 1)
+    if cd[0].acpi.madtFound || cd[0].acpi.mcfgFound || cd[0].acpi.dmarFound || cd[0].acpi.ivrsFound {
         bootWriteStr(core, "[core 0] acpi: madt=")
-        bootWriteU64(core, if core.acpi.madtFound { 1 } else { 0 })
+        bootWriteU64(core, if cd[0].acpi.madtFound { 1 } else { 0 })
         bootWriteStr(core, " cpus=")
-        bootWriteU64(core, u64(core.acpi.madtCpuCount))
+        bootWriteU64(core, u64(cd[0].acpi.madtCpuCount))
         bootWriteStr(core, " mcfg=")
-        bootWriteU64(core, if core.acpi.mcfgFound { 1 } else { 0 })
+        bootWriteU64(core, if cd[0].acpi.mcfgFound { 1 } else { 0 })
         bootWriteStr(core, " ecam_mapped=")
-        bootWriteU64(core, if core.acpi.ecamMapped { 1 } else { 0 })
+        bootWriteU64(core, if cd[0].acpi.ecamMapped { 1 } else { 0 })
         bootWriteStr(core, " dmar=")
-        bootWriteU64(core, if core.acpi.dmarFound { 1 } else { 0 })
+        bootWriteU64(core, if cd[0].acpi.dmarFound { 1 } else { 0 })
         bootWriteStr(core, " rmrr=")
-        bootWriteU64(core, u64(core.acpi.rmrrCount))
-        if core.acpi.ivrsFound {
+        bootWriteU64(core, u64(cd[0].acpi.rmrrCount))
+        if cd[0].acpi.ivrsFound {
             bootWriteStr(core, " ivrs=1 ivrs0=")
-            bootWriteHex64(core, core.acpi.ivhdPhys[0])
+            bootWriteHex64(core, cd[0].acpi.ivhdPhys[0])
         }
         bootWriteStr(core, "\n")
     }
-    for i in 0..int(core.acpi.drhdCount) {
+    for i in 0..int(cd[0].acpi.drhdCount) {
         bootWriteStr(core, "[core 0] drhd")
         bootWriteU64(core, u64(i))
         bootWriteStr(core, " base=")
-        bootWriteHex64(core, core.acpi.drhdPhys[i])
+        bootWriteHex64(core, cd[0].acpi.drhdPhys[i])
         bootWriteStr(core, " seg=")
-        bootWriteU64(core, u64(core.acpi.drhdSeg[i]))
+        bootWriteU64(core, u64(cd[0].acpi.drhdSeg[i]))
         bootWriteStr(core, "\n")
         bootWriteStr(core, "[core 0] drhd")
         bootWriteU64(core, u64(i))
         bootWriteStr(core, " scope ")
-        if (core.acpi.drhdFlags[i] & 1) != 0 {
+        if (cd[0].acpi.drhdFlags[i] & 1) != 0 {
             bootWriteStr(core, "all\n")
-        } else if (core.acpi.drhdFlags[i] & 0x80) != 0 {
+        } else if (cd[0].acpi.drhdFlags[i] & 0x80) != 0 {
             bootWriteStr(core, "endpoint bus=")
-            bootWriteU64(core, u64(core.acpi.drhdStartBus[i]))
+            bootWriteU64(core, u64(cd[0].acpi.drhdStartBus[i]))
             bootWriteStr(core, " devfn=")
-            bootWriteHex64(core, u64(core.acpi.drhdEndBus[i]))
+            bootWriteHex64(core, u64(cd[0].acpi.drhdEndBus[i]))
             bootWriteStr(core, "\n")
         } else {
             bootWriteStr(core, "bus ")
-            bootWriteU64(core, u64(core.acpi.drhdStartBus[i]))
+            bootWriteU64(core, u64(cd[0].acpi.drhdStartBus[i]))
             bootWriteStr(core, "-")
-            bootWriteU64(core, u64(core.acpi.drhdEndBus[i]))
+            bootWriteU64(core, u64(cd[0].acpi.drhdEndBus[i]))
             bootWriteStr(core, "\n")
         }
     }
-    for r in 0..int(core.acpi.rmrrCount) {
+    for r in 0..int(cd[0].acpi.rmrrCount) {
         bootWriteStr(core, "[core 0] rmrr")
         bootWriteU64(core, u64(r))
         bootWriteStr(core, " base=")
-        bootWriteHex64(core, core.acpi.rmrrBase[r])
+        bootWriteHex64(core, cd[0].acpi.rmrrBase[r])
         bootWriteStr(core, " limit=")
-        bootWriteHex64(core, core.acpi.rmrrLimit[r])
+        bootWriteHex64(core, cd[0].acpi.rmrrLimit[r])
         bootWriteStr(core, "\n")
         bootWriteStr(core, "[core 0] rmrr")
         bootWriteU64(core, u64(r))
         bootWriteStr(core, " scope=")
-        bootWriteU64(core, u64(core.acpi.rmrrScope[r]))
+        bootWriteU64(core, u64(cd[0].acpi.rmrrScope[r]))
         bootWriteStr(core, " bdf=")
-        bootWriteHex64(core, u64(core.acpi.rmrrBdfStart[r]))
+        bootWriteHex64(core, u64(cd[0].acpi.rmrrBdfStart[r]))
         bootWriteStr(core, "-")
-        bootWriteHex64(core, u64(core.acpi.rmrrBdfEnd[r]))
+        bootWriteHex64(core, u64(cd[0].acpi.rmrrBdfEnd[r]))
         bootWriteStr(core, "\n")
     }
-    if core.iommu.enabled {
-        if core.iommu.kind == iommu.IOMMU_AMDVI {
+    if cd[0].iommu.enabled {
+        if cd[0].iommu.kind == iommu.IOMMU_AMDVI {
             bootWriteStr(core, "[core 0] iommu: amd-vi enabled (mmio=")
-            bootWriteHex64(core, core.acpi.ivhdPhys[0])
+            bootWriteHex64(core, cd[0].acpi.ivhdPhys[0])
             bootWriteStr(core, ", dte=")
-            let amdDte = if core.iommu.unitCount > 0 { u64(core.iommu.units[0].dtePages) * 128 } else { u64(256) }
+            let amdDte = if cd[0].iommu.unitCount > 0 { u64(cd[0].iommu.units[0].dtePages) * 128 } else { u64(256) }
             bootWriteU64(core, amdDte)
             bootWriteStr(core, ", pt=")
-            bootWriteU64(core, if core.iommu.passThroughSupported { 1 } else { 0 })
+            bootWriteU64(core, if cd[0].iommu.passThroughSupported { 1 } else { 0 })
             bootWriteStr(core, ")\n")
         } else {
             bootWriteStr(core, "[core 0] iommu: vt-d enabled (aw=")
-            bootWriteU64(core, u64(core.iommu.aw))
+            bootWriteU64(core, u64(cd[0].iommu.aw))
             bootWriteStr(core, " pt=")
-            bootWriteU64(core, if core.iommu.passThroughSupported { 1 } else { 0 })
+            bootWriteU64(core, if cd[0].iommu.passThroughSupported { 1 } else { 0 })
             bootWriteStr(core, ")\n")
             bootWriteStr(core, "[core 0] iommu: cap=")
-            bootWriteHex64(core, core.iommu.cap)
+            bootWriteHex64(core, cd[0].iommu.cap)
             bootWriteStr(core, "\n")
             bootWriteStr(core, "[core 0] iommu: ecap=")
-            bootWriteHex64(core, core.iommu.ecap)
+            bootWriteHex64(core, cd[0].iommu.ecap)
             bootWriteStr(core, "\n")
         }
     }
+}
+
+fn initBspNvme(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    info: &tcb.BootInfo,
+    nCpus: int,
+    bspPeersVa: u64
+) {
+    // Latch live-media policy before any native NVMe controller setup.
+    arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].vfio.liveUsb = core.vfs.find("/etc/usb_root_id".bytes()) >= 0
+    if arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].vfio.liveUsb {
+        bootWriteStr(core, "[core 0] USB boot: NVMe init and storage VFIO claims disabled\n")
+        return
+    }
+    if bspPeersVa == 0 || !arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.initOnBsp(mut &core.pool, pm, info.kernelCr3, info.hhdmBase, mut &arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].acpi, core.cpuCount, &arch.virtSlice[tcb.CorePeerTable](bspPeersVa, 1)[0].apicIds) {
+        return
+    }
+    let cd = arch.virtSlice[cold.CoreColdState](core.coldVa, 1)
+    arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].vfio.markRing0ClaimedBdf(cd[0].nvme.pciBus, cd[0].nvme.pciDev, cd[0].nvme.pciFunc)
+    if cd[0].nvme.queuesDirPhys != 0 {
+        let qDirPhys = cd[0].nvme.queuesDirPhys
+        let dir = pm.sliceMut[u64](qDirPhys, 128)
+        let hwQ = int(cd[0].nvme.hwQueues)
+        for c in 1..nCpus {
+            var p: [48]byte = [0; 48]
+            let sqP = if c < hwQ { dir[c] } else { u64(0) }
+            let cqP = if c < hwQ { dir[64 + c] } else { u64(0) }
+            let qid: u16 = if c < hwQ { u16(c + 1) } else { u16(0) }
+            let proxyCore: byte = if hwQ > 0 { byte(c % hwQ) } else { 0 }
+            ring.putU64LE(mut &p, 0, cd[0].nvme.mmioBase)
+            ring.putU64LE(mut &p, 8, cd[0].nvme.numBlocks4k)
+            ring.putU64LE(mut &p, 16, sqP)
+            ring.putU64LE(mut &p, 24, cqP)
+            ring.putU32LE(mut &p, 32, cd[0].nvme.doorbellStride)
+            ring.putU32LE(mut &p, 36, cd[0].nvme.sectorSize)
+            ring.putU16LE(mut &p, 40, qid)
+            p[42] = proxyCore
+            p[43] = cd[0].nvme.hwQueues
+            p[44] = if cd[0].nvme.msixEnabled { 1 } else { 0 }
+            let _ = core.pushPeerMsg(byte(c), ring.msgWithPayload(ring.OP_NVME_HANDOFF, 0, byte(45), p))
+        }
+        core.pool.freeFrame(pm, qDirPhys)
+        arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.queuesDirPhys = u64(0)
+    }
+    bootWriteStr(core, "[core 0] nvme-pci online (4k_blocks=")
+    bootWriteU64(core, cd[0].nvme.numBlocks4k)
+    bootWriteStr(core, ", sector=")
+    bootWriteU64(core, u64(cd[0].nvme.sectorSize))
+    bootWriteStr(core, ", queues=")
+    bootWriteU64(core, u64(cd[0].nvme.ioQueues))
+    bootWriteStr(core, ", msix=")
+    bootWriteU64(core, if cd[0].nvme.msixEnabled { 1 } else { 0 })
+    bootWriteStr(core, ")\n")
+}
+
+fn initBspHardware(
+    core: mut &tcb.CoreLocal,
+    txToCore1: mut &ring.SpscRing,
+    pm: arch.PhysMapper,
+    info: &tcb.BootInfo,
+    nCpus: int,
+    bspPeersVa: u64,
+    ioapicPtPhys: u64
+) {
+    initBspAcpiAndIommu(core, pm, info, nCpus, bspPeersVa)
 
     arch.initSyscallMsrs()
-    initPowerAndTsc(core, info, u16(core.acpi.pmTimerPort & 0xffff))
+    initPowerAndTsc(core, info, u16(arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].acpi.pmTimerPort & 0xffff))
     let apic0: u32 = if bspPeersVa != 0 { arch.virtSlice[tcb.CorePeerTable](bspPeersVa, 1)[0].apicIds[0] } else { u32(info.bspApicId) }
     let apic1: u32 = if bspPeersVa != 0 { arch.virtSlice[tcb.CorePeerTable](bspPeersVa, 1)[0].apicIds[1] } else { u32(info.ap1ApicId) }
-    if core.acpi.ioapicPhys != 0 {
-        vm.seedKernelMmioPt(pm, info.kernelCr3, core.acpi.ioapicPhys, ioapicPtPhys)
-        match vm.mapKernelMmioRange(mut &core.pool, pm, info.kernelCr3, core.acpi.ioapicPhys, 0x1000) {
+    if arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].acpi.ioapicPhys != 0 {
+        vm.seedKernelMmioPt(pm, info.kernelCr3, arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].acpi.ioapicPhys, ioapicPtPhys)
+        match vm.mapKernelMmioRange(mut &core.pool, pm, info.kernelCr3, arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].acpi.ioapicPhys, 0x1000) {
             Ok(_) {
                 var routed = false
                 var hasWheel = false
-                if desktop_mod.initPs2(core, core.hhdmBase + core.acpi.ioapicPhys, apic0, mut &routed, mut &hasWheel) {
+                if desktop_mod.initPs2(core, core.hhdmBase + arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].acpi.ioapicPhys, apic0, mut &routed, mut &hasWheel) {
                     bootWriteStr(core, "[core 0] ps2: /dev/ps2raw irq1+irq12 routed=")
                     bootWriteU64(core, if routed { 1 } else { 0 })
                     bootWriteStr(core, " wheel=")
@@ -871,8 +783,8 @@ fn initBspCore(
     // Initialize multi-queue PCIe VirtIO-Blk (vq[0] -> Core 0, vq[1] -> Core 1)
     var q1Info = virtio_blk.QueueHandoffInfo{page0Phys: 0, page1Phys: 0, doorbellVaddr: 0, queueIndex: 1}
     match virtio_blk.initDualQueuesInPlace(
-        mut &core.pool, pm, info.kernelCr3, info.hhdmBase, mut &core.acpi, apic0, apic1,
-        mut &core.blkQueue, mut &q1Info
+        mut &core.pool, pm, info.kernelCr3, info.hhdmBase, mut &arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].acpi, apic0, apic1,
+        mut &arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue, mut &q1Info
     ) {
         Ok(_) {
             let handoff = ring.VqHandoffCmd{
@@ -883,14 +795,14 @@ fn initBspCore(
                 packedPipeHandle: packedPipe0
             }
             let _ = txToCore1.tryPush(ring.KernelMsg.vqHandoff(handoff))
-            core.vfio.markRing0Claimed(core.blkQueue.pciDev, 0)
+            arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].vfio.markRing0Claimed(arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.pciDev, 0)
             core.serial.writeStr("[core 0] virtio-blk-pci dual MSI-X queues online (vq0->core0, vq1->core1)\n")
             match virtio_blk.initSecondaryQueueInPlace(
-                mut &core.pool, pm, info.kernelCr3, info.hhdmBase, mut &core.acpi, core.blkQueue.pciDev, mut &core.blkQueueB
+                mut &core.pool, pm, info.kernelCr3, info.hhdmBase, mut &arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].acpi, arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.pciDev, mut &arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueueB
             ) {
                 Ok(hasB) {
                     if hasB {
-                        core.vfio.markRing0Claimed(core.blkQueueB.pciDev, 0)
+                        arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].vfio.markRing0Claimed(arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueueB.pciDev, 0)
                         bootWriteStr(core, "[core 0] virtio-blk-pci /dev/vdb online\n")
                     }
                 }
@@ -904,9 +816,9 @@ fn initBspCore(
         }
     }
 
-    if core.net.initOnBsp(mut &core.pool, pm, info.hhdmBase, info.kernelCr3, mut &core.acpi, apic0, core.cpuCount, apic1) {
+    if core.net.initOnBsp(mut &core.pool, pm, info.hhdmBase, info.kernelCr3, mut &arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].acpi, apic0, core.cpuCount, apic1) {
         core.net.isnSeed = uaccess.nextRand64(mut &core.rngState, arch.rdtsc())
-        core.vfio.markRing0Claimed(core.net.dev.pciDev, 0)
+        arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].vfio.markRing0Claimed(core.net.dev.pciDev, 0)
         core.netMqPairs = core.net.dev.mqPairs
         bootWriteStr(core, "[core 0] virtio-net-pci online (ip=10.0.2.15)\n")
         if core.net.dev.mqPairs >= 2 {
@@ -918,14 +830,14 @@ fn initBspCore(
 
     var rngWords: [8]u64 = [0; 8]
     var rngPciDev: byte = 0xff
-    match virtio_blk.initVirtioRng(mut &core.pool, pm, info.kernelCr3, info.hhdmBase, mut &core.acpi, mut &rngWords, mut &rngPciDev) {
+    match virtio_blk.initVirtioRng(mut &core.pool, pm, info.kernelCr3, info.hhdmBase, mut &arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].acpi, mut &rngWords, mut &rngPciDev) {
         Ok(rngOk) {
             if rngOk {
                 for i in 0..8 {
                     let _w = uaccess.nextRand64(mut &core.rngState, rngWords[i])
                 }
                 core.virtioRngReady = 1
-                core.vfio.markRing0Claimed(rngPciDev, 0)
+                arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].vfio.markRing0Claimed(rngPciDev, 0)
                 bootWriteStr(core, "[core 0] virtio-rng-pci online (seeded 64B)\n")
             }
         }
@@ -938,46 +850,174 @@ fn initBspCore(
         core.serial.writeStr("[core 0] mounted ustar initramfs\n")
     }
 
-    // Latch live-media policy before any native NVMe controller setup.
-    core.vfio.liveUsb = core.vfs.find("/etc/usb_root_id".bytes()) >= 0
-    if core.vfio.liveUsb {
-        bootWriteStr(core, "[core 0] USB boot: NVMe init and storage VFIO claims disabled\n")
-    } else if bspPeersVa != 0 && core.nvme.initOnBsp(mut &core.pool, pm, info.kernelCr3, info.hhdmBase, mut &core.acpi, core.cpuCount, &arch.virtSlice[tcb.CorePeerTable](bspPeersVa, 1)[0].apicIds) {
-        core.vfio.markRing0ClaimedBdf(core.nvme.pciBus, core.nvme.pciDev, core.nvme.pciFunc)
-        if core.nvme.queuesDirPhys != 0 {
-            let dir = pm.sliceMut[u64](core.nvme.queuesDirPhys, 128)
-            let hwQ = int(core.nvme.hwQueues)
-            for c in 1..nCpus {
-                var p: [48]byte = [0; 48]
-                let sqP = if c < hwQ { dir[c] } else { u64(0) }
-                let cqP = if c < hwQ { dir[64 + c] } else { u64(0) }
-                let qid: u16 = if c < hwQ { u16(c + 1) } else { u16(0) }
-                let proxyCore: byte = if hwQ > 0 { byte(c % hwQ) } else { 0 }
-                ring.putU64LE(mut &p, 0, core.nvme.mmioBase)
-                ring.putU64LE(mut &p, 8, core.nvme.numBlocks4k)
-                ring.putU64LE(mut &p, 16, sqP)
-                ring.putU64LE(mut &p, 24, cqP)
-                ring.putU32LE(mut &p, 32, core.nvme.doorbellStride)
-                ring.putU32LE(mut &p, 36, core.nvme.sectorSize)
-                ring.putU16LE(mut &p, 40, qid)
-                p[42] = proxyCore
-                p[43] = core.nvme.hwQueues
-                p[44] = if core.nvme.msixEnabled { 1 } else { 0 }
-                let _ = core.pushPeerMsg(byte(c), ring.msgWithPayload(ring.OP_NVME_HANDOFF, 0, byte(45), p))
-            }
-            core.pool.freeFrame(pm, core.nvme.queuesDirPhys)
-            core.nvme.queuesDirPhys = 0
-        }
-        bootWriteStr(core, "[core 0] nvme-pci online (4k_blocks=")
-        bootWriteU64(core, core.nvme.numBlocks4k)
-        bootWriteStr(core, ", sector=")
-        bootWriteU64(core, u64(core.nvme.sectorSize))
-        bootWriteStr(core, ", queues=")
-        bootWriteU64(core, u64(core.nvme.ioQueues))
-        bootWriteStr(core, ", msix=")
-        bootWriteU64(core, if core.nvme.msixEnabled { 1 } else { 0 })
+    initBspNvme(core, pm, info, nCpus, bspPeersVa)
+}
+
+// Core 0 (BSP): Initializes COM1 + optional FB, splits physical RAM across N cores, sets up VirtIO/NVMe/Net,
+// creates Pipe 0, loads unmodified musl binary `hello_wc_musl` onto Core 0, and enters scheduleNext.
+fn initBspCore(
+    core: mut &tcb.CoreLocal,
+    txToCore1: mut &ring.SpscRing,
+    rxFromCore1: mut &ring.SpscRing,
+    info: &tcb.BootInfo
+) {
+    cold.bind(core, arch.addrOf[tcb.CoreLocal](core) + tcb.CORE_COLD_OFFSET)
+    core.coreId       = 0
+    core.hasSerial    = true
+    core.activeIdx    = 0xff
+    core.schemaVersion = tcb.CORE_SCHEMA_V3
+    core.inRecovery   = 0
+    core.inCommitSection = 0
+    core.kernelVersion = 1
+    core.hotswapCount = 0
+    core.hotswapMappedPages = 0
+    core.busyTicks = 0
+    core.idleTicks = 0
+    core.idleWakeups = 0
+    arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].ffdc.reset()
+    core.nextPid      = 1
+    let nCpus = if info.cpuCount == 0 { 1 } else if info.cpuCount > u32(tcb.MAX_CORES) { tcb.MAX_CORES } else { int(info.cpuCount) }
+    core.cpuCount     = byte(nCpus)
+    core.nextThreadCore = 0
+    core.sharedCr3Mask = tcb.CoreMask.empty()
+    core.hotswapAckedMask = tcb.CoreMask.empty()
+    core.hhdmBase     = info.hhdmBase
+    core.kernelCr3    = info.kernelCr3
+    core.dynArenaBase = info.dynArenaBase
+    core.hasSmep      = info.hasSmep
+    core.hasUmip      = info.hasUmip
+    core.hasPcid      = info.hasPcid
+    core.hasXsaveopt  = info.hasXsaveopt
+    core.hasRdrand    = info.hasRdrand
+    core.hasRdseed    = info.hasRdseed
+    core.hasPge       = info.hasPge
+    core.rngState     = info.hwEntropy[0] ^ info.hwEntropy[1] ^ info.hwEntropy[2] ^ info.hwEntropy[3] ^ arch.rdtsc() ^ 1
+    let _seedWarm = uaccess.nextRand64(mut &core.rngState, info.hwEntropy[0])
+    let pm            = arch.PhysMapper.new(info.hhdmBase)
+    if core.hasPge != 0 && info.kernelCr3 != 0 {
+        vm.markKernelMappingsGlobal(pm, info.kernelCr3)
+    }
+    core.mod0Vaddr    = info.mod0Vaddr
+    core.mod0Size     = info.mod0Size
+    core.mod1Vaddr    = info.mod1Vaddr
+    core.mod1Size     = info.mod1Size
+    core.mod2Vaddr    = info.mod2Vaddr
+    core.mod2Size     = info.mod2Size
+    core.mod3Vaddr    = info.mod3Vaddr
+    core.mod3Size     = info.mod3Size
+    core.daemonTaskCount = 0
+    arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].interactiveMode = (info.mod1Size == 0)
+    core.txRingPtr    = arch.addrOf[ring.SpscRing](txToCore1)
+    core.rxRingPtr    = arch.addrOf[ring.SpscRing](rxFromCore1)
+    initPeerMeshAndCaps(core, info, txToCore1, rxFromCore1, nCpus)
+    core.serial       = uart.Uart16550.initCom1()
+    desktop_mod.initHeads(core, info)
+    core.vfs.hhdmBase = info.hhdmBase
+    core.vfs.nodesPhys = core.vfsNodesPhys
+    core.vfs.init()
+    core.net.hhdmBase = info.hhdmBase
+    core.net.socketsPhys = core.socketsPhys
+    core.net.initSockets()
+
+    bootWriteStr(core, "[core 0] LexellKernel booting (shared-nothing, ")
+    bootWriteU64(core, u64(nCpus))
+    bootWriteStr(core, " x 16 KiB stacks, 0 kworkers)\n")
+    if arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].fb.ready {
+        bootWriteStr(core, "[core 0] limine framebuffer console online (")
+        bootWriteU64(core, u64(arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].fb.width))
+        bootWriteStr(core, "x")
+        bootWriteU64(core, u64(arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].fb.height))
+        bootWriteStr(core, "x")
+        bootWriteU64(core, u64(arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].fb.bpp))
         bootWriteStr(core, ")\n")
     }
+
+    // Carve Core 0's permanent 36 KiB path scratch + 8 KiB MountTable + 4 KiB IOAPIC PT before FramePool.init.
+    // Run HHDM root prep + ACPI/SRAT discovery BEFORE slicing NUMA-local pools and releasing APs via bootTsc.
+    let spPhys       = info.usablePhysBase
+    let mtPhys       = spPhys + 36864
+    let ioapicPtPhys = spPhys + 45056
+    core.pool        = pmm.FramePool.init(spPhys + 49152, info.usablePhysBase + info.usablePhysLen)
+    vm.ensureKernelHhdmRoots(mut &core.pool, pm, info.kernelCr3, info.hhdmBase)
+    let bspPeersVa = core.peerTableVa
+    if bspPeersVa != 0 {
+        let bp = arch.virtSliceMut[tcb.CorePeerTable](bspPeersVa, 1)
+        arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].acpi.initOnBsp(mut &core.pool, pm, info.kernelCr3, info.rsdpPhys, mut &bp[0].srat)
+    }
+    let numaPoolsActive = initNumaTopologyAndPools(core, info, nCpus)
+    if info.hasRdtscp != 0 {
+        arch.wrmsr(MSR_IA32_TSC_AUX, u64(core.coreId) | (u64(core.numaNode) << 12))
+    }
+    if bspPeersVa != 0 {
+        let bp = arch.virtSlice[tcb.CorePeerTable](bspPeersVa, 1)
+        let c0Start = bp[0].corePoolStart[0]
+        let c0End   = bp[0].corePoolEnd[0]
+        if c0Start == info.usablePhysBase && c0End > core.pool.bumpNext + 65536 {
+            core.pool.bumpEnd = c0End
+        } else if c0End > c0Start + 65536 {
+            core.pool = pmm.FramePool.init(c0Start, c0End)
+        }
+    }
+    core.pool.enableCow(pm)
+    if nCpus >= 2 && info.dynArenaBase != 0 {
+        let ap1 = arch.virtSliceMut[tcb.CoreLocal](info.dynArenaBase + 262144, 1)
+        for _w in 0..50_000_000 {
+            if arch.loadAcquireU64(&ap1[0].lastTsc) != 0 { break }
+            arch.spinHint()
+        }
+    }
+    arch.storeReleaseU64(mut &core.bootTsc, arch.rdtsc())
+    if (numaPoolsActive || core.numaNodeCount > 1) && bspPeersVa != 0 {
+        let bp = arch.virtSlice[tcb.CorePeerTable](bspPeersVa, 1)
+        bootWriteStr(core, "[core 0] numa: nodes=")
+        bootWriteU64(core, u64(core.numaNodeCount))
+        bootWriteStr(core, " local_pools=")
+        bootWriteU64(core, if numaPoolsActive { 1 } else { 0 })
+        bootWriteStr(core, " l3_shift=")
+        bootWriteU64(core, u64(info.l3Shift))
+        let printCpus = if nCpus > 16 { 16 } else { nCpus }
+        for c in 0..printCpus {
+            bootWriteStr(core, " c")
+            bootWriteU64(core, u64(c))
+            bootWriteStr(core, "=n")
+            bootWriteU64(core, u64(bp[0].coreNumaNode[c]))
+            bootWriteStr(core, "[")
+            bootWriteHex64(core, bp[0].corePoolStart[c])
+            bootWriteStr(core, "..")
+            bootWriteHex64(core, bp[0].corePoolEnd[c])
+            bootWriteStr(core, ")")
+        }
+        bootWriteStr(core, "\n")
+    }
+    if desktop_mod.initSimHead(core, pm, info) {
+        bootWriteStr(core, "[core 0] fbsim: simulated /dev/fb1 640x400x32\n")
+    }
+    for hi in 0..int(arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].fbCount) {
+        if arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].fbHeads[hi].ready {
+            let fva = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].fbHeads[hi].addr
+            let fphys = if info.hhdmBase != 0 && fva >= info.hhdmBase { fva - info.hhdmBase } else { fva }
+            bootWriteStr(core, "[core 0] fb")
+            bootWriteU64(core, u64(hi))
+            bootWriteStr(core, " phys=")
+            bootWriteHex64(core, fphys)
+            bootWriteStr(core, " ")
+            bootWriteU64(core, u64(arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].fbHeads[hi].width))
+            bootWriteStr(core, "x")
+            bootWriteU64(core, u64(arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].fbHeads[hi].height))
+            bootWriteStr(core, " pitch=")
+            bootWriteU64(core, u64(arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].fbHeads[hi].pitch))
+            bootWriteStr(core, "\n")
+        }
+    }
+    let spW = pm.sliceMut[u64](spPhys, 4608)
+    for w in 0..4608 { spW[w] = 0 }
+    let mtW = pm.sliceMut[u64](mtPhys, 1024)
+    for w in 0..1024 { mtW[w] = 0 }
+    core.pathScratchPhys = spPhys
+    vfs.initMountTable(mtPhys, pm, info.mod3Vaddr != 0 && info.mod3Size > 0)
+    arch.storeReleaseU64(mut &core.mountTablePhys, mtPhys)
+
+    initBspHardware(core, txToCore1, pm, info, nCpus, bspPeersVa, ioapicPtPhys)
 
     var nextBootSlot: byte = 0
     if info.mod3Vaddr != 0 && info.mod3Size > 0 {
@@ -991,7 +1031,7 @@ fn initBspCore(
         core.serial.writeStr(" mod1Size=")
         core.serial.writeU64(info.mod1Size)
         core.serial.writeByte('\n')
-    } else if core.interactiveMode {
+    } else if arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].interactiveMode {
         core.serial.writeStr("[core 0] interactive serial console mode (fd 0 -> COM1 TTY)\n")
     }
     if info.mod0Vaddr != 0 && info.mod0Size > 0 {
@@ -1098,6 +1138,7 @@ fn initAp1Core(
     rxFromCore0: mut &ring.SpscRing,
     info: &tcb.BootInfo
 ) {
+    cold.bind(core, arch.addrOf[tcb.CoreLocal](core) + tcb.CORE_COLD_OFFSET)
     let myCoreId = if core.bootCoreId == 0 { byte(1) } else { core.bootCoreId }
     let nCpus    = if info.cpuCount == 0 { 2 } else if info.cpuCount > u32(tcb.MAX_CORES) { tcb.MAX_CORES } else { int(info.cpuCount) }
     if info.dynArenaBase != 0 {
@@ -1123,7 +1164,7 @@ fn initAp1Core(
     core.busyTicks = 0
     core.idleTicks = 0
     core.idleWakeups = 0
-    core.ffdc.reset()
+    arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].ffdc.reset()
     core.nextPid   = 1
     core.hhdmBase  = info.hhdmBase
     core.kernelCr3 = info.kernelCr3
@@ -1152,8 +1193,10 @@ fn initAp1Core(
     core.txRingPtr = arch.addrOf[ring.SpscRing](txToCore0)
     core.rxRingPtr = arch.addrOf[ring.SpscRing](rxFromCore0)
     initPeerMeshAndCaps(core, info, txToCore0, rxFromCore0, nCpus)
-    core.iommu     = iommu.CoreIommu.empty()
-    core.vfio.initEmpty()
+    let apCold = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)
+    apCold[0].iommu = iommu.CoreIommu.empty()
+    apCold[0].vfio.initEmpty()
+    apCold[0].vfio.attachExtraDevs(arch.addrOf[vfio.VfioDevSlot](&apCold[0].vfioExtraDevs[0]))
     core.vfs.hhdmBase = info.hhdmBase
     core.vfs.nodesPhys = core.vfsNodesPhys
     core.vfs.init()
@@ -1221,12 +1264,12 @@ fn initAp1Core(
 
     if myCoreId == 1 && info.mod1Vaddr != 0 && info.mod1Size > 0 {
         // Wait briefly for Core 0's `OP_VQ_HANDOFF` message before spawning `lexell_ring_worker`
-        while !core.blkQueue.ready {
+        while !arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.ready {
             match rxFromCore0.tryPop() {
                 Some(msg) {
                     if msg.opcode == ring.OP_VQ_HANDOFF {
                         let h = msg.decodeVqHandoff()
-                        core.blkQueue.initFromHandoff(
+                        arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.initFromHandoff(
                             h.page0Phys, h.page1Phys, h.doorbellVaddr, h.queueIndex
                         )
                         core.defaultPipeHandle = h.packedPipeHandle
