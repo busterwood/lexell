@@ -1746,8 +1746,8 @@ fn runStep19Impl(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, rep: mut &[u64]
         core0.tcbs()[0].parentIdx = byte(0xff)
         core0.tcbs()[0].generation = u16(1)
         core0.tcbs()[0].utimeTicks = u32(250)
-        core0.tcbs()[0].brkBase = u64(0x400000)
-        core0.tcbs()[0].brkCurrent = u64(0x410000)
+        core0.tcbs()[0].mm.brkBase = u64(0x400000)
+        core0.tcbs()[0].mm.brkCurrent = u64(0x410000)
         core0.tcbs()[0].enclave = wlm.EnclaveTag.defaultInteractive()
         core0.tcbs()[0].niceVal = i32(0)
         core0.tcbs()[0].ioprioVal = u16(0)
@@ -1762,8 +1762,8 @@ fn runStep19Impl(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, rep: mut &[u64]
         core0.tcbs()[1].parentIdx = byte(0)
         core0.tcbs()[1].generation = u16(2)
         core0.tcbs()[1].utimeTicks = u32(140)
-        core0.tcbs()[1].brkBase = u64(0x500000)
-        core0.tcbs()[1].brkCurrent = u64(0x520000)
+        core0.tcbs()[1].mm.brkBase = u64(0x500000)
+        core0.tcbs()[1].mm.brkCurrent = u64(0x520000)
         core0.tcbs()[1].enclave = wlm.EnclaveTag{qosClass: wlm.QOS_LATENCY_SLA, flags: 0, deadlineTicks: 5}
         core0.tcbs()[1].niceVal = i32(0)
         core0.tcbs()[1].ioprioVal = u16(0)
@@ -1801,7 +1801,7 @@ fn runStep19Impl(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, rep: mut &[u64]
             Ok(_) {} Err(_) { return 1908 }
         }
         core0.tcbs()[0].regs.cr3 = dirCr3
-        core0.tcbs()[0].fds[5] = tcb.FdEntry{kind: tcb.FD_PROC_DIR, flags: 0, targetIdx: 0, offset: 0}
+        core0.tcbs()[0].fds[5] = tcb.makeSynthFd(0, tcb.SYNTH_PROC_DIR_BASE)
         let dRootLen = procfs.getdents(core0, pm, 0, 5, 0x400000, 4096)
         if dRootLen == 0 || dRootLen > 4096 { return 1909 }
         let dRootSlice = pm.sliceMut[byte](dirPhys, 4096)
@@ -1809,7 +1809,7 @@ fn runStep19Impl(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, rep: mut &[u64]
         let out = pm.sliceMut[byte](STAGE4_DATA_PHYS, 18432)
         for i in 0..18432 { out[i] = 0 }
         for i in 0..int(dRootLen) { out[13824 + i] = dRootSlice[i] }
-        core0.tcbs()[0].fds[5] = tcb.FdEntry{kind: tcb.FD_PROC_DIR, flags: 0, targetIdx: 2, offset: 0}
+        core0.tcbs()[0].fds[5] = tcb.makeSynthFd(0, tcb.SYNTH_PROC_DIR_BASE | 2)
         let dPidLen = procfs.getdents(core0, pm, 0, 5, 0x400000, 4096)
         if dPidLen == 0 || dPidLen > 1024 { return 1910 }
         for i in 0..int(dPidLen) { out[15360 + i] = dRootSlice[i] }
@@ -1966,26 +1966,26 @@ fn runStep22(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, kernelCr3Phys: u64)
     }
 
     // 1. Inline FD (< 32) allocates 0 overflow frames
-    if !core0.setFd(pm, 0, 5, tcb.FdEntry{kind: tcb.FD_DEV_NULL, flags: 0, targetIdx: 0, offset: 0}) {
+    if !core0.setFd(pm, 0, 5, tcb.makeSynthFd(0, tcb.SYNTH_DEV_NULL)) {
         return 2201
     }
     if core0.tcbs()[0].fdTableL0Phys != 0 || core0.pool.livePages() != baseLive { return 2202 }
     let _c5 = core0.setFd(pm, 0, 5, tcb.emptyFd())
 
     // 2. Overflow FD (>= 32) promotes directly to TgidFdTable (tL0 + mL0 + tL1[0] + mL1[0] = 4 frames)
-    if !core0.setFd(pm, 0, 200, tcb.FdEntry{kind: tcb.FD_DEV_ZERO, flags: 2, targetIdx: 77, offset: 1234}) {
+    if !core0.setFd(pm, 0, 200, tcb.FdEntry{kind: tcb.FD_SYNTH, flags: 2, targetIdx: 77, offset: 1234}) {
         return 2203
     }
     if core0.tcbs()[0].fdTableL0Phys == 0 || core0.pool.livePages() != baseLive + 4 { return 2204 }
     let g200 = core0.getFd(pm, 0, 200)
-    if g200.kind != tcb.FD_DEV_ZERO || g200.targetIdx != 77 || g200.offset != 1234 { return 2205 }
+    if g200.kind != tcb.FD_SYNTH || g200.targetIdx != 77 || g200.offset != 1234 { return 2205 }
 
     // 3. cloneExtraFds clones TgidFdTable + freeExtraFds frees cleanly
     if !core0.cloneExtraFds(pm, 1, 0) { return 2206 }
     if core0.tcbs()[1].fdTableL0Phys == 0 || core0.tcbs()[1].fdTableL0Phys == core0.tcbs()[0].fdTableL0Phys { return 2207 }
     if core0.pool.livePages() != baseLive + 8 { return 2208 }
     let c200 = core0.getFd(pm, 1, 200)
-    if c200.kind != tcb.FD_DEV_ZERO || c200.targetIdx != 77 || c200.offset != 1234 { return 2209 }
+    if c200.kind != tcb.FD_SYNTH || c200.targetIdx != 77 || c200.offset != 1234 { return 2209 }
     core0.freeExtraFds(pm, 1)
     if core0.tcbs()[1].fdTableL0Phys != 0 || core0.pool.livePages() != baseLive + 4 { return 2210 }
 
@@ -2002,7 +2002,7 @@ fn runStep22(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, kernelCr3Phys: u64)
     }
     core0.tcbs()[0].regs.cr3 = uCr3
     for f in 0..200 {
-        let slot = fdops.allocAndSetFd(mut &core0, pm, 0, 0, tcb.FdEntry{kind: tcb.FD_DEV_NULL, flags: 0, targetIdx: 0, offset: 0})
+        let slot = fdops.allocAndSetFd(mut &core0, pm, 0, 0, tcb.makeSynthFd(0, tcb.SYNTH_DEV_NULL))
         if slot < 0 { return 2215 }
     }
     let epfd = syscall_net.sysEpollCreate(mut &core0, pm, 0, 0)

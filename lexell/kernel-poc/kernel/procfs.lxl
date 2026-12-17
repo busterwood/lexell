@@ -34,15 +34,6 @@ pub const PROC_P_MOUNTINFO: byte = 6
 pub const PROC_P_CGROUP: byte    = 7
 pub const PROC_P_ENCLAVE: byte   = 8
 
-pub fn isProcFileKind(kind: byte): bool {
-    return kind == tcb.FD_PROC_FILE || kind == tcb.FD_PROC_FILE_EXT
-}
-
-pub fn subkindOf(fe: tcb.FdEntry): byte {
-    let low = (fe.flags >> 5) & 7
-    return if fe.kind == tcb.FD_PROC_FILE_EXT { byte(8) + low } else { low }
-}
-
 pub const SYS_MATCH_NONE: byte = 0
 pub const SYS_MATCH_DIR: byte  = 1
 pub const SYS_MATCH_FILE: byte = 2
@@ -552,8 +543,8 @@ fn appendComm(core: &tcb.CoreLocal, tIdx: int, out: mut &[byte], pos: mut &int) 
 }
 
 fn taskMemBytes(core: &tcb.CoreLocal, tIdx: int): u64 {
-    let heap = if core.tcbPtrRo(tIdx)[0].brkCurrent > core.tcbPtrRo(tIdx)[0].brkBase {
-        core.tcbPtrRo(tIdx)[0].brkCurrent - core.tcbPtrRo(tIdx)[0].brkBase
+    let heap = if core.tcbPtrRo(tIdx)[0].mm.brkCurrent > core.tcbPtrRo(tIdx)[0].mm.brkBase {
+        core.tcbPtrRo(tIdx)[0].mm.brkCurrent - core.tcbPtrRo(tIdx)[0].mm.brkBase
     } else { 0 }
     return 512 * 1024 + heap
 }
@@ -612,8 +603,8 @@ fn formatPidMaps(core: &tcb.CoreLocal, tIdx: int, out: mut &[byte]): int {
     let cr3 = core.tcbPtrRo(tIdx)[0].regs.cr3
     if cr3 == 0 { return 0 }
     let ownerIdx = core.fdOwner(tIdx)
-    let brkBase = core.tcbPtrRo(ownerIdx)[0].brkBase
-    let brkCur  = core.tcbPtrRo(ownerIdx)[0].brkCurrent
+    let brkBase = core.tcbPtrRo(ownerIdx)[0].mm.brkBase
+    let brkCur  = core.tcbPtrRo(ownerIdx)[0].mm.brkCurrent
     let pm = arch.PhysMapper.new(core.hhdmBase)
     let pml4 = pm.sliceMut[u64](arch.cr3Phys(cr3), 512)
 
@@ -702,11 +693,10 @@ fn formatPidMaps(core: &tcb.CoreLocal, tIdx: int, out: mut &[byte]): int {
     if hasCur {
         appendMapLine(out, mut &pos, curStart, curEnd, curPerms, curTag)
     }
-    for r in 0..2 {
-        let ps = core.tcbPtrRo(ownerIdx)[0].protNoneStart[r]
-        let pe = core.tcbPtrRo(ownerIdx)[0].protNoneEnd[r]
-        if pe > ps {
-            appendMapLine(out, mut &pos, ps, pe, 0, 0)
+    for r in 0..tcb.MAX_RESERVED_RANGES {
+        let rr = core.tcbPtrRo(ownerIdx)[0].mm.reserved[r]
+        if rr.end > rr.start {
+            appendMapLine(out, mut &pos, rr.start, rr.end, 0, 0)
         }
     }
     return pos
@@ -869,18 +859,6 @@ fn formatPidFile(core: &tcb.CoreLocal, subkind: byte, tIdx: int, out: mut &[byte
         rssPages = vsize / 4096
     }
 
-    if subkind == PROC_P_MAPS {
-        return formatPidMaps(core, tIdx, out)
-    }
-    if subkind == PROC_P_MOUNTINFO {
-        return formatMountinfo(core, out)
-    }
-    if subkind == PROC_P_CGROUP {
-        return formatCgroup(out)
-    }
-    if subkind == PROC_P_ENCLAVE {
-        return formatPidEnclave(core, tIdx, out)
-    }
     if subkind == PROC_P_ENVIRON {
         let cr3 = core.tcbPtrRo(tIdx)[0].regs.cr3
         if cr3 == 0 { return 0 }
@@ -982,15 +960,27 @@ pub fn formatFile(core: &tcb.CoreLocal, subkind: byte, pid: u16, out: mut &[byte
     }
     let tIdx = findTcbByPid(core, pid)
     if tIdx < 0 { return 0 }
+    if subkind == PROC_P_MAPS      { return formatPidMaps(core, tIdx, out) }
+    if subkind == PROC_P_MOUNTINFO { return formatMountinfo(core, out) }
+    if subkind == PROC_P_CGROUP    { return formatCgroup(out) }
+    if subkind == PROC_P_ENCLAVE   { return formatPidEnclave(core, tIdx, out) }
     return formatPidFile(core, subkind, tIdx, out)
 }
 
-fn measureFormattedSize(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, subkind: byte, target: u16): u64 {
-    var ord1 = false
+pub fn procBufOrder(cpuCount: byte, subkind: byte): int {
+    if subkind == PROC_G_CORES || subkind == PROC_G_STAT || subkind == PROC_G_CPUINFO {
+        if cpuCount > 128 { return 3 }
+        if cpuCount > 48  { return 2 }
+    }
+    return 1
+}
+
+pub fn measureFormattedSize(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, subkind: byte, target: u16): u64 {
+    var ord = procBufOrder(core.cpuCount, subkind)
     var tmpPhys: u64 = 0
-    match core.pool.allocOrderZeroed(pm, 1) {
-        Some(p) { tmpPhys = p; ord1 = true }
-        None    {}
+    match core.pool.allocOrderZeroed(pm, ord) {
+        Some(p) { tmpPhys = p }
+        None    { ord = 0 }
     }
     if tmpPhys == 0 {
         tmpPhys = match core.pool.allocZeroed(pm) {
@@ -998,10 +988,9 @@ fn measureFormattedSize(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, subkind: 
             None    { return 0 }
         }
     }
-    let cap = if ord1 { 8192 } else { 4096 }
-    let tmp = pm.sliceMut[byte](tmpPhys, cap)
+    let tmp = pm.sliceMut[byte](tmpPhys, 4096 << ord)
     let sz = formatFile(core, subkind, target, mut &tmp)
-    if ord1 { core.pool.freeOrder(pm, tmpPhys, 1) } else { core.pool.freeFrame(pm, tmpPhys) }
+    if ord > 0 { core.pool.freeOrder(pm, tmpPhys, ord) } else { core.pool.freeFrame(pm, tmpPhys) }
     return if sz > 0 { u64(sz) } else { 0 }
 }
 
@@ -1026,13 +1015,14 @@ pub fn fillStatForMatch(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, m: ProcMa
 }
 
 pub fn fillStatForEntry(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, fe: tcb.FdEntry, st: mut &[byte]) {
-    if fe.kind == tcb.FD_PROC_DIR {
-        let ino: u32 = if fe.targetIdx == 0 { 300 } else { 1000 + u32(fe.targetIdx) }
+    let pid = tcb.synthProcPid(fe)
+    if tcb.synthIsDir(fe) {
+        let ino: u32 = if pid == 0 { 300 } else { 1000 + u32(pid) }
         lexfs.fillStatBuf(ino, 0x416d, 0, 2, st)
     } else {
-        let sub = subkindOf(fe)
-        let sz = measureFormattedSize(core, pm, sub, fe.targetIdx)
-        let ino: u32 = if fe.targetIdx == 0 { u32(310 + int(sub)) } else { u32(10000 + int(fe.targetIdx) * 16 + int(sub)) }
+        let sub = tcb.synthProcSubkind(fe)
+        let sz = measureFormattedSize(core, pm, sub, pid)
+        let ino: u32 = if pid == 0 { u32(310 + int(sub)) } else { u32(10000 + int(pid) * 16 + int(sub)) }
         lexfs.fillStatBuf(ino, 0x8124, sz, 1, st)
     }
 }
@@ -1065,7 +1055,7 @@ fn procRootEntry(core: &tcb.CoreLocal, callerIdx: int, cursor: int, nameBuf: mut
 
 pub fn getdents(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: int, dirpVa: u64, count: u64): u64 {
     let fe = core.getFd(pm, idx, fd)
-    let targetPid = fe.targetIdx
+    let targetPid = tcb.synthProcPid(fe)
     var cursor = int(fe.offset)
     var written = 0
     let maxBytes = if count > 0x7fff_ffff { 0x7fff_ffff } else { int(count) }
@@ -1170,7 +1160,7 @@ pub fn formatSysFile(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fileId
         return pos
     }
     if fileId == SYS_FILE_MEM_MAX {
-        let lim = core.tcbPtrRo(mmIdx)[0].memLimitPages
+        let lim = core.tcbPtrRo(mmIdx)[0].mm.memLimitPages
         if lim > 0 {
             appendU64(out, mut &pos, u64(lim) * 4096)
             appendByte(out, mut &pos, byte('\n'))
@@ -1180,7 +1170,7 @@ pub fn formatSysFile(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fileId
         return pos
     }
     if fileId == SYS_FILE_MEM_CUR {
-        let used = core.tcbPtrRo(mmIdx)[0].memUsedPages
+        let used = core.tcbPtrRo(mmIdx)[0].mm.memUsedPages
         appendU64(out, mut &pos, u64(used) * 4096)
         appendByte(out, mut &pos, byte('\n'))
         return pos
@@ -1218,17 +1208,18 @@ pub fn fillStatForSysMatch(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, 
 }
 
 pub fn fillStatForSysEntry(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fe: tcb.FdEntry, st: mut &[byte]) {
-    if fe.kind == tcb.FD_SYS_DIR {
-        lexfs.fillStatBuf(500 + u32(fe.targetIdx), 0x416d, 0, 2, st)
+    let sid = tcb.synthSysId(fe)
+    if tcb.synthIsDir(fe) {
+        lexfs.fillStatBuf(500 + u32(sid), 0x416d, 0, 2, st)
     } else {
-        let sz = measureSysFileSize(core, pm, idx, fe.targetIdx)
-        lexfs.fillStatBuf(510 + u32(fe.targetIdx), 0x8124, sz, 1, st)
+        let sz = measureSysFileSize(core, pm, idx, sid)
+        lexfs.fillStatBuf(510 + u32(sid), 0x8124, sz, 1, st)
     }
 }
 
 pub fn sysGetdents(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: int, dirpVa: u64, count: u64): u64 {
     let fe = core.getFd(pm, idx, fd)
-    let dirId = fe.targetIdx
+    let dirId = tcb.synthSysId(fe)
     var cursor = int(fe.offset)
     var written = 0
     let maxBytes = if count > 0x7fff_ffff { 0x7fff_ffff } else { int(count) }

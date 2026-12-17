@@ -60,6 +60,7 @@ pub fn bspMain(
     r: &vfio.VfioFaultInfo,
     s: &lexfs.LexFsShmHdr,
     wt: &tcb.WaitTracker,
+    as0: &tcb.AddressSpace,
     t: &tcb.EpollWatchNode,
     t2: &tcb.EpollInst,
     u: &pty.PtySlot,
@@ -101,7 +102,7 @@ pub fn bspMain(
     c27: &ring.FdProxyAckCmd
 ): u64 {
     let x = match b.tryPop() { Some(msg) { u64(msg.opcode) } None { 0 } }
-    return x + u64(a.opcode) + u64(c.hhdmBase) + u64(d.rax) + u64(e.brkBase) +
+    return x + u64(a.opcode) + u64(c.hhdmBase) + u64(d.rax) + u64(e.mm.brkBase) + u64(as0.brkBase) +
         u64(f.ticks) + u64(g.sqTail) + u64(h.opcode) + u64(i.coroPtr) +
         u64(j.addr) + u64(k.id) + u64(l.reqType) + m.livePages() +
         u64(n.qosClass) + o.tick + u64(p.writeSeq) +
@@ -300,14 +301,20 @@ ABI_SPECS = [
         "f_donatedSlice": 28,
         "f_donatedLeaseTicks": 30,
     }),
+    ("AddressSpace", "tcb_AddressSpace", 64, 64, {
+        "f_brkBase": 0,
+        "f_brkCurrent": 8,
+        "f_mmapNext": 16,
+        "f_memLimitPages": 24,
+        "f_memUsedPages": 28,
+        "f_reserved": 32,
+    }),
     ("Tcb", "tcb_Tcb", 2048, 2048, {
         "f_regs": 0,
         "f_entryMode": 160,
         "f_fpuUsed": 161,
         "f_generation": 162,
         "f_id": 164,
-        "f_brkBase": 168,
-        "f_brkCurrent": 176,
         "f_fpuStatePtr": 192,
         "f_pcidValid": 201,
         "f_pcid": 202,
