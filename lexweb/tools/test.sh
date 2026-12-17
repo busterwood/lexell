@@ -34,6 +34,7 @@ TESTS=(
     lexweb/tests/test_shell_headless.lxl
     lexweb/tests/test_devtools_headless.lxl
     lexweb/tests/test_multiprocess_tab.lxl
+    lexweb/tests/test_multiproc_portal.lxl
 )
 
 TEST_COUNT=0

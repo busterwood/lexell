@@ -1,0 +1,535 @@
+// test_multiproc_portal: Comprehensive headless multi-process & OP_MOUNT_PORTAL integration tests.
+//
+// Verifies:
+//   1. Two tabs on two distinct origins spawn TWO distinct sandboxed `lexweb-tab` PIDs
+//      + ONE shared `lexweb-net` broker PID, with real `/proc/self/statm` RSS > 0 and
+//      distinct `lexui+unix://` portal URIs.
+//   2. Same-origin navigation preserves the `lexweb-tab` PID; cross-origin navigation cleanly
+//      reaps the old `lexweb-tab` PID and spawns a fresh `lexweb-tab` PID for the new origin.
+//   3. Killing one `lexweb-tab` PID with SIGKILL triggers crash isolation in `lexweb-shell`
+//      without affecting other tabs, and Reload recovers with a fresh `lexweb-tab` PID.
+//   4. DevTools Elements snapshot & JS REPL eval work over `--ctrl-fd`.
+//   5. Background tab `MSG_BLUR_TRIM` trims RSS and `MSG_FOCUS` restores cleanly.
+//   6. Clean shutdown reaps ALL children (ZERO orphan `lexweb-tab` or `lexweb-net` PIDs).
+//   7. `lexui-host` cross-portal font, image, and link ID namespacing prevents collisions
+//      between two mounted portals defining identical raw font/image/link IDs.
+
+import "io"
+import "net"
+import "os"
+import "strings"
+import "task"
+import "time"
+import "../ipc/proto"
+import "../ipc/shm"
+import "../shell/shell_ui"
+import "../../lexui/client/lexui"
+import "../../lexui/host/arena"
+import "../../lexui/host/grid_vt"
+import "../../lexui/host/layout_clay"
+import "../../lexui/host/plat_types"
+import "../../lexui/host/platform_headless"
+import "../../lexui/host/protocol_host"
+import "../../lexui/host/vk_quads"
+
+extern "c" fn sysKill(pid: i32, sig: i32): i32 as "kill"
+
+const SIGKILL: i32 = 9
+
+var CHECKS: int = 0
+var FAILURES: int = 0
+
+fn fail(msg: &str): never {
+    eprintln("FAIL(test_multiproc_portal): " + msg)
+    os.quit(1)
+}
+
+fn assertTrue(cond: bool, msg: &str) {
+    CHECKS += 1
+    if !cond {
+        eprintln("FAIL: " + msg)
+        FAILURES += 1
+    }
+}
+
+fn assertEqInt(got: int, want: int, msg: &str) {
+    CHECKS += 1
+    if got != want {
+        eprintln("FAIL: " + msg + " (got=" + intToStr(got) + ", want=" + intToStr(want) + ")")
+        FAILURES += 1
+    }
+}
+
+fn assertEqStr(got: &str, want: &str, msg: &str) {
+    CHECKS += 1
+    if got != want {
+        eprintln("FAIL: " + msg + " (got='" + got.clone() + "', want='" + want.clone() + "')")
+        FAILURES += 1
+    }
+}
+
+fn pidExists(pid: int): bool {
+    if pid <= 0 { return false }
+    return sysKill(i32(pid), i32(0)) == i32(0)
+}
+
+fn readHttpReqPath(conn: &net.Conn): str {
+    var acc: []byte = []
+    var buf = array(2048, byte(0))
+    var tries = 0
+    while tries < 20 {
+        let n = match conn.read(mut &buf) {
+            Ok(k) { k }
+            Err(_) { 0 }
+        }
+        if n <= 0 { break }
+        for i in 0..n { append(mut &acc, buf[i]) }
+        let s = strFromBytes(&acc)
+        if strings.indexOf(&s, "\r\n\r\n", 0) >= 0 { break }
+        tries += 1
+    }
+    let s = strFromBytes(&acc)
+    let firstEnd = strings.indexOf(&s, "\r\n", 0)
+    let reqLine = if firstEnd > 0 { s[0..firstEnd].clone() } else { s }
+    let sp1 = strings.indexOfByte(&reqLine, byte(' '), 0)
+    if sp1 < 0 { return "/" }
+    let sp2 = strings.indexOfByte(&reqLine, byte(' '), sp1 + 1)
+    if sp2 > sp1 { return reqLine[(sp1 + 1)..sp2].clone() }
+    return "/"
+}
+
+fn runOriginServerCore(listener: net.Listener, label: &str): int {
+    var served = 0
+    while served < 32 {
+        let conn = match listener.accept() {
+            Ok(c) { c }
+            Err(_) { break }
+        }
+        let path = readHttpReqPath(&conn)
+        if path == "/__quit" {
+            let bye = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK"
+            let _w = conn.writeStr(&bye)
+            conn.close()
+            break
+        }
+        let title = if path == "/page2" { label.clone() + " Page 2" } else { "Origin " + label.clone() + " Page" }
+        let html = "<!DOCTYPE html><html><head><title>" + title.clone() + "</title>" +
+            "<style>body{background:#fff;color:#111;padding:16px;}h1{font-size:22px;}</style></head>" +
+            "<body><h1 id=\"hdr\">" + title + "</h1><p id=\"js-tag\">init</p>" +
+            "<a href=\"/page2\">Next</a>" +
+            "<script>console.log('boot:" + label.clone() + "');document.getElementById('js-tag').textContent='js-" + label.clone() + "';</script>" +
+            "</body></html>"
+        let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: " +
+            intToStr(len(&html)) + "\r\nConnection: close\r\n\r\n" + html
+        let _w = conn.writeStr(&resp)
+        conn.close()
+        served += 1
+    }
+    listener.close()
+    return served
+}
+
+fn runAlphaServer(ln: net.Listener): int { return runOriginServerCore(ln, &"Alpha") }
+fn runBetaServer(ln: net.Listener): int { return runOriginServerCore(ln, &"Beta") }
+
+fn sendQuitSignal(addr: &str) {
+    match net.connect(addr) {
+        Ok(c) {
+            let _w = c.writeStr("GET /__quit HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            var buf = array(128, byte(0))
+            let _r = c.read(mut &buf)
+            c.close()
+        }
+        Err(_) {}
+    }
+}
+
+fn waitForTabTitle(app: mut &shell_ui.ShellApp, ui: mut &lexui.Ui, tabIdx: int, wantTitle: &str, timeoutMs: int): bool {
+    let deadline = time.monotonicNs() + timeoutMs * 1000000
+    while time.monotonicNs() < deadline {
+        let nowMs = time.monotonicNs() / 1000000
+        let _n = shell_ui.pumpMultiProc(app, ui, nowMs)
+        if tabIdx >= 0 && tabIdx < len(app.tabs) {
+            let t = &app.tabs[tabIdx]
+            if !t.crashed && t.page.loadingDone && t.page.title == wantTitle {
+                return true
+            }
+        }
+        let _sl = task.sleep(5, here())
+    }
+    return false
+}
+
+fn waitForTabCrash(app: mut &shell_ui.ShellApp, ui: mut &lexui.Ui, tabIdx: int, timeoutMs: int): bool {
+    let deadline = time.monotonicNs() + timeoutMs * 1000000
+    while time.monotonicNs() < deadline {
+        let nowMs = time.monotonicNs() / 1000000
+        let _n = shell_ui.pumpMultiProc(app, ui, nowMs)
+        if tabIdx >= 0 && tabIdx < len(app.tabs) && app.tabs[tabIdx].crashed {
+            return true
+        }
+        let _sl = task.sleep(5, here())
+    }
+    return false
+}
+
+fn waitForTabTrimmed(app: mut &shell_ui.ShellApp, ui: mut &lexui.Ui, tabIdx: int, wantTrim: bool, timeoutMs: int): bool {
+    let deadline = time.monotonicNs() + timeoutMs * 1000000
+    while time.monotonicNs() < deadline {
+        let nowMs = time.monotonicNs() / 1000000
+        let _n = shell_ui.pumpMultiProc(app, ui, nowMs)
+        if tabIdx >= 0 && tabIdx < len(app.tabs) && app.tabs[tabIdx].page.trimmedForBg == wantTrim {
+            return true
+        }
+        let _sl = task.sleep(5, here())
+    }
+    return false
+}
+
+fn waitForPidGone(pid: int, timeoutMs: int): bool {
+    let deadline = time.monotonicNs() + timeoutMs * 1000000
+    while time.monotonicNs() < deadline {
+        if !pidExists(pid) { return true }
+        let _sl = task.sleep(10, here())
+    }
+    return !pidExists(pid)
+}
+
+// ================================================================ 1. Live Multi-Process Supervision Tests
+
+fn testLiveMultiProcessSupervision() {
+    println("[1/2] Testing live multi-process supervision (2 origins, PID swap, SIGKILL crash recovery, trim, 0 orphans)...")
+    task.scope(fn(sc: mut &task.Scope) {
+        let lnA = match net.listen("127.0.0.1:0") {
+            Ok(l) { l }
+            Err(e) { fail(&("listen origin A: " + e.toStr())) }
+        }
+        let lnB = match net.listen("127.0.0.1:0") {
+            Ok(l) { l }
+            Err(e) { fail(&("listen origin B: " + e.toStr())) }
+        }
+        let addrA = lnA.localAddr()
+        let addrB = lnB.localAddr()
+        let urlA1 = "http://" + addrA.clone() + "/"
+        let urlA2 = "http://" + addrA.clone() + "/page2"
+        let urlB1 = "http://" + addrB.clone() + "/"
+        let urlB2 = "http://" + addrB.clone() + "/page2"
+
+        sc.spawn(runAlphaServer, lnA)
+        sc.spawn(runBetaServer, lnB)
+
+        var ui = lexui.newHeadless()
+        shell_ui.initStyles(mut &ui)
+        var app = match shell_ui.newMultiProcShellApp(true, &"lexweb/corpus/warc", &":memory:", &"", true, true) {
+            Ok(a) { a }
+            Err(e) { fail(&("newMultiProcShellApp: " + e)) }
+        }
+
+        let netPid = app.mp.netPid
+        assertTrue(netPid > 0, "lexweb-net spawned with valid PID")
+        assertTrue(pidExists(netPid), "lexweb-net process is alive")
+
+        // (a) Two tabs on two distinct origins -> two distinct lexweb-tab PIDs + one lexweb-net PID
+        shell_ui.navigateTab(mut &app, mut &ui, 0, &urlA1)
+        let nowMs0 = time.monotonicNs() / 1000000
+        let tab1Idx = shell_ui.openTab(mut &app, mut &ui, &urlB1, nowMs0)
+        assertEqInt(tab1Idx, 1, "opened second tab at index 1")
+
+        let okA = waitForTabTitle(mut &app, mut &ui, 0, &"Origin Alpha Page", 8000)
+        let okB = waitForTabTitle(mut &app, mut &ui, 1, &"Origin Beta Page", 8000)
+        assertTrue(okA, "Tab 0 loaded Origin Alpha Page via sandboxed lexweb-tab")
+        assertTrue(okB, "Tab 1 loaded Origin Beta Page via sandboxed lexweb-tab")
+
+        let tab0Id = app.tabs[0].id
+        let tab1Id = app.tabs[1].id
+        let pidA = app.mp.tabPid(tab0Id)
+        let pidB = app.mp.tabPid(tab1Id)
+        assertTrue(pidA > 0, "Tab 0 has valid lexweb-tab PID")
+        assertTrue(pidB > 0, "Tab 1 has valid lexweb-tab PID")
+        assertTrue(pidA != pidB, "Two different origins spawned two DISTINCT lexweb-tab PIDs")
+        assertTrue(pidA != netPid && pidB != netPid, "lexweb-tab PIDs differ from shared lexweb-net PID")
+        assertTrue(app.tabs[0].useExternalPortal && strings.startsWith(&app.tabs[0].portalUri, &"lexui+unix://"),
+                   "Tab 0 uses lexui+unix:// OP_MOUNT_PORTAL")
+        assertTrue(app.tabs[1].useExternalPortal && strings.startsWith(&app.tabs[1].portalUri, &"lexui+unix://"),
+                   "Tab 1 uses lexui+unix:// OP_MOUNT_PORTAL")
+        assertTrue(app.tabs[0].portalUri != app.tabs[1].portalUri, "Tab 0 and Tab 1 have distinct portal socket URIs")
+        assertTrue(app.tabs[0].rssKiB > 0 && app.tabs[1].rssKiB > 0, "Real per-tab /proc/self/statm RSS > 0")
+        assertTrue(app.tabs[0].remoteDomNodes > 0 && app.tabs[1].remoteDomNodes > 0, "Remote DOM node count synced")
+
+        // (b) Same-origin navigation preserves PID; cross-origin navigation swaps PID
+        shell_ui.switchTab(mut &app, mut &ui, 0, time.monotonicNs() / 1000000)
+        shell_ui.navigateTab(mut &app, mut &ui, 0, &urlA2)
+        assertTrue(waitForTabTitle(mut &app, mut &ui, 0, &"Alpha Page 2", 8000),
+                   "Tab 0 same-origin navigation to /page2 succeeded")
+        assertEqInt(app.mp.tabPid(tab0Id), pidA, "Same-origin navigation preserved lexweb-tab PID")
+
+        shell_ui.navigateTab(mut &app, mut &ui, 0, &urlB1)
+        assertTrue(waitForTabTitle(mut &app, mut &ui, 0, &"Origin Beta Page", 8000),
+                   "Tab 0 cross-origin navigation to Origin B succeeded")
+        let pidA2 = app.mp.tabPid(tab0Id)
+        assertTrue(pidA2 > 0, "Cross-origin navigation spawned valid new PID")
+        assertTrue(pidA2 != pidA, "Cross-origin navigation swapped to a FRESH lexweb-tab PID")
+        assertTrue(pidA2 != pidB, "Tab 0 new PID still distinct from Tab 1 PID")
+        assertTrue(waitForPidGone(pidA, 2000), "Old origin-A lexweb-tab PID cleanly reaped on cross-origin swap")
+
+        // (c) SIGKILL crash isolation on Tab 0 -> Tab 1 stays alive & functional; Reload recovers Tab 0 with fresh PID
+        let _kr = sysKill(i32(pidA2), SIGKILL)
+        assertTrue(waitForTabCrash(mut &app, mut &ui, 0, 5000), "SIGKILL detected cleanly as Tab 0 crash")
+        assertTrue(app.tabs[0].crashed, "Tab 0 marked crashed")
+        assertTrue(!app.tabs[0].useExternalPortal, "Crashed Tab 0 unmounted portal for crash card")
+        assertTrue(!app.tabs[1].crashed, "Tab 1 unaffected by Tab 0 SIGKILL crash")
+        assertTrue(pidExists(pidB), "Tab 1 lexweb-tab process still alive after Tab 0 crash")
+
+        // Render one frame to confirm crash card renders cleanly without panic
+        shell_ui.renderFrame(mut &ui, mut &app, time.monotonicNs() / 1000000)
+        let _cf = ui.commitFrame()
+        let _dw = ui.takeDownstreamBytes()
+
+        // Verify Tab 1 STILL handles live navigation while Tab 0 is crashed
+        shell_ui.navigateTab(mut &app, mut &ui, 1, &urlB2)
+        assertTrue(waitForTabTitle(mut &app, mut &ui, 1, &"Beta Page 2", 8000),
+                   "Tab 1 still navigates cleanly while Tab 0 is crashed")
+        assertEqInt(app.mp.tabPid(tab1Id), pidB, "Tab 1 PID unchanged during Tab 0 crash")
+
+        // Reload crashed Tab 0 -> spawns fresh PID and recovers
+        shell_ui.reloadTab(mut &app, mut &ui)
+        assertTrue(waitForTabTitle(mut &app, mut &ui, 0, &"Origin Beta Page", 8000),
+                   "Reload recovered crashed Tab 0 with fresh lexweb-tab")
+        let pidA3 = app.mp.tabPid(tab0Id)
+        assertTrue(pidA3 > 0 && pidA3 != pidA2 && pidA3 != pidB, "Recovered Tab 0 has fresh distinct PID")
+        assertTrue(!app.tabs[0].crashed && app.tabs[0].useExternalPortal, "Recovered Tab 0 re-mounted portal")
+
+        // (d) DevTools snapshot & JS REPL eval over multi-process control channel
+        let _r1 = app.mp.sendTabCmd(tab0Id, proto.TCMD_REQ_DEVTOOLS, 0, 0, &"", &"")
+        let _r2 = app.mp.sendTabCmd(tab0Id, proto.TCMD_EVAL_REPL, 0, 0, &"21 * 2", &"")
+        var sawRepl = false
+        var sawSnap = false
+        let dtDeadline = time.monotonicNs() + 5000000000
+        while time.monotonicNs() < dtDeadline {
+            let _p = shell_ui.pumpMultiProc(mut &app, mut &ui, time.monotonicNs() / 1000000)
+            if app.tabs[0].arena().nodeCount() > 3 { sawSnap = true }
+            for ci in 0..len(app.devTools.consoleEntries) {
+                if strings.contains(&app.devTools.consoleEntries[ci].text, &"<- 42") { sawRepl = true }
+            }
+            if sawRepl && sawSnap { break }
+            let _sl = task.sleep(5, here())
+        }
+        assertTrue(sawSnap, "DevTools MSG_DEVTOOLS_SNAPSHOT hydrated Elements DOM tree")
+        assertTrue(sawRepl, "DevTools TCMD_EVAL_REPL evaluated JS in sandboxed lexweb-tab ('<- 42')")
+
+        // (e) Background tab MSG_BLUR_TRIM & MSG_FOCUS restore
+        let blurBaseMs = time.monotonicNs() / 1000000
+        shell_ui.switchTab(mut &app, mut &ui, 1, blurBaseMs)
+        let trimmedN = shell_ui.checkBackgroundTrim(mut &app, mut &ui, blurBaseMs + 31000)
+        assertEqInt(trimmedN, 1, "checkBackgroundTrim dispatched MSG_BLUR_TRIM to unfocused Tab 0")
+        assertTrue(waitForTabTrimmed(mut &app, mut &ui, 0, true, 5000), "Tab 0 acknowledged MSG_BLUR_TRIM")
+        let trimmedRss = app.tabs[0].rssKiB
+        assertTrue(trimmedRss > 0 && trimmedRss <= 20480, "Trimmed Tab 0 RSS bounded (" + intToStr(trimmedRss) + " KiB)")
+
+        shell_ui.switchTab(mut &app, mut &ui, 0, blurBaseMs + 32000)
+        assertTrue(waitForTabTrimmed(mut &app, mut &ui, 0, false, 5000), "Tab 0 restored cleanly on MSG_FOCUS")
+
+        // (f) Clean shutdown leaves ZERO orphan lexweb-tab or lexweb-net processes
+        shell_ui.shutdownMultiProc(mut &app)
+        assertTrue(waitForPidGone(pidA3, 3000), "Tab 0 worker cleanly reaped on shutdown")
+        assertTrue(waitForPidGone(pidB, 3000), "Tab 1 worker cleanly reaped on shutdown")
+        assertTrue(waitForPidGone(netPid, 3000), "lexweb-net broker cleanly reaped on shutdown")
+
+        sendQuitSignal(&addrA)
+        sendQuitSignal(&addrB)
+    })
+}
+
+// ================================================================ 2. Cross-Portal Font / Image / Link Isolation
+
+fn noopModal(_m: plat_types.SurfaceMetrics) {}
+
+fn findTestTtf(): []byte {
+    let paths = [
+        "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+    ]
+    for i in 0..len(paths) {
+        match io.read(&paths[i]) {
+            Ok(s) {
+                if len(&s) > 256 { return strToBytes(&s) }
+            }
+            Err(_) {}
+        }
+    }
+    return []
+}
+
+fn pumpHost(
+    host: mut &platform_headless.PlatHost, protoSt: mut &protocol_host.ProtoHostState,
+    ar: mut &arena.NodeArena, fb: mut &vk_quads.VkFrameBuilder,
+    grids: mut &[]grid_vt.GridState, ptyG: mut &FastMap[int, int], ptyW: mut &FastMap[int, u32],
+    metrics: mut &plat_types.SurfaceMetrics, pal: &[]int
+) {
+    var evs: []plat_types.PlatformEvent = []
+    var txt: []byte = []
+    let nev = platform_headless.plat_poll(host, 0, mut &evs, mut &txt, noopModal)
+    for ei in 0..nev {
+        let ev = evs[ei]
+        match ev.kind {
+            plat_types.PlatformEventKind.ClientConnected {
+                protocol_host.onClientConnected(protoSt, host, ev.id, ev.a != 0, metrics)
+            }
+            plat_types.PlatformEventKind.ClientReadable {
+                protocol_host.pollAndProcessClients(protoSt, host, ev.id, ar, fb,
+                    grids, ptyG, ptyW, u32(0), metrics,
+                    8, 16, 16, 100, 0xCDD6F4, 0x1E1E2E, 0xF5E0DC, pal)
+            }
+            plat_types.PlatformEventKind.ClientClosed {
+                protocol_host.onClientClosedWithArena(protoSt, host, ar, ev.id)
+            }
+            else {}
+        }
+    }
+    let tm = layout_clay.TextMetrics{charW: 8.0f, lineH: 16.0f}
+    if protoSt.appRootId != u32(0) {
+        let _ls = layout_clay.runLayoutForRoot(ar, ar.lookup(protoSt.appRootId),
+                                               float(metrics.widthPt), float(metrics.heightPt), tm)
+    }
+}
+
+fn pumpHostWire(
+    host: mut &platform_headless.PlatHost, cid: plat_types.ClientId, bytes: &[byte],
+    protoSt: mut &protocol_host.ProtoHostState, ar: mut &arena.NodeArena,
+    fb: mut &vk_quads.VkFrameBuilder, grids: mut &[]grid_vt.GridState,
+    ptyG: mut &FastMap[int, int], ptyW: mut &FastMap[int, u32],
+    metrics: mut &plat_types.SurfaceMetrics, pal: &[]int
+) {
+    if len(bytes) == 0 { return }
+    platform_headless.headless_client_feed_rx(host, cid, bytes)
+    pumpHost(host, protoSt, ar, fb, grids, ptyG, ptyW, metrics, pal)
+}
+
+fn testCrossPortalResourceIsolation() {
+    println("[2/2] Testing lexui-host cross-portal font, image, and link ID isolation...")
+    let ttfBytes = findTestTtf()
+    assertTrue(len(&ttfBytes) > 256, "system TTF available for portal font isolation check")
+
+    var init = platform_headless.plat_init(plat_types.WindowConfig{
+        title: "mp-portal-iso", widthPt: 1024, heightPt: 768, appId: "mp-iso",
+        socketPath: "", controlSocket: "", headless: true
+    }).unwrap()
+    var metrics = init.metrics
+    var host = init.host
+    var ar = arena.newArena()
+    var fb = vk_quads.newFrameBuilder()
+    var grids: []grid_vt.GridState = []
+    var ptyG = newFastMap[int, int]()
+    var ptyW = newFastMap[int, u32]()
+    var protoSt = protocol_host.newProtoHostState()
+    let pal: []int = array(16, 0xCDD6F4)
+
+    let shellCid = platform_headless.headless_add_client(mut &host, false)
+    pumpHost(mut &host, mut &protoSt, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+
+    let sockA = "/tmp/lexweb_portal_iso_a.sock"
+    let sockB = "/tmp/lexweb_portal_iso_b.sock"
+    let cidA = platform_headless.headless_register_portal_socket(mut &host, &sockA)
+    let cidB = platform_headless.headless_register_portal_socket(mut &host, &sockB)
+
+    // Shell mounts TWO portals side-by-side
+    var shellUi = lexui.newHeadless()
+    shellUi.beginFrame()
+    let _r = shellUi.beginRow(lexui.tag(&"iso-root"), 0, u32(0), 0, arena.axisFixed(1024), arena.axisFixed(768))
+    let boxA = shellUi.beginBox(lexui.tag(&"portal-box-a"), 0, 0, u32(0), 0, arena.axisFixed(512), arena.axisFixed(768))
+    shellUi.endBox()
+    let boxB = shellUi.beginBox(lexui.tag(&"portal-box-b"), 0, 0, u32(0), 0, arena.axisFixed(512), arena.axisFixed(768))
+    shellUi.endBox()
+    shellUi.endBox()
+    shellUi.mountPortal(boxA, &("lexui+unix://" + sockA), 0)
+    shellUi.mountPortal(boxB, &("lexui+unix://" + sockB), 0)
+    let _okS = shellUi.commitFrame()
+    let shellWire = shellUi.takeDownstreamBytes()
+    pumpHostWire(mut &host, shellCid, &shellWire, mut &protoSt, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+
+    assertEqInt(len(protoSt.portalConns), 2, "lexui-host mounted 2 concurrent portals")
+    assertTrue(protoSt.portalConns[0].portalSlot != protoSt.portalConns[1].portalSlot,
+               "Concurrent portals have distinct portalSlot values")
+
+    // Both portals define IDENTICAL raw fontId=3, imgId=1, and linkId=1!
+    var uiA = lexui.newHeadless()
+    let imgRgbaA: []byte = [byte(255), byte(0), byte(0), byte(255)]
+    uiA.defineFont(3, &ttfBytes)
+    uiA.defineImage(u32(1), 1, 1, &imgRgbaA)
+    uiA.defineLink(1, &"/lexweb/nav/https://alpha.example/")
+    uiA.beginFrame()
+    let _ra = uiA.beginBox(lexui.tag(&"pa-root"), 0, 0, u32(0), 0, arena.axisGrow(1), arena.axisGrow(1))
+    uiA.endBox()
+    let _oka = uiA.commitFrame()
+    let wireA = uiA.takeDownstreamBytes()
+
+    var uiB = lexui.newHeadless()
+    let imgRgbaB: []byte = [byte(0), byte(0), byte(255), byte(255)]
+    uiB.defineFont(3, &ttfBytes)
+    uiB.defineImage(u32(1), 1, 1, &imgRgbaB)
+    uiB.defineLink(1, &"/lexweb/nav/https://beta.example/")
+    uiB.beginFrame()
+    let _rb = uiB.beginBox(lexui.tag(&"pb-root"), 0, 0, u32(0), 0, arena.axisGrow(1), arena.axisGrow(1))
+    uiB.endBox()
+    let _okb = uiB.commitFrame()
+    let wireB = uiB.takeDownstreamBytes()
+
+    pumpHostWire(mut &host, cidA, &wireA, mut &protoSt, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+    pumpHostWire(mut &host, cidB, &wireB, mut &protoSt, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+
+    // Verify ZERO collisions for fonts, images, and links!
+    let slotA = protoSt.portalConns[0].portalSlot
+    let slotB = protoSt.portalConns[1].portalSlot
+    let nsFontA = (slotA << 8) | 3
+    let nsFontB = (slotB << 8) | 3
+    assertTrue(nsFontA != nsFontB, "Portal font IDs namespaced distinctly")
+    assertTrue(ar.customFonts.has(&nsFontA), "Portal A custom font stored under namespaced fontId")
+    assertTrue(ar.customFonts.has(&nsFontB), "Portal B custom font stored under namespaced fontId")
+
+    let nsLinkA = (u64(slotA) << 48) | u64(1)
+    let nsLinkB = (u64(slotB) << 48) | u64(1)
+    assertTrue(nsLinkA != nsLinkB, "Portal link IDs namespaced distinctly")
+    let linkA = ar.linkById64(nsLinkA)
+    let linkB = ar.linkById64(nsLinkB)
+    let tgtA = match linkA { Some(l) { l.target.clone() } None { "" } }
+    let tgtB = match linkB { Some(l) { l.target.clone() } None { "" } }
+    assertEqStr(&tgtA, &"/lexweb/nav/https://alpha.example/", "Portal A link target intact")
+    assertEqStr(&tgtB, &"/lexweb/nav/https://beta.example/", "Portal B link target intact")
+
+    let rawImgKey = u32(1)
+    let nsImgA = match protoSt.portalConns[0].rawToNsImg.find(&rawImgKey) { Some(v) { v } None { u32(0) } }
+    let nsImgB = match protoSt.portalConns[1].rawToNsImg.find(&rawImgKey) { Some(v) { v } None { u32(0) } }
+    assertTrue(nsImgA != u32(0) && nsImgB != u32(0) && nsImgA != nsImgB,
+               "Portal image IDs namespaced distinctly without collision")
+
+    // Unmount Portal A via empty URI -> Portal A disconnects cleanly while Portal B stays active!
+    shellUi.beginFrame()
+    let _r2 = shellUi.beginRow(lexui.tag(&"iso-root"), 0, u32(0), 0, arena.axisFixed(1024), arena.axisFixed(768))
+    let boxA2 = shellUi.beginBox(lexui.tag(&"portal-box-a"), 0, 0, u32(0), 0, arena.axisFixed(512), arena.axisFixed(768))
+    shellUi.endBox()
+    let boxB2 = shellUi.beginBox(lexui.tag(&"portal-box-b"), 0, 0, u32(0), 0, arena.axisFixed(512), arena.axisFixed(768))
+    shellUi.endBox()
+    shellUi.endBox()
+    shellUi.mountPortal(boxA2, &"", 0)
+    shellUi.mountPortal(boxB2, &("lexui+unix://" + sockB), 0)
+    let _okS2 = shellUi.commitFrame()
+    let shellWire2 = shellUi.takeDownstreamBytes()
+    pumpHostWire(mut &host, shellCid, &shellWire2, mut &protoSt, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+
+    assertTrue(!protoSt.portalConns[0].active, "Portal A cleanly disconnected on empty mountPortal URI")
+    assertTrue(protoSt.portalConns[1].active, "Portal B remains active and deduplicated when Portal A unmounts")
+
+    platform_headless.plat_shutdown(mut &host)
+}
+
+fn main() {
+    testLiveMultiProcessSupervision()
+    testCrossPortalResourceIsolation()
+    if FAILURES > 0 {
+        fail(&("completed with " + intToStr(FAILURES) + " failure(s) out of " + intToStr(CHECKS) + " checks"))
+    }
+    println("PASS: test_multiproc_portal (" + intToStr(CHECKS) + " checks passed, 0 failures)")
+}

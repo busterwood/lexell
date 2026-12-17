@@ -1,0 +1,703 @@
+// net_mux: Cooperative single-threaded multi-tab actor & concurrent HTTP multiplexer
+// for `lexweb-net`.
+//
+// Architecture:
+// - `BrokerActor` (main task) exclusively owns `NetBroker` (SQLite, EasyList, WARC, CAS)
+//   as a local variable so blocking SQLite/file helper calls never run inside `Shared.with`.
+// - Each pinned-origin tab FD runs its own cooperative `serveTabClientTask` coroutine
+//   parked on `lxllib_fd_wait` (level-triggered EPOLLONESHOT -> 0 quiescent wakeups/sec).
+// - Live HTTP/TLS fetches execute concurrently on each tab task's own `http.Client`
+//   outside the actor so one slow tab NEVER blocks another tab or shell RPCs.
+
+import "binary"
+import "http"
+import "strings"
+import "task"
+import "time"
+import "../net/filter"
+import "../net/net_broker"
+import "../net/storage"
+import "../net/whatwg_url"
+import "./proto"
+import "./shm"
+
+// ---------------------------------------------------------------- Concurrent Live HTTP Executor
+
+fn isRedirectStatus(s: int): bool {
+    return s == 301 || s == 302 || s == 303 || s == 307 || s == 308
+}
+
+fn defaultAcceptForResType(resType: int): str {
+    if resType == filter.RES_DOCUMENT {
+        return "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8"
+    }
+    if resType == filter.RES_STYLESHEET { return "text/css,*/*;q=0.1" }
+    if resType == filter.RES_IMAGE { return "image/webp,image/png,image/jpeg,image/svg+xml,image/*;q=0.8,*/*;q=0.5" }
+    return "*/*"
+}
+
+type LivePlan = record {
+    needLive: bool
+    userAgent: str
+    reqUrl: str
+    effOrigin: str
+    method: str
+    resType: int
+    initHeaders: []proto.Header
+    body: []byte
+    contentType: str
+    opts: net_broker.FetchOpts
+}
+
+type LiveExecResult = record {
+    ok: bool
+    errMsg: str
+    status: int
+    finalUrl: str
+    contentType: str
+    etag: str
+    cacheControl: str
+    setCookies: []str
+    headers: []proto.Header
+    body: []byte
+}
+
+fn executeLiveHttp(
+    client: mut &http.Client,
+    plan: &LivePlan
+): LiveExecResult {
+    var curUrl = plan.reqUrl.clone()
+    var curMethod = if len(&plan.method) > 0 { strings.toUpperAscii(&plan.method) } else { "GET" }
+    var curBody: []byte = withCapacity(len(plan.body))
+    for bi in 0..len(plan.body) { append(mut &curBody, plan.body[bi]) }
+    var curCt = plan.contentType.clone()
+    var allSetCookies: []str = []
+    var hops = 0
+
+    while true {
+        let wireUrl = net_broker.sanitizeHttpWireUrl(&curUrl)
+        var rq = http.request(&curMethod, &wireUrl)
+        if len(&plan.userAgent) > 0 { rq.header("User-Agent", &plan.userAgent) }
+        let acc = defaultAcceptForResType(plan.resType)
+        rq.header("Accept", &acc)
+        rq.header("Accept-Language", "en-US,en;q=0.9")
+        if hops == 0 {
+            for hi in 0..len(plan.initHeaders) {
+                rq.header(&plan.initHeaders[hi].name, &plan.initHeaders[hi].value)
+            }
+        }
+        if len(&curBody) > 0 { rq.body = strFromBytes(&curBody) }
+        if len(&curCt) > 0 { rq.header("Content-Type", &curCt) }
+
+        var sendRes = client.send(&rq)
+        if sendRes.isErr() && (curMethod == "GET" || curMethod == "HEAD") {
+            let es = sendRes.unwrapErr().toStr()
+            if strings.contains(&es, "protocol:") { sendRes = client.send(&rq) }
+            else {
+                return LiveExecResult{
+                    ok: false, errMsg: "net_broker: live fetch failed: " + es,
+                    status: 0, finalUrl: curUrl, contentType: "", etag: "", cacheControl: "",
+                    setCookies: [], headers: [], body: []
+                }
+            }
+        }
+        var resp = match sendRes {
+            Ok(r) { r }
+            Err(e) {
+                return LiveExecResult{
+                    ok: false, errMsg: "net_broker: live fetch failed: " + e.toStr(),
+                    status: 0, finalUrl: curUrl, contentType: "", etag: "", cacheControl: "",
+                    setCookies: [], headers: [], body: []
+                }
+            }
+        }
+        let status = resp.status
+        let ru = resp.url.toStr()
+        let hopUrl = if len(&ru) > 0 { ru } else { curUrl.clone() }
+        let ct = match resp.header("Content-Type") { Some(v) { v.clone() } None { "" } }
+        let cc = match resp.header("Cache-Control") { Some(v) { v.clone() } None { "" } }
+        let et = match resp.header("ETag") { Some(v) { v.clone() } None { "" } }
+        let scs = resp.headers.values("Set-Cookie")
+        for si in 0..len(scs) { append(mut &allSetCookies, scs[si].clone()) }
+
+        var respHeaders: []proto.Header = []
+        for hi in 0..resp.headers.size() {
+            let hl = resp.headers.line(hi)
+            if !strings.equalFoldAscii(&hl.name, "content-encoding") {
+                append(mut &respHeaders, proto.Header{name: hl.name.clone(), value: hl.value.clone()})
+            }
+        }
+
+        if isRedirectStatus(status) {
+            let locOpt = match resp.header("Location") { Some(v) { Some(v.clone()) } None { None } }
+            match locOpt {
+                Some(loc) {
+                    let _d = resp.discard(65536)
+                    if hops >= net_broker.MAX_REDIRECTS {
+                        return LiveExecResult{
+                            ok: false, errMsg: "net_broker: too many redirects",
+                            status: 0, finalUrl: hopUrl, contentType: "", etag: "", cacheControl: "",
+                            setCookies: [], headers: [], body: []
+                        }
+                    }
+                    let nextUrl = whatwg_url.resolveHref(&hopUrl, &loc)
+                    if len(&nextUrl) == 0 {
+                        return LiveExecResult{
+                            ok: false, errMsg: "net_broker: invalid redirect Location",
+                            status: 0, finalUrl: hopUrl, contentType: "", etag: "", cacheControl: "",
+                            setCookies: [], headers: [], body: []
+                        }
+                    }
+                    if (status == 303 && curMethod != "HEAD") || ((status == 301 || status == 302) && curMethod == "POST") {
+                        curMethod = "GET"
+                        curBody = []
+                        curCt = ""
+                    }
+                    curUrl = nextUrl
+                    hops += 1
+                    continue
+                }
+                None {}
+            }
+        }
+
+        let bodyOut = match resp.bytes() {
+            Ok(bs) { bs }
+            Err(e) {
+                return LiveExecResult{
+                    ok: false, errMsg: "net_broker: read body failed: " + e.toStr(),
+                    status: 0, finalUrl: hopUrl, contentType: "", etag: "", cacheControl: "",
+                    setCookies: [], headers: [], body: []
+                }
+            }
+        }
+        return LiveExecResult{
+            ok: true, errMsg: "", status: status, finalUrl: hopUrl,
+            contentType: ct, etag: et, cacheControl: cc,
+            setCookies: allSetCookies, headers: respHeaders, body: bodyOut
+        }
+    }
+    return LiveExecResult{
+        ok: false, errMsg: "net_broker: unreachable",
+        status: 0, finalUrl: curUrl, contentType: "", etag: "", cacheControl: "",
+        setCookies: [], headers: [], body: []
+    }
+}
+
+// ---------------------------------------------------------------- Actor Mailbox (zero-park Shared queue)
+
+const WORK_FRAME: int = 1
+const WORK_COMMIT_LIVE: int = 2
+const WORK_SHELL_RPC: int = 3
+const WORK_LOAD_WARC: int = 4
+const WORK_SHUTDOWN: int = 5
+
+type WorkItem = record {
+    kind: int
+    sockFd: int
+    reqId: u32
+    pinnedOrigin: str
+    frame: proto.Frame
+    livePlan: Option[LivePlan]
+    liveRes: Option[LiveExecResult]
+    warcPath: str
+    reply: Option[task.Promise[Option[LivePlan]]]
+}
+
+type MailboxState = record {
+    queue: []WorkItem
+    wake: Option[task.Promise[bool]]
+    activeTabFds: []int
+    shuttingDown: bool
+}
+
+fn pushWork(mb: &task.Shared[MailboxState], item: WorkItem) {
+    var boxItem: Option[WorkItem] = Some(item)
+    var wakeOpt: Option[task.Promise[bool]] = None
+    mb.with(fn(st: mut &MailboxState) {
+        match replace(mut &boxItem, None) {
+            Some(it) { append(mut &st.queue, it) }
+            None {}
+        }
+        wakeOpt = replace(mut &st.wake, None)
+    }, here())
+    match wakeOpt {
+        Some(p) { p.complete(true) }
+        None {}
+    }
+}
+
+fn popWorkOrWait(mb: &task.Shared[MailboxState]): Option[WorkItem] {
+    while true {
+        var got: Option[WorkItem] = None
+        var waitFut: Option[task.Future[bool]] = None
+        var isShut = false
+        mb.with(fn(st: mut &MailboxState) {
+            if len(st.queue) > 0 {
+                let dummy = WorkItem{
+                    kind: 0, sockFd: -1, reqId: u32(0), pinnedOrigin: "",
+                    frame: proto.Frame{msgType: u16(0), reqId: u32(0), payload: []},
+                    livePlan: None, liveRes: None, warcPath: "", reply: None
+                }
+                let first = replace(mut &st.queue[0], dummy)
+                var rest: []WorkItem = withCapacity(len(st.queue) - 1)
+                for i in 1..len(st.queue) {
+                    let d2 = WorkItem{
+                        kind: 0, sockFd: -1, reqId: u32(0), pinnedOrigin: "",
+                        frame: proto.Frame{msgType: u16(0), reqId: u32(0), payload: []},
+                        livePlan: None, liveRes: None, warcPath: "", reply: None
+                    }
+                    append(mut &rest, replace(mut &st.queue[i], d2))
+                }
+                st.queue = rest
+                got = Some(first)
+            } else if st.shuttingDown {
+                isShut = true
+            } else {
+                let task.Handoff{promise: wp, future: wf} = task.promise[bool]()
+                st.wake = Some(wp)
+                waitFut = Some(wf)
+            }
+        }, here())
+        if got.isSome() { return got }
+        if isShut { return None }
+        match waitFut {
+            Some(f) {
+                match f.wait(here()) {
+                    Ok(_) {}
+                    Err(_) { return None }
+                }
+            }
+            None { return None }
+        }
+    }
+    return None
+}
+
+fn removeTabFd(mb: &task.Shared[MailboxState], fd: int) {
+    mb.with(fn(st: mut &MailboxState) {
+        var kept: []int = []
+        for i in 0..len(st.activeTabFds) {
+            if st.activeTabFds[i] != fd { append(mut &kept, st.activeTabFds[i]) }
+        }
+        st.activeTabFds = kept
+    }, here())
+}
+
+// ---------------------------------------------------------------- Broker Actor Handlers (runs on owned NetBroker!)
+
+fn actorHandleFetchPhaseA(b: mut &net_broker.NetBroker, sockFd: int, reqId: u32, payload: &[byte], pinnedOrigin: &str): Option[LivePlan] {
+    var pos = 0
+    let mR = proto.readStr(payload, mut &pos)
+    let uR = proto.readStr(payload, mut &pos)
+    let oR = proto.readStr(payload, mut &pos)
+    if mR.isErr() || uR.isErr() || oR.isErr() || pos + 4 > len(payload) {
+        let _s = b.sendFetchReply(sockFd, reqId, &"", Err("net_mux: malformed FETCH_REQ"))
+        return None
+    }
+    let method = mR.unwrap()
+    let reqUrl = uR.unwrap()
+    let clientOrigin = oR.unwrap()
+    let resType = binary.readU32LE(payload, pos); pos += 4
+    var reqBody = ""
+    var reqCt = ""
+    if pos + 4 <= len(payload) {
+        match proto.readStr(payload, mut &pos) { Ok(s) { reqBody = s } Err(_) {} }
+        if pos + 4 <= len(payload) {
+            match proto.readStr(payload, mut &pos) { Ok(s) { reqCt = s } Err(_) {} }
+        }
+    }
+
+    let effOrigin = if len(pinnedOrigin) > 0 { pinnedOrigin.clone() } else { clientOrigin.clone() }
+    let mode = if resType == filter.RES_XHR { net_broker.MODE_CORS }
+        else if resType == filter.RES_DOCUMENT { net_broker.MODE_NAVIGATE }
+        else { net_broker.MODE_NO_CORS }
+    let creds = if resType == filter.RES_XHR { net_broker.CRED_SAME_ORIGIN } else { net_broker.CRED_INCLUDE }
+    let methodEff = if len(&method) > 0 { method.clone() } else { "GET" }
+    let bodySlice = if len(&reqBody) > 0 { strToBytes(&reqBody) } else { [] }
+    let opts = net_broker.FetchOpts{
+        method: methodEff.clone(),
+        mode: mode, credentials: creds, extraHeaders: [],
+        referrerPolicy: "strict-origin-when-cross-origin", enforceSecurity: true,
+        isTopLevelNav: resType == filter.RES_DOCUMENT,
+        body: bodySlice,
+        contentType: reqCt.clone(),
+    }
+
+    match b.fetchOfflineOnly(&reqUrl, &effOrigin, resType, &opts) {
+        Ok(optRes) {
+            match optRes {
+                Some(fr) {
+                    let _s = b.sendFetchReply(sockFd, reqId, &reqUrl, Ok(fr))
+                    return None
+                }
+                None {
+                    let liveHdrs = b.prepareLiveHeaders(&reqUrl, &effOrigin, resType, &opts)
+                    var bCopy: []byte = withCapacity(len(opts.body))
+                    for bi in 0..len(opts.body) { append(mut &bCopy, opts.body[bi]) }
+                    return Some(LivePlan{
+                        needLive: true, userAgent: b.userAgent.clone(),
+                        reqUrl: reqUrl, effOrigin: effOrigin, method: methodEff, resType: resType,
+                        initHeaders: liveHdrs, body: bCopy, contentType: reqCt, opts: opts
+                    })
+                }
+            }
+        }
+        Err(e) {
+            let _s = b.sendFetchReply(sockFd, reqId, &reqUrl, Err(e))
+            return None
+        }
+    }
+}
+
+fn actorHandleShellRpc(b: mut &net_broker.NetBroker, ctrlFd: int, reqId: u32, payload: &[byte]) {
+    if len(payload) < 1 { return }
+    let op = payload[0]
+    var out: []byte = []
+    var pos = 1
+
+    if op == proto.NRPC_STATS {
+        let s = b.stats()
+        append(mut &out, byte(1))
+        binary.appendU32LE(mut &out, s.requestsTotal)
+        binary.appendU32LE(mut &out, s.blockedCount)
+        binary.appendU32LE(mut &out, s.cacheHits)
+        binary.appendU32LE(mut &out, s.warcHits)
+        binary.appendU64LE(mut &out, s.bytesDelivered)
+    } else if op == proto.NRPC_LOAD_WARC {
+        match proto.readStr(payload, mut &pos) {
+            Ok(wpath) {
+                match b.loadWarc(&wpath) {
+                    Ok(_cnt) {
+                        append(mut &out, byte(1))
+                        let uris = b.warcUris()
+                        binary.appendU32LE(mut &out, len(uris))
+                        for ui in 0..len(uris) { proto.appendStr(mut &out, &uris[ui]) }
+                    }
+                    Err(e) {
+                        append(mut &out, byte(0))
+                        proto.appendStr(mut &out, &e)
+                    }
+                }
+            }
+            Err(e) { append(mut &out, byte(0)); proto.appendStr(mut &out, &e) }
+        }
+    } else if op == proto.NRPC_WARC_URIS {
+        append(mut &out, byte(1))
+        let uris = b.warcUris()
+        binary.appendU32LE(mut &out, len(uris))
+        for ui in 0..len(uris) { proto.appendStr(mut &out, &uris[ui]) }
+    } else if op == proto.NRPC_RECORD_VISIT {
+        let uR = proto.readStr(payload, mut &pos)
+        let tR = proto.readStr(payload, mut &pos)
+        if uR.isOk() && tR.isOk() {
+            let u = uR.unwrap(); let t = tR.unwrap()
+            let _r = b.recordVisit(&u, &t, time.unixSeconds())
+            append(mut &out, byte(1))
+        } else { append(mut &out, byte(0)) }
+    } else if op == proto.NRPC_SEARCH_HISTORY {
+        let qR = proto.readStr(payload, mut &pos)
+        var maxRes = 8
+        if pos + 4 <= len(payload) { maxRes = binary.readU32LE(payload, pos) }
+        if qR.isOk() {
+            let q = qR.unwrap()
+            let hits = b.searchHistory(&q, maxRes, time.unixSeconds())
+            append(mut &out, byte(1))
+            binary.appendU32LE(mut &out, len(hits))
+            for hi in 0..len(hits) {
+                proto.appendStr(mut &out, &hits[hi].url)
+                proto.appendStr(mut &out, &hits[hi].title)
+                binary.appendU32LE(mut &out, hits[hi].score)
+                binary.appendU32LE(mut &out, hits[hi].visitCount)
+            }
+        } else { append(mut &out, byte(0)) }
+    } else if op == proto.NRPC_ADD_BOOKMARK {
+        let tR = proto.readStr(payload, mut &pos)
+        let uR = proto.readStr(payload, mut &pos)
+        if tR.isOk() && uR.isOk() {
+            let t = tR.unwrap(); let u = uR.unwrap()
+            let _r = b.addBookmark(&t, &u)
+            append(mut &out, byte(1))
+        } else { append(mut &out, byte(0)) }
+    } else if op == proto.NRPC_REMOVE_BOOKMARK {
+        let uR = proto.readStr(payload, mut &pos)
+        if uR.isOk() {
+            let u = uR.unwrap()
+            let _r = b.removeBookmark(&u)
+            append(mut &out, byte(1))
+        } else { append(mut &out, byte(0)) }
+    } else if op == proto.NRPC_SEED_BOOKMARKS {
+        var defs: []storage.BookmarkEntry = []
+        if pos + 4 <= len(payload) {
+            let cnt = binary.readU32LE(payload, pos); pos += 4
+            for _ in 0..min(cnt, 256) {
+                let tR = proto.readStr(payload, mut &pos)
+                let uR = proto.readStr(payload, mut &pos)
+                if tR.isOk() && uR.isOk() {
+                    append(mut &defs, storage.BookmarkEntry{title: tR.unwrap(), url: uR.unwrap()})
+                }
+            }
+        }
+        let bms = b.seedBookmarksIfEmpty(&defs)
+        append(mut &out, byte(1))
+        binary.appendU32LE(mut &out, len(bms))
+        for bi in 0..len(bms) {
+            proto.appendStr(mut &out, &bms[bi].title)
+            proto.appendStr(mut &out, &bms[bi].url)
+        }
+    } else {
+        append(mut &out, byte(0))
+    }
+
+    let _w = proto.writeFrame(ctrlFd, &proto.Frame{
+        msgType: proto.MSG_NET_SHELL_RESP, reqId: reqId, payload: out
+    })
+}
+
+type BrokerActorArg = record {
+    broker: net_broker.NetBroker
+    mb: task.Shared[MailboxState]
+}
+
+fn runBrokerActor(arg: BrokerActorArg): Unit {
+    var boxArg = arg
+    let dummyBroker = match net_broker.newOfflineBroker(":memory:") {
+        Ok(x) { x }
+        Err(_) { return Unit{} }
+    }
+    var b = replace(mut &boxArg.broker, dummyBroker)
+    while true {
+        let itemOpt = popWorkOrWait(&boxArg.mb)
+        if itemOpt.isNone() { break }
+        var item = itemOpt.unwrap()
+        var replyVal: Option[LivePlan] = None
+
+        if item.kind == WORK_SHUTDOWN {
+            match replace(mut &item.reply, None) { Some(p) { p.complete(None) } None {} }
+            break
+        } else if item.kind == WORK_SHELL_RPC {
+            actorHandleShellRpc(mut &b, item.sockFd, item.reqId, &item.frame.payload)
+        } else if item.kind == WORK_LOAD_WARC {
+            if len(&item.warcPath) > 0 { let _lw = b.loadWarc(&item.warcPath) }
+        } else if item.kind == WORK_FRAME {
+            if item.frame.msgType == proto.MSG_FETCH_REQ {
+                replyVal = actorHandleFetchPhaseA(mut &b, item.sockFd, item.frame.reqId, &item.frame.payload, &item.pinnedOrigin)
+            } else {
+                let _s = b.handleSyncIpcFrame(item.sockFd, &item.frame, &item.pinnedOrigin)
+            }
+        } else if item.kind == WORK_COMMIT_LIVE {
+            match &item.livePlan {
+                Some(plan) {
+                    match &item.liveRes {
+                        Some(lres) {
+                            if !lres.ok {
+                                let _s = b.sendFetchReply(item.sockFd, item.reqId, &plan.reqUrl, Err(lres.errMsg.clone()))
+                            } else {
+                                let committed = b.commitLiveResponse(
+                                    &plan.reqUrl, &lres.finalUrl, &plan.effOrigin,
+                                    &strings.toUpperAscii(&plan.method), plan.resType, &plan.opts,
+                                    lres.status, &lres.contentType, &lres.etag, &lres.cacheControl,
+                                    &lres.setCookies, &lres.headers, &lres.body
+                                )
+                                let _s = b.sendFetchReply(item.sockFd, item.reqId, &plan.reqUrl, committed)
+                            }
+                        }
+                        None {}
+                    }
+                }
+                None {}
+            }
+        }
+        match replace(mut &item.reply, None) {
+            Some(p) { p.complete(replyVal) }
+            None {}
+        }
+    }
+    return Unit{}
+}
+
+// ---------------------------------------------------------------- Per-Tab Cooperative Worker Task
+
+type TabClientTaskArg = record {
+    fd: int
+    pinnedOrigin: str
+    mb: task.Shared[MailboxState]
+}
+
+fn serveTabClientTask(arg: TabClientTaskArg): Unit {
+    var localClient = net_broker.buildHttpClient()
+    let fd = arg.fd
+    let pinned = arg.pinnedOrigin.clone()
+
+    while true {
+        match shm.waitReadableCoop(fd, here()) {
+            Ok(_) {}
+            Err(_) { break }
+        }
+        var isShut = false
+        arg.mb.with(fn(st: mut &MailboxState) { isShut = st.shuttingDown }, here())
+        if isShut { break }
+
+        let fRes = proto.readFrame(fd)
+        if fRes.isErr() { break }
+        let frame = fRes.unwrap()
+        if frame.msgType == proto.MSG_SHUTDOWN { break }
+
+        let reqId = frame.reqId
+        let task.Handoff{promise: p1, future: f1} = task.promise[Option[LivePlan]]()
+        pushWork(&arg.mb, WorkItem{
+            kind: WORK_FRAME, sockFd: fd, reqId: reqId, pinnedOrigin: pinned.clone(),
+            frame: frame, livePlan: None, liveRes: None, warcPath: "",
+            reply: Some(p1)
+        })
+        let planOpt = match f1.wait(here()) {
+            Ok(opt) { opt }
+            Err(_) { break }
+        }
+
+        // Execute live HTTP/TLS fetch OUTSIDE actor so other tabs never block!
+        match planOpt {
+            Some(plan) {
+                let lres = executeLiveHttp(mut &localClient, &plan)
+                let task.Handoff{promise: p2, future: f2} = task.promise[Option[LivePlan]]()
+                pushWork(&arg.mb, WorkItem{
+                    kind: WORK_COMMIT_LIVE, sockFd: fd, reqId: reqId, pinnedOrigin: pinned.clone(),
+                    frame: proto.Frame{msgType: u16(0), reqId: u32(0), payload: []},
+                    livePlan: Some(plan), liveRes: Some(lres), warcPath: "",
+                    reply: Some(p2)
+                })
+                let _done = f2.wait(here())
+            }
+            None {}
+        }
+    }
+
+    removeTabFd(&arg.mb, fd)
+    shm.closeFd(fd)
+    return Unit{}
+}
+
+// ---------------------------------------------------------------- Entrypoint
+
+/// Runs the multi-tab concurrent `lexweb-net` daemon loop on `ctrlFd`.
+/// Accepts pinned-origin tab FDs via `MSG_NET_ADD_CLIENT` + `SCM_RIGHTS` and serves
+/// shell profile/storage/stats RPCs over `ctrlFd` with 0 quiescent wakeups when idle.
+pub fn serveMultiTabBroker(broker: net_broker.NetBroker, ctrlFd: int): Result[Unit, str] {
+    var loopErr = ""
+    let mb = task.shared(MailboxState{
+        queue: [],
+        wake: None,
+        activeTabFds: [],
+        shuttingDown: false
+    })
+
+    var boxBroker: Option[net_broker.NetBroker] = Some(broker)
+    task.scope(fn(sc: mut &task.Scope) {
+        match replace(mut &boxBroker, None) {
+            Some(bVal) { sc.spawn(runBrokerActor, BrokerActorArg{broker: bVal, mb: mb.share()}) }
+            None {}
+        }
+
+        while true {
+            match shm.waitReadableCoop(ctrlFd, here()) {
+                Ok(_) {}
+                Err(_) { break }
+            }
+            let fRes = proto.readFrame(ctrlFd)
+            if fRes.isErr() {
+                let e = fRes.unwrapErr()
+                if !strings.contains(&e, "eof") { loopErr = e }
+                break
+            }
+            let frame = fRes.unwrap()
+            if frame.msgType == proto.MSG_SHUTDOWN {
+                break
+            } else if frame.msgType == proto.MSG_NET_ADD_CLIENT {
+                let addRes = proto.decodeNetAddClient(&frame.payload)
+                if addRes.isErr() { loopErr = addRes.unwrapErr(); break }
+                let addMsg = addRes.unwrap()
+                let rxRes = shm.recvFd(ctrlFd, 16)
+                if rxRes.isErr() { loopErr = rxRes.unwrapErr(); break }
+                let tabFd = rxRes.unwrap().fd
+                if len(&addMsg.warcPath) > 0 {
+                    let task.Handoff{promise: pw, future: fw} = task.promise[Option[LivePlan]]()
+                    pushWork(&mb, WorkItem{
+                        kind: WORK_LOAD_WARC, sockFd: -1, reqId: u32(0), pinnedOrigin: "",
+                        frame: proto.Frame{msgType: u16(0), reqId: u32(0), payload: []},
+                        livePlan: None, liveRes: None, warcPath: addMsg.warcPath.clone(),
+                        reply: Some(pw)
+                    })
+                    let _lw = fw.wait(here())
+                }
+                mb.with(fn(st: mut &MailboxState) {
+                    append(mut &st.activeTabFds, tabFd)
+                }, here())
+                sc.spawn(serveTabClientTask, TabClientTaskArg{
+                    fd: tabFd,
+                    pinnedOrigin: addMsg.origin.clone(),
+                    mb: mb.share()
+                })
+                let ackPl: []byte = [byte(1)]
+                let _ack = proto.writeFrame(ctrlFd, &proto.Frame{
+                    msgType: proto.MSG_NET_SHELL_RESP, reqId: frame.reqId, payload: ackPl
+                })
+            } else if frame.msgType == proto.MSG_NET_SHELL_RPC {
+                let task.Handoff{promise: pr, future: fr} = task.promise[Option[LivePlan]]()
+                pushWork(&mb, WorkItem{
+                    kind: WORK_SHELL_RPC, sockFd: ctrlFd, reqId: frame.reqId, pinnedOrigin: "",
+                    frame: frame, livePlan: None, liveRes: None, warcPath: "",
+                    reply: Some(pr)
+                })
+                let _done = fr.wait(here())
+            } else if frame.msgType == proto.MSG_FETCH_REQ || frame.msgType == proto.MSG_CAS_LOOKUP ||
+                      frame.msgType == proto.MSG_CAS_STORE || frame.msgType == proto.MSG_STORAGE_REQ {
+                let reqId = frame.reqId
+                let task.Handoff{promise: pf, future: ff} = task.promise[Option[LivePlan]]()
+                pushWork(&mb, WorkItem{
+                    kind: WORK_FRAME, sockFd: ctrlFd, reqId: reqId, pinnedOrigin: "",
+                    frame: frame, livePlan: None, liveRes: None, warcPath: "",
+                    reply: Some(pf)
+                })
+                match ff.wait(here()) {
+                    Ok(planOpt) {
+                        match planOpt {
+                            Some(plan) {
+                                var ctrlClient = net_broker.buildHttpClient()
+                                let lres = executeLiveHttp(mut &ctrlClient, &plan)
+                                let task.Handoff{promise: p2, future: f2} = task.promise[Option[LivePlan]]()
+                                pushWork(&mb, WorkItem{
+                                    kind: WORK_COMMIT_LIVE, sockFd: ctrlFd, reqId: reqId, pinnedOrigin: "",
+                                    frame: proto.Frame{msgType: u16(0), reqId: u32(0), payload: []},
+                                    livePlan: Some(plan), liveRes: Some(lres), warcPath: "",
+                                    reply: Some(p2)
+                                })
+                                let _done = f2.wait(here())
+                            }
+                            None {}
+                        }
+                    }
+                    Err(_) {}
+                }
+            }
+        }
+
+        // Clean shutdown: half-close active tab FDs (waking epoll without double-closing) and stop BrokerActor
+        var toClose: []int = []
+        var wakeOpt: Option[task.Promise[bool]] = None
+        mb.with(fn(st: mut &MailboxState) {
+            st.shuttingDown = true
+            toClose = replace(mut &st.activeTabFds, [])
+            wakeOpt = replace(mut &st.wake, None)
+        }, here())
+        for ci in 0..len(toClose) { shm.shutdownRdWr(toClose[ci]) }
+        match wakeOpt { Some(p) { p.complete(true) } None {} }
+        pushWork(&mb, WorkItem{
+            kind: WORK_SHUTDOWN, sockFd: -1, reqId: u32(0), pinnedOrigin: "",
+            frame: proto.Frame{msgType: u16(0), reqId: u32(0), payload: []},
+            livePlan: None, liveRes: None, warcPath: "", reply: None
+        })
+    }, here())
+
+    if len(&loopErr) > 0 { return Err(loopErr) }
+    return Ok(Unit{})
+}
