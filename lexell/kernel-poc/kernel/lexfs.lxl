@@ -23,6 +23,7 @@ pub const LEXFS_SLOT_F_BULK_RD: u32 = 0x4000_0000
 pub const LEXFS_MOUNT_F_RESMGR: u32 = 1
 pub const LEXFS_MOUNT_F_V4: u32     = 4
 pub const LEXFS_RW_F_NONBLOCK: u32  = 0x800
+pub const LEXFS_READ_F_WANT_PIN: u32 = 0x0001_0000
 pub const LEXFS_WAKE_F_POLL_READY: u64 = 0x8000_0000_0000_0000
 pub const LEXFS_POLL_CURSOR_VALID: u64 = 0x10000
 pub const LEXFS_RES_READY_SLOTS: int   = 64
@@ -1042,4 +1043,115 @@ pub fn mcFindPath(pm: arch.PhysMapper, cachePhys: u64, pathGen: u32, negGen: u32
     let wSlot = mcProbePath(pm, cachePhys, pathGen, negGen, kind, LEXFS_MC_CREDS_ANY, path)
     if wSlot >= 0 { return wSlot }
     return mcProbePath(pm, cachePhys, pathGen, negGen, kind, creds, path)
+}
+
+// =========================================================================
+// Single-core-owned in-kernel HHDM read-only page cache (LexFsDataCache)
+// 16,384 entries x 16 B = 256 KiB (order-6), 2-way set-associative (8,192 sets).
+// Stores pinned immutable CoW-protected physical frames from lexfsd for
+// zero-copy HHDM read()/pread64() and in-kernel PTE_FILE_RO fault hits.
+// Core 0 is sole writer guarded by lexfsMetaSeq seqlock for lock-free AP reads.
+// =========================================================================
+pub const LEXFS_DC_SLOTS: int = 16384
+pub const LEXFS_DC_SETS: int  = 8192
+
+pub type LexFsDataEnt = extern value record {
+    pub ino: u32
+    pub pageIdx: u32
+    pub physAndGen: u64 // bits 0..47 = 4 KiB-aligned phys addr, bits 48..63 = u16 dataGen (non-zero = valid)
+}
+
+fn dcSetIdx(ino: u32, pageIdx: u32): int {
+    let h = (u64(ino) *% 2654435761) ^ (u64(pageIdx) *% 2246822519)
+    return int((h ^ (h >> 13)) & u64(LEXFS_DC_SETS - 1))
+}
+
+pub fn dcEnsure(pool: mut &pmm.FramePool, pm: arch.PhysMapper, dcPhys: mut &u64, dataGen: mut &u32): bool {
+    if (dataGen & 0xffff) == 0 { dataGen = 1 }
+    if dcPhys != 0 { return true }
+    match pool.allocOrderZeroed(pm, 6) {
+        Some(p) { dcPhys = p; return true }
+        None    { return false }
+    }
+}
+
+pub fn dcFree(pool: mut &pmm.FramePool, pm: arch.PhysMapper, dcPhys: mut &u64, dataGen: mut &u32, inoBits: mut &[16]u64) {
+    if dcPhys != 0 {
+        pool.freeOrder(pm, dcPhys, 6)
+        dcPhys = 0
+    }
+    dataGen = (dataGen +% 1) & 0xffff
+    if dataGen == 0 { dataGen = 1 }
+    for i in 0..16 { inoBits[i] = 0 }
+}
+
+pub fn dcInvalidateAll(dataGen: mut &u32, inoBits: mut &[16]u64) {
+    dataGen = (dataGen +% 1) & 0xffff
+    if dataGen == 0 { dataGen = 1 }
+    for i in 0..16 { inoBits[i] = 0 }
+}
+
+pub fn dcInvalidateIno(pm: arch.PhysMapper, dcPhys: u64, inoBits: &[16]u64, ino: u32) {
+    if dcPhys == 0 || ino == 0 { return }
+    let b = int(ino & 1023)
+    if (inoBits[b >> 6] & (u64(1) << (b & 63))) == 0 { return }
+    let ents = pm.sliceMut[LexFsDataEnt](dcPhys, LEXFS_DC_SLOTS)
+    for i in 0..LEXFS_DC_SLOTS {
+        if ents[i].ino == ino && ents[i].physAndGen != 0 {
+            ents[i].physAndGen = 0
+        }
+    }
+}
+
+pub fn dcPutPage(
+    pool: mut &pmm.FramePool, pm: arch.PhysMapper,
+    dcPhys: mut &u64, dataGen: mut &u32, inoBits: mut &[16]u64,
+    ino: u32, pageIdx: u32, phys: u64
+) {
+    if ino == 0 || ino >= u32(0x7fff_0000) || phys == 0 || (phys & 0xfff) != 0 { return }
+    if (phys >> 48) != 0 { return }
+    if !dcEnsure(pool, pm, mut &dcPhys, mut &dataGen) { return }
+    let g = u64(dataGen & 0xffff)
+    let packed = (phys & 0x0000_ffff_ffff_f000) | (g << 48)
+    let base = dcSetIdx(ino, pageIdx) << 1
+    let ents = pm.sliceMut[LexFsDataEnt](dcPhys, LEXFS_DC_SLOTS)
+    var idx = base
+    let e0 = ents[base]
+    let e0Live = (e0.physAndGen >> 48) == g
+    if e0Live && e0.ino == ino && e0.pageIdx == pageIdx {
+        idx = base
+    } else {
+        let e1 = ents[base + 1]
+        let e1Live = (e1.physAndGen >> 48) == g
+        if e1Live && e1.ino == ino && e1.pageIdx == pageIdx {
+            idx = base + 1
+        } else if !e0Live {
+            idx = base
+        } else if !e1Live {
+            idx = base + 1
+        } else {
+            idx = base + int((u64(ino) ^ u64(pageIdx)) & 1)
+        }
+    }
+    ents[idx].ino = ino
+    ents[idx].pageIdx = pageIdx
+    ents[idx].physAndGen = packed
+    let b = int(ino & 1023)
+    inoBits[b >> 6] |= (u64(1) << (b & 63))
+}
+
+pub fn dcFindPage(pm: arch.PhysMapper, dcPhys: u64, dataGen: u32, ino: u32, pageIdx: u32): u64 {
+    let g = u64(dataGen & 0xffff)
+    if dcPhys == 0 || g == 0 || ino == 0 { return 0 }
+    let base = dcSetIdx(ino, pageIdx) << 1
+    let ents = pm.sliceMut[LexFsDataEnt](dcPhys, LEXFS_DC_SLOTS)
+    let e0 = ents[base]
+    if (e0.physAndGen >> 48) == g && e0.ino == ino && e0.pageIdx == pageIdx {
+        return e0.physAndGen & 0x0000_ffff_ffff_f000
+    }
+    let e1 = ents[base + 1]
+    if (e1.physAndGen >> 48) == g && e1.ino == ino && e1.pageIdx == pageIdx {
+        return e1.physAndGen & 0x0000_ffff_ffff_f000
+    }
+    return 0
 }

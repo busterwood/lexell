@@ -51,6 +51,7 @@
 #define LEXFS_PATH_MAX        4096
 #define LEXFS_SLOT_F_BULK_WR  0x80000000U
 #define LEXFS_SLOT_F_BULK_RD  0x40000000U
+#define LEXFS_READ_F_WANT_PIN 0x00010000U
 #define LEXFS_STATUS_LOCK_PENDING (-1001)
 
 #define EXT4_XATTR_MAGIC      0xEA020000U
@@ -185,6 +186,7 @@ _Static_assert(sizeof(struct lexfs_shm_hdr) == 640, "LexFsShmHdr size mismatch")
 #define DEFAULT_CACHE_MB 0U
 #define MAX_TX_DIRTY     224
 #define MAX_BLK_BATCH    512
+#define MAX_BLK_PREFETCH 4096
 
 static volatile sig_atomic_t g_stop = 0;
 static void sig_handler(int s) { (void)s; g_stop = 1; }
@@ -351,6 +353,7 @@ struct lexfs_state {
     uint64_t tx_meta[MAX_TX_DIRTY];
     int      tx_meta_cnt;
     uint32_t dirty_count;
+    uint32_t dirty_data_count;
     uint32_t j_used_blks;
     int      j_has_uncheckpointed;
     int      tx_dirty;
@@ -515,7 +518,7 @@ static int blk_batch_submit(struct blk_batch_req *reqs, int count) {
     int off = 0;
     while (off < count) {
         int step = count - off;
-        if (step > MAX_BLK_BATCH) step = MAX_BLK_BATCH;
+        if (step > MAX_BLK_PREFETCH) step = MAX_BLK_PREFETCH;
         if (G.use_blk_batch) {
             long r = syscall(SYS_LEXELL_BLK_BATCH, (long)G.dev_fd, &reqs[off], (long)step);
             if (r == (long)step) {
@@ -666,6 +669,7 @@ static inline void mark_slot_dirty(struct cache_slot_meta *m) {
         m->dirty_pos = G.dirty_count;
         G.dirty_list[G.dirty_count] = slot;
         G.dirty_count++;
+        if (!m->is_meta) G.dirty_data_count++;
     }
 }
 
@@ -674,6 +678,7 @@ static inline void clear_slot_dirty(struct cache_slot_meta *m) {
         uint32_t pos = m->dirty_pos;
         m->dirty = 0;
         m->owner_ino = 0;
+        if (!m->is_meta && G.dirty_data_count > 0) G.dirty_data_count--;
         if (G.dirty_count > 0) {
             G.dirty_count--;
             if (pos < G.dirty_count) {
@@ -683,6 +688,12 @@ static inline void clear_slot_dirty(struct cache_slot_meta *m) {
             }
         }
     }
+}
+
+static inline int fs_all_durable(void) {
+    return G.dirty_data_count == 0 && G.tx_meta_cnt == 0 && !G.tx_dirty &&
+           !G.dev_needs_flush && !G.dev_stale && G.dirty_ino_cnt == 0 &&
+           !G.tx_ino_overflow && !G.flush_ino_overflow;
 }
 
 static int tx_commit(int crash_before_checkpoint, int do_checkpoint);
@@ -706,6 +717,7 @@ static void cache_invalidate_all(void) {
     G.pinned_ro_pages = 0;
     G.tx_meta_cnt = 0;
     G.dirty_count = 0;
+    G.dirty_data_count = 0;
     G.j_used_blks = 0;
     G.j_has_uncheckpointed = 0;
     G.tx_dirty = 0;
@@ -770,8 +782,8 @@ static uint8_t *cache_get_ex(uint64_t blk, int for_write, int is_meta, int skip_
             nm->blk_no = blk;
             nm->valid = 1;
             nm->dirty = 0;
-            mark_slot_dirty(nm);
             nm->is_meta = (uint8_t)(is_meta ? 1 : 0);
+            mark_slot_dirty(nm);
             nm->ref_bit = 1;
             nm->in_tx = 0;
             nm->pin_count = 0;
@@ -780,8 +792,11 @@ static uint8_t *cache_get_ex(uint64_t blk, int for_write, int is_meta, int skip_
             return nbuf;
         }
         m->ref_bit = 1;
+        if (is_meta) {
+            if (!m->is_meta && m->dirty && G.dirty_data_count > 0) G.dirty_data_count--;
+            m->is_meta = 1;
+        }
         if (for_write) mark_slot_dirty(m);
-        if (is_meta) m->is_meta = 1;
         if (pin_ro) {
             if (m->pin_count == 0) G.pinned_ro_pages++;
             m->pin_count++;
@@ -799,8 +814,8 @@ static uint8_t *cache_get_ex(uint64_t blk, int for_write, int is_meta, int skip_
     m->blk_no = blk;
     m->valid = 1;
     m->dirty = 0;
-    if (for_write) mark_slot_dirty(m);
     m->is_meta = (uint8_t)(is_meta ? 1 : 0);
+    if (for_write) mark_slot_dirty(m);
     m->ref_bit = 1;
     m->in_tx = 0;
     m->pin_count = pin_ro ? 1U : 0U;
@@ -861,7 +876,7 @@ static uint8_t *blk_get_data_rw(uint64_t blk, int zero_init) {
 }
 
 static int has_dirty_data_for_ino(uint32_t ino) {
-    if (G.dirty_count == 0) return 0;
+    if (G.dirty_data_count == 0) return 0;
     for (uint32_t i = 0; i < G.dirty_count; i++) {
         uint32_t s = G.dirty_list[i];
         struct cache_slot_meta *m = &G.cache_meta[s];
@@ -2053,11 +2068,13 @@ static int tx_commit(int crash_before_checkpoint, int do_checkpoint) {
     G.in_tx_commit = 1;
 
     /* Ensure block 0 has INCOMPAT_RECOVER set during active journal window */
-    uint8_t *blk0 = blk_get_meta_rw(0);
-    if (!blk0) { G.in_tx_commit = 0; return -EIO; }
-    uint32_t old_incompat = get32(blk0 + 1024, 0x60);
-    put32(blk0 + 1024, 0x60, old_incompat | INCOMPAT_RECOVER);
-    sb_update_csum(blk0);
+    if (!G.j_has_uncheckpointed) {
+        uint8_t *blk0 = blk_get_meta_rw(0);
+        if (!blk0) { G.in_tx_commit = 0; return -EIO; }
+        uint32_t old_incompat = get32(blk0 + 1024, 0x60);
+        put32(blk0 + 1024, 0x60, old_incompat | INCOMPAT_RECOVER);
+        sb_update_csum(blk0);
+    }
 
     uint32_t seq = G.j_seq;
     uint32_t tx_start = G.j_cur_blk;
@@ -2302,7 +2319,7 @@ static int sync_ino(uint32_t ino, int is_datasync) {
         int rc = tx_commit(0, 0);
         if (rc != 0) return rc;
     } else if (has_data) {
-        int rc = flush_data_blocks_for_ino(ino);
+        int rc = (G.dirty_data_count <= 2048U) ? flush_data_blocks() : flush_data_blocks_for_ino(ino);
         if (rc < 0) return rc;
     }
     if (G.dev_stale) return -EIO;
@@ -2982,13 +2999,13 @@ static void cache_prefetch_range(const uint8_t *inop, uint64_t off, uint64_t len
     uint32_t span_base = 0U, span_end = 0U;
     uint64_t span_pblk = 0ULL;
     while (cur <= lblk_end && total_fetched < max_misses) {
-        uint64_t miss_blks[MAX_BLK_BATCH];
-        int32_t  miss_slots[MAX_BLK_BATCH];
-        struct blk_batch_req reqs[MAX_BLK_BATCH];
+        static uint64_t miss_blks[MAX_BLK_PREFETCH];
+        static int32_t  miss_slots[MAX_BLK_PREFETCH];
+        static struct blk_batch_req reqs[MAX_BLK_PREFETCH];
         int n = 0;
         uint64_t max_pblk = 0ULL;
         uint32_t rem_budget = max_misses - total_fetched;
-        int batch_lim = rem_budget < (uint32_t)MAX_BLK_BATCH ? (int)rem_budget : MAX_BLK_BATCH;
+        int batch_lim = rem_budget < (uint32_t)MAX_BLK_PREFETCH ? (int)rem_budget : MAX_BLK_PREFETCH;
         while (cur <= lblk_end && n < batch_lim) {
             if (cur >= span_end) {
                 uint32_t run = 1U;
@@ -3045,7 +3062,7 @@ static void cache_prefetch_range(const uint8_t *inop, uint64_t off, uint64_t len
     }
 }
 
-static int op_read_ino(uint32_t ino, uint64_t off, uint64_t len, uint8_t *dst, uint64_t max_len) {
+static int op_read_ino(uint32_t ino, uint64_t off, uint64_t len, uint8_t *dst, uint64_t max_len, struct lexfs_shm_hdr *pin_hdr) {
     uint64_t iblk = 0; size_t ioff = 0;
     int rc = locate_inode(ino, &iblk, &ioff);
     if (rc != 0) return rc;
@@ -3055,8 +3072,17 @@ static int op_read_ino(uint32_t ino, uint64_t off, uint64_t len, uint8_t *dst, u
     size_t icopy = G.inode_size <= sizeof(ino_snap) ? (size_t)G.inode_size : sizeof(ino_snap);
     memcpy(ino_snap, ip + ioff, icopy);
     const uint8_t *inop = ino_snap;
-    if ((get16(inop, 0) & EXT2_S_IFMT) == EXT2_S_IFDIR) return -EISDIR;
+    uint16_t imode = get16(inop, 0);
+    if ((imode & EXT2_S_IFMT) == EXT2_S_IFDIR) return -EISDIR;
     uint64_t fsz = inode_get_size(inop);
+    int do_meta = (pin_hdr != NULL && (imode & EXT2_S_IFMT) == EXT2_S_IFREG);
+    if (do_meta) {
+        pin_hdr->resp_ino = ino;
+        pin_hdr->resp_mode = (uint32_t)imode | ((uint32_t)get16(inop, 0x1A) << 16);
+        pin_hdr->resp_size = fsz;
+        pin_hdr->resp_nlink = 0;
+        pin_hdr->resp_next_cursor = ((uint64_t)inode_get_gid(inop) << 32) | (uint64_t)inode_get_uid(inop);
+    }
     if (off >= fsz) return 0;
     uint64_t rem = fsz - off;
     if (len > rem) len = rem;
@@ -3082,6 +3108,10 @@ static int op_read_ino(uint32_t ino, uint64_t off, uint64_t len, uint8_t *dst, u
         }
     }
 
+    int can_pin = (do_meta && len > 0ULL && !has_dirty_data_for_ino(ino) &&
+                   (G.pinned_ro_pages + 32ULL) < ((uint64_t)G.num_slots / 2ULL));
+    uint32_t pin_cnt = 0;
+
     uint64_t done = 0;
     uint32_t r_span_base = 0U, r_span_end = 0U;
     uint64_t r_span_pblk = 0ULL;
@@ -3099,12 +3129,53 @@ static int op_read_ino(uint32_t ino, uint64_t off, uint64_t len, uint8_t *dst, u
         uint64_t pblk = r_span_pblk ? (r_span_pblk + (uint64_t)(lblk - r_span_base)) : 0ULL;
         if (!pblk) {
             memset(dst + done, 0, step);
+            if (can_pin && pin_cnt < 32U) {
+                uint64_t zva = 0ULL;
+                memcpy(pin_hdr->path + (size_t)pin_cnt * 8U, &zva, 8U);
+                pin_cnt++;
+            }
         } else {
-            const uint8_t *db = blk_get_ro(pblk);
+            const uint8_t *db = (can_pin && pin_cnt < 32U) ? blk_get_ro_pin(pblk) : blk_get_ro(pblk);
             if (!db) return -EIO;
             memcpy(dst + done, db + boff, step);
+            if (can_pin && pin_cnt < 32U) {
+                uint64_t sva = (uint64_t)(uintptr_t)db;
+                memcpy(pin_hdr->path + (size_t)pin_cnt * 8U, &sva, 8U);
+                pin_cnt++;
+            }
         }
         done += step;
+    }
+    if (can_pin && pin_cnt > 0U && pin_cnt < 32U) {
+        uint32_t next_lblk = (uint32_t)(off / 4096ULL) + pin_cnt;
+        while (pin_cnt < 32U && (uint64_t)next_lblk * 4096ULL < fsz &&
+               (G.pinned_ro_pages + 32ULL) < ((uint64_t)G.num_slots / 2ULL)) {
+            if (next_lblk < r_span_base || next_lblk >= r_span_end) {
+                uint32_t run = 1U;
+                r_span_pblk = inode_get_block_span(inop, next_lblk, &run);
+                r_span_base = next_lblk;
+                r_span_end  = next_lblk + (run > 0U ? run : 1U);
+            }
+            uint64_t pblk = r_span_pblk ? (r_span_pblk + (uint64_t)(next_lblk - r_span_base)) : 0ULL;
+            if (!pblk) {
+                uint64_t zva = 0ULL;
+                memcpy(pin_hdr->path + (size_t)pin_cnt * 8U, &zva, 8U);
+                pin_cnt++;
+                next_lblk++;
+            } else {
+                int32_t cs = cache_lookup_slot(pblk);
+                if (cs < 0 || G.cache_meta[cs].dirty) break;
+                const uint8_t *db = blk_get_ro_pin(pblk);
+                if (!db) break;
+                uint64_t sva = (uint64_t)(uintptr_t)db;
+                memcpy(pin_hdr->path + (size_t)pin_cnt * 8U, &sva, 8U);
+                pin_cnt++;
+                next_lblk++;
+            }
+        }
+    }
+    if (can_pin && pin_cnt > 0U) {
+        pin_hdr->resp_nlink = pin_cnt;
     }
     return (int)done;
 }
@@ -4023,7 +4094,8 @@ static void handle_request_inner(
         int is_bulk = (hdr->flags & LEXFS_SLOT_F_BULK_RD) && bulk_rd_buf != NULL;
         uint64_t max_len = is_bulk ? LEXFS_BULK_MAX : LEXFS_DATA_MAX;
         uint8_t *dst = is_bulk ? bulk_rd_buf : data_buf;
-        int n = op_read_ino(hdr->ino, hdr->offset, hdr->length, dst, max_len);
+        struct lexfs_shm_hdr *pin_hdr = (!is_bulk && (hdr->flags & LEXFS_READ_F_WANT_PIN)) ? hdr : NULL;
+        int n = op_read_ino(hdr->ino, hdr->offset, hdr->length, dst, max_len, pin_hdr);
         if (n < 0) hdr->resp_status = n;
         else hdr->resp_data_len = (uint32_t)n;
         break;
@@ -4529,7 +4601,7 @@ static void handle_request_inner(
     case OP_SYNC:
         if (sync_ino(hdr->ino, (hdr->flags & 1U) != 0) != 0) {
             hdr->resp_status = -EIO;
-        } else if (G.dirty_count == 0 && G.tx_meta_cnt == 0 && !G.tx_dirty && !G.dev_needs_flush && !G.dev_stale) {
+        } else if (fs_all_durable()) {
             hdr->resp_nlink = 1U;
         }
         break;
@@ -4548,13 +4620,18 @@ static void handle_request_inner(
         const uint8_t *inop = ino_snap;
         if ((get16(inop, 0) & EXT2_S_IFMT) == EXT2_S_IFDIR) { hdr->resp_status = -EISDIR; return; }
         uint64_t fsz = inode_get_size(inop);
+        hdr->resp_ino = hdr->ino;
+        hdr->resp_mode = (uint32_t)get16(inop, 0);
+        hdr->resp_size = fsz;
+        hdr->resp_nlink = (uint32_t)get16(inop, 0x1A);
+        hdr->resp_next_cursor = ((uint64_t)inode_get_gid(inop) << 32) | (uint64_t)inode_get_uid(inop);
         uint32_t npages = (uint32_t)(hdr->length / 4096ULL);
         if (npages > 4096U) npages = 4096U;
         uint64_t pin_cap = (uint64_t)G.num_slots * 3ULL / 4ULL;
         if (npages >= 2U && hdr->offset < fsz && G.pinned_ro_pages < pin_cap) {
             uint64_t read_len = (uint64_t)npages * 4096ULL;
             uint64_t rem = fsz - hdr->offset;
-            if (fsz <= 6ULL * 1024ULL * 1024ULL && read_len < 1024ULL * 1024ULL) {
+            if (fsz <= 8ULL * 1024ULL * 1024ULL && read_len < 1024ULL * 1024ULL) {
                 uint64_t first_pblk = inode_get_block(inop, (uint32_t)(hdr->offset / 4096ULL));
                 if (first_pblk && cache_lookup_slot(first_pblk) < 0) {
                     read_len = 1024ULL * 1024ULL;
@@ -5205,7 +5282,7 @@ int main(int argc, char **argv) {
                             int grp_rc = (sync_cnt == 1)
                                 ? sync_ino(slot_hdr(shm, sync_slots[0])->ino, (slot_hdr(shm, sync_slots[0])->flags & 1U) != 0)
                                 : sync_tx(0);
-                            int all_clean = (grp_rc == 0 && G.dirty_count == 0 && G.tx_meta_cnt == 0 && !G.tx_dirty && !G.dev_needs_flush && !G.dev_stale);
+                            int all_clean = (grp_rc == 0 && fs_all_durable());
                             for (int si = 0; si < sync_cnt; si++) {
                                 struct lexfs_shm_hdr *ssh = slot_hdr(shm, sync_slots[si]);
                                 ssh->resp_status = (grp_rc != 0) ? -EIO : 0;
@@ -5247,7 +5324,7 @@ int main(int argc, char **argv) {
             int grp_rc = (sync_cnt == 1)
                 ? sync_ino(slot_hdr(shm, sync_slots[0])->ino, (slot_hdr(shm, sync_slots[0])->flags & 1U) != 0)
                 : sync_tx(0);
-            int all_clean = (grp_rc == 0 && G.dirty_count == 0 && G.tx_meta_cnt == 0 && !G.tx_dirty && !G.dev_needs_flush && !G.dev_stale);
+            int all_clean = (grp_rc == 0 && fs_all_durable());
             for (int si = 0; si < sync_cnt; si++) {
                 struct lexfs_shm_hdr *ssh = slot_hdr(shm, sync_slots[si]);
                 ssh->resp_status = (grp_rc != 0) ? -EIO : 0;

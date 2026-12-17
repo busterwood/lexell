@@ -311,7 +311,10 @@ pub fn prepareSlotLexFsShm(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, slot: 
             return 0
         }
         let step = if rem > u64(lexfs.LEXFS_DATA_MAX) { u64(lexfs.LEXFS_DATA_MAX) } else { rem }
-        let _ = lexfs.writeSlotReqToShm(mut &fss[0], mut &core.pool, pm, cSlot, serverCr3, lexfs.OP_READ, nbFl, rIno, rOff + rDone, step, 0, false, 0, 0, 0, 0)
+        let pinFl = if rk == lexfs.REQ_READ && slot == 0 && (fss[0].mountFlags & byte(lexfs.LEXFS_MOUNT_F_RESMGR)) == 0 {
+            rFlags & lexfs.LEXFS_READ_F_WANT_PIN
+        } else { u32(0) }
+        let _ = lexfs.writeSlotReqToShm(mut &fss[0], mut &core.pool, pm, cSlot, serverCr3, lexfs.OP_READ, nbFl | pinFl, rIno, rOff + rDone, step, 0, false, 0, 0, 0, 0)
         return 0
     }
     if rk == lexfs.REQ_MMAP_SHARE_RO {
@@ -792,7 +795,8 @@ fn submitLexFsRw(
     reqSl[0].reqKind = if isWrite { lexfs.REQ_WRITE } else { lexfs.REQ_READ }
     reqSl[0].op = if isWrite { lexfs.OP_WRITE } else { lexfs.OP_READ }
     reqSl[0].flags = (if isWrite && updateOff && (fe.flags & tcb.FD_FLAG_APPEND) != 0 { u32(1) } else { u32(0) }) |
-                     (if (fe.flags & tcb.FD_FLAG_NONBLOCK) != 0 { lexfs.LEXFS_RW_F_NONBLOCK } else { u32(0) })
+                     (if (fe.flags & tcb.FD_FLAG_NONBLOCK) != 0 { lexfs.LEXFS_RW_F_NONBLOCK } else { u32(0) }) |
+                     (if !isWrite && ownerSlot == 0 && (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 0 { lexfs.LEXFS_READ_F_WANT_PIN } else { u32(0) })
     reqSl[0].updateOff = if updateOff { 1 } else { 0 }
     reqSl[0].ino = u32(fe.targetIdx); reqSl[0].fd = u16(fd)
     reqSl[0].offset = startOff; reqSl[0].length = count; reqSl[0].userVa = userVa
@@ -1124,7 +1128,7 @@ pub fn submitPosixBlkIo(
         Some(e1) {
             if !isWrite && (e1 & vm.PTE_COW) != 0 {
                 if vm.resolveCowPage(mut &core.pool, pm, cr3, bufVa) && arch.cr3Phys(core.activeCr3) == cr3 {
-                    arch.writeCr3(cr3)
+                    arch.writeCr3(core.activeCr3)
                 }
                 match vm.lookupUserWritablePage(pm, cr3, bufVa) {
                     Some(p) { physPage = p }
@@ -1418,7 +1422,7 @@ pub fn readFromFd(
             let clampLen = u32(if rem < maxPage { rem } else { maxPage })
             let _ = vm.resolveDemandPage(mut &core.pool, pm, cr3, va & pmm.PAGE_MASK, true, false)
             if vm.resolveCowPage(mut &core.pool, pm, cr3, va & pmm.PAGE_MASK) && arch.cr3Phys(core.activeCr3) == cr3 {
-                arch.writeCr3(cr3)
+                arch.writeCr3(core.activeCr3)
             }
             var physPage: u64 = 0
             match vm.lookupUserWritablePage(pm, cr3, va & pmm.PAGE_MASK) {
@@ -1440,6 +1444,7 @@ pub fn readFromFd(
                 pipe.PipeReadResult.ParkCaller {
                     if !allowPark { break }
                     if core.pipes[pIdx].isLocal { core.donateToPipePeer(pIdx, idx, true) }
+                    core.pipes[pIdx].waitReaderCount += 1
                     core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
                     core.tcbPtr(idx)[0].cont  = tcb.SyscallCont.WaitPipeRead{
                         pipeIdx: u16(pIdx), bufVa: va, maxLen: clampLen
@@ -1819,6 +1824,9 @@ fn tryDispatchFileRoFault(
     pm: arch.PhysMapper, idx: int, err: u64, cr2: u64
 ) {
     let fCr3Local = core.tcbPtrRo(core.fdOwner(idx))[0].regs.cr3
+    if proc.tryResolveFileRoFaultFromDataCache(core, pm, fCr3Local, err, cr2) {
+        proc.resumeActiveSlot(core, idx)
+    }
     let reqPhys = core.pathScratchPhys + u64(8) * pmm.PAGE_SIZE
     let rw = pm.sliceMut[u64](reqPhys, 80)
     for z in 0..80 { rw[z] = 0 }
@@ -2437,20 +2445,29 @@ fn advanceVirtioBlkBatch(
     var submittedMask: u32 = 0
     var batchDone = 0
     var errRet: u64 = 0
+    var stopTail = false
 
-    if (done + 1) < total && (core.blkQueue.freeSlotMask & 1) != 0 {
-        let runPhys = pm.sliceMut[u64](core.pathScratchPhys + u64(7) * pmm.PAGE_SIZE, 512)
+    let runPhys = pm.sliceMut[u64](core.pathScratchPhys + u64(7) * pmm.PAGE_SIZE, 512)
+    var lastPdKey: u64 = ~u64(0)
+    var lastPtPhys: u64 = 0
+    var entPageVa: u64 = ~u64(0)
+    var entPagePhys: u64 = 0
+    var contigRounds = 0
+    while (done + batchDone + 1) < total && contigRounds < 16 && core.blkQueue.freeSlotMask != 0 {
+        let canMultiSeg = (core.blkQueue.freeSlotMask & 1) != 0
+        let maxSegs = if !canMultiSeg {
+            1
+        } else if core.blkQueue.freeSlotMask == 0xffff_ffff {
+            120
+        } else {
+            30
+        }
         var runLen = 0
         var nSegs = 0
-        let maxSegs = if core.blkQueue.freeSlotMask == 0xffff_ffff { 120 } else { 30 }
         var firstOff: u64 = 0
         var firstWrite = false
-        var lastPdKey: u64 = ~u64(0)
-        var lastPtPhys: u64 = 0
-        var entPageVa: u64 = ~u64(0)
-        var entPagePhys: u64 = 0
-        while (done + runLen) < total && runLen < 512 {
-            let entVa = entriesVa + u64(done + runLen) * 24
+        while (done + batchDone + runLen) < total && runLen < 512 {
+            let entVa = entriesVa + u64(done + batchDone + runLen) * 24
             let eOff  = int(entVa & 0xfff)
             var byteOff: u64 = 0
             var bufVa: u64   = 0
@@ -2498,7 +2515,7 @@ fn advanceVirtioBlkBatch(
                     lastPdKey = ~u64(0); lastPtPhys = 0
                     let _d = vm.resolveDemandPage(mut &core.pool, pm, cr3, bufVa, true, false)
                     if vm.resolveCowPage(mut &core.pool, pm, cr3, bufVa) && arch.cr3Phys(core.activeCr3) == cr3 {
-                        arch.writeCr3(cr3)
+                        arch.writeCr3(core.activeCr3)
                     }
                     match vm.lookupUserWritablePage(pm, cr3, bufVa) {
                         Some(p) { pagePhys = p }
@@ -2521,17 +2538,34 @@ fn advanceVirtioBlkBatch(
             runPhys[runLen] = pagePhys
             runLen += 1
         }
-        if runLen >= 2 {
-            let waiter = virtio_blk.IoWaiter.BlkBatch{tcbIdx: u16(idx)}
-            if core.blkQueue.trySubmitContigWaiter(pm, firstWrite, firstOff / 512, &runPhys[0..runLen], runLen, waiter) {
-                submittedMask = u32(1)
-                batchDone = runLen
+        if runLen < 2 {
+            if !canMultiSeg && submittedMask != 0 { stopTail = true }
+            break
+        }
+        let waiter = virtio_blk.IoWaiter.BlkBatch{tcbIdx: u16(idx)}
+        if nSegs == 1 {
+            let slot = core.blkQueue.trySubmitContig1SegSlot(
+                pm, firstWrite, firstOff / 512, runPhys[0], u32(runLen * 4096), waiter, wlm.EnclaveTag.criticalSys()
+            )
+            if slot < 0 { break }
+            submittedMask |= (u32(1) << slot)
+            batchDone += runLen
+            contigRounds += 1
+        } else if canMultiSeg {
+            if !core.blkQueue.trySubmitContigWaiter(pm, firstWrite, firstOff / 512, &runPhys[0..runLen], runLen, waiter) {
+                break
             }
+            submittedMask |= u32(1)
+            batchDone += runLen
+            contigRounds += 1
+        } else {
+            if submittedMask != 0 { stopTail = true }
+            break
         }
     }
 
     var tailSubmitted = 0
-    while (done + batchDone) < total && tailSubmitted < 31 {
+    while !stopTail && (done + batchDone) < total && tailSubmitted < 31 {
         if core.blkQueue.freeSlotMask == 0 { break }
         let entVa = entriesVa + u64(done + batchDone) * 24
         if !uaccess.copyFromUser(pm, cr3, entVa, mut &ebuf) {
@@ -2563,7 +2597,7 @@ fn advanceVirtioBlkBatch(
         if !isWrite {
             let _d = vm.resolveDemandPage(mut &core.pool, pm, cr3, bufVa, true, false)
             if vm.resolveCowPage(mut &core.pool, pm, cr3, bufVa) && arch.cr3Phys(core.activeCr3) == cr3 {
-                arch.writeCr3(cr3)
+                arch.writeCr3(core.activeCr3)
             }
             match vm.lookupUserWritablePage(pm, cr3, bufVa) {
                 Some(p) { physPage = p }
@@ -2660,7 +2694,7 @@ pub fn sysBlkBatch(
         core.tcbPtr(idx)[0].regs.rax = u64(0)
         proc.resumeActiveSlot(core, idx)
     }
-    if count > 512 || entriesVa == 0 || entriesVa >= uaccess.USER_STACK_TOP {
+    if count > 4096 || entriesVa == 0 || entriesVa >= uaccess.USER_STACK_TOP {
         core.tcbPtr(idx)[0].regs.rax = ~u64(21)
         proc.resumeActiveSlot(core, idx)
     }
@@ -2729,7 +2763,7 @@ pub fn sysBlkBatch(
             if !isWrite {
                 let _d = vm.resolveDemandPage(mut &core.pool, pm, cr3, bufVa, true, false)
                 if vm.resolveCowPage(mut &core.pool, pm, cr3, bufVa) && arch.cr3Phys(core.activeCr3) == cr3 {
-                    arch.writeCr3(cr3)
+                    arch.writeCr3(core.activeCr3)
                 }
                 match vm.lookupUserWritablePage(pm, cr3, bufVa) {
                     Some(p) { physPage = p }

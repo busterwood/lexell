@@ -34,6 +34,7 @@
 .equ CL_HOTSWAP_BLK_RIP,     216
 .equ CL_HOTSWAP_UPDATE_IDT,  224
 .equ CL_NVME_IRQS,           240
+.equ CL_HAS_XSAVEOPT,        252
 .equ CL_VFIO_IRQ_PENDING,      254
 .equ CL_HAS_PCID,              255
 .equ CL_VFIO_IRQS,           264
@@ -619,19 +620,20 @@ lxl_resume_tcb:
     movzx ecx, byte ptr [rsi + TCB_PCID]
     and rcx, 0xfff
     or  rax, rcx
+    cmp byte ptr [rsi + TCB_PCID_VALID], 0
+    je  .Lwrite_cr3_flush_pcid
 .Lcheck_cr3:
     cmp rax, qword ptr [rdi + CL_ACTIVE_CR3]
     je .Lsame_cr3
     mov qword ptr [rdi + CL_ACTIVE_CR3], rax
     cmp byte ptr [rdi + CL_HAS_PCID], 0
     je  .Lwrite_cr3_plain
-    cmp byte ptr [rsi + TCB_PCID_VALID], 0
-    je  .Lwrite_cr3_flush_pcid
     mov rcx, 1
     shl rcx, 63
     or  rax, rcx
     jmp .Lwrite_cr3_plain
 .Lwrite_cr3_flush_pcid:
+    mov qword ptr [rdi + CL_ACTIVE_CR3], rax
     mov byte ptr [rsi + TCB_PCID_VALID], 1
 .Lwrite_cr3_plain:
     mov cr3, rax
@@ -731,7 +733,13 @@ lxl_resume_tcb:
     jz .Lload_new_fpu
     mov eax, 0xe7
     xor edx, edx
+    cmp byte ptr [rdi + CL_HAS_XSAVEOPT], 0
+    je .Lsave_fpu_plain
+    xsaveopt64 [rcx]
+    jmp .Lsave_fpu_done
+.Lsave_fpu_plain:
     xsave64 [rcx]
+.Lsave_fpu_done:
     mov byte ptr [r8 + TCB_FPU_USED], 1
 
 .Lload_new_fpu:
@@ -983,7 +991,13 @@ lxl_do_svm_vmrun:
     jz .Lsvm_clear_fpu
     mov eax, 0xe7
     xor edx, edx
+    cmp byte ptr [rdi + CL_HAS_XSAVEOPT], 0
+    je .Lsvm_save_fpu_plain
+    xsaveopt64 [rcx]
+    jmp .Lsvm_save_fpu_done
+.Lsvm_save_fpu_plain:
     xsave64 [rcx]
+.Lsvm_save_fpu_done:
     mov byte ptr [r8 + TCB_FPU_USED], 1
 .Lsvm_clear_fpu:
     mov qword ptr [rdi + CL_LAST_FPU_TCB], 0

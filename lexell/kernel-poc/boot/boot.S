@@ -954,6 +954,22 @@ _start_bsp:
     jz .Lsvm_probe_done
     mov byte ptr [r14 + 254], 1         /* svmCapable */
 .Lsvm_probe_done:
+    /* Probe XSAVEOPT via CPUID leaf 0x0d subleaf 1 EAX[0] -> hasXsaveopt (+410) */
+    mov byte ptr [r14 + 410], 0
+    cmp r15d, 0x0d
+    jb .Lno_xsaveopt_flag
+    mov eax, 1
+    xor ecx, ecx
+    cpuid
+    test ecx, (1 << 26)
+    jz .Lno_xsaveopt_flag
+    mov eax, 0x0d
+    mov ecx, 1
+    cpuid
+    test eax, 1
+    jz .Lno_xsaveopt_flag
+    mov byte ptr [r14 + 410], 1
+.Lno_xsaveopt_flag:
     /* Probe L3/CCD cache sharing shift via CPUID 0x04 (Intel) or 0x8000001D (AMD) -> l3Shift (+408) */
     mov byte ptr [r14 + 408], 0xff
     mov eax, 0x80000000
