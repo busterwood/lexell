@@ -40,7 +40,7 @@ static char *const NODE_ENVP[] = {
     "PATH=/bin:/usr/bin",
     "HOME=/tmp",
     "LD_LIBRARY_PATH=/lib:/usr/lib",
-    "HOST=127.0.0.1",
+    "HOST=0.0.0.0",
     "PORT=3000",
     "TZ=UTC",
     NULL
