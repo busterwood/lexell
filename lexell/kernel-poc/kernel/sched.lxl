@@ -907,6 +907,7 @@ pub fn kickAndWaitOne(
         let maxCycles: u64 = if hasOtherSlaOrInter { 15_000 } else { 185_000 }
         let startTsc = core.lastTsc
         let usedHdr32 = pm.sliceMut[u32](core.blkQueue.page1Phys, 1)
+        let maxSpins: u32 = if hasOtherSlaOrInter { 500 } else { 5000 }
         var spins: u32 = 0
         while (arch.loadAcquireU32(&ctrl[0].cqTail) -% cqH) < minWait {
             let devUsed = u16(arch.loadAcquireU32(&usedHdr32[0]) >> 16)
@@ -917,7 +918,7 @@ pub fn kickAndWaitOne(
             if core.blkQueue.freeSlotMask == 0xffff_ffff { break }
             arch.spinHint()
             spins = spins +% 1
-            if (spins & 127) == 0 && (arch.rdtsc() -% startTsc) >= maxCycles { break }
+            if spins >= maxSpins { break }
         }
         availHdr[0] = 0
         arch.mfence()
@@ -927,6 +928,7 @@ pub fn kickAndWaitOne(
         let hasOtherSlaOrInter = (core.critHead != core.critTail) || (core.interHead != core.interTail)
         let maxCycles: u64 = if hasOtherSlaOrInter { 15_000 } else { 185_000 }
         let startTsc = core.lastTsc
+        let maxSpins: u32 = if hasOtherSlaOrInter { 500 } else { 5000 }
         var spins: u32 = 0
         while (arch.loadAcquireU32(&ctrl[0].cqTail) -% cqH) < minWait {
             if core.nvme.hasCq0Pending(pm) {
@@ -936,7 +938,7 @@ pub fn kickAndWaitOne(
             if core.nvme.freeSlotMask == 0xffff_ffff { break }
             arch.spinHint()
             spins = spins +% 1
-            if (spins & 127) == 0 && (arch.rdtsc() -% startTsc) >= maxCycles { break }
+            if spins >= maxSpins { break }
         }
         completeNvmeCqs(core, txPeer, pm)
     } else {
@@ -1615,13 +1617,18 @@ pub fn writeToFd(
             let maxPage  = u64(4096) - pageOff
             let rem      = count - totalWritten
             let clampLen = u32(if rem < maxPage { rem } else { maxPage })
-            let _ = vm.resolveDemandPage(mut &core.pool, pm, cr3, va & pmm.PAGE_MASK, false, false)
             var physPage: u64 = 0
             match vm.lookupUserPage(pm, cr3, va & pmm.PAGE_MASK) {
                 Some(p) { physPage = p }
                 None {
-                    if totalWritten > 0 { break }
-                    return ~u64(13)
+                    let _ = vm.resolveDemandPage(mut &core.pool, pm, cr3, va & pmm.PAGE_MASK, false, false)
+                    match vm.lookupUserPage(pm, cr3, va & pmm.PAGE_MASK) {
+                        Some(p2) { physPage = p2 }
+                        None {
+                            if totalWritten > 0 { break }
+                            return ~u64(13)
+                        }
+                    }
                 }
             }
             let freeBefore = core.pipes[pIdx].freeSpace()
@@ -2033,23 +2040,11 @@ pub fn onTimerPreempt(
     scheduleNext(core, txPeer, rxPeer)
 }
 
-pub fn onIpiWakeFromUser(core: mut &tcb.CoreLocal): u32 {
-    proc.drainUrgentTlb(core)
-    if core.activeTcbPtr == 0 || core.rxRingPtr == 0 {
-        return u32(0)
-    }
-    let rxPeer = arch.virtSlice[ring.SpscRing](core.rxRingPtr, 1)
-    if anyInboundPending(core, &rxPeer[0]) {
-        return u32(1)
-    }
-    return u32(0)
-}
-
-pub fn onIpiPreempt(
+fn drainIpiWorkNeedsPreempt(
     core: mut &tcb.CoreLocal,
     txPeer: mut &ring.SpscRing,
     rxPeer: mut &ring.SpscRing
-): never {
+): bool {
     core.inCommitSection = 0
     let aSlot = core.activeSlot()
     let pm = arch.PhysMapper.new(core.hhdmBase)
@@ -2078,18 +2073,49 @@ pub fn onIpiPreempt(
     }
     serviceEventWaiters(core, txPeer, pm, curTick)
     let wokeFreshTask = lexfsWoken || (core.eevdfReadyCount > readyBefore)
-    if aSlot >= 0 && !wokeFreshTask && core.activeSlot() == aSlot && core.pendingExitGroupFlag == 0 {
+    if aSlot >= 0 && core.activeTcbPtr != 0 && !wokeFreshTask && core.activeSlot() == aSlot && core.pendingExitGroupFlag == 0 {
         var stillRunning = false
         match core.tcbPtrRo(aSlot)[0].state {
             tcb.TaskState.Running { stillRunning = true }
             else {}
         }
-        if stillRunning {
+        if stillRunning && arch.cr3Phys(core.activeCr3) == arch.cr3Phys(core.tcbPtrRo(aSlot)[0].regs.cr3) {
             let pend = core.tcbPtrRo(aSlot)[0].sigPending
             if pend == 0 || (pend & (~core.tcbPtrRo(aSlot)[0].sigMask | (u64(1) << 8))) == 0 {
-                proc.resumeActiveSlotDirect(core, aSlot)
+                return false
             }
         }
+    }
+    return true
+}
+
+pub fn onIpiWakeFromUser(core: mut &tcb.CoreLocal): u32 {
+    proc.drainUrgentTlb(core)
+    if core.activeTcbPtr == 0 || core.rxRingPtr == 0 || core.txRingPtr == 0 {
+        return u32(0)
+    }
+    let txPeer = arch.virtSliceMut[ring.SpscRing](core.txRingPtr, 1)
+    let rxPeer = arch.virtSliceMut[ring.SpscRing](core.rxRingPtr, 1)
+    if !anyInboundPending(core, &rxPeer[0]) {
+        return u32(0)
+    }
+    if drainIpiWorkNeedsPreempt(core, mut &txPeer[0], mut &rxPeer[0]) {
+        core.ipiNeedsSched = 1
+        return u32(1)
+    }
+    return u32(0)
+}
+
+pub fn onIpiPreempt(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    rxPeer: mut &ring.SpscRing
+): never {
+    let aSlot = core.activeSlot()
+    if core.ipiNeedsSched != 0 {
+        core.ipiNeedsSched = 0
+    } else if !drainIpiWorkNeedsPreempt(core, txPeer, rxPeer) {
+        proc.resumeActiveSlotDirect(core, aSlot)
     }
     core.clearActiveSlot()
     core.activeTcbPtr = 0
@@ -3101,9 +3127,10 @@ fn kvmIdlePoll(core: mut &tcb.CoreLocal, rxPeer: mut &ring.SpscRing, pm: arch.Ph
         availHdr[0] = 1
         arch.mfence()
     }
-    let pollEnd = arch.rdtsc() +% (core.tscPerUs * u64(40))
+    let maxSpins: u32 = if pollBlk { 2400 } else { 1600 }
+    var spins: u32 = 0
     var pollWork = false
-    while arch.rdtsc() < pollEnd {
+    while spins < maxSpins {
         proc.drainUrgentTlb(core)
         if pollBlk {
             let usedHdr32 = pm.sliceMut[u32](core.blkQueue.page1Phys, 1)
@@ -3125,6 +3152,7 @@ fn kvmIdlePoll(core: mut &tcb.CoreLocal, rxPeer: mut &ring.SpscRing, pm: arch.Ph
             }
         }
         arch.spinHint()
+        spins += 1
     }
     if pollBlk {
         let availHdr = pm.sliceMut[u16](core.blkQueue.page0Phys + virtio_blk.OFF_AVAIL, 2)
@@ -3144,6 +3172,7 @@ pub fn scheduleNext(
 ): never {
     core.inCommitSection = 0
     let pm = arch.PhysMapper.new(core.hhdmBase)
+    var idlePollStreak: u32 = 0
 
     while true {
         if core.mwaitPending != 0 {
@@ -3295,9 +3324,14 @@ pub fn scheduleNext(
                    (!core.nvme.ready || core.nvme.freeSlotMask == 0xffff_ffff) && !core.net.ready &&
                    (earliestMs == 0 || earliestMs > curTick) {
                     if kvmIdlePoll(core, rxPeer, pm) {
-                        core.lastTsc = arch.rdtsc()
+                        idlePollStreak += 1
+                        if idlePollStreak >= 4 {
+                            core.lastTsc = arch.rdtsc()
+                            idlePollStreak = 0
+                        }
                         continue
                     }
+                    idlePollStreak = 0
                 }
                 programIdleTimer(core, curTick, earliestMs)
                 setInboundSleeping(core, rxPeer, 1)

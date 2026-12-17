@@ -312,6 +312,7 @@ isr_ipi_wake:
     push r11
     RDTSC_STORE
     EOI_X2APIC
+    cld
     rdgsbase rdi
     mov rbp, rsp
     and rsp, -16
@@ -352,6 +353,8 @@ isr_ipi_wake:
     swapgs
     iretq
 .Lipi_preempt_user:
+    cmp qword ptr gs:[CL_ACTIVE_TCB], 0
+    jz .Lipi_enter_sched
     mov rsp, rbp
     pop r11
     pop r10
@@ -388,6 +391,7 @@ isr_ipi_wake:
     mov rax, qword ptr [rsp + 24]
     mov qword ptr [r15 + REG_RSP], rax
     mov byte ptr  [r15 + TCB_ENTRY_MODE], 0 /* MODE_IRET = 0 */
+.Lipi_enter_sched:
     mov rsp, qword ptr gs:[CL_KERNEL_RSP]
     rdgsbase rdi
     mov rsi, qword ptr [rdi + CL_TX_RING_PTR]
