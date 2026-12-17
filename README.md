@@ -17,7 +17,7 @@ I wanted the quick edit–compile–run loop I remember from Turbo Pascal, with 
 
 **In active development.** The language and library APIs may change. You can try it today from a source checkout.
 
-[Performance](#performance) · [Concurrency](#concurrency-without-threads-or-locks) · [Quick start](#quick-start) · [LexDB](#lexdb) · [LexKernel](#lexkernel) · [LexDesk](#lexdesk) · [LexPlex](#lexplex) · [Why I built Lexell](#why-i-built-lexell) · [Documentation](#documentation)
+[Performance](#performance) · [Concurrency](#concurrency-without-threads-or-locks) · [Quick start](#quick-start) · [LexDB](#lexdb) · [LexWeb](#lexweb) · [LexKernel](#lexkernel) · [LexDesk](#lexdesk) · [LexPlex](#lexplex) · [Why I built Lexell](#why-i-built-lexell) · [Documentation](#documentation)
 
 ## Performance
 
@@ -222,6 +222,10 @@ This also prints `24.49`. The repository includes [other command-line tools, a R
 
 [sqlsh](SQLSH.md) is an in-process SQL shell for Linux in one ~1.8 MiB executable (1.65 MiB stripped with `-Os`) with CLI batch (`--watch` supported), raw-mode REPL, and full-screen `--tui` modes. It queries `/proc` (including `diskstats`, `cpuinfo`, `sysctl`, and live `watch_processes(sec [, count])` time-series snapshots), network state (`net.{interfaces,routes,arp}`), filesystems (including `df`, `du`, live Linux `inotify` / `fs.watch`, live `fs.tail`, and `$VAR`/`~/` path expansion), compressed archives & files (`lines`, `grep`, CSV/TSV, JSON/JSONL, YAML, `fs.tar`/`tar_read` with transparent `.gz`/`.zst` streaming), file checksums (`md5`/`sha256`/`file_sha256`), and command outputs using `FROM`-first streaming SQL with flexible `SELECT` placement, CTEs, SQL `LATERAL` joins, SQL:2016 `MATCH_RECOGNIZE` pattern matching, window functions (`OVER`, `WINDOW`, `QUALIFY`), `ROLLUP`/`CUBE`/`GROUPING SETS`, `FILTER`, `DISTINCT ON`, `INTERSECT`/`EXCEPT`, `sparkline()`/`bar()`/stats aggregates, Tab autocomplete, and full SQL/JSON support (`JSON_TABLE`, `JSON_VALUE`/`QUERY`/`EXISTS`, `IS JSON`, `->`/`->>`, JSONPath, and JSON aggregates) instead of text pipelines. [SQLSH.md](SQLSH.md) introduces it with screenshots, and the [sqlsh documentation](lexell/docs/sqlsh/README.md) covers the full syntax, sources, `MATCH_RECOGNIZE`, SQL/JSON, functions, and TUI.
 
+## LexWeb
+
+[LexWeb](LEXWEB.md) is a clean-room, multi-process desktop web browser written from scratch in Lexell and rendered by [LexUI](LEXUI.md) — with no Chromium, Gecko, or WebKit underneath. It keeps memory usage low (~9–20 MiB for lightweight reading tabs, ~16 MB total across all compiled executables, automatic background tab trimming, same-origin tab sharing, and configurable sleeping-tab eviction with zero idle CPU wakeups), isolates each website in a Landlock + seccomp-BPF sandboxed process, and blocks common ads and trackers out of the box. [LEXWEB.md](LEXWEB.md) has screenshots, memory numbers, shortcuts, and build/run instructions.
+
 ## LexKernel
 
 [LexKernel](LEXKERNEL.md) is a shared-nothing x86-64 operating system kernel written in Lexell in under 50,000 lines of code (`47,727` LOC), with zero locks and zero background kernel threads. It applies OS security patches live in ~1 ms without rebooting or dropping connections, isolates kernel faults to a single task, reserves hardware SSD headroom for latency-sensitive requests, and runs unmodified Linux x86-64 binaries (Rust, Ruby, Python, OpenJDK, Go, PostgreSQL, Node.js) alongside zero-syscall native Lexell services.
@@ -271,6 +275,7 @@ See the [database streaming design](lexell/design/db-streaming.md) for an exampl
 | [LexKernel](LEXKERNEL.md) and [deep dives](lexell/docs/lexkernel/verification-and-gates.md) | Zero-reboot live kernel upgrades, task-level fault isolation, end-to-end SLA disk scheduling, user-space IOMMU drivers & `ext4`, and Linux binary compatibility. |
 | [LexDesk](LEXDESK.md) and [technical reference](lexell/kernel-poc/docs/LEXDESK.md) | Native tiling desktop on LexellKernel/LexOS: LexBar, workspaces, terminals, launcher, LexUI apps, multi-head GOP and DP MST hot-attach. |
 | [LexUI](LEXUI.md) | A graphical toolkit built around a display protocol: one app can run in a local window, in a headless test, or across the network. |
+| [LexWeb](LEXWEB.md) | A fast, low-memory, multi-process web browser built from scratch in Lexell with sandboxed tabs, sleeping-tab memory caps, and built-in tracker blocking. |
 | [LexPlex](LEXPLEX.md) and [deep dives](lexell/docs/lexplex/failover-and-partitions.md) | Multi-server clustering without Kubernetes: 2–4 ms failover, canary kernel rollouts, `LexCAS` deduplicated containers, and `LexWire` DNS/VIP priority routing. |
 | [lxa](LXA.md) and its [design](lexell/design/lxa.md) | The terminal coding agent: features, memory measurements, and how it is built and tested. |
 | [LexTerm](LEXTERM.md) and its [design](lexell/design/lexterm.md) | The GPU terminal: Kitty protocols, text rendering, configuration, keys and module layout. |
