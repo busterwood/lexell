@@ -18,10 +18,13 @@ extern "c" fn cShutdown(fd: i32, how: i32): i32 as "shutdown"
 extern "c" fn cSocketpair(domain: i32, ty: i32, proto: i32, sv: ptr): i32 as "socketpair"
 extern "c" fn cSendmsg(sockfd: i32, msg: ptr, flags: i32): int as "sendmsg"
 extern "c" fn cRecvmsg(sockfd: i32, msg: ptr, flags: i32): int as "recvmsg"
+extern "c" fn cSendto(sockfd: i32, buf: &[byte], length: int, flags: i32, dest: ptr, addrlen: i32): int as "sendto"
+extern "c" fn cSignal(sig: i32, handler: int): int as "signal"
 extern "c" fn cMallocTrim(pad: int): i32 as "malloc_trim"
 extern "c" fn lxlHeapTrim(): int as "lxllib_heaptrim"
 extern "c" fn cSocket(domain: i32, ty: i32, proto: i32): i32 as "socket"
 extern "c" fn cBind(sockfd: i32, addr: ptr, addrlen: i32): i32 as "bind"
+extern "c" fn cConnect(sockfd: i32, addr: ptr, addrlen: i32): i32 as "connect"
 extern "c" fn cListen(sockfd: i32, backlog: i32): i32 as "listen"
 extern "c" fn cAccept4(sockfd: i32, addr: ptr, addrlen: ptr, flags: i32): i32 as "accept4"
 extern "c" fn cUnlink(path: &str): i32 as "unlink"
@@ -66,6 +69,10 @@ const MSG_CMSG_CLOEXEC: i32 = 0x40000000
 
 const EINTR: int = 4
 const EAGAIN: int = 11
+const EPIPE: int = 32
+const ENOTSOCK: int = 88
+const SIGPIPE: i32 = 13
+const SIG_IGN: int = 1
 
 pub const POLLIN: int = 1
 pub const POLLOUT: int = 4
@@ -449,6 +456,11 @@ pub fn recvFd(sockFd: int, maxTag: int): Result[ReceivedFd, str] {
     return Ok(ReceivedFd{fd: rxFd, tag: tag})
 }
 
+/// Ignores SIGPIPE process-wide so writes to closed sockets/pipes return EPIPE instead of terminating the process.
+pub fn ignoreSigpipe() {
+    let _prev = cSignal(SIGPIPE, SIG_IGN)
+}
+
 /// Closes a POSIX file descriptor if non-negative.
 pub fn closeFd(fd: int) {
     if fd >= 0 {
@@ -525,6 +537,28 @@ pub fn unlinkPath(path: &str) {
     if len(path) > 0 { let _u = cUnlink(path) }
 }
 
+/// Connects to an AF_UNIX SOCK_STREAM socket at `path` and sets O_NONBLOCK.
+pub fn unixConnect(path: &str): Result[int, str] {
+    if len(path) == 0 || len(path) >= 107 {
+        return Err("unixConnect: invalid path length")
+    }
+    let fd = cSocket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)
+    if fd < 0 { return Err("unixConnect socket: " + errors.osError(io.lastErrno())) }
+    var sa = ffi.alloc(110)
+    sa.set(0, byte(AF_UNIX & 0xFF))
+    sa.set(1, byte((AF_UNIX >> 8) & 0xFF))
+    let pb = strToBytes(path)
+    for i in 0..len(pb) { sa.set(2 + i, pb[i]) }
+    sa.set(2 + len(pb), byte(0))
+    if cConnect(fd, sa.ptr(), i32(2 + len(pb) + 1)) != 0 {
+        let e = io.lastErrno()
+        let _c = cClose(fd)
+        return Err("unixConnect connect(" + path.clone() + "): " + errors.osError(e))
+    }
+    let _nb = setNonBlock(int(fd), true)
+    return Ok(int(fd))
+}
+
 /// Polls `fds` for `POLLIN` up to `timeoutMs` (-1 = block indefinitely with 0 quiescent wakeups).
 /// Returns an array of `revents` bitmasks parallel to `fds`.
 pub fn pollReadFds(fds: &[int], timeoutMs: int): []int {
@@ -567,24 +601,46 @@ pub fn readNonBlock(fd: int, buf: mut &[byte]): int {
     return -2
 }
 
-/// Writes all bytes to a (possibly non-blocking) stream fd, waiting for POLLOUT on EAGAIN.
+/// Writes all bytes to a (possibly non-blocking) stream fd using sendto(MSG_NOSIGNAL)
+/// on sockets (falling back to write on non-sockets) and waiting for POLLOUT on EAGAIN.
 pub fn writeAllStream(fd: int, data: &[byte]): Result[int, str] {
     if fd < 0 { return Err("writeAllStream: invalid fd") }
     let total = len(data)
     var off = 0
+    var isSock = true
     while off < total {
-        let w = sysWrite(fd, &data[off..total], total - off)
+        var w = 0
+        var errNo = 0
+        if isSock {
+            w = cSendto(i32(fd), &data[off..total], total - off, MSG_NOSIGNAL, nullPtr(), i32(0))
+            if w < 0 {
+                errNo = io.lastErrno()
+                if errNo == ENOTSOCK {
+                    isSock = false
+                    continue
+                }
+            }
+        } else {
+            let r = sysWrite(fd, &data[off..total], total - off)
+            if r >= 0 { w = r } else { w = -1; errNo = -r }
+        }
         if w > 0 {
             off += w
-        } else if w == -EINTR {
+        } else if w < 0 && errNo == EINTR {
             continue
-        } else if w == -EAGAIN {
+        } else if w < 0 && errNo == EAGAIN {
             var pmem = ffi.alloc(8)
             pmem.setI32(0, i32(fd))
             pmem.set(4, byte(POLLOUT))
-            let _pr = cPoll(pmem.ptr(), u64(1), i32(1000))
+            let pr = cPoll(pmem.ptr(), u64(1), i32(1000))
+            if pr > 0 {
+                let rev = int(pmem.get(6)) | (int(pmem.get(7)) << 8)
+                if (rev & (POLLERR | POLLHUP | POLLNVAL)) != 0 {
+                    return Err("writeAllStream: " + errors.osError(EPIPE))
+                }
+            }
         } else {
-            let e = if w < 0 { -w } else { 32 }
+            let e = if errNo > 0 { errNo } else { EPIPE }
             return Err("writeAllStream: " + errors.osError(e))
         }
     }

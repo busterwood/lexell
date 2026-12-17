@@ -298,6 +298,10 @@ fn prepareSlotForPortalPaint(w: mut &TabWorker, slotIdx: int) {
     w.slots[slotIdx].session.paintState.canvasBgCache = u32(0)
     w.slots[slotIdx].session.paintState.canvasFgCache = u32(0)
     if w.slots[slotIdx].uploadedConnGen != w.portalConnGen {
+        let hadUploaded = w.slots[slotIdx].session.paintState.uploadedImages.size() > 0 ||
+                          w.slots[slotIdx].session.paintState.maskImgCache.size() > 0 ||
+                          w.slots[slotIdx].session.paintState.svgRasterKey.size() > 0 ||
+                          (w.slots[slotIdx].uploadedConnGen > 0 && w.slots[slotIdx].hasContent)
         w.slots[slotIdx].session.paintState.formStylesReady = false
         w.slots[slotIdx].session.paintState.linkMap = newFastMap[str, u64]()
         w.slots[slotIdx].session.paintState.uploadedImages = newFastMap[u32, u32]()
@@ -310,6 +314,10 @@ fn prepareSlotForPortalPaint(w: mut &TabWorker, slotIdx: int) {
             if cf.fontId >= w.ui.nextCustomFontId { w.ui.nextCustomFontId = cf.fontId + 1 }
         }
         w.slots[slotIdx].uploadedConnGen = w.portalConnGen
+        if hadUploaded && w.slots[slotIdx].hasContent && !w.slots[slotIdx].session.trimmedForBg {
+            w.slots[slotIdx].session.restoreFromBackground(cssVpW(w, slotIdx), cssVpH(w, slotIdx), false)
+            w.slots[slotIdx].needsRepaint = true
+        }
     }
 }
 
@@ -856,6 +864,7 @@ fn processPortalUpstreamEvents(w: mut &TabWorker, nowMs: int) {
             w.vpH = sh
             if w.slots[idx].hasContent && !w.slots[idx].session.trimmedForBg {
                 w.slots[idx].session.recomputeStylesAndLayout(cssVpW(w, idx), cssVpH(w, idx), true)
+                let _prom = w.slots[idx].session.promoteLazyImages()
                 w.slots[idx].needsRepaint = true
             }
         }
@@ -949,6 +958,8 @@ fn onPortalAccepted(w: mut &TabWorker, newFd: int) {
     }
     // Reset retained UI & upload caches so the fresh portal connection gets all styles/fonts/images/nodes
     w.ui.resetRetained()
+    w.ui.pendingDefinedImages = []
+    let _dropTx = w.ui.takeDownstreamBytes()
     w.ui.customFontCache = []
     w.ui.nextCustomFontId = 0
     w.webSansInited = false
@@ -1007,6 +1018,15 @@ fn handleTabCmd(w: mut &TabWorker, reqId: u32, cmd: &proto.TabCmdMsg, nowMs: int
         let _s = try sendStateOnly(w, slotIdx, reqId)
     } else if cmd.cmd == proto.TCMD_RELOAD {
         let curUrl = if len(&cmd.text) > 0 { cmd.text.clone() } else { w.slots[slotIdx].session.url.clone() }
+        let targetOrig = whatwg_url.originOf(&curUrl)
+        if len(&w.lockedOrigin) > 0 && targetOrig != w.lockedOrigin && !strings.startsWith(&curUrl, "about:") {
+            let pl = proto.encodeTabNavReq(&proto.TabNavReqMsg{
+                url: curUrl, method: "GET", body: "", contentType: "", navKind: byte(0),
+                tabId: u32(w.slots[slotIdx].tabId)
+            })
+            let _wr = proto.writeFrame(w.ctrlFd, &proto.Frame{msgType: proto.MSG_TAB_NAV_REQ, reqId: reqId, payload: pl})
+            return Ok(true)
+        }
         let nav = proto.NavigateReq{url: curUrl, viewportW: u16(int(w.vpW)), viewportH: u16(int(w.vpH))}
         let _ok = try navigateWorkerCore(w, slotIdx, &nav, true, w.progressiveOn, reqId)
         if slotIdx == w.activeSlotIdx && w.portalConnFd >= 0 { flushPortalFrame(w) }
@@ -1065,8 +1085,14 @@ fn handleTabCmd(w: mut &TabWorker, reqId: u32, cmd: &proto.TabCmdMsg, nowMs: int
 }
 
 fn nextPortalTimeoutMs(w: &TabWorker, nowMs: int): int {
+    // Once a real lexui-host portal has connected and later disconnected (tab switched to background),
+    // pause progressive asset pumping & background timers completely (0% CPU, 0 wakeups/s) until reconnect.
+    if w.portalListenFd >= 0 && w.portalConnGen > 0 && w.portalConnFd < 0 {
+        return -1
+    }
     var minRem = -1
     for si in 0..len(w.slots) {
+        if w.portalConnFd >= 0 && si != w.activeSlotIdx { continue }
         if !w.slots[si].hasContent || w.slots[si].session.trimmedForBg { continue }
         if w.slots[si].session.pendingCount() > 0 { return 1 }
         match w.slots[si].session.nextTimerDeadlineMs() {
@@ -1127,6 +1153,7 @@ fn runPortalEventLoop(w: mut &TabWorker): Result[int, str] {
                 }
             }
             if gotBytes { processPortalUpstreamEvents(w, afterMs) }
+            if (rev[2] & (shm.POLLERR | shm.POLLNVAL)) != 0 { connClosed = true }
             if connClosed {
                 shm.closeFd(w.portalConnFd)
                 w.portalConnFd = -1
@@ -1197,29 +1224,33 @@ fn runPortalEventLoop(w: mut &TabWorker): Result[int, str] {
             }
         }
 
-        // 4. Pump progressive assets & due JS timers across all untrimmed slots
-        for si in 0..len(w.slots) {
-            if !w.slots[si].hasContent || w.slots[si].session.trimmedForBg { continue }
-            let cw = cssVpW(w, si)
-            let ch = cssVpH(w, si)
-            if w.slots[si].session.pendingCount() > 0 {
-                var evP = page_session.newPageEvents(true)
-                let nProg = w.slots[si].session.pumpProgressiveWork(mut &w.net, mut &w.ui, 4, cw, ch, afterMs, mut &evP)
-                if nProg > 0 {
-                    snapshotPendingCustomFonts(w, si)
-                    sendTabEvents(w, si, u32(0), &evP)
-                    w.slots[si].needsRepaint = true
-                    if w.slots[si].session.pendingCount() == 0 {
-                        let _s = sendStateOnly(w, si, u32(0))
+        // 4. Pump progressive assets & due JS timers (paused when backgrounded after portal disconnect)
+        let portalPaused = w.portalListenFd >= 0 && w.portalConnGen > 0 && w.portalConnFd < 0
+        if !portalPaused {
+            for si in 0..len(w.slots) {
+                if w.portalConnFd >= 0 && si != w.activeSlotIdx { continue }
+                if !w.slots[si].hasContent || w.slots[si].session.trimmedForBg { continue }
+                let cw = cssVpW(w, si)
+                let ch = cssVpH(w, si)
+                if w.slots[si].session.pendingCount() > 0 {
+                    var evP = page_session.newPageEvents(true)
+                    let nProg = w.slots[si].session.pumpProgressiveWork(mut &w.net, mut &w.ui, 4, cw, ch, afterMs, mut &evP)
+                    if nProg > 0 {
+                        snapshotPendingCustomFonts(w, si)
+                        sendTabEvents(w, si, u32(0), &evP)
+                        w.slots[si].needsRepaint = true
+                        if w.slots[si].session.pendingCount() == 0 {
+                            let _s = sendStateOnly(w, si, u32(0))
+                        }
                     }
                 }
-            }
-            var evT = page_session.newPageEvents(true)
-            let fired = w.slots[si].session.tickTimers(mut &w.net, afterMs, cw, ch, mut &evT)
-            if fired > 0 {
-                sendTabEvents(w, si, u32(0), &evT)
-                w.slots[si].needsRepaint = true
-                let _s = sendStateOnly(w, si, u32(0))
+                var evT = page_session.newPageEvents(true)
+                let fired = w.slots[si].session.tickTimers(mut &w.net, afterMs, cw, ch, mut &evT)
+                if fired > 0 {
+                    sendTabEvents(w, si, u32(0), &evT)
+                    w.slots[si].needsRepaint = true
+                    let _s = sendStateOnly(w, si, u32(0))
+                }
             }
         }
     }
@@ -1323,6 +1354,7 @@ fn runSelfTest(cfg: &TabCli): Result[bool, str] {
 }
 
 fn main() {
+    shm.ignoreSigpipe()
     let args = os.arguments()
     let cfg = match parseCli(&args) {
         Ok(c) { c }
