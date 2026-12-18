@@ -26,9 +26,11 @@ TESTS=(
     lexweb/tests/test_svg_and_css_modern.lxl
     lexweb/tests/test_layout_paint.lxl
     lexui/tests/lexui_v2_features_headless.lxl
-    lexweb/tests/test_js_gc.lxl
-    lexweb/tests/test_js_parse.lxl
-    lexweb/tests/test_js_vm.lxl
+    lexjs/tests/test_v3_m1.lxl
+    lexjs/tests/test_v3_m2.lxl
+    lexjs/tests/test_v3_m3.lxl
+    lexjs/tests/test_v3_embed.lxl
+    lexweb/tests/test_v3_web_smoke.lxl
     lexweb/tests/test_lexjs_web_api.lxl
     lexweb/tests/test_media_wasm.lxl
     lexweb/tests/test_shell_headless.lxl

@@ -122,7 +122,7 @@ fi
 
 if [ "${RUN_TEST262}" -eq 1 ]; then
     ensure_suite test262 "${SUITES_DIR}/test262/harness"
-    build_runner conformance-test262 -L lexweb/js "${CONF_DIR}/run_test262.lxl"
+    build_runner conformance-test262 -L lexjs "${CONF_DIR}/run_test262.lxl"
     echo ""
     echo ">>> [2/3] TC39 Test262 (Core ES Language + Built-ins)"
     echo "------------------------------------------------------------------------"

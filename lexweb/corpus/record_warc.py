@@ -902,19 +902,19 @@ def build_warcinfo_record(slug: str, site_url: str, filename: str) -> bytes:
 SHARED_RUNTIME_JS = """/* LexWeb Shared Immutable Vendor Runtime v4.2.0 (SHA-256 CAS candidate) */
 (function(global){
   'use strict';
-  const LexRuntime = {
+  var LexRuntime = {
     version: '4.2.0',
-    hydrate(rootId, stateId) {
-      const root = document.getElementById(rootId);
-      const stateEl = document.getElementById(stateId);
+    hydrate: function(rootId, stateId) {
+      var root = document.getElementById(rootId);
+      var stateEl = document.getElementById(stateId);
       if (!root || !stateEl) return null;
-      const state = JSON.parse(stateEl.textContent || '{}');
+      var state = JSON.parse(stateEl.textContent || '{}');
       root.setAttribute('data-hydrated', 'true');
       return state;
     },
-    observe(target, onMutate) {
+    observe: function(target, onMutate) {
       if (typeof MutationObserver !== 'undefined' && target) {
-        const mo = new MutationObserver(onMutate);
+        var mo = new MutationObserver(onMutate);
         mo.observe(target, { childList: true, subtree: true, attributes: true });
         return mo;
       }
@@ -929,19 +929,19 @@ SHARED_UIKIT_JS = """/* LexWeb Shared Immutable UI Kit v2.1.0 (SHA-256 CAS candi
 (function(global){
   'use strict';
   if (typeof customElements !== 'undefined' && !customElements.get('lw-card')) {
-    class LexCard extends HTMLElement {
-      connectedCallback() {
-        if (this.shadowRoot) return;
-        const sr = this.attachShadow({ mode: 'open' });
-        const title = this.getAttribute('data-title') || 'Component Card';
-        const badge = this.getAttribute('data-badge') || 'LIVE';
-        sr.innerHTML =
-          '<style>:host{display:block;border:1px solid #cbd5e1;border-radius:6px;padding:12px;}' +
-          '.hdr{display:flex;justify-content:space-between;font-weight:600;}</style>' +
-          '<div class="hdr"><span>' + title + '</span><small>' + badge + '</small></div>' +
-          '<slot></slot>';
-      }
-    }
+    function LexCard() {}
+    LexCard.prototype = Object.create(HTMLElement.prototype);
+    LexCard.prototype.connectedCallback = function() {
+      if (this.shadowRoot) return;
+      var sr = this.attachShadow({ mode: 'open' });
+      var title = this.getAttribute('data-title') || 'Component Card';
+      var badge = this.getAttribute('data-badge') || 'LIVE';
+      sr.innerHTML =
+        '<style>:host{display:block;border:1px solid #cbd5e1;border-radius:6px;padding:12px;}' +
+        '.hdr{display:flex;justify-content:space-between;font-weight:600;}</style>' +
+        '<div class="hdr"><span>' + title + '</span><small>' + badge + '</small></div>' +
+        '<slot></slot>';
+    };
     customElements.define('lw-card', LexCard);
   }
   global.__LEX_UIKIT_READY__ = true;
@@ -1245,10 +1245,11 @@ def _build_tier2_js(site: Dict[str, Any]) -> bytes:
   const input = document.getElementById('filter-input');
 
   function applyFilter(query) {{
-    const q = (query || '').trim().toLowerCase();
-    let visible = 0;
-    for (const row of rows) {{
-      const match = !q || row.textContent.toLowerCase().includes(q);
+    var q = (query || '').trim().toLowerCase();
+    var visible = 0;
+    for (var i = 0; i < rows.length; i++) {{
+      var row = rows[i];
+      var match = !q || row.textContent.toLowerCase().includes(q);
       row.classList.toggle('is-hidden', !match);
       if (match) visible += 1;
     }}
@@ -1266,13 +1267,13 @@ def _build_tier2_js(site: Dict[str, Any]) -> bytes:
 
   if (typeof fetch === 'function') {{
     fetch('/api/items.json')
-      .then((r) => r.json())
-      .then((data) => {{
+      .then(function(r) {{ return r.json(); }})
+      .then(function(data) {{
         if (statusEl && data && Array.isArray(data.items)) {{
           statusEl.textContent = 'Loaded ' + data.items.length + ' items (' + data.slug + ')';
         }}
       }})
-      .catch(() => {{}});
+      .catch(function() {{}});
   }}
   applyFilter('');
 }})();
@@ -1297,21 +1298,21 @@ def _build_tier3_js(site: Dict[str, Any]) -> bytes:
     }});
   }}
   if (typeof ResizeObserver !== 'undefined' && stage) {{
-    const ro = new ResizeObserver((entries) => {{
-      for (const e of entries) stage.setAttribute('data-w', String(Math.round(e.contentRect.width)));
+    var ro = new ResizeObserver(function(entries) {{
+      for (var i = 0; i < entries.length; i++) stage.setAttribute('data-w', String(Math.round(entries[i].contentRect.width)));
     }});
     ro.observe(stage);
   }}
   if (typeof IntersectionObserver !== 'undefined' && stage) {{
-    const io = new IntersectionObserver((entries) => {{
+    var io = new IntersectionObserver(function(entries) {{
       if (entries[0]) stage.setAttribute('data-visible', String(entries[0].isIntersecting));
     }});
     io.observe(stage);
   }}
 
-  const canvas = document.getElementById('spa-canvas');
+  var canvas = document.getElementById('spa-canvas');
   if (canvas && canvas.getContext) {{
-    const ctx = canvas.getContext('2d');
+    var ctx = canvas.getContext('2d');
     if (ctx) {{
       ctx.fillStyle = '#0f172a';
       ctx.fillRect(0, 0, canvas.width, canvas.height);
@@ -1326,22 +1327,28 @@ def _build_tier3_js(site: Dict[str, Any]) -> bytes:
   }}
 
   if (typeof fetch === 'function' && out) {{
-    fetch('/api/stream').then(async (resp) => {{
+    fetch('/api/stream').then(function(resp) {{
       if (resp.body && resp.body.getReader) {{
-        const reader = resp.body.getReader();
-        const dec = new TextDecoder();
-        let acc = '';
-        while (true) {{
-          const chunk = await reader.read();
-          if (chunk.done) break;
-          acc += dec.decode(chunk.value, {{ stream: true }});
+        var reader = resp.body.getReader();
+        var dec = new TextDecoder();
+        var acc = '';
+        function pump() {{
+          return reader.read().then(function(chunk) {{
+            if (chunk.done) {{
+              out.textContent = 'Streamed ' + acc.length + ' bytes for ' + (state ? state.slug : '{slug}');
+              return;
+            }}
+            acc += dec.decode(chunk.value, {{ stream: true }});
+            return pump();
+          }});
         }}
-        out.textContent = 'Streamed ' + acc.length + ' bytes for ' + (state ? state.slug : '{slug}');
+        return pump();
       }} else {{
-        const txt = await resp.text();
-        out.textContent = 'Streamed ' + txt.length + ' bytes';
+        return resp.text().then(function(txt) {{
+          out.textContent = 'Streamed ' + txt.length + ' bytes';
+        }});
       }}
-    }}).catch(() => {{}});
+    }}).catch(function() {{}});
   }}
 }})();
 """.encode("utf-8")
@@ -1362,28 +1369,28 @@ def _build_tier4_js(site: Dict[str, Any]) -> bytes:
     if arch in ("media-mse", "wasm-codec"):
         mse_snippet = """
   if (typeof MediaSource !== 'undefined') {
-    fetch('/media/init-seg0.mp4').then((r) => r.arrayBuffer()).then((buf) => {
-      const el = document.getElementById('wasm-result');
+    fetch('/media/init-seg0.mp4').then(function(r) { return r.arrayBuffer(); }).then(function(buf) {
+      var el = document.getElementById('wasm-result');
       if (el) el.setAttribute('data-mse-bytes', String(buf.byteLength));
-    }).catch(() => {});
+    }).catch(function() {});
   }
 """
     return f"""/* Tier-4 WebAssembly + MSE payload for {slug} ({arch}) */
 (function(){{
   'use strict';
-  const out = document.getElementById('wasm-result');
+  var out = document.getElementById('wasm-result');
   if (typeof WebAssembly !== 'undefined' && typeof fetch === 'function') {{
     fetch('/assets/module.wasm')
-      .then((r) => r.arrayBuffer())
-      .then((bytes) => WebAssembly.instantiate(bytes, {{}}))
-      .then((res) => {{
-        const exp = res.instance.exports;
-        const v0 = exp.{fn0}(1337, 42);
-        const v1 = exp.{fn1}(v0);
-        const mem = new Uint32Array(exp.memory.buffer, 0, 4);
+      .then(function(r) {{ return r.arrayBuffer(); }})
+      .then(function(bytes) {{ return WebAssembly.instantiate(bytes, {{}}); }})
+      .then(function(res) {{
+        var exp = res.instance.exports;
+        var v0 = exp.{fn0}(1337, 42);
+        var v1 = exp.{fn1}(v0);
+        var mem = new Uint32Array(exp.memory.buffer, 0, 4);
         if (out) out.textContent = '{fn0}=' + v0 + ' {fn1}=' + v1 + ' mem0=' + mem[0];
       }})
-      .catch(() => {{}});
+      .catch(function() {{}});
   }}{mse_snippet}
 }})();
 """.encode("utf-8")
