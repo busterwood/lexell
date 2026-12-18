@@ -2664,6 +2664,11 @@ fn emitBytecodeStream(
             let pNotF64 = hb.jccRel32(x64_v3.CC_NE)
             hb.movsdLoadSib(0, x64_v3.R9, x64_v3.RCX, 8, 0)
             emitBoxXmm0ToRax(hb)
+            let pDoneF64 = hb.jmpRel32()
+
+            // TypedArray out-of-bounds (idx < 0 || idx >= len): always JS_UNDEF in ES6 (zero bridge in PdfJS!)
+            hb.patchRel32(pTaOob, hb.pos())
+            hb.movImm64(x64_v3.RAX, js_val.JS_UNDEF)
 
             let resumePos = hb.pos()
             hb.patchRel32(pDoneArr, resumePos)
@@ -2675,6 +2680,7 @@ fn emitBytecodeStream(
             hb.patchRel32(pDoneU16, resumePos)
             hb.patchRel32(pDoneI16, resumePos)
             hb.patchRel32(pDoneF32, resumePos)
+            hb.patchRel32(pDoneF64, resumePos)
             ctx.accType = TY_UNK
 
             let coldStart = cb.pos()
@@ -2684,7 +2690,6 @@ fn emitBytecodeStream(
             append(coldLinks, ColdLink{hotPatchAt: pNoBuf, coldTarget: coldStart})
             append(coldLinks, ColdLink{hotPatchAt: pHole, coldTarget: coldStart})
             append(coldLinks, ColdLink{hotPatchAt: pNotTa, coldTarget: coldStart})
-            append(coldLinks, ColdLink{hotPatchAt: pTaOob, coldTarget: coldStart})
             append(coldLinks, ColdLink{hotPatchAt: pNotF64, coldTarget: coldStart})
             cb.movLoad64(x64_v3.RDX, x64_v3.RBX, a * 8)
             cb.movRR(x64_v3.RCX, x64_v3.RAX)
@@ -3529,8 +3534,19 @@ fn emitBytecodeStream(
             hb.shlImm(x64_v3.RCX, 4) // rcx = targetFnId * 16
             hb.movImm64(x64_v3.R10, js_val.intBitsToU64(jit.fnTableAddr))
             hb.movLoad32Sib(x64_v3.R9, x64_v3.R10, x64_v3.RCX, 1, 8) // r9d = arity
-            hb.cmp32Imm(x64_v3.R9, b) // arity > argc -> cold (needs JS_UNDEF padding)
+            hb.cmp32Imm(x64_v3.R9, b)
+            let pArityOk = hb.jccRel32(x64_v3.CC_BE)
+            hb.cmp32Imm(x64_v3.R9, 16)
             let pArity = hb.jccRel32(x64_v3.CC_A)
+            hb.movImm32(x64_v3.R8, b)
+            hb.movImm64(x64_v3.R11, js_val.JS_UNDEF)
+            let callPadLoop = hb.pos()
+            hb.movStore64Sib(x64_v3.RBX, x64_v3.R8, 8, winBytes + 8, x64_v3.R11)
+            hb.add32Imm(x64_v3.R8, 1)
+            hb.cmp32RR(x64_v3.R8, x64_v3.R9)
+            let pCallPadBack = hb.jccRel32(x64_v3.CC_B)
+            hb.patchRel32(pCallPadBack, callPadLoop)
+            hb.patchRel32(pArityOk, hb.pos())
             hb.movLoad64Sib(x64_v3.R10, x64_v3.R10, x64_v3.RCX, 1, 0) // r10 = fnTable[targetFnId].exact
             hb.cmpImm(x64_v3.R10, 0)
             let pUncomp = hb.jccRel32(x64_v3.CC_E)
@@ -3570,12 +3586,20 @@ fn emitBytecodeStream(
                 emitBoxXmm0ToRax(cb)
                 append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: afterCall})
 
+                let natBridge = cb.pos()
+                cb.patchRel32(pNotSqrtC, natBridge)
+                cb.patchRel32(pBadSinC, natBridge)
+                cb.patchRel32(pBadCosC, natBridge)
+                cb.patchRel32(pBadSqrtC, natBridge)
+                cb.mov32RR(x64_v3.RDX, x64_v3.RCX) // natId
+                cb.movImm32(x64_v3.RCX, b) // argc
+                cb.addImm(x64_v3.RBX, winBytes)
+                emitBridgeCall(cb, jit.bridgeAddr, SLOW_CALL_NAT, fnId)
+                cb.subImm(x64_v3.RBX, winBytes)
+                append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: afterCall})
+
                 let fallGen = cb.pos()
                 cb.patchRel32(pNotNatFn, fallGen)
-                cb.patchRel32(pBadSinC, fallGen)
-                cb.patchRel32(pBadCosC, fallGen)
-                cb.patchRel32(pNotSqrtC, fallGen)
-                cb.patchRel32(pBadSqrtC, fallGen)
             }
             let coldStart = cb.pos()
             append(coldLinks, ColdLink{hotPatchAt: pTag, coldTarget: coldStart})
@@ -4177,7 +4201,27 @@ fn jitSlowBridge(op: int, fnId: int, arg1: int, arg2: int, accBits: int, rbxAddr
     gActiveVm.with(fn(slot: mut &[]js_vm.Vm) {
         if len(slot) > 0 {
             let vm = mut &slot[len(slot) - 1]
-            if isFastNonReentrantOp(op, arg1, vm.hasAccessors) {
+            var canFast = isFastNonReentrantOp(op, arg1, vm.hasAccessors)
+            if !canFast && vm.hasAccessors {
+                let a1v = js_val.intBitsToU64(arg1)
+                let a2v = js_val.intBitsToU64(arg2)
+                if op == SLOW_LD_PROP || op == SLOW_ST_PROP {
+                    if !js_val.isObj(a2v) {
+                        canFast = true
+                    } else {
+                        let sym = vm.ics.getKeySym(vm.functions[fnId].icBaseOff, arg1)
+                        if !js_val.isAccessor(vm.h.getProp(js_val.asObjOff(a2v), sym)) { canFast = true }
+                    }
+                } else if op == SLOW_LD_ELEM || op == SLOW_ST_ELEM {
+                    if !js_val.isObj(a1v) {
+                        canFast = true
+                    } else {
+                        let sid = vm.h.cellShape(js_val.asObjOff(a1v))
+                        if sid == js_cage.SCHEMA_ARRAY || sid == js_cage.SCHEMA_TYPED_ARRAY { canFast = true }
+                    }
+                }
+            }
+            if canFast {
                 fastHandled = true
                     vm.h.syncCageNurseryFromMem()
                     let acc = js_val.intBitsToU64(accBits)
