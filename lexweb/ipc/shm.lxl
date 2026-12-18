@@ -1,0 +1,758 @@
+// shm: Zero-copy sealed read-only shared memory (memfd_create + F_ADD_SEALS + mmap),
+// AF_UNIX SCM_RIGHTS descriptor passing, memory-trim helpers, and /proc/self/status RSS.
+
+import "errors"
+import "ffi"
+import "io"
+
+// ---------------------------------------------------------------- libc / kernel externs
+
+extern "c" fn cSyscall(n: int, a1: int, a2: int, a3: int, a4: int, a5: int): int as "syscall"
+extern "c" fn cFcntl(fd: i32, cmd: i32, arg: int): i32 as "fcntl"
+extern "c" fn cFtruncate(fd: i32, length: int): i32 as "ftruncate"
+extern "c" fn cMmap(addr: ptr, length: int, prot: i32, flags: i32, fd: i32, offset: int): ptr as "mmap"
+extern "c" fn cMunmap(addr: ptr, length: int): i32 as "munmap"
+extern "c" fn cMadvise(addr: ptr, length: int, advice: i32): i32 as "madvise"
+extern "c" fn cClose(fd: i32): i32 as "close"
+extern "c" fn cShutdown(fd: i32, how: i32): i32 as "shutdown"
+extern "c" fn cSocketpair(domain: i32, ty: i32, proto: i32, sv: ptr): i32 as "socketpair"
+extern "c" fn cSendmsg(sockfd: i32, msg: ptr, flags: i32): int as "sendmsg"
+extern "c" fn cRecvmsg(sockfd: i32, msg: ptr, flags: i32): int as "recvmsg"
+extern "c" fn cSendto(sockfd: i32, buf: &[byte], length: int, flags: i32, dest: ptr, addrlen: i32): int as "sendto"
+extern "c" fn cSignal(sig: i32, handler: int): int as "signal"
+extern "c" fn cMallocTrim(pad: int): i32 as "malloc_trim"
+extern "c" fn lxlHeapTrim(): int as "lxllib_heaptrim"
+extern "c" fn cSocket(domain: i32, ty: i32, proto: i32): i32 as "socket"
+extern "c" fn cBind(sockfd: i32, addr: ptr, addrlen: i32): i32 as "bind"
+extern "c" fn cConnect(sockfd: i32, addr: ptr, addrlen: i32): i32 as "connect"
+extern "c" fn cListen(sockfd: i32, backlog: i32): i32 as "listen"
+extern "c" fn cAccept4(sockfd: i32, addr: ptr, addrlen: ptr, flags: i32): i32 as "accept4"
+extern "c" fn cUnlink(path: &str): i32 as "unlink"
+extern "c" fn cPoll(fds: ptr, nfds: u64, timeout: i32): i32 as "poll"
+extern "c" fn sysRead(fd: int, buf: mut &[byte], n: int): int as "lxl_read"
+extern "c" fn sysWrite(fd: int, buf: &[byte], n: int): int as "lxllib_write"
+extern "c" fn rtFdWait(fd: int, dir: int, ms: int, cancellable: bool, w: ptr): int as "lxllib_fd_wait"
+extern "c" fn copyOut(dst: mut &[byte], src: ptr, at: int, n: int) as "lxllib_copy_out"
+extern "c" fn copyIn(dst: ptr, at: int, src: &[byte], n: int) as "lxllib_copy_in"
+
+// ---------------------------------------------------------------- Linux x86-64 ABI constants
+
+const SYS_MEMFD_CREATE: int = 319
+
+const MFD_CLOEXEC: int = 0x1
+const MFD_ALLOW_SEALING: int = 0x2
+
+const F_ADD_SEALS: i32 = 1033
+const F_GET_SEALS: i32 = 1034
+const F_SEAL_SEAL: int = 0x1
+const F_SEAL_SHRINK: int = 0x2
+const F_SEAL_GROW: int = 0x4
+const F_SEAL_WRITE: int = 0x8
+const REQUIRED_RO_SEALS: int = F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL
+
+const PROT_READ: i32 = 1
+const MAP_SHARED: i32 = 1
+const MADV_DONTNEED: i32 = 4
+
+const AF_UNIX: i32 = 1
+const SOCK_STREAM: i32 = 1
+const SOCK_SEQPACKET: i32 = 5
+const SOCK_NONBLOCK: i32 = 0x800
+const SOCK_CLOEXEC: i32 = 0x80000
+const F_GETFL: i32 = 3
+const F_SETFL: i32 = 4
+const O_NONBLOCK: int = 0x800
+const SOL_SOCKET: i32 = 1
+const SCM_RIGHTS: i32 = 1
+const MSG_NOSIGNAL: i32 = 0x4000
+const MSG_CMSG_CLOEXEC: i32 = 0x40000000
+
+const EINTR: int = 4
+const EAGAIN: int = 11
+const EPIPE: int = 32
+const ENOTSOCK: int = 88
+const SIGPIPE: i32 = 13
+const SIG_IGN: int = 1
+
+pub const POLLIN: int = 1
+pub const POLLOUT: int = 4
+pub const POLLERR: int = 8
+pub const POLLHUP: int = 16
+pub const POLLNVAL: int = 32
+
+// x86-64 Linux struct msghdr / iovec / cmsghdr sizes and offsets
+const MSGHDR_SIZE: int = 56
+const IOVEC_SIZE: int = 16
+const CMSG_LEN_FD: int = 20
+const CMSG_SPACE_FD: int = 24
+
+// ---------------------------------------------------------------- internal ffi helpers
+
+fn ptrToInt(p: ptr): int {
+    var box = ffi.alloc(8)
+    box.setPtr(0, p)
+    var v = 0
+    for b in 0..8 {
+        v |= (int(box.get(b)) << (b * 8))
+    }
+    return v
+}
+
+fn isMapFailed(p: ptr): bool {
+    if isNull(p) { return true }
+    return ptrToInt(p) == -1
+}
+
+fn writeU64Mem(m: mut &ffi.Mem, byteOff: int, v: u64) {
+    for b in 0..8 {
+        m.set(byteOff + b, byte((v >> (b * 8)) & u64(0xff)))
+    }
+}
+
+fn readU64Mem(m: &ffi.Mem, byteOff: int): u64 {
+    var v: u64 = u64(0)
+    for b in 0..8 {
+        v |= (u64(m.get(byteOff + b)) << (b * 8))
+    }
+    return v
+}
+
+fn writeAllFd(fd: int, data: &[byte]): Result[int, str] {
+    let total = len(data)
+    var off = 0
+    while off < total {
+        let w = sysWrite(fd, &data[off..total], total - off)
+        if w == -EINTR { continue }
+        if w < 0 {
+            return Err("write memfd: " + errors.osError(-w))
+        }
+        if w == 0 {
+            return Err("write memfd: unexpected zero-length write")
+        }
+        off += w
+    }
+    return Ok(off)
+}
+
+fn querySealedRo(fd: int): bool {
+    if fd < 0 { return false }
+    let seals = int(cFcntl(i32(fd), F_GET_SEALS, 0))
+    if seals < 0 { return false }
+    return (seals & REQUIRED_RO_SEALS) == REQUIRED_RO_SEALS
+}
+
+// ---------------------------------------------------------------- RoBuf (SHARE_RO)
+
+/// Zero-copy sealed read-only memory buffer backed by a Linux memfd.
+/// Automatically unmaps its address range and closes its descriptor on drop.
+pub type RoBuf = record {
+    fd: int
+    addr: ptr
+    size: int
+    mappedLen: int
+    sealed: bool
+}
+
+pub fn (b: mut &RoBuf) drop() {
+    b.release()
+}
+
+/// Explicitly unmaps the shared region and closes the backing file descriptor.
+pub fn (b: mut &RoBuf) release() {
+    if !isNull(b.addr) && b.mappedLen > 0 {
+        let _u = cMunmap(b.addr, b.mappedLen)
+    }
+    b.addr = nullPtr()
+    b.mappedLen = 0
+    if b.fd >= 0 {
+        let _c = cClose(i32(b.fd))
+        b.fd = -1
+    }
+    b.size = 0
+    b.sealed = false
+}
+
+/// Allocates a sealed read-only memfd populated with `data` and maps it PROT_READ | MAP_SHARED.
+/// Supports zero-length slices safely without invoking mmap(len=0).
+pub fn newRoBufFromBytes(data: &[byte], name: &str): Result[RoBuf, str] {
+    let nameMem = if len(name) > 0 { ffi.cstr(name) } else { ffi.cstr("lexweb-ro") }
+    let fd = cSyscall(SYS_MEMFD_CREATE, ptrToInt(nameMem.ptr()), MFD_CLOEXEC | MFD_ALLOW_SEALING, 0, 0, 0)
+    if fd < 0 {
+        return Err("memfd_create: " + errors.osError(io.lastErrno()))
+    }
+
+    let n = len(data)
+    if n > 0 {
+        if cFtruncate(i32(fd), n) != 0 {
+            let e = io.lastErrno()
+            let _c = cClose(i32(fd))
+            return Err("ftruncate memfd: " + errors.osError(e))
+        }
+        match writeAllFd(fd, data) {
+            Ok(_) { }
+            Err(msg) {
+                let _c = cClose(i32(fd))
+                return Err(msg)
+            }
+        }
+    }
+
+    if cFcntl(i32(fd), F_ADD_SEALS, REQUIRED_RO_SEALS) != 0 {
+        let e = io.lastErrno()
+        let _c = cClose(i32(fd))
+        return Err("fcntl F_ADD_SEALS: " + errors.osError(e))
+    }
+
+    if n == 0 {
+        return Ok(RoBuf{
+            fd: fd,
+            addr: nullPtr(),
+            size: 0,
+            mappedLen: 0,
+            sealed: true
+        })
+    }
+
+    let p = cMmap(nullPtr(), n, PROT_READ, MAP_SHARED, i32(fd), 0)
+    if isMapFailed(p) {
+        let e = io.lastErrno()
+        let _c = cClose(i32(fd))
+        return Err("mmap PROT_READ: " + errors.osError(e))
+    }
+
+    return Ok(RoBuf{
+        fd: fd,
+        addr: p,
+        size: n,
+        mappedLen: n,
+        sealed: true
+    })
+}
+
+/// Maps a received file descriptor read-only (PROT_READ | MAP_SHARED) and takes ownership of `fd`.
+pub fn mapRoFd(fd: int, size: int): Result[RoBuf, str] {
+    if fd < 0 { return Err("mapRoFd: invalid fd") }
+    if size < 0 { return Err("mapRoFd: negative size") }
+
+    let sealed = querySealedRo(fd)
+    if size == 0 {
+        return Ok(RoBuf{
+            fd: fd,
+            addr: nullPtr(),
+            size: 0,
+            mappedLen: 0,
+            sealed: sealed
+        })
+    }
+
+    let p = cMmap(nullPtr(), size, PROT_READ, MAP_SHARED, i32(fd), 0)
+    if isMapFailed(p) {
+        return Err("mapRoFd mmap: " + errors.osError(io.lastErrno()))
+    }
+
+    return Ok(RoBuf{
+        fd: fd,
+        addr: p,
+        size: size,
+        mappedLen: size,
+        sealed: sealed
+    })
+}
+
+pub fn (b: &RoBuf) len(): int {
+    return b.size
+}
+
+pub fn (b: &RoBuf) rawFd(): int {
+    return b.fd
+}
+
+pub fn (b: &RoBuf) isSealedRo(): bool {
+    return b.sealed
+}
+
+pub fn (b: &RoBuf) byteAt(i: int): byte {
+    if i < 0 || i >= b.size || isNull(b.addr) {
+        panic("RoBuf.byteAt: index " + intToStr(i) + " out of range for " + intToStr(b.size))
+    }
+    return ffi.peek(b.addr, i)
+}
+
+pub fn (b: &RoBuf) sliceCopy(off: int, n: int): []byte {
+    if off < 0 || n < 0 || off + n > b.size {
+        panic("RoBuf.sliceCopy: range [" + intToStr(off) + ".." + intToStr(off + n) + ") out of range for " + intToStr(b.size))
+    }
+    if n == 0 { return [] }
+    if isNull(b.addr) { panic("RoBuf.sliceCopy: unmapped buffer") }
+    var out = array(n, byte(0))
+    copyOut(mut &out, b.addr, off, n)
+    return out
+}
+
+pub fn (b: &RoBuf) strSlice(off: int, n: int): str {
+    if off < 0 || n < 0 || off + n > b.size {
+        panic("RoBuf.strSlice: range [" + intToStr(off) + ".." + intToStr(off + n) + ") out of range for " + intToStr(b.size))
+    }
+    if n == 0 { return "" }
+    let bs = b.sliceCopy(off, n)
+    return strFromBytes(&bs)
+}
+
+/// Zero-allocation byte-for-byte comparison directly against mapped RO memory.
+pub fn (b: &RoBuf) eqAscii(off: int, n: int, target: &str): bool {
+    if n != len(target) { return false }
+    if off < 0 || n < 0 || off + n > b.size { return false }
+    if n == 0 { return true }
+    if isNull(b.addr) { return false }
+    for i in 0..n {
+        if ffi.peek(b.addr, off + i) != strByte(target, i) {
+            return false
+        }
+    }
+    return true
+}
+
+/// Advises the kernel that mapped pages can be dropped from resident memory until re-faulted.
+pub fn (b: &RoBuf) adviseDontNeed(): bool {
+    if b.mappedLen <= 0 || isNull(b.addr) { return true }
+    return cMadvise(b.addr, b.mappedLen, MADV_DONTNEED) == 0
+}
+
+/// Releases freed large blocks from Lexell's rt_mheap pool, retires wholly-free 2 MiB chunks
+/// via `lxllib_heaptrim`, and hints glibc malloc to return free top-of-heap pages back to the OS.
+pub fn adviseHeapTrim(): bool {
+    var evict: [][]byte = withCapacity(8)
+    for _ in 0..8 { append(mut &evict, array(69632, byte(0))) }
+    evict = []
+    var retired = 0
+    while lxlHeapTrim() != 0 { retired += 1 }
+    let glibcOk = cMallocTrim(0) != 0
+    return retired > 0 || glibcOk
+}
+
+// ---------------------------------------------------------------- AF_UNIX + SCM_RIGHTS
+
+pub type SocketPair = value record {
+    pub a: int
+    pub b: int
+}
+
+pub type ReceivedFd = record {
+    pub fd: int
+    pub tag: []byte
+}
+
+/// Creates a connected AF_UNIX SOCK_SEQPACKET | SOCK_CLOEXEC socket pair.
+pub fn socketPair(): Result[SocketPair, str] {
+    var sv = ffi.alloc(8)
+    if cSocketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv.ptr()) != 0 {
+        return Err("socketpair: " + errors.osError(io.lastErrno()))
+    }
+    let a = int(sv.getI32(0))
+    let b = int(sv.getI32(1))
+    return Ok(SocketPair{a: a, b: b})
+}
+
+/// Sends file descriptor `fd` along with `tag` bytes over `sockFd` using SCM_RIGHTS.
+pub fn sendFd(sockFd: int, fd: int, tag: &[byte]): Result[int, str] {
+    if sockFd < 0 { return Err("sendFd: invalid sockFd") }
+    if fd < 0 { return Err("sendFd: invalid fd") }
+
+    let tagLen = len(tag)
+    var tagMem = ffi.alloc(if tagLen > 0 { tagLen } else { 1 })
+    if tagLen > 0 {
+        copyIn(tagMem.ptr(), 0, tag, tagLen)
+    }
+
+    var iovMem = ffi.alloc(IOVEC_SIZE)
+    iovMem.setPtr(0, tagMem.ptr())
+    writeU64Mem(mut &iovMem, 8, u64(tagLen))
+
+    var cmsgMem = ffi.alloc(CMSG_SPACE_FD)
+    writeU64Mem(mut &cmsgMem, 0, u64(CMSG_LEN_FD))
+    cmsgMem.setI32(2, SOL_SOCKET)
+    cmsgMem.setI32(3, SCM_RIGHTS)
+    cmsgMem.setI32(4, i32(fd))
+
+    var msgMem = ffi.alloc(MSGHDR_SIZE)
+    msgMem.setPtr(0, nullPtr())
+    msgMem.setI32(2, i32(0))
+    msgMem.setPtr(2, iovMem.ptr())
+    writeU64Mem(mut &msgMem, 24, u64(1))
+    msgMem.setPtr(4, cmsgMem.ptr())
+    writeU64Mem(mut &msgMem, 40, u64(CMSG_SPACE_FD))
+    msgMem.setI32(12, i32(0))
+
+    while true {
+        let rc = cSendmsg(i32(sockFd), msgMem.ptr(), MSG_NOSIGNAL)
+        if rc < 0 {
+            let e = io.lastErrno()
+            if e == EINTR { continue }
+            return Err("sendmsg SCM_RIGHTS: " + errors.osError(e))
+        }
+        return Ok(rc)
+    }
+    return Err("sendFd: unreachable")
+}
+
+/// Receives a file descriptor and up to `maxTag` tag bytes over `sockFd` using SCM_RIGHTS.
+pub fn recvFd(sockFd: int, maxTag: int): Result[ReceivedFd, str] {
+    if sockFd < 0 { return Err("recvFd: invalid sockFd") }
+    if maxTag < 0 { return Err("recvFd: negative maxTag") }
+
+    let cap = if maxTag > 0 { maxTag } else { 1 }
+    var tagMem = ffi.alloc(cap)
+
+    var iovMem = ffi.alloc(IOVEC_SIZE)
+    iovMem.setPtr(0, tagMem.ptr())
+    writeU64Mem(mut &iovMem, 8, u64(maxTag))
+
+    let cmsgCap = 64
+    var cmsgMem = ffi.alloc(cmsgCap)
+
+    var msgMem = ffi.alloc(MSGHDR_SIZE)
+    msgMem.setPtr(0, nullPtr())
+    msgMem.setI32(2, i32(0))
+    msgMem.setPtr(2, iovMem.ptr())
+    writeU64Mem(mut &msgMem, 24, u64(1))
+    msgMem.setPtr(4, cmsgMem.ptr())
+    writeU64Mem(mut &msgMem, 40, u64(cmsgCap))
+    msgMem.setI32(12, i32(0))
+
+    var n = -1
+    while true {
+        let rc = cRecvmsg(i32(sockFd), msgMem.ptr(), MSG_CMSG_CLOEXEC)
+        if rc < 0 {
+            let e = io.lastErrno()
+            if e == EINTR { continue }
+            return Err("recvmsg SCM_RIGHTS: " + errors.osError(e))
+        }
+        n = rc
+        break
+    }
+
+    let ctrlLen = readU64Mem(&msgMem, 40)
+    var rxFd = -1
+    if ctrlLen >= u64(CMSG_LEN_FD) {
+        let hdrLen = readU64Mem(&cmsgMem, 0)
+        let level = cmsgMem.getI32(2)
+        let ty = cmsgMem.getI32(3)
+        if hdrLen >= u64(CMSG_LEN_FD) && level == SOL_SOCKET && ty == SCM_RIGHTS {
+            rxFd = int(cmsgMem.getI32(4))
+        }
+    }
+
+    if rxFd < 0 {
+        return Err("recvFd: no SCM_RIGHTS descriptor received")
+    }
+
+    var tag: []byte = []
+    if n > 0 {
+        let copyLen = if n > maxTag { maxTag } else { n }
+        tag = array(copyLen, byte(0))
+        copyOut(mut &tag, tagMem.ptr(), 0, copyLen)
+    }
+
+    return Ok(ReceivedFd{fd: rxFd, tag: tag})
+}
+
+/// Ignores SIGPIPE process-wide so writes to closed sockets/pipes return EPIPE instead of terminating the process.
+pub fn ignoreSigpipe() {
+    let _prev = cSignal(SIGPIPE, SIG_IGN)
+}
+
+/// Closes a POSIX file descriptor if non-negative.
+pub fn closeFd(fd: int) {
+    if fd >= 0 {
+        let _c = cClose(i32(fd))
+    }
+}
+
+/// Shuts down both directions of a socket without closing the FD (wakes epoll/poll cleanly).
+pub fn shutdownRdWr(fd: int) {
+    if fd >= 0 {
+        let _s = cShutdown(i32(fd), i32(2))
+    }
+}
+
+/// Clears FD_CLOEXEC on `fd` so a child spawned via `proc.start` can inherit it.
+pub fn clearCloexec(fd: int): bool {
+    if fd < 0 { return false }
+    return cFcntl(i32(fd), i32(2), 0) == 0 // F_SETFD = 2, flags = 0
+}
+
+/// Sets or clears O_NONBLOCK on `fd`.
+pub fn setNonBlock(fd: int, nonBlock: bool): bool {
+    if fd < 0 { return false }
+    let fl = int(cFcntl(i32(fd), F_GETFL, 0))
+    if fl < 0 { return false }
+    let next = if nonBlock { fl | O_NONBLOCK } else { fl & ~O_NONBLOCK }
+    return cFcntl(i32(fd), F_SETFL, next) == 0
+}
+
+/// Binds and listens on an AF_UNIX SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC socket at `path`.
+pub fn unixListen(path: &str): Result[int, str] {
+    if len(path) == 0 || len(path) >= 107 {
+        return Err("unixListen: invalid path length")
+    }
+    let _ul = cUnlink(path)
+    let fd = cSocket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)
+    if fd < 0 { return Err("unixListen socket: " + errors.osError(io.lastErrno())) }
+    var sa = ffi.alloc(110)
+    sa.set(0, byte(AF_UNIX & 0xFF))
+    sa.set(1, byte((AF_UNIX >> 8) & 0xFF))
+    let pb = strToBytes(path)
+    for i in 0..len(pb) { sa.set(2 + i, pb[i]) }
+    sa.set(2 + len(pb), byte(0))
+    if cBind(fd, sa.ptr(), i32(2 + len(pb) + 1)) != 0 {
+        let e = io.lastErrno()
+        let _c = cClose(fd)
+        return Err("unixListen bind(" + path.clone() + "): " + errors.osError(e))
+    }
+    if cListen(fd, i32(8)) != 0 {
+        let e = io.lastErrno()
+        let _c = cClose(fd)
+        let _u = cUnlink(path)
+        return Err("unixListen listen: " + errors.osError(e))
+    }
+    return Ok(int(fd))
+}
+
+/// Accepts one non-blocking client from `listenFd`. Returns `Ok(-1)` if EAGAIN.
+pub fn unixAccept(listenFd: int): Result[int, str] {
+    if listenFd < 0 { return Err("unixAccept: invalid fd") }
+    while true {
+        let fd = cAccept4(i32(listenFd), nullPtr(), nullPtr(), SOCK_NONBLOCK | SOCK_CLOEXEC)
+        if fd >= 0 { return Ok(int(fd)) }
+        let e = io.lastErrno()
+        if e == EINTR { continue }
+        if e == EAGAIN { return Ok(-1) }
+        return Err("unixAccept: " + errors.osError(e))
+    }
+    return Ok(-1)
+}
+
+/// Removes a filesystem path (used to clean up Unix socket files).
+pub fn unlinkPath(path: &str) {
+    if len(path) > 0 { let _u = cUnlink(path) }
+}
+
+/// Connects to an AF_UNIX SOCK_STREAM socket at `path` and sets O_NONBLOCK.
+pub fn unixConnect(path: &str): Result[int, str] {
+    if len(path) == 0 || len(path) >= 107 {
+        return Err("unixConnect: invalid path length")
+    }
+    let fd = cSocket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)
+    if fd < 0 { return Err("unixConnect socket: " + errors.osError(io.lastErrno())) }
+    var sa = ffi.alloc(110)
+    sa.set(0, byte(AF_UNIX & 0xFF))
+    sa.set(1, byte((AF_UNIX >> 8) & 0xFF))
+    let pb = strToBytes(path)
+    for i in 0..len(pb) { sa.set(2 + i, pb[i]) }
+    sa.set(2 + len(pb), byte(0))
+    if cConnect(fd, sa.ptr(), i32(2 + len(pb) + 1)) != 0 {
+        let e = io.lastErrno()
+        let _c = cClose(fd)
+        return Err("unixConnect connect(" + path.clone() + "): " + errors.osError(e))
+    }
+    let _nb = setNonBlock(int(fd), true)
+    return Ok(int(fd))
+}
+
+/// Polls `fds` for `POLLIN` up to `timeoutMs` (-1 = block indefinitely with 0 quiescent wakeups).
+/// Returns an array of `revents` bitmasks parallel to `fds`.
+pub fn pollReadFds(fds: &[int], timeoutMs: int): []int {
+    let n = len(fds)
+    var out = array(n, 0)
+    if n == 0 { return out }
+    var pmem = ffi.alloc(n * 8)
+    for i in 0..n {
+        let off = i * 8
+        pmem.setI32(i * 2, i32(fds[i]))
+        pmem.set(off + 4, byte(POLLIN & 0xFF))
+        pmem.set(off + 5, byte(0))
+        pmem.set(off + 6, byte(0))
+        pmem.set(off + 7, byte(0))
+    }
+    var rc = cPoll(pmem.ptr(), u64(n), i32(timeoutMs))
+    while rc < 0 && io.lastErrno() == EINTR {
+        rc = cPoll(pmem.ptr(), u64(n), i32(timeoutMs))
+    }
+    if rc > 0 {
+        for i in 0..n {
+            let off = i * 8
+            out[i] = int(pmem.get(off + 6)) | (int(pmem.get(off + 7)) << 8)
+        }
+    }
+    return out
+}
+
+/// Non-blocking stream read: returns >0 bytes read, 0 on EOF, -1 on EAGAIN, -2 on error.
+pub fn readNonBlock(fd: int, buf: mut &[byte]): int {
+    if fd < 0 || len(buf) == 0 { return -2 }
+    while true {
+        let r = sysRead(fd, buf, len(buf))
+        if r >= 0 { return r }
+        let e = -r
+        if e == EINTR { continue }
+        if e == EAGAIN { return -1 }
+        return -2
+    }
+    return -2
+}
+
+/// Writes all bytes to a (possibly non-blocking) stream fd using sendto(MSG_NOSIGNAL)
+/// on sockets (falling back to write on non-sockets) and waiting for POLLOUT on EAGAIN.
+pub fn writeAllStream(fd: int, data: &[byte]): Result[int, str] {
+    if fd < 0 { return Err("writeAllStream: invalid fd") }
+    let total = len(data)
+    var off = 0
+    var isSock = true
+    while off < total {
+        var w = 0
+        var errNo = 0
+        if isSock {
+            w = cSendto(i32(fd), &data[off..total], total - off, MSG_NOSIGNAL, nullPtr(), i32(0))
+            if w < 0 {
+                errNo = io.lastErrno()
+                if errNo == ENOTSOCK {
+                    isSock = false
+                    continue
+                }
+            }
+        } else {
+            let r = sysWrite(fd, &data[off..total], total - off)
+            if r >= 0 { w = r } else { w = -1; errNo = -r }
+        }
+        if w > 0 {
+            off += w
+        } else if w < 0 && errNo == EINTR {
+            continue
+        } else if w < 0 && errNo == EAGAIN {
+            var pmem = ffi.alloc(8)
+            pmem.setI32(0, i32(fd))
+            pmem.set(4, byte(POLLOUT))
+            let pr = cPoll(pmem.ptr(), u64(1), i32(1000))
+            if pr > 0 {
+                let rev = int(pmem.get(6)) | (int(pmem.get(7)) << 8)
+                if (rev & (POLLERR | POLLHUP | POLLNVAL)) != 0 {
+                    return Err("writeAllStream: " + errors.osError(EPIPE))
+                }
+            }
+        } else {
+            let e = if errNo > 0 { errNo } else { EPIPE }
+            return Err("writeAllStream: " + errors.osError(e))
+        }
+    }
+    return Ok(off)
+}
+
+/// Cooperatively parks the current Lexell coroutine until `fd` is readable (level-triggered EPOLLONESHOT, 0 wakeups).
+pub fn waitReadableCoop(fd: int, w: Where): Result[bool, str] {
+    if fd < 0 { return Err("waitReadableCoop: invalid fd") }
+    let r = rtFdWait(fd, 0, -1, true, w.cstr())
+    if r == 0 { return Ok(true) }
+    if r == 1 { return Err("cancelled") }
+    return Err("waitReadableCoop: err " + intToStr(r))
+}
+
+// ---------------------------------------------------------------- /proc/self/status RSS
+
+fn parseStatusKiB(text: &str, key: &str): int {
+    let n = len(text)
+    let klen = len(key)
+    var pos = 0
+    while pos < n {
+        var lineEnd = pos
+        while lineEnd < n && strByte(text, lineEnd) != '\n' {
+            lineEnd += 1
+        }
+        if lineEnd - pos >= klen {
+            var matched = true
+            for i in 0..klen {
+                if strByte(text, pos + i) != strByte(key, i) {
+                    matched = false
+                    break
+                }
+            }
+            if matched {
+                var p = pos + klen
+                while p < lineEnd && (strByte(text, p) == ' ' || strByte(text, p) == '\t') {
+                    p += 1
+                }
+                var val = 0
+                var digits = 0
+                while p < lineEnd {
+                    let ch = strByte(text, p)
+                    if ch >= '0' && ch <= '9' {
+                        val = val * 10 + (int(ch) - int('0'))
+                        digits += 1
+                        p += 1
+                    } else {
+                        break
+                    }
+                }
+                if digits > 0 { return val }
+                return 0
+            }
+        }
+        pos = lineEnd + 1
+    }
+    return 0
+}
+
+/// Returns current resident set size (VmRSS) of the process in KiB, or 0 if unavailable.
+pub fn currentRssKiB(): int {
+    match io.read("/proc/self/status") {
+        Ok(txt) { return parseStatusKiB(&txt, "VmRSS:") }
+        Err(_) { return 0 }
+    }
+}
+
+fn parseStatmRssKiB(path: &str): int {
+    match io.read(path) {
+        Ok(txt) {
+            let n = len(&txt)
+            var p = 0
+            // Skip field 1 (total program size)
+            while p < n && strByte(&txt, p) != ' ' && strByte(&txt, p) != '\t' { p += 1 }
+            while p < n && (strByte(&txt, p) == ' ' || strByte(&txt, p) == '\t') { p += 1 }
+            var pages = 0
+            var digits = 0
+            while p < n {
+                let c = strByte(&txt, p)
+                if c >= '0' && c <= '9' {
+                    pages = pages * 10 + (int(c) - int('0'))
+                    digits += 1
+                    p += 1
+                } else {
+                    break
+                }
+            }
+            if digits > 0 { return pages * 4 }
+        }
+        Err(_) {}
+    }
+    return 0
+}
+
+/// Fast resident set size in KiB parsed directly from `/proc/self/statm` (field 2 * 4 KiB).
+pub fn statmRssKiB(): int {
+    let r = parseStatmRssKiB(&"/proc/self/statm")
+    return if r > 0 { r } else { currentRssKiB() }
+}
+
+/// Fast resident set size in KiB parsed directly from `/proc/<pid>/statm` (field 2 * 4 KiB), or 0 if unavailable.
+pub fn pidRssKiB(pid: int): int {
+    if pid <= 0 { return 0 }
+    let p = "/proc/" + intToStr(pid) + "/statm"
+    return parseStatmRssKiB(&p)
+}
+
+/// Returns peak resident set size (VmHWM) of the process in KiB, or 0 if unavailable.
+pub fn peakRssKiB(): int {
+    match io.read("/proc/self/status") {
+        Ok(txt) { return parseStatusKiB(&txt, "VmHWM:") }
+        Err(_) { return 0 }
+    }
+}

@@ -1,0 +1,894 @@
+// test_net_core: Unit tests & benchmarks for lexweb/net/{filter,storage,ws}.
+
+import "../net/filter"
+import "../net/net_broker"
+import "../net/storage"
+import "../net/ws"
+import "fs"
+import "net"
+import "sqlite"
+import "strings"
+import "task"
+import "time"
+
+var FAILURES: int = 0
+
+fn check(cond: bool, msg: &str) {
+    if !cond {
+        println("FAIL: " + msg.clone())
+        FAILURES += 1
+    }
+}
+
+fn bytesEq(a: &[byte], b: &[byte]): bool {
+    if len(a) != len(b) { return false }
+    var i = 0
+    while i < len(a) {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    return true
+}
+
+// ------------------------------------------------------------ 1. FilterEngine tests & benchmark
+
+fn testFilterEngine() {
+    var eng = filter.newDefaultEngine()
+    let baseCount = eng.ruleCount()
+    println($"[filter] default engine loaded {baseCount} rules")
+    check(baseCount >= 120, "default engine should have >= 120 rules")
+
+    // Real-world tracker & ad blocks
+    let page = "https://www.news-site.example/article/123"
+    let d1 = eng.shouldBlock("https://securepubads.g.doubleclick.net/tag/js/gpt.js", page, filter.RES_SCRIPT)
+    check(d1.blocked && !d1.isException, "should block doubleclick.net")
+
+    let d2 = eng.shouldBlock("https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js", page, filter.RES_SCRIPT)
+    check(d2.blocked, "should block googlesyndication.com")
+
+    let d3 = eng.shouldBlock("https://www.google-analytics.com/analytics.js", page, filter.RES_SCRIPT)
+    check(d3.blocked, "should block google-analytics.com")
+
+    let d4 = eng.shouldBlock("https://www.facebook.net/tr?id=12345&ev=PageView", page, filter.RES_IMAGE)
+    check(d4.blocked, "should block facebook.net/tr path rule")
+
+    let d4b = eng.shouldBlock("https://www.facebook.net/track/info", page, filter.RES_IMAGE)
+    check(!d4b.blocked, "should NOT block /track when rule is /tr^")
+
+    let dCase = eng.shouldBlock("HTTPS://ADS.DOUBLECLICK.NET/TAG.JS", page, filter.RES_SCRIPT)
+    check(dCase.blocked, "case-insensitive host matching works")
+
+    let d5 = eng.shouldBlock("https://cdn.taboola.com/libtrc/publisher/loader.js", page, filter.RES_SCRIPT)
+    check(d5.blocked, "should block taboola.com")
+
+    let d6 = eng.shouldBlock("https://o12345.ingest.sentry.io/api/42/envelope/", page, filter.RES_XHR)
+    check(d6.blocked, "should block sentry.io/api")
+
+    let d7 = eng.shouldBlock("https://static.criteo.net/js/ld/publishertag.js", page, filter.RES_SCRIPT)
+    check(d7.blocked, "should block criteo.net")
+
+    // Benign URLs allowed
+    let ok1 = eng.shouldBlock("https://www.news-site.example/static/main.js", page, filter.RES_SCRIPT)
+    check(!ok1.blocked && ok1.matchedRule == -1, "should allow first-party main.js")
+
+    let ok2 = eng.shouldBlock("https://en.wikipedia.org/wiki/Lexell", "https://en.wikipedia.org/", filter.RES_DOCUMENT)
+    check(!ok2.blocked, "should allow wikipedia.org")
+
+    // Custom EasyList rules: exceptions, $third-party, $script, $domain, wildcard, regex
+    let custom = "! Custom rules\n" +
+        "||metrics.custom.test^$script,third-party\n" +
+        "@@||safe.doubleclick.net^\n" +
+        "||banner.example.co.uk^$image,third-party\n" +
+        "/tracking[0-9]+\\.js/$script\n" +
+        "||promo.site.org/ads/*$domain=publisher.com|~exempt.publisher.com\n"
+    let added = eng.loadRules(&custom)
+    check(added == 5, "should parse 5 custom rules")
+
+    // Exception overrides block
+    let ex1 = eng.shouldBlock("https://safe.doubleclick.net/allowed.js", page, filter.RES_SCRIPT)
+    check(!ex1.blocked && ex1.isException && ex1.matchedRule >= 0, "@@ exception must override block rule")
+
+    // $script,third-party check
+    let tp1 = eng.shouldBlock("https://metrics.custom.test/m.js", "https://other.org/", filter.RES_SCRIPT)
+    check(tp1.blocked, "3P script on metrics.custom.test should block")
+
+    let tp2 = eng.shouldBlock("https://metrics.custom.test/m.js", "https://app.custom.test/", filter.RES_SCRIPT)
+    check(!tp2.blocked, "1P script on same eTLD+1 custom.test should NOT block ($third-party)")
+
+    let tp3 = eng.shouldBlock("https://metrics.custom.test/m.png", "https://other.org/", filter.RES_IMAGE)
+    check(!tp3.blocked, "3P image on metrics.custom.test should NOT block ($script only)")
+
+    // Two-part public suffix (co.uk) first-party vs third-party
+    let uk1 = eng.shouldBlock("https://banner.example.co.uk/ad.png", "https://shop.example.co.uk/", filter.RES_IMAGE)
+    check(!uk1.blocked, "same eTLD+1 example.co.uk must be first-party")
+    let uk2 = eng.shouldBlock("https://banner.example.co.uk/ad.png", "https://other.co.uk/", filter.RES_IMAGE)
+    check(uk2.blocked, "different eTLD+1 other.co.uk vs example.co.uk must be third-party")
+
+    // Domain option include/exclude
+    let dom1 = eng.shouldBlock("https://promo.site.org/ads/hero.js", "https://www.publisher.com/home", filter.RES_SCRIPT)
+    check(dom1.blocked, "$domain=publisher.com should block")
+    let dom2 = eng.shouldBlock("https://promo.site.org/ads/hero.js", "https://exempt.publisher.com/home", filter.RES_SCRIPT)
+    check(!dom2.blocked, "$domain=~exempt.publisher.com should exclude")
+
+    // Regex rule
+    let rx1 = eng.shouldBlock("https://cdn.somehost.org/v2/tracking42.js", page, filter.RES_SCRIPT)
+    check(rx1.blocked, "regex rule /tracking[0-9]+\\.js/ should block")
+    let rx2 = eng.shouldBlock("https://cdn.somehost.org/v2/tracking42.png", page, filter.RES_IMAGE)
+
+    // Cosmetic ad-slot collapsing stylesheet
+    let cosCss = filter.cosmeticFilterCss()
+    check(strings.contains(&cosCss, ".dotcom-ad") && strings.contains(&cosCss, "display:none !important"), "cosmeticFilterCss must collapse .dotcom-ad and ad slots")
+    check(!rx2.blocked, "regex rule with $script should not block image")
+
+    // Benchmark default engine over 10,000 mixed lookups (must average < 1 us = 1000 ns)
+    let benchEng = filter.newDefaultEngine()
+    let urls = [
+        "https://www.example.com/assets/app.bundle.js",
+        "https://securepubads.g.doubleclick.net/gampad/ads?sz=300x250",
+        "https://cdn.jsdelivr.net/npm/react@18/umd/react.production.min.js",
+        "https://www.google-analytics.com/g/collect?v=2&tid=G-1234",
+        "https://images.unsplash.com/photo-1234567890?w=800",
+        "https://static.hotjar.com/c/hotjar-12345.js?sv=6",
+        "https://api.github.com/repos/lexell/lexweb",
+        "https://cdn.taboola.com/libtrc/unip/123/tfa.js",
+        "https://fonts.googleapis.com/css2?family=Inter:wght@400;600",
+        "https://www.facebook.net/tr?id=999&ev=Lead",
+    ]
+    let benchOrigin = "https://www.example.com/index.html"
+    // Warm up
+    var w = 0
+    while w < 500 {
+        let _warm = benchEng.shouldBlock(&urls[w % 10], benchOrigin, filter.RES_SCRIPT)
+        w += 1
+    }
+    let iters = 10000
+    var blockedCnt = 0
+    let t0 = time.monotonicNs()
+    var i = 0
+    while i < iters {
+        let dec = benchEng.shouldBlock(&urls[i % 10], benchOrigin, filter.RES_SCRIPT)
+        if dec.blocked { blockedCnt += 1 }
+        i += 1
+    }
+    let dtNs = time.monotonicNs() - t0
+    let avgNs = dtNs / iters
+    println($"[filter] benchmark: {iters} lookups in {dtNs / 1000} us -> avg {avgNs} ns/lookup (blocked={blockedCnt})")
+    check(blockedCnt == 5000, "benchmark should block exactly 5000 of 10000 mixed URLs")
+    check(avgNs < 1000, $"average lookup time {avgNs} ns must be < 1000 ns (1 us)")
+}
+
+// ------------------------------------------------------------ 2. Storage & CAS tests
+
+fn testStorage() {
+    let stRes = storage.openStore(":memory:")
+    if stRes.isErr() {
+        check(false, "openStore(:memory:) failed")
+        return
+    }
+    var st = stRes.unwrap()
+
+    let now = 1700000000
+
+    // Double-keyed cookie isolation: Origin A vs Origin B
+    check(st.setCookie("https://site-a.example", "https://site-a.example", "sid=alpha; Path=/; HttpOnly; Secure; Max-Age=3600", now).isOk(), "set cookie A")
+    check(st.setCookie("https://site-b.example", "https://site-b.example", "sid=beta; Path=/; Max-Age=3600", now).isOk(), "set cookie B")
+
+    let hdrA = st.cookieHeader("https://site-a.example", "https://site-a.example", "/dashboard", true, true, now)
+    check(hdrA == "sid=alpha", "Origin A sees its cookie")
+
+    let hdrAHttp = st.cookieHeader("https://site-a.example", "https://site-a.example", "/dashboard", false, true, now)
+    check(hdrAHttp == "", "Secure cookie must NOT be sent over plain HTTP")
+
+    let hdrANoHttpOnly = st.cookieHeader("https://site-a.example", "https://site-a.example", "/dashboard", true, false, now)
+    check(hdrANoHttpOnly == "", "HttpOnly cookie must NOT be visible to JS (includeHttpOnly=false)")
+
+    let hdrB = st.cookieHeader("https://site-b.example", "https://site-b.example", "/", true, true, now)
+    check(hdrB == "sid=beta", "Origin B sees only its own cookie")
+
+    let hdrCross = st.cookieHeader("https://site-a.example", "https://site-b.example", "/", true, true, now)
+    check(hdrCross == "", "Origin B under Site A cannot see Site B's cookies")
+
+    // Double-keyed 3P tracker cookie isolation: tracker.net embedded on site-1 vs site-2
+    check(st.setCookie("https://site-1.example", "https://tracker.net", "uid=track_on_site1; Path=/; Max-Age=86400; SameSite=None; Secure", now).isOk(), "set 3P cookie on site-1")
+    check(st.setCookie("https://site-2.example", "https://tracker.net", "uid=track_on_site2; Path=/; Max-Age=86400; SameSite=None; Secure", now).isOk(), "set 3P cookie on site-2")
+
+    let tpSite1 = st.cookieHeader("https://site-1.example", "https://tracker.net", "/pixel", true, true, now)
+    let tpSite2 = st.cookieHeader("https://site-2.example", "https://tracker.net", "/pixel", true, true, now)
+    check(tpSite1 == "uid=track_on_site1", "3P cookie on site-1 isolated")
+    check(tpSite2 == "uid=track_on_site2", "3P cookie on site-2 isolated")
+
+    // Expires header & Max-Age expiration
+    check(st.setCookie("https://site-a.example", "https://site-a.example", "exp=1; Path=/; Expires=Wed, 21 Oct 2015 07:28:00 GMT", now).isOk(), "expired cookie deletes cleanly")
+    check(st.cookieHeader("https://site-a.example", "https://site-a.example", "/", true, true, now + 4000) == "", "cookies past Max-Age must expire")
+
+    // Cross-domain cookie Domain attribute must be rejected
+    check(st.setCookie("https://site-a.example", "https://site-a.example", "bad=1; Domain=evil.com", now).isErr(), "mismatched Domain attribute rejected")
+
+    // Path specificity
+    check(st.setCookie("https://site-a.example", "https://site-a.example", "p=root; Path=/", now).isOk(), "root path cookie")
+    check(st.setCookie("https://site-a.example", "https://site-a.example", "p=api; Path=/api", now).isOk(), "/api path cookie")
+    let apiHdr = st.cookieHeader("https://site-a.example", "https://site-a.example", "/api/v1", true, true, now)
+    check(apiHdr == "p=api; p=root; sid=alpha", "longer path cookie comes first: got " + apiHdr)
+
+    // Origin-partitioned localStorage
+    check(st.lsSet("https://origin-a.test", "theme", "dark").isOk(), "lsSet A theme")
+    check(st.lsSet("https://origin-a.test", "lang", "en").isOk(), "lsSet A lang")
+    check(st.lsSet("https://origin-b.test", "theme", "light").isOk(), "lsSet B theme")
+
+    match st.lsGet("https://origin-a.test", "theme") {
+        Some(v) { check(v == "dark", "lsGet A theme == dark") }
+        None { check(false, "lsGet A theme missing") }
+    }
+    match st.lsGet("https://origin-b.test", "theme") {
+        Some(v) { check(v == "light", "lsGet B theme == light") }
+        None { check(false, "lsGet B theme missing") }
+    }
+    check(st.lsGet("https://origin-b.test", "lang").isNone(), "Origin B cannot see Origin A keys")
+    let keysA = st.lsKeys("https://origin-a.test")
+    check(len(keysA) == 2 && keysA[0] == "lang" && keysA[1] == "theme", "lsKeys returns sorted keys")
+    check(st.lsRemove("https://origin-a.test", "lang").isOk(), "lsRemove lang")
+    check(st.lsGet("https://origin-a.test", "lang").isNone(), "removed key is None")
+    check(st.lsClear("https://origin-a.test").isOk(), "lsClear origin A")
+    check(len(st.lsKeys("https://origin-a.test")) == 0, "origin A cleared")
+    check(st.lsGet("https://origin-b.test", "theme").isSome(), "clearing A does not affect B")
+
+    // Partitioned HTTP Cache
+    let bodyBytes: []byte = [byte(72), byte(101), byte(108), byte(108), byte(111), byte(0), byte(255)]
+    check(st.cachePut("https://site-a.example", "https://cdn.example/app.bin", 200, "application/octet-stream", "\"v1\"", "{\"cache-control\":\"max-age=60\"}", &bodyBytes, now + 60).isOk(), "cachePut")
+
+    match st.cacheGet("https://site-a.example", "https://cdn.example/app.bin", now + 10) {
+        Some(e) {
+            check(e.status == 200 && e.etag == "\"v1\"" && bytesEq(&e.body, &bodyBytes), "cacheGet hit preserves binary body including NUL")
+        }
+        None { check(false, "expected cache hit") }
+    }
+    check(st.cacheGet("https://site-b.example", "https://cdn.example/app.bin", now + 10).isNone(), "HTTP cache is partitioned by top-site")
+    check(st.cacheGet("https://site-a.example", "https://cdn.example/app.bin", now + 61).isNone(), "expired HTTP cache entry returns None")
+
+    // SHA-256 Bytecode CAS
+    let emptySha = storage.sha256Hex("".bytes())
+    check(emptySha == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "sha256Hex empty vector")
+
+    let jsSource = "function fib(n){return n<2?n:fib(n-1)+fib(n-2);}"
+    let srcHash = storage.sha256Hex(jsSource.bytes())
+    let bc: []byte = [byte(0x4C), byte(0x58), byte(0x00), byte(0x01), byte(0xDE), byte(0xAD), byte(0xBE), byte(0xEF)]
+
+    check(st.casLookup(&srcHash).isNone(), "CAS miss before store")
+    check(st.casStore(&srcHash, &bc).isOk(), "CAS store")
+    match st.casLookup(&srcHash) {
+        Some(gotBc) { check(bytesEq(&gotBc, &bc), "CAS lookup returns exact bytecode") }
+        None { check(false, "CAS hit expected") }
+    }
+    let stats = st.casStats()
+    check(stats.hits == 1 && stats.misses == 1 && stats.entries == 1 && stats.totalBytes == len(bc), "CAS stats accurate")
+
+    // File-backed WAL persistence test
+    let dbPath = "/tmp/lexweb_test_storage_" + time.monotonicNs().toStr() + ".sqlite"
+    match storage.openStore(&dbPath) {
+        Ok(fs1) {
+            var fileSt = fs1
+            check(fileSt.casStore(&srcHash, &bc).isOk(), "file-backed CAS store")
+        }
+        Err(e) { check(false, "openStore file failed: " + e) }
+    }
+    match storage.openStore(&dbPath) {
+        Ok(fs2) {
+            var fileSt2 = fs2
+            let st2Stats = fileSt2.casStats()
+            check(st2Stats.entries == 1 && st2Stats.totalBytes == len(bc), "file-backed CAS preloaded on reopen")
+            match fileSt2.casLookup(&srcHash) {
+                Some(got) { check(bytesEq(&got, &bc), "file-backed CAS persisted across reopen") }
+                None { check(false, "file-backed CAS lookup failed after reopen") }
+            }
+        }
+        Err(e) { check(false, "reopen file store failed: " + e) }
+    }
+    let _rm1 = fs.remove(&dbPath)
+    let _rm2 = fs.remove(&(dbPath + "-wal"))
+    let _rm3 = fs.remove(&(dbPath + "-shm"))
+    println("[storage] cookies, localStorage, HTTP cache, SHA-256 CAS & WAL persistence OK")
+}
+
+// ------------------------------------------------------------ 2a. RFC 6265 Subdomain SSO, Public Suffix, DB Migration & Form Encoding
+
+fn testSubdomainSsoMigrationAndFormEncoding() {
+    var st = storage.openStore(":memory:").unwrap()
+    let now = 1700000000
+
+    // 1. Google SSO subdomain cookie flow
+    check(st.setCookie("google.com", "https://accounts.google.com", "SID=abc; Domain=.google.com; Path=/; Secure; HttpOnly; SameSite=Lax", now).isOk(), "accounts.google.com sets Domain=.google.com SID")
+    check(st.setCookie("google.com", "https://accounts.google.com", "HOSTONLY=xyz; Path=/; Secure", now).isOk(), "accounts.google.com sets host-only cookie")
+
+    let mailCk = st.cookieHeader("google.com", "https://mail.google.com", "/mail/u/0/", true, true, now)
+    check(mailCk == "SID=abc", "mail.google.com receives SID=abc and NOT HOSTONLY: got " + mailCk)
+
+    let geminiCk = st.cookieHeader("google.com", "https://gemini.google.com", "/app", true, true, now)
+    check(geminiCk == "SID=abc", "gemini.google.com receives SID=abc and NOT HOSTONLY: got " + geminiCk)
+
+    let docsCk = st.cookieHeader("google.com", "https://docs.google.com", "/document", true, true, now)
+    check(docsCk == "SID=abc", "docs.google.com receives SID=abc: got " + docsCk)
+
+    let acctCk = st.cookieHeader("google.com", "https://accounts.google.com", "/ServiceLogin", true, true, now)
+    check(acctCk == "HOSTONLY=xyz; SID=abc", "accounts.google.com receives exact host-only before parent domain: got " + acctCk)
+
+    // Same-name deduplication: host-only on mail.google.com overrides parent-domain on same path
+    check(st.setCookie("google.com", "https://mail.google.com", "SID=mail_exact; Path=/; Secure", now).isOk(), "mail.google.com sets host-only SID")
+    let mailDedup = st.cookieHeader("google.com", "https://mail.google.com", "/", true, true, now)
+    check(mailDedup == "SID=mail_exact", "host-only SID takes precedence & deduplicates parent SID: got " + mailDedup)
+    let geminiStill = st.cookieHeader("google.com", "https://gemini.google.com", "/", true, true, now)
+    check(geminiStill == "SID=abc", "gemini.google.com still sees parent-domain SID=abc: got " + geminiStill)
+
+    // Cross-subdomain refresh updates parent-domain cookie cleanly (no duplicate rows)
+    check(st.setCookie("google.com", "https://docs.google.com", "SID=refreshed; Domain=.google.com; Path=/; Secure; HttpOnly; SameSite=Lax", now).isOk(), "docs.google.com refreshes parent SID")
+    let geminiRefreshed = st.cookieHeader("google.com", "https://gemini.google.com", "/", true, true, now)
+    check(geminiRefreshed == "SID=refreshed", "cross-subdomain refresh updated SID cleanly: got " + geminiRefreshed)
+
+    // 2. Public suffix supercookie rejection
+    check(st.setCookie("google.com", "https://accounts.google.com", "bad=1; Domain=.com; Path=/", now).isErr(), "reject Domain=.com supercookie")
+    check(st.setCookie("google.com", "https://accounts.google.com", "bad=1; Domain=com; Path=/", now).isErr(), "reject Domain=com supercookie")
+    check(st.setCookie("bbc.co.uk", "https://www.bbc.co.uk", "bad=1; Domain=.co.uk; Path=/", now).isErr(), "reject Domain=.co.uk supercookie")
+    check(st.setCookie("bbc.co.uk", "https://www.bbc.co.uk", "bad=1; Domain=co.uk; Path=/", now).isErr(), "reject Domain=co.uk supercookie")
+    check(st.setCookie("example.org", "https://a.example.org", "bad=1; Domain=.org; Path=/", now).isErr(), "reject Domain=.org")
+    check(st.setCookie("example.net", "https://a.example.net", "bad=1; Domain=.net; Path=/", now).isErr(), "reject Domain=.net")
+    check(st.setCookie("example.io", "https://a.example.io", "bad=1; Domain=.io; Path=/", now).isErr(), "reject Domain=.io")
+    check(st.setCookie("example.gov", "https://a.example.gov", "bad=1; Domain=.gov; Path=/", now).isErr(), "reject Domain=.gov")
+    check(st.setCookie("example.edu", "https://a.example.edu", "bad=1; Domain=.edu; Path=/", now).isErr(), "reject Domain=.edu")
+    check(st.setCookie("user.github.io", "https://user.github.io", "bad=1; Domain=.github.io; Path=/", now).isErr(), "reject Domain=.github.io")
+    check(st.setCookie("bbc.co.uk", "https://news.bbc.co.uk", "ok=1; Domain=.bbc.co.uk; Path=/", now).isOk(), "valid Domain=.bbc.co.uk accepted")
+    check(st.cookieHeader("bbc.co.uk", "https://www.bbc.co.uk", "/", true, true, now) == "ok=1", "www.bbc.co.uk receives .bbc.co.uk cookie")
+
+    // 3. Double-keyed 3P isolation STILL holds across top_site partitions
+    let evilEmbed = st.cookieHeader("evil.test", "https://mail.google.com", "/", true, true, now)
+    check(evilEmbed == "", "google.com SSO cookie MUST NOT leak when embedded under evil.test: got " + evilEmbed)
+
+    // 4. Legacy DB migration (cookies table without host_only column)
+    let migPath = "/tmp/lexweb_test_mig_" + time.monotonicNs().toStr() + ".sqlite"
+    match sqlite.open(&migPath) {
+        Ok(rawDb) {
+            let legacySchema =
+                "CREATE TABLE cookies (" +
+                "  top_site TEXT NOT NULL," +
+                "  origin TEXT NOT NULL," +
+                "  name TEXT NOT NULL," +
+                "  value TEXT NOT NULL," +
+                "  domain TEXT NOT NULL," +
+                "  path TEXT NOT NULL," +
+                "  expires_sec INTEGER NOT NULL," +
+                "  secure INTEGER NOT NULL," +
+                "  http_only INTEGER NOT NULL," +
+                "  same_site TEXT NOT NULL," +
+                "  PRIMARY KEY (top_site, origin, name, domain, path)" +
+                ");"
+            check(rawDb.exec(&legacySchema).isOk(), "create legacy cookies schema")
+            let insArgs = [
+                sqlite.Value.Text("legacy.example"),
+                sqlite.Value.Text("https://legacy.example"),
+                sqlite.Value.Text("legacy_sid"),
+                sqlite.Value.Text("kept_42"),
+                sqlite.Value.Text("legacy.example"),
+                sqlite.Value.Text("/"),
+                sqlite.Value.Int(now + 3600),
+                sqlite.Value.Int(1),
+                sqlite.Value.Int(1),
+                sqlite.Value.Text("Lax"),
+            ]
+            check(rawDb.run("INSERT INTO cookies (top_site, origin, name, value, domain, path, expires_sec, secure, http_only, same_site) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", &insArgs).isOk(), "seed legacy cookie row")
+        }
+        Err(e) { check(false, "sqlite.open legacy db failed: " + e.toStr()) }
+    }
+    match storage.openStore(&migPath) {
+        Ok(migStoreVal) {
+            var migSt = migStoreVal
+            let kept = migSt.cookieHeader("legacy.example", "https://legacy.example", "/", true, true, now)
+            check(kept == "legacy_sid=kept_42", "migrated legacy cookie preserved: got " + kept)
+            let subNoLeak = migSt.cookieHeader("legacy.example", "https://sub.legacy.example", "/", true, true, now)
+            check(subNoLeak == "", "migrated legacy row defaults to host_only=1: got " + subNoLeak)
+            check(migSt.setCookie("legacy.example", "https://auth.legacy.example", "sso=yes; Domain=.legacy.example; Path=/; Secure", now).isOk(), "migrated DB accepts new SSO domain cookie")
+            let subGot = migSt.cookieHeader("legacy.example", "https://sub.legacy.example", "/", true, true, now)
+            check(subGot == "sso=yes", "migrated DB shares new SSO cookie across subdomains: got " + subGot)
+        }
+        Err(e) { check(false, "openStore migration failed: " + e) }
+    }
+    let _rmM1 = fs.remove(&migPath)
+    let _rmM2 = fs.remove(&(migPath + "-wal"))
+    let _rmM3 = fs.remove(&(migPath + "-shm"))
+
+    // 5. application/x-www-form-urlencoded serializer
+    let pairs = [
+        storage.FormKV{name: "q", value: "hello world"},
+        storage.FormKV{name: "a+b", value: "c&d=1%2"},
+        storage.FormKV{name: "safe", value: "AZaz09*-._"},
+    ]
+    let enc = storage.encodeFormUrlEncoded(&pairs)
+    check(enc == "q=hello+world&a%2Bb=c%26d%3D1%252&safe=AZaz09*-._", "encodeFormUrlEncoded exact match: got " + enc)
+    let emptyPairs: []storage.FormKV = []
+    check(storage.encodeFormUrlEncoded(&emptyPairs) == "", "encodeFormUrlEncoded empty pairs")
+
+    println("[storage] RFC 6265 subdomain SSO, public suffix rejection, legacy DB migration & form encoding OK")
+}
+
+// ------------------------------------------------------------ 2b. History & Fuzzy/Frecency tests
+
+fn testHistoryAndFuzzy() {
+    let dbPath = "/tmp/lexweb_test_history_" + time.monotonicNs().toStr() + ".sqlite"
+    let now = 1700000000
+
+    match storage.openStore(&dbPath) {
+        Ok(sVal) {
+            var st = sVal
+            check(st.historyCount() == 0, "fresh store has 0 history")
+
+            // Empty & about:blank ignored
+            check(st.recordVisit("", "Empty", now).unwrapOr(true) == false, "empty URL ignored")
+            check(st.recordVisit("about:blank", "New Tab", now).unwrapOr(true) == false, "about:blank ignored")
+            check(st.historyCount() == 0, "ignored visits do not increment historyCount")
+
+            // Record visits across multiple sites with varying visit counts & recency
+            check(st.recordVisit("https://en.wikipedia.org/wiki/Web_browser", "Web browser - Wikipedia", now - 7200).isOk(), "record wiki")
+            check(st.recordVisit("https://news.ycombinator.com/", "Hacker News", now - 300).isOk(), "record hn 1")
+            check(st.recordVisit("https://news.ycombinator.com/", "", now - 100).isOk(), "record hn 2 empty title keeps old title")
+            check(st.recordVisit("https://news.ycombinator.com/", "Hacker News", now - 10).isOk(), "record hn 3")
+            check(st.recordVisit("https://developer.mozilla.org/en-US/docs/Web", "MDN Web Docs", now - 864000).isOk(), "record mdn")
+            check(st.recordVisit("https://wikipedia.org/", "Wikipedia", now - 1000).isOk(), "record wiki root")
+            check(st.historyCount() == 4, "4 distinct URLs recorded")
+
+            // Fuzzy scorer properties
+            let sPrefix = storage.fuzzyScore("wiki", "https://wikipedia.org/")
+            let sSub = storage.fuzzyScore("wiki", "https://en.wikipedia.org/wiki/Web_browser")
+            let sFuzzy = storage.fuzzyScore("wki", "https://en.wikipedia.org/wiki/Web_browser")
+            let sHn = storage.fuzzyScore("hn", "Hacker News")
+            let sYc = storage.fuzzyScore("yc", "https://news.ycombinator.com/")
+            let sMiss = storage.fuzzyScore("zzz", "https://en.wikipedia.org/wiki/Web_browser")
+            check(sPrefix > sSub && sSub > sFuzzy && sFuzzy > 0, "prefix > substring > fuzzy subsequence > 0")
+            check(sHn > 0 && sYc > 0, "hn and yc fuzzy/substring match cleanly")
+            check(sMiss == 0, "non-matching query returns 0")
+
+            // Empty query returns most frequent/recent first (Hacker News 3x recent)
+            let recent = st.searchHistory("", 4, now)
+            check(len(recent) == 4 && recent[0].url == "https://news.ycombinator.com/" && recent[0].visitCount == 3,
+                  "empty query ranks most frequent+recent visit first")
+
+            // Fuzzy search queries
+            let mYc = st.searchHistory("yc", 5, now)
+            check(len(mYc) >= 1 && mYc[0].url == "https://news.ycombinator.com/", "query 'yc' ranks Hacker News #1")
+
+            let mHn = st.searchHistory("hn", 5, now)
+            check(len(mHn) >= 1 && mHn[0].url == "https://news.ycombinator.com/" && mHn[0].title == "Hacker News",
+                  "query 'hn' ranks Hacker News #1 with preserved title")
+
+            let mWki = st.searchHistory("wki", 5, now)
+            check(len(mWki) >= 2 && strings.contains(&mWki[0].url, "wikipedia.org"),
+                  "query 'wki' matches wikipedia entries")
+
+            let mMdn = st.searchHistory("mdn", 5, now)
+            check(len(mMdn) >= 1 && strings.contains(&mMdn[0].url, "mozilla.org"),
+                  "query 'mdn' matches MDN Web Docs")
+
+            let mNone = st.searchHistory("qwertyxyz", 5, now)
+            check(len(mNone) == 0, "unmatched query returns empty list")
+        }
+        Err(e) { check(false, "openStore history db failed: " + e) }
+    }
+
+    // Reopen SQLite DB and verify persistence + benchmark 1,000 fuzzy queries
+    match storage.openStore(&dbPath) {
+        Ok(sVal2) {
+            var st2 = sVal2
+            check(st2.historyCount() == 4, "historyCount persisted across SQLite reopen")
+            let afterReopen = st2.searchHistory("yc", 5, now)
+            check(len(afterReopen) >= 1 && afterReopen[0].url == "https://news.ycombinator.com/" &&
+                  afterReopen[0].visitCount == 3 && afterReopen[0].title == "Hacker News",
+                  "history entries, visitCount & title persisted across SQLite reopen")
+
+            // Populate 100 synthetic history entries in memory store for 1,000-query latency benchmark
+            var benchSt = storage.openStore(":memory:").unwrap()
+            for bi in 0..100 {
+                let u = "https://docs" + intToStr(bi) + ".example.org/guide/section-" + intToStr(bi * 7) + "/index.html"
+                let t = "Developer Guide Section " + intToStr(bi) + " - Example Docs"
+                let _r = benchSt.recordVisit(&u, &t, now - bi * 600)
+            }
+            let _r1 = benchSt.recordVisit("https://news.ycombinator.com/", "Hacker News", now)
+            let _r2 = benchSt.recordVisit("https://en.wikipedia.org/wiki/Web_browser", "Web browser - Wikipedia", now - 30)
+            let queries = ["yc", "hn", "wki", "wiki", "docs42", "guide", "browser", "example", "sec", ""]
+            var warm = 0
+            while warm < 100 {
+                let _w = benchSt.searchHistory(&queries[warm % 10], 6, now)
+                warm += 1
+            }
+            let iters = 1000
+            var totalHits = 0
+            let t0 = time.monotonicNs()
+            var qi = 0
+            while qi < iters {
+                let res = benchSt.searchHistory(&queries[qi % 10], 6, now)
+                totalHits += len(res)
+                qi += 1
+            }
+            let dtNs = time.monotonicNs() - t0
+            let avgUs = float(dtNs) / float(iters * 1000)
+            println($"[history] benchmark: {iters} fuzzy queries over 102 entries in {dtNs / 1000} us -> avg {dtNs / iters} ns ({avgUs} us)/query (hits={totalHits})")
+            check(totalHits >= 1000, "benchmark queries returned matches")
+            check(dtNs / iters < 200000, "average fuzzy search must be < 200 us/query")
+        }
+        Err(e) { check(false, "reopen history db failed: " + e) }
+    }
+
+    let _rm1 = fs.remove(&dbPath)
+    let _rm2 = fs.remove(&(dbPath + "-wal"))
+    let _rm3 = fs.remove(&(dbPath + "-shm"))
+    println("[history] persistent SQLite history, fuzzy/frecency ranking & benchmark OK")
+}
+
+// ------------------------------------------------------------ 3. WebSocket RFC 6455 tests
+
+fn testWebSocket() {
+    // RFC 6455 §1.3 official Sec-WebSocket-Accept vector
+    let accept = ws.computeAcceptKey("dGhlIHNhbXBsZSBub25jZQ==")
+    check(accept == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", "RFC 6455 §1.3 Sec-WebSocket-Accept vector: got " + accept)
+
+    // 7-bit masked client frame roundtrip
+    let msgSmall = "Hello LexWeb WebSocket!"
+    let mask1: u32 = u32(0x37FA213D)
+    let fSmall = ws.encodeClientFrame(ws.OP_TEXT, msgSmall.bytes(), true, mask1)
+    check((int(fSmall[1]) & 0x80) != 0, "client frame MUST set MASK bit")
+    match ws.decodeFrame(&fSmall) {
+        Ok(opt) {
+            match opt {
+                Some(fr) {
+                    check(fr.fin && fr.opcode == ws.OP_TEXT && fr.masked && fr.consumed == len(fSmall), "7-bit frame metadata")
+                    check(strFromBytes(&fr.payload) == msgSmall, "7-bit masked payload roundtrip")
+                }
+                None { check(false, "expected complete 7-bit frame") }
+            }
+        }
+        Err(e) { check(false, "decode 7-bit frame error: " + e) }
+    }
+
+    // Truncated buffer returns Ok(None)
+    match ws.decodeFrame(fSmall[0..len(fSmall) - 1]) {
+        Ok(opt) { check(opt.isNone(), "truncated frame returns Ok(None)") }
+        Err(e) { check(false, "truncated frame should not error: " + e) }
+    }
+
+    // 16-bit masked client frame roundtrip (500 bytes)
+    var p16 = array(500, byte(0))
+    var i = 0
+    while i < 500 {
+        p16[i] = byte((i * 37 + 13) & 0xFF)
+        i += 1
+    }
+    let f16 = ws.encodeClientFrame(ws.OP_BINARY, &p16, true, u32(0xCAFEBABE))
+    check((int(f16[1]) & 0x7F) == 126, "16-bit payload uses length code 126")
+    match ws.decodeFrame(&f16) {
+        Ok(opt) {
+            match opt {
+                Some(fr) {
+                    check(fr.opcode == ws.OP_BINARY && fr.masked && fr.consumed == len(f16) && bytesEq(&fr.payload, &p16), "16-bit masked frame roundtrip")
+                }
+                None { check(false, "expected complete 16-bit frame") }
+            }
+        }
+        Err(e) { check(false, "decode 16-bit frame error: " + e) }
+    }
+
+    // 64-bit masked client frame roundtrip (70,000 bytes)
+    let bigLen = 70000
+    var p64 = array(bigLen, byte(0))
+    var j = 0
+    while j < bigLen {
+        p64[j] = byte((j * 17 + 3) & 0xFF)
+        j += 1
+    }
+    let f64 = ws.encodeClientFrame(ws.OP_BINARY, &p64, true, u32(0x12345678))
+    check((int(f64[1]) & 0x7F) == 127, "64-bit payload uses length code 127")
+    match ws.decodeFrame(&f64) {
+        Ok(opt) {
+            match opt {
+                Some(fr) {
+                    check(fr.opcode == ws.OP_BINARY && fr.consumed == len(f64) && bytesEq(&fr.payload, &p64), "64-bit masked frame roundtrip")
+                }
+                None { check(false, "expected complete 64-bit frame") }
+            }
+        }
+        Err(e) { check(false, "decode 64-bit frame error: " + e) }
+    }
+
+    // Unmasked server frame roundtrip
+    let srvPayload = "server-push"
+    let fSrv = ws.encodeServerFrame(ws.OP_TEXT, srvPayload.bytes(), true)
+    match ws.decodeFrame(&fSrv) {
+        Ok(opt) {
+            match opt {
+                Some(fr) {
+                    check(fr.fin && !fr.masked && strFromBytes(&fr.payload) == srvPayload, "unmasked server frame roundtrip")
+                }
+                None { check(false, "expected complete server frame") }
+            }
+        }
+        Err(e) { check(false, "decode server frame error: " + e) }
+    }
+
+    // Empty payload masked frame roundtrip
+    let emptyPayload: []byte = []
+    let fEmpty = ws.encodeClientFrame(ws.OP_PING, &emptyPayload, true, u32(0x01020304))
+    match ws.decodeFrame(&fEmpty) {
+        Ok(opt) {
+            match opt {
+                Some(fr) { check(fr.fin && fr.opcode == ws.OP_PING && len(fr.payload) == 0 && fr.consumed == 6, "empty masked Ping frame roundtrip") }
+                None { check(false, "expected complete empty Ping frame") }
+            }
+        }
+        Err(e) { check(false, "decode empty frame error: " + e) }
+    }
+
+    // Invalid RSV bits rejected
+    let badRsv: []byte = [byte(0xC1), byte(0x00)]
+    check(ws.decodeFrame(&badRsv).isErr(), "non-zero RSV bits must error")
+
+    // Fragmented control frame rejected
+    let badCtrl: []byte = [byte(0x09), byte(0x00)]
+    check(ws.decodeFrame(&badCtrl).isErr(), "fragmented Ping control frame must error")
+
+    // Live loopback RFC 6455 handshake + Ping->Pong + Fragmented Text + Close
+    testWsLoopback()
+    println("[ws] RFC 6455 accept vector, 7/16/64-bit frames, and live loopback OK")
+}
+
+fn runLoopbackServer(listener: net.Listener): int {
+    let conn = match listener.accept() {
+        Ok(c) { c }
+        Err(_) { return 0 }
+    }
+    var buf = array(4096, byte(0))
+    let n = match conn.read(mut &buf) {
+        Ok(k) { k }
+        Err(_) { return 0 }
+    }
+    let reqText = strFromBytes(buf[0..n])
+    var clientKey = ""
+    var it = strings.lines(&reqText)
+    while true {
+        match it.next() {
+            Some(line) {
+                let low = strings.toLowerAscii(line)
+                if len(low) > 18 && low[0..18] == "sec-websocket-key:" {
+                    clientKey = strings.trimLeft(&strings.trimRight(line[18..len(line)]))
+                }
+            }
+            None { break }
+        }
+    }
+    let acceptKey = ws.computeAcceptKey(&clientKey)
+    let resp = "HTTP/1.1 101 Switching Protocols\r\n" +
+        "Upgrade: websocket\r\n" +
+        "Connection: Upgrade\r\n" +
+        "Sec-WebSocket-Accept: " + acceptKey + "\r\n\r\n"
+    let _w0 = conn.writeStr(&resp)
+
+    // Read client's text frame
+    var rbuf = array(4096, byte(0))
+    let rn = match conn.read(mut &rbuf) {
+        Ok(k) { k }
+        Err(_) { return 0 }
+    }
+    match ws.decodeFrame(rbuf[0..rn]) {
+        Ok(opt) {
+            match opt {
+                Some(fr) {
+                    // Send a Ping first (client must auto-reply Pong!), then a fragmented text reply
+                    let pingFrame = ws.encodeServerFrame(ws.OP_PING, "hi-ping".bytes(), true)
+                    let _w1 = conn.write(&pingFrame)
+
+                    let part1 = ws.encodeServerFrame(ws.OP_TEXT, "echo:".bytes(), false)
+                    let part2 = ws.encodeServerFrame(ws.OP_CONT, &fr.payload, true)
+                    let _w2 = conn.write(&part1)
+                    let _w3 = conn.write(&part2)
+
+                    // Expect Pong from client
+                    let pn = match conn.read(mut &rbuf) {
+                        Ok(k) { k }
+                        Err(_) { 0 }
+                    }
+                    if pn > 0 {
+                        match ws.decodeFrame(rbuf[0..pn]) {
+                            Ok(popt) {
+                                match popt {
+                                    Some(pfr) {
+                                        if pfr.opcode == ws.OP_PONG && strFromBytes(&pfr.payload) == "hi-ping" {
+                                            let okPayload: []byte = [byte(1), byte(2), byte(3)]
+                                            let okBin = ws.encodeServerFrame(ws.OP_BINARY, &okPayload, true)
+                                            let _w4 = conn.write(&okBin)
+                                        }
+                                    }
+                                    None {}
+                                }
+                            }
+                            Err(_) {}
+                        }
+                    }
+                }
+                None {}
+            }
+        }
+        Err(_) {}
+    }
+    conn.close()
+    listener.close()
+    return 1
+}
+
+fn testWsLoopback() {
+    task.scope(fn(sc: mut &task.Scope) {
+        let listenerRes = net.listen("127.0.0.1:0")
+        if listenerRes.isErr() {
+            check(false, "loopback listen failed")
+            return
+        }
+        let listener = listenerRes.unwrap()
+        let addr = listener.localAddr()
+        let wsUrl = "ws://" + addr + "/chat"
+
+        sc.spawn(runLoopbackServer, listener)
+
+        let clientRes = ws.connect(&wsUrl, "https://app.lexweb.test")
+        if clientRes.isErr() {
+            check(false, "ws.connect loopback failed")
+            return
+        }
+        var client = clientRes.unwrap()
+        check(client.sendText("ping-hello").isOk(), "ws.sendText loopback")
+
+        // Client recv() should automatically reply to Ping with Pong and reassemble the 2 fragmented frames
+        match client.recv() {
+            Ok(msg) {
+                check(msg.opcode == ws.OP_TEXT && msg.text == "echo:ping-hello", "fragmented text reassembly: got " + msg.text)
+            }
+            Err(e) { check(false, "ws.recv text failed: " + e) }
+        }
+
+        // Server sends [1, 2, 3] binary ONLY if it received our valid auto-replied Pong!
+        let expectBin: []byte = [byte(1), byte(2), byte(3)]
+        match client.recv() {
+            Ok(msg2) {
+                check(msg2.opcode == ws.OP_BINARY && bytesEq(&msg2.data, &expectBin), "auto Ping->Pong verified by server")
+            }
+            Err(e) { check(false, "ws.recv binary after pong failed: " + e) }
+        }
+
+        check(client.close(1000, "done").isOk(), "ws.close clean")
+    })
+}
+
+fn testIndexedDbStorage() {
+    let path = "/tmp/lexweb_test_idb_storage.sqlite"
+    let _r1 = fs.remove(path); let _r2 = fs.remove(path + "-wal"); let _r3 = fs.remove(path + "-shm")
+    var st = storage.openStore(path).unwrap()
+    check(st.idbGetDbMeta("https://app.test", "mydb").isNone(), "idb meta initially absent")
+    check(st.idbPutDbMeta("https://app.test", "mydb", 1, "[{\"name\":\"notes\"}]").isOk(), "idbPutDbMeta ok")
+    check(st.idbPutRecord("https://app.test", "mydb", "notes", "k1", "{\"v\":1}").isOk(), "idbPutRecord k1")
+    check(st.idbPutRecord("https://app.test", "mydb", "notes", "k2", "{\"v\":2}").isOk(), "idbPutRecord k2")
+    check(st.idbPutRecord("https://other.test", "mydb", "notes", "k1", "{\"v\":99}").isOk(), "idbPutRecord origin isolation")
+    check(st.idbCountStore("https://app.test", "mydb", "notes") == 2, "idbCountStore == 2")
+    check(st.idbCountStore("https://other.test", "mydb", "notes") == 1, "idbCountStore origin isolated")
+
+    // Reopen from disk to verify SQLite WAL persistence
+    var st2 = storage.openStore(path).unwrap()
+    match st2.idbGetDbMeta("https://app.test", "mydb") {
+        Some(m) { check(m.version == 1 && strings.contains(&m.storesJson, "notes"), "idb meta persisted") }
+        None { check(false, "idb meta missing after reopen") }
+    }
+    match st2.idbGetRecord("https://app.test", "mydb", "notes", "k1") {
+        Some(v) { check(v == "{\"v\":1}", "idb record k1 persisted") }
+        None { check(false, "idb record k1 missing") }
+    }
+    let all = st2.idbGetAllRecords("https://app.test", "mydb", "notes")
+    check(len(all) == 2 && all[0].key == "k1" && all[1].key == "k2", "idbGetAllRecords ordered")
+    check(st2.idbDeleteRecord("https://app.test", "mydb", "notes", "k1").isOk(), "idbDeleteRecord ok")
+    check(st2.idbCountStore("https://app.test", "mydb", "notes") == 1, "idbCountStore == 1 after delete")
+    check(st2.idbClearStore("https://app.test", "mydb", "notes").isOk(), "idbClearStore ok")
+    check(st2.idbCountStore("https://app.test", "mydb", "notes") == 0, "idbCountStore == 0 after clear")
+    check(st2.idbDeleteDb("https://app.test", "mydb").isOk(), "idbDeleteDb ok")
+    check(st2.idbGetDbMeta("https://app.test", "mydb").isNone(), "idb meta gone after deleteDb")
+    check(st2.idbCountStore("https://other.test", "mydb", "notes") == 1, "other origin untouched after deleteDb")
+    let _c1 = fs.remove(path); let _c2 = fs.remove(path + "-wal"); let _c3 = fs.remove(path + "-shm")
+}
+
+fn testPersistentBookmarks() {
+    let path = "/tmp/lexweb_test_bm_" + time.monotonicNs().toStr() + ".sqlite"
+    let defs = [
+        storage.BookmarkEntry{title: "Wikipedia", url: "https://en.wikipedia.org"},
+        storage.BookmarkEntry{title: "BBC News", url: "https://www.bbc.com/news"}
+    ]
+    match storage.openStore(&path) {
+        Ok(s) {
+            var st = s
+            let seeded = st.seedBookmarksIfEmpty(&defs)
+            check(len(seeded) == 2 && seeded[0].title == "Wikipedia" && seeded[1].url == "https://www.bbc.com/news", "seeded 2 default bookmarks")
+            check(st.addBookmark(&"Reddit", &"https://www.reddit.com").isOk(), "addBookmark ok")
+            check(st.removeBookmark(&"https://en.wikipedia.org").isOk(), "removeBookmark ok")
+        }
+        Err(e) { check(false, "openStore bm failed: " + e); return }
+    }
+
+    // Reopen DB: changes persist and defaults are NOT re-seeded
+    match storage.openStore(&path) {
+        Ok(s) {
+            var st2 = s
+            let loaded = st2.seedBookmarksIfEmpty(&defs)
+            check(len(loaded) == 2 && loaded[0].title == "BBC News" && loaded[1].title == "Reddit", "reopened bookmarks preserved edits")
+            check(st2.removeBookmark(&"https://www.bbc.com/news").isOk(), "remove bbc")
+            check(st2.removeBookmark(&"https://www.reddit.com").isOk(), "remove reddit")
+            let afterAllRemoved = st2.seedBookmarksIfEmpty(&defs)
+            check(len(afterAllRemoved) == 0, "deleting all bookmarks stays empty across restart")
+            // Existing profile DB migration: bm_guardian_v1 adds The Guardian once, and never re-adds if deleted
+            let defsWithG = [
+                storage.BookmarkEntry{title: "Wikipedia", url: "https://en.wikipedia.org"},
+                storage.BookmarkEntry{title: "The Guardian", url: "https://www.theguardian.com/uk"}
+            ]
+            let migrated = st2.seedBookmarksIfEmpty(&defsWithG)
+            check(len(migrated) == 1 && migrated[0].title == "The Guardian" && migrated[0].url == "https://www.theguardian.com/uk",
+                  "bm_guardian_v1 migration adds The Guardian once to existing DB")
+            check(st2.removeBookmark(&"https://www.theguardian.com/uk").isOk(), "remove migrated Guardian bookmark")
+            let afterDelG = st2.seedBookmarksIfEmpty(&defsWithG)
+            check(len(afterDelG) == 0, "bm_guardian_v1 does not re-add The Guardian after user deletes it")
+        }
+        Err(e) { check(false, "reopen bm failed: " + e); return }
+    }
+    let _c1 = fs.remove(path); let _c2 = fs.remove(path + "-wal"); let _c3 = fs.remove(path + "-shm")
+    println("[bookmarks] persistent SQLite bookmarks & one-time default seeding OK")
+}
+
+fn testDataUriDecoding() {
+    // 1. Percent-encoded JavaScript data: URI
+    let d1 = net_broker.decodeDataUri("data:text/javascript,var%20x%3D42%3Bwindow.__ok%3Dx%3B").unwrap()
+    check(d1.contentType == "text/javascript", "data URI content-type text/javascript")
+    check(bytesEq(&d1.body, &strToBytes("var x=42;window.__ok=x;")), "data URI percent-decoded JS body")
+
+    // 2. Base64-encoded data: URI (with ASCII whitespace)
+    let d2 = net_broker.decodeDataUri("data:text/javascript;charset=utf-8;base64, dmFy IHggPSA0Mjs= ").unwrap()
+    check(d2.contentType == "text/javascript;charset=utf-8", "data URI base64 content-type preserved")
+    check(bytesEq(&d2.body, &strToBytes("var x = 42;")), "data URI base64 decoded JS body")
+
+    // 3. Default content-type per RFC 2397
+    let d3 = net_broker.decodeDataUri("data:,hello%20world").unwrap()
+    check(d3.contentType == "text/plain;charset=US-ASCII", "data URI default content-type")
+    check(bytesEq(&d3.body, &strToBytes("hello world")), "data URI default body")
+
+    // 4. Spec hardening: #fragment stripping, invalid base64 padding, missing semicolon, CR/LF in mediatype, size cap
+    let dFrag = net_broker.decodeDataUri("data:text/plain,hello%20world#frag").unwrap()
+    check(bytesEq(&dFrag.body, &strToBytes("hello world")), "data URI strips #fragment before decoding")
+    let dNoSemi = net_broker.decodeDataUri("data:base64,abc").unwrap()
+    check(bytesEq(&dNoSemi.body, &strToBytes("abc")), "data:base64, without semicolon is not base64")
+    check(net_broker.decodeDataUri("data:text/plain;base64,YQ=").isErr(), "invalid base64 padding (1 pad for 2 chars) rejected")
+    check(net_broker.decodeDataUri("data:text/plain;base64,YQ===").isErr(), "invalid base64 padding (3 pads) rejected")
+    check(net_broker.decodeDataUri("data:text/plain\r\nX-Inject:1,hi").isErr(), "CR/LF in data URI mediatype rejected")
+    var huge = "data:text/plain,"
+    let chunk64 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    for _i in 0..33000 { huge += chunk64 }
+    check(net_broker.decodeDataUri(&huge).isErr(), "data URI > 2 MiB rejected by MAX_DATA_URI_DECODED")
+
+    // 5. NetBroker.fetch() returns HTTP 200 with decoded roBody
+    var br = net_broker.newOfflineBroker(":memory:").unwrap()
+    let fr = br.fetch("data:text/javascript,window.__reddit%3D1%3B", "https://www.reddit.com", filter.RES_SCRIPT, "GET").unwrap()
+    check(fr.status == 200 && !fr.blocked, "NetBroker.fetch data: URI returns 200")
+    check(fr.contentType == "text/javascript", "NetBroker.fetch data: URI contentType")
+    let bodyCopy = fr.roBody.sliceCopy(0, fr.roBody.len())
+    check(bytesEq(&bodyCopy, &strToBytes("window.__reddit=1;")), "NetBroker.fetch data: URI roBody matches")
+    println("[data-uri] percent-encoding, base64, default MIME, 2 MiB cap, and NetBroker.fetch OK")
+}
+
+fn main() {
+    testFilterEngine()
+    testStorage()
+    testSubdomainSsoMigrationAndFormEncoding()
+    testHistoryAndFuzzy()
+    testPersistentBookmarks()
+    testIndexedDbStorage()
+    testWebSocket()
+    testDataUriDecoding()
+    if FAILURES > 0 {
+        println($"FAILED with {FAILURES} error(s)")
+        exit(1)
+    }
+    println("ALL NET CORE TESTS PASSED")
+}

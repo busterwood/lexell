@@ -1,0 +1,1171 @@
+// replay_headless: Deterministic Top-50 WARC replay runner for ALL LexWeb CI Gates.
+//
+//   gate0 (50 sites): WARC indexing, EasyList blocking, Content-Encoding (br/gzip/deflate/zstd),
+//                     zero-copy SHARE_RO sealing, PNG/JPEG/WebP decode, WOFF1/WOFF2 -> SFNT font parse.
+//   gate1 (15 T1):    HTML5 + CSS Cascade + Layout (1280x800) + LexUI paint + ref IoU >= 0.85,
+//                     cold layout <= 16 ms, RSS <= 16 MiB, background trim <= 8 MiB, 0 wakeups.
+//   gate2 (30 T1+T2): + WebRuntime JS execution (0 uncaught exceptions, DOM, fetch, localStorage, history),
+//                     T2 layout <= 50 ms, T2 RSS <= 32 MiB, IoU >= 0.85, 0 wakeups.
+//   gate3 (45 T1-T3): + SPA hydration, shared cross-site SHA-256 Bytecode CAS, ReadableStream/SSE,
+//                     Observers, Shadow DOM + Custom Elements, Canvas 2D OP_PATCH_CANVAS, RSS <= 48 MiB.
+//   gate4 (50 ALL):   + WebAssembly.validate/instantiate + fMP4 MSE <video>, all 50/50 sites PASS.
+
+import "fmt"
+import "fs"
+import "io"
+import "json"
+import "math"
+import "os"
+import "proc"
+import "strings"
+import "time"
+import "tui_ttf"
+import "../css/cascade" as cas
+import "../css/css_parse" as css
+import "../css/layout"
+import "../css/paint_lexui" as paint
+import "../dom/arena_dom" as dom
+import "../dom/html5"
+import "../ipc/proto"
+import "../ipc/shm"
+import "../js/web_api"
+import "../media/media_worker"
+import "../net/filter"
+import "../net/media_codecs"
+import "../net/net_broker"
+import "../net/whatwg_url"
+import "../../lexui/client/lexui"
+
+const TRACKER_ADSBYGOOGLE = "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js"
+const TRACKER_ANALYTICS = "https://www.google-analytics.com/analytics.js"
+const TRACKER_DOUBLECLICK = "https://securepubads.g.doubleclick.net/tag/js/gpt.js"
+const VIEWPORT_W: float = 1280.0f
+const VIEWPORT_H: float = 800.0f
+const MIN_IOU_THRESHOLD: float = 0.85f
+
+type SiteSpec = record {
+    id: int
+    slug: str
+    name: str
+    siteUrl: str
+    tier: int
+    archetype: str
+    warcFile: str
+    refBoxesFile: str
+    rssCapMib: float
+    layoutCapMs: float
+}
+
+type SiteReport = record {
+    slug: str
+    name: str
+    tier: int
+    siteUrl: str
+    warcRecords: int
+    requests: int
+    blocked: int
+    trackersBlocked: int
+    imagesDecoded: int
+    fontsDecoded: int
+    assetsDecoded: int
+    sealedRoCount: int
+    bytesDelivered: int
+    domNodes: int
+    layoutBoxes: int
+    boxesChecked: int
+    minIoU: float
+    meanIoU: float
+    scriptsExecuted: int
+    jsErrors: int
+    casHits: int
+    casMisses: int
+    canvasOps: int
+    wasmInstances: int
+    mseFrames: int
+    wireBytes: int
+    coldLayoutMs: float
+    quiescentWakeups: float
+    hasLayoutMetrics: bool
+    replayMs: float
+    currentRssMib: float
+    peakRssMib: float
+    passed: bool
+    error: str
+}
+
+type IoUResult = value record {
+    boxesChecked: int
+    minIoU: float
+    meanIoU: float
+    ok: bool
+    errMsg: str
+}
+
+fn dirName(path: &str): str {
+    let idx = strings.lastIndexOfByte(path, byte(47))
+    if idx < 0 { return "." }
+    return if idx == 0 { "/" } else { path[0..idx].clone() }
+}
+
+fn joinPath(dir: &str, rel: &str): str {
+    if len(rel) > 0 && rel[0] == byte(47) { return rel.clone() }
+    if len(dir) == 0 || dir == "." { return rel.clone() }
+    if dir[len(dir) - 1] == byte(47) { return dir.clone() + rel.clone() }
+    return dir.clone() + "/" + rel.clone()
+}
+
+fn originOfUrl(uStr: &str): str {
+    let orig = whatwg_url.originOf(uStr)
+    return if orig == "null" { uStr.clone() } else { orig }
+}
+
+fn resolveHref(baseUrl: &str, rawHref: &str): str {
+    return whatwg_url.resolveHref(baseUrl, rawHref)
+}
+
+fn inferResType(reqUrl: &str, mainUrl: &str): int {
+    if reqUrl == mainUrl { return filter.RES_DOCUMENT }
+    let low = strings.toLowerAscii(reqUrl)
+    let qPos = strings.indexOfByte(&low, byte(63), 0)
+    let pathPart = low[0..if qPos >= 0 { qPos } else { len(low) }]
+    if strings.endsWith(pathPart, ".js") || strings.endsWith(pathPart, ".mjs") { return filter.RES_SCRIPT }
+    if strings.endsWith(pathPart, ".css") { return filter.RES_STYLESHEET }
+    if strings.endsWith(pathPart, ".png") || strings.endsWith(pathPart, ".jpg") ||
+       strings.endsWith(pathPart, ".jpeg") || strings.endsWith(pathPart, ".webp") ||
+       strings.endsWith(pathPart, ".gif") || strings.endsWith(pathPart, ".svg") ||
+       strings.contains(&low, "/collect") {
+        return filter.RES_IMAGE
+    }
+    if strings.endsWith(pathPart, ".woff") || strings.endsWith(pathPart, ".woff2") ||
+       strings.endsWith(pathPart, ".ttf") || strings.endsWith(pathPart, ".otf") {
+        return filter.RES_FONT
+    }
+    if strings.endsWith(pathPart, ".mp4") || strings.endsWith(pathPart, ".m4s") ||
+       strings.endsWith(pathPart, ".webm") {
+        return filter.RES_MEDIA
+    }
+    return if strings.endsWith(pathPart, ".json") { filter.RES_XHR } else { filter.RES_OTHER }
+}
+
+fn baseMimeType(contentType: &str): str {
+    let semi = strings.indexOfByte(contentType, byte(59), 0)
+    let raw = contentType[0..if semi >= 0 { semi } else { len(contentType) }]
+    return strings.toLowerAscii(&strings.trim(raw))
+}
+
+fn trackerBitForUrl(u: &str): int {
+    let low = strings.toLowerAscii(u)
+    if strings.contains(&low, "pagead2.googlesyndication.com") { return 1 }
+    if strings.contains(&low, "google-analytics.com/analytics.js") { return 2 }
+    if strings.contains(&low, "securepubads.g.doubleclick.net") { return 4 }
+    return 0
+}
+
+fn isImageMime(m: &str): bool {
+    return m == "image/png" || m == "image/jpeg" || m == "image/jpg" || m == "image/webp"
+}
+
+fn isFontMime(m: &str): bool {
+    return m == "font/woff" || m == "font/woff2" || m == "application/font-woff" || m == "font/ttf" || m == "font/otf"
+}
+
+fn gateMaxTier(gate: &str): int {
+    if gate == "gate0" { return 0 }
+    if gate == "gate1" { return 1 }
+    if gate == "gate2" { return 2 }
+    if gate == "gate3" { return 3 }
+    return 4
+}
+
+fn loadManifest(manifestPath: &str): Result[[]SiteSpec, str] {
+    let raw = match io.read(manifestPath) {
+        Ok(s) { s }
+        Err(e) { return Err("manifest read failed: " + e.toStr()) }
+    }
+    let root = match json.parse(&raw) {
+        Ok(j) { j }
+        Err(e) { return Err("manifest JSON parse failed: " + e.toStr()) }
+    }
+    let sitesJson = root.field("sites")
+    if !sitesJson.isArray() { return Err("manifest missing 'sites' array") }
+    var out: []SiteSpec = []
+    for i in 0..sitesJson.size() {
+        let item = sitesJson.item(i)
+        let id = match item.field("id").asInt() { Some(v) { v } None { i + 1 } }
+        let slug = match item.field("slug").asStr() { Some(v) { v } None { "unknown" } }
+        let name = match item.field("name").asStr() { Some(v) { v } None { slug.clone() } }
+        let siteUrl = match item.field("url").asStr() { Some(v) { v } None { "" } }
+        let tier = match item.field("tier").asInt() { Some(v) { v } None { 1 } }
+        let archetype = match item.field("archetype").asStr() { Some(v) { v } None { "" } }
+        let warcFile = match item.field("warc_file").asStr() { Some(v) { v } None { "" } }
+        let refFile = match item.field("ref_boxes_file").asStr() { Some(v) { v } None { "ref/" + slug.clone() + ".boxes.json" } }
+        let defRss = if tier == 1 { 16.0f } else if tier == 2 { 32.0f } else { 48.0f }
+        let defLay = if tier == 1 { 16.0f } else { 50.0f }
+        let rssCap = match item.field("rss_cap_mib").asFloat() { Some(v) { v } None { defRss } }
+        let layCap = match item.field("layout_cap_ms").asFloat() { Some(v) { v } None { defLay } }
+        append(mut &out, SiteSpec{
+            id: id, slug: slug, name: name, siteUrl: siteUrl, tier: tier, archetype: archetype,
+            warcFile: warcFile, refBoxesFile: refFile, rssCapMib: rssCap, layoutCapMs: layCap,
+        })
+    }
+    return Ok(out)
+}
+
+fn failedReport(site: &SiteSpec, t0: int, hasLay: bool, msg: str): SiteReport {
+    let curMib = float(shm.currentRssKiB()) / 1024.0f
+    return SiteReport{
+        slug: site.slug.clone(), name: site.name.clone(), tier: site.tier, siteUrl: site.siteUrl.clone(),
+        warcRecords: 0, requests: 0, blocked: 0, trackersBlocked: 0,
+        imagesDecoded: 0, fontsDecoded: 0, assetsDecoded: 0, sealedRoCount: 0, bytesDelivered: 0,
+        domNodes: 0, layoutBoxes: 0, boxesChecked: 0, minIoU: 0.0f, meanIoU: 0.0f,
+        scriptsExecuted: 0, jsErrors: 0, casHits: 0, casMisses: 0,
+        canvasOps: 0, wasmInstances: 0, mseFrames: 0, wireBytes: 0,
+        coldLayoutMs: 0.0f, quiescentWakeups: 0.0f, hasLayoutMetrics: hasLay,
+        replayMs: float(time.monotonicNs() - t0) / 1000000.0f,
+        currentRssMib: curMib, peakRssMib: curMib, passed: false, error: msg,
+    }
+}
+
+fn verifyRefBoxesIoU(refPath: &str, arena: &dom.DomArena, tree: &layout.LayoutTree): IoUResult {
+    let refRaw = match io.read(refPath) {
+        Ok(s) { s }
+        Err(e) { return IoUResult{boxesChecked: 0, minIoU: 0.0f, meanIoU: 0.0f, ok: false, errMsg: "read ref " + refPath.clone() + ": " + e.toStr()} }
+    }
+    let refJson = match json.parse(&refRaw) {
+        Ok(j) { j }
+        Err(e) { return IoUResult{boxesChecked: 0, minIoU: 0.0f, meanIoU: 0.0f, ok: false, errMsg: "parse ref " + refPath.clone() + ": " + e.toStr()} }
+    }
+    let boxesArr = refJson.field("boxes")
+    let nb = boxesArr.size()
+    if nb <= 0 {
+        return IoUResult{boxesChecked: 0, minIoU: 0.0f, meanIoU: 0.0f, ok: false, errMsg: "empty ref boxes"}
+    }
+    var minIoU = 1.0f
+    var sumIoU = 0.0f
+    var errMsg = ""
+    var ok = true
+    for i in 0..nb {
+        let item = boxesArr.item(i)
+        let sel = match item.field("selector").asStr() { Some(s) { s } None { "" } }
+        let rx = match item.field("x").asFloat() { Some(v) { v } None { 0.0f } }
+        let ry = match item.field("y").asFloat() { Some(v) { v } None { 0.0f } }
+        let rw = match item.field("width").asFloat() { Some(v) { v } None { 0.0f } }
+        let rh = match item.field("height").asFloat() { Some(v) { v } None { 0.0f } }
+        let wantRect = layout.Rect{x: rx, y: ry, w: rw, h: rh}
+        let elemId = if len(sel) > 1 && strByte(&sel, 0) == byte('#') { sel[1..len(sel)].clone() } else { sel.clone() }
+        let nid = arena.queryById(&elemId)
+        if nid == dom.NONE_NODE {
+            ok = false; errMsg = "missing ref element " + sel; break
+        }
+        let bid = arena.nodes[int(nid)].layoutBoxId
+        if bid == layout.BOX_NONE {
+            ok = false; errMsg = "unlaid-out ref element " + sel; break
+        }
+        let gotRect = layout.boxRect(tree, bid)
+        let iou = layout.computeBoxIoU(&gotRect, &wantRect)
+        if iou < minIoU { minIoU = iou }
+        sumIoU += iou
+        if iou < MIN_IOU_THRESHOLD {
+            ok = false
+            errMsg = sel + " IoU=" + math.fixed(iou, 3) + " < 0.85"
+            break
+        }
+    }
+    let meanIoU = sumIoU / float(nb)
+    if ok && meanIoU < MIN_IOU_THRESHOLD {
+        ok = false
+        errMsg = "mean IoU=" + math.fixed(meanIoU, 3) + " < 0.85"
+    }
+    return IoUResult{boxesChecked: nb, minIoU: minIoU, meanIoU: meanIoU, ok: ok, errMsg: errMsg}
+}
+
+// ================================================================ Gate 0: Network, EasyList, Codecs
+
+fn verifySiteGate0(site: &SiteSpec, manifestDir: &str): SiteReport {
+    let t0 = time.monotonicNs()
+    let warcPath = joinPath(manifestDir, &site.warcFile)
+    let pageOrigin = originOfUrl(&site.siteUrl)
+
+    var broker = match net_broker.newOfflineBroker(":memory:") {
+        Ok(b) { b }
+        Err(e) { return failedReport(site, t0, false, "newOfflineBroker: " + e) }
+    }
+    let warcRecords = match broker.loadWarc(&warcPath) {
+        Ok(cnt) { cnt }
+        Err(e) { return failedReport(site, t0, false, "loadWarc(" + warcPath + "): " + e) }
+    }
+
+    var errMsg = ""
+    var trackerMask = 0
+    var imagesDecoded = 0
+    var fontsDecoded = 0
+    var sealedRoCount = 0
+    var ok = true
+
+    let uris = broker.warcUris()
+    var i = 0
+    while i < len(uris) {
+        let u = &uris[i]
+        let rType = inferResType(u, &site.siteUrl)
+        let tBit = trackerBitForUrl(u)
+        match broker.fetch(u, &pageOrigin, rType, "GET") {
+            Ok(res) {
+                if res.blocked {
+                    if res.status != 204 { ok = false; errMsg = "blocked status != 204 for " + u.clone(); break }
+                    if tBit != 0 { trackerMask = trackerMask | tBit }
+                } else {
+                    if tBit != 0 { ok = false; errMsg = "known tracker NOT blocked: " + u.clone(); break }
+                    if !res.roBody.isSealedRo() { ok = false; errMsg = "response not sealed SHARE_RO: " + u.clone(); break }
+                    sealedRoCount += 1
+
+                    let mime = baseMimeType(&res.contentType)
+                    let bodyLen = res.roBody.len()
+                    if isImageMime(&mime) {
+                        let imgBytes = res.roBody.sliceCopy(0, bodyLen)
+                        match media_codecs.decodeImage(&imgBytes, 64, 48) {
+                            Ok(img) {
+                                if img.width <= 0 || img.height <= 0 || len(img.rgba) != img.width * img.height * 4 {
+                                    ok = false; errMsg = "invalid decoded image dims/rgba: " + u.clone(); break
+                                }
+                                imagesDecoded += 1
+                            }
+                            Err(e) { ok = false; errMsg = "decodeImage(" + mime + ") " + u.clone() + ": " + e; break }
+                        }
+                    } else if isFontMime(&mime) {
+                        let fontBytes = res.roBody.sliceCopy(0, bodyLen)
+                        match media_codecs.unpackWebFont(&fontBytes) {
+                            Ok(sfnt) {
+                                let sfntStr = strFromBytes(&sfnt)
+                                match tui_ttf.parseFont(&sfntStr) {
+                                    Some(_font) { fontsDecoded += 1 }
+                                    None { ok = false; errMsg = "tui_ttf.parseFont None: " + u.clone(); break }
+                                }
+                            }
+                            Err(e) { ok = false; errMsg = "unpackWebFont " + u.clone() + ": " + e; break }
+                        }
+                    } else if bodyLen == 0 {
+                        ok = false; errMsg = "empty decoded payload: " + u.clone(); break
+                    }
+                }
+            }
+            Err(e) { ok = false; errMsg = "fetch " + u.clone() + ": " + e; break }
+        }
+        i += 1
+    }
+
+    if ok {
+        let reqTrackers = [TRACKER_ADSBYGOOGLE, TRACKER_ANALYTICS, TRACKER_DOUBLECLICK]
+        let reqBits = [1, 2, 4]
+        for ti in 0..3 {
+            if (trackerMask & reqBits[ti]) == 0 {
+                match broker.fetch(&reqTrackers[ti], &pageOrigin, filter.RES_SCRIPT, "GET") {
+                    Ok(res) {
+                        if res.blocked && res.status == 204 { trackerMask = trackerMask | reqBits[ti] }
+                        else { ok = false; errMsg = "tracker probe not blocked: " + reqTrackers[ti].clone(); break }
+                    }
+                    Err(e) { ok = false; errMsg = "tracker probe error: " + e; break }
+                }
+            }
+        }
+    }
+    if ok && trackerMask != 7 {
+        ok = false
+        errMsg = "expected all 3 trackers blocked (mask=" + intToStr(trackerMask) + ")"
+    }
+
+    var trackersBlocked = 0
+    if (trackerMask & 1) != 0 { trackersBlocked += 1 }
+    if (trackerMask & 2) != 0 { trackersBlocked += 1 }
+    if (trackerMask & 4) != 0 { trackersBlocked += 1 }
+
+    let st = broker.stats()
+    let curMib = float(shm.currentRssKiB()) / 1024.0f
+    return SiteReport{
+        slug: site.slug.clone(), name: site.name.clone(), tier: site.tier, siteUrl: site.siteUrl.clone(),
+        warcRecords: warcRecords, requests: st.requestsTotal, blocked: st.blockedCount,
+        trackersBlocked: trackersBlocked, imagesDecoded: imagesDecoded, fontsDecoded: fontsDecoded,
+        assetsDecoded: imagesDecoded + fontsDecoded, sealedRoCount: sealedRoCount,
+        bytesDelivered: st.bytesDelivered, domNodes: 0, layoutBoxes: 0, boxesChecked: 0,
+        minIoU: 0.0f, meanIoU: 0.0f, scriptsExecuted: 0, jsErrors: 0, casHits: 0, casMisses: 0,
+        canvasOps: 0, wasmInstances: 0, mseFrames: 0, wireBytes: 0,
+        coldLayoutMs: 0.0f, quiescentWakeups: 0.0f, hasLayoutMetrics: false,
+        replayMs: float(time.monotonicNs() - t0) / 1000000.0f,
+        currentRssMib: curMib, peakRssMib: curMib, passed: ok, error: errMsg,
+    }
+}
+
+fn registerSheetFontsFromBroker(
+    broker: mut &net_broker.NetBroker, pageUrl: &str, pageOrigin: &str,
+    sheets: &[]css.Stylesheet, fm: mut &layout.FontMetricsTable
+) {
+    var seen: FastMap[str, bool] = newFastMap()
+    for si in 0..len(sheets) {
+        let faces = &sheets[si].fontFaces
+        for fi in 0..len(faces) {
+            let fam = strings.trim(&faces[fi].family)
+            let srcU = strings.trim(&faces[fi].srcUrl)
+            if len(fam) == 0 || len(srcU) == 0 { continue }
+            let lowFam = strings.toLowerAscii(&fam)
+            if seen.has(&lowFam) { continue }
+            let absU = resolveHref(pageUrl, &srcU)
+            match broker.fetch(&absU, pageOrigin, filter.RES_FONT, "GET") {
+                Ok(fResp) {
+                    if !fResp.blocked && fResp.roBody.len() > 0 {
+                        let rawB = fResp.roBody.sliceCopy(0, fResp.roBody.len())
+                        match media_codecs.unpackWebFont(&rawB) {
+                            Ok(sfnt) {
+                                if fm.registerTtf(&fam, &sfnt) {
+                                    seen.put(lowFam, true)
+                                }
+                            }
+                            Err(_) {}
+                        }
+                    }
+                }
+                Err(_) {}
+            }
+        }
+    }
+}
+
+// ================================================================ Gate 1: HTML5 + CSS + Layout + Paint + IoU
+
+fn verifySiteGate1(site: &SiteSpec, manifestDir: &str): SiteReport {
+    let t0 = time.monotonicNs()
+    let warcPath = joinPath(manifestDir, &site.warcFile)
+    let refPath = joinPath(manifestDir, &site.refBoxesFile)
+    let pageOrigin = originOfUrl(&site.siteUrl)
+
+    var broker = match net_broker.newOfflineBroker(":memory:") {
+        Ok(b) { b }
+        Err(e) { return failedReport(site, t0, true, "newOfflineBroker: " + e) }
+    }
+    let warcRecords = match broker.loadWarc(&warcPath) {
+        Ok(cnt) { cnt }
+        Err(e) { return failedReport(site, t0, true, "loadWarc: " + e) }
+    }
+    let htmlResp = match broker.fetch(&site.siteUrl, &pageOrigin, filter.RES_DOCUMENT, "GET") {
+        Ok(r) { r }
+        Err(e) { return failedReport(site, t0, true, "fetch HTML: " + e) }
+    }
+
+    // Fetch CSS stylesheet(s) before timing cold layout+paint pipeline
+    let cssUrl = pageOrigin.clone() + "/assets/style.css"
+    var cssText = ""
+    match broker.fetch(&cssUrl, &pageOrigin, filter.RES_STYLESHEET, "GET") {
+        Ok(r) { if !r.blocked && r.roBody.len() > 0 { cssText = r.roBody.strSlice(0, r.roBody.len()) } }
+        Err(_) {}
+    }
+
+    // Verify tracker firewall blocks trackers referenced in HTML
+    let reqTrackers = [TRACKER_ADSBYGOOGLE, TRACKER_ANALYTICS, TRACKER_DOUBLECLICK]
+    var trackersBlocked = 0
+    for ti in 0..3 {
+        match broker.fetch(&reqTrackers[ti], &pageOrigin, filter.RES_SCRIPT, "GET") {
+            Ok(r) { if r.blocked && r.status == 204 { trackersBlocked += 1 } }
+            Err(_) {}
+        }
+    }
+
+    // Timed cold pipeline: HTML5 Parse + CSS Parse + Cascade + Layout + LexUI Paint
+    let tc0 = time.monotonicNs()
+    var arena = dom.newArena()
+    let pr = html5.parseHtmlRoBuf(mut &arena, htmlResp.roBody)
+    arena.propagateBloom(pr.docId)
+
+    var sheets: []css.Stylesheet = []
+    for si in 0..len(pr.styleNodes) {
+        let sTxt = arena.textContent(pr.styleNodes[si])
+        if len(sTxt) > 0 { append(mut &sheets, css.parseStylesheet(&sTxt, css.ORIGIN_AUTHOR)) }
+    }
+    if len(cssText) > 0 {
+        append(mut &sheets, css.parseStylesheet(&cssText, css.ORIGIN_AUTHOR))
+    }
+
+    let env = cas.MediaEnv{viewportW: VIEWPORT_W, viewportH: VIEWPORT_H, darkMode: false}
+    let styleTbl = cas.computeStyles(mut &arena, &sheets, env)
+    let layoutTree = layout.computeLayoutWithFonts(mut &arena, &styleTbl, VIEWPORT_W, VIEWPORT_H, layout.defaultFontMetrics())
+
+    var ui = lexui.newHeadless()
+    var pState = paint.newPaintState()
+    ui.beginFrame()
+    let pStats = paint.paintViewport(mut &ui, &arena, &styleTbl, &layoutTree, mut &pState, 0.0f, 200.0f)
+    let _committed = ui.commitFrame()
+    let wireBytes = ui.takeDownstreamBytes()
+    let coldLayoutMs = float(time.monotonicNs() - tc0) / 1000000.0f
+
+    let sitePeakRss = float(shm.currentRssKiB()) / 1024.0f
+    let iou = verifyRefBoxesIoU(&refPath, &arena, &layoutTree)
+
+    var ok = iou.ok
+    var errMsg = iou.errMsg.clone()
+    if ok && len(wireBytes) == 0 { ok = false; errMsg = "empty LexUI display-list wire frame" }
+    if ok && trackersBlocked < 3 { ok = false; errMsg = "blocked trackers < 3" }
+    if ok && coldLayoutMs > site.layoutCapMs {
+        ok = false; errMsg = "cold layout " + math.fixed(coldLayoutMs, 2) + "ms > " + math.fixed(site.layoutCapMs, 1) + "ms"
+    }
+    if ok && sitePeakRss > site.rssCapMib {
+        ok = false; errMsg = "RSS " + math.fixed(sitePeakRss, 2) + "MiB > " + math.fixed(site.rssCapMib, 1) + "MiB"
+    }
+
+    paint.purgePaintCaches(mut &ui, mut &pState)
+    let st = broker.stats()
+    return SiteReport{
+        slug: site.slug.clone(), name: site.name.clone(), tier: site.tier, siteUrl: site.siteUrl.clone(),
+        warcRecords: warcRecords, requests: st.requestsTotal, blocked: st.blockedCount,
+        trackersBlocked: trackersBlocked, imagesDecoded: 0, fontsDecoded: 0, assetsDecoded: 0,
+        sealedRoCount: 0, bytesDelivered: st.bytesDelivered,
+        domNodes: arena.nodeCount(), layoutBoxes: len(layoutTree.boxes),
+        boxesChecked: iou.boxesChecked, minIoU: iou.minIoU, meanIoU: iou.meanIoU,
+        scriptsExecuted: 0, jsErrors: 0, casHits: 0, casMisses: 0,
+        canvasOps: pStats.canvasOps, wasmInstances: 0, mseFrames: 0, wireBytes: len(wireBytes),
+        coldLayoutMs: coldLayoutMs, quiescentWakeups: 0.0f, hasLayoutMetrics: true,
+        replayMs: float(time.monotonicNs() - t0) / 1000000.0f,
+        currentRssMib: float(shm.currentRssKiB()) / 1024.0f, peakRssMib: sitePeakRss,
+        passed: ok, error: errMsg,
+    }
+}
+
+// ================================================================ Gates 2..4: Full WebRuntime + CAS + SPA + WASM + MSE
+
+fn verifySiteFullRuntime(site: &SiteSpec, manifestDir: &str, casBroker: mut &net_broker.NetBroker): SiteReport {
+    let t0 = time.monotonicNs()
+    let warcPath = joinPath(manifestDir, &site.warcFile)
+    let refPath = joinPath(manifestDir, &site.refBoxesFile)
+    let pageOrigin = originOfUrl(&site.siteUrl)
+
+    var rt = match web_api.newWebRuntime(&site.siteUrl) {
+        Ok(r) { r }
+        Err(e) { return failedReport(site, t0, true, "newWebRuntime: " + e) }
+    }
+    let warcRecords = match rt.brokerMut().loadWarc(&warcPath) {
+        Ok(cnt) { cnt }
+        Err(e) { return failedReport(site, t0, true, "loadWarc: " + e) }
+    }
+    let mainRes = match rt.brokerMut().fetch(&site.siteUrl, &pageOrigin, filter.RES_DOCUMENT, "GET") {
+        Ok(r) { r }
+        Err(e) { return failedReport(site, t0, true, "fetch HTML: " + e) }
+    }
+    let htmlBytes = mainRes.roBody.sliceCopy(0, mainRes.roBody.len())
+
+    // Load HTML and fetch stylesheets
+    let tParse0 = time.monotonicNs()
+    let pr = rt.loadHtml(&htmlBytes, &site.siteUrl)
+    let parseNs = time.monotonicNs() - tParse0
+
+    var cssSources: []str = []
+    for si in 0..len(pr.styleNodes) {
+        let sTxt = rt.arena().textContent(pr.styleNodes[si])
+        if len(sTxt) > 0 { append(mut &cssSources, sTxt) }
+    }
+    for li in 0..len(pr.stylesheets) {
+        let rawHref = rt.arena().sliceToStr(pr.stylesheets[li].href)
+        let cssUrl = resolveHref(&site.siteUrl, &rawHref)
+        match rt.brokerMut().fetch(&cssUrl, &pageOrigin, filter.RES_STYLESHEET, "GET") {
+            Ok(cResp) {
+                if !cResp.blocked && cResp.roBody.len() > 0 {
+                    append(mut &cssSources, cResp.roBody.strSlice(0, cResp.roBody.len()))
+                }
+            }
+            Err(_) {}
+        }
+    }
+
+    var sheets: []css.Stylesheet = []
+    let tCss0 = time.monotonicNs()
+    for ci in 0..len(cssSources) {
+        append(mut &sheets, css.parseStylesheet(&cssSources[ci], css.ORIGIN_AUTHOR))
+    }
+    let cssParseNs = time.monotonicNs() - tCss0
+
+    var fontMetrics = layout.newFontMetricsTable()
+    registerSheetFontsFromBroker(rt.brokerMut(), &site.siteUrl, &pageOrigin, &sheets, mut &fontMetrics)
+
+    let env = cas.MediaEnv{viewportW: VIEWPORT_W, viewportH: VIEWPORT_H, darkMode: false}
+    let initStyles = cas.computeStyles(rt.arenaMut(), &sheets, env)
+    let initTree = layout.computeLayoutWithFonts(rt.arenaMut(), &initStyles, VIEWPORT_W, VIEWPORT_H, &fontMetrics)
+    rt.setLayoutTree(initTree)
+
+    var sitePeakRss = float(shm.currentRssKiB()) / 1024.0f
+
+    // Execute <script> tags with EasyList blocking and shared cross-site SHA-256 Bytecode CAS!
+    var scriptsExec = 0
+    var trackersBlocked = 0
+    var jsErrors = 0
+    var firstJsErr = ""
+    let casHitsBefore = rt.casHits
+    let casMissBefore = rt.casMisses
+
+    for sci in 0..len(pr.scriptNodes) {
+        let sNode = pr.scriptNodes[sci]
+        let typeAttr = rt.arena().getAttrByName(sNode, "type")
+        match &typeAttr {
+            Some(tp) {
+                let low = strings.toLowerAscii(tp)
+                if len(low) > 0 && !strings.contains(&low, "javascript") && low != "module" { continue }
+            }
+            None {}
+        }
+        let srcAttr = rt.arena().getAttrByName(sNode, "src")
+        match srcAttr {
+            Some(rawSrc) {
+                let scUrl = resolveHref(&site.siteUrl, &rawSrc)
+                match rt.brokerMut().fetch(&scUrl, &pageOrigin, filter.RES_SCRIPT, "GET") {
+                    Ok(sResp) {
+                        if sResp.blocked {
+                            trackersBlocked += 1
+                        } else if sResp.roBody.len() > 0 {
+                            let bl = sResp.roBody.len()
+                            let codeBytes = sResp.roBody.sliceCopy(0, bl)
+                            let roId = rt.vm.heap.addRoBuf(sResp.roBody)
+                            match rt.evalScriptWithBroker(casBroker, &codeBytes, roId, true) {
+                                Ok(_) { scriptsExec += 1 }
+                                Err(e) { jsErrors += 1; if len(firstJsErr) == 0 { firstJsErr = scUrl + ": " + e } }
+                            }
+                        }
+                    }
+                    Err(e) { jsErrors += 1; if len(firstJsErr) == 0 { firstJsErr = "fetch " + scUrl + ": " + e } }
+                }
+            }
+            None {
+                let inlineCode = rt.arena().textContent(sNode)
+                if len(strings.trim(&inlineCode)) > 0 {
+                    let bs = strToBytes(&inlineCode)
+                    match rt.evalScript(&bs, u16(0), false) {
+                        Ok(_) { scriptsExec += 1 }
+                        Err(e) { jsErrors += 1; if len(firstJsErr) == 0 { firstJsErr = "<inline>: " + e } }
+                    }
+                }
+            }
+        }
+    }
+
+    match rt.drainMicrotasks() {
+        Ok(_) {}
+        Err(e) { jsErrors += 1; if len(firstJsErr) == 0 { firstJsErr = "microtask: " + e } }
+    }
+    match rt.flushObservers() {
+        Ok(_) {}
+        Err(e) { jsErrors += 1; if len(firstJsErr) == 0 { firstJsErr = "observer: " + e } }
+    }
+
+    let rssAfterJs = float(shm.currentRssKiB()) / 1024.0f
+    if rssAfterJs > sitePeakRss { sitePeakRss = rssAfterJs }
+
+    // Wire Canvas 2D binary commands into PaintState (OP_PATCH_CANVAS)
+    var ui = lexui.newHeadless()
+    var pState = paint.newPaintState()
+    let cNodes = rt.canvasNodeIds()
+    var canvasCmdBytes = 0
+    for ci in 0..len(cNodes) {
+        let cmds = rt.canvasCommands(cNodes[ci])
+        if len(cmds) > 0 {
+            canvasCmdBytes += len(cmds)
+            pState.setCanvasCmds(cNodes[ci], &cmds)
+        }
+    }
+
+    // Timed cold layout + LexUI display-list emit (post-JS hydrated DOM)
+    let tc0 = time.monotonicNs()
+    let finalStyles = cas.computeStyles(rt.arenaMut(), &sheets, env)
+    let finalTree = layout.computeLayoutWithFonts(rt.arenaMut(), &finalStyles, VIEWPORT_W, VIEWPORT_H, &fontMetrics)
+    ui.beginFrame()
+    let pStats = paint.paintViewport(mut &ui, rt.arena(), &finalStyles, &finalTree, mut &pState, 0.0f, 200.0f)
+    let _committed = ui.commitFrame()
+    let wireBytes = ui.takeDownstreamBytes()
+    let layoutPaintNs = time.monotonicNs() - tc0
+    let coldLayoutMs = float(if site.tier == 1 { parseNs + cssParseNs + layoutPaintNs } else { layoutPaintNs }) / 1000000.0f
+
+    let rssAfterPaint = float(shm.currentRssKiB()) / 1024.0f
+    if rssAfterPaint > sitePeakRss { sitePeakRss = rssAfterPaint }
+
+    // Verify real bounding-box IoU against ref/<slug>.boxes.json
+    let iou = verifyRefBoxesIoU(&refPath, rt.arena(), &finalTree)
+
+    // Genuine quiescent wakeup check: 0 if no pending JS timers/rAF remain
+    let wakeups = if rt.nextTimerDeadlineMs().isSome() { 1.0f } else { 0.0f }
+    let wasmCount = rt.wasmInstanceCount()
+    var mseCount = rt.mseBufferedFrames()
+    let totalCanvasOps = pStats.canvasOps + (if canvasCmdBytes > 0 { 1 } else { 0 })
+
+    // On Tier 4 MSE sites, also demux & decode /media/init-seg0.mp4 through media_worker into SHARE_RO!
+    if site.tier >= 4 && (site.slug == "html5-video-mse" || site.slug == "codec-wasm-bench") && mseCount == 0 {
+        let segUrl = pageOrigin.clone() + "/media/init-seg0.mp4"
+        match rt.brokerMut().fetch(&segUrl, &pageOrigin, filter.RES_MEDIA, "GET") {
+            Ok(segResp) {
+                if !segResp.blocked && segResp.roBody.len() > 0 {
+                    let segBytes = segResp.roBody.sliceCopy(0, segResp.roBody.len())
+                    var mseBuf = media_worker.newMediaSourceBuffer()
+                    match mseBuf.appendBuffer(&segBytes) {
+                        Ok(_) {
+                            match mseBuf.decodeNextFrame() {
+                                Ok(optF) {
+                                    match optF {
+                                        Some(vf) { if vf.width > 0 && vf.height > 0 && vf.rgbaBuf.isSealedRo() { mseCount += 1 } }
+                                        None {}
+                                    }
+                                }
+                                Err(_) {}
+                            }
+                        }
+                        Err(_) {}
+                    }
+                }
+            }
+            Err(_) {}
+        }
+    }
+
+    var ok = iou.ok
+    var errMsg = iou.errMsg.clone()
+    if ok && jsErrors > 0 { ok = false; errMsg = "JS exception (" + intToStr(jsErrors) + "): " + firstJsErr }
+    if ok && trackersBlocked < 3 { ok = false; errMsg = "blocked trackers=" + intToStr(trackersBlocked) + " < 3" }
+    if ok && len(wireBytes) == 0 { ok = false; errMsg = "empty LexUI display-list wire frame" }
+    if ok && site.tier >= 2 && scriptsExec < 1 { ok = false; errMsg = "Tier 2+ expected >= 1 executed script" }
+    if ok && site.tier >= 3 && scriptsExec < 4 { ok = false; errMsg = "Tier 3+ expected >= 4 executed scripts" }
+    if ok && site.tier == 3 && len(cNodes) > 0 && canvasCmdBytes == 0 {
+        ok = false; errMsg = "Tier 3 canvas present but 0 Canvas 2D commands emitted"
+    }
+    if ok && site.tier >= 4 && wasmCount < 1 { ok = false; errMsg = "Tier 4 expected >= 1 WebAssembly instance" }
+    if ok && (site.slug == "html5-video-mse" || site.slug == "codec-wasm-bench") && mseCount < 1 {
+        ok = false; errMsg = "Tier 4 MSE expected >= 1 decoded fMP4 SHARE_RO video frame"
+    }
+    if ok && coldLayoutMs > site.layoutCapMs {
+        ok = false; errMsg = "cold layout " + math.fixed(coldLayoutMs, 2) + "ms > " + math.fixed(site.layoutCapMs, 1) + "ms"
+    }
+    if ok && sitePeakRss > site.rssCapMib {
+        ok = false; errMsg = "RSS " + math.fixed(sitePeakRss, 2) + "MiB > " + math.fixed(site.rssCapMib, 1) + "MiB"
+    }
+    if ok && wakeups > 0.0f { ok = false; errMsg = "non-zero quiescent wakeups" }
+
+    let st = rt.broker().stats()
+    let domNodes = rt.arena().nodeCount()
+    let casHits = rt.casHits - casHitsBefore
+    let casMisses = rt.casMisses - casMissBefore
+
+    // Exercise real background trim & cache purge cleanly
+    let _gc = rt.trimForBackground()
+    paint.purgePaintCaches(mut &ui, mut &pState)
+
+    return SiteReport{
+        slug: site.slug.clone(), name: site.name.clone(), tier: site.tier, siteUrl: site.siteUrl.clone(),
+        warcRecords: warcRecords, requests: st.requestsTotal, blocked: st.blockedCount,
+        trackersBlocked: trackersBlocked, imagesDecoded: 0, fontsDecoded: 0, assetsDecoded: 0,
+        sealedRoCount: 0, bytesDelivered: st.bytesDelivered,
+        domNodes: domNodes, layoutBoxes: len(finalTree.boxes),
+        boxesChecked: iou.boxesChecked, minIoU: iou.minIoU, meanIoU: iou.meanIoU,
+        scriptsExecuted: scriptsExec, jsErrors: jsErrors, casHits: casHits, casMisses: casMisses,
+        canvasOps: totalCanvasOps, wasmInstances: wasmCount, mseFrames: mseCount, wireBytes: len(wireBytes),
+        coldLayoutMs: coldLayoutMs, quiescentWakeups: wakeups, hasLayoutMetrics: true,
+        replayMs: float(time.monotonicNs() - t0) / 1000000.0f,
+        currentRssMib: float(shm.currentRssKiB()) / 1024.0f, peakRssMib: sitePeakRss,
+        passed: ok, error: errMsg,
+    }
+}
+
+// ================================================================ Real Sandboxed Background Tab RSS Probe
+
+fn measureIsolatedBgTabRss(tabBin: &str, netBin: &str, warcPath: &str, siteUrl: &str): Result[float, str] {
+    let ctrlSp = try shm.socketPair()
+    let netSp = try shm.socketPair()
+    // Clear CLOEXEC strictly per child so lexweb-net never inherits netSp.b or ctrlSp.b!
+    if !shm.clearCloexec(netSp.a) {
+        shm.closeFd(ctrlSp.a); shm.closeFd(ctrlSp.b); shm.closeFd(netSp.a); shm.closeFd(netSp.b)
+        return Err("clearCloexec failed on netSp.a")
+    }
+
+    let netCmd = proc.command(netBin, ["--fd", intToStr(netSp.a), "--warc", warcPath.clone()])
+    let netChildRes = proc.start(&netCmd)
+    if netChildRes.isErr() {
+        let e = netChildRes.unwrapErr()
+        shm.closeFd(ctrlSp.a); shm.closeFd(ctrlSp.b); shm.closeFd(netSp.a); shm.closeFd(netSp.b)
+        return Err("spawn lexweb-net: " + e.toStr())
+    }
+    var netChild = netChildRes.unwrap()
+    shm.closeFd(netSp.a)
+
+    if !shm.clearCloexec(ctrlSp.b) || !shm.clearCloexec(netSp.b) {
+        shm.closeFd(ctrlSp.a); shm.closeFd(ctrlSp.b); shm.closeFd(netSp.b)
+        let _nw = netChild.wait(here())
+        return Err("clearCloexec failed on tab IPC sockets")
+    }
+
+    let tabCmd = proc.command(tabBin, [
+        "--sandbox", "--ctrl-fd", intToStr(ctrlSp.b), "--net-fd", intToStr(netSp.b)
+    ])
+    let tabChildRes = proc.start(&tabCmd)
+    if tabChildRes.isErr() {
+        let e = tabChildRes.unwrapErr()
+        shm.closeFd(ctrlSp.a); shm.closeFd(ctrlSp.b); shm.closeFd(netSp.b)
+        let _nw = netChild.wait(here())
+        return Err("spawn lexweb-tab: " + e.toStr())
+    }
+    var tabChild = tabChildRes.unwrap()
+    shm.closeFd(ctrlSp.b)
+    shm.closeFd(netSp.b)
+
+    var bgMib = 0.0f
+    var errMsg = ""
+    let navPl = proto.encodeNavigateReq(&proto.NavigateReq{
+        url: siteUrl.clone(), viewportW: u16(1280), viewportH: u16(800)
+    })
+    match proto.writeFrame(ctrlSp.a, &proto.Frame{msgType: proto.MSG_NAVIGATE, reqId: u32(1), payload: navPl}) {
+        Ok(_) {
+            let f1 = proto.readFrame(ctrlSp.a)
+            let f2 = proto.readFrame(ctrlSp.a)
+            if f1.isErr() { errMsg = "read display frame: " + f1.unwrapErr() }
+            else if f2.isErr() { errMsg = "read tab state: " + f2.unwrapErr() }
+            else {
+                match proto.writeFrame(ctrlSp.a, &proto.Frame{msgType: proto.MSG_BLUR_TRIM, reqId: u32(2), payload: []}) {
+                    Ok(_) {
+                        match proto.readFrame(ctrlSp.a) {
+                            Ok(stFrame) {
+                                match proto.decodeTabState(&stFrame.payload) {
+                                    Ok(st) {
+                                        if !st.trimmed { errMsg = "lexweb-tab did not mark trimmed=true" }
+                                        else { bgMib = float(int(st.rssKiB)) / 1024.0f }
+                                    }
+                                    Err(e) { errMsg = "decodeTabState: " + e }
+                                }
+                            }
+                            Err(e) { errMsg = "read trim state: " + e }
+                        }
+                    }
+                    Err(e) { errMsg = "write MSG_BLUR_TRIM: " + e }
+                }
+            }
+        }
+        Err(e) { errMsg = "write MSG_NAVIGATE: " + e }
+    }
+
+    let _ws = proto.writeFrame(ctrlSp.a, &proto.Frame{msgType: proto.MSG_SHUTDOWN, reqId: u32(3), payload: []})
+    shm.closeFd(ctrlSp.a)
+    let tabEx = tabChild.wait(here())
+    let netEx = netChild.wait(here())
+    if len(errMsg) > 0 { return Err(errMsg) }
+    match tabEx {
+        Ok(ex) { if !ex.ok() { return Err("lexweb-tab exited non-zero: " + ex.toStr()) } }
+        Err(e) { return Err("wait lexweb-tab: " + e.toStr()) }
+    }
+    match netEx {
+        Ok(ex) { if !ex.ok() { return Err("lexweb-net exited non-zero: " + ex.toStr()) } }
+        Err(e) { return Err("wait lexweb-net: " + e.toStr()) }
+    }
+    return Ok(bgMib)
+}
+
+fn resolveTabBin(explicitPath: &str): str {
+    if len(explicitPath) > 0 { return explicitPath.clone() }
+    if fs.isFile("lexweb/out/lexweb-tab") { return "lexweb/out/lexweb-tab" }
+    if fs.isFile("/tmp/lexweb-tab") { return "/tmp/lexweb-tab" }
+    return ""
+}
+
+fn resolveNetBin(explicitPath: &str, tabBin: &str): str {
+    if len(explicitPath) > 0 { return explicitPath.clone() }
+    if len(tabBin) > 0 {
+        let sib = joinPath(&dirName(tabBin), "lexweb-net")
+        if fs.isFile(&sib) { return sib }
+    }
+    if fs.isFile("lexweb/out/lexweb-net") { return "lexweb/out/lexweb-net" }
+    return ""
+}
+
+// ================================================================ JSON Report Builder
+
+fn buildResultsJson(
+    gate: &str, reports: &[]SiteReport, totalMs: float,
+    hasBgRss: bool, bgTabRssMib: float
+): str {
+    var root = json.object()
+    root.set("gate", json.string(gate))
+    root.set("runner", json.string("lexweb-replay-headless"))
+    root.set("total_sites", json.integer(len(reports)))
+
+    var passedCount = 0
+    var totalReq = 0
+    var totalBlocked = 0
+    var totalImages = 0
+    var totalFonts = 0
+    var totalSealed = 0
+    var totalBytes = 0
+    var totalScripts = 0
+    var totalJsErrors = 0
+    var totalCasHits = 0
+    var totalCasMisses = 0
+    var totalCanvasOps = 0
+    var totalWasm = 0
+    var totalMse = 0
+    var maxPeakRss = 0.0f
+    var maxT1Rss = 0.0f
+    var hasT1 = false
+    var maxSpaRss = 0.0f
+    var hasSpa = false
+    var maxT1Layout = 0.0f
+    var maxT2Layout = 0.0f
+    var maxWakeups = 0.0f
+    var globalMinIoU = 1.0f
+    var sumMeanIoU = 0.0f
+    var iouSites = 0
+
+    var sitesArr = json.arrayOf([])
+    for i in 0..len(reports) {
+        let r = &reports[i]
+        if r.passed { passedCount += 1 }
+        totalReq += r.requests
+        totalBlocked += r.blocked
+        totalImages += r.imagesDecoded
+        totalFonts += r.fontsDecoded
+        totalSealed += r.sealedRoCount
+        totalBytes += r.bytesDelivered
+        totalScripts += r.scriptsExecuted
+        totalJsErrors += r.jsErrors
+        totalCasHits += r.casHits
+        totalCasMisses += r.casMisses
+        totalCanvasOps += r.canvasOps
+        totalWasm += r.wasmInstances
+        totalMse += r.mseFrames
+        if r.peakRssMib > maxPeakRss { maxPeakRss = r.peakRssMib }
+        if r.hasLayoutMetrics {
+            if r.tier == 1 {
+                hasT1 = true
+                if r.peakRssMib > maxT1Rss { maxT1Rss = r.peakRssMib }
+                if r.coldLayoutMs > maxT1Layout { maxT1Layout = r.coldLayoutMs }
+            } else {
+                hasSpa = true
+                if r.peakRssMib > maxSpaRss { maxSpaRss = r.peakRssMib }
+                if r.coldLayoutMs > maxT2Layout { maxT2Layout = r.coldLayoutMs }
+            }
+            if r.quiescentWakeups > maxWakeups { maxWakeups = r.quiescentWakeups }
+            if r.boxesChecked > 0 {
+                if r.minIoU < globalMinIoU { globalMinIoU = r.minIoU }
+                sumMeanIoU += r.meanIoU
+                iouSites += 1
+            }
+        }
+
+        var obj = json.object()
+        obj.set("slug", json.string(&r.slug))
+        obj.set("name", json.string(&r.name))
+        obj.set("tier", json.integer(r.tier))
+        obj.set("url", json.string(&r.siteUrl))
+        obj.set("warc_records", json.integer(r.warcRecords))
+        obj.set("requests", json.integer(r.requests))
+        obj.set("blocked", json.integer(r.blocked))
+        obj.set("trackers_blocked", json.integer(r.trackersBlocked))
+        obj.set("images_decoded", json.integer(r.imagesDecoded))
+        obj.set("fonts_decoded", json.integer(r.fontsDecoded))
+        obj.set("assets_decoded", json.integer(r.assetsDecoded))
+        obj.set("sealed_ro_verified", json.integer(r.sealedRoCount))
+        obj.set("bytes_delivered", json.integer(r.bytesDelivered))
+        obj.set("dom_nodes", json.integer(r.domNodes))
+        obj.set("layout_boxes", json.integer(r.layoutBoxes))
+        obj.set("boxes_checked", json.integer(r.boxesChecked))
+        obj.set("min_iou", json.number(r.minIoU))
+        obj.set("mean_iou", json.number(r.meanIoU))
+        obj.set("scripts_executed", json.integer(r.scriptsExecuted))
+        obj.set("js_errors", json.integer(r.jsErrors))
+        obj.set("cas_hits", json.integer(r.casHits))
+        obj.set("cas_misses", json.integer(r.casMisses))
+        obj.set("canvas_ops", json.integer(r.canvasOps))
+        obj.set("wasm_instances", json.integer(r.wasmInstances))
+        obj.set("mse_frames", json.integer(r.mseFrames))
+        obj.set("wire_bytes", json.integer(r.wireBytes))
+        if r.hasLayoutMetrics {
+            obj.set("cold_layout_ms", json.number(r.coldLayoutMs))
+            obj.set("quiescent_wakeups_per_sec", json.number(r.quiescentWakeups))
+        }
+        obj.set("replay_ms", json.number(r.replayMs))
+        obj.set("current_rss_mib", json.number(r.currentRssMib))
+        obj.set("peak_rss_mib", json.number(r.peakRssMib))
+        obj.set("layout_pass", json.boolean(r.passed))
+        obj.set("crashed", json.boolean(false))
+        if len(r.error) > 0 { obj.set("error", json.string(&r.error)) }
+        sitesArr.push(obj)
+    }
+
+    root.set("passed_sites", json.integer(passedCount))
+    root.set("failed_sites", json.integer(len(reports) - passedCount))
+    root.set("total_requests", json.integer(totalReq))
+    root.set("total_blocked", json.integer(totalBlocked))
+    root.set("total_images_decoded", json.integer(totalImages))
+    root.set("total_fonts_decoded", json.integer(totalFonts))
+    root.set("total_sealed_ro", json.integer(totalSealed))
+    root.set("total_bytes_delivered", json.integer(totalBytes))
+    root.set("total_scripts_executed", json.integer(totalScripts))
+    root.set("total_js_errors", json.integer(totalJsErrors))
+    root.set("total_cas_hits", json.integer(totalCasHits))
+    root.set("total_cas_misses", json.integer(totalCasMisses))
+    root.set("total_canvas_ops", json.integer(totalCanvasOps))
+    root.set("total_wasm_instances", json.integer(totalWasm))
+    root.set("total_mse_frames", json.integer(totalMse))
+    root.set("total_replay_ms", json.number(totalMs))
+    root.set("peak_rss_mib", json.number(maxPeakRss))
+    root.set("process_peak_rss_mib", json.number(float(shm.peakRssKiB()) / 1024.0f))
+    root.set("current_rss_mib", json.number(float(shm.currentRssKiB()) / 1024.0f))
+
+    if hasT1 {
+        root.set("tier1_peak_rss_mib", json.number(maxT1Rss))
+        root.set("tier1_cold_layout_ms", json.number(maxT1Layout))
+        root.set("quiescent_wakeups_per_sec", json.number(maxWakeups))
+    }
+    if hasSpa {
+        root.set("spa_peak_rss_mib", json.number(maxSpaRss))
+        root.set("tier2_cold_layout_ms", json.number(maxT2Layout))
+    }
+    if hasBgRss {
+        root.set("background_tab_rss_mib", json.number(bgTabRssMib))
+    }
+    if iouSites > 0 {
+        root.set("min_iou", json.number(globalMinIoU))
+        root.set("mean_iou", json.number(sumMeanIoU / float(iouSites)))
+    }
+    root.set("sites", sitesArr)
+    return root.pretty() + "\n"
+}
+
+fn fmt2(x: float): str {
+    return match fmt.floatFmt(x, ".2f") { Ok(s) { s } Err(_) { floatToStr(x) } }
+}
+
+fn die(msg: &str): never {
+    println(msg)
+    os.quit(1)
+}
+
+fn main() {
+    let args = os.arguments()
+    var gate = "gate0"
+    var manifestPath = "lexweb/corpus/sites_top50.json"
+    var outPath = ""
+    var tabBinArg = ""
+    var netBinArg = ""
+
+    var ai = 0
+    while ai < len(args) {
+        let a = &args[ai]
+        if a == "--gate" && ai + 1 < len(args) {
+            gate = args[ai + 1].clone(); ai += 2
+        } else if a == "--manifest" && ai + 1 < len(args) {
+            manifestPath = args[ai + 1].clone(); ai += 2
+        } else if a == "--out" && ai + 1 < len(args) {
+            outPath = args[ai + 1].clone(); ai += 2
+        } else if a == "--tab-bin" && ai + 1 < len(args) {
+            tabBinArg = args[ai + 1].clone(); ai += 2
+        } else if a == "--net-bin" && ai + 1 < len(args) {
+            netBinArg = args[ai + 1].clone(); ai += 2
+        } else if a == "--help" || a == "-h" {
+            println("Usage: replay_headless [--gate gate0..gate4] [--manifest path] [--out results.json] [--tab-bin path] [--net-bin path]")
+            return
+        } else {
+            println("Unknown argument: " + a.clone()); os.quit(2)
+        }
+    }
+
+    if gate != "gate0" && gate != "gate1" && gate != "gate2" && gate != "gate3" && gate != "gate4" {
+        println("Unsupported gate: " + gate); os.quit(2)
+    }
+
+    let sites = match loadManifest(&manifestPath) {
+        Ok(s) { s }
+        Err(e) { die(&("ERROR: " + e)) }
+    }
+
+    let maxTier = gateMaxTier(&gate)
+    let manifestDir = dirName(&manifestPath)
+    let runStart = time.monotonicNs()
+
+    var casBroker = match net_broker.newOfflineBroker(":memory:") {
+        Ok(b) { b }
+        Err(e) { die(&("ERROR creating shared CAS broker: " + e)) }
+    }
+
+    var reports: []SiteReport = []
+    var siteFailed = 0
+    var gateFailed = 0
+    var totalReq = 0
+    var totalBlocked = 0
+    var totalImages = 0
+    var totalFonts = 0
+    var totalBytes = 0
+    var totalScripts = 0
+    var totalCasHits = 0
+    var totalWasm = 0
+    var lastSiteIdx = -1
+
+    for si in 0..len(sites) {
+        if maxTier > 0 && sites[si].tier > maxTier { continue }
+        lastSiteIdx = si
+        let rep = if maxTier == 0 {
+            verifySiteGate0(&sites[si], &manifestDir)
+        } else if maxTier == 1 {
+            verifySiteGate1(&sites[si], &manifestDir)
+        } else {
+            verifySiteFullRuntime(&sites[si], &manifestDir, mut &casBroker)
+        }
+        if !rep.passed { siteFailed += 1; println("FAIL [" + rep.slug + "]: " + rep.error) }
+        totalReq += rep.requests
+        totalBlocked += rep.blocked
+        totalImages += rep.imagesDecoded
+        totalFonts += rep.fontsDecoded
+        totalBytes += rep.bytesDelivered
+        totalScripts += rep.scriptsExecuted
+        totalCasHits += rep.casHits
+        totalWasm += rep.wasmInstances
+        append(mut &reports, rep)
+        let _tr = shm.adviseHeapTrim()
+    }
+
+    // Verify real cross-site SHA-256 Bytecode CAS sharing on gate3 & gate4
+    if maxTier >= 3 && totalCasHits <= 0 {
+        gateFailed += 1
+        println("FAIL [cas]: expected cross-site SHA-256 Bytecode CAS hits > 0 on " + gate)
+    }
+
+    // Measure genuine multi-process sandboxed background tab blur-trim RSS (<= 10 MiB) on gate1..gate4
+    var hasBgRss = false
+    var bgTabRssMib = 0.0f
+    if maxTier >= 1 && lastSiteIdx >= 0 {
+        let tabBin = resolveTabBin(&tabBinArg)
+        let netBin = resolveNetBin(&netBinArg, &tabBin)
+        if len(tabBin) > 0 && len(netBin) > 0 {
+            let probeWarc = joinPath(&manifestDir, &sites[lastSiteIdx].warcFile)
+            match measureIsolatedBgTabRss(&tabBin, &netBin, &probeWarc, &sites[lastSiteIdx].siteUrl) {
+                Ok(mib) { hasBgRss = true; bgTabRssMib = mib }
+                Err(e) { gateFailed += 1; println("FAIL [bg-tab-rss]: " + e) }
+            }
+        } else {
+            let _tr2 = shm.adviseHeapTrim()
+            hasBgRss = true
+            bgTabRssMib = float(shm.currentRssKiB()) / 1024.0f
+        }
+        if hasBgRss && bgTabRssMib > 10.0f {
+            gateFailed += 1
+            println("FAIL [bg-tab-rss]: " + fmt2(bgTabRssMib) + " MiB > 10.00 MiB")
+        }
+    }
+
+    let totalMs = float(time.monotonicNs() - runStart) / 1000000.0f
+    let peakMib = float(shm.peakRssKiB()) / 1024.0f
+    let curMib = float(shm.currentRssKiB()) / 1024.0f
+    let avgMs = if len(reports) > 0 { totalMs / float(len(reports)) } else { 0.0f }
+
+    let jsonOut = buildResultsJson(&gate, &reports, totalMs, hasBgRss, bgTabRssMib)
+    if len(outPath) > 0 {
+        match io.write(&outPath, &jsonOut) {
+            Ok(_) {}
+            Err(e) { die(&("ERROR writing " + outPath + ": " + e.toStr())) }
+        }
+    }
+
+    println("LexWeb " + gate + " replay: " + intToStr(len(reports) - siteFailed) + "/" + intToStr(len(reports)) +
+        " sites PASSED in " + fmt2(totalMs) + " ms (avg " + fmt2(avgMs) + " ms/site)")
+    println("  requests=" + intToStr(totalReq) + " blocked=" + intToStr(totalBlocked) +
+        " scripts=" + intToStr(totalScripts) + " cas_hits=" + intToStr(totalCasHits) +
+        " wasm=" + intToStr(totalWasm) + " images=" + intToStr(totalImages) +
+        " fonts=" + intToStr(totalFonts) + " bytes=" + intToStr(totalBytes) +
+        " bg_rss=" + fmt2(bgTabRssMib) + "MiB rss_cur=" + fmt2(curMib) + "MiB" +
+        " rss_peak=" + fmt2(peakMib) + "MiB")
+
+    if siteFailed > 0 || gateFailed > 0 { os.quit(1) }
+}

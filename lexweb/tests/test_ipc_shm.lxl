@@ -1,0 +1,331 @@
+// test_ipc_shm: Unit and integration tests for lexweb/ipc/{shm,sandbox,proto}.
+
+import "ffi"
+import "io"
+import "os"
+import "proc"
+import "strings"
+import "../ipc/shm"
+import "../ipc/sandbox"
+import "../ipc/proto"
+
+extern "c" fn cSocket(domain: i32, ty: i32, proto: i32): i32 as "socket"
+extern "c" fn cOpenat(dirfd: i32, path: ptr, flags: i32, mode: i32): i32 as "openat"
+extern "c" fn cSyscall(n: int, a1: int, a2: int, a3: int, a4: int, a5: int): int as "syscall"
+extern "c" fn sysWrite(fd: int, buf: &[byte], n: int): int as "lxllib_write"
+
+const AF_INET: i32 = 2
+const SOCK_STREAM: i32 = 1
+const AT_FDCWD: i32 = -100
+const O_WRONLY_CREAT: i32 = 0x41 // O_WRONLY | O_CREAT
+const SYS_FORK: int = 57
+const SYS_EXECVE: int = 59
+const EPERM: int = 1
+
+fn fail(msg: &str): never {
+    println("FAIL: " + msg)
+    os.quit(1)
+}
+
+fn assertTrue(cond: bool, msg: &str) {
+    if !cond { fail(msg) }
+}
+
+fn assertEqInt(got: int, want: int, msg: &str) {
+    if got != want {
+        fail(msg + " (got " + intToStr(got) + ", want " + intToStr(want) + ")")
+    }
+}
+
+fn assertEqStr(got: &str, want: &str, msg: &str) {
+    if got != want {
+        fail(msg + " (got '" + got + "', want '" + want + "')")
+    }
+}
+
+fn runSandboxChild() {
+    assertTrue(sandbox.setBackgroundQoS(), "setBackgroundQoS should succeed")
+    match sandbox.enterTabSandbox() {
+        Ok(ok) { assertTrue(ok, "enterTabSandbox returned false") }
+        Err(msg) { fail("enterTabSandbox failed: " + msg) }
+    }
+
+    // Network socket creation must fail with EPERM
+    let sfd = cSocket(AF_INET, SOCK_STREAM, 0)
+    assertEqInt(int(sfd), -1, "sandbox must block socket()")
+    assertEqInt(io.lastErrno(), EPERM, "blocked socket() must set EPERM")
+
+    // Writable openat must fail with EPERM
+    let pMem = ffi.cstr("/tmp/lexweb_sandbox_blocked_write_test")
+    let ofd = cOpenat(AT_FDCWD, pMem.ptr(), O_WRONLY_CREAT, i32(0x180))
+    assertEqInt(int(ofd), -1, "sandbox must block writable openat()")
+    assertEqInt(io.lastErrno(), EPERM, "blocked openat() must set EPERM")
+
+    // fork and execve must fail with EPERM
+    let fr = cSyscall(SYS_FORK, 0, 0, 0, 0, 0)
+    assertEqInt(fr, -1, "sandbox must block fork()")
+    assertEqInt(io.lastErrno(), EPERM, "blocked fork() must set EPERM")
+
+    let er = cSyscall(SYS_EXECVE, 0, 0, 0, 0, 0)
+    assertEqInt(er, -1, "sandbox must block execve()")
+    assertEqInt(io.lastErrno(), EPERM, "blocked execve() must set EPERM")
+
+    // Read-only /proc/self/status must still work inside sandbox
+    let rss = shm.currentRssKiB()
+    assertTrue(rss > 0, "currentRssKiB inside sandbox should be > 0")
+
+    println("SANDBOX_OK")
+}
+
+fn testRoBufBasics() {
+    let text = "<!doctype html><html><body>Hello LexWeb SHARE_RO!</body></html>"
+    let data = strToBytes(text)
+    var buf = match shm.newRoBufFromBytes(&data, "html-doc") {
+        Ok(b) { b }
+        Err(e) { fail("newRoBufFromBytes: " + e) }
+    }
+
+    assertTrue(buf.isSealedRo(), "RoBuf must be sealed RO")
+    assertEqInt(buf.len(), len(data), "RoBuf len mismatch")
+    assertTrue(buf.rawFd() >= 0, "RoBuf rawFd must be valid")
+    assertEqInt(int(buf.byteAt(0)), int('<'), "byteAt(0)")
+    assertEqInt(int(buf.byteAt(len(data) - 1)), int('>'), "byteAt(last)")
+
+    // Non-zero offset sliceCopy & strSlice
+    let subBytes = buf.sliceCopy(27, 22)
+    assertEqStr(&strFromBytes(&subBytes), "Hello LexWeb SHARE_RO!", "sliceCopy at offset 27")
+    assertEqStr(&buf.strSlice(27, 22), "Hello LexWeb SHARE_RO!", "strSlice at offset 27")
+    assertEqStr(&buf.strSlice(0, 15), "<!doctype html>", "strSlice at offset 0")
+    assertEqStr(&buf.strSlice(10, 0), "", "empty strSlice")
+
+    // Zero-allocation eqAscii
+    assertTrue(buf.eqAscii(0, 15, "<!doctype html>"), "eqAscii match at 0")
+    assertTrue(buf.eqAscii(27, 22, "Hello LexWeb SHARE_RO!"), "eqAscii match at 27")
+    assertTrue(!buf.eqAscii(27, 22, "Hello LexWeb SHARE_RW!"), "eqAscii mismatch")
+    assertTrue(!buf.eqAscii(27, 5, "Hello!"), "eqAscii length mismatch")
+    assertTrue(!buf.eqAscii(1000, 5, "Hello"), "eqAscii out-of-bounds")
+    assertTrue(buf.eqAscii(5, 0, ""), "eqAscii empty match")
+
+    // Kernel seal enforcement: write() to sealed memfd must fail with -EPERM
+    let probe = strToBytes("X")
+    let wr = sysWrite(buf.rawFd(), &probe, 1)
+    assertEqInt(wr, -EPERM, "write to sealed RoBuf fd must return -EPERM")
+
+    // Zero-length RoBuf edge case (must not fail mmap(len=0))
+    let emptyData: []byte = []
+    var emptyBuf = match shm.newRoBufFromBytes(&emptyData, "empty-ro") {
+        Ok(b) { b }
+        Err(e) { fail("empty newRoBufFromBytes: " + e) }
+    }
+    assertEqInt(emptyBuf.len(), 0, "empty RoBuf len")
+    assertTrue(emptyBuf.isSealedRo(), "empty RoBuf sealed")
+    assertEqStr(&emptyBuf.strSlice(0, 0), "", "empty RoBuf strSlice")
+    assertTrue(emptyBuf.eqAscii(0, 0, ""), "empty RoBuf eqAscii")
+    assertTrue(emptyBuf.adviseDontNeed(), "empty RoBuf adviseDontNeed")
+    emptyBuf.release()
+    assertEqInt(emptyBuf.rawFd(), -1, "released RoBuf rawFd == -1")
+}
+
+fn testScmRightsZeroCopy() {
+    let sp = match shm.socketPair() {
+        Ok(p) { p }
+        Err(e) { fail("socketPair: " + e) }
+    }
+
+    let payloadStr = "ZERO_COPY_MEMFD_BODY_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let payloadBytes = strToBytes(payloadStr)
+    var srcBuf = match shm.newRoBufFromBytes(&payloadBytes, "ipc-body") {
+        Ok(b) { b }
+        Err(e) { fail("newRoBufFromBytes: " + e) }
+    }
+
+    let tagBytes = strToBytes("fetch-body-42")
+    let sentN = match shm.sendFd(sp.a, srcBuf.rawFd(), &tagBytes) {
+        Ok(n) { n }
+        Err(e) { fail("sendFd: " + e) }
+    }
+    assertEqInt(sentN, len(tagBytes), "sendFd byte count")
+
+    let rec = match shm.recvFd(sp.b, 64) {
+        Ok(r) { r }
+        Err(e) { fail("recvFd: " + e) }
+    }
+    assertTrue(rec.fd >= 0, "received fd valid")
+    assertTrue(rec.fd != srcBuf.rawFd(), "received fd should be distinct dup")
+    assertEqStr(&strFromBytes(&rec.tag), "fetch-body-42", "received tag match")
+
+    var dstBuf = match shm.mapRoFd(rec.fd, srcBuf.len()) {
+        Ok(b) { b }
+        Err(e) { fail("mapRoFd: " + e) }
+    }
+    assertTrue(dstBuf.isSealedRo(), "mapped received fd must be sealed RO")
+    assertEqInt(dstBuf.len(), srcBuf.len(), "mapped len match")
+    assertEqStr(&dstBuf.strSlice(0, dstBuf.len()), payloadStr, "zero-copy content match")
+    assertTrue(dstBuf.eqAscii(10, 10, "MEMFD_BODY"), "zero-copy eqAscii match")
+
+    // Also test empty tag SCM_RIGHTS roundtrip on SOCK_SEQPACKET
+    let emptyTag: []byte = []
+    let sentEmpty = match shm.sendFd(sp.a, srcBuf.rawFd(), &emptyTag) {
+        Ok(n) { n }
+        Err(e) { fail("sendFd empty tag: " + e) }
+    }
+    assertEqInt(sentEmpty, 0, "sendFd empty tag byte count")
+    let recEmpty = match shm.recvFd(sp.b, 16) {
+        Ok(r) { r }
+        Err(e) { fail("recvFd empty tag: " + e) }
+    }
+    assertTrue(recEmpty.fd >= 0, "empty-tag received fd valid")
+    assertEqInt(len(recEmpty.tag), 0, "empty-tag len == 0")
+    shm.closeFd(recEmpty.fd)
+
+    shm.closeFd(sp.a)
+    shm.closeFd(sp.b)
+}
+
+fn testAdviseAndRss() {
+    var big = array(65536, byte(0))
+    for i in 0..len(big) {
+        big[i] = byte((i * 31 + 7) & 0xff)
+    }
+    var buf = match shm.newRoBufFromBytes(&big, "big-64k") {
+        Ok(b) { b }
+        Err(e) { fail("big RoBuf: " + e) }
+    }
+    assertTrue(buf.adviseDontNeed(), "adviseDontNeed should succeed")
+    // Re-faulting pages from memfd must still return exact sealed bytes
+    assertEqInt(int(buf.byteAt(0)), 7, "re-fault byte 0")
+    assertEqInt(int(buf.byteAt(4096)), (4096 * 31 + 7) & 0xff, "re-fault byte 4096")
+    assertEqInt(int(buf.byteAt(65535)), (65535 * 31 + 7) & 0xff, "re-fault byte 65535")
+
+    let _trimmed = shm.adviseHeapTrim()
+    let curRss = shm.currentRssKiB()
+    let peakRss = shm.peakRssKiB()
+    assertTrue(curRss > 0, "currentRssKiB must be > 0")
+    assertTrue(peakRss >= curRss, "peakRssKiB must be >= currentRssKiB")
+}
+
+fn testProtoFrames() {
+    // 1. FetchResp codec + Frame encode/decode roundtrip
+    var hdrs: []proto.Header = []
+    append(mut &hdrs, proto.Header{name: "content-type", value: "text/html; charset=utf-8"})
+    append(mut &hdrs, proto.Header{name: "cache-control", value: "max-age=3600"})
+    let resp = proto.FetchResp{
+        status: u16(200),
+        blocked: false,
+        hasRoFd: true,
+        bodyLen: u64(131072),
+        headers: hdrs
+    }
+    let respPayload = proto.encodeFetchResp(&resp)
+    let frame = proto.Frame{
+        msgType: proto.MSG_FETCH_RESP,
+        reqId: u32(99),
+        payload: respPayload
+    }
+    let wire = proto.encodeFrame(&frame)
+    let decoded = match proto.decodeFrame(&wire) {
+        Ok(f) { f }
+        Err(e) { fail("decodeFrame: " + e) }
+    }
+    assertEqInt(int(decoded.msgType), int(proto.MSG_FETCH_RESP), "msgType")
+    assertEqInt(int(decoded.reqId), 99, "reqId")
+    let decResp = match proto.decodeFetchResp(&decoded.payload) {
+        Ok(r) { r }
+        Err(e) { fail("decodeFetchResp: " + e) }
+    }
+    assertEqInt(int(decResp.status), 200, "FetchResp status")
+    assertTrue(!decResp.blocked, "FetchResp blocked")
+    assertTrue(decResp.hasRoFd, "FetchResp hasRoFd")
+    assertEqInt(int(decResp.bodyLen), 131072, "FetchResp bodyLen")
+    assertEqInt(len(decResp.headers), 2, "FetchResp headers len")
+    assertEqStr(&decResp.headers[0].name, "content-type", "header 0 name")
+    assertEqStr(&decResp.headers[1].value, "max-age=3600", "header 1 value")
+
+    // 2. Reject invalid magic and truncated frames
+    var badMagic = wire.clone()
+    badMagic[0] = byte(0x00)
+    match proto.decodeFrame(&badMagic) {
+        Ok(_) { fail("bad magic should fail decodeFrame") }
+        Err(_) { }
+    }
+    let truncated = wire[0..10]
+    match proto.decodeFrame(&truncated) {
+        Ok(_) { fail("truncated header should fail decodeFrame") }
+        Err(_) { }
+    }
+
+    // 3. Live socketPair writeFrame / readFrame roundtrips (empty + non-empty)
+    let sp = match shm.socketPair() {
+        Ok(p) { p }
+        Err(e) { fail("proto socketPair: " + e) }
+    }
+
+    let blurFrame = proto.Frame{
+        msgType: proto.MSG_BLUR_TRIM,
+        reqId: u32(7),
+        payload: []
+    }
+    let navFrame = proto.Frame{
+        msgType: proto.MSG_NAVIGATE,
+        reqId: u32(8),
+        payload: strToBytes("https://example.org/test")
+    }
+    match proto.writeFrame(sp.a, &blurFrame) {
+        Ok(n) { assertEqInt(n, proto.FRAME_HEADER_LEN, "writeFrame empty payload len") }
+        Err(e) { fail("writeFrame blur: " + e) }
+    }
+    match proto.writeFrame(sp.a, &navFrame) {
+        Ok(n) { assertEqInt(n, proto.FRAME_HEADER_LEN + 24, "writeFrame nav len") }
+        Err(e) { fail("writeFrame nav: " + e) }
+    }
+
+    let rxBlur = match proto.readFrame(sp.b) {
+        Ok(f) { f }
+        Err(e) { fail("readFrame blur: " + e) }
+    }
+    assertEqInt(int(rxBlur.msgType), int(proto.MSG_BLUR_TRIM), "rx blur msgType")
+    assertEqInt(int(rxBlur.reqId), 7, "rx blur reqId")
+    assertEqInt(len(rxBlur.payload), 0, "rx blur payload len")
+
+    let rxNav = match proto.readFrame(sp.b) {
+        Ok(f) { f }
+        Err(e) { fail("readFrame nav: " + e) }
+    }
+    assertEqInt(int(rxNav.msgType), int(proto.MSG_NAVIGATE), "rx nav msgType")
+    assertEqInt(int(rxNav.reqId), 8, "rx nav reqId")
+    assertEqStr(&strFromBytes(&rxNav.payload), "https://example.org/test", "rx nav payload")
+
+    assertEqStr(&proto.msgTypeName(proto.MSG_SHUTDOWN), "SHUTDOWN", "msgTypeName")
+    shm.closeFd(sp.a)
+    shm.closeFd(sp.b)
+}
+
+fn testSandboxInSubprocess() {
+    let argv = os.argv()
+    assertTrue(len(argv) > 0, "argv[0] must exist")
+    let cmd = proc.command(&argv[0], ["--sandbox-child"])
+    let out = match proc.output(&cmd) {
+        Ok(o) { o }
+        Err(e) { fail("spawn sandbox child: " + e.toStr()) }
+    }
+    if !out.exit.ok() {
+        fail("sandbox child failed (" + out.exit.toStr() + "): stdout=" + out.stdoutStr() + " stderr=" + out.stderrStr())
+    }
+    let stdout = out.stdoutStr()
+    assertTrue(strings.contains(&stdout, "SANDBOX_OK"), "sandbox child missing SANDBOX_OK")
+}
+
+fn main() {
+    let argv = os.argv()
+    if len(argv) >= 2 && argv[1] == "--sandbox-child" {
+        runSandboxChild()
+        return
+    }
+
+    testRoBufBasics()
+    testScmRightsZeroCopy()
+    testAdviseAndRss()
+    testProtoFrames()
+    testSandboxInSubprocess()
+    println("ALL IPC/SHM/SANDBOX/PROTO TESTS PASSED")
+}

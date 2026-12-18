@@ -1,0 +1,284 @@
+// sandbox: Linux x86-64 seccomp-bpf allowlist + LexKernel capability drop / WLM enclave QoS
+// for untrusted `lexweb-tab` renderer processes.
+
+import "errors"
+import "ffi"
+import "io"
+import "lexkernel"
+
+// ---------------------------------------------------------------- libc / kernel externs
+
+extern "c" fn cPrctl(option: i32, a2: int, a3: int, a4: int, a5: int): i32 as "prctl"
+extern "c" fn cSyscall(n: int, a1: int, a2: int, a3: int, a4: int, a5: int): int as "syscall"
+extern "c" fn cSetpriority(which: i32, who: u32, prio: i32): i32 as "setpriority"
+extern "c" fn cOpen(path: &str, flags: i32, mode: i32): i32 as "open"
+extern "c" fn cClose(fd: i32): i32 as "close"
+
+// ---------------------------------------------------------------- Linux x86-64 seccomp / BPF / Landlock ABI
+
+const PR_SET_NO_NEW_PRIVS: i32 = 38
+const SYS_SECCOMP: int = 317
+const SECCOMP_SET_MODE_FILTER: int = 1
+
+const SYS_LANDLOCK_CREATE_RULESET: int = 444
+const SYS_LANDLOCK_ADD_RULE: int = 445
+const SYS_LANDLOCK_RESTRICT_SELF: int = 446
+const LANDLOCK_RULE_PATH_BENEATH: int = 1
+const O_PATH_CLOEXEC: i32 = 0x280000 // O_PATH | O_CLOEXEC
+const LL_HANDLED_FS_V1: int = 0x1FFF // all ABI v1 FS access rights
+const LL_ALLOW_RO_DIR: int = 0x000C  // LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR
+
+const AUDIT_ARCH_X86_64: u32 = 0xc000003e
+const SECCOMP_RET_KILL_PROCESS: u32 = 0x80000000
+const SECCOMP_RET_ERRNO: u32 = 0x00050000
+const SECCOMP_RET_ALLOW: u32 = 0x7fff0000
+const EPERM: u32 = 1
+const RET_ERRNO_EPERM: u32 = 0x00050001
+
+// Classic BPF instruction opcodes
+const BPF_LD_W_ABS: u16 = 0x20    // BPF_LD | BPF_W | BPF_ABS
+const BPF_ALU_AND_K: u16 = 0x54   // BPF_ALU | BPF_AND | BPF_K
+const BPF_JMP_JEQ_K: u16 = 0x15   // BPF_JMP | BPF_JEQ | BPF_K
+const BPF_RET_K: u16 = 0x06       // BPF_RET | BPF_K
+
+// struct seccomp_data field offsets
+const SECCOMP_DATA_NR: u32 = 0
+const SECCOMP_DATA_ARCH: u32 = 4
+const SECCOMP_DATA_ARG1_LO: u32 = 24 // args[1] (open flags) low 32 bits
+const SECCOMP_DATA_ARG2_LO: u32 = 32 // args[2] (openat flags) low 32 bits
+
+// open / openat write/create/truncate/append/tmpfile flags denied in tab sandbox
+const SYS_OPEN: int = 2
+const SYS_OPENAT: int = 257
+const OPEN_WRITE_MASK: u32 = 0x400643 // O_WRONLY|O_RDWR|O_CREAT|O_TRUNC|O_APPEND|__O_TMPFILE
+
+// setpriority constants
+const PRIO_PROCESS: i32 = 0
+const BG_NICE_VALUE: i32 = 10
+
+// ---------------------------------------------------------------- internal helpers
+
+fn ptrToInt(p: ptr): int {
+    var box = ffi.alloc(8)
+    box.setPtr(0, p)
+    var v = 0
+    for b in 0..8 {
+        v |= (int(box.get(b)) << (b * 8))
+    }
+    return v
+}
+
+fn writeFilterInsn(buf: mut &ffi.Mem, idx: int, code: u16, jt: byte, jf: byte, k: u32) {
+    let off = idx * 8
+    buf.set(off + 0, byte(code & u16(0xff)))
+    buf.set(off + 1, byte((code >> 8) & u16(0xff)))
+    buf.set(off + 2, jt)
+    buf.set(off + 3, jf)
+    buf.set(off + 4, byte(k & u32(0xff)))
+    buf.set(off + 5, byte((k >> 8) & u32(0xff)))
+    buf.set(off + 6, byte((k >> 16) & u32(0xff)))
+    buf.set(off + 7, byte((k >> 24) & u32(0xff)))
+}
+
+fn writeFprog(prog: mut &ffi.Mem, insnCount: int, filterPtr: ptr) {
+    prog.set(0, byte(insnCount & 0xff))
+    prog.set(1, byte((insnCount >> 8) & 0xff))
+    prog.setPtr(1, filterPtr)
+}
+
+/// Returns the strict x86-64 syscall allowlist for `lexweb-tab` renderer processes.
+/// Explicitly excludes socket, socketpair, connect, bind, listen, accept*, execve*,
+/// fork, vfork, clone, clone3, open, creat, unlink*, mkdir, rename*, ptrace, mount, etc.
+fn tabAllowedSyscalls(): []int {
+    return [
+        // Basic FD and IPC I/O (only over already-opened descriptors)
+        0,   // read
+        1,   // write
+        3,   // close
+        5,   // fstat
+        8,   // lseek
+        17,  // pread64
+        18,  // pwrite64
+        19,  // readv
+        20,  // writev
+        44,  // sendto (connected IPC sockets only)
+        45,  // recvfrom
+        46,  // sendmsg (SCM_RIGHTS over inherited IPC socket)
+        47,  // recvmsg
+        48,  // shutdown
+        55,  // getsockopt (SO_TYPE check for SOCK_SEQPACKET IPC frames)
+        72,  // fcntl (F_GET_SEALS, F_ADD_SEALS, nonblock, cloexec)
+        77,  // ftruncate (resize anonymous memfd_create SHARE_RO buffers)
+        262, // newfstatat
+        288, // accept4 (accept lexui-host portal connections on pre-bound socket only)
+        290, // eventfd2
+        293, // pipe2
+        319, // memfd_create (anonymous RAM-backed SHARE_RO frames for IPC)
+        332, // statx
+
+        // Virtual memory management and trim
+        9,   // mmap
+        10,  // mprotect
+        11,  // munmap
+        12,  // brk
+        25,  // mremap
+        28,  // madvise
+
+        // Event loops: poll / epoll / io_uring
+        7,   // poll
+        232, // epoll_wait
+        233, // epoll_ctl
+        271, // ppoll
+        281, // epoll_pwait
+        291, // epoll_create1
+        425, // io_uring_setup
+        426, // io_uring_enter
+        427, // io_uring_register
+
+        // Clocks, timers, synchronization, signals, entropy, QoS
+        13,  // rt_sigaction
+        14,  // rt_sigprocmask
+        15,  // rt_sigreturn
+        24,  // sched_yield
+        35,  // nanosleep
+        39,  // getpid
+        96,  // gettimeofday
+        97,  // getrlimit
+        131, // sigaltstack
+        140, // getpriority
+        141, // setpriority (for background QoS demotion)
+        186, // gettid
+        202, // futex
+        219, // restart_syscall
+        228, // clock_gettime
+        229, // clock_getres
+        230, // clock_nanosleep
+        234, // tgkill
+        302, // prlimit64
+        318, // getrandom
+        334, // rseq
+
+        // Process exit
+        60,  // exit
+        231  // exit_group
+    ]
+}
+
+// Best-effort Landlock ABI v1 read-only confinement: restricts filesystem reads to
+// /proc (self statm/status) and system font dirs, denying all FS writes and private reads.
+// Gracefully degrades on kernels without Landlock (ENOSYS/EOPNOTSUPP) while seccomp still enforces.
+fn tryApplyLandlock() {
+    var attr = ffi.alloc(8)
+    for b in 0..8 {
+        attr.set(b, byte((LL_HANDLED_FS_V1 >> (b * 8)) & 0xFF))
+    }
+    let rsFd = cSyscall(SYS_LANDLOCK_CREATE_RULESET, ptrToInt(attr.ptr()), 8, 0, 0, 0)
+    if rsFd < 0 { return }
+
+    let roDirs = ["/proc", "/usr/share/fonts", "/usr/local/share/fonts", "/etc/fonts"]
+    for i in 0..len(roDirs) {
+        let dfd = cOpen(&roDirs[i], O_PATH_CLOEXEC, i32(0))
+        if dfd >= 0 {
+            var rule = ffi.alloc(16) // packed: u64 allowed_access (0..8), s32 parent_fd (8..12)
+            for b in 0..8 {
+                rule.set(b, byte((LL_ALLOW_RO_DIR >> (b * 8)) & 0xFF))
+            }
+            rule.setI32(2, dfd)
+            let _ar = cSyscall(SYS_LANDLOCK_ADD_RULE, rsFd, LANDLOCK_RULE_PATH_BENEATH, ptrToInt(rule.ptr()), 0, 0)
+            let _cd = cClose(dfd)
+        }
+    }
+    let _res = cSyscall(SYS_LANDLOCK_RESTRICT_SELF, rsFd, 0, 0, 0, 0)
+    let _cr = cClose(i32(rsFd))
+}
+
+// ---------------------------------------------------------------- public API
+
+/// Enters the strict tab sandbox:
+/// - On LexellKernel: drops all privileged capabilities (`dropCaps(0)`) and sets interactive QoS.
+/// - On Linux x86-64: enables `PR_SET_NO_NEW_PRIVS`, applies best-effort Landlock FS confinement,
+///   and installs a seccomp-BPF allowlist blocking network creation (`socket`/`connect`/`bind`/`listen`),
+///   process spawning (`execve`/`fork`/`clone`), and filesystem writes (`openat` write flags) with EPERM.
+pub fn enterTabSandbox(): Result[bool, str] {
+    if lexkernel.isLexellKernel() {
+        match lexkernel.dropCaps(u64(0)) {
+            Ok(_) { }
+            Err(e) { return Err("lexkernel.dropCaps: " + errors.osError(e)) }
+        }
+        let _q = lexkernel.setEnclave(lexkernel.QoS.Interactive, u32(16000))
+        return Ok(true)
+    }
+
+    if cPrctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+        return Err("prctl(PR_SET_NO_NEW_PRIVS): " + errors.osError(io.lastErrno()))
+    }
+
+    tryApplyLandlock()
+
+    let allowed = tabAllowedSyscalls()
+    let m = len(allowed)
+    let openIdx = 4 + m
+    let openatIdx = openIdx + 4
+    let denyIdx = openatIdx + 4
+    let allowIdx = denyIdx + 1
+    let totalInsns = allowIdx + 1
+
+    if allowIdx > 255 {
+        return Err("seccomp BPF program jump exceeds 8-bit offset")
+    }
+
+    var filterMem = ffi.alloc(totalInsns * 8)
+
+    // 0: load seccomp_data.arch
+    writeFilterInsn(mut &filterMem, 0, BPF_LD_W_ABS, byte(0), byte(0), SECCOMP_DATA_ARCH)
+    // 1: require AUDIT_ARCH_X86_64
+    writeFilterInsn(mut &filterMem, 1, BPF_JMP_JEQ_K, byte(1), byte(0), AUDIT_ARCH_X86_64)
+    // 2: kill process on mismatched architecture
+    writeFilterInsn(mut &filterMem, 2, BPF_RET_K, byte(0), byte(0), SECCOMP_RET_KILL_PROCESS)
+    // 3: load seccomp_data.nr
+    writeFilterInsn(mut &filterMem, 3, BPF_LD_W_ABS, byte(0), byte(0), SECCOMP_DATA_NR)
+
+    // 4 .. 4+m-1: unconditional allowlist checks
+    for i in 0..m {
+        let idx = 4 + i
+        let jt = allowIdx - idx - 1
+        writeFilterInsn(mut &filterMem, idx, BPF_JMP_JEQ_K, byte(jt), byte(0), u32(allowed[i]))
+    }
+
+    // open: allow read-only open; reject write/create/truncate/append/tmpfile with EPERM
+    writeFilterInsn(mut &filterMem, openIdx + 0, BPF_JMP_JEQ_K, byte(0), byte(3), u32(SYS_OPEN))
+    writeFilterInsn(mut &filterMem, openIdx + 1, BPF_LD_W_ABS, byte(0), byte(0), SECCOMP_DATA_ARG1_LO)
+    writeFilterInsn(mut &filterMem, openIdx + 2, BPF_ALU_AND_K, byte(0), byte(0), OPEN_WRITE_MASK)
+    writeFilterInsn(mut &filterMem, openIdx + 3, BPF_JMP_JEQ_K, byte(5), byte(4), u32(0))
+
+    // openat: allow read-only openat; reject write/create/truncate/append/tmpfile with EPERM
+    writeFilterInsn(mut &filterMem, openatIdx + 0, BPF_JMP_JEQ_K, byte(0), byte(3), u32(SYS_OPENAT))
+    writeFilterInsn(mut &filterMem, openatIdx + 1, BPF_LD_W_ABS, byte(0), byte(0), SECCOMP_DATA_ARG2_LO)
+    writeFilterInsn(mut &filterMem, openatIdx + 2, BPF_ALU_AND_K, byte(0), byte(0), OPEN_WRITE_MASK)
+    writeFilterInsn(mut &filterMem, openatIdx + 3, BPF_JMP_JEQ_K, byte(1), byte(0), u32(0))
+
+    // Default deny -> EPERM
+    writeFilterInsn(mut &filterMem, denyIdx, BPF_RET_K, byte(0), byte(0), RET_ERRNO_EPERM)
+    // Allow
+    writeFilterInsn(mut &filterMem, allowIdx, BPF_RET_K, byte(0), byte(0), SECCOMP_RET_ALLOW)
+
+    var fprog = ffi.alloc(16)
+    writeFprog(mut &fprog, totalInsns, filterMem.ptr())
+
+    let rc = cSyscall(SYS_SECCOMP, SECCOMP_SET_MODE_FILTER, 0, ptrToInt(fprog.ptr()), 0, 0)
+    if rc != 0 {
+        return Err("seccomp(SECCOMP_SET_MODE_FILTER): " + errors.osError(io.lastErrno()))
+    }
+    return Ok(true)
+}
+
+/// Demotes the calling process to background QoS (LexKernel BatchBg enclave or Linux nice +10).
+pub fn setBackgroundQoS(): bool {
+    if lexkernel.isLexellKernel() {
+        match lexkernel.setEnclave(lexkernel.QoS.BatchBg, u32(0)) {
+            Ok(_) { return true }
+            Err(_) { return false }
+        }
+    }
+    return cSetpriority(PRIO_PROCESS, u32(0), BG_NICE_VALUE) == 0
+}

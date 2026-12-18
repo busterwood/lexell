@@ -1,0 +1,601 @@
+// web_crypto: WebCrypto API (crypto.randomUUID, crypto.getRandomValues, crypto.subtle
+// SHA/HMAC/AES-GCM/PBKDF2/HKDF/JWK), Base64URL, TextEncoder/TextDecoder, and JS ArrayBuffer helpers.
+
+import "base64"
+import "crypto_hash"
+import "crypto_sym"
+import "strings"
+import "uuid"
+import "./js_value"
+import "./js_vm"
+
+pub const CRYPTO_METHODS_PIPE: str   = "randomUUID|getRandomValues"
+pub const SUBTLE_METHODS_PIPE: str   = "digest|importKey|exportKey|generateKey|sign|verify|encrypt|decrypt|deriveBits|deriveKey"
+pub const TEXT_DEC_METHODS_PIPE: str = "decode"
+pub const TEXT_ENC_METHODS_PIPE: str = "encode|encodeInto"
+
+pub type CryptoKeyState = record {
+    pub keyType: str
+    pub extractable: bool
+    pub algName: str
+    pub hashName: str
+    pub lengthBits: int
+    pub usages: []str
+    pub rawKey: []byte
+}
+
+// ---------------------------------------------------------------- Shared Buffer, Promise & Encoding Helpers
+
+fn argAt(args: &[js_value.JsVal], i: int): js_value.JsVal {
+    return if i < len(args) { args[i] } else { js_value.JS_UNDEF }
+}
+
+fn toSafeInt(vm: mut &js_vm.JsVm, v: js_value.JsVal): int {
+    let n = vm.toNumber(v)
+    if n.isNaN() || n.isInf() { return 0 }
+    if n >= 9007199254740991.0f { return 9007199254740991 }
+    if n <= -9007199254740991.0f { return -9007199254740991 }
+    return int(n.trunc())
+}
+
+pub fn makeResolvedPromise(vm: mut &js_vm.JsVm, val: js_value.JsVal): js_value.JsVal {
+    let pObj = vm.heap.allocPromise(vm.promiseProtoIdx)
+    let aux = int(vm.heap.objects[int(pObj)].auxIdx)
+    vm.heap.promises[aux].state = js_value.PROMISE_FULFILLED
+    vm.heap.promises[aux].result = val
+    return js_value.valObj(pObj)
+}
+
+pub fn makeRejectedPromise(vm: mut &js_vm.JsVm, errVal: js_value.JsVal): js_value.JsVal {
+    let pObj = vm.heap.allocPromise(vm.promiseProtoIdx)
+    let aux = int(vm.heap.objects[int(pObj)].auxIdx)
+    vm.heap.promises[aux].state = js_value.PROMISE_REJECTED
+    vm.heap.promises[aux].result = errVal
+    return js_value.valObj(pObj)
+}
+
+pub fn makeU8Array(vm: mut &js_vm.JsVm, bs: &[byte]): js_value.JsVal {
+    let n = len(bs)
+    let objIdx = vm.heap.allocTypedArray(js_value.TA_U8, n, vm.typedArrayProtoIdx)
+    let aux = int(vm.heap.objects[int(objIdx)].auxIdx)
+    for i in 0..n { vm.heap.typedArrays[aux].data[i] = bs[i] }
+    return js_value.valObj(objIdx)
+}
+
+pub fn makeArrayBuffer(vm: mut &js_vm.JsVm, bs: &[byte]): u32 {
+    let n = len(bs)
+    let objIdx = vm.heap.allocTypedArray(js_value.TA_U8, n, vm.typedArrayProtoIdx)
+    let aux = int(vm.heap.objects[int(objIdx)].auxIdx)
+    vm.heap.typedArrays[aux].flags |= js_value.TA_FLAG_BUFFER
+    for i in 0..n { vm.heap.typedArrays[aux].data[i] = bs[i] }
+    return objIdx
+}
+
+pub fn extractBytesFromJsVal(vm: &js_vm.JsVm, v: js_value.JsVal): []byte {
+    if js_value.isObj(v) {
+        let oi = int(js_value.asIdx(v))
+        if vm.heap.objects[oi].kind == js_value.OBJ_TYPED_ARRAY {
+            let ta = &vm.heap.typedArrays[int(vm.heap.objects[oi].auxIdx)]
+            let dataAux = if ta.bufferObjIdx != js_value.NO_IDX {
+                int(vm.heap.objects[int(ta.bufferObjIdx)].auxIdx)
+            } else { int(vm.heap.objects[oi].auxIdx) }
+            let src = &vm.heap.typedArrays[dataAux].data
+            let off = int(ta.byteOffset)
+            let bl = int(ta.byteLength)
+            var out: []byte = withCapacity(bl)
+            for i in 0..bl {
+                if off + i < len(src) { append(mut &out, src[off + i]) }
+            }
+            return out
+        }
+    }
+    if js_value.isStr(v) {
+        let s = vm.heap.strToLex(v)
+        return strToBytes(&s)
+    }
+    return []
+}
+
+pub fn base64UrlEncode(bs: &[byte]): str {
+    let raw = strFromBytes(bs)
+    let b64 = base64.encode(&raw)
+    var out = ""
+    for i in 0..len(b64) {
+        let c = strByte(&b64, i)
+        if c == byte('+') { out.addByte(byte('-')) }
+        else if c == byte('/') { out.addByte(byte('_')) }
+        else if c == byte('=') { continue }
+        else { out.addByte(c) }
+    }
+    return out
+}
+
+pub fn base64UrlDecode(s: &str): Option[[]byte] {
+    var std = ""
+    for i in 0..len(s) {
+        let c = strByte(s, i)
+        if c == byte('-') { std.addByte(byte('+')) }
+        else if c == byte('_') { std.addByte(byte('/')) }
+        else { std.addByte(c) }
+    }
+    match base64.decodeLenient(&std) {
+        Ok(dec) { return Some(strToBytes(&dec)) }
+        Err(_) { return None }
+    }
+}
+
+pub fn generateUuidV4Str(): str {
+    match uuid.v4() {
+        Ok(u) { return u.toStr() }
+        Err(_) { return "00000000-0000-4000-8000-000000000000" }
+    }
+}
+
+// ---------------------------------------------------------------- TextDecoder / TextEncoder
+
+pub fn textDecoderMethodCall(vm: mut &js_vm.JsVm, mname: &str, args: &[js_value.JsVal]): js_value.JsVal {
+    if mname == "decode" {
+        if len(args) == 0 || js_value.isNullish(args[0]) { return vm.heap.newStr("") }
+        let bs = extractBytesFromJsVal(vm, args[0])
+        let s = strFromBytes(&bs)
+        return vm.heap.newStr(&s)
+    }
+    return js_value.JS_UNDEF
+}
+
+pub fn textEncoderMethodCall(vm: mut &js_vm.JsVm, mname: &str, args: &[js_value.JsVal]): js_value.JsVal {
+    if mname == "encode" {
+        let s = if len(args) > 0 && args[0] != js_value.JS_UNDEF { vm.valToStr(args[0]) } else { "" }
+        let bs = strToBytes(&s)
+        return makeU8Array(vm, &bs)
+    }
+    if mname == "encodeInto" {
+        let s = if len(args) > 0 && args[0] != js_value.JS_UNDEF { vm.valToStr(args[0]) } else { "" }
+        let bs = strToBytes(&s)
+        var written = 0
+        let dstV = argAt(args, 1)
+        if js_value.isObj(dstV) {
+            let oi = int(js_value.asIdx(dstV))
+            if vm.heap.objects[oi].kind == js_value.OBJ_TYPED_ARRAY {
+                let aux = int(vm.heap.objects[oi].auxIdx)
+                let bufObjIdx = vm.heap.typedArrays[aux].bufferObjIdx
+                let dAux = if bufObjIdx != js_value.NO_IDX { int(vm.heap.objects[int(bufObjIdx)].auxIdx) } else { aux }
+                let off = int(vm.heap.typedArrays[aux].byteOffset)
+                let cap = int(vm.heap.typedArrays[aux].byteLength)
+                let n = if len(bs) < cap { len(bs) } else { cap }
+                for i in 0..n { vm.heap.typedArrays[dAux].data[off + i] = bs[i] }
+                written = n
+            }
+        }
+        let resO = vm.heap.newPlainObj(vm.objectProtoIdx)
+        vm.heap.setProp(resO, vm.heap.internProp("read"), js_value.valInt(i32(written)))
+        vm.heap.setProp(resO, vm.heap.internProp("written"), js_value.valInt(i32(written)))
+        return js_value.valObj(resO)
+    }
+    return js_value.JS_UNDEF
+}
+
+// ---------------------------------------------------------------- WebCrypto & SubtleCrypto
+
+fn extractAlgName(vm: mut &js_vm.JsVm, v: js_value.JsVal): str {
+    if js_value.isStr(v) { return strings.toUpperAscii(&vm.heap.strToLex(v)) }
+    if js_value.isObj(v) {
+        let oi = js_value.asIdx(v)
+        let nv = vm.heap.getProp(oi, vm.heap.internProp("name"))
+        if js_value.isStr(nv) { return strings.toUpperAscii(&vm.heap.strToLex(nv)) }
+    }
+    return ""
+}
+
+fn extractHashName(vm: mut &js_vm.JsVm, algVal: js_value.JsVal): str {
+    if js_value.isObj(algVal) {
+        let hv = vm.heap.getProp(js_value.asIdx(algVal), vm.heap.internProp("hash"))
+        if !js_value.isNullish(hv) { return extractAlgName(vm, hv) }
+    }
+    return ""
+}
+
+fn parseCryptoHashAlg(name: &str): Option[crypto_hash.HashAlg] {
+    if name == "SHA-1" { return Some(crypto_hash.HashAlg.Sha1) }
+    if name == "SHA-256" { return Some(crypto_hash.HashAlg.Sha256) }
+    if name == "SHA-384" { return Some(crypto_hash.HashAlg.Sha384) }
+    if name == "SHA-512" { return Some(crypto_hash.HashAlg.Sha512) }
+    return None
+}
+
+fn defaultHashBits(name: &str): int {
+    if name == "SHA-1" { return 160 }
+    if name == "SHA-384" { return 384 }
+    if name == "SHA-512" { return 512 }
+    return 256
+}
+
+fn extractStrArray(vm: &js_vm.JsVm, v: js_value.JsVal): []str {
+    var out: []str = []
+    if js_value.isObj(v) {
+        let oi = int(js_value.asIdx(v))
+        if vm.heap.objects[oi].kind == js_value.OBJ_ARRAY {
+            for i in 0..len(vm.heap.objects[oi].elements) {
+                append(mut &out, vm.valToStr(vm.heap.objects[oi].elements[i]))
+            }
+        }
+    }
+    return out
+}
+
+fn hasUsage(usages: &[str], want: &str): bool {
+    for i in 0..len(usages) { if usages[i] == want { return true } }
+    return false
+}
+
+fn getCryptoKeyId(vm: &js_vm.JsVm, keysLen: int, hostMask: u32, hostIdMask: u32, hostKeyTag: u32, v: js_value.JsVal): int {
+    if !js_value.isObj(v) { return -1 }
+    let oi = int(js_value.asIdx(v))
+    if vm.heap.objects[oi].kind != js_value.OBJ_HOST || (vm.heap.objects[oi].auxIdx & hostMask) != hostKeyTag {
+        return -1
+    }
+    let kid = int(vm.heap.objects[oi].auxIdx & hostIdMask)
+    if kid < 0 || kid >= keysLen { return -1 }
+    return kid
+}
+
+fn deriveBitsCore(vm: mut &js_vm.JsVm, algVal: js_value.JsVal, baseKeyBytes: &[byte], bitLen: int): Result[[]byte, str] {
+    if bitLen <= 0 || (bitLen % 8) != 0 { return Err("deriveBits length must be positive multiple of 8") }
+    let byteLen = bitLen / 8
+    let algName = extractAlgName(vm, algVal)
+    let hName = extractHashName(vm, algVal)
+    let hAlg = match parseCryptoHashAlg(&hName) {
+        Some(a) { a }
+        None { return Err("Unsupported hash algorithm: " + hName) }
+    }
+    if !js_value.isObj(algVal) { return Err("Invalid derivation algorithm") }
+    let aoi = js_value.asIdx(algVal)
+    let salt = extractBytesFromJsVal(vm, vm.heap.getProp(aoi, vm.heap.internProp("salt")))
+    if algName == "PBKDF2" {
+        let iters = toSafeInt(vm, vm.heap.getProp(aoi, vm.heap.internProp("iterations")))
+        if iters < 1 { return Err("PBKDF2 iterations must be >= 1") }
+        return crypto_hash.pbkdf2(hAlg, baseKeyBytes, &salt, iters, byteLen)
+    }
+    if algName == "HKDF" {
+        let info = extractBytesFromJsVal(vm, vm.heap.getProp(aoi, vm.heap.internProp("info")))
+        return crypto_hash.hkdf(hAlg, &salt, baseKeyBytes, &info, byteLen)
+    }
+    return Err("Unsupported derivation algorithm: " + algName)
+}
+
+pub fn cryptoKeyPropGet(vm: mut &js_vm.JsVm, keys: &[CryptoKeyState], kid: int, pname: &str): js_value.JsVal {
+    if kid < 0 || kid >= len(keys) { return js_value.JS_UNDEF }
+    let ck = &keys[kid]
+    if pname == "type" { return vm.heap.newStr(&ck.keyType) }
+    if pname == "extractable" { return js_value.valBool(ck.extractable) }
+    if pname == "algorithm" {
+        let ao = vm.heap.newPlainObj(vm.objectProtoIdx)
+        vm.heap.setProp(ao, vm.heap.internProp("name"), vm.heap.newStr(&ck.algName))
+        if ck.lengthBits > 0 { vm.heap.setProp(ao, vm.heap.internProp("length"), js_value.valInt(i32(ck.lengthBits))) }
+        if len(ck.hashName) > 0 {
+            let ho = vm.heap.newPlainObj(vm.objectProtoIdx)
+            vm.heap.setProp(ho, vm.heap.internProp("name"), vm.heap.newStr(&ck.hashName))
+            vm.heap.setProp(ao, vm.heap.internProp("hash"), js_value.valObj(ho))
+        }
+        return js_value.valObj(ao)
+    }
+    if pname == "usages" {
+        let arr = vm.heap.newArrayObj(vm.arrayProtoIdx, len(ck.usages))
+        for i in 0..len(ck.usages) { append(mut &vm.heap.objects[int(arr)].elements, vm.heap.newStr(&ck.usages[i])) }
+        return js_value.valObj(arr)
+    }
+    return js_value.JS_UNDEF
+}
+
+pub fn cryptoMethodCall(vm: mut &js_vm.JsVm, mname: &str, args: &[js_value.JsVal]): Result[js_value.JsVal, js_value.JsVal] {
+    if mname == "randomUUID" {
+        let u = generateUuidV4Str()
+        return Ok(vm.heap.newStr(&u))
+    }
+    if mname == "getRandomValues" {
+        let tv = argAt(args, 0)
+        if !js_value.isObj(tv) { return Err(vm.makeError("TypeError", "getRandomValues requires TypedArray")) }
+        let oi = int(js_value.asIdx(tv))
+        if vm.heap.objects[oi].kind != js_value.OBJ_TYPED_ARRAY {
+            return Err(vm.makeError("TypeError", "getRandomValues requires TypedArray"))
+        }
+        let aux = int(vm.heap.objects[oi].auxIdx)
+        let taFlags = vm.heap.typedArrays[aux].flags
+        if (taFlags & js_value.TA_FLAG_BUFFER) != byte(0) {
+            return Err(vm.makeError("TypeError", "getRandomValues requires TypedArray view, not ArrayBuffer"))
+        }
+        let bl = int(vm.heap.typedArrays[aux].byteLength)
+        let off = int(vm.heap.typedArrays[aux].byteOffset)
+        let bufObjIdx = vm.heap.typedArrays[aux].bufferObjIdx
+        if bl > 65536 { return Err(vm.makeError("QuotaExceededError", "getRandomValues quota exceeded")) }
+        let dataAux = if bufObjIdx != js_value.NO_IDX {
+            int(vm.heap.objects[int(bufObjIdx)].auxIdx)
+        } else { aux }
+        match crypto_hash.randomBytes(bl) {
+            Ok(rnd) {
+                for i in 0..bl {
+                    if off + i < len(vm.heap.typedArrays[dataAux].data) {
+                        vm.heap.typedArrays[dataAux].data[off + i] = rnd[i]
+                    }
+                }
+                return Ok(tv)
+            }
+            Err(e) { return Err(vm.makeError("OperationError", &e)) }
+        }
+    }
+    return Ok(js_value.JS_UNDEF)
+}
+
+fn allocCryptoKeyHost(vm: mut &js_vm.JsVm, keyProtoIdx: u32, hostKeyTag: u32, hostIdMask: u32, kid: int): js_value.JsVal {
+    let p = if keyProtoIdx != js_value.NO_IDX { keyProtoIdx } else { vm.objectProtoIdx }
+    return js_value.valObj(vm.heap.allocObject(js_value.OBJ_HOST, p, hostKeyTag | (u32(kid) & hostIdMask)))
+}
+
+pub fn subtleMethodCall(
+    vm: mut &js_vm.JsVm, keys: mut &[]CryptoKeyState,
+    keyProtoIdx: u32, hostMask: u32, hostIdMask: u32, hostKeyTag: u32,
+    mname: &str, args: &[js_value.JsVal]
+): js_value.JsVal {
+    if mname == "digest" {
+        let algName = extractAlgName(vm, argAt(args, 0))
+        match parseCryptoHashAlg(&algName) {
+            Some(hAlg) {
+                let data = extractBytesFromJsVal(vm, argAt(args, 1))
+                let out = crypto_hash.digest(hAlg, &data)
+                return makeResolvedPromise(vm, js_value.valObj(makeArrayBuffer(vm, &out)))
+            }
+            None { return makeRejectedPromise(vm, vm.makeError("NotSupportedError", &("Unsupported digest algorithm: " + algName))) }
+        }
+    }
+    if mname == "generateKey" {
+        let algVal = argAt(args, 0)
+        let algName = extractAlgName(vm, algVal)
+        let extractable = js_value.isTruthy(argAt(args, 1), &vm.heap)
+        let usages = extractStrArray(vm, argAt(args, 2))
+        if algName == "AES-GCM" {
+            var bits = 256
+            if js_value.isObj(algVal) {
+                let lv = vm.heap.getProp(js_value.asIdx(algVal), vm.heap.internProp("length"))
+                if js_value.isNumber(lv) { bits = toSafeInt(vm, lv) }
+            }
+            if bits != 128 && bits != 256 {
+                return makeRejectedPromise(vm, vm.makeError("OperationError", "AES-GCM key length must be 128 or 256"))
+            }
+            match crypto_hash.randomBytes(bits / 8) {
+                Ok(raw) {
+                    let kid = len(keys)
+                    append(keys, CryptoKeyState{
+                        keyType: "secret", extractable: extractable, algName: "AES-GCM",
+                        hashName: "", lengthBits: bits, usages: usages, rawKey: raw
+                    })
+                    return makeResolvedPromise(vm, allocCryptoKeyHost(vm, keyProtoIdx, hostKeyTag, hostIdMask, kid))
+                }
+                Err(e) { return makeRejectedPromise(vm, vm.makeError("OperationError", &e)) }
+            }
+        }
+        if algName == "HMAC" {
+            var hName = extractHashName(vm, algVal)
+            if len(hName) == 0 { hName = "SHA-256" }
+            if parseCryptoHashAlg(&hName).isNone() {
+                return makeRejectedPromise(vm, vm.makeError("NotSupportedError", &("Unsupported HMAC hash: " + hName)))
+            }
+            var bits = defaultHashBits(&hName)
+            if js_value.isObj(algVal) {
+                let lv = vm.heap.getProp(js_value.asIdx(algVal), vm.heap.internProp("length"))
+                if js_value.isNumber(lv) { bits = toSafeInt(vm, lv) }
+            }
+            if bits < 8 || (bits % 8) != 0 {
+                return makeRejectedPromise(vm, vm.makeError("OperationError", "Invalid HMAC key length"))
+            }
+            match crypto_hash.randomBytes(bits / 8) {
+                Ok(raw) {
+                    let kid = len(keys)
+                    append(keys, CryptoKeyState{
+                        keyType: "secret", extractable: extractable, algName: "HMAC",
+                        hashName: hName, lengthBits: bits, usages: usages, rawKey: raw
+                    })
+                    return makeResolvedPromise(vm, allocCryptoKeyHost(vm, keyProtoIdx, hostKeyTag, hostIdMask, kid))
+                }
+                Err(e) { return makeRejectedPromise(vm, vm.makeError("OperationError", &e)) }
+            }
+        }
+        return makeRejectedPromise(vm, vm.makeError("NotSupportedError", &("Unsupported generateKey algorithm: " + algName)))
+    }
+    if mname == "importKey" {
+        let fmt = strings.toLowerAscii(&vm.valToStr(argAt(args, 0)))
+        let keyData = argAt(args, 1)
+        let algVal = argAt(args, 2)
+        let extractable = js_value.isTruthy(argAt(args, 3), &vm.heap)
+        let usages = extractStrArray(vm, argAt(args, 4))
+        let algName = extractAlgName(vm, algVal)
+        var rawKey: []byte = []
+        if fmt == "raw" {
+            rawKey = extractBytesFromJsVal(vm, keyData)
+        } else if fmt == "jwk" {
+            if !js_value.isObj(keyData) {
+                return makeRejectedPromise(vm, vm.makeError("DataError", "JWK keyData must be object"))
+            }
+            let kv = vm.heap.getProp(js_value.asIdx(keyData), vm.heap.internProp("k"))
+            if !js_value.isStr(kv) {
+                return makeRejectedPromise(vm, vm.makeError("DataError", "JWK missing 'k' field"))
+            }
+            match base64UrlDecode(&vm.heap.strToLex(kv)) {
+                Some(bs) { rawKey = bs }
+                None { return makeRejectedPromise(vm, vm.makeError("DataError", "Invalid base64url in JWK")) }
+            }
+        } else {
+            return makeRejectedPromise(vm, vm.makeError("NotSupportedError", &("Unsupported key format: " + fmt)))
+        }
+        var hName = ""
+        if algName == "HMAC" {
+            hName = extractHashName(vm, algVal)
+            if len(hName) == 0 { hName = "SHA-256" }
+            if parseCryptoHashAlg(&hName).isNone() {
+                return makeRejectedPromise(vm, vm.makeError("NotSupportedError", &("Unsupported HMAC hash: " + hName)))
+            }
+        } else if algName == "AES-GCM" {
+            if len(rawKey) != 16 && len(rawKey) != 32 {
+                return makeRejectedPromise(vm, vm.makeError("DataError", "AES-GCM key must be 128 or 256 bits"))
+            }
+        } else if algName != "PBKDF2" && algName != "HKDF" {
+            return makeRejectedPromise(vm, vm.makeError("NotSupportedError", &("Unsupported importKey algorithm: " + algName)))
+        }
+        let kid = len(keys)
+        let bits = len(rawKey) * 8
+        append(keys, CryptoKeyState{
+            keyType: "secret", extractable: extractable, algName: algName,
+            hashName: hName, lengthBits: bits, usages: usages, rawKey: rawKey
+        })
+        return makeResolvedPromise(vm, allocCryptoKeyHost(vm, keyProtoIdx, hostKeyTag, hostIdMask, kid))
+    }
+    if mname == "exportKey" {
+        let fmt = strings.toLowerAscii(&vm.valToStr(argAt(args, 0)))
+        let kid = getCryptoKeyId(vm, len(keys), hostMask, hostIdMask, hostKeyTag, argAt(args, 1))
+        if kid < 0 { return makeRejectedPromise(vm, vm.makeError("TypeError", "Invalid CryptoKey")) }
+        let ck = &keys[kid]
+        if !ck.extractable {
+            return makeRejectedPromise(vm, vm.makeError("InvalidAccessError", "Key is not extractable"))
+        }
+        if fmt == "raw" {
+            return makeResolvedPromise(vm, js_value.valObj(makeArrayBuffer(vm, &ck.rawKey)))
+        }
+        if fmt == "jwk" {
+            let kObj = vm.heap.newPlainObj(vm.objectProtoIdx)
+            vm.heap.setProp(kObj, vm.heap.internProp("kty"), vm.heap.newStr("oct"))
+            let kB64 = base64UrlEncode(&ck.rawKey)
+            vm.heap.setProp(kObj, vm.heap.internProp("k"), vm.heap.newStr(&kB64))
+            vm.heap.setProp(kObj, vm.heap.internProp("ext"), js_value.JS_TRUE)
+            var jwkAlg = ""
+            if ck.algName == "HMAC" {
+                if ck.hashName == "SHA-256" { jwkAlg = "HS256" }
+                else if ck.hashName == "SHA-384" { jwkAlg = "HS384" }
+                else if ck.hashName == "SHA-512" { jwkAlg = "HS512" }
+                else if ck.hashName == "SHA-1" { jwkAlg = "HS1" }
+            } else if ck.algName == "AES-GCM" {
+                jwkAlg = if ck.lengthBits == 128 { "A128GCM" } else { "A256GCM" }
+            }
+            if len(jwkAlg) > 0 { vm.heap.setProp(kObj, vm.heap.internProp("alg"), vm.heap.newStr(&jwkAlg)) }
+            let ops = vm.heap.newArrayObj(vm.arrayProtoIdx, len(ck.usages))
+            for ui in 0..len(ck.usages) {
+                append(mut &vm.heap.objects[int(ops)].elements, vm.heap.newStr(&ck.usages[ui]))
+            }
+            vm.heap.setProp(kObj, vm.heap.internProp("key_ops"), js_value.valObj(ops))
+            return makeResolvedPromise(vm, js_value.valObj(kObj))
+        }
+        return makeRejectedPromise(vm, vm.makeError("NotSupportedError", &("Unsupported exportKey format: " + fmt)))
+    }
+    if mname == "sign" {
+        let algName = extractAlgName(vm, argAt(args, 0))
+        let kid = getCryptoKeyId(vm, len(keys), hostMask, hostIdMask, hostKeyTag, argAt(args, 1))
+        if kid < 0 { return makeRejectedPromise(vm, vm.makeError("TypeError", "Invalid CryptoKey")) }
+        let ck = &keys[kid]
+        if algName != "HMAC" || ck.algName != "HMAC" {
+            return makeRejectedPromise(vm, vm.makeError("NotSupportedError", "Only HMAC sign is supported"))
+        }
+        if !hasUsage(&ck.usages, "sign") {
+            return makeRejectedPromise(vm, vm.makeError("InvalidAccessError", "Key does not allow sign"))
+        }
+        let hAlg = match parseCryptoHashAlg(&ck.hashName) {
+            Some(a) { a }
+            None { return makeRejectedPromise(vm, vm.makeError("NotSupportedError", "Unsupported HMAC hash")) }
+        }
+        let data = extractBytesFromJsVal(vm, argAt(args, 2))
+        let mac = crypto_hash.hmac(hAlg, &ck.rawKey, &data)
+        return makeResolvedPromise(vm, js_value.valObj(makeArrayBuffer(vm, &mac)))
+    }
+    if mname == "verify" {
+        let algName = extractAlgName(vm, argAt(args, 0))
+        let kid = getCryptoKeyId(vm, len(keys), hostMask, hostIdMask, hostKeyTag, argAt(args, 1))
+        if kid < 0 { return makeRejectedPromise(vm, vm.makeError("TypeError", "Invalid CryptoKey")) }
+        let ck = &keys[kid]
+        if algName != "HMAC" || ck.algName != "HMAC" {
+            return makeRejectedPromise(vm, vm.makeError("NotSupportedError", "Only HMAC verify is supported"))
+        }
+        if !hasUsage(&ck.usages, "verify") {
+            return makeRejectedPromise(vm, vm.makeError("InvalidAccessError", "Key does not allow verify"))
+        }
+        let hAlg = match parseCryptoHashAlg(&ck.hashName) {
+            Some(a) { a }
+            None { return makeRejectedPromise(vm, vm.makeError("NotSupportedError", "Unsupported HMAC hash")) }
+        }
+        let sig = extractBytesFromJsVal(vm, argAt(args, 2))
+        let data = extractBytesFromJsVal(vm, argAt(args, 3))
+        let mac = crypto_hash.hmac(hAlg, &ck.rawKey, &data)
+        return makeResolvedPromise(vm, js_value.valBool(crypto_hash.constantTimeEq(&mac, &sig)))
+    }
+    if mname == "encrypt" || mname == "decrypt" {
+        let algVal = argAt(args, 0)
+        let algName = extractAlgName(vm, algVal)
+        let kid = getCryptoKeyId(vm, len(keys), hostMask, hostIdMask, hostKeyTag, argAt(args, 1))
+        if kid < 0 { return makeRejectedPromise(vm, vm.makeError("TypeError", "Invalid CryptoKey")) }
+        let ck = &keys[kid]
+        if algName != "AES-GCM" || ck.algName != "AES-GCM" {
+            return makeRejectedPromise(vm, vm.makeError("NotSupportedError", "Only AES-GCM is supported"))
+        }
+        if !hasUsage(&ck.usages, mname) {
+            return makeRejectedPromise(vm, vm.makeError("InvalidAccessError", "Key usage not permitted"))
+        }
+        if !js_value.isObj(algVal) { return makeRejectedPromise(vm, vm.makeError("TypeError", "AES-GCM requires algorithm object")) }
+        let aoi = js_value.asIdx(algVal)
+        let iv = extractBytesFromJsVal(vm, vm.heap.getProp(aoi, vm.heap.internProp("iv")))
+        let aadV = vm.heap.getProp(aoi, vm.heap.internProp("additionalData"))
+        let aad: []byte = if !js_value.isNullish(aadV) { extractBytesFromJsVal(vm, aadV) } else { [] }
+        let input = extractBytesFromJsVal(vm, argAt(args, 2))
+        if mname == "encrypt" {
+            match crypto_sym.aesGcmSeal(&ck.rawKey, &iv, &aad, &input) {
+                Ok(out) { return makeResolvedPromise(vm, js_value.valObj(makeArrayBuffer(vm, &out))) }
+                Err(e) { return makeRejectedPromise(vm, vm.makeError("OperationError", &e)) }
+            }
+        }
+        match crypto_sym.aesGcmOpen(&ck.rawKey, &iv, &aad, &input) {
+            Ok(out) { return makeResolvedPromise(vm, js_value.valObj(makeArrayBuffer(vm, &out))) }
+            Err(e) { return makeRejectedPromise(vm, vm.makeError("OperationError", &e)) }
+        }
+    }
+    if mname == "deriveBits" {
+        let algVal = argAt(args, 0)
+        let kid = getCryptoKeyId(vm, len(keys), hostMask, hostIdMask, hostKeyTag, argAt(args, 1))
+        if kid < 0 { return makeRejectedPromise(vm, vm.makeError("TypeError", "Invalid base CryptoKey")) }
+        let ck = &keys[kid]
+        if !hasUsage(&ck.usages, "deriveBits") {
+            return makeRejectedPromise(vm, vm.makeError("InvalidAccessError", "Key does not allow deriveBits"))
+        }
+        let bitLen = toSafeInt(vm, argAt(args, 2))
+        match deriveBitsCore(vm, algVal, &ck.rawKey, bitLen) {
+            Ok(out) { return makeResolvedPromise(vm, js_value.valObj(makeArrayBuffer(vm, &out))) }
+            Err(e) { return makeRejectedPromise(vm, vm.makeError("OperationError", &e)) }
+        }
+    }
+    if mname == "deriveKey" {
+        let algVal = argAt(args, 0)
+        let kid = getCryptoKeyId(vm, len(keys), hostMask, hostIdMask, hostKeyTag, argAt(args, 1))
+        if kid < 0 { return makeRejectedPromise(vm, vm.makeError("TypeError", "Invalid base CryptoKey")) }
+        if !hasUsage(&keys[kid].usages, "deriveKey") {
+            return makeRejectedPromise(vm, vm.makeError("InvalidAccessError", "Key does not allow deriveKey"))
+        }
+        let derivedAlgVal = argAt(args, 2)
+        let extractable = js_value.isTruthy(argAt(args, 3), &vm.heap)
+        let usages = extractStrArray(vm, argAt(args, 4))
+        let dName = extractAlgName(vm, derivedAlgVal)
+        var dHash = extractHashName(vm, derivedAlgVal)
+        var dBits = 256
+        if js_value.isObj(derivedAlgVal) {
+            let lv = vm.heap.getProp(js_value.asIdx(derivedAlgVal), vm.heap.internProp("length"))
+            if js_value.isNumber(lv) { dBits = toSafeInt(vm, lv) }
+            else if dName == "HMAC" && len(dHash) > 0 { dBits = defaultHashBits(&dHash) }
+        }
+        if dName == "HMAC" && len(dHash) == 0 { dHash = "SHA-256" }
+        match deriveBitsCore(vm, algVal, &keys[kid].rawKey, dBits) {
+            Ok(raw) {
+                let newKid = len(keys)
+                append(keys, CryptoKeyState{
+                    keyType: "secret", extractable: extractable, algName: dName,
+                    hashName: dHash, lengthBits: dBits, usages: usages, rawKey: raw
+                })
+                return makeResolvedPromise(vm, allocCryptoKeyHost(vm, keyProtoIdx, hostKeyTag, hostIdMask, newKid))
+            }
+            Err(e) { return makeRejectedPromise(vm, vm.makeError("OperationError", &e)) }
+        }
+    }
+    return makeRejectedPromise(vm, vm.makeError("NotSupportedError", &("Unsupported subtle method: " + mname.clone())))
+}

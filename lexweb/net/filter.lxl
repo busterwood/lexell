@@ -1,0 +1,893 @@
+// filter: EasyList / uBlock Origin ad & tracker firewall for LexWeb.
+// Designed for < 1 us average lookup via zero-allocation reversed-label
+// domain trie, token inverted index, and RE2 DFA regex matcher.
+
+import "regex"
+import "strings"
+import "./whatwg_url"
+
+pub const RES_OTHER = 1
+pub const RES_SCRIPT = 2
+pub const RES_IMAGE = 4
+pub const RES_STYLESHEET = 8
+pub const RES_XHR = 16
+pub const RES_SUBDOCUMENT = 32
+pub const RES_FONT = 64
+pub const RES_MEDIA = 128
+pub const RES_WEBSOCKET = 256
+pub const RES_DOCUMENT = 512
+pub const RES_ALL = 1023
+
+pub type FilterDecision = value record {
+    pub blocked: bool
+    pub matchedRule: int
+    pub isException: bool
+}
+
+type RuleFlags = value record {
+    ruleId: int
+    resMask: int
+    thirdPartyOnly: bool
+    firstPartyOnly: bool
+    isException: bool
+    hasDomainOpt: bool
+    domainOptIdx: int
+}
+
+type DomainOpt = value record {
+    includeDomains: []str
+    excludeDomains: []str
+}
+
+type DomainRule = value record {
+    flags: RuleFlags
+    pathPattern: str
+    pathAnchored: bool
+    nextInNode: int
+}
+
+type TrieNode = value record {
+    label: str
+    nextCollision: int
+    ruleHead: int
+}
+
+type DomainTrie = record {
+    nodes: []TrieNode
+    edges: FastMap[u64, int]
+    rules: []DomainRule
+}
+
+type PatternRule = value record {
+    flags: RuleFlags
+    pattern: str
+    leftAnchored: bool
+    rightAnchored: bool
+    token: str
+    nextInBucket: int
+}
+
+type RegexRule = record {
+    flags: RuleFlags
+    re: regex.Regex
+}
+
+pub type FilterEngine = record {
+    blockTrie: DomainTrie
+    excTrie: DomainTrie
+    blockPatterns: []PatternRule
+    blockTokenBuckets: FastMap[u64, int]
+    blockGeneric: []int
+    excPatterns: []PatternRule
+    excTokenBuckets: FastMap[u64, int]
+    excGeneric: []int
+    blockRegex: []RegexRule
+    excRegex: []RegexRule
+    domainOpts: []DomainOpt
+    totalRules: int
+}
+
+fn newDomainTrie(): DomainTrie {
+    var nodes: []TrieNode = []
+    append(mut &nodes, TrieNode{label: "", nextCollision: -1, ruleHead: -1})
+    return DomainTrie{
+        nodes: nodes,
+        edges: newFastMap(),
+        rules: [],
+    }
+}
+
+pub fn newFilterEngine(): FilterEngine {
+    return FilterEngine{
+        blockTrie: newDomainTrie(),
+        excTrie: newDomainTrie(),
+        blockPatterns: [],
+        blockTokenBuckets: newFastMap(),
+        blockGeneric: [],
+        excPatterns: [],
+        excTokenBuckets: newFastMap(),
+        excGeneric: [],
+        blockRegex: [],
+        excRegex: [],
+        domainOpts: [],
+        totalRules: 0,
+    }
+}
+
+pub fn (f: &FilterEngine) ruleCount(): int {
+    return f.totalRules
+}
+
+// ------------------------------------------------------------ ASCII / Hash helpers (zero-alloc)
+
+fn toLowerByte(c: byte): byte {
+    if c >= byte(65) && c <= byte(90) {
+        return byte(int(c) + 32)
+    }
+    return c
+}
+
+fn isTokenChar(c: byte): bool {
+    if c >= byte(97) && c <= byte(122) { return true }
+    if c >= byte(65) && c <= byte(90) { return true }
+    if c >= byte(48) && c <= byte(57) { return true }
+    return c == byte(95) || c == byte(45)
+}
+
+fn isSeparator(c: byte): bool {
+    if c >= byte(97) && c <= byte(122) { return false }
+    if c >= byte(65) && c <= byte(90) { return false }
+    if c >= byte(48) && c <= byte(57) { return false }
+    if c == byte(95) || c == byte(45) || c == byte(46) || c == byte(37) { return false }
+    return true
+}
+
+fn hashSliceLower(s: &str, start: int, end: int): u64 {
+    var h: u64 = 14695981039346656037
+    let prime: u64 = 1099511628211
+    var i = start
+    while i < end {
+        let c = toLowerByte(s[i])
+        h = (h ^ u64(c)) *% prime
+        i += 1
+    }
+    return h
+}
+
+fn edgeKey(parentId: int, labelHash: u64): u64 {
+    let m1: u64 = 0x9e3779b97f4a7c15
+    let m2: u64 = 0xbf58476d1ce4e5b9
+    let p = u64(parentId) *% m1
+    return (labelHash ^ p) *% m2
+}
+
+fn eqLowerSlice(s: &str, start: int, end: int, lowerTarget: &str): bool {
+    let n = end - start
+    if n != len(lowerTarget) { return false }
+    var i = 0
+    while i < n {
+        if toLowerByte(s[start + i]) != lowerTarget[i] { return false }
+        i += 1
+    }
+    return true
+}
+
+// ------------------------------------------------------------ URL & eTLD+1 extraction (via whatwg_url, zero-alloc)
+
+fn computeThirdParty(reqUrl: &str, req: &whatwg_url.UrlSpan, pageOrigin: &str, page: &whatwg_url.UrlSpan): bool {
+    if !page.valid || !req.valid { return false }
+    let rStart = whatwg_url.etldPlusOneStart(reqUrl, req.hS, req.hE)
+    let pStart = whatwg_url.etldPlusOneStart(pageOrigin, page.hS, page.hE)
+    return !whatwg_url.eqSpanFold(reqUrl, rStart, req.hE, pageOrigin, pStart, page.hE)
+}
+
+fn hostMatchesDomain(s: &str, hostStart: int, hostEnd: int, domain: &str): bool {
+    let hLen = hostEnd - hostStart
+    let dLen = len(domain)
+    if hLen < dLen || dLen == 0 { return false }
+    let off = hostEnd - dLen
+    if off > hostStart && s[off - 1] != byte(46) { return false }
+    return eqLowerSlice(s, off, hostEnd, domain)
+}
+
+// ------------------------------------------------------------ Pattern matching (zero-alloc)
+
+// Matches EasyList pattern (supporting `*` wildcard and `^` separator) against text[start..end].
+fn matchWildcardFrom(text: &str, tStart: int, tEnd: int, pat: &str, pStart: int, rightAnchor: bool): bool {
+    var ti = tStart
+    var pi = pStart
+    let pLen = len(pat)
+    var starPi = -1
+    var starTi = -1
+    while ti < tEnd || pi < pLen {
+        if pi < pLen && pat[pi] == byte(42) {
+            starPi = pi
+            starTi = ti
+            pi += 1
+            continue
+        }
+        if pi < pLen && pat[pi] == byte(94) {
+            if ti == tEnd {
+                pi += 1
+                continue
+            }
+            if isSeparator(text[ti]) {
+                ti += 1
+                pi += 1
+                continue
+            }
+        } else if pi < pLen && ti < tEnd && toLowerByte(text[ti]) == pat[pi] {
+            ti += 1
+            pi += 1
+            continue
+        }
+        if starPi >= 0 && starTi < tEnd {
+            starTi += 1
+            ti = starTi
+            pi = starPi + 1
+            continue
+        }
+        if pi == pLen && !rightAnchor {
+            return true
+        }
+        return false
+    }
+    return true
+}
+
+fn matchPatternUrl(urlText: &str, p: &PatternRule): bool {
+    let uLen = len(urlText)
+    let patLen = len(p.pattern)
+    if patLen == 0 { return true }
+    if p.leftAnchored {
+        return matchWildcardFrom(urlText, 0, uLen, &p.pattern, 0, p.rightAnchored)
+    }
+    let first = p.pattern[0]
+    if first == byte(42) || first == byte(94) {
+        var pos = 0
+        while pos <= uLen {
+            if matchWildcardFrom(urlText, pos, uLen, &p.pattern, 0, p.rightAnchored) {
+                return true
+            }
+            pos += 1
+        }
+        return false
+    }
+    var pos = 0
+    while pos < uLen {
+        if toLowerByte(urlText[pos]) == first {
+            if matchWildcardFrom(urlText, pos, uLen, &p.pattern, 0, p.rightAnchored) {
+                return true
+            }
+        }
+        pos += 1
+    }
+    return false
+}
+
+fn matchPathRule(urlText: &str, pathStart: int, dr: &DomainRule): bool {
+    let pLen = len(dr.pathPattern)
+    if pLen == 0 { return true }
+    let uLen = len(urlText)
+    if dr.pathAnchored {
+        return matchWildcardFrom(urlText, pathStart, uLen, &dr.pathPattern, 0, false)
+    }
+    let first = dr.pathPattern[0]
+    var pos = pathStart
+    while pos < uLen {
+        if first == byte(42) || first == byte(94) || toLowerByte(urlText[pos]) == first {
+            if matchWildcardFrom(urlText, pos, uLen, &dr.pathPattern, 0, false) {
+                return true
+            }
+        }
+        pos += 1
+    }
+    return false
+}
+
+// ------------------------------------------------------------ Trie insertion & lookup
+
+fn trieAddRule(trie: mut &DomainTrie, domain: &str, rule: DomainRule) {
+    var cur = 0
+    var segEnd = len(domain)
+    while segEnd > 0 {
+        var segStart = segEnd - 1
+        while segStart > 0 && domain[segStart - 1] != byte(46) {
+            segStart -= 1
+        }
+        let h = hashSliceLower(domain, segStart, segEnd)
+        let key = edgeKey(cur, h)
+        var child = -1
+        match trie.edges.get(&key) {
+            Some(headRef) {
+                var probe = headRef
+                while probe >= 0 {
+                    if eqLowerSlice(domain, segStart, segEnd, &trie.nodes[probe].label) {
+                        child = probe
+                        break
+                    }
+                    probe = trie.nodes[probe].nextCollision
+                }
+                if child < 0 {
+                    let newIdx = len(trie.nodes)
+                    let lbl = strings.toLowerAscii(domain[segStart..segEnd])
+                    append(mut &trie.nodes, TrieNode{label: lbl, nextCollision: headRef, ruleHead: -1})
+                    trie.edges.put(key, newIdx)
+                    child = newIdx
+                }
+            }
+            None {
+                let newIdx = len(trie.nodes)
+                let lbl = strings.toLowerAscii(domain[segStart..segEnd])
+                append(mut &trie.nodes, TrieNode{label: lbl, nextCollision: -1, ruleHead: -1})
+                trie.edges.put(key, newIdx)
+                child = newIdx
+            }
+        }
+        cur = child
+        if segStart == 0 { break }
+        segEnd = segStart - 1
+    }
+    let ruleIdx = len(trie.rules)
+    var r = rule
+    r.nextInNode = trie.nodes[cur].ruleHead
+    append(mut &trie.rules, r)
+    trie.nodes[cur].ruleHead = ruleIdx
+}
+
+fn flagsMatch(f: &FilterEngine, fl: &RuleFlags, resType: int, isThirdParty: bool, pageOrigin: &str, page: &whatwg_url.UrlSpan): bool {
+    if (fl.resMask & resType) == 0 { return false }
+    if fl.thirdPartyOnly && !isThirdParty { return false }
+    if fl.firstPartyOnly && isThirdParty { return false }
+    if fl.hasDomainOpt {
+        if !page.valid { return false }
+        let opt = &f.domainOpts[fl.domainOptIdx]
+        var i = 0
+        while i < len(opt.excludeDomains) {
+            if hostMatchesDomain(pageOrigin, page.hS, page.hE, &opt.excludeDomains[i]) {
+                return false
+            }
+            i += 1
+        }
+        if len(opt.includeDomains) > 0 {
+            var matched = false
+            var j = 0
+            while j < len(opt.includeDomains) {
+                if hostMatchesDomain(pageOrigin, page.hS, page.hE, &opt.includeDomains[j]) {
+                    matched = true
+                    break
+                }
+                j += 1
+            }
+            if !matched { return false }
+        }
+    }
+    return true
+}
+
+fn trieMatch(f: &FilterEngine, trie: &DomainTrie, reqUrl: &str, req: &whatwg_url.UrlSpan, resType: int, isThirdParty: bool, pageOrigin: &str, page: &whatwg_url.UrlSpan): int {
+    if len(trie.rules) == 0 || !req.valid { return -1 }
+    var cur = 0
+    var segEnd = req.hE
+    while segEnd > req.hS {
+        var segStart = segEnd - 1
+        while segStart > req.hS && reqUrl[segStart - 1] != byte(46) {
+            segStart -= 1
+        }
+        let h = hashSliceLower(reqUrl, segStart, segEnd)
+        let key = edgeKey(cur, h)
+        var nextNode = -1
+        match trie.edges.get(&key) {
+            Some(headRef) {
+                var probe = headRef
+                while probe >= 0 {
+                    if eqLowerSlice(reqUrl, segStart, segEnd, &trie.nodes[probe].label) {
+                        nextNode = probe
+                        break
+                    }
+                    probe = trie.nodes[probe].nextCollision
+                }
+            }
+            None { break }
+        }
+        if nextNode < 0 { break }
+        cur = nextNode
+        var rIdx = trie.nodes[cur].ruleHead
+        while rIdx >= 0 {
+            let dr = &trie.rules[rIdx]
+            if flagsMatch(f, &dr.flags, resType, isThirdParty, pageOrigin, page) {
+                if matchPathRule(reqUrl, req.pS, dr) {
+                    return dr.flags.ruleId
+                }
+            }
+            rIdx = dr.nextInNode
+        }
+        if segStart <= req.hS { break }
+        segEnd = segStart - 1
+    }
+    return -1
+}
+
+// ------------------------------------------------------------ Token / Pattern / Regex matching
+
+fn pickBestToken(pat: &str): str {
+    var bestStart = 0
+    var bestLen = 0
+    let n = len(pat)
+    var i = 0
+    while i < n {
+        if isTokenChar(pat[i]) {
+            let start = i
+            while i < n && isTokenChar(pat[i]) { i += 1 }
+            let tokLen = i - start
+            // Skip tokens bounded by wildcard `*` since a partial token could be split
+            let leftStar = start > 0 && pat[start - 1] == byte(42)
+            let rightStar = i < n && pat[i] == byte(42)
+            if !leftStar && !rightStar && tokLen >= 3 && tokLen > bestLen {
+                if !eqLowerSlice(pat, start, i, "http") && !eqLowerSlice(pat, start, i, "https") && !eqLowerSlice(pat, start, i, "www") {
+                    bestStart = start
+                    bestLen = tokLen
+                }
+            }
+        } else {
+            i += 1
+        }
+    }
+    if bestLen < 3 { return "" }
+    return strings.toLowerAscii(pat[bestStart..bestStart + bestLen])
+}
+
+fn addPatternRule(patterns: mut &[]PatternRule, buckets: mut &FastMap[u64, int], generic: mut &[]int, pr: PatternRule) {
+    let idx = len(patterns)
+    var item = pr
+    if len(item.token) >= 3 {
+        let h = hashSliceLower(&item.token, 0, len(item.token))
+        match buckets.get(&h) {
+            Some(prevHead) { item.nextInBucket = prevHead }
+            None { item.nextInBucket = -1 }
+        }
+        buckets.put(h, idx)
+        append(patterns, item)
+    } else {
+        item.nextInBucket = -1
+        append(patterns, item)
+        append(generic, idx)
+    }
+}
+
+fn matchPatterns(f: &FilterEngine, patterns: &[]PatternRule, buckets: &FastMap[u64, int], generic: &[]int, reqUrl: &str, scanFrom: int, resType: int, isThirdParty: bool, pageOrigin: &str, page: &whatwg_url.UrlSpan): int {
+    if len(patterns) == 0 { return -1 }
+    if buckets.size() > 0 {
+        let n = len(reqUrl)
+        var i = scanFrom
+        while i < n {
+            if isTokenChar(reqUrl[i]) {
+                let start = i
+                var h: u64 = 14695981039346656037
+                let prime: u64 = 1099511628211
+                while i < n && isTokenChar(reqUrl[i]) {
+                    h = (h ^ u64(toLowerByte(reqUrl[i]))) *% prime
+                    i += 1
+                }
+                if i - start >= 3 {
+                    match buckets.get(&h) {
+                        Some(headIdx) {
+                            var cur = headIdx
+                            while cur >= 0 {
+                                let pr = &patterns[cur]
+                                if eqLowerSlice(reqUrl, start, i, &pr.token) {
+                                    if flagsMatch(f, &pr.flags, resType, isThirdParty, pageOrigin, page) {
+                                        if matchPatternUrl(reqUrl, pr) {
+                                            return pr.flags.ruleId
+                                        }
+                                    }
+                                }
+                                cur = pr.nextInBucket
+                            }
+                        }
+                        None {}
+                    }
+                }
+            } else {
+                i += 1
+            }
+        }
+    }
+    var g = 0
+    while g < len(generic) {
+        let pr = &patterns[generic[g]]
+        if flagsMatch(f, &pr.flags, resType, isThirdParty, pageOrigin, page) {
+            if matchPatternUrl(reqUrl, pr) {
+                return pr.flags.ruleId
+            }
+        }
+        g += 1
+    }
+    return -1
+}
+
+fn matchRegexList(f: &FilterEngine, list: &[]RegexRule, reqUrl: &str, resType: int, isThirdParty: bool, pageOrigin: &str, page: &whatwg_url.UrlSpan): int {
+    var i = 0
+    while i < len(list) {
+        let rr = &list[i]
+        if flagsMatch(f, &rr.flags, resType, isThirdParty, pageOrigin, page) {
+            if rr.re.isMatch(reqUrl) {
+                return rr.flags.ruleId
+            }
+        }
+        i += 1
+    }
+    return -1
+}
+
+// ------------------------------------------------------------ Public lookup
+
+pub fn (f: &FilterEngine) shouldBlock(reqUrl: &str, pageOrigin: &str, resType: int): FilterDecision {
+    let req = whatwg_url.parseUrlSpanLenient(reqUrl)
+    let page = whatwg_url.parseUrlSpanLenient(pageOrigin)
+    let isThirdParty = computeThirdParty(reqUrl, &req, pageOrigin, &page)
+    let scanFrom = if req.valid { req.hS } else { 0 }
+
+    // 1. Exception domain trie
+    let excTrieHit = trieMatch(f, &f.excTrie, reqUrl, &req, resType, isThirdParty, pageOrigin, &page)
+    if excTrieHit >= 0 {
+        return FilterDecision{blocked: false, matchedRule: excTrieHit, isException: true}
+    }
+    // 2. Exception patterns & regexes
+    if len(f.excPatterns) > 0 {
+        let excPatHit = matchPatterns(f, &f.excPatterns, &f.excTokenBuckets, &f.excGeneric, reqUrl, scanFrom, resType, isThirdParty, pageOrigin, &page)
+        if excPatHit >= 0 {
+            return FilterDecision{blocked: false, matchedRule: excPatHit, isException: true}
+        }
+    }
+    if len(f.excRegex) > 0 {
+        let excReHit = matchRegexList(f, &f.excRegex, reqUrl, resType, isThirdParty, pageOrigin, &page)
+        if excReHit >= 0 {
+            return FilterDecision{blocked: false, matchedRule: excReHit, isException: true}
+        }
+    }
+
+    // 3. Block domain trie
+    let blkTrieHit = trieMatch(f, &f.blockTrie, reqUrl, &req, resType, isThirdParty, pageOrigin, &page)
+    if blkTrieHit >= 0 {
+        return FilterDecision{blocked: true, matchedRule: blkTrieHit, isException: false}
+    }
+    // 4. Block patterns & regexes
+    if len(f.blockPatterns) > 0 {
+        let blkPatHit = matchPatterns(f, &f.blockPatterns, &f.blockTokenBuckets, &f.blockGeneric, reqUrl, scanFrom, resType, isThirdParty, pageOrigin, &page)
+        if blkPatHit >= 0 {
+            return FilterDecision{blocked: true, matchedRule: blkPatHit, isException: false}
+        }
+    }
+    if len(f.blockRegex) > 0 {
+        let blkReHit = matchRegexList(f, &f.blockRegex, reqUrl, resType, isThirdParty, pageOrigin, &page)
+        if blkReHit >= 0 {
+            return FilterDecision{blocked: true, matchedRule: blkReHit, isException: false}
+        }
+    }
+
+    return FilterDecision{blocked: false, matchedRule: -1, isException: false}
+}
+
+// ------------------------------------------------------------ EasyList parser
+
+fn resourceBit(opt: &str): int {
+    if opt == "script" { return RES_SCRIPT }
+    if opt == "image" { return RES_IMAGE }
+    if opt == "stylesheet" || opt == "css" { return RES_STYLESHEET }
+    if opt == "xmlhttprequest" || opt == "xhr" { return RES_XHR }
+    if opt == "subdocument" || opt == "frame" { return RES_SUBDOCUMENT }
+    if opt == "font" { return RES_FONT }
+    if opt == "media" { return RES_MEDIA }
+    if opt == "websocket" { return RES_WEBSOCKET }
+    if opt == "document" || opt == "doc" { return RES_DOCUMENT }
+    if opt == "other" || opt == "ping" || opt == "beacon" { return RES_OTHER }
+    return 0
+}
+
+fn findOptionsSplit(body: &str): int {
+    let n = len(body)
+    if n >= 2 && body[0] == byte(47) {
+        // Regex rule: find closing '/' after index 0, then optional '$'
+        var i = n - 1
+        while i > 0 {
+            if body[i] == byte(36) {
+                if i > 1 && body[i - 1] == byte(47) { return i }
+            }
+            if body[i] == byte(47) { return -1 }
+            i -= 1
+        }
+        return -1
+    }
+    return strings.lastIndexOfByte(body, byte(36))
+}
+
+fn isCosmeticLine(line: &str): bool {
+    let n = len(line)
+    var i = 0
+    while i + 1 < n {
+        if line[i] == byte(35) {
+            let nxt = line[i + 1]
+            if nxt == byte(35) || nxt == byte(64) || nxt == byte(63) || nxt == byte(36) {
+                return true
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+fn isHostChar(c: byte): bool {
+    if c >= byte(97) && c <= byte(122) { return true }
+    if c >= byte(65) && c <= byte(90) { return true }
+    if c >= byte(48) && c <= byte(57) { return true }
+    return c == byte(45) || c == byte(46)
+}
+
+fn (f: mut &FilterEngine) parseOneRule(rawLine: &str): bool {
+    let line = strings.trimLeft(&strings.trimRight(rawLine))
+    let n = len(line)
+    if n == 0 { return false }
+    if line[0] == byte(33) || line[0] == byte(91) { return false }
+    if isCosmeticLine(&line) { return false }
+
+    var isExc = false
+    var bodyStart = 0
+    if n >= 2 && line[0] == byte(64) && line[1] == byte(64) {
+        isExc = true
+        bodyStart = 2
+    }
+    let body = line[bodyStart..n]
+    if len(body) == 0 { return false }
+
+    let dollarIdx = findOptionsSplit(body)
+    let patSlice = if dollarIdx >= 0 { body[0..dollarIdx].clone() } else { body.clone() }
+    let optsSlice = if dollarIdx >= 0 { body[dollarIdx + 1..len(body)].clone() } else { "" }
+    if len(patSlice) == 0 { return false }
+
+    var posMask = 0
+    var negMask = 0
+    var thirdOnly = false
+    var firstOnly = false
+    var hasDom = false
+    var domOpt = DomainOpt{includeDomains: [], excludeDomains: []}
+
+    if len(optsSlice) > 0 {
+        let parts = strings.split(&optsSlice, ",")
+        var oi = 0
+        while oi < len(parts) {
+            let rawOpt = strings.toLowerAscii(parts[oi])
+            if rawOpt == "third-party" || rawOpt == "3p" {
+                thirdOnly = true
+            } else if rawOpt == "~third-party" || rawOpt == "first-party" || rawOpt == "1p" {
+                firstOnly = true
+            } else if len(rawOpt) > 7 && rawOpt[0..7] == "domain=" {
+                let dList = strings.split(rawOpt[7..len(rawOpt)], "|")
+                var di = 0
+                while di < len(dList) {
+                    let dom = dList[di]
+                    if len(dom) > 1 && dom[0] == byte(126) {
+                        append(mut &domOpt.excludeDomains, dom[1..len(dom)].clone())
+                        hasDom = true
+                    } else if len(dom) > 0 {
+                        append(mut &domOpt.includeDomains, dom.clone())
+                        hasDom = true
+                    }
+                    di += 1
+                }
+            } else if len(rawOpt) > 1 && rawOpt[0] == byte(126) {
+                let bit = resourceBit(rawOpt[1..len(rawOpt)])
+                if bit != 0 { negMask = negMask | bit }
+            } else {
+                let bit = resourceBit(&rawOpt)
+                if bit != 0 { posMask = posMask | bit }
+            }
+            oi += 1
+        }
+    }
+
+    var finalMask = RES_ALL
+    if posMask != 0 {
+        finalMask = posMask
+    }
+    if negMask != 0 {
+        finalMask = finalMask & (RES_ALL ^ negMask)
+    }
+
+    var domIdx = -1
+    if hasDom {
+        domIdx = len(f.domainOpts)
+        append(mut &f.domainOpts, domOpt)
+    }
+
+    let ruleId = f.totalRules
+    let flags = RuleFlags{
+        ruleId: ruleId,
+        resMask: finalMask,
+        thirdPartyOnly: thirdOnly,
+        firstPartyOnly: firstOnly,
+        isException: isExc,
+        hasDomainOpt: hasDom,
+        domainOptIdx: domIdx,
+    }
+
+    // Case 1: /regex/
+    let pLen = len(patSlice)
+    if pLen >= 2 && patSlice[0] == byte(47) && patSlice[pLen - 1] == byte(47) {
+        let expr = patSlice[1..pLen - 1]
+        match regex.compile(expr) {
+            Ok(compiled) {
+                let rr = RegexRule{flags: flags, re: compiled}
+                if isExc {
+                    append(mut &f.excRegex, rr)
+                } else {
+                    append(mut &f.blockRegex, rr)
+                }
+                f.totalRules += 1
+                return true
+            }
+            Err(_) { return false }
+        }
+    }
+
+    // Case 2: ||domain^ or ||domain/path
+    if pLen > 2 && patSlice[0] == byte(124) && patSlice[1] == byte(124) {
+        var dEnd = 2
+        while dEnd < pLen && isHostChar(patSlice[dEnd]) {
+            dEnd += 1
+        }
+        if dEnd > 2 {
+            let domStr = strings.toLowerAscii(patSlice[2..dEnd])
+            var pathPat = ""
+            var pathAnc = false
+            if dEnd == pLen {
+                pathPat = ""
+            } else if patSlice[dEnd] == byte(94) {
+                if dEnd + 1 < pLen {
+                    pathPat = strings.toLowerAscii(patSlice[dEnd + 1..pLen])
+                    pathAnc = true
+                }
+            } else if patSlice[dEnd] == byte(47) {
+                pathPat = strings.toLowerAscii(patSlice[dEnd..pLen])
+                pathAnc = true
+            } else if patSlice[dEnd] == byte(42) {
+                pathPat = strings.toLowerAscii(patSlice[dEnd..pLen])
+                pathAnc = false
+            } else {
+                // Fall through to generic pattern rule if unusual host suffix
+                pathPat = "__FALLBACK__"
+            }
+            if pathPat != "__FALLBACK__" {
+                let dr = DomainRule{flags: flags, pathPattern: pathPat, pathAnchored: pathAnc, nextInNode: -1}
+                if isExc {
+                    trieAddRule(mut &f.excTrie, &domStr, dr)
+                } else {
+                    trieAddRule(mut &f.blockTrie, &domStr, dr)
+                }
+                f.totalRules += 1
+                return true
+            }
+        }
+    }
+
+    // Case 3: General substring / wildcard pattern (with optional | anchors)
+    var leftAnc = false
+    var rightAnc = false
+    var sStart = 0
+    var sEnd = pLen
+    if sStart < sEnd && patSlice[sStart] == byte(124) {
+        leftAnc = true
+        sStart += 1
+    }
+    if sEnd > sStart && patSlice[sEnd - 1] == byte(124) {
+        rightAnc = true
+        sEnd -= 1
+    }
+    if sEnd <= sStart { return false }
+    let normPat = strings.toLowerAscii(patSlice[sStart..sEnd])
+    let tok = pickBestToken(&normPat)
+    let pr = PatternRule{
+        flags: flags,
+        pattern: normPat,
+        leftAnchored: leftAnc,
+        rightAnchored: rightAnc,
+        token: tok,
+        nextInBucket: -1,
+    }
+    if isExc {
+        addPatternRule(mut &f.excPatterns, mut &f.excTokenBuckets, mut &f.excGeneric, pr)
+    } else {
+        addPatternRule(mut &f.blockPatterns, mut &f.blockTokenBuckets, mut &f.blockGeneric, pr)
+    }
+    f.totalRules += 1
+    return true
+}
+
+pub fn (f: mut &FilterEngine) loadRules(text: &str): int {
+    var loaded = 0
+    var it = strings.lines(text)
+    while true {
+        match it.next() {
+            Some(line) {
+                if f.parseOneRule(line) {
+                    loaded += 1
+                }
+            }
+            None { break }
+        }
+    }
+    return loaded
+}
+
+// ------------------------------------------------------------ Default 130+ ad/tracker ruleset
+
+const DEFAULT_RULES = "! LexWeb default ad, tracker, RTB, analytics & fingerprinting shield\n" +
+    "||doubleclick.net^\n||googlesyndication.com^\n||googleadservices.com^\n||google-analytics.com^\n" +
+    "||googletagmanager.com^\n||googletagservices.com^\n||adservice.google.com^\n||fundingchoicesmessages.google.com^\n" +
+    "||connect.facebook.net^\n||facebook.net/tr^\n||facebook.com/tr^\n||analytics.tiktok.com^\n" +
+    "||ads.tiktok.com^\n||ads-twitter.com^\n||analytics.twitter.com^\n||static.ads-twitter.com^\n" +
+    "||snap.licdn.com^\n||px.ads.linkedin.com^\n||ct.pinterest.com^\n||sc-static.net^\n" +
+    "||tr.snapchat.com^\n||alb.reddit.com^\n||events.redditmedia.com^\n||scorecardresearch.com^\n" +
+    "||quantserve.com^\n||quantcount.com^\n||taboola.com^\n||outbrain.com^\n" +
+    "||criteo.com^\n||criteo.net^\n||pubmatic.com^\n||rubiconproject.com^\n" +
+    "||adnxs.com^\n||amazon-adsystem.com^\n||openx.net^\n||casalemedia.com^\n" +
+    "||indexww.com^\n||3lift.com^\n||triplelift.com^\n||smartadserver.com^\n" +
+    "||sharethrough.com^\n||bidswitch.net^\n||adsrvr.org^\n||rlcdn.com^\n" +
+    "||tapad.com^\n||bluekai.com^\n||krxd.net^\n||demdex.net^\n" +
+    "||omtrdc.net^\n||everesttech.net^\n||turn.com^\n||mathtag.com^\n" +
+    "||mediamath.com^\n||serving-sys.com^\n||sizmek.com^\n||flashtalking.com^\n" +
+    "||adform.net^\n||teads.tv^\n||mgid.com^\n||revcontent.com^\n" +
+    "||zemanta.com^\n||nativo.com^\n||yieldmo.com^\n||gumgum.com^\n" +
+    "||spotxchange.com^\n||spotx.tv^\n||springserve.com^\n||freewheel.tv^\n" +
+    "||innovid.com^\n||moatads.com^\n||doubleverify.com^\n||adsafeprotected.com^\n" +
+    "||iasds01.com^\n||lijit.com^\n||sovrn.com^\n||contextweb.com^\n" +
+    "||sonobi.com^\n||rhythmone.com^\n||undertone.com^\n||kargo.com^\n" +
+    "||media.net^\n||bidr.io^\n||liadm.com^\n||id5-sync.com^\n" +
+    "||crwdcntrl.net^\n||exelator.com^\n||eyeota.net^\n||agkn.com^\n" +
+    "||narrativ.com^\n||skimresources.com^\n||viglink.com^\n||awin1.com^\n" +
+    "||impactradius-event.com^\n||shareasale-analytics.com^\n||adcolony.com^\n||applovin.com^\n" +
+    "||unityads.unity3d.com^\n||vungle.com^\n||chartboost.com^\n||ironsrc.com^\n" +
+    "||inmobi.com^\n||mopub.com^\n||smaato.net^\n||flurry.com^\n" +
+    "||branch.io^\n||adjust.com^\n||appsflyer.com^\n||kochava.com^\n" +
+    "||singular.net^\n||chartbeat.com^\n||chartbeat.net^\n||hotjar.com^\n" +
+    "||hotjar.io^\n||segment.io^\n||segment.com^\n||mixpanel.com^\n" +
+    "||amplitude.com^\n||heap.io^\n||heapanalytics.com^\n||fullstory.com^\n" +
+    "||mouseflow.com^\n||crazyegg.com^\n||luckyorange.com^\n||logrocket.com^\n" +
+    "||logrocket.io^\n||clarity.ms^\n||newrelic.com^\n||nr-data.net^\n" +
+    "||bugsnag.com^\n||rollbar.com^\n||sentry.io/api/\n||browser-intake-datadoghq.com^\n" +
+    "||datadoghq-browser-agent.com^\n||pendo.io^\n||hs-analytics.net^\n||hs-scripts.com^\n" +
+    "||mktoresp.com^\n||kissmetrics.com^\n||optimizely.com^\n||visualwebsiteoptimizer.com^\n" +
+    "||abtasty.com^\n||kameleoon.eu^\n||fingerprintjs.com^\n||fpjs.io^\n" +
+    "||iovation.com^\n||threatmetrix.com^\n||permutive.com^\n||parsely.com^\n" +
+    "||pixel.wp.com^\n||stats.wp.com^\n||mc.yandex.ru^\n||metrika.yandex.ru^\n" +
+    "||hm.baidu.com^\n||cnzz.com^\n||pixel.advertising.com^\n" +
+    "/pagead/js/adsbygoogle.js$script\n/gtag/js?$script,third-party\n"
+
+pub fn newDefaultEngine(): FilterEngine {
+    var eng = newFilterEngine()
+    eng.loadRules(&DEFAULT_RULES)
+    return eng
+}
+
+/// EasyList-style cosmetic filter stylesheet injected at ORIGIN_USER when Shield is active.
+/// Collapses reserved ad-slot containers (e.g. BBC .dotcom-ad / LeaderboardDiv 283px blank boxes,
+/// Google AdSense/GPT slots, ARIA advertisement landmarks) so blocked ads leave zero empty gaps.
+pub fn cosmeticFilterCss(): str {
+    return ".dotcom-ad," +
+        "[data-testid=\"advertisement-aside-content\"]," +
+        "[data-testid=\"ad-slot\"]," +
+        "[data-testid=\"ad-unit\"]," +
+        "[aria-label=\"advertisement\"]," +
+        "[aria-label=\"Advertisement\"]," +
+        "[id^=\"dotcom-\"]," +
+        "[id^=\"google_ads_iframe\"]," +
+        "[id^=\"div-gpt-ad\"]," +
+        "ins.adsbygoogle," +
+        ".ad-slot," +
+        ".ad-container," +
+        ".ad-banner," +
+        ".advert-container," +
+        "[data-ad-slot]," +
+        "[data-google-query-id]" +
+        "{display:none !important;height:0 !important;min-height:0 !important;margin:0 !important;padding:0 !important;}"
+}

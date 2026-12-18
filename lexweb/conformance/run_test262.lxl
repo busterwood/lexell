@@ -1,0 +1,844 @@
+// run_test262: Open-source TC39 Test262 conformance runner for LexWeb (lexjs).
+//
+// Build:
+//   lexell/compiler/out/lxlc -O -L lexweb/js \
+//       -o lexweb/out/conformance-test262 lexweb/conformance/run_test262.lxl
+//
+// Run:
+//   ./lexweb/out/conformance-test262 [rootDir] [--subdir PATH] [--limit N] [--batch B] [--direct]
+//
+// Default mode is crash-proof supervised batching: if any Test262 file triggers a
+// Lexell runtime panic or signal inside js_parse/js_vm, the supervisor records the
+// exact crashing test file + panic line and resumes immediately on the next test.
+
+import "collections"
+import "fs"
+import "io"
+import "math"
+import "os"
+import "proc"
+import "strings"
+import "time"
+import "../js/js_value"
+import "../js/js_parse"
+import "../js/js_vm"
+
+const DEFAULT_MAX_OPS: int = 200000
+const DEFAULT_DEADLINE_NS: int = 200000000 // 200ms wall-clock safety cap per test
+
+type TestMeta = record {
+    isAsync:      bool
+    isModule:     bool
+    isOnlyStrict: bool
+    isRaw:        bool
+    hasNegative:  bool
+    negPhase:     str
+    negType:      str
+    includes:     []str
+}
+
+type TestOutcome = record {
+    code:   str // "P", "S", "FP", "FR", "CR"
+    detail: str
+}
+
+type CatStats = record {
+    name:       str
+    passed:     int
+    runnable:   int
+    skipped:    int
+    parseErr:   int
+    runtimeErr: int
+    crashed:    int
+}
+
+type ClusterCount = record {
+    msg:   str
+    count: int
+}
+
+type CrashInfo = record {
+    file:  str
+    panic: str
+}
+
+// ---------------------------------------------------------------- YAML Frontmatter Parser
+
+fn trimAscii(s: &str): str {
+    let n = len(s)
+    var a = 0
+    while a < n {
+        let b = strByte(s, a)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' { a += 1 } else { break }
+    }
+    var b = n
+    while b > a {
+        let c = strByte(s, b - 1)
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' { b -= 1 } else { break }
+    }
+    return s[a..b].clone()
+}
+
+fn stripQuotes(s: &str): str {
+    let t = trimAscii(s)
+    let n = len(t)
+    if n >= 2 {
+        let c0 = strByte(&t, 0)
+        let c1 = strByte(&t, n - 1)
+        if (c0 == '"' && c1 == '"') || (c0 == '\'' && c1 == '\'') {
+            return t[1..n - 1].clone()
+        }
+    }
+    return t
+}
+
+fn parseBracketList(rhs: &str): []str {
+    var out: []str = []
+    let t = trimAscii(rhs)
+    let n = len(t)
+    if n < 2 || strByte(&t, 0) != '[' || strByte(&t, n - 1) != ']' {
+        return out
+    }
+    let inner = t[1..n - 1]
+    let parts = strings.split(inner, ",")
+    for i in 0..len(parts) {
+        let item = stripQuotes(parts[i])
+        if len(item) > 0 {
+            append(mut &out, item)
+        }
+    }
+    return out
+}
+
+fn findSubstr(hay: &str, needle: &str, from: int): int {
+    let hn = len(hay)
+    let nn = len(needle)
+    if nn == 0 { return from }
+    if from < 0 || from + nn > hn { return -1 }
+    let first = strByte(needle, 0)
+    var i = from
+    let limit = hn - nn
+    while i <= limit {
+        if strByte(hay, i) == first {
+            var ok = true
+            var k = 1
+            while k < nn {
+                if strByte(hay, i + k) != strByte(needle, k) {
+                    ok = false
+                    break
+                }
+                k += 1
+            }
+            if ok { return i }
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn applyFlag(meta: mut &TestMeta, fl: &str) {
+    if fl == "async" { meta.isAsync = true }
+    else if fl == "module" { meta.isModule = true }
+    else if fl == "onlyStrict" { meta.isOnlyStrict = true }
+    else if fl == "raw" { meta.isRaw = true }
+}
+
+fn parseFrontmatter(src: &str): TestMeta {
+    var meta = TestMeta{
+        isAsync: false,
+        isModule: false,
+        isOnlyStrict: false,
+        isRaw: false,
+        hasNegative: false,
+        negPhase: "",
+        negType: "",
+        includes: []
+    }
+    let fmStart = findSubstr(src, "/*---", 0)
+    if fmStart < 0 { return meta }
+    let fmEnd = findSubstr(src, "---*/", fmStart + 5)
+    if fmEnd < 0 { return meta }
+    let body = src[fmStart + 5..fmEnd]
+    let lines = strings.split(body, "\n")
+
+    var section = "" // "", "flags", "includes", "negative"
+    for i in 0..len(lines) {
+        let rawLine = lines[i]
+        let trimmed = trimAscii(rawLine)
+        if len(trimmed) == 0 || strings.startsWith(&trimmed, "#") { continue }
+
+        // Check leading indentation
+        var indent = 0
+        while indent < len(rawLine) && (strByte(rawLine, indent) == ' ' || strByte(rawLine, indent) == '\t') {
+            indent += 1
+        }
+
+        if indent == 0 {
+            let colon = strings.indexOfByte(&trimmed, ':', 0)
+            if colon > 0 {
+                let key = trimAscii(trimmed[0..colon])
+                let rhs = trimAscii(trimmed[colon + 1..len(trimmed)])
+                if key == "flags" {
+                    section = "flags"
+                    let items = parseBracketList(&rhs)
+                    for k in 0..len(items) { applyFlag(mut &meta, &items[k]) }
+                } else if key == "includes" {
+                    section = "includes"
+                    let items = parseBracketList(&rhs)
+                    for k in 0..len(items) { append(mut &meta.includes, items[k].clone()) }
+                } else if key == "negative" {
+                    section = "negative"
+                    meta.hasNegative = true
+                } else {
+                    section = ""
+                }
+            } else {
+                section = ""
+            }
+        } else {
+            if section == "flags" && strings.startsWith(&trimmed, "-") {
+                let item = stripQuotes(trimmed[1..len(trimmed)])
+                if len(item) > 0 { applyFlag(mut &meta, &item) }
+            } else if section == "includes" && strings.startsWith(&trimmed, "-") {
+                let item = stripQuotes(trimmed[1..len(trimmed)])
+                if len(item) > 0 { append(mut &meta.includes, item) }
+            } else if section == "negative" {
+                let colon = strings.indexOfByte(&trimmed, ':', 0)
+                if colon > 0 {
+                    let subKey = trimAscii(trimmed[0..colon])
+                    let subVal = stripQuotes(trimmed[colon + 1..len(trimmed)])
+                    if subKey == "phase" { meta.negPhase = subVal }
+                    else if subKey == "type" { meta.negType = subVal }
+                }
+            }
+        }
+    }
+    return meta
+}
+
+// ---------------------------------------------------------------- Harness Cache & Test Execution
+
+fn loadHarnessFile(harnessDir: &str, name: &str, cache: mut &FastMap[str, str]): Result[str, str] {
+    match cache.get(name) {
+        Some(cached) { return Ok(cached.clone()) }
+        None {}
+    }
+    let path = fs.join(harnessDir, name)
+    match io.read(&path) {
+        Ok(content) {
+            cache.put(name.clone(), content.clone())
+            return Ok(content)
+        }
+        Err(e) {
+            return Err("missing harness " + name + ": " + e.toStr())
+        }
+    }
+}
+
+fn compileAndRun(vm: mut &js_vm.JsVm, src: &str): Result[js_value.JsVal, str] {
+    let bs = strToBytes(src)
+    let protoIdx = match js_parse.compileScript(mut &vm.heap, &bs, u16(0), false) {
+        Ok(p) { p }
+        Err(e) { return Err("parse: " + e) }
+    }
+    return vm.runProto(protoIdx)
+}
+
+fn formatJsValErr(vm: mut &js_vm.JsVm, v: js_value.JsVal): str {
+    if js_value.isObj(v) {
+        let oi = js_value.asIdx(v)
+        let nm = vm.heap.getProp(oi, vm.heap.internProp("name"))
+        let msg = vm.heap.getProp(oi, vm.heap.internProp("message"))
+        let ns = if js_value.isStr(nm) { vm.heap.strToLex(nm) } else { "" }
+        let ms = if js_value.isStr(msg) { vm.heap.strToLex(msg) } else { "" }
+        if len(ns) > 0 && len(ms) > 0 { return ns + ": " + ms }
+        if len(ms) > 0 { return "Test262Error: " + ms }
+        if len(ns) > 0 { return ns }
+    }
+    return vm.valToStr(v)
+}
+
+fn matchesNegType(errMsg: &str, negType: &str): bool {
+    if strings.startsWith(errMsg, "turn quota exceeded") { return false }
+    if len(negType) == 0 { return true }
+    // Exact error type match (prefix "TypeError:" or exact "TypeError") — never match substrings inside Test262Error messages
+    return errMsg == negType || strings.startsWith(errMsg, negType + ":")
+}
+
+fn sanitizeSingleLine(s: &str, maxLen: int): str {
+    var out = ""
+    let n = len(s)
+    var i = 0
+    while i < n && len(out) < maxLen {
+        let b = strByte(s, i)
+        if b == '\n' || b == '\r' || b == '\t' {
+            out.addByte(' ')
+        } else if int(b) >= 32 && int(b) < 127 {
+            out.addByte(b)
+        } else if int(b) >= 128 {
+            out.addByte(b)
+        }
+        i += 1
+    }
+    if i < n { out += "..." }
+    return out
+}
+
+const T262_ERR_HOOK: str =
+    "globalThis.__t262_last_err = '';\n" +
+    "(function() {\n" +
+    "  var _OrigT262 = Test262Error;\n" +
+    "  globalThis.Test262Error = function Test262Error(message) {\n" +
+    "    globalThis.__t262_last_err = '' + (message || '');\n" +
+    "    if (!(this instanceof globalThis.Test262Error)) return new globalThis.Test262Error(message);\n" +
+    "    this.message = message || '';\n" +
+    "  };\n" +
+    "  globalThis.Test262Error.prototype = _OrigT262.prototype;\n" +
+    "  globalThis.Test262Error.prototype.constructor = globalThis.Test262Error;\n" +
+    "  globalThis.Test262Error.thrower = function(message) { throw new globalThis.Test262Error(message); };\n" +
+    "})();\n"
+
+const T262_ASYNC_PRELUDE: str =
+    "globalThis.__t262_done = false;\n" +
+    "globalThis.__t262_err = null;\n" +
+    "globalThis.$DONE = function $DONE(err) {\n" +
+    "  if (err) { globalThis.__t262_err = err; }\n" +
+    "  globalThis.__t262_done = true;\n" +
+    "};\n"
+
+fn runSingleTest(fullPath: &str, harnessDir: &str, harnessCache: mut &FastMap[str, str]): TestOutcome {
+    var src = ""
+    match io.read(fullPath) {
+        Ok(s) { src = s }
+        Err(e) { return TestOutcome{code: "FR", detail: "io: " + e.toStr()} }
+    }
+
+    let meta = parseFrontmatter(&src)
+    if meta.isModule || meta.negPhase == "resolution" {
+        return TestOutcome{code: "S", detail: "module"}
+    }
+
+    var vm = js_vm.newVm()
+    vm.lazyCompile = Some(js_parse.compileLazy)
+    vm.maxOpsPerTurn = DEFAULT_MAX_OPS
+    vm.turnDeadlineNs = DEFAULT_DEADLINE_NS
+
+    let testCode = if meta.isOnlyStrict { "\"use strict\";\n" + src } else { src }
+
+    // Parse-phase negative tests: compile test source directly without harness
+    if meta.hasNegative && (meta.negPhase == "parse" || meta.negPhase == "early") {
+        let bs = strToBytes(&testCode)
+        match js_parse.compileScript(mut &vm.heap, &bs, u16(0), false) {
+            Err(_) { return TestOutcome{code: "P", detail: ""} }
+            Ok(_) {
+                return TestOutcome{
+                    code: "FP",
+                    detail: "expected parse " + meta.negType + " but compiled ok"
+                }
+            }
+        }
+    }
+
+    // Load harness files (unless raw)
+    if !meta.isRaw {
+        vm.maxOpsPerTurn = 500000
+        var harnessNames: []str = ["sta.js", "assert.js"]
+        for ii in 0..len(meta.includes) {
+            let inc = &meta.includes[ii]
+            if inc != "sta.js" && inc != "assert.js" {
+                append(mut &harnessNames, inc.clone())
+            }
+        }
+        for hi in 0..len(harnessNames) {
+            let hName = &harnessNames[hi]
+            var hSrc = ""
+            match loadHarnessFile(harnessDir, hName, harnessCache) {
+                Ok(s) { hSrc = s }
+                Err(e) { return TestOutcome{code: "FR", detail: e} }
+            }
+            match compileAndRun(mut &vm, &hSrc) {
+                Ok(_) {}
+                Err(e) {
+                    return TestOutcome{code: "FR", detail: "harness(" + hName + "): " + sanitizeSingleLine(&e, 140)}
+                }
+            }
+            if hName == "sta.js" {
+                let _hookRes = compileAndRun(mut &vm, T262_ERR_HOOK)
+            }
+        }
+        if meta.isAsync {
+            match compileAndRun(mut &vm, T262_ASYNC_PRELUDE) {
+                Ok(_) {}
+                Err(e) { return TestOutcome{code: "FR", detail: "harness($DONE): " + sanitizeSingleLine(&e, 140)} }
+            }
+        }
+    }
+
+    // Reset turn quotas for actual test execution
+    vm.maxOpsPerTurn = DEFAULT_MAX_OPS
+    vm.turnDeadlineNs = DEFAULT_DEADLINE_NS
+
+    let testBytes = strToBytes(&testCode)
+    var protoIdx = u32(0)
+    match js_parse.compileScript(mut &vm.heap, &testBytes, u16(0), false) {
+        Ok(p) { protoIdx = p }
+        Err(e) {
+            return TestOutcome{code: "FP", detail: "parse: " + sanitizeSingleLine(&e, 140)}
+        }
+    }
+
+    match vm.runProto(protoIdx) {
+        Err(rawErr) {
+            var errMsg = rawErr
+            if errMsg == "[object Object]" {
+                let lastVal = vm.heap.getProp(vm.globalObjIdx, vm.heap.internProp("__t262_last_err"))
+                if js_value.isStr(lastVal) {
+                    let s = vm.heap.strToLex(lastVal)
+                    if len(s) > 0 { errMsg = "Test262Error: " + s }
+                }
+            }
+            if meta.hasNegative && meta.negPhase == "runtime" {
+                if matchesNegType(&errMsg, &meta.negType) {
+                    return TestOutcome{code: "P", detail: ""}
+                }
+                return TestOutcome{
+                    code: "FR",
+                    detail: "expected runtime " + meta.negType + ", got: " + sanitizeSingleLine(&errMsg, 120)
+                }
+            }
+            return TestOutcome{code: "FR", detail: "runtime: " + sanitizeSingleLine(&errMsg, 140)}
+        }
+        Ok(_) {}
+    }
+
+    if meta.isAsync {
+        match vm.drainMicrotasks() {
+            Ok(_) {}
+            Err(e) {
+                if meta.hasNegative && meta.negPhase == "runtime" && matchesNegType(&e, &meta.negType) {
+                    return TestOutcome{code: "P", detail: ""}
+                }
+                return TestOutcome{code: "FR", detail: "microtask: " + sanitizeSingleLine(&e, 140)}
+            }
+        }
+        let errVal = vm.heap.getProp(vm.globalObjIdx, vm.heap.internProp("__t262_err"))
+        if !js_value.isNullish(errVal) {
+            let errStr = formatJsValErr(mut &vm, errVal)
+            if meta.hasNegative && meta.negPhase == "runtime" && matchesNegType(&errStr, &meta.negType) {
+                return TestOutcome{code: "P", detail: ""}
+            }
+            return TestOutcome{code: "FR", detail: "async: " + sanitizeSingleLine(&errStr, 140)}
+        }
+        let doneVal = vm.heap.getProp(vm.globalObjIdx, vm.heap.internProp("__t262_done"))
+        if doneVal != js_value.JS_TRUE {
+            return TestOutcome{code: "FR", detail: "async: $DONE not called"}
+        }
+    }
+
+    if meta.hasNegative && meta.negPhase == "runtime" {
+        return TestOutcome{
+            code: "FR",
+            detail: "expected runtime " + meta.negType + " but completed ok"
+        }
+    }
+    return TestOutcome{code: "P", detail: ""}
+}
+
+// ---------------------------------------------------------------- File Discovery & Categorization
+
+fn collectJsFiles(dir: &str, out: mut &[]str) {
+    var entries: []fs.Entry = []
+    match fs.list(dir) {
+        Ok(es) { entries = es }
+        Err(_) { return }
+    }
+    if len(entries) > 1 {
+        collections.sortBy(mut &entries, fn(a: &fs.Entry, b: &fs.Entry): int {
+            return a.name.cmp(&b.name)
+        })
+    }
+    for i in 0..len(entries) {
+        let e = &entries[i]
+        let full = fs.join(dir, &e.name)
+        if e.kind == fs.Kind.Dir {
+            collectJsFiles(&full, out)
+        } else if e.kind == fs.Kind.File {
+            if strings.endsWith(&e.name, ".js") && !strings.endsWith(&e.name, "_FIXTURE.js") {
+                append(mut &out, full)
+            }
+        }
+    }
+}
+
+fn categoryOf(relPath: &str): str {
+    let parts = strings.split(relPath, "/")
+    let n = len(parts)
+    if n >= 2 && parts[0] == "built-ins" {
+        return parts[0].clone() + "/" + parts[1].clone()
+    }
+    if n >= 3 && parts[0] == "language" {
+        if parts[1] == "types" {
+            return "language/types"
+        }
+        if n >= 4 {
+            return parts[0].clone() + "/" + parts[1].clone() + "/" + parts[2].clone()
+        }
+        return parts[0].clone() + "/" + parts[1].clone()
+    }
+    if n >= 2 {
+        return parts[0].clone() + "/" + parts[1].clone()
+    }
+    return relPath.clone()
+}
+
+fn normalizeClusterKey(detail: &str): str {
+    // Strip file/line suffixes or long dynamic details so identical failure clusters group cleanly
+    var s = detail.clone()
+    // Collapse "parse: line N: msg" -> "parse: msg"
+    if strings.startsWith(&s, "parse: ") {
+        let atIdx = findSubstr(&s, " at ", 7)
+        if atIdx > 7 {
+            s = s[0..atIdx].clone()
+        }
+        let lineIdx = findSubstr(&s, "line ", 7)
+        if lineIdx == 7 {
+            let col = strings.indexOfByte(&s, ':', 12)
+            if col > 12 && col + 2 <= len(s) {
+                s = "parse: " + trimAscii(s[col + 1..len(s)])
+            }
+        }
+    }
+    if len(s) > 96 {
+        s = s[0..96].clone() + "..."
+    }
+    return s
+}
+
+fn pctStr(passed: int, total: int): str {
+    if total == 0 { return "0.0%" }
+    let pct = (float(passed) * 100.0f) / float(total)
+    return math.fixed(pct, 1) + "%"
+}
+
+fn recordOutcome(catName: &str, outcome: &TestOutcome, catMap: mut &FastMap[str, int],
+                 cats: mut &[]CatStats, clusters: mut &FastMap[str, int],
+                 totalPassed: mut &int, totalRunnable: mut &int, totalSkipped: mut &int,
+                 totalParseErr: mut &int, totalRuntimeErr: mut &int, totalCrashed: mut &int) {
+    var ci = -1
+    match catMap.get(catName) {
+        Some(idx) { ci = idx }
+        None {
+            ci = len(cats)
+            catMap.put(catName.clone(), ci)
+            append(mut &cats, CatStats{
+                name: catName.clone(),
+                passed: 0, runnable: 0, skipped: 0,
+                parseErr: 0, runtimeErr: 0, crashed: 0
+            })
+        }
+    }
+
+    if outcome.code == "S" {
+        cats[ci].skipped += 1
+        totalSkipped += 1
+        return
+    }
+    cats[ci].runnable += 1
+    totalRunnable += 1
+    if outcome.code == "P" {
+        cats[ci].passed += 1
+        totalPassed += 1
+        return
+    }
+    if outcome.code == "FP" {
+        cats[ci].parseErr += 1
+        totalParseErr += 1
+    } else if outcome.code == "CR" {
+        cats[ci].crashed += 1
+        totalCrashed += 1
+    } else {
+        cats[ci].runtimeErr += 1
+        totalRuntimeErr += 1
+    }
+
+    let key = normalizeClusterKey(&outcome.detail)
+    let prev = clusters.getOr(&key, 0)
+    clusters.put(key, prev + 1)
+}
+
+fn firstStderrLine(stderrStr: &str, exitCode: int, sig: int): str {
+    let lines = strings.split(stderrStr, "\n")
+    for i in 0..len(lines) {
+        let t = trimAscii(lines[i])
+        if len(t) > 0 { return sanitizeSingleLine(&t, 140) }
+    }
+    if sig != 0 { return "terminated by signal " + intToStr(sig) }
+    return "exited with code " + intToStr(exitCode)
+}
+
+fn selfExePath(): str {
+    match fs.readlink("/proc/self/exe") {
+        Ok(p) { return p }
+        Err(_) {
+            let av = os.argv()
+            if len(av) > 0 { return av[0].clone() }
+            return "./lexweb/out/conformance-test262"
+        }
+    }
+}
+
+fn main() {
+    let cliArgs = os.arguments()
+    var rootDir = "lexweb/conformance/suites/test262"
+    var subdir = ""
+    var limit = -1
+    var batchSize = 400
+    var direct = false
+    var workerMode = false
+    var startIdx = 0
+    var endIdx = -1
+
+    var ai = 0
+    while ai < len(cliArgs) {
+        let a = &cliArgs[ai]
+        if a == "--subdir" && ai + 1 < len(cliArgs) {
+            ai += 1
+            subdir = cliArgs[ai].clone()
+        } else if a == "--limit" && ai + 1 < len(cliArgs) {
+            ai += 1
+            match strings.parseInt(&cliArgs[ai]) { Ok(n) { limit = n } Err(_) {} }
+        } else if a == "--batch" && ai + 1 < len(cliArgs) {
+            ai += 1
+            match strings.parseInt(&cliArgs[ai]) { Ok(n) { if n > 0 { batchSize = n } } Err(_) {} }
+        } else if a == "--direct" {
+            direct = true
+        } else if a == "--worker" {
+            workerMode = true
+        } else if a == "--start" && ai + 1 < len(cliArgs) {
+            ai += 1
+            match strings.parseInt(&cliArgs[ai]) { Ok(n) { startIdx = n } Err(_) {} }
+        } else if a == "--end" && ai + 1 < len(cliArgs) {
+            ai += 1
+            match strings.parseInt(&cliArgs[ai]) { Ok(n) { endIdx = n } Err(_) {} }
+        } else if !strings.startsWith(a, "-") {
+            rootDir = a.clone()
+        }
+        ai += 1
+    }
+
+    let testRoot = fs.join(&rootDir, "test")
+    let harnessDir = fs.join(&rootDir, "harness")
+    let scanRoot = if len(subdir) > 0 { fs.join(&testRoot, &subdir) } else { testRoot.clone() }
+
+    if !fs.exists(&scanRoot) {
+        eprintln("ERROR: path not found: " + scanRoot)
+        eprintln("Run lexweb/conformance/fetch_suites.sh test262 first.")
+        os.quit(1)
+    }
+
+    var files: []str = []
+    if fs.isFile(&scanRoot) {
+        append(mut &files, scanRoot.clone())
+    } else {
+        collectJsFiles(&scanRoot, mut &files)
+    }
+    if limit >= 0 && limit < len(files) {
+        var trimmed: []str = withCapacity(limit)
+        for i in 0..limit { append(mut &trimmed, files[i].clone()) }
+        files = trimmed
+    }
+
+    // Worker mode: execute files[startIdx..endIdx] and emit machine-readable flushed lines
+    if workerMode {
+        let hi = if endIdx < 0 || endIdx > len(files) { len(files) } else { endIdx }
+        var harnessCache = newFastMap[str, str]()
+        var i = startIdx
+        while i < hi {
+            let res = runSingleTest(&files[i], &harnessDir, mut &harnessCache)
+            println("T\t" + intToStr(i) + "\t" + res.code + "\t" + res.detail)
+            let _fl = io.flushStdout()
+            i += 1
+        }
+        return
+    }
+
+    let t0 = time.monotonicNs()
+    let totalFiles = len(files)
+    let testPrefix = testRoot + "/"
+
+    var catMap = newFastMap[str, int]()
+    var cats: []CatStats = []
+    var clusters = newFastMap[str, int]()
+    var crashes: []CrashInfo = []
+
+    var totalPassed = 0
+    var totalRunnable = 0
+    var totalSkipped = 0
+    var totalParseErr = 0
+    var totalRuntimeErr = 0
+    var totalCrashed = 0
+
+    if direct {
+        var harnessCache = newFastMap[str, str]()
+        for i in 0..totalFiles {
+            let full = &files[i]
+            let rel = if strings.startsWith(full, &testPrefix) { full[len(testPrefix)..len(full)].clone() } else { full.clone() }
+            let cat = categoryOf(&rel)
+            let res = runSingleTest(full, &harnessDir, mut &harnessCache)
+            recordOutcome(&cat, &res, mut &catMap, mut &cats, mut &clusters,
+                          mut &totalPassed, mut &totalRunnable, mut &totalSkipped,
+                          mut &totalParseErr, mut &totalRuntimeErr, mut &totalCrashed)
+        }
+    } else {
+        // Supervised crash-proof batch execution
+        let exe = selfExePath()
+        var cur = 0
+        while cur < totalFiles {
+            let hi = if cur + batchSize < totalFiles { cur + batchSize } else { totalFiles }
+            var cmdArgs: []str = [rootDir.clone(), "--worker", "--start", intToStr(cur), "--end", intToStr(hi)]
+            if len(subdir) > 0 {
+                append(mut &cmdArgs, "--subdir")
+                append(mut &cmdArgs, subdir.clone())
+            }
+            if limit >= 0 {
+                append(mut &cmdArgs, "--limit")
+                append(mut &cmdArgs, intToStr(limit))
+            }
+            let cmd = proc.command(&exe, cmdArgs)
+            var outOpt: Option[proc.Output] = None
+            match proc.output(&cmd) {
+                Ok(o) { outOpt = Some(o) }
+                Err(e) {
+                    eprintln("ERROR spawning worker: " + e.toStr())
+                    os.quit(1)
+                }
+            }
+            let out = outOpt.unwrap()
+            let stdoutText = out.stdoutStr()
+            let stderrText = out.stderrStr()
+            let lines = strings.split(&stdoutText, "\n")
+
+            var lastDone = cur - 1
+            for li in 0..len(lines) {
+                let line = lines[li]
+                if !strings.startsWith(line, "T\t") { continue }
+                let cols = strings.splitN(line, "\t", 4)
+                if len(cols) < 4 { continue }
+                var idx = -1
+                match strings.parseInt(cols[1]) { Ok(v) { idx = v } Err(_) { continue } }
+                if idx < cur || idx >= hi { continue }
+                lastDone = idx
+                let full = &files[idx]
+                let rel = if strings.startsWith(full, &testPrefix) { full[len(testPrefix)..len(full)].clone() } else { full.clone() }
+                let cat = categoryOf(&rel)
+                let outcome = TestOutcome{code: cols[2].clone(), detail: cols[3].clone()}
+                recordOutcome(&cat, &outcome, mut &catMap, mut &cats, mut &clusters,
+                              mut &totalPassed, mut &totalRunnable, mut &totalSkipped,
+                              mut &totalParseErr, mut &totalRuntimeErr, mut &totalCrashed)
+            }
+
+            if !out.exit.ok() || lastDone < hi - 1 {
+                let crashIdx = lastDone + 1
+                if crashIdx < hi {
+                    let full = &files[crashIdx]
+                    let rel = if strings.startsWith(full, &testPrefix) { full[len(testPrefix)..len(full)].clone() } else { full.clone() }
+                    let cat = categoryOf(&rel)
+                    let panicLine = firstStderrLine(&stderrText, out.exit.code(), out.exit.signal())
+                    let crashDetail = "PANIC: " + panicLine
+                    let outcome = TestOutcome{code: "CR", detail: crashDetail}
+                    recordOutcome(&cat, &outcome, mut &catMap, mut &cats, mut &clusters,
+                                  mut &totalPassed, mut &totalRunnable, mut &totalSkipped,
+                                  mut &totalParseErr, mut &totalRuntimeErr, mut &totalCrashed)
+                    append(mut &crashes, CrashInfo{file: rel, panic: panicLine})
+                    cur = crashIdx + 1
+                } else {
+                    cur = hi
+                }
+            } else {
+                cur = hi
+            }
+        }
+    }
+
+    // Sort categories alphabetically
+    if len(cats) > 1 {
+        collections.sortBy(mut &cats, fn(a: &CatStats, b: &CatStats): int {
+            return a.name.cmp(&b.name)
+        })
+    }
+
+    for ci in 0..len(cats) {
+        let c = &cats[ci]
+        let extra =
+            (if c.skipped > 0 { " skip=" + intToStr(c.skipped) } else { "" }) +
+            (if c.crashed > 0 { " CRASH=" + intToStr(c.crashed) } else { "" })
+        println(c.name + ": " + intToStr(c.passed) + " / " + intToStr(c.runnable) +
+                " (" + pctStr(c.passed, c.runnable) + ")" + extra)
+    }
+
+    let dtSec = float(time.monotonicNs() - t0) / 1000000000.0f
+    println("")
+    println("TEST262 TOTAL: " + intToStr(totalPassed) + " / " + intToStr(totalRunnable) +
+            " (" + pctStr(totalPassed, totalRunnable) + "), skipped=" + intToStr(totalSkipped) +
+            ", parseErr=" + intToStr(totalParseErr) +
+            ", runtimeErr=" + intToStr(totalRuntimeErr) +
+            (if totalCrashed > 0 { ", crashed=" + intToStr(totalCrashed) } else { "" }) +
+            " [" + math.fixed(dtSec, 2) + " s]")
+
+    // Top 15 failure clusters
+    var clusterList: []ClusterCount = []
+    let cKeys = clusters.keys()
+    for ki in 0..len(cKeys) {
+        let k = &cKeys[ki]
+        let cnt = clusters.getOr(k, 0)
+        append(mut &clusterList, ClusterCount{msg: k.clone(), count: cnt})
+    }
+    if len(clusterList) > 1 {
+        collections.sortBy(mut &clusterList, fn(a: &ClusterCount, b: &ClusterCount): int {
+            if a.count != b.count { return if a.count > b.count { -1 } else { 1 } }
+            return a.msg.cmp(&b.msg)
+        })
+    }
+    let showClusters = if len(clusterList) < 15 { len(clusterList) } else { 15 }
+    if showClusters > 0 {
+        println("")
+        println("=== Top " + intToStr(showClusters) + " Failure Clusters ===")
+        for i in 0..showClusters {
+            let cl = &clusterList[i]
+            println(intToStr(i + 1) + ". [" + intToStr(cl.count) + "x] " + cl.msg)
+        }
+    }
+
+    if len(crashes) > 0 {
+        println("")
+        println("=== Engine Panics / Crashes (" + intToStr(len(crashes)) + " total) ===")
+        // Group unique panic lines and show first file for each + up to 20 total
+        var panicGroups = newFastMap[str, int]()
+        var panicSample = newFastMap[str, str]()
+        for i in 0..len(crashes) {
+            let p = &crashes[i].panic
+            let prev = panicGroups.getOr(p, 0)
+            panicGroups.put(p.clone(), prev + 1)
+            if prev == 0 {
+                panicSample.put(p.clone(), crashes[i].file.clone())
+            }
+        }
+        var pList: []ClusterCount = []
+        let pKeys = panicGroups.keys()
+        for i in 0..len(pKeys) {
+            let k = &pKeys[i]
+            append(mut &pList, ClusterCount{msg: k.clone(), count: panicGroups.getOr(k, 0)})
+        }
+        if len(pList) > 1 {
+            collections.sortBy(mut &pList, fn(a: &ClusterCount, b: &ClusterCount): int {
+                if a.count != b.count { return if a.count > b.count { -1 } else { 1 } }
+                return a.msg.cmp(&b.msg)
+            })
+        }
+        for i in 0..len(pList) {
+            let p = &pList[i]
+            let sample = panicSample.getOr(&p.msg, "")
+            println(intToStr(i + 1) + ". [" + intToStr(p.count) + "x] " + p.msg + " (e.g. " + sample + ")")
+        }
+    }
+}

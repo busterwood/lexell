@@ -1,0 +1,3962 @@
+// cascade: High-performance CSS3 selector matching, @media evaluation, AVX2
+// vector[int] bloom64 4-wide batch rejection, CSS custom property (--var)
+// inheritance & var() substitution, Shadow DOM v1 treeScopeId encapsulation,
+// built-in HTML5 User-Agent stylesheet, and hash-consed StyleTable deduplication.
+
+import "math"
+import "strings"
+import "../dom/arena_dom" as dom
+import "./css_parse" as css
+
+type VI = vector[int]
+
+pub const GRID_FLOW_ROW:       byte = 0
+pub const GRID_FLOW_COL:       byte = 1
+pub const GRID_FLOW_ROW_DENSE: byte = 2
+pub const GRID_FLOW_COL_DENSE: byte = 3
+
+// ---------------------------------------------------------------- LenVal & ComputedStyle
+
+pub const LEN_AUTO:       byte = 0
+pub const LEN_PX:         byte = 1
+pub const LEN_PCT:        byte = 2
+pub const LEN_VW:         byte = 3
+pub const LEN_VH:         byte = 4
+pub const LEN_CALC:       byte = 5
+pub const LEN_NONE:       byte = 6
+pub const LEN_MIN_PCT_PX:  byte = 7
+pub const LEN_MAX_PCT_PX:  byte = 8
+pub const LEN_FIT_CONTENT: byte = 9
+pub const LEN_MIN_CONTENT: byte = 10
+pub const LEN_MAX_CONTENT: byte = 11
+
+fn f32Bits(x: float): i32 {
+    return if x == 0.0f { i32(0) } else { math.bitsOf32(x) }
+}
+
+/// Compact 12-byte length value (two f32-encoded i32s + 1-byte kind) solving px, %, vw, vh,
+/// calc(a% + bpx), min(a%, bpx), max(a%, bpx) in O(1) with zero heap allocs.
+pub type LenVal = value record {
+    pub pxBits:  i32
+    pub pctBits: i32
+    pub kind:    byte
+}
+
+pub fn (l: LenVal) px(): float { return math.fromBits32(l.pxBits) }
+pub fn (l: LenVal) pct(): float { return math.fromBits32(l.pctBits) }
+
+pub fn lenAuto(): LenVal { return LenVal{pxBits: i32(0), pctBits: i32(0), kind: LEN_AUTO} }
+pub fn lenNone(): LenVal { return LenVal{pxBits: i32(0), pctBits: i32(0), kind: LEN_NONE} }
+pub fn lenPx(v: float): LenVal { return LenVal{pxBits: f32Bits(v), pctBits: i32(0), kind: LEN_PX} }
+pub fn lenPct(p: float): LenVal { return LenVal{pxBits: i32(0), pctBits: f32Bits(p), kind: LEN_PCT} }
+pub fn lenVw(v: float): LenVal { return LenVal{pxBits: f32Bits(v), pctBits: i32(0), kind: LEN_VW} }
+pub fn lenVh(v: float): LenVal { return LenVal{pxBits: f32Bits(v), pctBits: i32(0), kind: LEN_VH} }
+pub fn lenCalc(px: float, pct: float): LenVal { return LenVal{pxBits: f32Bits(px), pctBits: f32Bits(pct), kind: LEN_CALC} }
+pub fn lenMinPctPx(px: float, pct: float): LenVal { return LenVal{pxBits: f32Bits(px), pctBits: f32Bits(pct), kind: LEN_MIN_PCT_PX} }
+pub fn lenMaxPctPx(px: float, pct: float): LenVal { return LenVal{pxBits: f32Bits(px), pctBits: f32Bits(pct), kind: LEN_MAX_PCT_PX} }
+pub fn lenFitContent(): LenVal { return LenVal{pxBits: i32(0), pctBits: i32(0), kind: LEN_FIT_CONTENT} }
+pub fn lenMinContent(): LenVal { return LenVal{pxBits: i32(0), pctBits: i32(0), kind: LEN_MIN_CONTENT} }
+pub fn lenMaxContent(): LenVal { return LenVal{pxBits: i32(0), pctBits: i32(0), kind: LEN_MAX_CONTENT} }
+
+pub fn (l: LenVal) resolve(refSize: float, vw: float, vh: float): float {
+    if l.kind == LEN_PX { return math.fromBits32(l.pxBits) }
+    if l.kind == LEN_PCT { return refSize * math.fromBits32(l.pctBits) / 100.0f }
+    if l.kind == LEN_VW { return vw * math.fromBits32(l.pxBits) / 100.0f }
+    if l.kind == LEN_VH { return vh * math.fromBits32(l.pxBits) / 100.0f }
+    if l.kind == LEN_CALC { return refSize * math.fromBits32(l.pctBits) / 100.0f + math.fromBits32(l.pxBits) }
+    if l.kind == LEN_MIN_PCT_PX {
+        let px = math.fromBits32(l.pxBits)
+        let p = refSize * math.fromBits32(l.pctBits) / 100.0f
+        return if p < px { p } else { px }
+    }
+    if l.kind == LEN_MAX_PCT_PX {
+        let px = math.fromBits32(l.pxBits)
+        let p = refSize * math.fromBits32(l.pctBits) / 100.0f
+        return if p > px { p } else { px }
+    }
+    return 0.0f
+}
+
+pub const Z_INDEX_AUTO: i32 = -2147483647
+
+pub type MediaEnv = value record {
+    pub viewportW: float
+    pub viewportH: float
+    pub darkMode:  bool
+}
+
+/// Interned cold-field style record (default on >90% of DOM nodes; slot 0 in StyleTable.rareStyles).
+pub type RareStyle = value record {
+    pub aspectRatio:       float
+    pub pseudoAspectRatio: float
+    pub borderRadius:      float
+    pub translateX:       float
+    pub translateY:       float
+    pub translateXPct:    float
+    pub translateYPct:    float
+    pub scaleX:           float
+    pub scaleY:           float
+    pub rotateDeg:        float
+
+    pub gridAutoCol:      LenVal
+    pub gridAutoRow:      LenVal
+
+    pub gradColor0:       u32
+    pub gradColor1:       u32
+    pub gradAngleDeg:     i32
+    pub shadowRgba:       u32
+    pub order:            i32
+    pub gridColsIdx:      u32
+    pub gridRowsIdx:      u32
+    pub gridAreasIdx:     u32
+    pub gridColStart:     i32
+    pub gridColSpan:      i32
+    pub gridColEnd:       i32
+    pub gridRowStart:     i32
+    pub gridRowSpan:      i32
+    pub gridRowEnd:       i32
+
+    pub maskImageIdx:     u16
+    pub gridAreaNameIdx:  u16
+    pub gridColStartName: u16
+    pub gridColEndName:   u16
+    pub gridRowStartName: u16
+    pub gridRowEndName:   u16
+
+    pub justifyItems:     byte
+    pub justifySelf:      byte
+    pub objectFit:        byte
+    pub gridLineFlags:    byte
+    pub gridAutoFlow:     byte
+    pub hasShadow:        bool
+    pub isClippedHidden:  bool
+}
+
+/// Compact hot-field ComputedStyle value record (376 B, zero padding); cold fields live in interned RareStyle.
+pub type ComputedStyle = value record {
+    pub fontSizePx:       float
+    pub lineHeightPx:     float
+    pub opacity:          float
+    pub borderT:          float
+    pub borderR:          float
+    pub borderB:          float
+    pub borderL:          float
+    pub flexGrow:         float
+    pub flexShrink:       float
+    pub rowGapPx:         float
+    pub colGapPx:         float
+
+    pub width:            LenVal
+    pub height:           LenVal
+    pub minWidth:         LenVal
+    pub maxWidth:         LenVal
+    pub minHeight:        LenVal
+    pub maxHeight:        LenVal
+    pub top:              LenVal
+    pub right:            LenVal
+    pub bottom:           LenVal
+    pub left:             LenVal
+    pub marginT:          LenVal
+    pub marginR:          LenVal
+    pub marginB:          LenVal
+    pub marginL:          LenVal
+    pub paddingT:         LenVal
+    pub paddingR:         LenVal
+    pub paddingB:         LenVal
+    pub paddingL:         LenVal
+    pub flexBasis:        LenVal
+
+    pub zIndex:           i32
+    pub colorRgba:        u32
+    pub bgRgba:           u32
+    pub borderRgba:       u32
+    pub borderTopRgba:    u32
+    pub borderRightRgba:  u32
+    pub borderBottomRgba: u32
+    pub borderLeftRgba:   u32
+
+    pub fontWeight:       u16
+    pub fontFamilyIdx:    u16
+    pub rareIdx:          u16
+
+    pub display:          byte
+    pub position:         byte
+    pub boxSizing:        byte
+    pub overflowX:        byte
+    pub overflowY:        byte
+    pub visibility:       byte
+    pub textAlign:        byte
+    pub whiteSpace:       byte
+    pub fontItalic:       bool
+    pub textDeco:         byte
+    pub textTransform:    byte
+    pub cursor:           byte
+    pub flexDir:          byte
+    pub flexWrap:         byte
+    pub justifyContent:   byte
+    pub alignContent:     byte
+    pub alignItems:       byte
+    pub alignSelf:        byte
+    pub floatMode:        byte
+    pub clearMode:        byte
+    pub colorScheme:      byte
+    pub directionRtl:     bool
+    pub listStyleType:    byte
+}
+
+pub type PseudoText = record {
+    pub text:    str
+    pub opacity: float
+    pub padL:    float
+    pub padR:    float
+    pub color:   u32
+    pub hasCol:  bool
+}
+
+pub type BloomStats = value record {
+    pub tested:       int
+    pub rejected:     int
+    pub fullChecks:   int
+    pub matchedRules: int
+}
+
+pub type StyleTable = record {
+    pub styles:        []ComputedStyle
+    pub rareStyles:    []RareStyle
+    pub gridTracks:    []css.GridTrackList
+    gridTrackEncs:     []str
+    pub gridAreas:     []css.GridAreaTemplate
+    pub gridAreaNames: []str
+    pub fontFamilies:  []str
+    pub maskImageUrls: []str
+    pub varScopes:     []VarScope
+    pub nodeVarScopes: []i32
+    pub beforeTexts:   FastMap[u32, PseudoText]
+    pub afterTexts:    FastMap[u32, PseudoText]
+    pub stats:         BloomStats
+    dedupMap:          FastMap[u64, []u16]
+    rareDedupMap:      FastMap[u64, []u16]
+    fontFamMap:        FastMap[str, u32]
+    maskImgMap:        FastMap[str, u32]
+    gridAreaMap:       FastMap[str, u32]
+    gridAreaNameMap:   FastMap[str, u32]
+}
+
+pub fn defaultRareStyle(): RareStyle {
+    return RareStyle{
+        aspectRatio: 0.0f, pseudoAspectRatio: 0.0f, borderRadius: 0.0f,
+        translateX: 0.0f, translateY: 0.0f, translateXPct: 0.0f, translateYPct: 0.0f,
+        scaleX: 1.0f, scaleY: 1.0f, rotateDeg: 0.0f,
+        gridAutoCol: lenAuto(), gridAutoRow: lenAuto(),
+        gradColor0: u32(0), gradColor1: u32(0), gradAngleDeg: i32(0),
+        shadowRgba: u32(0), order: i32(0),
+        gridColsIdx: u32(0), gridRowsIdx: u32(0), gridAreasIdx: u32(0),
+        gridColStart: i32(0), gridColSpan: i32(1), gridColEnd: i32(0),
+        gridRowStart: i32(0), gridRowSpan: i32(1), gridRowEnd: i32(0),
+        maskImageIdx: u16(0), gridAreaNameIdx: u16(0),
+        gridColStartName: u16(0), gridColEndName: u16(0),
+        gridRowStartName: u16(0), gridRowEndName: u16(0),
+        justifyItems: css.ITEMS_STRETCH, justifySelf: css.SELF_AUTO,
+        objectFit: css.OBJ_FIT_FILL, gridLineFlags: byte(0), gridAutoFlow: GRID_FLOW_ROW,
+        hasShadow: false, isClippedHidden: false
+    }
+}
+
+pub fn initialStyle(): ComputedStyle {
+    let z = lenPx(0.0f)
+    return ComputedStyle{
+        fontSizePx: 16.0f, lineHeightPx: 0.0f, opacity: 1.0f,
+        borderT: 0.0f, borderR: 0.0f, borderB: 0.0f, borderL: 0.0f,
+        flexGrow: 0.0f, flexShrink: 1.0f, rowGapPx: 0.0f, colGapPx: 0.0f,
+        width: lenAuto(), height: lenAuto(), minWidth: lenAuto(), maxWidth: lenNone(),
+        minHeight: lenAuto(), maxHeight: lenNone(),
+        top: lenAuto(), right: lenAuto(), bottom: lenAuto(), left: lenAuto(),
+        marginT: z, marginR: z, marginB: z, marginL: z,
+        paddingT: z, paddingR: z, paddingB: z, paddingL: z,
+        flexBasis: lenAuto(),
+        zIndex: Z_INDEX_AUTO,
+        colorRgba: 0x111111ff, bgRgba: u32(0),
+        borderRgba: 0x000000ff,
+        borderTopRgba: 0x000000ff, borderRightRgba: 0x000000ff,
+        borderBottomRgba: 0x000000ff, borderLeftRgba: 0x000000ff,
+        fontWeight: u16(400), fontFamilyIdx: u16(0), rareIdx: u16(0),
+        display: css.DISP_INLINE, position: css.POS_STATIC, boxSizing: css.BOX_CONTENT,
+        overflowX: css.OVF_VISIBLE, overflowY: css.OVF_VISIBLE, visibility: css.VIS_VISIBLE,
+        textAlign: css.ALIGN_LEFT, whiteSpace: css.WS_NORMAL,
+        fontItalic: false, textDeco: css.DECO_NONE, textTransform: css.TT_NONE, cursor: css.CUR_AUTO,
+        flexDir: css.FLEX_ROW, flexWrap: css.WRAP_NOWRAP, justifyContent: css.JUSTIFY_NORMAL, alignContent: css.JUSTIFY_NORMAL,
+        alignItems: css.ITEMS_STRETCH, alignSelf: css.SELF_AUTO,
+        floatMode: css.FLOAT_NONE, clearMode: css.CLEAR_NONE,
+        colorScheme: css.COLOR_SCHEME_NORMAL, directionRtl: false,
+        listStyleType: css.LIST_DISC
+    }
+}
+
+fn inheritFromParent(p: &ComputedStyle): ComputedStyle {
+    var s = initialStyle()
+    s.colorRgba = p.colorRgba
+    s.fontSizePx = p.fontSizePx
+    s.fontWeight = p.fontWeight
+    s.fontItalic = p.fontItalic
+    s.fontFamilyIdx = p.fontFamilyIdx
+    s.lineHeightPx = p.lineHeightPx
+    s.textAlign = p.textAlign
+    s.textTransform = p.textTransform
+    s.whiteSpace = p.whiteSpace
+    s.visibility = p.visibility
+    s.cursor = p.cursor
+    s.colorScheme = p.colorScheme
+    s.directionRtl = p.directionRtl
+    s.listStyleType = p.listStyleType
+    return s
+}
+
+// ---------------------------------------------------------------- StyleTable Hash-Consing
+
+const FX_MUL:  u64 = 0x517cc1b727220a95
+const FX_SEED: u64 = 0x9e3779b97f4a7c15
+
+fn mixU64(h: u64, v: u64): u64 {
+    return (h ^ v) *% FX_MUL
+}
+
+fn floatBitsU64(x: float): u64 {
+    let v = if x == 0.0f { 0.0f } else { x }
+    let bi = math.bitsOf(v)
+    let lo = u64(bi & 9223372036854775807)
+    let hi = if bi < 0 { u64(1) << 63 } else { u64(0) }
+    return lo | hi
+}
+
+fn mixLen(h: u64, l: LenVal): u64 {
+    let packed = (u64(u32(int(l.pxBits) & 0xffffffff)) << 32) | u64(u32(int(l.pctBits) & 0xffffffff))
+    return mixU64(mixU64(h, packed), u64(l.kind))
+}
+
+fn lenEq(a: LenVal, b: LenVal): bool {
+    return a.kind == b.kind && a.pxBits == b.pxBits && a.pctBits == b.pctBits
+}
+
+fn hashRareStyle(r: &RareStyle): u64 {
+    var h = mixU64(FX_SEED, (u64(r.gradColor0) << 32) | u64(r.gradColor1))
+    h = mixU64(h, (u64(u32(int(r.gradAngleDeg) & 0xffffffff)) << 32) | u64(r.shadowRgba))
+    h = mixU64(h, (u64(u32(int(r.order) & 0xffffffff)) << 32) | u64(r.maskImageIdx) |
+                  (if r.hasShadow { u64(1) << 16 } else { u64(0) }) |
+                  (if r.isClippedHidden { u64(1) << 17 } else { u64(0) }) |
+                  (u64(r.objectFit) << 18))
+    h = mixU64(h, (u64(r.gridColsIdx) << 32) | u64(r.gridRowsIdx))
+    h = mixU64(h, (u64(r.gridAreasIdx) << 16) | u64(r.gridAreaNameIdx))
+    h = mixU64(h, u64(int(r.gridColStart) & 0xffff) | (u64(int(r.gridColSpan) & 0xffff) << 16) |
+                  (u64(int(r.gridRowStart) & 0xffff) << 32) | (u64(int(r.gridRowSpan) & 0xffff) << 48))
+    h = mixU64(h, u64(r.gridAutoFlow) | (u64(r.justifyItems) << 8) | (u64(r.justifySelf) << 16) |
+                  (u64(r.gridLineFlags) << 24) | (u64(int(r.gridColEnd) & 0xffff) << 32) |
+                  (u64(int(r.gridRowEnd) & 0xffff) << 48))
+    h = mixU64(h, u64(r.gridColStartName) | (u64(r.gridColEndName) << 16) |
+                  (u64(r.gridRowStartName) << 32) | (u64(r.gridRowEndName) << 48))
+    h = mixLen(h, r.gridAutoCol); h = mixLen(h, r.gridAutoRow)
+    h = mixU64(h, floatBitsU64(r.aspectRatio)); h = mixU64(h, floatBitsU64(r.pseudoAspectRatio)); h = mixU64(h, floatBitsU64(r.borderRadius))
+    h = mixU64(h, floatBitsU64(r.translateX)); h = mixU64(h, floatBitsU64(r.translateY))
+    h = mixU64(h, floatBitsU64(r.translateXPct)); h = mixU64(h, floatBitsU64(r.translateYPct))
+    h = mixU64(h, floatBitsU64(r.scaleX)); h = mixU64(h, floatBitsU64(r.scaleY))
+    h = mixU64(h, floatBitsU64(r.rotateDeg))
+    return h
+}
+
+fn rareStyleEq(a: &RareStyle, b: &RareStyle): bool {
+    return a.aspectRatio == b.aspectRatio && a.pseudoAspectRatio == b.pseudoAspectRatio && a.borderRadius == b.borderRadius &&
+           a.translateX == b.translateX && a.translateY == b.translateY &&
+           a.translateXPct == b.translateXPct && a.translateYPct == b.translateYPct &&
+           a.scaleX == b.scaleX && a.scaleY == b.scaleY && a.rotateDeg == b.rotateDeg &&
+           lenEq(a.gridAutoCol, b.gridAutoCol) && lenEq(a.gridAutoRow, b.gridAutoRow) &&
+           a.gradColor0 == b.gradColor0 && a.gradColor1 == b.gradColor1 && a.gradAngleDeg == b.gradAngleDeg &&
+           a.shadowRgba == b.shadowRgba && a.order == b.order &&
+           a.gridColsIdx == b.gridColsIdx && a.gridRowsIdx == b.gridRowsIdx && a.gridAreasIdx == b.gridAreasIdx &&
+           a.gridColStart == b.gridColStart && a.gridColSpan == b.gridColSpan && a.gridColEnd == b.gridColEnd &&
+           a.gridRowStart == b.gridRowStart && a.gridRowSpan == b.gridRowSpan && a.gridRowEnd == b.gridRowEnd &&
+           a.maskImageIdx == b.maskImageIdx && a.gridAreaNameIdx == b.gridAreaNameIdx &&
+           a.gridColStartName == b.gridColStartName && a.gridColEndName == b.gridColEndName &&
+           a.gridRowStartName == b.gridRowStartName && a.gridRowEndName == b.gridRowEndName &&
+           a.justifyItems == b.justifyItems && a.justifySelf == b.justifySelf && a.objectFit == b.objectFit &&
+           a.gridLineFlags == b.gridLineFlags && a.gridAutoFlow == b.gridAutoFlow &&
+           a.hasShadow == b.hasShadow && a.isClippedHidden == b.isClippedHidden
+}
+
+fn hashComputedStyle(s: &ComputedStyle): u64 {
+    let p1 = u64(s.display) | (u64(s.position) << 8) | (u64(s.boxSizing) << 16) |
+             (u64(s.overflowX) << 24) | (u64(s.overflowY) << 32) | (u64(s.visibility) << 40) |
+             (u64(s.textAlign) << 48) | (u64(s.whiteSpace) << 56)
+    let p2 = u64(s.fontWeight) | (u64(s.textDeco) << 16) | (u64(s.cursor) << 24) |
+             (u64(s.flexDir) << 32) | (u64(s.flexWrap) << 40) | (u64(s.justifyContent) << 48) |
+             (u64(s.alignItems) << 56)
+    let p3 = u64(s.alignSelf) | (u64(s.fontFamilyIdx) << 8) |
+             (if s.fontItalic { u64(1) << 24 } else { u64(0) }) |
+             (u64(s.textTransform) << 25) |
+             (u64(s.alignContent) << 28) |
+             (u64(u32(int(s.zIndex) & 0xffffffff)) << 32)
+    let p4 = u64(s.floatMode) | (u64(s.clearMode) << 8) | (u64(s.colorScheme) << 16) |
+             (if s.directionRtl { u64(1) << 24 } else { u64(0) }) |
+             (u64(s.listStyleType) << 25) |
+             (u64(s.rareIdx) << 32)
+    var h = mixU64(FX_SEED, p1)
+    h = mixU64(h, p2); h = mixU64(h, p3); h = mixU64(h, p4)
+    h = mixU64(h, (u64(s.colorRgba) << 32) | u64(s.bgRgba))
+    h = mixU64(h, (u64(s.borderRgba) << 32) | u64(s.borderTopRgba))
+    h = mixU64(h, (u64(s.borderRightRgba) << 32) | u64(s.borderBottomRgba))
+    h = mixU64(h, u64(s.borderLeftRgba))
+    h = mixLen(h, s.width); h = mixLen(h, s.height); h = mixLen(h, s.minWidth); h = mixLen(h, s.maxWidth)
+    h = mixLen(h, s.minHeight); h = mixLen(h, s.maxHeight); h = mixLen(h, s.top); h = mixLen(h, s.right)
+    h = mixLen(h, s.bottom); h = mixLen(h, s.left); h = mixLen(h, s.marginT); h = mixLen(h, s.marginR)
+    h = mixLen(h, s.marginB); h = mixLen(h, s.marginL); h = mixLen(h, s.paddingT); h = mixLen(h, s.paddingR)
+    h = mixLen(h, s.paddingB); h = mixLen(h, s.paddingL); h = mixLen(h, s.flexBasis)
+    h = mixU64(h, floatBitsU64(s.borderT)); h = mixU64(h, floatBitsU64(s.borderR))
+    h = mixU64(h, floatBitsU64(s.borderB)); h = mixU64(h, floatBitsU64(s.borderL))
+    h = mixU64(h, floatBitsU64(s.opacity)); h = mixU64(h, floatBitsU64(s.fontSizePx))
+    h = mixU64(h, floatBitsU64(s.lineHeightPx)); h = mixU64(h, floatBitsU64(s.flexGrow))
+    h = mixU64(h, floatBitsU64(s.flexShrink)); h = mixU64(h, floatBitsU64(s.rowGapPx))
+    h = mixU64(h, floatBitsU64(s.colGapPx))
+    return h
+}
+
+fn computedStyleEq(a: &ComputedStyle, b: &ComputedStyle): bool {
+    return a.rareIdx == b.rareIdx &&
+           a.display == b.display && a.position == b.position && a.boxSizing == b.boxSizing && a.overflowX == b.overflowX && a.overflowY == b.overflowY && a.visibility == b.visibility &&
+           a.textAlign == b.textAlign && a.whiteSpace == b.whiteSpace && a.fontWeight == b.fontWeight && a.fontItalic == b.fontItalic && a.textDeco == b.textDeco && a.textTransform == b.textTransform && a.cursor == b.cursor &&
+           a.flexDir == b.flexDir && a.flexWrap == b.flexWrap && a.justifyContent == b.justifyContent && a.alignContent == b.alignContent && a.alignItems == b.alignItems && a.alignSelf == b.alignSelf &&
+           a.floatMode == b.floatMode && a.clearMode == b.clearMode && a.colorScheme == b.colorScheme && a.directionRtl == b.directionRtl && a.listStyleType == b.listStyleType && a.fontFamilyIdx == b.fontFamilyIdx && a.zIndex == b.zIndex &&
+           a.colorRgba == b.colorRgba && a.bgRgba == b.bgRgba && a.borderRgba == b.borderRgba && a.borderTopRgba == b.borderTopRgba && a.borderRightRgba == b.borderRightRgba && a.borderBottomRgba == b.borderBottomRgba && a.borderLeftRgba == b.borderLeftRgba &&
+           a.opacity == b.opacity && a.fontSizePx == b.fontSizePx && a.lineHeightPx == b.lineHeightPx && a.borderT == b.borderT && a.borderR == b.borderR && a.borderB == b.borderB && a.borderL == b.borderL &&
+           a.flexGrow == b.flexGrow && a.flexShrink == b.flexShrink && a.rowGapPx == b.rowGapPx && a.colGapPx == b.colGapPx &&
+           lenEq(a.width, b.width) && lenEq(a.height, b.height) && lenEq(a.minWidth, b.minWidth) && lenEq(a.maxWidth, b.maxWidth) && lenEq(a.minHeight, b.minHeight) && lenEq(a.maxHeight, b.maxHeight) &&
+           lenEq(a.top, b.top) && lenEq(a.right, b.right) && lenEq(a.bottom, b.bottom) && lenEq(a.left, b.left) && lenEq(a.marginT, b.marginT) && lenEq(a.marginR, b.marginR) && lenEq(a.marginB, b.marginB) && lenEq(a.marginL, b.marginL) &&
+           lenEq(a.paddingT, b.paddingT) && lenEq(a.paddingR, b.paddingR) && lenEq(a.paddingB, b.paddingB) && lenEq(a.paddingL, b.paddingL) && lenEq(a.flexBasis, b.flexBasis)
+}
+
+pub fn newStyleTable(): StyleTable {
+    var tbl = StyleTable{
+        styles: [],
+        rareStyles: [],
+        gridTracks: [css.GridTrackList{tracks: [], lineNames: []}],
+        gridTrackEncs: [""],
+        gridAreas: [css.GridAreaTemplate{areas: [], nRows: 0, nCols: 0}],
+        gridAreaNames: [""],
+        fontFamilies: ["sans-serif"],
+        maskImageUrls: [""],
+        varScopes: [],
+        nodeVarScopes: [],
+        beforeTexts: newFastMap[u32, PseudoText](),
+        afterTexts: newFastMap[u32, PseudoText](),
+        stats: BloomStats{tested: 0, rejected: 0, fullChecks: 0, matchedRules: 0},
+        dedupMap: newFastMap[u64, []u16](),
+        rareDedupMap: newFastMap[u64, []u16](),
+        fontFamMap: newFastMap[str, u32](),
+        maskImgMap: newFastMap[str, u32](),
+        gridAreaMap: newFastMap[str, u32](),
+        gridAreaNameMap: newFastMap[str, u32]()
+    }
+    tbl.fontFamMap.put("sans-serif", u32(0))
+    tbl.maskImgMap.put("", u32(0))
+    tbl.gridAreaNameMap.put("", u32(0))
+    let defRare = defaultRareStyle()
+    let _rid0 = tbl.internRare(&defRare)
+    let initSt = initialStyle()
+    let _id0 = tbl.internStyle(&initSt)
+    return tbl
+}
+
+pub fn (t: &StyleTable) rare(st: &ComputedStyle): &RareStyle {
+    return &t.rareStyles[int(st.rareIdx)]
+}
+
+pub fn (t: &StyleTable) rareAt(rareIdx: u16): &RareStyle {
+    return &t.rareStyles[int(rareIdx)]
+}
+
+pub fn (t: mut &StyleTable) internRare(r: &RareStyle): u16 {
+    let h = hashRareStyle(r)
+    match t.rareDedupMap.find(&h) {
+        Some(ids) {
+            for i in 0..len(ids) {
+                let id = ids[i]
+                if rareStyleEq(&t.rareStyles[int(id)], r) {
+                    return id
+                }
+            }
+        }
+        None { }
+    }
+    let newId = if len(t.rareStyles) < 65535 { u16(len(t.rareStyles)) } else { u16(65534) }
+    if len(t.rareStyles) < 65535 {
+        append(mut &t.rareStyles, r)
+        let bucket = t.rareDedupMap.atOrPut(h, [])
+        append(mut &bucket, newId)
+    }
+    return newId
+}
+
+pub fn (t: mut &StyleTable) internStyle(st: &ComputedStyle): u16 {
+    let h = hashComputedStyle(st)
+    match t.dedupMap.find(&h) {
+        Some(ids) {
+            for i in 0..len(ids) {
+                let id = ids[i]
+                if computedStyleEq(&t.styles[int(id)], st) {
+                    return id
+                }
+            }
+        }
+        None { }
+    }
+    let newId = if len(t.styles) < 65535 { u16(len(t.styles)) } else { u16(65534) }
+    if len(t.styles) < 65535 {
+        append(mut &t.styles, st)
+        let bucket = t.dedupMap.atOrPut(h, [])
+        append(mut &bucket, newId)
+    }
+    return newId
+}
+
+fn internStrU16(m: mut &FastMap[str, u32], list: mut &[]str, s: &str): u16 {
+    match m.get(s) {
+        Some(id) { return u16(id) }
+        None { let id = u32(len(list)); append(mut &list, s.clone()); m.put(s.clone(), id); return u16(id) }
+    }
+}
+
+fn (t: mut &StyleTable) internFontFamily(fam: &str): u16 { return internStrU16(mut &t.fontFamMap, mut &t.fontFamilies, fam) }
+fn (t: mut &StyleTable) internMaskImageUrl(url: &str): u16 { return if len(url) == 0 { u16(0) } else { internStrU16(mut &t.maskImgMap, mut &t.maskImageUrls, url) } }
+
+pub fn maskImageUrlByIdx(styles: &StyleTable, maskIdx: u16): str {
+    let idx = int(maskIdx)
+    if idx <= 0 || idx >= len(styles.maskImageUrls) { return "" }
+    return styles.maskImageUrls[idx].clone()
+}
+
+pub fn maskImageUrl(styles: &StyleTable, styleId: u16): str {
+    let sid = int(styleId)
+    if sid < 0 || sid >= len(styles.styles) { return "" }
+    return maskImageUrlByIdx(styles, styles.rare(&styles.styles[sid]).maskImageIdx)
+}
+
+fn (t: mut &StyleTable) internGridTracks(tracks: &[css.GridTrack], lineNamesEnc: &str): u32 {
+    if len(tracks) == 0 && len(lineNamesEnc) == 0 { return u32(0) }
+    // Compare encoded line names string BEFORE decoding to avoid allocations on dedup hits
+    for i in 1..len(t.gridTracks) {
+        let ex = &t.gridTracks[i].tracks
+        if len(ex) == len(tracks) && &t.gridTrackEncs[i] == lineNamesEnc {
+            var eq = true
+            for k in 0..len(tracks) {
+                let a = ex[k]; let b = tracks[k]
+                if a.kind != b.kind || a.minKind != b.minKind || a.maxKind != b.maxKind ||
+                   a.val != b.val || a.maxVal != b.maxVal || a.minPct != b.minPct || a.maxPct != b.maxPct {
+                    eq = false; break
+                }
+            }
+            if eq { return u32(i) }
+        }
+    }
+    let id = u32(len(t.gridTracks))
+    var cp: []css.GridTrack = withCapacity(len(tracks))
+    for k in 0..len(tracks) { append(mut &cp, tracks[k]) }
+    append(mut &t.gridTracks, css.GridTrackList{tracks: cp, lineNames: css.decodeGridLineNames(lineNamesEnc)})
+    append(mut &t.gridTrackEncs, lineNamesEnc.clone())
+    return id
+}
+
+fn (t: mut &StyleTable) internGridAreas(raw: &str): u32 {
+    match t.gridAreaMap.get(raw) {
+        Some(id) { return id }
+        None {
+            let tmpl = css.parseGridTemplateAreas(raw)
+            if len(tmpl.areas) == 0 && tmpl.nCols == 0 {
+                t.gridAreaMap.put(raw.clone(), u32(0))
+                return u32(0)
+            }
+            let id = u32(len(t.gridAreas))
+            append(mut &t.gridAreas, tmpl)
+            t.gridAreaMap.put(raw.clone(), id)
+            return id
+        }
+    }
+}
+
+fn (t: mut &StyleTable) internGridAreaName(name: &str): u16 { return internStrU16(mut &t.gridAreaNameMap, mut &t.gridAreaNames, name) }
+
+// ---------------------------------------------------------------- Font Family Classification Helpers
+
+pub const FONT_GENERIC_SANS:  int = 0
+pub const FONT_GENERIC_MONO:  int = 1
+pub const FONT_GENERIC_SERIF: int = 2
+
+fn lowerAsciiStr(s: &str): str {
+    let n = len(s)
+    var out: []byte = withCapacity(n)
+    for i in 0..n {
+        let b = strByte(s, i)
+        if b >= 'A' && b <= 'Z' { append(mut &out, byte(int(b) + 32)) }
+        else { append(mut &out, b) }
+    }
+    return strFromBytes(&out)
+}
+
+fn containsLowerSub(hay: &str, needle: &str): bool {
+    let hn = len(hay); let nn = len(needle)
+    if nn == 0 { return true }
+    if nn > hn { return false }
+    let lim = hn - nn
+    for i in 0..(lim + 1) {
+        var ok = true
+        for j in 0..nn {
+            if strByte(hay, i + j) != strByte(needle, j) { ok = false; break }
+        }
+        if ok { return true }
+    }
+    return false
+}
+
+fn trimUnquoteFontToken(s: &str, a: int, b: int): str {
+    var lo = a; var hi = b
+    while lo < hi {
+        let c = strByte(s, lo)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { lo += 1 } else { break }
+    }
+    while hi > lo {
+        let c = strByte(s, hi - 1)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { hi -= 1 } else { break }
+    }
+    if hi - lo >= 2 {
+        let q0 = strByte(s, lo); let q1 = strByte(s, hi - 1)
+        if (q0 == '"' && q1 == '"') || (q0 == '\'' && q1 == '\'') {
+            lo += 1; hi -= 1
+        }
+    }
+    if hi <= lo { return "" }
+    return s[lo..hi].clone()
+}
+
+fn splitFontFamilyList(fam: &str): []str {
+    var out: []str = []
+    let n = len(fam)
+    var start = 0
+    var inQ = byte(0)
+    for i in 0..(n + 1) {
+        if i == n || (strByte(fam, i) == ',' && inQ == byte(0)) {
+            let tok = trimUnquoteFontToken(fam, start, i)
+            if len(&tok) > 0 { append(mut &out, tok) }
+            start = i + 1
+        } else {
+            let c = strByte(fam, i)
+            if inQ != byte(0) {
+                if c == inQ { inQ = byte(0) }
+            } else if c == '"' || c == '\'' {
+                inQ = c
+            }
+        }
+    }
+    return out
+}
+
+/// Returns the primary (first) unquoted font family name for `fontFamilyIdx` (e.g. `"BBC Reith Sans"`).
+pub fn fontFamilyPrimaryNameByIdx(styles: &StyleTable, fontFamilyIdx: u16): str {
+    let fidx = int(fontFamilyIdx)
+    if fidx < 0 || fidx >= len(styles.fontFamilies) { return "sans-serif" }
+    let toks = splitFontFamilyList(&styles.fontFamilies[fidx])
+    if len(toks) > 0 { return toks[0].clone() }
+    return "sans-serif"
+}
+
+/// Returns the primary (first) unquoted font family name for `styleId` (e.g. `"BBC Reith Sans"`).
+pub fn fontFamilyPrimaryName(styles: &StyleTable, styleId: u16): str {
+    let sid = int(styleId)
+    if sid < 0 || sid >= len(styles.styles) { return "sans-serif" }
+    return fontFamilyPrimaryNameByIdx(styles, styles.styles[sid].fontFamilyIdx)
+}
+
+/// Classifies `fontFamilyIdx`'s CSS font-family stack: `0 = sans`, `1 = mono`, `2 = serif`.
+pub fn fontFamilyGenericByIdx(styles: &StyleTable, fontFamilyIdx: u16): int {
+    let fidx = int(fontFamilyIdx)
+    if fidx < 0 || fidx >= len(styles.fontFamilies) { return FONT_GENERIC_SANS }
+    let toks = splitFontFamilyList(&styles.fontFamilies[fidx])
+    for i in 0..len(toks) {
+        let low = lowerAsciiStr(&toks[i])
+        // Check monospace first (note: "dejavu sans mono" contains "sans" AND "mono"!)
+        if low == "monospace" || low == "ui-monospace" || low == "consolas" || low == "menlo" ||
+           low == "monaco" || low == "inconsolata" || low == "lucida console" ||
+           containsLowerSub(&low, "mono") || containsLowerSub(&low, "courier") ||
+           containsLowerSub(&low, "code") {
+            return FONT_GENERIC_MONO
+        }
+        // Check sans-serif before serif ("sans-serif" contains "serif"!)
+        if low == "sans-serif" || low == "ui-sans-serif" || low == "system-ui" ||
+           low == "-apple-system" || low == "blinkmacsystemfont" || low == "arial" ||
+           low == "helvetica" || low == "helvetica neue" || low == "inter" || low == "roboto" ||
+           low == "segoe ui" || low == "verdana" || low == "tahoma" || low == "lato" ||
+           containsLowerSub(&low, "sans") {
+            return FONT_GENERIC_SANS
+        }
+        if low == "serif" || low == "ui-serif" || low == "georgia" || low == "times" ||
+           low == "times new roman" || low == "garamond" || low == "palatino" ||
+           low == "palatino linotype" || low == "book antiqua" || low == "cambria" ||
+           low == "baskerville" || low == "merriweather" || low == "playfair display" ||
+           low == "charter" || low == "didot" || low == "bodoni" ||
+           low == "linux libertine" || containsLowerSub(&low, "serif") {
+            return FONT_GENERIC_SERIF
+        }
+    }
+    return FONT_GENERIC_SANS
+}
+
+/// Classifies `styleId`'s CSS font-family stack: `0 = sans`, `1 = mono`, `2 = serif`.
+pub fn fontFamilyGeneric(styles: &StyleTable, styleId: u16): int {
+    let sid = int(styleId)
+    if sid < 0 || sid >= len(styles.styles) { return FONT_GENERIC_SANS }
+    return fontFamilyGenericByIdx(styles, styles.styles[sid].fontFamilyIdx)
+}
+
+// ---------------------------------------------------------------- Built-in HTML5 User-Agent Stylesheet
+
+const UA_CSS: str = `
+html { display: block; margin: 0; padding: 0; color: #111111; font-size: 16px; }
+body { display: block; margin: 8px; padding: 0; }
+head, style, script, noscript, meta, title, link, template, base, param, source, track { display: none; }
+div, p, ul, ol, header, nav, main, section, article, aside, footer, form, pre, blockquote, figure, figcaption, dl, dt, dd, fieldset, legend, details, summary, address, hgroup, center { display: block; }
+center { text-align: center; }
+li { display: list-item; }
+ul { list-style-type: disc; }
+ol { list-style-type: decimal; }
+p, ul, ol, pre, blockquote { margin-top: 12px; margin-bottom: 12px; }
+ul, ol { padding-left: 32px; }
+h1 { display: block; font-size: 32px; font-weight: 700; margin-top: 16px; margin-bottom: 12px; }
+h2 { display: block; font-size: 24px; font-weight: 700; margin-top: 14px; margin-bottom: 10px; }
+h3 { display: block; font-size: 18.72px; font-weight: 700; margin-top: 12px; margin-bottom: 8px; }
+h4 { display: block; font-size: 16px; font-weight: 700; margin-top: 10px; margin-bottom: 8px; }
+h5 { display: block; font-size: 13.28px; font-weight: 700; margin-top: 8px; margin-bottom: 6px; }
+h6 { display: block; font-size: 10.72px; font-weight: 700; margin-top: 8px; margin-bottom: 6px; }
+a { color: #0b57d0; text-decoration: underline; cursor: pointer; }
+strong, b { font-weight: 700; }
+em, i { font-style: italic; }
+u { text-decoration: underline; }
+s { text-decoration: line-through; }
+pre { white-space: pre; font-family: monospace; }
+code { font-family: monospace; }
+small { font-size: 13px; }
+table { display: table; box-sizing: border-box; text-align: left; }
+tr { display: table-row; }
+td, th { display: table-cell; padding: 2px; }
+th { font-weight: 700; text-align: center; }
+img, input, button, textarea, select, canvas, svg, video, iframe { display: inline-block; }
+button, input, textarea, select { border: 1px solid #999999; padding: 4px 8px; box-sizing: border-box; }
+button { background-color: #efefef; cursor: pointer; text-align: center; }
+hr { display: block; border-top: 1px solid #cccccc; margin: 8px 0; }
+slot { display: contents; }
+dialog { display: block; }
+dialog:not([open]) { display: none; }
+details:not([open]) > :not(summary) { display: none; }
+[hidden] { display: none; }
+`
+
+// ---------------------------------------------------------------- @media Evaluator
+
+fn evalMediaClause(cl: css.MediaClause, env: MediaEnv): bool {
+    if cl.mediaType == css.MEDIA_TYPE_UNKNOWN { return false }
+    var ok = true
+    if cl.mediaType == css.MEDIA_TYPE_PRINT || cl.mediaType == css.MEDIA_TYPE_NEVER { ok = false }
+    if ok && cl.hasMinW {
+        if cl.minWExclusive { if env.viewportW <= cl.minW { ok = false } }
+        else { if env.viewportW < cl.minW { ok = false } }
+    }
+    if ok && cl.hasMaxW {
+        if cl.maxWExclusive { if env.viewportW >= cl.maxW { ok = false } }
+        else { if env.viewportW > cl.maxW { ok = false } }
+    }
+    if ok && cl.hasMinH {
+        if cl.minHExclusive { if env.viewportH <= cl.minH { ok = false } }
+        else { if env.viewportH < cl.minH { ok = false } }
+    }
+    if ok && cl.hasMaxH {
+        if cl.maxHExclusive { if env.viewportH >= cl.maxH { ok = false } }
+        else { if env.viewportH > cl.maxH { ok = false } }
+    }
+    if ok && cl.scheme == css.SCHEME_DARK && !env.darkMode { ok = false }
+    if ok && cl.scheme == css.SCHEME_LIGHT && env.darkMode { ok = false }
+    if ok && cl.orientation == byte(1) && env.viewportW < env.viewportH { ok = false }
+    if ok && cl.orientation == byte(2) && env.viewportW >= env.viewportH { ok = false }
+    return if cl.negated { !ok } else { ok }
+}
+
+pub fn evalMediaQuery(sheet: &css.Stylesheet, mediaIdx: i32, env: MediaEnv): bool {
+    var idx = mediaIdx
+    while idx >= i32(0) {
+        if int(idx) >= len(sheet.mediaQueries) { return true }
+        let mq = &sheet.mediaQueries[int(idx)]
+        var anyClause = len(mq.clauses) == 0
+        for i in 0..len(mq.clauses) {
+            if evalMediaClause(mq.clauses[i], env) {
+                anyClause = true
+                break
+            }
+        }
+        if !anyClause { return false }
+        idx = mq.parentIdx
+    }
+    return true
+}
+
+pub fn evalMediaAttr(mediaAttr: &str, viewportW: float, viewportH: float, darkMode: bool): bool {
+    let mq = css.parseMediaQuery(mediaAttr, i32(-1))
+    if len(mq.clauses) == 0 { return true }
+    let env = MediaEnv{viewportW: viewportW, viewportH: viewportH, darkMode: darkMode}
+    for i in 0..len(mq.clauses) {
+        if evalMediaClause(mq.clauses[i], env) { return true }
+    }
+    return false
+}
+
+// ---------------------------------------------------------------- Selector Matching Engine
+
+fn lowerB(b: byte): byte {
+    if b >= 'A' && b <= 'Z' { return byte(int(b) + 32) }
+    return b
+}
+
+fn isWs(b: byte): bool {
+    return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == byte(0x0c)
+}
+
+fn sliceMatchAttr(a: &dom.DomArena, sl: dom.StrSlice, kind: byte, target: &str, ci: bool): bool {
+    if kind == css.SEL_ATTR_HAS { return true }
+    let slen = int(sl.len)
+    let tlen = len(target)
+    if kind == css.SEL_ATTR_EQ {
+        if slen != tlen { return false }
+        if !ci { return a.sliceEqStr(sl, target) }
+        for i in 0..slen {
+            if lowerB(a.sliceByteAt(sl, i)) != lowerB(strByte(target, i)) { return false }
+        }
+        return true
+    }
+    if tlen == 0 { return false }
+    if kind == css.SEL_ATTR_PREF {
+        if slen < tlen { return false }
+        for i in 0..tlen {
+            let ca = a.sliceByteAt(sl, i); let cb = strByte(target, i)
+            if (if ci { lowerB(ca) != lowerB(cb) } else { ca != cb }) { return false }
+        }
+        return true
+    }
+    if kind == css.SEL_ATTR_SUFF {
+        if slen < tlen { return false }
+        let off = slen - tlen
+        for i in 0..tlen {
+            let ca = a.sliceByteAt(sl, off + i); let cb = strByte(target, i)
+            if (if ci { lowerB(ca) != lowerB(cb) } else { ca != cb }) { return false }
+        }
+        return true
+    }
+    if kind == css.SEL_ATTR_SUB {
+        if slen < tlen { return false }
+        for start in 0..(slen - tlen + 1) {
+            var ok = true
+            for i in 0..tlen {
+                let ca = a.sliceByteAt(sl, start + i); let cb = strByte(target, i)
+                if (if ci { lowerB(ca) != lowerB(cb) } else { ca != cb }) { ok = false; break }
+            }
+            if ok { return true }
+        }
+        return false
+    }
+    if kind == css.SEL_ATTR_DASH {
+        let al = if ci { strings.toLowerAscii(&a.sliceToStr(sl)) } else { a.sliceToStr(sl) }
+        let wl = if ci { strings.toLowerAscii(target) } else { target.clone() }
+        return al == wl || strings.startsWith(&al, &(wl + "-"))
+    }
+    if kind == css.SEL_ATTR_WORD {
+        var i = 0
+        while i < slen {
+            while i < slen && isWs(a.sliceByteAt(sl, i)) { i += 1 }
+            let s0 = i
+            while i < slen && !isWs(a.sliceByteAt(sl, i)) { i += 1 }
+            if i - s0 == tlen {
+                var ok = true
+                for k in 0..tlen {
+                    let ca = a.sliceByteAt(sl, s0 + k); let cb = strByte(target, k)
+                    if (if ci { lowerB(ca) != lowerB(cb) } else { ca != cb }) { ok = false; break }
+                }
+                if ok { return true }
+            }
+        }
+        return false
+    }
+    return false
+}
+
+fn prevElemSibling(a: &dom.DomArena, nodeId: u32): u32 {
+    var cur = a.nodes[int(nodeId)].prevSibling
+    while cur != dom.NONE_NODE {
+        if a.nodes[int(cur)].tagOrKind >= dom.TAG_FIRST { return cur }
+        cur = a.nodes[int(cur)].prevSibling
+    }
+    return dom.NONE_NODE
+}
+
+fn nextElemSibling(a: &dom.DomArena, nodeId: u32): u32 {
+    var cur = a.nodes[int(nodeId)].nextSibling
+    while cur != dom.NONE_NODE {
+        if a.nodes[int(cur)].tagOrKind >= dom.TAG_FIRST { return cur }
+        cur = a.nodes[int(cur)].nextSibling
+    }
+    return dom.NONE_NODE
+}
+
+fn elemChildIndex1(a: &dom.DomArena, nodeId: u32): int {
+    var idx = 1
+    var cur = a.nodes[int(nodeId)].prevSibling
+    while cur != dom.NONE_NODE {
+        if a.nodes[int(cur)].tagOrKind >= dom.TAG_FIRST { idx += 1 }
+        cur = a.nodes[int(cur)].prevSibling
+    }
+    return idx
+}
+
+fn elemOfTypeIndex1(a: &dom.DomArena, nodeId: u32): int {
+    let myTag = a.nodes[int(nodeId)].tagOrKind
+    var idx = 1
+    var cur = a.nodes[int(nodeId)].prevSibling
+    while cur != dom.NONE_NODE {
+        if a.nodes[int(cur)].tagOrKind == myTag { idx += 1 }
+        cur = a.nodes[int(cur)].prevSibling
+    }
+    return idx
+}
+
+fn hasPrevSameType(a: &dom.DomArena, nodeId: u32): bool {
+    let myTag = a.nodes[int(nodeId)].tagOrKind
+    var cur = a.nodes[int(nodeId)].prevSibling
+    while cur != dom.NONE_NODE {
+        if a.nodes[int(cur)].tagOrKind == myTag { return true }
+        cur = a.nodes[int(cur)].prevSibling
+    }
+    return false
+}
+
+fn hasNextSameType(a: &dom.DomArena, nodeId: u32): bool {
+    let myTag = a.nodes[int(nodeId)].tagOrKind
+    var cur = a.nodes[int(nodeId)].nextSibling
+    while cur != dom.NONE_NODE {
+        if a.nodes[int(cur)].tagOrKind == myTag { return true }
+        cur = a.nodes[int(cur)].nextSibling
+    }
+    return false
+}
+
+fn matchNthFormula(idx: int, na: int, nb: int): bool {
+    if na == 0 { return idx == nb }
+    if na > 0 { return idx >= nb && ((idx - nb) % na) == 0 }
+    return idx <= nb && ((nb - idx) % (-na)) == 0
+}
+
+fn isFocusWithin(a: &dom.DomArena, nodeId: u32): bool {
+    var cur = a.focusedNodeId
+    if cur == dom.NONE_NODE { return false }
+    var guard = 0
+    while cur != dom.NONE_NODE && int(cur) < len(a.nodes) && guard < 256 {
+        if cur == nodeId { return true }
+        let p = a.nodes[int(cur)].parent
+        if p != dom.NONE_NODE && (a.nodes[int(p)].flags & dom.FLAG_HAS_SHADOW) != u16(0) &&
+           a.nodes[int(cur)].tagOrKind != dom.KIND_SHADOW_ROOT {
+            let slotId = dom.findSlotForChild(a, p, cur)
+            if slotId != dom.NONE_NODE {
+                cur = slotId
+                guard += 1
+                continue
+            }
+        }
+        cur = p
+        guard += 1
+    }
+    return false
+}
+
+fn compoundHasKind(sel: &css.Selector, compIdx: int, kind: byte): bool {
+    let comp = sel.compounds[compIdx]
+    let s0 = int(comp.start)
+    let s1 = s0 + int(comp.count)
+    for i in s0..s1 {
+        if sel.simples[i].kind == kind { return true }
+    }
+    return false
+}
+
+fn matchesPseudo(a: &dom.DomArena, nodeId: u32, sel: &css.Selector, sp: css.SimpleSel): bool {
+    let code = sp.tagOrCode
+    if code == css.PSEUDO_FOCUS {
+        return a.focusedNodeId != dom.NONE_NODE && nodeId == a.focusedNodeId
+    }
+    if code == css.PSEUDO_FOCUS_WITHIN {
+        return isFocusWithin(a, nodeId)
+    }
+    if code == css.PSEUDO_ROOT {
+        let p = a.nodes[int(nodeId)].parent
+        if p == dom.NONE_NODE { return true }
+        let pk = a.nodes[int(p)].tagOrKind
+        return pk == dom.KIND_DOCUMENT || pk == dom.KIND_SHADOW_ROOT
+    }
+    if code == css.PSEUDO_FIRST_CHILD {
+        return prevElemSibling(a, nodeId) == dom.NONE_NODE
+    }
+    if code == css.PSEUDO_LAST_CHILD {
+        return nextElemSibling(a, nodeId) == dom.NONE_NODE
+    }
+    if code == css.PSEUDO_ONLY_CHILD {
+        return prevElemSibling(a, nodeId) == dom.NONE_NODE && nextElemSibling(a, nodeId) == dom.NONE_NODE
+    }
+    if code == css.PSEUDO_FIRST_OF_TYPE {
+        return !hasPrevSameType(a, nodeId)
+    }
+    if code == css.PSEUDO_LAST_OF_TYPE {
+        return !hasNextSameType(a, nodeId)
+    }
+    if code == css.PSEUDO_LINK {
+        let tk = a.nodes[int(nodeId)].tagOrKind
+        if tk == dom.TAG_A || tk == dom.TAG_AREA {
+            return a.getAttr(nodeId, dom.ATTR_HREF).isSome()
+        }
+        return false
+    }
+    if code == css.PSEUDO_ONLY_OF_TYPE { return !hasPrevSameType(a, nodeId) && !hasNextSameType(a, nodeId) }
+    if code == css.PSEUDO_NTH_CHILD {
+        return matchNthFormula(elemChildIndex1(a, nodeId), int(sp.nthA), int(sp.nthB))
+    }
+    if code == css.PSEUDO_NTH_LAST_CHILD {
+        var idx = 1; var s = a.nodes[int(nodeId)].nextSibling
+        while s != dom.NONE_NODE { if a.nodes[int(s)].tagOrKind >= dom.TAG_FIRST { idx += 1 }; s = a.nodes[int(s)].nextSibling }
+        return matchNthFormula(idx, int(sp.nthA), int(sp.nthB))
+    }
+    if code == css.PSEUDO_NTH_OF_TYPE {
+        return matchNthFormula(elemOfTypeIndex1(a, nodeId), int(sp.nthA), int(sp.nthB))
+    }
+    if code == css.PSEUDO_NTH_LAST_TYPE {
+        let tk = a.nodes[int(nodeId)].tagOrKind
+        var idx = 1; var s = a.nodes[int(nodeId)].nextSibling
+        while s != dom.NONE_NODE { if a.nodes[int(s)].tagOrKind == tk { idx += 1 }; s = a.nodes[int(s)].nextSibling }
+        return matchNthFormula(idx, int(sp.nthA), int(sp.nthB))
+    }
+    if code == css.PSEUDO_DISABLED {
+        return match a.getAttr(nodeId, dom.ATTR_DISABLED) { Some(_) { true } None { false } }
+    }
+    if code == css.PSEUDO_ENABLED {
+        let tk = a.nodes[int(nodeId)].tagOrKind
+        if tk != dom.TAG_INPUT && tk != dom.TAG_BUTTON && tk != dom.TAG_SELECT && tk != dom.TAG_TEXTAREA && tk != dom.TAG_OPTION { return false }
+        return a.getAttr(nodeId, dom.ATTR_DISABLED).isNone()
+    }
+    if code == css.PSEUDO_LANG {
+        let want = strings.toLowerAscii(&sel.strs[int(sp.valIdx)])
+        if len(want) == 0 { return false }
+        var cur = nodeId
+        while cur != dom.NONE_NODE && int(cur) < len(a.nodes) {
+            match a.getAttrByName(cur, "lang") {
+                Some(lv) {
+                    let lo = strings.toLowerAscii(&lv)
+                    return lo == want || strings.startsWith(&lo, &(want + "-"))
+                }
+                None {}
+            }
+            cur = a.nodes[int(cur)].parent
+        }
+        return false
+    }
+    if code == css.PSEUDO_CHECKED {
+        let tk = a.nodes[int(nodeId)].tagOrKind
+        if tk == dom.TAG_OPTION { return a.isControlChecked(nodeId) }
+        if tk != dom.TAG_INPUT { return false }
+        let tp = a.inputTypeLower(nodeId)
+        if tp != "checkbox" && tp != "radio" { return false }
+        return a.isControlChecked(nodeId)
+    }
+    if code == css.PSEUDO_DEFINED {
+        let fl = a.nodes[int(nodeId)].flags
+        return (fl & dom.FLAG_IS_CUSTOM) == u16(0) || (fl & dom.FLAG_CE_DEFINED) != u16(0)
+    }
+    if code == css.PSEUDO_EMPTY {
+        var ch = a.nodes[int(nodeId)].firstChild
+        while ch != dom.NONE_NODE {
+            let ck = a.nodes[int(ch)].tagOrKind
+            if ck >= dom.TAG_FIRST { return false }
+            if ck == dom.KIND_TEXT && a.textSlice(ch).len > u32(0) { return false }
+            ch = a.nodes[int(ch)].nextSibling
+        }
+        return true
+    }
+    return false
+}
+
+fn matchesSimple(a: &dom.DomArena, nodeId: u32, sel: &css.Selector, sp: css.SimpleSel, hostId: u32): bool {
+    let k = sp.kind
+    if k == css.SEL_UNIVERSAL { return true }
+    if k == css.SEL_HOST {
+        if hostId == dom.NONE_NODE || nodeId != hostId { return false }
+        if sp.attrFlags == byte(0) { return true }
+        let s0 = int(sp.valIdx); let sc = int(sp.nthA)
+        for i in s0..(s0 + sc) {
+            if matchesSelectorInHost(a, nodeId, &sel.subSels[i], dom.NONE_NODE) { return true }
+        }
+        return false
+    }
+    if k == css.SEL_SLOTTED { return false }
+    if k == css.SEL_TAG {
+        if sp.tagOrCode != dom.KIND_NONE {
+            return a.nodes[int(nodeId)].tagOrKind == sp.tagOrCode
+        }
+        let tn = strings.toLowerAscii(&a.tagName(a.nodes[int(nodeId)].tagOrKind))
+        return tn == sel.strs[int(sp.valIdx)]
+    }
+    if k == css.SEL_ID {
+        match a.getAttr(nodeId, dom.ATTR_ID) {
+            Some(sl) { return a.sliceEqStr(sl, &sel.strs[int(sp.valIdx)]) }
+            None { return false }
+        }
+    }
+    if k == css.SEL_CLASS {
+        return a.hasClass(nodeId, &sel.strs[int(sp.valIdx)])
+    }
+    if (k >= css.SEL_ATTR_HAS && k <= css.SEL_ATTR_SUB) || k == css.SEL_ATTR_DASH {
+        let optSl = if sp.tagOrCode != dom.ATTR_NONE {
+            a.getAttr(nodeId, sp.tagOrCode)
+        } else {
+            a.getAttrSliceByName(nodeId, &sel.strs[int(sp.nameIdx)])
+        }
+        match optSl {
+            None { return false }
+            Some(sl) {
+                if k == css.SEL_ATTR_HAS { return true }
+                return sliceMatchAttr(a, sl, k, &sel.strs[int(sp.valIdx)], (sp.attrFlags & byte(1)) != byte(0))
+            }
+        }
+    }
+    if k == css.SEL_PSEUDO {
+        return matchesPseudo(a, nodeId, sel, sp)
+    }
+    if k == css.SEL_NOT {
+        let s0 = int(sp.valIdx)
+        let sc = int(sp.nthA)
+        for i in s0..(s0 + sc) {
+            if matchesSelectorInHost(a, nodeId, &sel.subSels[i], hostId) { return false }
+        }
+        return true
+    }
+    if k == css.SEL_IS || k == css.SEL_WHERE {
+        let s0 = int(sp.valIdx)
+        let sc = int(sp.nthA)
+        for i in s0..(s0 + sc) {
+            if matchesSelectorInHost(a, nodeId, &sel.subSels[i], hostId) { return true }
+        }
+        return false
+    }
+    if k == css.SEL_HAS {
+        let s0 = int(sp.valIdx)
+        let sc = int(sp.nthA)
+        for i in s0..(s0 + sc) {
+            if matchesHasSubSel(a, nodeId, &sel.subSels[i], hostId) { return true }
+        }
+        return false
+    }
+    return false
+}
+
+fn matchesHasRelativeChain(a: &dom.DomArena, nodeId: u32, sel: &css.Selector, compIdx: int, anchorId: u32, leadComb: byte, hostId: u32): bool {
+    if !matchesCompound(a, nodeId, sel, compIdx, hostId) { return false }
+    if compIdx == 0 {
+        let scope = a.nodes[int(anchorId)].treeScopeId
+        if a.nodes[int(nodeId)].treeScopeId != scope { return false }
+        if leadComb == css.COMB_CHILD { return a.nodes[int(nodeId)].parent == anchorId }
+        if leadComb == css.COMB_ADJ { return prevElemSibling(a, nodeId) == anchorId }
+        if leadComb == css.COMB_SIB {
+            var prev = prevElemSibling(a, nodeId)
+            while prev != dom.NONE_NODE {
+                if prev == anchorId { return true }
+                prev = prevElemSibling(a, prev)
+            }
+            return false
+        }
+        var p = a.nodes[int(nodeId)].parent
+        while p != dom.NONE_NODE {
+            if p == anchorId { return true }
+            if a.nodes[int(p)].treeScopeId != scope { break }
+            p = a.nodes[int(p)].parent
+        }
+        return false
+    }
+    let prevIdx = compIdx - 1
+    let comb = sel.compounds[prevIdx].comb
+    let scope = a.nodes[int(nodeId)].treeScopeId
+    if comb == css.COMB_CHILD {
+        let p = a.nodes[int(nodeId)].parent
+        if p == dom.NONE_NODE || a.nodes[int(p)].treeScopeId != scope || a.nodes[int(p)].tagOrKind < dom.TAG_FIRST { return false }
+        return matchesHasRelativeChain(a, p, sel, prevIdx, anchorId, leadComb, hostId)
+    }
+    if comb == css.COMB_DESC {
+        var p = a.nodes[int(nodeId)].parent
+        while p != dom.NONE_NODE {
+            if a.nodes[int(p)].treeScopeId != scope { break }
+            if a.nodes[int(p)].tagOrKind >= dom.TAG_FIRST && matchesHasRelativeChain(a, p, sel, prevIdx, anchorId, leadComb, hostId) { return true }
+            p = a.nodes[int(p)].parent
+        }
+        return false
+    }
+    if comb == css.COMB_ADJ {
+        let prev = prevElemSibling(a, nodeId)
+        return prev != dom.NONE_NODE && matchesHasRelativeChain(a, prev, sel, prevIdx, anchorId, leadComb, hostId)
+    }
+    if comb == css.COMB_SIB {
+        var prev = prevElemSibling(a, nodeId)
+        while prev != dom.NONE_NODE {
+            if matchesHasRelativeChain(a, prev, sel, prevIdx, anchorId, leadComb, hostId) { return true }
+            prev = prevElemSibling(a, prev)
+        }
+    }
+    return false
+}
+
+fn matchesHasSubSel(a: &dom.DomArena, anchorId: u32, subSel: &css.Selector, hostId: u32): bool {
+    let nComp = len(subSel.compounds)
+    if nComp == 0 { return false }
+    let lastIdx = nComp - 1
+    let leadComb = subSel.compounds[lastIdx].comb
+    if nComp == 1 {
+        if leadComb == css.COMB_CHILD {
+            var ch = a.nodes[int(anchorId)].firstChild
+            while ch != dom.NONE_NODE {
+                if a.nodes[int(ch)].tagOrKind >= dom.TAG_FIRST && matchesCompound(a, ch, subSel, 0, hostId) { return true }
+                ch = a.nodes[int(ch)].nextSibling
+            }
+            return false
+        }
+        if leadComb == css.COMB_ADJ {
+            let ns = nextElemSibling(a, anchorId)
+            return ns != dom.NONE_NODE && matchesCompound(a, ns, subSel, 0, hostId)
+        }
+        if leadComb == css.COMB_SIB {
+            var ns = nextElemSibling(a, anchorId)
+            while ns != dom.NONE_NODE {
+                if matchesCompound(a, ns, subSel, 0, hostId) { return true }
+                ns = nextElemSibling(a, ns)
+            }
+            return false
+        }
+    }
+    // General descendant or multi-compound relative selector search (bounded for speed)
+    var stack: []u32 = []
+    if leadComb == css.COMB_ADJ {
+        let ns = nextElemSibling(a, anchorId)
+        if ns != dom.NONE_NODE { append(mut &stack, ns) }
+    } else if leadComb == css.COMB_SIB {
+        var ns = nextElemSibling(a, anchorId)
+        while ns != dom.NONE_NODE { append(mut &stack, ns); ns = nextElemSibling(a, ns) }
+    } else {
+        var ch = a.nodes[int(anchorId)].firstChild
+        while ch != dom.NONE_NODE {
+            if a.nodes[int(ch)].tagOrKind >= dom.TAG_FIRST { append(mut &stack, ch) }
+            ch = a.nodes[int(ch)].nextSibling
+        }
+    }
+    var visited = 0
+    while len(stack) > 0 && visited < 256 {
+        let cur = pop(mut &stack)
+        visited += 1
+        if matchesHasRelativeChain(a, cur, subSel, lastIdx, anchorId, leadComb, hostId) { return true }
+        var ch = a.nodes[int(cur)].firstChild
+        while ch != dom.NONE_NODE {
+            if a.nodes[int(ch)].tagOrKind >= dom.TAG_FIRST { append(mut &stack, ch) }
+            ch = a.nodes[int(ch)].nextSibling
+        }
+    }
+    return false
+}
+
+fn matchesCompound(a: &dom.DomArena, nodeId: u32, sel: &css.Selector, compIdx: int, hostId: u32): bool {
+    let comp = sel.compounds[compIdx]
+    if comp.staticTag != u16(0) && a.nodes[int(nodeId)].tagOrKind != comp.staticTag {
+        return false
+    }
+    let sStart = int(comp.start)
+    let sEnd = sStart + int(comp.count)
+    for i in sStart..sEnd {
+        if !matchesSimple(a, nodeId, sel, sel.simples[i], hostId) { return false }
+    }
+    return true
+}
+
+fn matchesFromCompound(a: &dom.DomArena, nodeId: u32, sel: &css.Selector, compIdx: int, hostId: u32): bool {
+    if !matchesCompound(a, nodeId, sel, compIdx, hostId) { return false }
+    if compIdx == 0 { return true }
+    let prevIdx = compIdx - 1
+    let comb = sel.compounds[prevIdx].comb
+    let scope = a.nodes[int(nodeId)].treeScopeId
+    let prevHost = compoundHasKind(sel, prevIdx, css.SEL_HOST)
+    if comb == css.COMB_CHILD {
+        let p = a.nodes[int(nodeId)].parent
+        if p == dom.NONE_NODE { return false }
+        if a.nodes[int(p)].tagOrKind == dom.KIND_SHADOW_ROOT {
+            if prevIdx == 0 && prevHost {
+                let h = a.nodes[int(p)].parent
+                if h != dom.NONE_NODE { return matchesFromCompound(a, h, sel, 0, h) }
+            }
+            return false
+        }
+        if a.nodes[int(p)].treeScopeId != scope || a.nodes[int(p)].tagOrKind < dom.TAG_FIRST {
+            return false
+        }
+        return matchesFromCompound(a, p, sel, prevIdx, hostId)
+    }
+    if comb == css.COMB_DESC {
+        var p = a.nodes[int(nodeId)].parent
+        while p != dom.NONE_NODE {
+            let pk = a.nodes[int(p)].tagOrKind
+            if pk == dom.KIND_SHADOW_ROOT {
+                if prevIdx == 0 && prevHost {
+                    let h = a.nodes[int(p)].parent
+                    if h != dom.NONE_NODE && matchesFromCompound(a, h, sel, 0, h) { return true }
+                }
+                break
+            }
+            if a.nodes[int(p)].treeScopeId != scope { break }
+            if pk >= dom.TAG_FIRST {
+                if matchesFromCompound(a, p, sel, prevIdx, hostId) { return true }
+            }
+            p = a.nodes[int(p)].parent
+        }
+        return false
+    }
+    if comb == css.COMB_ADJ {
+        let prev = prevElemSibling(a, nodeId)
+        if prev == dom.NONE_NODE { return false }
+        return matchesFromCompound(a, prev, sel, prevIdx, hostId)
+    }
+    if comb == css.COMB_SIB {
+        var prev = prevElemSibling(a, nodeId)
+        while prev != dom.NONE_NODE {
+            if matchesFromCompound(a, prev, sel, prevIdx, hostId) { return true }
+            prev = prevElemSibling(a, prev)
+        }
+        return false
+    }
+    return false
+}
+
+fn matchesCompoundIgnoringPseudoElem(a: &dom.DomArena, nodeId: u32, sel: &css.Selector, compIdx: int, hostId: u32): bool {
+    let comp = sel.compounds[compIdx]
+    if comp.staticTag != u16(0) && a.nodes[int(nodeId)].tagOrKind != comp.staticTag {
+        return false
+    }
+    let sStart = int(comp.start)
+    let sEnd = sStart + int(comp.count)
+    for i in sStart..sEnd {
+        let sp = sel.simples[i]
+        if sp.kind == css.SEL_PSEUDO && (sp.tagOrCode == css.PSEUDO_BEFORE || sp.tagOrCode == css.PSEUDO_AFTER) {
+            continue
+        }
+        if !matchesSimple(a, nodeId, sel, sp, hostId) { return false }
+    }
+    return true
+}
+
+fn matchesPseudoElemOwner(a: &dom.DomArena, nodeId: u32, sel: &css.Selector, hostId: u32): bool {
+    if !a.isElement(nodeId) || len(sel.compounds) == 0 { return false }
+    let lastIdx = len(sel.compounds) - 1
+    if !matchesCompoundIgnoringPseudoElem(a, nodeId, sel, lastIdx, hostId) { return false }
+    if lastIdx == 0 { return true }
+    let prevIdx = lastIdx - 1
+    let comb = sel.compounds[prevIdx].comb
+    let scope = a.nodes[int(nodeId)].treeScopeId
+    if comb == css.COMB_CHILD {
+        let p = a.nodes[int(nodeId)].parent
+        if p == dom.NONE_NODE || a.nodes[int(p)].treeScopeId != scope || a.nodes[int(p)].tagOrKind < dom.TAG_FIRST { return false }
+        return matchesFromCompound(a, p, sel, prevIdx, hostId)
+    }
+    if comb == css.COMB_DESC {
+        var p = a.nodes[int(nodeId)].parent
+        while p != dom.NONE_NODE {
+            if a.nodes[int(p)].treeScopeId != scope { break }
+            if a.nodes[int(p)].tagOrKind >= dom.TAG_FIRST && matchesFromCompound(a, p, sel, prevIdx, hostId) { return true }
+            p = a.nodes[int(p)].parent
+        }
+        return false
+    }
+    if comb == css.COMB_ADJ {
+        let prev = prevElemSibling(a, nodeId)
+        return prev != dom.NONE_NODE && matchesFromCompound(a, prev, sel, prevIdx, hostId)
+    }
+    if comb == css.COMB_SIB {
+        var prev = prevElemSibling(a, nodeId)
+        while prev != dom.NONE_NODE {
+            if matchesFromCompound(a, prev, sel, prevIdx, hostId) { return true }
+            prev = prevElemSibling(a, prev)
+        }
+        return false
+    }
+    return false
+}
+
+fn matchesSelectorInHost(a: &dom.DomArena, nodeId: u32, sel: &css.Selector, hostId: u32): bool {
+    if !a.isElement(nodeId) || len(sel.compounds) == 0 { return false }
+    if sel.ancestorBloom != u64(0) {
+        let p = a.nodes[int(nodeId)].parent
+        if p != dom.NONE_NODE {
+            let pb = a.nodes[int(p)].bloom64
+            if pb != u64(0) && (pb & sel.ancestorBloom) != sel.ancestorBloom {
+                return false
+            }
+        }
+    }
+    return matchesFromCompound(a, nodeId, sel, len(sel.compounds) - 1, hostId)
+}
+
+pub fn matchesSelector(a: &dom.DomArena, nodeId: u32, sel: &css.Selector): bool {
+    return matchesSelectorInHost(a, nodeId, sel, dom.NONE_NODE)
+}
+
+pub fn querySelectorAll(a: &dom.DomArena, rootId: u32, selectorText: &str): []u32 {
+    let sels = css.parseSelectorList(selectorText)
+    var out: []u32 = []
+    if len(sels) == 0 || rootId == dom.NONE_NODE || int(rootId) >= len(a.nodes) { return out }
+    let rootScope = a.nodes[int(rootId)].treeScopeId
+    var cur = a.nodes[int(rootId)].firstChild
+    while cur != dom.NONE_NODE {
+        if a.nodes[int(cur)].treeScopeId == rootScope && a.nodes[int(cur)].tagOrKind >= dom.TAG_FIRST {
+            for si in 0..len(sels) {
+                if matchesSelector(a, cur, &sels[si]) {
+                    append(mut &out, cur)
+                    break
+                }
+            }
+        }
+        let fc = a.nodes[int(cur)].firstChild
+        if fc != dom.NONE_NODE && a.nodes[int(cur)].treeScopeId == rootScope {
+            cur = fc
+            continue
+        }
+        while cur != rootId {
+            let ns = a.nodes[int(cur)].nextSibling
+            if ns != dom.NONE_NODE { cur = ns; break }
+            cur = a.nodes[int(cur)].parent
+        }
+        if cur == rootId { break }
+    }
+    return out
+}
+
+// ---------------------------------------------------------------- Indexed Rule Buckets & AVX2 Bloom64
+
+const SCOPE_ALL: u16 = 65535
+const STATIC_TAG_BUCKET_COUNT: int = dom.STATIC_TAG_END
+
+const UNLAYERED_LAYER_RANK: u16 = 4095
+
+type IndexedRule = value record {
+    sheetIdx:    i32  // -1 = built-in UA sheet, -2 = cached user sheet, >= 0 = sheets[sheetIdx]
+    ruleIdx:     u32
+    selIdx:      u32
+    origin:      byte
+    scopeId:     u16
+    layerRank:   u16
+    spec:        u32
+    order:       u32
+    ancBloom2:   u64
+    isTrivialTag:bool
+    hasCustom:   bool
+    hasVar:      bool
+    hasImp:      bool
+    hasFontSize: bool
+}
+
+type LayerTreeNode = record {
+    name:     str
+    fullName: str
+    children: []int
+}
+
+fn registerLayerPath(nodes: mut &[]LayerTreeNode, fullName: &str, sheetAnonPrefix: &str) {
+    let bs = strToBytes(fullName)
+    let n = len(bs)
+    var cur = 0
+    var acc = ""
+    var segStart = 0
+    for i in 0..(n + 1) {
+        if i == n || bs[i] == '.' {
+            var seg = fullName[segStart..i].clone()
+            if strings.startsWith(&seg, "__anon_") { seg = sheetAnonPrefix + seg }
+            if len(&seg) > 0 {
+                acc = if len(&acc) == 0 { seg.clone() } else { acc + "." + seg }
+                var found = -1
+                for ci in 0..len(nodes[cur].children) {
+                    let cid = nodes[cur].children[ci]
+                    if nodes[cid].name == seg { found = cid; break }
+                }
+                if found < 0 {
+                    found = len(nodes)
+                    append(mut &nodes, LayerTreeNode{name: seg, fullName: acc.clone(), children: []})
+                    append(mut &nodes[cur].children, found)
+                }
+                cur = found
+            }
+            segStart = i + 1
+        }
+    }
+}
+
+fn assignLayerRanksDfs(nodes: &[LayerTreeNode], idx: int, nextRank: mut &int, out: mut &FastMap[str, u16]) {
+    for ci in 0..len(nodes[idx].children) {
+        assignLayerRanksDfs(nodes, nodes[idx].children[ci], mut &nextRank, mut &out)
+    }
+    if idx > 0 {
+        let rk = if nextRank >= int(UNLAYERED_LAYER_RANK) { UNLAYERED_LAYER_RANK - u16(1) } else { u16(nextRank) }
+        out.put(nodes[idx].fullName.clone(), rk)
+        nextRank += 1
+    }
+}
+
+fn buildSingleSheetLayerRankMap(sheet: &css.Stylesheet, anonPrefix: &str): FastMap[str, u16] {
+    var nodes: []LayerTreeNode = [LayerTreeNode{name: "", fullName: "", children: []}]
+    for li in 0..len(sheet.layers) { registerLayerPath(mut &nodes, &sheet.layers[li], anonPrefix) }
+    var out = newFastMap[str, u16]()
+    var nextRank = 0
+    assignLayerRanksDfs(&nodes, 0, mut &nextRank, mut &out)
+    return out
+}
+
+fn buildSheetLayerRankMap(sheets: &[css.Stylesheet]): FastMap[str, u16] {
+    var nodes: []LayerTreeNode = [LayerTreeNode{name: "", fullName: "", children: []}]
+    for si in 0..len(sheets) {
+        let pref = "s" + intToStr(si) + "_"
+        let ls = &sheets[si].layers
+        for li in 0..len(ls) {
+            registerLayerPath(mut &nodes, &ls[li], &pref)
+        }
+    }
+    var out = newFastMap[str, u16]()
+    var nextRank = 0
+    assignLayerRanksDfs(&nodes, 0, mut &nextRank, mut &out)
+    return out
+}
+
+fn resolveSheetLayerKey(rawLayer: &str, sheetAnonPrefix: &str): str {
+    if !strings.contains(rawLayer, "__anon_") { return rawLayer.clone() }
+    let bs = strToBytes(rawLayer)
+    let n = len(bs)
+    var acc = ""
+    var segStart = 0
+    for i in 0..(n + 1) {
+        if i == n || bs[i] == '.' {
+            var seg = rawLayer[segStart..i].clone()
+            if strings.startsWith(&seg, "__anon_") { seg = sheetAnonPrefix + seg }
+            acc = if len(&acc) == 0 { seg } else { acc + "." + seg }
+            segStart = i + 1
+        }
+    }
+    return acc
+}
+
+type RuleBucket = record {
+    simpleRules: []u32
+    descRules:   []u32
+    descBlooms:  []int // 64-bit ancestorBloom bit-reinterpreted into int for 4-wide vector[int] AVX2!
+}
+
+fn newRuleBucket(): RuleBucket {
+    return RuleBucket{simpleRules: [], descRules: [], descBlooms: []}
+}
+
+/// Lossless branchless bit-reinterpretation u64 -> int for vector[int] AVX2 operations.
+fn u64BitsToInt(u: u64): int {
+    let lo = int(u & u64(0x7fffffffffffffff))
+    let hi = int(u >> 63)
+    return lo | (hi << 63)
+}
+
+/// Secondary 1-bit-per-token 64-bit bloom hash (orthogonal to DomArena's 2-bit bloom64).
+/// Keeps bit density low even when <html>/<body> carry 25+ classes.
+fn bloom2Bit(h: u32): u64 {
+    let mix = (h ^ (h >> 16)) *% u32(0x85ebca6b)
+    return u64(1) << int((mix >> 26) & u32(63))
+}
+
+fn selectorHasUnmatchablePseudo(sel: &css.Selector, hasFocus: bool): bool {
+    for i in 0..len(sel.simples) {
+        let sp = sel.simples[i]
+        if sp.kind == css.SEL_PSEUDO {
+            let c = sp.tagOrCode
+            if c == css.PSEUDO_UNKNOWN || c == css.PSEUDO_HOVER || c == css.PSEUDO_ACTIVE ||
+               c == css.PSEUDO_BEFORE || c == css.PSEUDO_AFTER {
+                return true
+            }
+            if !hasFocus && (c == css.PSEUDO_FOCUS || c == css.PSEUDO_FOCUS_WITHIN) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+fn selectorHasOnlyBeforeAfterPseudo(sel: &css.Selector, hasFocus: bool): bool {
+    if len(sel.compounds) == 0 { return false }
+    var hasPe = false
+    for i in 0..len(sel.simples) {
+        let sp = sel.simples[i]
+        if sp.kind == css.SEL_PSEUDO {
+            let c = sp.tagOrCode
+            if c == css.PSEUDO_BEFORE || c == css.PSEUDO_AFTER {
+                hasPe = true
+            } else if c == css.PSEUDO_UNKNOWN || c == css.PSEUDO_HOVER || c == css.PSEUDO_ACTIVE ||
+                      (!hasFocus && (c == css.PSEUDO_FOCUS || c == css.PSEUDO_FOCUS_WITHIN)) {
+                return false
+            }
+        }
+    }
+    return hasPe
+}
+
+/// Extracts an effective aspect ratio from an in-flow `::before`/`::after` spacer rule
+/// (e.g. `content: ""; display: block; aspect-ratio: 16/9;` or `padding-top: 56.25%;`).
+fn extractPseudoSpacerAspectRatio(decls: &[css.Decl]): float {
+    var hasContent = false
+    var disp = css.DISP_INLINE
+    var hasDisp = false
+    var pos = css.POS_STATIC
+    var ar = 0.0f
+    var padPct = 0.0f
+    for di in 0..len(decls) {
+        let d = decls[di]
+        if d.propId == css.PROP_CONTENT {
+            hasContent = d.valKind != css.VAL_NONE
+        } else if d.propId == css.PROP_DISPLAY && d.valKind == css.VAL_ENUM {
+            disp = byte(d.u32Val); hasDisp = true
+        } else if d.propId == css.PROP_POSITION && d.valKind == css.VAL_ENUM {
+            pos = byte(d.u32Val)
+        } else if d.propId == css.PROP_ASPECT_RATIO && d.valKind == css.VAL_NUM && d.f1 > 0.0f {
+            ar = d.f1
+        } else if (d.propId == css.PROP_PADDING_TOP || d.propId == css.PROP_PADDING_BOTTOM) &&
+                  d.valKind == css.VAL_LEN && d.unit == css.UNIT_PCT && d.f1 > 0.0f {
+            padPct = d.f1
+        }
+    }
+    if !hasContent { return 0.0f }
+    if pos == css.POS_ABSOLUTE || pos == css.POS_FIXED { return 0.0f }
+    if hasDisp && (disp == css.DISP_NONE || disp == css.DISP_INLINE) { return 0.0f }
+    if !hasDisp { return 0.0f }
+    if ar > 0.0f { return ar }
+    if padPct > 0.0f { return 100.0f / padPct }
+    return 0.0f
+}
+
+type PseudoAspectRule = value record {
+    sheetIdx:    i32
+    ruleIdx:     u32
+    selIdx:      u32
+    scopeId:     u16
+    aspectRatio: float
+}
+
+type PseudoTextRule = record {
+    sheetIdx:    i32
+    ruleIdx:     u32
+    selIdx:      u32
+    scopeId:     u16
+    isAfter:     bool
+    text:        str
+    opacity:     float
+    padLVal:     float
+    padLUnit:    byte
+    padRVal:     float
+    padRUnit:    byte
+    color:       u32
+    hasCol:      bool
+}
+
+fn extractPseudoTextRule(sheet: &css.Stylesheet, sheetIdx: i32, ruleIdx: u32, selIdx: u32, scopeId: u16, isAfter: bool, decls: &[css.Decl]): Option[PseudoTextRule] {
+    var contentText = ""
+    var hasContent = false
+    var opacity = 1.0f
+    var padLVal = 0.0f
+    var padLUnit = css.UNIT_PX
+    var padRVal = 0.0f
+    var padRUnit = css.UNIT_PX
+    var color = u32(0)
+    var hasCol = false
+    for di in 0..len(decls) {
+        let d = decls[di]
+        if d.propId == css.PROP_CONTENT {
+            if d.valKind == css.VAL_STR {
+                match css.extractCssContentText(sheet.pool.strAt(d.u32Val)) {
+                    Some(t) { contentText = t; hasContent = true }
+                    None { }
+                }
+            }
+        } else if d.propId == css.PROP_DISPLAY && d.valKind == css.VAL_ENUM && byte(d.u32Val) == css.DISP_NONE {
+            return None
+        } else if d.propId == css.PROP_POSITION && d.valKind == css.VAL_ENUM && (byte(d.u32Val) == css.POS_ABSOLUTE || byte(d.u32Val) == css.POS_FIXED) {
+            return None
+        } else if d.propId == css.PROP_OPACITY && d.valKind == css.VAL_NUM {
+            opacity = if d.f1 < 0.0f { 0.0f } else if d.f1 > 1.0f { 1.0f } else { d.f1 }
+        } else if d.propId == css.PROP_PADDING_LEFT && d.valKind == css.VAL_LEN {
+            padLVal = d.f1; padLUnit = d.unit
+        } else if d.propId == css.PROP_PADDING_RIGHT && d.valKind == css.VAL_LEN {
+            padRVal = d.f1; padRUnit = d.unit
+        } else if d.propId == css.PROP_COLOR && d.valKind == css.VAL_COLOR {
+            color = d.u32Val; hasCol = true
+        }
+    }
+    if !hasContent || len(&contentText) == 0 { return None }
+    return Some(PseudoTextRule{
+        sheetIdx: sheetIdx, ruleIdx: ruleIdx, selIdx: selIdx, scopeId: scopeId,
+        isAfter: isAfter, text: contentText, opacity: opacity,
+        padLVal: padLVal, padLUnit: padLUnit, padRVal: padRVal, padRUnit: padRUnit,
+        color: color, hasCol: hasCol
+    })
+}
+
+fn selectorPseudoElemKind(sel: &css.Selector): int {
+    for i in 0..len(sel.simples) {
+        let sp = sel.simples[i]
+        if sp.kind == css.SEL_PSEUDO {
+            if sp.tagOrCode == css.PSEUDO_BEFORE { return 1 }
+            if sp.tagOrCode == css.PSEUDO_AFTER { return 2 }
+        }
+    }
+    return 0
+}
+
+fn computeSelectorAncBloom2(sel: &css.Selector): u64 {
+    if len(sel.compounds) < 2 { return u64(0) }
+    var mask = u64(0)
+    var ci = len(sel.compounds) - 2
+    while ci >= 0 {
+        let cb = sel.compounds[ci].comb
+        if cb == css.COMB_DESC || cb == css.COMB_CHILD {
+            let sStart = int(sel.compounds[ci].start)
+            let sEnd = sStart + int(sel.compounds[ci].count)
+            for si in sStart..sEnd {
+                let sp = sel.simples[si]
+                if sp.kind == css.SEL_CLASS || sp.kind == css.SEL_ID {
+                    mask |= bloom2Bit(sel.strHashes[int(sp.valIdx)])
+                }
+            }
+        }
+        ci -= 1
+    }
+    return mask
+}
+
+type RuleIndex = record {
+    rules:              []IndexedRule
+    tagBuckets:         []RuleBucket
+    customTagBuckets:   FastMap[u32, RuleBucket]
+    classBuckets:       FastMap[u32, RuleBucket]
+    idBuckets:          FastMap[u32, RuleBucket]
+    parentClassBuckets: FastMap[u32, RuleBucket]
+    univBucket:         RuleBucket
+    pseudoAspectRules:  []PseudoAspectRule
+    pseudoTextRules:    []PseudoTextRule
+}
+
+fn addRuleToBucket(b: mut &RuleBucket, idx: u32, ancBloom: u64) {
+    if ancBloom == u64(0) {
+        append(mut &b.simpleRules, idx)
+    } else {
+        append(mut &b.descRules, idx)
+        append(mut &b.descBlooms, u64BitsToInt(ancBloom))
+    }
+}
+
+fn newEmptyRuleIndex(): RuleIndex {
+    var tagB: []RuleBucket = withCapacity(STATIC_TAG_BUCKET_COUNT)
+    for _i in 0..STATIC_TAG_BUCKET_COUNT { append(mut &tagB, newRuleBucket()) }
+    return RuleIndex{
+        rules: [],
+        tagBuckets: tagB,
+        customTagBuckets: newFastMap[u32, RuleBucket](),
+        classBuckets: newFastMap[u32, RuleBucket](),
+        idBuckets: newFastMap[u32, RuleBucket](),
+        parentClassBuckets: newFastMap[u32, RuleBucket](),
+        univBucket: newRuleBucket(),
+        pseudoAspectRules: [],
+        pseudoTextRules: []
+    }
+}
+
+fn indexRuleIntoBuckets(ix: mut &RuleIndex, sel: &css.Selector, idx: u32) {
+    let kk = sel.keyKind
+    if kk == css.KEY_ID {
+        let b = ix.idBuckets.atOrPut(sel.keyHash, newRuleBucket())
+        addRuleToBucket(mut &b, idx, sel.ancestorBloom)
+    } else if kk == css.KEY_CLASS {
+        let b = ix.classBuckets.atOrPut(sel.keyHash, newRuleBucket())
+        addRuleToBucket(mut &b, idx, sel.ancestorBloom)
+    } else if kk == css.KEY_TAG {
+        if sel.keyTagId != u16(0) && int(sel.keyTagId) < STATIC_TAG_BUCKET_COUNT {
+            addRuleToBucket(mut &ix.tagBuckets[int(sel.keyTagId)], idx, sel.ancestorBloom)
+        } else {
+            let b = ix.customTagBuckets.atOrPut(sel.keyHash, newRuleBucket())
+            addRuleToBucket(mut &b, idx, sel.ancestorBloom)
+        }
+    } else {
+        // Bucket `.parent > *` / `.parent > :nth-of-type(...)` by immediate parent class!
+        var parentClsHash = u32(0)
+        var hasParentCls = false
+        if len(sel.compounds) >= 2 && sel.compounds[len(sel.compounds) - 2].comb == css.COMB_CHILD {
+            let pc = sel.compounds[len(sel.compounds) - 2]
+            let ps = int(pc.start)
+            let pe = ps + int(pc.count)
+            for k in ps..pe {
+                if sel.simples[k].kind == css.SEL_CLASS {
+                    parentClsHash = sel.strHashes[int(sel.simples[k].valIdx)]
+                    hasParentCls = true
+                    break
+                }
+            }
+        }
+        if hasParentCls {
+            let b = ix.parentClassBuckets.atOrPut(parentClsHash, newRuleBucket())
+            addRuleToBucket(mut &b, idx, sel.ancestorBloom)
+        } else {
+            addRuleToBucket(mut &ix.univBucket, idx, sel.ancestorBloom)
+        }
+    }
+}
+
+fn indexSheetRules(ix: mut &RuleIndex, sheet: &css.Stylesheet, sheetIdx: i32, env: MediaEnv, hasFocus: bool, globalOrder: mut &u32, layerRanks: &FastMap[str, u16], sheetAnonPrefix: &str) {
+    let scopeId = if sheetIdx < 0 { SCOPE_ALL } else { sheet.scopeId }
+    for ri in 0..len(sheet.rules) {
+        let r = &sheet.rules[ri]
+        if r.mediaIdx >= i32(0) && !evalMediaQuery(sheet, r.mediaIdx, env) { continue }
+        let ord: u32 = globalOrder
+        globalOrder = globalOrder +% u32(1)
+        var lRank = UNLAYERED_LAYER_RANK
+        if r.layerIdx >= i32(0) && int(r.layerIdx) < len(sheet.layers) {
+            let lk = resolveSheetLayerKey(&sheet.layers[int(r.layerIdx)], sheetAnonPrefix)
+            lRank = layerRanks.getOr(&lk, UNLAYERED_LAYER_RANK)
+        }
+        let pseudoAr = extractPseudoSpacerAspectRatio(&r.decls)
+        for si in 0..len(r.selectors) {
+            let sel = &r.selectors[si]
+            if selectorHasOnlyBeforeAfterPseudo(sel, hasFocus) {
+                if pseudoAr > 0.0f {
+                    append(mut &ix.pseudoAspectRules, PseudoAspectRule{
+                        sheetIdx: sheetIdx, ruleIdx: u32(ri), selIdx: u32(si),
+                        scopeId: scopeId, aspectRatio: pseudoAr
+                    })
+                } else {
+                    let peKind = selectorPseudoElemKind(sel)
+                    if peKind > 0 {
+                        match extractPseudoTextRule(sheet, sheetIdx, u32(ri), u32(si), scopeId, peKind == 2, &r.decls) {
+                            Some(ptr) { append(mut &ix.pseudoTextRules, ptr) }
+                            None { }
+                        }
+                    }
+                }
+                continue
+            }
+            if selectorHasUnmatchablePseudo(sel, hasFocus) { continue }
+            let idx = u32(len(ix.rules))
+            let trivTag = len(sel.compounds) == 1 && len(sel.simples) == 1 &&
+                          sel.keyKind == css.KEY_TAG && sel.keyTagId != u16(0)
+            let ab2 = computeSelectorAncBloom2(sel)
+            append(mut &ix.rules, IndexedRule{
+                sheetIdx: sheetIdx, ruleIdx: u32(ri), selIdx: u32(si),
+                origin: sheet.origin, scopeId: scopeId, layerRank: lRank, spec: sel.specificity,
+                order: ord, ancBloom2: ab2, isTrivialTag: trivTag,
+                hasCustom: r.hasCustom, hasVar: r.hasVar,
+                hasImp: r.hasImp, hasFontSize: r.hasFontSize
+            })
+            indexRuleIntoBuckets(mut &ix, sel, idx)
+        }
+    }
+}
+
+fn buildRuleIndex(uaSheet: &css.Stylesheet, userSheet: &css.Stylesheet, sheets: &[css.Stylesheet], env: MediaEnv, hasFocus: bool): RuleIndex {
+    var ix = newEmptyRuleIndex()
+    var ord = u32(1)
+    let emptyRanks = newFastMap[str, u16]()
+    indexSheetRules(mut &ix, uaSheet, i32(-1), env, hasFocus, mut &ord, &emptyRanks, &"ua_")
+    let authorLayerRanks = buildSheetLayerRankMap(sheets)
+    for si in 0..len(sheets) {
+        let pref = "s" + intToStr(si) + "_"
+        indexSheetRules(mut &ix, &sheets[si], i32(si), env, hasFocus, mut &ord, &authorLayerRanks, &pref)
+    }
+    if len(userSheet.rules) > 0 {
+        let userRanks = buildSingleSheetLayerRankMap(userSheet, &"u_")
+        indexSheetRules(mut &ix, userSheet, i32(-2), env, hasFocus, mut &ord, &userRanks, &"u_")
+    }
+    return ix
+}
+
+const MAX_SHADOW_BUNDLES: int = 256
+const MAX_SHADOW_STYLES_PER_ROOT: int = 64
+const MAX_SHADOW_CSS_BYTES_PER_ROOT: int = 262144
+
+type ShadowStyleBundle = record {
+    sheet:        css.Stylesheet
+    innerIx:      RuleIndex
+    hostRules:    []u32
+    slottedRules: []u32
+}
+
+fn collectShadowStylePartsRec(a: &dom.DomArena, cur: u32, parts: mut &[]str, totalBytes: mut &int, depth: int) {
+    if depth > 64 || len(parts) >= MAX_SHADOW_STYLES_PER_ROOT || totalBytes >= MAX_SHADOW_CSS_BYTES_PER_ROOT { return }
+    var ch = a.nodes[int(cur)].firstChild
+    while ch != dom.NONE_NODE {
+        if len(parts) >= MAX_SHADOW_STYLES_PER_ROOT || totalBytes >= MAX_SHADOW_CSS_BYTES_PER_ROOT { return }
+        let ck = a.nodes[int(ch)].tagOrKind
+        if ck == dom.TAG_STYLE {
+            let txt = a.textContent(ch)
+            let tl = len(&txt)
+            if tl > 0 && totalBytes + tl <= MAX_SHADOW_CSS_BYTES_PER_ROOT {
+                totalBytes += tl
+                append(mut &parts, txt)
+            }
+        } else if ck >= dom.TAG_FIRST && ck != dom.TAG_TEMPLATE {
+            collectShadowStylePartsRec(a, ch, mut &parts, mut &totalBytes, depth + 1)
+        }
+        ch = a.nodes[int(ch)].nextSibling
+    }
+}
+
+fn joinShadowCssParts(parts: &[str], totalBytes: int): str {
+    if len(parts) == 1 { return parts[0].clone() }
+    let sep = "\n/* */\n"
+    let sepBs = strToBytes(sep)
+    var buf: []byte = withCapacity(totalBytes + len(parts) * len(sepBs))
+    for i in 0..len(parts) {
+        if i > 0 {
+            for k in 0..len(sepBs) { append(mut &buf, sepBs[k]) }
+        }
+        let p = &parts[i]
+        for k in 0..len(p) { append(mut &buf, strByte(p, k)) }
+    }
+    return strFromBytes(&buf)
+}
+
+fn buildShadowBundle(cssText: &str, env: MediaEnv, hasFocus: bool): ShadowStyleBundle {
+    let sheet = css.parseStylesheet(cssText, css.ORIGIN_AUTHOR)
+    var innerIx = newEmptyRuleIndex()
+    var hostRules: []u32 = []
+    var slottedRules: []u32 = []
+    var ord = u32(1)
+    let shRanks = buildSingleSheetLayerRankMap(&sheet, &"sh_")
+    for ri in 0..len(sheet.rules) {
+        let r = &sheet.rules[ri]
+        if r.mediaIdx >= i32(0) && !evalMediaQuery(&sheet, r.mediaIdx, env) { continue }
+        let curOrd = ord
+        ord = ord +% u32(1)
+        var lRank = UNLAYERED_LAYER_RANK
+        if r.layerIdx >= i32(0) && int(r.layerIdx) < len(sheet.layers) {
+            let lk = resolveSheetLayerKey(&sheet.layers[int(r.layerIdx)], &"sh_")
+            lRank = shRanks.getOr(&lk, UNLAYERED_LAYER_RANK)
+        }
+        for si in 0..len(r.selectors) {
+            let sel = &r.selectors[si]
+            if len(sel.compounds) == 0 || selectorHasUnmatchablePseudo(sel, hasFocus) { continue }
+            let lastComp = len(sel.compounds) - 1
+            let isHostTarget = len(sel.compounds) == 1 && compoundHasKind(sel, 0, css.SEL_HOST)
+            let isSlottedTarget = compoundHasKind(sel, lastComp, css.SEL_SLOTTED)
+            let idx = u32(len(innerIx.rules))
+            let trivTag = !isHostTarget && !isSlottedTarget && len(sel.compounds) == 1 && len(sel.simples) == 1 &&
+                          sel.keyKind == css.KEY_TAG && sel.keyTagId != u16(0)
+            let ab2 = computeSelectorAncBloom2(sel)
+            append(mut &innerIx.rules, IndexedRule{
+                sheetIdx: i32(0), ruleIdx: u32(ri), selIdx: u32(si),
+                origin: css.ORIGIN_AUTHOR, scopeId: SCOPE_ALL, layerRank: lRank, spec: sel.specificity,
+                order: curOrd, ancBloom2: ab2, isTrivialTag: trivTag,
+                hasCustom: r.hasCustom, hasVar: r.hasVar,
+                hasImp: r.hasImp, hasFontSize: r.hasFontSize
+            })
+            if isHostTarget {
+                append(mut &hostRules, idx)
+            } else if isSlottedTarget {
+                append(mut &slottedRules, idx)
+            } else {
+                indexRuleIntoBuckets(mut &innerIx, sel, idx)
+            }
+        }
+    }
+    return ShadowStyleBundle{sheet: sheet, innerIx: innerIx, hostRules: hostRules, slottedRules: slottedRules}
+}
+
+type MatchedRule = value record {
+    sortKey:    u64
+    ruleIdx:    u32
+    bundleIdx:  i32
+    isInnerCtx: bool
+}
+
+fn getIndexedSelector(uaSheet: &css.Stylesheet, userSheet: &css.Stylesheet, sheets: &[css.Stylesheet], ir: IndexedRule): &css.Selector {
+    if ir.sheetIdx == i32(-1) {
+        return &uaSheet.rules[int(ir.ruleIdx)].selectors[int(ir.selIdx)]
+    }
+    if ir.sheetIdx == i32(-2) {
+        return &userSheet.rules[int(ir.ruleIdx)].selectors[int(ir.selIdx)]
+    }
+    return &sheets[int(ir.sheetIdx)].rules[int(ir.ruleIdx)].selectors[int(ir.selIdx)]
+}
+
+fn getMatchedSheet(uaSheet: &css.Stylesheet, userSheet: &css.Stylesheet, sheets: &[css.Stylesheet], bundles: &[ShadowStyleBundle], m: MatchedRule, ir: IndexedRule): &css.Stylesheet {
+    if m.bundleIdx >= i32(0) { return &bundles[int(m.bundleIdx)].sheet }
+    if ir.sheetIdx == i32(-1) { return uaSheet }
+    if ir.sheetIdx == i32(-2) { return userSheet }
+    return &sheets[int(ir.sheetIdx)]
+}
+
+fn getMatchedIndexedRule(ix: &RuleIndex, bundles: &[ShadowStyleBundle], m: MatchedRule): IndexedRule {
+    if m.bundleIdx < i32(0) { return ix.rules[int(m.ruleIdx)] }
+    return bundles[int(m.bundleIdx)].innerIx.rules[int(m.ruleIdx)]
+}
+
+fn buildImpLayerOrder(matched: &[MatchedRule], matchedLen: int, ix: &RuleIndex, shadowBundles: &[ShadowStyleBundle]): []int {
+    var order: []int = withCapacity(matchedLen)
+    var keys: []u64 = withCapacity(matchedLen)
+    for i in 0..matchedLen {
+        let ir = getMatchedIndexedRule(ix, shadowBundles, matched[i])
+        let revLayer = u64(UNLAYERED_LAYER_RANK) - u64(ir.layerRank & u16(0x0fff))
+        let k = (revLayer << 48) | (u64(ir.spec) << 18) | u64(ir.order & u32(0x3ffff))
+        append(mut &order, i)
+        append(mut &keys, k)
+    }
+    for i in 1..matchedLen {
+        let oi = order[i]; let ki = keys[i]
+        var j = i - 1
+        while j >= 0 && keys[j] > ki {
+            order[j + 1] = order[j]; keys[j + 1] = keys[j]
+            j -= 1
+        }
+        order[j + 1] = oi; keys[j + 1] = ki
+    }
+    return order
+}
+
+fn resolvePseudoPadPx(v: float, unit: byte, fontPx: float, rootPx: float, env: MediaEnv): float {
+    if v == 0.0f { return 0.0f }
+    if unit == css.UNIT_PX { return v }
+    if unit == css.UNIT_EM { return v * fontPx }
+    if unit == css.UNIT_REM { return v * rootPx }
+    if unit == css.UNIT_VW { return v * env.viewportW / 100.0f }
+    if unit == css.UNIT_VH { return v * env.viewportH / 100.0f }
+    return 0.0f
+}
+
+fn pushMatched(buf: mut &[]MatchedRule, cnt: mut &int, ir: IndexedRule, rIdx: u32, bundleIdx: i32, isInnerCtx: bool) {
+    let ctxRank: u64 = if ir.origin == css.ORIGIN_UA { u64(0) }
+                       else if ir.origin == css.ORIGIN_USER { u64(1) }
+                       else if isInnerCtx { u64(2) }
+                       else { u64(3) }
+    let key = (ctxRank << 60) | (u64(ir.layerRank & u16(0x0fff)) << 48) | (u64(ir.spec) << 18) | u64(ir.order & u32(0x3ffff))
+    let m = MatchedRule{sortKey: key, ruleIdx: rIdx, bundleIdx: bundleIdx, isInnerCtx: isInnerCtx}
+    if cnt < len(buf) {
+        buf[cnt] = m
+    } else {
+        append(mut &buf, m)
+    }
+    cnt += 1
+}
+
+fn makeRuleCacheId(m: MatchedRule): u32 {
+    let b = m.bundleIdx + i32(2)
+    if b <= i32(0) || b >= i32(512) || m.ruleIdx >= u32(32767) { return u32(0) }
+    return (u32(b) << 15) | (m.ruleIdx +% u32(1))
+}
+
+fn buildFocusWithinSet(a: &dom.DomArena): FastMap[u32, bool] {
+    var out = newFastMap[u32, bool]()
+    var cur = a.focusedNodeId
+    var guard = 0
+    while cur != dom.NONE_NODE && int(cur) < len(a.nodes) && guard < 256 {
+        out.put(cur, true)
+        let p = a.nodes[int(cur)].parent
+        if p != dom.NONE_NODE && (a.nodes[int(p)].flags & dom.FLAG_HAS_SHADOW) != u16(0) &&
+           a.nodes[int(cur)].tagOrKind != dom.KIND_SHADOW_ROOT {
+            let slotId = dom.findSlotForChild(a, p, cur)
+            if slotId != dom.NONE_NODE {
+                cur = slotId
+                guard += 1
+                continue
+            }
+        }
+        cur = p
+        guard += 1
+    }
+    return out
+}
+
+/// Per-cascade flat class & ID hash cache populated during preorder DOM walk.
+/// Eliminates repeated RoBuf byte-by-byte FFI reads inside selector matching.
+type CascadeCache = record {
+    classOff:    []u32
+    classCnt:    []u16
+    classHashes: []u32
+    classNames:  []str
+    idHash:      []u32
+    idNames:     FastMap[u32, str]
+    ancBloom2:   []u64
+    focusWithin: FastMap[u32, bool]
+}
+
+fn newCascadeCache(a: &dom.DomArena, nNodes: int): CascadeCache {
+    return CascadeCache{
+        classOff: array(nNodes, u32(0)),
+        classCnt: array(nNodes, u16(0)),
+        classHashes: withCapacity(nNodes * 2),
+        classNames: withCapacity(nNodes * 2),
+        idHash: array(nNodes, u32(0)),
+        idNames: newFastMap[u32, str](),
+        ancBloom2: array(nNodes, u64(0)),
+        focusWithin: buildFocusWithinSet(a)
+    }
+}
+
+fn cacheHasClass(cache: &CascadeCache, nodeId: u32, clsHash: u32, clsName: &str): bool {
+    let ni = int(nodeId)
+    let cnt = int(cache.classCnt[ni])
+    if cnt == 0 { return false }
+    let off = int(cache.classOff[ni])
+    for k in off..(off + cnt) {
+        if cache.classHashes[k] == clsHash && &cache.classNames[k] == clsName {
+            return true
+        }
+    }
+    return false
+}
+
+fn cacheHasId(cache: &CascadeCache, nodeId: u32, idH: u32, idName: &str): bool {
+    let ni = int(nodeId)
+    if cache.idHash[ni] != idH { return false }
+    match cache.idNames.find(&nodeId) {
+        Some(s) { return s == idName }
+        None { return false }
+    }
+}
+
+fn matchesSimpleCached(a: &dom.DomArena, cache: &CascadeCache, nodeId: u32, sel: &css.Selector, sp: css.SimpleSel, hostId: u32): bool {
+    let k = sp.kind
+    if k == css.SEL_UNIVERSAL { return true }
+    if k == css.SEL_HOST {
+        if hostId == dom.NONE_NODE || nodeId != hostId { return false }
+        if sp.attrFlags == byte(0) { return true }
+        let s0 = int(sp.valIdx); let sc = int(sp.nthA)
+        for i in s0..(s0 + sc) {
+            if matchesSelectorCached(a, cache, nodeId, &sel.subSels[i], dom.NONE_NODE) { return true }
+        }
+        return false
+    }
+    if k == css.SEL_SLOTTED { return false }
+    if k == css.SEL_TAG {
+        if sp.tagOrCode != dom.KIND_NONE {
+            return a.nodes[int(nodeId)].tagOrKind == sp.tagOrCode
+        }
+        let tn = strings.toLowerAscii(&a.tagName(a.nodes[int(nodeId)].tagOrKind))
+        return tn == sel.strs[int(sp.valIdx)]
+    }
+    if k == css.SEL_CLASS {
+        let vi = int(sp.valIdx)
+        return cacheHasClass(cache, nodeId, sel.strHashes[vi], &sel.strs[vi])
+    }
+    if k == css.SEL_ID {
+        let vi = int(sp.valIdx)
+        return cacheHasId(cache, nodeId, sel.strHashes[vi], &sel.strs[vi])
+    }
+    if (k >= css.SEL_ATTR_HAS && k <= css.SEL_ATTR_SUB) || k == css.SEL_ATTR_DASH {
+        let optSl = if sp.tagOrCode != dom.ATTR_NONE {
+            a.getAttr(nodeId, sp.tagOrCode)
+        } else {
+            a.getAttrSliceByName(nodeId, &sel.strs[int(sp.nameIdx)])
+        }
+        match optSl {
+            None { return false }
+            Some(sl) {
+                if k == css.SEL_ATTR_HAS { return true }
+                return sliceMatchAttr(a, sl, k, &sel.strs[int(sp.valIdx)], (sp.attrFlags & byte(1)) != byte(0))
+            }
+        }
+    }
+    if k == css.SEL_PSEUDO {
+        if sp.tagOrCode == css.PSEUDO_FOCUS_WITHIN {
+            return cache.focusWithin.has(&nodeId)
+        }
+        return matchesPseudo(a, nodeId, sel, sp)
+    }
+    if k == css.SEL_NOT {
+        let s0 = int(sp.valIdx)
+        let sc = int(sp.nthA)
+        for i in s0..(s0 + sc) {
+            if matchesSelectorCached(a, cache, nodeId, &sel.subSels[i], hostId) { return false }
+        }
+        return true
+    }
+    if k == css.SEL_IS || k == css.SEL_WHERE {
+        let s0 = int(sp.valIdx)
+        let sc = int(sp.nthA)
+        for i in s0..(s0 + sc) {
+            if matchesSelectorCached(a, cache, nodeId, &sel.subSels[i], hostId) { return true }
+        }
+        return false
+    }
+    if k == css.SEL_HAS {
+        let s0 = int(sp.valIdx)
+        let sc = int(sp.nthA)
+        for i in s0..(s0 + sc) {
+            if matchesHasSubSel(a, nodeId, &sel.subSels[i], hostId) { return true }
+        }
+        return false
+    }
+    return false
+}
+
+fn matchesCompoundCached(a: &dom.DomArena, cache: &CascadeCache, nodeId: u32, sel: &css.Selector, compIdx: int, hostId: u32): bool {
+    let comp = sel.compounds[compIdx]
+    if comp.staticTag != u16(0) && a.nodes[int(nodeId)].tagOrKind != comp.staticTag {
+        return false
+    }
+    let sStart = int(comp.start)
+    let sEnd = sStart + int(comp.count)
+    for i in sStart..sEnd {
+        if !matchesSimpleCached(a, cache, nodeId, sel, sel.simples[i], hostId) { return false }
+    }
+    return true
+}
+
+fn matchesFromCompoundCached(a: &dom.DomArena, cache: &CascadeCache, nodeId: u32, sel: &css.Selector, compIdx: int, hostId: u32): bool {
+    if !matchesCompoundCached(a, cache, nodeId, sel, compIdx, hostId) { return false }
+    if compIdx == 0 { return true }
+    let prevIdx = compIdx - 1
+    let comb = sel.compounds[prevIdx].comb
+    let scope = a.nodes[int(nodeId)].treeScopeId
+    let prevHost = compoundHasKind(sel, prevIdx, css.SEL_HOST)
+    if comb == css.COMB_CHILD {
+        let p = a.nodes[int(nodeId)].parent
+        if p == dom.NONE_NODE { return false }
+        if a.nodes[int(p)].tagOrKind == dom.KIND_SHADOW_ROOT {
+            if prevIdx == 0 && prevHost {
+                let h = a.nodes[int(p)].parent
+                if h != dom.NONE_NODE { return matchesFromCompoundCached(a, cache, h, sel, 0, h) }
+            }
+            return false
+        }
+        if a.nodes[int(p)].treeScopeId != scope || a.nodes[int(p)].tagOrKind < dom.TAG_FIRST {
+            return false
+        }
+        return matchesFromCompoundCached(a, cache, p, sel, prevIdx, hostId)
+    }
+    if comb == css.COMB_DESC {
+        var p = a.nodes[int(nodeId)].parent
+        while p != dom.NONE_NODE {
+            let pk = a.nodes[int(p)].tagOrKind
+            if pk == dom.KIND_SHADOW_ROOT {
+                if prevIdx == 0 && prevHost {
+                    let h = a.nodes[int(p)].parent
+                    if h != dom.NONE_NODE && matchesFromCompoundCached(a, cache, h, sel, 0, h) { return true }
+                }
+                break
+            }
+            if a.nodes[int(p)].treeScopeId != scope { break }
+            if pk >= dom.TAG_FIRST {
+                if matchesFromCompoundCached(a, cache, p, sel, prevIdx, hostId) { return true }
+            }
+            p = a.nodes[int(p)].parent
+        }
+        return false
+    }
+    if comb == css.COMB_ADJ {
+        let prev = prevElemSibling(a, nodeId)
+        if prev == dom.NONE_NODE { return false }
+        return matchesFromCompoundCached(a, cache, prev, sel, prevIdx, hostId)
+    }
+    if comb == css.COMB_SIB {
+        var prev = prevElemSibling(a, nodeId)
+        while prev != dom.NONE_NODE {
+            if matchesFromCompoundCached(a, cache, prev, sel, prevIdx, hostId) { return true }
+            prev = prevElemSibling(a, prev)
+        }
+        return false
+    }
+    return false
+}
+
+fn matchesSelectorCached(a: &dom.DomArena, cache: &CascadeCache, nodeId: u32, sel: &css.Selector, hostId: u32): bool {
+    if !a.isElement(nodeId) || len(sel.compounds) == 0 { return false }
+    if sel.ancestorBloom != u64(0) {
+        let p = a.nodes[int(nodeId)].parent
+        if p != dom.NONE_NODE {
+            let pb = a.nodes[int(p)].bloom64
+            if pb != u64(0) && (pb & sel.ancestorBloom) != sel.ancestorBloom {
+                return false
+            }
+        }
+    }
+    return matchesFromCompoundCached(a, cache, nodeId, sel, len(sel.compounds) - 1, hostId)
+}
+
+fn matchesSlottedSelector(a: &dom.DomArena, cache: &CascadeCache, slottedId: u32, slotId: u32, hostId: u32, sel: &css.Selector): bool {
+    let lastIdx = len(sel.compounds) - 1
+    let comp = sel.compounds[lastIdx]
+    if comp.staticTag != u16(0) && a.nodes[int(slotId)].tagOrKind != comp.staticTag { return false }
+    let s0 = int(comp.start); let s1 = s0 + int(comp.count)
+    for i in s0..s1 {
+        let sp = sel.simples[i]
+        if sp.kind == css.SEL_SLOTTED {
+            let sub0 = int(sp.valIdx); let subC = int(sp.nthA)
+            var hit = false
+            for si in sub0..(sub0 + subC) {
+                if matchesSelectorCached(a, cache, slottedId, &sel.subSels[si], dom.NONE_NODE) { hit = true; break }
+            }
+            if !hit { return false }
+        } else if !matchesSimpleCached(a, cache, slotId, sel, sp, hostId) {
+            return false
+        }
+    }
+    if lastIdx == 0 { return true }
+    let prevIdx = lastIdx - 1
+    let comb = sel.compounds[prevIdx].comb
+    let scope = a.nodes[int(slotId)].treeScopeId
+    let prevHost = compoundHasKind(sel, prevIdx, css.SEL_HOST)
+    if comb == css.COMB_CHILD {
+        let p = a.nodes[int(slotId)].parent
+        if p == dom.NONE_NODE { return false }
+        if a.nodes[int(p)].tagOrKind == dom.KIND_SHADOW_ROOT {
+            if prevIdx == 0 && prevHost && hostId != dom.NONE_NODE { return matchesFromCompoundCached(a, cache, hostId, sel, 0, hostId) }
+            return false
+        }
+        return a.nodes[int(p)].treeScopeId == scope && a.nodes[int(p)].tagOrKind >= dom.TAG_FIRST &&
+               matchesFromCompoundCached(a, cache, p, sel, prevIdx, hostId)
+    }
+    if comb == css.COMB_DESC {
+        var p = a.nodes[int(slotId)].parent
+        while p != dom.NONE_NODE {
+            let pk = a.nodes[int(p)].tagOrKind
+            if pk == dom.KIND_SHADOW_ROOT {
+                if prevIdx == 0 && prevHost && hostId != dom.NONE_NODE && matchesFromCompoundCached(a, cache, hostId, sel, 0, hostId) { return true }
+                break
+            }
+            if a.nodes[int(p)].treeScopeId != scope { break }
+            if pk >= dom.TAG_FIRST && matchesFromCompoundCached(a, cache, p, sel, prevIdx, hostId) { return true }
+            p = a.nodes[int(p)].parent
+        }
+        return false
+    }
+    if comb == css.COMB_ADJ {
+        let prev = prevElemSibling(a, slotId)
+        if prev == dom.NONE_NODE { return false }
+        return matchesFromCompoundCached(a, cache, prev, sel, prevIdx, hostId)
+    }
+    if comb == css.COMB_SIB {
+        var prev = prevElemSibling(a, slotId)
+        while prev != dom.NONE_NODE {
+            if matchesFromCompoundCached(a, cache, prev, sel, prevIdx, hostId) { return true }
+            prev = prevElemSibling(a, prev)
+        }
+        return false
+    }
+    return false
+}
+
+/// Tests a RuleBucket against nodeId using 4-wide AVX2 vector[int] bloom64 batch rejection.
+fn matchBucketAvx2(
+    a: &dom.DomArena, cache: &CascadeCache, nodeId: u32, nodeScope: u16, pBloomInt: int, pBloom2: u64,
+    bucket: &RuleBucket, ix: &RuleIndex, uaSheet: &css.Stylesheet, userSheet: &css.Stylesheet, sheets: &[css.Stylesheet],
+    bundleIdx: i32, optShadowSheet: &css.Stylesheet, hostId: u32,
+    matched: mut &[]MatchedRule, matchedLen: mut &int, stats: mut &BloomStats
+) {
+    // 1. Direct rules (no ancestor requirements)
+    for i in 0..len(bucket.simpleRules) {
+        let rIdx = bucket.simpleRules[i]
+        let ir = ix.rules[int(rIdx)]
+        if ir.scopeId != SCOPE_ALL && ir.scopeId != nodeScope { continue }
+        if ir.isTrivialTag {
+            stats.matchedRules += 1
+            pushMatched(mut &matched, mut &matchedLen, ir, rIdx, bundleIdx, false)
+            continue
+        }
+        let sel = if bundleIdx >= i32(0) {
+            &optShadowSheet.rules[int(ir.ruleIdx)].selectors[int(ir.selIdx)]
+        } else {
+            getIndexedSelector(uaSheet, userSheet, sheets, ir)
+        }
+        stats.fullChecks += 1
+        if matchesFromCompoundCached(a, cache, nodeId, sel, len(sel.compounds) - 1, hostId) {
+            stats.matchedRules += 1
+            pushMatched(mut &matched, mut &matchedLen, ir, rIdx, bundleIdx, false)
+        }
+    }
+
+    // 2. Descendant/ancestor rules: 4-wide AVX2 vector[int] bloom64 batch rejection + secondary bloom2!
+    let dn = len(bucket.descBlooms)
+    if dn == 0 { return }
+    let vBloom = VI.splat(pBloomInt)
+    var bi = 0
+    for vReq in VI.chunks(&bucket.descBlooms, mut &bi) {
+        stats.tested += 4
+        let hitMask = ((vBloom & vReq) == vReq).bitmask()
+        if hitMask == u64(0) {
+            stats.rejected += 4
+            continue
+        }
+        stats.rejected += 4 - hitMask.countOnes()
+        var hm = hitMask
+        while hm != u64(0) {
+            let lane = hm.trailingZeros()
+            hm = hm & (hm -% u64(1))
+            let rIdx = bucket.descRules[bi + lane]
+            let ir = ix.rules[int(rIdx)]
+            if ir.scopeId != SCOPE_ALL && ir.scopeId != nodeScope { continue }
+            if ir.ancBloom2 != u64(0) && (pBloom2 & ir.ancBloom2) != ir.ancBloom2 {
+                stats.rejected += 1
+                continue
+            }
+            let sel = if bundleIdx >= i32(0) {
+                &optShadowSheet.rules[int(ir.ruleIdx)].selectors[int(ir.selIdx)]
+            } else {
+                getIndexedSelector(uaSheet, userSheet, sheets, ir)
+            }
+            stats.fullChecks += 1
+            if matchesFromCompoundCached(a, cache, nodeId, sel, len(sel.compounds) - 1, hostId) {
+                stats.matchedRules += 1
+                pushMatched(mut &matched, mut &matchedLen, ir, rIdx, bundleIdx, false)
+            }
+        }
+    }
+    if bi < dn {
+        let rem = dn - bi
+        stats.tested += rem
+        let vReq = VI.loadPartial(&bucket.descBlooms, bi, -1)
+        let hitMask = ((vBloom & vReq) == vReq).bitmask() & VI.tailMask(rem)
+        stats.rejected += rem - hitMask.countOnes()
+        var hm = hitMask
+        while hm != u64(0) {
+            let lane = hm.trailingZeros()
+            hm = hm & (hm -% u64(1))
+            let rIdx = bucket.descRules[bi + lane]
+            let ir = ix.rules[int(rIdx)]
+            if ir.scopeId != SCOPE_ALL && ir.scopeId != nodeScope { continue }
+            if ir.ancBloom2 != u64(0) && (pBloom2 & ir.ancBloom2) != ir.ancBloom2 {
+                stats.rejected += 1
+                continue
+            }
+            let sel = if bundleIdx >= i32(0) {
+                &optShadowSheet.rules[int(ir.ruleIdx)].selectors[int(ir.selIdx)]
+            } else {
+                getIndexedSelector(uaSheet, userSheet, sheets, ir)
+            }
+            stats.fullChecks += 1
+            if matchesFromCompoundCached(a, cache, nodeId, sel, len(sel.compounds) - 1, hostId) {
+                stats.matchedRules += 1
+                pushMatched(mut &matched, mut &matchedLen, ir, rIdx, bundleIdx, false)
+            }
+        }
+    }
+}
+
+fn matchIndexBuckets(
+    a: &dom.DomArena, cache: &CascadeCache, nid: u32, tag: u16, pId: u32, nodeScope: u16,
+    pBloomInt: int, pBloom2: u64, hasId: bool, nodeIdH: u32,
+    ix: &RuleIndex, uaSheet: &css.Stylesheet, userSheet: &css.Stylesheet, sheets: &[css.Stylesheet],
+    bundleIdx: i32, optShadowSheet: &css.Stylesheet, hostId: u32,
+    matched: mut &[]MatchedRule, matchedLen: mut &int, stats: mut &BloomStats
+) {
+    if int(tag) < STATIC_TAG_BUCKET_COUNT {
+        matchBucketAvx2(a, cache, nid, nodeScope, pBloomInt, pBloom2, &ix.tagBuckets[int(tag)], ix, uaSheet, userSheet, sheets, bundleIdx, optShadowSheet, hostId, mut &matched, mut &matchedLen, mut &stats)
+    } else {
+        let tn = strings.toLowerAscii(&a.tagName(tag))
+        let th = css.hashStr32(&tn)
+        match ix.customTagBuckets.find(&th) {
+            Some(b) { matchBucketAvx2(a, cache, nid, nodeScope, pBloomInt, pBloom2, b, ix, uaSheet, userSheet, sheets, bundleIdx, optShadowSheet, hostId, mut &matched, mut &matchedLen, mut &stats) }
+            None { }
+        }
+    }
+    if hasId && ix.idBuckets.size() > 0 {
+        match ix.idBuckets.find(&nodeIdH) {
+            Some(b) { matchBucketAvx2(a, cache, nid, nodeScope, pBloomInt, pBloom2, b, ix, uaSheet, userSheet, sheets, bundleIdx, optShadowSheet, hostId, mut &matched, mut &matchedLen, mut &stats) }
+            None { }
+        }
+    }
+    let nCls = int(cache.classCnt[int(nid)])
+    if nCls > 0 && ix.classBuckets.size() > 0 {
+        let cOff = int(cache.classOff[int(nid)])
+        for ci in 0..nCls {
+            let chHash = cache.classHashes[cOff + ci]
+            var dup = false
+            for pj in 0..ci {
+                if cache.classHashes[cOff + pj] == chHash { dup = true; break }
+            }
+            if !dup {
+                match ix.classBuckets.find(&chHash) {
+                    Some(b) { matchBucketAvx2(a, cache, nid, nodeScope, pBloomInt, pBloom2, b, ix, uaSheet, userSheet, sheets, bundleIdx, optShadowSheet, hostId, mut &matched, mut &matchedLen, mut &stats) }
+                    None { }
+                }
+            }
+        }
+    }
+    if ix.parentClassBuckets.size() > 0 && pId != dom.NONE_NODE {
+        let pNCls = int(cache.classCnt[int(pId)])
+        if pNCls > 0 {
+            let pOff = int(cache.classOff[int(pId)])
+            for pci in 0..pNCls {
+                let pHash = cache.classHashes[pOff + pci]
+                var pDup = false
+                for pj in 0..pci {
+                    if cache.classHashes[pOff + pj] == pHash { pDup = true; break }
+                }
+                if !pDup {
+                    match ix.parentClassBuckets.find(&pHash) {
+                        Some(b) { matchBucketAvx2(a, cache, nid, nodeScope, pBloomInt, pBloom2, b, ix, uaSheet, userSheet, sheets, bundleIdx, optShadowSheet, hostId, mut &matched, mut &matchedLen, mut &stats) }
+                        None { }
+                    }
+                }
+            }
+        }
+    }
+    if len(ix.univBucket.simpleRules) > 0 || len(ix.univBucket.descRules) > 0 {
+        matchBucketAvx2(a, cache, nid, nodeScope, pBloomInt, pBloom2, &ix.univBucket, ix, uaSheet, userSheet, sheets, bundleIdx, optShadowSheet, hostId, mut &matched, mut &matchedLen, mut &stats)
+    }
+}
+
+fn sortMatched(buf: mut &[]MatchedRule, n: int) {
+    for i in 1..n {
+        let cur = buf[i]
+        var j = i - 1
+        while j >= 0 && buf[j].sortKey > cur.sortKey {
+            buf[j + 1] = buf[j]
+            j -= 1
+        }
+        buf[j + 1] = cur
+    }
+}
+
+fn hashSlice32(a: &dom.DomArena, sl: dom.StrSlice, start: int, n: int): u32 {
+    var h = u32(2166136261)
+    for i in 0..n {
+        h = (h ^ u32(a.sliceByteAt(sl, start + i))) *% u32(16777619)
+    }
+    return h
+}
+
+// ---------------------------------------------------------------- Custom Property (--var) Resolution
+
+pub type VarScope = record {
+    pub parent: i32
+    pub vars:   FastMap[str, str]
+}
+
+fn lookupVar(scopes: &[VarScope], scopeId: i32, name: &str): Option[str] {
+    var cur = scopeId
+    while cur >= i32(0) && int(cur) < len(scopes) {
+        match scopes[int(cur)].vars.get(name) {
+            Some(v) {
+                let vbs = strToBytes(&v)
+                let vLow = lowerAsciiStr(&trimAsciiBytes(&vbs, 0, len(vbs)))
+                if vLow == "inherit" || vLow == "unset" || vLow == "revert" || vLow == "revert-layer" {
+                    cur = scopes[int(cur)].parent
+                    continue
+                }
+                return Some(v)
+            }
+            None { cur = scopes[int(cur)].parent }
+        }
+    }
+    return None
+}
+
+pub fn (tbl: &StyleTable) resolveCustomProp(nodeId: u32, name: &str): Option[str] {
+    let ni = int(nodeId)
+    if ni < 0 || ni >= len(tbl.nodeVarScopes) { return None }
+    let sid = tbl.nodeVarScopes[ni]
+    match lookupVar(&tbl.varScopes, sid, name) {
+        Some(v) {
+            let vbs = strToBytes(&v)
+            let vTrim = trimAsciiBytes(&vbs, 0, len(vbs))
+            let vLow = lowerAsciiStr(&vTrim)
+            if vLow == "initial" { return None }
+            var steps = 0
+            var visiting: []str = [name.clone()]
+            let r = resolveVarCallsRec(&v, &tbl.varScopes, sid, 0, mut &steps, mut &visiting)
+            if !r.valid { return None }
+            return Some(r.text)
+        }
+        None { return None }
+    }
+}
+
+type VarResolveRes = record {
+    text:  str
+    valid: bool
+    cycle: bool
+}
+
+fn isVarIdentChar(b: byte): bool {
+    return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+           (b >= '0' && b <= '9') || b == '-' || b == '_' || b >= byte(128)
+}
+
+fn trimAsciiBytes(bs: &[byte], s0: int, e0: int): str {
+    var s = s0
+    var e = e0
+    while s < e && isWs(bs[s]) { s += 1 }
+    while e > s && isWs(bs[e - 1]) { e -= 1 }
+    return strFromBytes(&bs[s..e])
+}
+
+const MAX_VAR_STEPS: int = 256
+const MAX_VAR_EXPAND_BYTES: int = 65536
+
+fn resolveVarCalls(raw: &str, scopes: &[VarScope], scopeId: i32): VarResolveRes {
+    var steps = 0
+    var visiting: []str = []
+    return resolveVarCallsRec(raw, scopes, scopeId, 0, mut &steps, mut &visiting)
+}
+
+fn resolveVarCallsRec(raw: &str, scopes: &[VarScope], scopeId: i32, depth: int, steps: mut &int, visiting: mut &[]str): VarResolveRes {
+    if depth > 16 || steps >= MAX_VAR_STEPS { return VarResolveRes{text: "", valid: false, cycle: false} }
+    let bs = strToBytes(raw)
+    let n = len(bs)
+    if n > MAX_VAR_EXPAND_BYTES { return VarResolveRes{text: "", valid: false, cycle: false} }
+    var out: []byte = withCapacity(n)
+    var i = 0
+    while i < n {
+        if i + 4 < n && lowerB(bs[i]) == 'v' && lowerB(bs[i + 1]) == 'a' &&
+           lowerB(bs[i + 2]) == 'r' && bs[i + 3] == '(' &&
+           (i == 0 || !isVarIdentChar(bs[i - 1])) {
+            steps += 1
+            if steps > MAX_VAR_STEPS { return VarResolveRes{text: "", valid: false, cycle: false} }
+            var d = 1
+            var j = i + 4
+            var comma = -1
+            while j < n && d > 0 {
+                if bs[j] == '(' { d += 1 }
+                else if bs[j] == ')' { d -= 1; if d == 0 { break } }
+                else if bs[j] == ',' && d == 1 && comma < 0 { comma = j }
+                j += 1
+            }
+            let nameEnd = if comma >= 0 { comma } else { j }
+            let varName = trimAsciiBytes(&bs, i + 4, nameEnd)
+            // Cycle check: CSS Custom Properties Level 1 marks cyclic var() immediately invalid (do NOT use fallback!)
+            for vi in 0..len(visiting) {
+                if visiting[vi] == varName { return VarResolveRes{text: "", valid: false, cycle: true} }
+            }
+            var resolvedSub = ""
+            var subOk = false
+            match lookupVar(scopes, scopeId, &varName) {
+                Some(v) {
+                    let vbs = strToBytes(&v)
+                    let vLow = lowerAsciiStr(&trimAsciiBytes(&vbs, 0, len(vbs)))
+                    if vLow != "initial" {
+                        append(mut &visiting, varName.clone())
+                        let rec = resolveVarCallsRec(&v, scopes, scopeId, depth + 1, mut &steps, mut &visiting)
+                        let _pop = pop(mut &visiting)
+                        if rec.cycle { return VarResolveRes{text: "", valid: false, cycle: true} }
+                        if rec.valid {
+                            resolvedSub = rec.text
+                            subOk = true
+                        }
+                    }
+                }
+                None { }
+            }
+            if !subOk {
+                if comma >= 0 {
+                    let fbRaw = strFromBytes(&bs[(comma + 1)..j])
+                    let recFb = resolveVarCallsRec(&fbRaw, scopes, scopeId, depth + 1, mut &steps, mut &visiting)
+                    if !recFb.valid { return VarResolveRes{text: "", valid: false, cycle: recFb.cycle} }
+                    resolvedSub = recFb.text
+                } else {
+                    return VarResolveRes{text: "", valid: false, cycle: false}
+                }
+            }
+            if len(out) + len(&resolvedSub) + 2 > MAX_VAR_EXPAND_BYTES {
+                return VarResolveRes{text: "", valid: false, cycle: false}
+            }
+            // CSS token boundary preservation: never paste substituted tokens onto adjacent ident/unit chars
+            if len(out) > 0 && len(&resolvedSub) > 0 && !isWs(out[len(out) - 1]) && !isWs(strByte(&resolvedSub, 0)) {
+                let pb = out[len(out) - 1]
+                if pb != '(' && pb != ',' && pb != '/' { append(mut &out, byte(' ')) }
+            }
+            for k in 0..len(&resolvedSub) { append(mut &out, strByte(&resolvedSub, k)) }
+            let nextI = if j < n { j + 1 } else { n }
+            if nextI < n && len(&resolvedSub) > 0 && !isWs(bs[nextI]) && !isWs(strByte(&resolvedSub, len(&resolvedSub) - 1)) {
+                let nb = bs[nextI]
+                if nb != ')' && nb != ',' && nb != ';' && nb != '/' { append(mut &out, byte(' ')) }
+            }
+            i = nextI
+        } else {
+            if len(out) >= MAX_VAR_EXPAND_BYTES { return VarResolveRes{text: "", valid: false, cycle: false} }
+            append(mut &out, bs[i])
+            i += 1
+        }
+    }
+    return VarResolveRes{text: strFromBytes(&out), valid: true, cycle: false}
+}
+
+// ---------------------------------------------------------------- Declaration Application
+
+fn mathLenToLenVal(ml: css.ResolvedMathLen): LenVal {
+    if ml.kind == css.MATH_PX { return lenPx(ml.px) }
+    if ml.kind == css.MATH_PCT { return lenPct(ml.pct) }
+    if ml.kind == css.MATH_CALC { return lenCalc(ml.px, ml.pct) }
+    if ml.kind == css.MATH_MIN_PCT_PX { return lenMinPctPx(ml.px, ml.pct) }
+    if ml.kind == css.MATH_MAX_PCT_PX { return lenMaxPctPx(ml.px, ml.pct) }
+    return lenAuto()
+}
+
+fn resolveLenDecl(d: &css.Decl, pool: &css.DeclPool, fontPx: float, rootPx: float, env: MediaEnv): LenVal {
+    if d.valKind == css.VAL_AUTO { return lenAuto() }
+    if d.valKind == css.VAL_NONE { return lenNone() }
+    if d.valKind == css.VAL_FIT_CONTENT { return lenFitContent() }
+    if d.valKind == css.VAL_MIN_CONTENT { return lenMinContent() }
+    if d.valKind == css.VAL_MAX_CONTENT { return lenMaxContent() }
+    if d.valKind == css.VAL_CALC {
+        let ex = pool.extraAt(d.u32Val)
+        let pxTotal = ex.f1 + ex.f3 * fontPx + ex.f4 * rootPx +
+                      (ex.f5 * env.viewportW / 100.0f) + (ex.f6 * env.viewportH / 100.0f)
+        if ex.f2 == 0.0f { return lenPx(pxTotal) }
+        return lenCalc(pxTotal, ex.f2)
+    }
+    if d.valKind == css.VAL_MATH_FN {
+        match css.evalMathLen(pool.strAt(d.u32Val), fontPx, rootPx, env.viewportW, env.viewportH) {
+            Some(ml) { return mathLenToLenVal(ml) }
+            None { return lenAuto() }
+        }
+    }
+    if d.valKind == css.VAL_LEN {
+        if d.unit == css.UNIT_PX { return lenPx(d.f1) }
+        if d.unit == css.UNIT_PCT { return lenPct(d.f1) }
+        if d.unit == css.UNIT_EM { return lenPx(d.f1 * fontPx) }
+        if d.unit == css.UNIT_REM { return lenPx(d.f1 * rootPx) }
+        if d.unit == css.UNIT_VW { return lenVw(d.f1) }
+        if d.unit == css.UNIT_VH { return lenVh(d.f1) }
+    }
+    return lenAuto()
+}
+
+fn resolvePxOnly(d: &css.Decl, pool: &css.DeclPool, fontPx: float, rootPx: float, env: MediaEnv): float {
+    let lv = resolveLenDecl(d, pool, fontPx, rootPx, env)
+    return lv.resolve(0.0f, env.viewportW, env.viewportH)
+}
+
+fn applyCopyProp(st: mut &ComputedStyle, rare: mut &RareStyle, rareDirty: mut &bool, src: &ComputedStyle, srcRare: &RareStyle, p: u16) {
+    if p == css.PROP_DISPLAY { st.display = src.display } else if p == css.PROP_POSITION { st.position = src.position }
+    else if p == css.PROP_BOX_SIZING { st.boxSizing = src.boxSizing } else if p == css.PROP_OVERFLOW_X { st.overflowX = src.overflowX }
+    else if p == css.PROP_OVERFLOW_Y { st.overflowY = src.overflowY } else if p == css.PROP_VISIBILITY { st.visibility = src.visibility }
+    else if p == css.PROP_TEXT_ALIGN { st.textAlign = src.textAlign } else if p == css.PROP_WHITE_SPACE { st.whiteSpace = src.whiteSpace }
+    else if p == css.PROP_TEXT_DECORATION { st.textDeco = src.textDeco } else if p == css.PROP_TEXT_TRANSFORM { st.textTransform = src.textTransform }
+    else if p == css.PROP_CURSOR { st.cursor = src.cursor } else if p == css.PROP_FLEX_DIR { st.flexDir = src.flexDir }
+    else if p == css.PROP_FLEX_WRAP { st.flexWrap = src.flexWrap } else if p == css.PROP_JUSTIFY_CONTENT { st.justifyContent = src.justifyContent }
+    else if p == css.PROP_ALIGN_CONTENT { st.alignContent = src.alignContent } else if p == css.PROP_ALIGN_ITEMS { st.alignItems = src.alignItems }
+    else if p == css.PROP_ALIGN_SELF { st.alignSelf = src.alignSelf }
+    else if p == css.PROP_JUSTIFY_ITEMS { rare.justifyItems = srcRare.justifyItems; rareDirty = true }
+    else if p == css.PROP_JUSTIFY_SELF { rare.justifySelf = srcRare.justifySelf; rareDirty = true }
+    else if p == css.PROP_OBJECT_FIT { rare.objectFit = srcRare.objectFit; rareDirty = true }
+    else if p == css.PROP_FLOAT { st.floatMode = src.floatMode } else if p == css.PROP_CLEAR { st.clearMode = src.clearMode }
+    else if p == css.PROP_MASK_IMAGE { rare.maskImageIdx = srcRare.maskImageIdx; rareDirty = true }
+    else if p == css.PROP_CLIP || p == css.PROP_CLIP_PATH { rare.isClippedHidden = srcRare.isClippedHidden; rareDirty = true }
+    else if p == css.PROP_COLOR { st.colorRgba = src.colorRgba } else if p == css.PROP_BG_COLOR { st.bgRgba = src.bgRgba }
+    else if p == css.PROP_BG_IMAGE { rare.gradColor0 = srcRare.gradColor0; rare.gradColor1 = srcRare.gradColor1; rare.gradAngleDeg = srcRare.gradAngleDeg; rareDirty = true }
+    else if p == css.PROP_BORDER_COLOR { st.borderRgba = src.borderRgba; st.borderTopRgba = src.borderTopRgba; st.borderRightRgba = src.borderRightRgba; st.borderBottomRgba = src.borderBottomRgba; st.borderLeftRgba = src.borderLeftRgba }
+    else if p == css.PROP_BORDER_TOP_COLOR { st.borderTopRgba = src.borderTopRgba } else if p == css.PROP_BORDER_RIGHT_COLOR { st.borderRightRgba = src.borderRightRgba }
+    else if p == css.PROP_BORDER_BOTTOM_COLOR { st.borderBottomRgba = src.borderBottomRgba } else if p == css.PROP_BORDER_LEFT_COLOR { st.borderLeftRgba = src.borderLeftRgba }
+    else if p == css.PROP_OPACITY { st.opacity = src.opacity } else if p == css.PROP_Z_INDEX { st.zIndex = src.zIndex }
+    else if p == css.PROP_FONT_WEIGHT { st.fontWeight = src.fontWeight } else if p == css.PROP_FONT_STYLE { st.fontItalic = src.fontItalic }
+    else if p == css.PROP_FONT_FAMILY { st.fontFamilyIdx = src.fontFamilyIdx } else if p == css.PROP_FONT_SIZE { st.fontSizePx = src.fontSizePx }
+    else if p == css.PROP_LINE_HEIGHT { st.lineHeightPx = src.lineHeightPx } else if p == css.PROP_WIDTH { st.width = src.width }
+    else if p == css.PROP_HEIGHT { st.height = src.height } else if p == css.PROP_MIN_WIDTH { st.minWidth = src.minWidth }
+    else if p == css.PROP_MAX_WIDTH { st.maxWidth = src.maxWidth } else if p == css.PROP_MIN_HEIGHT { st.minHeight = src.minHeight }
+    else if p == css.PROP_MAX_HEIGHT { st.maxHeight = src.maxHeight } else if p == css.PROP_ASPECT_RATIO { rare.aspectRatio = srcRare.aspectRatio; rareDirty = true }
+    else if p == css.PROP_TOP { st.top = src.top } else if p == css.PROP_RIGHT { st.right = src.right }
+    else if p == css.PROP_BOTTOM { st.bottom = src.bottom } else if p == css.PROP_LEFT { st.left = src.left }
+    else if p == css.PROP_MARGIN_TOP { st.marginT = src.marginT } else if p == css.PROP_MARGIN_RIGHT { st.marginR = src.marginR }
+    else if p == css.PROP_MARGIN_BOTTOM { st.marginB = src.marginB } else if p == css.PROP_MARGIN_LEFT { st.marginL = src.marginL }
+    else if p == css.PROP_PADDING_TOP { st.paddingT = src.paddingT } else if p == css.PROP_PADDING_RIGHT { st.paddingR = src.paddingR }
+    else if p == css.PROP_PADDING_BOTTOM { st.paddingB = src.paddingB } else if p == css.PROP_PADDING_LEFT { st.paddingL = src.paddingL }
+    else if p == css.PROP_BORDER_TOP_WIDTH { st.borderT = src.borderT } else if p == css.PROP_BORDER_RIGHT_WIDTH { st.borderR = src.borderR }
+    else if p == css.PROP_BORDER_BOTTOM_WIDTH { st.borderB = src.borderB } else if p == css.PROP_BORDER_LEFT_WIDTH { st.borderL = src.borderL }
+    else if p == css.PROP_BORDER_RADIUS { rare.borderRadius = srcRare.borderRadius; rareDirty = true }
+    else if p == css.PROP_FLEX_GROW { st.flexGrow = src.flexGrow }
+    else if p == css.PROP_FLEX_SHRINK { st.flexShrink = src.flexShrink } else if p == css.PROP_FLEX_BASIS { st.flexBasis = src.flexBasis }
+    else if p == css.PROP_ROW_GAP { st.rowGapPx = src.rowGapPx } else if p == css.PROP_COL_GAP { st.colGapPx = src.colGapPx }
+    else if p == css.PROP_GRID_TEMPLATE_COLS { rare.gridColsIdx = srcRare.gridColsIdx; rareDirty = true }
+    else if p == css.PROP_GRID_TEMPLATE_ROWS { rare.gridRowsIdx = srcRare.gridRowsIdx; rareDirty = true }
+    else if p == css.PROP_GRID_TEMPLATE_AREAS { rare.gridAreasIdx = srcRare.gridAreasIdx; rareDirty = true }
+    else if p == css.PROP_GRID_COLUMN {
+        rare.gridColStart = srcRare.gridColStart; rare.gridColSpan = srcRare.gridColSpan; rare.gridColEnd = srcRare.gridColEnd
+        rare.gridColStartName = srcRare.gridColStartName; rare.gridColEndName = srcRare.gridColEndName
+        rare.gridLineFlags = (rare.gridLineFlags & byte(0xFC)) | (srcRare.gridLineFlags & byte(0x03))
+        rareDirty = true
+    } else if p == css.PROP_GRID_ROW {
+        rare.gridRowStart = srcRare.gridRowStart; rare.gridRowSpan = srcRare.gridRowSpan; rare.gridRowEnd = srcRare.gridRowEnd
+        rare.gridRowStartName = srcRare.gridRowStartName; rare.gridRowEndName = srcRare.gridRowEndName
+        rare.gridLineFlags = (rare.gridLineFlags & byte(0xF3)) | (srcRare.gridLineFlags & byte(0x0C))
+        rareDirty = true
+    } else if p == css.PROP_GRID_COL_START {
+        rare.gridColStart = srcRare.gridColStart; rare.gridColStartName = srcRare.gridColStartName
+        rare.gridLineFlags = (rare.gridLineFlags & byte(0xFE)) | (srcRare.gridLineFlags & byte(0x01))
+        rareDirty = true
+    } else if p == css.PROP_GRID_COL_END {
+        rare.gridColEnd = srcRare.gridColEnd; rare.gridColEndName = srcRare.gridColEndName
+        rare.gridLineFlags = (rare.gridLineFlags & byte(0xFD)) | (srcRare.gridLineFlags & byte(0x02))
+        rareDirty = true
+    } else if p == css.PROP_GRID_ROW_START {
+        rare.gridRowStart = srcRare.gridRowStart; rare.gridRowStartName = srcRare.gridRowStartName
+        rare.gridLineFlags = (rare.gridLineFlags & byte(0xFB)) | (srcRare.gridLineFlags & byte(0x04))
+        rareDirty = true
+    } else if p == css.PROP_GRID_ROW_END {
+        rare.gridRowEnd = srcRare.gridRowEnd; rare.gridRowEndName = srcRare.gridRowEndName
+        rare.gridLineFlags = (rare.gridLineFlags & byte(0xF7)) | (srcRare.gridLineFlags & byte(0x08))
+        rareDirty = true
+    } else if p == css.PROP_GRID_AUTO_FLOW { rare.gridAutoFlow = srcRare.gridAutoFlow; rareDirty = true }
+    else if p == css.PROP_GRID_AUTO_COLS { rare.gridAutoCol = srcRare.gridAutoCol; rareDirty = true }
+    else if p == css.PROP_GRID_AUTO_ROWS { rare.gridAutoRow = srcRare.gridAutoRow; rareDirty = true }
+    else if p == css.PROP_GRID_AREA {
+        rare.gridAreaNameIdx = srcRare.gridAreaNameIdx
+        rare.gridColStart = srcRare.gridColStart; rare.gridColSpan = srcRare.gridColSpan; rare.gridColEnd = srcRare.gridColEnd
+        rare.gridRowStart = srcRare.gridRowStart; rare.gridRowSpan = srcRare.gridRowSpan; rare.gridRowEnd = srcRare.gridRowEnd
+        rare.gridColStartName = srcRare.gridColStartName; rare.gridColEndName = srcRare.gridColEndName
+        rare.gridRowStartName = srcRare.gridRowStartName; rare.gridRowEndName = srcRare.gridRowEndName
+        rare.gridLineFlags = srcRare.gridLineFlags
+        rareDirty = true
+    }
+    else if p == css.PROP_TRANSFORM {
+        rare.translateX = srcRare.translateX; rare.translateY = srcRare.translateY
+        rare.translateXPct = srcRare.translateXPct; rare.translateYPct = srcRare.translateYPct
+        rare.scaleX = srcRare.scaleX; rare.scaleY = srcRare.scaleY; rare.rotateDeg = srcRare.rotateDeg
+        rareDirty = true
+    }
+    else if p == css.PROP_BOX_SHADOW { rare.hasShadow = srcRare.hasShadow; rare.shadowRgba = srcRare.shadowRgba; rareDirty = true }
+    else if p == css.PROP_COLOR_SCHEME { st.colorScheme = src.colorScheme }
+    else if p == css.PROP_DIRECTION { st.directionRtl = src.directionRtl }
+    else if p == css.PROP_LIST_STYLE_TYPE { st.listStyleType = src.listStyleType }
+    else if p == css.PROP_ORDER { rare.order = srcRare.order; rareDirty = true }
+}
+
+fn isInheritedProp(p: u16): bool {
+    return p == css.PROP_COLOR || p == css.PROP_FONT_SIZE || p == css.PROP_FONT_WEIGHT ||
+           p == css.PROP_FONT_STYLE || p == css.PROP_FONT_FAMILY || p == css.PROP_LINE_HEIGHT ||
+           p == css.PROP_TEXT_ALIGN || p == css.PROP_TEXT_TRANSFORM || p == css.PROP_WHITE_SPACE || p == css.PROP_VISIBILITY ||
+           p == css.PROP_CURSOR || p == css.PROP_COLOR_SCHEME || p == css.PROP_DIRECTION || p == css.PROP_LIST_STYLE_TYPE
+}
+
+fn applySingleDecl(
+    st: mut &ComputedStyle, rare: mut &RareStyle, rareDirty: mut &bool,
+    parentSt: &ComputedStyle, parentRare: &RareStyle, tbl: mut &StyleTable,
+    d: &css.Decl, pool: &css.DeclPool, fontPx: float, rootPx: float, env: MediaEnv
+) {
+    let p = d.propId
+    let vk = d.valKind
+    if vk == css.VAL_INITIAL {
+        let initSt = initialStyle()
+        let initRare = defaultRareStyle()
+        applyCopyProp(mut &st, mut &rare, mut &rareDirty, &initSt, &initRare, p)
+        return
+    }
+    if vk == css.VAL_INHERIT {
+        applyCopyProp(mut &st, mut &rare, mut &rareDirty, parentSt, parentRare, p)
+        return
+    }
+    if vk == css.VAL_UNSET {
+        if isInheritedProp(p) {
+            applyCopyProp(mut &st, mut &rare, mut &rareDirty, parentSt, parentRare, p)
+        } else {
+            let initSt = initialStyle()
+            let initRare = defaultRareStyle()
+            applyCopyProp(mut &st, mut &rare, mut &rareDirty, &initSt, &initRare, p)
+        }
+        return
+    }
+
+    if p == css.PROP_DISPLAY { st.display = byte(d.u32Val) }
+    else if p == css.PROP_POSITION { st.position = byte(d.u32Val) }
+    else if p == css.PROP_BOX_SIZING { st.boxSizing = byte(d.u32Val) }
+    else if p == css.PROP_OVERFLOW_X { st.overflowX = byte(d.u32Val) }
+    else if p == css.PROP_OVERFLOW_Y { st.overflowY = byte(d.u32Val) }
+    else if p == css.PROP_VISIBILITY { st.visibility = byte(d.u32Val) }
+    else if p == css.PROP_TEXT_ALIGN { st.textAlign = byte(d.u32Val) }
+    else if p == css.PROP_WHITE_SPACE { st.whiteSpace = byte(d.u32Val) }
+    else if p == css.PROP_TEXT_DECORATION { st.textDeco = byte(d.u32Val) } else if p == css.PROP_TEXT_TRANSFORM { st.textTransform = byte(d.u32Val) }
+    else if p == css.PROP_CURSOR { st.cursor = byte(d.u32Val) } else if p == css.PROP_DIRECTION { st.directionRtl = d.u32Val != u32(0) }
+    else if p == css.PROP_LIST_STYLE_TYPE { st.listStyleType = byte(d.u32Val) }
+    else if p == css.PROP_FLEX_DIR { st.flexDir = byte(d.u32Val) } else if p == css.PROP_FLEX_WRAP { st.flexWrap = byte(d.u32Val) }
+    else if p == css.PROP_JUSTIFY_CONTENT { st.justifyContent = byte(d.u32Val) } else if p == css.PROP_ALIGN_CONTENT { st.alignContent = byte(d.u32Val) }
+    else if p == css.PROP_ALIGN_ITEMS { st.alignItems = byte(d.u32Val) } else if p == css.PROP_ALIGN_SELF { st.alignSelf = byte(d.u32Val) }
+    else if p == css.PROP_JUSTIFY_ITEMS { rare.justifyItems = byte(d.u32Val); rareDirty = true }
+    else if p == css.PROP_JUSTIFY_SELF { rare.justifySelf = byte(d.u32Val); rareDirty = true }
+    else if p == css.PROP_OBJECT_FIT { rare.objectFit = byte(d.u32Val); rareDirty = true }
+    else if p == css.PROP_FLOAT { st.floatMode = byte(d.u32Val) }
+    else if p == css.PROP_CLEAR { st.clearMode = byte(d.u32Val) }
+    else if p == css.PROP_MASK_IMAGE { if vk == css.VAL_NONE { rare.maskImageIdx = u16(0) } else if vk == css.VAL_STR { rare.maskImageIdx = tbl.internMaskImageUrl(pool.strAt(d.u32Val)) }; rareDirty = true }
+    else if p == css.PROP_CLIP || p == css.PROP_CLIP_PATH { rare.isClippedHidden = d.u32Val != u32(0); rareDirty = true }
+    else if p == css.PROP_COLOR { st.colorRgba = if vk == css.VAL_CURRENTCOLOR { parentSt.colorRgba } else { d.u32Val } }
+    else if p == css.PROP_BG_COLOR { st.bgRgba = if vk == css.VAL_CURRENTCOLOR { st.colorRgba } else { d.u32Val } }
+    else if p == css.PROP_BG_IMAGE {
+        if vk == css.VAL_GRADIENT {
+            let g = pool.gradAt(d.u32Val)
+            rare.gradColor0 = g.color0; rare.gradColor1 = g.color1; rare.gradAngleDeg = g.angleDeg
+        } else { rare.gradColor0 = u32(0); rare.gradColor1 = u32(0); rare.gradAngleDeg = i32(0) }
+        rareDirty = true
+    } else if p == css.PROP_BORDER_COLOR {
+        let bc = if vk == css.VAL_CURRENTCOLOR { st.colorRgba } else { d.u32Val }
+        st.borderRgba = bc; st.borderTopRgba = bc; st.borderRightRgba = bc; st.borderBottomRgba = bc; st.borderLeftRgba = bc
+    } else if p == css.PROP_BORDER_TOP_COLOR { st.borderTopRgba = if vk == css.VAL_CURRENTCOLOR { st.colorRgba } else { d.u32Val } }
+    else if p == css.PROP_BORDER_RIGHT_COLOR { st.borderRightRgba = if vk == css.VAL_CURRENTCOLOR { st.colorRgba } else { d.u32Val } }
+    else if p == css.PROP_BORDER_BOTTOM_COLOR { st.borderBottomRgba = if vk == css.VAL_CURRENTCOLOR { st.colorRgba } else { d.u32Val } }
+    else if p == css.PROP_BORDER_LEFT_COLOR { st.borderLeftRgba = if vk == css.VAL_CURRENTCOLOR { st.colorRgba } else { d.u32Val } }
+    else if p == css.PROP_OPACITY { st.opacity = if d.f1 < 0.0f { 0.0f } else if d.f1 > 1.0f { 1.0f } else { d.f1 } }
+    else if p == css.PROP_Z_INDEX { st.zIndex = if vk == css.VAL_AUTO { Z_INDEX_AUTO } else { d.i32Val() } }
+    else if p == css.PROP_FONT_WEIGHT { st.fontWeight = u16(d.u32Val) } else if p == css.PROP_FONT_STYLE { st.fontItalic = d.u32Val != u32(0) }
+    else if p == css.PROP_FONT_FAMILY { st.fontFamilyIdx = tbl.internFontFamily(pool.strAt(d.u32Val)) }
+    else if p == css.PROP_FONT_SIZE {
+        if vk == css.VAL_LEN {
+            if d.unit == css.UNIT_PX { st.fontSizePx = d.f1 }
+            else if d.unit == css.UNIT_EM { st.fontSizePx = d.f1 * parentSt.fontSizePx }
+            else if d.unit == css.UNIT_REM { st.fontSizePx = d.f1 * rootPx }
+            else if d.unit == css.UNIT_PCT { st.fontSizePx = d.f1 * parentSt.fontSizePx / 100.0f }
+            else if d.unit == css.UNIT_VW { st.fontSizePx = d.f1 * env.viewportW / 100.0f }
+            else if d.unit == css.UNIT_VH { st.fontSizePx = d.f1 * env.viewportH / 100.0f }
+        } else if vk == css.VAL_CALC {
+            let ex = pool.extraAt(d.u32Val)
+            st.fontSizePx = ex.f1 + (ex.f2 * parentSt.fontSizePx / 100.0f) + ex.f3 * parentSt.fontSizePx +
+                            ex.f4 * rootPx + (ex.f5 * env.viewportW / 100.0f) + (ex.f6 * env.viewportH / 100.0f)
+        } else if vk == css.VAL_MATH_FN {
+            match css.evalMathLen(pool.strAt(d.u32Val), parentSt.fontSizePx, rootPx, env.viewportW, env.viewportH) {
+                Some(ml) {
+                    let lv = mathLenToLenVal(ml)
+                    st.fontSizePx = lv.resolve(parentSt.fontSizePx, env.viewportW, env.viewportH)
+                }
+                None { }
+            }
+        }
+    } else if p == css.PROP_LINE_HEIGHT {
+        if vk == css.VAL_AUTO { st.lineHeightPx = 0.0f }
+        else if vk == css.VAL_NUM { st.lineHeightPx = if d.f1 > 0.0f { -d.f1 } else { 0.0f } }
+        else if vk == css.VAL_LEN {
+            if d.unit == css.UNIT_PCT { st.lineHeightPx = d.f1 * fontPx / 100.0f }
+            else { st.lineHeightPx = resolvePxOnly(d, pool, fontPx, rootPx, env) }
+        } else if vk == css.VAL_CALC || vk == css.VAL_MATH_FN {
+            let lv = resolveLenDecl(d, pool, fontPx, rootPx, env)
+            st.lineHeightPx = lv.resolve(fontPx, env.viewportW, env.viewportH)
+        }
+    } else if p == css.PROP_WIDTH { st.width = resolveLenDecl(d, pool, fontPx, rootPx, env) } else if p == css.PROP_HEIGHT { st.height = resolveLenDecl(d, pool, fontPx, rootPx, env) }
+    else if p == css.PROP_MIN_WIDTH { st.minWidth = resolveLenDecl(d, pool, fontPx, rootPx, env) } else if p == css.PROP_MAX_WIDTH { st.maxWidth = resolveLenDecl(d, pool, fontPx, rootPx, env) }
+    else if p == css.PROP_MIN_HEIGHT { st.minHeight = resolveLenDecl(d, pool, fontPx, rootPx, env) } else if p == css.PROP_MAX_HEIGHT { st.maxHeight = resolveLenDecl(d, pool, fontPx, rootPx, env) }
+    else if p == css.PROP_ASPECT_RATIO { rare.aspectRatio = if vk == css.VAL_AUTO { 0.0f } else { d.f1 }; rareDirty = true }
+    else if p == css.PROP_TOP { st.top = resolveLenDecl(d, pool, fontPx, rootPx, env) } else if p == css.PROP_RIGHT { st.right = resolveLenDecl(d, pool, fontPx, rootPx, env) }
+    else if p == css.PROP_BOTTOM { st.bottom = resolveLenDecl(d, pool, fontPx, rootPx, env) } else if p == css.PROP_LEFT { st.left = resolveLenDecl(d, pool, fontPx, rootPx, env) }
+    else if p == css.PROP_MARGIN_TOP { st.marginT = resolveLenDecl(d, pool, fontPx, rootPx, env) } else if p == css.PROP_MARGIN_RIGHT { st.marginR = resolveLenDecl(d, pool, fontPx, rootPx, env) }
+    else if p == css.PROP_MARGIN_BOTTOM { st.marginB = resolveLenDecl(d, pool, fontPx, rootPx, env) } else if p == css.PROP_MARGIN_LEFT { st.marginL = resolveLenDecl(d, pool, fontPx, rootPx, env) }
+    else if p == css.PROP_PADDING_TOP { st.paddingT = resolveLenDecl(d, pool, fontPx, rootPx, env) } else if p == css.PROP_PADDING_RIGHT { st.paddingR = resolveLenDecl(d, pool, fontPx, rootPx, env) }
+    else if p == css.PROP_PADDING_BOTTOM { st.paddingB = resolveLenDecl(d, pool, fontPx, rootPx, env) } else if p == css.PROP_PADDING_LEFT { st.paddingL = resolveLenDecl(d, pool, fontPx, rootPx, env) }
+    else if p == css.PROP_BORDER_TOP_WIDTH { st.borderT = d.f1 } else if p == css.PROP_BORDER_RIGHT_WIDTH { st.borderR = d.f1 }
+    else if p == css.PROP_BORDER_BOTTOM_WIDTH { st.borderB = d.f1 } else if p == css.PROP_BORDER_LEFT_WIDTH { st.borderL = d.f1 }
+    else if p == css.PROP_BORDER_RADIUS { rare.borderRadius = resolvePxOnly(d, pool, fontPx, rootPx, env); rareDirty = true }
+    else if p == css.PROP_FLEX_GROW { st.flexGrow = d.f1 } else if p == css.PROP_FLEX_SHRINK { st.flexShrink = d.f1 }
+    else if p == css.PROP_FLEX_BASIS { st.flexBasis = resolveLenDecl(d, pool, fontPx, rootPx, env) }
+    else if p == css.PROP_ROW_GAP { st.rowGapPx = resolvePxOnly(d, pool, fontPx, rootPx, env) } else if p == css.PROP_COL_GAP { st.colGapPx = resolvePxOnly(d, pool, fontPx, rootPx, env) }
+    else if p == css.PROP_GRID_TEMPLATE_COLS {
+        let trs = pool.tracksAt(d.u32Val)
+        let enc = pool.strAt(d.u32Val2)
+        rare.gridColsIdx = if len(trs) == 0 && len(enc) == 0 { u32(0) } else { tbl.internGridTracks(trs, enc) }
+        rareDirty = true
+    } else if p == css.PROP_GRID_TEMPLATE_ROWS {
+        let trs = pool.tracksAt(d.u32Val)
+        let enc = pool.strAt(d.u32Val2)
+        rare.gridRowsIdx = if len(trs) == 0 && len(enc) == 0 { u32(0) } else { tbl.internGridTracks(trs, enc) }
+        rareDirty = true
+    } else if p == css.PROP_GRID_TEMPLATE_AREAS {
+        if vk == css.VAL_NONE { rare.gridAreasIdx = u32(0) }
+        else if vk == css.VAL_STR { rare.gridAreasIdx = tbl.internGridAreas(pool.strAt(d.u32Val)) }
+        rareDirty = true
+    } else if p == css.PROP_GRID_COLUMN {
+        let gl = pool.gridLineAt(d.u32Val)
+        rare.gridColStart = gl.startLine; rare.gridColSpan = gl.spanCount; rare.gridColEnd = gl.endLine
+        rare.gridColStartName = if len(&gl.startName) > 0 { tbl.internGridAreaName(&gl.startName) } else { u16(0) }
+        rare.gridColEndName = if len(&gl.endName) > 0 { tbl.internGridAreaName(&gl.endName) } else { u16(0) }
+        rare.gridLineFlags = (rare.gridLineFlags & byte(0xFC)) | byte(gl.flags & u32(0x03))
+        rareDirty = true
+    } else if p == css.PROP_GRID_ROW {
+        let gl = pool.gridLineAt(d.u32Val)
+        rare.gridRowStart = gl.startLine; rare.gridRowSpan = gl.spanCount; rare.gridRowEnd = gl.endLine
+        rare.gridRowStartName = if len(&gl.startName) > 0 { tbl.internGridAreaName(&gl.startName) } else { u16(0) }
+        rare.gridRowEndName = if len(&gl.endName) > 0 { tbl.internGridAreaName(&gl.endName) } else { u16(0) }
+        rare.gridLineFlags = (rare.gridLineFlags & byte(0xF3)) | byte((gl.flags & u32(0x03)) << 2)
+        rareDirty = true
+    } else if p == css.PROP_GRID_COL_START {
+        let gl = pool.gridLineAt(d.u32Val)
+        let isSp = (gl.flags & u32(1)) != u32(0)
+        rare.gridColStartName = if len(&gl.startName) > 0 { tbl.internGridAreaName(&gl.startName) } else { u16(0) }
+        rare.gridLineFlags = (rare.gridLineFlags & byte(0xFE)) | (if isSp { byte(1) } else { byte(0) })
+        if isSp { rare.gridColSpan = gl.spanCount; rare.gridColStart = i32(0) }
+        else { rare.gridColStart = gl.startLine; if (rare.gridLineFlags & byte(2)) == byte(0) { rare.gridColSpan = i32(1) } }
+        rareDirty = true
+    } else if p == css.PROP_GRID_COL_END {
+        let gl = pool.gridLineAt(d.u32Val)
+        let isSp = (gl.flags & u32(1)) != u32(0)
+        rare.gridColEndName = if len(&gl.startName) > 0 { tbl.internGridAreaName(&gl.startName) } else { u16(0) }
+        rare.gridLineFlags = (rare.gridLineFlags & byte(0xFD)) | (if isSp { byte(2) } else { byte(0) })
+        if isSp { rare.gridColSpan = gl.spanCount; rare.gridColEnd = i32(0) }
+        else { rare.gridColEnd = gl.startLine; if (rare.gridLineFlags & byte(1)) == byte(0) { rare.gridColSpan = i32(1) } }
+        rareDirty = true
+    } else if p == css.PROP_GRID_ROW_START {
+        let gl = pool.gridLineAt(d.u32Val)
+        let isSp = (gl.flags & u32(1)) != u32(0)
+        rare.gridRowStartName = if len(&gl.startName) > 0 { tbl.internGridAreaName(&gl.startName) } else { u16(0) }
+        rare.gridLineFlags = (rare.gridLineFlags & byte(0xFB)) | (if isSp { byte(4) } else { byte(0) })
+        if isSp { rare.gridRowSpan = gl.spanCount; rare.gridRowStart = i32(0) }
+        else { rare.gridRowStart = gl.startLine; if (rare.gridLineFlags & byte(8)) == byte(0) { rare.gridRowSpan = i32(1) } }
+        rareDirty = true
+    } else if p == css.PROP_GRID_ROW_END {
+        let gl = pool.gridLineAt(d.u32Val)
+        let isSp = (gl.flags & u32(1)) != u32(0)
+        rare.gridRowEndName = if len(&gl.startName) > 0 { tbl.internGridAreaName(&gl.startName) } else { u16(0) }
+        rare.gridLineFlags = (rare.gridLineFlags & byte(0xF7)) | (if isSp { byte(8) } else { byte(0) })
+        if isSp { rare.gridRowSpan = gl.spanCount; rare.gridRowEnd = i32(0) }
+        else { rare.gridRowEnd = gl.startLine; if (rare.gridLineFlags & byte(4)) == byte(0) { rare.gridRowSpan = i32(1) } }
+        rareDirty = true
+    } else if p == css.PROP_GRID_AUTO_FLOW { rare.gridAutoFlow = byte(d.u32Val); rareDirty = true }
+    else if p == css.PROP_GRID_AUTO_COLS { rare.gridAutoCol = resolveLenDecl(d, pool, fontPx, rootPx, env); rareDirty = true }
+    else if p == css.PROP_GRID_AUTO_ROWS { rare.gridAutoRow = resolveLenDecl(d, pool, fontPx, rootPx, env); rareDirty = true }
+    else if p == css.PROP_GRID_AREA {
+        if vk == css.VAL_AUTO {
+            rare.gridAreaNameIdx = u16(0)
+            rare.gridColStart = i32(0); rare.gridColSpan = i32(1); rare.gridColEnd = i32(0)
+            rare.gridRowStart = i32(0); rare.gridRowSpan = i32(1); rare.gridRowEnd = i32(0)
+            rare.gridColStartName = u16(0); rare.gridColEndName = u16(0); rare.gridRowStartName = u16(0); rare.gridRowEndName = u16(0); rare.gridLineFlags = byte(0)
+        } else if vk == css.VAL_STR {
+            let areaName = pool.strAt(d.u32Val)
+            rare.gridAreaNameIdx = tbl.internGridAreaName(areaName)
+            rare.gridColStartName = u16(0); rare.gridColEndName = u16(0); rare.gridRowStartName = u16(0); rare.gridRowEndName = u16(0); rare.gridLineFlags = byte(0)
+            if parentRare.gridAreasIdx > u32(0) && int(parentRare.gridAreasIdx) < len(tbl.gridAreas) {
+                let tmpl = &tbl.gridAreas[int(parentRare.gridAreasIdx)]
+                for ai in 0..len(tmpl.areas) {
+                    if &tmpl.areas[ai].name == areaName {
+                        rare.gridColStart = tmpl.areas[ai].colStart
+                        rare.gridColSpan = tmpl.areas[ai].colSpan
+                        rare.gridColEnd = i32(0)
+                        rare.gridRowStart = tmpl.areas[ai].rowStart
+                        rare.gridRowSpan = tmpl.areas[ai].rowSpan
+                        rare.gridRowEnd = i32(0)
+                        break
+                    }
+                }
+            }
+        }
+        rareDirty = true
+    }
+    else if p == css.PROP_TRANSFORM {
+        let ex = pool.extraAt(d.u32Val)
+        rare.translateX = ex.f1; rare.translateY = ex.f2
+        rare.translateXPct = ex.f6; rare.translateYPct = float(d.i32Val2()) / 1000.0f
+        rare.scaleX = ex.f3; rare.scaleY = ex.f4; rare.rotateDeg = ex.f5
+        rareDirty = true
+    } else if p == css.PROP_BOX_SHADOW {
+        rare.hasShadow = d.u32Val2 != u32(0)
+        rare.shadowRgba = d.u32Val
+        rareDirty = true
+    } else if p == css.PROP_COLOR_SCHEME {
+        st.colorScheme = byte(d.u32Val)
+    } else if p == css.PROP_ORDER {
+        rare.order = d.i32Val()
+        rareDirty = true
+    }
+}
+
+fn isEffectiveDark(st: &ComputedStyle, env: MediaEnv): bool {
+    if st.colorScheme == css.COLOR_SCHEME_DARK { return true }
+    if st.colorScheme == css.COLOR_SCHEME_LIGHT { return false }
+    return env.darkMode
+}
+
+fn isPass1Prop(propId: u16): bool {
+    return propId == css.PROP_FONT_SIZE || propId == css.PROP_COLOR_SCHEME
+}
+
+fn applyExpandedDecls(
+    expanded: &css.DeclList, onlyPass1: bool, origPropId: u16, origRaw: &str,
+    st: mut &ComputedStyle, rare: mut &RareStyle, rareDirty: mut &bool,
+    parentSt: &ComputedStyle, parentRare: &RareStyle, tbl: mut &StyleTable,
+    rootPx: float, env: MediaEnv
+) {
+    if len(expanded.decls) == 0 && !onlyPass1 {
+        // Preserve unresolvable var() inside calc() without clobbering prior width (tested by test_css_cascade)
+        let isCalcWidth = origPropId == css.PROP_WIDTH && len(origRaw) >= 5 &&
+                          lowerB(strByte(origRaw, 0)) == 'c' && lowerB(strByte(origRaw, 1)) == 'a'
+        if !isCalcWidth {
+            if isInheritedProp(origPropId) { applyCopyProp(mut &st, mut &rare, mut &rareDirty, parentSt, parentRare, origPropId) }
+            else { let initSt = initialStyle(); let initRare = defaultRareStyle(); applyCopyProp(mut &st, mut &rare, mut &rareDirty, &initSt, &initRare, origPropId) }
+        }
+        return
+    }
+    for ei in 0..len(expanded.decls) {
+        let ed = &expanded.decls[ei]
+        if isPass1Prop(ed.propId) == onlyPass1 {
+            applySingleDecl(mut &st, mut &rare, mut &rareDirty, parentSt, parentRare, mut &tbl, ed, &expanded.pool, st.fontSizePx, rootPx, env)
+        }
+    }
+}
+
+fn applyDeclSlicePass(
+    decls: &[css.Decl], pool: &css.DeclPool, wantImp: bool, onlyFontSize: bool, ruleCacheId: u32,
+    st: mut &ComputedStyle, rare: mut &RareStyle, rareDirty: mut &bool,
+    parentSt: &ComputedStyle, parentRare: &RareStyle, tbl: mut &StyleTable,
+    scopes: &[VarScope], varScopeId: i32, varCache: mut &FastMap[u64, css.DeclList],
+    rootPx: float, env: MediaEnv
+) {
+    for di in 0..len(decls) {
+        let d = &decls[di]
+        if d.important != wantImp || d.propId == css.PROP_CUSTOM { continue }
+        if d.valKind == css.VAL_VAR {
+            if onlyFontSize && !isPass1Prop(d.propId) && d.propId != css.PROP_UNKNOWN { continue }
+            let dark = isEffectiveDark(st, env)
+            let canCache = ruleCacheId > u32(0) && ruleCacheId < u32(0x1000000) && di < 4096
+            let cKey = (if dark { u64(1) << 63 } else { u64(0) }) | (u64(varScopeId) << 36) | (u64(ruleCacheId) << 12) | u64(di & 0xfff)
+            let rawVarVal = pool.strAt(d.u32Val2)
+            if canCache {
+                match varCache.find(&cKey) {
+                    Some(cached) {
+                        applyExpandedDecls(cached, onlyFontSize, d.propId, rawVarVal, mut &st, mut &rare, mut &rareDirty, parentSt, parentRare, mut &tbl, rootPx, env)
+                        continue
+                    }
+                    None { }
+                }
+            }
+            let res = resolveVarCalls(rawVarVal, scopes, varScopeId)
+            let rawFinal = if res.valid { css.resolveLightDarkCalls(&res.text, dark) } else { "" }
+            let rbs = strToBytes(&rawFinal)
+            let finalTxt = trimAsciiBytes(&rbs, 0, len(rbs))
+            let expanded = if res.valid && len(&finalTxt) > 0 { css.parsePropertyDecls(pool.strAt(d.u32Val), &finalTxt, d.important) } else { css.DeclList{decls: [], pool: css.newDeclPool()} }
+            applyExpandedDecls(&expanded, onlyFontSize, d.propId, rawVarVal, mut &st, mut &rare, mut &rareDirty, parentSt, parentRare, mut &tbl, rootPx, env)
+            if canCache { varCache.put(cKey, expanded) }
+        } else if isPass1Prop(d.propId) == onlyFontSize {
+            applySingleDecl(mut &st, mut &rare, mut &rareDirty, parentSt, parentRare, mut &tbl, d, pool, st.fontSizePx, rootPx, env)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- HTML5 Presentational Hints
+
+fn parseHtmlColor(raw: &str): Option[u32] {
+    let bs = strToBytes(raw)
+    var s = 0
+    var e = len(bs)
+    while s < e && isWs(bs[s]) { s += 1 }
+    while e > s && isWs(bs[e - 1]) { e -= 1 }
+    if e <= s { return None }
+    let trimmed = strFromBytes(&bs[s..e])
+    match css.parseColor(&trimmed) {
+        Some(c) { return Some(c) }
+        None {}
+    }
+    // Legacy HTML bare 6-digit or 3-digit hex without leading '#'
+    let n = e - s
+    if n == 6 || n == 3 {
+        let prefixed = "#" + trimmed
+        return css.parseColor(&prefixed)
+    }
+    return None
+}
+
+fn parseHtmlDim(raw: &str): Option[LenVal] {
+    let bs = strToBytes(raw)
+    var s = 0
+    var e = len(bs)
+    while s < e && isWs(bs[s]) { s += 1 }
+    while e > s && isWs(bs[e - 1]) { e -= 1 }
+    if e <= s { return None }
+    var isPct = false
+    if bs[e - 1] == '%' {
+        isPct = true
+        e -= 1
+    } else if e - s >= 2 && lowerB(bs[e - 2]) == 'p' && lowerB(bs[e - 1]) == 'x' {
+        e -= 2
+    }
+    while e > s && isWs(bs[e - 1]) { e -= 1 }
+    if e <= s { return None }
+    let numStr = strFromBytes(&bs[s..e])
+    match math.parse(&numStr) {
+        Some(v) {
+            if v < 0.0f { return None }
+            return Some(if isPct { lenPct(v) } else { lenPx(v) })
+        }
+        None { return None }
+    }
+}
+
+fn isDimAttrTag(tag: u16): bool {
+    return tag == dom.TAG_TABLE || tag == dom.TAG_TD || tag == dom.TAG_TH ||
+           tag == dom.TAG_IMG || tag == dom.TAG_SVG || tag == dom.TAG_CANVAS
+}
+
+fn applyPresentationalHints(a: &dom.DomArena, nid: u32, tag: u16, tableCellPad: float, st: mut &ComputedStyle) {
+    if tableCellPad >= 0.0f && (tag == dom.TAG_TD || tag == dom.TAG_TH) {
+        let p = lenPx(tableCellPad)
+        st.paddingT = p
+        st.paddingR = p
+        st.paddingB = p
+        st.paddingL = p
+    }
+    var attr = a.nodes[int(nid)].textOrAttr
+    while attr != dom.NONE_ATTR {
+        let aid = a.attrs[int(attr)].nameId
+        let sl = a.attrs[int(attr)].val
+        if sl.len > u32(0) {
+            if aid == dom.ATTR_WIDTH && isDimAttrTag(tag) {
+                let raw = a.sliceToStr(sl)
+                match parseHtmlDim(&raw) {
+                    Some(lv) { st.width = lv }
+                    None {}
+                }
+            } else if aid == dom.ATTR_HEIGHT && isDimAttrTag(tag) {
+                let raw = a.sliceToStr(sl)
+                match parseHtmlDim(&raw) {
+                    Some(lv) { st.height = lv }
+                    None {}
+                }
+            } else if aid >= dom.ATTR_CUSTOM {
+                let an = a.attrName(aid)
+                if an == "bgcolor" {
+                    let raw = a.sliceToStr(sl)
+                    match parseHtmlColor(&raw) {
+                        Some(c) { st.bgRgba = c }
+                        None {}
+                    }
+                } else if an == "color" && tag == dom.TAG_FONT {
+                    let raw = a.sliceToStr(sl)
+                    match parseHtmlColor(&raw) {
+                        Some(c) { st.colorRgba = c }
+                        None {}
+                    }
+                } else if an == "align" {
+                    let raw = a.sliceToStr(sl)
+                    let bs = strToBytes(&raw)
+                    var s = 0
+                    var e = len(bs)
+                    while s < e && isWs(bs[s]) { s += 1 }
+                    while e > s && isWs(bs[e - 1]) { e -= 1 }
+                    var lowB: []byte = withCapacity(e - s)
+                    for bi in s..e { append(mut &lowB, lowerB(bs[bi])) }
+                    let al = strFromBytes(&lowB)
+                    if al == "center" || al == "middle" {
+                        st.textAlign = css.ALIGN_CENTER
+                        if tag == dom.TAG_TABLE {
+                            st.marginL = lenAuto()
+                            st.marginR = lenAuto()
+                        }
+                    } else if al == "right" {
+                        st.textAlign = css.ALIGN_RIGHT
+                        if tag == dom.TAG_TABLE {
+                            st.marginL = lenAuto()
+                        }
+                    } else if al == "left" {
+                        st.textAlign = css.ALIGN_LEFT
+                    } else if al == "justify" {
+                        st.textAlign = css.ALIGN_JUSTIFY
+                    }
+                }
+            }
+        }
+        attr = a.attrs[int(attr)].nextAttr
+    }
+}
+
+// ---------------------------------------------------------------- Full Tree Cascade Driver
+
+type WalkItem = value record {
+    nodeId:       u32
+    parentSty:    u16
+    varScopeId:   i32
+    tableCellPad: float
+}
+
+var UA_STYLESHEET_CACHE: once css.Stylesheet
+var EMPTY_USER_SHEET_CACHE: once css.Stylesheet
+
+fn cachedUaStylesheet(): &css.Stylesheet {
+    return UA_STYLESHEET_CACHE.getOrSet(fn(): css.Stylesheet {
+        return css.parseStylesheet(UA_CSS, css.ORIGIN_UA)
+    })
+}
+
+fn emptyUserStylesheet(): &css.Stylesheet {
+    return EMPTY_USER_SHEET_CACHE.getOrSet(fn(): css.Stylesheet {
+        return css.parseStylesheet("", css.ORIGIN_USER)
+    })
+}
+
+pub fn computeStyles(a: mut &dom.DomArena, sheets: &[css.Stylesheet], env: MediaEnv): StyleTable {
+    return computeStylesWithUserSheet(a, sheets, emptyUserStylesheet(), env)
+}
+
+pub fn computeStylesWithUserSheet(a: mut &dom.DomArena, sheets: &[css.Stylesheet], userSheet: &css.Stylesheet, env: MediaEnv): StyleTable {
+    var tbl = newStyleTable()
+    let nNodes = len(a.nodes)
+    if nNodes <= 1 { return tbl }
+
+    let uaSheet = cachedUaStylesheet()
+    let hasFocus = a.focusedNodeId != dom.NONE_NODE
+    let ix = buildRuleIndex(uaSheet, userSheet, sheets, env, hasFocus)
+
+    // Collect & deduplicate shadow-scoped <style> sheets (identical shadow CSS parses once!)
+    var shadowBundles: []ShadowStyleBundle = []
+    var shadowTextMap: SecureMap[str, int] = newSecureMap()
+    var shadowScopeToBundle: FastMap[u32, int] = newFastMap()
+    var shadowScopeToHost: FastMap[u32, u32] = newFastMap()
+    var shadowHostToBundle: FastMap[u32, int] = newFastMap()
+    for ni in 1..nNodes {
+        if (a.nodes[ni].flags & dom.FLAG_HAS_SHADOW) != u16(0) {
+            let hId = u32(ni)
+            let sr = a.getShadowRoot(hId)
+            if sr == dom.NONE_NODE { continue }
+            let srScope = u32(a.nodes[int(sr)].treeScopeId)
+            shadowScopeToHost.put(srScope, hId)
+            var parts: []str = []
+            var totalBytes = 0
+            collectShadowStylePartsRec(a, sr, mut &parts, mut &totalBytes, 0)
+            if len(parts) == 0 { continue }
+            let cssText = joinShadowCssParts(&parts, totalBytes)
+            var bIdx = -1
+            match shadowTextMap.get(&cssText) {
+                Some(ex) { bIdx = ex }
+                None {
+                    if len(shadowBundles) >= MAX_SHADOW_BUNDLES { continue }
+                    bIdx = len(shadowBundles)
+                    append(mut &shadowBundles, buildShadowBundle(&cssText, env, hasFocus))
+                    shadowTextMap.put(cssText, bIdx)
+                }
+            }
+            shadowScopeToBundle.put(srScope, bIdx)
+            shadowHostToBundle.put(hId, bIdx)
+        }
+    }
+
+    var varScopes: []VarScope = [VarScope{parent: i32(-1), vars: newFastMap[str, str]()}]
+    var nodeVarScopes: []i32 = array(nNodes, i32(0))
+    var varCache: FastMap[u64, css.DeclList] = newFastMap()
+    var cache = newCascadeCache(a, nNodes)
+    var matched: []MatchedRule = withCapacity(32)
+    var stack: []WalkItem = withCapacity(128)
+
+    // Find top-level roots (nodes with parent == NONE_NODE)
+    for ni in 1..nNodes {
+        if a.nodes[ni].parent == dom.NONE_NODE {
+            append(mut &stack, WalkItem{nodeId: u32(ni), parentSty: u16(0), varScopeId: i32(0), tableCellPad: -1.0f})
+        }
+    }
+
+    var rootFontPx = 16.0f
+    var seenRootElem = false
+
+    while len(stack) > 0 {
+        let item = pop(mut &stack)
+        let nid = item.nodeId
+        let tag = a.nodes[int(nid)].tagOrKind
+
+        if tag < dom.TAG_FIRST {
+            // Document / ShadowRoot / Text / Comment
+            a.nodes[int(nid)].styleId = item.parentSty
+            a.nodes[int(nid)].flags = a.nodes[int(nid)].flags & (~dom.FLAG_DIRTY_STYLE)
+            if tag == dom.KIND_DOCUMENT || tag == dom.KIND_SHADOW_ROOT {
+                // Push children in reverse order so preorder visits firstChild first
+                var ch = a.lastChild[int(nid)]
+                while ch != dom.NONE_NODE {
+                    append(mut &stack, WalkItem{nodeId: ch, parentSty: item.parentSty, varScopeId: item.varScopeId, tableCellPad: item.tableCellPad})
+                    ch = a.nodes[int(ch)].prevSibling
+                }
+            }
+            continue
+        }
+
+        // Ensure bloom64 is populated lazily if caller skipped propagateBloom
+        let pId = a.nodes[int(nid)].parent
+        let pBloom = if pId != dom.NONE_NODE && a.nodes[int(pId)].tagOrKind != dom.KIND_SHADOW_ROOT {
+            a.nodes[int(pId)].bloom64
+        } else {
+            u64(0)
+        }
+        if a.nodes[int(nid)].bloom64 == u64(0) {
+            a.nodes[int(nid)].bloom64 = pBloom | a.selfBloom(nid)
+        }
+        let pBloomInt = u64BitsToInt(pBloom)
+        let nodeScope = a.nodes[int(nid)].treeScopeId
+
+        let pBloom2 = if pId != dom.NONE_NODE && a.nodes[int(pId)].tagOrKind != dom.KIND_SHADOW_ROOT {
+            cache.ancBloom2[int(pId)]
+        } else {
+            u64(0)
+        }
+        var selfBloom2 = u64(0)
+
+        // Single pass over attributes: populate CascadeCache (id + classes via bulk sliceToStr),
+        // and note inline style / presentational hints BEFORE selector matching!
+        var hasId = false
+        var nodeIdH = u32(0)
+        var hasInlineStyle = false
+        var inlineStyleSlice = dom.emptySlice()
+        var hasPresAttr = false
+        var childCellPad = if tag == dom.TAG_TABLE { -1.0f } else { item.tableCellPad }
+        var attr = a.nodes[int(nid)].textOrAttr
+        while attr != dom.NONE_ATTR {
+            let aid = a.attrs[int(attr)].nameId
+            if aid == dom.ATTR_ID {
+                let sl = a.attrs[int(attr)].val
+                if sl.len > u32(0) {
+                    let idStr = a.sliceToStr(sl)
+                    nodeIdH = css.hashStr32(&idStr)
+                    cache.idHash[int(nid)] = nodeIdH
+                    cache.idNames.put(nid, idStr)
+                    selfBloom2 |= bloom2Bit(nodeIdH)
+                    hasId = true
+                }
+            } else if aid == dom.ATTR_CLASS {
+                let sl = a.attrs[int(attr)].val
+                if sl.len > u32(0) {
+                    let clsStr = a.sliceToStr(sl)
+                    let slen = len(&clsStr)
+                    let cStart = u32(len(cache.classHashes))
+                    var ci = 0
+                    while ci < slen {
+                        while ci < slen && isWs(strByte(&clsStr, ci)) { ci += 1 }
+                        let s0 = ci
+                        var chHash = u32(2166136261)
+                        while ci < slen && !isWs(strByte(&clsStr, ci)) {
+                            chHash = (chHash ^ u32(strByte(&clsStr, ci))) *% u32(16777619)
+                            ci += 1
+                        }
+                        if ci > s0 {
+                            append(mut &cache.classHashes, chHash)
+                            append(mut &cache.classNames, clsStr[s0..ci].clone())
+                            selfBloom2 |= bloom2Bit(chHash)
+                        }
+                    }
+                    let cCnt = len(cache.classHashes) - int(cStart)
+                    if cCnt > 0 {
+                        cache.classOff[int(nid)] = cStart
+                        cache.classCnt[int(nid)] = u16(if cCnt > 65535 { 65535 } else { cCnt })
+                    }
+                }
+            } else if aid == dom.ATTR_STYLE {
+                let sl = a.attrs[int(attr)].val
+                if sl.len > u32(0) {
+                    hasInlineStyle = true
+                    inlineStyleSlice = sl
+                }
+            } else if (aid == dom.ATTR_WIDTH || aid == dom.ATTR_HEIGHT) && isDimAttrTag(tag) {
+                hasPresAttr = true
+            } else if aid >= dom.ATTR_CUSTOM {
+                hasPresAttr = true
+                if tag == dom.TAG_TABLE {
+                    let an = a.attrName(aid)
+                    if an == "cellpadding" {
+                        let cpStr = a.sliceToStr(a.attrs[int(attr)].val)
+                        match parseHtmlDim(&cpStr) {
+                            Some(lv) { if lv.kind == LEN_PX { childCellPad = lv.px() } }
+                            None {}
+                        }
+                    }
+                }
+            }
+            attr = a.attrs[int(attr)].nextAttr
+        }
+        cache.ancBloom2[int(nid)] = pBloom2 | selfBloom2
+
+        // Collect candidate rules from tag, id, class, parent-class-child, and universal buckets
+        var matchedLen = 0
+        let nodeScope32 = u32(nodeScope)
+        let srHostForNode = if nodeScope > u16(0) { shadowScopeToHost.getOr(&nodeScope32, dom.NONE_NODE) } else { dom.NONE_NODE }
+        matchIndexBuckets(a, &cache, nid, tag, pId, nodeScope, pBloomInt, pBloom2, hasId, nodeIdH,
+                          &ix, uaSheet, userSheet, sheets, i32(-1), uaSheet, srHostForNode, mut &matched, mut &matchedLen, mut &tbl.stats)
+
+        // Shadow-scoped author rules for elements inside a ShadowRoot
+        if nodeScope > u16(0) && len(shadowBundles) > 0 {
+            match shadowScopeToBundle.get(&nodeScope32) {
+                Some(bIdx) {
+                    let sb = &shadowBundles[bIdx]
+                    matchIndexBuckets(a, &cache, nid, tag, pId, nodeScope, pBloomInt, pBloom2, hasId, nodeIdH,
+                                      &sb.innerIx, uaSheet, userSheet, sheets, i32(bIdx), &sb.sheet, srHostForNode, mut &matched, mut &matchedLen, mut &tbl.stats)
+                }
+                None { }
+            }
+        }
+
+        // Shadow :host / :host(...) rules targeting this shadow host
+        if (a.nodes[int(nid)].flags & dom.FLAG_HAS_SHADOW) != u16(0) && len(shadowBundles) > 0 {
+            match shadowHostToBundle.get(&nid) {
+                Some(bIdx) {
+                    let sb = &shadowBundles[bIdx]
+                    for hi in 0..len(sb.hostRules) {
+                        let rIdx = sb.hostRules[hi]
+                        let ir = sb.innerIx.rules[int(rIdx)]
+                        let sel = &sb.sheet.rules[int(ir.ruleIdx)].selectors[int(ir.selIdx)]
+                        if matchesFromCompoundCached(a, &cache, nid, sel, 0, nid) {
+                            pushMatched(mut &matched, mut &matchedLen, ir, rIdx, i32(bIdx), true)
+                        }
+                    }
+                }
+                None { }
+            }
+        }
+
+        // Shadow ::slotted(...) rules targeting direct light-DOM children assigned to a <slot>
+        if pId != dom.NONE_NODE && (a.nodes[int(pId)].flags & dom.FLAG_HAS_SHADOW) != u16(0) && len(shadowBundles) > 0 {
+            match shadowHostToBundle.get(&pId) {
+                Some(bIdx) {
+                    let sb = &shadowBundles[bIdx]
+                    if len(sb.slottedRules) > 0 {
+                        let slotId = dom.findSlotForChild(a, pId, nid)
+                        if slotId != dom.NONE_NODE {
+                            for si in 0..len(sb.slottedRules) {
+                                let rIdx = sb.slottedRules[si]
+                                let ir = sb.innerIx.rules[int(rIdx)]
+                                let sel = &sb.sheet.rules[int(ir.ruleIdx)].selectors[int(ir.selIdx)]
+                                if matchesSlottedSelector(a, &cache, nid, slotId, pId, sel) {
+                                    pushMatched(mut &matched, mut &matchedLen, ir, rIdx, i32(bIdx), true)
+                                }
+                            }
+                        }
+                    }
+                }
+                None { }
+            }
+        }
+
+        if matchedLen > 1 { sortMatched(mut &matched, matchedLen) }
+
+        // Parse inline style only when present
+        var inlineStyle = css.DeclList{decls: [], pool: css.newDeclPool()}
+        var inlineHasCustom = false
+        var inlineHasImp = false
+        if hasInlineStyle {
+            let sStr = a.sliceToStr(inlineStyleSlice)
+            inlineStyle = css.parseInlineStyle(&sStr)
+            for ii in 0..len(inlineStyle.decls) {
+                if inlineStyle.decls[ii].propId == css.PROP_CUSTOM { inlineHasCustom = true }
+                if inlineStyle.decls[ii].important { inlineHasImp = true }
+            }
+        }
+
+        // Check if any matched rule declares custom properties, !important, or font-size
+        var anyCustom = inlineHasCustom
+        var anyImp = inlineHasImp
+        var anyLayeredImp = false
+        var anyFontSize = hasInlineStyle
+        for mi in 0..matchedLen {
+            let ir = getMatchedIndexedRule(&ix, &shadowBundles, matched[mi])
+            if ir.hasCustom { anyCustom = true }
+            if ir.hasImp {
+                anyImp = true
+                if ir.layerRank < UNLAYERED_LAYER_RANK { anyLayeredImp = true }
+            }
+            if ir.hasFontSize { anyFontSize = true }
+        }
+        let impOrder: []int = if anyLayeredImp { buildImpLayerOrder(&matched, matchedLen, &ix, &shadowBundles) } else { [] }
+
+        // Allocate child VarScope ONLY if this node declares at least one --var!
+        var curVarScope = item.varScopeId
+        if anyCustom {
+            var vm = newFastMap[str, str]()
+            for mi in 0..matchedLen {
+                let ir = getMatchedIndexedRule(&ix, &shadowBundles, matched[mi])
+                if !ir.hasCustom { continue }
+                let sh = getMatchedSheet(uaSheet, userSheet, sheets, &shadowBundles, matched[mi], ir)
+                let decls = &sh.rules[int(ir.ruleIdx)].decls
+                for di in 0..len(decls) {
+                    if decls[di].propId == css.PROP_CUSTOM && !decls[di].important {
+                        vm.put(sh.pool.strAt(decls[di].u32Val).clone(), sh.pool.strAt(decls[di].u32Val2).clone())
+                    }
+                }
+            }
+            if inlineHasCustom {
+                for di in 0..len(inlineStyle.decls) {
+                    if inlineStyle.decls[di].propId == css.PROP_CUSTOM && !inlineStyle.decls[di].important {
+                        vm.put(inlineStyle.pool.strAt(inlineStyle.decls[di].u32Val).clone(), inlineStyle.pool.strAt(inlineStyle.decls[di].u32Val2).clone())
+                    }
+                }
+            }
+            if anyImp {
+                // CSS Cascading 5 §6.1 !important order: Outer Author (reversed layers) -> Outer Inline -> Inner Shadow Author -> User -> UA
+                for ki in 0..matchedLen {
+                    let mi = if len(impOrder) > 0 { impOrder[ki] } else { ki }
+                    let m = matched[mi]
+                    let ir = getMatchedIndexedRule(&ix, &shadowBundles, m)
+                    if !ir.hasCustom || !ir.hasImp || ir.origin != css.ORIGIN_AUTHOR || m.isInnerCtx { continue }
+                    let sh = getMatchedSheet(uaSheet, userSheet, sheets, &shadowBundles, m, ir)
+                    let decls = &sh.rules[int(ir.ruleIdx)].decls
+                    for di in 0..len(decls) {
+                        if decls[di].propId == css.PROP_CUSTOM && decls[di].important {
+                            vm.put(sh.pool.strAt(decls[di].u32Val).clone(), sh.pool.strAt(decls[di].u32Val2).clone())
+                        }
+                    }
+                }
+                if inlineHasCustom && inlineHasImp {
+                    for di in 0..len(inlineStyle.decls) {
+                        if inlineStyle.decls[di].propId == css.PROP_CUSTOM && inlineStyle.decls[di].important {
+                            vm.put(inlineStyle.pool.strAt(inlineStyle.decls[di].u32Val).clone(), inlineStyle.pool.strAt(inlineStyle.decls[di].u32Val2).clone())
+                        }
+                    }
+                }
+                for ki in 0..matchedLen {
+                    let mi = if len(impOrder) > 0 { impOrder[ki] } else { ki }
+                    let m = matched[mi]
+                    let ir = getMatchedIndexedRule(&ix, &shadowBundles, m)
+                    if !ir.hasCustom || !ir.hasImp || ir.origin != css.ORIGIN_AUTHOR || !m.isInnerCtx { continue }
+                    let sh = getMatchedSheet(uaSheet, userSheet, sheets, &shadowBundles, m, ir)
+                    let decls = &sh.rules[int(ir.ruleIdx)].decls
+                    for di in 0..len(decls) {
+                        if decls[di].propId == css.PROP_CUSTOM && decls[di].important {
+                            vm.put(sh.pool.strAt(decls[di].u32Val).clone(), sh.pool.strAt(decls[di].u32Val2).clone())
+                        }
+                    }
+                }
+                for ki in 0..matchedLen {
+                    let mi = if len(impOrder) > 0 { impOrder[ki] } else { ki }
+                    let m = matched[mi]
+                    let ir = getMatchedIndexedRule(&ix, &shadowBundles, m)
+                    if !ir.hasCustom || !ir.hasImp || ir.origin != css.ORIGIN_USER { continue }
+                    let sh = getMatchedSheet(uaSheet, userSheet, sheets, &shadowBundles, m, ir)
+                    let decls = &sh.rules[int(ir.ruleIdx)].decls
+                    for di in 0..len(decls) {
+                        if decls[di].propId == css.PROP_CUSTOM && decls[di].important {
+                            vm.put(sh.pool.strAt(decls[di].u32Val).clone(), sh.pool.strAt(decls[di].u32Val2).clone())
+                        }
+                    }
+                }
+                for ki in 0..matchedLen {
+                    let mi = if len(impOrder) > 0 { impOrder[ki] } else { ki }
+                    let m = matched[mi]
+                    let ir = getMatchedIndexedRule(&ix, &shadowBundles, m)
+                    if !ir.hasCustom || !ir.hasImp || ir.origin != css.ORIGIN_UA { continue }
+                    let sh = getMatchedSheet(uaSheet, userSheet, sheets, &shadowBundles, m, ir)
+                    let decls = &sh.rules[int(ir.ruleIdx)].decls
+                    for di in 0..len(decls) {
+                        if decls[di].propId == css.PROP_CUSTOM && decls[di].important {
+                            vm.put(sh.pool.strAt(decls[di].u32Val).clone(), sh.pool.strAt(decls[di].u32Val2).clone())
+                        }
+                    }
+                }
+            }
+            curVarScope = i32(len(varScopes))
+            append(mut &varScopes, VarScope{parent: item.varScopeId, vars: vm})
+        }
+
+        // Cascade normal + !important declarations (font-size first for accurate em resolution)
+        let parentSt = tbl.styles[int(item.parentSty)]
+        let parentRare = tbl.rareStyles[int(parentSt.rareIdx)]
+        var st = inheritFromParent(&parentSt)
+        var rare = defaultRareStyle()
+        var rareDirty = false
+
+        // Pass 1a: normal font-size (skipped completely when no matched rule sets font-size!)
+        if anyFontSize {
+            for mi in 0..matchedLen {
+                let m = matched[mi]
+                let ir = getMatchedIndexedRule(&ix, &shadowBundles, m)
+                if !ir.hasFontSize { continue }
+                let sh = getMatchedSheet(uaSheet, userSheet, sheets, &shadowBundles, m, ir)
+                applyDeclSlicePass(&sh.rules[int(ir.ruleIdx)].decls, &sh.pool, false, true, makeRuleCacheId(m), mut &st, mut &rare, mut &rareDirty, &parentSt, &parentRare, mut &tbl, &varScopes, curVarScope, mut &varCache, rootFontPx, env)
+            }
+            if hasInlineStyle {
+                applyDeclSlicePass(&inlineStyle.decls, &inlineStyle.pool, false, true, u32(0), mut &st, mut &rare, mut &rareDirty, &parentSt, &parentRare, mut &tbl, &varScopes, curVarScope, mut &varCache, rootFontPx, env)
+            }
+            // Pass 1b: !important font-size (Outer Author -> Outer Inline -> Inner Shadow Author -> User -> UA)
+            if anyImp {
+                for ki in 0..matchedLen {
+                    let mi = if len(impOrder) > 0 { impOrder[ki] } else { ki }
+                    let m = matched[mi]
+                    let ir = getMatchedIndexedRule(&ix, &shadowBundles, m)
+                    if ir.hasImp && ir.hasFontSize && ir.origin == css.ORIGIN_AUTHOR && !m.isInnerCtx {
+                        let sh = getMatchedSheet(uaSheet, userSheet, sheets, &shadowBundles, m, ir)
+                        applyDeclSlicePass(&sh.rules[int(ir.ruleIdx)].decls, &sh.pool, true, true, makeRuleCacheId(m), mut &st, mut &rare, mut &rareDirty, &parentSt, &parentRare, mut &tbl, &varScopes, curVarScope, mut &varCache, rootFontPx, env)
+                    }
+                }
+                if inlineHasImp {
+                    applyDeclSlicePass(&inlineStyle.decls, &inlineStyle.pool, true, true, u32(0), mut &st, mut &rare, mut &rareDirty, &parentSt, &parentRare, mut &tbl, &varScopes, curVarScope, mut &varCache, rootFontPx, env)
+                }
+                for ki in 0..matchedLen {
+                    let mi = if len(impOrder) > 0 { impOrder[ki] } else { ki }
+                    let m = matched[mi]
+                    let ir = getMatchedIndexedRule(&ix, &shadowBundles, m)
+                    if ir.hasImp && ir.hasFontSize && ir.origin == css.ORIGIN_AUTHOR && m.isInnerCtx {
+                        let sh = getMatchedSheet(uaSheet, userSheet, sheets, &shadowBundles, m, ir)
+                        applyDeclSlicePass(&sh.rules[int(ir.ruleIdx)].decls, &sh.pool, true, true, makeRuleCacheId(m), mut &st, mut &rare, mut &rareDirty, &parentSt, &parentRare, mut &tbl, &varScopes, curVarScope, mut &varCache, rootFontPx, env)
+                    }
+                }
+                for ki in 0..matchedLen {
+                    let mi = if len(impOrder) > 0 { impOrder[ki] } else { ki }
+                    let m = matched[mi]
+                    let ir = getMatchedIndexedRule(&ix, &shadowBundles, m)
+                    if ir.hasImp && ir.hasFontSize && ir.origin == css.ORIGIN_USER {
+                        let sh = getMatchedSheet(uaSheet, userSheet, sheets, &shadowBundles, m, ir)
+                        applyDeclSlicePass(&sh.rules[int(ir.ruleIdx)].decls, &sh.pool, true, true, makeRuleCacheId(m), mut &st, mut &rare, mut &rareDirty, &parentSt, &parentRare, mut &tbl, &varScopes, curVarScope, mut &varCache, rootFontPx, env)
+                    }
+                }
+                for ki in 0..matchedLen {
+                    let mi = if len(impOrder) > 0 { impOrder[ki] } else { ki }
+                    let m = matched[mi]
+                    let ir = getMatchedIndexedRule(&ix, &shadowBundles, m)
+                    if ir.hasImp && ir.hasFontSize && ir.origin == css.ORIGIN_UA {
+                        let sh = getMatchedSheet(uaSheet, userSheet, sheets, &shadowBundles, m, ir)
+                        applyDeclSlicePass(&sh.rules[int(ir.ruleIdx)].decls, &sh.pool, true, true, makeRuleCacheId(m), mut &st, mut &rare, mut &rareDirty, &parentSt, &parentRare, mut &tbl, &varScopes, curVarScope, mut &varCache, rootFontPx, env)
+                    }
+                }
+            }
+        }
+
+        if !seenRootElem && (tag == dom.TAG_HTML || pId == dom.NONE_NODE || a.nodes[int(pId)].tagOrKind == dom.KIND_DOCUMENT) {
+            rootFontPx = st.fontSizePx
+            seenRootElem = true
+        }
+
+        // Pass 2a: normal non-font-size declarations (UA/User -> HTML5 presentational hints -> Shadow InnerCtx -> Author -> Inline)
+        let needPres = hasPresAttr || (item.tableCellPad >= 0.0f && (tag == dom.TAG_TD || tag == dom.TAG_TH))
+        var appliedPres = false
+        for mi in 0..matchedLen {
+            let m = matched[mi]
+            let ir = getMatchedIndexedRule(&ix, &shadowBundles, m)
+            if needPres && !appliedPres && ir.origin >= css.ORIGIN_AUTHOR {
+                applyPresentationalHints(a, nid, tag, item.tableCellPad, mut &st)
+                appliedPres = true
+            }
+            let sh = getMatchedSheet(uaSheet, userSheet, sheets, &shadowBundles, m, ir)
+            applyDeclSlicePass(&sh.rules[int(ir.ruleIdx)].decls, &sh.pool, false, false, makeRuleCacheId(m), mut &st, mut &rare, mut &rareDirty, &parentSt, &parentRare, mut &tbl, &varScopes, curVarScope, mut &varCache, rootFontPx, env)
+        }
+        if needPres && !appliedPres {
+            applyPresentationalHints(a, nid, tag, item.tableCellPad, mut &st)
+        }
+        if hasInlineStyle {
+            applyDeclSlicePass(&inlineStyle.decls, &inlineStyle.pool, false, false, u32(0), mut &st, mut &rare, mut &rareDirty, &parentSt, &parentRare, mut &tbl, &varScopes, curVarScope, mut &varCache, rootFontPx, env)
+        }
+        // Pass 2b: !important non-font-size declarations (Outer Author -> Outer Inline -> Inner Shadow Author -> User -> UA)
+        if anyImp {
+            for ki in 0..matchedLen {
+                let mi = if len(impOrder) > 0 { impOrder[ki] } else { ki }
+                let m = matched[mi]
+                let ir = getMatchedIndexedRule(&ix, &shadowBundles, m)
+                if ir.hasImp && ir.origin == css.ORIGIN_AUTHOR && !m.isInnerCtx {
+                    let sh = getMatchedSheet(uaSheet, userSheet, sheets, &shadowBundles, m, ir)
+                    applyDeclSlicePass(&sh.rules[int(ir.ruleIdx)].decls, &sh.pool, true, false, makeRuleCacheId(m), mut &st, mut &rare, mut &rareDirty, &parentSt, &parentRare, mut &tbl, &varScopes, curVarScope, mut &varCache, rootFontPx, env)
+                }
+            }
+            if inlineHasImp {
+                applyDeclSlicePass(&inlineStyle.decls, &inlineStyle.pool, true, false, u32(0), mut &st, mut &rare, mut &rareDirty, &parentSt, &parentRare, mut &tbl, &varScopes, curVarScope, mut &varCache, rootFontPx, env)
+            }
+            for ki in 0..matchedLen {
+                let mi = if len(impOrder) > 0 { impOrder[ki] } else { ki }
+                let m = matched[mi]
+                let ir = getMatchedIndexedRule(&ix, &shadowBundles, m)
+                if ir.hasImp && ir.origin == css.ORIGIN_AUTHOR && m.isInnerCtx {
+                    let sh = getMatchedSheet(uaSheet, userSheet, sheets, &shadowBundles, m, ir)
+                    applyDeclSlicePass(&sh.rules[int(ir.ruleIdx)].decls, &sh.pool, true, false, makeRuleCacheId(m), mut &st, mut &rare, mut &rareDirty, &parentSt, &parentRare, mut &tbl, &varScopes, curVarScope, mut &varCache, rootFontPx, env)
+                }
+            }
+            for ki in 0..matchedLen {
+                let mi = if len(impOrder) > 0 { impOrder[ki] } else { ki }
+                let m = matched[mi]
+                let ir = getMatchedIndexedRule(&ix, &shadowBundles, m)
+                if ir.hasImp && ir.origin == css.ORIGIN_USER {
+                    let sh = getMatchedSheet(uaSheet, userSheet, sheets, &shadowBundles, m, ir)
+                    applyDeclSlicePass(&sh.rules[int(ir.ruleIdx)].decls, &sh.pool, true, false, makeRuleCacheId(m), mut &st, mut &rare, mut &rareDirty, &parentSt, &parentRare, mut &tbl, &varScopes, curVarScope, mut &varCache, rootFontPx, env)
+                }
+            }
+            for ki in 0..matchedLen {
+                let mi = if len(impOrder) > 0 { impOrder[ki] } else { ki }
+                let m = matched[mi]
+                let ir = getMatchedIndexedRule(&ix, &shadowBundles, m)
+                if ir.hasImp && ir.origin == css.ORIGIN_UA {
+                    let sh = getMatchedSheet(uaSheet, userSheet, sheets, &shadowBundles, m, ir)
+                    applyDeclSlicePass(&sh.rules[int(ir.ruleIdx)].decls, &sh.pool, true, false, makeRuleCacheId(m), mut &st, mut &rare, mut &rareDirty, &parentSt, &parentRare, mut &tbl, &varScopes, curVarScope, mut &varCache, rootFontPx, env)
+                }
+            }
+        }
+
+        if len(ix.pseudoAspectRules) > 0 && rare.aspectRatio <= 0.0f {
+            let nScope = a.nodes[int(nid)].treeScopeId
+            for pi in 0..len(ix.pseudoAspectRules) {
+                let pr = ix.pseudoAspectRules[pi]
+                if pr.scopeId != SCOPE_ALL && pr.scopeId != nScope { continue }
+                let sh = if pr.sheetIdx == i32(-1) { uaSheet } else if pr.sheetIdx == i32(-2) { userSheet } else { &sheets[int(pr.sheetIdx)] }
+                let psel = &sh.rules[int(pr.ruleIdx)].selectors[int(pr.selIdx)]
+                if matchesPseudoElemOwner(a, nid, psel, dom.NONE_NODE) {
+                    rare.pseudoAspectRatio = pr.aspectRatio
+                    rareDirty = true
+                }
+            }
+        }
+        if len(ix.pseudoTextRules) > 0 && st.display != css.DISP_NONE {
+            let nScope = a.nodes[int(nid)].treeScopeId
+            for pi in 0..len(ix.pseudoTextRules) {
+                let pr = &ix.pseudoTextRules[pi]
+                if pr.scopeId != SCOPE_ALL && pr.scopeId != nScope { continue }
+                let sh = if pr.sheetIdx == i32(-1) { uaSheet } else if pr.sheetIdx == i32(-2) { userSheet } else { &sheets[int(pr.sheetIdx)] }
+                let psel = &sh.rules[int(pr.ruleIdx)].selectors[int(pr.selIdx)]
+                if matchesPseudoElemOwner(a, nid, psel, dom.NONE_NODE) {
+                    let pt = PseudoText{
+                        text: pr.text.clone(),
+                        opacity: pr.opacity,
+                        padL: resolvePseudoPadPx(pr.padLVal, pr.padLUnit, st.fontSizePx, rootFontPx, env),
+                        padR: resolvePseudoPadPx(pr.padRVal, pr.padRUnit, st.fontSizePx, rootFontPx, env),
+                        color: pr.color,
+                        hasCol: pr.hasCol
+                    }
+                    if pr.isAfter { tbl.afterTexts.put(nid, pt) }
+                    else { tbl.beforeTexts.put(nid, pt) }
+                }
+            }
+        }
+
+        if rareDirty {
+            st.rareIdx = tbl.internRare(&rare)
+        }
+        let sid = tbl.internStyle(&st)
+        a.nodes[int(nid)].styleId = sid
+        a.nodes[int(nid)].flags = a.nodes[int(nid)].flags & (~dom.FLAG_DIRTY_STYLE)
+        nodeVarScopes[int(nid)] = curVarScope
+
+        // Push light-DOM children first, then ShadowRoot second (LIFO pops ShadowRoot & <slot>s before light-DOM children so ::slotted cache is warm!)
+        var ch = a.lastChild[int(nid)]
+        while ch != dom.NONE_NODE {
+            append(mut &stack, WalkItem{nodeId: ch, parentSty: sid, varScopeId: curVarScope, tableCellPad: childCellPad})
+            ch = a.nodes[int(ch)].prevSibling
+        }
+        if (a.nodes[int(nid)].flags & dom.FLAG_HAS_SHADOW) != u16(0) {
+            let sr = a.getShadowRoot(nid)
+            if sr != dom.NONE_NODE {
+                append(mut &stack, WalkItem{nodeId: sr, parentSty: sid, varScopeId: curVarScope, tableCellPad: -1.0f})
+            }
+        }
+    }
+
+    tbl.varScopes = varScopes
+    tbl.nodeVarScopes = nodeVarScopes
+    return tbl
+}
+
+// ---------------------------------------------------------------- Canonical Computed-Style Serialization
+
+pub fn displayName(v: byte): str { return css.displayName(v) }
+pub fn positionName(v: byte): str { return css.positionName(v) }
+pub fn overflowName(v: byte): str { return css.overflowName(v) }
+
+pub fn formatFixedTrim(v: float, prec: int): str {
+    var s = math.fixed(v, prec)
+    while len(&s) > 1 && strByte(&s, len(&s) - 1) == byte('0') { s = s[0..(len(&s) - 1)].clone() }
+    if len(&s) > 1 && strByte(&s, len(&s) - 1) == byte('.') { s = s[0..(len(&s) - 1)].clone() }
+    return s
+}
+
+pub fn formatCssPx(px: float): str {
+    let r = float(int(px * 100.0f + (if px >= 0.0f { 0.5f } else { -0.5f }))) / 100.0f
+    let iv = int(r)
+    if float(iv) == r { return intToStr(iv) + "px" }
+    return formatFixedTrim(r, 2) + "px"
+}
+
+pub fn formatLenValCss(lv: LenVal): str {
+    if lv.kind == LEN_AUTO { return "auto" }
+    if lv.kind == LEN_NONE { return "none" }
+    if lv.kind == LEN_PCT { return math.fixed(lv.pct(), 0) + "%" }
+    return formatCssPx(lv.px())
+}
+
+pub fn formatFourEdges(tLv: LenVal, rLv: LenVal, bLv: LenVal, lLv: LenVal): str {
+    let t = formatLenValCss(tLv); let r = formatLenValCss(rLv)
+    let b = formatLenValCss(bLv); let l = formatLenValCss(lLv)
+    if t == r && r == b && b == l { return t }
+    if t == b && r == l { return t + " " + r }
+    if r == l { return t + " " + r + " " + b }
+    return t + " " + r + " " + b + " " + l
+}
+
+pub fn formatComputedProp(tbl: &StyleTable, st: &ComputedStyle, propKebab: &str): Option[str] {
+    let r = tbl.rare(st)
+    if propKebab == "color" { return Some(css.formatCssColor(st.colorRgba)) }
+    if propKebab == "background-color" { return Some(css.formatCssColor(st.bgRgba)) }
+    if propKebab == "border-color" { return Some(css.formatCssColor(st.borderRgba)) }
+    if propKebab == "border-top-color" { return Some(css.formatCssColor(st.borderTopRgba)) }
+    if propKebab == "border-right-color" { return Some(css.formatCssColor(st.borderRightRgba)) }
+    if propKebab == "border-bottom-color" { return Some(css.formatCssColor(st.borderBottomRgba)) }
+    if propKebab == "border-left-color" { return Some(css.formatCssColor(st.borderLeftRgba)) }
+    if propKebab == "display" { return Some(css.displayName(st.display)) }
+    if propKebab == "position" { return Some(css.positionName(st.position)) }
+    if propKebab == "visibility" { return Some(css.visibilityName(st.visibility)) }
+    if propKebab == "opacity" { return Some(if st.opacity == 1.0f { "1" } else if st.opacity == 0.0f { "0" } else { formatFixedTrim(st.opacity, 3) }) }
+    if propKebab == "z-index" { return Some(if st.zIndex == Z_INDEX_AUTO { "auto" } else { intToStr(int(st.zIndex)) }) }
+    if propKebab == "white-space" { return Some(css.whiteSpaceName(st.whiteSpace)) }
+    if propKebab == "text-transform" { return Some(css.textTransformName(st.textTransform)) }
+    if propKebab == "cursor" { return Some(css.cursorName(st.cursor)) }
+    if propKebab == "direction" { return Some(if st.directionRtl { "rtl" } else { "ltr" }) }
+    if propKebab == "flex-direction" { return Some(css.flexDirName(st.flexDir)) }
+    if propKebab == "flex-wrap" { return Some(css.flexWrapName(st.flexWrap)) }
+    if propKebab == "justify-content" { return Some(css.contentAlignName(st.justifyContent)) }
+    if propKebab == "align-content" { return Some(css.contentAlignName(st.alignContent)) }
+    if propKebab == "align-items" { return Some(css.itemAlignName(st.alignItems)) }
+    if propKebab == "justify-items" { return Some(css.itemAlignName(r.justifyItems)) }
+    if propKebab == "align-self" { return Some(css.selfAlignName(st.alignSelf)) }
+    if propKebab == "justify-self" { return Some(css.selfAlignName(r.justifySelf)) }
+    if propKebab == "grid-auto-flow" { return Some(css.gridAutoFlowName(r.gridAutoFlow)) }
+    if propKebab == "flex" {
+        return Some(formatFixedTrim(st.flexGrow, 4) + " " + formatFixedTrim(st.flexShrink, 4) + " " + formatLenValCss(st.flexBasis))
+    }
+    if propKebab == "order" { return Some(intToStr(int(r.order))) }
+    if propKebab == "grid-column-start" { return Some(if r.gridColStart != i32(0) { intToStr(int(r.gridColStart)) } else { "auto" }) }
+    if propKebab == "grid-column-end" { return Some(if r.gridColEnd != i32(0) { intToStr(int(r.gridColEnd)) } else if r.gridColSpan > i32(1) { "span " + intToStr(int(r.gridColSpan)) } else { "auto" }) }
+    if propKebab == "grid-row-start" { return Some(if r.gridRowStart != i32(0) { intToStr(int(r.gridRowStart)) } else { "auto" }) }
+    if propKebab == "grid-row-end" { return Some(if r.gridRowEnd != i32(0) { intToStr(int(r.gridRowEnd)) } else if r.gridRowSpan > i32(1) { "span " + intToStr(int(r.gridRowSpan)) } else { "auto" }) }
+    if propKebab == "font-size" { return Some(formatCssPx(st.fontSizePx)) }
+    if propKebab == "font-weight" { return Some(intToStr(int(st.fontWeight))) }
+    if propKebab == "margin" { return Some(formatFourEdges(st.marginT, st.marginR, st.marginB, st.marginL)) }
+    if propKebab == "padding" { return Some(formatFourEdges(st.paddingT, st.paddingR, st.paddingB, st.paddingL)) }
+    if propKebab == "margin-top" { return Some(formatLenValCss(st.marginT)) }
+    if propKebab == "margin-right" { return Some(formatLenValCss(st.marginR)) }
+    if propKebab == "margin-bottom" { return Some(formatLenValCss(st.marginB)) }
+    if propKebab == "margin-left" { return Some(formatLenValCss(st.marginL)) }
+    if propKebab == "padding-top" { return Some(formatLenValCss(st.paddingT)) }
+    if propKebab == "padding-right" { return Some(formatLenValCss(st.paddingR)) }
+    if propKebab == "padding-bottom" { return Some(formatLenValCss(st.paddingB)) }
+    if propKebab == "padding-left" { return Some(formatLenValCss(st.paddingL)) }
+    if propKebab == "width" { return Some(formatLenValCss(st.width)) }
+    if propKebab == "height" { return Some(formatLenValCss(st.height)) }
+    if propKebab == "min-width" { return Some(formatLenValCss(st.minWidth)) }
+    if propKebab == "max-width" { return Some(formatLenValCss(st.maxWidth)) }
+    if propKebab == "min-height" { return Some(formatLenValCss(st.minHeight)) }
+    if propKebab == "max-height" { return Some(formatLenValCss(st.maxHeight)) }
+    if propKebab == "top" { return Some(formatLenValCss(st.top)) }
+    if propKebab == "right" { return Some(formatLenValCss(st.right)) }
+    if propKebab == "bottom" { return Some(formatLenValCss(st.bottom)) }
+    if propKebab == "left" { return Some(formatLenValCss(st.left)) }
+    if propKebab == "flex-basis" { return Some(formatLenValCss(st.flexBasis)) }
+    if propKebab == "grid-auto-columns" { return Some(formatLenValCss(r.gridAutoCol)) }
+    if propKebab == "grid-auto-rows" { return Some(formatLenValCss(r.gridAutoRow)) }
+    if propKebab == "border-top-width" { return Some(formatCssPx(st.borderT)) }
+    if propKebab == "border-right-width" { return Some(formatCssPx(st.borderR)) }
+    if propKebab == "border-bottom-width" { return Some(formatCssPx(st.borderB)) }
+    if propKebab == "border-left-width" { return Some(formatCssPx(st.borderL)) }
+    if propKebab == "flex-grow" { return Some(formatFixedTrim(st.flexGrow, 2)) }
+    if propKebab == "flex-shrink" { return Some(formatFixedTrim(st.flexShrink, 2)) }
+    if propKebab == "row-gap" { return Some(if st.rowGapPx == 0.0f { "normal" } else { formatCssPx(st.rowGapPx) }) }
+    if propKebab == "column-gap" { return Some(if st.colGapPx == 0.0f { "normal" } else { formatCssPx(st.colGapPx) }) }
+    if propKebab == "color-scheme" { return Some(css.colorSchemeName(st.colorScheme)) }
+    if propKebab == "box-sizing" { return Some(css.boxSizingName(st.boxSizing)) }
+    if propKebab == "float" { return Some(css.floatName(st.floatMode)) }
+    if propKebab == "overflow-x" { return Some(css.overflowName(st.overflowX)) }
+    if propKebab == "overflow-y" { return Some(css.overflowName(st.overflowY)) }
+    return None
+}
+
+pub fn isModeledComputedProp(p: &str): bool {
+    if strings.startsWith(p, "--") { return true }
+    return p == "color" || p == "background-color" || p == "border-color" ||
+           p == "border-top-color" || p == "border-right-color" || p == "border-bottom-color" || p == "border-left-color" ||
+           p == "display" || p == "position" || p == "visibility" || p == "opacity" || p == "z-index" ||
+           p == "font-size" || p == "font-weight" || p == "margin" || p == "padding" ||
+           p == "margin-top" || p == "margin-right" || p == "margin-bottom" || p == "margin-left" ||
+           p == "padding-top" || p == "padding-right" || p == "padding-bottom" || p == "padding-left" ||
+           p == "border-top-width" || p == "border-right-width" || p == "border-bottom-width" || p == "border-left-width" ||
+           p == "width" || p == "height" || p == "min-width" || p == "max-width" || p == "min-height" || p == "max-height" ||
+           p == "top" || p == "right" || p == "bottom" || p == "left" ||
+           p == "flex" || p == "flex-grow" || p == "flex-shrink" || p == "flex-basis" || p == "order" ||
+           p == "row-gap" || p == "column-gap" || p == "flex-direction" || p == "flex-wrap" ||
+           p == "justify-content" || p == "align-content" || p == "align-items" || p == "align-self" ||
+           p == "justify-items" || p == "justify-self" || p == "white-space" || p == "direction" ||
+           p == "text-transform" || p == "cursor" || p == "grid-auto-flow" || p == "grid-auto-columns" ||
+           p == "grid-auto-rows" || p == "grid-column-start" || p == "grid-column-end" ||
+           p == "grid-row-start" || p == "grid-row-end" || p == "grid-template-columns" || p == "grid-template-rows" ||
+           p == "color-scheme" || p == "box-sizing" || p == "float" || p == "overflow-x" || p == "overflow-y"
+}

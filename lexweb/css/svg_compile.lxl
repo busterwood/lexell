@@ -1,0 +1,1392 @@
+// svg_compile: Full SVG 1.1/2.0 subtree compiler targeting LexUI OP_PATCH_CANVAS (0x16).
+// Supports all 20 SVG <path d="..."> commands (M/m, L/l, H/h, V/v, C/c, S/s, Q/q, T/t,
+// A/a with exact F.6.5 endpoint-to-center parameterization and compact flag parsing, Z/z),
+// scientific notation, implicit coordinate repetition, multiple subpaths, <rect>/<circle>/
+// <ellipse>/<line>/<polyline>/<polygon>/<text>, 2x3 affine transform stacks, <defs> +
+// <use href="#id" / xlink:href="#id">, non-zero viewBox origins, inherited presentation
+// attributes, and inline style="..." declarations.
+
+import "math"
+import "strings"
+import "tui_gfx"
+import "../dom/arena_dom" as dom
+import "./css_parse" as css
+import "../../lexui/host/arena" as lex_arena
+
+pub type SvgSize = value record {
+    pub w: float
+    pub h: float
+}
+
+pub type SvgCompiled = record {
+    pub logicalW: float
+    pub logicalH: float
+    pub cmds:     []byte
+    pub ops:      int
+}
+
+// ---------------------------------------------------------------- Binary Canvas Emitters
+
+fn pushU8(b: mut &[]byte, v: int) { append(mut &b, byte(v & 0xFF)) }
+fn pushU16(b: mut &[]byte, v: int) { append(mut &b, byte(v & 0xFF)); append(mut &b, byte((v >> 8) & 0xFF)) }
+fn pushU32(b: mut &[]byte, v: u32) {
+    let x = int(v)
+    append(mut &b, byte(x & 0xFF)); append(mut &b, byte((x >> 8) & 0xFF))
+    append(mut &b, byte((x >> 16) & 0xFF)); append(mut &b, byte((x >> 24) & 0xFF))
+}
+fn pushF32(b: mut &[]byte, v: float) { pushU32(mut &b, u32(int(math.bitsOf32(v)) & 0xFFFFFFFF)) }
+
+fn emitFillRect(b: mut &[]byte, x: float, y: float, w: float, h: float, rad: float, rgba: u32) {
+    pushU8(mut &b, lex_arena.CANVAS_CMD_FILL_RECTS); pushU16(mut &b, 1)
+    pushF32(mut &b, x); pushF32(mut &b, y); pushF32(mut &b, w); pushF32(mut &b, h)
+    pushF32(mut &b, rad); pushU32(mut &b, rgba)
+}
+
+fn emitStrokePolyline(b: mut &[]byte, rgba: u32, strokeW: float, pts: &[float]) {
+    let nPts = min(65535, len(pts) / 2)
+    if nPts < 2 { return }
+    pushU8(mut &b, lex_arena.CANVAS_CMD_STROKE_POLYLINE)
+    pushU32(mut &b, rgba); pushF32(mut &b, strokeW); pushU16(mut &b, nPts)
+    for i in 0..nPts { pushF32(mut &b, pts[i * 2]); pushF32(mut &b, pts[i * 2 + 1]) }
+}
+
+fn emitFillPolygon(b: mut &[]byte, rgba: u32, pts: &[float]) {
+    let nPts = min(65535, len(pts) / 2)
+    if nPts < 3 { return }
+    pushU8(mut &b, lex_arena.CANVAS_CMD_FILL_POLYGON)
+    pushU32(mut &b, rgba); pushU16(mut &b, nPts)
+    for i in 0..nPts { pushF32(mut &b, pts[i * 2]); pushF32(mut &b, pts[i * 2 + 1]) }
+}
+
+fn emitDrawCircle(b: mut &[]byte, cx: float, cy: float, r: float, strokeW: float, fillRgba: u32, strokeRgba: u32) {
+    pushU8(mut &b, lex_arena.CANVAS_CMD_DRAW_CIRCLES); pushU16(mut &b, 1)
+    pushF32(mut &b, cx); pushF32(mut &b, cy); pushF32(mut &b, r); pushF32(mut &b, strokeW)
+    pushU32(mut &b, fillRgba); pushU32(mut &b, strokeRgba)
+}
+
+fn emitDrawText(b: mut &[]byte, x: float, y: float, alignByte: int, sizePt: int, rgba: u32, txt: &str) {
+    pushU8(mut &b, lex_arena.CANVAS_CMD_DRAW_TEXT)
+    pushF32(mut &b, x); pushF32(mut &b, y)
+    pushU8(mut &b, alignByte); pushU8(mut &b, sizePt); pushU32(mut &b, rgba)
+    let n = min(65535, len(txt))
+    pushU16(mut &b, n)
+    for i in 0..n { append(mut &b, strByte(txt, i)) }
+}
+
+fn cssRgbaToLexui(c: u32, opacity: float): u32 {
+    if c == u32(0) { return u32(0) }
+    let r = int((c >> 24) & u32(0xFF)); let g = int((c >> 16) & u32(0xFF)); let b = int((c >> 8) & u32(0xFF))
+    var a = int(c & u32(0xFF))
+    if opacity < 1.0f {
+        a = int(float(a) * (if opacity < 0.0f { 0.0f } else { opacity }) + 0.5f)
+    }
+    if a <= 0 { return u32(0) }
+    return lex_arena.rgbaColor(r, g, b, a)
+}
+
+fn fmax(a: float, b: float): float { return if a > b { a } else { b } }
+fn fmin(a: float, b: float): float { return if a < b { a } else { b } }
+
+// ---------------------------------------------------------------- 2x3 Affine Transform Matrix
+
+type Mat2D = value record { a: float; b: float; c: float; d: float; e: float; f: float }
+
+fn matIdent(): Mat2D { return Mat2D{a: 1.0f, b: 0.0f, c: 0.0f, d: 1.0f, e: 0.0f, f: 0.0f} }
+fn matTranslate(tx: float, ty: float): Mat2D { return Mat2D{a: 1.0f, b: 0.0f, c: 0.0f, d: 1.0f, e: tx, f: ty} }
+fn matScale(sx: float, sy: float): Mat2D { return Mat2D{a: sx, b: 0.0f, c: 0.0f, d: sy, e: 0.0f, f: 0.0f} }
+fn matRotate(deg: float): Mat2D {
+    let rad = deg * math.PI / 180.0f
+    let cs = rad.cos(); let sn = rad.sin()
+    return Mat2D{a: cs, b: sn, c: -sn, d: cs, e: 0.0f, f: 0.0f}
+}
+fn matMul(m1: Mat2D, m2: Mat2D): Mat2D {
+    return Mat2D{
+        a: m1.a * m2.a + m1.c * m2.b, b: m1.b * m2.a + m1.d * m2.b,
+        c: m1.a * m2.c + m1.c * m2.d, d: m1.b * m2.c + m1.d * m2.d,
+        e: m1.a * m2.e + m1.c * m2.f + m1.e, f: m1.b * m2.e + m1.d * m2.f + m1.f
+    }
+}
+fn matX(m: Mat2D, x: float, y: float): float { return m.a * x + m.c * y + m.e }
+fn matY(m: Mat2D, x: float, y: float): float { return m.b * x + m.d * y + m.f }
+fn matScaleAvg(m: Mat2D): float {
+    return ((m.a * m.a + m.b * m.b).sqrt() + (m.c * m.c + m.d * m.d).sqrt()) * 0.5f
+}
+fn matIsAxisAligned(m: Mat2D): bool {
+    return m.b.abs() < 1.0e-5f && m.c.abs() < 1.0e-5f && m.a > 0.0f && m.d > 0.0f
+}
+fn matIsUniformScale(m: Mat2D): bool { return matIsAxisAligned(m) && (m.a - m.d).abs() < 1.0e-4f }
+
+// ---------------------------------------------------------------- Number & Transform Parsing
+
+fn isSep(b: byte): bool { return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == ',' }
+fn isAlpha(b: byte): bool { return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') }
+
+fn parseFloatAt(bs: &[byte], i: mut &int, n: int): Option[float] {
+    while i < n && isSep(bs[i]) { i += 1 }
+    if i >= n { return None }
+    let start = int(i)
+    var neg = false
+    if bs[i] == '-' { neg = true; i += 1 }
+    else if bs[i] == '+' { i += 1 }
+    var acc = 0.0f
+    var hasDigit = false
+    while i < n && bs[i] >= '0' && bs[i] <= '9' {
+        acc = acc * 10.0f + float(int(bs[i]) - 48); hasDigit = true; i += 1
+    }
+    if i < n && bs[i] == '.' {
+        i += 1
+        var sc = 0.1f
+        while i < n && bs[i] >= '0' && bs[i] <= '9' {
+            acc += float(int(bs[i]) - 48) * sc; sc *= 0.1f; hasDigit = true; i += 1
+        }
+    }
+    if !hasDigit { i = start; return None }
+    if i < n && (bs[i] == 'e' || bs[i] == 'E') {
+        let expStart = int(i); i += 1
+        var expNeg = false
+        if i < n && bs[i] == '-' { expNeg = true; i += 1 }
+        else if i < n && bs[i] == '+' { i += 1 }
+        var expVal = 0; var hasExp = false
+        while i < n && bs[i] >= '0' && bs[i] <= '9' {
+            if expVal < 300 { expVal = expVal * 10 + (int(bs[i]) - 48) }
+            hasExp = true; i += 1
+        }
+        if hasExp { acc = acc * (10.0f).pow(float(if expNeg { -expVal } else { expVal })) }
+        else { i = expStart }
+    }
+    return Some(if neg { -acc } else { acc })
+}
+
+fn parseFlagAt(bs: &[byte], i: mut &int, n: int): Option[bool] {
+    while i < n && isSep(bs[i]) { i += 1 }
+    if i >= n { return None }
+    if bs[i] == '0' { i += 1; return Some(false) }
+    if bs[i] == '1' { i += 1; return Some(true) }
+    return None
+}
+
+fn parseFloatList(s: &str): []float {
+    let bs = strToBytes(s); let n = len(bs)
+    var out: []float = []; var i = 0
+    while i < n {
+        while i < n && isSep(bs[i]) { i += 1 }
+        if i >= n { break }
+        match parseFloatAt(&bs, mut &i, n) { Some(v) { append(mut &out, v) } None { i += 1 } }
+    }
+    return out
+}
+
+fn parseTransformAttr(s: &str): Mat2D {
+    let bs = strToBytes(s); let n = len(bs)
+    var cur = matIdent(); var i = 0
+    while i < n {
+        while i < n && (isSep(bs[i]) || bs[i] == ';') { i += 1 }
+        if i >= n { break }
+        let ns = i
+        while i < n && isAlpha(bs[i]) { i += 1 }
+        if i == ns { i += 1; continue }
+        let fnName = strings.toLowerAscii(&strFromBytes(&bs[ns..i]))
+        while i < n && isSep(bs[i]) { i += 1 }
+        if i >= n || bs[i] != '(' { continue }
+        i += 1
+        let aStart = i
+        while i < n && bs[i] != ')' { i += 1 }
+        let args = parseFloatList(&strFromBytes(&bs[aStart..i]))
+        if i < n && bs[i] == ')' { i += 1 }
+
+        if fnName == "translate" && len(args) >= 1 {
+            cur = matMul(cur, matTranslate(args[0], if len(args) >= 2 { args[1] } else { 0.0f }))
+        } else if fnName == "scale" && len(args) >= 1 {
+            cur = matMul(cur, matScale(args[0], if len(args) >= 2 { args[1] } else { args[0] }))
+        } else if fnName == "rotate" && len(args) >= 1 {
+            if len(args) >= 3 {
+                cur = matMul(matMul(matMul(cur, matTranslate(args[1], args[2])), matRotate(args[0])), matTranslate(-args[1], -args[2]))
+            } else {
+                cur = matMul(cur, matRotate(args[0]))
+            }
+        } else if fnName == "skewx" && len(args) >= 1 {
+            let t = (args[0] * math.PI / 180.0f).tan()
+            cur = matMul(cur, Mat2D{a: 1.0f, b: 0.0f, c: t, d: 1.0f, e: 0.0f, f: 0.0f})
+        } else if fnName == "skewy" && len(args) >= 1 {
+            let t = (args[0] * math.PI / 180.0f).tan()
+            cur = matMul(cur, Mat2D{a: 1.0f, b: t, c: 0.0f, d: 1.0f, e: 0.0f, f: 0.0f})
+        } else if fnName == "matrix" && len(args) >= 6 {
+            cur = matMul(cur, Mat2D{a: args[0], b: args[1], c: args[2], d: args[3], e: args[4], f: args[5]})
+        }
+    }
+    return cur
+}
+
+// ---------------------------------------------------------------- Inherited Paint State
+
+type SvgStyle = value record {
+    currentCssRgba: u32; fillCssRgba: u32; fillNone: bool; fillEvenOdd: bool
+    strokeCssRgba: u32; strokeNone: bool; strokeWidth: float
+    opacity: float; fillOpacity: float; strokeOpacity: float
+    fontSize: float; fontBold: bool; textAlign: int; hidden: bool; displayNone: bool
+}
+
+fn rootSvgStyle(cssColorRgba: u32, baseOpacity: float): SvgStyle {
+    let cur = if (cssColorRgba & u32(0xFF)) != u32(0) { cssColorRgba } else { u32(0x000000FF) }
+    return SvgStyle{
+        currentCssRgba: cur, fillCssRgba: cur, fillNone: false, fillEvenOdd: false,
+        strokeCssRgba: u32(0), strokeNone: true, strokeWidth: 1.0f,
+        opacity: baseOpacity, fillOpacity: 1.0f, strokeOpacity: 1.0f,
+        fontSize: 12.0f, fontBold: false, textAlign: 0, hidden: false, displayNone: false
+    }
+}
+
+fn parseSvgLength(raw: &str, fallback: float): float {
+    let nums = parseFloatList(raw)
+    return if len(nums) > 0 { nums[0] } else { fallback }
+}
+
+fn applyPaintProp(st: mut &SvgStyle, keyRaw: &str, valRaw: &str) {
+    let key = strings.toLowerAscii(&strings.trim(keyRaw))
+    var vTrim = strings.trim(valRaw)
+    let vLowAll = strings.toLowerAscii(&vTrim)
+    let impPos = strings.indexOf(&vLowAll, "!important", 0)
+    if impPos >= 0 { vTrim = strings.trim(vTrim[0..impPos]) }
+    let low = strings.toLowerAscii(&vTrim)
+    if len(low) == 0 || low == "inherit" { return }
+
+    if key == "color" {
+        match css.parseColor(&low) { Some(c) { st.currentCssRgba = c } None {} }
+    } else if key == "fill" {
+        if low == "none" || low == "transparent" { st.fillNone = true; st.fillCssRgba = u32(0) }
+        else if low == "currentcolor" || strings.startsWith(&low, "url(") { st.fillNone = false; st.fillCssRgba = st.currentCssRgba }
+        else { match css.parseColor(&low) { Some(c) { st.fillNone = false; st.fillCssRgba = c } None {} } }
+    } else if key == "stroke" {
+        if low == "none" || low == "transparent" { st.strokeNone = true; st.strokeCssRgba = u32(0) }
+        else if low == "currentcolor" { st.strokeNone = false; st.strokeCssRgba = st.currentCssRgba }
+        else { match css.parseColor(&low) { Some(c) { st.strokeNone = false; st.strokeCssRgba = c } None {} } }
+    } else if key == "stroke-width" {
+        let w = parseSvgLength(&low, -1.0f); if w >= 0.0f { st.strokeWidth = w }
+    } else if key == "opacity" {
+        let op = parseSvgLength(&low, -1.0f); if op >= 0.0f { st.opacity = st.opacity * fmin(1.0f, op) }
+    } else if key == "fill-opacity" {
+        let op = parseSvgLength(&low, -1.0f); if op >= 0.0f { st.fillOpacity = fmin(1.0f, op) }
+    } else if key == "stroke-opacity" {
+        let op = parseSvgLength(&low, -1.0f); if op >= 0.0f { st.strokeOpacity = fmin(1.0f, op) }
+    } else if key == "font-size" {
+        let fs = parseSvgLength(&low, -1.0f); if fs > 0.0f { st.fontSize = fs }
+    } else if key == "font-weight" {
+        if low == "bold" || low == "bolder" || low == "600" || low == "700" || low == "800" || low == "900" { st.fontBold = true }
+        else if low == "normal" || low == "400" || low == "300" { st.fontBold = false }
+    } else if key == "text-anchor" {
+        st.textAlign = if low == "middle" { 1 } else if low == "end" { 2 } else { 0 }
+    } else if key == "display" {
+        if low == "none" { st.displayNone = true }
+    } else if key == "fill-rule" {
+        if low == "evenodd" { st.fillEvenOdd = true }
+        else if low == "nonzero" { st.fillEvenOdd = false }
+    } else if key == "visibility" {
+        if low == "hidden" || low == "collapse" { st.hidden = true }
+        else if low == "visible" { st.hidden = false }
+    }
+}
+
+fn resolveElemStyle(a: &dom.DomArena, nid: u32, parent: SvgStyle): SvgStyle {
+    var st = parent
+    match a.getAttrByName(nid, "color") { Some(v) { applyPaintProp(mut &st, "color", &v) } None {} }
+    match a.getAttr(nid, dom.ATTR_FILL) { Some(sl) { let v = a.sliceToStr(sl); applyPaintProp(mut &st, "fill", &v) } None {} }
+    match a.getAttr(nid, dom.ATTR_STROKE) { Some(sl) { let v = a.sliceToStr(sl); applyPaintProp(mut &st, "stroke", &v) } None {} }
+    let propNames = ["stroke-width", "opacity", "fill-opacity", "stroke-opacity", "fill-rule", "font-size", "font-weight", "text-anchor", "display", "visibility"]
+    for pi in 0..len(propNames) {
+        match a.getAttrByName(nid, &propNames[pi]) { Some(v) { applyPaintProp(mut &st, &propNames[pi], &v) } None {} }
+    }
+    match a.getAttr(nid, dom.ATTR_STYLE) {
+        Some(sl) {
+            let sStr = a.sliceToStr(sl)
+            let parts = strings.split(&sStr, ";")
+            for i in 0..len(parts) {
+                let part = strings.trim(parts[i])
+                let col = strings.indexOfByte(&part, byte(':'), 0)
+                if col > 0 { applyPaintProp(mut &st, &part[0..col], &part[col + 1..len(part)]) }
+            }
+        }
+        None {}
+    }
+    return st
+}
+
+fn effectiveFill(st: SvgStyle): u32 {
+    return if st.fillNone { u32(0) } else { cssRgbaToLexui(st.fillCssRgba, st.opacity * st.fillOpacity) }
+}
+fn effectiveStroke(st: SvgStyle): u32 {
+    return if st.strokeNone { u32(0) } else { cssRgbaToLexui(st.strokeCssRgba, st.opacity * st.strokeOpacity) }
+}
+fn attrFloat(a: &dom.DomArena, nid: u32, name: &str, fallback: float): float {
+    return match a.getAttrByName(nid, name) { None { fallback } Some(v) { parseSvgLength(&v, fallback) } }
+}
+fn attrFloatOpt(a: &dom.DomArena, nid: u32, name: &str): Option[float] {
+    match a.getAttrByName(nid, name) {
+        None { return None }
+        Some(v) { let nums = parseFloatList(&v); return if len(nums) > 0 { Some(nums[0]) } else { None } }
+    }
+}
+
+// ---------------------------------------------------------------- Curve Tessellation (Cubic, Quad, Arc)
+
+fn appendPtTransformed(pts: mut &[]float, m: Mat2D, x: float, y: float) {
+    let tx = matX(m, x, y); let ty = matY(m, x, y)
+    let n = len(pts)
+    if n >= 2 {
+        let dx = tx - pts[n - 2]; let dy = ty - pts[n - 1]
+        if dx * dx + dy * dy < 1.0e-6f { return }
+    }
+    append(mut &pts, tx); append(mut &pts, ty)
+}
+
+fn subdivideCubic(
+    pts: mut &[]float, m: Mat2D,
+    x0: float, y0: float, x1: float, y1: float,
+    x2: float, y2: float, x3: float, y3: float,
+    tol: float, depth: int
+) {
+    let err = fmax(
+        fmax((3.0f * x1 - 2.0f * x0 - x3).abs(), (3.0f * y1 - 2.0f * y0 - y3).abs()),
+        fmax((3.0f * x2 - x0 - 2.0f * x3).abs(), (3.0f * y2 - y0 - 2.0f * y3).abs())
+    )
+    if depth >= 7 || err <= tol * 3.0f {
+        appendPtTransformed(mut &pts, m, x3, y3)
+        return
+    }
+    let x01 = (x0 + x1) * 0.5f;   let y01 = (y0 + y1) * 0.5f
+    let x12 = (x1 + x2) * 0.5f;   let y12 = (y1 + y2) * 0.5f
+    let x23 = (x2 + x3) * 0.5f;   let y23 = (y2 + y3) * 0.5f
+    let x012 = (x01 + x12) * 0.5f; let y012 = (y01 + y12) * 0.5f
+    let x123 = (x12 + x23) * 0.5f; let y123 = (y12 + y23) * 0.5f
+    let xm = (x012 + x123) * 0.5f; let ym = (y012 + y123) * 0.5f
+    subdivideCubic(mut &pts, m, x0, y0, x01, y01, x012, y012, xm, ym, tol, depth + 1)
+    subdivideCubic(mut &pts, m, xm, ym, x123, y123, x23, y23, x3, y3, tol, depth + 1)
+}
+
+fn subdivideQuad(pts: mut &[]float, m: Mat2D, x0: float, y0: float, qx: float, qy: float, x2: float, y2: float, tol: float) {
+    let k = 2.0f / 3.0f
+    subdivideCubic(mut &pts, m, x0, y0, x0 + (qx - x0) * k, y0 + (qy - y0) * k, x2 + (qx - x2) * k, y2 + (qy - y2) * k, x2, y2, tol, 0)
+}
+
+fn vecAngle(ux: float, uy: float, vx: float, vy: float): float {
+    return (ux * vy - uy * vx).atan2(ux * vx + uy * vy)
+}
+
+/// SVG 1.1 Appendix F.6.5 exact endpoint-to-center elliptical arc tessellator.
+fn tessellateArc(
+    pts: mut &[]float, m: Mat2D,
+    x1: float, y1: float, rxIn: float, ryIn: float,
+    phiDeg: float, largeArc: bool, sweep: bool, x2: float, y2: float
+) {
+    if (x1 - x2).abs() < 1.0e-7f && (y1 - y2).abs() < 1.0e-7f { return }
+    var rx = rxIn.abs(); var ry = ryIn.abs()
+    if rx < 1.0e-7f || ry < 1.0e-7f { appendPtTransformed(mut &pts, m, x2, y2); return }
+    let phi = phiDeg * math.PI / 180.0f
+    let cosP = phi.cos(); let sinP = phi.sin()
+
+    // F.6.5.1 + F.6.6.3
+    let dx2 = (x1 - x2) * 0.5f; let dy2 = (y1 - y2) * 0.5f
+    let x1p = cosP * dx2 + sinP * dy2; let y1p = -sinP * dx2 + cosP * dy2
+    let x1p2 = x1p * x1p; let y1p2 = y1p * y1p
+    let lam = x1p2 / (rx * rx) + y1p2 / (ry * ry)
+    if lam > 1.0f { let sc = lam.sqrt(); rx *= sc; ry *= sc }
+
+    // F.6.5.2-3: ellipse center
+    let rx2 = rx * rx; let ry2 = ry * ry
+    let num = rx2 * ry2 - rx2 * y1p2 - ry2 * x1p2
+    let den = rx2 * y1p2 + ry2 * x1p2
+    var coef = if den > 1.0e-12f && num > 0.0f { (num / den).sqrt() } else { 0.0f }
+    if largeArc == sweep { coef = -coef }
+    let cxp = coef * (rx * y1p / ry); let cyp = coef * (-ry * x1p / rx)
+    let cx = cosP * cxp - sinP * cyp + (x1 + x2) * 0.5f
+    let cy = sinP * cxp + cosP * cyp + (y1 + y2) * 0.5f
+
+    // F.6.5.5-6: angular sweep
+    let ux = (x1p - cxp) / rx; let uy = (y1p - cyp) / ry
+    let vx = (-x1p - cxp) / rx; let vy = (-y1p - cyp) / ry
+    let theta1 = vecAngle(1.0f, 0.0f, ux, uy)
+    var dTheta = vecAngle(ux, uy, vx, vy)
+    if !sweep && dTheta > 0.0f { dTheta -= math.TAU }
+    else if sweep && dTheta < 0.0f { dTheta += math.TAU }
+
+    let segA = int((dTheta.abs() / 0.20f).ceil())
+    let segS = int((dTheta.abs() * fmax(rx, ry) * matScaleAvg(m) / 3.0f).ceil())
+    let steps = min(72, max(4, max(segA, segS)))
+    for k in 1..(steps + 1) {
+        let ang = theta1 + dTheta * (float(k) / float(steps))
+        let ca = ang.cos(); let sa = ang.sin()
+        appendPtTransformed(mut &pts, m, cx + cosP * rx * ca - sinP * ry * sa, cy + sinP * rx * ca + cosP * ry * sa)
+    }
+}
+
+// ---------------------------------------------------------------- Full SVG <path d="..."> Compiler
+
+fn flushSubpath(subPts: mut &[]float, isClosed: bool, fillRgba: u32, strokeRgba: u32, strokeW: float, cmds: mut &[]byte): int {
+    var ops = 0
+    let nf = len(subPts)
+    if nf >= 6 && fillRgba != u32(0) { emitFillPolygon(mut &cmds, fillRgba, subPts); ops += 1 }
+    if nf >= 4 && strokeRgba != u32(0) && strokeW > 0.0f {
+        if isClosed && ((subPts[nf - 2] - subPts[0]).abs() > 1.0e-4f || (subPts[nf - 1] - subPts[1]).abs() > 1.0e-4f) {
+            append(mut &subPts, subPts[0]); append(mut &subPts, subPts[1])
+        }
+        emitStrokePolyline(mut &cmds, strokeRgba, strokeW, subPts); ops += 1
+    }
+    subPts = []
+    return ops
+}
+
+type ParsedSubpaths = record {
+    subs:      [][]float
+    subClosed: []bool
+}
+
+fn parsePathSubpaths(dStr: &str, m: Mat2D): ParsedSubpaths {
+    let bs = strToBytes(dStr); let n = len(bs)
+    let localTol = fmax(0.03f, fmin(0.25f, 0.22f / fmax(0.15f, matScaleAvg(m))))
+    var i = 0
+    var curX = 0.0f; var curY = 0.0f; var startX = 0.0f; var startY = 0.0f
+    var lastCtrlX = 0.0f; var lastCtrlY = 0.0f
+    var cmd = byte(0); var prevCmd = byte(0)
+    var subPts: []float = []
+    var subs: [][]float = []
+    var subClosed: []bool = []
+
+    while i < n {
+        while i < n && isSep(bs[i]) { i += 1 }
+        if i >= n { break }
+        if isAlpha(bs[i]) { cmd = bs[i]; i += 1 }
+        else if cmd == byte(0) { i += 1; continue }
+
+        if cmd == 'Z' || cmd == 'z' {
+            if len(subPts) >= 4 {
+                append(mut &subs, replace(mut &subPts, []))
+                append(mut &subClosed, true)
+            } else {
+                subPts = []
+            }
+            curX = startX; curY = startY; prevCmd = cmd; cmd = byte(0)
+            continue
+        }
+        if cmd == 'M' || cmd == 'm' || cmd == 'L' || cmd == 'l' {
+            let ox = parseFloatAt(&bs, mut &i, n); let oy = parseFloatAt(&bs, mut &i, n)
+            if ox.isNone() || oy.isNone() { break }
+            let isRel = cmd == 'm' || cmd == 'l'
+            let nx = (if isRel { curX } else { 0.0f }) + ox.unwrapOr(0.0f)
+            let ny = (if isRel { curY } else { 0.0f }) + oy.unwrapOr(0.0f)
+            if cmd == 'M' || cmd == 'm' {
+                if len(subPts) >= 4 {
+                    append(mut &subs, replace(mut &subPts, []))
+                    append(mut &subClosed, false)
+                } else {
+                    subPts = []
+                }
+                curX = nx; curY = ny; startX = curX; startY = curY
+                appendPtTransformed(mut &subPts, m, curX, curY)
+                prevCmd = cmd; cmd = if cmd == 'M' { 'L' } else { 'l' }
+            } else {
+                if len(subPts) == 0 { appendPtTransformed(mut &subPts, m, curX, curY) }
+                curX = nx; curY = ny; appendPtTransformed(mut &subPts, m, curX, curY); prevCmd = cmd
+            }
+        } else if cmd == 'H' || cmd == 'h' || cmd == 'V' || cmd == 'v' {
+            let ov = parseFloatAt(&bs, mut &i, n)
+            if ov.isNone() { break }
+            if len(subPts) == 0 { appendPtTransformed(mut &subPts, m, curX, curY) }
+            let v = ov.unwrapOr(0.0f)
+            if cmd == 'H' { curX = v } else if cmd == 'h' { curX += v }
+            else if cmd == 'V' { curY = v } else { curY += v }
+            appendPtTransformed(mut &subPts, m, curX, curY); prevCmd = cmd
+        } else if cmd == 'C' || cmd == 'c' {
+            let o1 = parseFloatAt(&bs, mut &i, n); let o2 = parseFloatAt(&bs, mut &i, n)
+            let o3 = parseFloatAt(&bs, mut &i, n); let o4 = parseFloatAt(&bs, mut &i, n)
+            let o5 = parseFloatAt(&bs, mut &i, n); let o6 = parseFloatAt(&bs, mut &i, n)
+            if o1.isNone() || o2.isNone() || o3.isNone() || o4.isNone() || o5.isNone() || o6.isNone() { break }
+            let bx = if cmd == 'c' { curX } else { 0.0f }; let by = if cmd == 'c' { curY } else { 0.0f }
+            let x1 = bx + o1.unwrapOr(0.0f); let y1 = by + o2.unwrapOr(0.0f)
+            let x2 = bx + o3.unwrapOr(0.0f); let y2 = by + o4.unwrapOr(0.0f)
+            let x3 = bx + o5.unwrapOr(0.0f); let y3 = by + o6.unwrapOr(0.0f)
+            if len(subPts) == 0 { appendPtTransformed(mut &subPts, m, curX, curY) }
+            subdivideCubic(mut &subPts, m, curX, curY, x1, y1, x2, y2, x3, y3, localTol, 0)
+            lastCtrlX = x2; lastCtrlY = y2; curX = x3; curY = y3; prevCmd = cmd
+        } else if cmd == 'S' || cmd == 's' {
+            let o1 = parseFloatAt(&bs, mut &i, n); let o2 = parseFloatAt(&bs, mut &i, n)
+            let o3 = parseFloatAt(&bs, mut &i, n); let o4 = parseFloatAt(&bs, mut &i, n)
+            if o1.isNone() || o2.isNone() || o3.isNone() || o4.isNone() { break }
+            let bx = if cmd == 's' { curX } else { 0.0f }; let by = if cmd == 's' { curY } else { 0.0f }
+            let refl = prevCmd == 'C' || prevCmd == 'c' || prevCmd == 'S' || prevCmd == 's'
+            let x1 = if refl { 2.0f * curX - lastCtrlX } else { curX }
+            let y1 = if refl { 2.0f * curY - lastCtrlY } else { curY }
+            let x2 = bx + o1.unwrapOr(0.0f); let y2 = by + o2.unwrapOr(0.0f)
+            let x3 = bx + o3.unwrapOr(0.0f); let y3 = by + o4.unwrapOr(0.0f)
+            if len(subPts) == 0 { appendPtTransformed(mut &subPts, m, curX, curY) }
+            subdivideCubic(mut &subPts, m, curX, curY, x1, y1, x2, y2, x3, y3, localTol, 0)
+            lastCtrlX = x2; lastCtrlY = y2; curX = x3; curY = y3; prevCmd = cmd
+        } else if cmd == 'Q' || cmd == 'q' {
+            let o1 = parseFloatAt(&bs, mut &i, n); let o2 = parseFloatAt(&bs, mut &i, n)
+            let o3 = parseFloatAt(&bs, mut &i, n); let o4 = parseFloatAt(&bs, mut &i, n)
+            if o1.isNone() || o2.isNone() || o3.isNone() || o4.isNone() { break }
+            let bx = if cmd == 'q' { curX } else { 0.0f }; let by = if cmd == 'q' { curY } else { 0.0f }
+            let qx = bx + o1.unwrapOr(0.0f); let qy = by + o2.unwrapOr(0.0f)
+            let x2 = bx + o3.unwrapOr(0.0f); let y2 = by + o4.unwrapOr(0.0f)
+            if len(subPts) == 0 { appendPtTransformed(mut &subPts, m, curX, curY) }
+            subdivideQuad(mut &subPts, m, curX, curY, qx, qy, x2, y2, localTol)
+            lastCtrlX = qx; lastCtrlY = qy; curX = x2; curY = y2; prevCmd = cmd
+        } else if cmd == 'T' || cmd == 't' {
+            let o1 = parseFloatAt(&bs, mut &i, n); let o2 = parseFloatAt(&bs, mut &i, n)
+            if o1.isNone() || o2.isNone() { break }
+            let bx = if cmd == 't' { curX } else { 0.0f }; let by = if cmd == 't' { curY } else { 0.0f }
+            let refl = prevCmd == 'Q' || prevCmd == 'q' || prevCmd == 'T' || prevCmd == 't'
+            let qx = if refl { 2.0f * curX - lastCtrlX } else { curX }
+            let qy = if refl { 2.0f * curY - lastCtrlY } else { curY }
+            let x2 = bx + o1.unwrapOr(0.0f); let y2 = by + o2.unwrapOr(0.0f)
+            if len(subPts) == 0 { appendPtTransformed(mut &subPts, m, curX, curY) }
+            subdivideQuad(mut &subPts, m, curX, curY, qx, qy, x2, y2, localTol)
+            lastCtrlX = qx; lastCtrlY = qy; curX = x2; curY = y2; prevCmd = cmd
+        } else if cmd == 'A' || cmd == 'a' {
+            let orx = parseFloatAt(&bs, mut &i, n); let ory = parseFloatAt(&bs, mut &i, n)
+            let orot = parseFloatAt(&bs, mut &i, n)
+            let olarge = parseFlagAt(&bs, mut &i, n); let osweep = parseFlagAt(&bs, mut &i, n)
+            let ox = parseFloatAt(&bs, mut &i, n); let oy = parseFloatAt(&bs, mut &i, n)
+            if orx.isNone() || ory.isNone() || orot.isNone() || olarge.isNone() || osweep.isNone() || ox.isNone() || oy.isNone() { break }
+            let bx = if cmd == 'a' { curX } else { 0.0f }; let by = if cmd == 'a' { curY } else { 0.0f }
+            let nx = bx + ox.unwrapOr(0.0f); let ny = by + oy.unwrapOr(0.0f)
+            if len(subPts) == 0 { appendPtTransformed(mut &subPts, m, curX, curY) }
+            tessellateArc(mut &subPts, m, curX, curY, orx.unwrapOr(0.0f), ory.unwrapOr(0.0f),
+                          orot.unwrapOr(0.0f), olarge.unwrapOr(false), osweep.unwrapOr(false), nx, ny)
+            curX = nx; curY = ny; prevCmd = cmd
+        } else { break }
+    }
+    if len(subPts) >= 4 {
+        append(mut &subs, subPts)
+        append(mut &subClosed, false)
+    }
+    return ParsedSubpaths{subs: subs, subClosed: subClosed}
+}
+
+fn compilePathD(dStr: &str, m: Mat2D, fillRgba: u32, strokeRgba: u32, strokeW: float, cmds: mut &[]byte): int {
+    var parsed = parsePathSubpaths(dStr, m)
+    var ops = 0
+    for si in 0..len(parsed.subs) {
+        var sp = replace(mut &parsed.subs[si], [])
+        ops += flushSubpath(mut &sp, parsed.subClosed[si], fillRgba, strokeRgba, strokeW, mut &cmds)
+    }
+    return ops
+}
+
+// ---------------------------------------------------------------- Shape Compilers & Traversal
+
+fn buildRoundedRectPts(m: Mat2D, x: float, y: float, w: float, h: float, rxIn: float, ryIn: float): []float {
+    var pts: []float = []
+    let rx = fmin(w * 0.5f, fmax(0.0f, rxIn)); let ry = fmin(h * 0.5f, fmax(0.0f, ryIn))
+    if rx <= 1.0e-4f || ry <= 1.0e-4f {
+        appendPtTransformed(mut &pts, m, x, y); appendPtTransformed(mut &pts, m, x + w, y)
+        appendPtTransformed(mut &pts, m, x + w, y + h); appendPtTransformed(mut &pts, m, x, y + h)
+        return pts
+    }
+    let corners = [
+        x + w - rx, y + ry,     -math.PI * 0.5f, 0.0f,
+        x + w - rx, y + h - ry, 0.0f,            math.PI * 0.5f,
+        x + rx,     y + h - ry, math.PI * 0.5f,  math.PI,
+        x + rx,     y + ry,     math.PI,         math.PI * 1.5f
+    ]
+    for ci in 0..4 {
+        let cx = corners[ci * 4]; let cy = corners[ci * 4 + 1]
+        let a0 = corners[ci * 4 + 2]; let a1 = corners[ci * 4 + 3]
+        for s in 0..7 {
+            let ang = a0 + (a1 - a0) * (float(s) / 6.0f)
+            appendPtTransformed(mut &pts, m, cx + rx * ang.cos(), cy + ry * ang.sin())
+        }
+    }
+    return pts
+}
+
+fn compileEllipseShape(m: Mat2D, cx: float, cy: float, rx: float, ry: float, fillCol: u32, strokeCol: u32, strokeW: float, cmds: mut &[]byte): int {
+    if rx <= 0.0f || ry <= 0.0f { return 0 }
+    var pts: []float = withCapacity(74)
+    for k in 0..36 {
+        let ang = math.TAU * (float(k) / 36.0f)
+        appendPtTransformed(mut &pts, m, cx + rx * ang.cos(), cy + ry * ang.sin())
+    }
+    var ops = 0
+    if fillCol != u32(0) && len(pts) >= 6 { emitFillPolygon(mut &cmds, fillCol, &pts); ops += 1 }
+    if strokeCol != u32(0) && strokeW > 0.0f && len(pts) >= 4 {
+        append(mut &pts, pts[0]); append(mut &pts, pts[1])
+        emitStrokePolyline(mut &cmds, strokeCol, strokeW, &pts); ops += 1
+    }
+    return ops
+}
+
+fn indexSvgIds(a: &dom.DomArena, rootId: u32, idMap: mut &FastMap[str, u32]) {
+    var stack: []u32 = [rootId]
+    while len(stack) > 0 {
+        let nid = pop(mut &stack)
+        if a.nodes[int(nid)].tagOrKind >= dom.TAG_FIRST {
+            match a.getAttr(nid, dom.ATTR_ID) {
+                Some(sl) { let s = a.sliceToStr(sl); if len(s) > 0 { idMap.put(s, nid) } }
+                None {}
+            }
+        }
+        var ch = a.nodes[int(nid)].firstChild
+        while ch != dom.NONE_NODE { append(mut &stack, ch); ch = a.nodes[int(ch)].nextSibling }
+    }
+}
+
+fn isNonRenderContainer(a: &dom.DomArena, tag: u16): bool {
+    if tag == dom.TAG_DEFS || tag == dom.TAG_DESC || tag == dom.TAG_STYLE ||
+       tag == dom.TAG_TITLE || tag == dom.TAG_SCRIPT { return true }
+    if tag >= dom.TAG_CUSTOM {
+        let tn = strings.toLowerAscii(&a.tagName(tag))
+        return tn == "symbol" || tn == "desc" || tn == "metadata" || tn == "clippath" || tn == "mask" ||
+               tn == "lineargradient" || tn == "radialgradient" || tn == "filter" || tn == "pattern" || tn == "marker"
+    }
+    return false
+}
+
+const MAX_SVG_COMPILE_OPS: int = 4096
+const MAX_SVG_VISIT_NODES: int = 8192
+const MAX_SVG_CMD_BYTES: int = 262144
+
+const SINK_VECTOR:    int = 0
+const SINK_TEXT_ONLY: int = 1
+const SINK_RASTER:    int = 2
+
+pub type ExternalSprite = record {
+    pub url:   str
+    pub arena: dom.DomArena
+    pub idMap: FastMap[str, u32]
+}
+
+pub fn newExternalSprite(url: &str, arena: dom.DomArena): ExternalSprite {
+    var m: FastMap[str, u32] = newFastMap()
+    for i in 1..len(arena.nodes) {
+        if arena.nodes[i].tagOrKind >= dom.TAG_FIRST {
+            match arena.getAttr(u32(i), dom.ATTR_ID) {
+                Some(sl) {
+                    let idStr = arena.sliceToStr(sl)
+                    if len(idStr) > 0 { m.put(idStr, u32(i)) }
+                }
+                None {}
+            }
+        }
+    }
+    return ExternalSprite{url: url.clone(), arena: arena, idMap: m}
+}
+
+type SvgWalkCtx = record {
+    mode:      int
+    budget:    int
+    totalOps:  int
+    viewportW: float
+    viewportH: float
+    cmds:      []byte
+    img:       tui_gfx.Image
+}
+
+fn clampSvgDim(v: float): float {
+    if !(v >= 0.0f) { return 0.0f }
+    return if v <= 16384.0f { v } else { 16384.0f }
+}
+
+fn attrDimNoPct(a: &dom.DomArena, nid: u32, name: &str, fallback: float): float {
+    match a.getAttrByName(nid, name) {
+        None { return fallback }
+        Some(v) {
+            if strings.indexOfByte(&v, byte('%'), 0) >= 0 { return fallback }
+            let pv = parseSvgLength(&v, fallback)
+            return if pv >= 0.0f && pv <= 1.0e7f { pv } else { fallback }
+        }
+    }
+}
+
+/// Returns the true intrinsic `(w, h)` of an `<svg>` from its `width`/`height`/`viewBox` attributes.
+pub fn svgIntrinsicSize(a: &dom.DomArena, svgNodeId: u32): SvgSize {
+    var w = attrDimNoPct(a, svgNodeId, "width", -1.0f)
+    var h = attrDimNoPct(a, svgNodeId, "height", -1.0f)
+    if w >= 0.0f && h >= 0.0f { return SvgSize{w: clampSvgDim(w), h: clampSvgDim(h)} }
+    match a.getViewBoxSlice(svgNodeId) {
+        Some(sl) {
+            let vb = parseFloatList(&a.sliceToStr(sl))
+            if len(vb) >= 4 && vb[2] > 0.0f && vb[3] > 0.0f && vb[2] <= 1.0e7f && vb[3] <= 1.0e7f {
+                if w >= 0.0f && h < 0.0f { h = w * (vb[3] / vb[2]) }
+                else if h >= 0.0f && w < 0.0f { w = h * (vb[2] / vb[3]) }
+                else { w = vb[2]; h = vb[3] }
+            }
+        }
+        None {}
+    }
+    return SvgSize{
+        w: if w >= 0.0f { clampSvgDim(w) } else { 300.0f },
+        h: if h >= 0.0f { clampSvgDim(h) } else { 150.0f }
+    }
+}
+
+// ---------------------------------------------------------------- Compound-Path Detection & Transparent 4x-AA RGBA Rasterizer
+
+fn pathDHasMultipleSubpaths(dStr: &str): bool {
+    let bs = strToBytes(dStr)
+    var moveCount = 0
+    for i in 0..len(bs) {
+        if bs[i] == 'M' || bs[i] == 'm' {
+            moveCount += 1
+            if moveCount >= 2 { return true }
+        }
+    }
+    return false
+}
+
+type UseTarget = value record {
+    spriteIdx: int // -1 = local arena, >= 0 = sprites[spriteIdx]
+    nodeId:    u32
+}
+
+fn spriteUrlMatches(spriteUrl: &str, refDoc: &str): bool {
+    if spriteUrl == refDoc { return true }
+    if len(refDoc) == 0 { return false }
+    if strByte(refDoc, 0) == byte('/') && strings.endsWith(spriteUrl, refDoc) { return true }
+    if strings.endsWith(spriteUrl, &("/" + refDoc.clone())) { return true }
+    // Also match when the cached sprite URL carries a cache-busting query (?version=...)
+    // and the <use href> references the same path without query string (or vice versa).
+    let qPos = strings.indexOfByte(spriteUrl, byte('?'), 0)
+    if qPos > 0 {
+        let baseNoQ = spriteUrl[0..qPos].clone()
+        let rPos = strings.indexOfByte(refDoc, byte('?'), 0)
+        let refNoQ = if rPos > 0 { refDoc[0..rPos].clone() } else { refDoc.clone() }
+        if baseNoQ == refNoQ { return true }
+        if len(&refNoQ) > 0 && strByte(&refNoQ, 0) == byte('/') && strings.endsWith(&baseNoQ, &refNoQ) { return true }
+    }
+    return false
+}
+
+fn resolveUseTargetEx(
+    a: &dom.DomArena, nid: u32, idMap: &FastMap[str, u32],
+    sprites: &[ExternalSprite]
+): UseTarget {
+    var href = match a.getAttr(nid, dom.ATTR_HREF) { Some(sl) { a.sliceToStr(sl) } None { "" } }
+    if len(href) == 0 { match a.getAttrByName(nid, "xlink:href") { Some(xh) { href = xh } None {} } }
+    let trimmed = strings.trim(&href)
+    if len(trimmed) < 2 { return UseTarget{spriteIdx: -1, nodeId: dom.NONE_NODE} }
+    if strByte(&trimmed, 0) == byte('#') {
+        let targetId = trimmed[1..len(trimmed)].clone()
+        let targetNode = match idMap.get(&targetId) { Some(f) { f } None { a.queryById(&targetId) } }
+        return UseTarget{spriteIdx: -1, nodeId: if targetNode == nid { dom.NONE_NODE } else { targetNode }}
+    }
+    let hashPos = strings.indexOfByte(&trimmed, byte('#'), 0)
+    if hashPos <= 0 || hashPos + 1 >= len(trimmed) || len(sprites) == 0 {
+        return UseTarget{spriteIdx: -1, nodeId: dom.NONE_NODE}
+    }
+    let docPart = trimmed[0..hashPos].clone()
+    let fragId = trimmed[(hashPos + 1)..len(trimmed)].clone()
+    for si in 0..len(sprites) {
+        if spriteUrlMatches(&sprites[si].url, &docPart) {
+            match sprites[si].idMap.get(&fragId) {
+                Some(tn) { return UseTarget{spriteIdx: si, nodeId: tn} }
+                None {}
+            }
+        }
+    }
+    return UseTarget{spriteIdx: -1, nodeId: dom.NONE_NODE}
+}
+
+fn nodeHasCompoundPathRec(
+    a: &dom.DomArena, nid: u32, idMap: &FastMap[str, u32],
+    sprites: &[ExternalSprite], depth: int, allowSymbol: bool
+): bool {
+    if depth > 12 || nid == dom.NONE_NODE { return false }
+    let tag = a.nodes[int(nid)].tagOrKind
+    if tag < dom.TAG_FIRST { return false }
+    if !allowSymbol && isNonRenderContainer(a, tag) { return false }
+    if tag == dom.TAG_PATH {
+        match a.getAttr(nid, dom.ATTR_D) {
+            Some(dSl) {
+                let dStr = a.sliceToStr(dSl)
+                if pathDHasMultipleSubpaths(&dStr) { return true }
+            }
+            None {}
+        }
+        return false
+    }
+    if tag == dom.TAG_USE {
+        let t = resolveUseTargetEx(a, nid, idMap, sprites)
+        if t.nodeId == dom.NONE_NODE { return false }
+        if t.spriteIdx >= 0 && t.spriteIdx < len(sprites) {
+            return nodeHasCompoundPathRec(&sprites[t.spriteIdx].arena, t.nodeId, &sprites[t.spriteIdx].idMap, sprites, depth + 1, true)
+        }
+        return nodeHasCompoundPathRec(a, t.nodeId, idMap, sprites, depth + 1, true)
+    }
+    var ch = a.nodes[int(nid)].firstChild
+    while ch != dom.NONE_NODE {
+        if nodeHasCompoundPathRec(a, ch, idMap, sprites, depth + 1, false) { return true }
+        ch = a.nodes[int(ch)].nextSibling
+    }
+    return false
+}
+
+/// Returns true if `<svg>` contains any compound multi-subpath `<path d="M... M...">` requiring winding/even-odd holes.
+pub fn svgHasCompoundPathWithSprites(a: &dom.DomArena, svgNodeId: u32, sprites: &[ExternalSprite]): bool {
+    var idMap: FastMap[str, u32] = newFastMap()
+    indexSvgIds(a, svgNodeId, mut &idMap)
+    var ch = a.nodes[int(svgNodeId)].firstChild
+    while ch != dom.NONE_NODE {
+        if nodeHasCompoundPathRec(a, ch, &idMap, sprites, 0, false) { return true }
+        ch = a.nodes[int(ch)].nextSibling
+    }
+    return false
+}
+
+pub fn svgHasCompoundPath(a: &dom.DomArena, svgNodeId: u32): bool {
+    let empty: []ExternalSprite = []
+    return svgHasCompoundPathWithSprites(a, svgNodeId, &empty)
+}
+
+type SpanHit = value record {
+    x:   float
+    dir: int
+}
+
+fn clampByte255(v: int): int {
+    if v < 0 { return 0 }
+    if v > 255 { return 255 }
+    return v
+}
+
+fn blendRgbaPx(img: mut &tui_gfx.Image, x: int, y: int, sr: int, sg: int, sb: int, sa: int) {
+    if x < 0 || y < 0 || x >= img.w || y >= img.h || sa <= 0 { return }
+    let p = (y * img.w + x) * 4
+    let da = int(img.rgba[p + 3])
+    if sa >= 255 || da == 0 {
+        img.rgba[p] = byte(sr)
+        img.rgba[p + 1] = byte(sg)
+        img.rgba[p + 2] = byte(sb)
+        img.rgba[p + 3] = byte(if sa > 255 { 255 } else { sa })
+        return
+    }
+    let invSa = 255 - sa
+    let outA = sa + (da * invSa + 127) / 255
+    if outA <= 0 { return }
+    let dr = int(img.rgba[p])
+    let dg = int(img.rgba[p + 1])
+    let db = int(img.rgba[p + 2])
+    let denom = outA * 255
+    let half = denom / 2
+    let outR = (sr * sa * 255 + dr * da * invSa + half) / denom
+    let outG = (sg * sa * 255 + dg * da * invSa + half) / denom
+    let outB = (sb * sa * 255 + db * da * invSa + half) / denom
+    img.rgba[p] = byte(clampByte255(outR))
+    img.rgba[p + 1] = byte(clampByte255(outG))
+    img.rgba[p + 2] = byte(clampByte255(outB))
+    img.rgba[p + 3] = byte(clampByte255(outA))
+}
+
+fn rasterFillSubpaths(img: mut &tui_gfx.Image, subs: &[][]float, cssRgba: u32, opacity: float, evenOdd: bool) {
+    if cssRgba == u32(0) || len(subs) == 0 { return }
+    let sr = int((cssRgba >> 24) & u32(0xFF))
+    let sg = int((cssRgba >> 16) & u32(0xFF))
+    let sb = int((cssRgba >> 8) & u32(0xFF))
+    let baseA = int(cssRgba & u32(0xFF))
+    let clampedOp = fmax(0.0f, fmin(1.0f, opacity))
+    let alpha255 = clampByte255(int(float(baseA) * clampedOp + 0.5f))
+    if alpha255 <= 0 { return }
+
+    var minX = 1.0e20f; var maxX = -1.0e20f
+    var minY = 1.0e20f; var maxY = -1.0e20f
+    for si in 0..len(subs) {
+        let sp = &subs[si]
+        let np = len(sp) / 2
+        for k in 0..np {
+            let px = sp[k * 2]; let py = sp[k * 2 + 1]
+            if px < minX { minX = px }
+            if px > maxX { maxX = px }
+            if py < minY { minY = py }
+            if py > maxY { maxY = py }
+        }
+    }
+    if minX > maxX || minY > maxY { return }
+    var x0 = int(minX.floor()); var x1 = int(maxX.ceil())
+    var y0 = int(minY.floor()); var y1 = int(maxY.ceil())
+    if x0 < 0 { x0 = 0 }
+    if y0 < 0 { y0 = 0 }
+    if x1 > img.w { x1 = img.w }
+    if y1 > img.h { y1 = img.h }
+    if x1 <= x0 || y1 <= y0 { return }
+    let rowW = x1 - x0
+
+    var cov: []int = array(rowW, 0)
+    var hits: []SpanHit = []
+    for py in y0..y1 {
+        for ci in 0..rowW { cov[ci] = 0 }
+        for sub in 0..4 {
+            let sy = float(py) + (float(sub) + 0.5f) * 0.25f
+            hits = []
+            for si in 0..len(subs) {
+                let sp = &subs[si]
+                let np = len(sp) / 2
+                if np < 2 { continue }
+                for k in 0..np {
+                    let nk = if k + 1 < np { k + 1 } else { 0 }
+                    let p0x = sp[k * 2]; let p0y = sp[k * 2 + 1]
+                    let p1x = sp[nk * 2]; let p1y = sp[nk * 2 + 1]
+                    if (p0y <= sy && p1y > sy) || (p1y <= sy && p0y > sy) {
+                        let ix = p0x + (sy - p0y) * (p1x - p0x) / (p1y - p0y)
+                        let dir = if p1y > p0y { 1 } else { -1 }
+                        append(mut &hits, SpanHit{x: ix, dir: dir})
+                    }
+                }
+            }
+            for i in 1..len(hits) {
+                let key = hits[i]
+                var j = i - 1
+                while j >= 0 && hits[j].x > key.x {
+                    hits[j + 1] = hits[j]
+                    j -= 1
+                }
+                hits[j + 1] = key
+            }
+            if evenOdd {
+                var hi = 0
+                while hi + 1 < len(hits) {
+                    let lx = hits[hi].x; let rx = hits[hi + 1].x
+                    hi += 2
+                    if rx <= float(x0) || lx >= float(x1) || rx <= lx { continue }
+                    let cStart = int(lx.floor()); let cEnd = int(rx.floor())
+                    if cStart == cEnd {
+                        let px = cStart - x0
+                        if px >= 0 && px < rowW { cov[px] += int((rx - lx) * 64.0f + 0.5f) }
+                    } else {
+                        if cStart >= x0 && cStart < x1 { cov[cStart - x0] += int((float(cStart + 1) - lx) * 64.0f + 0.5f) }
+                        var cx = if cStart + 1 > x0 { cStart + 1 } else { x0 }
+                        let lim = if cEnd < x1 { cEnd } else { x1 }
+                        while cx < lim { cov[cx - x0] += 64; cx += 1 }
+                        if cEnd >= x0 && cEnd < x1 { cov[cEnd - x0] += int((rx - float(cEnd)) * 64.0f + 0.5f) }
+                    }
+                }
+            } else {
+                var wind = 0
+                for hi in 0..(len(hits) - 1) {
+                    wind += hits[hi].dir
+                    if wind == 0 { continue }
+                    let lx = hits[hi].x; let rx = hits[hi + 1].x
+                    if rx <= lx || rx <= float(x0) || lx >= float(x1) { continue }
+                    let cStart = int(lx.floor()); let cEnd = int(rx.floor())
+                    if cStart == cEnd {
+                        let px = cStart - x0
+                        if px >= 0 && px < rowW { cov[px] += int((rx - lx) * 64.0f + 0.5f) }
+                    } else {
+                        if cStart >= x0 && cStart < x1 { cov[cStart - x0] += int((float(cStart + 1) - lx) * 64.0f + 0.5f) }
+                        var cx = if cStart + 1 > x0 { cStart + 1 } else { x0 }
+                        let lim = if cEnd < x1 { cEnd } else { x1 }
+                        while cx < lim { cov[cx - x0] += 64; cx += 1 }
+                        if cEnd >= x0 && cEnd < x1 { cov[cEnd - x0] += int((rx - float(cEnd)) * 64.0f + 0.5f) }
+                    }
+                }
+            }
+        }
+        for i in 0..rowW {
+            let c = cov[i]
+            if c > 0 {
+                let cc = if c > 256 { 256 } else { c }
+                let a = (cc * alpha255 + 128) / 256
+                if a > 0 { blendRgbaPx(mut &img, x0 + i, py, sr, sg, sb, a) }
+            }
+        }
+    }
+}
+
+fn rasterStrokeSeg(img: mut &tui_gfx.Image, x0: float, y0: float, x1: float, y1: float, halfW: float, sr: int, sg: int, sb: int, alpha255: int) {
+    let minX = max(0, int((fmin(x0, x1) - halfW - 1.0f).floor()))
+    let maxX = min(img.w - 1, int((fmax(x0, x1) + halfW + 1.0f).ceil()))
+    let minY = max(0, int((fmin(y0, y1) - halfW - 1.0f).floor()))
+    let maxY = min(img.h - 1, int((fmax(y0, y1) + halfW + 1.0f).ceil()))
+    let dx = x1 - x0; let dy = y1 - y0
+    let len2 = dx * dx + dy * dy
+    for py in minY..(maxY + 1) {
+        let cy = float(py) + 0.5f
+        for px in minX..(maxX + 1) {
+            let cx = float(px) + 0.5f
+            var t = 0.0f
+            if len2 > 1.0e-6f {
+                t = ((cx - x0) * dx + (cy - y0) * dy) / len2
+                if t < 0.0f { t = 0.0f } else if t > 1.0f { t = 1.0f }
+            }
+            let ex = x0 + t * dx - cx
+            let ey = y0 + t * dy - cy
+            let d = (ex * ex + ey * ey).sqrt()
+            if d < halfW + 0.5f {
+                let cov = fmax(0.0f, fmin(1.0f, halfW + 0.5f - d))
+                let a = int(cov * float(alpha255) + 0.5f)
+                if a > 0 { blendRgbaPx(mut &img, px, py, sr, sg, sb, a) }
+            }
+        }
+    }
+}
+
+fn rasterStrokeSubpaths(img: mut &tui_gfx.Image, subs: &[][]float, subClosed: &[]bool, cssRgba: u32, opacity: float, strokeW: float) {
+    if cssRgba == u32(0) || strokeW <= 0.0f || len(subs) == 0 { return }
+    let sr = int((cssRgba >> 24) & u32(0xFF))
+    let sg = int((cssRgba >> 16) & u32(0xFF))
+    let sb = int((cssRgba >> 8) & u32(0xFF))
+    let baseA = int(cssRgba & u32(0xFF))
+    let alpha255 = clampByte255(int(float(baseA) * fmax(0.0f, fmin(1.0f, opacity)) + 0.5f))
+    if alpha255 <= 0 { return }
+    let halfW = fmax(0.5f, strokeW * 0.5f)
+    for si in 0..len(subs) {
+        let sp = &subs[si]
+        let np = len(sp) / 2
+        if np < 2 { continue }
+        for k in 0..(np - 1) {
+            rasterStrokeSeg(mut &img, sp[k * 2], sp[k * 2 + 1], sp[(k + 1) * 2], sp[(k + 1) * 2 + 1], halfW, sr, sg, sb, alpha255)
+        }
+        if si < len(subClosed) && subClosed[si] && np >= 3 {
+            rasterStrokeSeg(mut &img, sp[(np - 1) * 2], sp[(np - 1) * 2 + 1], sp[0], sp[1], halfW, sr, sg, sb, alpha255)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Unified SVG Traversal (Vector & Raster Sinks)
+
+fn walkSvgNodeRec(
+    a: &dom.DomArena, nid: u32, idMap: &FastMap[str, u32], sprites: &[ExternalSprite],
+    parentMat: Mat2D, parentStyle: SvgStyle, depth: int, allowSymbol: bool,
+    symBoxW: float, symBoxH: float,
+    ctx: mut &SvgWalkCtx
+): int {
+    let isRaster = ctx.mode == SINK_RASTER
+    if depth > 12 || nid == dom.NONE_NODE { return 0 }
+    if !isRaster && (ctx.budget <= 0 || ctx.totalOps >= MAX_SVG_COMPILE_OPS || len(ctx.cmds) >= MAX_SVG_CMD_BYTES) { return 0 }
+    if !isRaster { ctx.budget -= 1 }
+    let tag = a.nodes[int(nid)].tagOrKind
+    if tag < dom.TAG_FIRST { return 0 }
+    let customLower = if tag >= dom.TAG_CUSTOM { strings.toLowerAscii(&a.tagName(tag)) } else { "" }
+    if !allowSymbol && isNonRenderContainer(a, tag) { return 0 }
+
+    let st = resolveElemStyle(a, nid, parentStyle)
+    if st.displayNone { return 0 }
+
+    var mat = parentMat
+    match a.getAttrByName(nid, "transform") { Some(t) { mat = matMul(mat, parseTransformAttr(&t)) } None {} }
+
+    let isSym = allowSymbol && customLower == "symbol"
+    if tag == dom.TAG_G || tag == dom.TAG_A || tag == dom.TAG_SVG || isSym {
+        if tag == dom.TAG_SVG {
+            let sx = attrFloat(a, nid, "x", 0.0f); let sy = attrFloat(a, nid, "y", 0.0f)
+            if sx != 0.0f || sy != 0.0f { mat = matMul(mat, matTranslate(sx, sy)) }
+            match a.getViewBoxSlice(nid) {
+                Some(sl) {
+                    let vb = parseFloatList(&a.sliceToStr(sl))
+                    if len(vb) >= 4 && vb[2] > 0.0f && vb[3] > 0.0f {
+                        mat = matMul(mat, matScale(attrFloat(a, nid, "width", vb[2]) / vb[2], attrFloat(a, nid, "height", vb[3]) / vb[3]))
+                        mat = matMul(mat, matTranslate(-vb[0], -vb[1]))
+                    }
+                }
+                None {}
+            }
+        } else if isSym {
+            match a.getViewBoxSlice(nid) {
+                Some(sl) {
+                    let vb = parseFloatList(&a.sliceToStr(sl))
+                    if len(vb) >= 4 && vb[2] > 0.0f && vb[3] > 0.0f {
+                        let tw = if symBoxW > 0.0f { symBoxW } else { vb[2] }
+                        let th = if symBoxH > 0.0f { symBoxH } else { vb[3] }
+                        let fitSc = fmin(tw / vb[2], th / vb[3])
+                        let ox = (tw - vb[2] * fitSc) * 0.5f
+                        let oy = (th - vb[3] * fitSc) * 0.5f
+                        mat = matMul(mat, matTranslate(ox, oy))
+                        mat = matMul(mat, matScale(fitSc, fitSc))
+                        if vb[0] != 0.0f || vb[1] != 0.0f { mat = matMul(mat, matTranslate(-vb[0], -vb[1])) }
+                    }
+                }
+                None {}
+            }
+        }
+        var ops = 0
+        var ch = a.nodes[int(nid)].firstChild
+        while ch != dom.NONE_NODE && (isRaster || (ctx.budget > 0 && ctx.totalOps < MAX_SVG_COMPILE_OPS)) {
+            ops += walkSvgNodeRec(a, ch, idMap, sprites, mat, st, depth + 1, false, 0.0f, 0.0f, ctx)
+            ch = a.nodes[int(ch)].nextSibling
+        }
+        return ops
+    }
+
+    if tag == dom.TAG_USE {
+        let t = resolveUseTargetEx(a, nid, idMap, sprites)
+        if t.nodeId == dom.NONE_NODE { return 0 }
+        let ux = attrFloat(a, nid, "x", 0.0f); let uy = attrFloat(a, nid, "y", 0.0f)
+        let useMat = if ux != 0.0f || uy != 0.0f { matMul(mat, matTranslate(ux, uy)) } else { mat }
+        let uw = attrDimNoPct(a, nid, "width", ctx.viewportW)
+        let uh = attrDimNoPct(a, nid, "height", ctx.viewportH)
+        if t.spriteIdx >= 0 && t.spriteIdx < len(sprites) {
+            return walkSvgNodeRec(&sprites[t.spriteIdx].arena, t.nodeId, &sprites[t.spriteIdx].idMap, sprites, useMat, st, depth + 1, true, uw, uh, ctx)
+        }
+        return walkSvgNodeRec(a, t.nodeId, idMap, sprites, useMat, st, depth + 1, true, uw, uh, ctx)
+    }
+
+    if st.hidden { return 0 }
+    let fillCol = effectiveFill(st); let strokeCol = effectiveStroke(st)
+    if customLower == "text" {
+        if isRaster { return 0 }
+        let tx = attrFloat(a, nid, "x", 0.0f); let ty = attrFloat(a, nid, "y", st.fontSize)
+        let txt = strings.trim(&a.textContent(nid))
+        let rawSz = st.fontSize * matScaleAvg(mat)
+        if len(txt) > 0 && fillCol != u32(0) && rawSz > 0.0f {
+            let clampedSz = fmax(6.0f, fmin(200.0f, rawSz))
+            let szPt = int(clampedSz + 0.5f)
+            let ab = (st.textAlign & 0x0F) | (if st.fontBold { 0x10 } else { 0 })
+            emitDrawText(mut &ctx.cmds, matX(mat, tx, ty), matY(mat, tx, ty), ab, szPt, fillCol, &txt)
+            ctx.totalOps += 1
+            return 1
+        }
+        return 0
+    }
+    if ctx.mode == SINK_TEXT_ONLY { return 0 }
+
+    let scaledStrokeW = st.strokeWidth * matScaleAvg(mat)
+    let fillOp = st.opacity * st.fillOpacity
+    let strokeOp = st.opacity * st.strokeOpacity
+
+    if tag == dom.TAG_RECT {
+        let rx0 = attrFloat(a, nid, "x", 0.0f); let ry0 = attrFloat(a, nid, "y", 0.0f)
+        let rw = attrFloat(a, nid, "width", 0.0f); let rh = attrFloat(a, nid, "height", 0.0f)
+        if rw <= 0.0f || rh <= 0.0f { return 0 }
+        let oRx = attrFloatOpt(a, nid, "rx"); let oRy = attrFloatOpt(a, nid, "ry")
+        let radX = fmin(rw * 0.5f, match oRx { Some(v) { v } None { match oRy { Some(v) { v } None { 0.0f } } } })
+        let radY = fmin(rh * 0.5f, match oRy { Some(v) { v } None { match oRx { Some(v) { v } None { 0.0f } } } })
+        if isRaster {
+            let pts = buildRoundedRectPts(mat, rx0, ry0, rw, rh, radX, radY)
+            let subs: [][]float = [pts]; let cls: []bool = [true]
+            if !st.fillNone && st.fillCssRgba != u32(0) { rasterFillSubpaths(mut &ctx.img, &subs, st.fillCssRgba, fillOp, false) }
+            if !st.strokeNone && st.strokeCssRgba != u32(0) && scaledStrokeW > 0.0f { rasterStrokeSubpaths(mut &ctx.img, &subs, &cls, st.strokeCssRgba, strokeOp, scaledStrokeW) }
+            return 1
+        }
+        var ops = 0
+        if matIsAxisAligned(mat) && strokeCol == u32(0) && (radX - radY).abs() < 1.0e-3f && (mat.a - mat.d).abs() < 1.0e-3f {
+            if fillCol != u32(0) {
+                emitFillRect(mut &ctx.cmds, matX(mat, rx0, ry0), matY(mat, rx0, ry0), rw * mat.a, rh * mat.d, radX * mat.a, fillCol)
+                ops += 1
+            }
+        } else {
+            var pts = buildRoundedRectPts(mat, rx0, ry0, rw, rh, radX, radY)
+            if fillCol != u32(0) && len(pts) >= 6 { emitFillPolygon(mut &ctx.cmds, fillCol, &pts); ops += 1 }
+            if strokeCol != u32(0) && scaledStrokeW > 0.0f && len(pts) >= 4 {
+                append(mut &pts, pts[0]); append(mut &pts, pts[1])
+                emitStrokePolyline(mut &ctx.cmds, strokeCol, scaledStrokeW, &pts); ops += 1
+            }
+        }
+        ctx.totalOps += ops
+        return ops
+    }
+    if tag == dom.TAG_CIRCLE || tag == dom.TAG_ELLIPSE {
+        let cx = attrFloat(a, nid, "cx", 0.0f); let cy = attrFloat(a, nid, "cy", 0.0f)
+        let rx = if tag == dom.TAG_CIRCLE { attrFloat(a, nid, "r", 0.0f) } else { attrFloat(a, nid, "rx", 0.0f) }
+        let ry = if tag == dom.TAG_CIRCLE { rx } else { attrFloat(a, nid, "ry", 0.0f) }
+        if rx <= 0.0f || ry <= 0.0f { return 0 }
+        if isRaster {
+            var pts: []float = withCapacity(72)
+            for k in 0..36 {
+                let ang = math.TAU * (float(k) / 36.0f)
+                appendPtTransformed(mut &pts, mat, cx + rx * ang.cos(), cy + ry * ang.sin())
+            }
+            let subs: [][]float = [pts]; let cls: []bool = [true]
+            if !st.fillNone && st.fillCssRgba != u32(0) { rasterFillSubpaths(mut &ctx.img, &subs, st.fillCssRgba, fillOp, false) }
+            if !st.strokeNone && st.strokeCssRgba != u32(0) && scaledStrokeW > 0.0f { rasterStrokeSubpaths(mut &ctx.img, &subs, &cls, st.strokeCssRgba, strokeOp, scaledStrokeW) }
+            return 1
+        }
+        if tag == dom.TAG_CIRCLE && matIsUniformScale(mat) {
+            if fillCol != u32(0) || (strokeCol != u32(0) && scaledStrokeW > 0.0f) {
+                emitDrawCircle(mut &ctx.cmds, matX(mat, cx, cy), matY(mat, cx, cy), rx * mat.a, scaledStrokeW, fillCol, strokeCol)
+                ctx.totalOps += 1; return 1
+            }
+            return 0
+        }
+        let eOps = compileEllipseShape(mat, cx, cy, rx, ry, fillCol, strokeCol, scaledStrokeW, mut &ctx.cmds)
+        ctx.totalOps += eOps; return eOps
+    }
+    if tag == dom.TAG_LINE {
+        let x1 = attrFloat(a, nid, "x1", 0.0f); let y1 = attrFloat(a, nid, "y1", 0.0f)
+        let x2 = attrFloat(a, nid, "x2", 0.0f); let y2 = attrFloat(a, nid, "y2", 0.0f)
+        if isRaster {
+            let col = if !st.strokeNone && st.strokeCssRgba != u32(0) { st.strokeCssRgba } else { st.fillCssRgba }
+            if col != u32(0) && scaledStrokeW > 0.0f {
+                let pts = [matX(mat, x1, y1), matY(mat, x1, y1), matX(mat, x2, y2), matY(mat, x2, y2)]
+                let subs: [][]float = [pts]; let cls: []bool = [false]
+                rasterStrokeSubpaths(mut &ctx.img, &subs, &cls, col, strokeOp, scaledStrokeW)
+                return 1
+            }
+            return 0
+        }
+        let col = if strokeCol != u32(0) { strokeCol } else { fillCol }
+        if col != u32(0) && scaledStrokeW > 0.0f {
+            let pts = [matX(mat, x1, y1), matY(mat, x1, y1), matX(mat, x2, y2), matY(mat, x2, y2)]
+            emitStrokePolyline(mut &ctx.cmds, col, scaledStrokeW, &pts)
+            ctx.totalOps += 1; return 1
+        }
+        return 0
+    }
+    if tag == dom.TAG_POLYLINE || tag == dom.TAG_POLYGON {
+        match a.getAttrByName(nid, "points") {
+            None { return 0 }
+            Some(pStr) {
+                let rawPts = parseFloatList(&pStr); let np = len(rawPts) / 2
+                if np < 2 { return 0 }
+                var pts: []float = withCapacity(np * 2 + 2)
+                for k in 0..np {
+                    append(mut &pts, matX(mat, rawPts[k * 2], rawPts[k * 2 + 1]))
+                    append(mut &pts, matY(mat, rawPts[k * 2], rawPts[k * 2 + 1]))
+                }
+                if isRaster {
+                    let subs: [][]float = [pts]; let cls: []bool = [tag == dom.TAG_POLYGON]
+                    if !st.fillNone && st.fillCssRgba != u32(0) && np >= 3 {
+                        rasterFillSubpaths(mut &ctx.img, &subs, st.fillCssRgba, fillOp, st.fillEvenOdd)
+                    }
+                    if !st.strokeNone && st.strokeCssRgba != u32(0) && scaledStrokeW > 0.0f {
+                        rasterStrokeSubpaths(mut &ctx.img, &subs, &cls, st.strokeCssRgba, strokeOp, scaledStrokeW)
+                    }
+                    return 1
+                }
+                var ops = 0
+                if fillCol != u32(0) && np >= 3 { emitFillPolygon(mut &ctx.cmds, fillCol, &pts); ops += 1 }
+                if strokeCol != u32(0) && scaledStrokeW > 0.0f {
+                    if tag == dom.TAG_POLYGON { append(mut &pts, pts[0]); append(mut &pts, pts[1]) }
+                    emitStrokePolyline(mut &ctx.cmds, strokeCol, scaledStrokeW, &pts); ops += 1
+                }
+                ctx.totalOps += ops; return ops
+            }
+        }
+    }
+    if tag == dom.TAG_PATH {
+        match a.getAttr(nid, dom.ATTR_D) {
+            None { return 0 }
+            Some(dSl) {
+                let dStr = a.sliceToStr(dSl)
+                if isRaster {
+                    let parsed = parsePathSubpaths(&dStr, mat)
+                    if len(parsed.subs) == 0 { return 0 }
+                    if !st.fillNone && st.fillCssRgba != u32(0) {
+                        rasterFillSubpaths(mut &ctx.img, &parsed.subs, st.fillCssRgba, fillOp, st.fillEvenOdd)
+                    }
+                    if !st.strokeNone && st.strokeCssRgba != u32(0) && scaledStrokeW > 0.0f {
+                        rasterStrokeSubpaths(mut &ctx.img, &parsed.subs, &parsed.subClosed, st.strokeCssRgba, strokeOp, scaledStrokeW)
+                    }
+                    return 1
+                }
+                let pOps = compilePathD(&dStr, mat, fillCol, strokeCol, scaledStrokeW, mut &ctx.cmds)
+                ctx.totalOps += pOps
+                return pOps
+            }
+        }
+    }
+    return 0
+}
+
+fn compileSvgSubtreeCore(
+    a: &dom.DomArena, svgNodeId: u32, cssColorRgba: u32,
+    baseOpacity: float, boxW: float, boxH: float, mode: int,
+    sprites: &[ExternalSprite]
+): SvgCompiled {
+    var logW = attrDimNoPct(a, svgNodeId, "width", if boxW > 0.0f { boxW } else { 100.0f })
+    var logH = attrDimNoPct(a, svgNodeId, "height", if boxH > 0.0f { boxH } else { 100.0f })
+    var rootMat = matIdent()
+    match a.getViewBoxSlice(svgNodeId) {
+        Some(sl) {
+            let vb = parseFloatList(&a.sliceToStr(sl))
+            if len(vb) >= 4 && vb[2] > 0.0f && vb[3] > 0.0f {
+                logW = vb[2]; logH = vb[3]
+                if vb[0] != 0.0f || vb[1] != 0.0f { rootMat = matTranslate(-vb[0], -vb[1]) }
+            }
+        }
+        None {}
+    }
+    var idMap: FastMap[str, u32] = newFastMap()
+    indexSvgIds(a, svgNodeId, mut &idMap)
+    let rootSt = resolveElemStyle(a, svgNodeId, rootSvgStyle(cssColorRgba, baseOpacity))
+    var ctx = SvgWalkCtx{mode: mode, budget: MAX_SVG_VISIT_NODES, totalOps: 0, viewportW: logW, viewportH: logH, cmds: [], img: tui_gfx.Image{w: 0, h: 0, rgba: []}}
+    var ops = 0
+    if !rootSt.displayNone {
+        var ch = a.nodes[int(svgNodeId)].firstChild
+        while ch != dom.NONE_NODE && ctx.budget > 0 && ctx.totalOps < MAX_SVG_COMPILE_OPS {
+            ops += walkSvgNodeRec(a, ch, &idMap, sprites, rootMat, rootSt, 0, false, 0.0f, 0.0f, mut &ctx)
+            ch = a.nodes[int(ch)].nextSibling
+        }
+    }
+    return SvgCompiled{logicalW: logW, logicalH: logH, cmds: ctx.cmds, ops: ops}
+}
+
+pub fn compileSvgSubtreeWithSprites(a: &dom.DomArena, svgNodeId: u32, cssColorRgba: u32, baseOpacity: float, boxW: float, boxH: float, sprites: &[ExternalSprite]): SvgCompiled {
+    return compileSvgSubtreeCore(a, svgNodeId, cssColorRgba, baseOpacity, boxW, boxH, SINK_VECTOR, sprites)
+}
+
+pub fn compileSvgSubtree(a: &dom.DomArena, svgNodeId: u32, cssColorRgba: u32, baseOpacity: float, boxW: float, boxH: float): SvgCompiled {
+    let empty: []ExternalSprite = []
+    return compileSvgSubtreeCore(a, svgNodeId, cssColorRgba, baseOpacity, boxW, boxH, SINK_VECTOR, &empty)
+}
+
+/// Compiles only `<text>` elements from an `<svg>` subtree (used to overlay crisp TTF labels atop rasterized compound paths).
+pub fn compileSvgTextOnlyWithSprites(a: &dom.DomArena, svgNodeId: u32, cssColorRgba: u32, baseOpacity: float, boxW: float, boxH: float, sprites: &[ExternalSprite]): SvgCompiled {
+    return compileSvgSubtreeCore(a, svgNodeId, cssColorRgba, baseOpacity, boxW, boxH, SINK_TEXT_ONLY, sprites)
+}
+
+pub fn compileSvgTextOnly(a: &dom.DomArena, svgNodeId: u32, cssColorRgba: u32, baseOpacity: float, boxW: float, boxH: float): SvgCompiled {
+    let empty: []ExternalSprite = []
+    return compileSvgSubtreeCore(a, svgNodeId, cssColorRgba, baseOpacity, boxW, boxH, SINK_TEXT_ONLY, &empty)
+}
+
+/// Rasterizes an inline `<svg>` DOM subtree into a transparent-background HiDPI RGBA8888 `tui_gfx.Image`
+/// with exact 4x-AA even-odd and non-zero winding compound-path hole subtraction.
+pub fn rasterizeSvgSubtreeWithSprites(
+    a: &dom.DomArena, svgNodeId: u32, cssColorRgba: u32,
+    baseOpacity: float, boxW: float, boxH: float, dpiScale: int,
+    sprites: &[ExternalSprite]
+): Option[tui_gfx.Image] {
+    var logW = attrDimNoPct(a, svgNodeId, "width", if boxW > 0.0f { boxW } else { 100.0f })
+    var logH = attrDimNoPct(a, svgNodeId, "height", if boxH > 0.0f { boxH } else { 100.0f })
+    var vbX = 0.0f; var vbY = 0.0f
+    match a.getViewBoxSlice(svgNodeId) {
+        Some(sl) {
+            let vb = parseFloatList(&a.sliceToStr(sl))
+            if len(vb) >= 4 && vb[2] > 0.0f && vb[3] > 0.0f {
+                vbX = vb[0]; vbY = vb[1]; logW = vb[2]; logH = vb[3]
+            }
+        }
+        None {}
+    }
+    if !(logW > 0.0f && logW <= 1.0e7f) || !(logH > 0.0f && logH <= 1.0e7f) { return None }
+    let dispW = if boxW > 0.5f && boxW <= 1.0e7f { boxW } else { logW }
+    let dispH = if boxH > 0.5f && boxH <= 1.0e7f { boxH } else { logH }
+    let sc = if dpiScale > 0 && dpiScale <= 4 { dpiScale } else { 2 }
+    var fW = dispW * float(sc); var fH = dispH * float(sc)
+    if !(fW > 0.0f && fW <= 1.0e9f) || !(fH > 0.0f && fH <= 1.0e9f) { return None }
+    if fW > 1024.0f || fH > 1024.0f {
+        let capSc = fmin(1024.0f / fW, 1024.0f / fH)
+        fW = fW * capSc; fH = fH * capSc
+    }
+    let pxW = max(4, min(1024, int(fW + 0.5f)))
+    let pxH = max(4, min(1024, int(fH + 0.5f)))
+
+    let fitSc = fmin(float(pxW) / logW, float(pxH) / logH)
+    let offX = (float(pxW) - logW * fitSc) * 0.5f
+    let offY = (float(pxH) - logH * fitSc) * 0.5f
+    var rootMat = matMul(matTranslate(offX, offY), matScale(fitSc, fitSc))
+    if vbX != 0.0f || vbY != 0.0f { rootMat = matMul(rootMat, matTranslate(-vbX, -vbY)) }
+
+    var idMap: FastMap[str, u32] = newFastMap()
+    indexSvgIds(a, svgNodeId, mut &idMap)
+    let rootSt = resolveElemStyle(a, svgNodeId, rootSvgStyle(cssColorRgba, baseOpacity))
+    if rootSt.displayNone { return None }
+
+    var ctx = SvgWalkCtx{
+        mode: SINK_RASTER, budget: MAX_SVG_VISIT_NODES, totalOps: 0, viewportW: logW, viewportH: logH, cmds: [],
+        img: tui_gfx.Image{w: pxW, h: pxH, rgba: array(pxW * pxH * 4, byte(0))}
+    }
+    var ops = 0
+    var ch = a.nodes[int(svgNodeId)].firstChild
+    while ch != dom.NONE_NODE {
+        ops += walkSvgNodeRec(a, ch, &idMap, sprites, rootMat, rootSt, 0, false, 0.0f, 0.0f, mut &ctx)
+        ch = a.nodes[int(ch)].nextSibling
+    }
+    if ops == 0 { return None }
+    return Some(ctx.img)
+}
+
+pub fn rasterizeSvgSubtree(
+    a: &dom.DomArena, svgNodeId: u32, cssColorRgba: u32,
+    baseOpacity: float, boxW: float, boxH: float, dpiScale: int
+): Option[tui_gfx.Image] {
+    let empty: []ExternalSprite = []
+    return rasterizeSvgSubtreeWithSprites(a, svgNodeId, cssColorRgba, baseOpacity, boxW, boxH, dpiScale, &empty)
+}

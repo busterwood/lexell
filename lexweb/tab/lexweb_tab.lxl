@@ -1,0 +1,1409 @@
+// lexweb_tab: Isolated single-threaded, site-instance (1-origin-per-process) tab worker binary.
+//
+// CLI:
+//   lexweb-tab [--sandbox] [--origin <origin>] [--ctrl-fd <N>] [--net-fd <N>]
+//              [--portal-sock <path>] [--warc <path>] [--self-test]
+//
+// Architecture:
+// - Binds `--portal-sock` (AF_UNIX SOCK_STREAM) BEFORE entering strict Landlock + seccomp-BPF
+//   sandbox (`sandbox.enterTabSandbox()`), then signals `MSG_TAB_READY` over `--ctrl-fd`.
+// - Multiplexes 1..N same-origin `TabSlot` sessions inside ONE sandboxed worker process over
+//   ONE `--net-fd` (`lexweb-net` broker) and ONE `--portal-sock` (`OP_MOUNT_PORTAL`).
+// - All network fetches, form POSTs, cookies, localStorage, and SHA-256 Bytecode CAS route
+//   through `net_client.NetClient` over `--net-fd` (`ipc/proto` + kernel-sealed `SCM_RIGHTS`
+//   `SHARE_RO` memfds) to `lexweb-net`.
+// - In portal mode (`--portal-sock`), paints the active `TabSlot` directly to `lexui-host` via
+//   `OP_MOUNT_PORTAL` (`lexui+unix://`), handling tab switching, resize, scroll, form inputs,
+//   clicks, zoom, timers, progressive assets, and DevTools telemetry with 0 quiescent wakeups.
+
+import "binary"
+import "math"
+import "os"
+import "strings"
+import "time"
+import "../../lexui/host/arena" as lex_arena
+import "../../lexui/client/lexui"
+import "../dom/arena_dom" as dom
+import "../css/layout"
+import "../css/paint_lexui" as paint
+import "../ipc/proto"
+import "../ipc/sandbox"
+import "../ipc/shm"
+import "../net/filter"
+import "../net/net_broker"
+import "../net/net_client"
+import "../net/storage"
+import "../net/whatwg_url"
+import "../shell/page_session"
+
+type TabCli = value record {
+    sandboxOn: bool
+    origin: str
+    ctrlFd: int
+    netFd: int
+    portalSock: str
+    warcPath: str
+    selfTest: bool
+    help: bool
+}
+
+type TabSlot = record {
+    tabId: int
+    session: page_session.PageSession
+    zoomPct: int
+    hasContent: bool
+    needsRepaint: bool
+    uploadedConnGen: int
+    savedCustomFonts: []lexui.FontDefReq
+}
+
+type TabWorker = record {
+    slots: []TabSlot
+    activeSlotIdx: int
+    cmdSlotIdx: int
+    net: net_client.NetClient
+    ui: lexui.Ui
+    lockedOrigin: str
+    ctrlFd: int
+    portalSock: str
+    portalListenFd: int
+    portalConnFd: int
+    portalConnGen: int
+    sharedStyleBase: int
+    frameSeq: u32
+    vpW: float
+    vpH: float
+    progressiveOn: bool
+    webSansInited: bool
+    webSansFonts: paint.WebSansFontIds
+    rxScratch: []byte
+}
+
+fn die(msg: &str): never {
+    eprintln("lexweb-tab: " + msg)
+    os.quit(1)
+}
+
+fn printHelp() {
+    println("Usage: lexweb-tab [options]")
+    println("  --sandbox             Enter strict Landlock + seccomp-BPF / LexKernel sandbox")
+    println("  --origin ORIGIN       Lock worker to a single origin (site-instance per origin)")
+    println("  --ctrl-fd N           Inherited AF_UNIX control socket FD to browser shell")
+    println("  --net-fd N            Inherited AF_UNIX network broker socket FD to lexweb-net")
+    println("  --portal-sock PATH    AF_UNIX socket path for direct lexui-host OP_MOUNT_PORTAL")
+    println("  --warc PATH           Optional local WARC/1.1 archive for offline standalone mode")
+    println("  --self-test           Run built-in sandbox + render + trim verification and exit")
+    println("  -h, --help            Show this help message")
+}
+
+fn parseIntStrict(s: &str): Result[int, str] {
+    let t = strings.trim(s)
+    if len(t) == 0 { return Err("empty integer") }
+    var neg = false
+    var i = 0
+    if strByte(&t, 0) == byte('-') { neg = true; i = 1 }
+    if i >= len(t) { return Err("invalid integer: " + t) }
+    var acc = 0
+    while i < len(t) {
+        let c = strByte(&t, i)
+        if c < byte('0') || c > byte('9') { return Err("invalid integer: " + t) }
+        acc = acc * 10 + int(c - byte('0'))
+        i += 1
+    }
+    return Ok(if neg { -acc } else { acc })
+}
+
+fn parseCli(args: &[]str): Result[TabCli, str] {
+    var cfg = TabCli{
+        sandboxOn: false, origin: "", ctrlFd: -1, netFd: -1,
+        portalSock: "", warcPath: "", selfTest: false, help: false
+    }
+    var i = 0
+    while i < len(args) {
+        let a = &args[i]
+        if a == "-h" || a == "--help" {
+            cfg.help = true
+            return Ok(cfg)
+        } else if a == "--sandbox" {
+            cfg.sandboxOn = true
+        } else if a == "--self-test" {
+            cfg.selfTest = true
+        } else if a == "--origin" {
+            if i + 1 >= len(args) { return Err("--origin requires a value") }
+            i += 1
+            cfg.origin = args[i].clone()
+        } else if strings.startsWith(a, "--origin=") {
+            cfg.origin = a[9..len(a)].clone()
+        } else if a == "--ctrl-fd" {
+            if i + 1 >= len(args) { return Err("--ctrl-fd requires an integer FD") }
+            i += 1
+            cfg.ctrlFd = try parseIntStrict(&args[i])
+        } else if strings.startsWith(a, "--ctrl-fd=") {
+            cfg.ctrlFd = try parseIntStrict(&a[10..len(a)])
+        } else if a == "--net-fd" {
+            if i + 1 >= len(args) { return Err("--net-fd requires an integer FD") }
+            i += 1
+            cfg.netFd = try parseIntStrict(&args[i])
+        } else if strings.startsWith(a, "--net-fd=") {
+            cfg.netFd = try parseIntStrict(&a[9..len(a)])
+        } else if a == "--portal-sock" {
+            if i + 1 >= len(args) { return Err("--portal-sock requires a PATH") }
+            i += 1
+            cfg.portalSock = args[i].clone()
+        } else if strings.startsWith(a, "--portal-sock=") {
+            cfg.portalSock = a[14..len(a)].clone()
+        } else if a == "--warc" {
+            if i + 1 >= len(args) { return Err("--warc requires a PATH") }
+            i += 1
+            cfg.warcPath = args[i].clone()
+        } else if strings.startsWith(a, "--warc=") {
+            cfg.warcPath = a[7..len(a)].clone()
+        } else {
+            return Err("unknown argument: " + a.clone())
+        }
+        i += 1
+    }
+    return Ok(cfg)
+}
+
+fn newTabSlot(tabId: int, vpW: float, vpH: float): TabSlot {
+    return TabSlot{
+        tabId: tabId,
+        session: page_session.newPageSession(vpW, vpH),
+        zoomPct: 100,
+        hasContent: false,
+        needsRepaint: false,
+        uploadedConnGen: 0,
+        savedCustomFonts: []
+    }
+}
+
+fn newTabWorker(cfg: &TabCli): Result[TabWorker, str] {
+    // Warm the tiny 4x128 process font-metrics cache BEFORE entering sandbox.
+    let _fm = layout.defaultFontMetrics()
+    let _ht0 = shm.adviseHeapTrim()
+
+    var net = net_client.disconnected()
+    if len(cfg.warcPath) > 0 && cfg.netFd < 0 {
+        var broker = try net_broker.newOfflineBroker(":memory:")
+        let _cnt = try broker.loadWarc(&cfg.warcPath)
+        net = net_client.fromBroker(broker)
+    } else if cfg.netFd >= 0 {
+        net = net_client.fromSocketFd(cfg.netFd)
+    }
+
+    var listenFd = -1
+    if len(&cfg.portalSock) > 0 {
+        listenFd = try shm.unixListen(&cfg.portalSock)
+    }
+
+    var ui = lexui.newHeadless()
+    lexui.setInstanceSalt(os.pid())
+    var initSlots: []TabSlot = []
+    append(mut &initSlots, newTabSlot(0, 1280.0f, 800.0f))
+    return Ok(TabWorker{
+        slots: initSlots,
+        activeSlotIdx: 0,
+        cmdSlotIdx: 0,
+        net: net,
+        ui: ui,
+        lockedOrigin: cfg.origin.clone(),
+        ctrlFd: cfg.ctrlFd,
+        portalSock: cfg.portalSock.clone(),
+        portalListenFd: listenFd,
+        portalConnFd: -1,
+        portalConnGen: 0,
+        sharedStyleBase: -1,
+        frameSeq: u32(0),
+        vpW: 1280.0f,
+        vpH: 800.0f,
+        progressiveOn: len(&cfg.portalSock) > 0,
+        webSansInited: false,
+        webSansFonts: paint.WebSansFontIds{regId: 0, boldId: 0, italId: 0, biId: 0},
+        rxScratch: array(65536, byte(0))
+    })
+}
+
+fn findSlotIdx(w: &TabWorker, tabId: int): int {
+    for i in 0..len(w.slots) {
+        if w.slots[i].tabId == tabId { return i }
+    }
+    return -1
+}
+
+fn ensureSlotIdx(w: mut &TabWorker, tabId: int): int {
+    let existing = findSlotIdx(w, tabId)
+    if existing >= 0 { return existing }
+    // Reuse the initial unused default slot (tabId == 0) when attaching the first real tabId.
+    if tabId != 0 && len(w.slots) == 1 && w.slots[0].tabId == 0 && !w.slots[0].hasContent {
+        w.slots[0].tabId = tabId
+        return 0
+    }
+    append(mut &w.slots, newTabSlot(tabId, w.vpW, w.vpH))
+    return len(w.slots) - 1
+}
+
+fn resolveCmdSlotIdx(w: mut &TabWorker): int {
+    if w.cmdSlotIdx >= 0 && w.cmdSlotIdx < len(w.slots) { return w.cmdSlotIdx }
+    if w.activeSlotIdx >= 0 && w.activeSlotIdx < len(w.slots) { return w.activeSlotIdx }
+    let idx = ensureSlotIdx(w, 0)
+    w.activeSlotIdx = idx
+    w.cmdSlotIdx = idx
+    return idx
+}
+
+fn zoomFactor(w: &TabWorker, slotIdx: int): float {
+    let zp = if slotIdx >= 0 && slotIdx < len(w.slots) && w.slots[slotIdx].zoomPct > 0 {
+        w.slots[slotIdx].zoomPct
+    } else { 100 }
+    return float(zp) / 100.0f
+}
+
+fn cssVpW(w: &TabWorker, slotIdx: int): float { return w.vpW / zoomFactor(w, slotIdx) }
+fn cssVpH(w: &TabWorker, slotIdx: int): float { return w.vpH / zoomFactor(w, slotIdx) }
+
+fn ensureWebSans(w: mut &TabWorker, slotIdx: int) {
+    if !w.webSansInited {
+        w.webSansInited = true
+        w.webSansFonts = paint.initWebSansFonts(mut &w.ui)
+    }
+    if slotIdx >= 0 && slotIdx < len(w.slots) {
+        w.slots[slotIdx].session.paintState.enableWebSansFonts(w.webSansFonts)
+    }
+}
+
+fn snapshotPendingCustomFonts(w: mut &TabWorker, slotIdx: int) {
+    if slotIdx < 0 || slotIdx >= len(w.slots) { return }
+    for i in 0..len(w.ui.pendingFonts) {
+        let f = &w.ui.pendingFonts[i]
+        if f.fontId < 3 || f.fontId >= paint.WEB_SANS_REG_FONT_ID || len(&f.ttfBytes) == 0 { continue }
+        var exists = false
+        for j in 0..len(w.slots[slotIdx].savedCustomFonts) {
+            if w.slots[slotIdx].savedCustomFonts[j].fontId == f.fontId { exists = true; break }
+        }
+        if !exists {
+            append(mut &w.slots[slotIdx].savedCustomFonts, lexui.FontDefReq{fontId: f.fontId, ttfBytes: f.ttfBytes.clone()})
+        }
+    }
+}
+
+fn prepareSlotForPortalPaint(w: mut &TabWorker, slotIdx: int) {
+    if slotIdx < 0 || slotIdx >= len(w.slots) { return }
+    ensureWebSans(w, slotIdx)
+    if w.sharedStyleBase < 0 {
+        w.sharedStyleBase = w.ui.allocStyleRange(6)
+    }
+    w.slots[slotIdx].session.paintState.styleBase = w.sharedStyleBase
+    w.slots[slotIdx].session.paintState.rootStyleId = w.sharedStyleBase
+    w.slots[slotIdx].session.paintState.canvasBgCache = u32(0)
+    w.slots[slotIdx].session.paintState.canvasFgCache = u32(0)
+    if w.slots[slotIdx].uploadedConnGen != w.portalConnGen {
+        let hadUploaded = w.slots[slotIdx].session.paintState.uploadedImages.size() > 0 ||
+                          w.slots[slotIdx].session.paintState.maskImgCache.size() > 0 ||
+                          w.slots[slotIdx].session.paintState.svgRasterKey.size() > 0 ||
+                          (w.slots[slotIdx].uploadedConnGen > 0 && w.slots[slotIdx].hasContent)
+        w.slots[slotIdx].session.paintState.formStylesReady = false
+        w.slots[slotIdx].session.paintState.linkMap = newFastMap[str, u64]()
+        w.slots[slotIdx].session.paintState.uploadedImages = newFastMap[u32, u32]()
+        w.slots[slotIdx].session.paintState.uploadedImgIds = []
+        w.slots[slotIdx].session.paintState.maskImgCache = newFastMap[str, u32]()
+        w.slots[slotIdx].session.paintState.svgRasterKey = newFastMap[u32, int]()
+        for fi in 0..len(w.slots[slotIdx].savedCustomFonts) {
+            let cf = &w.slots[slotIdx].savedCustomFonts[fi]
+            w.ui.defineFont(cf.fontId, &cf.ttfBytes)
+            if cf.fontId >= w.ui.nextCustomFontId { w.ui.nextCustomFontId = cf.fontId + 1 }
+        }
+        w.slots[slotIdx].uploadedConnGen = w.portalConnGen
+        if hadUploaded && w.slots[slotIdx].hasContent && !w.slots[slotIdx].session.trimmedForBg {
+            w.slots[slotIdx].session.restoreFromBackground(cssVpW(w, slotIdx), cssVpH(w, slotIdx), false)
+            w.slots[slotIdx].needsRepaint = true
+        }
+    }
+}
+
+fn switchActiveSlot(w: mut &TabWorker, newIdx: int) {
+    if newIdx < 0 || newIdx >= len(w.slots) { return }
+    if w.activeSlotIdx == newIdx {
+        if w.portalConnFd >= 0 { prepareSlotForPortalPaint(w, newIdx) }
+        return
+    }
+    w.activeSlotIdx = newIdx
+    w.ui.resetRetained()
+    w.ui.clearFrameEvents()
+    if w.slots[newIdx].session.scrollY <= 0.0f {
+        w.slots[newIdx].session.paintState.resetScrollPending = true
+    }
+    if w.portalConnFd >= 0 {
+        prepareSlotForPortalPaint(w, newIdx)
+    }
+    if w.slots[newIdx].hasContent && !w.slots[newIdx].session.trimmedForBg {
+        let cw = cssVpW(w, newIdx)
+        let ch = cssVpH(w, newIdx)
+        if w.slots[newIdx].session.lastVpW != cw || w.slots[newIdx].session.lastVpH != ch {
+            w.slots[newIdx].session.recomputeStylesAndLayout(cw, ch, true)
+        }
+        w.slots[newIdx].needsRepaint = true
+    }
+}
+
+fn closeSlot(w: mut &TabWorker, tabId: int) {
+    let idx = findSlotIdx(w, tabId)
+    if idx < 0 { return }
+    paint.purgePaintCaches(mut &w.ui, mut &w.slots[idx].session.paintState)
+    w.slots[idx].session.clearJsRuntime()
+
+    var kept: []TabSlot = []
+    for i in 0..len(w.slots) {
+        if i != idx {
+            let placeholder = newTabSlot(0, 1.0f, 1.0f)
+            append(mut &kept, replace(mut &w.slots[i], placeholder))
+        }
+    }
+    w.slots = kept
+    let _ht = shm.adviseHeapTrim()
+
+    if len(w.slots) == 0 {
+        w.activeSlotIdx = -1
+        w.cmdSlotIdx = -1
+        w.ui.resetRetained()
+        return
+    }
+    if w.activeSlotIdx == idx {
+        w.activeSlotIdx = -1
+        switchActiveSlot(w, 0)
+    } else if w.activeSlotIdx > idx {
+        w.activeSlotIdx -= 1
+    }
+    if w.cmdSlotIdx == idx {
+        w.cmdSlotIdx = w.activeSlotIdx
+    } else if w.cmdSlotIdx > idx {
+        w.cmdSlotIdx -= 1
+    }
+}
+
+fn emitDisplayFrame(w: mut &TabWorker, slotIdx: int, isPortal: bool): []byte {
+    if slotIdx < 0 || slotIdx >= len(w.slots) { return [] }
+    if isPortal {
+        prepareSlotForPortalPaint(w, slotIdx)
+    } else {
+        if w.sharedStyleBase < 0 { w.sharedStyleBase = w.ui.allocStyleRange(6) }
+        w.slots[slotIdx].session.paintState.styleBase = w.sharedStyleBase
+        w.slots[slotIdx].session.paintState.rootStyleId = w.sharedStyleBase
+    }
+    snapshotPendingCustomFonts(w, slotIdx)
+    w.slots[slotIdx].session.paintState.zoom = zoomFactor(w, slotIdx)
+    w.ui.beginFrame()
+    let vpFlags = lex_arena.NF_DIR_COL | lex_arena.NF_LAYOUT_BOUNDARY | lex_arena.NF_CLIP_CHILDREN
+    let sx = if isPortal { lex_arena.axisGrow(1) } else { lex_arena.axisFixed(int(w.vpW)) }
+    let sy = if isPortal { lex_arena.axisGrow(1) } else { lex_arena.axisFixed(int(w.vpH)) }
+    let _vp = w.ui.beginBox(lexui.tag(&"tab-vp-root"), vpFlags, 0, u32(0), 0, sx, sy)
+    let _ps = w.slots[slotIdx].session.paintViewport(mut &w.ui, w.slots[slotIdx].session.scrollY, 200.0f)
+    w.ui.endBox()
+    let _ok = w.ui.commitFrame()
+    w.frameSeq = w.frameSeq +% u32(1)
+    return w.ui.takeDownstreamBytes()
+}
+
+fn flushPortalFrame(w: mut &TabWorker) {
+    let idx = w.activeSlotIdx
+    if w.portalConnFd < 0 || idx < 0 || idx >= len(w.slots) { return }
+    if !w.slots[idx].hasContent || w.slots[idx].session.trimmedForBg { return }
+    let wire = emitDisplayFrame(w, idx, true)
+    w.slots[idx].needsRepaint = false
+    if len(&wire) == 0 { return }
+    match shm.writeAllStream(w.portalConnFd, &wire) {
+        Ok(_) {}
+        Err(_) {
+            shm.closeFd(w.portalConnFd)
+            w.portalConnFd = -1
+        }
+    }
+}
+
+fn buildTabStateMsg(w: &TabWorker, slotIdx: int): proto.TabStateMsg {
+    let sl = &w.slots[slotIdx]
+    let rss = shm.statmRssKiB()
+    let ms100 = int(sl.session.lastLayoutMs * 100.0f + 0.5f)
+    let scY = int(sl.session.scrollY + 0.5f)
+    return proto.TabStateMsg{
+        title: sl.session.title.clone(),
+        url: sl.session.url.clone(),
+        origin: sl.session.origin.clone(),
+        rssKiB: u32(if rss > 0 { rss } else { 0 }),
+        domNodes: u32(sl.session.arena().nodeCount()),
+        blockedTrackers: u32(sl.session.blockedTrackers),
+        scriptsExecuted: u32(sl.session.scriptsExecuted),
+        trimmed: sl.session.trimmedForBg,
+        layoutMsX100: u32(if ms100 > 0 { ms100 } else { 0 }),
+        loadingDone: sl.session.loadingDone && sl.session.pendingCount() == 0,
+        domBytes: u32(sl.session.arena().memBytes()),
+        uniqueStyles: u32(len(sl.session.styles.styles)),
+        layoutBoxes: u32(len(sl.session.layoutTree.boxes)),
+        casHits: u32(sl.session.casHits),
+        hstsActive: sl.session.hstsActive,
+        cspSummary: sl.session.cspSummary.clone(),
+        tabId: u32(sl.tabId),
+        scrollYPx: u32(if scY > 0 { scY } else { 0 })
+    }
+}
+
+fn sendTabReady(w: &TabWorker): Result[bool, str] {
+    if w.ctrlFd < 0 { return Ok(true) }
+    var pl = array(4, byte(0))
+    binary.setU32LE(mut &pl, 0, os.pid())
+    let _wr = try proto.writeFrame(w.ctrlFd, &proto.Frame{
+        msgType: proto.MSG_TAB_READY, reqId: u32(0), payload: pl
+    })
+    return Ok(true)
+}
+
+fn sendTabEvents(w: &TabWorker, slotIdx: int, reqId: u32, ev: &page_session.PageEvents) {
+    if w.ctrlFd < 0 || slotIdx < 0 || slotIdx >= len(w.slots) { return }
+    if len(ev.console) == 0 && len(ev.net) == 0 { return }
+    var con: []proto.ConsoleEventWire = withCapacity(len(ev.console))
+    for i in 0..len(ev.console) {
+        append(mut &con, proto.ConsoleEventWire{
+            level: byte(ev.console[i].level & 0xFF),
+            text: ev.console[i].text.clone()
+        })
+    }
+    var nets: []proto.NetEventWire = withCapacity(len(ev.net))
+    for i in 0..len(ev.net) {
+        let ne = &ev.net[i]
+        var fl = byte(0)
+        if ne.blocked { fl |= byte(1) }
+        if ne.fromCache { fl |= byte(2) }
+        if ne.fromWarc { fl |= byte(4) }
+        if ne.casHit { fl |= byte(8) }
+        append(mut &nets, proto.NetEventWire{
+            method: ne.method.clone(),
+            url: ne.url.clone(),
+            resType: ne.resType.clone(),
+            status: u16(max(0, min(65535, ne.status))),
+            flags: fl,
+            bytes: u32(max(0, ne.bytes)),
+            startMsX10: u32(max(0, int(ne.startMs * 10.0f + 0.5f))),
+            durMsX10: u32(max(0, int(ne.durMs * 10.0f + 0.5f))),
+            secNote: ne.secNote.clone(),
+            contentType: ne.contentType.clone(),
+            bodyPreview: ne.bodyPreview.clone(),
+            logLine: ne.logLine.clone()
+        })
+    }
+    let pl = proto.encodeTabEvents(&proto.TabEventsMsg{
+        console: con, net: nets, tabId: u32(w.slots[slotIdx].tabId)
+    })
+    let _wr = proto.writeFrame(w.ctrlFd, &proto.Frame{
+        msgType: proto.MSG_TAB_EVENTS, reqId: reqId, payload: pl
+    })
+}
+
+fn sendDisplayAndState(w: &TabWorker, slotIdx: int, reqId: u32, wireBytes: &[byte]): Result[bool, str] {
+    if w.ctrlFd < 0 || slotIdx < 0 || slotIdx >= len(w.slots) { return Ok(true) }
+    var wireCopy: []byte = withCapacity(len(wireBytes))
+    for i in 0..len(wireBytes) { append(mut &wireCopy, wireBytes[i]) }
+    let chPx = int(w.slots[slotIdx].session.layoutTree.contentHeight + 0.5f)
+    let dfPl = proto.encodeDisplayFrame(&proto.DisplayFrameMsg{
+        frameSeq: w.frameSeq,
+        contentHeightPx: u32(if chPx > 0 { chPx } else { 0 }),
+        wireBytes: wireCopy
+    })
+    let _w1 = try proto.writeFrame(w.ctrlFd, &proto.Frame{
+        msgType: proto.MSG_DISPLAY_FRAME, reqId: reqId, payload: dfPl
+    })
+    let stMsg = buildTabStateMsg(w, slotIdx)
+    let stPl = proto.encodeTabState(&stMsg)
+    let _w2 = try proto.writeFrame(w.ctrlFd, &proto.Frame{
+        msgType: proto.MSG_TAB_STATE, reqId: reqId, payload: stPl
+    })
+    return Ok(true)
+}
+
+fn sendStateOnly(w: &TabWorker, slotIdx: int, reqId: u32): Result[bool, str] {
+    if w.ctrlFd < 0 || slotIdx < 0 || slotIdx >= len(w.slots) { return Ok(true) }
+    let stMsg = buildTabStateMsg(w, slotIdx)
+    let stPl = proto.encodeTabState(&stMsg)
+    let _w = try proto.writeFrame(w.ctrlFd, &proto.Frame{
+        msgType: proto.MSG_TAB_STATE, reqId: reqId, payload: stPl
+    })
+    return Ok(true)
+}
+
+fn htmlEscAttr(s: &str): str {
+    var out = ""
+    let lim = min(len(s), 96)
+    for i in 0..lim {
+        let c = strByte(s, i)
+        if c == byte('&') { out += "&amp;" }
+        else if c == byte('<') { out += "&lt;" }
+        else if c == byte('>') { out += "&gt;" }
+        else if c == byte('"') { out += "&quot;" }
+        else if c >= byte(32) { out.addByte(c) }
+    }
+    return out
+}
+
+fn serializeDomSkeletonRec(a: &dom.DomArena, nid: u32, depth: int, budget: mut &int, out: mut &str) {
+    if nid == dom.NONE_NODE || int(nid) >= len(a.nodes) || budget <= 0 || depth > 14 { return }
+    budget -= 1
+    let nd = a.nodes[int(nid)]
+    if nd.tagOrKind == dom.KIND_TEXT {
+        let t = strings.trim(&a.textContent(nid))
+        if len(&t) > 0 { out += htmlEscAttr(&t) }
+        return
+    }
+    if nd.tagOrKind == dom.KIND_DOCUMENT {
+        var ch = nd.firstChild
+        while ch != dom.NONE_NODE && budget > 0 {
+            serializeDomSkeletonRec(a, ch, depth, budget, out)
+            ch = a.nodes[int(ch)].nextSibling
+        }
+        return
+    }
+    if nd.tagOrKind < dom.TAG_HTML { return }
+    let tagName = a.tagName(nd.tagOrKind)
+    if len(&tagName) == 0 { return }
+    out += "<" + tagName.clone()
+    match a.getAttr(nid, dom.ATTR_ID) {
+        Some(sl) {
+            let v = a.sliceToStr(sl)
+            if len(&v) > 0 { out += " id=\"" + htmlEscAttr(&v) + "\"" }
+        }
+        None {}
+    }
+    match a.getAttr(nid, dom.ATTR_CLASS) {
+        Some(sl) {
+            let v = a.sliceToStr(sl)
+            if len(&v) > 0 { out += " class=\"" + htmlEscAttr(&v) + "\"" }
+        }
+        None {}
+    }
+    match a.getAttr(nid, dom.ATTR_HREF) {
+        Some(sl) {
+            let v = a.sliceToStr(sl)
+            if len(&v) > 0 { out += " href=\"" + htmlEscAttr(&v) + "\"" }
+        }
+        None {}
+    }
+    out += ">"
+    var ch = nd.firstChild
+    while ch != dom.NONE_NODE && budget > 0 {
+        serializeDomSkeletonRec(a, ch, depth + 1, budget, out)
+        ch = a.nodes[int(ch)].nextSibling
+    }
+    out += "</" + tagName + ">"
+}
+
+fn sendDevToolsSnapshot(w: &TabWorker, slotIdx: int, reqId: u32) {
+    if w.ctrlFd < 0 || slotIdx < 0 || slotIdx >= len(w.slots) { return }
+    var html = "<!DOCTYPE html>"
+    var budget = 380
+    if w.slots[slotIdx].session.arena().nodeCount() > 0 {
+        serializeDomSkeletonRec(w.slots[slotIdx].session.arena(), u32(1), 0, mut &budget, mut &html)
+    }
+    let pl = proto.encodeDevToolsSnap(&proto.DevToolsSnapMsg{
+        tabId: u32(w.slots[slotIdx].tabId), html: html
+    })
+    let _wr = proto.writeFrame(w.ctrlFd, &proto.Frame{
+        msgType: proto.MSG_DEVTOOLS_SNAPSHOT, reqId: reqId, payload: pl
+    })
+}
+
+fn navigateWorkerCore(
+    w: mut &TabWorker, slotIdx: int, nav: &proto.NavigateReq,
+    captureEv: bool, progressive: bool, reqId: u32
+): Result[bool, str] {
+    if int(nav.viewportW) >= 200 { w.vpW = float(int(nav.viewportW)) }
+    if int(nav.viewportH) >= 160 { w.vpH = float(int(nav.viewportH)) }
+    let targetOrig = whatwg_url.originOf(&nav.url)
+    if len(w.lockedOrigin) > 0 && targetOrig != w.lockedOrigin && !strings.startsWith(&nav.url, "about:") {
+        return Err("origin isolation violation: worker locked to " + w.lockedOrigin.clone() + ", got " + targetOrig)
+    }
+    if len(w.lockedOrigin) == 0 && !strings.startsWith(&nav.url, "about:") {
+        w.lockedOrigin = targetOrig.clone()
+    }
+
+    paint.purgePaintCaches(mut &w.ui, mut &w.slots[slotIdx].session.paintState)
+    w.slots[slotIdx].savedCustomFonts = []
+    w.slots[slotIdx].uploadedConnGen = 0
+    w.slots[slotIdx].session.blockedTrackers = 0
+    w.slots[slotIdx].session.requestsCount = 0
+    w.slots[slotIdx].session.paintState.resetScrollPending = true
+
+    let cw = cssVpW(w, slotIdx)
+    let ch = cssVpH(w, slotIdx)
+
+    if nav.url == "about:blank" {
+        w.slots[slotIdx].session.url = "about:blank"
+        w.slots[slotIdx].session.origin = "about:blank"
+        w.slots[slotIdx].session.title = "New Tab"
+        w.slots[slotIdx].session.loadStaticHtmlStr(
+            &"<!DOCTYPE html><html><head><title>New Tab</title></head><body><h1>LexWeb</h1></body></html>",
+            &"body { font-size: 15px; padding: 24px; color: #222; background: #fff; }", cw, ch
+        )
+        w.slots[slotIdx].hasContent = true
+        w.slots[slotIdx].needsRepaint = true
+        return Ok(true)
+    }
+
+    let loadStartNs = time.monotonicNs()
+    let nowMs = loadStartNs / 1000000
+    let stBefore = if w.net.hasBroker() { w.net.brokerRef().stats().blockedCount } else { 0 }
+    let fetchRes = w.net.fetch(&nav.url, &targetOrig, filter.RES_DOCUMENT, "GET")
+    if fetchRes.isErr() {
+        let errMsg = fetchRes.unwrapErr()
+        if w.portalListenFd >= 0 {
+            w.slots[slotIdx].session.url = nav.url.clone()
+            w.slots[slotIdx].session.origin = targetOrig.clone()
+            w.slots[slotIdx].session.title = "Load Error"
+            let errHtml = "<!DOCTYPE html><html><head><title>Load Error</title></head><body><h1>Navigation Failed</h1><p>" +
+                htmlEscAttr(&nav.url) + "</p><p>" + htmlEscAttr(&errMsg) + "</p></body></html>"
+            w.slots[slotIdx].session.loadStaticHtmlStr(&errHtml,
+                &"body { font-size: 14px; padding: 24px; color: #222; background: #fff; }", cw, ch)
+            w.slots[slotIdx].hasContent = true
+            w.slots[slotIdx].needsRepaint = true
+            var evErr = page_session.newPageEvents(captureEv)
+            if captureEv {
+                append(mut &evErr.console, page_session.ConsoleEvent{level: page_session.LOG_ERR, text: "[nav] " + errMsg})
+                sendTabEvents(w, slotIdx, reqId, &evErr)
+            }
+            return Ok(true)
+        }
+        return Err(errMsg)
+    }
+    let mainRes = fetchRes.unwrap()
+    let docDurMs = float(time.monotonicNs() - loadStartNs) / 1000000.0f
+    var ev = page_session.newPageEvents(captureEv)
+    if captureEv {
+        let bLen = mainRes.roBody.len()
+        let prev = if bLen > 0 { mainRes.roBody.strSlice(0, min(2048, bLen)) } else { "" }
+        append(mut &ev.net, page_session.NetEvent{
+            method: "GET", url: nav.url.clone(), resType: "DOC", status: mainRes.status,
+            blocked: mainRes.blocked, fromCache: mainRes.fromCache, fromWarc: mainRes.fromWarc,
+            casHit: false, bytes: bLen, startMs: 0.0f, durMs: docDurMs,
+            secNote: if strings.startsWith(&nav.url, &"https://") { "TLS 1.3 + SHARE_RO" } else { "SHARE_RO" },
+            contentType: mainRes.contentType.clone(), bodyPreview: prev,
+            logLine: intToStr(mainRes.status) + " GET " + nav.url.clone()
+        })
+    }
+    w.slots[slotIdx].session.loadFetchedDocument(
+        mut &w.net, mut &w.ui, &nav.url, mainRes, &"GET",
+        cw, ch, loadStartNs, nowMs, progressive, mut &ev
+    )
+    snapshotPendingCustomFonts(w, slotIdx)
+    if w.net.hasBroker() {
+        let stAfter = w.net.brokerRef().stats().blockedCount
+        w.slots[slotIdx].session.blockedTrackers += max(0, stAfter - stBefore)
+    }
+    if captureEv {
+        sendTabEvents(w, slotIdx, reqId, &ev)
+    }
+    w.slots[slotIdx].hasContent = true
+    w.slots[slotIdx].needsRepaint = true
+    return Ok(true)
+}
+
+fn navigateWorker(w: mut &TabWorker, slotIdx: int, nav: &proto.NavigateReq): Result[[]byte, str] {
+    let _ok = try navigateWorkerCore(w, slotIdx, nav, false, false, u32(0))
+    return Ok(emitDisplayFrame(w, slotIdx, false))
+}
+
+fn hitTestDomNode(tree: &layout.LayoutTree, x: float, y: float): u32 {
+    var best = dom.NONE_NODE
+    for i in 0..len(tree.boxes) {
+        let b = tree.boxes[i]
+        if b.nodeId != dom.NONE_NODE && b.w > 0.0f && b.h > 0.0f {
+            if x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h {
+                best = b.nodeId
+            }
+        }
+    }
+    return best
+}
+
+fn handleInputEvent(w: mut &TabWorker, slotIdx: int, evMsg: &proto.InputEventMsg): []byte {
+    if slotIdx < 0 || slotIdx >= len(w.slots) { return [] }
+    var target = if evMsg.nodeId != u32(0) { evMsg.nodeId } else { dom.NONE_NODE }
+    if target == dom.NONE_NODE && evMsg.widgetId != u32(0) {
+        match w.slots[slotIdx].session.paintState.formWidgets.get(&evMsg.widgetId) {
+            Some(nid) { target = nid }
+            None {}
+        }
+    }
+    if target == dom.NONE_NODE && (evMsg.kind == proto.INPUT_CLICK || evMsg.kind == proto.INPUT_TEXT) {
+        target = hitTestDomNode(
+            &w.slots[slotIdx].session.layoutTree,
+            float(int(evMsg.x)),
+            float(int(evMsg.y)) + w.slots[slotIdx].session.scrollY
+        )
+    }
+
+    var ev = page_session.newPageEvents(w.portalListenFd >= 0)
+    let cw = cssVpW(w, slotIdx)
+    let ch = cssVpH(w, slotIdx)
+    if evMsg.kind == proto.INPUT_CLICK && target != dom.NONE_NODE {
+        let _mut = w.slots[slotIdx].session.dispatchClick(mut &w.net, target, cw, ch, mut &ev)
+    } else if evMsg.kind == proto.INPUT_TEXT && target != dom.NONE_NODE {
+        w.slots[slotIdx].session.arenaMut().setControlValue(target, &evMsg.text)
+        w.slots[slotIdx].session.recomputeStylesAndLayout(cw, ch, true)
+    } else if evMsg.kind == proto.INPUT_SUBMIT && target != dom.NONE_NODE {
+        let _np = w.slots[slotIdx].session.dispatchSubmit(mut &w.net, target, cw, ch, mut &ev)
+    } else if evMsg.kind == proto.INPUT_SCROLL {
+        let nextY = float(int(evMsg.y))
+        let prevY = w.slots[slotIdx].session.scrollY
+        w.slots[slotIdx].session.scrollY = if nextY < 0.0f { 0.0f } else { nextY }
+        if w.slots[slotIdx].session.scrollY != prevY {
+            let _io = w.slots[slotIdx].session.notifyScroll(mut &w.net, cw, ch, mut &ev)
+        }
+        let _prom = w.slots[slotIdx].session.promoteLazyImages()
+    }
+    if w.portalListenFd >= 0 {
+        sendTabEvents(w, slotIdx, u32(0), &ev)
+        w.slots[slotIdx].needsRepaint = true
+        return []
+    }
+    return emitDisplayFrame(w, slotIdx, false)
+}
+
+fn handleBlurTrim(w: mut &TabWorker, slotIdx: int) {
+    if slotIdx < 0 || slotIdx >= len(w.slots) { return }
+    w.slots[slotIdx].session.trimForBackground(mut &w.ui, true)
+    w.slots[slotIdx].uploadedConnGen = 0
+    if slotIdx == w.activeSlotIdx {
+        let _dropWire = w.ui.takeDownstreamBytes()
+        w.ui.resetRetained()
+    }
+    let _ht = shm.adviseHeapTrim()
+}
+
+fn submitPortalForm(w: mut &TabWorker, slotIdx: int, formNodeId: u32, submitterId: u32, nowMs: int) {
+    if slotIdx < 0 || slotIdx >= len(w.slots) { return }
+    if formNodeId == dom.NONE_NODE || int(formNodeId) >= len(w.slots[slotIdx].session.arena().nodes) { return }
+    let cw = cssVpW(w, slotIdx)
+    let ch = cssVpH(w, slotIdx)
+    var ev = page_session.newPageEvents(true)
+    let notPrevented = w.slots[slotIdx].session.dispatchSubmit(mut &w.net, formNodeId, cw, ch, mut &ev)
+    sendTabEvents(w, slotIdx, u32(0), &ev)
+    if !notPrevented { w.slots[slotIdx].needsRepaint = true; return }
+
+    let domEntries = w.slots[slotIdx].session.arena().collectFormEntries(formNodeId, submitterId)
+    var fields: []storage.FormKV = withCapacity(len(domEntries))
+    for ei in 0..len(domEntries) {
+        append(mut &fields, storage.FormKV{name: domEntries[ei].name.clone(), value: domEntries[ei].value.clone()})
+    }
+    let encoded = storage.encodeFormUrlEncoded(&fields)
+    let curUrl = w.slots[slotIdx].session.url.clone()
+    let rawAction = match w.slots[slotIdx].session.arena().getAttr(formNodeId, dom.ATTR_ACTION) {
+        Some(sl) { strings.trim(&w.slots[slotIdx].session.arena().sliceToStr(sl)) }
+        None { "" }
+    }
+    let actionUrl = if len(&rawAction) > 0 { whatwg_url.resolveHref(&curUrl, &rawAction) } else { curUrl.clone() }
+    let rawMethod = match w.slots[slotIdx].session.arena().getAttr(formNodeId, dom.ATTR_METHOD) {
+        Some(sl) { strings.toLowerAscii(&strings.trim(&w.slots[slotIdx].session.arena().sliceToStr(sl))) }
+        None { "get" }
+    }
+    let tid = u32(w.slots[slotIdx].tabId)
+
+    if rawMethod == "post" {
+        let targetOrig = whatwg_url.originOf(&actionUrl)
+        if len(&w.lockedOrigin) == 0 || targetOrig == w.lockedOrigin {
+            let loadStartNs = time.monotonicNs()
+            match w.net.fetchFormPost(&actionUrl, &curUrl, &encoded, &"application/x-www-form-urlencoded") {
+                Ok(resp) {
+                    paint.purgePaintCaches(mut &w.ui, mut &w.slots[slotIdx].session.paintState)
+                    w.slots[slotIdx].savedCustomFonts = []
+                    w.slots[slotIdx].uploadedConnGen = 0
+                    var evP = page_session.newPageEvents(true)
+                    w.slots[slotIdx].session.loadFetchedDocument(
+                        mut &w.net, mut &w.ui, &actionUrl, resp, &"POST",
+                        cw, ch, loadStartNs, nowMs, w.progressiveOn, mut &evP
+                    )
+                    snapshotPendingCustomFonts(w, slotIdx)
+                    sendTabEvents(w, slotIdx, u32(0), &evP)
+                    w.slots[slotIdx].needsRepaint = true
+                    let _s = sendStateOnly(w, slotIdx, u32(0))
+                    return
+                }
+                Err(_) {}
+            }
+        }
+        // Cross-origin POST -> delegate to shell
+        let pl = proto.encodeTabNavReq(&proto.TabNavReqMsg{
+            url: actionUrl, method: "POST", body: encoded,
+            contentType: "application/x-www-form-urlencoded", navKind: byte(0), tabId: tid
+        })
+        let _wr = proto.writeFrame(w.ctrlFd, &proto.Frame{msgType: proto.MSG_TAB_NAV_REQ, reqId: u32(0), payload: pl})
+    } else {
+        var baseNoHash = actionUrl.clone()
+        let hp = strings.indexOfByte(&baseNoHash, byte('#'), 0)
+        if hp >= 0 { baseNoHash = baseNoHash[0..hp].clone() }
+        var targetGet = baseNoHash
+        if len(&encoded) > 0 {
+            let sep = if strings.indexOfByte(&targetGet, byte('?'), 0) >= 0 { "&" } else { "?" }
+            targetGet = targetGet + sep + encoded
+        }
+        let pl = proto.encodeTabNavReq(&proto.TabNavReqMsg{
+            url: targetGet, method: "GET", body: "", contentType: "", navKind: byte(0), tabId: tid
+        })
+        let _wr = proto.writeFrame(w.ctrlFd, &proto.Frame{msgType: proto.MSG_TAB_NAV_REQ, reqId: u32(0), payload: pl})
+    }
+}
+
+fn processPortalUpstreamEvents(w: mut &TabWorker, nowMs: int) {
+    let idx = w.activeSlotIdx
+    if idx < 0 || idx >= len(w.slots) {
+        w.ui.clearFrameEvents()
+        return
+    }
+    // 1. Surface resize from lexui-host portal container
+    if w.ui.hasInitialSurface {
+        let sw = float(w.ui.surface.widthPt)
+        let sh = float(w.ui.surface.heightPt)
+        if sw >= 100.0f && sh >= 80.0f && (sw != w.vpW || sh != w.vpH) {
+            w.vpW = sw
+            w.vpH = sh
+            if w.slots[idx].hasContent && !w.slots[idx].session.trimmedForBg {
+                w.slots[idx].session.recomputeStylesAndLayout(cssVpW(w, idx), cssVpH(w, idx), true)
+                let _prom = w.slots[idx].session.promoteLazyImages()
+                w.slots[idx].needsRepaint = true
+            }
+        }
+    }
+
+    if !w.slots[idx].hasContent || w.slots[idx].session.trimmedForBg {
+        if len(w.ui.pendingPings) > 0 { w.slots[idx].needsRepaint = true }
+        w.ui.clearFrameEvents()
+        return
+    }
+
+    let cw = cssVpW(w, idx)
+    let ch = cssVpH(w, idx)
+
+    // 2. VirtualRange scroll updates -> IntersectionObserver + lazy image promotion
+    let scWid = w.slots[idx].session.paintState.scrollWidgetId
+    if scWid != u32(0) {
+        match w.ui.virtualRanges.find(&scWid) {
+            Some(vr) {
+                let prevSc = w.slots[idx].session.scrollY
+                let nextSc = float(vr.firstRow * paint.SCROLL_ROW_PT) / zoomFactor(w, idx)
+                w.slots[idx].session.scrollY = nextSc
+                if nextSc != prevSc {
+                    var evIo = page_session.newPageEvents(true)
+                    let fired = w.slots[idx].session.notifyScroll(mut &w.net, cw, ch, mut &evIo)
+                    sendTabEvents(w, idx, u32(0), &evIo)
+                    let prom = w.slots[idx].session.promoteLazyImages()
+                    if fired > 0 || prom > 0 { w.slots[idx].needsRepaint = true }
+                    let _scSt = sendStateOnly(w, idx, u32(0))
+                }
+            }
+            None {}
+        }
+    }
+
+    // 3. Native form controls (<input>, <textarea>, <select>, checkboxes)
+    let fActs = w.slots[idx].session.collectFormActions(&w.ui)
+    if fActs.mutatedCount > 0 { w.slots[idx].needsRepaint = true }
+    for ci in 0..len(fActs.clickedNodes) {
+        var evC = page_session.newPageEvents(true)
+        let m = w.slots[idx].session.dispatchClick(mut &w.net, fActs.clickedNodes[ci], cw, ch, mut &evC)
+        sendTabEvents(w, idx, u32(0), &evC)
+        if m { w.slots[idx].needsRepaint = true }
+    }
+    var submittedForm = false
+    for fi in 0..len(fActs.submittedFormNodes) {
+        let subId = if fi < len(fActs.submitterNodes) { fActs.submitterNodes[fi] } else { dom.NONE_NODE }
+        submitPortalForm(w, idx, fActs.submittedFormNodes[fi], subId, nowMs)
+        submittedForm = true
+        break
+    }
+
+    // 4. Canvas clicks (<button> / clickable DOM nodes)
+    let cvWid = w.slots[idx].session.paintState.pageCanvasId
+    if !submittedForm && cvWid != u32(0) {
+        match w.ui.canvasHitFor(cvWid) {
+            Some(hit) {
+                var targetNode = dom.NONE_NODE
+                if hit.hitKind == lex_arena.CANVAS_HIT_NODE && hit.id64 != u64(0) {
+                    targetNode = u32(hit.id64 & u64(0xFFFFFFFF))
+                } else if hit.hitKind == 0 {
+                    targetNode = layout.hitTest(&w.slots[idx].session.layoutTree, hit.xPt, hit.yPt)
+                }
+                if targetNode != dom.NONE_NODE && int(targetNode) < len(w.slots[idx].session.arena().nodes) {
+                    var evH = page_session.newPageEvents(true)
+                    let m = w.slots[idx].session.dispatchClick(mut &w.net, targetNode, cw, ch, mut &evH)
+                    sendTabEvents(w, idx, u32(0), &evH)
+                    if m { w.slots[idx].needsRepaint = true }
+                    if w.slots[idx].session.arena().isSubmitControl(targetNode) {
+                        let fid = w.slots[idx].session.arena().findEnclosingForm(targetNode)
+                        if fid != dom.NONE_NODE {
+                            submitPortalForm(w, idx, fid, targetNode, nowMs)
+                        }
+                    }
+                }
+            }
+            None {}
+        }
+    }
+
+    if len(w.ui.pendingPings) > 0 { w.slots[idx].needsRepaint = true }
+    w.ui.clearFrameEvents()
+}
+
+fn onPortalAccepted(w: mut &TabWorker, newFd: int) {
+    if w.portalConnFd >= 0 { shm.closeFd(w.portalConnFd) }
+    w.portalConnFd = newFd
+    w.portalConnGen += 1
+    if w.activeSlotIdx >= 0 && w.activeSlotIdx < len(w.slots) {
+        snapshotPendingCustomFonts(w, w.activeSlotIdx)
+    }
+    // Reset retained UI & upload caches so the fresh portal connection gets all styles/fonts/images/nodes
+    w.ui.resetRetained()
+    w.ui.pendingDefinedImages = []
+    let _dropTx = w.ui.takeDownstreamBytes()
+    w.ui.customFontCache = []
+    w.ui.nextCustomFontId = 0
+    w.webSansInited = false
+    for si in 0..len(w.slots) {
+        for fi in 0..len(w.slots[si].savedCustomFonts) {
+            let fid = w.slots[si].savedCustomFonts[fi].fontId
+            if fid >= w.ui.nextCustomFontId { w.ui.nextCustomFontId = fid + 1 }
+        }
+    }
+    if w.activeSlotIdx >= 0 && w.activeSlotIdx < len(w.slots) {
+        prepareSlotForPortalPaint(w, w.activeSlotIdx)
+        if w.slots[w.activeSlotIdx].hasContent && !w.slots[w.activeSlotIdx].session.trimmedForBg {
+            w.slots[w.activeSlotIdx].needsRepaint = true
+        }
+    } else {
+        ensureWebSans(w, -1)
+    }
+}
+
+fn handleTabCmd(w: mut &TabWorker, reqId: u32, cmd: &proto.TabCmdMsg, nowMs: int): Result[bool, str] {
+    if cmd.cmd == proto.TCMD_SELECT_TAB {
+        let tid = int(cmd.argA)
+        let makeVis = int(cmd.argB) != 0
+        let idx = ensureSlotIdx(w, tid)
+        w.cmdSlotIdx = idx
+        if makeVis || w.activeSlotIdx < 0 {
+            switchActiveSlot(w, idx)
+            if w.portalConnFd >= 0 && w.slots[idx].hasContent && !w.slots[idx].session.trimmedForBg && w.slots[idx].needsRepaint {
+                flushPortalFrame(w)
+            }
+        }
+        return Ok(true)
+    } else if cmd.cmd == proto.TCMD_CLOSE_TAB {
+        closeSlot(w, int(cmd.argA))
+        return Ok(true)
+    }
+
+    let slotIdx = resolveCmdSlotIdx(w)
+    if cmd.cmd == proto.TCMD_SET_ZOOM {
+        let clamped = max(50, min(300, int(cmd.argA)))
+        if w.slots[slotIdx].zoomPct != clamped {
+            w.slots[slotIdx].zoomPct = clamped
+            if w.slots[slotIdx].hasContent && !w.slots[slotIdx].session.trimmedForBg {
+                w.slots[slotIdx].session.recomputeStylesAndLayout(cssVpW(w, slotIdx), cssVpH(w, slotIdx), true)
+                w.slots[slotIdx].needsRepaint = true
+            }
+        }
+        let _s = try sendStateOnly(w, slotIdx, reqId)
+    } else if cmd.cmd == proto.TCMD_SET_VIEWPORT {
+        if int(cmd.argA) >= 200 { w.vpW = float(int(cmd.argA)) }
+        if int(cmd.argB) >= 160 { w.vpH = float(int(cmd.argB)) }
+        if w.slots[slotIdx].hasContent && !w.slots[slotIdx].session.trimmedForBg {
+            w.slots[slotIdx].session.recomputeStylesAndLayout(cssVpW(w, slotIdx), cssVpH(w, slotIdx), true)
+            w.slots[slotIdx].needsRepaint = true
+        }
+        let _s = try sendStateOnly(w, slotIdx, reqId)
+    } else if cmd.cmd == proto.TCMD_RELOAD {
+        let curUrl = if len(&cmd.text) > 0 { cmd.text.clone() } else { w.slots[slotIdx].session.url.clone() }
+        let targetOrig = whatwg_url.originOf(&curUrl)
+        if len(&w.lockedOrigin) > 0 && targetOrig != w.lockedOrigin && !strings.startsWith(&curUrl, "about:") {
+            let pl = proto.encodeTabNavReq(&proto.TabNavReqMsg{
+                url: curUrl, method: "GET", body: "", contentType: "", navKind: byte(0),
+                tabId: u32(w.slots[slotIdx].tabId)
+            })
+            let _wr = proto.writeFrame(w.ctrlFd, &proto.Frame{msgType: proto.MSG_TAB_NAV_REQ, reqId: reqId, payload: pl})
+            return Ok(true)
+        }
+        let nav = proto.NavigateReq{url: curUrl, viewportW: u16(int(w.vpW)), viewportH: u16(int(w.vpH))}
+        let _ok = try navigateWorkerCore(w, slotIdx, &nav, true, w.progressiveOn, reqId)
+        if slotIdx == w.activeSlotIdx && w.portalConnFd >= 0 { flushPortalFrame(w) }
+        let _s = try sendStateOnly(w, slotIdx, reqId)
+    } else if cmd.cmd == proto.TCMD_EVAL_REPL {
+        var ev = page_session.newPageEvents(true)
+        let res = w.slots[slotIdx].session.evalJs(mut &w.net, &cmd.text, cssVpW(w, slotIdx), cssVpH(w, slotIdx), nowMs, mut &ev)
+        match res {
+            Ok(outStr) { append(mut &ev.console, page_session.ConsoleEvent{level: page_session.LOG_INFO, text: "<- " + outStr}) }
+            Err(e) { append(mut &ev.console, page_session.ConsoleEvent{level: page_session.LOG_ERR, text: "[repl err] " + e}) }
+        }
+        sendTabEvents(w, slotIdx, reqId, &ev)
+        w.slots[slotIdx].needsRepaint = true
+        let _s = try sendStateOnly(w, slotIdx, reqId)
+    } else if cmd.cmd == proto.TCMD_REQ_DEVTOOLS {
+        sendDevToolsSnapshot(w, slotIdx, reqId)
+        let _s = try sendStateOnly(w, slotIdx, reqId)
+    } else if cmd.cmd == proto.TCMD_SCROLL_TO {
+        let prevY = w.slots[slotIdx].session.scrollY
+        let nextY = float(int(cmd.argA))
+        w.slots[slotIdx].session.scrollY = if nextY < 0.0f { 0.0f } else { nextY }
+        if w.slots[slotIdx].session.scrollY == 0.0f { w.slots[slotIdx].session.paintState.resetScrollPending = true }
+        if w.slots[slotIdx].session.scrollY != prevY {
+            var evSc = page_session.newPageEvents(true)
+            let _fired = w.slots[slotIdx].session.notifyScroll(mut &w.net, cssVpW(w, slotIdx), cssVpH(w, slotIdx), mut &evSc)
+            sendTabEvents(w, slotIdx, reqId, &evSc)
+        }
+        let _prom = w.slots[slotIdx].session.promoteLazyImages()
+        w.slots[slotIdx].needsRepaint = true
+        let _s = try sendStateOnly(w, slotIdx, reqId)
+    } else if cmd.cmd == proto.TCMD_LOAD_HTML {
+        paint.purgePaintCaches(mut &w.ui, mut &w.slots[slotIdx].session.paintState)
+        w.slots[slotIdx].savedCustomFonts = []
+        w.slots[slotIdx].uploadedConnGen = 0
+        let pageUrl = if len(&cmd.text) > 0 { cmd.text.clone() } else { "about:blank" }
+        let bs = strToBytes(&cmd.extra)
+        let ro = try shm.newRoBufFromBytes(&bs, &"inline")
+        let resp = net_broker.FetchResult{
+            status: 200, blocked: false, fromCache: false, fromWarc: false,
+            finalUrl: pageUrl.clone(), contentType: "text/html; charset=utf-8",
+            etag: "", headers: [], roBody: ro
+        }
+        var ev = page_session.newPageEvents(true)
+        w.slots[slotIdx].session.loadFetchedDocument(
+            mut &w.net, mut &w.ui, &pageUrl, resp, &"GET",
+            cssVpW(w, slotIdx), cssVpH(w, slotIdx), time.monotonicNs(), nowMs, false, mut &ev
+        )
+        snapshotPendingCustomFonts(w, slotIdx)
+        sendTabEvents(w, slotIdx, reqId, &ev)
+        w.slots[slotIdx].hasContent = true
+        w.slots[slotIdx].needsRepaint = true
+        if slotIdx == w.activeSlotIdx && w.portalConnFd >= 0 { flushPortalFrame(w) }
+        let _s = try sendStateOnly(w, slotIdx, reqId)
+    }
+    return Ok(true)
+}
+
+fn nextPortalTimeoutMs(w: &TabWorker, nowMs: int): int {
+    // Once a real lexui-host portal has connected and later disconnected (tab switched to background),
+    // pause progressive asset pumping & background timers completely (0% CPU, 0 wakeups/s) until reconnect.
+    if w.portalListenFd >= 0 && w.portalConnGen > 0 && w.portalConnFd < 0 {
+        return -1
+    }
+    var minRem = -1
+    for si in 0..len(w.slots) {
+        if w.portalConnFd >= 0 && si != w.activeSlotIdx { continue }
+        if !w.slots[si].hasContent || w.slots[si].session.trimmedForBg { continue }
+        if w.slots[si].session.pendingCount() > 0 { return 1 }
+        match w.slots[si].session.nextTimerDeadlineMs() {
+            Some(dueMs) {
+                let rem = dueMs - nowMs
+                let clamped = if rem < 1 { 1 } else { rem }
+                if minRem < 0 || clamped < minRem { minRem = clamped }
+            }
+            None {}
+        }
+    }
+    return minRem
+}
+
+fn runPortalEventLoop(w: mut &TabWorker): Result[int, str] {
+    var handled = 0
+    while true {
+        if w.activeSlotIdx >= 0 && w.activeSlotIdx < len(w.slots) &&
+           w.slots[w.activeSlotIdx].needsRepaint && w.portalConnFd >= 0 &&
+           w.slots[w.activeSlotIdx].hasContent && !w.slots[w.activeSlotIdx].session.trimmedForBg {
+            flushPortalFrame(w)
+        }
+
+        let nowMs = time.monotonicNs() / 1000000
+        let waitMs = nextPortalTimeoutMs(w, nowMs)
+
+        var fds: []int = [w.ctrlFd, w.portalListenFd]
+        let hasConn = w.portalConnFd >= 0
+        if hasConn { append(mut &fds, w.portalConnFd) }
+
+        let rev = shm.pollReadFds(&fds, waitMs)
+        let afterMs = time.monotonicNs() / 1000000
+
+        // 1. Accept incoming lexui-host OP_MOUNT_PORTAL connection
+        if (rev[1] & shm.POLLIN) != 0 {
+            match shm.unixAccept(w.portalListenFd) {
+                Ok(nfd) {
+                    if nfd >= 0 { onPortalAccepted(w, nfd) }
+                }
+                Err(_) {}
+            }
+        }
+
+        // 2. Read upstream LexUI events from lexui-host
+        if hasConn && len(rev) > 2 && rev[2] != 0 {
+            var connClosed = false
+            var gotBytes = false
+            while true {
+                let n = shm.readNonBlock(w.portalConnFd, mut &w.rxScratch)
+                if n > 0 {
+                    gotBytes = true
+                    w.ui.feedUpstreamBytes(&w.rxScratch[0..n])
+                } else if n == -1 {
+                    break
+                } else {
+                    connClosed = true
+                    break
+                }
+            }
+            if gotBytes { processPortalUpstreamEvents(w, afterMs) }
+            if (rev[2] & (shm.POLLERR | shm.POLLNVAL)) != 0 { connClosed = true }
+            if connClosed {
+                shm.closeFd(w.portalConnFd)
+                w.portalConnFd = -1
+            }
+        }
+
+        // 3. Handle control messages from lexweb-shell
+        if (rev[0] & (shm.POLLIN | shm.POLLHUP | shm.POLLERR)) != 0 {
+            let fRes = proto.readFrame(w.ctrlFd)
+            if fRes.isErr() {
+                let msg = fRes.unwrapErr()
+                if strings.contains(&msg, "eof") || (rev[0] & shm.POLLHUP) != 0 { break }
+                return Err(msg)
+            }
+            let frame = fRes.unwrap()
+            handled += 1
+            if frame.msgType == proto.MSG_SHUTDOWN {
+                break
+            } else if frame.msgType == proto.MSG_NAVIGATE {
+                let nav = try proto.decodeNavigateReq(&frame.payload)
+                let slotIdx = resolveCmdSlotIdx(w)
+                let _ok = try navigateWorkerCore(w, slotIdx, &nav, true, w.progressiveOn, frame.reqId)
+                if slotIdx == w.activeSlotIdx && w.portalConnFd >= 0 { flushPortalFrame(w) }
+                let _s = try sendStateOnly(w, slotIdx, frame.reqId)
+            } else if frame.msgType == proto.MSG_TAB_CMD {
+                let cmd = try proto.decodeTabCmd(&frame.payload)
+                let _ok = try handleTabCmd(w, frame.reqId, &cmd, afterMs)
+            } else if frame.msgType == proto.MSG_INPUT_EVENT {
+                let evMsg = try proto.decodeInputEvent(&frame.payload)
+                let slotIdx = resolveCmdSlotIdx(w)
+                let _wire = handleInputEvent(w, slotIdx, &evMsg)
+                if slotIdx == w.activeSlotIdx && w.portalConnFd >= 0 { flushPortalFrame(w) }
+                let _s = try sendStateOnly(w, slotIdx, frame.reqId)
+            } else if frame.msgType == proto.MSG_BLUR_TRIM {
+                let tid = proto.decodeTabIdPayload(&frame.payload)
+                let slotIdx = if tid != u32(0) { findSlotIdx(w, int(tid)) } else { w.activeSlotIdx }
+                if slotIdx >= 0 && slotIdx < len(w.slots) {
+                    handleBlurTrim(w, slotIdx)
+                    let _s = try sendStateOnly(w, slotIdx, frame.reqId)
+                }
+            } else if frame.msgType == proto.MSG_FOCUS {
+                let tid = proto.decodeTabIdPayload(&frame.payload)
+                let slotIdx = if tid != u32(0) { ensureSlotIdx(w, int(tid)) } else { resolveCmdSlotIdx(w) }
+                switchActiveSlot(w, slotIdx)
+                w.cmdSlotIdx = slotIdx
+                var shouldSendState = false
+                if w.slots[slotIdx].session.trimmedForBg {
+                    w.slots[slotIdx].session.restoreFromBackground(cssVpW(w, slotIdx), cssVpH(w, slotIdx), true)
+                    w.slots[slotIdx].uploadedConnGen = 0
+                    if w.portalConnFd >= 0 { prepareSlotForPortalPaint(w, slotIdx) }
+                    w.slots[slotIdx].needsRepaint = true
+                    shouldSendState = true
+                } else if w.slots[slotIdx].hasContent {
+                    let cw = cssVpW(w, slotIdx)
+                    let ch = cssVpH(w, slotIdx)
+                    if w.slots[slotIdx].session.lastVpW != cw || w.slots[slotIdx].session.lastVpH != ch {
+                        w.slots[slotIdx].session.recomputeStylesAndLayout(cw, ch, true)
+                    }
+                    w.slots[slotIdx].needsRepaint = true
+                    shouldSendState = true
+                }
+                if w.portalConnFd >= 0 && w.slots[slotIdx].hasContent && !w.slots[slotIdx].session.trimmedForBg {
+                    flushPortalFrame(w)
+                }
+                if shouldSendState {
+                    let _s = try sendStateOnly(w, slotIdx, frame.reqId)
+                }
+            }
+        }
+
+        // 4. Pump progressive assets & due JS timers (paused when backgrounded after portal disconnect)
+        let portalPaused = w.portalListenFd >= 0 && w.portalConnGen > 0 && w.portalConnFd < 0
+        if !portalPaused {
+            for si in 0..len(w.slots) {
+                if w.portalConnFd >= 0 && si != w.activeSlotIdx { continue }
+                if !w.slots[si].hasContent || w.slots[si].session.trimmedForBg { continue }
+                let cw = cssVpW(w, si)
+                let ch = cssVpH(w, si)
+                if w.slots[si].session.pendingCount() > 0 {
+                    var evP = page_session.newPageEvents(true)
+                    let nProg = w.slots[si].session.pumpProgressiveWork(mut &w.net, mut &w.ui, 4, cw, ch, afterMs, mut &evP)
+                    if nProg > 0 {
+                        snapshotPendingCustomFonts(w, si)
+                        sendTabEvents(w, si, u32(0), &evP)
+                        w.slots[si].needsRepaint = true
+                        if w.slots[si].session.pendingCount() == 0 {
+                            let _s = sendStateOnly(w, si, u32(0))
+                        }
+                    }
+                }
+                var evT = page_session.newPageEvents(true)
+                let fired = w.slots[si].session.tickTimers(mut &w.net, afterMs, cw, ch, mut &evT)
+                if fired > 0 {
+                    sendTabEvents(w, si, u32(0), &evT)
+                    w.slots[si].needsRepaint = true
+                    let _s = sendStateOnly(w, si, u32(0))
+                }
+            }
+        }
+    }
+    return Ok(handled)
+}
+
+fn runLegacyEventLoop(w: mut &TabWorker): Result[int, str] {
+    var handled = 0
+    while true {
+        let fRes = proto.readFrame(w.ctrlFd)
+        if fRes.isErr() {
+            let msg = fRes.unwrapErr()
+            if strings.contains(&msg, "eof") { break }
+            return Err(msg)
+        }
+        let frame = fRes.unwrap()
+        handled += 1
+        if frame.msgType == proto.MSG_SHUTDOWN {
+            break
+        } else if frame.msgType == proto.MSG_NAVIGATE {
+            let nav = try proto.decodeNavigateReq(&frame.payload)
+            let slotIdx = resolveCmdSlotIdx(w)
+            let wire = try navigateWorker(w, slotIdx, &nav)
+            let _s = try sendDisplayAndState(w, slotIdx, frame.reqId, &wire)
+        } else if frame.msgType == proto.MSG_TAB_CMD {
+            let cmd = try proto.decodeTabCmd(&frame.payload)
+            let _ok = try handleTabCmd(w, frame.reqId, &cmd, time.monotonicNs() / 1000000)
+        } else if frame.msgType == proto.MSG_INPUT_EVENT {
+            let evMsg = try proto.decodeInputEvent(&frame.payload)
+            let slotIdx = resolveCmdSlotIdx(w)
+            let wire = handleInputEvent(w, slotIdx, &evMsg)
+            let _s = try sendDisplayAndState(w, slotIdx, frame.reqId, &wire)
+        } else if frame.msgType == proto.MSG_BLUR_TRIM {
+            let tid = proto.decodeTabIdPayload(&frame.payload)
+            let slotIdx = if tid != u32(0) { findSlotIdx(w, int(tid)) } else { resolveCmdSlotIdx(w) }
+            if slotIdx >= 0 && slotIdx < len(w.slots) {
+                handleBlurTrim(w, slotIdx)
+                let _s = try sendStateOnly(w, slotIdx, frame.reqId)
+            }
+        } else if frame.msgType == proto.MSG_FOCUS {
+            let tid = proto.decodeTabIdPayload(&frame.payload)
+            let slotIdx = if tid != u32(0) { ensureSlotIdx(w, int(tid)) } else { resolveCmdSlotIdx(w) }
+            switchActiveSlot(w, slotIdx)
+            w.cmdSlotIdx = slotIdx
+            if w.slots[slotIdx].session.trimmedForBg {
+                w.slots[slotIdx].session.restoreFromBackground(w.vpW, w.vpH, true)
+                if w.net.isConnected() && !w.slots[slotIdx].session.loadingDone {
+                    let nowMs = time.monotonicNs() / 1000000
+                    var ev = page_session.newPageEvents(false)
+                    let budget = min(96, max(1, w.slots[slotIdx].session.pendingCount()))
+                    let _p = w.slots[slotIdx].session.pumpProgressiveWork(mut &w.net, mut &w.ui, budget, w.vpW, w.vpH, nowMs, mut &ev)
+                }
+            } else {
+                w.slots[slotIdx].session.recomputeStylesAndLayout(w.vpW, w.vpH, true)
+            }
+            let wire = emitDisplayFrame(w, slotIdx, false)
+            let _s = try sendDisplayAndState(w, slotIdx, frame.reqId, &wire)
+        } else {
+            return Err("lexweb-tab: unsupported msgType " + proto.msgTypeName(frame.msgType))
+        }
+    }
+    return Ok(handled)
+}
+
+fn runSelfTest(cfg: &TabCli): Result[bool, str] {
+    var w = try newTabWorker(cfg)
+    if cfg.sandboxOn {
+        let _sb = try sandbox.enterTabSandbox()
+    }
+    let testHtml = "<!DOCTYPE html><html><head><title>Tab SelfTest</title><style>body{padding:16px;}#btn{width:120px;height:36px;}</style></head><body><button id=\"btn\">Click</button><span id=\"out\">init</span><script>document.getElementById('btn').addEventListener('click', () => { document.getElementById('out').textContent = 'clicked'; });</script></body></html>"
+    let htmlBs = strToBytes(testHtml)
+    let ro = try shm.newRoBufFromBytes(&htmlBs, &"selftest")
+    let resp = net_broker.FetchResult{
+        status: 200, blocked: false, fromCache: false, fromWarc: false,
+        finalUrl: "https://selftest.lexweb.local/", contentType: "text/html; charset=utf-8",
+        etag: "", headers: [], roBody: ro
+    }
+    let t0 = time.monotonicNs()
+    var ev = page_session.newPageEvents(false)
+    w.slots[0].session.loadFetchedDocument(
+        mut &w.net, mut &w.ui, &"https://selftest.lexweb.local/", resp, &"GET",
+        w.vpW, w.vpH, t0, t0 / 1000000, false, mut &ev
+    )
+    w.slots[0].hasContent = true
+    let wire1 = emitDisplayFrame(mut &w, 0, false)
+    if len(wire1) < 4 || wire1[0] != byte(0x58) || wire1[1] != byte(0x4C) {
+        return Err("self-test: display frame missing LexUI 0x4C58 magic")
+    }
+    let btnId = w.slots[0].session.arena().queryById("btn")
+    let wire2 = handleInputEvent(mut &w, 0, &proto.InputEventMsg{
+        kind: proto.INPUT_CLICK, widgetId: u32(0), nodeId: btnId, x: i32(0), y: i32(0), text: ""
+    })
+    if len(wire2) < 4 { return Err("self-test: empty post-click display frame") }
+    let outTxt = w.slots[0].session.arena().textContent(w.slots[0].session.arena().queryById("out"))
+    if outTxt != "clicked" { return Err("self-test: click dispatch failed, got " + outTxt) }
+    handleBlurTrim(mut &w, 0)
+    let rssKiB = shm.statmRssKiB()
+    println("lexweb-tab self-test OK: wire=" + intToStr(len(wire1)) + "B post_trim_rss=" +
+            math.fixed(float(rssKiB) / 1024.0f, 2) + " MiB (" + intToStr(rssKiB) + " KiB)")
+    return Ok(true)
+}
+
+fn main() {
+    shm.ignoreSigpipe()
+    let args = os.arguments()
+    let cfg = match parseCli(&args) {
+        Ok(c) { c }
+        Err(e) { die(&e) }
+    }
+    if cfg.help {
+        printHelp()
+        return
+    }
+    if cfg.selfTest {
+        match runSelfTest(&cfg) {
+            Ok(_) { return }
+            Err(e) { die(&e) }
+        }
+    }
+    if cfg.ctrlFd < 0 {
+        die("--ctrl-fd <N> or --self-test is required")
+    }
+    var worker = match newTabWorker(&cfg) {
+        Ok(w) { w }
+        Err(e) { die(&e) }
+    }
+    if cfg.sandboxOn {
+        match sandbox.enterTabSandbox() {
+            Ok(_) {}
+            Err(e) { die("enterTabSandbox: " + e) }
+        }
+    }
+    if worker.portalListenFd >= 0 {
+        match sendTabReady(&worker) {
+            Ok(_) {}
+            Err(e) { die("sendTabReady: " + e) }
+        }
+    }
+    let loopRes = if worker.portalListenFd >= 0 {
+        runPortalEventLoop(mut &worker)
+    } else {
+        runLegacyEventLoop(mut &worker)
+    }
+    if worker.portalConnFd >= 0 { shm.closeFd(worker.portalConnFd) }
+    if worker.portalListenFd >= 0 { shm.closeFd(worker.portalListenFd) }
+    shm.closeFd(worker.ctrlFd)
+    worker.net.closeSocket()
+    match loopRes {
+        Ok(_) {}
+        Err(e) {
+            if !strings.contains(&e, "Broken pipe") && !strings.contains(&e, "Connection reset") {
+                die(&e)
+            }
+        }
+    }
+}

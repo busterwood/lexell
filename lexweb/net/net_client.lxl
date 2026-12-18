@@ -1,0 +1,325 @@
+// net_client: Transport-agnostic LexWeb network, Bytecode CAS, origin-partitioned
+// storage, and cookie client. Wraps either an in-process `NetBroker` (`InProcess`)
+// or an AF_UNIX IPC socket FD (`IpcSocket`) to `lexweb-net` behind one uniform API,
+// keeping all `ipc/proto` wire framing and `SCM_RIGHTS` `SHARE_RO` memfd mapping
+// encapsulated inside `lexweb/net/`.
+
+import "binary"
+import "strings"
+import "../ipc/proto"
+import "../ipc/shm"
+import "./filter"
+import "./net_broker"
+import "./security"
+
+pub const TRANSPORT_NONE:       byte = 0
+pub const TRANSPORT_IN_PROCESS: byte = 1
+pub const TRANSPORT_IPC_SOCKET: byte = 2
+
+pub type NetClient = record {
+    kind:      byte
+    sockFd:    int
+    nextReqId: u32
+    brokers:   []net_broker.NetBroker
+}
+
+pub fn disconnected(): NetClient {
+    return NetClient{kind: TRANSPORT_NONE, sockFd: -1, nextReqId: u32(1), brokers: []}
+}
+
+pub fn fromBroker(b: net_broker.NetBroker): NetClient {
+    return NetClient{kind: TRANSPORT_IN_PROCESS, sockFd: -1, nextReqId: u32(1), brokers: [b]}
+}
+
+pub fn fromSocketFd(fd: int): NetClient {
+    let k = if fd >= 0 { TRANSPORT_IPC_SOCKET } else { TRANSPORT_NONE }
+    return NetClient{kind: k, sockFd: fd, nextReqId: u32(1), brokers: []}
+}
+
+pub fn (c: &NetClient) isConnected(): bool {
+    return (c.kind == TRANSPORT_IN_PROCESS && len(c.brokers) > 0) ||
+           (c.kind == TRANSPORT_IPC_SOCKET && c.sockFd >= 0)
+}
+
+pub fn (c: &NetClient) hasBroker(): bool {
+    return c.kind == TRANSPORT_IN_PROCESS && len(c.brokers) > 0
+}
+
+pub fn (c: &NetClient) isIpc(): bool {
+    return c.kind == TRANSPORT_IPC_SOCKET && c.sockFd >= 0
+}
+
+pub fn (c: &NetClient) brokerRef(): &net_broker.NetBroker {
+    return &c.brokers[0]
+}
+
+pub fn (c: mut &NetClient) brokerMut(): mut &net_broker.NetBroker {
+    return mut &c.brokers[0]
+}
+
+pub fn (c: mut &NetClient) setSocketFd(fd: int) {
+    c.brokers = []
+    c.sockFd = fd
+    c.kind = if fd >= 0 { TRANSPORT_IPC_SOCKET } else { TRANSPORT_NONE }
+}
+
+pub fn (c: mut &NetClient) closeSocket() {
+    if c.kind == TRANSPORT_IPC_SOCKET && c.sockFd >= 0 {
+        shm.closeFd(c.sockFd)
+        c.sockFd = -1
+        c.kind = TRANSPORT_NONE
+    }
+}
+
+fn (c: mut &NetClient) allocReqId(): u32 {
+    let rid = c.nextReqId
+    c.nextReqId = c.nextReqId +% u32(1)
+    return rid
+}
+
+// ---------------------------------------------------------------- AF_UNIX IPC Wire Helpers
+
+fn recvOrEmptyRoBuf(sockFd: int, hasRoFd: bool, bodyLen: int): Result[shm.RoBuf, str] {
+    if hasRoFd {
+        let rx = try shm.recvFd(sockFd, 16)
+        return shm.mapRoFd(rx.fd, bodyLen)
+    }
+    return shm.newRoBufFromBytes(&[], "net-ipc-empty")
+}
+
+fn decodeIpcFetchReply(sockFd: int, reqUrl: &str): Result[net_broker.FetchResult, str] {
+    let respFrame = try proto.readFrame(sockFd)
+    if respFrame.msgType != proto.MSG_FETCH_RESP {
+        return Err("net_client ipc: unexpected reply " + proto.msgTypeName(respFrame.msgType))
+    }
+    var fr = try proto.decodeFetchResp(&respFrame.payload)
+    var ct = ""
+    var finalUrl = reqUrl.clone()
+    for i in 0..len(fr.headers) {
+        let low = strings.toLowerAscii(&fr.headers[i].name)
+        if low == "content-type" && len(&ct) == 0 {
+            ct = fr.headers[i].value.clone()
+        } else if low == "x-lexweb-final-url" {
+            finalUrl = fr.headers[i].value.clone()
+        }
+    }
+    let ro = try recvOrEmptyRoBuf(sockFd, fr.hasRoFd, int(fr.bodyLen))
+    let hdrs = replace(mut &fr.headers, [])
+    return Ok(net_broker.FetchResult{
+        status: int(fr.status), blocked: fr.blocked, fromCache: false, fromWarc: false,
+        finalUrl: finalUrl,
+        contentType: ct, etag: "", headers: hdrs, roBody: ro
+    })
+}
+
+fn ipcFetchRaw(sockFd: int, reqId: u32, method: &str, reqUrl: &str, pageOrigin: &str, resType: int): Result[net_broker.FetchResult, str] {
+    let reqPl = net_broker.encodeFetchReq(method, reqUrl, pageOrigin, resType)
+    let _w = try proto.writeFrame(sockFd, &proto.Frame{msgType: proto.MSG_FETCH_REQ, reqId: reqId, payload: reqPl})
+    return decodeIpcFetchReply(sockFd, reqUrl)
+}
+
+fn ipcCasLookup(sockFd: int, reqId: u32, sha: &str): Option[[]byte] {
+    let pl = net_broker.encodeCasLookup(sha)
+    match proto.writeFrame(sockFd, &proto.Frame{msgType: proto.MSG_CAS_LOOKUP, reqId: reqId, payload: pl}) {
+        Err(_) { return None }
+        Ok(_) {}
+    }
+    match proto.readFrame(sockFd) {
+        Ok(f) {
+            if f.msgType == proto.MSG_CAS_RESULT && len(f.payload) >= 5 && f.payload[0] == byte(1) {
+                let n = binary.readU32LE(&f.payload, 1)
+                if n > 0 && 5 + n <= len(f.payload) {
+                    var bc = array(n, byte(0))
+                    for i in 0..n { bc[i] = f.payload[5 + i] }
+                    return Some(bc)
+                }
+            }
+            return None
+        }
+        Err(_) { return None }
+    }
+}
+
+fn ipcCasStore(sockFd: int, reqId: u32, sha: &str, blob: &[byte]) {
+    let pl = net_broker.encodeCasStore(sha, blob)
+    match proto.writeFrame(sockFd, &proto.Frame{msgType: proto.MSG_CAS_STORE, reqId: reqId, payload: pl}) {
+        Ok(_) { let _r = proto.readFrame(sockFd) }
+        Err(_) {}
+    }
+}
+
+fn ipcStorageOp(sockFd: int, reqId: u32, op: byte, origin: &str, key: &str, val: &str): Option[str] {
+    let pl = net_broker.encodeStorageReq(op, origin, key, val)
+    match proto.writeFrame(sockFd, &proto.Frame{msgType: proto.MSG_STORAGE_REQ, reqId: reqId, payload: pl}) {
+        Err(_) { return None }
+        Ok(_) {}
+    }
+    match proto.readFrame(sockFd) {
+        Ok(f) {
+            if f.msgType == proto.MSG_STORAGE_RESP && len(f.payload) >= 1 && f.payload[0] == byte(1) {
+                var pos = 1
+                match proto.readStr(&f.payload, mut &pos) {
+                    Ok(s) { return Some(s) }
+                    Err(_) { return Some("") }
+                }
+            }
+            return None
+        }
+        Err(_) { return None }
+    }
+}
+
+// ---------------------------------------------------------------- Uniform Fetch, CAS, Storage & Cookie API
+
+pub fn (c: mut &NetClient) fetch(reqUrl: &str, pageOrigin: &str, resType: int, method: &str): Result[net_broker.FetchResult, str] {
+    if c.kind == TRANSPORT_IPC_SOCKET && c.sockFd >= 0 {
+        let rid = c.allocReqId()
+        return ipcFetchRaw(c.sockFd, rid, method, reqUrl, pageOrigin, resType)
+    }
+    if c.kind == TRANSPORT_IN_PROCESS && len(c.brokers) > 0 {
+        return c.brokers[0].fetch(reqUrl, pageOrigin, resType, method)
+    }
+    return Err("no network broker available")
+}
+
+pub fn (c: mut &NetClient) fetchWithPolicy(
+    reqUrl: &str, pageUrl: &str, origin: &str, resType: int, opts: &net_broker.FetchOpts
+): Result[net_broker.FetchResult, str] {
+    if len(reqUrl) >= 5 && strings.equalFoldAscii(&reqUrl[0..5], "data:") {
+        let dec = try net_broker.decodeDataUri(reqUrl)
+        let ro = try shm.newRoBufFromBytes(&dec.body, "lexweb-data")
+        return Ok(net_broker.FetchResult{
+            status: 200, blocked: false, fromCache: false, fromWarc: false,
+            finalUrl: reqUrl.clone(),
+            contentType: dec.contentType.clone(), etag: "",
+            headers: [proto.Header{name: "content-type", value: dec.contentType.clone()}],
+            roBody: ro,
+        })
+    }
+    if c.kind == TRANSPORT_IPC_SOCKET && c.sockFd >= 0 {
+        let rid = c.allocReqId()
+        let res = try ipcFetchRaw(c.sockFd, rid, &opts.method, reqUrl, origin, resType)
+        if res.blocked && res.status == 403 {
+            for hi in 0..len(res.headers) {
+                if strings.equalFoldAscii(&res.headers[hi].name, "x-lexweb-error") {
+                    return Err(res.headers[hi].value.clone())
+                }
+            }
+            return Err("security: request blocked by broker")
+        }
+        if opts.enforceSecurity && opts.mode == net_broker.MODE_CORS && !security.isSameOrigin(pageUrl, reqUrl) {
+            var secHdrs: []security.HeaderKV = withCapacity(len(res.headers))
+            for hi in 0..len(res.headers) {
+                append(mut &secHdrs, security.HeaderKV{name: res.headers[hi].name.clone(), value: res.headers[hi].value.clone()})
+            }
+            let _cors = try security.checkCorsResponse(origin, reqUrl, opts.credentials == net_broker.CRED_INCLUDE, &secHdrs)
+        }
+        return Ok(res)
+    }
+    if c.kind == TRANSPORT_IN_PROCESS && len(c.brokers) > 0 {
+        return c.brokers[0].fetchWithPolicy(reqUrl, pageUrl, resType, opts)
+    }
+    return Err("no network broker available")
+}
+
+pub fn (c: mut &NetClient) fetchFormPost(
+    actionUrl: &str, pageUrl: &str, formBody: &str, contentType: &str
+): Result[net_broker.FetchResult, str] {
+    if c.kind == TRANSPORT_IPC_SOCKET && c.sockFd >= 0 {
+        let rid = c.allocReqId()
+        let ct = if len(contentType) > 0 { contentType.clone() } else { "application/x-www-form-urlencoded" }
+        let reqPl = net_broker.encodeFetchReqWithBody(&"POST", actionUrl, pageUrl, filter.RES_DOCUMENT, formBody, &ct)
+        let _w = try proto.writeFrame(c.sockFd, &proto.Frame{msgType: proto.MSG_FETCH_REQ, reqId: rid, payload: reqPl})
+        return decodeIpcFetchReply(c.sockFd, actionUrl)
+    }
+    if c.kind == TRANSPORT_IN_PROCESS && len(c.brokers) > 0 {
+        return c.brokers[0].fetchFormPost(actionUrl, pageUrl, formBody, contentType)
+    }
+    return Err("fetchFormPost requires connected broker")
+}
+
+pub fn (c: mut &NetClient) casLookup(sha256Hex: &str): Option[[]byte] {
+    if c.kind == TRANSPORT_IPC_SOCKET && c.sockFd >= 0 {
+        let rid = c.allocReqId()
+        return ipcCasLookup(c.sockFd, rid, sha256Hex)
+    }
+    if c.kind == TRANSPORT_IN_PROCESS && len(c.brokers) > 0 {
+        return c.brokers[0].casLookup(sha256Hex)
+    }
+    return None
+}
+
+pub fn (c: mut &NetClient) casPut(sha256Hex: &str, bytecode: &[byte]) {
+    if c.kind == TRANSPORT_IPC_SOCKET && c.sockFd >= 0 {
+        let rid = c.allocReqId()
+        ipcCasStore(c.sockFd, rid, sha256Hex, bytecode)
+        return
+    }
+    if c.kind == TRANSPORT_IN_PROCESS && len(c.brokers) > 0 {
+        let _st = c.brokers[0].casStore(sha256Hex, bytecode)
+    }
+}
+
+pub fn (c: mut &NetClient) storageGet(origin: &str, key: &str): Option[str] {
+    if c.kind == TRANSPORT_IPC_SOCKET && c.sockFd >= 0 {
+        let rid = c.allocReqId()
+        return ipcStorageOp(c.sockFd, rid, net_broker.STORAGE_OP_GET, origin, key, "")
+    }
+    if c.kind == TRANSPORT_IN_PROCESS && len(c.brokers) > 0 {
+        return c.brokers[0].lsGet(origin, key)
+    }
+    return None
+}
+
+pub fn (c: mut &NetClient) storageSet(origin: &str, key: &str, val: &str): bool {
+    if c.kind == TRANSPORT_IPC_SOCKET && c.sockFd >= 0 {
+        let rid = c.allocReqId()
+        return ipcStorageOp(c.sockFd, rid, net_broker.STORAGE_OP_SET, origin, key, val).isSome()
+    }
+    if c.kind == TRANSPORT_IN_PROCESS && len(c.brokers) > 0 {
+        return c.brokers[0].lsSet(origin, key, val).isOk()
+    }
+    return false
+}
+
+pub fn (c: mut &NetClient) storageRemove(origin: &str, key: &str): bool {
+    if c.kind == TRANSPORT_IPC_SOCKET && c.sockFd >= 0 {
+        let rid = c.allocReqId()
+        return ipcStorageOp(c.sockFd, rid, net_broker.STORAGE_OP_REMOVE, origin, key, "").isSome()
+    }
+    if c.kind == TRANSPORT_IN_PROCESS && len(c.brokers) > 0 {
+        return c.brokers[0].lsRemove(origin, key).isOk()
+    }
+    return false
+}
+
+pub fn (c: mut &NetClient) storageClear(origin: &str): bool {
+    if c.kind == TRANSPORT_IPC_SOCKET && c.sockFd >= 0 {
+        let rid = c.allocReqId()
+        return ipcStorageOp(c.sockFd, rid, net_broker.STORAGE_OP_CLEAR, origin, "", "").isSome()
+    }
+    if c.kind == TRANSPORT_IN_PROCESS && len(c.brokers) > 0 {
+        return c.brokers[0].lsClear(origin).isOk()
+    }
+    return false
+}
+
+pub fn (c: &NetClient) storageKeys(origin: &str): Option[[]str] {
+    if c.kind == TRANSPORT_IN_PROCESS && len(c.brokers) > 0 {
+        return Some(c.brokers[0].lsKeys(origin))
+    }
+    return None
+}
+
+pub fn (c: &NetClient) cookieHeader(topSite: &str, origin: &str, path: &str, isHttps: bool, isHttpApi: bool, nowSec: int): str {
+    if c.kind == TRANSPORT_IN_PROCESS && len(c.brokers) > 0 {
+        return c.brokers[0].store.cookieHeader(topSite, origin, path, isHttps, isHttpApi, nowSec)
+    }
+    return ""
+}
+
+pub fn (c: mut &NetClient) cookieSet(topSite: &str, origin: &str, setCookieHdr: &str, nowSec: int) {
+    if c.kind == TRANSPORT_IN_PROCESS && len(c.brokers) > 0 {
+        let _r = c.brokers[0].store.setCookie(topSite, origin, setCookieHdr, nowSec)
+    }
+}

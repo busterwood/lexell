@@ -1,0 +1,778 @@
+// proto: Compact framed binary IPC protocol for shell <-> net <-> tab <-> media.
+//
+// Wire header (12 bytes, little-endian):
+//   [0..2]  magic:      u16 = 0x4C57 ("LW")
+//   [2..4]  msgType:    u16
+//   [4..8]  reqId:      u32
+//   [8..12] payloadLen: u32
+//   [12..]  payload:    [payloadLen]byte
+
+import "binary"
+import "errors"
+import "ffi"
+import "io"
+
+// ---------------------------------------------------------------- libc / runtime externs
+
+extern "c" fn sysRead(fd: int, buf: mut &[byte], n: int): int as "lxl_read"
+extern "c" fn sysWrite(fd: int, buf: &[byte], n: int): int as "lxllib_write"
+extern "c" fn cSendto(sockfd: i32, buf: &[byte], length: int, flags: i32, dest: ptr, addrlen: i32): int as "sendto"
+extern "c" fn cRecv(sockfd: i32, buf: ptr, length: int, flags: i32): int as "recv"
+extern "c" fn cGetsockopt(fd: i32, level: i32, name: i32, v: mut &int, n: mut &int): i32 as "getsockopt"
+
+// ---------------------------------------------------------------- protocol constants
+
+pub const PROTO_MAGIC: u16 = 0x4C57
+pub const FRAME_HEADER_LEN: int = 12
+pub const MAX_FRAME_PAYLOAD: int = 67108864 // 64 MiB hard cap
+
+pub const MSG_FETCH_REQ: u16 = 1
+pub const MSG_FETCH_RESP: u16 = 2
+pub const MSG_NAVIGATE: u16 = 3
+pub const MSG_TAB_STATE: u16 = 4
+pub const MSG_DISPLAY_FRAME: u16 = 5
+pub const MSG_INPUT_EVENT: u16 = 6
+pub const MSG_BLUR_TRIM: u16 = 7
+pub const MSG_FOCUS: u16 = 8
+pub const MSG_CAS_LOOKUP: u16 = 9
+pub const MSG_CAS_RESULT: u16 = 10
+pub const MSG_CAS_STORE: u16 = 11
+pub const MSG_STORAGE_REQ: u16 = 12
+pub const MSG_STORAGE_RESP: u16 = 13
+pub const MSG_MEDIA_DECODE: u16 = 14
+pub const MSG_MEDIA_FRAME: u16 = 15
+pub const MSG_SHUTDOWN: u16 = 16
+pub const MSG_TAB_READY: u16 = 17
+pub const MSG_TAB_CMD: u16 = 18
+pub const MSG_TAB_EVENTS: u16 = 19
+pub const MSG_TAB_NAV_REQ: u16 = 20
+pub const MSG_DEVTOOLS_SNAPSHOT: u16 = 21
+pub const MSG_NET_ADD_CLIENT: u16 = 22
+pub const MSG_NET_SHELL_RPC: u16 = 23
+pub const MSG_NET_SHELL_RESP: u16 = 24
+
+// TabCmdMsg opcodes
+pub const TCMD_SET_ZOOM: byte = 1
+pub const TCMD_RELOAD: byte = 2
+pub const TCMD_EVAL_REPL: byte = 3
+pub const TCMD_REQ_DEVTOOLS: byte = 4
+pub const TCMD_SCROLL_TO: byte = 5
+pub const TCMD_SET_VIEWPORT: byte = 6
+pub const TCMD_LOAD_HTML: byte = 7
+pub const TCMD_SELECT_TAB: byte = 8
+pub const TCMD_CLOSE_TAB: byte = 9
+
+// NetShellRpc opcodes
+pub const NRPC_STATS: byte = 1
+pub const NRPC_LOAD_WARC: byte = 2
+pub const NRPC_RECORD_VISIT: byte = 3
+pub const NRPC_SEARCH_HISTORY: byte = 4
+pub const NRPC_ADD_BOOKMARK: byte = 5
+pub const NRPC_REMOVE_BOOKMARK: byte = 6
+pub const NRPC_SEED_BOOKMARKS: byte = 7
+pub const NRPC_WARC_URIS: byte = 8
+
+// FetchResp flags
+pub const FETCH_FLAG_BLOCKED: byte = 1
+pub const FETCH_FLAG_HAS_RO_FD: byte = 2
+
+const EINTR: int = 4
+const ENOTSOCK: int = 88
+const SOL_SOCKET: i32 = 1
+const SO_TYPE: i32 = 3
+const SOCK_SEQPACKET: i32 = 5
+const MSG_PEEK: i32 = 2
+const MSG_NOSIGNAL: i32 = 0x4000
+
+// ---------------------------------------------------------------- core frame types
+
+pub type Frame = record {
+    pub msgType: u16
+    pub reqId: u32
+    pub payload: []byte
+}
+
+pub type Header = record {
+    pub name: str
+    pub value: str
+}
+
+pub type FetchResp = record {
+    pub status: u16
+    pub blocked: bool
+    pub hasRoFd: bool
+    pub bodyLen: u64
+    pub headers: []Header
+}
+
+pub fn msgTypeName(t: u16): str {
+    return match int(t) {
+        1  { "FETCH_REQ" }
+        2  { "FETCH_RESP" }
+        3  { "NAVIGATE" }
+        4  { "TAB_STATE" }
+        5  { "DISPLAY_FRAME" }
+        6  { "INPUT_EVENT" }
+        7  { "BLUR_TRIM" }
+        8  { "FOCUS" }
+        9  { "CAS_LOOKUP" }
+        10 { "CAS_RESULT" }
+        11 { "CAS_STORE" }
+        12 { "STORAGE_REQ" }
+        13 { "STORAGE_RESP" }
+        14 { "MEDIA_DECODE" }
+        15 { "MEDIA_FRAME" }
+        16 { "SHUTDOWN" }
+        17 { "TAB_READY" }
+        18 { "TAB_CMD" }
+        19 { "TAB_EVENTS" }
+        20 { "TAB_NAV_REQ" }
+        21 { "DEVTOOLS_SNAPSHOT" }
+        22 { "NET_ADD_CLIENT" }
+        23 { "NET_SHELL_RPC" }
+        24 { "NET_SHELL_RESP" }
+        else { "UNKNOWN(" + intToStr(int(t)) + ")" }
+    }
+}
+
+// ---------------------------------------------------------------- frame codec
+
+/// Serializes `f` into a 12-byte little-endian header followed by payload bytes.
+pub fn encodeFrame(f: &Frame): []byte {
+    let plen = len(f.payload)
+    if plen > MAX_FRAME_PAYLOAD {
+        panic("proto.encodeFrame: payload exceeds MAX_FRAME_PAYLOAD")
+    }
+    var out = array(FRAME_HEADER_LEN + plen, byte(0))
+    binary.setU16LE(mut &out, 0, int(PROTO_MAGIC))
+    binary.setU16LE(mut &out, 2, int(f.msgType))
+    binary.setU32LE(mut &out, 4, int(f.reqId))
+    binary.setU32LE(mut &out, 8, plen)
+    for i in 0..plen {
+        out[FRAME_HEADER_LEN + i] = f.payload[i]
+    }
+    return out
+}
+
+/// Decodes a complete binary frame from `buf`, validating magic and payload length.
+pub fn decodeFrame(buf: &[byte]): Result[Frame, str] {
+    if len(buf) < FRAME_HEADER_LEN {
+        return Err("proto.decodeFrame: buffer shorter than header (" + intToStr(len(buf)) + " bytes)")
+    }
+    let magic = u16(binary.readU16LE(buf, 0))
+    if magic != PROTO_MAGIC {
+        return Err("proto.decodeFrame: invalid magic 0x" + intToStr(int(magic)))
+    }
+    let msgType = u16(binary.readU16LE(buf, 2))
+    let reqId = u32(binary.readU32LE(buf, 4))
+    let payloadLen = binary.readU32LE(buf, 8)
+    if payloadLen < 0 || payloadLen > MAX_FRAME_PAYLOAD {
+        return Err("proto.decodeFrame: payload length out of range: " + intToStr(payloadLen))
+    }
+    if len(buf) < FRAME_HEADER_LEN + payloadLen {
+        return Err("proto.decodeFrame: truncated payload (have " + intToStr(len(buf) - FRAME_HEADER_LEN) + ", need " + intToStr(payloadLen) + ")")
+    }
+    var payload = array(payloadLen, byte(0))
+    for i in 0..payloadLen {
+        payload[i] = buf[FRAME_HEADER_LEN + i]
+    }
+    return Ok(Frame{msgType: msgType, reqId: reqId, payload: payload})
+}
+
+// ---------------------------------------------------------------- fd frame I/O
+
+fn isSeqPacketSocket(fd: int): bool {
+    var optVal = 0
+    var optLen = 4
+    if cGetsockopt(i32(fd), SOL_SOCKET, SO_TYPE, mut &optVal, mut &optLen) != 0 {
+        return false
+    }
+    return i32(optVal & 0xffffffff) == SOCK_SEQPACKET
+}
+
+fn readExact(fd: int, n: int): Result[[]byte, str] {
+    if n == 0 { return Ok([]) }
+    var buf = array(n, byte(0))
+    var got = 0
+    while got < n {
+        let r = sysRead(fd, mut &buf[got..n], n - got)
+        if r == -EINTR { continue }
+        if r < 0 {
+            return Err("proto.readFrame: " + errors.osError(-r))
+        }
+        if r == 0 {
+            return Err("proto.readFrame: unexpected eof")
+        }
+        got += r
+    }
+    return Ok(buf)
+}
+
+/// Writes an encoded frame to `fd` (supports SOCK_SEQPACKET, SOCK_STREAM, and pipes without SIGPIPE).
+pub fn writeFrame(fd: int, f: &Frame): Result[int, str] {
+    if fd < 0 { return Err("proto.writeFrame: invalid fd") }
+    let raw = encodeFrame(f)
+    let total = len(raw)
+    var sent = 0
+    var isSock = true
+    while sent < total {
+        var w = 0
+        var errNo = 0
+        if isSock {
+            w = cSendto(i32(fd), &raw[sent..total], total - sent, MSG_NOSIGNAL, nullPtr(), i32(0))
+            if w < 0 {
+                errNo = io.lastErrno()
+                if errNo == ENOTSOCK {
+                    isSock = false
+                    continue
+                }
+            }
+        } else {
+            let r = sysWrite(fd, &raw[sent..total], total - sent)
+            if r >= 0 { w = r } else { w = -1; errNo = -r }
+        }
+        if w < 0 && errNo == EINTR { continue }
+        if w < 0 {
+            return Err("proto.writeFrame: " + errors.osError(errNo))
+        }
+        if w == 0 {
+            return Err("proto.writeFrame: zero-length write")
+        }
+        sent += w
+    }
+    return Ok(sent)
+}
+
+/// Reads one framed message from `fd` (handles SOCK_SEQPACKET via MSG_PEEK as well as streams/pipes).
+pub fn readFrame(fd: int): Result[Frame, str] {
+    if fd < 0 { return Err("proto.readFrame: invalid fd") }
+
+    if isSeqPacketSocket(fd) {
+        var hdrMem = ffi.alloc(FRAME_HEADER_LEN)
+        var peeked = -1
+        while true {
+            let rc = cRecv(i32(fd), hdrMem.ptr(), FRAME_HEADER_LEN, MSG_PEEK)
+            if rc < 0 {
+                let e = io.lastErrno()
+                if e == EINTR { continue }
+                return Err("proto.readFrame peek: " + errors.osError(e))
+            }
+            peeked = rc
+            break
+        }
+        if peeked == 0 { return Err("proto.readFrame: eof") }
+        if peeked < FRAME_HEADER_LEN {
+            return Err("proto.readFrame: truncated packet header (" + intToStr(peeked) + " bytes)")
+        }
+        var hdrBytes = array(FRAME_HEADER_LEN, byte(0))
+        for i in 0..FRAME_HEADER_LEN { hdrBytes[i] = hdrMem.get(i) }
+        let magic = u16(binary.readU16LE(&hdrBytes, 0))
+        if magic != PROTO_MAGIC {
+            return Err("proto.readFrame: invalid magic 0x" + intToStr(int(magic)))
+        }
+        let payloadLen = binary.readU32LE(&hdrBytes, 8)
+        if payloadLen < 0 || payloadLen > MAX_FRAME_PAYLOAD {
+            return Err("proto.readFrame: payload length out of range: " + intToStr(payloadLen))
+        }
+        let total = FRAME_HEADER_LEN + payloadLen
+        var pkt = array(total, byte(0))
+        var n = -1
+        while true {
+            let r = sysRead(fd, mut &pkt, total)
+            if r == -EINTR { continue }
+            if r < 0 { return Err("proto.readFrame: " + errors.osError(-r)) }
+            n = r
+            break
+        }
+        if n < total {
+            return Err("proto.readFrame: short packet (" + intToStr(n) + "/" + intToStr(total) + ")")
+        }
+        return decodeFrame(&pkt)
+    }
+
+    let hdr = try readExact(fd, FRAME_HEADER_LEN)
+    let magic = u16(binary.readU16LE(&hdr, 0))
+    if magic != PROTO_MAGIC {
+        return Err("proto.readFrame: invalid magic 0x" + intToStr(int(magic)))
+    }
+    let msgType = u16(binary.readU16LE(&hdr, 2))
+    let reqId = u32(binary.readU32LE(&hdr, 4))
+    let payloadLen = binary.readU32LE(&hdr, 8)
+    if payloadLen < 0 || payloadLen > MAX_FRAME_PAYLOAD {
+        return Err("proto.readFrame: payload length out of range: " + intToStr(payloadLen))
+    }
+    let payload = try readExact(fd, payloadLen)
+    return Ok(Frame{msgType: msgType, reqId: reqId, payload: payload})
+}
+
+// ---------------------------------------------------------------- payload codecs
+
+/// Appends a u32-length-prefixed UTF-8 string to `buf`.
+pub fn appendStr(buf: mut &[]byte, s: &str) {
+    let bs = strToBytes(s)
+    binary.appendU32LE(buf, len(bs))
+    for i in 0..len(bs) {
+        append(buf, bs[i])
+    }
+}
+
+/// Reads a u32-length-prefixed string at `pos`, advancing `pos`.
+pub fn readStr(buf: &[byte], pos: mut &int): Result[str, str] {
+    if pos + 4 > len(buf) {
+        return Err("proto.readStr: truncated length")
+    }
+    let n = binary.readU32LE(buf, pos)
+    pos += 4
+    if n < 0 || pos + n > len(buf) {
+        return Err("proto.readStr: truncated string data")
+    }
+    let s = strFromBytes(&buf[pos..pos + n])
+    pos += n
+    return Ok(s)
+}
+
+/// Encodes a `FetchResp` payload (status, flags, bodyLen, headers).
+pub fn encodeFetchResp(r: &FetchResp): []byte {
+    var out: []byte = []
+    binary.appendU16LE(mut &out, int(r.status))
+    var flags: byte = byte(0)
+    if r.blocked { flags |= FETCH_FLAG_BLOCKED }
+    if r.hasRoFd { flags |= FETCH_FLAG_HAS_RO_FD }
+    append(mut &out, flags)
+    append(mut &out, byte(0)) // reserved alignment byte
+    binary.appendU64LE(mut &out, int(r.bodyLen))
+    binary.appendU32LE(mut &out, len(r.headers))
+    for i in 0..len(r.headers) {
+        appendStr(mut &out, &r.headers[i].name)
+        appendStr(mut &out, &r.headers[i].value)
+    }
+    return out
+}
+
+/// Decodes a `FetchResp` payload.
+pub fn decodeFetchResp(buf: &[byte]): Result[FetchResp, str] {
+    if len(buf) < 16 {
+        return Err("proto.decodeFetchResp: payload too short")
+    }
+    let status = u16(binary.readU16LE(buf, 0))
+    let flags = buf[2]
+    let blocked = (flags & FETCH_FLAG_BLOCKED) != byte(0)
+    let hasRoFd = (flags & FETCH_FLAG_HAS_RO_FD) != byte(0)
+    let bodyLen = binary.readU64LE(buf, 4)
+    let hdrCount = binary.readU32LE(buf, 12)
+    if hdrCount < 0 || hdrCount > 4096 {
+        return Err("proto.decodeFetchResp: invalid header count")
+    }
+    var pos = 16
+    var headers: []Header = []
+    for _ in 0..hdrCount {
+        let name = try readStr(buf, mut &pos)
+        let value = try readStr(buf, mut &pos)
+        append(mut &headers, Header{name: name, value: value})
+    }
+    return Ok(FetchResp{
+        status: status,
+        blocked: blocked,
+        hasRoFd: hasRoFd,
+        bodyLen: bodyLen,
+        headers: headers
+    })
+}
+
+// ---------------------------------------------------------------- tab worker IPC codecs
+
+pub const INPUT_CLICK: byte = 1
+pub const INPUT_TEXT: byte = 2
+pub const INPUT_SUBMIT: byte = 3
+pub const INPUT_SCROLL: byte = 4
+
+pub type NavigateReq = record {
+    pub url: str
+    pub viewportW: u16
+    pub viewportH: u16
+}
+
+pub type TabStateMsg = record {
+    pub title: str
+    pub url: str
+    pub origin: str
+    pub rssKiB: u32
+    pub domNodes: u32
+    pub blockedTrackers: u32
+    pub scriptsExecuted: u32
+    pub trimmed: bool
+    pub layoutMsX100: u32
+    pub loadingDone: bool
+    pub domBytes: u32
+    pub uniqueStyles: u32
+    pub layoutBoxes: u32
+    pub casHits: u32
+    pub hstsActive: bool
+    pub cspSummary: str
+    pub tabId: u32
+    pub scrollYPx: u32
+}
+
+pub type TabCmdMsg = record {
+    pub cmd: byte
+    pub argA: i32
+    pub argB: i32
+    pub text: str
+    pub extra: str
+}
+
+pub type TabNavReqMsg = record {
+    pub url: str
+    pub method: str
+    pub body: str
+    pub contentType: str
+    pub navKind: byte
+    pub tabId: u32
+}
+
+pub type ConsoleEventWire = record {
+    pub level: byte
+    pub text: str
+}
+
+pub type NetEventWire = record {
+    pub method: str
+    pub url: str
+    pub resType: str
+    pub status: u16
+    pub flags: byte
+    pub bytes: u32
+    pub startMsX10: u32
+    pub durMsX10: u32
+    pub secNote: str
+    pub contentType: str
+    pub bodyPreview: str
+    pub logLine: str
+}
+
+pub type TabEventsMsg = record {
+    pub console: []ConsoleEventWire
+    pub net: []NetEventWire
+    pub tabId: u32
+}
+
+pub type DevToolsSnapMsg = record {
+    pub tabId: u32
+    pub html: str
+}
+
+pub type NetAddClientMsg = record {
+    pub origin: str
+    pub warcPath: str
+}
+
+pub type DisplayFrameMsg = record {
+    pub frameSeq: u32
+    pub contentHeightPx: u32
+    pub wireBytes: []byte
+}
+
+pub type InputEventMsg = record {
+    pub kind: byte
+    pub widgetId: u32
+    pub nodeId: u32
+    pub x: i32
+    pub y: i32
+    pub text: str
+}
+
+pub fn encodeNavigateReq(r: &NavigateReq): []byte {
+    var out: []byte = []
+    appendStr(mut &out, &r.url)
+    binary.appendU16LE(mut &out, int(r.viewportW))
+    binary.appendU16LE(mut &out, int(r.viewportH))
+    return out
+}
+
+pub fn decodeNavigateReq(buf: &[byte]): Result[NavigateReq, str] {
+    var pos = 0
+    let u = try readStr(buf, mut &pos)
+    if pos + 4 > len(buf) { return Err("proto.decodeNavigateReq: truncated viewport") }
+    let w = u16(binary.readU16LE(buf, pos))
+    let h = u16(binary.readU16LE(buf, pos + 2))
+    return Ok(NavigateReq{url: u, viewportW: w, viewportH: h})
+}
+
+pub fn encodeTabState(st: &TabStateMsg): []byte {
+    var out: []byte = []
+    appendStr(mut &out, &st.title)
+    appendStr(mut &out, &st.url)
+    appendStr(mut &out, &st.origin)
+    binary.appendU32LE(mut &out, int(st.rssKiB))
+    binary.appendU32LE(mut &out, int(st.domNodes))
+    binary.appendU32LE(mut &out, int(st.blockedTrackers))
+    binary.appendU32LE(mut &out, int(st.scriptsExecuted))
+    append(mut &out, if st.trimmed { byte(1) } else { byte(0) })
+    binary.appendU32LE(mut &out, int(st.layoutMsX100))
+    // Extended trailing metadata (backward-compatible)
+    let extFlags = (if st.loadingDone { byte(1) } else { byte(0) }) |
+                   (if st.hstsActive { byte(2) } else { byte(0) })
+    append(mut &out, extFlags)
+    binary.appendU32LE(mut &out, int(st.domBytes))
+    binary.appendU32LE(mut &out, int(st.uniqueStyles))
+    binary.appendU32LE(mut &out, int(st.layoutBoxes))
+    binary.appendU32LE(mut &out, int(st.casHits))
+    appendStr(mut &out, &st.cspSummary)
+    binary.appendU32LE(mut &out, int(st.tabId))
+    binary.appendU32LE(mut &out, int(st.scrollYPx))
+    return out
+}
+
+pub fn decodeTabState(buf: &[byte]): Result[TabStateMsg, str] {
+    var pos = 0
+    let title = try readStr(buf, mut &pos)
+    let u = try readStr(buf, mut &pos)
+    let orig = try readStr(buf, mut &pos)
+    if pos + 21 > len(buf) { return Err("proto.decodeTabState: truncated metrics") }
+    let rss = u32(binary.readU32LE(buf, pos)); pos += 4
+    let nodes = u32(binary.readU32LE(buf, pos)); pos += 4
+    let blk = u32(binary.readU32LE(buf, pos)); pos += 4
+    let sc = u32(binary.readU32LE(buf, pos)); pos += 4
+    let tr = buf[pos] != byte(0); pos += 1
+    let lay = u32(binary.readU32LE(buf, pos)); pos += 4
+    var loadingDone = true
+    var hstsActive = false
+    var domBytes = u32(0)
+    var uniqueStyles = u32(0)
+    var layoutBoxes = u32(0)
+    var casHits = u32(0)
+    var cspSummary = ""
+    var tabId = u32(0)
+    var scrollYPx = u32(0)
+    if pos + 17 <= len(buf) {
+        let ef = buf[pos]; pos += 1
+        loadingDone = (ef & byte(1)) != byte(0)
+        hstsActive = (ef & byte(2)) != byte(0)
+        domBytes = u32(binary.readU32LE(buf, pos)); pos += 4
+        uniqueStyles = u32(binary.readU32LE(buf, pos)); pos += 4
+        layoutBoxes = u32(binary.readU32LE(buf, pos)); pos += 4
+        casHits = u32(binary.readU32LE(buf, pos)); pos += 4
+        if pos + 4 <= len(buf) {
+            cspSummary = try readStr(buf, mut &pos)
+        }
+        if pos + 4 <= len(buf) {
+            tabId = u32(binary.readU32LE(buf, pos)); pos += 4
+        }
+        if pos + 4 <= len(buf) {
+            scrollYPx = u32(binary.readU32LE(buf, pos)); pos += 4
+        }
+    }
+    return Ok(TabStateMsg{
+        title: title, url: u, origin: orig,
+        rssKiB: rss, domNodes: nodes, blockedTrackers: blk,
+        scriptsExecuted: sc, trimmed: tr, layoutMsX100: lay,
+        loadingDone: loadingDone, domBytes: domBytes, uniqueStyles: uniqueStyles,
+        layoutBoxes: layoutBoxes, casHits: casHits, hstsActive: hstsActive,
+        cspSummary: cspSummary, tabId: tabId, scrollYPx: scrollYPx
+    })
+}
+
+pub fn encodeTabCmd(c: &TabCmdMsg): []byte {
+    var out: []byte = []
+    append(mut &out, c.cmd)
+    binary.appendU32LE(mut &out, int(c.argA))
+    binary.appendU32LE(mut &out, int(c.argB))
+    appendStr(mut &out, &c.text)
+    appendStr(mut &out, &c.extra)
+    return out
+}
+
+pub fn decodeTabCmd(buf: &[byte]): Result[TabCmdMsg, str] {
+    if len(buf) < 9 { return Err("proto.decodeTabCmd: truncated header") }
+    let cmd = buf[0]
+    let a = i32(binary.readI32LE(buf, 1))
+    let b = i32(binary.readI32LE(buf, 5))
+    var pos = 9
+    let txt = try readStr(buf, mut &pos)
+    let ext = try readStr(buf, mut &pos)
+    return Ok(TabCmdMsg{cmd: cmd, argA: a, argB: b, text: txt, extra: ext})
+}
+
+pub fn encodeTabNavReq(r: &TabNavReqMsg): []byte {
+    var out: []byte = []
+    append(mut &out, r.navKind)
+    appendStr(mut &out, &r.url)
+    appendStr(mut &out, &r.method)
+    appendStr(mut &out, &r.body)
+    appendStr(mut &out, &r.contentType)
+    binary.appendU32LE(mut &out, int(r.tabId))
+    return out
+}
+
+pub fn decodeTabNavReq(buf: &[byte]): Result[TabNavReqMsg, str] {
+    if len(buf) < 1 { return Err("proto.decodeTabNavReq: empty") }
+    let nk = buf[0]
+    var pos = 1
+    let u = try readStr(buf, mut &pos)
+    let m = try readStr(buf, mut &pos)
+    let bd = try readStr(buf, mut &pos)
+    let ct = try readStr(buf, mut &pos)
+    var tid = u32(0)
+    if pos + 4 <= len(buf) {
+        tid = u32(binary.readU32LE(buf, pos))
+    }
+    return Ok(TabNavReqMsg{url: u, method: m, body: bd, contentType: ct, navKind: nk, tabId: tid})
+}
+
+pub fn encodeTabEvents(ev: &TabEventsMsg): []byte {
+    var out: []byte = []
+    binary.appendU32LE(mut &out, len(ev.console))
+    for i in 0..len(ev.console) {
+        append(mut &out, ev.console[i].level)
+        appendStr(mut &out, &ev.console[i].text)
+    }
+    binary.appendU32LE(mut &out, len(ev.net))
+    for i in 0..len(ev.net) {
+        let ne = &ev.net[i]
+        appendStr(mut &out, &ne.method)
+        appendStr(mut &out, &ne.url)
+        appendStr(mut &out, &ne.resType)
+        binary.appendU16LE(mut &out, int(ne.status))
+        append(mut &out, ne.flags)
+        binary.appendU32LE(mut &out, int(ne.bytes))
+        binary.appendU32LE(mut &out, int(ne.startMsX10))
+        binary.appendU32LE(mut &out, int(ne.durMsX10))
+        appendStr(mut &out, &ne.secNote)
+        appendStr(mut &out, &ne.contentType)
+        appendStr(mut &out, &ne.bodyPreview)
+        appendStr(mut &out, &ne.logLine)
+    }
+    binary.appendU32LE(mut &out, int(ev.tabId))
+    return out
+}
+
+pub fn decodeTabEvents(buf: &[byte]): Result[TabEventsMsg, str] {
+    if len(buf) < 4 { return Err("proto.decodeTabEvents: truncated") }
+    var pos = 0
+    let cCount = binary.readU32LE(buf, pos); pos += 4
+    if cCount < 0 || cCount > 4096 { return Err("proto.decodeTabEvents: bad console count") }
+    var con: []ConsoleEventWire = withCapacity(cCount)
+    for _ in 0..cCount {
+        if pos >= len(buf) { return Err("proto.decodeTabEvents: truncated console") }
+        let lvl = buf[pos]; pos += 1
+        let txt = try readStr(buf, mut &pos)
+        append(mut &con, ConsoleEventWire{level: lvl, text: txt})
+    }
+    if pos + 4 > len(buf) { return Err("proto.decodeTabEvents: truncated net count") }
+    let nCount = binary.readU32LE(buf, pos); pos += 4
+    if nCount < 0 || nCount > 4096 { return Err("proto.decodeTabEvents: bad net count") }
+    var netList: []NetEventWire = withCapacity(nCount)
+    for _ in 0..nCount {
+        let m = try readStr(buf, mut &pos)
+        let u = try readStr(buf, mut &pos)
+        let rt = try readStr(buf, mut &pos)
+        if pos + 15 > len(buf) { return Err("proto.decodeTabEvents: truncated net entry") }
+        let st = u16(binary.readU16LE(buf, pos)); pos += 2
+        let fl = buf[pos]; pos += 1
+        let bs = u32(binary.readU32LE(buf, pos)); pos += 4
+        let sm = u32(binary.readU32LE(buf, pos)); pos += 4
+        let dm = u32(binary.readU32LE(buf, pos)); pos += 4
+        let sn = try readStr(buf, mut &pos)
+        let ct = try readStr(buf, mut &pos)
+        let bp = try readStr(buf, mut &pos)
+        let ll = try readStr(buf, mut &pos)
+        append(mut &netList, NetEventWire{
+            method: m, url: u, resType: rt, status: st, flags: fl, bytes: bs,
+            startMsX10: sm, durMsX10: dm, secNote: sn, contentType: ct,
+            bodyPreview: bp, logLine: ll
+        })
+    }
+    var tid = u32(0)
+    if pos + 4 <= len(buf) {
+        tid = u32(binary.readU32LE(buf, pos))
+    }
+    return Ok(TabEventsMsg{console: con, net: netList, tabId: tid})
+}
+
+pub fn encodeDevToolsSnap(s: &DevToolsSnapMsg): []byte {
+    var out: []byte = []
+    binary.appendU32LE(mut &out, int(s.tabId))
+    appendStr(mut &out, &s.html)
+    return out
+}
+
+pub fn decodeDevToolsSnap(buf: &[byte]): DevToolsSnapMsg {
+    if len(buf) >= 8 {
+        let strLen = binary.readU32LE(buf, 4)
+        if strLen >= 0 && 8 + strLen == len(buf) {
+            let tid = u32(binary.readU32LE(buf, 0))
+            let html = strFromBytes(&buf[8..(8 + strLen)])
+            return DevToolsSnapMsg{tabId: tid, html: html}
+        }
+    }
+    return DevToolsSnapMsg{tabId: u32(0), html: strFromBytes(buf)}
+}
+
+pub fn encodeTabIdPayload(tabId: u32): []byte {
+    var out = array(4, byte(0))
+    binary.setU32LE(mut &out, 0, int(tabId))
+    return out
+}
+
+pub fn decodeTabIdPayload(buf: &[byte]): u32 {
+    if len(buf) < 4 { return u32(0) }
+    return u32(binary.readU32LE(buf, 0))
+}
+
+pub fn encodeNetAddClient(m: &NetAddClientMsg): []byte {
+    var out: []byte = []
+    appendStr(mut &out, &m.origin)
+    appendStr(mut &out, &m.warcPath)
+    return out
+}
+
+pub fn decodeNetAddClient(buf: &[byte]): Result[NetAddClientMsg, str] {
+    var pos = 0
+    let o = try readStr(buf, mut &pos)
+    let w = try readStr(buf, mut &pos)
+    return Ok(NetAddClientMsg{origin: o, warcPath: w})
+}
+
+pub fn encodeDisplayFrame(df: &DisplayFrameMsg): []byte {
+    let n = len(df.wireBytes)
+    var out: []byte = withCapacity(12 + n)
+    binary.appendU32LE(mut &out, int(df.frameSeq))
+    binary.appendU32LE(mut &out, int(df.contentHeightPx))
+    binary.appendU32LE(mut &out, n)
+    for i in 0..n { append(mut &out, df.wireBytes[i]) }
+    return out
+}
+
+pub fn decodeDisplayFrame(buf: &[byte]): Result[DisplayFrameMsg, str] {
+    if len(buf) < 12 { return Err("proto.decodeDisplayFrame: truncated header") }
+    let seq = u32(binary.readU32LE(buf, 0))
+    let ch = u32(binary.readU32LE(buf, 4))
+    let n = binary.readU32LE(buf, 8)
+    if n < 0 || 12 + n > len(buf) { return Err("proto.decodeDisplayFrame: truncated wire bytes") }
+    var wire = array(n, byte(0))
+    for i in 0..n { wire[i] = buf[12 + i] }
+    return Ok(DisplayFrameMsg{frameSeq: seq, contentHeightPx: ch, wireBytes: wire})
+}
+
+pub fn encodeInputEvent(ev: &InputEventMsg): []byte {
+    var out: []byte = []
+    append(mut &out, ev.kind)
+    binary.appendU32LE(mut &out, int(ev.widgetId))
+    binary.appendU32LE(mut &out, int(ev.nodeId))
+    binary.appendU32LE(mut &out, int(ev.x))
+    binary.appendU32LE(mut &out, int(ev.y))
+    appendStr(mut &out, &ev.text)
+    return out
+}
+
+pub fn decodeInputEvent(buf: &[byte]): Result[InputEventMsg, str] {
+    if len(buf) < 17 { return Err("proto.decodeInputEvent: truncated header") }
+    let kind = buf[0]
+    let wid = u32(binary.readU32LE(buf, 1))
+    let nid = u32(binary.readU32LE(buf, 5))
+    let x = i32(binary.readI32LE(buf, 9))
+    let y = i32(binary.readI32LE(buf, 13))
+    var pos = 17
+    let txt = try readStr(buf, mut &pos)
+    return Ok(InputEventMsg{kind: kind, widgetId: wid, nodeId: nid, x: x, y: y, text: txt})
+}

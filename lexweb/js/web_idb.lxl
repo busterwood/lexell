@@ -1,0 +1,845 @@
+// web_idb: SQLite-backed & in-memory IndexedDB state, JSON/key-path serialization,
+// store/index/cursor/transaction operations, and GC root collection.
+
+import "json"
+import "strings"
+import "../net/net_client"
+import "../net/storage"
+import "./js_value"
+import "./js_vm"
+
+pub const IDB_FACTORY_METHODS_PIPE: str = "open|deleteDatabase"
+pub const IDB_DB_METHODS_PIPE: str      = "createObjectStore|deleteObjectStore|transaction|close"
+pub const IDB_TX_METHODS_PIPE: str      = "objectStore|abort"
+pub const IDB_STORE_METHODS_PIPE: str   = "put|add|get|getAll|getAllKeys|delete|clear|count|createIndex|index|openCursor"
+pub const IDB_INDEX_METHODS_PIPE: str   = "get|getAll|count|openCursor"
+pub const IDB_CURSOR_METHODS_PIPE: str  = "continue"
+
+pub type IdbIndexMeta = value record {
+    pub name: str
+    pub keyPath: str
+    pub unique: bool
+}
+
+pub type IdbStoreMeta = record {
+    pub name: str
+    pub keyPath: str
+    pub autoIncrement: bool
+    pub nextAutoKey: int
+    pub indexes: []IdbIndexMeta
+}
+
+pub type IdbDbState = record {
+    pub objIdx: u32
+    pub name: str
+    pub version: int
+    pub stores: []IdbStoreMeta
+    pub isClosed: bool
+}
+
+pub type IdbTxState = record {
+    pub objIdx: u32
+    pub dbId: int
+    pub storeNames: []str
+    pub mode: str
+    pub aborted: bool
+    pub completed: bool
+    pub pendingReqs: int
+}
+
+pub type IdbStoreRef = value record {
+    pub txId: int
+    pub dbId: int
+    pub storeName: str
+}
+
+pub type IdbIndexRef = value record {
+    pub txId: int
+    pub dbId: int
+    pub storeName: str
+    pub indexName: str
+}
+
+pub type IdbCursorState = record {
+    pub objIdx: u32
+    pub reqId: int
+    pub keys: []str
+    pub valsJson: []str
+    pub pos: int
+}
+
+pub type IdbReqState = record {
+    pub objIdx: u32
+    pub dbName: str
+    pub reqVersion: int
+    pub result: js_value.JsVal
+    pub error: js_value.JsVal
+    pub hasError: bool
+    pub readyState: str
+    pub txId: int
+}
+
+pub type IdbSub = record {
+    pub dbs: []IdbDbState
+    pub reqs: []IdbReqState
+    pub txs: []IdbTxState
+    pub stores: []IdbStoreRef
+    pub indexes: []IdbIndexRef
+    pub cursors: []IdbCursorState
+    pub memVer: SecureMap[str, u32]
+    pub memMeta: SecureMap[str, str]
+    pub memRecs: SecureMap[str, str]
+}
+
+pub type IdbHostCfg = value record {
+    pub idMask: u32
+    pub tagReq: u32
+    pub tagDb: u32
+    pub tagTx: u32
+    pub tagStore: u32
+    pub tagIndex: u32
+    pub tagCursor: u32
+    pub protoReq: u32
+    pub protoDb: u32
+    pub protoTx: u32
+    pub protoStore: u32
+    pub protoIndex: u32
+    pub protoCursor: u32
+}
+
+pub type IdbOpResult = value record {
+    pub val: js_value.JsVal
+    pub enqueueReqId: int
+    pub enqueueTxCheckId: int
+}
+
+pub fn newIdbSub(): IdbSub {
+    return IdbSub{
+        dbs: [], reqs: [], txs: [], stores: [], indexes: [], cursors: [],
+        memVer: newSecureMap[str, u32](),
+        memMeta: newSecureMap[str, str](),
+        memRecs: newSecureMap[str, str]()
+    }
+}
+
+pub fn resetIdbSub(idb: mut &IdbSub) {
+    idb.dbs = []; idb.reqs = []; idb.txs = []
+    idb.stores = []; idb.indexes = []; idb.cursors = []
+}
+
+pub fn collectIdbGcRoots(idb: &IdbSub, extraVals: mut &[]js_value.JsVal, domSlots: mut &[]u32) {
+    for i in 0..len(idb.dbs) { append(domSlots, idb.dbs[i].objIdx) }
+    for i in 0..len(idb.reqs) {
+        append(domSlots, idb.reqs[i].objIdx)
+        append(extraVals, idb.reqs[i].result)
+        append(extraVals, idb.reqs[i].error)
+    }
+    for i in 0..len(idb.txs) { append(domSlots, idb.txs[i].objIdx) }
+    for i in 0..len(idb.cursors) { append(domSlots, idb.cursors[i].objIdx) }
+}
+
+// ---------------------------------------------------------------- JSON & Key Serialization Helpers
+
+fn argAt(args: &[js_value.JsVal], i: int): js_value.JsVal {
+    return if i < len(args) { args[i] } else { js_value.JS_UNDEF }
+}
+
+fn allocIdbHost(vm: mut &js_vm.JsVm, protoIdx: u32, tag: u32, idMask: u32, id: int): js_value.JsVal {
+    let p = if protoIdx != js_value.NO_IDX { protoIdx } else { vm.objectProtoIdx }
+    return js_value.valObj(vm.heap.allocObject(js_value.OBJ_HOST, p, tag | (u32(id) & idMask)))
+}
+
+pub fn jsonEscapeStr(s: &str): str {
+    var out = "\""
+    let hex = "0123456789abcdef"
+    for i in 0..len(s) {
+        let c = strByte(s, i)
+        if c == byte('"') { out += "\\\"" }
+        else if c == byte('\\') { out += "\\\\" }
+        else if c == byte('\n') { out += "\\n" }
+        else if c == byte('\r') { out += "\\r" }
+        else if c == byte('\t') { out += "\\t" }
+        else if int(c) < 32 {
+            out += "\\u00"
+            out.addByte(strByte(hex, int(c >> 4)))
+            out.addByte(strByte(hex, int(c & byte(0xF))))
+        } else { out.addByte(c) }
+    }
+    out.addByte(byte('"'))
+    return out
+}
+
+pub fn jsonToJsVal(vm: mut &js_vm.JsVm, j: &json.Json): js_value.JsVal {
+    let k = j.kind()
+    if k == json.Kind.Null { return js_value.JS_NULL }
+    if k == json.Kind.Bool {
+        match j.asBool() { Some(b) { return js_value.valBool(b) } None { return js_value.JS_FALSE } }
+    }
+    if k == json.Kind.Number {
+        match j.asFloat() { Some(f) { return js_value.valNum(f) } None { return js_value.JS_NAN } }
+    }
+    if k == json.Kind.String {
+        match j.asStr() { Some(s) { return vm.heap.newStr(&s) } None { return vm.heap.newStr("") } }
+    }
+    if k == json.Kind.Array {
+        let n = j.size()
+        let arr = vm.heap.newArrayObj(vm.arrayProtoIdx, n)
+        for i in 0..n {
+            match j.at(i) {
+                Some(el) {
+                    let ev = jsonToJsVal(vm, &el)
+                    append(mut &vm.heap.objects[int(arr)].elements, ev)
+                }
+                None {}
+            }
+        }
+        return js_value.valObj(arr)
+    }
+    let obj = vm.heap.newPlainObj(vm.objectProtoIdx)
+    let ks = j.keys()
+    for i in 0..len(ks) {
+        match j.get(&ks[i]) {
+            Some(jv) {
+                let v = jsonToJsVal(vm, jv)
+                vm.heap.setProp(obj, vm.heap.internProp(&ks[i]), v)
+            }
+            None {}
+        }
+    }
+    return js_value.valObj(obj)
+}
+
+pub fn jsValToJsonStr(vm: &js_vm.JsVm, v: js_value.JsVal, depth: int): str {
+    if depth > 32 || js_value.isNullish(v) || v == js_value.JS_HOLE { return "null" }
+    if js_value.isBool(v) { return if v == js_value.JS_TRUE { "true" } else { "false" } }
+    if js_value.isInt(v) { return intToStr(int(js_value.asInt(v))) }
+    if js_value.isNumber(v) {
+        let f = vm.toNumber(v)
+        if f.isNaN() || !f.isFinite() { return "null" }
+        return vm.valToStr(v)
+    }
+    if js_value.isStr(v) {
+        let s = vm.heap.strToLex(v)
+        return jsonEscapeStr(&s)
+    }
+    if js_value.isObj(v) {
+        let oi = int(js_value.asIdx(v))
+        let k = vm.heap.objects[oi].kind
+        if k == js_value.OBJ_ARRAY {
+            var out = "["
+            for i in 0..len(vm.heap.objects[oi].elements) {
+                if i > 0 { out.addByte(byte(',')) }
+                out += jsValToJsonStr(vm, vm.heap.objects[oi].elements[i], depth + 1)
+            }
+            out.addByte(byte(']'))
+            return out
+        }
+        if k == js_value.OBJ_PLAIN || k == js_value.OBJ_ERROR {
+            var out = "{"
+            let ordered = vm.heap.shapeSlotProps(vm.heap.objects[oi].shapeId)
+            var first = true
+            for sl in 0..len(ordered) {
+                let pid = ordered[sl]
+                if pid == js_value.NO_IDX || sl >= len(vm.heap.objects[oi].slots) { continue }
+                let pv = vm.heap.objects[oi].slots[sl]
+                if pv == js_value.JS_HOLE || pv == js_value.JS_UNDEF { continue }
+                if js_value.isObj(pv) {
+                    let pk = vm.heap.objects[int(js_value.asIdx(pv))].kind
+                    if pk == js_value.OBJ_CLOSURE || pk == js_value.OBJ_NATIVE_FN { continue }
+                }
+                if !first { out.addByte(byte(',')) }
+                first = false
+                out += jsonEscapeStr(&vm.heap.propNames[int(pid)]) + ":" + jsValToJsonStr(vm, pv, depth + 1)
+            }
+            out.addByte(byte('}'))
+            return out
+        }
+    }
+    return "null"
+}
+
+pub fn idbStoreMetaToJson(stores: &[IdbStoreMeta]): str {
+    var out = "["
+    for i in 0..len(stores) {
+        if i > 0 { out.addByte(byte(',')) }
+        let s = &stores[i]
+        out += "{\"name\":" + jsonEscapeStr(&s.name) +
+               ",\"keyPath\":" + jsonEscapeStr(&s.keyPath) +
+               ",\"autoIncrement\":" + (if s.autoIncrement { "true" } else { "false" }) +
+               ",\"nextAutoKey\":" + intToStr(s.nextAutoKey) +
+               ",\"indexes\":["
+        for j in 0..len(s.indexes) {
+            if j > 0 { out.addByte(byte(',')) }
+            let ix = &s.indexes[j]
+            out += "{\"name\":" + jsonEscapeStr(&ix.name) +
+                   ",\"keyPath\":" + jsonEscapeStr(&ix.keyPath) +
+                   ",\"unique\":" + (if ix.unique { "true" } else { "false" }) + "}"
+        }
+        out += "]}"
+    }
+    out.addByte(byte(']'))
+    return out
+}
+
+pub fn parseIdbStoreMeta(raw: &str): []IdbStoreMeta {
+    var out: []IdbStoreMeta = []
+    match json.parse(raw) {
+        Ok(arr) {
+            if arr.kind() != json.Kind.Array { return out }
+            for i in 0..arr.size() {
+                match arr.at(i) {
+                    Some(el) {
+                        let name = match el.get("name") { Some(v) { match v.asStr() { Some(s) { s } None { "" } } } None { "" } }
+                        let kp = match el.get("keyPath") { Some(v) { match v.asStr() { Some(s) { s } None { "" } } } None { "" } }
+                        let ai = match el.get("autoIncrement") { Some(v) { match v.asBool() { Some(b) { b } None { false } } } None { false } }
+                        let nak = match el.get("nextAutoKey") { Some(v) { match v.asFloat() { Some(f) { int(f) } None { 1 } } } None { 1 } }
+                        var idxs: []IdbIndexMeta = []
+                        match el.get("indexes") {
+                            Some(ixArr) {
+                                if ixArr.kind() == json.Kind.Array {
+                                    for j in 0..ixArr.size() {
+                                        match ixArr.at(j) {
+                                            Some(ix) {
+                                                let iname = match ix.get("name") { Some(v) { match v.asStr() { Some(s) { s } None { "" } } } None { "" } }
+                                                let ikp = match ix.get("keyPath") { Some(v) { match v.asStr() { Some(s) { s } None { "" } } } None { "" } }
+                                                let iuniq = match ix.get("unique") { Some(v) { match v.asBool() { Some(b) { b } None { false } } } None { false } }
+                                                if len(iname) > 0 { append(mut &idxs, IdbIndexMeta{name: iname, keyPath: ikp, unique: iuniq}) }
+                                            }
+                                            None {}
+                                        }
+                                    }
+                                }
+                            }
+                            None {}
+                        }
+                        if len(name) > 0 {
+                            append(mut &out, IdbStoreMeta{name: name, keyPath: kp, autoIncrement: ai, nextAutoKey: if nak < 1 { 1 } else { nak }, indexes: idxs})
+                        }
+                    }
+                    None {}
+                }
+            }
+        }
+        Err(_) {}
+    }
+    return out
+}
+
+pub fn idbMemDbKey(origin: &str, dbName: &str): str { return origin.clone() + "\x01" + dbName.clone() }
+pub fn idbMemRecPrefix(origin: &str, dbName: &str, storeName: &str): str { return origin.clone() + "\x01" + dbName.clone() + "\x01" + storeName.clone() + "\x01" }
+
+pub fn findStoreIdx(db: &IdbDbState, storeName: &str): int {
+    for i in 0..len(db.stores) { if db.stores[i].name == storeName { return i } }
+    return -1
+}
+
+pub fn idbExtractKeyPath(vm: mut &js_vm.JsVm, objVal: js_value.JsVal, keyPath: &str): js_value.JsVal {
+    if len(keyPath) == 0 || !js_value.isObj(objVal) { return js_value.JS_UNDEF }
+    let parts = strings.split(keyPath, ".")
+    var cur = objVal
+    for i in 0..len(parts) {
+        if !js_value.isObj(cur) { return js_value.JS_UNDEF }
+        cur = vm.heap.getProp(js_value.asIdx(cur), vm.heap.internProp(&parts[i]))
+    }
+    return cur
+}
+
+pub fn idbSetKeyPath(vm: mut &js_vm.JsVm, objVal: js_value.JsVal, keyPath: &str, kv: js_value.JsVal) {
+    if len(keyPath) == 0 || !js_value.isObj(objVal) { return }
+    let parts = strings.split(keyPath, ".")
+    var cur = objVal
+    for i in 0..len(parts) - 1 {
+        if !js_value.isObj(cur) { return }
+        cur = vm.heap.getProp(js_value.asIdx(cur), vm.heap.internProp(&parts[i]))
+    }
+    if js_value.isObj(cur) {
+        vm.heap.setProp(js_value.asIdx(cur), vm.heap.internProp(&parts[len(parts) - 1]), kv)
+    }
+}
+
+pub fn idbStrToJsKey(vm: mut &js_vm.JsVm, k: &str): js_value.JsVal {
+    if len(k) > 0 {
+        var allDigits = true
+        for i in 0..len(k) {
+            let c = strByte(k, i)
+            if c < byte('0') || c > byte('9') { allDigits = false; break }
+        }
+        if allDigits && (len(k) == 1 || strByte(k, 0) != byte('0')) {
+            match strings.parseInt(k) {
+                Ok(n) { return js_value.valNum(float(n)) }
+                Err(_) {}
+            }
+        }
+    }
+    return vm.heap.newStr(k)
+}
+
+pub fn idbParseJsonToJs(vm: mut &js_vm.JsVm, raw: &str): js_value.JsVal {
+    match json.parse(raw) {
+        Ok(j) { return jsonToJsVal(vm, &j) }
+        Err(_) { return js_value.JS_UNDEF }
+    }
+}
+
+pub fn makeDomStringList(vm: mut &js_vm.JsVm, items: &[str]): js_value.JsVal {
+    let arr = vm.heap.newArrayObj(vm.arrayProtoIdx, len(items))
+    for i in 0..len(items) {
+        append(mut &vm.heap.objects[int(arr)].elements, vm.heap.newStr(&items[i]))
+    }
+    let incFn = vm.heap.getProp(vm.arrayProtoIdx, vm.heap.internProp("includes"))
+    vm.heap.setProp(arr, vm.heap.internProp("contains"), incFn)
+    return js_value.valObj(arr)
+}
+
+// ---------------------------------------------------------------- SQLite / In-Memory Persistence
+
+pub fn idbGetMeta(net: &net_client.NetClient, origin: &str, idb: &IdbSub, dbName: &str): Option[storage.IdbDbMeta] {
+    if net.hasBroker() { return net.brokerRef().store.idbGetDbMeta(origin, dbName) }
+    let dk = idbMemDbKey(origin, dbName)
+    match idb.memVer.get(&dk) {
+        Some(ver) {
+            let sj = match idb.memMeta.get(&dk) { Some(s) { s.clone() } None { "[]" } }
+            return Some(storage.IdbDbMeta{origin: origin.clone(), dbName: dbName.clone(), version: int(ver), storesJson: sj})
+        }
+        None { return None }
+    }
+}
+
+pub fn idbPutMeta(net: mut &net_client.NetClient, origin: &str, idb: mut &IdbSub, dbName: &str, ver: int, storesJson: &str) {
+    if net.hasBroker() {
+        let _r = net.brokerMut().store.idbPutDbMeta(origin, dbName, ver, storesJson)
+        return
+    }
+    let dk = idbMemDbKey(origin, dbName)
+    idb.memVer.put(dk.clone(), u32(if ver > 0 { ver } else { 0 }))
+    idb.memMeta.put(dk, storesJson.clone())
+}
+
+pub fn idbDeleteDb(net: mut &net_client.NetClient, origin: &str, idb: mut &IdbSub, dbName: &str) {
+    if net.hasBroker() {
+        let _r = net.brokerMut().store.idbDeleteDb(origin, dbName)
+        return
+    }
+    let dk = idbMemDbKey(origin, dbName)
+    let _r1 = idb.memVer.remove(&dk)
+    let _r2 = idb.memMeta.remove(&dk)
+    let pfx = dk + "\x01"
+    var delKs: []str = []
+    for i in 0..idb.memRecs.size() {
+        let k = idb.memRecs.keyAt(i)
+        if strings.startsWith(k, &pfx) { append(mut &delKs, k.clone()) }
+    }
+    for i in 0..len(delKs) { let _rm = idb.memRecs.remove(&delKs[i]) }
+}
+
+pub fn idbPutRec(net: mut &net_client.NetClient, origin: &str, idb: mut &IdbSub, dbName: &str, storeName: &str, key: &str, valJson: &str) {
+    if net.hasBroker() {
+        let _r = net.brokerMut().store.idbPutRecord(origin, dbName, storeName, key, valJson)
+        return
+    }
+    let rk = idbMemRecPrefix(origin, dbName, storeName) + key.clone()
+    idb.memRecs.put(rk, valJson.clone())
+}
+
+pub fn idbGetRec(net: &net_client.NetClient, origin: &str, idb: &IdbSub, dbName: &str, storeName: &str, key: &str): Option[str] {
+    if net.hasBroker() { return net.brokerRef().store.idbGetRecord(origin, dbName, storeName, key) }
+    match idb.memRecs.get(&(idbMemRecPrefix(origin, dbName, storeName) + key.clone())) {
+        Some(v) { return Some(v.clone()) }
+        None { return None }
+    }
+}
+
+pub fn idbGetAllRecs(net: &net_client.NetClient, origin: &str, idb: &IdbSub, dbName: &str, storeName: &str): []storage.IdbRecord {
+    if net.hasBroker() { return net.brokerRef().store.idbGetAllRecords(origin, dbName, storeName) }
+    var out: []storage.IdbRecord = []
+    let pfx = idbMemRecPrefix(origin, dbName, storeName)
+    for i in 0..idb.memRecs.size() {
+        let k = idb.memRecs.keyAt(i)
+        if strings.startsWith(k, &pfx) {
+            append(mut &out, storage.IdbRecord{key: strings.substr(k, len(pfx), len(k)), valJson: idb.memRecs.valAt(i).clone()})
+        }
+    }
+    return out
+}
+
+pub fn idbDelRec(net: mut &net_client.NetClient, origin: &str, idb: mut &IdbSub, dbName: &str, storeName: &str, key: &str) {
+    if net.hasBroker() { let _r = net.brokerMut().store.idbDeleteRecord(origin, dbName, storeName, key); return }
+    let rk = idbMemRecPrefix(origin, dbName, storeName) + key.clone()
+    let _rm = idb.memRecs.remove(&rk)
+}
+
+pub fn idbClearStore(net: mut &net_client.NetClient, origin: &str, idb: mut &IdbSub, dbName: &str, storeName: &str) {
+    if net.hasBroker() { let _r = net.brokerMut().store.idbClearStore(origin, dbName, storeName); return }
+    let pfx = idbMemRecPrefix(origin, dbName, storeName)
+    var delKs: []str = []
+    for i in 0..idb.memRecs.size() {
+        let k = idb.memRecs.keyAt(i)
+        if strings.startsWith(k, &pfx) { append(mut &delKs, k.clone()) }
+    }
+    for i in 0..len(delKs) { let _rm = idb.memRecs.remove(&delKs[i]) }
+}
+
+pub fn idbCountStore(net: &net_client.NetClient, origin: &str, idb: &IdbSub, dbName: &str, storeName: &str): int {
+    if net.hasBroker() { return net.brokerRef().store.idbCountStore(origin, dbName, storeName) }
+    return len(idbGetAllRecs(net, origin, idb, dbName, storeName))
+}
+
+// ---------------------------------------------------------------- IDB Host Property & Method Operations
+
+pub fn allocIdbReq(vm: mut &js_vm.JsVm, idb: mut &IdbSub, cfg: &IdbHostCfg, dbName: &str, ver: int, txId: int): int {
+    let rid = len(idb.reqs)
+    let rObj = allocIdbHost(vm, cfg.protoReq, cfg.tagReq, cfg.idMask, rid)
+    append(mut &idb.reqs, IdbReqState{
+        objIdx: js_value.asIdx(rObj), dbName: dbName.clone(), reqVersion: ver,
+        result: js_value.JS_UNDEF, error: js_value.JS_NULL, hasError: false,
+        readyState: "pending", txId: txId
+    })
+    return rid
+}
+
+pub fn idbPropGet(vm: mut &js_vm.JsVm, idb: &IdbSub, cfg: &IdbHostCfg, tag: u32, id: int, pname: &str): js_value.JsVal {
+    if tag == cfg.tagReq {
+        if id >= 0 && id < len(idb.reqs) {
+            if pname == "result" { return idb.reqs[id].result }
+            if pname == "error" { return idb.reqs[id].error }
+            if pname == "readyState" { return vm.heap.newStr(&idb.reqs[id].readyState) }
+            if pname == "transaction" {
+                let tid = idb.reqs[id].txId
+                if tid >= 0 && tid < len(idb.txs) { return js_value.valObj(idb.txs[tid].objIdx) }
+                return js_value.JS_NULL
+            }
+        }
+        return js_value.JS_UNDEF
+    }
+    if tag == cfg.tagDb {
+        if id >= 0 && id < len(idb.dbs) {
+            let db = &idb.dbs[id]
+            if pname == "name" { return vm.heap.newStr(&db.name) }
+            if pname == "version" { return js_value.valInt(i32(db.version)) }
+            if pname == "objectStoreNames" {
+                var names: []str = withCapacity(len(db.stores))
+                for i in 0..len(db.stores) { append(mut &names, db.stores[i].name.clone()) }
+                return makeDomStringList(vm, &names)
+            }
+        }
+        return js_value.JS_UNDEF
+    }
+    if tag == cfg.tagTx {
+        if id >= 0 && id < len(idb.txs) {
+            if pname == "mode" { return vm.heap.newStr(&idb.txs[id].mode) }
+            if pname == "db" {
+                let did = idb.txs[id].dbId
+                if did >= 0 && did < len(idb.dbs) { return js_value.valObj(idb.dbs[did].objIdx) }
+            }
+            if pname == "objectStoreNames" { return makeDomStringList(vm, &idb.txs[id].storeNames) }
+        }
+        return js_value.JS_UNDEF
+    }
+    if tag == cfg.tagStore {
+        if id >= 0 && id < len(idb.stores) {
+            let srDbId = idb.stores[id].dbId
+            let srName = idb.stores[id].storeName.clone()
+            if pname == "name" { return vm.heap.newStr(&srName) }
+            if srDbId >= 0 && srDbId < len(idb.dbs) {
+                let si = findStoreIdx(&idb.dbs[srDbId], &srName)
+                if si >= 0 {
+                    if pname == "keyPath" {
+                        let kp = &idb.dbs[srDbId].stores[si].keyPath
+                        return if len(kp) > 0 { vm.heap.newStr(kp) } else { js_value.JS_NULL }
+                    }
+                    if pname == "autoIncrement" { return js_value.valBool(idb.dbs[srDbId].stores[si].autoIncrement) }
+                    if pname == "indexNames" {
+                        var names: []str = []
+                        for i in 0..len(idb.dbs[srDbId].stores[si].indexes) {
+                            append(mut &names, idb.dbs[srDbId].stores[si].indexes[i].name.clone())
+                        }
+                        return makeDomStringList(vm, &names)
+                    }
+                }
+            }
+        }
+        return js_value.JS_UNDEF
+    }
+    if tag == cfg.tagIndex {
+        if id >= 0 && id < len(idb.indexes) && pname == "name" {
+            return vm.heap.newStr(&idb.indexes[id].indexName)
+        }
+        return js_value.JS_UNDEF
+    }
+    if tag == cfg.tagCursor {
+        if id >= 0 && id < len(idb.cursors) {
+            let cur = &idb.cursors[id]
+            let p = cur.pos
+            if p >= 0 && p < len(cur.keys) {
+                if pname == "key" || pname == "primaryKey" { return idbStrToJsKey(vm, &cur.keys[p]) }
+                if pname == "value" { return idbParseJsonToJs(vm, &cur.valsJson[p]) }
+            }
+            if pname == "direction" { return vm.heap.newStr("next") }
+        }
+        return js_value.JS_UNDEF
+    }
+    return js_value.JS_UNDEF
+}
+
+pub fn idbDbMethodCall(
+    vm: mut &js_vm.JsVm, net: mut &net_client.NetClient, origin: &str,
+    idb: mut &IdbSub, cfg: &IdbHostCfg, dbId: int, mname: &str, args: &[js_value.JsVal]
+): IdbOpResult {
+    if dbId < 0 || dbId >= len(idb.dbs) { return IdbOpResult{val: js_value.JS_UNDEF, enqueueReqId: -1, enqueueTxCheckId: -1} }
+    if mname == "createObjectStore" {
+        let sName = vm.valToStr(argAt(args, 0))
+        var kp = ""; var ai = false
+        if len(args) >= 2 && js_value.isObj(args[1]) {
+            let oi = js_value.asIdx(args[1])
+            let kpv = vm.heap.getProp(oi, vm.heap.internProp("keyPath"))
+            if js_value.isStr(kpv) { kp = vm.heap.strToLex(kpv) }
+            ai = js_value.isTruthy(vm.heap.getProp(oi, vm.heap.internProp("autoIncrement")), &vm.heap)
+        }
+        if findStoreIdx(&idb.dbs[dbId], &sName) < 0 {
+            append(mut &idb.dbs[dbId].stores, IdbStoreMeta{name: sName.clone(), keyPath: kp, autoIncrement: ai, nextAutoKey: 1, indexes: []})
+        }
+        let refId = len(idb.stores)
+        append(mut &idb.stores, IdbStoreRef{txId: -1, dbId: dbId, storeName: sName})
+        return IdbOpResult{val: allocIdbHost(vm, cfg.protoStore, cfg.tagStore, cfg.idMask, refId), enqueueReqId: -1, enqueueTxCheckId: -1}
+    }
+    if mname == "deleteObjectStore" {
+        let sName = vm.valToStr(argAt(args, 0))
+        let dn = idb.dbs[dbId].name.clone()
+        var next: []IdbStoreMeta = []
+        for i in 0..len(idb.dbs[dbId].stores) {
+            if idb.dbs[dbId].stores[i].name != sName {
+                let st = &idb.dbs[dbId].stores[i]
+                var ixCopy: []IdbIndexMeta = []
+                for j in 0..len(st.indexes) {
+                    append(mut &ixCopy, IdbIndexMeta{name: st.indexes[j].name.clone(), keyPath: st.indexes[j].keyPath.clone(), unique: st.indexes[j].unique})
+                }
+                append(mut &next, IdbStoreMeta{name: st.name.clone(), keyPath: st.keyPath.clone(), autoIncrement: st.autoIncrement, nextAutoKey: st.nextAutoKey, indexes: ixCopy})
+            }
+        }
+        idb.dbs[dbId].stores = next
+        idbClearStore(net, origin, idb, &dn, &sName)
+        return IdbOpResult{val: js_value.JS_UNDEF, enqueueReqId: -1, enqueueTxCheckId: -1}
+    }
+    if mname == "transaction" {
+        var sNames: []str = []
+        let a0 = argAt(args, 0)
+        if js_value.isStr(a0) {
+            append(mut &sNames, vm.heap.strToLex(a0))
+        } else if js_value.isObj(a0) && vm.heap.objects[int(js_value.asIdx(a0))].kind == js_value.OBJ_ARRAY {
+            let aoi = int(js_value.asIdx(a0))
+            for i in 0..len(vm.heap.objects[aoi].elements) { append(mut &sNames, vm.valToStr(vm.heap.objects[aoi].elements[i])) }
+        }
+        let mode = if len(args) >= 2 && js_value.isStr(args[1]) { vm.heap.strToLex(args[1]) } else { "readonly" }
+        let txId = len(idb.txs)
+        let txObj = allocIdbHost(vm, cfg.protoTx, cfg.tagTx, cfg.idMask, txId)
+        append(mut &idb.txs, IdbTxState{
+            objIdx: js_value.asIdx(txObj), dbId: dbId, storeNames: sNames,
+            mode: mode, aborted: false, completed: false, pendingReqs: 0
+        })
+        return IdbOpResult{val: txObj, enqueueReqId: -1, enqueueTxCheckId: txId}
+    }
+    if mname == "close" { idb.dbs[dbId].isClosed = true }
+    return IdbOpResult{val: js_value.JS_UNDEF, enqueueReqId: -1, enqueueTxCheckId: -1}
+}
+
+pub fn idbTxMethodCall(vm: mut &js_vm.JsVm, idb: mut &IdbSub, cfg: &IdbHostCfg, txId: int, mname: &str, args: &[js_value.JsVal]): js_value.JsVal {
+    if txId < 0 || txId >= len(idb.txs) { return js_value.JS_UNDEF }
+    if mname == "objectStore" {
+        let sName = vm.valToStr(argAt(args, 0))
+        let refId = len(idb.stores)
+        let dbId0 = idb.txs[txId].dbId
+        append(mut &idb.stores, IdbStoreRef{txId: txId, dbId: dbId0, storeName: sName})
+        return allocIdbHost(vm, cfg.protoStore, cfg.tagStore, cfg.idMask, refId)
+    }
+    return js_value.JS_UNDEF
+}
+
+pub fn idbStoreOp(
+    vm: mut &js_vm.JsVm, net: mut &net_client.NetClient, origin: &str,
+    idb: mut &IdbSub, cfg: &IdbHostCfg, srefId: int, mname: &str, args: &[js_value.JsVal]
+): IdbOpResult {
+    let dbId = idb.stores[srefId].dbId
+    let txId = idb.stores[srefId].txId
+    let storeName = idb.stores[srefId].storeName.clone()
+    if dbId < 0 || dbId >= len(idb.dbs) { return IdbOpResult{val: js_value.JS_UNDEF, enqueueReqId: -1, enqueueTxCheckId: -1} }
+    let dbName = idb.dbs[dbId].name.clone()
+    let si = findStoreIdx(&idb.dbs[dbId], &storeName)
+    if si < 0 { return IdbOpResult{val: js_value.JS_UNDEF, enqueueReqId: -1, enqueueTxCheckId: -1} }
+
+    if mname == "createIndex" {
+        let idxName = vm.valToStr(argAt(args, 0))
+        let kp = vm.valToStr(argAt(args, 1))
+        var uniq = false
+        if len(args) >= 3 && js_value.isObj(args[2]) {
+            uniq = js_value.isTruthy(vm.heap.getProp(js_value.asIdx(args[2]), vm.heap.internProp("unique")), &vm.heap)
+        }
+        append(mut &idb.dbs[dbId].stores[si].indexes, IdbIndexMeta{name: idxName.clone(), keyPath: kp, unique: uniq})
+        let sj = idbStoreMetaToJson(&idb.dbs[dbId].stores)
+        let dbVer = idb.dbs[dbId].version
+        idbPutMeta(net, origin, idb, &dbName, dbVer, &sj)
+        let refId = len(idb.indexes)
+        append(mut &idb.indexes, IdbIndexRef{txId: txId, dbId: dbId, storeName: storeName, indexName: idxName})
+        return IdbOpResult{val: allocIdbHost(vm, cfg.protoIndex, cfg.tagIndex, cfg.idMask, refId), enqueueReqId: -1, enqueueTxCheckId: -1}
+    }
+    if mname == "index" {
+        let idxName = vm.valToStr(argAt(args, 0))
+        let refId = len(idb.indexes)
+        append(mut &idb.indexes, IdbIndexRef{txId: txId, dbId: dbId, storeName: storeName, indexName: idxName})
+        return IdbOpResult{val: allocIdbHost(vm, cfg.protoIndex, cfg.tagIndex, cfg.idMask, refId), enqueueReqId: -1, enqueueTxCheckId: -1}
+    }
+
+    let dbVer0 = idb.dbs[dbId].version
+    let rid = allocIdbReq(vm, idb, cfg, &dbName, dbVer0, txId)
+    if txId >= 0 && txId < len(idb.txs) { idb.txs[txId].pendingReqs += 1 }
+
+    if mname == "put" || mname == "add" {
+        let val = argAt(args, 0)
+        var keyVal = argAt(args, 1)
+        let kp = idb.dbs[dbId].stores[si].keyPath.clone()
+        let ai = idb.dbs[dbId].stores[si].autoIncrement
+        if keyVal == js_value.JS_UNDEF && len(kp) > 0 { keyVal = idbExtractKeyPath(vm, val, &kp) }
+        if keyVal == js_value.JS_UNDEF && ai {
+            let nextK = idb.dbs[dbId].stores[si].nextAutoKey
+            idb.dbs[dbId].stores[si].nextAutoKey = nextK + 1
+            keyVal = js_value.valInt(i32(nextK))
+            if len(kp) > 0 { idbSetKeyPath(vm, val, &kp, keyVal) }
+            let sj = idbStoreMetaToJson(&idb.dbs[dbId].stores)
+            let dbVer = idb.dbs[dbId].version
+            idbPutMeta(net, origin, idb, &dbName, dbVer, &sj)
+        }
+        if keyVal == js_value.JS_UNDEF {
+            idb.reqs[rid].hasError = true
+            idb.reqs[rid].error = vm.makeError("DataError", "Missing key for IndexedDB put/add")
+        } else {
+            let keyStr = vm.valToStr(keyVal)
+            if mname == "add" && idbGetRec(net, origin, idb, &dbName, &storeName, &keyStr).isSome() {
+                idb.reqs[rid].hasError = true
+                idb.reqs[rid].error = vm.makeError("ConstraintError", "Key already exists in object store")
+            } else {
+                let vj = jsValToJsonStr(vm, val, 0)
+                idbPutRec(net, origin, idb, &dbName, &storeName, &keyStr, &vj)
+                idb.reqs[rid].result = keyVal
+            }
+        }
+    } else if mname == "get" {
+        let keyStr = vm.valToStr(argAt(args, 0))
+        match idbGetRec(net, origin, idb, &dbName, &storeName, &keyStr) {
+            Some(vj) { idb.reqs[rid].result = idbParseJsonToJs(vm, &vj) }
+            None { idb.reqs[rid].result = js_value.JS_UNDEF }
+        }
+    } else if mname == "getAll" {
+        let recs = idbGetAllRecs(net, origin, idb, &dbName, &storeName)
+        let arr = vm.heap.newArrayObj(vm.arrayProtoIdx, len(recs))
+        for i in 0..len(recs) { append(mut &vm.heap.objects[int(arr)].elements, idbParseJsonToJs(vm, &recs[i].valJson)) }
+        idb.reqs[rid].result = js_value.valObj(arr)
+    } else if mname == "getAllKeys" {
+        let recs = idbGetAllRecs(net, origin, idb, &dbName, &storeName)
+        let arr = vm.heap.newArrayObj(vm.arrayProtoIdx, len(recs))
+        for i in 0..len(recs) { append(mut &vm.heap.objects[int(arr)].elements, idbStrToJsKey(vm, &recs[i].key)) }
+        idb.reqs[rid].result = js_value.valObj(arr)
+    } else if mname == "delete" {
+        let keyStr = vm.valToStr(argAt(args, 0))
+        idbDelRec(net, origin, idb, &dbName, &storeName, &keyStr)
+        idb.reqs[rid].result = js_value.JS_UNDEF
+    } else if mname == "clear" {
+        idbClearStore(net, origin, idb, &dbName, &storeName)
+        idb.reqs[rid].result = js_value.JS_UNDEF
+    } else if mname == "count" {
+        idb.reqs[rid].result = js_value.valInt(i32(idbCountStore(net, origin, idb, &dbName, &storeName)))
+    } else if mname == "openCursor" {
+        let recs = idbGetAllRecs(net, origin, idb, &dbName, &storeName)
+        if len(recs) == 0 {
+            idb.reqs[rid].result = js_value.JS_NULL
+        } else {
+            var ks: []str = withCapacity(len(recs))
+            var vs: []str = withCapacity(len(recs))
+            for i in 0..len(recs) { append(mut &ks, recs[i].key.clone()); append(mut &vs, recs[i].valJson.clone()) }
+            let cid = len(idb.cursors)
+            let cObj = allocIdbHost(vm, cfg.protoCursor, cfg.tagCursor, cfg.idMask, cid)
+            append(mut &idb.cursors, IdbCursorState{objIdx: js_value.asIdx(cObj), reqId: rid, keys: ks, valsJson: vs, pos: 0})
+            idb.reqs[rid].result = cObj
+        }
+    }
+    return IdbOpResult{val: js_value.valObj(idb.reqs[rid].objIdx), enqueueReqId: rid, enqueueTxCheckId: -1}
+}
+
+pub fn idbIndexOp(
+    vm: mut &js_vm.JsVm, net: &net_client.NetClient, origin: &str,
+    idb: mut &IdbSub, cfg: &IdbHostCfg, irefId: int, mname: &str, args: &[js_value.JsVal]
+): IdbOpResult {
+    let dbId = idb.indexes[irefId].dbId
+    let txId = idb.indexes[irefId].txId
+    let storeName = idb.indexes[irefId].storeName.clone()
+    let indexName = idb.indexes[irefId].indexName.clone()
+    if dbId < 0 || dbId >= len(idb.dbs) { return IdbOpResult{val: js_value.JS_UNDEF, enqueueReqId: -1, enqueueTxCheckId: -1} }
+    let dbName = idb.dbs[dbId].name.clone()
+    let si = findStoreIdx(&idb.dbs[dbId], &storeName)
+    if si < 0 { return IdbOpResult{val: js_value.JS_UNDEF, enqueueReqId: -1, enqueueTxCheckId: -1} }
+    var kp = ""
+    for j in 0..len(idb.dbs[dbId].stores[si].indexes) {
+        if idb.dbs[dbId].stores[si].indexes[j].name == indexName {
+            kp = idb.dbs[dbId].stores[si].indexes[j].keyPath.clone()
+            break
+        }
+    }
+    let dbVer0 = idb.dbs[dbId].version
+    let rid = allocIdbReq(vm, idb, cfg, &dbName, dbVer0, txId)
+    if txId >= 0 && txId < len(idb.txs) { idb.txs[txId].pendingReqs += 1 }
+    let recs = idbGetAllRecs(net, origin, idb, &dbName, &storeName)
+    let hasQuery = len(args) > 0 && args[0] != js_value.JS_UNDEF
+    let qStr = if hasQuery { vm.valToStr(args[0]) } else { "" }
+
+    if mname == "get" {
+        var found = js_value.JS_UNDEF
+        for i in 0..len(recs) {
+            let v = idbParseJsonToJs(vm, &recs[i].valJson)
+            let kv = idbExtractKeyPath(vm, v, &kp)
+            if kv != js_value.JS_UNDEF && vm.valToStr(kv) == qStr { found = v; break }
+        }
+        idb.reqs[rid].result = found
+    } else if mname == "getAll" {
+        let arr = vm.heap.newArrayObj(vm.arrayProtoIdx, 4)
+        for i in 0..len(recs) {
+            let v = idbParseJsonToJs(vm, &recs[i].valJson)
+            if !hasQuery {
+                append(mut &vm.heap.objects[int(arr)].elements, v)
+            } else {
+                let kv = idbExtractKeyPath(vm, v, &kp)
+                if kv != js_value.JS_UNDEF && vm.valToStr(kv) == qStr {
+                    append(mut &vm.heap.objects[int(arr)].elements, v)
+                }
+            }
+        }
+        idb.reqs[rid].result = js_value.valObj(arr)
+    } else if mname == "count" {
+        var cnt = 0
+        for i in 0..len(recs) {
+            if !hasQuery { cnt += 1 }
+            else {
+                let v = idbParseJsonToJs(vm, &recs[i].valJson)
+                let kv = idbExtractKeyPath(vm, v, &kp)
+                if kv != js_value.JS_UNDEF && vm.valToStr(kv) == qStr { cnt += 1 }
+            }
+        }
+        idb.reqs[rid].result = js_value.valInt(i32(cnt))
+    } else if mname == "openCursor" {
+        var ks: []str = []
+        var vs: []str = []
+        for i in 0..len(recs) {
+            let v = idbParseJsonToJs(vm, &recs[i].valJson)
+            let kv = idbExtractKeyPath(vm, v, &kp)
+            if kv != js_value.JS_UNDEF && (!hasQuery || vm.valToStr(kv) == qStr) {
+                append(mut &ks, vm.valToStr(kv))
+                append(mut &vs, recs[i].valJson.clone())
+            }
+        }
+        if len(ks) == 0 { idb.reqs[rid].result = js_value.JS_NULL }
+        else {
+            let cid = len(idb.cursors)
+            let cObj = allocIdbHost(vm, cfg.protoCursor, cfg.tagCursor, cfg.idMask, cid)
+            append(mut &idb.cursors, IdbCursorState{objIdx: js_value.asIdx(cObj), reqId: rid, keys: ks, valsJson: vs, pos: 0})
+            idb.reqs[rid].result = cObj
+        }
+    }
+    return IdbOpResult{val: js_value.valObj(idb.reqs[rid].objIdx), enqueueReqId: rid, enqueueTxCheckId: -1}
+}

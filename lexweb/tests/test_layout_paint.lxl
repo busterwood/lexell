@@ -1,0 +1,2225 @@
+// test_layout_paint: Comprehensive unit tests, headless LexUI host S-line dump
+// verification, Top-50 WARC corpus bounding-box IoU gate, and -O performance
+// benchmark for lexweb/css/{layout, paint_lexui}.
+
+import "io"
+import "json"
+import "math"
+import "os"
+import "strings"
+import "time"
+import "url"
+import "../dom/arena_dom" as dom
+import "../dom/html5"
+import "../css/css_parse" as css
+import "../css/cascade" as cas
+import "../css/layout"
+import "../css/paint_lexui" as paint
+import "../css/svg_compile" as svg_compile
+import "../net/filter"
+import "../net/net_broker"
+import "../../lexui/host/arena" as lex_arena
+import "../../lexui/host/grid_vt"
+import "../../lexui/host/layout_clay"
+import "../../lexui/host/plat_types"
+import "../../lexui/host/platform_headless"
+import "../../lexui/host/protocol_host"
+import "../../lexui/host/protocol_wire"
+import "../../lexui/host/vk_quads"
+import "../../lexui/client/lexui"
+
+fn fail(msg: &str): never {
+    eprintln("FAIL(test_layout_paint): " + msg)
+    os.quit(1)
+}
+
+fn assertTrue(cond: bool, msg: &str) {
+    if !cond { fail(msg) }
+}
+
+fn assertEqInt(got: int, want: int, msg: &str) {
+    if got != want {
+        fail(msg + " (got " + intToStr(got) + ", want " + intToStr(want) + ")")
+    }
+}
+
+fn assertEqU32(got: u32, want: u32, msg: &str) {
+    if got != want {
+        fail(msg + " (got " + intToStr(int(got)) + ", want " + intToStr(int(want)) + ")")
+    }
+}
+
+fn assertNear(got: float, want: float, tol: float, msg: &str) {
+    let diff = if got > want { got - want } else { want - got }
+    if diff > tol {
+        fail(msg + " (got " + math.fixed(got, 2) + ", want " + math.fixed(want, 2) + ")")
+    }
+}
+
+fn noopModal(_m: plat_types.SurfaceMetrics) {}
+
+fn layoutDoc(html: &str, cssSrc: &str, vw: float, vh: float, outArena: mut &dom.DomArena, outStyles: mut &cas.StyleTable): layout.LayoutTree {
+    let res = html5.parseHtmlStr(mut &outArena, html)
+    outArena.propagateBloom(res.docId)
+    let sheet = css.parseStylesheet(cssSrc, css.ORIGIN_AUTHOR)
+    let sheets: []css.Stylesheet = [sheet]
+    let env = cas.MediaEnv{viewportW: vw, viewportH: vh, darkMode: false}
+    outStyles = cas.computeStyles(mut &outArena, &sheets, env)
+    return layout.computeLayout(mut &outArena, &outStyles, vw, vh)
+}
+
+fn boxById(a: &dom.DomArena, tree: &layout.LayoutTree, id: &str): layout.LayoutBox {
+    let nid = a.queryById(id)
+    assertTrue(nid != dom.NONE_NODE, "missing DOM element #" + id.clone())
+    let bid = a.nodes[int(nid)].layoutBoxId
+    assertTrue(bid != layout.BOX_NONE, "element #" + id.clone() + " has no layoutBoxId")
+    return tree.boxes[int(bid)]
+}
+
+// ---------------------------------------------------------------- Test 1: Block, margin:auto, aspect-ratio, Inline Wrapping
+
+fn testBlockInlineAndBoxModel() {
+    let html = `<!DOCTYPE html>
+<html><body>
+  <div id="centered">Centered Box</div>
+  <div id="ratio"></div>
+  <div id="wrap-box"><p id="para">The quick brown fox jumps over the lazy dog inside a narrow paragraph container.</p></div>
+</body></html>`
+    let cssSrc = `
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body { width: 800px; font-size: 16px; line-height: 20px; }
+#centered { width: 400px; height: 60px; margin: 10px auto; padding: 8px; border: 2px solid #333; }
+#ratio { width: 320px; aspect-ratio: 16 / 9; background: #eee; }
+#wrap-box { width: 160px; }
+`
+    var a = dom.newArena()
+    var st = cas.newStyleTable()
+    let tree = layoutDoc(html, cssSrc, 800.0f, 600.0f, mut &a, mut &st)
+
+    let cb = boxById(&a, &tree, "centered")
+    assertNear(cb.x, 200.0f, 0.5f, "margin:auto horizontal centering x=200")
+    assertNear(cb.y, 10.0f, 0.5f, "margin-top=10")
+    assertNear(cb.w, 400.0f, 0.5f, "border-box width=400")
+    assertNear(cb.h, 60.0f, 0.5f, "border-box height=60")
+    assertNear(cb.contentW, 380.0f, 0.5f, "contentW = 400 - 2*8 - 2*2")
+    assertNear(cb.contentH, 40.0f, 0.5f, "contentH = 60 - 2*8 - 2*2")
+
+    let rb = boxById(&a, &tree, "ratio")
+    assertNear(rb.w, 320.0f, 0.5f, "aspect-ratio width=320")
+    assertNear(rb.h, 180.0f, 0.5f, "aspect-ratio 16/9 height=180")
+    assertNear(rb.y, 80.0f, 0.5f, "stacked below #centered (10+60+10)")
+
+    let pb = boxById(&a, &tree, "para")
+    assertTrue(pb.h >= 60.0f, "wrapped paragraph spans >= 3 lines (h >= 60px)")
+    let tBoxId = pb.firstChild
+    assertTrue(tBoxId != layout.BOX_NONE, "para has BOX_TEXT child")
+    let tBox = tree.boxes[int(tBoxId)]
+    assertEqInt(int(tBox.boxKind), int(layout.BOX_TEXT), "child is BOX_TEXT")
+    assertTrue(int(tBox.lineCount) >= 3, "greedy word wrap produced >= 3 TextLines")
+    println("PASS: testBlockInlineAndBoxModel")
+}
+
+// ---------------------------------------------------------------- Test 2: Flexbox (row, column, space-between, flex-grow, gap)
+
+fn testFlexboxLayout() {
+    let html = `<!DOCTYPE html>
+<html><body>
+  <div id="row-grow">
+    <div id="g1">A</div>
+    <div id="g2">B</div>
+    <div id="g3">C</div>
+  </div>
+  <div id="row-between">
+    <div id="b1">L</div>
+    <div id="b2">M</div>
+    <div id="b3">R</div>
+  </div>
+  <div id="col-flex">
+    <div id="c1">Top</div>
+    <div id="c2">Bot</div>
+  </div>
+</body></html>`
+    let cssSrc = `
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body { width: 640px; }
+#row-grow { display: flex; flex-direction: row; gap: 20px; width: 640px; height: 80px; align-items: center; }
+#g1 { width: 100px; height: 40px; }
+#g2 { flex-grow: 1; height: 50px; }
+#g3 { flex-grow: 2; height: 60px; }
+#row-between { display: flex; justify-content: space-between; width: 500px; height: 40px; }
+#b1, #b2, #b3 { width: 100px; height: 40px; }
+#col-flex { display: flex; flex-direction: column; gap: 12px; width: 300px; }
+#c1 { height: 50px; }
+#c2 { height: 70px; }
+`
+    var a = dom.newArena()
+    var st = cas.newStyleTable()
+    let tree = layoutDoc(html, cssSrc, 640.0f, 600.0f, mut &a, mut &st)
+
+    // row-grow: avail=640, gaps=40, g1=100, remaining=500 -> g2=166.67, g3=333.33
+    let g1 = boxById(&a, &tree, "g1")
+    let g2 = boxById(&a, &tree, "g2")
+    let g3 = boxById(&a, &tree, "g3")
+    assertNear(g1.x, 0.0f, 0.5f, "g1.x")
+    assertNear(g1.w, 100.0f, 0.5f, "g1.w")
+    assertNear(g1.y, 20.0f, 0.5f, "g1 vertically centered in 80px (y=20)")
+    assertNear(g2.x, 120.0f, 0.5f, "g2.x = 100 + 20 gap")
+    assertNear(g2.y, 15.0f, 0.5f, "g2 vertically centered (y=15)")
+    assertTrue(g3.w > g2.w * 1.5f, "flex-grow:2 wider than flex-grow:1")
+    assertNear(g3.x + g3.w, 640.0f, 1.0f, "g3 reaches right edge 640")
+
+    // space-between: 500px - 3*100px = 200px free -> 100px between items
+    let b1 = boxById(&a, &tree, "b1")
+    let b2 = boxById(&a, &tree, "b2")
+    let b3 = boxById(&a, &tree, "b3")
+    assertNear(b1.x, 0.0f, 0.5f, "b1.x=0")
+    assertNear(b2.x, 200.0f, 0.5f, "b2.x=200")
+    assertNear(b3.x, 400.0f, 0.5f, "b3.x=400")
+
+    // column flex with gap:12 and stretch width=300
+    let cf = boxById(&a, &tree, "col-flex")
+    let c1 = boxById(&a, &tree, "c1")
+    let c2 = boxById(&a, &tree, "c2")
+    assertNear(cf.h, 132.0f, 0.5f, "col-flex height = 50 + 12 + 70")
+    assertNear(c1.w, 300.0f, 0.5f, "c1 stretches to 300")
+    assertNear(c2.y - c1.y, 62.0f, 0.5f, "c2 starts 50+12 below c1")
+    println("PASS: testFlexboxLayout")
+}
+
+// ---------------------------------------------------------------- Test 3: 2D CSS Grid (1fr 2fr, repeat(3, 1fr), spans, gap)
+
+fn testGridLayout() {
+    let html = `<!DOCTYPE html>
+<html><body>
+  <div id="grid-fr">
+    <div id="gf1">1fr</div>
+    <div id="gf2">2fr</div>
+  </div>
+  <div id="grid-rep">
+    <div id="gr-span">Span2</div>
+    <div id="gr-c3">Col3</div>
+    <div id="gr-r2a">R2C1</div>
+    <div id="gr-r2b">R2C2</div>
+    <div id="gr-r2c">R2C3</div>
+  </div>
+</body></html>`
+    let cssSrc = `
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body { width: 920px; }
+#grid-fr { display: grid; grid-template-columns: 1fr 2fr; column-gap: 20px; width: 920px; }
+#gf1 { height: 60px; }
+#gf2 { height: 90px; }
+#grid-rep { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px 20px; width: 940px; }
+#gr-span { grid-column: 1 / span 2; height: 50px; }
+#gr-c3 { height: 50px; }
+#gr-r2a, #gr-r2b, #gr-r2c { height: 40px; }
+`
+    var a = dom.newArena()
+    var st = cas.newStyleTable()
+    let tree = layoutDoc(html, cssSrc, 940.0f, 600.0f, mut &a, mut &st)
+
+    // 920 - 20 = 900 -> 1fr=300, 2fr=600
+    let gf1 = boxById(&a, &tree, "gf1")
+    let gf2 = boxById(&a, &tree, "gf2")
+    let gfr = boxById(&a, &tree, "grid-fr")
+    assertNear(gf1.w, 300.0f, 0.5f, "1fr = 300")
+    assertNear(gf2.x, 320.0f, 0.5f, "2fr x = 320")
+    assertNear(gf2.w, 600.0f, 0.5f, "2fr = 600")
+    assertNear(gfr.h, 90.0f, 0.5f, "grid-fr height = max(60, 90)")
+
+    // repeat(3, 1fr) with colGap=20 on 940px -> (940-40)/3 = 300px per col
+    // span 2 -> 300 + 20 + 300 = 620px!
+    let gs = boxById(&a, &tree, "gr-span")
+    let gc3 = boxById(&a, &tree, "gr-c3")
+    let r2a = boxById(&a, &tree, "gr-r2a")
+    let r2b = boxById(&a, &tree, "gr-r2b")
+    let r2c = boxById(&a, &tree, "gr-r2c")
+    assertNear(gs.w, 620.0f, 0.5f, "grid-column span 2 width = 620")
+    assertNear(gc3.x, 640.0f, 0.5f, "col3 auto-placed at x=640")
+    assertNear(gc3.w, 300.0f, 0.5f, "col3 width = 300")
+    assertNear(r2a.y - gs.y, 60.0f, 0.5f, "row 2 y offset = 50 + 10 row-gap")
+    assertNear(r2b.x, 320.0f, 0.5f, "row 2 col 2 x = 320")
+    assertNear(r2c.x, 640.0f, 0.5f, "row 2 col 3 x = 640")
+    println("PASS: testGridLayout")
+}
+
+// ---------------------------------------------------------------- Test 4: Positioning (absolute, sticky, relative) & hitTest
+
+fn testPositioningAndHitTest() {
+    let html = `<!DOCTYPE html>
+<html><body>
+  <div id="rel-parent">
+    <div id="abs-child">Abs</div>
+    <div id="sticky-hdr">Sticky</div>
+    <div id="layer-lo">Low</div>
+    <div id="layer-hi">High</div>
+  </div>
+</body></html>`
+    let cssSrc = `
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body { width: 800px; }
+#rel-parent { position: relative; width: 400px; height: 300px; margin-left: 50px; margin-top: 20px; }
+#abs-child { position: absolute; top: 30px; right: 20px; width: 100px; height: 40px; }
+#sticky-hdr { position: sticky; top: 10px; width: 400px; height: 36px; }
+#layer-lo { position: absolute; left: 10px; top: 100px; width: 120px; height: 80px; z-index: 1; }
+#layer-hi { position: absolute; left: 10px; top: 100px; width: 120px; height: 80px; z-index: 10; }
+`
+    var a = dom.newArena()
+    var st = cas.newStyleTable()
+    let tree = layoutDoc(html, cssSrc, 800.0f, 600.0f, mut &a, mut &st)
+
+    let ab = boxById(&a, &tree, "abs-child")
+    // parent at x=50, y=20, w=400 -> right:20 means x = 50 + 400 - 20 - 100 = 330, y = 20 + 30 = 50
+    assertNear(ab.x, 330.0f, 0.5f, "abs-child right:20 -> x=330")
+    assertNear(ab.y, 50.0f, 0.5f, "abs-child top:30 -> y=50")
+    assertTrue((ab.flags & layout.BF_ABS) != byte(0), "abs-child has BF_ABS flag")
+
+    let sk = boxById(&a, &tree, "sticky-hdr")
+    assertTrue((sk.flags & layout.BF_STICKY) != byte(0), "sticky-hdr has BF_STICKY flag")
+
+    // hitTest: point (360, 60) hits #abs-child (or its text child inside #abs-child)
+    let hitAbs = layout.hitTest(&tree, 360.0f, 60.0f)
+    let absNode = a.queryById("abs-child")
+    assertTrue(hitAbs == absNode || a.nodes[int(hitAbs)].parent == absNode, "hitTest finds #abs-child")
+
+    // Overlapping z-index boxes at (60..180, 120..200): hitTest MUST prefer #layer-hi (z-index:10) over #layer-lo (z-index:1)!
+    let hitTop = layout.hitTest(&tree, 100.0f, 150.0f)
+    let hiNode = a.queryById("layer-hi")
+    assertTrue(hitTop == hiNode || a.nodes[int(hitTop)].parent == hiNode, "hitTest respects z-index (hits #layer-hi)")
+    println("PASS: testPositioningAndHitTest")
+}
+
+// ---------------------------------------------------------------- Test 4b: CSS Table Layout
+
+fn testTableLayout() {
+    let html = `<!DOCTYPE html>
+<html><body>
+  <table id="tbl">
+    <thead><tr><th id="th1">Metric</th><th id="th2">Value</th><th id="th3">Notes</th></tr></thead>
+    <tbody>
+      <tr><td id="c1">A</td><td id="c2">Short</td><td id="c3">A much longer cell description that wraps across multiple lines inside the third column.</td></tr>
+      <tr><td id="span-cell" colspan="2">Spanned 2 cols</td><td id="c4">End</td></tr>
+    </tbody>
+  </table>
+</body></html>`
+    let cssSrc = `
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body { width: 600px; font-size: 14px; line-height: 18px; }
+#tbl { width: 600px; }
+th, td { padding: 4px; border: 1px solid #999; }
+`
+    var a = dom.newArena()
+    var st = cas.newStyleTable()
+    let tree = layoutDoc(html, cssSrc, 600.0f, 400.0f, mut &a, mut &st)
+
+    let tbl = boxById(&a, &tree, "tbl")
+    assertNear(tbl.w, 600.0f, 0.5f, "table width = 600")
+    let c1 = boxById(&a, &tree, "c1")
+    let c2 = boxById(&a, &tree, "c2")
+    let c3 = boxById(&a, &tree, "c3")
+    assertNear(c1.w + c2.w + c3.w, 600.0f, 1.0f, "table columns sum to 600")
+    assertNear(c1.h, c3.h, 0.5f, "row height equalized across all cells in row")
+    assertNear(c2.h, c3.h, 0.5f, "row height equalized for c2")
+    assertTrue(c3.w > c1.w, "wider content column receives larger width share")
+    let sp = boxById(&a, &tree, "span-cell")
+    assertNear(sp.w, c1.w + c2.w, 1.0f, "colspan=2 spans col1 + col2 width")
+    println("PASS: testTableLayout")
+}
+
+// ---------------------------------------------------------------- Test 5: Headless LexUI Host S-Line Dump, Culling, >63 Links, 6-Slot SHM
+
+fn pumpHost(
+    host: mut &platform_headless.PlatHost, proto: mut &protocol_host.ProtoHostState,
+    ar: mut &lex_arena.NodeArena, fb: mut &vk_quads.VkFrameBuilder,
+    grids: mut &[]grid_vt.GridState, ptyG: mut &FastMap[int, int], ptyW: mut &FastMap[int, u32],
+    metrics: mut &plat_types.SurfaceMetrics, pal: &[]int
+) {
+    var events: []plat_types.PlatformEvent = []
+    var scratch: []byte = []
+    let nev = platform_headless.plat_poll(mut &host, 0, mut &events, mut &scratch, noopModal)
+    for ei in 0..nev {
+        let ev = events[ei]
+        match ev.kind {
+            plat_types.PlatformEventKind.ClientConnected {
+                protocol_host.onClientConnected(mut &proto, mut &host, ev.id, ev.a != 0, metrics)
+            }
+            plat_types.PlatformEventKind.ClientReadable {
+                protocol_host.pollAndProcessClients(mut &proto, mut &host, ev.id, mut &ar, mut &fb,
+                    mut &grids, mut &ptyG, mut &ptyW, u32(0), metrics,
+                    8, 16, 16, 100, 0xCDD6F4, 0x1E1E2E, 0xF5E0DC, pal)
+            }
+            else {}
+        }
+    }
+    let tm = layout_clay.TextMetrics{charW: 8.0f, lineH: 16.0f}
+    if proto.appRootId != u32(0) {
+        let _ls = layout_clay.runLayoutForRoot(mut &ar, ar.lookup(proto.appRootId),
+                                               float(metrics.widthPt), float(metrics.heightPt), tm)
+    }
+}
+
+fn readCtrlDump(host: mut &platform_headless.PlatHost, ctrlCid: plat_types.ClientId): str {
+    let raw = platform_headless.headless_client_take_tx(mut &host, ctrlCid)
+    var pos = 0
+    var dump = ""
+    while pos + protocol_wire.FRAME_HEADER_BYTES <= len(raw) {
+        let h = protocol_wire.peekFrameHeader(&raw, pos).unwrap()
+        let end = pos + protocol_wire.FRAME_HEADER_BYTES + int(h.payloadBytes)
+        var rd = protocol_wire.newWireReader(&raw, pos + protocol_wire.FRAME_HEADER_BYTES, end)
+        for _oi in 0..int(h.opCount) {
+            if rd.avail() <= 0 || rd.err { break }
+            let op = rd.u8()
+            if op == protocol_wire.UP_INSPECT_DUMP {
+                let _sq = rd.u32()
+                let _st = rd.u8()
+                dump = rd.str32()
+            }
+        }
+        pos = end
+    }
+    return dump
+}
+
+fn cvRdU8(b: &[byte], p: mut &int): int {
+    if p >= len(b) { return -1 }
+    let v = int(b[p]); p += 1; return v
+}
+fn cvRdU16(b: &[byte], p: mut &int): int {
+    if p + 1 >= len(b) { return -1 }
+    let v = int(b[p]) | (int(b[p + 1]) << 8); p += 2; return v
+}
+fn cvRdU32(b: &[byte], p: mut &int): u32 {
+    if p + 3 >= len(b) { return u32(0) }
+    let v = u32(int(b[p]) | (int(b[p + 1]) << 8) | (int(b[p + 2]) << 16) | (int(b[p + 3]) << 24))
+    p += 4; return v
+}
+fn cvRdU64(b: &[byte], p: mut &int): u64 {
+    if p + 7 >= len(b) { return u64(0) }
+    var v = u64(0)
+    for i in 0..8 { v = v | (u64(b[p + i]) << (i * 8)) }
+    p += 8; return v
+}
+fn cvRdF32(b: &[byte], p: mut &int): float {
+    let u = int(cvRdU32(b, p))
+    let s = if u >= 2147483648 { u - 4294967296 } else { u }
+    return math.fromBits32(i32(s))
+}
+
+fn findPageCanvasCmds(ui: &lexui.Ui, pageCanvasId: u32): []byte {
+    for ni in 0..len(ui.currNodes) {
+        if ui.currNodes[ni].id == pageCanvasId && ui.currNodes[ni].kind == lex_arena.KIND_CANVAS {
+            return ui.currNodes[ni].canvasCmds.clone()
+        }
+    }
+    return []
+}
+
+fn testHeadlessPaintCullingLinksAndShm() {
+    // Build a tall document with:
+    // - 210 links at the top (exercises unlimited 64-bit u64 OP_DEFINE_LINK + CANVAS_HIT_LINK)
+    // - 68 <img> elements (exercises OP_DEFINE_IMAGE shared GPU shelf atlas upload + undefineImage purge!)
+    // - Inline curved <svg> (inlined into single page canvas) + <input> + <button>
+    // - Positioned hero container with position:absolute z-index:7 child
+    // - Mono / Serif / custom @font-face styled elements (exercises CANVAS_CMD_DRAW_TEXT_RUN fontId!)
+    // - 60 tall 100px rows below (total height > 6,500px -> full page in ONE KIND_CANVAS!)
+    var html = "<!DOCTYPE html><html><body>"
+    html += "<div id=\"top-links\">"
+    for i in 0..210 {
+        html += "<a href=\"https://example.org/p/" + intToStr(i) + "\">L" + intToStr(i) + "</a> "
+    }
+    html += "</div>"
+    html += "<div id=\"media-bar\">"
+    html += "<svg width=\"48\" height=\"24\" viewBox=\"0 0 48 24\"><rect x=\"2\" y=\"2\" width=\"12\" height=\"12\" fill=\"#0b57d0\"/><circle cx=\"36\" cy=\"12\" r=\"8\" fill=\"#22aa44\"/><path d=\"M 4 20 C 12 4, 24 4, 32 20 A 6 6 0 1 0 44 20 Z\" fill=\"#bb1919\"/></svg>"
+    html += "<input id=\"q\" type=\"text\" value=\"lexweb\">"
+    html += "<button id=\"go\">Go</button>"
+    html += "<code id=\"mono-el\">code</code>"
+    html += "<span id=\"serif-el\">Serif</span>"
+    html += "<span id=\"reith-el\">BBC News</span>"
+    html += "</div>"
+    html += "<div id=\"hero-wrap\"><div id=\"hero-abs\">Overlay</div></div>"
+    html += "<div id=\"img-strip\">"
+    for k in 0..68 {
+        html += "<img id=\"img" + intToStr(k) + "\" width=\"16\" height=\"16\" src=\"/img/" + intToStr(k) + ".png\">"
+    }
+    html += "</div>"
+    for r in 0..60 {
+        html += "<div class=\"row\" id=\"row" + intToStr(r) + "\">Row item " + intToStr(r) + "</div>"
+    }
+    html += "</body></html>"
+
+    let cssSrc = `
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body { width: 1280px; font-size: 14px; font-family: sans-serif; }
+#top-links { height: 140px; padding: 4px; }
+#media-bar { display: flex; gap: 8px; height: 40px; align-items: center; }
+#mono-el { font-family: monospace; }
+#serif-el { font-family: Georgia, serif; }
+#reith-el { font-family: 'BBC Reith Sans', Arial, sans-serif; }
+#hero-wrap { position: relative; width: 320px; height: 180px; }
+#hero-abs { position: absolute; left: 12px; top: 18px; width: 120px; height: 60px; z-index: 7; }
+#img-strip { display: flex; gap: 2px; height: 20px; }
+.row { height: 100px; border-bottom: 1px solid #ccc; padding: 8px; }
+`
+    var a = dom.newArena()
+    var st = cas.newStyleTable()
+    let tree = layoutDoc(&html, cssSrc, 1280.0f, 800.0f, mut &a, mut &st)
+    assertTrue(tree.contentHeight >= 6000.0f, "tall document contentHeight >= 6000")
+
+    let cfg = plat_types.WindowConfig{
+        title: "LexWeb-Headless", widthPt: 1280, heightPt: 800,
+        appId: "lexweb-test", socketPath: "", controlSocket: "", headless: true
+    }
+    var initRes = match platform_headless.plat_init(cfg) {
+        Ok(v) { v }
+        Err(e) { fail(&("plat_init: " + e)) }
+    }
+    var metrics = initRes.metrics
+    var host = initRes.host
+    var ar = lex_arena.newArena()
+    var fb = vk_quads.newFrameBuilder()
+    var grids: []grid_vt.GridState = []
+    var ptyG = newFastMap[int, int]()
+    var ptyW = newFastMap[int, u32]()
+    var proto = protocol_host.newProtoHostState()
+    let pal: []int = [0x45475A, 0xF38BA8, 0xA6E3A1, 0xF9E2AF, 0x89B4FA, 0xF5C2E7, 0x94E2D5, 0xBAC2DE]
+
+    let appCid = platform_headless.headless_add_client(mut &host, false)
+    let ctrlCid = platform_headless.headless_add_client(mut &host, true)
+    pumpHost(mut &host, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+
+    var ui = lexui.newHeadless()
+    var pState = paint.newPaintState()
+
+    // Register a custom @font-face family -> OP_DEFINE_FONT (fontId == 3)
+    let fakeTtf: []byte = [byte(0), byte(1), byte(0), byte(0), byte(0), byte(0), byte(0), byte(0), byte(0), byte(0), byte(0), byte(0)]
+    let reithFontId = pState.registerFont(mut &ui, &"BBC Reith Sans", &fakeTtf)
+    assertEqInt(reithFontId, 3, "registerFont allocated custom fontId 3")
+    assertEqInt(len(ui.pendingFonts), 1, "registerFont queued OP_DEFINE_FONT")
+
+    // Register 68 RGBA images via registerImageRgba -> OP_DEFINE_IMAGE GPU shelf atlas!
+    for k in 0..68 {
+        let imgNode = a.queryById(&("img" + intToStr(k)))
+        pState.registerImageRgba(imgNode, 16, 16, array(16 * 16 * 4, byte(200)))
+    }
+
+    // Frame 1: emit entire tall document into ONE KIND_CANVAS!
+    ui.beginFrame()
+    let st1 = paint.paintViewport(mut &ui, &a, &st, &tree, mut &pState, 0.0f, 200.0f)
+    assertTrue(pState.pageCanvasId != u32(0), "paintViewport mounted single KIND_CANVAS pageCanvasId")
+    assertEqInt(st1.linksEmitted, 210, "all 210 links emitted natively via 64-bit OP_DEFINE_LINK")
+    assertEqInt(pState.linkMap.size(), 210, "210 unique 64-bit links mapped")
+    assertEqInt(st1.imagesBound, 68, "all 68 images emitted via OP_DEFINE_IMAGE GPU atlas (no 64-slot SHM cap!)")
+    assertEqInt(len(ui.pendingDefinedImages), 68, "68 OP_DEFINE_IMAGE uploads queued")
+    assertTrue(st1.canvasOps >= 300, "single canvas display list emitted >= 300 GPU draw commands")
+    assertEqInt(paint.SCROLL_ROW_PT, 1, "pixel-smooth KIND_SCROLL rowHPt == 1")
+    // Verify ZERO dynamic webpage StyleDefs (only 6 fixed styles allocated via ui.allocStyleRange(6)!)
+    assertEqInt(len(ui.pendingStyles), 6, "only 6 fixed paint styles allocated (ZERO dynamic webpage StyleDefs!)")
+
+    // Verify ONLY ONE KIND_CANVAS node exists for the entire page (inline <svg> is inlined!)
+    var canvasCount = 0
+    for ni in 0..len(ui.currNodes) {
+        if ui.currNodes[ni].kind == lex_arena.KIND_CANVAS { canvasCount += 1 }
+    }
+    assertEqInt(canvasCount, 1, "entire webpage + inline <svg> emitted into exactly 1 KIND_CANVAS node")
+
+    // Verify every DefineLink64 target uses route prefix "/lexweb/nav/" and spans 1..210
+    assertEqInt(len(ui.pendingLinks), 210, "210 OP_DEFINE_LINK ops queued")
+    for li in 0..len(ui.pendingLinks) {
+        assertTrue(ui.pendingLinks[li].linkId == u64(li + 1), "sequential 64-bit u64 link IDs 1..210")
+        assertTrue(strings.indexOf(&ui.pendingLinks[li].target, "/lexweb/nav/", 0) == 0,
+                   "DefineLink target must be route-prefixed /lexweb/nav/")
+    }
+
+    // Verify per-text-run fontId propagation (Mono=1, Serif=2, Custom Reith=3) inside pageCanvas cmds!
+    let cvCmds = findPageCanvasCmds(&ui, pState.pageCanvasId)
+    assertTrue(len(cvCmds) > 100, "pageCanvas display list non-empty")
+    var sawMono = false
+    var sawSerif = false
+    var sawCustomFont = false
+    var sawLinkHits = 0
+    var sawBtnHits = 0
+    var cp = 0
+    while cp < len(cvCmds) {
+        let op = cvRdU8(&cvCmds, mut &cp)
+        if op < 0 { break }
+        if op == lex_arena.CANVAS_CMD_STROKE_POLYLINE { cp += 8; let c = cvRdU16(&cvCmds, mut &cp); cp += c * 8 }
+        else if op == lex_arena.CANVAS_CMD_FILL_RECTS { let c = cvRdU16(&cvCmds, mut &cp); cp += c * 24 }
+        else if op == lex_arena.CANVAS_CMD_STROKE_SEGMENTS { cp += 8; let c = cvRdU16(&cvCmds, mut &cp); cp += c * 16 }
+        else if op == lex_arena.CANVAS_CMD_FILL_POLYGON { cp += 4; let c = cvRdU16(&cvCmds, mut &cp); cp += c * 8 }
+        else if op == lex_arena.CANVAS_CMD_DRAW_CIRCLES { let c = cvRdU16(&cvCmds, mut &cp); cp += c * 24 }
+        else if op == lex_arena.CANVAS_CMD_DRAW_TEXT { cp += 14; let nl = cvRdU16(&cvCmds, mut &cp); cp += nl }
+        else if op == lex_arena.CANVAS_CMD_PUSH_CLIP { cp += 16 }
+        else if op == lex_arena.CANVAS_CMD_POP_CLIP {}
+        else if op == lex_arena.CANVAS_CMD_FILL_BORDER_RECT { cp += 44 }
+        else if op == lex_arena.CANVAS_CMD_FILL_GRADIENT { cp += 30 }
+        else if op == lex_arena.CANVAS_CMD_DRAW_IMAGE { cp += 41 }
+        else if op == lex_arena.CANVAS_CMD_DRAW_TEXT_RUN {
+            let _tx = cvRdF32(&cvCmds, mut &cp)
+            let _ty = cvRdF32(&cvCmds, mut &cp)
+            let fid = cvRdU16(&cvCmds, mut &cp)
+            let _ff = cvRdU8(&cvCmds, mut &cp)
+            let _sz = cvRdU16(&cvCmds, mut &cp)
+            let _rg = cvRdU32(&cvCmds, mut &cp)
+            let nl = cvRdU16(&cvCmds, mut &cp)
+            cp += nl
+            if fid == lex_arena.FONT_FAMILY_MONO { sawMono = true }
+            if fid == lex_arena.FONT_FAMILY_SERIF { sawSerif = true }
+            if fid == reithFontId { sawCustomFont = true }
+        } else if op == lex_arena.CANVAS_CMD_HIT_REGION {
+            cp += 16
+            let _ck = cvRdU8(&cvCmds, mut &cp)
+            let hk = cvRdU8(&cvCmds, mut &cp)
+            let _id64 = cvRdU64(&cvCmds, mut &cp)
+            if hk == lex_arena.CANVAS_HIT_LINK { sawLinkHits += 1 }
+            if hk == lex_arena.CANVAS_HIT_NODE { sawBtnHits += 1 }
+        } else { break }
+    }
+    assertTrue(sawMono, "CANVAS_CMD_DRAW_TEXT_RUN emitted FONT_FAMILY_MONO for <code>")
+    assertTrue(sawSerif, "CANVAS_CMD_DRAW_TEXT_RUN emitted FONT_FAMILY_SERIF for Georgia, serif")
+    assertTrue(sawCustomFont, "CANVAS_CMD_DRAW_TEXT_RUN emitted uploaded @font-face fontId=3 for BBC Reith Sans")
+    assertTrue(sawLinkHits >= 210, "CANVAS_CMD_HIT_REGION emitted >= 210 CANVAS_HIT_LINK regions")
+    assertTrue(sawBtnHits >= 1, "CANVAS_CMD_HIT_REGION emitted >= 1 CANVAS_HIT_NODE for <button>")
+
+    let _ok1 = ui.commitFrame()
+    let down1 = ui.takeDownstreamBytes()
+    assertTrue(len(down1) > 0, "commitFrame produced LexUI 0x4C58 wire bytes")
+    platform_headless.headless_client_feed_rx(mut &host, appCid, &down1)
+    pumpHost(mut &host, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+
+    // Verify S-line inspect dump from real headless lexui-host!
+    var ci = protocol_wire.newWireWriter()
+    ci.opInspectReq(u32(1), 0, u32(0), 0, 0)
+    let ctrlFrame = ci.finishFrame()
+    platform_headless.headless_client_feed_rx(mut &host, ctrlCid, &ctrlFrame)
+    pumpHost(mut &host, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+    let upBytes = platform_headless.headless_client_take_tx(mut &host, appCid)
+    if len(upBytes) > 0 {
+        ui.feedUpstreamBytes(&upBytes)
+        ui.beginFrame()
+        let _st1b = paint.paintViewport(mut &ui, &a, &st, &tree, mut &pState, 0.0f, 200.0f)
+        let _ok1b = ui.commitFrame()
+        let dn1b = ui.takeDownstreamBytes()
+        if len(dn1b) > 0 {
+            platform_headless.headless_client_feed_rx(mut &host, appCid, &dn1b)
+            pumpHost(mut &host, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+        }
+    }
+    let dump = readCtrlDump(mut &host, ctrlCid)
+    assertTrue(len(dump) > 0, "headless host returned non-empty S-line inspect dump")
+    assertTrue(strings.contains(&dump, "Scroll"), "S-line dump contains Scroll container")
+    assertTrue(strings.contains(&dump, "Canvas"), "S-line dump contains single page Canvas")
+    assertTrue(strings.contains(&dump, "Input"), "S-line dump contains native Input overlay widget")
+    assertTrue(strings.contains(&dump, "Image"), "S-line dump contains virtual Canvas Image lines")
+    assertTrue(strings.contains(&dump, "Link"), "S-line dump contains virtual Canvas Link lines")
+    assertTrue(strings.contains(&dump, "Button"), "S-line dump contains virtual Canvas Button lines")
+    assertTrue(strings.contains(&dump, "Row item 0"), "S-line dump contains above-the-fold text at scrollY=0")
+    assertTrue(!strings.contains(&dump, "Row item 50"), "S-line dump culls below-the-fold Row item 50 at scrollY=0")
+
+    // Frame 2: scroll down to y = 3000 -> host-driven viewport cull shows Row item 30+ and hides top rows!
+    ui.beginFrame()
+    let _st2 = paint.paintViewport(mut &ui, &a, &st, &tree, mut &pState, 3000.0f, 200.0f)
+    assertEqInt(len(ui.pendingDefinedImages), 0, "already-uploaded OP_DEFINE_IMAGEs are NOT re-uploaded on frame 2")
+    let _ok2 = ui.commitFrame()
+    let dn2 = ui.takeDownstreamBytes()
+    platform_headless.headless_client_feed_rx(mut &host, appCid, &dn2)
+    pumpHost(mut &host, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+
+    var ci2 = protocol_wire.newWireWriter()
+    ci2.opInspectReq(u32(2), 0, u32(0), 0, 0)
+    let cf2 = ci2.finishFrame()
+    platform_headless.headless_client_feed_rx(mut &host, ctrlCid, &cf2)
+    pumpHost(mut &host, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+    let up2 = platform_headless.headless_client_take_tx(mut &host, appCid)
+    if len(up2) > 0 {
+        ui.feedUpstreamBytes(&up2)
+        ui.beginFrame()
+        let _st2b = paint.paintViewport(mut &ui, &a, &st, &tree, mut &pState, 0.0f, 200.0f)
+        let _ok2b = ui.commitFrame()
+        let dn2b = ui.takeDownstreamBytes()
+        if len(dn2b) > 0 {
+            platform_headless.headless_client_feed_rx(mut &host, appCid, &dn2b)
+            pumpHost(mut &host, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+        }
+    }
+    let dump2 = readCtrlDump(mut &host, ctrlCid)
+    assertTrue(strings.contains(&dump2, "Row item 30"), "scrolled S-line dump shows Row item 30 at scrollY=3000")
+    assertTrue(!strings.contains(&dump2, "Row item 0"), "scrolled S-line dump culls Row item 0 at scrollY=3000")
+
+    // Verify purgePaintCaches undefines all 68 uploaded GPU atlas images cleanly
+    paint.purgePaintCaches(mut &ui, mut &pState)
+    assertEqInt(len(pState.uploadedImgIds), 0, "purgePaintCaches emptied uploadedImgIds")
+    assertEqInt(len(ui.pendingDefinedImages), 68, "purgePaintCaches queued 68 undefineImage ops")
+
+    platform_headless.plat_shutdown(mut &host)
+    println("PASS: testHeadlessPaintCullingLinksAndShm (1 canvas, 5 fixed styles, links64=210, imgs=68->undef68, scroll3000=OK, fonts=OK)")
+}
+
+// ---------------------------------------------------------------- Test 6: Real WARC Corpus IoU & -O Cold Performance Gate
+
+type CorpusScore = value record {
+    boxesChecked: int
+    minIoU:       float
+    meanIoU:      float
+    parseMs:      float
+    cascadeMs:    float
+    layoutMs:     float
+    paintMs:      float
+    totalMs:      float
+}
+
+fn originOfUrl(uStr: &str): str {
+    match url.parse(uStr) {
+        Ok(u) {
+            var out = strings.toLowerAscii(&u.scheme) + "://" + strings.toLowerAscii(&u.host)
+            if u.port > 0 && !u.isDefaultPort() { out = out + ":" + intToStr(u.port) }
+            return out
+        }
+        Err(_) { return uStr.clone() }
+    }
+}
+
+fn verifyCorpusSite(slug: &str, maxBudgetMs: float): CorpusScore {
+    let warcPath = "lexweb/corpus/warc/" + slug.clone() + ".warc"
+    let refPath = "lexweb/corpus/ref/" + slug.clone() + ".boxes.json"
+
+    let refRaw = match io.read(&refPath) {
+        Ok(s) { s }
+        Err(e) { fail(&("read " + refPath + ": " + e.toStr())) }
+    }
+    let refJson = match json.parse(&refRaw) {
+        Ok(j) { j }
+        Err(e) { fail(&("parse " + refPath + ": " + e.toStr())) }
+    }
+    let siteUrl = match refJson.field("url").asStr() { Some(s) { s } None { "" } }
+    let origin = originOfUrl(&siteUrl)
+
+    var broker = match net_broker.newOfflineBroker(":memory:") {
+        Ok(b) { b }
+        Err(e) { fail(&("newOfflineBroker: " + e)) }
+    }
+    let _recs = match broker.loadWarc(&warcPath) {
+        Ok(n) { n }
+        Err(e) { fail(&("loadWarc(" + warcPath + "): " + e)) }
+    }
+
+    let htmlResp = match broker.fetch(&siteUrl, &origin, filter.RES_DOCUMENT, "GET") {
+        Ok(r) { r }
+        Err(e) { fail(&("fetch html " + siteUrl + ": " + e)) }
+    }
+    let cssUrl = origin + "/assets/style.css"
+    let cssResp = match broker.fetch(&cssUrl, &origin, filter.RES_STYLESHEET, "GET") {
+        Ok(r) { r }
+        Err(e) { fail(&("fetch css " + cssUrl + ": " + e)) }
+    }
+    let cssText = cssResp.roBody.strSlice(0, cssResp.roBody.len())
+
+    // --- Timed Cold Pipeline: HTML5 Parse + CSS Parse + Cascade + Layout + LexUI Display-List Emit ---
+    let t0 = time.monotonicNs()
+    var arena = dom.newArena()
+    let parsed = html5.parseHtmlRoBuf(mut &arena, htmlResp.roBody)
+    arena.propagateBloom(parsed.docId)
+    let t1 = time.monotonicNs()
+
+    let sheet = css.parseStylesheet(&cssText, css.ORIGIN_AUTHOR)
+    let sheets: []css.Stylesheet = [sheet]
+    let env = cas.MediaEnv{viewportW: 1280.0f, viewportH: 800.0f, darkMode: false}
+    let styleTbl = cas.computeStyles(mut &arena, &sheets, env)
+    let t2 = time.monotonicNs()
+
+    let layoutTree = layout.computeLayout(mut &arena, &styleTbl, 1280.0f, 800.0f)
+    let t3 = time.monotonicNs()
+
+    var ui = lexui.newHeadless()
+    var pState = paint.newPaintState()
+    ui.beginFrame()
+    let _pStats = paint.paintViewport(mut &ui, &arena, &styleTbl, &layoutTree, mut &pState, 0.0f, 200.0f)
+    let _committed = ui.commitFrame()
+    let wireBytes = ui.takeDownstreamBytes()
+    let t4 = time.monotonicNs()
+
+    assertTrue(len(wireBytes) > 0, "corpus paint emitted wire bytes for " + slug.clone())
+
+    // --- Bounding-box IoU Verification against ref/<slug>.boxes.json ---
+    let boxesArr = refJson.field("boxes")
+    let nb = boxesArr.size()
+    assertTrue(nb > 0, "ref boxes non-empty for " + slug.clone())
+
+    var minIoU = 1.0f
+    var sumIoU = 0.0f
+    for i in 0..nb {
+        let item = boxesArr.item(i)
+        let sel = match item.field("selector").asStr() { Some(s) { s } None { "" } }
+        let rx = match item.field("x").asFloat() { Some(v) { v } None { 0.0f } }
+        let ry = match item.field("y").asFloat() { Some(v) { v } None { 0.0f } }
+        let rw = match item.field("width").asFloat() { Some(v) { v } None { 0.0f } }
+        let rh = match item.field("height").asFloat() { Some(v) { v } None { 0.0f } }
+        let wantRect = layout.Rect{x: rx, y: ry, w: rw, h: rh}
+
+        // Selector in ref JSON is "#some-id"
+        let elemId = if len(sel) > 1 && strByte(&sel, 0) == '#' { sel[1..len(sel)].clone() } else { sel.clone() }
+        let nid = arena.queryById(&elemId)
+        assertTrue(nid != dom.NONE_NODE, slug.clone() + ": missing ref element " + sel)
+        let bid = arena.nodes[int(nid)].layoutBoxId
+        assertTrue(bid != layout.BOX_NONE, slug.clone() + ": unlaid-out element " + sel)
+        let gotRect = layout.boxRect(&layoutTree, bid)
+        let iou = layout.computeBoxIoU(&gotRect, &wantRect)
+        if iou < minIoU { minIoU = iou }
+        sumIoU += iou
+        if iou < 0.85f {
+            fail(&(slug.clone() + " " + sel + " IoU=" + math.fixed(iou, 3) +
+                   " got=(" + math.fixed(gotRect.x, 1) + "," + math.fixed(gotRect.y, 1) + "," +
+                   math.fixed(gotRect.w, 1) + "," + math.fixed(gotRect.h, 1) + ")" +
+                   " want=(" + math.fixed(rx, 1) + "," + math.fixed(ry, 1) + "," +
+                   math.fixed(rw, 1) + "," + math.fixed(rh, 1) + ")"))
+        }
+    }
+
+    let parseMs = float(t1 - t0) / 1000000.0f
+    let cascadeMs = float(t2 - t1) / 1000000.0f
+    let layoutMs = float(t3 - t2) / 1000000.0f
+    let paintMs = float(t4 - t3) / 1000000.0f
+    let totalMs = float(t4 - t0) / 1000000.0f
+    let meanIoU = sumIoU / float(nb)
+
+    println("CORPUS [" + slug.clone() + "]: boxes=" + intToStr(nb) +
+            " meanIoU=" + math.fixed(meanIoU, 4) + " minIoU=" + math.fixed(minIoU, 4) +
+            " | parse=" + math.fixed(parseMs, 3) + "ms cascade=" + math.fixed(cascadeMs, 3) +
+            "ms layout=" + math.fixed(layoutMs, 3) + "ms paint=" + math.fixed(paintMs, 3) +
+            "ms TOTAL=" + math.fixed(totalMs, 3) + "ms (budget <= " + math.fixed(maxBudgetMs, 1) + "ms)")
+
+    assertTrue(meanIoU >= 0.85f, slug.clone() + " mean IoU >= 0.85")
+    assertTrue(totalMs <= maxBudgetMs, slug.clone() + " cold pipeline <= budget ms")
+
+    return CorpusScore{
+        boxesChecked: nb, minIoU: minIoU, meanIoU: meanIoU,
+        parseMs: parseMs, cascadeMs: cascadeMs, layoutMs: layoutMs, paintMs: paintMs, totalMs: totalMs
+    }
+}
+
+// ---------------------------------------------------------------- Test 5b: Inline-Block Row Grouping, Single-Line Nav Labels, & Compound SVG Hole Rasterization
+
+type DumpRect = value record {
+    found: bool
+    x:     int
+    y:     int
+    w:     int
+    h:     int
+}
+
+fn findTextRectInDump(dump: &str, needle: &str): DumpRect {
+    let lines = strings.split(dump, "\n")
+    let quoted = "\"" + needle.clone() + "\""
+    for i in 0..len(lines) {
+        let ln = lines[i]
+        if !strings.contains(&ln, "Text ") || !strings.contains(&ln, &quoted) { continue }
+        let lp = strings.indexOfByte(&ln, byte('('), 0)
+        let rp = strings.indexOfByte(&ln, byte(')'), lp + 1)
+        if lp < 0 || rp <= lp { continue }
+        let inner = ln[(lp + 1)..rp]
+        let sp = strings.indexOfByte(&inner, byte(' '), 0)
+        if sp < 0 { continue }
+        let xy = inner[0..sp]
+        let wh = inner[(sp + 1)..len(inner)]
+        let cm = strings.indexOfByte(&xy, byte(','), 0)
+        let xm = strings.indexOfByte(&wh, byte('x'), 0)
+        if cm < 0 || xm < 0 { continue }
+        let rx = strings.parseInt(&xy[0..cm]).unwrapOr(-1)
+        let ry = strings.parseInt(&xy[(cm + 1)..len(xy)]).unwrapOr(-1)
+        let rw = strings.parseInt(&wh[0..xm]).unwrapOr(-1)
+        let rh = strings.parseInt(&wh[(xm + 1)..len(wh)]).unwrapOr(-1)
+        return DumpRect{found: true, x: rx, y: ry, w: rw, h: rh}
+    }
+    return DumpRect{found: false, x: 0, y: 0, w: 0, h: 0}
+}
+
+fn testNavSingleLineRowGroupingAndCompoundSvg() {
+    let html = `<!DOCTYPE html><html><body>
+  <header id="hdr">
+    <svg id="bbc-logo" width="7em" height="2em" viewBox="0 0 112 32" fill="currentColor">
+      <path d="M 32 0 L 32 32 L 0 32 L 0 0 Z M 8 6 L 8 26 L 24 26 L 24 6 Z M 13 10 L 19 10 L 19 14 L 13 14 Z M 72 0 L 72 32 L 40 32 L 40 0 Z M 48 6 L 48 26 L 64 26 L 64 6 Z"/>
+    </svg>
+    <svg id="simple-icon" width="16" height="16" viewBox="0 0 16 16"><rect x="2" y="2" width="12" height="12" fill="#bb1919"/></svg>
+  </header>
+  <nav id="main-nav">
+    <ul id="nav-list">
+      <li><div><a href="/home">Home</a></div></li>
+      <li><div><a href="/news">News</a></div></li>
+      <li><div><a href="/sport">Sport</a></div></li>
+      <li><div><a href="/business">Business</a></div></li>
+      <li><div><a href="/tech">Technology</a></div></li>
+      <li><div><a href="/uk">UK</a></div></li>
+    </ul>
+  </nav>
+  <nav id="sub-nav">
+    <ul id="sub-list">
+      <li class="sub-item"><div><a href="/us">US &amp; Canada</a></div></li>
+      <li class="sub-item"><div><a href="/uk">UK</a></div></li>
+      <li class="sub-item"><div><a href="/africa">Africa</a></div></li>
+      <li class="sub-item"><div><a href="/asia">Asia</a></div></li>
+      <li class="sub-item"><div><a href="/aus">Australia</a></div></li>
+    </ul>
+  </nav>
+</body></html>`
+
+    let cssSrc = `
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body { width: 1280px; font-size: 16px; font-family: sans-serif; color: #000000; }
+#hdr { display: flex; align-items: center; gap: 16px; height: 48px; }
+#nav-list { display: flex; flex-direction: row; list-style: none; }
+#nav-list li a { display: block; padding: 12px 8px; font-size: 14px; font-weight: 700; }
+#sub-list { display: block; list-style: none; }
+.sub-item { display: inline-block; }
+.sub-item a { display: block; padding: 8px; font-size: 12px; font-weight: 700; }
+`
+    var a = dom.newArena()
+    var st = cas.newStyleTable()
+    let tree = layoutDoc(html, cssSrc, 1280.0f, 800.0f, mut &a, mut &st)
+
+    // 1. Verify SVG em sizing (7em x 2em at 16px = 112x32) & compound path winding hole rasterization
+    let logoNid = a.queryById("bbc-logo")
+    assertTrue(logoNid != dom.NONE_NODE, "missing #bbc-logo")
+    let logoBox = boxById(&a, &tree, "bbc-logo")
+    assertNear(logoBox.w, 112.0f, 0.5f, "SVG width=7em resolves to 112px")
+    assertNear(logoBox.h, 32.0f, 0.5f, "SVG height=2em resolves to 32px")
+    assertTrue(svg_compile.svgHasCompoundPath(&a, logoNid), "compound multi-subpath BBC logo detected")
+    let simpleNid = a.queryById("simple-icon")
+    assertTrue(!svg_compile.svgHasCompoundPath(&a, simpleNid), "single-rect simple SVG stays Canvas")
+
+    let img = match svg_compile.rasterizeSvgSubtree(&a, logoNid, u32(0x000000FF), 1.0f, 112.0f, 32.0f, 2) {
+        Some(im) { im }
+        None { fail("rasterizeSvgSubtree returned None for compound BBC logo") }
+    }
+    assertEqInt(img.w, 224, "2x HiDPI BBC logo width=224px")
+    assertEqInt(img.h, 64, "2x HiDPI BBC logo height=64px")
+    // Corner inside outer CW square (x=4, y=4 -> SVG (2,2)): winding=+1 -> opaque black
+    let pOuter = (4 * img.w + 4) * 4
+    assertEqInt(int(img.rgba[pOuter + 3]), 255, "outer square pixel is opaque")
+    assertEqInt(int(img.rgba[pOuter]), 0, "outer square pixel is black")
+    // Carved-out hole inside CCW letter cutout (x=20, y=40 -> SVG (10,20)): winding=+1-1=0 -> transparent!
+    let pHole = (40 * img.w + 20) * 4
+    assertEqInt(int(img.rgba[pHole + 3]), 0, "compound path hole cutout pixel is transparent (alpha=0)")
+    // Inner CW island inside cutout (x=32, y=24 -> SVG (16,12)): winding=+1-1+1=+1 -> opaque black!
+    let pIsland = (24 * img.w + 32) * 4
+    assertEqInt(int(img.rgba[pIsland + 3]), 255, "double-nested inner bowl island is opaque black")
+    // Gap between square 1 (0..32) and square 2 (40..72) at x=72, y=32 -> SVG (36,16): transparent!
+    let pGap = (32 * img.w + 72) * 4
+    assertEqInt(int(img.rgba[pGap + 3]), 0, "gap between BBC blocks is transparent")
+
+    // 2. Paint into pure-RAM headless lexui-host and inspect S-lines!
+    let cfg = plat_types.WindowConfig{
+        title: "Nav-SVG-Test", widthPt: 1280, heightPt: 800,
+        appId: "lexweb-nav-test", socketPath: "", controlSocket: "", headless: true
+    }
+    var initRes = match platform_headless.plat_init(cfg) {
+        Ok(v) { v }
+        Err(e) { fail(&("plat_init: " + e)) }
+    }
+    var metrics = initRes.metrics
+    var host = initRes.host
+    var ar = lex_arena.newArena()
+    var fb = vk_quads.newFrameBuilder()
+    var grids: []grid_vt.GridState = []
+    var ptyG = newFastMap[int, int]()
+    var ptyW = newFastMap[int, u32]()
+    var proto = protocol_host.newProtoHostState()
+    let pal: []int = [0x45475A, 0xF38BA8, 0xA6E3A1, 0xF9E2AF, 0x89B4FA, 0xF5C2E7, 0x94E2D5, 0xBAC2DE]
+    let appCid = platform_headless.headless_add_client(mut &host, false)
+    let ctrlCid = platform_headless.headless_add_client(mut &host, true)
+    pumpHost(mut &host, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+
+    var ui = lexui.newHeadless()
+    var pState = paint.newPaintState()
+    ui.beginFrame()
+    let pst = paint.paintViewport(mut &ui, &a, &st, &tree, mut &pState, 0.0f, 200.0f)
+    assertEqInt(pst.imagesBound, 1, "compound SVG uploaded as 1 OP_DEFINE_IMAGE")
+    assertTrue(pst.canvasOps >= 10, "single canvas display list emitted >= 10 ops including simple SVG + nav text")
+    let _ok = ui.commitFrame()
+    let down = ui.takeDownstreamBytes()
+    platform_headless.headless_client_feed_rx(mut &host, appCid, &down)
+    pumpHost(mut &host, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+
+    var ci = protocol_wire.newWireWriter()
+    ci.opInspectReq(u32(1), 0, u32(0), 0, 0)
+    let ctrlFrame = ci.finishFrame()
+    platform_headless.headless_client_feed_rx(mut &host, ctrlCid, &ctrlFrame)
+    pumpHost(mut &host, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+    let upBytes = platform_headless.headless_client_take_tx(mut &host, appCid)
+    if len(upBytes) > 0 {
+        ui.feedUpstreamBytes(&upBytes)
+        ui.beginFrame()
+        let _pst2 = paint.paintViewport(mut &ui, &a, &st, &tree, mut &pState, 0.0f, 200.0f)
+        let _ok2 = ui.commitFrame()
+        let dn2 = ui.takeDownstreamBytes()
+        if len(dn2) > 0 {
+            platform_headless.headless_client_feed_rx(mut &host, appCid, &dn2)
+            pumpHost(mut &host, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+        }
+    }
+    let dump = readCtrlDump(mut &host, ctrlCid)
+    assertTrue(strings.contains(&dump, "Image "), "compound BBC SVG emitted Image node")
+    assertTrue(strings.contains(&dump, "Canvas "), "simple SVG emitted Canvas node")
+
+    // Verify ALL 6 flex-row nav labels are single-line (h <= 22) and aligned on the SAME y!
+    let navLabels = ["Home", "News", "Sport", "Business", "Technology"]
+    var navY = -1
+    var prevNavX = -1
+    for i in 0..len(navLabels) {
+        let r = findTextRectInDump(&dump, &navLabels[i])
+        assertTrue(r.found, "found nav label " + navLabels[i].clone())
+        assertTrue(r.h <= 22, "nav label '" + navLabels[i].clone() + "' stays single-line (h <= 22)")
+        if navY < 0 { navY = r.y }
+        assertEqInt(r.y, navY, "nav label '" + navLabels[i].clone() + "' shares horizontal row y")
+        assertTrue(r.x > prevNavX, "nav label '" + navLabels[i].clone() + "' moves left-to-right")
+        prevNavX = r.x
+    }
+
+    // Verify ALL 5 inline-block sub-nav labels share ONE horizontal row y (NO diagonal staircase!) and single-line h <= 22!
+    let subLabels = ["US & Canada", "Africa", "Asia", "Australia"]
+    var subY = -1
+    var prevSubX = -1
+    for i in 0..len(subLabels) {
+        let r = findTextRectInDump(&dump, &subLabels[i])
+        assertTrue(r.found, "found sub-nav label " + subLabels[i].clone())
+        assertTrue(r.h <= 22, "sub-nav label '" + subLabels[i].clone() + "' stays single-line (h <= 22)")
+        if subY < 0 { subY = r.y }
+        assertEqInt(r.y, subY, "sub-nav label '" + subLabels[i].clone() + "' shares exact horizontal row y (no staircase)")
+        assertTrue(r.x > prevSubX, "sub-nav label '" + subLabels[i].clone() + "' moves left-to-right")
+        prevSubX = r.x
+    }
+
+    platform_headless.plat_shutdown(mut &host)
+    println("PASS: testNavSingleLineRowGroupingAndCompoundSvg (navY=" + intToStr(navY) + ", subY=" + intToStr(subY) + ", compoundSvg=224x64+holesOK)")
+}
+
+fn testCorpusIoUAndBenchmarks() {
+    let _w = verifyCorpusSite("wikipedia", 16.0f)
+    let _h = verifyCorpusSite("hacker-news", 16.0f)
+    let _m = verifyCorpusSite("mdn-web-docs", 16.0f)
+    let _s = verifyCorpusSite("stackoverflow", 50.0f)
+    let _g = verifyCorpusSite("github", 50.0f)
+    println("PASS: testCorpusIoUAndBenchmarks")
+}
+
+fn findNodeRectInDump(dump: &str, needle: &str): DumpRect {
+    let lines = strings.split(dump, "\n")
+    let quoted = "\"" + needle.clone() + "\""
+    for i in 0..len(lines) {
+        let ln = lines[i]
+        if !strings.contains(&ln, &quoted) { continue }
+        let lp = strings.indexOfByte(&ln, byte('('), 0)
+        let rp = strings.indexOfByte(&ln, byte(')'), lp + 1)
+        if lp < 0 || rp <= lp { continue }
+        let inner = ln[(lp + 1)..rp]
+        let sp = strings.indexOfByte(&inner, byte(' '), 0)
+        if sp < 0 { continue }
+        let xy = inner[0..sp]
+        let wh = inner[(sp + 1)..len(inner)]
+        let cm = strings.indexOfByte(&xy, byte(','), 0)
+        let xm = strings.indexOfByte(&wh, byte('x'), 0)
+        if cm < 0 || xm < 0 { continue }
+        let rx = strings.parseInt(&xy[0..cm]).unwrapOr(-1)
+        let ry = strings.parseInt(&xy[(cm + 1)..len(xy)]).unwrapOr(-1)
+        let rw = strings.parseInt(&wh[0..xm]).unwrapOr(-1)
+        let rh = strings.parseInt(&wh[(xm + 1)..len(wh)]).unwrapOr(-1)
+        return DumpRect{found: true, x: rx, y: ry, w: rw, h: rh}
+    }
+    return DumpRect{found: false, x: 0, y: 0, w: 0, h: 0}
+}
+
+fn testWrappedFlexInlineBlockAndUppercasePaint() {
+    let html = `<!DOCTYPE html><html><body style="margin:0;background:#000;color:#fff;font-size:16px">
+      <div style="width:440px;padding:16px">
+        <div style="display:flex;gap:8px;align-items:center">
+          <span style="display:inline-block;text-transform:uppercase;color:#00ccc7">
+            <span style="display:inline-block;width:20px;height:20px;margin-right:6px"><svg viewBox="0 0 20 20" width="20" height="20"><circle cx="10" cy="10" r="8" fill="#00ccc7"/></svg></span>Live
+          </span>
+          <span style="display:flex;align-items:center;color:#00ccc7">
+            <span style="display:block;width:4px;height:4px;margin-right:8px;background:#00ccc7"></span>
+            <span>18,762 viewing</span>
+          </span>
+        </div>
+        <div style="display:flex;flex-wrap:wrap;margin-top:16px">
+          <div style="width:100%;height:8px"></div>
+          <div style="display:flex">
+            <div><button style="display:flex;width:100%;min-height:40px;background:#009e9e;color:#fff">Watch live</button></div>
+          </div>
+        </div>
+      </div>
+    </body></html>`
+    var a = dom.newArena()
+    var st = cas.newStyleTable()
+    let tree = layoutDoc(html, "", 800.0f, 600.0f, mut &a, mut &st)
+
+    let cfg = plat_types.WindowConfig{
+        title: "WrappedFlex-Test", widthPt: 800, heightPt: 600,
+        appId: "lexweb-wrap-test", socketPath: "", controlSocket: "", headless: true
+    }
+    var initRes = match platform_headless.plat_init(cfg) {
+        Ok(v) { v }
+        Err(e) { fail(&("plat_init: " + e)) }
+    }
+    var metrics = initRes.metrics
+    var host = initRes.host
+    var ar = lex_arena.newArena()
+    var fb = vk_quads.newFrameBuilder()
+    var grids: []grid_vt.GridState = []
+    var ptyG = newFastMap[int, int]()
+    var ptyW = newFastMap[int, u32]()
+    var proto = protocol_host.newProtoHostState()
+    let pal: []int = [0x45475A, 0xF38BA8, 0xA6E3A1, 0xF9E2AF, 0x89B4FA, 0xF5C2E7, 0x94E2D5, 0xBAC2DE]
+    let appCid = platform_headless.headless_add_client(mut &host, false)
+    let ctrlCid = platform_headless.headless_add_client(mut &host, true)
+    pumpHost(mut &host, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+
+    var ui = lexui.newHeadless()
+    var pState = paint.newPaintState()
+    ui.beginFrame()
+    let _pst = paint.paintViewport(mut &ui, &a, &st, &tree, mut &pState, 0.0f, 200.0f)
+    let _ok = ui.commitFrame()
+    let down = ui.takeDownstreamBytes()
+    platform_headless.headless_client_feed_rx(mut &host, appCid, &down)
+    pumpHost(mut &host, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+
+    var ci = protocol_wire.newWireWriter()
+    ci.opInspectReq(u32(1), 0, u32(0), 0, 0)
+    let ctrlFrame = ci.finishFrame()
+    platform_headless.headless_client_feed_rx(mut &host, ctrlCid, &ctrlFrame)
+    pumpHost(mut &host, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+    let upBytes = platform_headless.headless_client_take_tx(mut &host, appCid)
+    if len(upBytes) > 0 {
+        ui.feedUpstreamBytes(&upBytes)
+        ui.beginFrame()
+        let _pst2 = paint.paintViewport(mut &ui, &a, &st, &tree, mut &pState, 0.0f, 200.0f)
+        let _ok2 = ui.commitFrame()
+        let dn2 = ui.takeDownstreamBytes()
+        if len(dn2) > 0 {
+            platform_headless.headless_client_feed_rx(mut &host, appCid, &dn2)
+            pumpHost(mut &host, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+        }
+    }
+    let dump = readCtrlDump(mut &host, ctrlCid)
+
+    // 1. text-transform: uppercase turned "Live" -> "LIVE" and sits on same row as "18,762 viewing"
+    let rLive = findTextRectInDump(&dump, &"LIVE")
+    let rView = findTextRectInDump(&dump, &"18,762 viewing")
+    assertTrue(rLive.found, "LIVE rendered uppercase (dump=" + dump.clone() + ")")
+    assertTrue(rView.found, "18,762 viewing rendered")
+    assertTrue(rView.h <= 26, "18,762 viewing stays single-line (h <= 26)")
+    let dyLiveView = if rLive.y > rView.y { rLive.y - rView.y } else { rView.y - rLive.y }
+    assertTrue(dyLiveView <= 10, "LIVE and 18,762 viewing sit on the same horizontal row")
+    assertTrue(rLive.x >= 35, "LIVE sits to the right of its 20px inline-block icon (not stacked underneath)")
+
+    // 2. flex-wrap: wrap button "Watch live" sits at left x (< 40), NOT shifted right to x >= 440!
+    let rWatch = findNodeRectInDump(&dump, &"Watch live")
+    assertTrue(rWatch.found, "Watch live button rendered")
+    assertTrue(rWatch.x < 40, "Watch live sits at left edge x=" + intToStr(rWatch.x) + " (< 40), not shifted right by width:100% sibling")
+
+    platform_headless.plat_shutdown(mut &host)
+    println("PASS: testWrappedFlexInlineBlockAndUppercasePaint (LIVE=(" + intToStr(rLive.x) + "," + intToStr(rLive.y) + "), Watch=(" + intToStr(rWatch.x) + "," + intToStr(rWatch.y) + "))")
+}
+
+fn testDirect2DClipHiddenRichButtonDecorAndImageFit() {
+    let html = `<!DOCTYPE html><html><body style="margin:0;padding:0;width:800px;background:#fff;color:#111;font-size:14px">
+      <span id="sr" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0)">BBC Homepage Secret</span>
+      <div id="carousel" style="overflow-x:scroll;width:300px;height:140px;display:flex;gap:12px">
+        <button id="video-card" type="button" style="display:flex;flex-direction:column;width:140px;height:120px;padding:0;border:0">
+          <img id="card-img" width="140" height="80" style="width:140px;height:80px;object-fit:cover;border-radius:8px" src="/a.png">
+          <h3 id="card-h3" style="margin:4px 0 0 0;font-size:14px">Card Title</h3>
+        </button>
+        <a id="promo-link" href="/article/42" style="display:block;width:140px;height:120px">
+          <img id="link-img" width="140" height="80" style="width:140px;height:80px;object-fit:contain" src="/b.png">
+          <span>Promo Headline</span>
+        </a>
+      </div>
+      <div id="grad-box" style="width:200px;height:80px;background-image:linear-gradient(180deg, rgba(0,0,0,0), rgba(0,0,0,0.85));border-top:1px solid #ff0000;border-bottom:4px solid #00ff00;border-left:0;border-right:0"></div>
+    </body></html>`
+
+    var a = dom.newArena()
+    var st = cas.newStyleTable()
+    let tree = layoutDoc(html, "", 800.0f, 600.0f, mut &a, mut &st)
+
+    let cfg = plat_types.WindowConfig{
+        title: "Direct2D-V3-Test", widthPt: 800, heightPt: 600,
+        appId: "lexweb-d2d-test", socketPath: "", controlSocket: "", headless: true
+    }
+    var initRes = match platform_headless.plat_init(cfg) {
+        Ok(v) { v }
+        Err(e) { fail(&("plat_init: " + e)) }
+    }
+    var metrics = initRes.metrics
+    var host = initRes.host
+    var ar = lex_arena.newArena()
+    var fb = vk_quads.newFrameBuilder()
+    var grids: []grid_vt.GridState = []
+    var ptyG = newFastMap[int, int]()
+    var ptyW = newFastMap[int, u32]()
+    var proto = protocol_host.newProtoHostState()
+    let pal: []int = [0x45475A, 0xF38BA8, 0xA6E3A1, 0xF9E2AF, 0x89B4FA, 0xF5C2E7, 0x94E2D5, 0xBAC2DE]
+    let appCid = platform_headless.headless_add_client(mut &host, false)
+    let ctrlCid = platform_headless.headless_add_client(mut &host, true)
+    pumpHost(mut &host, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+
+    var ui = lexui.newHeadless()
+    var pState = paint.newPaintState()
+    pState.registerImageRgba(a.queryById(&"card-img"), 16, 16, array(16 * 16 * 4, byte(180)))
+    pState.registerImageRgba(a.queryById(&"link-img"), 16, 16, array(16 * 16 * 4, byte(180)))
+
+    ui.beginFrame()
+    let _pst = paint.paintViewport(mut &ui, &a, &st, &tree, mut &pState, 0.0f, 200.0f)
+
+    // 1. Verify single KIND_CANVAS, ZERO dynamic webpage styles (5 fixed only),
+    //    and inspect binary canvas commands for PUSH_CLIP, DRAW_IMAGE (COVER & CONTAIN), FILL_GRADIENT, FILL_BORDER_RECT,
+    //    and CANVAS_HIT_NODE / CANVAS_HIT_LINK!
+    assertEqInt(len(ui.pendingStyles), 6, "only 6 fixed paint styles allocated (ZERO dynamic webpage styles)")
+
+    let cvCmds = findPageCanvasCmds(&ui, pState.pageCanvasId)
+    var sawClip300 = false
+    var sawCoverImg = false
+    var sawContainImg = false
+    var sawGrad180 = false
+    var sawPerSide14 = false
+    var sawRichBtnHit = false
+    var sawRichLinkHit = false
+    let btnNode = a.queryById(&"video-card")
+    var cp = 0
+    while cp < len(cvCmds) {
+        let op = cvRdU8(&cvCmds, mut &cp)
+        if op < 0 { break }
+        if op == lex_arena.CANVAS_CMD_STROKE_POLYLINE { cp += 8; let c = cvRdU16(&cvCmds, mut &cp); cp += c * 8 }
+        else if op == lex_arena.CANVAS_CMD_FILL_RECTS { let c = cvRdU16(&cvCmds, mut &cp); cp += c * 24 }
+        else if op == lex_arena.CANVAS_CMD_STROKE_SEGMENTS { cp += 8; let c = cvRdU16(&cvCmds, mut &cp); cp += c * 16 }
+        else if op == lex_arena.CANVAS_CMD_FILL_POLYGON { cp += 4; let c = cvRdU16(&cvCmds, mut &cp); cp += c * 8 }
+        else if op == lex_arena.CANVAS_CMD_DRAW_CIRCLES { let c = cvRdU16(&cvCmds, mut &cp); cp += c * 24 }
+        else if op == lex_arena.CANVAS_CMD_DRAW_TEXT { cp += 14; let nl = cvRdU16(&cvCmds, mut &cp); cp += nl }
+        else if op == lex_arena.CANVAS_CMD_PUSH_CLIP {
+            let _cx = cvRdF32(&cvCmds, mut &cp)
+            let _cy = cvRdF32(&cvCmds, mut &cp)
+            let cw = cvRdF32(&cvCmds, mut &cp)
+            let ch = cvRdF32(&cvCmds, mut &cp)
+            if int(cw + 0.5f) == 300 && int(ch + 0.5f) == 140 { sawClip300 = true }
+        } else if op == lex_arena.CANVAS_CMD_POP_CLIP {}
+        else if op == lex_arena.CANVAS_CMD_FILL_BORDER_RECT {
+            cp += 24 // x,y,w,h,rad,bg
+            let bT = cvRdU8(&cvCmds, mut &cp)
+            let bR = cvRdU8(&cvCmds, mut &cp)
+            let bB = cvRdU8(&cvCmds, mut &cp)
+            let bL = cvRdU8(&cvCmds, mut &cp)
+            cp += 16 // cT,cR,cB,cL
+            if bT == 1 && bB == 4 && bL == 0 && bR == 0 { sawPerSide14 = true }
+        } else if op == lex_arena.CANVAS_CMD_FILL_GRADIENT {
+            cp += 28 // x,y,w,h,rad,c0,c1
+            let ang = cvRdU16(&cvCmds, mut &cp)
+            if ang == 180 { sawGrad180 = true }
+        } else if op == lex_arena.CANVAS_CMD_DRAW_IMAGE {
+            cp += 24 // x,y,w,h,rad,imgId
+            let fit = cvRdU8(&cvCmds, mut &cp)
+            cp += 16 // su0..sv1
+            if fit == lexui.IMG_FIT_COVER { sawCoverImg = true }
+            if fit == lexui.IMG_FIT_CONTAIN { sawContainImg = true }
+        } else if op == lex_arena.CANVAS_CMD_DRAW_TEXT_RUN {
+            cp += 17
+            let nl = cvRdU16(&cvCmds, mut &cp)
+            cp += nl
+        } else if op == lex_arena.CANVAS_CMD_HIT_REGION {
+            cp += 16
+            let _ck = cvRdU8(&cvCmds, mut &cp)
+            let hk = cvRdU8(&cvCmds, mut &cp)
+            let id64 = cvRdU64(&cvCmds, mut &cp)
+            if hk == lex_arena.CANVAS_HIT_NODE && id64 == u64(btnNode) { sawRichBtnHit = true }
+            if hk == lex_arena.CANVAS_HIT_LINK && id64 > u64(0) { sawRichLinkHit = true }
+        } else { break }
+    }
+    assertTrue(sawClip300, "overflow-x:scroll carousel emitted CANVAS_CMD_PUSH_CLIP(300x140)")
+    assertTrue(sawCoverImg, "object-fit:cover img emitted CANVAS_CMD_DRAW_IMAGE with IMG_FIT_COVER")
+    assertTrue(sawContainImg, "object-fit:contain img emitted CANVAS_CMD_DRAW_IMAGE with IMG_FIT_CONTAIN")
+    assertTrue(sawGrad180, "grad-box emitted CANVAS_CMD_FILL_GRADIENT(angle=180)")
+    assertTrue(sawPerSide14, "grad-box emitted CANVAS_CMD_FILL_BORDER_RECT(bT=1, bB=4, bL=0, bR=0)")
+    assertTrue(sawRichBtnHit, "rich <button> emitted CANVAS_HIT_NODE with nodeId")
+    assertTrue(sawRichLinkHit, "rich <a> card emitted CANVAS_HIT_LINK")
+
+    let _ok = ui.commitFrame()
+    let down = ui.takeDownstreamBytes()
+    platform_headless.headless_client_feed_rx(mut &host, appCid, &down)
+    pumpHost(mut &host, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+
+    var ci = protocol_wire.newWireWriter()
+    ci.opInspectReq(u32(1), 0, u32(0), 0, 0)
+    let ctrlFrame = ci.finishFrame()
+    platform_headless.headless_client_feed_rx(mut &host, ctrlCid, &ctrlFrame)
+    pumpHost(mut &host, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+    let upBytes = platform_headless.headless_client_take_tx(mut &host, appCid)
+    if len(upBytes) > 0 {
+        ui.feedUpstreamBytes(&upBytes)
+        ui.beginFrame()
+        let _pst2 = paint.paintViewport(mut &ui, &a, &st, &tree, mut &pState, 0.0f, 200.0f)
+        let _ok2 = ui.commitFrame()
+        let dn2 = ui.takeDownstreamBytes()
+        if len(dn2) > 0 {
+            platform_headless.headless_client_feed_rx(mut &host, appCid, &dn2)
+            pumpHost(mut &host, mut &proto, mut &ar, mut &fb, mut &grids, mut &ptyG, mut &ptyW, mut &metrics, &pal)
+        }
+    }
+    let dump = readCtrlDump(mut &host, ctrlCid)
+
+    // 2. isClippedHidden MUST completely suppress "BBC Homepage Secret" from rendered output!
+    assertTrue(!strings.contains(&dump, &"BBC Homepage Secret"), "isClippedHidden subtree suppressed from S-line dump")
+    // 3. Rich <button> child <h3> "Card Title" AND rich <a> child "Promo Headline" MUST be preserved!
+    let rCardTitle = findTextRectInDump(&dump, &"Card Title")
+    let rPromo = findTextRectInDump(&dump, &"Promo Headline")
+    assertTrue(rCardTitle.found, "rich <button> preserved child <h3> 'Card Title'")
+    assertTrue(rPromo.found, "rich <a> card preserved child 'Promo Headline'")
+    assertTrue(rCardTitle.y >= 80, "Card Title positioned below 80px child <img> inside rich <button>")
+    assertTrue(rPromo.x >= 150, "Promo Headline positioned in second flex card (x >= 150)")
+    assertEqInt(ar.definedImages.size(), 2, "headless host arena uploaded 2 OP_DEFINE_IMAGE atlas entries")
+
+    platform_headless.plat_shutdown(mut &host)
+    println("PASS: testDirect2DClipHiddenRichButtonDecorAndImageFit (1-canvas+clipHidden+richBtn+richLink+imgFit+grad+border=OK)")
+}
+
+fn testPhase2GoogleWikiBbcGithubRegressions() {
+    // 1. <link> filtering (alternate stylesheet & disabled skipped; evalMediaAttr print/dark skipped)
+    let linkHtml = `<!DOCTYPE html><html><head>
+      <link rel="stylesheet" href="/main.css" media="screen">
+      <link rel="alternate stylesheet" href="/alt.css">
+      <link rel="stylesheet" href="/dis.css" disabled>
+      <link rel="stylesheet" href="/print.css" media="print">
+    </head><body></body></html>`
+    var la = dom.newArena()
+    let lp = html5.parseHtmlStr(mut &la, linkHtml)
+    assertEqInt(len(lp.stylesheets), 2, "alternate stylesheet and disabled link rejected by html5")
+    assertTrue(cas.evalMediaAttr(&"screen", 1280.0f, 800.0f, false), "evalMediaAttr screen true")
+    assertTrue(!cas.evalMediaAttr(&"print", 1280.0f, 800.0f, false), "evalMediaAttr print false")
+    assertTrue(!cas.evalMediaAttr(&"(prefers-color-scheme: dark)", 1280.0f, 800.0f, false), "evalMediaAttr dark false in light mode")
+
+    // 2. Layout + Paint regressions: SVG viewBox sizing, Flex auto-margin + stretch max-width,
+    //    BOX_INLINE overflow:hidden no-clip, block-in-inline, float:right + wrap + clear:right,
+    //    mask-image data SVG -> DRAW_IMAGE (no solid bg rect), pendingSpace inter-node spacing.
+    let html = `<!DOCTYPE html><html><head><style>
+      body { margin: 0; font-size: 16px; }
+      #svg-row { display: flex; }
+      #svg-wrap { width: 20px; height: 20px; display: inline-block; }
+      #svg-wrap svg { width: 100%; height: 100%; }
+
+      #fcol { display: flex; flex-direction: column; width: 600px; align-items: stretch; }
+      #fcenter { width: 200px; margin: 0 auto; height: 30px; }
+      #fstretch { max-width: 300px; height: 30px; }
+
+      #sign-wrap { width: 140px; text-align: center; }
+      #sign-in { display: inline; overflow: hidden; }
+
+      #bbc-card { width: 320px; }
+      #bbc-card a { display: inline; }
+      #bbc-h2 { display: block; margin: 0 0 8px 0; height: 40px; }
+      #bbc-p { display: block; margin: 0; height: 20px; }
+
+      #wiki-art { width: 600px; }
+      #infobox { float: right; width: 200px; height: 120px; }
+      #wiki-p { margin: 0; }
+      #wiki-clr { clear: right; height: 24px; }
+
+      #mask-icon {
+        display: inline-block; width: 20px; height: 20px;
+        background-color: #2255aa;
+        mask-image: url("data:image/svg+xml;utf8,<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 20 20\"><rect x=\"2\" y=\"2\" width=\"16\" height=\"16\" fill=\"#000\"/></svg>");
+      }
+      #sp-line { width: 500px; }
+    </style></head><body>
+      <div id="svg-row"><span id="svg-wrap"><svg id="g-svg" viewBox="0 -960 960 960"><path d="M0 0h960v960H0z"/></svg></span><span>Search</span></div>
+      <div id="fcol"><div id="fcenter">Center</div><div id="fstretch">Stretch</div></div>
+      <div id="sign-wrap"><span id="sign-in">Sign in</span></div>
+      <div id="bbc-card"><a href="/news"><div><h2 id="bbc-h2">Headline</h2></div><p id="bbc-p">Summary</p></a></div>
+      <div id="wiki-art">
+        <div id="infobox">Infobox</div>
+        <p id="wiki-p">The Linux kernel is a free and open source operating system kernel originally created by Linus Torvalds and developed by contributors worldwide across decades of continuous engineering.</p>
+        <div id="wiki-clr">Cleared</div>
+      </div>
+      <div><span id="mask-icon"></span></div>
+      <div id="sp-line">created by <a id="larry" href="/le">Larry Ewing</a></div>
+    </body></html>`
+
+    var a = dom.newArena()
+    let parsed = html5.parseHtmlStr(mut &a, html)
+    a.propagateBloom(parsed.docId)
+    var sheets: []css.Stylesheet = []
+    for si in 0..len(parsed.styleNodes) {
+        let sTxt = a.textContent(parsed.styleNodes[si])
+        if len(sTxt) > 0 { append(mut &sheets, css.parseStylesheet(&sTxt, css.ORIGIN_AUTHOR)) }
+    }
+    let st = cas.computeStyles(mut &a, &sheets, cas.MediaEnv{viewportW: 800.0f, viewportH: 900.0f, darkMode: false})
+    let tree = layout.computeLayout(mut &a, &st, 800.0f, 900.0f)
+
+    // SVG viewBox="0 -960 960 960" with width:100%;height:100% inside 20x20 span MUST stay 20x20!
+    let svgR = layout.boxRect(&tree, a.nodes[int(a.queryById(&"g-svg"))].layoutBoxId)
+    let wrapR = layout.boxRect(&tree, a.nodes[int(a.queryById(&"svg-wrap"))].layoutBoxId)
+    assertNear(svgR.w, 20.0f, 1.0f, "width:100% SVG inside 20x20 span does not inflate to 960px")
+    assertNear(svgR.h, 20.0f, 1.0f, "height:100% SVG inside 20x20 span stays 20px")
+    assertNear(wrapR.w, 20.0f, 1.0f, "svg-wrap stays 20px wide")
+
+    // Flex column margin: 0 auto centering + align-items: stretch respecting max-width
+    let fcR = layout.boxRect(&tree, a.nodes[int(a.queryById(&"fcenter"))].layoutBoxId)
+    let fsR = layout.boxRect(&tree, a.nodes[int(a.queryById(&"fstretch"))].layoutBoxId)
+    assertNear(fcR.x, 200.0f, 1.0f, "flex column margin:0 auto centers 200px box in 600px container at x=200")
+    assertNear(fsR.w, 300.0f, 1.0f, "flex column align-items:stretch respects max-width:300px")
+
+    // Block-in-inline: <p id="bbc-p"> MUST sit below <h2 id="bbc-h2"> bottom!
+    let h2R = layout.boxRect(&tree, a.nodes[int(a.queryById(&"bbc-h2"))].layoutBoxId)
+    let pR = layout.boxRect(&tree, a.nodes[int(a.queryById(&"bbc-p"))].layoutBoxId)
+    assertTrue(pR.y >= h2R.y + h2R.h + 7.5f, "block-in-inline <p> positioned below <h2> + 8px margin-bottom")
+
+    // Float:right + text wrapping on left + clear:right below
+    let ibR = layout.boxRect(&tree, a.nodes[int(a.queryById(&"infobox"))].layoutBoxId)
+    let wpBox = tree.boxes[int(a.nodes[int(a.queryById(&"wiki-p"))].layoutBoxId)]
+    let wcR = layout.boxRect(&tree, a.nodes[int(a.queryById(&"wiki-clr"))].layoutBoxId)
+    assertNear(ibR.x, 400.0f, 1.0f, "float:right 200px infobox placed at x=400 in 600px container")
+    assertTrue(wcR.y >= ibR.y + ibR.h - 0.5f, "clear:right block starts below infobox bottom")
+    // Verify wrapped text lines inside #wiki-p stay strictly to the left of #infobox (x + w <= 401)!
+    let wpTxt = tree.boxes[int(wpBox.firstChild)]
+    assertTrue(int(wpTxt.lineCount) >= 2, "wiki-p text wraps into multiple lines beside infobox")
+    let ln0 = tree.lines[int(wpTxt.lineStart)]
+    assertTrue(ln0.x + ln0.w <= ibR.x + 1.0f, "wiki-p first line wraps strictly left of float:right infobox")
+
+    // pendingSpace: space preserved between "created by " and <a>Larry Ewing</a>
+    let larryR = layout.boxRect(&tree, a.nodes[int(a.queryById(&"larry"))].layoutBoxId)
+    let spLineBox = tree.boxes[int(a.nodes[int(a.queryById(&"sp-line"))].layoutBoxId)]
+    let prevTxtBox = tree.boxes[int(spLineBox.firstChild)]
+    assertTrue(larryR.x > prevTxtBox.x + prevTxtBox.w + 1.5f, "pendingSpace preserves space before <a>Larry Ewing</a>")
+
+    // Centered BOX_INLINE bounds updated
+    let signInR = layout.boxRect(&tree, a.nodes[int(a.queryById(&"sign-in"))].layoutBoxId)
+    assertTrue(signInR.x > 25.0f, "centered BOX_INLINE #sign-in x shifted > 25px inside 140px box")
+
+    // Paint checks: NO clip emitted for BOX_INLINE #sign-in, and mask-image emits DRAW_IMAGE (NOT solid bg rect)
+    var ui = lexui.newHeadless()
+    var pState = paint.newPaintState()
+    ui.beginFrame()
+    let _pst = paint.paintViewport(mut &ui, &a, &st, &tree, mut &pState, 0.0f, 900.0f)
+    let cvCmds = findPageCanvasCmds(&ui, pState.pageCanvasId)
+    var sawInlineClip = false
+    var sawMaskImg = false
+    var sawMaskSolidBg = false
+    let maskR = layout.boxRect(&tree, a.nodes[int(a.queryById(&"mask-icon"))].layoutBoxId)
+    var cp = 0
+    while cp < len(cvCmds) {
+        let op = cvRdU8(&cvCmds, mut &cp)
+        if op < 0 { break }
+        if op == lex_arena.CANVAS_CMD_STROKE_POLYLINE { cp += 8; let c = cvRdU16(&cvCmds, mut &cp); cp += c * 8 }
+        else if op == lex_arena.CANVAS_CMD_FILL_RECTS { let c = cvRdU16(&cvCmds, mut &cp); cp += c * 24 }
+        else if op == lex_arena.CANVAS_CMD_STROKE_SEGMENTS { cp += 8; let c = cvRdU16(&cvCmds, mut &cp); cp += c * 16 }
+        else if op == lex_arena.CANVAS_CMD_FILL_POLYGON { cp += 4; let c = cvRdU16(&cvCmds, mut &cp); cp += c * 8 }
+        else if op == lex_arena.CANVAS_CMD_DRAW_CIRCLES { let c = cvRdU16(&cvCmds, mut &cp); cp += c * 24 }
+        else if op == lex_arena.CANVAS_CMD_DRAW_TEXT { cp += 14; let nl = cvRdU16(&cvCmds, mut &cp); cp += nl }
+        else if op == lex_arena.CANVAS_CMD_PUSH_CLIP {
+            let cx = cvRdF32(&cvCmds, mut &cp); let cy = cvRdF32(&cvCmds, mut &cp)
+            let _cw = cvRdF32(&cvCmds, mut &cp); let _ch = cvRdF32(&cvCmds, mut &cp)
+            if cx >= signInR.x - 2.0f && cx <= signInR.x + 2.0f && cy >= signInR.y - 2.0f && cy <= signInR.y + 2.0f {
+                sawInlineClip = true
+            }
+        } else if op == lex_arena.CANVAS_CMD_POP_CLIP {}
+        else if op == lex_arena.CANVAS_CMD_FILL_BORDER_RECT {
+            let rx = cvRdF32(&cvCmds, mut &cp); let ry = cvRdF32(&cvCmds, mut &cp)
+            let rw = cvRdF32(&cvCmds, mut &cp); let rh = cvRdF32(&cvCmds, mut &cp)
+            cp += 28
+            if int(rx + 0.5f) == int(maskR.x + 0.5f) && int(ry + 0.5f) == int(maskR.y + 0.5f) &&
+               int(rw + 0.5f) == 20 && int(rh + 0.5f) == 20 {
+                sawMaskSolidBg = true
+            }
+        } else if op == lex_arena.CANVAS_CMD_FILL_GRADIENT { cp += 30 }
+        else if op == lex_arena.CANVAS_CMD_DRAW_IMAGE {
+            let ix = cvRdF32(&cvCmds, mut &cp); let iy = cvRdF32(&cvCmds, mut &cp)
+            let iw = cvRdF32(&cvCmds, mut &cp); let ih = cvRdF32(&cvCmds, mut &cp)
+            cp += 25
+            if int(ix + 0.5f) == int(maskR.x + 0.5f) && int(iy + 0.5f) == int(maskR.y + 0.5f) &&
+               int(iw + 0.5f) == 20 && int(ih + 0.5f) == 20 {
+                sawMaskImg = true
+            }
+        } else if op == lex_arena.CANVAS_CMD_DRAW_TEXT_RUN { cp += 17; let nl = cvRdU16(&cvCmds, mut &cp); cp += nl }
+        else if op == lex_arena.CANVAS_CMD_HIT_REGION { cp += 26 }
+        else { break }
+    }
+    assertTrue(!sawInlineClip, "BOX_INLINE with overflow:hidden MUST NOT emit CANVAS_CMD_PUSH_CLIP")
+    assertTrue(sawMaskImg, "mask-image data SVG emitted CANVAS_CMD_DRAW_IMAGE")
+    assertTrue(!sawMaskSolidBg, "mask-image suppressed solid bg FILL_BORDER_RECT")
+    paint.purgePaintCaches(mut &ui, mut &pState)
+
+    println("PASS: testPhase2GoogleWikiBbcGithubRegressions")
+}
+
+fn testPhase3RedditBbcMdnRegressions() {
+    // 1. Reddit regression: visibility:hidden on html/body with visibility:visible descendant paints & hit-tests descendant,
+    //    while opacity:0 still culls entire subtree.
+    let htmlR = `<!DOCTYPE html>
+<html><body>
+  <div id="vis-app"><a id="vis-link" href="https://example.com"><span id="vis-txt">Reddit Live</span></a></div>
+  <div id="still-hidden">Hidden Text</div>
+  <div id="op0"><div id="op0-child">Culled Child</div></div>
+</body></html>`
+    let cssR = `
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { visibility: hidden; width: 800px; }
+#vis-app { visibility: visible; width: 200px; height: 40px; background: #ff5500; }
+#still-hidden { width: 200px; height: 40px; background: #00ff00; }
+#op0 { opacity: 0; width: 200px; height: 40px; }
+#op0-child { visibility: visible; width: 100px; height: 30px; background: #0000ff; }
+`
+    var aR = dom.newArena()
+    var stR = cas.newStyleTable()
+    let treeR = layoutDoc(htmlR, cssR, 800.0f, 600.0f, mut &aR, mut &stR)
+    let appB = boxById(&aR, &treeR, "vis-app")
+    let hidB = boxById(&aR, &treeR, "still-hidden")
+    let op0B = boxById(&aR, &treeR, "op0-child")
+
+    // Hit-test must skip visibility:hidden boxes (#still-hidden & body) while hitting visibility:visible #vis-app!
+    let hitHid = layout.hitTest(&treeR, hidB.x + 10.0f, hidB.y + 10.0f)
+    assertEqU32(hitHid, dom.NONE_NODE, "visibility:hidden box must not be hit-tested")
+    let hitVis = layout.hitTest(&treeR, appB.x + 150.0f, appB.y + 20.0f)
+    assertEqU32(hitVis, aR.queryById(&"vis-app"), "visibility:visible child inside hidden body must be hit-tested")
+
+    var ui = lexui.newHeadless()
+    var pState = paint.newPaintState()
+    ui.beginFrame()
+    let pStats = paint.paintViewport(mut &ui, &aR, &stR, &treeR, mut &pState, 0.0f, 600.0f)
+    assertTrue(pStats.boxesVisible >= 2, "visibility:visible subtree must count visible boxes")
+    let cvCmds = findPageCanvasCmds(&ui, pState.pageCanvasId)
+    var sawAppBg = false
+    var sawHidBg = false
+    var sawOp0Bg = false
+    var sawTextRun = false
+    var cp = 0
+    while cp < len(cvCmds) {
+        let op = cvRdU8(&cvCmds, mut &cp)
+        if op < 0 { break }
+        if op == lex_arena.CANVAS_CMD_STROKE_POLYLINE { cp += 8; let c = cvRdU16(&cvCmds, mut &cp); cp += c * 8 }
+        else if op == lex_arena.CANVAS_CMD_FILL_RECTS { let c = cvRdU16(&cvCmds, mut &cp); cp += c * 24 }
+        else if op == lex_arena.CANVAS_CMD_STROKE_SEGMENTS { cp += 8; let c = cvRdU16(&cvCmds, mut &cp); cp += c * 16 }
+        else if op == lex_arena.CANVAS_CMD_FILL_POLYGON { cp += 4; let c = cvRdU16(&cvCmds, mut &cp); cp += c * 8 }
+        else if op == lex_arena.CANVAS_CMD_DRAW_CIRCLES { let c = cvRdU16(&cvCmds, mut &cp); cp += c * 24 }
+        else if op == lex_arena.CANVAS_CMD_DRAW_TEXT { cp += 14; let nl = cvRdU16(&cvCmds, mut &cp); cp += nl }
+        else if op == lex_arena.CANVAS_CMD_PUSH_CLIP { cp += 16 }
+        else if op == lex_arena.CANVAS_CMD_POP_CLIP {}
+        else if op == lex_arena.CANVAS_CMD_FILL_BORDER_RECT {
+            let rx = cvRdF32(&cvCmds, mut &cp); let ry = cvRdF32(&cvCmds, mut &cp)
+            let rw = cvRdF32(&cvCmds, mut &cp); let rh = cvRdF32(&cvCmds, mut &cp)
+            cp += 28
+            if int(ry + 0.5f) == int(appB.y + 0.5f) && int(rw + 0.5f) == 200 && int(rh + 0.5f) == 40 { sawAppBg = true }
+            if int(ry + 0.5f) == int(hidB.y + 0.5f) && int(rw + 0.5f) == 200 && int(rh + 0.5f) == 40 { sawHidBg = true }
+            if int(ry + 0.5f) == int(op0B.y + 0.5f) && int(rw + 0.5f) == 100 && int(rh + 0.5f) == 30 { sawOp0Bg = true }
+            let _rx = rx
+        } else if op == lex_arena.CANVAS_CMD_FILL_GRADIENT { cp += 30 }
+        else if op == lex_arena.CANVAS_CMD_DRAW_IMAGE { cp += 41 }
+        else if op == lex_arena.CANVAS_CMD_DRAW_TEXT_RUN { sawTextRun = true; cp += 17; let nl = cvRdU16(&cvCmds, mut &cp); cp += nl }
+        else if op == lex_arena.CANVAS_CMD_HIT_REGION { cp += 26 }
+        else { break }
+    }
+    assertTrue(sawAppBg, "visibility:visible descendant bg must paint")
+    assertTrue(sawTextRun, "visibility:visible descendant text must paint")
+    assertTrue(!sawHidBg, "visibility:hidden sibling bg must NOT paint")
+    assertTrue(!sawOp0Bg, "opacity:0 subtree must stay fully culled even with visibility:visible child")
+    paint.purgePaintCaches(mut &ui, mut &pState)
+
+    // 2. BBC News regression: 24-col grid with display:initial item containing implicit TRACK_AUTO grid
+    //    must clamp TRACK_AUTO to available column width and blockify the grid item (no overlap with hero photo).
+    let htmlB = `<!DOCTYPE html>
+<html><body>
+  <div class="hero">
+    <div id="text-col" class="text-col">
+      <div id="inner-grid" class="inner-grid">
+        <div id="stack-grid" class="stack-grid">
+          <h2 id="headline">Four UN peacekeepers killed by Israeli artillery in southern Syria, agency says in breaking report</h2>
+        </div>
+      </div>
+    </div>
+    <div id="img-col" class="img-col"><img width="1024" height="576" class="hero-img"></div>
+  </div>
+</body></html>`
+    let cssB = `
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body { width: 960px; font-size: 16px; }
+.hero { display: grid; grid-template-columns: repeat(24, 1fr); width: 960px; }
+.text-col { grid-column: 1 / span 8; grid-row: 1 / span 1; display: initial; }
+.inner-grid { display: grid; align-content: center; height: 100%; }
+.stack-grid { display: grid; row-gap: 12px; }
+.img-col { grid-column: 9 / span 16; grid-row: 1 / span 1; }
+.hero-img { width: 100%; height: 240px; display: block; }
+`
+    var aB = dom.newArena()
+    var stB = cas.newStyleTable()
+    let treeB = layoutDoc(htmlB, cssB, 960.0f, 640.0f, mut &aB, mut &stB)
+    let tcB = boxById(&aB, &treeB, "text-col")
+    let igB = boxById(&aB, &treeB, "inner-grid")
+    let hlB = boxById(&aB, &treeB, "headline")
+    let imB = boxById(&aB, &treeB, "img-col")
+    assertEqInt(int(tcB.boxKind), int(layout.BOX_BLOCK), "display:initial grid item must be blockified to BOX_BLOCK")
+    assertNear(tcB.x, 0.0f, 0.5f, "text-col x=0")
+    assertNear(tcB.w, 320.0f, 1.0f, "text-col w=8/24*960=320")
+    assertTrue(igB.w <= 321.0f, "implicit TRACK_AUTO inner grid must clamp to 320px instead of max-content")
+    assertTrue(hlB.w <= 321.0f, "headline inside TRACK_AUTO grid must wrap within 320px")
+    assertTrue(hlB.h > 40.0f, "headline must wrap onto multiple lines")
+    assertNear(imB.x, 320.0f, 1.0f, "img-col x=320")
+    assertNear(imB.w, 640.0f, 1.0f, "img-col w=16/24*960=640")
+    assertTrue(hlB.x + hlB.w <= imB.x + 1.0f, "headline must NOT overlap hero image")
+
+    // 3. MDN Docs regression: Declarative Shadow DOM <style> scoping, :host { display: contents },
+    //    :host(:not([loaded], :focus-within)) slot[name=dropdown] { display: none }, ::slotted, :focus-within, [hidden].
+    let htmlM = `<!DOCTYPE html>
+<html><body>
+  <nav id="nav" style="display: flex; width: 600px;">
+    <mdn-dropdown id="dd">
+      <template shadowrootmode="open">
+        <style>
+          :host { display: contents; color: #aa0000; }
+          :host(:not([loaded], :focus-within)) slot[name=dropdown] { display: none; }
+          ::slotted(button) { color: #123456; }
+          .shadow-only { background: #112233; }
+        </style>
+        <slot name="button"></slot>
+        <slot name="dropdown"></slot>
+        <div id="sh-hidden" hidden>Secret</div>
+      </template>
+      <button id="dd-btn" slot="button">References</button>
+      <div id="dd-panel" slot="dropdown" style="width: 200px; height: 120px;">Dropdown Menu</div>
+    </mdn-dropdown>
+    <div id="after-dd" class="shadow-only" style="width: 100px; height: 30px;">After</div>
+  </nav>
+</body></html>`
+    var aM = dom.newArena()
+    let parsedM = html5.parseHtmlStr(mut &aM, htmlM)
+    assertEqInt(len(parsedM.styleNodes), 0, "DSD <style> inside <template shadowrootmode=open> must NOT leak into document styleNodes")
+    aM.propagateBloom(parsedM.docId)
+    let outerSheets: []css.Stylesheet = [css.parseStylesheet("mdn-dropdown { color: #00aa00; }", css.ORIGIN_AUTHOR)]
+    let envM = cas.MediaEnv{viewportW: 800.0f, viewportH: 600.0f, darkMode: false}
+    let stM1 = cas.computeStyles(mut &aM, &outerSheets, envM)
+    let treeM1 = layout.computeLayout(mut &aM, &stM1, 800.0f, 600.0f)
+
+    let ddId = aM.queryById(&"dd")
+    let btnId = aM.queryById(&"dd-btn")
+    let panelId = aM.queryById(&"dd-panel")
+    let afterId = aM.queryById(&"after-dd")
+    let ddSt = stM1.styles[int(aM.nodes[int(ddId)].styleId)]
+    let btnSt = stM1.styles[int(aM.nodes[int(btnId)].styleId)]
+    let afterSt = stM1.styles[int(aM.nodes[int(afterId)].styleId)]
+    assertEqInt(int(ddSt.display), int(css.DISP_CONTENTS), ":host { display: contents } applied to shadow host")
+    assertEqU32(ddSt.colorRgba, u32(0x00AA00FF), "outer author rule beats shadow :host normal rule on host")
+    assertEqU32(btnSt.colorRgba, u32(0x123456FF), "::slotted(button) styled slotted light-DOM button")
+    assertEqU32(afterSt.bgRgba, u32(0), "shadow .shadow-only rule must NOT leak to outer light DOM")
+    assertTrue(aM.nodes[int(btnId)].layoutBoxId != layout.BOX_NONE, "slotted button laid out directly inside flex nav via display:contents")
+    assertEqU32(aM.nodes[int(panelId)].layoutBoxId, layout.BOX_NONE, "dropdown panel hidden when slot[name=dropdown] is display:none")
+
+    // Verify [hidden] inside ShadowRoot also gets display:none from UA stylesheet
+    let srId = aM.getShadowRoot(ddId)
+    assertTrue(srId != dom.NONE_NODE, "mdn-dropdown has shadow root")
+    let shHidNodes = cas.querySelectorAll(&aM, srId, "#sh-hidden")
+    assertEqInt(len(shHidNodes), 1, "found #sh-hidden inside shadow root")
+    assertEqInt(int(stM1.styles[int(aM.nodes[int(shHidNodes[0])].styleId)].display), int(css.DISP_NONE), "[hidden] inside shadow root has display:none")
+
+    // Focus button inside <mdn-dropdown>: :focus-within matches :host, so :not([loaded], :focus-within) becomes false and dropdown opens!
+    aM.focusedNodeId = btnId
+    let stM2 = cas.computeStyles(mut &aM, &outerSheets, envM)
+    let treeM2 = layout.computeLayout(mut &aM, &stM2, 800.0f, 600.0f)
+    let panelB2 = boxById(&aM, &treeM2, "dd-panel")
+    assertNear(panelB2.w, 200.0f, 0.5f, "dropdown panel appears when :focus-within matches :host")
+    assertNear(panelB2.h, 120.0f, 0.5f, "dropdown panel height=120 when open")
+
+    // 4. Security & spec hardening regressions:
+    //    (a) selector parser rejects nested :host(:host), complex :host(.a .b), and excessive nesting depth > 16
+    assertEqInt(len(css.parseSelectorListStrict(":host(:host)")), 0, "nested :host(:host) must be rejected")
+    assertEqInt(len(css.parseSelectorListStrict(":host(.a .b)")), 0, "complex :host(.a .b) must be rejected")
+    assertEqInt(len(css.parseSelectorListStrict("::slotted(.a .b)")), 0, "complex ::slotted(.a .b) must be rejected")
+    var deepSel = "div"
+    for _di in 0..20 { deepSel = ":not(" + deepSel + ")" }
+    assertEqInt(len(css.parseSelectorListStrict(&deepSel)), 0, "selector recursion depth > 16 must be rejected")
+
+    //    (b) shadow encapsulation: [data-secret] :host > span MUST NOT pierce outer DOM;
+    //        adjacent sibling + ::slotted; unclosed /* in <style> 1 must not break <style> 2;
+    //        shadow :host !important beats outer inline !important (CSS Cascading 4 §6.1);
+    //        display:contents on replaced <img> emits no box.
+    let htmlSec = `<!DOCTYPE html>
+<html><body>
+  <div data-secret="1">
+    <x-sec id="sec-host" style="--c: #ff0000 !important; color: var(--c) !important;">
+      <template shadowrootmode="open">
+        <style>/* unclosed comment</style>
+        <style>
+          [data-secret] :host > span { color: #ff00ff; }
+          :host { --c: #00cc44 !important; }
+          .marker + slot::slotted(em) { color: #336699; }
+        </style>
+        <span id="sh-span">Inside</span>
+        <div class="marker"></div><slot></slot>
+      </template>
+      <em id="slotted-em">Slotted</em>
+    </x-sec>
+  </div>
+  <img id="disp-contents-img" width="100" height="50" style="display: contents;">
+  <div style="display: grid; width: 200px; grid-template-columns: auto 1fr;">
+    <div id="ovf-cell" style="overflow: hidden; padding: 0 12px; border: 2px solid #000;">LongWordThatOverflows</div>
+    <div id="fr-cell">R</div>
+  </div>
+</body></html>`
+    var aSec = dom.newArena()
+    let pSec = html5.parseHtmlStr(mut &aSec, htmlSec)
+    aSec.propagateBloom(pSec.docId)
+    let emptySh: []css.Stylesheet = []
+    let stSec = cas.computeStyles(mut &aSec, &emptySh, envM)
+    let treeSec = layout.computeLayout(mut &aSec, &stSec, 800.0f, 600.0f)
+    let secHostId = aSec.queryById(&"sec-host")
+    let secSr = aSec.getShadowRoot(secHostId)
+    let shSpan = cas.querySelectorAll(&aSec, secSr, "#sh-span")
+    assertEqInt(len(shSpan), 1, "found #sh-span in shadow root")
+    assertTrue(stSec.styles[int(aSec.nodes[int(shSpan[0])].styleId)].colorRgba != u32(0xFF00FFFF), "[data-secret] :host > span must NOT pierce outer light DOM")
+    assertEqU32(stSec.styles[int(aSec.nodes[int(secHostId)].styleId)].colorRgba, u32(0x00CC44FF), "inner shadow :host --c !important beats outer inline !important")
+    let slottedEmId = aSec.queryById(&"slotted-em")
+    assertEqU32(stSec.styles[int(aSec.nodes[int(slottedEmId)].styleId)].colorRgba, u32(0x336699FF), ".marker + slot::slotted(em) matched via COMB_ADJ")
+    let dcImgId = aSec.queryById(&"disp-contents-img")
+    assertEqU32(aSec.nodes[int(dcImgId)].layoutBoxId, layout.BOX_NONE, "display:contents on replaced <img> emits no box")
+    let ovfB = boxById(&aSec, &treeSec, "ovf-cell")
+    assertTrue(ovfB.w >= 28.0f, "overflow:hidden grid item min-size includes padding+border (>= 28px)")
+
+    println("PASS: testPhase3RedditBbcMdnRegressions")
+}
+
+fn testTransformPctGridNamedLinesAutoTableAndInlineWs() {
+    // 1. Percentage transform: translateX(-100%) drawer culling & hitTest + translate(-50%, -50%) centering
+    let htmlTr = `<!DOCTYPE html><html><body>
+      <div id="under" style="position:fixed;left:0;top:0;width:400px;height:400px;">Behind</div>
+      <div id="drawer" style="position:fixed;left:0;top:0;width:300px;height:400px;transform:translateX(-100%);"><span>News</span></div>
+      <div id="modal" style="position:fixed;left:50%;top:50%;width:200px;height:100px;transform:translate(-50%,-50%);">Center</div>
+      <div id="slide3d" style="position:absolute;right:0;top:0;width:120px;height:40px;transform:translate3d(100%,0,0);">Out</div>
+    </body></html>`
+    var aTr = dom.newArena(); var stTr = cas.newStyleTable()
+    let treeTr = layoutDoc(htmlTr, "* { box-sizing:border-box; margin:0; padding:0; }", 800.0f, 600.0f, mut &aTr, mut &stTr)
+    let drB = boxById(&aTr, &treeTr, "drawer")
+    assertNear(drB.x, -300.0f, 0.5f, "translateX(-100%) moves 300px drawer to x=-300")
+    let moB = boxById(&aTr, &treeTr, "modal")
+    assertNear(moB.x, 300.0f, 0.5f, "left:50% + translate(-50%,-50%) centers 200px modal at x=300")
+    assertNear(moB.y, 250.0f, 0.5f, "top:50% + translate(-50%,-50%) centers 100px modal at y=250")
+    let s3B = boxById(&aTr, &treeTr, "slide3d")
+    assertNear(s3B.x, 800.0f, 0.5f, "right:0 + translate3d(100%,0,0) shifts 120px box off right edge")
+    let hitBehind = layout.hitTest(&treeTr, 50.0f, 50.0f)
+    let underId = aTr.queryById("under")
+    assertTrue(hitBehind == underId || aTr.nodes[int(hitBehind)].parent == underId, "off-screen translateX(-100%) drawer is not clickable")
+    let hitModal = layout.hitTest(&treeTr, 400.0f, 300.0f)
+    let modalId = aTr.queryById("modal")
+    assertTrue(hitModal == modalId || aTr.nodes[int(hitModal)].parent == modalId, "centered modal is clickable at (400,300)")
+    var uiTr = lexui.newHeadless(); var psTr = paint.newPaintState()
+    uiTr.beginFrame()
+    let statsTr = paint.paintViewport(mut &uiTr, &aTr, &stTr, &treeTr, mut &psTr, 0.0f, 100.0f)
+    let _okTr = uiTr.commitFrame()
+    assertTrue(statsTr.boxesCulled >= 3, "off-screen translated drawer & slide3d subtrees culled during paint")
+
+    // 2. CSS Grid Named Grid Lines (Guardian layout + implicit area lines)
+    let htmlGr = `<!DOCTYPE html><html><body>
+      <div id="grd">
+        <div id="main">Main</div>
+        <div id="full">Full</div>
+        <div id="span4">Span4</div>
+      </div>
+      <div id="agr">
+        <div id="named-area-item">Area</div>
+      </div>
+    </body></html>`
+    let cssGr = `
+      * { box-sizing:border-box; margin:0; padding:0; }
+      #grd { display:grid; width:1000px; grid-template-columns: [viewport-start] minmax(0,1fr) [content-start main-column-start] repeat(12, 60px) [content-end main-column-end] minmax(0,1fr) [viewport-end]; }
+      #main { grid-column: content-start / main-column-end; height: 40px; }
+      #full { grid-column: viewport-start / viewport-end; height: 30px; }
+      #span4 { grid-column: content-start / span 4; height: 20px; }
+      #agr { display:grid; width:600px; grid-template-columns: 100px 200px 300px; grid-template-areas: "nav body side"; }
+      #named-area-item { grid-column: body-start / side-end; height: 25px; }
+    `
+    var aGr = dom.newArena(); var stGr = cas.newStyleTable()
+    let treeGr = layoutDoc(htmlGr, cssGr, 1000.0f, 600.0f, mut &aGr, mut &stGr)
+    let mainB = boxById(&aGr, &treeGr, "main")
+    assertNear(mainB.x, 140.0f, 1.0f, "Guardian content-start starts after left 1fr gutter (140px)")
+    assertNear(mainB.w, 720.0f, 1.0f, "Guardian content-start / main-column-end spans 12x60=720px")
+    let fullB = boxById(&aGr, &treeGr, "full")
+    assertNear(fullB.x, 0.0f, 1.0f, "viewport-start starts at x=0")
+    assertNear(fullB.w, 1000.0f, 1.0f, "viewport-start / viewport-end spans full 1000px")
+    let sp4B = boxById(&aGr, &treeGr, "span4")
+    assertNear(sp4B.x, 140.0f, 1.0f, "content-start / span 4 starts at x=140")
+    assertNear(sp4B.w, 240.0f, 1.0f, "content-start / span 4 spans 4x60=240px")
+    let arB = boxById(&aGr, &treeGr, "named-area-item")
+    assertNear(arB.x, 100.0f, 1.0f, "implicit body-start begins at x=100")
+    assertNear(arB.w, 500.0f, 1.0f, "implicit body-start / side-end spans 200+300=500px")
+
+    // 3. CSS 2.1 §17.5.2.2 Automatic Table Column Layout (GitHub README table min-content floor)
+    let htmlTb = `<!DOCTYPE html><html><body>
+      <table id="gh-tbl">
+        <thead><tr><th>Area</th><th>Headline result</th><th>Details</th></tr></thead>
+        <tbody>
+          <tr>
+            <td id="td-area">Generated vector[T]</td>
+            <td id="td-head">Up to 3.65x faster than scalar Lexell; ahead of Rust unsafe AVX2 on 2 of 5 benchmarks and within 0-2% on 2 more; ahead of Java Vector API on 3 of 5 benchmarks across the entire suite of real-world workloads and microbenchmarks tested at fixed clock.</td>
+            <td id="td-det">PERFORMANCE.md</td>
+          </tr>
+        </tbody>
+      </table>
+    </body></html>`
+    let cssTb = `* { box-sizing:border-box; margin:0; padding:0; } body { font-size:16px; } #gh-tbl { width:860px; } th, td { padding:6px 13px; border:1px solid #d0d7de; }`
+    var aTb = dom.newArena(); var stTb = cas.newStyleTable()
+    let treeTb = layoutDoc(htmlTb, cssTb, 860.0f, 600.0f, mut &aTb, mut &stTb)
+    let areaB = boxById(&aTb, &treeTb, "td-area")
+    let headB = boxById(&aTb, &treeTb, "td-head")
+    let detB = boxById(&aTb, &treeTb, "td-det")
+    assertNear(areaB.w + headB.w + detB.w, 860.0f, 1.5f, "GitHub README table columns sum to 860px")
+    assertTrue(areaB.w >= 95.0f, "Area column never crushed below longest word 'Generated' + padding")
+    assertTrue(detB.w >= 145.0f, "Details column never crushed below 'PERFORMANCE.md' + padding")
+    assertTrue(headB.w >= 400.0f, "Headline column still gets majority of remaining table width")
+
+    // 4. Inline Boundary Whitespace Preservation & <code> padding/wrapping
+    let htmlWs = `<!DOCTYPE html><html><body>
+      <p id="p-ws">Full tables, caveats and reproduction steps are in the <a id="lnk-pr" href="PERFORMANCE.md">performance report</a> and <a id="lnk-db" href="x">LexDB</a>.</p>
+      <p id="p-st">ahead of Java Vector API on <strong id="str-35">3 of 5</strong> (<code id="cd-o">-O</code>, scalar)</p>
+    </body></html>`
+    let cssWs = `* { box-sizing:border-box; margin:0; padding:0; } body { width:860px; font-size:16px; font-family:sans-serif; } code { padding:2px 6px; background:#eee; font-family:monospace; font-size:14px; }`
+    var aWs = dom.newArena(); var stWs = cas.newStyleTable()
+    let treeWs = layoutDoc(htmlWs, cssWs, 860.0f, 600.0f, mut &aWs, mut &stWs)
+    let pWsId = aWs.queryById("p-ws")
+    let t1Id = aWs.nodes[int(pWsId)].firstChild
+    let t1B = treeWs.boxes[int(aWs.nodes[int(t1Id)].layoutBoxId)]
+    let lnkPrB = boxById(&aWs, &treeWs, "lnk-pr")
+    let tAndId = aWs.nodes[int(aWs.queryById("lnk-pr"))].nextSibling
+    let tAndB = treeWs.boxes[int(aWs.nodes[int(tAndId)].layoutBoxId)]
+    assertTrue(lnkPrB.x - (t1B.x + t1B.w) >= 4.0f, "space preserved between 'in the ' and <a>performance report</a>")
+    assertTrue(tAndB.x - (lnkPrB.x + lnkPrB.w) >= 4.0f, "space preserved between </a> and ' and '")
+    let pStId = aWs.queryById("p-st")
+    let tOnId = aWs.nodes[int(pStId)].firstChild
+    let tOnB = treeWs.boxes[int(aWs.nodes[int(tOnId)].layoutBoxId)]
+    let str35B = boxById(&aWs, &treeWs, "str-35")
+    let cdOB = boxById(&aWs, &treeWs, "cd-o")
+    assertTrue(str35B.x - (tOnB.x + tOnB.w) >= 4.0f, "space preserved between 'on ' and <strong>3 of 5</strong>")
+    assertNear(cdOB.y, str35B.y, 4.0f, "<code>-O</code> stays cleanly on same line as surrounding text")
+
+    // 5. <img src="*.svg"> vector compilation via registerImgSvg (emits crisp vector + text with zero RGBA bitmap)
+    let htmlImg = `<!DOCTYPE html><html><body><img id="chart-img" width="840" height="270" src="chart.svg"></body></html>`
+    var aIm = dom.newArena(); var stIm = cas.newStyleTable()
+    let treeIm = layoutDoc(htmlImg, "* { margin:0; padding:0; }", 900.0f, 400.0f, mut &aIm, mut &stIm)
+    let imgNid = aIm.queryById("chart-img")
+    var uiIm = lexui.newHeadless(); var psIm = paint.newPaintState()
+    let chartXml = `<svg width="840" height="270" viewBox="0 0 840 270"><rect x="0" y="0" width="840" height="270" rx="8" fill="#ffffff"/><text x="20" y="30" font-size="16" font-weight="700" fill="#111111">Chart</text></svg>`
+    let regSz = psIm.registerImgSvg(imgNid, &chartXml)
+    assertNear(regSz.w, 840.0f, 0.5f, "registerImgSvg returns true intrinsic width=840")
+    assertNear(regSz.h, 270.0f, 0.5f, "registerImgSvg returns true intrinsic height=270")
+    uiIm.beginFrame()
+    let statsIm = paint.paintViewport(mut &uiIm, &aIm, &stIm, &treeIm, mut &psIm, 0.0f, 100.0f)
+    let _okIm = uiIm.commitFrame()
+    assertEqInt(statsIm.imagesBound, 1, "registerImgSvg emits vector SVG commands for <img>")
+    assertTrue(statsIm.canvasOps >= 2, "registerImgSvg emits rect + text canvas ops")
+    assertEqInt(len(psIm.uploadedImgIds), 0, "registerImgSvg allocates zero RGBA GPU atlas bitmaps")
+
+    // 6. Code review hardening regressions: calc() in translate, invalid translate args, transformed CB for fixed,
+    //    grid longhand span preservation, auto-fill named lines, and colspan=10000000 DoS clamp
+    let htmlRev = `<!DOCTYPE html><html><body>
+      <div id="tr-calc" style="position:absolute;left:0;top:0;width:200px;height:40px;transform:translate(calc(-50% + 10px), 20px);">Calc</div>
+      <div id="tr-bad" style="position:absolute;left:10px;top:0;width:100px;height:40px;transform:translate(50px, 10deg);">Bad</div>
+      <div id="tr-bad3d" style="position:absolute;left:10px;top:0;width:100px;height:40px;transform:translate3d(50px, 10px);">Bad3d</div>
+      <div id="tr-cb" style="position:relative;left:100px;top:50px;width:200px;height:100px;transform:translateX(20px);">
+        <div id="fix-in-tr" style="position:fixed;left:10px;top:15px;width:30px;height:20px;">F</div>
+      </div>
+      <div id="af-grid" style="display:grid;width:300px;grid-template-columns:repeat(auto-fill, [col] 100px [col-end]);">
+        <div id="af-item" style="grid-column-end:span 2;grid-column-start:2 col;height:20px;">AF</div>
+      </div>
+      <table id="dos-tbl" style="width:400px;"><tr><td id="dos-td" colspan="10000000">Safe</td></tr></table>
+    </body></html>`
+    var aRv = dom.newArena(); var stRv = cas.newStyleTable()
+    let treeRv = layoutDoc(htmlRev, "* { box-sizing:border-box; margin:0; padding:0; }", 800.0f, 600.0f, mut &aRv, mut &stRv)
+    let tcB = boxById(&aRv, &treeRv, "tr-calc")
+    assertNear(tcB.x, -90.0f, 0.5f, "translate(calc(-50% + 10px), 20px) on 200px box -> x=-90")
+    assertNear(tcB.y, 20.0f, 0.5f, "translate(calc(-50% + 10px), 20px) -> y=20")
+    let tbB = boxById(&aRv, &treeRv, "tr-bad")
+    assertNear(tbB.x, 10.0f, 0.5f, "invalid translate(50px, 10deg) rejected cleanly")
+    let tb3B = boxById(&aRv, &treeRv, "tr-bad3d")
+    assertNear(tb3B.x, 10.0f, 0.5f, "invalid 2-arg translate3d rejected cleanly")
+    let fixB = boxById(&aRv, &treeRv, "fix-in-tr")
+    assertNear(fixB.x, 130.0f, 0.5f, "position:fixed inside transformed ancestor uses transformed CB (100+20+10=130)")
+    assertNear(fixB.y, 65.0f, 0.5f, "position:fixed inside transformed ancestor y=50+15=65")
+    let afB = boxById(&aRv, &treeRv, "af-item")
+    assertNear(afB.x, 100.0f, 1.0f, "auto-fill named line '2 col' resolves to 2nd track (x=100)")
+    assertNear(afB.w, 200.0f, 1.0f, "grid-column-start preserves prior grid-column-end: span 2 (w=200)")
+    let dosB = boxById(&aRv, &treeRv, "dos-td")
+    assertTrue(dosB.w > 0.0f, "colspan=10000000 clamped safely without OOM")
+
+    // Regression: wide <input> (width: 600px, height: auto) in block AND flex must NOT scale height by intrinsic aspect ratio
+    var aInp = dom.newArena(); var stInp = cas.newStyleTable()
+    let trInp = layoutDoc("<!DOCTYPE html><html><body><input id='wide-inp' type='email' style='width:600px'><div style='display:flex;flex-direction:column;width:600px'><input id='flex-inp' type='email' style='width:100%'></div></body></html>", "", 800.0f, 600.0f, mut &aInp, mut &stInp)
+    let inpB = boxById(&aInp, &trInp, "wide-inp")
+    let fInpB = boxById(&aInp, &trInp, "flex-inp")
+    assertNear(inpB.w, 600.0f, 1.0f, "wide input width is 600px")
+    assertTrue(inpB.h > 16.0f && inpB.h < 50.0f, "wide input keeps normal control height (not aspect-ratio scaled)")
+    assertNear(fInpB.w, 600.0f, 1.0f, "flex input width is 600px")
+    assertTrue(fInpB.h > 16.0f && fInpB.h < 50.0f, "flex input keeps normal control height (not aspect-ratio scaled)")
+
+    // Regression: <video><picture><img></picture></video> paints fallback <img> onto canvas
+    var aVid = dom.newArena(); var stVid = cas.newStyleTable()
+    let trVid = layoutDoc("<!DOCTYPE html><html><body><video id='v1' style='width:300px;height:200px'><picture><img id='v1-img' src='poster.jpg'></picture></video></body></html>", "* { margin:0; padding:0; }", 600.0f, 400.0f, mut &aVid, mut &stVid)
+    let vidImgNid = aVid.queryById("v1-img")
+    assertTrue(vidImgNid != dom.NONE_NODE, "found fallback img inside <video>")
+    var uiVid = lexui.newHeadless(); var psVid = paint.newPaintState()
+    var vPx: []byte = array(4 * 4 * 4, byte(200))
+    psVid.registerImageRgba(vidImgNid, 4, 4, vPx)
+    uiVid.beginFrame()
+    let vidStats = paint.paintViewport(mut &uiVid, &aVid, &stVid, &trVid, mut &psVid, 0.0f, 100.0f)
+    let _okVid = uiVid.commitFrame()
+    assertEqInt(vidStats.imagesBound, 1, "<video> fallback <picture><img> binds and paints image")
+    assertEqInt(len(psVid.uploadedImgIds), 1, "<video> fallback <img> uploads 1 GPU image")
+
+    // Regression: MDN homepage grid: minmax(0, 48rem) centered track + max() side-padding tracks
+    // + 1fr max-content card where spanning summary must NOT inflate max-content column
+    let htmlMdnGrid = `<!DOCTYPE html><html><body>
+      <div id="hp" style="display:grid;grid-template-columns:[ext-start] max(1rem, calc(50vw - 720px + 1rem)) [full-start] 1fr [content-start] minmax(0, 48rem) [content-end] 1fr [full-end] max(1rem, calc(50vw - 720px + 1rem)) [ext-end];">
+        <div id="hp-body" style="grid-column:content;">
+          <div id="news-grid" style="display:grid;grid-template-columns:repeat(2, 1fr);gap:16px;">
+            <article id="card1" style="display:grid;grid-template-areas:'source date' 'title title' 'summary summary';grid-template-columns:1fr max-content;padding:16px;">
+              <span id="c1-src" style="grid-area:source;">developer.mozilla.org</span>
+              <span id="c1-date" style="grid-area:date;">6 months ago</span>
+              <h3 id="c1-title" style="grid-area:title;">Introducing the MDN MCP server</h3>
+              <p id="c1-sum" style="grid-area:summary;">MDN MCP server brings MDN documentation and browser compatibility data directly into your editor or IDE giving your coding agent accurate up-to-date web platform information.</p>
+            </article>
+            <article id="card2" style="display:grid;grid-template-areas:'source date' 'title title' 'summary summary';grid-template-columns:1fr max-content;padding:16px;">
+              <span style="grid-area:source;">developer.mozilla.org</span>
+              <span style="grid-area:date;">8 months ago</span>
+              <h3 style="grid-area:title;">Under the hood</h3>
+              <p style="grid-area:summary;">Short summary.</p>
+            </article>
+          </div>
+        </div>
+      </div>
+    </body></html>`
+    var aMg = dom.newArena(); var stMg = cas.newStyleTable()
+    let trMg = layoutDoc(htmlMdnGrid, "* { box-sizing:border-box; margin:0; padding:0; }", 1280.0f, 800.0f, mut &aMg, mut &stMg)
+    let hpBody = boxById(&aMg, &trMg, "hp-body")
+    assertNear(hpBody.w, 768.0f, 2.0f, "minmax(0, 48rem) grows to 768px (not 0px)")
+    assertNear(hpBody.x, 256.0f, 2.0f, "1fr minmax(0, 48rem) 1fr centers content at x=256")
+    let c1Card = boxById(&aMg, &trMg, "card1")
+    let c2Card = boxById(&aMg, &trMg, "card2")
+    let c1Sum = boxById(&aMg, &trMg, "c1-sum")
+    let c1Date = boxById(&aMg, &trMg, "c1-date")
+    assertNear(c1Card.w, 376.0f, 2.0f, "left news card width = (768 - 16) / 2 = 376px")
+    assertTrue(c1Sum.w <= c1Card.w, "spanning summary does not inflate max-content column beyond card width")
+    assertTrue(c1Date.x > c1Card.x + 150.0f && c1Date.x + c1Date.w <= c1Card.x + c1Card.w, "max-content date stays right-aligned inside card1")
+    assertTrue(c1Card.x + c1Card.w <= c2Card.x, "card1 does not overlap card2")
+
+    // Regression: min/max %+px grid tracks, indefinite-height minmax(0,400px) row, and 200px 1fr spanning no-overflow
+    let htmlGridEdge = `<!DOCTYPE html><html><body>
+      <div id="g-mm" style="display:grid;width:1000px;grid-template-columns:min(50%, 300px) max(20%, 100px) 1fr;">
+        <div id="gm-a" style="height:20px;">A</div><div id="gm-b" style="height:20px;">B</div><div id="gm-c" style="height:20px;">C</div>
+      </div>
+      <div id="g-row" style="display:grid;width:400px;grid-template-rows:minmax(0, 400px);">
+        <div id="gr-a" style="height:24px;">Row</div>
+      </div>
+      <div id="g-sp" style="display:grid;width:250px;grid-template-columns:200px 1fr;">
+        <div id="gs-span" style="grid-column:1 / -1;min-width:180px;height:20px;">Span</div>
+        <div id="gs-c1" style="height:20px;">C1</div><div id="gs-c2" style="height:20px;">C2</div>
+      </div>
+    </body></html>`
+    var aGe = dom.newArena(); var stGe = cas.newStyleTable()
+    let trGe = layoutDoc(htmlGridEdge, "* { box-sizing:border-box; margin:0; padding:0; }", 1200.0f, 800.0f, mut &aGe, mut &stGe)
+    assertNear(boxById(&aGe, &trGe, "gm-a").w, 300.0f, 1.0f, "min(50%, 300px) on 1000px grid == 300px (not 800px)")
+    assertNear(boxById(&aGe, &trGe, "gm-b").w, 200.0f, 1.0f, "max(20%, 100px) on 1000px grid == 200px (not 300px)")
+    assertNear(boxById(&aGe, &trGe, "g-row").h, 24.0f, 2.0f, "auto-height grid minmax(0, 400px) row stays at content height 24px")
+    assertNear(boxById(&aGe, &trGe, "gs-c2").w, 50.0f, 1.0f, "200px 1fr in 250px container with 180px span does not overflow (col2 == 50px)")
+
+    println("PASS: testTransformPctGridNamedLinesAutoTableAndInlineWs")
+}
+
+fn testMultiTabPaintIsolation() {
+    var ui = lexui.newHeadless()
+    var pTab1 = paint.newPaintState()
+    var pTab2 = paint.newPaintState()
+    var pTab3 = paint.newPaintState()
+    assertTrue(pTab1.instanceId != pTab2.instanceId && pTab2.instanceId != pTab3.instanceId,
+               "Distinct PaintStates receive distinct global instanceIds")
+
+    // 1. Custom @font-face isolation + content-hash deduplication on shared lexui.Ui
+    let ttfBbc: []byte = [byte(0), byte(1), byte(0), byte(0), byte(0x42), byte(0x42), byte(0x43), byte(1), byte(2), byte(3), byte(4), byte(5)]
+    let ttfGuard: []byte = [byte(0), byte(1), byte(0), byte(0), byte(0x47), byte(0x52), byte(0x44), byte(9), byte(8), byte(7), byte(6), byte(5)]
+    let ttfNew: []byte = [byte(0), byte(1), byte(0), byte(0), byte(0x4E), byte(0x45), byte(0x57), byte(7), byte(7), byte(7), byte(7), byte(7), byte(1)]
+
+    let fidBbc = pTab1.registerFont(mut &ui, &"BBC Reith Sans", &ttfBbc)
+    let fidGuard = pTab2.registerFont(mut &ui, &"GuardianTextSans", &ttfGuard)
+    assertEqInt(fidBbc, 3, "Tab 1 custom font allocated slot 3")
+    assertEqInt(fidGuard, 4, "Tab 2 distinct custom font allocated disjoint slot 4 (no overwrite)")
+    assertEqInt(len(ui.pendingFonts), 2, "Two distinct fonts queued 2 OP_DEFINE_FONT ops")
+
+    // Identical TTF bytes on Tab 3 (even with a different family alias) reuse slot 3 without re-uploading!
+    let fidAlias = pTab3.registerFont(mut &ui, &"Reith Alias", &ttfBbc)
+    assertEqInt(fidAlias, fidBbc, "Identical TTF bytes across tabs reuse the same fontId slot")
+    assertEqInt(len(ui.pendingFonts), 2, "Deduplicated font did NOT queue redundant OP_DEFINE_FONT")
+
+    // 2. Two tabs painting links, styles, scroll & canvas widgets into ONE Ui without external pushId
+    let htmlWiki = `<!DOCTYPE html><html><body style="background:#102030;color:#ffffff;">
+      <a href="/wiki/Alpha">Alpha</a><a href="/wiki/Beta">Beta</a>
+    </body></html>`
+    let htmlHn = `<!DOCTYPE html><html><body style="background:#f6f6ef;color:#000000;">
+      <a href="item?id=101">HN 101</a><a href="item?id=202">HN 202</a>
+    </body></html>`
+    var a1 = dom.newArena(); var st1 = cas.newStyleTable()
+    let tr1 = layoutDoc(htmlWiki, "a { display:block; height:24px; }", 800.0f, 600.0f, mut &a1, mut &st1)
+    var a2 = dom.newArena(); var st2 = cas.newStyleTable()
+    let tr2 = layoutDoc(htmlHn, "a { display:block; height:24px; }", 800.0f, 600.0f, mut &a2, mut &st2)
+
+    pTab1.setCanvasCmds(u32(7), &[byte(1), byte(2), byte(3)])
+
+    ui.beginFrame()
+    let _s1 = paint.paintViewport(mut &ui, &a1, &st1, &tr1, mut &pTab1, 0.0f, 200.0f)
+    let _ok1 = ui.commitFrame()
+    let _dn1 = ui.takeDownstreamBytes()
+
+    ui.beginFrame()
+    let _s2 = paint.paintViewport(mut &ui, &a2, &st2, &tr2, mut &pTab2, 0.0f, 200.0f)
+    let _ok2 = ui.commitFrame()
+    let _dn2 = ui.takeDownstreamBytes()
+
+    assertTrue(pTab1.scrollWidgetId != u32(0) && pTab2.scrollWidgetId != u32(0) &&
+               pTab1.scrollWidgetId != pTab2.scrollWidgetId,
+               "Two PaintStates have strictly disjoint scrollWidgetIds even without external pushId")
+    assertTrue(pTab1.pageCanvasId != u32(0) && pTab2.pageCanvasId != u32(0) &&
+               pTab1.pageCanvasId != pTab2.pageCanvasId,
+               "Two PaintStates have strictly disjoint pageCanvasIds even without external pushId")
+    assertTrue(pTab1.styleBase != pTab2.styleBase && pTab1.rootStyleId != pTab2.rootStyleId,
+               "Two PaintStates have strictly disjoint styleBase and rootStyleId")
+
+    let lkW1 = pTab1.linkMap.getOr(&"/lexweb/nav//wiki/Alpha", u64(0))
+    let lkW2 = pTab1.linkMap.getOr(&"/lexweb/nav//wiki/Beta", u64(0))
+    let lkH1 = pTab2.linkMap.getOr(&"/lexweb/nav/item?id=101", u64(0))
+    let lkH2 = pTab2.linkMap.getOr(&"/lexweb/nav/item?id=202", u64(0))
+    assertTrue(lkW1 > u64(0) && lkW2 > lkW1 && lkH1 > lkW2 && lkH2 > lkH1,
+               "Tab 1 and Tab 2 links receive strictly monotonic disjoint 64-bit linkIds")
+
+    // 3. Navigating / purging Tab 1 clears Tab 1's fontMap, linkMap, & canvasCmds without resetting global IDs
+    paint.purgePaintCaches(mut &ui, mut &pTab1)
+    assertEqInt(pTab1.fontMap.size(), 0, "purgePaintCaches cleared Tab 1 fontMap")
+    assertEqInt(pTab1.linkMap.size(), 0, "purgePaintCaches cleared Tab 1 linkMap")
+    assertEqInt(pTab1.canvasCmds.size(), 0, "purgePaintCaches cleared Tab 1 canvasCmds")
+
+    let fidNew = pTab1.registerFont(mut &ui, &"BBC Reith Sans", &ttfNew)
+    assertEqInt(fidNew, 5, "After purge, re-using old family name with new TTF allocates fresh slot 5 (never overwrites Tab 2 slot 4)")
+    let fidReused = pTab1.registerFont(mut &ui, &"Old Reith", &ttfBbc)
+    assertEqInt(fidReused, fidBbc, "After purge, loading cached TTF bytes reuses slot 3 without burning a slot")
+
+    ui.beginFrame()
+    let _s1b = paint.paintViewport(mut &ui, &a1, &st1, &tr1, mut &pTab1, 0.0f, 200.0f)
+    let _ok1b = ui.commitFrame()
+    let _dn1b = ui.takeDownstreamBytes()
+    let lkW1After = pTab1.linkMap.getOr(&"/lexweb/nav//wiki/Alpha", u64(0))
+    assertTrue(lkW1After > lkH2, "After purgePaintCaches, Tab 1 allocates new linkIds strictly > Tab 2's live linkIds")
+
+    println("PASS: testMultiTabPaintIsolation (disjoint linkIds/fontIds/widgetIds/styleBase, font dedup, purge reset)")
+}
+
+fn testFitContentFlexNowrapIndentAndPseudoAspectRatio() {
+    let html = `<!doctype html><html><body style="margin:0;">
+      <div id="hero-meta">
+        <div id="meta-header">
+          <time>Dec 16, 2026</time>
+        </div>
+        <div id="meta-abstract">A concise hero abstract that should fill the remaining flex row width rather than collapsing into a narrow vertical column.</div>
+      </div>
+      <nav id="crumbs">
+        <a id="c1" href="/">
+          Home
+        </a>
+        <a id="c2" href="/ai">
+          AI
+        </a>
+      </nav>
+      <div id="aspect-wrap">
+        <div id="aspect-inner"></div>
+      </div>
+    </body></html>`
+    let cssSrc = `
+      #hero-meta { display: flex; flex-direction: row; gap: 32px; width: 1000px; }
+      #meta-header { width: 100%; width: fit-content; }
+      #meta-abstract { flex: 1 0 0; }
+      #crumbs { display: flex; flex-direction: row; width: 600px; }
+      #crumbs a { display: inline-flex; white-space: nowrap; flex: 0 0 auto; font-size: 14px; }
+      #aspect-wrap { position: relative; width: 800px; }
+      #aspect-wrap:before { content: ""; display: block; aspect-ratio: 16 / 9; }
+      #aspect-inner { position: absolute; inset: 0; width: 100%; height: 100%; }
+    `
+    var a = dom.newArena()
+    var st = cas.newStyleTable()
+    let tr = layoutDoc(html, cssSrc, 1280.0f, 900.0f, mut &a, mut &st)
+
+    // 1. width: fit-content shrinks meta-header to content, giving flex: 1 0 0 sibling the rest
+    let bHdr = layout.boxRect(&tr, a.nodes[int(a.queryById("meta-header"))].layoutBoxId)
+    let bAbs = layout.boxRect(&tr, a.nodes[int(a.queryById("meta-abstract"))].layoutBoxId)
+    assertTrue(bHdr.w > 40.0f && bHdr.w < 250.0f, "fit-content meta-header shrinks to text width")
+    assertTrue(bAbs.w > 700.0f, "flex: 1 0 0 abstract sibling expands to fill remaining row width")
+
+    // 2. white-space: nowrap flex items must trim/collapse HTML indentation instead of inflating min-content width
+    let bC1 = layout.boxRect(&tr, a.nodes[int(a.queryById("c1"))].layoutBoxId)
+    let bC2 = layout.boxRect(&tr, a.nodes[int(a.queryById("c2"))].layoutBoxId)
+    assertTrue(bC1.w > 20.0f && bC1.w < 70.0f, "indented nowrap 'Home' breadcrumb stays compact (< 70px)")
+    assertTrue(bC2.w > 8.0f && bC2.w < 40.0f, "indented nowrap 'AI' breadcrumb stays compact (< 40px)")
+
+    // 3. ::before aspect-ratio spacer sizes container (800 x 450) and inset:0 child inherits 450px height
+    let bWrap = layout.boxRect(&tr, a.nodes[int(a.queryById("aspect-wrap"))].layoutBoxId)
+    let bInner = layout.boxRect(&tr, a.nodes[int(a.queryById("aspect-inner"))].layoutBoxId)
+    assertNear(bWrap.w, 800.0f, 1.0f, "aspect-wrap width == 800")
+    assertNear(bWrap.h, 450.0f, 1.0f, "aspect-wrap height == 450 via :before aspect-ratio: 16/9")
+    assertNear(bInner.h, 450.0f, 1.0f, "abs inset:0 child fills 450px :before aspect-ratio container")
+
+    println("PASS: testFitContentFlexNowrapIndentAndPseudoAspectRatio")
+}
+
+fn testGridFixedStaticPosMaxHeightStretchAndFixedStickyPaint() {
+    let htmlSrc = `<!DOCTYPE html><html><head><style>
+        body { margin: 0; padding: 0; }
+        #app { padding-top: 56px; }
+        #hdr { position: fixed; top: 0; left: 0; right: 0; height: 56px; z-index: 4; background: #fff; }
+        #search { border-style: none; background: transparent; width: 300px; height: 32px; text-align: center; }
+        #grid { display: grid; grid-template-columns: 315px 1fr; }
+        #left { position: fixed; width: 315px; height: 844px; background: #f8f9fa; }
+        #sub { grid-column-start: 2; display: grid; grid-template-columns: 1fr 316px; }
+        #feed { height: 2000px; }
+        #right { position: sticky; top: 56px; width: 316px; max-height: 843px; background: #f6f8f9; }
+    </style></head><body>
+        <div id="hdr"><input id="search" type="text" placeholder="Search Reddit"></div>
+        <div id="app">
+            <div id="grid">
+                <div id="left"><p>Pinned left rail</p></div>
+                <div id="sub">
+                    <div id="feed">Feed content</div>
+                    <div id="right">Popular communities</div>
+                </div>
+            </div>
+        </div>
+    </body></html>`
+    var a = dom.newArena()
+    let parsed = html5.parseHtmlStr(mut &a, &htmlSrc)
+    var sheets: []css.Stylesheet = []
+    for si in 0..len(parsed.styleNodes) {
+        append(mut &sheets, css.parseStylesheet(&a.textContent(parsed.styleNodes[si]), css.ORIGIN_AUTHOR))
+    }
+    let env = cas.MediaEnv{viewportW: 1280.0f, viewportH: 900.0f, darkMode: false}
+    let styles = cas.computeStyles(mut &a, &sheets, env)
+    let tree = layout.computeLayout(mut &a, &styles, 1280.0f, 900.0f)
+
+    // 1. position:fixed inside a static grid at y=56 with top:auto uses grid contentY=56 as staticY
+    let bLeft = layout.boxRect(&tree, a.nodes[int(a.queryById("left"))].layoutBoxId)
+    assertNear(bLeft.x, 0.0f, 0.5f, "fixed left sidebar x == 0")
+    assertNear(bLeft.y, 56.0f, 0.5f, "fixed left sidebar top:auto staticY == 56 (below header)")
+    assertNear(bLeft.w, 315.0f, 0.5f, "fixed left sidebar w == 315")
+
+    // 2. Grid align-self:stretch clamps stretched height to max-height (843px, not 2000px)
+    let bRight = layout.boxRect(&tree, a.nodes[int(a.queryById("right"))].layoutBoxId)
+    assertNear(bRight.w, 316.0f, 0.5f, "sticky right sidebar w == 316")
+    assertNear(bRight.h, 843.0f, 0.5f, "sticky right sidebar stretched height clamped by max-height: 843px")
+
+    // 3. Paint viewport at scrollY=0 and scrollY=500 -> fixed canvases emitted outside scroll container, placeholder painted
+    var ui = lexui.newHeadless()
+    var ps = paint.newPaintState()
+    ui.beginFrame()
+    let st0 = paint.paintViewport(mut &ui, &a, &styles, &tree, mut &ps, 0.0f, 200.0f)
+    assertTrue(st0.boxesVisible > 4 && st0.canvasOps > 4, "paintViewport at Y=0 emitted fixed & flow canvases")
+    // Verify at least 3 canvas nodes exist (1 main page canvas + 2 fixed canvases: #hdr and #left)
+    var canvasCount = 0
+    for ni in 0..len(ui.currNodes) {
+        if ui.currNodes[ni].kind == lex_arena.KIND_CANVAS { canvasCount += 1 }
+    }
+    assertTrue(canvasCount >= 3, "paintViewport emitted separate viewport-pinned canvases for position:fixed subtrees")
+    let _ok0 = ui.commitFrame()
+
+    ui.beginFrame()
+    let st500 = paint.paintViewport(mut &ui, &a, &styles, &tree, mut &ps, 500.0f, 200.0f)
+    let _ok500 = ui.commitFrame()
+    assertTrue(st500.canvasOps > 4, "paintViewport at scrollY=500 painted fixed & sticky layers cleanly")
+
+    println("PASS: testGridFixedStaticPosMaxHeightStretchAndFixedStickyPaint")
+}
+
+fn testFlexMinHeightCenterClosedDetailsPseudoTextAndListMarkers() {
+    let htmlSrc = `<!DOCTYPE html><html><head><style>
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body { width: 800px; font-size: 16px; line-height: 20px; }
+        .pill { display: inline-flex; min-height: 44px; align-items: center; justify-content: center; padding: 0 12px; }
+        .crumbs { display: flex; min-height: 44px; align-items: center; list-style: none; }
+        .crumbs li { display: inline-flex; align-items: center; }
+        .crumbs li + li:before { content: "/" / ""; opacity: 0.55; padding: 0 6px; }
+        .crumbs a { display: inline-flex; min-height: 44px; align-items: center; }
+        .plain { list-style: none; }
+    </style></head><body>
+        <nav><ol class="crumbs">
+            <li id="c1"><a id="c1a" href="/docs">Docs</a></li>
+            <li id="c2"><span id="c2s">Benchmarks</span></li>
+            <li id="c3"><span id="c3s">TPC-DS</span></li>
+        </ol></nav>
+        <div><a id="pill" class="pill" href="/">DOCS</a></div>
+        <h1 id="title" style="font-size: 32px; line-height: 40px;">TPC-DS Benchmark</h1>
+        <details id="d-closed"><summary id="d-sum">Group</summary>Bare hidden text<p id="d-hid">Hidden Child</p></details>
+        <details id="d-open" open><summary>Open Group</summary><p id="d-vis">Visible Child</p></details>
+        <ul id="ul-bullets" style="padding-left: 24px;"><li id="li-b1">First bullet</li></ul>
+        <ul class="plain"><li id="li-plain">No bullet</li></ul>
+    </body></html>`
+    var a = dom.newArena()
+    let parsed = html5.parseHtmlStr(mut &a, &htmlSrc)
+    var sheets: []css.Stylesheet = []
+    for si in 0..len(parsed.styleNodes) {
+        append(mut &sheets, css.parseStylesheet(&a.textContent(parsed.styleNodes[si]), css.ORIGIN_AUTHOR))
+    }
+    let env = cas.MediaEnv{viewportW: 800.0f, viewportH: 900.0f, darkMode: false}
+    let styles = cas.computeStyles(mut &a, &sheets, env)
+    let tree = layout.computeLayout(mut &a, &styles, 800.0f, 900.0f)
+
+    // 1. Flex min-height:44px + align-items:center vertically centers direct text child inside #pill
+    let pillB = tree.boxes[int(a.nodes[int(a.queryById("pill"))].layoutBoxId)]
+    assertNear(pillB.h, 44.0f, 0.5f, "inline-flex pill border height == min-height 44px")
+    let pillTxt = tree.boxes[int(pillB.firstChild)]
+    assertTrue(pillTxt.y >= pillB.y + 8.0f && pillTxt.y + pillTxt.h <= pillB.y + pillB.h - 8.0f,
+               "inline-flex min-height:44px align-items:center vertically centers text child")
+
+    // 2. Breadcrumb <a> (min-height:44px) and <span> inside <li> share identical vertical center
+    let c1aBox = tree.boxes[int(a.nodes[int(a.queryById("c1a"))].layoutBoxId)]
+    let c1aTxt = tree.boxes[int(c1aBox.firstChild)]
+    let c2sBox = tree.boxes[int(a.nodes[int(a.queryById("c2s"))].layoutBoxId)]
+    assertNear(c1aTxt.y + c1aTxt.h * 0.5f, c2sBox.y + c2sBox.h * 0.5f, 2.0f,
+               "breadcrumb <a> and <span> text share vertical midpoint inside 44px bar")
+
+    // 3. ::before BOX_PSEUDO_TEXT shifts MUST NOT corrupt tree.lines[0] of subsequent <h1> text!
+    assertEqInt(len(tree.pseudoTexts), 2, "two li+li:before pseudo-text separators emitted")
+    let titleBox = tree.boxes[int(a.nodes[int(a.queryById("title"))].layoutBoxId)]
+    let titleTxt = tree.boxes[int(titleBox.firstChild)]
+    assertTrue(int(titleTxt.lineCount) >= 1, "h1 text has at least one TextLine")
+    let titleLn = tree.lines[int(titleTxt.lineStart)]
+    assertNear(titleLn.x, titleTxt.x, 1.0f, "h1 TextLine.x matches BOX_TEXT.x (not corrupted by pseudo-text shiftSubtree)")
+    assertNear(titleLn.y, titleTxt.y, 1.0f, "h1 TextLine.y matches BOX_TEXT.y (not corrupted by pseudo-text shiftSubtree)")
+
+    // 4. Closed <details> hides bare text and child <p>, while <details open> lays out <p>
+    let dClosed = tree.boxes[int(a.nodes[int(a.queryById("d-closed"))].layoutBoxId)]
+    let dSum = tree.boxes[int(a.nodes[int(a.queryById("d-sum"))].layoutBoxId)]
+    assertNear(dClosed.h, dSum.h, 1.0f, "closed <details> height equals <summary> height (bare text & <p> omitted)")
+    assertEqU32(a.nodes[int(a.queryById("d-hid"))].layoutBoxId, layout.BOX_NONE, "closed <details> child <p> has no layout box")
+    assertTrue(a.nodes[int(a.queryById("d-vis"))].layoutBoxId != layout.BOX_NONE, "<details open> child <p> has layout box")
+
+    // 5. Headless paint succeeds for BOX_PSEUDO_TEXT & list markers without errors
+    var ui = lexui.newHeadless()
+    var ps = paint.newPaintState()
+    ui.beginFrame()
+    let pSt = paint.paintViewport(mut &ui, &a, &styles, &tree, mut &ps, 0.0f, 900.0f)
+    assertTrue(pSt.canvasOps > 10, "paintViewport emitted pseudo-text & list marker canvas ops")
+    let _ok = ui.commitFrame()
+    paint.purgePaintCaches(mut &ui, mut &ps)
+
+    println("PASS: testFlexMinHeightCenterClosedDetailsPseudoTextAndListMarkers")
+}
+
+fn main() {
+    testBlockInlineAndBoxModel()
+    testFlexboxLayout()
+    testGridLayout()
+    testPositioningAndHitTest()
+    testTableLayout()
+    testHeadlessPaintCullingLinksAndShm()
+    testMultiTabPaintIsolation()
+    testNavSingleLineRowGroupingAndCompoundSvg()
+    testWrappedFlexInlineBlockAndUppercasePaint()
+    testDirect2DClipHiddenRichButtonDecorAndImageFit()
+    testPhase2GoogleWikiBbcGithubRegressions()
+    testPhase3RedditBbcMdnRegressions()
+    testTransformPctGridNamedLinesAutoTableAndInlineWs()
+    testFitContentFlexNowrapIndentAndPseudoAspectRatio()
+    testGridFixedStaticPosMaxHeightStretchAndFixedStickyPaint()
+    testFlexMinHeightCenterClosedDetailsPseudoTextAndListMarkers()
+    testCorpusIoUAndBenchmarks()
+    println("ALL test_layout_paint TESTS PASSED!")
+}

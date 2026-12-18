@@ -1,0 +1,903 @@
+// test_media_wasm: Comprehensive tests & -O benchmark for Phase 4's pure-Lexell
+// WebAssembly 1.0 MVP VM (`wasm_vm`) and sandboxed `lexweb-media` worker (`media_worker`).
+
+import "binary"
+import "io"
+import "math"
+import "os"
+import "proc"
+import "strings"
+import "time"
+import "../ipc/proto"
+import "../ipc/shm"
+import "../media/media_worker"
+import "../media/wasm_vm"
+import "../net/filter"
+import "../net/net_broker"
+
+extern "c" fn cSocket(domain: i32, ty: i32, proto: i32): i32 as "socket"
+
+const AF_INET: i32 = 2
+const SOCK_STREAM: i32 = 1
+const EPERM: int = 1
+
+fn fail(msg: &str): never {
+    println("FAIL: " + msg)
+    os.quit(1)
+}
+
+fn assertTrue(cond: bool, msg: &str) {
+    if !cond { fail(msg) }
+}
+
+fn assertEqInt(got: int, want: int, msg: &str) {
+    if got != want {
+        fail(msg + " (got " + intToStr(got) + ", want " + intToStr(want) + ")")
+    }
+}
+
+fn assertEqStr(got: &str, want: &str, msg: &str) {
+    if got != want {
+        fail(msg + " (got '" + got + "', want '" + want + "')")
+    }
+}
+
+fn assertNearFloat(got: float, want: float, tol: float, msg: &str) {
+    let diff = (got - want).abs()
+    if diff.isNaN() || diff > tol {
+        fail(msg + " (got " + got.toStr() + ", want " + want.toStr() + ")")
+    }
+}
+
+fn unwrapI32(vals: &[wasm_vm.WasmVal], msg: &str): int {
+    assertEqInt(len(vals), 1, msg + ": expected 1 result")
+    return match vals[0] {
+        wasm_vm.WasmVal.I32(v) { int(v) }
+        else { fail(msg + ": expected I32 result") }
+    }
+}
+
+fn unwrapI64(vals: &[wasm_vm.WasmVal], msg: &str): int {
+    assertEqInt(len(vals), 1, msg + ": expected 1 result")
+    return match vals[0] {
+        wasm_vm.WasmVal.I64(v) { v }
+        else { fail(msg + ": expected I64 result") }
+    }
+}
+
+fn unwrapF32(vals: &[wasm_vm.WasmVal], msg: &str): float {
+    assertEqInt(len(vals), 1, msg + ": expected 1 result")
+    return match vals[0] {
+        wasm_vm.WasmVal.F32(v) { v }
+        else { fail(msg + ": expected F32 result") }
+    }
+}
+
+fn unwrapF64(vals: &[wasm_vm.WasmVal], msg: &str): float {
+    assertEqInt(len(vals), 1, msg + ": expected 1 result")
+    return match vals[0] {
+        wasm_vm.WasmVal.F64(v) { v }
+        else { fail(msg + ": expected F64 result") }
+    }
+}
+
+// ---------------------------------------------------------------- WASM binary builder helpers
+
+fn pushUleb(dst: mut &[]byte, v: int) {
+    var n = v
+    while true {
+        let b = n & 0x7f
+        n = n >> 7
+        if n != 0 {
+            append(dst, byte(b | 0x80))
+        } else {
+            append(dst, byte(b))
+            return
+        }
+    }
+}
+
+fn pushSleb(dst: mut &[]byte, v: int) {
+    var n = v
+    while true {
+        let b = n & 0x7f
+        n = n >> 7
+        let signBit = (b & 0x40) != 0
+        if (n == 0 && !signBit) || (n == -1 && signBit) {
+            append(dst, byte(b))
+            return
+        }
+        append(dst, byte(b | 0x80))
+    }
+}
+
+fn pushBytes(dst: mut &[]byte, src: &[byte]) {
+    for i in 0..len(src) { append(dst, src[i]) }
+}
+
+fn pushStr(dst: mut &[]byte, s: &str) {
+    let bs = strToBytes(s)
+    pushUleb(dst, len(bs))
+    pushBytes(dst, &bs)
+}
+
+fn pushSection(dst: mut &[]byte, secId: int, payload: &[byte]) {
+    append(dst, byte(secId))
+    pushUleb(dst, len(payload))
+    pushBytes(dst, payload)
+}
+
+fn wasmHeader(): []byte {
+    return [byte(0x00), byte(0x61), byte(0x73), byte(0x6D), byte(0x01), byte(0x00), byte(0x00), byte(0x00)]
+}
+
+fn concatBytes(a: &[byte], b: &[byte]): []byte {
+    var out = array(len(a) + len(b), byte(0))
+    for i in 0..len(a) { out[i] = a[i] }
+    for i in 0..len(b) { out[len(a) + i] = b[i] }
+    return out
+}
+
+fn makeBox(tag: &str, payload: &[byte]): []byte {
+    var out = array(8 + len(payload), byte(0))
+    binary.setU32BE(mut &out, 0, 8 + len(payload))
+    let tb = strToBytes(tag)
+    for i in 0..4 { out[4 + i] = tb[i] }
+    for i in 0..len(payload) { out[8 + i] = payload[i] }
+    return out
+}
+
+// ---------------------------------------------------------------- WARC extraction helpers
+
+fn extractWarcAsset(warcPath: &str, suffix: &str): []byte {
+    var broker = match net_broker.newOfflineBroker(":memory:") {
+        Ok(b) { b }
+        Err(e) { fail("newOfflineBroker: " + e) }
+    }
+    let _cnt = match broker.loadWarc(warcPath) {
+        Ok(n) { n }
+        Err(e) { fail("loadWarc " + warcPath + ": " + e) }
+    }
+    let uris = broker.warcUris()
+    for i in 0..len(uris) {
+        if strings.endsWith(&uris[i], suffix) {
+            let res = match broker.fetch(&uris[i], &uris[i], filter.RES_OTHER, "GET") {
+                Ok(r) { r }
+                Err(e) { fail("broker.fetch " + uris[i] + ": " + e) }
+            }
+            return res.roBody.sliceCopy(0, res.roBody.len())
+        }
+    }
+    fail("asset '" + suffix + "' not found in " + warcPath)
+}
+
+// ---------------------------------------------------------------- Test 1: All 5 Tier-4 WARC WASM modules (V8 parity)
+
+fn verifyTier4Wasm(warcPath: &str, slug: &str, fn0: &str, fn1: &str, wantV0: int, wantV1: int, wantMem0: int) {
+    let wasmBytes = extractWarcAsset(warcPath, "/assets/module.wasm")
+    assertTrue(wasm_vm.validate(&wasmBytes), slug + ": wasm_vm.validate must return true")
+
+    var inst = match wasm_vm.instantiate(&wasmBytes) {
+        Ok(i) { i }
+        Err(e) { fail(slug + ": instantiate failed: " + e) }
+    }
+
+    let names = inst.exportNames()
+    assertEqInt(len(names), 3, slug + ": expected 3 exports")
+
+    let r0 = match inst.callExport(fn0, &[wasm_vm.WasmVal.I32(i32(1337)), wasm_vm.WasmVal.I32(i32(42))]) {
+        Ok(v) { v }
+        Err(e) { fail(slug + "." + fn0 + " failed: " + e) }
+    }
+    let v0 = unwrapI32(&r0, slug + "." + fn0)
+    assertEqInt(v0, wantV0, slug + "." + fn0 + "(1337, 42) V8 parity")
+
+    let r1 = match inst.callExport(fn1, &[wasm_vm.WasmVal.I32(i32(v0))]) {
+        Ok(v) { v }
+        Err(e) { fail(slug + "." + fn1 + " failed: " + e) }
+    }
+    let v1 = unwrapI32(&r1, slug + "." + fn1)
+    assertEqInt(v1, wantV1, slug + "." + fn1 + "(" + intToStr(v0) + ") V8 parity")
+
+    let memSlice = match inst.readMemory(0, 4) {
+        Ok(b) { b }
+        Err(e) { fail(slug + ": readMemory(0, 4) failed: " + e) }
+    }
+    let mem0 = binary.readI32LE(&memSlice, 0)
+    assertEqInt(mem0, wantMem0, slug + ": mem[0] V8 parity")
+    println("  [V8-PARITY] " + slug + ": " + fn0 + "(1337,42)=" + intToStr(v0) +
+        " " + fn1 + "=" + intToStr(v1) + " mem[0]=" + intToStr(mem0) +
+        " (" + intToStr(inst.opsUsed()) + " ops)")
+}
+
+fn testTier4CorpusWasmParity() {
+    println("[1/7] Executing all 5 Tier-4 corpus WASM modules (exact V8 parity)...")
+    verifyTier4Wasm("lexweb/corpus/warc/cloudflare-turnstile.warc", "cloudflare-turnstile",
+        "compute_token", "verify_nonce", 41737, -1313432919, 1345)
+    verifyTier4Wasm("lexweb/corpus/warc/html5-video-mse.warc", "html5-video-mse",
+        "demux_crc", "pts_rescale", 41768, -440487184, 1346)
+    verifyTier4Wasm("lexweb/corpus/warc/canvas-wasm-editor.warc", "canvas-wasm-editor",
+        "invert_rgba", "blend_pixel", 41799, -777547897, 1347)
+    verifyTier4Wasm("lexweb/corpus/warc/sqlite-wasm.warc", "sqlite-wasm",
+        "page_checksum", "btree_probe", 41830, -1677765586, 1348)
+    verifyTier4Wasm("lexweb/corpus/warc/codec-wasm-bench.warc", "codec-wasm-bench",
+        "dct_butterfly", "sad_block", 41861, 733798341, 1349)
+
+    // Validation negative checks
+    assertTrue(!wasm_vm.validate(&[byte(0), byte(1), byte(2)]), "short header rejected")
+    assertTrue(!wasm_vm.validate(&[byte(0x00), byte(0x61), byte(0x73), byte(0x6D), byte(0x02), byte(0x00), byte(0x00), byte(0x00)]), "bad version rejected")
+}
+
+// ---------------------------------------------------------------- Test 2: Control flow, recursion, br_table, call_indirect
+
+fn testControlFlowRecursionAndIndirect() {
+    println("[2/7] Testing br_table, if/else, recursion (fib), table & call_indirect...")
+    var m = wasmHeader()
+
+    // Type 0: (i32) -> i32, Type 1: (i32, i32) -> i32
+    var tSec: []byte = []
+    pushUleb(mut &tSec, 2)
+    pushBytes(mut &tSec, &[byte(0x60), byte(1), byte(0x7F), byte(1), byte(0x7F)])
+    pushBytes(mut &tSec, &[byte(0x60), byte(2), byte(0x7F), byte(0x7F), byte(1), byte(0x7F)])
+    pushSection(mut &m, 1, &tSec)
+
+    // 5 functions:
+    // fn 0: switch_case(x: i32) -> i32 via br_table (0->100, 1->200, 2->300, default->999)
+    // fn 1: fib(n: i32) -> i32 (recursive)
+    // fn 2: add(a, b) -> a + b
+    // fn 3: mul(a, b) -> a * b
+    // fn 4: dispatch(idx, a, b)? -> use dispatch(idx: i32) calling table[idx](10, 5) via call_indirect!
+    var fSec: []byte = []
+    pushUleb(mut &fSec, 5)
+    pushBytes(mut &fSec, &[byte(0), byte(0), byte(1), byte(1), byte(0)])
+    pushSection(mut &m, 3, &fSec)
+
+    // Table section: 1 funcref table min=4 max=4
+    var tblSec: []byte = []
+    pushUleb(mut &tblSec, 1)
+    pushBytes(mut &tblSec, &[byte(0x70), byte(0x01), byte(4), byte(4)])
+    pushSection(mut &m, 4, &tblSec)
+
+    // Export section
+    var eSec: []byte = []
+    pushUleb(mut &eSec, 3)
+    pushStr(mut &eSec, "switch_case"); pushBytes(mut &eSec, &[byte(0x00), byte(0)])
+    pushStr(mut &eSec, "fib"); pushBytes(mut &eSec, &[byte(0x00), byte(1)])
+    pushStr(mut &eSec, "dispatch"); pushBytes(mut &eSec, &[byte(0x00), byte(4)])
+    pushSection(mut &m, 7, &eSec)
+
+    // Element section: table[0]=fn2 (add), table[1]=fn3 (mul), table[2]=fn0 (wrong sig for type 1!)
+    var elSec: []byte = []
+    pushUleb(mut &elSec, 1)
+    pushBytes(mut &elSec, &[byte(0), byte(0x41), byte(0), byte(0x0B), byte(3), byte(2), byte(3), byte(0)])
+    pushSection(mut &m, 9, &elSec)
+
+    // Body 0: br_table inside nested blocks
+    var b0: []byte = [
+        byte(0x00),
+        byte(0x02), byte(0x7F), // block (i32) -> outer result
+        byte(0x02), byte(0x40), //   block (void) -> case default
+        byte(0x02), byte(0x40), //     block (void) -> case 2
+        byte(0x02), byte(0x40), //       block (void) -> case 1
+        byte(0x02), byte(0x40), //         block (void) -> case 0
+        byte(0x20), byte(0x00), //           local.get 0
+        byte(0x0E), byte(3), byte(0), byte(1), byte(2), byte(3), // br_table [0, 1, 2] default=3
+        byte(0x0B),             //         end case 0
+        byte(0x41), byte(0xE4), byte(0x00), // i32.const 100 (sleb128: 100 = 0x64 -> 0xE4 0x00)
+        byte(0x0C), byte(3),    //         br outer
+        byte(0x0B),             //       end case 1
+        byte(0x41), byte(0xC8), byte(0x01), // i32.const 200
+        byte(0x0C), byte(2),    //       br outer
+        byte(0x0B),             //     end case 2
+        byte(0x41), byte(0xAC), byte(0x02), // i32.const 300
+        byte(0x0C), byte(1),    //     br outer
+        byte(0x0B),             //   end default
+        byte(0x41), byte(0xE7), byte(0x07), // i32.const 999
+        byte(0x0B),             // end outer
+        byte(0x0B),             // end fn
+    ]
+
+    // Body 1: recursive fib(n)
+    var b1: []byte = [
+        byte(0x00),
+        byte(0x20), byte(0x00), // local.get 0
+        byte(0x41), byte(0x02), // i32.const 2
+        byte(0x48),             // i32.lt_s
+        byte(0x04), byte(0x7F), // if (i32)
+        byte(0x20), byte(0x00), //   local.get 0
+        byte(0x05),             // else
+        byte(0x20), byte(0x00), byte(0x41), byte(0x01), byte(0x6B), byte(0x10), byte(0x01), // fib(n-1)
+        byte(0x20), byte(0x00), byte(0x41), byte(0x02), byte(0x6B), byte(0x10), byte(0x01), // fib(n-2)
+        byte(0x6A),             // i32.add
+        byte(0x0B),             // end if
+        byte(0x0B),             // end fn
+    ]
+
+    // Body 2: add(a, b)
+    var b2: []byte = [byte(0x00), byte(0x20), byte(0x00), byte(0x20), byte(0x01), byte(0x6A), byte(0x0B)]
+    // Body 3: mul(a, b)
+    var b3: []byte = [byte(0x00), byte(0x20), byte(0x00), byte(0x20), byte(0x01), byte(0x6C), byte(0x0B)]
+    // Body 4: dispatch(idx) -> call_indirect type=1 (10, 5, idx)
+    var b4: []byte = [
+        byte(0x00),
+        byte(0x41), byte(10),
+        byte(0x41), byte(5),
+        byte(0x20), byte(0x00),
+        byte(0x11), byte(0x01), byte(0x00), // call_indirect type 1, table 0
+        byte(0x0B),
+    ]
+
+    var cSec: []byte = []
+    pushUleb(mut &cSec, 5)
+    pushUleb(mut &cSec, len(b0)); pushBytes(mut &cSec, &b0)
+    pushUleb(mut &cSec, len(b1)); pushBytes(mut &cSec, &b1)
+    pushUleb(mut &cSec, len(b2)); pushBytes(mut &cSec, &b2)
+    pushUleb(mut &cSec, len(b3)); pushBytes(mut &cSec, &b3)
+    pushUleb(mut &cSec, len(b4)); pushBytes(mut &cSec, &b4)
+    pushSection(mut &m, 10, &cSec)
+
+    var inst = match wasm_vm.instantiate(&m) {
+        Ok(i) { i }
+        Err(e) { fail("control flow instantiate: " + e) }
+    }
+
+    assertEqInt(unwrapI32(&inst.callExport("switch_case", &[wasm_vm.WasmVal.I32(i32(0))]).unwrap(), "sw0"), 100, "br_table 0")
+    assertEqInt(unwrapI32(&inst.callExport("switch_case", &[wasm_vm.WasmVal.I32(i32(1))]).unwrap(), "sw1"), 200, "br_table 1")
+    assertEqInt(unwrapI32(&inst.callExport("switch_case", &[wasm_vm.WasmVal.I32(i32(2))]).unwrap(), "sw2"), 300, "br_table 2")
+    assertEqInt(unwrapI32(&inst.callExport("switch_case", &[wasm_vm.WasmVal.I32(i32(42))]).unwrap(), "swDef"), 999, "br_table default")
+    assertEqInt(unwrapI32(&inst.callExport("switch_case", &[wasm_vm.WasmVal.I32(i32(-1))]).unwrap(), "swNeg"), 999, "br_table negative")
+
+    assertEqInt(unwrapI32(&inst.callExport("fib", &[wasm_vm.WasmVal.I32(i32(15))]).unwrap(), "fib15"), 610, "recursive fib(15)")
+
+    assertEqInt(unwrapI32(&inst.callExport("dispatch", &[wasm_vm.WasmVal.I32(i32(0))]).unwrap(), "ci0"), 15, "call_indirect add(10,5)")
+    assertEqInt(unwrapI32(&inst.callExport("dispatch", &[wasm_vm.WasmVal.I32(i32(1))]).unwrap(), "ci1"), 50, "call_indirect mul(10,5)")
+    // Type mismatch trap on table[2]
+    match inst.callExport("dispatch", &[wasm_vm.WasmVal.I32(i32(2))]) {
+        Ok(_) { fail("call_indirect type mismatch must trap") }
+        Err(_) { }
+    }
+    // Uninitialized table[3] trap
+    match inst.callExport("dispatch", &[wasm_vm.WasmVal.I32(i32(3))]) {
+        Ok(_) { fail("call_indirect uninitialized slot must trap") }
+        Err(_) { }
+    }
+}
+
+// ---------------------------------------------------------------- Test 3: Memory grow, data segment, i64/f32/f64, globals, start, host imports & fuel quota
+
+fn hostAddAndLog(inst: mut &wasm_vm.WasmInstance, args: &[wasm_vm.WasmVal]): Result[[]wasm_vm.WasmVal, str] {
+    let a = unwrapI32(&[args[0]], "host arg0")
+    let b = unwrapI32(&[args[1]], "host arg1")
+    let sum = a + b
+    var buf = array(4, byte(0))
+    binary.setU32LE(mut &buf, 0, sum)
+    let _w = try inst.writeMemory(64, &buf)
+    return Ok([wasm_vm.WasmVal.I32(i32(sum * 2))])
+}
+
+fn testMemoryNumericImportsAndFuel() {
+    println("[3/7] Testing memory.grow, data seg, i64/f32/f64, globals, start, host import & fuel quota...")
+    var m = wasmHeader()
+
+    // Types:
+    // 0: (i32, i32) -> i32  (host import)
+    // 1: () -> ()           (start fn)
+    // 2: (i32) -> i32       (grow_test, call_host)
+    // 3: (i64, i64) -> i64  (i64_ops)
+    // 4: (f64, f64) -> f64  (f64_ops)
+    // 5: (f32) -> f32       (f32_ops)
+    // 6: () -> i32          (inf_loop)
+    var tSec: []byte = []
+    pushUleb(mut &tSec, 7)
+    pushBytes(mut &tSec, &[byte(0x60), byte(2), byte(0x7F), byte(0x7F), byte(1), byte(0x7F)])
+    pushBytes(mut &tSec, &[byte(0x60), byte(0), byte(0)])
+    pushBytes(mut &tSec, &[byte(0x60), byte(1), byte(0x7F), byte(1), byte(0x7F)])
+    pushBytes(mut &tSec, &[byte(0x60), byte(2), byte(0x7E), byte(0x7E), byte(1), byte(0x7E)])
+    pushBytes(mut &tSec, &[byte(0x60), byte(2), byte(0x7C), byte(0x7C), byte(1), byte(0x7C)])
+    pushBytes(mut &tSec, &[byte(0x60), byte(1), byte(0x7D), byte(1), byte(0x7D)])
+    pushBytes(mut &tSec, &[byte(0x60), byte(0), byte(1), byte(0x7F)])
+    pushSection(mut &m, 1, &tSec)
+
+    // Import section: env.host_add -> type 0 (func index 0)
+    var impSec: []byte = []
+    pushUleb(mut &impSec, 1)
+    pushStr(mut &impSec, "env")
+    pushStr(mut &impSec, "host_add")
+    pushBytes(mut &impSec, &[byte(0x00), byte(0)])
+    pushSection(mut &m, 2, &impSec)
+
+    // Defined functions (indices 1..6):
+    // 1: start_fn (type 1)
+    // 2: grow_test (type 2)
+    // 3: call_host (type 2)
+    // 4: i64_ops (type 3)
+    // 5: f64_ops (type 4)
+    // 6: f32_ops (type 5)
+    // 7: inf_loop (type 6)
+    var fSec: []byte = []
+    pushUleb(mut &fSec, 7)
+    pushBytes(mut &fSec, &[byte(1), byte(2), byte(2), byte(3), byte(4), byte(5), byte(6)])
+    pushSection(mut &m, 3, &fSec)
+
+    // Memory: min=1, max=3
+    var memSec: []byte = []
+    pushUleb(mut &memSec, 1)
+    pushBytes(mut &memSec, &[byte(0x01), byte(1), byte(3)])
+    pushSection(mut &m, 5, &memSec)
+
+    // Global 0: mutable i32 = 10
+    var gSec: []byte = []
+    pushUleb(mut &gSec, 1)
+    pushBytes(mut &gSec, &[byte(0x7F), byte(0x01), byte(0x41), byte(10), byte(0x0B)])
+    pushSection(mut &m, 6, &gSec)
+
+    // Exports
+    var eSec: []byte = []
+    pushUleb(mut &eSec, 7)
+    pushStr(mut &eSec, "g0"); pushBytes(mut &eSec, &[byte(0x03), byte(0)])
+    pushStr(mut &eSec, "grow_test"); pushBytes(mut &eSec, &[byte(0x00), byte(2)])
+    pushStr(mut &eSec, "call_host"); pushBytes(mut &eSec, &[byte(0x00), byte(3)])
+    pushStr(mut &eSec, "i64_ops"); pushBytes(mut &eSec, &[byte(0x00), byte(4)])
+    pushStr(mut &eSec, "f64_ops"); pushBytes(mut &eSec, &[byte(0x00), byte(5)])
+    pushStr(mut &eSec, "f32_ops"); pushBytes(mut &eSec, &[byte(0x00), byte(6)])
+    pushStr(mut &eSec, "inf_loop"); pushBytes(mut &eSec, &[byte(0x00), byte(7)])
+    pushSection(mut &m, 7, &eSec)
+
+    // Start section: func 1
+    var stSec: []byte = [byte(1)]
+    pushSection(mut &m, 8, &stSec)
+
+    // Bodies:
+    // fn 1 (start): g0 = g0 + 32 -> becomes 42
+    var b1: []byte = [byte(0x00), byte(0x23), byte(0x00), byte(0x41), byte(32), byte(0x6A), byte(0x24), byte(0x00), byte(0x0B)]
+    // fn 2 (grow_test): memory.grow(delta)
+    var b2: []byte = [byte(0x00), byte(0x20), byte(0x00), byte(0x40), byte(0x00), byte(0x0B)]
+    // fn 3 (call_host): host_add(x, 7)
+    var b3: []byte = [byte(0x00), byte(0x20), byte(0x00), byte(0x41), byte(7), byte(0x10), byte(0x00), byte(0x0B)]
+    // fn 4 (i64_ops(a, b)): ((a * b) + i64.popcnt(a)) ^ i64.rotl(b, 4)
+    var b4: []byte = [
+        byte(0x00),
+        byte(0x20), byte(0x00), byte(0x20), byte(0x01), byte(0x7E), // a * b
+        byte(0x20), byte(0x00), byte(0x7B),                         // popcnt(a)
+        byte(0x7C),                                                 // +
+        byte(0x20), byte(0x01), byte(0x42), byte(4), byte(0x89),    // rotl(b, 4)
+        byte(0x85),                                                 // xor
+        byte(0x0B),
+    ]
+    // fn 5 (f64_ops(a, b)): sqrt(a * a + b * b)
+    var b5: []byte = [
+        byte(0x00),
+        byte(0x20), byte(0x00), byte(0x20), byte(0x00), byte(0xA2), // a*a
+        byte(0x20), byte(0x01), byte(0x20), byte(0x01), byte(0xA2), // b*b
+        byte(0xA0), // +
+        byte(0x9F), // sqrt
+        byte(0x0B),
+    ]
+    // fn 6 (f32_ops(x)): f32.ceil(f32.abs(x))
+    var b6: []byte = [byte(0x00), byte(0x20), byte(0x00), byte(0x8B), byte(0x8D), byte(0x0B)]
+    // fn 7 (inf_loop): loop { br 0 }
+    var b7: []byte = [byte(0x00), byte(0x03), byte(0x40), byte(0x0C), byte(0x00), byte(0x0B), byte(0x41), byte(0x00), byte(0x0B)]
+
+    var cSec: []byte = []
+    pushUleb(mut &cSec, 7)
+    pushUleb(mut &cSec, len(b1)); pushBytes(mut &cSec, &b1)
+    pushUleb(mut &cSec, len(b2)); pushBytes(mut &cSec, &b2)
+    pushUleb(mut &cSec, len(b3)); pushBytes(mut &cSec, &b3)
+    pushUleb(mut &cSec, len(b4)); pushBytes(mut &cSec, &b4)
+    pushUleb(mut &cSec, len(b5)); pushBytes(mut &cSec, &b5)
+    pushUleb(mut &cSec, len(b6)); pushBytes(mut &cSec, &b6)
+    pushUleb(mut &cSec, len(b7)); pushBytes(mut &cSec, &b7)
+    pushSection(mut &m, 10, &cSec)
+
+    // Data section: "LEXWEB" at offset 16
+    var dSec: []byte = []
+    pushUleb(mut &dSec, 1)
+    pushBytes(mut &dSec, &[byte(0), byte(0x41), byte(16), byte(0x0B)])
+    pushStr(mut &dSec, "LEXWEB")
+    pushSection(mut &m, 11, &dSec)
+
+    var imports: []wasm_vm.HostImport = []
+    append(mut &imports, wasm_vm.HostImport{module: "env", name: "host_add", handler: hostAddAndLog})
+
+    var inst = match wasm_vm.instantiateWithImports(&m, &imports) {
+        Ok(i) { i }
+        Err(e) { fail("imports instantiate: " + e) }
+    }
+
+    // Verify start function ran & mutated global 0
+    let gVal = match inst.getGlobal("g0") {
+        Ok(v) { unwrapI32(&[v], "g0") }
+        Err(e) { fail("getGlobal g0: " + e) }
+    }
+    assertEqInt(gVal, 42, "start function updated global g0 to 42")
+
+    // Verify data segment
+    let seg = inst.readMemory(16, 6).unwrap()
+    assertEqStr(&strFromBytes(&seg), "LEXWEB", "data segment initialized")
+
+    // Verify memory.grow
+    assertEqInt(inst.memorySizePages(), 1, "initial memory pages")
+    assertEqInt(unwrapI32(&inst.callExport("grow_test", &[wasm_vm.WasmVal.I32(i32(2))]).unwrap(), "grow2"), 1, "memory.grow(2) returns old size 1")
+    assertEqInt(inst.memorySizePages(), 3, "memory pages after grow")
+    assertEqInt(unwrapI32(&inst.callExport("grow_test", &[wasm_vm.WasmVal.I32(i32(1))]).unwrap(), "growFail"), -1, "memory.grow past max returns -1")
+
+    // Verify host import callback + memory write
+    let hRes = unwrapI32(&inst.callExport("call_host", &[wasm_vm.WasmVal.I32(i32(20))]).unwrap(), "host_add")
+    assertEqInt(hRes, 54, "host_add(20, 7) * 2 == 54")
+    let hMem = inst.readMemory(64, 4).unwrap()
+    assertEqInt(binary.readI32LE(&hMem, 0), 27, "host callback wrote 27 to mem[64]")
+
+    // Verify i64 ops: a=0x100000003 (popcnt=3), b=0x15 -> (a*b + 3) ^ (0x15 << 4 = 0x150)
+    let a64 = 0x100000003
+    let b64 = 0x15
+    let want64 = (a64 *% b64 +% 3) ^ 0x150
+    let got64 = unwrapI64(&inst.callExport("i64_ops", &[wasm_vm.WasmVal.I64(a64), wasm_vm.WasmVal.I64(b64)]).unwrap(), "i64_ops")
+    assertEqInt(got64, want64, "i64 arithmetic + popcnt + rotl")
+
+    // Verify f64 sqrt(3^2 + 4^2) == 5.0
+    let gotF64 = unwrapF64(&inst.callExport("f64_ops", &[wasm_vm.WasmVal.F64(3.0f), wasm_vm.WasmVal.F64(4.0f)]).unwrap(), "f64_ops")
+    assertNearFloat(gotF64, 5.0f, 1e-12f, "f64 hypot(3,4)")
+
+    // Verify f32 ceil(abs(-2.25)) == 3.0
+    let gotF32 = unwrapF32(&inst.callExport("f32_ops", &[wasm_vm.WasmVal.F32(-2.25f)]).unwrap(), "f32_ops")
+    assertNearFloat(gotF32, 3.0f, 1e-6f, "f32 ceil(abs(-2.25))")
+
+    // Verify deterministic fuel quota halts infinite loop cleanly
+    inst.setMaxOps(5000)
+    match inst.callExport("inf_loop", &[]) {
+        Ok(_) { fail("infinite loop must trap on fuel exhaustion") }
+        Err(msg) {
+            assertTrue(strings.contains(&msg, "fuel exhausted"), "fuel trap message: " + msg)
+            assertTrue(inst.opsUsed() >= 5000, "fuel ops counter tracked")
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Test 4: Tier-4 WARC fMP4 MSE + media_codecs SHARE_RO
+
+fn testFmp4AndImageToRoBuf() {
+    println("[4/7] Parsing real Tier-4 fMP4 MSE segments & decoding images into sealed SHARE_RO...")
+    let mp4Mse = extractWarcAsset("lexweb/corpus/warc/html5-video-mse.warc", "/media/init-seg0.mp4")
+    let mp4Codec = extractWarcAsset("lexweb/corpus/warc/codec-wasm-bench.warc", "/media/init-seg0.mp4")
+
+    var buf = media_worker.newMediaSourceBuffer()
+    let added1 = match buf.appendBuffer(&mp4Mse) {
+        Ok(n) { n }
+        Err(e) { fail("appendBuffer html5-video-mse: " + e) }
+    }
+    assertEqInt(added1, 1, "html5-video-mse queued 1 video frame")
+    assertEqStr(&buf.majorBrand(), "isom", "fMP4 majorBrand")
+    assertEqInt(buf.durationMs(), 1000, "fMP4 mvhd durationMs")
+    assertEqInt(buf.width(), 16, "fMP4 inferred width")
+    assertEqInt(buf.height(), 16, "fMP4 inferred height")
+    assertEqInt(buf.sequenceNumber(), 1, "fMP4 mfhd sequenceNumber")
+    assertTrue(buf.parsedBoxCount() >= 8, "parsed ftyp+moov+mvhd+mvex+trex+moof+mfhd+traf+tfhd+trun+mdat")
+
+    let optF1 = match buf.decodeNextFrame() {
+        Ok(o) { o }
+        Err(e) { fail("decodeNextFrame 1: " + e) }
+    }
+    match optF1 {
+        Some(f1) {
+            assertEqInt(f1.width, 16, "f1 width")
+            assertEqInt(f1.height, 16, "f1 height")
+            assertEqInt(f1.rgbaBuf.len(), 16 * 16 * 4, "f1 RGBA8888 byte length")
+            assertTrue(f1.rgbaBuf.isSealedRo(), "f1 RoBuf must be kernel-sealed SHARE_RO")
+            // First mdat byte for seed=47: (0*31 + 47*17) & 0xff = 799 & 0xff = 31
+            assertEqInt(int(f1.rgbaBuf.byteAt(0)), 31, "f1 deterministic pixel[0].R from mdat seed=47")
+            assertEqInt(int(f1.rgbaBuf.byteAt(3)), 255, "f1 pixel[0].A opaque")
+        }
+        None { fail("expected decoded VideoFrame 1") }
+    }
+
+    // Append second Tier-4 fMP4 segment (codec-wasm-bench, seed=50)
+    let added2 = buf.appendBuffer(&mp4Codec).unwrap()
+    assertEqInt(added2, 1, "codec-wasm-bench queued 1 video frame")
+    match buf.decodeNextFrame().unwrap() {
+        Some(f2) {
+            assertTrue(f2.rgbaBuf.isSealedRo(), "f2 sealed RO")
+            // First mdat byte for seed=50: (0*31 + 50*17) & 0xff = 850 & 0xff = 82
+            assertEqInt(int(f2.rgbaBuf.byteAt(0)), 82, "f2 deterministic pixel[0].R from mdat seed=50")
+        }
+        None { fail("expected decoded VideoFrame 2") }
+    }
+
+    // Decode real PNG, JPEG, and WebP from Tier-4 WARC into sealed SHARE_RO RoBuf
+    let pngBytes = extractWarcAsset("lexweb/corpus/warc/html5-video-mse.warc", "/assets/thumb.png")
+    let jpgBytes = extractWarcAsset("lexweb/corpus/warc/html5-video-mse.warc", "/assets/hero.jpg")
+    let webpBytes = extractWarcAsset("lexweb/corpus/warc/html5-video-mse.warc", "/assets/badge.webp")
+
+    let fPng = media_worker.decodeImageToRoBuf(&pngBytes, 512, 512).unwrap()
+    assertEqInt(fPng.width, 64, "PNG width")
+    assertEqInt(fPng.height, 48, "PNG height")
+    assertTrue(fPng.rgbaBuf.isSealedRo(), "PNG RoBuf sealed RO")
+    assertEqInt(fPng.rgbaBuf.len(), 64 * 48 * 4, "PNG RGBA byte len")
+
+    let fJpg = media_worker.decodeImageToRoBuf(&jpgBytes, 512, 512).unwrap()
+    assertEqInt(fJpg.width, 128, "JPEG width")
+    assertEqInt(fJpg.height, 96, "JPEG height")
+    assertTrue(fJpg.rgbaBuf.isSealedRo(), "JPEG RoBuf sealed RO")
+
+    let fWebp = media_worker.decodeImageToRoBuf(&webpBytes, 512, 512).unwrap()
+    assertEqInt(fWebp.width, 64, "WebP width")
+    assertEqInt(fWebp.height, 48, "WebP height")
+    assertTrue(fWebp.rgbaBuf.isSealedRo(), "WebP RoBuf sealed RO")
+
+    // Test full ISO BMFF with explicit trak/tkhd (32x24) + mdia/mdhd/hdlr + 2-sample trun + audio track
+    var tkhdBody = array(84, byte(0))
+    binary.setU32BE(mut &tkhdBody, 12, 1)         // track_id = 1
+    binary.setU32BE(mut &tkhdBody, 76, 32 << 16)  // width = 32.0
+    binary.setU32BE(mut &tkhdBody, 80, 24 << 16)  // height = 24.0
+    let tkhdBox = makeBox("tkhd", &tkhdBody)
+
+    var mdhdBody = array(24, byte(0))
+    binary.setU32BE(mut &mdhdBody, 12, 1000)      // timescale = 1000
+    binary.setU32BE(mut &mdhdBody, 16, 2000)      // duration = 2000 ms
+    let mdhdBox = makeBox("mdhd", &mdhdBody)
+
+    var hdlrVid = array(24, byte(0))
+    let videTag = strToBytes("vide")
+    for k in 0..4 { hdlrVid[8 + k] = videTag[k] }
+    let mdiaBox = makeBox("mdia", &concatBytes(&mdhdBox, &makeBox("hdlr", &hdlrVid)))
+    let trakVid = makeBox("trak", &concatBytes(&tkhdBox, &mdiaBox))
+
+    // Track 2: audio (soun)
+    var tkhdAud = array(84, byte(0))
+    binary.setU32BE(mut &tkhdAud, 12, 2)
+    var hdlrAud = array(24, byte(0))
+    let sounTag = strToBytes("soun")
+    for k in 0..4 { hdlrAud[8 + k] = sounTag[k] }
+    let trakAud = makeBox("trak", &concatBytes(&makeBox("tkhd", &tkhdAud), &makeBox("mdia", &makeBox("hdlr", &hdlrAud))))
+
+    let moovBox = makeBox("moov", &concatBytes(&trakVid, &trakAud))
+
+    // Video moof with 2 samples (trun flags = 0x300 -> sample_duration + sample_size)
+    var tfhdV = array(8, byte(0)); binary.setU32BE(mut &tfhdV, 4, 1)
+    var trunV = array(8 + 16, byte(0))
+    binary.setU32BE(mut &trunV, 0, 0x000300); binary.setU32BE(mut &trunV, 4, 2)
+    binary.setU32BE(mut &trunV, 8, 40); binary.setU32BE(mut &trunV, 12, 16)
+    binary.setU32BE(mut &trunV, 16, 40); binary.setU32BE(mut &trunV, 20, 16)
+    let moofV = makeBox("moof", &makeBox("traf", &concatBytes(&makeBox("tfhd", &tfhdV), &makeBox("trun", &trunV))))
+    var mdatVData = array(32, byte(0))
+    for k in 0..16 { mdatVData[k] = byte(10 + k) }
+    for k in 0..16 { mdatVData[16 + k] = byte(200 + k) }
+    let mdatV = makeBox("mdat", &mdatVData)
+
+    // Audio moof + mdat for track 2
+    var tfhdA = array(8, byte(0)); binary.setU32BE(mut &tfhdA, 4, 2)
+    var trunA = array(8, byte(0)); binary.setU32BE(mut &trunA, 4, 1)
+    let moofA = makeBox("moof", &makeBox("traf", &concatBytes(&makeBox("tfhd", &tfhdA), &makeBox("trun", &trunA))))
+    let mdatA = makeBox("mdat", &[byte(1), byte(2), byte(3), byte(4), byte(5), byte(6), byte(7), byte(8)])
+
+    var mse2 = media_worker.newMediaSourceBuffer()
+    let _a1 = mse2.appendBuffer(&concatBytes(&moovBox, &concatBytes(&moofV, &mdatV))).unwrap()
+    let _a2 = mse2.appendBuffer(&concatBytes(&moofA, &mdatA)).unwrap()
+    assertEqInt(mse2.width(), 32, "tkhd explicit width 32")
+    assertEqInt(mse2.height(), 24, "tkhd explicit height 24")
+    assertEqInt(mse2.durationMs(), 2000, "mdhd durationMs 2000")
+    assertEqInt(mse2.queuedFrames(), 2, "2 video frames queued from trun")
+
+    let vfA = mse2.decodeNextFrame().unwrap().unwrap()
+    let vfB = mse2.decodeNextFrame().unwrap().unwrap()
+    assertEqInt(vfA.width, 32, "vfA width")
+    assertEqInt(vfA.height, 24, "vfA height")
+    assertEqInt(vfA.ptsMs, 0, "vfA ptsMs")
+    assertEqInt(vfB.ptsMs, 40, "vfB ptsMs")
+    assertEqInt(int(vfA.rgbaBuf.byteAt(0)), 10, "vfA pixel 0 R")
+    assertEqInt(int(vfB.rgbaBuf.byteAt(0)), 200, "vfB pixel 0 R")
+
+    let aud = mse2.decodeNextAudio().unwrap().unwrap()
+    assertTrue(aud.pcmBuf.isSealedRo(), "audio chunk sealed RO")
+    assertEqInt(aud.pcmBuf.len(), 8, "audio chunk len")
+}
+
+// ---------------------------------------------------------------- Test 5: Socketpair SCM_RIGHTS roundtrip (in-process)
+
+fn testMediaWorkerIpcRoundtrip() {
+    println("[5/7] Testing media_worker IPC MSG_MEDIA_DECODE -> MSG_MEDIA_FRAME + SCM_RIGHTS...")
+    let mp4Bytes = extractWarcAsset("lexweb/corpus/warc/html5-video-mse.warc", "/media/init-seg0.mp4")
+    let pngBytes = extractWarcAsset("lexweb/corpus/warc/html5-video-mse.warc", "/assets/thumb.png")
+
+    let sp = shm.socketPair().unwrap()
+
+    let req1 = proto.Frame{
+        msgType: proto.MSG_MEDIA_DECODE,
+        reqId: u32(501),
+        payload: media_worker.encodeMediaDecodeReq(media_worker.MEDIA_KIND_FMP4, 0, 0, &mp4Bytes),
+    }
+    let req2 = proto.Frame{
+        msgType: proto.MSG_MEDIA_DECODE,
+        reqId: u32(502),
+        payload: media_worker.encodeMediaDecodeReq(media_worker.MEDIA_KIND_IMAGE, 256, 256, &pngBytes),
+    }
+    let reqStop = proto.Frame{msgType: proto.MSG_SHUTDOWN, reqId: u32(503), payload: []}
+
+    let _w1 = proto.writeFrame(sp.a, &req1).unwrap()
+    let _w2 = proto.writeFrame(sp.a, &req2).unwrap()
+    let _w3 = proto.writeFrame(sp.a, &reqStop).unwrap()
+
+    let served = media_worker.serveMediaSocketNoSandbox(sp.b).unwrap()
+    assertEqInt(served, 2, "media worker served 2 frames")
+
+    // Receive fMP4 frame + SCM_RIGHTS RoBuf
+    let rx1 = proto.readFrame(sp.a).unwrap()
+    assertEqInt(int(rx1.msgType), int(proto.MSG_MEDIA_FRAME), "rx1 msgType")
+    assertEqInt(int(rx1.reqId), 501, "rx1 reqId")
+    let meta1 = media_worker.decodeMediaFrameResp(&rx1.payload).unwrap()
+    assertEqInt(int(meta1.status), 0, "meta1 status ok")
+    assertTrue(meta1.hasRoFd, "meta1 hasRoFd")
+    assertEqInt(meta1.width, 16, "meta1 width")
+    assertEqInt(meta1.height, 16, "meta1 height")
+    let fd1 = shm.recvFd(sp.a, 16).unwrap()
+    assertEqInt(binary.readU32LE(&fd1.tag, 0), 501, "fd1 SCM_RIGHTS tag reqId")
+    let ro1 = shm.mapRoFd(fd1.fd, meta1.byteLen).unwrap()
+    assertTrue(ro1.isSealedRo(), "ro1 sealed RO across SCM_RIGHTS")
+    assertEqInt(int(ro1.byteAt(0)), 31, "ro1 pixel[0].R zero-copy match")
+
+    // Receive PNG frame + SCM_RIGHTS RoBuf
+    let rx2 = proto.readFrame(sp.a).unwrap()
+    assertEqInt(int(rx2.reqId), 502, "rx2 reqId")
+    let meta2 = media_worker.decodeMediaFrameResp(&rx2.payload).unwrap()
+    assertEqInt(int(meta2.status), 0, "meta2 status ok")
+    assertEqInt(meta2.width, 64, "meta2 PNG width")
+    assertEqInt(meta2.height, 48, "meta2 PNG height")
+    let fd2 = shm.recvFd(sp.a, 16).unwrap()
+    let ro2 = shm.mapRoFd(fd2.fd, meta2.byteLen).unwrap()
+    assertTrue(ro2.isSealedRo(), "ro2 sealed RO across SCM_RIGHTS")
+    assertEqInt(ro2.len(), 64 * 48 * 4, "ro2 RGBA size")
+
+    shm.closeFd(sp.a)
+    shm.closeFd(sp.b)
+}
+
+// ---------------------------------------------------------------- Test 6: Real seccomp sandboxed serveMediaSocket subprocess
+
+fn runMediaSandboxChild() {
+    let mp4Bytes = extractWarcAsset("lexweb/corpus/warc/html5-video-mse.warc", "/media/init-seg0.mp4")
+    let sp = shm.socketPair().unwrap()
+
+    let req1 = proto.Frame{
+        msgType: proto.MSG_MEDIA_DECODE,
+        reqId: u32(777),
+        payload: media_worker.encodeMediaDecodeReq(media_worker.MEDIA_KIND_FMP4, 0, 0, &mp4Bytes),
+    }
+    let reqStop = proto.Frame{msgType: proto.MSG_SHUTDOWN, reqId: u32(778), payload: []}
+    let _w1 = proto.writeFrame(sp.a, &req1).unwrap()
+    let _w2 = proto.writeFrame(sp.a, &reqStop).unwrap()
+
+    // Enters sandbox.enterTabSandbox(), decodes fMP4 -> seals memfd SHARE_RO -> sends SCM_RIGHTS FD!
+    let served = match media_worker.serveMediaSocket(sp.b) {
+        Ok(n) { n }
+        Err(e) { fail("sandboxed serveMediaSocket failed: " + e) }
+    }
+    assertEqInt(served, 1, "sandboxed worker served 1 frame")
+
+    // Verify sandbox is truly active: socket() must now fail with EPERM!
+    let sfd = cSocket(AF_INET, SOCK_STREAM, 0)
+    assertEqInt(int(sfd), -1, "sandboxed media worker must block socket()")
+    assertEqInt(io.lastErrno(), EPERM, "blocked socket() must return EPERM")
+
+    // Verify zero-copy SHARE_RO frame was produced & transmitted inside sandbox
+    let rx = proto.readFrame(sp.a).unwrap()
+    let meta = media_worker.decodeMediaFrameResp(&rx.payload).unwrap()
+    assertEqInt(int(meta.status), 0, "sandboxed meta status ok")
+    assertEqInt(meta.width, 16, "sandboxed frame width")
+    let rec = shm.recvFd(sp.a, 16).unwrap()
+    let ro = shm.mapRoFd(rec.fd, meta.byteLen).unwrap()
+    assertTrue(ro.isSealedRo(), "sandboxed frame RoBuf is sealed RO")
+    assertEqInt(int(ro.byteAt(0)), 31, "sandboxed pixel[0].R intact")
+
+    shm.closeFd(sp.a)
+    shm.closeFd(sp.b)
+    println("MEDIA_SANDBOX_OK")
+}
+
+fn testSandboxedMediaWorkerSubprocess() {
+    println("[6/7] Testing real sandboxed serveMediaSocket() in isolated child process...")
+    let argv = os.argv()
+    let cmd = proc.command(&argv[0], ["--media-sandbox-child"])
+    let out = match proc.output(&cmd) {
+        Ok(o) { o }
+        Err(e) { fail("spawn media sandbox child: " + e.toStr()) }
+    }
+    if !out.exit.ok() {
+        fail("media sandbox child failed (" + out.exit.toStr() + "): stdout=" + out.stdoutStr() + " stderr=" + out.stderrStr())
+    }
+    let stdout = out.stdoutStr()
+    assertTrue(strings.contains(&stdout, "MEDIA_SANDBOX_OK"), "missing MEDIA_SANDBOX_OK")
+}
+
+// ---------------------------------------------------------------- Test 7: Performance Benchmark (1,000,000-iteration tight WASM loop)
+
+fn runWasmLoopBenchmark() {
+    println("[7/7] Running -O WASM tight-loop benchmark (1,000,000 iterations)...")
+    var m = wasmHeader()
+
+    // Type 0: (i32) -> i32
+    var tSec: []byte = [byte(1), byte(0x60), byte(1), byte(0x7F), byte(1), byte(0x7F)]
+    pushSection(mut &m, 1, &tSec)
+    var fSec: []byte = [byte(1), byte(0)]
+    pushSection(mut &m, 3, &fSec)
+    var eSec: []byte = []
+    pushUleb(mut &eSec, 1)
+    pushStr(mut &eSec, "bench_loop"); pushBytes(mut &eSec, &[byte(0x00), byte(0)])
+    pushSection(mut &m, 7, &eSec)
+
+    // fn bench_loop(n: i32) -> i32:
+    //   local 1 = i (0), local 2 = acc (0)
+    //   loop:
+    //     acc = (acc + i) ^ 0x5A
+    //     i = i + 1
+    //     br_if 0 (i < n)
+    //   return acc
+    // 11 WASM instructions per iteration (11,000,000+ WASM ops total!)
+    var body: []byte = [
+        byte(0x01), byte(0x02), byte(0x7F), // 2 x i32 locals (i=1, acc=2)
+        byte(0x03), byte(0x40),             // loop
+        byte(0x20), byte(0x02),             //   local.get 2 (acc)
+        byte(0x20), byte(0x01),             //   local.get 1 (i)
+        byte(0x6A),                         //   i32.add
+        byte(0x41), byte(0xDA), byte(0x00), //   i32.const 90 (0x5A)
+        byte(0x73),                         //   i32.xor
+        byte(0x21), byte(0x02),             //   local.set 2
+        byte(0x20), byte(0x01),             //   local.get 1
+        byte(0x41), byte(0x01),             //   i32.const 1
+        byte(0x6A),                         //   i32.add
+        byte(0x22), byte(0x01),             //   local.tee 1
+        byte(0x20), byte(0x00),             //   local.get 0 (n)
+        byte(0x49),                         //   i32.lt_u
+        byte(0x0D), byte(0x00),             //   br_if 0
+        byte(0x0B),                         // end loop
+        byte(0x20), byte(0x02),             // local.get 2
+        byte(0x0B),                         // end fn
+    ]
+    var cSec: []byte = []
+    pushUleb(mut &cSec, 1)
+    pushUleb(mut &cSec, len(body))
+    pushBytes(mut &cSec, &body)
+    pushSection(mut &m, 10, &cSec)
+
+    var inst = wasm_vm.instantiate(&m).unwrap()
+    let iters = 1000000
+
+    // Reference result in native Lexell
+    var refAcc = 0
+    for i in 0..iters {
+        refAcc = (((refAcc +% i) & 0xffffffff) ^ 0x5A)
+    }
+    let wantAcc = (refAcc << 32) >> 32
+
+    inst.setMaxOps(50000000)
+    let t0 = time.monotonicNs()
+    let res = inst.callExport("bench_loop", &[wasm_vm.WasmVal.I32(i32(iters))]).unwrap()
+    let t1 = time.monotonicNs()
+
+    let gotAcc = unwrapI32(&res, "bench_loop")
+    assertEqInt(gotAcc, wantAcc, "bench_loop 1M exact arithmetic parity")
+
+    let elapsedNs = t1 - t0
+    let elapsedMs = float(elapsedNs) / 1000000.0f
+    let totalOps = inst.opsUsed()
+    let opsPerSec = if elapsedNs > 0 { float(totalOps) * 1000000000.0f / float(elapsedNs) } else { 0.0f }
+    let mopsPerSec = opsPerSec / 1000000.0f
+    println("  [BENCH] 1,000,000 iters (" + intToStr(totalOps) + " WASM ops) in " +
+        math.fixed(elapsedMs, 2) + " ms => " + math.fixed(mopsPerSec, 2) + " Mops/sec (" +
+        intToStr(int(opsPerSec)) + " ops/sec)")
+}
+
+fn main() {
+    let argv = os.argv()
+    if len(argv) >= 2 && argv[1] == "--media-sandbox-child" {
+        runMediaSandboxChild()
+        return
+    }
+
+    testTier4CorpusWasmParity()
+    testControlFlowRecursionAndIndirect()
+    testMemoryNumericImportsAndFuel()
+    testFmp4AndImageToRoBuf()
+    testMediaWorkerIpcRoundtrip()
+    testSandboxedMediaWorkerSubprocess()
+    runWasmLoopBenchmark()
+    println("ALL PHASE 4 WASM VM & MEDIA WORKER TESTS PASSED")
+}

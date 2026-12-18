@@ -1,0 +1,1773 @@
+// paint_lexui: Single-Canvas 2D GPU Display-List Emitter targeting LexUI v3 (0x4C58).
+// Emits the entire webpage LayoutTree into ONE interactive KIND_CANVAS command stream
+// inside a pixel-smooth KIND_SCROLL container, with ZERO dynamic webpage StyleDefs,
+// shared 2048x2048 GPU shelf-atlas images (OP_DEFINE_IMAGE), inline <svg>/<canvas>
+// vector commands, z-index paint ordering, overflow clip stacks, 64-bit link & node
+// hit regions, and native POS_FLAG_ABS overlays ONLY for editable form controls.
+
+import "base64"
+import "io"
+import "math"
+import "strings"
+import "time"
+import "tui_gfx"
+import "../dom/arena_dom" as dom
+import "../dom/html5"
+import "./css_parse" as css
+import "./cascade"
+import "./layout"
+import "./svg_compile"
+import "../../lexui/host/arena" as lex_arena
+import "../../lexui/host/protocol_wire"
+import "../../lexui/client/lexui"
+
+// ---------------------------------------------------------------- Constants & Public Types
+
+pub const SCROLL_ROW_PT: int = 1
+pub const NAV_ROUTE_PREFIX: str = "/lexweb/nav/"
+pub const IMG_BLOB_FMT_PNG: int = 1
+
+const PAINT_STYLE_COUNT: int = 6
+const STY_OFF_ROOT: int = 0
+const STY_OFF_INPUT: int = 1
+const STY_OFF_BTN: int = 2
+const STY_OFF_OV: int = 3
+const STY_OFF_OPT: int = 4
+const STY_OFF_CLEAR: int = 5
+
+const MAX_CANVAS_CMDS: int = 200000
+const MAX_SVG_XML_BYTES: int = 524288
+const MAX_SVG_IMG_ENTRIES: int = 128
+const MAX_SVG_IMG_TOTAL_BYTES: int = 2097152
+const MAX_SVG_RASTER_TOTAL_BYTES: int = 25165824
+const FIRST_CUSTOM_FONT_ID: int = 3
+const MAX_CUSTOM_FONT_ID: int = 249
+pub const WEB_SANS_REG_FONT_ID:  int = 250
+pub const WEB_SANS_BOLD_FONT_ID: int = 251
+pub const WEB_SANS_ITAL_FONT_ID: int = 252
+pub const WEB_SANS_BI_FONT_ID:   int = 253
+
+const FORM_OV_INPUT: int = 1
+const FORM_OV_PASSWORD: int = 2
+const FORM_OV_TEXTAREA: int = 3
+const FORM_OV_CHECKBOX: int = 4
+const FORM_OV_RADIO: int = 5
+const FORM_OV_SELECT: int = 6
+
+var gNextImageId: u32 = u32(1)
+var gNextLinkId: u64 = u64(1)
+var gNextPaintStateId: u32 = u32(1)
+
+fn allocGlobalImageId(): u32 {
+    let id = gNextImageId
+    gNextImageId = gNextImageId +% u32(1)
+    if gNextImageId == u32(0) { gNextImageId = u32(1) }
+    return id
+}
+
+fn allocGlobalLinkId(): u64 {
+    let id = gNextLinkId
+    gNextLinkId = gNextLinkId +% u64(1)
+    if gNextLinkId == u64(0) { gNextLinkId = u64(1) }
+    return id
+}
+
+fn allocGlobalPaintStateId(): u32 {
+    let id = gNextPaintStateId
+    gNextPaintStateId = gNextPaintStateId +% u32(1)
+    if gNextPaintStateId == u32(0) { gNextPaintStateId = u32(1) }
+    return id
+}
+
+pub type WebSansFontIds = value record {
+    pub regId: int
+    pub boldId: int
+    pub italId: int
+    pub biId: int
+}
+
+pub type ImageRgbaAsset = record {
+    pub nodeId: u32
+    pub wPx: int
+    pub hPx: int
+    pub rgba: []byte
+}
+
+pub type FormActions = record {
+    pub mutatedCount: int
+    pub clickedNodes: []u32
+    pub submittedFormNodes: []u32
+    pub submitterNodes: []u32
+}
+
+type FormOverlayItem = value record {
+    kind: int
+    nodeId: u32
+    boxId: u32
+    x: float
+    y: float
+    w: float
+    h: float
+    zIndex: int
+    transparent: bool
+}
+
+pub type PaintState = record {
+    pub instanceId: u32
+    pub frameGen: u64
+    pub styleBase: int
+    pub formStylesReady: bool
+    pub rootStyleId: int
+    pub canvasBgCache: u32
+    pub canvasFgCache: u32
+    pub scrollWidgetId: u32
+    pub pageCanvasId: u32
+    pub zoom: float
+    pub resetScrollPending: bool
+    pub fontMap: FastMap[str, int]
+    pub webSansRegId: int
+    pub webSansBoldId: int
+    pub webSansItalId: int
+    pub webSansBiId: int
+    pub linkMap: FastMap[str, u64]
+    pub imageRgba: FastMap[u32, ImageRgbaAsset]
+    pub uploadedImages: FastMap[u32, u32]
+    pub uploadedImgIds: []u32
+    pub svgRasterKey: FastMap[u32, int]
+    pub svgRasterBytes: int
+    pub svgRasterNodeBytes: FastMap[u32, int]
+    pub svgTextCache: FastMap[u32, svg_compile.SvgCompiled]
+    pub svgImgCompiled: FastMap[u32, svg_compile.SvgCompiled]
+    pub svgSprites: []svg_compile.ExternalSprite
+    pub svgImgCount: int
+    pub svgImgBytes: int
+    pub maskImgCache: FastMap[str, u32]
+    pub canvasCmds: FastMap[u32, []byte]
+    pub formWidgets: FastMap[u32, u32]
+    pub openSelectNodeId: u32
+    pub openSelectAnchorId: u32
+    pub selectOverlayId: u32
+}
+
+pub type PaintStats = value record {
+    pub boxesTotal: int
+    pub boxesVisible: int
+    pub boxesCulled: int
+    pub linksEmitted: int
+    pub imagesBound: int
+    pub canvasOps: int
+    pub paintNs: int
+}
+
+pub fn newPaintState(): PaintState {
+    return PaintState{
+        instanceId: allocGlobalPaintStateId(),
+        frameGen: u64(0), styleBase: -1, formStylesReady: false, rootStyleId: 0,
+        canvasBgCache: u32(0), canvasFgCache: u32(0), scrollWidgetId: u32(0), pageCanvasId: u32(0), zoom: 1.0f,
+        resetScrollPending: false, fontMap: newFastMap[str, int](),
+        webSansRegId: 0, webSansBoldId: 0, webSansItalId: 0, webSansBiId: 0,
+        linkMap: newFastMap[str, u64](),
+        imageRgba: newFastMap[u32, ImageRgbaAsset](), uploadedImages: newFastMap[u32, u32](),
+        uploadedImgIds: [], svgRasterKey: newFastMap[u32, int](), svgRasterBytes: 0, svgRasterNodeBytes: newFastMap[u32, int](),
+        svgTextCache: newFastMap[u32, svg_compile.SvgCompiled](), svgImgCompiled: newFastMap[u32, svg_compile.SvgCompiled](),
+        svgSprites: [], svgImgCount: 0, svgImgBytes: 0,
+        maskImgCache: newFastMap[str, u32](), canvasCmds: newFastMap[u32, []byte](),
+        formWidgets: newFastMap[u32, u32](),
+        openSelectNodeId: dom.NONE_NODE, openSelectAnchorId: u32(0), selectOverlayId: u32(0)
+    }
+}
+
+// ---------------------------------------------------------------- Font & Image Registration
+
+fn normalizeFontKey(raw: &str): str {
+    var s = strings.trim(raw)
+    if len(s) >= 2 {
+        let b0 = strByte(&s, 0); let b1 = strByte(&s, len(s) - 1)
+        if (b0 == '"' && b1 == '"') || (b0 == '\'' && b1 == '\'') {
+            s = strings.trim(s[1..(len(s) - 1)])
+        }
+    }
+    return strings.toLowerAscii(&s)
+}
+
+pub fn (st: mut &PaintState) enableWebSansFonts(ids: WebSansFontIds) {
+    st.webSansRegId = ids.regId; st.webSansBoldId = ids.boldId
+    st.webSansItalId = ids.italId; st.webSansBiId = ids.biId
+}
+
+fn loadFontSlot(ui: mut &lexui.Ui, slotId: int, paths: &[str], fallbackId: int): int {
+    for i in 0..len(paths) {
+        match io.read(&paths[i]) {
+            Ok(s) {
+                if len(&s) >= 12 {
+                    let bs = strToBytes(&s)
+                    ui.defineFont(slotId, &bs)
+                    return slotId
+                }
+            }
+            Err(_) {}
+        }
+    }
+    return fallbackId
+}
+
+/// Uploads the system proportional sans-serif TTF faces once per LexUI client session.
+pub fn initWebSansFonts(ui: mut &lexui.Ui): WebSansFontIds {
+    let regPaths = [
+        "/usr/share/fonts/liberation/LiberationSans-Regular.ttf", "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf", "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/noto/NotoSans-Regular.ttf", "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"
+    ]
+    let boldPaths = [
+        "/usr/share/fonts/liberation/LiberationSans-Bold.ttf", "/usr/share/fonts/liberation-sans/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf", "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/noto/NotoSans-Bold.ttf", "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf"
+    ]
+    let italPaths = [
+        "/usr/share/fonts/liberation/LiberationSans-Italic.ttf", "/usr/share/fonts/liberation-sans/LiberationSans-Italic.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans-Oblique.ttf", "/usr/share/fonts/dejavu/DejaVuSans-Oblique.ttf",
+        "/usr/share/fonts/noto/NotoSans-Italic.ttf", "/usr/share/fonts/truetype/liberation/LiberationSans-Italic.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf"
+    ]
+    let biPaths = [
+        "/usr/share/fonts/liberation/LiberationSans-BoldItalic.ttf", "/usr/share/fonts/liberation-sans/LiberationSans-BoldItalic.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans-BoldOblique.ttf", "/usr/share/fonts/dejavu/DejaVuSans-BoldOblique.ttf",
+        "/usr/share/fonts/noto/NotoSans-BoldItalic.ttf", "/usr/share/fonts/truetype/liberation/LiberationSans-BoldItalic.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-BoldOblique.ttf"
+    ]
+    let regId = loadFontSlot(ui, WEB_SANS_REG_FONT_ID, &regPaths, 0)
+    let boldId = loadFontSlot(ui, WEB_SANS_BOLD_FONT_ID, &boldPaths, regId)
+    let italId = loadFontSlot(ui, WEB_SANS_ITAL_FONT_ID, &italPaths, regId)
+    let biId = loadFontSlot(ui, WEB_SANS_BI_FONT_ID, &biPaths, boldId)
+    return WebSansFontIds{regId: regId, boldId: boldId, italId: italId, biId: biId}
+}
+
+pub fn (st: mut &PaintState) registerFont(ui: mut &lexui.Ui, familyName: &str, ttfBytes: &[byte]): int {
+    let key = normalizeFontKey(familyName)
+    if len(key) == 0 || len(ttfBytes) == 0 { return 0 }
+    match st.fontMap.find(&key) {
+        Some(existing) { return existing }
+        None {}
+    }
+    let fid = ui.defineCustomFont(FIRST_CUSTOM_FONT_ID, MAX_CUSTOM_FONT_ID, ttfBytes)
+    if fid <= 0 { return 0 }
+    st.fontMap.put(key, fid)
+    return fid
+}
+
+pub fn (st: mut &PaintState) registerImageRgba(nodeId: u32, wPx: int, hPx: int, rgba: []byte) {
+    if wPx <= 0 || hPx <= 0 || len(rgba) < wPx * hPx * 4 { return }
+    st.imageRgba.put(nodeId, ImageRgbaAsset{nodeId: nodeId, wPx: wPx, hPx: hPx, rgba: rgba})
+}
+
+pub fn (st: mut &PaintState) registerImageBlob(nodeId: u32, _wPx: int, _hPx: int, pngData: []byte) {
+    match tui_gfx.decodePng(&pngData) {
+        Ok(imgVal) {
+            var img = imgVal
+            if img.w > 0 && img.h > 0 && len(img.rgba) >= img.w * img.h * 4 {
+                st.registerImageRgba(nodeId, img.w, img.h, replace(mut &img.rgba, []))
+            }
+        }
+        Err(_) {}
+    }
+}
+
+pub fn (st: mut &PaintState) registerImgSvg(nodeId: u32, svgXml: &str): svg_compile.SvgSize {
+    let oldBytes = match st.svgImgCompiled.find(&nodeId) { Some(prev) { len(prev.cmds) } None { -1 } }
+    if len(svgXml) == 0 || len(svgXml) > MAX_SVG_XML_BYTES {
+        if oldBytes >= 0 {
+            st.svgImgBytes = max(0, st.svgImgBytes - oldBytes)
+            st.svgImgCompiled.put(nodeId, svg_compile.SvgCompiled{logicalW: 0.0f, logicalH: 0.0f, cmds: [], ops: 0})
+        }
+        return svg_compile.SvgSize{w: 0.0f, h: 0.0f}
+    }
+    var tmpDom = dom.newArena()
+    let _p = html5.parseHtmlStr(mut &tmpDom, svgXml)
+    let svgNid = findFirstSvgNode(&tmpDom)
+    if svgNid == dom.NONE_NODE { return svg_compile.SvgSize{w: 0.0f, h: 0.0f} }
+    let sz = svg_compile.svgIntrinsicSize(&tmpDom, svgNid)
+    let comp = svg_compile.compileSvgSubtree(&tmpDom, svgNid, u32(0x111111FF), 1.0f, sz.w, sz.h)
+    let newBytes = len(comp.cmds)
+    if comp.ops <= 0 || newBytes == 0 {
+        if oldBytes >= 0 {
+            st.svgImgBytes = max(0, st.svgImgBytes - oldBytes)
+            st.svgImgCompiled.put(nodeId, svg_compile.SvgCompiled{logicalW: 0.0f, logicalH: 0.0f, cmds: [], ops: 0})
+        }
+        return sz
+    }
+    let prevB = if oldBytes >= 0 { oldBytes } else { 0 }
+    if (oldBytes < 0 && st.svgImgCount >= MAX_SVG_IMG_ENTRIES) || (st.svgImgBytes - prevB + newBytes > MAX_SVG_IMG_TOTAL_BYTES) {
+        return sz
+    }
+    if oldBytes < 0 { st.svgImgCount += 1 }
+    st.svgImgBytes = st.svgImgBytes - prevB + newBytes
+    st.svgImgCompiled.put(nodeId, comp)
+    return sz
+}
+
+pub fn (st: mut &PaintState) registerSvgSpriteXml(spriteUrl: &str, svgXml: &str): bool {
+    if len(svgXml) == 0 || len(svgXml) > MAX_SVG_XML_BYTES || len(st.svgSprites) >= 8 { return false }
+    for i in 0..len(st.svgSprites) {
+        if st.svgSprites[i].url == spriteUrl { return true }
+    }
+    var tmpDom = dom.newArena()
+    let _p = html5.parseHtmlStr(mut &tmpDom, svgXml)
+    let sp = svg_compile.newExternalSprite(spriteUrl, tmpDom)
+    if sp.idMap.size() == 0 { return false }
+    append(mut &st.svgSprites, sp)
+    // Invalidate prior SVG raster cache entries so <svg><use href="...#id"> re-renders with the loaded sprite
+    st.svgRasterKey = newFastMap[u32, int]()
+    return true
+}
+
+pub fn (st: mut &PaintState) setCanvasCmds(nodeId: u32, cmds: &[byte]) {
+    var cp: []byte = withCapacity(len(cmds))
+    for i in 0..len(cmds) { append(mut &cp, cmds[i]) }
+    st.canvasCmds.put(nodeId, cp)
+}
+
+// ---------------------------------------------------------------- Color, Geometry, & Fixed Styles
+
+/// Converts CSS packed RGBA (0xRRGGBBAA) to LexUI arena RGBA (0xAABBGGRR), applying opacity.
+pub fn cssRgbaToLexui(c: u32, opacity: float): u32 {
+    if c == u32(0) { return u32(0) }
+    var a = int(c & u32(0xFF))
+    if opacity < 1.0f {
+        let clamped = if opacity < 0.0f { 0.0f } else { opacity }
+        a = int(float(a) * clamped + 0.5f)
+    }
+    if a <= 0 { return u32(0) }
+    return lex_arena.rgbaColor(int((c >> 24) & u32(0xFF)), int((c >> 16) & u32(0xFF)), int((c >> 8) & u32(0xFF)), a)
+}
+
+fn clampPt(v: float): int { let i = int(v + 0.5f); return max(0, min(65000, i)) }
+fn clampBorderPt(v: float): int { return if v <= 0.0f { 0 } else { max(1, min(32, int(v + 0.5f))) } }
+fn clampZIndex(z: i32): int { return max(-32767, min(32767, int(z))) }
+fn clampFontSizePt(px: float): int { return max(8, min(96, int(px + 0.5f))) }
+
+fn imageFitFromCss(objFit: byte): int {
+    if objFit == css.OBJ_FIT_COVER { return lexui.IMG_FIT_COVER }
+    if objFit == css.OBJ_FIT_CONTAIN || objFit == css.OBJ_FIT_SCALE_DOWN { return lexui.IMG_FIT_CONTAIN }
+    return lexui.IMG_FIT_FILL
+}
+
+fn resolveFontId(styles: &cascade.StyleTable, cssStyleId: u16, st: &cascade.ComputedStyle, state: &PaintState): int {
+    let primary = normalizeFontKey(&cascade.fontFamilyPrimaryName(styles, cssStyleId))
+    var famId = match state.fontMap.find(&primary) {
+        Some(fid) { fid }
+        None { cascade.fontFamilyGeneric(styles, cssStyleId) }
+    }
+    if famId == lex_arena.FONT_FAMILY_SANS {
+        if st.fontWeight >= u16(600) && st.fontItalic && state.webSansBiId > 0 { famId = state.webSansBiId }
+        else if st.fontWeight >= u16(600) && state.webSansBoldId > 0 { famId = state.webSansBoldId }
+        else if st.fontItalic && state.webSansItalId > 0 { famId = state.webSansItalId }
+        else if state.webSansRegId > 0 { famId = state.webSansRegId }
+    }
+    return famId
+}
+
+fn textFontFlags(st: &cascade.ComputedStyle): int {
+    var fl = 0
+    if st.fontWeight >= u16(600) { fl = fl | lex_arena.STYLE_BOLD }
+    if st.fontItalic { fl = fl | lex_arena.STYLE_ITALIC }
+    if st.textDeco == css.DECO_UNDERLINE { fl = fl | lex_arena.STYLE_UNDERLINE }
+    if st.textDeco == css.DECO_LINE_THROUGH { fl = fl | lex_arena.STYLE_STRIKE }
+    return fl
+}
+
+fn ensureFixedPaintStyles(ui: mut &lexui.Ui, state: mut &PaintState) {
+    if state.styleBase < 0 {
+        state.styleBase = ui.allocStyleRange(PAINT_STYLE_COUNT)
+        state.rootStyleId = state.styleBase + STY_OFF_ROOT
+    }
+    if state.formStylesReady { return }
+    state.formStylesReady = true
+    let w = lex_arena.rgbaColor(255, 255, 255, 255)
+    let fg = lex_arena.rgbaColor(17, 17, 17, 255)
+    let brd = lex_arena.rgbaColor(142, 149, 160, 255)
+    ui.defineStyle(state.styleBase + STY_OFF_INPUT, lex_arena.StyleDef{
+        bgRgba: w, fgRgba: fg, borderRgba: brd, hoverBgRgba: u32(0), activeBgRgba: lex_arena.rgbaColor(11, 87, 208, 255),
+        radiusPt: 4, borderPt: 1, fontSizePt: 13, fontFlags: 0
+    })
+    ui.defineStyle(state.styleBase + STY_OFF_BTN, lex_arena.StyleDef{
+        bgRgba: lex_arena.rgbaColor(240, 242, 245, 255), fgRgba: fg, borderRgba: brd,
+        hoverBgRgba: lex_arena.rgbaColor(228, 231, 235, 255), activeBgRgba: lex_arena.rgbaColor(210, 215, 221, 255),
+        radiusPt: 4, borderPt: 1, fontSizePt: 13, fontFlags: 0
+    })
+    ui.defineStyle(state.styleBase + STY_OFF_OV, lex_arena.StyleDef{
+        bgRgba: w, fgRgba: fg, borderRgba: brd, hoverBgRgba: u32(0), activeBgRgba: u32(0),
+        radiusPt: 4, borderPt: 1, fontSizePt: 13, fontFlags: 0
+    })
+    ui.defineStyle(state.styleBase + STY_OFF_OPT, lex_arena.StyleDef{
+        bgRgba: u32(0), fgRgba: fg, borderRgba: u32(0),
+        hoverBgRgba: lex_arena.rgbaColor(232, 240, 254, 255), activeBgRgba: lex_arena.rgbaColor(210, 227, 252, 255),
+        radiusPt: 3, borderPt: 0, fontSizePt: 13, fontFlags: 0
+    })
+    ui.defineStyle(state.styleBase + STY_OFF_CLEAR, lex_arena.StyleDef{
+        bgRgba: u32(0), fgRgba: fg, borderRgba: u32(0), hoverBgRgba: u32(0), activeBgRgba: u32(0),
+        radiusPt: 0, borderPt: 0, fontSizePt: 14, fontFlags: 0
+    })
+}
+
+/// Resolves CSS root canvas background (html -> body propagation -> #FFFFFF fallback).
+fn resolveCanvasStyle(
+    ui: mut &lexui.Ui, a: &dom.DomArena, styles: &cascade.StyleTable,
+    tree: &layout.LayoutTree, state: mut &PaintState
+): int {
+    ensureFixedPaintStyles(ui, state)
+    var cssBg = u32(0); var cssFg = u32(0); var opacity = 1.0f
+    if tree.rootBox != layout.BOX_NONE && int(tree.rootBox) < len(tree.boxes) {
+        let rootStyId = int(tree.boxes[int(tree.rootBox)].styleId)
+        if rootStyId < len(styles.styles) {
+            let rs = &styles.styles[rootStyId]
+            cssBg = rs.bgRgba; cssFg = rs.colorRgba; opacity = rs.opacity
+        }
+    }
+    if (cssBg & u32(0xFF)) == u32(0) {
+        for ni in 1..len(a.nodes) {
+            if a.nodes[ni].tagOrKind == dom.TAG_BODY {
+                let bSid = int(a.nodes[ni].styleId)
+                if bSid < len(styles.styles) {
+                    let bs = &styles.styles[bSid]
+                    if (bs.bgRgba & u32(0xFF)) != u32(0) { cssBg = bs.bgRgba; opacity = bs.opacity }
+                    if cssFg == u32(0) && bs.colorRgba != u32(0) { cssFg = bs.colorRgba }
+                }
+                break
+            }
+        }
+    }
+    if (cssBg & u32(0xFF)) == u32(0) { cssBg = u32(0xFFFFFFFF) }
+    if (cssFg & u32(0xFF)) == u32(0) { cssFg = u32(0x111111FF) }
+
+    let lexBg = cssRgbaToLexui(cssBg, opacity)
+    var lexFg = cssRgbaToLexui(cssFg, 1.0f)
+    if lexFg == u32(0) { lexFg = lex_arena.rgbaColor(17, 17, 17, 255) }
+    let rootId = state.styleBase + STY_OFF_ROOT
+    if lexBg != state.canvasBgCache || lexFg != state.canvasFgCache {
+        ui.defineStyle(rootId, lex_arena.StyleDef{
+            bgRgba: lexBg, fgRgba: lexFg, borderRgba: u32(0), hoverBgRgba: u32(0), activeBgRgba: u32(0),
+            radiusPt: 0, borderPt: 0, fontSizePt: 14, fontFlags: 0
+        })
+        state.canvasBgCache = lexBg; state.canvasFgCache = lexFg
+    }
+    state.rootStyleId = rootId
+    return rootId
+}
+
+// ---------------------------------------------------------------- Sub-Canvas Inline Transformer (<svg> / <canvas>)
+
+fn rdU8(b: &[byte], p: mut &int): int { if p >= len(b) { return -1 }; let v = int(b[p]); p += 1; return v }
+fn rdU16(b: &[byte], p: mut &int): int {
+    if p + 1 >= len(b) { return -1 }
+    let v = int(b[p]) | (int(b[p + 1]) << 8); p += 2; return v
+}
+fn rdU32(b: &[byte], p: mut &int): u32 {
+    if p + 3 >= len(b) { return u32(0) }
+    let v = u32(int(b[p]) | (int(b[p + 1]) << 8) | (int(b[p + 2]) << 16) | (int(b[p + 3]) << 24))
+    p += 4; return v
+}
+fn rdF32(b: &[byte], p: mut &int): float {
+    let u = int(rdU32(b, p))
+    return math.fromBits32(i32(if u >= 2147483648 { u - 4294967296 } else { u }))
+}
+fn wrU8(b: mut &[]byte, v: int) { append(b, byte(v & 0xFF)) }
+fn wrU16(b: mut &[]byte, v: int) { append(b, byte(v & 0xFF)); append(b, byte((v >> 8) & 0xFF)) }
+fn wrU32(b: mut &[]byte, v: u32) {
+    let x = int(v)
+    append(b, byte(x & 0xFF)); append(b, byte((x >> 8) & 0xFF))
+    append(b, byte((x >> 16) & 0xFF)); append(b, byte((x >> 24) & 0xFF))
+}
+fn wrF32(b: mut &[]byte, v: float) { wrU32(b, u32(int(math.bitsOf32(v)) & 0xFFFFFFFF)) }
+
+fn modAlphaLexui(rgba: u32, op: float): u32 {
+    if op >= 0.999f || rgba == u32(0) { return rgba }
+    let cl = if op <= 0.0f { 0.0f } else { op }
+    let a = max(0, min(255, int(float(int((rgba >> 24) & u32(0xFF))) * cl + 0.5f)))
+    return (rgba & u32(0x00FFFFFF)) | (u32(a) << 24)
+}
+
+/// Transforms and inlines a local-space `<svg>` or `<canvas>` command stream directly
+/// into the single page canvas display list, clipped to `(ox, oy, dstW, dstH)`.
+fn appendSubCanvasCmds(
+    dst: mut &[]byte, src: &[byte], ox: float, oy: float, dstW: float, dstH: float,
+    logW: float, logH: float, fitMode: int, opacity: float, cmdCount: mut &int
+): int {
+    if len(src) == 0 || dstW <= 0.0f || dstH <= 0.0f || cmdCount >= MAX_CANVAS_CMDS { return 0 }
+    let sx0 = if logW > 0.0f { dstW / logW } else { 1.0f }
+    let sy0 = if logH > 0.0f { dstH / logH } else { 1.0f }
+    var sx = sx0; var sy = sy0; var bx0 = ox; var by0 = oy
+    if (fitMode == lexui.IMG_FIT_CONTAIN || fitMode == lexui.IMG_FIT_COVER) && logW > 0.0f && logH > 0.0f {
+        let fitSc = if fitMode == lexui.IMG_FIT_COVER { max(sx0, sy0) } else { min(sx0, sy0) }
+        sx = fitSc; sy = fitSc
+        bx0 = ox + (dstW - logW * fitSc) * 0.5f
+        by0 = oy + (dstH - logH * fitSc) * 0.5f
+    }
+    let sMin = if sx < sy { sx } else { sy }
+
+    lexui.canvasPushClip(dst, ox, oy, dstW, dstH)
+    cmdCount += 1
+    var p = 0; var ops = 0
+    while p < len(src) && cmdCount < MAX_CANVAS_CMDS {
+        let op = rdU8(src, mut &p)
+        if op < 0 { break }
+        if op == lex_arena.CANVAS_CMD_STROKE_POLYLINE {
+            if p + 10 > len(src) { break }
+            let rgba = modAlphaLexui(rdU32(src, mut &p), opacity); let wid = rdF32(src, mut &p) * sMin; let cnt = rdU16(src, mut &p)
+            if cnt < 2 || p + cnt * 8 > len(src) { break }
+            wrU8(dst, op); wrU32(dst, rgba); wrF32(dst, wid); wrU16(dst, cnt)
+            for _i in 0..cnt { wrF32(dst, bx0 + rdF32(src, mut &p) * sx); wrF32(dst, by0 + rdF32(src, mut &p) * sy) }
+        } else if op == lex_arena.CANVAS_CMD_FILL_RECTS {
+            let cnt = rdU16(src, mut &p)
+            if cnt < 0 || p + cnt * 24 > len(src) { break }
+            wrU8(dst, op); wrU16(dst, cnt)
+            for _i in 0..cnt {
+                wrF32(dst, bx0 + rdF32(src, mut &p) * sx); wrF32(dst, by0 + rdF32(src, mut &p) * sy)
+                wrF32(dst, rdF32(src, mut &p) * sx); wrF32(dst, rdF32(src, mut &p) * sy)
+                wrF32(dst, rdF32(src, mut &p) * sMin); wrU32(dst, modAlphaLexui(rdU32(src, mut &p), opacity))
+            }
+        } else if op == lex_arena.CANVAS_CMD_STROKE_SEGMENTS {
+            if p + 10 > len(src) { break }
+            let rgba = modAlphaLexui(rdU32(src, mut &p), opacity); let wid = rdF32(src, mut &p) * sMin; let cnt = rdU16(src, mut &p)
+            if cnt < 0 || p + cnt * 16 > len(src) { break }
+            wrU8(dst, op); wrU32(dst, rgba); wrF32(dst, wid); wrU16(dst, cnt)
+            for _i in 0..cnt {
+                wrF32(dst, bx0 + rdF32(src, mut &p) * sx); wrF32(dst, by0 + rdF32(src, mut &p) * sy)
+                wrF32(dst, bx0 + rdF32(src, mut &p) * sx); wrF32(dst, by0 + rdF32(src, mut &p) * sy)
+            }
+        } else if op == lex_arena.CANVAS_CMD_FILL_POLYGON {
+            if p + 6 > len(src) { break }
+            let rgba = modAlphaLexui(rdU32(src, mut &p), opacity); let cnt = rdU16(src, mut &p)
+            if cnt < 0 || p + cnt * 8 > len(src) { break }
+            wrU8(dst, op); wrU32(dst, rgba); wrU16(dst, cnt)
+            for _i in 0..cnt { wrF32(dst, bx0 + rdF32(src, mut &p) * sx); wrF32(dst, by0 + rdF32(src, mut &p) * sy) }
+        } else if op == lex_arena.CANVAS_CMD_DRAW_CIRCLES {
+            let cnt = rdU16(src, mut &p)
+            if cnt < 0 || p + cnt * 24 > len(src) { break }
+            wrU8(dst, op); wrU16(dst, cnt)
+            for _i in 0..cnt {
+                wrF32(dst, bx0 + rdF32(src, mut &p) * sx); wrF32(dst, by0 + rdF32(src, mut &p) * sy)
+                wrF32(dst, rdF32(src, mut &p) * sMin); wrF32(dst, rdF32(src, mut &p) * sMin)
+                wrU32(dst, modAlphaLexui(rdU32(src, mut &p), opacity)); wrU32(dst, modAlphaLexui(rdU32(src, mut &p), opacity))
+            }
+        } else if op == lex_arena.CANVAS_CMD_DRAW_TEXT {
+            if p + 16 > len(src) { break }
+            let tx = bx0 + rdF32(src, mut &p) * sx; let ty = by0 + rdF32(src, mut &p) * sy
+            let alignB = rdU8(src, mut &p)
+            let szPt = max(6, min(255, int(float(max(1, rdU8(src, mut &p))) * sMin + 0.5f)))
+            let rgba = modAlphaLexui(rdU32(src, mut &p), opacity); let nlen = rdU16(src, mut &p)
+            if nlen < 0 || p + nlen > len(src) { break }
+            wrU8(dst, op); wrF32(dst, tx); wrF32(dst, ty); wrU8(dst, alignB); wrU8(dst, szPt); wrU32(dst, rgba); wrU16(dst, nlen)
+            for k in 0..nlen { append(dst, src[p + k]) }
+            p += nlen
+        } else {
+            break
+        }
+        ops += 1; cmdCount += 1
+    }
+    lexui.canvasPopClip(dst)
+    cmdCount += 1
+    return ops
+}
+
+// ---------------------------------------------------------------- Links, Text Formatting, & Image Upload
+
+fn routeLinkTarget(href: &str): str {
+    return if strings.indexOf(href, NAV_ROUTE_PREFIX, 0) == 0 { href.clone() } else { NAV_ROUTE_PREFIX + href.clone() }
+}
+
+fn allocLinkId(ui: mut &lexui.Ui, state: mut &PaintState, href: &str, stats: mut &PaintStats): u64 {
+    let route = routeLinkTarget(href)
+    match state.linkMap.find(&route) {
+        Some(existing) { return existing }
+        None {}
+    }
+    let lid = allocGlobalLinkId()
+    ui.defineLink64(lid, &route)
+    state.linkMap.put(route, lid)
+    stats.linksEmitted += 1
+    return lid
+}
+
+fn hasLoadedImgAsset(state: &PaintState, nid: u32): bool {
+    return state.svgImgCompiled.has(&nid) || state.uploadedImages.has(&nid) || state.imageRgba.has(&nid)
+}
+
+fn findVideoFallbackImg(a: &dom.DomArena, state: &PaintState, videoNodeId: u32): u32 {
+    if videoNodeId == dom.NONE_NODE || int(videoNodeId) >= len(a.nodes) { return dom.NONE_NODE }
+    var queue: []u32 = [videoNodeId]
+    var head = 0
+    var fallback = dom.NONE_NODE
+    while head < len(queue) && head < 32 {
+        let cur = queue[head]
+        head += 1
+        var ch = a.nodes[int(cur)].firstChild
+        while ch != dom.NONE_NODE && int(ch) < len(a.nodes) {
+            let tk = a.nodes[int(ch)].tagOrKind
+            if tk == dom.TAG_IMG {
+                if hasLoadedImgAsset(state, ch) { return ch }
+                if fallback == dom.NONE_NODE { fallback = ch }
+            } else if tk >= dom.TAG_FIRST && tk != dom.TAG_SOURCE && tk != dom.TAG_TRACK && len(queue) < 64 {
+                append(mut &queue, ch)
+            }
+            ch = a.nodes[int(ch)].nextSibling
+        }
+    }
+    return fallback
+}
+
+fn ensureNodeImageUploaded(ui: mut &lexui.Ui, state: mut &PaintState, nodeId: u32): u32 {
+    if state.imageRgba.has(&nodeId) {
+        var valid = false
+        match state.imageRgba.find(&nodeId) {
+            Some(asset) {
+                valid = asset.wPx > 0 && asset.hPx > 0 && len(asset.rgba) >= asset.wPx * asset.hPx * 4
+            }
+            None {}
+        }
+        if valid {
+            var imgId = match state.uploadedImages.find(&nodeId) { Some(e) { e } None { u32(0) } }
+            if imgId == u32(0) {
+                imgId = allocGlobalImageId()
+                state.uploadedImages.put(nodeId, imgId)
+                append(mut &state.uploadedImgIds, imgId)
+            }
+            match state.imageRgba.find(&nodeId) {
+                Some(asset) { ui.defineImage(imgId, asset.wPx, asset.hPx, &asset.rgba) }
+                None {}
+            }
+            let _rm = state.imageRgba.remove(&nodeId)
+            return imgId
+        }
+        let _rm = state.imageRgba.remove(&nodeId)
+    }
+    return match state.uploadedImages.find(&nodeId) { Some(e) { e } None { u32(0) } }
+}
+
+fn collapseWs(s: &str): str {
+    let bs = strToBytes(s)
+    var out: []byte = withCapacity(len(bs))
+    var prevWs = true
+    for i in 0..len(bs) {
+        let b = bs[i]
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == byte(0x0c) {
+            if !prevWs { append(mut &out, byte(' ')); prevWs = true }
+        } else {
+            append(mut &out, b); prevWs = false
+        }
+    }
+    if len(out) > 0 && out[len(out) - 1] == byte(' ') { let _d = pop(mut &out) }
+    return strFromBytes(&out)
+}
+
+fn applyTextTransform(s: &str, tt: byte): str {
+    if tt == css.TT_NONE { return s.clone() }
+    let bs = strToBytes(s)
+    var out: []byte = withCapacity(len(bs))
+    var wordStart = true
+    for i in 0..len(bs) {
+        var b = bs[i]
+        if tt == css.TT_UPPERCASE {
+            if b >= 'a' && b <= 'z' { b = byte(int(b) - 32) }
+        } else if tt == css.TT_LOWERCASE {
+            if b >= 'A' && b <= 'Z' { b = byte(int(b) + 32) }
+        } else if tt == css.TT_CAPITALIZE {
+            if b == ' ' || b == '\t' || b == '\n' || b == '\r' { wordStart = true }
+            else { if wordStart && b >= 'a' && b <= 'z' { b = byte(int(b) - 32) }; wordStart = false }
+        }
+        append(mut &out, b)
+    }
+    return strFromBytes(&out)
+}
+
+fn countSubtreeBoxes(tree: &layout.LayoutTree, boxId: u32): int {
+    var cnt = 0
+    var stack: []u32 = [boxId]
+    while len(stack) > 0 {
+        let cur = pop(mut &stack)
+        cnt += 1
+        var ch = tree.boxes[int(cur)].firstChild
+        while ch != layout.BOX_NONE { append(mut &stack, ch); ch = tree.boxes[int(ch)].nextSibling }
+    }
+    return cnt
+}
+
+fn subtreeAllOffscreen(tree: &layout.LayoutTree, boxId: u32, vpW: float, checkRight: bool, clipsNonFixed: bool): bool {
+    var stack: []u32 = [boxId]
+    var visited = 0
+    while len(stack) > 0 {
+        if visited >= 512 { return false }
+        visited += 1
+        let cur = pop(mut &stack)
+        let b = tree.boxes[int(cur)]
+        let checkBox = cur == boxId || !clipsNonFixed || (b.flags & layout.BF_FIXED) != byte(0)
+        if checkBox && (b.w > 0.0f || b.h > 0.0f) {
+            let off = b.x + b.w <= 0.0f || b.y + b.h <= 0.0f || (checkRight && b.x >= vpW)
+            if !off { return false }
+        }
+        var ch = b.firstChild
+        while ch != layout.BOX_NONE { append(mut &stack, ch); ch = tree.boxes[int(ch)].nextSibling }
+    }
+    return true
+}
+
+fn ancestorDomLinkHref(a: &dom.DomArena, nodeId: u32): str {
+    if nodeId == dom.NONE_NODE || int(nodeId) >= len(a.nodes) { return "" }
+    var anc = a.nodes[int(nodeId)].parent
+    var guard = 0
+    while anc != dom.NONE_NODE && int(anc) < len(a.nodes) && guard < 64 {
+        if a.nodes[int(anc)].tagOrKind == dom.TAG_A {
+            return match a.getAttr(anc, dom.ATTR_HREF) { Some(sl) { a.sliceToStr(sl) } None { "" } }
+        }
+        anc = a.nodes[int(anc)].parent
+        guard += 1
+    }
+    return ""
+}
+
+// ---------------------------------------------------------------- Single-Canvas 2D Display-List Builder
+
+fn emitBoxSurface(
+    cmds: mut &[]byte, bx: layout.LayoutBox, st: &cascade.ComputedStyle, r: &cascade.RareStyle,
+    cmdCount: mut &int, stats: mut &PaintStats
+) {
+    if bx.w <= 0.0f || bx.h <= 0.0f || cmdCount >= MAX_CANVAS_CMDS { return }
+    let rad = max(0.0f, min(255.0f, r.borderRadius))
+    let hasMask = r.maskImageIdx != u16(0)
+    let bgRgba = if hasMask { u32(0) } else { cssRgbaToLexui(st.bgRgba, st.opacity) }
+    let hasBg = (bgRgba >> 24) != u32(0)
+
+    let bT = clampBorderPt(st.borderT); let bR = clampBorderPt(st.borderR)
+    let bB = clampBorderPt(st.borderB); let bL = clampBorderPt(st.borderL)
+    let cT = if bT > 0 { cssRgbaToLexui(if st.borderTopRgba != u32(0) { st.borderTopRgba } else { st.borderRgba }, st.opacity) } else { u32(0) }
+    let cR = if bR > 0 { cssRgbaToLexui(if st.borderRightRgba != u32(0) { st.borderRightRgba } else { st.borderRgba }, st.opacity) } else { u32(0) }
+    let cB = if bB > 0 { cssRgbaToLexui(if st.borderBottomRgba != u32(0) { st.borderBottomRgba } else { st.borderRgba }, st.opacity) } else { u32(0) }
+    let cL = if bL > 0 { cssRgbaToLexui(if st.borderLeftRgba != u32(0) { st.borderLeftRgba } else { st.borderRgba }, st.opacity) } else { u32(0) }
+    let hasBorder = (bT > 0 && (cT >> 24) != u32(0)) || (bR > 0 && (cR >> 24) != u32(0)) ||
+                    (bB > 0 && (cB >> 24) != u32(0)) || (bL > 0 && (cL >> 24) != u32(0))
+
+    if r.gradColor0 != u32(0) || r.gradColor1 != u32(0) {
+        let g0 = cssRgbaToLexui(r.gradColor0, st.opacity)
+        let g1 = cssRgbaToLexui(r.gradColor1, st.opacity)
+        if hasBg && cmdCount < MAX_CANVAS_CMDS {
+            lexui.canvasPushBorderRect(cmds, bx.x, bx.y, bx.w, bx.h, rad, bgRgba, 0, 0, 0, 0, u32(0), u32(0), u32(0), u32(0))
+            cmdCount += 1; stats.canvasOps += 1
+        }
+        if (g0 != u32(0) || g1 != u32(0)) && cmdCount < MAX_CANVAS_CMDS {
+            lexui.canvasPushGradient(cmds, bx.x, bx.y, bx.w, bx.h, rad, g0, g1, int(r.gradAngleDeg))
+            cmdCount += 1; stats.canvasOps += 1
+        }
+        if hasBorder && cmdCount < MAX_CANVAS_CMDS {
+            lexui.canvasPushBorderRect(cmds, bx.x, bx.y, bx.w, bx.h, rad, u32(0), bT, bR, bB, bL, cT, cR, cB, cL)
+            cmdCount += 1; stats.canvasOps += 1
+        }
+    } else if hasBg || hasBorder {
+        lexui.canvasPushBorderRect(cmds, bx.x, bx.y, bx.w, bx.h, rad, bgRgba, bT, bR, bB, bL, cT, cR, cB, cL)
+        cmdCount += 1; stats.canvasOps += 1
+    }
+}
+
+fn emitPlainButtonOnCanvas(
+    cmds: mut &[]byte, styles: &cascade.StyleTable, state: &PaintState,
+    bx: layout.LayoutBox, st: &cascade.ComputedStyle, label: &str,
+    cmdCount: mut &int, stats: mut &PaintStats
+) {
+    if bx.w <= 0.0f || bx.h <= 0.0f || cmdCount >= MAX_CANVAS_CMDS { return }
+    let r = styles.rare(st)
+    let hasStyled = (st.bgRgba & u32(0xFF)) != u32(0) || r.gradColor0 != u32(0) || r.gradColor1 != u32(0) ||
+                    st.borderT > 0.0f || st.borderR > 0.0f || st.borderB > 0.0f || st.borderL > 0.0f
+    if hasStyled {
+        emitBoxSurface(cmds, bx, st, r, cmdCount, stats)
+    } else if len(label) > 0 {
+        let defBrd = lex_arena.rgbaColor(118, 118, 118, 255)
+        let rad = if r.borderRadius > 0.0f { min(255.0f, r.borderRadius) } else { 3.0f }
+        lexui.canvasPushBorderRect(cmds, bx.x, bx.y, bx.w, bx.h, rad, lex_arena.rgbaColor(239, 239, 239, 255),
+                                   1, 1, 1, 1, defBrd, defBrd, defBrd, defBrd)
+        cmdCount += 1; stats.canvasOps += 1
+    }
+    if len(label) > 0 && cmdCount < MAX_CANVAS_CMDS {
+        var fg = cssRgbaToLexui(st.colorRgba, st.opacity)
+        if fg == u32(0) { fg = lex_arena.rgbaColor(17, 17, 17, 255) }
+        let szPt = clampFontSizePt(st.fontSizePx)
+        let xformed = applyTextTransform(label, st.textTransform)
+        let approxW = float(len(xformed)) * float(szPt) * 0.54f
+        let tx = if bx.w > approxW + 6.0f { bx.x + (bx.w - approxW) * 0.5f } else { bx.x + 4.0f }
+        let ty = bx.y + max(0.0f, (bx.h - float(szPt) * 1.2f) * 0.5f)
+        lexui.canvasPushTextRun(cmds, tx, ty, resolveFontId(styles, bx.styleId, st, state), textFontFlags(st), szPt, fg, &xformed)
+        cmdCount += 1; stats.canvasOps += 1
+    }
+    if cmdCount < MAX_CANVAS_CMDS {
+        lexui.canvasPushHitRegion(cmds, bx.x, bx.y, bx.w, bx.h, lex_arena.CANVAS_CURSOR_POINTER, lex_arena.CANVAS_HIT_NODE, u64(bx.nodeId))
+        cmdCount += 1; stats.canvasOps += 1
+    }
+}
+
+fn hexDigitVal(b: byte): int {
+    if b >= '0' && b <= '9' { return int(b) - 48 }
+    if b >= 'a' && b <= 'f' { return int(b) - 87 }
+    if b >= 'A' && b <= 'F' { return int(b) - 55 }
+    return -1
+}
+
+fn percentDecodeDataUrl(s: &str): str {
+    let n = len(s)
+    var out: []byte = withCapacity(n)
+    var i = 0
+    while i < n {
+        let c = strByte(s, i)
+        if c == '%' && i + 2 < n {
+            let h1 = hexDigitVal(strByte(s, i + 1))
+            let h2 = hexDigitVal(strByte(s, i + 2))
+            if h1 >= 0 && h2 >= 0 {
+                append(mut &out, byte(h1 * 16 + h2))
+                i += 3
+                continue
+            }
+        }
+        append(mut &out, c)
+        i += 1
+    }
+    return strFromBytes(&out)
+}
+
+fn findFirstSvgNode(a: &dom.DomArena): u32 {
+    for i in 1..len(a.nodes) {
+        if a.nodes[i].tagOrKind == dom.TAG_SVG { return u32(i) }
+    }
+    return dom.NONE_NODE
+}
+
+fn emitMaskImageOnCanvas(
+    ui: mut &lexui.Ui, styles: &cascade.StyleTable, state: mut &PaintState,
+    cmds: mut &[]byte, bx: layout.LayoutBox, st: &cascade.ComputedStyle, r: &cascade.RareStyle,
+    cmdCount: mut &int, stats: mut &PaintStats
+) {
+    if r.maskImageIdx == u16(0) || bx.w < 0.5f || bx.h < 0.5f || cmdCount >= MAX_CANVAS_CMDS { return }
+    let lexBg = cssRgbaToLexui(st.bgRgba, st.opacity)
+    let effBgA = int((lexBg >> 24) & u32(0xFF))
+    if effBgA <= 0 { return }
+    let url = cascade.maskImageUrlByIdx(styles, r.maskImageIdx)
+    if len(&url) < 19 { return }
+    let pref = strings.toLowerAscii(&url[0..18].clone())
+    if pref != "data:image/svg+xml" { return }
+    var commaIdx = -1
+    for i in 18..len(&url) {
+        if strByte(&url, i) == ',' { commaIdx = i; break }
+    }
+    if commaIdx < 18 || commaIdx + 1 >= len(&url) { return }
+
+    let wPt = max(4, min(512, clampPt(bx.w)))
+    let hPt = max(4, min(512, clampPt(bx.h)))
+    let cacheKey = url + "|" + intToStr(int(lexBg)) + "|" + intToStr(wPt) + "x" + intToStr(hPt)
+    var imgId = match state.maskImgCache.find(&cacheKey) {
+        Some(eid) { eid }
+        None { u32(0) }
+    }
+    if imgId == u32(0) {
+        let hdr = strings.toLowerAscii(&url[18..commaIdx].clone())
+        let payload = url[(commaIdx + 1)..len(&url)].clone()
+        let svgXml = if strings.contains(&hdr, ";base64") {
+            match base64.decodeLenient(&payload) { Ok(s) { s } Err(_) { return } }
+        } else {
+            percentDecodeDataUrl(&payload)
+        }
+        if len(&svgXml) == 0 { return }
+        var tmpDom = dom.newArena()
+        let _p = html5.parseHtmlStr(mut &tmpDom, &svgXml)
+        let svgNid = findFirstSvgNode(&tmpDom)
+        if svgNid == dom.NONE_NODE { return }
+        match svg_compile.rasterizeSvgSubtree(&tmpDom, svgNid, u32(0xFFFFFFFF), 1.0f, bx.w, bx.h, 2) {
+            Some(imgVal) {
+                var img = imgVal
+                if img.w <= 0 || img.h <= 0 || len(img.rgba) < img.w * img.h * 4 { return }
+                let bgR = byte((st.bgRgba >> 24) & u32(0xFF))
+                let bgG = byte((st.bgRgba >> 16) & u32(0xFF))
+                let bgB = byte((st.bgRgba >> 8) & u32(0xFF))
+                var rgba = replace(mut &img.rgba, [])
+                let nPx = img.w * img.h
+                for pi in 0..nPx {
+                    let off = pi * 4
+                    let a = int(rgba[off + 3])
+                    if a > 0 {
+                        rgba[off] = bgR
+                        rgba[off + 1] = bgG
+                        rgba[off + 2] = bgB
+                        rgba[off + 3] = byte((a * effBgA + 127) / 255)
+                    } else {
+                        rgba[off] = byte(0); rgba[off + 1] = byte(0); rgba[off + 2] = byte(0)
+                    }
+                }
+                let eid = allocGlobalImageId()
+                ui.defineImage(eid, img.w, img.h, &rgba)
+                state.maskImgCache.put(cacheKey, eid)
+                append(mut &state.uploadedImgIds, eid)
+                imgId = eid
+            }
+            None { return }
+        }
+    }
+    if imgId != u32(0) && cmdCount < MAX_CANVAS_CMDS {
+        let rad = max(0.0f, min(255.0f, r.borderRadius))
+        lexui.canvasPushImage(cmds, bx.x, bx.y, bx.w, bx.h, rad, imgId, lexui.IMG_FIT_CONTAIN, 0.0f, 0.0f, 1.0f, 1.0f)
+        cmdCount += 1; stats.imagesBound += 1; stats.canvasOps += 1
+    }
+}
+
+fn emitSvgOnCanvas(
+    ui: mut &lexui.Ui, a: &dom.DomArena, state: mut &PaintState,
+    cmds: mut &[]byte, bx: layout.LayoutBox, st: &cascade.ComputedStyle, r: &cascade.RareStyle,
+    inheritedLinkId: u64, cmdCount: mut &int, stats: mut &PaintStats
+) {
+    if bx.w < 0.5f || bx.h < 0.5f { return }
+    emitBoxSurface(cmds, bx, st, r, cmdCount, stats)
+    let rad = max(0.0f, min(255.0f, r.borderRadius))
+    var drewRaster = false
+    if svg_compile.svgHasCompoundPathWithSprites(a, bx.nodeId, &state.svgSprites) {
+        let wK = max(4, min(1024, clampPt(bx.w) * 2))
+        let hK = max(4, min(1024, clampPt(bx.h) * 2))
+        let opQ = max(0, min(255, int(st.opacity * 255.0f + 0.5f)))
+        let wantKey = wK | (hK << 11) | (opQ << 22) | (int(st.colorRgba) << 30)
+        var imgId = match state.uploadedImages.find(&bx.nodeId) {
+            Some(eid) { if state.svgRasterKey.getOr(&bx.nodeId, 0) == wantKey { eid } else { u32(0) } }
+            None { u32(0) }
+        }
+        if imgId == u32(0) {
+            match svg_compile.rasterizeSvgSubtreeWithSprites(a, bx.nodeId, st.colorRgba, st.opacity, bx.w, bx.h, 2, &state.svgSprites) {
+                Some(img) {
+                    let prevB = state.svgRasterNodeBytes.getOr(&bx.nodeId, 0)
+                    let newB = img.w * img.h * 4
+                    if state.svgRasterBytes - prevB + newB <= MAX_SVG_RASTER_TOTAL_BYTES {
+                        var eid = match state.uploadedImages.find(&bx.nodeId) { Some(p) { p } None { u32(0) } }
+                        if eid == u32(0) {
+                            eid = allocGlobalImageId()
+                            state.uploadedImages.put(bx.nodeId, eid)
+                            append(mut &state.uploadedImgIds, eid)
+                        }
+                        ui.defineImage(eid, img.w, img.h, &img.rgba)
+                        state.svgRasterBytes = state.svgRasterBytes - prevB + newB
+                        state.svgRasterNodeBytes.put(bx.nodeId, newB)
+                        state.svgRasterKey.put(bx.nodeId, wantKey)
+                        state.svgTextCache.put(bx.nodeId, svg_compile.compileSvgTextOnlyWithSprites(a, bx.nodeId, st.colorRgba, st.opacity, bx.w, bx.h, &state.svgSprites))
+                        imgId = eid
+                    }
+                }
+                None {}
+            }
+        }
+        if imgId != u32(0) && cmdCount < MAX_CANVAS_CMDS {
+            lexui.canvasPushImage(cmds, bx.x, bx.y, bx.w, bx.h, rad, imgId, lexui.IMG_FIT_CONTAIN, 0.0f, 0.0f, 1.0f, 1.0f)
+            cmdCount += 1; stats.imagesBound += 1; stats.canvasOps += 1
+            drewRaster = true
+            match state.svgTextCache.find(&bx.nodeId) {
+                Some(txtOv) {
+                    if txtOv.ops > 0 {
+                        stats.canvasOps += appendSubCanvasCmds(cmds, &txtOv.cmds, bx.x, bx.y, bx.w, bx.h, txtOv.logicalW, txtOv.logicalH, lexui.IMG_FIT_CONTAIN, 1.0f, cmdCount)
+                    }
+                }
+                None {}
+            }
+        }
+    }
+    if !drewRaster {
+        let compiled = svg_compile.compileSvgSubtreeWithSprites(a, bx.nodeId, st.colorRgba, st.opacity, bx.w, bx.h, &state.svgSprites)
+        stats.canvasOps += appendSubCanvasCmds(cmds, &compiled.cmds, bx.x, bx.y, bx.w, bx.h, compiled.logicalW, compiled.logicalH, lexui.IMG_FIT_CONTAIN, 1.0f, cmdCount)
+    }
+    if inheritedLinkId != u64(0) && cmdCount < MAX_CANVAS_CMDS {
+        lexui.canvasPushHitRegion(cmds, bx.x, bx.y, bx.w, bx.h, lex_arena.CANVAS_CURSOR_POINTER, lex_arena.CANVAS_HIT_LINK, inheritedLinkId)
+        cmdCount += 1
+    }
+}
+
+fn emitTextBoxOnCanvas(
+    ui: mut &lexui.Ui, a: &dom.DomArena, styles: &cascade.StyleTable, tree: &layout.LayoutTree,
+    state: mut &PaintState, cmds: mut &[]byte, bx: layout.LayoutBox, st: &cascade.ComputedStyle,
+    inheritedLinkId: u64, offX: float, offY: float, cmdCount: mut &int, stats: mut &PaintStats
+) {
+    let sl = a.textSlice(bx.nodeId)
+    let preserveWs = st.whiteSpace == css.WS_PRE || st.whiteSpace == css.WS_PRE_WRAP
+    var fg = cssRgbaToLexui(st.colorRgba, st.opacity)
+    if fg == u32(0) { fg = lex_arena.rgbaColor(17, 17, 17, 255) }
+    let fid = resolveFontId(styles, bx.styleId, st, state)
+    let ff = textFontFlags(st)
+    let szPt = clampFontSizePt(st.fontSizePx)
+
+    var effLink = inheritedLinkId
+    if effLink == u64(0) && (bx.flags & (layout.BF_ABS | layout.BF_FIXED)) != byte(0) {
+        let ancHref = ancestorDomLinkHref(a, bx.nodeId)
+        if len(ancHref) > 0 { effLink = allocLinkId(ui, state, &ancHref, stats) }
+    }
+    let approxFontH = st.fontSizePx * 1.2f
+    let lc = int(bx.lineCount)
+    if lc > 0 && int(bx.lineStart) + lc <= len(tree.lines) {
+        for li in 0..lc {
+            if cmdCount >= MAX_CANVAS_CMDS { break }
+            let ln = tree.lines[int(bx.lineStart) + li]
+            if ln.textLen == u32(0) { continue }
+            let raw = a.sliceToStr(dom.StrSlice{bufId: sl.bufId, off: sl.off + ln.textOff, len: ln.textLen, flags: sl.flags})
+            let clean = if preserveWs { raw } else { collapseWs(&raw) }
+            if len(clean) == 0 { continue }
+            let xformed = applyTextTransform(&clean, st.textTransform)
+            let halfLead = if ln.h > approxFontH + 1.0f { (ln.h - approxFontH) * 0.5f } else { 0.0f }
+            let lx = ln.x + offX
+            let ly = ln.y + offY
+            lexui.canvasPushTextRun(cmds, lx, ly + halfLead, fid, ff, szPt, fg, &xformed)
+            cmdCount += 1; stats.canvasOps += 1
+            if effLink != u64(0) && cmdCount < MAX_CANVAS_CMDS {
+                let hw = if ln.w > 0.0f { ln.w } else { max(8.0f, float(len(xformed)) * float(szPt) * 0.55f) }
+                let hh = if ln.h > 0.0f { ln.h } else { float(szPt) * 1.25f }
+                lexui.canvasPushHitRegion(cmds, lx, ly, hw, hh, lex_arena.CANVAS_CURSOR_POINTER, lex_arena.CANVAS_HIT_LINK, effLink)
+                cmdCount += 1
+            }
+        }
+        return
+    }
+    let rawTxt = a.sliceToStr(sl)
+    let cleanTxt = if preserveWs { rawTxt } else { collapseWs(&rawTxt) }
+    if len(cleanTxt) > 0 && cmdCount < MAX_CANVAS_CMDS {
+        let xformed = applyTextTransform(&cleanTxt, st.textTransform)
+        lexui.canvasPushTextRun(cmds, bx.x, bx.y, fid, ff, szPt, fg, &xformed)
+        cmdCount += 1; stats.canvasOps += 1
+        if effLink != u64(0) && cmdCount < MAX_CANVAS_CMDS {
+            let hw = if bx.w > 0.0f { bx.w } else { max(8.0f, float(len(xformed)) * float(szPt) * 0.55f) }
+            let hh = if bx.h > 0.0f { bx.h } else { float(szPt) * 1.25f }
+            lexui.canvasPushHitRegion(cmds, bx.x, bx.y, hw, hh, lex_arena.CANVAS_CURSOR_POINTER, lex_arena.CANVAS_HIT_LINK, effLink)
+            cmdCount += 1
+        }
+    }
+}
+
+fn emitInputPlaceholder(
+    cmds: mut &[]byte, a: &dom.DomArena, styles: &cascade.StyleTable, state: &PaintState,
+    bx: layout.LayoutBox, st: &cascade.ComputedStyle, cmdCount: mut &int, stats: mut &PaintStats
+) {
+    if cmdCount >= MAX_CANVAS_CMDS || len(a.controlValue(bx.nodeId)) > 0 { return }
+    let ph = match a.getAttrByName(bx.nodeId, "placeholder") { Some(v) { strings.trim(&v) } None { "" } }
+    if len(&ph) == 0 { return }
+    let szPt = clampFontSizePt(st.fontSizePx)
+    let fg = lex_arena.rgbaColor(102, 112, 122, 255)
+    let approxW = float(len(&ph)) * float(szPt) * 0.52f
+    let cw = if bx.contentW > 1.0f { bx.contentW } else { bx.w }
+    let cx = if bx.contentW > 1.0f { bx.contentX } else { bx.x }
+    let ch = if bx.contentH > 1.0f { bx.contentH } else { bx.h }
+    let cy = if bx.contentH > 1.0f { bx.contentY } else { bx.y }
+    var tx = cx + 6.0f
+    if st.textAlign == css.ALIGN_CENTER { tx = cx + max(0.0f, (cw - approxW) * 0.5f) }
+    else if st.textAlign == css.ALIGN_RIGHT { tx = cx + max(0.0f, cw - approxW - 4.0f) }
+    let ty = cy + max(0.0f, (ch - float(szPt) * 1.25f) * 0.5f)
+    lexui.canvasPushTextRun(cmds, tx, ty, resolveFontId(styles, bx.styleId, st, state), textFontFlags(st), szPt, fg, &ph)
+    cmdCount += 1; stats.canvasOps += 1
+}
+
+type FixedBounds = value record {
+    x0: float; y0: float; x1: float; y1: float
+}
+
+fn expandFixedBounds(tree: &layout.LayoutTree, styles: &cascade.StyleTable, boxId: u32, b: mut &FixedBounds) {
+    if boxId == layout.BOX_NONE || int(boxId) >= len(tree.boxes) { return }
+    let bx = tree.boxes[int(boxId)]
+    if bx.w > 0.0f && bx.h > 0.0f {
+        if bx.x < b.x0 { b.x0 = bx.x }
+        if bx.y < b.y0 { b.y0 = bx.y }
+        if bx.x + bx.w > b.x1 { b.x1 = bx.x + bx.w }
+        if bx.y + bx.h > b.y1 { b.y1 = bx.y + bx.h }
+    }
+    let sid = int(bx.styleId)
+    if sid < len(styles.styles) {
+        let st = &styles.styles[sid]
+        if (bx.flags & layout.BF_CLIP) != byte(0) || st.overflowX == css.OVF_AUTO || st.overflowY == css.OVF_AUTO { return }
+    }
+    var ch = bx.firstChild
+    while ch != layout.BOX_NONE {
+        expandFixedBounds(tree, styles, ch, b)
+        ch = tree.boxes[int(ch)].nextSibling
+    }
+}
+
+fn paintBoxToCanvas(
+    ui: mut &lexui.Ui, a: &dom.DomArena, styles: &cascade.StyleTable,
+    tree: &layout.LayoutTree, state: mut &PaintState,
+    cmds: mut &[]byte, overlays: mut &[]FormOverlayItem,
+    boxId: u32, isRoot: bool, inheritedLinkId: u64,
+    offX: float, offY: float, liveScrollY: float, inFixedPass: bool, fixedRoots: mut &[]u32,
+    cmdCount: mut &int, stats: mut &PaintStats
+) {
+    if boxId == layout.BOX_NONE || int(boxId) >= len(tree.boxes) || cmdCount >= MAX_CANVAS_CMDS { return }
+    let origBx = tree.boxes[int(boxId)]
+    let st = &styles.styles[int(origBx.styleId)]
+    let r = styles.rare(st)
+
+    if r.isClippedHidden || st.opacity <= 0.005f {
+        let cnt = countSubtreeBoxes(tree, boxId)
+        stats.boxesTotal += cnt; stats.boxesCulled += cnt
+        return
+    }
+    let tag = if origBx.nodeId != dom.NONE_NODE && int(origBx.nodeId) < len(a.nodes) { a.nodes[int(origBx.nodeId)].tagOrKind } else { dom.KIND_NONE }
+    if !isRoot && !inFixedPass {
+        let hasXform = r.translateX != 0.0f || r.translateXPct != 0.0f || r.translateY != 0.0f || r.translateYPct != 0.0f ||
+                       r.scaleX != 1.0f || r.scaleY != 1.0f || r.rotateDeg != 0.0f
+        let clipsSelf = ((origBx.flags & layout.BF_CLIP) != byte(0) || st.overflowX == css.OVF_AUTO || st.overflowY == css.OVF_AUTO) &&
+                        tag != dom.TAG_HTML && tag != dom.TAG_BODY && (origBx.boxKind != layout.BOX_INLINE || r.isClippedHidden)
+        let offLT = (origBx.w > 0.0f && origBx.x + origBx.w <= 0.0f) || (origBx.h > 0.0f && origBx.y + origBx.h <= 0.0f)
+        let offR = hasXform && origBx.w > 0.0f && origBx.x >= tree.viewportW
+        if (offLT || offR) && subtreeAllOffscreen(tree, boxId, tree.viewportW, offR, clipsSelf) {
+            let cnt = countSubtreeBoxes(tree, boxId)
+            stats.boxesTotal += cnt; stats.boxesCulled += cnt
+            return
+        }
+    }
+    if !inFixedPass && !isRoot && (origBx.flags & layout.BF_FIXED) != byte(0) {
+        append(fixedRoots, boxId)
+        return
+    }
+
+    var curOffY = offY
+    if !inFixedPass && !isRoot && (origBx.flags & layout.BF_STICKY) != byte(0) && liveScrollY > 0.0f {
+        if st.top.kind != cascade.LEN_AUTO && st.top.kind != cascade.LEN_NONE {
+            let topPx = st.top.resolve(tree.viewportH, tree.viewportW, tree.viewportH)
+            let wantY = liveScrollY + topPx
+            let curY = origBx.y + offY
+            if wantY > curY {
+                let cbBottom = if origBx.parentBox != layout.BOX_NONE && int(origBx.parentBox) < len(tree.boxes) {
+                    tree.boxes[int(origBx.parentBox)].y + tree.boxes[int(origBx.parentBox)].h + offY
+                } else { tree.contentHeight }
+                let maxShift = max(0.0f, cbBottom - (curY + origBx.h))
+                curOffY = offY + min(wantY - curY, maxShift)
+            }
+        }
+    }
+
+    var bx = origBx
+    if offX != 0.0f || curOffY != 0.0f {
+        bx.x += offX; bx.y += curOffY
+        bx.contentX += offX; bx.contentY += curOffY
+        bx.baselineY += curOffY
+    }
+    let visHidden = st.visibility == css.VIS_HIDDEN || st.visibility == css.VIS_COLLAPSE
+    stats.boxesTotal += 1
+    if visHidden { stats.boxesCulled += 1 } else { stats.boxesVisible += 1 }
+    let zIdx = clampZIndex(bx.zIndex)
+
+    // 1. Form controls: editable/select/checkbox/radio -> POS_FLAG_ABS overlay;
+    //    submit/button/reset inputs & plain <button> -> direct canvas + CANVAS_HIT_NODE.
+    if tag == dom.TAG_INPUT {
+        if visHidden { return }
+        let iType = a.inputTypeLower(bx.nodeId)
+        if iType == "hidden" { return }
+        if iType == "submit" || iType == "button" || iType == "reset" {
+            let rawLbl = a.controlValue(bx.nodeId)
+            let lbl = if len(rawLbl) > 0 { rawLbl } else if iType == "reset" { "Reset".clone() } else { "Submit".clone() }
+            emitPlainButtonOnCanvas(cmds, styles, state, bx, st, &lbl, cmdCount, stats)
+            return
+        }
+        if bx.w >= 2.0f && bx.h >= 2.0f {
+            let ovKind = if iType == "checkbox" { FORM_OV_CHECKBOX } else if iType == "radio" { FORM_OV_RADIO }
+                         else if iType == "password" { FORM_OV_PASSWORD } else { FORM_OV_INPUT }
+            let isClear = (ovKind == FORM_OV_INPUT || ovKind == FORM_OV_PASSWORD) &&
+                          (((st.bgRgba & u32(0xFF)) == u32(0) && st.borderT <= 0.0f && st.borderR <= 0.0f && st.borderB <= 0.0f && st.borderL <= 0.0f) || r.borderRadius >= 8.0f)
+            if isClear {
+                emitBoxSurface(cmds, bx, st, r, cmdCount, stats)
+                emitInputPlaceholder(cmds, a, styles, state, bx, st, cmdCount, stats)
+            }
+            let ovX = if inFixedPass { origBx.x } else { bx.x }
+            let ovY = if inFixedPass { origBx.y } else { bx.y }
+            append(overlays, FormOverlayItem{kind: ovKind, nodeId: bx.nodeId, boxId: boxId, x: ovX, y: ovY, w: bx.w, h: bx.h, zIndex: zIdx, transparent: isClear})
+        }
+        return
+    }
+    if tag == dom.TAG_TEXTAREA || tag == dom.TAG_SELECT {
+        if visHidden { return }
+        if bx.w >= 2.0f && bx.h >= 2.0f {
+            let ovKind = if tag == dom.TAG_TEXTAREA { FORM_OV_TEXTAREA } else { FORM_OV_SELECT }
+            let ovX = if inFixedPass { origBx.x } else { bx.x }
+            let ovY = if inFixedPass { origBx.y } else { bx.y }
+            append(overlays, FormOverlayItem{kind: ovKind, nodeId: bx.nodeId, boxId: boxId, x: ovX, y: ovY, w: bx.w, h: bx.h, zIndex: zIdx, transparent: false})
+        }
+        return
+    }
+    if tag == dom.TAG_BUTTON && bx.firstChild == layout.BOX_NONE {
+        if visHidden { return }
+        let lbl = collapseWs(&a.textContent(bx.nodeId))
+        emitPlainButtonOnCanvas(cmds, styles, state, bx, st, &lbl, cmdCount, stats)
+        return
+    }
+
+    // 2. Leaf visual elements: <svg>, <canvas>, <img>, text runs
+    if tag == dom.TAG_SVG {
+        if !visHidden { emitSvgOnCanvas(ui, a, state, cmds, bx, st, r, inheritedLinkId, cmdCount, stats) }
+        return
+    }
+    if tag == dom.TAG_CANVAS {
+        if visHidden || bx.w < 0.5f || bx.h < 0.5f { return }
+        emitBoxSurface(cmds, bx, st, r, cmdCount, stats)
+        var drew = false
+        match state.canvasCmds.find(&bx.nodeId) {
+            Some(sub) {
+                if len(sub) > 0 {
+                    stats.canvasOps += appendSubCanvasCmds(cmds, sub, bx.x, bx.y, bx.w, bx.h, bx.w, bx.h, lexui.IMG_FIT_FILL, st.opacity, cmdCount)
+                    drew = true
+                }
+            }
+            None {}
+        }
+        if !drew && (st.bgRgba & u32(0xFF)) == u32(0) && cmdCount < MAX_CANVAS_CMDS {
+            lexui.canvasPushBorderRect(cmds, bx.x, bx.y, bx.w, bx.h, max(0.0f, min(255.0f, r.borderRadius)),
+                                       lex_arena.rgbaColor(240, 244, 248, 255), 0, 0, 0, 0, u32(0), u32(0), u32(0), u32(0))
+            cmdCount += 1; stats.canvasOps += 1
+        }
+        return
+    }
+    if tag == dom.TAG_IMG || tag == dom.TAG_VIDEO {
+        if visHidden || bx.w < 0.5f || bx.h < 0.5f { return }
+        emitBoxSurface(cmds, bx, st, r, cmdCount, stats)
+        let imgNodeId = if tag == dom.TAG_IMG { bx.nodeId } else { findVideoFallbackImg(a, state, bx.nodeId) }
+        let fit = if tag == dom.TAG_VIDEO && r.objectFit == css.OBJ_FIT_FILL { lexui.IMG_FIT_COVER } else { imageFitFromCss(r.objectFit) }
+        var drewVecSvg = false
+        if imgNodeId != dom.NONE_NODE {
+            match state.svgImgCompiled.find(&imgNodeId) {
+                Some(comp) {
+                    if comp.ops > 0 && len(comp.cmds) > 0 && cmdCount < MAX_CANVAS_CMDS {
+                        stats.canvasOps += appendSubCanvasCmds(cmds, &comp.cmds, bx.x, bx.y, bx.w, bx.h, comp.logicalW, comp.logicalH, fit, st.opacity, cmdCount)
+                        stats.imagesBound += 1
+                        drewVecSvg = true
+                    }
+                }
+                None {}
+            }
+            if !drewVecSvg {
+                let imgId = ensureNodeImageUploaded(ui, state, imgNodeId)
+                if imgId != u32(0) && cmdCount < MAX_CANVAS_CMDS {
+                    lexui.canvasPushImage(cmds, bx.x, bx.y, bx.w, bx.h, max(0.0f, min(255.0f, r.borderRadius)),
+                                          imgId, fit, 0.0f, 0.0f, 1.0f, 1.0f)
+                    cmdCount += 1; stats.imagesBound += 1; stats.canvasOps += 1
+                }
+            }
+        }
+        if inheritedLinkId != u64(0) && cmdCount < MAX_CANVAS_CMDS {
+            lexui.canvasPushHitRegion(cmds, bx.x, bx.y, bx.w, bx.h, lex_arena.CANVAS_CURSOR_POINTER, lex_arena.CANVAS_HIT_LINK, inheritedLinkId)
+            cmdCount += 1
+        }
+        return
+    }
+    if bx.boxKind == layout.BOX_TEXT {
+        if !visHidden { emitTextBoxOnCanvas(ui, a, styles, tree, state, cmds, bx, st, inheritedLinkId, offX, curOffY, cmdCount, stats) }
+        return
+    }
+    if bx.boxKind == layout.BOX_PSEUDO_TEXT {
+        if !visHidden && int(bx.lineStart) < len(tree.pseudoTexts) && cmdCount < MAX_CANVAS_CMDS {
+            let pt = &tree.pseudoTexts[int(bx.lineStart)]
+            let col = if pt.hasCol { pt.color } else { st.colorRgba }
+            var fg = cssRgbaToLexui(col, st.opacity * pt.opacity)
+            if fg == u32(0) && st.opacity * pt.opacity > 0.005f { fg = lex_arena.rgbaColor(17, 17, 17, int(255.0f * st.opacity * pt.opacity)) }
+            if fg != u32(0) {
+                let fid = resolveFontId(styles, bx.styleId, st, state)
+                let ff = textFontFlags(st)
+                let szPt = clampFontSizePt(st.fontSizePx)
+                let approxFontH = st.fontSizePx * 1.2f
+                let halfLead = if bx.h > approxFontH + 1.0f { (bx.h - approxFontH) * 0.5f } else { 0.0f }
+                let xformed = applyTextTransform(&pt.text, st.textTransform)
+                lexui.canvasPushTextRun(cmds, bx.x + pt.padL, bx.y + halfLead, fid, ff, szPt, fg, &xformed)
+                cmdCount += 1; stats.canvasOps += 1
+            }
+        }
+        return
+    }
+
+    // 3. Container boxes (Block, Flex, Grid, Table, Rich <button>, <a>, Inline)
+    var effLinkId = inheritedLinkId
+    var selfLinkId = u64(0)
+    if (bx.flags & layout.BF_IS_LINK) != byte(0) {
+        let selfHref = match a.getAttr(bx.nodeId, dom.ATTR_HREF) { Some(sl) { a.sliceToStr(sl) } None { "" } }
+        if len(selfHref) > 0 { selfLinkId = allocLinkId(ui, state, &selfHref, stats); effLinkId = selfLinkId }
+    } else if effLinkId == u64(0) && (bx.flags & (layout.BF_ABS | layout.BF_FIXED)) != byte(0) {
+        let ancHref = ancestorDomLinkHref(a, bx.nodeId)
+        if len(ancHref) > 0 { effLinkId = allocLinkId(ui, state, &ancHref, stats) }
+    }
+
+    let isRichBtn = tag == dom.TAG_BUTTON && bx.firstChild != layout.BOX_NONE
+    if !visHidden {
+        if !isRoot || r.gradColor0 != u32(0) || r.gradColor1 != u32(0) ||
+           st.borderT > 0.0f || st.borderR > 0.0f || st.borderB > 0.0f || st.borderL > 0.0f {
+            emitBoxSurface(cmds, bx, st, r, cmdCount, stats)
+        }
+        if !isRoot && r.maskImageIdx != u16(0) {
+            emitMaskImageOnCanvas(ui, styles, state, cmds, bx, st, r, cmdCount, stats)
+        }
+        if !isRoot && st.display == css.DISP_LIST_ITEM && st.listStyleType != css.LIST_NONE && cmdCount < MAX_CANVAS_CMDS {
+            var mFg = cssRgbaToLexui(st.colorRgba, st.opacity)
+            if mFg == u32(0) { mFg = lex_arena.rgbaColor(17, 17, 17, 255) }
+            let lh = if st.lineHeightPx > 0.0f { st.lineHeightPx } else { st.fontSizePx * 1.35f }
+            if st.listStyleType == css.LIST_DECIMAL {
+                var ordIdx = 1
+                if bx.nodeId != dom.NONE_NODE {
+                    var ps = a.nodes[int(bx.nodeId)].prevSibling
+                    while ps != dom.NONE_NODE {
+                        if a.nodes[int(ps)].tagOrKind == dom.TAG_LI { ordIdx += 1 }
+                        ps = a.nodes[int(ps)].prevSibling
+                    }
+                }
+                let lbl = intToStr(ordIdx) + "."
+                let szPt = clampFontSizePt(st.fontSizePx)
+                let approxFontH = st.fontSizePx * 1.2f
+                let halfLead = if lh > approxFontH + 1.0f { (lh - approxFontH) * 0.5f } else { 0.0f }
+                let fid = resolveFontId(styles, bx.styleId, st, state)
+                let estW = float(len(&lbl)) * st.fontSizePx * 0.6f
+                lexui.canvasPushTextRun(cmds, bx.contentX - estW - 6.0f, bx.contentY + halfLead, fid, 0, szPt, mFg, &lbl)
+                cmdCount += 1; stats.canvasOps += 1
+            } else {
+                let sz = max(4.0f, min(6.0f, st.fontSizePx * 0.34f))
+                let mx = bx.contentX - sz - 8.0f
+                let my = bx.contentY + (lh - sz) * 0.5f
+                if st.listStyleType == css.LIST_CIRCLE {
+                    lexui.canvasPushBorderRect(cmds, mx, my, sz, sz, sz * 0.5f, u32(0), 1, 1, 1, 1, mFg, mFg, mFg, mFg)
+                } else if st.listStyleType == css.LIST_SQUARE {
+                    lexui.canvasPushBorderRect(cmds, mx, my, sz, sz, 0.0f, mFg, 0, 0, 0, 0, u32(0), u32(0), u32(0), u32(0))
+                } else {
+                    lexui.canvasPushBorderRect(cmds, mx, my, sz, sz, sz * 0.5f, mFg, 0, 0, 0, 0, u32(0), u32(0), u32(0), u32(0))
+                }
+                cmdCount += 1; stats.canvasOps += 1
+            }
+        }
+
+        if !isRoot && bx.w > 0.0f && bx.h > 0.0f && cmdCount < MAX_CANVAS_CMDS {
+            if selfLinkId != u64(0) && bx.boxKind != layout.BOX_INLINE {
+                lexui.canvasPushHitRegion(cmds, bx.x, bx.y, bx.w, bx.h, lex_arena.CANVAS_CURSOR_POINTER, lex_arena.CANVAS_HIT_LINK, selfLinkId)
+                cmdCount += 1; stats.canvasOps += 1
+            } else if isRichBtn || (selfLinkId == u64(0) && effLinkId == u64(0) && st.cursor == css.CUR_POINTER && bx.nodeId != dom.NONE_NODE) {
+                lexui.canvasPushHitRegion(cmds, bx.x, bx.y, bx.w, bx.h, lex_arena.CANVAS_CURSOR_POINTER, lex_arena.CANVAS_HIT_NODE, u64(bx.nodeId))
+                cmdCount += 1; stats.canvasOps += 1
+            }
+        }
+    }
+
+    let clipsOvf = (bx.flags & layout.BF_CLIP) != byte(0) || st.overflowX == css.OVF_AUTO || st.overflowY == css.OVF_AUTO
+    let doClip = clipsOvf && !isRoot && tag != dom.TAG_HTML && tag != dom.TAG_BODY &&
+                 bx.w > 0.0f && bx.h > 0.0f &&
+                 (bx.boxKind != layout.BOX_INLINE || r.isClippedHidden)
+    let pushedClip = doClip && cmdCount < MAX_CANVAS_CMDS
+    if pushedClip {
+        lexui.canvasPushClip(cmds, bx.x, bx.y, bx.w, bx.h)
+        cmdCount += 1; stats.canvasOps += 1
+    }
+
+    var needsZSort = false
+    var zc = bx.firstChild
+    while zc != layout.BOX_NONE {
+        if tree.boxes[int(zc)].zIndex != i32(0) { needsZSort = true; break }
+        zc = tree.boxes[int(zc)].nextSibling
+    }
+    if !needsZSort {
+        var ch = bx.firstChild
+        while ch != layout.BOX_NONE {
+            paintBoxToCanvas(ui, a, styles, tree, state, cmds, overlays, ch, false, effLinkId, offX, curOffY, liveScrollY, inFixedPass, fixedRoots, cmdCount, stats)
+            ch = tree.boxes[int(ch)].nextSibling
+        }
+    } else {
+        var kids: []u32 = []
+        var ch = bx.firstChild
+        while ch != layout.BOX_NONE { append(mut &kids, ch); ch = tree.boxes[int(ch)].nextSibling }
+        for ki in 1..len(kids) {
+            let cur = kids[ki]; let curZ = tree.boxes[int(cur)].zIndex
+            var j = ki - 1
+            while j >= 0 && tree.boxes[int(kids[j])].zIndex > curZ { kids[j + 1] = kids[j]; j -= 1 }
+            kids[j + 1] = cur
+        }
+        for ki in 0..len(kids) {
+            paintBoxToCanvas(ui, a, styles, tree, state, cmds, overlays, kids[ki], false, effLinkId, offX, curOffY, liveScrollY, inFixedPass, fixedRoots, cmdCount, stats)
+        }
+    }
+    if pushedClip { lexui.canvasPopClip(cmds); cmdCount += 1 }
+}
+
+fn emitFormOverlays(ui: mut &lexui.Ui, a: &dom.DomArena, state: mut &PaintState, overlays: &[]FormOverlayItem, z: float, zBoost: int) {
+    let inputSty = state.styleBase + STY_OFF_INPUT
+    let clearInputSty = state.styleBase + STY_OFF_CLEAR
+    let btnSty = state.styleBase + STY_OFF_BTN
+    for i in 0..len(overlays) {
+        let ov = overlays[i]
+        let callTag = int(ov.boxId) *% 2654435761
+        let wPt = max(1, clampPt(ov.w * z)); let hPt = max(1, clampPt(ov.h * z))
+        let sx = lex_arena.axisFixed(wPt); let sy = lex_arena.axisFixed(hPt)
+        var wid = u32(0)
+
+        if ov.kind == FORM_OV_INPUT || ov.kind == FORM_OV_PASSWORD {
+            let realVal = a.controlValue(ov.nodeId)
+            let effInSty = if ov.transparent { clearInputSty } else { inputSty }
+            let effPad = if ov.transparent { lex_arena.packPad(4, 4, 2, 2) } else { lex_arena.packPad(6, 6, 4, 4) }
+            if ov.kind == FORM_OV_PASSWORD {
+                let masked = maskPasswordText(&realVal)
+                wid = ui.input(callTag, &masked, effInSty, effPad, sx, sy)
+            } else {
+                wid = ui.input(callTag, &realVal, effInSty, effPad, sx, sy)
+            }
+            state.formWidgets.put(wid, ov.nodeId)
+        } else if ov.kind == FORM_OV_TEXTAREA {
+            let val = a.controlValue(ov.nodeId)
+            wid = ui.inputMultilineWrap(callTag, &val, inputSty, lex_arena.packPad(6, 6, 4, 4), sx, sy)
+            state.formWidgets.put(wid, ov.nodeId)
+        } else if ov.kind == FORM_OV_CHECKBOX || ov.kind == FORM_OV_RADIO {
+            let isChecked = a.isControlChecked(ov.nodeId)
+            let lbl = if ov.kind == FORM_OV_RADIO { if isChecked { "(*)" } else { "( )" } } else { if isChecked { "[x]" } else { "[ ]" } }
+            wid = ui.button(callTag, &lbl, btnSty, lex_arena.packPad(3, 3, 2, 2),
+                            lex_arena.axisFitBounded(max(24, wPt), 64), lex_arena.axisFitBounded(max(20, hPt), 48))
+            state.formWidgets.put(wid, ov.nodeId)
+        } else if ov.kind == FORM_OV_SELECT {
+            var lbl = "Select"
+            let selOpt = a.selectedOptionNode(ov.nodeId)
+            if selOpt != dom.NONE_NODE {
+                let t = strings.trim(&a.textContent(selOpt))
+                if len(t) > 0 { lbl = t }
+            }
+            let btnLbl = lbl + " v"
+            wid = ui.button(callTag, &btnLbl, btnSty, lex_arena.packPad(6, 6, 4, 4), sx, sy)
+            state.formWidgets.put(wid, ov.nodeId)
+            if state.openSelectNodeId == ov.nodeId { state.openSelectAnchorId = wid }
+        }
+        if wid != u32(0) { ui.setAbsPos(wid, ov.x * z, ov.y * z, ov.zIndex + zBoost) }
+    }
+}
+
+// ---------------------------------------------------------------- Public Paint & Cache Purge API
+
+pub fn paintViewport(
+    ui: mut &lexui.Ui, a: &dom.DomArena, styles: &cascade.StyleTable,
+    tree: &layout.LayoutTree, state: mut &PaintState, scrollY: float, _overscanPx: float
+): PaintStats {
+    let t0 = time.monotonicNs()
+    state.frameGen = state.frameGen +% u64(1)
+    state.formWidgets = newFastMap[u32, u32]()
+    state.openSelectAnchorId = u32(0); state.selectOverlayId = u32(0)
+
+    var stats = PaintStats{boxesTotal: 0, boxesVisible: 0, boxesCulled: 0, linksEmitted: 0, imagesBound: 0, canvasOps: 0, paintNs: 0}
+    let justResetScroll = state.resetScrollPending
+    if justResetScroll { state.resetScrollPending = false }
+    let rootLexSty = resolveCanvasStyle(mut &ui, a, styles, tree, mut &state)
+    let z = if state.zoom > 0.0f { max(0.5f, min(3.0f, state.zoom)) } else { 1.0f }
+
+    var liveScrollY = scrollY
+    if liveScrollY <= 0.0f && !justResetScroll && state.scrollWidgetId != u32(0) {
+        match ui.virtualRanges.get(&state.scrollWidgetId) {
+            Some(vr) { if vr.firstRow > 0 { liveScrollY = float(vr.firstRow) / z } }
+            None {}
+        }
+    }
+
+    var cmds: []byte = withCapacity(max(256, len(tree.boxes) * 32))
+    var overlays: []FormOverlayItem = []
+    var fixedRoots: []u32 = []
+    var cmdCount = 0
+    if tree.rootBox != layout.BOX_NONE {
+        paintBoxToCanvas(mut &ui, a, styles, tree, mut &state, mut &cmds, mut &overlays,
+                         tree.rootBox, true, u64(0), 0.0f, 0.0f, liveScrollY, false, mut &fixedRoots,
+                         mut &cmdCount, mut &stats)
+    }
+
+    let baseW = max(1.0f, tree.viewportW)
+    let baseH = max(max(1.0f, tree.viewportH), max(1.0f, tree.contentHeight))
+    let canvasW = max(1, clampPt(baseW * z))
+    let canvasH = max(1, clampPt(baseH * z))
+    let logW = if z != 1.0f { float(canvasW) / z } else { float(canvasW) }
+    let logH = if z != 1.0f { float(canvasH) / z } else { float(canvasH) }
+    let cvFlags = lex_arena.CF_INTERACTIVE | lex_arena.CF_REPORT_HOVER | (if z != 1.0f { lex_arena.CF_SCALE_TO_BOX } else { 0 })
+
+    ui.pushId(int(state.instanceId) *% 2654435761)
+    let _vpBox = ui.beginBox(
+        lexui.tag(&"lexweb-viewport"), lex_arena.NF_DIR_COL | lex_arena.NF_LAYOUT_BOUNDARY | lex_arena.NF_CLIP_CHILDREN,
+        rootLexSty, u32(0), 0, lex_arena.axisGrow(1), lex_arena.axisGrow(1)
+    )
+    let scrollRow = if scrollY > 0.0f { clampPt(scrollY * z) } else if justResetScroll { 0 } else { -1 }
+    state.scrollWidgetId = ui.beginScroll(
+        lexui.tag(&"lexweb-scroll"), rootLexSty, u32(0), 0,
+        lex_arena.axisGrow(1), lex_arena.axisGrow(1), 0, SCROLL_ROW_PT, scrollRow
+    )
+    if len(ui.currNodes) > 0 {
+        let lastIdx = len(ui.currNodes) - 1
+        ui.currNodes[lastIdx].flags = ui.currNodes[lastIdx].flags | lex_arena.NF_LAYOUT_BOUNDARY
+    }
+
+    let _pageWrap = ui.beginBox(
+        lexui.tag(&"lexweb-page-wrap"), 0, rootLexSty, u32(0), 0,
+        lex_arena.axisFixed(canvasW), lex_arena.axisFixed(canvasH)
+    )
+    state.pageCanvasId = ui.canvas(
+        lexui.tag(&"lexweb-page-canvas"), rootLexSty,
+        lex_arena.axisFixed(canvasW), lex_arena.axisFixed(canvasH),
+        cvFlags, logW, logH, &cmds
+    )
+    if len(overlays) > 0 { emitFormOverlays(mut &ui, a, mut &state, &overlays, z, 0) }
+    ui.endBox()
+
+    ui.endScroll()
+
+    // Viewport-pinned position:fixed layers (rendered outside scroll container so they stay pinned on scroll)
+    if len(fixedRoots) > 0 {
+        for fi in 1..len(fixedRoots) {
+            let cur = fixedRoots[fi]; let curZ = tree.boxes[int(cur)].zIndex
+            var j = fi - 1
+            while j >= 0 && tree.boxes[int(fixedRoots[j])].zIndex > curZ { fixedRoots[j + 1] = fixedRoots[j]; j -= 1 }
+            fixedRoots[j + 1] = cur
+        }
+        let fixedSty = state.styleBase + STY_OFF_CLEAR
+        var fixedDummy: []u32 = []
+        for fi in 0..len(fixedRoots) {
+            let fBoxId = fixedRoots[fi]
+            let fbx = tree.boxes[int(fBoxId)]
+            var fb = FixedBounds{x0: fbx.x, y0: fbx.y, x1: fbx.x + fbx.w, y1: fbx.y + fbx.h}
+            expandFixedBounds(tree, styles, fBoxId, mut &fb)
+            let fx0 = max(0.0f, fb.x0); let fy0 = max(0.0f, fb.y0)
+            let fx1 = min(baseW, fb.x1); let fy1 = min(max(1.0f, tree.viewportH), fb.y1)
+            let fw = fx1 - fx0; let fh = fy1 - fy0
+            if fw < 0.5f || fh < 0.5f {
+                let cnt = countSubtreeBoxes(tree, fBoxId)
+                stats.boxesTotal += cnt; stats.boxesCulled += cnt
+                continue
+            }
+            var fCmds: []byte = withCapacity(256)
+            var fOverlays: []FormOverlayItem = []
+            var fCmdCount = 0
+            paintBoxToCanvas(mut &ui, a, styles, tree, mut &state, mut &fCmds, mut &fOverlays,
+                             fBoxId, false, u64(0), -fx0, -fy0, 0.0f, true, mut &fixedDummy,
+                             mut &fCmdCount, mut &stats)
+            let fz = max(1, clampZIndex(fbx.zIndex))
+            if len(fCmds) > 0 {
+                let fW = max(1, clampPt(fw * z)); let fH = max(1, clampPt(fh * z))
+                let fLogW = if z != 1.0f { float(fW) / z } else { float(fW) }
+                let fLogH = if z != 1.0f { float(fH) / z } else { float(fH) }
+                let fcid = ui.canvas(
+                    lexui.tag(&"lexweb-fixed-canvas") +% (int(fBoxId) *% 2654435761), fixedSty,
+                    lex_arena.axisFixed(fW), lex_arena.axisFixed(fH),
+                    cvFlags, fLogW, fLogH, &fCmds
+                )
+                ui.setAbsPos(fcid, fx0 * z, fy0 * z, fz)
+            }
+            if len(fOverlays) > 0 { emitFormOverlays(mut &ui, a, mut &state, &fOverlays, z, fz + 1) }
+        }
+    }
+
+    renderSelectDropdownOverlay(mut &ui, a, mut &state)
+    ui.endBox()
+    ui.popId()
+
+    stats.paintNs = time.monotonicNs() - t0
+    return stats
+}
+
+pub fn resetStyleCache(state: mut &PaintState) {
+    state.canvasBgCache = u32(0)
+    state.canvasFgCache = u32(0)
+}
+
+/// Undefines uploaded GPU atlas images & clears cached link/form/image maps (used on navigation / 30s blur trim).
+pub fn purgePaintCaches(ui: mut &lexui.Ui, state: mut &PaintState) {
+    for i in 0..len(state.uploadedImgIds) { ui.undefineImage(state.uploadedImgIds[i]) }
+    state.uploadedImgIds = []
+    state.uploadedImages = newFastMap[u32, u32]()
+    state.imageRgba = newFastMap[u32, ImageRgbaAsset]()
+    state.svgRasterKey = newFastMap[u32, int]()
+    state.svgRasterBytes = 0
+    state.svgRasterNodeBytes = newFastMap[u32, int]()
+    state.svgTextCache = newFastMap[u32, svg_compile.SvgCompiled]()
+    state.svgImgCompiled = newFastMap[u32, svg_compile.SvgCompiled]()
+    state.svgSprites = []
+    state.svgImgCount = 0
+    state.svgImgBytes = 0
+    state.maskImgCache = newFastMap[str, u32]()
+    state.canvasCmds = newFastMap[u32, []byte]()
+    state.canvasBgCache = u32(0); state.canvasFgCache = u32(0)
+    state.resetScrollPending = true
+    if state.scrollWidgetId != u32(0) {
+        ui.virtualRanges.put(state.scrollWidgetId, lexui.VirtualRange{firstRow: 0, visibleCount: 1, overscan: 0})
+    }
+    state.fontMap = newFastMap[str, int]()
+    state.linkMap = newFastMap[str, u64]()
+    state.formWidgets = newFastMap[u32, u32]()
+    state.openSelectNodeId = dom.NONE_NODE; state.openSelectAnchorId = u32(0); state.selectOverlayId = u32(0)
+}
+
+// ---------------------------------------------------------------- Interactive Form Helpers & Event Collection
+
+fn maskPasswordText(real: &str): str {
+    var pos = 0; var cnt = 0
+    while pos < len(real) {
+        let dec = strings.decodeAt(real, pos)
+        if dec.size <= 0 { break }
+        pos += dec.size; cnt += 1
+    }
+    return if cnt <= 0 { "" } else { strings.repeat(&"*", cnt) }
+}
+
+fn reconcilePasswordEdit(prevReal: &str, edited: &str): str {
+    var hasMask = false
+    for i in 0..len(edited) { if strByte(edited, i) == '*' { hasMask = true; break } }
+    if !hasMask { return edited.clone() }
+    var prevRunes: []str = []
+    var pp = 0
+    while pp < len(prevReal) {
+        let dec = strings.decodeAt(prevReal, pp)
+        if dec.size <= 0 { break }
+        append(mut &prevRunes, strings.substr(prevReal, pp, dec.size))
+        pp += dec.size
+    }
+    var out = ""; var pIdx = 0; var ep = 0
+    while ep < len(edited) {
+        let dec = strings.decodeAt(edited, ep)
+        if dec.size <= 0 { break }
+        let ch = strings.substr(edited, ep, dec.size)
+        if ch == "*" {
+            if pIdx < len(prevRunes) { out = out + prevRunes[pIdx].clone(); pIdx += 1 }
+        } else {
+            out = out + ch
+        }
+        ep += dec.size
+    }
+    return out
+}
+
+pub fn findEnclosingForm(a: &dom.DomArena, nodeId: u32): u32 { return a.findEnclosingForm(nodeId) }
+
+fn collectSelectOptionsRec(a: &dom.DomArena, cur: u32, out: mut &[]u32) {
+    var ch = a.nodes[int(cur)].firstChild
+    while ch != dom.NONE_NODE {
+        let tk = a.nodes[int(ch)].tagOrKind
+        if tk == dom.TAG_OPTION { append(out, ch) }
+        else if tk == dom.TAG_OPTGROUP { collectSelectOptionsRec(a, ch, out) }
+        ch = a.nodes[int(ch)].nextSibling
+    }
+}
+
+pub fn selectedOptionNode(a: &dom.DomArena, selectNodeId: u32): u32 { return a.selectedOptionNode(selectNodeId) }
+
+pub fn selectOptionInDom(a: mut &dom.DomArena, selectNodeId: u32, optNodeId: u32) { a.selectOption(selectNodeId, optNodeId) }
+
+fn renderSelectDropdownOverlay(ui: mut &lexui.Ui, a: &dom.DomArena, state: mut &PaintState) {
+    let selId = state.openSelectNodeId
+    if selId == dom.NONE_NODE || state.openSelectAnchorId == u32(0) || int(selId) >= len(a.nodes) { return }
+    var opts: []u32 = []
+    collectSelectOptionsRec(a, selId, mut &opts)
+    if len(opts) == 0 { return }
+    state.selectOverlayId = ui.beginOverlay(
+        lexui.tag(&"lexweb-select-ov") +% int(selId), state.styleBase + STY_OFF_OV,
+        lex_arena.packPad(4, 4, 4, 4), 2, lex_arena.axisFitBounded(140, 360), lex_arena.axisFitBounded(28, 240),
+        state.openSelectAnchorId, lex_arena.OV_PLACE_BELOW_START, 0, 2,
+        lex_arena.OF_DISMISS_ESC | lex_arena.OF_DISMISS_OUTSIDE
+    )
+    let curSel = a.selectedOptionNode(selId)
+    let optSty = state.styleBase + STY_OFF_OPT
+    for i in 0..len(opts) {
+        let oid = opts[i]
+        let txt = strings.trim(&a.textContent(oid))
+        let lbl = if oid == curSel { "* " + txt } else { "  " + txt }
+        let owid = ui.button(lexui.tag(&"lexweb-opt") +% (int(oid) * 97 + 1), &lbl, optSty,
+                             lex_arena.packPad(6, 6, 3, 3), lex_arena.axisGrow(1), lex_arena.axisFixed(24))
+        state.formWidgets.put(owid, oid)
+    }
+    ui.endOverlay()
+}
+
+fn findParentSelect(a: &dom.DomArena, optNodeId: u32): u32 {
+    var cur = a.nodes[int(optNodeId)].parent; var guard = 0
+    while cur != dom.NONE_NODE && int(cur) < len(a.nodes) && guard < 16 {
+        if a.nodes[int(cur)].tagOrKind == dom.TAG_SELECT { return cur }
+        cur = a.nodes[int(cur)].parent; guard += 1
+    }
+    return dom.NONE_NODE
+}
+
+/// Collects all interactive form events (input edits, password masking reconciliation,
+/// checkbox/radio toggles, <select> dropdown overlay options, overlay buttons, and Enter/Submit).
+pub fn collectFormActions(ui: &lexui.Ui, state: mut &PaintState, a: mut &dom.DomArena): FormActions {
+    var res = FormActions{mutatedCount: 0, clickedNodes: [], submittedFormNodes: [], submitterNodes: []}
+    var submittedSet: FastMap[u32, bool] = newFastMap()
+
+    for i in 0..len(ui.inputChanges) {
+        let ev = &ui.inputChanges[i]
+        match state.formWidgets.get(&ev.id) {
+            Some(nodeId) {
+                let tk = if int(nodeId) < len(a.nodes) { a.nodes[int(nodeId)].tagOrKind } else { dom.KIND_NONE }
+                var realVal = ev.text.clone()
+                if tk == dom.TAG_INPUT && a.inputTypeLower(nodeId) == "password" {
+                    let prevReal = a.controlValue(nodeId)
+                    realVal = reconcilePasswordEdit(&prevReal, &ev.text)
+                }
+                a.setControlValue(nodeId, &realVal)
+                res.mutatedCount += 1
+                if ev.committed && tk == dom.TAG_INPUT {
+                    let fid = a.findEnclosingForm(nodeId)
+                    if fid != dom.NONE_NODE && !submittedSet.has(&fid) {
+                        submittedSet.put(fid, true)
+                        append(mut &res.submittedFormNodes, fid)
+                        append(mut &res.submitterNodes, dom.NONE_NODE)
+                    }
+                }
+            }
+            None {}
+        }
+    }
+
+    if state.selectOverlayId != u32(0) && ui.wasOverlayDismissed(state.selectOverlayId) {
+        state.openSelectNodeId = dom.NONE_NODE
+    }
+
+    for ai in 0..len(ui.actions) {
+        let act = ui.actions[ai]
+        if act.kind == protocol_wire.ACTION_SUBMIT {
+            match state.formWidgets.get(&act.id) {
+                Some(nodeId) {
+                    if int(nodeId) < len(a.nodes) && a.nodes[int(nodeId)].tagOrKind == dom.TAG_INPUT {
+                        let fid = a.findEnclosingForm(nodeId)
+                        if fid != dom.NONE_NODE && !submittedSet.has(&fid) {
+                            submittedSet.put(fid, true)
+                            append(mut &res.submittedFormNodes, fid)
+                            append(mut &res.submitterNodes, dom.NONE_NODE)
+                        }
+                    }
+                }
+                None {}
+            }
+        } else if act.kind == protocol_wire.ACTION_CLICK {
+            match state.formWidgets.get(&act.id) {
+                Some(nodeId) {
+                    if int(nodeId) >= len(a.nodes) { continue }
+                    let tk = a.nodes[int(nodeId)].tagOrKind
+                    if tk == dom.TAG_OPTION {
+                        let selId = findParentSelect(a, nodeId)
+                        if selId != dom.NONE_NODE {
+                            a.selectOption(selId, nodeId)
+                            state.openSelectNodeId = dom.NONE_NODE
+                            res.mutatedCount += 1
+                            append(mut &res.clickedNodes, selId)
+                        }
+                    } else if tk == dom.TAG_SELECT {
+                        state.openSelectNodeId = if state.openSelectNodeId == nodeId { dom.NONE_NODE } else { nodeId }
+                        res.mutatedCount += 1
+                        append(mut &res.clickedNodes, nodeId)
+                    } else if tk == dom.TAG_INPUT && (a.inputTypeLower(nodeId) == "checkbox" || a.inputTypeLower(nodeId) == "radio") {
+                        a.toggleControlChecked(nodeId)
+                        res.mutatedCount += 1
+                        append(mut &res.clickedNodes, nodeId)
+                    } else {
+                        append(mut &res.clickedNodes, nodeId)
+                        if a.isSubmitControl(nodeId) {
+                            let fid = a.findEnclosingForm(nodeId)
+                            if fid != dom.NONE_NODE && !submittedSet.has(&fid) {
+                                submittedSet.put(fid, true)
+                                append(mut &res.submittedFormNodes, fid)
+                                append(mut &res.submitterNodes, nodeId)
+                            }
+                        }
+                    }
+                }
+                None {}
+            }
+        }
+    }
+    return res
+}
+
+/// Feeds upstream LexUI InputChanged events back into DomArena live form control state.
+pub fn syncFormEvents(ui: &lexui.Ui, state: mut &PaintState, a: mut &dom.DomArena): int {
+    let acts = collectFormActions(ui, state, a)
+    return acts.mutatedCount
+}

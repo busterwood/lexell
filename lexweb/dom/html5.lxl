@@ -1,0 +1,3065 @@
+// html5: Spec-compliant WHATWG HTML5 tokenizer & tree builder (strict standards mode,
+// zero quirks mode) with AVX2 vector[byte] fast scanning, zero-copy SHARE_RO slices,
+// full 2,125 WHATWG named + numeric entity decoding, implicit tag auto-closing,
+// table synthesis/foster parenting, adoption agency for misnested formatting tags,
+// and foreign SVG/CDATA handling.
+
+import "markdown_entities" as ents
+import "strings"
+import "./arena_dom" as dom
+import "../ipc/shm"
+
+type VB = vector[byte]
+
+const MAX_OPEN_DEPTH: int = 512
+const MAX_AFE_LEN:    int = 256
+const MAX_DOM_NODES:  int = 500000
+
+// ---------------------------------------------------------------- Public result types
+
+pub type StylesheetLink = value record {
+    pub nodeId: u32
+    pub href:   dom.StrSlice
+    pub media:  dom.StrSlice
+}
+
+pub type MetaEntry = value record {
+    pub nodeId:  u32
+    pub name:    dom.StrSlice
+    pub content: dom.StrSlice
+    pub charset: dom.StrSlice
+}
+
+pub type ParseResult = record {
+    pub docId:       u32
+    pub htmlId:      u32
+    pub headId:      u32
+    pub bodyId:      u32
+    pub titleNodeId: u32
+    pub hasDoctype:  bool
+    pub styleNodes:  []u32
+    pub scriptNodes: []u32
+    pub stylesheets: []StylesheetLink
+    pub metas:       []MetaEntry
+    pub nodeCount:   int
+}
+
+type TextScan = value record {
+    end:        int
+    hasAmp:     bool
+    hasCrOrNul: bool
+}
+
+const NUL_DROP: int = 0
+const NUL_FFFD: int = 1
+
+// ---------------------------------------------------------------- Byte & AVX2 scanners
+
+fn isWs(b: byte): bool {
+    return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == byte(0x0c)
+}
+
+fn isAlpha(b: byte): bool {
+    return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+fn isAlnum(b: byte): bool {
+    return isAlpha(b) || (b >= '0' && b <= '9')
+}
+
+fn lowerB(b: byte): byte {
+    if b >= 'A' && b <= 'Z' { return byte(int(b) + 32) }
+    return b
+}
+
+fn isTagNameDelim(b: byte): bool {
+    return isWs(b) || b == '>' || b == '/'
+}
+
+fn isAllWs(src: &[byte], a: int, b: int): bool {
+    var i = a
+    while i < b {
+        if !isWs(src[i]) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn isAllWsOrNul(src: &[byte], a: int, b: int): bool {
+    var i = a
+    while i < b {
+        let c = src[i]
+        if !isWs(c) && c != byte(0) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn scanSpecialBytes(src: &[byte], start: int, end: int): TextScan {
+    let vAmp = VB.splat('&')
+    let vCr = VB.splat('\r')
+    let vNul = VB.splat(byte(0))
+    var hasAmp = false
+    var hasCrOrNul = false
+    var i = start
+    while i + 32 <= end {
+        let v = VB.load(src, i)
+        if (v == vAmp).bitmask() != u64(0) { hasAmp = true }
+        if ((v == vCr).bitmask() | (v == vNul).bitmask()) != u64(0) { hasCrOrNul = true }
+        if hasAmp && hasCrOrNul { return TextScan{end: end, hasAmp: true, hasCrOrNul: true} }
+        i += 32
+    }
+    while i < end {
+        let b = src[i]
+        if b == '&' { hasAmp = true }
+        else if b == '\r' || b == byte(0) { hasCrOrNul = true }
+        i += 1
+    }
+    return TextScan{end: end, hasAmp: hasAmp, hasCrOrNul: hasCrOrNul}
+}
+
+fn findByteAvx2(src: &[byte], start: int, n: int, needle: byte): int {
+    let vN = VB.splat(needle)
+    var i = start
+    while i + 32 <= n {
+        let m = (VB.load(src, i) == vN).bitmask()
+        if m != u64(0) { return i + int(m.trailingZeros()) }
+        i += 32
+    }
+    while i < n && src[i] != needle { i += 1 }
+    return i
+}
+
+/// AVX2 32-byte scan for `stopByte`, '&', '\r', and '\0' simultaneously.
+fn scanUntilByte(src: &[byte], start: int, n: int, stopByte: byte): TextScan {
+    let vStop = VB.splat(stopByte)
+    let vAmp = VB.splat('&')
+    let vCr = VB.splat('\r')
+    let vNul = VB.splat(byte(0))
+    var hasAmp = false
+    var hasCrOrNul = false
+    var i = start
+    while i + 32 <= n {
+        let v = VB.load(src, i)
+        let mStop = (v == vStop).bitmask()
+        let mAmp = (v == vAmp).bitmask()
+        let mSpec = (v == vCr).bitmask() | (v == vNul).bitmask()
+        if mStop != u64(0) {
+            let stop = int(mStop.trailingZeros())
+            if mAmp != u64(0) && int(mAmp.trailingZeros()) < stop { hasAmp = true }
+            if mSpec != u64(0) && int(mSpec.trailingZeros()) < stop { hasCrOrNul = true }
+            return TextScan{end: i + stop, hasAmp: hasAmp, hasCrOrNul: hasCrOrNul}
+        }
+        if mAmp != u64(0) { hasAmp = true }
+        if mSpec != u64(0) { hasCrOrNul = true }
+        i += 32
+    }
+    while i < n {
+        let b = src[i]
+        if b == stopByte { return TextScan{end: i, hasAmp: hasAmp, hasCrOrNul: hasCrOrNul} }
+        if b == '&' { hasAmp = true }
+        else if b == '\r' || b == byte(0) { hasCrOrNul = true }
+        i += 1
+    }
+    return TextScan{end: n, hasAmp: hasAmp, hasCrOrNul: hasCrOrNul}
+}
+
+fn scanUnquotedAttr(src: &[byte], start: int, n: int): TextScan {
+    var hasAmp = false
+    var hasCrOrNul = false
+    var i = start
+    while i < n {
+        let b = src[i]
+        if isWs(b) || b == '>' { break }
+        if b == '&' { hasAmp = true }
+        else if b == '\r' || b == byte(0) { hasCrOrNul = true }
+        i += 1
+    }
+    return TextScan{end: i, hasAmp: hasAmp, hasCrOrNul: hasCrOrNul}
+}
+
+fn matchAsciiLowerAt(src: &[byte], pos: int, n: int, lit: &str): bool {
+    let m = len(lit)
+    if pos + m > n { return false }
+    for k in 0..m {
+        if lowerB(src[pos + k]) != strByte(lit, k) { return false }
+    }
+    return true
+}
+
+/// AVX2-accelerated scan for rawtext/RCDATA closing tag `</tagName...>`
+fn scanRawEnd(src: &[byte], start: int, n: int, tagLit: &str): int {
+    let m = len(tagLit)
+    var i = start
+    while i < n {
+        i = findByteAvx2(src, i, n, '<')
+        if i >= n { return n }
+        if i + 2 + m < n && src[i + 1] == '/' && matchAsciiLowerAt(src, i + 2, n, tagLit) &&
+           isTagNameDelim(src[i + 2 + m]) {
+            return i
+        }
+        i += 1
+    }
+    return n
+}
+
+/// WHATWG HTML5 3-state script data scanner: normal (0), escaped (1), double-escaped (2).
+fn scanScriptEnd(src: &[byte], start: int, n: int): int {
+    var state = 0
+    var i = start
+    while i < n {
+        if state == 0 {
+            i = findByteAvx2(src, i, n, '<')
+            if i >= n { return n }
+            if i + 3 < n && src[i + 1] == '!' && src[i + 2] == '-' && src[i + 3] == '-' {
+                state = 1; i += 2; continue
+            }
+            if i + 8 < n && src[i + 1] == '/' && matchAsciiLowerAt(src, i + 2, n, "script") &&
+               isTagNameDelim(src[i + 8]) {
+                return i
+            }
+            i += 1
+        } else {
+            let b = src[i]
+            if b == '-' && i + 2 < n && src[i + 1] == '-' && src[i + 2] == '>' {
+                state = 0; i += 3; continue
+            }
+            if b == '<' {
+                if state == 1 && i + 7 < n && matchAsciiLowerAt(src, i + 1, n, "script") &&
+                   isTagNameDelim(src[i + 7]) {
+                    state = 2; i += 8; continue
+                }
+                if i + 8 < n && src[i + 1] == '/' && matchAsciiLowerAt(src, i + 2, n, "script") &&
+                   isTagNameDelim(src[i + 8]) {
+                    if state == 1 { return i }
+                    state = 1; i += 9; continue
+                }
+            }
+            i += 1
+        }
+    }
+    return n
+}
+
+/// Scans past tag attributes to closing `>` (returns index after `>`, or -1 on EOF).
+/// Matches HTML5 before-attribute-name state (a leading `=` starts the attribute name).
+fn scanTagClose(src: &[byte], start: int, n: int): int {
+    var i = start
+    while i < n {
+        while i < n && isWs(src[i]) { i += 1 }
+        if i >= n { return -1 }
+        if src[i] == '>' { return i + 1 }
+        if src[i] == '/' {
+            if i + 1 < n && src[i + 1] == '>' { return i + 2 }
+            i += 1
+            continue
+        }
+        // Per HTML5 before-attribute-name: leading '=' is part of attribute name
+        if src[i] == '=' { i += 1 }
+        while i < n && !isWs(src[i]) && src[i] != '=' && src[i] != '>' && src[i] != '/' { i += 1 }
+        while i < n && isWs(src[i]) { i += 1 }
+        if i < n && src[i] == '=' {
+            i += 1
+            while i < n && isWs(src[i]) { i += 1 }
+            if i >= n { return -1 }
+            if src[i] == '"' || src[i] == '\'' {
+                let q = src[i]; i += 1
+                while i < n && src[i] != q { i += 1 }
+                if i >= n { return -1 }
+                i += 1
+            } else {
+                while i < n && !isWs(src[i]) && src[i] != '>' { i += 1 }
+            }
+        }
+    }
+    return -1
+}
+
+/// AVX2-accelerated scan for `-->` closing an HTML comment.
+fn scanCommentEnd(src: &[byte], start: int, n: int): int {
+    var i = start
+    if i < n && src[i] == '>' { return i }
+    if i + 1 < n && src[i] == '-' && src[i + 1] == '>' { return i }
+    while i < n {
+        i = findByteAvx2(src, i, n, '>')
+        if i >= n {
+            if n >= start + 3 && src[n - 1] == '!' && src[n - 2] == '-' && src[n - 3] == '-' { return n - 3 }
+            if n >= start + 2 && src[n - 1] == '-' && src[n - 2] == '-' { return n - 2 }
+            if n >= start + 1 && src[n - 1] == '-' { return n - 1 }
+            return n
+        }
+        if i >= start + 2 && src[i - 1] == '-' && src[i - 2] == '-' { return i - 2 }
+        if i >= start + 3 && src[i - 1] == '!' && src[i - 2] == '-' && src[i - 3] == '-' { return i - 3 }
+        i += 1
+    }
+    return n
+}
+
+/// AVX2-accelerated scan for `]]>` closing a CDATA section.
+fn scanCdataEnd(src: &[byte], start: int, n: int): int {
+    var i = start
+    while i < n {
+        i = findByteAvx2(src, i, n, '>')
+        if i >= n { return n }
+        if i >= start + 2 && src[i - 1] == ']' && src[i - 2] == ']' { return i - 2 }
+        i += 1
+    }
+    return n
+}
+
+// ---------------------------------------------------------------- WHATWG Entity Decoding
+
+const C1_MAP: []int = [
+    0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,
+    0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008D, 0x017D, 0x008F,
+    0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+    0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178
+]
+
+fn sanitizeCodepoint(cp: int): int {
+    if cp == 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
+        return 0xFFFD
+    }
+    if cp >= 0x80 && cp <= 0x9F {
+        return C1_MAP[cp - 0x80]
+    }
+    return cp
+}
+
+fn appendUtf8(pool: mut &[]byte, cp: int) {
+    if cp < 0x80 {
+        append(mut &pool, byte(cp))
+    } else if cp < 0x800 {
+        append(mut &pool, byte(0xC0 | (cp >> 6)))
+        append(mut &pool, byte(0x80 | (cp & 0x3F)))
+    } else if cp < 0x10000 {
+        append(mut &pool, byte(0xE0 | (cp >> 12)))
+        append(mut &pool, byte(0x80 | ((cp >> 6) & 0x3F)))
+        append(mut &pool, byte(0x80 | (cp & 0x3F)))
+    } else {
+        append(mut &pool, byte(0xF0 | (cp >> 18)))
+        append(mut &pool, byte(0x80 | ((cp >> 12) & 0x3F)))
+        append(mut &pool, byte(0x80 | ((cp >> 6) & 0x3F)))
+        append(mut &pool, byte(0x80 | (cp & 0x3F)))
+    }
+}
+
+fn cmpBytesStr(bs: &[byte], off: int, n: int, s: &str): int {
+    let sn = len(s)
+    let mn = if n < sn { n } else { sn }
+    for i in 0..mn {
+        let a = bs[off + i]
+        let b = strByte(s, i)
+        if a != b { return if a < b { -1 } else { 1 } }
+    }
+    if n < sn { return -1 }
+    if n > sn { return 1 }
+    return 0
+}
+
+fn lookupNamedEntity(src: &[byte], a: int, n: int): int {
+    var lo = 0
+    var hi = ents.COUNT
+    while lo < hi {
+        let mid = (lo + hi) >> 1
+        let c = cmpBytesStr(src, a, n, &ents.NAMES[mid])
+        if c == 0 { return mid }
+        if c > 0 { lo = mid + 1 } else { hi = mid }
+    }
+    return -1
+}
+
+/// Decodes HTML5 entities (when decodeEnts=true) and normalizes CR/CRLF->LF and NUL into arena.mutPool.
+fn decodeText(arena: mut &dom.DomArena, src: &[byte], start: int, end: int, decodeEnts: bool, inAttr: bool, nulMode: int): dom.StrSlice {
+    let outOff = len(arena.mutPool)
+    var i = start
+    while i < end {
+        let ch = src[i]
+        if ch == '\r' {
+            append(mut &arena.mutPool, '\n')
+            if i + 1 < end && src[i + 1] == '\n' { i += 2 } else { i += 1 }
+            continue
+        }
+        if ch == byte(0) {
+            if nulMode == NUL_FFFD {
+                append(mut &arena.mutPool, byte(0xEF))
+                append(mut &arena.mutPool, byte(0xBF))
+                append(mut &arena.mutPool, byte(0xBD))
+            }
+            i += 1
+            continue
+        }
+        if !decodeEnts || ch != '&' {
+            append(mut &arena.mutPool, ch)
+            i += 1
+            continue
+        }
+        var j = i + 1
+        if j >= end {
+            append(mut &arena.mutPool, '&')
+            i += 1
+            continue
+        }
+        if src[j] == '#' {
+            j += 1
+            var cp = 0
+            var digits = 0
+            if j < end && (src[j] == 'x' || src[j] == 'X') {
+                j += 1
+                while j < end {
+                    let b = src[j]
+                    var d = -1
+                    if b >= '0' && b <= '9' { d = int(b) - int('0') }
+                    else if b >= 'a' && b <= 'f' { d = int(b) - int('a') + 10 }
+                    else if b >= 'A' && b <= 'F' { d = int(b) - int('A') + 10 }
+                    if d < 0 { break }
+                    if cp <= 0x10FFFF { cp = (cp << 4) + d }
+                    digits += 1
+                    j += 1
+                }
+            } else {
+                while j < end && src[j] >= '0' && src[j] <= '9' {
+                    if cp <= 0x10FFFF { cp = cp * 10 + (int(src[j]) - int('0')) }
+                    digits += 1
+                    j += 1
+                }
+            }
+            if digits > 0 {
+                if j < end && src[j] == ';' { j += 1 }
+                appendUtf8(mut &arena.mutPool, sanitizeCodepoint(cp))
+                i = j
+                continue
+            }
+            append(mut &arena.mutPool, '&')
+            i += 1
+            continue
+        }
+        // Named entity
+        let nameStart = j
+        while j < end && isAlnum(src[j]) && (j - nameStart) < 32 { j += 1 }
+        let nameLen = j - nameStart
+        if nameLen > 0 && j < end && src[j] == ';' {
+            let idx = lookupNamedEntity(src, nameStart, nameLen)
+            if idx >= 0 {
+                appendUtf8(mut &arena.mutPool, ents.CP1[idx])
+                if ents.CP2[idx] != 0 {
+                    appendUtf8(mut &arena.mutPool, ents.CP2[idx])
+                }
+                i = j + 1
+                continue
+            }
+        }
+        // Legacy semicolon-less entities (amp, lt, gt, quot, nbsp, copy, reg)
+        if nameLen >= 2 && nameLen <= 4 {
+            let nextBlocked = inAttr && j < end && (src[j] == '=' || isAlnum(src[j]))
+            if !nextBlocked {
+                var legacyCp = 0
+                if nameLen == 2 {
+                    if cmpBytesStr(src, nameStart, 2, "lt") == 0 { legacyCp = 60 }
+                    else if cmpBytesStr(src, nameStart, 2, "gt") == 0 { legacyCp = 62 }
+                } else if nameLen == 3 {
+                    if cmpBytesStr(src, nameStart, 3, "amp") == 0 { legacyCp = 38 }
+                    else if cmpBytesStr(src, nameStart, 3, "reg") == 0 { legacyCp = 174 }
+                } else if nameLen == 4 {
+                    if cmpBytesStr(src, nameStart, 4, "quot") == 0 { legacyCp = 34 }
+                    else if cmpBytesStr(src, nameStart, 4, "nbsp") == 0 { legacyCp = 160 }
+                    else if cmpBytesStr(src, nameStart, 4, "copy") == 0 { legacyCp = 169 }
+                }
+                if legacyCp != 0 {
+                    appendUtf8(mut &arena.mutPool, legacyCp)
+                    i = j
+                    continue
+                }
+            }
+        }
+        append(mut &arena.mutPool, '&')
+        i += 1
+    }
+    let outLen = len(arena.mutPool) - outOff
+    if outLen == 0 { return dom.emptySlice() }
+    return dom.StrSlice{bufId: u16(0), flags: dom.SLICE_FLAG_DECODED, off: u32(outOff), len: u32(outLen)}
+}
+
+fn makeTextSliceEx(arena: mut &dom.DomArena, bufId: u16, src: &[byte], start: int, end: int,
+                   hasAmp: bool, hasCrOrNul: bool, decodeEnts: bool, inAttr: bool, nulMode: int): dom.StrSlice {
+    let n = end - start
+    if n <= 0 { return dom.emptySlice() }
+    if (decodeEnts && hasAmp) || hasCrOrNul {
+        return decodeText(mut &arena, src, start, end, decodeEnts, inAttr, nulMode)
+    }
+    if bufId > u16(0) {
+        return dom.StrSlice{bufId: bufId, flags: u16(0), off: u32(start), len: u32(n)}
+    }
+    return arena.allocMutBytes(src, start, n)
+}
+
+fn makeRawSlice(arena: mut &dom.DomArena, bufId: u16, src: &[byte], start: int, end: int, decodeEnts: bool): dom.StrSlice {
+    let n = end - start
+    if n <= 0 { return dom.emptySlice() }
+    let sc = scanSpecialBytes(src, start, end)
+    return makeTextSliceEx(mut &arena, bufId, src, start, end, sc.hasAmp, sc.hasCrOrNul, decodeEnts, false, NUL_FFFD)
+}
+
+// ---------------------------------------------------------------- HTML5 Tag Classification (276-byte bitmask table)
+
+const TF_VOID:             u16 = 1
+const TF_HEADING:          u16 = 2
+const TF_CLOSES_P:         u16 = 4
+const TF_FORMATTING:       u16 = 8
+const TF_TABLE_CONTAINER:  u16 = 16
+const TF_IMPLIED_END:      u16 = 32
+const TF_THOROUGH_IMPLIED: u16 = 64
+const TF_HTML_SPECIAL:     u16 = 128
+const TF_FOREIGN_BREAKOUT: u16 = 256
+const TF_IN_HEAD:          u16 = 512
+
+// Indexed by (tagId - dom.TAG_FIRST) for all 138 static tags (276 bytes total).
+const HTML_TAG_FLAGS: []u16 = [
+    128, 384, 384, 388, 256, 484, 8, 385, 129, 128, // html head body div span p a img input textarea
+    128, 128, 132, 390, 390, 390, 390, 390, 390, 388, // select button form h1 h2 h3 h4 h5 h6 ul
+    388, 480, 404, 208, 208, 208, 208, 192, 192, 132, // ol li table thead tbody tfoot tr td th header
+    132, 132, 132, 132, 132, 132, 640, 641, 640, 897, // nav main section article aside footer style link script meta
+    640, 385, 389, 388, 264, 264, 264, 0, 0, 0, // title br hr pre code strong em svg path rect
+    0, 0, 0, 0, 128, 640, 0, 264, 264, 264, // circle canvas video audio iframe template slot b i u
+    264, 264, 264, 256, 256, 0, 96, 96, 132, 0, // s small big sub sup label option optgroup fieldset legend
+    388, 480, 480, 388, 132, 132, 192, 192, 129, 129, // dl dt dd blockquote figure figcaption caption colgroup col area
+    641, 385, 129, 129, 129, 129, 128, 0, 0, 0, // base embed param source track wbr noscript g line polygon
+    0, 0, 0, 0, 0, 0, 132, 132, 4, 132, // polyline ellipse defs use time mark details summary dialog address
+    388, 132, 8, 388, 0, 0, 128, 129, 640, 132, // menu hgroup font center picture math frameset frame noframes xmp
+    128, 256, 96, 96, 96, 96, 264, 641, 641, 128, // noembed ruby rb rt rp rtc nobr basefont bgsound marquee
+    128, 128, 388, 132, 264, 264, 129, 132, 0, 0, // object applet listing plaintext strike tt keygen search mi mo
+    0, 0, 0, 0, 0, 0, 256, 132 // mn ms mtext mglyph malignmark desc var dir
+]
+
+fn tagFlags(t: u16): u16 {
+    if t < dom.TAG_FIRST || int(t) >= dom.STATIC_TAG_END { return u16(0) }
+    return HTML_TAG_FLAGS[int(t) - int(dom.TAG_FIRST)]
+}
+
+pub fn isVoidTag(t: u16): bool { return (tagFlags(t) & TF_VOID) != u16(0) }
+fn isHeadingTag(t: u16): bool { return (tagFlags(t) & TF_HEADING) != u16(0) }
+fn isClosesP(t: u16): bool { return (tagFlags(t) & TF_CLOSES_P) != u16(0) }
+fn isFormattingTag(t: u16): bool { return (tagFlags(t) & TF_FORMATTING) != u16(0) }
+fn isTableContainerTag(t: u16): bool { return (tagFlags(t) & TF_TABLE_CONTAINER) != u16(0) }
+fn isImpliedEndTag(t: u16): bool { return (tagFlags(t) & TF_IMPLIED_END) != u16(0) }
+fn isThoroughImpliedEndTag(t: u16): bool { return (tagFlags(t) & TF_THOROUGH_IMPLIED) != u16(0) }
+fn isHtmlSpecialTag(t: u16): bool { return (tagFlags(t) & TF_HTML_SPECIAL) != u16(0) }
+fn isForeignBreakoutTag(t: u16): bool { return (tagFlags(t) & TF_FOREIGN_BREAKOUT) != u16(0) }
+fn isInHeadTag(t: u16): bool { return (tagFlags(t) & TF_IN_HEAD) != u16(0) }
+
+fn parseDoctypeCanon(arena: mut &dom.DomArena, bufId: u16, src: &[byte], start: int, end: int): dom.StrSlice {
+    // Fast zero-copy path for exact canonical "DOCTYPE html"
+    if bufId > u16(0) && (end - start) == 12 &&
+       src[start] == 'D' && src[start + 1] == 'O' && src[start + 2] == 'C' && src[start + 3] == 'T' &&
+       src[start + 4] == 'Y' && src[start + 5] == 'P' && src[start + 6] == 'E' && src[start + 7] == ' ' &&
+       src[start + 8] == 'h' && src[start + 9] == 't' && src[start + 10] == 'm' && src[start + 11] == 'l' {
+        return dom.StrSlice{bufId: bufId, flags: u16(0), off: u32(start), len: u32(12)}
+    }
+    var i = start + 7 // past "doctype"
+    while i < end && isWs(src[i]) { i += 1 }
+    var nameBytes: []byte = []
+    while i < end && !isWs(src[i]) {
+        if src[i] == byte(0) {
+            append(mut &nameBytes, byte(0xEF)); append(mut &nameBytes, byte(0xBF)); append(mut &nameBytes, byte(0xBD))
+        } else {
+            append(mut &nameBytes, lowerB(src[i]))
+        }
+        i += 1
+    }
+    while i < end && isWs(src[i]) { i += 1 }
+    var pubId = ""
+    var sysId = ""
+    var hasIds = false
+    if i + 6 <= end && matchAsciiLowerAt(src, i, end, "public") {
+        i += 6
+        while i < end && isWs(src[i]) { i += 1 }
+        if i < end && (src[i] == '"' || src[i] == '\'') {
+            let q = src[i]; i += 1; let s0 = i
+            while i < end && src[i] != q { i += 1 }
+            pubId = strFromBytes(&src[s0..i])
+            if i < end { i += 1 }
+            hasIds = true
+            while i < end && isWs(src[i]) { i += 1 }
+            if i < end && (src[i] == '"' || src[i] == '\'') {
+                let q2 = src[i]; i += 1; let s1 = i
+                while i < end && src[i] != q2 { i += 1 }
+                sysId = strFromBytes(&src[s1..i])
+            }
+        }
+    } else if i + 6 <= end && matchAsciiLowerAt(src, i, end, "system") {
+        i += 6
+        while i < end && isWs(src[i]) { i += 1 }
+        if i < end && (src[i] == '"' || src[i] == '\'') {
+            let q = src[i]; i += 1; let s0 = i
+            while i < end && src[i] != q { i += 1 }
+            sysId = strFromBytes(&src[s0..i])
+            hasIds = true
+        }
+    }
+    var out = "DOCTYPE "
+    if len(nameBytes) > 0 { out += strFromBytes(&nameBytes) }
+    if hasIds { out += " \"" + pubId + "\" \"" + sysId + "\"" }
+    return arena.allocMutStr(&out)
+}
+
+const SVG_TAG_MIXED: []str = [
+    "altGlyph", "altGlyphDef", "altGlyphItem", "animateColor", "animateMotion",
+    "animateTransform", "clipPath", "feBlend", "feColorMatrix", "feComponentTransfer",
+    "feComposite", "feConvolveMatrix", "feDiffuseLighting", "feDisplacementMap",
+    "feDistantLight", "feDropShadow", "feFlood", "feFuncA", "feFuncB", "feFuncG",
+    "feFuncR", "feGaussianBlur", "feImage", "feMerge", "feMergeNode", "feMorphology",
+    "feOffset", "fePointLight", "feSpecularLighting", "feSpotLight", "feTile",
+    "feTurbulence", "foreignObject", "glyphRef", "linearGradient", "radialGradient",
+    "textPath"
+]
+
+const SVG_ATTR_MIXED: []str = [
+    "attributeName", "attributeType", "baseFrequency", "baseProfile", "calcMode",
+    "clipPathUnits", "diffuseConstant", "edgeMode", "filterUnits", "glyphRef",
+    "gradientTransform", "gradientUnits", "kernelMatrix", "kernelUnitLength",
+    "keyPoints", "keySplines", "keyTimes", "lengthAdjust", "limitingConeAngle",
+    "markerHeight", "markerUnits", "markerWidth", "maskContentUnits", "maskUnits",
+    "numOctaves", "pathLength", "patternContentUnits", "patternTransform",
+    "patternUnits", "pointsAtX", "pointsAtY", "pointsAtZ", "preserveAlpha",
+    "preserveAspectRatio", "primitiveUnits", "refX", "refY", "repeatCount",
+    "repeatDur", "requiredExtensions", "requiredFeatures", "specularConstant",
+    "specularExponent", "spreadMethod", "startOffset", "stdDeviation", "stitchTiles",
+    "surfaceScale", "systemLanguage", "tableValues", "targetX", "targetY",
+    "textLength", "viewBox", "viewTarget", "xChannelSelector", "yChannelSelector",
+    "zoomAndPan"
+]
+
+fn lookupAsciiCaseTable(src: &[byte], off: int, n: int, vals: &[str]): str {
+    var lo = 0
+    var hi = len(vals)
+    while lo < hi {
+        let mid = (lo + hi) >> 1
+        let k = &vals[mid]
+        let kn = len(k)
+        let mn = if n < kn { n } else { kn }
+        var cmp = 0
+        for i in 0..mn {
+            let a = lowerB(src[off + i])
+            let b = lowerB(strByte(k, i))
+            if a != b { cmp = if a < b { -1 } else { 1 }; break }
+        }
+        if cmp == 0 {
+            if n < kn { cmp = -1 } else if n > kn { cmp = 1 }
+        }
+        if cmp == 0 { return vals[mid].clone() }
+        if cmp > 0 { lo = mid + 1 } else { hi = mid }
+    }
+    return ""
+}
+
+fn adjustSvgTagName(src: &[byte], off: int, n: int): str {
+    if n < 6 || n > 19 { return "" }
+    return lookupAsciiCaseTable(src, off, n, &SVG_TAG_MIXED)
+}
+
+fn adjustSvgAttrName(src: &[byte], off: int, n: int): str {
+    if n < 4 || n > 19 { return "" }
+    return lookupAsciiCaseTable(src, off, n, &SVG_ATTR_MIXED)
+}
+
+fn adjustMathAttrName(src: &[byte], off: int, n: int): str {
+    if n == 13 && matchAsciiLowerAt(src, off, off + n, "definitionurl") {
+        return "definitionURL"
+    }
+    return ""
+}
+
+fn hasStylesheetToken(src: &[byte], start: int, end: int): bool {
+    var i = start
+    var hasSheet = false
+    var hasAlt = false
+    while i < end {
+        while i < end && isWs(src[i]) { i += 1 }
+        let s0 = i
+        while i < end && !isWs(src[i]) { i += 1 }
+        let n = i - s0
+        if n == 10 && matchAsciiLowerAt(src, s0, end, "stylesheet") {
+            hasSheet = true
+        } else if n == 9 && matchAsciiLowerAt(src, s0, end, "alternate") {
+            hasAlt = true
+        }
+    }
+    return hasSheet && !hasAlt
+}
+
+// ---------------------------------------------------------------- Tree Builder State
+
+const MODE_INITIAL:          int = 0
+const MODE_BEFORE_HTML:      int = 1
+const MODE_BEFORE_HEAD:      int = 2
+const MODE_IN_HEAD:          int = 3
+const MODE_IN_HEAD_NOSCRIPT: int = 4
+const MODE_AFTER_HEAD:       int = 5
+const MODE_IN_BODY:          int = 6
+const MODE_IN_TABLE:         int = 7
+const MODE_IN_CAPTION:       int = 8
+const MODE_IN_COLGROUP:      int = 9
+const MODE_IN_TABLE_BODY:    int = 10
+const MODE_IN_ROW:           int = 11
+const MODE_IN_CELL:          int = 12
+const MODE_IN_TEMPLATE:      int = 13
+const MODE_AFTER_BODY:       int = 14
+const MODE_IN_FRAMESET:      int = 15
+const MODE_AFTER_FRAMESET:   int = 16
+const MODE_AFTER_AFTER_BODY: int = 17
+const MODE_AFTER_AFTER_FS:   int = 18
+
+const RAW_NONE:      int = 0
+const RAW_SCRIPT:    int = 1
+const RAW_RAWTEXT:   int = 2
+const RAW_RCDATA:    int = 3
+const RAW_PLAINTEXT: int = 4
+
+const SCOPE_DEFAULT: int = 0
+const SCOPE_BUTTON:  int = 1
+const SCOPE_LIST:    int = 2
+const SCOPE_TABLE:   int = 3
+
+type StackEntry = value record {
+    nodeId: u32
+    tag:    u16
+}
+
+type ParsedAttr = value record {
+    aStart:     int
+    aLen:       int
+    vStart:     int
+    vEnd:       int
+    hasAmp:     bool
+    hasCrOrNul: bool
+    hasVal:     bool
+}
+
+type StartOutcome = value record {
+    rawKind:    int
+    insertedId: u32
+    rawTag:     u16
+}
+
+type TreeBuilder = record {
+    docId:           u32
+    htmlId:          u32
+    headId:          u32
+    bodyId:          u32
+    formId:          u32
+    titleNodeId:     u32
+    hasDoctype:      bool
+    framesetOk:      bool
+    skipNextNewline: bool
+    fosterParenting: bool
+    mode:            int
+    open:            []StackEntry
+    afe:             []StackEntry
+    templateModes:   []int
+    tmpAttrs:        []ParsedAttr
+    tmpAttrLen:      int
+    styleNodes:      []u32
+    scriptNodes:     []u32
+    stylesheets:     []StylesheetLink
+    metas:           []MetaEntry
+    dsdModes:        FastMap[u32, int]
+    allowDsd:        bool
+}
+
+fn newBuilder(arena: mut &dom.DomArena, allowDsd: bool): TreeBuilder {
+    let docId = arena.allocDocument()
+    return TreeBuilder{
+        docId: docId, htmlId: dom.NONE_NODE, headId: dom.NONE_NODE, bodyId: dom.NONE_NODE,
+        formId: dom.NONE_NODE, titleNodeId: dom.NONE_NODE,
+        hasDoctype: false, framesetOk: true, skipNextNewline: false, fosterParenting: false,
+        mode: MODE_INITIAL, open: withCapacity(32), afe: withCapacity(16),
+        templateModes: withCapacity(8), tmpAttrs: withCapacity(16), tmpAttrLen: 0,
+        styleNodes: [], scriptNodes: [], stylesheets: [], metas: [],
+        dsdModes: newFastMap[u32, int](), allowDsd: allowDsd
+    }
+}
+
+fn removeAtStack(arr: mut &[]StackEntry, idx: int) {
+    let n = len(arr)
+    if idx < 0 || idx >= n { return }
+    var i = idx
+    while i + 1 < n { arr[i] = arr[i + 1]; i += 1 }
+    let _p = pop(mut &arr)
+}
+
+fn insertAtStack(arr: mut &[]StackEntry, idx: int, val: StackEntry) {
+    var pos = idx
+    if pos < 0 { pos = 0 } else if pos > len(arr) { pos = len(arr) }
+    append(mut &arr, val)
+    var i = len(arr) - 1
+    while i > pos { arr[i] = arr[i - 1]; i -= 1 }
+    arr[pos] = val
+}
+
+fn noRaw(): StartOutcome {
+    return StartOutcome{rawKind: RAW_NONE, insertedId: dom.NONE_NODE, rawTag: dom.KIND_NONE}
+}
+
+fn rawTagLit(t: u16): str {
+    if t == dom.TAG_STYLE { return "style" }
+    if t == dom.TAG_TITLE { return "title" }
+    if t == dom.TAG_TEXTAREA { return "textarea" }
+    if t == dom.TAG_IFRAME { return "iframe" }
+    if t == dom.TAG_XMP { return "xmp" }
+    if t == dom.TAG_NOEMBED { return "noembed" }
+    if t == dom.TAG_NOFRAMES { return "noframes" }
+    return "script"
+}
+
+fn (tb: &TreeBuilder) topNode(): u32 {
+    let k = len(tb.open)
+    if k == 0 { return tb.docId }
+    return tb.open[k - 1].nodeId
+}
+
+fn (tb: &TreeBuilder) topTag(): u16 {
+    let k = len(tb.open)
+    if k == 0 { return dom.KIND_DOCUMENT }
+    return tb.open[k - 1].tag
+}
+
+fn (tb: mut &TreeBuilder) pushOpen(nodeId: u32, tag: u16): bool {
+    if len(tb.open) >= MAX_OPEN_DEPTH { return false }
+    append(mut &tb.open, StackEntry{nodeId: nodeId, tag: tag})
+    return true
+}
+
+fn (tb: mut &TreeBuilder) popOpen(): u16 {
+    if len(tb.open) == 0 { return dom.KIND_NONE }
+    return pop(mut &tb.open).tag
+}
+
+fn (tb: mut &TreeBuilder) popUntilHtmlTag(arena: &dom.DomArena, target: u16) {
+    let minKeep = if target == dom.TAG_HTML { 0 } else { 1 }
+    while len(tb.open) > minKeep {
+        let pn = tb.topNode()
+        let pt = tb.popOpen()
+        if pt == target && isHtmlNs(arena, pn) { break }
+    }
+}
+
+fn (tb: mut &TreeBuilder) removeOpenNode(nodeId: u32) {
+    var i = len(tb.open) - 1
+    while i >= 0 {
+        if tb.open[i].nodeId == nodeId { removeAtStack(mut &tb.open, i); return }
+        i -= 1
+    }
+}
+
+fn (tb: &TreeBuilder) findOpenNode(nodeId: u32): int {
+    var i = len(tb.open) - 1
+    while i >= 0 {
+        if tb.open[i].nodeId == nodeId { return i }
+        i -= 1
+    }
+    return -1
+}
+
+fn (tb: &TreeBuilder) hasInputHiddenType(src: &[byte]): bool {
+    for k in 0..tb.tmpAttrLen {
+        let pa = tb.tmpAttrs[k]
+        if pa.aLen == 4 && matchAsciiLowerAt(src, pa.aStart, pa.aStart + 4, "type") {
+            return pa.hasVal && (pa.vEnd - pa.vStart) == 6 && matchAsciiLowerAt(src, pa.vStart, pa.vEnd, "hidden")
+        }
+    }
+    return false
+}
+
+fn isHtmlNs(arena: &dom.DomArena, nodeId: u32): bool {
+    if nodeId == dom.NONE_NODE { return true }
+    return (arena.nodes[int(nodeId)].flags & (dom.FLAG_SVG_NS | dom.FLAG_MATHML_NS)) == u16(0)
+}
+
+fn isMathMlTextIntPt(arena: &dom.DomArena, nodeId: u32, tag: u16): bool {
+    if (arena.nodes[int(nodeId)].flags & dom.FLAG_MATHML_NS) == u16(0) { return false }
+    return tag == dom.TAG_MI || tag == dom.TAG_MO || tag == dom.TAG_MN ||
+           tag == dom.TAG_MS || tag == dom.TAG_MTEXT
+}
+
+fn isHtmlIntPt(arena: &dom.DomArena, nodeId: u32): bool {
+    return (arena.nodes[int(nodeId)].flags & dom.FLAG_HTML_INT_PT) != u16(0)
+}
+
+fn isSpecialNode(arena: &dom.DomArena, nodeId: u32, tag: u16): bool {
+    if isHtmlNs(arena, nodeId) { return isHtmlSpecialTag(tag) }
+    if isMathMlTextIntPt(arena, nodeId, tag) || isHtmlIntPt(arena, nodeId) { return true }
+    return (arena.nodes[int(nodeId)].flags & dom.FLAG_MATHML_NS) != u16(0) &&
+           tag >= dom.TAG_CUSTOM && arena.tagName(tag) == "annotation-xml"
+}
+
+fn isDefaultScopeBarrierNode(arena: &dom.DomArena, nodeId: u32, tag: u16): bool {
+    if isHtmlNs(arena, nodeId) {
+        return tag == dom.TAG_APPLET || tag == dom.TAG_CAPTION || tag == dom.TAG_HTML ||
+               tag == dom.TAG_TABLE || tag == dom.TAG_TD || tag == dom.TAG_TH ||
+               tag == dom.TAG_MARQUEE || tag == dom.TAG_OBJECT || tag == dom.TAG_TEMPLATE
+    }
+    if isMathMlTextIntPt(arena, nodeId, tag) { return true }
+    let fl = arena.nodes[int(nodeId)].flags
+    if (fl & dom.FLAG_SVG_NS) != u16(0) {
+        return tag == dom.TAG_DESC || tag == dom.TAG_TITLE ||
+               (tag >= dom.TAG_CUSTOM && arena.tagName(tag) == "foreignObject")
+    }
+    return (fl & dom.FLAG_MATHML_NS) != u16(0) &&
+           tag >= dom.TAG_CUSTOM && arena.tagName(tag) == "annotation-xml"
+}
+
+fn (tb: &TreeBuilder) hasOpenHtmlTag(arena: &dom.DomArena, target: u16): bool {
+    var i = len(tb.open) - 1
+    while i >= 0 {
+        if tb.open[i].tag == target && isHtmlNs(arena, tb.open[i].nodeId) { return true }
+        i -= 1
+    }
+    return false
+}
+
+fn (tb: &TreeBuilder) findInScopeKind(arena: &dom.DomArena, target: u16, scopeKind: int): int {
+    var i = len(tb.open) - 1
+    while i >= 0 {
+        let e = tb.open[i]
+        let html = isHtmlNs(arena, e.nodeId)
+        if e.tag == target && html { return i }
+        if scopeKind == SCOPE_TABLE {
+            if html && (e.tag == dom.TAG_TABLE || e.tag == dom.TAG_HTML || e.tag == dom.TAG_TEMPLATE) { return -1 }
+        } else {
+            if scopeKind == SCOPE_BUTTON && html && e.tag == dom.TAG_BUTTON { return -1 }
+            if scopeKind == SCOPE_LIST && html && (e.tag == dom.TAG_OL || e.tag == dom.TAG_UL) { return -1 }
+            if isDefaultScopeBarrierNode(arena, e.nodeId, e.tag) { return -1 }
+        }
+        i -= 1
+    }
+    return -1
+}
+
+fn (tb: &TreeBuilder) findNodeInScope(arena: &dom.DomArena, targetNode: u32): bool {
+    var i = len(tb.open) - 1
+    while i >= 0 {
+        let e = tb.open[i]
+        if e.nodeId == targetNode { return true }
+        if isDefaultScopeBarrierNode(arena, e.nodeId, e.tag) { return false }
+        i -= 1
+    }
+    return false
+}
+
+fn (tb: &TreeBuilder) findHeadingInScope(arena: &dom.DomArena): int {
+    var i = len(tb.open) - 1
+    while i >= 0 {
+        let e = tb.open[i]
+        if isHeadingTag(e.tag) && isHtmlNs(arena, e.nodeId) { return i }
+        if isDefaultScopeBarrierNode(arena, e.nodeId, e.tag) { return -1 }
+        i -= 1
+    }
+    return -1
+}
+
+fn (tb: &TreeBuilder) nodeInsertParent(arena: &dom.DomArena, elemId: u32): u32 {
+    if elemId == dom.NONE_NODE { return tb.docId }
+    let nd = arena.nodes[int(elemId)]
+    if nd.tagOrKind == dom.TAG_TEMPLATE && (nd.flags & (dom.FLAG_SVG_NS | dom.FLAG_MATHML_NS)) == u16(0) {
+        let fc = nd.firstChild
+        if fc != dom.NONE_NODE && arena.nodes[int(fc)].tagOrKind == dom.KIND_DOC_FRAGMENT { return fc }
+    }
+    return elemId
+}
+
+fn (tb: &TreeBuilder) insertTarget(arena: &dom.DomArena): u32 {
+    return tb.nodeInsertParent(arena, tb.topNode())
+}
+
+fn (tb: mut &TreeBuilder) insertNodeAt(arena: mut &dom.DomArena, childId: u32, overrideTarget: u32) {
+    let targetElem = if overrideTarget != dom.NONE_NODE { overrideTarget } else { tb.topNode() }
+    let tTag = if targetElem != dom.NONE_NODE { arena.nodes[int(targetElem)].tagOrKind } else { dom.KIND_DOCUMENT }
+    if tb.fosterParenting && isHtmlNs(arena, targetElem) && isTableContainerTag(tTag) {
+        var lastTbl = -1
+        var lastTpl = -1
+        var i = len(tb.open) - 1
+        while i >= 0 {
+            let e = tb.open[i]
+            if isHtmlNs(arena, e.nodeId) {
+                if lastTbl < 0 && e.tag == dom.TAG_TABLE { lastTbl = i }
+                if lastTpl < 0 && e.tag == dom.TAG_TEMPLATE { lastTpl = i }
+            }
+            i -= 1
+        }
+        if lastTpl >= 0 && (lastTbl < 0 || lastTpl > lastTbl) {
+            arena.appendChild(tb.nodeInsertParent(arena, tb.open[lastTpl].nodeId), childId)
+            return
+        }
+        if lastTbl >= 0 {
+            let tableId = tb.open[lastTbl].nodeId
+            let tp = arena.nodes[int(tableId)].parent
+            if tp != dom.NONE_NODE { arena.insertBefore(tp, childId, tableId); return }
+            if lastTbl > 0 { arena.appendChild(tb.nodeInsertParent(arena, tb.open[lastTbl - 1].nodeId), childId); return }
+        }
+        if len(tb.open) > 0 { arena.appendChild(tb.open[0].nodeId, childId); return }
+    }
+    arena.appendChild(tb.nodeInsertParent(arena, targetElem), childId)
+}
+
+fn (tb: mut &TreeBuilder) closeToIndex(idx: int) {
+    while len(tb.open) > idx { let _p = tb.popOpen() }
+}
+
+fn (tb: mut &TreeBuilder) generateImpliedEndTags(arena: &dom.DomArena, exclude: u16) {
+    while len(tb.open) > 0 {
+        let top = tb.topNode()
+        let t = tb.topTag()
+        if !isHtmlNs(arena, top) || t == exclude || !isImpliedEndTag(t) { break }
+        let _p = tb.popOpen()
+    }
+}
+
+fn (tb: mut &TreeBuilder) generateImpliedEndTagsThorough(arena: &dom.DomArena) {
+    while len(tb.open) > 0 {
+        let top = tb.topNode()
+        let t = tb.topTag()
+        if !isHtmlNs(arena, top) || !isThoroughImpliedEndTag(t) { break }
+        let _p = tb.popOpen()
+    }
+}
+
+fn (tb: mut &TreeBuilder) closePElement(arena: &dom.DomArena) {
+    tb.generateImpliedEndTags(arena, dom.TAG_P)
+    tb.popUntilHtmlTag(arena, dom.TAG_P)
+}
+
+fn (tb: mut &TreeBuilder) closeCaption(arena: &dom.DomArena): bool {
+    if tb.findInScopeKind(arena, dom.TAG_CAPTION, SCOPE_TABLE) < 0 { return false }
+    tb.generateImpliedEndTags(arena, dom.KIND_NONE)
+    tb.popUntilHtmlTag(arena, dom.TAG_CAPTION)
+    tb.clearAfeToMarker()
+    tb.mode = MODE_IN_TABLE
+    return true
+}
+
+fn (tb: mut &TreeBuilder) clearStackToTableContext(arena: &dom.DomArena) {
+    while len(tb.open) > 1 {
+        let nid = tb.topNode(); let t = tb.topTag()
+        if isHtmlNs(arena, nid) && (t == dom.TAG_TABLE || t == dom.TAG_TEMPLATE || t == dom.TAG_HTML) { break }
+        let _p = tb.popOpen()
+    }
+}
+
+fn (tb: mut &TreeBuilder) clearStackToTableBodyContext(arena: &dom.DomArena) {
+    while len(tb.open) > 1 {
+        let nid = tb.topNode(); let t = tb.topTag()
+        if isHtmlNs(arena, nid) && (t == dom.TAG_TBODY || t == dom.TAG_TFOOT || t == dom.TAG_THEAD ||
+                                    t == dom.TAG_TEMPLATE || t == dom.TAG_HTML) { break }
+        let _p = tb.popOpen()
+    }
+}
+
+fn (tb: mut &TreeBuilder) clearStackToTableRowContext(arena: &dom.DomArena) {
+    while len(tb.open) > 1 {
+        let nid = tb.topNode(); let t = tb.topTag()
+        if isHtmlNs(arena, nid) && (t == dom.TAG_TR || t == dom.TAG_TEMPLATE || t == dom.TAG_HTML) { break }
+        let _p = tb.popOpen()
+    }
+}
+
+fn (tb: mut &TreeBuilder) resetInsertionMode(arena: &dom.DomArena) {
+    var i = len(tb.open) - 1
+    while i >= 0 {
+        let last = (i == 0)
+        let e = tb.open[i]
+        if isHtmlNs(arena, e.nodeId) {
+            let t = e.tag
+            if t == dom.TAG_TD || t == dom.TAG_TH { if !last { tb.mode = MODE_IN_CELL; return } }
+            else if t == dom.TAG_TR { tb.mode = MODE_IN_ROW; return }
+            else if t == dom.TAG_TBODY || t == dom.TAG_THEAD || t == dom.TAG_TFOOT { tb.mode = MODE_IN_TABLE_BODY; return }
+            else if t == dom.TAG_CAPTION { tb.mode = MODE_IN_CAPTION; return }
+            else if t == dom.TAG_COLGROUP { tb.mode = MODE_IN_COLGROUP; return }
+            else if t == dom.TAG_TABLE { tb.mode = MODE_IN_TABLE; return }
+            else if t == dom.TAG_TEMPLATE {
+                tb.mode = if len(tb.templateModes) > 0 { tb.templateModes[len(tb.templateModes) - 1] } else { MODE_IN_TEMPLATE }
+                return
+            } else if t == dom.TAG_HEAD { if !last { tb.mode = MODE_IN_HEAD; return } }
+            else if t == dom.TAG_BODY { tb.mode = MODE_IN_BODY; return }
+            else if t == dom.TAG_FRAMESET { tb.mode = MODE_IN_FRAMESET; return }
+            else if t == dom.TAG_HTML {
+                tb.mode = if tb.headId == dom.NONE_NODE { MODE_BEFORE_HEAD } else { MODE_AFTER_HEAD }
+                return
+            }
+        }
+        if last { tb.mode = MODE_IN_BODY; return }
+        i -= 1
+    }
+    tb.mode = MODE_IN_BODY
+}
+
+// ---------------------------------------------------------------- Active Formatting Elements & AAA
+
+fn sliceByteAtCur(arena: &dom.DomArena, curBufId: u16, curSrc: &[byte], sl: dom.StrSlice, idx: int): byte {
+    if sl.bufId == curBufId && curBufId > u16(0) { return curSrc[int(sl.off) + idx] }
+    return arena.sliceByteAt(sl, idx)
+}
+
+fn isSliceAllWsCur(arena: &dom.DomArena, curBufId: u16, curSrc: &[byte], sl: dom.StrSlice): bool {
+    let n = int(sl.len)
+    for i in 0..n {
+        if !isWs(sliceByteAtCur(arena, curBufId, curSrc, sl, i)) { return false }
+    }
+    return true
+}
+
+fn slicesEqualCur(arena: &dom.DomArena, curBufId: u16, curSrc: &[byte], a: dom.StrSlice, b: dom.StrSlice): bool {
+    if a.len != b.len { return false }
+    let n = int(a.len)
+    for i in 0..n {
+        if sliceByteAtCur(arena, curBufId, curSrc, a, i) != sliceByteAtCur(arena, curBufId, curSrc, b, i) { return false }
+    }
+    return true
+}
+
+fn attrsEqual(arena: &dom.DomArena, curBufId: u16, curSrc: &[byte], aId: u32, bId: u32): bool {
+    var countA = 0
+    var curA = arena.nodes[int(aId)].textOrAttr
+    while curA != dom.NONE_ATTR { countA += 1; curA = arena.attrs[int(curA)].nextAttr }
+    var countB = 0
+    var curB = arena.nodes[int(bId)].textOrAttr
+    while curB != dom.NONE_ATTR { countB += 1; curB = arena.attrs[int(curB)].nextAttr }
+    if countA != countB { return false }
+    curA = arena.nodes[int(aId)].textOrAttr
+    while curA != dom.NONE_ATTR {
+        let a = arena.attrs[int(curA)]
+        match arena.getAttr(bId, a.nameId) {
+            None { return false }
+            Some(bv) { if !slicesEqualCur(arena, curBufId, curSrc, a.val, bv) { return false } }
+        }
+        curA = a.nextAttr
+    }
+    return true
+}
+
+fn (tb: mut &TreeBuilder) pushAfeMarker() {
+    if len(tb.afe) < MAX_AFE_LEN {
+        append(mut &tb.afe, StackEntry{nodeId: dom.NONE_NODE, tag: dom.KIND_NONE})
+    }
+}
+
+fn (tb: mut &TreeBuilder) pushAfe(arena: &dom.DomArena, curBufId: u16, curSrc: &[byte], nodeId: u32, tag: u16) {
+    if len(tb.afe) >= MAX_AFE_LEN { return }
+    var matches = 0
+    var earliest = -1
+    var i = len(tb.afe) - 1
+    while i >= 0 {
+        if tb.afe[i].nodeId == dom.NONE_NODE { break }
+        if tb.afe[i].tag == tag && attrsEqual(arena, curBufId, curSrc, tb.afe[i].nodeId, nodeId) {
+            matches += 1
+            earliest = i
+        }
+        i -= 1
+    }
+    if matches >= 3 && earliest >= 0 { removeAtStack(mut &tb.afe, earliest) }
+    append(mut &tb.afe, StackEntry{nodeId: nodeId, tag: tag})
+}
+
+fn (tb: mut &TreeBuilder) clearAfeToMarker() {
+    while len(tb.afe) > 0 {
+        if pop(mut &tb.afe).nodeId == dom.NONE_NODE { break }
+    }
+}
+
+fn (tb: &TreeBuilder) findAfeNode(nodeId: u32): int {
+    var i = len(tb.afe) - 1
+    while i >= 0 {
+        if tb.afe[i].nodeId == nodeId { return i }
+        i -= 1
+    }
+    return -1
+}
+
+fn (tb: &TreeBuilder) findAfeTagSinceMarker(tag: u16): int {
+    var i = len(tb.afe) - 1
+    while i >= 0 {
+        if tb.afe[i].nodeId == dom.NONE_NODE { return -1 }
+        if tb.afe[i].tag == tag { return i }
+        i -= 1
+    }
+    return -1
+}
+
+fn (tb: mut &TreeBuilder) reconstructAfe(arena: mut &dom.DomArena) {
+    let n = len(tb.afe)
+    if n == 0 || len(tb.open) >= MAX_OPEN_DEPTH || arena.nodeCount() >= MAX_DOM_NODES { return }
+    var idx = n - 1
+    let lastNode = tb.afe[idx].nodeId
+    if lastNode == dom.NONE_NODE || tb.findOpenNode(lastNode) >= 0 { return }
+    while idx > 0 {
+        let prev = tb.afe[idx - 1].nodeId
+        if prev == dom.NONE_NODE || tb.findOpenNode(prev) >= 0 { break }
+        idx -= 1
+    }
+    while idx < len(tb.afe) {
+        if len(tb.open) >= MAX_OPEN_DEPTH || arena.nodeCount() >= MAX_DOM_NODES { break }
+        let e = tb.afe[idx]
+        let cloneId = arena.cloneElement(e.nodeId)
+        if cloneId == dom.NONE_NODE { break }
+        tb.insertNodeAt(mut &arena, cloneId, dom.NONE_NODE)
+        let _p = tb.pushOpen(cloneId, e.tag)
+        tb.afe[idx].nodeId = cloneId
+        idx += 1
+    }
+}
+
+fn (tb: mut &TreeBuilder) anyOtherEndTag(arena: &dom.DomArena, tag: u16) {
+    var i = len(tb.open) - 1
+    while i >= 0 {
+        let e = tb.open[i]
+        if e.tag == tag && isHtmlNs(arena, e.nodeId) {
+            tb.generateImpliedEndTags(arena, tag)
+            while len(tb.open) > 1 {
+                let popped = tb.open[len(tb.open) - 1].nodeId
+                let _pt = tb.popOpen()
+                if popped == e.nodeId { break }
+            }
+            return
+        }
+        if isSpecialNode(arena, e.nodeId, e.tag) { return }
+        i -= 1
+    }
+}
+
+/// Exact WHATWG HTML5 Adoption Agency Algorithm (13.2.6.4.7).
+fn (tb: mut &TreeBuilder) runAdoptionAgency(arena: mut &dom.DomArena, tag: u16) {
+    let topId = tb.topNode()
+    if tb.topTag() == tag && isHtmlNs(arena, topId) && tb.findAfeNode(topId) < 0 {
+        let _p = tb.popOpen()
+        return
+    }
+    var outer = 0
+    while outer < 8 {
+        outer += 1
+        let feAfeIdx = tb.findAfeTagSinceMarker(tag)
+        if feAfeIdx < 0 { tb.anyOtherEndTag(arena, tag); return }
+        let fe = tb.afe[feAfeIdx].nodeId
+        let feOpenIdx = tb.findOpenNode(fe)
+        if feOpenIdx < 0 { removeAtStack(mut &tb.afe, feAfeIdx); return }
+        if feOpenIdx == 0 || !tb.findNodeInScope(arena, fe) { return }
+        var fbOpenIdx = -1
+        var scan = feOpenIdx + 1
+        while scan < len(tb.open) {
+            if isSpecialNode(arena, tb.open[scan].nodeId, tb.open[scan].tag) { fbOpenIdx = scan; break }
+            scan += 1
+        }
+        if fbOpenIdx < 0 {
+            while len(tb.open) > 1 {
+                let popped = tb.open[len(tb.open) - 1].nodeId
+                let _pt = tb.popOpen()
+                if popped == fe { break }
+            }
+            removeAtStack(mut &tb.afe, feAfeIdx)
+            return
+        }
+        let furthestBlock = tb.open[fbOpenIdx].nodeId
+        let commonAncestor = tb.open[feOpenIdx - 1].nodeId
+        var bookmark = feAfeIdx
+        var nodeIdx = fbOpenIdx
+        var lastNode = furthestBlock
+        var inner = 0
+        while nodeIdx > 0 {
+            inner += 1
+            nodeIdx -= 1
+            var node = tb.open[nodeIdx].nodeId
+            if node == fe { break }
+            var nodeAfeIdx = tb.findAfeNode(node)
+            if inner > 3 && nodeAfeIdx >= 0 {
+                removeAtStack(mut &tb.afe, nodeAfeIdx)
+                if nodeAfeIdx < bookmark { bookmark -= 1 }
+                nodeAfeIdx = -1
+            }
+            if nodeAfeIdx < 0 {
+                removeAtStack(mut &tb.open, nodeIdx)
+                fbOpenIdx -= 1
+                continue
+            }
+            let clone = arena.cloneElement(node)
+            if clone == dom.NONE_NODE { return }
+            tb.afe[nodeAfeIdx].nodeId = clone
+            tb.open[nodeIdx].nodeId = clone
+            node = clone
+            if lastNode == furthestBlock { bookmark = nodeAfeIdx + 1 }
+            arena.appendChild(node, lastNode)
+            lastNode = node
+        }
+        let savedFp = tb.fosterParenting
+        if isHtmlNs(arena, commonAncestor) && isTableContainerTag(arena.nodes[int(commonAncestor)].tagOrKind) {
+            tb.fosterParenting = true
+        }
+        tb.insertNodeAt(mut &arena, lastNode, commonAncestor)
+        tb.fosterParenting = savedFp
+
+        let feClone = arena.cloneElement(fe)
+        if feClone == dom.NONE_NODE { return }
+        var ch = arena.nodes[int(furthestBlock)].firstChild
+        while ch != dom.NONE_NODE {
+            let next = arena.nodes[int(ch)].nextSibling
+            arena.appendChild(feClone, ch)
+            ch = next
+        }
+        arena.appendChild(furthestBlock, feClone)
+
+        let curFeAfe = tb.findAfeNode(fe)
+        if curFeAfe >= 0 {
+            removeAtStack(mut &tb.afe, curFeAfe)
+            if curFeAfe < bookmark { bookmark -= 1 }
+        }
+        insertAtStack(mut &tb.afe, bookmark, StackEntry{nodeId: feClone, tag: tag})
+
+        let curFeOpen = tb.findOpenNode(fe)
+        if curFeOpen >= 0 { removeAtStack(mut &tb.open, curFeOpen) }
+        let curFbOpen = tb.findOpenNode(furthestBlock)
+        if curFbOpen >= 0 && len(tb.open) < MAX_OPEN_DEPTH {
+            insertAtStack(mut &tb.open, curFbOpen + 1, StackEntry{nodeId: feClone, tag: tag})
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Attribute & Element Creation Helpers
+
+fn (tb: mut &TreeBuilder) scanTagAttrs(src: &[byte], start: int, n: int, selfClosing: mut &bool): int {
+    tb.tmpAttrLen = 0
+    var i = start
+    while i < n {
+        while i < n && isWs(src[i]) { i += 1 }
+        if i >= n { break }
+        if src[i] == '>' { i += 1; break }
+        if src[i] == '/' {
+            if i + 1 < n && src[i + 1] == '>' { selfClosing = true; i += 2; break }
+            i += 1; continue
+        }
+        let aStart = i
+        if src[i] == '=' { i += 1 }
+        while i < n && !isWs(src[i]) && src[i] != '=' && src[i] != '>' && src[i] != '/' { i += 1 }
+        let aLen = i - aStart
+        if aLen == 0 { i += 1; continue }
+        while i < n && isWs(src[i]) { i += 1 }
+        var pa = ParsedAttr{aStart: aStart, aLen: aLen, vStart: 0, vEnd: 0, hasAmp: false, hasCrOrNul: false, hasVal: false}
+        if i < n && src[i] == '=' {
+            i += 1
+            while i < n && isWs(src[i]) { i += 1 }
+            pa.hasVal = true
+            if i < n && (src[i] == '"' || src[i] == '\'') {
+                let q = src[i]; i += 1
+                let vStart = i
+                let vScan = scanUntilByte(src, vStart, n, q)
+                pa.vStart = vStart; pa.vEnd = vScan.end
+                pa.hasAmp = vScan.hasAmp; pa.hasCrOrNul = vScan.hasCrOrNul
+                i = if vScan.end < n { vScan.end + 1 } else { n }
+            } else {
+                let vStart = i
+                let vScan = scanUnquotedAttr(src, vStart, n)
+                pa.vStart = vStart; pa.vEnd = vScan.end
+                pa.hasAmp = vScan.hasAmp; pa.hasCrOrNul = vScan.hasCrOrNul
+                i = vScan.end
+            }
+        }
+        if tb.tmpAttrLen < len(tb.tmpAttrs) { tb.tmpAttrs[tb.tmpAttrLen] = pa }
+        else { append(mut &tb.tmpAttrs, pa) }
+        tb.tmpAttrLen += 1
+    }
+    return i
+}
+
+fn (tb: &TreeBuilder) hasHtmlEncodingAttr(src: &[byte]): bool {
+    for k in 0..tb.tmpAttrLen {
+        let pa = tb.tmpAttrs[k]
+        if pa.aLen == 8 && matchAsciiLowerAt(src, pa.aStart, pa.aStart + 8, "encoding") {
+            if !pa.hasVal { return false }
+            let vl = pa.vEnd - pa.vStart
+            return (vl == 9 && matchAsciiLowerAt(src, pa.vStart, pa.vEnd, "text/html")) ||
+                   (vl == 21 && matchAsciiLowerAt(src, pa.vStart, pa.vEnd, "application/xhtml+xml"))
+        }
+    }
+    return false
+}
+
+fn (tb: &TreeBuilder) hasFontBreakoutAttr(src: &[byte]): bool {
+    for k in 0..tb.tmpAttrLen {
+        let pa = tb.tmpAttrs[k]
+        if (pa.aLen == 5 && matchAsciiLowerAt(src, pa.aStart, pa.aStart + 5, "color")) ||
+           (pa.aLen == 4 && (matchAsciiLowerAt(src, pa.aStart, pa.aStart + 4, "face") ||
+                             matchAsciiLowerAt(src, pa.aStart, pa.aStart + 4, "size"))) {
+            return true
+        }
+    }
+    return false
+}
+
+fn (tb: mut &TreeBuilder) applyAttrs(arena: mut &dom.DomArena, bufId: u16, src: &[byte],
+                                     nodeId: u32, tag: u16, nsFlags: u16, collectMeta: bool) {
+    let doMeta = collectMeta && nsFlags == u16(0) && arena.nodes[int(nodeId)].treeScopeId == u16(0)
+    var linkIsStylesheet = false
+    var linkDisabled = false
+    var linkHref = dom.emptySlice()
+    var linkMedia = dom.emptySlice()
+    var metaName = dom.emptySlice()
+    var metaContent = dom.emptySlice()
+    var metaCharset = dom.emptySlice()
+    let isSvg = (nsFlags & dom.FLAG_SVG_NS) != u16(0)
+    let isMath = (nsFlags & dom.FLAG_MATHML_NS) != u16(0)
+    let doDocMeta = doMeta && !tb.hasOpenHtmlTag(arena, dom.TAG_TEMPLATE)
+
+    for k in 0..tb.tmpAttrLen {
+        let pa = tb.tmpAttrs[k]
+        var attrId = dom.ATTR_NONE
+        if isSvg {
+            let adj = adjustSvgAttrName(src, pa.aStart, pa.aLen)
+            attrId = if len(adj) > 0 { arena.internAttrExact(&adj) } else { arena.internAttrBytes(src, pa.aStart, pa.aLen) }
+        } else if isMath {
+            let adj = adjustMathAttrName(src, pa.aStart, pa.aLen)
+            attrId = if len(adj) > 0 { arena.internAttrExact(&adj) } else { arena.internAttrBytes(src, pa.aStart, pa.aLen) }
+        } else {
+            attrId = arena.internAttrBytes(src, pa.aStart, pa.aLen)
+        }
+        if arena.getAttr(nodeId, attrId).isSome() { continue }
+
+        let valSlice = if pa.hasVal {
+            makeTextSliceEx(mut &arena, bufId, src, pa.vStart, pa.vEnd, pa.hasAmp, pa.hasCrOrNul, true, true, NUL_FFFD)
+        } else {
+            dom.emptySlice()
+        }
+        arena.addAttrFast(nodeId, attrId, valSlice)
+
+        if attrId == dom.ATTR_ID && valSlice.len > u32(0) {
+            if !pa.hasAmp && !pa.hasCrOrNul { arena.indexIdFromBytes(nodeId, src, pa.vStart, pa.vEnd - pa.vStart) }
+            else { arena.indexIdIfDoc(nodeId, valSlice) }
+        }
+        if doDocMeta {
+            if tag == dom.TAG_LINK {
+                if attrId == dom.ATTR_REL && pa.hasVal && !pa.hasAmp && hasStylesheetToken(src, pa.vStart, pa.vEnd) { linkIsStylesheet = true }
+                else if attrId == dom.ATTR_HREF { linkHref = valSlice }
+                else if attrId == dom.ATTR_MEDIA { linkMedia = valSlice }
+                else if attrId == dom.ATTR_DISABLED { linkDisabled = true }
+            } else if tag == dom.TAG_META {
+                if attrId == dom.ATTR_NAME { metaName = valSlice }
+                else if attrId == dom.ATTR_CONTENT { metaContent = valSlice }
+                else if attrId == dom.ATTR_CHARSET { metaCharset = valSlice }
+            }
+        }
+        if tb.allowDsd && tag == dom.TAG_TEMPLATE && !isSvg && !isMath && pa.aLen == 14 &&
+           matchAsciiLowerAt(src, pa.aStart, pa.aStart + 14, "shadowrootmode") && pa.hasVal && !tb.dsdModes.has(&nodeId) {
+            let vlen = pa.vEnd - pa.vStart
+            if vlen == 4 && matchAsciiLowerAt(src, pa.vStart, pa.vEnd, "open") {
+                tb.dsdModes.put(nodeId, 1)
+            } else if vlen == 6 && matchAsciiLowerAt(src, pa.vStart, pa.vEnd, "closed") {
+                tb.dsdModes.put(nodeId, 2)
+            }
+        }
+    }
+
+    if doDocMeta {
+        if tag == dom.TAG_LINK && linkIsStylesheet && !linkDisabled && linkHref.len > u32(0) {
+            append(mut &tb.stylesheets, StylesheetLink{nodeId: nodeId, href: linkHref, media: linkMedia})
+        } else if tag == dom.TAG_META && (metaName.len > u32(0) || metaCharset.len > u32(0)) {
+            append(mut &tb.metas, MetaEntry{nodeId: nodeId, name: metaName, content: metaContent, charset: metaCharset})
+        } else if tag == dom.TAG_STYLE {
+            append(mut &tb.styleNodes, nodeId)
+        } else if tag == dom.TAG_SCRIPT {
+            append(mut &tb.scriptNodes, nodeId)
+        } else if tag == dom.TAG_TITLE && tb.titleNodeId == dom.NONE_NODE {
+            tb.titleNodeId = nodeId
+        }
+    }
+}
+
+fn (tb: mut &TreeBuilder) createHtmlElem(arena: mut &dom.DomArena, bufId: u16, src: &[byte],
+                                         tag: u16, isCustom: bool, applyCurAttrs: bool): u32 {
+    let flags = if isCustom { dom.FLAG_IS_CUSTOM } else { u16(0) }
+    let nodeId = arena.allocElement(tag, flags)
+    tb.insertNodeAt(mut &arena, nodeId, dom.NONE_NODE)
+    if applyCurAttrs { tb.applyAttrs(mut &arena, bufId, src, nodeId, tag, u16(0), true) }
+    if tag == dom.TAG_TEMPLATE {
+        let fragId = arena.allocDocFragment()
+        arena.appendChild(nodeId, fragId)
+        arena.nodes[int(fragId)].treeScopeId = arena.allocTreeScopeId()
+    }
+    return nodeId
+}
+
+fn (tb: mut &TreeBuilder) ensureHtmlImpl(arena: mut &dom.DomArena) {
+    if tb.htmlId != dom.NONE_NODE { return }
+    let id = arena.allocElement(dom.TAG_HTML, u16(0))
+    arena.appendChild(tb.docId, id)
+    tb.htmlId = id
+    let _p = tb.pushOpen(id, dom.TAG_HTML)
+}
+
+fn (tb: mut &TreeBuilder) ensureHeadImpl(arena: mut &dom.DomArena) {
+    tb.ensureHtmlImpl(mut &arena)
+    if tb.headId != dom.NONE_NODE { return }
+    let id = arena.allocElement(dom.TAG_HEAD, u16(0))
+    arena.appendChild(tb.htmlId, id)
+    tb.headId = id
+    let _p = tb.pushOpen(id, dom.TAG_HEAD)
+}
+
+fn (tb: mut &TreeBuilder) ensureBodyImpl(arena: mut &dom.DomArena) {
+    tb.ensureHtmlImpl(mut &arena)
+    if tb.headId == dom.NONE_NODE {
+        let hid = arena.allocElement(dom.TAG_HEAD, u16(0))
+        arena.appendChild(tb.htmlId, hid)
+        tb.headId = hid
+    } else if tb.topNode() == tb.headId {
+        let _p = tb.popOpen()
+    }
+    if tb.bodyId == dom.NONE_NODE {
+        let bid = arena.allocElement(dom.TAG_BODY, u16(0))
+        arena.appendChild(tb.htmlId, bid)
+        tb.bodyId = bid
+        let _p = tb.pushOpen(bid, dom.TAG_BODY)
+    }
+}
+
+// ---------------------------------------------------------------- Foreign Content Dispatcher
+
+fn (tb: &TreeBuilder) isForeignForStart(arena: &dom.DomArena, tag: u16): bool {
+    if len(tb.open) == 0 { return false }
+    let top = tb.topNode()
+    if isHtmlNs(arena, top) { return false }
+    let topTag = tb.topTag()
+    if isMathMlTextIntPt(arena, top, topTag) && tag != dom.TAG_MGLYPH && tag != dom.TAG_MALIGNMARK { return false }
+    if (arena.nodes[int(top)].flags & dom.FLAG_MATHML_NS) != u16(0) &&
+       topTag >= dom.TAG_CUSTOM && arena.tagName(topTag) == "annotation-xml" && tag == dom.TAG_SVG { return false }
+    return !isHtmlIntPt(arena, top)
+}
+
+fn (tb: &TreeBuilder) isForeignForText(arena: &dom.DomArena): bool {
+    if len(tb.open) == 0 { return false }
+    let top = tb.topNode()
+    if isHtmlNs(arena, top) { return false }
+    return !isMathMlTextIntPt(arena, top, tb.topTag()) && !isHtmlIntPt(arena, top)
+}
+
+fn (tb: &TreeBuilder) isForeignCurrent(arena: &dom.DomArena): bool {
+    return len(tb.open) > 0 && !isHtmlNs(arena, tb.topNode())
+}
+
+fn (tb: mut &TreeBuilder) popForeignToHtmlOrIntPt(arena: &dom.DomArena) {
+    while len(tb.open) > 0 {
+        let top = tb.topNode()
+        if isHtmlNs(arena, top) || isMathMlTextIntPt(arena, top, tb.topTag()) || isHtmlIntPt(arena, top) { break }
+        let _p = tb.popOpen()
+    }
+}
+
+// ---------------------------------------------------------------- Token Processing (Comment, Text, Start, End)
+
+fn (tb: mut &TreeBuilder) processComment(arena: mut &dom.DomArena, sl: dom.StrSlice) {
+    let cid = arena.allocComment(sl)
+    if tb.isForeignCurrent(arena) { arena.appendChild(tb.topNode(), cid); return }
+    if tb.mode == MODE_INITIAL || tb.mode == MODE_BEFORE_HTML ||
+       tb.mode == MODE_AFTER_AFTER_BODY || tb.mode == MODE_AFTER_AFTER_FS {
+        arena.appendChild(tb.docId, cid)
+    } else if tb.mode == MODE_BEFORE_HEAD || tb.mode == MODE_AFTER_HEAD ||
+              tb.mode == MODE_AFTER_BODY || tb.mode == MODE_AFTER_FRAMESET {
+        arena.appendChild(if tb.htmlId != dom.NONE_NODE { tb.htmlId } else { tb.docId }, cid)
+    } else {
+        arena.appendChild(tb.insertTarget(arena), cid)
+    }
+}
+
+fn extractWsSlice(arena: mut &dom.DomArena, curBufId: u16, curSrc: &[byte], sl: dom.StrSlice): dom.StrSlice {
+    let n = int(sl.len)
+    let outOff = len(arena.mutPool)
+    for i in 0..n {
+        let b = sliceByteAtCur(arena, curBufId, curSrc, sl, i)
+        if isWs(b) { append(mut &arena.mutPool, b) }
+    }
+    let outLen = len(arena.mutPool) - outOff
+    if outLen == 0 { return dom.emptySlice() }
+    return dom.StrSlice{bufId: u16(0), flags: dom.SLICE_FLAG_DECODED, off: u32(outOff), len: u32(outLen)}
+}
+
+fn subSlice(sl: dom.StrSlice, off: int, length: int): dom.StrSlice {
+    if length <= 0 { return dom.emptySlice() }
+    return dom.StrSlice{bufId: sl.bufId, flags: sl.flags, off: u32(int(sl.off) + off), len: u32(length)}
+}
+
+fn emitLeadingWs(arena: mut &dom.DomArena, curBufId: u16, curSrc: &[byte], curSl: dom.StrSlice, target: u32): dom.StrSlice {
+    let n = int(curSl.len)
+    var leadWs = 0
+    while leadWs < n && isWs(sliceByteAtCur(arena, curBufId, curSrc, curSl, leadWs)) { leadWs += 1 }
+    if leadWs == 0 { return curSl }
+    if target != dom.NONE_NODE {
+        let tn = arena.allocText(subSlice(curSl, 0, leadWs))
+        arena.appendChild(target, tn)
+    }
+    return subSlice(curSl, leadWs, n - leadWs)
+}
+
+fn (tb: mut &TreeBuilder) processText(arena: mut &dom.DomArena, curBufId: u16, curSrc: &[byte],
+                                      slice: dom.StrSlice, allWs: bool, foreignAllWsOrNul: bool) {
+    if slice.len == u32(0) { return }
+    if tb.isForeignForText(arena) {
+        if !foreignAllWsOrNul { tb.framesetOk = false }
+        arena.appendChild(tb.topNode(), arena.allocText(slice))
+        return
+    }
+    var curSl = slice
+    var guard = 0
+    while guard < 12 {
+        guard += 1
+        if curSl.len == u32(0) { return }
+        let m = tb.mode
+        if m == MODE_INITIAL || m == MODE_BEFORE_HTML || m == MODE_BEFORE_HEAD {
+            if allWs { return }
+            curSl = emitLeadingWs(mut &arena, curBufId, curSrc, curSl, dom.NONE_NODE)
+            if curSl.len == u32(0) { return }
+            if m == MODE_INITIAL { tb.mode = MODE_BEFORE_HTML }
+            else if m == MODE_BEFORE_HTML { tb.ensureHtmlImpl(mut &arena); tb.mode = MODE_BEFORE_HEAD }
+            else { tb.ensureHeadImpl(mut &arena); tb.mode = MODE_IN_HEAD }
+            continue
+        }
+        if m == MODE_IN_HEAD || m == MODE_IN_HEAD_NOSCRIPT || m == MODE_AFTER_HEAD || m == MODE_IN_COLGROUP {
+            let tgt = if m == MODE_AFTER_HEAD { tb.htmlId } else { tb.insertTarget(arena) }
+            if allWs { arena.appendChild(tgt, arena.allocText(curSl)); return }
+            curSl = emitLeadingWs(mut &arena, curBufId, curSrc, curSl, tgt)
+            if curSl.len == u32(0) { return }
+            if m == MODE_IN_HEAD {
+                if tb.topNode() == tb.headId { let _p = tb.popOpen() }
+                tb.mode = MODE_AFTER_HEAD
+            } else if m == MODE_IN_HEAD_NOSCRIPT {
+                let _p = tb.popOpen(); tb.mode = MODE_IN_HEAD
+            } else if m == MODE_AFTER_HEAD {
+                tb.ensureBodyImpl(mut &arena); tb.mode = MODE_IN_BODY
+            } else {
+                if tb.topTag() != dom.TAG_COLGROUP || !isHtmlNs(arena, tb.topNode()) { return }
+                let _p = tb.popOpen(); tb.mode = MODE_IN_TABLE
+            }
+            continue
+        }
+        if m == MODE_IN_TABLE || m == MODE_IN_TABLE_BODY || m == MODE_IN_ROW {
+            let top = tb.topNode()
+            if isHtmlNs(arena, top) && isTableContainerTag(tb.topTag()) {
+                if allWs { arena.appendChild(top, arena.allocText(curSl)); return }
+                let savedFp = tb.fosterParenting
+                tb.fosterParenting = true
+                tb.reconstructAfe(mut &arena)
+                tb.insertNodeAt(mut &arena, arena.allocText(curSl), dom.NONE_NODE)
+                tb.framesetOk = false
+                tb.fosterParenting = savedFp
+                return
+            }
+            tb.reconstructAfe(mut &arena)
+            if !allWs { tb.framesetOk = false }
+            tb.insertNodeAt(mut &arena, arena.allocText(curSl), dom.NONE_NODE)
+            return
+        }
+        if m == MODE_IN_FRAMESET || m == MODE_AFTER_FRAMESET || m == MODE_AFTER_AFTER_FS {
+            let wsSl = if allWs { curSl } else { extractWsSlice(mut &arena, curBufId, curSrc, curSl) }
+            if wsSl.len > u32(0) { arena.appendChild(tb.topNode(), arena.allocText(wsSl)) }
+            return
+        }
+        if m == MODE_AFTER_BODY || m == MODE_AFTER_AFTER_BODY {
+            if allWs {
+                tb.reconstructAfe(mut &arena)
+                let tgt = if tb.bodyId != dom.NONE_NODE { tb.bodyId } else { tb.insertTarget(arena) }
+                arena.appendChild(tgt, arena.allocText(curSl))
+                return
+            }
+            tb.mode = MODE_IN_BODY
+            continue
+        }
+        tb.reconstructAfe(mut &arena)
+        if !allWs { tb.framesetOk = false }
+        tb.insertNodeAt(mut &arena, arena.allocText(curSl), dom.NONE_NODE)
+        return
+    }
+}
+
+fn (tb: mut &TreeBuilder) processInHeadStart(arena: mut &dom.DomArena, bufId: u16, src: &[byte],
+                                             tag: u16, isCustom: bool): StartOutcome {
+    if tag == dom.TAG_BASE || tag == dom.TAG_BASEFONT || tag == dom.TAG_BGSOUND ||
+       tag == dom.TAG_LINK || tag == dom.TAG_META {
+        let _id = tb.createHtmlElem(mut &arena, bufId, src, tag, isCustom, true)
+        return noRaw()
+    }
+    if tag == dom.TAG_TITLE {
+        return StartOutcome{rawKind: RAW_RCDATA, insertedId: tb.createHtmlElem(mut &arena, bufId, src, tag, isCustom, true), rawTag: tag}
+    }
+    if tag == dom.TAG_NOFRAMES || tag == dom.TAG_STYLE {
+        return StartOutcome{rawKind: RAW_RAWTEXT, insertedId: tb.createHtmlElem(mut &arena, bufId, src, tag, isCustom, true), rawTag: tag}
+    }
+    if tag == dom.TAG_NOSCRIPT {
+        let nid = tb.createHtmlElem(mut &arena, bufId, src, tag, isCustom, true)
+        let _p = tb.pushOpen(nid, tag)
+        tb.mode = MODE_IN_HEAD_NOSCRIPT
+        return noRaw()
+    }
+    if tag == dom.TAG_SCRIPT {
+        return StartOutcome{rawKind: RAW_SCRIPT, insertedId: tb.createHtmlElem(mut &arena, bufId, src, tag, isCustom, true), rawTag: tag}
+    }
+    if tag == dom.TAG_TEMPLATE {
+        let nid = tb.createHtmlElem(mut &arena, bufId, src, tag, isCustom, true)
+        let _p = tb.pushOpen(nid, tag)
+        tb.pushAfeMarker()
+        tb.framesetOk = false
+        append(mut &tb.templateModes, MODE_IN_TEMPLATE)
+        tb.mode = MODE_IN_TEMPLATE
+        return noRaw()
+    }
+    return noRaw()
+}
+
+fn attachDeclarativeShadowIfNeeded(arena: mut &dom.DomArena, tplId: u32, mode: byte) {
+    if tplId == dom.NONE_NODE || int(tplId) >= len(arena.nodes) || mode == byte(0) { return }
+    let isOpen = mode == byte(1)
+    let hostId = arena.nodes[int(tplId)].parent
+    if !dom.isValidShadowHost(arena, hostId) { return }
+    if arena.getShadowRoot(hostId) != dom.NONE_NODE { return }
+    let srId = arena.attachShadow(hostId, isOpen)
+    if srId == dom.NONE_NODE { return }
+    // Move all children of the template's document fragment into the shadow root
+    let fragId = arena.nodes[int(tplId)].firstChild
+    if fragId != dom.NONE_NODE && arena.nodes[int(fragId)].tagOrKind == dom.KIND_DOC_FRAGMENT {
+        var ch = arena.nodes[int(fragId)].firstChild
+        while ch != dom.NONE_NODE {
+            let nxt = arena.nodes[int(ch)].nextSibling
+            arena.appendChild(srId, ch)
+            ch = nxt
+        }
+    }
+    let _rm = arena.removeChild(hostId, tplId)
+}
+
+fn (tb: mut &TreeBuilder) processTemplateEnd(arena: mut &dom.DomArena) {
+    if !tb.hasOpenHtmlTag(arena, dom.TAG_TEMPLATE) { return }
+    tb.generateImpliedEndTagsThorough(arena)
+    var tplId = dom.NONE_NODE
+    var i = len(tb.open) - 1
+    while i >= 0 {
+        if tb.open[i].tag == dom.TAG_TEMPLATE && isHtmlNs(arena, tb.open[i].nodeId) {
+            tplId = tb.open[i].nodeId
+            break
+        }
+        i -= 1
+    }
+    tb.popUntilHtmlTag(arena, dom.TAG_TEMPLATE)
+    tb.clearAfeToMarker()
+    if len(tb.templateModes) > 0 { let _pm = pop(mut &tb.templateModes) }
+    tb.resetInsertionMode(arena)
+    if tplId != dom.NONE_NODE {
+        let mode = byte(tb.dsdModes.getOr(&tplId, 0))
+        if mode != byte(0) { attachDeclarativeShadowIfNeeded(mut &arena, tplId, mode) }
+    }
+}
+
+fn (tb: mut &TreeBuilder) closeCell(arena: &dom.DomArena) {
+    tb.generateImpliedEndTags(arena, dom.KIND_NONE)
+    while len(tb.open) > 1 {
+        let nid = tb.topNode()
+        let t = tb.popOpen()
+        if isHtmlNs(arena, nid) && (t == dom.TAG_TD || t == dom.TAG_TH) { break }
+    }
+    tb.clearAfeToMarker()
+    tb.mode = MODE_IN_ROW
+}
+
+fn (tb: mut &TreeBuilder) processInBodyStart(arena: mut &dom.DomArena, bufId: u16, src: &[byte],
+                                             tStart: int, tLen: int, tag: u16, isCustom: bool,
+                                             selfClosing: bool): StartOutcome {
+    if tag == dom.TAG_HTML {
+        if !tb.hasOpenHtmlTag(arena, dom.TAG_TEMPLATE) && tb.htmlId != dom.NONE_NODE {
+            tb.applyAttrs(mut &arena, bufId, src, tb.htmlId, tag, u16(0), false)
+        }
+        return noRaw()
+    }
+    if isInHeadTag(tag) { return tb.processInHeadStart(mut &arena, bufId, src, tag, isCustom) }
+    if tag == dom.TAG_BODY {
+        if tb.bodyId != dom.NONE_NODE && !tb.hasOpenHtmlTag(arena, dom.TAG_TEMPLATE) {
+            tb.framesetOk = false
+            tb.applyAttrs(mut &arena, bufId, src, tb.bodyId, tag, u16(0), false)
+        }
+        return noRaw()
+    }
+    if tag == dom.TAG_FRAMESET {
+        if !tb.framesetOk || len(tb.open) < 2 || tb.open[1].tag != dom.TAG_BODY { return noRaw() }
+        let bodyNode = tb.open[1].nodeId
+        let bp = arena.nodes[int(bodyNode)].parent
+        if bp != dom.NONE_NODE { let _rm = arena.removeChild(bp, bodyNode) }
+        tb.bodyId = dom.NONE_NODE
+        tb.closeToIndex(1)
+        let fsId = tb.createHtmlElem(mut &arena, bufId, src, dom.TAG_FRAMESET, false, true)
+        let _p = tb.pushOpen(fsId, dom.TAG_FRAMESET)
+        tb.mode = MODE_IN_FRAMESET
+        return noRaw()
+    }
+    if tag == dom.TAG_CAPTION || tag == dom.TAG_COL || tag == dom.TAG_COLGROUP ||
+       tag == dom.TAG_FRAME || tag == dom.TAG_HEAD || tag == dom.TAG_TBODY ||
+       tag == dom.TAG_TD || tag == dom.TAG_TFOOT || tag == dom.TAG_TH ||
+       tag == dom.TAG_THEAD || tag == dom.TAG_TR {
+        return noRaw()
+    }
+    if tag == dom.TAG_FORM {
+        let inTpl = tb.hasOpenHtmlTag(arena, dom.TAG_TEMPLATE)
+        if tb.formId != dom.NONE_NODE && !inTpl { return noRaw() }
+        if tb.findInScopeKind(arena, dom.TAG_P, SCOPE_BUTTON) >= 0 { tb.closePElement(arena) }
+        let nid = tb.createHtmlElem(mut &arena, bufId, src, tag, isCustom, true)
+        let _p = tb.pushOpen(nid, tag)
+        if !inTpl { tb.formId = nid }
+        return noRaw()
+    }
+    if tag == dom.TAG_LI || tag == dom.TAG_DD || tag == dom.TAG_DT {
+        tb.framesetOk = false
+        let isLi = (tag == dom.TAG_LI)
+        var i = len(tb.open) - 1
+        while i >= 0 {
+            let e = tb.open[i]
+            let html = isHtmlNs(arena, e.nodeId)
+            if html && ((isLi && e.tag == dom.TAG_LI) || (!isLi && (e.tag == dom.TAG_DD || e.tag == dom.TAG_DT))) {
+                tb.generateImpliedEndTags(arena, e.tag)
+                tb.popUntilHtmlTag(arena, e.tag)
+                break
+            }
+            if isSpecialNode(arena, e.nodeId, e.tag) &&
+               !(html && (e.tag == dom.TAG_ADDRESS || e.tag == dom.TAG_DIV || e.tag == dom.TAG_P)) { break }
+            i -= 1
+        }
+        if tb.findInScopeKind(arena, dom.TAG_P, SCOPE_BUTTON) >= 0 { tb.closePElement(arena) }
+        let nid = tb.createHtmlElem(mut &arena, bufId, src, tag, isCustom, true)
+        let _p = tb.pushOpen(nid, tag)
+        return noRaw()
+    }
+    if tag == dom.TAG_PLAINTEXT {
+        if tb.findInScopeKind(arena, dom.TAG_P, SCOPE_BUTTON) >= 0 { tb.closePElement(arena) }
+        let nid = tb.createHtmlElem(mut &arena, bufId, src, tag, isCustom, true)
+        let _p = tb.pushOpen(nid, tag)
+        return StartOutcome{rawKind: RAW_PLAINTEXT, insertedId: nid, rawTag: tag}
+    }
+    if tag == dom.TAG_BUTTON {
+        if tb.findInScopeKind(arena, dom.TAG_BUTTON, SCOPE_DEFAULT) >= 0 {
+            tb.generateImpliedEndTags(arena, dom.KIND_NONE)
+            tb.popUntilHtmlTag(arena, dom.TAG_BUTTON)
+        }
+        tb.reconstructAfe(mut &arena)
+        let nid = tb.createHtmlElem(mut &arena, bufId, src, tag, isCustom, true)
+        let _p = tb.pushOpen(nid, tag)
+        tb.framesetOk = false
+        return noRaw()
+    }
+    if isFormattingTag(tag) {
+        if tag == dom.TAG_A {
+            let existingA = tb.findAfeTagSinceMarker(dom.TAG_A)
+            if existingA >= 0 {
+                let existingNode = tb.afe[existingA].nodeId
+                tb.runAdoptionAgency(mut &arena, dom.TAG_A)
+                let stillAfe = tb.findAfeNode(existingNode)
+                if stillAfe >= 0 { removeAtStack(mut &tb.afe, stillAfe) }
+                tb.removeOpenNode(existingNode)
+            }
+        } else if tag == dom.TAG_NOBR {
+            tb.reconstructAfe(mut &arena)
+            if tb.findInScopeKind(arena, dom.TAG_NOBR, SCOPE_DEFAULT) >= 0 {
+                tb.runAdoptionAgency(mut &arena, dom.TAG_NOBR)
+            }
+        }
+        tb.reconstructAfe(mut &arena)
+        let nid = tb.createHtmlElem(mut &arena, bufId, src, tag, isCustom, true)
+        if tb.pushOpen(nid, tag) { tb.pushAfe(arena, bufId, src, nid, tag) }
+        return noRaw()
+    }
+    if tag == dom.TAG_APPLET || tag == dom.TAG_MARQUEE || tag == dom.TAG_OBJECT {
+        tb.reconstructAfe(mut &arena)
+        let nid = tb.createHtmlElem(mut &arena, bufId, src, tag, isCustom, true)
+        let _p = tb.pushOpen(nid, tag)
+        tb.pushAfeMarker()
+        tb.framesetOk = false
+        return noRaw()
+    }
+    if tag == dom.TAG_TABLE {
+        if tb.findInScopeKind(arena, dom.TAG_P, SCOPE_BUTTON) >= 0 { tb.closePElement(arena) }
+        let nid = tb.createHtmlElem(mut &arena, bufId, src, tag, isCustom, true)
+        let _p = tb.pushOpen(nid, tag)
+        tb.framesetOk = false
+        tb.mode = MODE_IN_TABLE
+        return noRaw()
+    }
+    if tag == dom.TAG_HR {
+        if tb.findInScopeKind(arena, dom.TAG_P, SCOPE_BUTTON) >= 0 { tb.closePElement(arena) }
+        if tb.findInScopeKind(arena, dom.TAG_SELECT, SCOPE_DEFAULT) >= 0 { tb.generateImpliedEndTags(arena, dom.KIND_NONE) }
+        let _nid = tb.createHtmlElem(mut &arena, bufId, src, tag, isCustom, true)
+        tb.framesetOk = false
+        return noRaw()
+    }
+    if tag == dom.TAG_PRE || tag == dom.TAG_LISTING {
+        if tb.findInScopeKind(arena, dom.TAG_P, SCOPE_BUTTON) >= 0 { tb.closePElement(arena) }
+        let nid = tb.createHtmlElem(mut &arena, bufId, src, tag, isCustom, true)
+        let _p = tb.pushOpen(nid, tag)
+        tb.framesetOk = false
+        tb.skipNextNewline = true
+        return noRaw()
+    }
+    if tag == dom.TAG_XMP {
+        if tb.findInScopeKind(arena, dom.TAG_P, SCOPE_BUTTON) >= 0 { tb.closePElement(arena) }
+        tb.reconstructAfe(mut &arena)
+        tb.framesetOk = false
+        return StartOutcome{rawKind: RAW_RAWTEXT, insertedId: tb.createHtmlElem(mut &arena, bufId, src, tag, isCustom, true), rawTag: tag}
+    }
+    if tag == dom.TAG_IFRAME || tag == dom.TAG_NOEMBED {
+        tb.framesetOk = false
+        return StartOutcome{rawKind: RAW_RAWTEXT, insertedId: tb.createHtmlElem(mut &arena, bufId, src, tag, isCustom, true), rawTag: tag}
+    }
+    if tag == dom.TAG_TEXTAREA {
+        if tb.findInScopeKind(arena, dom.TAG_SELECT, SCOPE_DEFAULT) >= 0 { tb.popUntilHtmlTag(arena, dom.TAG_SELECT) }
+        tb.framesetOk = false
+        return StartOutcome{rawKind: RAW_RCDATA, insertedId: tb.createHtmlElem(mut &arena, bufId, src, tag, isCustom, true), rawTag: tag}
+    }
+    if tag == dom.TAG_INPUT {
+        if tb.findInScopeKind(arena, dom.TAG_SELECT, SCOPE_DEFAULT) >= 0 { tb.popUntilHtmlTag(arena, dom.TAG_SELECT) }
+        tb.reconstructAfe(mut &arena)
+        let _nid = tb.createHtmlElem(mut &arena, bufId, src, tag, isCustom, true)
+        if !tb.hasInputHiddenType(src) { tb.framesetOk = false }
+        return noRaw()
+    }
+    if tag == dom.TAG_SELECT {
+        if tb.findInScopeKind(arena, dom.TAG_SELECT, SCOPE_DEFAULT) >= 0 {
+            tb.popUntilHtmlTag(arena, dom.TAG_SELECT)
+            return noRaw()
+        }
+        tb.reconstructAfe(mut &arena)
+        let nid = tb.createHtmlElem(mut &arena, bufId, src, tag, isCustom, true)
+        let _p = tb.pushOpen(nid, tag)
+        tb.framesetOk = false
+        return noRaw()
+    }
+    if tag == dom.TAG_OPTION || tag == dom.TAG_OPTGROUP {
+        let isOpt = (tag == dom.TAG_OPTION)
+        let selIdx = tb.findInScopeKind(arena, dom.TAG_SELECT, SCOPE_DEFAULT)
+        if selIdx >= 0 {
+            var i = len(tb.open) - 1
+            while i > selIdx {
+                let t = tb.open[i].tag
+                if isHtmlNs(arena, tb.open[i].nodeId) && (t == dom.TAG_OPTION || (!isOpt && t == dom.TAG_OPTGROUP)) {
+                    tb.closeToIndex(i)
+                    if isOpt || t == dom.TAG_OPTGROUP { break }
+                }
+                i -= 1
+            }
+        } else {
+            if tb.topTag() == dom.TAG_OPTION && isHtmlNs(arena, tb.topNode()) { let _p = tb.popOpen() }
+            if !isOpt && tb.topTag() == dom.TAG_OPTGROUP && isHtmlNs(arena, tb.topNode()) { let _p = tb.popOpen() }
+        }
+        tb.reconstructAfe(mut &arena)
+        let nid = tb.createHtmlElem(mut &arena, bufId, src, tag, isCustom, true)
+        let _p = tb.pushOpen(nid, tag)
+        return noRaw()
+    }
+    if tag == dom.TAG_RB || tag == dom.TAG_RTC || tag == dom.TAG_RP || tag == dom.TAG_RT {
+        if tb.findInScopeKind(arena, dom.TAG_RUBY, SCOPE_DEFAULT) >= 0 {
+            let excl = if tag == dom.TAG_RP || tag == dom.TAG_RT { dom.TAG_RTC } else { dom.KIND_NONE }
+            tb.generateImpliedEndTags(arena, excl)
+        }
+        let nid = tb.createHtmlElem(mut &arena, bufId, src, tag, isCustom, true)
+        let _p = tb.pushOpen(nid, tag)
+        return noRaw()
+    }
+    if tag == dom.TAG_MATH || tag == dom.TAG_SVG {
+        let nsFlag = if tag == dom.TAG_MATH { dom.FLAG_MATHML_NS } else { dom.FLAG_SVG_NS }
+        tb.reconstructAfe(mut &arena)
+        let nid = arena.allocElement(tag, nsFlag)
+        tb.insertNodeAt(mut &arena, nid, dom.NONE_NODE)
+        tb.applyAttrs(mut &arena, bufId, src, nid, tag, nsFlag, false)
+        if !selfClosing { let _p = tb.pushOpen(nid, tag) }
+        return noRaw()
+    }
+    if isClosesP(tag) {
+        if tb.findInScopeKind(arena, dom.TAG_P, SCOPE_BUTTON) >= 0 { tb.closePElement(arena) }
+        if isHeadingTag(tag) && isHeadingTag(tb.topTag()) && isHtmlNs(arena, tb.topNode()) { let _p = tb.popOpen() }
+        let nid = tb.createHtmlElem(mut &arena, bufId, src, tag, isCustom, true)
+        let _p = tb.pushOpen(nid, tag)
+        return noRaw()
+    }
+    if isVoidTag(tag) {
+        if tag != dom.TAG_PARAM && tag != dom.TAG_SOURCE && tag != dom.TAG_TRACK {
+            tb.reconstructAfe(mut &arena)
+            tb.framesetOk = false
+        }
+        let _nid = tb.createHtmlElem(mut &arena, bufId, src, tag, isCustom, true)
+        return noRaw()
+    }
+    if tLen == 5 && matchAsciiLowerAt(src, tStart, tStart + 5, "image") {
+        tb.reconstructAfe(mut &arena)
+        let _nid = tb.createHtmlElem(mut &arena, bufId, src, dom.TAG_IMG, false, true)
+        tb.framesetOk = false
+        return noRaw()
+    }
+    tb.reconstructAfe(mut &arena)
+    let nid = tb.createHtmlElem(mut &arena, bufId, src, tag, isCustom, true)
+    let _p = tb.pushOpen(nid, tag)
+    return noRaw()
+}
+
+fn (tb: mut &TreeBuilder) processStartTag(arena: mut &dom.DomArena, bufId: u16, src: &[byte],
+                                          tStart: int, tLen: int, tag: u16, isCustom: bool,
+                                          selfClosing: bool): StartOutcome {
+    if tb.isForeignForStart(arena, tag) {
+        if isForeignBreakoutTag(tag) || (tag == dom.TAG_FONT && tb.hasFontBreakoutAttr(src)) {
+            tb.popForeignToHtmlOrIntPt(arena)
+        } else {
+            let nsFlags = arena.nodes[int(tb.topNode())].flags & (dom.FLAG_SVG_NS | dom.FLAG_MATHML_NS)
+            var finalTag = tag
+            if (nsFlags & dom.FLAG_SVG_NS) != u16(0) {
+                let adj = adjustSvgTagName(src, tStart, tLen)
+                if len(adj) > 0 { finalTag = arena.internTagExact(&adj) }
+            }
+            var extra = nsFlags | (if isCustom { dom.FLAG_IS_CUSTOM } else { u16(0) })
+            if (nsFlags & dom.FLAG_SVG_NS) != u16(0) {
+                if finalTag == dom.TAG_DESC || finalTag == dom.TAG_TITLE ||
+                   (tLen == 13 && matchAsciiLowerAt(src, tStart, tStart + 13, "foreignobject")) {
+                    extra |= dom.FLAG_HTML_INT_PT
+                }
+            } else if tLen == 14 && matchAsciiLowerAt(src, tStart, tStart + 14, "annotation-xml") &&
+                      tb.hasHtmlEncodingAttr(src) {
+                extra |= dom.FLAG_HTML_INT_PT
+            }
+            let nid = arena.allocElement(finalTag, extra)
+            tb.insertNodeAt(mut &arena, nid, dom.NONE_NODE)
+            tb.applyAttrs(mut &arena, bufId, src, nid, finalTag, nsFlags, false)
+            if !selfClosing { let _p = tb.pushOpen(nid, finalTag) }
+            return noRaw()
+        }
+    }
+
+    var guard = 0
+    while guard < 12 {
+        guard += 1
+        let m = tb.mode
+        if m == MODE_INITIAL { tb.mode = MODE_BEFORE_HTML; continue }
+        if m == MODE_BEFORE_HTML {
+            if tag == dom.TAG_HTML {
+                let id = arena.allocElement(dom.TAG_HTML, u16(0))
+                arena.appendChild(tb.docId, id)
+                tb.htmlId = id
+                let _p = tb.pushOpen(id, dom.TAG_HTML)
+                tb.applyAttrs(mut &arena, bufId, src, id, tag, u16(0), false)
+                tb.mode = MODE_BEFORE_HEAD
+                return noRaw()
+            }
+            tb.ensureHtmlImpl(mut &arena)
+            tb.mode = MODE_BEFORE_HEAD
+            continue
+        }
+        if m == MODE_BEFORE_HEAD {
+            if tag == dom.TAG_HTML { return tb.processInBodyStart(mut &arena, bufId, src, tStart, tLen, tag, isCustom, selfClosing) }
+            if tag == dom.TAG_HEAD {
+                let id = arena.allocElement(dom.TAG_HEAD, u16(0))
+                arena.appendChild(tb.htmlId, id)
+                tb.headId = id
+                let _p = tb.pushOpen(id, dom.TAG_HEAD)
+                tb.applyAttrs(mut &arena, bufId, src, id, tag, u16(0), false)
+                tb.mode = MODE_IN_HEAD
+                return noRaw()
+            }
+            tb.ensureHeadImpl(mut &arena)
+            tb.mode = MODE_IN_HEAD
+            continue
+        }
+        if m == MODE_IN_HEAD {
+            if tag == dom.TAG_HTML { return tb.processInBodyStart(mut &arena, bufId, src, tStart, tLen, tag, isCustom, selfClosing) }
+            if tag == dom.TAG_HEAD { return noRaw() }
+            if isInHeadTag(tag) || tag == dom.TAG_NOSCRIPT { return tb.processInHeadStart(mut &arena, bufId, src, tag, isCustom) }
+            if tb.topNode() == tb.headId { let _p = tb.popOpen() }
+            tb.mode = MODE_AFTER_HEAD
+            continue
+        }
+        if m == MODE_IN_HEAD_NOSCRIPT {
+            if tag == dom.TAG_HTML { return tb.processInBodyStart(mut &arena, bufId, src, tStart, tLen, tag, isCustom, selfClosing) }
+            if tag == dom.TAG_BASEFONT || tag == dom.TAG_BGSOUND || tag == dom.TAG_LINK ||
+               tag == dom.TAG_META || tag == dom.TAG_NOFRAMES || tag == dom.TAG_STYLE {
+                return tb.processInHeadStart(mut &arena, bufId, src, tag, isCustom)
+            }
+            if tag == dom.TAG_HEAD || tag == dom.TAG_NOSCRIPT { return noRaw() }
+            let _p = tb.popOpen()
+            tb.mode = MODE_IN_HEAD
+            continue
+        }
+        if m == MODE_AFTER_HEAD {
+            if tag == dom.TAG_HTML { return tb.processInBodyStart(mut &arena, bufId, src, tStart, tLen, tag, isCustom, selfClosing) }
+            if tag == dom.TAG_HEAD { return noRaw() }
+            if tag == dom.TAG_BODY {
+                let bid = arena.allocElement(dom.TAG_BODY, u16(0))
+                arena.appendChild(tb.htmlId, bid)
+                tb.bodyId = bid
+                let _p = tb.pushOpen(bid, dom.TAG_BODY)
+                tb.applyAttrs(mut &arena, bufId, src, bid, tag, u16(0), false)
+                tb.framesetOk = false
+                tb.mode = MODE_IN_BODY
+                return noRaw()
+            }
+            if tag == dom.TAG_FRAMESET {
+                let fid = arena.allocElement(dom.TAG_FRAMESET, u16(0))
+                arena.appendChild(tb.htmlId, fid)
+                let _p = tb.pushOpen(fid, dom.TAG_FRAMESET)
+                tb.applyAttrs(mut &arena, bufId, src, fid, tag, u16(0), false)
+                tb.mode = MODE_IN_FRAMESET
+                return noRaw()
+            }
+            if isInHeadTag(tag) {
+                let _p = tb.pushOpen(tb.headId, dom.TAG_HEAD)
+                let out = tb.processInHeadStart(mut &arena, bufId, src, tag, isCustom)
+                tb.removeOpenNode(tb.headId)
+                return out
+            }
+            tb.ensureBodyImpl(mut &arena)
+            tb.mode = MODE_IN_BODY
+            continue
+        }
+        if m == MODE_IN_BODY {
+            return tb.processInBodyStart(mut &arena, bufId, src, tStart, tLen, tag, isCustom, selfClosing)
+        }
+        if m == MODE_IN_TABLE {
+            if tag == dom.TAG_CAPTION {
+                tb.clearStackToTableContext(arena)
+                tb.pushAfeMarker()
+                let nid = tb.createHtmlElem(mut &arena, bufId, src, tag, isCustom, true)
+                let _p = tb.pushOpen(nid, tag)
+                tb.mode = MODE_IN_CAPTION
+                return noRaw()
+            }
+            if tag == dom.TAG_COLGROUP {
+                tb.clearStackToTableContext(arena)
+                let nid = tb.createHtmlElem(mut &arena, bufId, src, tag, isCustom, true)
+                let _p = tb.pushOpen(nid, tag)
+                tb.mode = MODE_IN_COLGROUP
+                return noRaw()
+            }
+            if tag == dom.TAG_COL {
+                tb.clearStackToTableContext(arena)
+                let cg = tb.createHtmlElem(mut &arena, bufId, src, dom.TAG_COLGROUP, false, false)
+                let _p = tb.pushOpen(cg, dom.TAG_COLGROUP)
+                tb.mode = MODE_IN_COLGROUP
+                continue
+            }
+            if tag == dom.TAG_TBODY || tag == dom.TAG_TFOOT || tag == dom.TAG_THEAD {
+                tb.clearStackToTableContext(arena)
+                let nid = tb.createHtmlElem(mut &arena, bufId, src, tag, isCustom, true)
+                let _p = tb.pushOpen(nid, tag)
+                tb.mode = MODE_IN_TABLE_BODY
+                return noRaw()
+            }
+            if tag == dom.TAG_TD || tag == dom.TAG_TH || tag == dom.TAG_TR {
+                tb.clearStackToTableContext(arena)
+                let tbd = tb.createHtmlElem(mut &arena, bufId, src, dom.TAG_TBODY, false, false)
+                let _p = tb.pushOpen(tbd, dom.TAG_TBODY)
+                tb.mode = MODE_IN_TABLE_BODY
+                continue
+            }
+            if tag == dom.TAG_TABLE {
+                if tb.findInScopeKind(arena, dom.TAG_TABLE, SCOPE_TABLE) >= 0 {
+                    tb.popUntilHtmlTag(arena, dom.TAG_TABLE)
+                    tb.resetInsertionMode(arena)
+                    continue
+                }
+                return noRaw()
+            }
+            if tag == dom.TAG_STYLE || tag == dom.TAG_SCRIPT || tag == dom.TAG_TEMPLATE {
+                return tb.processInHeadStart(mut &arena, bufId, src, tag, isCustom)
+            }
+            if tag == dom.TAG_INPUT && tb.hasInputHiddenType(src) {
+                let _nid = tb.createHtmlElem(mut &arena, bufId, src, tag, isCustom, true)
+                return noRaw()
+            }
+            if tag == dom.TAG_FORM {
+                if !tb.hasOpenHtmlTag(arena, dom.TAG_TEMPLATE) && tb.formId == dom.NONE_NODE {
+                    tb.formId = tb.createHtmlElem(mut &arena, bufId, src, tag, isCustom, true)
+                }
+                return noRaw()
+            }
+            let savedFp = tb.fosterParenting
+            tb.fosterParenting = true
+            let out = tb.processInBodyStart(mut &arena, bufId, src, tStart, tLen, tag, isCustom, selfClosing)
+            tb.fosterParenting = savedFp
+            return out
+        }
+        if m == MODE_IN_CAPTION {
+            if tag == dom.TAG_CAPTION || tag == dom.TAG_COL || tag == dom.TAG_COLGROUP ||
+               tag == dom.TAG_TBODY || tag == dom.TAG_TD || tag == dom.TAG_TFOOT ||
+               tag == dom.TAG_TH || tag == dom.TAG_THEAD || tag == dom.TAG_TR {
+                if tb.closeCaption(arena) { continue }
+                return noRaw()
+            }
+            return tb.processInBodyStart(mut &arena, bufId, src, tStart, tLen, tag, isCustom, selfClosing)
+        }
+        if m == MODE_IN_COLGROUP {
+            if tag == dom.TAG_HTML { return tb.processInBodyStart(mut &arena, bufId, src, tStart, tLen, tag, isCustom, selfClosing) }
+            if tag == dom.TAG_COL { let _nid = tb.createHtmlElem(mut &arena, bufId, src, tag, isCustom, true); return noRaw() }
+            if tag == dom.TAG_TEMPLATE { return tb.processInHeadStart(mut &arena, bufId, src, tag, isCustom) }
+            if tb.topTag() != dom.TAG_COLGROUP || !isHtmlNs(arena, tb.topNode()) { return noRaw() }
+            let _p = tb.popOpen()
+            tb.mode = MODE_IN_TABLE
+            continue
+        }
+        if m == MODE_IN_TABLE_BODY {
+            if tag == dom.TAG_TR {
+                tb.clearStackToTableBodyContext(arena)
+                let nid = tb.createHtmlElem(mut &arena, bufId, src, tag, isCustom, true)
+                let _p = tb.pushOpen(nid, tag)
+                tb.mode = MODE_IN_ROW
+                return noRaw()
+            }
+            if tag == dom.TAG_TH || tag == dom.TAG_TD {
+                tb.clearStackToTableBodyContext(arena)
+                let tr = tb.createHtmlElem(mut &arena, bufId, src, dom.TAG_TR, false, false)
+                let _p = tb.pushOpen(tr, dom.TAG_TR)
+                tb.mode = MODE_IN_ROW
+                continue
+            }
+            if tag == dom.TAG_CAPTION || tag == dom.TAG_COL || tag == dom.TAG_COLGROUP ||
+               tag == dom.TAG_TBODY || tag == dom.TAG_TFOOT || tag == dom.TAG_THEAD {
+                if tb.findInScopeKind(arena, dom.TAG_TBODY, SCOPE_TABLE) >= 0 ||
+                   tb.findInScopeKind(arena, dom.TAG_THEAD, SCOPE_TABLE) >= 0 ||
+                   tb.findInScopeKind(arena, dom.TAG_TFOOT, SCOPE_TABLE) >= 0 {
+                    tb.clearStackToTableBodyContext(arena)
+                    let _p = tb.popOpen()
+                    tb.mode = MODE_IN_TABLE
+                    continue
+                }
+                return noRaw()
+            }
+            tb.mode = MODE_IN_TABLE
+            let out = tb.processStartTag(mut &arena, bufId, src, tStart, tLen, tag, isCustom, selfClosing)
+            if tb.mode == MODE_IN_TABLE && tag != dom.TAG_TABLE { tb.mode = MODE_IN_TABLE_BODY }
+            return out
+        }
+        if m == MODE_IN_ROW {
+            if tag == dom.TAG_TH || tag == dom.TAG_TD {
+                tb.clearStackToTableRowContext(arena)
+                let nid = tb.createHtmlElem(mut &arena, bufId, src, tag, isCustom, true)
+                let _p = tb.pushOpen(nid, tag)
+                tb.mode = MODE_IN_CELL
+                tb.pushAfeMarker()
+                return noRaw()
+            }
+            if tag == dom.TAG_CAPTION || tag == dom.TAG_COL || tag == dom.TAG_COLGROUP ||
+               tag == dom.TAG_TBODY || tag == dom.TAG_TFOOT || tag == dom.TAG_THEAD ||
+               tag == dom.TAG_TR {
+                if tb.findInScopeKind(arena, dom.TAG_TR, SCOPE_TABLE) >= 0 {
+                    tb.clearStackToTableRowContext(arena)
+                    let _p = tb.popOpen()
+                    tb.mode = MODE_IN_TABLE_BODY
+                    continue
+                }
+                return noRaw()
+            }
+            tb.mode = MODE_IN_TABLE
+            let out = tb.processStartTag(mut &arena, bufId, src, tStart, tLen, tag, isCustom, selfClosing)
+            if tb.mode == MODE_IN_TABLE && tag != dom.TAG_TABLE { tb.mode = MODE_IN_ROW }
+            return out
+        }
+        if m == MODE_IN_CELL {
+            if tag == dom.TAG_CAPTION || tag == dom.TAG_COL || tag == dom.TAG_COLGROUP ||
+               tag == dom.TAG_TBODY || tag == dom.TAG_TD || tag == dom.TAG_TFOOT ||
+               tag == dom.TAG_TH || tag == dom.TAG_THEAD || tag == dom.TAG_TR {
+                if tb.findInScopeKind(arena, dom.TAG_TD, SCOPE_TABLE) >= 0 ||
+                   tb.findInScopeKind(arena, dom.TAG_TH, SCOPE_TABLE) >= 0 {
+                    tb.closeCell(arena)
+                    continue
+                }
+                return noRaw()
+            }
+            return tb.processInBodyStart(mut &arena, bufId, src, tStart, tLen, tag, isCustom, selfClosing)
+        }
+        if m == MODE_IN_TEMPLATE {
+            if isInHeadTag(tag) { return tb.processInHeadStart(mut &arena, bufId, src, tag, isCustom) }
+            var nextTplMode = MODE_IN_BODY
+            if tag == dom.TAG_CAPTION || tag == dom.TAG_COLGROUP || tag == dom.TAG_TBODY ||
+               tag == dom.TAG_TFOOT || tag == dom.TAG_THEAD { nextTplMode = MODE_IN_TABLE }
+            else if tag == dom.TAG_COL { nextTplMode = MODE_IN_COLGROUP }
+            else if tag == dom.TAG_TR { nextTplMode = MODE_IN_TABLE_BODY }
+            else if tag == dom.TAG_TD || tag == dom.TAG_TH { nextTplMode = MODE_IN_ROW }
+            if len(tb.templateModes) > 0 { let _pm = pop(mut &tb.templateModes) }
+            append(mut &tb.templateModes, nextTplMode)
+            tb.mode = nextTplMode
+            continue
+        }
+        if m == MODE_IN_FRAMESET {
+            if tag == dom.TAG_HTML { return tb.processInBodyStart(mut &arena, bufId, src, tStart, tLen, tag, isCustom, selfClosing) }
+            if tag == dom.TAG_FRAMESET {
+                let nid = tb.createHtmlElem(mut &arena, bufId, src, tag, isCustom, true)
+                let _p = tb.pushOpen(nid, tag)
+                return noRaw()
+            }
+            if tag == dom.TAG_FRAME { let _nid = tb.createHtmlElem(mut &arena, bufId, src, tag, isCustom, true); return noRaw() }
+            if tag == dom.TAG_NOFRAMES { return tb.processInHeadStart(mut &arena, bufId, src, tag, isCustom) }
+            return noRaw()
+        }
+        if m == MODE_AFTER_FRAMESET || m == MODE_AFTER_AFTER_FS {
+            if tag == dom.TAG_HTML { return tb.processInBodyStart(mut &arena, bufId, src, tStart, tLen, tag, isCustom, selfClosing) }
+            if tag == dom.TAG_NOFRAMES { return tb.processInHeadStart(mut &arena, bufId, src, tag, isCustom) }
+            return noRaw()
+        }
+        if m == MODE_AFTER_BODY || m == MODE_AFTER_AFTER_BODY {
+            if tag == dom.TAG_HTML { return tb.processInBodyStart(mut &arena, bufId, src, tStart, tLen, tag, isCustom, selfClosing) }
+            tb.mode = MODE_IN_BODY
+            continue
+        }
+        break
+    }
+    return noRaw()
+}
+
+fn (tb: mut &TreeBuilder) processInBodyEnd(arena: mut &dom.DomArena, tag: u16) {
+    if tag == dom.TAG_TEMPLATE { tb.processTemplateEnd(mut &arena); return }
+    if tag == dom.TAG_BODY {
+        if tb.findInScopeKind(arena, dom.TAG_BODY, SCOPE_DEFAULT) >= 0 { tb.mode = MODE_AFTER_BODY }
+        return
+    }
+    if tag == dom.TAG_HTML {
+        if tb.findInScopeKind(arena, dom.TAG_BODY, SCOPE_DEFAULT) >= 0 {
+            tb.mode = MODE_AFTER_BODY
+            tb.processEndTag(mut &arena, tag)
+        }
+        return
+    }
+    if tag == dom.TAG_ADDRESS || tag == dom.TAG_ARTICLE || tag == dom.TAG_ASIDE ||
+       tag == dom.TAG_BLOCKQUOTE || tag == dom.TAG_BUTTON || tag == dom.TAG_CENTER ||
+       tag == dom.TAG_DETAILS || tag == dom.TAG_DIALOG || tag == dom.TAG_DIR ||
+       tag == dom.TAG_DIV || tag == dom.TAG_DL || tag == dom.TAG_FIELDSET ||
+       tag == dom.TAG_FIGCAPTION || tag == dom.TAG_FIGURE || tag == dom.TAG_FOOTER ||
+       tag == dom.TAG_HEADER || tag == dom.TAG_HGROUP || tag == dom.TAG_LISTING ||
+       tag == dom.TAG_MAIN || tag == dom.TAG_MENU || tag == dom.TAG_NAV ||
+       tag == dom.TAG_OL || tag == dom.TAG_PRE || tag == dom.TAG_SEARCH ||
+       tag == dom.TAG_SECTION || tag == dom.TAG_SELECT || tag == dom.TAG_SUMMARY ||
+       tag == dom.TAG_UL {
+        if tb.findInScopeKind(arena, tag, SCOPE_DEFAULT) >= 0 {
+            tb.generateImpliedEndTags(arena, dom.KIND_NONE)
+            tb.popUntilHtmlTag(arena, tag)
+        }
+        return
+    }
+    if tag == dom.TAG_FORM {
+        if !tb.hasOpenHtmlTag(arena, dom.TAG_TEMPLATE) {
+            let node = tb.formId
+            tb.formId = dom.NONE_NODE
+            if node == dom.NONE_NODE || !tb.findNodeInScope(arena, node) { return }
+            tb.generateImpliedEndTags(arena, dom.KIND_NONE)
+            tb.removeOpenNode(node)
+        } else if tb.findInScopeKind(arena, dom.TAG_FORM, SCOPE_DEFAULT) >= 0 {
+            tb.generateImpliedEndTags(arena, dom.KIND_NONE)
+            tb.popUntilHtmlTag(arena, dom.TAG_FORM)
+        }
+        return
+    }
+    if tag == dom.TAG_P {
+        if tb.findInScopeKind(arena, dom.TAG_P, SCOPE_BUTTON) < 0 {
+            let emptySrc: []byte = []
+            let pid = tb.createHtmlElem(mut &arena, u16(0), &emptySrc, dom.TAG_P, false, false)
+            let _p = tb.pushOpen(pid, dom.TAG_P)
+        }
+        if tb.findInScopeKind(arena, dom.TAG_P, SCOPE_BUTTON) >= 0 { tb.closePElement(arena) }
+        return
+    }
+    if tag == dom.TAG_LI {
+        if tb.findInScopeKind(arena, dom.TAG_LI, SCOPE_LIST) >= 0 {
+            tb.generateImpliedEndTags(arena, dom.TAG_LI)
+            tb.popUntilHtmlTag(arena, dom.TAG_LI)
+        }
+        return
+    }
+    if tag == dom.TAG_DD || tag == dom.TAG_DT {
+        if tb.findInScopeKind(arena, tag, SCOPE_DEFAULT) >= 0 {
+            tb.generateImpliedEndTags(arena, tag)
+            tb.popUntilHtmlTag(arena, tag)
+        }
+        return
+    }
+    if isHeadingTag(tag) {
+        if tb.findHeadingInScope(arena) >= 0 {
+            tb.generateImpliedEndTags(arena, dom.KIND_NONE)
+            while len(tb.open) > 1 {
+                let pn = tb.topNode()
+                let pt = tb.popOpen()
+                if isHeadingTag(pt) && isHtmlNs(arena, pn) { break }
+            }
+        }
+        return
+    }
+    if isFormattingTag(tag) { tb.runAdoptionAgency(mut &arena, tag); return }
+    if tag == dom.TAG_APPLET || tag == dom.TAG_MARQUEE || tag == dom.TAG_OBJECT {
+        if tb.findInScopeKind(arena, tag, SCOPE_DEFAULT) >= 0 {
+            tb.generateImpliedEndTags(arena, dom.KIND_NONE)
+            tb.popUntilHtmlTag(arena, tag)
+            tb.clearAfeToMarker()
+        }
+        return
+    }
+    if tag == dom.TAG_BR {
+        tb.reconstructAfe(mut &arena)
+        let emptySrc: []byte = []
+        let _br = tb.createHtmlElem(mut &arena, u16(0), &emptySrc, dom.TAG_BR, false, false)
+        tb.framesetOk = false
+        return
+    }
+    tb.anyOtherEndTag(arena, tag)
+}
+
+fn (tb: mut &TreeBuilder) processEndTag(arena: mut &dom.DomArena, tag: u16) {
+    if tb.isForeignCurrent(arena) {
+        if tag == dom.TAG_BR || tag == dom.TAG_P {
+            tb.popForeignToHtmlOrIntPt(arena)
+        } else {
+            let endLower = arena.tagName(tag)
+            var i = len(tb.open) - 1
+            while i >= 0 {
+                let e = tb.open[i]
+                if isHtmlNs(arena, e.nodeId) { break }
+                var matched = (e.tag == tag)
+                if !matched && e.tag >= dom.TAG_CUSTOM {
+                    let nbs = strToBytes(&arena.tagName(e.tag))
+                    if len(nbs) == len(endLower) && matchAsciiLowerAt(&nbs, 0, len(nbs), &endLower) { matched = true }
+                }
+                if matched { tb.closeToIndex(i); return }
+                i -= 1
+            }
+            if i < 0 { return }
+        }
+    }
+
+    var guard = 0
+    while guard < 12 {
+        guard += 1
+        let m = tb.mode
+        if m == MODE_INITIAL { tb.mode = MODE_BEFORE_HTML; continue }
+        if m == MODE_BEFORE_HTML || m == MODE_BEFORE_HEAD {
+            if tag == dom.TAG_HEAD || tag == dom.TAG_BODY || tag == dom.TAG_HTML || tag == dom.TAG_BR {
+                if m == MODE_BEFORE_HTML { tb.ensureHtmlImpl(mut &arena); tb.mode = MODE_BEFORE_HEAD }
+                else { tb.ensureHeadImpl(mut &arena); tb.mode = MODE_IN_HEAD }
+                continue
+            }
+            return
+        }
+        if m == MODE_IN_HEAD {
+            if tag == dom.TAG_HEAD {
+                if tb.topNode() == tb.headId { let _p = tb.popOpen() }
+                tb.mode = MODE_AFTER_HEAD
+                return
+            }
+            if tag == dom.TAG_TEMPLATE { tb.processTemplateEnd(mut &arena); return }
+            if tag == dom.TAG_BODY || tag == dom.TAG_HTML || tag == dom.TAG_BR {
+                if tb.topNode() == tb.headId { let _p = tb.popOpen() }
+                tb.mode = MODE_AFTER_HEAD
+                continue
+            }
+            return
+        }
+        if m == MODE_IN_HEAD_NOSCRIPT {
+            if tag == dom.TAG_NOSCRIPT { let _p = tb.popOpen(); tb.mode = MODE_IN_HEAD; return }
+            if tag == dom.TAG_BR { let _p = tb.popOpen(); tb.mode = MODE_IN_HEAD; continue }
+            return
+        }
+        if m == MODE_AFTER_HEAD {
+            if tag == dom.TAG_TEMPLATE { tb.processTemplateEnd(mut &arena); return }
+            if tag == dom.TAG_BODY || tag == dom.TAG_HTML || tag == dom.TAG_BR {
+                tb.ensureBodyImpl(mut &arena)
+                tb.mode = MODE_IN_BODY
+                continue
+            }
+            return
+        }
+        if m == MODE_IN_BODY { tb.processInBodyEnd(mut &arena, tag); return }
+        if m == MODE_IN_TABLE {
+            if tag == dom.TAG_TABLE {
+                if tb.findInScopeKind(arena, dom.TAG_TABLE, SCOPE_TABLE) >= 0 {
+                    tb.popUntilHtmlTag(arena, dom.TAG_TABLE)
+                    tb.resetInsertionMode(arena)
+                }
+                return
+            }
+            if tag == dom.TAG_TEMPLATE { tb.processTemplateEnd(mut &arena); return }
+            if tag == dom.TAG_BODY || tag == dom.TAG_CAPTION || tag == dom.TAG_COL ||
+               tag == dom.TAG_COLGROUP || tag == dom.TAG_HTML || tag == dom.TAG_TBODY ||
+               tag == dom.TAG_TD || tag == dom.TAG_TFOOT || tag == dom.TAG_TH ||
+               tag == dom.TAG_THEAD || tag == dom.TAG_TR { return }
+            let savedFp = tb.fosterParenting
+            tb.fosterParenting = true
+            tb.processInBodyEnd(mut &arena, tag)
+            tb.fosterParenting = savedFp
+            return
+        }
+        if m == MODE_IN_CAPTION {
+            if tag == dom.TAG_CAPTION { let _ok = tb.closeCaption(arena); return }
+            if tag == dom.TAG_TABLE { if tb.closeCaption(arena) { continue }; return }
+            if tag == dom.TAG_BODY || tag == dom.TAG_COL || tag == dom.TAG_COLGROUP ||
+               tag == dom.TAG_HTML || tag == dom.TAG_TBODY || tag == dom.TAG_TD ||
+               tag == dom.TAG_TFOOT || tag == dom.TAG_TH || tag == dom.TAG_THEAD ||
+               tag == dom.TAG_TR { return }
+            tb.processInBodyEnd(mut &arena, tag)
+            return
+        }
+        if m == MODE_IN_COLGROUP {
+            if tag == dom.TAG_COLGROUP {
+                if tb.topTag() == dom.TAG_COLGROUP && isHtmlNs(arena, tb.topNode()) {
+                    let _p = tb.popOpen(); tb.mode = MODE_IN_TABLE
+                }
+                return
+            }
+            if tag == dom.TAG_COL { return }
+            if tag == dom.TAG_TEMPLATE { tb.processTemplateEnd(mut &arena); return }
+            if tb.topTag() != dom.TAG_COLGROUP || !isHtmlNs(arena, tb.topNode()) { return }
+            let _p = tb.popOpen()
+            tb.mode = MODE_IN_TABLE
+            continue
+        }
+        if m == MODE_IN_TABLE_BODY {
+            if tag == dom.TAG_TEMPLATE { tb.processTemplateEnd(mut &arena); return }
+            if tag == dom.TAG_TBODY || tag == dom.TAG_TFOOT || tag == dom.TAG_THEAD {
+                if tb.findInScopeKind(arena, tag, SCOPE_TABLE) >= 0 {
+                    tb.clearStackToTableBodyContext(arena); let _p = tb.popOpen(); tb.mode = MODE_IN_TABLE
+                }
+                return
+            }
+            if tag == dom.TAG_TABLE {
+                if tb.findInScopeKind(arena, dom.TAG_TBODY, SCOPE_TABLE) >= 0 ||
+                   tb.findInScopeKind(arena, dom.TAG_THEAD, SCOPE_TABLE) >= 0 ||
+                   tb.findInScopeKind(arena, dom.TAG_TFOOT, SCOPE_TABLE) >= 0 {
+                    tb.clearStackToTableBodyContext(arena); let _p = tb.popOpen(); tb.mode = MODE_IN_TABLE
+                    continue
+                }
+                return
+            }
+            if tag == dom.TAG_BODY || tag == dom.TAG_CAPTION || tag == dom.TAG_COL ||
+               tag == dom.TAG_COLGROUP || tag == dom.TAG_HTML || tag == dom.TAG_TD ||
+               tag == dom.TAG_TH || tag == dom.TAG_TR { return }
+            tb.mode = MODE_IN_TABLE
+            tb.processEndTag(mut &arena, tag)
+            if tb.mode == MODE_IN_TABLE && tag != dom.TAG_TABLE && tag != dom.TAG_TEMPLATE { tb.mode = MODE_IN_TABLE_BODY }
+            return
+        }
+        if m == MODE_IN_ROW {
+            if tag == dom.TAG_TEMPLATE { tb.processTemplateEnd(mut &arena); return }
+            if tag == dom.TAG_TR {
+                if tb.findInScopeKind(arena, dom.TAG_TR, SCOPE_TABLE) >= 0 {
+                    tb.clearStackToTableRowContext(arena); let _p = tb.popOpen(); tb.mode = MODE_IN_TABLE_BODY
+                }
+                return
+            }
+            if tag == dom.TAG_TABLE {
+                if tb.findInScopeKind(arena, dom.TAG_TR, SCOPE_TABLE) >= 0 {
+                    tb.clearStackToTableRowContext(arena); let _p = tb.popOpen(); tb.mode = MODE_IN_TABLE_BODY
+                    continue
+                }
+                return
+            }
+            if tag == dom.TAG_TBODY || tag == dom.TAG_TFOOT || tag == dom.TAG_THEAD {
+                if tb.findInScopeKind(arena, tag, SCOPE_TABLE) >= 0 && tb.findInScopeKind(arena, dom.TAG_TR, SCOPE_TABLE) >= 0 {
+                    tb.clearStackToTableRowContext(arena); let _p = tb.popOpen(); tb.mode = MODE_IN_TABLE_BODY
+                    continue
+                }
+                return
+            }
+            if tag == dom.TAG_BODY || tag == dom.TAG_CAPTION || tag == dom.TAG_COL ||
+               tag == dom.TAG_COLGROUP || tag == dom.TAG_HTML || tag == dom.TAG_TD ||
+               tag == dom.TAG_TH { return }
+            tb.mode = MODE_IN_TABLE
+            tb.processEndTag(mut &arena, tag)
+            if tb.mode == MODE_IN_TABLE && tag != dom.TAG_TABLE && tag != dom.TAG_TEMPLATE { tb.mode = MODE_IN_ROW }
+            return
+        }
+        if m == MODE_IN_CELL {
+            if tag == dom.TAG_TD || tag == dom.TAG_TH {
+                if tb.findInScopeKind(arena, tag, SCOPE_TABLE) >= 0 {
+                    tb.generateImpliedEndTags(arena, dom.KIND_NONE)
+                    tb.popUntilHtmlTag(arena, tag)
+                    tb.clearAfeToMarker()
+                    tb.mode = MODE_IN_ROW
+                }
+                return
+            }
+            if tag == dom.TAG_BODY || tag == dom.TAG_CAPTION || tag == dom.TAG_COL ||
+               tag == dom.TAG_COLGROUP || tag == dom.TAG_HTML { return }
+            if tag == dom.TAG_TABLE || tag == dom.TAG_TBODY || tag == dom.TAG_TFOOT ||
+               tag == dom.TAG_THEAD || tag == dom.TAG_TR {
+                if tb.findInScopeKind(arena, tag, SCOPE_TABLE) >= 0 { tb.closeCell(arena); continue }
+                return
+            }
+            tb.processInBodyEnd(mut &arena, tag)
+            return
+        }
+        if m == MODE_IN_TEMPLATE {
+            if tag == dom.TAG_TEMPLATE { tb.processTemplateEnd(mut &arena) }
+            return
+        }
+        if m == MODE_IN_FRAMESET {
+            if tag == dom.TAG_FRAMESET && len(tb.open) > 1 {
+                let _p = tb.popOpen()
+                if tb.topTag() != dom.TAG_FRAMESET { tb.mode = MODE_AFTER_FRAMESET }
+            }
+            return
+        }
+        if m == MODE_AFTER_FRAMESET {
+            if tag == dom.TAG_HTML { tb.mode = MODE_AFTER_AFTER_FS }
+            return
+        }
+        if m == MODE_AFTER_BODY {
+            if tag == dom.TAG_HTML { tb.mode = MODE_AFTER_AFTER_BODY; return }
+            tb.mode = MODE_IN_BODY
+            continue
+        }
+        if m == MODE_AFTER_AFTER_BODY { tb.mode = MODE_IN_BODY; continue }
+        return
+    }
+}
+
+fn (tb: mut &TreeBuilder) finishEof(arena: mut &dom.DomArena) {
+    var guard = 0
+    while guard < MAX_OPEN_DEPTH + 4 {
+        guard += 1
+        if tb.mode == MODE_IN_HEAD_NOSCRIPT {
+            let _p = tb.popOpen()
+            tb.mode = MODE_IN_HEAD
+            continue
+        }
+        if tb.hasOpenHtmlTag(arena, dom.TAG_TEMPLATE) {
+            var tplId = dom.NONE_NODE
+            var ti = len(tb.open) - 1
+            while ti >= 0 {
+                if tb.open[ti].tag == dom.TAG_TEMPLATE && isHtmlNs(arena, tb.open[ti].nodeId) {
+                    tplId = tb.open[ti].nodeId
+                    break
+                }
+                ti -= 1
+            }
+            tb.popUntilHtmlTag(arena, dom.TAG_TEMPLATE)
+            tb.clearAfeToMarker()
+            if len(tb.templateModes) > 0 { let _pm = pop(mut &tb.templateModes) }
+            tb.resetInsertionMode(arena)
+            if tplId != dom.NONE_NODE {
+                let mode = byte(tb.dsdModes.getOr(&tplId, 0))
+                if mode != byte(0) { attachDeclarativeShadowIfNeeded(mut &arena, tplId, mode) }
+            }
+            continue
+        }
+        break
+    }
+    if tb.mode != MODE_IN_FRAMESET && tb.mode != MODE_AFTER_FRAMESET && tb.mode != MODE_AFTER_AFTER_FS {
+        tb.ensureBodyImpl(mut &arena)
+    } else {
+        tb.ensureHtmlImpl(mut &arena)
+        if tb.headId == dom.NONE_NODE {
+            let hid = arena.allocElement(dom.TAG_HEAD, u16(0))
+            arena.insertBefore(tb.htmlId, hid, arena.nodes[int(tb.htmlId)].firstChild)
+            tb.headId = hid
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Main Tokenizer + Tree Builder
+
+/// Zero-copy WHATWG HTML5 parser (strict standards mode).
+/// When `bufId > 0`, unmodified text and attribute values point directly into `bufId` with 0 mutPool bytes.
+pub fn parseHtml(arena: mut &dom.DomArena, bufId: u16, src: &[byte]): ParseResult {
+    return parseHtmlOpts(mut &arena, bufId, src, true)
+}
+
+pub fn parseHtmlOpts(arena: mut &dom.DomArena, bufId: u16, src: &[byte], allowDsd: bool): ParseResult {
+    let n = len(src)
+    var tb = newBuilder(mut &arena, allowDsd)
+    var pos = 0
+
+    if n >= 3 && src[0] == byte(0xEF) && src[1] == byte(0xBB) && src[2] == byte(0xBF) { pos = 3 }
+
+    while pos < n && arena.nodeCount() < MAX_DOM_NODES {
+        if src[pos] != '<' {
+            if tb.skipNextNewline {
+                tb.skipNextNewline = false
+                if src[pos] == '\r' {
+                    pos += 1
+                    if pos < n && src[pos] == '\n' { pos += 1 }
+                    continue
+                }
+                if src[pos] == '\n' { pos += 1; continue }
+            }
+            let scan = scanUntilByte(src, pos, n, '<')
+            let isForText = tb.isForeignForText(&arena)
+            let nulMode = if isForText { NUL_FFFD } else { NUL_DROP }
+            let sl = makeTextSliceEx(mut &arena, bufId, src, pos, scan.end, scan.hasAmp, scan.hasCrOrNul, true, false, nulMode)
+            let allWs = if scan.hasAmp { isSliceAllWsCur(&arena, bufId, src, sl) }
+                        else if nulMode == NUL_DROP { isAllWsOrNul(src, pos, scan.end) }
+                        else { isAllWs(src, pos, scan.end) }
+            let forWsOrNul = if scan.hasAmp { isSliceAllWsCur(&arena, bufId, src, sl) } else { isAllWsOrNul(src, pos, scan.end) }
+            tb.processText(mut &arena, bufId, src, sl, allWs, forWsOrNul)
+            pos = scan.end
+            continue
+        }
+
+        tb.skipNextNewline = false
+        if pos + 1 >= n {
+            let sl = makeTextSliceEx(mut &arena, bufId, src, pos, n, false, false, false, false, NUL_DROP)
+            tb.processText(mut &arena, bufId, src, sl, false, false)
+            break
+        }
+
+        let next = src[pos + 1]
+        if next == '!' {
+            if pos + 3 < n && src[pos + 2] == '-' && src[pos + 3] == '-' {
+                let cStart = pos + 4
+                let cEnd = scanCommentEnd(src, cStart, n)
+                tb.processComment(mut &arena, makeRawSlice(mut &arena, bufId, src, cStart, cEnd, false))
+                var after = cEnd
+                while after < n && src[after] != '>' { after += 1 }
+                pos = if after < n { after + 1 } else { n }
+                continue
+            }
+            if matchAsciiLowerAt(src, pos + 2, n, "doctype") {
+                var endDt = pos + 9
+                while endDt < n && src[endDt] != '>' { endDt += 1 }
+                if tb.mode == MODE_INITIAL && !tb.hasDoctype {
+                    tb.hasDoctype = true
+                    let dtSlice = parseDoctypeCanon(mut &arena, bufId, src, pos + 2, endDt)
+                    arena.appendChild(tb.docId, arena.allocDoctype(dtSlice))
+                    tb.mode = MODE_BEFORE_HTML
+                }
+                pos = if endDt < n { endDt + 1 } else { n }
+                continue
+            }
+            if tb.isForeignCurrent(&arena) && pos + 9 <= n && matchAsciiLowerAt(src, pos + 2, n, "[cdata[") {
+                let cdStart = pos + 9
+                let cdEnd = scanCdataEnd(src, cdStart, n)
+                tb.processText(mut &arena, bufId, src, makeRawSlice(mut &arena, bufId, src, cdStart, cdEnd, false), false, false)
+                pos = if cdEnd + 3 <= n { cdEnd + 3 } else { n }
+                continue
+            }
+            var endBogus = pos + 2
+            while endBogus < n && src[endBogus] != '>' { endBogus += 1 }
+            tb.processComment(mut &arena, makeRawSlice(mut &arena, bufId, src, pos + 2, endBogus, false))
+            pos = if endBogus < n { endBogus + 1 } else { n }
+            continue
+        }
+
+        if next == '?' {
+            var endPi = pos + 2
+            while endPi < n && src[endPi] != '>' { endPi += 1 }
+            tb.processComment(mut &arena, makeRawSlice(mut &arena, bufId, src, pos + 1, endPi, false))
+            pos = if endPi < n { endPi + 1 } else { n }
+            continue
+        }
+
+        if next == '/' {
+            var i = pos + 2
+            if i >= n {
+                let sl = makeTextSliceEx(mut &arena, bufId, src, pos, n, false, false, false, false, NUL_DROP)
+                tb.processText(mut &arena, bufId, src, sl, false, false)
+                break
+            }
+            if isAlpha(src[i]) {
+                let tStart = i
+                while i < n && !isWs(src[i]) && src[i] != '>' && src[i] != '/' { i += 1 }
+                let afterEnd = scanTagClose(src, i, n)
+                if afterEnd < 0 { pos = n; break }
+                let tag = arena.internTagBytes(src, tStart, i - tStart)
+                pos = afterEnd
+                tb.processEndTag(mut &arena, tag)
+            } else if src[i] == '>' {
+                pos = i + 1
+            } else {
+                let bStart = i
+                while i < n && src[i] != '>' { i += 1 }
+                tb.processComment(mut &arena, makeRawSlice(mut &arena, bufId, src, bStart, i, false))
+                pos = if i < n { i + 1 } else { n }
+            }
+            continue
+        }
+
+        if !isAlpha(next) {
+            let sl = makeTextSliceEx(mut &arena, bufId, src, pos, pos + 1, false, false, false, false, NUL_DROP)
+            tb.processText(mut &arena, bufId, src, sl, false, false)
+            pos += 1
+            continue
+        }
+
+        let tStart = pos + 1
+        var i = tStart
+        while i < n && !isWs(src[i]) && src[i] != '>' && src[i] != '/' { i += 1 }
+        if i >= n || scanTagClose(src, i, n) < 0 { pos = n; break }
+        let tLen = i - tStart
+        let tag = arena.internTagBytes(src, tStart, tLen)
+        let isCustom = dom.isCustomTagBytes(src, tStart, tLen)
+        var selfClosing = false
+        pos = tb.scanTagAttrs(src, i, n, mut &selfClosing)
+
+        let outcome = tb.processStartTag(mut &arena, bufId, src, tStart, tLen, tag, isCustom, selfClosing)
+        if outcome.rawKind == RAW_NONE { continue }
+
+        if outcome.rawKind == RAW_PLAINTEXT {
+            if pos < n {
+                tb.reconstructAfe(mut &arena)
+                arena.appendChild(tb.insertTarget(&arena), arena.allocText(makeRawSlice(mut &arena, bufId, src, pos, n, false)))
+            }
+            break
+        }
+
+        let rName = rawTagLit(outcome.rawTag)
+        if outcome.rawTag == dom.TAG_TEXTAREA && pos < n {
+            if src[pos] == '\r' {
+                pos += 1
+                if pos < n && src[pos] == '\n' { pos += 1 }
+            } else if src[pos] == '\n' { pos += 1 }
+        }
+        let rEnd = if outcome.rawKind == RAW_SCRIPT { scanScriptEnd(src, pos, n) } else { scanRawEnd(src, pos, n, &rName) }
+        if rEnd > pos {
+            arena.appendChild(outcome.insertedId, arena.allocText(makeRawSlice(mut &arena, bufId, src, pos, rEnd, outcome.rawKind == RAW_RCDATA)))
+        }
+        if rEnd < n {
+            let afterClose = scanTagClose(src, rEnd + 2 + len(rName), n)
+            pos = if afterClose < 0 { n } else { afterClose }
+        } else {
+            pos = n
+        }
+    }
+
+    tb.finishEof(mut &arena)
+
+    let emptyU32A: []u32 = []
+    let emptyU32B: []u32 = []
+    let emptySs: []StylesheetLink = []
+    let emptyMs: []MetaEntry = []
+    return ParseResult{
+        docId: tb.docId, htmlId: tb.htmlId, headId: tb.headId, bodyId: tb.bodyId,
+        titleNodeId: tb.titleNodeId, hasDoctype: tb.hasDoctype,
+        styleNodes: replace(mut &tb.styleNodes, emptyU32A),
+        scriptNodes: replace(mut &tb.scriptNodes, emptyU32B),
+        stylesheets: replace(mut &tb.stylesheets, emptySs),
+        metas: replace(mut &tb.metas, emptyMs),
+        nodeCount: arena.nodeCount()
+    }
+}
+
+/// Parses an owned byte buffer, registering it into `arena` for zero-copy slices (`bufId > 0`).
+pub fn parseHtmlOwned(arena: mut &dom.DomArena, src: []byte): ParseResult {
+    let bufId = arena.nextBufId()
+    let res = parseHtml(mut &arena, bufId, &src)
+    let _registered = arena.registerBytes(src)
+    return res
+}
+
+/// Parses an HTML string into `arena` with zero-copy byte buffer ownership.
+pub fn parseHtmlStr(arena: mut &dom.DomArena, html: &str): ParseResult {
+    return parseHtmlOwned(mut &arena, strToBytes(html))
+}
+
+pub fn parseHtmlStrOpts(arena: mut &dom.DomArena, html: &str, allowDsd: bool): ParseResult {
+    let src = strToBytes(html)
+    let bufId = arena.nextBufId()
+    let res = parseHtmlOpts(mut &arena, bufId, &src, allowDsd)
+    let _registered = arena.registerBytes(src)
+    return res
+}
+
+/// Parses a sealed SHARE_RO `shm.RoBuf`, registering it directly into `arena` for zero-copy CoW slices.
+pub fn parseHtmlRoBuf(arena: mut &dom.DomArena, buf: shm.RoBuf): ParseResult {
+    let n = buf.len()
+    let scanCopy = if n > 0 { buf.sliceCopy(0, n) } else { [] }
+    let bufId = arena.registerRoBuf(buf)
+    return parseHtml(mut &arena, bufId, &scanCopy)
+}
+
+// ---------------------------------------------------------------- HTML Fragment Parser & Serializer
+
+pub type FragmentInsertResult = record {
+    pub insertedTop:     []u32
+    pub createdElements: []u32
+}
+
+/// Deep-copies a DOM subtree from `src` into `dst` under `dstParent`, preserving foreign namespaces,
+/// template content scopes, and attached shadow roots, and appending every created element ID to `createdElements`.
+pub fn copySubtreeInto(
+    dst: mut &dom.DomArena, src: &dom.DomArena, srcId: u32,
+    dstParent: u32, createdElements: mut &[]u32
+): u32 {
+    let sn = src.nodes[int(srcId)]
+    var newId = dom.NONE_NODE
+    if sn.tagOrKind == dom.KIND_TEXT {
+        let txt = src.sliceToStr(src.textSlice(srcId))
+        newId = dst.allocText(dst.allocMutStr(&txt))
+    } else if sn.tagOrKind == dom.KIND_COMMENT {
+        let txt = src.sliceToStr(src.textSlice(srcId))
+        newId = dst.allocComment(dst.allocMutStr(&txt))
+    } else if sn.tagOrKind == dom.KIND_DOCTYPE {
+        let txt = src.sliceToStr(src.textSlice(srcId))
+        newId = dst.allocDoctype(dst.allocMutStr(&txt))
+    } else if sn.tagOrKind == dom.KIND_DOC_FRAGMENT {
+        newId = dst.allocDocFragment()
+    } else if sn.tagOrKind >= dom.TAG_FIRST {
+        let tname = src.tagName(sn.tagOrKind)
+        let isForeign = (sn.flags & (dom.FLAG_SVG_NS | dom.FLAG_MATHML_NS)) != u16(0)
+        let tagId = if isForeign && sn.tagOrKind >= dom.TAG_CUSTOM { dst.internTagExact(&tname) } else { dst.internTag(&tname) }
+        let extra = (sn.flags & (dom.FLAG_SVG_NS | dom.FLAG_MATHML_NS | dom.FLAG_HTML_INT_PT)) |
+                    (if strings.contains(&tname, "-") { dom.FLAG_IS_CUSTOM } else { u16(0) })
+        newId = dst.allocElement(tagId, extra)
+        var aCur = sn.textOrAttr
+        var revAttrs: []u32 = []
+        while aCur != dom.NONE_ATTR {
+            append(mut &revAttrs, aCur)
+            aCur = src.attrs[int(aCur)].nextAttr
+        }
+        var ai = len(revAttrs) - 1
+        while ai >= 0 {
+            let da = src.attrs[int(revAttrs[ai])]
+            let aname = src.attrName(da.nameId)
+            let aval = src.sliceToStr(da.val)
+            if isForeign && da.nameId >= dom.ATTR_CUSTOM {
+                let aid = dst.internAttrExact(&aname)
+                dst.setAttr(newId, aid, dst.allocMutStr(&aval))
+            } else {
+                dst.setAttrStr(newId, &aname, &aval)
+            }
+            ai -= 1
+        }
+        append(createdElements, newId)
+    } else {
+        return dom.NONE_NODE
+    }
+    if dstParent != dom.NONE_NODE { dst.appendChild(dstParent, newId) }
+    if sn.tagOrKind == dom.KIND_DOC_FRAGMENT && dstParent != dom.NONE_NODE &&
+       dst.nodes[int(dstParent)].tagOrKind == dom.TAG_TEMPLATE {
+        dst.nodes[int(newId)].treeScopeId = dst.allocTreeScopeId()
+    }
+    var ch = sn.firstChild
+    while ch != dom.NONE_NODE {
+        let _c = copySubtreeInto(dst, src, ch, newId, createdElements)
+        ch = src.nodes[int(ch)].nextSibling
+    }
+    if sn.tagOrKind >= dom.TAG_FIRST && (sn.flags & dom.FLAG_HAS_SHADOW) != u16(0) {
+        let srcSr = src.getShadowRoot(srcId)
+        if srcSr != dom.NONE_NODE {
+            let isOpen = (src.nodes[int(srcSr)].flags & dom.FLAG_SHADOW_OPEN) != u16(0)
+            let dstSr = dst.attachShadow(newId, isOpen)
+            if dstSr != dom.NONE_NODE {
+                var sc = src.nodes[int(srcSr)].firstChild
+                while sc != dom.NONE_NODE {
+                    let _s = copySubtreeInto(dst, src, sc, dstSr, createdElements)
+                    sc = src.nodes[int(sc)].nextSibling
+                }
+            }
+        }
+    }
+    return newId
+}
+
+/// Parses an HTML fragment string and inserts the resulting nodes into `dst` under `targetParent`
+/// (before `refNode` if non-NONE), updating ancestor bloom filters.
+pub fn parseHtmlFragmentInto(
+    dst: mut &dom.DomArena, targetParent: u32, refNode: u32, htmlStr: &str,
+    allowDsd: bool, copyBodyShadow: bool
+): FragmentInsertResult {
+    var insertedTop: []u32 = []
+    var createdElements: []u32 = []
+    if len(htmlStr) == 0 { return FragmentInsertResult{insertedTop: insertedTop, createdElements: createdElements} }
+    var tmp = dom.newArena()
+    let wrapped = "<body>" + htmlStr.clone() + "</body>"
+    let pr = parseHtmlStrOpts(mut &tmp, &wrapped, allowDsd)
+    var roots: []u32 = []
+    if pr.headId != dom.NONE_NODE { append(mut &roots, pr.headId) }
+    if pr.bodyId != dom.NONE_NODE { append(mut &roots, pr.bodyId) }
+    if refNode == dom.NONE_NODE {
+        for ri in 0..len(roots) {
+            var ch = tmp.nodes[int(roots[ri])].firstChild
+            while ch != dom.NONE_NODE {
+                let added = copySubtreeInto(dst, &tmp, ch, targetParent, mut &createdElements)
+                if added != dom.NONE_NODE { append(mut &insertedTop, added) }
+                ch = tmp.nodes[int(ch)].nextSibling
+            }
+        }
+    } else {
+        let tmpFrag = dst.allocDocFragment()
+        for ri in 0..len(roots) {
+            var ch = tmp.nodes[int(roots[ri])].firstChild
+            while ch != dom.NONE_NODE {
+                let _a = copySubtreeInto(dst, &tmp, ch, tmpFrag, mut &createdElements)
+                ch = tmp.nodes[int(ch)].nextSibling
+            }
+        }
+        var fc = dst.nodes[int(tmpFrag)].firstChild
+        while fc != dom.NONE_NODE {
+            let nxt = dst.nodes[int(fc)].nextSibling
+            dst.insertBefore(targetParent, fc, refNode)
+            append(mut &insertedTop, fc)
+            fc = nxt
+        }
+    }
+    if copyBodyShadow && pr.bodyId != dom.NONE_NODE {
+        let srcSr = tmp.getShadowRoot(pr.bodyId)
+        if srcSr != dom.NONE_NODE && dst.getShadowRoot(targetParent) == dom.NONE_NODE && dom.isValidShadowHost(dst, targetParent) {
+            let isOpen = (tmp.nodes[int(srcSr)].flags & dom.FLAG_SHADOW_OPEN) != u16(0)
+            let dstSr = dst.attachShadow(targetParent, isOpen)
+            if dstSr != dom.NONE_NODE {
+                var sc = tmp.nodes[int(srcSr)].firstChild
+                while sc != dom.NONE_NODE {
+                    let _s = copySubtreeInto(dst, &tmp, sc, dstSr, mut &createdElements)
+                    sc = tmp.nodes[int(sc)].nextSibling
+                }
+            }
+        }
+    }
+    dst.propagateBloom(targetParent)
+    return FragmentInsertResult{insertedTop: insertedTop, createdElements: createdElements}
+}
+
+/// Serializes a DOM node (`outerHTML`) into `out`.
+pub fn serializeNodeHtml(a: &dom.DomArena, nodeId: u32, out: mut &str) {
+    let k = a.nodes[int(nodeId)].tagOrKind
+    if k == dom.KIND_TEXT {
+        out += a.sliceToStr(a.textSlice(nodeId))
+        return
+    }
+    if k == dom.KIND_COMMENT {
+        out += "<!--" + a.sliceToStr(a.textSlice(nodeId)) + "-->"
+        return
+    }
+    if k < dom.TAG_FIRST {
+        var ch = a.nodes[int(nodeId)].firstChild
+        while ch != dom.NONE_NODE {
+            serializeNodeHtml(a, ch, out)
+            ch = a.nodes[int(ch)].nextSibling
+        }
+        return
+    }
+    let tag = a.tagName(k)
+    out += "<" + tag
+    var curA = a.nodes[int(nodeId)].textOrAttr
+    var revA: []u32 = []
+    while curA != dom.NONE_ATTR {
+        append(mut &revA, curA)
+        curA = a.attrs[int(curA)].nextAttr
+    }
+    var ai = len(revA) - 1
+    while ai >= 0 {
+        let da = a.attrs[int(revA[ai])]
+        let aname = a.attrName(da.nameId)
+        let aval = a.sliceToStr(da.val)
+        out += " " + aname + "=\"" + aval + "\""
+        ai -= 1
+    }
+    out += ">"
+    if isVoidTag(k) { return }
+    var ch = a.nodes[int(nodeId)].firstChild
+    while ch != dom.NONE_NODE {
+        serializeNodeHtml(a, ch, out)
+        ch = a.nodes[int(ch)].nextSibling
+    }
+    out += "</" + tag + ">"
+}
+
+/// Serializes the children of `nodeId` (`innerHTML`).
+pub fn serializeChildrenHtml(a: &dom.DomArena, nodeId: u32): str {
+    var out = ""
+    var ch = a.nodes[int(nodeId)].firstChild
+    while ch != dom.NONE_NODE {
+        serializeNodeHtml(a, ch, mut &out)
+        ch = a.nodes[int(ch)].nextSibling
+    }
+    return out
+}
+
+/// Serializes `nodeId` including itself (`outerHTML`).
+pub fn serializeOuterHtml(a: &dom.DomArena, nodeId: u32): str {
+    var out = ""
+    serializeNodeHtml(a, nodeId, mut &out)
+    return out
+}

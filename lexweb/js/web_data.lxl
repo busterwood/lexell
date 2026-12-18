@@ -1,0 +1,397 @@
+// web_data: Blob, File, FormData (multipart serialization), and structuredClone.
+
+import "strings"
+import "./js_value"
+import "./js_vm"
+import "./web_crypto"
+
+pub type FormDataEntry = value record {
+    pub name: str
+    pub valStr: str
+    pub blobId: int
+    pub filename: str
+}
+
+pub type FormDataState = record {
+    pub entries: []FormDataEntry
+}
+
+pub type BlobState = record {
+    pub data: []byte
+    pub mimeType: str
+    pub isFile: bool
+    pub name: str
+    pub lastModified: int
+}
+
+pub type DataHostCfg = value record {
+    pub hostMask: u32
+    pub idMask: u32
+    pub tagBlob: u32
+    pub protoBlob: u32
+}
+
+fn argAt(args: &[js_value.JsVal], i: int): js_value.JsVal {
+    return if i < len(args) { args[i] } else { js_value.JS_UNDEF }
+}
+
+fn toSafeInt(vm: mut &js_vm.JsVm, v: js_value.JsVal): int {
+    let n = vm.toNumber(v)
+    if n.isNaN() || n.isInf() { return 0 }
+    if n >= 9007199254740991.0f { return 9007199254740991 }
+    if n <= -9007199254740991.0f { return -9007199254740991 }
+    return int(n.trunc())
+}
+
+fn allocBlobHost(vm: mut &js_vm.JsVm, cfg: &DataHostCfg, bid: int): js_value.JsVal {
+    let p = if cfg.protoBlob != js_value.NO_IDX { cfg.protoBlob } else { vm.objectProtoIdx }
+    return js_value.valObj(vm.heap.allocObject(js_value.OBJ_HOST, p, cfg.tagBlob | (u32(bid) & cfg.idMask)))
+}
+
+// ---------------------------------------------------------------- structuredClone
+
+fn structuredCloneInner(
+    vm: mut &js_vm.JsVm, blobs: mut &[]BlobState, cfg: &DataHostCfg,
+    v: js_value.JsVal, seen: mut &FastMap[u32, u32]
+): Result[js_value.JsVal, js_value.JsVal] {
+    if !js_value.isObj(v) { return Ok(v) }
+    let srcIdx = js_value.asIdx(v)
+    match seen.get(&srcIdx) {
+        Some(prev) { return Ok(js_value.valObj(prev)) }
+        None {}
+    }
+    let oi = int(srcIdx)
+    let k = vm.heap.objects[oi].kind
+    if k == js_value.OBJ_CLOSURE || k == js_value.OBJ_NATIVE_FN {
+        return Err(vm.makeError("DataCloneError", "Function could not be cloned"))
+    }
+    if k == js_value.OBJ_ARRAY {
+        let n = len(vm.heap.objects[oi].elements)
+        let dst = vm.heap.newArrayObj(vm.arrayProtoIdx, n)
+        let dstVal = js_value.valObj(dst)
+        seen.put(srcIdx, dst)
+        for i in 0..n {
+            let el = vm.heap.objects[oi].elements[i]
+            let cl = if el == js_value.JS_HOLE { js_value.JS_HOLE } else { try structuredCloneInner(vm, blobs, cfg, el, seen) }
+            append(mut &vm.heap.objects[int(dst)].elements, cl)
+        }
+        return Ok(dstVal)
+    }
+    if k == js_value.OBJ_MAP {
+        let srcAux = int(vm.heap.objects[oi].auxIdx)
+        let dst = vm.heap.allocMap(vm.mapProtoIdx)
+        let dstVal = js_value.valObj(dst)
+        seen.put(srcIdx, dst)
+        let dstAux = int(vm.heap.objects[int(dst)].auxIdx)
+        let n = len(vm.heap.maps[srcAux].keys)
+        for i in 0..n {
+            let mk = vm.heap.maps[srcAux].keys[i]
+            if mk == js_value.JS_HOLE { continue }
+            let mv = vm.heap.maps[srcAux].vals[i]
+            let ck = try structuredCloneInner(vm, blobs, cfg, mk, seen)
+            let cv = try structuredCloneInner(vm, blobs, cfg, mv, seen)
+            append(mut &vm.heap.maps[dstAux].keys, ck)
+            append(mut &vm.heap.maps[dstAux].vals, cv)
+            vm.heap.maps[dstAux].liveCount += u32(1)
+        }
+        return Ok(dstVal)
+    }
+    if k == js_value.OBJ_SET {
+        let srcAux = int(vm.heap.objects[oi].auxIdx)
+        let dst = vm.heap.allocSet(vm.setProtoIdx)
+        let dstVal = js_value.valObj(dst)
+        seen.put(srcIdx, dst)
+        let dstAux = int(vm.heap.objects[int(dst)].auxIdx)
+        let n = len(vm.heap.sets[srcAux].items)
+        for i in 0..n {
+            let sv = vm.heap.sets[srcAux].items[i]
+            if sv == js_value.JS_HOLE { continue }
+            let cv = try structuredCloneInner(vm, blobs, cfg, sv, seen)
+            append(mut &vm.heap.sets[dstAux].items, cv)
+            vm.heap.sets[dstAux].liveCount += u32(1)
+        }
+        return Ok(dstVal)
+    }
+    if k == js_value.OBJ_TYPED_ARRAY {
+        let srcAux = int(vm.heap.objects[oi].auxIdx)
+        let elemKind = vm.heap.typedArrays[srcAux].elemKind
+        let taFlags = vm.heap.typedArrays[srcAux].flags
+        let bs = web_crypto.extractBytesFromJsVal(vm, v)
+        let dst = vm.heap.allocTypedArray(elemKind, len(bs), vm.typedArrayProtoIdx)
+        let dstAux = int(vm.heap.objects[int(dst)].auxIdx)
+        if (taFlags & js_value.TA_FLAG_BUFFER) != byte(0) {
+            vm.heap.typedArrays[dstAux].flags |= js_value.TA_FLAG_BUFFER
+        }
+        for i in 0..len(bs) { vm.heap.typedArrays[dstAux].data[i] = bs[i] }
+        let dstVal = js_value.valObj(dst)
+        seen.put(srcIdx, dst)
+        return Ok(dstVal)
+    }
+    if k == js_value.OBJ_REGEXP {
+        let srcAux = int(vm.heap.objects[oi].auxIdx)
+        let pat = vm.heap.regexps[srcAux].patternVal
+        let fl = vm.heap.regexps[srcAux].reFlags
+        let dst = vm.heap.allocRegExp(pat, fl, vm.regexpProtoIdx)
+        let dstVal = js_value.valObj(dst)
+        seen.put(srcIdx, dst)
+        return Ok(dstVal)
+    }
+    if k == js_value.OBJ_HOST {
+        let aux = vm.heap.objects[oi].auxIdx
+        if (aux & cfg.hostMask) == cfg.tagBlob {
+            let bid = int(aux & cfg.idMask)
+            if bid >= 0 && bid < len(blobs) {
+                var bsCopy: []byte = withCapacity(len(blobs[bid].data))
+                for i in 0..len(blobs[bid].data) { append(mut &bsCopy, blobs[bid].data[i]) }
+                let newBid = len(blobs)
+                let mimeC = blobs[bid].mimeType.clone()
+                let isF = blobs[bid].isFile
+                let nmC = blobs[bid].name.clone()
+                let lm = blobs[bid].lastModified
+                append(blobs, BlobState{
+                    data: bsCopy, mimeType: mimeC, isFile: isF, name: nmC, lastModified: lm
+                })
+                let dstVal = allocBlobHost(vm, cfg, newBid)
+                seen.put(srcIdx, js_value.asIdx(dstVal))
+                return Ok(dstVal)
+            }
+        }
+        return Err(vm.makeError("DataCloneError", "Host object could not be cloned"))
+    }
+    if k == js_value.OBJ_PLAIN && vm.heap.objects[oi].protoIdx == vm.dateProtoIdx {
+        let dst = vm.heap.newPlainObj(vm.dateProtoIdx)
+        if len(vm.heap.objects[oi].elements) > 0 {
+            vm.heap.objects[int(dst)].elements = [vm.heap.objects[oi].elements[0]]
+        }
+        let dstVal = js_value.valObj(dst)
+        seen.put(srcIdx, dst)
+        return Ok(dstVal)
+    }
+    let dst = vm.heap.allocObject(k, vm.heap.objects[oi].protoIdx, js_value.NO_IDX)
+    let dstVal = js_value.valObj(dst)
+    seen.put(srcIdx, dst)
+    var propIds: []u32 = []
+    var propVals: []js_value.JsVal = []
+    let ordered = vm.heap.shapeSlotProps(vm.heap.objects[oi].shapeId)
+    for sl in 0..len(ordered) {
+        let pid = ordered[sl]
+        if pid == js_value.NO_IDX || sl >= len(vm.heap.objects[oi].slots) { continue }
+        let pv = vm.heap.objects[oi].slots[sl]
+        if pv != js_value.JS_HOLE {
+            append(mut &propIds, pid)
+            append(mut &propVals, pv)
+        }
+    }
+    for i in 0..len(propIds) {
+        let cv = try structuredCloneInner(vm, blobs, cfg, propVals[i], seen)
+        vm.heap.setProp(dst, propIds[i], cv)
+    }
+    return Ok(dstVal)
+}
+
+pub fn structuredCloneVal(
+    vm: mut &js_vm.JsVm, blobs: mut &[]BlobState, cfg: &DataHostCfg, v: js_value.JsVal
+): Result[js_value.JsVal, js_value.JsVal] {
+    var seen: FastMap[u32, u32] = newFastMap()
+    return structuredCloneInner(vm, blobs, cfg, v, mut &seen)
+}
+
+// ---------------------------------------------------------------- FormData & Blob Helpers
+
+pub fn formDataEntryToJsVal(vm: mut &js_vm.JsVm, cfg: &DataHostCfg, e: &FormDataEntry): js_value.JsVal {
+    if e.blobId >= 0 { return allocBlobHost(vm, cfg, e.blobId) }
+    return vm.heap.newStr(&e.valStr)
+}
+
+pub fn parseFormDataEntry(
+    vm: &js_vm.JsVm, blobs: &[BlobState], cfg: &DataHostCfg,
+    name: str, val: js_value.JsVal, fnArg: js_value.JsVal
+): FormDataEntry {
+    if js_value.isObj(val) {
+        let oi = int(js_value.asIdx(val))
+        if vm.heap.objects[oi].kind == js_value.OBJ_HOST && (vm.heap.objects[oi].auxIdx & cfg.hostMask) == cfg.tagBlob {
+            let bid = int(vm.heap.objects[oi].auxIdx & cfg.idMask)
+            if bid >= 0 && bid < len(blobs) {
+                let fname = if fnArg != js_value.JS_UNDEF { vm.valToStr(fnArg) }
+                            else if blobs[bid].isFile { blobs[bid].name.clone() }
+                            else { "blob" }
+                return FormDataEntry{name: name, valStr: "", blobId: bid, filename: fname}
+            }
+        }
+    }
+    return FormDataEntry{name: name, valStr: vm.valToStr(val), blobId: -1, filename: ""}
+}
+
+pub fn serializeFormDataMultipart(formDatas: &[FormDataState], blobs: &[BlobState], fdId: int, boundary: &str): []byte {
+    var out: []byte = []
+    if fdId < 0 || fdId >= len(formDatas) { return out }
+    for i in 0..len(formDatas[fdId].entries) {
+        let ent = &formDatas[fdId].entries[i]
+        let hdr = "--" + boundary.clone() + "\r\nContent-Disposition: form-data; name=\"" + ent.name.clone() + "\""
+        let hbs = strToBytes(&hdr)
+        for k in 0..len(hbs) { append(mut &out, hbs[k]) }
+        if ent.blobId >= 0 && ent.blobId < len(blobs) {
+            let mime = if len(blobs[ent.blobId].mimeType) > 0 { blobs[ent.blobId].mimeType.clone() } else { "application/octet-stream" }
+            let fh = "; filename=\"" + ent.filename.clone() + "\"\r\nContent-Type: " + mime + "\r\n\r\n"
+            let fbs = strToBytes(&fh)
+            for k in 0..len(fbs) { append(mut &out, fbs[k]) }
+            for k in 0..len(blobs[ent.blobId].data) { append(mut &out, blobs[ent.blobId].data[k]) }
+        } else {
+            let mid = "\r\n\r\n" + ent.valStr.clone()
+            let mbs = strToBytes(&mid)
+            for k in 0..len(mbs) { append(mut &out, mbs[k]) }
+        }
+        append(mut &out, byte('\r')); append(mut &out, byte('\n'))
+    }
+    let tail = "--" + boundary.clone() + "--\r\n"
+    let tbs = strToBytes(&tail)
+    for k in 0..len(tbs) { append(mut &out, tbs[k]) }
+    return out
+}
+
+pub fn concatBlobParts(vm: &js_vm.JsVm, blobs: &[BlobState], cfg: &DataHostCfg, partsVal: js_value.JsVal): []byte {
+    var out: []byte = []
+    if !js_value.isObj(partsVal) { return out }
+    let oi = int(js_value.asIdx(partsVal))
+    if vm.heap.objects[oi].kind != js_value.OBJ_ARRAY { return out }
+    for i in 0..len(vm.heap.objects[oi].elements) {
+        let el = vm.heap.objects[oi].elements[i]
+        if js_value.isObj(el) {
+            let eoi = int(js_value.asIdx(el))
+            if vm.heap.objects[eoi].kind == js_value.OBJ_HOST && (vm.heap.objects[eoi].auxIdx & cfg.hostMask) == cfg.tagBlob {
+                let bid = int(vm.heap.objects[eoi].auxIdx & cfg.idMask)
+                if bid >= 0 && bid < len(blobs) {
+                    for k in 0..len(blobs[bid].data) { append(mut &out, blobs[bid].data[k]) }
+                }
+                continue
+            }
+            if vm.heap.objects[eoi].kind == js_value.OBJ_TYPED_ARRAY {
+                let bs = web_crypto.extractBytesFromJsVal(vm, el)
+                for k in 0..len(bs) { append(mut &out, bs[k]) }
+                continue
+            }
+        }
+        let s = vm.valToStr(el)
+        let bs = strToBytes(&s)
+        for k in 0..len(bs) { append(mut &out, bs[k]) }
+    }
+    return out
+}
+
+pub fn formDataMethodCall(
+    vm: mut &js_vm.JsVm, formDatas: mut &[]FormDataState, blobs: &[BlobState], cfg: &DataHostCfg,
+    id: int, mname: &str, args: &[js_value.JsVal]
+): js_value.JsVal {
+    if id < 0 || id >= len(formDatas) { return js_value.JS_UNDEF }
+    if mname == "append" {
+        let ent = parseFormDataEntry(vm, blobs, cfg, vm.valToStr(argAt(args, 0)), argAt(args, 1), argAt(args, 2))
+        append(mut &formDatas[id].entries, ent)
+        return js_value.JS_UNDEF
+    }
+    if mname == "set" {
+        let nm = vm.valToStr(argAt(args, 0))
+        let ent = parseFormDataEntry(vm, blobs, cfg, nm.clone(), argAt(args, 1), argAt(args, 2))
+        var next: []FormDataEntry = []
+        var placed = false
+        for i in 0..len(formDatas[id].entries) {
+            if formDatas[id].entries[i].name == nm {
+                if !placed {
+                    append(mut &next, FormDataEntry{name: ent.name.clone(), valStr: ent.valStr.clone(), blobId: ent.blobId, filename: ent.filename.clone()})
+                    placed = true
+                }
+            } else {
+                let e = &formDatas[id].entries[i]
+                append(mut &next, FormDataEntry{name: e.name.clone(), valStr: e.valStr.clone(), blobId: e.blobId, filename: e.filename.clone()})
+            }
+        }
+        if !placed { append(mut &next, ent) }
+        formDatas[id].entries = next
+        return js_value.JS_UNDEF
+    }
+    if mname == "get" {
+        let nm = vm.valToStr(argAt(args, 0))
+        for i in 0..len(formDatas[id].entries) {
+            if formDatas[id].entries[i].name == nm { return formDataEntryToJsVal(vm, cfg, &formDatas[id].entries[i]) }
+        }
+        return js_value.JS_NULL
+    }
+    if mname == "getAll" {
+        let nm = vm.valToStr(argAt(args, 0))
+        let arr = vm.heap.newArrayObj(vm.arrayProtoIdx, 2)
+        for i in 0..len(formDatas[id].entries) {
+            if formDatas[id].entries[i].name == nm {
+                append(mut &vm.heap.objects[int(arr)].elements, formDataEntryToJsVal(vm, cfg, &formDatas[id].entries[i]))
+            }
+        }
+        return js_value.valObj(arr)
+    }
+    if mname == "has" {
+        let nm = vm.valToStr(argAt(args, 0))
+        for i in 0..len(formDatas[id].entries) {
+            if formDatas[id].entries[i].name == nm { return js_value.JS_TRUE }
+        }
+        return js_value.JS_FALSE
+    }
+    if mname == "delete" {
+        let nm = vm.valToStr(argAt(args, 0))
+        var next: []FormDataEntry = []
+        for i in 0..len(formDatas[id].entries) {
+            if formDatas[id].entries[i].name != nm {
+                let e = &formDatas[id].entries[i]
+                append(mut &next, FormDataEntry{name: e.name.clone(), valStr: e.valStr.clone(), blobId: e.blobId, filename: e.filename.clone()})
+            }
+        }
+        formDatas[id].entries = next
+        return js_value.JS_UNDEF
+    }
+    if mname == "entries" || mname == "keys" || mname == "values" {
+        let n = len(formDatas[id].entries)
+        let arr = vm.heap.newArrayObj(vm.arrayProtoIdx, n)
+        for i in 0..n {
+            if mname == "keys" {
+                append(mut &vm.heap.objects[int(arr)].elements, vm.heap.newStr(&formDatas[id].entries[i].name))
+            } else if mname == "values" {
+                append(mut &vm.heap.objects[int(arr)].elements, formDataEntryToJsVal(vm, cfg, &formDatas[id].entries[i]))
+            } else {
+                let p = vm.heap.newArrayObj(vm.arrayProtoIdx, 2)
+                append(mut &vm.heap.objects[int(p)].elements, vm.heap.newStr(&formDatas[id].entries[i].name))
+                append(mut &vm.heap.objects[int(p)].elements, formDataEntryToJsVal(vm, cfg, &formDatas[id].entries[i]))
+                append(mut &vm.heap.objects[int(arr)].elements, js_value.valObj(p))
+            }
+        }
+        return js_value.valObj(arr)
+    }
+    return js_value.JS_UNDEF
+}
+
+pub fn blobMethodCall(
+    vm: mut &js_vm.JsVm, blobs: mut &[]BlobState, cfg: &DataHostCfg,
+    id: int, mname: &str, args: &[js_value.JsVal]
+): js_value.JsVal {
+    if id < 0 || id >= len(blobs) { return js_value.JS_UNDEF }
+    if mname == "text" {
+        let s = strFromBytes(&blobs[id].data)
+        return web_crypto.makeResolvedPromise(vm, vm.heap.newStr(&s))
+    }
+    if mname == "arrayBuffer" {
+        return web_crypto.makeResolvedPromise(vm, js_value.valObj(web_crypto.makeArrayBuffer(vm, &blobs[id].data)))
+    }
+    if mname == "bytes" {
+        return web_crypto.makeResolvedPromise(vm, web_crypto.makeU8Array(vm, &blobs[id].data))
+    }
+    if mname == "slice" {
+        let sz = len(blobs[id].data)
+        var st = if len(args) > 0 && args[0] != js_value.JS_UNDEF { toSafeInt(vm, args[0]) } else { 0 }
+        var en = if len(args) > 1 && args[1] != js_value.JS_UNDEF { toSafeInt(vm, args[1]) } else { sz }
+        if st < 0 { st = max(sz + st, 0) } else if st > sz { st = sz }
+        if en < 0 { en = max(sz + en, 0) } else if en > sz { en = sz }
+        let mime = if len(args) > 2 && args[2] != js_value.JS_UNDEF { strings.toLowerAscii(&vm.valToStr(args[2])) } else { "" }
+        var sub: []byte = if en > st { withCapacity(en - st) } else { [] }
+        var bi = st
+        while bi < en { append(mut &sub, blobs[id].data[bi]); bi += 1 }
+        let newBid = len(blobs)
+        append(blobs, BlobState{data: sub, mimeType: mime, isFile: false, name: "", lastModified: 0})
+        return allocBlobHost(vm, cfg, newBid)
+    }
+    return js_value.JS_UNDEF
+}

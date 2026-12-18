@@ -1,0 +1,2406 @@
+// page_session: Single canonical owner of web document state (DOM, CSS, Layout, Paint, JS Runtime,
+// and Progressive Asset Loading) shared by both `shell_ui` and sandboxed `lexweb-tab` workers.
+//
+// Invariants:
+// - Single DomArena ownership: when JS is active (`len(jsRuntimes) == 1`), the ONE live DomArena
+//   lives inside `jsRuntimes[0]` and is borrowed in place via `arena()` / `arenaMut()`. Pure
+//   Tier-1 static pages (`len(jsRuntimes) == 0`) store their DomArena in `staticDom` with zero
+//   JS VM allocation. Zero `replace()` arena-swap blocks anywhere!
+// - Single HTML5 parse: `loadFetchedDocument` parses HTML bytes ONCE via `html5.parseHtmlRoBuf`
+//   and transfers that parsed DomArena directly into `WebRuntime.attachParsedDom(...)` when
+//   scripts are present. No `rawHtml` copy is retained after load.
+// - Single NetClient ownership: callers loan their `NetClient` into `WebRuntime` for JS turns
+//   and reclaim it immediately, eliminating duplicate `NetBroker`s and double WARC indexing.
+
+import "math"
+import "strings"
+import "time"
+import "../../lexui/client/lexui"
+import "../dom/arena_dom" as dom
+import "../dom/html5"
+import "../css/css_parse" as css
+import "../css/cascade" as cas
+import "../css/layout"
+import "../css/paint_lexui" as paint
+import "../css/svg_compile"
+import "../ipc/sandbox"
+import "../ipc/shm"
+import "../js/web_api"
+import "../net/filter"
+import "../net/media_codecs"
+import "../net/net_broker"
+import "../net/net_client"
+import "../net/security"
+import "../net/whatwg_url"
+
+// ---------------------------------------------------------------- Constants & Public Data Types
+
+pub const ASSET_FONT: int       = 1
+pub const ASSET_IMG: int        = 2
+pub const ASSET_SCRIPT: int     = 3
+pub const ASSET_PRELOAD: int    = 4
+pub const ASSET_SVG_SPRITE: int = 5
+pub const ASSET_CSS: int        = 6
+pub const ASSET_DYN_SCRIPT: int = 7
+
+pub const LOG_INFO: int = 0
+pub const LOG_LOG: int  = 1
+pub const LOG_WARN: int = 2
+pub const LOG_ERR: int  = 3
+pub const LOG_SEC: int  = 4
+
+const MAX_UNIQUE_TAB_IMAGES: int     = 192
+const MAX_TAB_WEBFONTS: int          = 6
+const MAX_TAB_PRELOADS: int          = 16
+const MAX_TAB_DEFER_SCRIPTS: int     = 64
+const MAX_TAB_DYNAMIC_CSS: int       = 48
+const MAX_TAB_SVG_SPRITES: int       = 8
+const MAX_LAZY_IMAGES: int           = 256
+const MAX_IMG_CACHE_BYTES: int       = 24 * 1024 * 1024
+const MAX_SVG_IMG_BYTES: int         = 524288
+const MAX_SVG_CACHE_BYTES: int       = 65536
+const MAX_DEFER_SCRIPT_BUDGET_NS: int = 4000000000
+const MAX_BOOT_TIMER_BUDGET_NS: int   = 3000000000
+
+pub type PendingAsset = record {
+    pub kind: int
+    pub url: str
+    pub baseUrl: str
+    pub nodeId: u32
+    pub family: str
+    pub targetW: int
+    pub targetH: int
+    pub inlineCode: str
+    pub isModule: bool
+    pub boxY: float
+}
+
+pub type CachedRgbaImg = record {
+    pub ok: bool
+    pub w: int
+    pub h: int
+    pub rgba: []byte
+    pub svgXml: str
+}
+
+pub type ConsoleEvent = record {
+    pub level: int
+    pub text: str
+}
+
+pub type NetEvent = record {
+    pub method: str
+    pub url: str
+    pub resType: str
+    pub status: int
+    pub blocked: bool
+    pub fromCache: bool
+    pub fromWarc: bool
+    pub casHit: bool
+    pub bytes: int
+    pub startMs: float
+    pub durMs: float
+    pub secNote: str
+    pub contentType: str
+    pub bodyPreview: str
+    pub logLine: str
+}
+
+pub type PageEvents = record {
+    pub capture: bool
+    pub console: []ConsoleEvent
+    pub net: []NetEvent
+}
+
+pub fn newPageEvents(capture: bool): PageEvents {
+    return PageEvents{capture: capture, console: [], net: []}
+}
+
+pub type PageSession = record {
+    pub url: str
+    pub origin: str
+    pub title: str
+    pub warcPath: str
+    pub cspSummary: str
+    pub hstsActive: bool
+    pub staticDom: dom.DomArena
+    pub stylesheets: []css.Stylesheet
+    pub styles: cas.StyleTable
+    pub fontMetrics: Option[layout.FontMetricsTable]
+    pub layoutTree: layout.LayoutTree
+    pub paintState: paint.PaintState
+    pub jsRuntimes: []web_api.WebRuntime
+    pub scriptsExecuted: int
+    pub deferScriptUsedNs: int
+    pub bootTimerUsedNs: int
+    pub casHits: int
+    pub blockedTrackers: int
+    pub requestsCount: int
+    pub lastLayoutMs: float
+    pub lastVpW: float
+    pub lastVpH: float
+    pub scrollY: float
+    pub trimmedForBg: bool
+    pub needsRelayout: bool
+    pub pageLoadStartMs: int
+    pub pendingAssets: []PendingAsset
+    pub pendingAssetHead: int
+    pub lazyImages: []PendingAsset
+    pub loadingDone: bool
+    pub seenImgCache: FastMap[str, CachedRgbaImg]
+    pub seenImgCacheBytes: int
+    pub uniqueImgsFetched: int
+    pub fontsUploaded: int
+    pub executedScripts: FastMap[u32, bool]
+    pub loadedStyleNodes: FastMap[u32, bool]
+    pub loadedCssUrls: FastMap[str, bool]
+    pub loadedSpriteUrls: FastMap[str, bool]
+    pub fetchedImgUrls: FastMap[u32, str]
+    pub domContentLoadedFired: bool
+}
+
+// ---------------------------------------------------------------- Cached Cosmetic Sheet & Accessors
+
+var COSMETIC_SHEET_CACHE: once css.Stylesheet
+
+pub fn cachedCosmeticSheet(): &css.Stylesheet {
+    return COSMETIC_SHEET_CACHE.getOrSet(fn(): css.Stylesheet {
+        let cosmeticCss = filter.cosmeticFilterCss()
+        return css.parseStylesheet(&cosmeticCss, css.ORIGIN_USER)
+    })
+}
+
+pub fn resolveFontMetrics(fm: &Option[layout.FontMetricsTable]): &layout.FontMetricsTable {
+    match fm {
+        Some(t) { return t }
+        None { return layout.defaultFontMetrics() }
+    }
+}
+
+pub fn newPageSession(vw: float, vh: float): PageSession {
+    return PageSession{
+        url: "about:blank",
+        origin: "about:blank",
+        title: "New Tab",
+        warcPath: "",
+        cspSummary: "",
+        hstsActive: false,
+        staticDom: dom.newArena(),
+        stylesheets: [],
+        styles: cas.newStyleTable(),
+        fontMetrics: None,
+        layoutTree: layout.newEmptyLayoutTree(vw, vh),
+        paintState: paint.newPaintState(),
+        jsRuntimes: [],
+        scriptsExecuted: 0,
+        deferScriptUsedNs: 0,
+        bootTimerUsedNs: 0,
+        casHits: 0,
+        blockedTrackers: 0,
+        requestsCount: 0,
+        lastLayoutMs: 0.0f,
+        lastVpW: vw,
+        lastVpH: vh,
+        scrollY: 0.0f,
+        trimmedForBg: false,
+        needsRelayout: false,
+        pageLoadStartMs: 0,
+        pendingAssets: [],
+        pendingAssetHead: 0,
+        lazyImages: [],
+        loadingDone: true,
+        seenImgCache: newFastMap[str, CachedRgbaImg](),
+        seenImgCacheBytes: 0,
+        uniqueImgsFetched: 0,
+        fontsUploaded: 0,
+        executedScripts: newFastMap[u32, bool](),
+        loadedStyleNodes: newFastMap[u32, bool](),
+        loadedCssUrls: newFastMap[str, bool](),
+        loadedSpriteUrls: newFastMap[str, bool](),
+        fetchedImgUrls: newFastMap[u32, str](),
+        domContentLoadedFired: false
+    }
+}
+
+pub fn (s: &PageSession) arena(): &dom.DomArena {
+    if len(s.jsRuntimes) > 0 { return s.jsRuntimes[0].arena() }
+    return &s.staticDom
+}
+
+pub fn (s: mut &PageSession) arenaMut(): mut &dom.DomArena {
+    if len(s.jsRuntimes) > 0 { return s.jsRuntimes[0].arenaMut() }
+    return mut &s.staticDom
+}
+
+pub fn (s: &PageSession) hasJs(): bool { return len(s.jsRuntimes) > 0 }
+
+pub fn (s: &PageSession) fontMetricsRef(): &layout.FontMetricsTable {
+    return resolveFontMetrics(&s.fontMetrics)
+}
+
+pub fn (s: &PageSession) pendingCount(): int {
+    let rem = len(s.pendingAssets) - s.pendingAssetHead
+    return if rem > 0 { rem } else { 0 }
+}
+
+pub fn (s: &PageSession) nextTimerDeadlineMs(): Option[int] {
+    if len(s.jsRuntimes) == 0 { return None }
+    return s.jsRuntimes[0].nextTimerDeadlineMs()
+}
+
+pub fn (s: mut &PageSession) clearJsRuntime() {
+    if len(s.jsRuntimes) > 0 {
+        s.staticDom = dom.newArena()
+        s.jsRuntimes = []
+    }
+}
+
+pub fn (s: mut &PageSession) paintViewport(ui: mut &lexui.Ui, scrollY: float, overscanPx: float): paint.PaintStats {
+    if len(s.jsRuntimes) > 0 {
+        return paint.paintViewport(ui, s.jsRuntimes[0].arena(), &s.styles, &s.layoutTree, mut &s.paintState, scrollY, overscanPx)
+    }
+    return paint.paintViewport(ui, &s.staticDom, &s.styles, &s.layoutTree, mut &s.paintState, scrollY, overscanPx)
+}
+
+pub fn (s: mut &PageSession) collectFormActions(ui: &lexui.Ui): paint.FormActions {
+    if len(s.jsRuntimes) > 0 {
+        return paint.collectFormActions(ui, mut &s.paintState, s.jsRuntimes[0].arenaMut())
+    }
+    return paint.collectFormActions(ui, mut &s.paintState, mut &s.staticDom)
+}
+
+// ---------------------------------------------------------------- Event & Net Helpers
+
+fn emitConsole(ev: mut &PageEvents, level: int, text: str) {
+    if !ev.capture { return }
+    append(mut &ev.console, ConsoleEvent{level: level, text: text})
+}
+
+fn isTextLikeContent(contentType: &str, resType: &str): bool {
+    if resType == "DOC" || resType == "CSS" || resType == "JS" || resType == "XHR" { return true }
+    let low = strings.toLowerAscii(contentType)
+    return strings.startsWith(&low, &"text/") ||
+           strings.contains(&low, &"json") ||
+           strings.contains(&low, &"javascript") ||
+           strings.contains(&low, &"xml") ||
+           strings.contains(&low, &"svg")
+}
+
+fn emitNetFetch(
+    ev: mut &PageEvents, method: &str, url: &str, resType: &str,
+    resp: &net_broker.FetchResult, casHit: bool, startMs: float, durMs: float,
+    secNote: &str, logLine: str
+): int {
+    if !ev.capture { return -1 }
+    let blen = resp.roBody.len()
+    var preview = ""
+    if !resp.blocked && blen > 0 && isTextLikeContent(&resp.contentType, resType) {
+        let cap = if blen > 2048 { 2048 } else { blen }
+        preview = resp.roBody.strSlice(0, cap)
+    }
+    var note = secNote.clone()
+    if len(note) == 0 {
+        if resp.blocked { note = "EasyList blocked" }
+        else if casHit { note = "SHARE_RO + CAS" }
+        else if resp.fromWarc { note = "WARC SHARE_RO" }
+        else if resp.fromCache { note = "Cache SHARE_RO" }
+        else if strings.startsWith(url, &"https://") { note = "TLS 1.3 + SHARE_RO" }
+        else { note = "SHARE_RO" }
+    }
+    let idx = len(ev.net)
+    append(mut &ev.net, NetEvent{
+        method: method.clone(),
+        url: url.clone(),
+        resType: resType.clone(),
+        status: if resp.blocked { 0 } else { resp.status },
+        blocked: resp.blocked,
+        fromCache: resp.fromCache,
+        fromWarc: resp.fromWarc,
+        casHit: casHit,
+        bytes: blen,
+        startMs: startMs,
+        durMs: durMs,
+        secNote: note,
+        contentType: resp.contentType.clone(),
+        bodyPreview: preview,
+        logLine: logLine
+    })
+    return idx
+}
+
+fn emitNetErr(ev: mut &PageEvents, method: &str, url: &str, resType: &str, startMs: float, durMs: float, errMsg: &str) {
+    if !ev.capture { return }
+    append(mut &ev.net, NetEvent{
+        method: method.clone(),
+        url: url.clone(),
+        resType: resType.clone(),
+        status: 0,
+        blocked: false,
+        fromCache: false,
+        fromWarc: false,
+        casHit: false,
+        bytes: 0,
+        startMs: startMs,
+        durMs: durMs,
+        secNote: "ERR: " + errMsg.clone(),
+        contentType: "",
+        bodyPreview: "",
+        logLine: ""
+    })
+}
+
+fn loanNet(net: mut &net_client.NetClient, rt: mut &web_api.WebRuntime): bool {
+    if !net.isConnected() { return false }
+    let client = replace(net, net_client.disconnected())
+    rt.attachNet(client)
+    return true
+}
+
+fn returnNet(net: mut &net_client.NetClient, rt: mut &web_api.WebRuntime, loaned: bool) {
+    if !loaned { return }
+    net = rt.detachNet()
+}
+
+fn relMs(pageLoadStartMs: int, nowMs: int): float {
+    let d = nowMs - pageLoadStartMs
+    return if d > 0 { float(d) } else { 0.0f }
+}
+
+fn utf8Truncate(s: &str, maxBytes: int): str {
+    if len(s) <= maxBytes { return s.clone() }
+    var cut = maxBytes
+    while cut > 0 && (strByte(s, cut) & byte(0xC0)) == byte(0x80) { cut -= 1 }
+    return s[0..cut].clone() + "..."
+}
+
+fn shortScriptName(scUrl: &str): str {
+    if len(scUrl) >= 5 && strings.equalFoldAscii(&scUrl[0..5], "data:") { return utf8Truncate(scUrl, 40) }
+    var scClean = scUrl.clone()
+    let qPos = strings.indexOfByte(&scClean, byte('?'), 0)
+    if qPos >= 0 { scClean = strings.substr(&scClean, 0, qPos) }
+    let hPos = strings.indexOfByte(&scClean, byte('#'), 0)
+    if hPos >= 0 { scClean = strings.substr(&scClean, 0, hPos) }
+    let slPos = strings.lastIndexOfByte(&scClean, byte('/'))
+    return if slPos >= 0 && slPos + 1 < len(scClean) { strings.substr(&scClean, slPos + 1, len(scClean)) } else { scUrl.clone() }
+}
+
+fn truncTitle(s: &str, maxChars: int): str {
+    if len(s) <= maxChars { return s.clone() }
+    if maxChars <= 3 { return s[0..maxChars].clone() }
+    return s[0..(maxChars - 3)].clone() + "..."
+}
+
+fn cloneBytes(src: &[byte]): []byte {
+    var cp: []byte = withCapacity(len(src))
+    for i in 0..len(src) { append(mut &cp, src[i]) }
+    return cp
+}
+
+fn emptyPendingAsset(): PendingAsset {
+    return PendingAsset{kind: 0, url: "", baseUrl: "", nodeId: u32(0), family: "", targetW: 0, targetH: 0, inlineCode: "", isModule: false, boxY: 0.0f}
+}
+
+fn appendPendingList(dst: mut &[]PendingAsset, src: mut &[]PendingAsset) {
+    for i in 0..len(src) {
+        append(dst, replace(mut &src[i], emptyPendingAsset()))
+    }
+}
+
+// ---------------------------------------------------------------- Image Selection & Decoding
+
+fn isTinySpacerImg(a: &dom.DomArena, nid: u32): bool {
+    var w = -1
+    var h = -1
+    match a.getAttr(nid, dom.ATTR_WIDTH) {
+        Some(sl) {
+            let s = strings.trim(&a.sliceToStr(sl))
+            match strings.parseInt(&s) { Ok(v) { w = v } Err(_) {} }
+        }
+        None {}
+    }
+    match a.getAttr(nid, dom.ATTR_HEIGHT) {
+        Some(sl) {
+            let s = strings.trim(&a.sliceToStr(sl))
+            match strings.parseInt(&s) { Ok(v) { h = v } Err(_) {} }
+        }
+        None {}
+    }
+    return (w >= 0 && w <= 1) || (h >= 0 && h <= 1)
+}
+
+fn isPlaceholderImgUrl(u: &str): bool {
+    let low = strings.toLowerAscii(u)
+    if len(low) == 0 || strings.startsWith(&low, &"data:") { return true }
+    return strings.contains(&low, &"grey-placeholder") ||
+           strings.contains(&low, &"gray-placeholder") ||
+           strings.contains(&low, &"spacer.gif") ||
+           strings.contains(&low, &"blank.gif")
+}
+
+fn isSrcsetWs(b: byte): bool {
+    return b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+fn hasRelToken(relVal: &str, tok: &str): bool {
+    let low = strings.toLowerAscii(relVal)
+    let n = len(&low); let m = len(tok); var i = 0
+    while i < n {
+        while i < n && isSrcsetWs(strByte(&low, i)) { i += 1 }
+        let s = i
+        while i < n && !isSrcsetWs(strByte(&low, i)) { i += 1 }
+        if i - s == m && strings.substr(&low, s, i) == tok { return true }
+    }
+    return false
+}
+
+fn parsePosFloat(s: &str): float {
+    let bs = strToBytes(s)
+    var i = 0; let n = len(bs); var acc = 0.0f; var ok = false
+    while i < n && bs[i] >= '0' && bs[i] <= '9' {
+        acc = acc * 10.0f + float(int(bs[i]) - 48)
+        ok = true; i += 1
+    }
+    if i < n && bs[i] == '.' {
+        i += 1; var sc = 0.1f
+        while i < n && bs[i] >= '0' && bs[i] <= '9' {
+            acc += float(int(bs[i]) - 48) * sc
+            sc *= 0.1f; ok = true; i += 1
+        }
+    }
+    return if ok { acc } else { 0.0f }
+}
+
+fn parseSrcsetDescriptorW(desc: &str, wantW: int): int {
+    let d = strings.trim(desc)
+    let n = len(d)
+    if n < 2 { return 0 }
+    let last = strByte(&d, n - 1)
+    let numPart = d[0..(n - 1)].clone()
+    if last == 'w' || last == 'W' {
+        let wf = parsePosFloat(&numPart)
+        return if wf > 0.0f { max(1, int(wf + 0.5f)) } else { 0 }
+    }
+    if last == 'x' || last == 'X' {
+        let sc = parsePosFloat(&numPart)
+        return if sc > 0.0f { max(1, int(sc * float(wantW) + 0.5f)) } else { 0 }
+    }
+    return 0
+}
+
+fn parseBestSrcsetUrl(srcset: &str, targetW: int): str {
+    let wantW = if targetW > 320 { targetW } else { 320 }
+    let bs = strToBytes(srcset)
+    let n = len(bs); var i = 0
+    var bestGeW = 1000000000; var bestGeUrl = ""
+    var bestLtW = -1; var bestLtUrl = ""
+    var firstUrl = ""
+    while i < n {
+        while i < n && (isSrcsetWs(bs[i]) || bs[i] == ',') { i += 1 }
+        if i >= n { break }
+        let uStart = i
+        while i < n && !isSrcsetWs(bs[i]) { i += 1 }
+        var uEnd = i; var hadCommaEnd = false
+        while uEnd > uStart && bs[uEnd - 1] == ',' { uEnd -= 1; hadCommaEnd = true }
+        let candUrl = strFromBytes(&bs[uStart..uEnd])
+        var descW = 0
+        if !hadCommaEnd {
+            while i < n && isSrcsetWs(bs[i]) { i += 1 }
+            let dStart = i
+            while i < n && bs[i] != ',' { i += 1 }
+            if i > dStart {
+                let dStr = strFromBytes(&bs[dStart..i])
+                descW = parseSrcsetDescriptorW(&dStr, wantW)
+            }
+            if i < n && bs[i] == ',' { i += 1 }
+        }
+        if len(candUrl) == 0 { continue }
+        let low = strings.toLowerAscii(&candUrl)
+        if strings.startsWith(&low, &"data:") || isPlaceholderImgUrl(&candUrl) { continue }
+        if len(firstUrl) == 0 { firstUrl = candUrl.clone() }
+        if descW >= wantW {
+            if descW < bestGeW { bestGeW = descW; bestGeUrl = candUrl.clone() }
+        } else if descW > 0 {
+            if descW > bestLtW { bestLtW = descW; bestLtUrl = candUrl.clone() }
+        }
+    }
+    if len(bestGeUrl) > 0 { return bestGeUrl }
+    if len(bestLtUrl) > 0 { return bestLtUrl }
+    return firstUrl
+}
+
+fn sourceMatchesMedia(a: &dom.DomArena, nid: u32, vpW: float, vpH: float): bool {
+    match a.getAttr(nid, dom.ATTR_MEDIA) {
+        Some(sl) {
+            let m = strings.trim(&a.sliceToStr(sl))
+            if len(m) > 0 && !cas.evalMediaAttr(&m, vpW, vpH, false) { return false }
+        }
+        None {}
+    }
+    return true
+}
+
+fn sourceElementSrcset(a: &dom.DomArena, nid: u32, targetW: int, vpW: float, vpH: float): str {
+    if !sourceMatchesMedia(a, nid, vpW, vpH) { return "" }
+    match a.getAttrByName(nid, "type") {
+        Some(tp) {
+            let lowT = strings.toLowerAscii(&tp)
+            if strings.contains(&lowT, &"avif") { return "" }
+        }
+        None {}
+    }
+    match a.getAttrByName(nid, "srcset") {
+        Some(ss) { return parseBestSrcsetUrl(&ss, targetW) }
+        None { return "" }
+    }
+}
+
+fn nodeHasRealPhotoUrl(a: &dom.DomArena, nid: u32, vpW: float, vpH: float): bool {
+    let tag = a.nodes[int(nid)].tagOrKind
+    if tag == dom.TAG_IMG {
+        match a.getAttrByName(nid, "srcset") {
+            Some(ss) { if len(parseBestSrcsetUrl(&ss, 320)) > 0 { return true } }
+            None {}
+        }
+        match a.getAttr(nid, dom.ATTR_SRC) {
+            Some(sl) {
+                let s = strings.trim(&a.sliceToStr(sl))
+                if len(s) > 0 && !isPlaceholderImgUrl(&s) { return true }
+            }
+            None {}
+        }
+        return false
+    }
+    if tag == dom.TAG_PICTURE {
+        var ch = a.nodes[int(nid)].firstChild
+        while ch != dom.NONE_NODE {
+            let ct = a.nodes[int(ch)].tagOrKind
+            if ct == dom.TAG_SOURCE && len(sourceElementSrcset(a, ch, 320, vpW, vpH)) > 0 { return true }
+            if ct == dom.TAG_IMG && nodeHasRealPhotoUrl(a, ch, vpW, vpH) { return true }
+            ch = a.nodes[int(ch)].nextSibling
+        }
+    }
+    return false
+}
+
+fn hasRealSiblingPhoto(a: &dom.DomArena, imgNodeId: u32, vpW: float, vpH: float): bool {
+    let par = a.nodes[int(imgNodeId)].parent
+    if par == dom.NONE_NODE { return false }
+    var ch = a.nodes[int(par)].firstChild
+    while ch != dom.NONE_NODE {
+        if ch != imgNodeId && nodeHasRealPhotoUrl(a, ch, vpW, vpH) { return true }
+        ch = a.nodes[int(ch)].nextSibling
+    }
+    return false
+}
+
+fn collectSrcsetUrlsDesc(srcset: &str, out: mut &[]str) {
+    let bs = strToBytes(srcset)
+    let n = len(bs)
+    var urls: []str = []; var ws: []int = []; var i = 0
+    while i < n {
+        while i < n && (isSrcsetWs(bs[i]) || bs[i] == ',') { i += 1 }
+        if i >= n { break }
+        let uStart = i
+        while i < n && !isSrcsetWs(bs[i]) { i += 1 }
+        var uEnd = i; var hadCommaEnd = false
+        while uEnd > uStart && bs[uEnd - 1] == ',' { uEnd -= 1; hadCommaEnd = true }
+        let candUrl = strFromBytes(&bs[uStart..uEnd])
+        var descW = 0
+        if !hadCommaEnd {
+            while i < n && isSrcsetWs(bs[i]) { i += 1 }
+            let dStart = i
+            while i < n && bs[i] != ',' { i += 1 }
+            if i > dStart {
+                let dStr = strFromBytes(&bs[dStart..i])
+                descW = parseSrcsetDescriptorW(&dStr, 1024)
+            }
+            if i < n && bs[i] == ',' { i += 1 }
+        }
+        if len(candUrl) == 0 { continue }
+        let low = strings.toLowerAscii(&candUrl)
+        if strings.startsWith(&low, &"data:") || isPlaceholderImgUrl(&candUrl) { continue }
+        append(mut &urls, candUrl)
+        append(mut &ws, descW)
+    }
+    let m = len(urls)
+    var used = array(m, false)
+    for _ in 0..m {
+        var bestIdx = -1; var bestW = -2
+        for j in 0..m {
+            if !used[j] && ws[j] > bestW { bestW = ws[j]; bestIdx = j }
+        }
+        if bestIdx < 0 { break }
+        used[bestIdx] = true
+        append(out, urls[bestIdx].clone())
+    }
+}
+
+fn collectImgFallbackUrls(a: &dom.DomArena, imgNodeId: u32, vpW: float, vpH: float): []str {
+    var out: []str = []
+    let par = a.nodes[int(imgNodeId)].parent
+    if par != dom.NONE_NODE && a.nodes[int(par)].tagOrKind == dom.TAG_PICTURE {
+        var ch = a.nodes[int(par)].firstChild
+        while ch != dom.NONE_NODE && ch != imgNodeId {
+            if a.nodes[int(ch)].tagOrKind == dom.TAG_SOURCE && sourceMatchesMedia(a, ch, vpW, vpH) {
+                var skipAvif = false
+                match a.getAttrByName(ch, "type") {
+                    Some(tp) { if strings.contains(&strings.toLowerAscii(&tp), &"avif") { skipAvif = true } }
+                    None {}
+                }
+                if !skipAvif {
+                    match a.getAttrByName(ch, "srcset") {
+                        Some(ss) { collectSrcsetUrlsDesc(&ss, mut &out) }
+                        None {}
+                    }
+                }
+            }
+            ch = a.nodes[int(ch)].nextSibling
+        }
+    }
+    match a.getAttrByName(imgNodeId, "srcset") {
+        Some(ss) { collectSrcsetUrlsDesc(&ss, mut &out) }
+        None {}
+    }
+    match a.getAttr(imgNodeId, dom.ATTR_SRC) {
+        Some(sl) {
+            if sl.len > u32(0) {
+                let trimmed = strings.trim(&a.sliceToStr(sl))
+                if len(trimmed) > 0 {
+                    let low = strings.toLowerAscii(&trimmed)
+                    if !strings.startsWith(&low, &"data:") && !(isPlaceholderImgUrl(&trimmed) && hasRealSiblingPhoto(a, imgNodeId, vpW, vpH)) {
+                        append(mut &out, trimmed)
+                    }
+                }
+            }
+        }
+        None {}
+    }
+    return out
+}
+
+pub fn pickBestImgUrlForVp(a: &dom.DomArena, imgNodeId: u32, targetW: int, vpW: float, vpH: float): str {
+    let par = a.nodes[int(imgNodeId)].parent
+    if par != dom.NONE_NODE && a.nodes[int(par)].tagOrKind == dom.TAG_PICTURE {
+        var ch = a.nodes[int(par)].firstChild
+        while ch != dom.NONE_NODE && ch != imgNodeId {
+            if a.nodes[int(ch)].tagOrKind == dom.TAG_SOURCE {
+                let picked = sourceElementSrcset(a, ch, targetW, vpW, vpH)
+                if len(picked) > 0 { return picked }
+            }
+            ch = a.nodes[int(ch)].nextSibling
+        }
+    }
+    match a.getAttrByName(imgNodeId, "srcset") {
+        Some(ss) {
+            let picked = parseBestSrcsetUrl(&ss, targetW)
+            if len(picked) > 0 { return picked }
+        }
+        None {}
+    }
+    match a.getAttr(imgNodeId, dom.ATTR_SRC) {
+        Some(sl) {
+            if sl.len == u32(0) { return "" }
+            let trimmed = strings.trim(&a.sliceToStr(sl))
+            if len(trimmed) == 0 { return "" }
+            let low = strings.toLowerAscii(&trimmed)
+            if strings.startsWith(&low, &"data:") { return "" }
+            if isPlaceholderImgUrl(&trimmed) && hasRealSiblingPhoto(a, imgNodeId, vpW, vpH) { return "" }
+            return trimmed
+        }
+        None { return "" }
+    }
+}
+
+pub fn pickBestImgUrl(a: &dom.DomArena, imgNodeId: u32, targetW: int): str {
+    return pickBestImgUrlForVp(a, imgNodeId, targetW, 1280.0f, 800.0f)
+}
+
+fn isSvgImageData(imgUrl: &str, contentType: &str, rawBytes: &[byte]): bool {
+    let lowCt = strings.toLowerAscii(contentType)
+    if strings.contains(&lowCt, &"svg") { return true }
+    let lowUrl = strings.toLowerAscii(imgUrl)
+    if strings.endsWith(&lowUrl, &".svg") || strings.contains(&lowUrl, &".svg?") { return true }
+    var p = 0; let n = len(rawBytes)
+    while p < n && (rawBytes[p] == ' ' || rawBytes[p] == '\t' || rawBytes[p] == '\n' || rawBytes[p] == '\r') { p += 1 }
+    if p + 4 <= n {
+        let head = strings.toLowerAscii(&strFromBytes(&rawBytes[p..min(n, p + 6)]))
+        if strings.startsWith(&head, &"<svg") || strings.startsWith(&head, &"<?xml") { return true }
+    }
+    return false
+}
+
+pub fn decodeOrRasterizeImgRgba(imgUrl: &str, contentType: &str, rawBytes: &[byte], targetW: int, targetH: int): CachedRgbaImg {
+    if len(rawBytes) == 0 { return CachedRgbaImg{ok: false, w: 0, h: 0, rgba: [], svgXml: ""} }
+    if isSvgImageData(imgUrl, contentType, rawBytes) {
+        if len(rawBytes) > MAX_SVG_IMG_BYTES { return CachedRgbaImg{ok: false, w: 0, h: 0, rgba: [], svgXml: ""} }
+        let svgStr = strFromBytes(rawBytes)
+        var tmpDom = dom.newArena()
+        let _pr = html5.parseHtmlStr(mut &tmpDom, &svgStr)
+        var svgNid = dom.NONE_NODE
+        for k in 1..len(tmpDom.nodes) {
+            if tmpDom.nodes[k].tagOrKind == dom.TAG_SVG { svgNid = u32(k); break }
+        }
+        if svgNid != dom.NONE_NODE {
+            let bw = float(if targetW > 0 { min(512, targetW) } else { 64 })
+            let bh = float(if targetH > 0 { min(512, targetH) } else { int(bw) })
+            match svg_compile.rasterizeSvgSubtree(&tmpDom, svgNid, u32(0x111111FF), 1.0f, bw, bh, 2) {
+                Some(imgVal) {
+                    var img = imgVal
+                    if img.w > 0 && img.h > 0 && len(img.rgba) >= img.w * img.h * 4 {
+                        return CachedRgbaImg{ok: true, w: img.w, h: img.h, rgba: replace(mut &img.rgba, []), svgXml: ""}
+                    }
+                }
+                None {}
+            }
+        }
+        return CachedRgbaImg{ok: false, w: 0, h: 0, rgba: [], svgXml: ""}
+    }
+    let decMaxW = if targetW > 0 { min(512, max(targetW, 192)) } else { 512 }
+    let decMaxH = if targetH > 0 { min(512, max(targetH, 192)) } else { 512 }
+    match media_codecs.decodeImage(rawBytes, decMaxW, decMaxH) {
+        Ok(decVal) {
+            var dec = decVal
+            if dec.width > 0 && dec.height > 0 && len(dec.rgba) == dec.width * dec.height * 4 {
+                return CachedRgbaImg{ok: true, w: dec.width, h: dec.height, rgba: replace(mut &dec.rgba, []), svgXml: ""}
+            }
+        }
+        Err(_) {}
+    }
+    return CachedRgbaImg{ok: false, w: 0, h: 0, rgba: [], svgXml: ""}
+}
+
+// ---------------------------------------------------------------- Internal Layout & Asset Helpers
+
+type FontFaceCand = record {
+    family: str
+    srcUrl: str
+    baseUrl: str
+    score: int
+}
+
+fn fontFaceScore(weight: u16, italic: bool): int {
+    let w = int(weight)
+    let diff = if w > 400 { w - 400 } else { 400 - w }
+    let base = if !italic { 100 } else { 40 }
+    return base - (diff / 10)
+}
+
+fn effectiveImgLayoutBox(a: &dom.DomArena, nodeId: u32): u32 {
+    if nodeId == dom.NONE_NODE || int(nodeId) >= len(a.nodes) { return layout.BOX_NONE }
+    let bid = a.nodes[int(nodeId)].layoutBoxId
+    if bid != layout.BOX_NONE { return bid }
+    var cur = a.nodes[int(nodeId)].parent
+    for _d in 0..8 {
+        if cur == dom.NONE_NODE || int(cur) >= len(a.nodes) { break }
+        if a.nodes[int(cur)].tagOrKind == dom.TAG_VIDEO { return a.nodes[int(cur)].layoutBoxId }
+        cur = a.nodes[int(cur)].parent
+    }
+    return layout.BOX_NONE
+}
+
+fn liveLazyBoxY(s: &PageSession, nodeId: u32, fallbackY: float): float {
+    let bid = effectiveImgLayoutBox(s.arena(), nodeId)
+    if bid != layout.BOX_NONE && int(bid) < len(s.layoutTree.boxes) {
+        return s.layoutTree.boxes[int(bid)].y
+    }
+    return fallbackY
+}
+
+fn syncCanvasAndConsole(s: mut &PageSession, ev: mut &PageEvents) {
+    if len(s.jsRuntimes) == 0 { return }
+    var jsLogs: []str = []
+    var cNodes: []u32 = []
+    {
+        let rt = mut &s.jsRuntimes[0]
+        jsLogs = rt.consoleLog()
+        rt.clearConsoleLog()
+        cNodes = rt.canvasNodeIds()
+    }
+    for cli in 0..len(jsLogs) {
+        emitConsole(ev, LOG_LOG, "[js] " + jsLogs[cli].clone())
+    }
+    for ci in 0..len(cNodes) {
+        let cmds = s.jsRuntimes[0].canvasCommands(cNodes[ci])
+        if len(cmds) > 0 { s.paintState.setCanvasCmds(cNodes[ci], &cmds) }
+    }
+}
+
+fn extractMetaCsp(a: &dom.DomArena): str {
+    for ni in 1..len(a.nodes) {
+        if a.nodes[ni].tagOrKind != dom.TAG_META { continue }
+        match a.getAttrByName(u32(ni), "http-equiv") {
+            Some(he) {
+                if strings.equalFoldAscii(&strings.trim(&he), &"content-security-policy") {
+                    match a.getAttrByName(u32(ni), "content") {
+                        Some(c) {
+                            let tc = strings.trim(&c)
+                            if len(&tc) > 0 { return tc }
+                        }
+                        None {}
+                    }
+                }
+            }
+            None {}
+        }
+    }
+    return ""
+}
+
+fn applyFetchedImg(
+    s: mut &PageSession, nodeId: u32, imgUrl: &str, ct: &str,
+    rawBytes: &[byte], targetW: int, targetH: int, needLayout: mut &bool
+): CachedRgbaImg {
+    if isSvgImageData(imgUrl, ct, rawBytes) {
+        if len(rawBytes) > MAX_SVG_IMG_BYTES {
+            return CachedRgbaImg{ok: false, w: 0, h: 0, rgba: [], svgXml: ""}
+        }
+        let svgStr = strFromBytes(rawBytes)
+        let sz = s.paintState.registerImgSvg(nodeId, &svgStr)
+        var compiledOk = false
+        match s.paintState.svgImgCompiled.find(&nodeId) {
+            Some(c) { if c.ops > 0 && len(c.cmds) > 0 { compiledOk = true } }
+            None {}
+        }
+        if compiledOk {
+            let iw = int(sz.w + 0.5f); let ih = int(sz.h + 0.5f)
+            if iw > 0 && ih > 0 {
+                s.arenaMut().setImgIntrinsicSize(nodeId, iw, ih)
+                needLayout = true
+            }
+            return CachedRgbaImg{ok: true, w: iw, h: ih, rgba: [], svgXml: svgStr}
+        }
+    }
+    var dec = decodeOrRasterizeImgRgba(imgUrl, ct, rawBytes, targetW, targetH)
+    if dec.ok && len(dec.rgba) > 0 {
+        let cp = cloneBytes(&dec.rgba)
+        s.paintState.registerImageRgba(nodeId, dec.w, dec.h, replace(mut &dec.rgba, []))
+        return CachedRgbaImg{ok: true, w: dec.w, h: dec.h, rgba: cp, svgXml: ""}
+    }
+    return CachedRgbaImg{ok: false, w: 0, h: 0, rgba: [], svgXml: ""}
+}
+
+fn execExternalScript(
+    net: mut &net_client.NetClient, rt: mut &web_api.WebRuntime,
+    sNode: u32, scUrl: &str, isModule: bool, isDynamic: bool, origin: &str,
+    loadStartNs: int, pageLoadStartMs: int, nowMs: int,
+    scriptUsedNs: mut &int, blockedCount: mut &int, ev: mut &PageEvents
+): bool {
+    let scShort = shortScriptName(scUrl)
+    let isDataUrl = len(scUrl) >= 5 && strings.equalFoldAscii(&scUrl[0..5], "data:")
+    let scLogUrl = if isDataUrl { scShort.clone() } else { scUrl.clone() }
+    let tJs0 = time.monotonicNs()
+    let startRel = if loadStartNs > 0 { float(tJs0 - loadStartNs) / 1000000.0f } else { relMs(pageLoadStartMs, nowMs) }
+    let sriAttr = match rt.arena().getAttrByName(sNode, "integrity") { Some(v) { strings.trim(&v) } None { "" } }
+    let nonceAttr = match rt.arena().getAttrByName(sNode, "nonce") { Some(v) { strings.trim(&v) } None { "" } }
+    let cspOk = if isDynamic { rt.csp().allowsDynamicScript(scUrl, &nonceAttr) } else { rt.csp().allowsUrlWithNonce(security.CSP_SCRIPT_SRC, scUrl, &nonceAttr) }
+    if !cspOk {
+        emitConsole(ev, LOG_SEC, "CSP blocked script " + scLogUrl)
+        return false
+    }
+    var execOk = false
+    match net.fetch(scUrl, origin, filter.RES_SCRIPT, "GET") {
+        Ok(sResp) {
+            let durMs = float(time.monotonicNs() - tJs0) / 1000000.0f
+            let prevCas = rt.casHits
+            if sResp.blocked {
+                blockedCount += 1
+                let _ni = emitNetFetch(ev, &"GET", &scLogUrl, &"JS", &sResp, false, startRel, durMs, &"EasyList blocked", "BLOCKED JS " + scLogUrl.clone())
+                emitConsole(ev, LOG_SEC, "EasyList blocked JS " + scLogUrl)
+            } else {
+                let netIdx = emitNetFetch(ev, &"GET", &scLogUrl, &"JS", &sResp, false, startRel, durMs, &"", intToStr(sResp.status) + " JS " + scLogUrl.clone())
+                if sResp.roBody.len() > 0 {
+                    let codeBytes = sResp.roBody.sliceCopy(0, sResp.roBody.len())
+                    var sriOk = true
+                    if len(&sriAttr) > 0 {
+                        match security.verifySri(&sriAttr, &codeBytes) {
+                            Ok(_) {}
+                            Err(se) {
+                                sriOk = false
+                                emitConsole(ev, LOG_SEC, "SRI blocked script " + scShort + ": " + se)
+                            }
+                        }
+                    }
+                    if sriOk {
+                        let roId = if len(&codeBytes) > 65536 { rt.vm.heap.addRoBuf(sResp.roBody) } else { u16(0) }
+                        var evalErr = ""
+                        let tEv0 = time.monotonicNs()
+                        let loaned = loanNet(net, rt)
+                        if isModule {
+                            rt.setCurrentScript(dom.NONE_NODE)
+                            match rt.evalModule(&codeBytes, roId, true, scUrl, true) { Ok(_) { execOk = true } Err(je) { evalErr = je } }
+                        } else {
+                            rt.setCurrentScript(sNode)
+                            match rt.evalScript(&codeBytes, roId, true) { Ok(_) { execOk = true } Err(je) { evalErr = je } }
+                            rt.setCurrentScript(dom.NONE_NODE)
+                        }
+                        returnNet(net, rt, loaned)
+                        scriptUsedNs += time.monotonicNs() - tEv0
+                        if !execOk { emitConsole(ev, LOG_ERR, "[js err] " + scShort + ": " + evalErr) }
+                    }
+                }
+                if rt.casHits > prevCas && netIdx >= 0 && netIdx < len(ev.net) {
+                    ev.net[netIdx].casHit = true
+                    ev.net[netIdx].secNote = "SHARE_RO + CAS"
+                }
+            }
+        }
+        Err(je) {
+            let durMs = float(time.monotonicNs() - tJs0) / 1000000.0f
+            emitNetErr(ev, &"GET", &scLogUrl, &"JS", startRel, durMs, &je)
+        }
+    }
+    return execOk
+}
+
+fn queueFonts(s: mut &PageSession, sheetBaseUrls: &[]str, effUrl: &str): int {
+    var bestByFam: FastMap[str, int] = newFastMap()
+    var cands: []FontFaceCand = []
+    let nSheets = len(s.stylesheets)
+    for si in 0..nSheets {
+        let baseU = if si < len(sheetBaseUrls) { sheetBaseUrls[si].clone() } else { effUrl.clone() }
+        let nFaces = len(s.stylesheets[si].fontFaces)
+        for fi in 0..nFaces {
+            let ff = &s.stylesheets[si].fontFaces[fi]
+            if !ff.coversLatin { continue }
+            let famTrim = strings.trim(&ff.family)
+            let urlTrim = strings.trim(&ff.srcUrl)
+            if len(famTrim) == 0 || len(urlTrim) == 0 { continue }
+            let lowUrl = strings.toLowerAscii(&urlTrim)
+            if strings.startsWith(&lowUrl, &"data:") { continue }
+            let famKey = strings.toLowerAscii(&famTrim)
+            if s.paintState.fontMap.has(&famKey) { continue }
+            let sc = fontFaceScore(ff.weight, ff.italic)
+            match bestByFam.find(&famKey) {
+                Some(idx) {
+                    if sc > cands[idx].score {
+                        cands[idx] = FontFaceCand{family: famTrim, srcUrl: urlTrim, baseUrl: baseU.clone(), score: sc}
+                    }
+                }
+                None {
+                    let idx = len(cands)
+                    bestByFam.put(famKey, idx)
+                    append(mut &cands, FontFaceCand{family: famTrim, srcUrl: urlTrim, baseUrl: baseU.clone(), score: sc})
+                }
+            }
+        }
+    }
+    let limit = min(MAX_TAB_WEBFONTS, len(cands))
+    for ci in 0..limit {
+        let c = &cands[ci]
+        let fontUrl = whatwg_url.resolveHref(&c.baseUrl, &c.srcUrl)
+        append(mut &s.pendingAssets, PendingAsset{
+            kind: ASSET_FONT, url: fontUrl, baseUrl: c.baseUrl.clone(),
+            nodeId: dom.NONE_NODE, family: c.family.clone(),
+            targetW: 0, targetH: 0, inlineCode: "", isModule: false, boxY: 0.0f
+        })
+    }
+    return limit
+}
+
+fn extractExternalSpriteUrl(a: &dom.DomArena, useNodeId: u32, baseUrl: &str): str {
+    var raw = match a.getAttr(useNodeId, dom.ATTR_HREF) { Some(sl) { a.sliceToStr(sl) } None { "" } }
+    if len(&raw) == 0 {
+        raw = match a.getAttrByName(useNodeId, "xlink:href") { Some(v) { v } None { "" } }
+    }
+    let tr = strings.trim(&raw)
+    if len(&tr) < 3 || strByte(&tr, 0) == byte('#') { return "" }
+    let hashPos = strings.indexOfByte(&tr, byte('#'), 0)
+    if hashPos <= 0 { return "" }
+    let docPart = tr[0..hashPos].clone()
+    let resolved = whatwg_url.resolveHref(baseUrl, &docPart)
+    let low = strings.toLowerAscii(&resolved)
+    if !strings.startsWith(&low, &"http://") && !strings.startsWith(&low, &"https://") { return "" }
+    return resolved
+}
+
+fn queueImagesAndHints(
+    s: mut &PageSession, effUrl: &str, vpW: float, vpH: float,
+    includePreloads: bool, deferScripts: mut &[]PendingAsset
+): int {
+    var sprites: []PendingAsset = []
+    var highImgs: []PendingAsset = []
+    var midImgs: []PendingAsset = []
+    var lowImgs: []PendingAsset = []
+    var newLazy: []PendingAsset = []
+    var preloads: []PendingAsset = []
+    let visTopY = if s.scrollY > 0.0f { s.scrollY - 200.0f } else { -1000000.0f }
+    let visFoldY = s.scrollY + vpH + 200.0f
+    let lazyFoldY = s.scrollY + vpH * 1.5f
+    let hasCsp = len(&s.cspSummary) > 0
+    let cspPol = if hasCsp { security.parseCsp(&s.cspSummary, &s.origin) } else { security.parseCsp(&"", &"") }
+    let curLazyLen = len(s.lazyImages)
+    var seenPl: FastMap[str, bool] = newFastMap()
+    var imgRecNodeIds: []u32 = []
+    var imgRecUrls: []str = []
+    var newSpriteUrls: []str = []
+
+    {
+        let a = s.arena()
+        let nNodes = len(a.nodes)
+        for ni in 1..nNodes {
+            if a.nodes[ni].parent == dom.NONE_NODE { continue }
+            let tk = a.nodes[ni].tagOrKind
+            if tk == dom.TAG_USE && len(sprites) + s.loadedSpriteUrls.size() < MAX_TAB_SVG_SPRITES {
+                let spUrl = extractExternalSpriteUrl(a, u32(ni), effUrl)
+                if len(&spUrl) > 0 && !s.loadedSpriteUrls.has(&spUrl) {
+                    var dup = false
+                    for k in 0..len(newSpriteUrls) { if newSpriteUrls[k] == spUrl { dup = true; break } }
+                    if !dup {
+                        append(mut &newSpriteUrls, spUrl.clone())
+                        append(mut &sprites, PendingAsset{
+                            kind: ASSET_SVG_SPRITE, url: spUrl, baseUrl: effUrl.clone(),
+                            nodeId: u32(ni), family: "", targetW: 0, targetH: 0,
+                            inlineCode: "", isModule: false, boxY: 0.0f
+                        })
+                    }
+                }
+            } else if tk == dom.TAG_IMG {
+                if isTinySpacerImg(a, u32(ni)) { continue }
+                var targetW = 320; var targetH = 0; var boxY = 0.0f
+                let bid = effectiveImgLayoutBox(a, u32(ni))
+                if bid != layout.BOX_NONE && int(bid) < len(s.layoutTree.boxes) {
+                    let bx = s.layoutTree.boxes[int(bid)]
+                    let bw = int(bx.w + 0.5f); let bh = int(bx.h + 0.5f)
+                    if bw > 0 { targetW = max(bw, 16) }
+                    if bh > 0 { targetH = bh }
+                    boxY = bx.y
+                }
+                let picked = pickBestImgUrlForVp(a, u32(ni), max(targetW, 320), vpW, vpH)
+                if len(picked) == 0 { continue }
+                let resolvedImg = whatwg_url.resolveHref(effUrl, &picked)
+                append(mut &imgRecNodeIds, u32(ni))
+                append(mut &imgRecUrls, resolvedImg.clone())
+                let loadA = match a.getAttrByName(u32(ni), "loading") { Some(v) { strings.toLowerAscii(&strings.trim(&v)) } None { "" } }
+                let prioA = match a.getAttrByName(u32(ni), "fetchpriority") { Some(v) { strings.toLowerAscii(&strings.trim(&v)) } None { "" } }
+                let isLazy = loadA == "lazy"; let isEager = loadA == "eager"
+                let isHigh = prioA == "high"; let isLow = prioA == "low"
+                let pa = PendingAsset{
+                    kind: ASSET_IMG, url: resolvedImg, baseUrl: effUrl.clone(),
+                    nodeId: u32(ni), family: "", targetW: targetW, targetH: targetH,
+                    inlineCode: "", isModule: false, boxY: boxY
+                }
+                if isLazy && !isHigh && boxY > lazyFoldY {
+                    if curLazyLen + len(newLazy) < MAX_LAZY_IMAGES { append(mut &newLazy, pa) }
+                } else if isHigh || (!isLow && (isEager || (boxY >= visTopY && boxY <= visFoldY))) {
+                    append(mut &highImgs, pa)
+                } else if isLow {
+                    append(mut &lowImgs, pa)
+                } else {
+                    append(mut &midImgs, pa)
+                }
+            } else if includePreloads && tk == dom.TAG_LINK && len(preloads) < MAX_TAB_PRELOADS {
+                let rel = match a.getAttr(u32(ni), dom.ATTR_REL) { Some(sl) { a.sliceToStr(sl) } None { "" } }
+                let isModPl = hasRelToken(&rel, &"modulepreload")
+                let isPl = !isModPl && hasRelToken(&rel, &"preload")
+                if !isModPl && !isPl { continue }
+                if !sourceMatchesMedia(a, u32(ni), vpW, vpH) { continue }
+                let rawHref = match a.getAttr(u32(ni), dom.ATTR_HREF) { Some(sl) { strings.trim(&a.sliceToStr(sl)) } None { "" } }
+                if len(&rawHref) == 0 { continue }
+                var resType = filter.RES_SCRIPT; var cspDir = security.CSP_SCRIPT_SRC; var asStr = "script"
+                if isPl {
+                    asStr = match a.getAttrByName(u32(ni), "as") { Some(v) { strings.toLowerAscii(&strings.trim(&v)) } None { "" } }
+                    if asStr == "font" { resType = filter.RES_FONT; cspDir = security.CSP_FONT_SRC }
+                    else if asStr == "image" { resType = filter.RES_IMAGE; cspDir = security.CSP_IMG_SRC }
+                    else if asStr == "script" { resType = filter.RES_SCRIPT; cspDir = security.CSP_SCRIPT_SRC }
+                    else if asStr == "style" { resType = filter.RES_STYLESHEET; cspDir = security.CSP_STYLE_SRC }
+                    else { continue }
+                }
+                let plUrl = whatwg_url.resolveHref(effUrl, &rawHref)
+                let lowPl = strings.toLowerAscii(&plUrl)
+                if !strings.startsWith(&lowPl, &"http://") && !strings.startsWith(&lowPl, &"https://") { continue }
+                if hasCsp && !cspPol.allowsUrl(cspDir, &plUrl) { continue }
+                if seenPl.has(&plUrl) { continue }
+                seenPl.put(plUrl.clone(), true)
+                append(mut &preloads, PendingAsset{
+                    kind: ASSET_PRELOAD, url: plUrl, baseUrl: effUrl.clone(), nodeId: u32(ni),
+                    family: asStr, targetW: resType, targetH: 0, inlineCode: "", isModule: isModPl, boxY: 0.0f
+                })
+            }
+        }
+    }
+
+    for ri in 0..len(imgRecNodeIds) {
+        s.fetchedImgUrls.put(imgRecNodeIds[ri], imgRecUrls[ri].clone())
+    }
+    for si in 0..len(newSpriteUrls) {
+        s.loadedSpriteUrls.put(newSpriteUrls[si].clone(), true)
+    }
+    let nPriority = len(sprites) + len(preloads) + len(deferScripts) + len(highImgs)
+    appendPendingList(mut &s.lazyImages, mut &newLazy)
+    appendPendingList(mut &s.pendingAssets, mut &sprites)
+    appendPendingList(mut &s.pendingAssets, mut &preloads)
+    appendPendingList(mut &s.pendingAssets, deferScripts)
+    appendPendingList(mut &s.pendingAssets, mut &highImgs)
+    appendPendingList(mut &s.pendingAssets, mut &midImgs)
+    appendPendingList(mut &s.pendingAssets, mut &lowImgs)
+    return nPriority
+}
+
+/// Scans the live DOM for dynamically inserted `<script>`, `<link rel="stylesheet">`,
+/// `<style>`, `<use href="url#id">` sprites, and upgraded `<img srcset>` elements.
+fn scanDynamicAssets(s: mut &PageSession, vpW: float, vpH: float): int {
+    let effUrl = s.url.clone()
+    let hasCsp = len(&s.cspSummary) > 0
+    let cspPol = if hasCsp { security.parseCsp(&s.cspSummary, &s.origin) } else { security.parseCsp(&"", &"") }
+    var newScripts: []PendingAsset = []
+    var newCss: []PendingAsset = []
+    var newSprites: []PendingAsset = []
+    var newImgs: []PendingAsset = []
+    var newInlineStyles: []str = []
+    var markScriptIds: []u32 = []
+    var markStyleIds: []u32 = []
+    var markCssUrls: []str = []
+    var markSpriteUrls: []str = []
+    var markImgIds: []u32 = []
+    var markImgUrls: []str = []
+
+    {
+        let a = s.arena()
+        let nNodes = len(a.nodes)
+        for ni in 1..nNodes {
+            let nd = a.nodes[ni]
+            if nd.parent == dom.NONE_NODE { continue }
+            let tk = nd.tagOrKind
+            if tk == dom.TAG_SCRIPT {
+                let nid = u32(ni)
+                if s.executedScripts.has(&nid) { continue }
+                if s.executedScripts.size() + len(markScriptIds) >= MAX_TAB_DEFER_SCRIPTS { continue }
+                if a.getAttrByName(nid, "nomodule").isSome() { append(mut &markScriptIds, nid); continue }
+                var skipType = false; var isModule = false
+                match a.getAttrByName(nid, "type") {
+                    Some(tp) {
+                        let low = strings.toLowerAscii(&tp)
+                        if low == "module" { isModule = true }
+                        else if len(low) > 0 && !strings.contains(&low, "javascript") { skipType = true }
+                    }
+                    None {}
+                }
+                if skipType { append(mut &markScriptIds, nid); continue }
+                match a.getAttrByName(nid, "src") {
+                    Some(scHref) {
+                        let trimmed = strings.trim(&scHref)
+                        if len(&trimmed) > 0 {
+                            let scUrl = whatwg_url.resolveHref(&effUrl, &trimmed)
+                            let lowU = strings.toLowerAscii(&scUrl)
+                            if strings.startsWith(&lowU, &"http://") || strings.startsWith(&lowU, &"https://") ||
+                               strings.startsWith(&lowU, &"data:") {
+                                append(mut &markScriptIds, nid)
+                                append(mut &newScripts, PendingAsset{
+                                    kind: ASSET_DYN_SCRIPT, url: scUrl, baseUrl: effUrl.clone(), nodeId: nid,
+                                    family: "", targetW: 0, targetH: 0, inlineCode: "", isModule: isModule, boxY: 0.0f
+                                })
+                            }
+                        }
+                    }
+                    None {
+                        let code = a.textContent(nid)
+                        if len(strings.trim(&code)) > 0 {
+                            append(mut &markScriptIds, nid)
+                            append(mut &newScripts, PendingAsset{
+                                kind: ASSET_SCRIPT, url: "", baseUrl: effUrl.clone(), nodeId: nid,
+                                family: "", targetW: 0, targetH: 0, inlineCode: code, isModule: isModule, boxY: 0.0f
+                            })
+                        }
+                    }
+                }
+            } else if tk == dom.TAG_LINK {
+                let nid = u32(ni)
+                let rel = match a.getAttr(nid, dom.ATTR_REL) { Some(sl) { a.sliceToStr(sl) } None { "" } }
+                if !hasRelToken(&rel, &"stylesheet") { continue }
+                if !sourceMatchesMedia(a, nid, vpW, vpH) { continue }
+                let rawHref = match a.getAttr(nid, dom.ATTR_HREF) { Some(sl) { strings.trim(&a.sliceToStr(sl)) } None { "" } }
+                if len(&rawHref) == 0 { continue }
+                let cssUrl = whatwg_url.resolveHref(&effUrl, &rawHref)
+                let lowU = strings.toLowerAscii(&cssUrl)
+                if !strings.startsWith(&lowU, &"http://") && !strings.startsWith(&lowU, &"https://") { continue }
+                if s.loadedCssUrls.has(&cssUrl) { continue }
+                if s.loadedCssUrls.size() + len(markCssUrls) >= MAX_TAB_DYNAMIC_CSS { continue }
+                let cssNonce = match a.getAttrByName(nid, "nonce") { Some(v) { strings.trim(&v) } None { "" } }
+                if hasCsp && !cspPol.allowsUrlWithNonce(security.CSP_STYLE_SRC, &cssUrl, &cssNonce) { continue }
+                var dup = false
+                for k in 0..len(markCssUrls) { if markCssUrls[k] == cssUrl { dup = true; break } }
+                if dup { continue }
+                append(mut &markCssUrls, cssUrl.clone())
+                append(mut &newCss, PendingAsset{
+                    kind: ASSET_CSS, url: cssUrl, baseUrl: effUrl.clone(), nodeId: nid,
+                    family: "", targetW: 0, targetH: 0, inlineCode: "", isModule: false, boxY: 0.0f
+                })
+            } else if tk == dom.TAG_STYLE {
+                let nid = u32(ni)
+                // Only document-tree <style> (Shadow DOM <style> is already collected natively by cascade!)
+                if nd.treeScopeId == u16(0) && !s.loadedStyleNodes.has(&nid) {
+                    let sTxt = a.textContent(nid)
+                    if len(strings.trim(&sTxt)) > 0 {
+                        append(mut &markStyleIds, nid)
+                        append(mut &newInlineStyles, sTxt)
+                    }
+                }
+            } else if tk == dom.TAG_USE && s.loadedSpriteUrls.size() + len(markSpriteUrls) < MAX_TAB_SVG_SPRITES {
+                let spUrl = extractExternalSpriteUrl(a, u32(ni), &effUrl)
+                if len(&spUrl) > 0 && !s.loadedSpriteUrls.has(&spUrl) {
+                    var dup = false
+                    for k in 0..len(markSpriteUrls) { if markSpriteUrls[k] == spUrl { dup = true; break } }
+                    if !dup {
+                        append(mut &markSpriteUrls, spUrl.clone())
+                        append(mut &newSprites, PendingAsset{
+                            kind: ASSET_SVG_SPRITE, url: spUrl, baseUrl: effUrl.clone(), nodeId: u32(ni),
+                            family: "", targetW: 0, targetH: 0, inlineCode: "", isModule: false, boxY: 0.0f
+                        })
+                    }
+                }
+            } else if tk == dom.TAG_IMG {
+                let nid = u32(ni)
+                if isTinySpacerImg(a, nid) { continue }
+                var targetW = 320; var targetH = 0; var boxY = 0.0f
+                let bid = effectiveImgLayoutBox(a, nid)
+                if bid != layout.BOX_NONE && int(bid) < len(s.layoutTree.boxes) {
+                    let bx = s.layoutTree.boxes[int(bid)]
+                    let bw = int(bx.w + 0.5f); let bh = int(bx.h + 0.5f)
+                    if bw > 0 { targetW = max(bw, 16) }
+                    if bh > 0 { targetH = bh }
+                    boxY = bx.y
+                }
+                let picked = pickBestImgUrlForVp(a, nid, max(targetW, 320), vpW, vpH)
+                if len(&picked) == 0 { continue }
+                let resolvedImg = whatwg_url.resolveHref(&effUrl, &picked)
+                let prevImg = match s.fetchedImgUrls.find(&nid) { Some(v) { v.clone() } None { "" } }
+                if prevImg == resolvedImg { continue }
+                append(mut &markImgIds, nid)
+                append(mut &markImgUrls, resolvedImg.clone())
+                append(mut &newImgs, PendingAsset{
+                    kind: ASSET_IMG, url: resolvedImg, baseUrl: effUrl.clone(), nodeId: nid,
+                    family: "", targetW: targetW, targetH: targetH, inlineCode: "", isModule: false, boxY: boxY
+                })
+            }
+        }
+    }
+
+    for i in 0..len(markScriptIds) { s.executedScripts.put(markScriptIds[i], true) }
+    for i in 0..len(markStyleIds) { s.loadedStyleNodes.put(markStyleIds[i], true) }
+    for i in 0..len(markCssUrls) { s.loadedCssUrls.put(markCssUrls[i].clone(), true) }
+    for i in 0..len(markSpriteUrls) { s.loadedSpriteUrls.put(markSpriteUrls[i].clone(), true) }
+    for i in 0..len(markImgIds) { s.fetchedImgUrls.put(markImgIds[i], markImgUrls[i].clone()) }
+    for i in 0..len(newInlineStyles) {
+        append(mut &s.stylesheets, css.parseStylesheet(&newInlineStyles[i], css.ORIGIN_AUTHOR))
+    }
+
+    let added = len(newSprites) + len(newCss) + len(newScripts) + len(newImgs)
+    appendPendingList(mut &s.pendingAssets, mut &newSprites)
+    appendPendingList(mut &s.pendingAssets, mut &newCss)
+    appendPendingList(mut &s.pendingAssets, mut &newScripts)
+    appendPendingList(mut &s.pendingAssets, mut &newImgs)
+    if added > 0 { s.loadingDone = false }
+    return added + len(newInlineStyles)
+}
+
+// ---------------------------------------------------------------- Public Document Lifecycle API
+
+fn recomputeWithArena(
+    a: mut &dom.DomArena, sheets: &[css.Stylesheet],
+    styles: mut &cas.StyleTable, layoutTree: mut &layout.LayoutTree,
+    paintState: mut &paint.PaintState, fmOpt: &Option[layout.FontMetricsTable],
+    title: mut &str, vpW: float, vpH: float, recomputeStyles: bool
+) {
+    let env = cas.MediaEnv{viewportW: vpW, viewportH: vpH, darkMode: false}
+    let fm = resolveFontMetrics(fmOpt)
+    if len(a.nodes) > 1 { a.propagateBloom(u32(1)) }
+    if recomputeStyles {
+        styles = cas.computeStylesWithUserSheet(a, sheets, cachedCosmeticSheet(), env)
+        paint.resetStyleCache(paintState)
+    }
+    layoutTree = layout.computeLayoutWithFonts(a, styles, vpW, vpH, fm)
+    for ni in 1..len(a.nodes) {
+        if a.nodes[ni].tagOrKind == dom.TAG_TITLE {
+            let tTxt = strings.trim(&a.textContent(u32(ni)))
+            if len(tTxt) > 0 { title = tTxt }
+            break
+        }
+    }
+}
+
+/// Recomputes styles (optional) & layout IN PLACE against the single live DomArena (no arena swaps!).
+pub fn (s: mut &PageSession) recomputeStylesAndLayout(vpW: float, vpH: float, recomputeStyles: bool) {
+    let t0 = time.monotonicNs()
+    if len(s.jsRuntimes) > 0 {
+        recomputeWithArena(
+            s.jsRuntimes[0].arenaMut(), &s.stylesheets,
+            mut &s.styles, mut &s.layoutTree, mut &s.paintState,
+            &s.fontMetrics, mut &s.title, vpW, vpH, recomputeStyles
+        )
+    } else {
+        recomputeWithArena(
+            mut &s.staticDom, &s.stylesheets,
+            mut &s.styles, mut &s.layoutTree, mut &s.paintState,
+            &s.fontMetrics, mut &s.title, vpW, vpH, recomputeStyles
+        )
+    }
+    s.lastLayoutMs = float(time.monotonicNs() - t0) / 1000000.0f
+    s.lastVpW = vpW
+    s.lastVpH = vpH
+    s.needsRelayout = false
+    s.trimmedForBg = false
+}
+
+/// Loads a static HTML string (error page, about:blank, inline fallback) without allocating a JS VM.
+pub fn (s: mut &PageSession) loadStaticHtmlStr(htmlSrc: &str, extraCss: &str, vpW: float, vpH: float) {
+    let t0 = time.monotonicNs()
+    s.jsRuntimes = []
+    var a = dom.newArena()
+    let parsed = html5.parseHtmlStr(mut &a, htmlSrc)
+    a.propagateBloom(parsed.docId)
+
+    var sheets: []css.Stylesheet = []
+    if len(extraCss) > 0 {
+        append(mut &sheets, css.parseStylesheet(extraCss, css.ORIGIN_AUTHOR))
+    }
+    for si in 0..len(parsed.styleNodes) {
+        let cssTxt = a.textContent(parsed.styleNodes[si])
+        if len(cssTxt) > 0 { append(mut &sheets, css.parseStylesheet(&cssTxt, css.ORIGIN_AUTHOR)) }
+    }
+
+    s.fontMetrics = None
+    let env = cas.MediaEnv{viewportW: vpW, viewportH: vpH, darkMode: false}
+    let st = cas.computeStylesWithUserSheet(mut &a, &sheets, cachedCosmeticSheet(), env)
+    let tree = layout.computeLayoutWithFonts(mut &a, &st, vpW, vpH, resolveFontMetrics(&s.fontMetrics))
+    let dtMs = float(time.monotonicNs() - t0) / 1000000.0f
+
+    if parsed.titleNodeId != dom.NONE_NODE {
+        let tTxt = strings.trim(&a.textContent(parsed.titleNodeId))
+        if len(tTxt) > 0 { s.title = tTxt }
+    }
+    s.staticDom = a
+    s.stylesheets = sheets
+    s.styles = st
+    s.layoutTree = tree
+    s.scriptsExecuted = 0
+    s.casHits = 0
+    s.pendingAssets = []
+    s.pendingAssetHead = 0
+    s.lazyImages = []
+    s.loadingDone = true
+    s.seenImgCache = newFastMap[str, CachedRgbaImg]()
+    s.seenImgCacheBytes = 0
+    s.uniqueImgsFetched = 0
+    s.fontsUploaded = 0
+    s.executedScripts = newFastMap[u32, bool]()
+    s.loadedStyleNodes = newFastMap[u32, bool]()
+    s.loadedCssUrls = newFastMap[str, bool]()
+    s.loadedSpriteUrls = newFastMap[str, bool]()
+    s.fetchedImgUrls = newFastMap[u32, str]()
+    s.domContentLoadedFired = false
+    s.lastLayoutMs = dtMs
+    s.lastVpW = vpW
+    s.lastVpH = vpH
+    s.needsRelayout = false
+    s.trimmedForBg = false
+    s.scrollY = 0.0f
+    s.deferScriptUsedNs = 0
+    s.bootTimerUsedNs = 0
+}
+
+/// Promotes a pure-static PageSession to JS-enabled via a ONE-TIME move of `staticDom`
+/// (zero HTML re-parsing, zero `rawHtml` retention).
+pub fn (s: mut &PageSession) ensureJsRuntime(nowMs: int): bool {
+    if len(s.jsRuntimes) > 0 { return true }
+    match web_api.newWebRuntimeNetIpc(-1, &s.url) {
+        Ok(rtVal) {
+            var rt = rtVal
+            let movedDom = replace(mut &s.staticDom, dom.newArena())
+            rt.attachExistingDom(movedDom, &s.url)
+            rt.setViewportScroll(s.lastVpW, s.lastVpH, 0.0f, s.scrollY)
+            if len(&s.cspSummary) > 0 { rt.setCspHeader(&s.cspSummary) }
+            let _tk = rt.tickTimers(nowMs)
+            s.jsRuntimes = [rt]
+            return true
+        }
+        Err(_) { return false }
+    }
+}
+
+/// Single unified document loader for both `shell_ui` and sandboxed `lexweb-tab` workers.
+/// Parses HTML ONCE, applies CSP/SRI, stylesheets, cosmetic filter, scripts, layout, and queues assets.
+pub fn (s: mut &PageSession) loadFetchedDocument(
+    net: mut &net_client.NetClient, ui: mut &lexui.Ui,
+    initialUrl: &str, resp: net_broker.FetchResult, method: &str,
+    vpW: float, vpH: float, loadStartNs: int, nowMs: int,
+    progressiveLoading: bool, ev: mut &PageEvents
+) {
+    let r = resp
+    if !r.fromWarc { s.warcPath = "" }
+    let effUrl = if len(r.finalUrl) > 0 && r.finalUrl != initialUrl { r.finalUrl.clone() } else { initialUrl.clone() }
+    let origin = whatwg_url.originOf(&effUrl)
+
+    s.url = effUrl.clone()
+    s.origin = origin.clone()
+    s.pageLoadStartMs = nowMs
+    s.fontMetrics = None
+    s.jsRuntimes = []
+    s.staticDom = dom.newArena()
+    s.pendingAssets = []
+    s.pendingAssetHead = 0
+    s.lazyImages = []
+    s.seenImgCache = newFastMap[str, CachedRgbaImg]()
+    s.seenImgCacheBytes = 0
+    s.uniqueImgsFetched = 0
+    s.fontsUploaded = 0
+    s.executedScripts = newFastMap[u32, bool]()
+    s.loadedStyleNodes = newFastMap[u32, bool]()
+    s.loadedCssUrls = newFastMap[str, bool]()
+    s.loadedSpriteUrls = newFastMap[str, bool]()
+    s.fetchedImgUrls = newFastMap[u32, str]()
+    s.domContentLoadedFired = false
+    s.deferScriptUsedNs = 0
+    s.bootTimerUsedNs = 0
+    s.scrollY = 0.0f
+
+    // Extract CSP & HSTS headers
+    var cspStr = ""
+    var hstsOn = strings.startsWith(&effUrl, &"https://")
+    for hi in 0..len(r.headers) {
+        let lowN = strings.toLowerAscii(&r.headers[hi].name)
+        if lowN == "content-security-policy" && len(cspStr) == 0 {
+            cspStr = r.headers[hi].value.clone()
+        } else if lowN == "strict-transport-security" {
+            hstsOn = true
+        }
+    }
+
+    // 1. Parse HTML ONCE directly from zero-copy SHARE_RO buffer!
+    var a = dom.newArena()
+    let parsed = html5.parseHtmlRoBuf(mut &a, r.roBody)
+    a.propagateBloom(parsed.docId)
+    if len(&cspStr) == 0 { cspStr = extractMetaCsp(&a) }
+    s.cspSummary = cspStr.clone()
+    s.hstsActive = hstsOn
+    let hasCsp = len(&cspStr) > 0
+    let cspPol = if hasCsp { security.parseCsp(&cspStr, &origin) } else { security.parseCsp(&"", &"") }
+
+    // 2. Collect inline <style> & linked <link rel="stylesheet"> in exact DOM tree order (CSS Cascade L4 §6.1)
+    var sheets: []css.Stylesheet = []
+    var sheetBaseUrls: []str = []
+    var localBlocked = 0
+    var si = 0
+    var li = 0
+    let nStyles = len(parsed.styleNodes)
+    let nLinks = len(parsed.stylesheets)
+    while si < nStyles || li < nLinks {
+        let takeStyle = si < nStyles && (li >= nLinks || parsed.styleNodes[si] <= parsed.stylesheets[li].nodeId)
+        if takeStyle {
+            let sNid = parsed.styleNodes[si]
+            si += 1
+            s.loadedStyleNodes.put(sNid, true)
+            let sTxt = a.textContent(sNid)
+            if len(sTxt) > 0 {
+                append(mut &sheets, css.parseStylesheet(&sTxt, css.ORIGIN_AUTHOR))
+                append(mut &sheetBaseUrls, effUrl.clone())
+            }
+        } else {
+            let curLi = li
+            li += 1
+            if parsed.stylesheets[curLi].media.len > u32(0) {
+                let mStr = a.sliceToStr(parsed.stylesheets[curLi].media)
+                if !cas.evalMediaAttr(&mStr, vpW, vpH, false) { continue }
+            }
+            let rawHref = a.sliceToStr(parsed.stylesheets[curLi].href)
+            let cssUrl = whatwg_url.resolveHref(&effUrl, &rawHref)
+            s.loadedCssUrls.put(cssUrl.clone(), true)
+            let cssNonce = if parsed.stylesheets[curLi].nodeId != dom.NONE_NODE {
+                match a.getAttrByName(parsed.stylesheets[curLi].nodeId, "nonce") { Some(v) { strings.trim(&v) } None { "" } }
+            } else { "" }
+            if hasCsp && !cspPol.allowsUrlWithNonce(security.CSP_STYLE_SRC, &cssUrl, &cssNonce) {
+                emitConsole(ev, LOG_SEC, "CSP blocked CSS " + cssUrl)
+                continue
+            }
+            let sriAttr = if parsed.stylesheets[curLi].nodeId != dom.NONE_NODE {
+                match a.getAttrByName(parsed.stylesheets[curLi].nodeId, "integrity") { Some(v) { strings.trim(&v) } None { "" } }
+            } else { "" }
+            let tCss0 = time.monotonicNs()
+            let startRel = float(tCss0 - loadStartNs) / 1000000.0f
+            match net.fetch(&cssUrl, &origin, filter.RES_STYLESHEET, "GET") {
+                Ok(cResp) {
+                    let durMs = float(time.monotonicNs() - tCss0) / 1000000.0f
+                    if cResp.blocked {
+                        localBlocked += 1
+                        let _ni = emitNetFetch(ev, &"GET", &cssUrl, &"CSS", &cResp, false, startRel, durMs, &"", "BLOCKED CSS " + cssUrl.clone())
+                        emitConsole(ev, LOG_SEC, "EasyList blocked CSS " + cssUrl)
+                    } else if cResp.roBody.len() > 0 {
+                        var sriOk = true
+                        if len(&sriAttr) > 0 {
+                            let rawCss = cResp.roBody.sliceCopy(0, cResp.roBody.len())
+                            match security.verifySri(&sriAttr, &rawCss) {
+                                Ok(_) {}
+                                Err(se) { sriOk = false; emitConsole(ev, LOG_SEC, "SRI blocked CSS " + cssUrl + ": " + se) }
+                            }
+                        }
+                        let _ni = emitNetFetch(ev, &"GET", &cssUrl, &"CSS", &cResp, false, startRel, durMs, &"", intToStr(cResp.status) + " CSS " + cssUrl.clone())
+                        if sriOk {
+                            let cTxt = cResp.roBody.strSlice(0, cResp.roBody.len())
+                            let cssBase = if len(cResp.finalUrl) > 0 { cResp.finalUrl.clone() } else { cssUrl.clone() }
+                            append(mut &sheets, css.parseStylesheet(&cTxt, css.ORIGIN_AUTHOR))
+                            append(mut &sheetBaseUrls, cssBase)
+                        }
+                    } else {
+                        let _ni = emitNetFetch(ev, &"GET", &cssUrl, &"CSS", &cResp, false, startRel, durMs, &"", "")
+                    }
+                }
+                Err(ce) {
+                    let durMs = float(time.monotonicNs() - tCss0) / 1000000.0f
+                    emitNetErr(ev, &"GET", &cssUrl, &"CSS", startRel, durMs, &ce)
+                }
+            }
+        }
+    }
+
+    let env = cas.MediaEnv{viewportW: vpW, viewportH: vpH, darkMode: false}
+    var scriptsExec = 0
+    var tabCasHits = 0
+    var deferScripts: []PendingAsset = []
+
+    // 3. Execute <script> elements by transferring the ALREADY-PARSED DomArena into WebRuntime!
+    if len(parsed.scriptNodes) > 0 {
+        match web_api.newWebRuntimeNetIpc(-1, &effUrl) {
+            Ok(rtVal) {
+                var rt = rtVal
+                rt.attachParsedDom(a, parsed.docId, parsed.htmlId, parsed.headId, parsed.bodyId, parsed.titleNodeId, &effUrl)
+                rt.setViewportScroll(vpW, vpH, 0.0f, 0.0f)
+                if hasCsp { rt.setCspHeader(&cspStr) }
+                let _initClk = rt.tickTimers(nowMs)
+                let preSt = cas.computeStylesWithUserSheet(rt.arenaMut(), &sheets, cachedCosmeticSheet(), env)
+                let preTree = layout.computeLayoutWithFonts(rt.arenaMut(), &preSt, vpW, vpH, resolveFontMetrics(&s.fontMetrics))
+                rt.setLayoutTree(preTree)
+
+                let prevBudget = rt.vm.saveTurnBudget()
+                let scriptBudgetNs = 2500000000
+                var scriptUsedNs = 0
+                rt.vm.maxOpsPerTurn = 10000000
+                var inlineScriptIdx = 0
+                for sci in 0..len(parsed.scriptNodes) {
+                    s.executedScripts.put(parsed.scriptNodes[sci], true)
+                    let remNs = scriptBudgetNs - scriptUsedNs
+                    if remNs <= 0 { break }
+                    rt.vm.turnDeadlineNs = if remNs < 1000000000 { remNs } else { 1000000000 }
+                    let sNode = parsed.scriptNodes[sci]
+                    if rt.arena().getAttrByName(sNode, "nomodule").isSome() { continue }
+                    let typeAttr = rt.arena().getAttrByName(sNode, "type")
+                    var skipType = false; var isModule = false; var isImportMap = false
+                    match &typeAttr {
+                        Some(tp) {
+                            let low = strings.toLowerAscii(tp)
+                            if low == "importmap" { isImportMap = true }
+                            else if low == "module" { isModule = true }
+                            else if len(low) > 0 && !strings.contains(&low, "javascript") { skipType = true }
+                        }
+                        None {}
+                    }
+                    if skipType { continue }
+                    if isImportMap {
+                        if rt.arena().getAttrByName(sNode, "src").isNone() {
+                            let imJson = rt.arena().textContent(sNode)
+                            if len(strings.trim(&imJson)) > 0 {
+                                match rt.registerImportMap(&imJson, &effUrl) {
+                                    Ok(_) {}
+                                    Err(ie) { emitConsole(ev, LOG_ERR, "[importmap err] " + ie) }
+                                }
+                            }
+                        }
+                        continue
+                    }
+                    match rt.arena().getAttrByName(sNode, "src") {
+                        Some(scHref) {
+                            let scUrl = whatwg_url.resolveHref(&effUrl, &scHref)
+                            let isDef = isModule || rt.arena().getAttr(sNode, dom.ATTR_DEFER).isSome() || rt.arena().getAttr(sNode, dom.ATTR_ASYNC).isSome()
+                            if isDef {
+                                if len(deferScripts) < MAX_TAB_DEFER_SCRIPTS {
+                                    append(mut &deferScripts, PendingAsset{
+                                        kind: ASSET_SCRIPT, url: scUrl, baseUrl: effUrl.clone(), nodeId: sNode,
+                                        family: "", targetW: 0, targetH: 0, inlineCode: "", isModule: isModule, boxY: 0.0f
+                                    })
+                                }
+                            } else if execExternalScript(net, mut &rt, sNode, &scUrl, isModule, false, &origin, loadStartNs, nowMs, nowMs, mut &scriptUsedNs, mut &localBlocked, ev) {
+                                scriptsExec += 1
+                            }
+                        }
+                        None {
+                            let inlineCode = rt.arena().textContent(sNode)
+                            if len(strings.trim(&inlineCode)) > 0 {
+                                if isModule {
+                                    if len(deferScripts) < MAX_TAB_DEFER_SCRIPTS {
+                                        append(mut &deferScripts, PendingAsset{
+                                            kind: ASSET_SCRIPT, url: "", baseUrl: effUrl.clone(), nodeId: sNode,
+                                            family: "", targetW: 0, targetH: 0, inlineCode: inlineCode, isModule: true, boxY: 0.0f
+                                        })
+                                    }
+                                } else {
+                                    inlineScriptIdx += 1
+                                    let bs = strToBytes(&inlineCode)
+                                    let nonceAttr = match rt.arena().getAttrByName(sNode, "nonce") { Some(v) { v } None { "" } }
+                                    if hasCsp && !rt.csp().allowsInlineScript(&bs, &nonceAttr) {
+                                        emitConsole(ev, LOG_SEC, "CSP blocked inline script #" + intToStr(inlineScriptIdx))
+                                    } else {
+                                        var evalOk = false; var evalErr = ""
+                                        let tEv0 = time.monotonicNs()
+                                        let loaned = loanNet(net, mut &rt)
+                                        rt.setCurrentScript(sNode)
+                                        match rt.evalScript(&bs, u16(0), false) { Ok(_) { evalOk = true } Err(je) { evalErr = je } }
+                                        rt.setCurrentScript(dom.NONE_NODE)
+                                        returnNet(net, mut &rt, loaned)
+                                        scriptUsedNs += time.monotonicNs() - tEv0
+                                        if evalOk { scriptsExec += 1 }
+                                        else { emitConsole(ev, LOG_ERR, "[js err] <inline #" + intToStr(inlineScriptIdx) + ">: " + evalErr) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let loanedPost = loanNet(net, mut &rt)
+                let _dm = rt.drainMicrotasks()
+                let _fo = rt.flushObservers()
+                returnNet(net, mut &rt, loanedPost)
+                rt.vm.restoreTurnBudget(prevBudget)
+                tabCasHits = rt.casHits
+                s.jsRuntimes = [rt]
+                syncCanvasAndConsole(s, ev)
+            }
+            Err(_) { s.staticDom = a }
+        }
+    } else {
+        s.staticDom = a
+    }
+
+    s.stylesheets = sheets
+    s.scriptsExecuted = scriptsExec
+    s.casHits = tabCasHits
+    s.title = truncTitle(&origin, 24)
+    if !net.hasBroker() { s.blockedTrackers += localBlocked }
+
+    // 4. Final style cascade & layout in place on the single live DomArena
+    s.recomputeStylesAndLayout(vpW, vpH, true)
+
+    // 5. Queue @font-face webfonts, preloads, deferred/module scripts, & prioritized <img> assets
+    let nFonts = queueFonts(s, &sheetBaseUrls, &effUrl)
+    let nPriority = queueImagesAndHints(s, &effUrl, vpW, vpH, true, mut &deferScripts)
+    let nDyn = scanDynamicAssets(s, vpW, vpH)
+    if nDyn > 0 && len(s.stylesheets) > len(sheetBaseUrls) {
+        s.recomputeStylesAndLayout(vpW, vpH, true)
+    }
+    s.loadingDone = s.pendingCount() == 0
+    if !progressiveLoading && !s.loadingDone {
+        let syncBudget = min(96, max(1, nFonts + nPriority + nDyn))
+        let _d = s.pumpProgressiveWork(net, ui, syncBudget, vpW, vpH, nowMs, ev)
+    }
+    if s.loadingDone {
+        if s.hasJs() { let _gc = s.jsRuntimes[0].gcCollect() }
+        let _ht = shm.adviseHeapTrim()
+    }
+    let _unusedM = method
+}
+
+/// Promotes below-the-fold lazy images near the current scroll window into `pendingAssets`.
+pub fn (s: mut &PageSession) promoteLazyImages(): int {
+    if len(s.lazyImages) == 0 { return 0 }
+    let thresholdY = s.scrollY + s.lastVpH * 1.5f
+    var anyReady = false
+    for i in 0..len(s.lazyImages) {
+        let it = &s.lazyImages[i]
+        if liveLazyBoxY(s, it.nodeId, it.boxY) <= thresholdY { anyReady = true; break }
+    }
+    if !anyReady { return 0 }
+    let minVisY = s.scrollY - 600.0f
+    var kept: []PendingAsset = []
+    var nearVis: []PendingAsset = []
+    var aboveVis: []PendingAsset = []
+    var promoted = 0
+    for i in 0..len(s.lazyImages) {
+        let curY = liveLazyBoxY(s, s.lazyImages[i].nodeId, s.lazyImages[i].boxY)
+        let item = replace(mut &s.lazyImages[i], emptyPendingAsset())
+        if curY <= thresholdY {
+            if curY >= minVisY { append(mut &nearVis, item) }
+            else { append(mut &aboveVis, item) }
+            promoted += 1
+        } else {
+            append(mut &kept, item)
+        }
+    }
+    appendPendingList(mut &s.pendingAssets, mut &nearVis)
+    appendPendingList(mut &s.pendingAssets, mut &aboveVis)
+    s.lazyImages = kept
+    if promoted > 0 { s.loadingDone = false }
+    return promoted
+}
+
+/// Drains up to `maxItems` queued webfonts, images, deferred/module scripts, or preloads.
+/// Operates IN PLACE on `s.jsRuntimes[0]` with ZERO arena swaps!
+pub fn (s: mut &PageSession) pumpProgressiveWork(
+    net: mut &net_client.NetClient, ui: mut &lexui.Ui,
+    maxItems: int, vpW: float, vpH: float, nowMs: int, ev: mut &PageEvents
+): int {
+    if maxItems <= 0 { return 0 }
+    let _prom = s.promoteLazyImages()
+    if s.pendingCount() == 0 {
+        s.loadingDone = true
+        return 0
+    }
+    let origin = s.origin.clone()
+    var processed = 0
+    var fetchedBudget = 0
+    var needRelayout = false
+    var needStyleRelayout = false
+    var localBlocked = 0
+
+    while s.pendingAssetHead < len(s.pendingAssets) && fetchedBudget < maxItems {
+        let idx = s.pendingAssetHead
+        s.pendingAssetHead += 1
+        let itemKind = s.pendingAssets[idx].kind
+        let itemUrl = s.pendingAssets[idx].url.clone()
+        let itemBase = s.pendingAssets[idx].baseUrl.clone()
+        let itemNodeId = s.pendingAssets[idx].nodeId
+        let itemFam = s.pendingAssets[idx].family.clone()
+        let itemW = s.pendingAssets[idx].targetW
+        let itemH = s.pendingAssets[idx].targetH
+        let itemCode = s.pendingAssets[idx].inlineCode.clone()
+        let itemIsMod = s.pendingAssets[idx].isModule
+
+        if itemKind == ASSET_FONT {
+            if s.fontsUploaded >= MAX_TAB_WEBFONTS { continue }
+            let famKey = strings.toLowerAscii(&itemFam)
+            if s.paintState.fontMap.has(&famKey) { continue }
+            fetchedBudget += 1; processed += 1
+            let t0 = time.monotonicNs()
+            let startRel = relMs(s.pageLoadStartMs, nowMs)
+            match net.fetch(&itemUrl, &origin, filter.RES_FONT, "GET") {
+                Ok(fResp) {
+                    let durMs = float(time.monotonicNs() - t0) / 1000000.0f
+                    if fResp.blocked {
+                        localBlocked += 1
+                        let _ni = emitNetFetch(ev, &"GET", &itemUrl, &"FONT", &fResp, false, startRel, durMs, &"", "BLOCKED FONT " + itemUrl.clone())
+                        emitConsole(ev, LOG_SEC, "Blocked font " + itemUrl)
+                    } else if fResp.roBody.len() > 0 {
+                        let _ni = emitNetFetch(ev, &"GET", &itemUrl, &"FONT", &fResp, false, startRel, durMs, &"", intToStr(fResp.status) + " FONT " + itemUrl.clone())
+                        let rawBytes = fResp.roBody.sliceCopy(0, fResp.roBody.len())
+                        match media_codecs.unpackWebFont(&rawBytes) {
+                            Ok(ttfBytes) {
+                                let fid = s.paintState.registerFont(ui, &itemFam, &ttfBytes)
+                                var fm = match replace(mut &s.fontMetrics, None) {
+                                    Some(existing) { existing }
+                                    None { layout.newFontMetricsTable() }
+                                }
+                                let okTtf = fm.registerTtf(&itemFam, &ttfBytes)
+                                if okTtf { needRelayout = true }
+                                if okTtf || len(fm.customTables) > 0 { s.fontMetrics = Some(fm) }
+                                if fid > 0 {
+                                    s.fontsUploaded += 1
+                                    emitConsole(ev, LOG_INFO, "[font] " + itemFam.clone() + " -> id=" + intToStr(fid) + " (" + intToStr(len(ttfBytes)) + " B TTF)")
+                                }
+                            }
+                            Err(fe) { emitConsole(ev, LOG_WARN, "[font err] " + itemFam.clone() + ": " + fe) }
+                        }
+                    } else {
+                        let _ni = emitNetFetch(ev, &"GET", &itemUrl, &"FONT", &fResp, false, startRel, durMs, &"", "")
+                    }
+                }
+                Err(fe) {
+                    let durMs = float(time.monotonicNs() - t0) / 1000000.0f
+                    emitNetErr(ev, &"GET", &itemUrl, &"FONT", startRel, durMs, &fe)
+                }
+            }
+        } else if itemKind == ASSET_IMG {
+            var hitCached = false
+            var cW = 0; var cH = 0; var cRgba: []byte = []; var cSvg = ""
+            match s.seenImgCache.find(&itemUrl) {
+                Some(cached) {
+                    hitCached = true
+                    if cached.ok {
+                        cW = cached.w; cH = cached.h
+                        if len(&cached.svgXml) > 0 { cSvg = cached.svgXml.clone() }
+                        else if len(cached.rgba) > 0 { cRgba = cloneBytes(&cached.rgba) }
+                    }
+                }
+                None {}
+            }
+            if hitCached {
+                if len(&cSvg) > 0 {
+                    let sz = s.paintState.registerImgSvg(itemNodeId, &cSvg)
+                    if sz.w > 0.0f && sz.h > 0.0f {
+                        s.arenaMut().setImgIntrinsicSize(itemNodeId, int(sz.w + 0.5f), int(sz.h + 0.5f))
+                        needRelayout = true
+                    }
+                    processed += 1
+                } else if cW > 0 && len(cRgba) > 0 {
+                    s.paintState.registerImageRgba(itemNodeId, cW, cH, cRgba)
+                    processed += 1
+                }
+                continue
+            }
+            if s.uniqueImgsFetched >= MAX_UNIQUE_TAB_IMAGES { continue }
+            s.uniqueImgsFetched += 1
+            fetchedBudget += 1; processed += 1
+            var entry = CachedRgbaImg{ok: false, w: 0, h: 0, rgba: [], svgXml: ""}
+            let t0 = time.monotonicNs()
+            let startRel = relMs(s.pageLoadStartMs, nowMs)
+            match net.fetch(&itemUrl, &origin, filter.RES_IMAGE, "GET") {
+                Ok(iResp) {
+                    let durMs = float(time.monotonicNs() - t0) / 1000000.0f
+                    if iResp.blocked {
+                        localBlocked += 1
+                        let _ni = emitNetFetch(ev, &"GET", &itemUrl, &"IMG", &iResp, false, startRel, durMs, &"", "BLOCKED IMG " + itemUrl.clone())
+                        emitConsole(ev, LOG_SEC, "Blocked image " + itemUrl)
+                    } else if iResp.roBody.len() > 0 {
+                        let _ni = emitNetFetch(ev, &"GET", &itemUrl, &"IMG", &iResp, false, startRel, durMs, &"", intToStr(iResp.status) + " IMG " + itemUrl.clone())
+                        let rawBytes = iResp.roBody.sliceCopy(0, iResp.roBody.len())
+                        entry = applyFetchedImg(s, itemNodeId, &itemUrl, &iResp.contentType, &rawBytes, itemW, itemH, mut &needRelayout)
+                    } else {
+                        let _ni = emitNetFetch(ev, &"GET", &itemUrl, &"IMG", &iResp, false, startRel, durMs, &"", "")
+                    }
+                }
+                Err(ie) {
+                    let durMs = float(time.monotonicNs() - t0) / 1000000.0f
+                    emitNetErr(ev, &"GET", &itemUrl, &"IMG", startRel, durMs, &ie)
+                }
+            }
+            let entryOk = entry.ok
+            let entryBytes = len(entry.rgba) + len(&entry.svgXml)
+            if len(&entry.svgXml) <= MAX_SVG_CACHE_BYTES && s.seenImgCacheBytes + entryBytes <= MAX_IMG_CACHE_BYTES {
+                s.seenImgCacheBytes += entryBytes
+                s.seenImgCache.put(itemUrl.clone(), entry)
+            }
+            if entryOk && itemNodeId != dom.NONE_NODE && s.hasJs() {
+                var imgLoadMut = false
+                {
+                    let rt = mut &s.jsRuntimes[0]
+                    let db0 = rt.arena().dirtyGen
+                    let loanedImg = loanNet(net, rt)
+                    let _er = rt.dispatchSimpleEvent(itemNodeId, &"load", false)
+                    returnNet(net, rt, loanedImg)
+                    imgLoadMut = rt.arena().dirtyGen != db0 || rt.takeStylesDirty()
+                }
+                if imgLoadMut { needStyleRelayout = true }
+            }
+            if !entryOk && itemNodeId != dom.NONE_NODE && int(itemNodeId) < len(s.arena().nodes) {
+                let cands = collectImgFallbackUrls(s.arena(), itemNodeId, s.lastVpW, s.lastVpH)
+                var tried = 0
+                for ci in 0..len(cands) {
+                    if tried >= 6 { break }
+                    let candAbs = whatwg_url.resolveHref(&itemBase, &cands[ci])
+                    if candAbs == itemUrl || s.seenImgCache.has(&candAbs) { continue }
+                    tried += 1
+                    var matched = false
+                    match net.fetch(&candAbs, &origin, filter.RES_IMAGE, "GET") {
+                        Ok(fResp) {
+                            if !fResp.blocked && fResp.roBody.len() > 0 {
+                                let rawB = fResp.roBody.sliceCopy(0, fResp.roBody.len())
+                                let okE = applyFetchedImg(s, itemNodeId, &candAbs, &fResp.contentType, &rawB, itemW, itemH, mut &needRelayout)
+                                if okE.ok {
+                                    let fbBytes = len(okE.rgba) + len(&okE.svgXml)
+                                    if len(&okE.svgXml) <= MAX_SVG_CACHE_BYTES && s.seenImgCacheBytes + fbBytes <= MAX_IMG_CACHE_BYTES {
+                                        s.seenImgCacheBytes += fbBytes
+                                        s.seenImgCache.put(candAbs.clone(), okE)
+                                    }
+                                    matched = true
+                                }
+                            }
+                        }
+                        Err(_) {}
+                    }
+                    if matched { break }
+                    s.seenImgCache.put(candAbs, CachedRgbaImg{ok: false, w: 0, h: 0, rgba: [], svgXml: ""})
+                }
+            }
+        } else if itemKind == ASSET_SCRIPT || itemKind == ASSET_DYN_SCRIPT {
+            let itemIsDyn = itemKind == ASSET_DYN_SCRIPT
+            fetchedBudget += 1; processed += 1
+            if len(&itemUrl) > 0 || (itemIsMod && len(&itemCode) > 0) {
+                let remNs = MAX_DEFER_SCRIPT_BUDGET_NS - s.deferScriptUsedNs
+                if remNs <= 0 { continue }
+                if s.ensureJsRuntime(nowMs) {
+                    var dirtyBefore = u32(0)
+                    var dirtyAfter = u32(0)
+                    var stylesMut = false
+                    var usedNs = 0
+                    var execInc = 0
+                    var execOk = false
+                    var casAfter = s.casHits
+                    let loadMs = s.pageLoadStartMs
+                    let svw = s.lastVpW
+                    let svh = s.lastVpH
+                    let scY = s.scrollY
+                    let curLt = replace(mut &s.layoutTree, layout.newEmptyLayoutTree(svw, svh))
+                    var retLt: Option[layout.LayoutTree] = None
+                    {
+                        let rt = mut &s.jsRuntimes[0]
+                        rt.setViewportScroll(svw, svh, 0.0f, scY)
+                        let _oldLt = rt.swapLayoutTree(curLt)
+                        dirtyBefore = rt.arena().dirtyGen
+                        let _sd0 = rt.takeStylesDirty()
+                        let prevBudget = rt.vm.saveTurnBudget()
+                        rt.vm.setTurnBudget(20000000, if remNs < 1500000000 { remNs } else { 1500000000 })
+                        if len(&itemUrl) > 0 {
+                            if execExternalScript(net, rt, itemNodeId, &itemUrl, itemIsMod, itemIsDyn, &origin, 0, loadMs, nowMs, mut &usedNs, mut &localBlocked, ev) {
+                                execInc = 1
+                                execOk = true
+                            }
+                        } else {
+                            let bs = strToBytes(&itemCode)
+                            let tEv0 = time.monotonicNs()
+                            let loaned = loanNet(net, rt)
+                            rt.setCurrentScript(dom.NONE_NODE)
+                            let mr = rt.evalModule(&bs, u16(0), false, &itemBase, false)
+                            returnNet(net, rt, loaned)
+                            usedNs += time.monotonicNs() - tEv0
+                            match mr {
+                                Ok(_) { execInc = 1; execOk = true }
+                                Err(je) { emitConsole(ev, LOG_ERR, "[js err] <module>: " + je) }
+                            }
+                        }
+                        if itemNodeId != dom.NONE_NODE && len(&itemUrl) > 0 {
+                            let evName = if execOk { "load" } else { "error" }
+                            let loanedEv = loanNet(net, rt)
+                            let _er = rt.dispatchSimpleEvent(itemNodeId, &evName, false)
+                            returnNet(net, rt, loanedEv)
+                        }
+                        let loanedP = loanNet(net, rt)
+                        let _dm = rt.drainMicrotasks(); let _fo = rt.flushObservers()
+                        returnNet(net, rt, loanedP)
+                        rt.vm.restoreTurnBudget(prevBudget)
+                        casAfter = rt.casHits
+                        dirtyAfter = rt.arena().dirtyGen
+                        stylesMut = rt.takeStylesDirty()
+                        retLt = rt.swapLayoutTree(layout.newEmptyLayoutTree(svw, svh))
+                    }
+                    s.scriptsExecuted += execInc
+                    s.deferScriptUsedNs += usedNs
+                    s.casHits = casAfter
+                    match retLt { Some(lt) { s.layoutTree = lt } None {} }
+                    syncCanvasAndConsole(s, ev)
+                    if dirtyAfter != dirtyBefore || stylesMut {
+                        needStyleRelayout = true
+                        let _sd = scanDynamicAssets(s, vpW, vpH)
+                    }
+                }
+            } else if len(itemCode) > 0 {
+                let _ev = s.evalJs(net, &itemCode, vpW, vpH, nowMs, ev)
+                let _sd = scanDynamicAssets(s, vpW, vpH)
+            }
+        } else if itemKind == ASSET_SVG_SPRITE {
+            fetchedBudget += 1; processed += 1
+            let t0 = time.monotonicNs()
+            let startRel = relMs(s.pageLoadStartMs, nowMs)
+            match net.fetch(&itemUrl, &origin, filter.RES_IMAGE, "GET") {
+                Ok(spResp) {
+                    let durMs = float(time.monotonicNs() - t0) / 1000000.0f
+                    if spResp.blocked {
+                        localBlocked += 1
+                        let _ni = emitNetFetch(ev, &"GET", &itemUrl, &"SVG", &spResp, false, startRel, durMs, &"", "BLOCKED SVG " + itemUrl.clone())
+                    } else if spResp.roBody.len() > 0 {
+                        let _ni = emitNetFetch(ev, &"GET", &itemUrl, &"SVG", &spResp, false, startRel, durMs, &"", intToStr(spResp.status) + " SVG " + itemUrl.clone())
+                        let spXml = spResp.roBody.strSlice(0, spResp.roBody.len())
+                        let _okSp = s.paintState.registerSvgSpriteXml(&itemUrl, &spXml)
+                    }
+                }
+                Err(se) {
+                    let durMs = float(time.monotonicNs() - t0) / 1000000.0f
+                    emitNetErr(ev, &"GET", &itemUrl, &"SVG", startRel, durMs, &se)
+                }
+            }
+        } else if itemKind == ASSET_CSS {
+            fetchedBudget += 1; processed += 1
+            let t0 = time.monotonicNs()
+            let startRel = relMs(s.pageLoadStartMs, nowMs)
+            var cssOk = false
+            match net.fetch(&itemUrl, &origin, filter.RES_STYLESHEET, "GET") {
+                Ok(cResp) {
+                    let durMs = float(time.monotonicNs() - t0) / 1000000.0f
+                    if cResp.blocked {
+                        localBlocked += 1
+                        let _ni = emitNetFetch(ev, &"GET", &itemUrl, &"CSS", &cResp, false, startRel, durMs, &"", "BLOCKED CSS " + itemUrl.clone())
+                    } else if cResp.roBody.len() > 0 {
+                        let _ni = emitNetFetch(ev, &"GET", &itemUrl, &"CSS", &cResp, false, startRel, durMs, &"", intToStr(cResp.status) + " CSS " + itemUrl.clone())
+                        let cTxt = cResp.roBody.strSlice(0, cResp.roBody.len())
+                        append(mut &s.stylesheets, css.parseStylesheet(&cTxt, css.ORIGIN_AUTHOR))
+                        needStyleRelayout = true
+                        cssOk = true
+                    } else {
+                        let _ni = emitNetFetch(ev, &"GET", &itemUrl, &"CSS", &cResp, false, startRel, durMs, &"", "")
+                    }
+                }
+                Err(ce) {
+                    let durMs = float(time.monotonicNs() - t0) / 1000000.0f
+                    emitNetErr(ev, &"GET", &itemUrl, &"CSS", startRel, durMs, &ce)
+                }
+            }
+            if s.hasJs() && itemNodeId != dom.NONE_NODE {
+                let evName = if cssOk { "load" } else { "error" }
+                var dynMut = false
+                {
+                    let rt = mut &s.jsRuntimes[0]
+                    let db0 = rt.arena().dirtyGen
+                    let loanedC = loanNet(net, rt)
+                    let _er = rt.dispatchSimpleEvent(itemNodeId, &evName, false)
+                    returnNet(net, rt, loanedC)
+                    dynMut = rt.arena().dirtyGen != db0
+                }
+                syncCanvasAndConsole(s, ev)
+                if dynMut {
+                    needStyleRelayout = true
+                    let _sd = scanDynamicAssets(s, vpW, vpH)
+                }
+            }
+        } else if itemKind == ASSET_PRELOAD {
+            fetchedBudget += 1; processed += 1
+            let resType = if itemW > 0 { itemW } else { filter.RES_OTHER }
+            let t0 = time.monotonicNs()
+            let startRel = relMs(s.pageLoadStartMs, nowMs)
+            match net.fetch(&itemUrl, &origin, resType, "GET") {
+                Ok(pResp) {
+                    if pResp.blocked { localBlocked += 1 }
+                    let durMs = float(time.monotonicNs() - t0) / 1000000.0f
+                    let note = if pResp.blocked { "EasyList blocked" } else { "as=" + itemFam }
+                    let _ni = emitNetFetch(ev, &"GET", &itemUrl, &"PRELOAD", &pResp, false, startRel, durMs, &note, "")
+                }
+                Err(_) {}
+            }
+        }
+    }
+
+    if !net.hasBroker() { s.blockedTrackers += localBlocked }
+    if needStyleRelayout {
+        s.recomputeStylesAndLayout(vpW, vpH, true)
+        let _sdPost = scanDynamicAssets(s, vpW, vpH)
+    } else if needRelayout {
+        s.recomputeStylesAndLayout(vpW, vpH, false)
+        let _sdPost = scanDynamicAssets(s, vpW, vpH)
+    }
+    if s.pendingAssetHead >= len(s.pendingAssets) && s.hasJs() && !s.domContentLoadedFired {
+        s.domContentLoadedFired = true
+        let scYD = s.scrollY
+        let curLtD = replace(mut &s.layoutTree, layout.newEmptyLayoutTree(vpW, vpH))
+        var retLtD: Option[layout.LayoutTree] = None
+        var dclMut = false
+        {
+            let rt = mut &s.jsRuntimes[0]
+            rt.setViewportScroll(vpW, vpH, 0.0f, scYD)
+            let _oldLtD = rt.swapLayoutTree(curLtD)
+            let db0 = rt.arena().dirtyGen
+            let loanedD = loanNet(net, rt)
+            match rt.dispatchSimpleEvent(dom.NONE_NODE, &"DOMContentLoaded", true) {
+                Ok(_) {}
+                Err(de) { emitConsole(ev, LOG_ERR, "[DOMContentLoaded err] " + de) }
+            }
+            match rt.dispatchSimpleEvent(dom.NONE_NODE, &"load", false) {
+                Ok(_) {}
+                Err(le) { emitConsole(ev, LOG_ERR, "[load err] " + le) }
+            }
+            returnNet(net, rt, loanedD)
+            dclMut = rt.arena().dirtyGen != db0 || rt.takeStylesDirty()
+            retLtD = rt.swapLayoutTree(layout.newEmptyLayoutTree(vpW, vpH))
+        }
+        match retLtD { Some(lt) { s.layoutTree = lt } None {} }
+        syncCanvasAndConsole(s, ev)
+        let dclAdded = scanDynamicAssets(s, vpW, vpH)
+        if dclMut || dclAdded > 0 {
+            s.recomputeStylesAndLayout(vpW, vpH, true)
+        }
+    }
+    if s.hasJs() && s.pendingAssetHead >= len(s.pendingAssets) {
+        let _io = s.syncIntersections(net, vpW, vpH, ev)
+    }
+    if s.pendingAssetHead >= len(s.pendingAssets) {
+        s.pendingAssets = []
+        s.pendingAssetHead = 0
+        s.seenImgCache = newFastMap[str, CachedRgbaImg]()
+        s.seenImgCacheBytes = 0
+        s.loadingDone = true
+        if s.hasJs() { let _gc = s.jsRuntimes[0].gcCollect() }
+        let _ht = shm.adviseHeapTrim()
+    }
+    return processed
+}
+
+/// Dispatches a viewport `scroll` event + re-evaluates active IntersectionObservers after `scrollY` changes.
+pub fn (s: mut &PageSession) notifyScroll(
+    net: mut &net_client.NetClient, vpW: float, vpH: float, ev: mut &PageEvents
+): int {
+    if !s.hasJs() { return 0 }
+    let svw = if vpW > 0.0f { vpW } else { s.lastVpW }
+    let svh = if vpH > 0.0f { vpH } else { s.lastVpH }
+    let scY = s.scrollY
+    let curLt = replace(mut &s.layoutTree, layout.newEmptyLayoutTree(svw, svh))
+    var retLt: Option[layout.LayoutTree] = None
+    var scrollMut = false
+    {
+        let rt = mut &s.jsRuntimes[0]
+        rt.setViewportScroll(svw, svh, 0.0f, scY)
+        let _oldLt = rt.swapLayoutTree(curLt)
+        let db0 = rt.arena().dirtyGen
+        let _sd0 = rt.takeStylesDirty()
+        let loaned = loanNet(net, rt)
+        let prevBudget = rt.vm.saveTurnBudget()
+        rt.vm.setTurnBudget(20000000, 1500000000)
+        let _sr = rt.dispatchSimpleEvent(dom.NONE_NODE, &"scroll", true)
+        rt.vm.restoreTurnBudget(prevBudget)
+        returnNet(net, rt, loaned)
+        scrollMut = rt.arena().dirtyGen != db0 || rt.takeStylesDirty()
+        retLt = rt.swapLayoutTree(layout.newEmptyLayoutTree(svw, svh))
+    }
+    match retLt { Some(lt) { s.layoutTree = lt } None {} }
+    syncCanvasAndConsole(s, ev)
+    if scrollMut {
+        let _sd = scanDynamicAssets(s, svw, svh)
+        s.recomputeStylesAndLayout(svw, svh, true)
+    }
+    return s.syncIntersections(net, svw, svh, ev)
+}
+
+/// Evaluates active IntersectionObservers against the current scroll viewport and
+/// recomputes styles/layout + scans dynamic assets if any observer callback mutated the DOM.
+pub fn (s: mut &PageSession) syncIntersections(
+    net: mut &net_client.NetClient, vpW: float, vpH: float, ev: mut &PageEvents
+): int {
+    if !s.hasJs() { return 0 }
+    var totalFired = 0
+    for _pass in 0..3 {
+        let svw = if vpW > 0.0f { vpW } else { s.lastVpW }
+        let svh = if vpH > 0.0f { vpH } else { s.lastVpH }
+        let scY = s.scrollY
+        let curLt = replace(mut &s.layoutTree, layout.newEmptyLayoutTree(svw, svh))
+        var retLt: Option[layout.LayoutTree] = None
+        var fired = 0
+        var mutated = false
+        {
+            let rt = mut &s.jsRuntimes[0]
+            let _oldLt = rt.swapLayoutTree(curLt)
+            let db0 = rt.arena().dirtyGen
+            let _sd0 = rt.takeStylesDirty()
+            let loaned = loanNet(net, rt)
+            let prevBudget = rt.vm.saveTurnBudget()
+            rt.vm.setTurnBudget(20000000, 1500000000)
+            fired = rt.updateIntersections(scY, svw, svh)
+            rt.vm.restoreTurnBudget(prevBudget)
+            returnNet(net, rt, loaned)
+            mutated = rt.arena().dirtyGen != db0 || rt.takeStylesDirty()
+            retLt = rt.swapLayoutTree(layout.newEmptyLayoutTree(svw, svh))
+        }
+        match retLt { Some(lt) { s.layoutTree = lt } None {} }
+        syncCanvasAndConsole(s, ev)
+        if fired > 0 { totalFired += fired }
+        if mutated {
+            let _sd = scanDynamicAssets(s, svw, svh)
+            s.recomputeStylesAndLayout(svw, svh, true)
+        }
+        if fired == 0 { break }
+    }
+    return totalFired
+}
+
+/// Evaluates JS code (e.g. DevTools REPL) IN PLACE on `s.jsRuntimes[0]` with zero arena swaps.
+pub fn (s: mut &PageSession) evalJs(
+    net: mut &net_client.NetClient, code: &str, vpW: float, vpH: float, nowMs: int, ev: mut &PageEvents
+): Result[str, str] {
+    if !s.ensureJsRuntime(nowMs) { return Err("failed to create JS runtime") }
+    var outRes: Result[str, str] = Ok("")
+    var mutated = false
+    let scYE = s.scrollY
+    let curLt = replace(mut &s.layoutTree, layout.newEmptyLayoutTree(vpW, vpH))
+    var retLt: Option[layout.LayoutTree] = None
+    {
+        let rt = mut &s.jsRuntimes[0]
+        rt.setViewportScroll(vpW, vpH, 0.0f, scYE)
+        let _oldLt = rt.swapLayoutTree(curLt)
+        let dirtyBefore = rt.arena().dirtyGen
+        let _sd0 = rt.takeStylesDirty()
+        let loaned = loanNet(net, rt)
+        let prevBudget = rt.vm.saveTurnBudget()
+        rt.vm.setTurnBudget(20000000, 1500000000)
+        match rt.evalStr(code) {
+            Ok(v) {
+                let _dm = rt.drainMicrotasks()
+                let _fo = rt.flushObservers()
+                let _dm2 = rt.drainMicrotasks()
+                outRes = Ok(rt.vm.valToStr(v))
+            }
+            Err(e) { outRes = Err(e) }
+        }
+        rt.vm.restoreTurnBudget(prevBudget)
+        returnNet(net, rt, loaned)
+        let dirtyAfter = rt.arena().dirtyGen
+        let stylesMut = rt.takeStylesDirty()
+        let foc = rt.focusedNodeId()
+        rt.arenaMut().focusedNodeId = foc
+        mutated = dirtyAfter != dirtyBefore || stylesMut
+        retLt = rt.swapLayoutTree(layout.newEmptyLayoutTree(vpW, vpH))
+    }
+    match retLt { Some(lt) { s.layoutTree = lt } None {} }
+    syncCanvasAndConsole(s, ev)
+    if mutated {
+        let _sd = scanDynamicAssets(s, vpW, vpH)
+        s.recomputeStylesAndLayout(vpW, vpH, true)
+    }
+    return outRes
+}
+
+/// Dispatches a DOM click event IN PLACE on `s.jsRuntimes[0]` with zero arena swaps.
+pub fn (s: mut &PageSession) dispatchClick(
+    net: mut &net_client.NetClient, nodeId: u32, vpW: float, vpH: float, ev: mut &PageEvents
+): bool {
+    if len(s.jsRuntimes) == 0 { return false }
+    var mutated = false
+    {
+        let rt = mut &s.jsRuntimes[0]
+        let dirtyBefore = rt.arena().dirtyGen
+        let focusBefore = rt.focusedNodeId()
+        let _sd0 = rt.takeStylesDirty()
+        let loaned = loanNet(net, rt)
+        match rt.dispatchClick(nodeId) {
+            Ok(_) {}
+            Err(e) { emitConsole(ev, LOG_ERR, "[click err] " + e) }
+        }
+        let _dm = rt.drainMicrotasks()
+        let _fo = rt.flushObservers()
+        returnNet(net, rt, loaned)
+        let dirtyAfter = rt.arena().dirtyGen
+        let focusAfter = rt.focusedNodeId()
+        let stylesMut = rt.takeStylesDirty()
+        rt.arenaMut().focusedNodeId = focusAfter
+        mutated = dirtyAfter != dirtyBefore || focusAfter != focusBefore || stylesMut
+    }
+    syncCanvasAndConsole(s, ev)
+    if mutated { s.recomputeStylesAndLayout(vpW, vpH, true) }
+    return mutated
+}
+
+/// Dispatches a DOM `submit` event IN PLACE on `s.jsRuntimes[0]`. Returns true if NOT prevented.
+pub fn (s: mut &PageSession) dispatchSubmit(
+    net: mut &net_client.NetClient, formNodeId: u32, vpW: float, vpH: float, ev: mut &PageEvents
+): bool {
+    if len(s.jsRuntimes) == 0 { return true }
+    var notPrevented = true
+    var mutated = false
+    {
+        let rt = mut &s.jsRuntimes[0]
+        let dirtyBefore = rt.arena().dirtyGen
+        let _sd0 = rt.takeStylesDirty()
+        let loaned = loanNet(net, rt)
+        match rt.dispatchSubmit(formNodeId) {
+            Ok(ok) { notPrevented = ok }
+            Err(e) { emitConsole(ev, LOG_ERR, "[submit err] " + e) }
+        }
+        let _dm = rt.drainMicrotasks()
+        let _fo = rt.flushObservers()
+        returnNet(net, rt, loaned)
+        let dirtyAfter = rt.arena().dirtyGen
+        let stylesMut = rt.takeStylesDirty()
+        mutated = dirtyAfter != dirtyBefore || stylesMut
+    }
+    syncCanvasAndConsole(s, ev)
+    if mutated { s.recomputeStylesAndLayout(vpW, vpH, true) }
+    return notPrevented
+}
+
+/// Fires due JS timers/rAF IN PLACE on `s.jsRuntimes[0]` with zero arena swaps.
+pub fn (s: mut &PageSession) tickTimers(
+    net: mut &net_client.NetClient, nowMs: int, vpW: float, vpH: float, ev: mut &PageEvents
+): int {
+    if len(s.jsRuntimes) == 0 { return 0 }
+    var hasDue = false
+    match s.jsRuntimes[0].nextTimerDeadlineMs() {
+        Some(due) { if due <= nowMs { hasDue = true } }
+        None {}
+    }
+    if !hasDue { return 0 }
+    var fired = 0
+    var mutated = false
+    let inBootWindow = s.pageLoadStartMs > 0 && nowMs - s.pageLoadStartMs < 30000
+    let remBootNs = MAX_BOOT_TIMER_BUDGET_NS - s.bootTimerUsedNs
+    let useBootBudget = inBootWindow && remBootNs > 50000000
+    var bootDelta = 0
+    let scYT = s.scrollY
+    let curLtT = replace(mut &s.layoutTree, layout.newEmptyLayoutTree(vpW, vpH))
+    var retLtT: Option[layout.LayoutTree] = None
+    {
+        let rt = mut &s.jsRuntimes[0]
+        rt.setViewportScroll(vpW, vpH, 0.0f, scYT)
+        let _oldLtT = rt.swapLayoutTree(curLtT)
+        let dirtyBefore = rt.arena().dirtyGen
+        let _sd0 = rt.takeStylesDirty()
+        let loaned = loanNet(net, rt)
+        let prevBudget = rt.vm.saveTurnBudget()
+        if useBootBudget {
+            rt.vm.setTurnBudget(20000000, if remBootNs < 1200000000 { remBootNs } else { 1200000000 })
+        }
+        let tickT0 = time.monotonicNs()
+        match rt.tickTimers(nowMs) {
+            Ok(n) { fired = n }
+            Err(e) { emitConsole(ev, LOG_ERR, "[timer err] " + e) }
+        }
+        let _dm = rt.drainMicrotasks()
+        let _fo = rt.flushObservers()
+        let _dm2 = rt.drainMicrotasks()
+        if useBootBudget { bootDelta = max(0, time.monotonicNs() - tickT0) }
+        rt.vm.restoreTurnBudget(prevBudget)
+        returnNet(net, rt, loaned)
+        let dirtyAfter = rt.arena().dirtyGen
+        let stylesMut = rt.takeStylesDirty()
+        mutated = dirtyAfter != dirtyBefore || stylesMut
+        retLtT = rt.swapLayoutTree(layout.newEmptyLayoutTree(vpW, vpH))
+    }
+    match retLtT { Some(lt) { s.layoutTree = lt } None {} }
+    if useBootBudget { s.bootTimerUsedNs += bootDelta }
+    syncCanvasAndConsole(s, ev)
+    if mutated {
+        let _sd = scanDynamicAssets(s, vpW, vpH)
+        s.recomputeStylesAndLayout(vpW, vpH, true)
+    }
+    if fired > 0 {
+        let idleAfter = match s.nextTimerDeadlineMs() { Some(d) { d > nowMs + 500 } None { true } }
+        if idleAfter { let _ht = shm.adviseHeapTrim() }
+    }
+    return fired
+}
+
+/// Trims background document memory IN PLACE (paint caches, JS heap, LayoutTree, optional StyleTable,
+/// asset queues/caches, glibc heap trim, background QoS).
+pub fn (s: mut &PageSession) trimForBackground(ui: mut &lexui.Ui, dropStyles: bool) {
+    let savedFontMap = replace(mut &s.paintState.fontMap, newFastMap[str, int]())
+    let savedCanvasCmds = replace(mut &s.paintState.canvasCmds, newFastMap[u32, []byte]())
+    paint.purgePaintCaches(ui, mut &s.paintState)
+    s.paintState.fontMap = savedFontMap
+    s.paintState.canvasCmds = savedCanvasCmds
+    if len(s.jsRuntimes) > 0 {
+        let _gc = s.jsRuntimes[0].trimForBackground()
+        s.jsRuntimes[0].setLayoutTree(layout.newEmptyLayoutTree(s.lastVpW, s.lastVpH))
+    } else {
+        s.staticDom.adviseDontNeed()
+    }
+    s.layoutTree = layout.newEmptyLayoutTree(s.lastVpW, s.lastVpH)
+    if dropStyles { s.styles = cas.newStyleTable() }
+    s.pendingAssets = []
+    s.pendingAssetHead = 0
+    s.lazyImages = []
+    s.seenImgCache = newFastMap[str, CachedRgbaImg]()
+    s.seenImgCacheBytes = 0
+    s.uniqueImgsFetched = 0
+    s.loadedSpriteUrls = newFastMap[str, bool]()
+    s.fetchedImgUrls = newFastMap[u32, str]()
+    s.loadingDone = true
+    s.needsRelayout = true
+    s.trimmedForBg = true
+    let _ht = shm.adviseHeapTrim()
+    let _qos = sandbox.setBackgroundQoS()
+}
+
+/// Restores layout, visible + lazy images, and external SVG sprites after `trimForBackground`.
+/// Preserves existing DOM, stylesheets, JS runtime, fonts, and canvas commands.
+pub fn (s: mut &PageSession) restoreFromBackground(vpW: float, vpH: float, recomputeStyles: bool) {
+    s.recomputeStylesAndLayout(vpW, vpH, recomputeStyles)
+    s.pendingAssets = []
+    s.pendingAssetHead = 0
+    s.lazyImages = []
+    s.uniqueImgsFetched = 0
+    s.loadedSpriteUrls = newFastMap[str, bool]()
+    s.fetchedImgUrls = newFastMap[u32, str]()
+    let effUrl = s.url.clone()
+    var noScripts: []PendingAsset = []
+    let _q = queueImagesAndHints(s, &effUrl, vpW, vpH, false, mut &noScripts)
+    let _prom = s.promoteLazyImages()
+    s.loadingDone = s.pendingCount() == 0
+}

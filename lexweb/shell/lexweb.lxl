@@ -1,0 +1,331 @@
+// lexweb: Native multi-process LexWeb Browser binary built on LexUI + shell_ui.
+// Connects to `lexui-host` via launch_linux (Linux Vulkan/Wayland/X11) or runs
+// deterministically with `--headless`. Pure event-driven main loop guarantees
+// 0 quiescent wakeups/sec when idle.
+
+import "fs"
+import "math"
+import "os"
+import "proc"
+import "strings"
+import "time"
+import "../../lexui/client/launch_linux"
+import "../../lexui/client/lexui"
+import "../../lexui/host/themes"
+import "../ipc/shm"
+import "./shell_ui"
+
+type LexwebCli = value record {
+    pub sockPath: str
+    pub initialUrl: str
+    pub warcPath: str
+    pub corpusDir: str
+    pub dbPath: str
+    pub themeId: int
+    pub headless: bool
+    pub offline: bool
+    pub ephemeral: bool
+    pub inProcess: bool
+    pub noSandbox: bool
+    pub tabRamBudgetMb: int
+    pub help: bool
+}
+
+fn die(msg: &str): never {
+    eprintln("lexweb: " + msg)
+    os.quit(1)
+}
+
+fn printHelp() {
+    println("Usage: lexweb [options] [URL]")
+    println("  --socket PATH      Connect to an existing lexui-host socket")
+    println("  --url URL          Initial URL to open (http://, https://, warc://<slug>, about:blank)")
+    println("  --warc FILE        Load an ISO 28500 WARC/1.1 archive into the initial tab")
+    println("  --corpus-dir DIR   Directory for warc://<slug> lookup (default: lexweb/corpus/warc)")
+    println("  --db PATH          SQLite profile DB path (default: $HOME/.local/share/lexweb/profile.db)")
+    println("  --ephemeral        Use in-memory profile DB (do not persist history/cookies)")
+    println("  --theme SLUG       Initial LexUI theme (" + themes.themeSlugsHelp() + ")")
+    println("  --offline          Disable live network fetches (WARC/cache only)")
+    println("  --in-process       Run single-process mode (default is multi-process lexweb-net + lexweb-tab)")
+    println("  --no-sandbox       Disable Landlock + seccomp-BPF sandbox on lexweb-tab workers")
+    println("  --tab-ram-budget-mb N  Max aggregate lexweb-tab RSS in MiB before sleeping background tabs (default: 256, 0=off)")
+    println("  --headless         Render initial page headlessly, print summary, and exit")
+    println("  -h, --help         Show this help message")
+}
+
+fn parseCli(args: &[]str): Result[LexwebCli, str] {
+    var cfg = LexwebCli{
+        sockPath: os.envOr("LEXUI_SOCKET", ""),
+        initialUrl: "",
+        warcPath: "",
+        corpusDir: "lexweb/corpus/warc",
+        dbPath: "",
+        themeId: -1,
+        headless: false,
+        offline: false,
+        ephemeral: false,
+        inProcess: false,
+        noSandbox: false,
+        tabRamBudgetMb: 256,
+        help: false
+    }
+    var i = 0
+    while i < len(args) {
+        let a = &args[i]
+        if a == "-h" || a == "--help" {
+            cfg.help = true
+            return Ok(cfg)
+        } else if a == "--headless" {
+            cfg.headless = true
+        } else if a == "--offline" {
+            cfg.offline = true
+        } else if a == "--ephemeral" {
+            cfg.ephemeral = true
+        } else if a == "--in-process" {
+            cfg.inProcess = true
+        } else if a == "--no-sandbox" {
+            cfg.noSandbox = true
+        } else if a == "--tab-ram-budget-mb" {
+            if i + 1 >= len(args) { return Err("--tab-ram-budget-mb requires N") }
+            i += 1
+            let n = match strings.parseInt(&args[i]) { Ok(v) { v } Err(_) { return Err("invalid --tab-ram-budget-mb: " + args[i]) } }
+            if n < 0 { return Err("--tab-ram-budget-mb must be >= 0") }
+            cfg.tabRamBudgetMb = n
+        } else if strings.startsWith(a, &"--tab-ram-budget-mb=") {
+            let raw = a[20..len(a)].clone()
+            let n = match strings.parseInt(&raw) { Ok(v) { v } Err(_) { return Err("invalid --tab-ram-budget-mb: " + raw) } }
+            if n < 0 { return Err("--tab-ram-budget-mb must be >= 0") }
+            cfg.tabRamBudgetMb = n
+        } else if a == "--db" {
+            if i + 1 >= len(args) { return Err("--db requires a PATH") }
+            i += 1
+            cfg.dbPath = args[i].clone()
+        } else if strings.startsWith(a, &"--db=") {
+            cfg.dbPath = a[5..len(a)].clone()
+        } else if a == "--socket" {
+            if i + 1 >= len(args) { return Err("--socket requires a PATH") }
+            i += 1
+            cfg.sockPath = args[i].clone()
+        } else if strings.startsWith(a, &"--socket=") {
+            cfg.sockPath = a[9..len(a)].clone()
+        } else if a == "--url" {
+            if i + 1 >= len(args) { return Err("--url requires a URL") }
+            i += 1
+            cfg.initialUrl = args[i].clone()
+        } else if strings.startsWith(a, &"--url=") {
+            cfg.initialUrl = a[6..len(a)].clone()
+        } else if a == "--warc" {
+            if i + 1 >= len(args) { return Err("--warc requires a FILE path") }
+            i += 1
+            cfg.warcPath = args[i].clone()
+        } else if strings.startsWith(a, &"--warc=") {
+            cfg.warcPath = a[7..len(a)].clone()
+        } else if a == "--corpus-dir" {
+            if i + 1 >= len(args) { return Err("--corpus-dir requires a DIR") }
+            i += 1
+            cfg.corpusDir = args[i].clone()
+        } else if strings.startsWith(a, &"--corpus-dir=") {
+            cfg.corpusDir = a[13..len(a)].clone()
+        } else if a == "--theme" {
+            if i + 1 >= len(args) { return Err("--theme requires a slug") }
+            i += 1
+            let tid = themes.parseThemeArg(&args[i])
+            if tid < 0 && args[i] != "auto" {
+                return Err("unknown theme: " + args[i])
+            }
+            cfg.themeId = tid
+        } else if strings.startsWith(a, &"--theme=") {
+            let slug = a[8..len(a)].clone()
+            let tid = themes.parseThemeArg(&slug)
+            if tid < 0 && slug != "auto" {
+                return Err("unknown theme: " + slug)
+            }
+            cfg.themeId = tid
+        } else if !strings.startsWith(a, &"-") && len(cfg.initialUrl) == 0 {
+            cfg.initialUrl = a.clone()
+        } else {
+            return Err("unknown argument: " + a.clone())
+        }
+        i += 1
+    }
+    return Ok(cfg)
+}
+
+fn resolveProfileDbPath(cfg: &LexwebCli): str {
+    if cfg.ephemeral { return ":memory:" }
+    if len(cfg.dbPath) > 0 {
+        if cfg.dbPath != ":memory:" {
+            let parent = fs.dirName(&cfg.dbPath)
+            if len(parent) > 0 && parent != "." {
+                let _mk = fs.mkdirAll(&parent)
+            }
+        }
+        return cfg.dbPath.clone()
+    }
+    if cfg.headless { return ":memory:" }
+    let home = os.envOr("HOME", "")
+    if len(home) == 0 { return ":memory:" }
+    let profileDir = fs.join(&home, &".local/share/lexweb")
+    match fs.mkdirAll(&profileDir) {
+        Ok(_) { return fs.join(&profileDir, &"profile.db") }
+        Err(_) { return ":memory:" }
+    }
+}
+
+fn loadInitialTarget(app: mut &shell_ui.ShellApp, ui: mut &lexui.Ui, cfg: &LexwebCli) {
+    if len(cfg.warcPath) > 0 {
+        shell_ui.loadWarcInTab(app, ui, 0, &cfg.warcPath)
+    }
+    if len(cfg.initialUrl) > 0 {
+        shell_ui.navigateTab(app, ui, 0, &cfg.initialUrl)
+    }
+}
+
+fn runHeadless(cfg: &LexwebCli) {
+    var ui = lexui.newHeadless()
+    lexui.setInstanceSalt(os.pid())
+    shell_ui.initStyles(mut &ui)
+    let live = !cfg.offline && len(cfg.warcPath) == 0
+    let dbPath = resolveProfileDbPath(cfg)
+    var app = if cfg.inProcess {
+        match shell_ui.newShellAppWithDb(live, &cfg.corpusDir, &dbPath) {
+            Ok(a) { a }
+            Err(e) { die(&e) }
+        }
+    } else {
+        match shell_ui.newMultiProcShellApp(live, &cfg.corpusDir, &dbPath, &cfg.warcPath, false, !cfg.noSandbox) {
+            Ok(a) { a }
+            Err(e) { die(&e) }
+        }
+    }
+    if cfg.themeId >= 0 { app.pendingThemeId = cfg.themeId }
+    app.tabRamBudgetKiB = cfg.tabRamBudgetMb * 1024
+
+    loadInitialTarget(mut &app, mut &ui, cfg)
+    let nowMs = time.monotonicNs() / 1000000
+    if app.mp.enabled {
+        let deadline = time.monotonicNs() + 5000000000
+        while time.monotonicNs() < deadline {
+            let _w = app.mp.waitEvents(-1, 50)
+            let _u = shell_ui.pumpMultiProc(mut &app, mut &ui, time.monotonicNs() / 1000000)
+            let t = &app.tabs[app.activeTabIdx]
+            if t.crashed || t.page.loadingDone { break }
+        }
+    } else {
+        let _drained = shell_ui.drainProgressiveWork(mut &app, mut &ui, app.activeTabIdx, nowMs)
+    }
+    shell_ui.renderFrame(mut &ui, mut &app, time.monotonicNs() / 1000000)
+    let _ok = ui.commitFrame()
+    let wire = ui.takeDownstreamBytes()
+
+    let tab = &app.tabs[app.activeTabIdx]
+    let rssKiB = if app.mp.enabled && tab.rssKiB > 0 { tab.rssKiB } else { shm.currentRssKiB() }
+    let rssMib = float(rssKiB) / 1024.0f
+    let domN = if app.mp.enabled && tab.remoteDomNodes > 0 { tab.remoteDomNodes } else { tab.arena().nodeCount() }
+    let styN = if app.mp.enabled && tab.remoteUniqueStyles > 0 { tab.remoteUniqueStyles } else { len(tab.page.styles.styles) }
+    let boxN = if app.mp.enabled && tab.remoteLayoutBoxes > 0 { tab.remoteLayoutBoxes } else { len(tab.page.layoutTree.boxes) }
+    println("LexWeb headless ready: title=\"" + tab.page.title.clone() + "\" url=" + tab.page.url.clone())
+    println("  mode=" + (if app.mp.enabled { "multiproc(net=" + intToStr(app.mp.netPid) + ",tab=" + intToStr(app.mp.tabPid(tab.id)) + ")" } else { "in-process" }) +
+            " dom_nodes=" + intToStr(domN) +
+            " styles=" + intToStr(styN) +
+            " boxes=" + intToStr(boxN) +
+            " layout_ms=" + math.fixed(tab.page.lastLayoutMs, 2) +
+            " blocked=" + intToStr(app.totalBlockedTrackers) +
+            " wire_bytes=" + intToStr(len(wire)) +
+            " rss_mib=" + math.fixed(rssMib, 1))
+    shell_ui.shutdownMultiProc(mut &app)
+}
+
+fn main() {
+    shm.ignoreSigpipe()
+    let args = os.arguments()
+    let cfg = match parseCli(&args) {
+        Ok(c) { c }
+        Err(e) { die(&e) }
+    }
+    if cfg.help {
+        printHelp()
+        return
+    }
+    if cfg.headless {
+        runHeadless(&cfg)
+        return
+    }
+
+    var ownedHost: Option[proc.Child] = None
+    var ui = match launch_linux.connect(&cfg.sockPath, mut &ownedHost) {
+        Ok(u) { u }
+        Err(e) { die(&e) }
+    }
+    lexui.setInstanceSalt(os.pid())
+    shell_ui.initStyles(mut &ui)
+    ui.setWindowTitle(&"LexWeb")
+
+    let live = !cfg.offline && len(cfg.warcPath) == 0
+    let dbPath = resolveProfileDbPath(&cfg)
+    let appRes = if cfg.inProcess {
+        shell_ui.newShellAppWithDb(live, &cfg.corpusDir, &dbPath)
+    } else {
+        shell_ui.newMultiProcShellApp(live, &cfg.corpusDir, &dbPath, &cfg.warcPath, true, !cfg.noSandbox)
+    }
+    if appRes.isErr() {
+        let e = appRes.unwrapErr()
+        launch_linux.close(mut &ui, mut &ownedHost)
+        die(&e)
+    }
+    var app = appRes.unwrap()
+    match &ownedHost { Some(ch) { app.mp.hostPid = ch.pid() } None {} }
+    if cfg.themeId >= 0 { app.pendingThemeId = cfg.themeId }
+    app.tabRamBudgetKiB = cfg.tabRamBudgetMb * 1024
+
+    // Receive initial UP_SURFACE_INFO (actual window width/height & theme) before initial layout
+    let _gotInitSurface = ui.pumpUpstream(50)
+    loadInitialTarget(mut &app, mut &ui, &cfg)
+
+    let initMs = time.monotonicNs() / 1000000
+    var lastTitle = app.tabs[app.activeTabIdx].page.title.clone() + " — LexWeb"
+    ui.setWindowTitle(&lastTitle)
+    shell_ui.renderFrame(mut &ui, mut &app, initMs)
+    if !ui.commitFrame() {
+        shell_ui.shutdownMultiProc(mut &app)
+        launch_linux.close(mut &ui, mut &ownedHost)
+        die(&"initial commitFrame failed")
+    }
+
+    // Pure event-driven loop: blocks indefinitely (-1) when quiescent (0 wakeups/sec),
+    // waking on upstream LexUI events, lexweb-tab control updates / crashes,
+    // progressive asset chunks, active JS timers, or an exact 30s background trim deadline.
+    while !ui.isClosed && !ui.closeRequested {
+        let nowMs = time.monotonicNs() / 1000000
+        let waitMs = shell_ui.nextWakeupMs(&app, nowMs)
+        var got = false
+        if app.mp.enabled {
+            let uiReady = app.mp.waitEvents(ui.connFd(), waitMs)
+            if uiReady { got = ui.pumpUpstream(0) }
+        } else {
+            got = ui.pumpUpstream(waitMs)
+        }
+        if ui.isClosed || ui.closeRequested { break }
+
+        let afterMs = time.monotonicNs() / 1000000
+        let mpUpdates = shell_ui.pumpMultiProc(mut &app, mut &ui, afterMs)
+        let trimmed = shell_ui.checkBackgroundTrim(mut &app, mut &ui, afterMs)
+        let ticked = shell_ui.tickTabTimers(mut &app, mut &ui, afterMs)
+        let prog = shell_ui.pumpProgressiveWork(mut &app, mut &ui, app.activeTabIdx, 2, afterMs)
+        if got || mpUpdates > 0 || trimmed > 0 || ticked > 0 || prog > 0 {
+            shell_ui.handleEvents(mut &ui, mut &app, afterMs)
+            if app.quitRequested { break }
+            let wantTitle = app.tabs[app.activeTabIdx].page.title.clone() + " — LexWeb"
+            if wantTitle != lastTitle {
+                lastTitle = wantTitle
+                ui.setWindowTitle(&lastTitle)
+            }
+            shell_ui.renderFrame(mut &ui, mut &app, afterMs)
+            if !ui.commitFrame() { break }
+            ui.clearFrameEvents()
+        }
+    }
+
+    shell_ui.shutdownMultiProc(mut &app)
+    launch_linux.close(mut &ui, mut &ownedHost)
+}

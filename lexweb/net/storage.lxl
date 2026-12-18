@@ -1,0 +1,1610 @@
+// storage: Origin-partitioned SQLite storage & SHA-256 Content-Addressed
+// Bytecode Cache (CAS) for LexWeb.
+// Cookies are double-keyed by (topSite, origin) to block cross-site tracking.
+
+import "crypto_hash"
+import "sqlite"
+import "strings"
+import "time"
+import "./whatwg_url"
+
+pub type CachedEntry = value record {
+    pub status: int
+    pub contentType: str
+    pub etag: str
+    pub headersJson: str
+    pub body: []byte
+    pub expiresSec: int
+}
+
+pub type CasStats = value record {
+    pub hits: int
+    pub misses: int
+    pub entries: int
+    pub totalBytes: int
+}
+
+type HstsEntry = value record {
+    expiresSec: int
+    includeSubDomains: bool
+}
+
+pub type HistoryEntry = record {
+    pub url: str
+    pub title: str
+    pub visitCount: int
+    pub lastVisitSec: int
+}
+
+pub type BookmarkEntry = value record {
+    pub title: str
+    pub url: str
+}
+
+pub type SuggestMatch = record {
+    pub url: str
+    pub title: str
+    pub score: int
+    pub visitCount: int
+    pub isBookmark: bool
+}
+
+type TopHit = value record {
+    idx: int
+    score: int
+    lastVisitSec: int
+}
+
+pub type Store = record {
+    db: sqlite.Db
+    hstsCache: FastMap[str, HstsEntry]
+    historyItems: []HistoryEntry
+    historyIdx: FastMap[str, int]
+    casEntries: int
+    casHits: int
+    casMisses: int
+    casTotalBytes: int
+}
+
+pub type FormKV = value record {
+    pub name: str
+    pub value: str
+}
+
+pub type IdbDbMeta = value record {
+    pub origin: str
+    pub dbName: str
+    pub version: int
+    pub storesJson: str
+}
+
+pub type IdbRecord = value record {
+    pub key: str
+    pub valJson: str
+}
+
+type CookieRow = value record {
+    name: str
+    value: str
+    domain: str
+    path: str
+    expiresSec: int
+    secure: bool
+    httpOnly: bool
+    sameSite: str
+    hostOnly: bool
+}
+
+// ------------------------------------------------------------ Byte / Hex helpers
+
+fn copyBytes(src: &[byte]): []byte {
+    let n = len(src)
+    var out = array(n, byte(0))
+    var i = 0
+    while i < n {
+        out[i] = src[i]
+        i += 1
+    }
+    return out
+}
+
+fn hexDigit(v: int): byte {
+    if v < 10 { return byte(48 + v) }
+    return byte(87 + v)
+}
+
+pub fn sha256Hex(data: &[byte]): str {
+    let digest = crypto_hash.sha256(data)
+    let n = len(digest)
+    var out = array(n * 2, byte(0))
+    var i = 0
+    while i < n {
+        let b = int(digest[i])
+        out[i * 2] = hexDigit((b >> 4) & 0x0F)
+        out[i * 2 + 1] = hexDigit(b & 0x0F)
+        i += 1
+    }
+    return strFromBytes(&out)
+}
+
+fn hexUpper(v: int): byte {
+    if v < 10 { return byte(48 + v) }
+    return byte(55 + v)
+}
+
+fn isFormSafeByte(b: byte): bool {
+    let c = int(b)
+    if c >= 48 && c <= 57 { return true }
+    if c >= 65 && c <= 90 { return true }
+    if c >= 97 && c <= 122 { return true }
+    return c == 42 || c == 45 || c == 46 || c == 95
+}
+
+fn appendFormEncoded(out: mut &[]byte, s: &str) {
+    let n = len(s)
+    var i = 0
+    while i < n {
+        let b = s[i]
+        if b == byte(32) {
+            append(out, byte(43))
+        } else if isFormSafeByte(b) {
+            append(out, b)
+        } else {
+            let v = int(b)
+            append(out, byte(37))
+            append(out, hexUpper((v >> 4) & 0x0F))
+            append(out, hexUpper(v & 0x0F))
+        }
+        i += 1
+    }
+}
+
+/// Serializes form key-value pairs as `application/x-www-form-urlencoded` (WHATWG URL §5.2).
+pub fn encodeFormUrlEncoded(pairs: &[]FormKV): str {
+    var out: []byte = []
+    let n = len(pairs)
+    var i = 0
+    while i < n {
+        if i > 0 { append(mut &out, byte(38)) }
+        appendFormEncoded(mut &out, &pairs[i].name)
+        append(mut &out, byte(61))
+        appendFormEncoded(mut &out, &pairs[i].value)
+        i += 1
+    }
+    return strFromBytes(&out)
+}
+
+// ------------------------------------------------------------ Schema & openStore
+
+const SCHEMA_SQL =
+    "CREATE TABLE IF NOT EXISTS cookies (" +
+    "  top_site TEXT NOT NULL," +
+    "  origin TEXT NOT NULL," +
+    "  name TEXT NOT NULL," +
+    "  value TEXT NOT NULL," +
+    "  domain TEXT NOT NULL," +
+    "  path TEXT NOT NULL," +
+    "  expires_sec INTEGER NOT NULL," +
+    "  secure INTEGER NOT NULL," +
+    "  http_only INTEGER NOT NULL," +
+    "  same_site TEXT NOT NULL," +
+    "  host_only INTEGER NOT NULL DEFAULT 1," +
+    "  PRIMARY KEY (top_site, origin, name, domain, path)" +
+    ");" +
+    "CREATE INDEX IF NOT EXISTS idx_cookies_partition ON cookies (top_site, origin);" +
+    "CREATE INDEX IF NOT EXISTS idx_cookies_top_site ON cookies (top_site);" +
+    "CREATE TABLE IF NOT EXISTS local_storage (" +
+    "  origin TEXT NOT NULL," +
+    "  k TEXT NOT NULL," +
+    "  v TEXT NOT NULL," +
+    "  PRIMARY KEY (origin, k)" +
+    ");" +
+    "CREATE TABLE IF NOT EXISTS http_cache (" +
+    "  partition_key TEXT NOT NULL," +
+    "  url TEXT NOT NULL," +
+    "  status INTEGER NOT NULL," +
+    "  content_type TEXT NOT NULL," +
+    "  etag TEXT NOT NULL," +
+    "  headers_json TEXT NOT NULL," +
+    "  body BLOB NOT NULL," +
+    "  expires_sec INTEGER NOT NULL," +
+    "  PRIMARY KEY (partition_key, url)" +
+    ");" +
+    "CREATE TABLE IF NOT EXISTS bytecode_cas (" +
+    "  sha256 TEXT PRIMARY KEY," +
+    "  bytecode BLOB NOT NULL," +
+    "  size_bytes INTEGER NOT NULL," +
+    "  created_sec INTEGER NOT NULL" +
+    ");" +
+    "CREATE TABLE IF NOT EXISTS hsts (" +
+    "  host TEXT PRIMARY KEY," +
+    "  expires_sec INTEGER NOT NULL," +
+    "  include_subdomains INTEGER NOT NULL" +
+    ");" +
+    "CREATE TABLE IF NOT EXISTS history (" +
+    "  url TEXT PRIMARY KEY," +
+    "  title TEXT NOT NULL," +
+    "  visit_count INTEGER NOT NULL," +
+    "  last_visit_sec INTEGER NOT NULL" +
+    ");" +
+    "CREATE TABLE IF NOT EXISTS bookmarks (" +
+    "  pos INTEGER PRIMARY KEY AUTOINCREMENT," +
+    "  url TEXT UNIQUE NOT NULL," +
+    "  title TEXT NOT NULL" +
+    ");" +
+    "CREATE TABLE IF NOT EXISTS meta (" +
+    "  k TEXT PRIMARY KEY," +
+    "  v TEXT NOT NULL" +
+    ");" +
+    "CREATE TABLE IF NOT EXISTS idb_databases (" +
+    "  origin TEXT NOT NULL," +
+    "  db_name TEXT NOT NULL," +
+    "  version INTEGER NOT NULL," +
+    "  stores_json TEXT NOT NULL," +
+    "  PRIMARY KEY (origin, db_name)" +
+    ");" +
+    "CREATE TABLE IF NOT EXISTS idb_records (" +
+    "  origin TEXT NOT NULL," +
+    "  db_name TEXT NOT NULL," +
+    "  store_name TEXT NOT NULL," +
+    "  rec_key TEXT NOT NULL," +
+    "  val_json TEXT NOT NULL," +
+    "  PRIMARY KEY (origin, db_name, store_name, rec_key)" +
+    ");"
+
+fn ensureCookiesSchemaMigration(db: &sqlite.Db): Result[Unit, str] {
+    let emptyArgs: []sqlite.Value = []
+    let rows = match db.queryAll("PRAGMA table_info(cookies)", &emptyArgs) {
+        Ok(r) { r }
+        Err(e) { return Err("storage: pragma table_info(cookies) failed: " + e.toStr()) }
+    }
+    var hasHostOnly = false
+    let cnt = rows.rowCount()
+    var i = 0
+    while i < cnt {
+        match rows.text(i, 1) {
+            Ok(colName) {
+                if strings.toLowerAscii(&colName) == "host_only" {
+                    hasHostOnly = true
+                    break
+                }
+            }
+            Err(_) {}
+        }
+        i += 1
+    }
+    if !hasHostOnly {
+        match db.exec("ALTER TABLE cookies ADD COLUMN host_only INTEGER NOT NULL DEFAULT 1;") {
+            Ok(_) {}
+            Err(e) { return Err("storage: migrate cookies.host_only failed: " + e.toStr()) }
+        }
+    }
+    match db.exec("CREATE INDEX IF NOT EXISTS idx_cookies_top_site ON cookies (top_site);") {
+        Ok(_) {}
+        Err(e) { return Err("storage: create idx_cookies_top_site failed: " + e.toStr()) }
+    }
+    return Ok(Unit{})
+}
+
+pub fn openStore(dbPath: &str): Result[Store, str] {
+    let db = match sqlite.open(dbPath) {
+        Ok(d) { d }
+        Err(e) { return Err("storage: open sqlite failed: " + e.toStr()) }
+    }
+    if dbPath != ":memory:" && len(dbPath) > 0 {
+        match db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA cache_size=-1024; PRAGMA journal_size_limit=4194304;") {
+            Ok(_) {}
+            Err(e) { return Err("storage: pragma failed: " + e.toStr()) }
+        }
+    }
+    match db.exec(&SCHEMA_SQL) {
+        Ok(_) {}
+        Err(e) { return Err("storage: schema failed: " + e.toStr()) }
+    }
+    let _mig = try ensureCookiesSchemaMigration(&db)
+    var casEntries = 0
+    var totalBytes = 0
+    let emptyArgs: []sqlite.Value = []
+    match db.queryAll("SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM bytecode_cas", &emptyArgs) {
+        Ok(rows) {
+            if rows.rowCount() > 0 {
+                casEntries = match rows.int(0, 0) { Ok(v) { v } Err(_) { 0 } }
+                totalBytes = match rows.int(0, 1) { Ok(v) { v } Err(_) { 0 } }
+            }
+        }
+        Err(_) {}
+    }
+    var hstsMap: FastMap[str, HstsEntry] = newFastMap()
+    match db.queryAll("SELECT host, expires_sec, include_subdomains FROM hsts", &emptyArgs) {
+        Ok(rows) {
+            let hCnt = rows.rowCount()
+            var hi = 0
+            while hi < hCnt {
+                match rows.text(hi, 0) {
+                    Ok(h) {
+                        let exp = match rows.int(hi, 1) { Ok(v) { v } Err(_) { 0 } }
+                        let sub = match rows.int(hi, 2) { Ok(v) { v != 0 } Err(_) { false } }
+                        hstsMap.put(h, HstsEntry{expiresSec: exp, includeSubDomains: sub})
+                    }
+                    Err(_) {}
+                }
+                hi += 1
+            }
+        }
+        Err(_) {}
+    }
+    var histItems: []HistoryEntry = []
+    var histMap: FastMap[str, int] = newFastMap()
+    match db.queryAll("SELECT url, title, visit_count, last_visit_sec FROM history ORDER BY last_visit_sec DESC", &emptyArgs) {
+        Ok(rows) {
+            let nHist = rows.rowCount()
+            var hi2 = 0
+            while hi2 < nHist {
+                match rows.text(hi2, 0) {
+                    Ok(u) {
+                        let t = match rows.text(hi2, 1) { Ok(v) { v } Err(_) { "" } }
+                        let vc = match rows.int(hi2, 2) { Ok(v) { v } Err(_) { 1 } }
+                        let lv = match rows.int(hi2, 3) { Ok(v) { v } Err(_) { 0 } }
+                        let idx = len(histItems)
+                        histMap.put(u.clone(), idx)
+                        append(mut &histItems, HistoryEntry{
+                            url: u,
+                            title: t,
+                            visitCount: vc,
+                            lastVisitSec: lv,
+                        })
+                    }
+                    Err(_) {}
+                }
+                hi2 += 1
+            }
+        }
+        Err(_) {}
+    }
+    return Ok(Store{
+        db: db,
+        hstsCache: hstsMap,
+        historyItems: histItems,
+        historyIdx: histMap,
+        casEntries: casEntries,
+        casHits: 0,
+        casMisses: 0,
+        casTotalBytes: totalBytes,
+    })
+}
+
+pub fn (s: &Store) shrinkMemory() {
+    let _r = s.db.exec("PRAGMA shrink_memory;")
+}
+
+// ------------------------------------------------------------ Cookie parsing & matching
+
+fn trimWs(s: &str): str {
+    return strings.trimLeft(&strings.trimRight(s))
+}
+
+fn domainMatchesHost(host: &str, cookieDomain: &str): bool {
+    let h = strings.toLowerAscii(host)
+    let d = strings.toLowerAscii(cookieDomain)
+    if len(d) == 0 || len(h) == 0 { return false }
+    if h == d { return true }
+    if whatwg_url.isIpHost(&h) || whatwg_url.isIpHost(&d) { return false }
+    let hLen = len(h)
+    let dLen = len(d)
+    if hLen > dLen && h[hLen - dLen - 1] == byte(46) && h[hLen - dLen..hLen] == d {
+        return true
+    }
+    return false
+}
+
+fn pathMatches(reqPath: &str, cookiePath: &str): bool {
+    let rp = if len(reqPath) == 0 { "/" } else { reqPath.clone() }
+    let cp = if len(cookiePath) == 0 { "/" } else { cookiePath.clone() }
+    if rp == cp { return true }
+    let rLen = len(rp)
+    let cLen = len(cp)
+    if rLen < cLen { return false }
+    if rp[0..cLen] != cp { return false }
+    if cp[cLen - 1] == byte(47) { return true }
+    return rp[cLen] == byte(47)
+}
+
+fn parseMonth(mon: &str): int {
+    let m = strings.toLowerAscii(mon)
+    if len(m) < 3 { return 0 }
+    let p = m[0..3]
+    if p == "jan" { return 1 }
+    if p == "feb" { return 2 }
+    if p == "mar" { return 3 }
+    if p == "apr" { return 4 }
+    if p == "may" { return 5 }
+    if p == "jun" { return 6 }
+    if p == "jul" { return 7 }
+    if p == "aug" { return 8 }
+    if p == "sep" { return 9 }
+    if p == "oct" { return 10 }
+    if p == "nov" { return 11 }
+    if p == "dec" { return 12 }
+    return 0
+}
+
+fn parseHms(hms: &str): Option[int] {
+    let parts = strings.split(hms, ":")
+    if len(parts) != 3 { return None }
+    let hRes = strings.parseInt(parts[0])
+    let mRes = strings.parseInt(parts[1])
+    let sRes = strings.parseInt(parts[2])
+    let hh = match hRes { Ok(v) { v } Err(_) { return None } }
+    let mm = match mRes { Ok(v) { v } Err(_) { return None } }
+    let ss = match sRes { Ok(v) { v } Err(_) { return None } }
+    if hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 60 { return None }
+    return Some(hh * 3600 + mm * 60 + ss)
+}
+
+// Parses HTTP-date (RFC 1123 / RFC 850 / asctime) into Unix seconds UTC.
+fn parseHttpDate(raw: &str): Option[int] {
+    let s = trimWs(raw)
+    if len(s) == 0 { return None }
+    let cleaned = strings.replaceAll(&strings.replaceAll(&s, ",", " "), "-", " ")
+    let toks = strings.fields(&cleaned)
+    let nt = len(toks)
+    if nt < 4 { return None }
+
+    var day = 0
+    var month = 0
+    var year = 0
+    var timeSec = -1
+
+    // Scan tokens for month name, HH:MM:SS, day, and year
+    var i = 0
+    while i < nt {
+        let tok = toks[i]
+        if strings.indexOfByte(tok, byte(58), 0) >= 0 {
+            match parseHms(tok) {
+                Some(ts) { timeSec = ts }
+                None {}
+            }
+        } else {
+            let m = parseMonth(tok)
+            if m > 0 && month == 0 {
+                month = m
+            } else {
+                match strings.parseInt(tok) {
+                    Ok(num) {
+                        if day == 0 && num >= 1 && num <= 31 && len(tok) <= 2 {
+                            day = num
+                        } else if year == 0 && num >= 0 {
+                            year = num
+                        }
+                    }
+                    Err(_) {}
+                }
+            }
+        }
+        i += 1
+    }
+    if year >= 0 && year < 70 { year += 2000 }
+    if year >= 70 && year < 100 { year += 1900 }
+    if year < 1970 || month < 1 || month > 12 || day < 1 || day > 31 || timeSec < 0 {
+        return None
+    }
+    let dt = time.Date{year: year, month: month, day: day}
+    if !dt.valid() { return None }
+    let days = time.daysOfDate(dt)
+    return Some(days * 86400 + timeSec)
+}
+
+fn hasInvalidCookieNameChar(name: &str): bool {
+    if len(name) == 0 { return true }
+    var i = 0
+    while i < len(name) {
+        let c = int(name[i])
+        if c <= 32 || c >= 127 || c == 59 || c == 61 { return true }
+        i += 1
+    }
+    return false
+}
+
+pub fn (s: mut &Store) setCookie(topSite: &str, origin: &str, setCookieHeader: &str, nowSec: int): Result[bool, str] {
+    let originHost = whatwg_url.hostOfLenient(origin)
+    if len(originHost) == 0 {
+        return Err("storage: invalid origin for setCookie")
+    }
+    let parts = strings.split(setCookieHeader, ";")
+    if len(parts) == 0 {
+        return Err("storage: empty Set-Cookie header")
+    }
+    let firstPart = trimWs(parts[0])
+    let eqIdx = strings.indexOfByte(&firstPart, byte(61), 0)
+    if eqIdx <= 0 {
+        return Err("storage: malformed Set-Cookie name=value")
+    }
+    let name = trimWs(firstPart[0..eqIdx])
+    let val = trimWs(firstPart[eqIdx + 1..len(firstPart)])
+    if hasInvalidCookieNameChar(&name) {
+        return Err("storage: invalid cookie name")
+    }
+
+    var domain = originHost.clone()
+    var hasDomainAttr = false
+    var path = "/"
+    var expiresSec = -1
+    var hasMaxAge = false
+    var hasExpiry = false
+    var secure = false
+    var httpOnly = false
+    var sameSite = "Lax"
+    let isHttpsOrigin = strings.startsWith(&strings.toLowerAscii(&trimWs(origin)), "https://")
+
+    var i = 1
+    while i < len(parts) {
+        let attr = trimWs(parts[i])
+        if len(attr) > 0 {
+            let aEq = strings.indexOfByte(&attr, byte(61), 0)
+            if aEq < 0 {
+                let low = strings.toLowerAscii(&attr)
+                if low == "secure" {
+                    secure = true
+                } else if low == "httponly" {
+                    httpOnly = true
+                }
+            } else {
+                let k = strings.toLowerAscii(&trimWs(attr[0..aEq]))
+                let v = trimWs(attr[aEq + 1..len(attr)])
+                if k == "path" {
+                    if len(v) > 0 && v[0] == byte(47) {
+                        path = v
+                    }
+                } else if k == "domain" {
+                    var domNorm = strings.toLowerAscii(&v)
+                    while len(domNorm) > 0 && domNorm[0] == byte(46) {
+                        domNorm = domNorm[1..len(domNorm)].clone()
+                    }
+                    if len(v) > 0 && len(domNorm) == 0 {
+                        return Err("storage: invalid cookie Domain attribute")
+                    }
+                    if len(domNorm) > 0 {
+                        if whatwg_url.isPublicSuffix(&domNorm) {
+                            return Err("storage: cookie Domain cannot be a public suffix")
+                        }
+                        if !domainMatchesHost(&originHost, &domNorm) {
+                            return Err("storage: cookie Domain does not match origin host")
+                        }
+                        domain = domNorm
+                        hasDomainAttr = true
+                    }
+                } else if k == "max-age" {
+                    match strings.parseInt(&v) {
+                        Ok(ma) {
+                            hasMaxAge = true
+                            hasExpiry = true
+                            expiresSec = nowSec + ma
+                        }
+                        Err(_) {}
+                    }
+                } else if k == "expires" {
+                    if !hasMaxAge {
+                        match parseHttpDate(&v) {
+                            Some(ts) {
+                                hasExpiry = true
+                                expiresSec = ts
+                            }
+                            None {}
+                        }
+                    }
+                } else if k == "samesite" {
+                    let sv = strings.toLowerAscii(&v)
+                    if sv == "strict" {
+                        sameSite = "Strict"
+                    } else if sv == "none" {
+                        sameSite = "None"
+                    } else {
+                        sameSite = "Lax"
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+
+    // RFC 6265bis SameSite=None & Cookie Prefix validation
+    if sameSite == "None" && !secure {
+        return Err("storage: SameSite=None cookie requires Secure attribute")
+    }
+    if strings.startsWith(&name, "__Secure-") {
+        if !secure || !isHttpsOrigin {
+            return Err("storage: __Secure- cookie requires Secure attribute and HTTPS origin")
+        }
+    }
+    if strings.startsWith(&name, "__Host-") {
+        if !secure || !isHttpsOrigin || hasDomainAttr || path != "/" {
+            return Err("storage: __Host- cookie requires Secure, HTTPS, no Domain, and Path=/")
+        }
+    }
+
+    let hostOnly = !hasDomainAttr
+
+    // Expired cookie -> delete if present (matches across subdomains within same top_site)
+    if hasExpiry && expiresSec <= nowSec {
+        let delArgs = [
+            sqlite.Value.Text(topSite.clone()),
+            sqlite.Value.Text(name),
+            sqlite.Value.Text(domain),
+            sqlite.Value.Text(path),
+        ]
+        match s.db.run("DELETE FROM cookies WHERE top_site = ? AND name = ? AND domain = ? AND path = ?", &delArgs) {
+            Ok(_) { return Ok(true) }
+            Err(e) { return Err("storage: delete cookie failed: " + e.toStr()) }
+        }
+    }
+
+    // RFC 6265 §5.3: replace any existing cookie with same (name, domain, path) in this top_site partition
+    let cleanArgs = [
+        sqlite.Value.Text(topSite.clone()),
+        sqlite.Value.Text(name.clone()),
+        sqlite.Value.Text(domain.clone()),
+        sqlite.Value.Text(path.clone()),
+    ]
+    let _cl = s.db.run("DELETE FROM cookies WHERE top_site = ? AND name = ? AND domain = ? AND path = ?", &cleanArgs)
+
+    let insArgs = [
+        sqlite.Value.Text(topSite.clone()),
+        sqlite.Value.Text(origin.clone()),
+        sqlite.Value.Text(name),
+        sqlite.Value.Text(val),
+        sqlite.Value.Text(domain),
+        sqlite.Value.Text(path),
+        sqlite.Value.Int(expiresSec),
+        sqlite.Value.Int(if secure { 1 } else { 0 }),
+        sqlite.Value.Int(if httpOnly { 1 } else { 0 }),
+        sqlite.Value.Text(sameSite),
+        sqlite.Value.Int(if hostOnly { 1 } else { 0 }),
+    ]
+    let sql = "INSERT OR REPLACE INTO cookies (top_site, origin, name, value, domain, path, expires_sec, secure, http_only, same_site, host_only) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    match s.db.run(sql, &insArgs) {
+        Ok(_) { return Ok(true) }
+        Err(e) { return Err("storage: insert cookie failed: " + e.toStr()) }
+    }
+}
+
+pub fn (s: &Store) cookieHeaderForContext(
+    topSite: &str, origin: &str, path: &str, isHttps: bool, includeHttpOnly: bool,
+    isSameSiteCtx: bool, isTopLevelNav: bool, isSafeMethod: bool, nowSec: int
+): str {
+    let reqHost = whatwg_url.hostOfLenient(origin)
+    if len(reqHost) == 0 { return "" }
+    let args = [
+        sqlite.Value.Text(topSite.clone()),
+        sqlite.Value.Text(reqHost.clone()),
+    ]
+    let sql = "SELECT name, value, domain, path, expires_sec, secure, http_only, same_site, host_only " +
+        "FROM cookies WHERE top_site = ? " +
+        "ORDER BY length(path) DESC, CASE WHEN domain = ? THEN 1 ELSE 0 END DESC, host_only DESC, length(domain) DESC, name ASC"
+    let rows = match s.db.queryAll(sql, &args) {
+        Ok(r) { r }
+        Err(_) { return "" }
+    }
+    var out = ""
+    var seen: FastMap[str, bool] = newFastMap()
+    let cnt = rows.rowCount()
+    var i = 0
+    while i < cnt {
+        let cName = match rows.text(i, 0) { Ok(v) { v } Err(_) { "" } }
+        let cVal = match rows.text(i, 1) { Ok(v) { v } Err(_) { "" } }
+        let cDom = match rows.text(i, 2) { Ok(v) { v } Err(_) { "" } }
+        let cPath = match rows.text(i, 3) { Ok(v) { v } Err(_) { "/" } }
+        let cExp = match rows.int(i, 4) { Ok(v) { v } Err(_) { -1 } }
+        let cSec = match rows.int(i, 5) { Ok(v) { v != 0 } Err(_) { false } }
+        let cHttpOnly = match rows.int(i, 6) { Ok(v) { v != 0 } Err(_) { false } }
+        let cSameSite = match rows.text(i, 7) { Ok(v) { v } Err(_) { "Lax" } }
+        let cHostOnly = match rows.int(i, 8) { Ok(v) { v != 0 } Err(_) { true } }
+
+        var ok = true
+        if cExp >= 0 && cExp <= nowSec { ok = false }
+        if ok && cSec && !isHttps { ok = false }
+        if ok && cHttpOnly && !includeHttpOnly { ok = false }
+        if ok {
+            if cSameSite == "Strict" {
+                if !isSameSiteCtx { ok = false }
+            } else if cSameSite == "Lax" {
+                if !isSameSiteCtx && !(isTopLevelNav && isSafeMethod) { ok = false }
+            } else if cSameSite == "None" {
+                if !isHttps || !cSec { ok = false }
+            }
+        }
+        if ok {
+            if cHostOnly {
+                if reqHost != strings.toLowerAscii(&cDom) { ok = false }
+            } else {
+                if !domainMatchesHost(&reqHost, &cDom) { ok = false }
+            }
+        }
+        if ok && !pathMatches(path, &cPath) { ok = false }
+
+        if ok {
+            let dedupKey = cName.clone() + "\n" + cPath
+            if !seen.has(&dedupKey) {
+                seen.put(dedupKey, true)
+                if len(out) > 0 { out += "; " }
+                out += cName
+                out += "="
+                out += cVal
+            }
+        }
+        i += 1
+    }
+    return out
+}
+
+pub fn (s: &Store) cookieHeader(topSite: &str, origin: &str, path: &str, isHttps: bool, includeHttpOnly: bool, nowSec: int): str {
+    return s.cookieHeaderForContext(topSite, origin, path, isHttps, includeHttpOnly, true, true, true, nowSec)
+}
+
+// ------------------------------------------------------------ HSTS (Strict-Transport-Security)
+
+fn stripQuotes(s: &str): str {
+    let t = trimWs(s)
+    if len(t) >= 2 && t[0] == byte(34) && t[len(t) - 1] == byte(34) {
+        return t[1..len(t) - 1].clone()
+    }
+    return t
+}
+
+pub fn (s: mut &Store) hstsRecord(host: &str, headerVal: &str, isHttps: bool, nowSec: int): Result[bool, str] {
+    // RFC 6797: HSTS headers MUST ONLY be processed over secure (HTTPS) transport
+    if !isHttps { return Ok(false) }
+    var h = strings.toLowerAscii(&trimWs(host))
+    while len(h) > 0 && h[len(h) - 1] == byte(46) { h = h[0..len(h) - 1].clone() }
+    if len(h) == 0 { return Err("storage: empty host for HSTS") }
+
+    var hasMaxAge = false
+    var maxAge = -1
+    var includeSub = false
+    let parts = strings.split(headerVal, ";")
+    var i = 0
+    while i < len(parts) {
+        let dir = trimWs(parts[i])
+        if len(dir) > 0 {
+            let eqIdx = strings.indexOfByte(&dir, byte(61), 0)
+            if eqIdx < 0 {
+                if strings.toLowerAscii(&dir) == "includesubdomains" {
+                    includeSub = true
+                }
+            } else {
+                let k = strings.toLowerAscii(&trimWs(dir[0..eqIdx]))
+                let v = stripQuotes(dir[eqIdx + 1..len(dir)])
+                if k == "max-age" {
+                    match strings.parseInt(&v) {
+                        Ok(secs) {
+                            if secs >= 0 {
+                                hasMaxAge = true
+                                maxAge = secs
+                            }
+                        }
+                        Err(_) {}
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    if !hasMaxAge {
+        return Err("storage: HSTS header missing valid max-age")
+    }
+    if maxAge == 0 {
+        let delArgs = [sqlite.Value.Text(h.clone())]
+        match s.db.run("DELETE FROM hsts WHERE host = ?", &delArgs) {
+            Ok(_) {
+                let _rm = s.hstsCache.remove(&h)
+                return Ok(true)
+            }
+            Err(e) { return Err("storage: hsts delete failed: " + e.toStr()) }
+        }
+    }
+    let exp = nowSec + maxAge
+    let insArgs = [
+        sqlite.Value.Text(h.clone()),
+        sqlite.Value.Int(exp),
+        sqlite.Value.Int(if includeSub { 1 } else { 0 }),
+    ]
+    match s.db.run("INSERT OR REPLACE INTO hsts (host, expires_sec, include_subdomains) VALUES (?, ?, ?)", &insArgs) {
+        Ok(_) {
+            s.hstsCache.put(h, HstsEntry{expiresSec: exp, includeSubDomains: includeSub})
+            return Ok(true)
+        }
+        Err(e) { return Err("storage: hsts insert failed: " + e.toStr()) }
+    }
+}
+
+pub fn (s: &Store) hstsShouldUpgrade(host: &str, nowSec: int): bool {
+    var h = strings.toLowerAscii(&trimWs(host))
+    while len(h) > 0 && h[len(h) - 1] == byte(46) { h = h[0..len(h) - 1].clone() }
+    if len(h) == 0 { return false }
+
+    match s.hstsCache.get(&h) {
+        Some(ent) {
+            if ent.expiresSec > nowSec { return true }
+        }
+        None {}
+    }
+    // Walk parent domains checking includeSubDomains
+    var pos = 0
+    while pos < len(h) {
+        let dot = strings.indexOfByte(&h, byte(46), pos)
+        if dot < 0 || dot + 1 >= len(h) { break }
+        let parent = h[dot + 1..len(h)].clone()
+        match s.hstsCache.get(&parent) {
+            Some(ent) {
+                if ent.expiresSec > nowSec && ent.includeSubDomains { return true }
+            }
+            None {}
+        }
+        pos = dot + 1
+    }
+    return false
+}
+
+// ------------------------------------------------------------ Origin-partitioned localStorage
+
+pub fn (s: &Store) lsGet(origin: &str, key: &str): Option[str] {
+    let args = [
+        sqlite.Value.Text(origin.clone()),
+        sqlite.Value.Text(key.clone()),
+    ]
+    match s.db.queryAll("SELECT v FROM local_storage WHERE origin = ? AND k = ?", &args) {
+        Ok(rows) {
+            if rows.rowCount() == 0 { return None }
+            match rows.text(0, 0) {
+                Ok(v) { return Some(v) }
+                Err(_) { return None }
+            }
+        }
+        Err(_) { return None }
+    }
+}
+
+pub fn (s: mut &Store) lsSet(origin: &str, key: &str, val: &str): Result[bool, str] {
+    let args = [
+        sqlite.Value.Text(origin.clone()),
+        sqlite.Value.Text(key.clone()),
+        sqlite.Value.Text(val.clone()),
+    ]
+    match s.db.run("INSERT OR REPLACE INTO local_storage (origin, k, v) VALUES (?, ?, ?)", &args) {
+        Ok(_) { return Ok(true) }
+        Err(e) { return Err("storage: lsSet failed: " + e.toStr()) }
+    }
+}
+
+pub fn (s: mut &Store) lsRemove(origin: &str, key: &str): Result[bool, str] {
+    let args = [
+        sqlite.Value.Text(origin.clone()),
+        sqlite.Value.Text(key.clone()),
+    ]
+    match s.db.run("DELETE FROM local_storage WHERE origin = ? AND k = ?", &args) {
+        Ok(n) { return Ok(n > 0) }
+        Err(e) { return Err("storage: lsRemove failed: " + e.toStr()) }
+    }
+}
+
+pub fn (s: mut &Store) lsClear(origin: &str): Result[bool, str] {
+    let args = [sqlite.Value.Text(origin.clone())]
+    match s.db.run("DELETE FROM local_storage WHERE origin = ?", &args) {
+        Ok(_) { return Ok(true) }
+        Err(e) { return Err("storage: lsClear failed: " + e.toStr()) }
+    }
+}
+
+pub fn (s: &Store) lsKeys(origin: &str): []str {
+    var out: []str = []
+    let args = [sqlite.Value.Text(origin.clone())]
+    match s.db.queryAll("SELECT k FROM local_storage WHERE origin = ? ORDER BY k ASC", &args) {
+        Ok(rows) {
+            let cnt = rows.rowCount()
+            var i = 0
+            while i < cnt {
+                match rows.text(i, 0) {
+                    Ok(k) { append(mut &out, k) }
+                    Err(_) {}
+                }
+                i += 1
+            }
+        }
+        Err(_) {}
+    }
+    return out
+}
+
+// ------------------------------------------------------------ Partitioned HTTP Cache
+
+pub fn (s: mut &Store) cachePut(
+    partitionKey: &str,
+    urlStr: &str,
+    status: int,
+    contentType: &str,
+    etag: &str,
+    headersJson: &str,
+    body: &[byte],
+    expiresSec: int
+): Result[bool, str] {
+    let bodyBlob = strFromBytes(body)
+    let args = [
+        sqlite.Value.Text(partitionKey.clone()),
+        sqlite.Value.Text(urlStr.clone()),
+        sqlite.Value.Int(status),
+        sqlite.Value.Text(contentType.clone()),
+        sqlite.Value.Text(etag.clone()),
+        sqlite.Value.Text(headersJson.clone()),
+        sqlite.Value.Bytes(bodyBlob),
+        sqlite.Value.Int(expiresSec),
+    ]
+    let sql = "INSERT OR REPLACE INTO http_cache (partition_key, url, status, content_type, etag, headers_json, body, expires_sec) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+    match s.db.run(sql, &args) {
+        Ok(_) { return Ok(true) }
+        Err(e) { return Err("storage: cachePut failed: " + e.toStr()) }
+    }
+}
+
+pub fn (s: mut &Store) cacheDelete(partitionKey: &str, urlStr: &str) {
+    let args = [sqlite.Value.Text(partitionKey.clone()), sqlite.Value.Text(urlStr.clone())]
+    let _d = s.db.run("DELETE FROM http_cache WHERE partition_key = ? AND url = ?", &args)
+}
+
+pub fn (s: &Store) cacheGet(partitionKey: &str, urlStr: &str, nowSec: int): Option[CachedEntry] {
+    let args = [
+        sqlite.Value.Text(partitionKey.clone()),
+        sqlite.Value.Text(urlStr.clone()),
+    ]
+    let sql = "SELECT status, content_type, etag, headers_json, body, expires_sec FROM http_cache WHERE partition_key = ? AND url = ?"
+    let rows = match s.db.queryAll(sql, &args) {
+        Ok(r) { r }
+        Err(_) { return None }
+    }
+    if rows.rowCount() == 0 { return None }
+    let exp = match rows.int(0, 5) { Ok(v) { v } Err(_) { return None } }
+    if exp > 0 && exp <= nowSec {
+        return None
+    }
+    let st = match rows.int(0, 0) { Ok(v) { v } Err(_) { return None } }
+    let ct = match rows.text(0, 1) { Ok(v) { v } Err(_) { "" } }
+    let et = match rows.text(0, 2) { Ok(v) { v } Err(_) { "" } }
+    let hj = match rows.text(0, 3) { Ok(v) { v } Err(_) { "{}" } }
+    let rawBody = match rows.bytes(0, 4) { Ok(v) { v } Err(_) { "" } }
+    return Some(CachedEntry{
+        status: st,
+        contentType: ct,
+        etag: et,
+        headersJson: hj,
+        body: copyBytes(rawBody.bytes()),
+        expiresSec: exp,
+    })
+}
+
+// ------------------------------------------------------------ SHA-256 Content-Addressed Bytecode Cache (CAS)
+
+pub fn (s: mut &Store) casLookup(sourceSha256: &str): Option[[]byte] {
+    let key = strings.toLowerAscii(sourceSha256)
+    let args = [sqlite.Value.Text(key)]
+    match s.db.queryAll("SELECT bytecode FROM bytecode_cas WHERE sha256 = ?", &args) {
+        Ok(rows) {
+            if rows.rowCount() > 0 {
+                match rows.bytes(0, 0) {
+                    Ok(raw) {
+                        s.casHits += 1
+                        return Some(copyBytes(raw.bytes()))
+                    }
+                    Err(_) {}
+                }
+            }
+        }
+        Err(_) {}
+    }
+    s.casMisses += 1
+    return None
+}
+
+pub fn (s: mut &Store) casStore(sourceSha256: &str, bytecode: &[byte]): Result[bool, str] {
+    let key = strings.toLowerAscii(sourceSha256)
+    var existed = false
+    var prevSz = 0
+    let chkArgs = [sqlite.Value.Text(key.clone())]
+    match s.db.queryAll("SELECT size_bytes FROM bytecode_cas WHERE sha256 = ?", &chkArgs) {
+        Ok(rows) {
+            if rows.rowCount() > 0 {
+                existed = true
+                prevSz = match rows.int(0, 0) { Ok(v) { v } Err(_) { 0 } }
+            }
+        }
+        Err(_) {}
+    }
+    let blob = strFromBytes(bytecode)
+    let sz = len(bytecode)
+    let now = time.unixSeconds()
+    let args = [
+        sqlite.Value.Text(key),
+        sqlite.Value.Bytes(blob),
+        sqlite.Value.Int(sz),
+        sqlite.Value.Int(now),
+    ]
+    match s.db.run("INSERT OR REPLACE INTO bytecode_cas (sha256, bytecode, size_bytes, created_sec) VALUES (?, ?, ?, ?)", &args) {
+        Ok(_) {}
+        Err(e) { return Err("storage: casStore failed: " + e.toStr()) }
+    }
+    if !existed { s.casEntries += 1 }
+    s.casTotalBytes = s.casTotalBytes - prevSz + sz
+    return Ok(true)
+}
+
+pub fn (s: &Store) casStats(): CasStats {
+    return CasStats{
+        hits: s.casHits,
+        misses: s.casMisses,
+        entries: s.casEntries,
+        totalBytes: s.casTotalBytes,
+    }
+}
+
+// ------------------------------------------------------------ Persistent Browsing History & Fuzzy Frecency Matcher
+
+fn asciiLowerByte(b: byte): int {
+    let c = int(b)
+    if c >= 65 && c <= 90 { return c + 32 }
+    return c
+}
+
+fn isWordBoundary(b: byte): bool {
+    let c = int(b)
+    return c == 47 || c == 46 || c == 45 || c == 95 || c == 32 ||
+           c == 58 || c == 63 || c == 38 || c == 61 || c == 35
+}
+
+fn hostStartOffset(text: &str): int {
+    let n = len(text)
+    var off = 0
+    // Skip scheme:// (e.g. https://, http://, warc://, lexui://)
+    let lim = min(n - 2, 16)
+    var i = 0
+    while i < lim {
+        if text[i] == byte(58) && text[i + 1] == byte(47) && text[i + 2] == byte(47) {
+            off = i + 3
+            break
+        }
+        if text[i] == byte(47) || text[i] == byte(32) { break }
+        i += 1
+    }
+    // Skip optional www.
+    if off + 4 <= n &&
+       asciiLowerByte(text[off]) == 119 &&
+       asciiLowerByte(text[off + 1]) == 119 &&
+       asciiLowerByte(text[off + 2]) == 119 &&
+       text[off + 3] == byte(46) {
+        off += 4
+    }
+    return off
+}
+
+fn startsWithFoldAt(text: &str, pos: int, query: &str, qStart: int, qEnd: int): bool {
+    let qLen = qEnd - qStart
+    if pos + qLen > len(text) { return false }
+    var k = 0
+    while k < qLen {
+        if asciiLowerByte(text[pos + k]) != asciiLowerByte(query[qStart + k]) {
+            return false
+        }
+        k += 1
+    }
+    return true
+}
+
+fn findSubstrFold(text: &str, startPos: int, query: &str, qStart: int, qEnd: int): int {
+    let qLen = qEnd - qStart
+    let tLen = len(text)
+    if qLen <= 0 || startPos + qLen > tLen { return -1 }
+    let firstQ = asciiLowerByte(query[qStart])
+    let lim = tLen - qLen
+    var i = startPos
+    while i <= lim {
+        if asciiLowerByte(text[i]) == firstQ {
+            var k = 1
+            var ok = true
+            while k < qLen {
+                if asciiLowerByte(text[i + k]) != asciiLowerByte(query[qStart + k]) {
+                    ok = false
+                    break
+                }
+                k += 1
+            }
+            if ok { return i }
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn subseqScoreFrom(query: &str, qStart: int, qEnd: int, text: &str, startPos: int): int {
+    let tLen = len(text)
+    var ti = startPos
+    var qi = qStart
+    var score = 0
+    var prevTi = -2
+    var streak = 0
+    var firstTi = -1
+    while qi < qEnd {
+        let qc = asciiLowerByte(query[qi])
+        var found = -1
+        var scan = ti
+        while scan < tLen {
+            if asciiLowerByte(text[scan]) == qc {
+                found = scan
+                break
+            }
+            scan += 1
+        }
+        if found < 0 { return 0 }
+        if firstTi < 0 { firstTi = found }
+        score += 15
+        if found == prevTi + 1 {
+            streak += 1
+            score += 20 * min(streak, 6)
+        } else {
+            streak = 0
+            if prevTi >= 0 {
+                let gap = found - prevTi - 1
+                score -= min(gap, 12)
+            }
+        }
+        if found == startPos || (found > 0 && isWordBoundary(text[found - 1])) {
+            score += 30
+        } else if found > 0 && text[found] >= byte(65) && text[found] <= byte(90) &&
+                  text[found - 1] >= byte(97) && text[found - 1] <= byte(122) {
+            score += 25
+        }
+        prevTi = found
+        ti = found + 1
+        qi += 1
+    }
+    if firstTi >= startPos {
+        score += max(0, 30 - (firstTi - startPos))
+    }
+    return max(1, score)
+}
+
+fn scoreSingleTerm(query: &str, qStart: int, qEnd: int, text: &str, hostOff: int): int {
+    if qStart >= qEnd || len(text) == 0 { return 0 }
+    let sFull = subseqScoreFrom(query, qStart, qEnd, text, 0)
+    if sFull == 0 { return 0 }
+    var best = sFull
+    if hostOff > 0 && hostOff < len(text) {
+        let sHost = subseqScoreFrom(query, qStart, qEnd, text, hostOff)
+        if sHost > 0 {
+            best = sHost + 60
+        } else if !startsWithFoldAt(text, 0, query, qStart, min(qEnd, qStart + 2)) {
+            best = max(1, sFull / 4)
+        }
+    }
+    // Exact prefix bonus on URL or host (after scheme:// / www.)
+    if startsWithFoldAt(text, 0, query, qStart, qEnd) ||
+       (hostOff > 0 && startsWithFoldAt(text, hostOff, query, qStart, qEnd)) {
+        best += 400
+    }
+    // Exact contiguous substring bonus
+    var subPos = -1
+    if hostOff > 0 && hostOff < len(text) {
+        subPos = findSubstrFold(text, hostOff, query, qStart, qEnd)
+    }
+    if subPos < 0 {
+        subPos = findSubstrFold(text, 0, query, qStart, qEnd)
+    }
+    if subPos >= 0 {
+        best += 200
+        if subPos == 0 || subPos == hostOff || (subPos > 0 && isWordBoundary(text[subPos - 1])) {
+            best += 40
+        }
+        let rel = if subPos >= hostOff { subPos - hostOff } else { subPos }
+        best += max(0, 40 - rel)
+    }
+    return best
+}
+
+/// Fast allocation-free case-insensitive fuzzy + prefix + substring scorer.
+/// Returns 0 if `query` does not match `text` as a subsequence (or all space-separated tokens).
+pub fn fuzzyScore(query: &str, text: &str): int {
+    var qStart = 0
+    var qEnd = len(query)
+    while qStart < qEnd && (query[qStart] == byte(32) || query[qStart] == byte(9)) { qStart += 1 }
+    while qEnd > qStart && (query[qEnd - 1] == byte(32) || query[qEnd - 1] == byte(9)) { qEnd -= 1 }
+    if qStart >= qEnd || len(text) == 0 { return 0 }
+
+    let hostOff = hostStartOffset(text)
+    let wholeScore = scoreSingleTerm(query, qStart, qEnd, text, hostOff)
+
+    // Check if query has internal whitespace -> multi-token AND match
+    var hasSpace = false
+    var si = qStart
+    while si < qEnd {
+        if query[si] == byte(32) || query[si] == byte(9) { hasSpace = true; break }
+        si += 1
+    }
+    if !hasSpace { return wholeScore }
+
+    var tokSum = 0
+    var p = qStart
+    var tokCount = 0
+    while p < qEnd {
+        while p < qEnd && (query[p] == byte(32) || query[p] == byte(9)) { p += 1 }
+        if p >= qEnd { break }
+        var e = p
+        while e < qEnd && query[e] != byte(32) && query[e] != byte(9) { e += 1 }
+        let ts = scoreSingleTerm(query, p, e, text, hostOff)
+        if ts == 0 { return wholeScore }
+        tokSum += ts
+        tokCount += 1
+        p = e
+    }
+    if tokCount <= 1 { return wholeScore }
+    let avgTok = tokSum / tokCount + (tokCount - 1) * 40
+    return max(wholeScore, avgTok)
+}
+
+fn recencyBonus(lastVisitSec: int, nowSec: int): int {
+    let age = max(0, nowSec - lastVisitSec)
+    if age <= 3600 { return 120 }
+    if age <= 86400 { return 80 }
+    if age <= 604800 { return 45 }
+    if age <= 2592000 { return 20 }
+    return 5
+}
+
+pub fn (s: mut &Store) recordVisit(urlStr: &str, title: &str, nowSec: int): Result[bool, str] {
+    let u = trimWs(urlStr)
+    if len(u) == 0 { return Ok(false) }
+    if strings.toLowerAscii(&u) == "about:blank" { return Ok(false) }
+    let cleanTitle = trimWs(title)
+
+    var existingIdx = -1
+    match s.historyIdx.find(&u) {
+        Some(idx) { existingIdx = idx }
+        None {}
+    }
+
+    var newCount = 1
+    var newTitle = cleanTitle.clone()
+    if existingIdx >= 0 {
+        newCount = s.historyItems[existingIdx].visitCount + 1
+        if len(newTitle) == 0 {
+            newTitle = s.historyItems[existingIdx].title.clone()
+        }
+    }
+
+    let args = [
+        sqlite.Value.Text(u.clone()),
+        sqlite.Value.Text(newTitle.clone()),
+        sqlite.Value.Int(newCount),
+        sqlite.Value.Int(nowSec),
+    ]
+    let sql = "INSERT OR REPLACE INTO history (url, title, visit_count, last_visit_sec) VALUES (?, ?, ?, ?)"
+    match s.db.run(sql, &args) {
+        Ok(_) {}
+        Err(e) { return Err("storage: recordVisit failed: " + e.toStr()) }
+    }
+
+    if existingIdx >= 0 {
+        s.historyItems[existingIdx].title = newTitle
+        s.historyItems[existingIdx].visitCount = newCount
+        s.historyItems[existingIdx].lastVisitSec = nowSec
+    } else {
+        let idx = len(s.historyItems)
+        s.historyIdx.put(u.clone(), idx)
+        append(mut &s.historyItems, HistoryEntry{
+            url: u,
+            title: newTitle,
+            visitCount: newCount,
+            lastVisitSec: nowSec,
+        })
+    }
+    return Ok(true)
+}
+
+pub fn (s: &Store) historyCount(): int {
+    return len(s.historyItems)
+}
+
+pub fn (s: &Store) searchHistory(query: &str, maxResults: int, nowSec: int): []SuggestMatch {
+    if maxResults <= 0 || len(s.historyItems) == 0 { return [] }
+    let q = trimWs(query)
+    let emptyQ = len(q) == 0
+
+    var top: []TopHit = withCapacity(maxResults)
+    let n = len(s.historyItems)
+    var i = 0
+    while i < n {
+        let ent = &s.historyItems[i]
+        var sc = 0
+        if emptyQ {
+            sc = 1 + ent.visitCount * 25 + recencyBonus(ent.lastVisitSec, nowSec)
+        } else {
+            let uSc = fuzzyScore(&q, &ent.url)
+            let tSc = if len(ent.title) > 0 { fuzzyScore(&q, &ent.title) } else { 0 }
+            let bestF = max(uSc, tSc)
+            if bestF > 0 {
+                let both = if uSc > 0 && tSc > 0 { 25 } else { 0 }
+                sc = bestF + both + ent.visitCount * 25 + recencyBonus(ent.lastVisitSec, nowSec)
+            }
+        }
+        if sc > 0 {
+            let curLen = len(top)
+            if curLen < maxResults ||
+               sc > top[curLen - 1].score ||
+               (sc == top[curLen - 1].score && ent.lastVisitSec > top[curLen - 1].lastVisitSec) {
+                let hit = TopHit{idx: i, score: sc, lastVisitSec: ent.lastVisitSec}
+                if curLen < maxResults {
+                    append(mut &top, hit)
+                } else {
+                    top[curLen - 1] = hit
+                }
+                var k = len(top) - 1
+                while k > 0 {
+                    let prev = top[k - 1]
+                    let cur = top[k]
+                    if cur.score > prev.score || (cur.score == prev.score && cur.lastVisitSec > prev.lastVisitSec) {
+                        top[k - 1] = cur
+                        top[k] = prev
+                        k -= 1
+                    } else {
+                        break
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+
+    var out: []SuggestMatch = withCapacity(len(top))
+    for ti in 0..len(top) {
+        let ent = &s.historyItems[top[ti].idx]
+        append(mut &out, SuggestMatch{
+            url: ent.url.clone(),
+            title: ent.title.clone(),
+            score: top[ti].score,
+            visitCount: ent.visitCount,
+            isBookmark: false,
+        })
+    }
+    return out
+}
+
+// ------------------------------------------------------------ Origin-Partitioned IndexedDB
+
+pub fn (s: &Store) idbGetDbMeta(origin: &str, dbName: &str): Option[IdbDbMeta] {
+    let args = [
+        sqlite.Value.Text(origin.clone()),
+        sqlite.Value.Text(dbName.clone()),
+    ]
+    match s.db.queryAll("SELECT version, stores_json FROM idb_databases WHERE origin = ? AND db_name = ?", &args) {
+        Ok(rows) {
+            if rows.rowCount() == 0 { return None }
+            let ver = match rows.int(0, 0) { Ok(v) { v } Err(_) { 0 } }
+            let sj = match rows.text(0, 1) { Ok(v) { v } Err(_) { "[]" } }
+            return Some(IdbDbMeta{origin: origin.clone(), dbName: dbName.clone(), version: ver, storesJson: sj})
+        }
+        Err(_) { return None }
+    }
+}
+
+pub fn (s: mut &Store) idbPutDbMeta(origin: &str, dbName: &str, version: int, storesJson: &str): Result[Unit, str] {
+    let args = [
+        sqlite.Value.Text(origin.clone()),
+        sqlite.Value.Text(dbName.clone()),
+        sqlite.Value.Int(version),
+        sqlite.Value.Text(storesJson.clone()),
+    ]
+    match s.db.run("INSERT OR REPLACE INTO idb_databases (origin, db_name, version, stores_json) VALUES (?, ?, ?, ?)", &args) {
+        Ok(_) { return Ok(Unit{}) }
+        Err(e) { return Err("storage: idbPutDbMeta failed: " + e.toStr()) }
+    }
+}
+
+pub fn (s: mut &Store) idbDeleteDb(origin: &str, dbName: &str): Result[Unit, str] {
+    let args = [
+        sqlite.Value.Text(origin.clone()),
+        sqlite.Value.Text(dbName.clone()),
+    ]
+    match s.db.run("DELETE FROM idb_records WHERE origin = ? AND db_name = ?", &args) {
+        Ok(_) {}
+        Err(e) { return Err("storage: idbDeleteDb records failed: " + e.toStr()) }
+    }
+    let args2 = [
+        sqlite.Value.Text(origin.clone()),
+        sqlite.Value.Text(dbName.clone()),
+    ]
+    match s.db.run("DELETE FROM idb_databases WHERE origin = ? AND db_name = ?", &args2) {
+        Ok(_) { return Ok(Unit{}) }
+        Err(e) { return Err("storage: idbDeleteDb meta failed: " + e.toStr()) }
+    }
+}
+
+pub fn (s: mut &Store) idbPutRecord(origin: &str, dbName: &str, storeName: &str, key: &str, valJson: &str): Result[Unit, str] {
+    let args = [
+        sqlite.Value.Text(origin.clone()),
+        sqlite.Value.Text(dbName.clone()),
+        sqlite.Value.Text(storeName.clone()),
+        sqlite.Value.Text(key.clone()),
+        sqlite.Value.Text(valJson.clone()),
+    ]
+    let sql = "INSERT OR REPLACE INTO idb_records (origin, db_name, store_name, rec_key, val_json) VALUES (?, ?, ?, ?, ?)"
+    match s.db.run(sql, &args) {
+        Ok(_) { return Ok(Unit{}) }
+        Err(e) { return Err("storage: idbPutRecord failed: " + e.toStr()) }
+    }
+}
+
+pub fn (s: &Store) idbGetRecord(origin: &str, dbName: &str, storeName: &str, key: &str): Option[str] {
+    let args = [
+        sqlite.Value.Text(origin.clone()),
+        sqlite.Value.Text(dbName.clone()),
+        sqlite.Value.Text(storeName.clone()),
+        sqlite.Value.Text(key.clone()),
+    ]
+    let sql = "SELECT val_json FROM idb_records WHERE origin = ? AND db_name = ? AND store_name = ? AND rec_key = ?"
+    match s.db.queryAll(sql, &args) {
+        Ok(rows) {
+            if rows.rowCount() == 0 { return None }
+            match rows.text(0, 0) {
+                Ok(v) { return Some(v) }
+                Err(_) { return None }
+            }
+        }
+        Err(_) { return None }
+    }
+}
+
+pub fn (s: &Store) idbGetAllRecords(origin: &str, dbName: &str, storeName: &str): []IdbRecord {
+    var out: []IdbRecord = []
+    let args = [
+        sqlite.Value.Text(origin.clone()),
+        sqlite.Value.Text(dbName.clone()),
+        sqlite.Value.Text(storeName.clone()),
+    ]
+    let sql = "SELECT rec_key, val_json FROM idb_records WHERE origin = ? AND db_name = ? AND store_name = ? ORDER BY rec_key ASC"
+    match s.db.queryAll(sql, &args) {
+        Ok(rows) {
+            let cnt = rows.rowCount()
+            var i = 0
+            while i < cnt {
+                let k = match rows.text(i, 0) { Ok(v) { v } Err(_) { "" } }
+                let v = match rows.text(i, 1) { Ok(v2) { v2 } Err(_) { "null" } }
+                append(mut &out, IdbRecord{key: k, valJson: v})
+                i += 1
+            }
+        }
+        Err(_) {}
+    }
+    return out
+}
+
+pub fn (s: mut &Store) idbDeleteRecord(origin: &str, dbName: &str, storeName: &str, key: &str): Result[Unit, str] {
+    let args = [
+        sqlite.Value.Text(origin.clone()),
+        sqlite.Value.Text(dbName.clone()),
+        sqlite.Value.Text(storeName.clone()),
+        sqlite.Value.Text(key.clone()),
+    ]
+    let sql = "DELETE FROM idb_records WHERE origin = ? AND db_name = ? AND store_name = ? AND rec_key = ?"
+    match s.db.run(sql, &args) {
+        Ok(_) { return Ok(Unit{}) }
+        Err(e) { return Err("storage: idbDeleteRecord failed: " + e.toStr()) }
+    }
+}
+
+pub fn (s: mut &Store) idbClearStore(origin: &str, dbName: &str, storeName: &str): Result[Unit, str] {
+    let args = [
+        sqlite.Value.Text(origin.clone()),
+        sqlite.Value.Text(dbName.clone()),
+        sqlite.Value.Text(storeName.clone()),
+    ]
+    let sql = "DELETE FROM idb_records WHERE origin = ? AND db_name = ? AND store_name = ?"
+    match s.db.run(sql, &args) {
+        Ok(_) { return Ok(Unit{}) }
+        Err(e) { return Err("storage: idbClearStore failed: " + e.toStr()) }
+    }
+}
+
+pub fn (s: &Store) idbCountStore(origin: &str, dbName: &str, storeName: &str): int {
+    let args = [
+        sqlite.Value.Text(origin.clone()),
+        sqlite.Value.Text(dbName.clone()),
+        sqlite.Value.Text(storeName.clone()),
+    ]
+    let sql = "SELECT COUNT(*) FROM idb_records WHERE origin = ? AND db_name = ? AND store_name = ?"
+    match s.db.queryAll(sql, &args) {
+        Ok(rows) {
+            if rows.rowCount() == 0 { return 0 }
+            return match rows.int(0, 0) { Ok(v) { v } Err(_) { 0 } }
+        }
+        Err(_) { return 0 }
+    }
+}
+
+pub fn (s: mut &Store) idbDeleteStore(origin: &str, dbName: &str, storeName: &str): Result[Unit, str] {
+    return s.idbClearStore(origin, dbName, storeName)
+}
+
+// ------------------------------------------------------------ Persistent Bookmarks
+
+pub fn (s: &Store) loadBookmarks(): []BookmarkEntry {
+    var out: []BookmarkEntry = []
+    let emptyArgs: []sqlite.Value = []
+    match s.db.queryAll("SELECT title, url FROM bookmarks ORDER BY pos ASC", &emptyArgs) {
+        Ok(rows) {
+            let n = rows.rowCount()
+            for i in 0..n {
+                let t = match rows.text(i, 0) { Ok(v) { v } Err(_) { "" } }
+                let u = match rows.text(i, 1) { Ok(v) { v } Err(_) { "" } }
+                if len(u) > 0 { append(mut &out, BookmarkEntry{title: t, url: u}) }
+            }
+        }
+        Err(_) {}
+    }
+    return out
+}
+
+pub fn (s: mut &Store) addBookmark(title: &str, urlStr: &str): Result[Unit, str] {
+    let args = [sqlite.Value.Text(urlStr.clone()), sqlite.Value.Text(title.clone())]
+    match s.db.run("INSERT OR REPLACE INTO bookmarks (url, title) VALUES (?, ?)", &args) {
+        Ok(_) { return Ok(Unit{}) }
+        Err(e) { return Err("storage: addBookmark failed: " + e.toStr()) }
+    }
+}
+
+pub fn (s: mut &Store) removeBookmark(urlStr: &str): Result[Unit, str] {
+    let args = [sqlite.Value.Text(urlStr.clone())]
+    match s.db.run("DELETE FROM bookmarks WHERE url = ?", &args) {
+        Ok(_) { return Ok(Unit{}) }
+        Err(e) { return Err("storage: removeBookmark failed: " + e.toStr()) }
+    }
+}
+
+pub fn (s: mut &Store) seedBookmarksIfEmpty(defaults: &[BookmarkEntry]): []BookmarkEntry {
+    let kArgs = [sqlite.Value.Text("bookmarks_seeded")]
+    var seeded = false
+    match s.db.queryAll("SELECT v FROM meta WHERE k = ?", &kArgs) {
+        Ok(rows) { if rows.rowCount() > 0 { seeded = true } }
+        Err(_) {}
+    }
+    let guardianUrl = "https://www.theguardian.com/uk"
+    var defHasGuardian = false
+    for i in 0..len(defaults) {
+        if defaults[i].url == guardianUrl { defHasGuardian = true; break }
+    }
+    if !seeded {
+        let existing = s.loadBookmarks()
+        if len(existing) == 0 {
+            for i in 0..len(defaults) {
+                let _r = s.addBookmark(&defaults[i].title, &defaults[i].url)
+            }
+        }
+        let mArgs = [sqlite.Value.Text("bookmarks_seeded"), sqlite.Value.Text("1")]
+        let _m = s.db.run("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)", &mArgs)
+        if defHasGuardian {
+            let gArgs = [sqlite.Value.Text("bm_guardian_v1"), sqlite.Value.Text("1")]
+            let _g = s.db.run("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)", &gArgs)
+        }
+    } else if defHasGuardian {
+        let gKey = [sqlite.Value.Text("bm_guardian_v1")]
+        var migrated = false
+        match s.db.queryAll("SELECT v FROM meta WHERE k = ?", &gKey) {
+            Ok(rows) { if rows.rowCount() > 0 { migrated = true } }
+            Err(_) {}
+        }
+        if !migrated {
+            let existing = s.loadBookmarks()
+            var hasG = false
+            for i in 0..len(existing) { if existing[i].url == guardianUrl { hasG = true; break } }
+            let addOk = hasG || s.addBookmark(&"The Guardian", &guardianUrl).isOk()
+            if addOk {
+                let gArgs = [sqlite.Value.Text("bm_guardian_v1"), sqlite.Value.Text("1")]
+                let _g = s.db.run("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)", &gArgs)
+            }
+        }
+    }
+    return s.loadBookmarks()
+}

@@ -6,6 +6,7 @@
 // Zero OS / socket / display imports directly: uses ../host/arena, ../host/protocol_wire,
 // and ipc_client selector (plat_headless, plat_linux, plat_win64).
 
+import "math"
 import "os"
 import "strings"
 import "ipc_client"
@@ -15,6 +16,10 @@ import "../host/themes"
 
 pub const FNV_OFFSET_32: u32 = 0x811C9DC5
 const FNV_PRIME_32: int = 16777619
+
+pub const IMG_FIT_FILL: int = 0
+pub const IMG_FIT_COVER: int = 1
+pub const IMG_FIT_CONTAIN: int = 2
 
 pub type SurfaceInfo = value record {
     pub winId: int
@@ -55,8 +60,28 @@ pub type NavEvent = value record {
 }
 
 pub type LinkReq = value record {
-    pub linkId: int
+    pub linkId: u64
     pub target: str
+}
+
+pub type FontDefReq = record {
+    pub fontId: int
+    pub ttfBytes: []byte
+}
+
+pub type DefinedFontEntry = value record {
+    pub hash1: u64
+    pub hash2: u64
+    pub byteLen: int
+    pub fontId: int
+}
+
+pub type ImageDefReq = record {
+    pub imgId: u32
+    pub wPx: int
+    pub hPx: int
+    pub fmt: int
+    pub rgba: []byte
 }
 
 pub type PortalReq = value record {
@@ -101,6 +126,14 @@ pub type CanvasHoverEvent = value record {
     pub id: u32
     pub normX: float
     pub normY: float
+}
+
+pub type CanvasHitEvent = value record {
+    pub widgetId: u32
+    pub hitKind: int
+    pub id64: u64
+    pub xPt: float
+    pub yPt: float
 }
 
 pub type FileDropOfferEvent = value record {
@@ -155,9 +188,16 @@ pub type ClientSpan = record {
     pub fontFlags: int
 }
 
-// Encode a DefineLink id in the span's font flags (bits 8..13); the text wire
-// record stays 8 bytes because the builder packs it into the span word.
-pub fn spanLink(linkId: int): int { return (linkId & 0x3F) << 8 }
+pub type RichSpan = record {
+    pub text: str
+    pub fgRgba: u32
+    pub fontFlags: int
+    pub linkId: u64
+}
+
+// Encode a DefineLink id in the span's font flags (bits 8..63, up to 56 bits);
+// use RichSpan + textRichSpans for arbitrary 64-bit u64 link IDs.
+pub fn spanLink(linkId: int): int { return (linkId & 0x00FFFFFFFFFFFFFF) << 8 }
 
 pub type ClientNode = record {
     pub id: u32
@@ -196,6 +236,10 @@ pub type ClientNode = record {
     pub spanOff: int
     pub spanCount: int
     pub extFlags: u32
+    pub posOffX: float
+    pub posOffY: float
+    pub posZIndex: int
+    pub posFlags: int
     pub canvasFlags: int
     pub canvasHash: u32
     pub canvasLogicalW: float
@@ -319,7 +363,9 @@ pub type Ui = record {
     pub txOutbox: [][]byte
 
     // Deferred command queues (sent on commitFrame)
+    pub nextAllocStyleId: int
     pub pendingStyles: []StyleEntry
+    pub pendingDefinedImages: []ImageDefReq
     pub pendingShmBinds: []ShmBindReq
     pub pendingShmReleases: []int
     pub pendingPtySpawns: []PtySpawnReq
@@ -330,6 +376,9 @@ pub type Ui = record {
     pub pendingKeyBinds: []KeyBindReq
     pub pendingRoutes: []str
     pub pendingLinks: []LinkReq
+    pub pendingFonts: []FontDefReq
+    pub customFontCache: []DefinedFontEntry
+    pub nextCustomFontId: int
     pub pendingPortals: []PortalReq
     pub pendingImageBlobs: []ImageBlobReq
     pub isRemote: bool
@@ -369,6 +418,7 @@ pub type Ui = record {
     pub inputNavEvents: []InputNavEvent
     pub dropEvents: []DropEvent
     pub canvasHoverEvents: []CanvasHoverEvent
+    pub canvasHitEvents: []CanvasHitEvent
     pub fileDropOffers: []FileDropOfferEvent
     pub windowCloseRequests: []int
     pub pendingPings: []u32
@@ -390,7 +440,9 @@ fn emptyUi(): Ui {
         rxPos: 0,
         tmpRx: array(65536, 0),
         txOutbox: [],
+        nextAllocStyleId: 64,
         pendingStyles: [],
+        pendingDefinedImages: [],
         pendingShmBinds: [],
         pendingShmReleases: [],
         pendingPtySpawns: [],
@@ -401,6 +453,9 @@ fn emptyUi(): Ui {
         pendingKeyBinds: [],
         pendingRoutes: [],
         pendingLinks: [],
+        pendingFonts: [],
+        customFontCache: [],
+        nextCustomFontId: 0,
         pendingPortals: [],
         pendingImageBlobs: [],
         isRemote: false,
@@ -434,6 +489,7 @@ fn emptyUi(): Ui {
         inputNavEvents: [],
         dropEvents: [],
         canvasHoverEvents: [],
+        canvasHitEvents: [],
         fileDropOffers: [],
         windowCloseRequests: [],
         pendingPings: [],
@@ -492,6 +548,13 @@ pub fn (ui: mut &Ui) close() {
     ui.isClosed = true
 }
 
+pub fn (ui: &Ui) connFd(): int {
+    if ui.hasConn && !ui.isClosed && len(ui.conns) > 0 {
+        return ipc_client.ipcFd(&ui.conns[0])
+    }
+    return -1
+}
+
 // ── Upstream Event Decoding (Host -> Client) ─────────────────────────────────
 
 pub fn (ui: mut &Ui) clearFrameEvents() {
@@ -505,6 +568,7 @@ pub fn (ui: mut &Ui) clearFrameEvents() {
     ui.inputNavEvents = []
     ui.dropEvents = []
     ui.canvasHoverEvents = []
+    ui.canvasHitEvents = []
     ui.fileDropOffers = []
     ui.authEvents = []
     ui.navigateEvents = []
@@ -618,6 +682,15 @@ fn decodeUpstreamFrame(ui: mut &Ui, rd: mut &protocol_wire.WireReader, opCount: 
             let nx = rd.f32()
             let ny = rd.f32()
             append(mut &ui.canvasHoverEvents, CanvasHoverEvent{id: cid, normX: nx, normY: ny})
+        } else if op == protocol_wire.UP_CANVAS_HIT {
+            let wid = rd.u32()
+            let hk = rd.u8()
+            let id64 = rd.u64()
+            let lx = rd.f32()
+            let ly = rd.f32()
+            append(mut &ui.canvasHitEvents, CanvasHitEvent{
+                widgetId: wid, hitKind: hk, id64: id64, xPt: lx, yPt: ly
+            })
         } else if op == protocol_wire.UP_FILE_DROP_OFFER {
             let dst = rd.u32()
             let sz = rd.u64()
@@ -861,7 +934,52 @@ pub fn (ui: mut &Ui) toggleTheme() {
 // ── Retained Commands & Styles ───────────────────────────────────────────────
 
 pub fn (ui: mut &Ui) defineStyle(styleId: int, def: arena.StyleDef) {
+    if styleId + 1 > ui.nextAllocStyleId {
+        ui.nextAllocStyleId = styleId + 1
+    }
     append(mut &ui.pendingStyles, StyleEntry{id: styleSlot(styleId), def: def})
+}
+
+pub fn (ui: mut &Ui) allocStyle(def: arena.StyleDef): int {
+    let id = ui.nextAllocStyleId
+    ui.nextAllocStyleId += 1
+    ui.defineStyle(id, def)
+    return id
+}
+
+pub fn (ui: mut &Ui) allocStyleRange(count: int): int {
+    let base = ui.nextAllocStyleId
+    if count > 0 {
+        ui.nextAllocStyleId += count
+    }
+    return base
+}
+
+pub fn (ui: mut &Ui) defineImage(imgId: u32, wPx: int, hPx: int, rgba: &[byte]) {
+    var copy: []byte = []
+    for i in 0..len(rgba) { append(mut &copy, rgba[i]) }
+    append(mut &ui.pendingDefinedImages, ImageDefReq{
+        imgId: imgId, wPx: wPx, hPx: hPx, fmt: protocol_wire.IMG_FMT_RGBA8, rgba: copy
+    })
+}
+
+pub fn (ui: mut &Ui) undefineImage(imgId: u32) {
+    append(mut &ui.pendingDefinedImages, ImageDefReq{
+        imgId: imgId, wPx: 0, hPx: 0, fmt: protocol_wire.IMG_FMT_RGBA8, rgba: []
+    })
+}
+
+pub fn (ui: &Ui) canvasHits(): &[CanvasHitEvent] {
+    return &ui.canvasHitEvents
+}
+
+pub fn (ui: &Ui) canvasHitFor(widgetId: u32): Option[CanvasHitEvent] {
+    for i in 0..len(ui.canvasHitEvents) {
+        if ui.canvasHitEvents[i].widgetId == widgetId {
+            return Some(ui.canvasHitEvents[i])
+        }
+    }
+    return None
 }
 
 pub fn (ui: mut &Ui) setWindowTitle(title: &str) {
@@ -958,8 +1076,7 @@ pub fn (ui: mut &Ui) endWindow() {
 
 pub fn (ui: mut &Ui) pushId(salt: int) {
     let top = ui.idStack[len(ui.idStack) - 1]
-    let nextSeed = fnv1aU32(top.seed, salt ^ top.siblingOrd)
-    ui.idStack[len(ui.idStack) - 1].siblingOrd += 1
+    let nextSeed = fnv1aU32(top.seed, salt)
     append(mut &ui.idStack, IdScope{
         nodeId: top.nodeId,
         seed: nextSeed,
@@ -970,9 +1087,10 @@ pub fn (ui: mut &Ui) pushId(salt: int) {
 
 pub fn (ui: mut &Ui) popId() {
     if len(ui.idStack) > 1 {
-        let popped = ui.idStack[len(ui.idStack) - 1]
-        let _d = pop(mut &ui.idStack)
-        ui.idStack[len(ui.idStack) - 1].lastChildId = popped.lastChildId
+        let popped = pop(mut &ui.idStack)
+        if popped.lastChildId != u32(0) {
+            ui.idStack[len(ui.idStack) - 1].lastChildId = popped.lastChildId
+        }
     }
 }
 
@@ -1034,6 +1152,10 @@ fn appendNode(ui: mut &Ui, id: u32, kind: int, flags: int, styleId: int,
         spanOff: 0,
         spanCount: 0,
         extFlags: u32(0),
+        posOffX: 0.0f,
+        posOffY: 0.0f,
+        posZIndex: 0,
+        posFlags: 0,
         canvasFlags: 0,
         canvasHash: u32(0),
         canvasLogicalW: 0.0f,
@@ -1109,11 +1231,43 @@ fn addTextSpansNode(ui: mut &Ui, callTag: int, flags: int, spans: &[]ClientSpan,
         let sp = &spans[i]
         fullText += sp.text
         var ts = arena.makeTextSpan(len(sp.text), sp.fontFlags & 3, sp.fgRgba)
-        let linkId = (sp.fontFlags >> 8) & 0x3F
-        if linkId > 0 { ts = arena.makeLinkSpan(len(sp.text), sp.fontFlags & 3, sp.fgRgba, linkId) }
+        let linkId = u64((sp.fontFlags >> 8) & 0x00FFFFFFFFFFFFFF)
+        if linkId != u64(0) { ts = arena.makeLinkSpan64(len(sp.text), sp.fontFlags & 3, sp.fgRgba, linkId) }
         append(mut &ui.spanScratch, ts)
         sh = fnv1aU32(sh, int(ts.word0))
         sh = fnv1aU32(sh, int(ts.fgRgba))
+        sh = fnv1aU32(sh, int(ts.linkId & u64(0xFFFFFFFF)))
+        sh = fnv1aU32(sh, int((ts.linkId >> 32) & u64(0xFFFFFFFF)))
+    }
+    if sh == u32(0) { sh = u32(1) }
+    ui.currNodes[idx].text = fullText
+    ui.currNodes[idx].textHash = hashStr32(&ui.currNodes[idx].text)
+    ui.currNodes[idx].spanOff = off
+    ui.currNodes[idx].spanCount = len(spans)
+    ui.currNodes[idx].spanHash = sh
+    return id
+}
+
+fn addRichSpansNode(ui: mut &Ui, callTag: int, flags: int, spans: &[]RichSpan,
+                    styleId: int, sx: arena.AxisSpec, sy: arena.AxisSpec): u32 {
+    let id = allocWidgetId(ui, callTag, None)
+    let idx = appendNode(ui, id, arena.KIND_TEXT, flags, styleId, u32(0), 0, sx, sy)
+    var fullText = ""
+    let off = len(ui.spanScratch)
+    var sh = FNV_OFFSET_32
+    for i in 0..len(spans) {
+        let sp = &spans[i]
+        fullText += sp.text
+        let ts = if sp.linkId != u64(0) {
+            arena.makeLinkSpan64(len(sp.text), sp.fontFlags & 3, sp.fgRgba, sp.linkId)
+        } else {
+            arena.makeTextSpan(len(sp.text), sp.fontFlags & 3, sp.fgRgba)
+        }
+        append(mut &ui.spanScratch, ts)
+        sh = fnv1aU32(sh, int(ts.word0))
+        sh = fnv1aU32(sh, int(ts.fgRgba))
+        sh = fnv1aU32(sh, int(ts.linkId & u64(0xFFFFFFFF)))
+        sh = fnv1aU32(sh, int((ts.linkId >> 32) & u64(0xFFFFFFFF)))
     }
     if sh == u32(0) { sh = u32(1) }
     ui.currNodes[idx].text = fullText
@@ -1132,6 +1286,16 @@ pub fn (ui: mut &Ui) textSpans(callTag: int, spans: &[]ClientSpan, styleId: int,
 pub fn (ui: mut &Ui) textSpansWrapped(callTag: int, spans: &[]ClientSpan, styleId: int,
                                       sx: arena.AxisSpec, sy: arena.AxisSpec): u32 {
     return addTextSpansNode(ui, callTag, arena.NF_WRAP_TEXT, spans, styleId, sx, sy)
+}
+
+pub fn (ui: mut &Ui) textRichSpans(callTag: int, spans: &[]RichSpan, styleId: int,
+                                   sx: arena.AxisSpec, sy: arena.AxisSpec): u32 {
+    return addRichSpansNode(ui, callTag, 0, spans, styleId, sx, sy)
+}
+
+pub fn (ui: mut &Ui) textRichSpansWrapped(callTag: int, spans: &[]RichSpan, styleId: int,
+                                          sx: arena.AxisSpec, sy: arena.AxisSpec): u32 {
+    return addRichSpansNode(ui, callTag, arena.NF_WRAP_TEXT, spans, styleId, sx, sy)
 }
 
 pub fn (ui: mut &Ui) button(callTag: int, label: &str, styleId: int,
@@ -1387,10 +1551,12 @@ fn hashBytes32(b: &[byte], seed: int): u32 {
 }
 
 // A retained vector canvas (kind 6). cmds is the binary draw list from
-// spec 07 section 2; the host rebuilds GPU instances locally.
+// spec 07 section 2 + 2D display-list commands 0x07..0x0D; the host rebuilds GPU instances locally.
 pub fn (ui: mut &Ui) canvas(callTag: int, styleId: int, sx: arena.AxisSpec, sy: arena.AxisSpec, canvasFlags: int, logicalW: float, logicalH: float, cmds: &[byte]): u32 {
     let id = allocWidgetId(ui, callTag, None)
-    let nodeFlags = if (canvasFlags & arena.CF_REPORT_HOVER) != 0 { arena.NF_INTERACTIVE } else { 0 }
+    let nodeFlags = if (canvasFlags & (arena.CF_REPORT_HOVER | arena.CF_INTERACTIVE)) != 0 {
+        arena.NF_INTERACTIVE
+    } else { 0 }
     let idx = appendNode(ui, id, arena.KIND_CANVAS, nodeFlags, styleId, u32(0), 0, sx, sy)
     ui.currNodes[idx].canvasFlags = canvasFlags
     ui.currNodes[idx].canvasLogicalW = logicalW
@@ -1402,10 +1568,141 @@ pub fn (ui: mut &Ui) canvas(callTag: int, styleId: int, sx: arena.AxisSpec, sy: 
     return id
 }
 
+fn cvAppendU16(buf: mut &[]byte, v: int) {
+    append(buf, byte(v & 0xFF))
+    append(buf, byte((v >> 8) & 0xFF))
+}
+
+fn cvAppendU32(buf: mut &[]byte, v: u32) {
+    let x = int(v)
+    append(buf, byte(x & 0xFF))
+    append(buf, byte((x >> 8) & 0xFF))
+    append(buf, byte((x >> 16) & 0xFF))
+    append(buf, byte((x >> 24) & 0xFF))
+}
+
+fn cvAppendU64(buf: mut &[]byte, v: u64) {
+    for i in 0..8 {
+        append(buf, byte((v >> (i * 8)) & u64(0xFF)))
+    }
+}
+
+fn cvAppendF32(buf: mut &[]byte, v: float) {
+    let bits = int(math.bitsOf32(v))
+    append(buf, byte(bits & 0xFF))
+    append(buf, byte((bits >> 8) & 0xFF))
+    append(buf, byte((bits >> 16) & 0xFF))
+    append(buf, byte((bits >> 24) & 0xFF))
+}
+
+pub fn canvasPushClip(buf: mut &[]byte, x: float, y: float, w: float, h: float) {
+    append(buf, byte(arena.CANVAS_CMD_PUSH_CLIP))
+    cvAppendF32(buf, x)
+    cvAppendF32(buf, y)
+    cvAppendF32(buf, w)
+    cvAppendF32(buf, h)
+}
+
+pub fn canvasPopClip(buf: mut &[]byte) {
+    append(buf, byte(arena.CANVAS_CMD_POP_CLIP))
+}
+
+pub fn canvasPushBorderRect(buf: mut &[]byte, x: float, y: float, w: float, h: float, rad: float,
+                            bgRgba: u32, bT: int, bR: int, bB: int, bL: int,
+                            cT: u32, cR: u32, cB: u32, cL: u32) {
+    append(buf, byte(arena.CANVAS_CMD_FILL_BORDER_RECT))
+    cvAppendF32(buf, x)
+    cvAppendF32(buf, y)
+    cvAppendF32(buf, w)
+    cvAppendF32(buf, h)
+    cvAppendF32(buf, rad)
+    cvAppendU32(buf, bgRgba)
+    append(buf, byte(max(0, min(255, bT))))
+    append(buf, byte(max(0, min(255, bR))))
+    append(buf, byte(max(0, min(255, bB))))
+    append(buf, byte(max(0, min(255, bL))))
+    cvAppendU32(buf, cT)
+    cvAppendU32(buf, cR)
+    cvAppendU32(buf, cB)
+    cvAppendU32(buf, cL)
+}
+
+pub fn canvasPushGradient(buf: mut &[]byte, x: float, y: float, w: float, h: float, rad: float,
+                          col0: u32, col1: u32, angleDeg: int) {
+    append(buf, byte(arena.CANVAS_CMD_FILL_GRADIENT))
+    cvAppendF32(buf, x)
+    cvAppendF32(buf, y)
+    cvAppendF32(buf, w)
+    cvAppendF32(buf, h)
+    cvAppendF32(buf, rad)
+    cvAppendU32(buf, col0)
+    cvAppendU32(buf, col1)
+    cvAppendU16(buf, angleDeg)
+}
+
+pub fn canvasPushImage(buf: mut &[]byte, x: float, y: float, w: float, h: float, rad: float,
+                       imgId: u32, fitMode: int, su0: float, sv0: float, su1: float, sv1: float) {
+    append(buf, byte(arena.CANVAS_CMD_DRAW_IMAGE))
+    cvAppendF32(buf, x)
+    cvAppendF32(buf, y)
+    cvAppendF32(buf, w)
+    cvAppendF32(buf, h)
+    cvAppendF32(buf, rad)
+    cvAppendU32(buf, imgId)
+    append(buf, byte(fitMode & 0xFF))
+    cvAppendF32(buf, su0)
+    cvAppendF32(buf, sv0)
+    cvAppendF32(buf, su1)
+    cvAppendF32(buf, sv1)
+}
+
+pub fn canvasPushTextRun(buf: mut &[]byte, x: float, y: float, fontId: int, fontFlags: int,
+                         sizePt: int, rgba: u32, text: &str) {
+    let n = min(65535, len(text))
+    append(buf, byte(arena.CANVAS_CMD_DRAW_TEXT_RUN))
+    cvAppendF32(buf, x)
+    cvAppendF32(buf, y)
+    cvAppendU16(buf, fontId)
+    append(buf, byte(fontFlags & 0xFF))
+    cvAppendU16(buf, sizePt)
+    cvAppendU32(buf, rgba)
+    cvAppendU16(buf, n)
+    for i in 0..n { append(buf, text[i]) }
+}
+
+pub fn canvasPushHitRegion(buf: mut &[]byte, x: float, y: float, w: float, h: float,
+                           cursorKind: int, hitKind: int, id64: u64) {
+    append(buf, byte(arena.CANVAS_CMD_HIT_REGION))
+    cvAppendF32(buf, x)
+    cvAppendF32(buf, y)
+    cvAppendF32(buf, w)
+    cvAppendF32(buf, h)
+    append(buf, byte(cursorKind & 0xFF))
+    append(buf, byte(hitKind & 0xFF))
+    cvAppendU64(buf, id64)
+}
+
 // Sets the extended (spec-07) node flags on a widget built this frame.
 pub fn (ui: mut &Ui) setExtFlags(id: u32, flags: u32) {
     let at = findCurrNodeIdx(ui, id)
     if at >= 0 { ui.currNodes[at].extFlags = flags }
+}
+
+pub fn (ui: mut &Ui) setAbsPos(id: u32, offXPt: float, offYPt: float, zIndex: int) {
+    let at = ui.currIdxById.getOr(&id, -1)
+    if at >= 0 && at < len(ui.currNodes) {
+        ui.currNodes[at].posOffX = offXPt
+        ui.currNodes[at].posOffY = offYPt
+        ui.currNodes[at].posZIndex = zIndex
+        ui.currNodes[at].posFlags = arena.POS_FLAG_ABS
+    }
+}
+
+pub fn (ui: mut &Ui) setZIndex(id: u32, zIndex: int) {
+    let at = ui.currIdxById.getOr(&id, -1)
+    if at >= 0 && at < len(ui.currNodes) {
+        ui.currNodes[at].posZIndex = zIndex
+    }
 }
 
 fn writePatchText(ui: &Ui, ww: mut &protocol_wire.WireWriter, id: u32, text: &str) {
@@ -1417,9 +1714,8 @@ fn writePatchText(ui: &Ui, ww: mut &protocol_wire.WireWriter, id: u32, text: &st
 }
 
 fn findCurrNodeIdx(ui: &Ui, id: u32): int {
-    for i in 0..len(ui.currNodes) {
-        if ui.currNodes[i].id == id { return i }
-    }
+    let at = ui.currIdxById.getOr(&id, -1)
+    if at >= 0 && at < len(ui.currNodes) { return at }
     return -1
 }
 
@@ -1457,8 +1753,50 @@ pub fn (ui: mut &Ui) setRoute(route: &str) {
     append(mut &ui.pendingRoutes, route.clone())
 }
 
-pub fn (ui: mut &Ui) defineLink(linkId: int, target: &str) {
+pub fn (ui: mut &Ui) defineLink64(linkId: u64, target: &str) {
     append(mut &ui.pendingLinks, LinkReq{linkId: linkId, target: target.clone()})
+}
+
+pub fn (ui: mut &Ui) defineLink(linkId: int, target: &str) {
+    if linkId <= 0 { return }
+    ui.defineLink64(u64(linkId), target)
+}
+
+fn fnv1aBytes64(b: &[byte], offset: u64, prime: u64): u64 {
+    var h = offset
+    for i in 0..len(b) {
+        h = (h ^ u64(int(b[i]))) *% prime
+    }
+    return h
+}
+
+pub fn (ui: mut &Ui) defineFont(fontId: int, ttfBytes: &[byte]) {
+    var copy: []byte = []
+    for i in 0..len(ttfBytes) { append(mut &copy, ttfBytes[i]) }
+    append(mut &ui.pendingFonts, FontDefReq{fontId: fontId, ttfBytes: copy})
+}
+
+/// Allocates a connection-unique custom font ID in `[minId, maxId]` with content-hash
+/// deduplication across tabs sharing this `Ui` connection. Returns 0 if exhausted or empty.
+pub fn (ui: mut &Ui) defineCustomFont(minId: int, maxId: int, ttfBytes: &[byte]): int {
+    let n = len(ttfBytes)
+    if n == 0 || minId > maxId { return 0 }
+    let h1 = fnv1aBytes64(ttfBytes, (u64(0xcbf29ce4) << 32) | u64(0x84222325),
+                          (u64(0x00000100) << 32) | u64(0x000001b3))
+    let h2 = fnv1aBytes64(ttfBytes, (u64(0x9e3779b9) << 32) | u64(0x7f4a7c15),
+                          (u64(0xbf58476d) << 32) | u64(0x1ce4e5b9))
+    for i in 0..len(ui.customFontCache) {
+        let e = ui.customFontCache[i]
+        if e.byteLen == n && e.hash1 == h1 && e.hash2 == h2 && e.fontId >= minId && e.fontId <= maxId {
+            return e.fontId
+        }
+    }
+    let fid = if ui.nextCustomFontId >= minId { ui.nextCustomFontId } else { minId }
+    if fid > maxId { return 0 }
+    ui.nextCustomFontId = fid + 1
+    append(mut &ui.customFontCache, DefinedFontEntry{hash1: h1, hash2: h2, byteLen: n, fontId: fid})
+    ui.defineFont(fid, ttfBytes)
+    return fid
 }
 
 pub fn (ui: mut &Ui) mountPortal(containerId: u32, uri: &str, flags: int) {
@@ -1507,7 +1845,10 @@ fn emitSpansFromUi(ui: &Ui, ww: mut &protocol_wire.WireWriter, n: &ClientNode) {
 
 fn emitNodePayloadsOnMount(ui: &Ui, ww: mut &protocol_wire.WireWriter, n: &ClientNode) {
     if n.extFlags != u32(0) {
-        ww.opPatchExtFlags(n.id, u32(0xFFFFFFFF), n.extFlags)
+        ww.opPatchExtFlags(n.id, u32(0), n.extFlags)
+    }
+    if n.posFlags != 0 || n.posZIndex != 0 || n.posOffX != 0.0f || n.posOffY != 0.0f {
+        ww.opPatchPos(n.id, n.posOffX, n.posOffY, n.posZIndex, n.posFlags)
     }
     if n.kind == arena.KIND_TEXT || n.kind == arena.KIND_INPUT {
         if n.kind == arena.KIND_TEXT && n.spanCount > 0 {
@@ -1541,6 +1882,18 @@ fn emitGridColsFromUi(ui: &Ui, ww: mut &protocol_wire.WireWriter, n: &ClientNode
 
 pub fn (ui: mut &Ui) commitFrame(): bool {
     var ww = protocol_wire.newWireWriter()
+
+    for fi in 0..len(ui.pendingFonts) {
+        let fr = &ui.pendingFonts[fi]
+        ww.opDefineFont(fr.fontId, &fr.ttfBytes)
+    }
+    ui.pendingFonts = []
+
+    for ii in 0..len(ui.pendingDefinedImages) {
+        let ir = &ui.pendingDefinedImages[ii]
+        ww.opDefineImage(ir.imgId, ir.wPx, ir.hPx, ir.fmt, &ir.rgba)
+    }
+    ui.pendingDefinedImages = []
 
     for si in 0..len(ui.pendingStyles) {
         let st = &ui.pendingStyles[si]
@@ -1687,7 +2040,11 @@ pub fn (ui: mut &Ui) commitFrame(): bool {
                         }
                     }
                     if n.extFlags != old.extFlags {
-                        ww.opPatchExtFlags(n.id, u32(0xFFFFFFFF), n.extFlags)
+                        ww.opPatchExtFlags(n.id, u32(0), n.extFlags)
+                    }
+                    if n.posFlags != old.posFlags || n.posZIndex != old.posZIndex ||
+                       n.posOffX != old.posOffX || n.posOffY != old.posOffY {
+                        ww.opPatchPos(n.id, n.posOffX, n.posOffY, n.posZIndex, n.posFlags)
                     }
                 }
             }
@@ -1751,7 +2108,7 @@ pub fn (ui: mut &Ui) commitFrame(): bool {
     ui.pendingRoutes = []
 
     for li in 0..len(ui.pendingLinks) {
-        ww.opDefineLink(ui.pendingLinks[li].linkId, &ui.pendingLinks[li].target)
+        ww.opDefineLink64(ui.pendingLinks[li].linkId, &ui.pendingLinks[li].target)
     }
     ui.pendingLinks = []
 

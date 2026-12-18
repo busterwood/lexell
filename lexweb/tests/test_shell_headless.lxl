@@ -1,0 +1,1514 @@
+// test_shell_headless: End-to-end headless LexUI host verification for LexWeb
+// Phase 1 Browser Chrome UI & Tab/Portal Manager (`lexweb/shell/shell_ui.lxl`).
+//
+// Verifies:
+//   1. Corpus WARC rendering (`wikipedia.warc`) + S-line UP_INSPECT_DUMP (omnibox, tab title, Shield badge, content)
+//   2. Multi-tab workflow (`+` new tab, omnibox input `warc://hacker-news`, tab switching)
+//   3. 30s unfocused background tab lifecycle trim (`trimmedForBg`, `nextWakeupMs == -1` quiescent 0 wakeups/sec, refocus relayout)
+//   4. DevTools Inspector drawer toggle (button + F12 shortcut) & S-line dump metrics
+//   5. Bookmarks, theme toggle, download shelf status bar, and OP_MOUNT_PORTAL (`lexui://`)
+//   6. Tab crash simulation -> native Crash Card -> click Reload Tab -> clean recovery
+//   7. UP_NAVIGATE `/lexweb/nav/<href>` relative URL resolution + Back/Forward history + Ctrl+W tab close
+
+import "base64"
+import "net"
+import "os"
+import "strings"
+import "task"
+import "../css/css_parse" as css
+import "../dom/arena_dom" as dom
+import "../dom/html5"
+import "../shell/devtools"
+import "../shell/page_session"
+import "../shell/shell_ui"
+import "../../lexui/host/arena" as lex_arena
+import "../../lexui/host/grid_vt"
+import "../../lexui/host/layout_clay"
+import "../../lexui/host/plat_types"
+import "../../lexui/host/platform_headless"
+import "../../lexui/host/protocol_host"
+import "../../lexui/host/protocol_wire"
+import "../../lexui/host/vk_quads"
+import "../../lexui/client/lexui"
+import "../../lexui/client/lexui_widgets"
+
+fn fail(msg: &str): never {
+    eprintln("FAIL(test_shell_headless): " + msg)
+    os.quit(1)
+}
+
+fn assertTrue(cond: bool, msg: &str) {
+    if !cond { fail(msg) }
+}
+
+fn assertEqInt(got: int, want: int, msg: &str) {
+    if got != want {
+        fail(msg + " (got " + intToStr(got) + ", want " + intToStr(want) + ")")
+    }
+}
+
+fn assertEqStr(got: &str, want: &str, msg: &str) {
+    if got != want {
+        fail(msg + " (got \"" + got.clone() + "\", want \"" + want.clone() + "\")")
+    }
+}
+
+fn noopModal(_m: plat_types.SurfaceMetrics) {}
+
+type HeadlessRig = record {
+    host: platform_headless.PlatHost
+    metrics: plat_types.SurfaceMetrics
+    ar: lex_arena.NodeArena
+    fb: vk_quads.VkFrameBuilder
+    grids: []grid_vt.GridState
+    ptyG: FastMap[int, int]
+    ptyW: FastMap[int, u32]
+    proto: protocol_host.ProtoHostState
+    pal: []int
+    appCid: plat_types.ClientId
+    ctrlCid: plat_types.ClientId
+    syncSeq: u32
+}
+
+fn newHeadlessRig(): HeadlessRig {
+    let cfg = plat_types.WindowConfig{
+        title: "LexWeb-Shell-Headless", widthPt: 1280, heightPt: 800,
+        appId: "lexweb-shell-test", socketPath: "", controlSocket: "", headless: true
+    }
+    var initRes = match platform_headless.plat_init(cfg) {
+        Ok(v) { v }
+        Err(e) { fail(&("plat_init: " + e)) }
+    }
+    let initMetrics = initRes.metrics
+    let pal: []int = [0x45475A, 0xF38BA8, 0xA6E3A1, 0xF9E2AF, 0x89B4FA, 0xF5C2E7, 0x94E2D5, 0xBAC2DE]
+    var rig = HeadlessRig{
+        host: initRes.host,
+        metrics: initMetrics,
+        ar: lex_arena.newArena(),
+        fb: vk_quads.newFrameBuilder(),
+        grids: [],
+        ptyG: newFastMap[int, int](),
+        ptyW: newFastMap[int, u32](),
+        proto: protocol_host.newProtoHostState(),
+        pal: pal,
+        appCid: plat_types.NULL_ID,
+        ctrlCid: plat_types.NULL_ID,
+        syncSeq: u32(1)
+    }
+    rig.appCid = platform_headless.headless_add_client(mut &rig.host, false)
+    rig.ctrlCid = platform_headless.headless_add_client(mut &rig.host, true)
+    pumpHost(mut &rig)
+    return rig
+}
+
+fn pumpHost(rig: mut &HeadlessRig) {
+    var events: []plat_types.PlatformEvent = []
+    var scratch: []byte = []
+    let nev = platform_headless.plat_poll(mut &rig.host, 0, mut &events, mut &scratch, noopModal)
+    for ei in 0..nev {
+        let ev = events[ei]
+        match ev.kind {
+            plat_types.PlatformEventKind.ClientConnected {
+                protocol_host.onClientConnected(mut &rig.proto, mut &rig.host, ev.id, ev.a != 0, rig.metrics)
+            }
+            plat_types.PlatformEventKind.ClientReadable {
+                protocol_host.pollAndProcessClients(mut &rig.proto, mut &rig.host, ev.id, mut &rig.ar, mut &rig.fb,
+                    mut &rig.grids, mut &rig.ptyG, mut &rig.ptyW, u32(0), mut &rig.metrics,
+                    8, 16, 16, 100, 0xCDD6F4, 0x1E1E2E, 0xF5E0DC, &rig.pal)
+                rig.proto.openedWindowIds = []
+                for wi in 0..len(rig.proto.closedWindowIds) {
+                    platform_headless.plat_close_window(mut &rig.host, u32(rig.proto.closedWindowIds[wi]))
+                }
+                rig.proto.closedWindowIds = []
+            }
+            else {}
+        }
+    }
+    let tm = layout_clay.TextMetrics{charW: 8.0f, lineH: 16.0f}
+    if rig.proto.appRootId != u32(0) {
+        let _ls = layout_clay.runLayoutForRoot(mut &rig.ar, rig.ar.lookup(rig.proto.appRootId),
+                                               float(rig.metrics.widthPt), float(rig.metrics.heightPt), tm)
+    }
+    for wi in 0..len(rig.proto.windows) {
+        if rig.proto.windows[wi].active && rig.proto.windows[wi].rootId != u32(0) {
+            let wm = rig.proto.windows[wi].metrics
+            let _wls = layout_clay.runLayoutForRoot(mut &rig.ar, rig.ar.lookup(rig.proto.windows[wi].rootId),
+                                                    float(wm.widthPt), float(wm.heightPt), tm)
+        }
+    }
+}
+
+fn syncRoundTrip(rig: mut &HeadlessRig, ui: mut &lexui.Ui, app: mut &shell_ui.ShellApp, nowMs: int) {
+    // 1. Pull any upstream events from host -> client
+    let up = platform_headless.headless_client_take_tx(mut &rig.host, rig.appCid)
+    if len(up) > 0 {
+        ui.feedUpstreamBytes(&up)
+        shell_ui.handleEvents(mut &ui, mut &app, nowMs)
+    }
+    // 2. Render frame -> commit -> feed host
+    shell_ui.renderFrame(mut &ui, mut &app, nowMs)
+    let _ok = ui.commitFrame()
+    ui.clearFrameEvents()
+    let down = ui.takeDownstreamBytes()
+    if len(down) > 0 {
+        platform_headless.headless_client_feed_rx(mut &rig.host, rig.appCid, &down)
+        pumpHost(mut &rig)
+    }
+}
+
+fn inspectDumpWin(rig: mut &HeadlessRig, ui: mut &lexui.Ui, app: mut &shell_ui.ShellApp, winId: int, nowMs: int): str {
+    let seq = rig.syncSeq
+    rig.syncSeq = rig.syncSeq +% u32(1)
+    var cw = protocol_wire.newWireWriter()
+    cw.opInspectReq(seq, winId, u32(0), 0, 0)
+    let fr = cw.finishFrame()
+    platform_headless.headless_client_feed_rx(mut &rig.host, rig.ctrlCid, &fr)
+    pumpHost(mut &rig)
+
+    // Answer host Ping barrier if pending
+    let up = platform_headless.headless_client_take_tx(mut &rig.host, rig.appCid)
+    if len(up) > 0 {
+        ui.feedUpstreamBytes(&up)
+        shell_ui.renderFrame(mut &ui, mut &app, nowMs)
+        let _ok = ui.commitFrame()
+        ui.clearFrameEvents()
+        let dn = ui.takeDownstreamBytes()
+        if len(dn) > 0 {
+            platform_headless.headless_client_feed_rx(mut &rig.host, rig.appCid, &dn)
+            pumpHost(mut &rig)
+        }
+    }
+
+    let raw = platform_headless.headless_client_take_tx(mut &rig.host, rig.ctrlCid)
+    var pos = 0
+    var dump = ""
+    while pos + protocol_wire.FRAME_HEADER_BYTES <= len(raw) {
+        let h = protocol_wire.peekFrameHeader(&raw, pos).unwrap()
+        let end = pos + protocol_wire.FRAME_HEADER_BYTES + int(h.payloadBytes)
+        var rd = protocol_wire.newWireReader(&raw, pos + protocol_wire.FRAME_HEADER_BYTES, end)
+        for _oi in 0..int(h.opCount) {
+            if rd.avail() <= 0 || rd.err { break }
+            let op = rd.u8()
+            if op == protocol_wire.UP_INSPECT_DUMP {
+                let _sq = rd.u32()
+                let _st = rd.u8()
+                dump = rd.str32()
+            }
+        }
+        pos = end
+    }
+    return dump
+}
+
+fn inspectDump(rig: mut &HeadlessRig, ui: mut &lexui.Ui, app: mut &shell_ui.ShellApp, nowMs: int): str {
+    return inspectDumpWin(mut &rig, mut &ui, mut &app, 0, nowMs)
+}
+
+fn findWidgetForNode(m: &FastMap[u32, u32], targetNodeId: u32): u32 {
+    let ks = m.keys()
+    for i in 0..len(ks) {
+        match m.get(&ks[i]) {
+            Some(v) { if v == targetNodeId { return ks[i] } }
+            None {}
+        }
+    }
+    return u32(0)
+}
+
+fn injectClick(rig: mut &HeadlessRig, ui: mut &lexui.Ui, app: mut &shell_ui.ShellApp, widgetId: u32, nowMs: int) {
+    let seq = rig.syncSeq
+    rig.syncSeq = rig.syncSeq +% u32(1)
+    var cw = protocol_wire.newWireWriter()
+    cw.opInjectAction(seq, widgetId, protocol_wire.ACTION_CLICK, 0)
+    let fr = cw.finishFrame()
+    platform_headless.headless_client_feed_rx(mut &rig.host, rig.ctrlCid, &fr)
+    pumpHost(mut &rig)
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+}
+
+fn injectInputCommit(rig: mut &HeadlessRig, ui: mut &lexui.Ui, app: mut &shell_ui.ShellApp, inputId: u32, text: &str, nowMs: int) {
+    let seq = rig.syncSeq
+    rig.syncSeq = rig.syncSeq +% u32(1)
+    var cw = protocol_wire.newWireWriter()
+    cw.opInjectInput(seq, inputId, 1, 1, text)
+    let fr = cw.finishFrame()
+    platform_headless.headless_client_feed_rx(mut &rig.host, rig.ctrlCid, &fr)
+    pumpHost(mut &rig)
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+}
+
+fn injectInputTyping(rig: mut &HeadlessRig, ui: mut &lexui.Ui, app: mut &shell_ui.ShellApp, inputId: u32, text: &str, nowMs: int) {
+    let seq = rig.syncSeq
+    rig.syncSeq = rig.syncSeq +% u32(1)
+    var cw = protocol_wire.newWireWriter()
+    cw.opInjectInput(seq, inputId, 1, 0, text)
+    let fr = cw.finishFrame()
+    platform_headless.headless_client_feed_rx(mut &rig.host, rig.ctrlCid, &fr)
+    pumpHost(mut &rig)
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+}
+
+fn injectPointerClick(rig: mut &HeadlessRig, ui: mut &lexui.Ui, app: mut &shell_ui.ShellApp, xPt: float, yPt: float, nowMs: int) {
+    let seq = rig.syncSeq
+    rig.syncSeq = rig.syncSeq +% u32(1)
+    var cw = protocol_wire.newWireWriter()
+    cw.opInjectPointer(seq, 0, 1, xPt, yPt, 1, 0)
+    let fr = cw.finishFrame()
+    platform_headless.headless_client_feed_rx(mut &rig.host, rig.ctrlCid, &fr)
+    pumpHost(mut &rig)
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+}
+
+fn clickDomNodeOnCanvas(rig: mut &HeadlessRig, ui: mut &lexui.Ui, app: mut &shell_ui.ShellApp, nodeId: u32, nowMs: int) {
+    let cvWid = app.tabs[app.activeTabIdx].page.paintState.pageCanvasId
+    assertTrue(cvWid != u32(0), "Active tab mounted single KIND_CANVAS pageCanvasId")
+    let cvIdx = rig.ar.lookup(cvWid)
+    assertTrue(cvIdx != lex_arena.NULL_IDX, "Host arena contains pageCanvasId")
+    let cvNode = rig.ar.nodes[int(cvIdx)]
+    let bid = app.tabs[app.activeTabIdx].arena().nodes[int(nodeId)].layoutBoxId
+    assertTrue(bid != u32(0) && int(bid) < len(app.tabs[app.activeTabIdx].page.layoutTree.boxes), "Target DOM node has valid LayoutBox")
+    let bx = app.tabs[app.activeTabIdx].page.layoutTree.boxes[int(bid)]
+    let clickX = cvNode.rx() + bx.x + bx.w * 0.5f
+    let clickY = cvNode.ry() + bx.y + bx.h * 0.5f
+    injectPointerClick(mut &rig, mut &ui, mut &app, clickX, clickY, nowMs)
+}
+
+fn injectKey(rig: mut &HeadlessRig, ui: mut &lexui.Ui, app: mut &shell_ui.ShellApp, keycode: u32, mods: int, nowMs: int) {
+    let seq = rig.syncSeq
+    rig.syncSeq = rig.syncSeq +% u32(1)
+    var cw = protocol_wire.newWireWriter()
+    cw.opInjectKey(seq, 0, keycode, 1, mods)
+    let fr = cw.finishFrame()
+    platform_headless.headless_client_feed_rx(mut &rig.host, rig.ctrlCid, &fr)
+    pumpHost(mut &rig)
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+}
+
+fn main() {
+    var rig = newHeadlessRig()
+    var ui = lexui.newHeadless()
+    lexui.setInstanceSalt(4242)
+    shell_ui.initStyles(mut &ui)
+
+    var app = match shell_ui.newShellApp(false, &"lexweb/corpus/warc") {
+        Ok(a) { a }
+        Err(e) { fail(&("newShellApp: " + e)) }
+    }
+
+    var nowMs = 100000
+
+    // ── 1. Load real corpus WARC site (wikipedia.warc) and inspect S-line dump ──
+    shell_ui.loadWarcInTab(mut &app, mut &ui, 0, &"lexweb/corpus/warc/wikipedia.warc")
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+
+    assertEqStr(&app.tabs[0].page.url, &"https://en.wikipedia.org/wiki/Web_browser", "Tab 1 URL is Wikipedia")
+    assertTrue(app.totalBlockedTrackers >= 3, "EasyList Shield blocked >= 3 trackers on wikipedia.warc")
+    assertEqInt(shell_ui.nextWakeupMs(&app, nowMs), -1, "Single active tab has 0 quiescent wakeups (timeout -1)")
+
+    let dump1 = inspectDump(mut &rig, mut &ui, mut &app, nowMs)
+    assertTrue(len(dump1) > 200, "S-line dump non-empty for wikipedia.warc")
+    assertTrue(strings.contains(&dump1, &"Input"), "S-line dump contains Omnibox Input")
+    assertTrue(strings.contains(&dump1, &"en.wikipedia.org/wiki/Web_browser"), "S-line dump contains Wikipedia URL in omnibox")
+    assertTrue(strings.contains(&dump1, &"Wikipedia"), "S-line dump contains Wikipedia tab title & page content")
+    assertTrue(strings.contains(&dump1, &"Hacker News") && strings.contains(&dump1, &"BBC News") &&
+               strings.contains(&dump1, &"MDN Docs") && strings.contains(&dump1, &"GitHub"),
+               "S-line dump contains ALL bookmark bar items without ID collision")
+    assertTrue(strings.contains(&dump1, &"Image"), "S-line dump contains decoded <img> ImageBlob nodes")
+    let wantShield = lexui_widgets.iconString(shell_ui.ICON_SHIELD) + " " + intToStr(app.totalBlockedTrackers)
+    assertTrue(strings.contains(&dump1, &wantShield), "S-line dump contains vector Shield icon + blocked count badge")
+    assertTrue(strings.contains(&dump1, &"Scroll"), "S-line dump contains viewport Scroll display list")
+    assertEqStr(&shell_ui.resolveHref(&"https://news.ycombinator.com", &"news.css?xyz"),
+                &"https://news.ycombinator.com/news.css?xyz",
+                "resolveHref inserts '/' when base URL has empty path")
+    println("PASS: 1. Wikipedia WARC rendered & verified via S-line UP_INSPECT_DUMP (blocked=" + intToStr(app.totalBlockedTrackers) + ")")
+
+    // ── 2. Open 2nd Tab (`+` button), navigate via Omnibox to `warc://hacker-news` ──
+    nowMs += 500
+    injectClick(mut &rig, mut &ui, mut &app, app.newTabBtnId, nowMs)
+    assertEqInt(len(app.tabs), 2, "Clicking '+' opened 2nd tab")
+    assertEqInt(app.activeTabIdx, 1, "2nd tab is now active")
+    assertTrue(!app.tabs[0].focused, "Tab 1 is unfocused")
+    assertTrue(app.tabs[0].blurStartMs == nowMs, "Tab 1 recorded blurStartMs")
+
+    nowMs += 500
+    injectInputCommit(mut &rig, mut &ui, mut &app, app.omniboxId, &"warc://hacker-news", nowMs)
+    assertEqStr(&app.tabs[1].page.url, &"https://news.ycombinator.com/", "Omnibox warc://hacker-news resolved to Hacker News")
+    let dump2 = inspectDump(mut &rig, mut &ui, mut &app, nowMs)
+    assertTrue(strings.contains(&dump2, &"Hacker News"), "S-line dump contains Hacker News tab & page content")
+    assertTrue(strings.contains(&dump2, &"news.ycombinator.com"), "S-line dump contains HN URL in omnibox")
+    println("PASS: 2. Second tab opened via '+' & navigated to hacker-news.warc via Omnibox")
+
+    // ── 3. 30s Unfocused Background Tab Lifecycle Trim & Refocus Relayout ──
+    let remBefore = shell_ui.nextWakeupMs(&app, nowMs)
+    assertTrue(remBefore > 0 && remBefore <= 30000, "nextWakeupMs schedules exact 30s trim deadline for Tab 1")
+    assertTrue(!app.tabs[0].page.trimmedForBg, "Tab 1 not yet trimmed before 30s")
+
+    // Advance virtual clock past 30s (30000 ms)
+    nowMs += 30500
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+    assertTrue(app.tabs[0].page.trimmedForBg, "Tab 1 trimmedForBg == true after 30s unfocused")
+    assertEqInt(len(app.tabs[0].page.layoutTree.boxes), 0, "Tab 1 dropped offscreen LayoutTree buffers")
+    assertTrue(!app.tabs[1].page.trimmedForBg, "Active Tab 2 remained untrimmed")
+    assertEqInt(shell_ui.nextWakeupMs(&app, nowMs), -1, "After bg trim, nextWakeupMs == -1 (0 quiescent wakeups/sec!)")
+
+    // Switch back to Tab 1 via tab button click -> verifies transparent relayout!
+    nowMs += 200
+    injectClick(mut &rig, mut &ui, mut &app, app.tabBtnIds[0], nowMs)
+    assertEqInt(app.activeTabIdx, 0, "Switched back to Tab 1")
+    assertTrue(!app.tabs[0].page.trimmedForBg, "Tab 1 restored from background trim on refocus")
+    assertTrue(len(app.tabs[0].page.layoutTree.boxes) > 20, "Tab 1 transparently re-laid out on refocus")
+    println("PASS: 3. 30s background trim, 0 quiescent wakeups (-1), & transparent refocus relayout")
+
+    // ── 4. Popped-Out DevTools OS Window (Button + Network + Live JS REPL + Close + F12) ──
+    nowMs += 200
+    assertTrue(!app.showDevTools && !app.devTools.open, "DevTools initially closed")
+    assertEqInt(len(rig.proto.windows), 0, "No secondary OS window before opening DevTools")
+    injectClick(mut &rig, mut &ui, mut &app, app.devToolsBtnId, nowMs)
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+    assertTrue(app.showDevTools && app.devTools.open, "Clicking Inspect opened popped-out DevTools window")
+    assertEqInt(len(rig.proto.windows), 1, "Popped-out DevTools created 1 secondary OS window (winId=1)")
+    assertTrue(rig.proto.windows[0].active, "Secondary DevTools OS window is active")
+    assertTrue(app.tabs[0].page.lastVpW >= 1200.0f, "Webpage retains full viewport width when DevTools pops out")
+    assertTrue(len(app.devTools.netEntries) >= 2, "DevTools recorded real network entries for loaded pages")
+
+    let dumpDt = inspectDumpWin(mut &rig, mut &ui, mut &app, devtools.DEVTOOLS_WIN_ID, nowMs)
+    assertTrue(strings.contains(&dumpDt, &"WINDOW 1 \"LexWeb DevTools"), "WINDOW 1 dump contains popped-out DevTools title")
+    assertTrue(strings.contains(&dumpDt, &"Network ("), "DevTools WINDOW 1 contains Network tab with count")
+    assertTrue(strings.contains(&dumpDt, &"Console ("), "DevTools WINDOW 1 contains Console tab with count")
+    assertTrue(strings.contains(&dumpDt, &"Canvas"), "DevTools WINDOW 1 Network table renders vector waterfall Canvas")
+
+    // Switch to DevTools Console tab & execute live JS REPL mutating the active tab DOM!
+    injectClick(mut &rig, mut &ui, mut &app, app.devTools.tabBtnIds[devtools.TAB_CONSOLE], nowMs)
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+    assertEqInt(app.devTools.activeTab, devtools.TAB_CONSOLE, "Switched popped-out DevTools to Console tab")
+    injectInputCommit(mut &rig, mut &ui, mut &app, app.devTools.replInputId,
+                      &"document.title = 'REPL Mutated'; 'repl-ok-42'", nowMs)
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+    assertEqStr(&app.tabs[0].page.title, &"REPL Mutated", "DevTools JS REPL mutated active tab DOM document.page.title")
+    let dumpRepl = inspectDumpWin(mut &rig, mut &ui, mut &app, devtools.DEVTOOLS_WIN_ID, nowMs)
+    assertTrue(strings.contains(&dumpRepl, &"<- repl-ok-42"), "DevTools Console displays live REPL return value")
+
+    // Close popped-out DevTools OS window cleanly via UP_WINDOW_CLOSE_REQ(1) without closing browser!
+    protocol_host.sendWindowCloseReqUpOp(mut &rig.proto, mut &rig.host, devtools.DEVTOOLS_WIN_ID)
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+    assertTrue(!app.devTools.open && !app.showDevTools, "UP_WINDOW_CLOSE_REQ(1) closed DevTools cleanly")
+    assertTrue(!ui.closeRequested, "Closing popped-out DevTools did NOT close main browser window")
+
+    // Re-toggle via F12 (57375)
+    injectKey(mut &rig, mut &ui, mut &app, u32(57375), 0, nowMs)
+    assertTrue(app.showDevTools && app.devTools.open, "F12 shortcut reopened popped-out DevTools")
+    injectKey(mut &rig, mut &ui, mut &app, u32(57375), 0, nowMs)
+    assertTrue(!app.showDevTools && !app.devTools.open, "F12 shortcut closed popped-out DevTools")
+    println("PASS: 4. Popped-out DevTools OS window, Network telemetry, live JS REPL DOM mutation, close req, & F12 verified")
+
+    // ── 5. Bookmarks, Downloads Status Bar, Theme Toggle, & OP_MOUNT_PORTAL ──
+    let bmBefore = len(app.bookmarks)
+    injectClick(mut &rig, mut &ui, mut &app, app.bookmarkStarBtnId, nowMs)
+    assertEqInt(len(app.bookmarks), bmBefore + 1, "Star button bookmarked current page")
+
+    shell_ui.addDownload(mut &app, &"spec.pdf", &"https://example.org/spec.pdf", 65536, 65536, true)
+    let themeBefore = app.themeId
+    injectClick(mut &rig, mut &ui, mut &app, app.themeBtnId, nowMs)
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+    assertTrue(app.themeId != themeBefore, "Theme toggle switched LexUI theme")
+    let dumpDl = inspectDump(mut &rig, mut &ui, mut &app, nowMs)
+    assertTrue(strings.contains(&dumpDl, &"DL: spec.pdf"), "Status bar displays download shelf chip")
+
+    // External Portal mount test on Tab 2
+    injectClick(mut &rig, mut &ui, mut &app, app.tabBtnIds[1], nowMs)
+    injectInputCommit(mut &rig, mut &ui, mut &app, app.omniboxId, &"lexui://portal.internal/dashboard", nowMs)
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+    assertTrue(app.tabs[1].useExternalPortal && app.tabs[1].portalMounted, "lexui:// tab mounted external portal")
+    assertTrue(rig.ar.portalFor(app.viewportContainerId).isSome(), "Headless host registered OP_MOUNT_PORTAL on viewport container")
+    // Switch back to Tab 1 (Wikipedia)
+    injectClick(mut &rig, mut &ui, mut &app, app.tabBtnIds[0], nowMs)
+    println("PASS: 5. Bookmarks, theme toggle, download shelf, & OP_MOUNT_PORTAL verified")
+
+    // ── 6. Tab Crash Simulation -> Native Crash Card -> Reload Recovery ──
+    nowMs += 200
+    shell_ui.simulateTabCrash(mut &app, mut &ui, 0, &"SIGSEGV in renderer sandbox")
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+    assertTrue(app.tabs[0].crashed, "Tab 1 marked crashed")
+    assertTrue(app.crashReloadBtnId != u32(0), "Native Crash Card emitted Reload Tab button")
+    let dumpCrash = inspectDump(mut &rig, mut &ui, mut &app, nowMs)
+    assertTrue(strings.contains(&dumpCrash, &"Aw, Snap! Tab Crashed"), "S-line dump contains Crash Card title")
+    assertTrue(strings.contains(&dumpCrash, &"SIGSEGV in renderer sandbox"), "S-line dump contains crash reason")
+    assertTrue(strings.contains(&dumpCrash, &"Reload Tab"), "S-line dump contains Reload Tab button")
+
+    // Click Reload Tab -> verifies recovery!
+    nowMs += 200
+    injectClick(mut &rig, mut &ui, mut &app, app.crashReloadBtnId, nowMs)
+    assertTrue(!app.tabs[0].crashed, "Clicking Reload Tab revived crashed tab")
+    assertTrue(app.tabs[0].arena().nodeCount() > 50, "Revived tab reloaded Wikipedia DOM")
+    let dumpRevived = inspectDump(mut &rig, mut &ui, mut &app, nowMs)
+    assertTrue(!strings.contains(&dumpRevived, &"Aw, Snap!"), "Crash Card unmounted after reload")
+    assertTrue(strings.contains(&dumpRevived, &"Wikipedia"), "Wikipedia content restored after reload")
+    println("PASS: 6. Native Crash Card & Reload Tab recovery verified")
+
+    // ── 7. UP_NAVIGATE `/lexweb/nav/<href>` Link Click + Back/Forward + Ctrl+W ──
+    nowMs += 200
+    protocol_host.sendNavigateUpOp(mut &rig.proto, mut &rig.host, 0, &"/lexweb/nav/HTML_specification")
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+    assertEqStr(&app.tabs[0].page.url, &"https://en.wikipedia.org/wiki/HTML_specification",
+                "UP_NAVIGATE resolved relative link against active tab URL")
+    assertEqStr(&app.omniboxText, &"https://en.wikipedia.org/wiki/HTML_specification",
+                "Omnibox updated after UP_NAVIGATE")
+
+    // Back button returns to Web_browser; Forward button returns to HTML_specification
+    injectClick(mut &rig, mut &ui, mut &app, app.backBtnId, nowMs)
+    assertEqStr(&app.tabs[0].page.url, &"https://en.wikipedia.org/wiki/Web_browser", "Back button navigated to previous history entry")
+    injectClick(mut &rig, mut &ui, mut &app, app.fwdBtnId, nowMs)
+    assertEqStr(&app.tabs[0].page.url, &"https://en.wikipedia.org/wiki/HTML_specification", "Forward button navigated forward in history")
+
+    // Ctrl+W (mods 0x40 in SDL host input -> KMOD_CTRL) closes current tab
+    assertEqInt(len(app.tabs), 2, "2 tabs open before Ctrl+W")
+    injectKey(mut &rig, mut &ui, mut &app, u32(int('w')), 0x40, nowMs)
+    assertEqInt(len(app.tabs), 1, "Ctrl+W closed active tab cleanly")
+    println("PASS: 7. UP_NAVIGATE relative link navigation, Back/Forward history, & Ctrl+W verified")
+
+    // ── 8. Persistent History & Omnibox Fuzzy/Frecency Autocomplete Overlay ──
+    nowMs += 200
+    // Visit a 3rd distinct real corpus site (MDN Web Docs) so history has >= 3 sites
+    injectInputCommit(mut &rig, mut &ui, mut &app, app.omniboxId, &"warc://mdn-web-docs", nowMs)
+    assertTrue(strings.contains(&app.tabs[0].page.url, &"mozilla.org"), "Navigated to MDN Web Docs WARC")
+    assertTrue(app.broker().historyCount() >= 3, "At least 3 sites recorded in browsing history")
+
+    // Focus omnibox via Ctrl+L, then type "yc" (commit=0) -> verify overlay appears with Hacker News #1
+    nowMs += 100
+    injectKey(mut &rig, mut &ui, mut &app, u32(int('l')), 0x40, nowMs)
+    injectInputTyping(mut &rig, mut &ui, mut &app, app.omniboxId, &"yc", nowMs)
+    assertTrue(app.suggestOpen, "Typing 'yc' opened omnibox autocomplete overlay")
+    assertEqInt(app.suggestSelIdx, -1, "Fresh typing keeps suggestSelIdx == -1 (never hijacks Enter)")
+    assertTrue(len(app.suggestItems) >= 1, "Typing 'yc' produced ranked suggestions")
+    assertTrue(strings.contains(&app.suggestItems[0].url, &"news.ycombinator.com"), "Top suggestion for 'yc' is Hacker News")
+    assertTrue(app.suggestOvId != u32(0) && len(app.suggestBtnIds) == len(app.suggestItems), "Overlay & suggestion row buttons mounted")
+
+    let dumpSug = inspectDump(mut &rig, mut &ui, mut &app, nowMs)
+    assertTrue(strings.contains(&dumpSug, &"Overlay"), "S-line dump contains Omnibox Autocomplete Overlay")
+    assertTrue(strings.contains(&dumpSug, &"Hacker News"), "S-line dump contains ranked suggestion title")
+    assertTrue(strings.contains(&dumpSug, &"news.ycombinator.com"), "S-line dump contains ranked suggestion URL")
+    assertTrue(strings.contains(&dumpSug, &"1x"), "S-line dump contains visit count badge")
+
+    // Press Down (0x40000051) -> selects index 0, then Enter (0x0D) -> navigates to Hacker News & closes overlay
+    nowMs += 100
+    injectKey(mut &rig, mut &ui, mut &app, u32(0x40000051), 0, nowMs)
+    assertEqInt(app.suggestSelIdx, 0, "Down arrow highlighted suggestion index 0")
+    injectKey(mut &rig, mut &ui, mut &app, u32(0x0D), 0, nowMs)
+    assertTrue(!app.suggestOpen, "Enter closed omnibox autocomplete overlay")
+    assertEqStr(&app.tabs[0].page.url, &"https://news.ycombinator.com/", "Down + Enter navigated to top suggestion URL")
+    assertTrue(rig.ar.focusedWidgetId == app.tabs[0].page.paintState.scrollWidgetId && rig.ar.focusedWidgetId != app.omniboxId,
+               "Enter in omnibox moved focus to content viewport scroll container")
+
+    // Verify Ctrl+L refocuses omnibox and typing a fresh URL without arrowing Down + pressing Enter navigates to raw typed URL (no hijack!)
+    nowMs += 100
+    injectKey(mut &rig, mut &ui, mut &app, u32(int('l')), 0x40, nowMs)
+    injectInputTyping(mut &rig, mut &ui, mut &app, app.omniboxId, &"about:blank", nowMs)
+    injectKey(mut &rig, mut &ui, mut &app, u32(0x0D), 0, nowMs)
+    assertEqStr(&app.tabs[0].page.url, &"about:blank", "Typing fresh URL + Enter navigates to typed URL without hijacking")
+    assertTrue(rig.ar.focusedWidgetId == app.tabs[0].page.paintState.scrollWidgetId,
+               "Fresh URL Enter moved focus back to content viewport")
+
+    // Type "wiki", verify Wikipedia suggestion, and CLICK the suggestion row to navigate immediately!
+    nowMs += 100
+    injectKey(mut &rig, mut &ui, mut &app, u32(int('l')), 0x40, nowMs)
+    injectInputTyping(mut &rig, mut &ui, mut &app, app.omniboxId, &"wiki", nowMs)
+    assertTrue(app.suggestOpen && len(app.suggestBtnIds) >= 1, "Typing 'wiki' opened overlay with clickable rows")
+    let dumpWikiSug = inspectDump(mut &rig, mut &ui, mut &app, nowMs)
+    assertTrue(strings.contains(&dumpWikiSug, &"Overlay") && strings.contains(&dumpWikiSug, &"Wikipedia"),
+               "S-line dump for 'wiki' contains Overlay & Wikipedia suggestion")
+    let clickRowId = app.suggestBtnIds[0]
+    injectClick(mut &rig, mut &ui, mut &app, clickRowId, nowMs)
+    assertTrue(!app.suggestOpen, "Clicking suggestion row closed overlay")
+    assertTrue(strings.contains(&app.tabs[0].page.url, &"wikipedia.org"), "Clicking suggestion row navigated to Wikipedia")
+
+    // Type "mdn" -> Tab fills omnibox text -> Esc dismisses overlay
+    nowMs += 100
+    injectKey(mut &rig, mut &ui, mut &app, u32(int('l')), 0x40, nowMs)
+    injectInputTyping(mut &rig, mut &ui, mut &app, app.omniboxId, &"mdn", nowMs)
+    assertTrue(app.suggestOpen && len(app.suggestItems) >= 1, "Typing 'mdn' opened overlay")
+    injectKey(mut &rig, mut &ui, mut &app, u32(0x09), 0, nowMs)
+    assertTrue(strings.contains(&app.omniboxText, &"mozilla.org") || strings.contains(&app.omniboxText, &"mdn"),
+               "Tab filled omniboxText with top suggestion URL")
+    injectKey(mut &rig, mut &ui, mut &app, u32(0x1B), 0, nowMs)
+    assertTrue(!app.suggestOpen, "Esc dismissed omnibox autocomplete overlay")
+    println("PASS: 8. Persistent History & Omnibox Fuzzy/Frecency Autocomplete Overlay verified (Down+Enter, no-hijack, Click, Tab, Esc)")
+
+    // ── 9. srcset + <picture><source> Picker & Grey-Placeholder Skipping ──
+    var imgDom = dom.newArena()
+    let imgHtml = `<!DOCTYPE html><html><body>
+      <div id="bbc-card">
+        <img id="ph" src="https://static.files.bbci.co.uk/bbcdotcom/web/2026/grey-placeholder.png">
+        <img id="real" src="https://ichef.bbci.co.uk/news/240/cpsprodpb/a.jpg" srcset="https://ichef.bbci.co.uk/news/240/cpsprodpb/a.jpg 240w, https://ichef.bbci.co.uk/news/480/cpsprodpb/a.jpg 480w, https://ichef.bbci.co.uk/news/960/cpsprodpb/a.jpg 960w">
+      </div>
+      <picture>
+        <source type="image/avif" srcset="https://cdn.example/hero-480.avif 480w">
+        <source type="image/webp" srcset="https://cdn.example/hero-240.webp 240w, https://cdn.example/hero-480.webp 480w, https://cdn.example/hero-960.webp 960w">
+        <img id="pic-img" src="https://cdn.example/fallback.jpg">
+      </picture>
+    </body></html>`
+    let _ip = html5.parseHtmlStr(mut &imgDom, imgHtml)
+    let phUrl = shell_ui.pickBestImgUrl(&imgDom, imgDom.queryById(&"ph"), 400)
+    assertEqStr(&phUrl, &"", "pickBestImgUrl skips grey-placeholder.png when real sibling photo exists")
+    let realUrl = shell_ui.pickBestImgUrl(&imgDom, imgDom.queryById(&"real"), 360)
+    assertEqStr(&realUrl, &"https://ichef.bbci.co.uk/news/480/cpsprodpb/a.jpg", "pickBestImgUrl selects smallest srcset >= max(targetW, 320)")
+    let picUrl = shell_ui.pickBestImgUrl(&imgDom, imgDom.queryById(&"pic-img"), 360)
+    assertEqStr(&picUrl, &"https://cdn.example/hero-480.webp", "pickBestImgUrl uses <picture><source> skipping AVIF and choosing 480w")
+    println("PASS: 9. srcset + <picture><source> picker & grey-placeholder skip verified")
+
+    // ── 10. Progressive / Incremental Rendering + Protocol-Relative resolveHref + <img src="*.svg"> ──
+    assertEqStr(&shell_ui.resolveHref(&"https://en.wikipedia.org/wiki/A", &"//upload.wikimedia.org/x.png"),
+                &"https://upload.wikimedia.org/x.png",
+                "resolveHref resolves protocol-relative // URL with https:")
+    assertEqStr(&shell_ui.resolveHref(&"http://example.com/p", &"//cdn.example.com/a.js"),
+                &"http://cdn.example.com/a.js",
+                "resolveHref resolves protocol-relative // URL with http:")
+
+    let hnSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 18 18"><rect width="18" height="18" fill="#ff6600"/><path d="M5 4 L9 10 L13 4 L11 4 L9 7.5 L7 4 Z" fill="#ffffff"/></svg>`
+    let svgBytes = strToBytes(&hnSvg)
+    let svgImg = shell_ui.decodeOrRasterizeImg(&"https://news.ycombinator.com/y18.svg", &"image/svg+xml", &svgBytes, 18, 18)
+    assertTrue(svgImg.ok && svgImg.w > 0 && svgImg.h > 0 && len(svgImg.png) > 16,
+               "<img src='*.svg'> rasterizes cleanly to PNG ImageBlob")
+    assertTrue(svgImg.png[0] == byte(0x89) && svgImg.png[1] == byte('P') && svgImg.png[2] == byte('N') && svgImg.png[3] == byte('G'),
+               "Rasterized SVG output begins with valid PNG magic")
+
+    // Enable progressive loading -> Frame 1 instant FCP with pendingAssets > 0 -> pump incrementally -> quiescent (-1)
+    nowMs += 200
+    app.progressiveLoading = true
+    shell_ui.loadWarcInTab(mut &app, mut &ui, 0, &"lexweb/corpus/warc/wikipedia.warc")
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+    assertTrue(len(app.tabs[0].page.layoutTree.boxes) > 20, "Progressive Frame 1 rendered full layout immediately (instant FCP)")
+    assertTrue(len(app.tabs[0].page.pendingAssets) > 0 && !app.tabs[0].page.loadingDone, "Progressive load queued images onto pendingAssets")
+    assertEqInt(shell_ui.nextWakeupMs(&app, nowMs), 1, "nextWakeupMs schedules immediate progressive pump while assets remain")
+    var pumpSteps = 0
+    while !app.tabs[0].page.loadingDone && pumpSteps < 64 {
+        let did = shell_ui.pumpProgressiveWork(mut &app, mut &ui, 0, 1, nowMs)
+        assertTrue(did >= 0, "pumpProgressiveWork step succeeded")
+        syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+        pumpSteps += 1
+    }
+    assertTrue(pumpSteps >= 1 && app.tabs[0].page.loadingDone, "Progressive pump drained all queued assets cleanly")
+    assertEqInt(len(app.tabs[0].page.pendingAssets), 0, "pendingAssets emptied after progressive drain")
+    assertEqInt(shell_ui.nextWakeupMs(&app, nowMs), -1, "nextWakeupMs returns -1 (0 quiescent wakeups) after progressive drain")
+    app.progressiveLoading = false
+    println("PASS: 10. Progressive rendering (steps=" + intToStr(pumpSteps) + "), protocol-relative resolveHref, & <img src='*.svg'> verified")
+
+    // ── 11. Interactive Forms (Password, Checkbox, Radio, Select, GET/POST) + Live DOM/JS Event Loop & Timers ──
+    nowMs += 200
+    let formHtml = `<!DOCTYPE html><html><head><title>Form Lab</title><style>
+      body { font-size: 14px; padding: 16px; background: #fff; color: #111; }
+      input, button, select { width: 160px; height: 28px; margin: 4px; }
+    </style></head><body>
+      <form id="f1" action="/search" method="GET">
+        <input id="q" name="q" type="text">
+        <input id="pw" name="secret" type="password">
+        <input id="agree" name="agree" type="checkbox">
+        <input id="r1" name="plan" type="radio" value="free" checked>
+        <input id="r2" name="plan" type="radio" value="pro">
+        <select id="lang" name="lang">
+          <option id="opt-en" value="en" selected>English</option>
+          <option id="opt-fr" value="fr">French</option>
+        </select>
+        <button id="go" type="submit">Go</button>
+      </form>
+      <button id="jsBtn" type="button">ClickMe</button>
+      <div id="counter">count=0</div>
+      <div id="timerOut">timer=pending</div>
+      <script>
+        var c = 0;
+        document.getElementById('jsBtn').addEventListener('click', function() {
+          c = c + 1;
+          document.getElementById('counter').textContent = 'count=' + c;
+        });
+        setTimeout(function() {
+          document.getElementById('timerOut').textContent = 'timer=done';
+        }, 250);
+      </script>
+    </body></html>`
+
+    shell_ui.loadHtmlInTab(mut &app, mut &ui, 0, &"https://app.test/index.html", &formHtml)
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+
+    // 11a. JS setTimeout wakeup scheduling & timer tick relayout
+    let timerRem = shell_ui.nextWakeupMs(&app, nowMs)
+    assertTrue(timerRem > 0 && timerRem <= 250, "nextWakeupMs reports active JS setTimeout deadline <= 250ms")
+    nowMs += 300
+    let firedTimers = shell_ui.tickTabTimers(mut &app, mut &ui, nowMs)
+    assertEqInt(firedTimers, 1, "tickTabTimers fired 1 due JS timer")
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+    let timerNode = app.tabs[0].arena().queryById(&"timerOut")
+    assertEqStr(&app.tabs[0].arena().textContent(timerNode), &"timer=done", "JS setTimeout mutated #timerOut DOM")
+    assertEqInt(shell_ui.nextWakeupMs(&app, nowMs), -1, "After JS timer completes, nextWakeupMs returns -1")
+
+    // 11b. Live DOM click via OP_INJECT_POINTER -> KIND_CANVAS UP_CANVAS_HIT -> JS listener -> DOM mutation -> relayout
+    let jsBtnNode = app.tabs[0].arena().queryById(&"jsBtn")
+    assertTrue(jsBtnNode != dom.NONE_NODE, "Found #jsBtn DOM node")
+    clickDomNodeOnCanvas(mut &rig, mut &ui, mut &app, jsBtnNode, nowMs)
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+    let counterNode = app.tabs[0].arena().queryById(&"counter")
+    assertEqStr(&app.tabs[0].arena().textContent(counterNode), &"count=1", "Clicking #jsBtn on page canvas dispatched UP_CANVAS_HIT -> JS click listener & mutated DOM")
+    let dumpJsClick = inspectDump(mut &rig, mut &ui, mut &app, nowMs)
+    assertTrue(strings.contains(&dumpJsClick, &"count=1"), "S-line dump displays relaid-out JS click mutation")
+
+    // 11c. <input type="password"> masks display with '*' while preserving real value in DOM
+    let pwNode = app.tabs[0].arena().queryById(&"pw")
+    let pwWid = findWidgetForNode(&app.tabs[0].page.paintState.formWidgets, pwNode)
+    assertTrue(pwWid != u32(0), "Found LexUI input widget for #pw")
+    injectInputTyping(mut &rig, mut &ui, mut &app, pwWid, &"s3cr3t", nowMs)
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+    let pwDomVal = app.tabs[0].arena().controlValue(pwNode)
+    assertEqStr(&pwDomVal, &"s3cr3t", "Password input preserves real unmasked value in DOM controlValue")
+    let dumpPw = inspectDump(mut &rig, mut &ui, mut &app, nowMs)
+    assertTrue(strings.contains(&dumpPw, &"******"), "Password input masks display with ******")
+    assertTrue(!strings.contains(&dumpPw, &"s3cr3t"), "Password input does not leak plaintext password in UI dump")
+
+    // 11d. Checkbox & Radio button toggles
+    let agreeNode = app.tabs[0].arena().queryById(&"agree")
+    let r1Node = app.tabs[0].arena().queryById(&"r1")
+    let r2Node = app.tabs[0].arena().queryById(&"r2")
+    let agreeWid = findWidgetForNode(&app.tabs[0].page.paintState.formWidgets, agreeNode)
+    let r2Wid = findWidgetForNode(&app.tabs[0].page.paintState.formWidgets, r2Node)
+    assertTrue(agreeWid != u32(0) && r2Wid != u32(0), "Found checkbox & radio button widgets")
+    injectClick(mut &rig, mut &ui, mut &app, agreeWid, nowMs)
+    injectClick(mut &rig, mut &ui, mut &app, r2Wid, nowMs)
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+    assertTrue(app.tabs[0].arena().isControlChecked(agreeNode), "Checkbox toggled checked")
+    assertTrue(app.tabs[0].arena().isControlChecked(r2Node), "Radio #r2 selected")
+    assertTrue(!app.tabs[0].arena().isControlChecked(r1Node), "Radio #r1 deselected when #r2 clicked")
+
+    // 11e. <select> dropdown Overlay -> pick <option value="fr">French</option>
+    let langNode = app.tabs[0].arena().queryById(&"lang")
+    let optFrNode = app.tabs[0].arena().queryById(&"opt-fr")
+    let langWid = findWidgetForNode(&app.tabs[0].page.paintState.formWidgets, langNode)
+    assertTrue(langWid != u32(0), "Found <select> button widget")
+    injectClick(mut &rig, mut &ui, mut &app, langWid, nowMs)
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+    assertEqInt(int(app.tabs[0].page.paintState.openSelectNodeId), int(langNode), "Clicking <select> opened dropdown Overlay")
+    let optFrWid = findWidgetForNode(&app.tabs[0].page.paintState.formWidgets, optFrNode)
+    assertTrue(optFrWid != u32(0), "Found clickable <option> widget inside <select> Overlay")
+    injectClick(mut &rig, mut &ui, mut &app, optFrWid, nowMs)
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+    assertEqInt(int(app.tabs[0].page.paintState.openSelectNodeId), int(dom.NONE_NODE), "Selecting option closed dropdown Overlay")
+    let dumpSel = inspectDump(mut &rig, mut &ui, mut &app, nowMs)
+    assertTrue(strings.contains(&dumpSel, &"French v"), "<select> button updated label to 'French v'")
+
+    // 11f. <form method="GET"> Enter submission encodes all controls into query URL!
+    let qNode = app.tabs[0].arena().queryById(&"q")
+    let qWid = findWidgetForNode(&app.tabs[0].page.paintState.formWidgets, qNode)
+    assertTrue(qWid != u32(0), "Found text input widget #q")
+    injectInputCommit(mut &rig, mut &ui, mut &app, qWid, &"lexweb browser", nowMs)
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+    assertEqStr(&app.tabs[0].page.url,
+                &"https://app.test/search?q=lexweb+browser&secret=s3cr3t&agree=on&plan=pro&lang=fr",
+                "Enter in <input> submitted <form method='GET'> with encoded fields")
+
+    // 11g. Live <form method="POST"> submission against local loopback HTTP server with 303 redirect!
+    testLiveFormPostLoopback(nowMs)
+    println("PASS: 11. Interactive forms (password, checkbox, radio, select, GET, live POST+303), DOM click->JS, & JS timers verified")
+
+    // ── 12. Phase 2: FontMetricsTable Wiring, Web Sans TTF Upload, Rich <button> Click, & isClippedHidden ──
+    nowMs += 200
+    assertTrue(app.webSansInited, "ShellApp initialized system proportional web sans fonts")
+    let richHtml = `<!DOCTYPE html><html><head><title>Rich Card</title><style>
+      body { margin: 0; padding: 16px; background: #fff; color: #111; font-size: 16px; font-family: sans-serif; }
+      .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); }
+      #rich-btn { display: flex; align-items: center; gap: 8px; padding: 8px 12px; background: #009e9e; color: #fff; }
+    </style></head><body>
+      <span class="sr-only">Hidden A11y Label</span>
+      <button id="rich-btn" type="button">
+        <svg width="16" height="16" viewBox="0 0 16 16"><path d="M 3 2 L 14 8 L 3 14 Z" fill="#ffffff"/></svg>
+        <span>Watch Live Now</span>
+      </button>
+      <div id="rich-status">idle</div>
+      <script>
+        document.getElementById('rich-btn').addEventListener('click', function() {
+          document.getElementById('rich-status').textContent = 'playing';
+        });
+      </script>
+    </body></html>`
+    shell_ui.loadHtmlInTab(mut &app, mut &ui, 0, &"https://app.test/rich", &richHtml)
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+    assertTrue(len(shell_ui.tabFontMetrics(&app.tabs[0]).sans.adv128) == 128, "TabState.fontMetrics initialized with 128-entry ASCII advance table")
+    let dumpRich = inspectDump(mut &rig, mut &ui, mut &app, nowMs)
+    assertTrue(!strings.contains(&dumpRich, &"Hidden A11y Label"), "Shell suppressed isClippedHidden a11y label")
+    assertTrue(strings.contains(&dumpRich, &"Watch Live Now"), "Rich <button> preserved child <span> text")
+    assertTrue(strings.contains(&dumpRich, &"Canvas"), "Rich <button> preserved child <svg> Canvas")
+    let richBtnNode = app.tabs[0].arena().queryById(&"rich-btn")
+    assertTrue(richBtnNode != dom.NONE_NODE, "Found #rich-btn DOM node")
+    clickDomNodeOnCanvas(mut &rig, mut &ui, mut &app, richBtnNode, nowMs)
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+    let richStNode = app.tabs[0].arena().queryById(&"rich-status")
+    assertEqStr(&app.tabs[0].arena().textContent(richStNode), &"playing", "Clicking rich <button> on page canvas triggered UP_CANVAS_HIT -> JS click handler")
+    assertTrue(app.chromeStyleBase >= 64 && app.devTools.styleBase > app.chromeStyleBase,
+               "Chrome & DevTools styles dynamically allocated via ui.allocStyleRange with zero collisions")
+    println("PASS: 12. FontMetricsTable wiring, web sans TTF upload, single-canvas UP_CANVAS_HIT rich <button>, & isClippedHidden verified")
+
+    // ── 13. <picture media>, Page Zoom (Ctrl+=/Ctrl+-/Ctrl+0 + scaled hit-testing), Guardian Bookmark, SVG <img> + defer/lazy/preload ──
+    nowMs += 200
+    var hasGuardianBm = false
+    for bi in 0..len(app.bookmarks) {
+        if app.bookmarks[bi].title == "The Guardian" && app.bookmarks[bi].url == "https://www.theguardian.com/uk" {
+            hasGuardianBm = true; break
+        }
+    }
+    assertTrue(hasGuardianBm, "Default bookmark bar includes The Guardian -> https://www.theguardian.com/uk")
+
+    var picDom = dom.newArena()
+    let _pPic = html5.parseHtmlStr(mut &picDom, &`<!DOCTYPE html><html><body>
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="https://cdn.example/chart-dark.svg">
+        <source media="(prefers-color-scheme: light)" srcset="https://cdn.example/chart-light.svg">
+        <img id="chart1" src="https://cdn.example/chart-fallback.svg">
+      </picture>
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="https://cdn.example/dark-only.svg">
+        <img id="chart2" src="https://cdn.example/light-fallback.svg">
+      </picture>
+    </body></html>`)
+    assertEqStr(&shell_ui.pickBestImgUrl(&picDom, picDom.queryById(&"chart1"), 600),
+                &"https://cdn.example/chart-light.svg",
+                "<picture><source media='(prefers-color-scheme: dark)'> skipped in light mode -> picks light source")
+    assertEqStr(&shell_ui.pickBestImgUrl(&picDom, picDom.queryById(&"chart2"), 600),
+                &"https://cdn.example/light-fallback.svg",
+                "<picture><source media='(prefers-color-scheme: dark)'> skipped -> falls back to <img src>")
+
+    // Page Zoom: Ctrl+= -> 110% (status bar shows Zoom: 110%, viewportW shrinks), Ctrl++ -> 125%, scaled hit-testing, Ctrl+- -> 110%, Ctrl+0 -> 100%
+    let zoomHtml = `<!DOCTYPE html><html><head><title>Zoom Lab</title><style>
+      body { margin: 0; padding: 20px; background: #fff; color: #111; }
+      #zbtn { width: 120px; height: 40px; display: block; margin-top: 20px; }
+      #zdiv { width: 120px; height: 40px; margin-top: 20px; background: #ddd; }
+    </style></head><body>
+      <button id="zbtn" type="button">Zoom Click</button>
+      <div id="zdiv">Hit Div</div>
+      <div id="zout">idle</div>
+      <script>
+        document.getElementById('zbtn').addEventListener('click', function() {
+          document.getElementById('zout').textContent = 'clicked';
+        });
+        document.getElementById('zdiv').addEventListener('click', function() {
+          document.getElementById('zout').textContent = 'div-hit';
+        });
+      </script>
+    </body></html>`
+    shell_ui.loadHtmlInTab(mut &app, mut &ui, 0, &"https://zoom.test/", &zoomHtml)
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+    let vpW100 = app.tabs[0].page.layoutTree.viewportW
+    assertEqInt(app.tabs[0].zoomPct, 100, "Initial tab zoomPct is 100")
+
+    injectKey(mut &rig, mut &ui, mut &app, u32(int('=')), 0x40, nowMs)
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+    assertEqInt(app.tabs[0].zoomPct, 110, "Ctrl+= zooms tab from 100% to 110%")
+    assertTrue(app.tabs[0].page.layoutTree.viewportW < vpW100 - 50.0f, "110% zoom shrinks CSS layout viewportW for true CSS reflow")
+    let dumpZ110 = inspectDump(mut &rig, mut &ui, mut &app, nowMs)
+    assertTrue(strings.contains(&dumpZ110, &"Zoom: 110%"), "Status bar shows Zoom: 110% when zoomed")
+
+    injectKey(mut &rig, mut &ui, mut &app, u32(int('+')), 0x40, nowMs)
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+    assertEqInt(app.tabs[0].zoomPct, 125, "Ctrl++ zooms tab from 110% to 125%")
+
+    // Click #zbtn at scaled 125% screen coordinates on the canvas
+    let zBtnNode = app.tabs[0].arena().queryById(&"zbtn")
+    let zCvIdx = rig.ar.lookup(app.tabs[0].page.paintState.pageCanvasId)
+    let zCvNode = rig.ar.nodes[int(zCvIdx)]
+    let zBx = app.tabs[0].page.layoutTree.boxes[int(app.tabs[0].arena().nodes[int(zBtnNode)].layoutBoxId)]
+    injectPointerClick(mut &rig, mut &ui, mut &app, zCvNode.rx() + (zBx.x + zBx.w * 0.5f) * 1.25f, zCvNode.ry() + (zBx.y + zBx.h * 0.5f) * 1.25f, nowMs)
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+    assertEqStr(&app.tabs[0].arena().textContent(app.tabs[0].arena().queryById(&"zout")), &"clicked",
+                "Scaled 125% zoom click hit #zbtn accurately and triggered JS click handler")
+    // Also click plain #zdiv (hitKind==0 -> canvasLogicalCoords -> layout.hitTest) at 125% scaled coords
+    let zDivNode = app.tabs[0].arena().queryById(&"zdiv")
+    let zDivBx = app.tabs[0].page.layoutTree.boxes[int(app.tabs[0].arena().nodes[int(zDivNode)].layoutBoxId)]
+    injectPointerClick(mut &rig, mut &ui, mut &app, zCvNode.rx() + (zDivBx.x + zDivBx.w * 0.5f) * 1.25f, zCvNode.ry() + (zDivBx.y + zDivBx.h * 0.5f) * 1.25f, nowMs)
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+    assertEqStr(&app.tabs[0].arena().textContent(app.tabs[0].arena().queryById(&"zout")), &"div-hit",
+                "Scaled 125% zoom plain-canvas hitTest hit #zdiv accurately")
+
+    injectKey(mut &rig, mut &ui, mut &app, u32(int('-')), 0x40, nowMs)
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+    assertEqInt(app.tabs[0].zoomPct, 110, "Ctrl+- zooms tab back down to 110%")
+
+    injectKey(mut &rig, mut &ui, mut &app, u32(int('0')), 0x40, nowMs)
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+    assertEqInt(app.tabs[0].zoomPct, 100, "Ctrl+0 resets tab zoom to 100%")
+    let dumpZ100 = inspectDump(mut &rig, mut &ui, mut &app, nowMs)
+    assertTrue(!strings.contains(&dumpZ100, &"Zoom:"), "Status bar hides Zoom indicator at 100%")
+
+    // Scroll snap-back & y=0 lockout regression: scrolling down to row 500 and back to row 0 updates scrollY without forcing scrollToRow
+    let scWidReg = app.tabs[0].page.paintState.scrollWidgetId
+    assertTrue(scWidReg != u32(0), "Active tab has valid scrollWidgetId")
+    ui.virtualRanges.put(scWidReg, lexui.VirtualRange{firstRow: 500, visibleCount: 600, overscan: 20})
+    shell_ui.handleEvents(mut &ui, mut &app, nowMs + 10)
+    assertTrue(app.tabs[0].page.scrollY > 499.0f && app.tabs[0].page.scrollY < 501.0f, "Scroll VirtualRange firstRow=500 updates tab.page.scrollY")
+    assertTrue(app.tabs[0].pendingScrollToY < 0.0f, "Observed host scroll does NOT set programmatic pendingScrollToY")
+    shell_ui.renderFrame(mut &ui, mut &app, nowMs + 20)
+    var foundScrollNode = false
+    for ni in 0..len(ui.currNodes) {
+        if ui.currNodes[ni].id == scWidReg {
+            foundScrollNode = true
+            assertEqInt(ui.currNodes[ni].scrollToRow, -1, "Normal interactive frame emits scrollRow=-1 (no snap-back)")
+            break
+        }
+    }
+    assertTrue(foundScrollNode, "Found scroll node in ui.currNodes")
+    ui.virtualRanges.put(scWidReg, lexui.VirtualRange{firstRow: 0, visibleCount: 600, overscan: 20})
+    shell_ui.handleEvents(mut &ui, mut &app, nowMs + 30)
+    assertTrue(app.tabs[0].page.scrollY == 0.0f, "Scrolling back to firstRow=0 updates tab.page.scrollY to 0.0f (no lockout)")
+    let _okDrop = ui.commitFrame()
+    let _wireDrop = ui.takeDownstreamBytes()
+
+    // Oversized SVG > 512 KiB rejected before parsing
+    var bigSvg: []byte = withCapacity(530000)
+    let hdrS = strToBytes("<svg>")
+    for hi in 0..len(hdrS) { append(mut &bigSvg, hdrS[hi]) }
+    for _bi in 0..526000 { append(mut &bigSvg, byte(' ')) }
+    let bigDec = shell_ui.decodeOrRasterizeImgRgba(&"https://evil.test/bomb.svg", &"image/svg+xml", &bigSvg, 100, 100)
+    assertTrue(!bigDec.ok, "Oversized >512 KiB SVG rejected safely before parsing")
+
+    testSvgImgDeferAndLazyLoopback(nowMs + 200)
+    println("PASS: 13. <picture media>, <img src='*.svg'> vector 840x270, Page Zoom, defer/lazy/preload, & Guardian bookmark verified")
+
+    testMultiTabHostIsolation(nowMs + 400)
+    println("PASS: 14. Multi-tab host isolation (links, fonts, styles, widgets, & scroll restore) verified")
+
+    testBgTrimImageRestoreAndF5Reload(nowMs + 600)
+    println("PASS: 15. Background-trim image/sprite restore (switchTab, closeTab, openTabInBackground) & F5/Ctrl+F5/Shift+F5 reload verified")
+
+    platform_headless.plat_shutdown(mut &rig.host)
+    println("ALL test_shell_headless TESTS PASSED!")
+}
+
+fn readLoopbackHttpReq(conn: &net.Conn): str {
+    var acc: []byte = []
+    var buf = array(4096, byte(0))
+    var contentLen = -1
+    var hdrEnd = -1
+    var tries = 0
+    while tries < 32 {
+        let n = match conn.read(mut &buf) {
+            Ok(k) { k }
+            Err(_) { 0 }
+        }
+        if n <= 0 { break }
+        for i in 0..n { append(mut &acc, buf[i]) }
+        let s = strFromBytes(&acc)
+        if hdrEnd < 0 {
+            hdrEnd = strings.indexOf(&s, "\r\n\r\n", 0)
+            if hdrEnd >= 0 {
+                let low = strings.toLowerAscii(s[0..hdrEnd])
+                let clPos = strings.indexOf(&low, "content-length:", 0)
+                if clPos >= 0 {
+                    let lineEnd = strings.indexOf(&low, "\r\n", clPos)
+                    let valStr = if lineEnd > clPos { strings.trim(low[(clPos + 15)..lineEnd]) } else { strings.trim(low[(clPos + 15)..len(&low)]) }
+                    match strings.parseInt(&valStr) { Ok(v) { contentLen = v } Err(_) {} }
+                } else { contentLen = 0 }
+            }
+        }
+        if hdrEnd >= 0 && len(acc) >= hdrEnd + 4 + max(0, contentLen) { break }
+        tries += 1
+    }
+    return strFromBytes(&acc)
+}
+
+fn runLoopbackPostServer(listener: net.Listener): int {
+    var served = 0
+    while served < 2 {
+        let conn = match listener.accept() {
+            Ok(c) { c }
+            Err(_) { break }
+        }
+        let req = readLoopbackHttpReq(&conn)
+        let firstEnd = strings.indexOf(&req, "\r\n", 0)
+        let reqLine = if firstEnd > 0 { req[0..firstEnd].clone() } else { "" }
+        let hdrEnd = strings.indexOf(&req, "\r\n\r\n", 0)
+        let body = if hdrEnd >= 0 { req[(hdrEnd + 4)..len(&req)].clone() } else { "" }
+
+        if strings.startsWith(&reqLine, "POST /login ") {
+            if body == "user=bob&pass=xyz" {
+                let resp = "HTTP/1.1 303 See Other\r\nLocation: /welcome\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                let _w = conn.writeStr(&resp)
+            } else {
+                let errB = "BAD_BODY:" + body
+                let resp = "HTTP/1.1 400 Bad Request\r\nContent-Length: " + intToStr(len(&errB)) + "\r\nConnection: close\r\n\r\n" + errB
+                let _w = conn.writeStr(&resp)
+            }
+        } else {
+            let okHtml = "<!DOCTYPE html><html><head><title>Welcome Bob</title></head><body><h1>Logged in as bob</h1></body></html>"
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: " +
+                intToStr(len(&okHtml)) + "\r\nConnection: close\r\n\r\n" + okHtml
+            let _w = conn.writeStr(&resp)
+        }
+        conn.close()
+        served += 1
+    }
+    listener.close()
+    return served
+}
+
+fn testLiveFormPostLoopback(nowMs: int) {
+    task.scope(fn(sc: mut &task.Scope) {
+        let ln = match net.listen("127.0.0.1:0") {
+            Ok(l) { l }
+            Err(e) { fail(&("loopback listen failed: " + e.toStr())) }
+        }
+        let addr = ln.localAddr()
+        let baseUrl = "http://" + addr + "/form"
+        let expectWelcome = "http://" + addr + "/welcome"
+        sc.spawn(runLoopbackPostServer, ln)
+
+        var rig = newHeadlessRig()
+        var ui = lexui.newHeadless()
+        shell_ui.initStyles(mut &ui)
+        var app = match shell_ui.newShellApp(true, &"lexweb/corpus/warc") {
+            Ok(a) { a }
+            Err(e) { fail(&("newShellApp live: " + e)) }
+        }
+        app.progressiveLoading = false
+        let postHtml = "<!DOCTYPE html><html><head><title>Login</title></head><body>" +
+            "<form action=\"/login\" method=\"POST\">" +
+            "<input id=\"u\" name=\"user\" type=\"text\" value=\"bob\">" +
+            "<input id=\"p\" name=\"pass\" type=\"password\" value=\"xyz\">" +
+            "<input id=\"sub\" type=\"submit\" value=\"Sign In\">" +
+            "</form></body></html>"
+        shell_ui.loadHtmlInTab(mut &app, mut &ui, 0, &baseUrl, &postHtml)
+        syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+        syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+
+        let subNode = app.tabs[0].arena().queryById(&"sub")
+        assertTrue(subNode != dom.NONE_NODE && app.tabs[0].arena().isSubmitControl(subNode),
+                   "Found canvas submit button node for POST form")
+        clickDomNodeOnCanvas(mut &rig, mut &ui, mut &app, subNode, nowMs)
+        syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+
+        assertEqStr(&app.tabs[0].page.url, &expectWelcome, "POST form followed 303 redirect to /welcome")
+        assertEqStr(&app.tabs[0].page.title, &"Welcome Bob", "POST form rendered redirected HTML page")
+        var sawPostInDt = false
+        for ei in 0..len(app.devTools.netEntries) {
+            if app.devTools.netEntries[ei].method == "POST" { sawPostInDt = true; break }
+        }
+        assertTrue(sawPostInDt, "DevTools Network recorded POST form submission")
+        assertEqStr(&shell_ui.resolveHref(&"https://www.reddit.com/", &"data:text/javascript,var%20x=1;"),
+                    &"data:text/javascript,var%20x=1;",
+                    "resolveHref preserves data: URIs unchanged")
+        // Verify top-level navigation blocks javascript:/data:/blob: (never leaks to search engine)
+        shell_ui.navigateTab(mut &app, mut &ui, 0, &"javascript:alert(1)")
+        assertEqStr(&app.tabs[0].page.url, &expectWelcome, "navigateTab blocks javascript: top-level navigation")
+        shell_ui.navigateTab(mut &app, mut &ui, 0, &"data:text/html,<h1>x</h1>")
+        assertEqStr(&app.tabs[0].page.url, &expectWelcome, "navigateTab blocks data: top-level navigation")
+        platform_headless.plat_shutdown(mut &rig.host)
+    })
+}
+
+fn runLoopbackHintsServer(listener: net.Listener): int {
+    let svgBody = `<svg xmlns="http://www.w3.org/2000/svg" width="840" height="270" viewBox="0 0 840 270"><rect width="840" height="270" fill="#ffffff"/><text x="20" y="40" font-size="18">Benchmark</text></svg>`
+    let defJs = "document.getElementById('def-out').textContent='deferred-ran';"
+    let preJs = "/* preloaded */"
+    var served = 0
+    while served < 4 {
+        let conn = match listener.accept() { Ok(c) { c } Err(_) { break } }
+        let req = readLoopbackHttpReq(&conn)
+        let firstEnd = strings.indexOf(&req, "\r\n", 0)
+        let reqLine = if firstEnd > 0 { req[0..firstEnd].clone() } else { "" }
+        var ct = "text/plain"; var body = ""
+        if strings.startsWith(&reqLine, "GET /chart.svg ") || strings.startsWith(&reqLine, "GET /lazy.svg ") {
+            ct = "image/svg+xml"; body = svgBody.clone()
+        } else if strings.startsWith(&reqLine, "GET /def.js ") {
+            ct = "application/javascript"; body = defJs.clone()
+        } else if strings.startsWith(&reqLine, "GET /pre.js ") {
+            ct = "application/javascript"; body = preJs.clone()
+        }
+        let resp = "HTTP/1.1 200 OK\r\nContent-Type: " + ct + "\r\nContent-Length: " + intToStr(len(&body)) + "\r\nConnection: close\r\n\r\n" + body
+        let _w = conn.writeStr(&resp)
+        conn.close()
+        served += 1
+    }
+    listener.close()
+    return served
+}
+
+fn testSvgImgDeferAndLazyLoopback(nowMs: int) {
+    task.scope(fn(sc: mut &task.Scope) {
+        let ln = match net.listen("127.0.0.1:0") {
+            Ok(l) { l }
+            Err(e) { fail(&("hints loopback listen failed: " + e.toStr())) }
+        }
+        let baseUrl = "http://" + ln.localAddr() + "/page"
+        sc.spawn(runLoopbackHintsServer, ln)
+
+        var rig = newHeadlessRig()
+        var ui = lexui.newHeadless()
+        shell_ui.initStyles(mut &ui)
+        var app = match shell_ui.newShellApp(true, &"lexweb/corpus/warc") {
+            Ok(a) { a }
+            Err(e) { fail(&("newShellApp hints: " + e)) }
+        }
+        app.progressiveLoading = true
+        let html = `<!DOCTYPE html><html><head><title>Hints</title>
+          <link rel="preload" as="script" href="/pre.js">
+          <script defer src="/def.js"></script>
+          <style>body { margin: 0; padding: 0; } img { display: block; } #spacer { height: 2200px; }</style>
+        </head><body>
+          <div id="def-out">before</div>
+          <img id="chart" fetchpriority="high" src="/chart.svg">
+          <div id="spacer"></div>
+          <img id="lazy-img" loading="lazy" src="/lazy.svg">
+        </body></html>`
+        shell_ui.loadHtmlInTab(mut &app, mut &ui, 0, &baseUrl, &html)
+        // Before pumping progressive work: deferred script NOT yet executed, lazy image held in lazyImages!
+        assertEqStr(&app.tabs[0].arena().textContent(app.tabs[0].arena().queryById(&"def-out")), &"before",
+                    "<script defer> did not block FCP")
+        var sawDefScript = false; var sawPreload = false
+        for pi in 0..len(app.tabs[0].page.pendingAssets) {
+            if app.tabs[0].page.pendingAssets[pi].kind == shell_ui.ASSET_SCRIPT { sawDefScript = true }
+            if app.tabs[0].page.pendingAssets[pi].kind == shell_ui.ASSET_PRELOAD { sawPreload = true }
+        }
+        assertTrue(sawDefScript, "<script defer> queued onto pendingAssets as ASSET_SCRIPT")
+        assertTrue(sawPreload, "<link rel='preload'> queued onto pendingAssets as ASSET_PRELOAD")
+        assertEqInt(len(app.tabs[0].page.lazyImages), 1, "Below-the-fold <img loading='lazy'> deferred in lazyImages")
+
+        let _drained1 = shell_ui.drainProgressiveWork(mut &app, mut &ui, 0, nowMs)
+        syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+        assertEqStr(&app.tabs[0].arena().textContent(app.tabs[0].arena().queryById(&"def-out")), &"deferred-ran",
+                    "<script defer> executed in pumpProgressiveWork and mutated DOM")
+        assertEqInt(app.tabs[0].page.scriptsExecuted, 1, "Deferred script incremented scriptsExecuted")
+        let chartNode = app.tabs[0].arena().queryById(&"chart")
+        assertTrue(app.tabs[0].page.paintState.svgImgCompiled.has(&chartNode), "<img src='*.svg'> registered compiled vector SVG")
+        let chartBid = app.tabs[0].arena().nodes[int(chartNode)].layoutBoxId
+        let chartBx = app.tabs[0].page.layoutTree.boxes[int(chartBid)]
+        assertTrue(chartBx.w > 839.0f && chartBx.w < 841.0f && chartBx.h > 269.0f && chartBx.h < 271.0f,
+                   "<img src='*.svg'> recorded intrinsic 840x270 size and relayed out at 840x270")
+        assertEqInt(len(app.tabs[0].page.lazyImages), 1, "Lazy below-the-fold image still deferred before scroll")
+
+        // Scroll near the lazy image -> promotes and downloads /lazy.svg!
+        app.tabs[0].page.scrollY = 2000.0f
+        let _drained2 = shell_ui.drainProgressiveWork(mut &app, mut &ui, 0, nowMs + 50)
+        syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs + 50)
+        assertEqInt(len(app.tabs[0].page.lazyImages), 0, "Lazy image promoted and fetched after scroll")
+        let lazyNode = app.tabs[0].arena().queryById(&"lazy-img")
+        assertTrue(app.tabs[0].page.paintState.svgImgCompiled.has(&lazyNode), "Promoted lazy SVG image compiled cleanly")
+        platform_headless.plat_shutdown(mut &rig.host)
+    })
+}
+
+fn testMultiTabHostIsolation(nowMs: int) {
+    var rig = newHeadlessRig()
+    var ui = lexui.newHeadless()
+    shell_ui.initStyles(mut &ui)
+    var app = match shell_ui.newShellApp(false, &"lexweb/corpus/warc") {
+        Ok(a) { a }
+        Err(e) { fail(&("newShellApp multi-tab isolation: " + e)) }
+    }
+    app.progressiveLoading = false
+
+    // Tab 0: Wikipedia-like page with dark bg, custom font, and link /wiki/Antarctica
+    let wikiHtml = `<!DOCTYPE html><html><head><title>Wiki Tab</title><style>
+      body { margin: 0; padding: 20px; background: #102030; color: #ffffff; }
+      a { display: block; width: 240px; height: 32px; font-size: 16px; }
+    </style></head><body><a id="wiki-link" href="/wiki/Antarctica">Antarctica</a></body></html>`
+    shell_ui.loadHtmlInTab(mut &app, mut &ui, 0, &"https://en.wikipedia.org/wiki/Main_Page", &wikiHtml)
+    let ttfWiki: []byte = [byte(0), byte(1), byte(0), byte(0), byte(0x57), byte(0x49), byte(0x4B), byte(0x49), byte(1), byte(2), byte(3), byte(4)]
+    let fidWiki = app.tabs[0].page.paintState.registerFont(mut &ui, &"WikiCustom", &ttfWiki)
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs)
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs + 10)
+
+    // Capture Tab 0's host-side canvas styleId while Tab 0 is mounted
+    let cvIdx0 = rig.ar.lookup(app.tabs[0].page.paintState.pageCanvasId)
+    assertTrue(cvIdx0 != lex_arena.NULL_IDX, "Host arena mounted Tab 0 pageCanvas")
+    let hostStyId0 = rig.ar.nodes[int(cvIdx0)].styleId()
+
+    // Tab 1: Hacker News-like page with light beige bg, distinct custom font, and link item?id=424242
+    let t1 = shell_ui.openTab(mut &app, mut &ui, &"about:blank", nowMs + 20)
+    assertEqInt(t1, 1, "Opened second tab at index 1")
+    let hnHtml = `<!DOCTYPE html><html><head><title>HN Tab</title><style>
+      body { margin: 0; padding: 20px; background: #f6f6ef; color: #000000; }
+      a { display: block; width: 240px; height: 32px; font-size: 16px; }
+    </style></head><body><a id="hn-link" href="item?id=424242">HN Story</a></body></html>`
+    shell_ui.loadHtmlInTab(mut &app, mut &ui, 1, &"https://news.ycombinator.com/news", &hnHtml)
+    let ttfHn: []byte = [byte(0), byte(1), byte(0), byte(0), byte(0x48), byte(0x4E), byte(0x46), byte(0x54), byte(9), byte(8), byte(7), byte(6)]
+    let fidHn = app.tabs[1].page.paintState.registerFont(mut &ui, &"HnCustom", &ttfHn)
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs + 30)
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs + 40)
+
+    let cvIdx1 = rig.ar.lookup(app.tabs[1].page.paintState.pageCanvasId)
+    assertTrue(cvIdx1 != lex_arena.NULL_IDX, "Host arena mounted Tab 1 pageCanvas")
+    let hostStyId1 = rig.ar.nodes[int(cvIdx1)].styleId()
+
+    // Verify strictly disjoint fontIds, linkIds, widget IDs, and styleBases across Tab 0 and Tab 1
+    assertTrue(fidWiki >= 3 && fidHn >= 3 && fidWiki != fidHn,
+               "Tab 0 and Tab 1 custom fonts have strictly disjoint fontIds")
+    let lkWiki = app.tabs[0].page.paintState.linkMap.getOr(&"/lexweb/nav//wiki/Antarctica", u64(0))
+    let lkHn = app.tabs[1].page.paintState.linkMap.getOr(&"/lexweb/nav/item?id=424242", u64(0))
+    assertTrue(lkWiki > u64(0) && lkHn > u64(0) && lkWiki != lkHn,
+               "Tab 0 and Tab 1 links have strictly disjoint linkIds in shared host")
+    assertTrue(app.tabs[0].page.paintState.scrollWidgetId != app.tabs[1].page.paintState.scrollWidgetId,
+               "Tab 0 and Tab 1 have disjoint scrollWidgetIds")
+    assertTrue(app.tabs[0].page.paintState.pageCanvasId != app.tabs[1].page.paintState.pageCanvasId,
+               "Tab 0 and Tab 1 have disjoint pageCanvasIds")
+    assertTrue(app.tabs[0].page.paintState.rootStyleId != app.tabs[1].page.paintState.rootStyleId &&
+               hostStyId0 != hostStyId1,
+               "Tab 0 and Tab 1 have disjoint rootStyleIds")
+
+    // Verify both link definitions coexist intact in the real headless lexui-host arena
+    match rig.ar.linkById64(lkWiki) {
+        Some(ld) { assertEqStr(&ld.target, &"/lexweb/nav//wiki/Antarctica", "Host kept Tab 0 Wikipedia link intact") }
+        None { fail(&"Host missing Tab 0 Wikipedia link") }
+    }
+    match rig.ar.linkById64(lkHn) {
+        Some(ld) { assertEqStr(&ld.target, &"/lexweb/nav/item?id=424242", "Host kept Tab 1 Hacker News link intact") }
+        None { fail(&"Host missing Tab 1 Hacker News link") }
+    }
+
+    // Verify root styles in host arena remain distinct for Tab 0 (#102030) vs Tab 1 (#f6f6ef)
+    let sty0 = rig.ar.getStyle(hostStyId0)
+    let sty1 = rig.ar.getStyle(hostStyId1)
+    assertTrue(sty0.bgRgba != sty1.bgRgba, "Host arena keeps distinct rootStyleId backgrounds per tab")
+
+    // Simulate Tab 0 scrolled, switch Tab 1 -> Tab 0 -> Tab 1 -> click HN link on Tab 1!
+    app.tabs[0].page.scrollY = 180.0f
+    shell_ui.switchTab(mut &app, mut &ui, 0, nowMs + 50)
+    assertTrue(app.tabs[0].pendingScrollToY > 179.0f && app.tabs[0].pendingScrollToY < 181.0f,
+               "Switching back to Tab 0 queues scrollY restoration")
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs + 60)
+
+    shell_ui.switchTab(mut &app, mut &ui, 1, nowMs + 70)
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs + 80)
+
+    let hnLinkNode = app.tabs[1].arena().queryById(&"hn-link")
+    assertTrue(hnLinkNode != dom.NONE_NODE, "Found #hn-link on Tab 1")
+    clickDomNodeOnCanvas(mut &rig, mut &ui, mut &app, hnLinkNode, nowMs + 90)
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs + 100)
+    assertEqStr(&app.tabs[1].page.url, &"https://news.ycombinator.com/item?id=424242",
+                "Clicking Hacker News link on Tab 1 navigated to HN URL (NEVER Wikipedia!)")
+
+    // Switch back to Tab 0 and click Wikipedia link -> navigates to Wikipedia URL (NEVER HN!)
+    shell_ui.switchTab(mut &app, mut &ui, 0, nowMs + 110)
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs + 120)
+    let wikiLinkNode = app.tabs[0].arena().queryById(&"wiki-link")
+    assertTrue(wikiLinkNode != dom.NONE_NODE, "Found #wiki-link on Tab 0")
+    clickDomNodeOnCanvas(mut &rig, mut &ui, mut &app, wikiLinkNode, nowMs + 130)
+    syncRoundTrip(mut &rig, mut &ui, mut &app, nowMs + 140)
+    assertEqStr(&app.tabs[0].page.url, &"https://en.wikipedia.org/wiki/Antarctica",
+                "Clicking Wikipedia link on Tab 0 navigated to Wikipedia URL (NEVER HN!)")
+
+    platform_headless.plat_shutdown(mut &rig.host)
+}
+
+fn tinyTestPngBytes(): []byte {
+    var s = ""
+    s += "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQAgMAAABinRfyAAAAIGNIUk0AAHomAACAhAAA+gAAAIDoAAB1MAAA6mAAADqYAAAXcJy6UTwAAAAMUExURfAUFBTcFBQU8PDwFELiptIAAAAHdElNRQfqDBAGIRKVSTDD"
+    s += "AAAAJXRFWHRkYXRlOmNyZWF0ZQAyMDI2LTEyLTE2VDA2OjMzOjE4KzAwOjAwlvzvRAAAACV0RVh0ZGF0ZTptb2RpZnkAMjAyNi0xMi0xNlQwNjozMzoxOCswMDowMOehV/gAAAAodEVYdGRhdGU6dGltZXN0YW1w"
+    s += "ADIwMjYtMTItMTZUMDY6MzM6MTgrMDA6MDCwtHYnAAAAFklEQVQI12NgYAgNZSCCWLXq/38iCABH3R/h3SbtgAAAAABJRU5ErkJggg=="
+    let raw = base64.decodeStrict(&s).unwrap()
+    return strToBytes(&raw)
+}
+
+fn runLoopbackRestoreAndReloadServer(listener: net.Listener): int {
+    let pngBytes = tinyTestPngBytes()
+    let spriteXml = `<svg xmlns="http://www.w3.org/2000/svg"><symbol id="star" viewBox="0 0 16 16"><rect width="16" height="16" fill="#ff9900"/></symbol></svg>`
+    let baseCss = `.order-box { visibility: visible; color: rgb(255, 0, 0); }`
+    let pageHtml = `<!DOCTYPE html><html><head><title>Restore Lab</title><link rel="stylesheet" href="/base.css"><style>
+      body { margin: 0; padding: 0; }
+      img { display: block; width: 16px; height: 16px; }
+      #spacer { height: 2200px; }
+      .order-box { visibility: hidden; color: rgb(0, 128, 0); }
+    </style></head><body>
+      <img id="hero" src="/hero.png">
+      <div id="order-check" class="order-box"></div>
+      <svg width="24" height="24"><use href="/sprites.svg#star"></use></svg>
+      <div id="spacer"></div>
+      <img id="lazy-pic" loading="lazy" src="/lazy.png">
+      <script>window.__loaded = 1;</script>
+    </body></html>`
+    let bgHtml = `<!DOCTYPE html><html><head><title>BG Tab</title><style>
+      body { margin: 0; } img { display: block; width: 16px; height: 16px; }
+    </style></head><body><img id="bg-hero" src="/hero.png"></body></html>`
+    let infHtml = `<!DOCTYPE html><html><head><title>Infinite Feed</title><style>
+      body { margin: 0; padding: 0; }
+      x-story { display: block; height: 900px; }
+      x-partial { display: block; height: 40px; }
+    </style></head><body>
+      <x-feed id="feed">
+        <x-story data-title="Story 1"></x-story>
+        <x-story data-title="Story 2"></x-story>
+        <x-partial id="next-partial" slot="load-after" src="/inf-partial"></x-partial>
+      </x-feed>
+      <script>
+        window.__infLog = [];
+        window.addEventListener('scroll', () => { window.__infLog.push('scroll:' + Math.round(window.scrollY)); });
+        class XStory extends HTMLElement {
+          connectedCallback() {
+            this.setAttribute('data-upgraded', '1');
+            this.textContent = this.getAttribute('data-title') || '';
+          }
+        }
+        customElements.define('x-story', XStory);
+        class XPartial extends HTMLElement {
+          async load() {
+            if (this._loading) return;
+            this._loading = true;
+            const resp = await fetch(this.getAttribute('src'), { headers: { Accept: 'text/vnd.partial+html' } });
+            window.__infLog.push('fetch:' + resp.status + ':' + resp.type);
+            let html = '';
+            const stream = resp.body.pipeThrough(new TextDecoderStream());
+            for await (const chunk of stream) html += chunk;
+            const frag = document.createRange().createContextualFragment(html);
+            const ser = new XMLSerializer().serializeToString(frag);
+            window.__infLog.push('serLen:' + ser.length);
+            if (this.parentNode) {
+              this.parentNode.insertBefore(frag, this);
+              this.remove();
+            }
+          }
+        }
+        customElements.define('x-partial', XPartial);
+        class XFeed extends HTMLElement {
+          connectedCallback() {
+            const sr = this.attachShadow({ mode: 'open' });
+            sr.innerHTML = '<slot></slot><slot name="load-after"></slot>';
+            this._io = new IntersectionObserver((entries) => {
+              for (const e of entries) {
+                if (e.isIntersecting && typeof e.target.load === 'function') {
+                  window.__infLog.push('io:hit');
+                  e.target.load();
+                }
+              }
+            }, { rootMargin: '200px' });
+            const slot = sr.querySelector('slot[name="load-after"]');
+            const watch = () => {
+              for (const n of this.querySelectorAll('x-partial[slot="load-after"]')) this._io.observe(n);
+            };
+            slot.addEventListener('slotchange', () => { window.__infLog.push('slotchange'); watch(); });
+            watch();
+          }
+        }
+        customElements.define('x-feed', XFeed);
+      </script>
+    </body></html>`
+    let infPartialHtml = `<x-story data-title="Story 3"></x-story><x-story data-title="Story 4"></x-story><x-story data-title="Story 5"></x-story>`
+    var served = 0
+    while served < 48 {
+        let conn = match listener.accept() { Ok(c) { c } Err(_) { break } }
+        let req = readLoopbackHttpReq(&conn)
+        let firstEnd = strings.indexOf(&req, "\r\n", 0)
+        let reqLine = if firstEnd > 0 { req[0..firstEnd].clone() } else { "" }
+        if strings.startsWith(&reqLine, "GET /__stop ") {
+            let _w = conn.writeStr(&"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            conn.close()
+            break
+        } else if strings.startsWith(&reqLine, "GET /hero.png ") || strings.startsWith(&reqLine, "GET /lazy.png ") {
+            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nCache-Control: public, max-age=3600\r\nContent-Length: " +
+                intToStr(len(pngBytes)) + "\r\nConnection: close\r\n\r\n"
+            let _w1 = conn.writeStr(&hdr)
+            let _w2 = conn.write(&pngBytes)
+        } else if strings.startsWith(&reqLine, "GET /base.css ") {
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nCache-Control: public, max-age=3600\r\nContent-Length: " +
+                intToStr(len(&baseCss)) + "\r\nConnection: close\r\n\r\n" + baseCss.clone()
+            let _w = conn.writeStr(&resp)
+        } else if strings.startsWith(&reqLine, "GET /sprites.svg ") {
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: image/svg+xml\r\nCache-Control: public, max-age=3600\r\nContent-Length: " +
+                intToStr(len(&spriteXml)) + "\r\nConnection: close\r\n\r\n" + spriteXml.clone()
+            let _w = conn.writeStr(&resp)
+        } else if strings.startsWith(&reqLine, "GET /bg ") {
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: " +
+                intToStr(len(&bgHtml)) + "\r\nConnection: close\r\n\r\n" + bgHtml.clone()
+            let _w = conn.writeStr(&resp)
+        } else if strings.startsWith(&reqLine, "GET /inf-partial ") {
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/vnd.partial+html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: " +
+                intToStr(len(&infPartialHtml)) + "\r\nConnection: close\r\n\r\n" + infPartialHtml.clone()
+            let _w = conn.writeStr(&resp)
+        } else if strings.startsWith(&reqLine, "GET /inf ") {
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: " +
+                intToStr(len(&infHtml)) + "\r\nConnection: close\r\n\r\n" + infHtml.clone()
+            let _w = conn.writeStr(&resp)
+        } else {
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: " +
+                intToStr(len(&pageHtml)) + "\r\nConnection: close\r\n\r\n" + pageHtml.clone()
+            let _w = conn.writeStr(&resp)
+        }
+        conn.close()
+        served += 1
+    }
+    listener.close()
+    return served
+}
+
+fn testBgTrimImageRestoreAndF5Reload(nowMs: int) {
+    task.scope(fn(sc: mut &task.Scope) {
+        let ln = match net.listen("127.0.0.1:0") {
+            Ok(l) { l }
+            Err(e) { fail(&("restore/F5 loopback listen failed: " + e.toStr())) }
+        }
+        let addr = ln.localAddr()
+        let pageUrl = "http://" + addr + "/page"
+        let bgUrl = "http://" + addr + "/bg"
+        sc.spawn(runLoopbackRestoreAndReloadServer, ln)
+
+        var rig = newHeadlessRig()
+        var ui = lexui.newHeadless()
+        shell_ui.initStyles(mut &ui)
+        var app = match shell_ui.newShellApp(true, &"lexweb/corpus/warc") {
+            Ok(a) { a }
+            Err(e) { fail(&("newShellApp restore/F5: " + e)) }
+        }
+        app.progressiveLoading = true
+        var t = nowMs
+
+        // 1. Load page with raster PNG <img>, lazy <img>, and external <svg><use> sprite
+        shell_ui.navigateTab(mut &app, mut &ui, 0, &pageUrl)
+        let _d0 = shell_ui.drainProgressiveWork(mut &app, mut &ui, 0, t)
+        syncRoundTrip(mut &rig, mut &ui, mut &app, t)
+        let heroNode = app.tabs[0].arena().queryById(&"hero")
+        let lazyNode = app.tabs[0].arena().queryById(&"lazy-pic")
+        assertTrue(heroNode != dom.NONE_NODE && lazyNode != dom.NONE_NODE, "Found #hero and #lazy-pic nodes")
+        assertTrue(app.tabs[0].page.paintState.uploadedImages.has(&heroNode), "Initial load uploaded #hero PNG into GPU atlas")
+        let ordNode = app.tabs[0].arena().queryById(&"order-check")
+        assertTrue(ordNode != dom.NONE_NODE, "Found #order-check node")
+        let ordSid = int(app.tabs[0].arena().nodes[int(ordNode)].styleId)
+        assertEqInt(int(app.tabs[0].page.styles.styles[ordSid].visibility), int(css.VIS_HIDDEN), "Later <style> overrides earlier <link rel=stylesheet> in DOM order")
+        assertEqInt(int(app.tabs[0].page.styles.styles[ordSid].colorRgba), int(u32(0x008000FF)), "Later <style> color wins over earlier <link rel=stylesheet>")
+        assertEqInt(len(app.tabs[0].page.paintState.svgSprites), 1, "Initial load registered external SVG sprite")
+        assertEqInt(len(app.tabs[0].page.lazyImages), 1, "Initial load deferred below-fold lazy image")
+
+        // 2. Open Tab 1 -> blur Tab 0 >30s -> checkBackgroundTrim purges uploadedImages/sprites
+        let _t1 = shell_ui.openTab(mut &app, mut &ui, &"about:blank", t)
+        t += 30500
+        let trimmed1 = shell_ui.checkBackgroundTrim(mut &app, mut &ui, t)
+        assertEqInt(trimmed1, 1, "checkBackgroundTrim trimmed unfocused Tab 0 after 30s")
+        assertTrue(app.tabs[0].page.trimmedForBg, "Tab 0 marked trimmedForBg == true")
+        assertEqInt(app.tabs[0].page.paintState.uploadedImages.size(), 0, "trimForBackground cleared uploadedImages")
+        assertEqInt(len(app.tabs[0].page.paintState.svgSprites), 0, "trimForBackground cleared svgSprites")
+        assertTrue(app.tabs[0].page.loadingDone && app.tabs[0].page.pendingCount() == 0, "trimForBackground set loadingDone=true and cleared queues")
+        assertEqInt(app.tabs[0].page.loadedSpriteUrls.size(), 0, "trimForBackground cleared loadedSpriteUrls")
+        assertEqInt(app.tabs[0].page.fetchedImgUrls.size(), 0, "trimForBackground cleared fetchedImgUrls")
+
+        // 3. Switch back via switchTab -> restoreFromBackground re-queues images/sprites -> pump restores uploadedImages!
+        t += 100
+        shell_ui.switchTab(mut &app, mut &ui, 0, t)
+        assertTrue(!app.tabs[0].page.trimmedForBg, "switchTab cleared trimmedForBg")
+        assertTrue(app.tabs[0].page.pendingCount() > 0 && !app.tabs[0].page.loadingDone,
+                   "switchTab restoreFromBackground re-queued purged images/sprites")
+        assertEqInt(len(app.tabs[0].page.lazyImages), 1, "switchTab restoreFromBackground preserved below-fold lazy image")
+        let _d1 = shell_ui.drainProgressiveWork(mut &app, mut &ui, 0, t)
+        syncRoundTrip(mut &rig, mut &ui, mut &app, t)
+        assertTrue(app.tabs[0].page.loadingDone, "pumpProgressiveWork drained restored assets cleanly")
+        assertTrue(app.tabs[0].page.paintState.uploadedImages.has(&heroNode),
+                   "switchTab + pumpProgressiveWork restored #hero into uploadedImages")
+        assertEqInt(len(app.tabs[0].page.paintState.svgSprites), 1,
+                    "switchTab + pumpProgressiveWork restored external SVG sprite")
+
+        // 4. Scroll Tab 0 down to lazy image, switch to Tab 1, trim Tab 0 again, then closeTab(1) revealing Tab 0!
+        app.tabs[0].page.scrollY = 2000.0f
+        t += 100
+        shell_ui.switchTab(mut &app, mut &ui, 1, t)
+        t += 30500
+        let trimmed2 = shell_ui.checkBackgroundTrim(mut &app, mut &ui, t)
+        assertEqInt(trimmed2, 1, "Tab 0 trimmed again after 30s unfocused")
+        assertEqInt(app.tabs[0].page.paintState.uploadedImages.size(), 0, "Second trim cleared uploadedImages")
+        t += 100
+        shell_ui.closeTab(mut &app, mut &ui, 1, t)
+        assertEqInt(app.activeTabIdx, 0, "closeTab(1) revealed Tab 0")
+        assertTrue(!app.tabs[0].page.trimmedForBg, "closeTab restored trimmed Tab 0")
+        assertTrue(app.tabs[0].page.pendingCount() >= 2 && !app.tabs[0].page.loadingDone,
+                   "closeTab restoreFromBackground re-queued hero, promoted lazy image, and sprite")
+        assertEqInt(len(app.tabs[0].page.lazyImages), 0,
+                    "closeTab restoreFromBackground promoted lazy image around saved scrollY")
+        let _d2 = shell_ui.drainProgressiveWork(mut &app, mut &ui, 0, t)
+        syncRoundTrip(mut &rig, mut &ui, mut &app, t)
+        assertTrue(app.tabs[0].page.paintState.uploadedImages.has(&heroNode),
+                   "closeTab + pumpProgressiveWork restored #hero into uploadedImages")
+        assertTrue(app.tabs[0].page.paintState.uploadedImages.has(&lazyNode),
+                   "closeTab + pumpProgressiveWork restored scrolled lazy #lazy-pic into uploadedImages")
+        assertEqInt(len(app.tabs[0].page.paintState.svgSprites), 1,
+                    "closeTab + pumpProgressiveWork restored external SVG sprite")
+
+        // 5. Tab opened in background sits >30s before first visit -> trimmed -> switchTab restores all images!
+        t += 100
+        let bgIdx = shell_ui.openTabInBackground(mut &app, mut &ui, &bgUrl, t)
+        assertEqInt(app.activeTabIdx, 0, "openTabInBackground kept Tab 0 active")
+        assertTrue(!app.tabs[bgIdx].focused && app.tabs[bgIdx].blurStartMs == t,
+                   "openTabInBackground set focused=false and blurStartMs=nowMs")
+        let bgWake = shell_ui.nextWakeupMs(&app, t)
+        assertTrue(bgWake > 1 && bgWake <= 30000,
+                   "Background-opened tab schedules exact 30s trim without 1ms busy-spin")
+        t += 30500
+        let trimmed3 = shell_ui.checkBackgroundTrim(mut &app, mut &ui, t)
+        assertEqInt(trimmed3, 1, "Unvisited background-opened tab trimmed after 30s")
+        assertTrue(app.tabs[bgIdx].page.trimmedForBg && app.tabs[bgIdx].page.pendingCount() == 0,
+                   "Background-opened tab trimmed cleanly")
+        t += 100
+        shell_ui.switchTab(mut &app, mut &ui, bgIdx, t)
+        assertTrue(!app.tabs[bgIdx].page.trimmedForBg && app.tabs[bgIdx].page.pendingCount() > 0,
+                   "First visit to trimmed background-opened tab re-queued its images")
+        let _d3 = shell_ui.drainProgressiveWork(mut &app, mut &ui, bgIdx, t)
+        syncRoundTrip(mut &rig, mut &ui, mut &app, t)
+        let bgHero = app.tabs[bgIdx].arena().queryById(&"bg-hero")
+        assertTrue(bgHero != dom.NONE_NODE && app.tabs[bgIdx].page.paintState.uploadedImages.has(&bgHero),
+                   "Background-opened tab restored #bg-hero into uploadedImages after >30s trim")
+        shell_ui.closeTab(mut &app, mut &ui, bgIdx, t + 50)
+        let _d4 = shell_ui.drainProgressiveWork(mut &app, mut &ui, 0, t + 50)
+        syncRoundTrip(mut &rig, mut &ui, mut &app, t + 50)
+
+        // 6. Verify KEY_F5 (57368), SDL F5 (0x4000003E), Ctrl+F5, Shift+F5, and F5 while Omnibox focused reload active tab!
+        t += 100
+        assertEqStr(&app.tabs[0].page.title, &"Restore Lab", "Active tab title before F5 test")
+        app.tabs[0].page.title = "Mutated Before F5"
+        injectKey(mut &rig, mut &ui, mut &app, u32(shell_ui.KEY_F5), 0, t)
+        assertEqStr(&app.tabs[0].page.title, &"Restore Lab", "KEY_F5 (57368) reloaded active tab")
+
+        // Focus omnibox (Ctrl+L), mutate title, press SDL F5 -> still reloads via KB_ALLOW_IN_INPUT!
+        t += 50
+        injectKey(mut &rig, mut &ui, mut &app, u32(int('l')), 0x40, t)
+        app.tabs[0].page.title = "Mutated In Omnibox"
+        injectKey(mut &rig, mut &ui, mut &app, u32(0x4000003E), 0, t + 10)
+        assertEqStr(&app.tabs[0].page.title, &"Restore Lab", "F5 reloaded active tab while Omnibox was focused")
+
+        // Ctrl+F5 and Shift+F5 hard-reload bindings
+        t += 50
+        app.tabs[0].page.title = "Mutated Before Ctrl+F5"
+        injectKey(mut &rig, mut &ui, mut &app, u32(shell_ui.KEY_F5), 0x40, t)
+        assertEqStr(&app.tabs[0].page.title, &"Restore Lab", "Ctrl+F5 reloaded active tab")
+
+        t += 50
+        app.tabs[0].page.title = "Mutated Before Shift+F5"
+        injectKey(mut &rig, mut &ui, mut &app, u32(shell_ui.KEY_F5), 0x01, t)
+        assertEqStr(&app.tabs[0].page.title, &"Restore Lab", "Shift+F5 reloaded active tab")
+
+        // End-to-end infinite scroll: navigate to /inf, scroll past initial stories, verify IO -> fetch -> stream -> swap -> custom element upgrade -> layout growth!
+        let infUrl = "http://" + addr + "/inf"
+        shell_ui.navigateTab(mut &app, mut &ui, 0, &infUrl)
+        let _dInf = shell_ui.drainProgressiveWork(mut &app, mut &ui, 0, t + 100)
+        let hBefore = app.tabs[0].page.layoutTree.contentHeight
+        var evInf = page_session.newPageEvents(true)
+        let cBefore = match app.tabs[0].page.evalJs(mut &app.net, &"String(document.querySelectorAll('x-story[data-upgraded=\"1\"]').length)", 1280.0f, 900.0f, t + 100, mut &evInf) {
+            Ok(s) { s }
+            Err(e) { "ERR:" + e }
+        }
+        assertEqStr(&cBefore, &"2", "infinite-scroll page starts with 2 upgraded SSR stories before scrolling")
+        app.tabs[0].page.scrollY = 1200.0f
+        let _ioFired = shell_ui.notifyScrollInTab(mut &app, &ui, 0)
+        let _dInf2 = shell_ui.drainProgressiveWork(mut &app, mut &ui, 0, t + 200)
+        let hAfter = app.tabs[0].page.layoutTree.contentHeight
+        let cAfter = match app.tabs[0].page.evalJs(mut &app.net, &"String(document.querySelectorAll('x-story[data-upgraded=\"1\"]').length) + '|' + String(!!document.getElementById('next-partial')) + '|' + window.__infLog.join(',')", 1280.0f, 900.0f, t + 200, mut &evInf) {
+            Ok(s) { s }
+            Err(e) { "ERR:" + e }
+        }
+        assertTrue(strings.startsWith(&cAfter, "5|false|"), "scroll-triggered IO fetched partial, replaced sentinel, and upgraded 3 new custom-element stories (got=" + cAfter + ")")
+        assertTrue(strings.contains(&cAfter, "scroll:1200"), "notifyScroll updated window.scrollY and dispatched scroll event (got=" + cAfter + ")")
+        assertTrue(strings.contains(&cAfter, "fetch:200:basic"), "same-origin partial fetch returned Response.type === 'basic' (got=" + cAfter + ")")
+        assertTrue(hAfter > hBefore + 2000.0f, "layout contentHeight grew significantly after infinite-scroll partial swap")
+
+        // Stop loopback server cleanly
+        match net.connect(&addr) {
+            Ok(c) {
+                let _w = c.writeStr(&"GET /__stop HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                var rb = array(64, byte(0))
+                let _r = c.read(mut &rb)
+                c.close()
+            }
+            Err(_) {}
+        }
+        platform_headless.plat_shutdown(mut &rig.host)
+    })
+}

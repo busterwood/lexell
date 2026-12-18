@@ -1,0 +1,1606 @@
+// net_broker: Unified LexWeb network broker, ISO 28500 WARC/1.1 zero-copy
+// archive index, EasyList ad/tracker firewall integration, double-keyed
+// cookies & HTTP cache, Content-Encoding decompression, sealed SHARE_RO
+// delivery, and AF_UNIX IPC server with SCM_RIGHTS FD passing.
+
+import "binary"
+import "http"
+import "io"
+import "json"
+import "strings"
+import "time"
+import "url"
+import "zlib"
+import "zstd"
+import "../ipc/proto"
+import "../ipc/shm"
+import "./filter"
+import "./media_codecs"
+import "./security"
+import "./storage"
+import "./whatwg_url"
+
+pub const MAX_DECODE_BODY: int = 67108864 // 64 MiB safety cap
+pub const MAX_DATA_URI_DECODED: int = 2097152 // 2 MiB safety cap for data: URIs
+pub const MAX_DATA_URI_INPUT: int = 8388608 // 8 MiB raw input cap for data: URIs
+pub const MAX_REDIRECTS: int = 10
+pub const DEFAULT_USER_AGENT: str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) LexWeb/1.0 Chrome/131.0.0.0 Safari/537.36"
+
+pub const STORAGE_OP_GET: byte = 1
+pub const STORAGE_OP_SET: byte = 2
+pub const STORAGE_OP_REMOVE: byte = 3
+pub const STORAGE_OP_CLEAR: byte = 4
+
+pub const MODE_CORS: int        = 1
+pub const MODE_NO_CORS: int     = 2
+pub const MODE_SAME_ORIGIN: int = 3
+pub const MODE_NAVIGATE: int    = 4
+
+pub const CRED_OMIT: int        = 0
+pub const CRED_SAME_ORIGIN: int = 1
+pub const CRED_INCLUDE: int     = 2
+
+pub type FetchOpts = record {
+    pub method: str
+    pub mode: int
+    pub credentials: int
+    pub extraHeaders: []security.HeaderKV
+    pub referrerPolicy: str
+    pub enforceSecurity: bool
+    pub isTopLevelNav: bool
+    pub body: []byte
+    pub contentType: str
+}
+
+pub fn defaultFetchOpts(method: &str): FetchOpts {
+    return FetchOpts{
+        method: if len(method) > 0 { method.clone() } else { "GET" },
+        mode: MODE_NO_CORS,
+        credentials: CRED_SAME_ORIGIN,
+        extraHeaders: [],
+        referrerPolicy: "strict-origin-when-cross-origin",
+        enforceSecurity: true,
+        isTopLevelNav: false,
+        body: [],
+        contentType: "",
+    }
+}
+
+// ------------------------------------------------------------ ISO 28500 WARC/1.1 Zero-Copy Index
+
+pub type WarcHeader = value record {
+    pub name: str
+    pub value: str
+}
+
+pub type WarcRecord = record {
+    pub uri: str
+    pub status: int
+    pub contentType: str
+    pub contentEncoding: str
+    pub cacheControl: str
+    pub etag: str
+    pub setCookies: []str
+    pub headers: []WarcHeader
+    pub bodyOffset: int
+    pub bodyLen: int
+}
+
+pub type WarcArchive = record {
+    raw: []byte
+    records: []WarcRecord
+    index: SecureMap[str, int]
+}
+
+fn findBytesSeq(buf: &[byte], start: int, end: int, needle: &str): int {
+    let nLen = len(needle)
+    if nLen == 0 { return start }
+    let limit = end - nLen
+    var i = start
+    while i <= limit {
+        var ok = true
+        for j in 0..nLen {
+            if buf[i + j] != strByte(needle, j) { ok = false; break }
+        }
+        if ok { return i }
+        i += 1
+    }
+    return -1
+}
+
+fn findCrlf(buf: &[byte], start: int, end: int): int {
+    var i = start
+    while i + 1 < end {
+        if buf[i] == byte(13) && buf[i + 1] == byte(10) { return i }
+        i += 1
+    }
+    return -1
+}
+
+fn findCrlfCrlf(buf: &[byte], start: int, end: int): int {
+    var i = start
+    while i + 3 < end {
+        if buf[i] == byte(13) && buf[i + 1] == byte(10) && buf[i + 2] == byte(13) && buf[i + 3] == byte(10) {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn findColon(buf: &[byte], start: int, end: int): int {
+    var i = start
+    while i < end {
+        if buf[i] == byte(58) { return i }
+        i += 1
+    }
+    return -1
+}
+
+fn trimAsciiBytes(buf: &[byte], start: int, end: int): str {
+    var s = start
+    var e = end
+    while s < e && (buf[s] == byte(32) || buf[s] == byte(9) || buf[s] == byte(13) || buf[s] == byte(10)) { s += 1 }
+    while e > s && (buf[e - 1] == byte(32) || buf[e - 1] == byte(9) || buf[e - 1] == byte(13) || buf[e - 1] == byte(10)) { e -= 1 }
+    if e <= s { return "" }
+    return strFromBytes(&buf[s..e])
+}
+
+fn parseHttpStatusLine(buf: &[byte], start: int, end: int): Result[int, str] {
+    let line = trimAsciiBytes(buf, start, end)
+    let sp1 = strings.indexOfByte(&line, byte(32), 0)
+    if sp1 < 0 { return Err("warc: malformed HTTP status line: " + line) }
+    var p = sp1 + 1
+    while p < len(line) && line[p] == byte(32) { p += 1 }
+    var q = p
+    while q < len(line) && line[q] >= byte(48) && line[q] <= byte(57) { q += 1 }
+    if q == p { return Err("warc: missing HTTP status code in: " + line) }
+    return match strings.parseInt(line[p..q]) {
+        Ok(code) { Ok(code) }
+        Err(_) { Err("warc: invalid HTTP status code in: " + line) }
+    }
+}
+
+fn parseHttpResponseRecord(raw: &[byte], uri: str, payloadStart: int, payloadEnd: int): Result[WarcRecord, str] {
+    let hdrEnd = findCrlfCrlf(raw, payloadStart, payloadEnd)
+    if hdrEnd < 0 { return Err("warc: missing HTTP header terminator for " + uri) }
+    let firstCrlf = findCrlf(raw, payloadStart, hdrEnd + 2)
+    if firstCrlf < 0 { return Err("warc: missing HTTP status line for " + uri) }
+    let status = try parseHttpStatusLine(raw, payloadStart, firstCrlf)
+
+    var contentType = ""
+    var contentEncoding = ""
+    var cacheControl = ""
+    var etag = ""
+    var setCookies: []str = []
+    var headers: []WarcHeader = []
+
+    var pos = firstCrlf + 2
+    while pos < hdrEnd {
+        var lineEnd = findCrlf(raw, pos, hdrEnd)
+        if lineEnd < 0 { lineEnd = hdrEnd }
+        let colon = findColon(raw, pos, lineEnd)
+        if colon > pos {
+            let name = trimAsciiBytes(raw, pos, colon)
+            let val = trimAsciiBytes(raw, colon + 1, lineEnd)
+            let low = strings.toLowerAscii(&name)
+            if low == "content-type" && len(contentType) == 0 {
+                contentType = val.clone()
+            } else if low == "content-encoding" {
+                contentEncoding = if len(contentEncoding) == 0 { val.clone() } else { contentEncoding + ", " + val.clone() }
+            } else if low == "cache-control" {
+                cacheControl = if len(cacheControl) == 0 { val.clone() } else { cacheControl + ", " + val.clone() }
+            } else if low == "etag" && len(etag) == 0 {
+                etag = val.clone()
+            } else if low == "set-cookie" {
+                append(mut &setCookies, val.clone())
+            }
+            append(mut &headers, WarcHeader{name: name, value: val})
+        }
+        pos = lineEnd + 2
+    }
+
+    let bodyOffset = hdrEnd + 4
+    return Ok(WarcRecord{
+        uri: uri, status: status, contentType: contentType, contentEncoding: contentEncoding,
+        cacheControl: cacheControl, etag: etag, setCookies: setCookies, headers: headers,
+        bodyOffset: bodyOffset, bodyLen: payloadEnd - bodyOffset,
+    })
+}
+
+/// Parses an ISO 28500 WARC/1.1 buffer into a zero-copy indexed `WarcArchive`.
+/// Response bodies are never copied; each record stores `(bodyOffset, bodyLen)` into `raw`.
+pub fn parseWarcBytes(raw: []byte): Result[WarcArchive, str] {
+    let total = len(raw)
+    var records: []WarcRecord = []
+    var index: SecureMap[str, int] = newSecureMap()
+    var pos = 0
+
+    while pos < total {
+        while pos < total && (raw[pos] == byte(13) || raw[pos] == byte(10) || raw[pos] == byte(32) || raw[pos] == byte(9)) {
+            pos += 1
+        }
+        if pos >= total { break }
+        let sigPos = findBytesSeq(&raw, pos, total, "WARC/1.1\r\n")
+        if sigPos < 0 { break }
+        let hdrEnd = findCrlfCrlf(&raw, sigPos, total)
+        if hdrEnd < 0 { return Err("warc: unterminated WARC header at offset " + intToStr(sigPos)) }
+
+        var warcType = ""
+        var targetUri = ""
+        var contentLen = -1
+        var linePos = sigPos + 10
+        while linePos < hdrEnd {
+            var lineEnd = findCrlf(&raw, linePos, hdrEnd)
+            if lineEnd < 0 { lineEnd = hdrEnd }
+            let colon = findColon(&raw, linePos, lineEnd)
+            if colon > linePos {
+                let hName = strings.toLowerAscii(&trimAsciiBytes(&raw, linePos, colon))
+                let hVal = trimAsciiBytes(&raw, colon + 1, lineEnd)
+                if hName == "warc-type" {
+                    warcType = strings.toLowerAscii(&hVal)
+                } else if hName == "warc-target-uri" {
+                    targetUri = hVal
+                } else if hName == "content-length" {
+                    match strings.parseInt(&hVal) {
+                        Ok(n) { contentLen = n }
+                        Err(_) { return Err("warc: invalid Content-Length: " + hVal) }
+                    }
+                }
+            }
+            linePos = lineEnd + 2
+        }
+
+        if contentLen < 0 { return Err("warc: missing Content-Length at offset " + intToStr(sigPos)) }
+        let payloadStart = hdrEnd + 4
+        let payloadEnd = payloadStart + contentLen
+        if payloadEnd > total { return Err("warc: truncated record payload at offset " + intToStr(sigPos)) }
+
+        if warcType == "response" && len(targetUri) > 0 {
+            let rec = try parseHttpResponseRecord(&raw, targetUri.clone(), payloadStart, payloadEnd)
+            let recIdx = len(records)
+            append(mut &records, rec)
+            index.put(targetUri, recIdx)
+        }
+        pos = payloadEnd
+    }
+    return Ok(WarcArchive{raw: raw, records: records, index: index})
+}
+
+/// Loads and indexes an ISO 28500 WARC/1.1 archive from `path` with zero-copy body offsets.
+pub fn loadWarc(path: &str): Result[WarcArchive, str] {
+    let rawStr = match io.read(path) {
+        Ok(s) { s }
+        Err(e) { return Err("warc: read '" + path.clone() + "' failed: " + e.toStr()) }
+    }
+    return parseWarcBytes(strToBytes(&rawStr))
+}
+
+pub fn (w: &WarcArchive) recordCount(): int { return len(w.records) }
+
+pub fn (w: &WarcArchive) uris(): []str {
+    var out: []str = []
+    for i in 0..len(w.records) { append(mut &out, w.records[i].uri.clone()) }
+    return out
+}
+
+pub fn (w: &WarcArchive) find(uri: &str): Option[int] { return w.index.get(uri) }
+
+pub fn (w: &WarcArchive) recordAt(idx: int): &WarcRecord { return &w.records[idx] }
+
+// ------------------------------------------------------------ URL & Caching helpers
+
+type UrlMeta = value record {
+    origin: str
+    host: str
+    topSite: str
+    path: str
+    isHttps: bool
+}
+
+fn parseUrlMeta(uStr: &str, fallbackOrigin: &str): UrlMeta {
+    let sp = whatwg_url.parseUrlSpan(uStr)
+    if sp.valid && !sp.opaque {
+        let host = strings.toLowerAscii(uStr[sp.hS..sp.hE])
+        let origin = whatwg_url.originOf(uStr)
+        let path = if sp.pE > sp.pS { uStr[sp.pS..sp.pE].clone() } else { "/" }
+        let isHttps = whatwg_url.eqSpanLit(uStr, sp.scS, sp.scE, "https")
+        return UrlMeta{origin: origin, host: host.clone(), topSite: whatwg_url.etldPlusOne(&host), path: path, isHttps: isHttps}
+    }
+    let fb = if len(fallbackOrigin) > 0 { fallbackOrigin.clone() } else { "null" }
+    return UrlMeta{origin: fb.clone(), host: "", topSite: fb, path: "/", isHttps: false}
+}
+
+fn parseCacheMaxAge(cacheControl: &str): int {
+    if len(cacheControl) == 0 { return -1 }
+    let low = strings.toLowerAscii(cacheControl)
+    if strings.contains(&low, "no-store") || strings.contains(&low, "no-cache") { return -1 }
+    let parts = strings.split(&low, ",")
+    for i in 0..len(parts) {
+        let p = strings.trim(parts[i])
+        if len(p) > 8 && p[0..8] == "max-age=" {
+            return match strings.parseInt(p[8..len(p)]) {
+                Ok(secs) { if secs > 0 { secs } else { -1 } }
+                Err(_) { -1 }
+            }
+        }
+    }
+    return 0
+}
+
+fn decodeEncodingStack(encoding: &str, raw: &[byte]): Result[[]byte, str] {
+    let trimmed = strings.trim(encoding)
+    if len(trimmed) == 0 { return media_codecs.decodeContentEncoding("", raw, MAX_DECODE_BODY) }
+    let parts = strings.split(&trimmed, ",")
+    if len(parts) == 1 { return media_codecs.decodeContentEncoding(&trimmed, raw, MAX_DECODE_BODY) }
+    var cur = array(len(raw), byte(0))
+    for i in 0..len(raw) { cur[i] = raw[i] }
+    var idx = len(parts) - 1
+    while idx >= 0 {
+        let tok = strings.trim(parts[idx])
+        if len(tok) > 0 { cur = try media_codecs.decodeContentEncoding(&tok, &cur, MAX_DECODE_BODY) }
+        idx -= 1
+    }
+    return Ok(cur)
+}
+
+fn serializeHeadersJson(hdrs: &[]proto.Header): str {
+    var arr = json.arrayOf([])
+    for i in 0..len(hdrs) {
+        var obj = json.object()
+        obj.set("n", json.string(&hdrs[i].name))
+        obj.set("v", json.string(&hdrs[i].value))
+        arr.push(obj)
+    }
+    return arr.toStr()
+}
+
+fn parseHeadersJson(txt: &str): []proto.Header {
+    var out: []proto.Header = []
+    match json.parse(txt) {
+        Ok(j) {
+            if j.isArray() {
+                for i in 0..j.size() {
+                    let item = j.item(i)
+                    let name = match item.field("n").asStr() { Some(s) { s } None { "" } }
+                    let val = match item.field("v").asStr() { Some(s) { s } None { "" } }
+                    if len(name) > 0 { append(mut &out, proto.Header{name: name, value: val}) }
+                }
+            }
+        }
+        Err(_) {}
+    }
+    return out
+}
+
+// ------------------------------------------------------------ Unified NetBroker
+
+pub type FetchResult = record {
+    pub status: int
+    pub blocked: bool
+    pub fromCache: bool
+    pub fromWarc: bool
+    pub finalUrl: str
+    pub contentType: str
+    pub etag: str
+    pub headers: []proto.Header
+    pub roBody: shm.RoBuf
+}
+
+pub type BrokerStats = value record {
+    pub requestsTotal: int
+    pub blockedCount: int
+    pub cacheHits: int
+    pub warcHits: int
+    pub bytesDelivered: int
+    pub blockTimeNs: int
+}
+
+pub type NetBroker = record {
+    pub filter: filter.FilterEngine
+    pub store: storage.Store
+    warc: Option[WarcArchive]
+    client: http.Client
+    liveMode: bool
+    pub userAgent: str
+    pub requestsTotal: int
+    pub blockedCount: int
+    pub cacheHits: int
+    pub warcHits: int
+    pub bytesDelivered: int
+    pub blockTimeNs: int
+}
+
+pub fn buildHttpClient(): http.Client {
+    var opts = http.defaults()
+    opts.http2 = true
+    opts.http3 = true
+    opts.redirects = false
+    opts.userAgent = DEFAULT_USER_AGENT
+    opts.addCodec(media_codecs.brotliHttpCodec())
+    opts.addCodec(zlib.gzipCodec())
+    opts.addCodec(zlib.deflateCodec())
+    opts.addCodec(zstd.codec())
+    return http.newClient(opts)
+}
+
+fn newBrokerInternal(dbPath: &str, liveMode: bool): Result[NetBroker, str] {
+    let store = try storage.openStore(dbPath)
+    return Ok(NetBroker{
+        filter: filter.newDefaultEngine(), store: store, warc: None, client: buildHttpClient(),
+        liveMode: liveMode, userAgent: DEFAULT_USER_AGENT,
+        requestsTotal: 0, blockedCount: 0, cacheHits: 0, warcHits: 0,
+        bytesDelivered: 0, blockTimeNs: 0,
+    })
+}
+
+pub fn newOfflineBroker(dbPath: &str): Result[NetBroker, str] { return newBrokerInternal(dbPath, false) }
+
+pub fn newLiveBroker(dbPath: &str): Result[NetBroker, str] { return newBrokerInternal(dbPath, true) }
+
+pub fn (b: mut &NetBroker) loadWarc(path: &str): Result[int, str] {
+    let arc = try loadWarc(path)
+    let cnt = arc.recordCount()
+    b.warc = Some(arc)
+    return Ok(cnt)
+}
+
+pub fn (b: mut &NetBroker) loadWarcBytes(raw: []byte): Result[int, str] {
+    let arc = try parseWarcBytes(raw)
+    let cnt = arc.recordCount()
+    b.warc = Some(arc)
+    return Ok(cnt)
+}
+
+pub fn (b: &NetBroker) warcRecordCount(): int {
+    return match &b.warc { Some(w) { w.recordCount() } None { 0 } }
+}
+
+pub fn (b: &NetBroker) warcUris(): []str {
+    return match &b.warc { Some(w) { w.uris() } None { [] } }
+}
+
+pub fn (b: &NetBroker) stats(): BrokerStats {
+    return BrokerStats{
+        requestsTotal: b.requestsTotal, blockedCount: b.blockedCount, cacheHits: b.cacheHits,
+        warcHits: b.warcHits, bytesDelivered: b.bytesDelivered, blockTimeNs: b.blockTimeNs,
+    }
+}
+
+fn isUnsupportedImageCt(ct: &str): bool {
+    let low = strings.toLowerAscii(ct)
+    return strings.contains(&low, &"image/avif") || strings.contains(&low, &"image/jxl") ||
+           strings.contains(&low, &"image/heic") || strings.contains(&low, &"image/heif")
+}
+
+fn (b: mut &NetBroker) storeCookiesAndCache(
+    reqUrl: &str, methodUpper: &str, status: int, contentType: &str, etag: &str,
+    cacheControl: &str, setCookies: &[]str, respHeaders: &[]proto.Header,
+    body: &[byte], topSite: &str, reqOrigin: &str, partitionKey: &str, nowSec: int
+) {
+    for si in 0..len(setCookies) {
+        let _sc = b.store.setCookie(topSite, reqOrigin, &setCookies[si], nowSec)
+    }
+    if methodUpper == "GET" && status == 200 && !isUnsupportedImageCt(contentType) {
+        let maxAge = parseCacheMaxAge(cacheControl)
+        if maxAge > 0 {
+            let hJson = serializeHeadersJson(respHeaders)
+            let _cp = b.store.cachePut(partitionKey, reqUrl, status, contentType, etag, &hJson, body, nowSec + maxAge)
+        }
+    }
+}
+
+fn (b: mut &NetBroker) fetchFromWarc(
+    reqUrl: &str, methodUpper: &str, topSite: &str, reqOrigin: &str, partitionKey: &str, nowSec: int
+): Result[Option[FetchResult], str] {
+    var recIdx = -1
+    match &b.warc {
+        Some(w) { match w.find(reqUrl) { Some(idx) { recIdx = idx } None {} } }
+        None {}
+    }
+    if recIdx < 0 { return Ok(None) }
+
+    var status = 200
+    var contentType = ""
+    var cacheControl = ""
+    var etag = ""
+    var setCookies: []str = []
+    var respHeaders: []proto.Header = []
+    var decodedBody: []byte = []
+
+    match &b.warc {
+        Some(w) {
+            let rec = w.recordAt(recIdx)
+            status = rec.status
+            contentType = rec.contentType.clone()
+            cacheControl = rec.cacheControl.clone()
+            etag = rec.etag.clone()
+            for ci in 0..len(rec.setCookies) { append(mut &setCookies, rec.setCookies[ci].clone()) }
+            for hi in 0..len(rec.headers) {
+                let h = &rec.headers[hi]
+                if !strings.equalFoldAscii(&h.name, "content-encoding") {
+                    append(mut &respHeaders, proto.Header{name: h.name.clone(), value: h.value.clone()})
+                }
+            }
+            let rawSlice = &w.raw[rec.bodyOffset..rec.bodyOffset + rec.bodyLen]
+            decodedBody = try decodeEncodingStack(&rec.contentEncoding, rawSlice)
+        }
+        None { return Ok(None) }
+    }
+
+    b.storeCookiesAndCache(reqUrl, methodUpper, status, &contentType, &etag, &cacheControl,
+        &setCookies, &respHeaders, &decodedBody, topSite, reqOrigin, partitionKey, nowSec)
+
+    let ro = try shm.newRoBufFromBytes(&decodedBody, "lexweb-warc")
+    b.warcHits += 1
+    b.bytesDelivered += len(decodedBody)
+    return Ok(Some(FetchResult{
+        status: status, blocked: false, fromCache: false, fromWarc: true,
+        finalUrl: reqUrl.clone(),
+        contentType: contentType, etag: etag, headers: respHeaders, roBody: ro,
+    }))
+}
+
+fn protoHeadersToSec(hdrs: &[]proto.Header): []security.HeaderKV {
+    var out: []security.HeaderKV = withCapacity(len(hdrs))
+    for i in 0..len(hdrs) {
+        append(mut &out, security.HeaderKV{name: hdrs[i].name.clone(), value: hdrs[i].value.clone()})
+    }
+    return out
+}
+
+fn (b: mut &NetBroker) recordHstsHeaders(host: &str, respHeaders: &[]proto.Header, isHttps: bool, nowSec: int) {
+    if !isHttps || len(host) == 0 { return }
+    for i in 0..len(respHeaders) {
+        if strings.equalFoldAscii(&respHeaders[i].name, "strict-transport-security") {
+            let _r = b.store.hstsRecord(host, &respHeaders[i].value, true, nowSec)
+        }
+    }
+}
+
+fn validateResponseSecurity(
+    respHeaders: &[]proto.Header, pageUrl: &str, effectiveUrl: &str, resType: int, opts: &FetchOpts
+): Result[bool, str] {
+    if !opts.enforceSecurity { return Ok(true) }
+    let secHdrs = protoHeadersToSec(respHeaders)
+    let _ns = try security.checkNoSniff(&secHdrs, resType)
+    if len(pageUrl) > 0 {
+        let pageOrig = security.originOf(pageUrl)
+        let _corp = try security.checkCorp(&secHdrs, &pageOrig, effectiveUrl)
+        if opts.mode == MODE_CORS && !security.isSameOrigin(pageUrl, effectiveUrl) {
+            let _cors = try security.checkCorsResponse(&pageOrig, effectiveUrl, opts.credentials == CRED_INCLUDE, &secHdrs)
+        }
+    }
+    return Ok(true)
+}
+
+fn (b: mut &NetBroker) runLiveCorsPreflight(
+    effectiveUrl: &str, pageOrig: &str, methodUpper: &str,
+    extraHeaders: &[]security.HeaderKV, withCredentials: bool, secSite: &str
+): Result[bool, str] {
+    var rq = http.request("OPTIONS", effectiveUrl)
+    rq.header("Origin", pageOrig)
+    rq.header("Access-Control-Request-Method", methodUpper)
+    var reqHdrList = ""
+    for i in 0..len(extraHeaders) {
+        if !security.isCorsSimpleHeader(&extraHeaders[i].name, &extraHeaders[i].value) {
+            if len(reqHdrList) > 0 { reqHdrList += ", " }
+            reqHdrList += strings.toLowerAscii(&extraHeaders[i].name)
+        }
+    }
+    if len(reqHdrList) > 0 { rq.header("Access-Control-Request-Headers", &reqHdrList) }
+    rq.header("Sec-Fetch-Site", secSite)
+    rq.header("Sec-Fetch-Mode", "cors")
+    rq.header("Sec-Fetch-Dest", "empty")
+    let resp = match b.client.send(&rq) {
+        Ok(r) { r }
+        Err(e) { return Err("CORS preflight network error: " + e.toStr()) }
+    }
+    let st = resp.status
+    var preHdrs: []security.HeaderKV = []
+    for hi in 0..resp.headers.size() {
+        let hl = resp.headers.line(hi)
+        append(mut &preHdrs, security.HeaderKV{name: hl.name.clone(), value: hl.value.clone()})
+    }
+    let _disc = resp.discard(65536)
+    if st < 200 || st >= 300 {
+        return Err("CORS preflight blocked: non-2xx status " + intToStr(st))
+    }
+    return security.checkCorsPreflightResponse(pageOrig, methodUpper, extraHeaders, withCredentials, &preHdrs)
+}
+
+fn copyByteSlice(src: &[byte]): []byte {
+    let n = len(src)
+    if n == 0 { return [] }
+    var out = array(n, byte(0))
+    for i in 0..n { out[i] = src[i] }
+    return out
+}
+
+fn hasExtraHeader(hdrs: &[]security.HeaderKV, name: &str): bool {
+    for i in 0..len(hdrs) {
+        if strings.equalFoldAscii(&hdrs[i].name, name) { return true }
+    }
+    return false
+}
+
+fn defaultAcceptForDest(secDest: &str): str {
+    if secDest == "document" || secDest == "iframe" {
+        return "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8"
+    }
+    if secDest == "style" { return "text/css,*/*;q=0.1" }
+    if secDest == "image" { return "image/webp,image/png,image/jpeg,image/svg+xml,image/*;q=0.8,*/*;q=0.5" }
+    return "*/*"
+}
+
+fn isRedirectStatus(s: int): bool {
+    return s == 301 || s == 302 || s == 303 || s == 307 || s == 308
+}
+
+fn isRfc3986Hex(c: byte): bool {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+fn isRfc3986PartSafe(c: byte, allowQ: bool): bool {
+    if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') { return true }
+    if c == '-' || c == '.' || c == '_' || c == '~' { return true }
+    if c == '!' || c == '$' || c == '&' || c == '\'' || c == '(' || c == ')' || c == '*' ||
+       c == '+' || c == ',' || c == ';' || c == '=' || c == ':' || c == '@' || c == '/' { return true }
+    return allowQ && c == '?'
+}
+
+/// Percent-encodes non-RFC-3986 characters (e.g. `|` in Google Fonts queries, `{`, `}`, bare `%`)
+/// in the path/query portion of an HTTP(S) URL so strict RFC 3986 `url.parse` / `http.request`
+/// accepts valid WHATWG URLs without altering already-encoded `%XX` escapes.
+pub fn sanitizeHttpWireUrl(raw: &str): str {
+    let n = len(raw)
+    // Find end of authority ("scheme://host[:port]")
+    var authEnd = -1
+    var i = 0
+    while i + 2 < n {
+        if raw[i] == ':' && raw[i + 1] == '/' && raw[i + 2] == '/' {
+            var j = i + 3
+            while j < n && raw[j] != '/' && raw[j] != '?' && raw[j] != '#' { j += 1 }
+            authEnd = j
+            break
+        }
+        i += 1
+    }
+    if authEnd < 0 || authEnd >= n { return raw.clone() }
+    // Fast scan: check if any byte after authority needs encoding or fragment stripping
+    var dirty = false
+    var inQuery = false
+    var k = authEnd
+    while k < n {
+        let c = raw[k]
+        if c == '#' { dirty = true; break }
+        if c == '?' && !inQuery { inQuery = true; k += 1; continue }
+        if c == '%' {
+            if k + 2 < n && isRfc3986Hex(raw[k + 1]) && isRfc3986Hex(raw[k + 2]) { k += 3; continue }
+            dirty = true; break
+        }
+        if !isRfc3986PartSafe(c, inQuery) { dirty = true; break }
+        k += 1
+    }
+    if !dirty { return raw.clone() }
+    let hex = "0123456789ABCDEF"
+    var out = raw[0..authEnd].clone()
+    inQuery = false
+    k = authEnd
+    while k < n {
+        let c = raw[k]
+        if c == '#' { break }
+        if c == '?' && !inQuery {
+            inQuery = true
+            out.addByte(c)
+            k += 1
+            continue
+        }
+        if c == '%' && k + 2 < n && isRfc3986Hex(raw[k + 1]) && isRfc3986Hex(raw[k + 2]) {
+            out.addByte(raw[k]); out.addByte(raw[k + 1]); out.addByte(raw[k + 2])
+            k += 3
+            continue
+        }
+        if isRfc3986PartSafe(c, inQuery) {
+            out.addByte(c)
+        } else {
+            out.addByte('%')
+            out.addByte(hex[int(c >> 4)])
+            out.addByte(hex[int(c & byte(15))])
+        }
+        k += 1
+    }
+    return out
+}
+
+fn resolveRedirectUrl(baseUrl: &str, loc: &str): Result[str, str] {
+    let baseWire = sanitizeHttpWireUrl(baseUrl)
+    let u = match url.parse(&baseWire) {
+        Ok(x) { x }
+        Err(e) { return Err("net_broker: invalid base url on redirect: " + e.toStr()) }
+    }
+    let resolved = whatwg_url.resolveHref(baseUrl, loc)
+    if len(&resolved) > 0 { return Ok(resolved) }
+    var next = match u.resolve(loc) {
+        Ok(x) { x }
+        Err(e) { return Err("net_broker: invalid redirect Location: " + e.toStr()) }
+    }
+    if !next.hasFragment && u.hasFragment {
+        next.fragment = u.fragment.clone()
+        next.hasFragment = true
+    }
+    return Ok(next.toStr())
+}
+
+pub type ChunkSink = interface {
+    fn (mut &Self) onChunk(chunk: &[byte])
+}
+
+type NullSink = value record {
+    unused: byte
+}
+
+fn (n: mut &NullSink) onChunk(chunk: &[byte]) {}
+
+fn (b: mut &NetBroker) fetchLiveCore[S: ChunkSink](
+    reqUrl: &str, pageUrl: &str, methodUpper: &str, topSite: &str, reqOrigin: &str, reqHost: &str,
+    isHttps: bool, partitionKey: &str, cookieHdr: &str, pageOrig: &str, referer: &str,
+    secSite: &str, secMode: &str, secDest: &str, opts: &FetchOpts, nowSec: int,
+    streamEnabled: bool, sink: mut &S
+): Result[FetchResult, str] {
+    var curUrl = reqUrl.clone()
+    var curMethod = methodUpper.clone()
+    var curBody = copyByteSlice(&opts.body)
+    var curContentType = opts.contentType.clone()
+    var curTopSite = topSite.clone()
+    var curOrigin = reqOrigin.clone()
+    var curHost = reqHost.clone()
+    var curIsHttps = isHttps
+    var curPartition = partitionKey.clone()
+    var curCookieHdr = cookieHdr.clone()
+    var curReferer = referer.clone()
+    var curSecSite = secSite.clone()
+    var crossedOrigin = false
+    var bodyCleared = false
+    var hops = 0
+
+    while true {
+        let wireUrl = sanitizeHttpWireUrl(&curUrl)
+        var rq = http.request(&curMethod, &wireUrl)
+        if len(&b.userAgent) > 0 && !hasExtraHeader(&opts.extraHeaders, "user-agent") {
+            rq.header("User-Agent", &b.userAgent)
+        }
+        if !hasExtraHeader(&opts.extraHeaders, "accept") {
+            let acc = defaultAcceptForDest(secDest)
+            rq.header("Accept", &acc)
+        }
+        if !hasExtraHeader(&opts.extraHeaders, "accept-language") {
+            rq.header("Accept-Language", "en-US,en;q=0.9")
+        }
+        if len(&curCookieHdr) > 0 { rq.header("Cookie", &curCookieHdr) }
+        if len(pageOrig) > 0 && pageOrig != "null" && (secMode == "cors" || (curMethod != "GET" && curMethod != "HEAD")) {
+            rq.header("Origin", pageOrig)
+        }
+        if len(&curReferer) > 0 { rq.header("Referer", &curReferer) }
+        if len(&curSecSite) > 0 { rq.header("Sec-Fetch-Site", &curSecSite) }
+        if len(secMode) > 0 { rq.header("Sec-Fetch-Mode", secMode) }
+        if len(secDest) > 0 { rq.header("Sec-Fetch-Dest", secDest) }
+
+        var hasCt = false
+        for ei in 0..len(opts.extraHeaders) {
+            let hn = &opts.extraHeaders[ei].name
+            if crossedOrigin && (strings.equalFoldAscii(hn, "authorization") || strings.equalFoldAscii(hn, "cookie") || strings.equalFoldAscii(hn, "proxy-authorization")) {
+                continue
+            }
+            if bodyCleared && (strings.equalFoldAscii(hn, "content-type") || strings.equalFoldAscii(hn, "content-length")) {
+                continue
+            }
+            if strings.equalFoldAscii(hn, "content-type") { hasCt = true }
+            rq.header(hn, &opts.extraHeaders[ei].value)
+        }
+        if len(&curBody) > 0 {
+            rq.body = strFromBytes(&curBody)
+        }
+        if len(&curContentType) > 0 && !hasCt {
+            rq.header("Content-Type", &curContentType)
+        }
+
+        var sendRes = b.client.send(&rq)
+        if sendRes.isErr() && (curMethod == "GET" || curMethod == "HEAD") {
+            let errS = sendRes.unwrapErr().toStr()
+            if strings.contains(&errS, "protocol:") { sendRes = b.client.send(&rq) }
+            else { return Err("net_broker: live fetch failed: " + errS) }
+        }
+        var resp = match sendRes {
+            Ok(r) { r }
+            Err(e) { return Err("net_broker: live fetch failed: " + e.toStr()) }
+        }
+        let status = resp.status
+        let respUrlStr = resp.url.toStr()
+        let hopUrl = if len(&respUrlStr) > 0 { respUrlStr } else { curUrl.clone() }
+        let contentType = match resp.header("Content-Type") { Some(v) { v.clone() } None { "" } }
+        let cacheControl = match resp.header("Cache-Control") { Some(v) { v.clone() } None { "" } }
+        let etag = match resp.header("ETag") { Some(v) { v.clone() } None { "" } }
+        let setCookies = resp.headers.values("Set-Cookie")
+        let contentEnc = match resp.contentEncoding() { Some(v) { v.clone() } None { "" } }
+
+        var respHeaders: []proto.Header = []
+        for hi in 0..resp.headers.size() {
+            let hl = resp.headers.line(hi)
+            if !strings.equalFoldAscii(&hl.name, "content-encoding") {
+                append(mut &respHeaders, proto.Header{name: hl.name.clone(), value: hl.value.clone()})
+            }
+        }
+
+        let hopMeta = parseUrlMeta(&hopUrl, &curOrigin)
+        let effHost = if len(&hopMeta.host) > 0 { hopMeta.host.clone() } else { curHost.clone() }
+        let effOrigin = if len(&hopMeta.origin) > 0 { hopMeta.origin.clone() } else { curOrigin.clone() }
+        b.recordHstsHeaders(&effHost, &respHeaders, hopMeta.isHttps || curIsHttps, nowSec)
+        for si in 0..len(setCookies) {
+            let _sc = b.store.setCookie(&curTopSite, &effOrigin, &setCookies[si], nowSec)
+        }
+
+        // Handle 301/302/303/307/308 redirects with full cookie persistence + subdomain SSO re-attachment
+        if isRedirectStatus(status) {
+            let locOpt = match resp.header("Location") { Some(v) { Some(v.clone()) } None { None } }
+            match locOpt {
+                Some(loc) {
+                    if hops >= MAX_REDIRECTS {
+                        let _d = resp.discard(65536)
+                        return Err("net_broker: too many redirects (> " + intToStr(MAX_REDIRECTS) + ")")
+                    }
+                    var nextUrl = try resolveRedirectUrl(&hopUrl, &loc)
+                    let nextRawHost = security.hostOf(&nextUrl)
+                    if len(&nextRawHost) > 0 && strings.startsWith(&strings.toLowerAscii(&nextUrl), "http://") {
+                        if b.store.hstsShouldUpgrade(&nextRawHost, nowSec) {
+                            nextUrl = security.upgradeHttpToHttps(&nextUrl)
+                        }
+                    }
+                    let _d = resp.discard(65536)
+
+                    if (status == 303 && curMethod != "HEAD") || ((status == 301 || status == 302) && curMethod == "POST") {
+                        curMethod = "GET"
+                        curBody = []
+                        curContentType = ""
+                        bodyCleared = true
+                    }
+
+                    let nextMeta = parseUrlMeta(&nextUrl, &effOrigin)
+                    if nextMeta.origin != effOrigin { crossedOrigin = true }
+                    if opts.isTopLevelNav && len(&nextMeta.topSite) > 0 {
+                        curTopSite = nextMeta.topSite.clone()
+                    }
+                    curOrigin = nextMeta.origin.clone()
+                    curHost = nextMeta.host.clone()
+                    curIsHttps = nextMeta.isHttps
+                    curPartition = curTopSite + "|" + curOrigin
+                    curSecSite = security.secFetchSite(pageUrl, &nextUrl)
+                    curReferer = security.computeReferer(&opts.referrerPolicy, pageUrl, &nextUrl)
+
+                    let nextSameOrig = len(pageUrl) == 0 || security.isSameOrigin(pageUrl, &nextUrl)
+                    let nextSameSite = len(pageUrl) == 0 || security.isSameSite(pageUrl, &nextUrl)
+                    let nextSafe = curMethod == "GET" || curMethod == "HEAD" || curMethod == "OPTIONS"
+                    let nextSendCreds = opts.credentials == CRED_INCLUDE || (opts.credentials == CRED_SAME_ORIGIN && nextSameOrig)
+                    curCookieHdr = if nextSendCreds {
+                        b.store.cookieHeaderForContext(
+                            &curTopSite, &curOrigin, &nextMeta.path, curIsHttps, true,
+                            nextSameSite, opts.isTopLevelNav, nextSafe, nowSec
+                        )
+                    } else { "" }
+
+                    curUrl = nextUrl
+                    hops += 1
+                    continue
+                }
+                None {}
+            }
+        }
+
+        // Final response: read body (streaming chunks when streamEnabled is true!)
+        var bodyBytes: []byte = []
+        if streamEnabled {
+            if len(&contentEnc) == 0 {
+                var chunk = array(16384, byte(0))
+                while true {
+                    let n = match resp.read(mut &chunk) {
+                        Ok(k) { k }
+                        Err(e) { return Err("net_broker: stream read failed: " + e.toStr()) }
+                    }
+                    if n == 0 { break }
+                    if len(&bodyBytes) + n > MAX_DECODE_BODY {
+                        return Err("net_broker: streamed body exceeds MAX_DECODE_BODY")
+                    }
+                    sink.onChunk(&chunk[0..n])
+                    for bi in 0..n { append(mut &bodyBytes, chunk[bi]) }
+                }
+            } else {
+                bodyBytes = match resp.bytes() {
+                    Ok(bs) { bs }
+                    Err(e) { return Err("net_broker: read body failed: " + e.toStr()) }
+                }
+                if len(&bodyBytes) > 0 { sink.onChunk(&bodyBytes) }
+            }
+        } else {
+            bodyBytes = match resp.bytes() {
+                Ok(bs) { bs }
+                Err(e) { return Err("net_broker: read body failed: " + e.toStr()) }
+            }
+        }
+
+        if curMethod == "GET" && status == 200 && !isUnsupportedImageCt(&contentType) {
+            let maxAge = parseCacheMaxAge(&cacheControl)
+            if maxAge > 0 {
+                let hJson = serializeHeadersJson(&respHeaders)
+                let _cp = b.store.cachePut(&curPartition, &hopUrl, status, &contentType, &etag, &hJson, &bodyBytes, nowSec + maxAge)
+            }
+        }
+
+        let ro = try shm.newRoBufFromBytes(&bodyBytes, "lexweb-http")
+        b.bytesDelivered += len(&bodyBytes)
+        return Ok(FetchResult{
+            status: status, blocked: false, fromCache: false, fromWarc: false,
+            finalUrl: hopUrl,
+            contentType: contentType, etag: etag, headers: respHeaders, roBody: ro,
+        })
+    }
+    return Err("net_broker: unreachable redirect loop")
+}
+
+pub type DataUriResult = record {
+    pub contentType: str
+    pub body: []byte
+}
+
+fn dataHexNibble(b: byte): int {
+    if b >= byte(48) && b <= byte(57) { return int(b) - 48 }
+    if b >= byte(65) && b <= byte(70) { return int(b) - 55 }
+    if b >= byte(97) && b <= byte(102) { return int(b) - 87 }
+    return -1
+}
+
+fn dataB64Val(b: byte): int {
+    if b >= byte(65) && b <= byte(90) { return int(b) - 65 }
+    if b >= byte(97) && b <= byte(122) { return int(b) - 71 }
+    if b >= byte(48) && b <= byte(57) { return int(b) + 4 }
+    if b == byte(43) || b == byte(45) { return 62 }
+    if b == byte(47) || b == byte(95) { return 63 }
+    return -1
+}
+
+/// Decodes an RFC 2397 `data:[<mediatype>][;base64],<data>` URI with strict input (8 MiB) & decoded (2 MiB) caps.
+pub fn decodeDataUri(uri: &str): Result[DataUriResult, str] {
+    let rawLen = len(uri)
+    if rawLen > MAX_DATA_URI_INPUT { return Err("net_broker: data URI exceeds MAX_DATA_URI_INPUT") }
+    if rawLen < 5 || !strings.equalFoldAscii(&uri[0..5], "data:") {
+        return Err("net_broker: invalid data URI scheme")
+    }
+    let hashPos = strings.indexOfByte(uri, byte('#'), 5)
+    let n = if hashPos >= 0 { hashPos } else { rawLen }
+    let comma = strings.indexOfByte(uri, byte(','), 5)
+    if comma < 0 || comma >= n { return Err("net_broker: data URI missing comma") }
+    var meta = strings.trim(&uri[5..comma])
+    for mi in 0..len(meta) {
+        let mb = strByte(&meta, mi)
+        if mb == byte(10) || mb == byte(13) { return Err("net_broker: CR/LF not allowed in data URI mediatype") }
+    }
+    var isBase64 = false
+    let lastSemi = strings.lastIndexOfByte(&meta, byte(';'))
+    if lastSemi >= 0 {
+        let tail = strings.trim(&meta[lastSemi + 1..len(meta)])
+        if strings.equalFoldAscii(&tail, "base64") {
+            isBase64 = true
+            meta = strings.trim(&meta[0..lastSemi])
+        }
+    }
+    let contentType = if len(meta) == 0 {
+        "text/plain;charset=US-ASCII"
+    } else if strByte(&meta, 0) == byte(';') {
+        "text/plain" + meta
+    } else {
+        meta
+    }
+    let dataStart = comma + 1
+    var out: []byte = []
+    if !isBase64 {
+        var i = dataStart
+        while i < n {
+            var b = strByte(uri, i)
+            if b == byte('%') && i + 2 < n {
+                let h1 = dataHexNibble(strByte(uri, i + 1))
+                let h2 = dataHexNibble(strByte(uri, i + 2))
+                if h1 >= 0 && h2 >= 0 {
+                    b = byte((h1 << 4) | h2)
+                    i += 3
+                } else { i += 1 }
+            } else { i += 1 }
+            if len(&out) >= MAX_DATA_URI_DECODED {
+                return Err("net_broker: data URI exceeds MAX_DATA_URI_DECODED")
+            }
+            append(mut &out, b)
+        }
+        return Ok(DataUriResult{contentType: contentType, body: out})
+    }
+    // Forgiving base64 (percent-decoding %XX first, ignoring ASCII whitespace, validating padding, capped at 2 MiB)
+    var q0 = 0; var q1 = 0; var q2 = 0; var q3 = 0; var qLen = 0; var padCount = 0
+    var i = dataStart
+    while i < n {
+        var b = strByte(uri, i)
+        if b == byte('%') && i + 2 < n {
+            let h1 = dataHexNibble(strByte(uri, i + 1))
+            let h2 = dataHexNibble(strByte(uri, i + 2))
+            if h1 >= 0 && h2 >= 0 {
+                b = byte((h1 << 4) | h2)
+                i += 3
+            } else { i += 1 }
+        } else { i += 1 }
+        if b == byte(32) || b == byte(9) || b == byte(10) || b == byte(12) || b == byte(13) { continue }
+        if b == byte('=') { padCount += 1; continue }
+        if padCount > 0 { return Err("net_broker: unexpected character after base64 padding") }
+        let v = dataB64Val(b)
+        if v < 0 { return Err("net_broker: invalid base64 character in data URI") }
+        if qLen == 0 { q0 = v; qLen = 1 }
+        else if qLen == 1 { q1 = v; qLen = 2 }
+        else if qLen == 2 { q2 = v; qLen = 3 }
+        else {
+            q3 = v
+            if len(&out) + 3 > MAX_DATA_URI_DECODED {
+                return Err("net_broker: data URI exceeds MAX_DATA_URI_DECODED")
+            }
+            append(mut &out, byte((q0 << 2) | (q1 >> 4)))
+            append(mut &out, byte(((q1 & 15) << 4) | (q2 >> 2)))
+            append(mut &out, byte(((q2 & 3) << 6) | q3))
+            qLen = 0
+        }
+    }
+    if qLen == 1 { return Err("net_broker: truncated base64 data URI") }
+    if padCount > 0 && !((qLen == 2 && padCount == 2) || (qLen == 3 && padCount == 1)) {
+        return Err("net_broker: invalid base64 padding in data URI")
+    }
+    if qLen == 2 {
+        if len(&out) + 1 > MAX_DATA_URI_DECODED { return Err("net_broker: data URI exceeds MAX_DATA_URI_DECODED") }
+        append(mut &out, byte((q0 << 2) | (q1 >> 4)))
+    } else if qLen == 3 {
+        if len(&out) + 2 > MAX_DATA_URI_DECODED { return Err("net_broker: data URI exceeds MAX_DATA_URI_DECODED") }
+        append(mut &out, byte((q0 << 2) | (q1 >> 4)))
+        append(mut &out, byte(((q1 & 15) << 4) | (q2 >> 2)))
+    }
+    return Ok(DataUriResult{contentType: contentType, body: out})
+}
+
+fn (b: mut &NetBroker) fetchWithPolicyCore[S: ChunkSink](
+    reqUrl: &str, pageUrl: &str, resType: int, opts: &FetchOpts, streamEnabled: bool, sink: mut &S
+): Result[FetchResult, str] {
+    b.requestsTotal += 1
+
+    // 1. EasyList / uBlock firewall FIRST (< 1 us)
+    let t0 = time.monotonicNs()
+    let decision = b.filter.shouldBlock(reqUrl, pageUrl, resType)
+    b.blockTimeNs += (time.monotonicNs() - t0)
+
+    if decision.blocked {
+        b.blockedCount += 1
+        let empty: []byte = []
+        let ro = try shm.newRoBufFromBytes(&empty, "lexweb-blocked")
+        return Ok(FetchResult{
+            status: 204, blocked: true, fromCache: false, fromWarc: false,
+            finalUrl: reqUrl.clone(),
+            contentType: "", etag: "", headers: [], roBody: ro,
+        })
+    }
+
+    // 1b. Inline RFC 2397 data: URIs (decoded locally after EasyList with strict 8 MiB input / 2 MiB decoded cap)
+    if len(reqUrl) >= 5 && strings.equalFoldAscii(&reqUrl[0..5], "data:") {
+        let dec = try decodeDataUri(reqUrl)
+        if streamEnabled && len(&dec.body) > 0 { sink.onChunk(&dec.body) }
+        let ro = try shm.newRoBufFromBytes(&dec.body, "lexweb-data")
+        b.bytesDelivered += len(&dec.body)
+        return Ok(FetchResult{
+            status: 200, blocked: false, fromCache: false, fromWarc: false,
+            finalUrl: reqUrl.clone(),
+            contentType: dec.contentType.clone(), etag: "",
+            headers: [proto.Header{name: "content-type", value: dec.contentType.clone()}],
+            roBody: ro,
+        })
+    }
+
+    let nowSec = time.unixSeconds()
+    let methodUpper = if len(opts.method) > 0 { strings.toUpperAscii(&opts.method) } else { "GET" }
+
+    // 2. HSTS http:// -> https:// upgrade
+    var effectiveUrl = reqUrl.clone()
+    let rawHost = security.hostOf(reqUrl)
+    if len(rawHost) > 0 && strings.startsWith(&strings.toLowerAscii(reqUrl), "http://") {
+        if b.store.hstsShouldUpgrade(&rawHost, nowSec) {
+            effectiveUrl = security.upgradeHttpToHttps(reqUrl)
+        }
+    }
+
+    // 3. Same-origin mode & Active Mixed Content check
+    if opts.enforceSecurity && len(pageUrl) > 0 {
+        if opts.mode == MODE_SAME_ORIGIN && !security.isSameOrigin(pageUrl, &effectiveUrl) {
+            return Err("security: cross-origin request blocked in same-origin mode")
+        }
+        let _mc = try security.checkMixedContent(pageUrl, &effectiveUrl, resType)
+    }
+
+    let reqMeta = parseUrlMeta(&effectiveUrl, pageUrl)
+    let pageMeta = parseUrlMeta(pageUrl, &reqMeta.origin)
+    let topSite = if opts.isTopLevelNav && len(reqMeta.topSite) > 0 {
+        reqMeta.topSite.clone()
+    } else if len(pageMeta.topSite) > 0 {
+        pageMeta.topSite.clone()
+    } else {
+        reqMeta.topSite.clone()
+    }
+    let partitionKey = topSite + "|" + reqMeta.origin
+
+    let pageOrig = if len(pageUrl) > 0 { security.originOf(pageUrl) } else { "" }
+    let sameOrig = len(pageUrl) == 0 || security.isSameOrigin(pageUrl, &effectiveUrl)
+    let sameSite = len(pageUrl) == 0 || security.isSameSite(pageUrl, &effectiveUrl)
+    let isSafeMethod = methodUpper == "GET" || methodUpper == "HEAD" || methodUpper == "OPTIONS"
+
+    // 4. Partitioned HTTP cache lookup for GET (still validates response security headers!)
+    if methodUpper == "GET" && len(opts.extraHeaders) == 0 && len(opts.body) == 0 {
+        match b.store.cacheGet(&partitionKey, &effectiveUrl, nowSec) {
+            Some(entry) {
+                if resType == filter.RES_IMAGE && isUnsupportedImageCt(&entry.contentType) {
+                    b.store.cacheDelete(&partitionKey, &effectiveUrl)
+                } else {
+                    let hdrs = parseHeadersJson(&entry.headersJson)
+                    let _vs = try validateResponseSecurity(&hdrs, pageUrl, &effectiveUrl, resType, opts)
+                    if streamEnabled && len(&entry.body) > 0 { sink.onChunk(&entry.body) }
+                    b.cacheHits += 1
+                    b.bytesDelivered += len(entry.body)
+                    let ro = try shm.newRoBufFromBytes(&entry.body, "lexweb-cache")
+                    return Ok(FetchResult{
+                        status: entry.status, blocked: false, fromCache: true, fromWarc: false,
+                        finalUrl: effectiveUrl.clone(),
+                        contentType: entry.contentType.clone(), etag: entry.etag.clone(),
+                        headers: hdrs, roBody: ro,
+                    })
+                }
+            }
+            None {}
+        }
+    }
+
+    // 5. SameSite-enforced double-keyed cookies & Fetch Metadata
+    let sendCreds = opts.credentials == CRED_INCLUDE || (opts.credentials == CRED_SAME_ORIGIN && sameOrig)
+    let cookieHdr = if sendCreds {
+        b.store.cookieHeaderForContext(
+            &topSite, &reqMeta.origin, &reqMeta.path, reqMeta.isHttps, true,
+            sameSite, opts.isTopLevelNav, isSafeMethod, nowSec
+        )
+    } else { "" }
+
+    let secSite = security.secFetchSite(pageUrl, &effectiveUrl)
+    let secDest = security.secFetchDest(resType)
+    let secMode = if opts.mode == MODE_CORS { "cors" }
+        else if opts.mode == MODE_NO_CORS { "no-cors" }
+        else if opts.mode == MODE_SAME_ORIGIN { "same-origin" }
+        else { "navigate" }
+    let referer = security.computeReferer(&opts.referrerPolicy, pageUrl, &effectiveUrl)
+
+    // 6. WARC offline lookup
+    match try b.fetchFromWarc(&effectiveUrl, &methodUpper, &topSite, &reqMeta.origin, &partitionKey, nowSec) {
+        Some(res) {
+            b.recordHstsHeaders(&reqMeta.host, &res.headers, reqMeta.isHttps, nowSec)
+            let _vs = try validateResponseSecurity(&res.headers, pageUrl, &effectiveUrl, resType, opts)
+            if streamEnabled {
+                let bl = res.roBody.len()
+                if bl > 0 {
+                    let bytes = strToBytes(&res.roBody.strSlice(0, bl))
+                    sink.onChunk(&bytes)
+                }
+            }
+            return Ok(res)
+        }
+        None {}
+    }
+
+    if !b.liveMode { return Err("net_broker: URL not found in offline WARC: " + effectiveUrl) }
+
+    // 7. Live CORS preflight if needed
+    if opts.enforceSecurity && opts.mode == MODE_CORS && !sameOrig && len(pageUrl) > 0 {
+        if security.needsCorsPreflight(&methodUpper, &opts.extraHeaders) {
+            let _pf = try b.runLiveCorsPreflight(&effectiveUrl, &pageOrig, &methodUpper, &opts.extraHeaders, opts.credentials == CRED_INCLUDE, &secSite)
+        }
+    }
+
+    let liveRes = try b.fetchLiveCore(
+        &effectiveUrl, pageUrl, &methodUpper, &topSite, &reqMeta.origin, &reqMeta.host, reqMeta.isHttps,
+        &partitionKey, &cookieHdr, &pageOrig, &referer, &secSite, &secMode, &secDest, opts, nowSec,
+        streamEnabled, sink
+    )
+    let _vs2 = try validateResponseSecurity(&liveRes.headers, pageUrl, &liveRes.finalUrl, resType, opts)
+    return Ok(liveRes)
+}
+
+/// Policy-enforcing fetch pipeline: EasyList -> HSTS upgrade -> Mixed Content ->
+/// Origin/Referer/Sec-Fetch-* + SameSite cookies -> CORS preflight -> Cache/WARC/Live ->
+/// HSTS record + nosniff + CORP + CORS response validation.
+pub fn (b: mut &NetBroker) fetchWithPolicy(
+    reqUrl: &str, pageUrl: &str, resType: int, opts: &FetchOpts
+): Result[FetchResult, str] {
+    var ns = NullSink{unused: byte(0)}
+    return b.fetchWithPolicyCore(reqUrl, pageUrl, resType, opts, false, mut &ns)
+}
+
+/// Incremental streaming fetch: delivers response body chunks via `sink.onChunk` as they arrive
+/// off the wire (while still sealing the full payload into `FetchResult.roBody`).
+pub fn (b: mut &NetBroker) fetchStreaming[S: ChunkSink](
+    reqUrl: &str, pageUrl: &str, resType: int, opts: &FetchOpts, sink: mut &S
+): Result[FetchResult, str] {
+    return b.fetchWithPolicyCore(reqUrl, pageUrl, resType, opts, true, sink)
+}
+
+/// Submits an HTML `<form method="POST">` navigation with `formBody` and `contentType`,
+/// enforcing SameSite cookies, CSRF/Fetch Metadata, and 302/303 `POST -> GET` redirects.
+pub fn (b: mut &NetBroker) fetchFormPost(
+    actionUrl: &str, pageUrl: &str, formBody: &str, contentType: &str
+): Result[FetchResult, str] {
+    let ct = if len(contentType) > 0 { contentType.clone() } else { "application/x-www-form-urlencoded" }
+    let opts = FetchOpts{
+        method: "POST",
+        mode: MODE_NAVIGATE,
+        credentials: CRED_INCLUDE,
+        extraHeaders: [],
+        referrerPolicy: "strict-origin-when-cross-origin",
+        enforceSecurity: true,
+        isTopLevelNav: true,
+        body: strToBytes(formBody),
+        contentType: ct,
+    }
+    return b.fetchWithPolicy(actionUrl, pageUrl, filter.RES_DOCUMENT, &opts)
+}
+
+/// Fetches `reqUrl` through the EasyList firewall, HSTS, Mixed Content, partitioned HTTP cache,
+/// SameSite double-keyed cookies, WARC offline index or live HTTP/1.1+H2+H3 client,
+/// Content-Encoding decoder, nosniff/CORP hardening, and seals the payload into a zero-copy `SHARE_RO` `shm.RoBuf`.
+pub fn (b: mut &NetBroker) fetch(reqUrl: &str, pageOrigin: &str, resType: int, method: &str): Result[FetchResult, str] {
+    let opts = FetchOpts{
+        method: if len(method) > 0 { method.clone() } else { "GET" },
+        mode: if resType == filter.RES_DOCUMENT { MODE_NAVIGATE } else { MODE_NO_CORS },
+        credentials: CRED_INCLUDE,
+        extraHeaders: [],
+        referrerPolicy: "strict-origin-when-cross-origin",
+        enforceSecurity: true,
+        isTopLevelNav: resType == filter.RES_DOCUMENT,
+        body: [],
+        contentType: "",
+    }
+    return b.fetchWithPolicy(reqUrl, pageOrigin, resType, &opts)
+}
+
+// ------------------------------------------------------------ CAS & localStorage delegation
+
+pub fn (b: mut &NetBroker) casLookup(sha256Hex: &str): Option[[]byte] { return b.store.casLookup(sha256Hex) }
+pub fn (b: mut &NetBroker) casStore(sha256Hex: &str, bytecode: &[byte]): Result[bool, str] { return b.store.casStore(sha256Hex, bytecode) }
+pub fn (b: &NetBroker) casStats(): storage.CasStats { return b.store.casStats() }
+pub fn (b: &NetBroker) lsGet(origin: &str, key: &str): Option[str] { return b.store.lsGet(origin, key) }
+pub fn (b: mut &NetBroker) lsSet(origin: &str, key: &str, val: &str): Result[bool, str] { return b.store.lsSet(origin, key, val) }
+pub fn (b: mut &NetBroker) lsRemove(origin: &str, key: &str): Result[bool, str] { return b.store.lsRemove(origin, key) }
+pub fn (b: mut &NetBroker) lsClear(origin: &str): Result[bool, str] { return b.store.lsClear(origin) }
+pub fn (b: &NetBroker) lsKeys(origin: &str): []str { return b.store.lsKeys(origin) }
+pub fn (b: mut &NetBroker) recordVisit(urlStr: &str, title: &str, nowSec: int): Result[bool, str] { return b.store.recordVisit(urlStr, title, nowSec) }
+pub fn (b: &NetBroker) searchHistory(query: &str, maxResults: int, nowSec: int): []storage.SuggestMatch { return b.store.searchHistory(query, maxResults, nowSec) }
+pub fn (b: &NetBroker) historyCount(): int { return b.store.historyCount() }
+pub fn (b: &NetBroker) loadBookmarks(): []storage.BookmarkEntry { return b.store.loadBookmarks() }
+pub fn (b: mut &NetBroker) addBookmark(title: &str, urlStr: &str): Result[Unit, str] { return b.store.addBookmark(title, urlStr) }
+pub fn (b: mut &NetBroker) removeBookmark(urlStr: &str): Result[Unit, str] { return b.store.removeBookmark(urlStr) }
+pub fn (b: mut &NetBroker) seedBookmarksIfEmpty(defaults: &[storage.BookmarkEntry]): []storage.BookmarkEntry { return b.store.seedBookmarksIfEmpty(defaults) }
+
+// ------------------------------------------------------------ AF_UNIX IPC Server & Codecs
+
+pub fn (b: &NetBroker) isLiveMode(): bool { return b.liveMode }
+
+pub fn (b: &NetBroker) shareHttpClient(): http.Client { return b.client.share() }
+
+pub fn (b: mut &NetBroker) sendFetchReply(sockFd: int, reqId: u32, origUrl: &str, fetchRes: Result[FetchResult, str]): Result[Unit, str] {
+    match fetchRes {
+        Ok(rVal) {
+            var res = rVal
+            let hasFd = !res.blocked && res.roBody.rawFd() >= 0
+            var hdrs = replace(mut &res.headers, [])
+            if len(&res.finalUrl) > 0 && res.finalUrl != origUrl {
+                append(mut &hdrs, proto.Header{name: "X-LexWeb-Final-Url", value: res.finalUrl.clone()})
+            }
+            let respPayload = proto.encodeFetchResp(&proto.FetchResp{
+                status: u16(res.status), blocked: res.blocked, hasRoFd: hasFd,
+                bodyLen: u64(res.roBody.len()), headers: hdrs,
+            })
+            let _w = try writeReply(sockFd, proto.MSG_FETCH_RESP, reqId, respPayload)
+            if hasFd {
+                var tag = array(4, byte(0))
+                binary.setU32LE(mut &tag, 0, int(reqId))
+                let _s = try shm.sendFd(sockFd, res.roBody.rawFd(), &tag)
+            }
+            return Ok(Unit{})
+        }
+        Err(msg) {
+            let isSecErr = strings.contains(&msg, "CORS") || strings.contains(&msg, "CORP") ||
+                strings.contains(&msg, "mixed content") || strings.contains(&msg, "nosniff") ||
+                strings.contains(&msg, "security:")
+            var errHdrs: []proto.Header = []
+            append(mut &errHdrs, proto.Header{name: "X-LexWeb-Error", value: msg})
+            let respPayload = proto.encodeFetchResp(&proto.FetchResp{
+                status: u16(if isSecErr { 403 } else { 502 }), blocked: isSecErr,
+                hasRoFd: false, bodyLen: u64(0), headers: errHdrs,
+            })
+            return writeReply(sockFd, proto.MSG_FETCH_RESP, reqId, respPayload)
+        }
+    }
+}
+
+pub fn (b: mut &NetBroker) fetchOfflineOnly(reqUrl: &str, pageUrl: &str, resType: int, opts: &FetchOpts): Result[Option[FetchResult], str] {
+    let savedLive = b.liveMode
+    b.liveMode = false
+    let r = b.fetchWithPolicy(reqUrl, pageUrl, resType, opts)
+    b.liveMode = savedLive
+    match r {
+        Ok(fr) { return Ok(Some(fr)) }
+        Err(e) {
+            if savedLive && strings.contains(&e, "URL not found in offline WARC") { return Ok(None) }
+            return Err(e)
+        }
+    }
+}
+
+pub fn (b: mut &NetBroker) prepareLiveHeaders(reqUrl: &str, pageUrl: &str, resType: int, opts: &FetchOpts): []proto.Header {
+    let nowSec = time.unixSeconds()
+    let methodUpper = if len(opts.method) > 0 { strings.toUpperAscii(&opts.method) } else { "GET" }
+    let reqMeta = parseUrlMeta(reqUrl, pageUrl)
+    let pageMeta = parseUrlMeta(pageUrl, &reqMeta.origin)
+    let topSite = if opts.isTopLevelNav && len(reqMeta.topSite) > 0 { reqMeta.topSite.clone() }
+        else if len(pageMeta.topSite) > 0 { pageMeta.topSite.clone() } else { reqMeta.topSite.clone() }
+    let sameOrig = len(pageUrl) == 0 || security.isSameOrigin(pageUrl, reqUrl)
+    let sameSite = len(pageUrl) == 0 || security.isSameSite(pageUrl, reqUrl)
+    let isSafe = methodUpper == "GET" || methodUpper == "HEAD" || methodUpper == "OPTIONS"
+    let sendCreds = opts.credentials == CRED_INCLUDE || (opts.credentials == CRED_SAME_ORIGIN && sameOrig)
+    var out: []proto.Header = []
+    if sendCreds {
+        let ck = b.store.cookieHeaderForContext(&topSite, &reqMeta.origin, &reqMeta.path, reqMeta.isHttps, true, sameSite, opts.isTopLevelNav, isSafe, nowSec)
+        if len(&ck) > 0 { append(mut &out, proto.Header{name: "Cookie", value: ck}) }
+    }
+    let rf = security.computeReferer(&opts.referrerPolicy, pageUrl, reqUrl)
+    if len(&rf) > 0 { append(mut &out, proto.Header{name: "Referer", value: rf}) }
+    append(mut &out, proto.Header{name: "Sec-Fetch-Site", value: security.secFetchSite(pageUrl, reqUrl)})
+    append(mut &out, proto.Header{name: "Sec-Fetch-Dest", value: security.secFetchDest(resType)})
+    let secMode = if opts.mode == MODE_CORS { "cors" } else if opts.mode == MODE_NO_CORS { "no-cors" }
+        else if opts.mode == MODE_SAME_ORIGIN { "same-origin" } else { "navigate" }
+    append(mut &out, proto.Header{name: "Sec-Fetch-Mode", value: secMode.clone()})
+    if len(pageUrl) > 0 {
+        let po = security.originOf(pageUrl)
+        if len(&po) > 0 && po != "null" && (secMode == "cors" || (methodUpper != "GET" && methodUpper != "HEAD")) {
+            append(mut &out, proto.Header{name: "Origin", value: po})
+        }
+    }
+    return out
+}
+
+pub fn (b: mut &NetBroker) commitLiveResponse(
+    reqUrl: &str, finalUrl: &str, pageUrl: &str, methodUpper: &str, resType: int, opts: &FetchOpts,
+    status: int, contentType: &str, etag: &str, cacheControl: &str,
+    setCookies: &[]str, respHeaders: &[]proto.Header, bodyBytes: &[byte]
+): Result[FetchResult, str] {
+    let nowSec = time.unixSeconds()
+    let meta = parseUrlMeta(finalUrl, pageUrl)
+    let pageMeta = parseUrlMeta(pageUrl, &meta.origin)
+    let topSite = if opts.isTopLevelNav && len(meta.topSite) > 0 { meta.topSite.clone() }
+        else if len(pageMeta.topSite) > 0 { pageMeta.topSite.clone() } else { meta.topSite.clone() }
+    let partKey = topSite + "|" + meta.origin
+    b.recordHstsHeaders(&meta.host, respHeaders, meta.isHttps, nowSec)
+    b.storeCookiesAndCache(finalUrl, methodUpper, status, contentType, etag, cacheControl,
+        setCookies, respHeaders, bodyBytes, &topSite, &meta.origin, &partKey, nowSec)
+    let _vs = try validateResponseSecurity(respHeaders, pageUrl, finalUrl, resType, opts)
+    let ro = try shm.newRoBufFromBytes(bodyBytes, "lexweb-http")
+    b.bytesDelivered += len(bodyBytes)
+    var hCopy: []proto.Header = withCapacity(len(respHeaders))
+    for hi in 0..len(respHeaders) { append(mut &hCopy, proto.Header{name: respHeaders[hi].name.clone(), value: respHeaders[hi].value.clone()}) }
+    return Ok(FetchResult{
+        status: status, blocked: false, fromCache: false, fromWarc: false,
+        finalUrl: finalUrl.clone(), contentType: contentType.clone(), etag: etag.clone(),
+        headers: hCopy, roBody: ro,
+    })
+}
+
+pub fn encodeFetchReq(method: &str, reqUrl: &str, pageOrigin: &str, resType: int): []byte {
+    var out: []byte = []
+    proto.appendStr(mut &out, method)
+    proto.appendStr(mut &out, reqUrl)
+    proto.appendStr(mut &out, pageOrigin)
+    binary.appendU32LE(mut &out, resType)
+    return out
+}
+
+pub fn encodeFetchReqWithBody(method: &str, reqUrl: &str, pageOrigin: &str, resType: int, body: &str, contentType: &str): []byte {
+    var out = encodeFetchReq(method, reqUrl, pageOrigin, resType)
+    proto.appendStr(mut &out, body)
+    proto.appendStr(mut &out, contentType)
+    return out
+}
+
+pub fn encodeCasLookup(sha256Hex: &str): []byte {
+    var out: []byte = []
+    proto.appendStr(mut &out, sha256Hex)
+    return out
+}
+
+pub fn encodeCasStore(sha256Hex: &str, bytecode: &[byte]): []byte {
+    var out: []byte = []
+    proto.appendStr(mut &out, sha256Hex)
+    binary.appendU32LE(mut &out, len(bytecode))
+    for i in 0..len(bytecode) { append(mut &out, bytecode[i]) }
+    return out
+}
+
+pub fn encodeStorageReq(op: byte, origin: &str, key: &str, val: &str): []byte {
+    var out: []byte = []
+    append(mut &out, op)
+    proto.appendStr(mut &out, origin)
+    proto.appendStr(mut &out, key)
+    proto.appendStr(mut &out, val)
+    return out
+}
+
+fn writeReply(sockFd: int, msgType: u16, reqId: u32, payload: []byte): Result[Unit, str] {
+    let _w = try proto.writeFrame(sockFd, &proto.Frame{msgType: msgType, reqId: reqId, payload: payload})
+    return Ok(Unit{})
+}
+
+fn handleFetchIpc(b: mut &NetBroker, sockFd: int, reqId: u32, payload: &[byte], pinnedOrigin: &str): Result[Unit, str] {
+    var pos = 0
+    let method = try proto.readStr(payload, mut &pos)
+    let reqUrl = try proto.readStr(payload, mut &pos)
+    let clientOrigin = try proto.readStr(payload, mut &pos)
+    if pos + 4 > len(payload) { return Err("net_broker ipc: truncated FETCH_REQ resType") }
+    let resType = binary.readU32LE(payload, pos); pos += 4
+    var reqBody = ""
+    var reqCt = ""
+    if pos + 4 <= len(payload) {
+        reqBody = try proto.readStr(payload, mut &pos)
+        if pos + 4 <= len(payload) { reqCt = try proto.readStr(payload, mut &pos) }
+    }
+
+    let effOrigin = if len(pinnedOrigin) > 0 { pinnedOrigin.clone() } else { clientOrigin.clone() }
+    let mode = if resType == filter.RES_XHR { MODE_CORS }
+        else if resType == filter.RES_DOCUMENT { MODE_NAVIGATE }
+        else { MODE_NO_CORS }
+    let creds = if resType == filter.RES_XHR { CRED_SAME_ORIGIN } else { CRED_INCLUDE }
+    let opts = FetchOpts{
+        method: if len(method) > 0 { method.clone() } else { "GET" },
+        mode: mode, credentials: creds, extraHeaders: [],
+        referrerPolicy: "strict-origin-when-cross-origin", enforceSecurity: true,
+        isTopLevelNav: resType == filter.RES_DOCUMENT,
+        body: if len(&reqBody) > 0 { strToBytes(&reqBody) } else { [] },
+        contentType: reqCt,
+    }
+    let fetchRes = b.fetchWithPolicy(&reqUrl, &effOrigin, resType, &opts)
+    return b.sendFetchReply(sockFd, reqId, &reqUrl, fetchRes)
+}
+
+pub fn (b: mut &NetBroker) handleSyncIpcFrame(sockFd: int, frame: &proto.Frame, pinnedOrigin: &str): Result[bool, str] {
+    if frame.msgType == proto.MSG_CAS_LOOKUP {
+        let _u = try handleCasLookupIpc(b, sockFd, frame.reqId, &frame.payload)
+        return Ok(true)
+    } else if frame.msgType == proto.MSG_CAS_STORE {
+        let _u = try handleCasStoreIpc(b, sockFd, frame.reqId, &frame.payload)
+        return Ok(true)
+    } else if frame.msgType == proto.MSG_STORAGE_REQ {
+        let _u = try handleStorageIpc(b, sockFd, frame.reqId, &frame.payload, pinnedOrigin)
+        return Ok(true)
+    }
+    return Ok(false)
+}
+
+fn handleCasLookupIpc(b: mut &NetBroker, sockFd: int, reqId: u32, payload: &[byte]): Result[Unit, str] {
+    var pos = 0
+    let sha = try proto.readStr(payload, mut &pos)
+    var out: []byte = []
+    match b.casLookup(&sha) {
+        Some(bc) {
+            append(mut &out, byte(1))
+            binary.appendU32LE(mut &out, len(bc))
+            for i in 0..len(bc) { append(mut &out, bc[i]) }
+        }
+        None { append(mut &out, byte(0)) }
+    }
+    return writeReply(sockFd, proto.MSG_CAS_RESULT, reqId, out)
+}
+
+fn handleCasStoreIpc(b: mut &NetBroker, sockFd: int, reqId: u32, payload: &[byte]): Result[Unit, str] {
+    var pos = 0
+    let sha = try proto.readStr(payload, mut &pos)
+    if pos + 4 > len(payload) { return Err("net_broker ipc: truncated CAS_STORE length") }
+    let n = binary.readU32LE(payload, pos)
+    pos += 4
+    if n < 0 || pos + n > len(payload) { return Err("net_broker ipc: truncated CAS_STORE bytecode") }
+    var out: []byte = []
+    match b.casStore(&sha, &payload[pos..pos + n]) {
+        Ok(_) { append(mut &out, byte(1)); proto.appendStr(mut &out, "") }
+        Err(e) { append(mut &out, byte(0)); proto.appendStr(mut &out, &e) }
+    }
+    return writeReply(sockFd, proto.MSG_CAS_RESULT, reqId, out)
+}
+
+fn handleStorageIpc(b: mut &NetBroker, sockFd: int, reqId: u32, payload: &[byte], pinnedOrigin: &str): Result[Unit, str] {
+    if len(payload) < 1 { return Err("net_broker ipc: empty STORAGE_REQ") }
+    let op = payload[0]
+    var pos = 1
+    let origin = try proto.readStr(payload, mut &pos)
+    let key = try proto.readStr(payload, mut &pos)
+    let val = try proto.readStr(payload, mut &pos)
+
+    // Broker-side pinned origin defense: reject cross-origin localStorage access from compromised tab!
+    if len(pinnedOrigin) > 0 && !security.isSameOrigin(&origin, pinnedOrigin) {
+        var denied: []byte = []
+        append(mut &denied, byte(0))
+        proto.appendStr(mut &denied, "security: cross-origin storage access denied")
+        return writeReply(sockFd, proto.MSG_STORAGE_RESP, reqId, denied)
+    }
+
+    var out: []byte = []
+    if op == STORAGE_OP_GET {
+        match b.lsGet(&origin, &key) {
+            Some(v) { append(mut &out, byte(1)); proto.appendStr(mut &out, &v) }
+            None { append(mut &out, byte(0)); proto.appendStr(mut &out, "") }
+        }
+    } else if op == STORAGE_OP_SET {
+        match b.lsSet(&origin, &key, &val) {
+            Ok(_) { append(mut &out, byte(1)); proto.appendStr(mut &out, "") }
+            Err(e) { append(mut &out, byte(0)); proto.appendStr(mut &out, &e) }
+        }
+    } else if op == STORAGE_OP_REMOVE {
+        match b.lsRemove(&origin, &key) {
+            Ok(rm) { append(mut &out, if rm { byte(1) } else { byte(0) }); proto.appendStr(mut &out, "") }
+            Err(e) { append(mut &out, byte(0)); proto.appendStr(mut &out, &e) }
+        }
+    } else if op == STORAGE_OP_CLEAR {
+        match b.lsClear(&origin) {
+            Ok(_) { append(mut &out, byte(1)); proto.appendStr(mut &out, "") }
+            Err(e) { append(mut &out, byte(0)); proto.appendStr(mut &out, &e) }
+        }
+    } else {
+        append(mut &out, byte(0))
+        proto.appendStr(mut &out, "unknown storage op")
+    }
+    return writeReply(sockFd, proto.MSG_STORAGE_RESP, reqId, out)
+}
+
+/// Serves framed `ipc/proto` requests over `sockFd` with broker-side origin pinning.
+/// When `pinnedOrigin` is non-empty, cross-origin `MSG_STORAGE_REQ` is denied and
+/// `MSG_FETCH_REQ` forces `pageOrigin = pinnedOrigin` with full CORS/Mixed-Content/CORP checks.
+pub fn (b: mut &NetBroker) serveUnixSocketPinned(sockFd: int, pinnedOrigin: &str): Result[int, str] {
+    var handled = 0
+    while true {
+        let frame = match proto.readFrame(sockFd) {
+            Ok(f) { f }
+            Err(msg) { return if strings.contains(&msg, "eof") { Ok(handled) } else { Err(msg) } }
+        }
+        if frame.msgType == proto.MSG_SHUTDOWN {
+            return Ok(handled)
+        } else if frame.msgType == proto.MSG_FETCH_REQ {
+            let _u = try handleFetchIpc(b, sockFd, frame.reqId, &frame.payload, pinnedOrigin)
+            handled += 1
+        } else if frame.msgType == proto.MSG_CAS_LOOKUP {
+            let _u = try handleCasLookupIpc(b, sockFd, frame.reqId, &frame.payload)
+            handled += 1
+        } else if frame.msgType == proto.MSG_CAS_STORE {
+            let _u = try handleCasStoreIpc(b, sockFd, frame.reqId, &frame.payload)
+            handled += 1
+        } else if frame.msgType == proto.MSG_STORAGE_REQ {
+            let _u = try handleStorageIpc(b, sockFd, frame.reqId, &frame.payload, pinnedOrigin)
+            handled += 1
+        } else {
+            return Err("net_broker ipc: unsupported msgType " + proto.msgTypeName(frame.msgType))
+        }
+    }
+    return Ok(handled)
+}
+
+/// Serves framed `ipc/proto` requests over `sockFd` until `MSG_SHUTDOWN` or EOF.
+/// Delivers allowed fetch bodies zero-copy via `shm.sendFd` (`SCM_RIGHTS` sealed memfd).
+pub fn (b: mut &NetBroker) serveUnixSocket(sockFd: int): Result[Unit, str] {
+    let _n = try b.serveUnixSocketPinned(sockFd, "")
+    return Ok(Unit{})
+}

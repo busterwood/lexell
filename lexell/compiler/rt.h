@@ -1919,14 +1919,16 @@ int64_t lxllib_aes_gcm_open(const uint8_t* state, const uint8_t* nonce,
     return 1;
 }
 /* clock: 0 realtime, 1 monotonic; nanoseconds */
+static int64_t rt_now_cached;
+static uint32_t rt_exp_skips;
+static int64_t rt_wall_sec_cached, rt_wall_sec_mono;
 int64_t lxl_clock_ns(int64_t which) {
     struct timespec t;
     clock_gettime(which ? CLOCK_MONOTONIC : CLOCK_REALTIME, &t);
-    return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+    int64_t ns = (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+    if (which) { rt_now_cached = ns; rt_exp_skips = 0; }
+    return ns;
 }
-static int64_t rt_now_cached;
-static uint32_t rt_exp_skips, rt_after_skips;
-static int64_t rt_wall_sec_cached, rt_wall_sec_mono;
 int64_t lxllib_clock_coarse_sec(void) {
     int64_t now = rt_now_cached;
     if (!rt_wall_sec_cached || !now || (uint64_t)(now - rt_wall_sec_mono) > 20000000ULL) {
@@ -2096,12 +2098,11 @@ static int64_t rt_mono(void) {
     int64_t ns = (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
     rt_now_cached = ns;
     rt_exp_skips = 0;
-    rt_after_skips = 0;
     return ns;
 }
 /* The monotonic time ms milliseconds from now, short of RT_NEVER. */
 static int64_t rt_after(int64_t ms) {
-    int64_t now = (ms >= 1000 && rt_now_cached && ++rt_after_skips < 32) ? rt_now_cached : rt_mono();
+    int64_t now = rt_mono();
     if (ms <= 0) return now;
     return ms >= (RT_NEVER - 1 - now) / 1000000 ? RT_NEVER - 1 : now + ms * 1000000;
 }

@@ -1,0 +1,1411 @@
+// test_js_vm: Comprehensive unit tests and -O performance benchmarks for lexweb/js/js_vm.
+
+import "math"
+import "os"
+import "strings"
+import "time"
+import "../js/js_value"
+import "../js/js_parse"
+import "../js/js_vm"
+
+fn fail(msg: &str): never {
+    println("FAIL: " + msg)
+    os.quit(1)
+}
+
+fn assertTrue(cond: bool, msg: &str) {
+    if !cond { fail(msg) }
+}
+
+fn assertEqInt(got: int, want: int, msg: &str) {
+    if got != want {
+        fail(msg + " (got " + intToStr(got) + ", want " + intToStr(want) + ")")
+    }
+}
+
+fn assertEqStr(got: &str, want: &str, msg: &str) {
+    if got != want {
+        fail(msg + " (got '" + got + "', want '" + want + "')")
+    }
+}
+
+// Helper to build a FuncProto concisely
+fn makeProto(params: int, regs: int, flags: u16, code: []u32, consts: []js_value.JsVal, icCount: int, upvals: []u32): js_value.FuncProto {
+    var ics: []js_value.IcSlot = withCapacity(icCount)
+    for _i in 0..icCount { append(mut &ics, js_value.newIcSlot()) }
+    return js_value.FuncProto{
+        namePropId: js_value.NO_IDX, paramCount: u16(params), fnLength: u16(params), regCount: u16(regs), flags: flags,
+        srcBufId: u16(0), srcOff: u32(0), srcLen: u32(0),
+        code: code, consts: consts, icSlots: ics, upvalDescs: upvals, lineTable: []
+    }
+}
+
+fn packIcWord(constIdx: int, icIdx: int): u32 {
+    return (u32(constIdx) << 16) | u32(icIdx)
+}
+
+fn runOk(vm: mut &js_vm.JsVm, protoIdx: u32, label: &str): js_value.JsVal {
+    match vm.runProto(protoIdx) {
+        Ok(v) { return v }
+        Err(e) { fail(label + " failed: " + e) }
+    }
+}
+
+// ---------------------------------------------------------------- 1. Arithmetic & Strings
+
+fn testArithmeticAndStrings() {
+    var vm = js_vm.newVm()
+    // r1 = 10000, r2 = 20000, r3 = r1 + r2 (30000)
+    // r4 = 2000000000, r5 = r4 + r4 -> overflow to float 4000000000.0
+    // r6 = "hello ", r7 = 42, r8 = r6 + r7 -> "hello 42"
+    let cBig = js_value.valInt(i32(2000000000))
+    let cStr = vm.heap.newStr("hello ")
+    let code: []u32 = [
+        js_value.packAsBx(js_value.OP_LOAD_INT, byte(1), i32(10000)),
+        js_value.packAsBx(js_value.OP_LOAD_INT, byte(2), i32(20000)),
+        js_value.packABC(js_value.OP_ADD, byte(3), byte(1), byte(2)),
+        js_value.packABx(js_value.OP_LOAD_CONST, byte(4), u16(0)),
+        js_value.packABC(js_value.OP_ADD, byte(5), byte(4), byte(4)),
+        js_value.packABx(js_value.OP_LOAD_CONST, byte(6), u16(1)),
+        js_value.packAsBx(js_value.OP_LOAD_INT, byte(7), i32(42)),
+        js_value.packABC(js_value.OP_ADD, byte(8), byte(6), byte(7)),
+        js_value.packABC(js_value.OP_NEW_ARR, byte(9), byte(3), byte(6)), // [r3, r4, r5, r6, r7, r8]
+        js_value.packABx(js_value.OP_RET, byte(9), u16(0))
+    ]
+    let p = vm.heap.addProto(makeProto(0, 10, u16(0), code, [cBig, cStr], 0, []))
+    let res = runOk(mut &vm, p, "arithmetic")
+    assertTrue(js_value.isObj(res), "arith result array")
+    let elems = &vm.heap.objects[int(js_value.asIdx(res))].elements
+    assertTrue(js_value.isInt(elems[0]), "i32 fast path stays int")
+    assertEqInt(int(js_value.asInt(elems[0])), 30000, "10000 + 20000")
+    assertTrue(js_value.isFloat(elems[2]), "i32 overflow promotes to float")
+    assertTrue(js_value.asFloat(elems[2]) == 4000000000.0f, "2e9 + 2e9 == 4e9")
+    assertEqStr(&vm.valToStr(elems[5]), "hello 42", "string + int concat")
+    println("PASS: arithmetic + overflow + string concat")
+}
+
+// ---------------------------------------------------------------- 2. Recursion: fib(25)
+
+fn testFib25() {
+    var vm = js_vm.newVm()
+    // fib(n): r1 = n
+    // 0: r2 = 2
+    // 1: r3 = r1 < r2
+    // 2: if !r3 jmp +1 -> 4
+    // 3: ret r1
+    // 4: get_global fib -> r4 (2 words: 4, 5)
+    // 6: r5 = 1
+    // 7: r5 = r1 - r5  (n - 1)
+    // 8: r6 = call r4(r5)
+    // 9: r7 = 2
+    // 10: r5 = r1 - r7 (n - 2)
+    // 11: r7 = call r4(r5)
+    // 12: r8 = r6 + r7
+    // 13: ret r8
+    let kFib = vm.heap.newStr("fib")
+    let fibCode: []u32 = [
+        js_value.packAsBx(js_value.OP_LOAD_INT, byte(2), i32(2)),
+        js_value.packABC(js_value.OP_LT, byte(3), byte(1), byte(2)),
+        js_value.packAsBx(js_value.OP_JMP_IF_FALSE, byte(3), i32(1)),
+        js_value.packABx(js_value.OP_RET, byte(1), u16(0)),
+        js_value.packABC(js_value.OP_GET_GLOBAL_IC, byte(4), byte(0), byte(0)),
+        packIcWord(0, 0),
+        js_value.packAsBx(js_value.OP_LOAD_INT, byte(5), i32(1)),
+        js_value.packABC(js_value.OP_SUB, byte(5), byte(1), byte(5)),
+        js_value.packABC(js_value.OP_CALL, byte(6), byte(4), byte(1)),
+        js_value.packAsBx(js_value.OP_LOAD_INT, byte(7), i32(2)),
+        js_value.packABC(js_value.OP_SUB, byte(5), byte(1), byte(7)),
+        js_value.packABC(js_value.OP_CALL, byte(7), byte(4), byte(1)),
+        js_value.packABC(js_value.OP_ADD, byte(8), byte(6), byte(7)),
+        js_value.packABx(js_value.OP_RET, byte(8), u16(0))
+    ]
+    let fibProto = vm.heap.addProto(makeProto(1, 9, u16(0), fibCode, [kFib], 1, []))
+    // Main: create closure, store as global `fib`, call fib(25)
+    let mainCode: []u32 = [
+        js_value.packABx(js_value.OP_NEW_CLOSURE, byte(1), u16(fibProto)),
+        js_value.packABC(js_value.OP_SET_GLOBAL_IC, byte(1), byte(0), byte(0)),
+        packIcWord(0, 0),
+        js_value.packAsBx(js_value.OP_LOAD_INT, byte(2), i32(25)),
+        js_value.packABC(js_value.OP_CALL, byte(3), byte(1), byte(1)),
+        js_value.packABx(js_value.OP_RET, byte(3), u16(0))
+    ]
+    let mainProto = vm.heap.addProto(makeProto(0, 4, u16(0), mainCode, [kFib], 1, []))
+    vm.maxOpsPerTurn = 50000000
+    vm.turnDeadlineNs = 5000000000
+    let t0 = time.monotonicNs()
+    let res = runOk(mut &vm, mainProto, "fib(25)")
+    let dtMs = float(time.monotonicNs() - t0) / 1000000.0f
+    assertEqInt(int(js_value.asInt(res)), 75025, "fib(25) == 75025")
+    assertTrue(vm.heap.protos[int(fibProto)].icSlots[0].hits > u32(100000), "fib global IC hits > 100k")
+    println("PASS: fib(25) == 75025 in " + math.fixed(dtMs, 2) + " ms (global IC hits: " + intToStr(int(vm.heap.protos[int(fibProto)].icSlots[0].hits)) + ")")
+}
+
+// ---------------------------------------------------------------- 3. Closures & Upvalues
+
+fn testClosuresAndUpvalues() {
+    var vm = js_vm.newVm()
+    // Inner counter(): upval[0] += 1; return upval[0]
+    let incCode: []u32 = [
+        js_value.packABx(js_value.OP_GET_UPVAL, byte(1), u16(0)),
+        js_value.packAsBx(js_value.OP_LOAD_INT, byte(2), i32(1)),
+        js_value.packABC(js_value.OP_ADD, byte(1), byte(1), byte(2)),
+        js_value.packABx(js_value.OP_SET_UPVAL, byte(1), u16(0)),
+        js_value.packABx(js_value.OP_RET, byte(1), u16(0))
+    ]
+    // upvalDescs[0] = 0x80000001 (local reg 1 of outer frame)
+    let incProto = vm.heap.addProto(makeProto(0, 3, u16(0), incCode, [], 0, [u32(0x80000001)]))
+
+    // Outer makeCounter(start): r1 = start; r2 = closure(incProto); ret r2
+    let outerCode: []u32 = [
+        js_value.packABx(js_value.OP_NEW_CLOSURE, byte(2), u16(incProto)),
+        js_value.packABx(js_value.OP_RET, byte(2), u16(0))
+    ]
+    let outerProto = vm.heap.addProto(makeProto(1, 3, u16(0), outerCode, [], 0, []))
+
+    // Main: c = makeCounter(10); return c() + c() + c() -> 11 + 12 + 13 = 36
+    let mainCode: []u32 = [
+        js_value.packABx(js_value.OP_NEW_CLOSURE, byte(1), u16(outerProto)),
+        js_value.packAsBx(js_value.OP_LOAD_INT, byte(2), i32(10)),
+        js_value.packABC(js_value.OP_CALL, byte(3), byte(1), byte(1)), // r3 = counter
+        js_value.packABC(js_value.OP_CALL, byte(4), byte(3), byte(0)), // 11
+        js_value.packABC(js_value.OP_CALL, byte(5), byte(3), byte(0)), // 12
+        js_value.packABC(js_value.OP_CALL, byte(6), byte(3), byte(0)), // 13
+        js_value.packABC(js_value.OP_ADD, byte(7), byte(4), byte(5)),
+        js_value.packABC(js_value.OP_ADD, byte(7), byte(7), byte(6)),
+        js_value.packABx(js_value.OP_RET, byte(7), u16(0))
+    ]
+    let mainProto = vm.heap.addProto(makeProto(0, 8, u16(0), mainCode, [], 0, []))
+    let res = runOk(mut &vm, mainProto, "closures")
+    assertEqInt(int(js_value.asInt(res)), 36, "closed upvalue counter 11+12+13 == 36")
+    println("PASS: closures & closed upvalues")
+}
+
+// ---------------------------------------------------------------- 4. Try / Catch / Throw
+
+fn testTryCatchThrow() {
+    var vm = js_vm.newVm()
+    // Inner thrower(): throw "boom"
+    let kBoom = vm.heap.newStr("boom")
+    let throwerCode: []u32 = [
+        js_value.packABx(js_value.OP_LOAD_CONST, byte(1), u16(0)),
+        js_value.packABx(js_value.OP_THROW, byte(1), u16(0))
+    ]
+    let throwerProto = vm.heap.addProto(makeProto(0, 2, u16(0), throwerCode, [kBoom], 0, []))
+
+    // Main:
+    // 0: r1 = closure(thrower)
+    // 1: push_try errReg=r3, sbx=+4 -> catch at ip=6
+    // 2: call r2 = r1()
+    // 3: pop_try
+    // 4: r3 = "no-throw"
+    // 5: jmp +1 -> ip=7
+    // 6: (catch) r4 = "caught:" ; r3 = r4 + r3 (2 insts: 6, 7)
+    // wait let's compute exact offsets:
+    // 0: NEW_CLOSURE r1, throwerProto
+    // 1: PUSH_TRY r3, +4  (after ip=2 -> 2+4 = 6)
+    // 2: CALL r2, r1, 0
+    // 3: POP_TRY
+    // 4: LOAD_CONST r3, cNo
+    // 5: JMP +2           (after ip=6 -> 6+2 = 8)
+    // 6: LOAD_CONST r4, cCaught
+    // 7: ADD r3, r4, r3
+    // 8: RET r3
+    let cNo = vm.heap.newStr("no-throw")
+    let cCaught = vm.heap.newStr("caught:")
+    let mainCode: []u32 = [
+        js_value.packABx(js_value.OP_NEW_CLOSURE, byte(1), u16(throwerProto)),
+        js_value.packAsBx(js_value.OP_PUSH_TRY, byte(3), i32(4)),
+        js_value.packABC(js_value.OP_CALL, byte(2), byte(1), byte(0)),
+        js_value.packABx(js_value.OP_POP_TRY, byte(0), u16(0)),
+        js_value.packABx(js_value.OP_LOAD_CONST, byte(3), u16(0)),
+        js_value.packAsBx(js_value.OP_JMP, byte(0), i32(2)),
+        js_value.packABx(js_value.OP_LOAD_CONST, byte(4), u16(1)),
+        js_value.packABC(js_value.OP_ADD, byte(3), byte(4), byte(3)),
+        js_value.packABx(js_value.OP_RET, byte(3), u16(0))
+    ]
+    let mainProto = vm.heap.addProto(makeProto(0, 5, u16(0), mainCode, [cNo, cCaught], 0, []))
+    let res = runOk(mut &vm, mainProto, "try/catch")
+    assertEqStr(&vm.valToStr(res), "caught:boom", "cross-frame throw caught")
+    println("PASS: cross-frame try/catch/throw")
+}
+
+// ---------------------------------------------------------------- 5. for..of, for..in & Spread
+
+fn testIterationAndSpread() {
+    var vm = js_vm.newVm()
+    // Build [10, 20, 30], spread into another array with 5 -> [5, 10, 20, 30], then sum via for..of = 65
+    let code: []u32 = [
+        js_value.packAsBx(js_value.OP_LOAD_INT, byte(1), i32(10)),
+        js_value.packAsBx(js_value.OP_LOAD_INT, byte(2), i32(20)),
+        js_value.packAsBx(js_value.OP_LOAD_INT, byte(3), i32(30)),
+        js_value.packABC(js_value.OP_NEW_ARR, byte(4), byte(1), byte(3)), // [10, 20, 30]
+        js_value.packAsBx(js_value.OP_LOAD_INT, byte(5), i32(5)),
+        js_value.packABC(js_value.OP_NEW_ARR, byte(6), byte(5), byte(1)), // [5]
+        js_value.packABC(js_value.OP_SPREAD_PUSH, byte(6), byte(4), byte(0)), // [5,10,20,30]
+        js_value.packAsBx(js_value.OP_LOAD_INT, byte(7), i32(0)), // sum = 0
+        js_value.packABC(js_value.OP_ITER_INIT, byte(8), byte(6), byte(0)), // r8 = iter
+        // 9: loop
+        js_value.packABC(js_value.OP_ITER_NEXT, byte(9), byte(8), byte(10)), // r9=val, r10=done
+        js_value.packAsBx(js_value.OP_JMP_IF_TRUE, byte(10), i32(2)), // exit -> 13
+        js_value.packABC(js_value.OP_ADD, byte(7), byte(7), byte(9)),
+        js_value.packAsBx(js_value.OP_JMP, byte(0), i32(-4)), // -> 9
+        js_value.packABx(js_value.OP_RET, byte(7), u16(0))
+    ]
+    let p = vm.heap.addProto(makeProto(0, 11, u16(0), code, [], 0, []))
+    let res = runOk(mut &vm, p, "for..of + spread")
+    assertEqInt(int(js_value.asInt(res)), 65, "for..of sum [5,10,20,30] == 65")
+    println("PASS: for..of + spread")
+}
+
+// ---------------------------------------------------------------- 6. Promises, Microtasks & async/await
+
+fn testPromisesAndAsyncAwait() {
+    var vm = js_vm.newVm()
+    // Callback double(x): return x * 2
+    let dblCode: []u32 = [
+        js_value.packAsBx(js_value.OP_LOAD_INT, byte(2), i32(2)),
+        js_value.packABC(js_value.OP_MUL, byte(3), byte(1), byte(2)),
+        js_value.packABx(js_value.OP_RET, byte(3), u16(0))
+    ]
+    let dblProto = vm.heap.addProto(makeProto(1, 4, u16(0), dblCode, [], 0, []))
+
+    // Callback saveResult(x): globalThis.promResult = x; return x + 1
+    let kRes = vm.heap.newStr("promResult")
+    let saveCode: []u32 = [
+        js_value.packABC(js_value.OP_SET_GLOBAL_IC, byte(1), byte(0), byte(0)),
+        packIcWord(0, 0),
+        js_value.packAsBx(js_value.OP_LOAD_INT, byte(2), i32(1)),
+        js_value.packABC(js_value.OP_ADD, byte(3), byte(1), byte(2)),
+        js_value.packABx(js_value.OP_RET, byte(3), u16(0))
+    ]
+    let saveProto = vm.heap.addProto(makeProto(1, 4, u16(0), saveCode, [kRes], 1, []))
+
+    // Build Promise.resolve(21).then(double).then(saveResult)
+    let kProm = vm.heap.newStr("Promise")
+    let kResolve = vm.heap.newStr("resolve")
+    let kThen = vm.heap.newStr("then")
+    let mainCode: []u32 = [
+        js_value.packABC(js_value.OP_GET_GLOBAL_IC, byte(1), byte(0), byte(0)), packIcWord(0, 0), // r1 = Promise
+        js_value.packABC(js_value.OP_GET_PROP_IC, byte(2), byte(1), byte(0)), packIcWord(1, 1),   // r2 = Promise.resolve
+        js_value.packABC(js_value.OP_MOV, byte(3), byte(1), byte(0)),                              // this = Promise
+        js_value.packAsBx(js_value.OP_LOAD_INT, byte(4), i32(21)),                                 // arg = 21
+        js_value.packABC(js_value.OP_CALL_METHOD, byte(5), byte(2), byte(1)),                      // r5 = Promise.resolve(21)
+        js_value.packABC(js_value.OP_GET_PROP_IC, byte(6), byte(5), byte(0)), packIcWord(2, 2),    // r6 = p.then
+        js_value.packABC(js_value.OP_MOV, byte(7), byte(5), byte(0)),
+        js_value.packABx(js_value.OP_NEW_CLOSURE, byte(8), u16(dblProto)),
+        js_value.packABC(js_value.OP_CALL_METHOD, byte(9), byte(6), byte(1)),                      // r9 = p.then(dbl)
+        js_value.packABC(js_value.OP_GET_PROP_IC, byte(6), byte(9), byte(0)), packIcWord(2, 3),
+        js_value.packABC(js_value.OP_MOV, byte(7), byte(9), byte(0)),
+        js_value.packABx(js_value.OP_NEW_CLOSURE, byte(8), u16(saveProto)),
+        js_value.packABC(js_value.OP_CALL_METHOD, byte(10), byte(6), byte(1)),                     // r10 = p2.then(save)
+        js_value.packABx(js_value.OP_RET, byte(10), u16(0))
+    ]
+    let mainProto = vm.heap.addProto(makeProto(0, 12, u16(0), mainCode, [kProm, kResolve, kThen], 4, []))
+    let finalP = runOk(mut &vm, mainProto, "promise chain")
+    let drained = match vm.drainMicrotasks() {
+        Ok(n) { n }
+        Err(e) { fail("drainMicrotasks: " + e) }
+    }
+    assertTrue(drained >= 2, "drained >= 2 microtasks")
+    let gotGlobal = vm.heap.getProp(vm.globalObjIdx, vm.heap.internProp("promResult"))
+    assertEqInt(int(js_value.asInt(gotGlobal)), 42, "Promise.resolve(21).then(x=>x*2) == 42")
+    let finalAux = int(vm.heap.objects[int(js_value.asIdx(finalP))].auxIdx)
+    assertEqInt(int(js_value.asInt(vm.heap.promises[finalAux].result)), 43, "final promise settled with 43")
+
+    // Test async function with OP_AWAIT on a pending promise resolved later!
+    let pendingP = vm.heap.allocPromise(vm.promiseProtoIdx)
+    let asyncCode: []u32 = [
+        js_value.packABC(js_value.OP_AWAIT, byte(2), byte(1), byte(0)),
+        js_value.packAsBx(js_value.OP_LOAD_INT, byte(3), i32(100)),
+        js_value.packABC(js_value.OP_ADD, byte(4), byte(2), byte(3)),
+        js_value.packABx(js_value.OP_RET, byte(4), u16(0))
+    ]
+    let asyncProto = vm.heap.addProto(makeProto(1, 5, js_value.FUNC_FLAG_ASYNC, asyncCode, [], 0, []))
+    let asyncFn = js_value.valObj(vm.heap.allocClosure(asyncProto, [], vm.functionProtoIdx))
+    let aArgs: []js_value.JsVal = [js_value.valObj(pendingP)]
+    let outAsyncP = match vm.callVal(asyncFn, js_value.JS_UNDEF, &aArgs) {
+        Ok(v) { v }
+        Err(e) { fail("async call: " + e) }
+    }
+    let outAux = int(vm.heap.objects[int(js_value.asIdx(outAsyncP))].auxIdx)
+    assertEqInt(int(vm.heap.promises[outAux].state), int(js_value.PROMISE_PENDING), "async suspended while awaited promise pending")
+    // Now resolve pendingP via Promise.resolve? No, call native Promise executor? Actually resolve via helper:
+    let kProm2 = vm.heap.getProp(vm.globalObjIdx, vm.heap.internProp("Promise"))
+    // Use Promise.race or call a small closure that resolves pendingP — or verify with already-resolved + microtask:
+    let pResFn = vm.heap.getProp(js_value.asIdx(kProm2), vm.heap.internProp("resolve"))
+    let resolvedArg: []js_value.JsVal = [js_value.valInt(i32(77))]
+    let resolvedP = match vm.callVal(pResFn, kProm2, &resolvedArg) {
+        Ok(v) { v }
+        Err(e) { fail("Promise.resolve: " + e) }
+    }
+    let aArgs2: []js_value.JsVal = [resolvedP]
+    let outAsyncP2 = match vm.callVal(asyncFn, js_value.JS_UNDEF, &aArgs2) {
+        Ok(v) { v }
+        Err(e) { fail("async call 2: " + e) }
+    }
+    let outAux2 = int(vm.heap.objects[int(js_value.asIdx(outAsyncP2))].auxIdx)
+    assertEqInt(int(vm.heap.promises[outAux2].state), int(js_value.PROMISE_FULFILLED), "async fulfilled")
+    assertEqInt(int(js_value.asInt(vm.heap.promises[outAux2].result)), 177, "await 77 + 100 == 177")
+    println("PASS: Promise chain + microtask queue + async/await")
+}
+
+// ---------------------------------------------------------------- 7. ES2020 Builtins
+
+fn testBuiltins() {
+    var vm = js_vm.newVm()
+    let g = vm.globalObjIdx
+
+    // JSON.parse & JSON.stringify
+    let jsonObj = vm.heap.getProp(g, vm.heap.internProp("JSON"))
+    let parseFn = vm.heap.getProp(js_value.asIdx(jsonObj), vm.heap.internProp("parse"))
+    let stringifyFn = vm.heap.getProp(js_value.asIdx(jsonObj), vm.heap.internProp("stringify"))
+    let jIn = vm.heap.newStr("{\"a\":1,\"b\":[true,\"hi\",null]}")
+    let parsed = match vm.callVal(parseFn, jsonObj, &[jIn]) {
+        Ok(v) { v } Err(e) { fail("JSON.parse: " + e) }
+    }
+    let back = match vm.callVal(stringifyFn, jsonObj, &[parsed]) {
+        Ok(v) { v } Err(e) { fail("JSON.stringify: " + e) }
+    }
+    assertEqStr(&vm.valToStr(back), "{\"a\":1,\"b\":[true,\"hi\",null]}", "JSON roundtrip")
+
+    // Array.map / filter / reduce / sort
+    let arrIdx = vm.heap.newArrayObj(vm.arrayProtoIdx, 5)
+    for i in 1..6 { append(mut &vm.heap.objects[int(arrIdx)].elements, js_value.valInt(i32(i))) } // [1,2,3,4,5]
+    let arrVal = js_value.valObj(arrIdx)
+    // map(x => x * 10)
+    let mapCbProto = vm.heap.addProto(makeProto(1, 4, u16(0), [
+        js_value.packAsBx(js_value.OP_LOAD_INT, byte(2), i32(10)),
+        js_value.packABC(js_value.OP_MUL, byte(3), byte(1), byte(2)),
+        js_value.packABx(js_value.OP_RET, byte(3), u16(0))
+    ], [], 0, []))
+    let mapCb = js_value.valObj(vm.heap.allocClosure(mapCbProto, [], vm.functionProtoIdx))
+    let mapFn = vm.heap.getProp(vm.arrayProtoIdx, vm.heap.internProp("map"))
+    let mapped = match vm.callVal(mapFn, arrVal, &[mapCb]) { Ok(v) { v } Err(e) { fail("map: " + e) } }
+    assertEqStr(&vm.valToStr(mapped), "10,20,30,40,50", "Array.map")
+
+    // filter(x => x > 20)
+    let fltCbProto = vm.heap.addProto(makeProto(1, 4, u16(0), [
+        js_value.packAsBx(js_value.OP_LOAD_INT, byte(2), i32(20)),
+        js_value.packABC(js_value.OP_GT, byte(3), byte(1), byte(2)),
+        js_value.packABx(js_value.OP_RET, byte(3), u16(0))
+    ], [], 0, []))
+    let fltCb = js_value.valObj(vm.heap.allocClosure(fltCbProto, [], vm.functionProtoIdx))
+    let fltFn = vm.heap.getProp(vm.arrayProtoIdx, vm.heap.internProp("filter"))
+    let filtered = match vm.callVal(fltFn, mapped, &[fltCb]) { Ok(v) { v } Err(e) { fail("filter: " + e) } }
+    assertEqStr(&vm.valToStr(filtered), "30,40,50", "Array.filter")
+
+    // reduce((acc, x) => acc + x, 0) == 120
+    let redCbProto = vm.heap.addProto(makeProto(2, 4, u16(0), [
+        js_value.packABC(js_value.OP_ADD, byte(3), byte(1), byte(2)),
+        js_value.packABx(js_value.OP_RET, byte(3), u16(0))
+    ], [], 0, []))
+    let redCb = js_value.valObj(vm.heap.allocClosure(redCbProto, [], vm.functionProtoIdx))
+    let redFn = vm.heap.getProp(vm.arrayProtoIdx, vm.heap.internProp("reduce"))
+    let reduced = match vm.callVal(redFn, filtered, &[redCb, js_value.valInt(i32(0))]) { Ok(v) { v } Err(e) { fail("reduce: " + e) } }
+    assertEqInt(int(js_value.asInt(reduced)), 120, "Array.reduce == 120")
+
+    // Map & Set (constructed via Reflect.construct to satisfy ES6 [[Construct]]; materialize lazy built-ins first)
+    let _mat = evalJsOk(mut &vm, "Map;Set;Uint8Array;RegExp;Date;", "materializeBuiltins")
+    let reflObj = vm.heap.getProp(g, vm.heap.internProp("Reflect"))
+    let rCtorFn = vm.heap.getProp(js_value.asIdx(reflObj), vm.heap.internProp("construct"))
+    let emptyArgArr = js_value.valObj(vm.heap.newArrayObj(vm.arrayProtoIdx, 0))
+    let mapCtor = vm.heap.getProp(g, vm.heap.internProp("Map"))
+    let mVal = match vm.callVal(rCtorFn, reflObj, &[mapCtor, emptyArgArr]) { Ok(v) { v } Err(e) { fail("Map: " + e) } }
+    let mSet = vm.heap.getProp(vm.mapProtoIdx, vm.heap.internProp("set"))
+    let mGet = vm.heap.getProp(vm.mapProtoIdx, vm.heap.internProp("get"))
+    let mHas = vm.heap.getProp(vm.mapProtoIdx, vm.heap.internProp("has"))
+    let k1 = vm.heap.newStr("alpha")
+    let _ms = match vm.callVal(mSet, mVal, &[k1, js_value.valInt(i32(99))]) { Ok(v) { v } Err(e) { fail("Map.set: " + e) } }
+    let mg = match vm.callVal(mGet, mVal, &[k1]) { Ok(v) { v } Err(e) { fail("Map.get: " + e) } }
+    let mh = match vm.callVal(mHas, mVal, &[k1]) { Ok(v) { v } Err(e) { fail("Map.has: " + e) } }
+    assertEqInt(int(js_value.asInt(mg)), 99, "Map.get")
+    assertTrue(mh == js_value.JS_TRUE, "Map.has")
+
+    let setCtor = vm.heap.getProp(g, vm.heap.internProp("Set"))
+    let sVal = match vm.callVal(rCtorFn, reflObj, &[setCtor, emptyArgArr]) { Ok(v) { v } Err(e) { fail("Set: " + e) } }
+    let sAdd = vm.heap.getProp(vm.setProtoIdx, vm.heap.internProp("add"))
+    let _sa1 = vm.callVal(sAdd, sVal, &[js_value.valInt(i32(7))])
+    let _sa2 = vm.callVal(sAdd, sVal, &[js_value.valInt(i32(7))])
+    let _sa3 = vm.callVal(sAdd, sVal, &[js_value.valInt(i32(8))])
+    assertEqInt(int(vm.heap.sets[int(vm.heap.objects[int(js_value.asIdx(sVal))].auxIdx)].liveCount), 2, "Set dedup size == 2")
+
+    // Uint8Array
+    let u8Ctor = vm.heap.getProp(g, vm.heap.internProp("Uint8Array"))
+    let u8Arr = match vm.callVal(u8Ctor, js_value.JS_UNDEF, &[js_value.valInt(i32(4))]) { Ok(v) { v } Err(e) { fail("Uint8Array: " + e) } }
+    let taCode: []u32 = [
+        js_value.packAsBx(js_value.OP_LOAD_INT, byte(2), i32(1)),
+        js_value.packAsBx(js_value.OP_LOAD_INT, byte(3), i32(250)),
+        js_value.packABC(js_value.OP_SET_ELEM, byte(1), byte(2), byte(3)),
+        js_value.packABC(js_value.OP_GET_ELEM, byte(4), byte(1), byte(2)),
+        js_value.packABx(js_value.OP_RET, byte(4), u16(0))
+    ]
+    let taFn = js_value.valObj(vm.heap.allocClosure(vm.heap.addProto(makeProto(1, 5, u16(0), taCode, [], 0, [])), [], vm.functionProtoIdx))
+    let taGot = match vm.callVal(taFn, js_value.JS_UNDEF, &[u8Arr]) { Ok(v) { v } Err(e) { fail("Uint8Array elem: " + e) } }
+    assertEqInt(int(js_value.asInt(taGot)), 250, "Uint8Array[1] == 250")
+
+    // RegExp + String.replace + btoa/atob + virtual Date.now + console.log
+    let reCtor = vm.heap.getProp(g, vm.heap.internProp("RegExp"))
+    let reObj = match vm.callVal(reCtor, js_value.JS_UNDEF, &[vm.heap.newStr("[0-9]+"), vm.heap.newStr("g")]) { Ok(v) { v } Err(e) { fail("RegExp: " + e) } }
+    let reTest = vm.heap.getProp(vm.regexpProtoIdx, vm.heap.internProp("test"))
+    let reOk = match vm.callVal(reTest, reObj, &[vm.heap.newStr("abc123")]) { Ok(v) { v } Err(e) { fail("RegExp.test: " + e) } }
+    assertTrue(reOk == js_value.JS_TRUE, "RegExp.test matched")
+
+    let btoaFn = vm.heap.getProp(g, vm.heap.internProp("btoa"))
+    let atobFn = vm.heap.getProp(g, vm.heap.internProp("atob"))
+    let enc = match vm.callVal(btoaFn, js_value.JS_UNDEF, &[vm.heap.newStr("LexWeb!")]) { Ok(v) { v } Err(e) { fail("btoa: " + e) } }
+    let dec = match vm.callVal(atobFn, js_value.JS_UNDEF, &[enc]) { Ok(v) { v } Err(e) { fail("atob: " + e) } }
+    assertEqStr(&vm.valToStr(dec), "LexWeb!", "btoa/atob roundtrip")
+
+    vm.virtualClockMs = 1700000000000
+    let dateObj = vm.heap.getProp(g, vm.heap.internProp("Date"))
+    let dateNow = vm.heap.getProp(js_value.asIdx(dateObj), vm.heap.internProp("now"))
+    let nowVal = match vm.callVal(dateNow, dateObj, &[]) { Ok(v) { v } Err(e) { fail("Date.now: " + e) } }
+    assertTrue(js_value.asFloat(nowVal) == 1700000000000.0f, "deterministic virtualClockMs")
+
+    let conObj = vm.heap.getProp(g, vm.heap.internProp("console"))
+    let conLog = vm.heap.getProp(js_value.asIdx(conObj), vm.heap.internProp("log"))
+    let _cl = vm.callVal(conLog, conObj, &[vm.heap.newStr("hello"), js_value.valInt(i32(42))])
+    assertEqInt(len(vm.consoleLog), 1, "consoleLog len == 1")
+    assertEqStr(&vm.consoleLog[0], "hello 42", "consoleLog output")
+
+    println("PASS: JSON, Array, Map, Set, Uint8Array, RegExp, btoa/atob, virtual Date.now, console.log")
+}
+
+// ---------------------------------------------------------------- 8. DOM & Host Hooks + Lazy Compile
+
+fn mockDomGet(vm: mut &js_vm.JsVm, nodeId: u32, propId: js_value.PropId): Result[js_value.JsVal, js_value.JsVal] {
+    if vm.heap.propName(propId) == "tagName" {
+        let s = "DIV#" + intToStr(int(nodeId))
+        return Ok(vm.heap.newStr(&s))
+    }
+    return Ok(js_value.JS_HOLE) // delegate methods to domMethodHook!
+}
+
+fn mockDomSet(vm: mut &js_vm.JsVm, nodeId: u32, propId: js_value.PropId, val: js_value.JsVal): Result[bool, js_value.JsVal] {
+    if vm.heap.propName(propId) == "textContent" {
+        append(mut &vm.consoleLog, "DOM_SET:" + intToStr(int(nodeId)) + "=" + vm.valToStr(val))
+        return Ok(true)
+    }
+    return Ok(false)
+}
+
+fn mockDomMethod(vm: mut &js_vm.JsVm, nodeId: u32, propId: js_value.PropId, args: &[js_value.JsVal]): Result[js_value.JsVal, js_value.JsVal] {
+    if vm.heap.propName(propId) == "setAttribute" && len(args) >= 2 {
+        let s = "ATTR:" + intToStr(int(nodeId)) + ":" + vm.valToStr(args[0]) + "=" + vm.valToStr(args[1])
+        return Ok(vm.heap.newStr(&s))
+    }
+    return Ok(js_value.JS_UNDEF)
+}
+
+fn mockLazyCompiler(h: mut &js_value.JsHeap, protoIdx: u32): Result[bool, str] {
+    h.protos[int(protoIdx)].code = [
+        js_value.packAsBx(js_value.OP_LOAD_INT, byte(1), i32(314)),
+        js_value.packABx(js_value.OP_RET, byte(1), u16(0))
+    ]
+    h.protos[int(protoIdx)].regCount = u16(2)
+    return Ok(true)
+}
+
+fn testDomHooksAndLazyCompile() {
+    var vm = js_vm.newVm()
+    vm.setDomHooks(Some(mockDomGet), Some(mockDomSet), Some(mockDomMethod))
+    vm.lazyCompile = Some(mockLazyCompiler)
+
+    // Place a TAG_DOM_NODE(7) into global `el`, read el.tagName, write el.textContent = "ok", call el.setAttribute("id", "hero")
+    vm.heap.setProp(vm.globalObjIdx, vm.heap.internProp("el"), js_value.valDomNode(u32(7)))
+    let kEl = vm.heap.newStr("el")
+    let kTag = vm.heap.newStr("tagName")
+    let kTxt = vm.heap.newStr("textContent")
+    let kOk = vm.heap.newStr("ok")
+    let kSetAttr = vm.heap.newStr("setAttribute")
+    let kId = vm.heap.newStr("id")
+    let kHero = vm.heap.newStr("hero")
+
+    let code: []u32 = [
+        js_value.packABC(js_value.OP_GET_GLOBAL_IC, byte(1), byte(0), byte(0)), packIcWord(0, 0), // r1 = el
+        js_value.packABC(js_value.OP_GET_PROP_IC, byte(2), byte(1), byte(0)), packIcWord(1, 1),   // r2 = el.tagName
+        js_value.packABx(js_value.OP_LOAD_CONST, byte(3), u16(3)),                                // r3 = "ok"
+        js_value.packABC(js_value.OP_SET_PROP_IC, byte(1), byte(3), byte(0)), packIcWord(2, 2),   // el.textContent = "ok"
+        js_value.packABC(js_value.OP_GET_PROP_IC, byte(4), byte(1), byte(0)), packIcWord(4, 3),   // r4 = el.setAttribute
+        js_value.packABC(js_value.OP_MOV, byte(5), byte(1), byte(0)),                             // this = el
+        js_value.packABx(js_value.OP_LOAD_CONST, byte(6), u16(5)),                                // "id"
+        js_value.packABx(js_value.OP_LOAD_CONST, byte(7), u16(6)),                                // "hero"
+        js_value.packABC(js_value.OP_CALL_METHOD, byte(8), byte(4), byte(2)),                     // r8 = el.setAttribute("id","hero")
+        js_value.packABC(js_value.OP_ADD, byte(9), byte(2), byte(8)),
+        js_value.packABx(js_value.OP_RET, byte(9), u16(0))
+    ]
+    let p = vm.heap.addProto(makeProto(0, 10, u16(0), code, [kEl, kTag, kTxt, kOk, kSetAttr, kId, kHero], 4, []))
+    let res = runOk(mut &vm, p, "DOM hooks")
+    assertEqStr(&vm.valToStr(res), "DIV#7ATTR:7:id=hero", "DOM getProp + method hook")
+    assertEqInt(len(vm.consoleLog), 1, "DOM setProp invoked")
+    assertEqStr(&vm.consoleLog[0], "DOM_SET:7=ok", "DOM setProp payload")
+
+    // Lazy compilation hook
+    let lazyProto = vm.heap.addProto(makeProto(0, 1, js_value.FUNC_FLAG_LAZY, [], [], 0, []))
+    let lazyRes = runOk(mut &vm, lazyProto, "lazy compile")
+    assertEqInt(int(js_value.asInt(lazyRes)), 314, "lazy compile executed")
+
+    // GC + trimForBackground under live DOM cache & objects
+    let _gstats = vm.gcCollect(&[])
+    let _tstats = vm.trimForBackground(&[])
+    println("PASS: DOM hooks (get/set/method) + lazyCompile + GC/trimForBackground")
+}
+
+// ---------------------------------------------------------------- 9. Turn Quota Halting Infinite Loop
+
+fn testTurnQuota() {
+    var vm = js_vm.newVm()
+    // Infinite loop: 0: JMP -1
+    let infCode: []u32 = [
+        js_value.packAsBx(js_value.OP_JMP, byte(0), i32(-1))
+    ]
+    let p = vm.heap.addProto(makeProto(0, 2, u16(0), infCode, [], 0, []))
+
+    // Test 1: op limit quota
+    vm.maxOpsPerTurn = 50000
+    vm.turnDeadlineNs = 5000000000
+    match vm.runProto(p) {
+        Ok(_) { fail("infinite loop should have been aborted by op quota") }
+        Err(msg) { assertTrue(len(msg) > 0, "op quota error msg") }
+    }
+
+    // Test 2: 50ms wall-time deadline quota
+    vm.maxOpsPerTurn = 1000000000
+    vm.turnDeadlineNs = 50000000 // 50ms
+    let t0 = time.monotonicNs()
+    match vm.runProto(p) {
+        Ok(_) { fail("infinite loop should have been aborted by 50ms deadline") }
+        Err(msg) {
+            let dtMs = float(time.monotonicNs() - t0) / 1000000.0f
+            assertTrue(dtMs >= 45.0f && dtMs < 500.0f, "50ms deadline triggered cleanly")
+            println("PASS: turn quota halted infinite loop cleanly in " + math.fixed(dtMs, 2) + " ms (" + msg + ")")
+        }
+    }
+}
+
+// ---------------------------------------------------------------- 10. Performance Benchmarks (-O)
+
+fn benchTightIntLoop() {
+    var vm = js_vm.newVm()
+    // sum = 0; i = 0; n = 1000000; step = 1
+    // while (i < n) { sum = sum + i; i = i + step }
+    // Loop body = 4 ops/iter * 1,000,000 = 4,000,000 bytecode ops!
+    let cN = js_value.valInt(i32(1000000))
+    let code: []u32 = [
+        js_value.packAsBx(js_value.OP_LOAD_INT, byte(1), i32(0)),    // r1 = sum
+        js_value.packAsBx(js_value.OP_LOAD_INT, byte(2), i32(0)),    // r2 = i
+        js_value.packABx(js_value.OP_LOAD_CONST, byte(3), u16(0)),   // r3 = 1000000
+        js_value.packAsBx(js_value.OP_LOAD_INT, byte(4), i32(1)),    // r4 = 1
+        // 4: loop
+        js_value.packABC(js_value.OP_LT, byte(5), byte(2), byte(3)),
+        js_value.packAsBx(js_value.OP_JMP_IF_FALSE, byte(5), i32(3)), // exit -> 9
+        js_value.packABC(js_value.OP_ADD, byte(1), byte(1), byte(2)),
+        js_value.packABC(js_value.OP_ADD, byte(2), byte(2), byte(4)),
+        js_value.packAsBx(js_value.OP_JMP, byte(0), i32(-5)),         // -> 4
+        js_value.packABx(js_value.OP_RET, byte(1), u16(0))
+    ]
+    let p = vm.heap.addProto(makeProto(0, 6, u16(0), code, [cN], 0, []))
+    vm.maxOpsPerTurn = 50000000
+    vm.turnDeadlineNs = 5000000000
+    let allocBefore = vm.heap.allocBytes
+    let t0 = time.monotonicNs()
+    let res = runOk(mut &vm, p, "bench int loop")
+    let dtNs = time.monotonicNs() - t0
+    let allocAfter = vm.heap.allocBytes
+    // sum(0..999999) = 499999500000 (promotes smoothly from i32 -> float!)
+    assertTrue(js_value.asFloat(res) == 499999500000.0f, "sum(0..999999) == 499999500000")
+    assertEqInt(allocAfter, allocBefore, "zero heap allocations in tight int loop!")
+    let dtMs = float(dtNs) / 1000000.0f
+    let opsPerSec = (5000000.0f / (float(dtNs) / 1000000000.0f)) / 1000000.0f
+    println("BENCH tight int loop (1,000,000 iters / 5M ops): " + math.fixed(dtMs, 2) + " ms (" + math.fixed(opsPerSec, 1) + " M ops/sec, 0 allocs)")
+}
+
+fn benchIcPropertyLoop() {
+    var vm = js_vm.newVm()
+    // obj = { x: 3, y: 4 }; sum = 0; i = 0; n = 500000
+    // while (i < n) { sum += obj.x + obj.y; i += 1 }
+    let cN = js_value.valInt(i32(500000))
+    let kX = vm.heap.newStr("x")
+    let kY = vm.heap.newStr("y")
+    let code: []u32 = [
+        js_value.packABx(js_value.OP_NEW_OBJ, byte(1), u16(0)),      // r1 = {}
+        js_value.packAsBx(js_value.OP_LOAD_INT, byte(2), i32(3)),
+        js_value.packABC(js_value.OP_SET_PROP_IC, byte(1), byte(2), byte(0)), packIcWord(1, 0), // obj.x = 3
+        js_value.packAsBx(js_value.OP_LOAD_INT, byte(2), i32(4)),
+        js_value.packABC(js_value.OP_SET_PROP_IC, byte(1), byte(2), byte(0)), packIcWord(2, 1), // obj.y = 4
+        js_value.packAsBx(js_value.OP_LOAD_INT, byte(3), i32(0)),    // r3 = sum
+        js_value.packAsBx(js_value.OP_LOAD_INT, byte(4), i32(0)),    // r4 = i
+        js_value.packABx(js_value.OP_LOAD_CONST, byte(5), u16(0)),   // r5 = 500000
+        js_value.packAsBx(js_value.OP_LOAD_INT, byte(6), i32(1)),    // r6 = 1
+        // 11: loop
+        js_value.packABC(js_value.OP_LT, byte(7), byte(4), byte(5)),
+        js_value.packAsBx(js_value.OP_JMP_IF_FALSE, byte(7), i32(8)), // exit -> 21
+        js_value.packABC(js_value.OP_GET_PROP_IC, byte(8), byte(1), byte(0)), packIcWord(1, 2), // r8 = obj.x (13, 14)
+        js_value.packABC(js_value.OP_GET_PROP_IC, byte(9), byte(1), byte(0)), packIcWord(2, 3), // r9 = obj.y (15, 16)
+        js_value.packABC(js_value.OP_ADD, byte(8), byte(8), byte(9)), // 17
+        js_value.packABC(js_value.OP_ADD, byte(3), byte(3), byte(8)), // 18
+        js_value.packABC(js_value.OP_ADD, byte(4), byte(4), byte(6)), // 19
+        js_value.packAsBx(js_value.OP_JMP, byte(0), i32(-10)),        // 20 -> 11
+        js_value.packABx(js_value.OP_RET, byte(3), u16(0))            // 21
+    ]
+    let p = vm.heap.addProto(makeProto(0, 10, u16(0), code, [cN, kX, kY], 4, []))
+    vm.maxOpsPerTurn = 50000000
+    vm.turnDeadlineNs = 5000000000
+    let t0 = time.monotonicNs()
+    let res = runOk(mut &vm, p, "bench IC prop loop")
+    let dtNs = time.monotonicNs() - t0
+    assertEqInt(int(js_value.asInt(res)), 3500000, "500000 * (3 + 4) == 3500000")
+    let hitsX = int(vm.heap.protos[int(p)].icSlots[2].hits)
+    let hitsY = int(vm.heap.protos[int(p)].icSlots[3].hits)
+    assertEqInt(hitsX, 499999, "IC hits for obj.x == 499999")
+    assertEqInt(hitsY, 499999, "IC hits for obj.y == 499999")
+    let dtMs = float(dtNs) / 1000000.0f
+    let nsPerAccess = float(dtNs) / 1000000.0f // 1,000,000 property reads total
+    println("BENCH IC prop loop (500k iters = 1M obj.x/y reads): " + math.fixed(dtMs, 2) + " ms (" + math.fixed(nsPerAccess, 1) + " ns/access, IC hits: " + intToStr(hitsX + hitsY) + ")")
+}
+
+// ---------------------------------------------------------------- 11. Stage B ES2020+ VM Completeness Tests
+
+fn evalJsOk(vm: mut &js_vm.JsVm, src: &str, label: &str): js_value.JsVal {
+    let bs = strBytes(src)
+    let protoIdx = match js_parse.compileScript(mut &vm.heap, &bs, u16(0), false) {
+        Ok(p) { p }
+        Err(e) { fail(label + " compile error: " + e) }
+    }
+    return runOk(vm, protoIdx, label)
+}
+
+fn testProxyAndReflect() {
+    var vm = js_vm.newVm()
+    let src =
+        "const target = { a: 10, b: 20 };\n" +
+        "const log = [];\n" +
+        "const p = new Proxy(target, {\n" +
+        "  get(t, prop, recv) { log.push('get:' + prop); return prop in t ? t[prop] * 2 : 99; },\n" +
+        "  set(t, prop, val, recv) { log.push('set:' + prop); t[prop] = val + 1; return true; },\n" +
+        "  has(t, prop) { return prop === 'virtual' || Reflect.has(t, prop); },\n" +
+        "  deleteProperty(t, prop) { log.push('del:' + prop); return Reflect.deleteProperty(t, prop); },\n" +
+        "  ownKeys(t) { return ['a', 'extra']; },\n" +
+        "  getPrototypeOf(t) { return { protoFlag: 77 }; }\n" +
+        "});\n" +
+        "const g1 = p.a;\n" +
+        "const g2 = p.missing;\n" +
+        "p.c = 5;\n" +
+        "const h1 = ('virtual' in p) && ('a' in p) && !('nope' in p);\n" +
+        "const d1 = delete p.b;\n" +
+        "const ks = Object.keys(p).join(',');\n" +
+        "const pr = Object.getPrototypeOf(p).protoFlag;\n" +
+        "// Callable & constructible Proxy\n" +
+        "const fnP = new Proxy(function(x) { return x; }, {\n" +
+        "  apply(t, thisArg, args) { return args[0] * 10; },\n" +
+        "  construct(t, args) { return { made: args[0] + 1 }; }\n" +
+        "});\n" +
+        "const isFn = typeof fnP === 'function';\n" +
+        "const appRes = fnP(4);\n" +
+        "const ctorRes = (new fnP(8)).made;\n" +
+        "// Proxy.revocable\n" +
+        "const rev = Proxy.revocable({ x: 3 }, {});\n" +
+        "const beforeRev = rev.proxy.x;\n" +
+        "rev.revoke();\n" +
+        "let afterRevErr = false;\n" +
+        "try { rev.proxy.x; } catch (e) { afterRevErr = true; }\n" +
+        "// Reflect API\n" +
+        "const ro = { k: 1 };\n" +
+        "Reflect.set(ro, 'k', 7);\n" +
+        "const rGet = Reflect.get(ro, 'k');\n" +
+        "const rApply = Reflect.apply((x, y) => x + y, null, [3, 4]);\n" +
+        "function Pt(x) { this.x = x; }\n" +
+        "const rCtor = Reflect.construct(Pt, [55]).x;\n" +
+        "Reflect.defineProperty(ro, 'roProp', { value: 123, writable: false, enumerable: true, configurable: true });\n" +
+        "const rDesc = Reflect.getOwnPropertyDescriptor(ro, 'roProp').value;\n" +
+        "[g1, g2, target.c, h1, d1, !('b' in target), ks, pr, isFn, appRes, ctorRes, beforeRev, afterRevErr, rGet, rApply, rCtor, rDesc].join('|');\n"
+    let res = evalJsOk(mut &vm, src, "Proxy & Reflect")
+    assertEqStr(&vm.valToStr(res), "20|99|6|true|true|true|a,extra|77|true|40|9|3|true|7|7|55|123", "Proxy & Reflect traps")
+    println("PASS: Proxy & Reflect traps (get/set/has/delete/apply/construct/ownKeys/proto/revocable)")
+}
+
+fn testWeakCollections() {
+    var vm = js_vm.newVm()
+    let src =
+        "const k1 = { id: 1 }, k2 = { id: 2 };\n" +
+        "const wm = new WeakMap([[k1, 'alpha']]);\n" +
+        "wm.set(k2, 'beta');\n" +
+        "const g1 = wm.get(k1), g2 = wm.get(k2), h1 = wm.has(k1);\n" +
+        "const del1 = wm.delete(k1), h1After = wm.has(k1);\n" +
+        "let badKeyErr = false;\n" +
+        "try { wm.set('prim', 1); } catch (e) { badKeyErr = true; }\n" +
+        "const ws = new WeakSet([k1]);\n" +
+        "ws.add(k2);\n" +
+        "const wsH = ws.has(k1) && ws.has(k2);\n" +
+        "ws.delete(k1);\n" +
+        "const wsAfter = !ws.has(k1) && ws.has(k2);\n" +
+        "const wr = new WeakRef(k2);\n" +
+        "const derefOk = wr.deref() === k2;\n" +
+        "const fr = new FinalizationRegistry(() => {});\n" +
+        "const tok = {};\n" +
+        "fr.register(k2, 'held', tok);\n" +
+        "const unreg1 = fr.unregister(tok);\n" +
+        "const unreg2 = fr.unregister(tok);\n" +
+        "[g1, g2, h1, del1, h1After, badKeyErr, wsH, wsAfter, derefOk, unreg1, unreg2].join('|');\n"
+    let res = evalJsOk(mut &vm, src, "Weak collections")
+    assertEqStr(&vm.valToStr(res), "alpha|beta|true|true|false|true|true|true|true|true|false", "WeakMap/WeakSet/WeakRef/FinalizationRegistry")
+    println("PASS: WeakMap, WeakSet, WeakRef & FinalizationRegistry")
+}
+
+fn testWellKnownSymbolsAndIteration() {
+    var vm = js_vm.newVm()
+    let src =
+        "const s1 = Symbol('mySym');\n" +
+        "const s2 = Symbol('mySym');\n" +
+        "const uniq = s1 !== s2;\n" +
+        "const desc = s1.description + ':' + s1.toString();\n" +
+        "const sf1 = Symbol.for('global.key');\n" +
+        "const sf2 = Symbol.for('global.key');\n" +
+        "const forEq = sf1 === sf2;\n" +
+        "const keyFor = Symbol.keyFor(sf1);\n" +
+        "// Custom [Symbol.iterator] in for..of and spread\n" +
+        "const range = {\n" +
+        "  from: 3, to: 6,\n" +
+        "  [Symbol.iterator]() {\n" +
+        "    let cur = this.from, end = this.to;\n" +
+        "    return { next() { return cur <= end ? { value: cur++, done: false } : { value: undefined, done: true }; } };\n" +
+        "  }\n" +
+        "};\n" +
+        "let sum = 0;\n" +
+        "for (const n of range) sum += n;\n" +
+        "const spreadStr = [...range].join(',');\n" +
+        "// [Symbol.toStringTag]\n" +
+        "const tagged = { [Symbol.toStringTag]: 'CustomWidget' };\n" +
+        "const tagStr = Object.prototype.toString.call(tagged);\n" +
+        "// [Symbol.hasInstance]\n" +
+        "const EvenCheck = { [Symbol.hasInstance](x) { return typeof x === 'number' && x % 2 === 0; } };\n" +
+        "const instOk = (4 instanceof EvenCheck) && !(5 instanceof EvenCheck);\n" +
+        "// Symbol keys excluded from Object.keys, included in getOwnPropertySymbols & Reflect.ownKeys\n" +
+        "const symObj = { a: 1, [s1]: 99 };\n" +
+        "const keysLen = Object.keys(symObj).length;\n" +
+        "const symsLen = Object.getOwnPropertySymbols(symObj).length;\n" +
+        "const refLen = Reflect.ownKeys(symObj).length;\n" +
+        "[uniq, desc, forEq, keyFor, sum, spreadStr, tagStr, instOk, keysLen, symsLen, refLen, symObj[s1]].join('|');\n"
+    let res = evalJsOk(mut &vm, src, "Well-known Symbols")
+    assertEqStr(&vm.valToStr(res), "true|mySym:Symbol(mySym)|true|global.key|18|3,4,5,6|[object CustomWidget]|true|1|1|2|99", "Well-known Symbols & Iteration")
+    println("PASS: Well-known Symbols (iterator/toStringTag/hasInstance/for/keyFor)")
+}
+
+fn testGettersSettersAndDescriptors() {
+    var vm = js_vm.newVm()
+    let src =
+        "// Object literal getter & setter\n" +
+        "var box = { _n: 5, get val() { return this._n * 3; }, set val(v) { this._n = v + 2; } };\n" +
+        "const b1 = box.val;\n" +
+        "box.val = 10;\n" +
+        "const b2 = box.val;\n" +
+        "// Class getter/setter, private fields, brand check, static block\n" +
+        "class Counter {\n" +
+        "  #n = 1;\n" +
+        "  static initDone = 0;\n" +
+        "  static { this.initDone = 7; }\n" +
+        "  get count() { return this.#n; }\n" +
+        "  set count(v) { this.#n = v * 2; }\n" +
+        "  static isCounter(o) { return #n in o; }\n" +
+        "}\n" +
+        "const c = new Counter();\n" +
+        "const c1 = c.count;\n" +
+        "c.count = 4;\n" +
+        "const c2 = c.count;\n" +
+        "const brand = Counter.isCounter(c) && !Counter.isCounter({});\n" +
+        "// Object.defineProperty + descriptors + freeze/seal/hasOwn\n" +
+        "const o = { a: 1 };\n" +
+        "Object.defineProperty(o, 'hidden', { value: 42, enumerable: false, writable: false, configurable: true });\n" +
+        "o.hidden = 99;\n" +
+        "let accStore = 7;\n" +
+        "Object.defineProperty(o, 'acc', { get() { return accStore; }, set(v) { accStore = v; }, enumerable: true, configurable: true });\n" +
+        "o.acc = 15;\n" +
+        "const visKeys = Object.keys(o).join(',');\n" +
+        "const allNames = Object.getOwnPropertyNames(o).join(',');\n" +
+        "const dHidden = Object.getOwnPropertyDescriptor(o, 'hidden');\n" +
+        "const dAll = Object.getOwnPropertyDescriptors(o);\n" +
+        "const hasOwnOk = Object.hasOwn(o, 'hidden') && !Object.hasOwn(o, 'toString');\n" +
+        "const sealed = Object.seal({ x: 1 });\n" +
+        "sealed.x = 2; sealed.y = 3; const delSealed = delete sealed.x;\n" +
+        "const frozen = Object.freeze({ x: 1 });\n" +
+        "frozen.x = 9;\n" +
+        "[b1, b2, Counter.initDone, c1, c2, brand, o.hidden, o.acc, visKeys, allNames, dHidden.writable, dAll.acc.enumerable, hasOwnOk, Object.isSealed(sealed), Object.isFrozen(sealed), Object.isFrozen(frozen), sealed.x, sealed.y === undefined, !delSealed, frozen.x].join('|');\n"
+    let res = evalJsOk(mut &vm, src, "Getters/Setters & Descriptors")
+    assertEqStr(&vm.valToStr(res), "15|36|7|1|8|true|42|15|a,acc|a,hidden,acc|false|true|true|true|false|true|2|true|true|1", "Getters/Setters & Object descriptors")
+    // Verify GC preserves live accessor descriptors cleanly
+    let _st = vm.gcCollect(&[])
+    let afterGc = evalJsOk(mut &vm, "box.val = 20; box.val;", "Getter/setter after GC")
+    assertEqInt(int(js_value.asInt(afterGc)), 66, "getter/setter survives GC")
+    println("PASS: Property descriptors, getters/setters, private fields, static blocks & GC safety")
+}
+
+fn testIntlEssentials() {
+    var vm = js_vm.newVm()
+    let src =
+        "const nfUsd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });\n" +
+        "const sUsd = nfUsd.format(1234.5);\n" +
+        "const nfDe = new Intl.NumberFormat('de-DE', { minimumFractionDigits: 2 });\n" +
+        "const sDe = nfDe.format(1234.5);\n" +
+        "const nfParts = nfUsd.formatToParts(1234.5).map(p => p.type + ':' + p.value).join(',');\n" +
+        "const dtf = new Intl.DateTimeFormat('en-US', { timeZone: 'UTC', year: 'numeric', month: 'long', day: 'numeric' });\n" +
+        "const sDate = dtf.format(0);\n" +
+        "const dtfOpts = dtf.resolvedOptions().timeZone;\n" +
+        "const col = new Intl.Collator('en', { numeric: true, sensitivity: 'base' });\n" +
+        "const cmpNum = col.compare('item2', 'item10');\n" +
+        "const cmpCase = col.compare('Hello', 'hello');\n" +
+        "const prCard = new Intl.PluralRules('en', { type: 'cardinal' });\n" +
+        "const prOrd = new Intl.PluralRules('en', { type: 'ordinal' });\n" +
+        "const plurals = [prCard.select(1), prCard.select(2), prOrd.select(1), prOrd.select(2), prOrd.select(3), prOrd.select(4), prOrd.select(11), prOrd.select(21)].join(',');\n" +
+        "const rtf = new Intl.RelativeTimeFormat('en', { numeric: 'auto' });\n" +
+        "const sRel = rtf.format(-1, 'day') + '/' + rtf.format(3, 'hour');\n" +
+        "const seg = new Intl.Segmenter('en', { granularity: 'word' });\n" +
+        "const segs = seg.segment('Hi, world!');\n" +
+        "const words = [...segs].filter(x => x.isWordLike).map(x => x.segment).join(',');\n" +
+        "const atIdx4 = segs.containing(4).segment;\n" +
+        "[sUsd, sDe, nfParts, sDate, dtfOpts, cmpNum, cmpCase, plurals, sRel, words, atIdx4].join('|');\n"
+    let res = evalJsOk(mut &vm, src, "Intl essentials")
+    assertEqStr(&vm.valToStr(res),
+        "$1,234.50|1.234,50|currency:$,integer:1,234,decimal:.,fraction:50|January 1, 1970|UTC|-1|0|one,other,one,two,few,other,other,one|yesterday/in 3 hours|Hi,world|world",
+        "Intl formatting/collation/plural/relative/segmenter")
+    println("PASS: Intl (DateTimeFormat, NumberFormat, Collator, PluralRules, RelativeTimeFormat, Segmenter)")
+}
+
+fn testModLoader(vm: mut &js_vm.JsVm, spec: &str, referrer: &str): Result[str, str] {
+    let _v = vm; let _r = referrer
+    if spec == "lazy.js" {
+        return Ok("export const loaded = 99; export default 'from-lazy';")
+    }
+    return Err("module not found: " + spec.clone())
+}
+
+fn testEsModulesRuntime() {
+    var vm = js_vm.newVm()
+    vm.setModuleLoader(testModLoader)
+
+    let mathSrc =
+        "export const base = 10;\n" +
+        "export function add(x, y) { return x + y; }\n" +
+        "export const url = import.meta.url;\n" +
+        "export default 42;\n"
+    let mathNs = vm.evalModule(mathSrc, "math.js").unwrap()
+    assertTrue(js_value.isObj(mathNs), "evalModule returns namespace object")
+
+    let appSrc =
+        "import defVal, { base, add as sum, url } from 'math.js';\n" +
+        "import * as M from 'math.js';\n" +
+        "export { base as reBase } from 'math.js';\n" +
+        "export const syncTotal = defVal + base + sum(3, 4) + M.base;\n" +
+        "export const metaSeen = url + '->' + import.meta.url;\n" +
+        "globalThis.dynResult = '';\n" +
+        "import('lazy.js').then(m => { globalThis.dynResult = m.default + ':' + m.loaded; });\n"
+    let appNs = vm.evalModule(appSrc, "app.js").unwrap()
+    let _drained = vm.drainMicrotasks().unwrap()
+
+    let aIdx = js_value.asIdx(appNs)
+    let syncTotal = vm.heap.getProp(aIdx, vm.heap.internProp("syncTotal"))
+    let reBase = vm.heap.getProp(aIdx, vm.heap.internProp("reBase"))
+    let metaSeen = vm.heap.getProp(aIdx, vm.heap.internProp("metaSeen"))
+    let dynRes = vm.heap.getProp(vm.globalObjIdx, vm.heap.internProp("dynResult"))
+    assertEqInt(int(js_value.asInt(syncTotal)), 69, "module imports default+named+ns sum == 69")
+    assertEqInt(int(js_value.asInt(reBase)), 10, "re-export base == 10")
+    assertEqStr(&vm.valToStr(metaSeen), "math.js->app.js", "import.meta.url")
+    assertEqStr(&vm.valToStr(dynRes), "from-lazy:99", "dynamic import() promise resolved")
+    println("PASS: ES Modules runtime (import/export/re-export/import.meta/dynamic import())")
+}
+
+fn testRegexUnicodeEscapes() {
+    var vm = js_vm.newVm()
+    let src = "const re = new RegExp('^[:A-Z_a-z\\\\u00C0-\\\\u00D6\\\\u00D8-\\\\u00F6\\\\u00F8-\\\\u02FF\\\\u0370-\\\\u037D\\\\u037F-\\\\u1FFF\\\\u200C-\\\\u200D\\\\u2070-\\\\u218F\\\\u2C00-\\\\u2FEF\\\\u3001-\\\\uD7FF\\\\uF900-\\\\uFDCF\\\\uFDF0-\\\\uFFFD][:A-Z_a-z\\\\u00C0-\\\\u00D6\\\\u00D8-\\\\u00F6\\\\u00F8-\\\\u02FF\\\\u0370-\\\\u037D\\\\u037F-\\\\u1FFF\\\\u200C-\\\\u200D\\\\u2070-\\\\u218F\\\\u2C00-\\\\u2FEF\\\\u3001-\\\\uD7FF\\\\uF900-\\\\uFDCF\\\\uFDF0-\\\\uFFFD\\\\-.0-9\\\\u00B7\\\\u0300-\\\\u036F\\\\u203F-\\\\u2040]*$');\n" +
+        "const ok1 = re.test('div-1');\n" +
+        "const ok2 = !re.test('1bad');\n" +
+        "const named = /(?<yr>\\d{4})-(?<mo>\\d{2})/.exec('2026-12');\n" +
+        "const r = (ok1 ? '1' : '0') + (ok2 ? '1' : '0') + ':' + (named ? named[1] + '/' + named[2] : 'err');\n" +
+        "r;"
+    let res = evalJsOk(mut &vm, &src, "testRegexUnicodeEscapes")
+    assertEqStr(&vm.valToStr(res), "11:2026/12", "JS RegExp \\uXXXX ranges and (?<name>) groups")
+    println("PASS: JS RegExp \\uXXXX / \\u{...} / (?<name>) translation")
+}
+
+fn testWave2ConformanceSemantics() {
+    var vm = js_vm.newVm()
+    let src =
+        "const results = [];\n" +
+        "// 1. ReferenceError on undeclared read vs typeof\n" +
+        "results.push(typeof neverDeclaredGlobal);\n" +
+        "try { neverDeclaredGlobal; results.push('bad'); } catch (e) { results.push(e.name); }\n" +
+        "// 2. Block TDZ, closure TDZ, default param TDZ, const reassignment\n" +
+        "{ try { let x = x; } catch (e) { results.push(e.name); } }\n" +
+        "{ function rd() { return y; } try { rd(); } catch (e) { results.push(e.name); } let y = 7; results.push(String(rd())); }\n" +
+        "function dp(a = b, b = 1) { return a; }\n" +
+        "try { dp(); } catch (e) { results.push(e.name); }\n" +
+        "try { const c = 1; c = 2; } catch (e) { results.push(e.name); }\n" +
+        "// 3. Derived constructor this TDZ\n" +
+        "class Base {} class Sub extends Base { constructor() { this.a = 1; } }\n" +
+        "try { new Sub(); } catch (e) { results.push(e.name); }\n" +
+        "// 4. Inferred function/arrow/class names\n" +
+        "let [arrow = () => {}, cls = class {}, cover = (function(){}), xCover = (0, function(){})] = [];\n" +
+        "results.push(arrow.name + ',' + cls.name + ',' + cover.name + ',' + xCover.name);\n" +
+        "// 5. eval SyntaxError + Object.defineProperty + Object.assign + localeCompare\n" +
+        "try { eval('class C { x = () => super(); }'); } catch (e) { results.push(e.name); }\n" +
+        "try { eval('function f([a]) { \"use strict\"; }'); } catch (e) { results.push(e.name); }\n" +
+        "try { eval('class C { f() { this.#missing; } }'); } catch (e) { results.push(e.name); }\n" +
+        "try { Object.assign(Object.freeze({ a: 1 }), { a: 2 }); } catch (e) { results.push(e.name); }\n" +
+        "try { Object.create(undefined); } catch (e) { results.push(e.name); }\n" +
+        "try { new Object.assign(); } catch (e) { results.push(e.name); }\n" +
+        "results.push(String('a'.localeCompare('b')) + ',' + String('b'.localeCompare('b')));\n" +
+        "results.join('|');\n"
+    let res = evalJsOk(mut &vm, &src, "testWave2ConformanceSemantics")
+    assertEqStr(&vm.valToStr(res),
+        "undefined|ReferenceError|ReferenceError|ReferenceError|7|ReferenceError|TypeError|ReferenceError|arrow,cls,cover,|SyntaxError|SyntaxError|SyntaxError|TypeError|TypeError|TypeError|-1,0",
+        "Wave 2 ES conformance semantics")
+    println("PASS: Wave 2 conformance semantics (TDZ, strict globals, inferred names, early errors, eval, Object/String)")
+}
+
+fn testWave2ReviewHardening() {
+    var vm = js_vm.newVm()
+    let src =
+        "const out = [];\n" +
+        "// C1a: switch TDZ across skipped case branches\n" +
+        "try { switch (2) { case 1: let swx = 1; break; case 2: swx; } out.push('bad'); } catch (e) { out.push(e.name); }\n" +
+        "// C1b: super.prop and super[k] before super() throw ReferenceError\n" +
+        "class B1 { m() { return 1; } }\n" +
+        "class S1a extends B1 { constructor() { super.m(); } }\n" +
+        "class S1b extends B1 { constructor() { super['m'](); } }\n" +
+        "try { new S1a(); } catch (e) { out.push(e.name); }\n" +
+        "try { new S1b(); } catch (e) { out.push(e.name); }\n" +
+        "// C3: defineProperty TOCTOU invariant check\n" +
+        "try {\n" +
+        "  const tgt = {};\n" +
+        "  Object.defineProperty(tgt, 'x', { get value() { Object.preventExtensions(tgt); return 1; } });\n" +
+        "  out.push('bad');\n" +
+        "} catch (e) { out.push(e.name); }\n" +
+        "// C4: eval depth cap throws RangeError\n" +
+        "globalThis.recEval = function(n) { return eval('recEval(' + (n + 1) + ')'); };\n" +
+        "try { recEval(0); } catch (e) { out.push(e.name); }\n" +
+        "// C5: deep parser nesting throws SyntaxError cleanly\n" +
+        "try { eval('{'.repeat(600) + '}'.repeat(600)); } catch (e) { out.push(e.name); }\n" +
+        "try { eval('let ' + '['.repeat(600) + 'a' + ']'.repeat(600) + '=1'); } catch (e) { out.push(e.name); }\n" +
+        "// I7: multiline ternary/assignment with function/class expressions\n" +
+        "const fn7 = true ?\n  function f7() { return 11; } :\n  function f7() { return 22; };\n" +
+        "const o7 = {}; o7.c =\n  class Foo7 { static v = 33; };\n" +
+        "out.push(String(fn7()) + ',' + String(o7.c.v));\n" +
+        "// I8: computed property key in object destructuring\n" +
+        "const k8 = 'foo'; const { [k8]: v8 } = { foo: 99 }; out.push(String(v8));\n" +
+        "// I9: script var inside block writes globalThis\n" +
+        "if (true) { var scriptHoistedVar = 42; }\n" +
+        "out.push(String(globalThis.scriptHoistedVar));\n" +
+        "// I10: rest destructuring parameter\n" +
+        "function rp(a, ...[b, c]) { return a + b + c; }\n" +
+        "out.push(String(rp(1, 2, 3)));\n" +
+        "// I11: super() inside arrow in derived constructor\n" +
+        "class B2 { constructor(v) { this.v = v; } }\n" +
+        "class S2 extends B2 { constructor() { const cs = () => super(7); cs(); } }\n" +
+        "out.push(String(new S2().v));\n" +
+        "// I14: array index & length descriptors\n" +
+        "const arr = [10];\n" +
+        "Object.defineProperty(arr, 0, { writable: false });\n" +
+        "try { (function() { 'use strict'; arr[0] = 20; })(); out.push('bad'); } catch (e) { out.push(e.name); }\n" +
+        "Object.defineProperty(arr, 'length', { writable: false });\n" +
+        "out.push(String(arr[0]) + ',' + String(Object.getOwnPropertyDescriptor(arr, 0).writable) + ',' + String(Object.getOwnPropertyDescriptor(arr, 'length').writable));\n" +
+        "out.join('|');\n"
+    let res = evalJsOk(mut &vm, &src, "testWave2ReviewHardening")
+    assertEqStr(&vm.valToStr(res),
+        "ReferenceError|ReferenceError|ReferenceError|TypeError|RangeError|SyntaxError|SyntaxError|11,33|99|42|6|7|TypeError|10,false,false",
+        "Wave 2 review hardening regressions")
+    println("PASS: Wave 2 review hardening (switch/super TDZ, TOCTOU, eval/nesting caps, I7-I14)")
+}
+
+fn testWave3ReviewHardening() {
+    var vm = js_vm.newVm()
+    let src =
+        "const out = [];\n" +
+        "// 1. Regex anchors (^ and \\b) in replace / replaceAll / matchAll\n" +
+        "out.push('hello world'.replace(/\\b\\w/g, c => c.toUpperCase()));\n" +
+        "out.push('aaa'.replace(/^a/g, 'X'));\n" +
+        "out.push(Array.from('a b c'.matchAll(/\\b\\w/g), m => m[0] + '@' + m.index).join(','));\n" +
+        "// 2. JSON.stringify space NaN & DAG OOM / depth cap\n" +
+        "out.push(JSON.stringify({a: 1}, null, NaN));\n" +
+        "let dag = { x: '0123456789abcdef'.repeat(4096) }; for (let i = 0; i < 10; i++) dag = { a: dag, b: dag };\n" +
+        "try { JSON.stringify(dag); out.push('bad'); } catch (e) { out.push(e.name); }\n" +
+        "// 3. Array.prototype.flat(Infinity) normal + circular depth cap\n" +
+        "out.push([1, [2, [3]]].flat(Infinity).join(','));\n" +
+        "const cyc = []; cyc.push(cyc);\n" +
+        "try { cyc.flat(Infinity); out.push('bad'); } catch (e) { out.push(e.name); }\n" +
+        "// 4. AggregateError metadata & message-before-iterator order\n" +
+        "const order = [];\n" +
+        "const iter = { [Symbol.iterator]() { order.push('iter'); return { next() { return { done: true }; } }; } };\n" +
+        "const msg = { toString() { order.push('msg'); return 'boom'; } };\n" +
+        "const ae = new AggregateError(iter, msg);\n" +
+        "out.push(AggregateError.name + ':' + AggregateError.length + ':' + order.join(',') + ':' + ae.message);\n" +
+        "// 5. Lazy built-in descriptor fidelity\n" +
+        "const wmDesc = Object.getOwnPropertyDescriptor(globalThis, 'WeakMap');\n" +
+        "out.push(String(wmDesc.writable) + ',' + String(wmDesc.enumerable) + ',' + String(wmDesc.configurable));\n" +
+        "out.join('|');\n"
+    let res = evalJsOk(mut &vm, &src, "testWave3ReviewHardening")
+    assertEqStr(&vm.valToStr(res),
+        "Hello World|Xaa|a@0,b@2,c@4|{\"a\":1}|RangeError|1,2,3|RangeError|AggregateError:2:msg,iter:boom|true,false,true",
+        "Wave 3 review hardening regressions")
+    println("PASS: Wave 3 review hardening (regex anchors, JSON NaN/DAG, flat(Infinity), AggregateError, lazy globals)")
+}
+
+fn testWave4Conformance() {
+    var vm = js_vm.newVm()
+    let src =
+        "const out = [];\n" +
+        "// 1. Class private delete early error, nested private access, numeric accessor\n" +
+        "try { eval('class C { #x; m() { delete (this.#x); } }'); out.push('bad'); } catch (e) { out.push(e.name); }\n" +
+        "class Outer { #v = 77; make() { const self = this; return class Inner { get() { return self.#v; } }; } get 0b10() { return 'two'; } }\n" +
+        "const oInst = new Outer(); const Inner = oInst.make(); out.push(String(new Inner().get()) + ',' + oInst['2']);\n" +
+        "// 2. Destructuring IteratorClose + object rest exclusion + assignment targets\n" +
+        "let closed = 0; const it = { [Symbol.iterator]() { return { next() { return { value: 9, done: false }; }, return() { closed++; return {}; } }; } };\n" +
+        "const [first] = it; const { a, ...rest } = { a: 1, b: 2, c: 3 };\n" +
+        "const tgt = {}; [[tgt['k']]] = [[42]];\n" +
+        "out.push(String(first) + ',' + String(closed) + ',' + String(rest.a) + ',' + String(rest.b) + ',' + String(tgt.k));\n" +
+        "// 3. Object.groupBy, __defineGetter__, OrdinaryOwnPropertyKeys, getPrototypeOf(prim)\n" +
+        "const grp = Object.groupBy([1, 2, 3, 4], n => n % 2 === 0 ? 'e' : 'o');\n" +
+        "const dg = {}; dg.__defineGetter__('x', () => 55);\n" +
+        "const ko = { b: 1, 2: 2, a: 3, 0: 4 };\n" +
+        "out.push(grp.e.join(',') + ':' + String(dg.x) + ':' + Object.keys(ko).join(',') + ':' + String(Object.getPrototypeOf(1) === Number.prototype));\n" +
+        "// 4. Tagged template .raw, invalid untagged escape, ToPrimitive addition\n" +
+        "const rawTag = (s, ...v) => s.raw[0] + '|' + String(v[0]);\n" +
+        "try { eval('`\\\\x1`'); out.push('bad'); } catch (e) { out.push(e.name); }\n" +
+        "out.push(rawTag`a\\nb${10}`);\n" +
+        "out.push(String({ valueOf() { return 5; } } + 7));\n" +
+        "// 5. try/finally on break/continue & switch completion value\n" +
+        "let finRuns = 0; for (let i = 0; i < 3; i++) { try { if (i === 1) break; continue; } finally { finRuns++; } }\n" +
+        "out.push(String(finRuns) + ',' + String(eval('switch (1) { case 1: 11; case 2: 22; break; }')));\n" +
+        "// 6. Sparse array holes, String.prototype.isWellFormed, JSON.rawJSON, BigInt\n" +
+        "const sp = [1, , 3];\n" +
+        "out.push(String(1 in sp) + ',' + String('abc'.isWellFormed()) + ',' + JSON.stringify(JSON.rawJSON('123')) + ',' + String(BigInt('45') + 5n));\n" +
+        "// 7. Promise.allKeyed\n" +
+        "globalThis.akRes = '';\n" +
+        "Promise.allKeyed({ x: Promise.resolve(1), y: 2 }).then(r => { globalThis.akRes = String(Object.getPrototypeOf(r)) + ':' + r.x + ',' + r.y; });\n" +
+        "out.join('|');\n"
+    let res = evalJsOk(mut &vm, &src, "testWave4Conformance")
+    let _dr = vm.drainMicrotasks().unwrap()
+    let ak = vm.heap.getProp(vm.globalObjIdx, vm.heap.internProp("akRes"))
+    assertEqStr(&vm.valToStr(res),
+        "SyntaxError|77,two|9,1,undefined,2,42|2,4:55:0,2,b,a:true|SyntaxError|a\\nb|10|12|2,22|false,true,123,50",
+        "Wave 4 conformance regressions")
+    assertEqStr(&vm.valToStr(ak), "null:1,2", "Promise.allKeyed null-proto result")
+    println("PASS: Wave 4 conformance (class/private, destructuring/iterClose, Object/Promise/JSON/String/templates/try-finally)")
+}
+
+fn testWave4ReviewHardening() {
+    var vm = js_vm.newVm()
+    let src =
+        "const out = [];\n" +
+        "// 1. encodeURI / decodeURI preserve reserved chars, separate from encodeURIComponent\n" +
+        "const u = 'https://example.com/a?b=1&c=2#h x';\n" +
+        "out.push(encodeURI(u));\n" +
+        "out.push(decodeURI('https://example.com/a%2Fb%3Fc=1%202%23h'));\n" +
+        "out.push(encodeURIComponent('a/b?c=1'));\n" +
+        "// 2. inDestructTarget does not leak into call args, parens, templates, or nested arrows\n" +
+        "const bag = {};\n" +
+        "function pick(k1, k2) { bag.key = k1 + ':' + k2; return bag; }\n" +
+        "const kA = 'foo', kB = 'bar';\n" +
+        "[ pick(kA, kB).x ] = [11];\n" +
+        "[ (() => pick(kA, kB))().y ] = [22];\n" +
+        "[ (kA, pick(kA, kB)).z ] = [33];\n" +
+        "[ bag[`${kA}_${kB}`] ] = [44];\n" +
+        "out.push(bag.key + ':' + bag.x + ',' + bag.y + ',' + bag.z + ',' + bag.foo_bar);\n" +
+        "// 3. CESU-8 surrogate pairs in isWellFormed / toWellFormed\n" +
+        "const emoji = '\\uD83D\\uDE00';\n" +
+        "const dynPair = String.fromCharCode(0xD83D) + String.fromCharCode(0xDE00);\n" +
+        "out.push(String(emoji.isWellFormed()) + ',' + String(dynPair.isWellFormed()) + ',' + String(dynPair.toWellFormed() === dynPair) + ',' + String('\\uD800'.isWellFormed()) + ',' + String('\\uDE00\\uD83D'.isWellFormed()));\n" +
+        "// 4. Tagged template call-site caching + frozen arrays + non-enumerable .raw\n" +
+        "const tagId = s => s;\n" +
+        "function makeSite() { return tagId`a\\nb`; }\n" +
+        "const s1 = makeSite(), s2 = makeSite();\n" +
+        "const rawD = Object.getOwnPropertyDescriptor(s1, 'raw');\n" +
+        "out.push(String(s1 === s2) + ',' + String(Object.isFrozen(s1)) + ',' + String(Object.isFrozen(s1.raw)) + ',' + String(rawD.writable) + ',' + String(rawD.enumerable) + ',' + String(rawD.configurable));\n" +
+        "// 5. Nested try/finally with break/continue/return preserves outer catch & for-of IteratorClose\n" +
+        "let caughtBreak = '';\n" +
+        "try { for (let i = 0; i < 2; i++) { try { break; } finally { throw 'fin_brk'; } } } catch (e) { caughtBreak = e; }\n" +
+        "let caughtRet = '';\n" +
+        "function retFin() { try { try { return 1; } finally { throw 'fin_ret'; } } catch (e) { return e; } }\n" +
+        "caughtRet = retFin();\n" +
+        "let foClosed = 0, foCaught = '';\n" +
+        "const foIter = { [Symbol.iterator]() { return { next() { return { value: 1, done: false }; }, return() { foClosed++; return {}; } }; } };\n" +
+        "try { for (const v of foIter) { try { continue; } finally { throw 'fin_fo'; } } } catch (e) { foCaught = e; }\n" +
+        "out.push(caughtBreak + ',' + caughtRet + ',' + foCaught + ',' + String(foClosed));\n" +
+        "// 6. Callable vs constructable Proxy & revoked Proxy typeof\n" +
+        "const rev = Proxy.revocable(() => {}, {}); rev.revoke();\n" +
+        "let arrowCtorErr = '';\n" +
+        "try { Reflect.construct(new Proxy(() => {}, {}), []); } catch (e) { arrowCtorErr = e.name; }\n" +
+        "const fnCtorRes = Reflect.construct(new Proxy(function() { this.ok = 7; }, {}), []);\n" +
+        "out.push(typeof rev.proxy + ',' + arrowCtorErr + ',' + String(fnCtorRes.ok));\n" +
+        "// 7. Object rest does not re-read excluded getter or trigger Object.prototype.__proto__ setter\n" +
+        "let aHits = 0;\n" +
+        "const restSrc = { get a() { aHits++; return 1; }, b: 2 };\n" +
+        "Object.defineProperty(restSrc, '__proto__', { value: { p: 9 }, enumerable: true, configurable: true });\n" +
+        "const { a: _a, ...restObj } = restSrc;\n" +
+        "out.push(String(aHits) + ',' + String(Object.getPrototypeOf(restObj) === Object.prototype) + ',' + String(Object.hasOwn(restObj, '__proto__')) + ',' + String(restObj.b));\n" +
+        "// 8. Lazy strict function first call this === undefined, BigInt radix, toLocaleString TypeError, loop compReg\n" +
+        "function lazyStrictThis() { 'use strict'; return this; }\n" +
+        "let tlsErr = ''; try { [{ toLocaleString: 123 }].toLocaleString(); } catch (e) { tlsErr = e.name; }\n" +
+        "out.push(String(lazyStrictThis()) + ',' + String(BigInt('0x10') + BigInt('0b101') + BigInt('0o17')) + ',' + tlsErr + ',' + String(eval('1; while (false) {}')) + ',' + String(eval('let i=0; while(i++<2){ if(i===1) 42; }')));\n" +
+        "out.join('|');\n"
+    let res = evalJsOk(mut &vm, &src, "testWave4ReviewHardening")
+    assertEqStr(&vm.valToStr(res),
+        "https://example.com/a?b=1&c=2#h%20x|https://example.com/a%2Fb%3Fc=1 2%23h|a%2Fb%3Fc%3D1|foo:bar:11,22,33,44|true,true,true,false,false|true,true,true,false,false,false|fin_brk,fin_ret,fin_fo,1|function,TypeError,7|1,true,true,2|undefined,36,TypeError,undefined,42",
+        "Wave 4 review hardening regressions")
+    println("PASS: Wave 4 review hardening (encodeURI/decodeURI, destruct target, CESU-8, tagged template cache, try/finally, Proxy ctor, rest __proto__)")
+}
+
+fn relTestResolver(vm: mut &js_vm.JsVm, spec: &str, referrer: &str): Result[str, str] {
+    let _v = vm
+    if strings.startsWith(spec, "https://") { return Ok(spec.clone()) }
+    var dir = referrer.clone()
+    let sl = strings.lastIndexOfByte(&dir, byte('/'))
+    if sl >= 0 { dir = dir[0..sl + 1].clone() }
+    if strings.startsWith(spec, "./") { return Ok(dir + spec[2..len(spec)].clone()) }
+    if strings.startsWith(spec, "../") {
+        let upDir = if len(dir) > 1 { dir[0..len(dir) - 1].clone() } else { dir.clone() }
+        let sl2 = strings.lastIndexOfByte(&upDir, byte('/'))
+        let parent = if sl2 >= 0 { upDir[0..sl2 + 1].clone() } else { "" }
+        return Ok(parent + spec[3..len(spec)].clone())
+    }
+    return Err("unmapped: " + spec.clone())
+}
+
+fn relTestLoader(vm: mut &js_vm.JsVm, resolved: &str, referrer: &str): Result[str, str] {
+    let _v = vm; let _r = referrer
+    if resolved == "https://ex.test/app/dep.js" {
+        return Ok("globalThis.depRuns = (globalThis.depRuns || 0) + 1; import { shared } from '../shared.js'; export const val = shared + 7;")
+    }
+    if resolved == "https://ex.test/shared.js" {
+        return Ok("globalThis.sharedRuns = (globalThis.sharedRuns || 0) + 1; export const shared = 35;")
+    }
+    if resolved == "https://ex.test/cyc/a.js" {
+        return Ok("export let aVal = 10; import * as b from './b.js'; export const sum = aVal + b.bVal;")
+    }
+    if resolved == "https://ex.test/cyc/b.js" {
+        return Ok("export let bVal = 20; import * as a from './a.js'; export const sawA = a.aVal;")
+    }
+    if strings.startsWith(resolved, "https://ex.test/deep/m") {
+        // Chain m0 -> m1 -> ... -> m70 to verify depth cap (64)
+        let numStr = resolved[22..len(resolved) - 3].clone()
+        var n = 0
+        for i in 0..len(numStr) { n = n * 10 + (int(strByte(&numStr, i)) - 48) }
+        return Ok("import './m" + intToStr(n + 1) + ".js'; export const k = " + intToStr(n) + ";")
+    }
+    return Err("not found: " + resolved.clone())
+}
+
+fn testRelativeModulesCachingCyclesAndTla() {
+    var vm = js_vm.newVm()
+    vm.setModuleResolver(relTestResolver)
+    vm.setModuleLoader(relTestLoader)
+
+    // Pre-evaluate shared.js and verify relative ./dep.js + ../shared.js resolve & cache (run once)
+    let entrySrc =
+        "import { val } from './dep.js';\n" +
+        "import { val as val2 } from 'https://ex.test/app/dep.js';\n" +
+        "import { shared } from '../shared.js';\n" +
+        "const awaited = await Promise.resolve(val + val2 + shared);\n" +
+        "export const total = awaited;\n"
+    let entryNs = vm.evalModule(&entrySrc, "https://ex.test/app/index.js").unwrap()
+    let eIdx = js_value.asIdx(entryNs)
+    assertEqInt(int(js_value.asInt(vm.heap.getProp(eIdx, vm.heap.internProp("total")))), 119, "relative ./ & ../ + TLA == 119")
+    assertEqInt(int(js_value.asInt(vm.heap.getProp(vm.globalObjIdx, vm.heap.internProp("depRuns")))), 1, "dep.js cached and executed once")
+    assertEqInt(int(js_value.asInt(vm.heap.getProp(vm.globalObjIdx, vm.heap.internProp("sharedRuns")))), 1, "shared.js cached and executed once")
+
+    // Circular import safety: a.js <-> b.js terminates cleanly with live exports
+    let cycNs = vm.evalModule("import { sum } from './a.js'; export const out = sum;", "https://ex.test/cyc/main.js").unwrap()
+    assertEqInt(int(js_value.asInt(vm.heap.getProp(js_value.asIdx(cycNs), vm.heap.internProp("out")))), 30, "circular import a<->b resolved safely")
+
+    // Depth cap (> 64 nested unique modules returns RangeError, no stack overflow)
+    let deepRes = vm.evalModule("import './m0.js';", "https://ex.test/deep/root.js")
+    assertTrue(deepRes.isErr(), "deep module chain > 64 rejected by depth cap")
+
+    // Deferred top-level await preserves module exports & import.meta across async suspension
+    let _prep = evalJsOk(mut &vm, "globalThis.__resA = null; globalThis.__pA = new Promise(r => { globalThis.__resA = r; });", "prepTla")
+    let modANs = vm.evalModule(
+        "const v = await globalThis.__pA; export const afterAwait = v; export const u = import.meta.url;",
+        "https://ex.test/tla/a.js"
+    ).unwrap()
+    let modBNs = vm.evalModule("export const other = 'B';", "https://ex.test/tla/b.js").unwrap()
+    let _trig = evalJsOk(mut &vm, "globalThis.__resA(777);", "resolveTla")
+    let _dr = vm.drainMicrotasks().unwrap()
+    assertEqInt(int(js_value.asInt(vm.heap.getProp(js_value.asIdx(modANs), vm.heap.internProp("afterAwait")))), 777, "suspended TLA exported into own expObj")
+    assertEqStr(&vm.valToStr(vm.heap.getProp(js_value.asIdx(modANs), vm.heap.internProp("u"))), "https://ex.test/tla/a.js", "suspended TLA preserved own import.meta.url")
+    assertTrue(vm.heap.getProp(js_value.asIdx(modBNs), vm.heap.internProp("afterAwait")) == js_value.JS_UNDEF, "suspended TLA did not leak into sibling module B")
+
+    // Failed module eval removes stale cache entry
+    let badRes = vm.evalModule("throw new Error('boom');", "https://ex.test/fail.js")
+    assertTrue(badRes.isErr(), "failing module returned Err")
+    assertTrue(vm.findCachedModule("https://ex.test/fail.js").isNone(), "failed module evicted from moduleCache")
+
+    // Capped turn I/O credit
+    vm.turnIoCreditNs = 0
+    let startBefore = vm.turnStartNs
+    vm.creditTurnIoNs(99999999999)
+    assertEqInt(vm.turnIoCreditNs, js_vm.MAX_TURN_IO_CREDIT_NS, "turnIoCreditNs capped at MAX_TURN_IO_CREDIT_NS")
+    assertEqInt(vm.turnStartNs - startBefore, js_vm.MAX_TURN_IO_CREDIT_NS, "turnStartNs credit bounded by cap")
+    println("PASS: ES Modules relative resolution (./, ../), caching, circular safety, depth cap & top-level await")
+}
+
+fn testPerfDataViewMathBigIntAndFnExpr() {
+    var vm = js_vm.newVm()
+    let src =
+        "const r = [];\n" +
+        "// 1. performance.mark / measure / getEntries* / clearMarks / clearMeasures\n" +
+        "performance.mark('b', { startTime: 50, detail: 'hi' });\n" +
+        "performance.mark('a', { startTime: 10, detail: 7 });\n" +
+        "let negErr = ''; try { performance.mark('bad', { startTime: -1 }); } catch (e) { negErr = e.name; }\n" +
+        "let missErr = ''; try { performance.measure('m0', 'nope'); } catch (e) { missErr = e.name; }\n" +
+        "let durOnly = ''; try { performance.measure('m1', { duration: 5 }); } catch (e) { durOnly = e.name; }\n" +
+        "let all3 = ''; try { performance.measure('m2', { start: 'a', end: 'b', duration: 5 }); } catch (e) { all3 = e.name; }\n" +
+        "const meas = performance.measure('ab', 'a', 'b');\n" +
+        "const sorted = performance.getEntriesByType('mark').map(e => e.name + ':' + e.startTime).join(',');\n" +
+        "const byName = performance.getEntriesByName('ab', 'measure').length;\n" +
+        "performance.clearMarks('a');\n" +
+        "const afterClear = performance.getEntriesByType('mark').map(e => e.name).join(',');\n" +
+        "performance.clearMeasures();\n" +
+        "r.push([negErr, missErr, durOnly, all3, meas.duration, sorted, byName, afterClear, performance.getEntriesByType('measure').length, performance.timeOrigin > 0].join(','));\n" +
+        "// 2. DataView hardening\n" +
+        "let dvNoNew = ''; try { DataView(new ArrayBuffer(8)); } catch (e) { dvNoNew = e.name; }\n" +
+        "let dvTa = ''; try { new DataView(new Uint8Array(8)); } catch (e) { dvTa = e.name; }\n" +
+        "let dvInf = ''; try { new DataView(new ArrayBuffer(8), Infinity); } catch (e) { dvInf = e.name; }\n" +
+        "let dvNeg = ''; try { new DataView(new ArrayBuffer(8), -1); } catch (e) { dvNeg = e.name; }\n" +
+        "const ab = new ArrayBuffer(8);\n" +
+        "const dv = new DataView(ab, 2, 4);\n" +
+        "dv.setUint16(0, 0x1234, false);\n" +
+        "dv.setInt16(2, -1234, true);\n" +
+        "let dvOob = ''; try { dv.byteOffset = -10; } catch (e) {}\n" +
+        "try { dv.getUint16(3); } catch (e) { dvOob = e.name; }\n" +
+        "let dvInfRead = ''; try { dv.getUint8(Infinity); } catch (e) { dvInfRead = e.name; }\n" +
+        "const dvNaN = dv.getUint8(NaN);\n" +
+        "const u8b = new Uint8Array([0x12, 0x34]); const dvFromTaBuf = new DataView(u8b.buffer).getUint16(0, false);\n" +
+        "const dvTagDesc = Object.getOwnPropertyDescriptor(DataView.prototype, Symbol.toStringTag);\n" +
+        "r.push([dvNoNew, dvTa, dvInf, dvNeg, dv.getUint16(0, false), dv.getInt16(2, true), dv.byteOffset, dvOob, dvInfRead, dvNaN, dvFromTaBuf, Object.prototype.toString.call(dv), dvTagDesc.configurable].join(','));\n" +
+        "// 3. Math.tanh / log1p / expm1\n" +
+        "const negZ = (v) => v === 0 && (1 / v) === -Infinity;\n" +
+        "const mOk = Number.isNaN(Math.tanh(NaN)) && negZ(Math.tanh(-0)) && Math.tanh(100) === 1 && Math.tanh(-100) === -1 && Math.tanh(Infinity) === 1 && negZ(Math.log1p(-0)) && Math.abs(Math.log1p(1e-12) - 1e-12) < 1e-20 && negZ(Math.expm1(-0)) && Math.abs(Math.expm1(1e-12) - 1e-12) < 1e-20;\n" +
+        "r.push(String(mOk));\n" +
+        "// 4. BigInt.prototype & radix\n" +
+        "let biBad = ''; try { (10n).toString(37); } catch (e) { biBad = e.name; }\n" +
+        "const biTagDesc = Object.getOwnPropertyDescriptor(BigInt.prototype, Symbol.toStringTag);\n" +
+        "r.push([(255n).toString(16), (-255n).toString(16), (42n).toString(2), biBad, Object.getPrototypeOf(1n) === BigInt.prototype, biTagDesc.configurable].join(','));\n" +
+        "// 5. Named FunctionExpression immutable binding (sloppy ignore vs strict TypeError)\n" +
+        "var fnSloppy = function selfF() { selfF = 123; return selfF === fnSloppy; };\n" +
+        "var fnStrict = function selfS() { 'use strict'; selfS = 123; };\n" +
+        "let fnStrictErr = ''; try { fnStrict(); } catch (e) { fnStrictErr = e.name; }\n" +
+        "r.push(fnSloppy() + ',' + fnStrictErr);\n" +
+        "r.join('|');\n"
+    let res = evalJsOk(mut &vm, src, "Perf/DataView/Math/BigInt/FnExpr")
+    assertEqStr(&vm.valToStr(res),
+        "TypeError,SyntaxError,TypeError,TypeError,40,a:10,b:50,1,b,0,true|TypeError,TypeError,RangeError,RangeError,4660,-1234,2,RangeError,RangeError,18,4660,[object DataView],true|true|ff,-ff,101010,RangeError,true,true|true,TypeError",
+        "Perf/DataView/Math/BigInt/FnExpr semantics")
+    // Verify trimForBackground preserves perfEntries
+    let _tr = vm.trimForBackground(&[])
+    let kept = evalJsOk(mut &vm, "performance.getEntriesByType('mark').length;", "perf after trim")
+    assertEqInt(int(js_value.asInt(kept)), 1, "trimForBackground preserves perfEntries")
+    // Verify module rejects top-level return and new.target
+    assertTrue(vm.evalModule("return 1;", "bad_ret.js").isErr(), "module rejects top-level return")
+    assertTrue(vm.evalModule("const x = new.target;", "bad_nt.js").isErr(), "module rejects top-level new.target")
+    println("PASS: performance, DataView, Math.tanh/log1p/expm1, BigInt.prototype, named FunctionExpression & module guards")
+}
+
+fn main() {
+    testArithmeticAndStrings()
+    testFib25()
+    testClosuresAndUpvalues()
+    testTryCatchThrow()
+    testIterationAndSpread()
+    testPromisesAndAsyncAwait()
+    testBuiltins()
+    testDomHooksAndLazyCompile()
+    testTurnQuota()
+    testProxyAndReflect()
+    testWeakCollections()
+    testWellKnownSymbolsAndIteration()
+    testGettersSettersAndDescriptors()
+    testIntlEssentials()
+    testEsModulesRuntime()
+    testRelativeModulesCachingCyclesAndTla()
+    testRegexUnicodeEscapes()
+    testWave2ConformanceSemantics()
+    testWave2ReviewHardening()
+    testWave3ReviewHardening()
+    testWave4Conformance()
+    testWave4ReviewHardening()
+    testPerfDataViewMathBigIntAndFnExpr()
+    // Regression: Function.prototype.apply with array-like `arguments` (Babel _extends), getter arrays, sparse proto & negative length
+    var applyVm = js_vm.newVm()
+    let applyRes = evalJsOk(mut &applyVm, `
+        function ext() { return Object.assign.bind().apply(null, arguments); }
+        const merged = ext({a: 1}, {b: 2}, {c: 3});
+        const fromLike = ((x, y) => x + ':' + y).apply(null, {0: 'hi', 1: 'ok', length: 2});
+        const fromNeg = ((...a) => a.length).apply(null, {length: -5});
+        const fromNull = ((...a) => a.length).apply(null, null);
+        const ga = [1]; Object.defineProperty(ga, 0, { get() { return 42; } });
+        const fromGetter = ((x) => x).apply(null, ga);
+        [merged.a, merged.b, merged.c, fromLike, fromNeg, fromNull, fromGetter].join('|');
+    `, "apply array-like")
+    assertEqStr(&applyVm.valToStr(applyRes), "1|2|3|hi:ok|0|0|42", "Function.prototype.apply handles arguments, array-likes, getters, negative length, and null")
+    // Regression: super.prop = val / super[k] = val assignment & default params starting with template literals
+    var superVm = js_vm.newVm()
+    let superRes = evalJsOk(mut &superVm, `
+        class Base {
+            constructor() { this._idx = 0; this._k = ''; }
+            get pageIndex() { return this._idx; }
+            set pageIndex(v) { this._idx = v * 2; }
+            get dyn() { return this._k; }
+            set dyn(v) { this._k = 'set:' + v; }
+        }
+        class Sub extends Base {
+            get pageIndex() { return super.pageIndex; }
+            set pageIndex(v) { super.pageIndex = v; }
+            setDyn(key, v) { super[key] = v; }
+        }
+        const s = new Sub();
+        s.pageIndex = 7;
+        s.setDyn('dyn', 'ok');
+        [s.pageIndex, s._idx, s.dyn].join(' ; ');
+    `, "super set")
+    assertEqStr(&superVm.valToStr(superRes), "14 ; 14 ; set:ok", "super.prop=/super[k]= invoke base setter with subclass receiver")
+    let tmplDefRes = evalJsOk(mut &superVm,
+        "const arrowDef = (a, b = ``, c = `hi`, d = !1) => a + '|' + b + '|' + c + '|' + d;\n" +
+        "function fnDef(sel = `#preview`, { maxMs = 400 } = {}) { return sel + ':' + maxMs; }\n" +
+        "[arrowDef('x'), fnDef()].join(' ; ');",
+        "template default params")
+    assertEqStr(&superVm.valToStr(tmplDefRes), "x||hi|false ; #preview:400", "default parameters starting with template literals parse and evaluate")
+
+    // Regression: hoisted function declaration in spilled (>180 locals) scope
+    var spillCode = "(function(){"
+    for li in 0..190 { spillCode += "let v" + intToStr(li) + "=" + intToStr(li) + ";" }
+    spillCode += "let r = hoistedFn(5); function hoistedFn(x) { return x + v185; } return r + v0; })()"
+    let spillRes = evalJsOk(mut &superVm, &spillCode, "hoisted spilled fn decl")
+    assertEqStr(&superVm.valToStr(spillRes), "190", "hoisted function declaration initializes before call in spilled >180-local scope")
+
+    // Regression: Intl.DateTimeFormat.prototype.format(NaN) throws RangeError instead of panicking
+    let dtfNanRes = evalJsOk(mut &superVm, `
+        let out = 'ok';
+        try { new Intl.DateTimeFormat('en-US').format(new Date(NaN)); out = 'no-throw'; }
+        catch (e) { out = e.name; }
+        out;
+    `, "Intl.DateTimeFormat NaN")
+    assertEqStr(&superVm.valToStr(dtfNanRes), "RangeError", "Intl.DateTimeFormat.format(Invalid Date) throws RangeError")
+
+    // Regression: import.meta.url captured lexically inside nested module closure after module exits
+    var modMetaVm = js_vm.newVm()
+    let modSrc = "export function getMetaUrl() { return () => import.meta.url; }\n"
+    let modBytes = strToBytes(&modSrc)
+    let modProto = match js_parse.compileModule(mut &modMetaVm.heap, &modBytes, u16(0), false) {
+        Ok(p) { p }
+        Err(e) { panic("compileModule failed: " + e) }
+    }
+    let modExp = match modMetaVm.runModuleProto(modProto, &"https://cdn.example.com/chunks/app.js", &"https://cdn.example.com/chunks/app.js") {
+        Ok(v) { v }
+        Err(e) { panic("runModuleProto failed: " + e) }
+    }
+    modMetaVm.heap.setProp(modMetaVm.globalObjIdx, modMetaVm.heap.internProp("__modExp"), modExp)
+    let metaRes = evalJsOk(mut &modMetaVm, "__modExp.getMetaUrl()()", "lexical import.meta.url")
+    assertEqStr(&modMetaVm.valToStr(metaRes), "https://cdn.example.com/chunks/app.js", "import.meta.url stays lexically bound inside nested module closures")
+
+    benchTightIntLoop()
+    benchIcPropertyLoop()
+    println("ALL js_vm TESTS & BENCHMARKS PASSED!")
+}

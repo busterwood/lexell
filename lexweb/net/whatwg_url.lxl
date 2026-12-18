@@ -1,0 +1,1334 @@
+// whatwg_url: Spec-compliant WHATWG URL Standard parser & serializer for LexWeb.
+// Supports special schemes (http, https, ws, wss, ftp, file), non-special & opaque-path
+// schemes, relative URL resolution, userinfo, IPv4/IPv6 host normalization, default port
+// elision, dot-segment path resolution, percent-encoding sets, and tuple/opaque origins.
+
+import "strings"
+
+pub type ParsedUrl = record {
+    pub scheme:     str   // lowercase, without ':'
+    pub username:   str
+    pub password:   str
+    pub hasHost:    bool
+    pub hostname:   str
+    pub port:       int   // -1 if absent or default
+    pub opaquePath: bool
+    pub path:       str   // serialized pathname
+    pub hasQuery:   bool
+    pub query:      str   // without leading '?'
+    pub hasFrag:    bool
+    pub fragment:   str   // without leading '#'
+    pub href:       str
+    pub origin:     str
+}
+
+// ---------------------------------------------------------------- Character & Scheme Helpers
+
+fn isAsciiAlpha(b: byte): bool {
+    return (b >= byte('a') && b <= byte('z')) || (b >= byte('A') && b <= byte('Z'))
+}
+
+fn isAsciiDigit(b: byte): bool { return b >= byte('0') && b <= byte('9') }
+
+fn isAsciiHex(b: byte): bool {
+    return isAsciiDigit(b) || (b >= byte('a') && b <= byte('f')) || (b >= byte('A') && b <= byte('F'))
+}
+
+fn hexVal(b: byte): int {
+    if b >= byte('0') && b <= byte('9') { return int(b) - 48 }
+    if b >= byte('a') && b <= byte('f') { return int(b) - 87 }
+    if b >= byte('A') && b <= byte('F') { return int(b) - 55 }
+    return -1
+}
+
+fn isSchemeChar(b: byte): bool {
+    return isAsciiAlpha(b) || isAsciiDigit(b) || b == byte('+') || b == byte('-') || b == byte('.')
+}
+
+pub fn isSpecialScheme(s: &str): bool {
+    return s == "http" || s == "https" || s == "ws" || s == "wss" || s == "ftp" || s == "file"
+}
+
+pub fn defaultPortFor(s: &str): int {
+    if s == "http" || s == "ws" { return 80 }
+    if s == "https" || s == "wss" { return 443 }
+    if s == "ftp" { return 21 }
+    return -1
+}
+
+fn appendPctByte(out: mut &str, b: byte) {
+    let hex = "0123456789ABCDEF"
+    out.addByte(byte('%'))
+    out.addByte(strByte(hex, int(b >> 4)))
+    out.addByte(strByte(hex, int(b & byte(0x0F))))
+}
+
+// Encode sets per WHATWG URL Standard §1.3
+const ENC_C0: int = 0
+const ENC_FRAGMENT: int = 1
+const ENC_QUERY: int = 2
+const ENC_SPECIAL_QUERY: int = 3
+const ENC_PATH: int = 4
+const ENC_USERINFO: int = 5
+
+fn needsPercentEncode(b: byte, setKind: int): bool {
+    if b <= byte(0x1F) || b > byte(0x7E) { return true }
+    if setKind == ENC_C0 { return false }
+    if setKind == ENC_FRAGMENT {
+        return b == byte(' ') || b == byte('"') || b == byte('<') || b == byte('>') || b == byte('`')
+    }
+    if setKind == ENC_QUERY || setKind == ENC_SPECIAL_QUERY {
+        if b == byte(' ') || b == byte('"') || b == byte('#') || b == byte('<') || b == byte('>') { return true }
+        if setKind == ENC_SPECIAL_QUERY && b == byte('\'') { return true }
+        return false
+    }
+    if setKind == ENC_PATH {
+        return b == byte(' ') || b == byte('"') || b == byte('#') || b == byte('<') || b == byte('>') ||
+               b == byte('?') || b == byte('`') || b == byte('{') || b == byte('}')
+    }
+    // ENC_USERINFO
+    return b == byte(' ') || b == byte('"') || b == byte('#') || b == byte('<') || b == byte('>') ||
+           b == byte('?') || b == byte('`') || b == byte('{') || b == byte('}') ||
+           b == byte('/') || b == byte(':') || b == byte(';') || b == byte('=') || b == byte('@') ||
+           b == byte('[') || b == byte('\\') || b == byte(']') || b == byte('^') || b == byte('|')
+}
+
+fn percentEncodeStr(s: &str, setKind: int): str {
+    var out = ""
+    for i in 0..len(s) {
+        let b = strByte(s, i)
+        if needsPercentEncode(b, setKind) { appendPctByte(mut &out, b) }
+        else { out.addByte(b) }
+    }
+    return out
+}
+
+fn percentDecodeAscii(s: &str): str {
+    var out = ""
+    var i = 0
+    let n = len(s)
+    while i < n {
+        let b = strByte(s, i)
+        if b == byte('%') && i + 2 < n {
+            let hi = hexVal(strByte(s, i + 1))
+            let lo = hexVal(strByte(s, i + 2))
+            if hi >= 0 && lo >= 0 {
+                out.addByte(byte((hi << 4) | lo))
+                i += 3
+                continue
+            }
+        }
+        out.addByte(b)
+        i += 1
+    }
+    return out
+}
+
+/// Strip leading/trailing C0 controls & space, and remove all ASCII tab/LF/CR.
+fn preprocessInput(raw: &str): str {
+    let n = len(raw)
+    var s = 0
+    var e = n
+    while s < e && strByte(raw, s) <= byte(0x20) { s += 1 }
+    while e > s && strByte(raw, e - 1) <= byte(0x20) { e -= 1 }
+    var out = ""
+    for i in s..e {
+        let b = strByte(raw, i)
+        if b == byte('\t') || b == byte('\n') || b == byte('\r') { continue }
+        out.addByte(b)
+    }
+    return out
+}
+
+// ---------------------------------------------------------------- IPv4 & IPv6 Host Parsing
+
+fn parseIpv4Number(part: &str): Option[u64] {
+    if len(part) == 0 { return None }
+    var base = 10
+    var start = 0
+    if len(part) >= 2 && strByte(part, 0) == byte('0') && (strByte(part, 1) == byte('x') || strByte(part, 1) == byte('X')) {
+        base = 16
+        start = 2
+        if start == len(part) { return Some(u64(0)) }
+    } else if len(part) >= 2 && strByte(part, 0) == byte('0') {
+        base = 8
+        start = 1
+    }
+    var acc = u64(0)
+    for i in start..len(part) {
+        let b = strByte(part, i)
+        var d = -1
+        if base == 16 { d = hexVal(b) }
+        else if base == 8 { if b >= byte('0') && b <= byte('7') { d = int(b) - 48 } }
+        else { if isAsciiDigit(b) { d = int(b) - 48 } }
+        if d < 0 { return None }
+        if acc > u64(0xFFFFFFFF) { acc = u64(0x100000000) }
+        else { acc = acc * u64(base) + u64(d) }
+    }
+    return Some(acc)
+}
+
+fn endsInNumber(parts: &[&str]): bool {
+    if len(parts) == 0 { return false }
+    let last = parts[len(parts) - 1]
+    if len(last) == 0 { return false }
+    var allDigits = true
+    for i in 0..len(last) {
+        if !isAsciiDigit(strByte(last, i)) { allDigits = false; break }
+    }
+    if allDigits { return true }
+    return parseIpv4Number(last).isSome()
+}
+
+fn parseIpv4(host: &str): Result[Option[str], str] {
+    var parts = strings.split(host, ".")
+    if len(parts) == 0 { return Ok(None) }
+    if len(parts[len(parts) - 1]) == 0 {
+        if len(parts) > 1 { let _d = pop(mut &parts) }
+        else { return Ok(None) }
+    }
+    if !endsInNumber(&parts) { return Ok(None) }
+    if len(parts) > 4 { return Err("invalid IPv4 address: too many parts") }
+    var nums: []u64 = []
+    for i in 0..len(parts) {
+        match parseIpv4Number(parts[i]) {
+            Some(v) { append(mut &nums, v) }
+            None { return Err("invalid IPv4 number") }
+        }
+    }
+    for i in 0..(len(nums) - 1) {
+        if nums[i] > u64(255) { return Err("invalid IPv4 octet") }
+    }
+    let k = len(nums)
+    var limit = u64(1)
+    for _p in 0..(5 - k) { limit *= u64(256) }
+    if nums[k - 1] >= limit { return Err("invalid IPv4 value") }
+    var ipv4 = nums[k - 1]
+    for i in 0..(k - 1) {
+        var shift = u64(1)
+        for _p in 0..(3 - i) { shift *= u64(256) }
+        ipv4 += nums[i] * shift
+    }
+    let a = int((ipv4 >> 24) & u64(0xFF))
+    let b = int((ipv4 >> 16) & u64(0xFF))
+    let c = int((ipv4 >> 8) & u64(0xFF))
+    let d = int(ipv4 & u64(0xFF))
+    return Ok(Some(intToStr(a) + "." + intToStr(b) + "." + intToStr(c) + "." + intToStr(d)))
+}
+
+fn formatHexU16(v: int): str {
+    if v == 0 { return "0" }
+    let hex = "0123456789abcdef"
+    var digits: []byte = []
+    var x = v
+    while x > 0 {
+        append(mut &digits, strByte(hex, x & 0xF))
+        x = x >> 4
+    }
+    var out = ""
+    var i = len(digits) - 1
+    while i >= 0 { out.addByte(digits[i]); i -= 1 }
+    return out
+}
+
+fn parseIpv6(inner: &str): Result[str, str] {
+    var addr = array(8, 0)
+    var pieceIdx = 0
+    var compress = -1
+    var ptr = 0
+    let n = len(inner)
+    if n == 0 { return Err("empty IPv6") }
+    if strByte(inner, 0) == byte(':') {
+        if n < 2 || strByte(inner, 1) != byte(':') { return Err("invalid IPv6 leading colon") }
+        ptr = 2
+        pieceIdx = 1
+        compress = 1
+    }
+    while ptr < n {
+        if pieceIdx == 8 { return Err("IPv6 too many pieces") }
+        if strByte(inner, ptr) == byte(':') {
+            if compress >= 0 { return Err("IPv6 multiple ::") }
+            ptr += 1
+            pieceIdx += 1
+            compress = pieceIdx
+            continue
+        }
+        var val = 0
+        var digs = 0
+        while ptr < n && digs < 4 && isAsciiHex(strByte(inner, ptr)) {
+            val = val * 16 + hexVal(strByte(inner, ptr))
+            ptr += 1
+            digs += 1
+        }
+        if ptr < n && strByte(inner, ptr) == byte('.') {
+            if digs == 0 { return Err("IPv6 IPv4 invalid") }
+            ptr -= digs
+            if pieceIdx > 6 { return Err("IPv6 IPv4 overflow") }
+            var numsSeen = 0
+            while ptr < n {
+                var ipv4Piece = -1
+                if numsSeen > 0 {
+                    if strByte(inner, ptr) == byte('.') && numsSeen < 4 { ptr += 1 }
+                    else { return Err("IPv6 IPv4 sep") }
+                }
+                if ptr >= n || !isAsciiDigit(strByte(inner, ptr)) { return Err("IPv6 IPv4 digit") }
+                while ptr < n && isAsciiDigit(strByte(inner, ptr)) {
+                    let num = int(strByte(inner, ptr)) - 48
+                    if ipv4Piece < 0 { ipv4Piece = num }
+                    else if ipv4Piece == 0 { return Err("IPv6 IPv4 leading zero") }
+                    else { ipv4Piece = ipv4Piece * 10 + num }
+                    if ipv4Piece > 255 { return Err("IPv6 IPv4 range") }
+                    ptr += 1
+                }
+                addr[pieceIdx] = addr[pieceIdx] * 256 + ipv4Piece
+                numsSeen += 1
+                if numsSeen == 2 || numsSeen == 4 { pieceIdx += 1 }
+            }
+            if numsSeen != 4 { return Err("IPv6 IPv4 count") }
+            break
+        } else if ptr < n && strByte(inner, ptr) == byte(':') {
+            ptr += 1
+            if ptr >= n { return Err("IPv6 trailing colon") }
+        } else if ptr < n {
+            return Err("IPv6 invalid char")
+        }
+        addr[pieceIdx] = val
+        pieceIdx += 1
+    }
+    if compress >= 0 {
+        var swaps = pieceIdx - compress
+        pieceIdx = 7
+        while pieceIdx != 0 && swaps > 0 {
+            let tmp = addr[pieceIdx]
+            addr[pieceIdx] = addr[compress + swaps - 1]
+            addr[compress + swaps - 1] = tmp
+            pieceIdx -= 1
+            swaps -= 1
+        }
+    } else if pieceIdx != 8 {
+        return Err("IPv6 too few pieces")
+    }
+    // Serialize per WHATWG §3.5 (compress longest zero run of length > 1)
+    var bestStart = -1
+    var bestLen = 1
+    var curStart = -1
+    var curLen = 0
+    for i in 0..8 {
+        if addr[i] == 0 {
+            if curStart < 0 { curStart = i; curLen = 1 } else { curLen += 1 }
+            if curLen > bestLen { bestStart = curStart; bestLen = curLen }
+        } else { curStart = -1; curLen = 0 }
+    }
+    var out = "["
+    var ignore0 = false
+    for i in 0..8 {
+        if ignore0 && addr[i] == 0 { continue }
+        if ignore0 { ignore0 = false }
+        if i == bestStart {
+            out += if i == 0 { "::" } else { ":" }
+            ignore0 = true
+            continue
+        }
+        out += formatHexU16(addr[i])
+        if i != 7 { out.addByte(byte(':')) }
+    }
+    out.addByte(byte(']'))
+    return Ok(out)
+}
+
+fn isForbiddenHostByte(b: byte): bool {
+    return b == byte(0) || b == byte('\t') || b == byte('\n') || b == byte('\r') ||
+           b == byte(' ') || b == byte('#') || b == byte('/') || b == byte(':') ||
+           b == byte('<') || b == byte('>') || b == byte('?') || b == byte('@') ||
+           b == byte('[') || b == byte('\\') || b == byte(']') || b == byte('^') || b == byte('|')
+}
+
+fn isForbiddenDomainByte(b: byte): bool {
+    return isForbiddenHostByte(b) || b <= byte(0x1F) || b == byte('%') || b == byte(0x7F)
+}
+
+fn parseHost(rawHost: &str, isOpaque: bool): Result[str, str] {
+    if len(rawHost) > 0 && strByte(rawHost, 0) == byte('[') {
+        if strByte(rawHost, len(rawHost) - 1) != byte(']') { return Err("unclosed IPv6 host") }
+        let inner = rawHost[1..(len(rawHost) - 1)].clone()
+        return parseIpv6(&inner)
+    }
+    if isOpaque {
+        for i in 0..len(rawHost) {
+            let b = strByte(rawHost, i)
+            if isForbiddenHostByte(b) { return Err("forbidden host code point") }
+        }
+        return Ok(percentEncodeStr(rawHost, ENC_C0))
+    }
+    if len(rawHost) == 0 { return Ok("") }
+    let decoded = percentDecodeAscii(rawHost)
+    let low = strings.toLowerAscii(&decoded)
+    for i in 0..len(low) {
+        let b = strByte(&low, i)
+        if isForbiddenDomainByte(b) { return Err("forbidden domain code point") }
+    }
+    match parseIpv4(&low) {
+        Err(e) { return Err(e) }
+        Ok(optV4) {
+            match optV4 {
+                Some(v4) { return Ok(v4) }
+                None { return Ok(low) }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Path Normalization
+
+fn isSingleDot(seg: &str): bool {
+    return seg == "." || strings.equalFoldAscii(seg, "%2e")
+}
+
+fn isDoubleDot(seg: &str): bool {
+    return seg == ".." || strings.equalFoldAscii(seg, ".%2e") ||
+           strings.equalFoldAscii(seg, "%2e.") || strings.equalFoldAscii(seg, "%2e%2e")
+}
+
+fn isWindowsDriveLetter(seg: &str): bool {
+    return len(seg) == 2 && isAsciiAlpha(strByte(seg, 0)) && (strByte(seg, 1) == byte(':') || strByte(seg, 1) == byte('|'))
+}
+
+fn isNormalizedWindowsDrive(seg: &str): bool {
+    return len(seg) == 2 && isAsciiAlpha(strByte(seg, 0)) && strByte(seg, 1) == byte(':')
+}
+
+fn parsePathSegments(rawPath: &str, initSegs: &[str], isSpecial: bool, isFile: bool): []str {
+    var segs: []str = []
+    for i in 0..len(initSegs) { append(mut &segs, initSegs[i].clone()) }
+    let n = len(rawPath)
+    var i = 0
+    while i <= n {
+        var j = i
+        while j < n {
+            let b = strByte(rawPath, j)
+            if b == byte('/') || (isSpecial && b == byte('\\')) { break }
+            j += 1
+        }
+        let seg = rawPath[i..j].clone()
+        let enc = percentEncodeStr(&seg, ENC_PATH)
+        let atEnd = j >= n
+        if isDoubleDot(&enc) {
+            if len(segs) > 0 {
+                if !(isFile && len(segs) == 1 && isNormalizedWindowsDrive(&segs[0])) {
+                    let _d = pop(mut &segs)
+                }
+            }
+            if atEnd { append(mut &segs, "") }
+        } else if isSingleDot(&enc) {
+            if atEnd { append(mut &segs, "") }
+        } else {
+            if isFile && len(segs) == 0 && isWindowsDriveLetter(&enc) {
+                var fixed = ""
+                fixed.addByte(strByte(&enc, 0))
+                fixed.addByte(byte(':'))
+                append(mut &segs, fixed)
+            } else {
+                append(mut &segs, enc)
+            }
+        }
+        i = j + 1
+    }
+    return segs
+}
+
+fn joinPathSegments(segs: &[str]): str {
+    if len(segs) == 0 { return "" }
+    var out = ""
+    for i in 0..len(segs) {
+        out.addByte(byte('/'))
+        out += segs[i]
+    }
+    return out
+}
+
+// ---------------------------------------------------------------- Authority & Full URL Parser
+
+type AuthParts = record {
+    username: str
+    password: str
+    hostname: str
+    port:     int
+}
+
+fn parseAuthority(rawAuth: &str, scheme: &str): Result[AuthParts, str] {
+    let isSpec = isSpecialScheme(scheme)
+    let isFile = scheme == "file"
+    let atIdx = strings.lastIndexOfByte(rawAuth, byte('@'))
+    var uname = ""
+    var passwd = ""
+    var hostPort = rawAuth.clone()
+    if atIdx >= 0 {
+        let userInfo = rawAuth[0..atIdx].clone()
+        hostPort = rawAuth[(atIdx + 1)..len(rawAuth)].clone()
+        let colonIdx = strings.indexOfByte(&userInfo, byte(':'), 0)
+        if colonIdx >= 0 {
+            uname = percentEncodeStr(&userInfo[0..colonIdx].clone(), ENC_USERINFO)
+            passwd = percentEncodeStr(&userInfo[(colonIdx + 1)..len(userInfo)].clone(), ENC_USERINFO)
+        } else {
+            uname = percentEncodeStr(&userInfo, ENC_USERINFO)
+        }
+    }
+    // Split host and port (respecting IPv6 brackets `[...]`)
+    var rawHost = hostPort.clone()
+    var rawPort = ""
+    var hasPort = false
+    if len(hostPort) > 0 && strByte(&hostPort, 0) == byte('[') {
+        let rb = strings.indexOfByte(&hostPort, byte(']'), 0)
+        if rb < 0 { return Err("unclosed IPv6 bracket") }
+        rawHost = hostPort[0..(rb + 1)].clone()
+        if rb + 1 < len(hostPort) {
+            if strByte(&hostPort, rb + 1) != byte(':') { return Err("unexpected char after IPv6 host") }
+            rawPort = hostPort[(rb + 2)..len(hostPort)].clone()
+            hasPort = true
+        }
+    } else {
+        let col = strings.lastIndexOfByte(&hostPort, byte(':'))
+        if col >= 0 {
+            rawHost = hostPort[0..col].clone()
+            rawPort = hostPort[(col + 1)..len(hostPort)].clone()
+            hasPort = true
+        }
+    }
+    if isFile && hasPort { return Err("file URL cannot have port") }
+    if isFile && atIdx >= 0 { return Err("file URL cannot have credentials") }
+    var portNum = -1
+    if hasPort && len(rawPort) > 0 {
+        var pv = 0
+        for i in 0..len(rawPort) {
+            let b = strByte(&rawPort, i)
+            if !isAsciiDigit(b) { return Err("invalid port") }
+            pv = pv * 10 + (int(b) - 48)
+            if pv > 65535 { return Err("port out of range") }
+        }
+        if pv != defaultPortFor(scheme) { portNum = pv }
+    }
+    if isSpec && !isFile && len(rawHost) == 0 {
+        return Err("empty host for special scheme")
+    }
+    if !isSpec && len(rawHost) == 0 && (len(uname) > 0 || len(passwd) > 0 || portNum >= 0) {
+        return Err("credentials or port without host")
+    }
+    let host = try parseHost(&rawHost, !isSpec)
+    if isFile && host == "localhost" {
+        return Ok(AuthParts{username: "", password: "", hostname: "", port: -1})
+    }
+    return Ok(AuthParts{username: uname, password: passwd, hostname: host, port: portNum})
+}
+
+fn findSchemeEnd(s: &str): int {
+    let n = len(s)
+    if n == 0 || !isAsciiAlpha(strByte(s, 0)) { return -1 }
+    for i in 1..n {
+        let b = strByte(s, i)
+        if b == byte(':') { return i }
+        if !isSchemeChar(b) { return -1 }
+    }
+    return -1
+}
+
+fn serializeUrl(u: mut &ParsedUrl, resolveBlobOrigin: bool) {
+    var out = u.scheme.clone() + ":"
+    if u.hasHost {
+        out += "//"
+        if len(u.username) > 0 || len(u.password) > 0 {
+            out += u.username
+            if len(u.password) > 0 { out += ":" + u.password }
+            out.addByte(byte('@'))
+        }
+        out += u.hostname
+        if u.port >= 0 { out += ":" + intToStr(u.port) }
+    } else if !u.opaquePath && strings.startsWith(&u.path, "//") {
+        out += "/."
+    }
+    out += u.path
+    if u.hasQuery { out += "?" + u.query }
+    if u.hasFrag { out += "#" + u.fragment }
+    u.href = out
+
+    // Origin per WHATWG URL §4.5 (depth strictly capped at 1 for blob: URLs)
+    if u.scheme == "http" || u.scheme == "https" || u.scheme == "ws" || u.scheme == "wss" || u.scheme == "ftp" {
+        var o = u.scheme.clone() + "://" + u.hostname.clone()
+        if u.port >= 0 { o += ":" + intToStr(u.port) }
+        u.origin = o
+    } else if resolveBlobOrigin && u.scheme == "blob" && u.opaquePath {
+        match parseInner(&u.path, "", false) {
+            Ok(inner) {
+                if inner.scheme == "http" || inner.scheme == "https" { u.origin = inner.origin }
+                else { u.origin = "null" }
+            }
+            Err(_) { u.origin = "null" }
+        }
+    } else {
+        u.origin = "null"
+    }
+}
+
+type QueryFragSplit = record {
+    pathPart: str
+    hasQuery: bool
+    query:    str
+    hasFrag:  bool
+    frag:     str
+}
+
+fn splitQueryFragRec(rest: &str, isSpecial: bool): QueryFragSplit {
+    let hashIdx = strings.indexOfByte(rest, byte('#'), 0)
+    var beforeHash = rest.clone()
+    var hasFrag = false
+    var frag = ""
+    if hashIdx >= 0 {
+        beforeHash = rest[0..hashIdx].clone()
+        hasFrag = true
+        frag = percentEncodeStr(&rest[(hashIdx + 1)..len(rest)].clone(), ENC_FRAGMENT)
+    }
+    let qIdx = strings.indexOfByte(&beforeHash, byte('?'), 0)
+    var pathPart = beforeHash.clone()
+    var hasQuery = false
+    var query = ""
+    if qIdx >= 0 {
+        pathPart = beforeHash[0..qIdx].clone()
+        hasQuery = true
+        let qSet = if isSpecial { ENC_SPECIAL_QUERY } else { ENC_QUERY }
+        query = percentEncodeStr(&beforeHash[(qIdx + 1)..len(beforeHash)].clone(), qSet)
+    }
+    return QueryFragSplit{pathPart: pathPart, hasQuery: hasQuery, query: query, hasFrag: hasFrag, frag: frag}
+}
+
+fn findAuthEnd(s: &str, start: int, isSpecial: bool): int {
+    let n = len(s)
+    for i in start..n {
+        let b = strByte(s, i)
+        if b == byte('/') || b == byte('?') || b == byte('#') || (isSpecial && b == byte('\\')) {
+            return i
+        }
+    }
+    return n
+}
+
+fn basePathSegments(path: &str): []str {
+    if len(path) == 0 { return [] }
+    let trimmed = if strByte(path, 0) == byte('/') { path[1..len(path)].clone() } else { path.clone() }
+    let refs = strings.split(&trimmed, "/")
+    var out: []str = withCapacity(len(refs))
+    for i in 0..len(refs) { append(mut &out, refs[i].clone()) }
+    return out
+}
+
+fn isSlash(b: byte, isSpecial: bool): bool {
+    return b == byte('/') || (isSpecial && b == byte('\\'))
+}
+
+pub fn parse(rawIn: &str, baseIn: &str): Result[ParsedUrl, str] {
+    return parseInner(rawIn, baseIn, true)
+}
+
+fn parseInner(rawIn: &str, baseIn: &str, resolveBlobOrigin: bool): Result[ParsedUrl, str] {
+    var hasBase = false
+    var baseU = ParsedUrl{
+        scheme: "", username: "", password: "", hasHost: false, hostname: "", port: -1,
+        opaquePath: false, path: "", hasQuery: false, query: "", hasFrag: false, fragment: "",
+        href: "", origin: "null"
+    }
+    if len(baseIn) > 0 {
+        baseU = try parseInner(baseIn, "", false)
+        hasBase = true
+    }
+
+    let input = preprocessInput(rawIn)
+    let n = len(input)
+    let schemeEnd = findSchemeEnd(&input)
+
+    if schemeEnd > 0 {
+        let scheme = strings.toLowerAscii(&input[0..schemeEnd].clone())
+        let afterColon = input[(schemeEnd + 1)..n].clone()
+        let isSpec = isSpecialScheme(&scheme)
+        let isFile = scheme == "file"
+
+        // Special relative-like URL with same scheme as base (e.g. `http:foo` against `http://example.org/bar`)
+        if isSpec && !isFile && hasBase && baseU.scheme == scheme {
+            let acLen = len(afterColon)
+            if acLen < 2 || !isSlash(strByte(&afterColon, 0), true) || !isSlash(strByte(&afterColon, 1), true) {
+                return resolveRelative(&afterColon, &baseU)
+            }
+        }
+
+        if isFile {
+            return parseFileUrl(&afterColon, hasBase, &baseU)
+        }
+
+        if isSpec {
+            // Skip any number of '/' or '\' after special scheme
+            var p = 0
+            while p < len(afterColon) && isSlash(strByte(&afterColon, p), true) { p += 1 }
+            let authEnd = findAuthEnd(&afterColon, p, true)
+            let rawAuth = afterColon[p..authEnd].clone()
+            let auth = try parseAuthority(&rawAuth, &scheme)
+            let rest = afterColon[authEnd..len(afterColon)].clone()
+            let qf = splitQueryFragRec(&rest, true)
+            var rawPath = qf.pathPart.clone()
+            if len(rawPath) > 0 && isSlash(strByte(&rawPath, 0), true) {
+                rawPath = rawPath[1..len(rawPath)].clone()
+            }
+            let segs = if len(qf.pathPart) == 0 { [""] } else { parsePathSegments(&rawPath, &[], true, false) }
+            var u = ParsedUrl{
+                scheme: scheme, username: auth.username.clone(), password: auth.password.clone(),
+                hasHost: true, hostname: auth.hostname.clone(), port: auth.port,
+                opaquePath: false, path: joinPathSegments(&segs),
+                hasQuery: qf.hasQuery, query: qf.query.clone(), hasFrag: qf.hasFrag, fragment: qf.frag.clone(),
+                href: "", origin: "null"
+            }
+            serializeUrl(mut &u, false)
+            return Ok(u)
+        }
+
+        // Non-special scheme
+        if len(afterColon) >= 2 && strByte(&afterColon, 0) == byte('/') && strByte(&afterColon, 1) == byte('/') {
+            let authEnd = findAuthEnd(&afterColon, 2, false)
+            let rawAuth = afterColon[2..authEnd].clone()
+            let auth = try parseAuthority(&rawAuth, &scheme)
+            let rest = afterColon[authEnd..len(afterColon)].clone()
+            let qf = splitQueryFragRec(&rest, false)
+            var pathStr = ""
+            if len(qf.pathPart) > 0 {
+                let rawP = if strByte(&qf.pathPart, 0) == byte('/') { qf.pathPart[1..len(qf.pathPart)].clone() } else { qf.pathPart.clone() }
+                let segs = parsePathSegments(&rawP, &[], false, false)
+                pathStr = joinPathSegments(&segs)
+            }
+            var u = ParsedUrl{
+                scheme: scheme, username: auth.username.clone(), password: auth.password.clone(),
+                hasHost: true, hostname: auth.hostname.clone(), port: auth.port,
+                opaquePath: false, path: pathStr,
+                hasQuery: qf.hasQuery, query: qf.query.clone(), hasFrag: qf.hasFrag, fragment: qf.frag.clone(),
+                href: "", origin: "null"
+            }
+            serializeUrl(mut &u, resolveBlobOrigin)
+            return Ok(u)
+        }
+
+        // Opaque-path non-special URL (e.g. `mailto:a@b`, `about:blank`, `data:text/plain,hi`, `javascript:void(0)`)
+        let qf = splitQueryFragRec(&afterColon, false)
+        var pathStr = ""
+        var isOpaque = true
+        if len(qf.pathPart) > 0 && strByte(&qf.pathPart, 0) == byte('/') {
+            isOpaque = false
+            let rawP = qf.pathPart[1..len(qf.pathPart)].clone()
+            let segs = parsePathSegments(&rawP, &[], false, false)
+            pathStr = joinPathSegments(&segs)
+        } else {
+            pathStr = percentEncodeStr(&qf.pathPart, ENC_C0)
+        }
+        var u = ParsedUrl{
+            scheme: scheme, username: "", password: "",
+            hasHost: false, hostname: "", port: -1,
+            opaquePath: isOpaque, path: pathStr,
+            hasQuery: qf.hasQuery, query: qf.query.clone(), hasFrag: qf.hasFrag, fragment: qf.frag.clone(),
+            href: "", origin: "null"
+        }
+        serializeUrl(mut &u, resolveBlobOrigin)
+        return Ok(u)
+    }
+
+    // Relative URL — requires a base URL
+    if !hasBase { return Err("relative URL without base") }
+    if baseU.opaquePath {
+        if n > 0 && strByte(&input, 0) == byte('#') {
+            var u = baseU
+            u.hasFrag = true
+            u.fragment = percentEncodeStr(&input[1..n].clone(), ENC_FRAGMENT)
+            serializeUrl(mut &u, resolveBlobOrigin)
+            return Ok(u)
+        }
+        return Err("cannot resolve relative URL against opaque-path base")
+    }
+    return resolveRelative(&input, &baseU)
+}
+
+fn parseFileUrl(afterColon: &str, hasBase: bool, baseU: &ParsedUrl): Result[ParsedUrl, str] {
+    let n = len(afterColon)
+    if n >= 2 && isSlash(strByte(afterColon, 0), true) && isSlash(strByte(afterColon, 1), true) {
+        let restAfterSlashes = afterColon[2..n].clone()
+        // `file:///...` or `file://C:/...` -> empty host
+        if len(restAfterSlashes) == 0 || isSlash(strByte(&restAfterSlashes, 0), true) {
+            let qf = splitQueryFragRec(&restAfterSlashes, true)
+            let rawP = if len(qf.pathPart) > 0 { qf.pathPart[1..len(qf.pathPart)].clone() } else { "" }
+            let segs = if len(qf.pathPart) == 0 { [""] } else { parsePathSegments(&rawP, &[], true, true) }
+            var u = ParsedUrl{
+                scheme: "file", username: "", password: "", hasHost: true, hostname: "", port: -1,
+                opaquePath: false, path: joinPathSegments(&segs),
+                hasQuery: qf.hasQuery, query: qf.query.clone(), hasFrag: qf.hasFrag, fragment: qf.frag.clone(),
+                href: "", origin: "null"
+            }
+            serializeUrl(mut &u, false)
+            return Ok(u)
+        }
+        let authEnd = findAuthEnd(&restAfterSlashes, 0, true)
+        let firstSeg = restAfterSlashes[0..authEnd].clone()
+        if isWindowsDriveLetter(&firstSeg) {
+            let qf = splitQueryFragRec(&restAfterSlashes, true)
+            let segs = parsePathSegments(&qf.pathPart, &[], true, true)
+            var u = ParsedUrl{
+                scheme: "file", username: "", password: "", hasHost: true, hostname: "", port: -1,
+                opaquePath: false, path: joinPathSegments(&segs),
+                hasQuery: qf.hasQuery, query: qf.query.clone(), hasFrag: qf.hasFrag, fragment: qf.frag.clone(),
+                href: "", origin: "null"
+            }
+            serializeUrl(mut &u, false)
+            return Ok(u)
+        }
+        let auth = try parseAuthority(&firstSeg, "file")
+        let rest = restAfterSlashes[authEnd..len(restAfterSlashes)].clone()
+        let qf = splitQueryFragRec(&rest, true)
+        let rawP = if len(qf.pathPart) > 0 && isSlash(strByte(&qf.pathPart, 0), true) { qf.pathPart[1..len(qf.pathPart)].clone() } else { qf.pathPart.clone() }
+        let segs = if len(qf.pathPart) == 0 { [""] } else { parsePathSegments(&rawP, &[], true, true) }
+        var u = ParsedUrl{
+            scheme: "file", username: "", password: "", hasHost: true, hostname: auth.hostname.clone(), port: -1,
+            opaquePath: false, path: joinPathSegments(&segs),
+            hasQuery: qf.hasQuery, query: qf.query.clone(), hasFrag: qf.hasFrag, fragment: qf.frag.clone(),
+            href: "", origin: "null"
+        }
+        serializeUrl(mut &u, false)
+        return Ok(u)
+    }
+
+    // `file:/foo` or `file:foo`
+    let qf = splitQueryFragRec(afterColon, true)
+    var host = ""
+    var initSegs: []str = []
+    var rawP = qf.pathPart.clone()
+    if len(rawP) > 0 && isSlash(strByte(&rawP, 0), true) {
+        rawP = rawP[1..len(rawP)].clone()
+        if hasBase && baseU.scheme == "file" {
+            let bSegs = basePathSegments(&baseU.path)
+            if len(bSegs) > 0 && isNormalizedWindowsDrive(&bSegs[0]) {
+                let firstEnd = findAuthEnd(&rawP, 0, true)
+                if !isWindowsDriveLetter(&rawP[0..firstEnd].clone()) {
+                    append(mut &initSegs, bSegs[0].clone())
+                }
+            }
+        }
+    } else if hasBase && baseU.scheme == "file" {
+        let firstEnd = findAuthEnd(&rawP, 0, true)
+        if !isWindowsDriveLetter(&rawP[0..firstEnd].clone()) {
+            host = baseU.hostname.clone()
+            if len(rawP) == 0 {
+                var u = ParsedUrl{
+                    scheme: "file", username: "", password: "", hasHost: true, hostname: host, port: -1,
+                    opaquePath: false, path: baseU.path.clone(),
+                    hasQuery: if qf.hasQuery { true } else { baseU.hasQuery },
+                    query: if qf.hasQuery { qf.query.clone() } else { baseU.query.clone() },
+                    hasFrag: qf.hasFrag, fragment: qf.frag.clone(), href: "", origin: "null"
+                }
+                serializeUrl(mut &u, false)
+                return Ok(u)
+            }
+            initSegs = basePathSegments(&baseU.path)
+            if len(initSegs) > 0 && !(len(initSegs) == 1 && isNormalizedWindowsDrive(&initSegs[0])) {
+                let _d = pop(mut &initSegs)
+            }
+        }
+    }
+    let segs = if len(qf.pathPart) == 0 { [""] } else { parsePathSegments(&rawP, &initSegs, true, true) }
+    var u = ParsedUrl{
+        scheme: "file", username: "", password: "", hasHost: true, hostname: host, port: -1,
+        opaquePath: false, path: joinPathSegments(&segs),
+        hasQuery: qf.hasQuery, query: qf.query.clone(), hasFrag: qf.hasFrag, fragment: qf.frag.clone(),
+        href: "", origin: "null"
+    }
+    serializeUrl(mut &u, false)
+    return Ok(u)
+}
+
+fn resolveRelative(input: &str, baseU: &ParsedUrl): Result[ParsedUrl, str] {
+    let n = len(input)
+    let isSpec = isSpecialScheme(&baseU.scheme)
+    let isFile = baseU.scheme == "file"
+
+    if n == 0 {
+        var u = ParsedUrl{
+            scheme: baseU.scheme.clone(), username: baseU.username.clone(), password: baseU.password.clone(),
+            hasHost: baseU.hasHost, hostname: baseU.hostname.clone(), port: baseU.port,
+            opaquePath: baseU.opaquePath, path: baseU.path.clone(),
+            hasQuery: baseU.hasQuery, query: baseU.query.clone(),
+            hasFrag: false, fragment: "", href: "", origin: "null"
+        }
+        serializeUrl(mut &u, false)
+        return Ok(u)
+    }
+
+    let c0 = strByte(input, 0)
+    if c0 == byte('#') {
+        var u = ParsedUrl{
+            scheme: baseU.scheme.clone(), username: baseU.username.clone(), password: baseU.password.clone(),
+            hasHost: baseU.hasHost, hostname: baseU.hostname.clone(), port: baseU.port,
+            opaquePath: baseU.opaquePath, path: baseU.path.clone(),
+            hasQuery: baseU.hasQuery, query: baseU.query.clone(),
+            hasFrag: true, fragment: percentEncodeStr(&input[1..n].clone(), ENC_FRAGMENT),
+            href: "", origin: "null"
+        }
+        serializeUrl(mut &u, false)
+        return Ok(u)
+    }
+
+    if c0 == byte('?') {
+        let qf = splitQueryFragRec(input, isSpec)
+        var u = ParsedUrl{
+            scheme: baseU.scheme.clone(), username: baseU.username.clone(), password: baseU.password.clone(),
+            hasHost: baseU.hasHost, hostname: baseU.hostname.clone(), port: baseU.port,
+            opaquePath: baseU.opaquePath, path: baseU.path.clone(),
+            hasQuery: true, query: qf.query.clone(), hasFrag: qf.hasFrag, fragment: qf.frag.clone(),
+            href: "", origin: "null"
+        }
+        serializeUrl(mut &u, false)
+        return Ok(u)
+    }
+
+    // Scheme-relative `//authority/path` (or `\\` / `/\` on special schemes)
+    if n >= 2 && isSlash(c0, isSpec) && isSlash(strByte(input, 1), isSpec) {
+        if isFile {
+            return parseFileUrl(input, true, baseU)
+        }
+        var p = 2
+        if isSpec { while p < n && isSlash(strByte(input, p), true) { p += 1 } }
+        let authEnd = findAuthEnd(input, p, isSpec)
+        let rawAuth = input[p..authEnd].clone()
+        let auth = try parseAuthority(&rawAuth, &baseU.scheme)
+        let rest = input[authEnd..n].clone()
+        let qf = splitQueryFragRec(&rest, isSpec)
+        var pathStr = ""
+        if isSpec && len(qf.pathPart) == 0 {
+            pathStr = "/"
+        } else if len(qf.pathPart) > 0 {
+            let rawP = if isSlash(strByte(&qf.pathPart, 0), isSpec) { qf.pathPart[1..len(qf.pathPart)].clone() } else { qf.pathPart.clone() }
+            let segs = parsePathSegments(&rawP, &[], isSpec, false)
+            pathStr = joinPathSegments(&segs)
+        }
+        var u = ParsedUrl{
+            scheme: baseU.scheme.clone(), username: auth.username.clone(), password: auth.password.clone(),
+            hasHost: true, hostname: auth.hostname.clone(), port: auth.port,
+            opaquePath: false, path: pathStr,
+            hasQuery: qf.hasQuery, query: qf.query.clone(), hasFrag: qf.hasFrag, fragment: qf.frag.clone(),
+            href: "", origin: "null"
+        }
+        serializeUrl(mut &u, false)
+        return Ok(u)
+    }
+
+    // Root-relative `/path` (or `\path` on special schemes)
+    if isSlash(c0, isSpec) {
+        let qf = splitQueryFragRec(input, isSpec)
+        let rawP = qf.pathPart[1..len(qf.pathPart)].clone()
+        var initSegs: []str = []
+        if isFile {
+            let bSegs = basePathSegments(&baseU.path)
+            if len(bSegs) > 0 && isNormalizedWindowsDrive(&bSegs[0]) {
+                let firstEnd = findAuthEnd(&rawP, 0, true)
+                if !isWindowsDriveLetter(&rawP[0..firstEnd].clone()) {
+                    append(mut &initSegs, bSegs[0].clone())
+                }
+            }
+        }
+        let segs = parsePathSegments(&rawP, &initSegs, isSpec, isFile)
+        var u = ParsedUrl{
+            scheme: baseU.scheme.clone(), username: baseU.username.clone(), password: baseU.password.clone(),
+            hasHost: baseU.hasHost, hostname: baseU.hostname.clone(), port: baseU.port,
+            opaquePath: false, path: joinPathSegments(&segs),
+            hasQuery: qf.hasQuery, query: qf.query.clone(), hasFrag: qf.hasFrag, fragment: qf.frag.clone(),
+            href: "", origin: "null"
+        }
+        serializeUrl(mut &u, false)
+        return Ok(u)
+    }
+
+    // Relative path against base directory
+    let qf = splitQueryFragRec(input, isSpec)
+    var initSegs = basePathSegments(&baseU.path)
+    if len(initSegs) > 0 {
+        if !(isFile && len(initSegs) == 1 && isNormalizedWindowsDrive(&initSegs[0])) {
+            let _d = pop(mut &initSegs)
+        }
+    }
+    let segs = parsePathSegments(&qf.pathPart, &initSegs, isSpec, isFile)
+    var u = ParsedUrl{
+        scheme: baseU.scheme.clone(), username: baseU.username.clone(), password: baseU.password.clone(),
+        hasHost: baseU.hasHost, hostname: baseU.hostname.clone(), port: baseU.port,
+        opaquePath: false, path: joinPathSegments(&segs),
+        hasQuery: qf.hasQuery, query: qf.query.clone(), hasFrag: qf.hasFrag, fragment: qf.frag.clone(),
+        href: "", origin: "null"
+    }
+    serializeUrl(mut &u, false)
+    return Ok(u)
+}
+
+// ---------------------------------------------------------------- Zero-Alloc URL Span, eTLD+1 & Helpers
+
+pub type UrlSpan = value record {
+    pub valid:  bool
+    pub opaque: bool
+    pub scS:    int
+    pub scE:    int
+    pub hS:     int
+    pub hE:     int
+    pub port:   int
+    pub pS:     int
+    pub pE:     int
+}
+
+pub fn invalidUrlSpan(): UrlSpan {
+    return UrlSpan{valid: false, opaque: true, scS: 0, scE: 0, hS: 0, hE: 0, port: 0, pS: 0, pE: 0}
+}
+
+fn toLowByte(b: byte): byte {
+    return if b >= byte(65) && b <= byte(90) { byte(int(b) + 32) } else { b }
+}
+
+fn isWsByte(b: byte): bool {
+    return b == byte(32) || b == byte(9) || b == byte(13) || b == byte(10)
+}
+
+pub fn eqSpanFold(a: &str, aS: int, aE: int, b: &str, bS: int, bE: int): bool {
+    let n = aE - aS
+    if n != bE - bS { return false }
+    for i in 0..n {
+        if toLowByte(a[aS + i]) != toLowByte(b[bS + i]) { return false }
+    }
+    return true
+}
+
+pub fn eqSpanLit(s: &str, start: int, end: int, litLower: &str): bool {
+    let n = end - start
+    if n != len(litLower) { return false }
+    for i in 0..n {
+        if toLowByte(s[start + i]) != litLower[i] { return false }
+    }
+    return true
+}
+
+pub fn defaultPortForSpan(s: &str, scS: int, scE: int): int {
+    let n = scE - scS
+    if n == 4 {
+        if eqSpanLit(s, scS, scE, "http") { return 80 }
+    } else if n == 5 {
+        if eqSpanLit(s, scS, scE, "https") { return 443 }
+    } else if n == 2 {
+        if eqSpanLit(s, scS, scE, "ws") { return 80 }
+    } else if n == 3 {
+        if eqSpanLit(s, scS, scE, "wss") { return 443 }
+        if eqSpanLit(s, scS, scE, "ftp") { return 21 }
+    }
+    return 0
+}
+
+pub fn parsePortSpan(raw: &str, start: int, end: int): int {
+    if start >= end { return -2 }
+    var p = 0
+    for i in start..end {
+        let b = raw[i]
+        if b < byte(48) || b > byte(57) { return -2 }
+        p = p * 10 + int(b - byte(48))
+        if p > 65535 { return -2 }
+    }
+    return p
+}
+
+fn parseAuthoritySpan(raw: &str, scS: int, scE: int, authS: int, e0: int, lenient: bool): UrlSpan {
+    var authE = e0
+    for p in authS..e0 {
+        let c = raw[p]
+        if c == byte(47) || c == byte(63) || c == byte(35) { authE = p; break }
+    }
+    var hS = authS
+    for a in authS..authE { if raw[a] == byte(64) { hS = a + 1 } }
+    var hE = authE
+    var port = -1
+    if hS < authE && raw[hS] == byte(91) {
+        var k = hS + 1
+        while k < authE && raw[k] != byte(93) { k += 1 }
+        if k >= authE {
+            if !lenient { return invalidUrlSpan() }
+        } else {
+            hE = k + 1
+            if hE < authE && raw[hE] == byte(58) {
+                port = parsePortSpan(raw, hE + 1, authE)
+                if port < 0 && !lenient { return invalidUrlSpan() }
+            }
+        }
+    } else {
+        for k in hS..authE {
+            if raw[k] == byte(58) {
+                hE = k
+                if !lenient {
+                    port = parsePortSpan(raw, k + 1, authE)
+                    if port < 0 { return invalidUrlSpan() }
+                }
+                break
+            }
+        }
+    }
+    if lenient {
+        while hE > hS && raw[hE - 1] == byte(46) { hE -= 1 }
+    }
+    if hE <= hS { return invalidUrlSpan() }
+    if lenient {
+        return UrlSpan{valid: true, opaque: false, scS: scS, scE: scE, hS: hS, hE: hE, port: 0, pS: authE, pE: e0}
+    }
+    if port < 0 {
+        port = if scE > scS { defaultPortForSpan(raw, scS, scE) } else { 0 }
+    }
+    var pE = authE
+    if authE < e0 && raw[authE] == byte(47) {
+        var pe = authE
+        while pe < e0 && raw[pe] != byte(63) && raw[pe] != byte(35) { pe += 1 }
+        pE = pe
+    }
+    return UrlSpan{valid: true, opaque: false, scS: scS, scE: scE, hS: hS, hE: hE, port: port, pS: authE, pE: pE}
+}
+
+/// Zero-allocation strict URL span parser (requires scheme; `"null"` & non-`//` schemes are opaque).
+pub fn parseUrlSpan(raw: &str): UrlSpan {
+    var s0 = 0
+    var e0 = len(raw)
+    while s0 < e0 && isWsByte(raw[s0]) { s0 += 1 }
+    while e0 > s0 && isWsByte(raw[e0 - 1]) { e0 -= 1 }
+    if s0 >= e0 { return invalidUrlSpan() }
+    if e0 - s0 == 4 && eqSpanLit(raw, s0, e0, "null") {
+        return UrlSpan{valid: true, opaque: true, scS: s0, scE: e0, hS: 0, hE: 0, port: 0, pS: 0, pE: 0}
+    }
+    var colon = -1
+    for i in s0..e0 {
+        let c = raw[i]
+        if c == byte(58) { colon = i; break }
+        if c == byte(47) || c == byte(63) || c == byte(35) { break }
+    }
+    if colon <= s0 { return invalidUrlSpan() }
+    if colon + 2 >= e0 || raw[colon + 1] != byte(47) || raw[colon + 2] != byte(47) {
+        return UrlSpan{valid: true, opaque: true, scS: s0, scE: colon, hS: 0, hE: 0, port: 0, pS: colon + 1, pE: e0}
+    }
+    return parseAuthoritySpan(raw, s0, colon, colon + 3, e0, false)
+}
+
+/// Zero-allocation lenient URL span parser accepting `scheme://host`, `//host`, and bare `host`
+/// (with trailing FQDN dots trimmed from `hS..hE`).
+pub fn parseUrlSpanLenient(raw: &str): UrlSpan {
+    var s0 = 0
+    var e0 = len(raw)
+    while s0 < e0 && isWsByte(raw[s0]) { s0 += 1 }
+    while e0 > s0 && isWsByte(raw[e0 - 1]) { e0 -= 1 }
+    if s0 >= e0 { return invalidUrlSpan() }
+    if e0 - s0 >= 2 && raw[s0] == byte(47) && raw[s0 + 1] == byte(47) {
+        return parseAuthoritySpan(raw, 0, 0, s0 + 2, e0, true)
+    }
+    var i = s0
+    while i + 2 < e0 {
+        let c = raw[i]
+        if c == byte(58) && raw[i + 1] == byte(47) && raw[i + 2] == byte(47) {
+            return parseAuthoritySpan(raw, s0, i, i + 3, e0, true)
+        }
+        if c == byte(47) || c == byte(63) || c == byte(35) { break }
+        i += 1
+    }
+    return parseAuthoritySpan(raw, 0, 0, s0, e0, true)
+}
+
+// ---------------------------------------------------------------- Authoritative Public Suffix & eTLD+1
+
+pub fn isIpHostSpan(s: &str, hS: int, hE: int): bool {
+    if hE <= hS { return false }
+    if s[hS] == byte(91) { return true }
+    let last = s[hE - 1]
+    if last < byte(48) || last > byte(57) { return false }
+    var hasDot = false
+    for i in hS..hE {
+        let c = s[i]
+        if c == byte(46) { hasDot = true }
+        else if c < byte(48) || c > byte(57) { return false }
+    }
+    return hasDot
+}
+
+pub fn isIpHost(host: &str): bool {
+    return isIpHostSpan(host, 0, len(host))
+}
+
+fn isTwoPartPublicSuffix(s: &str, sldS: int, sldE: int, tldS: int, tldE: int): bool {
+    let tldLen = tldE - tldS
+    let sldLen = sldE - sldS
+    if tldLen == 2 {
+        if sldLen == 2 {
+            return eqSpanLit(s, sldS, sldE, "co") || eqSpanLit(s, sldS, sldE, "ac") ||
+                   eqSpanLit(s, sldS, sldE, "ne") || eqSpanLit(s, sldS, sldE, "or") ||
+                   eqSpanLit(s, sldS, sldE, "go") || eqSpanLit(s, sldS, sldE, "me") ||
+                   eqSpanLit(s, sldS, sldE, "id")
+        }
+        if sldLen == 3 {
+            return eqSpanLit(s, sldS, sldE, "com") || eqSpanLit(s, sldS, sldE, "org") ||
+                   eqSpanLit(s, sldS, sldE, "net") || eqSpanLit(s, sldS, sldE, "gov") ||
+                   eqSpanLit(s, sldS, sldE, "edu") || eqSpanLit(s, sldS, sldE, "mil") ||
+                   eqSpanLit(s, sldS, sldE, "sch") || eqSpanLit(s, sldS, sldE, "gob") ||
+                   eqSpanLit(s, sldS, sldE, "ltd") || eqSpanLit(s, sldS, sldE, "plc") ||
+                   eqSpanLit(s, sldS, sldE, "nic") || eqSpanLit(s, sldS, sldE, "nom") ||
+                   eqSpanLit(s, sldS, sldE, "ind")
+        }
+        if sldLen == 6 && eqSpanLit(s, tldS, tldE, "io") {
+            return eqSpanLit(s, sldS, sldE, "github") || eqSpanLit(s, sldS, sldE, "gitlab")
+        }
+        return false
+    }
+    if tldLen == 3 {
+        if sldLen == 2 { return eqSpanLit(s, tldS, tldE, "org") && eqSpanLit(s, sldS, sldE, "eu") }
+        if sldLen == 3 { return eqSpanLit(s, tldS, tldE, "app") && eqSpanLit(s, sldS, sldE, "web") }
+        if sldLen == 5 { return eqSpanLit(s, tldS, tldE, "dev") && eqSpanLit(s, sldS, sldE, "pages") }
+        if sldLen == 6 { return eqSpanLit(s, tldS, tldE, "app") && eqSpanLit(s, sldS, sldE, "vercel") }
+        if sldLen == 7 {
+            return (eqSpanLit(s, tldS, tldE, "dev") && eqSpanLit(s, sldS, sldE, "workers")) ||
+                   (eqSpanLit(s, tldS, tldE, "app") && eqSpanLit(s, sldS, sldE, "netlify")) ||
+                   (eqSpanLit(s, tldS, tldE, "com") && eqSpanLit(s, sldS, sldE, "appspot"))
+        }
+        if sldLen == 8 { return eqSpanLit(s, tldS, tldE, "com") && eqSpanLit(s, sldS, sldE, "blogspot") }
+        if sldLen == 9 {
+            return eqSpanLit(s, tldS, tldE, "com") &&
+                   (eqSpanLit(s, sldS, sldE, "herokuapp") || eqSpanLit(s, sldS, sldE, "amazonaws"))
+        }
+        if sldLen == 10 { return eqSpanLit(s, tldS, tldE, "net") && eqSpanLit(s, sldS, sldE, "cloudfront") }
+        if sldLen == 11 { return eqSpanLit(s, tldS, tldE, "com") && eqSpanLit(s, sldS, sldE, "firebaseapp") }
+        if sldLen == 13 { return eqSpanLit(s, tldS, tldE, "net") && eqSpanLit(s, sldS, sldE, "azurewebsites") }
+    }
+    return false
+}
+
+fn isThreePartPublicSuffix(s: &str, l3S: int, l3E: int, l2S: int, l2E: int, l1S: int, l1E: int): bool {
+    return l1E - l1S == 3 && l2E - l2S == 9 && l3E - l3S == 2 &&
+           eqSpanLit(s, l1S, l1E, "com") &&
+           eqSpanLit(s, l2S, l2E, "amazonaws") &&
+           eqSpanLit(s, l3S, l3E, "s3")
+}
+
+/// Zero-allocation Public Suffix List check (used by cookie Domain validation).
+pub fn isPublicSuffix(dom: &str): bool {
+    let n = len(dom)
+    if n == 0 || dom[0] == byte(46) || dom[n - 1] == byte(46) { return true }
+    var dots = 0
+    var dot1 = -1
+    var dot2 = -1
+    for i in 0..n {
+        if dom[i] == byte(46) {
+            dots += 1
+            if dot1 < 0 { dot1 = i } else if dot2 < 0 { dot2 = i }
+        }
+    }
+    if dots == 0 { return true }
+    if dots == 1 { return isTwoPartPublicSuffix(dom, 0, dot1, dot1 + 1, n) }
+    if dots == 2 { return isThreePartPublicSuffix(dom, 0, dot1, dot1 + 1, dot2, dot2 + 1, n) }
+    return false
+}
+
+/// Zero-allocation byte-offset start of the registrable domain (eTLD+1) within `s[hS..hE]`.
+pub fn etldPlusOneStart(s: &str, hS: int, hE: int): int {
+    var end = hE
+    while end > hS && s[end - 1] == byte(46) { end -= 1 }
+    if end <= hS || isIpHostSpan(s, hS, end) { return hS }
+    var dot1 = -1
+    var dot2 = -1
+    var dot3 = -1
+    var dot4 = -1
+    var i = end - 1
+    while i >= hS {
+        if s[i] == byte(46) {
+            if dot1 < 0 { dot1 = i }
+            else if dot2 < 0 { dot2 = i }
+            else if dot3 < 0 { dot3 = i }
+            else { dot4 = i; break }
+        }
+        i -= 1
+    }
+    if dot1 < 0 { return hS }
+    let tldLen = end - (dot1 + 1)
+    let sldS = if dot2 < 0 { hS } else { dot2 + 1 }
+    if tldLen <= 3 {
+        if dot2 >= 0 && tldLen == 3 && (dot1 - sldS) == 9 {
+            let l3S = if dot3 < 0 { hS } else { dot3 + 1 }
+            if isThreePartPublicSuffix(s, l3S, dot2, sldS, dot1, dot1 + 1, end) {
+                return if dot4 >= 0 { dot4 + 1 } else { hS }
+            }
+        }
+        if isTwoPartPublicSuffix(s, sldS, dot1, dot1 + 1, end) {
+            return if dot3 >= 0 { dot3 + 1 } else { hS }
+        }
+    }
+    return sldS
+}
+
+/// Canonical lowercase eTLD+1 string for a bare host.
+pub fn etldPlusOne(host: &str): str {
+    var end = len(host)
+    while end > 0 && host[end - 1] == byte(46) { end -= 1 }
+    if end == 0 { return "" }
+    let start = etldPlusOneStart(host, 0, end)
+    return strings.toLowerAscii(host[start..end])
+}
+
+/// Canonical origin `"scheme://host[:port]"` (default port elided) or `"null"` for opaque/invalid URLs.
+pub fn originOf(u: &str): str {
+    let sp = parseUrlSpan(u)
+    if !sp.valid || sp.opaque { return "null" }
+    let sc = strings.toLowerAscii(u[sp.scS..sp.scE])
+    let host = strings.toLowerAscii(u[sp.hS..sp.hE])
+    let defP = defaultPortForSpan(u, sp.scS, sp.scE)
+    if sp.port > 0 && sp.port != defP { return sc + "://" + host + ":" + intToStr(sp.port) }
+    return sc + "://" + host
+}
+
+/// Canonical lowercase host of a URL (strict scheme), or `""`.
+pub fn hostOf(u: &str): str {
+    let sp = parseUrlSpan(u)
+    return if sp.valid && !sp.opaque { strings.toLowerAscii(u[sp.hS..sp.hE]) } else { "" }
+}
+
+/// Canonical lowercase host of a URL or bare host string, or `""`.
+pub fn hostOfLenient(u: &str): str {
+    let sp = parseUrlSpanLenient(u)
+    return if sp.valid && !sp.opaque { strings.toLowerAscii(u[sp.hS..sp.hE]) } else { "" }
+}
+
+/// Canonical lowercase registrable site (eTLD+1) of a URL, or `""`.
+pub fn registrableSiteOf(u: &str): str {
+    let sp = parseUrlSpan(u)
+    if !sp.valid || sp.opaque { return "" }
+    var hE = sp.hE
+    while hE > sp.hS && u[hE - 1] == byte(46) { hE -= 1 }
+    return strings.toLowerAscii(u[etldPlusOneStart(u, sp.hS, hE)..hE])
+}
+
+/// Resolve an HTML/CSS/JS href or URL reference against a base URL.
+pub fn resolveHref(baseUrl: &str, rawHref: &str): str {
+    let h = strings.trim(rawHref)
+    let hn = len(h)
+    if hn == 0 { return baseUrl.clone() }
+    if hn >= 2 && h[0] == byte(47) && h[1] == byte(47) {
+        let bSp = parseUrlSpan(baseUrl)
+        let isHttp = bSp.valid && eqSpanLit(baseUrl, bSp.scS, bSp.scE, "http")
+        return (if isHttp { "http:" } else { "https:" }) + h
+    }
+    let scEnd = findSchemeEnd(&h)
+    if scEnd > 0 {
+        if eqSpanLit(&h, 0, scEnd, "data") || eqSpanLit(&h, 0, scEnd, "blob") ||
+           eqSpanLit(&h, 0, scEnd, "about") || eqSpanLit(&h, 0, scEnd, "javascript") {
+            return h
+        }
+        if scEnd + 2 < hn && h[scEnd + 1] == byte(47) && h[scEnd + 2] == byte(47) {
+            if eqSpanLit(&h, 0, scEnd, "http") || eqSpanLit(&h, 0, scEnd, "https") ||
+               eqSpanLit(&h, 0, scEnd, "ws") || eqSpanLit(&h, 0, scEnd, "wss") ||
+               eqSpanLit(&h, 0, scEnd, "warc") || eqSpanLit(&h, 0, scEnd, "lexui") {
+                return h
+            }
+        }
+    }
+    match parse(&h, baseUrl) {
+        Ok(u) { return u.href.clone() }
+        Err(_) { return h }
+    }
+}

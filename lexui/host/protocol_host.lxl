@@ -3,6 +3,7 @@
 // Uses only OS-agnostic arena, layout_clay, grid_vt, vk_quads, plat_types, platform, and protocol_wire.
 
 import "ffi"
+import "math"
 import "strings"
 import "collections"
 import "time"
@@ -42,7 +43,7 @@ pub const DESK_EV_CLOSE_WINDOW = 3
 pub const DESK_EV_SET_TITLE = 4
 
 const PREAUTH_MAX_RX_BYTES: int = 8192
-const AUTHED_MAX_RX_BYTES: int = 16 * 1024 * 1024
+const AUTHED_MAX_RX_BYTES: int = 64 * 1024 * 1024
 const SHM_MAX_BYTES: int = 64 * 1024 * 1024
 pub const MAX_PENDING_NOTIFS: int = 64
 
@@ -75,6 +76,8 @@ pub type HostNotif = record {
 pub type ClientConn = record {
     pub id: plat_types.ClientId
     pub isControl: bool
+    pub isPortal: bool
+    pub portalIdx: int
     pub open: bool
     pub authed: bool
     pub workspace: int
@@ -87,6 +90,24 @@ pub type ClientConn = record {
     pub notifWinStartNs: int
     pub notifWinCount: int
     pub workspaceBound: bool
+}
+
+pub type PortalConn = record {
+    pub clientId: plat_types.ClientId
+    pub containerId: u32
+    pub uri: str
+    pub portalSlot: int
+    pub nsSalt: u32
+    pub styleOffset: int
+    pub childRootId: u32
+    pub lastW: int
+    pub lastH: int
+    pub lastThemeId: int
+    pub active: bool
+    pub rawToNs: FastMap[u32, u32]
+    pub nsToRaw: FastMap[u32, u32]
+    pub rawToNsImg: FastMap[u32, u32]
+    pub ownedImgIds: []u32
 }
 
 pub type AppRootBinding = value record {
@@ -158,7 +179,12 @@ pub type ProtoHostState = record {
     pub dragSplitLastW: int
     pub dragScrollId: u32
     pub dragScrollGrabOffY: float
+    pub hoverWidgetId: u32
+    pub activeWidgetId: u32
     pub pendingStepUps: []StepUpReq
+    pub portalConns: []PortalConn
+    pub nextPortalSlot: int
+    pub nextPortalImgId: u32
     pub localSocket: str
     pub requireToken: str
     pub deskMode: bool
@@ -212,7 +238,12 @@ pub fn newProtoHostState(): ProtoHostState {
         dragSplitLastW: 0,
         dragScrollId: u32(0),
         dragScrollGrabOffY: 0.0f,
+        hoverWidgetId: u32(0),
+        activeWidgetId: u32(0),
         pendingStepUps: [],
+        portalConns: [],
+        nextPortalSlot: 1,
+        nextPortalImgId: u32(0x80000001),
         localSocket: "",
         requireToken: "",
         deskMode: false,
@@ -325,6 +356,268 @@ fn findClientIdx(st: &ProtoHostState, cid: plat_types.ClientId): int {
     return -1
 }
 
+fn findPortalByClient(st: &ProtoHostState, cid: plat_types.ClientId): int {
+    for i in 0..len(st.portalConns) {
+        if st.portalConns[i].active && st.portalConns[i].clientId == cid { return i }
+    }
+    return -1
+}
+
+fn findPortalByContainer(st: &ProtoHostState, containerId: u32): int {
+    for i in 0..len(st.portalConns) {
+        if st.portalConns[i].active && st.portalConns[i].containerId == containerId { return i }
+    }
+    return -1
+}
+
+fn findPortalForMappedWidget(st: &ProtoHostState, mappedId: u32): int {
+    if mappedId == u32(0) { return -1 }
+    for i in 0..len(st.portalConns) {
+        if st.portalConns[i].active && st.portalConns[i].nsToRaw.has(&mappedId) { return i }
+    }
+    return -1
+}
+
+fn portalResolveId(st: mut &ProtoHostState, pIdx: int, ar: &arena.NodeArena, rawId: u32, createNew: bool): u32 {
+    if pIdx < 0 || pIdx >= len(st.portalConns) { return rawId }
+    if rawId == u32(0) { return u32(0) }
+    match st.portalConns[pIdx].rawToNs.find(&rawId) {
+        Some(ns) { return ns }
+        None {}
+    }
+    if !createNew { return u32(0) }
+    var ns = (rawId ^ st.portalConns[pIdx].nsSalt) *% u32(0x9E3779B1)
+    ns = ns ^ (ns >> 16)
+    if ns == u32(0) { ns = u32(1) }
+    while ns == u32(0) || ar.lookup(ns) != arena.NULL_IDX || st.portalConns[pIdx].nsToRaw.has(&ns) {
+        ns = ns +% u32(1)
+    }
+    st.portalConns[pIdx].rawToNs.put(rawId, ns)
+    st.portalConns[pIdx].nsToRaw.put(ns, rawId)
+    return ns
+}
+
+fn portalStyleId(st: &ProtoHostState, pIdx: int, rawStyleId: int): int {
+    if pIdx < 0 || pIdx >= len(st.portalConns) || rawStyleId <= 0 { return rawStyleId }
+    return st.portalConns[pIdx].styleOffset + rawStyleId
+}
+
+fn portalFontId(st: &ProtoHostState, pIdx: int, rawFontId: int): int {
+    if pIdx < 0 || pIdx >= len(st.portalConns) || rawFontId < 3 { return rawFontId }
+    return ((st.portalConns[pIdx].portalSlot & 0xFF) << 8) | (rawFontId & 0xFF)
+}
+
+fn portalLinkId(st: &ProtoHostState, pIdx: int, rawLinkId: u64): u64 {
+    if pIdx < 0 || pIdx >= len(st.portalConns) || rawLinkId == u64(0) { return rawLinkId }
+    return (u64(st.portalConns[pIdx].portalSlot & 0xFFFF) << 48) | (rawLinkId & u64(0x0000FFFFFFFFFFFF))
+}
+
+fn portalResolveImgId(st: mut &ProtoHostState, pIdx: int, rawImgId: u32, createNew: bool): u32 {
+    if pIdx < 0 || pIdx >= len(st.portalConns) || rawImgId == u32(0) { return rawImgId }
+    match st.portalConns[pIdx].rawToNsImg.find(&rawImgId) {
+        Some(ns) { return ns }
+        None {}
+    }
+    if !createNew { return u32(0) }
+    var ns = st.nextPortalImgId
+    st.nextPortalImgId = st.nextPortalImgId +% u32(1)
+    if st.nextPortalImgId < u32(0x80000001) { st.nextPortalImgId = u32(0x80000001) }
+    st.portalConns[pIdx].rawToNsImg.put(rawImgId, ns)
+    append(mut &st.portalConns[pIdx].ownedImgIds, ns)
+    return ns
+}
+
+fn portalLookupImgId(st: &ProtoHostState, pIdx: int, rawImgId: u32): u32 {
+    if pIdx < 0 || pIdx >= len(st.portalConns) || rawImgId == u32(0) { return rawImgId }
+    return st.portalConns[pIdx].rawToNsImg.getOr(&rawImgId, u32(0))
+}
+
+fn putU16LE(b: mut &[]byte, off: int, v: int) {
+    b[off] = byte(v & 0xFF)
+    b[off + 1] = byte((v >> 8) & 0xFF)
+}
+
+fn putU32LE(b: mut &[]byte, off: int, v: u32) {
+    let x = int(v)
+    b[off] = byte(x & 0xFF)
+    b[off + 1] = byte((x >> 8) & 0xFF)
+    b[off + 2] = byte((x >> 16) & 0xFF)
+    b[off + 3] = byte((x >> 24) & 0xFF)
+}
+
+fn putU64LE(b: mut &[]byte, off: int, v: u64) {
+    for i in 0..8 {
+        b[off + i] = byte((v >> (i * 8)) & u64(0xFF))
+    }
+}
+
+fn rewritePortalCanvasCmds(st: &ProtoHostState, pIdx: int, b: mut &[]byte) {
+    if pIdx < 0 || pIdx >= len(st.portalConns) || len(b) == 0 { return }
+    var p = 0
+    var guard = 0
+    while p < len(b) && guard < 250000 {
+        guard += 1
+        let op = int(b[p])
+        p += 1
+        if op == arena.CANVAS_CMD_STROKE_POLYLINE {
+            if p + 10 > len(b) { break }
+            p += 8
+            let cnt = int(b[p]) | (int(b[p + 1]) << 8); p += 2
+            if cnt < 2 || p + cnt * 8 > len(b) { break }
+            p += cnt * 8
+        } else if op == arena.CANVAS_CMD_FILL_RECTS {
+            if p + 2 > len(b) { break }
+            let cnt = int(b[p]) | (int(b[p + 1]) << 8); p += 2
+            if cnt < 0 || p + cnt * 24 > len(b) { break }
+            p += cnt * 24
+        } else if op == arena.CANVAS_CMD_STROKE_SEGMENTS {
+            if p + 10 > len(b) { break }
+            p += 8
+            let cnt = int(b[p]) | (int(b[p + 1]) << 8); p += 2
+            if cnt < 0 || p + cnt * 16 > len(b) { break }
+            p += cnt * 16
+        } else if op == arena.CANVAS_CMD_FILL_POLYGON {
+            if p + 6 > len(b) { break }
+            p += 4
+            let cnt = int(b[p]) | (int(b[p + 1]) << 8); p += 2
+            if cnt < 0 || p + cnt * 8 > len(b) { break }
+            p += cnt * 8
+        } else if op == arena.CANVAS_CMD_DRAW_CIRCLES {
+            if p + 2 > len(b) { break }
+            let cnt = int(b[p]) | (int(b[p + 1]) << 8); p += 2
+            if cnt < 0 || p + cnt * 24 > len(b) { break }
+            p += cnt * 24
+        } else if op == arena.CANVAS_CMD_DRAW_TEXT {
+            if p + 16 > len(b) { break }
+            p += 14
+            let nlen = int(b[p]) | (int(b[p + 1]) << 8); p += 2
+            if nlen < 0 || p + nlen > len(b) { break }
+            p += nlen
+        } else if op == arena.CANVAS_CMD_PUSH_CLIP {
+            if p + 16 > len(b) { break }
+            p += 16
+        } else if op == arena.CANVAS_CMD_POP_CLIP {
+            // 0 payload bytes
+        } else if op == arena.CANVAS_CMD_FILL_BORDER_RECT {
+            if p + 44 > len(b) { break }
+            p += 44
+        } else if op == arena.CANVAS_CMD_FILL_GRADIENT {
+            if p + 30 > len(b) { break }
+            p += 30
+        } else if op == arena.CANVAS_CMD_DRAW_IMAGE {
+            if p + 41 > len(b) { break }
+            let imgOff = p + 20
+            let rawImg = u32(int(b[imgOff]) | (int(b[imgOff + 1]) << 8) | (int(b[imgOff + 2]) << 16) | (int(b[imgOff + 3]) << 24))
+            let nsImg = portalLookupImgId(st, pIdx, rawImg)
+            putU32LE(b, imgOff, nsImg)
+            p += 41
+        } else if op == arena.CANVAS_CMD_DRAW_TEXT_RUN {
+            if p + 19 > len(b) { break }
+            let fidOff = p + 8
+            let rawFid = int(b[fidOff]) | (int(b[fidOff + 1]) << 8)
+            putU16LE(b, fidOff, portalFontId(st, pIdx, rawFid))
+            let nlen = int(b[p + 17]) | (int(b[p + 18]) << 8)
+            p += 19
+            if nlen < 0 || p + nlen > len(b) { break }
+            p += nlen
+        } else if op == arena.CANVAS_CMD_HIT_REGION {
+            if p + 26 > len(b) { break }
+            let hk = int(b[p + 17])
+            if hk == arena.CANVAS_HIT_LINK {
+                let idOff = p + 18
+                var rawId = u64(0)
+                for bi in 0..8 { rawId = rawId | (u64(b[idOff + bi]) << (bi * 8)) }
+                putU64LE(b, idOff, portalLinkId(st, pIdx, rawId))
+            }
+            p += 26
+        } else {
+            break
+        }
+    }
+}
+
+fn extractUnixPortalPath(puri: &str): str {
+    match uri.parse(puri) {
+        Some(u) {
+            if u.isLocal() && len(u.socketPath) > 0 { return u.socketPath.clone() }
+        }
+        None {}
+    }
+    if strings.indexOf(puri, "lexui+unix://", 0) != 0 { return "" }
+    var rest = strings.substr(puri, 13, len(puri))
+    let q = strings.indexOf(&rest, "?", 0)
+    if q >= 0 { rest = strings.substr(&rest, 0, q) }
+    return rest
+}
+
+fn disconnectPortal(st: mut &ProtoHostState, host: mut &platform.PlatHost,
+                    ar: mut &arena.NodeArena, pIdx: int, detail: &str) {
+    if pIdx < 0 || pIdx >= len(st.portalConns) || !st.portalConns[pIdx].active { return }
+    let cid = st.portalConns[pIdx].clientId
+    let contId = st.portalConns[pIdx].containerId
+    let childRoot = st.portalConns[pIdx].childRootId
+    for ii in 0..len(st.portalConns[pIdx].ownedImgIds) {
+        ar.undefineImage(st.portalConns[pIdx].ownedImgIds[ii])
+    }
+    st.portalConns[pIdx].active = false
+    st.portalConns[pIdx].childRootId = u32(0)
+    st.portalConns[pIdx].rawToNs.clear()
+    st.portalConns[pIdx].nsToRaw.clear()
+    st.portalConns[pIdx].rawToNsImg.clear()
+    st.portalConns[pIdx].ownedImgIds = []
+    if childRoot != u32(0) {
+        ar.unmount(childRoot)
+    }
+    ar.portalStatus(contId, arena.PORTAL_FAILED, detail)
+    let ci = findClientIdx(st, cid)
+    if ci >= 0 { st.clients[ci].open = false }
+    platform.plat_client_close(host, cid)
+    st.needLayout = true
+    st.needRender = true
+}
+
+fn disconnectPortalWithFb(st: mut &ProtoHostState, host: mut &platform.PlatHost,
+                          ar: mut &arena.NodeArena, fb: mut &vk_quads.VkFrameBuilder,
+                          pIdx: int, detail: &str) {
+    if pIdx >= 0 && pIdx < len(st.portalConns) && st.portalConns[pIdx].active {
+        for ii in 0..len(st.portalConns[pIdx].ownedImgIds) {
+            let iid = st.portalConns[pIdx].ownedImgIds[ii]
+            match ar.definedImage(iid) {
+                Some(prev) { fb.releaseClientImageSlot(prev.texSlot) }
+                None {}
+            }
+        }
+    }
+    disconnectPortal(st, host, ar, pIdx, detail)
+}
+
+pub fn syncPortalContainerSizes(st: mut &ProtoHostState, host: mut &platform.PlatHost,
+                                ar: &arena.NodeArena, metrics: plat_types.SurfaceMetrics) {
+    for i in 0..len(st.portalConns) {
+        if !st.portalConns[i].active { continue }
+        let cIdx = ar.lookup(st.portalConns[i].containerId)
+        if cIdx == arena.NULL_IDX { continue }
+        let cw = int(ar.nodes[int(cIdx)].rw() + 0.5f)
+        let ch = int(ar.nodes[int(cIdx)].rh() + 0.5f)
+        if cw > 0 && ch > 0 &&
+           (cw != st.portalConns[i].lastW || ch != st.portalConns[i].lastH || metrics.themeId != st.portalConns[i].lastThemeId) {
+            st.portalConns[i].lastW = cw
+            st.portalConns[i].lastH = ch
+            st.portalConns[i].lastThemeId = metrics.themeId
+            let pcid = st.portalConns[i].clientId
+            let scale = if metrics.scaleQ16 > u32(0) { float(metrics.scaleQ16) / 65536.0f } else { 1.0f }
+            let pm = plat_types.SurfaceMetrics{
+                winId: metrics.winId,
+                widthPx: max(1, int(float(cw) * scale + 0.5f)),
+                heightPx: max(1, int(float(ch) * scale + 0.5f)),
+                widthPt: cw, heightPt: ch,
+                scaleQ16: metrics.scaleQ16, darkMode: metrics.darkMode, themeId: metrics.themeId
+            }
+            sendSurfaceInfo(st, host, pcid, pm)
+        }
+    }
+}
+
 const HEX_CHARS = "0123456789abcdef"
 
 pub fn hexU32(v: u32): str {
@@ -390,7 +683,7 @@ pub fn sendSurfaceInfo(st: mut &ProtoHostState, host: mut &platform.PlatHost,
 pub fn broadcastSurfaceInfo(st: mut &ProtoHostState, host: mut &platform.PlatHost,
                             m: plat_types.SurfaceMetrics) {
     for i in 0..len(st.clients) {
-        if st.clients[i].open && st.clients[i].authed && !st.clients[i].isControl {
+        if st.clients[i].open && st.clients[i].authed && !st.clients[i].isControl && !st.clients[i].isPortal {
             var ww = protocol_wire.newWireWriter()
             ww.upSurfaceTheme(int(m.winId), m.widthPt, m.heightPt, m.scaleQ16, m.themeId, m.darkMode)
             let frame = ww.finishFrame()
@@ -403,6 +696,17 @@ pub fn broadcastSurfaceInfo(st: mut &ProtoHostState, host: mut &platform.PlatHos
 
 pub fn sendActionUpOpTo(st: mut &ProtoHostState, host: mut &platform.PlatHost,
                         cid: plat_types.ClientId, id: u32, kind: int, mods: int) {
+    let pIdx = findPortalForMappedWidget(st, id)
+    if pIdx >= 0 {
+        let rawId = st.portalConns[pIdx].nsToRaw.getOr(&id, id)
+        let pcid = st.portalConns[pIdx].clientId
+        var ww = protocol_wire.newWireWriter()
+        ww.upAction(rawId, kind, mods)
+        let frame = ww.finishFrame()
+        queueClientBytes(st, pcid, &frame)
+        flushClientTx(st, host, pcid)
+        return
+    }
     if cid == plat_types.NULL_ID { return }
     var ww = protocol_wire.newWireWriter()
     ww.upAction(id, kind, mods)
@@ -474,6 +778,17 @@ pub fn sendInputChangedUpOp(st: mut &ProtoHostState, host: mut &platform.PlatHos
 pub fn sendInputChangedSeqUpOpTo(st: mut &ProtoHostState, host: mut &platform.PlatHost,
                                  cid: plat_types.ClientId, id: u32, committed: bool,
                                  utf8: &str, editSeq: int) {
+    let pIdx = findPortalForMappedWidget(st, id)
+    if pIdx >= 0 {
+        let rawId = st.portalConns[pIdx].nsToRaw.getOr(&id, id)
+        let pcid = st.portalConns[pIdx].clientId
+        var ww = protocol_wire.newWireWriter()
+        ww.upInputChangedSeq(rawId, committed, utf8, editSeq)
+        let frame = ww.finishFrame()
+        queueClientBytes(st, pcid, &frame)
+        flushClientTx(st, host, pcid)
+        return
+    }
     if cid == plat_types.NULL_ID { return }
     var ww = protocol_wire.newWireWriter()
     ww.upInputChangedSeq(id, committed, utf8, editSeq)
@@ -550,6 +865,17 @@ pub fn sendShortcutUpOp(st: mut &ProtoHostState, host: mut &platform.PlatHost,
 
 pub fn sendInputNavUpOpTo(st: mut &ProtoHostState, host: mut &platform.PlatHost,
                           cid: plat_types.ClientId, inputId: u32, navKey: int, mods: int) {
+    let pIdx = findPortalForMappedWidget(st, inputId)
+    if pIdx >= 0 {
+        let rawId = st.portalConns[pIdx].nsToRaw.getOr(&inputId, inputId)
+        let pcid = st.portalConns[pIdx].clientId
+        var ww = protocol_wire.newWireWriter()
+        ww.upInputNav(rawId, navKey, mods)
+        let frame = ww.finishFrame()
+        queueClientBytes(st, pcid, &frame)
+        flushClientTx(st, host, pcid)
+        return
+    }
     if cid == plat_types.NULL_ID { return }
     var ww = protocol_wire.newWireWriter()
     ww.upInputNav(inputId, navKey, mods)
@@ -580,6 +906,17 @@ pub fn sendDroppedUpOp(st: mut &ProtoHostState, host: mut &platform.PlatHost,
 
 pub fn sendCanvasHoverUpOpTo(st: mut &ProtoHostState, host: mut &platform.PlatHost,
                              cid: plat_types.ClientId, canvasId: u32, nx: float, ny: float) {
+    let pIdx = findPortalForMappedWidget(st, canvasId)
+    if pIdx >= 0 {
+        let rawId = st.portalConns[pIdx].nsToRaw.getOr(&canvasId, canvasId)
+        let pcid = st.portalConns[pIdx].clientId
+        var ww = protocol_wire.newWireWriter()
+        ww.upCanvasHover(rawId, nx, ny)
+        let frame = ww.finishFrame()
+        queueClientBytes(st, pcid, &frame)
+        flushClientTx(st, host, pcid)
+        return
+    }
     if cid == plat_types.NULL_ID { return }
     var ww = protocol_wire.newWireWriter()
     ww.upCanvasHover(canvasId, nx, ny)
@@ -595,12 +932,44 @@ pub fn sendCanvasHoverUpOp(st: mut &ProtoHostState, host: mut &platform.PlatHost
 
 pub fn sendOverlayDismissUpOpTo(st: mut &ProtoHostState, host: mut &platform.PlatHost,
                                 cid: plat_types.ClientId, overlayId: u32, reason: int) {
+    let pIdx = findPortalForMappedWidget(st, overlayId)
+    if pIdx >= 0 {
+        let rawId = st.portalConns[pIdx].nsToRaw.getOr(&overlayId, overlayId)
+        let pcid = st.portalConns[pIdx].clientId
+        var ww = protocol_wire.newWireWriter()
+        ww.upOverlayDismiss(rawId, reason)
+        let frame = ww.finishFrame()
+        queueClientBytes(st, pcid, &frame)
+        flushClientTx(st, host, pcid)
+        return
+    }
     if cid == plat_types.NULL_ID { return }
     var ww = protocol_wire.newWireWriter()
     ww.upOverlayDismiss(overlayId, reason)
     let frame = ww.finishFrame()
     queueClientBytes(st, cid, &frame)
     flushClientTx(st, host, cid)
+}
+
+pub fn sendCanvasHitUpOp(st: mut &ProtoHostState, host: mut &platform.PlatHost,
+                         widgetId: u32, hitKind: int, id64: u64, xPt: float, yPt: float) {
+    let pIdx = findPortalForMappedWidget(st, widgetId)
+    if pIdx >= 0 {
+        let rawId = st.portalConns[pIdx].nsToRaw.getOr(&widgetId, widgetId)
+        let pcid = st.portalConns[pIdx].clientId
+        var ww = protocol_wire.newWireWriter()
+        ww.upCanvasHit(rawId, hitKind, id64, xPt, yPt)
+        let frame = ww.finishFrame()
+        queueClientBytes(st, pcid, &frame)
+        flushClientTx(st, host, pcid)
+        return
+    }
+    if st.activeAppClientId == plat_types.NULL_ID { return }
+    var ww = protocol_wire.newWireWriter()
+    ww.upCanvasHit(widgetId, hitKind, id64, xPt, yPt)
+    let frame = ww.finishFrame()
+    queueClientBytes(st, st.activeAppClientId, &frame)
+    flushClientTx(st, host, st.activeAppClientId)
 }
 
 pub fn sendOverlayDismissUpOp(st: mut &ProtoHostState, host: mut &platform.PlatHost,
@@ -618,31 +987,70 @@ fn nextVrSyncSeq(st: mut &ProtoHostState): u32 {
 pub fn sendVirtualRangeUpOpsTo(st: mut &ProtoHostState, host: mut &platform.PlatHost,
                                cid: plat_types.ClientId, ar: &arena.NodeArena,
                                ranges: &[]widgets.ScrollRangeEvent) {
-    if cid == plat_types.NULL_ID || len(ranges) == 0 { return }
-    let seq = nextVrSyncSeq(st)
+    if len(ranges) == 0 { return }
     // WAN tables over-fetch by RTT; local sockets keep the client's 20 rows.
     let remoteOv = remote.overscanRows(ar.originRemote(), ar.originSrtt())
     var ww = protocol_wire.newWireWriter()
+    var seq = u32(0)
+    var needPing = false
     for i in 0..len(ranges) {
         let r = ranges[i]
+        var isPixelOrNonVirt = false
+        let sIdx = ar.lookup(r.scrollId)
+        if sIdx != arena.NULL_IDX && ar.nodes[int(sIdx)].kind() == arena.KIND_SCROLL {
+            let pidx = ar.nodes[int(sIdx)].payloadIdx()
+            if pidx >= 0 && pidx < len(ar.scrolls) {
+                let sc = ar.scrolls[pidx]
+                isPixelOrNonVirt = sc.totalItems <= 0 || sc.rowHPt <= 1
+            }
+        }
+        let ov = if isPixelOrNonVirt { 0 } else if ar.originRemote() { remoteOv } else { r.overscan }
+        let pIdx = findPortalForMappedWidget(st, r.scrollId)
+        if pIdx >= 0 {
+            let rawScrollId = st.portalConns[pIdx].nsToRaw.getOr(&r.scrollId, r.scrollId)
+            let pcid = st.portalConns[pIdx].clientId
+            var pww = protocol_wire.newWireWriter()
+            pww.opCount += 1
+            pww.u8(protocol_wire.UP_VIRTUAL_RANGE)
+            pww.u32(rawScrollId)
+            pww.u32(u32(r.firstRow))
+            pww.u16(r.visibleCount)
+            pww.u16(ov)
+            if !isPixelOrNonVirt {
+                let pseq = nextVrSyncSeq(st)
+                append(mut &st.vrCommits, PendingVrCommit{
+                    clientId: pcid, seq: pseq, scrollId: r.scrollId, mountedFirst: max(0, r.firstRow - max(0, ov))
+                })
+                pww.upPing(pseq)
+            }
+            let pframe = pww.finishFrame()
+            queueClientBytes(st, pcid, &pframe)
+            flushClientTx(st, host, pcid)
+            continue
+        }
+        if cid == plat_types.NULL_ID { continue }
         ww.opCount += 1
         ww.u8(protocol_wire.UP_VIRTUAL_RANGE)
         ww.u32(r.scrollId)
         ww.u32(u32(r.firstRow))
         ww.u16(r.visibleCount)
-        let ov = if ar.originRemote() { remoteOv } else { r.overscan }
         ww.u16(ov)
-        append(mut &st.vrCommits, PendingVrCommit{
-            clientId: cid,
-            seq: seq,
-            scrollId: r.scrollId,
-            mountedFirst: max(0, r.firstRow - max(0, ov))
-        })
+        if !isPixelOrNonVirt {
+            if !needPing { seq = nextVrSyncSeq(st); needPing = true }
+            append(mut &st.vrCommits, PendingVrCommit{
+                clientId: cid,
+                seq: seq,
+                scrollId: r.scrollId,
+                mountedFirst: max(0, r.firstRow - max(0, ov))
+            })
+        }
     }
-    ww.upPing(seq)
-    let frame = ww.finishFrame()
-    queueClientBytes(st, cid, &frame)
-    flushClientTx(st, host, cid)
+    if ww.opCount > 0 && cid != plat_types.NULL_ID {
+        if needPing { ww.upPing(seq) }
+        let frame = ww.finishFrame()
+        queueClientBytes(st, cid, &frame)
+        flushClientTx(st, host, cid)
+    }
 }
 
 pub fn sendVirtualRangeUpOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
@@ -697,7 +1105,8 @@ pub fn onClientConnected(st: mut &ProtoHostState, host: mut &platform.PlatHost,
         bound = true
     }
     append(mut &st.clients, ClientConn{
-        id: cid, isControl: isControl, open: true, authed: !needAuth, workspace: ws,
+        id: cid, isControl: isControl, isPortal: false, portalIdx: -1,
+        open: true, authed: !needAuth, workspace: ws,
         clientSlot: -1, title: "",
         rxBuf: [], rxPos: 0, txBuf: [], ownedPtyIds: [],
         notifWinStartNs: 0, notifWinCount: 0,
@@ -745,7 +1154,27 @@ pub fn setActiveWorkspace(st: mut &ProtoHostState, ws: int) {
     st.needRender = true
 }
 
+pub fn onClientClosedWithArena(st: mut &ProtoHostState, host: mut &platform.PlatHost,
+                               ar: mut &arena.NodeArena, cid: plat_types.ClientId) {
+    let pIdx = findPortalByClient(st, cid)
+    if pIdx >= 0 {
+        disconnectPortal(st, host, ar, pIdx, &"portal disconnected")
+        return
+    }
+    onClientClosed(st, host, cid)
+}
+
 pub fn onClientClosed(st: mut &ProtoHostState, host: mut &platform.PlatHost, cid: plat_types.ClientId) {
+    let pIdx = findPortalByClient(st, cid)
+    if pIdx >= 0 {
+        st.portalConns[pIdx].active = false
+        let ci0 = findClientIdx(st, cid)
+        if ci0 >= 0 { st.clients[ci0].open = false }
+        platform.plat_client_close(host, cid)
+        st.needLayout = true
+        st.needRender = true
+        return
+    }
     var closedSlot = -1
     let ci = findClientIdx(st, cid)
     if ci >= 0 {
@@ -907,14 +1336,29 @@ fn hitTestSubtree(a: &arena.NodeArena, idx: u32, xPt: float, yPt: float): u32 {
     let clipped = (n.flags() & arena.NF_CLIP_CHILDREN) != 0 || n.kind() == arena.KIND_SCROLL
     if clipped && !inside { return u32(0) }
 
-    // Reverse child order so top-painted sibling wins
+    // Reverse child order (and reverse zIndex when any zIndex != 0) so top-painted sibling wins
     var children: []u32 = []
+    var needsZSort = false
+    let hasPos = len(a.posSpecs) > 0
     var c = n.firstChild
     while c != arena.NULL_IDX {
         if a.nodes[int(c)].kind() != arena.KIND_OVERLAY {
             append(mut &children, c)
+            if hasPos && a.nodeZIndex(c) != 0 { needsZSort = true }
         }
         c = a.nodes[int(c)].nextSibling
+    }
+    if needsZSort {
+        for ki in 1..len(children) {
+            let cur = children[ki]
+            let curZ = a.nodeZIndex(cur)
+            var j = ki - 1
+            while j >= 0 && a.nodeZIndex(children[j]) > curZ {
+                children[j + 1] = children[j]
+                j -= 1
+            }
+            children[j + 1] = cur
+        }
     }
     var i = len(children) - 1
     while i >= 0 {
@@ -922,7 +1366,7 @@ fn hitTestSubtree(a: &arena.NodeArena, idx: u32, xPt: float, yPt: float): u32 {
         if chit != u32(0) { return chit }
         i -= 1
     }
-    if inside && (n.flags() & arena.NF_INTERACTIVE) != 0 {
+    if inside && (n.flags() & arena.NF_INTERACTIVE) != 0 && (n.stateBits() & arena.STATE_DISABLED) == 0 {
         return n.widgetId
     }
     return u32(0)
@@ -989,8 +1433,222 @@ fn escapeQuoted(s: &str): str {
     return out + "\""
 }
 
+type DumpClipBox = value record {
+    minX: float
+    minY: float
+    maxX: float
+    maxY: float
+}
+
+fn dU8(b: &[byte], p: mut &int): int {
+    if p >= len(b) { return -1 }
+    let v = int(b[p])
+    p += 1
+    return v
+}
+
+fn dU16(b: &[byte], p: mut &int): int {
+    if p + 1 >= len(b) { return -1 }
+    let v = int(b[p]) | (int(b[p + 1]) << 8)
+    p += 2
+    return v
+}
+
+fn dU32(b: &[byte], p: mut &int): u32 {
+    if p + 3 >= len(b) { return u32(0) }
+    let v = u32(int(b[p]) | (int(b[p + 1]) << 8) | (int(b[p + 2]) << 16) | (int(b[p + 3]) << 24))
+    p += 4
+    return v
+}
+
+fn dU64(b: &[byte], p: mut &int): u64 {
+    if p + 7 >= len(b) { return u64(0) }
+    var v = u64(0)
+    for i in 0..8 {
+        v = v | (u64(b[p + i]) << (i * 8))
+    }
+    p += 8
+    return v
+}
+
+fn dF32(b: &[byte], p: mut &int): float {
+    let u = int(dU32(b, p))
+    let s = if u >= 2147483648 { u - 4294967296 } else { u }
+    return math.fromBits32(i32(s))
+}
+
+fn rectIntersectsClip(c: DumpClipBox, rx: float, ry: float, rw: float, rh: float): bool {
+    return c.maxX > c.minX && c.maxY > c.minY &&
+           rx + rw > c.minX && rx < c.maxX && ry + rh > c.minY && ry < c.maxY
+}
+
+fn dumpCanvasVirtualLines(a: &arena.NodeArena, n: arena.LayoutNode, childDepth: int,
+                          clipMinX: float, clipMinY: float, clipMaxX: float, clipMaxY: float,
+                          includeOverscan: bool, out: mut &[]str) {
+    let pidx = n.payloadIdx()
+    if pidx < 0 || pidx >= len(a.canvases) { return }
+    let cv = &a.canvases[pidx]
+    let b = &cv.cmds
+    if len(b) == 0 { return }
+    let scaleToBox = (cv.canvasFlags & arena.CF_SCALE_TO_BOX) != 0
+    let sx = if scaleToBox && cv.logicalW > 0.0f && n.rw() > 0.0f { n.rw() / cv.logicalW } else { 1.0f }
+    let sy = if scaleToBox && cv.logicalH > 0.0f && n.rh() > 0.0f { n.rh() / cv.logicalH } else { 1.0f }
+    let unitS = if sx < sy { sx } else { sy }
+    var indent = "  "
+    for _i in 0..childDepth { indent += "  " }
+    let baseClip = if includeOverscan {
+        DumpClipBox{minX: n.rx(), minY: n.ry(), maxX: n.rx() + n.rw(), maxY: n.ry() + n.rh()}
+    } else {
+        DumpClipBox{
+            minX: max(clipMinX, n.rx()),
+            minY: max(clipMinY, n.ry()),
+            maxX: min(clipMaxX, n.rx() + n.rw()),
+            maxY: min(clipMaxY, n.ry() + n.rh())
+        }
+    }
+    var clips: []DumpClipBox = [baseClip]
+    var p = 0
+    var guard = 0
+    while p < len(b) && guard < 250000 {
+        guard += 1
+        let op = dU8(b, mut &p)
+        if op < 0 { break }
+        if op == arena.CANVAS_CMD_STROKE_POLYLINE {
+            if p + 10 > len(b) { break }
+            p += 8
+            let cnt = dU16(b, mut &p)
+            if cnt < 2 || p + cnt * 8 > len(b) { break }
+            p += cnt * 8
+        } else if op == arena.CANVAS_CMD_FILL_RECTS {
+            let cnt = dU16(b, mut &p)
+            if cnt < 0 || p + cnt * 24 > len(b) { break }
+            p += cnt * 24
+        } else if op == arena.CANVAS_CMD_STROKE_SEGMENTS {
+            if p + 10 > len(b) { break }
+            p += 8
+            let cnt = dU16(b, mut &p)
+            if cnt < 0 || p + cnt * 16 > len(b) { break }
+            p += cnt * 16
+        } else if op == arena.CANVAS_CMD_FILL_POLYGON {
+            if p + 6 > len(b) { break }
+            p += 4
+            let cnt = dU16(b, mut &p)
+            if cnt < 0 || p + cnt * 8 > len(b) { break }
+            p += cnt * 8
+        } else if op == arena.CANVAS_CMD_DRAW_CIRCLES {
+            let cnt = dU16(b, mut &p)
+            if cnt < 0 || p + cnt * 24 > len(b) { break }
+            p += cnt * 24
+        } else if op == arena.CANVAS_CMD_DRAW_TEXT {
+            if p + 16 > len(b) { break }
+            p += 14
+            let nlen = dU16(b, mut &p)
+            if nlen < 0 || p + nlen > len(b) { break }
+            p += nlen
+        } else if op == arena.CANVAS_CMD_PUSH_CLIP {
+            if p + 16 > len(b) { break }
+            let cx = n.rx() + dF32(b, mut &p) * sx
+            let cy = n.ry() + dF32(b, mut &p) * sy
+            let cw = max(0.0f, dF32(b, mut &p) * sx)
+            let ch = max(0.0f, dF32(b, mut &p) * sy)
+            let par = clips[len(clips) - 1]
+            append(mut &clips, DumpClipBox{
+                minX: max(par.minX, cx), minY: max(par.minY, cy),
+                maxX: min(par.maxX, cx + cw), maxY: min(par.maxY, cy + ch)
+            })
+        } else if op == arena.CANVAS_CMD_POP_CLIP {
+            if len(clips) > 1 { let _pop = pop(mut &clips) }
+        } else if op == arena.CANVAS_CMD_FILL_BORDER_RECT {
+            if p + 44 > len(b) { break }
+            p += 44
+        } else if op == arena.CANVAS_CMD_FILL_GRADIENT {
+            if p + 30 > len(b) { break }
+            p += 30
+        } else if op == arena.CANVAS_CMD_DRAW_IMAGE {
+            if p + 41 > len(b) { break }
+            let ix = n.rx() + dF32(b, mut &p) * sx
+            let iy = n.ry() + dF32(b, mut &p) * sy
+            let iw = dF32(b, mut &p) * sx
+            let ih = dF32(b, mut &p) * sy
+            let _rad = dF32(b, mut &p)
+            let imgId = dU32(b, mut &p)
+            p += 17 // fitMode(1) + su0..sv1(16)
+            let curClip = clips[len(clips) - 1]
+            if iw > 0.0f && ih > 0.0f && rectIntersectsClip(curClip, ix, iy, iw, ih) {
+                var imW = 0
+                var imH = 0
+                var imSlot = -1
+                match a.definedImage(imgId) {
+                    Some(im) {
+                        imW = im.wPx
+                        imH = im.hPx
+                        imSlot = im.texSlot
+                    }
+                    None {}
+                }
+                let coords = "(" + roundPt(ix).toStr() + "," + roundPt(iy).toStr() + " " +
+                             max(0, roundPt(iw)).toStr() + "x" + max(0, roundPt(ih)).toStr() + ")"
+                let line = indent + "[" + childDepth.toStr() + "] Image " + hexU32(imgId) + " " + coords +
+                           " " + imW.toStr() + "x" + imH.toStr() + "px slot=" + imSlot.toStr() +
+                           " id=" + imgId.toStr()
+                append(out, line)
+            }
+        } else if op == arena.CANVAS_CMD_DRAW_TEXT_RUN {
+            if p + 19 > len(b) { break }
+            let tx = n.rx() + dF32(b, mut &p) * sx
+            let ty = n.ry() + dF32(b, mut &p) * sy
+            let _fid = dU16(b, mut &p)
+            let _ff = dU8(b, mut &p)
+            let sizePt = dU16(b, mut &p)
+            let _rgba = dU32(b, mut &p)
+            let nlen = dU16(b, mut &p)
+            if nlen < 0 || p + nlen > len(b) { break }
+            let txtStart = p
+            p += nlen
+            if nlen == 0 { continue }
+            let effSz = if sizePt > 0 { float(sizePt) } else { 14.0f }
+            let tw = max(1.0f, float(nlen) * effSz * 0.55f * unitS)
+            let th = max(1.0f, effSz * 1.25f * unitS)
+            let curClip = clips[len(clips) - 1]
+            if rectIntersectsClip(curClip, tx, ty, tw, th) {
+                var tb: []byte = []
+                for i in 0..nlen { append(mut &tb, b[txtStart + i]) }
+                let txt = strFromBytes(&tb)
+                let coords = "(" + roundPt(tx).toStr() + "," + roundPt(ty).toStr() + " " +
+                             max(0, roundPt(tw)).toStr() + "x" + max(0, roundPt(th)).toStr() + ")"
+                let line = indent + "[" + childDepth.toStr() + "] Text #00000000 " + coords + " " +
+                           escapeQuoted(&txt)
+                append(out, line)
+            }
+        } else if op == arena.CANVAS_CMD_HIT_REGION {
+            if p + 26 > len(b) { break }
+            let hx = n.rx() + dF32(b, mut &p) * sx
+            let hy = n.ry() + dF32(b, mut &p) * sy
+            let hw = dF32(b, mut &p) * sx
+            let hh = dF32(b, mut &p) * sy
+            let _ck = dU8(b, mut &p)
+            let hk = dU8(b, mut &p)
+            let id64 = dU64(b, mut &p)
+            let curClip = clips[len(clips) - 1]
+            if hw > 0.0f && hh > 0.0f && rectIntersectsClip(curClip, hx, hy, hw, hh) {
+                let rKind = if hk == arena.CANVAS_HIT_LINK { "Link" } else { "Button" }
+                let widHex = hexU32(u32(id64 & u64(0xFFFFFFFF)))
+                let coords = "(" + roundPt(hx).toStr() + "," + roundPt(hy).toStr() + " " +
+                             max(0, roundPt(hw)).toStr() + "x" + max(0, roundPt(hh)).toStr() + ")"
+                let line = indent + "[" + childDepth.toStr() + "] " + rKind + " " + widHex + " " + coords +
+                           " [INTERACTIVE] id=" + id64.toStr()
+                append(out, line)
+            }
+        } else {
+            break
+        }
+    }
+}
+
 fn dumpSubtreeLines(a: &arena.NodeArena, idx: u32, depth: int, maxDepth: int,
-                    modalIdx: u32, inOverlay: bool, includeOverscan: bool, out: mut &[]str) {
+                    modalIdx: u32, inOverlay: bool, includeOverscan: bool,
+                    clipMinX: float, clipMinY: float, clipMaxX: float, clipMaxY: float,
+                    out: mut &[]str) {
     if idx == arena.NULL_IDX || int(idx) >= len(a.nodes) { return }
     if maxDepth > 0 && depth > maxDepth { return }
     let n = a.nodes[int(idx)]
@@ -1107,6 +1765,21 @@ fn dumpSubtreeLines(a: &arena.NodeArena, idx: u32, depth: int, maxDepth: int,
     append(out, line)
     if foldedChild { return }
 
+    if k == arena.KIND_CANVAS && (maxDepth == 0 || depth + 1 <= maxDepth) {
+        dumpCanvasVirtualLines(a, n, depth + 1, clipMinX, clipMinY, clipMaxX, clipMaxY, includeOverscan, out)
+    }
+
+    var childMinX = clipMinX
+    var childMinY = clipMinY
+    var childMaxX = clipMaxX
+    var childMaxY = clipMaxY
+    if k == arena.KIND_SCROLL || (n.flags() & arena.NF_CLIP_CHILDREN) != 0 {
+        childMinX = max(clipMinX, n.rx())
+        childMinY = max(clipMinY, n.ry())
+        childMaxX = min(clipMaxX, n.rx() + n.rw())
+        childMaxY = min(clipMaxY, n.ry() + n.rh())
+    }
+
     var c = n.firstChild
     while c != arena.NULL_IDX {
         var skipOverscan = false
@@ -1117,7 +1790,8 @@ fn dumpSubtreeLines(a: &arena.NodeArena, idx: u32, depth: int, maxDepth: int,
             }
         }
         if !skipOverscan {
-            dumpSubtreeLines(a, c, depth + 1, maxDepth, modalIdx, false, includeOverscan, out)
+            dumpSubtreeLines(a, c, depth + 1, maxDepth, modalIdx, false, includeOverscan,
+                             childMinX, childMinY, childMaxX, childMaxY, out)
         }
         c = a.nodes[int(c)].nextSibling
     }
@@ -1134,9 +1808,11 @@ pub fn serializeInspectDumpWithFlags(a: &arena.NodeArena, rootIdx: u32, title: &
         hdr += " modal=" + hexU32(modalId)
     }
     let incOv = (flags & protocol_wire.IF_INCLUDE_OVERSCAN) != 0
+    let vpW = float(m.widthPt)
+    let vpH = float(m.heightPt)
     var lines: []str = [hdr]
     if rootIdx != arena.NULL_IDX {
-        dumpSubtreeLines(a, rootIdx, 0, maxDepth, modalIdx, false, incOv, mut &lines)
+        dumpSubtreeLines(a, rootIdx, 0, maxDepth, modalIdx, false, incOv, 0.0f, 0.0f, vpW, vpH, mut &lines)
     }
     var winOvs: []u32 = []
     for i in 0..len(a.overlayRoots) {
@@ -1149,7 +1825,7 @@ pub fn serializeInspectDumpWithFlags(a: &arena.NodeArena, rootIdx: u32, title: &
     if len(winOvs) > 0 {
         append(mut &lines, "  OVERLAY_STACK (" + len(winOvs).toStr() + " active):")
         for i in 0..len(winOvs) {
-            dumpSubtreeLines(a, winOvs[i], 0, maxDepth, modalIdx, true, incOv, mut &lines)
+            dumpSubtreeLines(a, winOvs[i], 0, maxDepth, modalIdx, true, incOv, 0.0f, 0.0f, vpW, vpH, mut &lines)
         }
     }
     var joined = ""
@@ -1351,7 +2027,7 @@ pub fn pollAndProcessClients(st: mut &ProtoHostState, host: mut &platform.PlatHo
         } else {
             match res.status {
                 plat_types.IoStatus.Closed {
-                    onClientClosed(st, host, cid)
+                    onClientClosedWithArena(st, host, ar, cid)
                     return
                 }
                 else { break }
@@ -1372,17 +2048,17 @@ pub fn pollAndProcessClients(st: mut &ProtoHostState, host: mut &platform.PlatHo
             if !st.clients[curCi].authed {
                 eprintln("[lexdesk] auth reject token cid=" + int(cid).toStr())
             }
-            onClientClosed(st, host, cid)
+            onClientClosedWithArena(st, host, ar, cid)
             return
         }
         if !st.clients[curCi].authed && int(hdr.payloadBytes) > 4096 {
             eprintln("[lexdesk] auth reject token cid=" + int(cid).toStr())
-            onClientClosed(st, host, cid)
+            onClientClosedWithArena(st, host, ar, cid)
             return
         }
         if int(hdr.payloadBytes) > AUTHED_MAX_RX_BYTES {
             eprintln("[lexdesk] rx overflow cid=" + int(cid).toStr())
-            onClientClosed(st, host, cid)
+            onClientClosedWithArena(st, host, ar, cid)
             return
         }
         let needEnd = rxPos + protocol_wire.FRAME_HEADER_BYTES + int(hdr.payloadBytes)
@@ -1482,6 +2158,7 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
                  cellW: int, cellH: int, lineH: int, scrollback: int,
                  fgColor: int, bgColor: int, cursorColor: int, palette: &[]int) {
     var pongSeqs: []u32 = []
+    let pIdx = findPortalByClient(st, cid)
     for _oi in 0..opCount {
         if rd.err || rd.avail() <= 0 { break }
         let op = rd.u8()
@@ -1491,21 +2168,30 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
         } else if op == protocol_wire.OP_DEFINE_STYLE {
             let sid = rd.u16()
             let sdef = rd.styleDef()
-            ar.defineStyle(sid, sdef)
+            ar.defineStyle(portalStyleId(st, pIdx, sid), sdef)
             st.needRender = true
         } else if op == protocol_wire.OP_MOUNT {
-            let id = rd.u32()
-            let parentId = rd.u32()
-            let prevSibId = rd.u32()
+            let rawId = rd.u32()
+            let rawParentId = rd.u32()
+            let rawPrevSibId = rd.u32()
             let kind = rd.u8()
             let flags = rd.u16()
-            let styleId = rd.u16()
+            let rawStyleId = rd.u16()
             let pad = rd.pad4()
             let gap = rd.u8()
             let sx = rd.axisSpec()
             let sy = rd.axisSpec()
+            let id = portalResolveId(st, pIdx, ar, rawId, true)
+            var parentId = portalResolveId(st, pIdx, ar, rawParentId, false)
+            var prevSibId = portalResolveId(st, pIdx, ar, rawPrevSibId, false)
+            let styleId = portalStyleId(st, pIdx, rawStyleId)
+            if pIdx >= 0 && rawParentId == u32(0) {
+                parentId = st.portalConns[pIdx].containerId
+                prevSibId = u32(0)
+                st.portalConns[pIdx].childRootId = id
+            }
             let _idx = ar.mount(id, parentId, prevSibId, kind, flags, styleId, pad, gap, sx, sy)
-            if parentId == u32(0) && kind != arena.KIND_OVERLAY {
+            if pIdx < 0 && parentId == u32(0) && kind != arena.KIND_OVERLAY {
                 if st.deskMode {
                     if !isDeskSecondaryRoot(st, cid, id) {
                         let ciMount = findClientIdx(st, cid)
@@ -1546,25 +2232,40 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
             st.needLayout = true
             st.needRender = true
         } else if op == protocol_wire.OP_UNMOUNT {
-            let id = rd.u32()
-            ar.unmount(id)
-            var kept: []AppRootBinding = []
-            for b in st.appRoots {
-                if !(b.clientId == cid && b.rootId == id) { append(mut &kept, b) }
+            let id = portalResolveId(st, pIdx, ar, rd.u32(), false)
+            if id != u32(0) {
+                let contPortal = findPortalByContainer(st, id)
+                if contPortal >= 0 {
+                    disconnectPortalWithFb(st, host, ar, fb, contPortal, &"unmounted")
+                }
+                ar.unmount(id)
+                if pIdx < 0 {
+                    var kept: []AppRootBinding = []
+                    for b in st.appRoots {
+                        if !(b.clientId == cid && b.rootId == id) { append(mut &kept, b) }
+                    }
+                    st.appRoots = kept
+                    if st.activeAppClientId == cid && st.appRootId == id { st.appRootId = u32(0) }
+                } else if st.portalConns[pIdx].childRootId == id {
+                    st.portalConns[pIdx].childRootId = u32(0)
+                }
             }
-            st.appRoots = kept
-            if st.activeAppClientId == cid && st.appRootId == id { st.appRootId = u32(0) }
             st.needLayout = true
             st.needRender = true
         } else if op == protocol_wire.OP_MOVE {
-            let id = rd.u32()
-            let newParentId = rd.u32()
-            let prevSibId = rd.u32()
+            let id = portalResolveId(st, pIdx, ar, rd.u32(), false)
+            let rawNewP = rd.u32()
+            let newParentId = if pIdx >= 0 && rawNewP == u32(0) {
+                st.portalConns[pIdx].containerId
+            } else {
+                portalResolveId(st, pIdx, ar, rawNewP, false)
+            }
+            let prevSibId = portalResolveId(st, pIdx, ar, rd.u32(), false)
             ar.moveNode(id, newParentId, prevSibId)
             st.needLayout = true
             st.needRender = true
         } else if op == protocol_wire.OP_CLEAR_CHILDREN {
-            let parentId = rd.u32()
+            let parentId = portalResolveId(st, pIdx, ar, rd.u32(), false)
             ar.clearChildren(parentId)
             st.needLayout = true
             st.needRender = true
@@ -1698,11 +2399,11 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
                 }
             }
         } else if op == protocol_wire.OP_PATCH_BOX {
-            let id = rd.u32()
+            let id = portalResolveId(st, pIdx, ar, rd.u32(), false)
             let mask = rd.u16()
             var sid = 0; var fl = 0; var pd = u32(0); var gp = 0
             var sx = arena.axisFit(); var sy = arena.axisFit()
-            if (mask & arena.PB_STYLE) != 0 { sid = rd.u16() }
+            if (mask & arena.PB_STYLE) != 0 { sid = portalStyleId(st, pIdx, rd.u16()) }
             if (mask & arena.PB_FLAGS) != 0 { fl = rd.u16() }
             if (mask & arena.PB_PAD) != 0 { pd = rd.pad4() }
             if (mask & arena.PB_GAP) != 0 { gp = rd.u8() }
@@ -1715,7 +2416,7 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
             st.needLayout = true
             st.needRender = true
         } else if op == protocol_wire.OP_PATCH_TEXT {
-            let id = rd.u32()
+            let id = portalResolveId(st, pIdx, ar, rd.u32(), false)
             let txt = rd.str32()
             let ackSeq = rd.u16()
             // A stale echo of our own typing must not move the caret back.
@@ -1725,20 +2426,21 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
                 st.needRender = true
             }
         } else if op == protocol_wire.OP_PATCH_SPANS {
-            let id = rd.u32()
+            let id = portalResolveId(st, pIdx, ar, rd.u32(), false)
             let sc = rd.u16()
             var spans: []arena.TextSpan = []
             for _si in 0..sc {
                 let w0 = rd.u32()
                 let fg = rd.u32()
-                append(mut &spans, arena.TextSpan{word0: w0, fgRgba: fg})
+                let lid = portalLinkId(st, pIdx, rd.u64())
+                append(mut &spans, arena.TextSpan{word0: w0, fgRgba: fg, linkId: lid})
             }
             let txt = rd.str32()
             ar.patchSpans(id, &txt, &spans)
             st.needLayout = true
             st.needRender = true
         } else if op == protocol_wire.OP_PATCH_SCROLL {
-            let id = rd.u32()
+            let id = portalResolveId(st, pIdx, ar, rd.u32(), false)
             let tot = int(rd.u32())
             let rh = rd.u16()
             let srow = rd.i32()
@@ -1746,8 +2448,8 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
             st.needLayout = true
             st.needRender = true
         } else if op == protocol_wire.OP_PATCH_OVERLAY {
-            let id = rd.u32()
-            let anc = rd.u32()
+            let id = portalResolveId(st, pIdx, ar, rd.u32(), false)
+            let anc = portalResolveId(st, pIdx, ar, rd.u32(), false)
             let pl = rd.u8()
             let ox = rd.i16()
             let oy = rd.i16()
@@ -1756,7 +2458,7 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
             st.needLayout = true
             st.needRender = true
         } else if op == protocol_wire.OP_PATCH_GRID_COLS {
-            let id = rd.u32()
+            let id = portalResolveId(st, pIdx, ar, rd.u32(), false)
             let nCols = rd.u8()
             let gFlags = rd.u8()
             let cGap = rd.u16()
@@ -1811,7 +2513,7 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
                 st.shmSlots[si].ptr = nullPtr()
             }
         } else if op == protocol_wire.OP_PATCH_IMAGE {
-            let id = rd.u32()
+            let id = portalResolveId(st, pIdx, ar, rd.u32(), false)
             let slotIdx = rd.u16()
             let off = int(rd.u32())
             let wPx = rd.u16()
@@ -1828,30 +2530,101 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
                         let pidx = ar.nodes[int(nIdx)].payloadIdx()
                         if pidx >= 0 && pidx < len(ar.images) { prevSlot = ar.images[pidx].texSlot }
                     }
-                    let assignedSlot = fb.uploadClientImage(prevSlot, wPx, hPx, rgba)
-                    ar.setImagePayload(id, assignedSlot, wPx, hPx, fmt)
+                    let rect = fb.uploadClientImageAtlas(prevSlot, wPx, hPx, rgba)
+                    ar.setImagePayloadUv(id, rect.texSlot, wPx, hPx, fmt, rect.u0, rect.v0, rect.u1, rect.v1)
                     st.needRender = true
                 }
             }
         } else if op == protocol_wire.OP_PATCH_CANVAS {
-            let id = rd.u32()
+            let id = portalResolveId(st, pIdx, ar, rd.u32(), false)
             let cflags = rd.u16()
             let lw = rd.f32()
             let lh = rd.f32()
-            let cmds = rd.bytes32()
+            var cmds = rd.bytes32()
+            if pIdx >= 0 {
+                rewritePortalCanvasCmds(st, pIdx, mut &cmds)
+            }
             ar.patchCanvas(id, cflags, lw, lh, &cmds)
             st.needLayout = true
             st.needRender = true
         } else if op == protocol_wire.OP_PATCH_EXT_FLAGS {
-            let id = rd.u32()
+            let id = portalResolveId(st, pIdx, ar, rd.u32(), false)
             let andMask = rd.u32()
             let orMask = rd.u32()
             ar.patchExtFlags(id, andMask, orMask)
             st.needRender = true
         } else if op == protocol_wire.OP_SET_FOCUS {
-            let id = rd.u32()
+            let id = portalResolveId(st, pIdx, ar, rd.u32(), false)
             ar.setFocus(id)
             st.needRender = true
+        } else if op == protocol_wire.OP_PATCH_POS {
+            let id = portalResolveId(st, pIdx, ar, rd.u32(), false)
+            let ox = rd.f32()
+            let oy = rd.f32()
+            let zi = rd.i16()
+            let pf = rd.u16()
+            ar.patchPos(id, ox, oy, zi, pf)
+            st.needLayout = true
+            st.needRender = true
+        } else if op == protocol_wire.OP_DEFINE_FONT {
+            let rawFontId = rd.u16()
+            let fontId = portalFontId(st, pIdx, rawFontId)
+            let ttfBytes = rd.bytes32()
+            if ar.defineFont(fontId, &ttfBytes) {
+                fb.syncCustomFonts(ar)
+                st.needLayout = true
+                st.needRender = true
+            }
+        } else if op == protocol_wire.OP_DEFINE_IMAGE {
+            let rawImgId = rd.u32()
+            let wPx = rd.u16()
+            let hPx = rd.u16()
+            let fmt = rd.u8()
+            let data = rd.bytes32()
+            let isUndef = wPx == 0 || hPx == 0 || len(data) == 0
+            let imgId = portalResolveImgId(st, pIdx, rawImgId, !isUndef)
+            if isUndef {
+                if imgId != u32(0) {
+                    match ar.definedImage(imgId) {
+                        Some(prev) { fb.releaseClientImageSlot(prev.texSlot) }
+                        None {}
+                    }
+                    ar.undefineImage(imgId)
+                    st.needRender = true
+                }
+            } else {
+                let needBytes = wPx * hPx * 4
+                if len(data) >= needBytes {
+                    var rgba: []byte = []
+                    if fmt == protocol_wire.IMG_FMT_BGRA8 {
+                        rgba = array(needBytes, byte(0))
+                        var bi = 0
+                        while bi + 3 < needBytes {
+                            rgba[bi] = data[bi + 2]
+                            rgba[bi + 1] = data[bi + 1]
+                            rgba[bi + 2] = data[bi]
+                            rgba[bi + 3] = data[bi + 3]
+                            bi += 4
+                        }
+                    } else {
+                        rgba = data
+                    }
+                    var prevSlot = 0
+                    match ar.definedImage(imgId) {
+                        Some(prev) {
+                            prevSlot = prev.texSlot
+                            fb.releaseClientImageSlot(prev.texSlot)
+                        }
+                        None {}
+                    }
+                    let rect = fb.uploadClientImageAtlas(prevSlot, wPx, hPx, rgba)
+                    ar.defineImage(imgId, arena.ImagePayload{
+                        texSlot: rect.texSlot, wPx: wPx, hPx: hPx, fmt: fmt,
+                        u0: rect.u0, v0: rect.v0, u1: rect.u1, v1: rect.v1
+                    })
+                    st.needRender = true
+                }
+            }
         } else if op == protocol_wire.OP_SET_POLICY {
             let policy = rd.u32()
             let on = rd.u8() != 0
@@ -1865,41 +2638,126 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
             st.windowTitle = ar.originKey() + ar.currentRoute()
             st.needRender = true
         } else if op == protocol_wire.OP_DEFINE_LINK {
-            let lid = rd.u16()
+            let lid = portalLinkId(st, pIdx, rd.u64())
             let target = rd.str16()
-            if strings.indexOf(&target, "entity:", 0) == 0 {
+            if strings.indexOf(&target, "app:", 0) == 0 {
+                let stripped = strings.substr(&target, 4, len(target))
+                ar.defineLink64(lid, arena.LINK_ROUTE, &stripped, "", "")
+            } else if strings.indexOf(&target, "entity:", 0) == 0 {
                 match uri.parseEntity(&target) {
-                    Some(e) { ar.defineLink(lid, arena.LINK_ENTITY, &target, &e.entityType, &e.entityValue) }
+                    Some(e) { ar.defineLink64(lid, arena.LINK_ENTITY, &target, &e.entityType, &e.entityValue) }
                     None {}
                 }
             } else if strings.indexOf(&target, "https://", 0) == 0 {
-                ar.defineLink(lid, arena.LINK_EXTERNAL, &target, "", "")
+                ar.defineLink64(lid, arena.LINK_EXTERNAL, &target, "", "")
             } else {
-                ar.defineLink(lid, arena.LINK_ROUTE, &target, "", "")
+                ar.defineLink64(lid, arena.LINK_ROUTE, &target, "", "")
             }
             st.needRender = true
         } else if op == protocol_wire.OP_MOUNT_PORTAL {
-            let containerId = rd.u32()
+            let containerId = portalResolveId(st, pIdx, ar, rd.u32(), false)
             let _pflags = rd.u8()
             let puri = rd.str16()
-            ar.markSandbox(containerId)
-            var originKey = ar.originKey()
-            match uri.parse(&puri) {
-                Some(p) { originKey = p.originKey() }
-                None {}
+            let prevPortal = findPortalByContainer(st, containerId)
+            if len(puri) == 0 {
+                if prevPortal >= 0 {
+                    disconnectPortalWithFb(st, host, ar, fb, prevPortal, &"unmounted")
+                }
+                st.needLayout = true
+                st.needRender = true
+            } else if prevPortal >= 0 && st.portalConns[prevPortal].active && st.portalConns[prevPortal].uri == puri {
+                // Already mounted on this exact portal URI; keep live connection.
+            } else {
+                ar.markSandbox(containerId)
+                var originKey = ar.originKey()
+                match uri.parse(&puri) {
+                    Some(p) { originKey = p.originKey() }
+                    None {}
+                }
+                if prevPortal >= 0 {
+                    disconnectPortalWithFb(st, host, ar, fb, prevPortal, &"replaced")
+                }
+                ar.mountPortal(containerId, &puri, &originKey)
+                if strings.indexOf(&puri, "lexui+unix://", 0) == 0 {
+                    let sockPath = extractUnixPortalPath(&puri)
+                    match platform.plat_connect_unix_client(host, &sockPath) {
+                        Ok(portalCid) {
+                            let newPIdx = len(st.portalConns)
+                            var pSlot = st.nextPortalSlot
+                            for _try in 0..254 {
+                                var inUse = false
+                                for pi in 0..len(st.portalConns) {
+                                    if st.portalConns[pi].active && st.portalConns[pi].portalSlot == pSlot {
+                                        inUse = true; break
+                                    }
+                                }
+                                if !inUse { break }
+                                pSlot = if pSlot >= 254 { 1 } else { pSlot + 1 }
+                            }
+                            st.nextPortalSlot = if pSlot >= 254 { 1 } else { pSlot + 1 }
+                            let salt = (containerId ^ u32(newPIdx + 1)) *% u32(0x9E3779B1)
+                            var initW = 0
+                            var initH = 0
+                            var pm = plat_types.SurfaceMetrics{
+                                winId: metrics.winId, widthPx: metrics.widthPx, heightPx: metrics.heightPx,
+                                widthPt: metrics.widthPt, heightPt: metrics.heightPt,
+                                scaleQ16: metrics.scaleQ16, darkMode: metrics.darkMode, themeId: metrics.themeId
+                            }
+                            let cIdx = ar.lookup(containerId)
+                            if cIdx != arena.NULL_IDX {
+                                let cw = int(ar.nodes[int(cIdx)].rw() + 0.5f)
+                                let ch = int(ar.nodes[int(cIdx)].rh() + 0.5f)
+                                if cw > 0 && ch > 0 {
+                                    pm.widthPt = cw
+                                    pm.heightPt = ch
+                                    initW = cw
+                                    initH = ch
+                                }
+                            }
+                            append(mut &st.portalConns, PortalConn{
+                                clientId: portalCid,
+                                containerId: containerId,
+                                uri: puri.clone(),
+                                portalSlot: pSlot,
+                                nsSalt: if salt == u32(0) { u32(0x517CC1B7) } else { salt },
+                                styleOffset: 16384 + (pSlot - 1) * 192,
+                                childRootId: u32(0),
+                                lastW: initW,
+                                lastH: initH,
+                                lastThemeId: metrics.themeId,
+                                active: true,
+                                rawToNs: newFastMap[u32, u32](),
+                                nsToRaw: newFastMap[u32, u32](),
+                                rawToNsImg: newFastMap[u32, u32](),
+                                ownedImgIds: []
+                            })
+                            append(mut &st.clients, ClientConn{
+                                id: portalCid, isControl: false, isPortal: true, portalIdx: newPIdx,
+                                open: true, authed: true, workspace: st.activeWorkspace,
+                                clientSlot: -1, title: "",
+                                rxBuf: [], rxPos: 0, txBuf: [], ownedPtyIds: [],
+                                notifWinStartNs: 0, notifWinCount: 0,
+                                workspaceBound: true
+                            })
+                            ar.portalStatus(containerId, arena.PORTAL_READY, "connected")
+                            sendSurfaceInfo(st, host, portalCid, pm)
+                        }
+                        Err(errMsg) {
+                            ar.portalStatus(containerId, arena.PORTAL_FAILED, &errMsg)
+                        }
+                    }
+                } else {
+                    ar.portalStatus(containerId, arena.PORTAL_FAILED, "portal transport unavailable")
+                }
+                st.needLayout = true
+                st.needRender = true
             }
-            ar.mountPortal(containerId, &puri, &originKey)
-            // No QUIC client or child-stream transport is linked in this tree;
-            // report the failure in place rather than blanking the parent.
-            ar.portalStatus(containerId, arena.PORTAL_FAILED, "portal transport unavailable")
-            st.needLayout = true
-            st.needRender = true
         } else if op == protocol_wire.OP_STEP_UP_AUTH {
             let reqId = rd.u32()
             let acr = rd.str16()
             append(mut &st.pendingStepUps, StepUpReq{reqId: reqId, acr: acr})
         } else if op == protocol_wire.OP_PATCH_IMAGE_BLOB {
-            let id = rd.u32()
+            let id = portalResolveId(st, pIdx, ar, rd.u32(), false)
             let fmt = rd.u8()
             let wPx = rd.u16()
             let hPx = rd.u16()
@@ -1917,8 +2775,8 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
                         let ih = im.h
                         var rgba: []byte = []
                         for bi in 0..len(im.px) { append(mut &rgba, im.px[bi]) }
-                        let slot = fb.uploadClientImage(prevSlot, iw, ih, rgba)
-                        ar.setImagePayload(id, slot, iw, ih, fmt)
+                        let rect = fb.uploadClientImageAtlas(prevSlot, iw, ih, rgba)
+                        ar.setImagePayloadUv(id, rect.texSlot, iw, ih, fmt, rect.u0, rect.v0, rect.u1, rect.v1)
                         st.needRender = true
                     }
                 }
@@ -2650,9 +3508,141 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
                     flushClientTx(st, host, st.activeAppClientId)
                 } else {
                     let hitWid = hitTestInteractiveTree(ar, rIdx, xPt, yPt)
-                    if hitWid != u32(0) && (pKind == 1 || pKind == 0) && st.activeAppClientId != plat_types.NULL_ID {
+                    if pKind == 2 {
+                        if hitWid != st.hoverWidgetId {
+                            if st.hoverWidgetId != u32(0) {
+                                ar.setStateBit(st.hoverWidgetId, arena.STATE_HOVERED, false)
+                            }
+                            st.hoverWidgetId = hitWid
+                            if hitWid != u32(0) {
+                                ar.setStateBit(hitWid, arena.STATE_HOVERED, true)
+                            }
+                            st.needRender = true
+                        }
+                        if hitWid != u32(0) {
+                            let hIdx = ar.lookup(hitWid)
+                            if hIdx != arena.NULL_IDX && ar.nodes[int(hIdx)].kind() == arena.KIND_INPUT {
+                                platform.plat_set_cursor(host, u32(wid), plat_types.CursorShape.Text)
+                            } else if hIdx != arena.NULL_IDX && ar.nodes[int(hIdx)].kind() == arena.KIND_CANVAS {
+                                match widgets.canvasHitAt(ar, hIdx, xPt, yPt) {
+                                    Some(ch) {
+                                        if ch.cursorKind == arena.CANVAS_CURSOR_POINTER {
+                                            platform.plat_set_cursor(host, u32(wid), plat_types.CursorShape.Pointer)
+                                        } else if ch.cursorKind == arena.CANVAS_CURSOR_TEXT {
+                                            platform.plat_set_cursor(host, u32(wid), plat_types.CursorShape.Text)
+                                        } else {
+                                            platform.plat_set_cursor(host, u32(wid), plat_types.CursorShape.Default)
+                                        }
+                                    }
+                                    None {
+                                        platform.plat_set_cursor(host, u32(wid), plat_types.CursorShape.Default)
+                                    }
+                                }
+                            } else {
+                                platform.plat_set_cursor(host, u32(wid), plat_types.CursorShape.Pointer)
+                            }
+                        } else {
+                            let cvWid = widgets.canvasAt(ar, rIdx, xPt, yPt)
+                            if cvWid != u32(0) {
+                                match widgets.canvasHitAt(ar, ar.lookup(cvWid), xPt, yPt) {
+                                    Some(ch) {
+                                        if ch.cursorKind == arena.CANVAS_CURSOR_POINTER {
+                                            platform.plat_set_cursor(host, u32(wid), plat_types.CursorShape.Pointer)
+                                        } else if ch.cursorKind == arena.CANVAS_CURSOR_TEXT {
+                                            platform.plat_set_cursor(host, u32(wid), plat_types.CursorShape.Text)
+                                        } else {
+                                            platform.plat_set_cursor(host, u32(wid), plat_types.CursorShape.Default)
+                                        }
+                                    }
+                                    None {
+                                        platform.plat_set_cursor(host, u32(wid), plat_types.CursorShape.Default)
+                                    }
+                                }
+                            } else {
+                                platform.plat_set_cursor(host, u32(wid), plat_types.CursorShape.Default)
+                            }
+                        }
+                    } else if pKind == 3 {
+                        if st.activeWidgetId != u32(0) {
+                            ar.setStateBit(st.activeWidgetId, arena.STATE_ACTIVE, false)
+                            st.activeWidgetId = u32(0)
+                            st.needRender = true
+                        }
+                    }
+                    var dispatchedClick = false
+                    if (pKind == 1 || pKind == 0) && btn != 3 && st.activeAppClientId != plat_types.NULL_ID {
+                        var cvClickWid = u32(0)
+                        if hitWid != u32(0) {
+                            let chkIdx = ar.lookup(hitWid)
+                            if chkIdx != arena.NULL_IDX && ar.nodes[int(chkIdx)].kind() == arena.KIND_CANVAS {
+                                cvClickWid = hitWid
+                            }
+                        } else {
+                            cvClickWid = widgets.canvasAt(ar, rIdx, xPt, yPt)
+                        }
+                        if cvClickWid != u32(0) {
+                            let cvClickIdx = ar.lookup(cvClickWid)
+                            match widgets.canvasHitAt(ar, cvClickIdx, xPt, yPt) {
+                                Some(ch) {
+                                    if ch.hitKind == arena.CANVAS_HIT_LINK {
+                                        match ar.linkById64(ch.id64) {
+                                            Some(l) {
+                                                if l.kind == arena.LINK_EXTERNAL {
+                                                    let _ok = platform.plat_open_url(host, &l.target)
+                                                } else {
+                                                    var navTarget = l.target.clone()
+                                                    if l.kind == arena.LINK_ENTITY {
+                                                        match links.defaultEntityUri(&l.entityType, &l.entityValue) {
+                                                            Some(u) { navTarget = u }
+                                                            None { navTarget = "" }
+                                                        }
+                                                    }
+                                                    if len(navTarget) > 0 {
+                                                        append(mut &st.barriers, PendingBarrier{
+                                                            ctrlClientId: cid, syncSeq: syncSeq, winId: wid, rootId: effRoot,
+                                                            flags: 0, maxDepth: 0, status: protocol_wire.STATUS_OK
+                                                        })
+                                                        var ww = protocol_wire.newWireWriter()
+                                                        ww.upNavigate(0, &navTarget)
+                                                        ww.upPing(syncSeq)
+                                                        let frame = ww.finishFrame()
+                                                        queueClientBytes(st, st.activeAppClientId, &frame)
+                                                        flushClientTx(st, host, st.activeAppClientId)
+                                                        dispatchedClick = true
+                                                    }
+                                                }
+                                            }
+                                            None {}
+                                        }
+                                    } else if hitWid == u32(0) && ch.hitKind == arena.CANVAS_HIT_NODE {
+                                        append(mut &st.barriers, PendingBarrier{
+                                            ctrlClientId: cid, syncSeq: syncSeq, winId: wid, rootId: effRoot,
+                                            flags: 0, maxDepth: 0, status: protocol_wire.STATUS_OK
+                                        })
+                                        var ww = protocol_wire.newWireWriter()
+                                        ww.upCanvasHit(cvClickWid, ch.hitKind, ch.id64, ch.xPt, ch.yPt)
+                                        ww.upPing(syncSeq)
+                                        let frame = ww.finishFrame()
+                                        queueClientBytes(st, st.activeAppClientId, &frame)
+                                        flushClientTx(st, host, st.activeAppClientId)
+                                        dispatchedClick = true
+                                    }
+                                }
+                                None {}
+                            }
+                        }
+                    }
+                    if !dispatchedClick && hitWid != u32(0) && (pKind == 1 || pKind == 0) && st.activeAppClientId != plat_types.NULL_ID {
+                        if pKind == 1 {
+                            if st.activeWidgetId != u32(0) && st.activeWidgetId != hitWid {
+                                ar.setStateBit(st.activeWidgetId, arena.STATE_ACTIVE, false)
+                            }
+                            st.activeWidgetId = hitWid
+                            ar.setStateBit(hitWid, arena.STATE_ACTIVE, true)
+                            st.needRender = true
+                        }
+                        let hitIdx = ar.lookup(hitWid)
                         if btn != 3 {
-                            let hitIdx = ar.lookup(hitWid)
                             let wasFocused = hitIdx != arena.NULL_IDX &&
                                              (ar.nodes[int(hitIdx)].stateBits() & arena.STATE_FOCUSED) != 0
                             let _pd = widgets.handleInputPointerDown(ar, hitWid, xPt, yPt, (mods & 3) != 0, 1, wasFocused)
@@ -2664,16 +3654,27 @@ fn applyFrameOps(st: mut &ProtoHostState, host: mut &platform.PlatHost,
                             flags: 0, maxDepth: 0, status: protocol_wire.STATUS_OK
                         })
                         var ww = protocol_wire.newWireWriter()
-                        if btn != 3 && widgets.canvasReportsHover(ar, hitWid) {
-                            let norm = widgets.canvasNormalized(ar, hitWid, xPt, yPt)
-                            ww.upCanvasHover(hitWid, norm[0], norm[1])
+                        if btn != 3 && hitIdx != arena.NULL_IDX && ar.nodes[int(hitIdx)].kind() == arena.KIND_CANVAS {
+                            match widgets.canvasHitAt(ar, hitIdx, xPt, yPt) {
+                                Some(ch) {
+                                    ww.upCanvasHit(hitWid, ch.hitKind, ch.id64, ch.xPt, ch.yPt)
+                                }
+                                None {
+                                    let lpt = widgets.canvasLogicalCoords(ar, hitIdx, xPt, yPt)
+                                    ww.upCanvasHit(hitWid, 0, u64(0), lpt[0], lpt[1])
+                                }
+                            }
+                            if widgets.canvasReportsHover(ar, hitWid) {
+                                let norm = widgets.canvasNormalized(ar, hitWid, xPt, yPt)
+                                ww.upCanvasHover(hitWid, norm[0], norm[1])
+                            }
                         }
                         ww.upAction(hitWid, actKind, mods)
                         ww.upPing(syncSeq)
                         let frame = ww.finishFrame()
                         queueClientBytes(st, st.activeAppClientId, &frame)
                         flushClientTx(st, host, st.activeAppClientId)
-                    } else {
+                    } else if !dispatchedClick {
                         let dump = serializeInspectDump(ar, rIdx, &effTitle, effM, 0)
                         var ww = protocol_wire.newWireWriter()
                         ww.upInspectDump(syncSeq, protocol_wire.STATUS_OK, &dump)

@@ -1,0 +1,2315 @@
+// run_wpt: Open-source Web Platform Tests (WPT) conformance runner for LexWeb.
+//
+// Modes (runs all by default, or pass --suite url|dom|css-mq|css-sel|css-flex|css-grid|css-floats):
+//   Mode A: WHATWG URL Test Vectors (url/resources/urltestdata.json) against WebRuntime `new URL(input, base)`
+//   Mode B: WPT testharness.js + check-layout-th.js HTML tests at standard 800x600 viewport across:
+//           dom/nodes, css/mediaqueries, css/selectors/parsing, css/css-flexbox, css/css-grid, css/CSS2/floats
+
+import "fs"
+import "io"
+import "json"
+import "math"
+import "os"
+import "proc"
+import "strings"
+import "time"
+import "../css/cascade" as cas
+import "../css/css_parse" as css
+import "../css/layout"
+import "../dom/arena_dom" as dom
+import "../js/js_value"
+import "../js/web_api"
+
+const VIEWPORT_W: float = 800.0f
+const VIEWPORT_H: float = 600.0f
+const DEFAULT_MAX_OPS: int = 500000
+const DEFAULT_TURN_DEADLINE_NS: int = 1500000000 // 1.5s per turn
+
+// ================================================================ Data Types
+
+type SuiteResult = record {
+    name: str
+    relDir: str
+    reftests: int
+    filesRun: int
+    filesAllPass: int
+    filesWithHarnessErr: int
+    filesPanicked: int
+    subtestsPassed: int
+    subtestsTotal: int
+    elapsedMs: float
+}
+
+type FileRunOutcome = record {
+    passed: int
+    failed: int
+    harnessErr: str
+    failures: []str
+}
+
+type ClusterEntry = record {
+    key: str
+    count: int
+}
+
+// ================================================================ String & Sorting Helpers
+
+fn sortStrings(xs: mut &[]str) {
+    let n = len(xs)
+    for i in 1..n {
+        let key = xs[i].clone()
+        var j = i - 1
+        while j >= 0 && xs[j] > key {
+            xs[j + 1] = xs[j].clone()
+            j -= 1
+        }
+        xs[j + 1] = key
+    }
+}
+
+fn addCluster(m: mut &FastMap[str, int], raw: &str) {
+    let k = normalizeFailureKey(raw)
+    if len(k) == 0 { return }
+    match m.get(&k) {
+        Some(c) { m.put(k, c + 1) }
+        None { m.put(k, 1) }
+    }
+}
+
+fn normalizeFailureKey(raw: &str): str {
+    var s = strings.trim(raw)
+    if len(s) == 0 { return "" }
+    // Keep only first line
+    let nl = strings.indexOfByte(&s, byte(10), 0)
+    if nl >= 0 { s = strings.trim(s[0..nl]) }
+    // Group WHATWG URL parser errors by error kind (strip trailing ": <specific-url>")
+    if strings.startsWith(&s, "valid URL threw: TypeError: url: ") {
+        let rest = s[33..len(s)].clone()
+        let col = strings.indexOf(&rest, ": ", 0)
+        var reason = if col > 0 { rest[0..col].clone() } else { rest }
+        // Collapse byte offset numbers like "at byte 19"
+        let atByte = strings.indexOf(&reason, " at byte ", 0)
+        if atByte > 0 {
+            let paren = strings.indexOf(&reason, " (", atByte)
+            if paren > 0 { reason = reason[0..atByte].clone() + reason[paren..len(reason)].clone() }
+            else { reason = reason[0..atByte].clone() }
+        }
+        s = "valid URL threw: " + reason
+    }
+    // Collapse specific expected/actual numeric values or quotes for cleaner clustering
+    if strings.contains(&s, "assert_equals: ") {
+        let idx = strings.indexOf(&s, "expected ", 0)
+        if idx > 0 {
+            let prefix = strings.trim(s[0..idx])
+            if len(prefix) > 15 { s = prefix + "(expected != actual)" }
+        }
+    }
+    // Truncate long error strings
+    if len(s) > 110 { s = s[0..110].clone() + "..." }
+    return s
+}
+
+fn sanitizeTsv(s: &str): str {
+    var out = ""
+    for i in 0..len(s) {
+        let c = strByte(s, i)
+        if c == byte(9) || c == byte(10) || c == byte(13) { out.addByte(byte(' ')) }
+        else { out.addByte(c) }
+    }
+    return out
+}
+
+fn topClusters(m: &FastMap[str, int], limit: int): []ClusterEntry {
+    var items: []ClusterEntry = []
+    for i in 0..m.size() {
+        append(mut &items, ClusterEntry{key: m.keyAt(i).clone(), count: m.valAt(i)})
+    }
+    // Insertion sort descending by count using swap
+    for i in 1..len(items) {
+        var j = i
+        while j > 0 && (items[j - 1].count < items[j].count || (items[j - 1].count == items[j].count && items[j - 1].key > items[j].key)) {
+            let k1 = items[j - 1].key.clone()
+            let c1 = items[j - 1].count
+            items[j - 1] = ClusterEntry{key: items[j].key.clone(), count: items[j].count}
+            items[j] = ClusterEntry{key: k1, count: c1}
+            j -= 1
+        }
+    }
+    var outN = len(items)
+    if outN > limit { outN = limit }
+    var out: []ClusterEntry = withCapacity(outN)
+    for i in 0..outN {
+        append(mut &out, ClusterEntry{key: items[i].key.clone(), count: items[i].count})
+    }
+    return out
+}
+
+fn roundF(x: float): float {
+    return if x >= 0.0f { float(int(x + 0.5f)) } else { float(int(x - 0.5f)) }
+}
+
+fn pctStr(num: int, den: int): str {
+    if den <= 0 { return "0.0%" }
+    let p = (float(num) * 100.0f) / float(den)
+    return math.fixed(p, 1) + "%"
+}
+
+fn resolveWptPath(wptDir: &str, testRelPath: &str, refPath: &str): str {
+    var clean = strings.trim(refPath)
+    // Strip query string / fragment
+    let qi = strings.indexOfByte(&clean, byte(63), 0)
+    if qi >= 0 { clean = clean[0..qi].clone() }
+    let hi = strings.indexOfByte(&clean, byte(35), 0)
+    if hi >= 0 { clean = clean[0..hi].clone() }
+    if len(clean) == 0 { return "" }
+    if strings.startsWith(&clean, "http://") || strings.startsWith(&clean, "https://") || strings.startsWith(&clean, "//") {
+        return ""
+    }
+    let baseDir = fs.clean(wptDir)
+    var resolved = ""
+    if strByte(&clean, 0) == byte(47) {
+        resolved = fs.clean(&fs.join(&baseDir, &clean[1..len(clean)]))
+    } else {
+        let testDir = fs.dirName(testRelPath)
+        resolved = fs.clean(&fs.join(&fs.join(&baseDir, &testDir), &clean))
+    }
+    if resolved != baseDir && !strings.startsWith(&resolved, &(baseDir + "/")) {
+        return ""
+    }
+    return resolved
+}
+
+fn displayName(d: byte): str {
+    if d == css.DISP_NONE { return "none" }
+    if d == css.DISP_BLOCK { return "block" }
+    if d == css.DISP_INLINE { return "inline" }
+    if d == css.DISP_INLINE_BLOCK { return "inline-block" }
+    if d == css.DISP_FLEX { return "flex" }
+    if d == css.DISP_INLINE_FLEX { return "inline-flex" }
+    if d == css.DISP_GRID { return "grid" }
+    if d == css.DISP_INLINE_GRID { return "inline-grid" }
+    if d == css.DISP_TABLE { return "table" }
+    if d == css.DISP_TABLE_ROW { return "table-row" }
+    if d == css.DISP_TABLE_CELL { return "table-cell" }
+    if d == css.DISP_LIST_ITEM { return "list-item" }
+    return "block"
+}
+
+// ================================================================ Mode A: WHATWG URL Test Vectors
+
+fn runUrlSuite(wptDir: &str, verbose: bool, maxOps: int) {
+    let t0 = time.monotonicNs()
+    let dataPath = fs.join(wptDir, "url/resources/urltestdata.json")
+    var raw = ""
+    match io.read(&dataPath) {
+        Ok(s) { raw = s }
+        Err(e) {
+            eprintln("ERROR: failed to read " + dataPath + ": " + e.toStr())
+            return
+        }
+    }
+    var root = json.null()
+    match json.parse(&raw) {
+        Ok(j) { root = j }
+        Err(e) {
+            eprintln("ERROR: failed to parse urltestdata.json: " + e.toStr())
+            return
+        }
+    }
+    var rt = match web_api.newWebRuntime("http://web-platform.test:8000/") {
+        Ok(r) { r }
+        Err(e) { panic("newWebRuntime failed: " + e) }
+    }
+    rt.vm.maxOpsPerTurn = maxOps
+    rt.vm.turnDeadlineNs = DEFAULT_TURN_DEADLINE_NS
+
+    // Install fast URL test helper inside VM once (reads globals __u_in, __u_base, __u_has_base)
+    let helperJs = `
+        globalThis.__wptRunUrl = function() {
+            try {
+                var u = globalThis.__u_has_base ? new URL(globalThis.__u_in, globalThis.__u_base) : new URL(globalThis.__u_in);
+                globalThis.__u_ok = true;
+                globalThis.__u_err = "";
+                globalThis.__u_href = u.href;
+                globalThis.__u_origin = u.origin;
+                globalThis.__u_protocol = u.protocol;
+                globalThis.__u_username = u.username;
+                globalThis.__u_password = u.password;
+                globalThis.__u_host = u.host;
+                globalThis.__u_hostname = u.hostname;
+                globalThis.__u_port = u.port;
+                globalThis.__u_pathname = u.pathname;
+                globalThis.__u_search = u.search;
+                globalThis.__u_hash = u.hash;
+            } catch (e) {
+                globalThis.__u_ok = false;
+                globalThis.__u_err = (e && e.name ? e.name + ": " : "") + (e && e.message ? e.message : String(e));
+            }
+        };
+    `
+    match rt.evalStr(helperJs) {
+        Ok(_) {}
+        Err(e) {
+            eprintln("ERROR: URL helper eval failed: " + e)
+            return
+        }
+    }
+
+    let pIn = rt.vm.heap.internProp("__u_in")
+    let pBase = rt.vm.heap.internProp("__u_base")
+    let pHasBase = rt.vm.heap.internProp("__u_has_base")
+    let pOk = rt.vm.heap.internProp("__u_ok")
+    let pErr = rt.vm.heap.internProp("__u_err")
+    let pHref = rt.vm.heap.internProp("__u_href")
+    let pOrigin = rt.vm.heap.internProp("__u_origin")
+    let pProto = rt.vm.heap.internProp("__u_protocol")
+    let pUser = rt.vm.heap.internProp("__u_username")
+    let pPass = rt.vm.heap.internProp("__u_password")
+    let pHostname = rt.vm.heap.internProp("__u_hostname")
+    let pPort = rt.vm.heap.internProp("__u_port")
+    let pPathname = rt.vm.heap.internProp("__u_pathname")
+    let pSearch = rt.vm.heap.internProp("__u_search")
+    let pHash = rt.vm.heap.internProp("__u_hash")
+
+    var total = 0
+    var passed = 0
+    var failTotal = 0
+    var failPassed = 0
+    var validTotal = 0
+    var validPassed = 0
+    var clusters: FastMap[str, int] = newFastMap[str, int]()
+    var fieldMismatches: FastMap[str, int] = newFastMap[str, int]()
+    var originChecked = 0
+    var originMatched = 0
+    var userPassChecked = 0
+    var userPassMatched = 0
+
+    let n = root.size()
+    for i in 0..n {
+        let item = root.item(i)
+        if !item.isObject() { continue }
+        total += 1
+
+        let inputStr = match item.field("input").asStr() { Some(s) { s } None { "" } }
+        var hasBase = false
+        var baseStr = ""
+        match item.get("base") {
+            Some(bv) {
+                match bv.asStr() {
+                    Some(bs) { hasBase = true; baseStr = bs }
+                    None {}
+                }
+            }
+            None {}
+        }
+        let expectFailure = match item.get("failure") {
+            Some(fv) { match fv.asBool() { Some(b) { b } None { false } } }
+            None { false }
+        }
+
+        let g = rt.vm.globalObjIdx
+        rt.vm.heap.setProp(g, pIn, rt.vm.heap.newStr(&inputStr))
+        rt.vm.heap.setProp(g, pBase, rt.vm.heap.newStr(&baseStr))
+        rt.vm.heap.setProp(g, pHasBase, js_value.valBool(hasBase))
+
+        let evRes = rt.evalStr("__wptRunUrl();")
+        if evRes.isErr() {
+            addCluster(mut &clusters, "VM eval error")
+            continue
+        }
+
+        let gotOk = js_value.asBool(rt.vm.heap.getProp(g, pOk))
+        if expectFailure {
+            failTotal += 1
+            if !gotOk {
+                passed += 1
+                failPassed += 1
+            } else {
+                let gotHref = rt.vm.valToStr(rt.vm.heap.getProp(g, pHref))
+                addCluster(mut &clusters, "failure=true expected throw, parsed instead")
+                if verbose {
+                    println("  URL FAIL [expect failure]: input=" + inputStr + " base=" + baseStr + " got=" + gotHref)
+                }
+            }
+            continue
+        }
+
+        validTotal += 1
+        if !gotOk {
+            let errStr = rt.vm.valToStr(rt.vm.heap.getProp(g, pErr))
+            addCluster(mut &clusters, "valid URL threw: " + errStr)
+            if verbose {
+                println("  URL FAIL [threw]: input=" + inputStr + " base=" + baseStr + " err=" + errStr)
+            }
+            continue
+        }
+
+        // Check core 7 fields: href, protocol, hostname, port, pathname, search, hash
+        var vecOk = true
+        var firstDiff = ""
+
+        let expHref = match item.field("href").asStr() { Some(s) { s } None { "" } }
+        let gotHref = rt.vm.valToStr(rt.vm.heap.getProp(g, pHref))
+        if gotHref != expHref {
+            vecOk = false
+            addCluster(mut &fieldMismatches, "href mismatch")
+            if len(firstDiff) == 0 { firstDiff = "href mismatch" }
+        }
+
+        let expProto = match item.field("protocol").asStr() { Some(s) { s } None { "" } }
+        let gotProto = rt.vm.valToStr(rt.vm.heap.getProp(g, pProto))
+        if gotProto != expProto {
+            vecOk = false
+            addCluster(mut &fieldMismatches, "protocol mismatch")
+            if len(firstDiff) == 0 { firstDiff = "protocol mismatch" }
+        }
+
+        let expHost = match item.field("hostname").asStr() { Some(s) { s } None { "" } }
+        let gotHost = rt.vm.valToStr(rt.vm.heap.getProp(g, pHostname))
+        if gotHost != expHost {
+            vecOk = false
+            addCluster(mut &fieldMismatches, "hostname mismatch")
+            if len(firstDiff) == 0 { firstDiff = "hostname mismatch" }
+        }
+
+        let expPort = match item.field("port").asStr() { Some(s) { s } None { "" } }
+        let gotPort = rt.vm.valToStr(rt.vm.heap.getProp(g, pPort))
+        if gotPort != expPort {
+            vecOk = false
+            addCluster(mut &fieldMismatches, "port mismatch")
+            if len(firstDiff) == 0 { firstDiff = "port mismatch" }
+        }
+
+        let expPath = match item.field("pathname").asStr() { Some(s) { s } None { "" } }
+        let gotPath = rt.vm.valToStr(rt.vm.heap.getProp(g, pPathname))
+        if gotPath != expPath {
+            vecOk = false
+            addCluster(mut &fieldMismatches, "pathname mismatch")
+            if len(firstDiff) == 0 { firstDiff = "pathname mismatch" }
+        }
+
+        let expSearch = match item.field("search").asStr() { Some(s) { s } None { "" } }
+        let gotSearch = rt.vm.valToStr(rt.vm.heap.getProp(g, pSearch))
+        if gotSearch != expSearch {
+            vecOk = false
+            addCluster(mut &fieldMismatches, "search mismatch")
+            if len(firstDiff) == 0 { firstDiff = "search mismatch" }
+        }
+
+        let expHash = match item.field("hash").asStr() { Some(s) { s } None { "" } }
+        let gotHash = rt.vm.valToStr(rt.vm.heap.getProp(g, pHash))
+        if gotHash != expHash {
+            vecOk = false
+            addCluster(mut &fieldMismatches, "hash mismatch")
+            if len(firstDiff) == 0 { firstDiff = "hash mismatch" }
+        }
+
+        // Secondary tracking: origin, username, password
+        match item.get("origin") {
+            Some(ov) {
+                match ov.asStr() {
+                    Some(expOrig) {
+                        originChecked += 1
+                        let gotOrig = rt.vm.valToStr(rt.vm.heap.getProp(g, pOrigin))
+                        if gotOrig == expOrig { originMatched += 1 }
+                    }
+                    None {}
+                }
+            }
+            None {}
+        }
+        let uVal = rt.vm.heap.getProp(g, pUser)
+        let pwVal = rt.vm.heap.getProp(g, pPass)
+        userPassChecked += 1
+        if !js_value.isUndef(uVal) && !js_value.isUndef(pwVal) {
+            let expU = match item.field("username").asStr() { Some(s) { s } None { "" } }
+            let expP = match item.field("password").asStr() { Some(s) { s } None { "" } }
+            if rt.vm.valToStr(uVal) == expU && rt.vm.valToStr(pwVal) == expP {
+                userPassMatched += 1
+            }
+        }
+
+        if vecOk {
+            passed += 1
+            validPassed += 1
+        } else {
+            addCluster(mut &clusters, "field mismatch: " + firstDiff)
+            if verbose {
+                println("  URL FAIL [" + firstDiff + "]: input=" + inputStr + " base=" + baseStr + " got.href=" + gotHref + " exp.href=" + expHref)
+            }
+        }
+    }
+
+    let elapsedMs = float(time.monotonicNs() - t0) / 1000000.0f
+    println("")
+    println("========================================================================")
+    println("MODE A: WHATWG URL Test Vectors (url/resources/urltestdata.json)")
+    println("========================================================================")
+    println("  Total passed:   " + intToStr(passed) + " / " + intToStr(total) + " (" + pctStr(passed, total) + ")  [" + math.fixed(elapsedMs, 1) + " ms]")
+    println("  Valid URLs:     " + intToStr(validPassed) + " / " + intToStr(validTotal) + " (" + pctStr(validPassed, validTotal) + ")")
+    println("  Failure URLs:   " + intToStr(failPassed) + " / " + intToStr(failTotal) + " (" + pctStr(failPassed, failTotal) + ")")
+    println("  Extra props:    origin=" + intToStr(originMatched) + "/" + intToStr(originChecked) + " (" + pctStr(originMatched, originChecked) + "), username/password=" + intToStr(userPassMatched) + "/" + intToStr(userPassChecked))
+    println("  Top URL failure clusters:")
+    let topU = topClusters(&clusters, 10)
+    for i in 0..len(topU) {
+        println("    " + intToStr(topU[i].count) + "x  " + topU[i].key)
+    }
+    println("  Per-field mismatch counts (across valid URLs):")
+    let topF = topClusters(&fieldMismatches, 10)
+    for i in 0..len(topF) {
+        println("    " + intToStr(topF[i].count) + "x  " + topF[i].key)
+    }
+}
+
+// ================================================================ Mode B: WPT Testharness + check-layout-th.js Shim
+
+fn wptShimJs(): str {
+    return `
+(function() {
+    var g = globalThis;
+    if (typeof g.window === 'undefined') g.window = g;
+    if (typeof g.self === 'undefined') g.self = g;
+    if (typeof g.top === 'undefined') g.top = g;
+    if (typeof g.parent === 'undefined') g.parent = g;
+    if (typeof g.frames === 'undefined') g.frames = [];
+
+    if (typeof g.DOMException === 'undefined') {
+        function DOMException(message, name) {
+            this.message = message || '';
+            this.name = name || 'Error';
+            this.code = DOMException[this.name] || 0;
+        }
+        DOMException.prototype = Object.create(Error.prototype);
+        DOMException.prototype.constructor = DOMException;
+        var codes = {
+            INDEX_SIZE_ERR: 1, DOMSTRING_SIZE_ERR: 2, HIERARCHY_REQUEST_ERR: 3,
+            WRONG_DOCUMENT_ERR: 4, INVALID_CHARACTER_ERR: 5, NO_DATA_ALLOWED_ERR: 6,
+            NO_MODIFICATION_ALLOWED_ERR: 7, NOT_FOUND_ERR: 8, NOT_SUPPORTED_ERR: 9,
+            INUSE_ATTRIBUTE_ERR: 10, INVALID_STATE_ERR: 11, SYNTAX_ERR: 12,
+            INVALID_MODIFICATION_ERR: 13, NAMESPACE_ERR: 14, INVALID_ACCESS_ERR: 15,
+            VALIDATION_ERR: 16, TYPE_MISMATCH_ERR: 17, SECURITY_ERR: 18,
+            NETWORK_ERR: 19, ABORT_ERR: 20, URL_MISMATCH_ERR: 21,
+            QUOTA_EXCEEDED_ERR: 22, TIMEOUT_ERR: 23, INVALID_NODE_TYPE_ERR: 24,
+            DATA_CLONE_ERR: 25
+        };
+        for (var k in codes) {
+            DOMException[k] = codes[k];
+            DOMException.prototype[k] = codes[k];
+        }
+        g.DOMException = DOMException;
+    }
+
+    var state = {
+        tests: [],
+        passed: 0,
+        failed: 0,
+        failures: [],
+        harnessErr: '',
+        explicitDone: false,
+        doneCalled: false,
+        completionCbs: [],
+        resultCbs: [],
+        startCbs: [],
+        promiseQueue: [],
+        asyncPending: []
+    };
+    g.__wptState = state;
+
+    function AssertionError(msg) {
+        this.name = 'AssertionError';
+        this.message = msg || '';
+    }
+    AssertionError.prototype = Object.create(Error.prototype);
+    AssertionError.prototype.constructor = AssertionError;
+    g.AssertionError = AssertionError;
+
+    function format_value(val, seen) {
+        if (val === null) return 'null';
+        if (val === undefined) return 'undefined';
+        var t = typeof val;
+        if (t === 'string') return JSON.stringify(val);
+        if (t === 'number') {
+            if (val === 0 && (1 / val) === -Infinity) return '-0';
+            return String(val);
+        }
+        if (t === 'boolean') return String(val);
+        if (t === 'symbol') return String(val);
+        if (t === 'function') return 'function ' + (val.name || '');
+        if (Array.isArray(val)) {
+            if (!seen) seen = [];
+            for (var si = 0; si < seen.length; si++) { if (seen[si] === val) return '[Circular]'; }
+            seen.push(val);
+            if (val.length > 8) return '[Array(' + val.length + ')]';
+            var parts = [];
+            for (var i = 0; i < val.length; i++) parts.push(format_value(val[i], seen));
+            return '[' + parts.join(', ') + ']';
+        }
+        try {
+            if (val.nodeType !== undefined) {
+                return 'Node<' + (val.nodeName || val.tagName || val.nodeType) + '>';
+            }
+            return Object.prototype.toString.call(val);
+        } catch (e) {
+            return '[object]';
+        }
+    }
+    g.format_value = format_value;
+
+    function failAssert(kind, desc, detail) {
+        var m = kind + ': ' + (desc ? desc + ' ' : '') + detail;
+        throw new AssertionError(m);
+    }
+
+    function sameValue(a, b) {
+        if (a === b) return a !== 0 || (1 / a) === (1 / b);
+        return a !== a && b !== b;
+    }
+
+    g.assert_true = function(actual, desc) {
+        if (actual !== true) failAssert('assert_true', desc, 'expected true got ' + format_value(actual));
+    };
+    g.assert_false = function(actual, desc) {
+        if (actual !== false) failAssert('assert_false', desc, 'expected false got ' + format_value(actual));
+    };
+    g.assert_equals = function(actual, expected, desc) {
+        if (!sameValue(actual, expected)) {
+            failAssert('assert_equals', desc, 'expected ' + format_value(expected) + ' but got ' + format_value(actual));
+        }
+    };
+    g.assert_not_equals = function(actual, expected, desc) {
+        if (sameValue(actual, expected)) {
+            failAssert('assert_not_equals', desc, 'got disallowed value ' + format_value(actual));
+        }
+    };
+    g.assert_approx_equals = function(actual, expected, epsilon, desc) {
+        if (typeof actual !== 'number' || isNaN(actual) || Math.abs(actual - expected) > epsilon) {
+            failAssert('assert_approx_equals', desc, 'expected ' + expected + ' +/- ' + epsilon + ' but got ' + format_value(actual));
+        }
+    };
+    g.assert_in_array = function(actual, expected, desc) {
+        if (!expected || typeof expected.length !== 'number') {
+            failAssert('assert_in_array', desc, 'expected array');
+        }
+        for (var i = 0; i < expected.length; i++) {
+            if (sameValue(actual, expected[i])) return;
+        }
+        failAssert('assert_in_array', desc, 'value ' + format_value(actual) + ' not in ' + format_value(expected));
+    };
+    g.assert_array_equals = function(actual, expected, desc) {
+        if (!actual || typeof actual.length !== 'number') {
+            failAssert('assert_array_equals', desc, 'actual is not array-like: ' + format_value(actual));
+        }
+        if (actual.length !== expected.length) {
+            failAssert('assert_array_equals', desc, 'lengths differ, expected ' + expected.length + ' got ' + actual.length);
+        }
+        for (var i = 0; i < expected.length; i++) {
+            if (!sameValue(actual[i], expected[i])) {
+                failAssert('assert_array_equals', desc, 'property ' + i + ', expected ' + format_value(expected[i]) + ' got ' + format_value(actual[i]));
+            }
+        }
+    };
+    g.assert_object_equals = function(actual, expected, desc) {
+        if (typeof actual !== 'object' || actual === null) {
+            failAssert('assert_object_equals', desc, 'actual is not object: ' + format_value(actual));
+        }
+        var ak = Object.keys(actual);
+        var ek = Object.keys(expected);
+        if (ak.length !== ek.length) {
+            failAssert('assert_object_equals', desc, 'key count mismatch');
+        }
+        for (var i = 0; i < ek.length; i++) {
+            var k = ek[i];
+            if (!sameValue(actual[k], expected[k])) {
+                failAssert('assert_object_equals', desc, 'key ' + k + ' expected ' + format_value(expected[k]) + ' got ' + format_value(actual[k]));
+            }
+        }
+    };
+    g.assert_less_than = function(a, b, desc) {
+        if (!(a < b)) failAssert('assert_less_than', desc, 'expected ' + format_value(a) + ' < ' + format_value(b));
+    };
+    g.assert_greater_than = function(a, b, desc) {
+        if (!(a > b)) failAssert('assert_greater_than', desc, 'expected ' + format_value(a) + ' > ' + format_value(b));
+    };
+    g.assert_less_than_equal = function(a, b, desc) {
+        if (!(a <= b)) failAssert('assert_less_than_equal', desc, 'expected ' + format_value(a) + ' <= ' + format_value(b));
+    };
+    g.assert_greater_than_equal = function(a, b, desc) {
+        if (!(a >= b)) failAssert('assert_greater_than_equal', desc, 'expected ' + format_value(a) + ' >= ' + format_value(b));
+    };
+    g.assert_between_exclusive = function(a, lo, hi, desc) {
+        if (!(a > lo && a < hi)) failAssert('assert_between_exclusive', desc, format_value(a) + ' not in (' + lo + ', ' + hi + ')');
+    };
+    g.assert_between_inclusive = function(a, lo, hi, desc) {
+        if (!(a >= lo && a <= hi)) failAssert('assert_between_inclusive', desc, format_value(a) + ' not in [' + lo + ', ' + hi + ']');
+    };
+    g.assert_own_property = function(obj, prop, desc) {
+        if (!Object.prototype.hasOwnProperty.call(obj, prop)) {
+            failAssert('assert_own_property', desc, 'missing own property ' + format_value(prop));
+        }
+    };
+    g.assert_inherits = function(obj, prop, desc) {
+        if (typeof obj !== 'object' && typeof obj !== 'function') {
+            failAssert('assert_inherits', desc, 'not an object');
+        }
+        if (!(prop in obj)) {
+            failAssert('assert_inherits', desc, 'property ' + format_value(prop) + ' not found');
+        }
+    };
+    g.assert_idl_attribute = g.assert_inherits;
+    g.assert_readonly = function(obj, prop, desc) {
+        var orig = obj[prop];
+        try { obj[prop] = orig + '_mutated_test'; } catch (e) {}
+        if (obj[prop] !== orig) {
+            obj[prop] = orig;
+            failAssert('assert_readonly', desc, 'property ' + prop + ' was writable');
+        }
+    };
+    g.assert_regexp_match = function(actual, expected, desc) {
+        if (typeof actual !== 'string' || !expected.test(actual)) {
+            failAssert('assert_regexp_match', desc, format_value(actual) + ' did not match ' + expected);
+        }
+    };
+    g.assert_class_string = function(obj, className, desc) {
+        var actual = Object.prototype.toString.call(obj);
+        var exp = '[object ' + className + ']';
+        if (actual !== exp) failAssert('assert_class_string', desc, 'expected ' + exp + ' got ' + actual);
+    };
+    g.assert_implements = function(cond, desc) {
+        if (!cond) failAssert('assert_implements', desc, 'not implemented');
+    };
+    g.assert_implements_optional = function(cond, desc) {
+        if (!cond) failAssert('assert_implements_optional', desc, 'optional feature not implemented');
+    };
+    g.assert_unreached = function(desc) {
+        failAssert('assert_unreached', desc, 'Reached unreachable code');
+    };
+
+    var DOM_ERR_MAP = {
+        1: 'IndexSizeError', INDEX_SIZE_ERR: 'IndexSizeError',
+        3: 'HierarchyRequestError', HIERARCHY_REQUEST_ERR: 'HierarchyRequestError',
+        4: 'WrongDocumentError', WRONG_DOCUMENT_ERR: 'WrongDocumentError',
+        5: 'InvalidCharacterError', INVALID_CHARACTER_ERR: 'InvalidCharacterError',
+        7: 'NoModificationAllowedError', NO_MODIFICATION_ALLOWED_ERR: 'NoModificationAllowedError',
+        8: 'NotFoundError', NOT_FOUND_ERR: 'NotFoundError',
+        9: 'NotSupportedError', NOT_SUPPORTED_ERR: 'NotSupportedError',
+        10: 'InUseAttributeError', INUSE_ATTRIBUTE_ERR: 'InUseAttributeError',
+        11: 'InvalidStateError', INVALID_STATE_ERR: 'InvalidStateError',
+        12: 'SyntaxError', SYNTAX_ERR: 'SyntaxError',
+        13: 'InvalidModificationError', INVALID_MODIFICATION_ERR: 'InvalidModificationError',
+        14: 'NamespaceError', NAMESPACE_ERR: 'NamespaceError',
+        15: 'InvalidAccessError', INVALID_ACCESS_ERR: 'InvalidAccessError',
+        17: 'TypeMismatchError', TYPE_MISMATCH_ERR: 'TypeMismatchError',
+        18: 'SecurityError', SECURITY_ERR: 'SecurityError',
+        19: 'NetworkError', NETWORK_ERR: 'NetworkError',
+        20: 'AbortError', ABORT_ERR: 'AbortError',
+        22: 'QuotaExceededError', QUOTA_EXCEEDED_ERR: 'QuotaExceededError',
+        23: 'TimeoutError', TIMEOUT_ERR: 'TimeoutError',
+        24: 'InvalidNodeTypeError', INVALID_NODE_TYPE_ERR: 'InvalidNodeTypeError',
+        25: 'DataCloneError', DATA_CLONE_ERR: 'DataCloneError'
+    };
+
+    g.assert_throws_dom = function(type, funcOrCtor, maybeFunc, maybeDesc) {
+        var fn = funcOrCtor;
+        var desc = maybeFunc;
+        if (typeof maybeFunc === 'function') {
+            fn = maybeFunc;
+            desc = maybeDesc;
+        }
+        var expectedName = DOM_ERR_MAP[type] || String(type);
+        var threw = false;
+        var caught = null;
+        try {
+            fn();
+        } catch (e) {
+            threw = true;
+            caught = e;
+        }
+        if (!threw) {
+            failAssert('assert_throws_dom', desc, 'function did not throw (expected ' + expectedName + ')');
+        }
+        var cname = caught && caught.name ? String(caught.name) : '';
+        if (cname !== expectedName && cname !== String(type)) {
+            // Also accept DOMException code match
+            var codeMatch = (typeof type === 'number' && caught && caught.code === type);
+            if (!codeMatch) {
+                failAssert('assert_throws_dom', desc, 'expected ' + expectedName + ' but got ' + (cname || format_value(caught)));
+            }
+        }
+    };
+
+    g.assert_throws_js = function(ctor, fn, desc) {
+        var threw = false;
+        var caught = null;
+        try {
+            fn();
+        } catch (e) {
+            threw = true;
+            caught = e;
+        }
+        if (!threw) {
+            failAssert('assert_throws_js', desc, 'function did not throw (expected ' + (ctor && ctor.name ? ctor.name : 'Error') + ')');
+        }
+        if (ctor && !(caught instanceof ctor)) {
+            var en = ctor.name || '';
+            var cn = caught && caught.name ? caught.name : '';
+            if (!en || cn !== en) {
+                failAssert('assert_throws_js', desc, 'expected ' + en + ' got ' + (cn || format_value(caught)));
+            }
+        }
+    };
+
+    g.assert_throws_exactly = function(exc, fn, desc) {
+        var threw = false;
+        var caught = null;
+        try { fn(); } catch (e) { threw = true; caught = e; }
+        if (!threw) failAssert('assert_throws_exactly', desc, 'function did not throw');
+        if (!sameValue(caught, exc)) failAssert('assert_throws_exactly', desc, 'threw wrong exception');
+    };
+
+    function makeTestObj(name) {
+        var t = {
+            name: name || ('test #' + (state.tests.length + 1)),
+            status: -1, // -1 pending, 0 pass, 1 fail
+            message: '',
+            cleanups: [],
+            finished: false
+        };
+        t.add_cleanup = function(fn) { t.cleanups.push(fn); };
+        t._runCleanups = function() {
+            for (var i = 0; i < t.cleanups.length; i++) {
+                try { t.cleanups[i](); } catch (e) {}
+            }
+            t.cleanups = [];
+        };
+        t._recordPass = function() {
+            if (t.finished) return;
+            t.finished = true;
+            t.status = 0;
+            state.passed++;
+            t._runCleanups();
+            for (var i = 0; i < state.resultCbs.length; i++) { try { state.resultCbs[i](t); } catch (e) {} }
+        };
+        t._recordFail = function(err) {
+            if (t.finished) return;
+            t.finished = true;
+            t.status = 1;
+            var msg = err && err.message ? ((err.name && err.name !== 'AssertionError' ? err.name + ': ' : '') + err.message) : String(err);
+            t.message = msg;
+            state.failed++;
+            if (state.failures.length < 30) {
+                state.failures.push(t.name + ' => ' + msg);
+            }
+            t._runCleanups();
+            for (var i = 0; i < state.resultCbs.length; i++) { try { state.resultCbs[i](t); } catch (e) {} }
+        };
+        t.step = function(fn, thisObj) {
+            if (t.finished) return;
+            var args = [];
+            for (var i = 2; i < arguments.length; i++) args.push(arguments[i]);
+            try {
+                return fn.apply(thisObj || t, args);
+            } catch (e) {
+                t._recordFail(e);
+            }
+        };
+        t.step_func = function(fn, thisObj) {
+            return function() {
+                if (t.finished) return;
+                try {
+                    return fn.apply(thisObj || this, arguments);
+                } catch (e) {
+                    t._recordFail(e);
+                }
+            };
+        };
+        t.step_func_done = function(fn, thisObj) {
+            return function() {
+                if (t.finished) return;
+                try {
+                    if (fn) fn.apply(thisObj || this, arguments);
+                    t.done();
+                } catch (e) {
+                    t._recordFail(e);
+                }
+            };
+        };
+        t.unreached_func = function(desc) {
+            return t.step_func(function() { g.assert_unreached(desc); });
+        };
+        t.step_timeout = function(fn, ms) {
+            return setTimeout(t.step_func(fn), ms || 0);
+        };
+        t.done = function() {
+            t._recordPass();
+        };
+        state.tests.push(t);
+        return t;
+    }
+
+    g.test = function(fn, name, props) {
+        var t = makeTestObj(name);
+        try {
+            fn.call(t, t, t);
+            if (!t.finished) t._recordPass();
+        } catch (e) {
+            t._recordFail(e);
+        }
+        return t;
+    };
+
+    g.async_test = function(fn, name, props) {
+        if (typeof fn !== 'function') {
+            name = fn;
+            fn = null;
+        }
+        var t = makeTestObj(name);
+        state.asyncPending.push(t);
+        if (typeof fn === 'function') {
+            try {
+                fn.call(t, t, t);
+            } catch (e) {
+                t._recordFail(e);
+            }
+        }
+        return t;
+    };
+
+    g.promise_test = function(fn, name, props) {
+        var t = makeTestObj(name);
+        try {
+            var p = fn.call(t, t);
+            if (p && typeof p.then === 'function') {
+                p.then(
+                    function() { t._recordPass(); },
+                    function(e) { t._recordFail(e); }
+                );
+                state.promiseQueue.push(t);
+            } else {
+                t._recordPass();
+            }
+        } catch (e) {
+            t._recordFail(e);
+        }
+        return t;
+    };
+
+    g.generate_tests = function(func, argsList, props) {
+        if (!argsList) return;
+        for (var i = 0; i < argsList.length; i++) {
+            var row = argsList[i];
+            if (!row || row.length < 1) continue;
+            var name = row[0];
+            var rest = [];
+            for (var j = 1; j < row.length; j++) rest.push(row[j]);
+            g.test(function() { func.apply(this, rest); }, name, props);
+        }
+    };
+
+    g.setup = function(fnOrProps, maybeProps) {
+        var props = maybeProps;
+        if (typeof fnOrProps === 'function') {
+            try { fnOrProps(); } catch (e) { state.harnessErr = String(e); }
+        } else {
+            props = fnOrProps;
+        }
+        if (props && props.explicit_done) state.explicitDone = true;
+    };
+
+    g.done = function() { state.doneCalled = true; };
+    g.step_timeout = function(fn, ms) { return setTimeout(fn, ms || 0); };
+    g.on_event = function(obj, ev, cb) {
+        if (obj && obj.addEventListener) obj.addEventListener(ev, cb);
+    };
+    g.add_completion_callback = function(cb) { state.completionCbs.push(cb); };
+    g.add_result_callback = function(cb) { state.resultCbs.push(cb); };
+    g.add_start_callback = function(cb) { state.startCbs.push(cb); };
+
+    g.__wptFinalize = function() {
+        for (var i = 0; i < state.asyncPending.length; i++) {
+            var t = state.asyncPending[i];
+            if (!t.finished) t._recordFail(new Error('async_test did not complete'));
+        }
+        for (var j = 0; j < state.promiseQueue.length; j++) {
+            var pt = state.promiseQueue[j];
+            if (!pt.finished) pt._recordFail(new Error('promise_test did not settle'));
+        }
+        for (var k = 0; k < state.completionCbs.length; k++) {
+            try { state.completionCbs[k](state.tests, { status: state.harnessErr ? 1 : 0 }); } catch (e) {}
+        }
+    };
+
+    // ---- check-layout-th.js shim ----
+    var clTestNum = 0;
+    function clGetMetric(node) {
+        if (g.__wptMetrics && typeof g.__wptMetrics.get === 'function') {
+            var m = g.__wptMetrics.get(node);
+            if (m) return m;
+        }
+        return null;
+    }
+    function clAssertTol(actual, expected, msg) {
+        var expNum = Number(expected);
+        if (isNaN(expNum) || isNaN(actual) || Math.abs(actual - expNum) >= 1) {
+            g.assert_equals(actual, expNum, msg);
+        }
+    }
+    function clCheckAttr(out, node, attr) {
+        if (!node || typeof node.getAttribute !== 'function') return null;
+        var v = node.getAttribute(attr);
+        if (v !== null && v !== undefined && v !== '') {
+            out.checked = true;
+            return v;
+        }
+        return null;
+    }
+    function clCheckNode(node) {
+        var out = { checked: false };
+        if (!node || node.nodeType !== 1) return false;
+        var m = clGetMetric(node);
+        var rect = null;
+        function getRect() {
+            if (!rect) rect = node.getBoundingClientRect ? node.getBoundingClientRect() : { x: 0, y: 0, width: 0, height: 0, left: 0, top: 0 };
+            return rect;
+        }
+        function getOffsetWidth() {
+            if (typeof node.offsetWidth === 'number') return node.offsetWidth;
+            if (m) return m.ow;
+            return Math.round(getRect().width);
+        }
+        function getOffsetHeight() {
+            if (typeof node.offsetHeight === 'number') return node.offsetHeight;
+            if (m) return m.oh;
+            return Math.round(getRect().height);
+        }
+        function getOffsetLeft() {
+            if (typeof node.offsetLeft === 'number') return node.offsetLeft;
+            if (m) return m.ox;
+            return Math.round(getRect().left);
+        }
+        function getOffsetTop() {
+            if (typeof node.offsetTop === 'number') return node.offsetTop;
+            if (m) return m.oy;
+            return Math.round(getRect().top);
+        }
+        function getClientWidth() {
+            if (typeof node.clientWidth === 'number') return node.clientWidth;
+            if (m) return m.cw;
+            return Math.round(getRect().width);
+        }
+        function getClientHeight() {
+            if (typeof node.clientHeight === 'number') return node.clientHeight;
+            if (m) return m.ch;
+            return Math.round(getRect().height);
+        }
+        function getClientLeft() {
+            if (typeof node.clientLeft === 'number') return node.clientLeft;
+            if (m) return m.cl;
+            return 0;
+        }
+        function getClientTop() {
+            if (typeof node.clientTop === 'number') return node.clientTop;
+            if (m) return m.ct;
+            return 0;
+        }
+
+        var v;
+        v = clCheckAttr(out, node, 'data-expected-width');
+        if (v !== null) clAssertTol(getOffsetWidth(), v, 'width');
+        v = clCheckAttr(out, node, 'data-expected-height');
+        if (v !== null) clAssertTol(getOffsetHeight(), v, 'height');
+        v = clCheckAttr(out, node, 'data-offset-x');
+        if (v !== null) clAssertTol(getOffsetLeft(), v, 'offsetLeft');
+        v = clCheckAttr(out, node, 'data-offset-y');
+        if (v !== null) clAssertTol(getOffsetTop(), v, 'offsetTop');
+        v = clCheckAttr(out, node, 'data-expected-client-width');
+        if (v !== null) clAssertTol(getClientWidth(), v, 'clientWidth');
+        v = clCheckAttr(out, node, 'data-expected-client-height');
+        if (v !== null) clAssertTol(getClientHeight(), v, 'clientHeight');
+        v = clCheckAttr(out, node, 'data-expected-scroll-width');
+        if (v !== null) clAssertTol(typeof node.scrollWidth === 'number' ? node.scrollWidth : getClientWidth(), v, 'scrollWidth');
+        v = clCheckAttr(out, node, 'data-expected-scroll-height');
+        if (v !== null) clAssertTol(typeof node.scrollHeight === 'number' ? node.scrollHeight : getClientHeight(), v, 'scrollHeight');
+        v = clCheckAttr(out, node, 'data-expected-bounding-client-rect-width');
+        if (v !== null) clAssertTol(getRect().width, v, 'getBoundingClientRect().width');
+        v = clCheckAttr(out, node, 'data-expected-bounding-client-rect-height');
+        if (v !== null) clAssertTol(getRect().height, v, 'getBoundingClientRect().height');
+        v = clCheckAttr(out, node, 'data-total-x');
+        if (v !== null) clAssertTol(getClientLeft() + getOffsetLeft(), v, 'total-x');
+        v = clCheckAttr(out, node, 'data-total-y');
+        if (v !== null) clAssertTol(getClientTop() + getOffsetTop(), v, 'total-y');
+        v = clCheckAttr(out, node, 'data-expected-display');
+        if (v !== null) {
+            var ad = (m && m.disp) ? m.disp : (g.getComputedStyle ? g.getComputedStyle(node).display : '');
+            g.assert_equals(ad, v, 'display');
+        }
+        v = clCheckAttr(out, node, 'data-expected-padding-top');
+        if (v !== null) clAssertTol(m ? m.pt : parseFloat(g.getComputedStyle(node).paddingTop), v, 'padding-top');
+        v = clCheckAttr(out, node, 'data-expected-padding-right');
+        if (v !== null) clAssertTol(m ? m.pr : parseFloat(g.getComputedStyle(node).paddingRight), v, 'padding-right');
+        v = clCheckAttr(out, node, 'data-expected-padding-bottom');
+        if (v !== null) clAssertTol(m ? m.pb : parseFloat(g.getComputedStyle(node).paddingBottom), v, 'padding-bottom');
+        v = clCheckAttr(out, node, 'data-expected-padding-left');
+        if (v !== null) clAssertTol(m ? m.pl : parseFloat(g.getComputedStyle(node).paddingLeft), v, 'padding-left');
+        v = clCheckAttr(out, node, 'data-expected-margin-top');
+        if (v !== null) clAssertTol(m ? m.mt : parseFloat(g.getComputedStyle(node).marginTop), v, 'margin-top');
+        v = clCheckAttr(out, node, 'data-expected-margin-right');
+        if (v !== null) clAssertTol(m ? m.mr : parseFloat(g.getComputedStyle(node).marginRight), v, 'margin-right');
+        v = clCheckAttr(out, node, 'data-expected-margin-bottom');
+        if (v !== null) clAssertTol(m ? m.mb : parseFloat(g.getComputedStyle(node).marginBottom), v, 'margin-bottom');
+        v = clCheckAttr(out, node, 'data-expected-margin-left');
+        if (v !== null) clAssertTol(m ? m.ml : parseFloat(g.getComputedStyle(node).marginLeft), v, 'margin-left');
+        return out.checked;
+    }
+    function clCheckSubtree(node) {
+        var ok = clCheckNode(node);
+        var ch = node && node.childNodes ? node.childNodes : [];
+        for (var i = 0; i < ch.length; i++) {
+            if (clCheckSubtree(ch[i])) ok = true;
+        }
+        return ok;
+    }
+    g.checkLayout = function(selectorList, callDone) {
+        if (callDone === undefined) callDone = true;
+        if (!selectorList) return;
+        var nodes = document.querySelectorAll(selectorList);
+        for (var i = 0; i < nodes.length; i++) {
+            (function(node) {
+                clTestNum++;
+                var title = node.title ? ': ' + node.title : '';
+                g.test(function() {
+                    if (node.parentNode) clCheckNode(node.parentNode);
+                    clCheckSubtree(node);
+                }, selectorList + ' ' + clTestNum + title);
+            })(nodes[i]);
+        }
+        if (callDone) g.done();
+    };
+})();
+`
+}
+
+// ================================================================ DOM & Stylesheet Collection
+
+fn collectStylesheetsRec(
+    a: &dom.DomArena,
+    nid: u32,
+    wptDir: &str,
+    relPath: &str,
+    out: mut &[]css.Stylesheet,
+    extOut: mut &[]css.Stylesheet
+) {
+    if nid == dom.NONE_NODE || int(nid) >= len(a.nodes) { return }
+    let kind = a.nodes[int(nid)].tagOrKind
+    if kind == dom.TAG_STYLE {
+        var mediaOk = true
+        match a.getAttrByName(nid, "media") {
+            Some(m) {
+                let mt = strings.trim(&m)
+                if len(mt) > 0 { mediaOk = cas.evalMediaAttr(&mt, VIEWPORT_W, VIEWPORT_H, false) }
+            }
+            None {}
+        }
+        if mediaOk {
+            let txt = a.textContent(nid)
+            if len(txt) > 0 {
+                append(mut &out, css.parseStylesheet(&txt, css.ORIGIN_AUTHOR))
+            }
+        }
+    } else if kind == dom.TAG_LINK {
+        match a.getAttrByName(nid, "rel") {
+            Some(rel) {
+                if strings.contains(&strings.toLowerAscii(&rel), "stylesheet") {
+                    var mediaOk = true
+                    match a.getAttrByName(nid, "media") {
+                        Some(m) {
+                            let mt = strings.trim(&m)
+                            if len(mt) > 0 { mediaOk = cas.evalMediaAttr(&mt, VIEWPORT_W, VIEWPORT_H, false) }
+                        }
+                        None {}
+                    }
+                    if mediaOk {
+                        match a.getAttrByName(nid, "href") {
+                            Some(href) {
+                                let fp = resolveWptPath(wptDir, relPath, &href)
+                                if len(fp) > 0 && fs.isFile(&fp) {
+                                    match io.read(&fp) {
+                                        Ok(cssTxt) {
+                                            if len(cssTxt) > 0 {
+                                                let parsed = css.parseStylesheet(&cssTxt, css.ORIGIN_AUTHOR)
+                                                append(mut &extOut, parsed.clone())
+                                                append(mut &out, parsed)
+                                            }
+                                        }
+                                        Err(_) {}
+                                    }
+                                }
+                            }
+                            None {}
+                        }
+                    }
+                }
+            }
+            None {}
+        }
+    }
+    if (a.nodes[int(nid)].flags & dom.FLAG_HAS_SHADOW) != u16(0) {
+        let sr = a.getShadowRoot(nid)
+        if sr != dom.NONE_NODE { collectStylesheetsRec(a, sr, wptDir, relPath, mut &out, mut &extOut) }
+    }
+    var c = a.nodes[int(nid)].firstChild
+    while c != dom.NONE_NODE {
+        collectStylesheetsRec(a, c, wptDir, relPath, mut &out, mut &extOut)
+        c = a.nodes[int(c)].nextSibling
+    }
+}
+
+type ScriptEntry = record {
+    nodeId: u32
+    src: str
+    inlineCode: str
+}
+
+fn collectScriptsRec(a: &dom.DomArena, nid: u32, out: mut &[]ScriptEntry) {
+    if nid == dom.NONE_NODE || int(nid) >= len(a.nodes) { return }
+    let kind = a.nodes[int(nid)].tagOrKind
+    if kind == dom.TAG_TEMPLATE { return }
+    if kind == dom.TAG_SCRIPT {
+        var runIt = true
+        match a.getAttrByName(nid, "type") {
+            Some(tp) {
+                let tl = strings.toLowerAscii(&strings.trim(&tp))
+                if len(tl) > 0 && tl != "text/javascript" && tl != "application/javascript" && tl != "module" && tl != "application/ecmascript" && tl != "text/ecmascript" {
+                    runIt = false
+                }
+            }
+            None {}
+        }
+        if runIt {
+            match a.getAttrByName(nid, "src") {
+                Some(s) { append(mut &out, ScriptEntry{nodeId: nid, src: strings.trim(&s), inlineCode: ""}) }
+                None {
+                    let code = a.textContent(nid)
+                    if len(code) > 0 { append(mut &out, ScriptEntry{nodeId: nid, src: "", inlineCode: code}) }
+                }
+            }
+        }
+        return
+    }
+    var c = a.nodes[int(nid)].firstChild
+    while c != dom.NONE_NODE {
+        collectScriptsRec(a, c, mut &out)
+        c = a.nodes[int(c)].nextSibling
+    }
+}
+
+fn collectIframeSrcsRec(a: &dom.DomArena, nid: u32, out: mut &[]str) {
+    if nid == dom.NONE_NODE || int(nid) >= len(a.nodes) { return }
+    let kind = a.nodes[int(nid)].tagOrKind
+    if kind == dom.TAG_TEMPLATE { return }
+    if kind == dom.TAG_IFRAME {
+        match a.getAttrByName(nid, "src") {
+            Some(s) {
+                let st = strings.trim(&s)
+                if len(st) > 0 { append(mut &out, st) }
+            }
+            None {}
+        }
+        return
+    }
+    var c = a.nodes[int(nid)].firstChild
+    while c != dom.NONE_NODE {
+        collectIframeSrcsRec(a, c, mut &out)
+        c = a.nodes[int(c)].nextSibling
+    }
+}
+
+fn hexVal(b: byte): int {
+    if b >= '0' && b <= '9' { return int(b) - int('0') }
+    if b >= 'a' && b <= 'f' { return 10 + int(b) - int('a') }
+    if b >= 'A' && b <= 'F' { return 10 + int(b) - int('A') }
+    return -1
+}
+
+fn pctDecodeData(s: &str): str {
+    var out: []byte = withCapacity(len(s))
+    var i = 0; let n = len(s)
+    while i < n {
+        let c = strByte(s, i)
+        if c == byte('%') && i + 2 < n {
+            let h1 = hexVal(strByte(s, i + 1)); let h2 = hexVal(strByte(s, i + 2))
+            if h1 >= 0 && h2 >= 0 { append(mut &out, byte((h1 << 4) | h2)); i += 3; continue }
+        }
+        append(mut &out, c); i += 1
+    }
+    var r = ""
+    for k in 0..len(out) { r.addByte(out[k]) }
+    return r
+}
+
+fn b64Val(b: byte): int {
+    if b >= 'A' && b <= 'Z' { return int(b) - int('A') }
+    if b >= 'a' && b <= 'z' { return 26 + int(b) - int('a') }
+    if b >= '0' && b <= '9' { return 52 + int(b) - int('0') }
+    if b == '+' { return 62 }
+    if b == '/' { return 63 }
+    return -1
+}
+
+fn decodeDataUriText(uri: &str): Option[str] {
+    if len(uri) > 2097152 { return None }
+    if !strings.startsWith(&strings.toLowerAscii(uri), "data:") { return None }
+    let comma = strings.indexOfByte(uri, byte(','), 5)
+    if comma < 0 { return None }
+    let meta = strings.toLowerAscii(&uri[5..comma])
+    let payload = pctDecodeData(&uri[(comma + 1)..len(uri)])
+    if !strings.contains(&meta, ";base64") { return Some(payload) }
+    var out = ""
+    var acc = 0; var bits = 0
+    for i in 0..len(&payload) {
+        let b = strByte(&payload, i)
+        if b == '=' { break }
+        let v = b64Val(b)
+        if v < 0 { continue }
+        acc = ((acc << 6) | v) & 0xFFFF
+        bits += 6
+        if bits >= 8 {
+            bits -= 8
+            out.addByte(byte((acc >> bits) & 0xFF))
+        }
+    }
+    return Some(out)
+}
+
+fn loadPendingSubresources(crt: mut &web_api.WebRuntime, docId: u32, wptDir: &str, childRel: &str, loadedSet: mut &FastMap[u32, bool]) {
+    var pending: []u32 = []
+    var srcs: []str = []
+    let a = crt.arena()
+    for nid in 1..len(a.nodes) {
+        let nd = a.nodes[nid]
+        if nd.parent == dom.NONE_NODE { continue }
+        if nd.tagOrKind != dom.TAG_IFRAME && nd.tagOrKind != dom.TAG_OBJECT { continue }
+        if loadedSet.has(&u32(nid)) { continue }
+        let attrName = if nd.tagOrKind == dom.TAG_IFRAME { "src" } else { "data" }
+        match a.getAttrByName(u32(nid), attrName) {
+            Some(s) {
+                let st = strings.trim(&s)
+                if len(&st) > 0 {
+                    append(mut &pending, u32(nid))
+                    append(mut &srcs, st)
+                }
+            }
+            None {}
+        }
+    }
+    for pi in 0..len(pending) {
+        let nid = pending[pi]
+        loadedSet.put(nid, true)
+        let loSrc = strings.toLowerAscii(&srcs[pi])
+        if strings.endsWith(&loSrc, ".png") || strings.endsWith(&loSrc, ".txt") || strings.endsWith(&loSrc, ".gif") || strings.endsWith(&loSrc, ".jpg") {
+            continue
+        }
+        let sp = resolveWptPath(wptDir, childRel, &srcs[pi])
+        var fileTxt = ""
+        var hasFile = false
+        if len(&sp) > 0 && fs.isFile(&sp) {
+            match io.read(&sp) {
+                Ok(s) { if len(&s) <= 2097152 { fileTxt = s; hasFile = true } }
+                Err(_) {}
+            }
+        }
+        crt.vm.heap.setProp(crt.vm.globalObjIdx, crt.vm.heap.internProp("__subEl"), js_value.valDomNode(nid))
+        crt.vm.heap.setProp(crt.vm.globalObjIdx, crt.vm.heap.internProp("__subSrc"), crt.vm.heap.newStr(&fileTxt))
+        let isXmlBad = strings.endsWith(&loSrc, "empty.xml")
+        if hasFile && !isXmlBad {
+            let _ld = crt.evalStr("try { var __d = globalThis.__subEl.contentDocument; if (__d) { __d.open(); __d.write(globalThis.__subSrc); __d.close(); } } catch(e) {}")
+        }
+        let _fl = crt.evalStr("try { globalThis.__subEl.dispatchEvent(new Event('load')); } catch(e) {}")
+        let _cl = crt.evalStr("delete globalThis.__subEl; delete globalThis.__subSrc;")
+        let _dm = crt.drainMicrotasks()
+    }
+}
+
+fn runChildIframeAndPostMessages(parentRt: mut &web_api.WebRuntime, wptDir: &str, parentRelPath: &str, iframeSrc: &str, maxOps: int) {
+    let fullPath = resolveWptPath(wptDir, parentRelPath, iframeSrc)
+    if len(fullPath) == 0 || !fs.isFile(&fullPath) { return }
+    let lo = strings.toLowerAscii(&fullPath)
+    if !strings.endsWith(&lo, ".html") && !strings.endsWith(&lo, ".htm") { return }
+    var html = ""
+    match io.read(&fullPath) { Ok(s) { html = s } Err(_) { return } }
+    let childRel = if strings.startsWith(&fullPath, wptDir) && len(fullPath) > len(wptDir) + 1 {
+        fullPath[(len(wptDir) + 1)..len(fullPath)].clone()
+    } else { iframeSrc.clone() }
+    let pageUrl = "http://web-platform.test:8000/" + childRel.clone()
+    let rtRes = web_api.newWebRuntime(&pageUrl)
+    if rtRes.isErr() { return }
+    var crt = match rtRes { Ok(r) { r } Err(_) { return } }
+    crt.vm.maxOpsPerTurn = maxOps
+    crt.vm.turnDeadlineNs = DEFAULT_TURN_DEADLINE_NS
+
+    let pr = crt.loadHtmlStr(&html, &pageUrl)
+    let docId = pr.docId
+    doCascadeAndLayout(mut &crt, docId, wptDir, &childRel, false)
+
+    let _br = crt.evalStr(`
+        globalThis.__wptOutbox = [];
+        window.parent = {
+            postMessage: function(msg) {
+                try { globalThis.__wptOutbox.push(JSON.stringify(msg)); } catch (e) {}
+            }
+        };
+        if (typeof document.write !== 'function') {
+            document.write = function(s) {
+                try {
+                    if (document.currentScript && document.currentScript.parentNode) {
+                        document.currentScript.insertAdjacentHTML('afterend', String(s));
+                    } else if (document.body) {
+                        document.body.insertAdjacentHTML('beforeend', String(s));
+                    }
+                } catch (e) {}
+            };
+        }
+        document.close = function() {};
+    `)
+
+    var scripts: []ScriptEntry = []
+    collectScriptsRec(crt.arena(), docId, mut &scripts)
+    for si in 0..len(scripts) {
+        let sc = &scripts[si]
+        crt.vm.heap.setProp(crt.vm.globalObjIdx, crt.vm.heap.internProp("__curScript"), js_value.valDomNode(sc.nodeId))
+        let _cs0 = crt.evalStr("document.currentScript = globalThis.__curScript;")
+        if len(sc.src) > 0 {
+            match decodeDataUriText(&sc.src) {
+                Some(dcode) {
+                    let _r = crt.evalStr(&dcode)
+                    let _dm = crt.drainMicrotasks()
+                }
+                None {
+                    let sp = resolveWptPath(wptDir, &childRel, &sc.src)
+                    if len(sp) > 0 && fs.isFile(&sp) {
+                        match io.read(&sp) {
+                            Ok(code) { let _r = crt.evalStr(&code); let _dm = crt.drainMicrotasks() }
+                            Err(_) {}
+                        }
+                    }
+                }
+            }
+        } else if len(sc.inlineCode) > 0 {
+            let _r = crt.evalStr(&sc.inlineCode)
+            let _dm = crt.drainMicrotasks()
+        }
+        let _cs1 = crt.evalStr("document.currentScript = null;")
+    }
+
+    let bodyId = findBodyNode(crt.arena(), docId)
+    if bodyId != dom.NONE_NODE {
+        match crt.arena().getAttrByName(bodyId, "onload") {
+            Some(ol) {
+                let olt = strings.trim(&ol)
+                if len(olt) > 0 { let _r = crt.evalStr(&olt); let _dm = crt.drainMicrotasks() }
+            }
+            None {}
+        }
+    }
+    let _ev = crt.evalStr("try { if (typeof window.onload === 'function') window.onload(); document.dispatchEvent(new Event('DOMContentLoaded')); window.dispatchEvent(new Event('load')); } catch (e) {}")
+    let _dm0 = crt.drainMicrotasks()
+
+    // Drain setTimeout/setInterval steps (up to 500ms virtual gap per step, e.g. Acid3's 100-step timer loop)
+    var loadedSubres: FastMap[u32, bool] = newFastMap[u32, bool]()
+    let deadline = time.monotonicNs() + 1200000000
+    var vNow = 0
+    for _tick in 0..1200 {
+        if time.monotonicNs() >= deadline { break }
+        loadPendingSubresources(mut &crt, docId, wptDir, &childRel, mut &loadedSubres)
+        match crt.nextTimerDeadlineMs() {
+            Some(due) {
+                if due > vNow + 500 { break }
+                vNow = if due > vNow { due } else { vNow + 25 }
+            }
+            None { break }
+        }
+        var tickErr = false
+        var fired = 0
+        match crt.tickTimers(vNow) {
+            Ok(n) { fired = n }
+            Err(_) { tickErr = true }
+        }
+        let _dm = crt.drainMicrotasks()
+        if tickErr || (fired == 0 && crt.nextTimerDeadlineMs().isNone()) { break }
+    }
+
+    // Deliver all posted messages to parent window
+    let cg = crt.vm.globalObjIdx
+    let obVal = crt.vm.heap.getProp(cg, crt.vm.heap.internProp("__wptOutbox"))
+    if js_value.isObj(obVal) {
+        let oi = int(js_value.asIdx(obVal))
+        let nMsg = len(crt.vm.heap.objects[oi].elements)
+        for mi in 0..nMsg {
+            let msgJson = crt.vm.valToStr(crt.vm.heap.objects[oi].elements[mi])
+            let pg = parentRt.vm.globalObjIdx
+            parentRt.vm.heap.setProp(pg, parentRt.vm.heap.internProp("__wptMsgJson"), parentRt.vm.heap.newStr(&msgJson))
+            let _d = parentRt.evalStr(`
+                try {
+                    var __m = JSON.parse(globalThis.__wptMsgJson);
+                    window.dispatchEvent(new MessageEvent('message', { data: __m }));
+                } catch (e) {}
+            `)
+            let _dm = parentRt.drainMicrotasks()
+        }
+    }
+}
+
+fn findBodyNode(a: &dom.DomArena, nid: u32): u32 {
+    if nid == dom.NONE_NODE || int(nid) >= len(a.nodes) { return dom.NONE_NODE }
+    if a.nodes[int(nid)].tagOrKind == dom.TAG_BODY { return nid }
+    var c = a.nodes[int(nid)].firstChild
+    while c != dom.NONE_NODE {
+        let found = findBodyNode(a, c)
+        if found != dom.NONE_NODE { return found }
+        c = a.nodes[int(c)].nextSibling
+    }
+    return dom.NONE_NODE
+}
+
+fn isOffsetParent(a: &dom.DomArena, styles: &cas.StyleTable, nid: u32): bool {
+    if nid == dom.NONE_NODE || int(nid) >= len(a.nodes) { return false }
+    let tag = a.nodes[int(nid)].tagOrKind
+    if tag == dom.TAG_BODY || tag == dom.TAG_HTML { return false }
+    if tag == dom.TAG_TABLE || tag == dom.TAG_TD || tag == dom.TAG_TH { return true }
+    let stId = int(a.nodes[int(nid)].styleId)
+    if stId >= 0 && stId < len(styles.styles) {
+        if styles.styles[stId].position != css.POS_STATIC { return true }
+    }
+    return false
+}
+
+fn injectCheckLayoutMetrics(rt: mut &web_api.WebRuntime, styles: &cas.StyleTable, tree: &layout.LayoutTree) {
+    // Populate globalThis.__wptMetrics = new Map() with per-element layout metrics computed directly
+    // from LexWeb's LayoutTree + StyleTable (used only by checkLayout shim when DOM offset* props are absent).
+    let nNodes = len(rt.arena().nodes)
+    var nodeIds: []u32 = []
+    var ows: []float = []
+    var ohs: []float = []
+    var oxs: []float = []
+    var oys: []float = []
+    var cws: []float = []
+    var chs: []float = []
+    var cls: []float = []
+    var cts: []float = []
+    var pts: []float = []
+    var prs: []float = []
+    var pbs: []float = []
+    var pls: []float = []
+    var mts: []float = []
+    var mrs: []float = []
+    var mbs: []float = []
+    var mls: []float = []
+    var disps: []str = []
+
+    {
+        let a = rt.arena()
+        for ni in 0..nNodes {
+            let nid = u32(ni)
+            if !a.isElement(nid) { continue }
+            let bid = a.nodes[ni].layoutBoxId
+            if bid == layout.BOX_NONE || int(bid) >= len(tree.boxes) { continue }
+            let b = tree.boxes[int(bid)]
+            let stId = int(b.styleId)
+            if stId < 0 || stId >= len(styles.styles) { continue }
+            let st = &styles.styles[stId]
+
+            // Find CSSOM View offsetParent
+            var refX = 0.0f
+            var refY = 0.0f
+            var p = a.nodes[ni].parent
+            while p != dom.NONE_NODE && int(p) < nNodes {
+                if isOffsetParent(a, styles, p) {
+                    let pbid = a.nodes[int(p)].layoutBoxId
+                    if pbid != layout.BOX_NONE && int(pbid) < len(tree.boxes) {
+                        let pb = tree.boxes[int(pbid)]
+                        let pstId = int(pb.styleId)
+                        var pbl = 0.0f
+                        var pbt = 0.0f
+                        if pstId >= 0 && pstId < len(styles.styles) {
+                            pbl = styles.styles[pstId].borderL
+                            pbt = styles.styles[pstId].borderT
+                        }
+                        refX = pb.x + pbl
+                        refY = pb.y + pbt
+                    }
+                    break
+                }
+                p = a.nodes[int(p)].parent
+            }
+
+            var parentW = VIEWPORT_W
+            let pn = a.nodes[ni].parent
+            if pn != dom.NONE_NODE && int(pn) < nNodes {
+                let pbid = a.nodes[int(pn)].layoutBoxId
+                if pbid != layout.BOX_NONE && int(pbid) < len(tree.boxes) {
+                    parentW = tree.boxes[int(pbid)].contentW
+                }
+            }
+
+            let ow = roundF(b.w)
+            let oh = roundF(b.h)
+            let ox = roundF(b.x - refX)
+            let oy = roundF(b.y - refY)
+            let cw = roundF(b.w - st.borderL - st.borderR)
+            let ch = roundF(b.h - st.borderT - st.borderB)
+            let cl = roundF(st.borderL)
+            let ct = roundF(st.borderT)
+            let pt = roundF(b.contentY - (b.y + st.borderT))
+            let pl = roundF(b.contentX - (b.x + st.borderL))
+            let pr = roundF((b.x + b.w - st.borderR) - (b.contentX + b.contentW))
+            let pbVal = roundF((b.y + b.h - st.borderB) - (b.contentY + b.contentH))
+            let mt = roundF(st.marginT.resolve(parentW, VIEWPORT_W, VIEWPORT_H))
+            let mr = roundF(st.marginR.resolve(parentW, VIEWPORT_W, VIEWPORT_H))
+            let mb = roundF(st.marginB.resolve(parentW, VIEWPORT_W, VIEWPORT_H))
+            let ml = roundF(st.marginL.resolve(parentW, VIEWPORT_W, VIEWPORT_H))
+
+            append(mut &nodeIds, nid)
+            append(mut &ows, ow); append(mut &ohs, oh)
+            append(mut &oxs, ox); append(mut &oys, oy)
+            append(mut &cws, cw); append(mut &chs, ch)
+            append(mut &cls, cl); append(mut &cts, ct)
+            append(mut &pts, pt); append(mut &prs, pr)
+            append(mut &pbs, pbVal); append(mut &pls, pl)
+            append(mut &mts, mt); append(mut &mrs, mr)
+            append(mut &mbs, mb); append(mut &mls, ml)
+            append(mut &disps, displayName(st.display))
+        }
+    }
+
+    let pOw = rt.vm.heap.internProp("ow")
+    let pOh = rt.vm.heap.internProp("oh")
+    let pOx = rt.vm.heap.internProp("ox")
+    let pOy = rt.vm.heap.internProp("oy")
+    let pCw = rt.vm.heap.internProp("cw")
+    let pCh = rt.vm.heap.internProp("ch")
+    let pCl = rt.vm.heap.internProp("cl")
+    let pCt = rt.vm.heap.internProp("ct")
+    let pPt = rt.vm.heap.internProp("pt")
+    let pPr = rt.vm.heap.internProp("pr")
+    let pPb = rt.vm.heap.internProp("pb")
+    let pPl = rt.vm.heap.internProp("pl")
+    let pMt = rt.vm.heap.internProp("mt")
+    let pMr = rt.vm.heap.internProp("mr")
+    let pMb = rt.vm.heap.internProp("mb")
+    let pMl = rt.vm.heap.internProp("ml")
+    let pDisp = rt.vm.heap.internProp("disp")
+
+    let keysArr = rt.vm.heap.newArrayObj(rt.vm.arrayProtoIdx, len(nodeIds))
+    let valsArr = rt.vm.heap.newArrayObj(rt.vm.arrayProtoIdx, len(nodeIds))
+    for i in 0..len(nodeIds) {
+        let obj = rt.vm.heap.newPlainObj(rt.vm.objectProtoIdx)
+        rt.vm.heap.setProp(obj, pOw, js_value.valNum(ows[i]))
+        rt.vm.heap.setProp(obj, pOh, js_value.valNum(ohs[i]))
+        rt.vm.heap.setProp(obj, pOx, js_value.valNum(oxs[i]))
+        rt.vm.heap.setProp(obj, pOy, js_value.valNum(oys[i]))
+        rt.vm.heap.setProp(obj, pCw, js_value.valNum(cws[i]))
+        rt.vm.heap.setProp(obj, pCh, js_value.valNum(chs[i]))
+        rt.vm.heap.setProp(obj, pCl, js_value.valNum(cls[i]))
+        rt.vm.heap.setProp(obj, pCt, js_value.valNum(cts[i]))
+        rt.vm.heap.setProp(obj, pPt, js_value.valNum(pts[i]))
+        rt.vm.heap.setProp(obj, pPr, js_value.valNum(prs[i]))
+        rt.vm.heap.setProp(obj, pPb, js_value.valNum(pbs[i]))
+        rt.vm.heap.setProp(obj, pPl, js_value.valNum(pls[i]))
+        rt.vm.heap.setProp(obj, pMt, js_value.valNum(mts[i]))
+        rt.vm.heap.setProp(obj, pMr, js_value.valNum(mrs[i]))
+        rt.vm.heap.setProp(obj, pMb, js_value.valNum(mbs[i]))
+        rt.vm.heap.setProp(obj, pMl, js_value.valNum(mls[i]))
+        rt.vm.heap.setProp(obj, pDisp, rt.vm.heap.newStr(&disps[i]))
+        append(mut &rt.vm.heap.objects[int(keysArr)].elements, js_value.valDomNode(nodeIds[i]))
+        append(mut &rt.vm.heap.objects[int(valsArr)].elements, js_value.valObj(obj))
+    }
+
+    let g = rt.vm.globalObjIdx
+    rt.vm.heap.setProp(g, rt.vm.heap.internProp("__wptMetricKeys"), js_value.valObj(keysArr))
+    rt.vm.heap.setProp(g, rt.vm.heap.internProp("__wptMetricVals"), js_value.valObj(valsArr))
+    let _r = rt.evalStr(`
+        globalThis.__wptMetrics = new Map();
+        for (var __i = 0; __i < globalThis.__wptMetricKeys.length; __i++) {
+            globalThis.__wptMetrics.set(globalThis.__wptMetricKeys[__i], globalThis.__wptMetricVals[__i]);
+        }
+    `)
+}
+
+fn doCascadeAndLayout(rt: mut &web_api.WebRuntime, docId: u32, wptDir: &str, relPath: &str, withCheckLayout: bool) {
+    var sheets: []css.Stylesheet = []
+    var extSheets: []css.Stylesheet = []
+    collectStylesheetsRec(rt.arena(), docId, wptDir, relPath, mut &sheets, mut &extSheets)
+    rt.setExternalSheets(extSheets)
+    rt.arenaMut().propagateBloom(docId)
+    let env = cas.MediaEnv{viewportW: VIEWPORT_W, viewportH: VIEWPORT_H, darkMode: false}
+    let styles = cas.computeStyles(rt.arenaMut(), &sheets, env)
+    let tree = layout.computeLayout(rt.arenaMut(), &styles, VIEWPORT_W, VIEWPORT_H)
+    if withCheckLayout {
+        injectCheckLayoutMetrics(mut &rt, &styles, &tree)
+    }
+    rt.setStyleTable(styles)
+    rt.setLayoutTree(tree)
+}
+
+fn isShimmedScript(src: &str): bool {
+    let lo = strings.toLowerAscii(src)
+    return strings.contains(&lo, "testharness.js") ||
+           strings.contains(&lo, "testharnessreport.js") ||
+           strings.contains(&lo, "check-layout-th.js")
+}
+
+fn runHtmlTestFile(wptDir: &str, relPath: &str, maxOps: int): FileRunOutcome {
+    var out = FileRunOutcome{passed: 0, failed: 0, harnessErr: "", failures: []}
+    let fullPath = fs.join(wptDir, relPath)
+    var html = ""
+    match io.read(&fullPath) {
+        Ok(s) { html = s }
+        Err(e) {
+            out.harnessErr = "read error: " + e.toStr()
+            return out
+        }
+    }
+    let usesCheckLayout = strings.contains(&html, "check-layout-th.js") || strings.contains(&html, "checkLayout(")
+    let pageUrl = "http://web-platform.test:8000/" + relPath.clone()
+    let rtRes = web_api.newWebRuntime(&pageUrl)
+    if rtRes.isErr() {
+        out.harnessErr = "newWebRuntime error"
+        return out
+    }
+    var rt = match rtRes {
+        Ok(r) { r }
+        Err(e) { panic(e) }
+    }
+    rt.vm.maxOpsPerTurn = maxOps
+    rt.vm.turnDeadlineNs = DEFAULT_TURN_DEADLINE_NS
+
+    let pr = rt.loadHtmlStr(&html, &pageUrl)
+    let docId = pr.docId
+
+    // Initial CSS cascade + layout at 800x600
+    doCascadeAndLayout(mut &rt, docId, wptDir, relPath, usesCheckLayout)
+
+    // Inject testharness.js + check-layout-th.js shim
+    let shim = wptShimJs()
+    match rt.evalStr(&shim) {
+        Ok(_) {}
+        Err(e) {
+            out.harnessErr = "shim init error: " + e
+            return out
+        }
+    }
+    // For checkLayout tests that wait on document.fonts.ready (ahem.css readiness gate) before calling checkLayout()
+    if usesCheckLayout {
+        let _fr = rt.evalStr("if (typeof document.fonts === 'undefined') { document.fonts = { ready: Promise.resolve() }; }")
+    }
+
+    // Collect scripts in document order BEFORE running (so scripts adding <script> don't corrupt slice)
+    var scripts: []ScriptEntry = []
+    collectScriptsRec(rt.arena(), docId, mut &scripts)
+
+    var ranAnyScript = false
+    for si in 0..len(scripts) {
+        let sc = &scripts[si]
+        if len(sc.src) > 0 {
+            if isShimmedScript(&sc.src) { continue }
+            let sp = resolveWptPath(wptDir, relPath, &sc.src)
+            if len(sp) > 0 && fs.isFile(&sp) {
+                match io.read(&sp) {
+                    Ok(code) {
+                        ranAnyScript = true
+                        match rt.evalStr(&code) {
+                            Ok(_) {}
+                            Err(e) {
+                                if len(out.harnessErr) == 0 { out.harnessErr = "script(" + sc.src.clone() + "): " + e }
+                            }
+                        }
+                        let _dm = rt.drainMicrotasks()
+                    }
+                    Err(_) {}
+                }
+            } else {
+                if len(out.harnessErr) == 0 { out.harnessErr = "missing external script: " + sc.src.clone() }
+            }
+        } else if len(sc.inlineCode) > 0 {
+            ranAnyScript = true
+            match rt.evalStr(&sc.inlineCode) {
+                Ok(_) {}
+                Err(e) {
+                    if len(out.harnessErr) == 0 { out.harnessErr = "inline script: " + e }
+                }
+            }
+            let _dm = rt.drainMicrotasks()
+        }
+    }
+
+    // Check <body onload="..."> and window.onload
+    var bodyOnload = ""
+    let bodyId = findBodyNode(rt.arena(), docId)
+    if bodyId != dom.NONE_NODE {
+        match rt.arena().getAttrByName(bodyId, "onload") {
+            Some(ol) { bodyOnload = strings.trim(&ol) }
+            None {}
+        }
+    }
+    var hasWindowOnload = false
+    match rt.evalStr("typeof window.onload === 'function'") {
+        Ok(v) { hasWindowOnload = js_value.asBool(v) }
+        Err(_) {}
+    }
+
+    // Re-cascade & re-layout if earlier scripts ran and we are about to run onload/checkLayout
+    if ranAnyScript && (len(bodyOnload) > 0 || hasWindowOnload) {
+        doCascadeAndLayout(mut &rt, docId, wptDir, relPath, usesCheckLayout)
+    }
+
+    if len(bodyOnload) > 0 {
+        match rt.evalStr(&bodyOnload) {
+            Ok(_) {}
+            Err(e) {
+                if len(out.harnessErr) == 0 { out.harnessErr = "body.onload: " + e }
+            }
+        }
+        let _dm = rt.drainMicrotasks()
+    }
+    if hasWindowOnload {
+        match rt.evalStr("window.onload();") {
+            Ok(_) {}
+            Err(e) {
+                if len(out.harnessErr) == 0 { out.harnessErr = "window.onload: " + e }
+            }
+        }
+        let _dm = rt.drainMicrotasks()
+    }
+    // Dispatch standard DOMContentLoaded & load events for addEventListener listeners
+    let _ev = rt.evalStr(`
+        try { if (typeof Event === 'function') { document.dispatchEvent(new Event('DOMContentLoaded')); window.dispatchEvent(new Event('load')); } } catch (e) {}
+    `)
+    let _dmEv = rt.drainMicrotasks()
+
+    // Tick any 0ms/short timers once for async_test / requestAnimationFrame
+    let _tk = rt.tickTimers(100)
+    let _dm2 = rt.drainMicrotasks()
+
+    // Execute local WPT child iframes when parent listens for postMessage (e.g. Acid3 numbered-tests.html)
+    if strings.contains(&html, "\"message\"") || strings.contains(&html, "'message'") {
+        var iframeSrcs: []str = []
+        collectIframeSrcsRec(rt.arena(), docId, mut &iframeSrcs)
+        for fi in 0..len(iframeSrcs) {
+            runChildIframeAndPostMessages(mut &rt, wptDir, relPath, &iframeSrcs[fi], maxOps)
+        }
+    }
+
+    // Finalize harness & collect results
+    let _fin = rt.evalStr("__wptFinalize();")
+    let _dm3 = rt.drainMicrotasks()
+
+    let g = rt.vm.globalObjIdx
+    let stVal = rt.vm.heap.getProp(g, rt.vm.heap.internProp("__wptState"))
+    if js_value.isObj(stVal) {
+        let soi = js_value.asIdx(stVal)
+        let pv = rt.vm.heap.getProp(soi, rt.vm.heap.internProp("passed"))
+        let fv = rt.vm.heap.getProp(soi, rt.vm.heap.internProp("failed"))
+        let hev = rt.vm.heap.getProp(soi, rt.vm.heap.internProp("harnessErr"))
+        let flv = rt.vm.heap.getProp(soi, rt.vm.heap.internProp("failures"))
+        out.passed = int(rt.vm.toNumber(pv))
+        out.failed = int(rt.vm.toNumber(fv))
+        let heStr = rt.vm.valToStr(hev)
+        if len(heStr) > 0 && len(out.harnessErr) == 0 { out.harnessErr = heStr }
+        if js_value.isObj(flv) {
+            let foi = int(js_value.asIdx(flv))
+            for i in 0..len(rt.vm.heap.objects[foi].elements) {
+                let s = rt.vm.valToStr(rt.vm.heap.objects[foi].elements[i])
+                append(mut &out.failures, s)
+            }
+        }
+    }
+    return out
+}
+
+// ================================================================ Directory Discovery
+
+fn isSkippedSubdir(name: &str): bool {
+    return name == "support" || name == "resources" || name == "reference" || name == "ref" || name == "tools"
+}
+
+fn isRefHtmlFile(name: &str): bool {
+    let lo = strings.toLowerAscii(name)
+    return strings.endsWith(&lo, "-ref.html") ||
+           strings.endsWith(&lo, "-ref.htm") ||
+           strings.endsWith(&lo, "-notref.html") ||
+           strings.endsWith(&lo, "-notref.htm") ||
+           strings.endsWith(&lo, "_ref.html") ||
+           strings.endsWith(&lo, "_ref.htm") ||
+           strings.endsWith(&lo, "-manual.html") ||
+           strings.endsWith(&lo, "-manual.htm")
+}
+
+fn walkHtmlSuiteRec(
+    wptDir: &str,
+    relDir: &str,
+    thFiles: mut &[]str,
+    reftestCount: mut &int
+) {
+    let absDir = fs.join(wptDir, relDir)
+    var entries: []fs.Entry = []
+    match fs.list(&absDir) {
+        Ok(es) { entries = es }
+        Err(_) { return }
+    }
+    var subDirs: []str = []
+    var fileNames: []str = []
+    for i in 0..len(entries) {
+        let e = &entries[i]
+        if e.kind == fs.Kind.Dir {
+            if !isSkippedSubdir(&e.name) { append(mut &subDirs, e.name.clone()) }
+        } else if e.kind == fs.Kind.File {
+            let lo = strings.toLowerAscii(&e.name)
+            if (strings.endsWith(&lo, ".html") || strings.endsWith(&lo, ".htm")) && !isRefHtmlFile(&e.name) {
+                append(mut &fileNames, e.name.clone())
+            }
+        }
+    }
+    sortStrings(mut &fileNames)
+    sortStrings(mut &subDirs)
+
+    for i in 0..len(fileNames) {
+        let rel = relDir.clone() + "/" + fileNames[i].clone()
+        let full = fs.join(wptDir, &rel)
+        match io.read(&full) {
+            Ok(txt) {
+                if strings.contains(&txt, "testharness.js") {
+                    append(mut &thFiles, rel)
+                } else {
+                    reftestCount += 1
+                }
+            }
+            Err(_) {}
+        }
+    }
+    for i in 0..len(subDirs) {
+        walkHtmlSuiteRec(wptDir, &(relDir.clone() + "/" + subDirs[i].clone()), mut &thFiles, mut &reftestCount)
+    }
+}
+
+fn recordFileOutcome(
+    rel: &str,
+    outcome: &FileRunOutcome,
+    res: mut &SuiteResult,
+    suiteClusters: mut &FastMap[str, int],
+    globalClusters: mut &FastMap[str, int],
+    verbose: bool
+) {
+    res.filesRun += 1
+    let subTotal = outcome.passed + outcome.failed
+    res.subtestsPassed += outcome.passed
+    res.subtestsTotal += subTotal
+
+    if len(outcome.harnessErr) > 0 {
+        res.filesWithHarnessErr += 1
+        addCluster(mut &suiteClusters, "HARNESS: " + outcome.harnessErr)
+        addCluster(mut &globalClusters, "HARNESS: " + outcome.harnessErr)
+        if verbose {
+            println("  [HARNESS ERR] " + rel.clone() + " :: " + outcome.harnessErr)
+        }
+    }
+    if outcome.failed == 0 && len(outcome.harnessErr) == 0 && outcome.passed > 0 {
+        res.filesAllPass += 1
+    }
+    for fi in 0..len(outcome.failures) {
+        let fLine = &outcome.failures[fi]
+        let sep = strings.indexOf(fLine, " => ", 0)
+        let msg = if sep >= 0 { fLine[(sep + 4)..len(fLine)].clone() } else { fLine.clone() }
+        addCluster(mut &suiteClusters, &msg)
+        addCluster(mut &globalClusters, &msg)
+        if verbose && fi < 3 {
+            println("  [FAIL] " + rel.clone() + " :: " + fLine.clone())
+        }
+    }
+}
+
+fn runWorkerBatch(wptDir: &str, relDir: &str, startIdx: int, endIdx: int, maxOps: int, outPath: &str) {
+    var thFiles: []str = []
+    var reftestCount = 0
+    walkHtmlSuiteRec(wptDir, relDir, mut &thFiles, mut &reftestCount)
+    var s = startIdx
+    var e = endIdx
+    if s < 0 { s = 0 }
+    if e > len(thFiles) { e = len(thFiles) }
+
+    var buf = ""
+    for i in s..e {
+        let rel = &thFiles[i]
+        let o = runHtmlTestFile(wptDir, rel, maxOps)
+        buf = buf + "R\t" + sanitizeTsv(rel) + "\t" + intToStr(o.passed) + "\t" + intToStr(o.failed) + "\t" + sanitizeTsv(&o.harnessErr) + "\n"
+        for fi in 0..len(o.failures) {
+            buf = buf + "F\t" + sanitizeTsv(&o.failures[fi]) + "\n"
+        }
+    }
+    let _w = io.write(outPath, &buf)
+}
+
+fn parseBatchTsv(
+    tsv: &str,
+    res: mut &SuiteResult,
+    suiteClusters: mut &FastMap[str, int],
+    globalClusters: mut &FastMap[str, int],
+    verbose: bool
+): int {
+    let lines = io.splitLines(tsv)
+    var curRel = ""
+    var curOut = FileRunOutcome{passed: 0, failed: 0, harnessErr: "", failures: []}
+    var hasCur = false
+    var parsedCount = 0
+
+    for i in 0..len(lines) {
+        let ln = &lines[i]
+        if len(ln) == 0 { continue }
+        if strings.startsWith(ln, "R\t") {
+            if hasCur {
+                recordFileOutcome(&curRel, &curOut, mut &res, mut &suiteClusters, mut &globalClusters, verbose)
+                parsedCount += 1
+            }
+            let parts = strings.splitN(ln, "\t", 5)
+            curRel = if len(parts) >= 2 { parts[1].clone() } else { "" }
+            var p = 0
+            var f = 0
+            if len(parts) >= 3 { match strings.parseInt(parts[2]) { Ok(v) { p = v } Err(_) {} } }
+            if len(parts) >= 4 { match strings.parseInt(parts[3]) { Ok(v) { f = v } Err(_) {} } }
+            let he = if len(parts) >= 5 { parts[4].clone() } else { "" }
+            curOut = FileRunOutcome{passed: p, failed: f, harnessErr: he, failures: []}
+            hasCur = true
+        } else if strings.startsWith(ln, "F\t") && hasCur {
+            append(mut &curOut.failures, ln[2..len(ln)].clone())
+        }
+    }
+    if hasCur {
+        recordFileOutcome(&curRel, &curOut, mut &res, mut &suiteClusters, mut &globalClusters, verbose)
+        parsedCount += 1
+    }
+    return parsedCount
+}
+
+fn runBatchIsolated(
+    exePath: &str,
+    wptDir: &str,
+    relDir: &str,
+    thFiles: &[str],
+    startIdx: int,
+    endIdx: int,
+    maxOps: int,
+    res: mut &SuiteResult,
+    suiteClusters: mut &FastMap[str, int],
+    globalClusters: mut &FastMap[str, int],
+    verbose: bool
+) {
+    if startIdx >= endIdx { return }
+    let outPath = "/tmp/lexweb-wpt-" + intToStr(os.pid()) + "-" + intToStr(startIdx) + "-" + intToStr(endIdx) + ".tsv"
+    let _rm0 = fs.remove(&outPath)
+
+    var cmd = proc.command(exePath, [
+        "--worker-batch",
+        "--wpt-dir", wptDir.clone(),
+        "--rel-dir", relDir.clone(),
+        "--start", intToStr(startIdx),
+        "--end", intToStr(endIdx),
+        "--max-ops", intToStr(maxOps),
+        "--out", outPath.clone()
+    ])
+    cmd.stdout = proc.Stdio.Null
+    cmd.stderr = proc.Stdio.Null
+
+    let childRes = proc.start(&cmd)
+    if childRes.isErr() {
+        // Fallback to direct in-process if fork fails
+        for i in startIdx..endIdx {
+            let o = runHtmlTestFile(wptDir, &thFiles[i], maxOps)
+            recordFileOutcome(&thFiles[i], &o, mut &res, mut &suiteClusters, mut &globalClusters, verbose)
+        }
+        return
+    }
+    var child = childRes.unwrap()
+    let timeoutNs = if (endIdx - startIdx) == 1 { 2500000000 } else { 15000000000 }
+    let deadline = time.monotonicNs() + timeoutNs
+    var exited = false
+    var exitOk = false
+    var timedOut = false
+
+    while !exited {
+        match child.tryWait() {
+            Ok(optEx) {
+                match optEx {
+                    Some(ex) {
+                        exited = true
+                        exitOk = ex.ok()
+                    }
+                    None {
+                        if time.monotonicNs() >= deadline {
+                            timedOut = true
+                            let _k = child.kill()
+                            let _w = child.wait(here())
+                            exited = true
+                        } else {
+                            time.sleepMs(5)
+                        }
+                    }
+                }
+            }
+            Err(_) {
+                exited = true
+            }
+        }
+    }
+
+    if exitOk && !timedOut && fs.isFile(&outPath) {
+        var tsv = ""
+        match io.read(&outPath) { Ok(s) { tsv = s } Err(_) {} }
+        let _rm1 = fs.remove(&outPath)
+        // Count complete records BEFORE committing so a truncated TSV never double-counts on bisect
+        let lines = io.splitLines(&tsv)
+        var recCount = 0
+        for li in 0..len(lines) {
+            if strings.startsWith(&lines[li], "R\t") { recCount += 1 }
+        }
+        if recCount == (endIdx - startIdx) {
+            let _nParsed = parseBatchTsv(&tsv, mut &res, mut &suiteClusters, mut &globalClusters, verbose)
+            return
+        }
+    } else {
+        let _rm2 = fs.remove(&outPath)
+    }
+
+    // Batch panicked or timed out: bisect to isolate exact offending file(s)!
+    if (endIdx - startIdx) == 1 {
+        let rel = &thFiles[startIdx]
+        res.filesRun += 1
+        res.filesPanicked += 1
+        let tag = if timedOut { "ENGINE HANG/TIMEOUT (>2.5s): " } else { "ENGINE PANIC/CRASH: " }
+        println("    ! " + tag + rel.clone())
+        addCluster(mut &suiteClusters, tag + rel.clone())
+        addCluster(mut &globalClusters, tag + rel.clone())
+        return
+    }
+    let mid = startIdx + ((endIdx - startIdx) / 2)
+    runBatchIsolated(exePath, wptDir, relDir, thFiles, startIdx, mid, maxOps, mut &res, mut &suiteClusters, mut &globalClusters, verbose)
+    runBatchIsolated(exePath, wptDir, relDir, thFiles, mid, endIdx, maxOps, mut &res, mut &suiteClusters, mut &globalClusters, verbose)
+}
+
+fn runHtmlSuite(
+    exePath: &str,
+    suiteName: &str,
+    relDir: &str,
+    wptDir: &str,
+    maxOps: int,
+    limit: int,
+    verbose: bool,
+    globalClusters: mut &FastMap[str, int]
+): SuiteResult {
+    let t0 = time.monotonicNs()
+    var thFiles: []str = []
+    var reftestCount = 0
+    walkHtmlSuiteRec(wptDir, relDir, mut &thFiles, mut &reftestCount)
+
+    var count = len(thFiles)
+    if limit > 0 && count > limit { count = limit }
+
+    var res = SuiteResult{
+        name: suiteName.clone(),
+        relDir: relDir.clone(),
+        reftests: reftestCount,
+        filesRun: 0,
+        filesAllPass: 0,
+        filesWithHarnessErr: 0,
+        filesPanicked: 0,
+        subtestsPassed: 0,
+        subtestsTotal: 0,
+        elapsedMs: 0.0f
+    }
+
+    var suiteClusters: FastMap[str, int] = newFastMap[str, int]()
+    let batchSize = 48
+    var pos = 0
+    while pos < count {
+        var endPos = pos + batchSize
+        if endPos > count { endPos = count }
+        runBatchIsolated(exePath, wptDir, relDir, &thFiles, pos, endPos, maxOps, mut &res, mut &suiteClusters, mut &globalClusters, verbose)
+        pos = endPos
+    }
+
+    res.elapsedMs = float(time.monotonicNs() - t0) / 1000000.0f
+    println("  [" + res.name + "] dir=" + res.relDir +
+            "  files=" + intToStr(res.filesRun) +
+            " (reftests_skipped=" + intToStr(res.reftests) + ")" +
+            "  subtests=" + intToStr(res.subtestsPassed) + "/" + intToStr(res.subtestsTotal) +
+            " (" + pctStr(res.subtestsPassed, res.subtestsTotal) + ")" +
+            "  files_all_pass=" + intToStr(res.filesAllPass) + "/" + intToStr(res.filesRun) +
+            " (" + pctStr(res.filesAllPass, res.filesRun) + ")" +
+            "  harness_errs=" + intToStr(res.filesWithHarnessErr) +
+            "  panics/hangs=" + intToStr(res.filesPanicked) +
+            "  [" + math.fixed(res.elapsedMs, 0) + " ms]")
+    let _fl = io.flushStdout()
+    return res
+}
+
+// ================================================================ Subprocess Panic-Safe Worker Support
+
+fn printSingleFileOutcome(rel: &str, o: &FileRunOutcome) {
+    println("FILE: " + rel.clone())
+    println("  passed=" + intToStr(o.passed) + " failed=" + intToStr(o.failed) + " harnessErr=" + o.harnessErr.clone())
+    for i in 0..len(o.failures) {
+        println("  FAIL: " + o.failures[i].clone())
+    }
+}
+
+// ================================================================ Main
+
+fn wantsSuite(filter: &str, name: &str): bool {
+    if len(filter) == 0 || filter == "all" { return true }
+    let parts = strings.split(filter, ",")
+    for i in 0..len(parts) {
+        if strings.trim(parts[i]) == name { return true }
+    }
+    return false
+}
+
+fn main() {
+    let argv = os.argv()
+    let exePath = if len(argv) > 0 { argv[0].clone() } else { "./lexweb/out/conformance-wpt" }
+    var wptDir = "lexweb/conformance/suites/wpt"
+    var suiteFilter = "all"
+    var singleFile = ""
+    var verbose = false
+    var maxOps = DEFAULT_MAX_OPS
+    var limit = 0
+    var workerBatch = false
+    var workerRelDir = ""
+    var workerStart = 0
+    var workerEnd = 0
+    var workerOut = ""
+
+    var i = 1
+    while i < len(argv) {
+        let a = &argv[i]
+        if a == "--suite" && i + 1 < len(argv) {
+            suiteFilter = argv[i + 1].clone(); i += 2
+        } else if a == "--wpt-dir" && i + 1 < len(argv) {
+            wptDir = argv[i + 1].clone(); i += 2
+        } else if a == "--file" && i + 1 < len(argv) {
+            singleFile = argv[i + 1].clone(); i += 2
+        } else if a == "--max-ops" && i + 1 < len(argv) {
+            match strings.parseInt(&argv[i + 1]) { Ok(v) { maxOps = v } Err(_) {} }
+            i += 2
+        } else if a == "--limit" && i + 1 < len(argv) {
+            match strings.parseInt(&argv[i + 1]) { Ok(v) { limit = v } Err(_) {} }
+            i += 2
+        } else if a == "--worker-batch" {
+            workerBatch = true; i += 1
+        } else if a == "--rel-dir" && i + 1 < len(argv) {
+            workerRelDir = argv[i + 1].clone(); i += 2
+        } else if a == "--start" && i + 1 < len(argv) {
+            match strings.parseInt(&argv[i + 1]) { Ok(v) { workerStart = v } Err(_) {} }
+            i += 2
+        } else if a == "--end" && i + 1 < len(argv) {
+            match strings.parseInt(&argv[i + 1]) { Ok(v) { workerEnd = v } Err(_) {} }
+            i += 2
+        } else if a == "--out" && i + 1 < len(argv) {
+            workerOut = argv[i + 1].clone(); i += 2
+        } else if a == "--verbose" || a == "-v" {
+            verbose = true; i += 1
+        } else {
+            i += 1
+        }
+    }
+
+    if workerBatch {
+        runWorkerBatch(&wptDir, &workerRelDir, workerStart, workerEnd, maxOps, &workerOut)
+        return
+    }
+
+    if len(singleFile) > 0 {
+        let o = runHtmlTestFile(&wptDir, &singleFile, maxOps)
+        printSingleFileOutcome(&singleFile, &o)
+        return
+    }
+
+    let totalStart = time.monotonicNs()
+    println("LexWeb WPT Conformance Runner (viewport=" + intToStr(int(VIEWPORT_W)) + "x" + intToStr(int(VIEWPORT_H)) + ", maxOps=" + intToStr(maxOps) + ")")
+    println("WPT root: " + wptDir)
+
+    if wantsSuite(&suiteFilter, "url") {
+        runUrlSuite(&wptDir, verbose, maxOps)
+    }
+
+    let htmlSuites: []str = [
+        "dom", "dom-events", "shadow-dom", "custom-elements",
+        "css-mq", "css-sel", "css-vars", "css-color", "css-flex", "css-grid", "css-floats",
+        "acid3"
+    ]
+    let htmlDirs: []str = [
+        "dom/nodes",
+        "dom/events",
+        "shadow-dom",
+        "custom-elements",
+        "css/mediaqueries",
+        "css/selectors/parsing",
+        "css/css-variables",
+        "css/css-color",
+        "css/css-flexbox",
+        "css/css-grid",
+        "css/CSS2/floats",
+        "acid/acid3"
+    ]
+
+    var anyHtml = false
+    for si in 0..len(htmlSuites) {
+        if wantsSuite(&suiteFilter, &htmlSuites[si]) { anyHtml = true; break }
+    }
+
+    if anyHtml {
+        println("")
+        println("========================================================================")
+        println("MODE B: WPT testharness.js + check-layout-th.js HTML Suites (800x600)")
+        println("========================================================================")
+        var globalClusters: FastMap[str, int] = newFastMap[str, int]()
+        var results: []SuiteResult = []
+        var totFiles = 0
+        var totReftests = 0
+        var totAllPass = 0
+        var totHarnessErr = 0
+        var totPanicked = 0
+        var totSubPass = 0
+        var totSubTot = 0
+
+        for si in 0..len(htmlSuites) {
+            if !wantsSuite(&suiteFilter, &htmlSuites[si]) { continue }
+            let r = runHtmlSuite(&exePath, &htmlSuites[si], &htmlDirs[si], &wptDir, maxOps, limit, verbose, mut &globalClusters)
+            totFiles += r.filesRun
+            totReftests += r.reftests
+            totAllPass += r.filesAllPass
+            totHarnessErr += r.filesWithHarnessErr
+            totPanicked += r.filesPanicked
+            totSubPass += r.subtestsPassed
+            totSubTot += r.subtestsTotal
+            append(mut &results, r)
+        }
+
+        println("------------------------------------------------------------------------")
+        println("  TOTAL HTML: files=" + intToStr(totFiles) +
+                " (reftests_skipped=" + intToStr(totReftests) + ")" +
+                "  subtests=" + intToStr(totSubPass) + "/" + intToStr(totSubTot) +
+                " (" + pctStr(totSubPass, totSubTot) + ")" +
+                "  files_all_pass=" + intToStr(totAllPass) + "/" + intToStr(totFiles) +
+                " (" + pctStr(totAllPass, totFiles) + ")" +
+                "  harness_errs=" + intToStr(totHarnessErr) +
+                "  panics/hangs=" + intToStr(totPanicked))
+        println("")
+        println("Top 15 Failure Clusters (across HTML suites):")
+        let topG = topClusters(&globalClusters, 15)
+        for ci in 0..len(topG) {
+            println("  " + strings.padLeft(&intToStr(ci + 1), 2, byte(' ')) + ". [" +
+                    strings.padLeft(&intToStr(topG[ci].count), 5, byte(' ')) + "x]  " + topG[ci].key)
+        }
+    }
+
+    let totalMs = float(time.monotonicNs() - totalStart) / 1000000.0f
+    println("")
+    println("Done in " + math.fixed(totalMs / 1000.0f, 2) + " s.")
+}

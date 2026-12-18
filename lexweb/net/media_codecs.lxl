@@ -1,0 +1,2551 @@
+// media_codecs: pure-Lexell media & web-font codecs for LexWeb.
+//   1. RFC 7932 Brotli decoder + http.ContentCodec ("br") + decodeContentEncoding
+//   2. WOFF1 & WOFF2 -> SFNT (.ttf/.otf) unpacker (compatible with tui_ttf.parseFont)
+//   3. DCT-scaled JPEG decoder (1/1, 1/2, 1/4, 1/8 direct IDCT into scaled RGBA)
+//   4. WebP decoder (VP8L lossless + VP8 keyframe), QOI, and unified decodeImage
+
+import "http"
+import "zlib"
+import "zstd"
+import "strings"
+import "tui_gfx"
+import "math"
+import "./brotli_dict"
+import "./vp8_decode"
+
+// ---------------------------------------------------------------- common byte & bit helpers
+
+fn u16be(b: &[byte], off: int): int {
+    return (int(b[off]) << 8) | int(b[off + 1])
+}
+
+fn s16be(b: &[byte], off: int): int {
+    let v = u16be(b, off)
+    return if v >= 32768 { v - 65536 } else { v }
+}
+
+fn u32be(b: &[byte], off: int): int {
+    return (int(b[off]) << 24) | (int(b[off + 1]) << 16) | (int(b[off + 2]) << 8) | int(b[off + 3])
+}
+
+fn u32le(b: &[byte], off: int): int {
+    return int(b[off]) | (int(b[off + 1]) << 8) | (int(b[off + 2]) << 16) | (int(b[off + 3]) << 24)
+}
+
+fn putU16be(dst: mut &[]byte, v: int) {
+    append(dst, byte((v >> 8) & 255))
+    append(dst, byte(v & 255))
+}
+
+fn putU32be(dst: mut &[]byte, v: int) {
+    append(dst, byte((v >> 24) & 255))
+    append(dst, byte((v >> 16) & 255))
+    append(dst, byte((v >> 8) & 255))
+    append(dst, byte(v & 255))
+}
+
+fn setU32be(dst: mut &[]byte, off: int, v: int) {
+    dst[off] = byte((v >> 24) & 255)
+    dst[off + 1] = byte((v >> 16) & 255)
+    dst[off + 2] = byte((v >> 8) & 255)
+    dst[off + 3] = byte(v & 255)
+}
+
+fn clampByte(v: int): byte {
+    if v < 0 { return byte(0) }
+    if v > 255 { return byte(255) }
+    return byte(v)
+}
+
+fn sliceToStr(b: &[byte]): str {
+    var owned = array(len(b), byte(0))
+    for i in 0..len(b) { owned[i] = b[i] }
+    return strFromBytes(&owned)
+}
+
+// LSB-first bitstream reader used by both Brotli (RFC 7932) and WebP VP8L.
+type LsbReader = record {
+    src: []byte
+    pos: int
+    bitBuf: u64
+    bitCnt: int
+}
+
+fn newLsbReader(src: &[byte], start: int): LsbReader {
+    var owned = array(len(src) - start, byte(0))
+    for i in 0..len(owned) { owned[i] = src[start + i] }
+    return LsbReader{src: owned, pos: 0, bitBuf: u64(0), bitCnt: 0}
+}
+
+fn (r: mut &LsbReader) fill() {
+    while r.bitCnt <= 56 && r.pos < len(r.src) {
+        r.bitBuf = r.bitBuf | (u64(r.src[r.pos]) << r.bitCnt)
+        r.pos += 1
+        r.bitCnt += 8
+    }
+}
+
+fn (r: mut &LsbReader) readBits(n: int): Result[int, str] {
+    if n == 0 { return Ok(0) }
+    if r.bitCnt < n { r.fill() }
+    if r.bitCnt < n { return Err("bitstream: unexpected EOF") }
+    let mask = (u64(1) << n) - u64(1)
+    let v = int(r.bitBuf & mask)
+    r.bitBuf = r.bitBuf >> n
+    r.bitCnt -= n
+    return Ok(v)
+}
+
+fn (r: mut &LsbReader) peekBits(n: int): int {
+    if r.bitCnt < n { r.fill() }
+    let mask = (u64(1) << n) - u64(1)
+    return int(r.bitBuf & mask)
+}
+
+fn (r: mut &LsbReader) dropBits(n: int): Result[Unit, str] {
+    if r.bitCnt < n { r.fill() }
+    if r.bitCnt < n { return Err("bitstream: unexpected EOF") }
+    r.bitBuf = r.bitBuf >> n
+    r.bitCnt -= n
+    return Ok(Unit{})
+}
+
+fn (r: mut &LsbReader) alignByte(checkZero: bool): Result[Unit, str] {
+    let rem = r.bitCnt & 7
+    if rem != 0 {
+        let pad = try r.readBits(rem)
+        if checkZero && pad != 0 { return Err("brotli: non-zero padding bits") }
+    }
+    return Ok(Unit{})
+}
+
+fn (r: mut &LsbReader) readByteAligned(): Result[byte, str] {
+    if r.bitCnt >= 8 {
+        let b = byte(r.bitBuf & u64(255))
+        r.bitBuf = r.bitBuf >> 8
+        r.bitCnt -= 8
+        return Ok(b)
+    }
+    if r.pos >= len(r.src) { return Err("bitstream: unexpected EOF") }
+    let b = r.src[r.pos]
+    r.pos += 1
+    return Ok(b)
+}
+
+// ---------------------------------------------------------------- Canonical LSB-first 2-level Huffman table
+
+const HUFF_ROOT_BITS = 8
+const HUFF_ROOT_SIZE = 256
+
+// Each entry in table:
+//   If bit 23 == 0: leaf -> bits 0..15 = symbol, bits 16..22 = codeLen
+//   If bit 23 == 1: subtable -> bits 0..22 = subtable start index, bits 24..30 = subBits
+type HuffTree = record {
+    single: bool
+    singleSym: int
+    table: []int
+}
+
+fn emptyHuffTree(): HuffTree {
+    return HuffTree{single: true, singleSym: 0, table: []}
+}
+
+fn reverseBits(code: int, nBits: int): int {
+    var c = code
+    var rev = 0
+    for _i in 0..nBits {
+        rev = (rev << 1) | (c & 1)
+        c = c >> 1
+    }
+    return rev
+}
+
+fn buildHuffTree(lens: &[int], maxBits: int): Result[HuffTree, str] {
+    var counts = array(maxBits + 1, 0)
+    var numSyms = 0
+    var lastSym = 0
+    var actualMax = 0
+    for s in 0..len(lens) {
+        let l = lens[s]
+        if l < 0 || l > maxBits { return Err("huffman: code length out of range") }
+        if l > 0 {
+            counts[l] += 1
+            numSyms += 1
+            lastSym = s
+            if l > actualMax { actualMax = l }
+        }
+    }
+    if numSyms == 0 { return Err("huffman: empty code table") }
+    if numSyms == 1 {
+        return Ok(HuffTree{single: true, singleSym: lastSym, table: []})
+    }
+
+    var nextCode = array(maxBits + 1, 0)
+    var code = 0
+    for b in 1..maxBits + 1 {
+        code = (code + counts[b - 1]) << 1
+        nextCode[b] = code
+    }
+    // Check completeness / no oversubscription.
+    var left = 1
+    for b in 1..actualMax + 1 {
+        left = (left << 1) - counts[b]
+        if left < 0 { return Err("huffman: oversubscribed code lengths") }
+    }
+
+    var table = array(HUFF_ROOT_SIZE, 0)
+    // Track required subtable bit-depth per root prefix for codes longer than HUFF_ROOT_BITS.
+    var subBitsNeed = array(HUFF_ROOT_SIZE, 0)
+    var symCodes = array(len(lens), 0)
+    for s in 0..len(lens) {
+        let l = lens[s]
+        if l > 0 {
+            let c = nextCode[l]
+            nextCode[l] = c + 1
+            let rev = reverseBits(c, l)
+            symCodes[s] = rev
+            if l > HUFF_ROOT_BITS {
+                let pfx = rev & (HUFF_ROOT_SIZE - 1)
+                let need = l - HUFF_ROOT_BITS
+                if need > subBitsNeed[pfx] { subBitsNeed[pfx] = need }
+            }
+        }
+    }
+
+    // Allocate secondary tables.
+    for pfx in 0..HUFF_ROOT_SIZE {
+        let sb = subBitsNeed[pfx]
+        if sb > 0 {
+            let subOff = len(table)
+            let subSize = 1 << sb
+            for _k in 0..subSize { append(mut &table, 0) }
+            table[pfx] = (sb << 24) | (1 << 23) | subOff
+        }
+    }
+
+    // Populate root and secondary table entries.
+    for s in 0..len(lens) {
+        let l = lens[s]
+        if l == 0 { continue }
+        let rev = symCodes[s]
+        if l <= HUFF_ROOT_BITS {
+            let entry = (l << 16) | s
+            let step = 1 << l
+            var idx = rev
+            while idx < HUFF_ROOT_SIZE {
+                table[idx] = entry
+                idx += step
+            }
+        } else {
+            let pfx = rev & (HUFF_ROOT_SIZE - 1)
+            let rootEntry = table[pfx]
+            let sb = (rootEntry >> 24) & 127
+            let subOff = rootEntry & 0x7FFFFF
+            let subLen = l - HUFF_ROOT_BITS
+            let subEntry = (subLen << 16) | s
+            let subSize = 1 << sb
+            let step = 1 << subLen
+            var idx = rev >> HUFF_ROOT_BITS
+            while idx < subSize {
+                table[subOff + idx] = subEntry
+                idx += step
+            }
+        }
+    }
+    return Ok(HuffTree{single: false, singleSym: 0, table: table})
+}
+
+fn (h: &HuffTree) decode(r: mut &LsbReader): Result[int, str] {
+    if h.single { return Ok(h.singleSym) }
+    let idx = r.peekBits(HUFF_ROOT_BITS)
+    let e = h.table[idx]
+    if (e & (1 << 23)) == 0 {
+        let l = (e >> 16) & 127
+        if l == 0 { return Err("huffman: invalid code") }
+        let _u1 = try r.dropBits(l)
+        return Ok(e & 0xFFFF)
+    }
+    let _u2 = try r.dropBits(HUFF_ROOT_BITS)
+    let sb = (e >> 24) & 127
+    let subOff = e & 0x7FFFFF
+    let subIdx = r.peekBits(sb)
+    let se = h.table[subOff + subIdx]
+    let sl = (se >> 16) & 127
+    if sl == 0 { return Err("huffman: invalid secondary code") }
+    let _u3 = try r.dropBits(sl)
+    return Ok(se & 0xFFFF)
+}
+
+// =========================================================================
+// SECTION 1: Pure-Lexell Brotli Decoder (RFC 7932) + HTTP ContentCodec
+// =========================================================================
+
+fn brotliReadWbits(r: mut &LsbReader): Result[int, str] {
+    if (try r.readBits(1)) == 0 { return Ok(16) }
+    let n = try r.readBits(3)
+    if n != 0 { return Ok(17 + n) }
+    let m = try r.readBits(3)
+    if m == 0 { return Ok(17) }
+    if m == 1 { return Err("brotli: unsupported large-window header") }
+    return Ok(8 + m)
+}
+
+fn brotliVarLenUint8(r: mut &LsbReader): Result[int, str] {
+    if (try r.readBits(1)) == 0 { return Ok(0) }
+    let nbits = try r.readBits(3)
+    if nbits == 0 { return Ok(1) }
+    let extra = try r.readBits(nbits)
+    return Ok((1 << nbits) + extra)
+}
+
+fn ceilLog2(n: int): int {
+    var bits = 0
+    var v = n - 1
+    while v > 0 {
+        bits += 1
+        v = v >> 1
+    }
+    return bits
+}
+
+fn brotliReadPrefixCode(r: mut &LsbReader, alphabetSize: int): Result[HuffTree, str] {
+    if alphabetSize <= 1 { return Ok(HuffTree{single: true, singleSym: 0, table: []}) }
+    let hskip = try r.readBits(2)
+    if hskip == 1 {
+        // Simple prefix code (1..4 symbols).
+        let nsym = (try r.readBits(2)) + 1
+        let maxBits = ceilLog2(alphabetSize)
+        var syms = array(nsym, 0)
+        for i in 0..nsym {
+            let s = try r.readBits(maxBits)
+            if s >= alphabetSize { return Err("brotli: simple prefix symbol out of range") }
+            for j in 0..i {
+                if syms[j] == s { return Err("brotli: duplicate simple prefix symbol") }
+            }
+            syms[i] = s
+        }
+        if nsym == 1 { return Ok(HuffTree{single: true, singleSym: syms[0], table: []}) }
+        var lens = array(alphabetSize, 0)
+        if nsym == 2 {
+            lens[syms[0]] = 1
+            lens[syms[1]] = 1
+        } else if nsym == 3 {
+            lens[syms[0]] = 1
+            lens[syms[1]] = 2
+            lens[syms[2]] = 2
+        } else {
+            let treeSel = try r.readBits(1)
+            if treeSel == 0 {
+                lens[syms[0]] = 2
+                lens[syms[1]] = 2
+                lens[syms[2]] = 2
+                lens[syms[3]] = 2
+            } else {
+                lens[syms[0]] = 1
+                lens[syms[1]] = 2
+                lens[syms[2]] = 3
+                lens[syms[3]] = 3
+            }
+        }
+        return buildHuffTree(&lens, 3)
+    }
+
+    // Complex prefix code (RFC 7932 Section 3.5).
+    let clOrder = [1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    let clLensLut = [2, 2, 2, 3, 2, 2, 2, 4, 2, 2, 2, 3, 2, 2, 2, 4]
+    let clValsLut = [0, 4, 3, 2, 0, 4, 3, 1, 0, 4, 3, 2, 0, 4, 3, 5]
+    var clCodeLens = array(18, 0)
+    var space = 32
+    var numCl = 0
+    for i in hskip..18 {
+        let idx = clOrder[i]
+        let p4 = r.peekBits(4)
+        let _u4 = try r.dropBits(clLensLut[p4])
+        let v = clValsLut[p4]
+        clCodeLens[idx] = v
+        if v != 0 {
+            space -= 32 >> v
+            numCl += 1
+            if space <= 0 { break }
+        }
+    }
+    if numCl != 1 && space != 0 { return Err("brotli: incomplete code-length prefix code") }
+    let clTree = try buildHuffTree(&clCodeLens, 5)
+
+    var codeLens = array(alphabetSize, 0)
+    var sym = 0
+    var prevLen = 8
+    var repeat = 0
+    var repeatLen = 0
+    var mainSpace = 32768
+    while sym < alphabetSize && mainSpace > 0 {
+        let s = try clTree.decode(r)
+        if s < 16 {
+            repeat = 0
+            codeLens[sym] = s
+            sym += 1
+            if s != 0 {
+                prevLen = s
+                mainSpace -= 32768 >> s
+            }
+        } else {
+            let extraBits = s - 14
+            let newLen = if s == 16 { prevLen } else { 0 }
+            if repeatLen != newLen {
+                repeat = 0
+                repeatLen = newLen
+            }
+            let oldRepeat = repeat
+            if repeat > 0 { repeat = (repeat - 2) << extraBits }
+            let extra = try r.readBits(extraBits)
+            repeat += extra + 3
+            let delta = repeat - oldRepeat
+            if sym + delta > alphabetSize { return Err("brotli: code length repeat overflow") }
+            for _k in 0..delta {
+                codeLens[sym] = repeatLen
+                sym += 1
+            }
+            if repeatLen != 0 { mainSpace -= delta * (32768 >> repeatLen) }
+        }
+    }
+    if mainSpace != 0 { return Err("brotli: incomplete main prefix code") }
+    return buildHuffTree(&codeLens, 15)
+}
+
+fn brotliReadContextMap(r: mut &LsbReader, mapSize: int, numTrees: int): Result[[]int, str] {
+    var cmap = array(mapSize, 0)
+    if numTrees < 2 { return Ok(cmap) }
+    let useRle = try r.readBits(1)
+    let maxRunPrefix = if useRle == 1 { (try r.readBits(4)) + 1 } else { 0 }
+    let tree = try brotliReadPrefixCode(r, numTrees + maxRunPrefix)
+    var i = 0
+    while i < mapSize {
+        let sym = try tree.decode(r)
+        if sym == 0 {
+            cmap[i] = 0
+            i += 1
+        } else if sym <= maxRunPrefix {
+            let run = (1 << sym) + (try r.readBits(sym))
+            if i + run > mapSize { return Err("brotli: context map RLE overflow") }
+            for _k in 0..run {
+                cmap[i] = 0
+                i += 1
+            }
+        } else {
+            cmap[i] = sym - maxRunPrefix
+            i += 1
+        }
+    }
+    if (try r.readBits(1)) == 1 {
+        // Inverse Move-To-Front transform.
+        var mtf = array(256, 0)
+        for k in 0..256 { mtf[k] = k }
+        for k in 0..mapSize {
+            let idx = cmap[k]
+            let val = mtf[idx]
+            cmap[k] = val
+            var j = idx
+            while j > 0 {
+                mtf[j] = mtf[j - 1]
+                j -= 1
+            }
+            mtf[0] = val
+        }
+    }
+    return Ok(cmap)
+}
+
+type BlockStream = record {
+    numTypes: int
+    curType: int
+    prevType: int
+    remaining: int
+    typeTree: HuffTree
+    lenTree: HuffTree
+}
+
+const BROTLI_INS_RANGE_LUT: []int = [0, 0, 0, 0, 8, 8, 0, 16, 8, 16, 16]
+const BROTLI_COPY_RANGE_LUT: []int = [0, 8, 0, 8, 0, 8, 16, 0, 16, 8, 16]
+const BROTLI_SHORT_DIST_OFF: []int = [0, 0, 0, 0, -1, 1, -2, 2, -3, 3, -1, 1, -2, 2, -3, 3]
+const BROTLI_SHORT_DIST_IDX: []int = [1, 2, 3, 4, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2]
+
+fn brotliReadBlockLen(r: mut &LsbReader, tree: &HuffTree): Result[int, str] {
+    let code = try tree.decode(r)
+    if code < 0 || code >= 26 { return Err("brotli: invalid block length code") }
+    let extra = try r.readBits(brotli_dict.BLK_EXTRA[code])
+    return Ok(brotli_dict.BLK_BASE[code] + extra)
+}
+
+fn brotliInitBlockStream(r: mut &LsbReader): Result[BlockStream, str] {
+    let numTypes = (try brotliVarLenUint8(r)) + 1
+    if numTypes < 2 {
+        return Ok(BlockStream{
+            numTypes: 1, curType: 0, prevType: 1, remaining: 1 << 24,
+            typeTree: emptyHuffTree(), lenTree: emptyHuffTree()
+        })
+    }
+    let typeTree = try brotliReadPrefixCode(r, numTypes + 2)
+    let lenTree = try brotliReadPrefixCode(r, 26)
+    let rem = try brotliReadBlockLen(r, &lenTree)
+    return Ok(BlockStream{
+        numTypes: numTypes, curType: 0, prevType: 1, remaining: rem,
+        typeTree: typeTree, lenTree: lenTree
+    })
+}
+
+fn (bs: mut &BlockStream) maybeSwitch(r: mut &LsbReader): Result[Unit, str] {
+    if bs.remaining > 0 { return Ok(Unit{}) }
+    let code = try bs.typeTree.decode(r)
+    var nextType = 0
+    if code == 0 {
+        nextType = bs.prevType
+    } else if code == 1 {
+        nextType = bs.curType + 1
+        if nextType >= bs.numTypes { nextType = 0 }
+    } else {
+        nextType = code - 2
+    }
+    if nextType < 0 || nextType >= bs.numTypes { return Err("brotli: invalid block type switch") }
+    bs.prevType = bs.curType
+    bs.curType = nextType
+    bs.remaining = try brotliReadBlockLen(r, &bs.lenTree)
+    return Ok(Unit{})
+}
+
+// Pure-Lexell RFC 7932 Brotli decompressor.
+pub fn decompressBrotli(src: &[byte], maxOut: int): Result[[]byte, str] {
+    if len(src) == 0 { return Err("brotli: empty stream") }
+    var r = newLsbReader(src, 0)
+    let wbits = try brotliReadWbits(mut &r)
+    let maxBackward = (1 << wbits) - 16
+    var out: []byte = []
+    var distRb = [16, 15, 11, 4]
+    var distRbIdx = 0
+
+    while true {
+        let isLast = (try r.readBits(1)) != 0
+        if isLast {
+            let isLastEmpty = (try r.readBits(1)) != 0
+            if isLastEmpty {
+                let _u5 = try r.alignByte(true)
+                break
+            }
+        }
+        let mnibblesCode = try r.readBits(2)
+        if mnibblesCode == 3 {
+            // Metadata block.
+            let res = try r.readBits(1)
+            if res != 0 { return Err("brotli: non-zero metadata reserved bit") }
+            let mskipBytes = try r.readBits(2)
+            var mskipLen = 0
+            if mskipBytes > 0 { mskipLen = (try r.readBits(mskipBytes * 8)) + 1 }
+            let _u6 = try r.alignByte(true)
+            for _k in 0..mskipLen { let _u7 = try r.readByteAligned() }
+            if isLast { break }
+            continue
+        }
+
+        let mnibbles = mnibblesCode + 4
+        let mlen = (try r.readBits(mnibbles * 4)) + 1
+        if !isLast {
+            let isUncomp = (try r.readBits(1)) != 0
+            if isUncomp {
+                let _u8 = try r.alignByte(true)
+                if maxOut >= 0 && len(out) + mlen > maxOut { return Err("brotli: output exceeds maxOut") }
+                for _k in 0..mlen {
+                    append(mut &out, try r.readByteAligned())
+                }
+                continue
+            }
+        }
+
+        // Compressed meta-block.
+        if maxOut >= 0 && len(out) + mlen > maxOut { return Err("brotli: output exceeds maxOut") }
+        var litBlk = try brotliInitBlockStream(mut &r)
+        var cmdBlk = try brotliInitBlockStream(mut &r)
+        var distBlk = try brotliInitBlockStream(mut &r)
+
+        let npostfix = try r.readBits(2)
+        let ndirect = (try r.readBits(4)) << npostfix
+        let postfixMask = (1 << npostfix) - 1
+
+        var ctxModes = array(litBlk.numTypes, 0)
+        for i in 0..litBlk.numTypes { ctxModes[i] = try r.readBits(2) }
+
+        let numLitTrees = (try brotliVarLenUint8(mut &r)) + 1
+        let litCtxMap = try brotliReadContextMap(mut &r, litBlk.numTypes * 64, numLitTrees)
+        let numDistTrees = (try brotliVarLenUint8(mut &r)) + 1
+        let distCtxMap = try brotliReadContextMap(mut &r, distBlk.numTypes * 4, numDistTrees)
+
+        var litTrees: []HuffTree = []
+        for _i in 0..numLitTrees { append(mut &litTrees, try brotliReadPrefixCode(mut &r, 256)) }
+        var cmdTrees: []HuffTree = []
+        for _i in 0..cmdBlk.numTypes { append(mut &cmdTrees, try brotliReadPrefixCode(mut &r, 704)) }
+        let distAlphabet = 16 + ndirect + (48 << npostfix)
+        var distTrees: []HuffTree = []
+        for _i in 0..numDistTrees { append(mut &distTrees, try brotliReadPrefixCode(mut &r, distAlphabet)) }
+
+        var metaWritten = 0
+        while metaWritten < mlen {
+            let _u9 = try cmdBlk.maybeSwitch(mut &r)
+            cmdBlk.remaining -= 1
+            let cmd = try cmdTrees[cmdBlk.curType].decode(mut &r)
+            let grp = cmd >> 6
+            let insCode = BROTLI_INS_RANGE_LUT[grp] + ((cmd >> 3) & 7)
+            let copyCode = BROTLI_COPY_RANGE_LUT[grp] + (cmd & 7)
+            let insLen = brotli_dict.INS_BASE[insCode] + (try r.readBits(brotli_dict.INS_EXTRA[insCode]))
+            let copyLen = brotli_dict.COPY_BASE[copyCode] + (try r.readBits(brotli_dict.COPY_EXTRA[copyCode]))
+
+            // Emit literal bytes.
+            for _k in 0..insLen {
+                let _u10 = try litBlk.maybeSwitch(mut &r)
+                litBlk.remaining -= 1
+                let outLen = len(out)
+                let p1 = if outLen >= 1 { int(out[outLen - 1]) } else { 0 }
+                let p2 = if outLen >= 2 { int(out[outLen - 2]) } else { 0 }
+                let ctx = brotli_dict.litContext(ctxModes[litBlk.curType], p1, p2)
+                let treeIdx = litCtxMap[litBlk.curType * 64 + ctx]
+                let lit = try litTrees[treeIdx].decode(mut &r)
+                append(mut &out, byte(lit))
+                metaWritten += 1
+            }
+            if metaWritten >= mlen { break }
+
+            // Decode distance.
+            var distance = 0
+            var pushRb = false
+            if cmd < 128 {
+                distance = distRb[(distRbIdx - 1) & 3]
+            } else {
+                let _u11 = try distBlk.maybeSwitch(mut &r)
+                distBlk.remaining -= 1
+                let dctx = if copyLen < 5 { copyLen - 2 } else { 3 }
+                let dtreeIdx = distCtxMap[distBlk.curType * 4 + dctx]
+                let dsym = try distTrees[dtreeIdx].decode(mut &r)
+                if dsym < 16 {
+                    distance = distRb[(distRbIdx - BROTLI_SHORT_DIST_IDX[dsym]) & 3] + BROTLI_SHORT_DIST_OFF[dsym]
+                    if distance <= 0 { return Err("brotli: non-positive short distance") }
+                    pushRb = dsym != 0
+                } else if dsym < 16 + ndirect {
+                    distance = dsym - 15
+                    pushRb = true
+                } else {
+                    let d = dsym - 16 - ndirect
+                    let nbits = 1 + (d >> (npostfix + 1))
+                    let hcode = (d >> npostfix) & 1
+                    let lcode = d & postfixMask
+                    let offset = ((2 + hcode) << nbits) - 4
+                    let extra = try r.readBits(nbits)
+                    distance = ((offset + extra) << npostfix) + lcode + ndirect + 1
+                    pushRb = true
+                }
+            }
+
+            let curOut = len(out)
+            let maxDist = if curOut < maxBackward { curOut } else { maxBackward }
+            if distance <= maxDist {
+                if pushRb {
+                    distRb[distRbIdx & 3] = distance
+                    distRbIdx += 1
+                }
+                if metaWritten + copyLen > mlen { return Err("brotli: copy exceeds meta-block length") }
+                for _k in 0..copyLen {
+                    let b = out[len(out) - distance]
+                    append(mut &out, b)
+                }
+                metaWritten += copyLen
+            } else {
+                // Static dictionary word + RFC 7932 transform.
+                let wordIdx = distance - maxDist - 1
+                let emitted = try brotli_dict.emitDictWord(copyLen, wordIdx, mut &out, maxOut)
+                metaWritten += emitted
+                if metaWritten > mlen { return Err("brotli: dict transform exceeds meta-block length") }
+            }
+        }
+        if isLast {
+            let _u12 = try r.alignByte(true)
+            break
+        }
+    }
+    return Ok(out)
+}
+
+// Encodes raw bytes as valid RFC 7932 Brotli uncompressed meta-blocks.
+fn encodeBrotliUncompressed(data: &str): str {
+    var out: []byte = []
+    if len(data) == 0 {
+        // WBITS=16 (0), ISLAST=1, ISLASTEMPTY=1 -> 0b00000110 = 0x06.
+        append(mut &out, byte(0x06))
+        return strFromBytes(&out)
+    }
+    var pos = 0
+    var first = true
+    while pos < len(data) {
+        let rem = len(data) - pos
+        let chunk = if rem > 65536 { 65536 } else { rem }
+        let mlenM1 = chunk - 1
+        if first {
+            // bit0=0 (WBITS=16), bit1=0 (ISLAST=0), bits2..3=00 (MNIBBLES=4),
+            // bits4..19=mlenM1, bit20=1 (ISUNCOMPRESSED=1), bits21..23=000.
+            let hdr = (mlenM1 << 4) | (1 << 20)
+            append(mut &out, byte(hdr & 255))
+            append(mut &out, byte((hdr >> 8) & 255))
+            append(mut &out, byte((hdr >> 16) & 255))
+            first = false
+        } else {
+            // bit0=0 (ISLAST=0), bits1..2=00 (MNIBBLES=4),
+            // bits3..18=mlenM1, bit19=1 (ISUNCOMPRESSED=1), bits20..23=0000.
+            let hdr = (mlenM1 << 3) | (1 << 19)
+            append(mut &out, byte(hdr & 255))
+            append(mut &out, byte((hdr >> 8) & 255))
+            append(mut &out, byte((hdr >> 16) & 255))
+        }
+        for i in 0..chunk { append(mut &out, data[pos + i]) }
+        pos += chunk
+    }
+    // Final empty meta-block: ISLAST=1, ISLASTEMPTY=1 -> 0x03.
+    append(mut &out, byte(0x03))
+    return strFromBytes(&out)
+}
+
+pub type BrotliCodec = value record {
+    dummy: int
+}
+
+pub fn (c: &BrotliCodec) name(): str { return "br" }
+
+pub fn (c: &BrotliCodec) encode(data: &str): Result[str, str] {
+    return Ok(encodeBrotliUncompressed(data))
+}
+
+pub fn (c: &BrotliCodec) decode(data: &str, maxOut: int): Result[str, str] {
+    let raw = strToBytes(data)
+    let dec = try decompressBrotli(&raw, maxOut)
+    return Ok(strFromBytes(&dec))
+}
+
+pub fn brotliHttpCodec(): box http.ContentCodec {
+    return BrotliCodec{dummy: 0}
+}
+
+// Unified HTTP Content-Encoding decoder for br, gzip, x-gzip, deflate, zstd, identity, "".
+pub fn decodeContentEncoding(encoding: &str, body: &[byte], maxOut: int): Result[[]byte, str] {
+    let enc = strings.toLowerAscii(&strings.trim(encoding))
+    if len(enc) == 0 || enc == "identity" {
+        if maxOut >= 0 && len(body) > maxOut { return Err("content-encoding: identity body exceeds maxOut") }
+        var copy = array(len(body), byte(0))
+        for i in 0..len(body) { copy[i] = body[i] }
+        return Ok(copy)
+    }
+    if enc == "br" {
+        return decompressBrotli(body, maxOut)
+    }
+    let s = sliceToStr(body)
+    if enc == "gzip" || enc == "x-gzip" {
+        match zlib.gunzipMax(&s, maxOut) {
+            Ok(out) { return Ok(strToBytes(&out)) }
+            Err(e) { return Err(e.toStr()) }
+        }
+    }
+    if enc == "deflate" {
+        match zlib.zlibDecompressMax(&s, maxOut) {
+            Ok(out) { return Ok(strToBytes(&out)) }
+            Err(e1) {
+                match zlib.inflateMax(&s, maxOut) {
+                    Ok(out2) { return Ok(strToBytes(&out2)) }
+                    Err(_) { return Err(e1.toStr()) }
+                }
+            }
+        }
+    }
+    if enc == "zstd" {
+        match zstd.decompressMax(&s, maxOut) {
+            Ok(out) { return Ok(strToBytes(&out)) }
+            Err(e) { return Err(e.toStr()) }
+        }
+    }
+    return Err("content-encoding: unsupported encoding '" + enc + "'")
+}
+
+// =========================================================================
+// SECTION 2: Pure-Lexell WOFF1 & WOFF2 Unpacker -> SFNT (.ttf/.otf)
+// =========================================================================
+
+type SfntTable = record {
+    tag: u32
+    data: []byte
+    checksum: u32
+}
+
+fn sfntChecksum(b: &[byte]): u32 {
+    var sum = u32(0)
+    let n = len(b)
+    var i = 0
+    while i + 4 <= n {
+        let w = (u32(b[i]) << 24) | (u32(b[i + 1]) << 16) | (u32(b[i + 2]) << 8) | u32(b[i + 3])
+        sum = sum +% w
+        i += 4
+    }
+    if i < n {
+        var tail = u32(0)
+        var shift = 24
+        while i < n {
+            tail = tail | (u32(b[i]) << shift)
+            shift -= 8
+            i += 1
+        }
+        sum = sum +% tail
+    }
+    return sum
+}
+
+fn assembleSfnt(flavor: int, tablesIn: mut &[]SfntTable): Result[[]byte, str] {
+    let n = len(tablesIn)
+    if n <= 0 { return Err("sfnt: no tables") }
+
+    // Sort table indices by 4-byte tag ascending (OpenType requirement).
+    var order = array(n, 0)
+    for i in 0..n { order[i] = i }
+    for i in 1..n {
+        let key = order[i]
+        let keyTag = tablesIn[key].tag
+        var j = i - 1
+        while j >= 0 && tablesIn[order[j]].tag > keyTag {
+            order[j + 1] = order[j]
+            j -= 1
+        }
+        order[j + 1] = key
+    }
+
+    // Zero head.checkSumAdjustment before computing checksums.
+    var headIdx = -1
+    for i in 0..n {
+        if tablesIn[i].tag == u32(0x68656164) { // 'head'
+            headIdx = i
+            if len(tablesIn[i].data) >= 12 {
+                setU32be(mut &tablesIn[i].data, 8, 0)
+            }
+        }
+        tablesIn[i].checksum = sfntChecksum(&tablesIn[i].data)
+    }
+
+    var searchRange = 16
+    var entrySelector = 0
+    while searchRange * 2 <= n * 16 {
+        searchRange *= 2
+        entrySelector += 1
+    }
+    let rangeShift = n * 16 - searchRange
+
+    var out: []byte = []
+    putU32be(mut &out, flavor)
+    putU16be(mut &out, n)
+    putU16be(mut &out, searchRange)
+    putU16be(mut &out, entrySelector)
+    putU16be(mut &out, rangeShift)
+
+    var dataOff = 12 + n * 16
+    var headOutOff = -1
+    for oi in 0..n {
+        let idx = order[oi]
+        let t = &tablesIn[idx]
+        if idx == headIdx { headOutOff = dataOff }
+        putU32be(mut &out, int(t.tag))
+        putU32be(mut &out, int(t.checksum))
+        putU32be(mut &out, dataOff)
+        putU32be(mut &out, len(t.data))
+        dataOff += (len(t.data) + 3) & (~3)
+    }
+
+    for oi in 0..n {
+        let t = &tablesIn[order[oi]]
+        for k in 0..len(t.data) { append(mut &out, t.data[k]) }
+        let pad = (4 - (len(t.data) & 3)) & 3
+        for _p in 0..pad { append(mut &out, byte(0)) }
+    }
+
+    if headOutOff >= 0 && headOutOff + 12 <= len(out) {
+        let fullSum = sfntChecksum(&out)
+        let adj = u32(0xB1B0AFBA) -% fullSum
+        setU32be(mut &out, headOutOff + 8, int(adj))
+    }
+    return Ok(out)
+}
+
+// Unpacks WOFF 1.0 ("wOFF") into a valid SFNT (.ttf/.otf).
+pub fn unpackWoff1(src: &[byte]): Result[[]byte, str] {
+    if len(src) < 44 { return Err("woff1: truncated header") }
+    if u32be(src, 0) != 0x774F4646 { return Err("woff1: bad magic") }
+    let flavor = u32be(src, 4)
+    let numTables = u16be(src, 12)
+    if numTables <= 0 || 44 + numTables * 20 > len(src) { return Err("woff1: truncated directory") }
+
+    var tables: []SfntTable = []
+    for i in 0..numTables {
+        let rec = 44 + i * 20
+        let tag = u32(u32be(src, rec))
+        let off = u32be(src, rec + 4)
+        let compLen = u32be(src, rec + 8)
+        let origLen = u32be(src, rec + 12)
+        if off < 44 || compLen < 0 || origLen < 0 || off + compLen > len(src) || compLen > origLen {
+            return Err("woff1: invalid table bounds")
+        }
+        var tdata: []byte = []
+        if compLen < origLen {
+            let compStr = sliceToStr(src[off..off + compLen])
+            let decStr = match zlib.zlibDecompressMax(&compStr, origLen) {
+                Ok(s) { s }
+                Err(e) { return Err("woff1: zlib table decompress failed: " + e.toStr()) }
+            }
+            if len(decStr) != origLen { return Err("woff1: table length mismatch") }
+            tdata = strToBytes(&decStr)
+        } else {
+            tdata = array(origLen, byte(0))
+            for k in 0..origLen { tdata[k] = src[off + k] }
+        }
+        append(mut &tables, SfntTable{tag: tag, data: tdata, checksum: u32(0)})
+    }
+    return assembleSfnt(flavor, mut &tables)
+}
+
+// WOFF2 Base128 & 255UInt16 readers.
+fn woff2ReadBase128(b: &[byte], pos: mut &int): Result[int, str] {
+    var acc = 0
+    for i in 0..5 {
+        if pos >= len(b) { return Err("woff2: base128 EOF") }
+        let v = int(b[pos])
+        pos += 1
+        if i == 0 && v == 0x80 { return Err("woff2: base128 leading zero") }
+        if (acc & 0xFE000000) != 0 { return Err("woff2: base128 overflow") }
+        acc = (acc << 7) | (v & 0x7F)
+        if (v & 0x80) == 0 { return Ok(acc) }
+    }
+    return Err("woff2: base128 too long")
+}
+
+fn woff2Read255U16(b: &[byte], pos: mut &int, end: int): Result[int, str] {
+    if pos >= end { return Err("woff2: 255UInt16 EOF") }
+    let code = int(b[pos])
+    pos += 1
+    if code == 253 {
+        if pos + 2 > end { return Err("woff2: 255UInt16 short word") }
+        let v = u16be(b, pos)
+        pos += 2
+        return Ok(v)
+    }
+    if code == 255 {
+        if pos >= end { return Err("woff2: 255UInt16 short byte") }
+        let v = int(b[pos])
+        pos += 1
+        return Ok(v + 253)
+    }
+    if code == 254 {
+        if pos >= end { return Err("woff2: 255UInt16 short byte") }
+        let v = int(b[pos])
+        pos += 1
+        return Ok(v + 506)
+    }
+    return Ok(code)
+}
+
+fn woff2KnownTag(idx: int): u32 {
+    let tags = [
+        "cmap", "head", "hhea", "hmtx", "maxp", "name", "OS/2", "post",
+        "cvt ", "fpgm", "glyf", "loca", "prep", "CFF ", "VORG", "EBDT",
+        "EBLC", "gasp", "hdmx", "kern", "LTSH", "PCLT", "VDMX", "vhea",
+        "vmtx", "BASE", "GDEF", "GPOS", "GSUB", "EBSC", "JSTF", "MATH",
+        "CBDT", "CBLC", "COLR", "CPAL", "SVG ", "sbix", "acnt", "avar",
+        "bdat", "bloc", "bsln", "cvar", "fdsc", "feat", "fmtx", "fvar",
+        "gvar", "hsty", "just", "lcar", "mort", "morx", "opbd", "prop",
+        "trak", "Zapf", "Silf", "Glat", "Gloc", "Feat", "Sill"
+    ]
+    let t = &tags[idx]
+    return (u32(t[0]) << 24) | (u32(t[1]) << 16) | (u32(t[2]) << 8) | u32(t[3])
+}
+
+type Woff2GlyfOut = record {
+    glyf: []byte
+    loca: []byte
+    xMins: []int
+}
+
+fn woff2ReconstructGlyf(src: &[byte]): Result[Woff2GlyfOut, str] {
+    if len(src) < 36 { return Err("woff2: truncated glyf header") }
+    let optFlags = u16be(src, 2)
+    let numGlyphs = u16be(src, 4)
+    let indexFormat = u16be(src, 6)
+    let sContour = u32be(src, 8)
+    let sPoints = u32be(src, 12)
+    let sFlag = u32be(src, 16)
+    let sGlyph = u32be(src, 20)
+    let sComp = u32be(src, 24)
+    let sBbox = u32be(src, 28)
+    let sInstr = u32be(src, 32)
+
+    let oContour = 36
+    let oPoints = oContour + sContour
+    let oFlag = oPoints + sPoints
+    let oGlyph = oFlag + sFlag
+    let oComp = oGlyph + sGlyph
+    let oBbox = oComp + sComp
+    let oInstr = oBbox + sBbox
+    if oInstr + sInstr > len(src) { return Err("woff2: glyf substream bounds overflow") }
+
+    let bboxBitmapLen = ((numGlyphs + 31) / 32) * 4
+    if bboxBitmapLen > sBbox { return Err("woff2: bbox bitmap truncated") }
+
+    var pContour = oContour
+    var pPoints = oPoints
+    var pFlag = oFlag
+    var pGlyph = oGlyph
+    var pComp = oComp
+    var pBbox = oBbox + bboxBitmapLen
+    var pInstr = oInstr
+
+    var glyf: []byte = []
+    var locaOffs = array(numGlyphs + 1, 0)
+    var xMins = array(numGlyphs, 0)
+    let hasOverlap = (optFlags & 1) != 0
+    let oOverlap = oInstr + sInstr
+
+    for gid in 0..numGlyphs {
+        locaOffs[gid] = len(glyf)
+        if pContour + 2 > oPoints { return Err("woff2: nContour EOF") }
+        let nContours = s16be(src, pContour)
+        pContour += 2
+
+        let hasBbox = (int(src[oBbox + (gid >> 3)]) & (0x80 >> (gid & 7))) != 0
+
+        if nContours == 0 {
+            if hasBbox { return Err("woff2: empty glyph has bbox") }
+            continue
+        }
+
+        if nContours == -1 {
+            // Composite glyph.
+            if !hasBbox || pBbox + 8 > oInstr { return Err("woff2: composite missing bbox") }
+            let xMin = s16be(src, pBbox)
+            let yMin = s16be(src, pBbox + 2)
+            let xMax = s16be(src, pBbox + 4)
+            let yMax = s16be(src, pBbox + 6)
+            pBbox += 8
+            xMins[gid] = xMin
+            putU16be(mut &glyf, 0xFFFF)
+            putU16be(mut &glyf, xMin)
+            putU16be(mut &glyf, yMin)
+            putU16be(mut &glyf, xMax)
+            putU16be(mut &glyf, yMax)
+            var haveInstr = false
+            while true {
+                if pComp + 4 > oBbox { return Err("woff2: composite stream EOF") }
+                let flags = u16be(src, pComp)
+                let gidx = u16be(src, pComp + 2)
+                pComp += 4
+                putU16be(mut &glyf, flags)
+                putU16be(mut &glyf, gidx)
+                var extraBytes = if (flags & 0x0001) != 0 { 4 } else { 2 }
+                if (flags & 0x0008) != 0 { extraBytes += 2 }
+                else if (flags & 0x0040) != 0 { extraBytes += 4 }
+                else if (flags & 0x0080) != 0 { extraBytes += 8 }
+                if pComp + extraBytes > oBbox { return Err("woff2: composite args EOF") }
+                for _k in 0..extraBytes {
+                    append(mut &glyf, src[pComp])
+                    pComp += 1
+                }
+                if (flags & 0x0100) != 0 { haveInstr = true }
+                if (flags & 0x0020) == 0 { break }
+            }
+            if haveInstr {
+                let ilen = try woff2Read255U16(src, mut &pGlyph, oComp)
+                if pInstr + ilen > oInstr + sInstr { return Err("woff2: composite instr EOF") }
+                putU16be(mut &glyf, ilen)
+                for _k in 0..ilen {
+                    append(mut &glyf, src[pInstr])
+                    pInstr += 1
+                }
+            }
+            let pad = (4 - (len(glyf) & 3)) & 3
+            for _p in 0..pad { append(mut &glyf, byte(0)) }
+            continue
+        }
+
+        if nContours < 0 { return Err("woff2: invalid negative nContours") }
+
+        // Simple glyph.
+        var endPts = array(nContours, 0)
+        var totalPts = 0
+        for c in 0..nContours {
+            let npts = try woff2Read255U16(src, mut &pPoints, oFlag)
+            totalPts += npts
+            endPts[c] = totalPts - 1
+        }
+        var dxs = array(totalPts, 0)
+        var dys = array(totalPts, 0)
+        var onCurve = array(totalPts, false)
+        var curX = 0
+        var curY = 0
+        var minX = 32767
+        var minY = 32767
+        var maxX = -32768
+        var maxY = -32768
+
+        for pt in 0..totalPts {
+            if pFlag >= oGlyph { return Err("woff2: flag stream EOF") }
+            let fb = int(src[pFlag])
+            pFlag += 1
+            onCurve[pt] = (fb & 0x80) == 0
+            let f = fb & 0x7F
+            var dx = 0
+            var dy = 0
+            if f < 10 {
+                if pGlyph >= oComp { return Err("woff2: glyph stream EOF") }
+                let b0 = int(src[pGlyph]); pGlyph += 1
+                dy = ((f & 14) << 7) + b0
+                if (f & 1) == 0 { dy = -dy }
+            } else if f < 20 {
+                if pGlyph >= oComp { return Err("woff2: glyph stream EOF") }
+                let b0 = int(src[pGlyph]); pGlyph += 1
+                let f2 = f - 10
+                dx = ((f2 & 14) << 7) + b0
+                if (f2 & 1) == 0 { dx = -dx }
+            } else if f < 84 {
+                if pGlyph >= oComp { return Err("woff2: glyph stream EOF") }
+                let b0 = int(src[pGlyph]); pGlyph += 1
+                let f2 = f - 20
+                dx = 1 + ((f2 >> 4) << 4) + (b0 >> 4)
+                dy = 1 + (((f2 >> 2) & 3) << 4) + (b0 & 15)
+                if (f2 & 1) == 0 { dx = -dx }
+                if ((f2 >> 1) & 1) == 0 { dy = -dy }
+            } else if f < 120 {
+                if pGlyph + 2 > oComp { return Err("woff2: glyph stream EOF") }
+                let b0 = int(src[pGlyph]); let b1 = int(src[pGlyph + 1]); pGlyph += 2
+                let f2 = f - 84
+                let grp = f2 >> 2
+                dx = 1 + (grp / 3) * 256 + b0
+                dy = 1 + (grp % 3) * 256 + b1
+                if (f2 & 1) == 0 { dx = -dx }
+                if ((f2 >> 1) & 1) == 0 { dy = -dy }
+            } else if f < 124 {
+                if pGlyph + 3 > oComp { return Err("woff2: glyph stream EOF") }
+                let b0 = int(src[pGlyph]); let b1 = int(src[pGlyph + 1]); let b2 = int(src[pGlyph + 2]); pGlyph += 3
+                let f2 = f - 120
+                dx = (b0 << 4) | (b1 >> 4)
+                dy = ((b1 & 15) << 8) | b2
+                if (f2 & 1) == 0 { dx = -dx }
+                if ((f2 >> 1) & 1) == 0 { dy = -dy }
+            } else {
+                if pGlyph + 4 > oComp { return Err("woff2: glyph stream EOF") }
+                let b0 = int(src[pGlyph]); let b1 = int(src[pGlyph + 1])
+                let b2 = int(src[pGlyph + 2]); let b3 = int(src[pGlyph + 3]); pGlyph += 4
+                let f2 = f - 124
+                dx = (b0 << 8) | b1
+                dy = (b2 << 8) | b3
+                if (f2 & 1) == 0 { dx = -dx }
+                if ((f2 >> 1) & 1) == 0 { dy = -dy }
+            }
+            dxs[pt] = dx
+            dys[pt] = dy
+            curX += dx
+            curY += dy
+            if curX < minX { minX = curX }
+            if curX > maxX { maxX = curX }
+            if curY < minY { minY = curY }
+            if curY > maxY { maxY = curY }
+        }
+
+        let ilen = try woff2Read255U16(src, mut &pGlyph, oComp)
+        if pInstr + ilen > oInstr + sInstr { return Err("woff2: simple instr EOF") }
+
+        var xMin = if totalPts > 0 { minX } else { 0 }
+        var yMin = if totalPts > 0 { minY } else { 0 }
+        var xMax = if totalPts > 0 { maxX } else { 0 }
+        var yMax = if totalPts > 0 { maxY } else { 0 }
+        if hasBbox {
+            if pBbox + 8 > oInstr { return Err("woff2: simple bbox EOF") }
+            xMin = s16be(src, pBbox)
+            yMin = s16be(src, pBbox + 2)
+            xMax = s16be(src, pBbox + 4)
+            yMax = s16be(src, pBbox + 6)
+            pBbox += 8
+        }
+        xMins[gid] = xMin
+
+        // Emit standard TrueType simple glyph.
+        putU16be(mut &glyf, nContours)
+        putU16be(mut &glyf, xMin)
+        putU16be(mut &glyf, yMin)
+        putU16be(mut &glyf, xMax)
+        putU16be(mut &glyf, yMax)
+        for c in 0..nContours { putU16be(mut &glyf, endPts[c]) }
+        putU16be(mut &glyf, ilen)
+        for _k in 0..ilen {
+            append(mut &glyf, src[pInstr])
+            pInstr += 1
+        }
+        var ttFlags = array(totalPts, byte(0))
+        for pt in 0..totalPts {
+            var fl = if onCurve[pt] { 0x01 } else { 0x00 }
+            let dx = dxs[pt]
+            let dy = dys[pt]
+            if dx == 0 { fl = fl | 0x10 }
+            else if dx >= -255 && dx <= 255 {
+                fl = fl | 0x02
+                if dx > 0 { fl = fl | 0x10 }
+            }
+            if dy == 0 { fl = fl | 0x20 }
+            else if dy >= -255 && dy <= 255 {
+                fl = fl | 0x04
+                if dy > 0 { fl = fl | 0x20 }
+            }
+            if pt == 0 && hasOverlap && oOverlap + (gid >> 3) < len(src) {
+                if (int(src[oOverlap + (gid >> 3)]) & (0x80 >> (gid & 7))) != 0 {
+                    fl = fl | 0x40
+                }
+            }
+            ttFlags[pt] = byte(fl)
+            append(mut &glyf, ttFlags[pt])
+        }
+        for pt in 0..totalPts {
+            let dx = dxs[pt]
+            if dx == 0 { continue }
+            if dx >= -255 && dx <= 255 {
+                append(mut &glyf, byte(if dx < 0 { -dx } else { dx }))
+            } else {
+                putU16be(mut &glyf, dx)
+            }
+        }
+        for pt in 0..totalPts {
+            let dy = dys[pt]
+            if dy == 0 { continue }
+            if dy >= -255 && dy <= 255 {
+                append(mut &glyf, byte(if dy < 0 { -dy } else { dy }))
+            } else {
+                putU16be(mut &glyf, dy)
+            }
+        }
+        let pad = (4 - (len(glyf) & 3)) & 3
+        for _p in 0..pad { append(mut &glyf, byte(0)) }
+    }
+    locaOffs[numGlyphs] = len(glyf)
+
+    var loca: []byte = []
+    if indexFormat == 0 {
+        for i in 0..numGlyphs + 1 { putU16be(mut &loca, locaOffs[i] >> 1) }
+    } else {
+        for i in 0..numGlyphs + 1 { putU32be(mut &loca, locaOffs[i]) }
+    }
+    return Ok(Woff2GlyfOut{glyf: glyf, loca: loca, xMins: xMins})
+}
+
+fn woff2ReconstructHmtx(src: &[byte], numGlyphs: int, numHMetrics: int, xMins: &[int]): Result[[]byte, str] {
+    if len(src) < 1 { return Err("woff2: empty hmtx transform") }
+    let flags = int(src[0])
+    var pos = 1
+    let propOmit = (flags & 1) != 0
+    let monoOmit = (flags & 2) != 0
+    if pos + numHMetrics * 2 > len(src) { return Err("woff2: hmtx advanceWidth EOF") }
+    var advs = array(numHMetrics, 0)
+    for i in 0..numHMetrics {
+        advs[i] = u16be(src, pos)
+        pos += 2
+    }
+    var out: []byte = []
+    for i in 0..numHMetrics {
+        putU16be(mut &out, advs[i])
+        var lsb = 0
+        if propOmit {
+            lsb = if i < len(xMins) { xMins[i] } else { 0 }
+        } else {
+            if pos + 2 > len(src) { return Err("woff2: hmtx lsb EOF") }
+            lsb = s16be(src, pos)
+            pos += 2
+        }
+        putU16be(mut &out, lsb)
+    }
+    for i in numHMetrics..numGlyphs {
+        var lsb = 0
+        if monoOmit {
+            lsb = if i < len(xMins) { xMins[i] } else { 0 }
+        } else {
+            if pos + 2 > len(src) { return Err("woff2: hmtx mono lsb EOF") }
+            lsb = s16be(src, pos)
+            pos += 2
+        }
+        putU16be(mut &out, lsb)
+    }
+    return Ok(out)
+}
+
+type Woff2DirEntry = value record {
+    tag: u32
+    xformVer: int
+    origLen: int
+    xformLen: int
+    isTransformed: bool
+}
+
+// Unpacks WOFF 2.0 ("wOF2") into a valid SFNT (.ttf/.otf).
+pub fn unpackWoff2(src: &[byte]): Result[[]byte, str] {
+    if len(src) < 48 { return Err("woff2: truncated header") }
+    if u32be(src, 0) != 0x774F4632 { return Err("woff2: bad magic") }
+    let flavor = u32be(src, 4)
+    if flavor == 0x74746366 { return Err("woff2: font collections (ttcf) unsupported") }
+    let numTables = u16be(src, 12)
+    let totalSfnt = u32be(src, 16)
+    let totalComp = u32be(src, 20)
+    if numTables <= 0 || totalComp <= 0 { return Err("woff2: invalid header counts") }
+
+    var pos = 48
+    var entries: []Woff2DirEntry = []
+    for _i in 0..numTables {
+        if pos >= len(src) { return Err("woff2: truncated table directory") }
+        let flags = int(src[pos])
+        pos += 1
+        let tidx = flags & 0x3F
+        let xver = (flags >> 6) & 3
+        var tag = u32(0)
+        if tidx == 63 {
+            if pos + 4 > len(src) { return Err("woff2: truncated custom tag") }
+            tag = u32(u32be(src, pos))
+            pos += 4
+        } else {
+            tag = woff2KnownTag(tidx)
+        }
+        let origLen = try woff2ReadBase128(src, mut &pos)
+        let isGlyfOrLoca = tag == u32(0x676C7966) || tag == u32(0x6C6F6361)
+        let isHmtx = tag == u32(0x686D7478)
+        let isXform = (isGlyfOrLoca && xver == 0) || (isHmtx && xver == 1) || (!isGlyfOrLoca && !isHmtx && xver != 0)
+        var xlen = origLen
+        if isXform { xlen = try woff2ReadBase128(src, mut &pos) }
+        append(mut &entries, Woff2DirEntry{
+            tag: tag, xformVer: xver, origLen: origLen, xformLen: xlen, isTransformed: isXform
+        })
+    }
+
+    if pos + totalComp > len(src) { return Err("woff2: compressed data out of bounds") }
+    let maxDecomp = if totalSfnt > 0 { totalSfnt * 2 + 65536 } else { 67108864 }
+    let stream = try decompressBrotli(src[pos..pos + totalComp], maxDecomp)
+
+    var sPos = 0
+    var tables: []SfntTable = []
+    var glyfIdx = -1
+    var locaIdx = -1
+    var hmtxIdx = -1
+    var hheaIdx = -1
+    var maxpIdx = -1
+    var glyfXformed = false
+    var hmtxXformed = false
+    var glyfRaw: []byte = []
+    var hmtxRaw: []byte = []
+
+    for i in 0..numTables {
+        let e = entries[i]
+        let sliceLen = if e.isTransformed { e.xformLen } else { e.origLen }
+        if sPos + sliceLen > len(stream) { return Err("woff2: decompressed stream truncated") }
+        var chunk = array(sliceLen, byte(0))
+        for k in 0..sliceLen { chunk[k] = stream[sPos + k] }
+        sPos += sliceLen
+
+        if e.tag == u32(0x676C7966) && e.isTransformed {
+            glyfIdx = i
+            glyfXformed = true
+            glyfRaw = chunk
+            append(mut &tables, SfntTable{tag: e.tag, data: [], checksum: u32(0)})
+        } else if e.tag == u32(0x6C6F6361) && e.isTransformed {
+            locaIdx = i
+            append(mut &tables, SfntTable{tag: e.tag, data: [], checksum: u32(0)})
+        } else if e.tag == u32(0x686D7478) && e.isTransformed {
+            hmtxIdx = i
+            hmtxXformed = true
+            hmtxRaw = chunk
+            append(mut &tables, SfntTable{tag: e.tag, data: [], checksum: u32(0)})
+        } else {
+            if e.tag == u32(0x68686561) { hheaIdx = i }
+            if e.tag == u32(0x6D617870) { maxpIdx = i }
+            append(mut &tables, SfntTable{tag: e.tag, data: chunk, checksum: u32(0)})
+        }
+    }
+
+    var xMins: []int = []
+    if glyfXformed {
+        var g = try woff2ReconstructGlyf(&glyfRaw)
+        tables[glyfIdx].data = replace(mut &g.glyf, [])
+        if locaIdx >= 0 { tables[locaIdx].data = replace(mut &g.loca, []) }
+        xMins = replace(mut &g.xMins, [])
+    }
+    if hmtxXformed {
+        if hheaIdx < 0 || maxpIdx < 0 { return Err("woff2: hmtx transform requires hhea and maxp") }
+        let numGlyphs = u16be(&tables[maxpIdx].data, 4)
+        let numHMetrics = u16be(&tables[hheaIdx].data, 34)
+        tables[hmtxIdx].data = try woff2ReconstructHmtx(&hmtxRaw, numGlyphs, numHMetrics, &xMins)
+    }
+
+    return assembleSfnt(flavor, mut &tables)
+}
+
+// Auto-detects raw SFNT (TTF/OTF/TTC), WOFF1, or WOFF2 and returns raw SFNT bytes.
+pub fn unpackWebFont(src: &[byte]): Result[[]byte, str] {
+    if len(src) < 12 { return Err("webfont: file too small") }
+    let magic = u32be(src, 0)
+    if magic == 0x774F4646 { return unpackWoff1(src) }
+    if magic == 0x774F4632 { return unpackWoff2(src) }
+    if magic == 0x00010000 || magic == 0x4F54544F || magic == 0x74727565 || magic == 0x74746366 {
+        var copy = array(len(src), byte(0))
+        for i in 0..len(src) { copy[i] = src[i] }
+        return Ok(copy)
+    }
+    return Err("webfont: unrecognized font format")
+}
+
+// =========================================================================
+// SECTION 3: Pure-Lexell DCT-Scaled JPEG Decoder (1/1, 1/2, 1/4, 1/8)
+// =========================================================================
+
+pub type DecodedImage = record {
+    pub width: int
+    pub height: int
+    pub rgba: []byte
+    pub origWidth: int
+    pub origHeight: int
+    pub scaleDiv: int
+}
+
+type JpegHuff = record {
+    valid: bool
+    fast: []int      // 256-entry 8-bit lookup: (len << 8) | sym, 0 if >8 bits
+    minCode: []int   // 17 entries
+    maxCode: []int   // 17 entries
+    valPtr: []int    // 17 entries
+    vals: []int
+}
+
+fn emptyJpegHuff(): JpegHuff {
+    return JpegHuff{valid: false, fast: [], minCode: [], maxCode: [], valPtr: [], vals: []}
+}
+
+fn buildJpegHuff(counts: &[int], vals: &[int]): JpegHuff {
+    var fast = array(256, 0)
+    var minCode = array(17, 0)
+    var maxCode = array(17, -1)
+    var valPtr = array(17, 0)
+    var code = 0
+    var idx = 0
+    for bits in 1..17 {
+        valPtr[bits] = idx
+        minCode[bits] = code
+        let cnt = counts[bits]
+        for _k in 0..cnt {
+            let sym = vals[idx]
+            if bits <= 8 {
+                let fill = 1 << (8 - bits)
+                let base = code << (8 - bits)
+                let entry = (bits << 8) | sym
+                for f in 0..fill { fast[base + f] = entry }
+            }
+            code += 1
+            idx += 1
+        }
+        if cnt > 0 { maxCode[bits] = code - 1 }
+        code = code << 1
+    }
+    var valsCopy = array(len(vals), 0)
+    for i in 0..len(vals) { valsCopy[i] = vals[i] }
+    return JpegHuff{valid: true, fast: fast, minCode: minCode, maxCode: maxCode, valPtr: valPtr, vals: valsCopy}
+}
+
+type JpegBits = record {
+    src: []byte
+    pos: int
+    bitBuf: u64
+    bitCnt: int
+    marker: int
+}
+
+fn (jb: mut &JpegBits) fill() {
+    while jb.bitCnt <= 56 {
+        if jb.pos >= len(jb.src) || jb.marker != 0 {
+            jb.bitBuf = jb.bitBuf << 8
+            jb.bitCnt += 8
+            continue
+        }
+        let b = int(jb.src[jb.pos])
+        jb.pos += 1
+        if b == 0xFF {
+            while jb.pos < len(jb.src) && int(jb.src[jb.pos]) == 0xFF { jb.pos += 1 }
+            if jb.pos < len(jb.src) {
+                let nxt = int(jb.src[jb.pos])
+                jb.pos += 1
+                if nxt == 0x00 {
+                    jb.bitBuf = (jb.bitBuf << 8) | u64(0xFF)
+                    jb.bitCnt += 8
+                } else {
+                    jb.marker = nxt
+                    jb.bitBuf = jb.bitBuf << 8
+                    jb.bitCnt += 8
+                }
+            } else {
+                jb.marker = 0xD9
+                jb.bitBuf = jb.bitBuf << 8
+                jb.bitCnt += 8
+            }
+        } else {
+            jb.bitBuf = (jb.bitBuf << 8) | u64(b)
+            jb.bitCnt += 8
+        }
+    }
+}
+
+fn (jb: mut &JpegBits) peek(n: int): int {
+    if jb.bitCnt < n { jb.fill() }
+    return int((jb.bitBuf >> (jb.bitCnt - n)) & ((u64(1) << n) - u64(1)))
+}
+
+fn (jb: mut &JpegBits) read(n: int): int {
+    if n == 0 { return 0 }
+    if jb.bitCnt < n { jb.fill() }
+    let v = int((jb.bitBuf >> (jb.bitCnt - n)) & ((u64(1) << n) - u64(1)))
+    jb.bitCnt -= n
+    return v
+}
+
+fn (jb: mut &JpegBits) decodeHuff(h: &JpegHuff): Result[int, str] {
+    if !h.valid { return Err("jpeg: missing Huffman table") }
+    let p8 = jb.peek(8)
+    let fe = h.fast[p8]
+    if fe != 0 {
+        let bits = fe >> 8
+        jb.bitCnt -= bits
+        return Ok(fe & 255)
+    }
+    var code = jb.read(8)
+    for bits in 9..17 {
+        code = (code << 1) | jb.read(1)
+        if code <= h.maxCode[bits] {
+            let idx = h.valPtr[bits] + (code - h.minCode[bits])
+            if idx >= 0 && idx < len(h.vals) { return Ok(h.vals[idx]) }
+            return Err("jpeg: Huffman symbol index out of range")
+        }
+    }
+    return Err("jpeg: invalid Huffman code")
+}
+
+fn jpegExtend(v: int, nbits: int): int {
+    if nbits == 0 { return 0 }
+    let half = 1 << (nbits - 1)
+    return if v < half { v - ((1 << nbits) - 1) } else { v }
+}
+
+fn (jb: mut &JpegBits) handleRestart(): Result[Unit, str] {
+    jb.bitBuf = u64(0)
+    jb.bitCnt = 0
+    if jb.marker >= 0xD0 && jb.marker <= 0xD7 {
+        jb.marker = 0
+        return Ok(Unit{})
+    }
+    if jb.marker != 0 { return Ok(Unit{}) }
+    while jb.pos < len(jb.src) {
+        if int(jb.src[jb.pos]) == 0xFF {
+            jb.pos += 1
+            while jb.pos < len(jb.src) && int(jb.src[jb.pos]) == 0xFF { jb.pos += 1 }
+            if jb.pos < len(jb.src) {
+                let m = int(jb.src[jb.pos])
+                jb.pos += 1
+                if m >= 0xD0 && m <= 0xD7 { return Ok(Unit{}) }
+                if m != 0x00 { jb.marker = m; return Ok(Unit{}) }
+            }
+        } else {
+            jb.pos += 1
+        }
+    }
+    return Ok(Unit{})
+}
+
+fn chooseJpegScaleDiv(origW: int, origH: int, maxW: int, maxH: int): int {
+    if maxW <= 0 && maxH <= 0 { return 1 }
+    let divs = [8, 4, 2, 1]
+    for i in 0..4 {
+        let d = divs[i]
+        let sw = (origW + d - 1) / d
+        let sh = (origH + d - 1) / d
+        let okW = maxW <= 0 || sw >= maxW
+        let okH = maxH <= 0 || sh >= maxH
+        if okW && okH { return d }
+    }
+    return 1
+}
+
+// Precomputed 1D cosine basis for N-point scaled IDCT (N in {1, 2, 4, 8}).
+// Entry [u * N + x] = 0.5 * C(u) * cos((2*x + 1) * u * pi / (2 * N)).
+fn makeIdctBasis(n: int): []float {
+    var b = array(n * n, 0.0f)
+    let invSqrt2 = 1.0f / math.SQRT2
+    for u in 0..n {
+        let cu = if u == 0 { 0.5f * invSqrt2 } else { 0.5f }
+        for x in 0..n {
+            let angle = float((2 * x + 1) * u) * math.PI / float(2 * n)
+            b[u * n + x] = cu * angle.cos()
+        }
+    }
+    return b
+}
+
+// Performs N x N scaled IDCT directly into blockOut (N * N pixels, clamped 0..255).
+fn scaledIdct(coeffs: &[int], n: int, basis: &[float], tmp: mut &[]float, blockOut: mut &[]int) {
+    if n == 1 {
+        let v = ((coeffs[0] + 4) >> 3) + 128
+        blockOut[0] = if v < 0 { 0 } else if v > 255 { 255 } else { v }
+        return
+    }
+    // 1D IDCT along rows.
+    for r in 0..n {
+        let rowBase = r * n
+        for x in 0..n {
+            var sum = 0.0f
+            for u in 0..n {
+                let c = coeffs[rowBase + u]
+                if c != 0 { sum += float(c) * basis[u * n + x] }
+            }
+            tmp[rowBase + x] = sum
+        }
+    }
+    // 1D IDCT along columns + level shift +128.
+    for x in 0..n {
+        for y in 0..n {
+            var sum = 0.0f
+            for v in 0..n {
+                sum += tmp[v * n + x] * basis[v * n + y]
+            }
+            let iv = int(sum + 128.5f)
+            blockOut[y * n + x] = if iv < 0 { 0 } else if iv > 255 { 255 } else { iv }
+        }
+    }
+}
+
+// Pure-Lexell baseline/sequential DCT JPEG decoder with native 1/1, 1/2, 1/4, 1/8 DCT scaling.
+pub fn decodeJpeg(src: &[byte], maxW: int, maxH: int): Result[DecodedImage, str] {
+    if len(src) < 4 || src[0] != byte(0xFF) || src[1] != byte(0xD8) {
+        return Err("jpeg: missing SOI marker")
+    }
+    let zigzag = [
+         0,  1,  8, 16,  9,  2,  3, 10,
+        17, 24, 32, 25, 18, 11,  4,  5,
+        12, 19, 26, 33, 40, 48, 41, 34,
+        27, 20, 13,  6,  7, 14, 21, 28,
+        35, 42, 49, 56, 57, 50, 43, 36,
+        29, 22, 15, 23, 30, 37, 44, 51,
+        58, 59, 52, 45, 38, 31, 39, 46,
+        53, 60, 61, 54, 47, 55, 62, 63
+    ]
+
+    var qt = array(4 * 64, 0)
+    var qtValid = array(4, false)
+    var dcHuff: []JpegHuff = [emptyJpegHuff(), emptyJpegHuff(), emptyJpegHuff(), emptyJpegHuff()]
+    var acHuff: []JpegHuff = [emptyJpegHuff(), emptyJpegHuff(), emptyJpegHuff(), emptyJpegHuff()]
+
+    var origW = 0
+    var origH = 0
+    var numComp = 0
+    var compId = array(4, 0)
+    var compH = array(4, 1)
+    var compV = array(4, 1)
+    var compQ = array(4, 0)
+    var compDc = array(4, 0)
+    var compAc = array(4, 0)
+    var maxHsamp = 1
+    var maxVsamp = 1
+    var restartInterval = 0
+    var haveSof = false
+    var scanStart = -1
+
+    var pos = 2
+    while pos + 1 < len(src) {
+        if src[pos] != byte(0xFF) { pos += 1; continue }
+        while pos < len(src) && src[pos] == byte(0xFF) { pos += 1 }
+        if pos >= len(src) { break }
+        let marker = int(src[pos])
+        pos += 1
+        if marker == 0xD9 { break } // EOI
+        if marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7) { continue }
+        if pos + 2 > len(src) { return Err("jpeg: truncated marker segment") }
+        let segLen = u16be(src, pos)
+        if segLen < 2 || pos + segLen > len(src) { return Err("jpeg: bad segment length") }
+        let segEnd = pos + segLen
+        let p = pos + 2
+
+        if marker == 0xDB {
+            // DQT (8-bit or 16-bit quantization tables).
+            var qp = p
+            while qp < segEnd {
+                let info = int(src[qp]); qp += 1
+                let prec = info >> 4
+                let tq = info & 15
+                if tq > 3 { return Err("jpeg: invalid DQT id") }
+                let need = if prec == 0 { 64 } else { 128 }
+                if qp + need > segEnd { return Err("jpeg: truncated DQT") }
+                for k in 0..64 {
+                    var val = 0
+                    if prec == 0 {
+                        val = int(src[qp]); qp += 1
+                    } else {
+                        val = u16be(src, qp); qp += 2
+                    }
+                    qt[tq * 64 + zigzag[k]] = val
+                }
+                qtValid[tq] = true
+            }
+        } else if marker == 0xC0 || marker == 0xC1 {
+            // SOF0 (Baseline DCT) / SOF1 (Extended Sequential DCT).
+            if segLen < 11 { return Err("jpeg: short SOF") }
+            let prec = int(src[p])
+            if prec != 8 { return Err("jpeg: only 8-bit precision supported") }
+            origH = u16be(src, p + 1)
+            origW = u16be(src, p + 3)
+            numComp = int(src[p + 5])
+            if origW <= 0 || origH <= 0 || (numComp != 1 && numComp != 3) {
+                return Err("jpeg: unsupported dimensions or component count")
+            }
+            if p + 6 + numComp * 3 > segEnd { return Err("jpeg: truncated SOF components") }
+            maxHsamp = 1
+            maxVsamp = 1
+            for c in 0..numComp {
+                compId[c] = int(src[p + 6 + c * 3])
+                let sf = int(src[p + 7 + c * 3])
+                compH[c] = sf >> 4
+                compV[c] = sf & 15
+                compQ[c] = int(src[p + 8 + c * 3])
+                if compH[c] <= 0 || compV[c] <= 0 || compH[c] > 4 || compV[c] > 4 || compQ[c] > 3 {
+                    return Err("jpeg: invalid sampling or quant table")
+                }
+                if compH[c] > maxHsamp { maxHsamp = compH[c] }
+                if compV[c] > maxVsamp { maxVsamp = compV[c] }
+            }
+            haveSof = true
+        } else if marker == 0xC2 {
+            return Err("jpeg: progressive JPEG (SOF2) unsupported")
+        } else if marker == 0xC4 {
+            // DHT.
+            var hp = p
+            while hp < segEnd {
+                if hp + 17 > segEnd { return Err("jpeg: truncated DHT") }
+                let info = int(src[hp]); hp += 1
+                let tc = info >> 4
+                let th = info & 15
+                if tc > 1 || th > 3 { return Err("jpeg: invalid DHT class/id") }
+                var counts = array(17, 0)
+                var total = 0
+                for b in 1..17 {
+                    counts[b] = int(src[hp]); hp += 1
+                    total += counts[b]
+                }
+                if hp + total > segEnd { return Err("jpeg: truncated DHT values") }
+                var vals = array(total, 0)
+                for k in 0..total { vals[k] = int(src[hp]); hp += 1 }
+                if tc == 0 { dcHuff[th] = buildJpegHuff(&counts, &vals) }
+                else { acHuff[th] = buildJpegHuff(&counts, &vals) }
+            }
+        } else if marker == 0xDD {
+            if segLen >= 4 { restartInterval = u16be(src, p) }
+        } else if marker == 0xDA {
+            // SOS.
+            if !haveSof { return Err("jpeg: SOS before SOF") }
+            let ns = int(src[p])
+            if ns != numComp || p + 1 + ns * 2 > segEnd { return Err("jpeg: invalid SOS") }
+            for i in 0..ns {
+                let cid = int(src[p + 1 + i * 2])
+                let tdta = int(src[p + 2 + i * 2])
+                for c in 0..numComp {
+                    if compId[c] == cid {
+                        compDc[c] = tdta >> 4
+                        compAc[c] = tdta & 15
+                    }
+                }
+            }
+            scanStart = segEnd
+            break
+        }
+        pos = segEnd
+    }
+
+    if !haveSof || scanStart < 0 { return Err("jpeg: missing SOF or SOS") }
+    for c in 0..numComp {
+        if !qtValid[compQ[c]] { return Err("jpeg: missing quantization table") }
+    }
+
+    let scaleDiv = chooseJpegScaleDiv(origW, origH, maxW, maxH)
+    let blkN = 8 / scaleDiv
+    let outW = (origW + scaleDiv - 1) / scaleDiv
+    let outH = (origH + scaleDiv - 1) / scaleDiv
+    if outW * outH > 64000000 { return Err("jpeg: image exceeds pixel limit") }
+
+    // Allocate ONLY the scaled output buffer (never full-resolution for downscaled thumbnails!).
+    var rgba = array(outW * outH * 4, byte(255))
+    let basis = makeIdctBasis(blkN)
+
+    var scanOwned = array(len(src) - scanStart, byte(0))
+    for i in 0..len(scanOwned) { scanOwned[i] = src[scanStart + i] }
+    var jb = JpegBits{src: scanOwned, pos: 0, bitBuf: u64(0), bitCnt: 0, marker: 0}
+
+    let mcuW = maxHsamp * 8
+    let mcuH = maxVsamp * 8
+    let mcuCols = (origW + mcuW - 1) / mcuW
+    let mcuRows = (origH + mcuH - 1) / mcuH
+    let mcuOutW = maxHsamp * blkN
+    let mcuOutH = maxVsamp * blkN
+
+    var dcPred = array(4, 0)
+    var coeffs = array(blkN * blkN, 0)
+    var idctTmp = array(blkN * blkN, 0.0f)
+    var blockPx = array(blkN * blkN, 0)
+    var compBuf0 = array(maxHsamp * maxVsamp * blkN * blkN, 128)
+    var compBuf1 = array(maxHsamp * maxVsamp * blkN * blkN, 128)
+    var compBuf2 = array(maxHsamp * maxVsamp * blkN * blkN, 128)
+
+    var mcuCount = 0
+    for my in 0..mcuRows {
+        for mx in 0..mcuCols {
+            if restartInterval > 0 && mcuCount > 0 && (mcuCount % restartInterval) == 0 {
+                let _u13 = try jb.handleRestart()
+                for c in 0..numComp { dcPred[c] = 0 }
+            }
+            for c in 0..numComp {
+                let hs = compH[c]
+                let vs = compV[c]
+                let qBase = compQ[c] * 64
+                let dcT = &dcHuff[compDc[c]]
+                let acT = &acHuff[compAc[c]]
+                for bv in 0..vs {
+                    for bh in 0..hs {
+                        for k in 0..len(coeffs) { coeffs[k] = 0 }
+                        // Decode DC coefficient.
+                        let dcCat = try jb.decodeHuff(dcT)
+                        let dcDiff = if dcCat > 0 { jpegExtend(jb.read(dcCat), dcCat) } else { 0 }
+                        dcPred[c] += dcDiff
+                        coeffs[0] = dcPred[c] * qt[qBase]
+
+                        // Decode AC coefficients (stay synchronized; only store coefficients inside blkN x blkN).
+                        var k = 1
+                        while k < 64 {
+                            let rs = try jb.decodeHuff(acT)
+                            if rs == 0 { break } // EOB
+                            let run = rs >> 4
+                            let sz = rs & 15
+                            if rs == 0xF0 {
+                                k += 16
+                                continue
+                            }
+                            k += run
+                            if k >= 64 { break }
+                            let acVal = if sz > 0 { jpegExtend(jb.read(sz), sz) } else { 0 }
+                            if blkN > 1 && acVal != 0 {
+                                let nat = zigzag[k]
+                                let nr = nat >> 3
+                                let nc = nat & 7
+                                if nr < blkN && nc < blkN {
+                                    coeffs[nr * blkN + nc] = acVal * qt[qBase + nat]
+                                }
+                            }
+                            k += 1
+                        }
+
+                        scaledIdct(&coeffs, blkN, &basis, mut &idctTmp, mut &blockPx)
+                        let stride = hs * blkN
+                        for py in 0..blkN {
+                            let dstRow = (bv * blkN + py) * stride + bh * blkN
+                            let srcRow = py * blkN
+                            for px in 0..blkN {
+                                let v = blockPx[srcRow + px]
+                                if c == 0 { compBuf0[dstRow + px] = v }
+                                else if c == 1 { compBuf1[dstRow + px] = v }
+                                else { compBuf2[dstRow + px] = v }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Write scaled MCU pixels directly into RGBA output buffer.
+            let baseX = mx * mcuOutW
+            let baseY = my * mcuOutH
+            let s0 = compH[0] * blkN
+            let s1 = compH[1] * blkN
+            let s2 = compH[2] * blkN
+            for py in 0..mcuOutH {
+                let oy = baseY + py
+                if oy >= outH { break }
+                for px in 0..mcuOutW {
+                    let ox = baseX + px
+                    if ox >= outW { break }
+                    let dst = (oy * outW + ox) * 4
+                    if numComp == 1 {
+                        let y = clampByte(compBuf0[py * s0 + px])
+                        rgba[dst] = y
+                        rgba[dst + 1] = y
+                        rgba[dst + 2] = y
+                        rgba[dst + 3] = byte(255)
+                    } else {
+                        let y = compBuf0[((py * compV[0]) / maxVsamp) * s0 + ((px * compH[0]) / maxHsamp)]
+                        let cb = compBuf1[((py * compV[1]) / maxVsamp) * s1 + ((px * compH[1]) / maxHsamp)] - 128
+                        let cr = compBuf2[((py * compV[2]) / maxVsamp) * s2 + ((px * compH[2]) / maxHsamp)] - 128
+                        rgba[dst] = clampByte(y + ((91881 * cr + 32768) >> 16))
+                        rgba[dst + 1] = clampByte(y - ((22554 * cb + 46802 * cr + 32768) >> 16))
+                        rgba[dst + 2] = clampByte(y + ((116130 * cb + 32768) >> 16))
+                        rgba[dst + 3] = byte(255)
+                    }
+                }
+            }
+            mcuCount += 1
+        }
+    }
+
+    return Ok(DecodedImage{
+        width: outW, height: outH, rgba: rgba,
+        origWidth: origW, origHeight: origH, scaleDiv: scaleDiv
+    })
+}
+
+// =========================================================================
+// SECTION 4: WebP Decoder (VP8L Lossless + VP8 Keyframe), QOI & decodeImage
+// =========================================================================
+
+fn divCeil(a: int, b: int): int { return (a + b - 1) / b }
+
+fn vp8lReadHuff(r: mut &LsbReader, alphabetSize: int): Result[HuffTree, str] {
+    let isSimple = try r.readBits(1)
+    if isSimple == 1 {
+        let numSyms = (try r.readBits(1)) + 1
+        let isFirst8 = try r.readBits(1)
+        let s0 = try r.readBits(if isFirst8 == 1 { 8 } else { 1 })
+        if numSyms == 1 {
+            return Ok(HuffTree{single: true, singleSym: s0, table: []})
+        }
+        let s1 = try r.readBits(8)
+        var lens = array(alphabetSize, 0)
+        if s0 >= alphabetSize || s1 >= alphabetSize { return Err("vp8l: simple symbol out of range") }
+        lens[s0] = 1
+        lens[s1] = 1
+        return buildHuffTree(&lens, 1)
+    }
+
+    let order = [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    let numCl = (try r.readBits(4)) + 4
+    var clLens = array(19, 0)
+    for i in 0..numCl { clLens[order[i]] = try r.readBits(3) }
+    let clTree = try buildHuffTree(&clLens, 7)
+
+    var maxSym = alphabetSize
+    if (try r.readBits(1)) == 1 {
+        let lenNbits = 2 + 2 * (try r.readBits(3))
+        maxSym = 2 + (try r.readBits(lenNbits))
+        if maxSym > alphabetSize { return Err("vp8l: maxSymbol exceeds alphabet") }
+    }
+
+    var codeLens = array(alphabetSize, 0)
+    var prevLen = 8
+    var sym = 0
+    while sym < alphabetSize {
+        if maxSym == 0 { break }
+        maxSym -= 1
+        let c = try clTree.decode(r)
+        if c < 16 {
+            codeLens[sym] = c
+            sym += 1
+            if c != 0 { prevLen = c }
+        } else if c == 16 {
+            let rep = 3 + (try r.readBits(2))
+            if sym + rep > alphabetSize { return Err("vp8l: codeLen repeat overflow") }
+            for _k in 0..rep { codeLens[sym] = prevLen; sym += 1 }
+        } else if c == 17 {
+            let rep = 3 + (try r.readBits(3))
+            if sym + rep > alphabetSize { return Err("vp8l: zero repeat overflow") }
+            sym += rep
+        } else {
+            let rep = 11 + (try r.readBits(7))
+            if sym + rep > alphabetSize { return Err("vp8l: long zero repeat overflow") }
+            sym += rep
+        }
+    }
+    return buildHuffTree(&codeLens, 15)
+}
+
+fn vp8lPrefixValue(r: mut &LsbReader, code: int): Result[int, str] {
+    if code < 4 { return Ok(code + 1) }
+    let extraBits = (code - 2) >> 1
+    let offset = (2 + (code & 1)) << extraBits
+    let extra = try r.readBits(extraBits)
+    return Ok(offset + extra + 1)
+}
+
+fn vp8lPlaneDist(distCode: int, width: int): int {
+    if distCode > 120 { return distCode - 120 }
+    let lut = [
+        0x18, 0x07, 0x17, 0x19, 0x28, 0x06, 0x27, 0x29, 0x16, 0x1A,
+        0x26, 0x2A, 0x38, 0x05, 0x37, 0x39, 0x15, 0x1B, 0x36, 0x3A,
+        0x25, 0x2B, 0x48, 0x04, 0x47, 0x49, 0x14, 0x1C, 0x35, 0x3B,
+        0x46, 0x4A, 0x24, 0x2C, 0x58, 0x45, 0x4B, 0x34, 0x3C, 0x03,
+        0x57, 0x59, 0x13, 0x1D, 0x56, 0x5A, 0x23, 0x2D, 0x44, 0x4C,
+        0x55, 0x5B, 0x33, 0x3D, 0x68, 0x02, 0x67, 0x69, 0x12, 0x1E,
+        0x66, 0x6A, 0x22, 0x2E, 0x54, 0x5C, 0x43, 0x4D, 0x65, 0x6B,
+        0x32, 0x3E, 0x78, 0x01, 0x77, 0x79, 0x53, 0x5D, 0x11, 0x1F,
+        0x64, 0x6C, 0x42, 0x4E, 0x76, 0x7A, 0x21, 0x2F, 0x75, 0x7B,
+        0x31, 0x3F, 0x63, 0x6D, 0x52, 0x5E, 0x00, 0x74, 0x7C, 0x41,
+        0x4F, 0x10, 0x20, 0x62, 0x6E, 0x30, 0x73, 0x7D, 0x51, 0x5F,
+        0x40, 0x72, 0x7E, 0x61, 0x6F, 0x50, 0x71, 0x7F, 0x60, 0x70
+    ]
+    let packed = lut[distCode - 1]
+    let yOff = packed >> 4
+    let xOff = 8 - (packed & 15)
+    let dist = yOff * width + xOff
+    return if dist < 1 { 1 } else { dist }
+}
+
+fn argbAdd(a: u32, b: u32): u32 {
+    let aa = ((a >> 24) +% (b >> 24)) & u32(255)
+    let rr = (((a >> 16) & u32(255)) +% ((b >> 16) & u32(255))) & u32(255)
+    let gg = (((a >> 8) & u32(255)) +% ((b >> 8) & u32(255))) & u32(255)
+    let bb = ((a & u32(255)) +% (b & u32(255))) & u32(255)
+    return (aa << 24) | (rr << 16) | (gg << 8) | bb
+}
+
+fn argbAvg2(a: u32, b: u32): u32 {
+    return (a & b) +% (((a ^ b) & u32(0xFEFEFEFE)) >> 1)
+}
+
+fn absDiff(a: int, b: int): int { return if a >= b { a - b } else { b - a } }
+
+fn vp8lSelect(l: u32, t: u32, tl: u32): u32 {
+    var pl = 0
+    var pt = 0
+    for sh in 0..4 {
+        let s = sh * 8
+        let lv = int((l >> s) & u32(255))
+        let tv = int((t >> s) & u32(255))
+        let tlv = int((tl >> s) & u32(255))
+        let p = lv + tv - tlv
+        pl += absDiff(p, lv)
+        pt += absDiff(p, tv)
+    }
+    return if pl < pt { l } else { t }
+}
+
+fn clamp255(v: int): u32 {
+    if v < 0 { return u32(0) }
+    if v > 255 { return u32(255) }
+    return u32(v)
+}
+
+fn vp8lClampAddSubFull(a: u32, b: u32, c: u32): u32 {
+    var out = u32(0)
+    for sh in 0..4 {
+        let s = sh * 8
+        let v = int((a >> s) & u32(255)) + int((b >> s) & u32(255)) - int((c >> s) & u32(255))
+        out = out | (clamp255(v) << s)
+    }
+    return out
+}
+
+fn vp8lClampAddSubHalf(a: u32, b: u32): u32 {
+    var out = u32(0)
+    for sh in 0..4 {
+        let s = sh * 8
+        let av = int((a >> s) & u32(255))
+        let bv = int((b >> s) & u32(255))
+        let v = av + (av - bv) / 2
+        out = out | (clamp255(v) << s)
+    }
+    return out
+}
+
+fn vp8lPredict(mode: int, l: u32, t: u32, tl: u32, tr: u32): u32 {
+    if mode == 0 { return u32(0xFF000000) }
+    if mode == 1 { return l }
+    if mode == 2 { return t }
+    if mode == 3 { return tr }
+    if mode == 4 { return tl }
+    if mode == 5 { return argbAvg2(argbAvg2(l, tr), t) }
+    if mode == 6 { return argbAvg2(l, tl) }
+    if mode == 7 { return argbAvg2(l, t) }
+    if mode == 8 { return argbAvg2(tl, t) }
+    if mode == 9 { return argbAvg2(t, tr) }
+    if mode == 10 { return argbAvg2(argbAvg2(l, tl), argbAvg2(t, tr)) }
+    if mode == 11 { return vp8lSelect(l, t, tl) }
+    if mode == 12 { return vp8lClampAddSubFull(l, t, tl) }
+    return vp8lClampAddSubHalf(argbAvg2(l, t), tl)
+}
+
+type Vp8lTransform = record {
+    kind: int         // 0=predictor, 1=color, 2=subtractGreen, 3=colorIndexing
+    sizeBits: int
+    width: int
+    data: []u32
+}
+
+type Vp8lHuffGroup = record {
+    g: HuffTree
+    r: HuffTree
+    b: HuffTree
+    a: HuffTree
+    d: HuffTree
+}
+
+fn vp8lColorDelta(mult: int, c: int): int {
+    let sm = if mult >= 128 { mult - 256 } else { mult }
+    let sc = if c >= 128 { c - 256 } else { c }
+    return (sm * sc) >> 5
+}
+
+fn vp8lDecodeStream(r: mut &LsbReader, width: int, height: int, isTop: bool): Result[[]u32, str] {
+    var xforms: []Vp8lTransform = []
+    var curW = width
+
+    if isTop {
+        while (try r.readBits(1)) == 1 {
+            let kind = try r.readBits(2)
+            if kind == 0 || kind == 1 {
+                let sb = (try r.readBits(3)) + 2
+                let bw = divCeil(curW, 1 << sb)
+                let bh = divCeil(height, 1 << sb)
+                let sub = try vp8lDecodeStream(r, bw, bh, false)
+                append(mut &xforms, Vp8lTransform{kind: kind, sizeBits: sb, width: bw, data: sub})
+            } else if kind == 2 {
+                append(mut &xforms, Vp8lTransform{kind: 2, sizeBits: 0, width: 0, data: []})
+            } else {
+                let cSize = (try r.readBits(8)) + 1
+                var pal = try vp8lDecodeStream(r, cSize, 1, false)
+                for i in 1..len(pal) { pal[i] = argbAdd(pal[i], pal[i - 1]) }
+                let ppb = if cSize <= 2 { 8 } else if cSize <= 4 { 4 } else if cSize <= 16 { 2 } else { 1 }
+                let origW = curW
+                curW = divCeil(curW, ppb)
+                append(mut &xforms, Vp8lTransform{kind: 3, sizeBits: ppb, width: origW, data: pal})
+            }
+        }
+    }
+
+    var cacheBits = 0
+    var cacheSize = 0
+    if (try r.readBits(1)) == 1 {
+        cacheBits = try r.readBits(4)
+        if cacheBits < 1 || cacheBits > 11 { return Err("vp8l: invalid color cache bits") }
+        cacheSize = 1 << cacheBits
+    }
+
+    var metaBits = 0
+    var metaW = 0
+    var metaImg: []u32 = []
+    var numGroups = 1
+    if isTop && (try r.readBits(1)) == 1 {
+        metaBits = (try r.readBits(3)) + 2
+        metaW = divCeil(curW, 1 << metaBits)
+        let metaH = divCeil(height, 1 << metaBits)
+        metaImg = try vp8lDecodeStream(r, metaW, metaH, false)
+        var maxG = 0
+        for i in 0..len(metaImg) {
+            let g = int((metaImg[i] >> 8) & u32(0xFFFF))
+            if g > maxG { maxG = g }
+        }
+        numGroups = maxG + 1
+    }
+
+    var groups: []Vp8lHuffGroup = []
+    for _i in 0..numGroups {
+        let tg = try vp8lReadHuff(r, 256 + 24 + cacheSize)
+        let tr = try vp8lReadHuff(r, 256)
+        let tb = try vp8lReadHuff(r, 256)
+        let ta = try vp8lReadHuff(r, 256)
+        let td = try vp8lReadHuff(r, 40)
+        append(mut &groups, Vp8lHuffGroup{g: tg, r: tr, b: tb, a: ta, d: td})
+    }
+
+    let totalPx = curW * height
+    var pixels = array(totalPx, u32(0))
+    var cache = array(if cacheSize > 0 { cacheSize } else { 1 }, u32(0))
+    let cacheShift = 32 - cacheBits
+
+    var pos = 0
+    while pos < totalPx {
+        var gIdx = 0
+        if len(metaImg) > 0 {
+            let py = pos / curW
+            let px = pos % curW
+            let m = metaImg[(py >> metaBits) * metaW + (px >> metaBits)]
+            gIdx = int((m >> 8) & u32(0xFFFF))
+        }
+        let grp = &groups[gIdx]
+        let sym = try grp.g.decode(r)
+        if sym < 256 {
+            let rv = try grp.r.decode(r)
+            let bv = try grp.b.decode(r)
+            let av = try grp.a.decode(r)
+            let px = (u32(av) << 24) | (u32(rv) << 16) | (u32(sym) << 8) | u32(bv)
+            pixels[pos] = px
+            pos += 1
+            if cacheSize > 0 { cache[int((px *% u32(0x1E35A7BD)) >> cacheShift)] = px }
+        } else if sym < 256 + 24 {
+            let length = try vp8lPrefixValue(r, sym - 256)
+            let dsym = try grp.d.decode(r)
+            let dcode = try vp8lPrefixValue(r, dsym)
+            let dist = vp8lPlaneDist(dcode, curW)
+            if pos - dist < 0 || pos + length > totalPx { return Err("vp8l: LZ77 out of bounds") }
+            for _k in 0..length {
+                let px = pixels[pos - dist]
+                pixels[pos] = px
+                pos += 1
+                if cacheSize > 0 { cache[int((px *% u32(0x1E35A7BD)) >> cacheShift)] = px }
+            }
+        } else {
+            let cIdx = sym - 280
+            if cIdx < 0 || cIdx >= cacheSize { return Err("vp8l: color cache index out of range") }
+            let px = cache[cIdx]
+            pixels[pos] = px
+            pos += 1
+            cache[int((px *% u32(0x1E35A7BD)) >> cacheShift)] = px
+        }
+    }
+
+    // Apply inverse transforms in reverse order.
+    var ti = len(xforms) - 1
+    while ti >= 0 {
+        let xf = &xforms[ti]
+        if xf.kind == 2 {
+            // Subtract Green inverse.
+            for i in 0..len(pixels) {
+                let p = pixels[i]
+                let g = (p >> 8) & u32(255)
+                let rv = (((p >> 16) & u32(255)) +% g) & u32(255)
+                let bv = ((p & u32(255)) +% g) & u32(255)
+                pixels[i] = (p & u32(0xFF00FF00)) | (rv << 16) | bv
+            }
+        } else if xf.kind == 1 {
+            // Cross-Color inverse.
+            let sb = xf.sizeBits
+            let bw = xf.width
+            for y in 0..height {
+                for x in 0..curW {
+                    let c = xf.data[(y >> sb) * bw + (x >> sb)]
+                    let g2r = int(c & u32(255))
+                    let g2b = int((c >> 8) & u32(255))
+                    let r2b = int((c >> 16) & u32(255))
+                    let p = pixels[y * curW + x]
+                    let cg = int((p >> 8) & u32(255))
+                    let cr = (int((p >> 16) & u32(255)) + vp8lColorDelta(g2r, cg)) & 255
+                    let cb = (int(p & u32(255)) + vp8lColorDelta(g2b, cg) + vp8lColorDelta(r2b, cr)) & 255
+                    pixels[y * curW + x] = (p & u32(0xFF00FF00)) | (u32(cr) << 16) | u32(cb)
+                }
+            }
+        } else if xf.kind == 0 {
+            // Predictor inverse.
+            let sb = xf.sizeBits
+            let bw = xf.width
+            pixels[0] = argbAdd(pixels[0], u32(0xFF000000))
+            for x in 1..curW { pixels[x] = argbAdd(pixels[x], pixels[x - 1]) }
+            for y in 1..height {
+                let row = y * curW
+                pixels[row] = argbAdd(pixels[row], pixels[row - curW])
+                for x in 1..curW {
+                    let mode = int((xf.data[(y >> sb) * bw + (x >> sb)] >> 8) & u32(15))
+                    let l = pixels[row + x - 1]
+                    let t = pixels[row - curW + x]
+                    let tl = pixels[row - curW + x - 1]
+                    let tr = if x + 1 < curW { pixels[row - curW + x + 1] } else { pixels[row - curW + x] }
+                    pixels[row + x] = argbAdd(pixels[row + x], vp8lPredict(mode, l, t, tl, tr))
+                }
+            }
+        } else if xf.kind == 3 {
+            // Color Indexing (palette) inverse.
+            let ppb = xf.sizeBits
+            let origW = xf.width
+            let pal = &xf.data
+            let bits = 8 / ppb
+            let mask = (1 << bits) - 1
+            var expanded = array(origW * height, u32(0))
+            for y in 0..height {
+                for x in 0..origW {
+                    let packed = pixels[y * curW + (x / ppb)]
+                    let g = int((packed >> 8) & u32(255))
+                    let idx = (g >> ((x % ppb) * bits)) & mask
+                    expanded[y * origW + x] = if idx < len(pal) { pal[idx] } else { u32(0) }
+                }
+            }
+            pixels = expanded
+            curW = origW
+        }
+        ti -= 1
+    }
+
+    return Ok(pixels)
+}
+
+fn decodeVp8lChunk(chunk: &[byte]): Result[DecodedImage, str] {
+    if len(chunk) < 5 || chunk[0] != byte(0x2F) { return Err("vp8l: bad signature") }
+    var r = newLsbReader(chunk, 1)
+    let w = (try r.readBits(14)) + 1
+    let h = (try r.readBits(14)) + 1
+    let _alpha = try r.readBits(1)
+    let ver = try r.readBits(3)
+    if ver != 0 { return Err("vp8l: unsupported version") }
+    if w * h > 64000000 { return Err("vp8l: image too large") }
+
+    let argb = try vp8lDecodeStream(mut &r, w, h, true)
+    var rgba = array(w * h * 4, byte(255))
+    for i in 0..w * h {
+        let p = argb[i]
+        let dst = i * 4
+        rgba[dst] = byte((p >> 16) & u32(255))
+        rgba[dst + 1] = byte((p >> 8) & u32(255))
+        rgba[dst + 2] = byte(p & u32(255))
+        rgba[dst + 3] = byte((p >> 24) & u32(255))
+    }
+    return Ok(DecodedImage{width: w, height: h, rgba: rgba, origWidth: w, origHeight: h, scaleDiv: 1})
+}
+
+fn decodeVp8Chunk(chunk: &[byte]): Result[DecodedImage, str] {
+    var im = try vp8_decode.decodeVp8Keyframe(chunk)
+    return Ok(DecodedImage{
+        width: im.width, height: im.height,
+        rgba: replace(mut &im.rgba, []),
+        origWidth: im.width, origHeight: im.height, scaleDiv: 1
+    })
+}
+
+// Decodes a WebP ALPH chunk (uncompressed or headerless VP8L + optional spatial filter).
+fn decodeWebpAlphChunk(alph: &[byte], w: int, h: int): Result[[]byte, str] {
+    if len(alph) < 1 { return Err("webp: empty ALPH chunk") }
+    let hdr = int(alph[0])
+    let comp = hdr & 3
+    let filt = (hdr >> 2) & 3
+    let total = w * h
+    var alpha = array(total, byte(255))
+
+    if comp == 0 {
+        if len(alph) - 1 < total { return Err("webp: truncated raw ALPH chunk") }
+        for i in 0..total { alpha[i] = alph[1 + i] }
+    } else if comp == 1 {
+        var r = newLsbReader(alph, 1)
+        let argb = try vp8lDecodeStream(mut &r, w, h, true)
+        if len(argb) != total { return Err("webp: ALPH VP8L size mismatch") }
+        for i in 0..total {
+            alpha[i] = byte((argb[i] >> 8) & u32(255))
+        }
+    } else {
+        return Err("webp: unsupported ALPH compression method")
+    }
+
+    if filt == 1 {
+        // Horizontal filter.
+        for x in 1..w { alpha[x] = byte((int(alpha[x]) + int(alpha[x - 1])) & 255) }
+        for y in 1..h {
+            let row = y * w
+            alpha[row] = byte((int(alpha[row]) + int(alpha[row - w])) & 255)
+            for x in 1..w {
+                alpha[row + x] = byte((int(alpha[row + x]) + int(alpha[row + x - 1])) & 255)
+            }
+        }
+    } else if filt == 2 {
+        // Vertical filter.
+        for x in 1..w { alpha[x] = byte((int(alpha[x]) + int(alpha[x - 1])) & 255) }
+        for y in 1..h {
+            let row = y * w
+            for x in 0..w {
+                alpha[row + x] = byte((int(alpha[row + x]) + int(alpha[row - w + x])) & 255)
+            }
+        }
+    } else if filt == 3 {
+        // Gradient filter.
+        for x in 1..w { alpha[x] = byte((int(alpha[x]) + int(alpha[x - 1])) & 255) }
+        for y in 1..h {
+            let row = y * w
+            alpha[row] = byte((int(alpha[row]) + int(alpha[row - w])) & 255)
+            for x in 1..w {
+                var pred = int(alpha[row + x - 1]) + int(alpha[row - w + x]) - int(alpha[row - w + x - 1])
+                if pred < 0 { pred = 0 }
+                if pred > 255 { pred = 255 }
+                alpha[row + x] = byte((int(alpha[row + x]) + pred) & 255)
+            }
+        }
+    }
+    return Ok(alpha)
+}
+
+// Area/box downscale for non-JPEG images when maxW / maxH is smaller than orig dimensions.
+fn maybeDownscale(img: DecodedImage, maxW: int, maxH: int): DecodedImage {
+    if maxW <= 0 && maxH <= 0 { return img }
+    let targetW = if maxW > 0 { maxW } else { img.width }
+    let targetH = if maxH > 0 { maxH } else { img.height }
+    if img.width <= targetW && img.height <= targetH { return img }
+
+    var outW = img.width
+    var outH = img.height
+    if outW * targetH >= targetW * outH {
+        outH = (img.height * targetW) / img.width
+        outW = targetW
+    } else {
+        outW = (img.width * targetH) / img.height
+        outH = targetH
+    }
+    if outW < 1 { outW = 1 }
+    if outH < 1 { outH = 1 }
+
+    var out = array(outW * outH * 4, byte(0))
+    for dy in 0..outH {
+        let y0 = (dy * img.height) / outH
+        var y1 = ((dy + 1) * img.height) / outH
+        if y1 <= y0 { y1 = y0 + 1 }
+        if y1 > img.height { y1 = img.height }
+        for dx in 0..outW {
+            let x0 = (dx * img.width) / outW
+            var x1 = ((dx + 1) * img.width) / outW
+            if x1 <= x0 { x1 = x0 + 1 }
+            if x1 > img.width { x1 = img.width }
+            var sr = 0; var sg = 0; var sb = 0; var sa = 0; var cnt = 0
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    let p = (sy * img.width + sx) * 4
+                    sr += int(img.rgba[p])
+                    sg += int(img.rgba[p + 1])
+                    sb += int(img.rgba[p + 2])
+                    sa += int(img.rgba[p + 3])
+                    cnt += 1
+                }
+            }
+            let d = (dy * outW + dx) * 4
+            out[d] = byte(sr / cnt)
+            out[d + 1] = byte(sg / cnt)
+            out[d + 2] = byte(sb / cnt)
+            out[d + 3] = byte(sa / cnt)
+        }
+    }
+    var div = img.origWidth / outW
+    if div < 1 { div = 1 }
+    return DecodedImage{
+        width: outW, height: outH, rgba: out,
+        origWidth: img.origWidth, origHeight: img.origHeight, scaleDiv: div
+    }
+}
+
+// Pure-Lexell WebP decoder (RIFF/WEBP container, VP8L lossless, VP8 lossy keyframe, VP8X + ALPH).
+pub fn decodeWebp(src: &[byte], maxW: int, maxH: int): Result[DecodedImage, str] {
+    if len(src) < 20 { return Err("webp: file too small") }
+    if src[0] != byte('R') || src[1] != byte('I') || src[2] != byte('F') || src[3] != byte('F') ||
+       src[8] != byte('W') || src[9] != byte('E') || src[10] != byte('B') || src[11] != byte('P') {
+        return Err("webp: bad RIFF/WEBP header")
+    }
+    var pos = 12
+    var alphStart = -1
+    var alphEnd = -1
+    while pos + 8 <= len(src) {
+        let csize = u32le(src, pos + 4)
+        let dataStart = pos + 8
+        if csize < 0 || dataStart + csize > len(src) { return Err("webp: truncated chunk") }
+        let b0 = src[pos]; let b1 = src[pos + 1]; let b2 = src[pos + 2]; let b3 = src[pos + 3]
+        if b0 == byte('A') && b1 == byte('L') && b2 == byte('P') && b3 == byte('H') {
+            alphStart = dataStart
+            alphEnd = dataStart + csize
+        } else if b0 == byte('V') && b1 == byte('P') && b2 == byte('8') && b3 == byte('L') {
+            let img = try decodeVp8lChunk(src[dataStart..dataStart + csize])
+            return Ok(maybeDownscale(img, maxW, maxH))
+        } else if b0 == byte('V') && b1 == byte('P') && b2 == byte('8') && b3 == byte(' ') {
+            var img = try decodeVp8Chunk(src[dataStart..dataStart + csize])
+            if alphStart >= 0 {
+                let alpha = try decodeWebpAlphChunk(src[alphStart..alphEnd], img.width, img.height)
+                for i in 0..(img.width * img.height) {
+                    img.rgba[i * 4 + 3] = alpha[i]
+                }
+            }
+            return Ok(maybeDownscale(img, maxW, maxH))
+        }
+        pos = dataStart + csize + (csize & 1)
+    }
+    return Err("webp: no VP8L or VP8 chunk found")
+}
+
+// Pure-Lexell QOI ("qoif") decoder (lexui image format).
+fn decodeQoi(src: &[byte]): Result[DecodedImage, str] {
+    if len(src) < 14 { return Err("qoi: truncated header") }
+    if src[0] != byte('q') || src[1] != byte('o') || src[2] != byte('i') || src[3] != byte('f') {
+        return Err("qoi: bad magic")
+    }
+    let w = u32be(src, 4)
+    let h = u32be(src, 8)
+    if w <= 0 || h <= 0 || w * h > 64000000 { return Err("qoi: invalid dimensions") }
+    let totalBytes = w * h * 4
+    var out = array(totalBytes, byte(0))
+    var index = array(256, byte(0))
+    var r = 0; var g = 0; var b = 0; var a = 255
+    var p = 14
+    var dst = 0
+    while dst < totalBytes && p < len(src) {
+        let op = int(src[p]); p += 1
+        if op == 0xFE {
+            if p + 3 > len(src) { return Err("qoi: truncated RGB") }
+            r = int(src[p]); g = int(src[p + 1]); b = int(src[p + 2]); p += 3
+        } else if op == 0xFF {
+            if p + 4 > len(src) { return Err("qoi: truncated RGBA") }
+            r = int(src[p]); g = int(src[p + 1]); b = int(src[p + 2]); a = int(src[p + 3]); p += 4
+        } else {
+            let tag = op >> 6
+            if tag == 0 {
+                let idx = (op & 0x3F) * 4
+                r = int(index[idx]); g = int(index[idx + 1]); b = int(index[idx + 2]); a = int(index[idx + 3])
+            } else if tag == 1 {
+                r = (r + ((op >> 4) & 3) - 2) & 255
+                g = (g + ((op >> 2) & 3) - 2) & 255
+                b = (b + (op & 3) - 2) & 255
+            } else if tag == 2 {
+                if p >= len(src) { return Err("qoi: truncated LUMA") }
+                let b2 = int(src[p]); p += 1
+                let dg = (op & 0x3F) - 32
+                r = (r + dg + (b2 >> 4) - 8) & 255
+                g = (g + dg) & 255
+                b = (b + dg + (b2 & 15) - 8) & 255
+            } else {
+                var run = (op & 0x3F) + 1
+                while run > 0 && dst < totalBytes {
+                    out[dst] = byte(r); out[dst + 1] = byte(g); out[dst + 2] = byte(b); out[dst + 3] = byte(a)
+                    dst += 4
+                    run -= 1
+                }
+                continue
+            }
+        }
+        let hidx = ((r * 3 + g * 5 + b * 7 + a * 11) & 63) * 4
+        index[hidx] = byte(r); index[hidx + 1] = byte(g); index[hidx + 2] = byte(b); index[hidx + 3] = byte(a)
+        out[dst] = byte(r); out[dst + 1] = byte(g); out[dst + 2] = byte(b); out[dst + 3] = byte(a)
+        dst += 4
+    }
+    if dst != totalBytes { return Err("qoi: incomplete pixel data") }
+    return Ok(DecodedImage{width: w, height: h, rgba: out, origWidth: w, origHeight: h, scaleDiv: 1})
+}
+
+// Unified auto-detecting image decoder: PNG, JPEG (DCT-scaled), WebP, BMP, QOI.
+pub fn decodeImage(src: &[byte], maxW: int, maxH: int): Result[DecodedImage, str] {
+    if len(src) < 4 { return Err("image: empty or too short") }
+    // PNG: 89 50 4E 47 0D 0A 1A 0A
+    if len(src) >= 8 && src[0] == byte(0x89) && src[1] == byte(0x50) && src[2] == byte(0x4E) && src[3] == byte(0x47) {
+        var owned = array(len(src), byte(0))
+        for i in 0..len(src) { owned[i] = src[i] }
+        var im = try tui_gfx.decodePng(&owned)
+        let di = DecodedImage{width: im.w, height: im.h, rgba: replace(mut &im.rgba, []), origWidth: im.w, origHeight: im.h, scaleDiv: 1}
+        return Ok(maybeDownscale(di, maxW, maxH))
+    }
+    // JPEG: FF D8
+    if src[0] == byte(0xFF) && src[1] == byte(0xD8) {
+        return decodeJpeg(src, maxW, maxH)
+    }
+    // WebP: RIFF....WEBP
+    if len(src) >= 12 && src[0] == byte('R') && src[1] == byte('I') && src[2] == byte('F') && src[3] == byte('F') &&
+       src[8] == byte('W') && src[9] == byte('E') && src[10] == byte('B') && src[11] == byte('P') {
+        return decodeWebp(src, maxW, maxH)
+    }
+    // BMP: BM
+    if src[0] == byte('B') && src[1] == byte('M') {
+        let s = sliceToStr(src)
+        var im = try tui_gfx.decodeBmp(&s)
+        let di = DecodedImage{width: im.w, height: im.h, rgba: replace(mut &im.rgba, []), origWidth: im.w, origHeight: im.h, scaleDiv: 1}
+        return Ok(maybeDownscale(di, maxW, maxH))
+    }
+    // QOI: qoif
+    if src[0] == byte('q') && src[1] == byte('o') && src[2] == byte('i') && src[3] == byte('f') {
+        let di = try decodeQoi(src)
+        return Ok(maybeDownscale(di, maxW, maxH))
+    }
+    return Err("image: unrecognized image format")
+}

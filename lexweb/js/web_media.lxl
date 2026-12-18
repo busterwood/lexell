@@ -1,0 +1,246 @@
+// web_media: WebAssembly JS API (validate/compile/instantiate/Memory.grow/export calls)
+// and MediaSource Extensions (MediaSource, SourceBuffer, <video> playback state).
+
+import "../media/media_worker"
+import "../media/wasm_vm"
+import "./js_value"
+import "./js_vm"
+import "./web_crypto"
+
+pub type WasmJsInst = record {
+    pub inst: wasm_vm.WasmInstance
+    pub memBufObjIdx: u32
+    pub exportsObjIdx: u32
+}
+
+pub type WasmExportFn = value record {
+    pub instIdx: int
+    pub fnName: str
+}
+
+pub type MediaSourceState = record {
+    pub objIdx: u32
+    pub readyState: str
+    pub duration: float
+    pub sbIndices: []int
+}
+
+pub type SourceBufferState = record {
+    pub objIdx: u32
+    pub msIdx: int
+    pub mime: str
+    pub updating: bool
+    pub buf: media_worker.MediaSourceBuffer
+}
+
+pub type VideoElemState = value record {
+    pub nodeId: u32
+    pub paused: bool
+    pub muted: bool
+    pub currentTime: float
+    pub duration: float
+    pub readyState: int
+    pub msIdx: int
+}
+
+pub type WasmHostCfg = value record {
+    pub hostMask: u32
+    pub idMask: u32
+    pub tagMod: u32
+    pub tagMem: u32
+    pub protoMod: u32
+    pub protoMem: u32
+    pub exportBaseId: int
+}
+
+fn argAt(args: &[js_value.JsVal], i: int): js_value.JsVal {
+    return if i < len(args) { args[i] } else { js_value.JS_UNDEF }
+}
+
+fn toSafeInt(vm: mut &js_vm.JsVm, v: js_value.JsVal): int {
+    let n = vm.toNumber(v)
+    if n.isNaN() || n.isInf() { return 0 }
+    if n >= 9007199254740991.0f { return 9007199254740991 }
+    if n <= -9007199254740991.0f { return -9007199254740991 }
+    return int(n.trunc())
+}
+
+fn allocMediaHost(vm: mut &js_vm.JsVm, protoIdx: u32, tag: u32, idMask: u32, id: int): js_value.JsVal {
+    let p = if protoIdx != js_value.NO_IDX { protoIdx } else { vm.objectProtoIdx }
+    return js_value.valObj(vm.heap.allocObject(js_value.OBJ_HOST, p, tag | (u32(id) & idMask)))
+}
+
+pub fn wasmValToJs(v: wasm_vm.WasmVal): js_value.JsVal {
+    return match v {
+        wasm_vm.WasmVal.I32(x) { js_value.valInt(x) }
+        wasm_vm.WasmVal.I64(x) { js_value.valNum(float(x)) }
+        wasm_vm.WasmVal.F32(x) { js_value.valNum(x) }
+        wasm_vm.WasmVal.F64(x) { js_value.valNum(x) }
+    }
+}
+
+pub fn wasmNsMethodCall(
+    vm: mut &js_vm.JsVm,
+    wasmModules: mut &[][]byte,
+    wasmInstances: mut &[]WasmJsInst,
+    wasmExportFns: mut &[]WasmExportFn,
+    cfg: &WasmHostCfg,
+    mname: &str, args: &[js_value.JsVal]
+): js_value.JsVal {
+    if mname == "validate" {
+        let bs = web_crypto.extractBytesFromJsVal(vm, argAt(args, 0))
+        return js_value.valBool(wasm_vm.validate(&bs))
+    }
+    if mname == "compile" {
+        let bs = web_crypto.extractBytesFromJsVal(vm, argAt(args, 0))
+        if !wasm_vm.validate(&bs) {
+            return web_crypto.makeRejectedPromise(vm, vm.makeError("CompileError", "WebAssembly.compile: invalid module"))
+        }
+        let mid = len(wasmModules)
+        append(wasmModules, bs)
+        return web_crypto.makeResolvedPromise(vm, allocMediaHost(vm, cfg.protoMod, cfg.tagMod, cfg.idMask, mid))
+    }
+    if mname == "instantiate" {
+        var modBytes: []byte = []
+        var fromModule = false
+        var modVal = js_value.JS_UNDEF
+        let first = argAt(args, 0)
+        if js_value.isObj(first) {
+            let oi = int(js_value.asIdx(first))
+            if vm.heap.objects[oi].kind == js_value.OBJ_HOST && (vm.heap.objects[oi].auxIdx & cfg.hostMask) == cfg.tagMod {
+                let mid = int(vm.heap.objects[oi].auxIdx & cfg.idMask)
+                if mid >= 0 && mid < len(wasmModules) {
+                    modBytes = wasmModules[mid].clone()
+                    fromModule = true
+                    modVal = first
+                }
+            } else {
+                modBytes = web_crypto.extractBytesFromJsVal(vm, first)
+            }
+        }
+        match wasm_vm.instantiate(&modBytes) {
+            Err(e) { return web_crypto.makeRejectedPromise(vm, vm.makeError("CompileError", &e)) }
+            Ok(inst) {
+                let instIdx = len(wasmInstances)
+                var memBufObj = js_value.NO_IDX
+                if inst.hasMemory() {
+                    let mlen = inst.memoryByteLen()
+                    match inst.readMemory(0, mlen) {
+                        Ok(mbs) { memBufObj = web_crypto.makeArrayBuffer(vm, &mbs) }
+                        Err(_) { memBufObj = web_crypto.makeArrayBuffer(vm, &[]) }
+                    }
+                }
+                let expObj = vm.heap.newPlainObj(vm.objectProtoIdx)
+                let expNames = inst.exportNames()
+                for ei in 0..len(expNames) {
+                    let ename = &expNames[ei]
+                    let ek = inst.exportKind(ename)
+                    if ek == 0 {
+                        let fnSlot = len(wasmExportFns)
+                        append(wasmExportFns, WasmExportFn{instIdx: instIdx, fnName: ename.clone()})
+                        let fnVal = vm.makeHostNativeFn(cfg.exportBaseId + fnSlot)
+                        vm.heap.setProp(expObj, vm.heap.internProp(ename), fnVal)
+                    } else if ek == 2 {
+                        vm.heap.setProp(expObj, vm.heap.internProp(ename), allocMediaHost(vm, cfg.protoMem, cfg.tagMem, cfg.idMask, instIdx))
+                    } else if ek == 3 {
+                        match inst.getGlobal(ename) {
+                            Ok(gv) {
+                                let gObj = vm.heap.newPlainObj(vm.objectProtoIdx)
+                                let jv = wasmValToJs(gv)
+                                vm.heap.setProp(gObj, vm.heap.internProp("value"), jv)
+                                vm.heap.setProp(expObj, vm.heap.internProp(ename), js_value.valObj(gObj))
+                            }
+                            Err(_) {}
+                        }
+                    }
+                }
+                append(wasmInstances, WasmJsInst{inst: inst, memBufObjIdx: memBufObj, exportsObjIdx: expObj})
+                let instObj = vm.heap.newPlainObj(vm.objectProtoIdx)
+                vm.heap.setProp(instObj, vm.heap.internProp("exports"), js_value.valObj(expObj))
+                if fromModule { return web_crypto.makeResolvedPromise(vm, js_value.valObj(instObj)) }
+                let mid = len(wasmModules)
+                append(wasmModules, modBytes)
+                modVal = allocMediaHost(vm, cfg.protoMod, cfg.tagMod, cfg.idMask, mid)
+                let resObj = vm.heap.newPlainObj(vm.objectProtoIdx)
+                vm.heap.setProp(resObj, vm.heap.internProp("instance"), js_value.valObj(instObj))
+                vm.heap.setProp(resObj, vm.heap.internProp("module"), modVal)
+                return web_crypto.makeResolvedPromise(vm, js_value.valObj(resObj))
+            }
+        }
+    }
+    return js_value.JS_UNDEF
+}
+
+pub fn wasmMemGrow(vm: mut &js_vm.JsVm, wi: mut &WasmJsInst, args: &[js_value.JsVal]): Result[js_value.JsVal, js_value.JsVal] {
+    let delta = toSafeInt(vm, argAt(args, 0))
+    let bufObj = wi.memBufObjIdx
+    if bufObj != js_value.NO_IDX && wi.inst.hasMemory() {
+        let bAux = int(vm.heap.objects[int(bufObj)].auxIdx)
+        let curLen = len(vm.heap.typedArrays[bAux].data)
+        let mLen = wi.inst.memoryByteLen()
+        if curLen == mLen && curLen > 0 {
+            let _w = wi.inst.writeMemory(0, &vm.heap.typedArrays[bAux].data)
+        }
+    }
+    let prev = wi.inst.growMemory(delta)
+    if prev < 0 { return Err(vm.makeError("RangeError", "WebAssembly.Memory.grow failed")) }
+    if bufObj != js_value.NO_IDX {
+        let newLen = wi.inst.memoryByteLen()
+        match wi.inst.readMemory(0, newLen) {
+            Ok(mbs) {
+                let bAux = int(vm.heap.objects[int(bufObj)].auxIdx)
+                vm.heap.typedArrays[bAux].data = mbs
+                vm.heap.typedArrays[bAux].byteLength = u32(newLen)
+            }
+            Err(_) {}
+        }
+    }
+    return Ok(js_value.valInt(i32(prev)))
+}
+
+pub fn mediaSourceMethodCall(
+    vm: mut &js_vm.JsVm,
+    mediaSources: mut &[]MediaSourceState,
+    sourceBuffers: mut &[]SourceBufferState,
+    sbProto: u32, tagSb: u32, idMask: u32,
+    id: int, mname: &str, args: &[js_value.JsVal]
+): js_value.JsVal {
+    if id < 0 || id >= len(mediaSources) { return js_value.JS_UNDEF }
+    if mname == "addSourceBuffer" {
+        let mime = vm.valToStr(argAt(args, 0))
+        let sbId = len(sourceBuffers)
+        let sbObj = allocMediaHost(vm, sbProto, tagSb, idMask, sbId)
+        append(sourceBuffers, SourceBufferState{
+            objIdx: js_value.asIdx(sbObj), msIdx: id, mime: mime,
+            updating: false, buf: media_worker.newMediaSourceBuffer()
+        })
+        append(mut &mediaSources[id].sbIndices, sbId)
+        return sbObj
+    }
+    if mname == "endOfStream" {
+        mediaSources[id].readyState = "ended"
+    }
+    return js_value.JS_UNDEF
+}
+
+pub fn sourceBufferMethodCall(
+    vm: mut &js_vm.JsVm,
+    mediaSources: mut &[]MediaSourceState,
+    sourceBuffers: mut &[]SourceBufferState,
+    id: int, mname: &str, args: &[js_value.JsVal]
+): Result[js_value.JsVal, js_value.JsVal] {
+    if id < 0 || id >= len(sourceBuffers) { return Ok(js_value.JS_UNDEF) }
+    if mname == "appendBuffer" {
+        let bs = web_crypto.extractBytesFromJsVal(vm, argAt(args, 0))
+        match sourceBuffers[id].buf.appendBuffer(&bs) {
+            Ok(_added) {
+                let msIdx = sourceBuffers[id].msIdx
+                if msIdx >= 0 && msIdx < len(mediaSources) {
+                    mediaSources[msIdx].duration = float(sourceBuffers[id].buf.durationMs()) / 1000.0f
+                }
+            }
+            Err(e) { return Err(vm.makeError("InvalidStateError", &e)) }
+        }
+    }
+    return Ok(js_value.JS_UNDEF)
+}
