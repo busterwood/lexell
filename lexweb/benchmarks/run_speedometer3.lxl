@@ -1,0 +1,1756 @@
+// run_speedometer3: Faithful headless Speedometer 3.1 benchmark runner for LexWeb.
+//
+// Executes Speedometer 3.1's unmodified `resources/tests.mjs` + `resources/translations.mjs`
+// inside an 800x600 LexWeb viewport (HTML5 parse -> CSS cascade -> layout -> JS/ES modules ->
+// step sync -> async microtasks/timers/rAF + real full CSS cascade + layout + LexUI display-list emit),
+// with per-suite supervised subprocess isolation (--worker --suite <name>).
+//
+// Build:
+//   ./lexell/compiler/out/lxlc -L lexui/host/plat_headless \
+//       lexweb/benchmarks/run_speedometer3.lxl -O -o lexweb/out/bench-speedometer3
+//
+// Usage:
+//   ./lexweb/out/bench-speedometer3 [--suite <name>] [--iters 3] [--timeout 30]
+//       [--s3-dir lexweb/benchmarks/suites/speedometer3] [--verbose] [--json <path>]
+
+import "fs"
+import "io"
+import "math"
+import "os"
+import "proc"
+import "strings"
+import "time"
+import "../css/cascade" as cas
+import "../css/css_parse" as css
+import "../css/layout"
+import "../css/paint_lexui" as paint
+import "../dom/arena_dom" as dom
+import "../js/js_value"
+import "../js/js_vm"
+import "../js/web_api"
+import "../../lexui/client/lexui"
+
+const VIEWPORT_W: float = 800.0f
+const VIEWPORT_H: float = 600.0f
+const ORIGIN_URL: str = "http://speedometer.local"
+const DEFAULT_MAX_OPS: int = 50000000
+const DEFAULT_TURN_DEADLINE_NS: int = 15000000000 // 15s per turn
+const DEFAULT_MAX_HEAP_BYTES: int = 268435456     // 256 MiB
+const DEFAULT_ITERS: int = 3
+const DEFAULT_TIMEOUT_SEC: int = 30
+
+// Global root for the disk-backed ES module loader hook (set inside worker before eval).
+var gS3RootDir: str = ""
+
+// ================================================================ Data Types
+
+type SuiteSpec = record {
+    name: str
+    url: str
+    category: str
+}
+
+type StepMetrics = record {
+    name: str
+    syncMs: float
+    asyncMs: float
+    totalMs: float
+    domNodes: int
+    layoutBoxes: int
+    wireBytes: int
+}
+
+type IterOutcome = record {
+    suiteName: str
+    passed: bool
+    status: str         // "PASS", "FAIL", "CRASH", "TIMEOUT"
+    syncMs: float
+    asyncMs: float
+    totalMs: float
+    domNodesInit: int
+    domNodesPeak: int
+    domNodesEnd: int
+    layoutBoxesEnd: int
+    wireBytesEnd: int
+    scriptsRun: int
+    verifyDetail: str
+    errorMsg: str
+    steps: []StepMetrics
+}
+
+type SuiteSummary = record {
+    name: str
+    category: str
+    passed: bool
+    status: str
+    itersRun: int
+    syncMs: float
+    asyncMs: float
+    totalMs: float
+    domNodesInit: int
+    domNodesPeak: int
+    domNodesEnd: int
+    layoutBoxesEnd: int
+    verifyDetail: str
+    errorMsg: str
+    steps: []StepMetrics
+}
+
+type ScriptEntry = record {
+    nodeId: u32
+    src: str
+    inlineCode: str
+    isModule: bool
+    isDefer: bool
+    isImportMap: bool
+}
+
+// ================================================================ Official 20 Default Suites
+
+fn defaultSuites(): []SuiteSpec {
+    return [
+        SuiteSpec{name: "TodoMVC-JavaScript-ES5", url: "todomvc/vanilla-examples/javascript-es5/dist/index.html", category: "todomvc"},
+        SuiteSpec{name: "TodoMVC-JavaScript-ES6-Webpack-Complex-DOM", url: "todomvc/vanilla-examples/javascript-es6-webpack-complex/dist/index.html", category: "todomvc"},
+        SuiteSpec{name: "TodoMVC-WebComponents", url: "todomvc/vanilla-examples/javascript-web-components/dist/index.html", category: "todomvc-shadow"},
+        SuiteSpec{name: "TodoMVC-React-Complex-DOM", url: "todomvc/architecture-examples/react-complex/dist/index.html#/home", category: "todomvc"},
+        SuiteSpec{name: "TodoMVC-React-Redux", url: "todomvc/architecture-examples/react-redux/dist/index.html", category: "todomvc"},
+        SuiteSpec{name: "TodoMVC-Backbone", url: "todomvc/architecture-examples/backbone/dist/index.html", category: "todomvc"},
+        SuiteSpec{name: "TodoMVC-Angular-Complex-DOM", url: "todomvc/architecture-examples/angular-complex/dist/index.html", category: "todomvc"},
+        SuiteSpec{name: "TodoMVC-Vue", url: "todomvc/architecture-examples/vue/dist/index.html", category: "todomvc"},
+        SuiteSpec{name: "TodoMVC-jQuery", url: "todomvc/architecture-examples/jquery/dist/index.html", category: "todomvc"},
+        SuiteSpec{name: "TodoMVC-Preact-Complex-DOM", url: "todomvc/architecture-examples/preact-complex/dist/index.html#/home", category: "todomvc"},
+        SuiteSpec{name: "TodoMVC-Svelte-Complex-DOM", url: "todomvc/architecture-examples/svelte-complex/dist/index.html", category: "todomvc"},
+        SuiteSpec{name: "TodoMVC-Lit-Complex-DOM", url: "todomvc/architecture-examples/lit-complex/dist/index.html", category: "todomvc-shadow-lit"},
+        SuiteSpec{name: "NewsSite-Next", url: "newssite/news-next/dist/index.html#/home", category: "newssite"},
+        SuiteSpec{name: "NewsSite-Nuxt", url: "newssite/news-nuxt/dist/index.html", category: "newssite"},
+        SuiteSpec{name: "Editor-CodeMirror", url: "editors/dist/codemirror.html", category: "editor"},
+        SuiteSpec{name: "Editor-TipTap", url: "editors/dist/tiptap.html", category: "editor"},
+        SuiteSpec{name: "Charts-observable-plot", url: "charts/dist/observable-plot.html", category: "chart-svg"},
+        SuiteSpec{name: "Charts-chartjs", url: "charts/dist/chartjs.html", category: "chart-canvas"},
+        SuiteSpec{name: "React-Stockcharts-SVG", url: "react-stockcharts/build/index.html?type=svg", category: "stockcharts"},
+        SuiteSpec{name: "Perf-Dashboard", url: "perf.webkit.org/public/v3/#/charts/?since=1678991819934&paneList=((55-1974-null-null-(5-2.5-500)))", category: "perf-dashboard"},
+    ]
+}
+
+// ================================================================ Helpers
+
+fn stripQueryHash(raw: &str): str {
+    var s = strings.trim(raw)
+    let hi = strings.indexOfByte(&s, byte('#'), 0)
+    if hi >= 0 { s = s[0..hi].clone() }
+    let qi = strings.indexOfByte(&s, byte('?'), 0)
+    if qi >= 0 { s = s[0..qi].clone() }
+    return s
+}
+
+fn suiteHtmlRelPath(suiteUrl: &str): str {
+    var rel = stripQueryHash(suiteUrl)
+    if len(rel) == 0 || strByte(&rel, len(rel) - 1) == byte('/') {
+        rel = rel + "index.html"
+    }
+    return "resources/" + rel
+}
+
+fn resolveDiskPath(s3Root: &str, htmlRelPath: &str, refPath: &str): str {
+    let clean = stripQueryHash(refPath)
+    if len(clean) == 0 { return "" }
+    if strings.startsWith(&clean, "http://") || strings.startsWith(&clean, "https://") ||
+       strings.startsWith(&clean, "//") || strings.startsWith(&clean, "data:") {
+        return ""
+    }
+    let baseDir = fs.clean(s3Root)
+    var resolved = ""
+    if strByte(&clean, 0) == byte('/') {
+        resolved = fs.clean(&fs.join(&baseDir, &clean[1..len(clean)]))
+    } else {
+        let htmlDir = fs.dirName(htmlRelPath)
+        resolved = fs.clean(&fs.join(&fs.join(&baseDir, &htmlDir), &clean))
+    }
+    if resolved != baseDir && !strings.startsWith(&resolved, &(baseDir + "/")) {
+        return ""
+    }
+    return resolved
+}
+
+fn resolveHttpUrl(htmlRelPath: &str, refPath: &str): str {
+    let clean = strings.trim(refPath)
+    if strings.startsWith(&clean, "http://") || strings.startsWith(&clean, "https://") {
+        return clean
+    }
+    if len(clean) > 0 && strByte(&clean, 0) == byte('/') {
+        return ORIGIN_URL + clean
+    }
+    let dir = fs.dirName(htmlRelPath)
+    let joined = fs.clean(&fs.join(&dir, &stripQueryHash(&clean)))
+    return ORIGIN_URL + "/" + joined
+}
+
+fn sanitizeTsv(s: &str): str {
+    var out = ""
+    for i in 0..len(s) {
+        let c = strByte(s, i)
+        if c == byte(9) || c == byte(10) || c == byte(13) { out.addByte(byte(' ')) }
+        else { out.addByte(c) }
+    }
+    return out
+}
+
+fn jsonEscape(s: &str): str {
+    var out = ""
+    for i in 0..len(s) {
+        let c = strByte(s, i)
+        if c == byte('"') { out = out + "\\\"" }
+        else if c == byte('\\') { out = out + "\\\\" }
+        else if c == byte(10) { out = out + "\\n" }
+        else if c == byte(13) { out = out + "\\r" }
+        else if c == byte(9) { out = out + "\\t" }
+        else if c < byte(32) { out.addByte(byte(' ')) }
+        else { out.addByte(c) }
+    }
+    return out
+}
+
+fn parseFloatOr(s: &str, def: float): float {
+    return match math.parse(s) {
+        Some(v) { v }
+        None { def }
+    }
+}
+
+fn parseIntOr(s: &str, def: int): int {
+    return match strings.parseInt(s) {
+        Ok(v) { v }
+        Err(_) { def }
+    }
+}
+
+fn truncateStr(s: &str, maxLen: int): str {
+    if len(s) <= maxLen { return s.clone() }
+    return s[0..maxLen].clone() + "..."
+}
+
+// ================================================================ Disk ES Module Loader & WARC Preload
+
+fn s3ModuleLoader(vm: mut &js_vm.JsVm, resolvedUrl: &str, referrer: &str): Result[str, str] {
+    let _vm = vm
+    let _ref = referrer
+    let cleanUrl = stripQueryHash(resolvedUrl)
+    // Serve lightweight synthetic BenchmarkTestStep module so Speedometer's unmodified tests.mjs loads cleanly!
+    if strings.endsWith(&cleanUrl, "/resources/benchmark-runner.mjs") {
+        return Ok("export class BenchmarkTestStep { constructor(testName, testFunction) { this.name = testName; this.run = testFunction; } }\n")
+    }
+    let prefix = ORIGIN_URL + "/"
+    if !strings.startsWith(&cleanUrl, &prefix) {
+        return Err("s3ModuleLoader: non-local module URL: " + resolvedUrl.clone())
+    }
+    let rel = cleanUrl[len(prefix)..len(cleanUrl)].clone()
+    let rootDir = gS3RootDir.clone()
+    let baseDir = fs.clean(&rootDir)
+    let diskPath = fs.clean(&fs.join(&baseDir, &rel))
+    if diskPath != baseDir && !strings.startsWith(&diskPath, &(baseDir + "/")) {
+        return Err("s3ModuleLoader: path escapes root: " + rel)
+    }
+    if !fs.isFile(&diskPath) {
+        return Err("s3ModuleLoader: file not found: " + rel)
+    }
+    match io.read(&diskPath) {
+        Ok(src) { return Ok(src) }
+        Err(e) { return Err("s3ModuleLoader: read error (" + rel + "): " + e.toStr()) }
+    }
+}
+
+fn appendWarcRecord(buf: mut &[]byte, targetUrl: &str, contentType: &str, body: &[byte]) {
+    let httpHdr = "HTTP/1.1 200 OK\r\nContent-Type: " + contentType.clone() + "\r\nContent-Length: " + intToStr(len(body)) + "\r\n\r\n"
+    let httpHdrBs = strToBytes(&httpHdr)
+    let payloadLen = len(httpHdrBs) + len(body)
+    let warcHdr = "WARC/1.1\r\nWARC-Type: response\r\nWARC-Target-URI: " + targetUrl.clone() + "\r\nContent-Length: " + intToStr(payloadLen) + "\r\n\r\n"
+    let warcHdrBs = strToBytes(&warcHdr)
+    for i in 0..len(warcHdrBs) { append(mut &buf, warcHdrBs[i]) }
+    for i in 0..len(httpHdrBs) { append(mut &buf, httpHdrBs[i]) }
+    for i in 0..len(body) { append(mut &buf, body[i]) }
+    append(mut &buf, byte(13)); append(mut &buf, byte(10))
+    append(mut &buf, byte(13)); append(mut &buf, byte(10))
+}
+
+fn preloadDirIntoWarc(warcBuf: mut &[]byte, diskDir: &str, urlPrefix: &str, contentType: &str) {
+    match fs.list(diskDir) {
+        Ok(entries) {
+            for i in 0..len(entries) {
+                if entries[i].kind != fs.Kind.File { continue }
+                let fp = fs.join(diskDir, &entries[i].name)
+                match io.read(&fp) {
+                    Ok(txt) {
+                        let bs = strToBytes(&txt)
+                        let u = urlPrefix.clone() + entries[i].name.clone()
+                        appendWarcRecord(mut &warcBuf, &u, contentType, &bs)
+                    }
+                    Err(_) {}
+                }
+            }
+        }
+        Err(_) {}
+    }
+}
+
+fn preloadPerfDashboardWarc(rt: mut &web_api.WebRuntime, s3Dir: &str) {
+    var buf: []byte = withCapacity(2097152)
+    let pubDir = fs.join(s3Dir, "resources/perf.webkit.org/public")
+    preloadDirIntoWarc(mut &buf, &fs.join(&pubDir, "data"), &(ORIGIN_URL + "/resources/perf.webkit.org/public/data/"), "application/json")
+    preloadDirIntoWarc(mut &buf, &fs.join(&pubDir, "api"), &(ORIGIN_URL + "/resources/perf.webkit.org/public/api/"), "application/json")
+    if len(buf) > 0 {
+        let _r = rt.brokerMut().loadWarcBytes(buf)
+    }
+}
+
+// ================================================================ DOM Collection (CSS & Scripts)
+
+fn collectExternalStylesheetsRec(
+    a: &dom.DomArena,
+    nid: u32,
+    s3Root: &str,
+    htmlRelPath: &str,
+    out: mut &[]css.Stylesheet
+) {
+    if nid == dom.NONE_NODE || int(nid) >= len(a.nodes) { return }
+    let kind = a.nodes[int(nid)].tagOrKind
+    if kind == dom.TAG_LINK {
+        match a.getAttrByName(nid, "rel") {
+            Some(rel) {
+                if strings.contains(&strings.toLowerAscii(&rel), "stylesheet") {
+                    var mediaOk = true
+                    match a.getAttrByName(nid, "media") {
+                        Some(m) {
+                            let mt = strings.trim(&m)
+                            if len(mt) > 0 { mediaOk = cas.evalMediaAttr(&mt, VIEWPORT_W, VIEWPORT_H, false) }
+                        }
+                        None {}
+                    }
+                    if mediaOk {
+                        match a.getAttrByName(nid, "href") {
+                            Some(href) {
+                                let fp = resolveDiskPath(s3Root, htmlRelPath, &href)
+                                if len(fp) > 0 && fs.isFile(&fp) {
+                                    match io.read(&fp) {
+                                        Ok(cssTxt) {
+                                            if len(cssTxt) > 0 {
+                                                append(mut &out, css.parseStylesheet(&cssTxt, css.ORIGIN_AUTHOR))
+                                            }
+                                        }
+                                        Err(_) {}
+                                    }
+                                }
+                            }
+                            None {}
+                        }
+                    }
+                }
+            }
+            None {}
+        }
+    }
+    if (a.nodes[int(nid)].flags & dom.FLAG_HAS_SHADOW) != u16(0) {
+        let sr = a.getShadowRoot(nid)
+        if sr != dom.NONE_NODE { collectExternalStylesheetsRec(a, sr, s3Root, htmlRelPath, mut &out) }
+    }
+    var c = a.nodes[int(nid)].firstChild
+    while c != dom.NONE_NODE {
+        collectExternalStylesheetsRec(a, c, s3Root, htmlRelPath, mut &out)
+        c = a.nodes[int(c)].nextSibling
+    }
+}
+
+fn collectInlineStylesRec(a: &dom.DomArena, nid: u32, out: mut &[]css.Stylesheet) {
+    if nid == dom.NONE_NODE || int(nid) >= len(a.nodes) { return }
+    let kind = a.nodes[int(nid)].tagOrKind
+    if kind == dom.TAG_STYLE {
+        var mediaOk = true
+        match a.getAttrByName(nid, "media") {
+            Some(m) {
+                let mt = strings.trim(&m)
+                if len(mt) > 0 { mediaOk = cas.evalMediaAttr(&mt, VIEWPORT_W, VIEWPORT_H, false) }
+            }
+            None {}
+        }
+        if mediaOk {
+            let txt = a.textContent(nid)
+            if len(txt) > 0 {
+                append(mut &out, css.parseStylesheet(&txt, css.ORIGIN_AUTHOR))
+            }
+        }
+    }
+    if (a.nodes[int(nid)].flags & dom.FLAG_HAS_SHADOW) != u16(0) {
+        let sr = a.getShadowRoot(nid)
+        if sr != dom.NONE_NODE { collectInlineStylesRec(a, sr, mut &out) }
+    }
+    var c = a.nodes[int(nid)].firstChild
+    while c != dom.NONE_NODE {
+        collectInlineStylesRec(a, c, mut &out)
+        c = a.nodes[int(c)].nextSibling
+    }
+}
+
+fn collectScriptsRec(a: &dom.DomArena, nid: u32, out: mut &[]ScriptEntry) {
+    if nid == dom.NONE_NODE || int(nid) >= len(a.nodes) { return }
+    let kind = a.nodes[int(nid)].tagOrKind
+    if kind == dom.TAG_TEMPLATE { return }
+    if kind == dom.TAG_SCRIPT {
+        if a.getAttrByName(nid, "nomodule").isSome() { return }
+        var isMod = false
+        var isImportMap = false
+        var runIt = true
+        match a.getAttrByName(nid, "type") {
+            Some(tp) {
+                let tl = strings.toLowerAscii(&strings.trim(&tp))
+                if tl == "importmap" {
+                    isImportMap = true
+                } else if tl == "module" {
+                    isMod = true
+                } else if len(tl) > 0 && tl != "text/javascript" && tl != "application/javascript" &&
+                          tl != "application/ecmascript" && tl != "text/ecmascript" {
+                    runIt = false
+                }
+            }
+            None {}
+        }
+        if runIt {
+            let isDef = a.getAttrByName(nid, "defer").isSome()
+            match a.getAttrByName(nid, "src") {
+                Some(s) {
+                    if !isImportMap {
+                        append(mut &out, ScriptEntry{
+                            nodeId: nid, src: strings.trim(&s), inlineCode: "",
+                            isModule: isMod, isDefer: isDef, isImportMap: false
+                        })
+                    }
+                }
+                None {
+                    let code = a.textContent(nid)
+                    if len(strings.trim(&code)) > 0 {
+                        append(mut &out, ScriptEntry{
+                            nodeId: nid, src: "", inlineCode: code,
+                            isModule: isMod, isDefer: isDef, isImportMap: isImportMap
+                        })
+                    }
+                }
+            }
+        }
+        return
+    }
+    var c = a.nodes[int(nid)].firstChild
+    while c != dom.NONE_NODE {
+        collectScriptsRec(a, c, mut &out)
+        c = a.nodes[int(c)].nextSibling
+    }
+}
+
+fn findBodyNode(a: &dom.DomArena, nid: u32): u32 {
+    if nid == dom.NONE_NODE || int(nid) >= len(a.nodes) { return dom.NONE_NODE }
+    if a.nodes[int(nid)].tagOrKind == dom.TAG_BODY { return nid }
+    var c = a.nodes[int(nid)].firstChild
+    while c != dom.NONE_NODE {
+        let r = findBodyNode(a, c)
+        if r != dom.NONE_NODE { return r }
+        c = a.nodes[int(c)].nextSibling
+    }
+    return dom.NONE_NODE
+}
+
+// ================================================================ Harness JS Shims
+
+// Minimal Speedometer runner environment wiring (event init option forwarding + WheelEvent + elementFromPoint + screenX/Y).
+// Does NOT stub framework APIs so missing browser/DOM features surface honestly!
+fn runnerEnvShimJs(): str {
+    return `
+(function() {
+    var g = globalThis;
+    if (typeof g.window === 'undefined') g.window = g;
+    if (typeof g.self === 'undefined') g.self = g;
+    if (typeof g.screenX === 'undefined') g.screenX = 0;
+    if (typeof g.screenY === 'undefined') g.screenY = 0;
+    if (typeof g.devicePixelRatio === 'undefined') g.devicePixelRatio = 1;
+
+    // Copy standard EventInit subclass fields (key, keyCode, which, clientX/Y, deltaY, etc.) onto native Event host object.
+    function wrapEventCtor(name, BaseCtor, defaults) {
+        var Orig = g[name] || BaseCtor;
+        if (!Orig) return;
+        var Wrapped = function(type, init) {
+            var ev = new Orig(type, init);
+            if (defaults) {
+                for (var dk in defaults) {
+                    if (ev[dk] === undefined) ev[dk] = defaults[dk];
+                }
+            }
+            if (init && typeof init === 'object') {
+                for (var k in init) {
+                    if (k === 'bubbles' || k === 'cancelable' || k === 'composed' || k === 'detail' || k === 'data' || k === 'relatedTarget') continue;
+                    try { ev[k] = init[k]; } catch (e) {}
+                }
+            }
+            return ev;
+        };
+        Wrapped.prototype = Orig.prototype;
+        g[name] = Wrapped;
+    }
+
+    var NativeEvent = g.Event;
+    wrapEventCtor('KeyboardEvent', NativeEvent, { key: '', code: '', keyCode: 0, which: 0, charCode: 0, ctrlKey: false, shiftKey: false, altKey: false, metaKey: false, repeat: false });
+    wrapEventCtor('MouseEvent', NativeEvent, { clientX: 0, clientY: 0, screenX: 0, screenY: 0, pageX: 0, pageY: 0, button: 0, buttons: 0, ctrlKey: false, shiftKey: false, altKey: false, metaKey: false });
+    wrapEventCtor('PointerEvent', g.MouseEvent || NativeEvent, { pointerId: 1, pointerType: 'mouse', isPrimary: true, clientX: 0, clientY: 0 });
+    wrapEventCtor('WheelEvent', g.MouseEvent || NativeEvent, { deltaX: 0, deltaY: 0, deltaZ: 0, deltaMode: 0, delta: 0, clientX: 0, clientY: 0 });
+    wrapEventCtor('InputEvent', NativeEvent, { inputType: '', isComposing: false });
+    wrapEventCtor('FocusEvent', NativeEvent, {});
+
+    if (typeof document !== 'undefined' && typeof document.elementFromPoint !== 'function') {
+        document.elementFromPoint = function(x, y) {
+            return document.body || document.documentElement || null;
+        };
+    }
+})();
+`
+}
+
+// Faithful Page / PageElement adapter matching Speedometer 3.1 resources/benchmark-runner.mjs lines 13-212.
+fn speedometerPageAdapterJs(): str {
+    return `
+(function() {
+    function getParent(lookupStartNode, path) {
+        return path.reduce(function(root, selector) {
+            var node = root.querySelector(selector);
+            return (node && node.shadowRoot) ? node.shadowRoot : node;
+        }, lookupStartNode);
+    }
+
+    var NATIVE_OPTIONS = {
+        bubbles: true,
+        cancelable: true
+    };
+
+    function PageElement(node) {
+        this._node = node;
+    }
+    PageElement.prototype.setValue = function(value) {
+        this._node.value = value;
+    };
+    PageElement.prototype.click = function() {
+        this._node.click();
+    };
+    PageElement.prototype.focus = function() {
+        this._node.focus();
+    };
+    PageElement.prototype.getElementByMethod = function(name) {
+        return new PageElement(this._node[name]());
+    };
+    PageElement.prototype.dispatchEvent = function(eventName, options, eventType) {
+        if (options === undefined) options = NATIVE_OPTIONS;
+        if (eventType === undefined) eventType = Event;
+        if (eventName === 'submit') {
+            this._dispatchSubmitEvent();
+        } else {
+            this._node.dispatchEvent(new eventType(eventName, options));
+        }
+    };
+    PageElement.prototype._dispatchSubmitEvent = function() {
+        var submitEvent = document.createEvent('Event');
+        submitEvent.initEvent('submit', true, true);
+        this._node.dispatchEvent(submitEvent);
+    };
+    PageElement.prototype.enter = function(type, options) {
+        var ENTER_KEY_CODE = 13;
+        return this.dispatchKeyEvent(type, ENTER_KEY_CODE, 'Enter', options);
+    };
+    PageElement.prototype.dispatchKeyEvent = function(type, keyCode, key, options) {
+        var eventOptions = { bubbles: true, cancelable: true, keyCode: keyCode, which: keyCode, key: key };
+        if (options !== undefined) eventOptions = Object.assign(eventOptions, options);
+        var event = new KeyboardEvent(type, eventOptions);
+        this._node.dispatchEvent(event);
+    };
+    PageElement.prototype.dispatchMouseEvent = function(type, offsetX, offsetY, options) {
+        var boundingRect = this._node.getBoundingClientRect();
+        var clientX = offsetX + (boundingRect.x || 0);
+        var clientY = offsetY + (boundingRect.y || 0);
+        var contentWindow = (this._node.ownerDocument && this._node.ownerDocument.defaultView) ? this._node.ownerDocument.defaultView : window;
+        var screenX = clientX + (contentWindow.screenX || 0);
+        var screenY = clientY + (contentWindow.screenY || 0);
+        var eventOptions = { bubbles: true, cancelable: true, clientX: clientX, clientY: clientY, screenX: screenX, screenY: screenY };
+        if (options !== undefined) eventOptions = Object.assign(eventOptions, options);
+        var MouseCtor = contentWindow.MouseEvent || MouseEvent;
+        var event = new MouseCtor(type, eventOptions);
+        this._node.dispatchEvent(event);
+    };
+    PageElement.prototype.querySelectorInShadowRoot = function(selector, path) {
+        if (path === undefined) path = [];
+        var lookupStartNode = this._node.shadowRoot ? this._node.shadowRoot : this._node;
+        var element = getParent(lookupStartNode, path).querySelector(selector);
+        if (element === null) return null;
+        return new PageElement(element);
+    };
+    PageElement.prototype.querySelector = function(selector) {
+        var element = this._node.querySelector(selector);
+        if (element === null) return null;
+        return new PageElement(element);
+    };
+
+    function Page(frame) {
+        this._frame = frame;
+    }
+    Page.prototype.layout = function() {
+        var body = this._frame.contentDocument.body.getBoundingClientRect();
+        this.layout.e = document.elementFromPoint((body.width / 2) | 0, (body.height / 2) | 0);
+    };
+    Page.prototype.waitForElement = function(selector) {
+        var self = this;
+        return new Promise(function(resolve) {
+            var resolveIfReady = function() {
+                var element = self.querySelector(selector);
+                var callback = resolveIfReady;
+                if (element) callback = function() { resolve(element); };
+                window.requestAnimationFrame(callback);
+            };
+            resolveIfReady();
+        });
+    };
+    Page.prototype.querySelector = function(selector, path) {
+        if (path === undefined) path = [];
+        var lookupStartNode = this._frame.contentDocument;
+        var element = getParent(lookupStartNode, path).querySelector(selector);
+        if (element === null) return null;
+        return this._wrapElement(element);
+    };
+    Page.prototype.querySelectorAll = function(selector, path) {
+        if (path === undefined) path = [];
+        var lookupStartNode = this._frame.contentDocument;
+        var elements = Array.from(getParent(lookupStartNode, path).querySelectorAll(selector));
+        for (var i = 0; i < elements.length; i++) elements[i] = this._wrapElement(elements[i]);
+        return elements;
+    };
+    Page.prototype.getElementById = function(id) {
+        var element = this._frame.contentDocument.getElementById(id);
+        if (element === null) return null;
+        return this._wrapElement(element);
+    };
+    Page.prototype.call = function(functionName) {
+        this._frame.contentWindow[functionName]();
+        return null;
+    };
+    Page.prototype.callAsync = function(functionName) {
+        var fw = this._frame.contentWindow;
+        setTimeout(function() { fw[functionName](); }, 0);
+    };
+    Page.prototype.callToGetElement = function(functionName) {
+        return this._wrapElement(this._frame.contentWindow[functionName]());
+    };
+    Page.prototype._wrapElement = function(element) {
+        return new PageElement(element);
+    };
+
+    globalThis.__s3Page = new Page({ contentDocument: document, contentWindow: window });
+})();
+`
+}
+
+// ================================================================ Cascade + Layout + Paint Frame
+
+type FrameStats = value record {
+    layoutBoxes: int
+    wireBytes: int
+    canvasCmdBytes: int
+}
+
+fn runCascadeLayoutAndPaint(
+    rt: mut &web_api.WebRuntime,
+    docId: u32,
+    extSheets: &[css.Stylesheet],
+    ui: mut &lexui.Ui,
+    pState: mut &paint.PaintState,
+    doPaint: bool
+): FrameStats {
+    var sheets: []css.Stylesheet = withCapacity(len(extSheets) + 4)
+    for i in 0..len(extSheets) {
+        append(mut &sheets, extSheets[i].clone())
+    }
+    collectInlineStylesRec(rt.arena(), docId, mut &sheets)
+    rt.arenaMut().propagateBloom(docId)
+    let env = cas.MediaEnv{viewportW: VIEWPORT_W, viewportH: VIEWPORT_H, darkMode: false}
+    let styles = cas.computeStyles(rt.arenaMut(), &sheets, env)
+    let tree = layout.computeLayout(rt.arenaMut(), &styles, VIEWPORT_W, VIEWPORT_H)
+    let boxCount = len(tree.boxes)
+
+    var wireBytesLen = 0
+    var canvasBytes = 0
+    if doPaint {
+        let cNodes = rt.canvasNodeIds()
+        for ci in 0..len(cNodes) {
+            let cmds = rt.canvasCommands(cNodes[ci])
+            if len(cmds) > 0 {
+                canvasBytes += len(cmds)
+                pState.setCanvasCmds(cNodes[ci], &cmds)
+            }
+        }
+        ui.beginFrame()
+        let _pStats = paint.paintViewport(mut &ui, rt.arena(), &styles, &tree, mut &pState, 0.0f, 200.0f)
+        let _committed = ui.commitFrame()
+        let wireBytes = ui.takeDownstreamBytes()
+        wireBytesLen = len(wireBytes)
+    }
+
+    rt.setStyleTable(styles)
+    rt.setLayoutTree(tree)
+    return FrameStats{layoutBoxes: boxCount, wireBytes: wireBytesLen, canvasCmdBytes: canvasBytes}
+}
+
+// ================================================================ Honesty Verification
+
+fn checkStepHonesty(
+    rt: mut &web_api.WebRuntime,
+    spec: &SuiteSpec,
+    stepIdx: int,
+    stepName: &str,
+    domBeforeStep: int,
+    domAfterStep: int,
+    frameStats: &FrameStats
+): Result[str, str] {
+    if spec.category == "todomvc" {
+        if stepIdx == 0 {
+            let r = rt.evalStr("document.querySelectorAll('.toggle').length")
+            let cnt = match r { Ok(v) { int(rt.vm.toNumber(v)) } Err(e) { return Err("verify error: " + e) } }
+            if cnt != 100 { return Err("honesty check failed: expected 100 .toggle items after Adding100Items, got " + intToStr(cnt)) }
+            return Ok("added=100")
+        }
+        if stepIdx == 1 {
+            let r = rt.evalStr(`
+                (function() {
+                    var t = document.querySelectorAll('.toggle');
+                    var c = 0;
+                    for (var i = 0; i < t.length; i++) { if (t[i].checked) c++; }
+                    return c;
+                })()
+            `)
+            let cnt = match r { Ok(v) { int(rt.vm.toNumber(v)) } Err(e) { return Err("verify error: " + e) } }
+            if cnt != 100 { return Err("honesty check failed: expected 100 checked .toggle items after CompletingAllItems, got " + intToStr(cnt)) }
+            return Ok("completed=100")
+        }
+        if stepIdx == 2 {
+            let r = rt.evalStr("document.querySelectorAll('.toggle').length")
+            let cnt = match r { Ok(v) { int(rt.vm.toNumber(v)) } Err(e) { return Err("verify error: " + e) } }
+            if cnt != 0 { return Err("honesty check failed: expected 0 .toggle items after DeletingAllItems, got " + intToStr(cnt)) }
+            return Ok("deleted=100")
+        }
+    }
+    if spec.category == "todomvc-shadow" || spec.category == "todomvc-shadow-lit" {
+        let toggleSel = if spec.category == "todomvc-shadow" { ".toggle-todo-input" } else { ".toggle" }
+        if stepIdx == 0 {
+            let r = rt.evalStr("__s3Page.querySelectorAll('todo-item', ['todo-app', 'todo-list']).length")
+            let cnt = match r { Ok(v) { int(rt.vm.toNumber(v)) } Err(e) { return Err("verify error: " + e) } }
+            if cnt != 100 { return Err("honesty check failed: expected 100 todo-item elements after Adding100Items, got " + intToStr(cnt)) }
+            return Ok("added=100")
+        }
+        if stepIdx == 1 {
+            let js = `
+                (function() {
+                    var items = __s3Page.querySelectorAll('todo-item', ['todo-app', 'todo-list']);
+                    var c = 0;
+                    for (var i = 0; i < items.length; i++) {
+                        var t = items[i].querySelectorInShadowRoot('` + toggleSel + `');
+                        if (t && t._node && t._node.checked) c++;
+                    }
+                    return c;
+                })()
+            `
+            let r = rt.evalStr(&js)
+            let cnt = match r { Ok(v) { int(rt.vm.toNumber(v)) } Err(e) { return Err("verify error: " + e) } }
+            if cnt != 100 { return Err("honesty check failed: expected 100 checked shadow todo items, got " + intToStr(cnt)) }
+            return Ok("completed=100")
+        }
+        if stepIdx == 2 {
+            let r = rt.evalStr("__s3Page.querySelectorAll('todo-item', ['todo-app', 'todo-list']).length")
+            let cnt = match r { Ok(v) { int(rt.vm.toNumber(v)) } Err(e) { return Err("verify error: " + e) } }
+            if cnt != 0 { return Err("honesty check failed: expected 0 todo-item elements after DeletingAllItems, got " + intToStr(cnt)) }
+            return Ok("deleted=100")
+        }
+    }
+    if spec.category == "editor" {
+        if stepIdx == 0 && domAfterStep <= domBeforeStep {
+            return Err("honesty check failed: editor DOM did not grow on " + stepName.clone() + " (" + intToStr(domBeforeStep) + " -> " + intToStr(domAfterStep) + ")")
+        }
+        return Ok("dom=" + intToStr(domBeforeStep) + "->" + intToStr(domAfterStep))
+    }
+    if spec.category == "chart-svg" {
+        let r = rt.evalStr("document.querySelectorAll('svg').length")
+        let cnt = match r { Ok(v) { int(rt.vm.toNumber(v)) } Err(_) { 0 } }
+        if cnt <= 0 { return Err("honesty check failed: expected >=1 <svg> after " + stepName.clone() + ", got 0") }
+        return Ok("svgs=" + intToStr(cnt))
+    }
+    if spec.category == "chart-canvas" {
+        if frameStats.canvasCmdBytes <= 0 {
+            return Err("honesty check failed: expected >0 Canvas 2D draw command bytes on " + stepName.clone() + ", got 0")
+        }
+        return Ok("canvasBytes=" + intToStr(frameStats.canvasCmdBytes))
+    }
+    if spec.category == "stockcharts" {
+        let r = rt.evalStr("document.querySelectorAll('svg').length")
+        let cnt = match r { Ok(v) { int(rt.vm.toNumber(v)) } Err(_) { 0 } }
+        if cnt <= 0 { return Err("honesty check failed: expected >=1 <svg> on " + stepName.clone()) }
+        return Ok("svgs=" + intToStr(cnt))
+    }
+    if spec.category == "newssite" {
+        let r = rt.evalStr("document.querySelector('#navbar-dropdown-toggle') ? 1 : 0")
+        let ok = match r { Ok(v) { int(rt.vm.toNumber(v)) } Err(_) { 0 } }
+        if ok == 0 { return Err("honesty check failed: #navbar-dropdown-toggle missing after " + stepName.clone()) }
+        return Ok("nav_ok")
+    }
+    if spec.category == "perf-dashboard" {
+        return Ok("dom=" + intToStr(domAfterStep) + ",canvas=" + intToStr(frameStats.canvasCmdBytes))
+    }
+    return Ok("ok")
+}
+
+fn firstConsoleHint(rt: &web_api.WebRuntime): str {
+    let logs = rt.consoleLog()
+    for i in 0..len(logs) {
+        let s = strings.trim(&logs[i])
+        if len(s) > 0 { return " [console: " + truncateStr(&s, 140) + "]" }
+    }
+    return ""
+}
+
+// ================================================================ Single Suite Execution
+
+fn runSuiteOnce(s3Dir: &str, spec: &SuiteSpec): IterOutcome {
+    var out = IterOutcome{
+        suiteName: spec.name.clone(),
+        passed: false,
+        status: "FAIL",
+        syncMs: 0.0f,
+        asyncMs: 0.0f,
+        totalMs: 0.0f,
+        domNodesInit: 0,
+        domNodesPeak: 0,
+        domNodesEnd: 0,
+        layoutBoxesEnd: 0,
+        wireBytesEnd: 0,
+        scriptsRun: 0,
+        verifyDetail: "",
+        errorMsg: "",
+        steps: []
+    }
+
+    let rootDir = fs.clean(s3Dir)
+    gS3RootDir = rootDir.clone()
+    let htmlRelPath = suiteHtmlRelPath(&spec.url)
+    let htmlDiskPath = fs.join(&rootDir, &htmlRelPath)
+    if !fs.isFile(&htmlDiskPath) {
+        out.errorMsg = "missing HTML file: " + htmlDiskPath
+        return out
+    }
+
+    var htmlStr = ""
+    match io.read(&htmlDiskPath) {
+        Ok(s) { htmlStr = s }
+        Err(e) {
+            out.errorMsg = "read HTML failed: " + e.toStr()
+            return out
+        }
+    }
+
+    let pageUrl = ORIGIN_URL + "/resources/" + spec.url.clone()
+    let rtRes = web_api.newWebRuntime(&pageUrl)
+    if rtRes.isErr() {
+        out.errorMsg = "newWebRuntime failed: " + rtRes.unwrapErr()
+        return out
+    }
+    var rt = rtRes.unwrap()
+    rt.vm.maxOpsPerTurn = DEFAULT_MAX_OPS
+    rt.vm.turnDeadlineNs = DEFAULT_TURN_DEADLINE_NS
+    rt.vm.maxHeapBytes = DEFAULT_MAX_HEAP_BYTES
+    rt.vm.setModuleLoader(s3ModuleLoader)
+
+    if spec.name == "Perf-Dashboard" {
+        preloadPerfDashboardWarc(mut &rt, &rootDir)
+    }
+
+    let pr = rt.loadHtmlStr(&htmlStr, &pageUrl)
+    let docId = pr.docId
+    rt.setViewportScroll(VIEWPORT_W, VIEWPORT_H, 0.0f, 0.0f)
+
+    // Collect external <link rel="stylesheet"> sheets once and cache for the suite
+    var extSheets: []css.Stylesheet = []
+    collectExternalStylesheetsRec(rt.arena(), docId, &rootDir, &htmlRelPath, mut &extSheets)
+    rt.setExternalSheets(extSheets.clone())
+
+    var ui = lexui.newHeadless()
+    var pState = paint.newPaintState()
+
+    // Initial CSS cascade + layout (800x600)
+    let _initFs = runCascadeLayoutAndPaint(mut &rt, docId, &extSheets, mut &ui, mut &pState, false)
+
+    // Inject minimal runner environment shims (event option forwarding, WheelEvent, screenX/Y, elementFromPoint)
+    match rt.evalStr(&runnerEnvShimJs()) {
+        Ok(_) {}
+        Err(e) {
+            out.errorMsg = "runnerEnvShimJs failed: " + e
+            return out
+        }
+    }
+
+    // Collect scripts in document order BEFORE execution
+    var allScripts: []ScriptEntry = []
+    collectScriptsRec(rt.arena(), docId, mut &allScripts)
+
+    // Pass 0: importmaps
+    for si in 0..len(allScripts) {
+        if allScripts[si].isImportMap {
+            let _im = rt.registerImportMap(&allScripts[si].inlineCode, &pageUrl)
+        }
+    }
+
+    // Pass 1: Classic non-deferred scripts; Pass 2: Deferred classic & ES module scripts (per HTML5 spec)
+    var firstScriptErr = ""
+    for pass in 0..2 {
+        for si in 0..len(allScripts) {
+            let sc = &allScripts[si]
+            if sc.isImportMap { continue }
+            let isDeferredOrMod = sc.isModule || sc.isDefer
+            if pass == 0 && isDeferredOrMod { continue }
+            if pass == 1 && !isDeferredOrMod { continue }
+
+            var codeStr = ""
+            var scUrl = pageUrl.clone()
+            var isExternal = false
+            if len(sc.src) > 0 {
+                let sp = resolveDiskPath(&rootDir, &htmlRelPath, &sc.src)
+                if len(sp) == 0 || !fs.isFile(&sp) {
+                    if len(firstScriptErr) == 0 { firstScriptErr = "missing external script: " + sc.src.clone() }
+                    continue
+                }
+                match io.read(&sp) {
+                    Ok(txt) { codeStr = txt }
+                    Err(e) {
+                        if len(firstScriptErr) == 0 { firstScriptErr = "read script(" + sc.src.clone() + "): " + e.toStr() }
+                        continue
+                    }
+                }
+                scUrl = resolveHttpUrl(&htmlRelPath, &sc.src)
+                isExternal = true
+            } else {
+                codeStr = sc.inlineCode.clone()
+            }
+
+            let bs = strToBytes(&codeStr)
+            var evalRes: Result[js_value.JsVal, str] = Err("uninit")
+            if sc.isModule {
+                rt.setCurrentScript(dom.NONE_NODE)
+                evalRes = rt.evalModule(&bs, u16(0), false, &scUrl, isExternal)
+            } else {
+                rt.setCurrentScript(sc.nodeId)
+                evalRes = rt.evalScript(&bs, u16(0), false)
+                rt.setCurrentScript(dom.NONE_NODE)
+            }
+            match evalRes {
+                Ok(_) { out.scriptsRun += 1 }
+                Err(e) {
+                    let label = if len(sc.src) > 0 { sc.src.clone() } else { "<inline>" }
+                    if len(firstScriptErr) == 0 { firstScriptErr = "script(" + label + "): " + e }
+                }
+            }
+            match rt.drainMicrotasks() {
+                Ok(_) {}
+                Err(e) { if len(firstScriptErr) == 0 { firstScriptErr = "microtask: " + e } }
+            }
+            match rt.flushObservers() {
+                Ok(_) {}
+                Err(e) { if len(firstScriptErr) == 0 { firstScriptErr = "observer: " + e } }
+            }
+        }
+    }
+
+    if len(firstScriptErr) > 0 {
+        out.errorMsg = firstScriptErr
+        return out
+    }
+
+    // Fire DOMContentLoaded & load events
+    match rt.dispatchSimpleEvent(dom.NONE_NODE, "DOMContentLoaded", true) {
+        Ok(_) {}
+        Err(e) { out.errorMsg = "DOMContentLoaded: " + e; return out }
+    }
+    let bodyId = findBodyNode(rt.arena(), docId)
+    if bodyId != dom.NONE_NODE {
+        match rt.arena().getAttrByName(bodyId, "onload") {
+            Some(ol) {
+                let olTrim = strings.trim(&ol)
+                if len(olTrim) > 0 {
+                    match rt.evalStr(&olTrim) {
+                        Ok(_) {}
+                        Err(e) { out.errorMsg = "body.onload: " + e; return out }
+                    }
+                }
+            }
+            None {}
+        }
+    }
+    match rt.evalStr("if (typeof window.onload === 'function') { window.onload(new Event('load')); }") {
+        Ok(_) {}
+        Err(e) { out.errorMsg = "window.onload: " + e; return out }
+    }
+    match rt.dispatchSimpleEvent(dom.NONE_NODE, "load", false) {
+        Ok(_) {}
+        Err(e) { out.errorMsg = "load event: " + e; return out }
+    }
+    let _dmLoad = rt.drainMicrotasks()
+    let _foLoad = rt.flushObservers()
+
+    var virtualNowMs = 0
+    // Pump initial boot timers/rAF briefly
+    for _bt in 0..4 {
+        let _tk = rt.tickTimers(virtualNowMs)
+        let _dm = rt.drainMicrotasks()
+        let _fo = rt.flushObservers()
+        virtualNowMs += 16
+    }
+
+    // Re-collect external sheets in case scripts dynamically added <link rel="stylesheet">
+    extSheets = []
+    collectExternalStylesheetsRec(rt.arena(), docId, &rootDir, &htmlRelPath, mut &extSheets)
+    rt.setExternalSheets(extSheets.clone())
+    let _postLoadFs = runCascadeLayoutAndPaint(mut &rt, docId, &extSheets, mut &ui, mut &pState, false)
+
+    // Load Speedometer 3.1's OWN unmodified resources/tests.mjs (imports ./translations.mjs & synthetic ./benchmark-runner.mjs)
+    let testsMjsPath = fs.join(&rootDir, "resources/tests.mjs")
+    var testsMjsSrc = ""
+    match io.read(&testsMjsPath) {
+        Ok(s) { testsMjsSrc = s }
+        Err(e) { out.errorMsg = "read resources/tests.mjs failed: " + e.toStr(); return out }
+    }
+    let testsMjsUrl = ORIGIN_URL + "/resources/tests.mjs"
+    let testsBs = strToBytes(&testsMjsSrc)
+    match rt.evalModule(&testsBs, u16(0), false, &testsMjsUrl, true) {
+        Ok(_) {}
+        Err(e) { out.errorMsg = "load resources/tests.mjs failed: " + e; return out }
+    }
+
+    // Install faithful Page / PageElement adapter and select suite
+    match rt.evalStr(&speedometerPageAdapterJs()) {
+        Ok(_) {}
+        Err(e) { out.errorMsg = "install Page adapter failed: " + e; return out }
+    }
+
+    let selectJs = "globalThis.__s3Suite = globalThis.Suites.find(function(s) { return s.name === '" + spec.name.clone() + "'; }); globalThis.__s3Suite ? globalThis.__s3Suite.tests.length : -1;"
+    var stepCount = 0
+    match rt.evalStr(&selectJs) {
+        Ok(v) { stepCount = int(rt.vm.toNumber(v)) }
+        Err(e) { out.errorMsg = "select suite failed: " + e; return out }
+    }
+    if stepCount <= 0 {
+        out.errorMsg = "suite not found in tests.mjs: " + spec.name.clone()
+        return out
+    }
+
+    // Run await suite.prepare(page)
+    let prepKickJs = `
+        globalThis.__s3PrepState = 'pending';
+        globalThis.__s3PrepErr = '';
+        Promise.resolve().then(function() {
+            return globalThis.__s3Suite.prepare(globalThis.__s3Page);
+        }).then(
+            function() { globalThis.__s3PrepState = 'done'; },
+            function(e) {
+                globalThis.__s3PrepState = 'error';
+                globalThis.__s3PrepErr = (e && e.name ? e.name + ': ' : '') + (e && e.message ? e.message : String(e));
+            }
+        );
+    `
+    match rt.evalStr(&prepKickJs) {
+        Ok(_) {}
+        Err(e) { out.errorMsg = "prepare kick failed: " + e; return out }
+    }
+
+    let prepStartNs = time.monotonicNs()
+    var prepState = "pending"
+    var prepErr = ""
+    var prepTicks = 0
+    while prepState == "pending" && prepTicks < 200 {
+        if (time.monotonicNs() - prepStartNs) > 8000000000 { break }
+        match rt.drainMicrotasks() {
+            Ok(_) {}
+            Err(e) { prepState = "error"; prepErr = "prepare microtask: " + e; break }
+        }
+        let _foP = rt.flushObservers()
+        let g = rt.vm.globalObjIdx
+        prepState = rt.vm.valToStr(rt.vm.heap.getProp(g, rt.vm.heap.internProp("__s3PrepState")))
+        if prepState != "pending" { break }
+        virtualNowMs += 16
+        match rt.tickTimers(virtualNowMs) {
+            Ok(_) {}
+            Err(e) { prepState = "error"; prepErr = "prepare timer: " + e; break }
+        }
+        match rt.drainMicrotasks() {
+            Ok(_) {}
+            Err(e) { prepState = "error"; prepErr = "prepare microtask2: " + e; break }
+        }
+        let _foP2 = rt.flushObservers()
+        prepState = rt.vm.valToStr(rt.vm.heap.getProp(g, rt.vm.heap.internProp("__s3PrepState")))
+        prepTicks += 1
+    }
+
+    if prepState == "error" {
+        if len(prepErr) == 0 {
+            let g = rt.vm.globalObjIdx
+            prepErr = rt.vm.valToStr(rt.vm.heap.getProp(g, rt.vm.heap.internProp("__s3PrepErr")))
+        }
+        out.errorMsg = "prepare() threw: " + prepErr
+        return out
+    }
+    if prepState != "done" {
+        out.errorMsg = "prepare() did not settle after " + intToStr(prepTicks) + " ticks (element/app not ready)" + firstConsoleHint(&rt)
+        return out
+    }
+
+    // Baseline cascade + layout + paint after prepare()
+    let _preStepFs = runCascadeLayoutAndPaint(mut &rt, docId, &extSheets, mut &ui, mut &pState, true)
+    out.domNodesInit = rt.arena().nodeCount()
+    out.domNodesPeak = out.domNodesInit
+
+    // Execute every step in suite.tests
+    var verifyParts: []str = []
+    for si in 0..stepCount {
+        let stepNameVal = rt.evalStr("globalThis.__s3Suite.tests[" + intToStr(si) + "].name")
+        let stepName = match stepNameVal { Ok(v) { rt.vm.valToStr(v) } Err(_) { "Step" + intToStr(si) } }
+        let domBeforeStep = rt.arena().nodeCount()
+
+        // ---- SYNC PHASE ----
+        let syncJs = "globalThis.__s3Suite.tests[" + intToStr(si) + "].run(globalThis.__s3Page);"
+        let t0 = time.monotonicNs()
+        match rt.evalStr(&syncJs) {
+            Ok(_) {}
+            Err(e) {
+                out.errorMsg = "step " + stepName + " (sync): " + e
+                paint.purgePaintCaches(mut &ui, mut &pState)
+                return out
+            }
+        }
+        let t1 = time.monotonicNs()
+        let syncMs = float(t1 - t0) / 1000000.0f
+
+        // ---- ASYNC PHASE (microtasks + timers + rAF + real full CSS cascade + layout + LexUI display-list emit) ----
+        let t2 = time.monotonicNs()
+        match rt.drainMicrotasks() {
+            Ok(_) {}
+            Err(e) {
+                out.errorMsg = "step " + stepName + " (async microtask): " + e
+                paint.purgePaintCaches(mut &ui, mut &pState)
+                return out
+            }
+        }
+        match rt.flushObservers() {
+            Ok(_) {}
+            Err(e) {
+                out.errorMsg = "step " + stepName + " (async observer): " + e
+                paint.purgePaintCaches(mut &ui, mut &pState)
+                return out
+            }
+        }
+        // Pump 0ms timers & rAF callbacks (bounded to avoid infinite animation loops)
+        for _tick in 0..4 {
+            virtualNowMs += 16
+            match rt.tickTimers(virtualNowMs) {
+                Ok(fired) {
+                    let _dm = rt.drainMicrotasks()
+                    let _fo = rt.flushObservers()
+                    if fired == 0 { break }
+                }
+                Err(e) {
+                    out.errorMsg = "step " + stepName + " (async timer/rAF): " + e
+                    paint.purgePaintCaches(mut &ui, mut &pState)
+                    return out
+                }
+            }
+        }
+        let fs = runCascadeLayoutAndPaint(mut &rt, docId, &extSheets, mut &ui, mut &pState, true)
+        // Mirror Speedometer benchmark-runner.mjs measureAsync forced layout read
+        let _h = rt.evalStr("window._unusedHeightValue = document.body ? document.body.getBoundingClientRect().height : 0;")
+        let t3 = time.monotonicNs()
+        let asyncMs = float(t3 - t2) / 1000000.0f
+
+        let stepTotal = syncMs + asyncMs
+        let domAfterStep = rt.arena().nodeCount()
+        if domAfterStep > out.domNodesPeak { out.domNodesPeak = domAfterStep }
+        out.domNodesEnd = domAfterStep
+        out.layoutBoxesEnd = fs.layoutBoxes
+        out.wireBytesEnd = fs.wireBytes
+
+        append(mut &out.steps, StepMetrics{
+            name: stepName.clone(),
+            syncMs: syncMs,
+            asyncMs: asyncMs,
+            totalMs: stepTotal,
+            domNodes: domAfterStep,
+            layoutBoxes: fs.layoutBoxes,
+            wireBytes: fs.wireBytes
+        })
+        out.syncMs += syncMs
+        out.asyncMs += asyncMs
+        out.totalMs += stepTotal
+
+        // Honesty check for this step
+        match checkStepHonesty(mut &rt, spec, si, &stepName, domBeforeStep, domAfterStep, &fs) {
+            Ok(vTag) { append(mut &verifyParts, vTag) }
+            Err(vErr) {
+                out.errorMsg = vErr + firstConsoleHint(&rt)
+                paint.purgePaintCaches(mut &ui, mut &pState)
+                return out
+            }
+        }
+    }
+
+    paint.purgePaintCaches(mut &ui, mut &pState)
+
+    if out.totalMs <= 0.0f {
+        out.errorMsg = "invalid 0-time total"
+        return out
+    }
+    if out.layoutBoxesEnd <= 0 || out.wireBytesEnd <= 0 {
+        out.errorMsg = "honesty check failed: zero layout boxes or empty display list"
+        return out
+    }
+
+    var vJoin = ""
+    for i in 0..len(verifyParts) {
+        if i > 0 { vJoin = vJoin + "," }
+        vJoin = vJoin + verifyParts[i]
+    }
+    out.verifyDetail = vJoin
+    out.passed = true
+    out.status = "PASS"
+    return out
+}
+
+// ================================================================ Worker TSV Serialization
+
+fn writeWorkerTsv(outPath: &str, o: &IterOutcome) {
+    var buf = ""
+    let passStr = if o.passed { "1" } else { "0" }
+    buf = buf + "SUMMARY\t" + sanitizeTsv(&o.suiteName) + "\t" + passStr + "\t" + sanitizeTsv(&o.status) +
+          "\t" + math.fixed(o.syncMs, 4) + "\t" + math.fixed(o.asyncMs, 4) + "\t" + math.fixed(o.totalMs, 4) +
+          "\t" + intToStr(o.domNodesInit) + "\t" + intToStr(o.domNodesPeak) + "\t" + intToStr(o.domNodesEnd) +
+          "\t" + intToStr(o.layoutBoxesEnd) + "\t" + intToStr(o.wireBytesEnd) + "\t" + intToStr(o.scriptsRun) +
+          "\t" + sanitizeTsv(&o.verifyDetail) + "\t" + sanitizeTsv(&o.errorMsg) + "\n"
+    for i in 0..len(o.steps) {
+        let st = &o.steps[i]
+        buf = buf + "STEP\t" + sanitizeTsv(&st.name) + "\t" + math.fixed(st.syncMs, 4) +
+              "\t" + math.fixed(st.asyncMs, 4) + "\t" + math.fixed(st.totalMs, 4) +
+              "\t" + intToStr(st.domNodes) + "\t" + intToStr(st.layoutBoxes) + "\t" + intToStr(st.wireBytes) + "\n"
+    }
+    let _w = io.write(outPath, &buf)
+}
+
+fn parseWorkerTsv(tsv: &str, suiteName: &str): Option[IterOutcome] {
+    let lines = io.splitLines(tsv)
+    var found = false
+    var out = IterOutcome{
+        suiteName: suiteName.clone(),
+        passed: false,
+        status: "FAIL",
+        syncMs: 0.0f,
+        asyncMs: 0.0f,
+        totalMs: 0.0f,
+        domNodesInit: 0,
+        domNodesPeak: 0,
+        domNodesEnd: 0,
+        layoutBoxesEnd: 0,
+        wireBytesEnd: 0,
+        scriptsRun: 0,
+        verifyDetail: "",
+        errorMsg: "",
+        steps: []
+    }
+    for i in 0..len(lines) {
+        let ln = &lines[i]
+        if len(ln) == 0 { continue }
+        if strings.startsWith(ln, "SUMMARY\t") {
+            let p = strings.splitN(ln, "\t", 15)
+            if len(p) >= 14 {
+                out.passed = p[2] == "1"
+                out.status = p[3].clone()
+                out.syncMs = parseFloatOr(&p[4], 0.0f)
+                out.asyncMs = parseFloatOr(&p[5], 0.0f)
+                out.totalMs = parseFloatOr(&p[6], 0.0f)
+                out.domNodesInit = parseIntOr(&p[7], 0)
+                out.domNodesPeak = parseIntOr(&p[8], 0)
+                out.domNodesEnd = parseIntOr(&p[9], 0)
+                out.layoutBoxesEnd = parseIntOr(&p[10], 0)
+                out.wireBytesEnd = parseIntOr(&p[11], 0)
+                out.scriptsRun = parseIntOr(&p[12], 0)
+                out.verifyDetail = p[13].clone()
+                out.errorMsg = if len(p) >= 15 { p[14].clone() } else { "" }
+                found = true
+            }
+        } else if strings.startsWith(ln, "STEP\t") {
+            let p = strings.splitN(ln, "\t", 8)
+            if len(p) >= 8 {
+                append(mut &out.steps, StepMetrics{
+                    name: p[1].clone(),
+                    syncMs: parseFloatOr(&p[2], 0.0f),
+                    asyncMs: parseFloatOr(&p[3], 0.0f),
+                    totalMs: parseFloatOr(&p[4], 0.0f),
+                    domNodes: parseIntOr(&p[5], 0),
+                    layoutBoxes: parseIntOr(&p[6], 0),
+                    wireBytes: parseIntOr(&p[7], 0)
+                })
+            }
+        }
+    }
+    return if found { Some(out) } else { None }
+}
+
+// ================================================================ Supervised Subprocess Runner
+
+fn runSuiteWorkerSupervised(
+    exePath: &str,
+    s3Dir: &str,
+    spec: &SuiteSpec,
+    iterIdx: int,
+    timeoutSec: int
+): IterOutcome {
+    let tag = intToStr(os.pid()) + "-" + intToStr(iterIdx)
+    let outPath = "/tmp/lexweb-s3-" + tag + ".tsv"
+    let errPath = "/tmp/lexweb-s3-" + tag + ".err"
+    let _rm0 = fs.remove(&outPath)
+    let _rm1 = fs.remove(&errPath)
+
+    var cmd = proc.command(exePath, [
+        "--worker",
+        "--suite", spec.name.clone(),
+        "--s3-dir", s3Dir.clone(),
+        "--out", outPath.clone()
+    ])
+    cmd.stdout = proc.Stdio.Null
+    cmd.stderr = proc.Stdio.File(errPath.clone())
+
+    let childRes = proc.start(&cmd)
+    if childRes.isErr() {
+        return runSuiteOnce(s3Dir, spec)
+    }
+    var child = childRes.unwrap()
+    let timeoutNs = timeoutSec * 1000000000
+    let deadline = time.monotonicNs() + timeoutNs
+    var exited = false
+    var exitOk = false
+    var exitDesc = "unknown"
+    var timedOut = false
+
+    while !exited {
+        match child.tryWait() {
+            Ok(optEx) {
+                match optEx {
+                    Some(ex) {
+                        exited = true
+                        exitOk = ex.ok()
+                        match ex {
+                            proc.Exit.Code(c) { exitDesc = "exit=" + intToStr(c) }
+                            proc.Exit.Signaled(sig) { exitDesc = "signal=" + intToStr(sig) }
+                        }
+                    }
+                    None {
+                        if time.monotonicNs() >= deadline {
+                            timedOut = true
+                            let _k = child.kill()
+                            let _w = child.wait(here())
+                            exited = true
+                        } else {
+                            time.sleepMs(10)
+                        }
+                    }
+                }
+            }
+            Err(_) {
+                exited = true
+            }
+        }
+    }
+
+    var stderrSnippet = ""
+    if fs.isFile(&errPath) {
+        match io.read(&errPath) {
+            Ok(s) { stderrSnippet = strings.trim(&s) }
+            Err(_) {}
+        }
+        let _rmErr = fs.remove(&errPath)
+    }
+
+    if exitOk && !timedOut && fs.isFile(&outPath) {
+        var tsv = ""
+        match io.read(&outPath) { Ok(s) { tsv = s } Err(_) {} }
+        let _rm2 = fs.remove(&outPath)
+        match parseWorkerTsv(&tsv, &spec.name) {
+            Some(o) { return o }
+            None {}
+        }
+    } else {
+        let _rm3 = fs.remove(&outPath)
+    }
+
+    var status = "CRASH"
+    var msg = ""
+    if timedOut {
+        status = "TIMEOUT"
+        msg = "exceeded per-suite timeout (" + intToStr(timeoutSec) + "s)"
+    } else {
+        msg = "worker crashed/panicked (" + exitDesc + ")"
+        if len(stderrSnippet) > 0 {
+            let nl = strings.indexOfByte(&stderrSnippet, byte(10), 0)
+            let firstLn = if nl >= 0 { strings.trim(&stderrSnippet[0..nl]) } else { stderrSnippet }
+            if len(firstLn) > 0 { msg = msg + ": " + truncateStr(&firstLn, 140) }
+        }
+    }
+    return IterOutcome{
+        suiteName: spec.name.clone(),
+        passed: false,
+        status: status,
+        syncMs: 0.0f,
+        asyncMs: 0.0f,
+        totalMs: 0.0f,
+        domNodesInit: 0,
+        domNodesPeak: 0,
+        domNodesEnd: 0,
+        layoutBoxesEnd: 0,
+        wireBytesEnd: 0,
+        scriptsRun: 0,
+        verifyDetail: "",
+        errorMsg: msg,
+        steps: []
+    }
+}
+
+fn cloneSteps(src: &[StepMetrics]): []StepMetrics {
+    var dst: []StepMetrics = withCapacity(len(src))
+    for i in 0..len(src) {
+        let s = &src[i]
+        append(mut &dst, StepMetrics{
+            name: s.name.clone(),
+            syncMs: s.syncMs,
+            asyncMs: s.asyncMs,
+            totalMs: s.totalMs,
+            domNodes: s.domNodes,
+            layoutBoxes: s.layoutBoxes,
+            wireBytes: s.wireBytes
+        })
+    }
+    return dst
+}
+
+fn runSuiteWithIters(
+    exePath: &str,
+    s3Dir: &str,
+    spec: &SuiteSpec,
+    iters: int,
+    timeoutSec: int,
+    verbose: bool
+): SuiteSummary {
+    var runs: []IterOutcome = []
+    for it in 0..iters {
+        let o = runSuiteWorkerSupervised(exePath, s3Dir, spec, it, timeoutSec)
+        if !o.passed {
+            return SuiteSummary{
+                name: spec.name.clone(),
+                category: spec.category.clone(),
+                passed: false,
+                status: o.status.clone(),
+                itersRun: it + 1,
+                syncMs: o.syncMs,
+                asyncMs: o.asyncMs,
+                totalMs: o.totalMs,
+                domNodesInit: o.domNodesInit,
+                domNodesPeak: o.domNodesPeak,
+                domNodesEnd: o.domNodesEnd,
+                layoutBoxesEnd: o.layoutBoxesEnd,
+                verifyDetail: o.verifyDetail.clone(),
+                errorMsg: o.errorMsg.clone(),
+                steps: cloneSteps(&o.steps)
+            }
+        }
+        if verbose {
+            println("    iter " + intToStr(it + 1) + "/" + intToStr(iters) +
+                    ": sync=" + math.fixed(o.syncMs, 2) + "ms  async=" + math.fixed(o.asyncMs, 2) +
+                    "ms  total=" + math.fixed(o.totalMs, 2) + "ms  dom=" +
+                    intToStr(o.domNodesInit) + "->" + intToStr(o.domNodesPeak) + "->" + intToStr(o.domNodesEnd) +
+                    "  boxes=" + intToStr(o.layoutBoxesEnd) + "  [" + o.verifyDetail + "]")
+        }
+        append(mut &runs, o)
+    }
+
+    // Pick median iteration by totalMs
+    var order: []int = []
+    for i in 0..len(runs) { append(mut &order, i) }
+    for i in 1..len(order) {
+        let key = order[i]
+        var j = i - 1
+        while j >= 0 && runs[order[j]].totalMs > runs[key].totalMs {
+            order[j + 1] = order[j]
+            j -= 1
+        }
+        order[j + 1] = key
+    }
+    let medIdx = order[len(order) / 2]
+    let m = &runs[medIdx]
+
+    return SuiteSummary{
+        name: spec.name.clone(),
+        category: spec.category.clone(),
+        passed: true,
+        status: "PASS",
+        itersRun: len(runs),
+        syncMs: m.syncMs,
+        asyncMs: m.asyncMs,
+        totalMs: m.totalMs,
+        domNodesInit: m.domNodesInit,
+        domNodesPeak: m.domNodesPeak,
+        domNodesEnd: m.domNodesEnd,
+        layoutBoxesEnd: m.layoutBoxesEnd,
+        verifyDetail: m.verifyDetail.clone(),
+        errorMsg: "",
+        steps: cloneSteps(&m.steps)
+    }
+}
+
+// ================================================================ JSON Output
+
+fn writeJsonReport(
+    path: &str,
+    summaries: &[SuiteSummary],
+    iters: int,
+    timeoutSec: int,
+    passCount: int,
+    geomeanMs: float,
+    score: float,
+    elapsedSec: float
+) {
+    var s = "{\n"
+    s = s + "  \"benchmark\": \"Speedometer 3.1\",\n"
+    s = s + "  \"engine\": \"LexWeb\",\n"
+    s = s + "  \"viewport\": \"800x600\",\n"
+    s = s + "  \"iterations\": " + intToStr(iters) + ",\n"
+    s = s + "  \"timeout_sec\": " + intToStr(timeoutSec) + ",\n"
+    s = s + "  \"suites_total\": " + intToStr(len(summaries)) + ",\n"
+    s = s + "  \"suites_passed\": " + intToStr(passCount) + ",\n"
+    s = s + "  \"geomean_ms\": " + math.fixed(geomeanMs, 3) + ",\n"
+    s = s + "  \"score\": " + math.fixed(score, 3) + ",\n"
+    s = s + "  \"elapsed_sec\": " + math.fixed(elapsedSec, 2) + ",\n"
+    s = s + "  \"suites\": [\n"
+    for ri in 0..len(summaries) {
+        let r = &summaries[ri]
+        s = s + "    {\n"
+        s = s + "      \"name\": \"" + jsonEscape(&r.name) + "\",\n"
+        s = s + "      \"category\": \"" + jsonEscape(&r.category) + "\",\n"
+        s = s + "      \"passed\": " + (if r.passed { "true" } else { "false" }) + ",\n"
+        s = s + "      \"status\": \"" + jsonEscape(&r.status) + "\",\n"
+        s = s + "      \"iters_run\": " + intToStr(r.itersRun) + ",\n"
+        s = s + "      \"sync_ms\": " + math.fixed(r.syncMs, 3) + ",\n"
+        s = s + "      \"async_ms\": " + math.fixed(r.asyncMs, 3) + ",\n"
+        s = s + "      \"total_ms\": " + math.fixed(r.totalMs, 3) + ",\n"
+        s = s + "      \"dom_init\": " + intToStr(r.domNodesInit) + ",\n"
+        s = s + "      \"dom_peak\": " + intToStr(r.domNodesPeak) + ",\n"
+        s = s + "      \"dom_end\": " + intToStr(r.domNodesEnd) + ",\n"
+        s = s + "      \"layout_boxes\": " + intToStr(r.layoutBoxesEnd) + ",\n"
+        s = s + "      \"verify\": \"" + jsonEscape(&r.verifyDetail) + "\",\n"
+        s = s + "      \"error\": \"" + jsonEscape(&r.errorMsg) + "\",\n"
+        s = s + "      \"steps\": ["
+        for si in 0..len(r.steps) {
+            let st = &r.steps[si]
+            if si > 0 { s = s + ", " }
+            s = s + "{\"name\": \"" + jsonEscape(&st.name) + "\", \"sync_ms\": " + math.fixed(st.syncMs, 3) +
+                    ", \"async_ms\": " + math.fixed(st.asyncMs, 3) + ", \"total_ms\": " + math.fixed(st.totalMs, 3) +
+                    ", \"dom_nodes\": " + intToStr(st.domNodes) + ", \"layout_boxes\": " + intToStr(st.layoutBoxes) + "}"
+        }
+        s = s + "]\n"
+        s = s + "    }" + (if ri + 1 < len(summaries) { "," } else { "" }) + "\n"
+    }
+    s = s + "  ]\n"
+    s = s + "}\n"
+    match io.write(path, &s) {
+        Ok(_) { println("Wrote JSON report to " + path.clone()) }
+        Err(e) { eprintln("ERROR: failed to write JSON report " + path.clone() + ": " + e.toStr()) }
+    }
+}
+
+// ================================================================ Main
+
+fn wantsSuite(filter: &str, name: &str): bool {
+    if len(filter) == 0 || filter == "all" { return true }
+    let parts = strings.split(filter, ",")
+    let lowName = strings.toLowerAscii(name)
+    for i in 0..len(parts) {
+        let p = strings.toLowerAscii(&strings.trim(&parts[i]))
+        if p == lowName { return true }
+    }
+    return false
+}
+
+fn findSuiteByName(suites: &[SuiteSpec], name: &str): Option[int] {
+    let low = strings.toLowerAscii(name)
+    for i in 0..len(suites) {
+        if strings.toLowerAscii(&suites[i].name) == low { return Some(i) }
+    }
+    return None
+}
+
+fn main() {
+    let argv = os.argv()
+    let exePath = if len(argv) > 0 { argv[0].clone() } else { "./lexweb/out/bench-speedometer3" }
+    var s3Dir = "lexweb/benchmarks/suites/speedometer3"
+    var suiteFilter = "all"
+    var iters = DEFAULT_ITERS
+    var timeoutSec = DEFAULT_TIMEOUT_SEC
+    var verbose = false
+    var jsonOut = ""
+    var isWorker = false
+    var workerOut = ""
+
+    var i = 1
+    while i < len(argv) {
+        let a = &argv[i]
+        if a == "--suite" && i + 1 < len(argv) {
+            suiteFilter = argv[i + 1].clone(); i += 2
+        } else if a == "--iters" && i + 1 < len(argv) {
+            iters = parseIntOr(&argv[i + 1], DEFAULT_ITERS)
+            if iters < 1 { iters = 1 }
+            i += 2
+        } else if a == "--timeout" && i + 1 < len(argv) {
+            timeoutSec = parseIntOr(&argv[i + 1], DEFAULT_TIMEOUT_SEC)
+            if timeoutSec < 1 { timeoutSec = 1 }
+            i += 2
+        } else if a == "--s3-dir" && i + 1 < len(argv) {
+            s3Dir = argv[i + 1].clone(); i += 2
+        } else if a == "--json" && i + 1 < len(argv) {
+            jsonOut = argv[i + 1].clone(); i += 2
+        } else if a == "--worker" {
+            isWorker = true; i += 1
+        } else if a == "--out" && i + 1 < len(argv) {
+            workerOut = argv[i + 1].clone(); i += 2
+        } else if a == "--verbose" || a == "-v" {
+            verbose = true; i += 1
+        } else {
+            i += 1
+        }
+    }
+
+    let suites = defaultSuites()
+
+    if isWorker {
+        match findSuiteByName(&suites, &suiteFilter) {
+            Some(idx) {
+                let o = runSuiteOnce(&s3Dir, &suites[idx])
+                if len(workerOut) > 0 {
+                    writeWorkerTsv(&workerOut, &o)
+                } else {
+                    println(o.suiteName + ": " + o.status + " total=" + math.fixed(o.totalMs, 2) + "ms err=" + o.errorMsg)
+                }
+            }
+            None {
+                eprintln("Unknown suite: " + suiteFilter)
+            }
+        }
+        return
+    }
+
+    let tStart = time.monotonicNs()
+    println("==============================================================================================")
+    println("LexWeb Speedometer 3.1 Headless Benchmark Runner")
+    println("  Viewport:  " + intToStr(int(VIEWPORT_W)) + "x" + intToStr(int(VIEWPORT_H)) +
+            "  |  Iters: " + intToStr(iters) + " (median)  |  Timeout: " + intToStr(timeoutSec) + "s/iter")
+    println("  Suite dir: " + s3Dir)
+    println("==============================================================================================")
+
+    var summaries: []SuiteSummary = []
+    var passCount = 0
+    var sumLn = 0.0f
+
+    for si in 0..len(suites) {
+        if !wantsSuite(&suiteFilter, &suites[si].name) { continue }
+        let spec = &suites[si]
+        if verbose {
+            println("")
+            println("[" + intToStr(si + 1) + "/20] Running " + spec.name + " (" + spec.url + ") ...")
+            let _fl0 = io.flushStdout()
+        }
+        let s = runSuiteWithIters(&exePath, &s3Dir, spec, iters, timeoutSec, verbose)
+        if s.passed {
+            passCount += 1
+            sumLn += s.totalMs.ln()
+            if verbose {
+                for sti in 0..len(s.steps) {
+                    let st = &s.steps[sti]
+                    println("      step " + strings.padRight(&st.name, 24, byte(' ')) +
+                            "  sync=" + strings.padLeft(&math.fixed(st.syncMs, 2), 8, byte(' ')) + "ms" +
+                            "  async=" + strings.padLeft(&math.fixed(st.asyncMs, 2), 8, byte(' ')) + "ms" +
+                            "  total=" + strings.padLeft(&math.fixed(st.totalMs, 2), 8, byte(' ')) + "ms" +
+                            "  dom=" + intToStr(st.domNodes) + "  boxes=" + intToStr(st.layoutBoxes))
+                }
+            }
+            println("  PASS  " + strings.padRight(&s.name, 44, byte(' ')) +
+                    "  sync=" + strings.padLeft(&math.fixed(s.syncMs, 1), 7, byte(' ')) + "ms" +
+                    "  async=" + strings.padLeft(&math.fixed(s.asyncMs, 1), 7, byte(' ')) + "ms" +
+                    "  total=" + strings.padLeft(&math.fixed(s.totalMs, 1), 7, byte(' ')) + "ms" +
+                    "  dom=" + intToStr(s.domNodesInit) + "->" + intToStr(s.domNodesPeak) + "->" + intToStr(s.domNodesEnd) +
+                    "  [" + s.verifyDetail + "]")
+        } else {
+            if verbose && len(s.steps) > 0 {
+                for sti in 0..len(s.steps) {
+                    let st = &s.steps[sti]
+                    println("      step " + strings.padRight(&st.name, 24, byte(' ')) +
+                            "  sync=" + strings.padLeft(&math.fixed(st.syncMs, 2), 8, byte(' ')) + "ms" +
+                            "  async=" + strings.padLeft(&math.fixed(st.asyncMs, 2), 8, byte(' ')) + "ms" +
+                            "  total=" + strings.padLeft(&math.fixed(st.totalMs, 2), 8, byte(' ')) + "ms" +
+                            "  dom=" + intToStr(st.domNodes) + "  boxes=" + intToStr(st.layoutBoxes))
+                }
+            }
+            println("  " + strings.padRight(&s.status, 5, byte(' ')) + " " +
+                    strings.padRight(&s.name, 44, byte(' ')) + "  " + truncateStr(&s.errorMsg, 220))
+        }
+        let _fl = io.flushStdout()
+        append(mut &summaries, s)
+    }
+
+    var geomeanMs = 0.0f
+    var score = 0.0f
+    if passCount > 0 {
+        geomeanMs = (sumLn / float(passCount)).exp()
+        if geomeanMs > 0.0f { score = 1000.0f / geomeanMs }
+    }
+
+    let elapsedSec = float(time.monotonicNs() - tStart) / 1000000000.0f
+    println("")
+    println("==============================================================================================")
+    println("Speedometer 3.1 Summary (" + intToStr(passCount) + "/" + intToStr(len(summaries)) + " suites passed)")
+    println("----------------------------------------------------------------------------------------------")
+    println("  Suite                                         Status    Sync ms   Async ms   Total ms  Notes")
+    println("----------------------------------------------------------------------------------------------")
+    for ri in 0..len(summaries) {
+        let r = &summaries[ri]
+        if r.passed {
+            println("  " + strings.padRight(&r.name, 44, byte(' ')) + "  " +
+                    strings.padRight(&r.status, 7, byte(' ')) + " " +
+                    strings.padLeft(&math.fixed(r.syncMs, 1), 9, byte(' ')) + " " +
+                    strings.padLeft(&math.fixed(r.asyncMs, 1), 10, byte(' ')) + " " +
+                    strings.padLeft(&math.fixed(r.totalMs, 1), 10, byte(' ')) + "  " +
+                    "dom:" + intToStr(r.domNodesInit) + "->" + intToStr(r.domNodesPeak) + "->" + intToStr(r.domNodesEnd) +
+                    " (" + r.verifyDetail + ")")
+        } else {
+            println("  " + strings.padRight(&r.name, 44, byte(' ')) + "  " +
+                    strings.padRight(&r.status, 7, byte(' ')) + " " +
+                    "        -          -          -  " + truncateStr(&r.errorMsg, 72))
+        }
+    }
+    println("----------------------------------------------------------------------------------------------")
+    if passCount > 0 {
+        println("  Passing Suites Geomean:  " + math.fixed(geomeanMs, 2) + " ms")
+        println("  Speedometer 3.1 Score:   " + math.fixed(score, 2) + "  (1000 / geomean across " + intToStr(passCount) + " passing suites)")
+    } else {
+        println("  Speedometer 3.1 Score:   N/A (0 suites passed)")
+    }
+    println("  Total wall time:         " + math.fixed(elapsedSec, 2) + " s")
+    println("==============================================================================================")
+
+    if len(jsonOut) > 0 {
+        writeJsonReport(&jsonOut, &summaries, iters, timeoutSec, passCount, geomeanMs, score, elapsedSec)
+    }
+}
