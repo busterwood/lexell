@@ -936,7 +936,9 @@ pub fn (vm: mut &Vm) setPropSlow(objVal: js_val.JsVal, sym: u32, val: js_val.JsV
         if sym == vm.symPrototype && fnId >= 0 && fnId < len(vm.functions) && js_val.isObj(val) {
             let newProto = js_val.asObjOff(val)
             let newSid = vm.h.makeProtoSchema(newProto)
-            // Store per-closure prototype & ctorSchemaId in closure's own bag so Class.create() closures never collide!
+            // Store per-closure prototype & ctorSchemaId in closure's own bag AND inline[1] for fast Tier-1 OP_NEW_CALL!
+            let cap7Bit = if vm.functions[fnId].ctorCap7 { u32(0x80000000) } else { u32(0) }
+            vm.h.writeU64(objOff + u32(16), u64(cap7Bit | (newSid & u32(0x7FFFFFFF))))
             vm.setObjExtraProp(objOff, vm.symPrototype, val)
             vm.setObjExtraProp(objOff, vm.symCtorSchema, js_val.valInt(i32(newSid)))
             vm.functions[fnId].protoObjOff = newProto
@@ -3764,26 +3766,51 @@ pub fn (vm: mut &Vm) runTier0Hooked(entryFnId: int, entryBase: int, onTier1: &fn
                     if !isOwn && js_val.isObj(mVal) {
                         let mOff = js_val.asObjOff(mVal)
                         let mSid = vm.h.cellShape(mOff)
-                        if mSid == js_cage.SCHEMA_CLOSURE && vm.h.readInlineProp(mOff, 0) == js_val.JS_NULL {
+                        if mSid == js_cage.SCHEMA_CLOSURE {
                             let mFnId = vm.h.cellAuxRaw(mOff)
-                            if mFnId < u32(0x8000) && rSid != js_cage.SCHEMA_DICT {
-                                targetSlot = u16(mFnId); resolved = true
-                                if st < 8 {
-                                    vm.ics.setShape(icBase, icIdx, st, rSid)
-                                    vm.ics.setSlot(icBase, icIdx, st, targetSlot)
-                                    vm.ics.setStateFlags(icBase, icIdx, u16(st + 1), flags)
-                                } else {
-                                    vm.ics.setStateFlags(icBase, icIdx, u16(9), flags)
+                            let lowFl = flags & u16(0xFF)
+                            if mFnId < u32(0x8000) && rSid != js_cage.SCHEMA_DICT && int(mFnId) < len(vm.functions) {
+                                let noUpvals = vm.h.readInlineProp(mOff, 0) == js_val.JS_NULL || !vm.functions[int(mFnId)].usesUpvals
+                                if noUpvals && (st == 0 || lowFl == js_bc.IC_FLAG_METH) {
+                                    targetSlot = u16(mFnId); resolved = true
+                                    if st < 8 {
+                                        vm.ics.setShape(icBase, icIdx, st, rSid)
+                                        vm.ics.setSlot(icBase, icIdx, st, targetSlot)
+                                        vm.ics.setStateFlags(icBase, icIdx, u16(st + 1), (flags & u16(0xFF00)) | js_bc.IC_FLAG_METH)
+                                    } else {
+                                        let lane = vm.icMisses & 7
+                                        vm.ics.setShape(icBase, icIdx, lane, rSid)
+                                        vm.ics.setSlot(icBase, icIdx, lane, targetSlot)
+                                        vm.ics.setStateFlags(icBase, icIdx, u16(8), (flags & u16(0xFF00)) | js_bc.IC_FLAG_METH)
+                                    }
+                                } else if !noUpvals && !js_cage.isInNursery(mOff) {
+                                    if st == 0 {
+                                        targetSlot = u16(mFnId); resolved = true
+                                        append(mut &vm.h.extraRoots, mVal)
+                                        vm.ics.setShape(icBase, icIdx, 0, rSid)
+                                        vm.ics.setSlot(icBase, icIdx, 0, targetSlot)
+                                        vm.ics.setMonoPtr(icBase, icIdx, mVal)
+                                        vm.ics.setStateFlags(icBase, icIdx, u16(1), (flags & u16(0xFF00)) | js_bc.IC_FLAG_METH_CLOSURE)
+                                    } else if lowFl == js_bc.IC_FLAG_METH_CLOSURE && vm.ics.getMonoPtr(icBase, icIdx) == mVal {
+                                        targetSlot = u16(mFnId); resolved = true
+                                        let lane = if st < 8 { st } else { vm.icMisses & 7 }
+                                        let nextSt = if st < 8 { st + 1 } else { 8 }
+                                        vm.ics.setShape(icBase, icIdx, lane, rSid)
+                                        vm.ics.setSlot(icBase, icIdx, lane, targetSlot)
+                                        vm.ics.setStateFlags(icBase, icIdx, u16(nextSt), flags)
+                                    }
                                 }
                             }
                         } else if mSid == js_cage.SCHEMA_NATIVE_FN {
                             let natId = vm.h.cellAuxRaw(mOff)
-                            if natId != NAT_BOUND_CALL {
+                            if natId != NAT_BOUND_CALL && (st == 0 || (flags & u16(0xFF)) == js_bc.IC_FLAG_METH) {
                                 targetSlot = u16(0x8000) | u16(natId); resolved = true
-                                if st < 8 && rSid != js_cage.SCHEMA_DICT {
-                                    vm.ics.setShape(icBase, icIdx, st, rSid)
-                                    vm.ics.setSlot(icBase, icIdx, st, targetSlot)
-                                    vm.ics.setStateFlags(icBase, icIdx, u16(st + 1), flags)
+                                if rSid != js_cage.SCHEMA_DICT {
+                                    let lane = if st < 8 { st } else { vm.icMisses & 7 }
+                                    let nextSt = if st < 8 { st + 1 } else { 8 }
+                                    vm.ics.setShape(icBase, icIdx, lane, rSid)
+                                    vm.ics.setSlot(icBase, icIdx, lane, targetSlot)
+                                    vm.ics.setStateFlags(icBase, icIdx, u16(nextSt), (flags & u16(0xFF00)) | js_bc.IC_FLAG_METH)
                                 }
                             }
                         }
@@ -3841,6 +3868,9 @@ pub fn (vm: mut &Vm) runTier0Hooked(entryFnId: int, entryBase: int, onTier1: &fn
             }
             let targetFn = int(targetSlot)
             let arity = int(vm.functions[targetFn].arity)
+            if (vm.ics.getFlags(icBase, icIdx) & u16(0xFF)) == js_bc.IC_FLAG_METH_CLOSURE {
+                vm.stkSet(newBase - 3, vm.ics.getMonoPtr(icBase, icIdx))
+            }
             vm.stkSet(newBase - 2, js_val.valInt(i32(argc)))
             for k in argc..arity { vm.stkSet(newBase + 1 + k, js_val.JS_UNDEF) }
             vm.functions[targetFn].hotness += u32(1)
