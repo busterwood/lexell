@@ -166,7 +166,7 @@ fn makeDummyVm(): js_vm.Vm {
             cage: nullPtr(), cageAddr: 0, nurseryTop: u32(0), nurseryLimit: u32(0),
             oldPages: [], oldAllocHint: 0, oldHighWater: u32(0), oldLiveCells: 0, oldMajorThreshold: 0,
             oldVarTop: u32(0), oldVarLiveBytes: 0, schemas: [], schemaProto: nullPtr(), schemaProtoAddr: 0,
-            megaProp: nullPtr(), megaPropAddr: 0, megaMeth: nullPtr(), megaMethAddr: 0, megaDirty: false, megaHasNursery: false,
+            megaProp: nullPtr(), megaPropAddr: 0, megaMeth: nullPtr(), megaMethAddr: 0, megaDirty: false, megaProtoDirty: false, megaHasNursery: false,
             hstrFlat: nullPtr(), hstrFlatAddr: 0, strDataArena: nullPtr(), strDataAddr: 0, strDataTop: 0, transitions: newFastMap(),
             protoEpoch: u32(0), arrayProtoIsClean: true, symNames: [], symIntern: newSecureMap(),
             heapStrs: [], freeHeapStrs: [], globalOff: u32(0), objectProtoOff: u32(0),
@@ -537,13 +537,16 @@ fn emitDynObjSlotAccess(hb: mut &x64_v3.Buf, objOffReg: int, slotReg: int, isSto
     hb.patchRel32(pDone, hb.pos())
 }
 
-// Cold-path Megamorphic Property Load Stub (`megaProp`: 16K-slot direct-mapped `(sym<<32)|shapeId -> own/proto slot`).
-// Zero hot-path L1i overhead; eliminates bridge calls on polymorphic/megamorphic AST walks (e.g. TypeScript)!
+// Cold-path Megamorphic Property Load Stub (`megaProp` own/proto/negative + inline SCHEMA_DICT hash probe!).
+// Zero hot-path L1i overhead; eliminates dictGet + missing-property bridge calls on TypeScript AST walks!
 fn emitMegaPropLoadStub(cb: mut &x64_v3.Buf, hotLinks: mut &[]HotLink, megaPropAddr: int, sym: u32, objReg: int, resumePos: int) {
     let symMix = int(js_val.u32BitsToI32(u32((int(sym) *% 2654435761) & 0xFFFFFFFF)))
     cb.movLoad64(x64_v3.RDX, x64_v3.RBX, objReg * 8)
     let pNotObj = emitObjTagCheck(cb, x64_v3.RDX, x64_v3.RDX)
     cb.movLoad32Sib(x64_v3.RCX, x64_v3.R14, x64_v3.RDX, 1, 0) // ecx = shapeId
+    cb.cmp32Imm(x64_v3.RCX, int(js_cage.SCHEMA_DICT))
+    let pIsDict = cb.jccRel32(x64_v3.CC_E)
+
     cb.mov32RR(x64_v3.R8, x64_v3.RCX)
     cb.movImm32(x64_v3.R9, symMix)
     cb.xor32RR(x64_v3.R8, x64_v3.R9)
@@ -565,16 +568,64 @@ fn emitMegaPropLoadStub(cb: mut &x64_v3.Buf, hotLinks: mut &[]HotLink, megaPropA
     emitDynObjSlotAccess(cb, x64_v3.RDX, x64_v3.RCX, false, mut &ovMisses)
     append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumePos})
 
+    // Proto hit OR Negative-cache Missing (`holderOff == 0` -> JS_UNDEF!)
     cb.patchRel32(pIsProto, cb.pos())
-    cb.and32Imm(x64_v3.RCX, 0x7FFFFFFF)
     cb.movRR(x64_v3.RDX, x64_v3.R9)
     cb.shrImm(x64_v3.RDX, 32) // holderOff
+    cb.test32RR(x64_v3.RDX, x64_v3.RDX)
+    let pNotMissing = cb.jccRel32(x64_v3.CC_NE)
+    cb.movImm64(x64_v3.RAX, js_val.JS_UNDEF)
+    append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumePos})
+    cb.patchRel32(pNotMissing, cb.pos())
+    cb.and32Imm(x64_v3.RCX, 0x7FFFFFFF)
     emitDynObjSlotAccess(cb, x64_v3.RDX, x64_v3.RCX, false, mut &ovMisses)
+    append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumePos})
+
+    // Inline SCHEMA_DICT hash probe (up to 8 linear steps; returns value if non-accessor!)
+    cb.patchRel32(pIsDict, cb.pos())
+    cb.movLoad32Sib(x64_v3.R8, x64_v3.R14, x64_v3.RDX, 1, 4) // auxOff
+    cb.andImm(x64_v3.R8, -8)
+    cb.test32RR(x64_v3.R8, x64_v3.R8)
+    let pDictNoAux = cb.jccRel32(x64_v3.CC_E)
+    cb.movLoad32Sib(x64_v3.R9, x64_v3.R14, x64_v3.R8, 1, 4) // capWords
+    cb.shr32Imm(x64_v3.R9, 1) // buckets
+    cb.test32RR(x64_v3.R9, x64_v3.R9)
+    let pDictZero = cb.jccRel32(x64_v3.CC_E)
+    cb.sub32Imm(x64_v3.R9, 1) // mask
+    let symDictHash = int(js_val.u32BitsToI32(u32((u64(sym) *% u64(2654435761)) >> 16)))
+    cb.movImm32(x64_v3.RCX, symDictHash)
+    cb.and32RR(x64_v3.RCX, x64_v3.R9) // idx
+    cb.leaSib(x64_v3.R8, x64_v3.R14, x64_v3.R8, 1, 8) // &entries[0]
+    cb.movImm64(x64_v3.R10, js_val.valSymStr(sym))
+    cb.movImm32(x64_v3.RDX, 8)
+    let dictLoop = cb.pos()
+    cb.mov32RR(x64_v3.R11, x64_v3.RCX)
+    cb.shl32Imm(x64_v3.R11, 4)
+    cb.movLoad64Sib(x64_v3.RAX, x64_v3.R8, x64_v3.R11, 1, 0)
+    cb.cmpRR(x64_v3.RAX, x64_v3.R10)
+    let pDictHit = cb.jccRel32(x64_v3.CC_E)
+    cb.add32Imm(x64_v3.RCX, 1)
+    cb.and32RR(x64_v3.RCX, x64_v3.R9)
+    cb.sub32Imm(x64_v3.RDX, 1)
+    let pDictNext = cb.jccRel32(x64_v3.CC_NE)
+    cb.patchRel32(pDictNext, dictLoop)
+    let pDictMiss = cb.jmpRel32()
+    cb.patchRel32(pDictHit, cb.pos())
+    cb.movLoad64Sib(x64_v3.RAX, x64_v3.R8, x64_v3.R11, 1, 8)
+    // Reject TAG_ACCESSOR (0x7FFC) so getters fall through to SLOW_LD_PROP!
+    cb.movRR(x64_v3.RCX, x64_v3.RAX)
+    cb.shrImm(x64_v3.RCX, 48)
+    cb.cmp32Imm(x64_v3.RCX, int(js_val.TAG16_ACCESSOR))
+    let pDictAcc = cb.jccRel32(x64_v3.CC_E)
     append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumePos})
 
     let missPos = cb.pos()
     cb.patchRel32(pNotObj, missPos)
     cb.patchRel32(pKeyMiss, missPos)
+    cb.patchRel32(pDictNoAux, missPos)
+    cb.patchRel32(pDictZero, missPos)
+    cb.patchRel32(pDictMiss, missPos)
+    cb.patchRel32(pDictAcc, missPos)
     for mi in 0..len(ovMisses) { cb.patchRel32(ovMisses[mi], missPos) }
 }
 
@@ -2274,7 +2325,7 @@ fn emitBytecodeStream(
                 append(coldLinks, ColdLink{hotPatchAt: pTag, coldTarget: coldStart})
                 append(coldLinks, ColdLink{hotPatchAt: pMiss, coldTarget: coldStart})
                 for mi in 0..len(ovMisses) { append(coldLinks, ColdLink{hotPatchAt: ovMisses[mi], coldTarget: coldStart}) }
-                if f.hasLoops { emitMegaPropLoadStub(cb, hotLinks, vm.h.megaPropAddr, vm.ics.getKeySym(icBase, bx), objReg, resumePos) }
+                emitMegaPropLoadStub(cb, hotLinks, vm.h.megaPropAddr, vm.ics.getKeySym(icBase, bx), objReg, resumePos)
                 cb.movImm32(x64_v3.RDX, bx)
                 cb.movLoad64(x64_v3.RCX, x64_v3.RBX, objReg * 8)
                 emitBridgeCall(cb, jit.bridgeAddr, SLOW_LD_PROP, fnId)
