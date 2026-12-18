@@ -133,6 +133,7 @@ Usage: lexweb [options] [URL]
 
 ## More documentation
 
+- [LexJS](LEXJS.md) — the clean-room pure-Lexell JavaScript engine (`17.2K` LOC, Tier-1 `x86-64-v3` JIT) slated to replace LexWeb's legacy v2 JS engine.
 - [LexUI](LEXUI.md) — the native GPU display protocol and widget toolkit powering LexWeb.
 - [LexDesk](LEXDESK.md) — native tiling desktop for LexKernel/LexOS.
 - [Taskman](TASKMAN.md) — native Linux Task Manager rendered with LexUI.

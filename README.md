@@ -17,7 +17,7 @@ I wanted the quick edit–compile–run loop I remember from Turbo Pascal, with 
 
 **In active development.** The language and library APIs may change. You can try it today from a source checkout.
 
-[Performance](#performance) · [Concurrency](#concurrency-without-threads-or-locks) · [Quick start](#quick-start) · [LexDB](#lexdb) · [LexWeb](#lexweb) · [LexKernel](#lexkernel) · [LexDesk](#lexdesk) · [LexPlex](#lexplex) · [Why I built Lexell](#why-i-built-lexell) · [Documentation](#documentation)
+[Performance](#performance) · [Concurrency](#concurrency-without-threads-or-locks) · [Quick start](#quick-start) · [LexDB](#lexdb) · [LexWeb](#lexweb) · [LexJS](#lexjs) · [LexKernel](#lexkernel) · [LexDesk](#lexdesk) · [LexPlex](#lexplex) · [Why I built Lexell](#why-i-built-lexell) · [Documentation](#documentation)
 
 ## Performance
 
@@ -46,6 +46,7 @@ Measured on an AMD Ryzen 7 8745HS running Linux 7.2 at a fixed 3.8 GHz clock (`c
 | CLI tools & parsers | Faster than Go's `regexp`, `jq`, `eza`, GNU `grep` (within 7% of `rg` at 0.56× instructions), multi-threaded GNU `sort` (**3.07× faster**), `cmark` on repo Markdown & spec examples, Python/Node JSON, and Go `encoding/xml` on XML serialization/attribute-heavy workloads | [PERFORMANCE.md](PERFORMANCE.md) |
 | 38-digit `Decimal` | Faster than .NET `Decimal` on every operation (up to 6.6×) and Java `BigDecimal` on 9 of 10 (up to 5.3×) | [PERFORMANCE.md](PERFORMANCE.md) |
 | LexDB vs. PostgreSQL 18 | **2.63–2.83× faster** than 4-core PostgreSQL on ClickBench and TPC-H warm (**1.10–2.95×** disk-cold), **43/43** ClickBench warm faster, **2.37×** JSONBench (1M) on one core warm (**6.62×** disk-cold), **1.96×** building JSON from tables (geomean; 9/10 level or ahead), **2.69–2.79×** durable updates (`pgbench`), **1.45×** 4-core OLTP reads via 3 replicas | [LEXDB.md](LEXDB.md) · [full report](lexell/docs/lexdb/performance.md) |
+| LexJS v3 (JavaScript engine) | **11,602** Octane 2.0 geomean (17/17: **2.54×** QuickJS, **1.63×** V8 `--jitless`); **186.5 ms** SunSpider 1.0.2 (26/26: **1.98×** QuickJS, **1.48×** V8 `--jitless`, faster than full V8 JIT on 9/26) in **17,162 LOC** / **1.1 MB** CLI | [LEXJS.md](LEXJS.md) |
 | lxa coding agent | **25 MB** peak over a real DeepSeek session with 5 subagents at once; **94.5 MB** with 20 subagents each making 60 tool calls (OpenCode 2.4.4: about 410 MB idle) | [LXA.md](LXA.md) |
 
 Where others are ahead: Rust leads on floating-point (`nbody`), byte tokenizing (`tokens`), `matmul_vec` (plus `dot_vec` at +2%), single-connection multiplexed HTTP/2, and HTTP/3 `1×10` (+5%); Java leads on allocation-heavy microbenchmarks (`lists`, `trees`, `strings`), scalar `matmul`, `enum_eval`, and `matmul_vec`/`dot_vec` (+7%); Node.js leads on single-connection `1×100` HTTP/2; PostgreSQL leads on single-process multi-threaded reads and high-concurrency multi-statement read-write transactions. See the linked reports for the full breakdown.
@@ -226,6 +227,10 @@ This also prints `24.49`. The repository includes [other command-line tools, a R
 
 [LexWeb](LEXWEB.md) is a clean-room, multi-process desktop web browser written from scratch in Lexell and rendered by [LexUI](LEXUI.md) — with no Chromium, Gecko, or WebKit underneath. It keeps memory usage low (~9–20 MiB for lightweight reading tabs, ~16 MB total across all compiled executables, automatic background tab trimming, same-origin tab sharing, and configurable sleeping-tab eviction with zero idle CPU wakeups), isolates each website in a Landlock + seccomp-BPF sandboxed process, and blocks common ads and trackers out of the box. [LEXWEB.md](LEXWEB.md) has screenshots, memory numbers, shortcuts, and build/run instructions.
 
+## LexJS
+
+[LexJS](LEXJS.md) is a clean-room JavaScript engine written in 100% pure Lexell (`17,162` LOC across 8 modules, `1.1 MB` standalone CLI) with an AST-less single-pass bytecode compiler, a 4 GB virtual pointer cage with generational Cheney Nursery + bitmap Old-Gen GC, scalar/AVX2 polymorphic inline caches, and a strict `W^X` Tier-1 x86-64-v3 baseline JIT. On Octane 2.0 (17/17) it scores **11,602** (**2.54×** QuickJS, **1.63×** V8 `--jitless`), and on SunSpider 1.0.2 (26/26) it finishes in **186.5 ms** (**1.98×** QuickJS, **1.48×** V8 `--jitless`, beating full V8 JIT on 9/26 tests). [LEXJS.md](LEXJS.md) has the full benchmark tables, architecture overview, and reproduction steps.
+
 ## LexKernel
 
 [LexKernel](LEXKERNEL.md) is a shared-nothing x86-64 operating system kernel written in Lexell (`64,226` code LOC full / `62,757` code LOC headless server profile, including dual-stack IPv6, WAN TCP CUBIC/SACK/PAWS, `AF_NETLINK`, Elastic Service Core + SMT/L2/CCD/Hybrid topology, and lock-free socket migration), with zero locks and zero background kernel threads. It scales to 255 NUMA-aware cores with lock-free per-core EEVDF scheduling, applies OS security patches live in ~1 ms without rebooting or dropping connections, isolates kernel faults to a single task, reserves hardware SSD and borrowable Service Core headroom for latency-sensitive requests, and runs unmodified Linux x86-64 binaries (all 8 tested runtimes — `.NET 10`, OpenJDK 21, Go 1.27, Node.js 26, Python 3.14, PostgreSQL 18, Ruby 3.4, and Rust `tokio` — beating Linux 7.3.6 on identical KVM hardware, plus Git and multi-process browser sandboxes with sealed `memfd`, `SOCK_SEQPACKET`/`SCM_RIGHTS`, and `seccomp-bpf`) alongside zero-syscall native Lexell services.
@@ -276,6 +281,7 @@ See the [database streaming design](lexell/design/db-streaming.md) for an exampl
 | [LexDesk](LEXDESK.md) and [technical reference](lexell/kernel-poc/docs/LEXDESK.md) | Native tiling desktop on LexellKernel/LexOS: LexBar, workspaces, terminals, launcher, LexUI apps, multi-head GOP and DP MST hot-attach. |
 | [LexUI](LEXUI.md) | A graphical toolkit built around a display protocol: one app can run in a local window, in a headless test, or across the network. |
 | [LexWeb](LEXWEB.md) | A fast, low-memory, multi-process web browser built from scratch in Lexell with sandboxed tabs, sleeping-tab memory caps, and built-in tracker blocking. |
+| [LexJS](LEXJS.md) | A clean-room ~17K LOC pure-Lexell JavaScript engine with a 4 GB pointer-cage GC, scalar/AVX2 inline caches, and a strict `W^X` Tier-1 x86-64-v3 JIT. |
 | [LexPlex](LEXPLEX.md) and [deep dives](lexell/docs/lexplex/failover-and-partitions.md) | Multi-server clustering without Kubernetes: 2–4 ms failover, canary kernel rollouts, `LexCAS` deduplicated containers, and `LexWire` DNS/VIP priority routing. |
 | [lxa](LXA.md) and its [design](lexell/design/lxa.md) | The terminal coding agent: features, memory measurements, and how it is built and tested. |
 | [LexTerm](LEXTERM.md) and its [design](lexell/design/lexterm.md) | The GPU terminal: Kitty protocols, text rendering, configuration, keys and module layout. |

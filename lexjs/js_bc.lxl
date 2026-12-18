@@ -1,0 +1,376 @@
+// js_bc: 32-Bit Accumulator Bytecode ISA, 64-Byte Cache-Line-Aligned ICDescriptor64,
+// Flat ExceptionRange Side-Table, FunctionHeader, and Disassembler for LexJS v3.
+//
+// Instruction formats (fixed 32-bit little-endian words):
+//   ABC  : [op:8 | A:8 | B:8 | C:8]
+//   ABx  : [op:8 | A:8 | Bx:16]
+//   AsBx : [op:8 | A:8 | sBx:16]  (signed -32768..+32767)
+
+import "./js_val"
+import "./js_cage"
+
+extern "c" fn cMmapBc(addr: ptr, length: int, prot: int, flags: int, fd: int, off: int): ptr as "mmap"
+extern "c" fn cMunmapBc(addr: ptr, length: int): int as "munmap"
+extern "c" fn cPeekI32Bc(p: ptr, i: int): int as "lxllib_peek_i32"
+extern "c" fn cPokeI32Bc(p: ptr, i: int, v: int) as "lxllib_poke_i32"
+extern "c" fn cPtrAddrBc(p: ptr): int as "lxllib_ptr_addr"
+
+// ---------------------------------------------------------------- Accumulator Bytecode Opcodes
+
+// Data Move (0..9)
+pub const OP_NOP: byte           = 0
+pub const OP_LDAR: byte          = 1   // ABC:  ACC = r[A]
+pub const OP_STAR: byte          = 2   // ABC:  r[A] = ACC
+pub const OP_MOV: byte           = 3   // ABC:  r[A] = r[B] (preserves ACC)
+pub const OP_LDA_SMI: byte       = 4   // AsBx: ACC = TAG_INT | sBx
+pub const OP_LDA_CONST: byte     = 5   // ABx:  ACC = consts[Bx]
+pub const OP_LDA_SPEC: byte      = 6   // ABC:  ACC = TAG_SPECIAL | A
+pub const OP_LD_GLOBAL_IC: byte  = 7   // ABx:  ACC = global[IC[Bx].key]
+pub const OP_ST_GLOBAL_IC: byte  = 8   // ABx:  global[IC[Bx].key] = ACC
+
+// Lexical Env & Closures (10..15)
+pub const OP_NEW_ENV: byte       = 10  // ABC:  r[A] = newEnv(B slots, parent = r[C])
+pub const OP_LD_UPVAL: byte      = 11  // ABC:  ACC = env(r[A], depth=B)[C]
+pub const OP_ST_UPVAL: byte      = 12  // ABC:  env(r[A], depth=B)[C] = ACC
+pub const OP_MAKE_CLOSURE: byte  = 13  // ABx:  ACC = newClosure(fnId=Bx, env=r[A])
+pub const OP_LD_CALLEE_ENV: byte = 14  // ABC:  r[A] = calleeClosure.env (from rbx[-3])
+
+// Arithmetic & Bitwise (16..31)
+pub const OP_ADD_R: byte         = 16  // ABC:  ACC = r[A] + ACC
+pub const OP_SUB_R: byte         = 17  // ABC:  ACC = r[A] - ACC
+pub const OP_MUL_R: byte         = 18  // ABC:  ACC = r[A] * ACC
+pub const OP_DIV_R: byte         = 19  // ABC:  ACC = r[A] / ACC
+pub const OP_MOD_R: byte         = 20  // ABC:  ACC = r[A] % ACC
+pub const OP_NEG: byte           = 21  // ABC:  ACC = -ACC
+pub const OP_ADD_SMI: byte       = 22  // AsBx: ACC = ACC + sBx
+pub const OP_SUB_SMI: byte       = 23  // AsBx: ACC = ACC - sBx
+pub const OP_BIT_AND: byte       = 24  // ABC:  ACC = r[A] & ACC
+pub const OP_BIT_OR: byte        = 25  // ABC:  ACC = r[A] | ACC
+pub const OP_BIT_XOR: byte       = 26  // ABC:  ACC = r[A] ^ ACC
+pub const OP_BIT_NOT: byte       = 27  // ABC:  ACC = ~ACC
+pub const OP_SHL_R: byte         = 28  // ABC:  ACC = r[A] << ACC
+pub const OP_SHR_R: byte         = 29  // ABC:  ACC = r[A] >> ACC
+pub const OP_USHR_R: byte        = 30  // ABC:  ACC = r[A] >>> ACC
+pub const OP_INC_R: byte         = 31  // ABC:  r[A] = r[A] + 1; ACC = r[A]
+
+// Comparisons & Unary (32..43)
+pub const OP_EQ_STRICT: byte     = 32  // ABC:  ACC = (r[A] === ACC)
+pub const OP_NE_STRICT: byte     = 33  // ABC:  ACC = (r[A] !== ACC)
+pub const OP_EQ_LOOSE: byte      = 34  // ABC:  ACC = (r[A] == ACC)
+pub const OP_NE_LOOSE: byte      = 35  // ABC:  ACC = (r[A] != ACC)
+pub const OP_LT_R: byte          = 36  // ABC:  ACC = (r[A] < ACC)
+pub const OP_LE_R: byte          = 37  // ABC:  ACC = (r[A] <= ACC)
+pub const OP_GT_R: byte          = 38  // ABC:  ACC = (r[A] > ACC)
+pub const OP_GE_R: byte          = 39  // ABC:  ACC = (r[A] >= ACC)
+pub const OP_NOT: byte           = 40  // ABC:  ACC = !ACC
+pub const OP_TYPEOF: byte        = 41  // ABC:  ACC = typeof ACC
+pub const OP_DEC_R: byte         = 42  // ABC:  r[A] = r[A] - 1; ACC = r[A]
+pub const OP_IN: byte            = 43  // ABC:  ACC = (r[A] in ACC)
+pub const OP_INSTANCEOF: byte    = 48  // ABC:  ACC = (r[A] instanceof ACC)
+pub const OP_FOR_IN_KEYS: byte   = 49  // ABC:  ACC = dense array of enumerable keys of ACC
+
+// Control Flow (44..49)
+pub const OP_JMP: byte           = 44  // AsBx: ip += sBx
+pub const OP_JMP_TRUE: byte      = 45  // AsBx: if truthy(ACC) ip += sBx
+pub const OP_JMP_FALSE: byte     = 46  // AsBx: if !truthy(ACC) ip += sBx
+pub const OP_THROW: byte         = 47  // ABC:  throw ACC
+
+// Objects, Arrays & ICs (50..59)
+pub const OP_NEW_OBJ: byte       = 50  // ABx:  ACC = allocCell(schema=Bx, cap7=(A!=0))
+pub const OP_NEW_ARR: byte       = 51  // ABC:  ACC = newArray from r[A .. A+B)
+pub const OP_LD_PROP_IC: byte    = 52  // ABx:  ACC = r[A].prop using IC[Bx]
+pub const OP_ST_PROP_IC: byte    = 53  // ABx:  r[A].prop = ACC using IC[Bx]
+pub const OP_LD_ELEM: byte       = 54  // ABC:  ACC = r[A][ACC]
+pub const OP_ST_ELEM: byte       = 55  // ABC:  r[A][r[B]] = ACC
+pub const OP_DEL_PROP: byte      = 56  // ABx:  ACC = delete r[A].prop (sym in IC[Bx])
+pub const OP_LD_THIS_PROP_IC: byte = 57 // ABx: ACC = this.prop using IC[Bx]
+pub const OP_ST_THIS_PROP_IC: byte = 58 // ABx: this.prop = ACC using IC[Bx]
+pub const OP_NEW_REGEXP: byte    = 59  // ABx: ACC = new RegExp from consts[Bx] ("pat\x01flags")
+
+// Calls & Return (60..67)
+pub const OP_CALL: byte          = 60  // ABC:  window W=A, argc=B, callee at r[W-3]
+pub const OP_CALL_DIRECT: byte   = 61  // ABx:  window W=A, static fnId=Bx (arity == exact)
+pub const OP_CALL_METH_IC: byte  = 62  // ABx:  window W=A, IC[Bx], receiver at r[W+0] (argc in IC.flags>>8)
+pub const OP_NEW_CALL: byte      = 63  // ABC:  new r[A-3](r[A+1..A+B]), window W=A, argc=B
+pub const OP_RET: byte           = 64  // ABC:  return ACC
+pub const OP_EVAL: byte          = 65  // ABC:  ACC = eval(r[A]) in env r[B] (255 = global)
+pub const OP_LD_ARGUMENTS: byte  = 66  // ABC:  ACC = Arguments array from stk[base+1..base+1+argc]
+
+// Fused Superinstructions (68..79)
+pub const OP_JMP_LT_R: byte      = 68  // AsBx: if !(r[A] < ACC) ip += sBx  (false-jump!)
+pub const OP_JMP_LE_R: byte      = 69  // AsBx: if !(r[A] <= ACC) ip += sBx
+pub const OP_JMP_GT_R: byte      = 70  // AsBx: if !(r[A] > ACC) ip += sBx
+pub const OP_JMP_GE_R: byte      = 71  // AsBx: if !(r[A] >= ACC) ip += sBx
+pub const OP_JMP_LT_SMI: byte    = 72  // AsBx: if !(r[A] < sBx_hi? no: ACC < sBx -> jump if false!)
+pub const OP_JMP_EQ_SMI: byte    = 73  // AsBx: if (ACC == TAG_INT|A) ip += sBx (fast switch!)
+pub const OP_JMP_EQ_R: byte      = 74  // AsBx: if !(r[A] == ACC) ip += sBx
+pub const OP_JMP_NE_R: byte      = 75  // AsBx: if !(r[A] != ACC) ip += sBx
+pub const OP_INC_LT_LOOP: byte   = 76  // ABC:  if (++r[A] < r[B]) ip -= C (fused hot loop!)
+pub const OP_LD_PROP_ADD: byte   = 77  // ABx:  ACC = ACC + r[A].prop (IC[Bx])
+pub const OP_ST_THIS_PROP: byte  = 78  // ABC:  this->inline_props[A] = r[B] (direct ctor store)
+pub const OP_DEF_GETTER: byte    = 79  // ABx:  defineProperty(r[A], sym=consts[Bx], {get: ACC})
+pub const OP_DEF_SETTER: byte    = 80  // ABx:  defineProperty(r[A], sym=consts[Bx], {set: ACC})
+pub const OP_WIDE: byte          = 81  // Prefix: widens next op A(<<8), B(<<8), C(<<8), Bx(<<16)
+
+// ---------------------------------------------------------------- Instruction Packing / Unpacking
+
+pub fn packABC(op: byte, a: byte, b: byte, c: byte): u32 {
+    return u32(op) | (u32(a) << 8) | (u32(b) << 16) | (u32(c) << 24)
+}
+
+pub fn packABx(op: byte, a: byte, bx: u16): u32 {
+    return u32(op) | (u32(a) << 8) | (u32(bx) << 16)
+}
+
+pub fn packAsBx(op: byte, a: byte, sbx: i32): u32 {
+    let u = u32(int(sbx) & 0xFFFF)
+    return u32(op) | (u32(a) << 8) | (u << 16)
+}
+
+pub fn opOf(w: u32): byte { return byte(w & u32(0xFF)) }
+pub fn regA(w: u32): int { return int((w >> 8) & u32(0xFF)) }
+pub fn regB(w: u32): int { return int((w >> 16) & u32(0xFF)) }
+pub fn regC(w: u32): int { return int((w >> 24) & u32(0xFF)) }
+pub fn immBx(w: u32): int { return int((w >> 16) & u32(0xFFFF)) }
+pub fn immSBx(w: u32): int {
+    let raw = int((w >> 16) & u32(0xFFFF))
+    return if raw >= 32768 { raw - 65536 } else { raw }
+}
+
+// ---------------------------------------------------------------- 64-Byte Cache-Line-Aligned ICDescriptor64
+
+// Exact 64-byte layout (ISA Ref §3.1):
+//   +0..+31  : shapes[8]   (8 x u32; 0xFFFFFFFF = empty sentinel; 1 AVX2 YMM vector!)
+//   +32..+47 : slots[8]    (8 x u16; property slot index or target fnId for CALL_METH_IC)
+//   +48..+51 : key_sym_id  (u32)
+//   +52..+53 : state       (u16: 0=uninit, 1=mono, 2..8=poly, 9=mega)
+//   +54..+55 : flags       (u16: low 8b = flags, high 8b = argc for CALL_METH_IC)
+//   +56..+63 : mono_fn_ptr (u64: direct code_ptr_exact / holderOff|(slot<<32) / trans target)
+
+pub const IC_BYTES: int         = 64
+pub const IC_OFF_SHAPES: int    = 0
+pub const IC_OFF_SLOTS: int     = 32
+pub const IC_OFF_KEY_SYM: int   = 48
+pub const IC_OFF_STATE: int     = 52
+pub const IC_OFF_FLAGS: int     = 54
+pub const IC_OFF_MONO_PTR: int  = 56
+
+pub const IC_FLAG_OWN: u16      = 0
+pub const IC_FLAG_PROTO: u16    = 1
+pub const IC_FLAG_TRANS: u16    = 2
+pub const IC_FLAG_METH: u16        = 4
+pub const IC_FLAG_GLOBAL: u16        = 8
+pub const IC_FLAG_CLOSURE_BAG: u16   = 16
+pub const IC_FLAG_METH_CLOSURE: u16  = 32
+
+pub const IC_ARENA_SIZE: int    = 512 * 1024 * 1024 // 512 MiB = 8.38M cache-line ICs (MAP_NORESERVE)
+
+pub type IcArena = record {
+    pub mem: ptr
+    pub memAddr: int
+    pub usedBytes: int
+}
+
+pub fn newIcArena(): IcArena {
+    let p = cMmapBc(nullPtr(), IC_ARENA_SIZE, 3, 0x4022, -1, 0) // RW, PRIVATE|ANON|NORESERVE
+    let addr = cPtrAddrBc(p)
+    if addr == 0 || addr == -1 { panic("js_bc: IC arena mmap failed") }
+    return IcArena{mem: p, memAddr: addr, usedBytes: 0}
+}
+
+pub fn (a: mut &IcArena) destroy() {
+    if !isNull(a.mem) {
+        let _r = cMunmapBc(a.mem, IC_ARENA_SIZE)
+        a.mem = nullPtr()
+        a.memAddr = 0
+    }
+}
+
+pub fn (a: mut &IcArena) allocIcs(count: int): int {
+    let baseOff = a.usedBytes
+    let need = count * IC_BYTES
+    if baseOff + need > IC_ARENA_SIZE { panic("js_bc: IC arena exhausted") }
+    a.usedBytes += need
+    // Sentinel shapes[0..7] to 0xFFFFFFFF (SCHEMA_EMPTY == 0!); bytes 32..63 are already kernel-zeroed!
+    let allEmpty: u64 = ~u64(0)
+    for k in 0..count {
+        let q = (baseOff + k * IC_BYTES) >> 3
+        js_cage.pokeU64(a.mem, q + 0, allEmpty)
+        js_cage.pokeU64(a.mem, q + 1, allEmpty)
+        js_cage.pokeU64(a.mem, q + 2, allEmpty)
+        js_cage.pokeU64(a.mem, q + 3, allEmpty)
+    }
+    return baseOff
+}
+
+pub fn (a: &IcArena) icAddr(icBaseOff: int): int { return a.memAddr + icBaseOff }
+
+pub fn (a: &IcArena) getShape(icBaseOff: int, icIdx: int, lane: int): u32 {
+    let byteOff = icBaseOff + icIdx * IC_BYTES + lane * 4
+    return u32(cPeekI32Bc(a.mem, byteOff >> 2) & 0xFFFFFFFF)
+}
+
+pub fn (a: mut &IcArena) setShape(icBaseOff: int, icIdx: int, lane: int, sid: u32) {
+    let byteOff = icBaseOff + icIdx * IC_BYTES + lane * 4
+    cPokeI32Bc(a.mem, byteOff >> 2, int(js_val.u32BitsToI32(sid)))
+}
+
+pub fn (a: &IcArena) getSlot(icBaseOff: int, icIdx: int, lane: int): u16 {
+    let byteOff = icBaseOff + icIdx * IC_BYTES + IC_OFF_SLOTS + (lane & (~1)) * 2
+    let word = u32(cPeekI32Bc(a.mem, byteOff >> 2) & 0xFFFFFFFF)
+    return if (lane & 1) == 0 { u16(word & u32(0xFFFF)) } else { u16((word >> 16) & u32(0xFFFF)) }
+}
+
+pub fn (a: mut &IcArena) setSlot(icBaseOff: int, icIdx: int, lane: int, sl: u16) {
+    let byteOff = icBaseOff + icIdx * IC_BYTES + IC_OFF_SLOTS + (lane & (~1)) * 2
+    let wIdx = byteOff >> 2
+    let word = u32(cPeekI32Bc(a.mem, wIdx) & 0xFFFFFFFF)
+    let nw = if (lane & 1) == 0 { (word & u32(0xFFFF0000)) | u32(sl) } else { (word & u32(0x0000FFFF)) | (u32(sl) << 16) }
+    cPokeI32Bc(a.mem, wIdx, int(js_val.u32BitsToI32(nw)))
+}
+
+pub fn (a: &IcArena) getKeySym(icBaseOff: int, icIdx: int): u32 {
+    let byteOff = icBaseOff + icIdx * IC_BYTES + IC_OFF_KEY_SYM
+    return u32(cPeekI32Bc(a.mem, byteOff >> 2) & 0xFFFFFFFF)
+}
+
+pub fn (a: mut &IcArena) setKeySym(icBaseOff: int, icIdx: int, sym: u32) {
+    let byteOff = icBaseOff + icIdx * IC_BYTES + IC_OFF_KEY_SYM
+    cPokeI32Bc(a.mem, byteOff >> 2, int(js_val.u32BitsToI32(sym)))
+}
+
+pub fn (a: &IcArena) getState(icBaseOff: int, icIdx: int): u16 {
+    let byteOff = icBaseOff + icIdx * IC_BYTES + IC_OFF_STATE
+    let word = u32(cPeekI32Bc(a.mem, byteOff >> 2) & 0xFFFFFFFF)
+    return u16(word & u32(0xFFFF))
+}
+
+pub fn (a: &IcArena) getFlags(icBaseOff: int, icIdx: int): u16 {
+    let byteOff = icBaseOff + icIdx * IC_BYTES + IC_OFF_STATE
+    let word = u32(cPeekI32Bc(a.mem, byteOff >> 2) & 0xFFFFFFFF)
+    return u16((word >> 16) & u32(0xFFFF))
+}
+
+pub fn (a: mut &IcArena) setStateFlags(icBaseOff: int, icIdx: int, st: u16, fl: u16) {
+    let byteOff = icBaseOff + icIdx * IC_BYTES + IC_OFF_STATE
+    let nw = u32(st) | (u32(fl) << 16)
+    cPokeI32Bc(a.mem, byteOff >> 2, int(js_val.u32BitsToI32(nw)))
+}
+
+pub fn (a: &IcArena) getMonoPtr(icBaseOff: int, icIdx: int): u64 {
+    let byteOff = icBaseOff + icIdx * IC_BYTES + IC_OFF_MONO_PTR
+    return js_cage.peekU64(a.mem, byteOff >> 3)
+}
+
+pub fn (a: mut &IcArena) setMonoPtr(icBaseOff: int, icIdx: int, v: u64) {
+    let byteOff = icBaseOff + icIdx * IC_BYTES + IC_OFF_MONO_PTR
+    js_cage.pokeU64(a.mem, byteOff >> 3, v)
+}
+
+// ---------------------------------------------------------------- ExceptionRange & FunctionHeader
+
+pub type ExceptionRange = value record {
+    pub startBcPc: u32
+    pub endBcPc: u32
+    pub handlerBcPc: u32
+    pub catchReg: u16      // 0xFFFF if finally-only
+    pub pad: u16
+}
+
+pub type FunctionHeader = record {
+    pub fnId: u32
+    pub name: str
+    pub nameSym: js_val.SymId
+    pub arity: u16
+    pub localCount: u16
+    pub frameSize: u16     // Overlapping window advance W (includes 3-slot call header below next frame)
+    pub isStrict: bool
+    pub isLeaf: bool       // <= 16 bytecodes, no inner calls/loops/throws -> eligible for 4-way PIC inlining!
+    pub hasLoops: bool
+    pub needsEnv: bool
+    pub usesUpvals: bool
+    pub envSlots: u16
+    pub envVarNames: []str
+    pub code: []u32
+    pub consts: []js_val.JsVal
+    pub icBaseOff: int     // Byte offset inside IcArena
+    pub icCount: int
+    pub excTable: []ExceptionRange
+    pub hotness: u32
+    pub tier1Compiled: bool
+    pub tier1Recompiles: byte
+    pub codePtrGeneric: u64
+    pub codePtrExact: u64
+    pub codeHotBytes: int
+    pub codeTotalBytes: int
+    // Constructor metadata (prototype object & pre-allocated template schema)
+    pub protoObjOff: u32
+    pub ctorSchemaId: u32
+    pub ctorCap7: bool
+}
+
+pub fn opName(op: byte): str {
+    if op == OP_NOP { return "NOP" }
+    if op == OP_LDAR { return "LDAR" }; if op == OP_STAR { return "STAR" }; if op == OP_MOV { return "MOV" }
+    if op == OP_LDA_SMI { return "LDA_SMI" }; if op == OP_LDA_CONST { return "LDA_CONST" }; if op == OP_LDA_SPEC { return "LDA_SPEC" }
+    if op == OP_LD_GLOBAL_IC { return "LD_GLOBAL_IC" }; if op == OP_ST_GLOBAL_IC { return "ST_GLOBAL_IC" }
+    if op == OP_NEW_ENV { return "NEW_ENV" }; if op == OP_LD_UPVAL { return "LD_UPVAL" }; if op == OP_ST_UPVAL { return "ST_UPVAL" }
+    if op == OP_MAKE_CLOSURE { return "MAKE_CLOSURE" }; if op == OP_LD_CALLEE_ENV { return "LD_CALLEE_ENV" }
+    if op == OP_ADD_R { return "ADD_R" }; if op == OP_SUB_R { return "SUB_R" }; if op == OP_MUL_R { return "MUL_R" }
+    if op == OP_DIV_R { return "DIV_R" }; if op == OP_MOD_R { return "MOD_R" }; if op == OP_NEG { return "NEG" }
+    if op == OP_ADD_SMI { return "ADD_SMI" }; if op == OP_SUB_SMI { return "SUB_SMI" }
+    if op == OP_BIT_AND { return "BIT_AND" }; if op == OP_BIT_OR { return "BIT_OR" }; if op == OP_BIT_XOR { return "BIT_XOR" }
+    if op == OP_BIT_NOT { return "BIT_NOT" }; if op == OP_SHL_R { return "SHL_R" }; if op == OP_SHR_R { return "SHR_R" }; if op == OP_USHR_R { return "USHR_R" }
+    if op == OP_INC_R { return "INC_R" }; if op == OP_DEC_R { return "DEC_R" }
+    if op == OP_EQ_STRICT { return "EQ_STRICT" }; if op == OP_NE_STRICT { return "NE_STRICT" }
+    if op == OP_EQ_LOOSE { return "EQ_LOOSE" }; if op == OP_NE_LOOSE { return "NE_LOOSE" }
+    if op == OP_LT_R { return "LT_R" }; if op == OP_LE_R { return "LE_R" }; if op == OP_GT_R { return "GT_R" }; if op == OP_GE_R { return "GE_R" }
+    if op == OP_NOT { return "NOT" }; if op == OP_TYPEOF { return "TYPEOF" }
+    if op == OP_IN { return "IN" }; if op == OP_INSTANCEOF { return "INSTANCEOF" }; if op == OP_FOR_IN_KEYS { return "FOR_IN_KEYS" }
+    if op == OP_JMP { return "JMP" }; if op == OP_JMP_TRUE { return "JMP_TRUE" }; if op == OP_JMP_FALSE { return "JMP_FALSE" }; if op == OP_THROW { return "THROW" }
+    if op == OP_NEW_OBJ { return "NEW_OBJ" }; if op == OP_NEW_ARR { return "NEW_ARR" }
+    if op == OP_LD_PROP_IC { return "LD_PROP_IC" }; if op == OP_ST_PROP_IC { return "ST_PROP_IC" }
+    if op == OP_LD_ELEM { return "LD_ELEM" }; if op == OP_ST_ELEM { return "ST_ELEM" }; if op == OP_DEL_PROP { return "DEL_PROP" }
+    if op == OP_LD_THIS_PROP_IC { return "LD_THIS_PROP_IC" }; if op == OP_ST_THIS_PROP_IC { return "ST_THIS_PROP_IC" }
+    if op == OP_NEW_REGEXP { return "NEW_REGEXP" }
+    if op == OP_CALL { return "CALL" }; if op == OP_CALL_DIRECT { return "CALL_DIRECT" }; if op == OP_CALL_METH_IC { return "CALL_METH_IC" }
+    if op == OP_NEW_CALL { return "NEW_CALL" }; if op == OP_RET { return "RET" }; if op == OP_EVAL { return "EVAL" }
+    if op == OP_LD_ARGUMENTS { return "LD_ARGUMENTS" }
+    if op == OP_JMP_LT_R { return "JMP_LT_R" }; if op == OP_JMP_LE_R { return "JMP_LE_R" }
+    if op == OP_JMP_GT_R { return "JMP_GT_R" }; if op == OP_JMP_GE_R { return "JMP_GE_R" }
+    if op == OP_JMP_LT_SMI { return "JMP_LT_SMI" }; if op == OP_JMP_EQ_SMI { return "JMP_EQ_SMI" }
+    if op == OP_JMP_EQ_R { return "JMP_EQ_R" }; if op == OP_JMP_NE_R { return "JMP_NE_R" }
+    if op == OP_INC_LT_LOOP { return "INC_LT_LOOP" }; if op == OP_LD_PROP_ADD { return "LD_PROP_ADD" }; if op == OP_ST_THIS_PROP { return "ST_THIS_PROP" }
+    return "OP_" + intToStr(int(op))
+}
+
+pub fn disassemble(f: &FunctionHeader, h: &js_cage.Heap, ics: &IcArena): str {
+    var out = "=== fn #" + intToStr(int(f.fnId)) + " " + f.name + " (arity=" + intToStr(int(f.arity)) +
+              ", frameW=" + intToStr(int(f.frameSize)) + ", ops=" + intToStr(len(f.code)) +
+              ", leaf=" + (if f.isLeaf { "true" } else { "false" }) + ") ===\n"
+    for pc in 0..len(f.code) {
+        let w = f.code[pc]
+        let op = opOf(w)
+        let a = regA(w); let b = regB(w); let c = regC(w)
+        let bx = immBx(w); let sbx = immSBx(w)
+        var line = "  " + intToStr(pc) + ": " + opName(op)
+        if op == OP_LDA_SMI || op == OP_ADD_SMI || op == OP_SUB_SMI {
+            line += " " + intToStr(sbx)
+        } else if op == OP_JMP || op == OP_JMP_TRUE || op == OP_JMP_FALSE ||
+                  op == OP_JMP_LT_R || op == OP_JMP_LE_R || op == OP_JMP_GT_R || op == OP_JMP_GE_R ||
+                  op == OP_JMP_EQ_R || op == OP_JMP_NE_R || op == OP_JMP_LT_SMI || op == OP_JMP_EQ_SMI {
+            line += " r" + intToStr(a) + ", -> " + intToStr(pc + 1 + sbx)
+        } else if op == OP_LD_PROP_IC || op == OP_ST_PROP_IC || op == OP_LD_GLOBAL_IC || op == OP_ST_GLOBAL_IC ||
+                  op == OP_LD_THIS_PROP_IC || op == OP_ST_THIS_PROP_IC || op == OP_CALL_METH_IC || op == OP_DEL_PROP || op == OP_LD_PROP_ADD {
+            let sym = ics.getKeySym(f.icBaseOff, bx)
+            let sn = if int(sym) < len(h.symNames) { h.symName(sym).clone() } else { "?" }
+            line += " r" + intToStr(a) + ", ic#" + intToStr(bx) + " (" + sn + ")"
+        } else if op == OP_LDA_CONST || op == OP_MAKE_CLOSURE || op == OP_NEW_OBJ || op == OP_CALL_DIRECT {
+            line += " a=" + intToStr(a) + ", bx=" + intToStr(bx)
+        } else {
+            line += " a=" + intToStr(a) + ", b=" + intToStr(b) + ", c=" + intToStr(c)
+        }
+        out += line + "\n"
+    }
+    return out
+}

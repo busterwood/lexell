@@ -1,0 +1,232 @@
+// js_val: Dual-Bank 64-Bit NaN-Boxed JsVal for LexJS v3.
+//
+// Preserves 100% of IEEE-754 f64 doubles without shifts or bias math by using
+// both positive (0x7FF8..0x7FFC) and negative (0xFFF8..0xFFFF) quiet-NaN banks:
+//   0x0000..0x7FF7 / 0x8000..0xFFF7 : Raw IEEE-754 f64 (including +-Inf, -0.0)
+//   0x7FF8                          : Canonical NaN (payload = 0)
+//   0x7FF9                          : TAG_INT      (low 32b = signed int32)
+//   0x7FFA                          : TAG_OBJ      (low 32b = 32B-aligned 4GB cage byte offset)
+//   0x7FFB                          : TAG_SPECIAL  (0=undef,1=null,2=false,3=true,4=tombstone,5=hole)
+//   0x7FFC                          : TAG_ACCESSOR ([setter_off/32:24 | getter_off/32:24])
+//   0xFFF8 + len (len = 0..6)       : TAG_ISTR     (0..6 raw UTF-8/ASCII bytes inline, \0-safe)
+//   0xFFFF                          : TAG_HSTR     (u32 String ID; bit 31: 0=interned, 1=heap/rope)
+
+import "math"
+
+pub type JsVal = u64
+pub type SymId = u32
+pub type ShapeId = u32
+
+pub const MASK_63: u64          = 0x7FFFFFFFFFFFFFFF
+pub const TAG_MASK: u64         = 0xFFFF000000000000
+pub const PAYLOAD_MASK: u64     = 0x0000FFFFFFFFFFFF
+pub const U32_MASK: u64         = 0x00000000FFFFFFFF
+pub const U24_MASK: u64         = 0x0000000000FFFFFF
+pub const SIGN_BIT: u64         = 0x8000000000000000
+
+// Positive quiet-NaN bank
+pub const TAG_NAN: u64          = 0x7FF8000000000000
+pub const TAG_INT: u64          = 0x7FF9000000000000
+pub const TAG_OBJ: u64          = 0x7FFA000000000000
+pub const TAG_SPECIAL: u64      = 0x7FFB000000000000
+pub const TAG_ACCESSOR: u64     = 0x7FFC000000000000
+
+// Negative quiet-NaN bank (inline 0..6B strings + heap/interned strings)
+pub const TAG_ISTR_BASE: u64    = 0xFFF8000000000000
+pub const TAG_ISTR_MAX: u64     = 0xFFFEFFFFFFFFFFFF
+pub const TAG_HSTR: u64         = 0xFFFF000000000000
+pub const HSTR_HEAP_BIT: u32    = 0x80000000
+
+// Upper-16-bit tag constants for fast shift-compare in JIT & VM
+pub const TAG16_NAN: u32        = 0x7FF8
+pub const TAG16_INT: u32        = 0x7FF9
+pub const TAG16_OBJ: u32        = 0x7FFA
+pub const TAG16_SPECIAL: u32    = 0x7FFB
+pub const TAG16_ACCESSOR: u32   = 0x7FFC
+pub const TAG16_ISTR_BASE: u32  = 0xFFF8
+pub const TAG16_HSTR: u32       = 0xFFFF
+
+// Special singleton payloads
+pub const SPEC_UNDEF: u64       = 0
+pub const SPEC_NULL: u64        = 1
+pub const SPEC_FALSE: u64       = 2
+pub const SPEC_TRUE: u64        = 3
+pub const SPEC_TOMBSTONE: u64   = 4
+pub const SPEC_HOLE: u64        = 5
+
+pub const JS_NAN: JsVal         = TAG_NAN
+pub const JS_UNDEF: JsVal       = TAG_SPECIAL | SPEC_UNDEF
+pub const JS_NULL: JsVal        = TAG_SPECIAL | SPEC_NULL
+pub const JS_FALSE: JsVal       = TAG_SPECIAL | SPEC_FALSE
+pub const JS_TRUE: JsVal        = TAG_SPECIAL | SPEC_TRUE
+pub const JS_TOMBSTONE: JsVal   = TAG_SPECIAL | SPEC_TOMBSTONE
+pub const JS_HOLE: JsVal        = TAG_SPECIAL | SPEC_HOLE
+pub const JS_EMPTY_STR: JsVal   = TAG_ISTR_BASE
+
+pub const NO_SYM: SymId         = 0xFFFFFFFF
+pub const NO_SHAPE: ShapeId     = 0xFFFFFFFF
+
+const MASK_63_INT: int          = 0x7FFFFFFFFFFFFFFF
+
+pub fn intBitsToU64(x: int): u64 {
+    if x >= 0 { return u64(x) }
+    return SIGN_BIT | u64(x & MASK_63_INT)
+}
+
+pub fn u64BitsToInt(x: u64): int {
+    if (x & SIGN_BIT) == u64(0) { return int(x) }
+    return (-9223372036854775807 - 1) | int(x & MASK_63)
+}
+
+pub fn i32ToU32Bits(x: i32): u32 {
+    return u32(int(x) & 0xFFFFFFFF)
+}
+
+pub fn u32BitsToI32(x: u32): i32 {
+    let v = int(x)
+    return if v >= 0x80000000 { i32(v - 4294967296) } else { i32(v) }
+}
+
+// ---------------------------------------------------------------- Constructors
+
+pub fn valInt(v: i32): JsVal {
+    return TAG_INT | u64(i32ToU32Bits(v))
+}
+
+pub fn valFloat(f: float): JsVal {
+    if f != f { return JS_NAN }
+    return intBitsToU64(math.bitsOf(f))
+}
+
+pub fn valNum(f: float): JsVal {
+    if f != f { return JS_NAN }
+    let bits = intBitsToU64(math.bitsOf(f))
+    // Preserve -0.0 as f64
+    if bits == SIGN_BIT { return bits }
+    if f >= -2147483648.0f && f <= 2147483647.0f {
+        let iv = i32(int(f))
+        if float(int(iv)) == f {
+            return valInt(iv)
+        }
+    }
+    return bits
+}
+
+pub fn valObj(cageOff: u32): JsVal {
+    return TAG_OBJ | u64(cageOff)
+}
+
+pub fn valBool(b: bool): JsVal {
+    return if b { JS_TRUE } else { JS_FALSE }
+}
+
+// Encodes (getterOff, setterOff) as 24+24-bit 32B-unit indices (addresses full 4GB cage!).
+// Either offset may be 0 to indicate absent getter/setter.
+pub fn valAccessor(getterOff: u32, setterOff: u32): JsVal {
+    let gUnit = u64(getterOff >> 5) & U24_MASK
+    let sUnit = u64(setterOff >> 5) & U24_MASK
+    return TAG_ACCESSOR | gUnit | (sUnit << 24)
+}
+
+pub fn accessorGetterOff(v: JsVal): u32 {
+    return u32((v & U24_MASK) << 5)
+}
+
+pub fn accessorSetterOff(v: JsVal): u32 {
+    return u32(((v >> 24) & U24_MASK) << 5)
+}
+
+// Encodes 0..6 raw bytes inline in a single JsVal (\0-safe, exact length in tag 0xFFF8 + len).
+pub fn valInlineStrBytes(b: &[byte], start: int, n: int): JsVal {
+    var pay = u64(0)
+    for i in 0..n {
+        pay |= u64(b[start + i]) << (i * 8)
+    }
+    return (TAG_ISTR_BASE + (u64(n) << 48)) | pay
+}
+
+pub fn valInlineStr(s: &str): JsVal {
+    let n = len(s)
+    var pay = u64(0)
+    for i in 0..n {
+        pay |= u64(strByte(s, i)) << (i * 8)
+    }
+    return (TAG_ISTR_BASE + (u64(n) << 48)) | pay
+}
+
+pub fn valSymStr(symId: SymId): JsVal {
+    return TAG_HSTR | u64(symId & (~HSTR_HEAP_BIT))
+}
+
+pub fn valHeapStr(strId: u32): JsVal {
+    return TAG_HSTR | u64(strId | HSTR_HEAP_BIT)
+}
+
+// ---------------------------------------------------------------- Predicates & Extractors
+
+pub fn isFloat(v: JsVal): bool {
+    let mag = v & MASK_63
+    return mag < TAG_NAN || v == TAG_NAN
+}
+
+pub fn isInt(v: JsVal): bool { return (v & TAG_MASK) == TAG_INT }
+pub fn isNumber(v: JsVal): bool { return isInt(v) || isFloat(v) }
+pub fn isObj(v: JsVal): bool { return (v & TAG_MASK) == TAG_OBJ }
+pub fn isSpecial(v: JsVal): bool { return (v & TAG_MASK) == TAG_SPECIAL }
+pub fn isAccessor(v: JsVal): bool { return (v & TAG_MASK) == TAG_ACCESSOR }
+pub fn isInlineStr(v: JsVal): bool { return v >= TAG_ISTR_BASE && v <= TAG_ISTR_MAX }
+pub fn isHeapStr(v: JsVal): bool { return (v & TAG_MASK) == TAG_HSTR }
+pub fn isStr(v: JsVal): bool { return v >= TAG_ISTR_BASE }
+pub fn isBool(v: JsVal): bool { return v == JS_FALSE || v == JS_TRUE }
+pub fn isNullish(v: JsVal): bool { return v == JS_UNDEF || v == JS_NULL }
+
+pub fn asInt(v: JsVal): i32 { return u32BitsToI32(u32(v & U32_MASK)) }
+pub fn asFloatRaw(v: JsVal): float { return math.fromBits(u64BitsToInt(v)) }
+pub fn asFloat(v: JsVal): float {
+    if isInt(v) { return float(int(asInt(v))) }
+    return math.fromBits(u64BitsToInt(v))
+}
+pub fn asObjOff(v: JsVal): u32 { return u32(v & U32_MASK) }
+
+pub fn hstrIsHeap(v: JsVal): bool { return (u32(v & U32_MASK) & HSTR_HEAP_BIT) != u32(0) }
+pub fn hstrId(v: JsVal): u32 { return u32(v & U32_MASK) & (~HSTR_HEAP_BIT) }
+
+pub fn inlineStrLen(v: JsVal): int {
+    return int(((v >> 48) & u64(0xFFFF)) - u64(TAG16_ISTR_BASE))
+}
+
+pub fn inlineStrByte(v: JsVal, i: int): byte {
+    return byte((v >> (i * 8)) & u64(0xFF))
+}
+
+pub fn inlineStrToStr(v: JsVal): str {
+    let n = inlineStrLen(v)
+    if n == 0 { return "" }
+    var bs: []byte = withCapacity(n)
+    for i in 0..n { append(mut &bs, byte((v >> (i * 8)) & u64(0xFF))) }
+    return strFromBytes(&bs)
+}
+
+// Fast numeric equality (handles int32 vs f64 and -0.0 === +0.0, NaN !== NaN)
+pub fn numEqStrict(a: JsVal, b: JsVal): bool {
+    if isInt(a) && isInt(b) { return a == b }
+    if !isNumber(a) || !isNumber(b) { return false }
+    let fa = asFloat(a)
+    let fb = asFloat(b)
+    return fa == fb
+}
+
+// Fast truthiness for non-heap-string values (heap strings checked by length > 0 in cage)
+pub fn isTruthyNoHeap(v: JsVal): bool {
+    if v == JS_FALSE || v == JS_UNDEF || v == JS_NULL || v == JS_NAN || v == JS_HOLE || v == JS_EMPTY_STR {
+        return false
+    }
+    if v == JS_TRUE || isObj(v) { return true }
+    if isInt(v) { return (v & U32_MASK) != u64(0) }
+    if isInlineStr(v) { return inlineStrLen(v) > 0 }
+    if isFloat(v) {
+        let f = asFloatRaw(v)
+        return f != 0.0f && !f.isNaN()
+    }
+    return true
+}
