@@ -812,9 +812,53 @@ fn isSupportedOp(op: byte): bool {
         op == js_value.OP_CALL || op == js_value.OP_CALL_METHOD
 }
 
+// Inline flat mutable ASCII heap-string equality in JitFunc (RAX != RCX, both tagged 0xFFFC).
+// Compares (len, hash) in one 64-bit load/cmp; if equal, compares bytes 8-at-a-time in mutStrPool.
+// Clobbers: RAX, RCX, RDX, R8, R9, R10, R11.
+fn emitFnHeapStrEq(a: mut &x64.Asm, onEq: int, onNeq: int, bail: int) {
+    a.movRR(4, x64.RAX, x64.RAX)
+    a.movRR(4, x64.RCX, x64.RCX)
+    a.aluRM(x64.CMP, 8, x64.RAX, x64.mem(x64.R13, FCTX_STRINGS_LEN)); a.jcc(x64.CC_AE, bail)
+    a.aluRM(x64.CMP, 8, x64.RCX, x64.mem(x64.R13, FCTX_STRINGS_LEN)); a.jcc(x64.CC_AE, bail)
+    a.shiftI(x64.SHL, 8, x64.RAX, 4)
+    a.shiftI(x64.SHL, 8, x64.RCX, 4)
+    a.load(8, x64.R8, x64.mem(x64.R13, FCTX_STRINGS_PTR))
+    a.test(8, x64.R8, x64.R8); a.jcc(x64.CC_E, bail)
+    // Check both are flat mutable ASCII: roBufId==0 && STR_FLAG_ASCII && !STR_FLAG_ROPE
+    a.load(4, x64.RDX, x64.memx(x64.R8, x64.RAX, 1, 0))
+    a.aluI(x64.AND, 4, x64.RDX, 0x0014FFFF); a.aluI(x64.CMP, 4, x64.RDX, 0x00040000); a.jcc(x64.CC_NE, bail)
+    a.load(4, x64.RDX, x64.memx(x64.R8, x64.RCX, 1, 0))
+    a.aluI(x64.AND, 4, x64.RDX, 0x0014FFFF); a.aluI(x64.CMP, 4, x64.RDX, 0x00040000); a.jcc(x64.CC_NE, bail)
+    // 1-instruction check of BOTH len (low 32) AND FNV-1a hash (high 32)!
+    a.load(8, x64.R9, x64.memx(x64.R8, x64.RAX, 1, 8))
+    a.aluRM(x64.CMP, 8, x64.R9, x64.memx(x64.R8, x64.RCX, 1, 8)); a.jcc(x64.CC_NE, onNeq)
+    a.movRR(4, x64.R9, x64.R9) // r9 = len
+    a.test(4, x64.R9, x64.R9); a.jcc(x64.CC_E, onEq)
+    a.load(4, x64.RAX, x64.memx(x64.R8, x64.RAX, 1, 4)) // offA
+    a.load(4, x64.RCX, x64.memx(x64.R8, x64.RCX, 1, 4)) // offB
+    a.load(8, x64.R10, x64.mem(x64.R13, FCTX_STR_POOL_PTR))
+    a.test(8, x64.R10, x64.R10); a.jcc(x64.CC_E, bail)
+    a.alu(x64.ADD, 8, x64.RAX, x64.R10)
+    a.alu(x64.ADD, 8, x64.RCX, x64.R10)
+    let wLoop = a.newLabel(); let bLoop = a.newLabel()
+    a.bind(wLoop)
+    a.aluI(x64.CMP, 8, x64.R9, 8); a.jcc(x64.CC_B, bLoop)
+    a.load(8, x64.RDX, x64.mem(x64.RAX, 0))
+    a.aluRM(x64.CMP, 8, x64.RDX, x64.mem(x64.RCX, 0)); a.jcc(x64.CC_NE, onNeq)
+    a.aluI(x64.ADD, 8, x64.RAX, 8); a.aluI(x64.ADD, 8, x64.RCX, 8); a.aluI(x64.SUB, 8, x64.R9, 8)
+    a.jmp(wLoop)
+    a.bind(bLoop)
+    a.test(8, x64.R9, x64.R9); a.jcc(x64.CC_E, onEq)
+    a.loadZX(1, x64.RDX, x64.mem(x64.RAX, 0))
+    a.loadZX(1, x64.R11, x64.mem(x64.RCX, 0))
+    a.alu(x64.CMP, 4, x64.RDX, x64.R11); a.jcc(x64.CC_NE, onNeq)
+    a.aluI(x64.ADD, 8, x64.RAX, 1); a.aluI(x64.ADD, 8, x64.RCX, 1); a.aluI(x64.SUB, 8, x64.R9, 1)
+    a.jmp(bLoop)
+}
+
 // Shared fused compare-and-branch-if-false emitter (cmpKind: 0:<, 1:<=, 2:>, 3:>=, 4:==, 5:!=, 6:===, 7:!==).
 // Jumps to `onFalse` when comparison is FALSE, falls through when TRUE, or jumps to `bail` on slow types.
-fn emitCmpJmpFalse(a: mut &x64.Asm, aReg: int, bReg: int, cmpKind: int, onFalse: int, bail: int) {
+fn emitCmpJmpFalse(a: mut &x64.Asm, aReg: int, bReg: int, cmpKind: int, onFalse: int, bail: int, hasFnStrCtx: bool) {
     let fall = a.newLabel()
     a.load(8, x64.RAX, regMem(aReg))
     a.load(8, x64.RCX, regMem(bReg))
@@ -864,8 +908,15 @@ fn emitCmpJmpFalse(a: mut &x64.Asm, aReg: int, bReg: int, cmpKind: int, onFalse:
         a.aluI(x64.CMP, 4, x64.RDX, 0xFFFD); a.jcc(x64.CC_E, okTag)
         a.aluI(x64.CMP, 4, x64.RDX, 0xFFFC); a.jcc(x64.CC_NE, bail)
         a.bind(chkHeapStr)
-        a.alu(x64.CMP, 8, x64.RAX, x64.RCX); a.jcc(x64.CC_NE, bail)
+        let diffHeapEq = a.newLabel()
+        a.alu(x64.CMP, 8, x64.RAX, x64.RCX); a.jcc(x64.CC_NE, diffHeapEq)
         if isEq { a.jmp(fall) } else { a.jmp(onFalse) }
+        a.bind(diffHeapEq)
+        if hasFnStrCtx {
+            emitFnHeapStrEq(a, if isEq { fall } else { onFalse }, if isEq { onFalse } else { fall }, bail)
+        } else {
+            a.jmp(bail)
+        }
         a.bind(okTag)
         a.alu(x64.CMP, 8, x64.RAX, x64.RCX)
         a.jcc(if isEq { x64.CC_NE } else { x64.CC_E }, onFalse)
@@ -894,9 +945,18 @@ fn emitCmpJmpFalse(a: mut &x64.Asm, aReg: int, bReg: int, cmpKind: int, onFalse:
         a.aluI(x64.CMP, 4, x64.RDX, 0xFFFD); a.jcc(x64.CC_E, doBitCmp)
         a.aluI(x64.CMP, 4, x64.RDX, 0xFFFC); a.jcc(x64.CC_E, isHeapSame)
         a.aluI(x64.CMP, 4, x64.RDX, 0xFFFF); a.jcc(x64.CC_NE, tryFloat)
-        a.bind(isHeapSame)
         a.alu(x64.CMP, 8, x64.RAX, x64.RCX); a.jcc(x64.CC_NE, bail)
         if isEq { a.jmp(fall) } else { a.jmp(onFalse) }
+        a.bind(isHeapSame)
+        let diffStrStrict = a.newLabel()
+        a.alu(x64.CMP, 8, x64.RAX, x64.RCX); a.jcc(x64.CC_NE, diffStrStrict)
+        if isEq { a.jmp(fall) } else { a.jmp(onFalse) }
+        a.bind(diffStrStrict)
+        if hasFnStrCtx {
+            emitFnHeapStrEq(a, if isEq { fall } else { onFalse }, if isEq { onFalse } else { fall }, bail)
+        } else {
+            a.jmp(bail)
+        }
         a.bind(diffTag)
         // Different top-16-bit tags: if either >= 0xFFFA (non-number), only (SHORT_STR vs HEAP_STR) can ever be ===
         let notBothNumCheck = a.newLabel()
@@ -1442,7 +1502,7 @@ fn emitPureLeafInline(
             js_value.OP_CMP_JMP_FALSE {
                 let tgt = (pc + 2) + int(i32(lp.code[pc + 1]))
                 let take = a.newLabel(); let fall = a.newLabel()
-                emitCmpJmpFalse(a, la, lb, lc, take, leafBail)
+                emitCmpJmpFalse(a, la, lb, lc, take, leafBail, false)
                 a.jmp(fall)
                 a.bind(take)
                 if tgt <= pc {
@@ -2381,7 +2441,7 @@ pub fn (c: mut &JitCache) compileLoop(
                 let tgt = (pc + 2) + int(i32(proto.code[pc + 1]))
                 let bail = jb.bailLabel(pc)
                 let take = jb.a.newLabel(); let fall = jb.a.newLabel()
-                emitCmpJmpFalse(mut &jb.a, aReg, bReg, cReg, take, bail)
+                emitCmpJmpFalse(mut &jb.a, aReg, bReg, cReg, take, bail, false)
                 jb.a.jmp(fall)
                 jb.a.bind(take)
                 jb.emitJumpTo(pc, tgt)
@@ -2975,6 +3035,10 @@ const FN_STR_SLOTS: int = 2
 const FCTX_ARR_BASE: int = 216
 const FN_ARR_SLOTS: int = 8
 const FCTX_AVX_PIC_PTR: int = 472
+const FCTX_OBJECTS_PTR: int = 480
+const FCTX_STRINGS_PTR: int = 488
+const FCTX_STRINGS_LEN: int = 496
+const FCTX_STR_POOL_PTR: int = 504
 
 fn isFnSupportedOp(op: byte): bool {
     return op == js_value.OP_NOP || op == js_value.OP_MOV || op == js_value.OP_LOAD_INT ||
@@ -3638,12 +3702,21 @@ pub fn (c: mut &JitCache) compileFunc(h: &js_value.JsHeap, protoIdx: int, global
                 fb.a.sse66(x64.UCOMISD, 0, 1); fb.a.jcc(x64.CC_P, neL); fb.a.jcc(x64.CC_E, eqL); fb.a.jmp(neL)
                 fb.a.bind(notBothNum)
                 fb.a.alu(x64.CMP, 8, x64.RAX, x64.RCX); fb.a.jcc(x64.CC_E, eqL)
+                let chkBothStr = fb.a.newLabel()
+                let notBothStr = fb.a.newLabel()
                 fb.a.movRR(8, x64.RDX, x64.RAX); fb.a.shiftI(x64.SHR, 8, x64.RDX, 48)
-                fb.a.aluI(x64.CMP, 4, x64.RDX, 0xFFFC); fb.a.jcc(x64.CC_E, bail)
+                fb.a.movRR(8, x64.R8, x64.RCX); fb.a.shiftI(x64.SHR, 8, x64.R8, 48)
+                fb.a.aluI(x64.CMP, 4, x64.RDX, 0xFFFC); fb.a.jcc(x64.CC_NE, notBothStr)
+                fb.a.aluI(x64.CMP, 4, x64.R8, 0xFFFC); fb.a.jcc(x64.CC_NE, chkBothStr)
+                emitFnHeapStrEq(mut &fb.a, eqL, neL, bail)
+                fb.a.bind(chkBothStr)
+                fb.a.aluI(x64.CMP, 4, x64.R8, 0xFFFB); fb.a.jcc(x64.CC_E, bail)
+                fb.a.jmp(neL)
+                fb.a.bind(notBothStr)
                 fb.a.aluI(x64.CMP, 4, x64.RDX, 0xFFFF); fb.a.jcc(x64.CC_E, bail)
-                fb.a.movRR(8, x64.RDX, x64.RCX); fb.a.shiftI(x64.SHR, 8, x64.RDX, 48)
-                fb.a.aluI(x64.CMP, 4, x64.RDX, 0xFFFC); fb.a.jcc(x64.CC_E, bail)
-                fb.a.aluI(x64.CMP, 4, x64.RDX, 0xFFFF); fb.a.jcc(x64.CC_E, bail)
+                fb.a.aluI(x64.CMP, 4, x64.R8, 0xFFFF); fb.a.jcc(x64.CC_E, bail)
+                fb.a.aluI(x64.CMP, 4, x64.RDX, 0xFFFB); fb.a.jcc(x64.CC_NE, neL)
+                fb.a.aluI(x64.CMP, 4, x64.R8, 0xFFFC); fb.a.jcc(x64.CC_E, bail)
                 fb.a.jmp(neL)
                 fb.a.bind(retT); fb.a.movRI(x64.RAX, I64_JS_TRUE); fb.a.jmp(done)
                 fb.a.bind(retF); fb.a.movRI(x64.RAX, I64_JS_FALSE)
@@ -3739,7 +3812,7 @@ pub fn (c: mut &JitCache) compileFunc(h: &js_value.JsHeap, protoIdx: int, global
                     else if cReg == 4 || cReg == 6 { fb.a.jcc(x64.CC_NE, take) }
                     else { fb.a.jcc(x64.CC_E, take) }
                 } else {
-                    emitCmpJmpFalse(mut &fb.a, aReg, bReg, cReg, take, bail)
+                    emitCmpJmpFalse(mut &fb.a, aReg, bReg, cReg, take, bail, true)
                 }
                 fb.a.jmp(fall)
                 fb.a.bind(take)
@@ -3808,20 +3881,22 @@ pub fn (c: mut &JitCache) compileFunc(h: &js_value.JsHeap, protoIdx: int, global
                         if aReg < rCount { bbInt[aReg] = false; bbShape[aReg] = u16(0) }
                         emitted = true
                     } else if ic.extIdx == js_value.IC_EXT_STR_LEN {
+                        // Direct heap-wide flat ASCII string.length + inline short string length
                         fb.a.load(8, x64.RAX, regMem(bReg))
                         let hitSLen = fb.a.newLabel()
                         let tryShortS = fb.a.newLabel()
-                        for k in 0..FN_STR_SLOTS {
-                            let sOff = FCTX_STR_BASE + k * 24
-                            let missK = if k + 1 < FN_STR_SLOTS { fb.a.newLabel() } else { tryShortS }
-                            fb.a.aluRM(x64.CMP, 8, x64.RAX, x64.mem(x64.R13, sOff)); fb.a.jcc(x64.CC_NE, missK)
-                            fb.a.load(8, x64.RAX, x64.mem(x64.R13, sOff + 16))
-                            fb.a.alu(x64.OR, 8, x64.RAX, x64.R15)
-                            fb.a.jmp(hitSLen)
-                            if k + 1 < FN_STR_SLOTS { fb.a.bind(missK) }
-                        }
-                        fb.a.bind(tryShortS)
                         fb.a.movRR(8, x64.RDX, x64.RAX); fb.a.shiftI(x64.SHR, 8, x64.RDX, 48)
+                        fb.a.aluI(x64.CMP, 4, x64.RDX, 0xFFFC); fb.a.jcc(x64.CC_NE, tryShortS)
+                        fb.a.movRR(4, x64.RAX, x64.RAX)
+                        fb.a.aluRM(x64.CMP, 8, x64.RAX, x64.mem(x64.R13, FCTX_STRINGS_LEN)); fb.a.jcc(x64.CC_AE, bail)
+                        fb.a.shiftI(x64.SHL, 8, x64.RAX, 4)
+                        fb.a.load(8, x64.R8, x64.mem(x64.R13, FCTX_STRINGS_PTR))
+                        fb.a.load(4, x64.RDX, x64.memx(x64.R8, x64.RAX, 1, 0))
+                        fb.a.aluI(x64.AND, 4, x64.RDX, 0x0014FFFF); fb.a.aluI(x64.CMP, 4, x64.RDX, 0x00040000); fb.a.jcc(x64.CC_NE, bail)
+                        fb.a.load(4, x64.RAX, x64.memx(x64.R8, x64.RAX, 1, 8)) // len
+                        fb.a.alu(x64.OR, 8, x64.RAX, x64.R15)
+                        fb.a.jmp(hitSLen)
+                        fb.a.bind(tryShortS)
                         fb.a.aluI(x64.CMP, 4, x64.RDX, 0xFFFB); fb.a.jcc(x64.CC_NE, bail)
                         fb.a.shiftI(x64.SHR, 8, x64.RAX, 40); fb.a.aluI(x64.AND, 4, x64.RAX, 7)
                         fb.a.alu(x64.OR, 8, x64.RAX, x64.R15)
@@ -4124,7 +4199,6 @@ pub fn (c: mut &JitCache) compileFunc(h: &js_value.JsHeap, protoIdx: int, global
                     let missK = if k + 1 < FN_ARR_SLOTS { fb.a.newLabel() } else { bail }
                     fb.a.aluRM(x64.CMP, 8, x64.RAX, x64.mem(x64.R13, aOff)); fb.a.jcc(x64.CC_NE, missK)
                     fb.a.aluRM(x64.CMP, 8, x64.RCX, x64.mem(x64.R13, aOff + 16)); fb.a.jcc(x64.CC_AE, bail)
-                    // Write barrier guard on heap-pointer stores into Old array
                     let barOk = fb.a.newLabel()
                     fb.a.movRI(x64.RDX, I64_PREFIX_STR); fb.a.alu(x64.CMP, 8, x64.R10, x64.RDX); fb.a.jcc(x64.CC_B, barOk)
                     fb.a.movRR(4, x64.R8, x64.RAX); fb.a.shiftI(x64.SHL, 8, x64.R8, 4)
@@ -4158,7 +4232,7 @@ pub fn (c: mut &JitCache) compileFunc(h: &js_value.JsHeap, protoIdx: int, global
                     fb.a.bind(tryNative)
                 }
 
-                // Fast inline String.prototype.charCodeAt(idx) intrinsic on pinned flat ASCII strings
+                // Fast inline String.prototype.charCodeAt(idx) on ANY flat ASCII heap string or short string!
                 if isMethod && cReg == 1 {
                     let tryNotCharCode = fb.a.newLabel()
                     fb.a.aluRM(x64.CMP, 8, x64.RAX, x64.mem(x64.R13, FCTX_CHAR_CODE_AT_FN))
@@ -4169,17 +4243,32 @@ pub fn (c: mut &JitCache) compileFunc(h: &js_value.JsHeap, protoIdx: int, global
                     fb.a.test(4, x64.RCX, x64.RCX); fb.a.jcc(x64.CC_S, bail)
                     fb.a.movRR(4, x64.RCX, x64.RCX)
                     let ccHit = fb.a.newLabel()
-                    for k in 0..FN_STR_SLOTS {
-                        let sOff = FCTX_STR_BASE + k * 24
-                        let missK = if k + 1 < FN_STR_SLOTS { fb.a.newLabel() } else { bail }
-                        fb.a.aluRM(x64.CMP, 8, x64.RSI, x64.mem(x64.R13, sOff)); fb.a.jcc(x64.CC_NE, missK)
-                        fb.a.aluRM(x64.CMP, 8, x64.RCX, x64.mem(x64.R13, sOff + 16)); fb.a.jcc(x64.CC_AE, bail)
-                        fb.a.load(8, x64.RDX, x64.mem(x64.R13, sOff + 8))
-                        fb.a.loadZX(1, x64.RAX, x64.memx(x64.RDX, x64.RCX, 1, 0))
-                        fb.a.alu(x64.OR, 8, x64.RAX, x64.R15)
-                        fb.a.jmp(ccHit)
-                        if k + 1 < FN_STR_SLOTS { fb.a.bind(missK) }
-                    }
+                    let ccShort = fb.a.newLabel()
+                    fb.a.movRR(8, x64.RDX, x64.RSI); fb.a.shiftI(x64.SHR, 8, x64.RDX, 48)
+                    fb.a.aluI(x64.CMP, 4, x64.RDX, 0xFFFC); fb.a.jcc(x64.CC_NE, ccShort)
+                    fb.a.movRR(4, x64.RSI, x64.RSI)
+                    fb.a.aluRM(x64.CMP, 8, x64.RSI, x64.mem(x64.R13, FCTX_STRINGS_LEN)); fb.a.jcc(x64.CC_AE, bail)
+                    fb.a.shiftI(x64.SHL, 8, x64.RSI, 4)
+                    fb.a.load(8, x64.R8, x64.mem(x64.R13, FCTX_STRINGS_PTR))
+                    fb.a.load(4, x64.RDX, x64.memx(x64.R8, x64.RSI, 1, 0))
+                    fb.a.aluI(x64.AND, 4, x64.RDX, 0x0014FFFF); fb.a.aluI(x64.CMP, 4, x64.RDX, 0x00040000); fb.a.jcc(x64.CC_NE, bail)
+                    fb.a.load(4, x64.RDX, x64.memx(x64.R8, x64.RSI, 1, 8)) // len
+                    fb.a.alu(x64.CMP, 8, x64.RCX, x64.RDX); fb.a.jcc(x64.CC_AE, bail)
+                    fb.a.load(4, x64.RDX, x64.memx(x64.R8, x64.RSI, 1, 4)) // off
+                    fb.a.load(8, x64.R9, x64.mem(x64.R13, FCTX_STR_POOL_PTR))
+                    fb.a.test(8, x64.R9, x64.R9); fb.a.jcc(x64.CC_E, bail)
+                    fb.a.alu(x64.ADD, 8, x64.RDX, x64.RCX)
+                    fb.a.loadZX(1, x64.RAX, x64.memx(x64.R9, x64.RDX, 1, 0))
+                    fb.a.alu(x64.OR, 8, x64.RAX, x64.R15)
+                    fb.a.jmp(ccHit)
+                    fb.a.bind(ccShort)
+                    fb.a.aluI(x64.CMP, 4, x64.RDX, 0xFFFB); fb.a.jcc(x64.CC_NE, bail)
+                    fb.a.movRR(8, x64.RDX, x64.RSI); fb.a.shiftI(x64.SHR, 8, x64.RDX, 40); fb.a.aluI(x64.AND, 4, x64.RDX, 7)
+                    fb.a.alu(x64.CMP, 4, x64.RCX, x64.RDX); fb.a.jcc(x64.CC_AE, bail)
+                    fb.a.shiftI(x64.SHL, 4, x64.RCX, 3)
+                    fb.a.shiftCL(x64.SHR, 8, x64.RSI)
+                    fb.a.movRR(4, x64.RAX, x64.RSI); fb.a.aluI(x64.AND, 4, x64.RAX, 0xFF)
+                    fb.a.alu(x64.OR, 8, x64.RAX, x64.R15)
                     fb.a.bind(ccHit)
                     fb.a.store(8, regMem(aReg), x64.RAX)
                     fb.a.jmp(callDone)
@@ -4450,9 +4539,13 @@ pub fn (c: mut &JitCache) runFunc(
     c.fnCtx[19] = u64(ptrAddrU64(&h.megaCacheFlat))
     c.fnCtx[20] = charCodeAtVal
     c.fnCtx[59] = if len(h.avxPics) > 0 { u64(ptrAddrU64(&h.avxPics)) } else { u64(0) }
-    // Pin up to 8 dense OBJ_ARRAYs (globalArrIc, direct args, 2D rows <= 4, 1-hop props) & 2 flat ASCII strings
+    c.fnCtx[60] = u64(0)
+    c.fnCtx[61] = if len(h.strMeta) > 0 { u64(ptrAddrU64(&h.strMeta)) } else { u64(0) }
+    c.fnCtx[62] = u64(len(h.strings))
+    c.fnCtx[63] = if len(h.mutStrPool) > 0 { u64(js_value.bytesDataAddr(&h.mutStrPool)) } else { u64(0) }
+    // Direct heap-wide strMeta replaces FN_STR_SLOTS scans; keep FN_ARR_SLOTS scan for OBJ_ARRAY!
     let needArr = c.funcs[fnIdx].usesArrScan
-    let needStr = c.funcs[fnIdx].usesStrScan
+    let needStr = false
     var arrSlot = 0
     var strSlot = 0
     if needArr {

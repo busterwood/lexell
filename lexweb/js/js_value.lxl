@@ -493,6 +493,7 @@ pub type JsHeap = record {
     pub roBuffers: []shm.RoBuf
     pub mutStrPool: []byte
     pub strings: []JsString
+    pub strMeta: []u64
     pub ropes: []JsRope
     pub objects: []JsObject
     pub objMeta: []u64
@@ -567,6 +568,8 @@ pub type JsHeap = record {
     pub avxPics: []u64
     pub shortPropKeys: []u64
     pub shortPropIds: []u32
+    pub asciiPropKeys: []u64
+    pub asciiPropIds: []u32
 }
 
 pub fn newJsHeap(): JsHeap {
@@ -577,7 +580,7 @@ pub fn newJsHeap(): JsHeap {
     let megaEmpty = MegaIcEntry{shapeId: NO_SHAPE, slotIdx: u16(0), propId: NO_IDX}
     let megaCache = array(MEGA_IC_SIZE, megaEmpty)
     return JsHeap{
-        roBuffers: [], mutStrPool: withCapacity(512), strings: withCapacity(64), ropes: [],
+        roBuffers: [], mutStrPool: withCapacity(512), strings: withCapacity(64), strMeta: withCapacity(128), ropes: [],
         objects: withCapacity(256), objMeta: withCapacity(512), propSlab: withCapacity(4096), propSlabLive: 0, shapes: shapes, protos: withCapacity(16),
         closures: withCapacity(16), upvalues: withCapacity(16), upvalFlat: withCapacity(32), promises: [],
         maps: [], sets: [], typedArrays: [], regexps: [], generators: [], nativeFns: [],
@@ -594,12 +597,16 @@ pub fn newJsHeap(): JsHeap {
         allocBytes: 0, gcThreshold: 2 * 1024 * 1024, minGcThreshold: 512 * 1024,
         lastUtf16StrIdx: NO_IDX, lastUtf16ByteOff: u32(0), lastUtf16CuIdx: u32(0), lastUtf16Len: NO_IDX,
         protoEpoch: u32(1), shapeEpoch: u32(1), megaCache: megaCache, megaCacheFlat: array(MEGA_IC_SIZE, u64(0)), polyIcs: [], avxPics: [],
-        shortPropKeys: array(256, u64(0)), shortPropIds: array(256, NO_IDX)
+        shortPropKeys: array(256, u64(0)), shortPropIds: array(256, NO_IDX),
+        asciiPropKeys: array(256, u64(0)), asciiPropIds: array(256, NO_IDX)
     }
 }
 
 pub fn (h: mut &JsHeap) clearShortPropCache() {
-    for i in 0..len(h.shortPropKeys) { h.shortPropKeys[i] = u64(0); h.shortPropIds[i] = NO_IDX }
+    for i in 0..len(h.shortPropKeys) {
+        h.shortPropKeys[i] = u64(0); h.shortPropIds[i] = NO_IDX
+        h.asciiPropKeys[i] = u64(0); h.asciiPropIds[i] = NO_IDX
+    }
 }
 
 pub fn (h: mut &JsHeap) invalidateProtos() {
@@ -961,15 +968,28 @@ pub fn (h: mut &JsHeap) releaseUnusedRoBufs(): int {
     return freed
 }
 
+pub fn (h: mut &JsHeap) syncStrMeta(si: int) {
+    let s = h.strings[si]
+    h.strMeta[si * 2] = u64(s.roBufId) | (u64(s.flags) << 16) | (u64(s.off) << 32)
+    h.strMeta[si * 2 + 1] = u64(s.len) | (u64(s.hash) << 32)
+}
+
 fn (h: mut &JsHeap) allocStrSlot(desc: JsString): u32 {
+    let m0 = u64(desc.roBufId) | (u64(desc.flags) << 16) | (u64(desc.off) << 32)
+    let m1 = u64(desc.len) | (u64(desc.hash) << 32)
     if len(h.freeStrings) > 0 {
         let idx = pop(mut &h.freeStrings)
         if idx == h.lastUtf16StrIdx { h.lastUtf16StrIdx = NO_IDX; h.lastUtf16Len = NO_IDX }
-        h.strings[int(idx)] = desc
+        let i = int(idx)
+        h.strings[i] = desc
+        h.strMeta[i * 2] = m0
+        h.strMeta[i * 2 + 1] = m1
         return idx
     }
     let idx = u32(len(h.strings))
     append(mut &h.strings, desc)
+    append(mut &h.strMeta, m0)
+    append(mut &h.strMeta, m1)
     return idx
 }
 
@@ -1163,6 +1183,7 @@ pub fn (h: mut &JsHeap) flattenStr(v: JsVal) {
     append(mut &h.freeRopes, oldRope)
     h.strings[i].flags = (fl & ~(STR_FLAG_ROPE | STR_FLAG_ASCII)) | (if ascii { STR_FLAG_ASCII } else { u16(0) })
     h.strings[i].roBufId = u16(0); h.strings[i].off = outOff; h.strings[i].hash = hash
+    h.syncStrMeta(i)
     if (fl & STR_FLAG_YOUNG) == u16(0) { h.oldFlattenedStrInNursery = true }
     if u32(i) == h.lastUtf16StrIdx { h.lastUtf16ByteOff = u32(0); h.lastUtf16CuIdx = u32(0) }
     h.allocBytes += total
@@ -1602,6 +1623,26 @@ pub fn (h: mut &JsHeap) internPropVal(v: JsVal): PropId {
     h.flattenStr(v)
     let s = h.strToLex(v)
     return h.internPropDynamic(&s)
+}
+
+/// Zero-alloc property-key interning from a non-NUL ASCII slice `s[from..to]`.
+/// Uses hardware x86-64-v3+ VAESENC (`u64.aesMix`) 256-slot cache for keys up to 8 bytes!
+pub fn (h: mut &JsHeap) internPropRange(s: &str, from: int, to: int): PropId {
+    let n = to - from
+    if n >= 1 && n <= 8 {
+        var bits: u64 = u64(0)
+        for i in 0..n { bits |= (u64(strByte(s, from + i)) << (i * 8)) }
+        let kMix: u64 = 0x9E3779B97F4A7C15
+        let slot = int(bits.aesMix(kMix) & u64(255))
+        if h.asciiPropKeys[slot] == bits { return h.asciiPropIds[slot] }
+        let keyStr = s[from..to]
+        let pid = h.internPropDynamic(&keyStr)
+        h.asciiPropKeys[slot] = bits
+        h.asciiPropIds[slot] = pid
+        return pid
+    }
+    let keyStr = s[from..to]
+    return h.internPropDynamic(&keyStr)
 }
 
 pub fn (h: &JsHeap) propName(id: PropId): &str { return &h.propNames[int(id)] }
