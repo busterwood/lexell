@@ -398,6 +398,8 @@ pub type Vm = record {
     pub moduleCache: FastMap[str, u32]
     pub moduleExportsStack: []u32
     pub currentModuleUrl: str
+    pub inEvalDepth: int
+    pub lazySources: []str
 }
 
 // ---------------------------------------------------------------- VM Stack Helpers
@@ -532,7 +534,9 @@ pub fn newVm(): Vm {
         moduleLoader: defaultModuleLoader,
         moduleCache: newFastMap(),
         moduleExportsStack: [],
-        currentModuleUrl: ""
+        currentModuleUrl: "",
+        inEvalDepth: 0,
+        lazySources: []
     }
 
     // Install core built-ins on Global, Object.prototype, Array.prototype, Function.prototype
@@ -1188,7 +1192,7 @@ pub fn (vm: mut &Vm) getPropSlow(objVal: js_val.JsVal, sym: u32): js_val.JsVal {
                         return bv
                     }
                     if sym == vm.symPrototype && curOff == objOff && curSid == js_cage.SCHEMA_CLOSURE && fnId >= 0 && fnId < len(vm.functions) {
-                        let csid = int(vm.functions[fnId].ctorSchemaId)
+                        let csid = int(vm.ensureFnProto(fnId, curOff))
                         return js_val.valObj(vm.h.schemas[csid].protoOff)
                     }
                     let supVal = vm.h.getOwnProp(bOff, vm.symSuperProto)
@@ -1198,7 +1202,7 @@ pub fn (vm: mut &Vm) getPropSlow(objVal: js_val.JsVal, sym: u32): js_val.JsVal {
                         continue
                     }
                 } else if sym == vm.symPrototype && curOff == objOff && curSid == js_cage.SCHEMA_CLOSURE && fnId >= 0 && fnId < len(vm.functions) {
-                    let csid = int(vm.functions[fnId].ctorSchemaId)
+                    let csid = int(vm.ensureFnProto(fnId, curOff))
                     return js_val.valObj(vm.h.schemas[csid].protoOff)
                 }
             }
@@ -3799,9 +3803,31 @@ fn (vm: mut &Vm) taSetElem(off: u32, idx: int, val: js_val.JsVal) {
     for k in 0..8 { cPokeByteVm(dp, p + k, int((bits >> (k * 8)) & u64(0xFF))) }
 }
 
+pub fn (vm: mut &Vm) ensureFnProto(fnId: int, optClosureOff: u32): u32 {
+    if fnId < 0 || fnId >= len(vm.functions) { return js_cage.SCHEMA_EMPTY }
+    if vm.functions[fnId].protoObjOff == u32(0) {
+        let po = vm.h.allocOldCell(js_cage.SCHEMA_PROTO_EMPTY, true)
+        let csid = vm.h.makeProtoSchema(po)
+        vm.functions[fnId].protoObjOff = po
+        vm.functions[fnId].ctorSchemaId = csid
+        append(mut &vm.h.extraRoots, js_val.valObj(po))
+        if optClosureOff != u32(0) {
+            vm.h.setProp(po, vm.symConstructor, js_val.valObj(optClosureOff))
+        }
+        if vm.jitFnTablePtr != nullPtr() && fnId < 16384 {
+            let cap7Bit = if vm.functions[fnId].ctorCap7 { u32(0x80000000) } else { u32(0) }
+            let ctorInfo = cap7Bit | (csid & u32(0x7FFFFFFF))
+            let meta = (u64(ctorInfo) << 32) | u64(vm.functions[fnId].arity)
+            js_cage.pokeU64(vm.jitFnTablePtr, fnId * 2 + 1, meta)
+        }
+        return csid
+    }
+    return vm.functions[fnId].ctorSchemaId
+}
+
 pub fn (vm: mut &Vm) initClosureCtor(cOff: u32, fnId: u32) {
     let fi = int(fnId)
-    if fi >= 0 && fi < len(vm.functions) {
+    if fi >= 0 && fi < len(vm.functions) && vm.functions[fi].protoObjOff != u32(0) {
         let csid = int(vm.functions[fi].ctorSchemaId)
         let po = vm.h.schemas[csid].protoOff
         if po != u32(0) && vm.h.getOwnProp(po, vm.symConstructor) == js_val.JS_HOLE {
@@ -4358,7 +4384,15 @@ pub fn (vm: mut &Vm) evalInEnv(src: &str, callerEnvNames: &[]str, callerEnvVal: 
     var evalFnId: u32 = u32(0)
     var hoisted: []js_compile.HoistedFn = []
     let useNames = if len(callerEnvNames) > 0 { callerEnvNames.clone() } else if callerFnId >= 0 && callerFnId < len(vm.functions) { vm.functions[callerFnId].envVarNames.clone() } else { [] }
-    match js_compile.compileEval(src, &useNames, mut &vm.h, mut &vm.ics, mut &vm.functions) {
+    var compRes: Result[js_compile.CompileOutput, str] = Err("")
+    if !cacheable && len(useNames) == 0 {
+        let sIdx = len(vm.lazySources)
+        append(mut &vm.lazySources, src.clone())
+        compRes = js_compile.compileEvalLazy(src, sIdx, &useNames, mut &vm.h, mut &vm.ics, mut &vm.functions)
+    } else {
+        compRes = js_compile.compileEval(src, &useNames, mut &vm.h, mut &vm.ics, mut &vm.functions)
+    }
+    match compRes {
         Ok(out) { evalFnId = out.entryFnId; hoisted = out.hoistedFns }
         Err(msg) { vm.hasException = true; vm.excVal = vm.h.newStr(&msg); return js_val.JS_UNDEF }
     }
@@ -4379,10 +4413,15 @@ pub fn (vm: mut &Vm) evalInEnv(src: &str, callerEnvNames: &[]str, callerEnvVal: 
     let calOff = vm.h.newClosure(evalFnId, callerEnvVal, vm.functions[int(evalFnId)].codePtrGeneric, nullPtr(), nullPtr())
     vm.stkSet(subBase - 3, js_val.valObj(calOff))
     vm.stkSet(subBase, thisVal)
+    if !cacheable { vm.inEvalDepth += 1 }
+    var outVal = js_val.JS_UNDEF
     if vm.jitEnabled {
-        return vm.runTier0Hooked(int(evalFnId), subBase, vm.tier1Hook)
+        outVal = vm.runTier0Hooked(int(evalFnId), subBase, vm.tier1Hook)
+    } else {
+        outVal = vm.runTier0(int(evalFnId), subBase)
     }
-    return vm.runTier0(int(evalFnId), subBase)
+    if !cacheable { vm.inEvalDepth -= 1 }
+    return outVal
 }
 
 // ---------------------------------------------------------------- Tier-0 Accumulator Interpreter
@@ -4417,13 +4456,33 @@ pub fn (vm: mut &Vm) defineAccessor(objVal: js_val.JsVal, sym: u32, fnVal: js_va
     vm.h.setProp(tgtOff, sym, js_val.valAccessor(gOff, sOff))
 }
 
+pub fn (vm: mut &Vm) materializeLazyFn(fnId: int) {
+    if fnId < 0 || fnId >= len(vm.functions) { return }
+    if !vm.functions[fnId].isLazy { return }
+    let sIdx = vm.functions[fnId].lazySrcIdx
+    let st = vm.functions[fnId].lazyStart
+    let en = vm.functions[fnId].lazyEnd
+    if sIdx < 0 || sIdx >= len(vm.lazySources) {
+        vm.functions[fnId].isLazy = false
+        return
+    }
+    let srcCopy = vm.lazySources[sIdx].clone()
+    match js_compile.compileLazyFn(&srcCopy, st, en, fnId, mut &vm.h, mut &vm.ics, mut &vm.functions) {
+        Ok(_) {}
+        Err(msg) {
+            vm.hasException = true
+            vm.excVal = vm.h.newStr(&msg)
+        }
+    }
+}
+
 pub fn (vm: mut &Vm) ctorSchemaForClosure(calOff: u32, fnId: int): u32 {
     let bagVal = vm.h.readInlineProp(calOff, 2)
     if js_val.isObj(bagVal) {
         let sv = vm.h.getOwnProp(js_val.asObjOff(bagVal), vm.symCtorSchema)
         if js_val.isInt(sv) { return u32(int(js_val.asInt(sv))) }
     }
-    return vm.functions[fnId].ctorSchemaId
+    return vm.ensureFnProto(fnId, calOff)
 }
 
 fn (vm: mut &Vm) invokeVal(calleeVal: js_val.JsVal, winBase: int, argc: int, isNew: bool): js_val.JsVal {
@@ -4442,6 +4501,10 @@ fn (vm: mut &Vm) invokeVal(calleeVal: js_val.JsVal, winBase: int, argc: int, isN
     }
     if sid == js_cage.SCHEMA_CLOSURE {
         let fnId = int(vm.h.cellAuxRaw(off))
+        if vm.functions[fnId].isLazy {
+            vm.materializeLazyFn(fnId)
+            if vm.hasException { return js_val.JS_UNDEF }
+        }
         if vm.functions[fnId].isGenerator || vm.functions[fnId].isAsync {
             return vm.startGenOrAsync(calleeVal, fnId, winBase, argc)
         }
@@ -5267,8 +5330,10 @@ pub fn dummyTier1Hook(vm: mut &Vm, targetFn: int, winBase: int, argc: int, isNew
 fn shouldUseTier1InT0(vm: &Vm, fnId: int): bool {
     if !vm.jitEnabled { return false }
     let f = &vm.functions[fnId]
-    if f.isGenerator || f.isAsync { return false }
+    if f.isGenerator || f.isAsync || f.isLazy { return false }
     if f.tier1Compiled { return true }
+    if vm.inEvalDepth > 0 { return f.hotness >= u32(64) }
+    if f.name == "<eval>" { return f.hotness >= u32(4) }
     if f.hasLoops {
         if len(f.code) <= 256 || f.icCount <= 24 { return f.hotness >= u32(1) }
         return f.hotness >= u32(2)
@@ -5506,6 +5571,13 @@ pub fn (vm: mut &Vm) runTier0Hooked(entryFnId: int, entryBase: int, onTier1: &fn
             let winW = opA
             let targetFn = opBx
             let newBase = base + winW
+            if vm.functions[targetFn].isLazy {
+                vm.materializeLazyFn(targetFn)
+                if vm.hasException {
+                    if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+                    continue
+                }
+            }
             let dArity = int(vm.functions[targetFn].arity)
             if vm.functions[targetFn].isGenerator || vm.functions[targetFn].isAsync {
                 vm.setLiveTop(newBase + dArity + 8)
@@ -5572,7 +5644,7 @@ pub fn (vm: mut &Vm) runTier0Hooked(entryFnId: int, entryBase: int, onTier1: &fn
                         if mSid == js_cage.SCHEMA_CLOSURE {
                             let mFnId = vm.h.cellAuxRaw(mOff)
                             let lowFl = flags & u16(0xFF)
-                            if mFnId < u32(0x8000) && rSid != js_cage.SCHEMA_DICT && int(mFnId) < len(vm.functions) && !vm.functions[int(mFnId)].isGenerator && !vm.functions[int(mFnId)].isAsync {
+                            if mFnId < u32(0x8000) && rSid != js_cage.SCHEMA_DICT && int(mFnId) < len(vm.functions) && !vm.functions[int(mFnId)].isGenerator && !vm.functions[int(mFnId)].isAsync && !vm.functions[int(mFnId)].isLazy {
                                 let noUpvals = vm.h.readInlineProp(mOff, 0) == js_val.JS_NULL || !vm.functions[int(mFnId)].usesUpvals
                                 if noUpvals && (st == 0 || lowFl == js_bc.IC_FLAG_METH) {
                                     targetSlot = u16(mFnId); resolved = true
@@ -5670,6 +5742,13 @@ pub fn (vm: mut &Vm) runTier0Hooked(entryFnId: int, entryBase: int, onTier1: &fn
                 continue
             }
             let targetFn = int(targetSlot)
+            if vm.functions[targetFn].isLazy {
+                vm.materializeLazyFn(targetFn)
+                if vm.hasException {
+                    if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+                    continue
+                }
+            }
             let arity = int(vm.functions[targetFn].arity)
             if (vm.ics.getFlags(icBase, icIdx) & u16(0xFF)) == js_bc.IC_FLAG_METH_CLOSURE {
                 vm.stkSet(newBase - 3, vm.ics.getMonoPtr(icBase, icIdx))
@@ -5705,6 +5784,13 @@ pub fn (vm: mut &Vm) runTier0Hooked(entryFnId: int, entryBase: int, onTier1: &fn
                 let cSid = vm.h.cellShape(cOff)
                 if cSid == js_cage.SCHEMA_CLOSURE {
                     let targetFn = int(vm.h.cellAuxRaw(cOff))
+                    if vm.functions[targetFn].isLazy {
+                        vm.materializeLazyFn(targetFn)
+                        if vm.hasException {
+                            if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+                            continue
+                        }
+                    }
                     if !isNew && (vm.functions[targetFn].isGenerator || vm.functions[targetFn].isAsync) {
                         vm.setLiveTop(newBase + argc + 8)
                         acc = vm.startGenOrAsync(calVal, targetFn, newBase, argc)
@@ -6084,7 +6170,15 @@ pub fn (vm: mut &Vm) eval(src: &str): Result[js_val.JsVal, str] {
     let prevFnCount = len(vm.functions)
     var entryFnId: u32 = u32(0)
     var hoisted: []js_compile.HoistedFn = []
-    match js_compile.compileScript(src, mut &vm.h, mut &vm.ics, mut &vm.functions) {
+    var compRes: Result[js_compile.CompileOutput, str] = Err("")
+    if len(src) > 4096 {
+        let sIdx = len(vm.lazySources)
+        append(mut &vm.lazySources, src.clone())
+        compRes = js_compile.compileScriptLazy(src, sIdx, mut &vm.h, mut &vm.ics, mut &vm.functions)
+    } else {
+        compRes = js_compile.compileScript(src, mut &vm.h, mut &vm.ics, mut &vm.functions)
+    }
+    match compRes {
         Ok(out) {
             entryFnId = out.entryFnId
             hoisted = out.hoistedFns

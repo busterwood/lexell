@@ -204,7 +204,7 @@ fn makeDummyVm(): js_vm.Vm {
         jitEnabled: false, jitThreshold: u32(30), jitTrampolinePtr: nullPtr(), jitFnTablePtr: nullPtr(), tier1Hook: js_vm.dummyTier1Hook, icHits: 0, icMisses: 0,
         hasLastDate: false, lastDateMs: 0, lastDateParts: js_vm.JsDateParts{year: 1970, month: 1, day: 1, weekday: 4, hour: 0, minute: 0, second: 0, ms: 0},
         genDidSuspend: false, genResumeIp: 0, genEntryIp: 0, genEntryAcc: js_val.JS_UNDEF, genThrowOnEntry: false,
-        moduleLoader: js_vm.defaultModuleLoader, moduleCache: newFastMap(), moduleExportsStack: [], currentModuleUrl: ""
+        moduleLoader: js_vm.defaultModuleLoader, moduleCache: newFastMap(), moduleExportsStack: [], currentModuleUrl: "", inEvalDepth: 0, lazySources: []
     }
 }
 
@@ -5377,6 +5377,7 @@ pub fn (jit: mut &JitEngine) compileFn(vm: mut &js_vm.Vm, fnId: int): bool {
 pub fn (jit: mut &JitEngine) compileFnEx(vm: mut &js_vm.Vm, fnId: int, forceRecompile: bool): bool {
     if jit.arenaFull { return false }
     if fnId < 0 || fnId >= len(vm.functions) { return false }
+    if vm.functions[fnId].isLazy { vm.materializeLazyFn(fnId) }
     if vm.functions[fnId].isGenerator || vm.functions[fnId].isAsync { return false }
     if vm.functions[fnId].tier1Compiled && !forceRecompile { return true }
 
@@ -5448,8 +5449,11 @@ pub fn (jit: mut &JitEngine) compileFnEx(vm: mut &js_vm.Vm, fnId: int, forceReco
     vm.functions[fnId].codeTotalBytes = hotBytes + coldBytes
     if fnId < FN_TABLE_SLOTS {
         js_cage.pokeU64(jit.fnTable, fnId * 2, entryAddr)
-        let cap7Bit = if vm.functions[fnId].ctorCap7 { u32(0x80000000) } else { u32(0) }
-        let ctorInfo = cap7Bit | (vm.functions[fnId].ctorSchemaId & u32(0x7FFFFFFF))
+        var ctorInfo = u32(0)
+        if vm.functions[fnId].protoObjOff != u32(0) {
+            let cap7Bit = if vm.functions[fnId].ctorCap7 { u32(0x80000000) } else { u32(0) }
+            ctorInfo = cap7Bit | (vm.functions[fnId].ctorSchemaId & u32(0x7FFFFFFF))
+        }
         let meta = (u64(ctorInfo) << 32) | u64(vm.functions[fnId].arity)
         js_cage.pokeU64(jit.fnTable, fnId * 2 + 1, meta)
     }
@@ -5458,9 +5462,11 @@ pub fn (jit: mut &JitEngine) compileFnEx(vm: mut &js_vm.Vm, fnId: int, forceReco
 
 // ---------------------------------------------------------------- Native Execution & Slow Bridge
 
-fn shouldTierUp(f: &js_bc.FunctionHeader, defaultThresh: u32): bool {
-    if f.isGenerator || f.isAsync { return false }
+fn shouldTierUp(f: &js_bc.FunctionHeader, defaultThresh: u32, inEval: bool): bool {
+    if f.isGenerator || f.isAsync || f.isLazy { return false }
     if f.tier1Compiled { return false }
+    if inEval { return f.hotness >= u32(64) }
+    if f.name == "<eval>" { return f.hotness >= u32(4) }
     if f.hasLoops {
         if len(f.code) <= 256 || f.icCount <= 24 { return f.hotness >= u32(1) }
         return f.hotness >= u32(2)
@@ -5959,6 +5965,7 @@ fn jitSlowBridge(op: int, fnId: int, arg1: int, arg2: int, accBits: int, rbxAddr
             let targetVal = vm.stkGet(baseSlot)
             if js_val.isObj(targetVal) && vm.h.cellShape(js_val.asObjOff(targetVal)) == js_cage.SCHEMA_CLOSURE {
                 let targetFn = int(vm.h.cellAuxRaw(js_val.asObjOff(targetVal)))
+                if vm.functions[targetFn].isLazy { vm.materializeLazyFn(targetFn) }
                 var newThis = if arg2 >= 1 { vm.stkGet(baseSlot + 1) } else { js_val.JS_UNDEF }
                 if newThis == js_val.JS_UNDEF || newThis == js_val.JS_NULL { newThis = js_val.valObj(vm.h.globalOff) }
                 let fwdArgc = if arg2 >= 1 { arg2 - 1 } else { 0 }
@@ -5970,7 +5977,7 @@ fn jitSlowBridge(op: int, fnId: int, arg1: int, arg2: int, accBits: int, rbxAddr
                 let arity = int(vm.functions[targetFn].arity)
                 for k in fwdArgc..arity { vm.stkSet(subBase + 1 + k, js_val.JS_UNDEF) }
                 vm.functions[targetFn].hotness += u32(1)
-                if shouldTierUp(&vm.functions[targetFn], vm.jitThreshold) {
+                if shouldTierUp(&vm.functions[targetFn], vm.jitThreshold, vm.inEvalDepth > 0) {
                     let _ok = jit.compileFn(mut &vm, targetFn)
                 }
                 if vm.functions[targetFn].isGenerator || vm.functions[targetFn].isAsync {
@@ -6005,10 +6012,11 @@ fn jitSlowBridge(op: int, fnId: int, arg1: int, arg2: int, accBits: int, rbxAddr
     else if op == SLOW_CALL_DIRECT || op == SLOW_CALL_METH_FN {
         let targetFn = arg1
         let argc = arg2
+        if vm.functions[targetFn].isLazy { vm.materializeLazyFn(targetFn) }
         let arity = int(vm.functions[targetFn].arity)
         for k in argc..arity { vm.stkSet(baseSlot + 1 + k, js_val.JS_UNDEF) }
         vm.functions[targetFn].hotness += u32(1)
-        if shouldTierUp(&vm.functions[targetFn], vm.jitThreshold) {
+        if shouldTierUp(&vm.functions[targetFn], vm.jitThreshold, vm.inEvalDepth > 0) {
             let _ok = jit.compileFn(mut &vm, targetFn)
         }
         if vm.functions[targetFn].isGenerator || vm.functions[targetFn].isAsync {
@@ -6115,10 +6123,11 @@ fn jitSlowBridge(op: int, fnId: int, arg1: int, arg2: int, accBits: int, rbxAddr
         vm.stkSet(baseSlot - 3, mVal)
         if js_val.isObj(mVal) && vm.h.cellShape(js_val.asObjOff(mVal)) == js_cage.SCHEMA_CLOSURE {
             let targetFn = int(vm.h.cellAuxRaw(js_val.asObjOff(mVal)))
+            if vm.functions[targetFn].isLazy { vm.materializeLazyFn(targetFn) }
             let arity = int(vm.functions[targetFn].arity)
             for k in argc..arity { vm.stkSet(baseSlot + 1 + k, js_val.JS_UNDEF) }
             vm.functions[targetFn].hotness += u32(1)
-            if shouldTierUp(&vm.functions[targetFn], vm.jitThreshold) {
+            if shouldTierUp(&vm.functions[targetFn], vm.jitThreshold, vm.inEvalDepth > 0) {
                 let _ok = jit.compileFn(mut &vm, targetFn)
             }
             if vm.functions[targetFn].isGenerator || vm.functions[targetFn].isAsync {
@@ -6150,6 +6159,7 @@ fn jitSlowBridge(op: int, fnId: int, arg1: int, arg2: int, accBits: int, rbxAddr
         let calVal = vm.stkGet(baseSlot - 3)
         if js_val.isObj(calVal) && vm.h.cellShape(js_val.asObjOff(calVal)) == js_cage.SCHEMA_CLOSURE {
             let targetFn = int(vm.h.cellAuxRaw(js_val.asObjOff(calVal)))
+            if vm.functions[targetFn].isLazy { vm.materializeLazyFn(targetFn) }
             if isNew {
                 let ctorSid = vm.ctorSchemaForClosure(js_val.asObjOff(calVal), targetFn)
                 let instOff = vm.h.allocCell(ctorSid, vm.functions[targetFn].ctorCap7, nullPtr(), nullPtr())
@@ -6158,7 +6168,7 @@ fn jitSlowBridge(op: int, fnId: int, arg1: int, arg2: int, accBits: int, rbxAddr
             let arity = int(vm.functions[targetFn].arity)
             for k in argc..arity { vm.stkSet(baseSlot + 1 + k, js_val.JS_UNDEF) }
             vm.functions[targetFn].hotness += u32(1)
-            if shouldTierUp(&vm.functions[targetFn], vm.jitThreshold) {
+            if shouldTierUp(&vm.functions[targetFn], vm.jitThreshold, vm.inEvalDepth > 0) {
                 let _ok = jit.compileFn(mut &vm, targetFn)
             }
             if vm.functions[targetFn].isGenerator || vm.functions[targetFn].isAsync {
@@ -6275,7 +6285,15 @@ pub fn evalJit(vm: mut &js_vm.Vm, jit: mut &JitEngine, src: &str): Result[js_val
     let prevFnCount = len(vm.functions)
     var entryFnId: u32 = u32(0)
     var hoisted: []js_compile.HoistedFn = []
-    match js_compile.compileScript(src, mut &vm.h, mut &vm.ics, mut &vm.functions) {
+    var compRes: Result[js_compile.CompileOutput, str] = Err("")
+    if len(src) > 4096 {
+        let sIdx = len(vm.lazySources)
+        append(mut &vm.lazySources, src.clone())
+        compRes = js_compile.compileScriptLazy(src, sIdx, mut &vm.h, mut &vm.ics, mut &vm.functions)
+    } else {
+        compRes = js_compile.compileScript(src, mut &vm.h, mut &vm.ics, mut &vm.functions)
+    }
+    match compRes {
         Ok(out) {
             entryFnId = out.entryFnId
             hoisted = out.hoistedFns
