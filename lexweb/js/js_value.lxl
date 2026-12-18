@@ -1,0 +1,2587 @@
+// js_value: High-performance lexjs value representation (NaN-boxed u64 JsVal),
+// zero-copy SHARE_RO & mutable string slab, Hidden-Class Shapes with Inline Caches,
+// flat u32-indexed JsHeap slabs, 32-bit register bytecode ISA, and CAS serialization.
+
+import "binary"
+import "math"
+import "strings"
+import "../ipc/shm"
+
+extern "c" fn cPtrAddrBytes(p: &[byte]): int as "lxllib_bytes_addr"
+extern "c" fn cPtrAddrU64(p: &[u64]): int as "lxllib_ptr_addr"
+pub fn bytesDataAddr(p: &[byte]): int { return cPtrAddrBytes(p) }
+
+// ---------------------------------------------------------------- NaN-Boxed JsVal (u64)
+
+pub type JsVal = u64
+pub type PropId = u32
+
+// Quiet-NaN boxing:
+// - Any u64 < PREFIX_INT (0xFFF9_0000_0000_0000) is an IEEE-754 f64 (canonical NaN = QNAN).
+// - Tagged values use TAG_BASE (0xFFF8_0000_0000_0000) | (tag << 48) | payload48 (tags 1..7).
+pub const QNAN: u64             = 0x7FF8000000000000
+pub const TAG_BASE: u64         = 0xFFF8000000000000
+pub const TAG_MASK: u64         = 0xFFFF000000000000
+pub const PAYLOAD_MASK: u64     = 0x0000FFFFFFFFFFFF
+pub const U32_MASK: u64         = 0x00000000FFFFFFFF
+
+pub const TAG_INT: u32 = 1; pub const TAG_SPECIAL: u32 = 2; pub const TAG_SHORT_STR: u32 = 3
+pub const TAG_STR: u32 = 4; pub const TAG_OBJ: u32 = 5; pub const TAG_DOM_NODE: u32 = 6
+pub const TAG_BIGINT: u32 = 7
+
+pub const PREFIX_INT: u64       = 0xFFF9000000000000
+pub const PREFIX_SPECIAL: u64   = 0xFFFA000000000000
+pub const PREFIX_SHORT_STR: u64 = 0xFFFB000000000000
+pub const PREFIX_STR: u64       = 0xFFFC000000000000
+pub const PREFIX_OBJ: u64       = 0xFFFD000000000000
+pub const PREFIX_DOM_NODE: u64  = 0xFFFE000000000000
+pub const PREFIX_BIGINT: u64    = 0xFFFF000000000000
+
+pub const SPECIAL_UNDEF: u64 = 0; pub const SPECIAL_NULL: u64 = 1; pub const SPECIAL_FALSE: u64 = 2
+pub const SPECIAL_TRUE: u64 = 3; pub const SPECIAL_HOLE: u64 = 4; pub const SPECIAL_SYMBOL: u64 = 5
+
+pub const JS_UNDEF: JsVal = PREFIX_SPECIAL | SPECIAL_UNDEF
+pub const JS_NULL: JsVal  = PREFIX_SPECIAL | SPECIAL_NULL
+pub const JS_FALSE: JsVal = PREFIX_SPECIAL | SPECIAL_FALSE
+pub const JS_TRUE: JsVal  = PREFIX_SPECIAL | SPECIAL_TRUE
+pub const JS_HOLE: JsVal  = PREFIX_SPECIAL | SPECIAL_HOLE
+pub const JS_NAN: JsVal   = QNAN
+
+pub const NO_IDX: u32   = 0xFFFFFFFF
+pub const NO_SHAPE: u16 = 0xFFFF
+
+const SIGN_BIT_U64: u64  = 0x8000000000000000
+const MASK_63_U64: u64   = 0x7FFFFFFFFFFFFFFF
+const MASK_63_INT: int   = 0x7FFFFFFFFFFFFFFF
+const SIGN_BIT_INT: int  = 1 << 63
+const NEG_ZERO_BITS: u64 = 0x8000000000000000
+
+fn intBitsToU64(b: int): u64 {
+    let lo = u64(b & MASK_63_INT)
+    return if b < 0 { lo | SIGN_BIT_U64 } else { lo }
+}
+
+fn u64BitsToInt(u: u64): int {
+    let lo = int(u & MASK_63_U64)
+    return if (u & SIGN_BIT_U64) != u64(0) { lo | SIGN_BIT_INT } else { lo }
+}
+
+fn i32ToU32Bits(x: i32): u32 { return u32(int(x) & 0xFFFFFFFF) }
+
+fn u32BitsToI32(u: u32): i32 {
+    let v = int(u)
+    return i32(if v >= 0x80000000 { v - 0x100000000 } else { v })
+}
+
+// ---- Constructors ----
+
+pub fn valFloat(x: float): JsVal {
+    if x != x { return QNAN }
+    return intBitsToU64(math.bitsOf(x))
+}
+
+pub fn valInt(i: i32): JsVal { return PREFIX_INT | u64(i32ToU32Bits(i)) }
+
+/// Boxes an f64 as a fast i32 when exact (preserving -0.0f as float).
+pub fn valNum(x: float): JsVal {
+    if x != x { return QNAN }
+    let bits = intBitsToU64(math.bitsOf(x))
+    if bits == NEG_ZERO_BITS { return bits }
+    if x >= -2147483648.0f && x <= 2147483647.0f {
+        let iv = int(x)
+        if float(iv) == x { return valInt(i32(iv)) }
+    }
+    return bits
+}
+
+pub fn valBool(b: bool): JsVal { return if b { JS_TRUE } else { JS_FALSE } }
+pub fn valNull(): JsVal { return JS_NULL }
+pub fn valUndef(): JsVal { return JS_UNDEF }
+pub fn valHole(): JsVal { return JS_HOLE }
+pub fn valSymbol(id: u32): JsVal { return PREFIX_SPECIAL | SPECIAL_SYMBOL | (u64(id) << 8) }
+
+pub fn canShortStr(s: &str): bool {
+    let n = len(s)
+    if n > 5 { return false }
+    for i in 0..n {
+        if strByte(s, i) >= byte(128) { return false }
+    }
+    return true
+}
+
+pub fn valShortStr(s: &str): JsVal {
+    let n = len(s)
+    var bits = PREFIX_SHORT_STR | (u64(n) << 40)
+    for i in 0..n { bits |= (u64(strByte(s, i)) << (i * 8)) }
+    return bits
+}
+
+pub fn valShortStrBytes(bs: &[byte], off: int, n: int): JsVal {
+    var bits = PREFIX_SHORT_STR | (u64(n) << 40)
+    for i in 0..n { bits |= (u64(bs[off + i]) << (i * 8)) }
+    return bits
+}
+
+pub fn valStr(idx: u32): JsVal { return PREFIX_STR | u64(idx) }
+pub fn valObj(idx: u32): JsVal { return PREFIX_OBJ | u64(idx) }
+pub fn valDomNode(nodeIdx: u32): JsVal { return PREFIX_DOM_NODE | u64(nodeIdx) }
+pub fn valBigInt(idx: u32): JsVal { return PREFIX_BIGINT | u64(idx) }
+
+// ---- Predicates & Extractors ----
+
+pub fn isFloat(v: JsVal): bool { return v < PREFIX_INT }
+pub fn isInt(v: JsVal): bool { return (v & TAG_MASK) == PREFIX_INT }
+pub fn isNumber(v: JsVal): bool { return v < PREFIX_SPECIAL }
+pub fn isBool(v: JsVal): bool { return v == JS_FALSE || v == JS_TRUE }
+pub fn isNullVal(v: JsVal): bool { return v == JS_NULL }
+pub fn isUndef(v: JsVal): bool { return v == JS_UNDEF }
+pub fn isHole(v: JsVal): bool { return v == JS_HOLE }
+pub fn isNullish(v: JsVal): bool { return v == JS_UNDEF || v == JS_NULL }
+pub fn isSymbol(v: JsVal): bool { return (v & TAG_MASK) == PREFIX_SPECIAL && (v & u64(0xFF)) == SPECIAL_SYMBOL }
+pub fn isShortStr(v: JsVal): bool { return (v & TAG_MASK) == PREFIX_SHORT_STR }
+pub fn isHeapStr(v: JsVal): bool { return (v & TAG_MASK) == PREFIX_STR }
+pub fn isStr(v: JsVal): bool { let p = v & TAG_MASK; return p == PREFIX_SHORT_STR || p == PREFIX_STR }
+pub fn isObj(v: JsVal): bool { return (v & TAG_MASK) == PREFIX_OBJ }
+pub fn isDomNode(v: JsVal): bool { return (v & TAG_MASK) == PREFIX_DOM_NODE }
+pub fn isBigInt(v: JsVal): bool { return (v & TAG_MASK) == PREFIX_BIGINT }
+
+pub fn valTag(v: JsVal): u32 {
+    if v < PREFIX_INT { return u32(0) }
+    return u32((v >> 48) & u64(7))
+}
+
+pub fn asInt(v: JsVal): i32 { return u32BitsToI32(u32(v & U32_MASK)) }
+pub fn asFloatRaw(v: JsVal): float { return math.fromBits(u64BitsToInt(v)) }
+pub fn asFloat(v: JsVal): float { return if isInt(v) { float(asInt(v)) } else { math.fromBits(u64BitsToInt(v)) } }
+pub fn asBool(v: JsVal): bool { return v == JS_TRUE }
+pub fn asIdx(v: JsVal): u32 { return u32(v & U32_MASK) }
+pub fn asSymbolId(v: JsVal): u32 { return u32((v >> 8) & U32_MASK) }
+pub fn shortStrLen(v: JsVal): int { return int((v >> 40) & u64(7)) }
+pub fn shortStrByte(v: JsVal, i: int): byte { return byte((v >> (i * 8)) & u64(0xFF)) }
+
+pub fn shortStrToStr(v: JsVal): str {
+    let n = shortStrLen(v)
+    if n == 0 { return "" }
+    var bs = array(n, byte(0))
+    for i in 0..n { bs[i] = shortStrByte(v, i) }
+    return strFromBytes(&bs)
+}
+
+// ---------------------------------------------------------------- String Slab & Hidden-Class Shapes
+
+pub const STR_FLAG_ALIVE: u16 = 1; pub const STR_FLAG_MARKED: u16 = 2
+pub const STR_FLAG_ASCII: u16 = 4; pub const STR_FLAG_INTERNED: u16 = 8; pub const STR_FLAG_ROPE: u16 = 16
+pub const STR_FLAG_YOUNG: u16 = 32
+
+/// Rope/cons node for O(1) lazy string concatenation (16 bytes inline).
+pub type JsRope = value record {
+    pub left: JsVal
+    pub right: JsVal
+}
+
+/// Flat 16-byte string descriptor: roBufId==0 -> mutStrPool; roBufId>0 -> zero-copy SHARE_RO slice.
+pub type JsString = value record {
+    pub roBufId: u16
+    pub flags: u16
+    pub off: u32
+    pub len: u32
+    pub hash: u32
+}
+
+fn fnv1aRoBuf(buf: &shm.RoBuf, off: int, n: int): u32 {
+    var h: u32 = u32(2166136261)
+    for i in 0..n { h = (h ^ u32(buf.byteAt(off + i))) *% u32(16777619) }
+    return h
+}
+
+pub const IC_EXT_NONE: i32 = -1
+pub const IC_EXT_ARR_LEN: i32 = -2
+pub const IC_EXT_TA_LEN: i32 = -3
+pub const IC_EXT_STR_LEN: i32 = -4
+pub const IC_EXT_MEGA: i32 = -5
+pub const IC_EXT_STR_CHAR_CODE_AT: i32 = -6
+
+pub const POLY_KIND_OWN: byte = 1    // 1..16 own (or missing) shape/slot pairs in JsHeap.avxPics
+pub const POLY_KIND_PROTO: byte = 2  // 1..4 receiver shapes -> prototype holderIdx/slotIdx
+pub const POLY_KIND_TRANS: byte = 3  // Shape transition write IC: fromShape -> toShape (appending slot)
+pub const IC_SLOT_MISSING: u16 = 0xFFFF
+
+pub const MEGA_IC_SIZE: int = 1024
+pub const MEGA_IC_MASK: u32 = 1023
+
+/// Global megamorphic property lookup cache entry (8 bytes flat).
+pub type MegaIcEntry = value record {
+    pub shapeId: u16
+    pub slotIdx: u16
+    pub propId: u32
+}
+
+pub fn megaIcHash(shapeId: u16, propId: u32): int {
+    return int(((u32(shapeId) *% u32(2654435761)) ^ (propId *% u32(2246822519))) & MEGA_IC_MASK)
+}
+
+/// Side-table record allocated only for polymorphic, prototype-chain, or shape-transition IC sites.
+pub type PolyIc = value record {
+    pub kind: byte
+    pub count: byte
+    pub s0: u16          // PROTO recvShape0 or TRANS fromShape
+    pub s1: u16          // OWN/PROTO shape1 or TRANS toShape
+    pub slot1: u16       // OWN/PROTO slot1
+    pub s2: u16          // OWN/PROTO shape2
+    pub slot2: u16       // OWN/PROTO slot2
+    pub s3: u16          // OWN/PROTO shape3
+    pub slot3: u16       // OWN/PROTO slot3
+    pub holderIdx: u32   // PROTO holder0 object index
+    pub recvProto: u32   // PROTO/TRANS receiver0 direct protoIdx
+    pub h1: u32          // PROTO holder1 object index
+    pub p1: u32          // PROTO receiver1 direct protoIdx
+    pub h2: u32          // PROTO holder2 object index
+    pub p2: u32          // PROTO receiver2 direct protoIdx
+    pub h3: u32          // PROTO holder3 object index
+    pub p3: u32          // PROTO receiver3 direct protoIdx
+    pub epoch: u32       // Heap.protoEpoch snapshot
+}
+
+/// Compact 16-byte per-bytecode-site Inline Cache entry (4 per 64-byte cache line).
+/// Primary monomorphic own-property path checks only `shapeId` with zero struct copy.
+pub type IcSlot = value record {
+    pub shapeId: u16
+    pub slotIdx: u16
+    pub hits: u32
+    pub propId: u32
+    pub extIdx: i32
+}
+
+pub fn newIcSlot(): IcSlot {
+    return IcSlot{shapeId: NO_SHAPE, slotIdx: u16(0), hits: u32(0), propId: NO_IDX, extIdx: IC_EXT_NONE}
+}
+
+pub const SHAPE_MAP_THRESHOLD: u16 = 8
+pub const SHAPE_DICT_PROMOTE:  u16 = 32
+pub const NO_SHAPE_MAP:        i32 = -1
+
+/// Compact 16-byte hidden-class shape node in the transition tree (value record, zero inline FastMap).
+/// Small non-dict shapes (`propCount <= 8`) leave `mapIdx == -1` and walk the parent chain linearly;
+/// larger shapes (`propCount > 8`) and dictionary shapes (`isDict == true`) index into `JsHeap.shapeMaps`.
+pub type Shape = value record {
+    pub propId:    u32
+    pub mapIdx:    i32
+    pub parentId:  u16
+    pub slotIdx:   u16
+    pub propCount: u16
+    pub isDict:    bool
+}
+
+// ---------------------------------------------------------------- Object Kinds, Flags & Side-Slabs
+
+pub const OBJ_PLAIN: byte = 0; pub const OBJ_ARRAY: byte = 1; pub const OBJ_CLOSURE: byte = 2
+pub const OBJ_NATIVE_FN: byte = 3; pub const OBJ_PROMISE: byte = 4; pub const OBJ_MAP: byte = 5
+pub const OBJ_SET: byte = 6; pub const OBJ_TYPED_ARRAY: byte = 7; pub const OBJ_REGEXP: byte = 8
+pub const OBJ_ERROR: byte = 9; pub const OBJ_HOST: byte = 10
+pub const OBJ_PROXY: byte = 11; pub const OBJ_WEAK_MAP: byte = 12; pub const OBJ_WEAK_SET: byte = 13
+pub const OBJ_WEAK_REF: byte = 14; pub const OBJ_FINALIZATION_REGISTRY: byte = 15; pub const OBJ_GENERATOR: byte = 16
+
+pub const OBJ_FLAG_ALIVE: byte = 1; pub const OBJ_FLAG_MARKED: byte = 2
+pub const OBJ_FLAG_FROZEN: byte = 4; pub const OBJ_FLAG_SEALED: byte = 8
+pub const OBJ_FLAG_NON_EXTENSIBLE: byte = 16; pub const OBJ_FLAG_HAS_DESC: byte = 32
+pub const OBJ_FLAG_DICT_SHAPE: byte = 64; pub const OBJ_FLAG_BUILTIN_NON_ENUM: byte = 128
+pub const OBJ_EXT_BOXED_PRIM: byte = 1
+pub const OBJ_EXT_ARGUMENTS: byte = 2
+pub const OBJ_EXT_RAW_JSON: byte = 4
+pub const OBJ_EXT_CALLABLE: byte = 8
+pub const OBJ_EXT_CONSTRUCTABLE: byte = 16
+pub const OBJ_EXT_IS_PROTO: byte = 32
+pub const OBJ_EXT_IS_YOUNG: byte = 64
+pub const OBJ_EXT_IN_REM_SET: byte = 128
+pub const OBJ_EXT2_SPARSE_LEN: byte = 1
+pub const OBJ_EXT2_ARRAY_LIKE: byte = 2
+const MAX_SHAPES: int = 65530
+const MAX_OBJECT_SLOTS: int = 65534
+
+pub const DESC_WRITABLE: byte = 1; pub const DESC_ENUMERABLE: byte = 2
+pub const DESC_CONFIGURABLE: byte = 4; pub const DESC_ACCESSOR: byte = 8; pub const DESC_DELETED: byte = 16
+
+pub type PropDesc = value record {
+    pub flags: byte
+    pub getter: JsVal
+    pub setter: JsVal
+}
+
+pub const SLAB_ALIVE: byte = 1; pub const SLAB_MARKED: byte = 2
+
+/// Flat inline slab entry for every JS object (48 bytes, zero per-object property slice malloc).
+/// Property slots live contiguously inside `JsHeap.propSlab[propOff .. propOff + slotCap)`.
+pub type JsObject = value record {
+    pub kind: byte
+    pub flags: byte
+    pub shapeId: u16
+    pub protoIdx: u32
+    pub auxIdx: u32
+    pub extFlags: byte
+    pub extFlags2: byte
+    pub builtinSlots: u16
+    pub slotLen: u16
+    pub slotCap: u16
+    pub propOff: u32
+    pub elements: []JsVal
+}
+
+pub type JsTryEntry = value record {
+    pub frameDepth: int
+    pub catchIp: int
+    pub catchReg: int
+}
+
+pub const GEN_SUSPENDED_START: byte = 0; pub const GEN_SUSPENDED_YIELD: byte = 1
+pub const GEN_EXECUTING: byte = 2; pub const GEN_COMPLETED: byte = 3
+
+pub type JsGenerator = value record {
+    pub flags: byte
+    pub state: byte
+    pub isAsync: bool
+    pub protoIdx: u32
+    pub closureObjIdx: u32
+    pub ip: int
+    pub resumeReg: int
+    pub savedRegs: []JsVal
+    pub savedTries: []JsTryEntry
+    pub newTarget: JsVal
+}
+
+pub type JsClosure = value record {
+    pub flags: byte
+    pub protoIdx: u32
+    pub homeObjIdx: u32
+    pub thisUpval: u32
+    pub newTarget: JsVal
+    pub upvals: []u32
+}
+
+pub type JsUpval = value record {
+    pub flags: byte
+    pub isOpen: bool
+    pub stackSlot: u32
+    pub closedVal: JsVal
+}
+
+pub const PROMISE_PENDING: byte = 0; pub const PROMISE_FULFILLED: byte = 1; pub const PROMISE_REJECTED: byte = 2
+
+pub type JsPromise = value record {
+    pub flags: byte
+    pub state: byte
+    pub result: JsVal
+    pub onFulfilled: []JsVal
+    pub onRejected: []JsVal
+    pub childPromises: []u32
+}
+
+pub type JsMapData = value record {
+    pub flags: byte
+    pub keys: []JsVal
+    pub vals: []JsVal
+    pub liveCount: u32
+}
+
+pub type JsSetData = value record {
+    pub flags: byte
+    pub items: []JsVal
+    pub liveCount: u32
+}
+
+pub const TA_I8: byte = 0; pub const TA_U8: byte = 1; pub const TA_U8_CLAMPED: byte = 2
+pub const TA_I16: byte = 3; pub const TA_U16: byte = 4; pub const TA_I32: byte = 5
+pub const TA_U32: byte = 6; pub const TA_F32: byte = 7; pub const TA_F64: byte = 8
+
+pub const TA_FLAG_BUFFER: byte = 4
+
+pub type JsTypedArray = value record {
+    pub flags: byte
+    pub elemKind: byte
+    pub byteOffset: u32
+    pub byteLength: u32
+    pub bufferObjIdx: u32
+    pub data: []byte
+}
+
+pub type JsRegExp = value record {
+    pub flags: byte
+    pub reFlags: u16
+    pub patternVal: JsVal
+    pub lastIndex: u32
+}
+
+// ---------------------------------------------------------------- Bytecode ISA & FuncProto
+
+pub const FUNC_FLAG_STRICT: u16 = 1; pub const FUNC_FLAG_ASYNC: u16 = 2; pub const FUNC_FLAG_GEN: u16 = 4
+pub const FUNC_FLAG_ARROW: u16 = 8; pub const FUNC_FLAG_COMPILED: u16 = 16; pub const FUNC_FLAG_LAZY: u16 = 32; pub const FUNC_FLAG_REST: u16 = 64; pub const FUNC_FLAG_ARGS: u16 = 128
+pub const FUNC_FLAG_CLASS_CTOR: u16 = 256; pub const FUNC_FLAG_DERIVED: u16 = 512; pub const FUNC_FLAG_METHOD: u16 = 1024; pub const FUNC_FLAG_ALLOW_NEW_TARGET: u16 = 2048
+
+pub type FuncProto = value record {
+    pub namePropId: u32
+    pub paramCount: u16
+    pub fnLength: u16
+    pub regCount: u16
+    pub flags: u16
+    pub srcBufId: u16
+    pub srcOff: u32
+    pub srcLen: u32
+    pub code: []u32
+    pub consts: []JsVal
+    pub icSlots: []IcSlot
+    pub upvalDescs: []u32
+    pub lineTable: []u32
+}
+
+// Compact 32-bit register instruction opcodes (bits 0..7).
+pub const OP_NOP: byte = 0; pub const OP_LOAD_CONST: byte = 1; pub const OP_LOAD_INT: byte = 2
+pub const OP_LOAD_UNDEF: byte = 3; pub const OP_LOAD_NULL: byte = 4; pub const OP_LOAD_TRUE: byte = 5
+pub const OP_LOAD_FALSE: byte = 6; pub const OP_MOV: byte = 7; pub const OP_ADD: byte = 8
+pub const OP_SUB: byte = 9; pub const OP_MUL: byte = 10; pub const OP_DIV: byte = 11
+pub const OP_MOD: byte = 12; pub const OP_POW: byte = 13; pub const OP_NEG: byte = 14
+pub const OP_NOT: byte = 15; pub const OP_BIT_NOT: byte = 16; pub const OP_BIT_AND: byte = 17
+pub const OP_BIT_OR: byte = 18; pub const OP_BIT_XOR: byte = 19; pub const OP_SHL: byte = 20
+pub const OP_SHR: byte = 21; pub const OP_USHR: byte = 22; pub const OP_EQ: byte = 23
+pub const OP_NEQ: byte = 24; pub const OP_STRICT_EQ: byte = 25; pub const OP_STRICT_NEQ: byte = 26
+pub const OP_LT: byte = 27; pub const OP_LE: byte = 28; pub const OP_GT: byte = 29
+pub const OP_GE: byte = 30; pub const OP_TYPEOF: byte = 31; pub const OP_INSTANCEOF: byte = 32
+pub const OP_IN: byte = 33; pub const OP_JMP: byte = 34; pub const OP_JMP_IF_FALSE: byte = 35
+pub const OP_JMP_IF_TRUE: byte = 36; pub const OP_JMP_IF_NULLISH: byte = 37; pub const OP_NEW_OBJ: byte = 38
+pub const OP_NEW_ARR: byte = 39; pub const OP_NEW_CLOSURE: byte = 40; pub const OP_GET_PROP_IC: byte = 41
+pub const OP_SET_PROP_IC: byte = 42; pub const OP_GET_ELEM: byte = 43; pub const OP_SET_ELEM: byte = 44
+pub const OP_DEL_PROP: byte = 45; pub const OP_GET_GLOBAL_IC: byte = 46; pub const OP_SET_GLOBAL_IC: byte = 47
+pub const OP_GET_UPVAL: byte = 48; pub const OP_SET_UPVAL: byte = 49; pub const OP_CLOSE_UPVAL: byte = 50
+pub const OP_CALL: byte = 51; pub const OP_CALL_METHOD: byte = 52; pub const OP_NEW_CALL: byte = 53
+pub const OP_RET: byte = 54; pub const OP_THROW: byte = 55; pub const OP_PUSH_TRY: byte = 56
+pub const OP_POP_TRY: byte = 57; pub const OP_ITER_INIT: byte = 58; pub const OP_ITER_NEXT: byte = 59
+pub const OP_AWAIT: byte = 60; pub const OP_SPREAD_PUSH: byte = 61; pub const OP_FOR_IN_INIT: byte = 62
+pub const OP_FOR_IN_NEXT: byte = 63; pub const OP_DEFINE_METHOD: byte = 64; pub const OP_SUPER_GET: byte = 65; pub const OP_YIELD: byte = 66
+pub const OP_TDZ: byte = 67; pub const OP_SET_FN_NAME: byte = 68; pub const OP_DIRECT_EVAL: byte = 69
+pub const OP_ADD_I8: byte = 70; pub const OP_SUB_I8: byte = 71; pub const OP_INC_LT_JMP: byte = 72
+pub const OP_CMP_JMP_FALSE: byte = 73
+
+pub type EvalBinding = value record {
+    pub propId: u32
+    pub slot: u16
+    pub flags: u16
+}
+
+pub type EvalScope = value record {
+    pub bindings: []EvalBinding
+}
+
+pub fn packABC(op: byte, a: byte, b: byte, c: byte): u32 {
+    return u32(op) | (u32(a) << 8) | (u32(b) << 16) | (u32(c) << 24)
+}
+
+pub fn packABx(op: byte, a: byte, bx: u16): u32 {
+    return u32(op) | (u32(a) << 8) | (u32(bx) << 16)
+}
+
+pub fn packAsBx(op: byte, a: byte, sbx: i32): u32 {
+    return u32(op) | (u32(a) << 8) | (u32(int(sbx) & 0xFFFF) << 16)
+}
+
+pub fn opOf(inst: u32): byte { return byte(inst & u32(0xFF)) }
+pub fn regA(inst: u32): byte { return byte((inst >> 8) & u32(0xFF)) }
+pub fn regB(inst: u32): byte { return byte((inst >> 16) & u32(0xFF)) }
+pub fn regC(inst: u32): byte { return byte((inst >> 24) & u32(0xFF)) }
+pub fn immBx(inst: u32): u16 { return u16((inst >> 16) & u32(0xFFFF)) }
+
+pub fn immSBx(inst: u32): i32 {
+    let u = int((inst >> 16) & u32(0xFFFF))
+    return i32(if u >= 32768 { u - 65536 } else { u })
+}
+
+// ---------------------------------------------------------------- Flat u32-Indexed JsHeap
+
+pub type JsHeap = record {
+    pub roBuffers: []shm.RoBuf
+    pub mutStrPool: []byte
+    pub strings: []JsString
+    pub strMeta: []u64
+    pub ropes: []JsRope
+    pub objects: []JsObject
+    pub objMeta: []u64
+    pub arrMeta: []u64
+    pub propSlab: []JsVal
+    pub propSlabLive: int
+    pub shapes: []Shape
+    pub protos: []FuncProto
+    pub closures: []JsClosure
+    pub upvalues: []JsUpval
+    pub upvalFlat: []u64
+    pub promises: []JsPromise
+    pub maps: []JsMapData
+    pub sets: []JsSetData
+    pub typedArrays: []JsTypedArray
+    pub regexps: []JsRegExp
+    pub generators: []JsGenerator
+    pub nativeFns: []int
+    pub bigints: []int
+    pub bigintFlags: []byte
+    pub evalScopes: []EvalScope
+
+    pub propIntern: SecureMap[str, u32]
+    pub propNames: []str
+    pub propPinned: []bool
+    pub freePropIds: []u32
+    pub unpinnedPropCount: int
+    pub propDescs: FastMap[u64, PropDesc]
+    pub shapeTransitions: FastMap[u64, u16]
+    pub shapeMaps: []FastMap[u32, u16]
+    pub freeDictShapes: []u16
+    pub freeShapeMaps: []i32
+
+    pub freeObjects: []u32
+    pub freeStrings: []u32
+    pub freeRopes: []u32
+    pub freeClosures: []u32
+    pub freeUpvals: []u32
+    pub freePromises: []u32
+    pub freeMaps: []u32
+    pub freeSets: []u32
+    pub freeTypedArrays: []u32
+    pub freeRegExps: []u32
+    pub freeGenerators: []u32
+    pub freeBigints: []u32
+
+    pub gcWorklist: []u32
+    pub gcStrWorklist: []u32
+    pub youngObjects: []u32
+    pub youngStrings: []u32
+    pub remSet: []u32
+    pub remVals: []JsVal
+    pub nurseryBytes: int
+    pub nurseryThreshold: int
+    pub nurseryPropStart: int
+    pub nurseryStrStart: int
+    pub oldGrownInNursery: []u32
+    pub oldFlattenedStrInNursery: bool
+    pub minorGcRuns: int
+    pub majorGcRuns: int
+    pub allocBytes: int
+    pub gcThreshold: int
+    pub minGcThreshold: int
+    pub lastUtf16StrIdx: u32
+    pub lastUtf16ByteOff: u32
+    pub lastUtf16CuIdx: u32
+    pub lastUtf16Len: u32
+    pub protoEpoch: u32
+    pub shapeEpoch: u32
+    pub megaCache: []MegaIcEntry
+    pub megaCacheFlat: []u64
+    pub polyIcs: []PolyIc
+    pub avxPics: []u64
+    pub shortPropKeys: []u64
+    pub shortPropIds: []u32
+    pub asciiPropKeys: []u64
+    pub asciiPropIds: []u32
+}
+
+pub fn newJsHeap(): JsHeap {
+    var shapes: []Shape = withCapacity(64)
+    append(mut &shapes, Shape{
+        propId: NO_IDX, mapIdx: NO_SHAPE_MAP, parentId: NO_SHAPE, slotIdx: u16(0), propCount: u16(0), isDict: false
+    })
+    let megaEmpty = MegaIcEntry{shapeId: NO_SHAPE, slotIdx: u16(0), propId: NO_IDX}
+    let megaCache = array(MEGA_IC_SIZE, megaEmpty)
+    return JsHeap{
+        roBuffers: [], mutStrPool: withCapacity(512), strings: withCapacity(64), strMeta: withCapacity(128), ropes: [],
+        objects: withCapacity(256), objMeta: withCapacity(512), arrMeta: withCapacity(512), propSlab: withCapacity(4096), propSlabLive: 0, shapes: shapes, protos: withCapacity(16),
+        closures: withCapacity(16), upvalues: withCapacity(16), upvalFlat: withCapacity(32), promises: [],
+        maps: [], sets: [], typedArrays: [], regexps: [], generators: [], nativeFns: [],
+        bigints: [], bigintFlags: [], evalScopes: [], propIntern: newSecureMap(), propNames: withCapacity(128),
+        propPinned: withCapacity(128), freePropIds: [], unpinnedPropCount: 0,
+        propDescs: newFastMap(), shapeTransitions: newFastMap(), shapeMaps: withCapacity(16),
+        freeDictShapes: [], freeShapeMaps: [],
+        freeObjects: [], freeStrings: [], freeRopes: [], freeClosures: [], freeUpvals: [],
+        freePromises: [], freeMaps: [], freeSets: [], freeTypedArrays: [],
+        freeRegExps: [], freeGenerators: [], freeBigints: [], gcWorklist: [], gcStrWorklist: [],
+        youngObjects: withCapacity(256), youngStrings: withCapacity(128), remSet: withCapacity(64), remVals: [],
+        nurseryBytes: 0, nurseryThreshold: 512 * 1024, nurseryPropStart: 0, nurseryStrStart: 0,
+        oldGrownInNursery: [], oldFlattenedStrInNursery: false, minorGcRuns: 0, majorGcRuns: 0,
+        allocBytes: 0, gcThreshold: 2 * 1024 * 1024, minGcThreshold: 512 * 1024,
+        lastUtf16StrIdx: NO_IDX, lastUtf16ByteOff: u32(0), lastUtf16CuIdx: u32(0), lastUtf16Len: NO_IDX,
+        protoEpoch: u32(1), shapeEpoch: u32(1), megaCache: megaCache, megaCacheFlat: array(MEGA_IC_SIZE, u64(0)), polyIcs: [], avxPics: [],
+        shortPropKeys: array(256, u64(0)), shortPropIds: array(256, NO_IDX),
+        asciiPropKeys: array(256, u64(0)), asciiPropIds: array(256, NO_IDX)
+    }
+}
+
+pub fn (h: mut &JsHeap) clearShortPropCache() {
+    for i in 0..len(h.shortPropKeys) {
+        h.shortPropKeys[i] = u64(0); h.shortPropIds[i] = NO_IDX
+        h.asciiPropKeys[i] = u64(0); h.asciiPropIds[i] = NO_IDX
+    }
+}
+
+pub fn (h: mut &JsHeap) invalidateProtos() {
+    h.protoEpoch = h.protoEpoch +% u32(1)
+    if h.protoEpoch == u32(0) { h.protoEpoch = u32(1) }
+}
+
+pub fn (h: mut &JsHeap) putMegaCache(sid: u16, slot: u16, propId: u32) {
+    let idx = megaIcHash(sid, propId)
+    h.megaCache[idx] = MegaIcEntry{shapeId: sid, slotIdx: slot, propId: propId}
+    h.megaCacheFlat[idx] = u64(sid) | (u64(slot) << 16) | (u64(propId) << 32)
+}
+
+pub fn (h: mut &JsHeap) clearMegaCache() {
+    let empty = MegaIcEntry{shapeId: NO_SHAPE, slotIdx: u16(0), propId: NO_IDX}
+    for i in 0..len(h.megaCache) {
+        h.megaCache[i] = empty
+        h.megaCacheFlat[i] = u64(0)
+    }
+}
+
+/// Generational Old-to-Young write barriers (sound: generation bit is independent of propOff).
+pub fn (h: mut &JsHeap) recordRemObj(objIdx: u32) {
+    let oi = int(objIdx)
+    if oi < len(h.objects) && (h.objects[oi].extFlags & (OBJ_EXT_IS_YOUNG | OBJ_EXT_IN_REM_SET)) == byte(0) {
+        h.objects[oi].extFlags |= OBJ_EXT_IN_REM_SET
+        h.objMeta[oi * 2] |= u64(0x80)
+        append(mut &h.remSet, objIdx)
+    }
+}
+
+pub fn (h: mut &JsHeap) writeBarrierVal(oi: int, val: JsVal) {
+    if val < PREFIX_STR { return }
+    if (h.objects[oi].extFlags & (OBJ_EXT_IS_YOUNG | OBJ_EXT_IN_REM_SET)) != byte(0) { return }
+    let pfx = val & TAG_MASK
+    var isYoung = false
+    if pfx == PREFIX_OBJ {
+        let ci = int(val & U32_MASK)
+        if ci < len(h.objects) && (h.objects[ci].extFlags & OBJ_EXT_IS_YOUNG) != byte(0) { isYoung = true }
+    } else if pfx == PREFIX_STR {
+        let si = int(val & U32_MASK)
+        if si < len(h.strings) && (h.strings[si].flags & STR_FLAG_YOUNG) != u16(0) { isYoung = true }
+    }
+    if isYoung {
+        h.objects[oi].extFlags |= OBJ_EXT_IN_REM_SET
+        h.objMeta[oi * 2] |= u64(0x80)
+        append(mut &h.remSet, u32(oi))
+    }
+}
+
+pub fn (h: mut &JsHeap) writeBarrierObj(oi: int, targetIdx: u32) {
+    if targetIdx == NO_IDX { return }
+    if (h.objects[oi].extFlags & (OBJ_EXT_IS_YOUNG | OBJ_EXT_IN_REM_SET)) != byte(0) { return }
+    let ti = int(targetIdx)
+    if ti < len(h.objects) && (h.objects[ti].extFlags & OBJ_EXT_IS_YOUNG) != byte(0) {
+        h.objects[oi].extFlags |= OBJ_EXT_IN_REM_SET
+        h.objMeta[oi * 2] |= u64(0x80)
+        append(mut &h.remSet, u32(oi))
+    }
+}
+
+pub fn (h: mut &JsHeap) writeBarrierGlobalVal(val: JsVal) {
+    if val < PREFIX_STR { return }
+    append(mut &h.remVals, val)
+}
+
+pub fn (h: mut &JsHeap) allocAvxPic(s0: u16, sl0: u16, s1: u16, sl1: u16): u32 {
+    let entryIdx = u32(len(h.avxPics) / 8)
+    // Sentinel unused shape lanes to NO_SHAPE (0xFFFF) so AVX2 vpcmpeqw never falsely matches shapeId 0 (root empty shape)!
+    let allEmpty = ~u64(0)
+    let sh0 = u64(s0) | (u64(s1) << 16) | (u64(0xFFFFFFFF) << 32)
+    let slw0 = u64(sl0) | (u64(sl1) << 16)
+    append(mut &h.avxPics, sh0)
+    append(mut &h.avxPics, allEmpty)
+    append(mut &h.avxPics, allEmpty)
+    append(mut &h.avxPics, allEmpty)
+    append(mut &h.avxPics, slw0)
+    append(mut &h.avxPics, u64(0))
+    append(mut &h.avxPics, u64(0))
+    append(mut &h.avxPics, u64(0))
+    return entryIdx
+}
+
+pub fn (h: &JsHeap) avxPicShape(entryIdx: u32, lane: int): u16 {
+    let base = int(entryIdx) * 8
+    return u16((h.avxPics[base + (lane >> 2)] >> ((lane & 3) * 16)) & u64(0xFFFF))
+}
+
+pub fn (h: &JsHeap) avxPicSlot(entryIdx: u32, lane: int): u16 {
+    let base = int(entryIdx) * 8 + 4
+    return u16((h.avxPics[base + (lane >> 2)] >> ((lane & 3) * 16)) & u64(0xFFFF))
+}
+
+pub fn (h: mut &JsHeap) setAvxPicLane(entryIdx: u32, lane: int, sid: u16, slot: u16) {
+    let base = int(entryIdx) * 8
+    let w = lane >> 2
+    let sh = (lane & 3) * 16
+    let mask = ~(u64(0xFFFF) << sh)
+    h.avxPics[base + w] = (h.avxPics[base + w] & mask) | (u64(sid) << sh)
+    h.avxPics[base + 4 + w] = (h.avxPics[base + 4 + w] & mask) | (u64(slot) << sh)
+}
+
+pub fn (h: &JsHeap) lookupAvxPic(entryIdx: u32, cnt: int, sid: u16): int {
+    let base = int(entryIdx) * 8
+    for lane in 0..cnt {
+        if u16((h.avxPics[base + (lane >> 2)] >> ((lane & 3) * 16)) & u64(0xFFFF)) == sid {
+            return int((h.avxPics[base + 4 + (lane >> 2)] >> ((lane & 3) * 16)) & u64(0xFFFF))
+        }
+    }
+    return -1
+}
+
+/// Records an own-property (shapeId, slotIdx) hit into an IcSlot (1-way inline -> 16-way AVX2 PIC -> megaCache).
+pub fn (h: mut &JsHeap) recordOwnIc(ic: mut &IcSlot, sid: u16, slot: u16, propId: u32) {
+    ic.propId = propId
+    if sid == NO_SHAPE { return }
+    if ic.extIdx == IC_EXT_MEGA {
+        h.putMegaCache(sid, slot, propId)
+        return
+    }
+    if ic.shapeId == NO_SHAPE && ic.extIdx == IC_EXT_NONE {
+        ic.shapeId = sid; ic.slotIdx = slot
+        return
+    }
+    if ic.shapeId != NO_SHAPE {
+        if ic.shapeId == sid { ic.slotIdx = slot; return }
+        if ic.extIdx == IC_EXT_NONE {
+            let avxIdx = h.allocAvxPic(ic.shapeId, ic.slotIdx, sid, slot)
+            let pidx = i32(len(h.polyIcs))
+            append(mut &h.polyIcs, PolyIc{
+                kind: POLY_KIND_OWN, count: byte(2), s0: ic.shapeId, s1: sid, slot1: slot,
+                s2: NO_SHAPE, slot2: u16(0), s3: NO_SHAPE, slot3: u16(0),
+                holderIdx: avxIdx, recvProto: NO_IDX, h1: NO_IDX, p1: NO_IDX, h2: NO_IDX, p2: NO_IDX, h3: NO_IDX, p3: NO_IDX, epoch: u32(0)
+            })
+            ic.extIdx = pidx
+            return
+        }
+        if ic.extIdx >= i32(0) {
+            let pi = int(ic.extIdx)
+            if h.polyIcs[pi].kind == POLY_KIND_OWN {
+                let cnt = int(h.polyIcs[pi].count)
+                let avxIdx = h.polyIcs[pi].holderIdx
+                for k in 0..cnt {
+                    if h.avxPicShape(avxIdx, k) == sid {
+                        h.setAvxPicLane(avxIdx, k, sid, slot)
+                        return
+                    }
+                }
+                if cnt < 16 {
+                    h.setAvxPicLane(avxIdx, cnt, sid, slot)
+                    h.polyIcs[pi].count = byte(cnt + 1)
+                    return
+                }
+                // 17th distinct shape -> promote to global O(1) megamorphic cache!
+                for k in 0..16 {
+                    let ks = h.avxPicSlot(avxIdx, k)
+                    if ks != IC_SLOT_MISSING { h.putMegaCache(h.avxPicShape(avxIdx, k), ks, propId) }
+                }
+                h.putMegaCache(sid, slot, propId)
+                ic.shapeId = NO_SHAPE
+                ic.extIdx = IC_EXT_MEGA
+                return
+            }
+            if h.polyIcs[pi].kind == POLY_KIND_TRANS {
+                // Keep shape-transition IC intact when same site also writes an existing slot
+                return
+            }
+        }
+        return
+    }
+    // Own property arriving at a site that already started with missing-property AVX2 PIC lanes
+    if ic.extIdx >= i32(0) {
+        let pi = int(ic.extIdx)
+        if h.polyIcs[pi].kind == POLY_KIND_OWN {
+            let cnt = int(h.polyIcs[pi].count)
+            let avxIdx = h.polyIcs[pi].holderIdx
+            for k in 0..cnt {
+                if h.avxPicShape(avxIdx, k) == sid {
+                    h.setAvxPicLane(avxIdx, k, sid, slot)
+                    ic.shapeId = sid; ic.slotIdx = slot
+                    return
+                }
+            }
+            if cnt < 16 {
+                h.setAvxPicLane(avxIdx, cnt, sid, slot)
+                h.polyIcs[pi].count = byte(cnt + 1)
+                ic.shapeId = sid; ic.slotIdx = slot
+                return
+            }
+            for k in 0..16 {
+                let ks = h.avxPicSlot(avxIdx, k)
+                if ks != IC_SLOT_MISSING { h.putMegaCache(h.avxPicShape(avxIdx, k), ks, propId) }
+            }
+            h.putMegaCache(sid, slot, propId)
+            ic.shapeId = NO_SHAPE
+            ic.extIdx = IC_EXT_MEGA
+            return
+        }
+        // Stale PROTO or TRANS IC can be replaced by OWN
+        if h.polyIcs[pi].epoch != h.protoEpoch {
+            ic.shapeId = sid; ic.slotIdx = slot; ic.extIdx = IC_EXT_NONE
+        }
+    }
+}
+
+/// Records a negative (missing-property -> undefined) shape hit in the 16-way AVX2 PIC,
+/// guarded by `(recvProto, protoEpoch)`. Never populates `ic.shapeId` so the mono fast path stays untouched.
+pub fn (h: mut &JsHeap) recordMissingIc(ic: mut &IcSlot, sid: u16, propId: u32, recvProto: u32) {
+    ic.propId = propId
+    if sid == NO_SHAPE || ic.extIdx == IC_EXT_MEGA { return }
+    if ic.extIdx == IC_EXT_NONE {
+        if ic.shapeId == NO_SHAPE {
+            let avxIdx = h.allocAvxPic(sid, IC_SLOT_MISSING, NO_SHAPE, u16(0))
+            let pidx = i32(len(h.polyIcs))
+            append(mut &h.polyIcs, PolyIc{
+                kind: POLY_KIND_OWN, count: byte(1), s0: sid, s1: NO_SHAPE, slot1: u16(0),
+                s2: NO_SHAPE, slot2: u16(0), s3: NO_SHAPE, slot3: u16(0),
+                holderIdx: avxIdx, recvProto: recvProto, h1: NO_IDX, p1: NO_IDX, h2: NO_IDX, p2: NO_IDX, h3: NO_IDX, p3: NO_IDX, epoch: h.protoEpoch
+            })
+            ic.extIdx = pidx
+            return
+        }
+        if ic.shapeId == sid { return }
+        let avxIdx = h.allocAvxPic(ic.shapeId, ic.slotIdx, sid, IC_SLOT_MISSING)
+        let pidx = i32(len(h.polyIcs))
+        append(mut &h.polyIcs, PolyIc{
+            kind: POLY_KIND_OWN, count: byte(2), s0: ic.shapeId, s1: sid, slot1: IC_SLOT_MISSING,
+            s2: NO_SHAPE, slot2: u16(0), s3: NO_SHAPE, slot3: u16(0),
+            holderIdx: avxIdx, recvProto: recvProto, h1: NO_IDX, p1: NO_IDX, h2: NO_IDX, p2: NO_IDX, h3: NO_IDX, p3: NO_IDX, epoch: h.protoEpoch
+        })
+        ic.extIdx = pidx
+        return
+    }
+    if ic.extIdx >= i32(0) {
+        let pi = int(ic.extIdx)
+        if h.polyIcs[pi].kind == POLY_KIND_OWN {
+            if h.polyIcs[pi].epoch != u32(0) && (h.polyIcs[pi].epoch != h.protoEpoch || h.polyIcs[pi].recvProto != recvProto) { return }
+            let cnt = int(h.polyIcs[pi].count)
+            let avxIdx = h.polyIcs[pi].holderIdx
+            for k in 0..cnt {
+                if h.avxPicShape(avxIdx, k) == sid { return }
+            }
+            if cnt < 16 {
+                h.setAvxPicLane(avxIdx, cnt, sid, IC_SLOT_MISSING)
+                h.polyIcs[pi].count = byte(cnt + 1)
+                h.polyIcs[pi].recvProto = recvProto
+                h.polyIcs[pi].epoch = h.protoEpoch
+            }
+        }
+    }
+}
+
+/// Records a prototype-chain data-property hit (4-way polymorphic on (recvProto, recvShape) -> (holderIdx, holderSlot), guarded by protoEpoch).
+pub fn (h: mut &JsHeap) recordProtoIc(ic: mut &IcSlot, recvShape: u16, recvProto: u32, holderIdx: u32, holderSlot: u16, propId: u32) {
+    ic.propId = propId
+    if ic.shapeId == NO_SHAPE && ic.extIdx == IC_EXT_NONE {
+        let pidx = i32(len(h.polyIcs))
+        append(mut &h.polyIcs, PolyIc{
+            kind: POLY_KIND_PROTO, count: byte(1), s0: recvShape, s1: NO_SHAPE, slot1: u16(0),
+            s2: NO_SHAPE, slot2: u16(0), s3: NO_SHAPE, slot3: u16(0),
+            holderIdx: holderIdx, recvProto: recvProto, h1: NO_IDX, p1: NO_IDX, h2: NO_IDX, p2: NO_IDX, h3: NO_IDX, p3: NO_IDX, epoch: h.protoEpoch
+        })
+        ic.slotIdx = holderSlot
+        ic.extIdx = pidx
+        return
+    }
+    if ic.shapeId == NO_SHAPE && ic.extIdx >= i32(0) {
+        let pi = int(ic.extIdx)
+        if h.polyIcs[pi].kind == POLY_KIND_PROTO {
+            if h.polyIcs[pi].epoch != h.protoEpoch {
+                h.polyIcs[pi] = PolyIc{
+                    kind: POLY_KIND_PROTO, count: byte(1), s0: recvShape, s1: NO_SHAPE, slot1: u16(0),
+                    s2: NO_SHAPE, slot2: u16(0), s3: NO_SHAPE, slot3: u16(0),
+                    holderIdx: holderIdx, recvProto: recvProto, h1: NO_IDX, p1: NO_IDX, h2: NO_IDX, p2: NO_IDX, h3: NO_IDX, p3: NO_IDX, epoch: h.protoEpoch
+                }
+                ic.slotIdx = holderSlot
+                return
+            }
+            let cnt = h.polyIcs[pi].count
+            if h.polyIcs[pi].s0 == recvShape && h.polyIcs[pi].recvProto == recvProto {
+                h.polyIcs[pi].holderIdx = holderIdx; ic.slotIdx = holderSlot; return
+            }
+            if cnt >= byte(2) && h.polyIcs[pi].s1 == recvShape && h.polyIcs[pi].p1 == recvProto {
+                h.polyIcs[pi].h1 = holderIdx; h.polyIcs[pi].slot1 = holderSlot; return
+            }
+            if cnt >= byte(3) && h.polyIcs[pi].s2 == recvShape && h.polyIcs[pi].p2 == recvProto {
+                h.polyIcs[pi].h2 = holderIdx; h.polyIcs[pi].slot2 = holderSlot; return
+            }
+            if cnt >= byte(4) && h.polyIcs[pi].s3 == recvShape && h.polyIcs[pi].p3 == recvProto {
+                h.polyIcs[pi].h3 = holderIdx; h.polyIcs[pi].slot3 = holderSlot; return
+            }
+            if cnt == byte(1) {
+                h.polyIcs[pi].s1 = recvShape; h.polyIcs[pi].p1 = recvProto; h.polyIcs[pi].h1 = holderIdx; h.polyIcs[pi].slot1 = holderSlot; h.polyIcs[pi].count = byte(2)
+            } else if cnt == byte(2) {
+                h.polyIcs[pi].s2 = recvShape; h.polyIcs[pi].p2 = recvProto; h.polyIcs[pi].h2 = holderIdx; h.polyIcs[pi].slot2 = holderSlot; h.polyIcs[pi].count = byte(3)
+            } else if cnt == byte(3) {
+                h.polyIcs[pi].s3 = recvShape; h.polyIcs[pi].p3 = recvProto; h.polyIcs[pi].h3 = holderIdx; h.polyIcs[pi].slot3 = holderSlot; h.polyIcs[pi].count = byte(4)
+            }
+        }
+    }
+}
+
+/// Records a monomorphic shape-transition write IC (e.g., constructor `this.x = val`),
+/// also priming `shapeId = toShape` / `slotIdx = newSlot` so subsequent overwrites hit in 1 compare.
+pub fn (h: mut &JsHeap) recordTransIc(ic: mut &IcSlot, fromShape: u16, toShape: u16, newSlot: u16, recvProto: u32, propId: u32) {
+    ic.propId = propId
+    if ic.extIdx == IC_EXT_NONE {
+        let pidx = i32(len(h.polyIcs))
+        append(mut &h.polyIcs, PolyIc{
+            kind: POLY_KIND_TRANS, count: byte(1), s0: fromShape, s1: toShape, slot1: newSlot,
+            s2: NO_SHAPE, slot2: u16(0), s3: NO_SHAPE, slot3: u16(0),
+            holderIdx: NO_IDX, recvProto: recvProto, h1: NO_IDX, p1: NO_IDX, h2: NO_IDX, p2: NO_IDX, h3: NO_IDX, p3: NO_IDX, epoch: h.protoEpoch
+        })
+        if ic.shapeId == NO_SHAPE { ic.shapeId = toShape; ic.slotIdx = newSlot }
+        ic.extIdx = pidx
+        return
+    }
+    if ic.extIdx >= i32(0) {
+        let pi = int(ic.extIdx)
+        if h.polyIcs[pi].kind == POLY_KIND_TRANS && h.polyIcs[pi].epoch != h.protoEpoch {
+            h.polyIcs[pi].s0 = fromShape; h.polyIcs[pi].s1 = toShape; h.polyIcs[pi].slot1 = newSlot
+            h.polyIcs[pi].recvProto = recvProto; h.polyIcs[pi].epoch = h.protoEpoch
+            ic.shapeId = toShape; ic.slotIdx = newSlot
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Heap RO Buffers & Strings
+
+/// Registers a sealed SHARE_RO buffer and returns its 1-based roBufId.
+pub fn (h: mut &JsHeap) addRoBuf(buf: shm.RoBuf): u16 {
+    append(mut &h.roBuffers, buf)
+    return u16(len(h.roBuffers))
+}
+
+/// Unmaps and closes any registered SHARE_RO memfd no longer referenced by live strings or lazy protos.
+pub fn (h: mut &JsHeap) releaseUnusedRoBufs(): int {
+    let n = len(h.roBuffers)
+    if n == 0 { return 0 }
+    var used = array(n, false)
+    for i in 0..len(h.strings) {
+        let s = h.strings[i]
+        if (s.flags & STR_FLAG_ALIVE) != u16(0) && s.roBufId > u16(0) {
+            let ri = int(s.roBufId) - 1
+            if ri < n { used[ri] = true }
+        }
+    }
+    for p in 0..len(h.protos) {
+        if (h.protos[p].flags & FUNC_FLAG_LAZY) != u16(0) && h.protos[p].srcBufId > u16(0) {
+            let ri = int(h.protos[p].srcBufId) - 1
+            if ri < n { used[ri] = true }
+        }
+    }
+    var freed = 0
+    for r in 0..n {
+        if !used[r] && h.roBuffers[r].rawFd() >= 0 {
+            h.roBuffers[r].release()
+            freed += 1
+        }
+    }
+    return freed
+}
+
+pub fn (h: mut &JsHeap) syncStrMeta(si: int) {
+    let s = h.strings[si]
+    h.strMeta[si * 2] = u64(s.roBufId) | (u64(s.flags) << 16) | (u64(s.off) << 32)
+    h.strMeta[si * 2 + 1] = u64(s.len) | (u64(s.hash) << 32)
+}
+
+fn (h: mut &JsHeap) allocStrSlot(desc: JsString): u32 {
+    let m0 = u64(desc.roBufId) | (u64(desc.flags) << 16) | (u64(desc.off) << 32)
+    let m1 = u64(desc.len) | (u64(desc.hash) << 32)
+    if len(h.freeStrings) > 0 {
+        let idx = pop(mut &h.freeStrings)
+        if idx == h.lastUtf16StrIdx { h.lastUtf16StrIdx = NO_IDX; h.lastUtf16Len = NO_IDX }
+        let i = int(idx)
+        h.strings[i] = desc
+        h.strMeta[i * 2] = m0
+        h.strMeta[i * 2 + 1] = m1
+        return idx
+    }
+    let idx = u32(len(h.strings))
+    append(mut &h.strings, desc)
+    append(mut &h.strMeta, m0)
+    append(mut &h.strMeta, m1)
+    return idx
+}
+
+/// Zero-copy string slice directly into a registered SHARE_RO buffer (always slab-backed).
+pub fn (h: mut &JsHeap) newRoStrSlab(roBufId: u16, off: u32, length: u32): JsVal {
+    let buf = &h.roBuffers[int(roBufId) - 1]
+    let o = int(off)
+    let n = int(length)
+    var ascii = true
+    for i in 0..n {
+        if buf.byteAt(o + i) >= byte(128) { ascii = false; break }
+    }
+    let hash = fnv1aRoBuf(buf, o, n)
+    let fl = STR_FLAG_ALIVE | STR_FLAG_YOUNG | (if ascii { STR_FLAG_ASCII } else { u16(0) })
+    let idx = h.allocStrSlot(JsString{roBufId: roBufId, flags: fl, off: off, len: length, hash: hash})
+    append(mut &h.youngStrings, idx)
+    h.allocBytes += 16
+    h.nurseryBytes += 16
+    return valStr(idx)
+}
+
+/// Zero-copy string slice from SHARE_RO; packs <=5 byte ASCII inline as TAG_SHORT_STR.
+pub fn (h: mut &JsHeap) newRoStr(roBufId: u16, off: u32, length: u32): JsVal {
+    let n = int(length)
+    if n <= 5 {
+        let buf = &h.roBuffers[int(roBufId) - 1]
+        let o = int(off)
+        var ascii = true
+        var bits = PREFIX_SHORT_STR | (u64(n) << 40)
+        for i in 0..n {
+            let b = buf.byteAt(o + i)
+            if b >= byte(128) { ascii = false; break }
+            bits |= (u64(b) << (i * 8))
+        }
+        if ascii { return bits }
+    }
+    return h.newRoStrSlab(roBufId, off, length)
+}
+
+/// Creates a JsVal string: <=5 ASCII bytes pack inline (zero heap alloc); others append to mutStrPool.
+pub fn (h: mut &JsHeap) newStr(s: &str): JsVal {
+    if canShortStr(s) { return valShortStr(s) }
+    return h.newHeapStr(s)
+}
+
+/// Zero-intermediate-alloc slice creation from `s[from..to]`.
+pub fn (h: mut &JsHeap) newStrRange(s: &str, from: int, to: int): JsVal {
+    let n = to - from
+    if n <= 5 {
+        var ascii = true
+        for i in 0..n { if strByte(s, from + i) >= byte(128) { ascii = false; break } }
+        if ascii {
+            var bits = PREFIX_SHORT_STR | (u64(n) << 40)
+            for i in 0..n { bits |= (u64(strByte(s, from + i)) << (i * 8)) }
+            return bits
+        }
+    }
+    let off = u32(len(h.mutStrPool))
+    var ascii = true
+    var hash: u32 = u32(2166136261)
+    for i in from..to {
+        let b = strByte(s, i)
+        if b >= byte(128) { ascii = false }
+        hash = (hash ^ u32(b)) *% u32(16777619)
+        append(mut &h.mutStrPool, b)
+    }
+    let fl = STR_FLAG_ALIVE | STR_FLAG_YOUNG | (if ascii { STR_FLAG_ASCII } else { u16(0) })
+    let idx = h.allocStrSlot(JsString{roBufId: u16(0), flags: fl, off: off, len: u32(n), hash: hash})
+    append(mut &h.youngStrings, idx)
+    h.allocBytes += 16 + n
+    h.nurseryBytes += 16 + n
+    return valStr(idx)
+}
+
+/// Zero-intermediate-alloc JsVal string from a byte slice.
+pub fn (h: mut &JsHeap) newStrFromBytes(bs: &[byte]): JsVal {
+    let n = len(bs)
+    if n <= 5 {
+        var ascii = true
+        for i in 0..n { if bs[i] >= byte(128) { ascii = false; break } }
+        if ascii { return valShortStrBytes(bs, 0, n) }
+    }
+    let off = u32(len(h.mutStrPool))
+    var ascii = true
+    var hash: u32 = u32(2166136261)
+    for i in 0..n {
+        let b = bs[i]
+        if b >= byte(128) { ascii = false }
+        hash = (hash ^ u32(b)) *% u32(16777619)
+        append(mut &h.mutStrPool, b)
+    }
+    let fl = STR_FLAG_ALIVE | STR_FLAG_YOUNG | (if ascii { STR_FLAG_ASCII } else { u16(0) })
+    let idx = h.allocStrSlot(JsString{roBufId: u16(0), flags: fl, off: off, len: u32(n), hash: hash})
+    append(mut &h.youngStrings, idx)
+    h.allocBytes += 16 + n
+    h.nurseryBytes += 16 + n
+    return valStr(idx)
+}
+
+/// O(en - st) slice of a flattened ASCII JsVal string (never copies the outer string).
+pub fn (h: mut &JsHeap) sliceAsciiStr(v: JsVal, st: int, en: int): JsVal {
+    let n = en - st
+    if n <= 0 { return PREFIX_SHORT_STR }
+    if isShortStr(v) {
+        var bits = PREFIX_SHORT_STR | (u64(n) << 40)
+        for i in 0..n { bits |= (u64(shortStrByte(v, st + i)) << (i * 8)) }
+        return bits
+    }
+    let s = h.strings[int(asIdx(v))]
+    let baseOff = int(s.off) + st
+    if s.roBufId != u16(0) {
+        let ri = int(s.roBufId) - 1
+        if n <= 5 {
+            var bits = PREFIX_SHORT_STR | (u64(n) << 40)
+            for i in 0..n { bits |= (u64(h.roBuffers[ri].byteAt(baseOff + i)) << (i * 8)) }
+            return bits
+        }
+        return h.newRoStrSlab(s.roBufId, u32(baseOff), u32(n))
+    }
+    if n <= 5 {
+        var bits = PREFIX_SHORT_STR | (u64(n) << 40)
+        for i in 0..n { bits |= (u64(h.mutStrPool[baseOff + i]) << (i * 8)) }
+        return bits
+    }
+    let outOff = u32(len(h.mutStrPool))
+    var hash: u32 = u32(2166136261)
+    for i in 0..n {
+        let b = h.mutStrPool[baseOff + i]
+        hash = (hash ^ u32(b)) *% u32(16777619)
+        append(mut &h.mutStrPool, b)
+    }
+    let fl = STR_FLAG_ALIVE | STR_FLAG_YOUNG | STR_FLAG_ASCII
+    let idx = h.allocStrSlot(JsString{roBufId: u16(0), flags: fl, off: outOff, len: u32(n), hash: hash})
+    append(mut &h.youngStrings, idx)
+    h.allocBytes += 16 + n
+    h.nurseryBytes += 16 + n
+    return valStr(idx)
+}
+
+pub fn (h: mut &JsHeap) newHeapStr(s: &str): JsVal {
+    let n = len(s)
+    let off = u32(len(h.mutStrPool))
+    var ascii = true
+    var hash: u32 = u32(2166136261)
+    for i in 0..n {
+        let b = strByte(s, i)
+        if b >= byte(128) { ascii = false }
+        hash = (hash ^ u32(b)) *% u32(16777619)
+        append(mut &h.mutStrPool, b)
+    }
+    let fl = STR_FLAG_ALIVE | STR_FLAG_YOUNG | (if ascii { STR_FLAG_ASCII } else { u16(0) })
+    let idx = h.allocStrSlot(JsString{roBufId: u16(0), flags: fl, off: off, len: u32(n), hash: hash})
+    append(mut &h.youngStrings, idx)
+    h.allocBytes += 16 + n
+    h.nurseryBytes += 16 + n
+    return valStr(idx)
+}
+
+fn (h: mut &JsHeap) appendFlatBytes(v: JsVal, hash: mut &u32, ascii: mut &bool) {
+    var stk: []JsVal = [v]
+    while len(stk) > 0 {
+        let cur = pop(mut &stk)
+        if isShortStr(cur) {
+            for k in 0..shortStrLen(cur) { let b = shortStrByte(cur, k); hash = (hash ^ u32(b)) *% u32(16777619); append(mut &h.mutStrPool, b) }
+            continue
+        }
+        let s = h.strings[int(asIdx(cur))]
+        if (s.flags & STR_FLAG_ROPE) != u16(0) {
+            let rp = h.ropes[int(s.off)]; append(mut &stk, rp.right); append(mut &stk, rp.left); continue
+        }
+        if (s.flags & STR_FLAG_ASCII) == u16(0) { ascii = false }
+        let o = int(s.off); let n = int(s.len)
+        if s.roBufId == u16(0) {
+            for k in 0..n { let b = h.mutStrPool[o + k]; hash = (hash ^ u32(b)) *% u32(16777619); append(mut &h.mutStrPool, b) }
+        } else {
+            let ri = int(s.roBufId) - 1
+            for k in 0..n { let b = h.roBuffers[ri].byteAt(o + k); hash = (hash ^ u32(b)) *% u32(16777619); append(mut &h.mutStrPool, b) }
+        }
+    }
+}
+
+/// Flattens a rope string in-place iteratively (zero recursion) and caches the flat slice.
+pub fn (h: mut &JsHeap) flattenStr(v: JsVal) {
+    if !isHeapStr(v) { return }
+    let i = int(asIdx(v)); let fl = h.strings[i].flags
+    if (fl & STR_FLAG_ROPE) == u16(0) { return }
+    let oldRope = h.strings[i].off; let total = int(h.strings[i].len); let outOff = u32(len(h.mutStrPool))
+    var hash: u32 = u32(2166136261); var ascii = true
+    h.appendFlatBytes(v, mut &hash, mut &ascii)
+    h.ropes[int(oldRope)] = JsRope{left: JS_UNDEF, right: JS_UNDEF}
+    append(mut &h.freeRopes, oldRope)
+    h.strings[i].flags = (fl & ~(STR_FLAG_ROPE | STR_FLAG_ASCII)) | (if ascii { STR_FLAG_ASCII } else { u16(0) })
+    h.strings[i].roBufId = u16(0); h.strings[i].off = outOff; h.strings[i].hash = hash
+    h.syncStrMeta(i)
+    if (fl & STR_FLAG_YOUNG) == u16(0) { h.oldFlattenedStrInNursery = true }
+    if u32(i) == h.lastUtf16StrIdx { h.lastUtf16ByteOff = u32(0); h.lastUtf16CuIdx = u32(0) }
+    h.allocBytes += total
+    h.nurseryBytes += total
+}
+
+/// Concatenates two JS strings in O(1) via inline short-str packing or a lazy rope node.
+pub fn (h: mut &JsHeap) concatStr(a: JsVal, b: JsVal): JsVal {
+    let lenA = h.strByteLen(a); if lenA == 0 { return b }
+    let lenB = h.strByteLen(b); if lenB == 0 { return a }
+    let total = lenA + lenB
+    if total <= 5 && isShortStr(a) && isShortStr(b) {
+        return PREFIX_SHORT_STR | (u64(total) << 40) | (a & u64(0xFFFFFFFFFF)) | ((b & u64(0xFFFFFFFFFF)) << (lenA * 8))
+    }
+    if total < 24 {
+        let off = u32(len(h.mutStrPool)); var hash: u32 = u32(2166136261); var ascii = true
+        h.appendFlatBytes(a, mut &hash, mut &ascii); h.appendFlatBytes(b, mut &hash, mut &ascii)
+        let fl = STR_FLAG_ALIVE | STR_FLAG_YOUNG | (if ascii { STR_FLAG_ASCII } else { u16(0) })
+        let idx = h.allocStrSlot(JsString{roBufId: u16(0), flags: fl, off: off, len: u32(total), hash: hash})
+        append(mut &h.youngStrings, idx)
+        h.allocBytes += 16 + total
+        h.nurseryBytes += 16 + total
+        return valStr(idx)
+    }
+    let aAscii = isShortStr(a) || (h.strings[int(asIdx(a))].flags & STR_FLAG_ASCII) != u16(0)
+    let bAscii = isShortStr(b) || (h.strings[int(asIdx(b))].flags & STR_FLAG_ASCII) != u16(0)
+    var rIdx: u32 = u32(0); let rp = JsRope{left: a, right: b}
+    if len(h.freeRopes) > 0 { rIdx = pop(mut &h.freeRopes); h.ropes[int(rIdx)] = rp }
+    else { rIdx = u32(len(h.ropes)); append(mut &h.ropes, rp) }
+    let fl = STR_FLAG_ALIVE | STR_FLAG_YOUNG | STR_FLAG_ROPE | (if aAscii && bAscii { STR_FLAG_ASCII } else { u16(0) })
+    let idx = h.allocStrSlot(JsString{roBufId: u16(0), flags: fl, off: rIdx, len: u32(total), hash: u32(0)})
+    append(mut &h.youngStrings, idx)
+    h.allocBytes += 32
+    h.nurseryBytes += 32
+    return valStr(idx)
+}
+
+pub fn (h: &JsHeap) strByteLen(v: JsVal): int {
+    if isShortStr(v) { return shortStrLen(v) }
+    if isHeapStr(v) { return int(h.strings[int(asIdx(v))].len) }
+    return 0
+}
+
+pub fn (h: &JsHeap) strIsAscii(v: JsVal): bool {
+    if isShortStr(v) { return true }
+    if isHeapStr(v) { return (h.strings[int(asIdx(v))].flags & STR_FLAG_ASCII) != u16(0) }
+    return true
+}
+
+pub fn strBytesAreAscii(s: &str): bool {
+    let n = len(s)
+    for i in 0..n { if strByte(s, i) >= byte(128) { return false } }
+    return true
+}
+
+pub fn utf8Utf16Len(s: &str): int {
+    let n = len(s); var units = 0; var i = 0
+    while i < n {
+        let b = int(strByte(s, i))
+        if b < 0x80 { units += 1; i += 1 }
+        else if (b & 0xE0) == 0xC0 && i + 1 < n { units += 1; i += 2 }
+        else if (b & 0xF0) == 0xE0 && i + 2 < n { units += 1; i += 3 }
+        else if (b & 0xF8) == 0xF0 && i + 3 < n { units += 2; i += 4 }
+        else { units += 1; i += 1 }
+    }
+    return units
+}
+
+pub fn utf16UnitToStr(cu: int): str {
+    if cu < 0x80 { let bs: []byte = [byte(cu)]; return strFromBytes(&bs) }
+    if cu < 0x800 {
+        let bs: []byte = [byte(0xC0 | (cu >> 6)), byte(0x80 | (cu & 0x3F))]
+        return strFromBytes(&bs)
+    }
+    let bs: []byte = [byte(0xE0 | (cu >> 12)), byte(0x80 | ((cu >> 6) & 0x3F)), byte(0x80 | (cu & 0x3F))]
+    return strFromBytes(&bs)
+}
+
+pub fn utf8Utf16UnitAt(s: &str, idx: int): int {
+    if idx < 0 { return -1 }
+    let n = len(s); var cu = 0; var p = 0
+    while p < n {
+        let b0 = int(strByte(s, p))
+        if b0 < 0x80 {
+            if cu == idx { return b0 }
+            cu += 1; p += 1
+        } else if (b0 & 0xE0) == 0xC0 && p + 1 < n {
+            if cu == idx { return ((b0 & 0x1F) << 6) | (int(strByte(s, p + 1)) & 0x3F) }
+            cu += 1; p += 2
+        } else if (b0 & 0xF0) == 0xE0 && p + 2 < n {
+            if cu == idx { return ((b0 & 0x0F) << 12) | ((int(strByte(s, p + 1)) & 0x3F) << 6) | (int(strByte(s, p + 2)) & 0x3F) }
+            cu += 1; p += 3
+        } else if (b0 & 0xF8) == 0xF0 && p + 3 < n {
+            if cu == idx || cu + 1 == idx {
+                let cp = ((b0 & 0x07) << 18) | ((int(strByte(s, p + 1)) & 0x3F) << 12) | ((int(strByte(s, p + 2)) & 0x3F) << 6) | (int(strByte(s, p + 3)) & 0x3F)
+                let rem = cp - 0x10000
+                return if cu == idx { 0xD800 + (rem >> 10) } else { 0xDC00 + (rem & 0x3FF) }
+            }
+            cu += 2; p += 4
+        } else {
+            if cu == idx { return b0 }
+            cu += 1; p += 1
+        }
+    }
+    return -1
+}
+
+pub fn utf8Utf16Substr(s: &str, startCu: int, endCu: int): str {
+    if endCu <= startCu { return "" }
+    let n = len(s)
+    var out: []byte = withCapacity(endCu - startCu)
+    var cu = 0; var p = 0
+    while p < n && cu < endCu {
+        let b0 = int(strByte(s, p))
+        if b0 < 0x80 {
+            if cu >= startCu { append(mut &out, byte(b0)) }
+            cu += 1; p += 1
+        } else if (b0 & 0xE0) == 0xC0 && p + 1 < n {
+            if cu >= startCu { append(mut &out, byte(b0)); append(mut &out, strByte(s, p + 1)) }
+            cu += 1; p += 2
+        } else if (b0 & 0xF0) == 0xE0 && p + 2 < n {
+            if cu >= startCu { append(mut &out, byte(b0)); append(mut &out, strByte(s, p + 1)); append(mut &out, strByte(s, p + 2)) }
+            cu += 1; p += 3
+        } else if (b0 & 0xF8) == 0xF0 && p + 3 < n {
+            if cu >= startCu && cu + 2 <= endCu {
+                append(mut &out, byte(b0)); append(mut &out, strByte(s, p + 1)); append(mut &out, strByte(s, p + 2)); append(mut &out, strByte(s, p + 3))
+            } else if cu + 2 > startCu {
+                let cp = ((b0 & 0x07) << 18) | ((int(strByte(s, p + 1)) & 0x3F) << 12) | ((int(strByte(s, p + 2)) & 0x3F) << 6) | (int(strByte(s, p + 3)) & 0x3F)
+                let rem = cp - 0x10000
+                if cu >= startCu {
+                    let hi = 0xD800 + (rem >> 10)
+                    append(mut &out, byte(0xE0 | (hi >> 12))); append(mut &out, byte(0x80 | ((hi >> 6) & 0x3F))); append(mut &out, byte(0x80 | (hi & 0x3F)))
+                }
+                if cu + 1 >= startCu && cu + 1 < endCu {
+                    let lo = 0xDC00 + (rem & 0x3FF)
+                    append(mut &out, byte(0xE0 | (lo >> 12))); append(mut &out, byte(0x80 | ((lo >> 6) & 0x3F))); append(mut &out, byte(0x80 | (lo & 0x3F)))
+                }
+            }
+            cu += 2; p += 4
+        } else {
+            if cu >= startCu { append(mut &out, byte(b0)) }
+            cu += 1; p += 1
+        }
+    }
+    return strFromBytes(&out)
+}
+
+pub fn utf8ByteOffToUtf16(s: &str, byteOff: int): int {
+    let lim = if byteOff < len(s) { byteOff } else { len(s) }
+    var cu = 0; var p = 0
+    while p < lim {
+        let b = int(strByte(s, p))
+        if b < 0x80 { cu += 1; p += 1 }
+        else if (b & 0xE0) == 0xC0 && p + 1 < len(s) { cu += 1; p += 2 }
+        else if (b & 0xF0) == 0xE0 && p + 2 < len(s) { cu += 1; p += 3 }
+        else if (b & 0xF8) == 0xF0 && p + 3 < len(s) { cu += 2; p += 4 }
+        else { cu += 1; p += 1 }
+    }
+    return cu
+}
+
+pub fn utf8Utf16ToByteOff(s: &str, targetCu: int): int {
+    let n = len(s); var cu = 0; var p = 0
+    while p < n && cu < targetCu {
+        let b = int(strByte(s, p))
+        if b < 0x80 { cu += 1; p += 1 }
+        else if (b & 0xE0) == 0xC0 && p + 1 < n { cu += 1; p += 2 }
+        else if (b & 0xF0) == 0xE0 && p + 2 < n { cu += 1; p += 3 }
+        else if (b & 0xF8) == 0xF0 && p + 3 < n { cu += 2; p += 4 }
+        else { cu += 1; p += 1 }
+    }
+    return p
+}
+
+pub fn utf8CharByteLen(s: &str, p: int): int {
+    let n = len(s)
+    if p < 0 || p >= n { return 0 }
+    let b = int(strByte(s, p))
+    if b < 0x80 { return 1 }
+    if (b & 0xE0) == 0xC0 && p + 1 < n { return 2 }
+    if (b & 0xF0) == 0xE0 && p + 2 < n { return 3 }
+    if (b & 0xF8) == 0xF0 && p + 3 < n { return 4 }
+    return 1
+}
+
+pub fn (h: mut &JsHeap) strUtf16Len(v: JsVal): int {
+    if isShortStr(v) { return shortStrLen(v) }
+    if !isHeapStr(v) { return 0 }
+    let si = asIdx(v)
+    let s = h.strings[int(si)]
+    if (s.flags & STR_FLAG_ASCII) != u16(0) { return int(s.len) }
+    if si == h.lastUtf16StrIdx && h.lastUtf16Len != NO_IDX { return int(h.lastUtf16Len) }
+    var units = 0; var stk: []JsVal = [v]
+    while len(stk) > 0 {
+        let cur = pop(mut &stk)
+        if isShortStr(cur) { units += shortStrLen(cur); continue }
+        let cs = h.strings[int(asIdx(cur))]
+        if (cs.flags & STR_FLAG_ASCII) != u16(0) { units += int(cs.len); continue }
+        if (cs.flags & STR_FLAG_ROPE) != u16(0) {
+            let rp = h.ropes[int(cs.off)]; append(mut &stk, rp.right); append(mut &stk, rp.left); continue
+        }
+        let co = int(cs.off); let cn = int(cs.len); var p = 0
+        if cs.roBufId == u16(0) {
+            while p < cn {
+                let b = int(h.mutStrPool[co + p])
+                if b < 0x80 { units += 1; p += 1 }
+                else if (b & 0xE0) == 0xC0 && p + 1 < cn { units += 1; p += 2 }
+                else if (b & 0xF0) == 0xE0 && p + 2 < cn { units += 1; p += 3 }
+                else if (b & 0xF8) == 0xF0 && p + 3 < cn { units += 2; p += 4 }
+                else { units += 1; p += 1 }
+            }
+        } else {
+            let buf = &h.roBuffers[int(cs.roBufId) - 1]
+            while p < cn {
+                let b = int(buf.byteAt(co + p))
+                if b < 0x80 { units += 1; p += 1 }
+                else if (b & 0xE0) == 0xC0 && p + 1 < cn { units += 1; p += 2 }
+                else if (b & 0xF0) == 0xE0 && p + 2 < cn { units += 1; p += 3 }
+                else if (b & 0xF8) == 0xF0 && p + 3 < cn { units += 2; p += 4 }
+                else { units += 1; p += 1 }
+            }
+        }
+    }
+    if si != h.lastUtf16StrIdx {
+        h.lastUtf16StrIdx = si; h.lastUtf16ByteOff = u32(0); h.lastUtf16CuIdx = u32(0)
+    }
+    h.lastUtf16Len = u32(units)
+    return units
+}
+
+pub fn (h: mut &JsHeap) strUtf16UnitAt(v: JsVal, idx: int): int {
+    if idx < 0 { return -1 }
+    if h.strIsAscii(v) {
+        if idx >= h.strByteLen(v) { return -1 }
+        h.flattenStr(v)
+        return int(h.strByteAt(v, idx))
+    }
+    h.flattenStr(v)
+    let si = asIdx(v)
+    let s = h.strings[int(si)]
+    let co = int(s.off); let cn = int(s.len); let isRo = s.roBufId != u16(0); let ri = int(s.roBufId) - 1
+    var cu = 0; var p = 0
+    if si == h.lastUtf16StrIdx {
+        if h.lastUtf16Len != NO_IDX && idx >= int(h.lastUtf16Len) { return -1 }
+        if idx >= int(h.lastUtf16CuIdx) { cu = int(h.lastUtf16CuIdx); p = int(h.lastUtf16ByteOff) }
+    } else {
+        h.lastUtf16StrIdx = si; h.lastUtf16ByteOff = u32(0); h.lastUtf16CuIdx = u32(0); h.lastUtf16Len = NO_IDX
+    }
+    while p < cn {
+        let b0 = int(if isRo { h.roBuffers[ri].byteAt(co + p) } else { h.mutStrPool[co + p] })
+        if b0 < 0x80 {
+            if cu == idx { h.lastUtf16CuIdx = u32(cu); h.lastUtf16ByteOff = u32(p); return b0 }
+            cu += 1; p += 1
+        } else if (b0 & 0xE0) == 0xC0 && p + 1 < cn {
+            if cu == idx {
+                let b1 = int(if isRo { h.roBuffers[ri].byteAt(co + p + 1) } else { h.mutStrPool[co + p + 1] })
+                h.lastUtf16CuIdx = u32(cu); h.lastUtf16ByteOff = u32(p)
+                return ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+            }
+            cu += 1; p += 2
+        } else if (b0 & 0xF0) == 0xE0 && p + 2 < cn {
+            if cu == idx {
+                let b1 = int(if isRo { h.roBuffers[ri].byteAt(co + p + 1) } else { h.mutStrPool[co + p + 1] })
+                let b2 = int(if isRo { h.roBuffers[ri].byteAt(co + p + 2) } else { h.mutStrPool[co + p + 2] })
+                h.lastUtf16CuIdx = u32(cu); h.lastUtf16ByteOff = u32(p)
+                return ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+            }
+            cu += 1; p += 3
+        } else if (b0 & 0xF8) == 0xF0 && p + 3 < cn {
+            if cu == idx || cu + 1 == idx {
+                let b1 = int(if isRo { h.roBuffers[ri].byteAt(co + p + 1) } else { h.mutStrPool[co + p + 1] })
+                let b2 = int(if isRo { h.roBuffers[ri].byteAt(co + p + 2) } else { h.mutStrPool[co + p + 2] })
+                let b3 = int(if isRo { h.roBuffers[ri].byteAt(co + p + 3) } else { h.mutStrPool[co + p + 3] })
+                h.lastUtf16CuIdx = u32(cu); h.lastUtf16ByteOff = u32(p)
+                let cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+                let rem = cp - 0x10000
+                return if cu == idx { 0xD800 + (rem >> 10) } else { 0xDC00 + (rem & 0x3FF) }
+            }
+            cu += 2; p += 4
+        } else {
+            if cu == idx { h.lastUtf16CuIdx = u32(cu); h.lastUtf16ByteOff = u32(p); return b0 }
+            cu += 1; p += 1
+        }
+    }
+    h.lastUtf16Len = u32(cu)
+    return -1
+}
+
+pub fn (h: mut &JsHeap) strUtf16UnitVal(cu: int): JsVal {
+    if cu < 0x80 { return PREFIX_SHORT_STR | (u64(1) << 40) | u64(cu) }
+    let s = utf16UnitToStr(cu); return h.newStr(&s)
+}
+
+pub fn (h: &JsHeap) strByteAt(v: JsVal, i: int): byte {
+    var cur = v; var idx = i
+    while isHeapStr(cur) {
+        let s = h.strings[int(asIdx(cur))]
+        if (s.flags & STR_FLAG_ROPE) == u16(0) {
+            if s.roBufId == u16(0) { return h.mutStrPool[int(s.off) + idx] }
+            return h.roBuffers[int(s.roBufId) - 1].byteAt(int(s.off) + idx)
+        }
+        let rp = h.ropes[int(s.off)]; let ll = h.strByteLen(rp.left)
+        if idx < ll { cur = rp.left } else { idx -= ll; cur = rp.right }
+    }
+    return shortStrByte(cur, idx)
+}
+
+pub fn (h: &JsHeap) strToLex(v: JsVal): str {
+    if isShortStr(v) { return shortStrToStr(v) }
+    if !isHeapStr(v) { return "" }
+    let s = h.strings[int(asIdx(v))]; let n = int(s.len)
+    if n == 0 { return "" }
+    if (s.flags & STR_FLAG_ROPE) != u16(0) {
+        var out: []byte = withCapacity(n); var stk: []JsVal = [v]
+        while len(stk) > 0 {
+            let cur = pop(mut &stk)
+            if isShortStr(cur) { for k in 0..shortStrLen(cur) { append(mut &out, shortStrByte(cur, k)) }; continue }
+            let cs = h.strings[int(asIdx(cur))]
+            if (cs.flags & STR_FLAG_ROPE) != u16(0) { let rp = h.ropes[int(cs.off)]; append(mut &stk, rp.right); append(mut &stk, rp.left); continue }
+            let co = int(cs.off); let cn = int(cs.len)
+            if cs.roBufId == u16(0) { for k in 0..cn { append(mut &out, h.mutStrPool[co + k]) } }
+            else { let ri = int(cs.roBufId) - 1; for k in 0..cn { append(mut &out, h.roBuffers[ri].byteAt(co + k)) } }
+        }
+        return strFromBytes(&out)
+    }
+    if s.roBufId == u16(0) { return strFromBytes(&h.mutStrPool[int(s.off) .. int(s.off) + n]) }
+    return h.roBuffers[int(s.roBufId) - 1].strSlice(int(s.off), n)
+}
+
+pub fn (h: &JsHeap) appendStrBytes(v: JsVal, out: mut &[]byte) {
+    if isShortStr(v) {
+        let n = shortStrLen(v)
+        for k in 0..n { append(out, shortStrByte(v, k)) }
+        return
+    }
+    if !isHeapStr(v) { return }
+    let s = h.strings[int(asIdx(v))]; let n = int(s.len)
+    if n == 0 { return }
+    if (s.flags & STR_FLAG_ROPE) != u16(0) {
+        var stk: []JsVal = [v]
+        while len(stk) > 0 {
+            let cur = pop(mut &stk)
+            if isShortStr(cur) { for k in 0..shortStrLen(cur) { append(out, shortStrByte(cur, k)) }; continue }
+            let cs = h.strings[int(asIdx(cur))]
+            if (cs.flags & STR_FLAG_ROPE) != u16(0) { let rp = h.ropes[int(cs.off)]; append(mut &stk, rp.right); append(mut &stk, rp.left); continue }
+            let co = int(cs.off); let cn = int(cs.len)
+            if cs.roBufId == u16(0) { for k in 0..cn { append(out, h.mutStrPool[co + k]) } }
+            else { let ri = int(cs.roBufId) - 1; for k in 0..cn { append(out, h.roBuffers[ri].byteAt(co + k)) } }
+        }
+        return
+    }
+    if s.roBufId == u16(0) {
+        let off = int(s.off)
+        for k in 0..n { append(out, h.mutStrPool[off + k]) }
+        return
+    }
+    let ri = int(s.roBufId) - 1; let off = int(s.off)
+    for k in 0..n { append(out, h.roBuffers[ri].byteAt(off + k)) }
+}
+
+pub fn (h: &JsHeap) strEq(a: JsVal, b: JsVal): bool {
+    if a == b { return true }
+    let aShort = isShortStr(a); let bShort = isShortStr(b)
+    if aShort && bShort { return false }
+    let lenA = h.strByteLen(a)
+    if lenA != h.strByteLen(b) { return false }
+    let aRope = !aShort && (h.strings[int(asIdx(a))].flags & STR_FLAG_ROPE) != u16(0)
+    let bRope = !bShort && (h.strings[int(asIdx(b))].flags & STR_FLAG_ROPE) != u16(0)
+    if aRope || bRope { return h.strToLex(a) == h.strToLex(b) }
+    if !aShort && !bShort && h.strings[int(asIdx(a))].hash != h.strings[int(asIdx(b))].hash { return false }
+    for i in 0..lenA { if h.strByteAt(a, i) != h.strByteAt(b, i) { return false } }
+    return true
+}
+
+pub fn (h: &JsHeap) strEqAscii(v: JsVal, target: &str): bool {
+    let n = len(target)
+    if isShortStr(v) {
+        if shortStrLen(v) != n { return false }
+        for i in 0..n { if shortStrByte(v, i) != strByte(target, i) { return false } }
+        return true
+    }
+    if !isHeapStr(v) { return false }
+    let s = h.strings[int(asIdx(v))]
+    if int(s.len) != n { return false }
+    if (s.flags & STR_FLAG_ROPE) != u16(0) { return h.strToLex(v) == target.clone() }
+    if s.roBufId > u16(0) { return h.roBuffers[int(s.roBufId) - 1].eqAscii(int(s.off), n, target) }
+    let o = int(s.off)
+    for i in 0..n { if h.mutStrPool[o + i] != strByte(target, i) { return false } }
+    return true
+}
+
+// ---- Property Interning (SecureMap for HashDoS safety + sweepable dynamic keys) ----
+
+fn (h: mut &JsHeap) internPropEx(name: &str, pinned: bool): PropId {
+    var foundId = NO_IDX
+    match h.propIntern.find(name) {
+        Some(idRef) { foundId = idRef }
+        None {}
+    }
+    if foundId != NO_IDX {
+        if pinned && !h.propPinned[int(foundId)] {
+            h.propPinned[int(foundId)] = true
+            if h.unpinnedPropCount > 0 { h.unpinnedPropCount -= 1 }
+        }
+        return foundId
+    }
+    var id: u32 = u32(0)
+    if len(h.freePropIds) > 0 {
+        id = pop(mut &h.freePropIds)
+        h.propNames[int(id)] = name.clone()
+        h.propPinned[int(id)] = pinned
+    } else {
+        id = u32(len(h.propNames))
+        append(mut &h.propNames, name.clone())
+        append(mut &h.propPinned, pinned)
+    }
+    if !pinned { h.unpinnedPropCount += 1 }
+    h.propIntern.put(name.clone(), id)
+    return id
+}
+
+pub fn (h: mut &JsHeap) internProp(name: &str): PropId { return h.internPropEx(name, true) }
+
+pub fn (h: mut &JsHeap) pinPropId(id: PropId) {
+    let i = int(id)
+    if i < len(h.propPinned) && !h.propPinned[i] {
+        h.propPinned[i] = true
+        if h.unpinnedPropCount > 0 { h.unpinnedPropCount -= 1 }
+    }
+}
+
+/// Interns a runtime dynamic key (e.g. `obj[uuid]`) as unpinned so Major GC can sweep it when dead.
+pub fn (h: mut &JsHeap) internPropDynamic(name: &str): PropId { return h.internPropEx(name, false) }
+
+pub fn (h: mut &JsHeap) internPropVal(v: JsVal): PropId {
+    if isShortStr(v) {
+        let slot = int(((v ^ (v >> 23)) *% u64(0x517CC1B727220A95)) >> 56)
+        if h.shortPropKeys[slot] == v { return h.shortPropIds[slot] }
+        let s = shortStrToStr(v)
+        let pid = h.internPropDynamic(&s)
+        h.shortPropKeys[slot] = v
+        h.shortPropIds[slot] = pid
+        return pid
+    }
+    h.flattenStr(v)
+    let s = h.strToLex(v)
+    return h.internPropDynamic(&s)
+}
+
+/// Zero-alloc property-key interning from a non-NUL ASCII slice `s[from..to]`.
+/// Uses hardware x86-64-v3+ VAESENC (`u64.aesMix`) 256-slot cache for keys up to 8 bytes!
+pub fn (h: mut &JsHeap) internPropRange(s: &str, from: int, to: int): PropId {
+    let n = to - from
+    if n >= 1 && n <= 8 {
+        var bits: u64 = u64(0)
+        for i in 0..n { bits |= (u64(strByte(s, from + i)) << (i * 8)) }
+        let kMix: u64 = 0x9E3779B97F4A7C15
+        let slot = int(bits.aesMix(kMix) & u64(255))
+        if h.asciiPropKeys[slot] == bits { return h.asciiPropIds[slot] }
+        let keyStr = s[from..to]
+        let pid = h.internPropDynamic(&keyStr)
+        h.asciiPropKeys[slot] = bits
+        h.asciiPropIds[slot] = pid
+        return pid
+    }
+    let keyStr = s[from..to]
+    return h.internPropDynamic(&keyStr)
+}
+
+pub fn (h: &JsHeap) propName(id: PropId): &str { return &h.propNames[int(id)] }
+
+// ---------------------------------------------------------------- Value Semantics
+
+pub fn isTruthy(v: JsVal, h: &JsHeap): bool {
+    if v == JS_UNDEF || v == JS_NULL || v == JS_FALSE || v == JS_HOLE { return false }
+    if v == JS_TRUE { return true }
+    if isInt(v) { return asInt(v) != i32(0) }
+    if isFloat(v) { let f = asFloatRaw(v); return f != 0.0f && f == f }
+    if isShortStr(v) { return shortStrLen(v) > 0 }
+    if isHeapStr(v) { return h.strings[int(asIdx(v))].len > u32(0) }
+    if isBigInt(v) { return h.bigints[int(asIdx(v))] != 0 }
+    return true
+}
+
+pub fn valEqStrict(a: JsVal, b: JsVal, h: &JsHeap): bool {
+    if a == b { return a != QNAN }
+    if isNumber(a) && isNumber(b) { return asFloat(a) == asFloat(b) }
+    if isStr(a) && isStr(b) { return h.strEq(a, b) }
+    if isBigInt(a) && isBigInt(b) { return h.bigints[int(asIdx(a))] == h.bigints[int(asIdx(b))] }
+    return false
+}
+
+pub fn valTypeof(v: JsVal, h: &JsHeap): str {
+    if isNumber(v) { return "number" }
+    if v == JS_UNDEF || v == JS_HOLE { return "undefined" }
+    if v == JS_NULL || isDomNode(v) { return "object" }
+    if v == JS_FALSE || v == JS_TRUE { return "boolean" }
+    if isSymbol(v) { return "symbol" }
+    if isStr(v) { return "string" }
+    if isBigInt(v) { return "bigint" }
+    if isObj(v) {
+        var cur = asIdx(v); var d = 0
+        while d < 16 {
+            let k = h.objects[int(cur)].kind
+            if k == OBJ_CLOSURE || k == OBJ_NATIVE_FN { return "function" }
+            if k == OBJ_PROXY {
+                if (h.objects[int(cur)].extFlags & OBJ_EXT_CALLABLE) != byte(0) { return "function" }
+                if len(h.objects[int(cur)].elements) > 0 && isObj(h.objects[int(cur)].elements[0]) {
+                    cur = asIdx(h.objects[int(cur)].elements[0]); d += 1; continue
+                }
+            }
+            return "object"
+        }
+        return "object"
+    }
+    return "undefined"
+}
+
+// ---------------------------------------------------------------- Object & Side-Slab Allocation
+
+pub const OBJ_META_CAP8: u64       = 0x40
+pub const OBJ_META_NO_BARRIER: u64 = 0x80
+pub const ARR_META_DENSE: u64      = 0x0000000100000000
+pub const ARR_META_WRITABLE: u64   = 0x0000000200000000
+
+pub fn packObjMeta(kind: byte, flags: byte, shapeId: u16, propOff: u32, extFlags: byte): u64 {
+    let nb = if (extFlags & (OBJ_EXT_IS_YOUNG | OBJ_EXT_IN_REM_SET)) != byte(0) { OBJ_META_NO_BARRIER } else { u64(0) }
+    return u64(kind) | nb | (u64(flags) << 8) | (u64(shapeId) << 16) | (u64(propOff) << 32)
+}
+
+pub fn (h: mut &JsHeap) syncArrMeta(oi: int) {
+    let o = &h.objects[oi]
+    if o.kind == OBJ_ARRAY && (o.flags & (OBJ_FLAG_ALIVE | OBJ_FLAG_HAS_DESC)) == OBJ_FLAG_ALIVE && (o.extFlags2 & OBJ_EXT2_SPARSE_LEN) == byte(0) {
+        let n = len(o.elements)
+        h.arrMeta[oi * 2] = if n > 0 { u64(cPtrAddrU64(&o.elements)) } else { u64(0) }
+        let wr = if (o.flags & OBJ_FLAG_FROZEN) == byte(0) { ARR_META_WRITABLE } else { u64(0) }
+        h.arrMeta[oi * 2 + 1] = u64(n) | ARR_META_DENSE | wr
+    } else {
+        h.arrMeta[oi * 2] = u64(0)
+        h.arrMeta[oi * 2 + 1] = u64(0)
+    }
+}
+
+pub fn (h: mut &JsHeap) syncObjMeta(oi: int) {
+    let o = &h.objects[oi]
+    let nb = if (o.extFlags & (OBJ_EXT_IS_YOUNG | OBJ_EXT_IN_REM_SET)) != byte(0) { OBJ_META_NO_BARRIER } else { u64(0) }
+    let cap8Ok = o.kind == OBJ_PLAIN && o.slotCap >= u16(8) &&
+                 (o.extFlags & (OBJ_EXT_IS_YOUNG | OBJ_EXT_BOXED_PRIM | OBJ_EXT_IS_PROTO)) == OBJ_EXT_IS_YOUNG &&
+                 (o.flags & (OBJ_FLAG_FROZEN | OBJ_FLAG_SEALED | OBJ_FLAG_NON_EXTENSIBLE | OBJ_FLAG_HAS_DESC | OBJ_FLAG_DICT_SHAPE)) == byte(0)
+    let cap8 = if cap8Ok { OBJ_META_CAP8 } else { u64(0) }
+    h.objMeta[oi * 2] = u64(o.kind) | cap8 | nb | (u64(o.flags) << 8) | (u64(o.shapeId) << 16) | (u64(o.propOff) << 32)
+    h.objMeta[oi * 2 + 1] = u64(o.protoIdx) | (u64(o.auxIdx) << 32)
+    if o.kind == OBJ_ARRAY && h.arrMeta[oi * 2 + 1] != u64(0) { h.syncArrMeta(oi) }
+}
+
+pub fn (h: mut &JsHeap) allocObject(kind: byte, protoIdx: u32, auxIdx: u32): u32 {
+    h.allocBytes += 48
+    h.nurseryBytes += 48
+    let obj = JsObject{kind: kind, flags: OBJ_FLAG_ALIVE, shapeId: u16(0), protoIdx: protoIdx, auxIdx: auxIdx, extFlags: OBJ_EXT_IS_YOUNG, extFlags2: byte(0), builtinSlots: u16(0), slotLen: u16(0), slotCap: u16(0), propOff: u32(0), elements: []}
+    let meta = packObjMeta(kind, OBJ_FLAG_ALIVE, u16(0), u32(0), OBJ_EXT_IS_YOUNG)
+    let meta1 = u64(protoIdx) | (u64(auxIdx) << 32)
+    var idx: u32 = u32(0)
+    if len(h.freeObjects) > 0 {
+        idx = pop(mut &h.freeObjects)
+        h.objects[int(idx)] = obj
+        h.objMeta[int(idx) * 2] = meta
+        h.objMeta[int(idx) * 2 + 1] = meta1
+        h.arrMeta[int(idx) * 2] = u64(0)
+        h.arrMeta[int(idx) * 2 + 1] = u64(0)
+    } else {
+        idx = u32(len(h.objects))
+        append(mut &h.objects, obj)
+        append(mut &h.objMeta, meta)
+        append(mut &h.objMeta, meta1)
+        append(mut &h.arrMeta, u64(0))
+        append(mut &h.arrMeta, u64(0))
+    }
+    append(mut &h.youngObjects, idx)
+    return idx
+}
+
+/// Appends one property slot to object `oi` in contiguous `h.propSlab` with power-of-2 capacity growth.
+pub fn (h: mut &JsHeap) pushObjSlot(oi: int, val: JsVal) {
+    let curLen = int(h.objects[oi].slotLen)
+    let curCap = int(h.objects[oi].slotCap)
+    if curLen < curCap {
+        h.propSlab[int(h.objects[oi].propOff) + curLen] = val
+        h.objects[oi].slotLen = u16(curLen + 1)
+        h.syncObjMeta(oi)
+        h.propSlabLive += 1
+        if val >= PREFIX_STR { h.writeBarrierVal(oi, val) }
+        return
+    }
+    var newCap = if curCap == 0 { 4 } else { curCap * 2 }
+    if newCap > MAX_OBJECT_SLOTS { newCap = MAX_OBJECT_SLOTS }
+    let newOff = u32(len(h.propSlab))
+    let oldOff = int(h.objects[oi].propOff)
+    for i in 0..curLen { append(mut &h.propSlab, h.propSlab[oldOff + i]) }
+    append(mut &h.propSlab, val)
+    for _i in (curLen + 1)..newCap { append(mut &h.propSlab, JS_UNDEF) }
+    h.objects[oi].propOff = newOff
+    h.objects[oi].slotLen = u16(curLen + 1)
+    h.objects[oi].slotCap = u16(newCap)
+    h.syncObjMeta(oi)
+    h.propSlabLive += 1
+    h.allocBytes += newCap * 8
+    h.nurseryBytes += newCap * 8
+    if (h.objects[oi].extFlags & OBJ_EXT_IS_YOUNG) == byte(0) {
+        append(mut &h.oldGrownInNursery, u32(oi))
+        if val >= PREFIX_STR { h.writeBarrierVal(oi, val) }
+    }
+}
+
+pub fn (h: mut &JsHeap) allocGenerator(genProtoObj: u32, g: JsGenerator): u32 {
+    let extraBytes = 64 + len(g.savedRegs) * 8
+    var auxIdx: u32 = u32(0)
+    if len(h.freeGenerators) > 0 { auxIdx = pop(mut &h.freeGenerators); h.generators[int(auxIdx)] = g }
+    else { auxIdx = u32(len(h.generators)); append(mut &h.generators, g) }
+    h.allocBytes += extraBytes
+    return h.allocObject(OBJ_GENERATOR, genProtoObj, auxIdx)
+}
+
+pub fn (h: mut &JsHeap) newPlainObj(protoIdx: u32): u32 { return h.allocObject(OBJ_PLAIN, protoIdx, NO_IDX) }
+
+/// Pre-allocates a young plain object with 8 contiguous propSlab slots for zero-call JIT OP_NEW_OBJ + transition writes.
+pub fn (h: mut &JsHeap) newPlainObjCap8(protoIdx: u32): u32 {
+    let idx = h.allocObject(OBJ_PLAIN, protoIdx, NO_IDX)
+    let off = u32(len(h.propSlab))
+    for _i in 0..8 { append(mut &h.propSlab, JS_UNDEF) }
+    h.objects[int(idx)].propOff = off
+    h.objects[int(idx)].slotCap = u16(8)
+    h.allocBytes += 64
+    h.nurseryBytes += 64
+    h.syncObjMeta(int(idx))
+    return idx
+}
+
+/// Pre-allocates a young dense array with exact fixed length `n` (JS_HOLE-filled) and synced `arrMeta` for zero-call JIT OP_NEW_ARR / new Array(n).
+pub fn (h: mut &JsHeap) newArrayObjFixed(protoIdx: u32, n: int): u32 {
+    let idx = h.allocObject(OBJ_ARRAY, protoIdx, NO_IDX)
+    if n > 0 {
+        h.objects[int(idx)].elements = array(n, JS_HOLE)
+        h.allocBytes += n * 8
+        h.nurseryBytes += n * 8
+    }
+    h.syncArrMeta(int(idx))
+    return idx
+}
+
+pub fn (h: mut &JsHeap) newArrayObj(protoIdx: u32, cap: int): u32 {
+    let idx = h.allocObject(OBJ_ARRAY, protoIdx, NO_IDX)
+    if cap > 0 {
+        h.objects[int(idx)].elements = withCapacity(cap)
+        h.allocBytes += cap * 8
+    }
+    return idx
+}
+
+pub fn (h: mut &JsHeap) allocClosure(protoIdx: u32, upvals: []u32, fnProtoObj: u32): u32 {
+    let aux = JsClosure{flags: SLAB_ALIVE, protoIdx: protoIdx, homeObjIdx: NO_IDX, thisUpval: NO_IDX, newTarget: JS_UNDEF, upvals: upvals}
+    var auxIdx: u32 = u32(0)
+    if len(h.freeClosures) > 0 { auxIdx = pop(mut &h.freeClosures); h.closures[int(auxIdx)] = aux }
+    else { auxIdx = u32(len(h.closures)); append(mut &h.closures, aux) }
+    h.allocBytes += 32
+    return h.allocObject(OBJ_CLOSURE, fnProtoObj, auxIdx)
+}
+
+pub fn (h: mut &JsHeap) allocNativeFn(fnId: int, fnProtoObj: u32): u32 {
+    let auxIdx = u32(len(h.nativeFns))
+    append(mut &h.nativeFns, fnId)
+    return h.allocObject(OBJ_NATIVE_FN, fnProtoObj, auxIdx)
+}
+
+pub fn (h: mut &JsHeap) syncUpvalFlat(idx: int) {
+    let uv = h.upvalues[idx]
+    h.upvalFlat[idx * 2] = uv.closedVal
+    h.upvalFlat[idx * 2 + 1] = if uv.isOpen { (u64(uv.stackSlot) << 1) | u64(1) } else { u64(0) }
+}
+
+pub fn (h: mut &JsHeap) allocUpval(stackSlot: u32, isOpen: bool, closedVal: JsVal): u32 {
+    let uv = JsUpval{flags: SLAB_ALIVE, isOpen: isOpen, stackSlot: stackSlot, closedVal: closedVal}
+    h.allocBytes += 16
+    if len(h.freeUpvals) > 0 {
+        let idx = pop(mut &h.freeUpvals)
+        h.upvalues[int(idx)] = uv
+        h.syncUpvalFlat(int(idx))
+        return idx
+    }
+    let idx = u32(len(h.upvalues))
+    append(mut &h.upvalues, uv)
+    append(mut &h.upvalFlat, closedVal)
+    append(mut &h.upvalFlat, if isOpen { (u64(stackSlot) << 1) | u64(1) } else { u64(0) })
+    return idx
+}
+
+pub fn (h: mut &JsHeap) allocPromise(protoObj: u32): u32 {
+    let p = JsPromise{flags: SLAB_ALIVE, state: PROMISE_PENDING, result: JS_UNDEF, onFulfilled: [], onRejected: [], childPromises: []}
+    var auxIdx: u32 = u32(0)
+    if len(h.freePromises) > 0 { auxIdx = pop(mut &h.freePromises); h.promises[int(auxIdx)] = p }
+    else { auxIdx = u32(len(h.promises)); append(mut &h.promises, p) }
+    h.allocBytes += 48
+    return h.allocObject(OBJ_PROMISE, protoObj, auxIdx)
+}
+
+pub fn (h: mut &JsHeap) allocMap(protoObj: u32): u32 {
+    let m = JsMapData{flags: SLAB_ALIVE, keys: [], vals: [], liveCount: u32(0)}
+    var auxIdx: u32 = u32(0)
+    if len(h.freeMaps) > 0 { auxIdx = pop(mut &h.freeMaps); h.maps[int(auxIdx)] = m }
+    else { auxIdx = u32(len(h.maps)); append(mut &h.maps, m) }
+    h.allocBytes += 48
+    return h.allocObject(OBJ_MAP, protoObj, auxIdx)
+}
+
+pub fn (h: mut &JsHeap) allocSet(protoObj: u32): u32 {
+    let s = JsSetData{flags: SLAB_ALIVE, items: [], liveCount: u32(0)}
+    var auxIdx: u32 = u32(0)
+    if len(h.freeSets) > 0 { auxIdx = pop(mut &h.freeSets); h.sets[int(auxIdx)] = s }
+    else { auxIdx = u32(len(h.sets)); append(mut &h.sets, s) }
+    h.allocBytes += 32
+    return h.allocObject(OBJ_SET, protoObj, auxIdx)
+}
+
+pub fn (h: mut &JsHeap) allocTypedArray(elemKind: byte, byteLen: int, protoObj: u32): u32 {
+    let ta = JsTypedArray{flags: SLAB_ALIVE, elemKind: elemKind, byteOffset: u32(0), byteLength: u32(byteLen), bufferObjIdx: NO_IDX, data: array(byteLen, byte(0))}
+    var auxIdx: u32 = u32(0)
+    if len(h.freeTypedArrays) > 0 { auxIdx = pop(mut &h.freeTypedArrays); h.typedArrays[int(auxIdx)] = ta }
+    else { auxIdx = u32(len(h.typedArrays)); append(mut &h.typedArrays, ta) }
+    h.allocBytes += 32 + byteLen
+    return h.allocObject(OBJ_TYPED_ARRAY, protoObj, auxIdx)
+}
+
+pub fn (h: mut &JsHeap) allocTypedArrayView(elemKind: byte, bufObjIdx: u32, byteOff: int, byteLen: int, protoObj: u32): u32 {
+    let ta = JsTypedArray{flags: SLAB_ALIVE, elemKind: elemKind, byteOffset: u32(byteOff), byteLength: u32(byteLen), bufferObjIdx: bufObjIdx, data: []}
+    var auxIdx: u32 = u32(0)
+    if len(h.freeTypedArrays) > 0 { auxIdx = pop(mut &h.freeTypedArrays); h.typedArrays[int(auxIdx)] = ta }
+    else { auxIdx = u32(len(h.typedArrays)); append(mut &h.typedArrays, ta) }
+    h.allocBytes += 32
+    return h.allocObject(OBJ_TYPED_ARRAY, protoObj, auxIdx)
+}
+
+pub fn (h: mut &JsHeap) allocRegExp(patternVal: JsVal, reFlags: u16, protoObj: u32): u32 {
+    let re = JsRegExp{flags: SLAB_ALIVE, reFlags: reFlags, patternVal: patternVal, lastIndex: u32(0)}
+    var auxIdx: u32 = u32(0)
+    if len(h.freeRegExps) > 0 { auxIdx = pop(mut &h.freeRegExps); h.regexps[int(auxIdx)] = re }
+    else { auxIdx = u32(len(h.regexps)); append(mut &h.regexps, re) }
+    h.allocBytes += 24
+    return h.allocObject(OBJ_REGEXP, protoObj, auxIdx)
+}
+
+pub fn (h: mut &JsHeap) allocBigInt(v: int): JsVal {
+    h.allocBytes += 16
+    if len(h.freeBigints) > 0 {
+        let idx = pop(mut &h.freeBigints)
+        h.bigints[int(idx)] = v
+        h.bigintFlags[int(idx)] = SLAB_ALIVE
+        return valBigInt(idx)
+    }
+    let idx = u32(len(h.bigints))
+    append(mut &h.bigints, v)
+    append(mut &h.bigintFlags, SLAB_ALIVE)
+    return valBigInt(idx)
+}
+
+pub fn (h: mut &JsHeap) addProto(p: FuncProto): u32 {
+    let idx = u32(len(h.protos))
+    append(mut &h.protos, p)
+    return idx
+}
+
+// ---------------------------------------------------------------- Shape Transitions & IC Access
+
+pub fn (h: &JsHeap) lookupSlot(shapeId: u16, propId: PropId): int {
+    let sh = h.shapes[int(shapeId)]
+    if sh.mapIdx >= i32(0) {
+        match h.shapeMaps[int(sh.mapIdx)].find(&propId) {
+            Some(slotRef) { return int(slotRef) }
+            None { return -1 }
+        }
+    }
+    var cur = shapeId
+    while cur != u16(0) && cur != NO_SHAPE {
+        let s = h.shapes[int(cur)]
+        if s.propId == propId { return int(s.slotIdx) }
+        cur = s.parentId
+    }
+    return -1
+}
+
+/// Returns a dense slot-ordered array of PropIds (`result[slot] = propId`, or `NO_IDX` if unassigned)
+/// for `shapeId` (works uniformly for linear-chain, indexed-map, and dictionary shapes).
+pub fn (h: &JsHeap) shapeSlotProps(shapeId: u16): []u32 {
+    let sh = h.shapes[int(shapeId)]
+    let cnt = int(sh.propCount)
+    if cnt == 0 { return [] }
+    var ordered: []u32 = array(cnt, NO_IDX)
+    if sh.mapIdx >= i32(0) {
+        let pm = &h.shapeMaps[int(sh.mapIdx)]
+        let sz = pm.size()
+        for i in 0..sz {
+            let sl = int(pm.valAt(i))
+            if sl < cnt { ordered[sl] = pm.keyAt(i) }
+        }
+        return ordered
+    }
+    var cur = shapeId
+    while cur != u16(0) && cur != NO_SHAPE {
+        let s = h.shapes[int(cur)]
+        let sl = int(s.slotIdx)
+        if sl < cnt { ordered[sl] = s.propId }
+        cur = s.parentId
+    }
+    return ordered
+}
+
+fn (h: &JsHeap) materializeShapeMap(shapeId: u16): FastMap[u32, u16] {
+    var out: FastMap[u32, u16] = newFastMap()
+    let sh = h.shapes[int(shapeId)]
+    if sh.mapIdx >= i32(0) {
+        let pm = &h.shapeMaps[int(sh.mapIdx)]
+        let sz = pm.size()
+        for i in 0..sz { out.put(pm.keyAt(i), pm.valAt(i)) }
+        return out
+    }
+    var cur = shapeId
+    while cur != u16(0) && cur != NO_SHAPE {
+        let s = h.shapes[int(cur)]
+        out.put(s.propId, s.slotIdx)
+        cur = s.parentId
+    }
+    return out
+}
+
+/// O(1) hidden-class transition on adding property `propId` to `shapeId`.
+/// Shapes with `propCount <= SHAPE_MAP_THRESHOLD` allocate zero FastMaps (linear parent walk).
+pub fn (h: mut &JsHeap) transitionShape(shapeId: u16, propId: PropId): u16 {
+    let tk = (u64(shapeId) << 32) | u64(propId)
+    match h.shapeTransitions.find(&tk) {
+        Some(nextRef) { return nextRef }
+        None {}
+    }
+    let parentCount = h.shapes[int(shapeId)].propCount
+    if len(h.shapes) >= MAX_SHAPES || int(parentCount) >= MAX_OBJECT_SLOTS {
+        return shapeId
+    }
+    let nextCount = parentCount + u16(1)
+    var nextMapIdx = NO_SHAPE_MAP
+    if nextCount > SHAPE_MAP_THRESHOLD {
+        var nextPropMap = h.materializeShapeMap(shapeId)
+        nextPropMap.put(propId, parentCount)
+        nextMapIdx = i32(len(h.shapeMaps))
+        append(mut &h.shapeMaps, nextPropMap)
+    }
+
+    let nextId = u16(len(h.shapes))
+    append(mut &h.shapes, Shape{
+        propId: propId, mapIdx: nextMapIdx, parentId: shapeId, slotIdx: parentCount,
+        propCount: nextCount, isDict: false
+    })
+    h.shapeTransitions.put(tk, nextId)
+    return nextId
+}
+
+pub fn descKey(objIdx: u32, propId: PropId): u64 { return (u64(objIdx) << 32) | u64(propId) }
+
+pub fn (h: &JsHeap) getPropDesc(objIdx: u32, propId: PropId): Option[PropDesc] {
+    if (h.objects[int(objIdx)].flags & OBJ_FLAG_HAS_DESC) == byte(0) { return None }
+    let dk = descKey(objIdx, propId)
+    match h.propDescs.find(&dk) {
+        Some(d) { return Some(d) }
+        None { return None }
+    }
+}
+
+pub fn (h: mut &JsHeap) setPropDesc(objIdx: u32, propId: PropId, d: PropDesc) {
+    let oi = int(objIdx)
+    h.objects[oi].flags |= OBJ_FLAG_HAS_DESC
+    h.syncObjMeta(oi)
+    h.propDescs.put(descKey(objIdx, propId), d)
+    if (h.objects[oi].extFlags & OBJ_EXT_IS_PROTO) != byte(0) { h.invalidateProtos() }
+}
+
+pub fn (h: &JsHeap) hasOwnProp(objIdx: u32, propId: PropId): bool {
+    let oi = int(objIdx)
+    let slot = h.lookupSlot(h.objects[oi].shapeId, propId)
+    if slot >= 0 && h.propSlab[int(h.objects[oi].propOff) + slot] != JS_HOLE { return true }
+    if (h.objects[oi].flags & OBJ_FLAG_HAS_DESC) != byte(0) {
+        let dk = descKey(objIdx, propId)
+        match h.propDescs.find(&dk) {
+            Some(d) { return (d.flags & DESC_DELETED) == byte(0) }
+            None {}
+        }
+    }
+    return false
+}
+
+pub fn (h: &JsHeap) hasPropInChain(objIdx: u32, propId: PropId): bool {
+    var cur = objIdx
+    var depth = 0
+    while cur != NO_IDX && depth < 64 {
+        if h.hasOwnProp(cur, propId) { return true }
+        cur = h.objects[int(cur)].protoIdx
+        depth += 1
+    }
+    return false
+}
+
+pub fn (h: &JsHeap) getProp(objIdx: u32, propId: PropId): JsVal {
+    var cur = objIdx
+    var depth = 0
+    while cur != NO_IDX && depth < 64 {
+        let ci = int(cur)
+        let slot = h.lookupSlot(h.objects[ci].shapeId, propId)
+        if slot >= 0 {
+            let v = h.propSlab[int(h.objects[ci].propOff) + slot]
+            if v != JS_HOLE { return v }
+        }
+        cur = h.objects[ci].protoIdx
+        depth += 1
+    }
+    return JS_UNDEF
+}
+
+/// Monomorphic Inline-Cache property read: O(1) shape compare + direct propSlab load on hit.
+pub fn (h: &JsHeap) getPropIc(objIdx: u32, propId: PropId, ic: mut &IcSlot): JsVal {
+    let oi = int(objIdx)
+    let sid = h.objects[oi].shapeId
+    if sid == ic.shapeId {
+        let v = h.propSlab[int(h.objects[oi].propOff) + int(ic.slotIdx)]
+        if v != JS_HOLE {
+            ic.hits = ic.hits +% u32(1)
+            return v
+        }
+    }
+    let slot = h.lookupSlot(sid, propId)
+    if slot >= 0 {
+        let v = h.propSlab[int(h.objects[oi].propOff) + slot]
+        if v != JS_HOLE {
+            ic.shapeId = sid
+            ic.slotIdx = u16(slot)
+            return v
+        }
+    }
+    return h.getProp(h.objects[oi].protoIdx, propId)
+}
+
+/// Convert an object (globalObj, builtin/DOM prototypes, namespaces, or wide dict objects)
+/// to an unshared in-place dictionary shape so adding properties mutates its own
+/// shapeMaps entry without allocating/cloning intermediate Shapes.
+pub fn (h: mut &JsHeap) makeDictShape(objIdx: u32) {
+    let oi = int(objIdx)
+    if (h.objects[oi].flags & OBJ_FLAG_DICT_SHAPE) != byte(0) { return }
+    if len(h.freeDictShapes) == 0 && len(h.shapes) >= MAX_SHAPES { return }
+    let curSid = h.objects[oi].shapeId
+    let pCount = h.shapes[int(curSid)].propCount
+    let dictMap = h.materializeShapeMap(curSid)
+    var mapIdx: i32 = NO_SHAPE_MAP
+    if len(h.freeShapeMaps) > 0 {
+        mapIdx = pop(mut &h.freeShapeMaps)
+        h.shapeMaps[int(mapIdx)] = dictMap
+    } else {
+        mapIdx = i32(len(h.shapeMaps))
+        append(mut &h.shapeMaps, dictMap)
+    }
+    let newShape = Shape{
+        propId: u32(0), mapIdx: mapIdx, parentId: curSid, slotIdx: u16(0),
+        propCount: pCount, isDict: true
+    }
+    var nextId: u16 = u16(0)
+    if len(h.freeDictShapes) > 0 {
+        nextId = pop(mut &h.freeDictShapes)
+        h.shapes[int(nextId)] = newShape
+    } else {
+        nextId = u16(len(h.shapes))
+        append(mut &h.shapes, newShape)
+    }
+    h.objects[oi].shapeId = nextId
+    h.objects[oi].flags |= OBJ_FLAG_DICT_SHAPE
+    h.syncObjMeta(oi)
+}
+
+/// Invalidates existing write ICs for `objIdx` when a property becomes non-writable.
+pub fn (h: mut &JsHeap) bumpObjShape(objIdx: u32) {
+    let oi = int(objIdx)
+    if (h.objects[oi].extFlags & OBJ_EXT_IS_PROTO) != byte(0) { h.invalidateProtos() }
+    if (h.objects[oi].flags & OBJ_FLAG_DICT_SHAPE) == byte(0) {
+        h.makeDictShape(objIdx)
+        if (h.objects[oi].flags & OBJ_FLAG_DICT_SHAPE) != byte(0) { return }
+    } else if len(h.freeDictShapes) > 0 || len(h.shapes) < MAX_SHAPES {
+        let oldDictSid = h.objects[oi].shapeId
+        let sh = h.shapes[int(oldDictSid)]
+        var nextId: u16 = u16(0)
+        if len(h.freeDictShapes) > 0 {
+            nextId = pop(mut &h.freeDictShapes)
+            h.shapes[int(nextId)] = sh
+        } else {
+            nextId = u16(len(h.shapes))
+            append(mut &h.shapes, sh)
+        }
+        h.shapes[int(oldDictSid)] = Shape{propId: NO_IDX, mapIdx: NO_SHAPE_MAP, parentId: NO_SHAPE, slotIdx: u16(0), propCount: u16(0), isDict: false}
+        append(mut &h.freeDictShapes, oldDictSid)
+        h.objects[oi].shapeId = nextId
+        h.syncObjMeta(oi)
+        return
+    }
+    let oldSid = h.objects[oi].shapeId
+    for p in 0..len(h.protos) {
+        for c in 0..len(h.protos[p].icSlots) {
+            let sid0 = h.protos[p].icSlots[c].shapeId
+            let ext = h.protos[p].icSlots[c].extIdx
+            var matchOld = sid0 == oldSid
+            if !matchOld && ext >= i32(0) {
+                let pi = int(ext)
+                matchOld = h.polyIcs[pi].s0 == oldSid || h.polyIcs[pi].s1 == oldSid || h.polyIcs[pi].s2 == oldSid || h.polyIcs[pi].s3 == oldSid
+            }
+            if matchOld { h.protos[p].icSlots[c] = newIcSlot() }
+        }
+    }
+    h.clearMegaCache()
+}
+
+fn (h: mut &JsHeap) addDictProp(oi: int, sid: u16, propId: PropId, val: JsVal): u16 {
+    let dsid = int(sid)
+    let newSlot = h.objects[oi].slotLen
+    let mIdx = int(h.shapes[dsid].mapIdx)
+    h.shapeMaps[mIdx].put(propId, newSlot)
+    h.shapes[dsid].propCount = newSlot + u16(1)
+    h.pushObjSlot(oi, val)
+    if (h.objects[oi].extFlags & OBJ_EXT_IS_PROTO) != byte(0) { h.invalidateProtos() }
+    return newSlot
+}
+
+pub fn (h: mut &JsHeap) setProp(objIdx: u32, propId: PropId, val: JsVal) {
+    let oi = int(objIdx)
+    let sid = h.objects[oi].shapeId
+    let slot = h.lookupSlot(sid, propId)
+    if slot >= 0 {
+        let off = int(h.objects[oi].propOff) + slot
+        let wasHole = h.propSlab[off] == JS_HOLE
+        h.propSlab[off] = val
+        if val >= PREFIX_STR { h.writeBarrierVal(oi, val) }
+        if wasHole && (h.objects[oi].extFlags & OBJ_EXT_IS_PROTO) != byte(0) { h.invalidateProtos() }
+        return
+    }
+    if int(h.objects[oi].slotLen) >= MAX_OBJECT_SLOTS { return }
+    if (h.objects[oi].flags & OBJ_FLAG_DICT_SHAPE) != byte(0) {
+        let _ = h.addDictProp(oi, sid, propId, val)
+        return
+    }
+    // Auto-promote wide dynamic objects on a transition miss to avoid O(K^2) shape/map cloning.
+    if h.shapes[int(sid)].propCount >= SHAPE_DICT_PROMOTE {
+        let tk = (u64(sid) << 32) | u64(propId)
+        if h.shapeTransitions.find(&tk).isNone() {
+            h.makeDictShape(objIdx)
+            if (h.objects[oi].flags & OBJ_FLAG_DICT_SHAPE) != byte(0) {
+                let _ = h.addDictProp(oi, h.objects[oi].shapeId, propId, val)
+                return
+            }
+        }
+    }
+    let nextShape = h.transitionShape(sid, propId)
+    if nextShape == sid { return }
+    h.objects[oi].shapeId = nextShape
+    h.pushObjSlot(oi, val)
+    h.syncObjMeta(oi)
+    if (h.objects[oi].extFlags & OBJ_EXT_IS_PROTO) != byte(0) { h.invalidateProtos() }
+}
+
+/// Polymorphic Inline-Cache property write: O(1) shape compare + direct propSlab store on hit.
+pub fn (h: mut &JsHeap) setPropIc(objIdx: u32, propId: PropId, val: JsVal, ic: mut &IcSlot) {
+    let oi = int(objIdx)
+    let sid = h.objects[oi].shapeId
+    if sid == ic.shapeId {
+        let off = int(h.objects[oi].propOff) + int(ic.slotIdx)
+        let wasHole = h.propSlab[off] == JS_HOLE
+        h.propSlab[off] = val
+        if val >= PREFIX_STR { h.writeBarrierVal(oi, val) }
+        if wasHole && (h.objects[oi].extFlags & OBJ_EXT_IS_PROTO) != byte(0) { h.invalidateProtos() }
+        ic.hits = ic.hits +% u32(1)
+        return
+    }
+    let slot = h.lookupSlot(sid, propId)
+    if slot >= 0 {
+        let off = int(h.objects[oi].propOff) + slot
+        let wasHole = h.propSlab[off] == JS_HOLE
+        h.propSlab[off] = val
+        if val >= PREFIX_STR { h.writeBarrierVal(oi, val) }
+        if wasHole && (h.objects[oi].extFlags & OBJ_EXT_IS_PROTO) != byte(0) { h.invalidateProtos() }
+        h.recordOwnIc(ic, sid, u16(slot), propId)
+        return
+    }
+    if int(h.objects[oi].slotLen) >= MAX_OBJECT_SLOTS { return }
+    if (h.objects[oi].flags & OBJ_FLAG_DICT_SHAPE) != byte(0) {
+        let newSlot = h.addDictProp(oi, sid, propId, val)
+        h.recordOwnIc(ic, sid, newSlot, propId)
+        return
+    }
+    if h.shapes[int(sid)].propCount >= SHAPE_DICT_PROMOTE {
+        let tk = (u64(sid) << 32) | u64(propId)
+        if h.shapeTransitions.find(&tk).isNone() {
+            h.makeDictShape(objIdx)
+            if (h.objects[oi].flags & OBJ_FLAG_DICT_SHAPE) != byte(0) {
+                let dsid = h.objects[oi].shapeId
+                let newSlot = h.addDictProp(oi, dsid, propId, val)
+                h.recordOwnIc(ic, dsid, newSlot, propId)
+                return
+            }
+        }
+    }
+    let nextShape = h.transitionShape(sid, propId)
+    if nextShape == sid { return }
+    let newSlot = h.objects[oi].slotLen
+    h.objects[oi].shapeId = nextShape
+    h.pushObjSlot(oi, val)
+    h.syncObjMeta(oi)
+    if (h.objects[oi].extFlags & OBJ_EXT_IS_PROTO) != byte(0) { h.invalidateProtos() }
+    h.recordOwnIc(ic, nextShape, newSlot, propId)
+}
+
+pub fn (h: mut &JsHeap) deleteProp(objIdx: u32, propId: PropId): bool {
+    let oi = int(objIdx)
+    if (h.objects[oi].flags & OBJ_FLAG_HAS_DESC) != byte(0) {
+        let dk = descKey(objIdx, propId)
+        match h.propDescs.find(&dk) {
+            Some(d) {
+                if (d.flags & DESC_CONFIGURABLE) == byte(0) { return false }
+                let _rem = h.propDescs.remove(&dk)
+            }
+            None {}
+        }
+    }
+    let slot = h.lookupSlot(h.objects[oi].shapeId, propId)
+    if slot >= 0 { h.propSlab[int(h.objects[oi].propOff) + slot] = JS_HOLE }
+    if (h.objects[oi].extFlags & OBJ_EXT_IS_PROTO) != byte(0) { h.invalidateProtos() }
+    return true
+}
+
+// ---------------------------------------------------------------- CAS Bytecode Serialization
+
+const CAS_MAGIC: int = 0x4342584C // "LXBC" LE
+const CAS_VERSION: int = 2
+const CONST_KIND_RAW: byte = 0; const CONST_KIND_STR: byte = 1; const CONST_KIND_BIGINT: byte = 2
+
+fn appendRawU64LE(buf: mut &[]byte, u: u64) {
+    for b in 0..8 { append(mut &buf, byte((u >> (b * 8)) & u64(0xFF))) }
+}
+
+fn appendU32SliceLE(buf: mut &[]byte, xs: &[u32]) {
+    binary.appendU32LE(buf, len(xs))
+    for i in 0..len(xs) { binary.appendU32LE(buf, int(xs[i])) }
+}
+
+fn readU32SliceLE(data: &[byte], pos: mut &int, total: int): Result[[]u32, str] {
+    if pos + 4 > total { return Err("deserializeProtoBundle: truncated u32 slice len") }
+    let n = binary.readU32LE(data, pos)
+    pos += 4
+    if pos + n * 4 > total { return Err("deserializeProtoBundle: truncated u32 slice data") }
+    var out: []u32 = withCapacity(n)
+    for i in 0..n {
+        append(mut &out, u32(binary.readU32LE(data, pos)))
+        pos += 4
+    }
+    return Ok(out)
+}
+
+/// Serializes `protoIdxs` and referenced constants into immutable bytes for storage.casStore / SHARE_RO.
+pub fn serializeProtoBundle(h: &JsHeap, protoIdxs: &[u32]): Result[[]byte, str] {
+    var out: []byte = withCapacity(256)
+    binary.appendU32LE(mut &out, CAS_MAGIC)
+    binary.appendU16LE(mut &out, CAS_VERSION)
+    binary.appendU16LE(mut &out, 0)
+
+    var propRemap: FastMap[u32, u32] = newFastMap()
+    var localProps: []u32 = []
+    for pi in 0..len(protoIdxs) {
+        let idx = int(protoIdxs[pi])
+        if idx < 0 || idx >= len(h.protos) { return Err("serializeProtoBundle: proto index out of range") }
+        let np = h.protos[idx].namePropId
+        if np != NO_IDX && !propRemap.has(&np) {
+            propRemap.put(np, u32(len(localProps)))
+            append(mut &localProps, np)
+        }
+    }
+
+    binary.appendU32LE(mut &out, len(localProps))
+    for li in 0..len(localProps) {
+        let pname = &h.propNames[int(localProps[li])]
+        binary.appendU32LE(mut &out, len(pname))
+        for k in 0..len(pname) { append(mut &out, strByte(pname, k)) }
+    }
+
+    binary.appendU32LE(mut &out, len(protoIdxs))
+    for pi in 0..len(protoIdxs) {
+        let p = &h.protos[int(protoIdxs[pi])]
+        let mappedName = if p.namePropId == NO_IDX { NO_IDX } else { propRemap.at(&p.namePropId) }
+        binary.appendU32LE(mut &out, int(mappedName))
+        binary.appendU16LE(mut &out, int(p.paramCount))
+        binary.appendU16LE(mut &out, int(p.fnLength))
+        binary.appendU16LE(mut &out, int(p.regCount))
+        binary.appendU16LE(mut &out, int(p.flags))
+        binary.appendU16LE(mut &out, int(p.srcBufId))
+        binary.appendU32LE(mut &out, int(p.srcOff))
+        binary.appendU32LE(mut &out, int(p.srcLen))
+        appendU32SliceLE(mut &out, &p.code)
+
+        binary.appendU32LE(mut &out, len(p.consts))
+        for ki in 0..len(p.consts) {
+            let cv = p.consts[ki]
+            if isHeapStr(cv) {
+                append(mut &out, CONST_KIND_STR)
+                let slen = h.strByteLen(cv)
+                binary.appendU32LE(mut &out, slen)
+                for sb in 0..slen { append(mut &out, h.strByteAt(cv, sb)) }
+            } else if isBigInt(cv) {
+                append(mut &out, CONST_KIND_BIGINT)
+                binary.appendU64LE(mut &out, h.bigints[int(asIdx(cv))])
+            } else if isObj(cv) {
+                return Err("serializeProtoBundle: cannot serialize live heap object constant")
+            } else {
+                append(mut &out, CONST_KIND_RAW)
+                appendRawU64LE(mut &out, cv)
+            }
+        }
+
+        binary.appendU32LE(mut &out, len(p.icSlots))
+        appendU32SliceLE(mut &out, &p.upvalDescs)
+        appendU32SliceLE(mut &out, &p.lineTable)
+    }
+    return Ok(out)
+}
+
+/// Deserializes a CAS bytecode bundle into `h`; if `roBufId > 0`, heap strings stay zero-copy SHARE_RO slices.
+pub fn deserializeProtoBundleWithRo(h: mut &JsHeap, data: &[byte], roBufId: u16): Result[[]u32, str] {
+    let total = len(data)
+    if total < 16 { return Err("deserializeProtoBundle: truncated header") }
+    if binary.readU32LE(data, 0) != CAS_MAGIC { return Err("deserializeProtoBundle: bad magic") }
+    if binary.readU16LE(data, 4) != CAS_VERSION { return Err("deserializeProtoBundle: unsupported version") }
+
+    var pos = 8
+    let propCount = binary.readU32LE(data, pos)
+    pos += 4
+    var propIds: []u32 = withCapacity(propCount)
+    for li in 0..propCount {
+        if pos + 4 > total { return Err("deserializeProtoBundle: truncated prop len") }
+        let plen = binary.readU32LE(data, pos)
+        pos += 4
+        if pos + plen > total { return Err("deserializeProtoBundle: truncated prop bytes") }
+        let pname = strFromBytes(&data[pos .. pos + plen])
+        pos += plen
+        append(mut &propIds, h.internProp(&pname))
+    }
+
+    if pos + 4 > total { return Err("deserializeProtoBundle: truncated proto count") }
+    let protoCount = binary.readU32LE(data, pos)
+    pos += 4
+    var outIdxs: []u32 = withCapacity(protoCount)
+
+    for pi in 0..protoCount {
+        if pos + 22 > total { return Err("deserializeProtoBundle: truncated proto header") }
+        let nameIdx = u32(binary.readU32LE(data, pos))
+        let paramCount = u16(binary.readU16LE(data, pos + 4))
+        let fnLength = u16(binary.readU16LE(data, pos + 6))
+        let regCount = u16(binary.readU16LE(data, pos + 8))
+        let flags = u16(binary.readU16LE(data, pos + 10))
+        let srcBufId = u16(binary.readU16LE(data, pos + 12))
+        let srcOff = u32(binary.readU32LE(data, pos + 14))
+        let srcLen = u32(binary.readU32LE(data, pos + 18))
+        pos += 22
+
+        var namePropId = NO_IDX
+        if nameIdx != NO_IDX {
+            if int(nameIdx) >= len(propIds) { return Err("deserializeProtoBundle: invalid namePropId") }
+            namePropId = propIds[int(nameIdx)]
+        }
+
+        let code = try readU32SliceLE(data, mut &pos, total)
+
+        if pos + 4 > total { return Err("deserializeProtoBundle: truncated consts len") }
+        let constsLen = binary.readU32LE(data, pos)
+        pos += 4
+        var consts: []JsVal = withCapacity(constsLen)
+        for ki in 0..constsLen {
+            if pos + 1 > total { return Err("deserializeProtoBundle: truncated const tag") }
+            let kind = data[pos]
+            pos += 1
+            if kind == CONST_KIND_RAW {
+                if pos + 8 > total { return Err("deserializeProtoBundle: truncated raw const") }
+                append(mut &consts, binary.readU64LE(data, pos))
+                pos += 8
+            } else if kind == CONST_KIND_STR {
+                if pos + 4 > total { return Err("deserializeProtoBundle: truncated str const len") }
+                let slen = binary.readU32LE(data, pos)
+                pos += 4
+                if pos + slen > total { return Err("deserializeProtoBundle: truncated str const bytes") }
+                if roBufId > u16(0) {
+                    append(mut &consts, h.newRoStrSlab(roBufId, u32(pos), u32(slen)))
+                } else {
+                    let s = strFromBytes(&data[pos .. pos + slen])
+                    append(mut &consts, h.newHeapStr(&s))
+                }
+                pos += slen
+            } else if kind == CONST_KIND_BIGINT {
+                if pos + 8 > total { return Err("deserializeProtoBundle: truncated bigint const") }
+                append(mut &consts, h.allocBigInt(binary.readI64LE(data, pos)))
+                pos += 8
+            } else {
+                return Err("deserializeProtoBundle: unknown const tag")
+            }
+        }
+
+        if pos + 4 > total { return Err("deserializeProtoBundle: truncated icCount") }
+        let icCount = binary.readU32LE(data, pos)
+        pos += 4
+        var icSlots: []IcSlot = withCapacity(icCount)
+        for ii in 0..icCount { append(mut &icSlots, newIcSlot()) }
+
+        let upvalDescs = try readU32SliceLE(data, mut &pos, total)
+        let lineTable = try readU32SliceLE(data, mut &pos, total)
+
+        let newIdx = h.addProto(FuncProto{
+            namePropId: namePropId, paramCount: paramCount, fnLength: fnLength, regCount: regCount, flags: flags,
+            srcBufId: srcBufId, srcOff: srcOff, srcLen: srcLen, code: code, consts: consts,
+            icSlots: icSlots, upvalDescs: upvalDescs, lineTable: lineTable
+        })
+        append(mut &outIdxs, newIdx)
+    }
+    return Ok(outIdxs)
+}
+
+pub fn deserializeProtoBundle(h: mut &JsHeap, data: &[byte]): Result[[]u32, str] {
+    return deserializeProtoBundleWithRo(h, data, u16(0))
+}
+
+pub fn floatToJsStr(f: float): str {
+    if f.isNaN() { return "NaN" }
+    if f.isInf() { return if f < 0.0f { "-Infinity" } else { "Infinity" } }
+    if f == 0.0f { return "0" }
+    let neg = f < 0.0f
+    let af = if neg { -f } else { f }
+    if af <= 9007199254740991.0f {
+        let iv = int(f)
+        if float(iv) == f { return intToStr(iv) }
+    }
+    if af > 9007199254740991.0f && af < 1e21f {
+        let s = math.fixed(af, 0)
+        if float(af.trunc()) == af { return if neg { "-" + s } else { s } }
+    }
+    let raw = f.toStr()
+    var ep = strings.indexOf(&raw, "e", 0)
+    if ep < 0 { ep = strings.indexOf(&raw, "E", 0) }
+    if ep > 0 {
+        var mant = strings.substr(&raw, 0, ep)
+        if strings.indexOf(&mant, ".", 0) >= 0 {
+            while len(mant) > 1 && strByte(&mant, len(mant) - 1) == byte('0') { mant = strings.substr(&mant, 0, len(mant) - 1) }
+            if len(mant) > 1 && strByte(&mant, len(mant) - 1) == byte('.') { mant = strings.substr(&mant, 0, len(mant) - 1) }
+        }
+        var expPart = strings.substr(&raw, ep + 1, len(raw))
+        var sign = "+"
+        if len(expPart) > 0 && (strByte(&expPart, 0) == byte('+') || strByte(&expPart, 0) == byte('-')) {
+            sign = strings.substr(&expPart, 0, 1)
+            expPart = strings.substr(&expPart, 1, len(expPart))
+        }
+        while len(expPart) > 1 && strByte(&expPart, 0) == byte('0') { expPart = strings.substr(&expPart, 1, len(expPart)) }
+        if af >= 1e-6f && af < 1.0f && sign == "-" {
+            var ev = 0
+            for i in 0..len(expPart) { ev = ev * 10 + int(strByte(&expPart, i) - byte('0')) }
+            if ev >= 1 && ev <= 6 {
+                var digits = ""
+                let mStart = if len(mant) > 0 && strByte(&mant, 0) == byte('-') { 1 } else { 0 }
+                for i in mStart..len(mant) {
+                    let ch = strByte(&mant, i)
+                    if ch != byte('.') { digits.addByte(ch) }
+                }
+                var out = if neg { "-0." } else { "0." }
+                for _z in 1..ev { out.addByte(byte('0')) }
+                out += digits
+                return out
+            }
+        }
+        return mant + "e" + sign + expPart
+    }
+    if af >= 1e21f {
+        var s = if neg && len(raw) > 0 && strByte(&raw, 0) == byte('-') { strings.substr(&raw, 1, len(raw)) } else { raw.clone() }
+        let dp = strings.indexOf(&s, ".", 0)
+        let intLen = if dp >= 0 { dp } else { len(s) }
+        var digits = if dp >= 0 { strings.substr(&s, 0, dp) + strings.substr(&s, dp + 1, len(s)) } else { s }
+        while len(digits) > 1 && strByte(&digits, len(digits) - 1) == byte('0') { digits = strings.substr(&digits, 0, len(digits) - 1) }
+        var out = if neg { "-" } else { "" }
+        out.addByte(strByte(&digits, 0))
+        if len(digits) > 1 { out.addByte(byte('.')); out += strings.substr(&digits, 1, len(digits)) }
+        return out + "e+" + intToStr(intLen - 1)
+    }
+    return raw
+}
