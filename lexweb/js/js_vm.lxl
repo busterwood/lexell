@@ -2422,6 +2422,17 @@ fn (vm: mut &JsVm) getPropWithReceiver(objVal: js_value.JsVal, propId: u32, rece
         if isPriv {
             return Err(vm.typeErr("Cannot read private member from an object whose class did not declare it"))
         }
+        if protoIdx != js_value.NO_IDX && icIdx >= 0 && icIdx < len(vm.heap.protos[int(protoIdx)].icSlots) {
+            let oi0 = int(js_value.asIdx(objVal))
+            if oi0 < len(vm.heap.objects) && vm.heap.objects[oi0].kind == js_value.OBJ_PLAIN &&
+               vm.heap.objects[oi0].protoIdx == vm.objectProtoIdx && vm.heap.objects[oi0].shapeId != js_value.NO_SHAPE &&
+               (vm.heap.objects[oi0].flags & (js_value.OBJ_FLAG_HAS_DESC | js_value.OBJ_FLAG_DICT_SHAPE)) == byte(0) {
+                let sid0 = vm.heap.objects[oi0].shapeId
+                var ic0 = vm.heap.protos[int(protoIdx)].icSlots[icIdx]
+                vm.heap.recordMissingIc(mut &ic0, sid0, propId, vm.objectProtoIdx)
+                vm.heap.protos[int(protoIdx)].icSlots[icIdx] = ic0
+            }
+        }
         return Ok(js_value.JS_UNDEF)
     }
     if js_value.isDomNode(objVal) {
@@ -2483,12 +2494,16 @@ fn (vm: mut &JsVm) tryGetPropExtIc(objVal: js_value.JsVal, pIdx: int, icIdx: int
             let pi = int(ext)
             let pKind = vm.heap.polyIcs[pi].kind
             if pKind == js_value.POLY_KIND_OWN {
-                let cnt = vm.heap.polyIcs[pi].count
-                var pSlot = -1
-                if sid == vm.heap.polyIcs[pi].s1 { pSlot = int(vm.heap.polyIcs[pi].slot1) }
-                else if cnt > byte(2) && sid == vm.heap.polyIcs[pi].s2 { pSlot = int(vm.heap.polyIcs[pi].slot2) }
-                else if cnt > byte(3) && sid == vm.heap.polyIcs[pi].s3 { pSlot = int(vm.heap.polyIcs[pi].slot3) }
-                if pSlot >= 0 { return vm.heap.propSlab[int(vm.heap.objects[oi].propOff) + pSlot] }
+                let pSlot = vm.heap.lookupAvxPic(vm.heap.polyIcs[pi].holderIdx, int(vm.heap.polyIcs[pi].count), sid)
+                if pSlot >= 0 {
+                    if pSlot == int(js_value.IC_SLOT_MISSING) {
+                        if vm.heap.polyIcs[pi].epoch == vm.heap.protoEpoch && vm.heap.objects[oi].protoIdx == vm.heap.polyIcs[pi].recvProto {
+                            return js_value.JS_UNDEF
+                        }
+                        return js_value.JS_HOLE
+                    }
+                    return vm.heap.propSlab[int(vm.heap.objects[oi].propOff) + pSlot]
+                }
                 return js_value.JS_HOLE
             }
             if pKind == js_value.POLY_KIND_PROTO && vm.heap.polyIcs[pi].epoch == vm.heap.protoEpoch {
@@ -2568,12 +2583,8 @@ fn (vm: mut &JsVm) trySetPropExtIc(oi: int, sid: u16, ofl: byte, val: js_value.J
             return false
         }
         if pKind == js_value.POLY_KIND_OWN {
-            let cnt = vm.heap.polyIcs[pi].count
-            var pSlot = -1
-            if sid == vm.heap.polyIcs[pi].s1 { pSlot = int(vm.heap.polyIcs[pi].slot1) }
-            else if cnt > byte(2) && sid == vm.heap.polyIcs[pi].s2 { pSlot = int(vm.heap.polyIcs[pi].slot2) }
-            else if cnt > byte(3) && sid == vm.heap.polyIcs[pi].s3 { pSlot = int(vm.heap.polyIcs[pi].slot3) }
-            if pSlot >= 0 {
+            let pSlot = vm.heap.lookupAvxPic(vm.heap.polyIcs[pi].holderIdx, int(vm.heap.polyIcs[pi].count), sid)
+            if pSlot >= 0 && pSlot != int(js_value.IC_SLOT_MISSING) {
                 let off = int(vm.heap.objects[oi].propOff) + pSlot
                 if vm.heap.propSlab[off] != js_value.JS_HOLE {
                     vm.heap.propSlab[off] = val
@@ -6664,13 +6675,48 @@ fn (vm: mut &JsVm) callArrayBuiltinInner(natId: int, thisVal: js_value.JsVal, ar
         let target = argOrUndef(args, 0); let n = try vm.arrObjLen(isDenseArr, oi, targetThis); let isInc = natId == NAT_ARR_INCLUDES
         if n == 0 { return Ok(if isInc { js_value.JS_FALSE } else { js_value.valInt(i32(-1)) }) }
         let from = if len(args) >= 2 { try vm.clampRelIdxStrict(args[1], n, 0) } else { 0 }
-        for i in from..n {
+        let useAvx = isDenseArr && js_value.isInt(target) && vm.jit.enabled
+        let targetI32 = if useAvx { js_value.asInt(target) } else { i32(0) }
+        var i = from
+        while i < n {
+            let opsRem = vm.maxOpsPerTurn - vm.opsExecuted
+            if useAvx && i + 8 <= n && i + 8 <= len(vm.heap.objects[oi].elements) && opsRem > 64 {
+                let lim0 = if n < len(vm.heap.objects[oi].elements) { n } else { len(vm.heap.objects[oi].elements) }
+                let maxStep = if opsRem < 4096 { opsRem } else { 4096 }
+                let chunkEnd = if i + maxStep < lim0 { i + maxStep } else { lim0 }
+                if chunkEnd - i >= 8 {
+                    let stopIdx = vm.jit.runAvxArrIndexOf(&vm.heap.objects[oi].elements, i, chunkEnd, targetI32)
+                    let done = stopIdx - i
+                    if done > 0 {
+                        vm.opsExecuted += done
+                        let _q = try vm.tickQuota()
+                        i = stopIdx
+                    }
+                    if i >= n { break }
+                    // Handle the stopped 8-element window (match or non-int/hole/getter) in exact ES scalar order
+                    if i < chunkEnd {
+                        let winEnd = if i + 8 < n { i + 8 } else { n }
+                        while i < winEnd {
+                            let _q = try vm.tickQuota()
+                            if isInc || (try vm.arrHasAt(isDenseArr, oi, targetThis, i)) {
+                                let ev = try vm.arrElemAt(isDenseArr, oi, targetThis, i)
+                                if (if isInc { vm.sameValueZero(ev, target) } else { js_value.valEqStrict(ev, target, &vm.heap) }) {
+                                    return Ok(if isInc { js_value.JS_TRUE } else { idxToKeyVal(i) })
+                                }
+                            }
+                            i += 1
+                        }
+                    }
+                    continue
+                }
+            }
             let _q = try vm.tickQuota()
-            if !isInc && !(try vm.arrHasAt(isDenseArr, oi, targetThis, i)) { continue }
+            if !isInc && !(try vm.arrHasAt(isDenseArr, oi, targetThis, i)) { i += 1; continue }
             let ev = try vm.arrElemAt(isDenseArr, oi, targetThis, i)
             if (if isInc { vm.sameValueZero(ev, target) } else { js_value.valEqStrict(ev, target, &vm.heap) }) {
                 return Ok(if isInc { js_value.JS_TRUE } else { idxToKeyVal(i) })
             }
+            i += 1
         }
         return Ok(if isInc { js_value.JS_FALSE } else { js_value.valInt(i32(-1)) })
     }
@@ -6700,15 +6746,74 @@ fn (vm: mut &JsVm) callArrayBuiltinInner(natId: int, thisVal: js_value.JsVal, ar
         if len(args) == 0 || !vm.isCallable(args[0]) { return Err(vm.typeErr("Array callback is not a function")) }
         let cb = args[0]; let cbThis = argOrUndef(args, 1); let isMap = natId == NAT_ARR_MAP
         let out = try vm.arrSpeciesCreate(targetThis, if isMap { n } else { 0 }); append(mut &vm.tempRoots, out)
+        var aff = js_jit.AffineCbMatch{ok: false, mul: 0, add: 0}
+        var outOi = -1
+        if isMap && isDenseArr && n >= 16 && vm.jit.enabled && js_value.isObj(out) && js_value.isObj(cb) {
+            let ooi = int(js_value.asIdx(out))
+            let cbi = int(js_value.asIdx(cb))
+            if vm.heap.objects[ooi].kind == js_value.OBJ_ARRAY && (vm.heap.objects[ooi].flags & js_value.OBJ_FLAG_HAS_DESC) == byte(0) &&
+               len(vm.heap.objects[ooi].elements) == n && vm.heap.objects[cbi].kind == js_value.OBJ_CLOSURE {
+                let pIdx = vm.heap.closures[int(vm.heap.objects[cbi].auxIdx)].protoIdx
+                let fl = vm.heap.protos[int(pIdx)].flags
+                if (fl & js_value.FUNC_FLAG_LAZY) != u16(0) && (fl & js_value.FUNC_FLAG_COMPILED) == u16(0) {
+                    match vm.lazyCompile {
+                        Some(hook) {
+                            match hook(mut &vm.heap, pIdx) {
+                                Ok(_) { vm.heap.protos[int(pIdx)].flags |= js_value.FUNC_FLAG_COMPILED }
+                                Err(msg) { return Err(vm.makeError("SyntaxError", &msg)) }
+                            }
+                        }
+                        None {}
+                    }
+                }
+                aff = js_jit.matchPureIntAffineCb(&vm.heap.protos[int(pIdx)], false)
+                if aff.ok { outOi = ooi }
+            }
+        }
         var skipHoles = n > 4096 && isDenseArr && vm.canSkipDenseHoles(oi)
         var dst = 0
-        for i in 0..n {
+        var i = 0
+        while i < n {
+            let opsRem = vm.maxOpsPerTurn - vm.opsExecuted
+            if aff.ok && outOi >= 0 && i + 8 <= n && i + 8 <= len(vm.heap.objects[oi].elements) &&
+               len(vm.heap.objects[outOi].elements) == n && (vm.heap.objects[outOi].flags & js_value.OBJ_FLAG_HAS_DESC) == byte(0) &&
+               opsRem > 64 {
+                let lim0 = if n < len(vm.heap.objects[oi].elements) { n } else { len(vm.heap.objects[oi].elements) }
+                let maxStep = if opsRem < 4096 { opsRem } else { 4096 }
+                let chunkEnd = if i + maxStep < lim0 { i + maxStep } else { lim0 }
+                if chunkEnd - i >= 8 {
+                    let stopIdx = vm.jit.runAvxArrMapAff(&vm.heap.objects[oi].elements, &vm.heap.objects[outOi].elements, i, chunkEnd, aff.mul, aff.add)
+                    let done = stopIdx - i
+                    if done > 0 {
+                        vm.opsExecuted += done
+                        let _q = try vm.tickQuota()
+                        i = stopIdx
+                    }
+                    if i >= n { break }
+                    if i < chunkEnd {
+                        let winEnd = if i + 8 < n { i + 8 } else { n }
+                        while i < winEnd {
+                            let _q = try vm.tickQuota()
+                            if try vm.arrHasAt(isDenseArr, oi, targetThis, i) {
+                                let srm = len(vm.tempRoots)
+                                let ev = try vm.arrElemAt(isDenseArr, oi, targetThis, i); append(mut &vm.tempRoots, ev)
+                                let ca: []js_value.JsVal = [ev, idxToKeyVal(i), targetThis]
+                                let r = try vm.callValRaw(cb, cbThis, &ca)
+                                let _c = try vm.arrCreateDataProp(out, i, r)
+                                vm.popTempRootsTo(srm)
+                            }
+                            i += 1
+                        }
+                    }
+                    continue
+                }
+            }
             if skipHoles && i < len(vm.heap.objects[oi].elements) && vm.heap.objects[oi].elements[i] == js_value.JS_HOLE {
                 if (i & 63) == 0 { let _q = try vm.tickQuota() }
-                continue
+                i += 1; continue
             }
             let _q = try vm.tickQuota()
-            if !(try vm.arrHasAt(isDenseArr, oi, targetThis, i)) { continue }
+            if !(try vm.arrHasAt(isDenseArr, oi, targetThis, i)) { i += 1; continue }
             let srm = len(vm.tempRoots)
             let ev = try vm.arrElemAt(isDenseArr, oi, targetThis, i); append(mut &vm.tempRoots, ev)
             let ca: []js_value.JsVal = [ev, idxToKeyVal(i), targetThis]
@@ -6717,6 +6822,7 @@ fn (vm: mut &JsVm) callArrayBuiltinInner(natId: int, thisVal: js_value.JsVal, ar
             else if js_value.isTruthy(r, &vm.heap) { let _c = try vm.arrCreateDataProp(out, dst, ev); dst += 1 }
             vm.popTempRootsTo(srm)
             if n > 4096 && isDenseArr { skipHoles = vm.canSkipDenseHoles(oi) }
+            i += 1
         }
         return Ok(out)
     }
@@ -6736,7 +6842,68 @@ fn (vm: mut &JsVm) callArrayBuiltinInner(natId: int, thisVal: js_value.JsVal, ar
             }
             if !found { return Err(vm.typeErr("Reduce of empty array with no initial value")) }
         }
+        var aff = js_jit.AffineCbMatch{ok: false, mul: 0, add: 0}
+        if !isR && isDenseArr && n - idx >= 16 && vm.jit.enabled && js_value.isObj(cb) {
+            let cbi = int(js_value.asIdx(cb))
+            if vm.heap.objects[cbi].kind == js_value.OBJ_CLOSURE {
+                let pIdx = vm.heap.closures[int(vm.heap.objects[cbi].auxIdx)].protoIdx
+                let fl = vm.heap.protos[int(pIdx)].flags
+                if (fl & js_value.FUNC_FLAG_LAZY) != u16(0) && (fl & js_value.FUNC_FLAG_COMPILED) == u16(0) {
+                    match vm.lazyCompile {
+                        Some(hook) {
+                            match hook(mut &vm.heap, pIdx) {
+                                Ok(_) { vm.heap.protos[int(pIdx)].flags |= js_value.FUNC_FLAG_COMPILED }
+                                Err(msg) { return Err(vm.makeError("SyntaxError", &msg)) }
+                            }
+                        }
+                        None {}
+                    }
+                }
+                aff = js_jit.matchPureIntAffineCb(&vm.heap.protos[int(pIdx)], true)
+            }
+        }
         while (if isR { idx >= 0 } else { idx < n }) {
+            let opsRem = vm.maxOpsPerTurn - vm.opsExecuted
+            if aff.ok && idx + 8 <= n && idx + 8 <= len(vm.heap.objects[oi].elements) && opsRem > 64 {
+                var accOk = false
+                var accI = 0
+                if js_value.isInt(acc) { accOk = true; accI = int(js_value.asInt(acc)) }
+                else if js_value.isFloat(acc) {
+                    let af = js_value.asFloatRaw(acc)
+                    if af > -4503599627370496.0f && af < 4503599627370496.0f && float(int(af)) == af {
+                        accOk = true; accI = int(af)
+                    }
+                }
+                if accOk {
+                    let lim0 = if n < len(vm.heap.objects[oi].elements) { n } else { len(vm.heap.objects[oi].elements) }
+                    let maxStep = if opsRem < 4096 { opsRem } else { 4096 }
+                    let chunkEnd = if idx + maxStep < lim0 { idx + maxStep } else { lim0 }
+                    if chunkEnd - idx >= 8 {
+                        let rr = vm.jit.runAvxArrReduceAff(&vm.heap.objects[oi].elements, idx, chunkEnd, aff.mul, aff.add, accI)
+                        let done = rr.nextIdx - idx
+                        if done > 0 {
+                            acc = if rr.acc >= -2147483648 && rr.acc <= 2147483647 { js_value.valInt(i32(rr.acc)) } else { js_value.valFloat(float(rr.acc)) }
+                            vm.tempRoots[accSlot] = acc
+                            vm.opsExecuted += done
+                            let _q = try vm.tickQuota()
+                            idx = rr.nextIdx
+                        }
+                        if idx >= n { break }
+                        if idx < chunkEnd {
+                            let winEnd = if idx + 8 < n { idx + 8 } else { n }
+                            while idx < winEnd {
+                                let _q = try vm.tickQuota()
+                                if try vm.arrHasAt(isDenseArr, oi, targetThis, idx) {
+                                    let ca: []js_value.JsVal = [acc, try vm.arrElemAt(isDenseArr, oi, targetThis, idx), idxToKeyVal(idx), targetThis]
+                                    acc = try vm.callValRaw(cb, js_value.JS_UNDEF, &ca); vm.tempRoots[accSlot] = acc
+                                }
+                                idx += 1
+                            }
+                        }
+                        continue
+                    }
+                }
+            }
             let _q = try vm.tickQuota()
             if try vm.arrHasAt(isDenseArr, oi, targetThis, idx) {
                 let ca: []js_value.JsVal = [acc, try vm.arrElemAt(isDenseArr, oi, targetThis, idx), idxToKeyVal(idx), targetThis]

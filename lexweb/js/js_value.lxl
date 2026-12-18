@@ -200,9 +200,10 @@ pub const IC_EXT_STR_LEN: i32 = -4
 pub const IC_EXT_MEGA: i32 = -5
 pub const IC_EXT_STR_CHAR_CODE_AT: i32 = -6
 
-pub const POLY_KIND_OWN: byte = 1    // 2..4 own shape/slot pairs (entry 0 is in IcSlot.shapeId/slotIdx)
+pub const POLY_KIND_OWN: byte = 1    // 1..16 own (or missing) shape/slot pairs in JsHeap.avxPics
 pub const POLY_KIND_PROTO: byte = 2  // 1..4 receiver shapes -> prototype holderIdx/slotIdx
 pub const POLY_KIND_TRANS: byte = 3  // Shape transition write IC: fromShape -> toShape (appending slot)
+pub const IC_SLOT_MISSING: u16 = 0xFFFF
 
 pub const MEGA_IC_SIZE: int = 1024
 pub const MEGA_IC_MASK: u32 = 1023
@@ -563,6 +564,7 @@ pub type JsHeap = record {
     pub megaCache: []MegaIcEntry
     pub megaCacheFlat: []u64
     pub polyIcs: []PolyIc
+    pub avxPics: []u64
     pub shortPropKeys: []u64
     pub shortPropIds: []u32
 }
@@ -591,7 +593,7 @@ pub fn newJsHeap(): JsHeap {
         oldGrownInNursery: [], oldFlattenedStrInNursery: false, minorGcRuns: 0, majorGcRuns: 0,
         allocBytes: 0, gcThreshold: 2 * 1024 * 1024, minGcThreshold: 512 * 1024,
         lastUtf16StrIdx: NO_IDX, lastUtf16ByteOff: u32(0), lastUtf16CuIdx: u32(0), lastUtf16Len: NO_IDX,
-        protoEpoch: u32(1), shapeEpoch: u32(1), megaCache: megaCache, megaCacheFlat: array(MEGA_IC_SIZE, u64(0)), polyIcs: [],
+        protoEpoch: u32(1), shapeEpoch: u32(1), megaCache: megaCache, megaCacheFlat: array(MEGA_IC_SIZE, u64(0)), polyIcs: [], avxPics: [],
         shortPropKeys: array(256, u64(0)), shortPropIds: array(256, NO_IDX)
     }
 }
@@ -664,9 +666,54 @@ pub fn (h: mut &JsHeap) writeBarrierGlobalVal(val: JsVal) {
     append(mut &h.remVals, val)
 }
 
-/// Records an own-property (shapeId, slotIdx) hit into an IcSlot (1-way inline -> 4-way PolyIc -> megaCache).
+pub fn (h: mut &JsHeap) allocAvxPic(s0: u16, sl0: u16, s1: u16, sl1: u16): u32 {
+    let entryIdx = u32(len(h.avxPics) / 8)
+    let sh0 = u64(s0) | (u64(s1) << 16)
+    let slw0 = u64(sl0) | (u64(sl1) << 16)
+    append(mut &h.avxPics, sh0)
+    append(mut &h.avxPics, u64(0))
+    append(mut &h.avxPics, u64(0))
+    append(mut &h.avxPics, u64(0))
+    append(mut &h.avxPics, slw0)
+    append(mut &h.avxPics, u64(0))
+    append(mut &h.avxPics, u64(0))
+    append(mut &h.avxPics, u64(0))
+    return entryIdx
+}
+
+pub fn (h: &JsHeap) avxPicShape(entryIdx: u32, lane: int): u16 {
+    let base = int(entryIdx) * 8
+    return u16((h.avxPics[base + (lane >> 2)] >> ((lane & 3) * 16)) & u64(0xFFFF))
+}
+
+pub fn (h: &JsHeap) avxPicSlot(entryIdx: u32, lane: int): u16 {
+    let base = int(entryIdx) * 8 + 4
+    return u16((h.avxPics[base + (lane >> 2)] >> ((lane & 3) * 16)) & u64(0xFFFF))
+}
+
+pub fn (h: mut &JsHeap) setAvxPicLane(entryIdx: u32, lane: int, sid: u16, slot: u16) {
+    let base = int(entryIdx) * 8
+    let w = lane >> 2
+    let sh = (lane & 3) * 16
+    let mask = ~(u64(0xFFFF) << sh)
+    h.avxPics[base + w] = (h.avxPics[base + w] & mask) | (u64(sid) << sh)
+    h.avxPics[base + 4 + w] = (h.avxPics[base + 4 + w] & mask) | (u64(slot) << sh)
+}
+
+pub fn (h: &JsHeap) lookupAvxPic(entryIdx: u32, cnt: int, sid: u16): int {
+    let base = int(entryIdx) * 8
+    for lane in 0..cnt {
+        if u16((h.avxPics[base + (lane >> 2)] >> ((lane & 3) * 16)) & u64(0xFFFF)) == sid {
+            return int((h.avxPics[base + 4 + (lane >> 2)] >> ((lane & 3) * 16)) & u64(0xFFFF))
+        }
+    }
+    return -1
+}
+
+/// Records an own-property (shapeId, slotIdx) hit into an IcSlot (1-way inline -> 16-way AVX2 PIC -> megaCache).
 pub fn (h: mut &JsHeap) recordOwnIc(ic: mut &IcSlot, sid: u16, slot: u16, propId: u32) {
     ic.propId = propId
+    if sid == NO_SHAPE { return }
     if ic.extIdx == IC_EXT_MEGA {
         h.putMegaCache(sid, slot, propId)
         return
@@ -678,11 +725,12 @@ pub fn (h: mut &JsHeap) recordOwnIc(ic: mut &IcSlot, sid: u16, slot: u16, propId
     if ic.shapeId != NO_SHAPE {
         if ic.shapeId == sid { ic.slotIdx = slot; return }
         if ic.extIdx == IC_EXT_NONE {
+            let avxIdx = h.allocAvxPic(ic.shapeId, ic.slotIdx, sid, slot)
             let pidx = i32(len(h.polyIcs))
             append(mut &h.polyIcs, PolyIc{
                 kind: POLY_KIND_OWN, count: byte(2), s0: ic.shapeId, s1: sid, slot1: slot,
                 s2: NO_SHAPE, slot2: u16(0), s3: NO_SHAPE, slot3: u16(0),
-                holderIdx: NO_IDX, recvProto: NO_IDX, h1: NO_IDX, p1: NO_IDX, h2: NO_IDX, p2: NO_IDX, h3: NO_IDX, p3: NO_IDX, epoch: u32(0)
+                holderIdx: avxIdx, recvProto: NO_IDX, h1: NO_IDX, p1: NO_IDX, h2: NO_IDX, p2: NO_IDX, h3: NO_IDX, p3: NO_IDX, epoch: u32(0)
             })
             ic.extIdx = pidx
             return
@@ -690,17 +738,24 @@ pub fn (h: mut &JsHeap) recordOwnIc(ic: mut &IcSlot, sid: u16, slot: u16, propId
         if ic.extIdx >= i32(0) {
             let pi = int(ic.extIdx)
             if h.polyIcs[pi].kind == POLY_KIND_OWN {
-                let cnt = h.polyIcs[pi].count
-                if cnt >= byte(2) && h.polyIcs[pi].s1 == sid { h.polyIcs[pi].slot1 = slot; return }
-                if cnt >= byte(3) && h.polyIcs[pi].s2 == sid { h.polyIcs[pi].slot2 = slot; return }
-                if cnt >= byte(4) && h.polyIcs[pi].s3 == sid { h.polyIcs[pi].slot3 = slot; return }
-                if cnt == byte(2) { h.polyIcs[pi].s2 = sid; h.polyIcs[pi].slot2 = slot; h.polyIcs[pi].count = byte(3); return }
-                if cnt == byte(3) { h.polyIcs[pi].s3 = sid; h.polyIcs[pi].slot3 = slot; h.polyIcs[pi].count = byte(4); return }
-                // 5th distinct shape -> promote to global O(1) megamorphic cache!
-                h.putMegaCache(ic.shapeId, ic.slotIdx, propId)
-                h.putMegaCache(h.polyIcs[pi].s1, h.polyIcs[pi].slot1, propId)
-                h.putMegaCache(h.polyIcs[pi].s2, h.polyIcs[pi].slot2, propId)
-                h.putMegaCache(h.polyIcs[pi].s3, h.polyIcs[pi].slot3, propId)
+                let cnt = int(h.polyIcs[pi].count)
+                let avxIdx = h.polyIcs[pi].holderIdx
+                for k in 0..cnt {
+                    if h.avxPicShape(avxIdx, k) == sid {
+                        h.setAvxPicLane(avxIdx, k, sid, slot)
+                        return
+                    }
+                }
+                if cnt < 16 {
+                    h.setAvxPicLane(avxIdx, cnt, sid, slot)
+                    h.polyIcs[pi].count = byte(cnt + 1)
+                    return
+                }
+                // 17th distinct shape -> promote to global O(1) megamorphic cache!
+                for k in 0..16 {
+                    let ks = h.avxPicSlot(avxIdx, k)
+                    if ks != IC_SLOT_MISSING { h.putMegaCache(h.avxPicShape(avxIdx, k), ks, propId) }
+                }
                 h.putMegaCache(sid, slot, propId)
                 ic.shapeId = NO_SHAPE
                 ic.extIdx = IC_EXT_MEGA
@@ -713,11 +768,84 @@ pub fn (h: mut &JsHeap) recordOwnIc(ic: mut &IcSlot, sid: u16, slot: u16, propId
         }
         return
     }
-    // Stale PROTO or TRANS IC can be replaced by OWN
+    // Own property arriving at a site that already started with missing-property AVX2 PIC lanes
     if ic.extIdx >= i32(0) {
         let pi = int(ic.extIdx)
+        if h.polyIcs[pi].kind == POLY_KIND_OWN {
+            let cnt = int(h.polyIcs[pi].count)
+            let avxIdx = h.polyIcs[pi].holderIdx
+            for k in 0..cnt {
+                if h.avxPicShape(avxIdx, k) == sid {
+                    h.setAvxPicLane(avxIdx, k, sid, slot)
+                    ic.shapeId = sid; ic.slotIdx = slot
+                    return
+                }
+            }
+            if cnt < 16 {
+                h.setAvxPicLane(avxIdx, cnt, sid, slot)
+                h.polyIcs[pi].count = byte(cnt + 1)
+                ic.shapeId = sid; ic.slotIdx = slot
+                return
+            }
+            for k in 0..16 {
+                let ks = h.avxPicSlot(avxIdx, k)
+                if ks != IC_SLOT_MISSING { h.putMegaCache(h.avxPicShape(avxIdx, k), ks, propId) }
+            }
+            h.putMegaCache(sid, slot, propId)
+            ic.shapeId = NO_SHAPE
+            ic.extIdx = IC_EXT_MEGA
+            return
+        }
+        // Stale PROTO or TRANS IC can be replaced by OWN
         if h.polyIcs[pi].epoch != h.protoEpoch {
             ic.shapeId = sid; ic.slotIdx = slot; ic.extIdx = IC_EXT_NONE
+        }
+    }
+}
+
+/// Records a negative (missing-property -> undefined) shape hit in the 16-way AVX2 PIC,
+/// guarded by `(recvProto, protoEpoch)`. Never populates `ic.shapeId` so the mono fast path stays untouched.
+pub fn (h: mut &JsHeap) recordMissingIc(ic: mut &IcSlot, sid: u16, propId: u32, recvProto: u32) {
+    ic.propId = propId
+    if sid == NO_SHAPE || ic.extIdx == IC_EXT_MEGA { return }
+    if ic.extIdx == IC_EXT_NONE {
+        if ic.shapeId == NO_SHAPE {
+            let avxIdx = h.allocAvxPic(sid, IC_SLOT_MISSING, NO_SHAPE, u16(0))
+            let pidx = i32(len(h.polyIcs))
+            append(mut &h.polyIcs, PolyIc{
+                kind: POLY_KIND_OWN, count: byte(1), s0: sid, s1: NO_SHAPE, slot1: u16(0),
+                s2: NO_SHAPE, slot2: u16(0), s3: NO_SHAPE, slot3: u16(0),
+                holderIdx: avxIdx, recvProto: recvProto, h1: NO_IDX, p1: NO_IDX, h2: NO_IDX, p2: NO_IDX, h3: NO_IDX, p3: NO_IDX, epoch: h.protoEpoch
+            })
+            ic.extIdx = pidx
+            return
+        }
+        if ic.shapeId == sid { return }
+        let avxIdx = h.allocAvxPic(ic.shapeId, ic.slotIdx, sid, IC_SLOT_MISSING)
+        let pidx = i32(len(h.polyIcs))
+        append(mut &h.polyIcs, PolyIc{
+            kind: POLY_KIND_OWN, count: byte(2), s0: ic.shapeId, s1: sid, slot1: IC_SLOT_MISSING,
+            s2: NO_SHAPE, slot2: u16(0), s3: NO_SHAPE, slot3: u16(0),
+            holderIdx: avxIdx, recvProto: recvProto, h1: NO_IDX, p1: NO_IDX, h2: NO_IDX, p2: NO_IDX, h3: NO_IDX, p3: NO_IDX, epoch: h.protoEpoch
+        })
+        ic.extIdx = pidx
+        return
+    }
+    if ic.extIdx >= i32(0) {
+        let pi = int(ic.extIdx)
+        if h.polyIcs[pi].kind == POLY_KIND_OWN {
+            if h.polyIcs[pi].epoch != u32(0) && (h.polyIcs[pi].epoch != h.protoEpoch || h.polyIcs[pi].recvProto != recvProto) { return }
+            let cnt = int(h.polyIcs[pi].count)
+            let avxIdx = h.polyIcs[pi].holderIdx
+            for k in 0..cnt {
+                if h.avxPicShape(avxIdx, k) == sid { return }
+            }
+            if cnt < 16 {
+                h.setAvxPicLane(avxIdx, cnt, sid, IC_SLOT_MISSING)
+                h.polyIcs[pi].count = byte(cnt + 1)
+                h.polyIcs[pi].recvProto = recvProto
+                h.polyIcs[pi].epoch = h.protoEpoch
+            }
         }
     }
 }

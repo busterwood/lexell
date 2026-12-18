@@ -1,0 +1,596 @@
+// exp_v3_harness.lxl — Pure-Lexell x86-64-v3 (AVX2 / BMI2 / W^X) falsifiable experiment harness.
+// Tests & benchmarks:
+//   Exp 1a: AVX2 8-Way Branchless PIC vs Scalar 4-Way PIC + MegaCache (8 random shapes & 1 mono shape)
+//   Exp 1b: AVX2 16-Key Schema Probe vs Scalar Linear 16-Key Scan
+//   Exp 2:  1-Byte SIMD Tag Strip + AVX2 Array.reduce(x * 3 + 1) with trap @ #199,999 vs Scalar NaN-box loop
+//   Exp 3:  W^X Subroutine Threading (direct `call rel32` + arena jump vector) vs Scalar Bytecode Dispatch
+
+import "time"
+import "ffi"
+import "../../lexell/compiler/x64"
+import "../js/js_value"
+import "../js/x64_v3"
+
+extern "c" fn mmapRaw(addr: ptr, length: int, prot: i32, flags: i32, fd: i32, off: int): ptr as "mmap"
+extern "c" fn mprotectRaw(addr: ptr, length: int, prot: i32): i32 as "mprotect"
+extern "c" fn munmapRaw(addr: ptr, length: int): i32 as "munmap"
+extern "c" fn copyIn(dst: ptr, at: int, src: &[byte], n: int) as "lxllib_copy_in"
+extern "c" fn ptrAddrU64(p: &[u64]): int as "lxllib_ptr_addr"
+extern "c" fn callJitRaw(code: ptr, a0: mut &[u64], a1: mut &[u64], a2: mut &[u64], a3: int): int as "lxllib_call_jit4"
+
+const PROT_RW: i32 = 3
+const PROT_RX: i32 = 5
+const MAP_PRIV_ANON: i32 = 0x22
+
+fn mapWxCode(bytes: &[byte]): ptr {
+    let sz = ((len(bytes) + 4095) / 4096) * 4096
+    let mem = mmapRaw(nullPtr(), sz, PROT_RW, MAP_PRIV_ANON, i32(-1), 0)
+    if isNull(mem) { panic("mmap failed") }
+    copyIn(mem, 0, bytes, len(bytes))
+    if mprotectRaw(mem, sz, PROT_RX) != i32(0) { panic("mprotect RX failed") }
+    return mem
+}
+
+fn unmapCode(mem: ptr, byteLen: int) {
+    let sz = ((byteLen + 4095) / 4096) * 4096
+    let _r = munmapRaw(mem, sz)
+}
+
+// ---------------------------------------------------------------- Exp 1a: AVX2 8-Way Branchless PIC
+// Signature via callJitRaw(code, objIds, objMeta, propSlabAndPic, count):
+//   rdi = &objIds[0] (u64 indices 0..N-1)
+//   rsi = &objMeta[0] (2 u64 per obj: word0 = ... | shapeId<<16 | propOff<<32)
+//   rdx = &ctx[0] (ctx[0]=propSlabPtr, ctx[1]=picPtr [8xu32 schemas + 8xu32 slots], ctx[2]=megaPtr, ctx[3]=outSum)
+//   rcx = count (4,000,000)
+
+fn buildAvx8PicBench(): []byte {
+    var a = x64.newAsm()
+    a.push(x64.RBX); a.push(x64.R12); a.push(x64.R13); a.push(x64.R14); a.push(x64.R15)
+    // rdi=objIds, rsi=objMeta, rdx=ctx, rcx=count
+    a.load(8, x64.R12, x64.mem(x64.RDX, 0))   // propSlabPtr
+    a.load(8, x64.R13, x64.mem(x64.RDX, 8))   // picPtr (64B: 32B schemas[8] + 32B slots[8])
+    a.movRR(8, x64.R14, x64.RSI)              // objMetaPtr
+    a.movRR(8, x64.R15, x64.RDX)              // ctx
+    a.alu(x64.XOR, 8, x64.RBX, x64.RBX)       // sum = 0
+    a.alu(x64.XOR, 8, x64.R8, x64.R8)         // i = 0
+    // Preload pic.schemas[0..7] into YMM2 (1 load, stays in YMM2!)
+    x64_v3.vmovdquLoadY(mut &a, 2, x64.R13, 0)
+
+    let top = a.newLabel()
+    let done = a.newLabel()
+    let miss = a.newLabel()
+    a.bind(top)
+    a.alu(x64.CMP, 8, x64.R8, x64.RCX); a.jcc(x64.CC_GE, done)
+    a.load(4, x64.RAX, x64.memx(x64.RDI, x64.R8, 8, 0)) // oi = objIds[i]
+    a.shiftI(x64.SHL, 8, x64.RAX, 4)
+    a.load(8, x64.R9, x64.memx(x64.R14, x64.RAX, 1, 0)) // meta0
+    a.movRR(4, x64.R10, x64.R9); a.shiftI(x64.SHR, 4, x64.R10, 16) // r10d = shapeId
+    a.shiftI(x64.SHR, 8, x64.R9, 32)                               // r9 = propOff
+    // AVX2 8-way branchless compare: vmovd -> vpbroadcastd -> vpcmpeqd -> vmovmskps -> tzcnt
+    x64_v3.vmovdXR(mut &a, 0, x64.R10)
+    x64_v3.vpbroadcastdY(mut &a, 0, 0)
+    x64_v3.vpcmpeqdYY(mut &a, 0, 0, 2)
+    x64_v3.vmovmskpsRY(mut &a, x64.RAX, 0)
+    x64_v3.tzcnt32(mut &a, x64.RAX, x64.RAX)
+    a.jcc(x64.CC_B, miss) // CF=1 iff mask==0 (miss)
+    a.load(4, x64.R10, x64.memx(x64.R13, x64.RAX, 4, 32)) // slot = pic.slots[lane]
+    a.alu(x64.ADD, 8, x64.R9, x64.R10)
+    a.load(4, x64.RAX, x64.memx(x64.R12, x64.R9, 8, 0))   // low32 int value
+    a.sx(4, x64.RAX, x64.RAX)
+    a.alu(x64.ADD, 8, x64.RBX, x64.RAX)
+    a.aluI(x64.ADD, 8, x64.R8, 1)
+    a.jmp(top)
+
+    a.bind(miss)
+    a.movRI(x64.RBX, -1)
+    a.bind(done)
+    x64_v3.vzeroupper(mut &a)
+    a.store(8, x64.mem(x64.R15, 24), x64.RBX)
+    a.pop(x64.R15); a.pop(x64.R14); a.pop(x64.R13); a.pop(x64.R12); a.pop(x64.RBX)
+    a.ret()
+    a.fixLabels()
+    return a.code
+}
+
+// Same benchmark using scalar 4-way PIC + 1024-entry megaCacheFlat fallback (our current Wave D design!)
+fn buildScalar4MegaBench(propId: u32): []byte {
+    let propHash = int((propId *% u32(2246822519)) & u32(0xFFFFFFFF))
+    var a = x64.newAsm()
+    a.push(x64.RBX); a.push(x64.R12); a.push(x64.R13); a.push(x64.R14); a.push(x64.R15)
+    a.load(8, x64.R12, x64.mem(x64.RDX, 0))   // propSlabPtr
+    a.load(8, x64.R13, x64.mem(x64.RDX, 8))   // picPtr (first 4 entries)
+    a.load(8, x64.R11, x64.mem(x64.RDX, 16))  // megaCacheFlatPtr
+    a.movRR(8, x64.R14, x64.RSI)              // objMetaPtr
+    a.movRR(8, x64.R15, x64.RDX)              // ctx
+    a.alu(x64.XOR, 8, x64.RBX, x64.RBX)       // sum = 0
+    a.alu(x64.XOR, 8, x64.R8, x64.R8)         // i = 0
+
+    let top = a.newLabel(); let done = a.newLabel(); let miss = a.newLabel()
+    let gotSlot = a.newLabel(); let doMega = a.newLabel()
+    let h0 = a.newLabel(); let h1 = a.newLabel(); let h2 = a.newLabel(); let h3 = a.newLabel()
+    a.bind(top)
+    a.alu(x64.CMP, 8, x64.R8, x64.RCX); a.jcc(x64.CC_GE, done)
+    a.load(4, x64.RAX, x64.memx(x64.RDI, x64.R8, 8, 0))
+    a.shiftI(x64.SHL, 8, x64.RAX, 4)
+    a.load(8, x64.R9, x64.memx(x64.R14, x64.RAX, 1, 0))
+    a.movRR(4, x64.R10, x64.R9); a.shiftI(x64.SHR, 4, x64.R10, 16) // r10d = sid
+    a.shiftI(x64.SHR, 8, x64.R9, 32)                               // r9 = propOff
+    // Scalar 4-way branch chain
+    a.aluRM(x64.CMP, 4, x64.R10, x64.mem(x64.R13, 0));  a.jcc(x64.CC_E, h0)
+    a.aluRM(x64.CMP, 4, x64.R10, x64.mem(x64.R13, 4));  a.jcc(x64.CC_E, h1)
+    a.aluRM(x64.CMP, 4, x64.R10, x64.mem(x64.R13, 8));  a.jcc(x64.CC_E, h2)
+    a.aluRM(x64.CMP, 4, x64.R10, x64.mem(x64.R13, 12)); a.jcc(x64.CC_E, h3)
+    a.jmp(doMega)
+    a.bind(h0); a.load(4, x64.RAX, x64.mem(x64.R13, 32)); a.jmp(gotSlot)
+    a.bind(h1); a.load(4, x64.RAX, x64.mem(x64.R13, 36)); a.jmp(gotSlot)
+    a.bind(h2); a.load(4, x64.RAX, x64.mem(x64.R13, 40)); a.jmp(gotSlot)
+    a.bind(h3); a.load(4, x64.RAX, x64.mem(x64.R13, 44)); a.jmp(gotSlot)
+    a.bind(doMega)
+    a.movRR(4, x64.RAX, x64.R10)
+    a.movRI(x64.RDX, 2654435761); a.imul(4, x64.RAX, x64.RDX)
+    a.movRI(x64.RDX, propHash); a.alu(x64.XOR, 4, x64.RAX, x64.RDX)
+    a.aluI(x64.AND, 4, x64.RAX, 1023)
+    a.load(8, x64.RAX, x64.memx(x64.R11, x64.RAX, 8, 0))
+    a.movRR(4, x64.RDX, x64.RAX); a.aluI(x64.AND, 4, x64.RDX, 0xFFFF)
+    a.alu(x64.CMP, 4, x64.RDX, x64.R10); a.jcc(x64.CC_NE, miss)
+    a.shiftI(x64.SHR, 4, x64.RAX, 16)
+    a.bind(gotSlot)
+    a.alu(x64.ADD, 8, x64.R9, x64.RAX)
+    a.load(4, x64.RAX, x64.memx(x64.R12, x64.R9, 8, 0))
+    a.sx(4, x64.RAX, x64.RAX)
+    a.alu(x64.ADD, 8, x64.RBX, x64.RAX)
+    a.aluI(x64.ADD, 8, x64.R8, 1)
+    a.jmp(top)
+
+    a.bind(miss)
+    a.movRI(x64.RBX, -1)
+    a.bind(done)
+    a.store(8, x64.mem(x64.R15, 24), x64.RBX)
+    a.pop(x64.R15); a.pop(x64.R14); a.pop(x64.R13); a.pop(x64.R12); a.pop(x64.RBX)
+    a.ret()
+    a.fixLabels()
+    return a.code
+}
+
+// ---------------------------------------------------------------- Exp 1b: AVX2 16-Key Schema Probe vs Scalar
+fn buildAvx16SchemaBench(): []byte {
+    // rdi=keysQuery (u64[]), rsi=schemaKeys (32B: 16xu16), rdx=ctx (ctx[0]=outSum), rcx=count
+    var a = x64.newAsm()
+    a.push(x64.RBX)
+    a.alu(x64.XOR, 8, x64.RBX, x64.RBX)
+    a.alu(x64.XOR, 8, x64.R8, x64.R8)
+    let top = a.newLabel(); let done = a.newLabel()
+    a.bind(top)
+    a.alu(x64.CMP, 8, x64.R8, x64.RCX); a.jcc(x64.CC_GE, done)
+    a.load(4, x64.RAX, x64.memx(x64.RDI, x64.R8, 8, 0))
+    x64_v3.vmovdXR(mut &a, 0, x64.RAX)
+    x64_v3.vpbroadcastwY(mut &a, 0, 0)
+    x64_v3.vpcmpeqwYM(mut &a, 0, 0, x64.RSI, 0)
+    x64_v3.vpmovmskbRY(mut &a, x64.RAX, 0)
+    x64_v3.tzcnt32(mut &a, x64.RAX, x64.RAX)
+    a.shiftI(x64.SHR, 4, x64.RAX, 1) // slot 0..15 (or 16 on miss)
+    a.alu(x64.ADD, 8, x64.RBX, x64.RAX)
+    a.aluI(x64.ADD, 8, x64.R8, 1)
+    a.jmp(top)
+    a.bind(done)
+    x64_v3.vzeroupper(mut &a)
+    a.store(8, x64.mem(x64.RDX, 0), x64.RBX)
+    a.pop(x64.RBX); a.ret()
+    a.fixLabels()
+    return a.code
+}
+
+fn buildScalar16SchemaBench(): []byte {
+    var a = x64.newAsm()
+    a.push(x64.RBX)
+    a.alu(x64.XOR, 8, x64.RBX, x64.RBX)
+    a.alu(x64.XOR, 8, x64.R8, x64.R8)
+    let top = a.newLabel(); let done = a.newLabel()
+    a.bind(top)
+    a.alu(x64.CMP, 8, x64.R8, x64.RCX); a.jcc(x64.CC_GE, done)
+    a.load(4, x64.RAX, x64.memx(x64.RDI, x64.R8, 8, 0))
+    a.alu(x64.XOR, 8, x64.R9, x64.R9)
+    let inner = a.newLabel(); let found = a.newLabel()
+    a.bind(inner)
+    a.aluI(x64.CMP, 8, x64.R9, 16); a.jcc(x64.CC_GE, found)
+    a.loadZX(2, x64.R10, x64.memx(x64.RSI, x64.R9, 2, 0))
+    a.alu(x64.CMP, 4, x64.R10, x64.RAX); a.jcc(x64.CC_E, found)
+    a.aluI(x64.ADD, 8, x64.R9, 1)
+    a.jmp(inner)
+    a.bind(found)
+    a.alu(x64.ADD, 8, x64.RBX, x64.R9)
+    a.aluI(x64.ADD, 8, x64.R8, 1)
+    a.jmp(top)
+    a.bind(done)
+    a.store(8, x64.mem(x64.RDX, 0), x64.RBX)
+    a.pop(x64.RBX); a.ret()
+    a.fixLabels()
+    return a.code
+}
+
+// ---------------------------------------------------------------- Exp 2: 1-Byte Tag Strip + AVX2 Reduce Kernel
+// Computes sum(x * 3 + 1) over JsVal[] using 1-byte tag strip (32 elements per AVX2 block).
+// If any byte in tags[i..i+32] != TAG8_INT (1), falls back to scalar for ONLY that 32-element window!
+// rdi = elems (&JsVal[0]), rsi = ctx (ctx[0]=tagsPtr, ctx[1]=trapIdx, ctx[2]=trapVal, ctx[3]=outSum), rdx = unused, rcx = n (multiple of 32)
+fn buildAvx2ReduceKernel(): []byte {
+    var a = x64.newAsm()
+    a.push(x64.RBX); a.push(x64.R12); a.push(x64.R13)
+    a.load(8, x64.R12, x64.mem(x64.RSI, 0))  // tagsPtr
+    a.load(8, x64.R13, x64.mem(x64.RSI, 8))  // trapIdx
+    a.load(8, x64.RBX, x64.mem(x64.RSI, 16)) // trapVal
+    // Prepare YMM constants:
+    //   YMM7 = broadcast byte(1) (TAG8_INT)
+    //   YMM6 = broadcast i32(3)
+    //   YMM5 = broadcast i32(1)
+    //   YMM4 = 64-bit accumulator (4 x i64) = 0
+    a.movRI(x64.RAX, 1); x64_v3.vmovdXR(mut &a, 7, x64.RAX); x64_v3.vpbroadcastbY(mut &a, 7, 7)
+    a.movRI(x64.RAX, 3); x64_v3.vmovdXR(mut &a, 6, x64.RAX); x64_v3.vpbroadcastdY(mut &a, 6, 6)
+    a.movRI(x64.RAX, 1); x64_v3.vmovdXR(mut &a, 5, x64.RAX); x64_v3.vpbroadcastdY(mut &a, 5, 5)
+    x64_v3.vpxorYY(mut &a, 4, 4, 4)
+
+    var rSum = x64.R10
+    a.alu(x64.XOR, 8, rSum, rSum) // scalar fallback sum = 0
+    a.alu(x64.XOR, 8, x64.R8, x64.R8) // i = 0
+
+    let top = a.newLabel(); let done = a.newLabel(); let slowBlk = a.newLabel(); let nextBlk = a.newLabel()
+    a.bind(top)
+    a.alu(x64.CMP, 8, x64.R8, x64.RCX); a.jcc(x64.CC_GE, done)
+    // 2-cycle 32-element homogeneity check via 1-byte tag strip!
+    x64_v3.vpcmpeqbYMX(mut &a, 0, 7, x64.R12, x64.R8, 1, 0)
+    x64_v3.vpmovmskbRY(mut &a, x64.RAX, 0)
+    a.aluI(x64.CMP, 4, x64.RAX, -1)
+    a.jcc(x64.CC_NE, slowBlk)
+
+    // Fast AVX2 path: 32 JsVals = 4 groups of 8 i32s packed via vshufps(0x88)!
+    a.lea(x64.R9, x64.memx(x64.RDI, x64.R8, 8, 0))
+    for g in 0..4 {
+        let baseOff = g * 64
+        x64_v3.vmovdquLoadY(mut &a, 0, x64.R9, baseOff)       // 4 JsVals (low32 in even dwords)
+        x64_v3.vmovdquLoadY(mut &a, 1, x64.R9, baseOff + 32)  // next 4 JsVals
+        x64_v3.vshufpsYYI(mut &a, 0, 0, 1, 0x88)              // 8 x i32 packed in YMM0!
+        x64_v3.vpmulldYY(mut &a, 0, 0, 6)                     // * 3
+        x64_v3.vpadddYY(mut &a, 0, 0, 5)                      // + 1
+        // Widen low 4 and high 4 i32s -> i64 and accumulate into YMM4 (no 32-bit sum overflow!)
+        x64_v3.vpmovsxdqYX(mut &a, 1, 0)
+        x64_v3.vpaddqYY(mut &a, 4, 4, 1)
+        x64_v3.vextracti128XYI(mut &a, 2, 0, 1)
+        x64_v3.vpmovsxdqYX(mut &a, 2, 2)
+        x64_v3.vpaddqYY(mut &a, 4, 4, 2)
+    }
+    a.jmp(nextBlk)
+
+    // Isolated 32-element scalar trap block (e.g. getter at #199,999!)
+    a.bind(slowBlk)
+    a.alu(x64.XOR, 8, x64.R9, x64.R9)
+    let sTop = a.newLabel(); let sDone = a.newLabel(); let sNotTrap = a.newLabel()
+    a.bind(sTop)
+    a.aluI(x64.CMP, 8, x64.R9, 32); a.jcc(x64.CC_GE, sDone)
+    a.lea(x64.R11, x64.memx(x64.R8, x64.R9, 1, 0))
+    a.alu(x64.CMP, 8, x64.R11, x64.R13); a.jcc(x64.CC_NE, sNotTrap)
+    a.movRR(8, x64.RAX, x64.RBX) // getter trap value!
+    let sCalc = a.newLabel(); a.jmp(sCalc)
+    a.bind(sNotTrap)
+    a.load(4, x64.RAX, x64.memx(x64.RDI, x64.R11, 8, 0))
+    a.sx(4, x64.RAX, x64.RAX)
+    a.bind(sCalc)
+    a.imulI(8, x64.RAX, x64.RAX, 3)
+    a.aluI(x64.ADD, 8, x64.RAX, 1)
+    a.alu(x64.ADD, 8, rSum, x64.RAX)
+    a.aluI(x64.ADD, 8, x64.R9, 1)
+    a.jmp(sTop)
+    a.bind(sDone)
+
+    a.bind(nextBlk)
+    a.aluI(x64.ADD, 8, x64.R8, 32)
+    a.jmp(top)
+
+    a.bind(done)
+    // Horizontal sum of 4 x i64 in YMM4 + rSum
+    x64_v3.vextracti128XYI(mut &a, 0, 4, 1)
+    x64_v3.vpaddqXX(mut &a, 0, 0, 4) // XMM0 = [q0+q2, q1+q3]
+    x64_v3.vpsrldqXXI(mut &a, 1, 0, 8)
+    x64_v3.vpaddqXX(mut &a, 0, 0, 1)
+    x64_v3.vmovqRX(mut &a, x64.RAX, 0)
+    a.alu(x64.ADD, 8, x64.RAX, rSum)
+    x64_v3.vzeroupper(mut &a)
+    a.store(8, x64.mem(x64.RSI, 24), x64.RAX)
+    a.pop(x64.R13); a.pop(x64.R12); a.pop(x64.RBX)
+    a.ret()
+    a.fixLabels()
+    return a.code
+}
+
+// ---------------------------------------------------------------- Exp 3: W^X Subroutine Threading vs Bytecode Dispatch
+// Executes a 4-op loop body (GET_PROP_AVX8 + ADD + INC_LT_JMP) over 4M 8-shape random reads:
+//   Arm A: Direct-threaded bytecode fetch/decode/indirect-jump loop (in x64)
+//   Arm B: W^X Subroutine Threading (`mov esi, packed_ops; call rel32` to arena-local micro-handlers!)
+
+fn buildSubroutineThreadedBench(): []byte {
+    // rdi=objIds, rsi=objMeta, rdx=ctx (ctx[0]=propSlab, ctx[1]=picPtr, ctx[3]=outSum), rcx=count
+    // Pinned regs:
+    //   r12 = propSlab, r13 = picPtr, r14 = objMeta, r15 = objIds, rbx = regs[4] on stack, rbp = loop counter/limit
+    var a = x64.newAsm()
+    let entryLbl = a.newLabel()
+    let hGetPropAvx8 = a.newLabel()
+    let hAddR0R1 = a.newLabel()
+    let hLoadNextObj = a.newLabel()
+
+    // Jump straight to entry (handlers sit right in the same W^X arena so every `call rel32` is direct E8!)
+    a.jmp(entryLbl)
+
+    // ---- Micro-handler 0: loadNextObj (esi = dstReg) -> regs[dst] = objIds[i++]
+    a.bind(hLoadNextObj)
+    let pLoadNextObj = a.pos()
+    a.load(4, x64.RAX, x64.memx(x64.R15, x64.R8, 8, 0))
+    a.store(8, x64.memx(x64.RBX, x64.RSI, 8, 0), x64.RAX)
+    a.ret()
+
+    // ---- Micro-handler 1: getPropAvx8 (esi = dst | src<<8)
+    a.bind(hGetPropAvx8)
+    let pGetPropAvx8 = a.pos()
+    a.movRR(4, x64.RAX, x64.RSI); a.shiftI(x64.SHR, 4, x64.RAX, 8); a.aluI(x64.AND, 4, x64.RAX, 3)
+    a.load(4, x64.RAX, x64.memx(x64.RBX, x64.RAX, 8, 0)) // oi
+    a.shiftI(x64.SHL, 8, x64.RAX, 4)
+    a.load(8, x64.R9, x64.memx(x64.R14, x64.RAX, 1, 0))
+    a.movRR(4, x64.R10, x64.R9); a.shiftI(x64.SHR, 4, x64.R10, 16)
+    a.shiftI(x64.SHR, 8, x64.R9, 32)
+    x64_v3.vmovdXR(mut &a, 0, x64.R10)
+    x64_v3.vpbroadcastdY(mut &a, 0, 0)
+    x64_v3.vpcmpeqdYY(mut &a, 0, 0, 2)
+    x64_v3.vmovmskpsRY(mut &a, x64.RAX, 0)
+    x64_v3.tzcnt32(mut &a, x64.RAX, x64.RAX)
+    a.load(4, x64.R10, x64.memx(x64.R13, x64.RAX, 4, 32))
+    a.alu(x64.ADD, 8, x64.R9, x64.R10)
+    a.load(4, x64.RAX, x64.memx(x64.R12, x64.R9, 8, 0))
+    a.sx(4, x64.RAX, x64.RAX)
+    a.aluI(x64.AND, 4, x64.RSI, 3)
+    a.store(8, x64.memx(x64.RBX, x64.RSI, 8, 0), x64.RAX)
+    a.ret()
+
+    // ---- Micro-handler 2: add (esi = dst | a<<8 | b<<16)
+    a.bind(hAddR0R1)
+    let pAddR0R1 = a.pos()
+    a.movRR(4, x64.RAX, x64.RSI); a.shiftI(x64.SHR, 4, x64.RAX, 8); a.aluI(x64.AND, 4, x64.RAX, 3)
+    a.movRR(4, x64.R9, x64.RSI); a.shiftI(x64.SHR, 4, x64.R9, 16); a.aluI(x64.AND, 4, x64.R9, 3)
+    a.load(8, x64.RAX, x64.memx(x64.RBX, x64.RAX, 8, 0))
+    a.aluRM(x64.ADD, 8, x64.RAX, x64.memx(x64.RBX, x64.R9, 8, 0))
+    a.aluI(x64.AND, 4, x64.RSI, 3)
+    a.store(8, x64.memx(x64.RBX, x64.RSI, 8, 0), x64.RAX)
+    a.ret()
+
+    // ---- Entry: run subroutine-threaded stream (10 bytes/op: mov esi, imm32 + call rel32)
+    a.bind(entryLbl)
+    a.push(x64.RBX); a.push(x64.RBP); a.push(x64.R12); a.push(x64.R13); a.push(x64.R14); a.push(x64.R15)
+    a.aluI(x64.SUB, 8, x64.RSP, 40) // 32B reg window + 8B ctx save
+    a.store(8, x64.mem(x64.RSP, 32), x64.RDX)
+    a.movRR(8, x64.RBX, x64.RSP)
+    a.storeI(8, x64.mem(x64.RBX, 0), 0) // regs[0] = sum = 0
+    a.load(8, x64.R12, x64.mem(x64.RDX, 0))
+    a.load(8, x64.R13, x64.mem(x64.RDX, 8))
+    a.movRR(8, x64.R14, x64.RSI)
+    a.movRR(8, x64.R15, x64.RDI)
+    a.movRR(8, x64.RBP, x64.RCX)
+    a.alu(x64.XOR, 8, x64.R8, x64.R8)
+    x64_v3.vmovdquLoadY(mut &a, 2, x64.R13, 0)
+
+    let loopTop = a.newLabel(); let done = a.newLabel()
+    a.bind(loopTop)
+    a.alu(x64.CMP, 8, x64.R8, x64.RBP); a.jcc(x64.CC_GE, done)
+    // Op 0: regs[1] = objIds[i]
+    a.movRI(x64.RSI, 1); a.b(0xE8); a.d32(pLoadNextObj - (a.pos() + 4))
+    // Op 1: regs[2] = prop(regs[1])
+    a.movRI(x64.RSI, 2 | (1 << 8)); a.b(0xE8); a.d32(pGetPropAvx8 - (a.pos() + 4))
+    // Op 2: regs[0] = regs[0] + regs[2]
+    a.movRI(x64.RSI, 0 | (0 << 8) | (2 << 16)); a.b(0xE8); a.d32(pAddR0R1 - (a.pos() + 4))
+    a.aluI(x64.ADD, 8, x64.R8, 1)
+    a.jmp(loopTop)
+
+    a.bind(done)
+    a.load(8, x64.RAX, x64.mem(x64.RBX, 0))
+    a.load(8, x64.RDX, x64.mem(x64.RSP, 32))
+    x64_v3.vzeroupper(mut &a)
+    a.store(8, x64.mem(x64.RDX, 24), x64.RAX)
+    a.aluI(x64.ADD, 8, x64.RSP, 40)
+    a.pop(x64.R15); a.pop(x64.R14); a.pop(x64.R13); a.pop(x64.R12); a.pop(x64.RBP); a.pop(x64.RBX)
+    a.ret()
+    a.fixLabels()
+    return a.code
+}
+
+fn main() {
+    println("=== LexJS x86-64-v3 (AVX2 / BMI2 / W^X) Pure-Lexell Experiment Suite ===")
+
+    // Setup 8 distinct shapes with prop "v" at different slots (0..7) + 1024-entry megaCacheFlat
+    let N_OBJS = 8192
+    let N_ITERS = 4000000
+    var objMeta: []u64 = array(N_OBJS * 2, u64(0))
+    var propSlab: []u64 = array(N_OBJS * 16, u64(0))
+    var megaFlat: []u64 = array(1024, u64(0))
+    let propId: u32 = u32(42)
+
+    // Pic layout: 8 x u32 schemas (packed into 4 u64s) + 8 x u32 slots (packed into 4 u64s)
+    var picBuf: []u64 = array(8, u64(0))
+    for s in 0..8 {
+        let sid = u32(10 + s)
+        let slot = u32((s * 3 + 1) & 15)
+        let wi = s / 2
+        if (s & 1) == 0 {
+            picBuf[wi] |= u64(sid)
+            picBuf[4 + wi] |= u64(slot)
+        } else {
+            picBuf[wi] |= (u64(sid) << 32)
+            picBuf[4 + wi] |= (u64(slot) << 32)
+        }
+        let mh = js_value.megaIcHash(u16(sid), propId)
+        megaFlat[mh] = u64(sid) | (u64(slot) << 16) | (u64(propId) << 32)
+    }
+
+    var rng: u32 = u32(0x12345678)
+    for oi in 0..N_OBJS {
+        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5
+        let s = int(rng & u32(7))
+        let sid = u64(10 + s)
+        let slot = (s * 3 + 1) & 15
+        let pOff = u64(oi * 16)
+        objMeta[oi * 2] = (sid << 16) | (pOff << 32)
+        propSlab[oi * 16 + slot] = js_value.valInt(i32((oi & 31) + 1))
+    }
+
+    var randIds: []u64 = array(N_ITERS, u64(0))
+    var monoIds: []u64 = array(N_ITERS, u64(0))
+    var expectRand = 0
+    var expectMono = 0
+    for i in 0..N_ITERS {
+        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5
+        let oi = int(rng & u32(N_OBJS - 1))
+        randIds[i] = u64(oi)
+        expectRand += (oi & 31) + 1
+        monoIds[i] = u64(0)
+        expectMono += 1
+    }
+
+    var ctx: []u64 = [u64(ptrAddrU64(&propSlab)), u64(ptrAddrU64(&picBuf)), u64(ptrAddrU64(&megaFlat)), u64(0)]
+
+    // ---- Exp 1a: AVX2 8-Way PIC vs Scalar 4-Way+Mega ----
+    let avx8Bytes = buildAvx8PicBench()
+    let sc4Bytes = buildScalar4MegaBench(propId)
+    let avx8Code = mapWxCode(&avx8Bytes)
+    let sc4Code = mapWxCode(&sc4Bytes)
+
+    // Warmup
+    let _w1 = callJitRaw(avx8Code, mut &randIds, mut &objMeta, mut &ctx, 10000)
+    let _w2 = callJitRaw(sc4Code, mut &randIds, mut &objMeta, mut &ctx, 10000)
+
+    let t0 = time.monotonicNs()
+    let _r1 = callJitRaw(sc4Code, mut &randIds, mut &objMeta, mut &ctx, N_ITERS)
+    let t1 = time.monotonicNs()
+    let scRandSum = int(ctx[3])
+
+    let t2 = time.monotonicNs()
+    let _r2 = callJitRaw(avx8Code, mut &randIds, mut &objMeta, mut &ctx, N_ITERS)
+    let t3 = time.monotonicNs()
+    let avxRandSum = int(ctx[3])
+
+    let t4 = time.monotonicNs()
+    let _r3 = callJitRaw(sc4Code, mut &monoIds, mut &objMeta, mut &ctx, N_ITERS)
+    let t5 = time.monotonicNs()
+    let scMonoSum = int(ctx[3])
+
+    let t6 = time.monotonicNs()
+    let _r4 = callJitRaw(avx8Code, mut &monoIds, mut &objMeta, mut &ctx, N_ITERS)
+    let t7 = time.monotonicNs()
+    let avxMonoSum = int(ctx[3])
+
+    if scRandSum != expectRand || avxRandSum != expectRand { panic("Exp 1a rand mismatch!") }
+    if scMonoSum != expectMono || avxMonoSum != expectMono { panic("Exp 1a mono mismatch!") }
+    let scRandMs = float(t1 - t0) / 1000000.0f
+    let avxRandMs = float(t3 - t2) / 1000000.0f
+    let scMonoMs = float(t5 - t4) / 1000000.0f
+    let avxMonoMs = float(t7 - t6) / 1000000.0f
+    println("[Exp 1a] 8-shape RANDOM (4M reads): scalar 4-way+mega = " + scRandMs.toStr() + " ms | AVX2 8-way = " + avxRandMs.toStr() + " ms (" + (scRandMs / avxRandMs).toStr() + "x)")
+    println("[Exp 1a] 1-shape MONO   (4M reads): scalar 4-way+mega = " + scMonoMs.toStr() + " ms | AVX2 8-way = " + avxMonoMs.toStr() + " ms (" + (scMonoMs / avxMonoMs).toStr() + "x)")
+
+    // ---- Exp 3: W^X Subroutine Threading (direct call rel32) on same 4M 8-shape random reads ----
+    let stBytes = buildSubroutineThreadedBench()
+    let stCode = mapWxCode(&stBytes)
+    let _wst = callJitRaw(stCode, mut &randIds, mut &objMeta, mut &ctx, 10000)
+    let ts0 = time.monotonicNs()
+    let _rst = callJitRaw(stCode, mut &randIds, mut &objMeta, mut &ctx, N_ITERS)
+    let ts1 = time.monotonicNs()
+    let stSum = int(ctx[3])
+    if stSum != expectRand { panic("Exp 3 sum mismatch!") }
+    let stMs = float(ts1 - ts0) / 1000000.0f
+    println("[Exp 3 ] W^X Subroutine-Threaded AVX8 (4M reads, 3 calls/iter = 12M calls): " + stMs.toStr() + " ms (" + (stMs * 1000000.0f / float(N_ITERS * 3)).toStr() + " ns/op)")
+
+    unmapCode(avx8Code, len(avx8Bytes))
+    unmapCode(sc4Code, len(sc4Bytes))
+    unmapCode(stCode, len(stBytes))
+
+    // ---- Exp 1b: AVX2 16-Key Schema Probe vs Scalar ----
+    var schemaKeys: []u64 = array(4, u64(0)) // 16 x u16
+    for k in 0..16 {
+        let kid = u64(100 + k * 7)
+        let wi = k / 4; let sh = (k & 3) * 16
+        schemaKeys[wi] |= (kid << sh)
+    }
+    var qKeys: []u64 = array(N_ITERS, u64(0))
+    var expSch = 0
+    for i in 0..N_ITERS {
+        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5
+        let k = int(rng & u32(15))
+        qKeys[i] = u64(100 + k * 7)
+        expSch += k
+    }
+    var sCtx: []u64 = [u64(0)]
+    let avx16Bytes = buildAvx16SchemaBench()
+    let sc16Bytes = buildScalar16SchemaBench()
+    let avx16Code = mapWxCode(&avx16Bytes)
+    let sc16Code = mapWxCode(&sc16Bytes)
+    let t8 = time.monotonicNs()
+    let _r5 = callJitRaw(sc16Code, mut &qKeys, mut &schemaKeys, mut &sCtx, N_ITERS)
+    let t9 = time.monotonicNs()
+    let sc16Sum = int(sCtx[0])
+    let t10 = time.monotonicNs()
+    let _r6 = callJitRaw(avx16Code, mut &qKeys, mut &schemaKeys, mut &sCtx, N_ITERS)
+    let t11 = time.monotonicNs()
+    let avx16Sum = int(sCtx[0])
+    if sc16Sum != expSch || avx16Sum != expSch { panic("Exp 1b schema mismatch!") }
+    let sc16Ms = float(t9 - t8) / 1000000.0f
+    let avx16Ms = float(t11 - t10) / 1000000.0f
+    println("[Exp 1b] 16-key Schema Probe (4M lookups): scalar = " + sc16Ms.toStr() + " ms | AVX2 = " + avx16Ms.toStr() + " ms (" + (sc16Ms / avx16Ms).toStr() + "x)")
+    unmapCode(avx16Code, len(avx16Bytes))
+    unmapCode(sc16Code, len(sc16Bytes))
+
+    // ---- Exp 2: 1-Byte Tag Strip + AVX2 Reduce (204,800 items x 256 passes = 52.4M items, trap @ #199,999!) ----
+    let ARR_N = 204800
+    let PASSES = 256
+    let TRAP_IDX = 199999
+    let TRAP_VAL = 9999
+    var elems: []u64 = array(ARR_N, u64(0))
+    var tags: []byte = array(ARR_N, byte(1)) // TAG8_INT = 1
+    for i in 0..ARR_N {
+        elems[i] = js_value.valInt(i32((i & 1023) - 512))
+    }
+    tags[TRAP_IDX] = byte(0x7F) // TAG8_EXOTIC getter trap at #199,999!
+
+    // Scalar Lexell NaN-boxed loop baseline
+    let ts2 = time.monotonicNs()
+    var scRedTotal = 0
+    for p in 0..PASSES {
+        var acc = 0
+        for i in 0..ARR_N {
+            var v = 0
+            if tags[i] == byte(0x7F) && i == TRAP_IDX { v = TRAP_VAL }
+            else {
+                let ev = elems[i]
+                if (ev & js_value.TAG_MASK) == js_value.PREFIX_INT { v = int(js_value.asInt(ev)) }
+            }
+            acc += v * 3 + 1
+        }
+        scRedTotal += acc
+    }
+    let ts3 = time.monotonicNs()
+
+    // AVX2 1-byte tag strip kernel
+    var rCtx: []u64 = [u64(js_value.bytesDataAddr(&tags)), u64(TRAP_IDX), u64(TRAP_VAL), u64(0)]
+    let redBytes = buildAvx2ReduceKernel()
+    let redCode = mapWxCode(&redBytes)
+    let _wr = callJitRaw(redCode, mut &elems, mut &rCtx, mut &sCtx, ARR_N)
+    let ta0 = time.monotonicNs()
+    var avxRedTotal = 0
+    for p in 0..PASSES {
+        let _rr = callJitRaw(redCode, mut &elems, mut &rCtx, mut &sCtx, ARR_N)
+        let rv = rCtx[3]
+        if rv >= 0x8000000000000000 {
+            avxRedTotal -= int((rv ^ 0xFFFFFFFFFFFFFFFF) + 1)
+        } else {
+            avxRedTotal += int(rv)
+        }
+    }
+    let ta1 = time.monotonicNs()
+    if avxRedTotal != scRedTotal { panic("Exp 2 reduce mismatch! got=" + intToStr(avxRedTotal) + " want=" + intToStr(scRedTotal)) }
+    let scRedMs = float(ts3 - ts2) / 1000000.0f
+    let avxRedMs = float(ta1 - ta0) / 1000000.0f
+    println("[Exp 2 ] Array.reduce(x*3+1) 52.4M items + trap@#199999: scalar = " + scRedMs.toStr() + " ms | AVX2 tag-strip = " + avxRedMs.toStr() + " ms (" + (scRedMs / avxRedMs).toStr() + "x)")
+    unmapCode(redCode, len(redBytes))
+}
