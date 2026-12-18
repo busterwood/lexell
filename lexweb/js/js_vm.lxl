@@ -1,0 +1,1429 @@
+// js_vm: Tier-0 Accumulator + Overlapping Zero-Copy Register Window VM,
+// ICDescriptor64 Pre-Warming Engine, ExceptionRange Unwinder, and Core JS Built-ins
+// for Cleanroom LexJS v3.
+
+import "math"
+import "strings"
+import "time"
+import "./js_val"
+import "./js_cage"
+import "./js_bc"
+import "./js_compile"
+
+extern "c" fn cMmapVm(addr: ptr, length: int, prot: int, flags: int, fd: int, off: int): ptr as "mmap"
+extern "c" fn cMunmapVm(addr: ptr, length: int): int as "munmap"
+extern "c" fn cPtrAddrVm(p: ptr): int as "lxllib_ptr_addr"
+
+pub const VM_STACK_SLOTS: int  = 65536
+pub const VM_STACK_BYTES: int  = VM_STACK_SLOTS * 8
+
+// Native built-in IDs stored in SCHEMA_NATIVE_FN.aux_off
+pub const NAT_ARRAY_CTOR: u32          = 1
+pub const NAT_OBJECT_CTOR: u32         = 2
+pub const NAT_OBJECT_DEFINE_PROP: u32  = 3
+pub const NAT_ARRAY_PUSH: u32          = 4
+pub const NAT_ARRAY_POP: u32           = 5
+pub const NAT_FN_CALL: u32             = 6
+pub const NAT_FN_APPLY: u32            = 7
+pub const NAT_ERROR_CTOR: u32          = 8
+pub const NAT_PRINT: u32               = 9
+pub const NAT_ALERT: u32               = 10
+pub const NAT_NOW_MS: u32              = 11
+pub const NAT_MATH_FLOOR: u32          = 12
+pub const NAT_MATH_ABS: u32            = 13
+pub const NAT_MATH_SQRT: u32           = 14
+pub const NAT_MATH_MIN: u32            = 15
+pub const NAT_MATH_MAX: u32            = 16
+pub const NAT_OBJ_TO_STR: u32          = 17
+
+// Call stack frame descriptor for Tier-0 (parallel to overlapping vmStack registers)
+type T0Frame = value record {
+    fnId: int
+    base: int          // Register window base index in vmStack (r[0] = this)
+    ip: int            // Resume bytecode PC
+    isCtor: bool
+    ctorObjSlot: int   // Stack slot holding constructed `this` if isCtor
+}
+
+pub type Vm = record {
+    pub h: js_cage.Heap
+    pub ics: js_bc.IcArena
+    pub functions: []js_bc.FunctionHeader
+    pub vmStack: ptr
+    pub vmStackAddr: int
+
+    // Pre-interned well-known symbols
+    pub symPrototype: u32
+    pub symLength: u32
+    pub symConstructor: u32
+    pub symMessage: u32
+    pub symValue: u32
+    pub symToString: u32
+    pub symCall: u32
+    pub symApply: u32
+    pub symPush: u32
+    pub symPop: u32
+    pub symDefineProperty: u32
+
+    // Exception & diagnostics state
+    pub hasException: bool
+    pub excVal: js_val.JsVal
+    pub logs: []str
+    pub quietPrint: bool
+
+    // Tier-1 JIT tuning knobs
+    pub jitEnabled: bool
+    pub jitThreshold: u32
+    pub icHits: int
+    pub icMisses: int
+}
+
+// ---------------------------------------------------------------- VM Stack Helpers
+
+pub fn (vm: &Vm) stkGet(idx: int): js_val.JsVal {
+    return js_cage.peekU64(vm.vmStack, idx)
+}
+
+pub fn (vm: mut &Vm) stkSet(idx: int, v: js_val.JsVal) {
+    js_cage.pokeU64(vm.vmStack, idx, v)
+}
+
+pub fn (vm: mut &Vm) setLiveTop(topSlot: int) {
+    vm.h.stackLiveSlots = topSlot
+}
+
+// ---------------------------------------------------------------- VM Construction & Built-ins
+
+fn (vm: mut &Vm) installNativeOn(objOff: u32, name: &str, natId: u32): u32 {
+    let fnOff = vm.h.newNativeFn(natId)
+    let sym = vm.h.internSym(name)
+    vm.h.setProp(objOff, sym, js_val.valObj(fnOff))
+    return fnOff
+}
+
+pub fn (vm: mut &Vm) setObjExtraProp(fnOff: u32, sym: u32, val: js_val.JsVal) {
+    var bagVal = vm.h.readInlineProp(fnOff, 2)
+    var bagOff: u32 = u32(0)
+    if js_val.isObj(bagVal) {
+        bagOff = js_val.asObjOff(bagVal)
+    } else {
+        bagOff = vm.h.allocOldCell(js_cage.SCHEMA_EMPTY, true)
+        vm.h.writeInlineProp(fnOff, 2, js_val.valObj(bagOff))
+        vm.h.cardMarkIfOld(fnOff, js_val.valObj(bagOff))
+    }
+    vm.h.setProp(bagOff, sym, val)
+}
+
+pub fn newVm(): Vm {
+    let stk = cMmapVm(nullPtr(), VM_STACK_BYTES, 3, 34, -1, 0) // RW, PRIVATE|ANON
+    let stkAddr = cPtrAddrVm(stk)
+    if stkAddr == 0 || stkAddr == -1 { panic("js_vm: vmStack mmap failed") }
+    // Initialize stack to JS_UNDEF so GC never sees uninitialized words
+    for i in 0..VM_STACK_SLOTS { js_cage.pokeU64(stk, i, js_val.JS_UNDEF) }
+
+    var h = js_cage.newHeap()
+    h.stackBase = stk
+    h.stackLiveSlots = 0
+    let ics = js_bc.newIcArena()
+
+    let symPrototype = h.internSym("prototype")
+    let symLength = h.internSym("length")
+    let symConstructor = h.internSym("constructor")
+    let symMessage = h.internSym("message")
+    let symValue = h.internSym("value")
+    let symToString = h.internSym("toString")
+    let symCall = h.internSym("call")
+    let symApply = h.internSym("apply")
+    let symPush = h.internSym("push")
+    let symPop = h.internSym("pop")
+    let symDefineProperty = h.internSym("defineProperty")
+
+    var vm = Vm{
+        h: h,
+        ics: ics,
+        functions: withCapacity(64),
+        vmStack: stk,
+        vmStackAddr: stkAddr,
+        symPrototype: symPrototype,
+        symLength: symLength,
+        symConstructor: symConstructor,
+        symMessage: symMessage,
+        symValue: symValue,
+        symToString: symToString,
+        symCall: symCall,
+        symApply: symApply,
+        symPush: symPush,
+        symPop: symPop,
+        symDefineProperty: symDefineProperty,
+        hasException: false,
+        excVal: js_val.JS_UNDEF,
+        logs: [],
+        quietPrint: false,
+        jitEnabled: false,
+        jitThreshold: u32(30),
+        icHits: 0,
+        icMisses: 0
+    }
+
+    // Install core built-ins on Global, Object.prototype, Array.prototype, Function.prototype
+    let g = vm.h.globalOff
+    let objCtor = vm.installNativeOn(g, "Object", NAT_OBJECT_CTOR)
+    vm.setObjExtraProp(objCtor, vm.symPrototype, js_val.valObj(vm.h.objectProtoOff))
+    let defPropFn = vm.h.newNativeFn(NAT_OBJECT_DEFINE_PROP)
+    vm.setObjExtraProp(objCtor, vm.symDefineProperty, js_val.valObj(defPropFn))
+    let _oToStr = vm.installNativeOn(vm.h.objectProtoOff, "toString", NAT_OBJ_TO_STR)
+
+    let arrCtor = vm.installNativeOn(g, "Array", NAT_ARRAY_CTOR)
+    vm.setObjExtraProp(arrCtor, vm.symPrototype, js_val.valObj(vm.h.arrayProtoOff))
+    let _aPush = vm.installNativeOn(vm.h.arrayProtoOff, "push", NAT_ARRAY_PUSH)
+    let _aPop = vm.installNativeOn(vm.h.arrayProtoOff, "pop", NAT_ARRAY_POP)
+
+    let _fCall = vm.installNativeOn(vm.h.funcProtoOff, "call", NAT_FN_CALL)
+    let _fApply = vm.installNativeOn(vm.h.funcProtoOff, "apply", NAT_FN_APPLY)
+
+    let _errCtor = vm.installNativeOn(g, "Error", NAT_ERROR_CTOR)
+    let _pFn = vm.installNativeOn(g, "print", NAT_PRINT)
+    let _alFn = vm.installNativeOn(g, "alert", NAT_ALERT)
+    let _nowFn = vm.installNativeOn(g, "__nowMs", NAT_NOW_MS)
+
+    // Math object
+    let mathOff = vm.h.allocOldCell(js_cage.SCHEMA_EMPTY, true)
+    let _mf = vm.installNativeOn(mathOff, "floor", NAT_MATH_FLOOR)
+    let _ma = vm.installNativeOn(mathOff, "abs", NAT_MATH_ABS)
+    let _ms = vm.installNativeOn(mathOff, "sqrt", NAT_MATH_SQRT)
+    let _mmin = vm.installNativeOn(mathOff, "min", NAT_MATH_MIN)
+    let _mmax = vm.installNativeOn(mathOff, "max", NAT_MATH_MAX)
+    vm.h.setProp(mathOff, vm.h.internSym("PI"), js_val.valFloat(3.141592653589793f))
+    vm.h.setProp(g, vm.h.internSym("Math"), js_val.valObj(mathOff))
+
+    // Global constants
+    vm.h.setProp(g, vm.h.internSym("NaN"), js_val.JS_NAN)
+    vm.h.setProp(g, vm.h.internSym("Infinity"), js_val.valFloat(1.0f / 0.0f))
+    vm.h.setProp(g, vm.h.internSym("undefined"), js_val.JS_UNDEF)
+    vm.h.setProp(g, vm.h.internSym("globalThis"), js_val.valObj(g))
+
+    return vm
+}
+
+pub fn (vm: mut &Vm) destroy() {
+    vm.ics.destroy()
+    vm.h.destroy()
+    if !isNull(vm.vmStack) {
+        let _r = cMunmapVm(vm.vmStack, VM_STACK_BYTES)
+        vm.vmStack = nullPtr()
+        vm.vmStackAddr = 0
+    }
+}
+
+// ---------------------------------------------------------------- Value Conversion & Operators
+
+pub fn (vm: mut &Vm) toNumber(v: js_val.JsVal): float {
+    if js_val.isInt(v) { return float(js_val.asInt(v)) }
+    if js_val.isFloat(v) { return js_val.asFloat(v) }
+    if v == js_val.JS_NULL || v == js_val.JS_FALSE { return 0.0f }
+    if v == js_val.JS_TRUE { return 1.0f }
+    if v == js_val.JS_UNDEF { return 0.0f / 0.0f }
+    if js_val.isStr(v) {
+        let s = vm.h.strToLex(v)
+        if len(s) == 0 { return 0.0f }
+        var f: float = 0.0f
+        if parseFloat(&s, mut &f) { return f }
+        return 0.0f / 0.0f
+    }
+    return 0.0f / 0.0f
+}
+
+pub fn (vm: mut &Vm) toInt32(v: js_val.JsVal): i32 {
+    if js_val.isInt(v) { return js_val.asInt(v) }
+    let f = vm.toNumber(v)
+    if f != f || f == 0.0f { return i32(0) }
+    // JS ToInt32 wraps mod 2^32
+    let iv = int(f)
+    return js_val.u32BitsToI32(u32(iv & 0xFFFFFFFF))
+}
+
+pub fn (vm: mut &Vm) toUint32(v: js_val.JsVal): u32 {
+    if js_val.isInt(v) { return js_val.i32ToU32Bits(js_val.asInt(v)) }
+    return js_val.i32ToU32Bits(vm.toInt32(v))
+}
+
+pub fn (vm: mut &Vm) toStringLex(v: js_val.JsVal): str {
+    if js_val.isStr(v) { return vm.h.strToLex(v) }
+    if js_val.isInt(v) { return intToStr(int(js_val.asInt(v))) }
+    if js_val.isFloat(v) {
+        let f = js_val.asFloat(v)
+        if f != f { return "NaN" }
+        if f == 0.0f { return "0" }
+        return floatToStr(f)
+    }
+    if v == js_val.JS_UNDEF { return "undefined" }
+    if v == js_val.JS_NULL { return "null" }
+    if v == js_val.JS_TRUE { return "true" }
+    if v == js_val.JS_FALSE { return "false" }
+    if js_val.isObj(v) {
+        let off = js_val.asObjOff(v)
+        let sid = vm.h.cellShape(off)
+        if sid == js_cage.SCHEMA_CLOSURE || sid == js_cage.SCHEMA_NATIVE_FN { return "[Function]" }
+        if sid == js_cage.SCHEMA_ARRAY {
+            let n = vm.h.arrayLen(off)
+            var out = ""
+            for i in 0..n {
+                if i > 0 { out += "," }
+                let e = vm.h.arrayGet(off, i)
+                if e != js_val.JS_UNDEF && e != js_val.JS_NULL { out += vm.toStringLex(e) }
+            }
+            return out
+        }
+        return "[object Object]"
+    }
+    return ""
+}
+
+pub fn (vm: mut &Vm) toStringVal(v: js_val.JsVal): js_val.JsVal {
+    if js_val.isStr(v) { return v }
+    let s = vm.toStringLex(v)
+    return vm.h.newStr(&s)
+}
+
+pub fn (vm: mut &Vm) opAdd(a: js_val.JsVal, b: js_val.JsVal): js_val.JsVal {
+    if js_val.isInt(a) && js_val.isInt(b) {
+        let sum = int(js_val.asInt(a)) + int(js_val.asInt(b))
+        if sum >= -2147483648 && sum <= 2147483647 { return js_val.valInt(i32(sum)) }
+        return js_val.valFloat(float(sum))
+    }
+    if js_val.isStr(a) || js_val.isStr(b) {
+        let sa = vm.toStringVal(a)
+        let sb = vm.toStringVal(b)
+        return vm.h.concatStr(sa, sb)
+    }
+    return js_val.valNum(vm.toNumber(a) + vm.toNumber(b))
+}
+
+pub fn (vm: mut &Vm) opSub(a: js_val.JsVal, b: js_val.JsVal): js_val.JsVal {
+    if js_val.isInt(a) && js_val.isInt(b) {
+        let d = int(js_val.asInt(a)) - int(js_val.asInt(b))
+        if d >= -2147483648 && d <= 2147483647 { return js_val.valInt(i32(d)) }
+        return js_val.valFloat(float(d))
+    }
+    return js_val.valNum(vm.toNumber(a) - vm.toNumber(b))
+}
+
+pub fn (vm: mut &Vm) opMul(a: js_val.JsVal, b: js_val.JsVal): js_val.JsVal {
+    if js_val.isInt(a) && js_val.isInt(b) {
+        let p = int(js_val.asInt(a)) * int(js_val.asInt(b))
+        if p >= -2147483648 && p <= 2147483647 { return js_val.valInt(i32(p)) }
+        return js_val.valFloat(float(p))
+    }
+    return js_val.valNum(vm.toNumber(a) * vm.toNumber(b))
+}
+
+pub fn (vm: mut &Vm) opDiv(a: js_val.JsVal, b: js_val.JsVal): js_val.JsVal {
+    return js_val.valNum(vm.toNumber(a) / vm.toNumber(b))
+}
+
+pub fn (vm: mut &Vm) opMod(a: js_val.JsVal, b: js_val.JsVal): js_val.JsVal {
+    if js_val.isInt(a) && js_val.isInt(b) {
+        let bi = int(js_val.asInt(b))
+        if bi != 0 {
+            let ai = int(js_val.asInt(a))
+            if !(ai == -2147483648 && bi == -1) {
+                return js_val.valInt(i32(ai % bi))
+            }
+        }
+    }
+    let af = vm.toNumber(a)
+    let bf = vm.toNumber(b)
+    return js_val.valNum(af - (af / bf).trunc() * bf)
+}
+
+pub fn (vm: mut &Vm) opEqStrict(a: js_val.JsVal, b: js_val.JsVal): bool {
+    if a == b {
+        return a != js_val.JS_NAN
+    }
+    if js_val.isNumber(a) && js_val.isNumber(b) {
+        return vm.toNumber(a) == vm.toNumber(b)
+    }
+    if js_val.isStr(a) && js_val.isStr(b) {
+        return vm.h.strEq(a, b)
+    }
+    return false
+}
+
+pub fn (vm: mut &Vm) opEqLoose(a: js_val.JsVal, b: js_val.JsVal): bool {
+    if a == b { return a != js_val.JS_NAN }
+    if (a == js_val.JS_NULL && b == js_val.JS_UNDEF) || (a == js_val.JS_UNDEF && b == js_val.JS_NULL) {
+        return true
+    }
+    if js_val.isNumber(a) && js_val.isNumber(b) {
+        return vm.toNumber(a) == vm.toNumber(b)
+    }
+    if js_val.isStr(a) && js_val.isStr(b) {
+        return vm.h.strEq(a, b)
+    }
+    if (js_val.isNumber(a) && (js_val.isStr(b) || js_val.isBool(b))) ||
+       (js_val.isNumber(b) && (js_val.isStr(a) || js_val.isBool(a))) ||
+       (js_val.isBool(a) && js_val.isBool(b)) {
+        return vm.toNumber(a) == vm.toNumber(b)
+    }
+    return false
+}
+
+pub fn (vm: mut &Vm) opLt(a: js_val.JsVal, b: js_val.JsVal): bool {
+    if js_val.isInt(a) && js_val.isInt(b) { return js_val.asInt(a) < js_val.asInt(b) }
+    if js_val.isStr(a) && js_val.isStr(b) { return vm.h.strToLex(a) < vm.h.strToLex(b) }
+    return vm.toNumber(a) < vm.toNumber(b)
+}
+
+pub fn (vm: mut &Vm) opLe(a: js_val.JsVal, b: js_val.JsVal): bool {
+    if js_val.isInt(a) && js_val.isInt(b) { return js_val.asInt(a) <= js_val.asInt(b) }
+    if js_val.isStr(a) && js_val.isStr(b) { return vm.h.strToLex(a) <= vm.h.strToLex(b) }
+    return vm.toNumber(a) <= vm.toNumber(b)
+}
+
+pub fn (vm: mut &Vm) opTypeof(v: js_val.JsVal): js_val.JsVal {
+    if v == js_val.JS_UNDEF { return vm.h.newStrInterned("undefined") }
+    if v == js_val.JS_NULL { return vm.h.newStrInterned("object") }
+    if js_val.isBool(v) { return vm.h.newStrInterned("boolean") }
+    if js_val.isNumber(v) { return vm.h.newStrInterned("number") }
+    if js_val.isStr(v) { return vm.h.newStrInterned("string") }
+    if js_val.isObj(v) {
+        let sid = vm.h.cellShape(js_val.asObjOff(v))
+        if sid == js_cage.SCHEMA_CLOSURE || sid == js_cage.SCHEMA_NATIVE_FN {
+            return vm.h.newStrInterned("function")
+        }
+        return vm.h.newStrInterned("object")
+    }
+    return vm.h.newStrInterned("undefined")
+}
+
+// ---------------------------------------------------------------- Property Lookup & IC Pre-Warming
+
+// Look up property walking prototype chain; also supports closure `.prototype` & extra property bag!
+pub fn (vm: mut &Vm) getPropSlow(objVal: js_val.JsVal, sym: u32): js_val.JsVal {
+    if !js_val.isObj(objVal) {
+        if js_val.isStr(objVal) && sym == vm.symLength {
+            return js_val.valInt(i32(vm.h.strByteLen(objVal)))
+        }
+        return js_val.JS_UNDEF
+    }
+    let objOff = js_val.asObjOff(objVal)
+    let sid = vm.h.cellShape(objOff)
+    if sid == js_cage.SCHEMA_ARRAY && sym == vm.symLength {
+        return vm.h.readInlineProp(objOff, 0)
+    }
+    if sid == js_cage.SCHEMA_CLOSURE {
+        let fnId = int(vm.h.cellAuxRaw(objOff))
+        if sym == vm.symPrototype && fnId >= 0 && fnId < len(vm.functions) {
+            return js_val.valObj(vm.functions[fnId].protoObjOff)
+        }
+        let bagVal = vm.h.readInlineProp(objOff, 2)
+        if js_val.isObj(bagVal) {
+            let bv = vm.h.getProp(js_val.asObjOff(bagVal), sym)
+            if bv != js_val.JS_UNDEF { return bv }
+        }
+        return vm.h.getProp(vm.h.funcProtoOff, sym)
+    }
+    if sid == js_cage.SCHEMA_NATIVE_FN {
+        let bagVal = vm.h.readInlineProp(objOff, 2)
+        if js_val.isObj(bagVal) {
+            let bv = vm.h.getProp(js_val.asObjOff(bagVal), sym)
+            if bv != js_val.JS_UNDEF { return bv }
+        }
+        return vm.h.getProp(vm.h.funcProtoOff, sym)
+    }
+    return vm.h.getProp(objOff, sym)
+}
+
+pub fn (vm: mut &Vm) setPropSlow(objVal: js_val.JsVal, sym: u32, val: js_val.JsVal) {
+    if !js_val.isObj(objVal) { return }
+    let objOff = js_val.asObjOff(objVal)
+    let sid = vm.h.cellShape(objOff)
+    if sid == js_cage.SCHEMA_CLOSURE {
+        let fnId = int(vm.h.cellAuxRaw(objOff))
+        if sym == vm.symPrototype && fnId >= 0 && fnId < len(vm.functions) && js_val.isObj(val) {
+            let newProto = js_val.asObjOff(val)
+            vm.functions[fnId].protoObjOff = newProto
+            vm.functions[fnId].ctorSchemaId = vm.h.makeProtoSchema(newProto)
+            return
+        }
+        vm.setObjExtraProp(objOff, sym, val)
+        return
+    }
+    if sid == js_cage.SCHEMA_NATIVE_FN {
+        vm.setObjExtraProp(objOff, sym, val)
+        return
+    }
+    if sid == js_cage.SCHEMA_ARRAY && sym == vm.symLength {
+        let n = int(vm.toInt32(val))
+        if n >= 0 { vm.h.writeInlineProp(objOff, 0, js_val.valInt(i32(n))) }
+        return
+    }
+    vm.h.setProp(objOff, sym, val)
+}
+
+fn (vm: &Vm) schemaSlot(sid: u32, sym: u32): int {
+    match vm.h.schemas[int(sid)].propMap.find(&sym) {
+        Some(s) { return int(s) }
+        None { return -1 }
+    }
+    return -1
+}
+
+// Fast IC-accelerated property load (populates ICDescriptor64 up to 8 polymorphic shapes!)
+pub fn (vm: mut &Vm) icLoadProp(objVal: js_val.JsVal, icBase: int, icIdx: int): js_val.JsVal {
+    if !js_val.isObj(objVal) {
+        vm.icMisses += 1
+        return vm.getPropSlow(objVal, vm.ics.getKeySym(icBase, icIdx))
+    }
+    let objOff = js_val.asObjOff(objVal)
+    let sid = vm.h.cellShape(objOff)
+    let st = int(vm.ics.getState(icBase, icIdx))
+    let fl = vm.ics.getFlags(icBase, icIdx)
+
+    if st >= 1 && st <= 8 && fl == js_bc.IC_FLAG_OWN {
+        if vm.ics.getShape(icBase, icIdx, 0) == sid {
+            vm.icHits += 1
+            return vm.h.readObjSlot(objOff, int(vm.ics.getSlot(icBase, icIdx, 0)))
+        }
+        for lane in 1..st {
+            if vm.ics.getShape(icBase, icIdx, lane) == sid {
+                vm.icHits += 1
+                return vm.h.readObjSlot(objOff, int(vm.ics.getSlot(icBase, icIdx, lane)))
+            }
+        }
+    } else if st == 1 && fl == js_bc.IC_FLAG_PROTO && vm.ics.getShape(icBase, icIdx, 0) == sid {
+        let mp = vm.ics.getMonoPtr(icBase, icIdx)
+        let holderOff = u32(mp & u64(0xFFFFFFFF))
+        let hSlot = int(mp >> 32)
+        vm.icHits += 1
+        return vm.h.readObjSlot(holderOff, hSlot)
+    }
+
+    // IC Miss: slow lookup & record in ICDescriptor64
+    vm.icMisses += 1
+    let sym = vm.ics.getKeySym(icBase, icIdx)
+    if sid >= js_cage.FIRST_USER_SCHEMA || sid == js_cage.SCHEMA_EMPTY {
+        let slotIdx = vm.schemaSlot(sid, sym)
+        if slotIdx >= 0 {
+            if st < 8 && (st == 0 || fl == js_bc.IC_FLAG_OWN) {
+                vm.ics.setShape(icBase, icIdx, st, sid)
+                vm.ics.setSlot(icBase, icIdx, st, u16(slotIdx))
+                vm.ics.setStateFlags(icBase, icIdx, u16(st + 1), js_bc.IC_FLAG_OWN)
+            } else if st >= 8 {
+                vm.ics.setStateFlags(icBase, icIdx, u16(9), js_bc.IC_FLAG_OWN)
+            }
+            return vm.h.readObjSlot(objOff, slotIdx)
+        }
+        if st == 0 {
+            var proto = vm.h.schemas[int(sid)].protoOff
+            var depth = 0
+            while proto != u32(0) && depth < 16 {
+                let psid = vm.h.cellShape(proto)
+                if psid >= js_cage.FIRST_USER_SCHEMA {
+                    let pslot = vm.schemaSlot(psid, sym)
+                    if pslot >= 0 {
+                        if !js_cage.isInNursery(proto) {
+                            vm.ics.setShape(icBase, icIdx, 0, sid)
+                            vm.ics.setSlot(icBase, icIdx, 0, u16(pslot))
+                            vm.ics.setStateFlags(icBase, icIdx, u16(1), js_bc.IC_FLAG_PROTO)
+                            vm.ics.setMonoPtr(icBase, icIdx, (u64(pslot) << 32) | u64(proto))
+                        }
+                        return vm.h.readObjSlot(proto, pslot)
+                    }
+                }
+                proto = vm.h.schemas[int(psid)].protoOff
+                depth += 1
+            }
+        }
+    }
+    return vm.getPropSlow(objVal, sym)
+}
+
+// Fast IC-accelerated property store (populates ICDescriptor64 for in-place own writes & shape transitions!)
+pub fn (vm: mut &Vm) icStoreProp(objVal: js_val.JsVal, icBase: int, icIdx: int, val: js_val.JsVal) {
+    if !js_val.isObj(objVal) { return }
+    let objOff = js_val.asObjOff(objVal)
+    let sid = vm.h.cellShape(objOff)
+    let st = int(vm.ics.getState(icBase, icIdx))
+    let fl = vm.ics.getFlags(icBase, icIdx)
+
+    if st >= 1 && st <= 8 && fl == js_bc.IC_FLAG_OWN {
+        if vm.ics.getShape(icBase, icIdx, 0) == sid {
+            vm.icHits += 1
+            vm.h.writeObjSlot(objOff, int(vm.ics.getSlot(icBase, icIdx, 0)), val)
+            return
+        }
+        for lane in 1..st {
+            if vm.ics.getShape(icBase, icIdx, lane) == sid {
+                vm.icHits += 1
+                vm.h.writeObjSlot(objOff, int(vm.ics.getSlot(icBase, icIdx, lane)), val)
+                return
+            }
+        }
+    } else if st == 1 && fl == js_bc.IC_FLAG_TRANS && vm.ics.getShape(icBase, icIdx, 0) == sid {
+        let slot = int(vm.ics.getSlot(icBase, icIdx, 0))
+        let newSid = u32(vm.ics.getMonoPtr(icBase, icIdx) & u64(0xFFFFFFFF))
+        if slot < vm.h.cellInlineCap(objOff) {
+            vm.icHits += 1
+            vm.h.setCellShape(objOff, newSid)
+            vm.h.writeInlineProp(objOff, slot, val)
+            vm.h.cardMarkIfOld(objOff, val)
+            return
+        }
+    }
+
+    vm.icMisses += 1
+    let sym = vm.ics.getKeySym(icBase, icIdx)
+    vm.setPropSlow(objVal, sym, val)
+    let afterSid = vm.h.cellShape(objOff)
+    if afterSid >= js_cage.FIRST_USER_SCHEMA {
+        let slotIdx = vm.schemaSlot(afterSid, sym)
+        if slotIdx >= 0 {
+            if afterSid == sid {
+                if st < 8 && (st == 0 || fl == js_bc.IC_FLAG_OWN) {
+                    vm.ics.setShape(icBase, icIdx, st, sid)
+                    vm.ics.setSlot(icBase, icIdx, st, u16(slotIdx))
+                    vm.ics.setStateFlags(icBase, icIdx, u16(st + 1), js_bc.IC_FLAG_OWN)
+                } else if st >= 8 {
+                    vm.ics.setStateFlags(icBase, icIdx, u16(9), js_bc.IC_FLAG_OWN)
+                }
+            } else if st == 0 && slotIdx < vm.h.cellInlineCap(objOff) {
+                vm.ics.setShape(icBase, icIdx, 0, sid)
+                vm.ics.setSlot(icBase, icIdx, 0, u16(slotIdx))
+                vm.ics.setStateFlags(icBase, icIdx, u16(1), js_bc.IC_FLAG_TRANS)
+                vm.ics.setMonoPtr(icBase, icIdx, u64(afterSid))
+            }
+        }
+    }
+}
+
+pub fn (vm: mut &Vm) icLoadGlobal(icBase: int, icIdx: int): js_val.JsVal {
+    let gOff = vm.h.globalOff
+    let gSid = vm.h.cellShape(gOff)
+    let st = int(vm.ics.getState(icBase, icIdx))
+    if st == 1 && vm.ics.getShape(icBase, icIdx, 0) == gSid {
+        vm.icHits += 1
+        return vm.h.readObjSlot(gOff, int(vm.ics.getSlot(icBase, icIdx, 0)))
+    }
+    vm.icMisses += 1
+    let sym = vm.ics.getKeySym(icBase, icIdx)
+    if gSid >= js_cage.FIRST_USER_SCHEMA {
+        let slotIdx = vm.schemaSlot(gSid, sym)
+        if slotIdx >= 0 {
+            vm.ics.setShape(icBase, icIdx, 0, gSid)
+            vm.ics.setSlot(icBase, icIdx, 0, u16(slotIdx))
+            vm.ics.setStateFlags(icBase, icIdx, u16(1), js_bc.IC_FLAG_GLOBAL)
+            return vm.h.readObjSlot(gOff, slotIdx)
+        }
+    }
+    return vm.h.getProp(gOff, sym)
+}
+
+pub fn (vm: mut &Vm) icStoreGlobal(icBase: int, icIdx: int, val: js_val.JsVal) {
+    let gOff = vm.h.globalOff
+    let gSid = vm.h.cellShape(gOff)
+    let st = int(vm.ics.getState(icBase, icIdx))
+    if st == 1 && vm.ics.getShape(icBase, icIdx, 0) == gSid {
+        vm.icHits += 1
+        vm.h.writeObjSlot(gOff, int(vm.ics.getSlot(icBase, icIdx, 0)), val)
+        return
+    }
+    vm.icMisses += 1
+    let sym = vm.ics.getKeySym(icBase, icIdx)
+    vm.h.setProp(gOff, sym, val)
+    let newSid = vm.h.cellShape(gOff)
+    if newSid >= js_cage.FIRST_USER_SCHEMA {
+        let slotIdx = vm.schemaSlot(newSid, sym)
+        if slotIdx >= 0 {
+            vm.ics.setShape(icBase, icIdx, 0, newSid)
+            vm.ics.setSlot(icBase, icIdx, 0, u16(slotIdx))
+            vm.ics.setStateFlags(icBase, icIdx, u16(1), js_bc.IC_FLAG_GLOBAL)
+        }
+    }
+}
+
+// Element indexing `obj[key]`
+pub fn (vm: mut &Vm) loadElem(objVal: js_val.JsVal, keyVal: js_val.JsVal): js_val.JsVal {
+    if !js_val.isObj(objVal) { return js_val.JS_UNDEF }
+    let objOff = js_val.asObjOff(objVal)
+    let sid = vm.h.cellShape(objOff)
+    if sid == js_cage.SCHEMA_ARRAY && js_val.isInt(keyVal) {
+        return vm.h.arrayGet(objOff, int(js_val.asInt(keyVal)))
+    }
+    let ks = vm.toStringLex(keyVal)
+    let sym = vm.h.internSym(&ks)
+    return vm.getPropSlow(objVal, sym)
+}
+
+pub fn (vm: mut &Vm) storeElem(objVal: js_val.JsVal, keyVal: js_val.JsVal, val: js_val.JsVal) {
+    if !js_val.isObj(objVal) { return }
+    let objOff = js_val.asObjOff(objVal)
+    let sid = vm.h.cellShape(objOff)
+    if sid == js_cage.SCHEMA_ARRAY && js_val.isInt(keyVal) {
+        vm.h.arraySet(objOff, int(js_val.asInt(keyVal)), val)
+        return
+    }
+    let ks = vm.toStringLex(keyVal)
+    let sym = vm.h.internSym(&ks)
+    vm.setPropSlow(objVal, sym, val)
+}
+
+// ---------------------------------------------------------------- Native Function Dispatch
+
+fn (vm: mut &Vm) callNative(natId: u32, winBase: int, argc: int, isNew: bool): js_val.JsVal {
+    let thisVal = vm.stkGet(winBase)
+    if natId == NAT_ARRAY_CTOR {
+        if argc == 1 && js_val.isInt(vm.stkGet(winBase + 1)) {
+            let n = int(js_val.asInt(vm.stkGet(winBase + 1)))
+            let cap = if n > 0 { n } else { 0 }
+            let arrOff = vm.h.newArray(cap, nullPtr(), nullPtr())
+            if n > 0 { vm.h.writeInlineProp(arrOff, 0, js_val.valInt(i32(n))) }
+            return js_val.valObj(arrOff)
+        }
+        let arrOff = vm.h.newArray(argc, nullPtr(), nullPtr())
+        for i in 0..argc { vm.h.arraySet(arrOff, i, vm.stkGet(winBase + 1 + i)) }
+        return js_val.valObj(arrOff)
+    }
+    if natId == NAT_OBJECT_CTOR {
+        let off = vm.h.allocCell(js_cage.SCHEMA_EMPTY, false, nullPtr(), nullPtr())
+        return js_val.valObj(off)
+    }
+    if natId == NAT_OBJECT_DEFINE_PROP {
+        if argc >= 3 {
+            let tgt = vm.stkGet(winBase + 1)
+            let key = vm.stkGet(winBase + 2)
+            let desc = vm.stkGet(winBase + 3)
+            let ks = vm.toStringLex(key)
+            let sym = vm.h.internSym(&ks)
+            let val = vm.getPropSlow(desc, vm.symValue)
+            vm.setPropSlow(tgt, sym, val)
+            return tgt
+        }
+        return js_val.JS_UNDEF
+    }
+    if natId == NAT_ARRAY_PUSH {
+        if js_val.isObj(thisVal) && vm.h.cellShape(js_val.asObjOff(thisVal)) == js_cage.SCHEMA_ARRAY {
+            let arrOff = js_val.asObjOff(thisVal)
+            var n = vm.h.arrayLen(arrOff)
+            for i in 0..argc { n = vm.h.arrayPush(arrOff, vm.stkGet(winBase + 1 + i)) }
+            return js_val.valInt(i32(n))
+        }
+        return js_val.valInt(i32(0))
+    }
+    if natId == NAT_ARRAY_POP {
+        if js_val.isObj(thisVal) && vm.h.cellShape(js_val.asObjOff(thisVal)) == js_cage.SCHEMA_ARRAY {
+            return vm.h.arrayPop(js_val.asObjOff(thisVal))
+        }
+        return js_val.JS_UNDEF
+    }
+    if natId == NAT_FN_CALL {
+        // thisVal is the target function; arg0 = newThis, arg1.. = forwarded args
+        let newThis = if argc >= 1 { vm.stkGet(winBase + 1) } else { js_val.JS_UNDEF }
+        let fwdArgc = if argc >= 1 { argc - 1 } else { 0 }
+        let subBase = winBase + argc + 5
+        vm.stkSet(subBase - 3, thisVal)
+        vm.stkSet(subBase, newThis)
+        for i in 0..fwdArgc { vm.stkSet(subBase + 1 + i, vm.stkGet(winBase + 2 + i)) }
+        vm.setLiveTop(subBase + fwdArgc + 8)
+        return vm.invokeVal(thisVal, subBase, fwdArgc, false)
+    }
+    if natId == NAT_FN_APPLY {
+        let newThis = if argc >= 1 { vm.stkGet(winBase + 1) } else { js_val.JS_UNDEF }
+        let subBase = winBase + argc + 5
+        vm.stkSet(subBase - 3, thisVal)
+        vm.stkSet(subBase, newThis)
+        var fwdArgc = 0
+        if argc >= 2 {
+            let argArr = vm.stkGet(winBase + 2)
+            if js_val.isObj(argArr) && vm.h.cellShape(js_val.asObjOff(argArr)) == js_cage.SCHEMA_ARRAY {
+                let ao = js_val.asObjOff(argArr)
+                fwdArgc = vm.h.arrayLen(ao)
+                for i in 0..fwdArgc { vm.stkSet(subBase + 1 + i, vm.h.arrayGet(ao, i)) }
+            }
+        }
+        vm.setLiveTop(subBase + fwdArgc + 8)
+        return vm.invokeVal(thisVal, subBase, fwdArgc, false)
+    }
+    if natId == NAT_ERROR_CTOR {
+        let errOff = vm.h.allocCell(js_cage.SCHEMA_EMPTY, false, nullPtr(), nullPtr())
+        if argc >= 1 {
+            vm.h.setProp(errOff, vm.symMessage, vm.toStringVal(vm.stkGet(winBase + 1)))
+        }
+        let _unused = isNew
+        return js_val.valObj(errOff)
+    }
+    if natId == NAT_PRINT || natId == NAT_ALERT {
+        var line = ""
+        for i in 0..argc {
+            if i > 0 { line += " " }
+            line += vm.toStringLex(vm.stkGet(winBase + 1 + i))
+        }
+        append(mut &vm.logs, line.clone())
+        if !vm.quietPrint { println(line) }
+        return js_val.JS_UNDEF
+    }
+    if natId == NAT_NOW_MS {
+        return js_val.valFloat(float(time.monotonicNs()) / 1000000.0f)
+    }
+    if natId == NAT_MATH_FLOOR {
+        if argc < 1 { return js_val.JS_NAN }
+        return js_val.valNum(vm.toNumber(vm.stkGet(winBase + 1)).floor())
+    }
+    if natId == NAT_MATH_ABS {
+        if argc < 1 { return js_val.JS_NAN }
+        let v = vm.stkGet(winBase + 1)
+        if js_val.isInt(v) {
+            let iv = int(js_val.asInt(v))
+            return if iv < 0 { js_val.valNum(float(-iv)) } else { v }
+        }
+        return js_val.valNum(vm.toNumber(v).abs())
+    }
+    if natId == NAT_MATH_SQRT {
+        if argc < 1 { return js_val.JS_NAN }
+        return js_val.valNum(vm.toNumber(vm.stkGet(winBase + 1)).sqrt())
+    }
+    if natId == NAT_MATH_MIN {
+        if argc == 0 { return js_val.valFloat(1.0f / 0.0f) }
+        var best = vm.toNumber(vm.stkGet(winBase + 1))
+        for i in 1..argc {
+            let cur = vm.toNumber(vm.stkGet(winBase + 1 + i))
+            if cur != cur { return js_val.JS_NAN }
+            if cur < best { best = cur }
+        }
+        return js_val.valNum(best)
+    }
+    if natId == NAT_MATH_MAX {
+        if argc == 0 { return js_val.valFloat(-1.0f / 0.0f) }
+        var best = vm.toNumber(vm.stkGet(winBase + 1))
+        for i in 1..argc {
+            let cur = vm.toNumber(vm.stkGet(winBase + 1 + i))
+            if cur != cur { return js_val.JS_NAN }
+            if cur > best { best = cur }
+        }
+        return js_val.valNum(best)
+    }
+    if natId == NAT_OBJ_TO_STR {
+        return vm.h.newStrInterned("[object Object]")
+    }
+    return js_val.JS_UNDEF
+}
+
+// ---------------------------------------------------------------- Tier-0 Accumulator Interpreter
+
+fn (vm: mut &Vm) invokeVal(calleeVal: js_val.JsVal, winBase: int, argc: int, isNew: bool): js_val.JsVal {
+    if !js_val.isObj(calleeVal) {
+        vm.hasException = true
+        vm.excVal = vm.h.newStr("TypeError: value is not a function")
+        return js_val.JS_UNDEF
+    }
+    let off = js_val.asObjOff(calleeVal)
+    let sid = vm.h.cellShape(off)
+    if sid == js_cage.SCHEMA_NATIVE_FN {
+        return vm.callNative(vm.h.cellAuxRaw(off), winBase, argc, isNew)
+    }
+    if sid == js_cage.SCHEMA_CLOSURE {
+        let fnId = int(vm.h.cellAuxRaw(off))
+        if isNew {
+            let ctorSid = vm.functions[fnId].ctorSchemaId
+            let cap7 = vm.functions[fnId].ctorCap7
+            let instOff = vm.h.allocCell(ctorSid, cap7, nullPtr(), nullPtr())
+            vm.stkSet(winBase, js_val.valObj(instOff))
+        }
+        let arity = int(vm.functions[fnId].arity)
+        for k in argc..arity { vm.stkSet(winBase + 1 + k, js_val.JS_UNDEF) }
+        let res = vm.runTier0(fnId, winBase)
+        if isNew && !vm.hasException {
+            if js_val.isObj(res) { return res }
+            return vm.stkGet(winBase)
+        }
+        return res
+    }
+    vm.hasException = true
+    vm.excVal = vm.h.newStr("TypeError: object is not a function")
+    return js_val.JS_UNDEF
+}
+
+// Unwind flat ExceptionRange side-table when OP_THROW fires
+fn (vm: mut &Vm) unwindException(frames: mut &[]T0Frame, fnId: mut &int, base: mut &int, ip: mut &int, acc: mut &js_val.JsVal): bool {
+    let exc = vm.excVal
+    while true {
+        let throwPc = u32(ip - 1)
+        var ei = len(vm.functions[fnId].excTable) - 1
+        while ei >= 0 {
+            let r = vm.functions[fnId].excTable[ei]
+            if throwPc >= r.startBcPc && throwPc < r.endBcPc {
+                vm.hasException = false
+                if r.catchReg != u16(0xFFFF) {
+                    vm.stkSet(base + int(r.catchReg), exc)
+                }
+                acc = exc
+                ip = int(r.handlerBcPc)
+                return true
+            }
+            ei -= 1
+        }
+        if len(frames) == 0 { return false }
+        let prev = pop(frames)
+        fnId = prev.fnId
+        base = prev.base
+        ip = prev.ip
+    }
+    return false
+}
+
+// Iterative Tier-0 Accumulator + Overlapping Register Window Interpreter
+pub fn (vm: mut &Vm) runTier0(entryFnId: int, entryBase: int): js_val.JsVal {
+    var frames: []T0Frame = withCapacity(64)
+    var fnId = entryFnId
+    var base = entryBase
+    var ip = 0
+    var acc: js_val.JsVal = js_val.JS_UNDEF
+
+    vm.functions[fnId].hotness += u32(1)
+    vm.setLiveTop(base + int(vm.functions[fnId].frameSize) + 8)
+
+    while true {
+        let w = vm.functions[fnId].code[ip]
+        ip += 1
+        let op = js_bc.opOf(w)
+
+        // ---- Most frequent fast-path ops first ----
+        if op == js_bc.OP_LDAR {
+            acc = vm.stkGet(base + js_bc.regA(w))
+            continue
+        }
+        if op == js_bc.OP_STAR {
+            vm.stkSet(base + js_bc.regA(w), acc)
+            continue
+        }
+        if op == js_bc.OP_LDA_SMI {
+            acc = js_val.valInt(i32(js_bc.immSBx(w)))
+            continue
+        }
+        if op == js_bc.OP_LD_THIS_PROP_IC {
+            acc = vm.icLoadProp(vm.stkGet(base), vm.functions[fnId].icBaseOff, js_bc.immBx(w))
+            continue
+        }
+        if op == js_bc.OP_ST_THIS_PROP_IC {
+            vm.icStoreProp(vm.stkGet(base), vm.functions[fnId].icBaseOff, js_bc.immBx(w), acc)
+            continue
+        }
+        if op == js_bc.OP_LD_PROP_IC {
+            acc = vm.icLoadProp(vm.stkGet(base + js_bc.regA(w)), vm.functions[fnId].icBaseOff, js_bc.immBx(w))
+            continue
+        }
+        if op == js_bc.OP_ST_PROP_IC {
+            vm.icStoreProp(vm.stkGet(base + js_bc.regA(w)), vm.functions[fnId].icBaseOff, js_bc.immBx(w), acc)
+            continue
+        }
+        if op == js_bc.OP_LD_GLOBAL_IC {
+            acc = vm.icLoadGlobal(vm.functions[fnId].icBaseOff, js_bc.immBx(w))
+            continue
+        }
+        if op == js_bc.OP_ST_GLOBAL_IC {
+            vm.icStoreGlobal(vm.functions[fnId].icBaseOff, js_bc.immBx(w), acc)
+            continue
+        }
+        if op == js_bc.OP_MOV {
+            vm.stkSet(base + js_bc.regA(w), vm.stkGet(base + js_bc.regB(w)))
+            continue
+        }
+        if op == js_bc.OP_LDA_CONST {
+            acc = vm.functions[fnId].consts[js_bc.immBx(w)]
+            continue
+        }
+        if op == js_bc.OP_LDA_SPEC {
+            acc = js_val.TAG_SPECIAL | u64(js_bc.regA(w))
+            continue
+        }
+
+        // ---- Fused Comparisons & Jumps ----
+        if op == js_bc.OP_JMP {
+            ip += js_bc.immSBx(w)
+            continue
+        }
+        if op == js_bc.OP_JMP_FALSE {
+            if !vm.h.isTruthy(acc) { ip += js_bc.immSBx(w) }
+            continue
+        }
+        if op == js_bc.OP_JMP_TRUE {
+            if vm.h.isTruthy(acc) { ip += js_bc.immSBx(w) }
+            continue
+        }
+        if op == js_bc.OP_JMP_LT_SMI {
+            let imm = i32(js_bc.regA(w))
+            let cond = if js_val.isInt(acc) { js_val.asInt(acc) < imm } else { vm.toNumber(acc) < float(imm) }
+            if !cond { ip += js_bc.immSBx(w) }
+            continue
+        }
+        if op == js_bc.OP_JMP_LT_R {
+            let lhs = vm.stkGet(base + js_bc.regA(w))
+            if !vm.opLt(lhs, acc) { ip += js_bc.immSBx(w) }
+            continue
+        }
+        if op == js_bc.OP_JMP_LE_R {
+            let lhs = vm.stkGet(base + js_bc.regA(w))
+            if !vm.opLe(lhs, acc) { ip += js_bc.immSBx(w) }
+            continue
+        }
+        if op == js_bc.OP_JMP_GT_R {
+            let lhs = vm.stkGet(base + js_bc.regA(w))
+            if !vm.opLt(acc, lhs) { ip += js_bc.immSBx(w) }
+            continue
+        }
+        if op == js_bc.OP_JMP_GE_R {
+            let lhs = vm.stkGet(base + js_bc.regA(w))
+            if !vm.opLe(acc, lhs) { ip += js_bc.immSBx(w) }
+            continue
+        }
+        if op == js_bc.OP_JMP_EQ_R {
+            let lhs = vm.stkGet(base + js_bc.regA(w))
+            if !vm.opEqLoose(lhs, acc) { ip += js_bc.immSBx(w) }
+            continue
+        }
+        if op == js_bc.OP_JMP_NE_R {
+            let lhs = vm.stkGet(base + js_bc.regA(w))
+            if vm.opEqLoose(lhs, acc) { ip += js_bc.immSBx(w) }
+            continue
+        }
+        if op == js_bc.OP_JMP_EQ_SMI {
+            let imm = js_val.valInt(i32(js_bc.regA(w)))
+            if acc == imm { ip += js_bc.immSBx(w) }
+            continue
+        }
+        if op == js_bc.OP_INC_LT_LOOP {
+            let rIdx = base + js_bc.regA(w)
+            let rLim = base + js_bc.regB(w)
+            let iv = vm.stkGet(rIdx)
+            let lv = vm.stkGet(rLim)
+            if js_val.isInt(iv) && js_val.isInt(lv) {
+                let nxt = int(js_val.asInt(iv)) + 1
+                let nv = js_val.valInt(i32(nxt))
+                vm.stkSet(rIdx, nv)
+                acc = nv
+                if nxt < int(js_val.asInt(lv)) { ip -= js_bc.regC(w) + 1 }
+            } else {
+                let nv = vm.opAdd(iv, js_val.valInt(i32(1)))
+                vm.stkSet(rIdx, nv)
+                acc = nv
+                if vm.opLt(nv, lv) { ip -= js_bc.regC(w) + 1 }
+            }
+            continue
+        }
+
+        // ---- Calls & Return (Overlapping Zero-Copy Windows!) ----
+        if op == js_bc.OP_RET {
+            if len(frames) == 0 { return acc }
+            let prev = pop(mut &frames)
+            if prev.isCtor && !js_val.isObj(acc) {
+                acc = vm.stkGet(prev.ctorObjSlot)
+            }
+            fnId = prev.fnId
+            base = prev.base
+            ip = prev.ip
+            vm.setLiveTop(base + int(vm.functions[fnId].frameSize) + 8)
+            continue
+        }
+        if op == js_bc.OP_CALL_DIRECT {
+            let winW = js_bc.regA(w)
+            let targetFn = js_bc.immBx(w)
+            append(mut &frames, T0Frame{fnId: fnId, base: base, ip: ip, isCtor: false, ctorObjSlot: 0})
+            fnId = targetFn
+            base = base + winW
+            ip = 0
+            vm.functions[fnId].hotness += u32(1)
+            vm.setLiveTop(base + int(vm.functions[fnId].frameSize) + 8)
+            continue
+        }
+        if op == js_bc.OP_CALL_METH_IC {
+            let winW = js_bc.regA(w)
+            let icIdx = js_bc.immBx(w)
+            let icBase = vm.functions[fnId].icBaseOff
+            let flags = vm.ics.getFlags(icBase, icIdx)
+            let argc = int(flags >> 8)
+            let newBase = base + winW
+            let recvVal = vm.stkGet(newBase)
+
+            var resolved = false
+            var targetSlot: u16 = u16(0)
+            if js_val.isObj(recvVal) {
+                let rSid = vm.h.cellShape(js_val.asObjOff(recvVal))
+                let st = int(vm.ics.getState(icBase, icIdx))
+                if st >= 1 && st <= 8 {
+                    if vm.ics.getShape(icBase, icIdx, 0) == rSid {
+                        targetSlot = vm.ics.getSlot(icBase, icIdx, 0); resolved = true; vm.icHits += 1
+                    } else {
+                        for lane in 1..st {
+                            if vm.ics.getShape(icBase, icIdx, lane) == rSid {
+                                targetSlot = vm.ics.getSlot(icBase, icIdx, lane); resolved = true; vm.icHits += 1; break
+                            }
+                        }
+                    }
+                }
+                if !resolved {
+                    vm.icMisses += 1
+                    let sym = vm.ics.getKeySym(icBase, icIdx)
+                    let mVal = vm.getPropSlow(recvVal, sym)
+                    if js_val.isObj(mVal) {
+                        let mOff = js_val.asObjOff(mVal)
+                        let mSid = vm.h.cellShape(mOff)
+                        if mSid == js_cage.SCHEMA_CLOSURE {
+                            let mFnId = vm.h.cellAuxRaw(mOff)
+                            if mFnId < u32(0x8000) && rSid != js_cage.SCHEMA_DICT {
+                                targetSlot = u16(mFnId); resolved = true
+                                if st < 8 {
+                                    vm.ics.setShape(icBase, icIdx, st, rSid)
+                                    vm.ics.setSlot(icBase, icIdx, st, targetSlot)
+                                    vm.ics.setStateFlags(icBase, icIdx, u16(st + 1), flags)
+                                } else {
+                                    vm.ics.setStateFlags(icBase, icIdx, u16(9), flags)
+                                }
+                            }
+                        } else if mSid == js_cage.SCHEMA_NATIVE_FN {
+                            let natId = vm.h.cellAuxRaw(mOff)
+                            targetSlot = u16(0x8000) | u16(natId); resolved = true
+                            if st < 8 && rSid != js_cage.SCHEMA_DICT {
+                                vm.ics.setShape(icBase, icIdx, st, rSid)
+                                vm.ics.setSlot(icBase, icIdx, st, targetSlot)
+                                vm.ics.setStateFlags(icBase, icIdx, u16(st + 1), flags)
+                            }
+                        }
+                    }
+                    if !resolved {
+                        vm.stkSet(newBase - 3, mVal)
+                        vm.setLiveTop(newBase + argc + 8)
+                        acc = vm.invokeVal(mVal, newBase, argc, false)
+                        vm.setLiveTop(base + int(vm.functions[fnId].frameSize) + 8)
+                        if vm.hasException {
+                            if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+                        }
+                        continue
+                    }
+                }
+            } else {
+                vm.hasException = true
+                vm.excVal = vm.h.newStr("TypeError: method call on non-object")
+                if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+                continue
+            }
+
+            if (targetSlot & u16(0x8000)) != u16(0) {
+                let natId = u32(targetSlot & u16(0x7FFF))
+                vm.setLiveTop(newBase + argc + 8)
+                acc = vm.callNative(natId, newBase, argc, false)
+                vm.setLiveTop(base + int(vm.functions[fnId].frameSize) + 8)
+                if vm.hasException {
+                    if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+                }
+                continue
+            }
+            let targetFn = int(targetSlot)
+            let arity = int(vm.functions[targetFn].arity)
+            for k in argc..arity { vm.stkSet(newBase + 1 + k, js_val.JS_UNDEF) }
+            append(mut &frames, T0Frame{fnId: fnId, base: base, ip: ip, isCtor: false, ctorObjSlot: 0})
+            fnId = targetFn
+            base = newBase
+            ip = 0
+            vm.functions[fnId].hotness += u32(1)
+            vm.setLiveTop(base + int(vm.functions[fnId].frameSize) + 8)
+            continue
+        }
+        if op == js_bc.OP_CALL || op == js_bc.OP_NEW_CALL {
+            let isNew = op == js_bc.OP_NEW_CALL
+            let winW = js_bc.regA(w)
+            let argc = js_bc.regB(w)
+            let newBase = base + winW
+            let calVal = vm.stkGet(newBase - 3)
+            if js_val.isObj(calVal) {
+                let cOff = js_val.asObjOff(calVal)
+                let cSid = vm.h.cellShape(cOff)
+                if cSid == js_cage.SCHEMA_CLOSURE {
+                    let targetFn = int(vm.h.cellAuxRaw(cOff))
+                    if isNew {
+                        vm.setLiveTop(newBase + argc + 8)
+                        let ctorSid = vm.functions[targetFn].ctorSchemaId
+                        let cap7 = vm.functions[targetFn].ctorCap7
+                        let instOff = vm.h.allocCell(ctorSid, cap7, nullPtr(), nullPtr())
+                        vm.stkSet(newBase, js_val.valObj(instOff))
+                    }
+                    let arity = int(vm.functions[targetFn].arity)
+                    for k in argc..arity { vm.stkSet(newBase + 1 + k, js_val.JS_UNDEF) }
+                    append(mut &frames, T0Frame{fnId: fnId, base: base, ip: ip, isCtor: isNew, ctorObjSlot: newBase})
+                    fnId = targetFn
+                    base = newBase
+                    ip = 0
+                    vm.functions[fnId].hotness += u32(1)
+                    vm.setLiveTop(base + int(vm.functions[fnId].frameSize) + 8)
+                    continue
+                } else if cSid == js_cage.SCHEMA_NATIVE_FN {
+                    vm.setLiveTop(newBase + argc + 8)
+                    acc = vm.callNative(vm.h.cellAuxRaw(cOff), newBase, argc, isNew)
+                    vm.setLiveTop(base + int(vm.functions[fnId].frameSize) + 8)
+                    if vm.hasException {
+                        if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+                    }
+                    continue
+                }
+            }
+            vm.hasException = true
+            vm.excVal = vm.h.newStr("TypeError: callee is not a function")
+            if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+            continue
+        }
+
+        // ---- Arithmetic & Bitwise ----
+        if op == js_bc.OP_ADD_SMI {
+            let imm = js_bc.immSBx(w)
+            if js_val.isInt(acc) {
+                let s = int(js_val.asInt(acc)) + imm
+                if s >= -2147483648 && s <= 2147483647 { acc = js_val.valInt(i32(s)) } else { acc = js_val.valFloat(float(s)) }
+            } else {
+                acc = vm.opAdd(acc, js_val.valInt(i32(imm)))
+            }
+            continue
+        }
+        if op == js_bc.OP_SUB_SMI {
+            let imm = js_bc.immSBx(w)
+            if js_val.isInt(acc) {
+                let d = int(js_val.asInt(acc)) - imm
+                if d >= -2147483648 && d <= 2147483647 { acc = js_val.valInt(i32(d)) } else { acc = js_val.valFloat(float(d)) }
+            } else {
+                acc = vm.opSub(acc, js_val.valInt(i32(imm)))
+            }
+            continue
+        }
+        if op == js_bc.OP_ADD_R {
+            acc = vm.opAdd(vm.stkGet(base + js_bc.regA(w)), acc); continue
+        }
+        if op == js_bc.OP_SUB_R {
+            acc = vm.opSub(vm.stkGet(base + js_bc.regA(w)), acc); continue
+        }
+        if op == js_bc.OP_MUL_R {
+            acc = vm.opMul(vm.stkGet(base + js_bc.regA(w)), acc); continue
+        }
+        if op == js_bc.OP_DIV_R {
+            acc = vm.opDiv(vm.stkGet(base + js_bc.regA(w)), acc); continue
+        }
+        if op == js_bc.OP_MOD_R {
+            acc = vm.opMod(vm.stkGet(base + js_bc.regA(w)), acc); continue
+        }
+        if op == js_bc.OP_NEG {
+            if js_val.isInt(acc) {
+                let iv = int(js_val.asInt(acc))
+                if iv != 0 && iv != -2147483648 { acc = js_val.valInt(i32(-iv)) } else { acc = js_val.valFloat(-float(iv)) }
+            } else {
+                acc = js_val.valNum(-vm.toNumber(acc))
+            }
+            continue
+        }
+        if op == js_bc.OP_INC_R {
+            let slot = base + js_bc.regA(w)
+            let v = vm.stkGet(slot)
+            let nv = if js_val.isInt(v) && js_val.asInt(v) < i32(2147483647) { js_val.valInt(js_val.asInt(v) + i32(1)) } else { vm.opAdd(v, js_val.valInt(i32(1))) }
+            vm.stkSet(slot, nv); acc = nv; continue
+        }
+        if op == js_bc.OP_DEC_R {
+            let slot = base + js_bc.regA(w)
+            let v = vm.stkGet(slot)
+            let nv = if js_val.isInt(v) && js_val.asInt(v) > i32(-2147483648) { js_val.valInt(js_val.asInt(v) - i32(1)) } else { vm.opSub(v, js_val.valInt(i32(1))) }
+            vm.stkSet(slot, nv); acc = nv; continue
+        }
+        if op == js_bc.OP_BIT_AND {
+            acc = js_val.valInt(vm.toInt32(vm.stkGet(base + js_bc.regA(w))) & vm.toInt32(acc)); continue
+        }
+        if op == js_bc.OP_BIT_OR {
+            acc = js_val.valInt(vm.toInt32(vm.stkGet(base + js_bc.regA(w))) | vm.toInt32(acc)); continue
+        }
+        if op == js_bc.OP_BIT_XOR {
+            acc = js_val.valInt(vm.toInt32(vm.stkGet(base + js_bc.regA(w))) ^ vm.toInt32(acc)); continue
+        }
+        if op == js_bc.OP_BIT_NOT {
+            acc = js_val.valInt(~vm.toInt32(acc)); continue
+        }
+        if op == js_bc.OP_SHL_R {
+            let sh = int(vm.toUint32(acc) & u32(31))
+            let lv = vm.toUint32(vm.stkGet(base + js_bc.regA(w)))
+            acc = js_val.valInt(js_val.u32BitsToI32(lv << sh)); continue
+        }
+        if op == js_bc.OP_SHR_R {
+            let sh = int(vm.toUint32(acc) & u32(31))
+            let lv = vm.toInt32(vm.stkGet(base + js_bc.regA(w)))
+            acc = js_val.valInt(lv >> sh); continue
+        }
+        if op == js_bc.OP_USHR_R {
+            let sh = int(vm.toUint32(acc) & u32(31))
+            let lv = vm.toUint32(vm.stkGet(base + js_bc.regA(w))) >> sh
+            acc = if lv <= u32(2147483647) { js_val.valInt(i32(int(lv))) } else { js_val.valFloat(float(lv)) }
+            continue
+        }
+
+        // ---- Comparisons & Unary ----
+        if op == js_bc.OP_EQ_STRICT {
+            acc = js_val.valBool(vm.opEqStrict(vm.stkGet(base + js_bc.regA(w)), acc)); continue
+        }
+        if op == js_bc.OP_NE_STRICT {
+            acc = js_val.valBool(!vm.opEqStrict(vm.stkGet(base + js_bc.regA(w)), acc)); continue
+        }
+        if op == js_bc.OP_EQ_LOOSE {
+            acc = js_val.valBool(vm.opEqLoose(vm.stkGet(base + js_bc.regA(w)), acc)); continue
+        }
+        if op == js_bc.OP_NE_LOOSE {
+            acc = js_val.valBool(!vm.opEqLoose(vm.stkGet(base + js_bc.regA(w)), acc)); continue
+        }
+        if op == js_bc.OP_LT_R {
+            acc = js_val.valBool(vm.opLt(vm.stkGet(base + js_bc.regA(w)), acc)); continue
+        }
+        if op == js_bc.OP_LE_R {
+            acc = js_val.valBool(vm.opLe(vm.stkGet(base + js_bc.regA(w)), acc)); continue
+        }
+        if op == js_bc.OP_GT_R {
+            acc = js_val.valBool(vm.opLt(acc, vm.stkGet(base + js_bc.regA(w)))); continue
+        }
+        if op == js_bc.OP_GE_R {
+            acc = js_val.valBool(vm.opLe(acc, vm.stkGet(base + js_bc.regA(w)))); continue
+        }
+        if op == js_bc.OP_NOT {
+            acc = js_val.valBool(!vm.h.isTruthy(acc)); continue
+        }
+        if op == js_bc.OP_TYPEOF {
+            acc = vm.opTypeof(acc); continue
+        }
+
+        // ---- Objects, Arrays, Elements ----
+        if op == js_bc.OP_NEW_OBJ {
+            let cap7 = js_bc.regA(w) != 0
+            let sid = u32(js_bc.immBx(w))
+            let off = vm.h.allocCell(sid, cap7, nullPtr(), nullPtr())
+            acc = js_val.valObj(off)
+            continue
+        }
+        if op == js_bc.OP_NEW_ARR {
+            let startR = js_bc.regA(w)
+            let cnt = js_bc.regB(w)
+            let arrOff = vm.h.newArray(cnt, nullPtr(), nullPtr())
+            for i in 0..cnt {
+                let ev = vm.stkGet(base + startR + i)
+                if ev != js_val.JS_HOLE { vm.h.arraySet(arrOff, i, ev) }
+                else { vm.h.writeInlineProp(arrOff, 0, js_val.valInt(i32(i + 1))) }
+            }
+            acc = js_val.valObj(arrOff)
+            continue
+        }
+        if op == js_bc.OP_LD_ELEM {
+            acc = vm.loadElem(vm.stkGet(base + js_bc.regA(w)), acc); continue
+        }
+        if op == js_bc.OP_ST_ELEM {
+            vm.storeElem(vm.stkGet(base + js_bc.regA(w)), vm.stkGet(base + js_bc.regB(w)), acc); continue
+        }
+        if op == js_bc.OP_DEL_PROP {
+            let objV = vm.stkGet(base + js_bc.regA(w))
+            if js_val.isObj(objV) {
+                let sym = vm.ics.getKeySym(vm.functions[fnId].icBaseOff, js_bc.immBx(w))
+                acc = js_val.valBool(vm.h.deleteProp(js_val.asObjOff(objV), sym))
+            } else {
+                acc = js_val.JS_TRUE
+            }
+            continue
+        }
+        if op == js_bc.OP_LD_PROP_ADD {
+            let pv = vm.icLoadProp(vm.stkGet(base + js_bc.regA(w)), vm.functions[fnId].icBaseOff, js_bc.immBx(w))
+            acc = vm.opAdd(acc, pv)
+            continue
+        }
+
+        // ---- Lexical Env & Closures ----
+        if op == js_bc.OP_NEW_ENV {
+            let dstR = js_bc.regA(w)
+            let slots = js_bc.regB(w)
+            let parR = js_bc.regC(w)
+            let parVal = if parR == 255 { js_val.JS_NULL } else { vm.stkGet(base + parR) }
+            let envOff = vm.h.newEnv(slots, parVal, nullPtr(), nullPtr())
+            vm.stkSet(base + dstR, js_val.valObj(envOff))
+            continue
+        }
+        if op == js_bc.OP_LD_CALLEE_ENV {
+            let calV = vm.stkGet(base - 3)
+            let envV = if js_val.isObj(calV) { vm.h.readInlineProp(js_val.asObjOff(calV), 0) } else { js_val.JS_NULL }
+            vm.stkSet(base + js_bc.regA(w), envV)
+            continue
+        }
+        if op == js_bc.OP_LD_UPVAL {
+            let envV = vm.stkGet(base + js_bc.regA(w))
+            if js_val.isObj(envV) {
+                acc = vm.h.envGet(js_val.asObjOff(envV), js_bc.regB(w), js_bc.regC(w))
+            } else {
+                acc = js_val.JS_UNDEF
+            }
+            continue
+        }
+        if op == js_bc.OP_ST_UPVAL {
+            let envV = vm.stkGet(base + js_bc.regA(w))
+            if js_val.isObj(envV) {
+                vm.h.envSet(js_val.asObjOff(envV), js_bc.regB(w), js_bc.regC(w), acc)
+            }
+            continue
+        }
+        if op == js_bc.OP_MAKE_CLOSURE {
+            let envR = js_bc.regA(w)
+            let cFnId = u32(js_bc.immBx(w))
+            let envV = if envR == 255 { js_val.JS_NULL } else { vm.stkGet(base + envR) }
+            let cOff = vm.h.newClosure(cFnId, envV, vm.functions[int(cFnId)].codePtrGeneric, nullPtr(), nullPtr())
+            acc = js_val.valObj(cOff)
+            continue
+        }
+
+        // ---- Exceptions ----
+        if op == js_bc.OP_THROW {
+            vm.hasException = true
+            vm.excVal = acc
+            if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) {
+                return js_val.JS_UNDEF
+            }
+            continue
+        }
+        if op == js_bc.OP_NOP { continue }
+
+        panic("js_vm: unhandled opcode " + js_bc.opName(op))
+    }
+    return acc
+}
+
+// ---------------------------------------------------------------- Public Script Evaluation Entry
+
+pub fn (vm: mut &Vm) eval(src: &str): Result[js_val.JsVal, str] {
+    let prevFnCount = len(vm.functions)
+    var entryFnId: u32 = u32(0)
+    var hoisted: []js_compile.HoistedFn = []
+    match js_compile.compileScript(src, mut &vm.h, mut &vm.ics, mut &vm.functions) {
+        Ok(out) {
+            entryFnId = out.entryFnId
+            hoisted = out.hoistedFns
+        }
+        Err(msg) { return Err(msg) }
+    }
+    // Pin all new function prototypes so Major GC keeps them alive
+    for i in prevFnCount..len(vm.functions) {
+        if vm.functions[i].protoObjOff != u32(0) {
+            append(mut &vm.h.extraRoots, js_val.valObj(vm.functions[i].protoObjOff))
+        }
+    }
+    // Hoist top-level function declarations onto global object before running script!
+    for i in 0..len(hoisted) {
+        let hf = hoisted[i]
+        let cOff = vm.h.newClosure(hf.fnId, js_val.JS_NULL, vm.functions[int(hf.fnId)].codePtrGeneric, nullPtr(), nullPtr())
+        vm.h.setProp(vm.h.globalOff, hf.sym, js_val.valObj(cOff))
+    }
+    vm.hasException = false
+    vm.excVal = js_val.JS_UNDEF
+    // Root frame starts at slot 3 so r[-3..-1] are valid indices!
+    vm.stkSet(0, js_val.JS_UNDEF)
+    vm.stkSet(1, js_val.JS_UNDEF)
+    vm.stkSet(2, js_val.JS_UNDEF)
+    vm.stkSet(3, js_val.valObj(vm.h.globalOff))
+    let res = vm.runTier0(int(entryFnId), 3)
+    vm.setLiveTop(0)
+    if vm.hasException {
+        return Err("Uncaught: " + vm.toStringLex(vm.excVal))
+    }
+    return Ok(res)
+}

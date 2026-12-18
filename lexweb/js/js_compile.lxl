@@ -1,0 +1,1663 @@
+// js_compile: Single-pass JS Lexer + Recursive-Descent Compiler targeting LexJS v3
+// 32-Bit Accumulator Bytecode ISA (`js_bc`) with:
+//   - Destination-driven hardware Accumulator (`ACC` = rax) lowering
+//   - Overlapping Zero-Copy Register Windows (`r[W-3]=callee, r[W+0]=this, r[W+1..]=args`)
+//   - Escape-analyzed stack locals (heap Env only when captured by inner closures)
+//   - Fused superinstructions (JMP_LT_SMI, JMP_LT_R, JMP_EQ_SMI, INC_LT_LOOP, LD_PROP_ADD)
+//   - Flat ExceptionRange side-table for zero-cost try/catch/finally
+
+import "collections"
+import "math"
+import "strings"
+import "./js_val"
+import "./js_cage"
+import "./js_bc"
+
+// ---------------------------------------------------------------- Token Kinds
+
+const TK_EOF: byte = 0; const TK_IDENT: byte = 1; const TK_NUM: byte = 2; const TK_STR: byte = 3
+const TK_LPAREN: byte = 10; const TK_RPAREN: byte = 11; const TK_LBRACE: byte = 12; const TK_RBRACE: byte = 13
+const TK_LBRACK: byte = 14; const TK_RBRACK: byte = 15; const TK_SEMI: byte = 16; const TK_COMMA: byte = 17
+const TK_DOT: byte = 18; const TK_COLON: byte = 20; const TK_QUESTION: byte = 21; const TK_ARROW: byte = 24
+
+const TK_PLUS: byte = 25; const TK_MINUS: byte = 26; const TK_STAR: byte = 27; const TK_SLASH: byte = 28
+const TK_PERCENT: byte = 29; const TK_INC: byte = 31; const TK_DEC: byte = 32
+const TK_BANG: byte = 33; const TK_TILDE: byte = 34; const TK_AMP: byte = 35; const TK_PIPE: byte = 36
+const TK_CARET: byte = 37; const TK_SHL: byte = 38; const TK_SHR: byte = 39; const TK_USHR: byte = 40
+const TK_AND: byte = 41; const TK_OR: byte = 42; const TK_EQ: byte = 43; const TK_NEQ: byte = 44
+const TK_SEQ: byte = 45; const TK_SNEQ: byte = 46; const TK_LT: byte = 47; const TK_LE: byte = 48
+const TK_GT: byte = 49; const TK_GE: byte = 50
+
+const TK_ASSIGN: byte = 51; const TK_PLUS_EQ: byte = 52; const TK_MINUS_EQ: byte = 53; const TK_STAR_EQ: byte = 54
+const TK_SLASH_EQ: byte = 55; const TK_PERCENT_EQ: byte = 56; const TK_SHL_EQ: byte = 58; const TK_SHR_EQ: byte = 59
+const TK_USHR_EQ: byte = 60; const TK_AMP_EQ: byte = 61; const TK_PIPE_EQ: byte = 62; const TK_CARET_EQ: byte = 63
+
+const TK_VAR: byte = 70; const TK_LET: byte = 71; const TK_CONST: byte = 72; const TK_FUNCTION: byte = 73
+const TK_RETURN: byte = 74; const TK_IF: byte = 75; const TK_ELSE: byte = 76; const TK_WHILE: byte = 77
+const TK_DO: byte = 78; const TK_FOR: byte = 79; const TK_IN: byte = 80; const TK_BREAK: byte = 81
+const TK_CONTINUE: byte = 82; const TK_SWITCH: byte = 83; const TK_CASE: byte = 84; const TK_DEFAULT: byte = 85
+const TK_TRY: byte = 86; const TK_CATCH: byte = 87; const TK_FINALLY: byte = 88; const TK_THROW: byte = 89
+const TK_NEW: byte = 90; const TK_DELETE: byte = 91; const TK_TYPEOF: byte = 92; const TK_VOID: byte = 93
+const TK_INSTANCEOF: byte = 94; const TK_THIS: byte = 95; const TK_TRUE: byte = 99; const TK_FALSE: byte = 100
+const TK_NULL: byte = 101
+
+type Token = value record {
+    kind: byte
+    start: int
+    length: int
+    line: int
+    hadNewline: bool
+}
+
+type LocalVar = value record {
+    name: str
+    reg: int          // Frame slot index (1..arity for params, arity+1.. for locals)
+    depth: int
+    captured: bool
+    envSlot: int
+}
+
+type LoopCtx = record {
+    isSwitch: bool
+    continuePc: int
+    breakJmps: []int
+    continueJmps: []int
+}
+
+// LValue descriptor for assignments & compound updates
+const LV_NONE: byte = 0; const LV_LOCAL: byte = 1; const LV_UPVAL: byte = 2
+const LV_GLOBAL: byte = 3; const LV_PROP: byte = 4; const LV_THIS_PROP: byte = 5; const LV_ELEM: byte = 6
+
+type LVal = value record {
+    kind: byte
+    reg: int       // local reg, or objReg for PROP/ELEM, or env depth for UPVAL
+    slot: int      // envSlot for UPVAL, or keyReg for ELEM
+    sym: u32       // symId for GLOBAL/PROP/THIS_PROP
+}
+
+type PendingIc = value record {
+    keySym: u32
+    flags: u16
+}
+
+pub type HoistedFn = value record {
+    pub sym: u32
+    pub fnId: u32
+}
+
+type FnBuild = record {
+    fnId: u32
+    name: str
+    nameSym: u32
+    arity: int
+    isScript: bool
+    isStrict: bool
+    code: []u32
+    consts: []js_val.JsVal
+    constMap: FastMap[u64, u16]
+    ics: []PendingIc
+    excTable: []js_bc.ExceptionRange
+    locals: []LocalVar
+    scopeDepth: int
+    nextReg: int
+    maxReg: int
+    maxCallWindow: int
+    envReg: int        // -1 if no heap Env needed; else local reg holding current Env
+    envSlots: int
+    usesUpvals: bool   // true if this function accesses outer upvals (needs LD_CALLEE_ENV)
+    hasCalls: bool
+    hasLoops: bool
+    hasThrows: bool
+    thisPropCount: int
+    loops: []LoopCtx
+    lastJmpTarget: int
+    lastCmpPc: int
+}
+
+type Compiler = record {
+    src: str
+    pos: int
+    line: int
+    tok: Token
+    fns: []FnBuild
+    curFn: int
+    outFns: []js_bc.FunctionHeader
+    namedFns: FastMap[u32, u32] // top-level function symId -> fnId (for CALL_DIRECT!)
+    hoistedFns: []HoistedFn
+    err: str
+    hasErr: bool
+}
+
+// ---------------------------------------------------------------- Lexer
+
+fn isDigit(b: byte): bool { return b >= byte('0') && b <= byte('9') }
+fn isHex(b: byte): bool {
+    return (b >= byte('0') && b <= byte('9')) || (b >= byte('a') && b <= byte('f')) || (b >= byte('A') && b <= byte('F'))
+}
+fn isIdentStart(b: byte): bool {
+    return (b >= byte('a') && b <= byte('z')) || (b >= byte('A') && b <= byte('Z')) || b == byte('_') || b == byte('$') || b >= byte(128)
+}
+fn isIdentCont(b: byte): bool { return isIdentStart(b) || isDigit(b) }
+fn isAssignOp(k: byte): bool { return k >= TK_ASSIGN && k <= TK_CARET_EQ }
+
+fn keywordKind(s: &str, start: int, n: int): byte {
+    let w = s[start..(start + n)]
+    if w == "var" { return TK_VAR }; if w == "let" { return TK_LET }; if w == "const" { return TK_CONST }
+    if w == "function" { return TK_FUNCTION }; if w == "return" { return TK_RETURN }
+    if w == "if" { return TK_IF }; if w == "else" { return TK_ELSE }
+    if w == "while" { return TK_WHILE }; if w == "do" { return TK_DO }; if w == "for" { return TK_FOR }
+    if w == "in" { return TK_IN }; if w == "break" { return TK_BREAK }; if w == "continue" { return TK_CONTINUE }
+    if w == "switch" { return TK_SWITCH }; if w == "case" { return TK_CASE }; if w == "default" { return TK_DEFAULT }
+    if w == "try" { return TK_TRY }; if w == "catch" { return TK_CATCH }; if w == "finally" { return TK_FINALLY }
+    if w == "throw" { return TK_THROW }; if w == "new" { return TK_NEW }; if w == "delete" { return TK_DELETE }
+    if w == "typeof" { return TK_TYPEOF }; if w == "void" { return TK_VOID }; if w == "instanceof" { return TK_INSTANCEOF }
+    if w == "this" { return TK_THIS }; if w == "true" { return TK_TRUE }; if w == "false" { return TK_FALSE }
+    if w == "null" { return TK_NULL }
+    return TK_IDENT
+}
+
+fn (c: &Compiler) tokText(): str {
+    return c.src[c.tok.start..(c.tok.start + c.tok.length)].clone()
+}
+
+fn (c: mut &Compiler) fail(msg: &str) {
+    if !c.hasErr {
+        c.hasErr = true
+        c.err = "SyntaxError (line " + intToStr(c.line) + "): " + msg
+    }
+}
+
+fn (c: mut &Compiler) nextTok() {
+    let n = len(c.src)
+    var hadNl = false
+    while c.pos < n {
+        let b = strByte(&c.src, c.pos)
+        if b == byte(' ') || b == byte('\t') || b == byte('\r') || b == byte(12) || b == byte(11) {
+            c.pos += 1; continue
+        }
+        if b == byte('\n') {
+            hadNl = true; c.line += 1; c.pos += 1; continue
+        }
+        if b == byte('/') && c.pos + 1 < n {
+            let b1 = strByte(&c.src, c.pos + 1)
+            if b1 == byte('/') {
+                c.pos += 2
+                while c.pos < n && strByte(&c.src, c.pos) != byte('\n') { c.pos += 1 }
+                continue
+            }
+            if b1 == byte('*') {
+                c.pos += 2
+                while c.pos + 1 < n {
+                    if strByte(&c.src, c.pos) == byte('\n') { hadNl = true; c.line += 1 }
+                    if strByte(&c.src, c.pos) == byte('*') && strByte(&c.src, c.pos + 1) == byte('/') {
+                        c.pos += 2; break
+                    }
+                    c.pos += 1
+                }
+                continue
+            }
+        }
+        break
+    }
+    if c.pos >= n {
+        c.tok = Token{kind: TK_EOF, start: c.pos, length: 0, line: c.line, hadNewline: hadNl}
+        return
+    }
+    let st = c.pos
+    let b = strByte(&c.src, c.pos)
+    // Identifier / keyword
+    if isIdentStart(b) {
+        c.pos += 1
+        while c.pos < n && isIdentCont(strByte(&c.src, c.pos)) { c.pos += 1 }
+        let ln = c.pos - st
+        let k = keywordKind(&c.src, st, ln)
+        c.tok = Token{kind: k, start: st, length: ln, line: c.line, hadNewline: hadNl}
+        return
+    }
+    // Number
+    if isDigit(b) || (b == byte('.') && c.pos + 1 < n && isDigit(strByte(&c.src, c.pos + 1))) {
+        if b == byte('0') && c.pos + 1 < n && (strByte(&c.src, c.pos + 1) == byte('x') || strByte(&c.src, c.pos + 1) == byte('X')) {
+            c.pos += 2
+            while c.pos < n && isHex(strByte(&c.src, c.pos)) { c.pos += 1 }
+        } else {
+            while c.pos < n && isDigit(strByte(&c.src, c.pos)) { c.pos += 1 }
+            if c.pos < n && strByte(&c.src, c.pos) == byte('.') {
+                c.pos += 1
+                while c.pos < n && isDigit(strByte(&c.src, c.pos)) { c.pos += 1 }
+            }
+            if c.pos < n && (strByte(&c.src, c.pos) == byte('e') || strByte(&c.src, c.pos) == byte('E')) {
+                c.pos += 1
+                if c.pos < n && (strByte(&c.src, c.pos) == byte('+') || strByte(&c.src, c.pos) == byte('-')) { c.pos += 1 }
+                while c.pos < n && isDigit(strByte(&c.src, c.pos)) { c.pos += 1 }
+            }
+        }
+        c.tok = Token{kind: TK_NUM, start: st, length: c.pos - st, line: c.line, hadNewline: hadNl}
+        return
+    }
+    // String literal
+    if b == byte('"') || b == byte('\'') {
+        let q = b
+        c.pos += 1
+        while c.pos < n {
+            let ch = strByte(&c.src, c.pos)
+            if ch == byte('\\') && c.pos + 1 < n { c.pos += 2; continue }
+            if ch == q { c.pos += 1; break }
+            if ch == byte('\n') { c.line += 1 }
+            c.pos += 1
+        }
+        c.tok = Token{kind: TK_STR, start: st, length: c.pos - st, line: c.line, hadNewline: hadNl}
+        return
+    }
+    // Punctuators & operators
+    c.pos += 1
+    let b1 = if c.pos < n { strByte(&c.src, c.pos) } else { byte(0) }
+    let b2 = if c.pos + 1 < n { strByte(&c.src, c.pos + 1) } else { byte(0) }
+    var k: byte = TK_EOF
+    if b == byte('(') { k = TK_LPAREN }
+    else if b == byte(')') { k = TK_RPAREN }
+    else if b == byte('{') { k = TK_LBRACE }
+    else if b == byte('}') { k = TK_RBRACE }
+    else if b == byte('[') { k = TK_LBRACK }
+    else if b == byte(']') { k = TK_RBRACK }
+    else if b == byte(';') { k = TK_SEMI }
+    else if b == byte(',') { k = TK_COMMA }
+    else if b == byte('.') { k = TK_DOT }
+    else if b == byte(':') { k = TK_COLON }
+    else if b == byte('?') { k = TK_QUESTION }
+    else if b == byte('~') { k = TK_TILDE }
+    else if b == byte('+') {
+        if b1 == byte('+') { c.pos += 1; k = TK_INC }
+        else if b1 == byte('=') { c.pos += 1; k = TK_PLUS_EQ }
+        else { k = TK_PLUS }
+    } else if b == byte('-') {
+        if b1 == byte('-') { c.pos += 1; k = TK_DEC }
+        else if b1 == byte('=') { c.pos += 1; k = TK_MINUS_EQ }
+        else { k = TK_MINUS }
+    } else if b == byte('*') {
+        if b1 == byte('=') { c.pos += 1; k = TK_STAR_EQ } else { k = TK_STAR }
+    } else if b == byte('/') {
+        if b1 == byte('=') { c.pos += 1; k = TK_SLASH_EQ } else { k = TK_SLASH }
+    } else if b == byte('%') {
+        if b1 == byte('=') { c.pos += 1; k = TK_PERCENT_EQ } else { k = TK_PERCENT }
+    } else if b == byte('=') {
+        if b1 == byte('=') && b2 == byte('=') { c.pos += 2; k = TK_SEQ }
+        else if b1 == byte('=') { c.pos += 1; k = TK_EQ }
+        else if b1 == byte('>') { c.pos += 1; k = TK_ARROW }
+        else { k = TK_ASSIGN }
+    } else if b == byte('!') {
+        if b1 == byte('=') && b2 == byte('=') { c.pos += 2; k = TK_SNEQ }
+        else if b1 == byte('=') { c.pos += 1; k = TK_NEQ }
+        else { k = TK_BANG }
+    } else if b == byte('<') {
+        if b1 == byte('<') && b2 == byte('=') { c.pos += 2; k = TK_SHL_EQ }
+        else if b1 == byte('<') { c.pos += 1; k = TK_SHL }
+        else if b1 == byte('=') { c.pos += 1; k = TK_LE }
+        else { k = TK_LT }
+    } else if b == byte('>') {
+        if b1 == byte('>') && b2 == byte('>') {
+            c.pos += 2
+            if c.pos < n && strByte(&c.src, c.pos) == byte('=') { c.pos += 1; k = TK_USHR_EQ }
+            else { k = TK_USHR }
+        } else if b1 == byte('>') && b2 == byte('=') { c.pos += 2; k = TK_SHR_EQ }
+        else if b1 == byte('>') { c.pos += 1; k = TK_SHR }
+        else if b1 == byte('=') { c.pos += 1; k = TK_GE }
+        else { k = TK_GT }
+    } else if b == byte('&') {
+        if b1 == byte('&') { c.pos += 1; k = TK_AND }
+        else if b1 == byte('=') { c.pos += 1; k = TK_AMP_EQ }
+        else { k = TK_AMP }
+    } else if b == byte('|') {
+        if b1 == byte('|') { c.pos += 1; k = TK_OR }
+        else if b1 == byte('=') { c.pos += 1; k = TK_PIPE_EQ }
+        else { k = TK_PIPE }
+    } else if b == byte('^') {
+        if b1 == byte('=') { c.pos += 1; k = TK_CARET_EQ } else { k = TK_CARET }
+    } else {
+        c.fail("unexpected character")
+        return
+    }
+    c.tok = Token{kind: k, start: st, length: c.pos - st, line: c.line, hadNewline: hadNl}
+}
+
+fn (c: mut &Compiler) expect(k: byte, what: &str) {
+    if c.tok.kind == k { c.nextTok() } else { c.fail("expected " + what) }
+}
+
+fn (c: mut &Compiler) consumeSemi() {
+    if c.tok.kind == TK_SEMI { c.nextTok(); return }
+    if c.tok.hadNewline || c.tok.kind == TK_RBRACE || c.tok.kind == TK_EOF { return }
+}
+
+fn unescapeJsStr(src: &str, start: int, length: int): str {
+    var out: []byte = withCapacity(length)
+    var i = start + 1
+    let end = start + length - 1
+    while i < end {
+        let b = strByte(src, i)
+        if b == byte('\\') && i + 1 < end {
+            i += 1
+            let e = strByte(src, i)
+            if e == byte('n') { append(mut &out, byte('\n')) }
+            else if e == byte('r') { append(mut &out, byte('\r')) }
+            else if e == byte('t') { append(mut &out, byte('\t')) }
+            else if e == byte('0') { append(mut &out, byte(0)) }
+            else { append(mut &out, e) }
+            i += 1
+        } else {
+            append(mut &out, b); i += 1
+        }
+    }
+    return strFromBytes(&out)
+}
+
+fn parseJsNum(s: &str): js_val.JsVal {
+    if len(s) >= 2 && strByte(s, 0) == byte('0') && (strByte(s, 1) == byte('x') || strByte(s, 1) == byte('X')) {
+        var acc: u64 = u64(0)
+        for i in 2..len(s) {
+            let b = strByte(s, i)
+            var d = 0
+            if b >= byte('0') && b <= byte('9') { d = int(b - byte('0')) }
+            else if b >= byte('a') && b <= byte('f') { d = 10 + int(b - byte('a')) }
+            else if b >= byte('A') && b <= byte('F') { d = 10 + int(b - byte('A')) }
+            acc = (acc << 4) | u64(d)
+        }
+        if acc <= u64(2147483647) { return js_val.valInt(i32(int(acc))) }
+        return js_val.valFloat(float(acc))
+    }
+    match strings.parseInt(s) {
+        Ok(iv) {
+            if iv >= -2147483648 && iv <= 2147483647 { return js_val.valInt(i32(iv)) }
+            return js_val.valFloat(float(iv))
+        }
+        Err(_) {}
+    }
+    var fv: float = 0.0f
+    if parseFloat(s, mut &fv) { return js_val.valNum(fv) }
+    return js_val.JS_NAN
+}
+
+// ---------------------------------------------------------------- Bytecode Emitter Helpers
+
+fn (c: mut &Compiler) pushFn(name: &str, nameSym: u32, arity: int, isScript: bool): u32 {
+    let id = u32(len(c.outFns))
+    append(mut &c.outFns, js_bc.FunctionHeader{
+        fnId: id, name: name.clone(), nameSym: nameSym, arity: u16(arity),
+        localCount: u16(1 + arity), frameSize: u16(4 + arity), isStrict: false,
+        isLeaf: false, hasLoops: false, needsEnv: false, envSlots: u16(0),
+        code: [], consts: [], icBaseOff: 0, icCount: 0, excTable: [],
+        hotness: u32(0), tier1Compiled: false, codePtrGeneric: u64(0), codePtrExact: u64(0),
+        codeHotBytes: 0, codeTotalBytes: 0, protoObjOff: u32(0), ctorSchemaId: js_cage.SCHEMA_EMPTY, ctorCap7: false
+    })
+    append(mut &c.fns, FnBuild{
+        fnId: id, name: name.clone(), nameSym: nameSym, arity: arity,
+        isScript: isScript, isStrict: false, code: withCapacity(16), consts: [],
+        constMap: newFastMap(), ics: [], excTable: [], locals: [],
+        scopeDepth: 0, nextReg: 1 + arity, maxReg: 1 + arity, maxCallWindow: 1 + arity,
+        envReg: -1, envSlots: 0, usesUpvals: false, hasCalls: false, hasLoops: false, hasThrows: false,
+        thisPropCount: 0, loops: [], lastJmpTarget: -1, lastCmpPc: -1
+    })
+    c.curFn = len(c.fns) - 1
+    return id
+}
+
+fn (c: mut &Compiler) popFn(h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena): u32 {
+    var f = pop(mut &c.fns)
+    c.curFn = len(c.fns) - 1
+    let fnId = int(f.fnId)
+
+    // Closure single-pass finalization: only runs if locals were captured OR upvals used!
+    if f.envReg >= 0 || f.usesUpvals {
+        // Allocate an envReg if this function only reads outer upvals (didn't capture its own locals)
+        var parentEnvReg = -1
+        if f.envReg < 0 {
+            f.envReg = f.maxReg
+            f.maxReg += 1
+        } else if f.usesUpvals {
+            parentEnvReg = f.maxReg
+            f.maxReg += 1
+        }
+        // Build map of captured local register -> envSlot
+        var capMap: FastMap[int, int] = newFastMap()
+        var capParams: []int = []
+        var capParamSlots: []int = []
+        for i in 0..len(f.locals) {
+            if f.locals[i].captured {
+                capMap.put(f.locals[i].reg, f.locals[i].envSlot)
+                if f.locals[i].reg >= 1 && f.locals[i].reg <= f.arity {
+                    append(mut &capParams, f.locals[i].reg)
+                    append(mut &capParamSlots, f.locals[i].envSlot)
+                }
+            }
+        }
+        // 1-for-1 in-place rewrite of code (preserves every relative jump offset!)
+        for pc in 0..len(f.code) {
+            let w = f.code[pc]
+            let op = js_bc.opOf(w)
+            let a = js_bc.regA(w)
+            if op == js_bc.OP_LDAR {
+                match capMap.find(&a) {
+                    Some(es) { f.code[pc] = js_bc.packABC(js_bc.OP_LD_UPVAL, byte(f.envReg), byte(0), byte(es)) }
+                    None {}
+                }
+            } else if op == js_bc.OP_STAR {
+                match capMap.find(&a) {
+                    Some(es) { f.code[pc] = js_bc.packABC(js_bc.OP_ST_UPVAL, byte(f.envReg), byte(0), byte(es)) }
+                    None {}
+                }
+            } else if op == js_bc.OP_LD_UPVAL || op == js_bc.OP_ST_UPVAL {
+                // Ensure A points to f.envReg and adjust depth if we didn't allocate our own Env
+                let b = js_bc.regB(w)
+                let cc = js_bc.regC(w)
+                let adjDepth = if f.envSlots == 0 && b > 0 { b - 1 } else { b }
+                f.code[pc] = js_bc.packABC(op, byte(f.envReg), byte(adjDepth), byte(cc))
+            } else if op == js_bc.OP_MAKE_CLOSURE && a == 255 {
+                f.code[pc] = js_bc.packABx(js_bc.OP_MAKE_CLOSURE, byte(f.envReg), u16(js_bc.immBx(w)))
+            }
+        }
+        // Prepend prologue (shifts absolute excTable PCs, keeps all relative jumps intact!)
+        var pro: []u32 = []
+        if f.envSlots > 0 {
+            if parentEnvReg >= 0 {
+                append(mut &pro, js_bc.packABC(js_bc.OP_LD_CALLEE_ENV, byte(parentEnvReg), byte(0), byte(0)))
+                append(mut &pro, js_bc.packABC(js_bc.OP_NEW_ENV, byte(f.envReg), byte(f.envSlots), byte(parentEnvReg)))
+            } else {
+                append(mut &pro, js_bc.packABC(js_bc.OP_NEW_ENV, byte(f.envReg), byte(f.envSlots), byte(255)))
+            }
+            for k in 0..len(capParams) {
+                append(mut &pro, js_bc.packABC(js_bc.OP_LDAR, byte(capParams[k]), byte(0), byte(0)))
+                append(mut &pro, js_bc.packABC(js_bc.OP_ST_UPVAL, byte(f.envReg), byte(0), byte(capParamSlots[k])))
+            }
+        } else {
+            append(mut &pro, js_bc.packABC(js_bc.OP_LD_CALLEE_ENV, byte(f.envReg), byte(0), byte(0)))
+        }
+        let shift = len(pro)
+        for pc in 0..len(f.code) { append(mut &pro, f.code[pc]) }
+        f.code = pro
+        for ei in 0..len(f.excTable) {
+            f.excTable[ei].startBcPc += u32(shift)
+            f.excTable[ei].endBcPc += u32(shift)
+            f.excTable[ei].handlerBcPc += u32(shift)
+        }
+    }
+
+    let icCount = len(f.ics)
+    let icBaseOff = if icCount > 0 { icArena.allocIcs(icCount) } else { 0 }
+    for k in 0..icCount {
+        icArena.setKeySym(icBaseOff, k, f.ics[k].keySym)
+        icArena.setStateFlags(icBaseOff, k, u16(0), f.ics[k].flags)
+    }
+
+    // Frame window advance W leaves 3 slots below callee's r[0] for [callee, saved_ip, saved_rbx]
+    var w = f.maxReg + 3
+    if f.maxCallWindow > w { w = f.maxCallWindow }
+    let leaf = !f.isScript && !f.hasCalls && !f.hasLoops && !f.hasThrows && f.envReg < 0 && !f.usesUpvals && len(f.code) <= 16
+    let protoOff = h.allocOldCell(js_cage.SCHEMA_EMPTY, true)
+    let ctorSid = h.makeProtoSchema(protoOff)
+
+    let retId = f.fnId
+    c.outFns[fnId] = js_bc.FunctionHeader{
+        fnId: retId, name: replace(mut &f.name, ""), nameSym: f.nameSym, arity: u16(f.arity),
+        localCount: u16(f.maxReg), frameSize: u16(w), isStrict: f.isStrict,
+        isLeaf: leaf, hasLoops: f.hasLoops, needsEnv: f.envReg >= 0, envSlots: u16(f.envSlots),
+        code: replace(mut &f.code, []), consts: replace(mut &f.consts, []), icBaseOff: icBaseOff, icCount: icCount,
+        excTable: replace(mut &f.excTable, []), hotness: u32(0), tier1Compiled: false,
+        codePtrGeneric: u64(0), codePtrExact: u64(0), codeHotBytes: 0, codeTotalBytes: 0,
+        protoObjOff: protoOff, ctorSchemaId: ctorSid, ctorCap7: f.thisPropCount > 3
+    }
+    return retId
+}
+
+fn (c: &Compiler) curPc(): int { return len(c.fns[c.curFn].code) }
+
+fn (c: mut &Compiler) emit(w: u32): int {
+    let pc = len(c.fns[c.curFn].code)
+    append(mut &c.fns[c.curFn].code, w)
+    return pc
+}
+
+fn (c: mut &Compiler) emitABC(op: byte, a: int, b: int, cc: int): int {
+    return c.emit(js_bc.packABC(op, byte(a), byte(b), byte(cc)))
+}
+
+fn (c: mut &Compiler) emitABx(op: byte, a: int, bx: int): int {
+    return c.emit(js_bc.packABx(op, byte(a), u16(bx)))
+}
+
+fn (c: mut &Compiler) emitAsBx(op: byte, a: int, sbx: int): int {
+    return c.emit(js_bc.packAsBx(op, byte(a), i32(sbx)))
+}
+
+fn (c: mut &Compiler) patchJmp(jmpPc: int, tgtPc: int) {
+    let fi = c.curFn
+    if tgtPc > c.fns[fi].lastJmpTarget { c.fns[fi].lastJmpTarget = tgtPc }
+    let orig = c.fns[fi].code[jmpPc]
+    let delta = tgtPc - (jmpPc + 1)
+    c.fns[fi].code[jmpPc] = js_bc.packAsBx(js_bc.opOf(orig), byte(js_bc.regA(orig)), i32(delta))
+}
+
+fn (c: mut &Compiler) allocReg(): int {
+    let fi = c.curFn
+    let r = c.fns[fi].nextReg
+    c.fns[fi].nextReg = r + 1
+    if c.fns[fi].nextReg > c.fns[fi].maxReg { c.fns[fi].maxReg = c.fns[fi].nextReg }
+    return r
+}
+
+fn (c: mut &Compiler) markRegs(): int { return c.fns[c.curFn].nextReg }
+fn (c: mut &Compiler) freeRegs(mark: int) { c.fns[c.curFn].nextReg = mark }
+
+fn (c: mut &Compiler) addConst(v: js_val.JsVal): int {
+    let fi = c.curFn
+    match c.fns[fi].constMap.find(&v) {
+        Some(idx) { return int(idx) }
+        None {}
+    }
+    let idx = len(c.fns[fi].consts)
+    append(mut &c.fns[fi].consts, v)
+    c.fns[fi].constMap.put(v, u16(idx))
+    return idx
+}
+
+fn (c: mut &Compiler) addIc(sym: u32, flags: u16): int {
+    let fi = c.curFn
+    let idx = len(c.fns[fi].ics)
+    append(mut &c.fns[fi].ics, PendingIc{keySym: sym, flags: flags})
+    return idx
+}
+
+fn (c: mut &Compiler) declareLocal(name: &str): int {
+    let fi = c.curFn
+    let d = c.fns[fi].scopeDepth
+    for i in 0..len(c.fns[fi].locals) {
+        if c.fns[fi].locals[i].name == name && c.fns[fi].locals[i].depth == d {
+            return c.fns[fi].locals[i].reg
+        }
+    }
+    let r = c.allocReg()
+    append(mut &c.fns[fi].locals, LocalVar{name: name.clone(), reg: r, depth: d, captured: false, envSlot: -1})
+    return r
+}
+
+fn (c: &Compiler) findLocalIn(fi: int, name: &str): int {
+    var i = len(c.fns[fi].locals) - 1
+    while i >= 0 {
+        if c.fns[fi].locals[i].name == name { return i }
+        i -= 1
+    }
+    return -1
+}
+
+// Resolve identifier: local -> captured upval -> global
+fn (c: mut &Compiler) resolveIdent(h: mut &js_cage.Heap, name: &str): LVal {
+    let li = c.findLocalIn(c.curFn, name)
+    if li >= 0 {
+        let lv = &c.fns[c.curFn].locals[li]
+        if lv.captured {
+            return LVal{kind: LV_UPVAL, reg: 0, slot: lv.envSlot, sym: js_val.NO_SYM}
+        }
+        return LVal{kind: LV_LOCAL, reg: lv.reg, slot: 0, sym: js_val.NO_SYM}
+    }
+    // Check enclosing non-script functions for upvalue capture
+    var depth = 0
+    var fi = c.curFn - 1
+    while fi >= 0 {
+        if c.fns[fi].isScript { break }
+        depth += 1
+        let oli = c.findLocalIn(fi, name)
+        if oli >= 0 {
+            if !c.fns[fi].locals[oli].captured {
+                if c.fns[fi].envReg < 0 { c.fns[fi].envReg = c.fns[fi].maxReg; c.fns[fi].maxReg += 1; if c.fns[fi].maxReg > c.fns[fi].nextReg { c.fns[fi].nextReg = c.fns[fi].maxReg } }
+                let es = c.fns[fi].envSlots
+                c.fns[fi].envSlots = es + 1
+                c.fns[fi].locals[oli].captured = true
+                c.fns[fi].locals[oli].envSlot = es
+            }
+            c.fns[c.curFn].usesUpvals = true
+            // Intermediate enclosing functions must also forward their callee env!
+            var mid = c.curFn - 1
+            while mid > fi {
+                c.fns[mid].usesUpvals = true
+                mid -= 1
+            }
+            return LVal{kind: LV_UPVAL, reg: depth, slot: c.fns[fi].locals[oli].envSlot, sym: js_val.NO_SYM}
+        }
+        fi -= 1
+    }
+    let sym = h.internSym(name)
+    return LVal{kind: LV_GLOBAL, reg: 0, slot: 0, sym: sym}
+}
+
+fn (c: mut &Compiler) emitLoadNum(v: js_val.JsVal) {
+    if js_val.isInt(v) {
+        let iv = int(js_val.asInt(v))
+        if iv >= -32768 && iv <= 32767 {
+            let _p = c.emitAsBx(js_bc.OP_LDA_SMI, 0, iv)
+            return
+        }
+    }
+    let ci = c.addConst(v)
+    let _p = c.emitABx(js_bc.OP_LDA_CONST, 0, ci)
+}
+
+// Emit conditional false-jump on ACC, fusing preceding comparison into JMP_*_R / JMP_LT_SMI!
+fn (c: mut &Compiler) emitJmpIfFalse(): int {
+    let fi = c.curFn
+    let cur = len(c.fns[fi].code)
+    if cur > 0 && c.fns[fi].lastCmpPc == cur - 1 && cur > c.fns[fi].lastJmpTarget {
+        let prev = c.fns[fi].code[cur - 1]
+        let pop = js_bc.opOf(prev)
+        let pa = js_bc.regA(prev)
+        // Check for `< smi8`: pattern [OP_LDA_SMI imm(0..255)] preceded by nothing?
+        // Actually in parseBinary for `lhs < imm`, if prev is OP_LT_R rLhs and prev-1 was OP_LDA_SMI imm8:
+        if pop == js_bc.OP_LT_R && cur >= 2 && (cur - 1) > c.fns[fi].lastJmpTarget {
+            let p2 = c.fns[fi].code[cur - 2]
+            if js_bc.opOf(p2) == js_bc.OP_LDA_SMI {
+                let imm = js_bc.immSBx(p2)
+                if imm >= 0 && imm <= 255 {
+                    // Rewrite [LDA_SMI imm; LT_R rLhs] -> [LDAR rLhs; JMP_LT_SMI imm, -> tgt]
+                    c.fns[fi].code[cur - 2] = js_bc.packABC(js_bc.OP_LDAR, byte(pa), byte(0), byte(0))
+                    c.fns[fi].code[cur - 1] = js_bc.packAsBx(js_bc.OP_JMP_LT_SMI, byte(imm), i32(0))
+                    c.fns[fi].lastCmpPc = -1
+                    return cur - 1
+                }
+            }
+        }
+        var fused: byte = byte(0)
+        if pop == js_bc.OP_LT_R { fused = js_bc.OP_JMP_LT_R }
+        else if pop == js_bc.OP_LE_R { fused = js_bc.OP_JMP_LE_R }
+        else if pop == js_bc.OP_GT_R { fused = js_bc.OP_JMP_GT_R }
+        else if pop == js_bc.OP_GE_R { fused = js_bc.OP_JMP_GE_R }
+        else if pop == js_bc.OP_EQ_LOOSE || pop == js_bc.OP_EQ_STRICT { fused = js_bc.OP_JMP_EQ_R }
+        else if pop == js_bc.OP_NE_LOOSE || pop == js_bc.OP_NE_STRICT { fused = js_bc.OP_JMP_NE_R }
+        if fused != byte(0) {
+            c.fns[fi].code[cur - 1] = js_bc.packAsBx(fused, byte(pa), i32(0))
+            c.fns[fi].lastCmpPc = -1
+            return cur - 1
+        }
+    }
+    return c.emitAsBx(js_bc.OP_JMP_FALSE, 0, 0)
+}
+
+// ---------------------------------------------------------------- Expressions (Result always in ACC!)
+
+fn (c: mut &Compiler) emitStoreLVal(lv: LVal) {
+    if lv.kind == LV_LOCAL {
+        let _p = c.emitABC(js_bc.OP_STAR, lv.reg, 0, 0)
+    } else if lv.kind == LV_UPVAL {
+        let er = c.fns[c.curFn].envReg
+        let _p = c.emitABC(js_bc.OP_ST_UPVAL, if er >= 0 { er } else { 0 }, lv.reg, lv.slot)
+    } else if lv.kind == LV_GLOBAL {
+        let ic = c.addIc(lv.sym, js_bc.IC_FLAG_GLOBAL)
+        let _p = c.emitABx(js_bc.OP_ST_GLOBAL_IC, 0, ic)
+    } else if lv.kind == LV_THIS_PROP {
+        let ic = c.addIc(lv.sym, js_bc.IC_FLAG_OWN)
+        let _p = c.emitABx(js_bc.OP_ST_THIS_PROP_IC, 0, ic)
+        c.fns[c.curFn].thisPropCount += 1
+    } else if lv.kind == LV_PROP {
+        let ic = c.addIc(lv.sym, js_bc.IC_FLAG_OWN)
+        let _p = c.emitABx(js_bc.OP_ST_PROP_IC, lv.reg, ic)
+    } else if lv.kind == LV_ELEM {
+        let _p = c.emitABC(js_bc.OP_ST_ELEM, lv.reg, lv.slot, 0)
+    }
+}
+
+fn (c: mut &Compiler) emitLoadLVal(lv: LVal) {
+    if lv.kind == LV_LOCAL {
+        let _p = c.emitABC(js_bc.OP_LDAR, lv.reg, 0, 0)
+    } else if lv.kind == LV_UPVAL {
+        let er = c.fns[c.curFn].envReg
+        let _p = c.emitABC(js_bc.OP_LD_UPVAL, if er >= 0 { er } else { 0 }, lv.reg, lv.slot)
+    } else if lv.kind == LV_GLOBAL {
+        let ic = c.addIc(lv.sym, js_bc.IC_FLAG_GLOBAL)
+        let _p = c.emitABx(js_bc.OP_LD_GLOBAL_IC, 0, ic)
+    } else if lv.kind == LV_THIS_PROP {
+        let ic = c.addIc(lv.sym, js_bc.IC_FLAG_OWN)
+        let _p = c.emitABx(js_bc.OP_LD_THIS_PROP_IC, 0, ic)
+    } else if lv.kind == LV_PROP {
+        let ic = c.addIc(lv.sym, js_bc.IC_FLAG_OWN)
+        let _p = c.emitABx(js_bc.OP_LD_PROP_IC, lv.reg, ic)
+    } else if lv.kind == LV_ELEM {
+        let _p0 = c.emitABC(js_bc.OP_LDAR, lv.slot, 0, 0)
+        let _p1 = c.emitABC(js_bc.OP_LD_ELEM, lv.reg, 0, 0)
+    }
+}
+
+fn (c: mut &Compiler) parseFunctionBody(h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena, name: &str, nameSym: u32, isDecl: bool): u32 {
+    c.expect(TK_LPAREN, "'('")
+    var params: []str = []
+    while c.tok.kind != TK_RPAREN && c.tok.kind != TK_EOF && !c.hasErr {
+        if c.tok.kind == TK_IDENT {
+            append(mut &params, c.tokText())
+            c.nextTok()
+        } else {
+            c.fail("expected parameter name"); break
+        }
+        if c.tok.kind == TK_COMMA { c.nextTok() } else { break }
+    }
+    c.expect(TK_RPAREN, "')'")
+    c.expect(TK_LBRACE, "'{'")
+
+    let fnId = c.pushFn(name, nameSym, len(params), false)
+    if isDecl && nameSym != js_val.NO_SYM && len(c.fns) == 2 {
+        c.namedFns.put(nameSym, fnId)
+    }
+    for i in 0..len(params) {
+        append(mut &c.fns[c.curFn].locals, LocalVar{name: params[i].clone(), reg: 1 + i, depth: 0, captured: false, envSlot: -1})
+    }
+    while c.tok.kind != TK_RBRACE && c.tok.kind != TK_EOF && !c.hasErr {
+        c.parseStmt(h, icArena)
+    }
+    c.expect(TK_RBRACE, "'}'")
+    // Implicit `return undefined` at end of function
+    let _u = c.emitABC(js_bc.OP_LDA_SPEC, int(js_val.SPEC_UNDEF), 0, 0)
+    let _r = c.emitABC(js_bc.OP_RET, 0, 0, 0)
+    return c.popFn(h, icArena)
+}
+
+fn (c: mut &Compiler) parsePrimary(h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena): LVal {
+    let k = c.tok.kind
+    if k == TK_NUM {
+        let s = c.tokText(); c.nextTok()
+        c.emitLoadNum(parseJsNum(&s))
+        return LVal{kind: LV_NONE, reg: 0, slot: 0, sym: js_val.NO_SYM}
+    }
+    if k == TK_STR {
+        let s = unescapeJsStr(&c.src, c.tok.start, c.tok.length); c.nextTok()
+        let v = h.newStrInterned(&s)
+        let ci = c.addConst(v)
+        let _p = c.emitABx(js_bc.OP_LDA_CONST, 0, ci)
+        return LVal{kind: LV_NONE, reg: 0, slot: 0, sym: js_val.NO_SYM}
+    }
+    if k == TK_TRUE { c.nextTok(); let _p = c.emitABC(js_bc.OP_LDA_SPEC, int(js_val.SPEC_TRUE), 0, 0); return LVal{kind: LV_NONE, reg: 0, slot: 0, sym: js_val.NO_SYM} }
+    if k == TK_FALSE { c.nextTok(); let _p = c.emitABC(js_bc.OP_LDA_SPEC, int(js_val.SPEC_FALSE), 0, 0); return LVal{kind: LV_NONE, reg: 0, slot: 0, sym: js_val.NO_SYM} }
+    if k == TK_NULL { c.nextTok(); let _p = c.emitABC(js_bc.OP_LDA_SPEC, int(js_val.SPEC_NULL), 0, 0); return LVal{kind: LV_NONE, reg: 0, slot: 0, sym: js_val.NO_SYM} }
+    if k == TK_THIS {
+        c.nextTok()
+        let _p = c.emitABC(js_bc.OP_LDAR, 0, 0, 0)
+        return LVal{kind: LV_LOCAL, reg: 0, slot: 0, sym: js_val.NO_SYM}
+    }
+    if k == TK_IDENT {
+        let nm = c.tokText(); c.nextTok()
+        if nm == "undefined" {
+            let _p = c.emitABC(js_bc.OP_LDA_SPEC, int(js_val.SPEC_UNDEF), 0, 0)
+            return LVal{kind: LV_NONE, reg: 0, slot: 0, sym: js_val.NO_SYM}
+        }
+        let lv = c.resolveIdent(h, &nm)
+        c.emitLoadLVal(lv)
+        return lv
+    }
+    if k == TK_LPAREN {
+        c.nextTok()
+        let lv = c.parseExpr(h, icArena)
+        c.expect(TK_RPAREN, "')'")
+        return lv
+    }
+    if k == TK_LBRACK {
+        c.nextTok()
+        let rm = c.markRegs()
+        var cnt = 0
+        while c.tok.kind != TK_RBRACK && c.tok.kind != TK_EOF && !c.hasErr {
+            let r = c.allocReg()
+            if c.tok.kind == TK_COMMA {
+                let _p = c.emitABC(js_bc.OP_LDA_SPEC, int(js_val.SPEC_HOLE), 0, 0)
+                let _s = c.emitABC(js_bc.OP_STAR, r, 0, 0)
+            } else {
+                let _e = c.parseAssign(h, icArena)
+                let _s = c.emitABC(js_bc.OP_STAR, r, 0, 0)
+            }
+            cnt += 1
+            if c.tok.kind == TK_COMMA { c.nextTok() } else { break }
+        }
+        c.expect(TK_RBRACK, "']'")
+        let _a = c.emitABC(js_bc.OP_NEW_ARR, rm, cnt, 0)
+        c.freeRegs(rm)
+        return LVal{kind: LV_NONE, reg: 0, slot: 0, sym: js_val.NO_SYM}
+    }
+    if k == TK_LBRACE {
+        c.nextTok()
+        let rm = c.markRegs()
+        let objR = c.allocReg()
+        let newPc = c.emitABx(js_bc.OP_NEW_OBJ, 0, int(js_cage.SCHEMA_EMPTY))
+        let _s0 = c.emitABC(js_bc.OP_STAR, objR, 0, 0)
+        var propCnt = 0
+        while c.tok.kind != TK_RBRACE && c.tok.kind != TK_EOF && !c.hasErr {
+            var pName = ""
+            if c.tok.kind == TK_IDENT || c.tok.kind >= TK_VAR { pName = c.tokText(); c.nextTok() }
+            else if c.tok.kind == TK_STR { pName = unescapeJsStr(&c.src, c.tok.start, c.tok.length); c.nextTok() }
+            else if c.tok.kind == TK_NUM { pName = c.tokText(); c.nextTok() }
+            else { c.fail("expected property key"); break }
+            c.expect(TK_COLON, "':'")
+            let _v = c.parseAssign(h, icArena)
+            let sym = h.internSym(&pName)
+            let ic = c.addIc(sym, js_bc.IC_FLAG_OWN)
+            let _st = c.emitABx(js_bc.OP_ST_PROP_IC, objR, ic)
+            propCnt += 1
+            if c.tok.kind == TK_COMMA { c.nextTok() } else { break }
+        }
+        c.expect(TK_RBRACE, "'}'")
+        // Pre-size object literal to 64B paired CellUnit32 if > 3 properties!
+        if propCnt > 3 {
+            c.fns[c.curFn].code[newPc] = js_bc.packABx(js_bc.OP_NEW_OBJ, byte(1), u16(js_cage.SCHEMA_EMPTY))
+        }
+        let _ld = c.emitABC(js_bc.OP_LDAR, objR, 0, 0)
+        c.freeRegs(rm)
+        return LVal{kind: LV_NONE, reg: 0, slot: 0, sym: js_val.NO_SYM}
+    }
+    if k == TK_FUNCTION {
+        c.nextTok()
+        var nm = "<anon>"
+        var nmSym = js_val.NO_SYM
+        if c.tok.kind == TK_IDENT { nm = c.tokText(); nmSym = h.internSym(&nm); c.nextTok() }
+        let fnId = c.parseFunctionBody(h, icArena, &nm, nmSym, false)
+        let er = c.fns[c.curFn].envReg
+        let _mc = c.emitABx(js_bc.OP_MAKE_CLOSURE, if er >= 0 { er } else { 255 }, int(fnId))
+        return LVal{kind: LV_NONE, reg: 0, slot: 0, sym: js_val.NO_SYM}
+    }
+    c.fail("unexpected token in expression: '" + c.tokText() + "'")
+    c.nextTok()
+    return LVal{kind: LV_NONE, reg: 0, slot: 0, sym: js_val.NO_SYM}
+}
+
+fn (c: mut &Compiler) parseCallArgsAndEmit(h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena, callKind: int, fnIdOrIc: int, recvReg: int, calleeReg: int) {
+    // callKind: 0 = OP_CALL, 1 = OP_CALL_DIRECT, 2 = OP_CALL_METH_IC, 3 = OP_NEW_CALL
+    // Overlapping Zero-Copy Window at W = nextReg + 3:
+    //   r[W - 3] = callee closure
+    //   r[W - 2] = (saved ip)
+    //   r[W - 1] = (saved rbx)
+    //   r[W + 0] = this (receiver)
+    //   r[W + 1 + i] = arg[i]
+    c.fns[c.curFn].hasCalls = true
+    let mark = c.markRegs()
+    let winBase = mark + 3 // W = winBase
+    // Reserve header slots [mark .. winBase) and `this` at winBase
+    c.fns[c.curFn].nextReg = winBase + 1
+    if c.fns[c.curFn].nextReg > c.fns[c.curFn].maxReg { c.fns[c.curFn].maxReg = c.fns[c.curFn].nextReg }
+
+    if calleeReg >= 0 {
+        let _m = c.emitABC(js_bc.OP_MOV, winBase - 3, calleeReg, 0)
+    }
+    if recvReg >= 0 {
+        let _m = c.emitABC(js_bc.OP_MOV, winBase, recvReg, 0)
+    } else {
+        let _u = c.emitABC(js_bc.OP_LDA_SPEC, int(js_val.SPEC_UNDEF), 0, 0)
+        let _s = c.emitABC(js_bc.OP_STAR, winBase, 0, 0)
+    }
+
+    var argc = 0
+    if c.tok.kind == TK_LPAREN {
+        c.nextTok()
+        while c.tok.kind != TK_RPAREN && c.tok.kind != TK_EOF && !c.hasErr {
+            let argR = winBase + 1 + argc
+            if argR + 1 > c.fns[c.curFn].nextReg { c.fns[c.curFn].nextReg = argR + 1 }
+            if c.fns[c.curFn].nextReg > c.fns[c.curFn].maxReg { c.fns[c.curFn].maxReg = c.fns[c.curFn].nextReg }
+            let _a = c.parseAssign(h, icArena)
+            let _s = c.emitABC(js_bc.OP_STAR, argR, 0, 0)
+            argc += 1
+            if c.tok.kind == TK_COMMA { c.nextTok() } else { break }
+        }
+        c.expect(TK_RPAREN, "')'")
+    }
+    if winBase + 1 + argc > c.fns[c.curFn].maxCallWindow {
+        c.fns[c.curFn].maxCallWindow = winBase + 1 + argc
+    }
+
+    if callKind == 1 {
+        if argc == int(c.outFns[fnIdOrIc].arity) {
+            let _p = c.emitABx(js_bc.OP_CALL_DIRECT, winBase, fnIdOrIc)
+        } else {
+            let ic = c.addIc(c.outFns[fnIdOrIc].nameSym, js_bc.IC_FLAG_GLOBAL)
+            let _g = c.emitABx(js_bc.OP_LD_GLOBAL_IC, 0, ic)
+            let _s = c.emitABC(js_bc.OP_STAR, winBase - 3, 0, 0)
+            let _p = c.emitABC(js_bc.OP_CALL, winBase, argc, 0)
+        }
+    } else if callKind == 2 {
+        // Store argc in high byte of IC flags!
+        c.fns[c.curFn].ics[fnIdOrIc].flags = js_bc.IC_FLAG_METH | u16(argc << 8)
+        let _p = c.emitABx(js_bc.OP_CALL_METH_IC, winBase, fnIdOrIc)
+    } else if callKind == 3 {
+        let _p = c.emitABC(js_bc.OP_NEW_CALL, winBase, argc, 0)
+    } else {
+        let _p = c.emitABC(js_bc.OP_CALL, winBase, argc, 0)
+    }
+    c.freeRegs(mark)
+}
+
+fn (c: mut &Compiler) parseMemberAndCall(h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena, allowCall: bool): LVal {
+    if c.tok.kind == TK_NEW {
+        c.nextTok()
+        let rm = c.markRegs()
+        let _lv = c.parseMemberAndCall(h, icArena, false)
+        let calR = c.allocReg()
+        let _st = c.emitABC(js_bc.OP_STAR, calR, 0, 0)
+        c.parseCallArgsAndEmit(h, icArena, 3, 0, -1, calR)
+        c.freeRegs(rm)
+        return LVal{kind: LV_NONE, reg: 0, slot: 0, sym: js_val.NO_SYM}
+    }
+
+    var lv = c.parsePrimary(h, icArena)
+    while !c.hasErr {
+        if c.tok.kind == TK_DOT {
+            c.nextTok()
+            let propName = c.tokText(); c.nextTok()
+            let sym = h.internSym(&propName)
+            let isThis = lv.kind == LV_LOCAL && lv.reg == 0
+            // Peek ahead: if `(` and allowCall, emit fused polymorphic OP_CALL_METH_IC!
+            if allowCall && c.tok.kind == TK_LPAREN {
+                let rm = c.markRegs()
+                var recvR = 0
+                if !isThis {
+                    recvR = c.allocReg()
+                    let _s = c.emitABC(js_bc.OP_STAR, recvR, 0, 0)
+                }
+                let icIdx = c.addIc(sym, js_bc.IC_FLAG_METH)
+                c.parseCallArgsAndEmit(h, icArena, 2, icIdx, recvR, -1)
+                c.freeRegs(rm)
+                lv = LVal{kind: LV_NONE, reg: 0, slot: 0, sym: js_val.NO_SYM}
+                continue
+            }
+            if isThis {
+                // Elide redundant `LDAR r0` before `LD_THIS_PROP_IC`
+                let fi = c.curFn
+                let cur = len(c.fns[fi].code)
+                if cur > 0 && cur > c.fns[fi].lastJmpTarget && c.fns[fi].code[cur - 1] == js_bc.packABC(js_bc.OP_LDAR, byte(0), byte(0), byte(0)) {
+                    let _d = pop(mut &c.fns[fi].code)
+                }
+                let ic = c.addIc(sym, js_bc.IC_FLAG_OWN)
+                let _p = c.emitABx(js_bc.OP_LD_THIS_PROP_IC, 0, ic)
+                lv = LVal{kind: LV_THIS_PROP, reg: 0, slot: 0, sym: sym}
+            } else {
+                let objR = c.allocReg()
+                let _s = c.emitABC(js_bc.OP_STAR, objR, 0, 0)
+                let ic = c.addIc(sym, js_bc.IC_FLAG_OWN)
+                let _p = c.emitABx(js_bc.OP_LD_PROP_IC, objR, ic)
+                lv = LVal{kind: LV_PROP, reg: objR, slot: 0, sym: sym}
+            }
+            continue
+        }
+        if c.tok.kind == TK_LBRACK {
+            c.nextTok()
+            let objR = c.allocReg()
+            let _s0 = c.emitABC(js_bc.OP_STAR, objR, 0, 0)
+            let _k = c.parseExpr(h, icArena)
+            c.expect(TK_RBRACK, "']'")
+            let keyR = c.allocReg()
+            let _s1 = c.emitABC(js_bc.OP_STAR, keyR, 0, 0)
+            let _ld = c.emitABC(js_bc.OP_LD_ELEM, objR, 0, 0)
+            lv = LVal{kind: LV_ELEM, reg: objR, slot: keyR, sym: js_val.NO_SYM}
+            continue
+        }
+        if allowCall && c.tok.kind == TK_LPAREN {
+            // Check direct call to statically known top-level function (e.g., `fib(n-1)`)!
+            var directId = -1
+            if lv.kind == LV_GLOBAL {
+                var foundFid = -1
+                match c.namedFns.find(&lv.sym) {
+                    Some(fid) { foundFid = int(fid) }
+                    None {}
+                }
+                if foundFid >= 0 {
+                    let fi = c.curFn
+                    let cur = len(c.fns[fi].code)
+                    if cur > 0 && js_bc.opOf(c.fns[fi].code[cur - 1]) == js_bc.OP_LD_GLOBAL_IC {
+                        let _d = pop(mut &c.fns[fi].code)
+                        if len(c.fns[fi].ics) > 0 { let _di = pop(mut &c.fns[fi].ics) }
+                        directId = foundFid
+                    }
+                }
+            }
+            let rm = c.markRegs()
+            if directId >= 0 {
+                c.parseCallArgsAndEmit(h, icArena, 1, directId, -1, -1)
+            } else {
+                let calR = c.allocReg()
+                let _s = c.emitABC(js_bc.OP_STAR, calR, 0, 0)
+                c.parseCallArgsAndEmit(h, icArena, 0, 0, -1, calR)
+            }
+            c.freeRegs(rm)
+            lv = LVal{kind: LV_NONE, reg: 0, slot: 0, sym: js_val.NO_SYM}
+            continue
+        }
+        break
+    }
+    return lv
+}
+
+fn (c: mut &Compiler) parseUnary(h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena): LVal {
+    let k = c.tok.kind
+    if k == TK_MINUS {
+        c.nextTok()
+        if c.tok.kind == TK_NUM {
+            let s = "-" + c.tokText(); c.nextTok()
+            c.emitLoadNum(parseJsNum(&s))
+            return LVal{kind: LV_NONE, reg: 0, slot: 0, sym: js_val.NO_SYM}
+        }
+        let _u = c.parseUnary(h, icArena)
+        let _p = c.emitABC(js_bc.OP_NEG, 0, 0, 0)
+        return LVal{kind: LV_NONE, reg: 0, slot: 0, sym: js_val.NO_SYM}
+    }
+    if k == TK_PLUS {
+        c.nextTok()
+        let _u = c.parseUnary(h, icArena)
+        return LVal{kind: LV_NONE, reg: 0, slot: 0, sym: js_val.NO_SYM}
+    }
+    if k == TK_BANG {
+        c.nextTok()
+        let _u = c.parseUnary(h, icArena)
+        let _p = c.emitABC(js_bc.OP_NOT, 0, 0, 0)
+        return LVal{kind: LV_NONE, reg: 0, slot: 0, sym: js_val.NO_SYM}
+    }
+    if k == TK_TILDE {
+        c.nextTok()
+        let _u = c.parseUnary(h, icArena)
+        let _p = c.emitABC(js_bc.OP_BIT_NOT, 0, 0, 0)
+        return LVal{kind: LV_NONE, reg: 0, slot: 0, sym: js_val.NO_SYM}
+    }
+    if k == TK_TYPEOF {
+        c.nextTok()
+        let _u = c.parseUnary(h, icArena)
+        let _p = c.emitABC(js_bc.OP_TYPEOF, 0, 0, 0)
+        return LVal{kind: LV_NONE, reg: 0, slot: 0, sym: js_val.NO_SYM}
+    }
+    if k == TK_VOID {
+        c.nextTok()
+        let _u = c.parseUnary(h, icArena)
+        let _p = c.emitABC(js_bc.OP_LDA_SPEC, int(js_val.SPEC_UNDEF), 0, 0)
+        return LVal{kind: LV_NONE, reg: 0, slot: 0, sym: js_val.NO_SYM}
+    }
+    if k == TK_DELETE {
+        c.nextTok()
+        let rm = c.markRegs()
+        let lv = c.parseUnary(h, icArena)
+        if lv.kind == LV_PROP || lv.kind == LV_THIS_PROP {
+            let ic = c.addIc(lv.sym, js_bc.IC_FLAG_OWN)
+            let _p = c.emitABx(js_bc.OP_DEL_PROP, lv.reg, ic)
+        } else {
+            let _p = c.emitABC(js_bc.OP_LDA_SPEC, int(js_val.SPEC_TRUE), 0, 0)
+        }
+        c.freeRegs(rm)
+        return LVal{kind: LV_NONE, reg: 0, slot: 0, sym: js_val.NO_SYM}
+    }
+    if k == TK_INC || k == TK_DEC {
+        let isInc = k == TK_INC; c.nextTok()
+        let rm = c.markRegs()
+        let lv = c.parseMemberAndCall(h, icArena, true)
+        if lv.kind == LV_LOCAL {
+            let fi = c.curFn
+            let cur = len(c.fns[fi].code)
+            if cur > 0 && c.fns[fi].code[cur - 1] == js_bc.packABC(js_bc.OP_LDAR, byte(lv.reg), byte(0), byte(0)) {
+                let _d = pop(mut &c.fns[fi].code)
+            }
+            let _p = c.emitABC(if isInc { js_bc.OP_INC_R } else { js_bc.OP_DEC_R }, lv.reg, 0, 0)
+        } else {
+            let _a = c.emitAsBx(if isInc { js_bc.OP_ADD_SMI } else { js_bc.OP_SUB_SMI }, 0, 1)
+            c.emitStoreLVal(lv)
+        }
+        c.freeRegs(rm)
+        return LVal{kind: LV_NONE, reg: 0, slot: 0, sym: js_val.NO_SYM}
+    }
+    let rm = c.markRegs()
+    let lv = c.parseMemberAndCall(h, icArena, true)
+    if (c.tok.kind == TK_INC || c.tok.kind == TK_DEC) && !c.tok.hadNewline {
+        let isInc = c.tok.kind == TK_INC; c.nextTok()
+        let oldR = c.allocReg()
+        let _s = c.emitABC(js_bc.OP_STAR, oldR, 0, 0)
+        if lv.kind == LV_LOCAL {
+            let _p = c.emitABC(if isInc { js_bc.OP_INC_R } else { js_bc.OP_DEC_R }, lv.reg, 0, 0)
+        } else {
+            let _a = c.emitAsBx(if isInc { js_bc.OP_ADD_SMI } else { js_bc.OP_SUB_SMI }, 0, 1)
+            c.emitStoreLVal(lv)
+        }
+        let _ld = c.emitABC(js_bc.OP_LDAR, oldR, 0, 0)
+        c.freeRegs(rm)
+        return LVal{kind: LV_NONE, reg: 0, slot: 0, sym: js_val.NO_SYM}
+    }
+    if lv.kind == LV_NONE || lv.kind == LV_LOCAL || lv.kind == LV_GLOBAL || lv.kind == LV_UPVAL || lv.kind == LV_THIS_PROP {
+        c.freeRegs(rm)
+    }
+    return lv
+}
+
+fn binPrec(k: byte): int {
+    if k == TK_OR { return 1 }
+    if k == TK_AND { return 2 }
+    if k == TK_PIPE { return 3 }
+    if k == TK_CARET { return 4 }
+    if k == TK_AMP { return 5 }
+    if k == TK_EQ || k == TK_NEQ || k == TK_SEQ || k == TK_SNEQ { return 6 }
+    if k == TK_LT || k == TK_LE || k == TK_GT || k == TK_GE || k == TK_IN || k == TK_INSTANCEOF { return 7 }
+    if k == TK_SHL || k == TK_SHR || k == TK_USHR { return 8 }
+    if k == TK_PLUS || k == TK_MINUS { return 9 }
+    if k == TK_STAR || k == TK_SLASH || k == TK_PERCENT { return 10 }
+    return 0
+}
+
+fn (c: mut &Compiler) parseBinary(h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena, minPrec: int): LVal {
+    var lv = c.parseUnary(h, icArena)
+    while !c.hasErr {
+        let op = c.tok.kind
+        let p = binPrec(op)
+        if p < minPrec { break }
+        c.nextTok()
+        let prevLv = lv
+        lv = LVal{kind: LV_NONE, reg: 0, slot: 0, sym: js_val.NO_SYM}
+        if op == TK_AND {
+            let skip = c.emitAsBx(js_bc.OP_JMP_FALSE, 0, 0)
+            let _r = c.parseBinary(h, icArena, p + 1)
+            c.patchJmp(skip, c.curPc())
+            continue
+        }
+        if op == TK_OR {
+            let skip = c.emitAsBx(js_bc.OP_JMP_TRUE, 0, 0)
+            let _r = c.parseBinary(h, icArena, p + 1)
+            c.patchJmp(skip, c.curPc())
+            continue
+        }
+        // Fast immediate +/- smi16 peephole (no temp register spill!)
+        if (op == TK_PLUS || op == TK_MINUS) && c.tok.kind == TK_NUM {
+            let ns = c.tokText()
+            let nv = parseJsNum(&ns)
+            if js_val.isInt(nv) {
+                let iv = int(js_val.asInt(nv))
+                if iv >= -32768 && iv <= 32767 {
+                    // Make sure next token isn't higher precedence (*, /, %)
+                    let savedPos = c.pos; let savedLine = c.line; let savedTok = c.tok
+                    c.nextTok()
+                    if binPrec(c.tok.kind) <= p {
+                        let _a = c.emitAsBx(if op == TK_PLUS { js_bc.OP_ADD_SMI } else { js_bc.OP_SUB_SMI }, 0, iv)
+                        continue
+                    }
+                    c.pos = savedPos; c.line = savedLine; c.tok = savedTok
+                }
+            }
+        }
+        let rm = c.markRegs()
+        var lhsR = -1
+        // Elide `LDAR r; STAR tmp` when LHS is a local and RHS is a side-effect-free simple literal/ident!
+        if prevLv.kind == LV_LOCAL {
+            let fi = c.curFn
+            let cur = len(c.fns[fi].code)
+            let rhsSimple = c.tok.kind == TK_NUM || c.tok.kind == TK_STR || c.tok.kind == TK_TRUE ||
+                            c.tok.kind == TK_FALSE || c.tok.kind == TK_NULL || c.tok.kind == TK_IDENT
+            if rhsSimple && cur > 0 && cur > c.fns[fi].lastJmpTarget &&
+               c.fns[fi].code[cur - 1] == js_bc.packABC(js_bc.OP_LDAR, byte(prevLv.reg), byte(0), byte(0)) {
+                // Only safe if the next token after RHS is not an assignment/inc/dec that could mutate prevLv.reg
+                let sp = c.pos; let sl = c.line; let st = c.tok
+                c.nextTok()
+                let nk = c.tok.kind
+                let safe = !isAssignOp(nk) && nk != TK_INC && nk != TK_DEC && nk != TK_LPAREN
+                c.pos = sp; c.line = sl; c.tok = st
+                if safe {
+                    let _d = pop(mut &c.fns[fi].code)
+                    lhsR = prevLv.reg
+                }
+            }
+        }
+        if lhsR < 0 {
+            lhsR = c.allocReg()
+            let _sl = c.emitABC(js_bc.OP_STAR, lhsR, 0, 0)
+        }
+        let _r = c.parseBinary(h, icArena, p + 1)
+        var bcOp = js_bc.OP_ADD_R
+        var isCmp = false
+        if op == TK_PLUS { bcOp = js_bc.OP_ADD_R }
+        else if op == TK_MINUS { bcOp = js_bc.OP_SUB_R }
+        else if op == TK_STAR { bcOp = js_bc.OP_MUL_R }
+        else if op == TK_SLASH { bcOp = js_bc.OP_DIV_R }
+        else if op == TK_PERCENT { bcOp = js_bc.OP_MOD_R }
+        else if op == TK_AMP { bcOp = js_bc.OP_BIT_AND }
+        else if op == TK_PIPE { bcOp = js_bc.OP_BIT_OR }
+        else if op == TK_CARET { bcOp = js_bc.OP_BIT_XOR }
+        else if op == TK_SHL { bcOp = js_bc.OP_SHL_R }
+        else if op == TK_SHR { bcOp = js_bc.OP_SHR_R }
+        else if op == TK_USHR { bcOp = js_bc.OP_USHR_R }
+        else if op == TK_EQ { bcOp = js_bc.OP_EQ_LOOSE; isCmp = true }
+        else if op == TK_NEQ { bcOp = js_bc.OP_NE_LOOSE; isCmp = true }
+        else if op == TK_SEQ { bcOp = js_bc.OP_EQ_STRICT; isCmp = true }
+        else if op == TK_SNEQ { bcOp = js_bc.OP_NE_STRICT; isCmp = true }
+        else if op == TK_LT { bcOp = js_bc.OP_LT_R; isCmp = true }
+        else if op == TK_LE { bcOp = js_bc.OP_LE_R; isCmp = true }
+        else if op == TK_GT { bcOp = js_bc.OP_GT_R; isCmp = true }
+        else if op == TK_GE { bcOp = js_bc.OP_GE_R; isCmp = true }
+        let pc = c.emitABC(bcOp, lhsR, 0, 0)
+        if isCmp { c.fns[c.curFn].lastCmpPc = pc }
+        c.freeRegs(rm)
+    }
+    return lv
+}
+
+fn (c: mut &Compiler) parseCond(h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena): LVal {
+    let lv = c.parseBinary(h, icArena, 1)
+    if c.tok.kind != TK_QUESTION { return lv }
+    c.nextTok()
+    let elseJ = c.emitJmpIfFalse()
+    let _t = c.parseAssign(h, icArena)
+    c.expect(TK_COLON, "':'")
+    let endJ = c.emitAsBx(js_bc.OP_JMP, 0, 0)
+    c.patchJmp(elseJ, c.curPc())
+    let _f = c.parseAssign(h, icArena)
+    c.patchJmp(endJ, c.curPc())
+    return LVal{kind: LV_NONE, reg: 0, slot: 0, sym: js_val.NO_SYM}
+}
+
+fn (c: mut &Compiler) parseAssign(h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena): LVal {
+    let rm = c.markRegs()
+    let lv = c.parseCond(h, icArena)
+    if !isAssignOp(c.tok.kind) {
+        if lv.kind == LV_PROP || lv.kind == LV_ELEM { c.freeRegs(rm) }
+        return lv
+    }
+    let aop = c.tok.kind; c.nextTok()
+    if aop == TK_ASSIGN {
+        // Rewind the speculative load emitted for lhs when it's a pure local/global/prop/elem load!
+        if lv.kind == LV_LOCAL || lv.kind == LV_GLOBAL || lv.kind == LV_THIS_PROP || lv.kind == LV_PROP || lv.kind == LV_UPVAL || lv.kind == LV_ELEM {
+            let fi = c.curFn
+            let cur = len(c.fns[fi].code)
+            if cur > 0 && cur > c.fns[fi].lastJmpTarget {
+                let lo = js_bc.opOf(c.fns[fi].code[cur - 1])
+                if lo == js_bc.OP_LDAR || lo == js_bc.OP_LD_UPVAL || lo == js_bc.OP_LD_ELEM {
+                    let _d = pop(mut &c.fns[fi].code)
+                } else if lo == js_bc.OP_LD_GLOBAL_IC || lo == js_bc.OP_LD_THIS_PROP_IC || lo == js_bc.OP_LD_PROP_IC {
+                    let _d = pop(mut &c.fns[fi].code)
+                    if len(c.fns[fi].ics) > 0 { let _di = pop(mut &c.fns[fi].ics) }
+                }
+            }
+        }
+        let _r = c.parseAssign(h, icArena)
+        c.emitStoreLVal(lv)
+    } else {
+        let lhsR = c.allocReg()
+        let _sl = c.emitABC(js_bc.OP_STAR, lhsR, 0, 0)
+        let _r = c.parseAssign(h, icArena)
+        var bcOp = js_bc.OP_ADD_R
+        if aop == TK_PLUS_EQ { bcOp = js_bc.OP_ADD_R }
+        else if aop == TK_MINUS_EQ { bcOp = js_bc.OP_SUB_R }
+        else if aop == TK_STAR_EQ { bcOp = js_bc.OP_MUL_R }
+        else if aop == TK_SLASH_EQ { bcOp = js_bc.OP_DIV_R }
+        else if aop == TK_PERCENT_EQ { bcOp = js_bc.OP_MOD_R }
+        else if aop == TK_AMP_EQ { bcOp = js_bc.OP_BIT_AND }
+        else if aop == TK_PIPE_EQ { bcOp = js_bc.OP_BIT_OR }
+        else if aop == TK_CARET_EQ { bcOp = js_bc.OP_BIT_XOR }
+        else if aop == TK_SHL_EQ { bcOp = js_bc.OP_SHL_R }
+        else if aop == TK_SHR_EQ { bcOp = js_bc.OP_SHR_R }
+        else if aop == TK_USHR_EQ { bcOp = js_bc.OP_USHR_R }
+        let _b = c.emitABC(bcOp, lhsR, 0, 0)
+        c.emitStoreLVal(lv)
+    }
+    c.freeRegs(rm)
+    return LVal{kind: LV_NONE, reg: 0, slot: 0, sym: js_val.NO_SYM}
+}
+
+fn (c: mut &Compiler) parseExpr(h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena): LVal {
+    var lv = c.parseAssign(h, icArena)
+    while c.tok.kind == TK_COMMA && !c.hasErr {
+        c.nextTok()
+        lv = c.parseAssign(h, icArena)
+    }
+    return lv
+}
+
+// ---------------------------------------------------------------- Statements
+
+fn (c: mut &Compiler) pushLoop(isSwitch: bool, contPc: int) {
+    append(mut &c.fns[c.curFn].loops, LoopCtx{isSwitch: isSwitch, continuePc: contPc, breakJmps: [], continueJmps: []})
+}
+
+fn (c: mut &Compiler) patchLoopContinues(targetPc: int) {
+    let fi = c.curFn
+    let li = len(c.fns[fi].loops) - 1
+    for i in 0..len(c.fns[fi].loops[li].continueJmps) {
+        c.patchJmp(c.fns[fi].loops[li].continueJmps[i], targetPc)
+    }
+}
+
+fn (c: mut &Compiler) popLoopAndPatchBreaks() {
+    let lp = pop(mut &c.fns[c.curFn].loops)
+    let endPc = c.curPc()
+    for i in 0..len(lp.breakJmps) {
+        c.patchJmp(lp.breakJmps[i], endPc)
+    }
+}
+
+fn (c: mut &Compiler) parseVarDecl(h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena, consumeEnd: bool) {
+    c.nextTok() // skip var/let/const
+    while !c.hasErr {
+        if c.tok.kind != TK_IDENT { c.fail("expected variable name"); return }
+        let nm = c.tokText(); c.nextTok()
+        let isTopScript = c.fns[c.curFn].isScript && c.fns[c.curFn].scopeDepth == 0
+        var lv = LVal{kind: LV_NONE, reg: 0, slot: 0, sym: js_val.NO_SYM}
+        if isTopScript {
+            lv = LVal{kind: LV_GLOBAL, reg: 0, slot: 0, sym: h.internSym(&nm)}
+        } else {
+            let r = c.declareLocal(&nm)
+            lv = LVal{kind: LV_LOCAL, reg: r, slot: 0, sym: js_val.NO_SYM}
+        }
+        if c.tok.kind == TK_ASSIGN {
+            c.nextTok()
+            let _e = c.parseAssign(h, icArena)
+            c.emitStoreLVal(lv)
+        } else if !isTopScript {
+            let _u = c.emitABC(js_bc.OP_LDA_SPEC, int(js_val.SPEC_UNDEF), 0, 0)
+            c.emitStoreLVal(lv)
+        }
+        if c.tok.kind == TK_COMMA { c.nextTok() } else { break }
+    }
+    if consumeEnd { c.consumeSemi() }
+}
+
+fn (c: mut &Compiler) parseStmt(h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena) {
+    let k = c.tok.kind
+    if k == TK_SEMI { c.nextTok(); return }
+    if k == TK_LBRACE {
+        c.nextTok()
+        c.fns[c.curFn].scopeDepth += 1
+        while c.tok.kind != TK_RBRACE && c.tok.kind != TK_EOF && !c.hasErr {
+            c.parseStmt(h, icArena)
+        }
+        c.fns[c.curFn].scopeDepth -= 1
+        c.expect(TK_RBRACE, "'}'")
+        return
+    }
+    if k == TK_VAR || k == TK_LET || k == TK_CONST {
+        c.parseVarDecl(h, icArena, true)
+        return
+    }
+    if k == TK_FUNCTION {
+        c.nextTok()
+        if c.tok.kind != TK_IDENT { c.fail("expected function name"); return }
+        let nm = c.tokText(); let sym = h.internSym(&nm); c.nextTok()
+        let fnId = c.parseFunctionBody(h, icArena, &nm, sym, true)
+        let er = c.fns[c.curFn].envReg
+        let _mc = c.emitABx(js_bc.OP_MAKE_CLOSURE, if er >= 0 { er } else { 255 }, int(fnId))
+        if c.fns[c.curFn].isScript && c.fns[c.curFn].scopeDepth == 0 {
+            append(mut &c.hoistedFns, HoistedFn{sym: sym, fnId: fnId})
+            let ic = c.addIc(sym, js_bc.IC_FLAG_GLOBAL)
+            let _st = c.emitABx(js_bc.OP_ST_GLOBAL_IC, 0, ic)
+        } else {
+            let r = c.declareLocal(&nm)
+            let _st = c.emitABC(js_bc.OP_STAR, r, 0, 0)
+        }
+        return
+    }
+    if k == TK_RETURN {
+        c.nextTok()
+        if c.tok.kind == TK_SEMI || c.tok.kind == TK_RBRACE || c.tok.kind == TK_EOF || c.tok.hadNewline {
+            let _u = c.emitABC(js_bc.OP_LDA_SPEC, int(js_val.SPEC_UNDEF), 0, 0)
+        } else {
+            let _e = c.parseExpr(h, icArena)
+        }
+        c.consumeSemi()
+        let _r = c.emitABC(js_bc.OP_RET, 0, 0, 0)
+        return
+    }
+    if k == TK_IF {
+        c.nextTok()
+        c.expect(TK_LPAREN, "'('")
+        let _cond = c.parseExpr(h, icArena)
+        c.expect(TK_RPAREN, "')'")
+        let elseJ = c.emitJmpIfFalse()
+        c.parseStmt(h, icArena)
+        if c.tok.kind == TK_ELSE {
+            c.nextTok()
+            let endJ = c.emitAsBx(js_bc.OP_JMP, 0, 0)
+            c.patchJmp(elseJ, c.curPc())
+            c.parseStmt(h, icArena)
+            c.patchJmp(endJ, c.curPc())
+        } else {
+            c.patchJmp(elseJ, c.curPc())
+        }
+        return
+    }
+    if k == TK_WHILE {
+        c.nextTok()
+        c.fns[c.curFn].hasLoops = true
+        let loopTop = c.curPc()
+        c.fns[c.curFn].lastJmpTarget = loopTop
+        c.expect(TK_LPAREN, "'('")
+        let _cond = c.parseExpr(h, icArena)
+        c.expect(TK_RPAREN, "')'")
+        let exitJ = c.emitJmpIfFalse()
+        c.pushLoop(false, loopTop)
+        c.parseStmt(h, icArena)
+        c.patchLoopContinues(loopTop)
+        let _b = c.emitAsBx(js_bc.OP_JMP, 0, loopTop - (c.curPc() + 1))
+        c.patchJmp(exitJ, c.curPc())
+        c.popLoopAndPatchBreaks()
+        return
+    }
+    if k == TK_DO {
+        c.nextTok()
+        c.fns[c.curFn].hasLoops = true
+        let loopTop = c.curPc()
+        c.fns[c.curFn].lastJmpTarget = loopTop
+        c.pushLoop(false, -1)
+        c.parseStmt(h, icArena)
+        let condPc = c.curPc()
+        c.patchLoopContinues(condPc)
+        c.expect(TK_WHILE, "'while'")
+        c.expect(TK_LPAREN, "'('")
+        let _cond = c.parseExpr(h, icArena)
+        c.expect(TK_RPAREN, "')'")
+        c.consumeSemi()
+        let _b = c.emitAsBx(js_bc.OP_JMP_TRUE, 0, loopTop - (c.curPc() + 1))
+        c.popLoopAndPatchBreaks()
+        return
+    }
+    if k == TK_FOR {
+        c.nextTok()
+        c.fns[c.curFn].hasLoops = true
+        c.expect(TK_LPAREN, "'('")
+        if c.tok.kind != TK_SEMI {
+            if c.tok.kind == TK_VAR || c.tok.kind == TK_LET || c.tok.kind == TK_CONST {
+                c.parseVarDecl(h, icArena, false)
+            } else {
+                let _e = c.parseExpr(h, icArena)
+            }
+        }
+        c.expect(TK_SEMI, "';'")
+        let condPc = c.curPc()
+        c.fns[c.curFn].lastJmpTarget = condPc
+        var exitJ = -1
+        if c.tok.kind != TK_SEMI {
+            let _cond = c.parseExpr(h, icArena)
+            exitJ = c.emitJmpIfFalse()
+        }
+        c.expect(TK_SEMI, "';'")
+        // Save step expression source position so we compile body first, then step!
+        let hasStep = c.tok.kind != TK_RPAREN
+        let stepPos = c.pos; let stepLine = c.line; let stepTok = c.tok
+        if hasStep {
+            var depth = 0
+            while c.tok.kind != TK_EOF {
+                if c.tok.kind == TK_LPAREN { depth += 1 }
+                else if c.tok.kind == TK_RPAREN {
+                    if depth == 0 { break }
+                    depth -= 1
+                }
+                c.nextTok()
+            }
+        }
+        c.expect(TK_RPAREN, "')'")
+        let bodyPc = c.curPc()
+        c.pushLoop(false, -1)
+        c.parseStmt(h, icArena)
+        let stepPc = c.curPc()
+        c.patchLoopContinues(stepPc)
+        if hasStep {
+            let afterPos = c.pos; let afterLine = c.line; let afterTok = c.tok
+            c.pos = stepPos; c.line = stepLine; c.tok = stepTok
+            let _st = c.parseExpr(h, icArena)
+            c.pos = afterPos; c.line = afterLine; c.tok = afterTok
+        }
+        // Peephole fuse `for (..; i < lim; i++)` / `++i` -> `OP_INC_LT_LOOP rIdx, rLim, dist`!
+        var fused = false
+        let fi = c.curFn
+        let stepLen = len(c.fns[fi].code) - stepPc
+        if exitJ == condPc + 1 && stepPc - bodyPc <= 250 {
+            let c0 = c.fns[fi].code[condPc]
+            let c1 = c.fns[fi].code[condPc + 1]
+            if js_bc.opOf(c0) == js_bc.OP_LDAR && js_bc.opOf(c1) == js_bc.OP_JMP_LT_R {
+                let rIdx = js_bc.regA(c1); let rLim = js_bc.regA(c0)
+                if stepLen == 1 && js_bc.opOf(c.fns[fi].code[stepPc]) == js_bc.OP_INC_R && js_bc.regA(c.fns[fi].code[stepPc]) == rIdx {
+                    c.fns[fi].code[stepPc] = js_bc.packABC(js_bc.OP_INC_LT_LOOP, byte(rIdx), byte(rLim), byte(stepPc - bodyPc))
+                    fused = true
+                } else if stepLen == 4 &&
+                          js_bc.opOf(c.fns[fi].code[stepPc]) == js_bc.OP_LDAR && js_bc.regA(c.fns[fi].code[stepPc]) == rIdx &&
+                          js_bc.opOf(c.fns[fi].code[stepPc + 1]) == js_bc.OP_STAR &&
+                          js_bc.opOf(c.fns[fi].code[stepPc + 2]) == js_bc.OP_INC_R && js_bc.regA(c.fns[fi].code[stepPc + 2]) == rIdx &&
+                          js_bc.opOf(c.fns[fi].code[stepPc + 3]) == js_bc.OP_LDAR {
+                    let _d1 = pop(mut &c.fns[fi].code); let _d2 = pop(mut &c.fns[fi].code); let _d3 = pop(mut &c.fns[fi].code)
+                    c.fns[fi].code[stepPc] = js_bc.packABC(js_bc.OP_INC_LT_LOOP, byte(rIdx), byte(rLim), byte(stepPc - bodyPc))
+                    fused = true
+                }
+            }
+        }
+        if !fused {
+            let _b = c.emitAsBx(js_bc.OP_JMP, 0, condPc - (c.curPc() + 1))
+        }
+        if exitJ >= 0 { c.patchJmp(exitJ, c.curPc()) }
+        c.popLoopAndPatchBreaks()
+        return
+    }
+    if k == TK_SWITCH {
+        c.nextTok()
+        c.expect(TK_LPAREN, "'('")
+        let rm = c.markRegs()
+        let discR = c.allocReg()
+        let _d = c.parseExpr(h, icArena)
+        let _sd = c.emitABC(js_bc.OP_STAR, discR, 0, 0)
+        c.expect(TK_RPAREN, "')'")
+        c.expect(TK_LBRACE, "'{'")
+        c.pushLoop(true, -1)
+        var prevMiss = -1
+        var prevFall = -1
+        var defJmp = -1
+        while c.tok.kind != TK_RBRACE && c.tok.kind != TK_EOF && !c.hasErr {
+            if c.tok.kind == TK_CASE {
+                c.nextTok()
+                if prevMiss >= 0 { c.patchJmp(prevMiss, c.curPc()) }
+                let _cv = c.parseExpr(h, icArena)
+                c.expect(TK_COLON, "':'")
+                let _cmp = c.emitABC(js_bc.OP_EQ_STRICT, discR, 0, 0)
+                prevMiss = c.emitAsBx(js_bc.OP_JMP_FALSE, 0, 0)
+                if prevFall >= 0 { c.patchJmp(prevFall, c.curPc()); prevFall = -1 }
+                while c.tok.kind != TK_CASE && c.tok.kind != TK_DEFAULT && c.tok.kind != TK_RBRACE && c.tok.kind != TK_EOF && !c.hasErr {
+                    c.parseStmt(h, icArena)
+                }
+                prevFall = c.emitAsBx(js_bc.OP_JMP, 0, 0)
+            } else if c.tok.kind == TK_DEFAULT {
+                c.nextTok(); c.expect(TK_COLON, "':'")
+                if prevMiss >= 0 { c.patchJmp(prevMiss, c.curPc()); prevMiss = -1 }
+                if prevFall >= 0 { c.patchJmp(prevFall, c.curPc()); prevFall = -1 }
+                while c.tok.kind != TK_CASE && c.tok.kind != TK_RBRACE && c.tok.kind != TK_EOF && !c.hasErr {
+                    c.parseStmt(h, icArena)
+                }
+                defJmp = -1
+            } else {
+                c.fail("expected case or default in switch"); break
+            }
+        }
+        if prevMiss >= 0 { c.patchJmp(prevMiss, c.curPc()) }
+        if prevFall >= 0 { c.patchJmp(prevFall, c.curPc()) }
+        let _unused = defJmp
+        c.expect(TK_RBRACE, "'}'")
+        c.popLoopAndPatchBreaks()
+        c.freeRegs(rm)
+        return
+    }
+    if k == TK_BREAK {
+        c.nextTok(); c.consumeSemi()
+        let fi = c.curFn
+        if len(c.fns[fi].loops) == 0 { c.fail("break outside loop/switch"); return }
+        let j = c.emitAsBx(js_bc.OP_JMP, 0, 0)
+        append(mut &c.fns[fi].loops[len(c.fns[fi].loops) - 1].breakJmps, j)
+        return
+    }
+    if k == TK_CONTINUE {
+        c.nextTok(); c.consumeSemi()
+        let fi = c.curFn
+        var li = len(c.fns[fi].loops) - 1
+        while li >= 0 && c.fns[fi].loops[li].isSwitch { li -= 1 }
+        if li < 0 { c.fail("continue outside loop"); return }
+        let j = c.emitAsBx(js_bc.OP_JMP, 0, 0)
+        append(mut &c.fns[fi].loops[li].continueJmps, j)
+        return
+    }
+    if k == TK_THROW {
+        c.nextTok()
+        c.fns[c.curFn].hasThrows = true
+        let _e = c.parseExpr(h, icArena)
+        c.consumeSemi()
+        let _t = c.emitABC(js_bc.OP_THROW, 0, 0, 0)
+        return
+    }
+    if k == TK_TRY {
+        c.nextTok()
+        c.fns[c.curFn].hasThrows = true
+        let tryStart = c.curPc()
+        c.parseStmt(h, icArena)
+        let tryEnd = c.curPc()
+        let skipCatch = c.emitAsBx(js_bc.OP_JMP, 0, 0)
+        if c.tok.kind == TK_CATCH {
+            c.nextTok()
+            var catchReg = 0xFFFF
+            if c.tok.kind == TK_LPAREN {
+                c.nextTok()
+                if c.tok.kind == TK_IDENT {
+                    let cnm = c.tokText(); c.nextTok()
+                    catchReg = c.declareLocal(&cnm)
+                }
+                c.expect(TK_RPAREN, "')'")
+            }
+            let handlerPc = c.curPc()
+            c.fns[c.curFn].lastJmpTarget = handlerPc
+            append(mut &c.fns[c.curFn].excTable, js_bc.ExceptionRange{
+                startBcPc: u32(tryStart), endBcPc: u32(tryEnd),
+                handlerBcPc: u32(handlerPc), catchReg: u16(catchReg), pad: u16(0)
+            })
+            c.parseStmt(h, icArena)
+        }
+        c.patchJmp(skipCatch, c.curPc())
+        if c.tok.kind == TK_FINALLY {
+            c.nextTok()
+            c.parseStmt(h, icArena)
+        }
+        return
+    }
+    // Expression statement
+    let _e = c.parseExpr(h, icArena)
+    c.consumeSemi()
+}
+
+// ---------------------------------------------------------------- Public Entry Point
+
+pub type CompileOutput = record {
+    pub entryFnId: u32
+    pub hoistedFns: []HoistedFn
+}
+
+pub fn compileScript(src: &str, h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena, outFns: mut &[]js_bc.FunctionHeader): Result[CompileOutput, str] {
+    let existing = replace(outFns, [])
+    var c = Compiler{
+        src: src.clone(), pos: 0, line: 1,
+        tok: Token{kind: TK_EOF, start: 0, length: 0, line: 1, hadNewline: false},
+        fns: [], curFn: -1, outFns: existing,
+        namedFns: newFastMap(), hoistedFns: [], err: "", hasErr: false
+    }
+    // Pre-populate namedFns with any previously compiled top-level functions
+    for i in 0..len(c.outFns) {
+        if c.outFns[i].nameSym != js_val.NO_SYM {
+            c.namedFns.put(c.outFns[i].nameSym, c.outFns[i].fnId)
+        }
+    }
+    c.nextTok()
+    let scriptId = c.pushFn("<script>", js_val.NO_SYM, 0, true)
+    while c.tok.kind != TK_EOF && !c.hasErr {
+        c.parseStmt(h, icArena)
+    }
+    // Script returns last ACC value (already in ACC!)
+    let _r = c.emitABC(js_bc.OP_RET, 0, 0, 0)
+    let _id = c.popFn(h, icArena)
+    let _old = replace(outFns, replace(mut &c.outFns, []))
+    if c.hasErr { return Err(c.err.clone()) }
+    return Ok(CompileOutput{entryFnId: scriptId, hoistedFns: replace(mut &c.hoistedFns, [])})
+}

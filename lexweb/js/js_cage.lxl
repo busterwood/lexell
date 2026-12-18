@@ -22,9 +22,19 @@ extern "c" fn cPeekByte(p: ptr, i: int): int as "lxllib_peek"
 extern "c" fn cPokeByte(p: ptr, i: int, v: int) as "lxllib_poke"
 extern "c" fn cPeekI32(p: ptr, i: int): int as "lxllib_peek_i32"
 extern "c" fn cPokeI32(p: ptr, i: int, v: int) as "lxllib_poke_i32"
-extern "c" fn cPeekU64(p: ptr, i: int): u64 as "lxllib_peek_ptr"
-extern "c" fn cPokeU64(p: ptr, i: int, v: u64) as "lxllib_poke_ptr"
+extern "c" fn cPeekPtr(p: ptr, i: int): ptr as "lxllib_peek_ptr"
 extern "c" fn cPtrAddr(p: ptr): int as "lxllib_ptr_addr"
+
+pub fn peekU64(p: ptr, qIdx: int): u64 {
+    return js_val.intBitsToU64(cPtrAddr(cPeekPtr(p, qIdx)))
+}
+
+pub fn pokeU64(p: ptr, qIdx: int, v: u64) {
+    let lo = int(js_val.u32BitsToI32(u32(v & u64(0xFFFFFFFF))))
+    let hi = int(js_val.u32BitsToI32(u32((v >> 32) & u64(0xFFFFFFFF))))
+    cPokeI32(p, qIdx << 1, lo)
+    cPokeI32(p, (qIdx << 1) + 1, hi)
+}
 
 const PROT_NONE: int      = 0
 const PROT_READ: int      = 1
@@ -158,6 +168,8 @@ pub type Heap = record {
     // Pitfall #3: Unconditional 4-slot temp root pins for host/runtime helpers
     pub tempPins: []js_val.JsVal
     pub extraRoots: []js_val.JsVal
+    pub stackBase: ptr
+    pub stackLiveSlots: int
     pub microtaskQueue: []js_val.JsVal
     pub microtaskHead: int
     pub microtaskTail: int
@@ -224,6 +236,8 @@ pub fn newHeap(): Heap {
         promiseProtoOff: u32(0),
         tempPins: array(4, js_val.JS_UNDEF),
         extraRoots: withCapacity(64),
+        stackBase: nullPtr(),
+        stackLiveSlots: 0,
         microtaskQueue: array(4096, js_val.JS_UNDEF),
         microtaskHead: 0,
         microtaskTail: 0,
@@ -234,14 +248,17 @@ pub fn newHeap(): Heap {
         needMajorGc: false
     }
     // Allocate core Old-Gen prototypes & global object (non-moving)
-    h.objectProtoOff = h.allocOldCell(SCHEMA_EMPTY, true)
+    // Object.prototype has null [[Prototype]] (protoOff = 0) so prototype walks terminate cleanly!
+    let objProtoSchema = h.makeProtoSchema(u32(0))
+    h.objectProtoOff = h.allocOldCell(objProtoSchema, true)
+    h.schemas[int(SCHEMA_EMPTY)].protoOff = h.objectProtoOff
     h.arrayProtoOff = h.allocOldCell(SCHEMA_EMPTY, true)
     h.funcProtoOff = h.allocOldCell(SCHEMA_EMPTY, true)
     h.promiseProtoOff = h.allocOldCell(SCHEMA_EMPTY, true)
     h.globalOff = h.allocOldCell(SCHEMA_EMPTY, true)
-    h.schemas[int(SCHEMA_EMPTY)].protoOff = h.objectProtoOff
     h.schemas[int(SCHEMA_ARRAY)].protoOff = h.arrayProtoOff
     h.schemas[int(SCHEMA_CLOSURE)].protoOff = h.funcProtoOff
+    h.schemas[int(SCHEMA_NATIVE_FN)].protoOff = h.funcProtoOff
     h.schemas[int(SCHEMA_PROMISE)].protoOff = h.promiseProtoOff
     return h
 }
@@ -273,11 +290,11 @@ pub fn (h: mut &Heap) writeU32(off: u32, v: u32) {
 }
 
 pub fn (h: &Heap) readU64(off: u32): u64 {
-    return cPeekU64(h.cage, int(off >> 3))
+    return peekU64(h.cage, int(off >> 3))
 }
 
 pub fn (h: mut &Heap) writeU64(off: u32, v: u64) {
-    cPokeU64(h.cage, int(off >> 3), v)
+    pokeU64(h.cage, int(off >> 3), v)
 }
 
 pub fn (h: &Heap) cellShape(off: u32): u32 { return h.readU32(off) }
@@ -858,8 +875,9 @@ pub fn (h: mut &Heap) setProp(objOff: u32, symId: js_val.SymId, val: js_val.JsVa
         h.writeObjSlot(objOff, sl, val)
         return
     }
-    // Transition to dictionary mode beyond 16 properties (Spec v3 §3.2)
-    if int(h.schemas[int(sid)].propCount) >= 16 {
+    // Transition to dictionary mode beyond 16 properties (global singleton allows up to 512 for O(1) Global ICs)
+    let dictLimit = if objOff == h.globalOff { 512 } else { 16 }
+    if int(h.schemas[int(sid)].propCount) >= dictLimit {
         h.transitionToDict(objOff)
         h.dictSet(objOff, symId, val)
         return
@@ -954,6 +972,25 @@ pub fn (h: mut &Heap) arrayPush(arrOff: u32, val: js_val.JsVal): int {
     let n = h.arrayLen(arrOff)
     h.arraySet(arrOff, n, val)
     return n + 1
+}
+
+pub fn (h: mut &Heap) arrayPop(arrOff: u32): js_val.JsVal {
+    let n = h.arrayLen(arrOff)
+    if n <= 0 { return js_val.JS_UNDEF }
+    let v = h.arrayGet(arrOff, n - 1)
+    let buf = h.cellAuxOff(arrOff)
+    if buf != u32(0) { h.writeU64(buf + u32(8 + (n - 1) * 8), js_val.JS_HOLE) }
+    h.writeInlineProp(arrOff, 0, js_val.valInt(i32(n - 1)))
+    return v
+}
+
+pub fn (h: mut &Heap) newNativeFn(nativeId: u32): u32 {
+    let off = h.allocOldCell(SCHEMA_NATIVE_FN, false)
+    h.setCellAuxRaw(off, nativeId)
+    h.writeInlineProp(off, 0, js_val.JS_UNDEF)
+    h.writeInlineProp(off, 1, js_val.JS_UNDEF)
+    h.writeInlineProp(off, 2, js_val.JS_UNDEF)
+    return off
 }
 
 pub fn (h: mut &Heap) newClosure(fnId: u32, envVal: js_val.JsVal, codePtr: u64, stackBase: ptr, activeRbx: ptr): u32 {
@@ -1129,15 +1166,21 @@ pub fn (h: mut &Heap) collectMinor(stackBase: ptr, activeRbx: ptr): GcStats {
         mt = (mt + 1) & 4095
     }
 
-    // 2. Scan active VM stack range [stackBase .. activeRbx + 256*8) if mid-turn
+    // 2. Scan active VM stack range [stackBase .. activeRbx) or [h.stackBase .. h.stackLiveSlots)
     let baseAddr = cPtrAddr(stackBase)
     let topAddr = cPtrAddr(activeRbx)
     if baseAddr != 0 && topAddr > baseAddr {
         let nSlots = (topAddr - baseAddr) / 8
         for i in 0..nSlots {
-            let v = cPeekU64(stackBase, i)
+            let v = peekU64(stackBase, i)
             let nv = h.evacuateVal(v)
-            if nv != v { cPokeU64(stackBase, i, nv) }
+            if nv != v { pokeU64(stackBase, i, nv) }
+        }
+    } else if !isNull(h.stackBase) && h.stackLiveSlots > 0 {
+        for i in 0..h.stackLiveSlots {
+            let v = peekU64(h.stackBase, i)
+            let nv = h.evacuateVal(v)
+            if nv != v { pokeU64(h.stackBase, i, nv) }
         }
     }
 
@@ -1322,7 +1365,9 @@ pub fn (h: mut &Heap) collectMajor(stackBase: ptr, activeRbx: ptr): GcStats {
     let topAddr = cPtrAddr(activeRbx)
     if baseAddr != 0 && topAddr > baseAddr {
         let nSlots = (topAddr - baseAddr) / 8
-        for i in 0..nSlots { h.markValMajor(cPeekU64(stackBase, i)) }
+        for i in 0..nSlots { h.markValMajor(peekU64(stackBase, i)) }
+    } else if !isNull(h.stackBase) && h.stackLiveSlots > 0 {
+        for i in 0..h.stackLiveSlots { h.markValMajor(peekU64(h.stackBase, i)) }
     }
 
     // 2. Drain mark worklist
