@@ -49,18 +49,31 @@ fetch_quickjs() {
     make -C "${dst}" -j4 qjs
 }
 
+fetch_speedometer3() {
+    local dst="${SUITES_DIR}/speedometer3"
+    if [ -d "${dst}/.git" ] && [ -f "${dst}/resources/tests.mjs" ]; then
+        echo "[fetch_suites] Speedometer 3.1 already present at ${dst}"
+    else
+        echo "[fetch_suites] Cloning WebKit/Speedometer (release/3.1)..."
+        rm -rf "${dst}"
+        git clone --depth 1 --branch release/3.1 https://github.com/WebKit/Speedometer.git "${dst}"
+    fi
+}
+
 MODE="${1:-all}"
 case "${MODE}" in
-    octane)    fetch_octane ;;
-    sunspider) fetch_sunspider ;;
-    quickjs)   fetch_quickjs ;;
+    octane)       fetch_octane ;;
+    sunspider)    fetch_sunspider ;;
+    quickjs)      fetch_quickjs ;;
+    speedometer3) fetch_speedometer3 ;;
     all)
         fetch_octane
         fetch_sunspider
         fetch_quickjs
+        fetch_speedometer3
         ;;
     *)
-        echo "Usage: $0 [all|octane|sunspider|quickjs]" >&2
+        echo "Usage: $0 [all|octane|sunspider|quickjs|speedometer3]" >&2
         exit 2
         ;;
 esac
