@@ -212,6 +212,7 @@ pub type Vm = record {
     // Tier-1 JIT tuning knobs
     pub jitEnabled: bool
     pub jitThreshold: u32
+    pub jitTrampolinePtr: ptr
     pub tier1Hook: fn(mut &Vm, int, int, int, bool): js_val.JsVal
     pub icHits: int
     pub icMisses: int
@@ -312,6 +313,7 @@ pub fn newVm(): Vm {
         quietPrint: false,
         jitEnabled: false,
         jitThreshold: u32(30),
+        jitTrampolinePtr: nullPtr(),
         tier1Hook: dummyTier1Hook,
         icHits: 0,
         icMisses: 0
@@ -506,6 +508,7 @@ pub fn newVm(): Vm {
     vm.h.writeU32(js_cage.CAGE_STR_PROTO_DIRTY_OFF, u32(0))
     vm.h.writeU32(js_cage.CAGE_FUNC_PROTO_DIRTY_OFF, u32(0))
     vm.h.writeU32(js_cage.CAGE_MATH_DIRTY_OFF, u32(0))
+    vm.h.writeU32(js_cage.CAGE_FORIN_SHAPE_OFF, js_val.NO_SHAPE)
 
     return vm
 }
@@ -571,6 +574,10 @@ pub fn (vm: mut &Vm) toStringLex(v: js_val.JsVal): str {
         let f = js_val.asFloat(v)
         if f != f { return "NaN" }
         if f == 0.0f { return "0" }
+        if f >= -2147483648.0f && f <= 2147483647.0f {
+            let iv = int(f)
+            if float(iv) == f { return intToStr(iv) }
+        }
         return floatToStr(f)
     }
     if v == js_val.JS_UNDEF { return "undefined" }
@@ -598,8 +605,31 @@ pub fn (vm: mut &Vm) toStringLex(v: js_val.JsVal): str {
     return ""
 }
 
+fn smallUintToInlineStr(n: int): js_val.JsVal {
+    if n < 10 { return (js_val.TAG_ISTR_BASE + (u64(1) << 48)) | u64(48 + n) }
+    var v = n
+    var pay = u64(0)
+    var k = 0
+    while v > 0 {
+        pay = (pay << 8) | u64(48 + (v % 10))
+        v = v / 10
+        k += 1
+    }
+    return (js_val.TAG_ISTR_BASE + (u64(k) << 48)) | pay
+}
+
 pub fn (vm: mut &Vm) toStringVal(v: js_val.JsVal): js_val.JsVal {
     if js_val.isStr(v) { return v }
+    if js_val.isInt(v) {
+        let iv = int(js_val.asInt(v))
+        if iv >= 0 && iv <= 999999 { return smallUintToInlineStr(iv) }
+    } else if js_val.isFloat(v) {
+        let f = js_val.asFloat(v)
+        if f >= 0.0f && f <= 999999.0f {
+            let iv = int(f)
+            if float(iv) == f { return smallUintToInlineStr(iv) }
+        }
+    }
     let s = vm.toStringLex(v)
     return vm.h.newStr(&s)
 }
@@ -754,19 +784,28 @@ pub fn (vm: mut &Vm) forInKeys(objVal: js_val.JsVal): js_val.JsVal {
         let off0 = js_val.asObjOff(objVal)
         let sid0 = vm.h.cellShape(off0)
         if off0 != vm.h.globalOff && sid0 >= js_cage.FIRST_USER_SCHEMA && vm.h.schemas[int(sid0)].protoOff == vm.h.objectProtoOff {
-            if sid0 != vm.forInCacheShape {
-                vm.forInCacheShape = sid0
-                vm.forInCacheKeys = withCapacity(len(vm.h.schemas[int(sid0)].propOrder))
+            if sid0 != vm.h.forInCacheShape {
                 let ord = vm.h.schemas[int(sid0)].propOrder.clone()
-                for i in 0..len(ord) {
-                    let s = vm.h.symName(ord[i]).clone()
-                    append(mut &vm.forInCacheKeys, vm.h.newStrInterned(&s))
+                let kn = len(ord)
+                let arrOff = vm.h.allocOldCell(js_cage.SCHEMA_ARRAY, false)
+                vm.h.writeInlineProp(arrOff, 0, js_val.valInt(i32(kn)))
+                vm.h.writeInlineProp(arrOff, 1, js_val.valObj(vm.h.arrayProtoOff))
+                vm.h.writeInlineProp(arrOff, 2, js_val.valInt(i32(0)))
+                if kn > 0 {
+                    let aux = vm.h.allocVarSliceOld(arrOff, kn, js_val.JS_HOLE)
+                    vm.h.setCellAuxOff(arrOff, aux)
+                    for i in 0..kn {
+                        let s = vm.h.symName(ord[i]).clone()
+                        vm.h.writeU64(aux + u32(8 + i * 8), vm.h.newStrInterned(&s))
+                    }
                 }
+                let arrVal = js_val.valObj(arrOff)
+                vm.h.forInCacheShape = sid0
+                vm.h.forInCacheArrVal = arrVal
+                vm.h.writeU32(js_cage.CAGE_FORIN_SHAPE_OFF, sid0)
+                vm.h.writeU64(js_cage.CAGE_FORIN_ARR_OFF, arrVal)
             }
-            let kn = len(vm.forInCacheKeys)
-            let arrOff = vm.h.newArray(kn, nullPtr(), nullPtr())
-            for i in 0..kn { vm.h.arraySet(arrOff, i, vm.forInCacheKeys[i]) }
-            return js_val.valObj(arrOff)
+            return vm.h.forInCacheArrVal
         }
     }
     vm.h.tempPins[1] = objVal
@@ -1691,10 +1730,26 @@ fn (vm: mut &Vm) callNative(natId: u32, winBase: int, argc: int, isNew: bool): j
     if natId == NAT_NUM_TO_STR {
         let radix = if argc >= 1 && vm.stkGet(winBase + 1) != js_val.JS_UNDEF { int(vm.toInt32(vm.stkGet(winBase + 1))) } else { 10 }
         if radix == 10 || radix < 2 || radix > 36 { return vm.toStringVal(thisVal) }
-        let f = vm.toNumber(thisVal)
-        if f != f { return vm.h.newStrInterned("NaN") }
-        var n = int(f.trunc())
-        if n == 0 { return vm.h.newStrInterned("0") }
+        var n = 0
+        if js_val.isInt(thisVal) {
+            n = int(js_val.asInt(thisVal))
+        } else {
+            let f = vm.toNumber(thisVal)
+            if f != f { return vm.h.newStrInterned("NaN") }
+            n = int(f.trunc())
+        }
+        if n == 0 { return (js_val.TAG_ISTR_BASE + (u64(1) << 48)) | u64(48) }
+        if n > 0 && n < radix {
+            let ch = if n < 10 { 48 + n } else { 87 + n }
+            return (js_val.TAG_ISTR_BASE + (u64(1) << 48)) | u64(ch)
+        }
+        if n > 0 && n < radix * radix {
+            let hi = n / radix
+            let lo = n % radix
+            let c0 = if hi < 10 { 48 + hi } else { 87 + hi }
+            let c1 = if lo < 10 { 48 + lo } else { 87 + lo }
+            return (js_val.TAG_ISTR_BASE + (u64(2) << 48)) | u64(c0) | (u64(c1) << 8)
+        }
         let neg = n < 0
         if neg { n = -n }
         let digits = "0123456789abcdefghijklmnopqrstuvwxyz"
