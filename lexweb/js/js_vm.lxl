@@ -135,6 +135,10 @@ pub type Vm = record {
     pub functions: []js_bc.FunctionHeader
     pub regexes: []JsRegex
     pub regexCache: FastMap[str, int]
+    pub evalCache: FastMap[str, u32]
+    pub forInCacheShape: u32
+    pub forInCacheKeys: []js_val.JsVal
+    pub asciiSyms: []u32
     pub vmStack: ptr
     pub vmStackAddr: int
 
@@ -231,6 +235,10 @@ pub fn newVm(): Vm {
         functions: withCapacity(64),
         regexes: withCapacity(32),
         regexCache: newFastMap(),
+        evalCache: newFastMap(),
+        forInCacheShape: js_val.NO_SHAPE,
+        forInCacheKeys: [],
+        asciiSyms: array(256, js_val.NO_SYM),
         vmStack: stk,
         vmStackAddr: stkAddr,
         symPrototype: symPrototype,
@@ -603,6 +611,25 @@ pub fn (vm: mut &Vm) opInstanceof(objVal: js_val.JsVal, ctorVal: js_val.JsVal): 
 }
 
 pub fn (vm: mut &Vm) forInKeys(objVal: js_val.JsVal): js_val.JsVal {
+    if js_val.isObj(objVal) {
+        let off0 = js_val.asObjOff(objVal)
+        let sid0 = vm.h.cellShape(off0)
+        if sid0 >= js_cage.FIRST_USER_SCHEMA && vm.h.schemas[int(sid0)].protoOff == vm.h.objectProtoOff {
+            if sid0 != vm.forInCacheShape {
+                vm.forInCacheShape = sid0
+                vm.forInCacheKeys = withCapacity(len(vm.h.schemas[int(sid0)].propOrder))
+                let ord = vm.h.schemas[int(sid0)].propOrder.clone()
+                for i in 0..len(ord) {
+                    let s = vm.h.symName(ord[i]).clone()
+                    append(mut &vm.forInCacheKeys, vm.h.newStrInterned(&s))
+                }
+            }
+            let kn = len(vm.forInCacheKeys)
+            let arrOff = vm.h.newArray(kn, nullPtr(), nullPtr())
+            for i in 0..kn { vm.h.arraySet(arrOff, i, vm.forInCacheKeys[i]) }
+            return js_val.valObj(arrOff)
+        }
+    }
     let arrOff = vm.h.newArray(8, nullPtr(), nullPtr())
     if !js_val.isObj(objVal) { return js_val.valObj(arrOff) }
     var cur = js_val.asObjOff(objVal)
@@ -999,14 +1026,30 @@ fn parseArrayIndexStr(s: &str): int {
     return v
 }
 
+fn (vm: mut &Vm) symForKeyVal(keyVal: js_val.JsVal): u32 {
+    if js_val.isInlineStr(keyVal) && js_val.inlineStrLen(keyVal) == 1 {
+        let ch = int(js_val.inlineStrByte(keyVal, 0))
+        var sym = vm.asciiSyms[ch]
+        if sym == js_val.NO_SYM {
+            let bs = [byte(ch)]
+            let s = strFromBytes(&bs)
+            sym = vm.h.internSym(&s)
+            vm.asciiSyms[ch] = sym
+        }
+        return sym
+    }
+    if js_val.isHeapStr(keyVal) && !js_val.hstrIsHeap(keyVal) {
+        return js_val.hstrId(keyVal)
+    }
+    let ks = vm.toStringLex(keyVal)
+    return vm.h.internSym(&ks)
+}
+
 pub fn (vm: mut &Vm) loadElem(objVal: js_val.JsVal, keyVal: js_val.JsVal): js_val.JsVal {
     if js_val.isStr(objVal) {
         let idx = if js_val.isInt(keyVal) { int(js_val.asInt(keyVal)) } else { parseArrayIndexStr(&vm.toStringLex(keyVal)) }
-        let s = vm.h.strToLex(objVal)
-        if idx >= 0 && idx < len(s) {
-            let ch = s[idx..(idx + 1)].clone()
-            return vm.h.newStr(&ch)
-        }
+        let ch = vm.h.strByteAt(objVal, idx)
+        if ch >= 0 { return (js_val.TAG_ISTR_BASE + (u64(1) << 48)) | u64(ch) }
         return js_val.JS_UNDEF
     }
     if !js_val.isObj(objVal) { return js_val.JS_UNDEF }
@@ -1019,9 +1062,7 @@ pub fn (vm: mut &Vm) loadElem(objVal: js_val.JsVal, keyVal: js_val.JsVal): js_va
         if idx >= 0 { return vm.h.arrayGet(objOff, idx) }
         return vm.getPropSlow(objVal, vm.h.internSym(&ks))
     }
-    let ks = vm.toStringLex(keyVal)
-    let sym = vm.h.internSym(&ks)
-    return vm.getPropSlow(objVal, sym)
+    return vm.getPropSlow(objVal, vm.symForKeyVal(keyVal))
 }
 
 pub fn (vm: mut &Vm) storeElem(objVal: js_val.JsVal, keyVal: js_val.JsVal, val: js_val.JsVal) {
@@ -1036,9 +1077,7 @@ pub fn (vm: mut &Vm) storeElem(objVal: js_val.JsVal, keyVal: js_val.JsVal, val: 
         vm.setPropSlow(objVal, vm.h.internSym(&ks), val)
         return
     }
-    let ks = vm.toStringLex(keyVal)
-    let sym = vm.h.internSym(&ks)
-    vm.setPropSlow(objVal, sym, val)
+    vm.setPropSlow(objVal, vm.symForKeyVal(keyVal), val)
 }
 
 // ---------------------------------------------------------------- Native Function Dispatch
@@ -1397,13 +1436,22 @@ fn (vm: mut &Vm) callNative(natId: u32, winBase: int, argc: int, isNew: bool): j
         let ao = js_val.asObjOff(thisVal)
         let n = vm.h.arrayLen(ao)
         let sep = if argc >= 1 && vm.stkGet(winBase + 1) != js_val.JS_UNDEF { vm.toStringLex(vm.stkGet(winBase + 1)) } else { "," }
-        var out = ""
+        var out: []byte = withCapacity(n * 2 + 8)
         for i in 0..n {
-            if i > 0 { out += sep }
+            if i > 0 && len(sep) > 0 { appendStrBytes(mut &out, &sep) }
             let e = vm.h.arrayGet(ao, i)
-            if e != js_val.JS_UNDEF && e != js_val.JS_NULL { out += vm.toStringLex(e) }
+            if e != js_val.JS_UNDEF && e != js_val.JS_NULL {
+                if js_val.isInlineStr(e) {
+                    let ln = js_val.inlineStrLen(e)
+                    for k in 0..ln { append(mut &out, js_val.inlineStrByte(e, k)) }
+                } else {
+                    let es = vm.toStringLex(e)
+                    appendStrBytes(mut &out, &es)
+                }
+            }
         }
-        return vm.h.newStr(&out)
+        let s = strFromBytes(&out)
+        return vm.h.newStr(&s)
     }
     if natId == NAT_ARR_SLICE {
         if !js_val.isObj(thisVal) || vm.h.cellShape(js_val.asObjOff(thisVal)) != js_cage.SCHEMA_ARRAY { return js_val.valObj(vm.h.newArray(0, nullPtr(), nullPtr())) }
@@ -1498,35 +1546,51 @@ fn (vm: mut &Vm) callNative(natId: u32, winBase: int, argc: int, isNew: bool): j
     }
     if natId == NAT_ARR_SORT {
         if js_val.isObj(thisVal) && vm.h.cellShape(js_val.asObjOff(thisVal)) == js_cage.SCHEMA_ARRAY {
-            let ao = js_val.asObjOff(thisVal)
-            let n = vm.h.arrayLen(ao)
-            let hasCmp = argc >= 1 && js_val.isObj(vm.stkGet(winBase + 1))
-            let cmpFn = if hasCmp { vm.stkGet(winBase + 1) } else { js_val.JS_UNDEF }
-            // Insertion sort (stable, handles JS comparator callbacks)
-            for i in 1..n {
-                let key = vm.h.arrayGet(ao, i)
-                var j = i - 1
-                while j >= 0 {
-                    let cur = vm.h.arrayGet(ao, j)
-                    var greater = false
-                    if hasCmp {
-                        let sub = winBase + argc + 5
-                        vm.stkSet(sub - 3, cmpFn); vm.stkSet(sub, js_val.JS_UNDEF)
-                        vm.stkSet(sub + 1, cur); vm.stkSet(sub + 2, key)
-                        vm.setLiveTop(sub + 8)
-                        let r = vm.invokeVal(cmpFn, sub, 2, false)
-                        greater = vm.toNumber(r) > 0.0f
-                    } else {
-                        greater = vm.toStringLex(cur) > vm.toStringLex(key)
+            let ao0 = js_val.asObjOff(thisVal)
+            let n = vm.h.arrayLen(ao0)
+            if n > 1 {
+                let hasCmp = argc >= 1 && js_val.isObj(vm.stkGet(winBase + 1))
+                let cmpFn = if hasCmp { vm.stkGet(winBase + 1) } else { js_val.JS_UNDEF }
+                // Stable O(N log N) bottom-up merge sort!
+                var cur: []js_val.JsVal = withCapacity(n)
+                var tmp: []js_val.JsVal = array(n, js_val.JS_UNDEF)
+                for i in 0..n { append(mut &cur, vm.h.arrayGet(ao0, i)) }
+                var width = 1
+                while width < n {
+                    var left = 0
+                    while left < n {
+                        let mid = if left + width < n { left + width } else { n }
+                        let right = if left + width * 2 < n { left + width * 2 } else { n }
+                        var i = left; var j = mid; var k = left
+                        while i < mid && j < right {
+                            var takeRight = false
+                            if hasCmp {
+                                let sub = winBase + argc + 5
+                                vm.stkSet(sub - 3, cmpFn); vm.stkSet(sub, js_val.JS_UNDEF)
+                                vm.stkSet(sub + 1, cur[i]); vm.stkSet(sub + 2, cur[j])
+                                vm.setLiveTop(sub + 8)
+                                let r = vm.invokeVal(cmpFn, sub, 2, false)
+                                if vm.hasException { return js_val.JS_UNDEF }
+                                takeRight = vm.toNumber(r) > 0.0f
+                            } else {
+                                takeRight = vm.toStringLex(cur[i]) > vm.toStringLex(cur[j])
+                            }
+                            if takeRight { tmp[k] = cur[j]; j += 1 }
+                            else { tmp[k] = cur[i]; i += 1 }
+                            k += 1
+                        }
+                        while i < mid { tmp[k] = cur[i]; i += 1; k += 1 }
+                        while j < right { tmp[k] = cur[j]; j += 1; k += 1 }
+                        left += width * 2
                     }
-                    if !greater { break }
-                    vm.h.arraySet(ao, j + 1, cur)
-                    j -= 1
+                    for i in 0..n { cur[i] = tmp[i] }
+                    width = width * 2
                 }
-                vm.h.arraySet(ao, j + 1, key)
+                let aoNow = js_val.asObjOff(vm.stkGet(winBase))
+                for i in 0..n { vm.h.arraySet(aoNow, i, cur[i]) }
             }
         }
-        return thisVal
+        return vm.stkGet(winBase)
     }
     if natId == NAT_STR_CTOR {
         let sv = if argc < 1 { js_val.JS_EMPTY_STR } else { vm.toStringVal(vm.stkGet(winBase + 1)) }
@@ -1539,6 +1603,10 @@ fn (vm: mut &Vm) callNative(natId: u32, winBase: int, argc: int, isNew: bool): j
         return sv
     }
     if natId == NAT_STR_FROM_CHAR {
+        if argc == 1 {
+            let code = u64(int(vm.toInt32(vm.stkGet(winBase + 1))) & 0xFF)
+            return (js_val.TAG_ISTR_BASE + (u64(1) << 48)) | code
+        }
         var bs: []byte = withCapacity(argc)
         for i in 0..argc {
             let code = int(vm.toInt32(vm.stkGet(winBase + 1 + i))) & 0xFF
@@ -1548,17 +1616,18 @@ fn (vm: mut &Vm) callNative(natId: u32, winBase: int, argc: int, isNew: bool): j
         return vm.h.newStr(&s)
     }
     if natId == NAT_STR_CHAR_CODE_AT {
-        let s = vm.toStringLex(thisVal)
+        let sv = vm.toStringVal(thisVal)
         let idx = if argc >= 1 { int(vm.toInt32(vm.stkGet(winBase + 1))) } else { 0 }
-        if idx < 0 || idx >= len(s) { return js_val.JS_NAN }
-        return js_val.valInt(i32(int(strByte(&s, idx))))
+        let ch = vm.h.strByteAt(sv, idx)
+        if ch < 0 { return js_val.JS_NAN }
+        return js_val.valInt(i32(ch))
     }
     if natId == NAT_STR_CHAR_AT {
-        let s = vm.toStringLex(thisVal)
+        let sv = vm.toStringVal(thisVal)
         let idx = if argc >= 1 { int(vm.toInt32(vm.stkGet(winBase + 1))) } else { 0 }
-        if idx < 0 || idx >= len(s) { return js_val.JS_EMPTY_STR }
-        let ch = s[idx..(idx + 1)].clone()
-        return vm.h.newStr(&ch)
+        let ch = vm.h.strByteAt(sv, idx)
+        if ch < 0 { return js_val.JS_EMPTY_STR }
+        return (js_val.TAG_ISTR_BASE + (u64(1) << 48)) | u64(ch)
     }
     if natId == NAT_STR_INDEX_OF {
         let s = vm.toStringLex(thisVal)
@@ -1586,38 +1655,35 @@ fn (vm: mut &Vm) callNative(natId: u32, winBase: int, argc: int, isNew: bool): j
         return js_val.valInt(i32(-1))
     }
     if natId == NAT_STR_SUBSTRING {
-        let s = vm.toStringLex(thisVal)
-        let n = len(s)
+        let sv = vm.toStringVal(thisVal)
+        let n = vm.h.strByteLen(sv)
         var a = if argc >= 1 && vm.stkGet(winBase + 1) != js_val.JS_UNDEF { int(vm.toInt32(vm.stkGet(winBase + 1))) } else { 0 }
         var b = if argc >= 2 && vm.stkGet(winBase + 2) != js_val.JS_UNDEF { int(vm.toInt32(vm.stkGet(winBase + 2))) } else { n }
         if a < 0 { a = 0 }; if a > n { a = n }
         if b < 0 { b = 0 }; if b > n { b = n }
         if a > b { let t = a; a = b; b = t }
-        let sub = s[a..b].clone()
-        return vm.h.newStr(&sub)
+        return vm.h.strSliceVal(sv, a, b)
     }
     if natId == NAT_STR_SUBSTR {
-        let s = vm.toStringLex(thisVal)
-        let n = len(s)
+        let sv = vm.toStringVal(thisVal)
+        let n = vm.h.strByteLen(sv)
         var a = if argc >= 1 { int(vm.toInt32(vm.stkGet(winBase + 1))) } else { 0 }
         if a < 0 { a = n + a; if a < 0 { a = 0 } }
         var ln = if argc >= 2 && vm.stkGet(winBase + 2) != js_val.JS_UNDEF { int(vm.toInt32(vm.stkGet(winBase + 2))) } else { n - a }
         if ln <= 0 || a >= n { return js_val.JS_EMPTY_STR }
         var b = a + ln; if b > n { b = n }
-        let sub = s[a..b].clone()
-        return vm.h.newStr(&sub)
+        return vm.h.strSliceVal(sv, a, b)
     }
     if natId == NAT_STR_SLICE {
-        let s = vm.toStringLex(thisVal)
-        let n = len(s)
+        let sv = vm.toStringVal(thisVal)
+        let n = vm.h.strByteLen(sv)
         var a = if argc >= 1 && vm.stkGet(winBase + 1) != js_val.JS_UNDEF { int(vm.toInt32(vm.stkGet(winBase + 1))) } else { 0 }
         var b = if argc >= 2 && vm.stkGet(winBase + 2) != js_val.JS_UNDEF { int(vm.toInt32(vm.stkGet(winBase + 2))) } else { n }
         if a < 0 { a = n + a; if a < 0 { a = 0 } }
         if b < 0 { b = n + b; if b < 0 { b = 0 } }
         if a > n { a = n }; if b > n { b = n }
         if b <= a { return js_val.JS_EMPTY_STR }
-        let sub = s[a..b].clone()
-        return vm.h.newStr(&sub)
+        return vm.h.strSliceVal(sv, a, b)
     }
     if natId == NAT_STR_SPLIT {
         let s = vm.toStringLex(thisVal)
@@ -1695,19 +1761,25 @@ fn (vm: mut &Vm) callNative(natId: u32, winBase: int, argc: int, isNew: bool): j
         return vm.h.newStr(&s)
     }
     if natId == NAT_STR_REPLACE {
-        let s = vm.toStringLex(thisVal)
-        if argc < 2 { return vm.h.newStr(&s) }
+        let thisStrVal = vm.toStringVal(thisVal)
+        let s = vm.h.strToLex(thisStrVal)
+        if argc < 2 { return thisStrVal }
         let patVal = vm.stkGet(winBase + 1)
         let replVal = vm.stkGet(winBase + 2)
         let replIsFn = js_val.isObj(replVal) &&
             (vm.h.cellShape(js_val.asObjOff(replVal)) == js_cage.SCHEMA_CLOSURE ||
              vm.h.cellShape(js_val.asObjOff(replVal)) == js_cage.SCHEMA_NATIVE_FN)
         let replStr = if replIsFn { "" } else { vm.toStringLex(replVal) }
+        var replHasDollar = false
+        if !replIsFn {
+            for di in 0..len(replStr) { if strByte(&replStr, di) == byte('$') { replHasDollar = true; break } }
+        }
         if js_val.isObj(patVal) && vm.h.cellShape(js_val.asObjOff(patVal)) == js_cage.SCHEMA_REGEXP {
             let reOff = js_val.asObjOff(patVal)
             let idx = int(vm.h.cellAuxRaw(reOff))
-            if idx < 0 || idx >= len(vm.regexes) { return vm.h.newStr(&s) }
+            if idx < 0 || idx >= len(vm.regexes) { return thisStrVal }
             let isGlobal = vm.regexes[idx].global
+            let needGroups = vm.regexes[idx].re.numGroups() > 0 && (replIsFn || replHasDollar)
             let ascii = isAsciiStr(&s)
             let uText = if ascii { s.clone() } else { latin1ToUtf8(&s) }
             var srch = vm.regexes[idx].re.searcher()
@@ -1715,15 +1787,27 @@ fn (vm: mut &Vm) callNative(natId: u32, winBase: int, argc: int, isNew: bool): j
             var pos = 0
             var lastEnd = 0
             while pos <= len(uText) {
-                if !vm.regexes[idx].re.submatchIndexWith(mut &srch, &uText, pos) { break }
-                let sm = srch.submatch().clone()
-                let ms = sm[0]; let me = sm[1]
-                let prefix = if ascii { uText[lastEnd..ms].clone() } else { utf8SliceToLatin1(&uText, lastEnd, ms) }
-                appendStrBytes(mut &out, &prefix)
-                let matched = if ascii { uText[ms..me].clone() } else { utf8SliceToLatin1(&uText, ms, me) }
-                var rep = ""
+                var ms = -1; var me = -1
+                var sm: []int = []
+                if needGroups {
+                    if !vm.regexes[idx].re.submatchIndexWith(mut &srch, &uText, pos) { break }
+                    sm = srch.submatch().clone()
+                    ms = sm[0]; me = sm[1]
+                } else {
+                    match vm.regexes[idx].re.findWith(mut &srch, &uText, pos) {
+                        Some(sp) { ms = sp.start; me = sp.end }
+                        None { break }
+                    }
+                }
+                if ascii {
+                    for bi in lastEnd..ms { append(mut &out, strByte(&uText, bi)) }
+                } else {
+                    let prefix = utf8SliceToLatin1(&uText, lastEnd, ms)
+                    appendStrBytes(mut &out, &prefix)
+                }
                 if replIsFn {
-                    let nGroups = len(sm) / 2
+                    let matched = if ascii { uText[ms..me].clone() } else { utf8SliceToLatin1(&uText, ms, me) }
+                    let nGroups = if needGroups { len(sm) / 2 } else { 1 }
                     let subBase = winBase + argc + 5
                     vm.stkSet(subBase - 3, replVal)
                     vm.stkSet(subBase, js_val.JS_UNDEF)
@@ -1739,23 +1823,31 @@ fn (vm: mut &Vm) callNative(natId: u32, winBase: int, argc: int, isNew: bool): j
                     }
                     let matchCharOff = if ascii { ms } else { utf8ByteToLatin1Pos(&uText, ms) }
                     vm.stkSet(subBase + 1 + nGroups, js_val.valInt(i32(matchCharOff)))
-                    vm.stkSet(subBase + 2 + nGroups, vm.h.newStr(&s))
+                    vm.stkSet(subBase + 2 + nGroups, thisStrVal)
                     let fnArgc = nGroups + 2
                     vm.setLiveTop(subBase + fnArgc + 8)
                     let rv = vm.invokeVal(replVal, subBase, fnArgc, false)
                     if vm.hasException { return js_val.JS_UNDEF }
-                    rep = vm.toStringLex(rv)
+                    let rep = vm.toStringLex(rv)
+                    appendStrBytes(mut &out, &rep)
+                } else if !replHasDollar {
+                    appendStrBytes(mut &out, &replStr)
                 } else {
-                    rep = expandJsRepl(&replStr, &uText, &sm, ascii)
+                    if !needGroups { sm = [ms, me] }
+                    let rep = expandJsRepl(&replStr, &uText, &sm, ascii)
+                    appendStrBytes(mut &out, &rep)
                 }
-                appendStrBytes(mut &out, &rep)
                 lastEnd = me
                 if !isGlobal { break }
                 if me == ms {
                     if me < len(uText) {
                         let chEnd = utf8NextCharEnd(&uText, me)
-                        let chStr = if ascii { uText[me..chEnd].clone() } else { utf8SliceToLatin1(&uText, me, chEnd) }
-                        appendStrBytes(mut &out, &chStr)
+                        if ascii {
+                            for bi in me..chEnd { append(mut &out, strByte(&uText, bi)) }
+                        } else {
+                            let chStr = utf8SliceToLatin1(&uText, me, chEnd)
+                            appendStrBytes(mut &out, &chStr)
+                        }
                         lastEnd = chEnd
                         pos = chEnd
                     } else {
@@ -1765,8 +1857,12 @@ fn (vm: mut &Vm) callNative(natId: u32, winBase: int, argc: int, isNew: bool): j
                     pos = me
                 }
             }
-            let tail = if ascii { uText[lastEnd..len(uText)].clone() } else { utf8SliceToLatin1(&uText, lastEnd, len(uText)) }
-            appendStrBytes(mut &out, &tail)
+            if ascii {
+                for bi in lastEnd..len(uText) { append(mut &out, strByte(&uText, bi)) }
+            } else {
+                let tail = utf8SliceToLatin1(&uText, lastEnd, len(uText))
+                appendStrBytes(mut &out, &tail)
+            }
             if isGlobal { vm.h.writeInlineProp(reOff, 1, js_val.valInt(i32(0))) }
             let resStr = strFromBytes(&out)
             return vm.h.newStr(&resStr)
@@ -1925,7 +2021,7 @@ fn (vm: mut &Vm) callNative(natId: u32, winBase: int, argc: int, isNew: bool): j
         if !js_val.isStr(arg) { return arg }
         let codeStr = vm.h.strToLex(arg)
         let emptyNames: []str = []
-        return vm.evalInEnv(&codeStr, &emptyNames, js_val.JS_NULL, js_val.valObj(vm.h.globalOff), winBase + argc + 5)
+        return vm.evalInEnv(&codeStr, &emptyNames, js_val.JS_NULL, js_val.valObj(vm.h.globalOff), winBase + argc + 5, -1)
     }
     if natId == NAT_PARSE_INT {
         if argc < 1 { return js_val.JS_NAN }
@@ -2316,7 +2412,23 @@ fn (vm: mut &Vm) execRegex(reOff: u32, s: &str, updateLastIndex: bool): js_val.J
     return js_val.valObj(arrOff)
 }
 
-pub fn (vm: mut &Vm) evalInEnv(src: &str, callerEnvNames: &[]str, callerEnvVal: js_val.JsVal, thisVal: js_val.JsVal, subBase: int): js_val.JsVal {
+pub fn (vm: mut &Vm) evalInEnv(src: &str, callerEnvNames: &[]str, callerEnvVal: js_val.JsVal, thisVal: js_val.JsVal, subBase: int, callerFnId: int): js_val.JsVal {
+    let cacheable = len(src) <= 128
+    var cacheKey = ""
+    if cacheable {
+        cacheKey = intToStr(callerFnId) + "\x01" + src
+        var hitId = -1
+        match vm.evalCache.find(&cacheKey) {
+            Some(cid) { hitId = int(cid) }
+            None {}
+        }
+        if hitId >= 0 {
+            let calOff = vm.h.newClosure(u32(hitId), callerEnvVal, vm.functions[hitId].codePtrGeneric, nullPtr(), nullPtr())
+            vm.stkSet(subBase - 3, js_val.valObj(calOff))
+            vm.stkSet(subBase, thisVal)
+            return vm.runTier0(hitId, subBase)
+        }
+    }
     let prevFnCount = len(vm.functions)
     var evalFnId: u32 = u32(0)
     var hoisted: []js_compile.HoistedFn = []
@@ -2333,6 +2445,9 @@ pub fn (vm: mut &Vm) evalInEnv(src: &str, callerEnvNames: &[]str, callerEnvVal: 
         let hf = hoisted[i]
         let cOff = vm.h.newClosure(hf.fnId, js_val.JS_NULL, vm.functions[int(hf.fnId)].codePtrGeneric, nullPtr(), nullPtr())
         vm.h.setProp(vm.h.globalOff, hf.sym, js_val.valObj(cOff))
+    }
+    if cacheable && len(hoisted) == 0 {
+        vm.evalCache.put(cacheKey, evalFnId)
     }
     let calOff = vm.h.newClosure(evalFnId, callerEnvVal, vm.functions[int(evalFnId)].codePtrGeneric, nullPtr(), nullPtr())
     vm.stkSet(subBase - 3, js_val.valObj(calOff))
@@ -2419,7 +2534,7 @@ fn shouldUseTier1InT0(vm: &Vm, fnId: int): bool {
     let f = &vm.functions[fnId]
     if f.tier1Compiled { return true }
     if f.icCount == 0 { return f.hotness >= u32(1) }
-    if f.hasLoops { return f.hotness >= u32(2) }
+    if f.hasLoops { return f.hotness >= u32(1) }
     let t = if vm.jitThreshold < u32(16) { vm.jitThreshold } else { u32(16) }
     return f.hotness >= t
 }
@@ -2988,7 +3103,7 @@ pub fn (vm: mut &Vm) runTier0Hooked(entryFnId: int, entryBase: int, onTier1: &fn
             let envNames = vm.functions[fnId].envVarNames.clone()
             let subBase = base + int(vm.functions[fnId].frameSize) + 5
             vm.setLiveTop(subBase + 8)
-            acc = vm.evalInEnv(&codeStr, &envNames, envVal, vm.stkGet(base), subBase)
+            acc = vm.evalInEnv(&codeStr, &envNames, envVal, vm.stkGet(base), subBase, fnId)
             vm.setLiveTop(base + int(vm.functions[fnId].frameSize) + 8)
             if vm.hasException {
                 if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
