@@ -262,6 +262,7 @@ pub fn collect(h: mut &js_value.JsHeap, roots: &GcRoots): GcStats {
 
     // 3. Linear contiguous sweep phase across all typed u32 slabs.
     var markedObjects = 0; var sweptObjects = 0; var liveBytes = 0
+    var recycledDictShapes = false
     let clearObjMark = ~js_value.OBJ_FLAG_MARKED
     for i in 0..len(h.objects) {
         let fl = h.objects[i].flags
@@ -271,6 +272,23 @@ pub fn collect(h: mut &js_value.JsHeap, roots: &GcRoots): GcStats {
                 markedObjects += 1
                 liveBytes += 64 + (len(h.objects[i].slots) + len(h.objects[i].elements)) * 8
             } else {
+                // Reclaim unshared dictionary shape & shapeMap to prevent SPA shape exhaustion/leaks
+                if (fl & js_value.OBJ_FLAG_DICT_SHAPE) != byte(0) {
+                    let dsid = h.objects[i].shapeId
+                    if dsid != u16(0) && int(dsid) < len(h.shapes) && h.shapes[int(dsid)].isDict {
+                        let mIdx = h.shapes[int(dsid)].mapIdx
+                        if mIdx >= i32(0) && int(mIdx) < len(h.shapeMaps) {
+                            h.shapeMaps[int(mIdx)] = newFastMap()
+                            append(mut &h.freeShapeMaps, mIdx)
+                        }
+                        h.shapes[int(dsid)] = js_value.Shape{
+                            propId: js_value.NO_IDX, mapIdx: js_value.NO_SHAPE_MAP, parentId: js_value.NO_SHAPE,
+                            slotIdx: u16(0), propCount: u16(0), isDict: false
+                        }
+                        append(mut &h.freeDictShapes, dsid)
+                        recycledDictShapes = true
+                    }
+                }
                 h.objects[i].flags = byte(0)
                 h.objects[i].shapeId = u16(0)
                 h.objects[i].protoIdx = js_value.NO_IDX
@@ -279,6 +297,26 @@ pub fn collect(h: mut &js_value.JsHeap, roots: &GcRoots): GcStats {
                 if len(h.objects[i].elements) > 0 { h.objects[i].elements = [] }
                 append(mut &h.freeObjects, u32(i))
                 sweptObjects += 1
+            }
+        }
+    }
+    if recycledDictShapes {
+        h.clearMegaCache()
+        for p in 0..len(h.protos) {
+            for c in 0..len(h.protos[p].icSlots) {
+                let s0 = h.protos[p].icSlots[c].shapeId
+                let ext = h.protos[p].icSlots[c].extIdx
+                var stale = s0 != js_value.NO_SHAPE && int(s0) < len(h.shapes) && h.shapes[int(s0)].propId == js_value.NO_IDX && s0 != u16(0)
+                if !stale && ext >= i32(0) {
+                    let pi = int(ext)
+                    let ps1 = h.polyIcs[pi].s1; let ps2 = h.polyIcs[pi].s2; let ps3 = h.polyIcs[pi].s3
+                    if (ps1 != js_value.NO_SHAPE && int(ps1) < len(h.shapes) && h.shapes[int(ps1)].propId == js_value.NO_IDX && ps1 != u16(0)) ||
+                       (ps2 != js_value.NO_SHAPE && int(ps2) < len(h.shapes) && h.shapes[int(ps2)].propId == js_value.NO_IDX && ps2 != u16(0)) ||
+                       (ps3 != js_value.NO_SHAPE && int(ps3) < len(h.shapes) && h.shapes[int(ps3)].propId == js_value.NO_IDX && ps3 != u16(0)) {
+                        stale = true
+                    }
+                }
+                if stale { h.protos[p].icSlots[c] = js_value.newIcSlot() }
             }
         }
     }
@@ -424,6 +462,54 @@ pub fn collect(h: mut &js_value.JsHeap, roots: &GcRoots): GcStats {
             } else {
                 h.bigintFlags[i] = byte(0); h.bigints[i] = 0
                 append(mut &h.freeBigints, u32(i)); sweptBigints += 1
+            }
+        }
+    }
+
+    // Sweep unpinned dynamic PropIds not referenced by any live shape, dict, descriptor, or proto
+    if h.unpinnedPropCount > 0 {
+        let nProps = len(h.propNames)
+        var propLive = array(nProps, false)
+        for pi in 0..nProps {
+            if h.propPinned[pi] { propLive[pi] = true }
+        }
+        for si in 1..len(h.shapes) {
+            let sh = h.shapes[si]
+            if !sh.isDict && sh.propId != js_value.NO_IDX && int(sh.propId) < nProps {
+                propLive[int(sh.propId)] = true
+            } else if sh.isDict && sh.mapIdx >= i32(0) && int(sh.mapIdx) < len(h.shapeMaps) {
+                let pm = &h.shapeMaps[int(sh.mapIdx)]
+                let sz = pm.size()
+                for mi in 0..sz {
+                    let k = int(pm.keyAt(mi))
+                    if k < nProps { propLive[k] = true }
+                }
+            }
+        }
+        let dSz = h.propDescs.size()
+        for di in 0..dSz {
+            let dk = h.propDescs.keyAt(di)
+            let oi = int(dk >> 32)
+            if oi < len(h.objects) && (h.objects[oi].flags & js_value.OBJ_FLAG_ALIVE) != byte(0) {
+                let k = int(dk & js_value.U32_MASK)
+                if k < nProps { propLive[k] = true }
+            }
+        }
+        for p in 0..len(h.protos) {
+            let np = h.protos[p].namePropId
+            if np != js_value.NO_IDX && int(np) < nProps { propLive[int(np)] = true }
+            for c in 0..len(h.protos[p].icSlots) {
+                let ipid = h.protos[p].icSlots[c].propId
+                if ipid != js_value.NO_IDX && int(ipid) < nProps { propLive[int(ipid)] = true }
+            }
+        }
+        for pi in 0..nProps {
+            if !propLive[pi] && len(h.propNames[pi]) > 0 {
+                let nm = h.propNames[pi].clone()
+                let _rem = h.propIntern.remove(&nm)
+                h.propNames[pi] = ""
+                append(mut &h.freePropIds, u32(pi))
+                if h.unpinnedPropCount > 0 { h.unpinnedPropCount -= 1 }
             }
         }
     }
