@@ -76,6 +76,7 @@ type Parser = record {
     fns: []FnCompiler; curFn: int; err: str; hasErr: bool
     nextClassId: int; classIdStack: []int; privScopes: []FastMap[str, bool]
     pendingFnName: u32; lastWasAnonFn: bool; inDestructTarget: bool; nextTmplSiteId: int
+    isDirectEval: bool; evalSeedNames: []str; evalSeedFlags: []u16
 }
 
 fn lvNone(): LVal { return LVal{kind: LV_NONE, reg: byte(0), objReg: byte(0), keyReg: byte(0), idx: u16(0), isConst: false, isFnExpr: false, isTdz: false, isEvalOrArgs: false, isPriv: false, idStart: 0, idLen: 0, idEsc: false} }
@@ -979,7 +980,7 @@ fn (p: &Parser) fastSkipBalanced(src: &[byte], openPos: int, openLine: u32, open
                 else { break }
             }
             let idLen = i - idStart
-            if checkOuter && !mayCap && !prevWasDot && (p.matchesEnclosingLocal(src, idStart, idLen) || (idLen == 6 && !hadEsc && sliceEqAscii(src, idStart, idLen, "import"))) { mayCap = true }
+            if checkOuter && !mayCap && !prevWasDot && (p.matchesEnclosingLocal(src, idStart, idLen) || (idLen == 6 && !hadEsc && sliceEqAscii(src, idStart, idLen, "import")) || (idLen == 4 && !hadEsc && sliceEqAscii(src, idStart, idLen, "eval"))) { mayCap = true }
             if !prevWasDot && !hadEsc {
                 if isCtrlParenKw(src, idStart, idLen) { prevWasCtrlKw = true; allowsRegex = false }
                 else if isRegexPreKw(src, idStart, idLen) { prevWasCtrlKw = false; allowsRegex = true }
@@ -1382,10 +1383,19 @@ fn (p: mut &Parser) addSpanStrConst(h: mut &js_value.JsHeap, src: &[byte], start
 
 fn packIcWord(constIdx: u16, icIdx: u16): u32 { return (u32(constIdx) << 16) | u32(icIdx) }
 
+fn (p: mut &Parser) emitClosure(dst: byte, protoIdx: u32) {
+    if protoIdx < u32(65535) { p.emitBx(js_value.OP_NEW_CLOSURE, dst, u16(protoIdx)) }
+    else { p.emitBx(js_value.OP_NEW_CLOSURE, dst, u16(0xFFFF)); let _w = p.emitWord(protoIdx) }
+}
+fn (p: mut &Parser) emitHoistClosure(dst: byte, protoIdx: u32) {
+    if protoIdx < u32(65535) { p.emitHoist(js_value.packABx(js_value.OP_NEW_CLOSURE, dst, u16(protoIdx))) }
+    else { p.emitHoist(js_value.packABx(js_value.OP_NEW_CLOSURE, dst, u16(0xFFFF))); p.emitHoist(protoIdx) }
+}
 fn (p: mut &Parser) addIcSlot(): u16 {
-    let idx = u16(len(p.fns[p.curFn].icSlots))
+    let n = len(p.fns[p.curFn].icSlots)
+    if n >= 65535 { return u16(0xFFFF) }
     append(mut &p.fns[p.curFn].icSlots, js_value.newIcSlot())
-    return idx
+    return u16(n)
 }
 
 fn (p: mut &Parser) emitPropIc(op: byte, a: byte, b: byte, c: byte, constIdx: u16) {
@@ -1578,7 +1588,18 @@ fn (p: mut &Parser) addUpvalDesc(fi: int, desc: u32): u16 {
 }
 
 fn (p: mut &Parser) resolveUpval(fi: int, name: &str): int {
-    if fi <= 0 { return -1 }
+    if fi <= 0 {
+        for i in 0..len(p.evalSeedNames) {
+            if p.evalSeedNames[i] == name {
+                let fl = p.evalSeedFlags[i]
+                let spFlag = if (fl & u16(4)) != u16(0) { 0x40000000 } else { 0 }
+                let cFlag = if (fl & u16(2)) != u16(0) { 0x20000000 } else { 0 }
+                let fFlag = if (fl & u16(8)) != u16(0) { 0x10000000 } else { 0 }
+                return i | spFlag | cFlag | fFlag
+            }
+        }
+        return -1
+    }
     let parent = fi - 1
     let locIdx = p.findLocalIn(parent, name)
     if locIdx >= 0 {
@@ -1642,6 +1663,83 @@ fn (p: mut &Parser) resolveIdent(h: mut &js_value.JsHeap, src: &[byte], t: Token
     }
     let cIdx = p.addSpanStrConst(h, src, t.start, t.length, t.hasEscape)
     return LVal{kind: LV_GLOBAL, reg: byte(0), objReg: byte(0), keyReg: byte(0), idx: cIdx, isConst: false, isFnExpr: false, isTdz: false, isEvalOrArgs: isEA, isPriv: false, idStart: t.start, idLen: t.length, idEsc: t.hasEscape}
+}
+
+fn (p: mut &Parser) captureDirectEvalScope(h: mut &js_value.JsHeap): u32 {
+    let fi = p.curFn
+    var bindings: []js_value.EvalBinding = []
+    var seen: FastMap[u32, bool] = newFastMap()
+    var i = len(p.fns[fi].locals) - 1
+    while i >= 0 {
+        let nm = p.fns[fi].locals[i].name.clone()
+        if !strings.startsWith(&nm, "__lexjs_") {
+            let pid = h.internProp(&nm)
+            if !seen.has(&pid) {
+                seen.put(pid, true)
+                if nm == "arguments" && !p.fns[fi].isScript && !p.fns[fi].isModule && (p.fns[fi].flags & js_value.FUNC_FLAG_ARROW) == u16(0) {
+                    let argsReg = byte(1 + int(p.fns[fi].paramCount) + (if (p.fns[fi].flags & js_value.FUNC_FLAG_REST) != u16(0) { 1 } else { 0 }))
+                    if p.fns[fi].locals[i].reg == argsReg { p.fns[fi].flags |= js_value.FUNC_FLAG_ARGS }
+                }
+                let isC = p.fns[fi].locals[i].isConst
+                let isFe = p.fns[fi].locals[i].isFnExpr
+                let isSp = p.fns[fi].locals[i].isSpilled
+                var slot = u16(p.fns[fi].locals[i].reg)
+                if isSp {
+                    let sIdx = p.findLocalIn(fi, "__lexjs_spill__")
+                    if sIdx >= 0 {
+                        p.fns[fi].locals[sIdx].isCaptured = true
+                        slot = u16(p.fns[fi].locals[sIdx].reg)
+                    }
+                } else {
+                    p.fns[fi].locals[i].isCaptured = true
+                }
+                let fl = u16(1) | (if isC { u16(2) } else { u16(0) }) | (if isSp { u16(4) } else { u16(0) }) | (if isFe { u16(8) } else { u16(0) })
+                append(mut &bindings, js_value.EvalBinding{propId: pid, slot: slot, flags: fl})
+            }
+        }
+        i -= 1
+    }
+    var pf = fi - 1
+    while pf >= 0 {
+        var j = len(p.fns[pf].locals) - 1
+        while j >= 0 {
+            let nm = p.fns[pf].locals[j].name.clone()
+            if !strings.startsWith(&nm, "__lexjs_") {
+                let pid = h.internProp(&nm)
+                if !seen.has(&pid) {
+                    seen.put(pid, true)
+                    let uv = p.resolveUpval(fi, &nm)
+                    if uv >= 0 {
+                        let isSp = (uv & 0x40000000) != 0
+                        let isC = (uv & 0x20000000) != 0
+                        let isFe = (uv & 0x10000000) != 0
+                        let fl = (if isC { u16(2) } else { u16(0) }) | (if isSp { u16(4) } else { u16(0) }) | (if isFe { u16(8) } else { u16(0) })
+                        append(mut &bindings, js_value.EvalBinding{propId: pid, slot: u16(uv & 0x0FFFFFFF), flags: fl})
+                    }
+                }
+            }
+            j -= 1
+        }
+        pf -= 1
+    }
+    for si in 0..len(p.evalSeedNames) {
+        let nm = p.evalSeedNames[si].clone()
+        let pid = h.internProp(&nm)
+        if !seen.has(&pid) {
+            seen.put(pid, true)
+            let uv = p.resolveUpval(fi, &nm)
+            if uv >= 0 {
+                let isSp = (uv & 0x40000000) != 0
+                let isC = (uv & 0x20000000) != 0
+                let isFe = (uv & 0x10000000) != 0
+                let fl = (if isC { u16(2) } else { u16(0) }) | (if isSp { u16(4) } else { u16(0) }) | (if isFe { u16(8) } else { u16(0) })
+                append(mut &bindings, js_value.EvalBinding{propId: pid, slot: u16(uv & 0x0FFFFFFF), flags: fl})
+            }
+        }
+    }
+    let idx = u32(len(h.evalScopes))
+    append(mut &h.evalScopes, js_value.EvalScope{bindings: bindings})
+    return idx
 }
 
 fn (p: mut &Parser) emitLoadLVal(lv: LVal, dst: byte) {
@@ -1730,7 +1828,13 @@ fn (p: mut &Parser) bindIdentTok(h: mut &js_value.JsHeap, src: &[byte], t: Token
     if declKind == byte(0) { p.checkAssignIdent(src, t); p.emitStoreLVal(h, p.resolveIdent(h, src, t), valReg); return }
     p.checkBindingIdent(src, t, declKind == byte(2) || declKind == byte(3), false)
     let name = tokStr(src, t)
-    if declKind == byte(1) && p.fns[p.curFn].isScript {
+    let isStrictEvalVar = p.isDirectEval && (p.fns[p.curFn].flags & js_value.FUNC_FLAG_STRICT) != u16(0)
+    if declKind == byte(1) && p.fns[p.curFn].isScript && !isStrictEvalVar {
+        let evUv = if p.isDirectEval && p.curFn == 0 { p.resolveUpval(0, &name) } else { -1 }
+        if evUv >= 0 {
+            p.emitStoreLVal(h, p.resolveIdent(h, src, t), valReg)
+            return
+        }
         p.emitPropIc(js_value.OP_SET_GLOBAL_IC, valReg, byte(1), byte(0), p.addSpanStrConst(h, src, t.start, t.length, t.hasEscape))
         return
     }
@@ -2079,7 +2183,10 @@ fn (p: mut &Parser) emitScriptVarHoist(h: mut &js_value.JsHeap, name: &str) {
 
 fn (p: mut &Parser) hoistBoundName(h: mut &js_value.JsHeap, nm: &str, declMode: byte, useHoist: bool) {
     if declMode == byte(1) {
-        if p.fns[p.curFn].isScript { p.emitScriptVarHoist(h, nm) } else { let _r = p.declareVarLocal(nm) }
+        let isStrictEvalVar = p.isDirectEval && (p.fns[p.curFn].flags & js_value.FUNC_FLAG_STRICT) != u16(0)
+        if p.fns[p.curFn].isScript && !isStrictEvalVar {
+            if !(p.isDirectEval && p.curFn == 0 && p.resolveUpval(0, nm) >= 0) { p.emitScriptVarHoist(h, nm) }
+        } else { let _r = p.declareVarLocal(nm) }
     } else { let _r = p.declareLexTdz(nm, declMode == byte(3), useHoist) }
 }
 
@@ -2667,7 +2774,7 @@ fn (p: mut &Parser) parseAssignExprRetLVal(h: mut &js_value.JsHeap, src: &[byte]
     if p.tok.kind == TK_IDENT {
         let nxt = p.peekNextToken(src)
         if nxt.kind == TK_ARROW && !nxt.hadNewline {
-            p.emitBx(js_value.OP_NEW_CLOSURE, dst, u16(p.parseArrowFunction(h, src, false, true, hintName)))
+            p.emitClosure(dst, p.parseArrowFunction(h, src, false, true, hintName))
             p.lastWasAnonFn = true
             return lvNone()
         }
@@ -2679,12 +2786,12 @@ fn (p: mut &Parser) parseAssignExprRetLVal(h: mut &js_value.JsHeap, src: &[byte]
             if nxt.kind == TK_IDENT {
                 let nxt2 = p.peekNextToken(src)
                 if !nxt2.hadNewline && nxt2.kind == TK_ARROW {
-                    p.emitBx(js_value.OP_NEW_CLOSURE, dst, u16(p.parseArrowFunction(h, src, true, true, hintName)))
+                    p.emitClosure(dst, p.parseArrowFunction(h, src, true, true, hintName))
                     p.lastWasAnonFn = true
                     return lvNone()
                 }
             } else if p.isArrowParen(src) {
-                p.emitBx(js_value.OP_NEW_CLOSURE, dst, u16(p.parseArrowFunction(h, src, true, false, hintName)))
+                p.emitClosure(dst, p.parseArrowFunction(h, src, true, false, hintName))
                 p.lastWasAnonFn = true
                 return lvNone()
             }
@@ -2692,7 +2799,7 @@ fn (p: mut &Parser) parseAssignExprRetLVal(h: mut &js_value.JsHeap, src: &[byte]
         }
     }
     if p.tok.kind == TK_LPAREN && p.isArrowParen(src) {
-        p.emitBx(js_value.OP_NEW_CLOSURE, dst, u16(p.parseArrowFunction(h, src, false, false, hintName)))
+        p.emitClosure(dst, p.parseArrowFunction(h, src, false, false, hintName))
         p.lastWasAnonFn = true
         return lvNone()
     }
@@ -2979,6 +3086,10 @@ fn (p: mut &Parser) parseUnary(h: mut &js_value.JsHeap, src: &[byte], dst: byte)
 }
 
 fn (p: mut &Parser) parseCallArgs(h: mut &js_value.JsHeap, src: &[byte], baseReg: byte, isMethod: bool, isNew: bool, dst: byte) {
+    p.parseCallArgsEx(h, src, baseReg, isMethod, isNew, dst, js_value.NO_IDX)
+}
+
+fn (p: mut &Parser) parseCallArgsEx(h: mut &js_value.JsHeap, src: &[byte], baseReg: byte, isMethod: bool, isNew: bool, dst: byte, evalScopeIdx: u32) {
     let prevDT = p.inDestructTarget; p.inDestructTarget = false
     let lpPos = p.tok.start; let lpLine = p.tok.line
     p.expect(src, TK_LPAREN, "'('")
@@ -2994,6 +3105,11 @@ fn (p: mut &Parser) parseCallArgs(h: mut &js_value.JsHeap, src: &[byte], baseReg
         }
         p.expect(src, TK_RPAREN, "')'")
         p.inDestructTarget = prevDT
+        if evalScopeIdx != js_value.NO_IDX {
+            p.emit3(js_value.OP_DIRECT_EVAL, dst, baseReg, byte(argc))
+            p.emitWord(evalScopeIdx)
+            return
+        }
         let callOp = if isNew { js_value.OP_NEW_CALL } else if isMethod { js_value.OP_CALL_METHOD } else { js_value.OP_CALL }
         p.emit3(callOp, dst, baseReg, byte(argc))
         return
@@ -3161,10 +3277,12 @@ fn (p: mut &Parser) parsePostfix(h: mut &js_value.JsHeap, src: &[byte], dst: byt
                 let base = p.allocReg(); p.emit3(js_value.OP_MOV, base, dst, byte(0))
                 p.parseCallArgs(h, src, base, false, true, dst); isNew = false
             } else {
+                let isDirEval = !hasThisObj && lv.isEvalOrArgs && lv.idLen == 4 && !lv.idEsc && sliceEqAscii(src, lv.idStart, 4, "eval")
+                let evalScopeIdx = if isDirEval { p.captureDirectEvalScope(h) } else { js_value.NO_IDX }
                 let base = if hasThisObj { p.allocRegs(2) } else { p.allocReg() }
                 p.emit3(js_value.OP_MOV, base, dst, byte(0))
                 if hasThisObj { p.emit3(js_value.OP_MOV, base + byte(1), thisObjReg, byte(0)) }
-                p.parseCallArgs(h, src, base, hasThisObj, false, dst)
+                p.parseCallArgsEx(h, src, base, hasThisObj, false, dst, evalScopeIdx)
             }
             p.freeRegs(cMark); hasThisObj = false; lv = lvNone(); p.lastWasAnonFn = false; continue
         }
@@ -3512,7 +3630,7 @@ fn (p: mut &Parser) parseObjectLiteral(h: mut &js_value.JsHeap, src: &[byte], ds
                 let fl = js_value.FUNC_FLAG_METHOD | (if isAsync { js_value.FUNC_FLAG_ASYNC } else { u16(0) }) | (if isGen { js_value.FUNC_FLAG_GEN } else { u16(0) })
                 let pid = p.parseFunctionFromParams(h, src, js_value.NO_IDX, fl, true)
                 p.checkAccessorParams(h, pid, mKind)
-                p.emitBx(js_value.OP_NEW_CLOSURE, vReg, u16(pid))
+                p.emitClosure(vReg, pid)
                 p.emit3(js_value.OP_SET_FN_NAME, vReg, kReg, mKind)
                 if mKind == byte(2) || mKind == byte(3) { p.emitDefineComputedAccessor(h, dst, kReg, vReg, mKind) }
                 else { p.emit3(js_value.OP_SET_ELEM, dst, kReg, vReg) }
@@ -3546,7 +3664,7 @@ fn (p: mut &Parser) parseObjectLiteral(h: mut &js_value.JsHeap, src: &[byte], ds
             else if mKind == byte(3) { let sn = "set " + kName; fnNameId = h.internProp(&sn) }
             let pid = p.parseFunctionFromParams(h, src, fnNameId, fl, true)
             p.checkAccessorParams(h, pid, mKind)
-            p.emitBx(js_value.OP_NEW_CLOSURE, vReg, u16(pid))
+            p.emitClosure(vReg, pid)
             p.emitPropIc(js_value.OP_DEFINE_METHOD, dst, vReg, mKind, propC)
         } else if p.tok.kind == TK_COLON {
             p.nextToken(src)
@@ -3583,11 +3701,11 @@ fn (p: mut &Parser) parseFunctionExpr(h: mut &js_value.JsHeap, src: &[byte], dst
             isConst: true, isFnExpr: true, isCaptured: false, isSpilled: false, isLex: false, isTdz: false
         })
         let protoIdx = p.parseFunctionFromParams(h, src, nameId, fl, false)
-        p.emitBx(js_value.OP_NEW_CLOSURE, dst, u16(protoIdx))
+        p.emitClosure(dst, protoIdx)
         if dst != selfReg { p.emit3(js_value.OP_MOV, selfReg, dst, byte(0)) }
         p.endScope()
     } else {
-        p.emitBx(js_value.OP_NEW_CLOSURE, dst, u16(p.parseFunctionFromParams(h, src, nameId, fl, true)))
+        p.emitClosure(dst, p.parseFunctionFromParams(h, src, nameId, fl, true))
     }
     p.lastWasAnonFn = wasAnon
 }
@@ -3666,7 +3784,9 @@ fn (p: mut &Parser) parseClassBody(h: mut &js_value.JsHeap, src: &[byte], dst: b
 
     let mark = p.regMark(); let protoReg = p.allocReg()
     p.emitBx(js_value.OP_NEW_OBJ, protoReg, u16(0))
-    let ctorPc = p.emitWord(js_value.packABx(js_value.OP_NEW_CLOSURE, dst, u16(defCtorIdx)))
+    let ctorWide = defCtorIdx >= u32(60000); var ctorPc = 0
+    if ctorWide { let _w0 = p.emitWord(js_value.packABx(js_value.OP_NEW_CLOSURE, dst, u16(0xFFFF))); ctorPc = p.emitWord(defCtorIdx) }
+    else { ctorPc = p.emitWord(js_value.packABx(js_value.OP_NEW_CLOSURE, dst, u16(defCtorIdx))) }
     let setupMark = p.regMark()
     let hasSuperReg = p.allocReg(); let sValReg = p.allocReg(); let tmpSetup = p.allocReg()
     if hasSuper {
@@ -3703,7 +3823,7 @@ fn (p: mut &Parser) parseClassBody(h: mut &js_value.JsHeap, src: &[byte], dst: b
                 let blkProto = p.finishFn(h)
                 let kUndef = p.allocReg(); let blkReg = p.allocReg(); let isBlkReg = p.allocReg(); let tmp = p.allocReg()
                 p.emit3(js_value.OP_LOAD_UNDEF, kUndef, byte(0), byte(0))
-                p.emitBx(js_value.OP_NEW_CLOSURE, blkReg, u16(blkProto))
+                p.emitClosure(blkReg, blkProto)
                 p.emit3(js_value.OP_LOAD_TRUE, isBlkReg, byte(0), byte(0))
                 p.emitClassHelperCall(h, "__cls_stinit__", tmp, dst, kUndef, blkReg, isBlkReg, 4)
                 hasStaticInits = true
@@ -3735,7 +3855,7 @@ fn (p: mut &Parser) parseClassBody(h: mut &js_value.JsHeap, src: &[byte], dst: b
                 let fl = js_value.FUNC_FLAG_STRICT | js_value.FUNC_FLAG_METHOD | (if isAsync { js_value.FUNC_FLAG_ASYNC } else { u16(0) }) | (if isGen { js_value.FUNC_FLAG_GEN } else { u16(0) })
                 let pid = p.parseFunctionFromParams(h, src, js_value.NO_IDX, fl, true)
                 p.checkAccessorParams(h, pid, mKind)
-                p.emitBx(js_value.OP_NEW_CLOSURE, mReg, u16(pid))
+                p.emitClosure(mReg, pid)
                 p.emit3(js_value.OP_SET_FN_NAME, mReg, kReg, if mKind == byte(2) || mKind == byte(3) { mKind } else { byte(0) })
                 let kindReg = p.allocReg(); let tmp = p.allocReg()
                 p.emitSBx(js_value.OP_LOAD_INT, kindReg, i32(int(mKind)))
@@ -3744,7 +3864,7 @@ fn (p: mut &Parser) parseClassBody(h: mut &js_value.JsHeap, src: &[byte], dst: b
                 if isAsync || isGen || mKind == byte(2) || mKind == byte(3) { p.fail("Expected '(' for class method") }
                 if p.tok.kind == TK_ASSIGN {
                     p.nextToken(src)
-                    p.emitBx(js_value.OP_NEW_CLOSURE, mReg, u16(p.parseFieldInitFn(h, src, js_value.NO_IDX)))
+                    p.emitClosure(mReg, p.parseFieldInitFn(h, src, js_value.NO_IDX))
                 } else {
                     p.emit3(js_value.OP_LOAD_UNDEF, mReg, byte(0), byte(0))
                 }
@@ -3805,7 +3925,7 @@ fn (p: mut &Parser) parseClassBody(h: mut &js_value.JsHeap, src: &[byte], dst: b
                 let pid = p.parseFunctionFromParams(h, src, mNameId, fl, true)
                 p.checkAccessorParams(h, pid, mKind)
                 let mReg = p.allocReg()
-                p.emitBx(js_value.OP_NEW_CLOSURE, mReg, u16(pid))
+                p.emitClosure(mReg, pid)
                 if mt.kind == TK_HASH_IDENT && !isStatic {
                     let kReg = p.allocReg(); let kindReg = p.allocReg(); let tmp = p.allocReg()
                     p.emitBx(js_value.OP_LOAD_CONST, kReg, mPropC)
@@ -3823,7 +3943,7 @@ fn (p: mut &Parser) parseClassBody(h: mut &js_value.JsHeap, src: &[byte], dst: b
             p.emitBx(js_value.OP_LOAD_CONST, kReg, mPropC)
             if p.tok.kind == TK_ASSIGN {
                 p.nextToken(src)
-                p.emitBx(js_value.OP_NEW_CLOSURE, vReg, u16(p.parseFieldInitFn(h, src, mNameId)))
+                p.emitClosure(vReg, p.parseFieldInitFn(h, src, mNameId))
             } else {
                 p.emit3(js_value.OP_LOAD_UNDEF, vReg, byte(0), byte(0))
             }
@@ -3843,7 +3963,8 @@ fn (p: mut &Parser) parseClassBody(h: mut &js_value.JsHeap, src: &[byte], dst: b
     let _popCls = pop(mut &p.classIdStack)
     let _popPriv = pop(mut &p.privScopes)
     p.expect(src, TK_RBRACE, "'}'")
-    p.fns[p.curFn].code[ctorPc] = js_value.packABx(js_value.OP_NEW_CLOSURE, dst, u16(actualCtor))
+    if ctorWide { p.fns[p.curFn].code[ctorPc] = actualCtor }
+    else { p.fns[p.curFn].code[ctorPc] = js_value.packABx(js_value.OP_NEW_CLOSURE, dst, u16(actualCtor)) }
     if hasStaticInits && !deferStaticInits {
         let tmp = p.allocReg()
         p.emitClassHelperCall(h, "__cls_stexec__", tmp, dst, byte(0), byte(0), byte(0), 1)
@@ -3952,13 +4073,16 @@ fn (p: mut &Parser) parseVarDecl(h: mut &js_value.JsHeap, src: &[byte], declKind
             let idTok = p.tok
             p.checkBindingIdent(src, idTok, declKind == byte(2) || declKind == byte(3), false)
             let nm = tokStr(src, idTok); let nmId = h.internProp(&nm); p.nextToken(src)
-            if declKind == byte(1) && p.fns[p.curFn].isScript {
+            let isStrictEvalVar = p.isDirectEval && (p.fns[p.curFn].flags & js_value.FUNC_FLAG_STRICT) != u16(0)
+            if declKind == byte(1) && p.fns[p.curFn].isScript && !isStrictEvalVar {
+                let evUv = if p.isDirectEval && p.curFn == 0 { p.resolveUpval(0, &nm) } else { -1 }
                 if p.tok.kind == TK_ASSIGN {
                     let mark = p.regMark(); let vReg = p.allocReg()
                     p.nextToken(src); p.pendingFnName = nmId; p.parseAssignExpr(h, src, vReg, !allowIn)
-                    p.emitPropIc(js_value.OP_SET_GLOBAL_IC, vReg, byte(1), byte(0), p.addSpanStrConst(h, src, idTok.start, idTok.length, idTok.hasEscape))
+                    if evUv >= 0 { p.emitStoreLVal(h, p.resolveIdent(h, src, idTok), vReg) }
+                    else { p.emitPropIc(js_value.OP_SET_GLOBAL_IC, vReg, byte(1), byte(0), p.addSpanStrConst(h, src, idTok.start, idTok.length, idTok.hasEscape)) }
                     p.freeRegs(mark)
-                } else {
+                } else if evUv < 0 {
                     p.emitPropIc(js_value.OP_SET_GLOBAL_IC, byte(0), byte(2), byte(0), p.addSpanStrConst(h, src, idTok.start, idTok.length, idTok.hasEscape))
                 }
             } else {
@@ -3979,14 +4103,10 @@ fn (p: mut &Parser) parseVarDecl(h: mut &js_value.JsHeap, src: &[byte], declKind
                 } else {
                     if p.tok.kind == TK_ASSIGN {
                         p.nextToken(src)
-                        if declKind == byte(2) || declKind == byte(3) {
-                            let mark = p.regMark(); let tmp = p.allocReg()
-                            p.pendingFnName = nmId; p.parseAssignExpr(h, src, tmp, !allowIn)
-                            p.emit3(js_value.OP_MOV, r, tmp, byte(0))
-                            p.freeRegs(mark)
-                        } else {
-                            p.pendingFnName = nmId; p.parseAssignExpr(h, src, r, !allowIn)
-                        }
+                        let mark = p.regMark(); let tmp = p.allocReg()
+                        p.pendingFnName = nmId; p.parseAssignExpr(h, src, tmp, !allowIn)
+                        p.emit3(js_value.OP_MOV, r, tmp, byte(0))
+                        p.freeRegs(mark)
                     } else if declKind == byte(3) {
                         p.fail("Missing initializer in const declaration"); return
                     } else if declKind != byte(1) {
@@ -4023,7 +4143,7 @@ fn (p: mut &Parser) parseFunctionDecl(h: mut &js_value.JsHeap, src: &[byte], isA
         if p.fns[p.curFn].maxReg < 2 { p.fns[p.curFn].maxReg = 2 }
         let cIdx = p.addSpanStrConst(h, src, nameTok.start, nameTok.length, nameTok.hasEscape)
         let ic = p.addIcSlot()
-        p.emitHoist(js_value.packABx(js_value.OP_NEW_CLOSURE, byte(1), u16(pid)))
+        p.emitHoistClosure(byte(1), pid)
         p.emitHoist(js_value.packABC(js_value.OP_SET_GLOBAL_IC, byte(1), byte(1), byte(0)))
         p.emitHoist(packIcWord(cIdx, ic))
     } else if p.isLocalSpilled(&nm) {
@@ -4031,18 +4151,18 @@ fn (p: mut &Parser) parseFunctionDecl(h: mut &js_value.JsHeap, src: &[byte], isA
         let cIdx = p.addSpanStrConst(h, src, nameTok.start, nameTok.length, nameTok.hasEscape)
         if hadPre {
             let ic = p.addIcSlot()
-            p.emitHoist(js_value.packABx(js_value.OP_NEW_CLOSURE, tmp, u16(pid)))
+            p.emitHoistClosure(tmp, pid)
             p.emitHoist(js_value.packABC(js_value.OP_SET_PROP_IC, localReg, tmp, byte(0)))
             p.emitHoist(packIcWord(cIdx, ic))
         } else {
-            p.emitBx(js_value.OP_NEW_CLOSURE, tmp, u16(pid))
+            p.emitClosure(tmp, pid)
             p.emitPropIc(js_value.OP_SET_PROP_IC, localReg, tmp, byte(0), cIdx)
         }
         p.freeRegs(m)
     } else if hadPre {
-        p.emitHoist(js_value.packABx(js_value.OP_NEW_CLOSURE, localReg, u16(pid)))
+        p.emitHoistClosure(localReg, pid)
     } else {
-        p.emitBx(js_value.OP_NEW_CLOSURE, localReg, u16(pid))
+        p.emitClosure(localReg, pid)
     }
 }
 
@@ -4812,11 +4932,12 @@ fn (p: mut &Parser) parseStatement(h: mut &js_value.JsHeap, src: &[byte]) {
 
 // ---------------------------------------------------------------- Public Compiler API
 
-fn compileScriptCore(h: mut &js_value.JsHeap, src: &[byte], roBufId: u16, lazy: bool, rootFlags: u16, isScript: bool): Result[u32, str] {
+fn compileScriptCore(h: mut &js_value.JsHeap, src: &[byte], roBufId: u16, lazy: bool, rootFlags: u16, isScript: bool, isDirectEval: bool, evalSeedNames: []str, evalSeedFlags: []u16): Result[u32, str] {
     var p = Parser{
         srcLen: len(src), roBufId: roBufId, roBaseOff: 0, lazy: lazy, mutSrcBase: 0, hasMutSrc: false,
         pos: 0, line: u32(1), tok: Token{kind: TK_EOF, start: 0, length: 0, line: u32(1), hadNewline: false, hasEscape: false},
-        fns: [], curFn: -1, err: "", hasErr: false, nextClassId: 1, classIdStack: [], privScopes: [], pendingFnName: js_value.NO_IDX, lastWasAnonFn: false, inDestructTarget: false, nextTmplSiteId: 1
+        fns: [], curFn: -1, err: "", hasErr: false, nextClassId: 1, classIdStack: [], privScopes: [], pendingFnName: js_value.NO_IDX, lastWasAnonFn: false, inDestructTarget: false, nextTmplSiteId: 1,
+        isDirectEval: isDirectEval, evalSeedNames: evalSeedNames, evalSeedFlags: evalSeedFlags
     }
     let scriptName = h.internProp("<script>")
     let _rp = p.pushFn(h, scriptName, rootFlags, isScript)
@@ -4840,12 +4961,25 @@ fn compileScriptCore(h: mut &js_value.JsHeap, src: &[byte], roBufId: u16, lazy: 
 /// Zero-copy single-pass script compiler. When `roBufId > 0`, unescaped strings stay zero-copy
 /// SHARE_RO slices and lazy nested function bodies reference `roBufId` directly.
 pub fn compileScript(h: mut &js_value.JsHeap, src: &[byte], roBufId: u16, lazy: bool): Result[u32, str] {
-    return compileScriptCore(h, src, roBufId, lazy, u16(0), true)
+    return compileScriptCore(h, src, roBufId, lazy, u16(0), true, false, [], [])
+}
+
+/// Compiles a direct `eval(...)` script with access to the caller's lexical bindings.
+pub fn compileEval(h: mut &js_value.JsHeap, src: &[byte], callerStrict: bool, bindings: &[js_value.EvalBinding]): Result[u32, str] {
+    var names: []str = withCapacity(len(bindings))
+    var flags: []u16 = withCapacity(len(bindings))
+    for i in 0..len(bindings) {
+        let pid = int(bindings[i].propId)
+        append(mut &names, if pid >= 0 && pid < len(h.propNames) { h.propNames[pid].clone() } else { "" })
+        append(mut &flags, bindings[i].flags)
+    }
+    let rf = if callerStrict { js_value.FUNC_FLAG_STRICT } else { u16(0) }
+    return compileScriptCore(h, src, u16(0), false, rf, true, true, names, flags)
 }
 
 /// Compiles an ES Module (strict mode + top-level `await` enabled, module-scoped bindings).
 pub fn compileModule(h: mut &js_value.JsHeap, src: &[byte], roBufId: u16, lazy: bool): Result[u32, str] {
-    return compileScriptCore(h, src, roBufId, lazy, js_value.FUNC_FLAG_STRICT | js_value.FUNC_FLAG_ASYNC, false)
+    return compileScriptCore(h, src, roBufId, lazy, js_value.FUNC_FLAG_STRICT | js_value.FUNC_FLAG_ASYNC, false, false, [], [])
 }
 
 /// Compiles a lazily pre-scanned `FuncProto` on first invocation from `(srcBufId, srcOff, srcLen)`.
@@ -4875,7 +5009,8 @@ pub fn compileLazy(h: mut &js_value.JsHeap, protoIdx: u32): Result[bool, str] {
         srcLen: srcLen, roBufId: srcBufId, roBaseOff: if srcBufId > u16(0) { srcOff } else { 0 },
         lazy: true, mutSrcBase: 0, hasMutSrc: false, pos: 0, line: u32(1),
         tok: Token{kind: TK_EOF, start: 0, length: 0, line: u32(1), hadNewline: false, hasEscape: false},
-        fns: [], curFn: -1, err: "", hasErr: false, nextClassId: 1, classIdStack: [], privScopes: [], pendingFnName: js_value.NO_IDX, lastWasAnonFn: false, inDestructTarget: false, nextTmplSiteId: 1
+        fns: [], curFn: -1, err: "", hasErr: false, nextClassId: 1, classIdStack: [], privScopes: [], pendingFnName: js_value.NO_IDX, lastWasAnonFn: false, inDestructTarget: false, nextTmplSiteId: 1,
+        isDirectEval: false, evalSeedNames: [], evalSeedFlags: []
     }
     let cleanFlags = flags & (~js_value.FUNC_FLAG_LAZY)
     append(mut &p.fns, newFnCompiler(protoIdx, namePropId, cleanFlags, false))
@@ -4989,6 +5124,8 @@ pub fn disassemble(h: &js_value.JsHeap, protoIdx: u32): str {
         else if op == js_value.OP_JMP || op == js_value.OP_JMP_IF_FALSE || op == js_value.OP_JMP_IF_TRUE ||
                 op == js_value.OP_JMP_IF_NULLISH || op == js_value.OP_PUSH_TRY {
             out = out + " r" + intToStr(a) + ", " + intToStr(sbx) + " -> " + intToStr(ip + 1 + sbx) + "\n"
+        } else if op == js_value.OP_NEW_CLOSURE && bx == 0xFFFF && ip + 1 < len(fp.code) {
+            out = out + " r" + intToStr(a) + ", #" + intToStr(int(fp.code[ip + 1])) + "\n"; ip += 2; continue
         } else if op == js_value.OP_NEW_CLOSURE || op == js_value.OP_NEW_OBJ ||
                   op == js_value.OP_GET_UPVAL || op == js_value.OP_SET_UPVAL {
             out = out + " r" + intToStr(a) + ", #" + intToStr(bx) + "\n"

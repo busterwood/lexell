@@ -166,7 +166,13 @@ pub fn shortStrToStr(v: JsVal): str {
 // ---------------------------------------------------------------- String Slab & Hidden-Class Shapes
 
 pub const STR_FLAG_ALIVE: u16 = 1; pub const STR_FLAG_MARKED: u16 = 2
-pub const STR_FLAG_ASCII: u16 = 4; pub const STR_FLAG_INTERNED: u16 = 8
+pub const STR_FLAG_ASCII: u16 = 4; pub const STR_FLAG_INTERNED: u16 = 8; pub const STR_FLAG_ROPE: u16 = 16
+
+/// Rope/cons node for O(1) lazy string concatenation (16 bytes inline).
+pub type JsRope = value record {
+    pub left: JsVal
+    pub right: JsVal
+}
 
 /// Flat 16-byte string descriptor: roBufId==0 -> mutStrPool; roBufId>0 -> zero-copy SHARE_RO slice.
 pub type JsString = value record {
@@ -381,7 +387,17 @@ pub const OP_RET: byte = 54; pub const OP_THROW: byte = 55; pub const OP_PUSH_TR
 pub const OP_POP_TRY: byte = 57; pub const OP_ITER_INIT: byte = 58; pub const OP_ITER_NEXT: byte = 59
 pub const OP_AWAIT: byte = 60; pub const OP_SPREAD_PUSH: byte = 61; pub const OP_FOR_IN_INIT: byte = 62
 pub const OP_FOR_IN_NEXT: byte = 63; pub const OP_DEFINE_METHOD: byte = 64; pub const OP_SUPER_GET: byte = 65; pub const OP_YIELD: byte = 66
-pub const OP_TDZ: byte = 67; pub const OP_SET_FN_NAME: byte = 68
+pub const OP_TDZ: byte = 67; pub const OP_SET_FN_NAME: byte = 68; pub const OP_DIRECT_EVAL: byte = 69
+
+pub type EvalBinding = value record {
+    pub propId: u32
+    pub slot: u16
+    pub flags: u16
+}
+
+pub type EvalScope = value record {
+    pub bindings: []EvalBinding
+}
 
 pub fn packABC(op: byte, a: byte, b: byte, c: byte): u32 {
     return u32(op) | (u32(a) << 8) | (u32(b) << 16) | (u32(c) << 24)
@@ -412,6 +428,7 @@ pub type JsHeap = record {
     pub roBuffers: []shm.RoBuf
     pub mutStrPool: []byte
     pub strings: []JsString
+    pub ropes: []JsRope
     pub objects: []JsObject
     pub shapes: []Shape
     pub protos: []FuncProto
@@ -426,6 +443,7 @@ pub type JsHeap = record {
     pub nativeFns: []int
     pub bigints: []int
     pub bigintFlags: []byte
+    pub evalScopes: []EvalScope
 
     pub propIntern: SecureMap[str, u32]
     pub propNames: []str
@@ -435,6 +453,7 @@ pub type JsHeap = record {
 
     pub freeObjects: []u32
     pub freeStrings: []u32
+    pub freeRopes: []u32
     pub freeClosures: []u32
     pub freeUpvals: []u32
     pub freePromises: []u32
@@ -446,9 +465,14 @@ pub type JsHeap = record {
     pub freeBigints: []u32
 
     pub gcWorklist: []u32
+    pub gcStrWorklist: []u32
     pub allocBytes: int
     pub gcThreshold: int
     pub minGcThreshold: int
+    pub lastUtf16StrIdx: u32
+    pub lastUtf16ByteOff: u32
+    pub lastUtf16CuIdx: u32
+    pub lastUtf16Len: u32
 }
 
 pub fn newJsHeap(): JsHeap {
@@ -457,16 +481,17 @@ pub fn newJsHeap(): JsHeap {
         propId: NO_IDX, mapIdx: NO_SHAPE_MAP, parentId: NO_SHAPE, slotIdx: u16(0), propCount: u16(0), isDict: false
     })
     return JsHeap{
-        roBuffers: [], mutStrPool: withCapacity(512), strings: withCapacity(64),
+        roBuffers: [], mutStrPool: withCapacity(512), strings: withCapacity(64), ropes: [],
         objects: withCapacity(256), shapes: shapes, protos: withCapacity(16),
         closures: withCapacity(16), upvalues: withCapacity(16), promises: [],
         maps: [], sets: [], typedArrays: [], regexps: [], generators: [], nativeFns: [],
-        bigints: [], bigintFlags: [], propIntern: newSecureMap(), propNames: withCapacity(128),
+        bigints: [], bigintFlags: [], evalScopes: [], propIntern: newSecureMap(), propNames: withCapacity(128),
         propDescs: newFastMap(), shapeTransitions: newFastMap(), shapeMaps: withCapacity(16),
-        freeObjects: [], freeStrings: [], freeClosures: [], freeUpvals: [],
+        freeObjects: [], freeStrings: [], freeRopes: [], freeClosures: [], freeUpvals: [],
         freePromises: [], freeMaps: [], freeSets: [], freeTypedArrays: [],
-        freeRegExps: [], freeGenerators: [], freeBigints: [], gcWorklist: [],
-        allocBytes: 0, gcThreshold: 2 * 1024 * 1024, minGcThreshold: 512 * 1024
+        freeRegExps: [], freeGenerators: [], freeBigints: [], gcWorklist: [], gcStrWorklist: [],
+        allocBytes: 0, gcThreshold: 2 * 1024 * 1024, minGcThreshold: 512 * 1024,
+        lastUtf16StrIdx: NO_IDX, lastUtf16ByteOff: u32(0), lastUtf16CuIdx: u32(0), lastUtf16Len: NO_IDX
     }
 }
 
@@ -509,6 +534,7 @@ pub fn (h: mut &JsHeap) releaseUnusedRoBufs(): int {
 fn (h: mut &JsHeap) allocStrSlot(desc: JsString): u32 {
     if len(h.freeStrings) > 0 {
         let idx = pop(mut &h.freeStrings)
+        if idx == h.lastUtf16StrIdx { h.lastUtf16StrIdx = NO_IDX; h.lastUtf16Len = NO_IDX }
         h.strings[int(idx)] = desc
         return idx
     }
@@ -574,42 +600,375 @@ pub fn (h: mut &JsHeap) newHeapStr(s: &str): JsVal {
     return valStr(idx)
 }
 
+fn (h: mut &JsHeap) appendFlatBytes(v: JsVal, hash: mut &u32, ascii: mut &bool) {
+    var stk: []JsVal = [v]
+    while len(stk) > 0 {
+        let cur = pop(mut &stk)
+        if isShortStr(cur) {
+            for k in 0..shortStrLen(cur) { let b = shortStrByte(cur, k); hash = (hash ^ u32(b)) *% u32(16777619); append(mut &h.mutStrPool, b) }
+            continue
+        }
+        let s = h.strings[int(asIdx(cur))]
+        if (s.flags & STR_FLAG_ROPE) != u16(0) {
+            let rp = h.ropes[int(s.off)]; append(mut &stk, rp.right); append(mut &stk, rp.left); continue
+        }
+        if (s.flags & STR_FLAG_ASCII) == u16(0) { ascii = false }
+        let o = int(s.off); let n = int(s.len)
+        if s.roBufId == u16(0) {
+            for k in 0..n { let b = h.mutStrPool[o + k]; hash = (hash ^ u32(b)) *% u32(16777619); append(mut &h.mutStrPool, b) }
+        } else {
+            let ri = int(s.roBufId) - 1
+            for k in 0..n { let b = h.roBuffers[ri].byteAt(o + k); hash = (hash ^ u32(b)) *% u32(16777619); append(mut &h.mutStrPool, b) }
+        }
+    }
+}
+
+/// Flattens a rope string in-place iteratively (zero recursion) and caches the flat slice.
+pub fn (h: mut &JsHeap) flattenStr(v: JsVal) {
+    if !isHeapStr(v) { return }
+    let i = int(asIdx(v)); let fl = h.strings[i].flags
+    if (fl & STR_FLAG_ROPE) == u16(0) { return }
+    let oldRope = h.strings[i].off; let total = int(h.strings[i].len); let outOff = u32(len(h.mutStrPool))
+    var hash: u32 = u32(2166136261); var ascii = true
+    h.appendFlatBytes(v, mut &hash, mut &ascii)
+    h.ropes[int(oldRope)] = JsRope{left: JS_UNDEF, right: JS_UNDEF}
+    append(mut &h.freeRopes, oldRope)
+    h.strings[i].flags = (fl & ~(STR_FLAG_ROPE | STR_FLAG_ASCII)) | (if ascii { STR_FLAG_ASCII } else { u16(0) })
+    h.strings[i].roBufId = u16(0); h.strings[i].off = outOff; h.strings[i].hash = hash
+    if u32(i) == h.lastUtf16StrIdx { h.lastUtf16ByteOff = u32(0); h.lastUtf16CuIdx = u32(0) }
+    h.allocBytes += total
+}
+
+/// Concatenates two JS strings in O(1) via inline short-str packing or a lazy rope node.
+pub fn (h: mut &JsHeap) concatStr(a: JsVal, b: JsVal): JsVal {
+    let lenA = h.strByteLen(a); if lenA == 0 { return b }
+    let lenB = h.strByteLen(b); if lenB == 0 { return a }
+    let total = lenA + lenB
+    if total <= 5 && isShortStr(a) && isShortStr(b) {
+        return PREFIX_SHORT_STR | (u64(total) << 40) | (a & u64(0xFFFFFFFFFF)) | ((b & u64(0xFFFFFFFFFF)) << (lenA * 8))
+    }
+    if total < 24 {
+        let off = u32(len(h.mutStrPool)); var hash: u32 = u32(2166136261); var ascii = true
+        h.appendFlatBytes(a, mut &hash, mut &ascii); h.appendFlatBytes(b, mut &hash, mut &ascii)
+        let fl = STR_FLAG_ALIVE | (if ascii { STR_FLAG_ASCII } else { u16(0) })
+        let idx = h.allocStrSlot(JsString{roBufId: u16(0), flags: fl, off: off, len: u32(total), hash: hash})
+        h.allocBytes += 16 + total
+        return valStr(idx)
+    }
+    let aAscii = isShortStr(a) || (h.strings[int(asIdx(a))].flags & STR_FLAG_ASCII) != u16(0)
+    let bAscii = isShortStr(b) || (h.strings[int(asIdx(b))].flags & STR_FLAG_ASCII) != u16(0)
+    var rIdx: u32 = u32(0); let rp = JsRope{left: a, right: b}
+    if len(h.freeRopes) > 0 { rIdx = pop(mut &h.freeRopes); h.ropes[int(rIdx)] = rp }
+    else { rIdx = u32(len(h.ropes)); append(mut &h.ropes, rp) }
+    let fl = STR_FLAG_ALIVE | STR_FLAG_ROPE | (if aAscii && bAscii { STR_FLAG_ASCII } else { u16(0) })
+    let idx = h.allocStrSlot(JsString{roBufId: u16(0), flags: fl, off: rIdx, len: u32(total), hash: u32(0)})
+    h.allocBytes += 32
+    return valStr(idx)
+}
+
 pub fn (h: &JsHeap) strByteLen(v: JsVal): int {
     if isShortStr(v) { return shortStrLen(v) }
     if isHeapStr(v) { return int(h.strings[int(asIdx(v))].len) }
     return 0
 }
 
+pub fn (h: &JsHeap) strIsAscii(v: JsVal): bool {
+    if isShortStr(v) { return true }
+    if isHeapStr(v) { return (h.strings[int(asIdx(v))].flags & STR_FLAG_ASCII) != u16(0) }
+    return true
+}
+
+pub fn strBytesAreAscii(s: &str): bool {
+    let n = len(s)
+    for i in 0..n { if strByte(s, i) >= byte(128) { return false } }
+    return true
+}
+
+pub fn utf8Utf16Len(s: &str): int {
+    let n = len(s); var units = 0; var i = 0
+    while i < n {
+        let b = int(strByte(s, i))
+        if b < 0x80 { units += 1; i += 1 }
+        else if (b & 0xE0) == 0xC0 && i + 1 < n { units += 1; i += 2 }
+        else if (b & 0xF0) == 0xE0 && i + 2 < n { units += 1; i += 3 }
+        else if (b & 0xF8) == 0xF0 && i + 3 < n { units += 2; i += 4 }
+        else { units += 1; i += 1 }
+    }
+    return units
+}
+
+pub fn utf16UnitToStr(cu: int): str {
+    if cu < 0x80 { let bs: []byte = [byte(cu)]; return strFromBytes(&bs) }
+    if cu < 0x800 {
+        let bs: []byte = [byte(0xC0 | (cu >> 6)), byte(0x80 | (cu & 0x3F))]
+        return strFromBytes(&bs)
+    }
+    let bs: []byte = [byte(0xE0 | (cu >> 12)), byte(0x80 | ((cu >> 6) & 0x3F)), byte(0x80 | (cu & 0x3F))]
+    return strFromBytes(&bs)
+}
+
+pub fn utf8Utf16UnitAt(s: &str, idx: int): int {
+    if idx < 0 { return -1 }
+    let n = len(s); var cu = 0; var p = 0
+    while p < n {
+        let b0 = int(strByte(s, p))
+        if b0 < 0x80 {
+            if cu == idx { return b0 }
+            cu += 1; p += 1
+        } else if (b0 & 0xE0) == 0xC0 && p + 1 < n {
+            if cu == idx { return ((b0 & 0x1F) << 6) | (int(strByte(s, p + 1)) & 0x3F) }
+            cu += 1; p += 2
+        } else if (b0 & 0xF0) == 0xE0 && p + 2 < n {
+            if cu == idx { return ((b0 & 0x0F) << 12) | ((int(strByte(s, p + 1)) & 0x3F) << 6) | (int(strByte(s, p + 2)) & 0x3F) }
+            cu += 1; p += 3
+        } else if (b0 & 0xF8) == 0xF0 && p + 3 < n {
+            if cu == idx || cu + 1 == idx {
+                let cp = ((b0 & 0x07) << 18) | ((int(strByte(s, p + 1)) & 0x3F) << 12) | ((int(strByte(s, p + 2)) & 0x3F) << 6) | (int(strByte(s, p + 3)) & 0x3F)
+                let rem = cp - 0x10000
+                return if cu == idx { 0xD800 + (rem >> 10) } else { 0xDC00 + (rem & 0x3FF) }
+            }
+            cu += 2; p += 4
+        } else {
+            if cu == idx { return b0 }
+            cu += 1; p += 1
+        }
+    }
+    return -1
+}
+
+pub fn utf8Utf16Substr(s: &str, startCu: int, endCu: int): str {
+    if endCu <= startCu { return "" }
+    let n = len(s)
+    var out: []byte = withCapacity(endCu - startCu)
+    var cu = 0; var p = 0
+    while p < n && cu < endCu {
+        let b0 = int(strByte(s, p))
+        if b0 < 0x80 {
+            if cu >= startCu { append(mut &out, byte(b0)) }
+            cu += 1; p += 1
+        } else if (b0 & 0xE0) == 0xC0 && p + 1 < n {
+            if cu >= startCu { append(mut &out, byte(b0)); append(mut &out, strByte(s, p + 1)) }
+            cu += 1; p += 2
+        } else if (b0 & 0xF0) == 0xE0 && p + 2 < n {
+            if cu >= startCu { append(mut &out, byte(b0)); append(mut &out, strByte(s, p + 1)); append(mut &out, strByte(s, p + 2)) }
+            cu += 1; p += 3
+        } else if (b0 & 0xF8) == 0xF0 && p + 3 < n {
+            if cu >= startCu && cu + 2 <= endCu {
+                append(mut &out, byte(b0)); append(mut &out, strByte(s, p + 1)); append(mut &out, strByte(s, p + 2)); append(mut &out, strByte(s, p + 3))
+            } else if cu + 2 > startCu {
+                let cp = ((b0 & 0x07) << 18) | ((int(strByte(s, p + 1)) & 0x3F) << 12) | ((int(strByte(s, p + 2)) & 0x3F) << 6) | (int(strByte(s, p + 3)) & 0x3F)
+                let rem = cp - 0x10000
+                if cu >= startCu {
+                    let hi = 0xD800 + (rem >> 10)
+                    append(mut &out, byte(0xE0 | (hi >> 12))); append(mut &out, byte(0x80 | ((hi >> 6) & 0x3F))); append(mut &out, byte(0x80 | (hi & 0x3F)))
+                }
+                if cu + 1 >= startCu && cu + 1 < endCu {
+                    let lo = 0xDC00 + (rem & 0x3FF)
+                    append(mut &out, byte(0xE0 | (lo >> 12))); append(mut &out, byte(0x80 | ((lo >> 6) & 0x3F))); append(mut &out, byte(0x80 | (lo & 0x3F)))
+                }
+            }
+            cu += 2; p += 4
+        } else {
+            if cu >= startCu { append(mut &out, byte(b0)) }
+            cu += 1; p += 1
+        }
+    }
+    return strFromBytes(&out)
+}
+
+pub fn utf8ByteOffToUtf16(s: &str, byteOff: int): int {
+    let lim = if byteOff < len(s) { byteOff } else { len(s) }
+    var cu = 0; var p = 0
+    while p < lim {
+        let b = int(strByte(s, p))
+        if b < 0x80 { cu += 1; p += 1 }
+        else if (b & 0xE0) == 0xC0 && p + 1 < len(s) { cu += 1; p += 2 }
+        else if (b & 0xF0) == 0xE0 && p + 2 < len(s) { cu += 1; p += 3 }
+        else if (b & 0xF8) == 0xF0 && p + 3 < len(s) { cu += 2; p += 4 }
+        else { cu += 1; p += 1 }
+    }
+    return cu
+}
+
+pub fn utf8Utf16ToByteOff(s: &str, targetCu: int): int {
+    let n = len(s); var cu = 0; var p = 0
+    while p < n && cu < targetCu {
+        let b = int(strByte(s, p))
+        if b < 0x80 { cu += 1; p += 1 }
+        else if (b & 0xE0) == 0xC0 && p + 1 < n { cu += 1; p += 2 }
+        else if (b & 0xF0) == 0xE0 && p + 2 < n { cu += 1; p += 3 }
+        else if (b & 0xF8) == 0xF0 && p + 3 < n { cu += 2; p += 4 }
+        else { cu += 1; p += 1 }
+    }
+    return p
+}
+
+pub fn utf8CharByteLen(s: &str, p: int): int {
+    let n = len(s)
+    if p < 0 || p >= n { return 0 }
+    let b = int(strByte(s, p))
+    if b < 0x80 { return 1 }
+    if (b & 0xE0) == 0xC0 && p + 1 < n { return 2 }
+    if (b & 0xF0) == 0xE0 && p + 2 < n { return 3 }
+    if (b & 0xF8) == 0xF0 && p + 3 < n { return 4 }
+    return 1
+}
+
+pub fn (h: mut &JsHeap) strUtf16Len(v: JsVal): int {
+    if isShortStr(v) { return shortStrLen(v) }
+    if !isHeapStr(v) { return 0 }
+    let si = asIdx(v)
+    let s = h.strings[int(si)]
+    if (s.flags & STR_FLAG_ASCII) != u16(0) { return int(s.len) }
+    if si == h.lastUtf16StrIdx && h.lastUtf16Len != NO_IDX { return int(h.lastUtf16Len) }
+    var units = 0; var stk: []JsVal = [v]
+    while len(stk) > 0 {
+        let cur = pop(mut &stk)
+        if isShortStr(cur) { units += shortStrLen(cur); continue }
+        let cs = h.strings[int(asIdx(cur))]
+        if (cs.flags & STR_FLAG_ASCII) != u16(0) { units += int(cs.len); continue }
+        if (cs.flags & STR_FLAG_ROPE) != u16(0) {
+            let rp = h.ropes[int(cs.off)]; append(mut &stk, rp.right); append(mut &stk, rp.left); continue
+        }
+        let co = int(cs.off); let cn = int(cs.len); var p = 0
+        if cs.roBufId == u16(0) {
+            while p < cn {
+                let b = int(h.mutStrPool[co + p])
+                if b < 0x80 { units += 1; p += 1 }
+                else if (b & 0xE0) == 0xC0 && p + 1 < cn { units += 1; p += 2 }
+                else if (b & 0xF0) == 0xE0 && p + 2 < cn { units += 1; p += 3 }
+                else if (b & 0xF8) == 0xF0 && p + 3 < cn { units += 2; p += 4 }
+                else { units += 1; p += 1 }
+            }
+        } else {
+            let buf = &h.roBuffers[int(cs.roBufId) - 1]
+            while p < cn {
+                let b = int(buf.byteAt(co + p))
+                if b < 0x80 { units += 1; p += 1 }
+                else if (b & 0xE0) == 0xC0 && p + 1 < cn { units += 1; p += 2 }
+                else if (b & 0xF0) == 0xE0 && p + 2 < cn { units += 1; p += 3 }
+                else if (b & 0xF8) == 0xF0 && p + 3 < cn { units += 2; p += 4 }
+                else { units += 1; p += 1 }
+            }
+        }
+    }
+    if si != h.lastUtf16StrIdx {
+        h.lastUtf16StrIdx = si; h.lastUtf16ByteOff = u32(0); h.lastUtf16CuIdx = u32(0)
+    }
+    h.lastUtf16Len = u32(units)
+    return units
+}
+
+pub fn (h: mut &JsHeap) strUtf16UnitAt(v: JsVal, idx: int): int {
+    if idx < 0 { return -1 }
+    if h.strIsAscii(v) {
+        if idx >= h.strByteLen(v) { return -1 }
+        h.flattenStr(v)
+        return int(h.strByteAt(v, idx))
+    }
+    h.flattenStr(v)
+    let si = asIdx(v)
+    let s = h.strings[int(si)]
+    let co = int(s.off); let cn = int(s.len); let isRo = s.roBufId != u16(0); let ri = int(s.roBufId) - 1
+    var cu = 0; var p = 0
+    if si == h.lastUtf16StrIdx {
+        if h.lastUtf16Len != NO_IDX && idx >= int(h.lastUtf16Len) { return -1 }
+        if idx >= int(h.lastUtf16CuIdx) { cu = int(h.lastUtf16CuIdx); p = int(h.lastUtf16ByteOff) }
+    } else {
+        h.lastUtf16StrIdx = si; h.lastUtf16ByteOff = u32(0); h.lastUtf16CuIdx = u32(0); h.lastUtf16Len = NO_IDX
+    }
+    while p < cn {
+        let b0 = int(if isRo { h.roBuffers[ri].byteAt(co + p) } else { h.mutStrPool[co + p] })
+        if b0 < 0x80 {
+            if cu == idx { h.lastUtf16CuIdx = u32(cu); h.lastUtf16ByteOff = u32(p); return b0 }
+            cu += 1; p += 1
+        } else if (b0 & 0xE0) == 0xC0 && p + 1 < cn {
+            if cu == idx {
+                let b1 = int(if isRo { h.roBuffers[ri].byteAt(co + p + 1) } else { h.mutStrPool[co + p + 1] })
+                h.lastUtf16CuIdx = u32(cu); h.lastUtf16ByteOff = u32(p)
+                return ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+            }
+            cu += 1; p += 2
+        } else if (b0 & 0xF0) == 0xE0 && p + 2 < cn {
+            if cu == idx {
+                let b1 = int(if isRo { h.roBuffers[ri].byteAt(co + p + 1) } else { h.mutStrPool[co + p + 1] })
+                let b2 = int(if isRo { h.roBuffers[ri].byteAt(co + p + 2) } else { h.mutStrPool[co + p + 2] })
+                h.lastUtf16CuIdx = u32(cu); h.lastUtf16ByteOff = u32(p)
+                return ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+            }
+            cu += 1; p += 3
+        } else if (b0 & 0xF8) == 0xF0 && p + 3 < cn {
+            if cu == idx || cu + 1 == idx {
+                let b1 = int(if isRo { h.roBuffers[ri].byteAt(co + p + 1) } else { h.mutStrPool[co + p + 1] })
+                let b2 = int(if isRo { h.roBuffers[ri].byteAt(co + p + 2) } else { h.mutStrPool[co + p + 2] })
+                let b3 = int(if isRo { h.roBuffers[ri].byteAt(co + p + 3) } else { h.mutStrPool[co + p + 3] })
+                h.lastUtf16CuIdx = u32(cu); h.lastUtf16ByteOff = u32(p)
+                let cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+                let rem = cp - 0x10000
+                return if cu == idx { 0xD800 + (rem >> 10) } else { 0xDC00 + (rem & 0x3FF) }
+            }
+            cu += 2; p += 4
+        } else {
+            if cu == idx { h.lastUtf16CuIdx = u32(cu); h.lastUtf16ByteOff = u32(p); return b0 }
+            cu += 1; p += 1
+        }
+    }
+    h.lastUtf16Len = u32(cu)
+    return -1
+}
+
+pub fn (h: mut &JsHeap) strUtf16UnitVal(cu: int): JsVal {
+    if cu < 0x80 { return PREFIX_SHORT_STR | (u64(1) << 40) | u64(cu) }
+    let s = utf16UnitToStr(cu); return h.newStr(&s)
+}
+
 pub fn (h: &JsHeap) strByteAt(v: JsVal, i: int): byte {
-    if isShortStr(v) { return shortStrByte(v, i) }
-    let s = h.strings[int(asIdx(v))]
-    if s.roBufId == u16(0) { return h.mutStrPool[int(s.off) + i] }
-    return h.roBuffers[int(s.roBufId) - 1].byteAt(int(s.off) + i)
+    var cur = v; var idx = i
+    while isHeapStr(cur) {
+        let s = h.strings[int(asIdx(cur))]
+        if (s.flags & STR_FLAG_ROPE) == u16(0) {
+            if s.roBufId == u16(0) { return h.mutStrPool[int(s.off) + idx] }
+            return h.roBuffers[int(s.roBufId) - 1].byteAt(int(s.off) + idx)
+        }
+        let rp = h.ropes[int(s.off)]; let ll = h.strByteLen(rp.left)
+        if idx < ll { cur = rp.left } else { idx -= ll; cur = rp.right }
+    }
+    return shortStrByte(cur, idx)
 }
 
 pub fn (h: &JsHeap) strToLex(v: JsVal): str {
     if isShortStr(v) { return shortStrToStr(v) }
     if !isHeapStr(v) { return "" }
-    let s = h.strings[int(asIdx(v))]
-    let n = int(s.len)
+    let s = h.strings[int(asIdx(v))]; let n = int(s.len)
     if n == 0 { return "" }
+    if (s.flags & STR_FLAG_ROPE) != u16(0) {
+        var out: []byte = withCapacity(n); var stk: []JsVal = [v]
+        while len(stk) > 0 {
+            let cur = pop(mut &stk)
+            if isShortStr(cur) { for k in 0..shortStrLen(cur) { append(mut &out, shortStrByte(cur, k)) }; continue }
+            let cs = h.strings[int(asIdx(cur))]
+            if (cs.flags & STR_FLAG_ROPE) != u16(0) { let rp = h.ropes[int(cs.off)]; append(mut &stk, rp.right); append(mut &stk, rp.left); continue }
+            let co = int(cs.off); let cn = int(cs.len)
+            if cs.roBufId == u16(0) { for k in 0..cn { append(mut &out, h.mutStrPool[co + k]) } }
+            else { let ri = int(cs.roBufId) - 1; for k in 0..cn { append(mut &out, h.roBuffers[ri].byteAt(co + k)) } }
+        }
+        return strFromBytes(&out)
+    }
     if s.roBufId == u16(0) { return strFromBytes(&h.mutStrPool[int(s.off) .. int(s.off) + n]) }
     return h.roBuffers[int(s.roBufId) - 1].strSlice(int(s.off), n)
 }
 
 pub fn (h: &JsHeap) strEq(a: JsVal, b: JsVal): bool {
     if a == b { return true }
-    let aShort = isShortStr(a)
-    let bShort = isShortStr(b)
+    let aShort = isShortStr(a); let bShort = isShortStr(b)
     if aShort && bShort { return false }
     let lenA = h.strByteLen(a)
     if lenA != h.strByteLen(b) { return false }
-    if !aShort && !bShort && h.strings[int(asIdx(a))].hash != h.strings[int(asIdx(b))].hash {
-        return false
-    }
-    for i in 0..lenA {
-        if h.strByteAt(a, i) != h.strByteAt(b, i) { return false }
-    }
+    let aRope = !aShort && (h.strings[int(asIdx(a))].flags & STR_FLAG_ROPE) != u16(0)
+    let bRope = !bShort && (h.strings[int(asIdx(b))].flags & STR_FLAG_ROPE) != u16(0)
+    if aRope || bRope { return h.strToLex(a) == h.strToLex(b) }
+    if !aShort && !bShort && h.strings[int(asIdx(a))].hash != h.strings[int(asIdx(b))].hash { return false }
+    for i in 0..lenA { if h.strByteAt(a, i) != h.strByteAt(b, i) { return false } }
     return true
 }
 
@@ -617,19 +976,16 @@ pub fn (h: &JsHeap) strEqAscii(v: JsVal, target: &str): bool {
     let n = len(target)
     if isShortStr(v) {
         if shortStrLen(v) != n { return false }
-        for i in 0..n {
-            if shortStrByte(v, i) != strByte(target, i) { return false }
-        }
+        for i in 0..n { if shortStrByte(v, i) != strByte(target, i) { return false } }
         return true
     }
     if !isHeapStr(v) { return false }
     let s = h.strings[int(asIdx(v))]
     if int(s.len) != n { return false }
+    if (s.flags & STR_FLAG_ROPE) != u16(0) { return h.strToLex(v) == target.clone() }
     if s.roBufId > u16(0) { return h.roBuffers[int(s.roBufId) - 1].eqAscii(int(s.off), n, target) }
     let o = int(s.off)
-    for i in 0..n {
-        if h.mutStrPool[o + i] != strByte(target, i) { return false }
-    }
+    for i in 0..n { if h.mutStrPool[o + i] != strByte(target, i) { return false } }
     return true
 }
 
@@ -647,6 +1003,7 @@ pub fn (h: mut &JsHeap) internProp(name: &str): PropId {
 }
 
 pub fn (h: mut &JsHeap) internPropVal(v: JsVal): PropId {
+    h.flattenStr(v)
     let s = h.strToLex(v)
     return h.internProp(&s)
 }
@@ -1026,6 +1383,27 @@ pub fn (h: mut &JsHeap) makeDictShape(objIdx: u32) {
     })
     h.objects[oi].shapeId = nextId
     h.objects[oi].flags |= OBJ_FLAG_DICT_SHAPE
+}
+
+/// Invalidates existing write ICs for `objIdx` when a property becomes non-writable.
+pub fn (h: mut &JsHeap) bumpObjShape(objIdx: u32) {
+    let oi = int(objIdx)
+    if (h.objects[oi].flags & OBJ_FLAG_DICT_SHAPE) == byte(0) {
+        h.makeDictShape(objIdx)
+        if (h.objects[oi].flags & OBJ_FLAG_DICT_SHAPE) != byte(0) { return }
+    } else if len(h.shapes) < MAX_SHAPES {
+        let sh = h.shapes[int(h.objects[oi].shapeId)]
+        let nextId = u16(len(h.shapes))
+        append(mut &h.shapes, sh)
+        h.objects[oi].shapeId = nextId
+        return
+    }
+    let oldSid = h.objects[oi].shapeId
+    for p in 0..len(h.protos) {
+        for c in 0..len(h.protos[p].icSlots) {
+            if h.protos[p].icSlots[c].shapeId == oldSid { h.protos[p].icSlots[c].shapeId = NO_SHAPE }
+        }
+    }
 }
 
 fn (h: mut &JsHeap) addDictProp(oi: int, sid: u16, propId: PropId, val: JsVal): u16 {
