@@ -12,6 +12,7 @@ import "time"
 import "./js_value"
 import "./js_gc"
 import "./js_parse"
+import "./js_jit"
 
 // ---------------------------------------------------------------- Public Hook Types & Constants
 
@@ -303,7 +304,8 @@ pub type JsVm = record {
     propPrivFields: u32; propPrivStaticInits: u32; propProto: u32
 
     constPropCache: FastMap[u64, u32]; domMethodCache: FastMap[u32, u32]; tmplSiteCache: FastMap[u64, u32]
-    regexCache: FastMap[str, int]; regexPool: []regex.Regex; btRegexPool: []BtRegex
+    regexCache: FastMap[str, int]; regexPool: []regex.Regex; regexSearchers: []regex.Searcher; btRegexPool: []BtRegex; regexEpoch: u32
+    forInCacheShapes: []u16; forInCacheArrs: []u32; forInCacheEpoch: u32
     typeofStrs: []js_value.JsVal
     symbolDescs: FastMap[u32, str]; symbolRegistry: SecureMap[str, u32]; symbolKeyFor: FastMap[u32, str]
     moduleCache: SecureMap[str, u32]; moduleLoader: Option[ModuleLoaderHook]; moduleResolver: Option[ModuleResolverHook]; currentModuleUrl: str; moduleLoadDepth: int; moduleContexts: []ModuleCtx
@@ -323,6 +325,7 @@ pub type JsVm = record {
     pub perfOriginNs: int; pub perfTimeOriginMs: float; pub perfEntries: []PerfEntry; pub perfEntrySeq: int
     pub consoleLog: []str; pub lastException: js_value.JsVal
     pub autoGc: bool; pub autoGcRuns: int; pub timerCallbacks: []js_value.JsVal; pub fetchCallbacks: []js_value.JsVal
+    pub jit: js_jit.JitCache
 
     rngState: u64; nextSymbolId: u32; pub inConstruct: bool; curCalleeObjIdx: u32; pendingAwaitPromIdx: u32; turnAborted: str; turnDepth: int; evalDepth: int; lazyBuiltins: byte
 }
@@ -636,7 +639,7 @@ pub fn newVm(): JsVm {
         propGet: pGet, propSet: pSet, propWritable: pWritable, propEnumerable: pEnumerable,
         propConfigurable: pConfigurable, propDescription: pDescription,
         propPrivFields: pPrivFields, propPrivStaticInits: pPrivStaticInits, propProto: pDunderProto,
-        constPropCache: newFastMap(), domMethodCache: newFastMap(), tmplSiteCache: newFastMap(), regexCache: newFastMap(), regexPool: [], btRegexPool: [], typeofStrs: typeofStrs,
+        constPropCache: newFastMap(), domMethodCache: newFastMap(), tmplSiteCache: newFastMap(), regexCache: newFastMap(), regexPool: [], regexSearchers: [], btRegexPool: [], regexEpoch: u32(1), forInCacheShapes: array(16, u16(0)), forInCacheArrs: array(16, js_value.NO_IDX), forInCacheEpoch: u32(0), typeofStrs: typeofStrs,
         symbolDescs: symDescs, symbolRegistry: newSecureMap(), symbolKeyFor: newFastMap(),
         moduleCache: newSecureMap(), moduleLoader: None, moduleResolver: None, currentModuleUrl: "", moduleLoadDepth: 0, moduleContexts: [], turnIoCreditNs: 0,
         lazyCompile: None, hostDispatcher: None, domPropGet: None, domPropSet: None, domMethodHook: None, domHasProp: None, hostGcRoots: None, hostGcBusy: None,
@@ -645,7 +648,7 @@ pub fn newVm(): JsVm {
         virtualClockMs: -1, nextQuotaOps: 4096, perfOriginNs: time.monotonicNs(),
         perfTimeOriginMs: float(time.unixMillis()), perfEntries: [], perfEntrySeq: 0,
         consoleLog: [], lastException: js_value.JS_UNDEF, autoGc: true, autoGcRuns: 0,
-        timerCallbacks: [], fetchCallbacks: [],
+        timerCallbacks: [], fetchCallbacks: [], jit: js_jit.newJitCache(),
         rngState: RNG_SEED, nextSymbolId: u32(16), inConstruct: false, curCalleeObjIdx: js_value.NO_IDX, pendingAwaitPromIdx: js_value.NO_IDX, turnAborted: "", turnDepth: 0, evalDepth: 0, lazyBuiltins: byte(31)
     }
     vm.installBuiltins()
@@ -1660,7 +1663,9 @@ fn (vm: mut &JsVm) preventExtensionsVal(v: js_value.JsVal): Result[bool, js_valu
         }
         return vm.preventExtensionsVal(th[0])
     }
-    vm.heap.objects[int(oi)].flags |= js_value.OBJ_FLAG_NON_EXTENSIBLE; return Ok(true)
+    vm.heap.objects[int(oi)].flags |= js_value.OBJ_FLAG_NON_EXTENSIBLE
+    vm.heap.syncObjMeta(int(oi))
+    return Ok(true)
 }
 
 fn (vm: mut &JsVm) proxyGet(proxyIdx: u32, keyVal: js_value.JsVal, receiver: js_value.JsVal): Result[js_value.JsVal, js_value.JsVal] {
@@ -1837,6 +1842,7 @@ fn (vm: mut &JsVm) setPrototypeOfVal(v: js_value.JsVal, protoVal: js_value.JsVal
         cur = vm.heap.objects[int(cur)].protoIdx; depth += 1
     }
     vm.heap.objects[int(oi)].protoIdx = newP
+    vm.heap.syncObjMeta(int(oi))
     vm.heap.writeBarrierObj(int(oi), newP)
     if (vm.heap.objects[int(oi)].extFlags & js_value.OBJ_EXT_IS_PROTO) != byte(0) { vm.heap.invalidateProtos() }
     return Ok(true)
@@ -3184,6 +3190,43 @@ fn (vm: mut &JsVm) collectOwnKeys(objIdx: u32): []js_value.JsVal {
 }
 
 fn (vm: mut &JsVm) forInInit(objVal: js_value.JsVal): js_value.JsVal {
+    if js_value.isObj(objVal) {
+        let oi = int(js_value.asIdx(objVal))
+        let fl = vm.heap.objects[oi].flags
+        let sid = vm.heap.objects[oi].shapeId
+        let pIdx = vm.heap.objects[oi].protoIdx
+        if vm.heap.objects[oi].kind == js_value.OBJ_PLAIN && sid != u16(0) && len(vm.heap.objects[oi].elements) == 0 && (fl & (js_value.OBJ_FLAG_DICT_SHAPE | js_value.OBJ_FLAG_HAS_DESC | js_value.OBJ_FLAG_BUILTIN_NON_ENUM)) == byte(0) && (pIdx == vm.objectProtoIdx || pIdx == js_value.NO_IDX) {
+            let sLen = int(vm.heap.objects[oi].slotLen)
+            let pOff = int(vm.heap.objects[oi].propOff)
+            var hasHole = sLen != int(vm.heap.shapes[int(sid)].propCount)
+            if !hasHole {
+                for sl in 0..sLen {
+                    if vm.heap.propSlab[pOff + sl] == js_value.JS_HOLE { hasHole = true; break }
+                }
+            }
+            if !hasHole {
+                if vm.forInCacheEpoch != vm.heap.shapeEpoch {
+                    for ci in 0..len(vm.forInCacheShapes) { vm.forInCacheShapes[ci] = u16(0); vm.forInCacheArrs[ci] = js_value.NO_IDX }
+                    vm.forInCacheEpoch = vm.heap.shapeEpoch
+                }
+                let slot = int(sid) & 15
+                var cachedArr = js_value.NO_IDX
+                if vm.forInCacheShapes[slot] == sid && vm.forInCacheArrs[slot] != js_value.NO_IDX {
+                    cachedArr = vm.forInCacheArrs[slot]
+                } else {
+                    let ks = vm.collectOwnKeys(js_value.asIdx(objVal))
+                    let ka = vm.heap.newArrayObj(js_value.NO_IDX, len(ks))
+                    for i in 0..len(ks) { append(mut &vm.heap.objects[int(ka)].elements, ks[i]) }
+                    vm.forInCacheShapes[slot] = sid
+                    vm.forInCacheArrs[slot] = ka
+                    cachedArr = ka
+                }
+                let iterObj = vm.heap.newPlainObj(js_value.NO_IDX)
+                vm.heap.objects[int(iterObj)].elements = [js_value.valObj(cachedArr), js_value.valInt(i32(0)), js_value.valInt(ITER_FOR_IN)]
+                return js_value.valObj(iterObj)
+            }
+        }
+    }
     let keyArr = vm.heap.newArrayObj(js_value.NO_IDX, 8)
     if js_value.isObj(objVal) {
         var cur = js_value.asIdx(objVal); var seen: FastMap[u32, bool] = newFastMap(); var d = 0
@@ -3782,7 +3825,11 @@ fn (vm: mut &JsVm) constructValRaw(ctorVal: js_value.JsVal, args: &[js_value.JsV
             let rv = res.unwrap()
             if js_value.isObj(rv) {
                 let ntProto = try vm.getPropSlow(newTarget, vm.propPrototype, js_value.NO_IDX, -1)
-                if js_value.isObj(ntProto) { vm.heap.objects[int(js_value.asIdx(rv))].protoIdx = js_value.asIdx(ntProto) }
+                if js_value.isObj(ntProto) {
+                    let rvi = int(js_value.asIdx(rv))
+                    vm.heap.objects[rvi].protoIdx = js_value.asIdx(ntProto)
+                    vm.heap.syncObjMeta(rvi)
+                }
             }
             return Ok(rv)
         }
@@ -4260,6 +4307,93 @@ fn (vm: mut &JsVm) relCmpSlow(op: byte, lhs: js_value.JsVal, rhs: js_value.JsVal
     return Ok(js_value.valBool(a >= b))
 }
 
+fn (vm: mut &JsVm) tryJitBackedge(pIdx: int, backPc: int, loopStart: int, base: int, closureObjIdx: u32, opsRem: int): js_jit.JitRunResult {
+    if !vm.jit.enabled || opsRem <= 0 { return js_jit.JitRunResult{ran: false, exitPc: 0, opsExecuted: 0, backedges: 0} }
+    if vm.jit.shapeEpoch != vm.heap.shapeEpoch {
+        vm.jit.reset()
+        vm.jit.shapeEpoch = vm.heap.shapeEpoch
+    }
+    let key = js_jit.loopKey(pIdx, backPc)
+    let h = js_jit.slotHash(pIdx, backPc)
+    var lIdx: i32 = js_jit.SLOT_COUNTING
+    if vm.jit.slotKey[h] == key {
+        lIdx = vm.jit.slotIdx[h]
+        if lIdx == js_jit.SLOT_BLACKLISTED {
+            return js_jit.JitRunResult{ran: false, exitPc: 0, opsExecuted: 0, backedges: 0}
+        }
+        if lIdx == js_jit.SLOT_COUNTING {
+            let hits = vm.jit.slotHits[h] +% u16(1)
+            vm.jit.slotHits[h] = hits
+            if hits < js_jit.JIT_HOT_THRESHOLD {
+                return js_jit.JitRunResult{ran: false, exitPc: 0, opsExecuted: 0, backedges: 0}
+            }
+            lIdx = vm.jit.compileLoop(&vm.heap, &vm.regs, base, pIdx, loopStart, backPc, vm.globalObjIdx, closureObjIdx)
+            vm.jit.slotIdx[h] = lIdx
+            vm.jit.loopMap.put(key, lIdx)
+            if lIdx < i32(0) {
+                return js_jit.JitRunResult{ran: false, exitPc: 0, opsExecuted: 0, backedges: 0}
+            }
+        }
+    } else {
+        match vm.jit.loopMap.find(&key) {
+            Some(foundIdx) {
+                lIdx = foundIdx
+                vm.jit.slotKey[h] = key
+                vm.jit.slotIdx[h] = lIdx
+                if lIdx < i32(0) {
+                    return js_jit.JitRunResult{ran: false, exitPc: 0, opsExecuted: 0, backedges: 0}
+                }
+            }
+            None {
+                vm.jit.slotKey[h] = key
+                vm.jit.slotIdx[h] = js_jit.SLOT_COUNTING
+                vm.jit.slotHits[h] = u16(1)
+                return js_jit.JitRunResult{ran: false, exitPc: 0, opsExecuted: 0, backedges: 0}
+            }
+        }
+    }
+    let jr = vm.jit.runLoop(int(lIdx), mut &vm.heap, mut &vm.regs, base, vm.globalObjIdx, closureObjIdx, opsRem)
+    if jr.ran && int(lIdx) < len(vm.jit.loops) && vm.jit.loops[int(lIdx)].bailStreak >= 8 {
+        vm.jit.slotKey[h] = key
+        vm.jit.slotIdx[h] = js_jit.SLOT_BLACKLISTED
+        vm.jit.loopMap.put(key, js_jit.SLOT_BLACKLISTED)
+    }
+    return jr
+}
+
+fn (vm: mut &JsVm) tryJitFunc(pIdx: int, calObjIdx: u32, newBase: int, opsRem: int): js_jit.JitFuncResult {
+    if !vm.jit.enabled || opsRem < 64 {
+        return js_jit.JitFuncResult{handled: false, bailed: false, retVal: js_value.JS_UNDEF, opsExecuted: 0, bailCount: 0}
+    }
+    if vm.jit.shapeEpoch != vm.heap.shapeEpoch {
+        vm.jit.reset()
+        vm.jit.shapeEpoch = vm.heap.shapeEpoch
+    }
+    vm.jit.ensureFnProtoSlots(pIdx)
+    var fIdx = vm.jit.fnByProto[pIdx]
+    if fIdx == js_jit.SLOT_BLACKLISTED {
+        return js_jit.JitFuncResult{handled: false, bailed: false, retVal: js_value.JS_UNDEF, opsExecuted: 0, bailCount: 0}
+    }
+    if fIdx == js_jit.SLOT_COUNTING {
+        let hits = vm.jit.fnHits[pIdx] +% u16(1)
+        vm.jit.fnHits[pIdx] = hits
+        if hits < js_jit.FN_HOT_THRESHOLD {
+            return js_jit.JitFuncResult{handled: false, bailed: false, retVal: js_value.JS_UNDEF, opsExecuted: 0, bailCount: 0}
+        }
+        fIdx = vm.jit.compileFunc(&vm.heap, pIdx, vm.globalObjIdx)
+        vm.jit.fnByProto[pIdx] = fIdx
+        if fIdx < i32(0) {
+            return js_jit.JitFuncResult{handled: false, bailed: false, retVal: js_value.JS_UNDEF, opsExecuted: 0, bailCount: 0}
+        }
+    }
+    let fr = vm.jit.runFunc(int(fIdx), mut &vm.heap, mut &vm.regs, newBase, calObjIdx, vm.globalObjIdx, opsRem, MAX_CALL_DEPTH - len(vm.frames) - 4)
+    if fr.handled && fr.bailed && int(fIdx) < len(vm.jit.funcs) && vm.jit.funcs[int(fIdx)].bailStreak >= 12 {
+        vm.jit.fnByProto[pIdx] = js_jit.SLOT_BLACKLISTED
+        vm.jit.clearFnObjCache()
+    }
+    return fr
+}
+
 fn (vm: mut &JsVm) execLoop(minDepth: int): Result[js_value.JsVal, js_value.JsVal] {
     if len(vm.frames) <= minDepth { return Ok(js_value.JS_UNDEF) }
     var curDepth = len(vm.frames) - 1
@@ -4365,7 +4499,13 @@ fn (vm: mut &JsVm) execLoop(minDepth: int): Result[js_value.JsVal, js_value.JsVa
                     let lv = (int(lim & js_value.U32_MASK) ^ 0x80000000) - 0x80000000
                     if iv <= 2147483647 {
                         vm.regs[base + a] = js_value.PREFIX_INT | u64(iv & 0xFFFFFFFF)
-                        if iv < lv { ip -= back + 1 }
+                        if iv < lv {
+                            let backPc = ip - 1
+                            let loopStart = backPc - back
+                            ip = loopStart
+                            let jr = vm.tryJitBackedge(pIdx, backPc, loopStart, base, vm.frames[curDepth].closureObjIdx, vm.maxOpsPerTurn - (vm.opsExecuted + localOps))
+                            if jr.ran { localOps += jr.opsExecuted; ip = jr.exitPc }
+                        }
                         continue
                     }
                     vm.regs[base + a] = js_value.valFloat(float(iv))
@@ -4528,15 +4668,49 @@ fn (vm: mut &JsVm) execLoop(minDepth: int): Result[js_value.JsVal, js_value.JsVa
                 vm.frames[curDepth].ip = ip
                 match vm.relCmpSlow(op, lhs, rhs) { Ok(v) { vm.regs[base + a] = v; continue } Err(exc) { errVal = exc } }
             }
-            js_value.OP_JMP { ip += int(js_value.immSBx(inst)); continue }
+            js_value.OP_JMP {
+                let sbx = int(js_value.immSBx(inst))
+                if sbx < 0 {
+                    let backPc = ip - 1
+                    let loopStart = ip + sbx
+                    ip = loopStart
+                    let jr = vm.tryJitBackedge(pIdx, backPc, loopStart, base, vm.frames[curDepth].closureObjIdx, vm.maxOpsPerTurn - (vm.opsExecuted + localOps))
+                    if jr.ran { localOps += jr.opsExecuted; ip = jr.exitPc }
+                } else {
+                    ip += sbx
+                }
+                continue
+            }
             js_value.OP_JMP_IF_FALSE {
                 let v = vm.regs[base + a]
-                if v != js_value.JS_TRUE && (v == js_value.JS_FALSE || !js_value.isTruthy(v, &vm.heap)) { ip += int(js_value.immSBx(inst)) }
+                if v != js_value.JS_TRUE && (v == js_value.JS_FALSE || !js_value.isTruthy(v, &vm.heap)) {
+                    let sbx = int(js_value.immSBx(inst))
+                    if sbx < 0 {
+                        let backPc = ip - 1
+                        let loopStart = ip + sbx
+                        ip = loopStart
+                        let jr = vm.tryJitBackedge(pIdx, backPc, loopStart, base, vm.frames[curDepth].closureObjIdx, vm.maxOpsPerTurn - (vm.opsExecuted + localOps))
+                        if jr.ran { localOps += jr.opsExecuted; ip = jr.exitPc }
+                    } else {
+                        ip += sbx
+                    }
+                }
                 continue
             }
             js_value.OP_JMP_IF_TRUE {
                 let v = vm.regs[base + a]
-                if v == js_value.JS_TRUE || (v != js_value.JS_FALSE && js_value.isTruthy(v, &vm.heap)) { ip += int(js_value.immSBx(inst)) }
+                if v == js_value.JS_TRUE || (v != js_value.JS_FALSE && js_value.isTruthy(v, &vm.heap)) {
+                    let sbx = int(js_value.immSBx(inst))
+                    if sbx < 0 {
+                        let backPc = ip - 1
+                        let loopStart = ip + sbx
+                        ip = loopStart
+                        let jr = vm.tryJitBackedge(pIdx, backPc, loopStart, base, vm.frames[curDepth].closureObjIdx, vm.maxOpsPerTurn - (vm.opsExecuted + localOps))
+                        if jr.ran { localOps += jr.opsExecuted; ip = jr.exitPc }
+                    } else {
+                        ip += sbx
+                    }
+                }
                 continue
             }
             js_value.OP_JMP_IF_NULLISH {
@@ -4741,9 +4915,96 @@ fn (vm: mut &JsVm) execLoop(minDepth: int): Result[js_value.JsVal, js_value.JsVa
                             } else { vm.regs[base + a] = js_value.JS_UNDEF; continue }
                         }
                     }
+                } else if (keyVal & js_value.TAG_MASK) == js_value.PREFIX_SHORT_STR && (objVal & js_value.TAG_MASK) == js_value.PREFIX_OBJ {
+                    let oi = int(objVal & js_value.U32_MASK)
+                    if vm.heap.objects[oi].kind == js_value.OBJ_PLAIN && (vm.heap.objects[oi].flags & js_value.OBJ_FLAG_HAS_DESC) == byte(0) {
+                        let pid = vm.heap.internPropVal(keyVal)
+                        let sid = vm.heap.objects[oi].shapeId
+                        let mh = js_value.megaIcHash(sid, pid)
+                        let me = vm.heap.megaCache[mh]
+                        var sl = -1
+                        if me.shapeId == sid && me.propId == pid {
+                            sl = int(me.slotIdx)
+                        } else {
+                            sl = vm.heap.lookupSlot(sid, pid)
+                            if sl >= 0 {
+                                vm.heap.megaCache[mh] = js_value.MegaIcEntry{shapeId: sid, slotIdx: u16(sl), propId: pid}
+                            }
+                        }
+                        if sl >= 0 && sl < int(vm.heap.objects[oi].slotLen) {
+                            let ev = vm.heap.propSlab[int(vm.heap.objects[oi].propOff) + sl]
+                            if ev != js_value.JS_HOLE { vm.regs[base + a] = ev; continue }
+                        }
+                    }
                 }
                 vm.frames[curDepth].ip = ip
                 match vm.getElemSlow(objVal, keyVal) { Ok(v) { vm.regs[base + a] = v; continue } Err(exc) { errVal = exc } }
+            }
+            js_value.OP_EQ {
+                let lb = vm.regs[base + int((inst >> 16) & u32(0xFF))]
+                let rc = vm.regs[base + int((inst >> 24) & u32(0xFF))]
+                let lt = lb & js_value.TAG_MASK; let rt = rc & js_value.TAG_MASK
+                if lt == js_value.PREFIX_INT && rt == js_value.PREFIX_INT {
+                    vm.regs[base + a] = js_value.valBool(lb == rc); continue
+                }
+                if (lb == js_value.JS_NULL || lb == js_value.JS_UNDEF) {
+                    if rc == js_value.JS_NULL || rc == js_value.JS_UNDEF { vm.regs[base + a] = js_value.JS_TRUE; continue }
+                    vm.regs[base + a] = js_value.JS_FALSE; continue
+                }
+                if (rc == js_value.JS_NULL || rc == js_value.JS_UNDEF) {
+                    vm.regs[base + a] = js_value.JS_FALSE; continue
+                }
+                if lt == js_value.PREFIX_OBJ && rt == js_value.PREFIX_OBJ {
+                    vm.regs[base + a] = js_value.valBool(lb == rc); continue
+                }
+                if lt == js_value.PREFIX_SHORT_STR && rt == js_value.PREFIX_SHORT_STR {
+                    vm.regs[base + a] = js_value.valBool(lb == rc); continue
+                }
+                if js_value.isHeapStr(lb) { vm.heap.flattenStr(lb) }; if js_value.isHeapStr(rc) { vm.heap.flattenStr(rc) }
+                vm.regs[base + a] = js_value.valBool(vm.jsAbstractEq(lb, rc)); continue
+            }
+            js_value.OP_NEQ {
+                let lb = vm.regs[base + int((inst >> 16) & u32(0xFF))]
+                let rc = vm.regs[base + int((inst >> 24) & u32(0xFF))]
+                let lt = lb & js_value.TAG_MASK; let rt = rc & js_value.TAG_MASK
+                if lt == js_value.PREFIX_INT && rt == js_value.PREFIX_INT {
+                    vm.regs[base + a] = js_value.valBool(lb != rc); continue
+                }
+                if (lb == js_value.JS_NULL || lb == js_value.JS_UNDEF) {
+                    if rc == js_value.JS_NULL || rc == js_value.JS_UNDEF { vm.regs[base + a] = js_value.JS_FALSE; continue }
+                    vm.regs[base + a] = js_value.JS_TRUE; continue
+                }
+                if (rc == js_value.JS_NULL || rc == js_value.JS_UNDEF) {
+                    vm.regs[base + a] = js_value.JS_TRUE; continue
+                }
+                if lt == js_value.PREFIX_OBJ && rt == js_value.PREFIX_OBJ {
+                    vm.regs[base + a] = js_value.valBool(lb != rc); continue
+                }
+                if lt == js_value.PREFIX_SHORT_STR && rt == js_value.PREFIX_SHORT_STR {
+                    vm.regs[base + a] = js_value.valBool(lb != rc); continue
+                }
+                if js_value.isHeapStr(lb) { vm.heap.flattenStr(lb) }; if js_value.isHeapStr(rc) { vm.heap.flattenStr(rc) }
+                vm.regs[base + a] = js_value.valBool(!vm.jsAbstractEq(lb, rc)); continue
+            }
+            js_value.OP_STRICT_EQ {
+                let lb = vm.regs[base + int((inst >> 16) & u32(0xFF))]
+                let rc = vm.regs[base + int((inst >> 24) & u32(0xFF))]
+                let lt = lb & js_value.TAG_MASK; let rt = rc & js_value.TAG_MASK
+                if (lt == js_value.PREFIX_INT && rt == js_value.PREFIX_INT) || (lt == js_value.PREFIX_OBJ && rt == js_value.PREFIX_OBJ) || (lt == js_value.PREFIX_SHORT_STR && rt == js_value.PREFIX_SHORT_STR) {
+                    vm.regs[base + a] = js_value.valBool(lb == rc); continue
+                }
+                if js_value.isHeapStr(lb) && js_value.isHeapStr(rc) { vm.heap.flattenStr(lb); vm.heap.flattenStr(rc) }
+                vm.regs[base + a] = js_value.valBool(js_value.valEqStrict(lb, rc, &vm.heap)); continue
+            }
+            js_value.OP_STRICT_NEQ {
+                let lb = vm.regs[base + int((inst >> 16) & u32(0xFF))]
+                let rc = vm.regs[base + int((inst >> 24) & u32(0xFF))]
+                let lt = lb & js_value.TAG_MASK; let rt = rc & js_value.TAG_MASK
+                if (lt == js_value.PREFIX_INT && rt == js_value.PREFIX_INT) || (lt == js_value.PREFIX_OBJ && rt == js_value.PREFIX_OBJ) || (lt == js_value.PREFIX_SHORT_STR && rt == js_value.PREFIX_SHORT_STR) {
+                    vm.regs[base + a] = js_value.valBool(lb != rc); continue
+                }
+                if js_value.isHeapStr(lb) && js_value.isHeapStr(rc) { vm.heap.flattenStr(lb); vm.heap.flattenStr(rc) }
+                vm.regs[base + a] = js_value.valBool(!js_value.valEqStrict(lb, rc, &vm.heap)); continue
             }
             js_value.OP_SET_ELEM {
                 let objVal = vm.regs[base + a]
@@ -4847,6 +5108,47 @@ fn (vm: mut &JsVm) execLoop(minDepth: int): Result[js_value.JsVal, js_value.JsVa
                             vm.regs[newBase] = vm.resolveCallThis(cFl, calObjIdx, isNew, callThis)
                             for i in 0..pCount { vm.regs[newBase + 1 + i] = if i < c { vm.regs[argStart + i] } else { js_value.JS_UNDEF } }
                             for i in (pCount + 1)..rCount { vm.regs[newBase + i] = js_value.JS_UNDEF }
+                            if !isNew && (cFl & (js_value.FUNC_FLAG_ASYNC | js_value.FUNC_FLAG_GEN | js_value.FUNC_FLAG_ARROW)) == u16(0) {
+                                let fr = vm.tryJitFunc(int(targetProto), calObjIdx, newBase, vm.maxOpsPerTurn - (vm.opsExecuted + localOps))
+                                if fr.handled {
+                                    localOps += fr.opsExecuted
+                                    if !fr.bailed {
+                                        vm.regs[base + a] = fr.retVal
+                                        continue
+                                    }
+                                    if fr.bailCount > 0 {
+                                        let outerRet = base + a
+                                        var prevBase = newBase
+                                        var prevAReg = 0
+                                        var k = fr.bailCount - 1
+                                        while k >= 0 {
+                                            let w0 = vm.jit.fnBailBuf[k * 4]
+                                            let w1 = vm.jit.fnBailBuf[k * 4 + 1]
+                                            let w2 = vm.jit.fnBailBuf[k * 4 + 2]
+                                            let bp = u32(w0 & u64(0xFFFFFFFF))
+                                            let bc = u32(w0 >> 32)
+                                            let bBase = int(w1 & u64(0xFFFFFFFF))
+                                            let bRc = int(w1 >> 32)
+                                            let bIp = int(w2 & u64(0xFFFFFFFF))
+                                            let bAReg = int(w2 >> 32)
+                                            let rReg = if k == fr.bailCount - 1 { outerRet } else { prevBase + prevAReg }
+                                            append(mut &vm.frames, CallFrame{
+                                                protoIdx: bp, closureObjIdx: bc, base: bBase, regCount: bRc,
+                                                ip: bIp, retReg: rReg, isConstruct: false, constructObj: js_value.JS_UNDEF,
+                                                newTarget: js_value.JS_UNDEF, asyncPromiseIdx: js_value.NO_IDX,
+                                                tryBase: len(vm.tryStack), genObjIdx: js_value.NO_IDX, moduleCtxIdx: -1
+                                            })
+                                            prevBase = bBase
+                                            prevAReg = bAReg
+                                            if k == 0 { vm.regTop = bBase + bRc }
+                                            k -= 1
+                                        }
+                                        curDepth = len(vm.frames) - 1; pIdx = int(vm.frames[curDepth].protoIdx)
+                                        base = vm.frames[curDepth].base; ip = vm.frames[curDepth].ip; codeLen = len(vm.heap.protos[pIdx].code)
+                                        continue
+                                    }
+                                }
+                            }
                             vm.regTop = need
                             append(mut &vm.frames, CallFrame{
                                 protoIdx: targetProto, closureObjIdx: calObjIdx, base: newBase, regCount: rCount,
@@ -5423,6 +5725,7 @@ fn (vm: mut &JsVm) callObjectBuiltin(natId: int, thisVal: js_value.JsVal, args: 
                 vm.popTempRootsTo(frm)
             } else {
                 vm.heap.objects[int(oi)].flags |= if natId == NAT_OBJ_FREEZE { js_value.OBJ_FLAG_FROZEN | js_value.OBJ_FLAG_SEALED | js_value.OBJ_FLAG_NON_EXTENSIBLE } else { js_value.OBJ_FLAG_SEALED | js_value.OBJ_FLAG_NON_EXTENSIBLE }
+                vm.heap.syncObjMeta(int(oi))
             }
         }
         return Ok(argOrUndef(args, 0))
@@ -7028,14 +7331,30 @@ fn btSubmatchAt(re: &BtRegex, s: &str, startPos: int): []int {
     return []
 }
 
+fn appendStrRangeBytes(out: mut &[]byte, s: &str, from: int, to: int) {
+    for k in from..to { append(out, strByte(s, k)) }
+}
+
+fn appendStrAllBytes(out: mut &[]byte, s: &str) {
+    let n = len(s)
+    for k in 0..n { append(out, strByte(s, k)) }
+}
+
 fn (vm: mut &JsVm) regexSubmatchAt(reIdx: int, s: &str, startPos: int): []int {
-    if reIdx >= 0 { return vm.regexPool[reIdx].submatchIndexAt(s, startPos) }
+    if reIdx >= 0 {
+        if !vm.regexPool[reIdx].submatchIndexWith(mut &vm.regexSearchers[reIdx], s, startPos) { return [] }
+        let out = vm.regexSearchers[reIdx].submatch()
+        var res: []int = withCapacity(len(out))
+        for i in 0..len(out) { append(mut &res, out[i]) }
+        return res
+    }
     return btSubmatchAt(&vm.btRegexPool[-reIdx - 1], s, startPos)
 }
 
 fn (vm: mut &JsVm) storeRegexCache(key: str, re: regex.Regex): int {
-    if len(vm.regexPool) >= 2048 { vm.regexPool = []; vm.btRegexPool = []; vm.regexCache = newFastMap() }
-    let idx = len(vm.regexPool); append(mut &vm.regexPool, re); vm.regexCache.put(key, idx); return idx
+    if len(vm.regexPool) >= 2048 { vm.regexPool = []; vm.regexSearchers = []; vm.btRegexPool = []; vm.regexCache = newFastMap(); vm.regexEpoch += u32(1) }
+    let sr = re.searcher()
+    let idx = len(vm.regexPool); append(mut &vm.regexPool, re); append(mut &vm.regexSearchers, sr); vm.regexCache.put(key, idx); return idx
 }
 
 fn (vm: mut &JsVm) compileJsRegexIdx(pat: &str, fl: u16): Result[int, js_value.JsVal] {
@@ -7058,7 +7377,7 @@ fn (vm: mut &JsVm) compileJsRegexIdx(pat: &str, fl: u16): Result[int, js_value.J
         Err(_) {
             match btCompile(pat, fl) {
                 Some(bt) {
-                    if len(vm.btRegexPool) >= 512 { vm.regexPool = []; vm.btRegexPool = []; vm.regexCache = newFastMap() }
+                    if len(vm.btRegexPool) >= 512 { vm.regexPool = []; vm.regexSearchers = []; vm.btRegexPool = []; vm.regexCache = newFastMap(); vm.regexEpoch += u32(1) }
                     let bi = len(vm.btRegexPool); append(mut &vm.btRegexPool, bt)
                     let negIdx = -bi - 1; vm.regexCache.put(key, negIdx); return Ok(negIdx)
                 }
@@ -7340,6 +7659,15 @@ fn (vm: mut &JsVm) callStringInner(natId: int, thisVal: js_value.JsVal, args: &[
     }
     if natId == NAT_STR_SEARCH {
         let rc = try vm.compileArgRegex(argOrUndef(args, 0), u16(0))
+        if rc[0] >= 0 {
+            match vm.regexPool[rc[0]].findWith(mut &vm.regexSearchers[rc[0]], &s, 0) {
+                Some(sp) {
+                    let posCu = if isAscii { sp.start } else { js_value.utf8ByteOffToUtf16(&s, sp.start) }
+                    return Ok(js_value.valInt(i32(posCu)))
+                }
+                None { return Ok(js_value.valInt(i32(-1))) }
+            }
+        }
         let subIdx = vm.regexSubmatchAt(rc[0], &s, 0)
         if len(subIdx) < 2 { return Ok(js_value.valInt(i32(-1))) }
         let posCu = if isAscii { subIdx[0] } else { js_value.utf8ByteOffToUtf16(&s, subIdx[0]) }
@@ -7505,8 +7833,134 @@ fn (vm: mut &JsVm) callStringInner(natId: int, thisVal: js_value.JsVal, args: &[
         let sv = vm.heap.newStr(&s); append(mut &vm.tempRoots, sv)
         if js_value.isObj(a0) && vm.heap.objects[int(js_value.asIdx(a0))].kind == js_value.OBJ_REGEXP {
             let replStr = if isFn { "" } else { try vm.toStrStrict(a1) }
-            let rc = try vm.compileArgRegex(a0, u16(0)); let reIdx = rc[0]
+            let rc = try vm.compileArgRegex(a0, u16(0)); var reIdx = rc[0]
             let isGlobal = natId == NAT_STR_REPLACE_ALL || (u16(rc[1]) & RE_FLAG_G) != u16(0)
+            if reIdx >= 0 {
+                let numG = vm.regexPool[reIdx].numGroups()
+                let hasDollar = !isFn && strings.indexOfByte(&replStr, byte('$'), 0) >= 0
+                let needCaps = numG > 0 && (isFn || hasDollar)
+                var outBytes: []byte = withCapacity(n)
+                var cur = 0
+                if !isFn {
+                    let emptyCaps: []str = []; let emptyCapDef: []bool = []
+                    while cur <= n {
+                        let _q = try vm.tickQuota()
+                        var mStart = -1; var mEnd = -1
+                        if !needCaps {
+                            match vm.regexPool[reIdx].findWith(mut &vm.regexSearchers[reIdx], &s, cur) {
+                                Some(sp) { mStart = sp.start; mEnd = sp.end }
+                                None { appendStrRangeBytes(mut &outBytes, &s, cur, n); break }
+                            }
+                        } else {
+                            if !vm.regexPool[reIdx].submatchIndexWith(mut &vm.regexSearchers[reIdx], &s, cur) {
+                                appendStrRangeBytes(mut &outBytes, &s, cur, n); break
+                            }
+                            let sub = vm.regexSearchers[reIdx].submatch()
+                            mStart = sub[0]; mEnd = sub[1]
+                        }
+                        appendStrRangeBytes(mut &outBytes, &s, cur, mStart)
+                        if !hasDollar {
+                            appendStrAllBytes(mut &outBytes, &replStr)
+                        } else if !needCaps {
+                            let matched = strings.substr(&s, mStart, mEnd)
+                            let exp = expandReplaceSubst(&replStr, &matched, &s, mStart, &emptyCaps, &emptyCapDef)
+                            appendStrAllBytes(mut &outBytes, &exp)
+                        } else {
+                            let matched = strings.substr(&s, mStart, mEnd)
+                            let sub = vm.regexSearchers[reIdx].submatch()
+                            let gCnt = len(sub) / 2 - 1
+                            var caps: []str = withCapacity(gCnt); var capDef: []bool = withCapacity(gCnt)
+                            for g in 1..(gCnt + 1) {
+                                let gs = sub[g * 2]; let ge = sub[g * 2 + 1]
+                                if gs < 0 { append(mut &caps, ""); append(mut &capDef, false) } else { append(mut &caps, strings.substr(&s, gs, ge)); append(mut &capDef, true) }
+                            }
+                            let exp = expandReplaceSubst(&replStr, &matched, &s, mStart, &caps, &capDef)
+                            appendStrAllBytes(mut &outBytes, &exp)
+                        }
+                        if len(outBytes) > MAX_ALLOC_BYTES { return Err(vm.rangeErr("Invalid string length")) }
+                        if !isGlobal { appendStrRangeBytes(mut &outBytes, &s, mEnd, n); break }
+                        if mEnd == mStart {
+                            if mEnd < n {
+                                let adv = if isAscii { 1 } else { js_value.utf8CharByteLen(&s, mEnd) }
+                                appendStrRangeBytes(mut &outBytes, &s, mEnd, mEnd + adv); cur = mEnd + adv
+                            } else { cur = n + 1 }
+                        } else { cur = mEnd }
+                    }
+                    if len(outBytes) > MAX_ALLOC_BYTES { return Err(vm.rangeErr("Invalid string length")) }
+                    return Ok(vm.heap.newStrFromBytes(&outBytes))
+                }
+                // Re-entrancy-safe local Searcher for JS callback replacement
+                var localSr = vm.regexPool[reIdx].searcher()
+                var reEp = vm.regexEpoch
+                var ca0: []js_value.JsVal = [js_value.JS_UNDEF, js_value.JS_UNDEF, sv]
+                while cur <= n {
+                    let _q = try vm.tickQuota()
+                    if vm.regexEpoch != reEp {
+                        let rc2 = try vm.compileArgRegex(a0, u16(0))
+                        reIdx = rc2[0]; reEp = vm.regexEpoch
+                        if reIdx < 0 { break }
+                        localSr = vm.regexPool[reIdx].searcher()
+                    }
+                    if !needCaps {
+                        var mStart = -1; var mEnd = -1
+                        match vm.regexPool[reIdx].findWith(mut &localSr, &s, cur) {
+                            Some(sp) { mStart = sp.start; mEnd = sp.end }
+                            None { appendStrRangeBytes(mut &outBytes, &s, cur, n); break }
+                        }
+                        appendStrRangeBytes(mut &outBytes, &s, cur, mStart)
+                        let offCu = if isAscii { mStart } else { js_value.utf8ByteOffToUtf16(&s, mStart) }
+                        ca0[0] = vm.heap.newStrRange(&s, mStart, mEnd)
+                        ca0[1] = js_value.valInt(i32(offCu))
+                        let repVal = try vm.callValRaw(a1, js_value.JS_UNDEF, &ca0)
+                        if js_value.isStr(repVal) {
+                            vm.heap.appendStrBytes(repVal, mut &outBytes)
+                        } else {
+                            let repS = try vm.toStrStrict(repVal)
+                            appendStrAllBytes(mut &outBytes, &repS)
+                        }
+                        if len(outBytes) > MAX_ALLOC_BYTES { return Err(vm.rangeErr("Invalid string length")) }
+                        if !isGlobal { appendStrRangeBytes(mut &outBytes, &s, mEnd, n); break }
+                        if mEnd == mStart {
+                            if mEnd < n {
+                                let adv = if isAscii { 1 } else { js_value.utf8CharByteLen(&s, mEnd) }
+                                appendStrRangeBytes(mut &outBytes, &s, mEnd, mEnd + adv); cur = mEnd + adv
+                            } else { cur = n + 1 }
+                        } else { cur = mEnd }
+                    } else {
+                        if !vm.regexPool[reIdx].submatchIndexWith(mut &localSr, &s, cur) {
+                            appendStrRangeBytes(mut &outBytes, &s, cur, n); break
+                        }
+                        let sub = localSr.submatch()
+                        let mStart = sub[0]; let mEnd = sub[1]; let gCnt = len(sub) / 2 - 1
+                        appendStrRangeBytes(mut &outBytes, &s, cur, mStart)
+                        var ca: []js_value.JsVal = withCapacity(gCnt + 3)
+                        append(mut &ca, vm.heap.newStrRange(&s, mStart, mEnd))
+                        for g in 1..(gCnt + 1) {
+                            let gs = sub[g * 2]; let ge = sub[g * 2 + 1]
+                            if gs < 0 { append(mut &ca, js_value.JS_UNDEF) } else { append(mut &ca, vm.heap.newStrRange(&s, gs, ge)) }
+                        }
+                        let offCu = if isAscii { mStart } else { js_value.utf8ByteOffToUtf16(&s, mStart) }
+                        append(mut &ca, js_value.valInt(i32(offCu))); append(mut &ca, sv)
+                        let repVal = try vm.callValRaw(a1, js_value.JS_UNDEF, &ca)
+                        if js_value.isStr(repVal) {
+                            vm.heap.appendStrBytes(repVal, mut &outBytes)
+                        } else {
+                            let repS = try vm.toStrStrict(repVal)
+                            appendStrAllBytes(mut &outBytes, &repS)
+                        }
+                        if len(outBytes) > MAX_ALLOC_BYTES { return Err(vm.rangeErr("Invalid string length")) }
+                        if !isGlobal { appendStrRangeBytes(mut &outBytes, &s, mEnd, n); break }
+                        if mEnd == mStart {
+                            if mEnd < n {
+                                let adv = if isAscii { 1 } else { js_value.utf8CharByteLen(&s, mEnd) }
+                                appendStrRangeBytes(mut &outBytes, &s, mEnd, mEnd + adv); cur = mEnd + adv
+                            } else { cur = n + 1 }
+                        } else { cur = mEnd }
+                    }
+                }
+                if len(outBytes) > MAX_ALLOC_BYTES { return Err(vm.rangeErr("Invalid string length")) }
+                return Ok(vm.heap.newStrFromBytes(&outBytes))
+            }
             var out = ""; var cur = 0
             while cur <= n {
                 let _q = try vm.tickQuota()
@@ -7544,28 +7998,37 @@ fn (vm: mut &JsVm) callStringInner(natId: int, thisVal: js_value.JsVal, args: &[
             return Ok(vm.heap.newStr(&out))
         }
         let search = try vm.toStrStrict(a0); let replStr = if isFn { "" } else { try vm.toStrStrict(a1) }
-        var out = ""; var cur = 0
+        let hasDollar = !isFn && strings.indexOfByte(&replStr, byte('$'), 0) >= 0
+        var outBytes: []byte = withCapacity(n); var cur = 0
+        let ec: []str = []; let ed: []bool = []
         while cur <= n {
             let _q = try vm.tickQuota()
             let p = strings.indexOf(&s, &search, cur)
-            if p < 0 { out += strings.substr(&s, cur, n); break }
-            out += strings.substr(&s, cur, p)
+            if p < 0 { appendStrRangeBytes(mut &outBytes, &s, cur, n); break }
+            appendStrRangeBytes(mut &outBytes, &s, cur, p)
             if isFn {
                 let offCu = if isAscii { p } else { js_value.utf8ByteOffToUtf16(&s, p) }
                 let ca: []js_value.JsVal = [vm.heap.newStr(&search), js_value.valInt(i32(offCu)), sv]
-                out += try vm.toStrStrict(try vm.callValRaw(a1, js_value.JS_UNDEF, &ca))
-            } else { let ec: []str = []; let ed: []bool = []; out += expandReplaceSubst(&replStr, &search, &s, p, &ec, &ed) }
-            if len(out) > MAX_ALLOC_BYTES { return Err(vm.rangeErr("Invalid string length")) }
-            if natId == NAT_STR_REPLACE { out += strings.substr(&s, p + len(search), n); break }
+                let repVal = try vm.callValRaw(a1, js_value.JS_UNDEF, &ca)
+                if js_value.isStr(repVal) { vm.heap.appendStrBytes(repVal, mut &outBytes) }
+                else { let repS = try vm.toStrStrict(repVal); appendStrAllBytes(mut &outBytes, &repS) }
+            } else if !hasDollar {
+                appendStrAllBytes(mut &outBytes, &replStr)
+            } else {
+                let exp = expandReplaceSubst(&replStr, &search, &s, p, &ec, &ed)
+                appendStrAllBytes(mut &outBytes, &exp)
+            }
+            if len(outBytes) > MAX_ALLOC_BYTES { return Err(vm.rangeErr("Invalid string length")) }
+            if natId == NAT_STR_REPLACE { appendStrRangeBytes(mut &outBytes, &s, p + len(search), n); break }
             if len(search) == 0 {
                 if p < n {
                     let adv = if isAscii { 1 } else { js_value.utf8CharByteLen(&s, p) }
-                    out += strings.substr(&s, p, p + adv); cur = p + adv
+                    appendStrRangeBytes(mut &outBytes, &s, p, p + adv); cur = p + adv
                 } else { cur = n + 1 }
             } else { cur = p + len(search) }
         }
-        if len(out) > MAX_ALLOC_BYTES { return Err(vm.rangeErr("Invalid string length")) }
-        return Ok(vm.heap.newStr(&out))
+        if len(outBytes) > MAX_ALLOC_BYTES { return Err(vm.rangeErr("Invalid string length")) }
+        return Ok(vm.heap.newStrFromBytes(&outBytes))
     }
     if natId == NAT_STR_MATCH || natId == NAT_STR_MATCH_ALL {
         let rc = try vm.compileArgRegex(argOrUndef(args, 0), if natId == NAT_STR_MATCH_ALL { RE_FLAG_G } else { u16(0) })
@@ -7918,6 +8381,7 @@ fn (vm: mut &JsVm) callJsonInner(natId: int, args: &[js_value.JsVal]): Result[js
                 vm.heap.setProp(obj, pRj, vm.heap.newStr(&s))
                 vm.heap.setPropDesc(obj, pRj, js_value.PropDesc{flags: js_value.DESC_ENUMERABLE, getter: js_value.JS_UNDEF, setter: js_value.JS_UNDEF})
                 vm.heap.objects[int(obj)].flags |= js_value.OBJ_FLAG_FROZEN | js_value.OBJ_FLAG_SEALED | js_value.OBJ_FLAG_NON_EXTENSIBLE
+                vm.heap.syncObjMeta(int(obj))
                 return Ok(js_value.valObj(obj))
             }
             Err(_) { return Err(vm.makeError("SyntaxError", "JSON.rawJSON: invalid JSON")) }
@@ -8738,6 +9202,26 @@ fn (vm: mut &JsVm) callRegExpBuiltin(natId: int, thisVal: js_value.JsVal, args: 
         return Ok(if natId == NAT_RE_TEST { js_value.JS_FALSE } else { js_value.JS_NULL })
     }
     let startPos = if isAscii { startCu } else { js_value.utf8Utf16ToByteOff(&text, startCu) }
+    if natId == NAT_RE_TEST && reIdx >= 0 {
+        if !stateful {
+            return Ok(js_value.valBool(vm.regexPool[reIdx].matchEndWith(mut &vm.regexSearchers[reIdx], &text, 0) >= 0))
+        }
+        match vm.regexPool[reIdx].findWith(mut &vm.regexSearchers[reIdx], &text, startPos) {
+            Some(sp) {
+                if (rr.reFlags & RE_FLAG_Y) != u16(0) && sp.start != startPos {
+                    vm.heap.regexps[aux].lastIndex = u32(0)
+                    return Ok(js_value.JS_FALSE)
+                }
+                let endCu = if isAscii { sp.end } else { js_value.utf8ByteOffToUtf16(&text, sp.end) }
+                vm.heap.regexps[aux].lastIndex = u32(endCu)
+                return Ok(js_value.JS_TRUE)
+            }
+            None {
+                vm.heap.regexps[aux].lastIndex = u32(0)
+                return Ok(js_value.JS_FALSE)
+            }
+        }
+    }
     let subIdx = vm.regexSubmatchAt(reIdx, &text, startPos)
     if len(subIdx) == 0 || ((rr.reFlags & RE_FLAG_Y) != u16(0) && subIdx[0] != startPos) {
         if stateful { vm.heap.regexps[aux].lastIndex = u32(0) }
@@ -10179,18 +10663,20 @@ fn (vm: mut &JsVm) callModuleIterBuiltin(natId: int, thisVal: js_value.JsVal, ar
             if superVal == js_value.JS_NULL {
                 protoParent = js_value.NO_IDX
                 vm.heap.objects[int(ctorIdx)].protoIdx = vm.functionProtoIdx
+                vm.heap.syncObjMeta(int(ctorIdx))
             } else if vm.isCallable(superVal) {
                 let sp = try vm.getPropSlow(superVal, vm.propPrototype, js_value.NO_IDX, -1)
                 if js_value.isObj(sp) { protoParent = js_value.asIdx(sp) }
                 else if sp == js_value.JS_NULL { protoParent = js_value.NO_IDX }
                 else { return Err(vm.typeErr("Class extends value does not have valid prototype property")) }
                 vm.heap.objects[int(ctorIdx)].protoIdx = js_value.asIdx(superVal)
+                vm.heap.syncObjMeta(int(ctorIdx))
             } else {
                 return Err(vm.typeErr("Class extends value is not a constructor or null"))
             }
         }
         var protoIdx = js_value.NO_IDX
-        if js_value.isObj(protoArg) { protoIdx = js_value.asIdx(protoArg); vm.heap.objects[int(protoIdx)].protoIdx = protoParent }
+        if js_value.isObj(protoArg) { protoIdx = js_value.asIdx(protoArg); vm.heap.objects[int(protoIdx)].protoIdx = protoParent; vm.heap.syncObjMeta(int(protoIdx)) }
         else { protoIdx = vm.heap.newPlainObj(protoParent) }
         vm.heap.setProp(ctorIdx, vm.propPrototype, js_value.valObj(protoIdx))
         vm.heap.setPropDesc(ctorIdx, vm.propPrototype, js_value.PropDesc{
@@ -10375,10 +10861,12 @@ fn (vm: mut &JsVm) callModuleIterBuiltin(natId: int, thisVal: js_value.JsVal, ar
         if js_value.isObj(cookedVal) && js_value.isObj(rawVal) {
             let cIdx = js_value.asIdx(cookedVal); let rIdx = js_value.asIdx(rawVal)
             vm.heap.objects[int(rIdx)].flags |= js_value.OBJ_FLAG_FROZEN | js_value.OBJ_FLAG_SEALED | js_value.OBJ_FLAG_NON_EXTENSIBLE
+            vm.heap.syncObjMeta(int(rIdx))
             let pRaw = vm.heap.internProp("raw")
             vm.heap.setProp(cIdx, pRaw, rawVal)
             vm.heap.setPropDesc(cIdx, pRaw, js_value.PropDesc{flags: byte(0), getter: js_value.JS_UNDEF, setter: js_value.JS_UNDEF})
             vm.heap.objects[int(cIdx)].flags |= js_value.OBJ_FLAG_FROZEN | js_value.OBJ_FLAG_SEALED | js_value.OBJ_FLAG_NON_EXTENSIBLE
+            vm.heap.syncObjMeta(int(cIdx))
             vm.tmplSiteCache.put(cacheKey, cIdx)
         }
         return Ok(cookedVal)
@@ -10480,6 +10968,9 @@ fn (vm: &JsVm) buildGcRoots(extraDomFnSlots: &[u32]): js_gc.GcRoots {
         }
     }
     for i in 0..len(vm.perfEntries) { append(mut &roots.extraVals, vm.perfEntries[i].detail) }
+    for i in 0..len(vm.forInCacheArrs) {
+        if vm.forInCacheArrs[i] != js_value.NO_IDX { append(mut &roots.extraVals, js_value.valObj(vm.forInCacheArrs[i])) }
+    }
     return roots
 }
 
@@ -10511,9 +11002,13 @@ pub fn (vm: mut &JsVm) gcCollectAuto(extraDomFnSlots: &[u32]): js_gc.GcStats {
 }
 
 pub fn (vm: mut &JsVm) trimForBackground(extraDomFnSlots: &[u32]): js_gc.GcStats {
+    vm.jit.reset()
     if vm.domMethodCache.size() > 0 { vm.domMethodCache = newFastMap() }
     if vm.constPropCache.size() > 0 { vm.constPropCache = newFastMap() }
-    if vm.regexCache.size() > 0 { vm.regexCache = newFastMap(); vm.regexPool = []; vm.btRegexPool = [] }
+    if vm.regexCache.size() > 0 { vm.regexCache = newFastMap(); vm.regexPool = []; vm.regexSearchers = []; vm.btRegexPool = []; vm.regexEpoch += u32(1) }
+    for ci in 0..len(vm.forInCacheShapes) { vm.forInCacheShapes[ci] = u16(0); vm.forInCacheArrs[ci] = js_value.NO_IDX }
+    vm.forInCacheEpoch = u32(0)
+    vm.heap.clearShortPropCache()
     if vm.regTop == 0 && len(vm.regs) > 64 { vm.regs = array(64, js_value.JS_UNDEF) }
     if len(vm.frames) == 0 { vm.frames = []; vm.tryStack = [] }
     if vm.microtaskHead >= len(vm.microtasks) { vm.microtasks = []; vm.microtaskHead = 0 }
