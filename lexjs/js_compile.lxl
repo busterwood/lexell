@@ -103,6 +103,7 @@ type FnBuild = record {
     constMap: FastMap[u64, int]
     ics: []PendingIc
     excTable: []js_bc.ExceptionRange
+    switchTables: []js_bc.SwitchTable
     locals: []LocalVar
     scopeDepth: int
     nextReg: int
@@ -561,14 +562,14 @@ fn (c: mut &Compiler) pushFn(name: &str, nameSym: u32, arity: int, isScript: boo
         fnId: id, name: name.clone(), nameSym: nameSym, arity: u16(arity),
         localCount: u16(1 + arity), frameSize: u16(4 + arity), isStrict: false,
         isLeaf: false, hasLoops: false, needsEnv: false, usesUpvals: false, envSlots: u16(0), envVarNames: [],
-        code: [], consts: [], icBaseOff: 0, icCount: 0, excTable: [],
+        code: [], consts: [], icBaseOff: 0, icCount: 0, excTable: [], switchTables: [], floatMask: [],
         hotness: u32(0), tier1Compiled: false, tier1Recompiles: byte(0), codePtrGeneric: u64(0), codePtrExact: u64(0),
         codeHotBytes: 0, codeTotalBytes: 0, protoObjOff: u32(0), ctorSchemaId: js_cage.SCHEMA_EMPTY, ctorCap7: false
     })
     append(mut &c.fns, FnBuild{
         fnId: id, name: name.clone(), nameSym: nameSym, arity: arity,
         isScript: isScript, isStrict: false, code: withCapacity(16), consts: [],
-        constMap: newFastMap(), ics: [], excTable: [], locals: [],
+        constMap: newFastMap(), ics: [], excTable: [], switchTables: [], locals: [],
         scopeDepth: 0, nextReg: 1 + arity, maxReg: 1 + arity, maxCallWindow: 1 + arity,
         envReg: -1, envSlots: 0, argsReg: -1, usesUpvals: false, needsOwnEnv: false, hasDirectEval: false, hasCalls: false, hasLoops: false, hasThrows: false,
         hasWide: false, thisPropCount: 0, loops: [], hoistedLocals: [], lastJmpTarget: -1, lastCmpPc: -1
@@ -611,7 +612,8 @@ fn opReadsRegA(op: byte): bool {
            op == js_bc.OP_EVAL ||
            (op >= js_bc.OP_JMP_LT_R && op <= js_bc.OP_JMP_GE_R) ||
            op == js_bc.OP_JMP_EQ_R || op == js_bc.OP_JMP_NE_R ||
-           op == js_bc.OP_LD_PROP_ADD || op == js_bc.OP_DEF_GETTER || op == js_bc.OP_DEF_SETTER
+           op == js_bc.OP_LD_PROP_ADD || op == js_bc.OP_DEF_GETTER || op == js_bc.OP_DEF_SETTER ||
+           op == js_bc.OP_SWITCH_TABLE
 }
 
 fn (c: mut &Compiler) popFn(h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena): u32 {
@@ -831,6 +833,12 @@ fn (c: mut &Compiler) popFn(h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena): 
                     f.excTable[ei].endBcPc = u32(oldToNew[int(f.excTable[ei].endBcPc)])
                     f.excTable[ei].handlerBcPc = u32(oldToNew[int(f.excTable[ei].handlerBcPc)])
                 }
+                for si in 0..len(f.switchTables) {
+                    f.switchTables[si].defaultPc = i32(oldToNew[int(f.switchTables[si].defaultPc)])
+                    for tk in 0..len(f.switchTables[si].targets) {
+                        f.switchTables[si].targets[tk] = i32(oldToNew[int(f.switchTables[si].targets[tk])])
+                    }
+                }
                 f.code = newCode
             }
             if allocOwnEnv {
@@ -879,6 +887,12 @@ fn (c: mut &Compiler) popFn(h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena): 
             f.excTable[ei].endBcPc += u32(shift)
             f.excTable[ei].handlerBcPc += u32(shift)
         }
+        for si in 0..len(f.switchTables) {
+            f.switchTables[si].defaultPc += i32(shift)
+            for tk in 0..len(f.switchTables[si].targets) {
+                f.switchTables[si].targets[tk] += i32(shift)
+            }
+        }
     }
 
     let icCount = len(f.ics)
@@ -912,7 +926,8 @@ fn (c: mut &Compiler) popFn(h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena): 
         isLeaf: leaf, hasLoops: f.hasLoops, needsEnv: f.envReg >= 0, usesUpvals: f.usesUpvals, envSlots: u16(f.envSlots),
         envVarNames: envNames,
         code: replace(mut &f.code, []), consts: replace(mut &f.consts, []), icBaseOff: icBaseOff, icCount: icCount,
-        excTable: replace(mut &f.excTable, []), hotness: u32(0), tier1Compiled: false, tier1Recompiles: byte(0),
+        excTable: replace(mut &f.excTable, []), switchTables: replace(mut &f.switchTables, []), floatMask: [],
+        hotness: u32(0), tier1Compiled: false, tier1Recompiles: byte(0),
         codePtrGeneric: u64(0), codePtrExact: u64(0), codeHotBytes: 0, codeTotalBytes: 0,
         protoObjOff: protoOff, ctorSchemaId: ctorSid, ctorCap7: f.thisPropCount > 3 || f.hasCalls
     }
@@ -2557,37 +2572,167 @@ fn (c: mut &Compiler) parseStmtLabeled(h: mut &js_cage.Heap, icArena: mut &js_bc
         c.expect(TK_RPAREN, "')'")
         c.expect(TK_LBRACE, "'{'")
         c.pushLoopLabeled(true, -1, label)
-        var prevMiss = -1
-        var prevFall = -1
-        var defJmp = -1
+
+        // Single-pass deferred-dispatch switch: emits case bodies straight-line (zero fallthrough jumps!)
+        // and emits either an O(1) OP_SWITCH_TABLE (for >=4 dense integer cases) or exact-order dispatch!
+        let dispatchJmp = c.emitAsBx(js_bc.OP_JMP, 0, 0)
+        var clIsInt: []bool = []
+        var clIntVal: []int = []
+        var clTestPc: []int = []
+        var clBodyPc: []int = []
+        var clMissJmp: []int = []
+        var allInt = true
+        var minInt = 0
+        var maxInt = 0
+        var hasInt = false
+        var defaultPc = -1
+
         while c.tok.kind != TK_RBRACE && c.tok.kind != TK_EOF && !c.hasErr {
             if c.tok.kind == TK_CASE {
                 c.nextTok()
-                if prevMiss >= 0 { c.patchJmp(prevMiss, c.curPc()) }
-                let _cv = c.parseExpr(h, icArena)
-                c.expect(TK_COLON, "':'")
-                let _cmp = c.emitABC(js_bc.OP_EQ_STRICT, discR, 0, 0)
-                prevMiss = c.emitAsBx(js_bc.OP_JMP_FALSE, 0, 0)
-                if prevFall >= 0 { c.patchJmp(prevFall, c.curPc()); prevFall = -1 }
+                // Peek if this case expression is a pure integer literal (`123:` or `-123:` or `0xFF:`)
+                let sp = c.pos; let sl = c.line; let st = c.tok; let sprev = c.prevTokKind
+                var isIntLit = false
+                var litVal = 0
+                if c.tok.kind == TK_NUM {
+                    let ns = c.tok.start; let nl = c.tok.length
+                    c.nextTok()
+                    if c.tok.kind == TK_COLON {
+                        let nv = parseJsNumSpan(&c.src, ns, nl)
+                        if js_val.isInt(nv) {
+                            isIntLit = true
+                            litVal = int(js_val.asInt(nv))
+                        }
+                    }
+                } else if c.tok.kind == TK_MINUS {
+                    c.nextTok()
+                    if c.tok.kind == TK_NUM {
+                        let ns = c.tok.start; let nl = c.tok.length
+                        c.nextTok()
+                        if c.tok.kind == TK_COLON {
+                            let nv = parseJsNumSpan(&c.src, ns, nl)
+                            if js_val.isInt(nv) {
+                                let iv = -int(js_val.asInt(nv))
+                                if iv >= -2147483648 && iv <= 2147483647 {
+                                    isIntLit = true
+                                    litVal = iv
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if isIntLit {
+                    c.nextTok() // consume ':'
+                    let bodyPc = c.curPc()
+                    c.fns[c.curFn].lastJmpTarget = c.curPc()
+                    append(mut &clIsInt, true)
+                    append(mut &clIntVal, litVal)
+                    append(mut &clTestPc, -1)
+                    append(mut &clBodyPc, bodyPc)
+                    append(mut &clMissJmp, -1)
+                    if !hasInt { minInt = litVal; maxInt = litVal; hasInt = true }
+                    else {
+                        if litVal < minInt { minInt = litVal }
+                        if litVal > maxInt { maxInt = litVal }
+                    }
+                } else {
+                    c.pos = sp; c.line = sl; c.tok = st; c.prevTokKind = sprev
+                    allInt = false
+                    let fallJmp = c.emitAsBx(js_bc.OP_JMP, 0, 0)
+                    let testPc = c.curPc()
+                    c.fns[c.curFn].lastJmpTarget = c.curPc()
+                    let _cv = c.parseExpr(h, icArena)
+                    c.expect(TK_COLON, "':'")
+                    let _cmp = c.emitABC(js_bc.OP_EQ_STRICT, discR, 0, 0)
+                    let hitJmp = c.emitAsBx(js_bc.OP_JMP_TRUE, 0, 0)
+                    let missJmp = c.emitAsBx(js_bc.OP_JMP, 0, 0)
+                    let bodyPc = c.curPc()
+                    c.patchJmp(fallJmp, bodyPc)
+                    c.patchJmp(hitJmp, bodyPc)
+                    append(mut &clIsInt, false)
+                    append(mut &clIntVal, 0)
+                    append(mut &clTestPc, testPc)
+                    append(mut &clBodyPc, bodyPc)
+                    append(mut &clMissJmp, missJmp)
+                }
+
                 while c.tok.kind != TK_CASE && c.tok.kind != TK_DEFAULT && c.tok.kind != TK_RBRACE && c.tok.kind != TK_EOF && !c.hasErr {
                     c.parseStmt(h, icArena)
                 }
-                prevFall = c.emitAsBx(js_bc.OP_JMP, 0, 0)
             } else if c.tok.kind == TK_DEFAULT {
                 c.nextTok(); c.expect(TK_COLON, "':'")
-                if prevMiss >= 0 { c.patchJmp(prevMiss, c.curPc()); prevMiss = -1 }
-                if prevFall >= 0 { c.patchJmp(prevFall, c.curPc()); prevFall = -1 }
-                while c.tok.kind != TK_CASE && c.tok.kind != TK_RBRACE && c.tok.kind != TK_EOF && !c.hasErr {
+                if defaultPc < 0 { defaultPc = c.curPc() }
+                c.fns[c.curFn].lastJmpTarget = c.curPc()
+                while c.tok.kind != TK_CASE && c.tok.kind != TK_DEFAULT && c.tok.kind != TK_RBRACE && c.tok.kind != TK_EOF && !c.hasErr {
                     c.parseStmt(h, icArena)
                 }
-                defJmp = -1
             } else {
                 c.fail("expected case or default in switch"); break
             }
         }
-        if prevMiss >= 0 { c.patchJmp(prevMiss, c.curPc()) }
-        if prevFall >= 0 { c.patchJmp(prevFall, c.curPc()) }
-        let _unused = defJmp
+
+        let nCl = len(clIsInt)
+        let span = if hasInt { maxInt - minInt + 1 } else { 0 }
+        let fi = c.curFn
+        let swTblIdx = len(c.fns[fi].switchTables)
+        let useTable = allInt && nCl >= 4 && span > 0 && span <= 2048 && (nCl * 8 >= span || span <= 64) && discR < 256 && swTblIdx < 65536
+        if useTable {
+            let endSwitchPc = c.curPc()
+            let defTarget = i32(if defaultPc >= 0 { defaultPc } else { endSwitchPc })
+            var tgts = array(span, i32(-1))
+            for ci in 0..nCl {
+                let idx = clIntVal[ci] - minInt
+                if tgts[idx] < i32(0) { tgts[idx] = i32(clBodyPc[ci]) }
+            }
+            for tk in 0..span {
+                if tgts[tk] < i32(0) { tgts[tk] = defTarget }
+            }
+            append(mut &c.fns[fi].switchTables, js_bc.SwitchTable{
+                minVal: i32(minInt),
+                defaultPc: defTarget,
+                targets: tgts
+            })
+            // Replace top placeholder OP_JMP directly in-place with O(1) OP_SWITCH_TABLE (0 extra jump, 32-bit targets!)
+            c.fns[fi].code[dispatchJmp] = js_bc.packABx(js_bc.OP_SWITCH_TABLE, byte(discR), u16(swTblIdx))
+            c.fns[c.curFn].lastJmpTarget = c.curPc()
+        } else {
+            let endFallJmp = c.emitAsBx(js_bc.OP_JMP, 0, 0)
+            let dispatchPc = c.curPc()
+            c.patchJmp(dispatchJmp, dispatchPc)
+            // Exact source-order dispatch (compact OP_JMP_EQ_SMI for small ints)
+            var accHasDisc = false
+            for ci in 0..nCl {
+                if clIsInt[ci] {
+                    let v = clIntVal[ci]
+                    if v >= 0 && v <= 255 {
+                        if !accHasDisc {
+                            let _ld = c.emitABC(js_bc.OP_LDAR, discR, 0, 0)
+                            accHasDisc = true
+                        }
+                        let j = c.emitAsBx(js_bc.OP_JMP_EQ_SMI, v, 0)
+                        c.patchJmp(j, clBodyPc[ci])
+                    } else {
+                        accHasDisc = false
+                        c.emitLoadNum(js_val.valInt(i32(v)))
+                        let _cmp = c.emitABC(js_bc.OP_EQ_STRICT, discR, 0, 0)
+                        let j = c.emitAsBx(js_bc.OP_JMP_TRUE, 0, 0)
+                        c.patchJmp(j, clBodyPc[ci])
+                    }
+                } else {
+                    accHasDisc = false
+                    let j = c.emitAsBx(js_bc.OP_JMP, 0, 0)
+                    c.patchJmp(j, clTestPc[ci])
+                    c.patchJmp(clMissJmp[ci], c.curPc())
+                }
+            }
+            if defaultPc >= 0 {
+                let jd = c.emitAsBx(js_bc.OP_JMP, 0, 0)
+                c.patchJmp(jd, defaultPc)
+            }
+            let endSwitchPc = c.curPc()
+            c.patchJmp(endFallJmp, endSwitchPc)
+        }
         c.expect(TK_RBRACE, "'}'")
         c.popLoopAndPatchBreaks()
         c.freeRegs(rm)
@@ -2738,7 +2883,7 @@ pub fn compileEval(src: &str, callerEnvNames: &[]str, h: mut &js_cage.Heap, icAr
         append(mut &c.fns, FnBuild{
             fnId: u32(0), name: "<caller>", nameSym: js_val.NO_SYM, arity: 0,
             isScript: false, isStrict: false, code: [], consts: [],
-            constMap: newFastMap(), ics: [], excTable: [], locals: fakeLocals,
+            constMap: newFastMap(), ics: [], excTable: [], switchTables: [], locals: fakeLocals,
             scopeDepth: 0, nextReg: 1, maxReg: 1, maxCallWindow: 1,
             envReg: 0, envSlots: len(callerEnvNames), argsReg: -1, usesUpvals: false, needsOwnEnv: false, hasDirectEval: false,
             hasCalls: false, hasLoops: false, hasThrows: false, hasWide: false,
