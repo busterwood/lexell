@@ -1,0 +1,387 @@
+// x64_v3: Cleanroom x86-64-v3 (SSE2 + AVX2 + BMI1) Machine Code Assembler for LexJS v3
+// Features a Two-Cursor Hot/Cold Buffer (`CodeBuf`) for strict L1i hot/cold separation.
+
+import "./js_val"
+
+// General-purpose 64-bit registers
+pub const RAX: int = 0;  pub const RCX: int = 1;  pub const RDX: int = 2;  pub const RBX: int = 3
+pub const RSP: int = 4;  pub const RBP: int = 5;  pub const RSI: int = 6;  pub const RDI: int = 7
+pub const R8: int  = 8;  pub const R9: int  = 9;  pub const R10: int = 10; pub const R11: int = 11
+pub const R12: int = 12; pub const R13: int = 13; pub const R14: int = 14; pub const R15: int = 15
+
+// Condition codes for Jcc / SETcc / CMOVcc
+pub const CC_O: byte  = 0x0; pub const CC_NO: byte = 0x1
+pub const CC_B: byte  = 0x2; pub const CC_AE: byte = 0x3
+pub const CC_E: byte  = 0x4; pub const CC_NE: byte = 0x5
+pub const CC_BE: byte = 0x6; pub const CC_A: byte  = 0x7
+pub const CC_S: byte  = 0x8; pub const CC_NS: byte = 0x9
+pub const CC_L: byte  = 0xC; pub const CC_GE: byte = 0xD
+pub const CC_LE: byte = 0xE; pub const CC_G: byte  = 0xF
+
+pub type Buf = record {
+    pub bytes: []byte
+}
+
+pub fn newBuf(cap: int): Buf {
+    return Buf{bytes: withCapacity(cap)}
+}
+
+pub fn (b: &Buf) pos(): int { return len(b.bytes) }
+
+pub fn (b: mut &Buf) u8(v: byte) { append(mut &b.bytes, v) }
+
+pub fn (b: mut &Buf) u16(v: int) {
+    append(mut &b.bytes, byte(v & 0xFF))
+    append(mut &b.bytes, byte((v >> 8) & 0xFF))
+}
+
+pub fn (b: mut &Buf) i32(v: int) {
+    let u = js_val.intBitsToU64(v)
+    append(mut &b.bytes, byte(u & u64(0xFF)))
+    append(mut &b.bytes, byte((u >> 8) & u64(0xFF)))
+    append(mut &b.bytes, byte((u >> 16) & u64(0xFF)))
+    append(mut &b.bytes, byte((u >> 24) & u64(0xFF)))
+}
+
+pub fn (b: mut &Buf) u64(v: u64) {
+    for k in 0..8 {
+        append(mut &b.bytes, byte((v >> (k * 8)) & u64(0xFF)))
+    }
+}
+
+pub fn (b: mut &Buf) patchI32(at: int, v: int) {
+    let u = js_val.intBitsToU64(v)
+    b.bytes[at + 0] = byte(u & u64(0xFF))
+    b.bytes[at + 1] = byte((u >> 8) & u64(0xFF))
+    b.bytes[at + 2] = byte((u >> 16) & u64(0xFF))
+    b.bytes[at + 3] = byte((u >> 24) & u64(0xFF))
+}
+
+pub fn (b: mut &Buf) align(pow2: int, padByte: byte) {
+    let mask = pow2 - 1
+    while (len(b.bytes) & mask) != 0 {
+        append(mut &b.bytes, padByte)
+    }
+}
+
+// ---------------------------------------------------------------- REX & ModRM / SIB Helpers
+
+fn (b: mut &Buf) rex(w: bool, reg: int, idx: int, rm: int) {
+    var r = 0x40
+    if w { r |= 8 }
+    if reg >= 8 { r |= 4 }
+    if idx >= 8 { r |= 2 }
+    if rm >= 8 { r |= 1 }
+    if r != 0x40 { b.u8(byte(r)) }
+}
+
+fn (b: mut &Buf) rex64(reg: int, idx: int, rm: int) {
+    var r = 0x48
+    if reg >= 8 { r |= 4 }
+    if idx >= 8 { r |= 2 }
+    if rm >= 8 { r |= 1 }
+    b.u8(byte(r))
+}
+
+fn (b: mut &Buf) modrmReg(reg: int, rm: int) {
+    b.u8(byte(0xC0 | ((reg & 7) << 3) | (rm & 7)))
+}
+
+// Encode [base + disp] with proper RSP/R12 SIB & RBP/R13 disp8 handling
+fn (b: mut &Buf) modrmMem(reg: int, base: int, disp: int) {
+    let r = (reg & 7) << 3
+    let bm = base & 7
+    let needSib = bm == 4
+    if disp == 0 && bm != 5 {
+        b.u8(byte(r | bm))
+        if needSib { b.u8(0x24) }
+    } else if disp >= -128 && disp <= 127 {
+        b.u8(byte(0x40 | r | bm))
+        if needSib { b.u8(0x24) }
+        b.u8(byte(disp & 0xFF))
+    } else {
+        b.u8(byte(0x80 | r | bm))
+        if needSib { b.u8(0x24) }
+        b.i32(disp)
+    }
+}
+
+// Encode [base + idx*scale + disp] where scale is 1, 2, 4, or 8 (idx != RSP)
+fn (b: mut &Buf) modrmSib(reg: int, base: int, idx: int, scale: int, disp: int) {
+    let r = (reg & 7) << 3
+    let bm = base & 7
+    let im = idx & 7
+    var ss = 0
+    if scale == 2 { ss = 1 } else if scale == 4 { ss = 2 } else if scale == 8 { ss = 3 }
+    let sib = byte((ss << 6) | (im << 3) | bm)
+    if disp == 0 && bm != 5 {
+        b.u8(byte(r | 4))
+        b.u8(sib)
+    } else if disp >= -128 && disp <= 127 {
+        b.u8(byte(0x40 | r | 4))
+        b.u8(sib)
+        b.u8(byte(disp & 0xFF))
+    } else {
+        b.u8(byte(0x80 | r | 4))
+        b.u8(sib)
+        b.i32(disp)
+    }
+}
+
+// ---------------------------------------------------------------- Data Movement
+
+pub fn (b: mut &Buf) nop() { b.u8(0x90) }
+pub fn (b: mut &Buf) ret() { b.u8(0xC3) }
+
+pub fn (b: mut &Buf) push(r: int) {
+    if r >= 8 { b.u8(0x41) }
+    b.u8(byte(0x50 + (r & 7)))
+}
+
+pub fn (b: mut &Buf) pop(r: int) {
+    if r >= 8 { b.u8(0x41) }
+    b.u8(byte(0x58 + (r & 7)))
+}
+
+pub fn (b: mut &Buf) movRR(dst: int, src: int) {
+    if dst == src { return }
+    b.rex64(src, 0, dst); b.u8(0x89); b.modrmReg(src, dst)
+}
+
+pub fn (b: mut &Buf) mov32RR(dst: int, src: int) {
+    b.rex(false, src, 0, dst); b.u8(0x89); b.modrmReg(src, dst)
+}
+
+pub fn (b: mut &Buf) movImm64(dst: int, imm: u64) {
+    b.rex64(0, 0, dst); b.u8(byte(0xB8 + (dst & 7))); b.u64(imm)
+}
+
+pub fn (b: mut &Buf) movImm32(dst: int, imm: int) {
+    if dst >= 8 { b.u8(0x41) }
+    b.u8(byte(0xB8 + (dst & 7))); b.i32(imm)
+}
+
+pub fn (b: mut &Buf) movLoad64(dst: int, base: int, disp: int) {
+    b.rex64(dst, 0, base); b.u8(0x8B); b.modrmMem(dst, base, disp)
+}
+
+pub fn (b: mut &Buf) movStore64(base: int, disp: int, src: int) {
+    b.rex64(src, 0, base); b.u8(0x89); b.modrmMem(src, base, disp)
+}
+
+pub fn (b: mut &Buf) movLoad32(dst: int, base: int, disp: int) {
+    b.rex(false, dst, 0, base); b.u8(0x8B); b.modrmMem(dst, base, disp)
+}
+
+pub fn (b: mut &Buf) movStore32(base: int, disp: int, src: int) {
+    b.rex(false, src, 0, base); b.u8(0x89); b.modrmMem(src, base, disp)
+}
+
+pub fn (b: mut &Buf) movLoad64Sib(dst: int, base: int, idx: int, scale: int, disp: int) {
+    b.rex64(dst, idx, base); b.u8(0x8B); b.modrmSib(dst, base, idx, scale, disp)
+}
+
+pub fn (b: mut &Buf) movStore64Sib(base: int, idx: int, scale: int, disp: int, src: int) {
+    b.rex64(src, idx, base); b.u8(0x89); b.modrmSib(src, base, idx, scale, disp)
+}
+
+pub fn (b: mut &Buf) movLoad32Sib(dst: int, base: int, idx: int, scale: int, disp: int) {
+    b.rex(false, dst, idx, base); b.u8(0x8B); b.modrmSib(dst, base, idx, scale, disp)
+}
+
+pub fn (b: mut &Buf) movStore32Sib(base: int, idx: int, scale: int, disp: int, src: int) {
+    b.rex(false, src, idx, base); b.u8(0x89); b.modrmSib(src, base, idx, scale, disp)
+}
+
+pub fn (b: mut &Buf) movzx16Sib(dst: int, base: int, idx: int, scale: int, disp: int) {
+    b.rex(false, dst, idx, base); b.u8(0x0F); b.u8(0xB7); b.modrmSib(dst, base, idx, scale, disp)
+}
+
+pub fn (b: mut &Buf) movStoreImm8Sib(base: int, idx: int, scale: int, disp: int, imm: byte) {
+    b.rex(false, 0, idx, base); b.u8(0xC6); b.modrmSib(0, base, idx, scale, disp); b.u8(imm)
+}
+
+pub fn (b: mut &Buf) movStoreImm32Sib(base: int, idx: int, scale: int, disp: int, imm: int) {
+    b.rex(false, 0, idx, base); b.u8(0xC7); b.modrmSib(0, base, idx, scale, disp); b.i32(imm)
+}
+
+pub fn (b: mut &Buf) leaSib(dst: int, base: int, idx: int, scale: int, disp: int) {
+    b.rex64(dst, idx, base); b.u8(0x8D); b.modrmSib(dst, base, idx, scale, disp)
+}
+
+pub fn (b: mut &Buf) leaMem(dst: int, base: int, disp: int) {
+    b.rex64(dst, 0, base); b.u8(0x8D); b.modrmMem(dst, base, disp)
+}
+
+// ---------------------------------------------------------------- ALU (64-bit & 32-bit)
+
+pub fn (b: mut &Buf) addRR(dst: int, src: int) { b.rex64(src, 0, dst); b.u8(0x01); b.modrmReg(src, dst) }
+pub fn (b: mut &Buf) subRR(dst: int, src: int) { b.rex64(src, 0, dst); b.u8(0x29); b.modrmReg(src, dst) }
+pub fn (b: mut &Buf) andRR(dst: int, src: int) { b.rex64(src, 0, dst); b.u8(0x21); b.modrmReg(src, dst) }
+pub fn (b: mut &Buf) orRR(dst: int, src: int)  { b.rex64(src, 0, dst); b.u8(0x09); b.modrmReg(src, dst) }
+pub fn (b: mut &Buf) xorRR(dst: int, src: int) { b.rex64(src, 0, dst); b.u8(0x31); b.modrmReg(src, dst) }
+pub fn (b: mut &Buf) cmpRR(a: int, c: int)     { b.rex64(c, 0, a); b.u8(0x39); b.modrmReg(c, a) }
+
+pub fn (b: mut &Buf) add32RR(dst: int, src: int)  { b.rex(false, src, 0, dst); b.u8(0x01); b.modrmReg(src, dst) }
+pub fn (b: mut &Buf) sub32RR(dst: int, src: int)  { b.rex(false, src, 0, dst); b.u8(0x29); b.modrmReg(src, dst) }
+pub fn (b: mut &Buf) imul32RR(dst: int, src: int) { b.rex(false, dst, 0, src); b.u8(0x0F); b.u8(0xAF); b.modrmReg(dst, src) }
+pub fn (b: mut &Buf) and32RR(dst: int, src: int)  { b.rex(false, src, 0, dst); b.u8(0x21); b.modrmReg(src, dst) }
+pub fn (b: mut &Buf) or32RR(dst: int, src: int)   { b.rex(false, src, 0, dst); b.u8(0x09); b.modrmReg(src, dst) }
+pub fn (b: mut &Buf) xor32RR(dst: int, src: int)  { b.rex(false, src, 0, dst); b.u8(0x31); b.modrmReg(src, dst) }
+pub fn (b: mut &Buf) not32R(r: int)               { b.rex(false, 0, 0, r); b.u8(0xF7); b.modrmReg(2, r) }
+pub fn (b: mut &Buf) neg32R(r: int)               { b.rex(false, 0, 0, r); b.u8(0xF7); b.modrmReg(3, r) }
+pub fn (b: mut &Buf) cmp32RR(a: int, c: int)      { b.rex(false, c, 0, a); b.u8(0x39); b.modrmReg(c, a) }
+pub fn (b: mut &Buf) test32RR(a: int, c: int)     { b.rex(false, c, 0, a); b.u8(0x85); b.modrmReg(c, a) }
+pub fn (b: mut &Buf) shl32Cl(dst: int)            { b.rex(false, 0, 0, dst); b.u8(0xD3); b.modrmReg(4, dst) }
+pub fn (b: mut &Buf) sar32Cl(dst: int)            { b.rex(false, 0, 0, dst); b.u8(0xD3); b.modrmReg(7, dst) }
+pub fn (b: mut &Buf) shr32Cl(dst: int)            { b.rex(false, 0, 0, dst); b.u8(0xD3); b.modrmReg(5, dst) }
+
+fn (b: mut &Buf) alu64Imm(ext: int, dst: int, imm: int) {
+    b.rex64(0, 0, dst)
+    if imm >= -128 && imm <= 127 {
+        b.u8(0x83); b.modrmReg(ext, dst); b.u8(byte(imm & 0xFF))
+    } else {
+        b.u8(0x81); b.modrmReg(ext, dst); b.i32(imm)
+    }
+}
+
+fn (b: mut &Buf) alu32Imm(ext: int, dst: int, imm: int) {
+    b.rex(false, 0, 0, dst)
+    if imm >= -128 && imm <= 127 {
+        b.u8(0x83); b.modrmReg(ext, dst); b.u8(byte(imm & 0xFF))
+    } else {
+        b.u8(0x81); b.modrmReg(ext, dst); b.i32(imm)
+    }
+}
+
+pub fn (b: mut &Buf) addImm(dst: int, imm: int)   { b.alu64Imm(0, dst, imm) }
+pub fn (b: mut &Buf) subImm(dst: int, imm: int)   { b.alu64Imm(5, dst, imm) }
+pub fn (b: mut &Buf) andImm(dst: int, imm: int)   { b.alu64Imm(4, dst, imm) }
+pub fn (b: mut &Buf) cmpImm(dst: int, imm: int)   { b.alu64Imm(7, dst, imm) }
+pub fn (b: mut &Buf) add32Imm(dst: int, imm: int) { b.alu32Imm(0, dst, imm) }
+pub fn (b: mut &Buf) sub32Imm(dst: int, imm: int) { b.alu32Imm(5, dst, imm) }
+pub fn (b: mut &Buf) cmp32Imm(dst: int, imm: int) { b.alu32Imm(7, dst, imm) }
+
+pub fn (b: mut &Buf) cmpMem32ImmSib(base: int, idx: int, scale: int, disp: int, imm: int) {
+    b.rex(false, 0, idx, base); b.u8(0x81); b.modrmSib(7, base, idx, scale, disp); b.i32(imm)
+}
+
+pub fn (b: mut &Buf) cmpMem32Imm(base: int, disp: int, imm: int) {
+    b.rex(false, 0, 0, base); b.u8(0x81); b.modrmMem(7, base, disp); b.i32(imm)
+}
+
+pub fn (b: mut &Buf) shrImm(dst: int, sh: int) {
+    b.rex64(0, 0, dst); b.u8(0xC1); b.modrmReg(5, dst); b.u8(byte(sh))
+}
+
+pub fn (b: mut &Buf) shlImm(dst: int, sh: int) {
+    b.rex64(0, 0, dst); b.u8(0xC1); b.modrmReg(4, dst); b.u8(byte(sh))
+}
+
+pub fn (b: mut &Buf) shr32Imm(dst: int, sh: int) {
+    b.rex(false, 0, 0, dst); b.u8(0xC1); b.modrmReg(5, dst); b.u8(byte(sh))
+}
+
+pub fn (b: mut &Buf) shl32Imm(dst: int, sh: int) {
+    b.rex(false, 0, 0, dst); b.u8(0xC1); b.modrmReg(4, dst); b.u8(byte(sh))
+}
+
+pub fn (b: mut &Buf) setcc(cc: byte, dst: int) {
+    if dst >= 4 { b.rex(false, 0, 0, dst) }
+    b.u8(0x0F); b.u8(byte(0x90) + cc); b.modrmReg(0, dst)
+}
+
+pub fn (b: mut &Buf) movzx8(dst: int, src: int) {
+    if dst >= 8 || src >= 4 { b.rex(false, dst, 0, src) }
+    b.u8(0x0F); b.u8(0xB6); b.modrmReg(dst, src)
+}
+
+// ---------------------------------------------------------------- Control Flow
+
+// Emit rel32 JMP/Jcc/CALL; returns byte offset of the rel32 immediate for patching!
+pub fn (b: mut &Buf) jmpRel32(): int {
+    b.u8(0xE9)
+    let p = b.pos()
+    b.i32(0)
+    return p
+}
+
+pub fn (b: mut &Buf) jccRel32(cc: byte): int {
+    b.u8(0x0F); b.u8(byte(0x80) + cc)
+    let p = b.pos()
+    b.i32(0)
+    return p
+}
+
+pub fn (b: mut &Buf) callRel32(): int {
+    b.u8(0xE8)
+    let p = b.pos()
+    b.i32(0)
+    return p
+}
+
+pub fn (b: mut &Buf) patchRel32(patchAt: int, targetPos: int) {
+    b.patchI32(patchAt, targetPos - (patchAt + 4))
+}
+
+pub fn (b: mut &Buf) callReg(r: int) {
+    if r >= 8 { b.u8(0x41) }
+    b.u8(0xFF); b.modrmReg(2, r)
+}
+
+pub fn (b: mut &Buf) jmpReg(r: int) {
+    if r >= 8 { b.u8(0x41) }
+    b.u8(0xFF); b.modrmReg(4, r)
+}
+
+// ---------------------------------------------------------------- x86-64-v3 AVX2 + BMI1 + Prefetch
+
+// vmovd xmm0, r32 (rcx = 1, etc.)
+pub fn (b: mut &Buf) vmovdXmm0R32(src: int) {
+    if src < 8 {
+        b.u8(0xC5); b.u8(0xF9); b.u8(0x6E); b.modrmReg(0, src)
+    } else {
+        b.u8(0xC4); b.u8(0xC1); b.u8(0x79); b.u8(0x6E); b.modrmReg(0, src)
+    }
+}
+
+// vpbroadcastd ymm0, xmm0
+pub fn (b: mut &Buf) vpbroadcastdYmm0Xmm0() {
+    b.u8(0xC4); b.u8(0xE2); b.u8(0x7D); b.u8(0x58); b.u8(0xC0)
+}
+
+// vpcmpeqd ymm0, ymm0, ymmword [base + disp] (8-way 32-bit shape match in 1 cycle!)
+pub fn (b: mut &Buf) vpcmpeqdYmm0Mem(base: int, disp: int) {
+    b.u8(0xC4)
+    b.u8(if base >= 8 { byte(0xC1) } else { byte(0xE1) })
+    b.u8(0x7D)
+    b.u8(0x76)
+    b.modrmMem(0, base, disp)
+}
+
+// vmovmskps dst32, ymm0 (extracts 8-bit lane match mask)
+pub fn (b: mut &Buf) vmovmskpsYmm0(dst: int) {
+    if dst < 8 {
+        b.u8(0xC5); b.u8(0xFC); b.u8(0x50); b.modrmReg(dst, 0)
+    } else {
+        b.u8(0xC4); b.u8(0x61); b.u8(0x7C); b.u8(0x50); b.modrmReg(dst, 0)
+    }
+}
+
+// vzeroupper
+pub fn (b: mut &Buf) vzeroupper() {
+    b.u8(0xC5); b.u8(0xF8); b.u8(0x77)
+}
+
+// tzcnt dst32, src32 (BMI1)
+pub fn (b: mut &Buf) tzcnt32(dst: int, src: int) {
+    b.u8(0xF3)
+    b.rex(false, dst, 0, src)
+    b.u8(0x0F); b.u8(0xBC); b.modrmReg(dst, src)
+}
+
+// prefetcht0 [base + disp]
+pub fn (b: mut &Buf) prefetcht0(base: int, disp: int) {
+    b.rex(false, 0, 0, base)
+    b.u8(0x0F); b.u8(0x18); b.modrmMem(1, base, disp)
+}
