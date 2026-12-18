@@ -73,6 +73,26 @@ type LoopCtx = record {
 // LValue descriptor for assignments & compound updates
 const LV_NONE: byte = 0; const LV_LOCAL: byte = 1; const LV_UPVAL: byte = 2
 const LV_GLOBAL: byte = 3; const LV_PROP: byte = 4; const LV_THIS_PROP: byte = 5; const LV_ELEM: byte = 6
+const LV_SUPER: byte = 7
+
+type ClassMemberSpec = value record {
+    kind: byte        // 0=method, 1=get, 2=set, 3=field, 4=staticBlock, 5=ctor
+    isStatic: bool
+    isPrivate: bool
+    isComputed: bool
+    isStrName: bool
+    hasInit: bool
+    nameStart: int
+    nameLen: int
+    keyPos: int
+    keyLine: int
+    keyTok: Token
+    keyPrev: byte
+    valPos: int
+    valLine: int
+    valTok: Token
+    valPrev: byte
+}
 
 type LVal = value record {
     kind: byte
@@ -106,6 +126,9 @@ type FnBuild = record {
     isArrow: bool
     needsLexThis: bool
     lexThisEnvSlot: int
+    superVarName: str
+    isStaticMethod: bool
+    pendingInstFields: []ClassMemberSpec
     code: []u32
     consts: []js_val.JsVal
     constMap: FastMap[u64, int]
@@ -146,6 +169,8 @@ type Compiler = record {
     outFns: []js_bc.FunctionHeader
     namedFns: FastMap[u32, u32] // top-level function symId -> fnId (for CALL_DIRECT!)
     hoistedFns: []HoistedFn
+    nextClassId: int
+    activeClassId: int
     err: str
     hasErr: bool
 }
@@ -786,6 +811,7 @@ fn (c: mut &Compiler) pushFn(name: &str, nameSym: u32, arity: int, isScript: boo
     append(mut &c.fns, FnBuild{
         fnId: id, name: name.clone(), nameSym: nameSym, arity: arity,
         isScript: isScript, isStrict: false, isArrow: false, needsLexThis: false, lexThisEnvSlot: -1,
+        superVarName: "", isStaticMethod: false, pendingInstFields: [],
         code: withCapacity(16), consts: [],
         constMap: newFastMap(), ics: [], excTable: [], switchTables: [], locals: [],
         scopeDepth: 0, nextReg: 1 + arity, maxReg: 1 + arity, maxCallWindow: 1 + arity,
@@ -1499,6 +1525,53 @@ fn (c: mut &Compiler) emitJmpIfFalse(): int {
 }
 
 // ---------------------------------------------------------------- Expressions (Result always in ACC!)
+
+fn (c: &Compiler) manglePriv(raw: &str): str {
+    return "__priv_" + intToStr(c.activeClassId) + "_" + raw
+}
+
+fn (c: &Compiler) findSuperVarName(): str {
+    var fi = c.curFn
+    while fi >= 0 {
+        if len(c.fns[fi].superVarName) > 0 { return c.fns[fi].superVarName.clone() }
+        if !c.fns[fi].isArrow { break }
+        fi -= 1
+    }
+    return ""
+}
+
+fn (c: &Compiler) findSuperIsStatic(): bool {
+    var fi = c.curFn
+    while fi >= 0 {
+        if len(c.fns[fi].superVarName) > 0 { return c.fns[fi].isStaticMethod }
+        if !c.fns[fi].isArrow { break }
+        fi -= 1
+    }
+    return false
+}
+
+fn (c: mut &Compiler) emitStoreLValSuper(h: mut &js_cage.Heap, lv: LVal) {
+    let rm = c.markRegs()
+    let valR = c.allocReg()
+    let _sv = c.emitABC(js_bc.OP_STAR, valR, 0, 0)
+    let a0 = c.allocReg(); let a1 = c.allocReg(); let a2 = c.allocReg(); let a3 = c.allocReg(); let a4 = c.allocReg()
+    let supNm = c.findSuperVarName()
+    if len(supNm) > 0 {
+        let slv = c.resolveIdent(h, &supNm)
+        c.emitLoadLVal(slv)
+    } else {
+        let _u = c.emitABC(js_bc.OP_LDA_SPEC, int(js_val.SPEC_UNDEF), 0, 0)
+    }
+    let _s0 = c.emitABC(js_bc.OP_STAR, a0, 0, 0)
+    c.emitLoadLexThis(h)
+    let _s1 = c.emitABC(js_bc.OP_STAR, a1, 0, 0)
+    let _m2 = c.emitABC(js_bc.OP_MOV, a2, lv.reg, 0)
+    let _m3 = c.emitABC(js_bc.OP_MOV, a3, valR, 0)
+    let _b4 = c.emitABC(js_bc.OP_LDA_SPEC, if lv.slot != 0 { int(js_val.SPEC_TRUE) } else { int(js_val.SPEC_FALSE) }, 0, 0)
+    let _s4 = c.emitABC(js_bc.OP_STAR, a4, 0, 0)
+    let _ir = c.emitIntrinsic(js_bc.INTR_SUPER_SET, a0, 5)
+    c.freeRegs(rm)
+}
 
 fn (c: mut &Compiler) emitStoreLVal(lv: LVal) {
     if lv.kind == LV_LOCAL {
@@ -2373,6 +2446,505 @@ fn (c: mut &Compiler) parseArrowFunction(h: mut &js_cage.Heap, icArena: mut &js_
     let _mc = c.emitABx(js_bc.OP_MAKE_CLOSURE, if er >= 0 { er } else { 255 }, int(fnId))
 }
 
+fn (c: mut &Compiler) skipClassBraceBlock() {
+    var depth = 0
+    var tmplBraces: []int = []
+    while c.tok.kind != TK_EOF && !c.hasErr {
+        let k = c.tok.kind
+        if k == TK_TMPL_HEAD {
+            append(mut &tmplBraces, depth)
+            c.nextTok(); continue
+        }
+        if k == TK_RBRACE && len(tmplBraces) > 0 && tmplBraces[len(tmplBraces) - 1] == depth {
+            c.nextTemplatePart()
+            if c.tok.kind == TK_TMPL_TAIL { let _td = pop(mut &tmplBraces) }
+            c.nextTok(); continue
+        }
+        if k == TK_LBRACE { depth += 1 }
+        else if k == TK_RBRACE {
+            depth -= 1
+            if depth == 0 { c.nextTok(); break }
+        }
+        c.nextTok()
+    }
+}
+
+fn (c: mut &Compiler) skipClassFieldInit() {
+    var depth = 0
+    var braceDepth = 0
+    var tmplBraces: []int = []
+    while c.tok.kind != TK_EOF && !c.hasErr {
+        let k = c.tok.kind
+        if k == TK_TMPL_HEAD {
+            append(mut &tmplBraces, braceDepth)
+            c.nextTok(); continue
+        }
+        if k == TK_RBRACE && len(tmplBraces) > 0 && tmplBraces[len(tmplBraces) - 1] == braceDepth {
+            c.nextTemplatePart()
+            if c.tok.kind == TK_TMPL_TAIL { let _td = pop(mut &tmplBraces) }
+            c.nextTok(); continue
+        }
+        if depth == 0 && (k == TK_SEMI || k == TK_RBRACE) { break }
+        if depth == 0 && c.tok.hadNewline && c.prevTokKind != TK_ASSIGN && c.prevTokKind != TK_PLUS &&
+           c.prevTokKind != TK_MINUS && c.prevTokKind != TK_COMMA && c.prevTokKind != TK_QUESTION &&
+           c.prevTokKind != TK_COLON && c.prevTokKind != TK_DOT && c.prevTokKind != TK_AND &&
+           c.prevTokKind != TK_OR && c.prevTokKind != TK_NULLISH {
+            break
+        }
+        if k == TK_LBRACE { braceDepth += 1; depth += 1 }
+        else if k == TK_RBRACE { if braceDepth > 0 { braceDepth -= 1 }; depth -= 1 }
+        else if k == TK_LPAREN || k == TK_LBRACK { depth += 1 }
+        else if k == TK_RPAREN || k == TK_RBRACK { if depth > 0 { depth -= 1 } }
+        c.nextTok()
+    }
+}
+
+fn (c: &Compiler) classMemberName(m: ClassMemberSpec): str {
+    if m.nameLen == 0 { return "" }
+    if m.isStrName { return unescapeJsStr(&c.src, m.nameStart, m.nameLen) }
+    return c.src[m.nameStart..(m.nameStart + m.nameLen)].clone()
+}
+
+fn (c: mut &Compiler) scanClassBody(): []ClassMemberSpec {
+    var members: []ClassMemberSpec = []
+    c.expect(TK_LBRACE, "'{'")
+    while c.tok.kind != TK_RBRACE && c.tok.kind != TK_EOF && !c.hasErr {
+        if c.tok.kind == TK_SEMI { c.nextTok(); continue }
+        var isStatic = false
+        var kind: byte = byte(0) // 0=method, 1=get, 2=set, 3=field, 4=staticBlock, 5=ctor
+        if c.tok.kind == TK_IDENT && c.tokText() == "static" {
+            let sp = c.pos; let sl = c.line; let st = c.tok; let sprev = c.prevTokKind
+            c.nextTok()
+            if c.tok.kind == TK_LBRACE {
+                let bp = c.pos; let bl = c.line; let bt = c.tok; let bprev = c.prevTokKind
+                c.skipClassBraceBlock()
+                append(mut &members, ClassMemberSpec{
+                    kind: byte(4), isStatic: true, isPrivate: false, isComputed: false, isStrName: false, hasInit: false,
+                    nameStart: 0, nameLen: 0, keyPos: 0, keyLine: 0, keyTok: bt, keyPrev: bprev,
+                    valPos: bp, valLine: bl, valTok: bt, valPrev: bprev
+                })
+                continue
+            }
+            if c.tok.kind != TK_LPAREN && c.tok.kind != TK_ASSIGN && c.tok.kind != TK_SEMI && c.tok.kind != TK_RBRACE {
+                isStatic = true
+            } else {
+                c.pos = sp; c.line = sl; c.tok = st; c.prevTokKind = sprev
+            }
+        }
+        if c.tok.kind == TK_IDENT {
+            let txt = c.tokText()
+            if txt == "get" || txt == "set" {
+                let sp = c.pos; let sl = c.line; let st = c.tok; let sprev = c.prevTokKind
+                c.nextTok()
+                if c.tok.kind != TK_LPAREN && c.tok.kind != TK_ASSIGN && c.tok.kind != TK_SEMI && c.tok.kind != TK_RBRACE {
+                    kind = if txt == "get" { byte(1) } else { byte(2) }
+                } else {
+                    c.pos = sp; c.line = sl; c.tok = st; c.prevTokKind = sprev
+                }
+            }
+        }
+        var isPriv = false
+        var isComp = false
+        var isStr = false
+        var ns = c.tok.start
+        var nl = c.tok.length
+        let kp = c.pos; let kl = c.line; let kt = c.tok; let kprev = c.prevTokKind
+        if c.tok.kind == TK_LBRACK {
+            isComp = true; ns = 0; nl = 0
+            c.skipBalancedPattern()
+        } else if c.tok.kind == TK_HASH_IDENT {
+            isPriv = true
+            c.nextTok()
+        } else if c.tok.kind == TK_STR {
+            isStr = true
+            c.nextTok()
+        } else {
+            c.nextTok()
+        }
+        if c.tok.kind == TK_LPAREN {
+            if !isStatic && !isComp && !isPriv && !isStr && kind == byte(0) && nl == 11 && c.src[ns..(ns + nl)] == "constructor" {
+                kind = byte(5)
+            }
+            let vp = c.pos; let vl = c.line; let vt = c.tok; let vprev = c.prevTokKind
+            c.skipBalancedPattern()
+            if c.tok.kind == TK_LBRACE { c.skipClassBraceBlock() }
+            append(mut &members, ClassMemberSpec{
+                kind: kind, isStatic: isStatic, isPrivate: isPriv, isComputed: isComp, isStrName: isStr, hasInit: false,
+                nameStart: ns, nameLen: nl, keyPos: kp, keyLine: kl, keyTok: kt, keyPrev: kprev,
+                valPos: vp, valLine: vl, valTok: vt, valPrev: vprev
+            })
+        } else {
+            // Class field: `x = expr;` or `x;`
+            var hasInit = false
+            var vp = c.pos; var vl = c.line; var vt = c.tok; var vprev = c.prevTokKind
+            if c.tok.kind == TK_ASSIGN {
+                hasInit = true
+                c.nextTok()
+                vp = c.pos; vl = c.line; vt = c.tok; vprev = c.prevTokKind
+                c.skipClassFieldInit()
+            }
+            if c.tok.kind == TK_SEMI { c.nextTok() }
+            append(mut &members, ClassMemberSpec{
+                kind: byte(3), isStatic: isStatic, isPrivate: isPriv, isComputed: isComp, isStrName: isStr, hasInit: hasInit,
+                nameStart: ns, nameLen: nl, keyPos: kp, keyLine: kl, keyTok: kt, keyPrev: kprev,
+                valPos: vp, valLine: vl, valTok: vt, valPrev: vprev
+            })
+        }
+    }
+    c.expect(TK_RBRACE, "'}'")
+    return members
+}
+
+fn (c: mut &Compiler) emitInstFields(h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena) {
+    let fields = replace(mut &c.fns[c.curFn].pendingInstFields, [])
+    if len(fields) == 0 { return }
+    let sp = c.pos; let sl = c.line; let st = c.tok; let sprev = c.prevTokKind
+    for i in 0..len(fields) {
+        let f = fields[i]
+        let rm = c.markRegs()
+        if f.isComputed {
+            c.pos = f.keyPos; c.line = f.keyLine; c.tok = f.keyTok; c.prevTokKind = f.keyPrev
+            c.expect(TK_LBRACK, "'['")
+            let _ke = c.parseAssign(h, icArena)
+            let kR = c.allocReg()
+            let _sk = c.emitABC(js_bc.OP_STAR, kR, 0, 0)
+            if f.hasInit {
+                c.pos = f.valPos; c.line = f.valLine; c.tok = f.valTok; c.prevTokKind = f.valPrev
+                let _ve = c.parseAssign(h, icArena)
+            } else {
+                let _lu = c.emitABC(js_bc.OP_LDA_SPEC, int(js_val.SPEC_UNDEF), 0, 0)
+            }
+            let _se = c.emitABC(js_bc.OP_ST_ELEM, 0, kR, 0)
+        } else {
+            let rawName = c.classMemberName(f)
+            let propName = if f.isPrivate { c.manglePriv(&rawName) } else { rawName }
+            let sym = h.internSym(&propName)
+            if f.hasInit {
+                c.pos = f.valPos; c.line = f.valLine; c.tok = f.valTok; c.prevTokKind = f.valPrev
+                let _ve = c.parseAssign(h, icArena)
+            } else {
+                let _lu = c.emitABC(js_bc.OP_LDA_SPEC, int(js_val.SPEC_UNDEF), 0, 0)
+            }
+            let ic = c.addIc(sym, js_bc.IC_FLAG_OWN)
+            let _st2 = c.emitABx(js_bc.OP_ST_THIS_PROP_IC, 0, ic)
+            c.fns[c.curFn].thisPropCount += 1
+        }
+        c.freeRegs(rm)
+    }
+    c.pos = sp; c.line = sl; c.tok = st; c.prevTokKind = sprev
+}
+
+fn (c: mut &Compiler) emitClassMethodFn(h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena, m: ClassMemberSpec, superVar: &str): u32 {
+    let sp = c.pos; let sl = c.line; let st = c.tok; let sprev = c.prevTokKind
+    c.pos = m.valPos; c.line = m.valLine; c.tok = m.valTok; c.prevTokKind = m.valPrev
+    c.expect(TK_LPAREN, "'('")
+    let specs = c.scanParamList()
+    c.expect(TK_RPAREN, "')'")
+    c.expect(TK_LBRACE, "'{'")
+    var posCount = 0
+    for i in 0..len(specs) { if !specs[i].isRest { posCount += 1 } }
+    let mName = c.classMemberName(m)
+    let fnId = c.pushFn(&mName, js_val.NO_SYM, posCount, false)
+    c.fns[c.curFn].superVarName = superVar.clone()
+    c.fns[c.curFn].isStaticMethod = m.isStatic
+    var pi = 0
+    for i in 0..len(specs) {
+        let ps0 = specs[i]
+        if ps0.isSimple {
+            append(mut &c.fns[c.curFn].locals, LocalVar{name: c.src[ps0.nameStart..(ps0.nameStart + ps0.nameLen)].clone(), reg: 1 + pi, depth: 0, captured: false, envSlot: -1})
+            pi += 1
+        } else if !ps0.isRest { pi += 1 }
+    }
+    let ps = c.prescanFunctionBody()
+    var argsReg = -1
+    if ps.hasArgs && c.findLocalIn(c.curFn, "arguments") < 0 {
+        let anm = "arguments"
+        argsReg = c.declareLocalAt(&anm, 0)
+    }
+    let isNestedFn = len(c.fns) >= 2 && !c.fns[len(c.fns) - 2].isScript
+    if (ps.hasInnerFn || isNestedFn || ps.hasEval || len(superVar) > 0) && c.fns[c.curFn].envReg < 0 {
+        let er = c.fns[c.curFn].maxReg
+        c.fns[c.curFn].maxReg = er + 1
+        if c.fns[c.curFn].nextReg < c.fns[c.curFn].maxReg { c.fns[c.curFn].nextReg = c.fns[c.curFn].maxReg }
+        c.fns[c.curFn].envReg = er
+        c.fns[c.curFn].needsOwnEnv = true
+    }
+    if argsReg >= 0 {
+        c.fns[c.curFn].argsReg = argsReg
+        let _la = c.emitABC(js_bc.OP_LD_ARGUMENTS, argsReg, 0, 0)
+    }
+    c.emitComplexParams(h, icArena, &specs)
+    while c.tok.kind != TK_RBRACE && c.tok.kind != TK_EOF && !c.hasErr {
+        c.parseStmt(h, icArena)
+    }
+    let _u = c.emitABC(js_bc.OP_LDA_SPEC, int(js_val.SPEC_UNDEF), 0, 0)
+    let _r = c.emitABC(js_bc.OP_RET, 0, 0, 0)
+    let outId = c.popFn(h, icArena)
+    c.pos = sp; c.line = sl; c.tok = st; c.prevTokKind = sprev
+    return outId
+}
+
+fn (c: mut &Compiler) emitClassCtor(h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena, cName: &str, superVar: &str, hasCtor: bool, ctorSpec: ClassMemberSpec, instFields: &[]ClassMemberSpec): u32 {
+    let hasSuper = len(superVar) > 0
+    if !hasCtor {
+        let fnId = c.pushFn(cName, js_val.NO_SYM, 0, false)
+        c.fns[c.curFn].superVarName = superVar.clone()
+        if hasSuper {
+            // Keep r[1..16] untouched until INTR_SLICE_ARGS captures forwarded constructor arguments!
+            if c.fns[c.curFn].maxReg < 17 { c.fns[c.curFn].maxReg = 17 }
+            if c.fns[c.curFn].nextReg < 17 { c.fns[c.curFn].nextReg = 17 }
+            let er = c.fns[c.curFn].maxReg
+            c.fns[c.curFn].maxReg = er + 1
+            if c.fns[c.curFn].nextReg < c.fns[c.curFn].maxReg { c.fns[c.curFn].nextReg = c.fns[c.curFn].maxReg }
+            c.fns[c.curFn].envReg = er
+            c.fns[c.curFn].needsOwnEnv = true
+            let rm = c.markRegs()
+            let a0 = c.allocReg(); let a1 = c.allocReg(); let a2 = c.allocReg()
+            let _sa = c.emitIntrinsic(js_bc.INTR_SLICE_ARGS, 0, 0)
+            let _s2 = c.emitABC(js_bc.OP_STAR, a2, 0, 0)
+            let slv = c.resolveIdent(h, superVar)
+            c.emitLoadLVal(slv)
+            let _s0 = c.emitABC(js_bc.OP_STAR, a0, 0, 0)
+            let _m1 = c.emitABC(js_bc.OP_MOV, a1, 0, 0)
+            let _sc = c.emitIntrinsic(js_bc.INTR_SUPER_CALL, a0, 3)
+            let _st = c.emitABC(js_bc.OP_STAR, 0, 0, 0)
+            c.freeRegs(rm)
+        }
+        for fi in 0..len(instFields) { append(mut &c.fns[c.curFn].pendingInstFields, instFields[fi]) }
+        c.emitInstFields(h, icArena)
+        let _u = c.emitABC(js_bc.OP_LDA_SPEC, int(js_val.SPEC_UNDEF), 0, 0)
+        let _r = c.emitABC(js_bc.OP_RET, 0, 0, 0)
+        return c.popFn(h, icArena)
+    }
+    let sp = c.pos; let sl = c.line; let st = c.tok; let sprev = c.prevTokKind
+    c.pos = ctorSpec.valPos; c.line = ctorSpec.valLine; c.tok = ctorSpec.valTok; c.prevTokKind = ctorSpec.valPrev
+    c.expect(TK_LPAREN, "'('")
+    let specs = c.scanParamList()
+    c.expect(TK_RPAREN, "')'")
+    c.expect(TK_LBRACE, "'{'")
+    var posCount = 0
+    for i in 0..len(specs) { if !specs[i].isRest { posCount += 1 } }
+    let fnId = c.pushFn(cName, js_val.NO_SYM, posCount, false)
+    c.fns[c.curFn].superVarName = superVar.clone()
+    var pi = 0
+    for i in 0..len(specs) {
+        let ps0 = specs[i]
+        if ps0.isSimple {
+            append(mut &c.fns[c.curFn].locals, LocalVar{name: c.src[ps0.nameStart..(ps0.nameStart + ps0.nameLen)].clone(), reg: 1 + pi, depth: 0, captured: false, envSlot: -1})
+            pi += 1
+        } else if !ps0.isRest { pi += 1 }
+    }
+    let ps = c.prescanFunctionBody()
+    var argsReg = -1
+    if ps.hasArgs && c.findLocalIn(c.curFn, "arguments") < 0 {
+        let anm = "arguments"
+        argsReg = c.declareLocalAt(&anm, 0)
+    }
+    let isNestedFn = len(c.fns) >= 2 && !c.fns[len(c.fns) - 2].isScript
+    if (ps.hasInnerFn || isNestedFn || ps.hasEval || hasSuper) && c.fns[c.curFn].envReg < 0 {
+        let er = c.fns[c.curFn].maxReg
+        c.fns[c.curFn].maxReg = er + 1
+        if c.fns[c.curFn].nextReg < c.fns[c.curFn].maxReg { c.fns[c.curFn].nextReg = c.fns[c.curFn].maxReg }
+        c.fns[c.curFn].envReg = er
+        c.fns[c.curFn].needsOwnEnv = true
+    }
+    if argsReg >= 0 {
+        c.fns[c.curFn].argsReg = argsReg
+        let _la = c.emitABC(js_bc.OP_LD_ARGUMENTS, argsReg, 0, 0)
+    }
+    c.emitComplexParams(h, icArena, &specs)
+    for fi in 0..len(instFields) { append(mut &c.fns[c.curFn].pendingInstFields, instFields[fi]) }
+    if !hasSuper {
+        c.emitInstFields(h, icArena)
+    }
+    while c.tok.kind != TK_RBRACE && c.tok.kind != TK_EOF && !c.hasErr {
+        c.parseStmt(h, icArena)
+    }
+    let _u = c.emitABC(js_bc.OP_LDA_SPEC, int(js_val.SPEC_UNDEF), 0, 0)
+    let _r = c.emitABC(js_bc.OP_RET, 0, 0, 0)
+    let outId = c.popFn(h, icArena)
+    c.pos = sp; c.line = sl; c.tok = st; c.prevTokKind = sprev
+    return outId
+}
+
+fn (c: mut &Compiler) emitClassMemberInstall(h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena, m: ClassMemberSpec, targetR: int, superVar: &str) {
+    let rm = c.markRegs()
+    if m.kind == byte(4) {
+        // Static initialization block `static { ... }`: compile as 0-arg method & call with `this = ctor`
+        let sp = c.pos; let sl = c.line; let st = c.tok; let sprev = c.prevTokKind
+        c.pos = m.valPos; c.line = m.valLine; c.tok = m.valTok; c.prevTokKind = m.valPrev
+        c.expect(TK_LBRACE, "'{'")
+        let blkFnId = c.pushFn("<static>", js_val.NO_SYM, 0, false)
+        c.fns[c.curFn].superVarName = superVar.clone()
+        c.fns[c.curFn].isStaticMethod = true
+        let _ps = c.prescanFunctionBody()
+        while c.tok.kind != TK_RBRACE && c.tok.kind != TK_EOF && !c.hasErr { c.parseStmt(h, icArena) }
+        let _u = c.emitABC(js_bc.OP_LDA_SPEC, int(js_val.SPEC_UNDEF), 0, 0)
+        let _r = c.emitABC(js_bc.OP_RET, 0, 0, 0)
+        let outId = c.popFn(h, icArena)
+        c.pos = sp; c.line = sl; c.tok = st; c.prevTokKind = sprev
+        let er = c.fns[c.curFn].envReg
+        let winBase = rm + 3
+        c.fns[c.curFn].nextReg = winBase + 1
+        if c.fns[c.curFn].nextReg > c.fns[c.curFn].maxReg { c.fns[c.curFn].maxReg = c.fns[c.curFn].nextReg }
+        if winBase + 1 > c.fns[c.curFn].maxCallWindow { c.fns[c.curFn].maxCallWindow = winBase + 1 }
+        c.fns[c.curFn].hasCalls = true
+        let _mc = c.emitABx(js_bc.OP_MAKE_CLOSURE, if er >= 0 { er } else { 255 }, int(outId))
+        let _sc = c.emitABC(js_bc.OP_STAR, winBase - 3, 0, 0)
+        let _mt = c.emitABC(js_bc.OP_MOV, winBase, targetR, 0)
+        let _cl = c.emitABC(js_bc.OP_CALL, winBase, 0, 0)
+        c.freeRegs(rm)
+        return
+    }
+    if m.kind == byte(3) {
+        // Static field: `static x = expr;`
+        let sp = c.pos; let sl = c.line; let st = c.tok; let sprev = c.prevTokKind
+        var kR = -1
+        if m.isComputed {
+            c.pos = m.keyPos; c.line = m.keyLine; c.tok = m.keyTok; c.prevTokKind = m.keyPrev
+            c.expect(TK_LBRACK, "'['")
+            let _ke = c.parseAssign(h, icArena)
+            kR = c.allocReg()
+            let _sk = c.emitABC(js_bc.OP_STAR, kR, 0, 0)
+        }
+        if m.hasInit {
+            c.pos = m.valPos; c.line = m.valLine; c.tok = m.valTok; c.prevTokKind = m.valPrev
+            let _ve = c.parseAssign(h, icArena)
+        } else {
+            let _lu = c.emitABC(js_bc.OP_LDA_SPEC, int(js_val.SPEC_UNDEF), 0, 0)
+        }
+        c.pos = sp; c.line = sl; c.tok = st; c.prevTokKind = sprev
+        if m.isComputed {
+            let _se = c.emitABC(js_bc.OP_ST_ELEM, targetR, kR, 0)
+        } else {
+            let rawName = c.classMemberName(m)
+            let propName = if m.isPrivate { c.manglePriv(&rawName) } else { rawName }
+            let ic = c.addIc(h.internSym(&propName), js_bc.IC_FLAG_OWN)
+            let _st2 = c.emitABx(js_bc.OP_ST_PROP_IC, targetR, ic)
+        }
+        c.freeRegs(rm)
+        return
+    }
+    // Method (0), Getter (1), or Setter (2)
+    let fnId = c.emitClassMethodFn(h, icArena, m, superVar)
+    let er = c.fns[c.curFn].envReg
+    if m.isComputed {
+        let sp = c.pos; let sl = c.line; let st = c.tok; let sprev = c.prevTokKind
+        c.pos = m.keyPos; c.line = m.keyLine; c.tok = m.keyTok; c.prevTokKind = m.keyPrev
+        c.expect(TK_LBRACK, "'['")
+        let _ke = c.parseAssign(h, icArena)
+        c.pos = sp; c.line = sl; c.tok = st; c.prevTokKind = sprev
+        if m.kind == byte(1) || m.kind == byte(2) {
+            let a0 = c.allocReg(); let a1 = c.allocReg(); let a2 = c.allocReg(); let a3 = c.allocReg()
+            let _sk = c.emitABC(js_bc.OP_STAR, a1, 0, 0)
+            let _m0 = c.emitABC(js_bc.OP_MOV, a0, targetR, 0)
+            let _mc = c.emitABx(js_bc.OP_MAKE_CLOSURE, if er >= 0 { er } else { 255 }, int(fnId))
+            let _s2 = c.emitABC(js_bc.OP_STAR, a2, 0, 0)
+            let _s3b = c.emitABC(js_bc.OP_LDA_SPEC, if m.kind == byte(2) { int(js_val.SPEC_TRUE) } else { int(js_val.SPEC_FALSE) }, 0, 0)
+            let _s3 = c.emitABC(js_bc.OP_STAR, a3, 0, 0)
+            let _da = c.emitIntrinsic(js_bc.INTR_DEF_COMP_ACCESSOR, a0, 4)
+        } else {
+            let kR = c.allocReg()
+            let _sk = c.emitABC(js_bc.OP_STAR, kR, 0, 0)
+            let _mc = c.emitABx(js_bc.OP_MAKE_CLOSURE, if er >= 0 { er } else { 255 }, int(fnId))
+            let _se = c.emitABC(js_bc.OP_ST_ELEM, targetR, kR, 0)
+        }
+    } else {
+        let rawName = c.classMemberName(m)
+        let propName = if m.isPrivate { c.manglePriv(&rawName) } else { rawName }
+        let sym = h.internSym(&propName)
+        let _mc = c.emitABx(js_bc.OP_MAKE_CLOSURE, if er >= 0 { er } else { 255 }, int(fnId))
+        if m.kind == byte(1) || m.kind == byte(2) {
+            let ci = c.addConst(js_val.valInt(i32(sym)))
+            let _da = c.emitABx(if m.kind == byte(2) { js_bc.OP_DEF_SETTER } else { js_bc.OP_DEF_GETTER }, targetR, ci)
+        } else {
+            let ic = c.addIc(sym, js_bc.IC_FLAG_OWN)
+            let _st2 = c.emitABx(js_bc.OP_ST_PROP_IC, targetR, ic)
+        }
+    }
+    c.freeRegs(rm)
+}
+
+fn (c: mut &Compiler) parseClass(h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena, isExpr: bool) {
+    c.expect(TK_CLASS, "'class'")
+    c.nextClassId += 1
+    let classId = c.nextClassId
+    let prevClassId = c.activeClassId
+    c.activeClassId = classId
+    var cName = ""
+    if c.tok.kind == TK_IDENT {
+        cName = c.tokText()
+        c.nextTok()
+    }
+    var superVar = ""
+    if c.tok.kind == TK_EXTENDS {
+        c.nextTok()
+        superVar = "$__super_" + intToStr(classId)
+        let _se = c.parseLeftHandSide(h, icArena)
+        let supR = c.declareLocal(&superVar)
+        let _ss = c.emitABC(js_bc.OP_STAR, supR, 0, 0)
+    }
+    let members = c.scanClassBody()
+    var hasCtor = false
+    var ctorSpec = ClassMemberSpec{
+        kind: byte(5), isStatic: false, isPrivate: false, isComputed: false, isStrName: false, hasInit: false,
+        nameStart: 0, nameLen: 0, keyPos: 0, keyLine: 0, keyTok: c.tok, keyPrev: TK_EOF,
+        valPos: 0, valLine: 0, valTok: c.tok, valPrev: TK_EOF
+    }
+    var instFields: []ClassMemberSpec = []
+    for i in 0..len(members) {
+        if members[i].kind == byte(5) { hasCtor = true; ctorSpec = members[i] }
+        else if members[i].kind == byte(3) && !members[i].isStatic { append(mut &instFields, members[i]) }
+    }
+    // Pre-declare class name local BEFORE compiling constructor/methods/static blocks so inner references capture it cleanly!
+    var clsLocalReg = -1
+    let clsIsGlobal = !isExpr && len(cName) > 0 && c.fns[c.curFn].isScript && c.fns[c.curFn].scopeDepth == 0
+    if !isExpr && len(cName) > 0 && !clsIsGlobal {
+        clsLocalReg = c.declareLocal(&cName)
+    }
+    let ctorFnId = c.emitClassCtor(h, icArena, &cName, &superVar, hasCtor, ctorSpec, &instFields)
+    let rm = c.markRegs()
+    let ctorR = c.allocReg()
+    let supArgR = c.allocReg() // adjacent to ctorR for INTR_SET_CLASS_PROTO(ctorR, supArgR)!
+    let er = c.fns[c.curFn].envReg
+    let _mc = c.emitABx(js_bc.OP_MAKE_CLOSURE, if er >= 0 { er } else { 255 }, int(ctorFnId))
+    let _sc = c.emitABC(js_bc.OP_STAR, ctorR, 0, 0)
+    if len(superVar) > 0 {
+        let slv = c.resolveIdent(h, &superVar)
+        c.emitLoadLVal(slv)
+    } else {
+        let _lu = c.emitABC(js_bc.OP_LDA_SPEC, int(js_val.SPEC_UNDEF), 0, 0)
+    }
+    let _ss2 = c.emitABC(js_bc.OP_STAR, supArgR, 0, 0)
+    let _cp = c.emitIntrinsic(js_bc.INTR_SET_CLASS_PROTO, ctorR, 2)
+    let protoR = c.allocReg()
+    let _sp2 = c.emitABC(js_bc.OP_STAR, protoR, 0, 0)
+
+    // Bind class declaration before running static blocks/fields so static initializers can reference class name!
+    if !isExpr && len(cName) > 0 {
+        let _lc = c.emitABC(js_bc.OP_LDAR, ctorR, 0, 0)
+        if clsIsGlobal {
+            let ic = c.addIc(h.internSym(&cName), js_bc.IC_FLAG_GLOBAL)
+            let _sg = c.emitABx(js_bc.OP_ST_GLOBAL_IC, 0, ic)
+        } else {
+            let _sl2 = c.emitABC(js_bc.OP_STAR, clsLocalReg, 0, 0)
+        }
+    }
+    // Emit prototype methods/accessors first, then static methods/accessors/fields/blocks
+    for i in 0..len(members) {
+        let m = members[i]
+        if m.kind == byte(5) || (m.kind == byte(3) && !m.isStatic) { continue }
+        c.emitClassMemberInstall(h, icArena, m, if m.isStatic { ctorR } else { protoR }, &superVar)
+    }
+    let _res = c.emitABC(js_bc.OP_LDAR, ctorR, 0, 0)
+    if isExpr { c.freeRegs(rm) }
+    c.activeClassId = prevClassId
+}
+
+fn (c: mut &Compiler) parseLeftHandSide(h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena): LVal {
+    return c.parseMemberAndCall(h, icArena, true)
+}
+
 fn (c: mut &Compiler) parsePrimary(h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena): LVal {
     let k = c.tok.kind
     if k == TK_NUM {
@@ -2649,6 +3221,17 @@ fn (c: mut &Compiler) parsePrimary(h: mut &js_cage.Heap, icArena: mut &js_bc.IcA
         c.freeRegs(rm)
         return LVal{kind: LV_NONE, reg: 0, slot: 0, sym: js_val.NO_SYM}
     }
+    if k == TK_CLASS {
+        c.parseClass(h, icArena, true)
+        return LVal{kind: LV_NONE, reg: 0, slot: 0, sym: js_val.NO_SYM}
+    }
+    if k == TK_HASH_IDENT {
+        let m = c.manglePriv(&c.tokText())
+        c.nextTok()
+        let ci = c.addConst(h.newStrInterned(&m))
+        let _p = c.emitABx(js_bc.OP_LDA_CONST, 0, ci)
+        return LVal{kind: LV_NONE, reg: 0, slot: 0, sym: js_val.NO_SYM}
+    }
     if k == TK_FUNCTION {
         c.nextTok()
         var nm = ""
@@ -2830,9 +3413,88 @@ fn (c: mut &Compiler) parseCallArgsAndEmit(h: mut &js_cage.Heap, icArena: mut &j
     c.freeRegs(mark)
 }
 
+fn (c: mut &Compiler) parseSuperExpr(h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena, allowCall: bool): LVal {
+    c.nextTok() // consume 'super'
+    let supNm = c.findSuperVarName()
+    let isSt = c.findSuperIsStatic()
+    if allowCall && c.tok.kind == TK_LPAREN {
+        c.fns[c.curFn].hasCalls = true
+        let rm = c.markRegs()
+        let a0 = c.allocReg(); let a1 = c.allocReg(); let a2 = c.allocReg(); let tmpR = c.allocReg()
+        if len(supNm) > 0 {
+            let slv = c.resolveIdent(h, &supNm)
+            c.emitLoadLVal(slv)
+        } else {
+            let _u = c.emitABC(js_bc.OP_LDA_SPEC, int(js_val.SPEC_UNDEF), 0, 0)
+        }
+        let _s0 = c.emitABC(js_bc.OP_STAR, a0, 0, 0)
+        c.emitLoadLexThis(h)
+        let _s1 = c.emitABC(js_bc.OP_STAR, a1, 0, 0)
+        let _na = c.emitABC(js_bc.OP_NEW_ARR, 0, 0, 4)
+        let _s2 = c.emitABC(js_bc.OP_STAR, a2, 0, 0)
+        c.nextTok() // consume '('
+        while c.tok.kind != TK_RPAREN && c.tok.kind != TK_EOF && !c.hasErr {
+            if c.tok.kind == TK_SPREAD {
+                c.nextTok()
+                let _ea = c.parseAssign(h, icArena)
+                let _st = c.emitABC(js_bc.OP_STAR, tmpR, 0, 0)
+                let _sp = c.emitIntrinsic(js_bc.INTR_SPREAD_ARR, a2, 2)
+            } else {
+                let _ea = c.parseAssign(h, icArena)
+                let _st = c.emitABC(js_bc.OP_STAR, tmpR, 0, 0)
+                let _pu = c.emitIntrinsic(js_bc.INTR_ARR_PUSH_ONE, a2, 2)
+            }
+            if c.tok.kind == TK_COMMA { c.nextTok() } else { break }
+        }
+        c.expect(TK_RPAREN, "')'")
+        let _sc = c.emitIntrinsic(js_bc.INTR_SUPER_CALL, a0, 3)
+        let _sThis = c.emitABC(js_bc.OP_STAR, 0, 0, 0)
+        c.freeRegs(rm)
+        c.emitInstFields(h, icArena)
+        let _ldThis = c.emitABC(js_bc.OP_LDAR, 0, 0, 0)
+        return LVal{kind: LV_NONE, reg: 0, slot: 0, sym: js_val.NO_SYM}
+    }
+    let keyR = c.allocReg()
+    if c.tok.kind == TK_DOT {
+        c.nextTok()
+        let pName = if c.tok.kind == TK_HASH_IDENT { c.manglePriv(&c.tokText()) } else { c.tokText() }
+        c.nextTok()
+        let ci = c.addConst(h.newStrInterned(&pName))
+        let _lk = c.emitABx(js_bc.OP_LDA_CONST, 0, ci)
+        let _sk = c.emitABC(js_bc.OP_STAR, keyR, 0, 0)
+    } else if c.tok.kind == TK_LBRACK {
+        c.nextTok()
+        let _ke = c.parseExpr(h, icArena)
+        c.expect(TK_RBRACK, "']'")
+        let _sk = c.emitABC(js_bc.OP_STAR, keyR, 0, 0)
+    } else {
+        c.fail("expected '(', '.', or '[' after 'super'")
+        return LVal{kind: LV_NONE, reg: 0, slot: 0, sym: js_val.NO_SYM}
+    }
+    let rm = c.markRegs()
+    let a0 = c.allocReg(); let a1 = c.allocReg(); let a2 = c.allocReg(); let a3 = c.allocReg()
+    if len(supNm) > 0 {
+        let slv = c.resolveIdent(h, &supNm)
+        c.emitLoadLVal(slv)
+    } else {
+        let _u = c.emitABC(js_bc.OP_LDA_SPEC, int(js_val.SPEC_UNDEF), 0, 0)
+    }
+    let _s0 = c.emitABC(js_bc.OP_STAR, a0, 0, 0)
+    c.emitLoadLexThis(h)
+    let _s1 = c.emitABC(js_bc.OP_STAR, a1, 0, 0)
+    let _m2 = c.emitABC(js_bc.OP_MOV, a2, keyR, 0)
+    let _b3 = c.emitABC(js_bc.OP_LDA_SPEC, if isSt { int(js_val.SPEC_TRUE) } else { int(js_val.SPEC_FALSE) }, 0, 0)
+    let _s3 = c.emitABC(js_bc.OP_STAR, a3, 0, 0)
+    let _sg = c.emitIntrinsic(js_bc.INTR_SUPER_GET, a0, 4)
+    c.freeRegs(rm)
+    return LVal{kind: LV_SUPER, reg: keyR, slot: if isSt { 1 } else { 0 }, sym: js_val.NO_SYM}
+}
+
 fn (c: mut &Compiler) parseMemberAndCall(h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena, allowCall: bool): LVal {
     var lv = LVal{kind: LV_NONE, reg: 0, slot: 0, sym: js_val.NO_SYM}
-    if c.tok.kind == TK_NEW {
+    if c.tok.kind == TK_SUPER {
+        lv = c.parseSuperExpr(h, icArena, allowCall)
+    } else if c.tok.kind == TK_NEW {
         c.nextTok()
         if c.tok.kind == TK_DOT {
             // `new.target`
@@ -2893,8 +3555,16 @@ fn (c: mut &Compiler) parseMemberAndCall(h: mut &js_cage.Heap, icArena: mut &js_
                 continue
             }
             let st = c.tok.start; let ln = c.tok.length
+            let isHash = c.tok.kind == TK_HASH_IDENT
             c.nextTok()
-            let sym = h.internSym(&c.src[st..(st + ln)])
+            var sym = u32(0)
+            if isHash {
+                let raw = c.src[st..(st + ln)]
+                let m = c.manglePriv(&raw)
+                sym = h.internSym(&m)
+            } else {
+                sym = h.internSym(&c.src[st..(st + ln)])
+            }
             if allowCall && c.tok.kind == TK_LPAREN {
                 let rm = c.markRegs()
                 let recvR = c.allocReg()
@@ -2999,8 +3669,16 @@ fn (c: mut &Compiler) parseMemberAndCall(h: mut &js_cage.Heap, icArena: mut &js_
         if c.tok.kind == TK_DOT {
             c.nextTok()
             let st = c.tok.start; let ln = c.tok.length
+            let isHash = c.tok.kind == TK_HASH_IDENT
             c.nextTok()
-            let sym = h.internSym(&c.src[st..(st + ln)])
+            var sym = u32(0)
+            if isHash {
+                let raw = c.src[st..(st + ln)]
+                let m = c.manglePriv(&raw)
+                sym = h.internSym(&m)
+            } else {
+                sym = h.internSym(&c.src[st..(st + ln)])
+            }
             let isThis = lv.kind == LV_LOCAL && lv.reg == 0
             // Peek ahead: if `(` and allowCall, emit fused polymorphic OP_CALL_METH_IC!
             if allowCall && c.tok.kind == TK_LPAREN {
@@ -3099,7 +3777,16 @@ fn (c: mut &Compiler) parseMemberAndCall(h: mut &js_cage.Heap, icArena: mut &js_
             } else {
                 let calR = c.allocReg()
                 let _s = c.emitABC(js_bc.OP_STAR, calR, 0, 0)
-                let recvR = if lv.kind == LV_ELEM || lv.kind == LV_PROP { lv.reg } else if lv.kind == LV_THIS_PROP { 0 } else { -1 }
+                var recvR = if lv.kind == LV_ELEM || lv.kind == LV_PROP { lv.reg } else if lv.kind == LV_THIS_PROP { 0 } else { -1 }
+                if lv.kind == LV_SUPER {
+                    if c.fns[c.curFn].isArrow {
+                        recvR = c.allocReg()
+                        c.emitLoadLexThis(h)
+                        let _sr = c.emitABC(js_bc.OP_STAR, recvR, 0, 0)
+                    } else {
+                        recvR = 0
+                    }
+                }
                 c.parseCallArgsAndEmit(h, icArena, 0, 0, recvR, calR)
             }
             c.freeRegs(rm)
@@ -3471,11 +4158,11 @@ fn (c: mut &Compiler) parseAssign(h: mut &js_cage.Heap, icArena: mut &js_bc.IcAr
             }
         }
         let _r = c.parseAssign(h, icArena)
-        c.emitStoreLVal(lv)
+        if lv.kind == LV_SUPER { c.emitStoreLValSuper(h, lv) } else { c.emitStoreLVal(lv) }
     } else if aop == TK_AND_EQ || aop == TK_OR_EQ {
         let skip = c.emitAsBx(if aop == TK_AND_EQ { js_bc.OP_JMP_FALSE } else { js_bc.OP_JMP_TRUE }, 0, 0)
         let _r = c.parseAssign(h, icArena)
-        c.emitStoreLVal(lv)
+        if lv.kind == LV_SUPER { c.emitStoreLValSuper(h, lv) } else { c.emitStoreLVal(lv) }
         c.patchJmp(skip, c.curPc())
     } else if aop == TK_NULLISH_EQ {
         let lR = c.allocReg()
@@ -3491,7 +4178,7 @@ fn (c: mut &Compiler) parseAssign(h: mut &js_cage.Heap, icArena: mut &js_bc.IcAr
         let doStore = c.curPc()
         c.patchJmp(j1, doStore); c.patchJmp(j2, doStore)
         let _r = c.parseAssign(h, icArena)
-        c.emitStoreLVal(lv)
+        if lv.kind == LV_SUPER { c.emitStoreLValSuper(h, lv) } else { c.emitStoreLVal(lv) }
         c.patchJmp(skip, c.curPc())
     } else if aop == TK_POW_EQ {
         let p0 = c.allocReg(); let p1 = c.allocReg()
@@ -3499,7 +4186,7 @@ fn (c: mut &Compiler) parseAssign(h: mut &js_cage.Heap, icArena: mut &js_bc.IcAr
         let _r = c.parseAssign(h, icArena)
         let _s1 = c.emitABC(js_bc.OP_STAR, p1, 0, 0)
         let _pw = c.emitIntrinsic(js_bc.INTR_POW, p0, 2)
-        c.emitStoreLVal(lv)
+        if lv.kind == LV_SUPER { c.emitStoreLValSuper(h, lv) } else { c.emitStoreLVal(lv) }
     } else {
         let lhsR = c.allocReg()
         let _sl = c.emitABC(js_bc.OP_STAR, lhsR, 0, 0)
@@ -3517,7 +4204,7 @@ fn (c: mut &Compiler) parseAssign(h: mut &js_cage.Heap, icArena: mut &js_bc.IcAr
         else if aop == TK_SHR_EQ { bcOp = js_bc.OP_SHR_R }
         else if aop == TK_USHR_EQ { bcOp = js_bc.OP_USHR_R }
         let _b = c.emitABC(bcOp, lhsR, 0, 0)
-        c.emitStoreLVal(lv)
+        if lv.kind == LV_SUPER { c.emitStoreLValSuper(h, lv) } else { c.emitStoreLVal(lv) }
     }
     c.freeRegs(rm)
     return LVal{kind: LV_NONE, reg: 0, slot: 0, sym: js_val.NO_SYM}
@@ -3654,6 +4341,10 @@ fn (c: mut &Compiler) parseStmtLabeled(h: mut &js_cage.Heap, icArena: mut &js_bc
         c.parseVarDecl(h, icArena, true)
         return
     }
+    if k == TK_CLASS {
+        c.parseClass(h, icArena, false)
+        return
+    }
     if k == TK_FUNCTION {
         c.nextTok()
         if c.tok.kind != TK_IDENT { c.fail("expected function name"); return }
@@ -3756,22 +4447,92 @@ fn (c: mut &Compiler) parseStmtLabeled(h: mut &js_cage.Heap, icArena: mut &js_bc
         c.fns[c.curFn].hasLoops = true
         c.expect(TK_LPAREN, "'('")
 
-        // Look ahead for `for (var/let/const k in obj)` or `for (k in obj)`!
+        // Look ahead for `for (var/let/const lhs in/of expr)` or `for (lhs in/of expr)`!
         var isForIn = false
+        var isForOf = false
         var forInIsDecl = false
         var forInDeclIsVar = false
         var forInName = ""
-        let sp0 = c.pos; let sl0 = c.line; let st0 = c.tok
+        var forLhsIsPat = false
+        let sp0 = c.pos; let sl0 = c.line; let st0 = c.tok; let sprev0 = c.prevTokKind
+        var patPos = sp0; var patLine = sl0; var patTok = st0; var patPrev = sprev0
         if c.tok.kind == TK_VAR || c.tok.kind == TK_LET || c.tok.kind == TK_CONST {
             forInDeclIsVar = c.tok.kind == TK_VAR
+            forInIsDecl = true
             c.nextTok()
+            patPos = c.pos; patLine = c.line; patTok = c.tok; patPrev = c.prevTokKind
             if c.tok.kind == TK_IDENT {
                 forInName = c.tokText(); c.nextTok()
-                if c.tok.kind == TK_IN { isForIn = true; forInIsDecl = true }
+                if c.tok.kind == TK_IN { isForIn = true }
+                else if c.tok.kind == TK_IDENT && c.tokText() == "of" { isForOf = true }
+            } else if c.tok.kind == TK_LBRACK || c.tok.kind == TK_LBRACE {
+                forLhsIsPat = true
+                c.skipBalancedPattern()
+                if c.tok.kind == TK_IN { isForIn = true }
+                else if c.tok.kind == TK_IDENT && c.tokText() == "of" { isForOf = true }
             }
         } else if c.tok.kind == TK_IDENT {
             forInName = c.tokText(); c.nextTok()
             if c.tok.kind == TK_IN { isForIn = true }
+            else if c.tok.kind == TK_IDENT && c.tokText() == "of" { isForOf = true }
+        } else if c.tok.kind == TK_LBRACK || c.tok.kind == TK_LBRACE {
+            forLhsIsPat = true
+            c.skipBalancedPattern()
+            if c.tok.kind == TK_IN { isForIn = true }
+            else if c.tok.kind == TK_IDENT && c.tokText() == "of" { isForOf = true }
+        }
+        if isForOf {
+            c.nextTok() // consume 'of'
+            let rm = c.markRegs()
+            let iterArgR = c.allocReg()
+            let _itExpr = c.parseExpr(h, icArena)
+            c.expect(TK_RPAREN, "')'")
+            let _sa = c.emitABC(js_bc.OP_STAR, iterArgR, 0, 0)
+            let _gi = c.emitIntrinsic(js_bc.INTR_GET_ITER, iterArgR, 1)
+            let iterR = c.allocReg()
+            let _si = c.emitABC(js_bc.OP_STAR, iterR, 0, 0)
+            let valR = c.allocReg()
+            let holeR = c.allocReg()
+            var lv = LVal{kind: LV_NONE, reg: 0, slot: 0, sym: js_val.NO_SYM}
+            if !forLhsIsPat {
+                if forInIsDecl {
+                    let isTopScript = c.fns[c.curFn].isScript && (forInDeclIsVar || c.fns[c.curFn].scopeDepth == 0)
+                    if isTopScript { lv = LVal{kind: LV_GLOBAL, reg: 0, slot: 0, sym: h.internSym(&forInName)} }
+                    else {
+                        let r = if forInDeclIsVar { c.declareLocalAt(&forInName, 0) } else { c.declareLocal(&forInName) }
+                        lv = LVal{kind: LV_LOCAL, reg: r, slot: 0, sym: js_val.NO_SYM}
+                    }
+                } else {
+                    lv = c.resolveIdent(h, &forInName)
+                }
+            }
+            let loopTop = c.curPc()
+            c.fns[c.curFn].lastJmpTarget = loopTop
+            let _nx = c.emitIntrinsic(js_bc.INTR_ITER_NEXT, iterR, 1)
+            let _sv = c.emitABC(js_bc.OP_STAR, valR, 0, 0)
+            let _lh = c.emitABC(js_bc.OP_LDA_SPEC, int(js_val.SPEC_HOLE), 0, 0)
+            let _sh = c.emitABC(js_bc.OP_STAR, holeR, 0, 0)
+            let _eq = c.emitABC(js_bc.OP_EQ_STRICT, valR, 0, 0)
+            let exitJ = c.emitAsBx(js_bc.OP_JMP_TRUE, 0, 0)
+            if forLhsIsPat {
+                let bp = c.pos; let bl = c.line; let bt = c.tok; let bprev = c.prevTokKind
+                c.pos = patPos; c.line = patLine; c.tok = patTok; c.prevTokKind = patPrev
+                let isTopScript = c.fns[c.curFn].isScript && (forInDeclIsVar || c.fns[c.curFn].scopeDepth == 0)
+                let dFlags = (if forInIsDecl { 1 } else { 0 }) | (if forInDeclIsVar { 2 } else { 0 }) | (if isTopScript { 4 } else { 0 })
+                c.emitDestructureFromReg(h, icArena, valR, dFlags)
+                c.pos = bp; c.line = bl; c.tok = bt; c.prevTokKind = bprev
+            } else {
+                let _ldv = c.emitABC(js_bc.OP_LDAR, valR, 0, 0)
+                c.emitStoreLVal(lv)
+            }
+            c.pushLoopLabeled(false, loopTop, label)
+            c.parseStmt(h, icArena)
+            c.patchLoopContinues(loopTop)
+            let _b = c.emitAsBx(js_bc.OP_JMP, 0, loopTop - (c.curPc() + 1))
+            c.patchJmp(exitJ, c.curPc())
+            c.popLoopAndPatchBreaks()
+            if !forInIsDecl { c.freeRegs(rm) }
+            return
         }
         if isForIn {
             c.nextTok() // consume 'in'
@@ -4171,7 +4932,7 @@ pub fn compileScript(src: &str, h: mut &js_cage.Heap, icArena: mut &js_bc.IcAren
         prevTokKind: TK_EOF,
         charTbl: makeCharTbl(),
         fns: [], curFn: -1, outFns: existing,
-        namedFns: newFastMap(), hoistedFns: [], err: "", hasErr: false
+        namedFns: newFastMap(), hoistedFns: [], nextClassId: 0, activeClassId: 0, err: "", hasErr: false
     }
     // Pre-populate namedFns with any previously compiled top-level functions
     for i in 0..len(c.outFns) {
@@ -4201,7 +4962,7 @@ pub fn compileEval(src: &str, callerEnvNames: &[]str, h: mut &js_cage.Heap, icAr
         prevTokKind: TK_EOF,
         charTbl: makeCharTbl(),
         fns: [], curFn: -1, outFns: existing,
-        namedFns: newFastMap(), hoistedFns: [], err: "", hasErr: false
+        namedFns: newFastMap(), hoistedFns: [], nextClassId: 0, activeClassId: 0, err: "", hasErr: false
     }
     // If caller has lexical env variables, push a synthetic outer FnBuild so eval resolves them as upvals!
     let hasCallerEnv = len(callerEnvNames) > 0
@@ -4212,7 +4973,8 @@ pub fn compileEval(src: &str, callerEnvNames: &[]str, h: mut &js_cage.Heap, icAr
         }
         append(mut &c.fns, FnBuild{
             fnId: u32(0), name: "<caller>", nameSym: js_val.NO_SYM, arity: 0,
-            isScript: false, isStrict: false, isArrow: false, needsLexThis: false, lexThisEnvSlot: -1, code: [], consts: [],
+            isScript: false, isStrict: false, isArrow: false, needsLexThis: false, lexThisEnvSlot: -1,
+            superVarName: "", isStaticMethod: false, pendingInstFields: [], code: [], consts: [],
             constMap: newFastMap(), ics: [], excTable: [], switchTables: [], locals: fakeLocals,
             scopeDepth: 0, nextReg: 1, maxReg: 1, maxCallWindow: 1,
             envReg: 0, envSlots: len(callerEnvNames), argsReg: -1, usesUpvals: false, needsOwnEnv: false, hasDirectEval: false,
