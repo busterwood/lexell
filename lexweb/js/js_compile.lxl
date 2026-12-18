@@ -58,6 +58,7 @@ type LocalVar = value record {
 }
 
 type LoopCtx = record {
+    label: str
     isSwitch: bool
     continuePc: int
     breakJmps: []int
@@ -85,6 +86,11 @@ pub type HoistedFn = value record {
     pub fnId: u32
 }
 
+type LocalHoist = value record {
+    reg: int
+    fnId: u32
+}
+
 type FnBuild = record {
     fnId: u32
     name: str
@@ -94,7 +100,7 @@ type FnBuild = record {
     isStrict: bool
     code: []u32
     consts: []js_val.JsVal
-    constMap: FastMap[u64, u16]
+    constMap: FastMap[u64, int]
     ics: []PendingIc
     excTable: []js_bc.ExceptionRange
     locals: []LocalVar
@@ -106,12 +112,15 @@ type FnBuild = record {
     envSlots: int
     argsReg: int       // -1 if `arguments` not used; else local reg holding Arguments array
     usesUpvals: bool   // true if this function accesses outer upvals (needs LD_CALLEE_ENV)
+    needsOwnEnv: bool  // true if an inner closure walks through this scope (keeps depth invariant!)
     hasDirectEval: bool
     hasCalls: bool
     hasLoops: bool
     hasThrows: bool
+    hasWide: bool
     thisPropCount: int
     loops: []LoopCtx
+    hoistedLocals: []LocalHoist
     lastJmpTarget: int
     lastCmpPc: int
 }
@@ -448,11 +457,48 @@ fn (c: mut &Compiler) pushFn(name: &str, nameSym: u32, arity: int, isScript: boo
         isScript: isScript, isStrict: false, code: withCapacity(16), consts: [],
         constMap: newFastMap(), ics: [], excTable: [], locals: [],
         scopeDepth: 0, nextReg: 1 + arity, maxReg: 1 + arity, maxCallWindow: 1 + arity,
-        envReg: -1, envSlots: 0, argsReg: -1, usesUpvals: false, hasDirectEval: false, hasCalls: false, hasLoops: false, hasThrows: false,
-        thisPropCount: 0, loops: [], lastJmpTarget: -1, lastCmpPc: -1
+        envReg: -1, envSlots: 0, argsReg: -1, usesUpvals: false, needsOwnEnv: false, hasDirectEval: false, hasCalls: false, hasLoops: false, hasThrows: false,
+        hasWide: false, thisPropCount: 0, loops: [], hoistedLocals: [], lastJmpTarget: -1, lastCmpPc: -1
     })
     c.curFn = len(c.fns) - 1
     return id
+}
+
+fn pushWideABC(buf: mut &[]u32, op: byte, a: int, b: int, cc: int): int {
+    if a > 255 || b > 255 || cc > 255 {
+        append(buf, js_bc.packABC(js_bc.OP_WIDE, byte((a >> 8) & 0xFF), byte((b >> 8) & 0xFF), byte((cc >> 8) & 0xFF)))
+    }
+    let pc = len(buf)
+    append(buf, js_bc.packABC(op, byte(a & 0xFF), byte(b & 0xFF), byte(cc & 0xFF)))
+    return pc
+}
+
+fn pushWideABx(buf: mut &[]u32, op: byte, a: int, bx: int): int {
+    if a > 255 || bx > 65535 {
+        append(buf, js_bc.packABx(js_bc.OP_WIDE, byte((a >> 8) & 0xFF), u16((bx >> 16) & 0xFFFF)))
+    }
+    let pc = len(buf)
+    append(buf, js_bc.packABx(op, byte(a & 0xFF), u16(bx & 0xFFFF)))
+    return pc
+}
+
+fn isRelJmpOp(op: byte): bool {
+    return op == js_bc.OP_JMP || op == js_bc.OP_JMP_TRUE || op == js_bc.OP_JMP_FALSE ||
+           op == js_bc.OP_JMP_LT_R || op == js_bc.OP_JMP_LE_R || op == js_bc.OP_JMP_GT_R || op == js_bc.OP_JMP_GE_R ||
+           op == js_bc.OP_JMP_EQ_R || op == js_bc.OP_JMP_NE_R || op == js_bc.OP_JMP_LT_SMI || op == js_bc.OP_JMP_EQ_SMI
+}
+
+fn opReadsRegA(op: byte): bool {
+    return (op >= js_bc.OP_ADD_R && op <= js_bc.OP_MOD_R) ||
+           (op >= js_bc.OP_BIT_AND && op <= js_bc.OP_BIT_XOR) ||
+           (op >= js_bc.OP_SHL_R && op <= js_bc.OP_USHR_R) ||
+           (op >= js_bc.OP_EQ_STRICT && op <= js_bc.OP_GE_R) ||
+           op == js_bc.OP_IN || op == js_bc.OP_INSTANCEOF ||
+           (op >= js_bc.OP_LD_PROP_IC && op <= js_bc.OP_DEL_PROP) ||
+           op == js_bc.OP_EVAL ||
+           (op >= js_bc.OP_JMP_LT_R && op <= js_bc.OP_JMP_GE_R) ||
+           op == js_bc.OP_JMP_EQ_R || op == js_bc.OP_JMP_NE_R ||
+           op == js_bc.OP_LD_PROP_ADD || op == js_bc.OP_DEF_GETTER || op == js_bc.OP_DEF_SETTER
 }
 
 fn (c: mut &Compiler) popFn(h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena): u32 {
@@ -462,20 +508,24 @@ fn (c: mut &Compiler) popFn(h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena): 
 
     // Closure & Arguments single-pass finalization:
     // CRITICAL: OP_LD_ARGUMENTS MUST run FIRST (before OP_LD_CALLEE_ENV / OP_NEW_ENV overwrite r[1..N]!)
-    if f.envSlots == 0 && !f.usesUpvals { f.envReg = -1 }
-    if f.envReg >= 0 || f.usesUpvals || f.argsReg >= 0 {
+    let allocOwnEnv = f.envSlots > 0 || f.needsOwnEnv
+    if !allocOwnEnv && !f.usesUpvals { f.envReg = -1 }
+    if f.envReg >= 0 || f.usesUpvals || allocOwnEnv || f.argsReg >= 0 || len(f.hoistedLocals) > 0 {
         var pro: []u32 = []
         if f.argsReg >= 0 {
-            append(mut &pro, js_bc.packABC(js_bc.OP_LD_ARGUMENTS, byte(0), byte(0), byte(0)))
-            append(mut &pro, js_bc.packABC(js_bc.OP_STAR, byte(f.argsReg), byte(0), byte(0)))
+            let _a0 = pushWideABC(mut &pro, js_bc.OP_LD_ARGUMENTS, 0, 0, 0)
+            let _a1 = pushWideABC(mut &pro, js_bc.OP_STAR, f.argsReg, 0, 0)
         }
-        if f.envReg >= 0 || f.usesUpvals {
-            // Allocate an envReg if this function only reads outer upvals (didn't capture its own locals)
+        if f.envReg >= 0 || f.usesUpvals || allocOwnEnv {
+            // Allocate an envReg if this function only reads outer upvals (never use 255 = "no env" sentinel!)
             var parentEnvReg = -1
             if f.envReg < 0 {
+                if f.maxReg == 255 { f.maxReg = 256 }
                 f.envReg = f.maxReg
                 f.maxReg += 1
-            } else if f.usesUpvals {
+            }
+            if allocOwnEnv && f.usesUpvals {
+                if f.maxReg == 255 { f.maxReg = 256 }
                 parentEnvReg = f.maxReg
                 f.maxReg += 1
             }
@@ -492,46 +542,220 @@ fn (c: mut &Compiler) popFn(h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena): 
                     }
                 }
             }
-            // 1-for-1 in-place rewrite of code (preserves every relative jump offset!)
-            for pc in 0..len(f.code) {
-                let w = f.code[pc]
-                let op = js_bc.opOf(w)
-                let a = js_bc.regA(w)
-                if op == js_bc.OP_LDAR {
-                    match capMap.find(&a) {
-                        Some(es) { f.code[pc] = js_bc.packABC(js_bc.OP_LD_UPVAL, byte(f.envReg), byte(0), byte(es)) }
-                        None {}
+            if f.envSlots == 0 && !f.hasWide && f.envReg < 255 && f.maxReg < 255 {
+                // Fast 1-for-1 in-place rewrite when no locals in this fn were captured!
+                for pc in 0..len(f.code) {
+                    let w = f.code[pc]
+                    let op = js_bc.opOf(w)
+                    let a = js_bc.regA(w)
+                    if op == js_bc.OP_LD_UPVAL || op == js_bc.OP_ST_UPVAL {
+                        let b = js_bc.regB(w)
+                        let cc = js_bc.regC(w)
+                        let adjDepth = if !allocOwnEnv && b > 0 { b - 1 } else { b }
+                        f.code[pc] = js_bc.packABC(op, byte(f.envReg), byte(adjDepth), byte(cc))
+                    } else if op == js_bc.OP_MAKE_CLOSURE && a == 255 {
+                        f.code[pc] = js_bc.packABx(js_bc.OP_MAKE_CLOSURE, byte(f.envReg), u16(js_bc.immBx(w)))
+                    } else if op == js_bc.OP_EVAL && js_bc.regB(w) == 255 {
+                        f.code[pc] = js_bc.packABC(js_bc.OP_EVAL, byte(a), byte(f.envReg), byte(0))
                     }
-                } else if op == js_bc.OP_STAR {
-                    match capMap.find(&a) {
-                        Some(es) { f.code[pc] = js_bc.packABC(js_bc.OP_ST_UPVAL, byte(f.envReg), byte(0), byte(es)) }
-                        None {}
-                    }
-                } else if op == js_bc.OP_LD_UPVAL || op == js_bc.OP_ST_UPVAL {
-                    // Ensure A points to f.envReg and adjust depth if we didn't allocate our own Env
-                    let b = js_bc.regB(w)
-                    let cc = js_bc.regC(w)
-                    let adjDepth = if f.envSlots == 0 && b > 0 { b - 1 } else { b }
-                    f.code[pc] = js_bc.packABC(op, byte(f.envReg), byte(adjDepth), byte(cc))
-                } else if op == js_bc.OP_MAKE_CLOSURE && a == 255 {
-                    f.code[pc] = js_bc.packABx(js_bc.OP_MAKE_CLOSURE, byte(f.envReg), u16(js_bc.immBx(w)))
-                } else if op == js_bc.OP_EVAL && js_bc.regB(w) == 255 {
-                    f.code[pc] = js_bc.packABC(js_bc.OP_EVAL, byte(a), byte(f.envReg), byte(0))
-                }
-            }
-            if f.envSlots > 0 {
-                if parentEnvReg >= 0 {
-                    append(mut &pro, js_bc.packABC(js_bc.OP_LD_CALLEE_ENV, byte(parentEnvReg), byte(0), byte(0)))
-                    append(mut &pro, js_bc.packABC(js_bc.OP_NEW_ENV, byte(f.envReg), byte(f.envSlots), byte(parentEnvReg)))
-                } else {
-                    append(mut &pro, js_bc.packABC(js_bc.OP_NEW_ENV, byte(f.envReg), byte(f.envSlots), byte(255)))
-                }
-                for k in 0..len(capParams) {
-                    append(mut &pro, js_bc.packABC(js_bc.OP_LDAR, byte(capParams[k]), byte(0), byte(0)))
-                    append(mut &pro, js_bc.packABC(js_bc.OP_ST_UPVAL, byte(f.envReg), byte(0), byte(capParamSlots[k])))
                 }
             } else {
-                append(mut &pro, js_bc.packABC(js_bc.OP_LD_CALLEE_ENV, byte(f.envReg), byte(0), byte(0)))
+                // Full captured-local + wide-safe rebuild pass with exact jump & exception-table remapping!
+                if f.maxReg == 255 { f.maxReg = 256 }
+                let tmpR = f.maxReg
+                f.maxReg += 1
+                let oldLen = len(f.code)
+                var oldToNew: []int = array(oldLen + 1, 0)
+                var newCode: []u32 = withCapacity(oldLen + 64)
+                var jmpNewPcs: []int = []
+                var jmpOldTgts: []int = []
+                var pc = 0
+                while pc < oldLen {
+                    oldToNew[pc] = len(newCode)
+                    var w = f.code[pc]
+                    var op = js_bc.opOf(w)
+                    var hiA = 0; var hiB = 0; var hiC = 0; var hiBx = 0
+                    var hadWide = false
+                    if op == js_bc.OP_WIDE {
+                        hadWide = true
+                        hiA = js_bc.regA(w) << 8
+                        hiB = js_bc.regB(w) << 8
+                        hiC = js_bc.regC(w) << 8
+                        hiBx = js_bc.immBx(w) << 16
+                        pc += 1
+                        oldToNew[pc] = len(newCode)
+                        w = f.code[pc]
+                        op = js_bc.opOf(w)
+                    }
+                    let a = hiA | js_bc.regA(w)
+                    let b = hiB | js_bc.regB(w)
+                    let cc = hiC | js_bc.regC(w)
+                    let bx = hiBx | js_bc.immBx(w)
+
+                    if op == js_bc.OP_LDAR {
+                        var rewritten = false
+                        match capMap.find(&a) {
+                            Some(es) { let _p = pushWideABC(mut &newCode, js_bc.OP_LD_UPVAL, f.envReg, 0, es); rewritten = true }
+                            None {}
+                        }
+                        if !rewritten { let _p = pushWideABC(mut &newCode, op, a, 0, 0) }
+                    } else if op == js_bc.OP_STAR {
+                        var rewritten = false
+                        match capMap.find(&a) {
+                            Some(es) { let _p = pushWideABC(mut &newCode, js_bc.OP_ST_UPVAL, f.envReg, 0, es); rewritten = true }
+                            None {}
+                        }
+                        if !rewritten { let _p = pushWideABC(mut &newCode, op, a, 0, 0) }
+                    } else if op == js_bc.OP_INC_R || op == js_bc.OP_DEC_R {
+                        var rewritten = false
+                        match capMap.find(&a) {
+                            Some(es) {
+                                let _l = pushWideABC(mut &newCode, js_bc.OP_LD_UPVAL, f.envReg, 0, es)
+                                append(mut &newCode, js_bc.packAsBx(if op == js_bc.OP_INC_R { js_bc.OP_ADD_SMI } else { js_bc.OP_SUB_SMI }, byte(0), i32(1)))
+                                let _s = pushWideABC(mut &newCode, js_bc.OP_ST_UPVAL, f.envReg, 0, es)
+                                rewritten = true
+                            }
+                            None {}
+                        }
+                        if !rewritten { let _p = pushWideABC(mut &newCode, op, a, 0, 0) }
+                    } else if op == js_bc.OP_MOV {
+                        match capMap.find(&b) {
+                            Some(esB) {
+                                let _s0 = pushWideABC(mut &newCode, js_bc.OP_STAR, tmpR, 0, 0)
+                                let _l0 = pushWideABC(mut &newCode, js_bc.OP_LD_UPVAL, f.envReg, 0, esB)
+                                let _s1 = pushWideABC(mut &newCode, js_bc.OP_STAR, b, 0, 0)
+                                let _l1 = pushWideABC(mut &newCode, js_bc.OP_LDAR, tmpR, 0, 0)
+                            }
+                            None {}
+                        }
+                        let _mv = pushWideABC(mut &newCode, js_bc.OP_MOV, a, b, 0)
+                        match capMap.find(&a) {
+                            Some(esA) {
+                                let _s0 = pushWideABC(mut &newCode, js_bc.OP_STAR, tmpR, 0, 0)
+                                let _l0 = pushWideABC(mut &newCode, js_bc.OP_LDAR, a, 0, 0)
+                                let _s1 = pushWideABC(mut &newCode, js_bc.OP_ST_UPVAL, f.envReg, 0, esA)
+                                let _l1 = pushWideABC(mut &newCode, js_bc.OP_LDAR, tmpR, 0, 0)
+                            }
+                            None {}
+                        }
+                    } else if op == js_bc.OP_INC_LT_LOOP {
+                        // Always desugar safely during rebuild so captured vars & jump distances are 100% exact!
+                        let oldTgt = pc - cc
+                        var esA = -1
+                        match capMap.find(&a) { Some(e) { esA = e } None {} }
+                        var esB = -1
+                        match capMap.find(&b) { Some(e) { esB = e } None {} }
+                        if esA >= 0 {
+                            let _l = pushWideABC(mut &newCode, js_bc.OP_LD_UPVAL, f.envReg, 0, esA)
+                            append(mut &newCode, js_bc.packAsBx(js_bc.OP_ADD_SMI, byte(0), i32(1)))
+                            let _s = pushWideABC(mut &newCode, js_bc.OP_ST_UPVAL, f.envReg, 0, esA)
+                        } else {
+                            let _inc = pushWideABC(mut &newCode, js_bc.OP_INC_R, a, 0, 0)
+                        }
+                        let _st = pushWideABC(mut &newCode, js_bc.OP_STAR, tmpR, 0, 0)
+                        if esB >= 0 {
+                            let _lb = pushWideABC(mut &newCode, js_bc.OP_LD_UPVAL, f.envReg, 0, esB)
+                        } else {
+                            let _lb = pushWideABC(mut &newCode, js_bc.OP_LDAR, b, 0, 0)
+                        }
+                        let _lt = pushWideABC(mut &newCode, js_bc.OP_LT_R, tmpR, 0, 0)
+                        let newJmpPc = len(newCode)
+                        append(mut &newCode, js_bc.packAsBx(js_bc.OP_JMP_TRUE, byte(0), i32(0)))
+                        append(mut &jmpNewPcs, newJmpPc)
+                        append(mut &jmpOldTgts, oldTgt)
+                    } else if op == js_bc.OP_LD_UPVAL || op == js_bc.OP_ST_UPVAL {
+                        let adjDepth = if !allocOwnEnv && b > 0 { b - 1 } else { b }
+                        let _p = pushWideABC(mut &newCode, op, f.envReg, adjDepth, cc)
+                    } else if op == js_bc.OP_MAKE_CLOSURE && a == 255 {
+                        let _p = pushWideABx(mut &newCode, js_bc.OP_MAKE_CLOSURE, f.envReg, bx)
+                    } else {
+                        // Refresh any captured register operand from env before executing the op!
+                        var esA = -1
+                        if opReadsRegA(op) {
+                            match capMap.find(&a) { Some(e) { esA = e } None {} }
+                        }
+                        var esB = -1
+                        if op == js_bc.OP_ST_ELEM || op == js_bc.OP_ST_THIS_PROP {
+                            match capMap.find(&b) { Some(e) { esB = e } None {} }
+                        }
+                        if esA >= 0 || esB >= 0 {
+                            let _s0 = pushWideABC(mut &newCode, js_bc.OP_STAR, tmpR, 0, 0)
+                            if esA >= 0 {
+                                let _l = pushWideABC(mut &newCode, js_bc.OP_LD_UPVAL, f.envReg, 0, esA)
+                                let _s = pushWideABC(mut &newCode, js_bc.OP_STAR, a, 0, 0)
+                            }
+                            if esB >= 0 {
+                                let _l = pushWideABC(mut &newCode, js_bc.OP_LD_UPVAL, f.envReg, 0, esB)
+                                let _s = pushWideABC(mut &newCode, js_bc.OP_STAR, b, 0, 0)
+                            }
+                            let _r0 = pushWideABC(mut &newCode, js_bc.OP_LDAR, tmpR, 0, 0)
+                        }
+                        if op == js_bc.OP_EVAL && b == 255 {
+                            let _p = pushWideABC(mut &newCode, js_bc.OP_EVAL, a, f.envReg, 0)
+                        } else if isRelJmpOp(op) {
+                            let oldTgt = pc + 1 + js_bc.immSBx(w)
+                            if hadWide { append(mut &newCode, f.code[pc - 1]) }
+                            let newJmpPc = len(newCode)
+                            append(mut &newCode, w)
+                            append(mut &jmpNewPcs, newJmpPc)
+                            append(mut &jmpOldTgts, oldTgt)
+                        } else {
+                            if hadWide { append(mut &newCode, f.code[pc - 1]) }
+                            append(mut &newCode, w)
+                        }
+                    }
+                    pc += 1
+                }
+                oldToNew[oldLen] = len(newCode)
+                for ji in 0..len(jmpNewPcs) {
+                    let npc = jmpNewPcs[ji]
+                    let ntgt = oldToNew[jmpOldTgts[ji]]
+                    let orig = newCode[npc]
+                    newCode[npc] = js_bc.packAsBx(js_bc.opOf(orig), byte(js_bc.regA(orig)), i32(ntgt - (npc + 1)))
+                }
+                for ei in 0..len(f.excTable) {
+                    f.excTable[ei].startBcPc = u32(oldToNew[int(f.excTable[ei].startBcPc)])
+                    f.excTable[ei].endBcPc = u32(oldToNew[int(f.excTable[ei].endBcPc)])
+                    f.excTable[ei].handlerBcPc = u32(oldToNew[int(f.excTable[ei].handlerBcPc)])
+                }
+                f.code = newCode
+            }
+            if allocOwnEnv {
+                let nEnvSlots = if f.envSlots > 0 { f.envSlots } else { 1 }
+                if parentEnvReg >= 0 {
+                    let _e0 = pushWideABC(mut &pro, js_bc.OP_LD_CALLEE_ENV, parentEnvReg, 0, 0)
+                    let _e1 = pushWideABC(mut &pro, js_bc.OP_NEW_ENV, f.envReg, nEnvSlots, parentEnvReg)
+                } else {
+                    let _e1 = pushWideABC(mut &pro, js_bc.OP_NEW_ENV, f.envReg, nEnvSlots, 255)
+                }
+                for k in 0..len(capParams) {
+                    let _p0 = pushWideABC(mut &pro, js_bc.OP_LDAR, capParams[k], 0, 0)
+                    let _p1 = pushWideABC(mut &pro, js_bc.OP_ST_UPVAL, f.envReg, 0, capParamSlots[k])
+                }
+            } else {
+                let _e0 = pushWideABC(mut &pro, js_bc.OP_LD_CALLEE_ENV, f.envReg, 0, 0)
+            }
+            // Hoist inner function declarations into the function prologue (ES5 semantics!)
+            for hi in 0..len(f.hoistedLocals) {
+                let hl = f.hoistedLocals[hi]
+                let _mc = pushWideABx(mut &pro, js_bc.OP_MAKE_CLOSURE, if f.envReg >= 0 { f.envReg } else { 255 }, int(hl.fnId))
+                var storedEnv = false
+                match capMap.find(&hl.reg) {
+                    Some(es) {
+                        let _st = pushWideABC(mut &pro, js_bc.OP_ST_UPVAL, f.envReg, 0, es)
+                        storedEnv = true
+                    }
+                    None {}
+                }
+                if !storedEnv {
+                    let _st = pushWideABC(mut &pro, js_bc.OP_STAR, hl.reg, 0, 0)
+                }
+            }
+        } else if len(f.hoistedLocals) > 0 {
+            for hi in 0..len(f.hoistedLocals) {
+                let hl = f.hoistedLocals[hi]
+                let _mc = pushWideABx(mut &pro, js_bc.OP_MAKE_CLOSURE, 255, int(hl.fnId))
+                let _st = pushWideABC(mut &pro, js_bc.OP_STAR, hl.reg, 0, 0)
             }
         }
         let shift = len(pro)
@@ -590,16 +814,43 @@ fn (c: mut &Compiler) emit(w: u32): int {
     return pc
 }
 
+fn (c: mut &Compiler) popLastInst() {
+    let fi = c.curFn
+    if len(c.fns[fi].code) == 0 { return }
+    let _d = pop(mut &c.fns[fi].code)
+    let cur = len(c.fns[fi].code)
+    if cur > 0 && js_bc.opOf(c.fns[fi].code[cur - 1]) == js_bc.OP_WIDE {
+        let _dw = pop(mut &c.fns[fi].code)
+    }
+}
+
+fn (c: &Compiler) prevIsWide(cur: int): bool {
+    let fi = c.curFn
+    return cur >= 2 && js_bc.opOf(c.fns[fi].code[cur - 2]) == js_bc.OP_WIDE
+}
+
 fn (c: mut &Compiler) emitABC(op: byte, a: int, b: int, cc: int): int {
-    return c.emit(js_bc.packABC(op, byte(a), byte(b), byte(cc)))
+    if a > 255 || b > 255 || cc > 255 {
+        c.fns[c.curFn].hasWide = true
+        let _w = c.emit(js_bc.packABC(js_bc.OP_WIDE, byte((a >> 8) & 0xFF), byte((b >> 8) & 0xFF), byte((cc >> 8) & 0xFF)))
+    }
+    return c.emit(js_bc.packABC(op, byte(a & 0xFF), byte(b & 0xFF), byte(cc & 0xFF)))
 }
 
 fn (c: mut &Compiler) emitABx(op: byte, a: int, bx: int): int {
-    return c.emit(js_bc.packABx(op, byte(a), u16(bx)))
+    if a > 255 || bx > 65535 {
+        c.fns[c.curFn].hasWide = true
+        let _w = c.emit(js_bc.packABx(js_bc.OP_WIDE, byte((a >> 8) & 0xFF), u16((bx >> 16) & 0xFFFF)))
+    }
+    return c.emit(js_bc.packABx(op, byte(a & 0xFF), u16(bx & 0xFFFF)))
 }
 
 fn (c: mut &Compiler) emitAsBx(op: byte, a: int, sbx: int): int {
-    return c.emit(js_bc.packAsBx(op, byte(a), i32(sbx)))
+    if a > 255 {
+        c.fns[c.curFn].hasWide = true
+        let _w = c.emit(js_bc.packABC(js_bc.OP_WIDE, byte((a >> 8) & 0xFF), byte(0), byte(0)))
+    }
+    return c.emit(js_bc.packAsBx(op, byte(a & 0xFF), i32(sbx)))
 }
 
 fn (c: mut &Compiler) patchJmp(jmpPc: int, tgtPc: int) {
@@ -629,7 +880,7 @@ fn (c: mut &Compiler) addConst(v: js_val.JsVal): int {
     }
     let idx = len(c.fns[fi].consts)
     append(mut &c.fns[fi].consts, v)
-    c.fns[fi].constMap.put(v, u16(idx))
+    c.fns[fi].constMap.put(v, idx)
     return idx
 }
 
@@ -694,17 +945,23 @@ fn (c: mut &Compiler) resolveIdent(h: mut &js_cage.Heap, name: &str): LVal {
         let oli = c.findLocalIn(fi, name)
         if oli >= 0 {
             if !c.fns[fi].locals[oli].captured {
-                if c.fns[fi].envReg < 0 { c.fns[fi].envReg = c.fns[fi].maxReg; c.fns[fi].maxReg += 1; if c.fns[fi].maxReg > c.fns[fi].nextReg { c.fns[fi].nextReg = c.fns[fi].maxReg } }
+                if c.fns[fi].envReg < 0 {
+                    if c.fns[fi].maxReg == 255 { c.fns[fi].maxReg = 256 }
+                    c.fns[fi].envReg = c.fns[fi].maxReg
+                    c.fns[fi].maxReg += 1
+                    if c.fns[fi].maxReg > c.fns[fi].nextReg { c.fns[fi].nextReg = c.fns[fi].maxReg }
+                }
                 let es = c.fns[fi].envSlots
                 c.fns[fi].envSlots = es + 1
                 c.fns[fi].locals[oli].captured = true
                 c.fns[fi].locals[oli].envSlot = es
             }
             c.fns[c.curFn].usesUpvals = true
-            // Intermediate enclosing functions must also forward their callee env!
+            // Intermediate enclosing functions MUST allocate a chaining Env so lexical `depth` stays 100% invariant!
             var mid = c.curFn - 1
             while mid > fi {
                 c.fns[mid].usesUpvals = true
+                c.fns[mid].needsOwnEnv = true
                 mid -= 1
             }
             return LVal{kind: LV_UPVAL, reg: depth, slot: c.fns[fi].locals[oli].envSlot, sym: js_val.NO_SYM}
@@ -810,6 +1067,81 @@ fn (c: mut &Compiler) emitLoadLVal(lv: LVal) {
     }
 }
 
+// Lightweight lexical pre-scan inside a function body to hoist all `var` and `function name()` names
+// into `locals[]` BEFORE parsing any nested functions (ES5 function-level hoisting!).
+fn (c: mut &Compiler) hoistFunctionVars() {
+    let sp = c.pos; let sl = c.line; let st = c.tok; let sprev = c.prevTokKind
+    var braceDepth = 1
+    var inVar = false
+    var expectVarName = false
+    var varParen = 0; var varBrack = 0; var varBrace = 0
+    while c.tok.kind != TK_EOF && braceDepth > 0 {
+        let k = c.tok.kind
+        if k == TK_FUNCTION {
+            let pk = c.prevTokKind
+            let canBeDecl = pk == TK_SEMI || pk == TK_LBRACE || pk == TK_RBRACE || pk == TK_COLON || pk == TK_ELSE || pk == TK_EOF
+            c.nextTok()
+            if canBeDecl && c.tok.kind == TK_IDENT {
+                let nm = c.tokText()
+                let _r = c.declareLocalAt(&nm, 0)
+            }
+            // Skip parameter list `(...)` and nested function body `{...}`
+            while c.tok.kind != TK_LBRACE && c.tok.kind != TK_EOF { c.nextTok() }
+            if c.tok.kind == TK_LBRACE {
+                var sub = 1
+                c.nextTok()
+                while c.tok.kind != TK_EOF && sub > 0 {
+                    if c.tok.kind == TK_LBRACE { sub += 1 }
+                    else if c.tok.kind == TK_RBRACE { sub -= 1 }
+                    c.nextTok()
+                }
+            }
+            continue
+        }
+        if k == TK_LBRACE {
+            braceDepth += 1
+            if inVar { varBrace += 1 }
+            c.nextTok(); continue
+        }
+        if k == TK_RBRACE {
+            braceDepth -= 1
+            if braceDepth == 0 { break }
+            if inVar && varBrace > 0 { varBrace -= 1 }
+            else if inVar && varParen == 0 && varBrack == 0 { inVar = false; expectVarName = false }
+            c.nextTok(); continue
+        }
+        if k == TK_VAR {
+            inVar = true; expectVarName = true
+            varParen = 0; varBrack = 0; varBrace = 0
+            c.nextTok(); continue
+        }
+        if inVar {
+            if expectVarName && k == TK_IDENT {
+                let nm = c.tokText()
+                let _r = c.declareLocalAt(&nm, 0)
+                expectVarName = false
+                c.nextTok(); continue
+            }
+            if k == TK_LPAREN { varParen += 1 }
+            else if k == TK_RPAREN {
+                if varParen > 0 { varParen -= 1 } else { inVar = false; expectVarName = false }
+            } else if k == TK_LBRACK { varBrack += 1 }
+            else if k == TK_RBRACK { if varBrack > 0 { varBrack -= 1 } }
+            else if varParen == 0 && varBrack == 0 && varBrace == 0 {
+                if k == TK_COMMA { expectVarName = true }
+                else if k == TK_SEMI || k == TK_IN { inVar = false; expectVarName = false }
+                else if c.tok.hadNewline && c.prevTokKind != TK_ASSIGN && c.prevTokKind != TK_COMMA &&
+                        c.prevTokKind != TK_PLUS && c.prevTokKind != TK_MINUS && c.prevTokKind != TK_OR &&
+                        c.prevTokKind != TK_AND && c.prevTokKind != TK_QUESTION && c.prevTokKind != TK_COLON {
+                    inVar = false; expectVarName = false
+                }
+            }
+        }
+        c.nextTok()
+    }
+    c.pos = sp; c.line = sl; c.tok = st; c.prevTokKind = sprev
+}
+
 fn (c: mut &Compiler) parseFunctionBody(h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena, name: &str, nameSym: u32, isDecl: bool): u32 {
     c.expect(TK_LPAREN, "'('")
     var params: []str = []
@@ -832,6 +1164,7 @@ fn (c: mut &Compiler) parseFunctionBody(h: mut &js_cage.Heap, icArena: mut &js_b
     for i in 0..len(params) {
         append(mut &c.fns[c.curFn].locals, LocalVar{name: params[i].clone(), reg: 1 + i, depth: 0, captured: false, envSlot: -1})
     }
+    c.hoistFunctionVars()
     // Pre-scan function body for inner `function` / `eval` (reserve envReg below all call windows!)
     // and hoist function-scoped `function name(` & `var name` declarations!
     let bodyPos = c.pos; let bodyLine = c.line; let bodyTok = c.tok; let bodyPrev = c.prevTokKind
@@ -999,10 +1332,28 @@ fn (c: mut &Compiler) parsePrimary(h: mut &js_cage.Heap, icArena: mut &js_bc.IcA
         var propCnt = 0
         while c.tok.kind != TK_RBRACE && c.tok.kind != TK_EOF && !c.hasErr {
             var pName = ""
+            let isIdentKey = c.tok.kind == TK_IDENT
             if c.tok.kind == TK_IDENT || c.tok.kind >= TK_VAR { pName = c.tokText(); c.nextTok() }
             else if c.tok.kind == TK_STR { pName = unescapeJsStr(&c.src, c.tok.start, c.tok.length); c.nextTok() }
             else if c.tok.kind == TK_NUM { pName = c.tokText(); c.nextTok() }
             else { c.fail("expected property key"); break }
+            if isIdentKey && (pName == "get" || pName == "set") && c.tok.kind != TK_COLON {
+                let isSetter = pName == "set"
+                var accName = ""
+                if c.tok.kind == TK_IDENT || c.tok.kind >= TK_VAR { accName = c.tokText(); c.nextTok() }
+                else if c.tok.kind == TK_STR { accName = unescapeJsStr(&c.src, c.tok.start, c.tok.length); c.nextTok() }
+                else if c.tok.kind == TK_NUM { accName = c.tokText(); c.nextTok() }
+                else { c.fail("expected accessor property name"); break }
+                let fnId = c.parseFunctionBody(h, icArena, &accName, js_val.NO_SYM, false)
+                let er = c.fns[c.curFn].envReg
+                let _mc = c.emitABx(js_bc.OP_MAKE_CLOSURE, if er >= 0 { er } else { 255 }, int(fnId))
+                let sym = h.internSym(&accName)
+                let cIdx = c.addConst(js_val.valInt(i32(sym)))
+                let _da = c.emitABx(if isSetter { js_bc.OP_DEF_SETTER } else { js_bc.OP_DEF_GETTER }, objR, cIdx)
+                propCnt += 1
+                if c.tok.kind == TK_COMMA { c.nextTok() } else { break }
+                continue
+            }
             c.expect(TK_COLON, "':'")
             let _v = c.parseAssign(h, icArena)
             let sym = h.internSym(&pName)
@@ -1139,7 +1490,7 @@ fn (c: mut &Compiler) parseMemberAndCall(h: mut &js_cage.Heap, icArena: mut &js_
                 // Elide redundant `LDAR r0` before `LD_THIS_PROP_IC`
                 let fi = c.curFn
                 let cur = len(c.fns[fi].code)
-                if cur > 0 && cur > c.fns[fi].lastJmpTarget && c.fns[fi].code[cur - 1] == js_bc.packABC(js_bc.OP_LDAR, byte(0), byte(0), byte(0)) {
+                if cur > 0 && cur > c.fns[fi].lastJmpTarget && !c.prevIsWide(cur) && c.fns[fi].code[cur - 1] == js_bc.packABC(js_bc.OP_LDAR, byte(0), byte(0), byte(0)) {
                     let _d = pop(mut &c.fns[fi].code)
                 }
                 let ic = c.addIc(sym, js_bc.IC_FLAG_OWN)
@@ -1172,7 +1523,7 @@ fn (c: mut &Compiler) parseMemberAndCall(h: mut &js_cage.Heap, icArena: mut &js_
                 let fi = c.curFn
                 let cur = len(c.fns[fi].code)
                 if cur > 0 && js_bc.opOf(c.fns[fi].code[cur - 1]) == js_bc.OP_LD_GLOBAL_IC {
-                    let _d = pop(mut &c.fns[fi].code)
+                    c.popLastInst()
                     if len(c.fns[fi].ics) > 0 { let _di = pop(mut &c.fns[fi].ics) }
                 }
                 c.fns[fi].hasCalls = true
@@ -1206,7 +1557,7 @@ fn (c: mut &Compiler) parseMemberAndCall(h: mut &js_cage.Heap, icArena: mut &js_
                     let fi = c.curFn
                     let cur = len(c.fns[fi].code)
                     if cur > 0 && js_bc.opOf(c.fns[fi].code[cur - 1]) == js_bc.OP_LD_GLOBAL_IC {
-                        let _d = pop(mut &c.fns[fi].code)
+                        c.popLastInst()
                         if len(c.fns[fi].ics) > 0 { let _di = pop(mut &c.fns[fi].ics) }
                         directId = foundFid
                     }
@@ -1292,7 +1643,7 @@ fn (c: mut &Compiler) parseUnary(h: mut &js_cage.Heap, icArena: mut &js_bc.IcAre
         if lv.kind == LV_LOCAL {
             let fi = c.curFn
             let cur = len(c.fns[fi].code)
-            if cur > 0 && c.fns[fi].code[cur - 1] == js_bc.packABC(js_bc.OP_LDAR, byte(lv.reg), byte(0), byte(0)) {
+            if lv.reg < 256 && cur > 0 && !c.prevIsWide(cur) && c.fns[fi].code[cur - 1] == js_bc.packABC(js_bc.OP_LDAR, byte(lv.reg), byte(0), byte(0)) {
                 let _d = pop(mut &c.fns[fi].code)
             }
             let _p = c.emitABC(if isInc { js_bc.OP_INC_R } else { js_bc.OP_DEC_R }, lv.reg, 0, 0)
@@ -1386,7 +1737,7 @@ fn (c: mut &Compiler) parseBinary(h: mut &js_cage.Heap, icArena: mut &js_bc.IcAr
             let cur = len(c.fns[fi].code)
             let rhsSimple = c.tok.kind == TK_NUM || c.tok.kind == TK_STR || c.tok.kind == TK_TRUE ||
                             c.tok.kind == TK_FALSE || c.tok.kind == TK_NULL || c.tok.kind == TK_IDENT
-            if rhsSimple && cur > 0 && cur > c.fns[fi].lastJmpTarget &&
+            if prevLv.reg < 256 && rhsSimple && cur > 0 && cur > c.fns[fi].lastJmpTarget && !c.prevIsWide(cur) &&
                c.fns[fi].code[cur - 1] == js_bc.packABC(js_bc.OP_LDAR, byte(prevLv.reg), byte(0), byte(0)) {
                 // Only safe if the next token after RHS is not an assignment/inc/dec that could mutate prevLv.reg
                 let sp = c.pos; let sl = c.line; let st = c.tok
@@ -1465,9 +1816,9 @@ fn (c: mut &Compiler) parseAssign(h: mut &js_cage.Heap, icArena: mut &js_bc.IcAr
             if cur > 0 && cur > c.fns[fi].lastJmpTarget {
                 let lo = js_bc.opOf(c.fns[fi].code[cur - 1])
                 if lo == js_bc.OP_LDAR || lo == js_bc.OP_LD_UPVAL || lo == js_bc.OP_LD_ELEM {
-                    let _d = pop(mut &c.fns[fi].code)
+                    c.popLastInst()
                 } else if lo == js_bc.OP_LD_GLOBAL_IC || lo == js_bc.OP_LD_THIS_PROP_IC || lo == js_bc.OP_LD_PROP_IC {
-                    let _d = pop(mut &c.fns[fi].code)
+                    c.popLastInst()
                     if len(c.fns[fi].ics) > 0 { let _di = pop(mut &c.fns[fi].ics) }
                 }
             }
@@ -1510,8 +1861,12 @@ fn (c: mut &Compiler) parseExpr(h: mut &js_cage.Heap, icArena: mut &js_bc.IcAren
 
 // ---------------------------------------------------------------- Statements
 
+fn (c: mut &Compiler) pushLoopLabeled(isSwitch: bool, contPc: int, lbl: &str) {
+    append(mut &c.fns[c.curFn].loops, LoopCtx{label: lbl.clone(), isSwitch: isSwitch, continuePc: contPc, breakJmps: [], continueJmps: []})
+}
+
 fn (c: mut &Compiler) pushLoop(isSwitch: bool, contPc: int) {
-    append(mut &c.fns[c.curFn].loops, LoopCtx{isSwitch: isSwitch, continuePc: contPc, breakJmps: [], continueJmps: []})
+    c.pushLoopLabeled(isSwitch, contPc, "")
 }
 
 fn (c: mut &Compiler) patchLoopContinues(targetPc: int) {
@@ -1560,8 +1915,31 @@ fn (c: mut &Compiler) parseVarDecl(h: mut &js_cage.Heap, icArena: mut &js_bc.IcA
 }
 
 fn (c: mut &Compiler) parseStmt(h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena) {
+    c.parseStmtLabeled(h, icArena, "")
+}
+
+fn (c: mut &Compiler) parseStmtLabeled(h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena, label: &str) {
     let k = c.tok.kind
     if k == TK_SEMI { c.nextTok(); return }
+    // Labeled statement: `ident: stmt` (loops, switches, or labeled blocks!)
+    if k == TK_IDENT {
+        let sp = c.pos; let sl = c.line; let st = c.tok; let sprev = c.prevTokKind
+        let lblName = c.tokText()
+        c.nextTok()
+        if c.tok.kind == TK_COLON {
+            c.nextTok()
+            let nk = c.tok.kind
+            if nk == TK_WHILE || nk == TK_DO || nk == TK_FOR || nk == TK_SWITCH {
+                c.parseStmtLabeled(h, icArena, &lblName)
+            } else {
+                c.pushLoopLabeled(true, -1, &lblName)
+                c.parseStmt(h, icArena)
+                c.popLoopAndPatchBreaks()
+            }
+            return
+        }
+        c.pos = sp; c.line = sl; c.tok = st; c.prevTokKind = sprev
+    }
     if k == TK_LBRACE {
         c.nextTok()
         c.fns[c.curFn].scopeDepth += 1
@@ -1589,6 +1967,7 @@ fn (c: mut &Compiler) parseStmt(h: mut &js_cage.Heap, icArena: mut &js_bc.IcAren
             let _st = c.emitABx(js_bc.OP_ST_GLOBAL_IC, 0, ic)
         } else {
             let r = c.declareLocalAt(&nm, 0)
+            append(mut &c.fns[c.curFn].hoistedLocals, LocalHoist{reg: r, fnId: fnId})
             let _st = c.emitABC(js_bc.OP_STAR, r, 0, 0)
         }
         return
@@ -1637,7 +2016,7 @@ fn (c: mut &Compiler) parseStmt(h: mut &js_cage.Heap, icArena: mut &js_bc.IcAren
         c.freeRegs(rm)
         c.expect(TK_RPAREN, "')'")
         let exitJ = c.emitJmpIfFalse()
-        c.pushLoop(false, loopTop)
+        c.pushLoopLabeled(false, loopTop, label)
         c.parseStmt(h, icArena)
         c.patchLoopContinues(loopTop)
         let _b = c.emitAsBx(js_bc.OP_JMP, 0, loopTop - (c.curPc() + 1))
@@ -1650,7 +2029,7 @@ fn (c: mut &Compiler) parseStmt(h: mut &js_cage.Heap, icArena: mut &js_bc.IcAren
         c.fns[c.curFn].hasLoops = true
         let loopTop = c.curPc()
         c.fns[c.curFn].lastJmpTarget = loopTop
-        c.pushLoop(false, -1)
+        c.pushLoopLabeled(false, -1, label)
         c.parseStmt(h, icArena)
         let condPc = c.curPc()
         c.patchLoopContinues(condPc)
@@ -1722,7 +2101,7 @@ fn (c: mut &Compiler) parseStmt(h: mut &js_cage.Heap, icArena: mut &js_bc.IcAren
             let _le = c.emitABC(js_bc.OP_LD_ELEM, keysR, 0, 0)
             c.emitStoreLVal(lv)
 
-            c.pushLoop(false, -1)
+            c.pushLoopLabeled(false, -1, label)
             c.parseStmt(h, icArena)
             let stepPc = c.curPc()
             c.patchLoopContinues(stepPc)
@@ -1766,7 +2145,7 @@ fn (c: mut &Compiler) parseStmt(h: mut &js_cage.Heap, icArena: mut &js_bc.IcAren
         }
         c.expect(TK_RPAREN, "')'")
         let bodyPc = c.curPc()
-        c.pushLoop(false, -1)
+        c.pushLoopLabeled(false, -1, label)
         c.parseStmt(h, icArena)
         let stepPc = c.curPc()
         c.patchLoopContinues(stepPc)
@@ -1780,7 +2159,7 @@ fn (c: mut &Compiler) parseStmt(h: mut &js_cage.Heap, icArena: mut &js_bc.IcAren
         var fused = false
         let fi = c.curFn
         let stepLen = len(c.fns[fi].code) - stepPc
-        if exitJ == condPc + 1 && stepPc - bodyPc <= 250 {
+        if !c.fns[fi].hasWide && exitJ == condPc + 1 && stepPc - bodyPc <= 250 {
             let c0 = c.fns[fi].code[condPc]
             let c1 = c.fns[fi].code[condPc + 1]
             if js_bc.opOf(c0) == js_bc.OP_LDAR && js_bc.opOf(c1) == js_bc.OP_JMP_LT_R {
@@ -1815,7 +2194,7 @@ fn (c: mut &Compiler) parseStmt(h: mut &js_cage.Heap, icArena: mut &js_bc.IcAren
         let _sd = c.emitABC(js_bc.OP_STAR, discR, 0, 0)
         c.expect(TK_RPAREN, "')'")
         c.expect(TK_LBRACE, "'{'")
-        c.pushLoop(true, -1)
+        c.pushLoopLabeled(true, -1, label)
         var prevMiss = -1
         var prevFall = -1
         var defJmp = -1
@@ -1853,18 +2232,38 @@ fn (c: mut &Compiler) parseStmt(h: mut &js_cage.Heap, icArena: mut &js_bc.IcAren
         return
     }
     if k == TK_BREAK {
-        c.nextTok(); c.consumeSemi()
+        c.nextTok()
+        var tgtLbl = ""
+        if c.tok.kind == TK_IDENT && !c.tok.hadNewline {
+            tgtLbl = c.tokText()
+            c.nextTok()
+        }
+        c.consumeSemi()
         let fi = c.curFn
-        if len(c.fns[fi].loops) == 0 { c.fail("break outside loop/switch"); return }
+        var li = len(c.fns[fi].loops) - 1
+        if len(tgtLbl) > 0 {
+            while li >= 0 && c.fns[fi].loops[li].label != tgtLbl { li -= 1 }
+        }
+        if li < 0 { c.fail("break outside loop/switch"); return }
         let j = c.emitAsBx(js_bc.OP_JMP, 0, 0)
-        append(mut &c.fns[fi].loops[len(c.fns[fi].loops) - 1].breakJmps, j)
+        append(mut &c.fns[fi].loops[li].breakJmps, j)
         return
     }
     if k == TK_CONTINUE {
-        c.nextTok(); c.consumeSemi()
+        c.nextTok()
+        var tgtLbl = ""
+        if c.tok.kind == TK_IDENT && !c.tok.hadNewline {
+            tgtLbl = c.tokText()
+            c.nextTok()
+        }
+        c.consumeSemi()
         let fi = c.curFn
         var li = len(c.fns[fi].loops) - 1
-        while li >= 0 && c.fns[fi].loops[li].isSwitch { li -= 1 }
+        if len(tgtLbl) > 0 {
+            while li >= 0 && (c.fns[fi].loops[li].isSwitch || c.fns[fi].loops[li].label != tgtLbl) { li -= 1 }
+        } else {
+            while li >= 0 && c.fns[fi].loops[li].isSwitch { li -= 1 }
+        }
         if li < 0 { c.fail("continue outside loop"); return }
         let j = c.emitAsBx(js_bc.OP_JMP, 0, 0)
         append(mut &c.fns[fi].loops[li].continueJmps, j)
@@ -1982,9 +2381,9 @@ pub fn compileEval(src: &str, callerEnvNames: &[]str, h: mut &js_cage.Heap, icAr
             isScript: false, isStrict: false, code: [], consts: [],
             constMap: newFastMap(), ics: [], excTable: [], locals: fakeLocals,
             scopeDepth: 0, nextReg: 1, maxReg: 1, maxCallWindow: 1,
-            envReg: 0, envSlots: len(callerEnvNames), argsReg: -1, usesUpvals: false, hasDirectEval: false,
-            hasCalls: false, hasLoops: false, hasThrows: false,
-            thisPropCount: 0, loops: [], lastJmpTarget: -1, lastCmpPc: -1
+            envReg: 0, envSlots: len(callerEnvNames), argsReg: -1, usesUpvals: false, needsOwnEnv: false, hasDirectEval: false,
+            hasCalls: false, hasLoops: false, hasThrows: false, hasWide: false,
+            thisPropCount: 0, loops: [], hoistedLocals: [], lastJmpTarget: -1, lastCmpPc: -1
         })
         c.curFn = 0
     }

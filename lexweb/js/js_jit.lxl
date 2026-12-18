@@ -38,7 +38,7 @@ const PROT_EXEC: int      = 4
 const MAP_PRIV_ANON: int  = 34
 
 pub const JIT_ARENA_SIZE: int   = 64 * 1024 * 1024 // 64 MiB Two-Cursor Hot/Cold Arena (MAP_NORESERVE)
-pub const FN_TABLE_SLOTS: int   = 8192
+pub const FN_TABLE_SLOTS: int   = 65536
 pub const FN_TABLE_BYTES: int   = FN_TABLE_SLOTS * 16
 
 // Slow-path bridge operation IDs
@@ -90,6 +90,7 @@ const SLOW_NEW_REGEXP: int   = 45
 const SLOW_EVAL: int         = 46
 const SLOW_RECOMPILE: int    = 47
 const SLOW_LD_ARGUMENTS: int = 48
+const SLOW_DEF_ACCESSOR: int = 49
 
 // TypeCtx abstract types
 const TY_UNK: byte   = 0
@@ -515,8 +516,7 @@ fn emitExcCheckAfterCall(
     isInline: bool,
     inlineRetPatches: mut &[]int
 ) {
-    if len(f.excTable) == 0 { return }
-    let ei = findCatchRange(f, pc)
+    let ei = if len(f.excTable) > 0 { findCatchRange(f, pc) } else { -1 }
     hb.movImm64(x64_v3.R10, js_val.intBitsToU64(jit.excFlagAddr))
     hb.cmpMem32Imm(x64_v3.R10, 0, 0)
     let pExc = hb.jccRel32(x64_v3.CC_NE)
@@ -599,6 +599,7 @@ fn emitBytecodeStream(
     var pcToHot = array(codeLen + 1, 0)
     var bcPatches: []PatchRef = withCapacity(16)
     var ctx = newTypeCtx()
+    var wideA = 0; var wideB = 0; var wideC = 0; var wideBx = 0
 
     for pc in 0..codeLen {
         if isTarget[pc] {
@@ -608,11 +609,19 @@ fn emitBytecodeStream(
         pcToHot[pc] = hb.pos()
         let w = f.code[pc]
         let op = js_bc.opOf(w)
-        let a = js_bc.regA(w)
-        let b = js_bc.regB(w)
-        let c = js_bc.regC(w)
-        let bx = js_bc.immBx(w)
+        if op == js_bc.OP_WIDE {
+            wideA = js_bc.regA(w) << 8
+            wideB = js_bc.regB(w) << 8
+            wideC = js_bc.regC(w) << 8
+            wideBx = js_bc.immBx(w) << 16
+            continue
+        }
+        let a = wideA | js_bc.regA(w)
+        let b = wideB | js_bc.regB(w)
+        let c = wideC | js_bc.regC(w)
+        let bx = wideBx | js_bc.immBx(w)
         let sbx = js_bc.immSBx(w)
+        wideA = 0; wideB = 0; wideC = 0; wideBx = 0
 
         // ---- Data Moves ----
         if op == js_bc.OP_NOP { continue }
@@ -2310,6 +2319,13 @@ fn emitBytecodeStream(
             append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumePos})
             continue
         }
+        if op == js_bc.OP_DEF_GETTER || op == js_bc.OP_DEF_SETTER {
+            let isSet = if op == js_bc.OP_DEF_SETTER { 1 } else { 0 }
+            hb.movLoad64(x64_v3.RDX, x64_v3.RBX, a * 8)
+            hb.movImm32(x64_v3.RCX, (bx << 1) | isSet)
+            emitBridgeCall(hb, jit.bridgeAddr, SLOW_DEF_ACCESSOR, fnId)
+            continue
+        }
         if op == js_bc.OP_LD_ARGUMENTS {
             hb.movImm32(x64_v3.RDX, 0); hb.movImm32(x64_v3.RCX, 0)
             emitBridgeCall(hb, jit.bridgeAddr, SLOW_LD_ARGUMENTS, fnId)
@@ -2448,7 +2464,9 @@ fn jitSlowBridge(op: int, fnId: int, arg1: int, arg2: int, accBits: int, rbxAddr
     let a1 = js_val.intBitsToU64(arg1)
     let a2 = js_val.intBitsToU64(arg2)
     let baseSlot = (rbxAddr - vm.vmStackAddr) >> 3
-    vm.setLiveTop(baseSlot + 128)
+    let fnFrame = if fnId >= 0 && fnId < len(vm.functions) { int(vm.functions[fnId].frameSize) + 16 } else { 128 }
+    let liveAdd = if fnFrame > 128 { fnFrame } else { 128 }
+    vm.setLiveTop(baseSlot + liveAdd)
     vm.h.tempPins[0] = acc
 
     var res: js_val.JsVal = js_val.JS_UNDEF
@@ -2485,7 +2503,9 @@ fn jitSlowBridge(op: int, fnId: int, arg1: int, arg2: int, accBits: int, rbxAddr
     else if op == SLOW_LD_PROP {
         let icBase = vm.functions[fnId].icBaseOff
         let stBefore = vm.ics.getState(icBase, arg1)
+        putActiveJit(jit)
         res = vm.icLoadProp(a2, icBase, arg1)
+        jit = takeActiveJit()
         let stAfter = vm.ics.getState(icBase, arg1)
         let flAfter = vm.ics.getFlags(icBase, arg1)
         let maxRec = if len(vm.functions[fnId].code) > 256 { byte(4) } else { byte(8) }
@@ -2499,7 +2519,9 @@ fn jitSlowBridge(op: int, fnId: int, arg1: int, arg2: int, accBits: int, rbxAddr
     else if op == SLOW_ST_PROP {
         let icBase = vm.functions[fnId].icBaseOff
         let stBefore = vm.ics.getState(icBase, arg1)
+        putActiveJit(jit)
         vm.icStoreProp(a2, icBase, arg1, acc)
+        jit = takeActiveJit()
         res = vm.h.tempPins[0]
         let stAfter = vm.ics.getState(icBase, arg1)
         let flAfter = vm.ics.getFlags(icBase, arg1)
@@ -2512,8 +2534,17 @@ fn jitSlowBridge(op: int, fnId: int, arg1: int, arg2: int, accBits: int, rbxAddr
     }
     else if op == SLOW_LD_GLOBAL { res = vm.icLoadGlobal(vm.functions[fnId].icBaseOff, arg1) }
     else if op == SLOW_ST_GLOBAL { vm.icStoreGlobal(vm.functions[fnId].icBaseOff, arg1, acc); res = vm.h.tempPins[0] }
-    else if op == SLOW_LD_ELEM { res = vm.loadElem(a1, a2) }
-    else if op == SLOW_ST_ELEM { vm.storeElem(a1, a2, acc); res = vm.h.tempPins[0] }
+    else if op == SLOW_LD_ELEM {
+        putActiveJit(jit)
+        res = vm.loadElem(a1, a2)
+        jit = takeActiveJit()
+    }
+    else if op == SLOW_ST_ELEM {
+        putActiveJit(jit)
+        vm.storeElem(a1, a2, acc)
+        jit = takeActiveJit()
+        res = vm.h.tempPins[0]
+    }
     else if op == SLOW_DEL_PROP {
         if js_val.isObj(a2) { res = js_val.valBool(vm.h.deleteProp(js_val.asObjOff(a2), vm.ics.getKeySym(vm.functions[fnId].icBaseOff, arg1))) }
         else { res = js_val.JS_TRUE }
@@ -2551,6 +2582,13 @@ fn jitSlowBridge(op: int, fnId: int, arg1: int, arg2: int, accBits: int, rbxAddr
         let depth = arg2 >> 16; let slot = arg2 & 0xFFFF
         if js_val.isObj(a1) { vm.h.envSet(js_val.asObjOff(a1), depth, slot, acc) }
         res = acc
+    }
+    else if op == SLOW_DEF_ACCESSOR {
+        let cIdx = arg2 >> 1
+        let isSet = (arg2 & 1) != 0
+        let sym = u32(js_val.asInt(vm.functions[fnId].consts[cIdx]))
+        vm.defineAccessor(a1, sym, acc, isSet)
+        res = vm.h.tempPins[0]
     }
     else if op == SLOW_LD_ARGUMENTS {
         let acVal = vm.stkGet(baseSlot - 2)
@@ -2727,9 +2765,11 @@ fn jitSlowBridge(op: int, fnId: int, arg1: int, arg2: int, accBits: int, rbxAddr
                         }
                     } else if mSid == js_cage.SCHEMA_NATIVE_FN {
                         let natId = vm.h.cellAuxRaw(mOff)
-                        vm.ics.setShape(icBase, icIdx, st, rSid)
-                        vm.ics.setSlot(icBase, icIdx, st, u16(0x8000) | u16(natId))
-                        vm.ics.setStateFlags(icBase, icIdx, u16(st + 1), fl)
+                        if natId != js_vm.NAT_BOUND_CALL {
+                            vm.ics.setShape(icBase, icIdx, st, rSid)
+                            vm.ics.setSlot(icBase, icIdx, st, u16(0x8000) | u16(natId))
+                            vm.ics.setStateFlags(icBase, icIdx, u16(st + 1), fl)
+                        }
                     }
                 }
             }
@@ -2757,6 +2797,10 @@ fn jitSlowBridge(op: int, fnId: int, arg1: int, arg2: int, accBits: int, rbxAddr
                 res = vm.runTier0Hooked(targetFn, baseSlot, tier1DispatchFromTier0)
                 jit = takeActiveJit()
             }
+        } else if !js_val.isObj(mVal) {
+            vm.hasException = true
+            vm.excVal = vm.h.newStr("TypeError: ." + vm.h.symName(sym) + " is not a function (in " + vm.functions[fnId].name + ")")
+            res = js_val.JS_UNDEF
         } else {
             putActiveJit(jit)
             res = vm.invokeValPub(mVal, baseSlot, argc, false)
