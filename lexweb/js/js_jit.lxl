@@ -252,6 +252,7 @@ pub type JitCache = record {
     pub fnHits: []u16
     pub fnRecompiles: []byte
     pub fnObjCache: []u64
+    pub fnUpvalTable: []u64
     pub fnObjSlots: []u16
     pub fnCacheGcGen: int
     pub fnCtx: []u64
@@ -278,9 +279,10 @@ pub fn newJitCache(): JitCache {
         fnHits: [],
         fnRecompiles: [],
         fnObjCache: array(FN_OBJ_CACHE_SIZE * 4, u64(0)),
+        fnUpvalTable: array(FN_OBJ_CACHE_SIZE * 2, u64(0)),
         fnObjSlots: [],
         fnCacheGcGen: -1,
-        fnCtx: array(40, u64(0)),
+        fnCtx: array(64, u64(0)),
         fnBailBuf: array(FN_BAIL_MAX_FRAMES * 4, u64(0)),
         shapeEpoch: u32(1),
         totalMappedBytes: 0,
@@ -2903,11 +2905,13 @@ pub fn (c: mut &JitCache) runLoop(
 const FCTX_OUTER_CLOSURE: int = 120
 const FCTX_UPVAL_FLAT_PTR: int = 128
 const FCTX_UPVAL_FLAT_LEN: int = 136
-const FCTX_ARR_BASE: int = 144
-const FN_ARR_SLOTS: int = 4
-const FCTX_CHAR_CODE_AT_FN: int = 240
-const FCTX_STR_BASE: int = 248
+const FCTX_FN_UV_PTR: int = 144
+const FCTX_MEGA_PTR: int = 152
+const FCTX_CHAR_CODE_AT_FN: int = 160
+const FCTX_STR_BASE: int = 168
 const FN_STR_SLOTS: int = 2
+const FCTX_ARR_BASE: int = 216
+const FN_ARR_SLOTS: int = 8
 
 fn isFnSupportedOp(op: byte): bool {
     return op == js_value.OP_NOP || op == js_value.OP_MOV || op == js_value.OP_LOAD_INT ||
@@ -3040,23 +3044,31 @@ pub fn (c: mut &JitCache) registerClosureObj(h: &js_value.JsHeap, fnIdx: int, ca
     c.fnObjCache[off] = expectedVal
     c.fnObjCache[off + 1] = f.innerAddr
     c.fnObjCache[off + 2] = u64(f.pCount & 0xFFFF) | (u64(f.rCount & 0xFFFF) << 16) | (u64(f.flags) << 32) | (u64(f.protoIdx & u32(0xFFFF)) << 48)
-    // Pack up to 4 closure upvalue indices (16-bit each, 0xFFFF sentinel) into fnObjCache[off + 3]
-    var uvPack = u64(0xFFFF) | (u64(0xFFFF) << 16) | (u64(0xFFFF) << 32) | (u64(0xFFFF) << 48)
+    // Pack up to 8 closure upvalue indices (16-bit each, 0xFFFF sentinel) into fnUpvalTable[slot*2 .. slot*2+1]
+    var uvPack0 = u64(0xFFFF) | (u64(0xFFFF) << 16) | (u64(0xFFFF) << 32) | (u64(0xFFFF) << 48)
+    var uvPack1 = uvPack0
     let oi = int(calObjIdx)
     if oi < len(h.objects) && h.objects[oi].kind == js_value.OBJ_CLOSURE {
         let aux = int(h.objects[oi].auxIdx)
         if aux < len(h.closures) {
             let uvs = &h.closures[aux].upvals
-            let nu = if len(uvs) < 4 { len(uvs) } else { 4 }
+            let nu = if len(uvs) < 8 { len(uvs) } else { 8 }
             for ui in 0..nu {
                 if uvs[ui] < u32(0xFFFF) {
-                    let sh = ui * 16
-                    uvPack = (uvPack & ~(u64(0xFFFF) << sh)) | (u64(uvs[ui]) << sh)
+                    if ui < 4 {
+                        let sh = ui * 16
+                        uvPack0 = (uvPack0 & ~(u64(0xFFFF) << sh)) | (u64(uvs[ui]) << sh)
+                    } else {
+                        let sh = (ui - 4) * 16
+                        uvPack1 = (uvPack1 & ~(u64(0xFFFF) << sh)) | (u64(uvs[ui]) << sh)
+                    }
                 }
             }
         }
     }
-    c.fnObjCache[off + 3] = uvPack
+    c.fnObjCache[off + 3] = uvPack0
+    c.fnUpvalTable[slot * 2] = uvPack0
+    c.fnUpvalTable[slot * 2 + 1] = uvPack1
     c.fnCacheGcGen = h.minorGcRuns + h.majorGcRuns
 }
 
@@ -3716,6 +3728,40 @@ pub fn (c: mut &JitCache) compileFunc(h: &js_value.JsHeap, protoIdx: int, global
                         fb.a.store(8, regMem(aReg), x64.RAX)
                         if aReg < rCount { bbInt[aReg] = false; if aReg == bReg { bbShape[aReg] = u16(0) } else { bbShape[aReg] = u16(0) } }
                         emitted = true
+                    } else if ic.extIdx == js_value.IC_EXT_MEGA && ic.propId != js_value.NO_IDX {
+                        // O(1) inline megamorphic cache lookup in megaCacheFlat[1024]
+                        let propHash = int((ic.propId *% u32(2246822519)) & u32(0xFFFFFFFF))
+                        fb.a.load(8, x64.RAX, regMem(bReg))
+                        fb.a.movRI(x64.R9, I64_PREFIX_OBJ)
+                        fb.a.movRR(8, x64.RDX, x64.RAX); fb.a.alu(x64.XOR, 8, x64.RDX, x64.R9)
+                        fb.a.shiftI(x64.SHR, 8, x64.RDX, 32); fb.a.jcc(x64.CC_NE, bail)
+                        fb.a.movRR(4, x64.RAX, x64.RAX)
+                        fb.a.aluRM(x64.CMP, 8, x64.RAX, x64.mem(x64.R13, FCTX_OBJ_META_LEN)); fb.a.jcc(x64.CC_AE, bail)
+                        fb.a.shiftI(x64.SHL, 8, x64.RAX, 4)
+                        fb.a.load(8, x64.RCX, x64.memx(x64.R14, x64.RAX, 1, 0))
+                        fb.a.movRR(4, x64.RDX, x64.RCX); fb.a.shiftI(x64.SHR, 4, x64.RDX, 16) // edx = sid (16-bit)
+                        fb.a.shiftI(x64.SHR, 8, x64.RCX, 32)                                  // rcx = propOff
+                        // hash = ((sid * 2654435761) ^ propHash) & 1023
+                        fb.a.movRR(4, x64.R8, x64.RDX)
+                        fb.a.movRI(x64.R9, 2654435761)
+                        fb.a.imul(4, x64.R8, x64.R9)
+                        fb.a.movRI(x64.R9, propHash)
+                        fb.a.alu(x64.XOR, 4, x64.R8, x64.R9)
+                        fb.a.aluI(x64.AND, 4, x64.R8, 1023)
+                        fb.a.load(8, x64.R9, x64.mem(x64.R13, FCTX_MEGA_PTR))
+                        fb.a.load(8, x64.RAX, x64.memx(x64.R9, x64.R8, 8, 0)) // entry = sid | slot<<16 | propId<<32
+                        // Check low 16 bits == sid AND high 32 bits == propId
+                        fb.a.movRR(4, x64.R8, x64.RAX); fb.a.aluI(x64.AND, 4, x64.R8, 0xFFFF)
+                        fb.a.alu(x64.CMP, 4, x64.R8, x64.RDX); fb.a.jcc(x64.CC_NE, bail)
+                        fb.a.movRR(8, x64.R8, x64.RAX); fb.a.shiftI(x64.SHR, 8, x64.R8, 32)
+                        fb.a.aluI(x64.CMP, 4, x64.R8, int(ic.propId)); fb.a.jcc(x64.CC_NE, bail)
+                        fb.a.shiftI(x64.SHR, 4, x64.RAX, 16) // eax = slotIdx
+                        fb.a.alu(x64.ADD, 8, x64.RCX, x64.RAX)
+                        fb.a.load(8, x64.RAX, x64.memx(x64.R12, x64.RCX, 8, 0))
+                        fb.a.movRI(x64.RDX, I64_JS_HOLE); fb.a.alu(x64.CMP, 8, x64.RAX, x64.RDX); fb.a.jcc(x64.CC_E, bail)
+                        fb.a.store(8, regMem(aReg), x64.RAX)
+                        if aReg < rCount { bbInt[aReg] = false; bbShape[aReg] = u16(0) }
+                        emitted = true
                     } else if ic.extIdx >= i32(0) && h.polyIcs[int(ic.extIdx)].kind == js_value.POLY_KIND_PROTO && h.polyIcs[int(ic.extIdx)].epoch == h.protoEpoch {
                         let pi = &h.polyIcs[int(ic.extIdx)]
                         fb.usesProtoIc = true
@@ -3812,19 +3858,26 @@ pub fn (c: mut &JitCache) compileFunc(h: &js_value.JsHeap, protoIdx: int, global
             js_value.OP_GET_UPVAL {
                 let bx = int((inst >> 16) & u32(0xFFFF))
                 let bail = fb.bailLabel(pc, 0)
-                if bx < 4 {
-                    // Lookup current closure's upval pack in fnObjCache[(calObjIdx & 1023)*4 + 3]
+                if bx < 8 {
                     fb.a.load(4, x64.RAX, x64.mem(x64.RSP, 0))
                     fb.a.movRR(4, x64.RCX, x64.RAX)
                     fb.a.aluI(x64.AND, 4, x64.RCX, int(FN_OBJ_CACHE_MASK))
+                    fb.a.movRR(4, x64.R10, x64.RCX) // r10 = slot
                     fb.a.shiftI(x64.SHL, 4, x64.RCX, 5)
                     fb.a.load(8, x64.RDX, x64.mem(x64.R13, FCTX_FN_CACHE_PTR))
                     fb.a.movRI(x64.R9, I64_PREFIX_OBJ)
                     fb.a.alu(x64.OR, 8, x64.RAX, x64.R9)
                     fb.a.aluRM(x64.CMP, 8, x64.RAX, x64.memx(x64.RDX, x64.RCX, 1, 0))
                     fb.a.jcc(x64.CC_NE, bail)
-                    fb.a.load(8, x64.R8, x64.memx(x64.RDX, x64.RCX, 1, 24))
-                    if bx > 0 { fb.a.shiftI(x64.SHR, 8, x64.R8, bx * 16) }
+                    if bx < 4 {
+                        fb.a.load(8, x64.R8, x64.memx(x64.RDX, x64.RCX, 1, 24))
+                        if bx > 0 { fb.a.shiftI(x64.SHR, 8, x64.R8, bx * 16) }
+                    } else {
+                        fb.a.shiftI(x64.SHL, 4, x64.R10, 4)
+                        fb.a.load(8, x64.R9, x64.mem(x64.R13, FCTX_FN_UV_PTR))
+                        fb.a.load(8, x64.R8, x64.memx(x64.R9, x64.R10, 1, 8))
+                        if bx > 4 { fb.a.shiftI(x64.SHR, 8, x64.R8, (bx - 4) * 16) }
+                    }
                     fb.a.aluI(x64.AND, 4, x64.R8, 0xFFFF)
                     fb.a.aluI(x64.CMP, 4, x64.R8, 0xFFFF); fb.a.jcc(x64.CC_E, bail)
                     fb.a.aluRM(x64.CMP, 8, x64.R8, x64.mem(x64.R13, FCTX_UPVAL_FLAT_LEN)); fb.a.jcc(x64.CC_AE, bail)
@@ -3848,18 +3901,26 @@ pub fn (c: mut &JitCache) compileFunc(h: &js_value.JsHeap, protoIdx: int, global
             js_value.OP_SET_UPVAL {
                 let bx = int((inst >> 16) & u32(0xFFFF))
                 let bail = fb.bailLabel(pc, 0)
-                if bx < 4 {
+                if bx < 8 {
                     fb.a.load(4, x64.RAX, x64.mem(x64.RSP, 0))
                     fb.a.movRR(4, x64.RCX, x64.RAX)
                     fb.a.aluI(x64.AND, 4, x64.RCX, int(FN_OBJ_CACHE_MASK))
+                    fb.a.movRR(4, x64.R10, x64.RCX)
                     fb.a.shiftI(x64.SHL, 4, x64.RCX, 5)
                     fb.a.load(8, x64.RDX, x64.mem(x64.R13, FCTX_FN_CACHE_PTR))
                     fb.a.movRI(x64.R9, I64_PREFIX_OBJ)
                     fb.a.alu(x64.OR, 8, x64.RAX, x64.R9)
                     fb.a.aluRM(x64.CMP, 8, x64.RAX, x64.memx(x64.RDX, x64.RCX, 1, 0))
                     fb.a.jcc(x64.CC_NE, bail)
-                    fb.a.load(8, x64.R8, x64.memx(x64.RDX, x64.RCX, 1, 24))
-                    if bx > 0 { fb.a.shiftI(x64.SHR, 8, x64.R8, bx * 16) }
+                    if bx < 4 {
+                        fb.a.load(8, x64.R8, x64.memx(x64.RDX, x64.RCX, 1, 24))
+                        if bx > 0 { fb.a.shiftI(x64.SHR, 8, x64.R8, bx * 16) }
+                    } else {
+                        fb.a.shiftI(x64.SHL, 4, x64.R10, 4)
+                        fb.a.load(8, x64.R9, x64.mem(x64.R13, FCTX_FN_UV_PTR))
+                        fb.a.load(8, x64.R8, x64.memx(x64.R9, x64.R10, 1, 8))
+                        if bx > 4 { fb.a.shiftI(x64.SHR, 8, x64.R8, (bx - 4) * 16) }
+                    }
                     fb.a.aluI(x64.AND, 4, x64.R8, 0xFFFF)
                     fb.a.aluI(x64.CMP, 4, x64.R8, 0xFFFF); fb.a.jcc(x64.CC_E, bail)
                     fb.a.aluRM(x64.CMP, 8, x64.R8, x64.mem(x64.R13, FCTX_UPVAL_FLAT_LEN)); fb.a.jcc(x64.CC_AE, bail)
@@ -4234,7 +4295,10 @@ pub fn (c: mut &JitCache) runFunc(
     c.fnCtx[15] = u64(calObjIdx)
     c.fnCtx[16] = if len(h.upvalFlat) > 0 { u64(ptrAddrU64(&h.upvalFlat)) } else { u64(0) }
     c.fnCtx[17] = u64(len(h.upvalues))
-    // Pin up to 4 dense OBJ_ARRAYs & 2 flat ASCII strings ONLY when needed (zero cost on leaf functions!)
+    c.fnCtx[18] = u64(ptrAddrU64(&c.fnUpvalTable))
+    c.fnCtx[19] = u64(ptrAddrU64(&h.megaCacheFlat))
+    c.fnCtx[20] = charCodeAtVal
+    // Pin up to 8 dense OBJ_ARRAYs (globalArrIc, direct args, 2D rows <= 4, 1-hop props) & 2 flat ASCII strings
     let needArr = c.funcs[fnIdx].usesArrScan
     let needStr = c.funcs[fnIdx].usesStrScan
     var arrSlot = 0
@@ -4247,7 +4311,7 @@ pub fn (c: mut &JitCache) runFunc(
             if (gv & js_value.TAG_MASK) == js_value.PREFIX_OBJ {
                 let oi = int(gv & js_value.U32_MASK)
                 if oi < len(h.objects) && h.objects[oi].kind == js_value.OBJ_ARRAY && (h.objects[oi].flags & (js_value.OBJ_FLAG_FROZEN | js_value.OBJ_FLAG_HAS_DESC)) == byte(0) && len(h.objects[oi].elements) > 0 {
-                    let bOff = 18 + arrSlot * 3
+                    let bOff = 27 + arrSlot * 3
                     c.fnCtx[bOff] = gv
                     c.fnCtx[bOff + 1] = u64(ptrAddrU64(&h.objects[oi].elements))
                     c.fnCtx[bOff + 2] = u64(len(h.objects[oi].elements))
@@ -4261,7 +4325,7 @@ pub fn (c: mut &JitCache) runFunc(
             if (gv & js_value.TAG_MASK) == js_value.PREFIX_OBJ {
                 let oi = int(gv & js_value.U32_MASK)
                 if oi < len(h.objects) && h.objects[oi].kind == js_value.OBJ_ARRAY && (h.objects[oi].flags & (js_value.OBJ_FLAG_FROZEN | js_value.OBJ_FLAG_HAS_DESC)) == byte(0) && len(h.objects[oi].elements) > 0 {
-                    let bOff = 18 + arrSlot * 3
+                    let bOff = 27 + arrSlot * 3
                     c.fnCtx[bOff] = gv
                     c.fnCtx[bOff + 1] = u64(ptrAddrU64(&h.objects[oi].elements))
                     c.fnCtx[bOff + 2] = u64(len(h.objects[oi].elements))
@@ -4280,11 +4344,28 @@ pub fn (c: mut &JitCache) runFunc(
                 if oi < len(h.objects) {
                     let ok = h.objects[oi].kind
                     if arrSlot < FN_ARR_SLOTS && ok == js_value.OBJ_ARRAY && (h.objects[oi].flags & (js_value.OBJ_FLAG_FROZEN | js_value.OBJ_FLAG_HAS_DESC)) == byte(0) && len(h.objects[oi].elements) > 0 {
-                        let bOff = 18 + arrSlot * 3
+                        let bOff = 27 + arrSlot * 3
                         c.fnCtx[bOff] = rv
                         c.fnCtx[bOff + 1] = u64(ptrAddrU64(&h.objects[oi].elements))
                         c.fnCtx[bOff + 2] = u64(len(h.objects[oi].elements))
                         arrSlot += 1
+                        // 1-hop 2D-array row pinning (e.g. crypto-aes 4xNb state matrix s[0..3])
+                        let elN = len(h.objects[oi].elements)
+                        if elN <= 4 && arrSlot + elN <= FN_ARR_SLOTS {
+                            for ei in 0..elN {
+                                let ev = h.objects[oi].elements[ei]
+                                if (ev & js_value.TAG_MASK) == js_value.PREFIX_OBJ {
+                                    let eoi = int(ev & js_value.U32_MASK)
+                                    if eoi < len(h.objects) && h.objects[eoi].kind == js_value.OBJ_ARRAY && (h.objects[eoi].flags & (js_value.OBJ_FLAG_FROZEN | js_value.OBJ_FLAG_HAS_DESC)) == byte(0) && len(h.objects[eoi].elements) > 0 {
+                                        let rOff = 27 + arrSlot * 3
+                                        c.fnCtx[rOff] = ev
+                                        c.fnCtx[rOff + 1] = u64(ptrAddrU64(&h.objects[eoi].elements))
+                                        c.fnCtx[rOff + 2] = u64(len(h.objects[eoi].elements))
+                                        arrSlot += 1
+                                    }
+                                }
+                            }
+                        }
                     } else if arrSlot < FN_ARR_SLOTS && ok == js_value.OBJ_PLAIN {
                         let sLen = int(h.objects[oi].slotLen)
                         let limS = if sLen < 8 { sLen } else { 8 }
@@ -4295,7 +4376,7 @@ pub fn (c: mut &JitCache) runFunc(
                             if (pv & js_value.TAG_MASK) == js_value.PREFIX_OBJ {
                                 let poi = int(pv & js_value.U32_MASK)
                                 if poi < len(h.objects) && h.objects[poi].kind == js_value.OBJ_ARRAY && (h.objects[poi].flags & (js_value.OBJ_FLAG_FROZEN | js_value.OBJ_FLAG_HAS_DESC)) == byte(0) && len(h.objects[poi].elements) > 0 {
-                                    let bOff = 18 + arrSlot * 3
+                                    let bOff = 27 + arrSlot * 3
                                     c.fnCtx[bOff] = pv
                                     c.fnCtx[bOff + 1] = u64(ptrAddrU64(&h.objects[poi].elements))
                                     c.fnCtx[bOff + 2] = u64(len(h.objects[poi].elements))
@@ -4310,7 +4391,7 @@ pub fn (c: mut &JitCache) runFunc(
                 if si < len(h.strings) {
                     let s = h.strings[si]
                     if s.roBufId == u16(0) && (s.flags & js_value.STR_FLAG_ASCII) != u16(0) && (s.flags & js_value.STR_FLAG_ROPE) == u16(0) && len(h.mutStrPool) > 0 {
-                        let sOff = 31 + strSlot * 3
+                        let sOff = 21 + strSlot * 3
                         c.fnCtx[sOff] = rv
                         c.fnCtx[sOff + 1] = u64(js_value.bytesDataAddr(&h.mutStrPool) + int(s.off))
                         c.fnCtx[sOff + 2] = u64(s.len)
@@ -4319,12 +4400,12 @@ pub fn (c: mut &JitCache) runFunc(
                 }
             }
         }
-        // Also scan closure's first 4 upvalues for flat ASCII strings (e.g. module/IIFE parser input `jSrc`)
+        // Also scan closure's first 8 upvalues for flat ASCII strings (e.g. module/IIFE parser input `jSrc`)
         if needStr && strSlot < FN_STR_SLOTS && int(calObjIdx) < len(h.objects) && h.objects[int(calObjIdx)].kind == js_value.OBJ_CLOSURE {
             let cAux = int(h.objects[int(calObjIdx)].auxIdx)
             if cAux < len(h.closures) {
                 let uvs = &h.closures[cAux].upvals
-                let nu = if len(uvs) < 4 { len(uvs) } else { 4 }
+                let nu = if len(uvs) < 8 { len(uvs) } else { 8 }
                 for ui in 0..nu {
                     if strSlot >= FN_STR_SLOTS { break }
                     let uvIdx = int(uvs[ui])
@@ -4336,7 +4417,7 @@ pub fn (c: mut &JitCache) runFunc(
                             if si < len(h.strings) {
                                 let s = h.strings[si]
                                 if s.roBufId == u16(0) && (s.flags & js_value.STR_FLAG_ASCII) != u16(0) && (s.flags & js_value.STR_FLAG_ROPE) == u16(0) && len(h.mutStrPool) > 0 {
-                                    let sOff = 31 + strSlot * 3
+                                    let sOff = 21 + strSlot * 3
                                     c.fnCtx[sOff] = uVal
                                     c.fnCtx[sOff + 1] = u64(js_value.bytesDataAddr(&h.mutStrPool) + int(s.off))
                                     c.fnCtx[sOff + 2] = u64(s.len)
@@ -4349,20 +4430,19 @@ pub fn (c: mut &JitCache) runFunc(
             }
         }
     }
-    while arrSlot < FN_ARR_SLOTS {
-        let bOff = 18 + arrSlot * 3
-        c.fnCtx[bOff] = u64(0)
-        c.fnCtx[bOff + 1] = u64(0)
-        c.fnCtx[bOff + 2] = u64(0)
-        arrSlot += 1
-    }
-    c.fnCtx[30] = charCodeAtVal
     while strSlot < FN_STR_SLOTS {
-        let sOff = 31 + strSlot * 3
+        let sOff = 21 + strSlot * 3
         c.fnCtx[sOff] = u64(0)
         c.fnCtx[sOff + 1] = u64(0)
         c.fnCtx[sOff + 2] = u64(0)
         strSlot += 1
+    }
+    while arrSlot < FN_ARR_SLOTS {
+        let bOff = 27 + arrSlot * 3
+        c.fnCtx[bOff] = u64(0)
+        c.fnCtx[bOff + 1] = u64(0)
+        c.fnCtx[bOff + 2] = u64(0)
+        arrSlot += 1
     }
 
     let _ret = callJitRaw(codePtr, regs, mut &h.propSlab, mut &c.fnCtx, newBase)
