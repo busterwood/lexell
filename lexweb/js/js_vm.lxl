@@ -15,6 +15,10 @@ import "./js_compile"
 extern "c" fn cMmapVm(addr: ptr, length: int, prot: int, flags: int, fd: int, off: int): ptr as "mmap"
 extern "c" fn cMunmapVm(addr: ptr, length: int): int as "munmap"
 extern "c" fn cPtrAddrVm(p: ptr): int as "lxllib_ptr_addr"
+extern "c" fn cCallocVm(nmemb: int, size: int): ptr as "calloc"
+extern "c" fn cFreeVm(p: ptr) as "free"
+extern "c" fn cPeekByteVm(p: ptr, off: int): int as "lxllib_peek"
+extern "c" fn cPokeByteVm(p: ptr, off: int, val: int) as "lxllib_poke"
 
 pub const VM_STACK_SLOTS: int  = 65536
 pub const VM_STACK_BYTES: int  = VM_STACK_SLOTS * 8
@@ -145,13 +149,19 @@ type T0Frame = value record {
     ctorObjSlot: int   // Stack slot holding constructed `this` if isCtor
 }
 
+pub type JsArrayBuf = value record {
+    pub data: ptr
+    pub addr: int
+    pub byteLen: int
+}
+
 pub type Vm = record {
     pub h: js_cage.Heap
     pub ics: js_bc.IcArena
     pub functions: []js_bc.FunctionHeader
     pub regexes: []JsRegex
     pub regexCache: FastMap[str, int]
-    pub arrayBuffers: [][]byte
+    pub arrayBuffers: []JsArrayBuf
     pub evalCache: FastMap[str, u32]
     pub forInCacheShape: u32
     pub forInCacheKeys: []js_val.JsVal
@@ -456,6 +466,12 @@ pub fn newVm(): Vm {
 }
 
 pub fn (vm: mut &Vm) destroy() {
+    for i in 0..len(vm.arrayBuffers) {
+        if !isNull(vm.arrayBuffers[i].data) {
+            cFreeVm(vm.arrayBuffers[i].data)
+            vm.arrayBuffers[i].data = nullPtr()
+        }
+    }
     vm.ics.destroy()
     vm.h.destroy()
     if !isNull(vm.vmStack) {
@@ -2185,8 +2201,7 @@ fn (vm: mut &Vm) callNative(natId: u32, winBase: int, argc: int, isNew: bool): j
     if natId == NAT_AB_CTOR {
         let bl = if argc >= 1 { int(vm.toInt32(vm.stkGet(winBase + 1))) } else { 0 }
         let n = if bl > 0 { bl } else { 0 }
-        let bufIdx = len(vm.arrayBuffers)
-        append(mut &vm.arrayBuffers, array(n, byte(0)))
+        let bufIdx = vm.allocArrayBuf(n)
         let off = vm.h.allocCell(js_cage.SCHEMA_ARRAY_BUFFER, false, nullPtr(), nullPtr())
         vm.h.setCellAuxRaw(off, u32(bufIdx))
         vm.h.writeInlineProp(off, 0, js_val.valInt(i32(n)))
@@ -2200,7 +2215,7 @@ fn (vm: mut &Vm) callNative(natId: u32, winBase: int, argc: int, isNew: bool): j
             if js_val.isObj(a0) && vm.h.cellShape(js_val.asObjOff(a0)) == js_cage.SCHEMA_ARRAY_BUFFER {
                 let abOff = js_val.asObjOff(a0)
                 let bufIdx = int(vm.h.cellAuxRaw(abOff))
-                let abLen = len(vm.arrayBuffers[bufIdx])
+                let abLen = vm.arrayBuffers[bufIdx].byteLen
                 var byteOff = if argc >= 2 && vm.stkGet(winBase + 2) != js_val.JS_UNDEF { int(vm.toInt32(vm.stkGet(winBase + 2))) } else { 0 }
                 if byteOff < 0 { byteOff = 0 }
                 var elemLen = if argc >= 3 && vm.stkGet(winBase + 3) != js_val.JS_UNDEF { int(vm.toInt32(vm.stkGet(winBase + 3))) } else { (abLen - byteOff) / bpe }
@@ -2231,7 +2246,7 @@ fn (vm: mut &Vm) callNative(natId: u32, winBase: int, argc: int, isNew: bool): j
         let off = js_val.asObjOff(thisVal)
         let aux = vm.h.cellAuxRaw(off)
         let kind = int(aux >> 24)
-        let bufIdx = int(aux & u32(0x00FFFFFF))
+        let bufIdx = int((aux & u32(0x00FFFFFF)) >> 1)
         let bpe = taElemBytes(kind)
         let ln = int(js_val.asInt(vm.h.readInlineProp(off, 0)))
         let bo = int(js_val.asInt(vm.h.readInlineProp(off, 1)))
@@ -2407,20 +2422,30 @@ fn taElemBytes(kind: int): int {
     return 8
 }
 
+fn (vm: mut &Vm) allocArrayBuf(byteLen: int): int {
+    let allocN = if byteLen > 0 { byteLen } else { 1 }
+    let p = cCallocVm(allocN, 1)
+    let addr = cPtrAddrVm(p)
+    let idx = len(vm.arrayBuffers)
+    append(mut &vm.arrayBuffers, JsArrayBuf{data: p, addr: addr, byteLen: byteLen})
+    return idx
+}
+
 fn (vm: mut &Vm) newTypedArrayView(kind: int, bufIdx: int, abVal: js_val.JsVal, byteOff: int, elemLen: int): js_val.JsVal {
-    let off = vm.h.allocCell(js_cage.SCHEMA_TYPED_ARRAY, false, nullPtr(), nullPtr())
-    vm.h.setCellAuxRaw(off, (u32(kind) << 24) | (u32(bufIdx) & u32(0x00FFFFFF)))
+    // 64B paired cell (cap7=true): slot 3 holds raw native (dataAddr + byteOff) for 2-instruction Tier-1 JIT access!
+    let off = vm.h.allocCell(js_cage.SCHEMA_TYPED_ARRAY, true, nullPtr(), nullPtr())
+    vm.h.setCellAuxRaw(off, (u32(kind) << 24) | ((u32(bufIdx) << 1) & u32(0x00FFFFFE)) | js_cage.AUX_FLAG_CAP7)
     vm.h.writeInlineProp(off, 0, js_val.valInt(i32(elemLen)))
     vm.h.writeInlineProp(off, 1, js_val.valInt(i32(byteOff)))
     vm.h.writeInlineProp(off, 2, abVal)
+    vm.h.writeU64(off + u32(32), js_val.intBitsToU64(vm.arrayBuffers[bufIdx].addr + byteOff))
     return js_val.valObj(off)
 }
 
 fn (vm: mut &Vm) newTypedArrayFresh(kind: int, elemLen: int): js_val.JsVal {
     let bpe = taElemBytes(kind)
     let byteLen = elemLen * bpe
-    let bufIdx = len(vm.arrayBuffers)
-    append(mut &vm.arrayBuffers, array(byteLen, byte(0)))
+    let bufIdx = vm.allocArrayBuf(byteLen)
     let abOff = vm.h.allocCell(js_cage.SCHEMA_ARRAY_BUFFER, false, nullPtr(), nullPtr())
     vm.h.setCellAuxRaw(abOff, u32(bufIdx))
     vm.h.writeInlineProp(abOff, 0, js_val.valInt(i32(byteLen)))
@@ -2467,36 +2492,37 @@ fn (vm: &Vm) taGetElem(off: u32, idx: int): js_val.JsVal {
     if idx < 0 || idx >= ln { return js_val.JS_UNDEF }
     let aux = vm.h.cellAuxRaw(off)
     let kind = int(aux >> 24)
-    let bufIdx = int(aux & u32(0x00FFFFFF))
+    let bufIdx = int((aux & u32(0x00FFFFFF)) >> 1)
     let bo = int(js_val.asInt(vm.h.readInlineProp(off, 1)))
     let bpe = taElemBytes(kind)
     let p = bo + idx * bpe
-    let buf = &vm.arrayBuffers[bufIdx]
-    if p + bpe > len(buf) { return js_val.JS_UNDEF }
+    let ab = vm.arrayBuffers[bufIdx]
+    if p + bpe > ab.byteLen { return js_val.JS_UNDEF }
+    let dp = ab.data
     if kind == 0 {
-        let v = int(buf[p])
+        let v = cPeekByteVm(dp, p)
         return js_val.valInt(i32(if v >= 128 { v - 256 } else { v }))
     }
-    if kind == 1 || kind == 2 { return js_val.valInt(i32(int(buf[p]))) }
+    if kind == 1 || kind == 2 { return js_val.valInt(i32(cPeekByteVm(dp, p))) }
     if kind == 3 {
-        let v = int(buf[p]) | (int(buf[p + 1]) << 8)
+        let v = cPeekByteVm(dp, p) | (cPeekByteVm(dp, p + 1) << 8)
         return js_val.valInt(i32(if v >= 32768 { v - 65536 } else { v }))
     }
-    if kind == 4 { return js_val.valInt(i32(int(buf[p]) | (int(buf[p + 1]) << 8))) }
+    if kind == 4 { return js_val.valInt(i32(cPeekByteVm(dp, p) | (cPeekByteVm(dp, p + 1) << 8))) }
     if kind == 5 {
-        let u = u32(buf[p]) | (u32(buf[p + 1]) << 8) | (u32(buf[p + 2]) << 16) | (u32(buf[p + 3]) << 24)
+        let u = u32(cPeekByteVm(dp, p)) | (u32(cPeekByteVm(dp, p + 1)) << 8) | (u32(cPeekByteVm(dp, p + 2)) << 16) | (u32(cPeekByteVm(dp, p + 3)) << 24)
         return js_val.valInt(js_val.u32BitsToI32(u))
     }
     if kind == 6 {
-        let u = u32(buf[p]) | (u32(buf[p + 1]) << 8) | (u32(buf[p + 2]) << 16) | (u32(buf[p + 3]) << 24)
+        let u = u32(cPeekByteVm(dp, p)) | (u32(cPeekByteVm(dp, p + 1)) << 8) | (u32(cPeekByteVm(dp, p + 2)) << 16) | (u32(cPeekByteVm(dp, p + 3)) << 24)
         return if u <= u32(2147483647) { js_val.valInt(i32(int(u))) } else { js_val.valFloat(float(u)) }
     }
     if kind == 7 {
-        let u = u32(buf[p]) | (u32(buf[p + 1]) << 8) | (u32(buf[p + 2]) << 16) | (u32(buf[p + 3]) << 24)
+        let u = u32(cPeekByteVm(dp, p)) | (u32(cPeekByteVm(dp, p + 1)) << 8) | (u32(cPeekByteVm(dp, p + 2)) << 16) | (u32(cPeekByteVm(dp, p + 3)) << 24)
         return js_val.valNum(f32BitsToFloat(u))
     }
     var bits = u64(0)
-    for k in 0..8 { bits |= u64(buf[p + k]) << (k * 8) }
+    for k in 0..8 { bits |= u64(cPeekByteVm(dp, p + k)) << (k * 8) }
     return js_val.valNum(math.fromBits(js_val.u64BitsToInt(bits)))
 }
 
@@ -2505,46 +2531,48 @@ fn (vm: mut &Vm) taSetElem(off: u32, idx: int, val: js_val.JsVal) {
     if idx < 0 || idx >= ln { return }
     let aux = vm.h.cellAuxRaw(off)
     let kind = int(aux >> 24)
-    let bufIdx = int(aux & u32(0x00FFFFFF))
+    let bufIdx = int((aux & u32(0x00FFFFFF)) >> 1)
     let bo = int(js_val.asInt(vm.h.readInlineProp(off, 1)))
     let bpe = taElemBytes(kind)
     let p = bo + idx * bpe
-    if p + bpe > len(vm.arrayBuffers[bufIdx]) { return }
+    let ab = vm.arrayBuffers[bufIdx]
+    if p + bpe > ab.byteLen { return }
+    let dp = ab.data
     if kind == 0 || kind == 1 {
         let iv = int(vm.toInt32(val))
-        vm.arrayBuffers[bufIdx][p] = byte(iv & 0xFF)
+        cPokeByteVm(dp, p, iv & 0xFF)
         return
     }
     if kind == 2 {
         let f = vm.toNumber(val)
         var iv = if f != f || f <= 0.0f { 0 } else if f >= 255.0f { 255 } else { int(f.round()) }
-        vm.arrayBuffers[bufIdx][p] = byte(iv)
+        cPokeByteVm(dp, p, iv)
         return
     }
     if kind == 3 || kind == 4 {
         let iv = int(vm.toInt32(val))
-        vm.arrayBuffers[bufIdx][p] = byte(iv & 0xFF)
-        vm.arrayBuffers[bufIdx][p + 1] = byte((iv >> 8) & 0xFF)
+        cPokeByteVm(dp, p, iv & 0xFF)
+        cPokeByteVm(dp, p + 1, (iv >> 8) & 0xFF)
         return
     }
     if kind == 5 || kind == 6 {
         let u = vm.toUint32(val)
-        vm.arrayBuffers[bufIdx][p] = byte(u & u32(0xFF))
-        vm.arrayBuffers[bufIdx][p + 1] = byte((u >> 8) & u32(0xFF))
-        vm.arrayBuffers[bufIdx][p + 2] = byte((u >> 16) & u32(0xFF))
-        vm.arrayBuffers[bufIdx][p + 3] = byte((u >> 24) & u32(0xFF))
+        cPokeByteVm(dp, p, int(u & u32(0xFF)))
+        cPokeByteVm(dp, p + 1, int((u >> 8) & u32(0xFF)))
+        cPokeByteVm(dp, p + 2, int((u >> 16) & u32(0xFF)))
+        cPokeByteVm(dp, p + 3, int((u >> 24) & u32(0xFF)))
         return
     }
     if kind == 7 {
         let u = floatToF32Bits(vm.toNumber(val))
-        vm.arrayBuffers[bufIdx][p] = byte(u & u32(0xFF))
-        vm.arrayBuffers[bufIdx][p + 1] = byte((u >> 8) & u32(0xFF))
-        vm.arrayBuffers[bufIdx][p + 2] = byte((u >> 16) & u32(0xFF))
-        vm.arrayBuffers[bufIdx][p + 3] = byte((u >> 24) & u32(0xFF))
+        cPokeByteVm(dp, p, int(u & u32(0xFF)))
+        cPokeByteVm(dp, p + 1, int((u >> 8) & u32(0xFF)))
+        cPokeByteVm(dp, p + 2, int((u >> 16) & u32(0xFF)))
+        cPokeByteVm(dp, p + 3, int((u >> 24) & u32(0xFF)))
         return
     }
     let bits = js_val.valFloat(vm.toNumber(val))
-    for k in 0..8 { vm.arrayBuffers[bufIdx][p + k] = byte((bits >> (k * 8)) & u64(0xFF)) }
+    for k in 0..8 { cPokeByteVm(dp, p + k, int((bits >> (k * 8)) & u64(0xFF))) }
 }
 
 pub fn (vm: mut &Vm) initClosureCtor(cOff: u32, fnId: u32) {
@@ -3526,7 +3554,9 @@ pub fn (vm: mut &Vm) runTier0Hooked(entryFnId: int, entryBase: int, onTier1: &fn
         if op == js_bc.OP_NEW_ARR {
             let startR = js_bc.regA(w)
             let cnt = js_bc.regB(w)
-            let arrOff = vm.h.newArray(cnt, nullPtr(), nullPtr())
+            let hint = js_bc.regC(w)
+            let initCap = if cnt > hint { cnt } else { hint }
+            let arrOff = vm.h.newArray(initCap, nullPtr(), nullPtr())
             for i in 0..cnt {
                 let ev = vm.stkGet(base + startR + i)
                 if ev != js_val.JS_HOLE { vm.h.arraySet(arrOff, i, ev) }
