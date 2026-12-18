@@ -328,6 +328,13 @@ fn (c: mut &Compiler) consumeSemi() {
     if c.tok.hadNewline || c.tok.kind == TK_RBRACE || c.tok.kind == TK_EOF { return }
 }
 
+fn hexVal(b: byte): int {
+    if b >= byte('0') && b <= byte('9') { return int(b - byte('0')) }
+    if b >= byte('a') && b <= byte('f') { return 10 + int(b - byte('a')) }
+    if b >= byte('A') && b <= byte('F') { return 10 + int(b - byte('A')) }
+    return -1
+}
+
 fn unescapeJsStr(src: &str, start: int, length: int): str {
     var out: []byte = withCapacity(length)
     var i = start + 1
@@ -337,12 +344,30 @@ fn unescapeJsStr(src: &str, start: int, length: int): str {
         if b == byte('\\') && i + 1 < end {
             i += 1
             let e = strByte(src, i)
-            if e == byte('n') { append(mut &out, byte('\n')) }
-            else if e == byte('r') { append(mut &out, byte('\r')) }
-            else if e == byte('t') { append(mut &out, byte('\t')) }
-            else if e == byte('0') { append(mut &out, byte(0)) }
-            else { append(mut &out, e) }
-            i += 1
+            if e == byte('\n') { i += 1; continue }
+            if e == byte('\r') {
+                i += 1
+                if i < end && strByte(src, i) == byte('\n') { i += 1 }
+                continue
+            }
+            if e == byte('n') { append(mut &out, byte('\n')); i += 1 }
+            else if e == byte('r') { append(mut &out, byte('\r')); i += 1 }
+            else if e == byte('t') { append(mut &out, byte('\t')); i += 1 }
+            else if e == byte('b') { append(mut &out, byte(8)); i += 1 }
+            else if e == byte('f') { append(mut &out, byte(12)); i += 1 }
+            else if e == byte('0') { append(mut &out, byte(0)); i += 1 }
+            else if e == byte('x') && i + 2 < end {
+                let h1 = hexVal(strByte(src, i + 1)); let h2 = hexVal(strByte(src, i + 2))
+                if h1 >= 0 && h2 >= 0 { append(mut &out, byte((h1 << 4) | h2)); i += 3 }
+                else { append(mut &out, e); i += 1 }
+            } else if e == byte('u') && i + 4 < end {
+                let h1 = hexVal(strByte(src, i + 1)); let h2 = hexVal(strByte(src, i + 2))
+                let h3 = hexVal(strByte(src, i + 3)); let h4 = hexVal(strByte(src, i + 4))
+                if h1 >= 0 && h2 >= 0 && h3 >= 0 && h4 >= 0 {
+                    let cp = (h1 << 12) | (h2 << 8) | (h3 << 4) | h4
+                    append(mut &out, byte(cp & 0xFF)); i += 5
+                } else { append(mut &out, e); i += 1 }
+            } else { append(mut &out, e); i += 1 }
         } else {
             append(mut &out, b); i += 1
         }
@@ -406,6 +431,7 @@ fn (c: mut &Compiler) popFn(h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena): 
     let fnId = int(f.fnId)
 
     // Closure single-pass finalization: only runs if locals were captured OR upvals used!
+    if f.envSlots == 0 && !f.usesUpvals { f.envReg = -1 }
     if f.envReg >= 0 || f.usesUpvals {
         // Allocate an envReg if this function only reads outer upvals (didn't capture its own locals)
         var parentEnvReg = -1
@@ -565,17 +591,23 @@ fn (c: mut &Compiler) addIc(sym: u32, flags: u16): int {
     return idx
 }
 
-fn (c: mut &Compiler) declareLocal(name: &str): int {
+fn (c: mut &Compiler) declareLocalAt(name: &str, depth: int): int {
     let fi = c.curFn
-    let d = c.fns[fi].scopeDepth
     for i in 0..len(c.fns[fi].locals) {
-        if c.fns[fi].locals[i].name == name && c.fns[fi].locals[i].depth == d {
+        if c.fns[fi].locals[i].name == name && c.fns[fi].locals[i].depth == depth {
             return c.fns[fi].locals[i].reg
         }
     }
-    let r = c.allocReg()
-    append(mut &c.fns[fi].locals, LocalVar{name: name.clone(), reg: r, depth: d, captured: false, envSlot: -1})
+    // Allocate from maxReg so a local variable NEVER aliases an earlier freed temp register!
+    let r = c.fns[fi].maxReg
+    c.fns[fi].maxReg = r + 1
+    if c.fns[fi].nextReg < c.fns[fi].maxReg { c.fns[fi].nextReg = c.fns[fi].maxReg }
+    append(mut &c.fns[fi].locals, LocalVar{name: name.clone(), reg: r, depth: depth, captured: false, envSlot: -1})
     return r
+}
+
+fn (c: mut &Compiler) declareLocal(name: &str): int {
+    return c.declareLocalAt(name, c.fns[c.curFn].scopeDepth)
 }
 
 fn (c: &Compiler) findLocalIn(fi: int, name: &str): int {
@@ -744,6 +776,42 @@ fn (c: mut &Compiler) parseFunctionBody(h: mut &js_cage.Heap, icArena: mut &js_b
     for i in 0..len(params) {
         append(mut &c.fns[c.curFn].locals, LocalVar{name: params[i].clone(), reg: 1 + i, depth: 0, captured: false, envSlot: -1})
     }
+    // Pre-scan function body for inner `function` (reserve envReg below all call windows!)
+    // and hoist function-scoped `function name(` & `var name` declarations!
+    let bodyPos = c.pos; let bodyLine = c.line; let bodyTok = c.tok
+    var bDepth = 0
+    var hasInnerFn = false
+    while c.tok.kind != TK_EOF && !(bDepth == 0 && c.tok.kind == TK_RBRACE) {
+        if c.tok.kind == TK_LBRACE { bDepth += 1; c.nextTok(); continue }
+        if c.tok.kind == TK_RBRACE { bDepth -= 1; c.nextTok(); continue }
+        if c.tok.kind == TK_FUNCTION {
+            hasInnerFn = true
+            c.nextTok()
+            if bDepth == 0 && c.tok.kind == TK_IDENT {
+                let fnm = c.tokText()
+                let _r = c.declareLocalAt(&fnm, 0)
+            }
+            continue
+        }
+        if bDepth == 0 && c.tok.kind == TK_VAR {
+            c.nextTok()
+            if c.tok.kind == TK_IDENT {
+                let vnm = c.tokText()
+                let _r = c.declareLocalAt(&vnm, 0)
+            }
+            continue
+        }
+        c.nextTok()
+    }
+    let isNestedFn = len(c.fns) >= 2 && !c.fns[len(c.fns) - 2].isScript
+    if (hasInnerFn || isNestedFn) && c.fns[c.curFn].envReg < 0 {
+        let er = c.fns[c.curFn].maxReg
+        c.fns[c.curFn].maxReg = er + 1
+        if c.fns[c.curFn].nextReg < c.fns[c.curFn].maxReg { c.fns[c.curFn].nextReg = c.fns[c.curFn].maxReg }
+        c.fns[c.curFn].envReg = er
+    }
+    c.pos = bodyPos; c.line = bodyLine; c.tok = bodyTok
+
     while c.tok.kind != TK_RBRACE && c.tok.kind != TK_EOF && !c.hasErr {
         c.parseStmt(h, icArena)
     }
@@ -795,21 +863,29 @@ fn (c: mut &Compiler) parsePrimary(h: mut &js_cage.Heap, icArena: mut &js_bc.IcA
     if k == TK_LBRACK {
         c.nextTok()
         let rm = c.markRegs()
-        var cnt = 0
+        let arrR = c.allocReg()
+        let _na = c.emitABC(js_bc.OP_NEW_ARR, 0, 0, 0)
+        let _sa = c.emitABC(js_bc.OP_STAR, arrR, 0, 0)
+        let keyR = c.allocReg()
+        var idx = 0
         while c.tok.kind != TK_RBRACK && c.tok.kind != TK_EOF && !c.hasErr {
-            let r = c.allocReg()
             if c.tok.kind == TK_COMMA {
-                let _p = c.emitABC(js_bc.OP_LDA_SPEC, int(js_val.SPEC_HOLE), 0, 0)
-                let _s = c.emitABC(js_bc.OP_STAR, r, 0, 0)
+                // Sparse hole: advance length via setting HOLE
+                c.emitLoadNum(js_val.valInt(i32(idx)))
+                let _sk = c.emitABC(js_bc.OP_STAR, keyR, 0, 0)
+                let _ph = c.emitABC(js_bc.OP_LDA_SPEC, int(js_val.SPEC_HOLE), 0, 0)
+                let _se = c.emitABC(js_bc.OP_ST_ELEM, arrR, keyR, 0)
             } else {
+                c.emitLoadNum(js_val.valInt(i32(idx)))
+                let _sk = c.emitABC(js_bc.OP_STAR, keyR, 0, 0)
                 let _e = c.parseAssign(h, icArena)
-                let _s = c.emitABC(js_bc.OP_STAR, r, 0, 0)
+                let _se = c.emitABC(js_bc.OP_ST_ELEM, arrR, keyR, 0)
             }
-            cnt += 1
+            idx += 1
             if c.tok.kind == TK_COMMA { c.nextTok() } else { break }
         }
         c.expect(TK_RBRACK, "']'")
-        let _a = c.emitABC(js_bc.OP_NEW_ARR, rm, cnt, 0)
+        let _ld = c.emitABC(js_bc.OP_LDAR, arrR, 0, 0)
         c.freeRegs(rm)
         return LVal{kind: LV_NONE, reg: 0, slot: 0, sym: js_val.NO_SYM}
     }
@@ -923,6 +999,7 @@ fn (c: mut &Compiler) parseCallArgsAndEmit(h: mut &js_cage.Heap, icArena: mut &j
 }
 
 fn (c: mut &Compiler) parseMemberAndCall(h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena, allowCall: bool): LVal {
+    var lv = LVal{kind: LV_NONE, reg: 0, slot: 0, sym: js_val.NO_SYM}
     if c.tok.kind == TK_NEW {
         c.nextTok()
         let rm = c.markRegs()
@@ -931,10 +1008,10 @@ fn (c: mut &Compiler) parseMemberAndCall(h: mut &js_cage.Heap, icArena: mut &js_
         let _st = c.emitABC(js_bc.OP_STAR, calR, 0, 0)
         c.parseCallArgsAndEmit(h, icArena, 3, 0, -1, calR)
         c.freeRegs(rm)
-        return LVal{kind: LV_NONE, reg: 0, slot: 0, sym: js_val.NO_SYM}
+        // Fall through into postfix loop so `new Date().getTime()` / `new String(x).length` work!
+    } else {
+        lv = c.parsePrimary(h, icArena)
     }
-
-    var lv = c.parsePrimary(h, icArena)
     while !c.hasErr {
         if c.tok.kind == TK_DOT {
             c.nextTok()
@@ -1218,6 +1295,8 @@ fn (c: mut &Compiler) parseBinary(h: mut &js_cage.Heap, icArena: mut &js_bc.IcAr
         else if op == TK_LE { bcOp = js_bc.OP_LE_R; isCmp = true }
         else if op == TK_GT { bcOp = js_bc.OP_GT_R; isCmp = true }
         else if op == TK_GE { bcOp = js_bc.OP_GE_R; isCmp = true }
+        else if op == TK_IN { bcOp = js_bc.OP_IN }
+        else if op == TK_INSTANCEOF { bcOp = js_bc.OP_INSTANCEOF }
         let pc = c.emitABC(bcOp, lhsR, 0, 0)
         if isCmp { c.fns[c.curFn].lastCmpPc = pc }
         c.freeRegs(rm)
@@ -1319,16 +1398,17 @@ fn (c: mut &Compiler) popLoopAndPatchBreaks() {
 }
 
 fn (c: mut &Compiler) parseVarDecl(h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena, consumeEnd: bool) {
+    let isVar = c.tok.kind == TK_VAR
     c.nextTok() // skip var/let/const
     while !c.hasErr {
         if c.tok.kind != TK_IDENT { c.fail("expected variable name"); return }
         let nm = c.tokText(); c.nextTok()
-        let isTopScript = c.fns[c.curFn].isScript && c.fns[c.curFn].scopeDepth == 0
+        let isTopScript = c.fns[c.curFn].isScript && (isVar || c.fns[c.curFn].scopeDepth == 0)
         var lv = LVal{kind: LV_NONE, reg: 0, slot: 0, sym: js_val.NO_SYM}
         if isTopScript {
             lv = LVal{kind: LV_GLOBAL, reg: 0, slot: 0, sym: h.internSym(&nm)}
         } else {
-            let r = c.declareLocal(&nm)
+            let r = if isVar { c.declareLocalAt(&nm, 0) } else { c.declareLocal(&nm) }
             lv = LVal{kind: LV_LOCAL, reg: r, slot: 0, sym: js_val.NO_SYM}
         }
         if c.tok.kind == TK_ASSIGN {
@@ -1373,7 +1453,7 @@ fn (c: mut &Compiler) parseStmt(h: mut &js_cage.Heap, icArena: mut &js_bc.IcAren
             let ic = c.addIc(sym, js_bc.IC_FLAG_GLOBAL)
             let _st = c.emitABx(js_bc.OP_ST_GLOBAL_IC, 0, ic)
         } else {
-            let r = c.declareLocal(&nm)
+            let r = c.declareLocalAt(&nm, 0)
             let _st = c.emitABC(js_bc.OP_STAR, r, 0, 0)
         }
         return
@@ -1446,6 +1526,71 @@ fn (c: mut &Compiler) parseStmt(h: mut &js_cage.Heap, icArena: mut &js_bc.IcAren
         c.nextTok()
         c.fns[c.curFn].hasLoops = true
         c.expect(TK_LPAREN, "'('")
+
+        // Look ahead for `for (var/let/const k in obj)` or `for (k in obj)`!
+        var isForIn = false
+        var forInIsDecl = false
+        var forInDeclIsVar = false
+        var forInName = ""
+        let sp0 = c.pos; let sl0 = c.line; let st0 = c.tok
+        if c.tok.kind == TK_VAR || c.tok.kind == TK_LET || c.tok.kind == TK_CONST {
+            forInDeclIsVar = c.tok.kind == TK_VAR
+            c.nextTok()
+            if c.tok.kind == TK_IDENT {
+                forInName = c.tokText(); c.nextTok()
+                if c.tok.kind == TK_IN { isForIn = true; forInIsDecl = true }
+            }
+        } else if c.tok.kind == TK_IDENT {
+            forInName = c.tokText(); c.nextTok()
+            if c.tok.kind == TK_IN { isForIn = true }
+        }
+        if isForIn {
+            c.nextTok() // consume 'in'
+            let rm = c.markRegs()
+            var lv = LVal{kind: LV_NONE, reg: 0, slot: 0, sym: js_val.NO_SYM}
+            if forInIsDecl {
+                let isTopScript = c.fns[c.curFn].isScript && (forInDeclIsVar || c.fns[c.curFn].scopeDepth == 0)
+                if isTopScript { lv = LVal{kind: LV_GLOBAL, reg: 0, slot: 0, sym: h.internSym(&forInName)} }
+                else {
+                    let r = if forInDeclIsVar { c.declareLocalAt(&forInName, 0) } else { c.declareLocal(&forInName) }
+                    lv = LVal{kind: LV_LOCAL, reg: r, slot: 0, sym: js_val.NO_SYM}
+                }
+            } else {
+                lv = c.resolveIdent(h, &forInName)
+            }
+            let _obj = c.parseExpr(h, icArena)
+            c.expect(TK_RPAREN, "')'")
+            let _fk = c.emitABC(js_bc.OP_FOR_IN_KEYS, 0, 0, 0)
+            let keysR = c.allocReg()
+            let _sk = c.emitABC(js_bc.OP_STAR, keysR, 0, 0)
+            let lenIc = c.addIc(h.internSym("length"), js_bc.IC_FLAG_OWN)
+            let _ll = c.emitABx(js_bc.OP_LD_PROP_IC, keysR, lenIc)
+            let lenR = c.allocReg()
+            let _sl = c.emitABC(js_bc.OP_STAR, lenR, 0, 0)
+            let idxR = c.allocReg()
+            let _z = c.emitAsBx(js_bc.OP_LDA_SMI, 0, 0)
+            let _si = c.emitABC(js_bc.OP_STAR, idxR, 0, 0)
+
+            let condPc = c.curPc()
+            c.fns[c.curFn].lastJmpTarget = condPc
+            let _cl = c.emitABC(js_bc.OP_LDAR, lenR, 0, 0)
+            let exitJ = c.emitAsBx(js_bc.OP_JMP_LT_R, idxR, 0)
+            let _li = c.emitABC(js_bc.OP_LDAR, idxR, 0, 0)
+            let _le = c.emitABC(js_bc.OP_LD_ELEM, keysR, 0, 0)
+            c.emitStoreLVal(lv)
+
+            c.pushLoop(false, -1)
+            c.parseStmt(h, icArena)
+            let stepPc = c.curPc()
+            c.patchLoopContinues(stepPc)
+            let _inc = c.emitABC(js_bc.OP_INC_R, idxR, 0, 0)
+            let _b = c.emitAsBx(js_bc.OP_JMP, 0, condPc - (c.curPc() + 1))
+            c.patchJmp(exitJ, c.curPc())
+            c.popLoopAndPatchBreaks()
+            c.freeRegs(rm)
+            return
+        }
+        c.pos = sp0; c.line = sl0; c.tok = st0
         if c.tok.kind != TK_SEMI {
             if c.tok.kind == TK_VAR || c.tok.kind == TK_LET || c.tok.kind == TK_CONST {
                 c.parseVarDecl(h, icArena, false)
