@@ -2424,6 +2424,25 @@ void* lxllib_peek_ptr(const void* p, int64_t i) { return ((void* const*)p)[i]; }
 void lxllib_poke_ptr(void* p, int64_t i, void* q) { ((void**)p)[i] = q; }
 void lxllib_copy_in(void* dst, int64_t at, const void* src, int64_t n) { memcpy((char*)dst + at, src, (size_t)n); }
 void lxllib_copy_out(void* dst, const void* src, int64_t at, int64_t n) { memcpy(dst, (const char*)src + at, (size_t)n); }
+typedef int64_t (*lxllib_jit4_fn)(void*, void*, void*, int64_t);
+int64_t lxllib_call_jit4(const void* code, void* a0, void* a1, void* a2, int64_t a3) {
+    return ((lxllib_jit4_fn)(uintptr_t)code)(a0, a1, a2, a3);
+}
+int64_t lxllib_ptr_addr(const void* p) { return (int64_t)(uintptr_t)p; }
+int64_t lxllib_bytes_addr(const void* p) { return (int64_t)(uintptr_t)p; }
+extern double sin(double), cos(double), pow(double, double), tan(double), log(double), exp(double), atan2(double, double);
+int64_t lxllib_math_fn_addr(int64_t which) {
+    switch (which) {
+        case 0: return (int64_t)(uintptr_t)&sin;
+        case 1: return (int64_t)(uintptr_t)&cos;
+        case 2: return (int64_t)(uintptr_t)&pow;
+        case 3: return (int64_t)(uintptr_t)&tan;
+        case 4: return (int64_t)(uintptr_t)&log;
+        case 5: return (int64_t)(uintptr_t)&exp;
+        case 6: return (int64_t)(uintptr_t)&atan2;
+        default: return 0;
+    }
+}
 int64_t lxllib_flush_out(void) {
     rt_flush();
     int e = rt_oerr;
