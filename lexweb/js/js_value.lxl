@@ -189,14 +189,59 @@ fn fnv1aRoBuf(buf: &shm.RoBuf, off: int, n: int): u32 {
     return h
 }
 
-/// Per-bytecode-site Inline Cache entry (8 bytes inline).
+pub const IC_EXT_NONE: i32 = -1
+pub const IC_EXT_ARR_LEN: i32 = -2
+pub const IC_EXT_TA_LEN: i32 = -3
+pub const IC_EXT_STR_LEN: i32 = -4
+pub const IC_EXT_MEGA: i32 = -5
+
+pub const POLY_KIND_OWN: byte = 1    // 2..4 own shape/slot pairs (entry 0 is in IcSlot.shapeId/slotIdx)
+pub const POLY_KIND_PROTO: byte = 2  // 1..4 receiver shapes -> prototype holderIdx/slotIdx
+pub const POLY_KIND_TRANS: byte = 3  // Shape transition write IC: fromShape -> toShape (appending slot)
+
+pub const MEGA_IC_SIZE: int = 1024
+pub const MEGA_IC_MASK: u32 = 1023
+
+/// Global megamorphic property lookup cache entry (8 bytes flat).
+pub type MegaIcEntry = value record {
+    pub shapeId: u16
+    pub slotIdx: u16
+    pub propId: u32
+}
+
+pub fn megaIcHash(shapeId: u16, propId: u32): int {
+    return int(((u32(shapeId) *% u32(2654435761)) ^ (propId *% u32(2246822519))) & MEGA_IC_MASK)
+}
+
+/// Side-table record allocated only for polymorphic, prototype-chain, or shape-transition IC sites.
+pub type PolyIc = value record {
+    pub kind: byte
+    pub count: byte
+    pub s0: u16          // PROTO recvShape0 or TRANS fromShape
+    pub s1: u16          // OWN/PROTO shape1 or TRANS toShape
+    pub slot1: u16       // OWN slot1
+    pub s2: u16          // OWN/PROTO shape2
+    pub slot2: u16       // OWN slot2
+    pub s3: u16          // OWN/PROTO shape3
+    pub slot3: u16       // OWN slot3
+    pub holderIdx: u32   // PROTO holder object index
+    pub recvProto: u32   // PROTO/TRANS receiver direct protoIdx
+    pub epoch: u32       // Heap.protoEpoch snapshot
+}
+
+/// Compact 16-byte per-bytecode-site Inline Cache entry (4 per 64-byte cache line).
+/// Primary monomorphic own-property path checks only `shapeId` with zero struct copy.
 pub type IcSlot = value record {
     pub shapeId: u16
     pub slotIdx: u16
     pub hits: u32
+    pub propId: u32
+    pub extIdx: i32
 }
 
-pub fn newIcSlot(): IcSlot { return IcSlot{shapeId: NO_SHAPE, slotIdx: u16(0), hits: u32(0)} }
+pub fn newIcSlot(): IcSlot {
+    return IcSlot{shapeId: NO_SHAPE, slotIdx: u16(0), hits: u32(0), propId: NO_IDX, extIdx: IC_EXT_NONE}
+}
 
 pub const SHAPE_MAP_THRESHOLD: u16 = 8
 pub const SHAPE_DICT_PROMOTE:  u16 = 32
@@ -232,6 +277,7 @@ pub const OBJ_EXT_ARGUMENTS: byte = 2
 pub const OBJ_EXT_RAW_JSON: byte = 4
 pub const OBJ_EXT_CALLABLE: byte = 8
 pub const OBJ_EXT_CONSTRUCTABLE: byte = 16
+pub const OBJ_EXT_IS_PROTO: byte = 32
 const MAX_SHAPES: int = 65530
 const MAX_OBJECT_SLOTS: int = 65534
 
@@ -473,6 +519,9 @@ pub type JsHeap = record {
     pub lastUtf16ByteOff: u32
     pub lastUtf16CuIdx: u32
     pub lastUtf16Len: u32
+    pub protoEpoch: u32
+    pub megaCache: []MegaIcEntry
+    pub polyIcs: []PolyIc
 }
 
 pub fn newJsHeap(): JsHeap {
@@ -480,6 +529,8 @@ pub fn newJsHeap(): JsHeap {
     append(mut &shapes, Shape{
         propId: NO_IDX, mapIdx: NO_SHAPE_MAP, parentId: NO_SHAPE, slotIdx: u16(0), propCount: u16(0), isDict: false
     })
+    let megaEmpty = MegaIcEntry{shapeId: NO_SHAPE, slotIdx: u16(0), propId: NO_IDX}
+    let megaCache = array(MEGA_IC_SIZE, megaEmpty)
     return JsHeap{
         roBuffers: [], mutStrPool: withCapacity(512), strings: withCapacity(64), ropes: [],
         objects: withCapacity(256), shapes: shapes, protos: withCapacity(16),
@@ -491,7 +542,141 @@ pub fn newJsHeap(): JsHeap {
         freePromises: [], freeMaps: [], freeSets: [], freeTypedArrays: [],
         freeRegExps: [], freeGenerators: [], freeBigints: [], gcWorklist: [], gcStrWorklist: [],
         allocBytes: 0, gcThreshold: 2 * 1024 * 1024, minGcThreshold: 512 * 1024,
-        lastUtf16StrIdx: NO_IDX, lastUtf16ByteOff: u32(0), lastUtf16CuIdx: u32(0), lastUtf16Len: NO_IDX
+        lastUtf16StrIdx: NO_IDX, lastUtf16ByteOff: u32(0), lastUtf16CuIdx: u32(0), lastUtf16Len: NO_IDX,
+        protoEpoch: u32(1), megaCache: megaCache, polyIcs: []
+    }
+}
+
+pub fn (h: mut &JsHeap) invalidateProtos() {
+    h.protoEpoch = h.protoEpoch +% u32(1)
+    if h.protoEpoch == u32(0) { h.protoEpoch = u32(1) }
+}
+
+pub fn (h: mut &JsHeap) clearMegaCache() {
+    let empty = MegaIcEntry{shapeId: NO_SHAPE, slotIdx: u16(0), propId: NO_IDX}
+    for i in 0..len(h.megaCache) { h.megaCache[i] = empty }
+}
+
+/// Records an own-property (shapeId, slotIdx) hit into an IcSlot (1-way inline -> 4-way PolyIc -> megaCache).
+pub fn (h: mut &JsHeap) recordOwnIc(ic: mut &IcSlot, sid: u16, slot: u16, propId: u32) {
+    ic.propId = propId
+    if ic.extIdx == IC_EXT_MEGA {
+        h.megaCache[megaIcHash(sid, propId)] = MegaIcEntry{shapeId: sid, slotIdx: slot, propId: propId}
+        return
+    }
+    if ic.shapeId == NO_SHAPE && ic.extIdx == IC_EXT_NONE {
+        ic.shapeId = sid; ic.slotIdx = slot
+        return
+    }
+    if ic.shapeId != NO_SHAPE {
+        if ic.shapeId == sid { ic.slotIdx = slot; return }
+        if ic.extIdx == IC_EXT_NONE {
+            let pidx = i32(len(h.polyIcs))
+            append(mut &h.polyIcs, PolyIc{
+                kind: POLY_KIND_OWN, count: byte(2), s0: ic.shapeId, s1: sid, slot1: slot,
+                s2: NO_SHAPE, slot2: u16(0), s3: NO_SHAPE, slot3: u16(0),
+                holderIdx: NO_IDX, recvProto: NO_IDX, epoch: u32(0)
+            })
+            ic.extIdx = pidx
+            return
+        }
+        if ic.extIdx >= i32(0) {
+            let pi = int(ic.extIdx)
+            if h.polyIcs[pi].kind == POLY_KIND_OWN {
+                let cnt = h.polyIcs[pi].count
+                if cnt >= byte(2) && h.polyIcs[pi].s1 == sid { h.polyIcs[pi].slot1 = slot; return }
+                if cnt >= byte(3) && h.polyIcs[pi].s2 == sid { h.polyIcs[pi].slot2 = slot; return }
+                if cnt >= byte(4) && h.polyIcs[pi].s3 == sid { h.polyIcs[pi].slot3 = slot; return }
+                if cnt == byte(2) { h.polyIcs[pi].s2 = sid; h.polyIcs[pi].slot2 = slot; h.polyIcs[pi].count = byte(3); return }
+                if cnt == byte(3) { h.polyIcs[pi].s3 = sid; h.polyIcs[pi].slot3 = slot; h.polyIcs[pi].count = byte(4); return }
+                // 5th distinct shape -> promote to global O(1) megamorphic cache!
+                h.megaCache[megaIcHash(ic.shapeId, propId)] = MegaIcEntry{shapeId: ic.shapeId, slotIdx: ic.slotIdx, propId: propId}
+                h.megaCache[megaIcHash(h.polyIcs[pi].s1, propId)] = MegaIcEntry{shapeId: h.polyIcs[pi].s1, slotIdx: h.polyIcs[pi].slot1, propId: propId}
+                h.megaCache[megaIcHash(h.polyIcs[pi].s2, propId)] = MegaIcEntry{shapeId: h.polyIcs[pi].s2, slotIdx: h.polyIcs[pi].slot2, propId: propId}
+                h.megaCache[megaIcHash(h.polyIcs[pi].s3, propId)] = MegaIcEntry{shapeId: h.polyIcs[pi].s3, slotIdx: h.polyIcs[pi].slot3, propId: propId}
+                h.megaCache[megaIcHash(sid, propId)] = MegaIcEntry{shapeId: sid, slotIdx: slot, propId: propId}
+                ic.shapeId = NO_SHAPE
+                ic.extIdx = IC_EXT_MEGA
+                return
+            }
+            if h.polyIcs[pi].kind == POLY_KIND_TRANS {
+                // Keep shape-transition IC intact when same site also writes an existing slot
+                return
+            }
+        }
+        return
+    }
+    // Stale PROTO or TRANS IC can be replaced by OWN
+    if ic.extIdx >= i32(0) {
+        let pi = int(ic.extIdx)
+        if h.polyIcs[pi].epoch != h.protoEpoch {
+            ic.shapeId = sid; ic.slotIdx = slot; ic.extIdx = IC_EXT_NONE
+        }
+    }
+}
+
+/// Records a prototype-chain data-property hit (guarded by receiver shape, direct protoIdx, and heap protoEpoch).
+pub fn (h: mut &JsHeap) recordProtoIc(ic: mut &IcSlot, recvShape: u16, recvProto: u32, holderIdx: u32, holderSlot: u16, propId: u32) {
+    ic.propId = propId
+    if ic.shapeId == NO_SHAPE && ic.extIdx == IC_EXT_NONE {
+        let pidx = i32(len(h.polyIcs))
+        append(mut &h.polyIcs, PolyIc{
+            kind: POLY_KIND_PROTO, count: byte(1), s0: recvShape, s1: NO_SHAPE, slot1: u16(0),
+            s2: NO_SHAPE, slot2: u16(0), s3: NO_SHAPE, slot3: u16(0),
+            holderIdx: holderIdx, recvProto: recvProto, epoch: h.protoEpoch
+        })
+        ic.slotIdx = holderSlot
+        ic.extIdx = pidx
+        return
+    }
+    if ic.shapeId == NO_SHAPE && ic.extIdx >= i32(0) {
+        let pi = int(ic.extIdx)
+        if h.polyIcs[pi].kind == POLY_KIND_PROTO {
+            if h.polyIcs[pi].epoch != h.protoEpoch {
+                h.polyIcs[pi] = PolyIc{
+                    kind: POLY_KIND_PROTO, count: byte(1), s0: recvShape, s1: NO_SHAPE, slot1: u16(0),
+                    s2: NO_SHAPE, slot2: u16(0), s3: NO_SHAPE, slot3: u16(0),
+                    holderIdx: holderIdx, recvProto: recvProto, epoch: h.protoEpoch
+                }
+                ic.slotIdx = holderSlot
+                return
+            }
+            if h.polyIcs[pi].holderIdx == holderIdx && ic.slotIdx == holderSlot && h.polyIcs[pi].recvProto == recvProto {
+                let cnt = h.polyIcs[pi].count
+                if h.polyIcs[pi].s0 == recvShape { return }
+                if cnt >= byte(2) && h.polyIcs[pi].s1 == recvShape { return }
+                if cnt >= byte(3) && h.polyIcs[pi].s2 == recvShape { return }
+                if cnt >= byte(4) && h.polyIcs[pi].s3 == recvShape { return }
+                if cnt == byte(1) { h.polyIcs[pi].s1 = recvShape; h.polyIcs[pi].count = byte(2) }
+                else if cnt == byte(2) { h.polyIcs[pi].s2 = recvShape; h.polyIcs[pi].count = byte(3) }
+                else if cnt == byte(3) { h.polyIcs[pi].s3 = recvShape; h.polyIcs[pi].count = byte(4) }
+            }
+        }
+    }
+}
+
+/// Records a monomorphic shape-transition write IC (e.g., constructor `this.x = val`),
+/// also priming `shapeId = toShape` / `slotIdx = newSlot` so subsequent overwrites hit in 1 compare.
+pub fn (h: mut &JsHeap) recordTransIc(ic: mut &IcSlot, fromShape: u16, toShape: u16, newSlot: u16, recvProto: u32, propId: u32) {
+    ic.propId = propId
+    if ic.extIdx == IC_EXT_NONE {
+        let pidx = i32(len(h.polyIcs))
+        append(mut &h.polyIcs, PolyIc{
+            kind: POLY_KIND_TRANS, count: byte(1), s0: fromShape, s1: toShape, slot1: newSlot,
+            s2: NO_SHAPE, slot2: u16(0), s3: NO_SHAPE, slot3: u16(0),
+            holderIdx: NO_IDX, recvProto: recvProto, epoch: h.protoEpoch
+        })
+        if ic.shapeId == NO_SHAPE { ic.shapeId = toShape; ic.slotIdx = newSlot }
+        ic.extIdx = pidx
+        return
+    }
+    if ic.extIdx >= i32(0) {
+        let pi = int(ic.extIdx)
+        if h.polyIcs[pi].kind == POLY_KIND_TRANS && h.polyIcs[pi].epoch != h.protoEpoch {
+            h.polyIcs[pi].s0 = fromShape; h.polyIcs[pi].s1 = toShape; h.polyIcs[pi].slot1 = newSlot
+            h.polyIcs[pi].recvProto = recvProto; h.polyIcs[pi].epoch = h.protoEpoch
+            ic.shapeId = toShape; ic.slotIdx = newSlot
+        }
     }
 }
 
@@ -1299,8 +1484,10 @@ pub fn (h: &JsHeap) getPropDesc(objIdx: u32, propId: PropId): Option[PropDesc] {
 }
 
 pub fn (h: mut &JsHeap) setPropDesc(objIdx: u32, propId: PropId, d: PropDesc) {
-    h.objects[int(objIdx)].flags |= OBJ_FLAG_HAS_DESC
+    let oi = int(objIdx)
+    h.objects[oi].flags |= OBJ_FLAG_HAS_DESC
     h.propDescs.put(descKey(objIdx, propId), d)
+    if (h.objects[oi].extFlags & OBJ_EXT_IS_PROTO) != byte(0) { h.invalidateProtos() }
 }
 
 pub fn (h: &JsHeap) hasOwnProp(objIdx: u32, propId: PropId): bool {
@@ -1388,6 +1575,7 @@ pub fn (h: mut &JsHeap) makeDictShape(objIdx: u32) {
 /// Invalidates existing write ICs for `objIdx` when a property becomes non-writable.
 pub fn (h: mut &JsHeap) bumpObjShape(objIdx: u32) {
     let oi = int(objIdx)
+    if (h.objects[oi].extFlags & OBJ_EXT_IS_PROTO) != byte(0) { h.invalidateProtos() }
     if (h.objects[oi].flags & OBJ_FLAG_DICT_SHAPE) == byte(0) {
         h.makeDictShape(objIdx)
         if (h.objects[oi].flags & OBJ_FLAG_DICT_SHAPE) != byte(0) { return }
@@ -1401,9 +1589,17 @@ pub fn (h: mut &JsHeap) bumpObjShape(objIdx: u32) {
     let oldSid = h.objects[oi].shapeId
     for p in 0..len(h.protos) {
         for c in 0..len(h.protos[p].icSlots) {
-            if h.protos[p].icSlots[c].shapeId == oldSid { h.protos[p].icSlots[c].shapeId = NO_SHAPE }
+            let sid0 = h.protos[p].icSlots[c].shapeId
+            let ext = h.protos[p].icSlots[c].extIdx
+            var matchOld = sid0 == oldSid
+            if !matchOld && ext >= i32(0) {
+                let pi = int(ext)
+                matchOld = h.polyIcs[pi].s0 == oldSid || h.polyIcs[pi].s1 == oldSid || h.polyIcs[pi].s2 == oldSid || h.polyIcs[pi].s3 == oldSid
+            }
+            if matchOld { h.protos[p].icSlots[c] = newIcSlot() }
         }
     }
+    h.clearMegaCache()
 }
 
 fn (h: mut &JsHeap) addDictProp(oi: int, sid: u16, propId: PropId, val: JsVal): u16 {
@@ -1414,6 +1610,7 @@ fn (h: mut &JsHeap) addDictProp(oi: int, sid: u16, propId: PropId, val: JsVal): 
     h.shapes[dsid].propCount = newSlot + u16(1)
     append(mut &h.objects[oi].slots, val)
     h.allocBytes += 8
+    if (h.objects[oi].extFlags & OBJ_EXT_IS_PROTO) != byte(0) { h.invalidateProtos() }
     return newSlot
 }
 
@@ -1422,7 +1619,9 @@ pub fn (h: mut &JsHeap) setProp(objIdx: u32, propId: PropId, val: JsVal) {
     let sid = h.objects[oi].shapeId
     let slot = h.lookupSlot(sid, propId)
     if slot >= 0 {
+        let wasHole = h.objects[oi].slots[slot] == JS_HOLE
         h.objects[oi].slots[slot] = val
+        if wasHole && (h.objects[oi].extFlags & OBJ_EXT_IS_PROTO) != byte(0) { h.invalidateProtos() }
         return
     }
     if len(h.objects[oi].slots) >= MAX_OBJECT_SLOTS { return }
@@ -1446,29 +1645,32 @@ pub fn (h: mut &JsHeap) setProp(objIdx: u32, propId: PropId, val: JsVal) {
     h.objects[oi].shapeId = nextShape
     append(mut &h.objects[oi].slots, val)
     h.allocBytes += 8
+    if (h.objects[oi].extFlags & OBJ_EXT_IS_PROTO) != byte(0) { h.invalidateProtos() }
 }
 
-/// Monomorphic Inline-Cache property write: O(1) shape compare + direct slot store on hit.
+/// Polymorphic Inline-Cache property write: O(1) shape compare + direct slot store on hit.
 pub fn (h: mut &JsHeap) setPropIc(objIdx: u32, propId: PropId, val: JsVal, ic: mut &IcSlot) {
     let oi = int(objIdx)
     let sid = h.objects[oi].shapeId
     if sid == ic.shapeId {
+        let wasHole = h.objects[oi].slots[int(ic.slotIdx)] == JS_HOLE
         h.objects[oi].slots[int(ic.slotIdx)] = val
+        if wasHole && (h.objects[oi].extFlags & OBJ_EXT_IS_PROTO) != byte(0) { h.invalidateProtos() }
         ic.hits = ic.hits +% u32(1)
         return
     }
     let slot = h.lookupSlot(sid, propId)
     if slot >= 0 {
+        let wasHole = h.objects[oi].slots[slot] == JS_HOLE
         h.objects[oi].slots[slot] = val
-        ic.shapeId = sid
-        ic.slotIdx = u16(slot)
+        if wasHole && (h.objects[oi].extFlags & OBJ_EXT_IS_PROTO) != byte(0) { h.invalidateProtos() }
+        h.recordOwnIc(ic, sid, u16(slot), propId)
         return
     }
     if len(h.objects[oi].slots) >= MAX_OBJECT_SLOTS { return }
     if (h.objects[oi].flags & OBJ_FLAG_DICT_SHAPE) != byte(0) {
         let newSlot = h.addDictProp(oi, sid, propId, val)
-        ic.shapeId = sid
-        ic.slotIdx = newSlot
+        h.recordOwnIc(ic, sid, newSlot, propId)
         return
     }
     if h.shapes[int(sid)].propCount >= SHAPE_DICT_PROMOTE {
@@ -1478,8 +1680,7 @@ pub fn (h: mut &JsHeap) setPropIc(objIdx: u32, propId: PropId, val: JsVal, ic: m
             if (h.objects[oi].flags & OBJ_FLAG_DICT_SHAPE) != byte(0) {
                 let dsid = h.objects[oi].shapeId
                 let newSlot = h.addDictProp(oi, dsid, propId, val)
-                ic.shapeId = dsid
-                ic.slotIdx = newSlot
+                h.recordOwnIc(ic, dsid, newSlot, propId)
                 return
             }
         }
@@ -1490,8 +1691,8 @@ pub fn (h: mut &JsHeap) setPropIc(objIdx: u32, propId: PropId, val: JsVal, ic: m
     h.objects[oi].shapeId = nextShape
     append(mut &h.objects[oi].slots, val)
     h.allocBytes += 8
-    ic.shapeId = nextShape
-    ic.slotIdx = newSlot
+    if (h.objects[oi].extFlags & OBJ_EXT_IS_PROTO) != byte(0) { h.invalidateProtos() }
+    h.recordOwnIc(ic, nextShape, newSlot, propId)
 }
 
 pub fn (h: mut &JsHeap) deleteProp(objIdx: u32, propId: PropId): bool {
@@ -1508,6 +1709,7 @@ pub fn (h: mut &JsHeap) deleteProp(objIdx: u32, propId: PropId): bool {
     }
     let slot = h.lookupSlot(h.objects[oi].shapeId, propId)
     if slot >= 0 { h.objects[oi].slots[slot] = JS_HOLE }
+    if (h.objects[oi].extFlags & OBJ_EXT_IS_PROTO) != byte(0) { h.invalidateProtos() }
     return true
 }
 
