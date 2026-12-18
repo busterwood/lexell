@@ -113,6 +113,7 @@ const TY_INT: byte   = 1
 const TY_OBJ: byte   = 2
 const TY_SHAPE: byte = 3
 const TY_F64: byte   = 4
+const TY_BOOL: byte  = 5
 
 type SwitchPatch = record {
     tblIdx: int
@@ -139,9 +140,9 @@ type HotLink = value record {
 type TypeCtx = record {
     accType: byte
     accReg: int         // -1 if RAX does not mirror a local reg; else local reg index
-    regType: []byte     // 16 slots
-    regShape: []u32     // 16 slots
-    cachedObjReg: int   // -1 if r12 does not hold a valid cage offset; else 0..15
+    regType: []byte     // 32 slots
+    regShape: []u32     // 32 slots
+    cachedObjReg: int   // -1 if r12 does not hold a valid cage offset; else 0..31
 }
 
 pub type JitEngine = record {
@@ -158,6 +159,8 @@ pub type JitEngine = record {
     pub bridgeAddr: int
     pub taLoadOtherAddr: int
     pub taStoreOtherAddr: int
+    pub ldElemFastAddr: int
+    pub stElemFastAddr: int
     pub mathSinAddr: int
     pub mathCosAddr: int
     pub mathPowAddr: int
@@ -213,7 +216,7 @@ fn makeDummyJit(): JitEngine {
     return JitEngine{
         arena: nullPtr(), arenaAddr: 0, hotCursor: 0, coldCursor: 0,
         fnTable: nullPtr(), fnTableAddr: 0, excFlagAddr: 0, rngStateAddr: 0, trampolinePtr: nullPtr(), trampolineAddr: 0,
-        bridgeAddr: 0, taLoadOtherAddr: 0, taStoreOtherAddr: 0, mathSinAddr: 0, mathCosAddr: 0, mathPowAddr: 0, compiledCount: 0, inlinedLeaves: 0, avx2Pics: 0, bridgeCalls: 0, bridgeOps: [], arenaFull: false
+        bridgeAddr: 0, taLoadOtherAddr: 0, taStoreOtherAddr: 0, ldElemFastAddr: 0, stElemFastAddr: 0, mathSinAddr: 0, mathCosAddr: 0, mathPowAddr: 0, compiledCount: 0, inlinedLeaves: 0, avx2Pics: 0, bridgeCalls: 0, bridgeOps: [], arenaFull: false
     }
 }
 
@@ -456,6 +459,278 @@ fn emitTaStoreOtherHelper(): []byte {
     return b.bytes
 }
 
+// Wave 34: Shared L1i-resident full OP_LD_ELEM fast path for large functions (codeLen > 256).
+// Shrinks hot code ~10x in Mandreel / Typescript while keeping Float32Array (7), Int32Array (5),
+// Uint8Array (1), Float64Array (8), and dense SCHEMA_ARRAY in one flat L1i-hot leaf routine!
+// Input: RDX = objVal, RAX = keyVal, R14 = cageBase, R15 = TAG_INT.
+// Output: R10 = 0 (hit, RAX = elemVal) | R10 = 1 (miss, RAX preserved untouched!).
+fn emitLdElemFastHelper(): []byte {
+    var b = x64_v3.newBuf(512)
+    b.movRR(x64_v3.RCX, x64_v3.RDX)
+    b.shrImm(x64_v3.RCX, 48)
+    b.cmp32Imm(x64_v3.RCX, int(js_val.TAG16_OBJ))
+    let pNotObj = b.jccRel32(x64_v3.CC_NE)
+    b.mov32RR(x64_v3.RDX, x64_v3.RDX) // objOff
+
+    b.movRR(x64_v3.RCX, x64_v3.RAX)
+    b.xorRR(x64_v3.RCX, x64_v3.R15)
+    b.shrImm(x64_v3.RCX, 48)
+    let pNotInt = b.jccRel32(x64_v3.CC_NE)
+    b.mov32RR(x64_v3.RCX, x64_v3.RAX) // idx (RAX still untouched!)
+
+    b.movLoad32Sib(x64_v3.R8, x64_v3.R14, x64_v3.RDX, 1, 0) // shapeId
+    b.cmp32Imm(x64_v3.R8, int(js_cage.SCHEMA_TYPED_ARRAY))
+    let pNotTa = b.jccRel32(x64_v3.CC_NE)
+
+    // SCHEMA_TYPED_ARRAY: Int32 (5), Float32 (7), Uint8 (1), Float64 (8), then 0/2/4/3/6
+    b.movLoad32Sib(x64_v3.R8, x64_v3.R14, x64_v3.RDX, 1, 8) // length
+    b.cmp32RR(x64_v3.RCX, x64_v3.R8)
+    let pTaOob = b.jccRel32(x64_v3.CC_AE)
+    b.movLoad64Sib(x64_v3.R9, x64_v3.R14, x64_v3.RDX, 1, 32) // dataPtr
+    b.movLoad32Sib(x64_v3.R8, x64_v3.R14, x64_v3.RDX, 1, 4)
+    b.shr32Imm(x64_v3.R8, 24) // kind
+
+    b.cmp32Imm(x64_v3.R8, 7) // Float32Array (hottest in Mandreel!)
+    let pNotF32 = b.jccRel32(x64_v3.CC_NE)
+    b.movssLoadSib(0, x64_v3.R9, x64_v3.RCX, 4, 0)
+    b.cvtss2sd(0, 0)
+    emitBoxXmm0ToRax(mut &b)
+    b.movImm32(x64_v3.R10, 0)
+    b.ret()
+
+    b.patchRel32(pNotF32, b.pos())
+    b.cmp32Imm(x64_v3.R8, 5) // Int32Array
+    let pNotI32 = b.jccRel32(x64_v3.CC_NE)
+    b.movLoad32Sib(x64_v3.RAX, x64_v3.R9, x64_v3.RCX, 4, 0)
+    b.orRR(x64_v3.RAX, x64_v3.R15)
+    b.movImm32(x64_v3.R10, 0)
+    b.ret()
+
+    b.patchRel32(pNotI32, b.pos())
+    b.cmp32Imm(x64_v3.R8, 1) // Uint8Array
+    let pNotU8 = b.jccRel32(x64_v3.CC_NE)
+    b.movzx8Sib(x64_v3.RAX, x64_v3.R9, x64_v3.RCX, 1, 0)
+    b.orRR(x64_v3.RAX, x64_v3.R15)
+    b.movImm32(x64_v3.R10, 0)
+    b.ret()
+
+    b.patchRel32(pNotU8, b.pos())
+    b.cmp32Imm(x64_v3.R8, 8) // Float64Array
+    let pNotF64 = b.jccRel32(x64_v3.CC_NE)
+    b.movsdLoadSib(0, x64_v3.R9, x64_v3.RCX, 8, 0)
+    emitBoxXmm0ToRax(mut &b)
+    b.movImm32(x64_v3.R10, 0)
+    b.ret()
+
+    b.patchRel32(pNotF64, b.pos())
+    b.cmp32Imm(x64_v3.R8, 0) // Int8Array
+    let pNotI8 = b.jccRel32(x64_v3.CC_NE)
+    b.movsx8Sib(x64_v3.RAX, x64_v3.R9, x64_v3.RCX, 1, 0)
+    b.orRR(x64_v3.RAX, x64_v3.R15)
+    b.movImm32(x64_v3.R10, 0)
+    b.ret()
+
+    b.patchRel32(pNotI8, b.pos())
+    b.cmp32Imm(x64_v3.R8, 2) // Uint8ClampedArray
+    let pNotU8c = b.jccRel32(x64_v3.CC_NE)
+    b.movzx8Sib(x64_v3.RAX, x64_v3.R9, x64_v3.RCX, 1, 0)
+    b.orRR(x64_v3.RAX, x64_v3.R15)
+    b.movImm32(x64_v3.R10, 0)
+    b.ret()
+
+    b.patchRel32(pNotU8c, b.pos())
+    b.cmp32Imm(x64_v3.R8, 4) // Uint16Array
+    let pNotU16 = b.jccRel32(x64_v3.CC_NE)
+    b.movzx16Sib(x64_v3.RAX, x64_v3.R9, x64_v3.RCX, 2, 0)
+    b.orRR(x64_v3.RAX, x64_v3.R15)
+    b.movImm32(x64_v3.R10, 0)
+    b.ret()
+
+    b.patchRel32(pNotU16, b.pos())
+    b.cmp32Imm(x64_v3.R8, 3) // Int16Array
+    let pNotI16 = b.jccRel32(x64_v3.CC_NE)
+    b.movsx16Sib(x64_v3.RAX, x64_v3.R9, x64_v3.RCX, 2, 0)
+    b.orRR(x64_v3.RAX, x64_v3.R15)
+    b.movImm32(x64_v3.R10, 0)
+    b.ret()
+
+    b.patchRel32(pNotI16, b.pos()) // kind == 6: Uint32Array
+    b.movLoad32Sib(x64_v3.RAX, x64_v3.R9, x64_v3.RCX, 4, 0)
+    b.test32RR(x64_v3.RAX, x64_v3.RAX)
+    let pBigU32 = b.jccRel32(x64_v3.CC_S)
+    b.orRR(x64_v3.RAX, x64_v3.R15)
+    b.movImm32(x64_v3.R10, 0)
+    b.ret()
+    b.patchRel32(pBigU32, b.pos())
+    b.cvtsi2sdXmmR64(0, x64_v3.RAX)
+    b.movqR64Xmm(x64_v3.RAX, 0)
+    b.movImm32(x64_v3.R10, 0)
+    b.ret()
+
+    b.patchRel32(pTaOob, b.pos())
+    b.movImm64(x64_v3.RAX, js_val.JS_UNDEF)
+    b.movImm32(x64_v3.R10, 0)
+    b.ret()
+
+    // Dense SCHEMA_ARRAY
+    b.patchRel32(pNotTa, b.pos())
+    b.cmp32Imm(x64_v3.R8, int(js_cage.SCHEMA_ARRAY))
+    let pNotArr = b.jccRel32(x64_v3.CC_NE)
+    b.movLoad32Sib(x64_v3.R8, x64_v3.R14, x64_v3.RDX, 1, 8) // length
+    b.cmp32RR(x64_v3.RCX, x64_v3.R8)
+    let pArrOob = b.jccRel32(x64_v3.CC_AE)
+    b.movLoad32Sib(x64_v3.R8, x64_v3.R14, x64_v3.RDX, 1, 4) // auxOff
+    b.andImm(x64_v3.R8, -8)
+    b.test32RR(x64_v3.R8, x64_v3.R8)
+    let pArrNoBuf = b.jccRel32(x64_v3.CC_E)
+    b.leaSib(x64_v3.R9, x64_v3.R14, x64_v3.R8, 1, 8)
+    b.movLoad64Sib(x64_v3.R8, x64_v3.R9, x64_v3.RCX, 8, 0)
+    b.movImm64(x64_v3.R10, js_val.JS_HOLE)
+    b.cmpRR(x64_v3.R8, x64_v3.R10)
+    let pArrHole = b.jccRel32(x64_v3.CC_E)
+    b.movRR(x64_v3.RAX, x64_v3.R8)
+    b.movImm32(x64_v3.R10, 0)
+    b.ret()
+
+    b.patchRel32(pArrOob, b.pos())
+    b.patchRel32(pArrNoBuf, b.pos())
+    b.patchRel32(pArrHole, b.pos())
+    b.test32RR(x64_v3.RCX, x64_v3.RCX)
+    let pNegIdx = b.jccRel32(x64_v3.CC_S)
+    b.cmpMem32Imm(x64_v3.R14, int(js_cage.CAGE_ARR_PROTO_DIRTY_OFF), 0)
+    let pDirty = b.jccRel32(x64_v3.CC_NE)
+    b.movImm64(x64_v3.RAX, js_val.JS_UNDEF)
+    b.movImm32(x64_v3.R10, 0)
+    b.ret()
+
+    let bailPos = b.pos()
+    b.patchRel32(pNotObj, bailPos)
+    b.patchRel32(pNotInt, bailPos)
+    b.patchRel32(pNotArr, bailPos)
+    b.patchRel32(pNegIdx, bailPos)
+    b.patchRel32(pDirty, bailPos)
+    b.movImm32(x64_v3.R10, 1)
+    b.ret()
+    return b.bytes
+}
+
+// Wave 34: Shared L1i-resident full OP_ST_ELEM fast path for large functions (codeLen > 256).
+// Input: RDX = objVal, R9 = keyVal, RAX = val (preserved!), R14 = cageBase, R15 = TAG_INT.
+// Output: R10 = 0 on hit, R10 = 1 on bailout.
+fn emitStElemFastHelper(): []byte {
+    var b = x64_v3.newBuf(512)
+    b.movRR(x64_v3.RCX, x64_v3.RDX)
+    b.shrImm(x64_v3.RCX, 48)
+    b.cmp32Imm(x64_v3.RCX, int(js_val.TAG16_OBJ))
+    let pNotObj = b.jccRel32(x64_v3.CC_NE)
+    b.mov32RR(x64_v3.RDX, x64_v3.RDX) // objOff
+
+    b.movRR(x64_v3.RCX, x64_v3.R9)
+    b.xorRR(x64_v3.RCX, x64_v3.R15)
+    b.shrImm(x64_v3.RCX, 48)
+    let pNotInt = b.jccRel32(x64_v3.CC_NE)
+    b.mov32RR(x64_v3.RCX, x64_v3.R9) // idx
+
+    b.movLoad32Sib(x64_v3.R8, x64_v3.R14, x64_v3.RDX, 1, 0) // shapeId
+    b.cmp32Imm(x64_v3.R8, int(js_cage.SCHEMA_TYPED_ARRAY))
+    let pNotTa = b.jccRel32(x64_v3.CC_NE)
+
+    b.movLoad32Sib(x64_v3.R8, x64_v3.R14, x64_v3.RDX, 1, 8) // length
+    b.cmp32RR(x64_v3.RCX, x64_v3.R8)
+    let pTaOob = b.jccRel32(x64_v3.CC_AE)
+    b.movLoad64Sib(x64_v3.R9, x64_v3.R14, x64_v3.RDX, 1, 32) // dataPtr
+    b.movLoad32Sib(x64_v3.R8, x64_v3.R14, x64_v3.RDX, 1, 4)
+    b.shr32Imm(x64_v3.R8, 24) // kind
+
+    // Float32Array (7) / Float64Array (8) first (hottest in Mandreel / NavierStokes!)
+    b.cmp32Imm(x64_v3.R8, 7)
+    let pIntTa = b.jccRel32(x64_v3.CC_B)
+    let pFltBad = emitUnboxNumToXmm(mut &b, x64_v3.RAX, 0, x64_v3.R10)
+    b.cmp32Imm(x64_v3.R8, 7)
+    let pIsF64 = b.jccRel32(x64_v3.CC_NE)
+    b.cvtsd2ss(0, 0)
+    b.movssStoreSib(x64_v3.R9, x64_v3.RCX, 4, 0, 0)
+    b.movImm32(x64_v3.R10, 0)
+    b.ret()
+    b.patchRel32(pIsF64, b.pos())
+    b.movsdStoreSib(x64_v3.R9, x64_v3.RCX, 8, 0, 0)
+    b.movImm32(x64_v3.R10, 0)
+    b.ret()
+
+    // Integer TypedArrays
+    b.patchRel32(pIntTa, b.pos())
+    b.cmp32Imm(x64_v3.R8, 2) // Uint8ClampedArray -> bail
+    let pClamped = b.jccRel32(x64_v3.CC_E)
+    b.movRR(x64_v3.R10, x64_v3.RAX)
+    b.xorRR(x64_v3.R10, x64_v3.R15)
+    b.shrImm(x64_v3.R10, 48)
+    let pValNotInt = b.jccRel32(x64_v3.CC_NE)
+    b.mov32RR(x64_v3.R11, x64_v3.RAX)
+    let pHaveI32 = b.jmpRel32()
+
+    b.patchRel32(pValNotInt, b.pos())
+    let pNotNum = emitUnboxNumToXmm(mut &b, x64_v3.RAX, 0, x64_v3.R10)
+    b.cvttsd2siR32Xmm(x64_v3.R11, 0)
+    b.cmp32Imm(x64_v3.R11, -2147483648)
+    let pOor = b.jccRel32(x64_v3.CC_E)
+
+    b.patchRel32(pHaveI32, b.pos())
+    b.cmp32Imm(x64_v3.R8, 5)
+    let pLt5 = b.jccRel32(x64_v3.CC_B)
+    b.movStore32Sib(x64_v3.R9, x64_v3.RCX, 4, 0, x64_v3.R11)
+    b.movImm32(x64_v3.R10, 0)
+    b.ret()
+    b.patchRel32(pLt5, b.pos())
+    b.cmp32Imm(x64_v3.R8, 1)
+    let pGt1 = b.jccRel32(x64_v3.CC_A)
+    b.movStore8Sib(x64_v3.R9, x64_v3.RCX, 1, 0, x64_v3.R11)
+    b.movImm32(x64_v3.R10, 0)
+    b.ret()
+    b.patchRel32(pGt1, b.pos())
+    b.movStore16Sib(x64_v3.R9, x64_v3.RCX, 2, 0, x64_v3.R11)
+    b.movImm32(x64_v3.R10, 0)
+    b.ret()
+
+    // Dense SCHEMA_ARRAY store
+    b.patchRel32(pNotTa, b.pos())
+    b.cmp32Imm(x64_v3.R8, int(js_cage.SCHEMA_ARRAY))
+    let pNotArr = b.jccRel32(x64_v3.CC_NE)
+    b.movLoad32Sib(x64_v3.R8, x64_v3.R14, x64_v3.RDX, 1, 4) // auxOff
+    b.andImm(x64_v3.R8, -8)
+    b.test32RR(x64_v3.R8, x64_v3.R8)
+    let pNoBuf = b.jccRel32(x64_v3.CC_E)
+    b.movLoad32Sib(x64_v3.R10, x64_v3.R14, x64_v3.R8, 1, 4) // capWords
+    b.cmp32RR(x64_v3.RCX, x64_v3.R10)
+    let pArrOob = b.jccRel32(x64_v3.CC_AE)
+    b.leaSib(x64_v3.R9, x64_v3.R14, x64_v3.R8, 1, 8)
+    b.movStore64Sib(x64_v3.R9, x64_v3.RCX, 8, 0, x64_v3.RAX)
+    b.movLoad32Sib(x64_v3.R10, x64_v3.R14, x64_v3.RDX, 1, 8) // current length
+    b.cmp32RR(x64_v3.RCX, x64_v3.R10)
+    let pKeepLen = b.jccRel32(x64_v3.CC_B)
+    b.add32Imm(x64_v3.RCX, 1)
+    b.movStore32Sib(x64_v3.R14, x64_v3.RDX, 1, 8, x64_v3.RCX)
+    b.patchRel32(pKeepLen, b.pos())
+    emitArrRefMark(mut &b, x64_v3.RDX, x64_v3.RAX)
+    emitCardBarrier(mut &b, x64_v3.RDX)
+    b.movImm32(x64_v3.R10, 0)
+    b.ret()
+
+    let bailPos = b.pos()
+    b.patchRel32(pNotObj, bailPos)
+    b.patchRel32(pNotInt, bailPos)
+    b.patchRel32(pTaOob, bailPos)
+    b.patchRel32(pFltBad, bailPos)
+    b.patchRel32(pClamped, bailPos)
+    b.patchRel32(pNotNum, bailPos)
+    b.patchRel32(pOor, bailPos)
+    b.patchRel32(pNotArr, bailPos)
+    b.patchRel32(pNoBuf, bailPos)
+    b.patchRel32(pArrOob, bailPos)
+    b.movImm32(x64_v3.R10, 1)
+    b.ret()
+    return b.bytes
+}
+
 pub fn newJitEngine(): JitEngine {
     let arena = cMmapJit(nullPtr(), JIT_ARENA_SIZE, PROT_READ | PROT_WRITE, MAP_PRIV_ANON | 0x4000, -1, 0)
     let arenaAddr = cPtrAddrJit(arena)
@@ -477,7 +752,13 @@ pub fn newJitEngine(): JitEngine {
     let taStOff = (taLdOff + len(taLdCode) + 31) & (~31)
     let taStCode = emitTaStoreOtherHelper()
     for i in 0..len(taStCode) { cPokeByteJit(arena, taStOff + i, int(taStCode[i])) }
-    let hotStart = (taStOff + len(taStCode) + 63) & (~63)
+    let ldElemOff = (taStOff + len(taStCode) + 31) & (~31)
+    let ldElemCode = emitLdElemFastHelper()
+    for i in 0..len(ldElemCode) { cPokeByteJit(arena, ldElemOff + i, int(ldElemCode[i])) }
+    let stElemOff = (ldElemOff + len(ldElemCode) + 31) & (~31)
+    let stElemCode = emitStElemFastHelper()
+    for i in 0..len(stElemCode) { cPokeByteJit(arena, stElemOff + i, int(stElemCode[i])) }
+    let hotStart = (stElemOff + len(stElemCode) + 63) & (~63)
     let _rx = cMprotectJit(arena, JIT_ARENA_SIZE, PROT_READ | PROT_EXEC)
 
     let bAddr = cBridgeAddr(jitSlowBridge)
@@ -498,6 +779,8 @@ pub fn newJitEngine(): JitEngine {
         bridgeAddr: bAddr,
         taLoadOtherAddr: arenaAddr + taLdOff,
         taStoreOtherAddr: arenaAddr + taStOff,
+        ldElemFastAddr: arenaAddr + ldElemOff,
+        stElemFastAddr: arenaAddr + stElemOff,
         mathSinAddr: sinAddr,
         mathCosAddr: cosAddr,
         mathPowAddr: powAddr,
@@ -530,8 +813,8 @@ fn newTypeCtx(): TypeCtx {
     return TypeCtx{
         accType: TY_UNK,
         accReg: -1,
-        regType: array(16, TY_UNK),
-        regShape: array(16, js_val.NO_SHAPE),
+        regType: array(32, TY_UNK),
+        regShape: array(32, js_val.NO_SHAPE),
         cachedObjReg: -1
     }
 }
@@ -540,14 +823,14 @@ fn (t: mut &TypeCtx) clear() {
     t.accType = TY_UNK
     t.accReg = -1
     t.cachedObjReg = -1
-    for i in 0..16 {
+    for i in 0..32 {
         t.regType[i] = TY_UNK
         t.regShape[i] = js_val.NO_SHAPE
     }
 }
 
 fn (t: mut &TypeCtx) invalidateReg(r: int) {
-    if r >= 0 && r < 16 {
+    if r >= 0 && r < 32 {
         t.regType[r] = TY_UNK
         t.regShape[r] = js_val.NO_SHAPE
     }
@@ -556,19 +839,19 @@ fn (t: mut &TypeCtx) invalidateReg(r: int) {
 }
 
 fn (t: &TypeCtx) isRegInt(r: int): bool {
-    return r >= 0 && r < 16 && t.regType[r] == TY_INT
+    return r >= 0 && r < 32 && t.regType[r] == TY_INT
 }
 
 fn (t: &TypeCtx) isRegF64(r: int): bool {
-    return r >= 0 && r < 16 && t.regType[r] == TY_F64
+    return r >= 0 && r < 32 && t.regType[r] == TY_F64
 }
 
 fn (t: &TypeCtx) regTy(r: int): byte {
-    return if r >= 0 && r < 16 { t.regType[r] } else { TY_UNK }
+    return if r >= 0 && r < 32 { t.regType[r] } else { TY_UNK }
 }
 
 fn (t: mut &TypeCtx) setRegInt(r: int) {
-    if r >= 0 && r < 16 {
+    if r >= 0 && r < 32 {
         t.regType[r] = TY_INT
         t.regShape[r] = js_val.NO_SHAPE
     }
@@ -1411,14 +1694,14 @@ fn emitBytecodeStream(
         if op == js_bc.OP_LDAR {
             if ctx.accReg != a {
                 hb.movLoad64(x64_v3.RAX, x64_v3.RBX, a * 8)
-                ctx.accType = if a < 16 { ctx.regType[a] } else { TY_UNK }
+                ctx.accType = if a < 32 { ctx.regType[a] } else { TY_UNK }
                 ctx.accReg = a
             }
             continue
         }
         if op == js_bc.OP_STAR {
             hb.movStore64(x64_v3.RBX, a * 8, x64_v3.RAX)
-            if a < 16 {
+            if a < 32 {
                 ctx.regType[a] = ctx.accType
                 ctx.regShape[a] = js_val.NO_SHAPE
             }
@@ -1429,9 +1712,9 @@ fn emitBytecodeStream(
         if op == js_bc.OP_MOV {
             hb.movLoad64(x64_v3.RCX, x64_v3.RBX, b * 8)
             hb.movStore64(x64_v3.RBX, a * 8, x64_v3.RCX)
-            if a < 16 {
-                ctx.regType[a] = if b < 16 { ctx.regType[b] } else { TY_UNK }
-                ctx.regShape[a] = if b < 16 { ctx.regShape[b] } else { js_val.NO_SHAPE }
+            if a < 32 {
+                ctx.regType[a] = if b < 32 { ctx.regType[b] } else { TY_UNK }
+                ctx.regShape[a] = if b < 32 { ctx.regShape[b] } else { js_val.NO_SHAPE }
             }
             if ctx.accReg == a { ctx.accReg = -1 }
             if ctx.cachedObjReg == a { ctx.cachedObjReg = -1 }
@@ -1703,6 +1986,21 @@ fn emitBytecodeStream(
         if op == js_bc.OP_JMP_FALSE || op == js_bc.OP_JMP_TRUE {
             let isTrue = op == js_bc.OP_JMP_TRUE
             let tgt = pc + 1 + sbx
+            // Wave 34: Type-specialized truthiness branches (8-9B vs 145B!)
+            if ctx.accType == TY_BOOL {
+                hb.cmp32Imm(x64_v3.RAX, 3) // JS_TRUE low32 == 3, JS_FALSE low32 == 2
+                append(mut &bcPatches, PatchRef{at: hb.jccRel32(if isTrue { x64_v3.CC_E } else { x64_v3.CC_NE }), targetPc: tgt})
+                continue
+            }
+            if ctx.accType == TY_INT {
+                hb.test32RR(x64_v3.RAX, x64_v3.RAX)
+                append(mut &bcPatches, PatchRef{at: hb.jccRel32(if isTrue { x64_v3.CC_NE } else { x64_v3.CC_E }), targetPc: tgt})
+                continue
+            }
+            if ctx.accType == TY_OBJ {
+                if isTrue { append(mut &bcPatches, PatchRef{at: hb.jmpRel32(), targetPc: tgt}) }
+                continue
+            }
             // Fast path: JS_TRUE / JS_FALSE / JS_NULL / JS_UNDEF / TAG_INT / TAG_OBJ!
             hb.movImm64(x64_v3.RCX, js_val.JS_TRUE)
             hb.cmpRR(x64_v3.RAX, x64_v3.RCX)
@@ -2609,7 +2907,7 @@ fn emitBytecodeStream(
             hb.movImm64(x64_v3.RAX, js_val.JS_FALSE)
             hb.addRR(x64_v3.RAX, x64_v3.RCX)
             let resumePos = hb.pos()
-            ctx.accType = TY_UNK
+            ctx.accType = TY_BOOL
 
             if pCold1 >= 0 {
                 let coldStart = cb.pos()
@@ -2713,7 +3011,7 @@ fn emitBytecodeStream(
             hb.movImm64(x64_v3.RAX, js_val.JS_FALSE)
             hb.addRR(x64_v3.RAX, x64_v3.RCX)
             let resumePos = hb.pos()
-            ctx.accType = TY_UNK
+            ctx.accType = TY_BOOL
 
             if pCold >= 0 {
                 let coldStart = cb.pos()
@@ -2811,7 +3109,7 @@ fn emitBytecodeStream(
             hb.movImm64(x64_v3.RAX, js_val.JS_TRUE)
             let resumePos = hb.pos()
             hb.patchRel32(pDone, resumePos)
-            ctx.accType = TY_UNK
+            ctx.accType = TY_BOOL
 
             let coldStart = cb.pos()
             append(coldLinks, ColdLink{hotPatchAt: pCold, coldTarget: coldStart})
@@ -2918,7 +3216,7 @@ fn emitBytecodeStream(
             hb.movImm64(x64_v3.RAX, js_val.JS_FALSE)
             let resumePos = hb.pos()
             hb.patchRel32(pDoneTrue, resumePos)
-            ctx.accType = TY_UNK
+            ctx.accType = TY_BOOL
 
             let coldStart = cb.pos()
             append(coldLinks, ColdLink{hotPatchAt: pNotObj, coldTarget: coldStart})
@@ -2999,7 +3297,7 @@ fn emitBytecodeStream(
             hb.movImm64(x64_v3.RAX, js_val.JS_TRUE)
             let resumePos = hb.pos()
             hb.patchRel32(pDoneFalse, resumePos)
-            ctx.accType = TY_UNK
+            ctx.accType = TY_BOOL
 
             let coldStart = cb.pos()
             append(coldLinks, ColdLink{hotPatchAt: pRhsTag, coldTarget: coldStart})
@@ -3046,8 +3344,20 @@ fn emitBytecodeStream(
             let isLoad = op == js_bc.OP_LD_GLOBAL_IC
             let st = int(vm.ics.getState(icBase, bx))
             let gOff = int(vm.h.globalOff)
+            // Wave 34: Compile-time global slot resolution when global is already defined (shrinks st==0 global ops 4x in Mandreel!)
+            var knownSlot = -1
             if st == 1 {
-                let slot = int(vm.ics.getSlot(icBase, bx, 0))
+                knownSlot = int(vm.ics.getSlot(icBase, bx, 0))
+            } else {
+                let gSid = vm.h.cellShape(vm.h.globalOff)
+                if gSid != js_cage.SCHEMA_DICT {
+                    let gSym = vm.ics.getKeySym(icBase, bx)
+                    let sl = vm.h.lookupSchemaSlot(gSid, gSym)
+                    if sl >= 0 { knownSlot = sl }
+                }
+            }
+            if knownSlot >= 0 {
+                let slot = knownSlot
                 // Soundness: globalOff slots are strictly append-only unless deleted (-> SCHEMA_DICT)!
                 hb.cmpMem32Imm(x64_v3.R14, gOff, int(js_cage.SCHEMA_DICT))
                 let pMiss = hb.jccRel32(x64_v3.CC_E)
@@ -3055,7 +3365,7 @@ fn emitBytecodeStream(
                     if isLoad { hb.movLoad64(x64_v3.RAX, x64_v3.R14, gOff + 8 + slot * 8) }
                     else {
                         hb.movStore64(x64_v3.R14, gOff + 8 + slot * 8, x64_v3.RAX)
-                        if ctx.accType != TY_INT {
+                        if ctx.accType != TY_INT && ctx.accType != TY_F64 && ctx.accType != TY_BOOL {
                             hb.movImm32(x64_v3.RDX, gOff)
                             emitCardBarrier(hb, x64_v3.RDX)
                         }
@@ -3067,7 +3377,7 @@ fn emitBytecodeStream(
                         hb.movLoad64Sib(x64_v3.RAX, x64_v3.R14, x64_v3.RDX, 1, 8 + (slot - 7) * 8)
                     } else {
                         hb.movStore64Sib(x64_v3.R14, x64_v3.RDX, 1, 8 + (slot - 7) * 8, x64_v3.RAX)
-                        if ctx.accType != TY_INT {
+                        if ctx.accType != TY_INT && ctx.accType != TY_F64 && ctx.accType != TY_BOOL {
                             hb.movImm32(x64_v3.RDX, gOff)
                             emitCardBarrier(hb, x64_v3.RDX)
                         }
@@ -3731,6 +4041,88 @@ fn emitBytecodeStream(
 
         // ---- Fast Dense SCHEMA_ARRAY + SCHEMA_TYPED_ARRAY (Uint8 / Int32 inline, others shared L1i helper!) ----
         if op == js_bc.OP_LD_ELEM {
+            // Wave 34: Large functions (> 512 bytecodes, e.g. Mandreel/Typescript) call shared L1i-resident ldElemFast (24B vs 240B!)
+            if codeLen > 512 && !isInline {
+                hb.movLoad64(x64_v3.RDX, x64_v3.RBX, a * 8)
+                hb.movImm64(x64_v3.R10, js_val.intBitsToU64(jit.ldElemFastAddr))
+                hb.callReg(x64_v3.R10)
+                hb.test32RR(x64_v3.R10, x64_v3.R10)
+                let pBail = hb.jccRel32(x64_v3.CC_NE)
+                let resumePos = hb.pos()
+                ctx.accType = TY_UNK
+
+                // Cold stub: dynamic string-key obj[key] via megaProp, then SLOW_LD_ELEM bridge
+                let strKeyStart = cb.pos()
+                append(coldLinks, ColdLink{hotPatchAt: pBail, coldTarget: strKeyStart})
+                cb.movLoad64(x64_v3.RDX, x64_v3.RBX, a * 8)
+                let pNotObj = emitObjTagCheck(cb, x64_v3.RDX, x64_v3.RDX)
+                cb.movRR(x64_v3.R8, x64_v3.RAX)
+                cb.shrImm(x64_v3.R8, 48)
+                cb.cmp32Imm(x64_v3.R8, int(js_val.TAG16_HSTR))
+                let pTryIstr1 = cb.jccRel32(x64_v3.CC_NE)
+                cb.mov32RR(x64_v3.RCX, x64_v3.RAX)
+                cb.test32RR(x64_v3.RCX, x64_v3.RCX)
+                let pHeapStr = cb.jccRel32(x64_v3.CC_S)
+                let pHaveSym1 = cb.jmpRel32()
+
+                cb.patchRel32(pTryIstr1, cb.pos())
+                cb.cmp32Imm(x64_v3.R8, int(js_val.TAG16_ISTR_BASE) + 1)
+                let pNotStrKey = cb.jccRel32(x64_v3.CC_NE)
+                cb.mov32RR(x64_v3.RCX, x64_v3.RAX)
+                cb.and32Imm(x64_v3.RCX, 0xFF)
+                cb.movLoad32Sib(x64_v3.RCX, x64_v3.R14, x64_v3.RCX, 4, int(js_cage.CAGE_ASCII_SYM_OFF))
+                cb.cmp32Imm(x64_v3.RCX, -1)
+                let pAsciiUnset = cb.jccRel32(x64_v3.CC_E)
+
+                cb.patchRel32(pHaveSym1, cb.pos())
+                cb.movLoad32Sib(x64_v3.R8, x64_v3.R14, x64_v3.RDX, 1, 0)
+                cb.mov32RR(x64_v3.R9, x64_v3.RCX)
+                cb.movImm32(x64_v3.R10, -1640531535)
+                cb.imul32RR(x64_v3.R9, x64_v3.R10)
+                cb.xor32RR(x64_v3.R9, x64_v3.R8)
+                cb.imul32RR(x64_v3.R9, x64_v3.R10)
+                cb.shr32Imm(x64_v3.R9, 18)
+                cb.shl32Imm(x64_v3.R9, 4)
+                cb.mov32RR(x64_v3.R11, x64_v3.RCX)
+                cb.shlImm(x64_v3.R11, 32)
+                cb.orRR(x64_v3.R11, x64_v3.R8)
+                cb.movImm64(x64_v3.R10, js_val.intBitsToU64(vm.h.megaPropAddr))
+                cb.movLoad64Sib(x64_v3.R8, x64_v3.R10, x64_v3.R9, 1, 0)
+                cb.cmpRR(x64_v3.R8, x64_v3.R11)
+                let pMegaMiss = cb.jccRel32(x64_v3.CC_NE)
+                cb.movLoad64Sib(x64_v3.R9, x64_v3.R10, x64_v3.R9, 1, 8)
+                cb.mov32RR(x64_v3.RCX, x64_v3.R9)
+                cb.test32RR(x64_v3.RCX, x64_v3.RCX)
+                let pElemProto = cb.jccRel32(x64_v3.CC_S)
+                var elemOvMisses: []int = []
+                emitDynObjSlotAccess(cb, x64_v3.RDX, x64_v3.RCX, false, mut &elemOvMisses)
+                append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumePos})
+
+                cb.patchRel32(pElemProto, cb.pos())
+                cb.movRR(x64_v3.RDX, x64_v3.R9)
+                cb.shrImm(x64_v3.RDX, 32)
+                cb.test32RR(x64_v3.RDX, x64_v3.RDX)
+                let pElemNotMiss = cb.jccRel32(x64_v3.CC_NE)
+                cb.movImm64(x64_v3.RAX, js_val.JS_UNDEF)
+                append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumePos})
+                cb.patchRel32(pElemNotMiss, cb.pos())
+                cb.and32Imm(x64_v3.RCX, 0x7FFFFFFF)
+                emitDynObjSlotAccess(cb, x64_v3.RDX, x64_v3.RCX, false, mut &elemOvMisses)
+                append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumePos})
+
+                let coldStart = cb.pos()
+                cb.patchRel32(pNotObj, coldStart)
+                cb.patchRel32(pHeapStr, coldStart)
+                cb.patchRel32(pNotStrKey, coldStart)
+                cb.patchRel32(pAsciiUnset, coldStart)
+                cb.patchRel32(pMegaMiss, coldStart)
+                for mi in 0..len(elemOvMisses) { cb.patchRel32(elemOvMisses[mi], coldStart) }
+                cb.movLoad64(x64_v3.RDX, x64_v3.RBX, a * 8)
+                cb.movRR(x64_v3.RCX, x64_v3.RAX)
+                emitBridgeCall(cb, jit.bridgeAddr, SLOW_LD_ELEM, fnId)
+                append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumePos})
+                continue
+            }
             hb.movLoad64(x64_v3.RDX, x64_v3.RBX, a * 8)
             let pObj = emitObjTagCheck(hb, x64_v3.RDX, x64_v3.RDX)
             var pIdx = -1
@@ -3889,6 +4281,24 @@ fn emitBytecodeStream(
         }
 
         if op == js_bc.OP_ST_ELEM {
+            // Wave 34: Large functions (> 512 bytecodes, e.g. Mandreel/Typescript) call shared L1i-resident stElemFast (28B vs 260B!)
+            if codeLen > 512 && !isInline {
+                hb.movLoad64(x64_v3.RDX, x64_v3.RBX, a * 8)
+                hb.movLoad64(x64_v3.R9, x64_v3.RBX, b * 8)
+                hb.movImm64(x64_v3.R10, js_val.intBitsToU64(jit.stElemFastAddr))
+                hb.callReg(x64_v3.R10)
+                hb.test32RR(x64_v3.R10, x64_v3.R10)
+                let pBail = hb.jccRel32(x64_v3.CC_NE)
+                let resumePos = hb.pos()
+
+                let coldStart = cb.pos()
+                append(coldLinks, ColdLink{hotPatchAt: pBail, coldTarget: coldStart})
+                cb.movLoad64(x64_v3.RDX, x64_v3.RBX, a * 8)
+                cb.movLoad64(x64_v3.RCX, x64_v3.RBX, b * 8)
+                emitBridgeCall(cb, jit.bridgeAddr, SLOW_ST_ELEM, fnId)
+                append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumePos})
+                continue
+            }
             hb.movLoad64(x64_v3.RDX, x64_v3.RBX, a * 8)
             hb.movLoad64(x64_v3.R9, x64_v3.RBX, b * 8) // key
             let pObj = emitObjTagCheck(hb, x64_v3.RDX, x64_v3.RDX)
