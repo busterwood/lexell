@@ -50,10 +50,16 @@ pub const CARD_BASE: u32          = 0x00010000
 pub const CARD_SHIFT: int         = 9
 // First 64 bytes of Card Table map the PROT_NONE Null Guard Page (0..64KB) and are never touched by cards:
 // reuse bytes +0..+7 as Tier-1 inline Nursery bump-allocation metadata directly addressed via R14!
-pub const CAGE_NURSERY_TOP_OFF: u32 = 0x00010000
-pub const CAGE_NURSERY_LIM_OFF: u32 = 0x00010004
-pub const SCHEMA_PROTO_SLOTS: int   = 65536
-pub const SCHEMA_PROTO_BYTES: int   = SCHEMA_PROTO_SLOTS * 4
+pub const CAGE_NURSERY_TOP_OFF: u32     = 0x00010000
+pub const CAGE_NURSERY_LIM_OFF: u32     = 0x00010004
+pub const CAGE_STR_PROTO_DIRTY_OFF: u32 = 0x00010008
+pub const SCHEMA_PROTO_SLOTS: int       = 65536
+pub const SCHEMA_PROTO_BYTES: int       = SCHEMA_PROTO_SLOTS * 4
+pub const MEGA_CACHE_SLOTS: int         = 16384
+pub const MEGA_CACHE_BYTES: int         = MEGA_CACHE_SLOTS * 16
+pub const HSTR_FLAT_SLOTS: int          = 524288
+pub const HSTR_FLAT_BYTES: int          = HSTR_FLAT_SLOTS * 16
+pub const STR_DATA_BYTES: int           = 64 * 1024 * 1024
 pub const NURSERY_BASE: u32       = 0x00810000
 pub const NURSERY_HARD_END: u32   = 0x01810000
 pub const NURSERY_SOFT_LIMIT: u32 = 0x01610000
@@ -163,6 +169,17 @@ pub type Heap = record {
     pub schemas: []Schema
     pub schemaProto: ptr
     pub schemaProtoAddr: int
+    pub megaProp: ptr
+    pub megaPropAddr: int
+    pub megaMeth: ptr
+    pub megaMethAddr: int
+    pub megaDirty: bool
+    pub megaHasNursery: bool
+    pub hstrFlat: ptr
+    pub hstrFlatAddr: int
+    pub strDataArena: ptr
+    pub strDataAddr: int
+    pub strDataTop: int
     pub transitions: FastMap[u64, u32]  // ((parentSchema << 32) | symId) -> childSchema
     pub protoEpoch: u32
     pub arrayProtoIsClean: bool
@@ -235,6 +252,18 @@ pub fn newHeap(): Heap {
     let spTable = cMmap(nullPtr(), SCHEMA_PROTO_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)
     let spAddr = cPtrAddr(spTable)
     if spAddr == 0 || spAddr == -1 { panic("js_cage: schemaProto mmap failed") }
+    let mpTable = cMmap(nullPtr(), MEGA_CACHE_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)
+    let mpAddr = cPtrAddr(mpTable)
+    if mpAddr == 0 || mpAddr == -1 { panic("js_cage: megaProp mmap failed") }
+    let mmTable = cMmap(nullPtr(), MEGA_CACHE_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)
+    let mmAddr = cPtrAddr(mmTable)
+    if mmAddr == 0 || mmAddr == -1 { panic("js_cage: megaMeth mmap failed") }
+    let hfTable = cMmap(nullPtr(), HSTR_FLAT_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)
+    let hfAddr = cPtrAddr(hfTable)
+    if hfAddr == 0 || hfAddr == -1 { panic("js_cage: hstrFlat mmap failed") }
+    let sdArena = cMmap(nullPtr(), STR_DATA_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)
+    let sdAddr = cPtrAddr(sdArena)
+    if sdAddr == 0 || sdAddr == -1 { panic("js_cage: strDataArena mmap failed") }
     var h = Heap{
         cage: cage,
         cageAddr: addr,
@@ -250,6 +279,17 @@ pub fn newHeap(): Heap {
         schemas: schemas,
         schemaProto: spTable,
         schemaProtoAddr: spAddr,
+        megaProp: mpTable,
+        megaPropAddr: mpAddr,
+        megaMeth: mmTable,
+        megaMethAddr: mmAddr,
+        megaDirty: false,
+        megaHasNursery: false,
+        hstrFlat: hfTable,
+        hstrFlatAddr: hfAddr,
+        strDataArena: sdArena,
+        strDataAddr: sdAddr,
+        strDataTop: 0,
         transitions: newFastMap(),
         protoEpoch: u32(1),
         arrayProtoIsClean: true,
@@ -334,7 +374,99 @@ pub fn (h: mut &Heap) syncCageNurseryFromMem() {
     }
 }
 
+pub fn megaCacheIdx(shapeId: u32, symId: u32): int {
+    let symMix = u32((int(symId) *% 2654435761) & 0xFFFFFFFF)
+    let x = shapeId ^ symMix
+    let h = u32((int(x) *% 2654435761) & 0xFFFFFFFF)
+    return int(h >> 18)
+}
+
+pub fn (h: mut &Heap) putMegaPropOwn(shapeId: u32, symId: u32, slotIdx: int) {
+    if isNull(h.megaProp) || shapeId == u32(0) || shapeId == SCHEMA_DICT || slotIdx < 0 || slotIdx >= 65000 { return }
+    h.megaDirty = true
+    let idx = megaCacheIdx(shapeId, symId)
+    let key = (u64(symId) << 32) | u64(shapeId)
+    pokeU64(h.megaProp, idx * 2, key)
+    pokeU64(h.megaProp, idx * 2 + 1, u64(slotIdx))
+}
+
+pub fn (h: mut &Heap) putMegaPropProto(shapeId: u32, symId: u32, holderOff: u32, hSlot: int) {
+    if isNull(h.megaProp) || shapeId == u32(0) || shapeId == SCHEMA_DICT || hSlot < 0 || hSlot >= 65000 { return }
+    h.megaDirty = true
+    if isInNursery(holderOff) { h.megaHasNursery = true }
+    let idx = megaCacheIdx(shapeId, symId)
+    let key = (u64(symId) << 32) | u64(shapeId)
+    let meta = (u64(holderOff) << 32) | u64(u32(0x80000000) | u32(hSlot))
+    pokeU64(h.megaProp, idx * 2, key)
+    pokeU64(h.megaProp, idx * 2 + 1, meta)
+}
+
+pub fn (h: mut &Heap) putMegaMeth(shapeId: u32, symId: u32, mVal: js_val.JsVal) {
+    if isNull(h.megaMeth) || shapeId == u32(0) || shapeId == SCHEMA_DICT { return }
+    h.megaDirty = true
+    if js_val.isObj(mVal) && isInNursery(js_val.asObjOff(mVal)) { h.megaHasNursery = true }
+    let idx = megaCacheIdx(shapeId, symId)
+    let key = (u64(symId) << 32) | u64(shapeId)
+    pokeU64(h.megaMeth, idx * 2, key)
+    pokeU64(h.megaMeth, idx * 2 + 1, mVal)
+}
+
+pub fn (h: mut &Heap) clearMegaCaches() {
+    if !h.megaDirty { return }
+    h.megaDirty = false
+    h.megaHasNursery = false
+    if !isNull(h.megaProp) {
+        for i in 0..MEGA_CACHE_SLOTS { pokeU64(h.megaProp, i * 2, u64(0)) }
+    }
+    if !isNull(h.megaMeth) {
+        for i in 0..MEGA_CACHE_SLOTS { pokeU64(h.megaMeth, i * 2, u64(0)) }
+    }
+}
+
+pub fn (h: mut &Heap) cacheFlatStr(v: js_val.JsVal) {
+    if !js_val.isHeapStr(v) || isNull(h.hstrFlat) || isNull(h.strDataArena) { return }
+    let isHeap = js_val.hstrIsHeap(v)
+    let id = int(js_val.hstrId(v))
+    if id < 0 || id >= 262144 { return }
+    let slot = if isHeap { id + 262144 } else { id }
+    if peekU64(h.hstrFlat, slot * 2) != u64(0) { return }
+    if isHeap && (h.heapStrs[id].flags & HSTR_ROPE) != byte(0) { h.flattenStr(v) }
+    let n = if !isHeap { len(h.symNames[id]) } else { len(h.heapStrs[id].text) }
+    if n <= 0 || h.strDataTop + n > STR_DATA_BYTES { return }
+    let base = h.strDataTop
+    if !isHeap {
+        let s = &h.symNames[id]
+        for i in 0..n { cPokeByte(h.strDataArena, base + i, int(strByte(s, i))) }
+    } else {
+        let s = &h.heapStrs[id].text
+        for i in 0..n { cPokeByte(h.strDataArena, base + i, int(strByte(s, i))) }
+    }
+    h.strDataTop = (base + n + 7) & (~7)
+    pokeU64(h.hstrFlat, slot * 2, js_val.intBitsToU64(h.strDataAddr + base))
+    pokeU64(h.hstrFlat, slot * 2 + 1, u64(n))
+}
+
 pub fn (h: mut &Heap) destroy() {
+    if !isNull(h.strDataArena) {
+        let _r6 = cMunmap(h.strDataArena, STR_DATA_BYTES)
+        h.strDataArena = nullPtr()
+        h.strDataAddr = 0
+    }
+    if !isNull(h.hstrFlat) {
+        let _r5 = cMunmap(h.hstrFlat, HSTR_FLAT_BYTES)
+        h.hstrFlat = nullPtr()
+        h.hstrFlatAddr = 0
+    }
+    if !isNull(h.megaMeth) {
+        let _r4 = cMunmap(h.megaMeth, MEGA_CACHE_BYTES)
+        h.megaMeth = nullPtr()
+        h.megaMethAddr = 0
+    }
+    if !isNull(h.megaProp) {
+        let _r3 = cMunmap(h.megaProp, MEGA_CACHE_BYTES)
+        h.megaProp = nullPtr()
+        h.megaPropAddr = 0
+    }
     if !isNull(h.schemaProto) {
         let _r2 = cMunmap(h.schemaProto, SCHEMA_PROTO_BYTES)
         h.schemaProto = nullPtr()
@@ -719,6 +851,7 @@ pub fn (h: mut &Heap) strByteAt(v: js_val.JsVal, idx: int): int {
         return int(js_val.inlineStrByte(v, idx))
     }
     if js_val.isHeapStr(v) {
+        h.cacheFlatStr(v)
         let id = int(js_val.hstrId(v))
         if !js_val.hstrIsHeap(v) {
             if idx >= len(h.symNames[id]) { return -1 }
@@ -1017,12 +1150,17 @@ pub fn (h: mut &Heap) getProp(objOff: u32, symId: js_val.SymId): js_val.JsVal {
 pub fn (h: mut &Heap) setProp(objOff: u32, symId: js_val.SymId, val: js_val.JsVal) {
     let sid = h.cellShape(objOff)
     if sid == SCHEMA_DICT {
+        if objOff == h.stringProtoOff { h.writeU32(CAGE_STR_PROTO_DIRTY_OFF, u32(1)) }
         h.dictSet(objOff, symId, val)
         return
     }
     let sl = h.lookupSchemaSlot(sid, symId)
     if sl >= 0 {
+        if objOff == h.stringProtoOff { h.writeU32(CAGE_STR_PROTO_DIRTY_OFF, u32(1)) }
         h.writeObjSlot(objOff, sl, val)
+        if int(sid) < len(h.schemas) && (h.schemas[int(sid)].flags & SFLAG_IS_PROTO) != u16(0) && (js_val.isObj(val) || js_val.isAccessor(val)) {
+            h.clearMegaCaches()
+        }
         return
     }
     // Global object has its own dedicated singleton schema: append new global properties in-place in O(1)!
@@ -1049,11 +1187,19 @@ pub fn (h: mut &Heap) setProp(objOff: u32, symId: js_val.SymId, val: js_val.JsVa
     let newSlot = int(h.schemas[int(nextSid)].slotIdx)
     h.setCellShape(objOff, nextSid)
     h.writeObjSlot(objOff, newSlot, val)
+    if int(sid) < len(h.schemas) && (h.schemas[int(sid)].flags & SFLAG_IS_PROTO) != u16(0) {
+        h.clearMegaCaches()
+    }
 }
 
 pub fn (h: mut &Heap) deleteProp(objOff: u32, symId: js_val.SymId): bool {
-    if h.cellShape(objOff) != SCHEMA_DICT {
-        if h.lookupSchemaSlot(h.cellShape(objOff), symId) < 0 { return true }
+    if objOff == h.stringProtoOff { h.writeU32(CAGE_STR_PROTO_DIRTY_OFF, u32(1)) }
+    let curSid = h.cellShape(objOff)
+    if curSid != SCHEMA_DICT {
+        if h.lookupSchemaSlot(curSid, symId) < 0 { return true }
+        if int(curSid) < len(h.schemas) && (h.schemas[int(curSid)].flags & SFLAG_IS_PROTO) != u16(0) {
+            h.clearMegaCaches()
+        }
         h.transitionToDict(objOff)
     }
     let auxOff = h.cellAuxOff(objOff)
@@ -1416,6 +1562,7 @@ pub fn (h: mut &Heap) collectMinor(stackBase: ptr, activeRbx: ptr): GcStats {
 
     // 5. O(1) Nursery reset
     h.nurseryTop = NURSERY_BASE
+    if h.megaHasNursery { h.clearMegaCaches() }
     if h.oldLiveCells >= h.oldMajorThreshold || (h.oldVarTop - OLD_VAR_BASE) > u32(256 * 1024 * 1024) {
         h.needMajorGc = true
     }
@@ -1624,14 +1771,20 @@ pub fn (h: mut &Heap) collectMajor(stackBase: ptr, activeRbx: ptr): GcStats {
                 h.heapStrs[i].text = ""
                 h.heapStrs[i].left = js_val.JS_UNDEF
                 h.heapStrs[i].right = js_val.JS_UNDEF
+                if i < 262144 && !isNull(h.hstrFlat) { pokeU64(h.hstrFlat, (i + 262144) * 2, u64(0)) }
                 append(mut &h.freeHeapStrs, u32(i))
                 sweptStrs += 1
             }
         }
     }
+    if h.strDataTop > 32 * 1024 * 1024 && !isNull(h.hstrFlat) {
+        for i in 0..HSTR_FLAT_SLOTS { pokeU64(h.hstrFlat, i * 2, u64(0)) }
+        h.strDataTop = 0
+    }
 
     // 5. Compact Old-Gen Variable-Length Slab only when >= 256 MiB used (keeps SplayLatency pauses tiny!)
     let reclaimedVar = if (h.oldVarTop - OLD_VAR_BASE) >= u32(256 * 1024 * 1024) { h.compactOldVarSlab() } else { 0 }
+    h.clearMegaCaches()
 
     return GcStats{
         minorRuns: h.minorGcRuns, majorRuns: h.majorGcRuns,
