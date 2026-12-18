@@ -66,7 +66,13 @@ pub type GcStats = value record {
     pub liveBytesAfter: int
 }
 
-pub fn shouldCollect(h: &js_value.JsHeap): bool { return h.allocBytes >= h.gcThreshold }
+pub fn shouldCollect(h: &js_value.JsHeap): bool {
+    return h.nurseryBytes >= h.nurseryThreshold || h.allocBytes >= h.gcThreshold
+}
+
+pub fn shouldCollectMajor(h: &js_value.JsHeap): bool {
+    return h.allocBytes >= h.gcThreshold
+}
 
 // ---------------------------------------------------------------- Iterative Mark Phase
 
@@ -212,9 +218,10 @@ fn drainWorklist(h: mut &js_value.JsHeap) {
         let auxIdx = h.objects[objIdx].auxIdx
         if protoIdx != js_value.NO_IDX { markObjIdx(h, protoIdx) }
 
-        let sLen = len(h.objects[objIdx].slots)
+        let sLen = int(h.objects[objIdx].slotLen)
+        let pOff = int(h.objects[objIdx].propOff)
         for k in 0..sLen {
-            let sv = h.objects[objIdx].slots[k]
+            let sv = h.propSlab[pOff + k]
             if sv >= js_value.PREFIX_STR { markVal(h, sv) }
         }
         let eLen = len(h.objects[objIdx].elements)
@@ -232,13 +239,451 @@ fn drainWorklist(h: mut &js_value.JsHeap) {
     }
 }
 
-// ---------------------------------------------------------------- Mark-Sweep Collection
+// ---------------------------------------------------------------- Generational Minor GC (O(nursery))
+
+fn markObjMinor(h: mut &js_value.JsHeap, idx: u32) {
+    if idx == js_value.NO_IDX { return }
+    let i = int(idx)
+    if i >= len(h.objects) { return }
+    if (h.objects[i].extFlags & js_value.OBJ_EXT_IS_YOUNG) == byte(0) { return }
+    let fl = h.objects[i].flags
+    if (fl & (js_value.OBJ_FLAG_ALIVE | js_value.OBJ_FLAG_MARKED)) == js_value.OBJ_FLAG_ALIVE {
+        h.objects[i].flags = fl | js_value.OBJ_FLAG_MARKED
+        append(mut &h.gcWorklist, idx)
+    }
+}
+
+fn markValMinor(h: mut &js_value.JsHeap, v: js_value.JsVal) {
+    if v < js_value.PREFIX_STR { return }
+    let prefix = v & js_value.TAG_MASK
+    if prefix == js_value.PREFIX_OBJ {
+        let idx = u32(v & js_value.U32_MASK)
+        let i = int(idx)
+        if i < len(h.objects) && (h.objects[i].extFlags & js_value.OBJ_EXT_IS_YOUNG) != byte(0) {
+            let fl = h.objects[i].flags
+            if (fl & (js_value.OBJ_FLAG_ALIVE | js_value.OBJ_FLAG_MARKED)) == js_value.OBJ_FLAG_ALIVE {
+                h.objects[i].flags = fl | js_value.OBJ_FLAG_MARKED
+                append(mut &h.gcWorklist, idx)
+            }
+        }
+        return
+    }
+    if prefix == js_value.PREFIX_STR {
+        let i = int(v & js_value.U32_MASK)
+        if i < len(h.strings) {
+            let fl = h.strings[i].flags
+            if (fl & (js_value.STR_FLAG_ALIVE | js_value.STR_FLAG_YOUNG | js_value.STR_FLAG_MARKED)) == (js_value.STR_FLAG_ALIVE | js_value.STR_FLAG_YOUNG) {
+                h.strings[i].flags = fl | js_value.STR_FLAG_MARKED
+                if (fl & js_value.STR_FLAG_ROPE) != u16(0) { append(mut &h.gcStrWorklist, u32(i)) }
+            }
+        }
+    }
+}
+
+fn markValSliceMinor(h: mut &js_value.JsHeap, vals: &[]js_value.JsVal) {
+    for i in 0..len(vals) {
+        let v = vals[i]
+        if v >= js_value.PREFIX_STR { markValMinor(h, v) }
+    }
+}
+
+fn traceObjectAuxMinor(h: mut &js_value.JsHeap, kind: byte, auxIdx: u32) {
+    let a = int(auxIdx)
+    if kind == js_value.OBJ_CLOSURE {
+        if a < len(h.closures) {
+            if h.closures[a].homeObjIdx != js_value.NO_IDX { markObjMinor(h, h.closures[a].homeObjIdx) }
+            let tu = h.closures[a].thisUpval
+            if tu != js_value.NO_IDX && int(tu) < len(h.upvalues) && !h.upvalues[int(tu)].isOpen {
+                markValMinor(h, h.upvalues[int(tu)].closedVal)
+            }
+            for u in 0..len(h.closures[a].upvals) {
+                let ui = int(h.closures[a].upvals[u])
+                if ui < len(h.upvalues) && !h.upvalues[ui].isOpen { markValMinor(h, h.upvalues[ui].closedVal) }
+            }
+        }
+        return
+    }
+    if kind == js_value.OBJ_PROMISE {
+        if a < len(h.promises) {
+            markValMinor(h, h.promises[a].result)
+            for k in 0..len(h.promises[a].onFulfilled) { markValMinor(h, h.promises[a].onFulfilled[k]) }
+            for k in 0..len(h.promises[a].onRejected) { markValMinor(h, h.promises[a].onRejected[k]) }
+            for k in 0..len(h.promises[a].childPromises) { markObjMinor(h, h.promises[a].childPromises[k]) }
+        }
+        return
+    }
+    if kind == js_value.OBJ_MAP {
+        if a < len(h.maps) {
+            for k in 0..len(h.maps[a].keys) {
+                let key = h.maps[a].keys[k]
+                if key != js_value.JS_HOLE {
+                    markValMinor(h, key)
+                    markValMinor(h, h.maps[a].vals[k])
+                }
+            }
+        }
+        return
+    }
+    if kind == js_value.OBJ_SET {
+        if a < len(h.sets) {
+            for k in 0..len(h.sets[a].items) {
+                let item = h.sets[a].items[k]
+                if item != js_value.JS_HOLE { markValMinor(h, item) }
+            }
+        }
+        return
+    }
+    if kind == js_value.OBJ_TYPED_ARRAY {
+        if a < len(h.typedArrays) && h.typedArrays[a].bufferObjIdx != js_value.NO_IDX {
+            markObjMinor(h, h.typedArrays[a].bufferObjIdx)
+        }
+        return
+    }
+    if kind == js_value.OBJ_REGEXP {
+        if a < len(h.regexps) { markValMinor(h, h.regexps[a].patternVal) }
+        return
+    }
+    if kind == js_value.OBJ_GENERATOR {
+        if a < len(h.generators) {
+            if h.generators[a].closureObjIdx != js_value.NO_IDX { markObjMinor(h, h.generators[a].closureObjIdx) }
+            markValMinor(h, h.generators[a].newTarget)
+            for k in 0..len(h.generators[a].savedRegs) { markValMinor(h, h.generators[a].savedRegs[k]) }
+        }
+    }
+}
+
+fn freeDeadAuxSlot(h: mut &js_value.JsHeap, kind: byte, auxIdx: u32): int {
+    if auxIdx == js_value.NO_IDX { return 0 }
+    let a = int(auxIdx)
+    if kind == js_value.OBJ_CLOSURE && a < len(h.closures) {
+        let fb = 32 + len(h.closures[a].upvals) * 4
+        h.closures[a].flags = byte(0)
+        if len(h.closures[a].upvals) > 0 { h.closures[a].upvals = [] }
+        append(mut &h.freeClosures, auxIdx)
+        return fb
+    }
+    if kind == js_value.OBJ_PROMISE && a < len(h.promises) {
+        h.promises[a].flags = byte(0); h.promises[a].result = js_value.JS_UNDEF
+        if len(h.promises[a].onFulfilled) > 0 { h.promises[a].onFulfilled = [] }
+        if len(h.promises[a].onRejected) > 0 { h.promises[a].onRejected = [] }
+        if len(h.promises[a].childPromises) > 0 { h.promises[a].childPromises = [] }
+        append(mut &h.freePromises, auxIdx)
+        return 48
+    }
+    if kind == js_value.OBJ_MAP && a < len(h.maps) {
+        let fb = 48 + len(h.maps[a].keys) * 16
+        h.maps[a].flags = byte(0); h.maps[a].liveCount = u32(0)
+        if len(h.maps[a].keys) > 0 { h.maps[a].keys = [] }
+        if len(h.maps[a].vals) > 0 { h.maps[a].vals = [] }
+        append(mut &h.freeMaps, auxIdx)
+        return fb
+    }
+    if kind == js_value.OBJ_SET && a < len(h.sets) {
+        let fb = 32 + len(h.sets[a].items) * 8
+        h.sets[a].flags = byte(0); h.sets[a].liveCount = u32(0)
+        if len(h.sets[a].items) > 0 { h.sets[a].items = [] }
+        append(mut &h.freeSets, auxIdx)
+        return fb
+    }
+    if kind == js_value.OBJ_TYPED_ARRAY && a < len(h.typedArrays) {
+        let fb = 32 + len(h.typedArrays[a].data)
+        h.typedArrays[a].flags = byte(0); h.typedArrays[a].byteLength = u32(0)
+        if len(h.typedArrays[a].data) > 0 { h.typedArrays[a].data = [] }
+        append(mut &h.freeTypedArrays, auxIdx)
+        return fb
+    }
+    if kind == js_value.OBJ_REGEXP && a < len(h.regexps) {
+        h.regexps[a].flags = byte(0); h.regexps[a].patternVal = js_value.JS_UNDEF
+        append(mut &h.freeRegExps, auxIdx)
+        return 24
+    }
+    if kind == js_value.OBJ_GENERATOR && a < len(h.generators) {
+        let fb = 64 + len(h.generators[a].savedRegs) * 8
+        h.generators[a].flags = byte(0); h.generators[a].state = js_value.GEN_COMPLETED
+        if len(h.generators[a].savedRegs) > 0 { h.generators[a].savedRegs = [] }
+        if len(h.generators[a].savedTries) > 0 { h.generators[a].savedTries = [] }
+        append(mut &h.freeGenerators, auxIdx)
+        return fb
+    }
+    return 0
+}
+
+fn invalidateRecycledDictIcs(h: mut &js_value.JsHeap) {
+    h.clearMegaCache()
+    for p in 0..len(h.protos) {
+        for c in 0..len(h.protos[p].icSlots) {
+            let s0 = h.protos[p].icSlots[c].shapeId
+            let ext = h.protos[p].icSlots[c].extIdx
+            var stale = s0 != js_value.NO_SHAPE && int(s0) < len(h.shapes) && h.shapes[int(s0)].propId == js_value.NO_IDX && s0 != u16(0)
+            if !stale && ext >= i32(0) {
+                let pi = int(ext)
+                let ps1 = h.polyIcs[pi].s1; let ps2 = h.polyIcs[pi].s2; let ps3 = h.polyIcs[pi].s3
+                if (ps1 != js_value.NO_SHAPE && int(ps1) < len(h.shapes) && h.shapes[int(ps1)].propId == js_value.NO_IDX && ps1 != u16(0)) ||
+                   (ps2 != js_value.NO_SHAPE && int(ps2) < len(h.shapes) && h.shapes[int(ps2)].propId == js_value.NO_IDX && ps2 != u16(0)) ||
+                   (ps3 != js_value.NO_SHAPE && int(ps3) < len(h.shapes) && h.shapes[int(ps3)].propId == js_value.NO_IDX && ps3 != u16(0)) {
+                    stale = true
+                }
+            }
+            if stale { h.protos[p].icSlots[c] = js_value.newIcSlot() }
+        }
+    }
+}
+
+/// Fast O(nursery) generational Minor GC: scans ONLY roots, remembered Old->Young set, and young allocations.
+/// Promotes surviving young objects/strings to Old Gen and compacts nursery slices in-place without scanning Old Gen.
+pub fn collectNursery(h: mut &js_value.JsHeap, roots: &GcRoots): GcStats {
+    let t0 = time.monotonicNs()
+    h.minorGcRuns += 1
+    while len(h.gcWorklist) > 0 { let _d = pop(mut &h.gcWorklist) }
+    while len(h.gcStrWorklist) > 0 { let _d = pop(mut &h.gcStrWorklist) }
+
+    // 1. Seed Young roots (skipping Old objects cleanly)
+    markObjMinor(h, roots.globalObj)
+    markValSliceMinor(h, &roots.stackVals)
+    markValSliceMinor(h, &roots.microtasks)
+    markValSliceMinor(h, &roots.timerCallbacks)
+    markValSliceMinor(h, &roots.fetchCallbacks)
+    markValSliceMinor(h, &roots.extraVals)
+    for i in 0..len(roots.domListeners) { markObjMinor(h, roots.domListeners[i]) }
+    for i in 0..len(roots.domWrappers) { markObjMinor(h, roots.domWrappers[i]) }
+    for i in 0..len(roots.openUpvals) {
+        let ui = int(roots.openUpvals[i])
+        if ui < len(h.upvalues) && !h.upvalues[ui].isOpen { markValMinor(h, h.upvalues[ui].closedVal) }
+    }
+    for p in 0..len(h.protos) {
+        for k in 0..len(h.protos[p].consts) {
+            let cv = h.protos[p].consts[k]
+            if cv >= js_value.PREFIX_STR { markValMinor(h, cv) }
+        }
+    }
+
+    // 2. Scan Remembered Set (ONLY Old objects mutated to reference Young objects/strings)
+    let clearRem = ~js_value.OBJ_EXT_IN_REM_SET
+    for ri in 0..len(h.remSet) {
+        let oi = int(h.remSet[ri])
+        if oi >= len(h.objects) { continue }
+        h.objects[oi].extFlags &= clearRem
+        if (h.objects[oi].flags & js_value.OBJ_FLAG_ALIVE) == byte(0) { continue }
+        if (h.objects[oi].extFlags & js_value.OBJ_EXT_IS_YOUNG) != byte(0) { continue }
+        let pIdx = h.objects[oi].protoIdx
+        if pIdx != js_value.NO_IDX { markObjMinor(h, pIdx) }
+        let sLen = int(h.objects[oi].slotLen)
+        let pOff = int(h.objects[oi].propOff)
+        for k in 0..sLen {
+            let sv = h.propSlab[pOff + k]
+            if sv >= js_value.PREFIX_STR { markValMinor(h, sv) }
+        }
+        for k in 0..len(h.objects[oi].elements) {
+            let ev = h.objects[oi].elements[k]
+            if ev >= js_value.PREFIX_STR { markValMinor(h, ev) }
+        }
+        let aux = h.objects[oi].auxIdx
+        if aux != js_value.NO_IDX { traceObjectAuxMinor(h, h.objects[oi].kind, aux) }
+    }
+    while len(h.remSet) > 0 { let _d = pop(mut &h.remSet) }
+    for i in 0..len(h.remVals) { markValMinor(h, h.remVals[i]) }
+    while len(h.remVals) > 0 { let _d = pop(mut &h.remVals) }
+
+    // 3. Drain transitive worklists strictly within Nursery
+    while len(h.gcWorklist) > 0 {
+        let objIdx = int(pop(mut &h.gcWorklist))
+        let protoIdx = h.objects[objIdx].protoIdx
+        if protoIdx != js_value.NO_IDX { markObjMinor(h, protoIdx) }
+        let sLen = int(h.objects[objIdx].slotLen)
+        let pOff = int(h.objects[objIdx].propOff)
+        for k in 0..sLen {
+            let sv = h.propSlab[pOff + k]
+            if sv >= js_value.PREFIX_STR { markValMinor(h, sv) }
+        }
+        for k in 0..len(h.objects[objIdx].elements) {
+            let ev = h.objects[objIdx].elements[k]
+            if ev >= js_value.PREFIX_STR { markValMinor(h, ev) }
+        }
+        let aux = h.objects[objIdx].auxIdx
+        if aux != js_value.NO_IDX { traceObjectAuxMinor(h, h.objects[objIdx].kind, aux) }
+    }
+    while len(h.gcStrWorklist) > 0 {
+        let si = int(pop(mut &h.gcStrWorklist))
+        let rp = h.ropes[int(h.strings[si].off)]
+        if rp.left >= js_value.PREFIX_STR { markValMinor(h, rp.left) }
+        if rp.right >= js_value.PREFIX_STR { markValMinor(h, rp.right) }
+    }
+
+    // 4. Sweep ONLY youngObjects, promoting survivors to Old & compacting nursery propSlab in-place!
+    var markedObjects = 0; var sweptObjects = 0; var freedBytes = 0
+    var recycledDictShapes = false
+    let canCompactProp = len(h.propSlab) > h.nurseryPropStart
+    var survProps: []js_value.JsVal = []
+    // Preserve any Old objects whose property slice grew into `propSlab[nurseryPropStart..]`
+    if canCompactProp && len(h.oldGrownInNursery) > 0 {
+        for gi in 0..len(h.oldGrownInNursery) {
+            let oi = int(h.oldGrownInNursery[gi])
+            if oi < len(h.objects) && (h.objects[oi].flags & js_value.OBJ_FLAG_ALIVE) != byte(0) &&
+               (h.objects[oi].extFlags & js_value.OBJ_EXT_IN_REM_SET) == byte(0) {
+                h.objects[oi].extFlags |= js_value.OBJ_EXT_IN_REM_SET
+                let oldOff = int(h.objects[oi].propOff)
+                let sl = int(h.objects[oi].slotLen)
+                if sl > 0 && oldOff >= h.nurseryPropStart {
+                    let newOff = u32(h.nurseryPropStart + len(survProps))
+                    for k in 0..sl { append(mut &survProps, h.propSlab[oldOff + k]) }
+                    h.objects[oi].propOff = newOff
+                    h.objects[oi].slotCap = u16(sl)
+                }
+            }
+        }
+        for gi in 0..len(h.oldGrownInNursery) {
+            let oi = int(h.oldGrownInNursery[gi])
+            if oi < len(h.objects) { h.objects[oi].extFlags &= clearRem }
+        }
+    }
+    while len(h.oldGrownInNursery) > 0 { let _d = pop(mut &h.oldGrownInNursery) }
+    let clearObjMark = ~js_value.OBJ_FLAG_MARKED
+    let clearYoung = ~js_value.OBJ_EXT_IS_YOUNG
+    for yi in 0..len(h.youngObjects) {
+        let oid = h.youngObjects[yi]
+        let i = int(oid)
+        let fl = h.objects[i].flags
+        if (fl & js_value.OBJ_FLAG_ALIVE) == byte(0) { continue }
+        if (fl & js_value.OBJ_FLAG_MARKED) != byte(0) {
+            h.objects[i].flags = fl & clearObjMark
+            h.objects[i].extFlags &= clearYoung
+            markedObjects += 1
+            if canCompactProp {
+                let sl = int(h.objects[i].slotLen)
+                let oldOff = int(h.objects[i].propOff)
+                if sl > 0 && oldOff >= h.nurseryPropStart {
+                    let newOff = u32(h.nurseryPropStart + len(survProps))
+                    for k in 0..sl { append(mut &survProps, h.propSlab[oldOff + k]) }
+                    h.objects[i].propOff = newOff
+                    h.objects[i].slotCap = u16(sl)
+                }
+            }
+        } else {
+            if (fl & js_value.OBJ_FLAG_DICT_SHAPE) != byte(0) {
+                let dsid = h.objects[i].shapeId
+                if dsid != u16(0) && int(dsid) < len(h.shapes) && h.shapes[int(dsid)].isDict {
+                    let mIdx = h.shapes[int(dsid)].mapIdx
+                    if mIdx >= i32(0) && int(mIdx) < len(h.shapeMaps) {
+                        h.shapeMaps[int(mIdx)] = newFastMap()
+                        append(mut &h.freeShapeMaps, mIdx)
+                    }
+                    h.shapes[int(dsid)] = js_value.Shape{
+                        propId: js_value.NO_IDX, mapIdx: js_value.NO_SHAPE_MAP, parentId: js_value.NO_SHAPE,
+                        slotIdx: u16(0), propCount: u16(0), isDict: false
+                    }
+                    append(mut &h.freeDictShapes, dsid)
+                    recycledDictShapes = true
+                }
+            }
+            let auxFreed = freeDeadAuxSlot(h, h.objects[i].kind, h.objects[i].auxIdx)
+            freedBytes += 48 + int(h.objects[i].slotCap) * 8 + len(h.objects[i].elements) * 8 + auxFreed
+            h.propSlabLive -= int(h.objects[i].slotLen)
+            if h.propSlabLive < 0 { h.propSlabLive = 0 }
+            h.objects[i].flags = byte(0)
+            h.objects[i].extFlags = byte(0)
+            h.objects[i].shapeId = u16(0)
+            h.objects[i].protoIdx = js_value.NO_IDX
+            h.objects[i].auxIdx = js_value.NO_IDX
+            h.objects[i].slotLen = u16(0)
+            h.objects[i].slotCap = u16(0)
+            h.objects[i].propOff = u32(0)
+            if len(h.objects[i].elements) > 0 { h.objects[i].elements = [] }
+            append(mut &h.freeObjects, oid)
+            sweptObjects += 1
+        }
+    }
+    while len(h.youngObjects) > 0 { let _d = pop(mut &h.youngObjects) }
+    if canCompactProp {
+        let newLen = h.nurseryPropStart + len(survProps)
+        for k in 0..len(survProps) { h.propSlab[h.nurseryPropStart + k] = survProps[k] }
+        while len(h.propSlab) > newLen { let _d = pop(mut &h.propSlab) }
+    }
+    h.nurseryPropStart = len(h.propSlab)
+
+    // 5. Sweep ONLY youngStrings, promoting survivors & compacting nursery mutStrPool in-place!
+    var markedStrings = 0; var sweptStrings = 0
+    let canCompactStr = !h.oldFlattenedStrInNursery && len(h.mutStrPool) > h.nurseryStrStart
+    var survStrBytes: []byte = []
+    let clearStrMarkYoung = ~(js_value.STR_FLAG_MARKED | js_value.STR_FLAG_YOUNG)
+    for yi in 0..len(h.youngStrings) {
+        let sid = h.youngStrings[yi]
+        let i = int(sid)
+        let fl = h.strings[i].flags
+        if (fl & js_value.STR_FLAG_ALIVE) == u16(0) { continue }
+        if (fl & (js_value.STR_FLAG_MARKED | js_value.STR_FLAG_INTERNED)) != u16(0) {
+            h.strings[i].flags = fl & clearStrMarkYoung
+            markedStrings += 1
+            if canCompactStr && (fl & js_value.STR_FLAG_ROPE) == u16(0) && h.strings[i].roBufId == u16(0) {
+                let oldOff = int(h.strings[i].off)
+                let slen = int(h.strings[i].len)
+                if oldOff >= h.nurseryStrStart && slen > 0 {
+                    let newOff = u32(h.nurseryStrStart + len(survStrBytes))
+                    for k in 0..slen { append(mut &survStrBytes, h.mutStrPool[oldOff + k]) }
+                    h.strings[i].off = newOff
+                }
+            }
+        } else {
+            if (fl & js_value.STR_FLAG_ROPE) != u16(0) {
+                let ri = h.strings[i].off
+                h.ropes[int(ri)] = js_value.JsRope{left: js_value.JS_UNDEF, right: js_value.JS_UNDEF}
+                append(mut &h.freeRopes, ri)
+                freedBytes += 32
+            } else {
+                freedBytes += 16 + (if h.strings[i].roBufId == u16(0) { int(h.strings[i].len) } else { 0 })
+            }
+            h.strings[i].flags = u16(0)
+            h.strings[i].roBufId = u16(0)
+            h.strings[i].off = u32(0)
+            h.strings[i].len = u32(0)
+            append(mut &h.freeStrings, sid)
+            sweptStrings += 1
+        }
+    }
+    while len(h.youngStrings) > 0 { let _d = pop(mut &h.youngStrings) }
+    if canCompactStr {
+        let newStrLen = h.nurseryStrStart + len(survStrBytes)
+        for k in 0..len(survStrBytes) { h.mutStrPool[h.nurseryStrStart + k] = survStrBytes[k] }
+        while len(h.mutStrPool) > newStrLen { let _d = pop(mut &h.mutStrPool) }
+    }
+    h.nurseryStrStart = len(h.mutStrPool)
+    h.oldFlattenedStrInNursery = false
+    if sweptStrings > 0 { h.lastUtf16StrIdx = js_value.NO_IDX; h.lastUtf16Len = js_value.NO_IDX }
+    if recycledDictShapes { invalidateRecycledDictIcs(h) }
+    if sweptObjects > 0 { h.invalidateProtos() }
+
+    h.nurseryBytes = 0
+    h.allocBytes -= freedBytes
+    if h.allocBytes < 0 { h.allocBytes = 0 }
+
+    return GcStats{
+        pauseNs: time.monotonicNs() - t0,
+        markedObjects: markedObjects, sweptObjects: sweptObjects,
+        markedStrings: markedStrings, sweptStrings: sweptStrings,
+        sweptClosures: 0, sweptUpvals: 0, sweptPromises: 0, sweptMaps: 0, sweptSets: 0,
+        sweptTypedArrays: 0, sweptRegExps: 0, sweptBigints: 0, compactedStrBytes: 0,
+        liveBytesAfter: h.allocBytes
+    }
+}
+
+/// Auto-GC entry point: runs sub-ms Minor Nursery GC unless Old Gen reached `gcThreshold`, then runs Major GC.
+pub fn collectAuto(h: mut &js_value.JsHeap, roots: &GcRoots): GcStats {
+    if h.allocBytes >= h.gcThreshold { return collect(h, roots) }
+    return collectNursery(h, roots)
+}
+
+// ---------------------------------------------------------------- Mark-Sweep Collection (Major GC)
 
 /// Runs a full iterative mark-sweep collection over all JsHeap u32 slabs.
 pub fn collect(h: mut &js_value.JsHeap, roots: &GcRoots): GcStats {
     let t0 = time.monotonicNs()
+    h.majorGcRuns += 1
     while len(h.gcWorklist) > 0 { let _d = pop(mut &h.gcWorklist) }
     while len(h.gcStrWorklist) > 0 { let _d = pop(mut &h.gcStrWorklist) }
+    while len(h.youngObjects) > 0 { let _d = pop(mut &h.youngObjects) }
+    while len(h.youngStrings) > 0 { let _d = pop(mut &h.youngStrings) }
+    while len(h.remSet) > 0 { let _d = pop(mut &h.remSet) }
+    while len(h.remVals) > 0 { let _d = pop(mut &h.remVals) }
+    while len(h.oldGrownInNursery) > 0 { let _d = pop(mut &h.oldGrownInNursery) }
 
     // 1. Seed all root sets (VM + DomArena listeners/wrappers + FuncProto const pools).
     markObjIdx(h, roots.globalObj)
@@ -261,16 +706,20 @@ pub fn collect(h: mut &js_value.JsHeap, roots: &GcRoots): GcStats {
     drainWorklist(h)
 
     // 3. Linear contiguous sweep phase across all typed u32 slabs.
-    var markedObjects = 0; var sweptObjects = 0; var liveBytes = 0
+    var markedObjects = 0; var sweptObjects = 0; var liveBytes = 0; var livePropSlots = 0
     var recycledDictShapes = false
     let clearObjMark = ~js_value.OBJ_FLAG_MARKED
+    let clearObjGen = ~(js_value.OBJ_EXT_IS_YOUNG | js_value.OBJ_EXT_IN_REM_SET)
     for i in 0..len(h.objects) {
         let fl = h.objects[i].flags
         if (fl & js_value.OBJ_FLAG_ALIVE) != byte(0) {
             if (fl & js_value.OBJ_FLAG_MARKED) != byte(0) {
                 h.objects[i].flags = fl & clearObjMark
+                h.objects[i].extFlags &= clearObjGen
                 markedObjects += 1
-                liveBytes += 64 + (len(h.objects[i].slots) + len(h.objects[i].elements)) * 8
+                let sl = int(h.objects[i].slotLen)
+                livePropSlots += sl
+                liveBytes += 48 + (sl + len(h.objects[i].elements)) * 8
             } else {
                 // Reclaim unshared dictionary shape & shapeMap to prevent SPA shape exhaustion/leaks
                 if (fl & js_value.OBJ_FLAG_DICT_SHAPE) != byte(0) {
@@ -290,46 +739,37 @@ pub fn collect(h: mut &js_value.JsHeap, roots: &GcRoots): GcStats {
                     }
                 }
                 h.objects[i].flags = byte(0)
+                h.objects[i].extFlags = byte(0)
                 h.objects[i].shapeId = u16(0)
                 h.objects[i].protoIdx = js_value.NO_IDX
                 h.objects[i].auxIdx = js_value.NO_IDX
-                if len(h.objects[i].slots) > 0 { h.objects[i].slots = [] }
+                h.objects[i].slotLen = u16(0)
+                h.objects[i].slotCap = u16(0)
+                h.objects[i].propOff = u32(0)
                 if len(h.objects[i].elements) > 0 { h.objects[i].elements = [] }
                 append(mut &h.freeObjects, u32(i))
                 sweptObjects += 1
             }
         }
     }
-    if recycledDictShapes {
-        h.clearMegaCache()
-        for p in 0..len(h.protos) {
-            for c in 0..len(h.protos[p].icSlots) {
-                let s0 = h.protos[p].icSlots[c].shapeId
-                let ext = h.protos[p].icSlots[c].extIdx
-                var stale = s0 != js_value.NO_SHAPE && int(s0) < len(h.shapes) && h.shapes[int(s0)].propId == js_value.NO_IDX && s0 != u16(0)
-                if !stale && ext >= i32(0) {
-                    let pi = int(ext)
-                    let ps1 = h.polyIcs[pi].s1; let ps2 = h.polyIcs[pi].s2; let ps3 = h.polyIcs[pi].s3
-                    if (ps1 != js_value.NO_SHAPE && int(ps1) < len(h.shapes) && h.shapes[int(ps1)].propId == js_value.NO_IDX && ps1 != u16(0)) ||
-                       (ps2 != js_value.NO_SHAPE && int(ps2) < len(h.shapes) && h.shapes[int(ps2)].propId == js_value.NO_IDX && ps2 != u16(0)) ||
-                       (ps3 != js_value.NO_SHAPE && int(ps3) < len(h.shapes) && h.shapes[int(ps3)].propId == js_value.NO_IDX && ps3 != u16(0)) {
-                        stale = true
-                    }
-                }
-                if stale { h.protos[p].icSlots[c] = js_value.newIcSlot() }
-            }
-        }
+    h.propSlabLive = livePropSlots
+    // Compact contiguous propSlab when dead slots exceed 50% of slab capacity
+    if len(h.propSlab) > 4096 && livePropSlots * 2 < len(h.propSlab) {
+        compactPropSlab(h, livePropSlots)
     }
+    if recycledDictShapes { invalidateRecycledDictIcs(h) }
 
-    var markedStrings = 0; var sweptStrings = 0
-    let clearStrMark = ~js_value.STR_FLAG_MARKED
+    var markedStrings = 0; var sweptStrings = 0; var liveMutStrBytes = 0
+    let clearStrMark = ~(js_value.STR_FLAG_MARKED | js_value.STR_FLAG_YOUNG)
     for i in 0..len(h.strings) {
         let fl = h.strings[i].flags
         if (fl & js_value.STR_FLAG_ALIVE) != u16(0) {
             if (fl & (js_value.STR_FLAG_MARKED | js_value.STR_FLAG_INTERNED)) != u16(0) {
                 h.strings[i].flags = fl & clearStrMark
                 markedStrings += 1
-                liveBytes += 16 + (if (fl & js_value.STR_FLAG_ROPE) != u16(0) { 16 } else if h.strings[i].roBufId == u16(0) { int(h.strings[i].len) } else { 0 })
+                let sb = if (fl & js_value.STR_FLAG_ROPE) != u16(0) { 16 } else if h.strings[i].roBufId == u16(0) { int(h.strings[i].len) } else { 0 }
+                if (fl & js_value.STR_FLAG_ROPE) == u16(0) && h.strings[i].roBufId == u16(0) { liveMutStrBytes += sb }
+                liveBytes += 16 + sb
             } else {
                 if (fl & js_value.STR_FLAG_ROPE) != u16(0) {
                     let ri = h.strings[i].off
@@ -514,8 +954,16 @@ pub fn collect(h: mut &js_value.JsHeap, roots: &GcRoots): GcStats {
         }
     }
 
+    var compactedStr = 0
+    if len(h.mutStrPool) > 65536 && liveMutStrBytes * 2 < len(h.mutStrPool) {
+        compactedStr = compactMutStrPool(h)
+    }
     let _releasedRo = h.releaseUnusedRoBufs()
     if sweptObjects > 0 { h.invalidateProtos() }
+    h.nurseryBytes = 0
+    h.nurseryPropStart = len(h.propSlab)
+    h.nurseryStrStart = len(h.mutStrPool)
+    h.oldFlattenedStrInNursery = false
     h.allocBytes = liveBytes
     let nextThresh = liveBytes * 2
     h.gcThreshold = if nextThresh > h.minGcThreshold { nextThresh } else { h.minGcThreshold }
@@ -527,11 +975,31 @@ pub fn collect(h: mut &js_value.JsHeap, roots: &GcRoots): GcStats {
         sweptClosures: sweptClosures, sweptUpvals: sweptUpvals,
         sweptPromises: sweptPromises, sweptMaps: sweptMaps, sweptSets: sweptSets,
         sweptTypedArrays: sweptTypedArrays, sweptRegExps: sweptRegExps,
-        sweptBigints: sweptBigints, compactedStrBytes: 0, liveBytesAfter: liveBytes
+        sweptBigints: sweptBigints, compactedStrBytes: compactedStr, liveBytesAfter: liveBytes
     }
 }
 
 // ---------------------------------------------------------------- Background Tab 30s Blur Trim
+
+fn compactPropSlab(h: mut &js_value.JsHeap, livePropSlots: int) {
+    var compact: []js_value.JsVal = withCapacity(livePropSlots)
+    for i in 0..len(h.objects) {
+        if (h.objects[i].flags & js_value.OBJ_FLAG_ALIVE) != byte(0) {
+            let sl = int(h.objects[i].slotLen)
+            if sl > 0 {
+                let newOff = u32(len(compact))
+                let oldOff = int(h.objects[i].propOff)
+                for k in 0..sl { append(mut &compact, h.propSlab[oldOff + k]) }
+                h.objects[i].propOff = newOff
+                h.objects[i].slotCap = u16(sl)
+            } else {
+                h.objects[i].propOff = u32(0)
+                h.objects[i].slotCap = u16(0)
+            }
+        }
+    }
+    h.propSlab = compact
+}
 
 fn compactMutStrPool(h: mut &js_value.JsHeap): int {
     let oldPoolLen = len(h.mutStrPool)
@@ -581,7 +1049,10 @@ pub fn trimForBackground(h: mut &js_value.JsHeap, roots: &GcRoots): GcStats {
     h.invalidateProtos()
     h.gcWorklist = []
     h.gcStrWorklist = []
+    compactPropSlab(h, h.propSlabLive)
     stats.compactedStrBytes = compactMutStrPool(h)
+    h.nurseryPropStart = len(h.propSlab)
+    h.nurseryStrStart = len(h.mutStrPool)
     for r in 0..len(h.roBuffers) { let _ok = h.roBuffers[r].adviseDontNeed() }
     let _trimmed = shm.adviseHeapTrim()
 

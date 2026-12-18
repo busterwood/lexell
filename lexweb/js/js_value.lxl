@@ -167,6 +167,7 @@ pub fn shortStrToStr(v: JsVal): str {
 
 pub const STR_FLAG_ALIVE: u16 = 1; pub const STR_FLAG_MARKED: u16 = 2
 pub const STR_FLAG_ASCII: u16 = 4; pub const STR_FLAG_INTERNED: u16 = 8; pub const STR_FLAG_ROPE: u16 = 16
+pub const STR_FLAG_YOUNG: u16 = 32
 
 /// Rope/cons node for O(1) lazy string concatenation (16 bytes inline).
 pub type JsRope = value record {
@@ -278,6 +279,8 @@ pub const OBJ_EXT_RAW_JSON: byte = 4
 pub const OBJ_EXT_CALLABLE: byte = 8
 pub const OBJ_EXT_CONSTRUCTABLE: byte = 16
 pub const OBJ_EXT_IS_PROTO: byte = 32
+pub const OBJ_EXT_IS_YOUNG: byte = 64
+pub const OBJ_EXT_IN_REM_SET: byte = 128
 const MAX_SHAPES: int = 65530
 const MAX_OBJECT_SLOTS: int = 65534
 
@@ -292,7 +295,8 @@ pub type PropDesc = value record {
 
 pub const SLAB_ALIVE: byte = 1; pub const SLAB_MARKED: byte = 2
 
-/// Flat inline slab entry for every JS object (zero per-object box pointer).
+/// Flat inline slab entry for every JS object (48 bytes, zero per-object property slice malloc).
+/// Property slots live contiguously inside `JsHeap.propSlab[propOff .. propOff + slotCap)`.
 pub type JsObject = value record {
     pub kind: byte
     pub flags: byte
@@ -301,7 +305,9 @@ pub type JsObject = value record {
     pub auxIdx: u32
     pub extFlags: byte
     pub builtinSlots: u16
-    pub slots: []JsVal
+    pub slotLen: u16
+    pub slotCap: u16
+    pub propOff: u32
     pub elements: []JsVal
 }
 
@@ -477,6 +483,8 @@ pub type JsHeap = record {
     pub strings: []JsString
     pub ropes: []JsRope
     pub objects: []JsObject
+    pub propSlab: []JsVal
+    pub propSlabLive: int
     pub shapes: []Shape
     pub protos: []FuncProto
     pub closures: []JsClosure
@@ -518,6 +526,18 @@ pub type JsHeap = record {
 
     pub gcWorklist: []u32
     pub gcStrWorklist: []u32
+    pub youngObjects: []u32
+    pub youngStrings: []u32
+    pub remSet: []u32
+    pub remVals: []JsVal
+    pub nurseryBytes: int
+    pub nurseryThreshold: int
+    pub nurseryPropStart: int
+    pub nurseryStrStart: int
+    pub oldGrownInNursery: []u32
+    pub oldFlattenedStrInNursery: bool
+    pub minorGcRuns: int
+    pub majorGcRuns: int
     pub allocBytes: int
     pub gcThreshold: int
     pub minGcThreshold: int
@@ -539,7 +559,7 @@ pub fn newJsHeap(): JsHeap {
     let megaCache = array(MEGA_IC_SIZE, megaEmpty)
     return JsHeap{
         roBuffers: [], mutStrPool: withCapacity(512), strings: withCapacity(64), ropes: [],
-        objects: withCapacity(256), shapes: shapes, protos: withCapacity(16),
+        objects: withCapacity(256), propSlab: withCapacity(4096), propSlabLive: 0, shapes: shapes, protos: withCapacity(16),
         closures: withCapacity(16), upvalues: withCapacity(16), promises: [],
         maps: [], sets: [], typedArrays: [], regexps: [], generators: [], nativeFns: [],
         bigints: [], bigintFlags: [], evalScopes: [], propIntern: newSecureMap(), propNames: withCapacity(128),
@@ -549,6 +569,9 @@ pub fn newJsHeap(): JsHeap {
         freeObjects: [], freeStrings: [], freeRopes: [], freeClosures: [], freeUpvals: [],
         freePromises: [], freeMaps: [], freeSets: [], freeTypedArrays: [],
         freeRegExps: [], freeGenerators: [], freeBigints: [], gcWorklist: [], gcStrWorklist: [],
+        youngObjects: withCapacity(256), youngStrings: withCapacity(128), remSet: withCapacity(64), remVals: [],
+        nurseryBytes: 0, nurseryThreshold: 512 * 1024, nurseryPropStart: 0, nurseryStrStart: 0,
+        oldGrownInNursery: [], oldFlattenedStrInNursery: false, minorGcRuns: 0, majorGcRuns: 0,
         allocBytes: 0, gcThreshold: 2 * 1024 * 1024, minGcThreshold: 512 * 1024,
         lastUtf16StrIdx: NO_IDX, lastUtf16ByteOff: u32(0), lastUtf16CuIdx: u32(0), lastUtf16Len: NO_IDX,
         protoEpoch: u32(1), megaCache: megaCache, polyIcs: []
@@ -563,6 +586,48 @@ pub fn (h: mut &JsHeap) invalidateProtos() {
 pub fn (h: mut &JsHeap) clearMegaCache() {
     let empty = MegaIcEntry{shapeId: NO_SHAPE, slotIdx: u16(0), propId: NO_IDX}
     for i in 0..len(h.megaCache) { h.megaCache[i] = empty }
+}
+
+/// Generational Old-to-Young write barriers (sound: generation bit is independent of propOff).
+pub fn (h: mut &JsHeap) recordRemObj(objIdx: u32) {
+    let oi = int(objIdx)
+    if oi < len(h.objects) && (h.objects[oi].extFlags & (OBJ_EXT_IS_YOUNG | OBJ_EXT_IN_REM_SET)) == byte(0) {
+        h.objects[oi].extFlags |= OBJ_EXT_IN_REM_SET
+        append(mut &h.remSet, objIdx)
+    }
+}
+
+pub fn (h: mut &JsHeap) writeBarrierVal(oi: int, val: JsVal) {
+    if val < PREFIX_STR { return }
+    if (h.objects[oi].extFlags & (OBJ_EXT_IS_YOUNG | OBJ_EXT_IN_REM_SET)) != byte(0) { return }
+    let pfx = val & TAG_MASK
+    var isYoung = false
+    if pfx == PREFIX_OBJ {
+        let ci = int(val & U32_MASK)
+        if ci < len(h.objects) && (h.objects[ci].extFlags & OBJ_EXT_IS_YOUNG) != byte(0) { isYoung = true }
+    } else if pfx == PREFIX_STR {
+        let si = int(val & U32_MASK)
+        if si < len(h.strings) && (h.strings[si].flags & STR_FLAG_YOUNG) != u16(0) { isYoung = true }
+    }
+    if isYoung {
+        h.objects[oi].extFlags |= OBJ_EXT_IN_REM_SET
+        append(mut &h.remSet, u32(oi))
+    }
+}
+
+pub fn (h: mut &JsHeap) writeBarrierObj(oi: int, targetIdx: u32) {
+    if targetIdx == NO_IDX { return }
+    if (h.objects[oi].extFlags & (OBJ_EXT_IS_YOUNG | OBJ_EXT_IN_REM_SET)) != byte(0) { return }
+    let ti = int(targetIdx)
+    if ti < len(h.objects) && (h.objects[ti].extFlags & OBJ_EXT_IS_YOUNG) != byte(0) {
+        h.objects[oi].extFlags |= OBJ_EXT_IN_REM_SET
+        append(mut &h.remSet, u32(oi))
+    }
+}
+
+pub fn (h: mut &JsHeap) writeBarrierGlobalVal(val: JsVal) {
+    if val < PREFIX_STR { return }
+    append(mut &h.remVals, val)
 }
 
 /// Records an own-property (shapeId, slotIdx) hit into an IcSlot (1-way inline -> 4-way PolyIc -> megaCache).
@@ -746,9 +811,11 @@ pub fn (h: mut &JsHeap) newRoStrSlab(roBufId: u16, off: u32, length: u32): JsVal
         if buf.byteAt(o + i) >= byte(128) { ascii = false; break }
     }
     let hash = fnv1aRoBuf(buf, o, n)
-    let fl = STR_FLAG_ALIVE | (if ascii { STR_FLAG_ASCII } else { u16(0) })
+    let fl = STR_FLAG_ALIVE | STR_FLAG_YOUNG | (if ascii { STR_FLAG_ASCII } else { u16(0) })
     let idx = h.allocStrSlot(JsString{roBufId: roBufId, flags: fl, off: off, len: length, hash: hash})
+    append(mut &h.youngStrings, idx)
     h.allocBytes += 16
+    h.nurseryBytes += 16
     return valStr(idx)
 }
 
@@ -787,9 +854,11 @@ pub fn (h: mut &JsHeap) newHeapStr(s: &str): JsVal {
         hash = (hash ^ u32(b)) *% u32(16777619)
         append(mut &h.mutStrPool, b)
     }
-    let fl = STR_FLAG_ALIVE | (if ascii { STR_FLAG_ASCII } else { u16(0) })
+    let fl = STR_FLAG_ALIVE | STR_FLAG_YOUNG | (if ascii { STR_FLAG_ASCII } else { u16(0) })
     let idx = h.allocStrSlot(JsString{roBufId: u16(0), flags: fl, off: off, len: u32(n), hash: hash})
+    append(mut &h.youngStrings, idx)
     h.allocBytes += 16 + n
+    h.nurseryBytes += 16 + n
     return valStr(idx)
 }
 
@@ -828,8 +897,10 @@ pub fn (h: mut &JsHeap) flattenStr(v: JsVal) {
     append(mut &h.freeRopes, oldRope)
     h.strings[i].flags = (fl & ~(STR_FLAG_ROPE | STR_FLAG_ASCII)) | (if ascii { STR_FLAG_ASCII } else { u16(0) })
     h.strings[i].roBufId = u16(0); h.strings[i].off = outOff; h.strings[i].hash = hash
+    if (fl & STR_FLAG_YOUNG) == u16(0) { h.oldFlattenedStrInNursery = true }
     if u32(i) == h.lastUtf16StrIdx { h.lastUtf16ByteOff = u32(0); h.lastUtf16CuIdx = u32(0) }
     h.allocBytes += total
+    h.nurseryBytes += total
 }
 
 /// Concatenates two JS strings in O(1) via inline short-str packing or a lazy rope node.
@@ -843,9 +914,11 @@ pub fn (h: mut &JsHeap) concatStr(a: JsVal, b: JsVal): JsVal {
     if total < 24 {
         let off = u32(len(h.mutStrPool)); var hash: u32 = u32(2166136261); var ascii = true
         h.appendFlatBytes(a, mut &hash, mut &ascii); h.appendFlatBytes(b, mut &hash, mut &ascii)
-        let fl = STR_FLAG_ALIVE | (if ascii { STR_FLAG_ASCII } else { u16(0) })
+        let fl = STR_FLAG_ALIVE | STR_FLAG_YOUNG | (if ascii { STR_FLAG_ASCII } else { u16(0) })
         let idx = h.allocStrSlot(JsString{roBufId: u16(0), flags: fl, off: off, len: u32(total), hash: hash})
+        append(mut &h.youngStrings, idx)
         h.allocBytes += 16 + total
+        h.nurseryBytes += 16 + total
         return valStr(idx)
     }
     let aAscii = isShortStr(a) || (h.strings[int(asIdx(a))].flags & STR_FLAG_ASCII) != u16(0)
@@ -853,9 +926,11 @@ pub fn (h: mut &JsHeap) concatStr(a: JsVal, b: JsVal): JsVal {
     var rIdx: u32 = u32(0); let rp = JsRope{left: a, right: b}
     if len(h.freeRopes) > 0 { rIdx = pop(mut &h.freeRopes); h.ropes[int(rIdx)] = rp }
     else { rIdx = u32(len(h.ropes)); append(mut &h.ropes, rp) }
-    let fl = STR_FLAG_ALIVE | STR_FLAG_ROPE | (if aAscii && bAscii { STR_FLAG_ASCII } else { u16(0) })
+    let fl = STR_FLAG_ALIVE | STR_FLAG_YOUNG | STR_FLAG_ROPE | (if aAscii && bAscii { STR_FLAG_ASCII } else { u16(0) })
     let idx = h.allocStrSlot(JsString{roBufId: u16(0), flags: fl, off: rIdx, len: u32(total), hash: u32(0)})
+    append(mut &h.youngStrings, idx)
     h.allocBytes += 32
+    h.nurseryBytes += 32
     return valStr(idx)
 }
 
@@ -1275,16 +1350,49 @@ pub fn valTypeof(v: JsVal, h: &JsHeap): str {
 // ---------------------------------------------------------------- Object & Side-Slab Allocation
 
 pub fn (h: mut &JsHeap) allocObject(kind: byte, protoIdx: u32, auxIdx: u32): u32 {
-    h.allocBytes += 64
-    let obj = JsObject{kind: kind, flags: OBJ_FLAG_ALIVE, shapeId: u16(0), protoIdx: protoIdx, auxIdx: auxIdx, extFlags: byte(0), builtinSlots: u16(0), slots: [], elements: []}
+    h.allocBytes += 48
+    h.nurseryBytes += 48
+    let obj = JsObject{kind: kind, flags: OBJ_FLAG_ALIVE, shapeId: u16(0), protoIdx: protoIdx, auxIdx: auxIdx, extFlags: OBJ_EXT_IS_YOUNG, builtinSlots: u16(0), slotLen: u16(0), slotCap: u16(0), propOff: u32(0), elements: []}
+    var idx: u32 = u32(0)
     if len(h.freeObjects) > 0 {
-        let idx = pop(mut &h.freeObjects)
+        idx = pop(mut &h.freeObjects)
         h.objects[int(idx)] = obj
-        return idx
+    } else {
+        idx = u32(len(h.objects))
+        append(mut &h.objects, obj)
     }
-    let idx = u32(len(h.objects))
-    append(mut &h.objects, obj)
+    append(mut &h.youngObjects, idx)
     return idx
+}
+
+/// Appends one property slot to object `oi` in contiguous `h.propSlab` with power-of-2 capacity growth.
+pub fn (h: mut &JsHeap) pushObjSlot(oi: int, val: JsVal) {
+    let curLen = int(h.objects[oi].slotLen)
+    let curCap = int(h.objects[oi].slotCap)
+    if curLen < curCap {
+        h.propSlab[int(h.objects[oi].propOff) + curLen] = val
+        h.objects[oi].slotLen = u16(curLen + 1)
+        h.propSlabLive += 1
+        if val >= PREFIX_STR { h.writeBarrierVal(oi, val) }
+        return
+    }
+    var newCap = if curCap == 0 { 4 } else { curCap * 2 }
+    if newCap > MAX_OBJECT_SLOTS { newCap = MAX_OBJECT_SLOTS }
+    let newOff = u32(len(h.propSlab))
+    let oldOff = int(h.objects[oi].propOff)
+    for i in 0..curLen { append(mut &h.propSlab, h.propSlab[oldOff + i]) }
+    append(mut &h.propSlab, val)
+    for _i in (curLen + 1)..newCap { append(mut &h.propSlab, JS_UNDEF) }
+    h.objects[oi].propOff = newOff
+    h.objects[oi].slotLen = u16(curLen + 1)
+    h.objects[oi].slotCap = u16(newCap)
+    h.propSlabLive += 1
+    h.allocBytes += newCap * 8
+    h.nurseryBytes += newCap * 8
+    if (h.objects[oi].extFlags & OBJ_EXT_IS_YOUNG) == byte(0) {
+        append(mut &h.oldGrownInNursery, u32(oi))
+        if val >= PREFIX_STR { h.writeBarrierVal(oi, val) }
+    }
 }
 
 pub fn (h: mut &JsHeap) allocGenerator(genProtoObj: u32, g: JsGenerator): u32 {
@@ -1521,9 +1629,10 @@ pub fn (h: mut &JsHeap) setPropDesc(objIdx: u32, propId: PropId, d: PropDesc) {
 }
 
 pub fn (h: &JsHeap) hasOwnProp(objIdx: u32, propId: PropId): bool {
-    let slot = h.lookupSlot(h.objects[int(objIdx)].shapeId, propId)
-    if slot >= 0 && h.objects[int(objIdx)].slots[slot] != JS_HOLE { return true }
-    if (h.objects[int(objIdx)].flags & OBJ_FLAG_HAS_DESC) != byte(0) {
+    let oi = int(objIdx)
+    let slot = h.lookupSlot(h.objects[oi].shapeId, propId)
+    if slot >= 0 && h.propSlab[int(h.objects[oi].propOff) + slot] != JS_HOLE { return true }
+    if (h.objects[oi].flags & OBJ_FLAG_HAS_DESC) != byte(0) {
         let dk = descKey(objIdx, propId)
         match h.propDescs.find(&dk) {
             Some(d) { return (d.flags & DESC_DELETED) == byte(0) }
@@ -1548,22 +1657,24 @@ pub fn (h: &JsHeap) getProp(objIdx: u32, propId: PropId): JsVal {
     var cur = objIdx
     var depth = 0
     while cur != NO_IDX && depth < 64 {
-        let slot = h.lookupSlot(h.objects[int(cur)].shapeId, propId)
+        let ci = int(cur)
+        let slot = h.lookupSlot(h.objects[ci].shapeId, propId)
         if slot >= 0 {
-            let v = h.objects[int(cur)].slots[slot]
+            let v = h.propSlab[int(h.objects[ci].propOff) + slot]
             if v != JS_HOLE { return v }
         }
-        cur = h.objects[int(cur)].protoIdx
+        cur = h.objects[ci].protoIdx
         depth += 1
     }
     return JS_UNDEF
 }
 
-/// Monomorphic Inline-Cache property read: O(1) shape compare + direct slot load on hit.
+/// Monomorphic Inline-Cache property read: O(1) shape compare + direct propSlab load on hit.
 pub fn (h: &JsHeap) getPropIc(objIdx: u32, propId: PropId, ic: mut &IcSlot): JsVal {
-    let sid = h.objects[int(objIdx)].shapeId
+    let oi = int(objIdx)
+    let sid = h.objects[oi].shapeId
     if sid == ic.shapeId {
-        let v = h.objects[int(objIdx)].slots[int(ic.slotIdx)]
+        let v = h.propSlab[int(h.objects[oi].propOff) + int(ic.slotIdx)]
         if v != JS_HOLE {
             ic.hits = ic.hits +% u32(1)
             return v
@@ -1571,14 +1682,14 @@ pub fn (h: &JsHeap) getPropIc(objIdx: u32, propId: PropId, ic: mut &IcSlot): JsV
     }
     let slot = h.lookupSlot(sid, propId)
     if slot >= 0 {
-        let v = h.objects[int(objIdx)].slots[slot]
+        let v = h.propSlab[int(h.objects[oi].propOff) + slot]
         if v != JS_HOLE {
             ic.shapeId = sid
             ic.slotIdx = u16(slot)
             return v
         }
     }
-    return h.getProp(h.objects[int(objIdx)].protoIdx, propId)
+    return h.getProp(h.objects[oi].protoIdx, propId)
 }
 
 /// Convert an object (globalObj, builtin/DOM prototypes, namespaces, or wide dict objects)
@@ -1656,12 +1767,11 @@ pub fn (h: mut &JsHeap) bumpObjShape(objIdx: u32) {
 
 fn (h: mut &JsHeap) addDictProp(oi: int, sid: u16, propId: PropId, val: JsVal): u16 {
     let dsid = int(sid)
-    let newSlot = u16(len(h.objects[oi].slots))
+    let newSlot = h.objects[oi].slotLen
     let mIdx = int(h.shapes[dsid].mapIdx)
     h.shapeMaps[mIdx].put(propId, newSlot)
     h.shapes[dsid].propCount = newSlot + u16(1)
-    append(mut &h.objects[oi].slots, val)
-    h.allocBytes += 8
+    h.pushObjSlot(oi, val)
     if (h.objects[oi].extFlags & OBJ_EXT_IS_PROTO) != byte(0) { h.invalidateProtos() }
     return newSlot
 }
@@ -1671,12 +1781,14 @@ pub fn (h: mut &JsHeap) setProp(objIdx: u32, propId: PropId, val: JsVal) {
     let sid = h.objects[oi].shapeId
     let slot = h.lookupSlot(sid, propId)
     if slot >= 0 {
-        let wasHole = h.objects[oi].slots[slot] == JS_HOLE
-        h.objects[oi].slots[slot] = val
+        let off = int(h.objects[oi].propOff) + slot
+        let wasHole = h.propSlab[off] == JS_HOLE
+        h.propSlab[off] = val
+        if val >= PREFIX_STR { h.writeBarrierVal(oi, val) }
         if wasHole && (h.objects[oi].extFlags & OBJ_EXT_IS_PROTO) != byte(0) { h.invalidateProtos() }
         return
     }
-    if len(h.objects[oi].slots) >= MAX_OBJECT_SLOTS { return }
+    if int(h.objects[oi].slotLen) >= MAX_OBJECT_SLOTS { return }
     if (h.objects[oi].flags & OBJ_FLAG_DICT_SHAPE) != byte(0) {
         let _ = h.addDictProp(oi, sid, propId, val)
         return
@@ -1695,31 +1807,34 @@ pub fn (h: mut &JsHeap) setProp(objIdx: u32, propId: PropId, val: JsVal) {
     let nextShape = h.transitionShape(sid, propId)
     if nextShape == sid { return }
     h.objects[oi].shapeId = nextShape
-    append(mut &h.objects[oi].slots, val)
-    h.allocBytes += 8
+    h.pushObjSlot(oi, val)
     if (h.objects[oi].extFlags & OBJ_EXT_IS_PROTO) != byte(0) { h.invalidateProtos() }
 }
 
-/// Polymorphic Inline-Cache property write: O(1) shape compare + direct slot store on hit.
+/// Polymorphic Inline-Cache property write: O(1) shape compare + direct propSlab store on hit.
 pub fn (h: mut &JsHeap) setPropIc(objIdx: u32, propId: PropId, val: JsVal, ic: mut &IcSlot) {
     let oi = int(objIdx)
     let sid = h.objects[oi].shapeId
     if sid == ic.shapeId {
-        let wasHole = h.objects[oi].slots[int(ic.slotIdx)] == JS_HOLE
-        h.objects[oi].slots[int(ic.slotIdx)] = val
+        let off = int(h.objects[oi].propOff) + int(ic.slotIdx)
+        let wasHole = h.propSlab[off] == JS_HOLE
+        h.propSlab[off] = val
+        if val >= PREFIX_STR { h.writeBarrierVal(oi, val) }
         if wasHole && (h.objects[oi].extFlags & OBJ_EXT_IS_PROTO) != byte(0) { h.invalidateProtos() }
         ic.hits = ic.hits +% u32(1)
         return
     }
     let slot = h.lookupSlot(sid, propId)
     if slot >= 0 {
-        let wasHole = h.objects[oi].slots[slot] == JS_HOLE
-        h.objects[oi].slots[slot] = val
+        let off = int(h.objects[oi].propOff) + slot
+        let wasHole = h.propSlab[off] == JS_HOLE
+        h.propSlab[off] = val
+        if val >= PREFIX_STR { h.writeBarrierVal(oi, val) }
         if wasHole && (h.objects[oi].extFlags & OBJ_EXT_IS_PROTO) != byte(0) { h.invalidateProtos() }
         h.recordOwnIc(ic, sid, u16(slot), propId)
         return
     }
-    if len(h.objects[oi].slots) >= MAX_OBJECT_SLOTS { return }
+    if int(h.objects[oi].slotLen) >= MAX_OBJECT_SLOTS { return }
     if (h.objects[oi].flags & OBJ_FLAG_DICT_SHAPE) != byte(0) {
         let newSlot = h.addDictProp(oi, sid, propId, val)
         h.recordOwnIc(ic, sid, newSlot, propId)
@@ -1739,10 +1854,9 @@ pub fn (h: mut &JsHeap) setPropIc(objIdx: u32, propId: PropId, val: JsVal, ic: m
     }
     let nextShape = h.transitionShape(sid, propId)
     if nextShape == sid { return }
-    let newSlot = u16(len(h.objects[oi].slots))
+    let newSlot = h.objects[oi].slotLen
     h.objects[oi].shapeId = nextShape
-    append(mut &h.objects[oi].slots, val)
-    h.allocBytes += 8
+    h.pushObjSlot(oi, val)
     if (h.objects[oi].extFlags & OBJ_EXT_IS_PROTO) != byte(0) { h.invalidateProtos() }
     h.recordOwnIc(ic, nextShape, newSlot, propId)
 }
@@ -1760,7 +1874,7 @@ pub fn (h: mut &JsHeap) deleteProp(objIdx: u32, propId: PropId): bool {
         }
     }
     let slot = h.lookupSlot(h.objects[oi].shapeId, propId)
-    if slot >= 0 { h.objects[oi].slots[slot] = JS_HOLE }
+    if slot >= 0 { h.propSlab[int(h.objects[oi].propOff) + slot] = JS_HOLE }
     if (h.objects[oi].extFlags & OBJ_EXT_IS_PROTO) != byte(0) { h.invalidateProtos() }
     return true
 }
