@@ -182,6 +182,7 @@ pub type Vm = record {
     pub regexCache: FastMap[str, int]
     pub arrayBuffers: []JsArrayBuf
     pub evalCache: FastMap[str, u32]
+    pub evalIstrCache: FastMap[u64, u32]
     pub forInCacheShape: u32
     pub forInCacheKeys: []js_val.JsVal
     pub asciiSyms: []u32
@@ -294,6 +295,7 @@ pub fn newVm(): Vm {
         regexCache: newFastMap(),
         arrayBuffers: withCapacity(16),
         evalCache: newFastMap(),
+        evalIstrCache: newFastMap(),
         forInCacheShape: js_val.NO_SHAPE,
         forInCacheKeys: [],
         asciiSyms: array(256, js_val.NO_SYM),
@@ -520,6 +522,9 @@ pub fn newVm(): Vm {
     vm.h.writeU32(js_cage.CAGE_ARR_PROTO_DIRTY_OFF, u32(0))
     vm.h.writeU32(js_cage.CAGE_NUM_PROTO_DIRTY_OFF, u32(0))
     vm.h.writeU32(js_cage.CAGE_FORIN_SHAPE_OFF, js_val.NO_SHAPE)
+    for ch in 0..256 {
+        vm.h.writeU32(js_cage.CAGE_ASCII_SYM_OFF + u32(ch * 4), js_val.NO_SYM)
+    }
 
     return vm
 }
@@ -1349,6 +1354,7 @@ fn (vm: mut &Vm) symForKeyVal(keyVal: js_val.JsVal): u32 {
             let s = strFromBytes(&bs)
             sym = vm.h.internSym(&s)
             vm.asciiSyms[ch] = sym
+            vm.h.writeU32(js_cage.CAGE_ASCII_SYM_OFF + u32(ch * 4), sym)
         }
         return sym
     }
@@ -1381,7 +1387,22 @@ pub fn (vm: mut &Vm) loadElem(objVal: js_val.JsVal, keyVal: js_val.JsVal): js_va
         if idx >= 0 { return vm.h.arrayGet(objOff, idx) }
         return vm.getPropSlow(objVal, vm.h.internSym(&ks))
     }
-    return vm.getPropSlow(objVal, vm.symForKeyVal(keyVal))
+    let sym = vm.symForKeyVal(keyVal)
+    if sid >= js_cage.FIRST_USER_SCHEMA {
+        let sl = vm.h.lookupSchemaSlot(sid, sym)
+        if sl >= 0 {
+            let v = vm.h.readObjSlot(objOff, sl)
+            if !js_val.isAccessor(v) {
+                vm.h.putMegaPropOwn(sid, sym, sl)
+                return v
+            }
+        } else if !vm.hasAccessors {
+            let v = vm.getPropSlow(objVal, sym)
+            if v == js_val.JS_UNDEF { vm.h.putMegaPropMissing(sid, sym) }
+            return v
+        }
+    }
+    return vm.getPropSlow(objVal, sym)
 }
 
 pub fn (vm: mut &Vm) storeElem(objVal: js_val.JsVal, keyVal: js_val.JsVal, val: js_val.JsVal) {
@@ -3568,6 +3589,46 @@ fn (vm: mut &Vm) execRegex(reOff: u32, s: &str, updateLastIndex: bool): js_val.J
     return js_val.valObj(arrOff)
 }
 
+pub fn (vm: mut &Vm) evalInEnvVal(argVal: js_val.JsVal, callerEnvVal: js_val.JsVal, thisVal: js_val.JsVal, subBase: int, callerFnId: int): js_val.JsVal {
+    // Ultra-fast zero-alloc eval cache for inline strings (e.g. `eval("Y()")` in date-format-tofte!)
+    let isIstr = js_val.isInlineStr(argVal)
+    var istrKey: u64 = u64(0)
+    if isIstr {
+        istrKey = argVal ^ (u64(callerFnId) * u64(0x2545F4914F6CDD1D))
+        var hitId = -1
+        match vm.evalIstrCache.find(&istrKey) {
+            Some(cid) { hitId = int(cid) }
+            None {}
+        }
+        if hitId >= 0 {
+            let calOff = vm.h.newClosure(u32(hitId), callerEnvVal, vm.functions[hitId].codePtrGeneric, nullPtr(), nullPtr())
+            vm.stkSet(subBase - 3, js_val.valObj(calOff))
+            vm.stkSet(subBase, thisVal)
+            if vm.jitEnabled {
+                vm.functions[hitId].hotness += u32(1)
+                if vm.functions[hitId].tier1Compiled || vm.functions[hitId].hotness >= u32(4) {
+                    return vm.tier1Hook(vm, hitId, subBase, 0, false)
+                }
+                return vm.runTier0Hooked(hitId, subBase, vm.tier1Hook)
+            }
+            return vm.runTier0(hitId, subBase)
+        }
+    }
+    let codeStr = vm.h.strToLex(argVal)
+    let res = vm.evalInEnv(&codeStr, &[], callerEnvVal, thisVal, subBase, callerFnId)
+    if isIstr && !vm.hasException {
+        let cacheKey = intToStr(callerFnId) + "\x01" + codeStr
+        var foundCid = u32(0)
+        var found = false
+        match vm.evalCache.find(&cacheKey) {
+            Some(cid) { foundCid = cid; found = true }
+            None {}
+        }
+        if found { vm.evalIstrCache.put(istrKey, foundCid) }
+    }
+    return res
+}
+
 pub fn (vm: mut &Vm) evalInEnv(src: &str, callerEnvNames: &[]str, callerEnvVal: js_val.JsVal, thisVal: js_val.JsVal, subBase: int, callerFnId: int): js_val.JsVal {
     let cacheable = len(src) <= 128
     var cacheKey = ""
@@ -3582,13 +3643,21 @@ pub fn (vm: mut &Vm) evalInEnv(src: &str, callerEnvNames: &[]str, callerEnvVal: 
             let calOff = vm.h.newClosure(u32(hitId), callerEnvVal, vm.functions[hitId].codePtrGeneric, nullPtr(), nullPtr())
             vm.stkSet(subBase - 3, js_val.valObj(calOff))
             vm.stkSet(subBase, thisVal)
+            if vm.jitEnabled {
+                vm.functions[hitId].hotness += u32(1)
+                if vm.functions[hitId].tier1Compiled || vm.functions[hitId].hotness >= u32(4) {
+                    return vm.tier1Hook(vm, hitId, subBase, 0, false)
+                }
+                return vm.runTier0Hooked(hitId, subBase, vm.tier1Hook)
+            }
             return vm.runTier0(hitId, subBase)
         }
     }
     let prevFnCount = len(vm.functions)
     var evalFnId: u32 = u32(0)
     var hoisted: []js_compile.HoistedFn = []
-    match js_compile.compileEval(src, callerEnvNames, mut &vm.h, mut &vm.ics, mut &vm.functions) {
+    let useNames = if len(callerEnvNames) > 0 { callerEnvNames.clone() } else if callerFnId >= 0 && callerFnId < len(vm.functions) { vm.functions[callerFnId].envVarNames.clone() } else { [] }
+    match js_compile.compileEval(src, &useNames, mut &vm.h, mut &vm.ics, mut &vm.functions) {
         Ok(out) { evalFnId = out.entryFnId; hoisted = out.hoistedFns }
         Err(msg) { vm.hasException = true; vm.excVal = vm.h.newStr(&msg); return js_val.JS_UNDEF }
     }
@@ -3609,6 +3678,9 @@ pub fn (vm: mut &Vm) evalInEnv(src: &str, callerEnvNames: &[]str, callerEnvVal: 
     let calOff = vm.h.newClosure(evalFnId, callerEnvVal, vm.functions[int(evalFnId)].codePtrGeneric, nullPtr(), nullPtr())
     vm.stkSet(subBase - 3, js_val.valObj(calOff))
     vm.stkSet(subBase, thisVal)
+    if vm.jitEnabled {
+        return vm.runTier0Hooked(int(evalFnId), subBase, vm.tier1Hook)
+    }
     return vm.runTier0(int(evalFnId), subBase)
 }
 
