@@ -12,6 +12,7 @@ import "./js_cage"
 import "./js_bc"
 import "./js_compile"
 import "./js_regex_bt"
+import "./js_json"
 
 extern "c" fn cMmapVm(addr: ptr, length: int, prot: int, flags: int, fd: int, off: int): ptr as "mmap"
 extern "c" fn cMunmapVm(addr: ptr, length: int): int as "munmap"
@@ -146,6 +147,18 @@ pub const NAT_ENCODE_URI: u32          = 118
 pub const NAT_DECODE_URI: u32          = 119
 pub const NAT_ESCAPE: u32              = 120
 pub const NAT_UNESCAPE: u32            = 121
+pub const NAT_OBJ_GET_PROTO: u32       = 122
+pub const NAT_HOST_BASE: u32           = 10000
+pub const NAT_DOM_METHOD_BASE: u32     = 0x40000000
+pub const MAX_TURN_IO_CREDIT_NS: int   = 30000000000
+pub const SYM_ID_HAS_INSTANCE: u32     = 1
+
+pub type TurnBudget = value record {
+    pub maxOpsPerTurn: int
+    pub turnDeadlineNs: int
+    pub turnStartNs: int
+    pub opsExecuted: int
+}
 
 pub type JsRegex = record {
     pub pattern: str
@@ -222,6 +235,26 @@ pub type Vm = record {
     pub hasLastDate: bool
     pub lastDateMs: int
     pub lastDateParts: JsDateParts
+    // Host embedding hooks, DOM method cache, construct tracking & turn quota
+    pub hostDispatcher: Option[fn(mut &Vm, int, js_val.JsVal, &[js_val.JsVal]): js_val.JsVal]
+    pub domPropGet: Option[fn(mut &Vm, u32, u32): js_val.JsVal]
+    pub domPropSet: Option[fn(mut &Vm, u32, u32, js_val.JsVal): bool]
+    pub domHasProp: Option[fn(mut &Vm, u32, u32): bool]
+    pub domMethodHook: Option[fn(mut &Vm, u32, u32, &[js_val.JsVal]): js_val.JsVal]
+    pub hasHostHooks: bool
+    pub domMethodCache: FastMap[u32, js_val.JsVal]
+    pub symProto: u32
+    pub symHasInstance: u32
+    pub symToJSON: u32
+    pub inConstruct: bool
+    pub curNewTarget: js_val.JsVal
+    pub maxOpsPerTurn: int
+    pub turnDeadlineNs: int
+    pub turnStartNs: int
+    pub turnIoCreditNs: int
+    pub opsExecuted: int
+    pub budgetChunk: int
+    pub quotaExceeded: bool
 }
 
 // ---------------------------------------------------------------- VM Stack Helpers
@@ -286,6 +319,9 @@ pub fn newVm(): Vm {
     let symPop = h.internSym("pop")
     let symDefineProperty = h.internSym("defineProperty")
     let symCtorSchema = h.internSym("__ctorSchema__")
+    let symProto = h.internSym("__proto__")
+    let symHasInstance = h.internSym("Symbol(1)")
+    let symToJSON = h.internSym("toJSON")
     let symReIndex = h.internSym("index")
     let symReInput = h.internSym("input")
     let reBagS1 = h.transitionSchema(js_cage.SCHEMA_EMPTY, symReIndex)
@@ -333,7 +369,26 @@ pub fn newVm(): Vm {
         icMisses: 0,
         hasLastDate: false,
         lastDateMs: 0,
-        lastDateParts: JsDateParts{year: 1970, month: 1, day: 1, weekday: 4, hour: 0, minute: 0, second: 0, ms: 0}
+        lastDateParts: JsDateParts{year: 1970, month: 1, day: 1, weekday: 4, hour: 0, minute: 0, second: 0, ms: 0},
+        hostDispatcher: None,
+        domPropGet: None,
+        domPropSet: None,
+        domHasProp: None,
+        domMethodHook: None,
+        hasHostHooks: false,
+        domMethodCache: newFastMap(),
+        symProto: symProto,
+        symHasInstance: symHasInstance,
+        symToJSON: symToJSON,
+        inConstruct: false,
+        curNewTarget: js_val.JS_UNDEF,
+        maxOpsPerTurn: 0,
+        turnDeadlineNs: 0,
+        turnStartNs: 0,
+        turnIoCreditNs: 0,
+        opsExecuted: 0,
+        budgetChunk: 0,
+        quotaExceeded: false
     }
 
     // Install core built-ins on Global, Object.prototype, Array.prototype, Function.prototype
@@ -346,6 +401,8 @@ pub fn newVm(): Vm {
     vm.setObjExtraProp(objCtor, vm.h.internSym("keys"), js_val.valObj(objKeysFn))
     let objCreateFn = vm.h.newNativeFn(NAT_OBJ_CREATE)
     vm.setObjExtraProp(objCtor, vm.h.internSym("create"), js_val.valObj(objCreateFn))
+    let objGetProtoFn = vm.h.newNativeFn(NAT_OBJ_GET_PROTO)
+    vm.setObjExtraProp(objCtor, vm.h.internSym("getPrototypeOf"), js_val.valObj(objGetProtoFn))
     let _oToStr = vm.installNativeOn(vm.h.objectProtoOff, "toString", NAT_OBJ_TO_STR)
     let _oHasOwn = vm.installNativeOn(vm.h.objectProtoOff, "hasOwnProperty", NAT_OBJ_HAS_OWN)
 
@@ -464,8 +521,6 @@ pub fn newVm(): Vm {
     let _pFn = vm.installNativeOn(g, "print", NAT_PRINT)
     let _alFn = vm.installNativeOn(g, "alert", NAT_ALERT)
     let _nowFn = vm.installNativeOn(g, "__nowMs", NAT_NOW_MS)
-    let _loadFn = vm.installNativeOn(g, "load", NAT_LOAD)
-    let _readFn = vm.installNativeOn(g, "read", NAT_READ)
     let _piFn = vm.installNativeOn(g, "parseInt", NAT_PARSE_INT)
     let _pfFn = vm.installNativeOn(g, "parseFloat", NAT_PARSE_FLOAT)
     let _nanFn = vm.installNativeOn(g, "isNaN", NAT_IS_NAN)
@@ -528,6 +583,9 @@ pub fn newVm(): Vm {
     vm.h.writeU32(js_cage.CAGE_ARR_PROTO_DIRTY_OFF, u32(0))
     vm.h.writeU32(js_cage.CAGE_NUM_PROTO_DIRTY_OFF, u32(0))
     vm.h.writeU32(js_cage.CAGE_FORIN_SHAPE_OFF, js_val.NO_SHAPE)
+    vm.h.writeU64(js_cage.CAGE_STACK_LIM_OFF, js_val.intBitsToU64(stkAddr + (VM_STACK_SLOTS - 512) * 8))
+    vm.h.writeU32(js_cage.CAGE_OP_BUDGET_OFF, u32(0xFFFFFFFF))
+    vm.h.writeU32(js_cage.CAGE_QUOTA_FLAG_OFF, u32(0))
     for ch in 0..256 {
         vm.h.writeU32(js_cage.CAGE_ASCII_SYM_OFF + u32(ch * 4), js_val.NO_SYM)
     }
@@ -606,6 +664,8 @@ pub fn (vm: mut &Vm) toStringLex(v: js_val.JsVal): str {
     if v == js_val.JS_NULL { return "null" }
     if v == js_val.JS_TRUE { return "true" }
     if v == js_val.JS_FALSE { return "false" }
+    if js_val.isDomNode(v) { return "[object Object]" }
+    if js_val.isSymbol(v) { return "Symbol(" + intToStr(int(js_val.asSymbol(v))) + ")" }
     if js_val.isObj(v) {
         let off = js_val.asObjOff(v)
         let sid = vm.h.cellShape(off)
@@ -752,6 +812,7 @@ pub fn (vm: mut &Vm) opLe(a: js_val.JsVal, b: js_val.JsVal): bool {
 }
 
 pub fn (vm: mut &Vm) opIn(keyVal: js_val.JsVal, objVal: js_val.JsVal): bool {
+    if js_val.isDomNode(objVal) { return vm.opInHost(keyVal, objVal) }
     if !js_val.isObj(objVal) { return false }
     let off = js_val.asObjOff(objVal)
     let sid = vm.h.cellShape(off)
@@ -779,6 +840,12 @@ pub fn (vm: mut &Vm) opIn(keyVal: js_val.JsVal, objVal: js_val.JsVal): bool {
             depth += 1
             continue
         }
+        if csid == js_cage.SCHEMA_DOM_ELEMENT {
+            if vm.opInHostElem(cur, sym) { return true }
+            cur = vm.h.objProtoOff(cur)
+            depth += 1
+            continue
+        }
         if vm.h.getOwnProp(cur, sym) != js_val.JS_HOLE { return true }
         cur = vm.h.objProtoOff(cur)
         depth += 1
@@ -787,6 +854,20 @@ pub fn (vm: mut &Vm) opIn(keyVal: js_val.JsVal, objVal: js_val.JsVal): bool {
 }
 
 pub fn (vm: mut &Vm) opInstanceof(objVal: js_val.JsVal, ctorVal: js_val.JsVal): bool {
+    if js_val.isObj(ctorVal) {
+        let hiVal = vm.getPropSlow(ctorVal, vm.symHasInstance)
+        if js_val.isObj(hiVal) {
+            let hsid = vm.h.cellShape(js_val.asObjOff(hiVal))
+            if hsid == js_cage.SCHEMA_CLOSURE || hsid == js_cage.SCHEMA_NATIVE_FN {
+                let r = vm.callFn(hiVal, ctorVal, &[objVal])
+                match r {
+                    Ok(v) { return vm.h.isTruthy(v) }
+                    Err(_) { return false }
+                }
+            }
+        }
+    }
+    if js_val.isDomNode(objVal) { return vm.opInstanceofDomNode(js_val.asDomNode(objVal), ctorVal) }
     if !js_val.isObj(objVal) || !js_val.isObj(ctorVal) { return false }
     let pVal = vm.getPropSlow(ctorVal, vm.symPrototype)
     if !js_val.isObj(pVal) { return false }
@@ -867,6 +948,8 @@ pub fn (vm: mut &Vm) forInKeys(objVal: js_val.JsVal): js_val.JsVal {
                     }
                 }
             }
+        } else if sid == js_cage.SCHEMA_DOM_ELEMENT {
+            vm.pushBagKeys(cur, arrOff)
         } else if sid >= js_cage.FIRST_USER_SCHEMA {
             let ord = vm.h.schemas[int(sid)].propOrder.clone()
             for i in 0..len(ord) {
@@ -888,6 +971,8 @@ pub fn (vm: mut &Vm) opTypeof(v: js_val.JsVal): js_val.JsVal {
     if js_val.isBool(v) { return vm.h.newStrInterned("boolean") }
     if js_val.isNumber(v) { return vm.h.newStrInterned("number") }
     if js_val.isStr(v) { return vm.h.newStrInterned("string") }
+    if js_val.isDomNode(v) { return vm.h.newStrInterned("object") }
+    if js_val.isSymbol(v) { return vm.h.newStrInterned("symbol") }
     if js_val.isObj(v) {
         let sid = vm.h.cellShape(js_val.asObjOff(v))
         if sid == js_cage.SCHEMA_CLOSURE || sid == js_cage.SCHEMA_NATIVE_FN {
@@ -903,6 +988,9 @@ pub fn (vm: mut &Vm) opTypeof(v: js_val.JsVal): js_val.JsVal {
 // Look up property walking prototype chain; also supports closure `.prototype` & extra property bag!
 pub fn (vm: mut &Vm) getPropSlow(objVal: js_val.JsVal, sym: u32): js_val.JsVal {
     if !js_val.isObj(objVal) {
+        if js_val.isDomNode(objVal) {
+            return vm.getDomNodeProp(js_val.asDomNode(objVal), sym)
+        }
         if js_val.isStr(objVal) {
             if sym == vm.symLength { return js_val.valInt(i32(vm.h.strByteLen(objVal))) }
             return vm.h.getProp(vm.h.stringProtoOff, sym)
@@ -919,6 +1007,9 @@ pub fn (vm: mut &Vm) getPropSlow(objVal: js_val.JsVal, sym: u32): js_val.JsVal {
     }
     let objOff = js_val.asObjOff(objVal)
     let sid = vm.h.cellShape(objOff)
+    if sid == js_cage.SCHEMA_DOM_ELEMENT {
+        return vm.getHostObjProp(objVal, objOff, sym)
+    }
     if sid == js_cage.SCHEMA_ARRAY {
         if sym == vm.symLength { return vm.h.readInlineProp(objOff, 0) }
         let bagVal = vm.h.readInlineProp(objOff, 2)
@@ -998,9 +1089,17 @@ pub fn (vm: mut &Vm) getPropSlow(objVal: js_val.JsVal, sym: u32): js_val.JsVal {
 }
 
 pub fn (vm: mut &Vm) setPropSlow(objVal: js_val.JsVal, sym: u32, val: js_val.JsVal) {
+    if js_val.isDomNode(objVal) {
+        vm.setDomNodeProp(js_val.asDomNode(objVal), sym, val)
+        return
+    }
     if !js_val.isObj(objVal) { return }
     let objOff = js_val.asObjOff(objVal)
     let sid = vm.h.cellShape(objOff)
+    if sid == js_cage.SCHEMA_DOM_ELEMENT {
+        vm.setHostObjProp(objVal, objOff, sym, val)
+        return
+    }
     if sid == js_cage.SCHEMA_CLOSURE {
         let fnId = int(vm.h.cellAuxRaw(objOff))
         if sym == vm.symPrototype && fnId >= 0 && fnId < len(vm.functions) && js_val.isObj(val) {
@@ -1367,6 +1466,10 @@ fn (vm: mut &Vm) symForKeyVal(keyVal: js_val.JsVal): u32 {
     if js_val.isHeapStr(keyVal) && !js_val.hstrIsHeap(keyVal) {
         return js_val.hstrId(keyVal)
     }
+    if js_val.isSymbol(keyVal) {
+        let ks = "Symbol(" + intToStr(int(js_val.asSymbol(keyVal))) + ")"
+        return vm.h.internSym(&ks)
+    }
     let ks = vm.toStringLex(keyVal)
     return vm.h.internSym(&ks)
 }
@@ -1377,6 +1480,9 @@ pub fn (vm: mut &Vm) loadElem(objVal: js_val.JsVal, keyVal: js_val.JsVal): js_va
         let ch = vm.h.strByteAt(objVal, idx)
         if ch >= 0 { return (js_val.TAG_ISTR_BASE + (u64(1) << 48)) | u64(ch) }
         return js_val.JS_UNDEF
+    }
+    if js_val.isDomNode(objVal) {
+        return vm.getPropSlow(objVal, vm.symForKeyVal(keyVal))
     }
     if !js_val.isObj(objVal) { return js_val.JS_UNDEF }
     let objOff = js_val.asObjOff(objVal)
@@ -1412,6 +1518,10 @@ pub fn (vm: mut &Vm) loadElem(objVal: js_val.JsVal, keyVal: js_val.JsVal): js_va
 }
 
 pub fn (vm: mut &Vm) storeElem(objVal: js_val.JsVal, keyVal: js_val.JsVal, val: js_val.JsVal) {
+    if js_val.isDomNode(objVal) {
+        vm.setPropSlow(objVal, vm.symForKeyVal(keyVal), val)
+        return
+    }
     if !js_val.isObj(objVal) { return }
     let objOff = js_val.asObjOff(objVal)
     let sid = vm.h.cellShape(objOff)
@@ -1660,7 +1770,11 @@ fn (vm: mut &Vm) natNumToStr(thisVal: js_val.JsVal, winBase: int, argc: int): js
 }
 
 fn (vm: mut &Vm) natObjHasOwn(thisVal: js_val.JsVal, winBase: int, argc: int): js_val.JsVal {
-    if !js_val.isObj(thisVal) || argc < 1 { return js_val.JS_FALSE }
+    if argc < 1 { return js_val.JS_FALSE }
+    if js_val.isDomNode(thisVal) || vm.h.isHostObj(thisVal) {
+        return vm.hasOwnHost(thisVal, vm.stkGet(winBase + 1))
+    }
+    if !js_val.isObj(thisVal) { return js_val.JS_FALSE }
     let off = js_val.asObjOff(thisVal)
     let kv = vm.stkGet(winBase + 1)
     let sid = vm.h.cellShape(off)
@@ -1960,6 +2074,7 @@ fn (vm: mut &Vm) natStrReplace(thisVal: js_val.JsVal, winBase: int, argc: int): 
 
 fn (vm: mut &Vm) callNative(natId: u32, winBase: int, argc: int, isNew: bool): js_val.JsVal {
     let thisVal = vm.stkGet(winBase)
+    if natId >= NAT_HOST_BASE { return vm.callHostNative(natId, thisVal, winBase, argc, isNew) }
     // Ultra-lean router for hottest built-ins (small stack frame, 1-5 comparisons instead of 115!)
     if natId == NAT_REGEXP_EXEC { return vm.natRegExpExec(thisVal, winBase, argc) }
     if natId == NAT_REGEXP_TEST { return vm.natRegExpTest(thisVal, winBase, argc) }
@@ -1998,9 +2113,16 @@ fn (vm: mut &Vm) callNativeSlow(natId: u32, thisVal: js_val.JsVal, winBase: int,
             let sym = vm.h.internSym(&ks)
             let getVal = vm.getPropSlow(desc, vm.h.internSym("get"))
             let setVal = vm.getPropSlow(desc, vm.h.internSym("set"))
+            if js_val.isDomNode(tgt) {
+                let val = vm.getPropSlow(desc, vm.symValue)
+                vm.setDomNodeProp(js_val.asDomNode(tgt), sym, val)
+                return tgt
+            }
             if (js_val.isObj(getVal) || js_val.isObj(setVal)) && js_val.isObj(tgt) {
                 let tgtOff = js_val.asObjOff(tgt)
-                let cur = vm.h.getOwnProp(tgtOff, sym)
+                let tsid = vm.h.cellShape(tgtOff)
+                let storeOff = if tsid == js_cage.SCHEMA_DOM_ELEMENT { vm.ensureExtraBag(tgtOff) } else { tgtOff }
+                let cur = vm.h.getOwnProp(storeOff, sym)
                 var gOff = if js_val.isAccessor(cur) { js_val.accessorGetterOff(cur) } else { u32(0) }
                 var sOff = if js_val.isAccessor(cur) { js_val.accessorSetterOff(cur) } else { u32(0) }
                 if js_val.isObj(getVal) {
@@ -2011,15 +2133,15 @@ fn (vm: mut &Vm) callNativeSlow(natId: u32, thisVal: js_val.JsVal, winBase: int,
                     sOff = js_val.asObjOff(setVal)
                     append(mut &vm.h.extraRoots, setVal)
                 }
-                vm.hasAccessors = true
-                vm.h.setProp(tgtOff, sym, js_val.valAccessor(gOff, sOff))
+                vm.invalidatePropAccessors(storeOff, sym)
+                vm.h.setProp(storeOff, sym, js_val.valAccessor(gOff, sOff))
                 return tgt
             }
             let val = vm.getPropSlow(desc, vm.symValue)
             if js_val.isObj(tgt) {
                 let tgtOff = js_val.asObjOff(tgt)
                 let tsid = vm.h.cellShape(tgtOff)
-                if tsid == js_cage.SCHEMA_CLOSURE || tsid == js_cage.SCHEMA_NATIVE_FN || tsid == js_cage.SCHEMA_ARRAY {
+                if tsid == js_cage.SCHEMA_CLOSURE || tsid == js_cage.SCHEMA_NATIVE_FN || tsid == js_cage.SCHEMA_ARRAY || tsid == js_cage.SCHEMA_DOM_ELEMENT {
                     vm.setObjExtraProp(tgtOff, sym, val)
                 } else {
                     vm.h.setProp(tgtOff, sym, val)
@@ -2028,6 +2150,9 @@ fn (vm: mut &Vm) callNativeSlow(natId: u32, thisVal: js_val.JsVal, winBase: int,
             return tgt
         }
         return js_val.JS_UNDEF
+    }
+    if natId == NAT_OBJ_GET_PROTO {
+        return vm.natObjGetProto(winBase, argc)
     }
     if natId == NAT_OBJ_CREATE {
         var protoOff = u32(0)
@@ -2337,6 +2462,8 @@ fn (vm: mut &Vm) callNativeSlow(natId: u32, thisVal: js_val.JsVal, winBase: int,
                         let _n = vm.h.arrayPush(arrOff, vm.h.newStrInterned(&s))
                     }
                 }
+            } else if sid == js_cage.SCHEMA_DOM_ELEMENT {
+                vm.pushBagKeys(off, arrOff)
             } else if sid >= js_cage.FIRST_USER_SCHEMA && int(sid) < len(vm.h.schemas) {
                 let ord = vm.h.schemas[int(sid)].propOrder.clone()
                 for i in 0..len(ord) {
@@ -3003,11 +3130,16 @@ fn (vm: mut &Vm) callNativeSlow(natId: u32, thisVal: js_val.JsVal, winBase: int,
     if natId == NAT_AB_CTOR {
         let bl = if argc >= 1 { int(vm.toInt32(vm.stkGet(winBase + 1))) } else { 0 }
         let n = if bl > 0 { bl } else { 0 }
+        let off0 = vm.h.allocCell(js_cage.SCHEMA_ARRAY_BUFFER, false, nullPtr(), nullPtr())
+        vm.h.setCellAuxRaw(off0, u32(0xFFFFFFFF))
+        vm.h.writeInlineProp(off0, 0, js_val.valInt(i32(n)))
+        let mark = vm.h.pushTempRoot(js_val.valObj(off0))
         let bufIdx = vm.allocArrayBuf(n)
-        let off = vm.h.allocCell(js_cage.SCHEMA_ARRAY_BUFFER, false, nullPtr(), nullPtr())
-        vm.h.setCellAuxRaw(off, u32(bufIdx))
-        vm.h.writeInlineProp(off, 0, js_val.valInt(i32(n)))
-        return js_val.valObj(off)
+        let liveOff = js_val.asObjOff(vm.h.tempRoots[mark])
+        vm.h.popTempRootsTo(mark)
+        if bufIdx < 0 { vm.raiseOom(); return js_val.JS_UNDEF }
+        vm.h.setCellAuxRaw(liveOff, u32(bufIdx))
+        return js_val.valObj(liveOff)
     }
     if natId >= NAT_TA_I8 && natId <= NAT_TA_F64 {
         let kind = int(natId - NAT_TA_I8)
@@ -3017,7 +3149,7 @@ fn (vm: mut &Vm) callNativeSlow(natId: u32, thisVal: js_val.JsVal, winBase: int,
             if js_val.isObj(a0) && vm.h.cellShape(js_val.asObjOff(a0)) == js_cage.SCHEMA_ARRAY_BUFFER {
                 let abOff = js_val.asObjOff(a0)
                 let bufIdx = int(vm.h.cellAuxRaw(abOff))
-                let abLen = vm.arrayBuffers[bufIdx].byteLen
+                let abLen = vm.h.arrayBufs[bufIdx].byteLen
                 var byteOff = if argc >= 2 && vm.stkGet(winBase + 2) != js_val.JS_UNDEF { int(vm.toInt32(vm.stkGet(winBase + 2))) } else { 0 }
                 if byteOff < 0 { byteOff = 0 }
                 var elemLen = if argc >= 3 && vm.stkGet(winBase + 3) != js_val.JS_UNDEF { int(vm.toInt32(vm.stkGet(winBase + 3))) } else { (abLen - byteOff) / bpe }
@@ -3084,15 +3216,10 @@ fn (vm: mut &Vm) callNativeSlow(natId: u32, thisVal: js_val.JsVal, winBase: int,
         return js_val.JS_UNDEF
     }
     if natId == NAT_JSON_STRINGIFY {
-        if argc < 1 { return js_val.JS_UNDEF }
-        let s = vm.jsonStringify(vm.stkGet(winBase + 1))
-        return vm.h.newStr(&s)
+        return vm.natJsonStringify(winBase, argc)
     }
     if natId == NAT_JSON_PARSE {
-        if argc < 1 { return js_val.JS_UNDEF }
-        let code = "(" + vm.toStringLex(vm.stkGet(winBase + 1)) + ")"
-        let emptyNames: []str = []
-        return vm.evalInEnv(&code, &emptyNames, js_val.JS_NULL, js_val.valObj(vm.h.globalOff), winBase + argc + 5, -1)
+        return vm.natJsonParse(winBase, argc)
     }
     if natId == NAT_EVAL {
         if argc < 1 { return js_val.JS_UNDEF }
@@ -3196,12 +3323,7 @@ fn taElemBytes(kind: int): int {
 }
 
 fn (vm: mut &Vm) allocArrayBuf(byteLen: int): int {
-    let allocN = if byteLen > 0 { byteLen } else { 1 }
-    let p = cCallocVm(allocN, 1)
-    let addr = cPtrAddrVm(p)
-    let idx = len(vm.arrayBuffers)
-    append(mut &vm.arrayBuffers, JsArrayBuf{data: p, addr: addr, byteLen: byteLen})
-    return idx
+    return vm.h.allocArrayBuf(byteLen)
 }
 
 fn (vm: mut &Vm) newTypedArrayView(kind: int, bufIdx: int, abVal: js_val.JsVal, byteOff: int, elemLen: int): js_val.JsVal {
@@ -3216,18 +3338,23 @@ fn (vm: mut &Vm) newTypedArrayView(kind: int, bufIdx: int, abVal: js_val.JsVal, 
     vm.h.writeInlineProp(off, 0, js_val.valInt(i32(elemLen)))
     vm.h.writeInlineProp(off, 1, js_val.valInt(i32(byteOff)))
     vm.h.writeInlineProp(off, 2, liveAb)
-    vm.h.writeU64(off + u32(32), js_val.intBitsToU64(vm.arrayBuffers[bufIdx].addr + byteOff))
+    vm.h.writeU64(off + u32(32), js_val.intBitsToU64(vm.h.arrayBufs[bufIdx].addr + byteOff))
     return js_val.valObj(off)
 }
 
 fn (vm: mut &Vm) newTypedArrayFresh(kind: int, elemLen: int): js_val.JsVal {
     let bpe = taElemBytes(kind)
     let byteLen = elemLen * bpe
+    let abOff0 = vm.h.allocCell(js_cage.SCHEMA_ARRAY_BUFFER, false, nullPtr(), nullPtr())
+    vm.h.setCellAuxRaw(abOff0, u32(0xFFFFFFFF))
+    vm.h.writeInlineProp(abOff0, 0, js_val.valInt(i32(byteLen)))
+    let mark = vm.h.pushTempRoot(js_val.valObj(abOff0))
     let bufIdx = vm.allocArrayBuf(byteLen)
-    let abOff = vm.h.allocCell(js_cage.SCHEMA_ARRAY_BUFFER, false, nullPtr(), nullPtr())
-    vm.h.setCellAuxRaw(abOff, u32(bufIdx))
-    vm.h.writeInlineProp(abOff, 0, js_val.valInt(i32(byteLen)))
-    return vm.newTypedArrayView(kind, bufIdx, js_val.valObj(abOff), 0, elemLen)
+    let liveAbVal = vm.h.tempRoots[mark]
+    vm.h.popTempRootsTo(mark)
+    if bufIdx < 0 { vm.raiseOom(); return js_val.JS_UNDEF }
+    vm.h.setCellAuxRaw(js_val.asObjOff(liveAbVal), u32(bufIdx))
+    return vm.newTypedArrayView(kind, bufIdx, liveAbVal, 0, elemLen)
 }
 
 fn f32BitsToFloat(bits: u32): float {
@@ -3298,7 +3425,7 @@ fn (vm: &Vm) taGetElem(off: u32, idx: int): js_val.JsVal {
     let bo = int(js_val.asInt(vm.h.readInlineProp(off, 1)))
     let bpe = taElemBytes(kind)
     let p = bo + idx * bpe
-    let ab = vm.arrayBuffers[bufIdx]
+    let ab = vm.h.arrayBufs[bufIdx]
     if p + bpe > ab.byteLen { return js_val.JS_UNDEF }
     let dp = ab.data
     if kind == 0 {
@@ -3337,7 +3464,7 @@ fn (vm: mut &Vm) taSetElem(off: u32, idx: int, val: js_val.JsVal) {
     let bo = int(js_val.asInt(vm.h.readInlineProp(off, 1)))
     let bpe = taElemBytes(kind)
     let p = bo + idx * bpe
-    let ab = vm.arrayBuffers[bufIdx]
+    let ab = vm.h.arrayBufs[bufIdx]
     if p + bpe > ab.byteLen { return }
     let dp = ab.data
     if kind == 0 || kind == 1 {
@@ -3968,12 +4095,13 @@ pub fn (vm: mut &Vm) evalInEnv(src: &str, callerEnvNames: &[]str, callerEnvVal: 
 pub fn (vm: mut &Vm) defineAccessor(objVal: js_val.JsVal, sym: u32, fnVal: js_val.JsVal, isSetter: bool) {
     if !js_val.isObj(objVal) || !js_val.isObj(fnVal) { return }
     let tgtOff = js_val.asObjOff(objVal)
-    let cur = vm.h.getOwnProp(tgtOff, sym)
+    let storeOff = if vm.h.cellShape(tgtOff) == js_cage.SCHEMA_DOM_ELEMENT { vm.ensureExtraBag(tgtOff) } else { tgtOff }
+    let cur = vm.h.getOwnProp(storeOff, sym)
     var gOff = if js_val.isAccessor(cur) { js_val.accessorGetterOff(cur) } else { u32(0) }
     var sOff = if js_val.isAccessor(cur) { js_val.accessorSetterOff(cur) } else { u32(0) }
     if isSetter { sOff = js_val.asObjOff(fnVal) } else { gOff = js_val.asObjOff(fnVal) }
-    vm.hasAccessors = true
-    vm.h.setProp(tgtOff, sym, js_val.valAccessor(gOff, sOff))
+    vm.invalidatePropAccessors(storeOff, sym)
+    vm.h.setProp(storeOff, sym, js_val.valAccessor(gOff, sOff))
 }
 
 pub fn (vm: mut &Vm) ctorSchemaForClosure(calOff: u32, fnId: int): u32 {
@@ -3986,6 +4114,10 @@ pub fn (vm: mut &Vm) ctorSchemaForClosure(calOff: u32, fnId: int): u32 {
 }
 
 fn (vm: mut &Vm) invokeVal(calleeVal: js_val.JsVal, winBase: int, argc: int, isNew: bool): js_val.JsVal {
+    if winBase + 256 >= VM_STACK_SLOTS {
+        vm.raiseStackOverflow()
+        return js_val.JS_UNDEF
+    }
     if !js_val.isObj(calleeVal) {
         vm.hasException = true
         vm.excVal = vm.h.newStr("TypeError: value is not a function (" + vm.toStringLex(calleeVal) + ")")
@@ -4027,6 +4159,7 @@ fn (vm: mut &Vm) invokeVal(calleeVal: js_val.JsVal, winBase: int, argc: int, isN
 
 // Unwind flat ExceptionRange side-table when OP_THROW fires
 fn (vm: mut &Vm) unwindException(frames: mut &[]T0Frame, fnId: mut &int, base: mut &int, ip: mut &int, acc: mut &js_val.JsVal): bool {
+    if vm.quotaExceeded { return false }
     let exc = vm.excVal
     while true {
         let throwPc = u32(ip - 1)
@@ -4083,11 +4216,24 @@ pub fn (vm: mut &Vm) runTier0Hooked(entryFnId: int, entryBase: int, onTier1: &fn
     var base = entryBase
     var ip = 0
     var acc: js_val.JsVal = js_val.JS_UNDEF
+    var opTick = 0
 
+    if base + int(vm.functions[fnId].frameSize) + 16 >= VM_STACK_SLOTS {
+        vm.raiseStackOverflow()
+        return js_val.JS_UNDEF
+    }
     vm.functions[fnId].hotness += u32(1)
     vm.setLiveTop(base + int(vm.functions[fnId].frameSize) + 8)
 
     while true {
+        opTick += 1
+        if (opTick & 63) == 0 {
+            if vm.checkTurnQuota(64) { return js_val.JS_UNDEF }
+            if vm.h.oomFlag {
+                vm.raiseOom()
+                if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+            }
+        }
         var w = vm.functions[fnId].code[ip]
         ip += 1
         var op = js_bc.opOf(w)
@@ -4259,6 +4405,11 @@ pub fn (vm: mut &Vm) runTier0Hooked(entryFnId: int, entryBase: int, onTier1: &fn
             let winW = opA
             let targetFn = opBx
             let newBase = base + winW
+            if newBase + int(vm.functions[targetFn].frameSize) + 16 >= VM_STACK_SLOTS {
+                vm.raiseStackOverflow()
+                if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+                continue
+            }
             let dArity = int(vm.functions[targetFn].arity)
             vm.stkSet(newBase - 2, js_val.valInt(i32(dArity)))
             vm.functions[targetFn].hotness += u32(1)
@@ -4315,7 +4466,7 @@ pub fn (vm: mut &Vm) runTier0Hooked(entryFnId: int, entryBase: int, onTier1: &fn
                         if mSid == js_cage.SCHEMA_CLOSURE {
                             let mFnId = vm.h.cellAuxRaw(mOff)
                             let lowFl = flags & u16(0xFF)
-                            if mFnId < u32(0x8000) && rSid != js_cage.SCHEMA_DICT && int(mFnId) < len(vm.functions) {
+                            if mFnId < u32(0x8000) && rSid != js_cage.SCHEMA_DICT && rSid != js_cage.SCHEMA_DOM_ELEMENT && int(mFnId) < len(vm.functions) {
                                 let noUpvals = vm.h.readInlineProp(mOff, 0) == js_val.JS_NULL || !vm.functions[int(mFnId)].usesUpvals
                                 if noUpvals && (st == 0 || lowFl == js_bc.IC_FLAG_METH) {
                                     targetSlot = u16(mFnId); resolved = true
@@ -4349,7 +4500,7 @@ pub fn (vm: mut &Vm) runTier0Hooked(entryFnId: int, entryBase: int, onTier1: &fn
                             }
                         } else if mSid == js_cage.SCHEMA_NATIVE_FN {
                             let natId = vm.h.cellAuxRaw(mOff)
-                            if natId != NAT_BOUND_CALL && (st == 0 || (flags & u16(0xFF)) == js_bc.IC_FLAG_METH) {
+                            if natId != NAT_BOUND_CALL && natId < NAT_HOST_BASE && rSid != js_cage.SCHEMA_DOM_ELEMENT && (st == 0 || (flags & u16(0xFF)) == js_bc.IC_FLAG_METH) {
                                 targetSlot = u16(0x8000) | u16(natId); resolved = true
                                 if rSid != js_cage.SCHEMA_DICT {
                                     let lane = if st < 8 { st } else { vm.icMisses & 7 }
@@ -4413,6 +4564,11 @@ pub fn (vm: mut &Vm) runTier0Hooked(entryFnId: int, entryBase: int, onTier1: &fn
                 continue
             }
             let targetFn = int(targetSlot)
+            if newBase + int(vm.functions[targetFn].frameSize) + 16 >= VM_STACK_SLOTS {
+                vm.raiseStackOverflow()
+                if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+                continue
+            }
             let arity = int(vm.functions[targetFn].arity)
             if (vm.ics.getFlags(icBase, icIdx) & u16(0xFF)) == js_bc.IC_FLAG_METH_CLOSURE {
                 vm.stkSet(newBase - 3, vm.ics.getMonoPtr(icBase, icIdx))
@@ -4447,6 +4603,11 @@ pub fn (vm: mut &Vm) runTier0Hooked(entryFnId: int, entryBase: int, onTier1: &fn
                 let cSid = vm.h.cellShape(cOff)
                 if cSid == js_cage.SCHEMA_CLOSURE {
                     let targetFn = int(vm.h.cellAuxRaw(cOff))
+                    if newBase + int(vm.functions[targetFn].frameSize) + 16 >= VM_STACK_SLOTS {
+                        vm.raiseStackOverflow()
+                        if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+                        continue
+                    }
                     if isNew {
                         vm.setLiveTop(newBase + argc + 8)
                         let ctorSid = vm.ctorSchemaForClosure(cOff, targetFn)
@@ -4639,19 +4800,23 @@ pub fn (vm: mut &Vm) runTier0Hooked(entryFnId: int, entryBase: int, onTier1: &fn
             continue
         }
         if op == js_bc.OP_LD_ELEM {
-            acc = vm.loadElem(vm.stkGet(base + opA), acc); continue
+            acc = vm.loadElem(vm.stkGet(base + opA), acc)
+            if vm.hasException {
+                if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+            }
+            continue
         }
         if op == js_bc.OP_ST_ELEM {
-            vm.storeElem(vm.stkGet(base + opA), vm.stkGet(base + opB), acc); continue
+            vm.storeElem(vm.stkGet(base + opA), vm.stkGet(base + opB), acc)
+            if vm.hasException {
+                if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+            }
+            continue
         }
         if op == js_bc.OP_DEL_PROP {
             let objV = vm.stkGet(base + opA)
-            if js_val.isObj(objV) {
-                let sym = vm.ics.getKeySym(vm.functions[fnId].icBaseOff, opBx)
-                acc = js_val.valBool(vm.h.deleteProp(js_val.asObjOff(objV), sym))
-            } else {
-                acc = js_val.JS_TRUE
-            }
+            let sym = vm.ics.getKeySym(vm.functions[fnId].icBaseOff, opBx)
+            acc = js_val.valBool(vm.deletePropVal(objV, sym))
             continue
         }
         if op == js_bc.OP_LD_PROP_ADD {
@@ -4795,4 +4960,866 @@ pub fn (vm: mut &Vm) eval(src: &str): Result[js_val.JsVal, str] {
         return Err("Uncaught: " + vm.toStringLex(vm.excVal))
     }
     return Ok(res)
+}
+
+// ---------------------------------------------------------------- Host Embedding, Safe JSON, Quota & Re-entrancy
+
+pub fn (vm: mut &Vm) installCliGlobals() {
+    let g = vm.h.globalOff
+    let _loadFn = vm.installNativeOn(g, "load", NAT_LOAD)
+    let _readFn = vm.installNativeOn(g, "read", NAT_READ)
+}
+
+pub fn (vm: mut &Vm) setHostDispatcher(cb: fn(mut &Vm, int, js_val.JsVal, &[js_val.JsVal]): js_val.JsVal) {
+    vm.hostDispatcher = Some(cb)
+    vm.hasHostHooks = true
+}
+
+pub fn (vm: mut &Vm) setDomPropGet(cb: fn(mut &Vm, u32, u32): js_val.JsVal) {
+    vm.domPropGet = Some(cb)
+    vm.hasHostHooks = true
+}
+
+pub fn (vm: mut &Vm) setDomPropSet(cb: fn(mut &Vm, u32, u32, js_val.JsVal): bool) {
+    vm.domPropSet = Some(cb)
+    vm.hasHostHooks = true
+}
+
+pub fn (vm: mut &Vm) setDomHasProp(cb: fn(mut &Vm, u32, u32): bool) {
+    vm.domHasProp = Some(cb)
+    vm.hasHostHooks = true
+}
+
+pub fn (vm: mut &Vm) setDomMethodHook(cb: fn(mut &Vm, u32, u32, &[js_val.JsVal]): js_val.JsVal) {
+    vm.domMethodHook = Some(cb)
+    vm.hasHostHooks = true
+}
+
+pub fn (vm: mut &Vm) setDomHooks(
+    getH: Option[fn(mut &Vm, u32, u32): js_val.JsVal],
+    setH: Option[fn(mut &Vm, u32, u32, js_val.JsVal): bool],
+    methH: Option[fn(mut &Vm, u32, u32, &[js_val.JsVal]): js_val.JsVal]
+) {
+    vm.domPropGet = getH
+    vm.domPropSet = setH
+    vm.domMethodHook = methH
+    vm.hasHostHooks = true
+}
+
+pub fn (vm: mut &Vm) setDomHasPropHook(hasH: Option[fn(mut &Vm, u32, u32): bool]) {
+    vm.domHasProp = hasH
+    vm.hasHostHooks = true
+}
+
+pub fn (vm: mut &Vm) makeHostNativeFn(hostId: int): js_val.JsVal {
+    return js_val.valObj(vm.h.newNativeFn(NAT_HOST_BASE + u32(hostId)))
+}
+
+pub fn (vm: mut &Vm) registerNativeFn(name: &str, hostId: int): js_val.JsVal {
+    let v = vm.makeHostNativeFn(hostId)
+    vm.h.setProp(vm.h.globalOff, vm.h.internSym(name), v)
+    return v
+}
+
+pub fn (vm: mut &Vm) domMethodValByProp(symId: u32): js_val.JsVal {
+    match vm.domMethodCache.find(&symId) {
+        Some(v) { return v }
+        None {}
+    }
+    let fnOff = vm.h.newNativeFn(NAT_DOM_METHOD_BASE | symId)
+    let fnVal = js_val.valObj(fnOff)
+    vm.domMethodCache.put(symId, fnVal)
+    append(mut &vm.h.extraRoots, fnVal)
+    return fnVal
+}
+
+pub fn (vm: mut &Vm) getObjExtraProp(objOff: u32, sym: u32): js_val.JsVal {
+    let bagVal = vm.h.readInlineProp(objOff, 2)
+    if js_val.isObj(bagVal) {
+        return vm.h.getOwnProp(js_val.asObjOff(bagVal), sym)
+    }
+    return js_val.JS_HOLE
+}
+
+fn (vm: mut &Vm) ensureExtraBag(objOff: u32): u32 {
+    let bagVal = vm.h.readInlineProp(objOff, 2)
+    if js_val.isObj(bagVal) { return js_val.asObjOff(bagVal) }
+    let bagOff = vm.h.allocOldCell(js_cage.SCHEMA_EMPTY, true)
+    vm.h.writeInlineProp(objOff, 2, js_val.valObj(bagOff))
+    vm.h.cardMarkIfOld(objOff, js_val.valObj(bagOff))
+    return bagOff
+}
+
+pub fn (vm: mut &Vm) deletePropVal(objVal: js_val.JsVal, sym: u32): bool {
+    if !js_val.isObj(objVal) { return true }
+    let objOff = js_val.asObjOff(objVal)
+    let sid = vm.h.cellShape(objOff)
+    if sid == js_cage.SCHEMA_DOM_ELEMENT || sid == js_cage.SCHEMA_ARRAY ||
+       sid == js_cage.SCHEMA_CLOSURE || sid == js_cage.SCHEMA_NATIVE_FN {
+        let bagVal = vm.h.readInlineProp(objOff, 2)
+        if js_val.isObj(bagVal) {
+            return vm.h.deleteProp(js_val.asObjOff(bagVal), sym)
+        }
+        return true
+    }
+    return vm.h.deleteProp(objOff, sym)
+}
+
+pub fn (vm: mut &Vm) trimForBackground() {
+    vm.h.trimForBackground()
+}
+
+fn (vm: mut &Vm) getDomNodeProp(nodeId: u32, sym: u32): js_val.JsVal {
+    match vm.domPropGet {
+        Some(hook) {
+            let v = hook(vm, nodeId, sym)
+            if vm.hasException { return js_val.JS_UNDEF }
+            if v == js_val.JS_HOLE { return vm.domMethodValByProp(sym) }
+            if v == js_val.JS_TOMBSTONE { return js_val.JS_UNDEF }
+            return v
+        }
+        None { return js_val.JS_UNDEF }
+    }
+}
+
+fn (vm: mut &Vm) setDomNodeProp(nodeId: u32, sym: u32, val: js_val.JsVal) {
+    match vm.domPropSet {
+        Some(hook) {
+            let _ok = hook(vm, nodeId, sym, val)
+        }
+        None {}
+    }
+}
+
+fn (vm: mut &Vm) getHostObjProp(objVal: js_val.JsVal, objOff: u32, sym: u32): js_val.JsVal {
+    let hostAux = vm.h.cellAuxRaw(objOff)
+    let mark = vm.h.pushTempRoot(objVal)
+    match vm.domPropGet {
+        Some(hook) {
+            let hv = hook(vm, hostAux, sym)
+            if vm.hasException { vm.h.popTempRootsTo(mark); return js_val.JS_UNDEF }
+            if hv == js_val.JS_HOLE { vm.h.popTempRootsTo(mark); return vm.domMethodValByProp(sym) }
+            if hv != js_val.JS_UNDEF && hv != js_val.JS_TOMBSTONE { vm.h.popTempRootsTo(mark); return hv }
+        }
+        None {}
+    }
+    let liveObjVal = vm.h.tempRoots[mark]
+    let liveOff = js_val.asObjOff(liveObjVal)
+    let bv = vm.getObjExtraProp(liveOff, sym)
+    if bv != js_val.JS_HOLE {
+        vm.h.popTempRootsTo(mark)
+        if js_val.isAccessor(bv) {
+            let gOff = js_val.accessorGetterOff(bv)
+            if gOff == u32(0) { return js_val.JS_UNDEF }
+            match vm.callFn(js_val.valObj(gOff), liveObjVal, &[]) {
+                Ok(rv) { return rv }
+                Err(_) { return js_val.JS_UNDEF }
+            }
+        }
+        return bv
+    }
+    let protoOff = vm.h.objProtoOff(liveOff)
+    vm.h.popTempRootsTo(mark)
+    if protoOff == u32(0) { return js_val.JS_UNDEF }
+    let pv = vm.h.getProp(protoOff, sym)
+    if js_val.isAccessor(pv) {
+        let gOff = js_val.accessorGetterOff(pv)
+        if gOff == u32(0) { return js_val.JS_UNDEF }
+        match vm.callFn(js_val.valObj(gOff), liveObjVal, &[]) {
+            Ok(rv) { return rv }
+            Err(_) { return js_val.JS_UNDEF }
+        }
+    }
+    return pv
+}
+
+fn (vm: mut &Vm) setHostObjProp(objVal: js_val.JsVal, objOff: u32, sym: u32, val: js_val.JsVal) {
+    let hostAux = vm.h.cellAuxRaw(objOff)
+    let mark = vm.h.pushTempRoot(objVal)
+    let _m2 = vm.h.pushTempRoot(val)
+    match vm.domPropSet {
+        Some(hook) {
+            let handled = hook(vm, hostAux, sym, val)
+            if handled || vm.hasException { vm.h.popTempRootsTo(mark); return }
+        }
+        None {}
+    }
+    let liveObjVal = vm.h.tempRoots[mark]
+    let liveVal = vm.h.tempRoots[mark + 1]
+    let liveOff = js_val.asObjOff(liveObjVal)
+    let bv = vm.getObjExtraProp(liveOff, sym)
+    if js_val.isAccessor(bv) {
+        vm.h.popTempRootsTo(mark)
+        let sOff = js_val.accessorSetterOff(bv)
+        if sOff == u32(0) { return }
+        let _r = vm.callFn(js_val.valObj(sOff), liveObjVal, &[liveVal])
+        return
+    }
+    let protoOff = vm.h.objProtoOff(liveOff)
+    if protoOff != u32(0) {
+        let pv = vm.h.getProp(protoOff, sym)
+        if js_val.isAccessor(pv) {
+            vm.h.popTempRootsTo(mark)
+            let sOff = js_val.accessorSetterOff(pv)
+            if sOff == u32(0) { return }
+            let _r = vm.callFn(js_val.valObj(sOff), liveObjVal, &[liveVal])
+            return
+        }
+    }
+    vm.setObjExtraProp(liveOff, sym, liveVal)
+    vm.h.popTempRootsTo(mark)
+}
+
+fn (vm: mut &Vm) opInHost(keyVal: js_val.JsVal, objVal: js_val.JsVal): bool {
+    let sym = vm.symForKeyVal(keyVal)
+    let nodeId = js_val.asDomNode(objVal)
+    match vm.domHasProp {
+        Some(hook) { return hook(vm, nodeId, sym) }
+        None { return false }
+    }
+}
+
+fn (vm: mut &Vm) opInHostElem(curOff: u32, sym: u32): bool {
+    let hostAux = vm.h.cellAuxRaw(curOff)
+    match vm.domHasProp {
+        Some(hook) {
+            if hook(vm, hostAux, sym) { return true }
+        }
+        None {}
+    }
+    return vm.getObjExtraProp(curOff, sym) != js_val.JS_HOLE
+}
+
+fn (vm: mut &Vm) hasOwnHost(thisVal: js_val.JsVal, kv: js_val.JsVal): js_val.JsVal {
+    let sym = vm.symForKeyVal(kv)
+    if js_val.isDomNode(thisVal) {
+        let nodeId = js_val.asDomNode(thisVal)
+        match vm.domHasProp {
+            Some(hook) { return js_val.valBool(hook(vm, nodeId, sym)) }
+            None { return js_val.JS_FALSE }
+        }
+    }
+    let off = js_val.asObjOff(thisVal)
+    return js_val.valBool(vm.opInHostElem(off, sym))
+}
+
+fn (vm: mut &Vm) opInstanceofDomNode(nodeId: u32, ctorVal: js_val.JsVal): bool {
+    if !js_val.isObj(ctorVal) { return false }
+    let pVal = vm.getPropSlow(ctorVal, vm.symPrototype)
+    if !js_val.isObj(pVal) { return false }
+    let targetProto = js_val.asObjOff(pVal)
+    let nodeProto = vm.getDomNodeProp(nodeId, vm.symProto)
+    if !js_val.isObj(nodeProto) { return false }
+    var cur = js_val.asObjOff(nodeProto)
+    var depth = 0
+    while cur != u32(0) && depth < 32 {
+        if cur == targetProto { return true }
+        cur = vm.h.objProtoOff(cur)
+        depth += 1
+    }
+    return false
+}
+
+fn (vm: mut &Vm) pushBagKeys(objOff: u32, arrOff: u32) {
+    let bagVal = vm.h.readInlineProp(objOff, 2)
+    if !js_val.isObj(bagVal) { return }
+    let bOff = js_val.asObjOff(bagVal)
+    let bSid = vm.h.cellShape(bOff)
+    if bSid == js_cage.SCHEMA_DICT {
+        let auxOff = vm.h.cellAuxOff(bOff)
+        if auxOff != u32(0) {
+            let buckets = int(vm.h.readU32(auxOff + u32(4))) / 2
+            for b in 0..buckets {
+                let ek = vm.h.readU64(auxOff + u32(8 + b * 16))
+                if ek != js_val.JS_HOLE && ek != js_val.JS_TOMBSTONE {
+                    let _k = vm.h.arrayPush(arrOff, ek)
+                }
+            }
+        }
+    } else if bSid >= js_cage.FIRST_USER_SCHEMA && int(bSid) < len(vm.h.schemas) {
+        let ord = vm.h.schemas[int(bSid)].propOrder.clone()
+        for i in 0..len(ord) {
+            let s = vm.h.symName(ord[i]).clone()
+            let _k = vm.h.arrayPush(arrOff, vm.h.newStrInterned(&s))
+        }
+    }
+}
+
+fn (vm: mut &Vm) natObjGetProto(winBase: int, argc: int): js_val.JsVal {
+    if argc < 1 {
+        vm.hasException = true
+        vm.excVal = vm.h.newStr("TypeError: Cannot convert undefined or null to object")
+        return js_val.JS_UNDEF
+    }
+    let v = vm.stkGet(winBase + 1)
+    if js_val.isNullish(v) {
+        vm.hasException = true
+        vm.excVal = vm.h.newStr("TypeError: Cannot convert undefined or null to object")
+        return js_val.JS_UNDEF
+    }
+    if js_val.isDomNode(v) {
+        let p = vm.getDomNodeProp(js_val.asDomNode(v), vm.symProto)
+        return if js_val.isObj(p) { p } else { js_val.JS_NULL }
+    }
+    if js_val.isObj(v) {
+        let po = vm.h.objProtoOff(js_val.asObjOff(v))
+        return if po != u32(0) { js_val.valObj(po) } else { js_val.JS_NULL }
+    }
+    if js_val.isStr(v) { return js_val.valObj(vm.h.stringProtoOff) }
+    if js_val.isNumber(v) { return js_val.valObj(vm.h.numberProtoOff) }
+    return js_val.valObj(vm.h.objectProtoOff)
+}
+
+fn (vm: mut &Vm) callHostNative(natId: u32, thisVal: js_val.JsVal, winBase: int, argc: int, isNew: bool): js_val.JsVal {
+    var args: []js_val.JsVal = withCapacity(argc)
+    for i in 0..argc { append(mut &args, vm.stkGet(winBase + 1 + i)) }
+    if natId >= NAT_DOM_METHOD_BASE {
+        let propSym = natId & (~NAT_DOM_METHOD_BASE)
+        var nodeId: u32 = u32(0)
+        if js_val.isDomNode(thisVal) {
+            nodeId = js_val.asDomNode(thisVal)
+        } else if vm.h.isHostObj(thisVal) {
+            nodeId = vm.h.hostObjAux(js_val.asObjOff(thisVal))
+        } else {
+            vm.hasException = true
+            vm.excVal = vm.h.newStr("TypeError: Illegal invocation")
+            return js_val.JS_UNDEF
+        }
+        match vm.domMethodHook {
+            Some(hook) { return hook(vm, nodeId, propSym, &args) }
+            None { return js_val.JS_UNDEF }
+        }
+    }
+    let hostId = int(natId - NAT_HOST_BASE)
+    let prevInCtor = vm.inConstruct
+    let prevNT = vm.curNewTarget
+    vm.inConstruct = isNew
+    if isNew && vm.curNewTarget == js_val.JS_UNDEF {
+        vm.curNewTarget = vm.stkGet(winBase - 3)
+    }
+    var out = js_val.JS_UNDEF
+    match vm.hostDispatcher {
+        Some(hook) { out = hook(vm, hostId, thisVal, &args) }
+        None {}
+    }
+    vm.inConstruct = prevInCtor
+    vm.curNewTarget = prevNT
+    return out
+}
+
+pub fn (vm: mut &Vm) invalidatePropAccessors(tgtOff: u32, sym: u32) {
+    vm.hasAccessors = true
+    let sid = vm.h.cellShape(tgtOff)
+    if int(sid) < len(vm.h.schemas) {
+        vm.h.schemas[int(sid)].flags |= js_cage.SFLAG_HAS_ACC
+    }
+    if sid == js_cage.SCHEMA_EMPTY || sid >= js_cage.FIRST_USER_SCHEMA {
+        vm.h.transitionToDict(tgtOff)
+    }
+    vm.h.clearMegaCaches()
+    // Reset all IC slots referencing `sym` and drop stale Tier-1 hardcoded shapes for those functions
+    let emptySid = js_val.NO_SHAPE
+    for fi in 0..len(vm.functions) {
+        let icBase = vm.functions[fi].icBaseOff
+        let icCnt = vm.functions[fi].icCount
+        var touched = false
+        for idx in 0..icCnt {
+            if vm.ics.getKeySym(icBase, idx) == sym {
+                touched = true
+                for lane in 0..8 { vm.ics.setShape(icBase, idx, lane, emptySid) }
+                let oldFl = vm.ics.getFlags(icBase, idx)
+                let newFl = if (oldFl & u16(0xFF)) == js_bc.IC_FLAG_METH || (oldFl & u16(0xFF)) == js_bc.IC_FLAG_METH_CLOSURE {
+                    (oldFl & u16(0xFF00)) | js_bc.IC_FLAG_METH
+                } else {
+                    js_bc.IC_FLAG_OWN
+                }
+                vm.ics.setStateFlags(icBase, idx, u16(0), newFl)
+                vm.ics.setMonoPtr(icBase, idx, u64(0))
+            }
+        }
+        if touched && vm.functions[fi].tier1Compiled {
+            vm.functions[fi].tier1Compiled = false
+            vm.functions[fi].codePtrExact = u64(0)
+            vm.functions[fi].codePtrGeneric = u64(0)
+            if !isNull(vm.jitFnTablePtr) && fi < 65536 {
+                js_cage.pokeU64(vm.jitFnTablePtr, fi * 2, u64(0))
+            }
+        }
+    }
+}
+
+pub fn (vm: mut &Vm) raiseOom() {
+    vm.h.oomFlag = false
+    vm.hasException = true
+    vm.excVal = vm.h.newStr("RangeError: out of memory")
+}
+
+pub fn (vm: mut &Vm) raiseStackOverflow() {
+    vm.hasException = true
+    vm.excVal = vm.h.newStr("RangeError: Maximum call stack size exceeded")
+}
+
+pub fn (vm: mut &Vm) syncBudgetToCage() {
+    if vm.quotaExceeded {
+        vm.h.writeU32(js_cage.CAGE_OP_BUDGET_OFF, u32(1))
+        vm.h.writeU32(js_cage.CAGE_QUOTA_FLAG_OFF, u32(1))
+        vm.budgetChunk = 1
+        return
+    }
+    vm.h.writeU32(js_cage.CAGE_QUOTA_FLAG_OFF, u32(0))
+    if vm.maxOpsPerTurn <= 0 && vm.turnDeadlineNs <= 0 {
+        vm.h.writeU32(js_cage.CAGE_OP_BUDGET_OFF, u32(0xFFFFFFFF))
+        vm.budgetChunk = 0
+        return
+    }
+    var chunk = 4096
+    if vm.maxOpsPerTurn > 0 {
+        let rem = vm.maxOpsPerTurn - vm.opsExecuted
+        if rem <= 0 { chunk = 1 }
+        else if rem < chunk { chunk = rem }
+    }
+    vm.budgetChunk = chunk
+    vm.h.writeU32(js_cage.CAGE_OP_BUDGET_OFF, u32(chunk))
+}
+
+pub fn (vm: mut &Vm) setTurnBudget(maxOps: int, deadlineNs: int) {
+    vm.maxOpsPerTurn = maxOps
+    vm.turnDeadlineNs = deadlineNs
+    vm.turnStartNs = time.monotonicNs()
+    vm.turnIoCreditNs = 0
+    vm.opsExecuted = 0
+    vm.quotaExceeded = false
+    vm.syncBudgetToCage()
+}
+
+pub fn (vm: mut &Vm) resetTurnBudget() {
+    vm.turnStartNs = time.monotonicNs()
+    vm.turnIoCreditNs = 0
+    vm.opsExecuted = 0
+    vm.quotaExceeded = false
+    vm.syncBudgetToCage()
+}
+
+pub fn (vm: &Vm) saveTurnBudget(): TurnBudget {
+    return TurnBudget{
+        maxOpsPerTurn: vm.maxOpsPerTurn,
+        turnDeadlineNs: vm.turnDeadlineNs,
+        turnStartNs: vm.turnStartNs,
+        opsExecuted: vm.opsExecuted
+    }
+}
+
+pub fn (vm: mut &Vm) restoreTurnBudget(b: TurnBudget) {
+    vm.maxOpsPerTurn = b.maxOpsPerTurn
+    vm.turnDeadlineNs = b.turnDeadlineNs
+    vm.turnStartNs = b.turnStartNs
+    vm.opsExecuted = b.opsExecuted
+    vm.syncBudgetToCage()
+}
+
+pub fn (vm: mut &Vm) creditTurnIoNs(ns: int) {
+    if ns <= 0 { return }
+    let avail = MAX_TURN_IO_CREDIT_NS - vm.turnIoCreditNs
+    if avail <= 0 { return }
+    let add = if ns < avail { ns } else { avail }
+    vm.turnIoCreditNs += add
+    vm.turnStartNs += add
+}
+
+pub fn (vm: &Vm) isQuotaExceeded(): bool {
+    return vm.quotaExceeded
+}
+
+pub fn (vm: mut &Vm) checkTurnQuota(deltaOps: int): bool {
+    if vm.quotaExceeded { return true }
+    if vm.maxOpsPerTurn <= 0 && vm.turnDeadlineNs <= 0 { return false }
+    vm.opsExecuted += deltaOps
+    var hit = false
+    if vm.maxOpsPerTurn > 0 && vm.opsExecuted >= vm.maxOpsPerTurn { hit = true }
+    if !hit && vm.turnDeadlineNs > 0 {
+        let elapsed = time.monotonicNs() - vm.turnStartNs
+        if elapsed >= vm.turnDeadlineNs { hit = true }
+    }
+    if hit {
+        vm.quotaExceeded = true
+        vm.hasException = true
+        vm.excVal = vm.h.newStr("RangeError: script execution quota exceeded")
+        vm.h.writeU32(js_cage.CAGE_QUOTA_FLAG_OFF, u32(1))
+        vm.h.writeU32(js_cage.CAGE_OP_BUDGET_OFF, u32(1))
+        return true
+    }
+    return false
+}
+
+pub fn (vm: mut &Vm) checkTurnQuotaFromJit(): bool {
+    let delta = if vm.budgetChunk > 0 { vm.budgetChunk } else { 4096 }
+    if vm.checkTurnQuota(delta) { return true }
+    vm.syncBudgetToCage()
+    return false
+}
+
+pub fn (vm: mut &Vm) callFn(fnVal: js_val.JsVal, thisVal: js_val.JsVal, args: &[js_val.JsVal]): Result[js_val.JsVal, str] {
+    let prevLive = vm.h.stackLiveSlots
+    let subBase = if prevLive < 3 { 3 } else { prevLive + 6 }
+    let argc = len(args)
+    if subBase + argc + 256 >= VM_STACK_SLOTS {
+        vm.raiseStackOverflow()
+        return Err("Uncaught: " + vm.toStringLex(vm.excVal))
+    }
+    vm.hasException = false
+    vm.excVal = js_val.JS_UNDEF
+    let effThis = if thisVal == js_val.JS_UNDEF || thisVal == js_val.JS_NULL { js_val.valObj(vm.h.globalOff) } else { thisVal }
+    vm.stkSet(subBase - 3, fnVal)
+    vm.stkSet(subBase - 2, js_val.valInt(i32(argc)))
+    vm.stkSet(subBase - 1, js_val.JS_UNDEF)
+    vm.stkSet(subBase, effThis)
+    for i in 0..argc { vm.stkSet(subBase + 1 + i, args[i]) }
+    vm.setLiveTop(subBase + argc + 8)
+    let res = vm.invokeVal(fnVal, subBase, argc, false)
+    vm.setLiveTop(prevLive)
+    if vm.hasException {
+        return Err("Uncaught: " + vm.toStringLex(vm.excVal))
+    }
+    return Ok(res)
+}
+
+pub fn (vm: mut &Vm) constructFn(ctorVal: js_val.JsVal, args: &[js_val.JsVal], newTarget: js_val.JsVal): Result[js_val.JsVal, str] {
+    let prevLive = vm.h.stackLiveSlots
+    let subBase = if prevLive < 3 { 3 } else { prevLive + 6 }
+    let argc = len(args)
+    if subBase + argc + 256 >= VM_STACK_SLOTS {
+        vm.raiseStackOverflow()
+        return Err("Uncaught: " + vm.toStringLex(vm.excVal))
+    }
+    vm.hasException = false
+    vm.excVal = js_val.JS_UNDEF
+    let prevInCtor = vm.inConstruct
+    let prevNT = vm.curNewTarget
+    vm.inConstruct = true
+    vm.curNewTarget = if newTarget != js_val.JS_UNDEF { newTarget } else { ctorVal }
+    vm.stkSet(subBase - 3, ctorVal)
+    vm.stkSet(subBase - 2, js_val.valInt(i32(argc)))
+    vm.stkSet(subBase - 1, js_val.JS_UNDEF)
+    vm.stkSet(subBase, js_val.JS_UNDEF)
+    for i in 0..argc { vm.stkSet(subBase + 1 + i, args[i]) }
+    vm.setLiveTop(subBase + argc + 8)
+    let res = vm.invokeVal(ctorVal, subBase, argc, true)
+    vm.inConstruct = prevInCtor
+    vm.curNewTarget = prevNT
+    vm.setLiveTop(prevLive)
+    if vm.hasException {
+        return Err("Uncaught: " + vm.toStringLex(vm.excVal))
+    }
+    return Ok(res)
+}
+
+fn (vm: mut &Vm) applyJsonReviver(holderVal: js_val.JsVal, keyVal: js_val.JsVal, reviver: js_val.JsVal): js_val.JsVal {
+    let mark = vm.h.pushTempRoot(holderVal)
+    let _m2 = vm.h.pushTempRoot(keyVal)
+    let _m3 = vm.h.pushTempRoot(reviver)
+    let val = vm.loadElem(holderVal, keyVal)
+    if vm.hasException { vm.h.popTempRootsTo(mark); return js_val.JS_UNDEF }
+    let _m4 = vm.h.pushTempRoot(val)
+    if js_val.isObj(val) {
+        let off = js_val.asObjOff(val)
+        let sid = vm.h.cellShape(off)
+        if sid == js_cage.SCHEMA_ARRAY {
+            let n = vm.h.arrayLen(off)
+            for i in 0..n {
+                let ks = intToStr(i)
+                let kV = vm.h.newStr(&ks)
+                let liveV = vm.h.tempRoots[mark + 3]
+                let liveRev = vm.h.tempRoots[mark + 2]
+                let nv = vm.applyJsonReviver(liveV, kV, liveRev)
+                if vm.hasException { vm.h.popTempRootsTo(mark); return js_val.JS_UNDEF }
+                let liveOff = js_val.asObjOff(vm.h.tempRoots[mark + 3])
+                vm.h.arraySet(liveOff, i, nv)
+            }
+        } else if sid >= js_cage.FIRST_USER_SCHEMA || sid == js_cage.SCHEMA_DICT {
+            var keys: []u32 = []
+            if sid >= js_cage.FIRST_USER_SCHEMA {
+                keys = vm.h.schemas[int(sid)].propOrder.clone()
+            } else {
+                let auxOff = vm.h.cellAuxOff(off)
+                if auxOff != u32(0) {
+                    let buckets = int(vm.h.readU32(auxOff + u32(4))) / 2
+                    for b in 0..buckets {
+                        let ek = vm.h.readU64(auxOff + u32(8 + b * 16))
+                        if ek != js_val.JS_HOLE && ek != js_val.JS_TOMBSTONE {
+                            append(mut &keys, js_val.hstrId(ek))
+                        }
+                    }
+                }
+            }
+            for i in 0..len(keys) {
+                let sym = keys[i]
+                let ks = vm.h.symName(sym).clone()
+                let kV = vm.h.newStr(&ks)
+                let liveV = vm.h.tempRoots[mark + 3]
+                let liveRev = vm.h.tempRoots[mark + 2]
+                let nv = vm.applyJsonReviver(liveV, kV, liveRev)
+                if vm.hasException { vm.h.popTempRootsTo(mark); return js_val.JS_UNDEF }
+                let liveOff = js_val.asObjOff(vm.h.tempRoots[mark + 3])
+                if nv == js_val.JS_UNDEF {
+                    let _d = vm.h.deleteProp(liveOff, sym)
+                } else {
+                    vm.h.setProp(liveOff, sym, nv)
+                }
+            }
+        }
+    }
+    let liveHolder = vm.h.tempRoots[mark]
+    let liveKey = vm.h.tempRoots[mark + 1]
+    let liveRev = vm.h.tempRoots[mark + 2]
+    let liveVal = vm.h.tempRoots[mark + 3]
+    vm.h.popTempRootsTo(mark)
+    match vm.callFn(liveRev, liveHolder, &[liveKey, liveVal]) {
+        Ok(r) { return r }
+        Err(_) { return js_val.JS_UNDEF }
+    }
+}
+
+fn (vm: mut &Vm) natJsonParse(winBase: int, argc: int): js_val.JsVal {
+    if argc < 1 {
+        vm.hasException = true
+        vm.excVal = vm.h.newStr("SyntaxError: JSON.parse: unexpected end of input")
+        return js_val.JS_UNDEF
+    }
+    let src = vm.toStringLex(vm.stkGet(winBase + 1))
+    var parsed = js_val.JS_UNDEF
+    match js_json.parseJson(mut &vm.h, &src) {
+        Ok(v) { parsed = v }
+        Err(msg) {
+            vm.hasException = true
+            vm.excVal = vm.h.newStr(&msg)
+            return js_val.JS_UNDEF
+        }
+    }
+    if vm.h.oomFlag { vm.raiseOom(); return js_val.JS_UNDEF }
+    if argc >= 2 {
+        let rev = vm.stkGet(winBase + 2)
+        if js_val.isObj(rev) {
+            let rsid = vm.h.cellShape(js_val.asObjOff(rev))
+            if rsid == js_cage.SCHEMA_CLOSURE || rsid == js_cage.SCHEMA_NATIVE_FN {
+                let mark = vm.h.pushTempRoot(parsed)
+                let _m2 = vm.h.pushTempRoot(rev)
+                let rootOff = vm.h.allocCell(js_cage.SCHEMA_EMPTY, false, nullPtr(), nullPtr())
+                let liveParsed = vm.h.tempRoots[mark]
+                let liveRev = vm.h.tempRoots[mark + 1]
+                vm.h.popTempRootsTo(mark)
+                vm.h.setProp(rootOff, vm.h.internSym(""), liveParsed)
+                return vm.applyJsonReviver(js_val.valObj(rootOff), js_val.JS_EMPTY_STR, liveRev)
+            }
+        }
+    }
+    return parsed
+}
+
+fn (vm: mut &Vm) jsonStringifyRec(
+    holder: js_val.JsVal,
+    keyStr: &str,
+    v0: js_val.JsVal,
+    replacerFn: js_val.JsVal,
+    hasReplList: bool,
+    replList: &[]str,
+    indent: &str,
+    depth: int,
+    seen: mut &[]u32
+): Option[str] {
+    var v = v0
+    if js_val.isObj(v) {
+        let toJsonVal = vm.getPropSlow(v, vm.symToJSON)
+        if vm.hasException { return None }
+        if js_val.isObj(toJsonVal) {
+            let tsid = vm.h.cellShape(js_val.asObjOff(toJsonVal))
+            if tsid == js_cage.SCHEMA_CLOSURE || tsid == js_cage.SCHEMA_NATIVE_FN {
+                let kVal = vm.h.newStr(keyStr)
+                match vm.callFn(toJsonVal, v, &[kVal]) {
+                    Ok(nv) { v = nv }
+                    Err(_) { return None }
+                }
+            }
+        }
+    }
+    if js_val.isObj(replacerFn) {
+        let kVal = vm.h.newStr(keyStr)
+        match vm.callFn(replacerFn, holder, &[kVal, v]) {
+            Ok(nv) { v = nv }
+            Err(_) { return None }
+        }
+    }
+    if v == js_val.JS_UNDEF || js_val.isSymbol(v) { return None }
+    if v == js_val.JS_NULL { return Some("null") }
+    if v == js_val.JS_TRUE { return Some("true") }
+    if v == js_val.JS_FALSE { return Some("false") }
+    if js_val.isInt(v) { return Some(intToStr(int(js_val.asInt(v)))) }
+    if js_val.isFloat(v) {
+        let f = js_val.asFloat(v)
+        if f != f || f == (1.0f / 0.0f) || f == (-1.0f / 0.0f) { return Some("null") }
+        if f == 0.0f { return Some("0") }
+        if f >= -9007199254740992.0f && f <= 9007199254740992.0f {
+            let iv = int(f)
+            if float(iv) == f { return Some(intToStr(iv)) }
+        }
+        return Some(floatToStr(f))
+    }
+    if js_val.isStr(v) {
+        let s = vm.h.strToLex(v)
+        return Some(js_json.escapeJsonStr(&s))
+    }
+    if !js_val.isObj(v) { return None }
+    let off = js_val.asObjOff(v)
+    let sid = vm.h.cellShape(off)
+    if sid == js_cage.SCHEMA_CLOSURE || sid == js_cage.SCHEMA_NATIVE_FN { return None }
+    if sid == js_cage.SCHEMA_STRING_OBJ {
+        let s = vm.h.strToLex(vm.h.readInlineProp(off, 0))
+        return Some(js_json.escapeJsonStr(&s))
+    }
+    for si in 0..len(seen) {
+        if seen[si] == off {
+            vm.hasException = true
+            vm.excVal = vm.h.newStr("TypeError: Converting circular structure to JSON")
+            return None
+        }
+    }
+    append(seen, off)
+    let mark = vm.h.pushTempRoot(v)
+    let hasIndent = len(indent) > 0
+    var curPad = ""
+    var childPad = ""
+    if hasIndent {
+        for _d in 0..depth { curPad += indent }
+        childPad = curPad + indent
+    }
+    if sid == js_cage.SCHEMA_ARRAY {
+        let n = vm.h.arrayLen(off)
+        if n == 0 {
+            let _p = pop(seen)
+            vm.h.popTempRootsTo(mark)
+            return Some("[]")
+        }
+        var out = "["
+        for i in 0..n {
+            if i > 0 { out += "," }
+            if hasIndent { out += "\n" + childPad }
+            let liveObj = vm.h.tempRoots[mark]
+            let elem = vm.h.arrayGet(js_val.asObjOff(liveObj), i)
+            let ik = intToStr(i)
+            match vm.jsonStringifyRec(liveObj, &ik, elem, replacerFn, hasReplList, replList, indent, depth + 1, seen) {
+                Some(es) { out += es }
+                None {
+                    if vm.hasException { let _p = pop(seen); vm.h.popTempRootsTo(mark); return None }
+                    out += "null"
+                }
+            }
+        }
+        if hasIndent { out += "\n" + curPad }
+        let _p = pop(seen)
+        vm.h.popTempRootsTo(mark)
+        return Some(out + "]")
+    }
+    // Collect own keys (from user schema, dict, or DOM expando bag)
+    var keyNames: []str = []
+    if hasReplList {
+        for i in 0..len(replList) { append(mut &keyNames, replList[i].clone()) }
+    } else if sid >= js_cage.FIRST_USER_SCHEMA && int(sid) < len(vm.h.schemas) {
+        let ord = vm.h.schemas[int(sid)].propOrder.clone()
+        for i in 0..len(ord) { append(mut &keyNames, vm.h.symName(ord[i]).clone()) }
+    } else if sid == js_cage.SCHEMA_DICT {
+        let auxOff = vm.h.cellAuxOff(off)
+        if auxOff != u32(0) {
+            let buckets = int(vm.h.readU32(auxOff + u32(4))) / 2
+            for b in 0..buckets {
+                let ek = vm.h.readU64(auxOff + u32(8 + b * 16))
+                if ek != js_val.JS_HOLE && ek != js_val.JS_TOMBSTONE {
+                    append(mut &keyNames, vm.h.symName(js_val.hstrId(ek)).clone())
+                }
+            }
+        }
+    } else if sid == js_cage.SCHEMA_DOM_ELEMENT {
+        let bagVal = vm.h.readInlineProp(off, 2)
+        if js_val.isObj(bagVal) {
+            let bOff = js_val.asObjOff(bagVal)
+            let bSid = vm.h.cellShape(bOff)
+            if bSid >= js_cage.FIRST_USER_SCHEMA && int(bSid) < len(vm.h.schemas) {
+                let ord = vm.h.schemas[int(bSid)].propOrder.clone()
+                for i in 0..len(ord) { append(mut &keyNames, vm.h.symName(ord[i]).clone()) }
+            }
+        }
+    }
+    var parts: []str = withCapacity(len(keyNames))
+    for i in 0..len(keyNames) {
+        let kn = &keyNames[i]
+        let sym = vm.h.internSym(kn)
+        let liveObj = vm.h.tempRoots[mark]
+        let pv = vm.getPropSlow(liveObj, sym)
+        if vm.hasException { let _p = pop(seen); vm.h.popTempRootsTo(mark); return None }
+        match vm.jsonStringifyRec(liveObj, kn, pv, replacerFn, hasReplList, replList, indent, depth + 1, seen) {
+            Some(vs) {
+                let sep = if hasIndent { ": " } else { ":" }
+                append(mut &parts, js_json.escapeJsonStr(kn) + sep + vs)
+            }
+            None {
+                if vm.hasException { let _p = pop(seen); vm.h.popTempRootsTo(mark); return None }
+            }
+        }
+    }
+    let _p = pop(seen)
+    vm.h.popTempRootsTo(mark)
+    if len(parts) == 0 { return Some("{}") }
+    var out = "{"
+    for i in 0..len(parts) {
+        if i > 0 { out += "," }
+        if hasIndent { out += "\n" + childPad }
+        out += parts[i]
+    }
+    if hasIndent { out += "\n" + curPad }
+    return Some(out + "}")
+}
+
+fn (vm: mut &Vm) natJsonStringify(winBase: int, argc: int): js_val.JsVal {
+    if argc < 1 { return js_val.JS_UNDEF }
+    let val = vm.stkGet(winBase + 1)
+    var replacerFn = js_val.JS_UNDEF
+    var hasReplList = false
+    var replList: []str = []
+    if argc >= 2 {
+        let rep = vm.stkGet(winBase + 2)
+        if js_val.isObj(rep) {
+            let rsid = vm.h.cellShape(js_val.asObjOff(rep))
+            if rsid == js_cage.SCHEMA_CLOSURE || rsid == js_cage.SCHEMA_NATIVE_FN {
+                replacerFn = rep
+            } else if rsid == js_cage.SCHEMA_ARRAY {
+                hasReplList = true
+                let roff = js_val.asObjOff(rep)
+                let rn = vm.h.arrayLen(roff)
+                for i in 0..rn { append(mut &replList, vm.toStringLex(vm.h.arrayGet(roff, i))) }
+            }
+        }
+    }
+    var indent = ""
+    if argc >= 3 {
+        let sp = vm.stkGet(winBase + 3)
+        if js_val.isNumber(sp) {
+            var cnt = int(vm.toInt32(sp))
+            if cnt > 10 { cnt = 10 }
+            for _k in 0..cnt { indent += " " }
+        } else if js_val.isStr(sp) {
+            let s = vm.h.strToLex(sp)
+            indent = if len(s) > 10 { s[0..10].clone() } else { s }
+        }
+    }
+    var seen: []u32 = withCapacity(16)
+    let rootMark = vm.h.pushTempRoot(val)
+    let _repMark = vm.h.pushTempRoot(replacerFn)
+    let rootOff = vm.h.allocCell(js_cage.SCHEMA_EMPTY, false, nullPtr(), nullPtr())
+    let liveVal = vm.h.tempRoots[rootMark]
+    let liveRep = vm.h.tempRoots[rootMark + 1]
+    vm.h.setProp(rootOff, vm.h.internSym(""), liveVal)
+    let outOpt = vm.jsonStringifyRec(js_val.valObj(rootOff), "", liveVal, liveRep, hasReplList, &replList, &indent, 0, mut &seen)
+    vm.h.popTempRootsTo(rootMark)
+    match outOpt {
+        Some(s) { return vm.h.newStr(&s) }
+        None { return js_val.JS_UNDEF }
+    }
 }

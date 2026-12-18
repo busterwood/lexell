@@ -1,0 +1,565 @@
+// test_v3_embed: Comprehensive Verification of LexJS v3 Host Embedding, GC Rooting,
+// Re-entrant JIT Bridge, IC Invalidation, Safe JSON, Sandboxing, Stack Bounds, Quota & Memory Management.
+//
+// Build & run:
+//   ./lexell/compiler/out/lxlc -O -o lexjs/out/test_v3_embed lexjs/tests/test_v3_embed.lxl
+//   LXL_CHECK=1 ./lexjs/out/test_v3_embed
+
+import "../js_val"
+import "../js_cage"
+import "../js_vm"
+import "../js_jit"
+
+fn assertTrue(cond: bool, msg: &str) {
+    if !cond {
+        println("FAIL: " + msg)
+        exit(1)
+    }
+}
+
+fn evalMode(vm: mut &js_vm.Vm, jit: mut &js_jit.JitEngine, useJit: bool, code: &str): Result[js_val.JsVal, str] {
+    if useJit { return js_jit.evalJit(vm, jit, code) }
+    return vm.eval(code)
+}
+
+fn mustEvalStr(vm: mut &js_vm.Vm, jit: mut &js_jit.JitEngine, useJit: bool, code: &str, label: &str): str {
+    match evalMode(vm, jit, useJit, code) {
+        Ok(v) { return vm.toStringLex(v) }
+        Err(e) {
+            println("FAIL [" + label + "]: " + e)
+            exit(1)
+        }
+    }
+    return ""
+}
+
+// ---------------------------------------------------------------- Shared Host State for Hooks
+
+var gHostNodeText: []str = ["", "div-1", "span-2", "p-3"]
+var gHostProtoOff: u32 = u32(0)
+var gHostRootVal: js_val.JsVal = js_val.JS_UNDEF
+var gHostGcVisitMinorCount: int = 0
+var gHostGcVisitMajorCount: int = 0
+var gHostGcBusy: bool = false
+var gLastCtorNewTarget: js_val.JsVal = js_val.JS_UNDEF
+var gLastWasConstruct: bool = false
+var gReenterCalls: int = 0
+
+fn testDomPropGet(vm: mut &js_vm.Vm, nodeId: u32, sym: u32): js_val.JsVal {
+    let name = vm.h.symName(sym).clone()
+    if name == "__proto__" {
+        var po = u32(0)
+        gHostProtoOff.with(fn(p: mut &u32) { po = p })
+        return if po != u32(0) { js_val.valObj(po) } else { js_val.JS_NULL }
+    }
+    if name == "tagName" {
+        var s = ""
+        gHostNodeText.with(fn(arr: mut &[]str) {
+            let idx = int(nodeId)
+            if idx >= 0 && idx < len(arr) { s = arr[idx].clone() }
+        })
+        return vm.h.newStr(&s)
+    }
+    if name == "nodeId" {
+        return js_val.valInt(i32(int(nodeId)))
+    }
+    if name == "getAttr" || name == "appendChild" || name == "triggerThrow" {
+        return js_val.JS_HOLE // resolve cached DOM method
+    }
+    return js_val.JS_UNDEF
+}
+
+fn testDomPropSet(vm: mut &js_vm.Vm, nodeId: u32, sym: u32, val: js_val.JsVal): bool {
+    let name = vm.h.symName(sym).clone()
+    if name == "tagName" {
+        let s = vm.toStringLex(val)
+        gHostNodeText.with(fn(arr: mut &[]str) {
+            let idx = int(nodeId)
+            if idx >= 0 && idx < len(arr) { arr[idx] = s.clone() }
+        })
+        return true
+    }
+    if name == "throwOnSet" {
+        vm.hasException = true
+        vm.excVal = vm.h.newStr("TypeError: readonly host prop")
+        return true
+    }
+    return false
+}
+
+fn testDomHasProp(vm: mut &js_vm.Vm, nodeId: u32, sym: u32): bool {
+    let _id = nodeId
+    let name = vm.h.symName(sym)
+    return name == "tagName" || name == "nodeId" || name == "getAttr"
+}
+
+fn testDomMethod(vm: mut &js_vm.Vm, nodeId: u32, propSym: u32, args: &[js_val.JsVal]): js_val.JsVal {
+    let name = vm.h.symName(propSym).clone()
+    if name == "getAttr" {
+        let k = if len(args) >= 1 { vm.toStringLex(args[0]) } else { "" }
+        let out = "node#" + intToStr(int(nodeId)) + ":" + k
+        return vm.h.newStr(&out)
+    }
+    if name == "triggerThrow" {
+        vm.hasException = true
+        vm.excVal = vm.h.newStr("DomError: boom-" + intToStr(int(nodeId)))
+        return js_val.JS_UNDEF
+    }
+    return js_val.JS_UNDEF
+}
+
+fn testHostDispatch(vm: mut &js_vm.Vm, hostId: int, thisVal: js_val.JsVal, args: &[js_val.JsVal]): js_val.JsVal {
+    let _t = thisVal
+    if hostId == 0 {
+        gReenterCalls.with(fn(c: mut &int) { c += 1 })
+        if len(args) < 1 { return js_val.JS_UNDEF }
+        let fnV = args[0]
+        var fwd: []js_val.JsVal = []
+        for i in 1..len(args) { append(mut &fwd, args[i]) }
+        match vm.callFn(fnV, js_val.JS_UNDEF, &fwd) {
+            Ok(v) { return v }
+            Err(_) { return js_val.JS_UNDEF }
+        }
+    }
+    if hostId == 1 {
+        let msg = if len(args) >= 1 { vm.toStringLex(args[0]) } else { "host-boom" }
+        vm.hasException = true
+        vm.excVal = vm.h.newStr(&msg)
+        return js_val.JS_UNDEF
+    }
+    if hostId == 2 {
+        let wasCtor = vm.inConstruct
+        let nt = vm.curNewTarget
+        gLastWasConstruct.with(fn(b: mut &bool) { b = wasCtor })
+        gLastCtorNewTarget.with(fn(v: mut &js_val.JsVal) { v = nt })
+        var po = u32(0)
+        gHostProtoOff.with(fn(p: mut &u32) { po = p })
+        let aux = if len(args) >= 1 { u32(int(vm.toInt32(args[0]))) } else { u32(1) }
+        return js_val.valObj(vm.h.newHostObj(po, aux))
+    }
+    if hostId == 3 {
+        let n = if len(args) >= 1 { int(vm.toInt32(args[0])) } else { 100 }
+        for i in 0..n {
+            let o = vm.h.allocCell(js_cage.SCHEMA_EMPTY, false, nullPtr(), nullPtr())
+            vm.h.setProp(o, vm.symValue, js_val.valInt(i32(i)))
+        }
+        return js_val.valInt(i32(n))
+    }
+    if hostId == 4 {
+        // Nested callFnJit while gActiveJit is already installed (Tier-1); falls back to callFn in Tier-0!
+        if len(args) < 1 { return js_val.JS_UNDEF }
+        var fwd: []js_val.JsVal = []
+        for i in 1..len(args) { append(mut &fwd, args[i]) }
+        if vm.jitEnabled {
+            var dummyJit = js_jit.newJitEngine()
+            let r = js_jit.callFnJit(vm, mut &dummyJit, args[0], js_val.JS_UNDEF, &fwd)
+            dummyJit.destroy()
+            match r {
+                Ok(v) { return v }
+                Err(_) { return js_val.JS_UNDEF }
+            }
+        }
+        match vm.callFn(args[0], js_val.JS_UNDEF, &fwd) {
+            Ok(v) { return v }
+            Err(_) { return js_val.JS_UNDEF }
+        }
+    }
+    return js_val.JS_UNDEF
+}
+
+fn testHostGcVisit(h: mut &js_cage.Heap, isMinor: bool) {
+    if isMinor {
+        gHostGcVisitMinorCount.with(fn(c: mut &int) { c += 1 })
+    } else {
+        gHostGcVisitMajorCount.with(fn(c: mut &int) { c += 1 })
+    }
+    var cur = js_val.JS_UNDEF
+    gHostRootVal.with(fn(v: mut &js_val.JsVal) { cur = v })
+    let updated = h.visitRootVal(cur, isMinor)
+    gHostRootVal.with(fn(v: mut &js_val.JsVal) { v = updated })
+}
+
+fn testHostGcBusy(): bool {
+    var b = false
+    gHostGcBusy.with(fn(f: mut &bool) { b = f })
+    return b
+}
+
+// ---------------------------------------------------------------- Test Suites
+
+fn runModeSuite(useJit: bool) {
+    let modeName = if useJit { "Tier-1 JIT" } else { "Tier-0" }
+    var vm = js_vm.newVm()
+    var jit = js_jit.newJitEngine()
+
+    // 1. Sandboxing: no load / read globals by default
+    let sand = mustEvalStr(mut &vm, mut &jit, useJit, "typeof load + ':' + typeof read", modeName + " sandbox")
+    assertTrue(sand == "undefined:undefined", modeName + ": load/read must not be installed by default, got " + sand)
+
+    // 2. Value Tags: TAG_DOM_NODE & TAG_SYMBOL
+    let d1 = js_val.valDomNode(u32(1))
+    let d2 = js_val.valDomNode(u32(2))
+    let s1 = js_val.valSymbol(u32(10))
+    let s2 = js_val.valSymbol(u32(20))
+    assertTrue(js_val.isDomNode(d1) && js_val.asDomNode(d1) == u32(1), "valDomNode/isDomNode/asDomNode")
+    assertTrue(js_val.isSymbol(s1) && js_val.asSymbol(s1) == u32(10), "valSymbol/isSymbol/asSymbol")
+    assertTrue(!js_val.isObj(d1) && !js_val.isFloat(d1) && !js_val.isStr(d1), "domNode tag isolation")
+    assertTrue(!js_val.isObj(s1) && !js_val.isFloat(s1) && !js_val.isStr(s1), "symbol tag isolation")
+    vm.h.setProp(vm.h.globalOff, vm.h.internSym("d1"), d1)
+    vm.h.setProp(vm.h.globalOff, vm.h.internSym("d2"), d2)
+    vm.h.setProp(vm.h.globalOff, vm.h.internSym("s1"), s1)
+    vm.h.setProp(vm.h.globalOff, vm.h.internSym("s2"), s2)
+    vm.h.setProp(vm.h.globalOff, vm.h.internSym("SYM_HAS_INST"), js_val.valSymbol(js_vm.SYM_ID_HAS_INSTANCE))
+
+    let tagCode =
+        "function checkTags(a, b, x, y) {" +
+        "  var ok = true;" +
+        "  ok = ok && (typeof a === 'object');" +
+        "  ok = ok && (typeof x === 'symbol');" +
+        "  ok = ok && Boolean(a) && Boolean(x);" +
+        "  ok = ok && (!a === false) && (!x === false);" +
+        "  ok = ok && (a ? 1 : 0) === 1 && (x ? 1 : 0) === 1;" +
+        "  ok = ok && (a === a) && (a !== b) && (a == a) && (a != b);" +
+        "  ok = ok && !(null == a) && !(undefined == a) && !(a == null);" +
+        "  ok = ok && (x === x) && (x !== y) && (x == x) && (x != y);" +
+        "  ok = ok && !(null == x) && !(x == null);" +
+        "  return ok;" +
+        "}" +
+        "var all = true;" +
+        "for (var i = 0; i < 40; i++) all = all && checkTags(d1, d2, s1, s2);" +
+        "all ? 'OK' : 'BAD';"
+    let tagRes = mustEvalStr(mut &vm, mut &jit, useJit, &tagCode, modeName + " value tags")
+    assertTrue(tagRes == "OK", modeName + " value tags failed: " + tagRes)
+
+    // 3. Host Object (SCHEMA_DOM_ELEMENT = 16) + TAG_DOM_NODE hooks + prototype + expandos + Symbol.hasInstance
+    gHostNodeText.with(fn(arr: mut &[]str) { arr[1] = "div-1"; arr[2] = "span-2"; arr[3] = "p-3" })
+    vm.setDomHooks(Some(testDomPropGet), Some(testDomPropSet), Some(testDomMethod))
+    vm.setDomHasPropHook(Some(testDomHasProp))
+    vm.setHostDispatcher(testHostDispatch)
+    let _h0 = vm.registerNativeFn("hostCallBack", 0)
+    let _h1 = vm.registerNativeFn("hostThrow", 1)
+    let _h2 = vm.registerNativeFn("ElementCtor", 2)
+    let _h3 = vm.registerNativeFn("hostAllocStress", 3)
+    let _h4 = vm.registerNativeFn("hostNestedJitCall", 4)
+
+    let protoCode =
+        "function ElemBase() {}" +
+        "ElemBase.prototype.describe = function() { return this.tagName + ':' + this.expando; };" +
+        "ElemBase.prototype.protoVal = 42;" +
+        "var elProto = ElemBase.prototype; 'ok';"
+    let _setupProto = mustEvalStr(mut &vm, mut &jit, useJit, &protoCode, modeName + " proto setup")
+    let protoVal = vm.h.getProp(vm.h.globalOff, vm.h.internSym("elProto"))
+    assertTrue(js_val.isObj(protoVal), "elProto must be object")
+    let po = js_val.asObjOff(protoVal)
+    gHostProtoOff.with(fn(p: mut &u32) { p = po })
+
+    let hostOff = vm.h.newHostObj(po, u32(1))
+    assertTrue(vm.h.cellShape(hostOff) == js_cage.SCHEMA_DOM_ELEMENT, "host obj shape == SCHEMA_DOM_ELEMENT")
+    assertTrue(vm.h.hostObjAux(hostOff) == u32(1), "host obj aux == 1")
+    vm.h.setProp(vm.h.globalOff, vm.h.internSym("el1"), js_val.valObj(hostOff))
+
+    let domCode =
+        "function testDom(el, dn) {" +
+        "  var ok = true;" +
+        "  ok = ok && (el.tagName === 'div-1') && (el.nodeId === 1);" +
+        "  ok = ok && (dn.tagName === 'span-2') && (dn.nodeId === 2);" +
+        "  ok = ok && (el.getAttr('cls') === 'node#1:cls');" +
+        "  ok = ok && (dn.getAttr('id') === 'node#2:id');" +
+        "  el.expando = 'hello'; el.expando2 = 99;" +
+        "  ok = ok && (el.expando === 'hello') && (el.protoVal === 42);" +
+        "  ok = ok && (el.describe() === 'div-1:hello');" +
+        "  ok = ok && (el instanceof ElemBase) && !(el instanceof Array);" +
+        "  ok = ok && (dn instanceof ElemBase) && !(dn instanceof Array);" +
+        "  ok = ok && (Object.getPrototypeOf(el) === ElemBase.prototype);" +
+        "  ok = ok && (Object.getPrototypeOf(dn) === ElemBase.prototype);" +
+        "  ok = ok && ('tagName' in el) && ('expando' in el) && ('protoVal' in el) && !('nope' in el);" +
+        "  ok = ok && ('tagName' in dn) && !('nope' in dn);" +
+        "  ok = ok && Object.prototype.hasOwnProperty.call(el, 'tagName');" +
+        "  ok = ok && Object.prototype.hasOwnProperty.call(el, 'expando');" +
+        "  ok = ok && Object.prototype.hasOwnProperty.call(dn, 'tagName');" +
+        "  var ks = Object.keys(el);" +
+        "  ok = ok && (ks.indexOf('expando') >= 0) && (ks.indexOf('expando2') >= 0);" +
+        "  var fi = []; for (var k in el) fi.push(k);" +
+        "  ok = ok && (fi.indexOf('expando') >= 0) && (fi.indexOf('protoVal') >= 0);" +
+        "  delete el.expando2;" +
+        "  ok = ok && (el.expando2 === undefined) && (el.tagName === 'div-1');" +
+        "  var Custom = {}; Custom[SYM_HAS_INST] = function(inst) { return inst === dn; };" +
+        "  ok = ok && (dn instanceof Custom) && !(el instanceof Custom);" +
+        "  var caughtSet = ''; try { el.throwOnSet = 1; } catch (e) { caughtSet = '' + e; }" +
+        "  ok = ok && (caughtSet.indexOf('readonly') >= 0);" +
+        "  var caughtMeth = ''; try { dn.triggerThrow(); } catch (e) { caughtMeth = '' + e; }" +
+        "  ok = ok && (caughtMeth.indexOf('boom-2') >= 0);" +
+        "  var dBack = 11;" +
+        "  Object.defineProperty(el, 'comp', { get: function() { return dBack * 2; }, set: function(v) { dBack = v; } });" +
+        "  el.comp = 21; ok = ok && (el.comp === 42);" +
+        "  return ok;" +
+        "}" +
+        "var okAll = true;" +
+        "for (var i = 0; i < 35; i++) okAll = okAll && testDom(el1, d2);" +
+        "el1.tagName = 'DIV-MOD'; okAll = okAll && (el1.tagName === 'DIV-MOD');" +
+        "okAll ? 'OK' : 'BAD';"
+    let domRes = mustEvalStr(mut &vm, mut &jit, useJit, &domCode, modeName + " DOM/host")
+    assertTrue(domRes == "OK", modeName + " DOM/host failed: " + domRes)
+    let liveEl1 = vm.h.getProp(vm.h.globalOff, vm.h.internSym("el1"))
+    assertTrue(vm.h.isHostObj(liveEl1) && vm.h.hostObjAux(js_val.asObjOff(liveEl1)) == u32(1), modeName + " host shape/aux intact")
+
+    // 4. Re-entrant JIT -> host -> JS -> host -> throw, plus callFn/constructFn/callFnJit/constructFnJit
+    let reentCode =
+        "function innerJs(x) { if (x < 0) hostThrow('deep-boom-' + x); return x * 3; }" +
+        "function outerJs(v) {" +
+        "  var a = hostCallBack(innerJs, v);" +
+        "  var b = hostNestedJitCall(innerJs, v + 1);" +
+        "  var caught = '';" +
+        "  try { hostCallBack(innerJs, -7); } catch (e) { caught = '' + e; }" +
+        "  return a + '|' + b + '|' + caught;" +
+        "}" +
+        "var out = ''; for (var i = 0; i < 35; i++) out = outerJs(14); out;"
+    let reentRes = mustEvalStr(mut &vm, mut &jit, useJit, &reentCode, modeName + " re-entrant throw")
+    assertTrue(reentRes == "42|45|deep-boom--7", modeName + " re-entrant throw failed: " + reentRes)
+
+    let _defFns = mustEvalStr(mut &vm, mut &jit, useJit, "function addPair(a, b) { return a + b; } function Point(x, y) { this.x = x; this.y = y; } 'ok';", modeName + " callFn setup")
+    let addFn = vm.h.getProp(vm.h.globalOff, vm.h.internSym("addPair"))
+    let ptCtor = vm.h.getProp(vm.h.globalOff, vm.h.internSym("Point"))
+    let elCtor = vm.h.getProp(vm.h.globalOff, vm.h.internSym("ElementCtor"))
+    let cArgs = [js_val.valInt(i32(19)), js_val.valInt(i32(23))]
+    let callR = if useJit { js_jit.callFnJit(mut &vm, mut &jit, addFn, js_val.JS_UNDEF, &cArgs) } else { vm.callFn(addFn, js_val.JS_UNDEF, &cArgs) }
+    match callR {
+        Ok(v) { assertTrue(js_val.isInt(v) && js_val.asInt(v) == i32(42), modeName + " callFn result == 42") }
+        Err(e) { assertTrue(false, modeName + " callFn err: " + e) }
+    }
+    let ctorR = if useJit { js_jit.constructFnJit(mut &vm, mut &jit, ptCtor, &cArgs, ptCtor) } else { vm.constructFn(ptCtor, &cArgs, ptCtor) }
+    match ctorR {
+        Ok(v) {
+            assertTrue(js_val.isObj(v), modeName + " constructFn returns object")
+            let xv = vm.getPropSlow(v, vm.h.internSym("x"))
+            let yv = vm.getPropSlow(v, vm.h.internSym("y"))
+            assertTrue(js_val.asInt(xv) == i32(19) && js_val.asInt(yv) == i32(23), modeName + " constructFn Point(19,23)")
+        }
+        Err(e) { assertTrue(false, modeName + " constructFn err: " + e) }
+    }
+    let hCtorArgs = [js_val.valInt(i32(3))]
+    let hCtorR = if useJit { js_jit.constructFnJit(mut &vm, mut &jit, elCtor, &hCtorArgs, ptCtor) } else { vm.constructFn(elCtor, &hCtorArgs, ptCtor) }
+    match hCtorR {
+        Ok(v) {
+            assertTrue(vm.h.isHostObj(v) && vm.h.hostObjAux(js_val.asObjOff(v)) == u32(3), modeName + " constructFn host ctor")
+            var wc = false; var nt = js_val.JS_UNDEF
+            gLastWasConstruct.with(fn(b: mut &bool) { wc = b })
+            gLastCtorNewTarget.with(fn(x: mut &js_val.JsVal) { nt = x })
+            assertTrue(wc && nt == ptCtor, modeName + " inConstruct & curNewTarget tracked")
+        }
+        Err(e) { assertTrue(false, modeName + " constructFn host err: " + e) }
+    }
+
+    // 5. JIT Bug #2 & #3: Re-entrant setter acc preservation (tempRoots) + OP_ST_PROP_IC/LD_ELEM/ST_ELEM exc check + defineProperty IC invalidation!
+    let icInvCode =
+        "function readX(o) { return o.x; }" +
+        "function writeX(o, v) { return (o.x = v); }" +
+        "function readElem(o, k) { return o[k]; }" +
+        "function writeElem(o, k, v) { return (o[k] = v); }" +
+        "var obj = { x: 10 }; var sum = 0;" +
+        "for (var i = 0; i < 60; i++) { writeX(obj, i); sum += readX(obj); }" +
+        "var backing = 100; var setterCalls = 0;" +
+        "Object.defineProperty(obj, 'x', {" +
+        "  get: function() { return backing + 5; }," +
+        "  set: function(val) {" +
+        "    setterCalls++;" +
+        "    var tmp = { a: 1, b: 2 };" +
+        "    hostCallBack(function(z) { return z + 1; }, 10);" +
+        "    if (val && val.bad) throw 'setter-boom';" +
+        "    backing = val.num;" +
+        "  }" +
+        "});" +
+        "var retObj = writeX(obj, { num: 200 });" +
+        "var gotAfter = readX(obj);" +
+        "var setCaught = ''; try { writeX(obj, { bad: true }); } catch (e) { setCaught = '' + e; }" +
+        "var elemStCaught = ''; try { writeElem(obj, 'x', { bad: true }); } catch (e) { elemStCaught = '' + e; }" +
+        "var gObj = {}; Object.defineProperty(gObj, 'boom', { get: function() { throw 'elem-get-boom'; } });" +
+        "var elemLdCaught = ''; try { readElem(gObj, 'boom'); } catch (e) { elemLdCaught = '' + e; }" +
+        "function Box() {} Box.prototype.y = 7; function readY(b) { return b.y; }" +
+        "var b1 = new Box(); var pySum = 0; for (var j = 0; j < 60; j++) pySum += readY(b1);" +
+        "Object.defineProperty(Box.prototype, 'y', { get: function() { return 999; } });" +
+        "var pyAfter = readY(b1);" +
+        "(retObj.num === 200 && gotAfter === 205 && setterCalls === 3 &&" +
+        " setCaught === 'setter-boom' && elemStCaught === 'setter-boom' &&" +
+        " elemLdCaught === 'elem-get-boom' && pySum === 420 && pyAfter === 999) ? 'OK' :" +
+        " ('FAIL:' + retObj.num + ',' + gotAfter + ',' + setterCalls + ',' + setCaught + ',' + elemStCaught + ',' + elemLdCaught + ',' + pySum + ',' + pyAfter);"
+    let icInvRes = mustEvalStr(mut &vm, mut &jit, useJit, &icInvCode, modeName + " defineProperty IC invalidation")
+    assertTrue(icInvRes == "OK", modeName + " IC invalidation failed: " + icInvRes)
+
+    // 6. Safe JSON.parse & JSON.stringify
+    let jsonCode =
+        "var ok = true;" +
+        "var p = JSON.parse('{\"a\":1,\"b\":-2.5,\"c\":true,\"d\":false,\"e\":null,\"f\":[1,\"hi\\\\n\\\\u0041\",{\"g\":\"\\\\uD83D\\\\uDE00\"}]}');" +
+        "ok = ok && p.a === 1 && p.b === -2.5 && p.c === true && p.d === false && p.e === null;" +
+        "ok = ok && p.f.length === 3 && p.f[1] === 'hi\\nA';" +
+        "var emo = p.f[2].g;" +
+        "ok = ok && emo.length === 4 && emo.charCodeAt(0) === 240 && emo.charCodeAt(1) === 159 && emo.charCodeAt(2) === 152 && emo.charCodeAt(3) === 128;" +
+        "var rev = JSON.parse('{\"x\":2,\"y\":3}', function(k, v) { return typeof v === 'number' ? v * 10 : v; });" +
+        "ok = ok && rev.x === 20 && rev.y === 30;" +
+        "var badInputs = ['1+1', 'hostThrow(1)', '(function(){return 1})()', '{a:1}', '[1,]', '01', 'undefined', \"'abc'\", '1 2', ''];" +
+        "for (var i = 0; i < badInputs.length; i++) {" +
+        "  var threw = false; try { JSON.parse(badInputs[i]); } catch (e) { threw = true; }" +
+        "  ok = ok && threw;" +
+        "}" +
+        "var withToJson = { a: 1, toJSON: function() { return { custom: 7 }; } };" +
+        "ok = ok && JSON.stringify(withToJson) === '{\"custom\":7}';" +
+        "ok = ok && JSON.stringify({ a: 1, b: 2 }, ['b']) === '{\"b\":2}';" +
+        "ok = ok && JSON.stringify({ a: 1 }, null, 2) === '{\\n  \"a\": 1\\n}';" +
+        "var cyc = {}; cyc.self = cyc; var cycThrew = false;" +
+        "try { JSON.stringify(cyc); } catch (e) { cycThrew = ('' + e).indexOf('circular') >= 0; }" +
+        "ok = ok && cycThrew;" +
+        "ok ? 'OK' : 'BAD';"
+    let jsonRes = mustEvalStr(mut &vm, mut &jit, useJit, &jsonCode, modeName + " JSON")
+    assertTrue(jsonRes == "OK", modeName + " JSON failed: " + jsonRes)
+
+    // 7. VM Stack Overflow Bounds Check (caught cleanly twice!)
+    let stkCode =
+        "function recurse(n) { return recurse(n + 1) + 1; }" +
+        "var c1 = ''; try { recurse(0); } catch (e) { c1 = '' + e; }" +
+        "var c2 = ''; try { recurse(0); } catch (e) { c2 = '' + e; }" +
+        "(c1.indexOf('Maximum call stack') >= 0 && c2.indexOf('Maximum call stack') >= 0) ? 'OK' : (c1 + '|' + c2);"
+    let stkRes = mustEvalStr(mut &vm, mut &jit, useJit, &stkCode, modeName + " stack overflow")
+    assertTrue(stkRes == "OK", modeName + " stack overflow failed: " + stkRes)
+
+    // 8. Turn Quota & Wall-Clock Deadline (Uncatchable even inside try/catch!)
+    vm.setTurnBudget(5000, 0)
+    let savedB = vm.saveTurnBudget()
+    assertTrue(savedB.maxOpsPerTurn == 5000, modeName + " saveTurnBudget")
+    let quotaCode =
+        "var escaped = false;" +
+        "function spin() { try { while (true) {} } catch (e) { escaped = true; } }" +
+        "try { spin(); } catch (e) { escaped = true; }" +
+        "escaped ? 'ESCAPED' : 'DONE';"
+    let qRes = evalMode(mut &vm, mut &jit, useJit, &quotaCode)
+    match qRes {
+        Ok(_) { assertTrue(false, modeName + " infinite loop must fail with quota error") }
+        Err(msg) {
+            assertTrue(vm.isQuotaExceeded(), modeName + " isQuotaExceeded() must be true")
+            assertTrue(stringsHas(&msg, "quota"), modeName + " quota error message: " + msg)
+        }
+    }
+    let escVal = vm.h.getProp(vm.h.globalOff, vm.h.internSym("escaped"))
+    assertTrue(escVal == js_val.JS_FALSE, modeName + " quota error must NOT be caught by JS try/catch")
+
+    vm.setTurnBudget(0, 15000000)
+    vm.creditTurnIoNs(1000000)
+    let dRes = evalMode(mut &vm, mut &jit, useJit, "while (true) {}")
+    match dRes {
+        Ok(_) { assertTrue(false, modeName + " wall-clock loop must time out") }
+        Err(_) { assertTrue(vm.isQuotaExceeded(), modeName + " wall-clock isQuotaExceeded() must be true") }
+    }
+    vm.setTurnBudget(0, 0)
+    vm.restoreTurnBudget(js_vm.TurnBudget{maxOpsPerTurn: 0, turnDeadlineNs: 0, turnStartNs: 0, opsExecuted: 0})
+    vm.resetTurnBudget()
+    assertTrue(!vm.isQuotaExceeded(), modeName + " resetTurnBudget clears quotaExceeded")
+
+    // 9. 4KB Nursery GC Stress with Host Objects, Expandos, hostGcVisitHook & hostGcBusyHook
+    vm.h.nurseryLimit = js_cage.NURSERY_BASE + u32(4096)
+    vm.h.syncCageNurseryToMem()
+    vm.h.hostGcVisitHook = Some(testHostGcVisit)
+    vm.h.hostGcBusyHook = Some(testHostGcBusy)
+    gHostGcVisitMinorCount.with(fn(c: mut &int) { c = 0 })
+    gHostGcVisitMajorCount.with(fn(c: mut &int) { c = 0 })
+
+    let hostPinnedOff = vm.h.newHostObj(po, u32(2))
+    vm.setObjExtraProp(hostPinnedOff, vm.h.internSym("secret"), js_val.valInt(i32(777)))
+    gHostRootVal.with(fn(v: mut &js_val.JsVal) { v = js_val.valObj(hostPinnedOff) })
+
+    gHostGcBusy.with(fn(b: mut &bool) { b = true })
+    let minorBeforeBusy = vm.h.minorGcRuns
+    for _bi in 0..200 {
+        let _o = vm.h.allocCell(js_cage.SCHEMA_EMPTY, false, nullPtr(), nullPtr())
+    }
+    assertTrue(vm.h.minorGcRuns == minorBeforeBusy, modeName + " hostGcBusyHook must skip auto-GC")
+    gHostGcBusy.with(fn(b: mut &bool) { b = false })
+
+    let gcCode =
+        "var keep = [];" +
+        "for (var i = 0; i < 250; i++) {" +
+        "  var h = new ElementCtor((i % 3) + 1);" +
+        "  h.k = 'val-' + i; h.n = i * 2; keep.push(h);" +
+        "  var g = { a: i, b: 'g' + i, c: [i, i + 1] };" +
+        "}" +
+        "var ok = true;" +
+        "for (var j = 0; j < 250; j++) {" +
+        "  ok = ok && (keep[j].k === 'val-' + j) && (keep[j].n === j * 2);" +
+        "  ok = ok && (keep[j].nodeId === (j % 3) + 1) && (keep[j] instanceof ElemBase);" +
+        "}" +
+        "ok ? 'OK' : 'BAD';"
+    let gcStress = mustEvalStr(mut &vm, mut &jit, useJit, &gcCode, modeName + " 4KB Nursery GC stress")
+    assertTrue(gcStress == "OK", modeName + " 4KB Nursery GC stress failed: " + gcStress)
+    // JSON.parse under 4KB Nursery GC stress
+    let jsonGcCode =
+        "var arr = []; for (var i = 0; i < 50; i++) arr.push('{\"k\":' + i + ',\"s\":\"item_' + i + '\"}');" +
+        "var big = '{\"items\":[' + arr.join(',') + ']}';" +
+        "var parsed = JSON.parse(big);" +
+        "(parsed.items.length === 50 && parsed.items[49].k === 49 && parsed.items[49].s === 'item_49') ? 'OK' : 'BAD';"
+    let jsonGcRes = mustEvalStr(mut &vm, mut &jit, useJit, &jsonGcCode, modeName + " JSON 4KB GC stress")
+    assertTrue(jsonGcRes == "OK", modeName + " JSON 4KB GC stress failed: " + jsonGcRes)
+    let _maj = vm.h.collectMajor(nullPtr(), nullPtr())
+    var minCnt = 0; var majCnt = 0; var liveRoot = js_val.JS_UNDEF
+    gHostGcVisitMinorCount.with(fn(c: mut &int) { minCnt = c })
+    gHostGcVisitMajorCount.with(fn(c: mut &int) { majCnt = c })
+    gHostRootVal.with(fn(v: mut &js_val.JsVal) { liveRoot = v })
+    assertTrue(minCnt >= 5 && majCnt >= 1, modeName + " hostGcVisitHook called on minor & major GC (min=" + intToStr(minCnt) + ", maj=" + intToStr(majCnt) + ")")
+    assertTrue(vm.h.isHostObj(liveRoot) && vm.h.hostObjAux(js_val.asObjOff(liveRoot)) == u32(2), modeName + " host-rooted object survived GC")
+    let secVal = vm.getObjExtraProp(js_val.asObjOff(liveRoot), vm.h.internSym("secret"))
+    assertTrue(js_val.isInt(secVal) && js_val.asInt(secVal) == i32(777), modeName + " host-rooted expando survived GC")
+    gHostRootVal.with(fn(v: mut &js_val.JsVal) { v = js_val.JS_UNDEF })
+    vm.h.hostGcVisitHook = None
+    vm.h.hostGcBusyHook = None
+
+    // 10. ArrayBuffer GC Freeing + OOM Guard + trimForBackground()
+    vm.h.nurseryLimit = js_cage.NURSERY_BASE + u32(2 * 1024 * 1024)
+    vm.h.syncCageNurseryToMem()
+    let abCode =
+        "var liveView = new Uint8Array(1024); liveView[0] = 123;" +
+        "for (var i = 0; i < 80; i++) { var tmp = new ArrayBuffer(32768); }" +
+        "tmp = null;" +
+        "liveView[0] === 123 ? 'OK' : 'BAD';"
+    let abRes = mustEvalStr(mut &vm, mut &jit, useJit, &abCode, modeName + " ArrayBuffer GC")
+    assertTrue(abRes == "OK", modeName + " ArrayBuffer GC setup failed")
+    let _majAb = vm.h.collectMajor(nullPtr(), nullPtr())
+    assertTrue(vm.h.sweptArrayBufs >= 75, modeName + " unreachable ArrayBuffers must be freed by Major GC")
+    assertTrue(vm.h.abLiveBytes <= 4096, modeName + " abLiveBytes dropped after sweep")
+
+    vm.h.maxHeapBytes = 1 * 1024 * 1024
+    let oomCode = "var msg = ''; try { var huge = new ArrayBuffer(4 * 1024 * 1024); } catch (e) { msg = '' + e; } msg;"
+    let oomRes = mustEvalStr(mut &vm, mut &jit, useJit, &oomCode, modeName + " OOM ArrayBuffer")
+    assertTrue(stringsHas(&oomRes, "out of memory"), modeName + " OOM error expected, got: " + oomRes)
+    let oomObjCode =
+        "var omsg = '';" +
+        "try { var bag = []; for (var i = 0; i < 50000; i++) bag.push({ a: i, b: i + 1, c: i + 2, d: i + 3 }); } catch (e) { omsg = '' + e; }" +
+        "bag = null; omsg;"
+    let oomObjRes = mustEvalStr(mut &vm, mut &jit, useJit, &oomObjCode, modeName + " OOM object alloc")
+    assertTrue(stringsHas(&oomObjRes, "out of memory"), modeName + " OOM object alloc expected, got: " + oomObjRes)
+    vm.h.maxHeapBytes = 256 * 1024 * 1024
+
+    vm.trimForBackground()
+    let postTrim = mustEvalStr(mut &vm, mut &jit, useJit, "el1.tagName + ':' + liveView[0]", modeName + " post-trim")
+    assertTrue(postTrim == "DIV-MOD:123", modeName + " post-trim live data intact, got: " + postTrim)
+
+    jit.destroy()
+    vm.destroy()
+    println("  [PASS] " + modeName + ": tags, host objs, GC stress, re-entrant JIT, IC inv, JSON, stack, quota, ArrayBuffer GC, OOM, trim")
+}
+
+fn stringsHas(hay: &str, needle: &str): bool {
+    let hn = len(hay)
+    let nn = len(needle)
+    if nn == 0 { return true }
+    if nn > hn { return false }
+    var i = 0
+    while i + nn <= hn {
+        if hay[i..(i + nn)] == needle { return true }
+        i += 1
+    }
+    return false
+}
+
+pub fn main() {
+    println("=== LexJS v3 Milestone 1 Embedding & Safety Verification ===")
+    runModeSuite(false)
+    runModeSuite(true)
+    println("ALL EMBEDDING & SAFETY TESTS PASSED!")
+}
