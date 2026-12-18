@@ -139,6 +139,7 @@ pub type JitEngine = record {
     pub fnTable: ptr
     pub fnTableAddr: int
     pub excFlagAddr: int
+    pub rngStateAddr: int
     pub trampolinePtr: ptr
     pub trampolineAddr: int
     pub bridgeAddr: int
@@ -171,7 +172,7 @@ fn makeDummyVm(): js_vm.Vm {
             protoEpoch: u32(0), arrayProtoIsClean: true, symNames: [], symIntern: newSecureMap(),
             heapStrs: [], freeHeapStrs: [], globalOff: u32(0), objectProtoOff: u32(0),
             arrayProtoOff: u32(0), funcProtoOff: u32(0), promiseProtoOff: u32(0),
-            numberProtoOff: u32(0), stringProtoOff: u32(0), dateProtoOff: u32(0), regexpProtoOff: u32(0), typedArrayProtoOff: u32(0),
+            numberProtoOff: u32(0), stringProtoOff: u32(0), dateProtoOff: u32(0), regexpProtoOff: u32(0), typedArrayProtoOff: u32(0), mathOff: u32(0),
             tempPins: [], extraRoots: [], stackBase: nullPtr(), stackLiveSlots: 0,
             microtaskQueue: [], microtaskHead: 0, microtaskTail: 0, greyQueue: [], strMarkQueue: [],
             minorGcRuns: 0, majorGcRuns: 0, needMinorGc: false, needMajorGc: false
@@ -190,7 +191,7 @@ fn makeDummyVm(): js_vm.Vm {
 fn makeDummyJit(): JitEngine {
     return JitEngine{
         arena: nullPtr(), arenaAddr: 0, hotCursor: 0, coldCursor: 0,
-        fnTable: nullPtr(), fnTableAddr: 0, excFlagAddr: 0, trampolinePtr: nullPtr(), trampolineAddr: 0,
+        fnTable: nullPtr(), fnTableAddr: 0, excFlagAddr: 0, rngStateAddr: 0, trampolinePtr: nullPtr(), trampolineAddr: 0,
         bridgeAddr: 0, mathSinAddr: 0, mathCosAddr: 0, mathPowAddr: 0, compiledCount: 0, inlinedLeaves: 0, avx2Pics: 0, bridgeCalls: 0, bridgeOps: [], arenaFull: false
     }
 }
@@ -304,6 +305,8 @@ pub fn newJitEngine(): JitEngine {
     let fnTableAddr = cPtrAddrJit(fnTable)
     if fnTableAddr == 0 || fnTableAddr == -1 { panic("js_jit: fnTable mmap failed") }
     for i in 0..(FN_TABLE_SLOTS * 2) { js_cage.pokeU64(fnTable, i, u64(0)) }
+    // Seed inline xorshift64 RNG state in reserved slot at fnTableAddr + FN_TABLE_BYTES - 32
+    js_cage.pokeU64(fnTable, FN_TABLE_SLOTS * 2 - 4, u64(0x2545F4914F6CDD1D))
 
     // Emit root entry trampoline at offset 0 of arena, then seal RX!
     let tramp = emitRootTrampoline()
@@ -323,6 +326,7 @@ pub fn newJitEngine(): JitEngine {
         fnTable: fnTable,
         fnTableAddr: fnTableAddr,
         excFlagAddr: fnTableAddr + FN_TABLE_BYTES - 16,
+        rngStateAddr: fnTableAddr + FN_TABLE_BYTES - 32,
         trampolinePtr: arena,
         trampolineAddr: arenaAddr,
         bridgeAddr: bAddr,
@@ -3126,7 +3130,35 @@ fn emitBytecodeStream(
                             emitBridgeCall(cb, jit.bridgeAddr, SLOW_CALL_NAT, fnId)
                             cb.subImm(x64_v3.RBX, winBytes)
                             append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: afterPop})
+                        } else if natId == int(js_vm.NAT_MATH_RANDOM) && argc == 0 {
+                            // 12-instruction inline xorshift64 Math.random() (guarded by CAGE_MATH_DIRTY_OFF == 0!)
+                            hb.cmpMem32Imm(x64_v3.R14, int(js_cage.CAGE_MATH_DIRTY_OFF), 0)
+                            let pRngDirty = hb.jccRel32(x64_v3.CC_NE)
+                            hb.movImm64(x64_v3.R10, js_val.intBitsToU64(jit.rngStateAddr))
+                            hb.movLoad64(x64_v3.RAX, x64_v3.R10, 0)
+                            hb.movRR(x64_v3.R8, x64_v3.RAX); hb.shrImm(x64_v3.R8, 12); hb.xorRR(x64_v3.RAX, x64_v3.R8)
+                            hb.movRR(x64_v3.R8, x64_v3.RAX); hb.shlImm(x64_v3.R8, 25); hb.xorRR(x64_v3.RAX, x64_v3.R8)
+                            hb.movRR(x64_v3.R8, x64_v3.RAX); hb.shrImm(x64_v3.R8, 27); hb.xorRR(x64_v3.RAX, x64_v3.R8)
+                            hb.movStore64(x64_v3.R10, 0, x64_v3.RAX)
+                            hb.shrImm(x64_v3.RAX, 12)
+                            hb.movImm64(x64_v3.R8, u64(0x3FF0000000000000))
+                            hb.orRR(x64_v3.RAX, x64_v3.R8)
+                            hb.movqXmmR64(0, x64_v3.RAX)
+                            hb.movqXmmR64(1, x64_v3.R8)
+                            hb.subsd(0, 1)
+                            hb.movqR64Xmm(x64_v3.RAX, 0)
+                            let afterRng = hb.pos()
+                            append(mut &doneJmps, hb.jmpRel32())
+                            let coldRng = cb.pos()
+                            append(coldLinks, ColdLink{hotPatchAt: pRngDirty, coldTarget: coldRng})
+                            cb.addImm(x64_v3.RBX, winBytes)
+                            cb.movImm32(x64_v3.RDX, bx)
+                            cb.movImm32(x64_v3.RCX, argc)
+                            emitBridgeCall(cb, jit.bridgeAddr, SLOW_CALL_METH, fnId)
+                            cb.subImm(x64_v3.RBX, winBytes)
+                            append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: afterRng})
                         } else if (natId == int(js_vm.NAT_MATH_SQRT) || natId == int(js_vm.NAT_MATH_FLOOR) ||
+                                   natId == int(js_vm.NAT_MATH_CEIL) ||
                                    natId == int(js_vm.NAT_MATH_SIN) || natId == int(js_vm.NAT_MATH_COS)) && argc >= 1 {
                             hb.movLoad64(x64_v3.RDX, x64_v3.RBX, winBytes + 8) // arg0
                             let pBadArg = emitUnboxNumToXmm(hb, x64_v3.RDX, 0, x64_v3.R8)
@@ -3135,6 +3167,9 @@ fn emitBytecodeStream(
                                 emitBoxXmm0ToRax(hb)
                             } else if natId == int(js_vm.NAT_MATH_FLOOR) {
                                 hb.roundsd(0, 0, byte(1))
+                                emitBoxXmm0ToRax(hb)
+                            } else if natId == int(js_vm.NAT_MATH_CEIL) {
+                                hb.roundsd(0, 0, byte(2))
                                 emitBoxXmm0ToRax(hb)
                             } else if natId == int(js_vm.NAT_MATH_SIN) {
                                 emitCAbiMathCall(hb, jit.mathSinAddr)
@@ -3287,6 +3322,34 @@ fn emitBytecodeStream(
                 let coldNat = cb.pos()
                 append(coldLinks, ColdLink{hotPatchAt: pIsNat, coldTarget: coldNat})
                 cb.and32Imm(x64_v3.RCX, 0x7FFF)
+                if argc == 0 {
+                    cb.cmp32Imm(x64_v3.RCX, int(js_vm.NAT_MATH_RANDOM))
+                    let pNotRng = cb.jccRel32(x64_v3.CC_NE)
+                    cb.cmpMem32Imm(x64_v3.R14, int(js_cage.CAGE_MATH_DIRTY_OFF), 0)
+                    let pRngDirty = cb.jccRel32(x64_v3.CC_NE)
+                    cb.movImm64(x64_v3.R10, js_val.intBitsToU64(jit.rngStateAddr))
+                    cb.movLoad64(x64_v3.RAX, x64_v3.R10, 0)
+                    cb.movRR(x64_v3.R8, x64_v3.RAX); cb.shrImm(x64_v3.R8, 12); cb.xorRR(x64_v3.RAX, x64_v3.R8)
+                    cb.movRR(x64_v3.R8, x64_v3.RAX); cb.shlImm(x64_v3.R8, 25); cb.xorRR(x64_v3.RAX, x64_v3.R8)
+                    cb.movRR(x64_v3.R8, x64_v3.RAX); cb.shrImm(x64_v3.R8, 27); cb.xorRR(x64_v3.RAX, x64_v3.R8)
+                    cb.movStore64(x64_v3.R10, 0, x64_v3.RAX)
+                    cb.shrImm(x64_v3.RAX, 12)
+                    cb.movImm64(x64_v3.R8, u64(0x3FF0000000000000))
+                    cb.orRR(x64_v3.RAX, x64_v3.R8)
+                    cb.movqXmmR64(0, x64_v3.RAX)
+                    cb.movqXmmR64(1, x64_v3.R8)
+                    cb.subsd(0, 1)
+                    cb.movqR64Xmm(x64_v3.RAX, 0)
+                    append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: allDone})
+                    cb.patchRel32(pRngDirty, cb.pos())
+                    cb.addImm(x64_v3.RBX, winBytes)
+                    cb.movImm32(x64_v3.RDX, bx)
+                    cb.movImm32(x64_v3.RCX, argc)
+                    emitBridgeCall(cb, jit.bridgeAddr, SLOW_CALL_METH, fnId)
+                    cb.subImm(x64_v3.RBX, winBytes)
+                    append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: allDone})
+                    cb.patchRel32(pNotRng, cb.pos())
+                }
                 if argc >= 1 {
                     // Direct hardware / libm fast path for Math.sqrt / floor / sin / cos / pow (0 bridge!)
                     cb.cmp32Imm(x64_v3.RCX, int(js_vm.NAT_MATH_SIN))
@@ -4481,10 +4544,13 @@ fn jitSlowBridge(op: int, fnId: int, arg1: int, arg2: int, accBits: int, rbxAddr
             let st = int(stBefore)
             let fl = vm.ics.getFlags(icBase, icIdx)
             let lowFl = fl & u16(0xFF)
-            let isPureOwnNat = isOwn && rSid >= js_cage.FIRST_USER_SCHEMA && mSid == js_cage.SCHEMA_NATIVE_FN && (
-                vm.h.cellAuxRaw(mOff) == js_vm.NAT_MATH_SQRT || vm.h.cellAuxRaw(mOff) == js_vm.NAT_MATH_FLOOR ||
-                vm.h.cellAuxRaw(mOff) == js_vm.NAT_MATH_SIN || vm.h.cellAuxRaw(mOff) == js_vm.NAT_MATH_COS ||
-                vm.h.cellAuxRaw(mOff) == js_vm.NAT_MATH_POW || vm.h.cellAuxRaw(mOff) == js_vm.NAT_MATH_ABS
+            let mAux = vm.h.cellAuxRaw(mOff)
+            let mathClean = vm.h.readU32(js_cage.CAGE_MATH_DIRTY_OFF) == u32(0)
+            let isPureOwnNat = isOwn && recvOff == vm.h.mathOff && rSid >= js_cage.FIRST_USER_SCHEMA && mSid == js_cage.SCHEMA_NATIVE_FN && (
+                (mAux >= js_vm.NAT_MATH_FLOOR && mAux <= js_vm.NAT_MATH_MAX) ||
+                (mAux >= js_vm.NAT_MATH_LOG && mAux <= js_vm.NAT_MATH_ROUND) ||
+                (mAux == js_vm.NAT_MATH_RANDOM && mathClean) ||
+                mAux == js_vm.NAT_MATH_IMUL
             )
             if (!isOwn || isPureOwnNat) && rSid != js_cage.SCHEMA_DICT {
                 if !isOwn && mSid == js_cage.SCHEMA_CLOSURE && vm.h.cellAuxRaw(mOff) < u32(FN_TABLE_SLOTS) {
