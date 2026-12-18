@@ -33,10 +33,9 @@ pub fn peekU64(p: ptr, qIdx: int): u64 {
 }
 
 pub fn pokeU64(p: ptr, qIdx: int, v: u64) {
-    let lo = int(js_val.u32BitsToI32(u32(v & u64(0xFFFFFFFF))))
-    let hi = int(js_val.u32BitsToI32(u32((v >> 32) & u64(0xFFFFFFFF))))
-    cPokeI32(p, qIdx << 1, lo)
-    cPokeI32(p, (qIdx << 1) + 1, hi)
+    if v == u64(0) { cPokePtr(p, qIdx, nullPtr()); return }
+    cPokeI32(p, qIdx << 1, int(v & u64(0xFFFFFFFF)))
+    cPokeI32(p, (qIdx << 1) + 1, int(v >> 32))
 }
 
 const PROT_NONE: int      = 0
@@ -134,6 +133,7 @@ const HSTR_MARKED: byte            = 2
 const HSTR_ROPE: byte              = 4
 const HSTR_ASCII: byte             = 8
 const HSTR_NON_ASCII: byte         = 16
+const HSTR_FLAT_CACHED: byte       = 32
 
 // ---------------------------------------------------------------- Schema & Old-Gen Page Records
 
@@ -156,6 +156,7 @@ pub type OldCellPage = record {
     pub markBits: []u64    // 32 words = 2048 mark bits for non-moving Major GC
     pub freeCount: int
     pub wordHint: int
+    pub noPair: bool
 }
 
 pub type HeapString = record {
@@ -198,6 +199,8 @@ pub type Heap = record {
     pub megaPropAddr: int
     pub megaMeth: ptr
     pub megaMethAddr: int
+    pub megaTrans: ptr
+    pub megaTransAddr: int
     pub megaDirty: bool
     pub megaProtoDirty: bool
     pub megaHasNursery: bool
@@ -297,6 +300,9 @@ pub fn newHeap(): Heap {
     let mmTable = cMmap(nullPtr(), MEGA_CACHE_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)
     let mmAddr = cPtrAddr(mmTable)
     if mmAddr == 0 || mmAddr == -1 { panic("js_cage: megaMeth mmap failed") }
+    let mtTable = cMmap(nullPtr(), MEGA_CACHE_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)
+    let mtAddr = cPtrAddr(mtTable)
+    if mtAddr == 0 || mtAddr == -1 { panic("js_cage: megaTrans mmap failed") }
     let hfTable = cMmap(nullPtr(), HSTR_FLAT_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)
     let hfAddr = cPtrAddr(hfTable)
     if hfAddr == 0 || hfAddr == -1 { panic("js_cage: hstrFlat mmap failed") }
@@ -323,6 +329,8 @@ pub fn newHeap(): Heap {
         megaPropAddr: mpAddr,
         megaMeth: mmTable,
         megaMethAddr: mmAddr,
+        megaTrans: mtTable,
+        megaTransAddr: mtAddr,
         megaDirty: false,
         megaProtoDirty: false,
         megaHasNursery: false,
@@ -493,6 +501,16 @@ pub fn (h: mut &Heap) putMegaMeth(shapeId: u32, symId: u32, mVal: js_val.JsVal) 
     pokeU64(h.megaMeth, idx * 2 + 1, mVal)
 }
 
+pub fn (h: mut &Heap) putMegaTrans(oldShape: u32, symId: u32, newShape: u32, slotIdx: int) {
+    if isNull(h.megaTrans) || oldShape == u32(0) || oldShape == SCHEMA_DICT || newShape < FIRST_USER_SCHEMA || slotIdx < 0 || slotIdx >= 7 { return }
+    h.megaDirty = true
+    let idx = megaCacheIdx(oldShape, symId)
+    let key = (u64(symId) << 32) | u64(oldShape)
+    let val = (u64(newShape) << 32) | u64(slotIdx)
+    pokeU64(h.megaTrans, idx * 2, key)
+    pokeU64(h.megaTrans, idx * 2 + 1, val)
+}
+
 pub fn (h: mut &Heap) clearMegaCaches() {
     if !h.megaDirty { return }
     h.megaDirty = false
@@ -500,6 +518,7 @@ pub fn (h: mut &Heap) clearMegaCaches() {
     h.megaHasNursery = false
     if !isNull(h.megaProp) { let _z1 = cMemset(h.megaProp, 0, MEGA_CACHE_BYTES) }
     if !isNull(h.megaMeth) { let _z2 = cMemset(h.megaMeth, 0, MEGA_CACHE_BYTES) }
+    if !isNull(h.megaTrans) { let _z3 = cMemset(h.megaTrans, 0, MEGA_CACHE_BYTES) }
 }
 
 pub fn (h: mut &Heap) cacheFlatStr(v: js_val.JsVal) {
@@ -523,6 +542,7 @@ pub fn (h: mut &Heap) cacheFlatStr(v: js_val.JsVal) {
     h.strDataTop = (base + n + 7) & (~7)
     pokeU64(h.hstrFlat, slot * 2, js_val.intBitsToU64(h.strDataAddr + base))
     pokeU64(h.hstrFlat, slot * 2 + 1, u64(n))
+    if isHeap { h.heapStrs[id].flags = h.heapStrs[id].flags | HSTR_FLAT_CACHED }
 }
 
 pub fn (h: mut &Heap) destroy() {
@@ -535,6 +555,11 @@ pub fn (h: mut &Heap) destroy() {
         let _r5 = cMunmap(h.hstrFlat, HSTR_FLAT_BYTES)
         h.hstrFlat = nullPtr()
         h.hstrFlatAddr = 0
+    }
+    if !isNull(h.megaTrans) {
+        let _rt = cMunmap(h.megaTrans, MEGA_CACHE_BYTES)
+        h.megaTrans = nullPtr()
+        h.megaTransAddr = 0
     }
     if !isNull(h.megaMeth) {
         let _r4 = cMunmap(h.megaMeth, MEGA_CACHE_BYTES)
@@ -653,7 +678,8 @@ fn (h: mut &Heap) addOldPage(): int {
         allocBits: array(WORDS_PER_PAGE, u64(0)),
         markBits: array(WORDS_PER_PAGE, u64(0)),
         freeCount: UNITS_PER_PAGE,
-        wordHint: 0
+        wordHint: 0,
+        noPair: false
     })
     if baseOff + OLD_PAGE_BYTES > h.oldHighWater {
         h.oldHighWater = baseOff + OLD_PAGE_BYTES
@@ -673,7 +699,7 @@ fn (h: mut &Heap) allocOldCellRaw(shapeId: u32, cap7: bool): u32 {
     for step in 0..nPages {
         var pi = startPi + step
         if pi >= nPages { pi -= nPages }
-        if h.oldPages[pi].freeCount < needUnits { continue }
+        if h.oldPages[pi].freeCount < needUnits || (cap7 && h.oldPages[pi].noPair) { continue }
         let startWi = h.oldPages[pi].wordHint
         for wstep in 0..WORDS_PER_PAGE {
             var wi = startWi + wstep
@@ -682,17 +708,15 @@ fn (h: mut &Heap) allocOldCellRaw(shapeId: u32, cap7: bool): u32 {
             if used == allOnes { continue }
             if !cap7 {
                 let freeBits = ~used
-                if freeBits != u64(0) {
-                    let bit = int(freeBits.trailingZeros())
-                    h.oldPages[pi].allocBits[wi] = used | (u64(1) << bit)
-                    h.oldPages[pi].freeCount -= 1
-                    h.oldPages[pi].wordHint = wi
-                    h.oldLiveCells += 1
-                    h.oldAllocHint = pi
-                    let off = h.oldPages[pi].baseOff + u32((wi * 64 + bit) * 32)
-                    pokeU64(h.cage, int(off >> 3), u64(shapeId))
-                    return off
-                }
+                let bit = int(freeBits.trailingZeros())
+                h.oldPages[pi].allocBits[wi] = used | (u64(1) << bit)
+                h.oldPages[pi].freeCount -= 1
+                h.oldPages[pi].wordHint = wi
+                h.oldLiveCells += 1
+                h.oldAllocHint = pi
+                let off = h.oldPages[pi].baseOff + u32((wi * 64 + bit) * 32)
+                pokeU64(h.cage, int(off >> 3), u64(shapeId))
+                return off
             } else {
                 let pairUsed = (used | (used >> 1)) & evenMask
                 let pairFree = (~pairUsed) & evenMask
@@ -709,6 +733,7 @@ fn (h: mut &Heap) allocOldCellRaw(shapeId: u32, cap7: bool): u32 {
                 }
             }
         }
+        if cap7 { h.oldPages[pi].noPair = true }
     }
     let pi = h.addOldPage()
     if !cap7 {
@@ -1392,7 +1417,7 @@ pub fn (h: mut &Heap) deleteProp(objOff: u32, symId: js_val.SymId): bool {
 pub fn (h: mut &Heap) newArray(initCap: int, stackBase: ptr, activeRbx: ptr): u32 {
     let off = h.allocCell(SCHEMA_ARRAY, false, stackBase, activeRbx)
     h.writeInlineProp(off, 0, js_val.valInt(i32(0))) // length
-    h.writeInlineProp(off, 1, js_val.valObj(h.arrayProtoOff))
+    h.writeInlineProp(off, 1, js_val.valInt(i32(0))) // 0 = ARRAY_ALL_PRIM, 1 = HAS_REF (GC skip flag!)
     h.writeInlineProp(off, 2, js_val.valInt(i32(0)))
     if initCap > 0 {
         let buf = h.allocVarSlice(off, initCap, js_val.JS_HOLE)
@@ -1443,6 +1468,10 @@ pub fn (h: mut &Heap) arraySet(arrOff: u32, idx: int, val: js_val.JsVal) {
         buf = newBuf
     }
     h.writeU64(buf + u32(8 + idx * 8), val)
+    let vTag = val >> 48
+    if vTag == u64(js_val.TAG16_OBJ) || vTag == u64(js_val.TAG16_HSTR) || vTag == u64(js_val.TAG16_ACCESSOR) {
+        h.writeInlineProp(arrOff, 1, js_val.valInt(i32(1)))
+    }
     let curLen = h.arrayLen(arrOff)
     if idx >= curLen {
         h.writeInlineProp(arrOff, 0, js_val.valInt(i32(idx + 1)))
@@ -1670,6 +1699,8 @@ fn (h: mut &Heap) scanOldCellMinor(cellOff: u32): int {
                 cPokeI32(h.cage, bagQ << 1, int(js_val.u32BitsToI32(newB)))
             }
         }
+        // Wave 35: ARRAY_ALL_PRIM skip — zero-scan primitive arrays in Splay!
+        if peekU64(h.cage, int(cellOff >> 3) + 2) == js_val.valInt(i32(0)) { return 1 }
         let auxOff = rawAux & AUX_OFF_MASK
         if auxOff == u32(0) { return 1 }
         let arrLen = int(h.readU32(cellOff + u32(8)))
@@ -2049,17 +2080,19 @@ pub fn (h: mut &Heap) collectMajor(stackBase: ptr, activeRbx: ptr): GcStats {
         if sid == SCHEMA_ARRAY {
             let bv = peekU64(h.cage, int(cellOff >> 3) + 3)
             if (bv >> 48) == u64(js_val.TAG16_OBJ) { h.markOldCell(u32(bv & u64(0xFFFFFFFF))) }
-            let auxOff = rawAux & AUX_OFF_MASK
-            if auxOff != u32(0) {
-                let arrLen = int(h.readU32(cellOff + u32(8)))
-                let capWords = int(h.readU32(auxOff + u32(4)))
-                let lim = if arrLen < capWords { arrLen } else { capWords }
-                let auxQ = int(auxOff >> 3) + 1
-                for k in 0..lim {
-                    let v = peekU64(h.cage, auxQ + k)
-                    let tag = v >> 48
-                    if tag == u64(js_val.TAG16_OBJ) { h.markOldCell(u32(v & u64(0xFFFFFFFF))) }
-                    else if tag == u64(js_val.TAG16_HSTR) { h.markHeapStr(v) }
+            if peekU64(h.cage, int(cellOff >> 3) + 2) != js_val.valInt(i32(0)) {
+                let auxOff = rawAux & AUX_OFF_MASK
+                if auxOff != u32(0) {
+                    let arrLen = int(h.readU32(cellOff + u32(8)))
+                    let capWords = int(h.readU32(auxOff + u32(4)))
+                    let lim = if arrLen < capWords { arrLen } else { capWords }
+                    let auxQ = int(auxOff >> 3) + 1
+                    for k in 0..lim {
+                        let v = peekU64(h.cage, auxQ + k)
+                        let tag = v >> 48
+                        if tag == u64(js_val.TAG16_OBJ) { h.markOldCell(u32(v & u64(0xFFFFFFFF))) }
+                        else if tag == u64(js_val.TAG16_HSTR) { h.markHeapStr(v) }
+                    }
                 }
             }
             continue
@@ -2108,6 +2141,7 @@ pub fn (h: mut &Heap) collectMajor(stackBase: ptr, activeRbx: ptr): GcStats {
         }
         h.oldPages[pi].freeCount = UNITS_PER_PAGE - pageLive
         h.oldPages[pi].wordHint = 0
+        h.oldPages[pi].noPair = false
         liveUnits += pageLive
     }
     h.oldLiveCells = liveUnits
@@ -2130,14 +2164,14 @@ pub fn (h: mut &Heap) collectMajor(stackBase: ptr, activeRbx: ptr): GcStats {
                 h.heapStrs[i].text = ""
                 h.heapStrs[i].left = js_val.JS_UNDEF
                 h.heapStrs[i].right = js_val.JS_UNDEF
-                if i < 262144 && !isNull(h.hstrFlat) { pokeU64(h.hstrFlat, (i + 262144) * 2, u64(0)) }
+                if (fl & HSTR_FLAT_CACHED) != byte(0) && i < 262144 && !isNull(h.hstrFlat) { pokeU64(h.hstrFlat, (i + 262144) * 2, u64(0)) }
                 append(mut &h.freeHeapStrs, u32(i))
                 sweptStrs += 1
             }
         }
     }
     if h.strDataTop > 32 * 1024 * 1024 && !isNull(h.hstrFlat) {
-        for i in 0..HSTR_FLAT_SLOTS { pokeU64(h.hstrFlat, i * 2, u64(0)) }
+        let _zf = cMemset(h.hstrFlat, 0, HSTR_FLAT_BYTES)
         h.strDataTop = 0
     }
 
