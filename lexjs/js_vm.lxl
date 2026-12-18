@@ -299,6 +299,10 @@ pub const NAT_TA_REVERSE: u32          = 281
 pub const NAT_CONSOLE_LOG: u32         = 282
 pub const NAT_CONSOLE_ASSERT: u32      = 283
 pub const NAT_CONSOLE_NOOP: u32        = 284
+pub const NAT_GEN_NEXT: u32            = 285
+pub const NAT_GEN_RETURN: u32          = 286
+pub const NAT_GEN_THROW: u32           = 287
+pub const NAT_ASYNC_RESUME: u32        = 288
 
 pub type JsRegex = record {
     pub pattern: str
@@ -385,6 +389,15 @@ pub type Vm = record {
     pub hasLastDate: bool
     pub lastDateMs: int
     pub lastDateParts: JsDateParts
+    pub genDidSuspend: bool
+    pub genResumeIp: int
+    pub genEntryIp: int
+    pub genEntryAcc: js_val.JsVal
+    pub genThrowOnEntry: bool
+    pub moduleLoader: fn(&str): Result[str, str]
+    pub moduleCache: FastMap[str, u32]
+    pub moduleExportsStack: []u32
+    pub currentModuleUrl: str
 }
 
 // ---------------------------------------------------------------- VM Stack Helpers
@@ -510,7 +523,16 @@ pub fn newVm(): Vm {
         icMisses: 0,
         hasLastDate: false,
         lastDateMs: 0,
-        lastDateParts: JsDateParts{year: 1970, month: 1, day: 1, weekday: 4, hour: 0, minute: 0, second: 0, ms: 0}
+        lastDateParts: JsDateParts{year: 1970, month: 1, day: 1, weekday: 4, hour: 0, minute: 0, second: 0, ms: 0},
+        genDidSuspend: false,
+        genResumeIp: 0,
+        genEntryIp: 0,
+        genEntryAcc: js_val.JS_UNDEF,
+        genThrowOnEntry: false,
+        moduleLoader: defaultModuleLoader,
+        moduleCache: newFastMap(),
+        moduleExportsStack: [],
+        currentModuleUrl: ""
     }
 
     // Install core built-ins on Global, Object.prototype, Array.prototype, Function.prototype
@@ -1185,6 +1207,9 @@ pub fn (vm: mut &Vm) getPropSlow(objVal: js_val.JsVal, sym: u32): js_val.JsVal {
     }
     if sid == js_cage.SCHEMA_ITER {
         return vm.h.getProp(vm.h.iterProtoOff, sym)
+    }
+    if sid == js_cage.SCHEMA_GENERATOR {
+        return vm.h.getProp(vm.h.genProtoOff, sym)
     }
     if sid == js_cage.SCHEMA_SYMBOL {
         if vm.h.symName(sym) == "description" { return vm.h.readInlineProp(objOff, 0) }
@@ -4414,6 +4439,9 @@ fn (vm: mut &Vm) invokeVal(calleeVal: js_val.JsVal, winBase: int, argc: int, isN
     }
     if sid == js_cage.SCHEMA_CLOSURE {
         let fnId = int(vm.h.cellAuxRaw(off))
+        if vm.functions[fnId].isGenerator || vm.functions[fnId].isAsync {
+            return vm.startGenOrAsync(calleeVal, fnId, winBase, argc)
+        }
         if isNew {
             let ctorSid = vm.ctorSchemaForClosure(off, fnId)
             let cap7 = vm.functions[fnId].ctorCap7
@@ -4775,6 +4803,72 @@ pub fn (vm: mut &Vm) callIntrinsic(intrId: int, argBase: int, argc: int, frameBa
         let isSt = vm.h.isTruthy(vm.stkGet(argBase + 4))
         return vm.intrSuperSet(vm.stkGet(argBase), vm.stkGet(argBase + 1), vm.stkGet(argBase + 2), vm.stkGet(argBase + 3), isSt)
     }
+    if intrId == js_bc.INTR_IMPORT_MOD {
+        let spec = if argc >= 1 { vm.toStringLex(vm.stkGet(argBase)) } else { "" }
+        return vm.importModule(&spec)
+    }
+    if intrId == js_bc.INTR_IMPORT_DYNAMIC {
+        let spec = if argc >= 1 { vm.toStringLex(vm.stkGet(argBase)) } else { "" }
+        let subBase = argBase + argc + 4
+        let pVal = vm.newPromise()
+        vm.stkSet(subBase, pVal)
+        vm.setLiveTop(subBase + 4)
+        let nsVal = vm.importModule(&spec)
+        let curP = vm.stkGet(subBase)
+        if vm.hasException {
+            let err = vm.excVal
+            vm.hasException = false
+            vm.excVal = js_val.JS_UNDEF
+            vm.settlePromise(curP, 2, err)
+        } else {
+            vm.settlePromise(curP, 1, nsVal)
+        }
+        return curP
+    }
+    if intrId == js_bc.INTR_EXPORT_SET {
+        let val = if argc >= 2 { vm.stkGet(argBase + 1) } else { js_val.JS_UNDEF }
+        if len(vm.moduleExportsStack) > 0 && argc >= 1 {
+            let name = vm.toStringLex(vm.stkGet(argBase))
+            let sym = vm.h.internSym(&name)
+            let nsOff = vm.moduleExportsStack[len(vm.moduleExportsStack) - 1]
+            vm.h.setProp(nsOff, sym, val)
+        }
+        return val
+    }
+    if intrId == js_bc.INTR_IMPORT_META {
+        let urlVal = vm.h.newStr(&vm.currentModuleUrl)
+        vm.h.tempPins[1] = urlVal
+        let mOff = vm.h.allocCell(js_cage.SCHEMA_EMPTY, false, nullPtr(), nullPtr())
+        vm.h.tempPins[2] = js_val.valObj(mOff)
+        vm.h.setProp(js_val.asObjOff(vm.h.tempPins[2]), vm.h.internSym("url"), vm.h.tempPins[1])
+        let res = vm.h.tempPins[2]
+        vm.h.tempPins[1] = js_val.JS_UNDEF
+        vm.h.tempPins[2] = js_val.JS_UNDEF
+        return res
+    }
+    if intrId == js_bc.INTR_EXPORT_ALL {
+        if len(vm.moduleExportsStack) > 0 && argc >= 1 {
+            let nsVal = vm.stkGet(argBase)
+            if js_val.isObj(nsVal) {
+                let srcOff = js_val.asObjOff(nsVal)
+                let dstOff = vm.moduleExportsStack[len(vm.moduleExportsStack) - 1]
+                let keysArr = vm.forInKeys(nsVal)
+                if js_val.isObj(keysArr) {
+                    let kOff = js_val.asObjOff(keysArr)
+                    let kn = vm.h.arrayLen(kOff)
+                    for ki in 0..kn {
+                        let kv = vm.h.arrayGet(kOff, ki)
+                        let ks = vm.toStringLex(kv)
+                        if ks != "default" {
+                            let sym = vm.h.internSym(&ks)
+                            vm.h.setProp(dstOff, sym, vm.h.getProp(srcOff, sym))
+                        }
+                    }
+                }
+            }
+        }
+        return js_val.JS_UNDEF
+    }
     return js_val.JS_UNDEF
 }
 
@@ -4811,6 +4905,7 @@ pub fn (vm: mut &Vm) makeIter(srcVal: js_val.JsVal): js_val.JsVal {
         let off = js_val.asObjOff(srcVal)
         let sid = vm.h.cellShape(off)
         if sid == js_cage.SCHEMA_ITER { return srcVal }
+        if sid == js_cage.SCHEMA_GENERATOR { return vm.makeIterKind(srcVal, 3) }
         if sid == js_cage.SCHEMA_ARRAY {
             // Fast path when Array.prototype[@@iterator] wasn't overridden on instance
             let bag = vm.h.readInlineProp(off, 2)
@@ -5169,6 +5264,7 @@ pub fn dummyTier1Hook(vm: mut &Vm, targetFn: int, winBase: int, argc: int, isNew
 fn shouldUseTier1InT0(vm: &Vm, fnId: int): bool {
     if !vm.jitEnabled { return false }
     let f = &vm.functions[fnId]
+    if f.isGenerator || f.isAsync { return false }
     if f.tier1Compiled { return true }
     if f.hasLoops {
         if len(f.code) <= 256 || f.icCount <= 24 { return f.hotness >= u32(1) }
@@ -5189,11 +5285,20 @@ pub fn (vm: mut &Vm) runTier0Hooked(entryFnId: int, entryBase: int, onTier1: &fn
     var frames: []T0Frame = withCapacity(64)
     var fnId = entryFnId
     var base = entryBase
-    var ip = 0
-    var acc: js_val.JsVal = js_val.JS_UNDEF
+    var ip = vm.genEntryIp
+    var acc: js_val.JsVal = vm.genEntryAcc
+    let throwOnEntry = vm.genThrowOnEntry
+    vm.genEntryIp = 0
+    vm.genEntryAcc = js_val.JS_UNDEF
+    vm.genThrowOnEntry = false
 
     vm.functions[fnId].hotness += u32(1)
     vm.setLiveTop(base + int(vm.functions[fnId].frameSize) + 8)
+    if throwOnEntry {
+        vm.hasException = true
+        vm.excVal = acc
+        if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+    }
 
     while true {
         var w = vm.functions[fnId].code[ip]
@@ -5399,6 +5504,15 @@ pub fn (vm: mut &Vm) runTier0Hooked(entryFnId: int, entryBase: int, onTier1: &fn
             let targetFn = opBx
             let newBase = base + winW
             let dArity = int(vm.functions[targetFn].arity)
+            if vm.functions[targetFn].isGenerator || vm.functions[targetFn].isAsync {
+                vm.setLiveTop(newBase + dArity + 8)
+                acc = vm.startGenOrAsync(vm.stkGet(newBase - 3), targetFn, newBase, dArity)
+                vm.setLiveTop(base + int(vm.functions[fnId].frameSize) + 8)
+                if vm.hasException {
+                    if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+                }
+                continue
+            }
             vm.stkSet(newBase - 2, js_val.valInt(i32(dArity)))
             vm.stkSet(newBase - 1, js_val.JS_UNDEF)
             vm.functions[targetFn].hotness += u32(1)
@@ -5455,7 +5569,7 @@ pub fn (vm: mut &Vm) runTier0Hooked(entryFnId: int, entryBase: int, onTier1: &fn
                         if mSid == js_cage.SCHEMA_CLOSURE {
                             let mFnId = vm.h.cellAuxRaw(mOff)
                             let lowFl = flags & u16(0xFF)
-                            if mFnId < u32(0x8000) && rSid != js_cage.SCHEMA_DICT && int(mFnId) < len(vm.functions) {
+                            if mFnId < u32(0x8000) && rSid != js_cage.SCHEMA_DICT && int(mFnId) < len(vm.functions) && !vm.functions[int(mFnId)].isGenerator && !vm.functions[int(mFnId)].isAsync {
                                 let noUpvals = vm.h.readInlineProp(mOff, 0) == js_val.JS_NULL || !vm.functions[int(mFnId)].usesUpvals
                                 if noUpvals && (st == 0 || lowFl == js_bc.IC_FLAG_METH) {
                                     targetSlot = u16(mFnId); resolved = true
@@ -5588,6 +5702,15 @@ pub fn (vm: mut &Vm) runTier0Hooked(entryFnId: int, entryBase: int, onTier1: &fn
                 let cSid = vm.h.cellShape(cOff)
                 if cSid == js_cage.SCHEMA_CLOSURE {
                     let targetFn = int(vm.h.cellAuxRaw(cOff))
+                    if !isNew && (vm.functions[targetFn].isGenerator || vm.functions[targetFn].isAsync) {
+                        vm.setLiveTop(newBase + argc + 8)
+                        acc = vm.startGenOrAsync(calVal, targetFn, newBase, argc)
+                        vm.setLiveTop(base + int(vm.functions[fnId].frameSize) + 8)
+                        if vm.hasException {
+                            if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+                        }
+                        continue
+                    }
                     if isNew {
                         vm.setLiveTop(newBase + argc + 8)
                         let ctorSid = vm.ctorSchemaForClosure(cOff, targetFn)
@@ -5930,6 +6053,11 @@ pub fn (vm: mut &Vm) runTier0Hooked(entryFnId: int, entryBase: int, onTier1: &fn
                 if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
             }
             continue
+        }
+        if op == js_bc.OP_YIELD {
+            vm.genDidSuspend = true
+            vm.genResumeIp = ip
+            return acc
         }
         if op == js_bc.OP_NOP { continue }
 
@@ -7104,7 +7232,8 @@ fn (vm: mut &Vm) dispatchEs6Native(natId: u32, thisVal: js_val.JsVal, winBase: i
     if natId <= NAT_STR_REPLACE_ALL { return vm.dispatchEs6String(natId, thisVal, winBase, argc) }
     if natId <= NAT_MATH_ATANH { return vm.dispatchEs6NumMath(natId, winBase, argc) }
     if natId <= NAT_TA_REVERSE { return vm.dispatchEs6TypedDataView(natId, thisVal, winBase, argc) }
-    return vm.dispatchEs6Console(natId, winBase, argc)
+    if natId <= NAT_CONSOLE_NOOP { return vm.dispatchEs6Console(natId, winBase, argc) }
+    return vm.dispatchEs6GenAsync(natId, thisVal, winBase, argc)
 }
 
 // ================================================================
@@ -7268,6 +7397,9 @@ fn (vm: mut &Vm) initEs6StdlibBuiltins() {
     let _c3 = vm.installNativeOn(conOff, "warn", NAT_CONSOLE_LOG)
     let _c4 = vm.installNativeOn(conOff, "error", NAT_CONSOLE_LOG)
     let _c5 = vm.installNativeOn(conOff, "debug", NAT_CONSOLE_LOG)
+    let _g1 = vm.installNativeOn(vm.h.genProtoOff, "next", NAT_GEN_NEXT)
+    let _g2 = vm.installNativeOn(vm.h.genProtoOff, "return", NAT_GEN_RETURN)
+    let _g3 = vm.installNativeOn(vm.h.genProtoOff, "throw", NAT_GEN_THROW)
     let _c6 = vm.installNativeOn(conOff, "dir", NAT_CONSOLE_LOG)
     let _c7 = vm.installNativeOn(conOff, "assert", NAT_CONSOLE_ASSERT)
     let _c8 = vm.installNativeOn(conOff, "time", NAT_CONSOLE_NOOP)
@@ -8195,5 +8327,301 @@ fn (vm: mut &Vm) dispatchEs6Console(natId: u32, winBase: int, argc: int): js_val
     }
     append(mut &vm.logs, line.clone())
     if !vm.quietPrint { println(line) }
+    return js_val.JS_UNDEF
+}
+
+// ================================================================
+// ES6-4 Generators, Async/Await & ES Modules Runtime
+// ================================================================
+
+pub fn defaultModuleLoader(url: &str): Result[str, str] {
+    match io.read(url) {
+        Ok(src) { return Ok(src) }
+        Err(_) { return Err("cannot load module: " + url) }
+    }
+}
+
+fn resolveModPath(baseUrl: &str, spec: &str): str {
+    if len(spec) == 0 { return "" }
+    if strByte(spec, 0) == byte('/') { return spec.clone() }
+    if !strings.startsWith(spec, "./") && !strings.startsWith(spec, "../") {
+        return spec.clone()
+    }
+    var dir = ""
+    var lastSlash = -1
+    for i in 0..len(baseUrl) {
+        if strByte(baseUrl, i) == byte('/') { lastSlash = i }
+    }
+    if lastSlash >= 0 { dir = baseUrl[0..(lastSlash + 1)].clone() }
+    let combined = dir + spec
+    var parts: []str = []
+    let rawParts = strings.split(&combined, "/")
+    let abs = len(combined) > 0 && strByte(&combined, 0) == byte('/')
+    for pi in 0..len(rawParts) {
+        let p = &rawParts[pi]
+        if len(p) == 0 || p == "." { continue }
+        if p == ".." {
+            if len(parts) > 0 && parts[len(parts) - 1] != ".." {
+                let _popped = pop(mut &parts)
+            } else if !abs {
+                append(mut &parts, "..")
+            }
+            continue
+        }
+        append(mut &parts, p.clone())
+    }
+    var out = if abs { "/" } else { "" }
+    for i in 0..len(parts) {
+        if i > 0 { out += "/" }
+        out += parts[i]
+    }
+    return out
+}
+
+pub fn (vm: mut &Vm) importModule(spec: &str): js_val.JsVal {
+    let url = resolveModPath(&vm.currentModuleUrl, spec)
+    match vm.moduleCache.get(&url) {
+        Some(cachedOff) { return js_val.valObj(cachedOff) }
+        None {}
+    }
+    let loader = vm.moduleLoader
+    var src = ""
+    match loader(&url) {
+        Ok(s) { src = s }
+        Err(msg) {
+            vm.hasException = true
+            vm.excVal = vm.h.newStr("ModuleError: " + msg)
+            return js_val.JS_UNDEF
+        }
+    }
+    let nsOff = vm.h.allocOldCell(js_cage.SCHEMA_EMPTY, true)
+    append(mut &vm.h.extraRoots, js_val.valObj(nsOff))
+    vm.moduleCache.put(url.clone(), nsOff)
+    append(mut &vm.moduleExportsStack, nsOff)
+    let prevUrl = vm.currentModuleUrl.clone()
+    vm.currentModuleUrl = url.clone()
+    let prevFnCount = len(vm.functions)
+    match js_compile.compileModule(&src, mut &vm.h, mut &vm.ics, mut &vm.functions) {
+        Ok(out) {
+            for i in prevFnCount..len(vm.functions) {
+                if vm.functions[i].protoObjOff != u32(0) {
+                    append(mut &vm.h.extraRoots, js_val.valObj(vm.functions[i].protoObjOff))
+                }
+            }
+            for i in 0..len(out.hoistedFns) {
+                let hf = out.hoistedFns[i]
+                let cOff = vm.h.newClosure(hf.fnId, js_val.JS_NULL, vm.functions[int(hf.fnId)].codePtrGeneric, nullPtr(), nullPtr())
+                vm.initClosureCtor(cOff, hf.fnId)
+                vm.h.setProp(vm.h.globalOff, hf.sym, js_val.valObj(cOff))
+            }
+            let subBase = vm.h.stackLiveSlots + 8
+            let prevTop = vm.h.stackLiveSlots
+            vm.stkSet(subBase - 3, js_val.JS_UNDEF)
+            vm.stkSet(subBase - 2, js_val.valInt(i32(0)))
+            vm.stkSet(subBase - 1, js_val.JS_UNDEF)
+            vm.stkSet(subBase, js_val.JS_UNDEF)
+            vm.setLiveTop(subBase + int(vm.functions[int(out.entryFnId)].frameSize) + 8)
+            let _mres = vm.runTier0(int(out.entryFnId), subBase)
+            vm.setLiveTop(prevTop)
+        }
+        Err(msg) {
+            vm.hasException = true
+            vm.excVal = vm.h.newStr("SyntaxError: " + msg)
+        }
+    }
+    let _popped = pop(mut &vm.moduleExportsStack)
+    vm.currentModuleUrl = prevUrl
+    return js_val.valObj(nsOff)
+}
+
+pub fn (vm: mut &Vm) startGenOrAsync(calleeVal: js_val.JsVal, fnId: int, winBase: int, argc: int): js_val.JsVal {
+    let frameSize = int(vm.functions[fnId].frameSize)
+    let arity = int(vm.functions[fnId].arity)
+    let isAsync = vm.functions[fnId].isAsync
+    let nRegs = if frameSize > argc + 1 { frameSize } else { argc + 1 }
+    for k in argc..arity { vm.stkSet(winBase + 1 + k, js_val.JS_UNDEF) }
+    for k in (if argc > arity { argc } else { arity })..(nRegs - 1) {
+        vm.stkSet(winBase + 1 + k, js_val.JS_UNDEF)
+    }
+    let pinBase = winBase + nRegs + 4
+    vm.stkSet(pinBase, calleeVal)
+    vm.stkSet(pinBase + 1, js_val.JS_UNDEF)
+    vm.stkSet(pinBase + 2, js_val.JS_UNDEF)
+    vm.stkSet(pinBase + 3, js_val.JS_UNDEF)
+    vm.setLiveTop(pinBase + 6)
+
+    let regsArrOff = vm.h.newArray(nRegs, nullPtr(), nullPtr())
+    vm.stkSet(pinBase + 1, js_val.valObj(regsArrOff))
+    for i in 0..nRegs {
+        vm.h.arraySet(js_val.asObjOff(vm.stkGet(pinBase + 1)), i, vm.stkGet(winBase + i))
+    }
+    if isAsync {
+        let pVal = vm.newPromise()
+        vm.stkSet(pinBase + 2, pVal)
+    }
+    let genOff = vm.h.allocCell(js_cage.SCHEMA_GENERATOR, true, nullPtr(), nullPtr())
+    vm.stkSet(pinBase + 3, js_val.valObj(genOff))
+    let curG = js_val.asObjOff(vm.stkGet(pinBase + 3))
+    let curCal = vm.stkGet(pinBase)
+    let curRegs = vm.stkGet(pinBase + 1)
+    let curProm = vm.stkGet(pinBase + 2)
+    vm.h.writeInlineProp(curG, 0, js_val.valInt(i32(0))) // 0 = suspendedStart
+    vm.h.writeInlineProp(curG, 1, js_val.valInt(i32(fnId)))
+    vm.h.writeInlineProp(curG, 2, js_val.valInt(i32(0))) // ip = 0
+    vm.h.writeInlineProp(curG, 3, curCal)
+    vm.h.writeInlineProp(curG, 4, curRegs)
+    vm.h.writeInlineProp(curG, 5, js_val.valInt(i32(argc)))
+    vm.h.writeInlineProp(curG, 6, curProm)
+    vm.h.cardMarkIfOld(curG, curCal)
+    vm.h.cardMarkIfOld(curG, curRegs)
+    vm.h.cardMarkIfOld(curG, curProm)
+    if !isAsync { return vm.stkGet(pinBase + 3) }
+    vm.asyncStep(vm.stkGet(pinBase + 3), js_val.JS_UNDEF, false)
+    return vm.stkGet(pinBase + 2)
+}
+
+fn (vm: mut &Vm) resumeGenerator(genVal: js_val.JsVal, mode: int, argVal: js_val.JsVal, winBase: int): js_val.JsVal {
+    if !js_val.isObj(genVal) || vm.h.cellShape(js_val.asObjOff(genVal)) != js_cage.SCHEMA_GENERATOR {
+        vm.hasException = true
+        vm.excVal = vm.h.newStr("TypeError: method called on incompatible receiver")
+        return js_val.JS_UNDEF
+    }
+    let gOff = js_val.asObjOff(genVal)
+    let state = int(js_val.asInt(vm.h.readInlineProp(gOff, 0)))
+    if state == 3 {
+        if mode == 2 {
+            vm.hasException = true; vm.excVal = argVal; return js_val.JS_UNDEF
+        }
+        return vm.makeIterResult(if mode == 1 { argVal } else { js_val.JS_UNDEF }, true)
+    }
+    if mode == 1 {
+        vm.h.writeInlineProp(gOff, 0, js_val.valInt(i32(3)))
+        return vm.makeIterResult(argVal, true)
+    }
+    if state == 0 && mode == 2 {
+        vm.h.writeInlineProp(gOff, 0, js_val.valInt(i32(3)))
+        vm.hasException = true; vm.excVal = argVal; return js_val.JS_UNDEF
+    }
+    let fnId = int(js_val.asInt(vm.h.readInlineProp(gOff, 1)))
+    let ip = int(js_val.asInt(vm.h.readInlineProp(gOff, 2)))
+    let clVal = vm.h.readInlineProp(gOff, 3)
+    let regsArrVal = vm.h.readInlineProp(gOff, 4)
+    let savedArgc = int(js_val.asInt(vm.h.readInlineProp(gOff, 5)))
+    let rArrOff = js_val.asObjOff(regsArrVal)
+    let nRegs = vm.h.arrayLen(rArrOff)
+
+    let pinG = winBase + 4
+    let subBase = winBase + 10
+    vm.stkSet(pinG, genVal)
+    vm.stkSet(pinG + 1, argVal)
+    vm.stkSet(subBase - 3, clVal)
+    vm.stkSet(subBase - 2, js_val.valInt(i32(savedArgc)))
+    vm.stkSet(subBase - 1, js_val.JS_UNDEF)
+    for i in 0..nRegs { vm.stkSet(subBase + i, vm.h.arrayGet(rArrOff, i)) }
+    vm.setLiveTop(subBase + nRegs + 8)
+    vm.h.writeInlineProp(gOff, 0, js_val.valInt(i32(2))) // executing
+
+    let prevSusp = vm.genDidSuspend
+    let prevResIp = vm.genResumeIp
+    let prevEntIp = vm.genEntryIp
+    let prevEntAcc = vm.genEntryAcc
+    let prevThrow = vm.genThrowOnEntry
+
+    vm.genDidSuspend = false
+    vm.genResumeIp = 0
+    vm.genEntryIp = ip
+    vm.genEntryAcc = argVal
+    vm.genThrowOnEntry = mode == 2
+
+    let res = vm.runTier0(fnId, subBase)
+    let didSusp = vm.genDidSuspend
+    let nextIp = vm.genResumeIp
+
+    vm.genDidSuspend = prevSusp
+    vm.genResumeIp = prevResIp
+    vm.genEntryIp = prevEntIp
+    vm.genEntryAcc = prevEntAcc
+    vm.genThrowOnEntry = prevThrow
+
+    let curGOff = js_val.asObjOff(vm.stkGet(pinG))
+    if vm.hasException {
+        vm.h.writeInlineProp(curGOff, 0, js_val.valInt(i32(3)))
+        return js_val.JS_UNDEF
+    }
+    if didSusp {
+        let curRegsOff = js_val.asObjOff(vm.h.readInlineProp(curGOff, 4))
+        for i in 0..nRegs { vm.h.arraySet(curRegsOff, i, vm.stkGet(subBase + i)) }
+        vm.h.writeInlineProp(curGOff, 0, js_val.valInt(i32(1))) // suspendedYield
+        vm.h.writeInlineProp(curGOff, 2, js_val.valInt(i32(nextIp)))
+        return vm.makeIterResult(res, false)
+    }
+    vm.h.writeInlineProp(curGOff, 0, js_val.valInt(i32(3))) // completed
+    return vm.makeIterResult(res, true)
+}
+
+fn (vm: mut &Vm) asyncStep(genVal: js_val.JsVal, val: js_val.JsVal, isThrow: bool) {
+    let subBase = vm.h.stackLiveSlots + 6
+    vm.stkSet(subBase, genVal)
+    vm.stkSet(subBase + 1, val)
+    vm.stkSet(subBase + 2, js_val.JS_UNDEF)
+    vm.stkSet(subBase + 3, js_val.JS_UNDEF)
+    vm.stkSet(subBase + 4, js_val.JS_UNDEF)
+    vm.stkSet(subBase + 5, js_val.JS_UNDEF)
+    vm.setLiveTop(subBase + 8)
+
+    let iterRes = vm.resumeGenerator(vm.stkGet(subBase), if isThrow { 2 } else { 0 }, vm.stkGet(subBase + 1), subBase + 6)
+    let curGOff = js_val.asObjOff(vm.stkGet(subBase))
+    let promVal = vm.h.readInlineProp(curGOff, 6)
+    if vm.hasException {
+        let err = vm.excVal
+        vm.hasException = false
+        vm.excVal = js_val.JS_UNDEF
+        vm.settlePromise(promVal, 2, err)
+        return
+    }
+    vm.stkSet(subBase + 2, iterRes)
+    let doneV = vm.getPropSlow(iterRes, vm.symDone)
+    let yv = vm.getPropSlow(vm.stkGet(subBase + 2), vm.symValue)
+    let curProm = vm.h.readInlineProp(js_val.asObjOff(vm.stkGet(subBase)), 6)
+    if vm.h.isTruthy(doneV) {
+        vm.settlePromise(curProm, 1, yv)
+        return
+    }
+    vm.stkSet(subBase + 2, yv)
+    var awaitP = vm.stkGet(subBase + 2)
+    if !js_val.isObj(awaitP) || vm.h.cellShape(js_val.asObjOff(awaitP)) != js_cage.SCHEMA_PROMISE {
+        awaitP = vm.newPromise()
+        vm.stkSet(subBase + 3, awaitP)
+        vm.settlePromise(vm.stkGet(subBase + 3), 1, vm.stkGet(subBase + 2))
+    } else {
+        vm.stkSet(subBase + 3, awaitP)
+    }
+    let onFul = vm.makeBoundNat(NAT_ASYNC_RESUME, vm.stkGet(subBase), js_val.valInt(i32(0)))
+    vm.stkSet(subBase + 4, onFul)
+    let onRej = vm.makeBoundNat(NAT_ASYNC_RESUME, vm.stkGet(subBase), js_val.valInt(i32(1)))
+    let _ch = vm.promiseThen(vm.stkGet(subBase + 3), vm.stkGet(subBase + 4), onRej)
+}
+
+fn (vm: mut &Vm) dispatchEs6GenAsync(natId: u32, thisVal: js_val.JsVal, winBase: int, argc: int): js_val.JsVal {
+    if natId == NAT_GEN_NEXT {
+        let arg = if argc >= 1 { vm.stkGet(winBase + 1) } else { js_val.JS_UNDEF }
+        return vm.resumeGenerator(thisVal, 0, arg, winBase + argc + 2)
+    }
+    if natId == NAT_GEN_RETURN {
+        let arg = if argc >= 1 { vm.stkGet(winBase + 1) } else { js_val.JS_UNDEF }
+        return vm.resumeGenerator(thisVal, 1, arg, winBase + argc + 2)
+    }
+    if natId == NAT_GEN_THROW {
+        let arg = if argc >= 1 { vm.stkGet(winBase + 1) } else { js_val.JS_UNDEF }
+        return vm.resumeGenerator(thisVal, 2, arg, winBase + argc + 2)
+    }
+    if natId == NAT_ASYNC_RESUME {
+        let calOff = js_val.asObjOff(vm.stkGet(winBase - 3))
+        let genVal = vm.h.readInlineProp(calOff, 0)
+        let isRej = int(js_val.asInt(vm.h.readInlineProp(calOff, 1))) != 0
+        let arg = if argc >= 1 { vm.stkGet(winBase + 1) } else { js_val.JS_UNDEF }
+        vm.asyncStep(genVal, arg, isRej)
+        return js_val.JS_UNDEF
+    }
     return js_val.JS_UNDEF
 }
