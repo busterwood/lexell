@@ -48,6 +48,12 @@ pub const CAGE_SIZE: int          = 4294967296
 pub const GUARD_SIZE: int         = 65536
 pub const CARD_BASE: u32          = 0x00010000
 pub const CARD_SHIFT: int         = 9
+// First 64 bytes of Card Table map the PROT_NONE Null Guard Page (0..64KB) and are never touched by cards:
+// reuse bytes +0..+7 as Tier-1 inline Nursery bump-allocation metadata directly addressed via R14!
+pub const CAGE_NURSERY_TOP_OFF: u32 = 0x00010000
+pub const CAGE_NURSERY_LIM_OFF: u32 = 0x00010004
+pub const SCHEMA_PROTO_SLOTS: int   = 65536
+pub const SCHEMA_PROTO_BYTES: int   = SCHEMA_PROTO_SLOTS * 4
 pub const NURSERY_BASE: u32       = 0x00810000
 pub const NURSERY_HARD_END: u32   = 0x01810000
 pub const NURSERY_SOFT_LIMIT: u32 = 0x01610000
@@ -154,6 +160,8 @@ pub type Heap = record {
     pub oldVarLiveBytes: int
 
     pub schemas: []Schema
+    pub schemaProto: ptr
+    pub schemaProtoAddr: int
     pub transitions: FastMap[u64, u32]  // ((parentSchema << 32) | symId) -> childSchema
     pub protoEpoch: u32
     pub arrayProtoIsClean: bool
@@ -222,6 +230,9 @@ pub fn newHeap(): Heap {
         append(mut &schemas, makeReservedSchema(u32(id), fl, u32(0)))
     }
 
+    let spTable = cMmap(nullPtr(), SCHEMA_PROTO_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)
+    let spAddr = cPtrAddr(spTable)
+    if spAddr == 0 || spAddr == -1 { panic("js_cage: schemaProto mmap failed") }
     var h = Heap{
         cage: cage,
         cageAddr: addr,
@@ -234,6 +245,8 @@ pub fn newHeap(): Heap {
         oldVarTop: OLD_VAR_BASE,
         oldVarLiveBytes: 0,
         schemas: schemas,
+        schemaProto: spTable,
+        schemaProtoAddr: spAddr,
         transitions: newFastMap(),
         protoEpoch: u32(1),
         arrayProtoIsClean: true,
@@ -268,8 +281,8 @@ pub fn newHeap(): Heap {
     // Object.prototype has null [[Prototype]] (protoOff = 0) so prototype walks terminate cleanly!
     let objProtoSchema = h.makeProtoSchema(u32(0))
     h.objectProtoOff = h.allocOldCell(objProtoSchema, true)
-    h.schemas[int(SCHEMA_EMPTY)].protoOff = h.objectProtoOff
-    h.schemas[int(SCHEMA_PROTO_EMPTY)].protoOff = h.objectProtoOff
+    h.setSchemaProto(SCHEMA_EMPTY, h.objectProtoOff)
+    h.setSchemaProto(SCHEMA_PROTO_EMPTY, h.objectProtoOff)
     h.arrayProtoOff = h.allocOldCell(SCHEMA_EMPTY, true)
     h.funcProtoOff = h.allocOldCell(SCHEMA_EMPTY, true)
     h.promiseProtoOff = h.allocOldCell(SCHEMA_EMPTY, true)
@@ -280,19 +293,49 @@ pub fn newHeap(): Heap {
     h.typedArrayProtoOff = h.allocOldCell(SCHEMA_EMPTY, true)
     let globalSchema = h.makeProtoSchema(h.objectProtoOff)
     h.globalOff = h.allocOldCell(globalSchema, true)
-    h.schemas[int(SCHEMA_ARRAY)].protoOff = h.arrayProtoOff
-    h.schemas[int(SCHEMA_CLOSURE)].protoOff = h.funcProtoOff
-    h.schemas[int(SCHEMA_NATIVE_FN)].protoOff = h.funcProtoOff
-    h.schemas[int(SCHEMA_PROMISE)].protoOff = h.promiseProtoOff
-    h.schemas[int(SCHEMA_DATE)].protoOff = h.dateProtoOff
-    h.schemas[int(SCHEMA_REGEXP)].protoOff = h.regexpProtoOff
-    h.schemas[int(SCHEMA_STRING_OBJ)].protoOff = h.stringProtoOff
-    h.schemas[int(SCHEMA_ARRAY_BUFFER)].protoOff = h.objectProtoOff
-    h.schemas[int(SCHEMA_TYPED_ARRAY)].protoOff = h.typedArrayProtoOff
+    h.setSchemaProto(SCHEMA_ARRAY, h.arrayProtoOff)
+    h.setSchemaProto(SCHEMA_CLOSURE, h.funcProtoOff)
+    h.setSchemaProto(SCHEMA_NATIVE_FN, h.funcProtoOff)
+    h.setSchemaProto(SCHEMA_PROMISE, h.promiseProtoOff)
+    h.setSchemaProto(SCHEMA_DATE, h.dateProtoOff)
+    h.setSchemaProto(SCHEMA_REGEXP, h.regexpProtoOff)
+    h.setSchemaProto(SCHEMA_STRING_OBJ, h.stringProtoOff)
+    h.setSchemaProto(SCHEMA_ARRAY_BUFFER, h.objectProtoOff)
+    h.setSchemaProto(SCHEMA_TYPED_ARRAY, h.typedArrayProtoOff)
+    h.syncCageNurseryToMem()
     return h
 }
 
+pub fn (h: mut &Heap) setSchemaProto(sid: u32, protoOff: u32) {
+    let idx = int(sid)
+    if idx >= 0 && idx < len(h.schemas) {
+        h.schemas[idx].protoOff = protoOff
+    }
+    if idx >= 0 && idx < SCHEMA_PROTO_SLOTS && !isNull(h.schemaProto) {
+        cPokeI32(h.schemaProto, idx, int(js_val.u32BitsToI32(protoOff)))
+    }
+}
+
+pub fn (h: mut &Heap) syncCageNurseryToMem() {
+    if !isNull(h.cage) {
+        h.writeU32(CAGE_NURSERY_TOP_OFF, h.nurseryTop)
+        let effLim = if h.needMajorGc { u32(0) } else { h.nurseryLimit }
+        h.writeU32(CAGE_NURSERY_LIM_OFF, effLim)
+    }
+}
+
+pub fn (h: mut &Heap) syncCageNurseryFromMem() {
+    if !isNull(h.cage) {
+        h.nurseryTop = h.readU32(CAGE_NURSERY_TOP_OFF)
+    }
+}
+
 pub fn (h: mut &Heap) destroy() {
+    if !isNull(h.schemaProto) {
+        let _r2 = cMunmap(h.schemaProto, SCHEMA_PROTO_BYTES)
+        h.schemaProto = nullPtr()
+        h.schemaProtoAddr = 0
+    }
     if !isNull(h.cage) {
         let _r = cMunmap(h.cage, CAGE_SIZE)
         h.cage = nullPtr()
@@ -772,6 +815,7 @@ pub fn (h: mut &Heap) transitionSchema(parentId: u32, symId: js_val.SymId): u32 
         propSym: symId, slotIdx: slot, propCount: u16(int(slot) + 1),
         flags: pFlags, propMap: pMap, propOrder: pOrd
     })
+    h.setSchemaProto(nextId, protoOff)
     h.transitions.put(key, nextId)
     return nextId
 }
@@ -783,6 +827,7 @@ pub fn (h: mut &Heap) makeProtoSchema(protoOff: u32): u32 {
         propSym: js_val.NO_SYM, slotIdx: u16(0), propCount: u16(0),
         flags: SFLAG_NONE, propMap: newFastMap(), propOrder: []
     })
+    h.setSchemaProto(nextId, protoOff)
     return nextId
 }
 
@@ -1283,7 +1328,8 @@ pub fn (h: mut &Heap) collectMinor(stackBase: ptr, activeRbx: ptr): GcStats {
     for si in 0..len(h.schemas) {
         let po = h.schemas[si].protoOff
         if po != u32(0) && isInNursery(po) {
-            h.schemas[si].protoOff = h.evacuateOff(po)
+            let newPo = h.evacuateOff(po)
+            h.setSchemaProto(u32(si), newPo)
         }
     }
     var mt = h.microtaskHead

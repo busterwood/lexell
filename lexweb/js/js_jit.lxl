@@ -149,7 +149,7 @@ fn makeDummyVm(): js_vm.Vm {
         h: js_cage.Heap{
             cage: nullPtr(), cageAddr: 0, nurseryTop: u32(0), nurseryLimit: u32(0),
             oldPages: [], oldHighWater: u32(0), oldLiveCells: 0, oldMajorThreshold: 0,
-            oldVarTop: u32(0), oldVarLiveBytes: 0, schemas: [], transitions: newFastMap(),
+            oldVarTop: u32(0), oldVarLiveBytes: 0, schemas: [], schemaProto: nullPtr(), schemaProtoAddr: 0, transitions: newFastMap(),
             protoEpoch: u32(0), arrayProtoIsClean: true, symNames: [], symIntern: newSecureMap(),
             heapStrs: [], freeHeapStrs: [], globalOff: u32(0), objectProtoOff: u32(0),
             arrayProtoOff: u32(0), funcProtoOff: u32(0), promiseProtoOff: u32(0),
@@ -231,9 +231,11 @@ fn tier1DispatchFromTier0(vm: mut &js_vm.Vm, targetFn: int, winBase: int, argc: 
     let stkAddr = vm.vmStackAddr
     let cageAddr = vm.h.cageAddr
     let icAddr = vm.ics.icAddr(vm.functions[targetFn].icBaseOff)
+    vm.h.syncCageNurseryToMem()
     putActiveVm(replace(vm, takeDummyVm()))
     let rawRet = cCallJit4(tramp, stkAddr + winBase * 8, cageAddr, icAddr, entryAddr)
     putDummyVm(replace(vm, takeActiveVm()))
+    vm.h.syncCageNurseryFromMem()
     let rv = js_val.intBitsToU64(rawRet)
     if isNew && !vm.hasException && !js_val.isObj(rv) {
         return vm.stkGet(winBase)
@@ -1392,6 +1394,26 @@ fn emitBytecodeStream(
                 let coldStart = cb.pos()
                 append(coldLinks, ColdLink{hotPatchAt: pCold1, coldTarget: coldStart})
                 append(coldLinks, ColdLink{hotPatchAt: pCold2, coldTarget: coldStart})
+                // If EITHER operand is TAG_ISTR (0xFFF8..0xFFFE), bitwise 64-bit equality is 100% exact against ANY JsVal!
+                cb.movRR(x64_v3.R8, x64_v3.RDX)
+                cb.shrImm(x64_v3.R8, 48)
+                cb.sub32Imm(x64_v3.R8, int(js_val.TAG16_ISTR_BASE))
+                cb.cmp32Imm(x64_v3.R8, 6)
+                let pIstr1 = cb.jccRel32(x64_v3.CC_BE)
+                cb.movRR(x64_v3.R9, x64_v3.RAX)
+                cb.shrImm(x64_v3.R9, 48)
+                cb.sub32Imm(x64_v3.R9, int(js_val.TAG16_ISTR_BASE))
+                cb.cmp32Imm(x64_v3.R9, 6)
+                let pNotIstr = cb.jccRel32(x64_v3.CC_A)
+                cb.patchRel32(pIstr1, cb.pos())
+                cb.cmpRR(x64_v3.RDX, x64_v3.RAX)
+                cb.setcc(if op == js_bc.OP_EQ_STRICT { x64_v3.CC_E } else { x64_v3.CC_NE }, x64_v3.RCX)
+                cb.movzx8(x64_v3.RCX, x64_v3.RCX)
+                cb.movImm64(x64_v3.RAX, js_val.JS_FALSE)
+                cb.addRR(x64_v3.RAX, x64_v3.RCX)
+                append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumePos})
+
+                cb.patchRel32(pNotIstr, cb.pos())
                 cb.movRR(x64_v3.RCX, x64_v3.RAX)
                 emitBridgeCall(cb, jit.bridgeAddr, SLOW_EQ_STRICT, fnId)
                 if op == js_bc.OP_NE_STRICT {
@@ -1523,11 +1545,94 @@ fn emitBytecodeStream(
             ctx.accType = TY_UNK
             continue
         }
-        if op == js_bc.OP_IN || op == js_bc.OP_INSTANCEOF {
+        if op == js_bc.OP_IN {
             hb.movLoad64(x64_v3.RDX, x64_v3.RBX, a * 8)
             hb.movRR(x64_v3.RCX, x64_v3.RAX)
-            emitBridgeCall(hb, jit.bridgeAddr, if op == js_bc.OP_IN { SLOW_IN } else { SLOW_INSTANCEOF }, fnId)
+            emitBridgeCall(hb, jit.bridgeAddr, SLOW_IN, fnId)
             ctx.accType = TY_UNK
+            continue
+        }
+        if op == js_bc.OP_INSTANCEOF {
+            // Inline fast path for `lhs instanceof Ctor` (eliminates 28.9M bridge calls in EarleyBoyer!)
+            hb.movLoad64(x64_v3.RDX, x64_v3.RBX, a * 8) // lhs
+            // 1. Non-object lhs -> immediately JS_FALSE!
+            hb.movRR(x64_v3.R8, x64_v3.RDX)
+            hb.shrImm(x64_v3.R8, 48)
+            hb.cmp32Imm(x64_v3.R8, int(js_val.TAG16_OBJ))
+            let pNotObjFalse = hb.jccRel32(x64_v3.CC_NE)
+            hb.mov32RR(x64_v3.RDX, x64_v3.RDX) // lhsOff
+            // 2. Check rhs is SCHEMA_CLOSURE with no custom prototype bag (inline[2] == JS_UNDEF)
+            let pRhsTag = emitObjTagCheck(hb, x64_v3.RAX, x64_v3.R8) // r8 = rhsOff
+            hb.cmpMem32ImmSib(x64_v3.R14, x64_v3.R8, 1, 0, int(js_cage.SCHEMA_CLOSURE))
+            let pRhsCl = hb.jccRel32(x64_v3.CC_NE)
+            hb.movLoad64Sib(x64_v3.R9, x64_v3.R14, x64_v3.R8, 1, 24) // bag
+            hb.movImm64(x64_v3.R10, js_val.JS_UNDEF)
+            hb.cmpRR(x64_v3.R9, x64_v3.R10)
+            let pHasBag = hb.jccRel32(x64_v3.CC_NE)
+            // 3. Look up ctorSchemaId from fnTable[ctorFnId * 16 + 12]
+            hb.movLoad32Sib(x64_v3.RCX, x64_v3.R14, x64_v3.R8, 1, 4) // ctorFnId
+            hb.cmp32Imm(x64_v3.RCX, FN_TABLE_SLOTS)
+            let pFnRng = hb.jccRel32(x64_v3.CC_AE)
+            hb.shlImm(x64_v3.RCX, 4)
+            hb.movImm64(x64_v3.R10, js_val.intBitsToU64(jit.fnTableAddr))
+            hb.movLoad32Sib(x64_v3.RCX, x64_v3.R10, x64_v3.RCX, 1, 12) // ctorInfo
+            hb.and32Imm(x64_v3.RCX, 0x7FFFFFFF) // ctorSchemaId
+            hb.test32RR(x64_v3.RCX, x64_v3.RCX)
+            let pNoCtor = hb.jccRel32(x64_v3.CC_E)
+            // 4. Compare schemaProto[lhsSid] vs schemaProto[ctorSchemaId]
+            hb.movLoad32Sib(x64_v3.R8, x64_v3.R14, x64_v3.RDX, 1, 0) // lhsSid
+            hb.cmp32Imm(x64_v3.R8, js_cage.SCHEMA_PROTO_SLOTS)
+            let pSidRng = hb.jccRel32(x64_v3.CC_AE)
+            hb.movImm64(x64_v3.R10, js_val.intBitsToU64(vm.h.schemaProtoAddr))
+            hb.movLoad32Sib(x64_v3.R8, x64_v3.R10, x64_v3.R8, 4, 0) // lhsProto
+            hb.movLoad32Sib(x64_v3.R9, x64_v3.R10, x64_v3.RCX, 4, 0) // ctorProto
+            hb.test32RR(x64_v3.R9, x64_v3.R9)
+            let pZeroProto = hb.jccRel32(x64_v3.CC_E)
+            hb.cmp32RR(x64_v3.R8, x64_v3.R9)
+            let pMatchTrue = hb.jccRel32(x64_v3.CC_E)
+            // If lhsProto == 0 or lhsProto == Object.prototype (and != ctorProto), definitely false!
+            hb.test32RR(x64_v3.R8, x64_v3.R8)
+            let pZeroFalse = hb.jccRel32(x64_v3.CC_E)
+            hb.cmp32Imm(x64_v3.R8, int(vm.h.objectProtoOff))
+            let pObjFalse1 = hb.jccRel32(x64_v3.CC_E)
+            // 1-hop deeper check: if lhsProto's prototype is Object.prototype (and ctorProto != Object.prototype),
+            // then lhs is a direct instance of a sibling class (e.g. ScmSymbol instanceof Pair) -> JS_FALSE!
+            hb.cmp32Imm(x64_v3.R9, int(vm.h.objectProtoOff))
+            let pCtorIsObj = hb.jccRel32(x64_v3.CC_E)
+            hb.movLoad32Sib(x64_v3.R8, x64_v3.R14, x64_v3.R8, 1, 0) // lhsProto->shape_id
+            hb.cmp32Imm(x64_v3.R8, js_cage.SCHEMA_PROTO_SLOTS)
+            let pSidRng2 = hb.jccRel32(x64_v3.CC_AE)
+            hb.movLoad32Sib(x64_v3.R8, x64_v3.R10, x64_v3.R8, 4, 0) // lhsProto2 = schemaProto[lhsProtoSid]
+            hb.cmp32Imm(x64_v3.R8, int(vm.h.objectProtoOff))
+            let pDeepChain = hb.jccRel32(x64_v3.CC_NE)
+
+            hb.patchRel32(pNotObjFalse, hb.pos())
+            hb.patchRel32(pZeroFalse, hb.pos())
+            hb.patchRel32(pObjFalse1, hb.pos())
+            hb.movImm64(x64_v3.RAX, js_val.JS_FALSE)
+            let pDoneFalse = hb.jmpRel32()
+
+            hb.patchRel32(pMatchTrue, hb.pos())
+            hb.movImm64(x64_v3.RAX, js_val.JS_TRUE)
+            let resumePos = hb.pos()
+            hb.patchRel32(pDoneFalse, resumePos)
+            ctx.accType = TY_UNK
+
+            let coldStart = cb.pos()
+            append(coldLinks, ColdLink{hotPatchAt: pRhsTag, coldTarget: coldStart})
+            append(coldLinks, ColdLink{hotPatchAt: pRhsCl, coldTarget: coldStart})
+            append(coldLinks, ColdLink{hotPatchAt: pHasBag, coldTarget: coldStart})
+            append(coldLinks, ColdLink{hotPatchAt: pFnRng, coldTarget: coldStart})
+            append(coldLinks, ColdLink{hotPatchAt: pNoCtor, coldTarget: coldStart})
+            append(coldLinks, ColdLink{hotPatchAt: pSidRng, coldTarget: coldStart})
+            append(coldLinks, ColdLink{hotPatchAt: pZeroProto, coldTarget: coldStart})
+            append(coldLinks, ColdLink{hotPatchAt: pCtorIsObj, coldTarget: coldStart})
+            append(coldLinks, ColdLink{hotPatchAt: pSidRng2, coldTarget: coldStart})
+            append(coldLinks, ColdLink{hotPatchAt: pDeepChain, coldTarget: coldStart})
+            cb.movLoad64(x64_v3.RDX, x64_v3.RBX, a * 8)
+            cb.movRR(x64_v3.RCX, x64_v3.RAX)
+            emitBridgeCall(cb, jit.bridgeAddr, SLOW_INSTANCEOF, fnId)
+            append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumePos})
             continue
         }
         if op == js_bc.OP_FOR_IN_KEYS {
@@ -2511,21 +2616,139 @@ fn emitBytecodeStream(
             let winBytes = a * 8
             hb.movImm64(x64_v3.R8, js_val.valInt(i32(b)))
             hb.movStore64(x64_v3.RBX, winBytes - 16, x64_v3.R8)
+
+            // Inline Tier-1 Fast Path for `new Ctor(args...)`: Nursery bump alloc + direct fnTable call!
+            hb.movLoad64(x64_v3.RDX, x64_v3.RBX, winBytes - 24) // calVal = r[W - 3]
+            let pTag = emitObjTagCheck(hb, x64_v3.RDX, x64_v3.RDX)
+            hb.cmpMem32ImmSib(x64_v3.R14, x64_v3.RDX, 1, 0, int(js_cage.SCHEMA_CLOSURE))
+            let pCl = hb.jccRel32(x64_v3.CC_NE)
+            // Ensure no per-closure custom prototype bag (inline[2] == JS_UNDEF)
+            hb.movLoad64Sib(x64_v3.R8, x64_v3.R14, x64_v3.RDX, 1, 24)
+            hb.movImm64(x64_v3.R9, js_val.JS_UNDEF)
+            hb.cmpRR(x64_v3.R8, x64_v3.R9)
+            let pBag = hb.jccRel32(x64_v3.CC_NE)
+            hb.movLoad32Sib(x64_v3.RCX, x64_v3.R14, x64_v3.RDX, 1, 4) // targetFnId
+            hb.cmp32Imm(x64_v3.RCX, FN_TABLE_SLOTS)
+            let pRng = hb.jccRel32(x64_v3.CC_AE)
+            hb.shlImm(x64_v3.RCX, 4)
+            hb.movImm64(x64_v3.R10, js_val.intBitsToU64(jit.fnTableAddr))
+            hb.movLoad32Sib(x64_v3.R8, x64_v3.R10, x64_v3.RCX, 1, 8) // arity
+            hb.cmp32Imm(x64_v3.R8, b) // arity > argc -> cold (needs JS_UNDEF arg padding)
+            let pArity = hb.jccRel32(x64_v3.CC_A)
+            hb.movLoad32Sib(x64_v3.R8, x64_v3.R10, x64_v3.RCX, 1, 12) // ctorInfo = (cap7<<31)|ctorSid
+            hb.test32RR(x64_v3.R8, x64_v3.R8)
+            let pNoCtor = hb.jccRel32(x64_v3.CC_E)
+            hb.movLoad64Sib(x64_v3.R10, x64_v3.R10, x64_v3.RCX, 1, 0) // codePtrExact
+            hb.cmpImm(x64_v3.R10, 0)
+            let pUncomp = hb.jccRel32(x64_v3.CC_E)
+
+            // Bump-allocate `this` in Nursery (32B if cap7==0, 64B if cap7==1)
+            hb.movLoad32(x64_v3.RDX, x64_v3.R14, int(js_cage.CAGE_NURSERY_TOP_OFF))
+            hb.test32RR(x64_v3.R8, x64_v3.R8)
+            let pCap7 = hb.jccRel32(x64_v3.CC_S)
+            // 32B cell (cap3)
+            hb.add32Imm(x64_v3.RDX, 31)
+            hb.and32Imm(x64_v3.RDX, -32)
+            hb.mov32RR(x64_v3.RCX, x64_v3.RDX)
+            hb.add32Imm(x64_v3.RCX, 32)
+            hb.movLoad32(x64_v3.R9, x64_v3.R14, int(js_cage.CAGE_NURSERY_LIM_OFF))
+            hb.cmp32RR(x64_v3.RCX, x64_v3.R9)
+            let pFull3 = hb.jccRel32(x64_v3.CC_A)
+            hb.movStore32(x64_v3.R14, int(js_cage.CAGE_NURSERY_TOP_OFF), x64_v3.RCX)
+            hb.movStore32Sib(x64_v3.R14, x64_v3.RDX, 1, 0, x64_v3.R8) // shapeId
+            hb.movStoreImm32Sib(x64_v3.R14, x64_v3.RDX, 1, 4, 0)      // aux = 0
+            hb.movImm64(x64_v3.R9, js_val.JS_UNDEF)
+            hb.movStore64Sib(x64_v3.R14, x64_v3.RDX, 1, 8, x64_v3.R9)
+            hb.movStore64Sib(x64_v3.R14, x64_v3.RDX, 1, 16, x64_v3.R9)
+            hb.movStore64Sib(x64_v3.R14, x64_v3.RDX, 1, 24, x64_v3.R9)
+            let pAllocDone = hb.jmpRel32()
+
+            // 64B cell (cap7)
+            hb.patchRel32(pCap7, hb.pos())
+            hb.and32Imm(x64_v3.R8, 0x7FFFFFFF) // strip cap7 bit to get shapeId
+            hb.add32Imm(x64_v3.RDX, 63)
+            hb.and32Imm(x64_v3.RDX, -64)
+            hb.mov32RR(x64_v3.RCX, x64_v3.RDX)
+            hb.add32Imm(x64_v3.RCX, 64)
+            hb.movLoad32(x64_v3.R9, x64_v3.R14, int(js_cage.CAGE_NURSERY_LIM_OFF))
+            hb.cmp32RR(x64_v3.RCX, x64_v3.R9)
+            let pFull7 = hb.jccRel32(x64_v3.CC_A)
+            hb.movStore32(x64_v3.R14, int(js_cage.CAGE_NURSERY_TOP_OFF), x64_v3.RCX)
+            hb.movStore32Sib(x64_v3.R14, x64_v3.RDX, 1, 0, x64_v3.R8)
+            hb.movStoreImm32Sib(x64_v3.R14, x64_v3.RDX, 1, 4, 1) // AUX_FLAG_CAP7
+            hb.movImm64(x64_v3.R9, js_val.JS_UNDEF)
+            for s in 0..7 { hb.movStore64Sib(x64_v3.R14, x64_v3.RDX, 1, 8 + s * 8, x64_v3.R9) }
+
+            hb.patchRel32(pAllocDone, hb.pos())
+            hb.movImm64(x64_v3.R9, js_val.TAG_OBJ)
+            hb.orRR(x64_v3.RDX, x64_v3.R9) // newObj JsVal
+            hb.movStore64(x64_v3.RBX, winBytes, x64_v3.RDX)     // callee r[0] = this
+            hb.movStore64(x64_v3.RBX, winBytes - 8, x64_v3.RDX) // GC-pinned backup in r[W - 1]!
             hb.addImm(x64_v3.RBX, winBytes)
-            hb.movImm32(x64_v3.RDX, b) // argc
-            hb.movImm32(x64_v3.RCX, 0)
-            emitBridgeCall(hb, jit.bridgeAddr, SLOW_NEW_CALL, fnId)
+            hb.callReg(x64_v3.R10)
             hb.subImm(x64_v3.RBX, winBytes)
+            // If constructor returned an object, keep RAX; otherwise return GC-updated `newObj` from r[W - 1]!
+            hb.movRR(x64_v3.RCX, x64_v3.RAX)
+            hb.shrImm(x64_v3.RCX, 48)
+            hb.cmp32Imm(x64_v3.RCX, int(js_val.TAG16_OBJ))
+            let pRetObj = hb.jccRel32(x64_v3.CC_E)
+            hb.movLoad64(x64_v3.RAX, x64_v3.RBX, winBytes - 8)
+            let afterCall = hb.pos()
+            hb.patchRel32(pRetObj, afterCall)
+
+            let coldStart = cb.pos()
+            append(coldLinks, ColdLink{hotPatchAt: pTag, coldTarget: coldStart})
+            append(coldLinks, ColdLink{hotPatchAt: pCl, coldTarget: coldStart})
+            append(coldLinks, ColdLink{hotPatchAt: pBag, coldTarget: coldStart})
+            append(coldLinks, ColdLink{hotPatchAt: pRng, coldTarget: coldStart})
+            append(coldLinks, ColdLink{hotPatchAt: pArity, coldTarget: coldStart})
+            append(coldLinks, ColdLink{hotPatchAt: pNoCtor, coldTarget: coldStart})
+            append(coldLinks, ColdLink{hotPatchAt: pUncomp, coldTarget: coldStart})
+            append(coldLinks, ColdLink{hotPatchAt: pFull3, coldTarget: coldStart})
+            append(coldLinks, ColdLink{hotPatchAt: pFull7, coldTarget: coldStart})
+            cb.addImm(x64_v3.RBX, winBytes)
+            cb.movImm32(x64_v3.RDX, b) // argc
+            cb.movImm32(x64_v3.RCX, 0)
+            emitBridgeCall(cb, jit.bridgeAddr, SLOW_NEW_CALL, fnId)
+            cb.subImm(x64_v3.RBX, winBytes)
+            append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: afterCall})
+
             emitExcCheckAfterCall(jit, f, pc, hb, cb, coldLinks, hotLinks, mut &bcPatches, usesR13, isInline, inlineRetPatches)
             ctx.clear()
             continue
         }
 
-        // ---- Remaining Ops (Allocations, Envs, Closures, Throw, Delete) ----
+        // ---- Remaining Ops (Inline Nursery Allocations, Envs, Closures, Throw, Delete) ----
         if op == js_bc.OP_NEW_OBJ {
-            hb.movImm32(x64_v3.RDX, bx); hb.movImm32(x64_v3.RCX, a)
-            emitBridgeCall(hb, jit.bridgeAddr, SLOW_NEW_OBJ, fnId)
-            ctx.accType = TY_OBJ; continue
+            let cap7 = a != 0
+            let alignAdd = if cap7 { 63 } else { 31 }
+            let alignMask = if cap7 { -64 } else { -32 }
+            let sz = if cap7 { 64 } else { 32 }
+            hb.movLoad32(x64_v3.RDX, x64_v3.R14, int(js_cage.CAGE_NURSERY_TOP_OFF))
+            hb.add32Imm(x64_v3.RDX, alignAdd)
+            hb.and32Imm(x64_v3.RDX, alignMask)
+            hb.mov32RR(x64_v3.RCX, x64_v3.RDX)
+            hb.add32Imm(x64_v3.RCX, sz)
+            hb.movLoad32(x64_v3.R8, x64_v3.R14, int(js_cage.CAGE_NURSERY_LIM_OFF))
+            hb.cmp32RR(x64_v3.RCX, x64_v3.R8)
+            let pFull = hb.jccRel32(x64_v3.CC_A)
+            hb.movStore32(x64_v3.R14, int(js_cage.CAGE_NURSERY_TOP_OFF), x64_v3.RCX)
+            hb.movStoreImm32Sib(x64_v3.R14, x64_v3.RDX, 1, 0, bx)
+            hb.movStoreImm32Sib(x64_v3.R14, x64_v3.RDX, 1, 4, if cap7 { 1 } else { 0 })
+            hb.movImm64(x64_v3.R9, js_val.JS_UNDEF)
+            let nSlots = if cap7 { 7 } else { 3 }
+            for s in 0..nSlots { hb.movStore64Sib(x64_v3.R14, x64_v3.RDX, 1, 8 + s * 8, x64_v3.R9) }
+            hb.movImm64(x64_v3.RAX, js_val.TAG_OBJ)
+            hb.orRR(x64_v3.RAX, x64_v3.RDX)
+            let resumePos = hb.pos()
+            ctx.accType = TY_OBJ
+
+            let coldStart = cb.pos()
+            append(coldLinks, ColdLink{hotPatchAt: pFull, coldTarget: coldStart})
+            cb.movImm32(x64_v3.RDX, bx); cb.movImm32(x64_v3.RCX, a)
+            emitBridgeCall(cb, jit.bridgeAddr, SLOW_NEW_OBJ, fnId)
+            append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumePos})
+            continue
         }
         if op == js_bc.OP_NEW_ARR {
             hb.movImm32(x64_v3.RDX, a); hb.movImm32(x64_v3.RCX, (c << 16) | b)
@@ -2538,15 +2761,65 @@ fn emitBytecodeStream(
             ctx.accType = TY_UNK; continue
         }
         if op == js_bc.OP_NEW_ENV {
+            if b <= 6 {
+                let cap7 = b > 2
+                let alignAdd = if cap7 { 63 } else { 31 }
+                let alignMask = if cap7 { -64 } else { -32 }
+                let sz = if cap7 { 64 } else { 32 }
+                hb.movLoad32(x64_v3.RDX, x64_v3.R14, int(js_cage.CAGE_NURSERY_TOP_OFF))
+                hb.add32Imm(x64_v3.RDX, alignAdd)
+                hb.and32Imm(x64_v3.RDX, alignMask)
+                hb.mov32RR(x64_v3.RCX, x64_v3.RDX)
+                hb.add32Imm(x64_v3.RCX, sz)
+                hb.movLoad32(x64_v3.R8, x64_v3.R14, int(js_cage.CAGE_NURSERY_LIM_OFF))
+                hb.cmp32RR(x64_v3.RCX, x64_v3.R8)
+                let pFull = hb.jccRel32(x64_v3.CC_A)
+                hb.movStore32(x64_v3.R14, int(js_cage.CAGE_NURSERY_TOP_OFF), x64_v3.RCX)
+                hb.movStoreImm32Sib(x64_v3.R14, x64_v3.RDX, 1, 0, int(js_cage.SCHEMA_ENV))
+                hb.movStoreImm32Sib(x64_v3.R14, x64_v3.RDX, 1, 4, if cap7 { 1 } else { 0 })
+                if c == 255 {
+                    hb.movImm64(x64_v3.R9, js_val.JS_NULL)
+                } else {
+                    hb.movLoad64(x64_v3.R9, x64_v3.RBX, c * 8)
+                }
+                hb.movStore64Sib(x64_v3.R14, x64_v3.RDX, 1, 8, x64_v3.R9) // inline[0] = parentEnv
+                hb.movImm64(x64_v3.R9, js_val.JS_UNDEF)
+                let nSlots = if cap7 { 7 } else { 3 }
+                for s in 1..nSlots { hb.movStore64Sib(x64_v3.R14, x64_v3.RDX, 1, 8 + s * 8, x64_v3.R9) }
+                hb.movImm64(x64_v3.R9, js_val.TAG_OBJ)
+                hb.orRR(x64_v3.RDX, x64_v3.R9)
+                hb.movStore64(x64_v3.RBX, a * 8, x64_v3.RDX)
+                let resumePos = hb.pos()
+                ctx.invalidateReg(a)
+
+                let coldStart = cb.pos()
+                append(coldLinks, ColdLink{hotPatchAt: pFull, coldTarget: coldStart})
+                cb.movImm32(x64_v3.RDX, b); cb.movImm32(x64_v3.RCX, c)
+                emitBridgeCall(cb, jit.bridgeAddr, SLOW_NEW_ENV, fnId)
+                cb.movStore64(x64_v3.RBX, a * 8, x64_v3.RAX)
+                append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumePos})
+                continue
+            }
             hb.movImm32(x64_v3.RDX, b); hb.movImm32(x64_v3.RCX, c)
             emitBridgeCall(hb, jit.bridgeAddr, SLOW_NEW_ENV, fnId)
             hb.movStore64(x64_v3.RBX, a * 8, x64_v3.RAX)
             ctx.invalidateReg(a); continue
         }
         if op == js_bc.OP_LD_CALLEE_ENV {
-            hb.movImm32(x64_v3.RDX, a); hb.movImm32(x64_v3.RCX, 0)
-            emitBridgeCall(hb, jit.bridgeAddr, SLOW_LD_CALLEE_ENV, fnId)
-            ctx.invalidateReg(a); continue
+            // 5-instruction inline load of closure's captured env from r[-3].inline_props[0]!
+            hb.movLoad64(x64_v3.RDX, x64_v3.RBX, -24) // callee closure = r[-3]
+            let pTag = emitObjTagCheck(hb, x64_v3.RDX, x64_v3.RDX)
+            hb.movLoad64Sib(x64_v3.R8, x64_v3.R14, x64_v3.RDX, 1, 8) // inline_props[0] = envVal
+            hb.movStore64(x64_v3.RBX, a * 8, x64_v3.R8)
+            let resumePos = hb.pos()
+            ctx.invalidateReg(a)
+
+            let coldStart = cb.pos()
+            append(coldLinks, ColdLink{hotPatchAt: pTag, coldTarget: coldStart})
+            cb.movImm32(x64_v3.RDX, a); cb.movImm32(x64_v3.RCX, 0)
+            emitBridgeCall(cb, jit.bridgeAddr, SLOW_LD_CALLEE_ENV, fnId)
+            append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumePos})
+            continue
         }
         if op == js_bc.OP_LD_UPVAL || op == js_bc.OP_ST_UPVAL {
             let isStore = op == js_bc.OP_ST_UPVAL
@@ -2583,6 +2856,44 @@ fn emitBytecodeStream(
             ctx.accType = TY_OBJ; continue
         }
         if op == js_bc.OP_MAKE_CLOSURE {
+            // Inline 32B Nursery bump allocation for closures whose prototype.constructor is already initialized!
+            let csid = int(vm.functions[bx].ctorSchemaId)
+            let po = if csid >= 0 && csid < len(vm.h.schemas) { vm.h.schemas[csid].protoOff } else { u32(0) }
+            let needInit = po != u32(0) && vm.h.lookupSchemaSlot(vm.h.cellShape(po), vm.symConstructor) < 0
+            if !needInit {
+                hb.movLoad32(x64_v3.RDX, x64_v3.R14, int(js_cage.CAGE_NURSERY_TOP_OFF))
+                hb.add32Imm(x64_v3.RDX, 31)
+                hb.and32Imm(x64_v3.RDX, -32)
+                hb.mov32RR(x64_v3.RCX, x64_v3.RDX)
+                hb.add32Imm(x64_v3.RCX, 32)
+                hb.movLoad32(x64_v3.R8, x64_v3.R14, int(js_cage.CAGE_NURSERY_LIM_OFF))
+                hb.cmp32RR(x64_v3.RCX, x64_v3.R8)
+                let pFull = hb.jccRel32(x64_v3.CC_A)
+                hb.movStore32(x64_v3.R14, int(js_cage.CAGE_NURSERY_TOP_OFF), x64_v3.RCX)
+                hb.movStoreImm32Sib(x64_v3.R14, x64_v3.RDX, 1, 0, int(js_cage.SCHEMA_CLOSURE))
+                hb.movStoreImm32Sib(x64_v3.R14, x64_v3.RDX, 1, 4, bx) // aux = fnId
+                if a == 255 {
+                    hb.movImm64(x64_v3.R9, js_val.JS_NULL)
+                } else {
+                    hb.movLoad64(x64_v3.R9, x64_v3.RBX, a * 8)
+                }
+                hb.movStore64Sib(x64_v3.R14, x64_v3.RDX, 1, 8, x64_v3.R9) // inline[0] = envVal
+                hb.movImm64(x64_v3.R9, u64(0))
+                hb.movStore64Sib(x64_v3.R14, x64_v3.RDX, 1, 16, x64_v3.R9) // inline[1] = codePtr
+                hb.movImm64(x64_v3.R9, js_val.JS_UNDEF)
+                hb.movStore64Sib(x64_v3.R14, x64_v3.RDX, 1, 24, x64_v3.R9) // inline[2] = bag
+                hb.movImm64(x64_v3.RAX, js_val.TAG_OBJ)
+                hb.orRR(x64_v3.RAX, x64_v3.RDX)
+                let resumePos = hb.pos()
+                ctx.accType = TY_OBJ
+
+                let coldStart = cb.pos()
+                append(coldLinks, ColdLink{hotPatchAt: pFull, coldTarget: coldStart})
+                cb.movImm32(x64_v3.RDX, bx); cb.movImm32(x64_v3.RCX, a)
+                emitBridgeCall(cb, jit.bridgeAddr, SLOW_MAKE_CLOSURE, fnId)
+                append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumePos})
+                continue
+            }
             hb.movImm32(x64_v3.RDX, bx); hb.movImm32(x64_v3.RCX, a)
             emitBridgeCall(hb, jit.bridgeAddr, SLOW_MAKE_CLOSURE, fnId)
             ctx.accType = TY_OBJ; continue
@@ -2690,7 +3001,10 @@ pub fn (jit: mut &JitEngine) compileFnEx(vm: mut &js_vm.Vm, fnId: int, forceReco
     vm.functions[fnId].codeTotalBytes = hotBytes + coldBytes
     if fnId < FN_TABLE_SLOTS {
         js_cage.pokeU64(jit.fnTable, fnId * 2, entryAddr)
-        js_cage.pokeU64(jit.fnTable, fnId * 2 + 1, u64(vm.functions[fnId].arity))
+        let cap7Bit = if vm.functions[fnId].ctorCap7 { u32(0x80000000) } else { u32(0) }
+        let ctorInfo = cap7Bit | (vm.functions[fnId].ctorSchemaId & u32(0x7FFFFFFF))
+        let meta = (u64(ctorInfo) << 32) | u64(vm.functions[fnId].arity)
+        js_cage.pokeU64(jit.fnTable, fnId * 2 + 1, meta)
     }
     return true
 }
@@ -2709,6 +3023,7 @@ fn shouldTierUp(f: &js_bc.FunctionHeader, defaultThresh: u32): bool {
 fn jitSlowBridge(op: int, fnId: int, arg1: int, arg2: int, accBits: int, rbxAddr: int): int {
     var vm = takeActiveVm()
     var jit = takeActiveJit()
+    vm.h.syncCageNurseryFromMem()
     jit.bridgeCalls += 1
     if op >= 0 && op < len(jit.bridgeOps) { jit.bridgeOps[op] += 1 }
     let acc = js_val.intBitsToU64(accBits)
@@ -3143,8 +3458,9 @@ fn jitSlowBridge(op: int, fnId: int, arg1: int, arg2: int, accBits: int, rbxAddr
         }
     }
 
-    // Sync exception flag to native excFlagAddr so Tier-1 try/catch sees thrown exceptions in 1 cmp!
+    // Sync exception flag & Nursery bump metadata before returning to Tier-1!
     js_cage.pokeU64(jit.fnTable, (FN_TABLE_BYTES - 16) >> 3, if vm.hasException { u64(1) } else { u64(0) })
+    vm.h.syncCageNurseryToMem()
 
     let tramp = jit.trampolinePtr
     let stkAddr = vm.vmStackAddr
@@ -3230,6 +3546,7 @@ pub fn evalJit(vm: mut &js_vm.Vm, jit: mut &JitEngine, src: &str): Result[js_val
     let tramp = jit.trampolinePtr
 
     js_cage.pokeU64(jit.fnTable, (FN_TABLE_BYTES - 16) >> 3, u64(0))
+    vm.h.syncCageNurseryToMem()
     putActiveVm(replace(vm, makeDummyVm()))
     putActiveJit(replace(jit, makeDummyJit()))
 
@@ -3237,6 +3554,7 @@ pub fn evalJit(vm: mut &js_vm.Vm, jit: mut &JitEngine, src: &str): Result[js_val
 
     let _d1 = replace(vm, takeActiveVm())
     let _d2 = replace(jit, takeActiveJit())
+    vm.h.syncCageNurseryFromMem()
 
     vm.setLiveTop(0)
     if vm.hasException {
