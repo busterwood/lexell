@@ -127,6 +127,7 @@ type HotLink = value record {
 
 type TypeCtx = record {
     accType: byte
+    accReg: int         // -1 if RAX does not mirror a local reg; else local reg index
     regType: []byte     // 16 slots
     regShape: []u32     // 16 slots
     cachedObjReg: int   // -1 if r12 does not hold a valid cage offset; else 0..15
@@ -513,6 +514,7 @@ pub fn (jit: mut &JitEngine) destroy() {
 fn newTypeCtx(): TypeCtx {
     return TypeCtx{
         accType: TY_UNK,
+        accReg: -1,
         regType: array(16, TY_UNK),
         regShape: array(16, js_val.NO_SHAPE),
         cachedObjReg: -1
@@ -521,6 +523,7 @@ fn newTypeCtx(): TypeCtx {
 
 fn (t: mut &TypeCtx) clear() {
     t.accType = TY_UNK
+    t.accReg = -1
     t.cachedObjReg = -1
     for i in 0..16 {
         t.regType[i] = TY_UNK
@@ -533,6 +536,7 @@ fn (t: mut &TypeCtx) invalidateReg(r: int) {
         t.regType[r] = TY_UNK
         t.regShape[r] = js_val.NO_SHAPE
     }
+    if t.accReg == r { t.accReg = -1 }
     if t.cachedObjReg == r { t.cachedObjReg = -1 }
 }
 
@@ -1181,8 +1185,14 @@ fn emitBytecodeStream(
     var coldBcPatches: []PatchRef = withCapacity(16)
     var ctx = newTypeCtx()
     var wideA = 0; var wideB = 0; var wideC = 0; var wideBx = 0
+    var skipNext = false
 
     for pc in 0..codeLen {
+        if skipNext {
+            skipNext = false
+            pcToHot[pc] = hb.pos()
+            continue
+        }
         if isTarget[pc] {
             ctx.clear()
             if isLoopHeader[pc] { hb.align(16, 0x90) }
@@ -1203,12 +1213,18 @@ fn emitBytecodeStream(
         let bx = wideBx | js_bc.immBx(w)
         let sbx = js_bc.immSBx(w)
         wideA = 0; wideB = 0; wideC = 0; wideBx = 0
+        if op != js_bc.OP_NOP && op != js_bc.OP_LDAR && op != js_bc.OP_STAR && op != js_bc.OP_MOV {
+            ctx.accReg = -1
+        }
 
         // ---- Data Moves ----
         if op == js_bc.OP_NOP { continue }
         if op == js_bc.OP_LDAR {
-            hb.movLoad64(x64_v3.RAX, x64_v3.RBX, a * 8)
-            ctx.accType = if a < 16 { ctx.regType[a] } else { TY_UNK }
+            if ctx.accReg != a {
+                hb.movLoad64(x64_v3.RAX, x64_v3.RBX, a * 8)
+                ctx.accType = if a < 16 { ctx.regType[a] } else { TY_UNK }
+                ctx.accReg = a
+            }
             continue
         }
         if op == js_bc.OP_STAR {
@@ -1217,6 +1233,7 @@ fn emitBytecodeStream(
                 ctx.regType[a] = ctx.accType
                 ctx.regShape[a] = js_val.NO_SHAPE
             }
+            ctx.accReg = a
             if ctx.cachedObjReg == a { ctx.cachedObjReg = -1 }
             continue
         }
@@ -1227,11 +1244,240 @@ fn emitBytecodeStream(
                 ctx.regType[a] = if b < 16 { ctx.regType[b] } else { TY_UNK }
                 ctx.regShape[a] = if b < 16 { ctx.regShape[b] } else { js_val.NO_SHAPE }
             }
+            if ctx.accReg == a { ctx.accReg = -1 }
             if ctx.cachedObjReg == a { ctx.cachedObjReg = -1 }
             continue
         }
-        if op == js_bc.OP_LDA_SMI {
-            hb.movImm64(x64_v3.RAX, js_val.valInt(i32(sbx)))
+        if op == js_bc.OP_LDA_SMI || (op == js_bc.OP_LDA_CONST && js_val.isInt(f.consts[bx])) {
+            let imm = if op == js_bc.OP_LDA_SMI { sbx } else { int(js_val.asInt(f.consts[bx])) }
+            // 2-Instruction Immediate Superinstruction Fusion (eliminates movabs + variable cl shifts + 150B eq-branches!)
+            if pc + 1 < codeLen && !isTarget[pc + 1] {
+                let w2 = f.code[pc + 1]
+                let op2 = js_bc.opOf(w2)
+                if op2 != js_bc.OP_WIDE {
+                    let a2 = js_bc.regA(w2)
+                    let sbx2 = js_bc.immSBx(w2)
+                    if op2 == js_bc.OP_BIT_AND || op2 == js_bc.OP_BIT_OR || op2 == js_bc.OP_BIT_XOR ||
+                       op2 == js_bc.OP_SHL_R || op2 == js_bc.OP_SHR_R || op2 == js_bc.OP_USHR_R {
+                        if op2 == js_bc.OP_BIT_OR && imm == 0 {
+                            // Ultra-fast asm.js `x | 0` coercion!
+                            hb.movLoad64(x64_v3.RAX, x64_v3.RBX, a2 * 8)
+                            if ctx.isRegInt(a2) {
+                                ctx.accType = TY_INT
+                                ctx.accReg = a2
+                                skipNext = true
+                                continue
+                            }
+                            let pTag = emitIntTagCheck(hb, x64_v3.RAX)
+                            let resumePos = hb.pos()
+                            ctx.accType = TY_INT
+                            let coldStart = cb.pos()
+                            append(coldLinks, ColdLink{hotPatchAt: pTag, coldTarget: coldStart})
+                            let pF = emitUnboxNumToXmm(cb, x64_v3.RAX, 0, x64_v3.R8)
+                            cb.cvttsd2siR32Xmm(x64_v3.RCX, 0)
+                            cb.cmp32Imm(x64_v3.RCX, -2147483648)
+                            let pOor = cb.jccRel32(x64_v3.CC_E)
+                            cb.mov32RR(x64_v3.RAX, x64_v3.RCX)
+                            cb.orRR(x64_v3.RAX, x64_v3.R15)
+                            append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumePos})
+                            let bAt = cb.pos()
+                            cb.patchRel32(pF, bAt)
+                            cb.patchRel32(pOor, bAt)
+                            cb.movRR(x64_v3.RDX, x64_v3.RAX)
+                            cb.movImm64(x64_v3.RCX, js_val.valInt(i32(0)))
+                            emitBridgeCall(cb, jit.bridgeAddr, SLOW_BIT_OR, fnId)
+                            append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumePos})
+                            skipNext = true
+                            continue
+                        }
+                        hb.movLoad64(x64_v3.RDX, x64_v3.RBX, a2 * 8)
+                        var pTag = -1
+                        if !ctx.isRegInt(a2) { pTag = emitIntTagCheck(hb, x64_v3.RDX) }
+                        hb.mov32RR(x64_v3.RAX, x64_v3.RDX)
+                        let sh = imm & 31
+                        if op2 == js_bc.OP_BIT_AND { hb.and32Imm(x64_v3.RAX, imm) }
+                        else if op2 == js_bc.OP_BIT_OR { if imm != 0 { hb.or32Imm(x64_v3.RAX, imm) } }
+                        else if op2 == js_bc.OP_BIT_XOR { hb.xor32Imm(x64_v3.RAX, imm) }
+                        else if op2 == js_bc.OP_SHL_R { if sh != 0 { hb.shl32Imm(x64_v3.RAX, sh) } }
+                        else if op2 == js_bc.OP_SHR_R { if sh != 0 { hb.sar32Imm(x64_v3.RAX, sh) } }
+                        else {
+                            if sh != 0 { hb.shr32Imm(x64_v3.RAX, sh) }
+                            hb.test32RR(x64_v3.RAX, x64_v3.RAX)
+                            let pBig = hb.jccRel32(x64_v3.CC_S)
+                            hb.orRR(x64_v3.RAX, x64_v3.R15)
+                            let pDone = hb.jmpRel32()
+                            hb.patchRel32(pBig, hb.pos())
+                            hb.cvtsi2sdXmmR64(0, x64_v3.RAX)
+                            hb.movqR64Xmm(x64_v3.RAX, 0)
+                            hb.patchRel32(pDone, hb.pos())
+                        }
+                        if op2 != js_bc.OP_USHR_R { hb.orRR(x64_v3.RAX, x64_v3.R15) }
+                        let resumePos = hb.pos()
+                        ctx.accType = if op2 == js_bc.OP_USHR_R { TY_UNK } else { TY_INT }
+                        if pTag >= 0 {
+                            let slowOp = if op2 == js_bc.OP_BIT_AND { SLOW_BIT_AND } else if op2 == js_bc.OP_BIT_OR { SLOW_BIT_OR }
+                                         else if op2 == js_bc.OP_BIT_XOR { SLOW_BIT_XOR } else if op2 == js_bc.OP_SHL_R { SLOW_SHL }
+                                         else if op2 == js_bc.OP_SHR_R { SLOW_SHR } else { SLOW_USHR }
+                            let coldStart = cb.pos()
+                            append(coldLinks, ColdLink{hotPatchAt: pTag, coldTarget: coldStart})
+                            let pF = emitUnboxNumToXmm(cb, x64_v3.RDX, 0, x64_v3.R8)
+                            cb.cvttsd2siR32Xmm(x64_v3.RAX, 0)
+                            cb.cmp32Imm(x64_v3.RAX, -2147483648)
+                            let pOor = cb.jccRel32(x64_v3.CC_E)
+                            if op2 == js_bc.OP_BIT_AND { cb.and32Imm(x64_v3.RAX, imm); cb.orRR(x64_v3.RAX, x64_v3.R15) }
+                            else if op2 == js_bc.OP_BIT_OR { if imm != 0 { cb.or32Imm(x64_v3.RAX, imm) }; cb.orRR(x64_v3.RAX, x64_v3.R15) }
+                            else if op2 == js_bc.OP_BIT_XOR { cb.xor32Imm(x64_v3.RAX, imm); cb.orRR(x64_v3.RAX, x64_v3.R15) }
+                            else if op2 == js_bc.OP_SHL_R { if sh != 0 { cb.shl32Imm(x64_v3.RAX, sh) }; cb.orRR(x64_v3.RAX, x64_v3.R15) }
+                            else if op2 == js_bc.OP_SHR_R { if sh != 0 { cb.sar32Imm(x64_v3.RAX, sh) }; cb.orRR(x64_v3.RAX, x64_v3.R15) }
+                            else {
+                                if sh != 0 { cb.shr32Imm(x64_v3.RAX, sh) }
+                                cb.test32RR(x64_v3.RAX, x64_v3.RAX)
+                                let pBigC = cb.jccRel32(x64_v3.CC_S)
+                                cb.orRR(x64_v3.RAX, x64_v3.R15)
+                                append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumePos})
+                                cb.patchRel32(pBigC, cb.pos())
+                                cb.cvtsi2sdXmmR64(0, x64_v3.RAX)
+                                cb.movqR64Xmm(x64_v3.RAX, 0)
+                            }
+                            append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumePos})
+                            let bAt = cb.pos()
+                            cb.patchRel32(pF, bAt)
+                            cb.patchRel32(pOor, bAt)
+                            cb.movImm64(x64_v3.RCX, js_val.valInt(i32(imm)))
+                            emitBridgeCall(cb, jit.bridgeAddr, slowOp, fnId)
+                            append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumePos})
+                        }
+                        skipNext = true
+                        continue
+                    }
+                    if op2 == js_bc.OP_ADD_R || op2 == js_bc.OP_SUB_R {
+                        let isAdd = op2 == js_bc.OP_ADD_R
+                        hb.movLoad64(x64_v3.RDX, x64_v3.RBX, a2 * 8)
+                        var pTag = -1
+                        if !ctx.isRegInt(a2) { pTag = emitIntTagCheck(hb, x64_v3.RDX) }
+                        hb.mov32RR(x64_v3.RAX, x64_v3.RDX)
+                        if isAdd { hb.add32Imm(x64_v3.RAX, imm) } else { hb.sub32Imm(x64_v3.RAX, imm) }
+                        let pOv = hb.jccRel32(x64_v3.CC_O)
+                        hb.orRR(x64_v3.RAX, x64_v3.R15)
+                        let resumePos = hb.pos()
+                        ctx.accType = TY_UNK
+                        let coldStart = cb.pos()
+                        if pTag >= 0 { append(coldLinks, ColdLink{hotPatchAt: pTag, coldTarget: coldStart}) }
+                        append(coldLinks, ColdLink{hotPatchAt: pOv, coldTarget: coldStart})
+                        let pF = emitUnboxNumToXmm(cb, x64_v3.RDX, 0, x64_v3.R8)
+                        cb.movImm32(x64_v3.R8, imm)
+                        cb.cvtsi2sdXmmR32(1, x64_v3.R8)
+                        if isAdd { cb.addsd(0, 1) } else { cb.subsd(0, 1) }
+                        emitBoxXmm0ToRax(cb)
+                        append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumePos})
+                        cb.patchRel32(pF, cb.pos())
+                        cb.movImm64(x64_v3.RCX, js_val.valInt(i32(imm)))
+                        emitBridgeCall(cb, jit.bridgeAddr, if isAdd { SLOW_ADD } else { SLOW_SUB }, fnId)
+                        append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumePos})
+                        skipNext = true
+                        continue
+                    }
+                    if op2 == js_bc.OP_JMP_LT_R || op2 == js_bc.OP_JMP_LE_R || op2 == js_bc.OP_JMP_GT_R || op2 == js_bc.OP_JMP_GE_R {
+                        let tgt = pc + 2 + sbx2
+                        hb.movLoad64(x64_v3.RDX, x64_v3.RBX, a2 * 8)
+                        var pCold = -1
+                        if !ctx.isRegInt(a2) { pCold = emitIntTagCheck(hb, x64_v3.RDX) }
+                        hb.cmp32Imm(x64_v3.RDX, imm)
+                        var failCc = x64_v3.CC_GE
+                        if op2 == js_bc.OP_JMP_LT_R { failCc = x64_v3.CC_GE }
+                        else if op2 == js_bc.OP_JMP_LE_R { failCc = x64_v3.CC_G }
+                        else if op2 == js_bc.OP_JMP_GT_R { failCc = x64_v3.CC_LE }
+                        else { failCc = x64_v3.CC_L }
+                        append(mut &bcPatches, PatchRef{at: hb.jccRel32(failCc), targetPc: tgt})
+                        if pCold >= 0 {
+                            let resumePos = hb.pos()
+                            let coldStart = cb.pos()
+                            append(coldLinks, ColdLink{hotPatchAt: pCold, coldTarget: coldStart})
+                            let pF = emitUnboxNumToXmm(cb, x64_v3.RDX, 0, x64_v3.R8)
+                            cb.movImm32(x64_v3.R8, imm)
+                            cb.cvtsi2sdXmmR32(1, x64_v3.R8)
+                            if op2 == js_bc.OP_JMP_LT_R || op2 == js_bc.OP_JMP_LE_R {
+                                cb.ucomisd(1, 0)
+                                let fTrue = cb.jccRel32(if op2 == js_bc.OP_JMP_LT_R { x64_v3.CC_A } else { x64_v3.CC_AE })
+                                append(mut &coldBcPatches, PatchRef{at: cb.jmpRel32(), targetPc: tgt})
+                                cb.patchRel32(fTrue, cb.pos())
+                                append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumePos})
+                            } else {
+                                cb.ucomisd(0, 1)
+                                let fTrue = cb.jccRel32(if op2 == js_bc.OP_JMP_GT_R { x64_v3.CC_A } else { x64_v3.CC_AE })
+                                append(mut &coldBcPatches, PatchRef{at: cb.jmpRel32(), targetPc: tgt})
+                                cb.patchRel32(fTrue, cb.pos())
+                                append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumePos})
+                            }
+                            cb.patchRel32(pF, cb.pos())
+                            if op2 == js_bc.OP_JMP_LT_R || op2 == js_bc.OP_JMP_LE_R {
+                                cb.movImm64(x64_v3.RCX, js_val.valInt(i32(imm)))
+                                emitBridgeCall(cb, jit.bridgeAddr, if op2 == js_bc.OP_JMP_LT_R { SLOW_LT } else { SLOW_LE }, fnId)
+                            } else {
+                                cb.movRR(x64_v3.RCX, x64_v3.RDX)
+                                cb.movImm64(x64_v3.RDX, js_val.valInt(i32(imm)))
+                                emitBridgeCall(cb, jit.bridgeAddr, if op2 == js_bc.OP_JMP_GT_R { SLOW_LT } else { SLOW_LE }, fnId)
+                            }
+                            cb.movImm64(x64_v3.RCX, js_val.JS_TRUE)
+                            cb.cmpRR(x64_v3.RAX, x64_v3.RCX)
+                            let cTrue = cb.jccRel32(x64_v3.CC_E)
+                            append(mut &coldBcPatches, PatchRef{at: cb.jmpRel32(), targetPc: tgt})
+                            cb.patchRel32(cTrue, cb.pos())
+                            append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumePos})
+                        }
+                        ctx.accType = TY_UNK
+                        skipNext = true
+                        continue
+                    }
+                    if op2 == js_bc.OP_JMP_EQ_R || op2 == js_bc.OP_JMP_NE_R {
+                        let tgt = pc + 2 + sbx2
+                        let isEq = op2 == js_bc.OP_JMP_EQ_R
+                        hb.movLoad64(x64_v3.RDX, x64_v3.RBX, a2 * 8)
+                        var pCold = -1
+                        if !ctx.isRegInt(a2) { pCold = emitIntTagCheck(hb, x64_v3.RDX) }
+                        hb.cmp32Imm(x64_v3.RDX, imm)
+                        append(mut &bcPatches, PatchRef{at: hb.jccRel32(if isEq { x64_v3.CC_NE } else { x64_v3.CC_E }), targetPc: tgt})
+                        if pCold >= 0 {
+                            let resumePos = hb.pos()
+                            let coldStart = cb.pos()
+                            append(coldLinks, ColdLink{hotPatchAt: pCold, coldTarget: coldStart})
+                            let pF = emitUnboxNumToXmm(cb, x64_v3.RDX, 0, x64_v3.R8)
+                            cb.movImm32(x64_v3.R8, imm)
+                            cb.cvtsi2sdXmmR32(1, x64_v3.R8)
+                            cb.ucomisd(0, 1)
+                            let pEqF = cb.jccRel32(x64_v3.CC_E)
+                            if isEq {
+                                append(mut &coldBcPatches, PatchRef{at: cb.jmpRel32(), targetPc: tgt})
+                                cb.patchRel32(pEqF, cb.pos())
+                                append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumePos})
+                            } else {
+                                append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumePos})
+                                cb.patchRel32(pEqF, cb.pos())
+                                append(mut &coldBcPatches, PatchRef{at: cb.jmpRel32(), targetPc: tgt})
+                            }
+                            cb.patchRel32(pF, cb.pos())
+                            cb.movImm64(x64_v3.RCX, js_val.valInt(i32(imm)))
+                            emitBridgeCall(cb, jit.bridgeAddr, SLOW_EQ_LOOSE, fnId)
+                            cb.movImm64(x64_v3.RCX, js_val.JS_TRUE)
+                            cb.cmpRR(x64_v3.RAX, x64_v3.RCX)
+                            let cEq = cb.jccRel32(x64_v3.CC_E)
+                            if isEq {
+                                append(mut &coldBcPatches, PatchRef{at: cb.jmpRel32(), targetPc: tgt})
+                                cb.patchRel32(cEq, cb.pos())
+                                append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumePos})
+                            } else {
+                                append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumePos})
+                                cb.patchRel32(cEq, cb.pos())
+                                append(mut &coldBcPatches, PatchRef{at: cb.jmpRel32(), targetPc: tgt})
+                            }
+                        }
+                        ctx.accType = TY_UNK
+                        skipNext = true
+                        continue
+                    }
+                }
+            }
+            hb.movImm64(x64_v3.RAX, js_val.valInt(i32(imm)))
             ctx.accType = TY_INT
             continue
         }
