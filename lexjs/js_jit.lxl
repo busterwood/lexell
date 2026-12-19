@@ -113,6 +113,7 @@ const SLOW_LD_ARGUMENTS: int = 48
 const SLOW_DEF_ACCESSOR: int = 49
 const SLOW_CALL_NAT_NEW: int = 50
 const SLOW_INTRINSIC: int    = 51
+const SLOW_LBBV_COMPILE: int = 52
 
 // TypeCtx abstract types
 const TY_UNK: byte   = 0
@@ -127,6 +128,18 @@ type SwitchPatch = record {
     imm64PatchAt: int
     coldTableOff: int
     hotTargets: []int
+    targetKinds: []byte // 0 = hot offset in this batch, 1 = cold stub offset in this batch, 2 = absolute arena addr
+}
+
+type AbsLink = value record {
+    patchAt: int
+    targetAddr: int
+}
+
+type LbbvStubRec = value record {
+    pc: int
+    coldOff: int
+    ecxImmAt: int
 }
 
 type PatchRef = value record {
@@ -1613,8 +1626,95 @@ fn emitColdExcCheck(
 
 // ---------------------------------------------------------------- Single-Pass Sparkplug-Lite Compiler
 
-// Emit a single bytecode stream (either top-level function OR inlined leaf method!).
-// When `inlineRetJmps` is non-empty mode (`isInline == true`), OP_RET jumps to end of inline block instead of hardware `ret`!
+fn markBasicBlockLeaders(
+    f: &js_bc.FunctionHeader,
+    isMergeTarget: mut &[]bool,
+    isBlockLeader: mut &[]bool,
+    isLoopHeader: mut &[]bool
+) {
+    let codeLen = len(f.code)
+    if codeLen > 0 { isBlockLeader[0] = true }
+    var wideC = 0
+    for pc in 0..codeLen {
+        let w = f.code[pc]
+        let op = js_bc.opOf(w)
+        if op == js_bc.OP_WIDE {
+            wideC = js_bc.regC(w) << 8
+            continue
+        }
+        let wc = wideC
+        wideC = 0
+        if op == js_bc.OP_JMP {
+            let tgt = pc + 1 + js_bc.immSBx(w)
+            if tgt >= 0 && tgt <= codeLen {
+                isMergeTarget[tgt] = true
+                isBlockLeader[tgt] = true
+                if tgt <= pc { isLoopHeader[tgt] = true }
+            }
+            if pc + 1 < codeLen { isBlockLeader[pc + 1] = true }
+        } else if op == js_bc.OP_JMP_TRUE || op == js_bc.OP_JMP_FALSE ||
+                  op == js_bc.OP_JMP_LT_R || op == js_bc.OP_JMP_LE_R || op == js_bc.OP_JMP_GT_R ||
+                  op == js_bc.OP_JMP_GE_R || op == js_bc.OP_JMP_LT_SMI || op == js_bc.OP_JMP_EQ_SMI ||
+                  op == js_bc.OP_JMP_EQ_R || op == js_bc.OP_JMP_NE_R {
+            let tgt = pc + 1 + js_bc.immSBx(w)
+            if tgt >= 0 && tgt <= codeLen {
+                isMergeTarget[tgt] = true
+                isBlockLeader[tgt] = true
+                if tgt <= pc { isLoopHeader[tgt] = true }
+            }
+            if pc + 1 < codeLen { isBlockLeader[pc + 1] = true }
+        } else if op == js_bc.OP_INC_LT_LOOP {
+            let tgt = pc - (wc | js_bc.regC(w))
+            if tgt >= 0 && tgt <= codeLen {
+                isMergeTarget[tgt] = true
+                isBlockLeader[tgt] = true
+                isLoopHeader[tgt] = true
+            }
+            if pc + 1 < codeLen { isBlockLeader[pc + 1] = true }
+        } else if op == js_bc.OP_RET || op == js_bc.OP_THROW || op == js_bc.OP_SWITCH_TABLE {
+            if pc + 1 < codeLen { isBlockLeader[pc + 1] = true }
+        }
+    }
+    for ei in 0..len(f.excTable) {
+        let hpc = int(f.excTable[ei].handlerBcPc)
+        if hpc >= 0 && hpc <= codeLen {
+            isMergeTarget[hpc] = true
+            isBlockLeader[hpc] = true
+        }
+    }
+    for si in 0..len(f.switchTables) {
+        let dpc = int(f.switchTables[si].defaultPc)
+        if dpc >= 0 && dpc <= codeLen {
+            isMergeTarget[dpc] = true
+            isBlockLeader[dpc] = true
+        }
+        for tk in 0..len(f.switchTables[si].targets) {
+            let tpc = int(f.switchTables[si].targets[tk])
+            if tpc >= 0 && tpc <= codeLen {
+                isMergeTarget[tpc] = true
+                isBlockLeader[tpc] = true
+            }
+        }
+    }
+}
+
+fn emitLbbvStub(cb: mut &x64_v3.Buf, bridgeAddr: int, fnId: int, targetPc: int): LbbvStubRec {
+    let coldOff = cb.pos()
+    // 5-byte patchable NOP slot — overwritten in-place with `E9 <rel32>` (`jmp compiledBlock`) on first hit!
+    for _n in 0..5 { cb.u8(0x90) }
+    cb.push(x64_v3.RAX)
+    cb.movImm32(x64_v3.RDX, targetPc)
+    let ecxImmAt = cb.pos() + 1 // `B9 imm32` (mov ecx, imm32) -> imm32 at +1
+    cb.movImm32(x64_v3.RCX, 0)  // patched to `coldBase + coldOff`
+    emitBridgeCall(cb, bridgeAddr, SLOW_LBBV_COMPILE, fnId)
+    cb.pop(x64_v3.RAX)
+    let jBack = cb.jmpRel32()
+    cb.patchRel32(jBack, coldOff)
+    return LbbvStubRec{pc: targetPc, coldOff: coldOff, ecxImmAt: ecxImmAt}
+}
+
+// Emit a single bytecode stream (either full function, inlined leaf method, or Wave 39b LBBV warm/cold subset!).
+// When `pcStart > 0 || pcEnd < codeLen` (`blkMode`), ONLY `[pcStart..pcEnd)` is scanned/allocated in O(blkLen) time!
 fn emitBytecodeStream(
     jit: mut &JitEngine,
     vm: &js_vm.Vm,
@@ -1628,123 +1728,116 @@ fn emitBytecodeStream(
     isInline: bool,
     inlineRetPatches: mut &[]int,
     outOsrPcs: mut &[]int,
-    outOsrHotOffs: mut &[]int
+    outOsrHotOffs: mut &[]int,
+    emitMask: &[]bool,
+    existingPcAddr: &[]int,
+    existingStubOff: &[]int,
+    outAbsHotLinks: mut &[]AbsLink,
+    outAbsColdLinks: mut &[]AbsLink,
+    outNewStubs: mut &[]LbbvStubRec,
+    outCompiledPcs: mut &[]int,
+    outCompiledHotOffs: mut &[]int,
+    pcStart: int,
+    pcEnd: int,
+    outSitePcs: mut &[]int,
+    outSiteOffs: mut &[]int,
+    outSiteKinds: mut &[]byte
 ) {
     let f = &vm.functions[fnId]
     let codeLen = len(f.code)
     let icBase = f.icBaseOff
+    let blkMode = pcStart > 0 || pcEnd < codeLen
+    let useLbbv = !isInline && (blkMode || len(emitMask) == codeLen)
+    let spanLen = pcEnd - pcStart
 
-    // Quick pass: mark bytecode jump targets so TypeCtx resets at basic-block leaders
-    var isTarget = array(codeLen + 1, false)
-    var isLoopHeader = array(codeLen + 1, false)
-    for pc in 0..codeLen {
-        let w = f.code[pc]
-        let op = js_bc.opOf(w)
-        if op == js_bc.OP_JMP || op == js_bc.OP_JMP_TRUE || op == js_bc.OP_JMP_FALSE ||
-           op == js_bc.OP_JMP_LT_R || op == js_bc.OP_JMP_LE_R || op == js_bc.OP_JMP_GT_R ||
-           op == js_bc.OP_JMP_GE_R || op == js_bc.OP_JMP_LT_SMI || op == js_bc.OP_JMP_EQ_SMI ||
-           op == js_bc.OP_JMP_EQ_R || op == js_bc.OP_JMP_NE_R {
-            let tgt = pc + 1 + js_bc.immSBx(w)
-            if tgt >= 0 && tgt <= codeLen {
-                isTarget[tgt] = true
-                if tgt <= pc { isLoopHeader[tgt] = true }
-            }
-        } else if op == js_bc.OP_INC_LT_LOOP {
-            let tgt = pc - js_bc.regC(w)
-            if tgt >= 0 && tgt <= codeLen {
-                isTarget[tgt] = true
-                isLoopHeader[tgt] = true
-            }
-        }
-    }
-    for ei in 0..len(f.excTable) {
-        let hpc = int(f.excTable[ei].handlerBcPc)
-        if hpc >= 0 && hpc <= codeLen { isTarget[hpc] = true }
-    }
-    for si in 0..len(f.switchTables) {
-        let dpc = int(f.switchTables[si].defaultPc)
-        if dpc >= 0 && dpc <= codeLen { isTarget[dpc] = true }
-        for tk in 0..len(f.switchTables[si].targets) {
-            let tpc = int(f.switchTables[si].targets[tk])
-            if tpc >= 0 && tpc <= codeLen { isTarget[tpc] = true }
+    // Quick pass: mark bytecode jump targets so TypeCtx resets ONLY at true CFG merge targets!
+    var isTarget = array(spanLen + 1, false)
+    var isLoopHeader = array(spanLen + 1, false)
+    if !blkMode {
+        var isBlockLeader = array(codeLen + 1, false)
+        markBasicBlockLeaders(f, mut &isTarget, mut &isBlockLeader, mut &isLoopHeader)
+    } else {
+        for pc in pcStart..pcEnd {
+            if js_bc.isMergePc(f, pc) { isTarget[pc - pcStart] = true }
         }
     }
 
-    var pcToHot = array(codeLen + 1, 0)
+    var pcToHot = array(spanLen + 1, -1)
     var bcPatches: []PatchRef = withCapacity(16)
     var coldBcPatches: []PatchRef = withCapacity(16)
     let swPatchStart = len(switchPatches)
 
     // Fast static float-propagation pass (3 iterations, <2 us):
-    // Propagates float sources (OP_DIV_R, float constants, Tier-0 floatMask) across local regs
-    // so float loops (NavierStokes lin_solve, RayTrace, Box2D, 3d-*) emit inline HOT f64 ops
-    // even when Tier-0 compiled the function before reaching that branch!
-    var floatSite = array(codeLen, false)
-    var hasAnyFloat = len(f.floatMask) > 0
-    if !hasAnyFloat {
-        for pc in 0..codeLen {
-            let w0 = f.code[pc]
-            let op0 = js_bc.opOf(w0)
-            if op0 == js_bc.OP_DIV_R { hasAnyFloat = true; break }
-            if op0 == js_bc.OP_LDA_CONST {
-                let bx0 = js_bc.immBx(w0)
-                if bx0 < len(f.consts) && js_val.isFloat(f.consts[bx0]) { hasAnyFloat = true; break }
-            }
-        }
-    }
-    if hasAnyFloat {
-        var floatReg = array(32, false)
-        for _it in 0..3 {
-            var accF = false
-            var wa = 0; var wbx = 0
+    // Skipped in O(blkLen) LBBV cold-block mode (uses Tier-0 floatMask directly).
+    var floatSite: []bool = []
+    if !blkMode {
+        floatSite = array(codeLen, false)
+        var hasAnyFloat = len(f.floatMask) > 0
+        if !hasAnyFloat {
             for pc in 0..codeLen {
-                if isTarget[pc] { accF = false }
                 let w0 = f.code[pc]
                 let op0 = js_bc.opOf(w0)
-                if op0 == js_bc.OP_WIDE {
-                    wa = js_bc.regA(w0) << 8; wbx = js_bc.immBx(w0) << 16; continue
+                if op0 == js_bc.OP_DIV_R { hasAnyFloat = true; break }
+                if op0 == js_bc.OP_LDA_CONST {
+                    let bx0 = js_bc.immBx(w0)
+                    if bx0 < len(f.consts) && js_val.isFloat(f.consts[bx0]) { hasAnyFloat = true; break }
                 }
-                let a0 = wa | js_bc.regA(w0)
-                let bx0 = wbx | js_bc.immBx(w0)
-                wa = 0; wbx = 0
-                if op0 == js_bc.OP_LDAR {
-                    accF = a0 < 32 && floatReg[a0]
-                } else if op0 == js_bc.OP_STAR {
-                    if a0 < 32 { floatReg[a0] = accF }
-                } else if op0 == js_bc.OP_MOV {
-                    let b0 = js_bc.regB(w0)
-                    if a0 < 32 { floatReg[a0] = b0 < 32 && floatReg[b0] }
-                } else if op0 == js_bc.OP_INC_R || op0 == js_bc.OP_DEC_R {
-                    if a0 < 32 { floatReg[a0] = false }
-                    accF = false
-                } else if op0 == js_bc.OP_LDA_CONST {
-                    accF = bx0 < len(f.consts) && js_val.isFloat(f.consts[bx0])
-                } else if op0 == js_bc.OP_DIV_R {
-                    accF = true
-                } else if op0 == js_bc.OP_ADD_R || op0 == js_bc.OP_SUB_R || op0 == js_bc.OP_MUL_R {
-                    let lhsF = a0 < 32 && floatReg[a0]
-                    if accF || lhsF || js_bc.isFloatPc(f, pc) {
-                        floatSite[pc] = true
+            }
+        }
+        if hasAnyFloat {
+            var floatReg = array(32, false)
+            for _it in 0..3 {
+                var accF = false
+                var wa = 0; var wbx = 0
+                for pc in 0..codeLen {
+                    if isTarget[pc] { accF = false }
+                    let w0 = f.code[pc]
+                    let op0 = js_bc.opOf(w0)
+                    if op0 == js_bc.OP_WIDE {
+                        wa = js_bc.regA(w0) << 8; wbx = js_bc.immBx(w0) << 16; continue
+                    }
+                    let a0 = wa | js_bc.regA(w0)
+                    let bx0 = wbx | js_bc.immBx(w0)
+                    wa = 0; wbx = 0
+                    if op0 == js_bc.OP_LDAR {
+                        accF = a0 < 32 && floatReg[a0]
+                    } else if op0 == js_bc.OP_STAR {
+                        if a0 < 32 { floatReg[a0] = accF }
+                    } else if op0 == js_bc.OP_MOV {
+                        let b0 = js_bc.regB(w0)
+                        if a0 < 32 { floatReg[a0] = b0 < 32 && floatReg[b0] }
+                    } else if op0 == js_bc.OP_INC_R || op0 == js_bc.OP_DEC_R {
+                        if a0 < 32 { floatReg[a0] = false }
+                        accF = false
+                    } else if op0 == js_bc.OP_LDA_CONST {
+                        accF = bx0 < len(f.consts) && js_val.isFloat(f.consts[bx0])
+                    } else if op0 == js_bc.OP_DIV_R {
                         accF = true
+                    } else if op0 == js_bc.OP_ADD_R || op0 == js_bc.OP_SUB_R || op0 == js_bc.OP_MUL_R {
+                        let lhsF = a0 < 32 && floatReg[a0]
+                        if accF || lhsF || js_bc.isFloatPc(f, pc) {
+                            floatSite[pc] = true
+                            accF = true
+                        } else {
+                            accF = false
+                        }
+                    } else if op0 == js_bc.OP_ADD_SMI || op0 == js_bc.OP_SUB_SMI {
+                        if accF || js_bc.isFloatPc(f, pc) {
+                            floatSite[pc] = true
+                            accF = true
+                        } else {
+                            accF = false
+                        }
+                    } else if op0 == js_bc.OP_NEG {
+                        // preserves accF
+                    } else if op0 == js_bc.OP_LT_R || op0 == js_bc.OP_LE_R || op0 == js_bc.OP_GT_R || op0 == js_bc.OP_GE_R ||
+                              op0 == js_bc.OP_JMP_LT_R || op0 == js_bc.OP_JMP_LE_R || op0 == js_bc.OP_JMP_GT_R || op0 == js_bc.OP_JMP_GE_R {
+                        let lhsF = a0 < 32 && floatReg[a0]
+                        if accF || lhsF || js_bc.isFloatPc(f, pc) { floatSite[pc] = true }
+                        accF = false
                     } else {
                         accF = false
                     }
-                } else if op0 == js_bc.OP_ADD_SMI || op0 == js_bc.OP_SUB_SMI {
-                    if accF || js_bc.isFloatPc(f, pc) {
-                        floatSite[pc] = true
-                        accF = true
-                    } else {
-                        accF = false
-                    }
-                } else if op0 == js_bc.OP_NEG {
-                    // preserves accF
-                } else if op0 == js_bc.OP_LT_R || op0 == js_bc.OP_LE_R || op0 == js_bc.OP_GT_R || op0 == js_bc.OP_GE_R ||
-                          op0 == js_bc.OP_JMP_LT_R || op0 == js_bc.OP_JMP_LE_R || op0 == js_bc.OP_JMP_GT_R || op0 == js_bc.OP_JMP_GE_R {
-                    let lhsF = a0 < 32 && floatReg[a0]
-                    if accF || lhsF || js_bc.isFloatPc(f, pc) { floatSite[pc] = true }
-                    accF = false
-                } else {
-                    accF = false
                 }
             }
         }
@@ -1752,18 +1845,31 @@ fn emitBytecodeStream(
     var ctx = newTypeCtx()
     var wideA = 0; var wideB = 0; var wideC = 0; var wideBx = 0
     var skipNext = false
+    var prevFellThrough = false
 
-    for pc in 0..codeLen {
-        if skipNext {
+    for pc in pcStart..pcEnd {
+        let lp = pc - pcStart
+        if useLbbv && !blkMode && !emitMask[pc] {
+            if prevFellThrough {
+                append(mut &bcPatches, PatchRef{at: hb.jmpRel32(), targetPc: pc})
+                prevFellThrough = false
+            }
+            ctx.clear()
+            wideA = 0; wideB = 0; wideC = 0; wideBx = 0
             skipNext = false
-            pcToHot[pc] = hb.pos()
+            pcToHot[lp] = -1
             continue
         }
-        if isTarget[pc] {
-            ctx.clear()
-            if isLoopHeader[pc] { hb.align(16, 0x90) }
+        if skipNext {
+            skipNext = false
+            pcToHot[lp] = hb.pos()
+            continue
         }
-        pcToHot[pc] = hb.pos()
+        if isTarget[lp] {
+            ctx.clear()
+            if isLoopHeader[lp] { hb.align(16, 0x90) }
+        }
+        pcToHot[lp] = hb.pos()
         let w = f.code[pc]
         let op = js_bc.opOf(w)
         if op == js_bc.OP_WIDE {
@@ -1771,8 +1877,10 @@ fn emitBytecodeStream(
             wideB = js_bc.regB(w) << 8
             wideC = js_bc.regC(w) << 8
             wideBx = js_bc.immBx(w) << 16
+            prevFellThrough = true
             continue
         }
+        prevFellThrough = op != js_bc.OP_JMP && op != js_bc.OP_RET && op != js_bc.OP_THROW && op != js_bc.OP_SWITCH_TABLE
         let a = wideA | js_bc.regA(w)
         let b = wideB | js_bc.regB(w)
         let c = wideC | js_bc.regC(w)
@@ -1817,7 +1925,7 @@ fn emitBytecodeStream(
         if op == js_bc.OP_LDA_SMI || (op == js_bc.OP_LDA_CONST && js_val.isInt(f.consts[bx])) {
             let imm = if op == js_bc.OP_LDA_SMI { sbx } else { int(js_val.asInt(f.consts[bx])) }
             // 2-Instruction Immediate Superinstruction Fusion (eliminates movabs + variable cl shifts + 150B eq-branches!)
-            if pc + 1 < codeLen && !isTarget[pc + 1] {
+            if pc + 1 < pcEnd && !isTarget[lp + 1] && (!useLbbv || blkMode || emitMask[pc + 1]) {
                 let w2 = f.code[pc + 1]
                 let op2 = js_bc.opOf(w2)
                 if op2 != js_bc.OP_WIDE {
@@ -2205,7 +2313,7 @@ fn emitBytecodeStream(
         if op == js_bc.OP_JMP_LT_R || op == js_bc.OP_JMP_LE_R || op == js_bc.OP_JMP_GT_R || op == js_bc.OP_JMP_GE_R {
             let tgt = pc + 1 + sbx
             hb.movLoad64(x64_v3.RDX, x64_v3.RBX, a * 8) // lhs = r[A], rhs = RAX
-            if floatSite[pc] || ctx.accType == TY_F64 || ctx.isRegF64(a) {
+            if (if blkMode { js_bc.isFloatPc(f, pc) } else { floatSite[pc] }) || ctx.accType == TY_F64 || ctx.isRegF64(a) {
                 let pF1 = emitFastF64ToXmm(hb, x64_v3.RDX, 0, x64_v3.R8, ctx.regTy(a))
                 let pF2 = emitFastF64ToXmm(hb, x64_v3.RAX, 1, x64_v3.R8, ctx.accType)
                 if op == js_bc.OP_JMP_LT_R {
@@ -2541,7 +2649,8 @@ fn emitBytecodeStream(
                 tblIdx: bx,
                 imm64PatchAt: imm64At,
                 coldTableOff: coldTableOff,
-                hotTargets: []
+                hotTargets: [],
+                targetKinds: []
             })
             continue
         }
@@ -2576,7 +2685,7 @@ fn emitBytecodeStream(
             cb.movImm64(x64_v3.RCX, js_val.JS_TRUE)
             cb.cmpRR(x64_v3.RAX, x64_v3.RCX)
             let cDone = cb.jccRel32(x64_v3.CC_NE)
-            append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: pcToHot[backTgt]})
+            append(mut &coldBcPatches, PatchRef{at: cb.jmpRel32(), targetPc: backTgt})
             cb.patchRel32(cDone, cb.pos())
             append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumePos})
             continue
@@ -2585,7 +2694,7 @@ fn emitBytecodeStream(
         // ---- Arithmetic (Int32 Fast Path + TypeCtx Elision!) ----
         if op == js_bc.OP_ADD_SMI || op == js_bc.OP_SUB_SMI {
             let isAdd = op == js_bc.OP_ADD_SMI
-            if floatSite[pc] || ctx.accType == TY_F64 {
+            if (if blkMode { js_bc.isFloatPc(f, pc) } else { floatSite[pc] }) || ctx.accType == TY_F64 {
                 let pF = emitFastF64ToXmm(hb, x64_v3.RAX, 0, x64_v3.R8, ctx.accType)
                 hb.movImm32(x64_v3.R8, sbx)
                 hb.cvtsi2sdXmmR32(1, x64_v3.R8)
@@ -2644,7 +2753,7 @@ fn emitBytecodeStream(
 
         if op == js_bc.OP_ADD_R || op == js_bc.OP_SUB_R || op == js_bc.OP_MUL_R {
             hb.movLoad64(x64_v3.RDX, x64_v3.RBX, a * 8) // lhs = r[A], rhs = RAX
-            if floatSite[pc] || ctx.accType == TY_F64 || ctx.isRegF64(a) {
+            if (if blkMode { js_bc.isFloatPc(f, pc) } else { floatSite[pc] }) || ctx.accType == TY_F64 || ctx.isRegF64(a) {
                 let pF1 = emitFastF64ToXmm(hb, x64_v3.RDX, 0, x64_v3.R8, ctx.regTy(a))
                 let pF2 = emitFastF64ToXmm(hb, x64_v3.RAX, 1, x64_v3.R8, ctx.accType)
                 if op == js_bc.OP_ADD_R { hb.addsd(0, 1) }
@@ -3088,7 +3197,7 @@ fn emitBytecodeStream(
            op == js_bc.OP_LT_R || op == js_bc.OP_LE_R || op == js_bc.OP_GT_R || op == js_bc.OP_GE_R {
             hb.movLoad64(x64_v3.RDX, x64_v3.RBX, a * 8)
             if (op == js_bc.OP_LT_R || op == js_bc.OP_LE_R || op == js_bc.OP_GT_R || op == js_bc.OP_GE_R) &&
-               (floatSite[pc] || ctx.accType == TY_F64 || ctx.isRegF64(a)) {
+               ((if blkMode { js_bc.isFloatPc(f, pc) } else { floatSite[pc] }) || ctx.accType == TY_F64 || ctx.isRegF64(a)) {
                 let pF1 = emitFastF64ToXmm(hb, x64_v3.RDX, 0, x64_v3.R8, ctx.regTy(a))
                 let pF2 = emitFastF64ToXmm(hb, x64_v3.RAX, 1, x64_v3.R8, ctx.accType)
                 if op == js_bc.OP_LT_R || op == js_bc.OP_LE_R {
@@ -4563,9 +4672,13 @@ fn emitBytecodeStream(
             hb.movStore64(x64_v3.RBX, winBytes - 8, x64_v3.R8)
             hb.addImm(x64_v3.RBX, winBytes)
             if targetFn == fnId {
-                // Direct self-recursion (e.g., `fib(n-1)`) -> 5-byte hardware `call rel32` to offset 0!
+                // Direct self-recursion (e.g., `fib(n-1)`) -> 5-byte hardware `call rel32` to true function entry!
                 let callAt = hb.callRel32()
-                hb.patchRel32(callAt, 0)
+                if useLbbv && len(existingPcAddr) > 0 {
+                    append(outAbsHotLinks, AbsLink{patchAt: callAt, targetAddr: js_val.u64BitsToInt(f.codePtrExact)})
+                } else {
+                    hb.patchRel32(callAt, 0)
+                }
             } else {
                 // Indirect via RW fnTable[targetFn].exact (0 if callee not yet compiled!)
                 hb.movImm64(x64_v3.R10, js_val.intBitsToU64(jit.fnTableAddr + targetFn * 16))
@@ -5313,7 +5426,17 @@ fn emitBytecodeStream(
                             }
                             var leafOsrPcs: []int = []
                             var leafOsrOffs: []int = []
-                            emitBytecodeStream(jit, vm, targetFn, hb, cb, coldLinks, hotLinks, switchPatches, leafUsesR13, true, mut &leafRets, mut &leafOsrPcs, mut &leafOsrOffs)
+                            let emptyMask: []bool = []
+                            let emptyInts: []int = []
+                            var leafAbsH: []AbsLink = []
+                            var leafAbsC: []AbsLink = []
+                            var leafStubs: []LbbvStubRec = []
+                            var leafCPcs: []int = []
+                            var leafCOffs: []int = []
+                            var leafSitePcs: []int = []
+                            var leafSiteOffs: []int = []
+                            var leafSiteKinds: []byte = []
+                            emitBytecodeStream(jit, vm, targetFn, hb, cb, coldLinks, hotLinks, switchPatches, leafUsesR13, true, mut &leafRets, mut &leafOsrPcs, mut &leafOsrOffs, &emptyMask, &emptyInts, &emptyInts, mut &leafAbsH, mut &leafAbsC, mut &leafStubs, mut &leafCPcs, mut &leafCOffs, 0, len(tf.code), mut &leafSitePcs, mut &leafSiteOffs, mut &leafSiteKinds)
                             let leafEnd = hb.pos()
                             for ri in 0..len(leafRets) { hb.patchRel32(leafRets[ri], leafEnd) }
                             if leafUsesR13 { hb.pop(x64_v3.R13) }
@@ -6144,30 +6267,362 @@ fn emitBytecodeStream(
         panic("js_jit: unhandled opcode " + js_bc.opName(op))
     }
 
-    pcToHot[codeLen] = hb.pos()
-    // Patch all intra-function hot bytecode branches in O(branches)!
-    for i in 0..len(bcPatches) {
-        let p = bcPatches[i]
-        hb.patchRel32(p.at, pcToHot[p.targetPc])
+    if useLbbv && blkMode && prevFellThrough && pcEnd < codeLen {
+        append(mut &bcPatches, PatchRef{at: hb.jmpRel32(), targetPc: pcEnd})
     }
-    for i in 0..len(coldBcPatches) {
-        let p = coldBcPatches[i]
-        append(hotLinks, HotLink{coldPatchAt: p.at, hotTarget: pcToHot[p.targetPc]})
-    }
-    for si in swPatchStart..len(switchPatches) {
-        let tbl = &f.switchTables[switchPatches[si].tblIdx]
-        var hts: []int = withCapacity(len(tbl.targets))
-        for tk in 0..len(tbl.targets) {
-            append(mut &hts, pcToHot[int(tbl.targets[tk])])
+    pcToHot[spanLen] = hb.pos()
+    if !useLbbv {
+        // Eager mode: all PCs compiled in THIS batch!
+        for i in 0..len(bcPatches) {
+            let p = bcPatches[i]
+            hb.patchRel32(p.at, pcToHot[p.targetPc])
         }
-        switchPatches[si].hotTargets = hts
-    }
-    if !isInline {
-        for pc in 0..codeLen {
-            if isLoopHeader[pc] {
-                append(outOsrPcs, pc)
-                append(outOsrHotOffs, pcToHot[pc])
+        for i in 0..len(coldBcPatches) {
+            let p = coldBcPatches[i]
+            append(hotLinks, HotLink{coldPatchAt: p.at, hotTarget: pcToHot[p.targetPc]})
+        }
+        for si in swPatchStart..len(switchPatches) {
+            let tbl = &f.switchTables[switchPatches[si].tblIdx]
+            var hts: []int = withCapacity(len(tbl.targets))
+            var tks: []byte = withCapacity(len(tbl.targets))
+            for tk in 0..len(tbl.targets) {
+                append(mut &hts, pcToHot[int(tbl.targets[tk])])
+                append(mut &tks, byte(0))
             }
+            switchPatches[si].hotTargets = hts
+            switchPatches[si].targetKinds = tks
+        }
+        if !isInline {
+            for pc in 0..codeLen {
+                if pcToHot[pc] >= 0 {
+                    append(outCompiledPcs, pc)
+                    append(outCompiledHotOffs, pcToHot[pc])
+                    if isLoopHeader[pc] {
+                        append(outOsrPcs, pc)
+                        append(outOsrHotOffs, pcToHot[pc])
+                    }
+                }
+            }
+        }
+    } else {
+        // Wave 39b LBBV mode: resolve targets to THIS batch, existing arena code/stubs, or fresh lazy LBBV stubs,
+        // and record direct patch sites so every hot branch & switch slot patches straight to compiled blocks!
+        var batchStubColdOff: []int = []
+        if !blkMode { batchStubColdOff = array(codeLen + 1, -1) }
+        for i in 0..len(bcPatches) {
+            let p = bcPatches[i]
+            let tgt = p.targetPc
+            let localHot = if tgt >= pcStart && tgt < pcEnd { pcToHot[tgt - pcStart] }
+                           else if tgt == codeLen && pcEnd == codeLen { pcToHot[spanLen] } else { -1 }
+            if localHot >= 0 {
+                hb.patchRel32(p.at, localHot)
+            } else if tgt < len(existingPcAddr) && existingPcAddr[tgt] > 0 {
+                append(outAbsHotLinks, AbsLink{patchAt: p.at, targetAddr: existingPcAddr[tgt]})
+            } else if tgt < len(existingStubOff) && existingStubOff[tgt] >= 0 {
+                append(outAbsHotLinks, AbsLink{patchAt: p.at, targetAddr: jit.arenaAddr + existingStubOff[tgt]})
+                append(outSitePcs, tgt); append(outSiteOffs, p.at); append(outSiteKinds, byte(0))
+            } else {
+                var stCold = -1
+                if !blkMode {
+                    stCold = batchStubColdOff[tgt]
+                } else {
+                    for si in 0..len(outNewStubs) {
+                        if outNewStubs[si].pc == tgt { stCold = outNewStubs[si].coldOff; break }
+                    }
+                }
+                if stCold < 0 {
+                    let stRec = emitLbbvStub(cb, jit.bridgeAddr, fnId, tgt)
+                    stCold = stRec.coldOff
+                    if !blkMode { batchStubColdOff[tgt] = stCold }
+                    append(outNewStubs, stRec)
+                }
+                append(coldLinks, ColdLink{hotPatchAt: p.at, coldTarget: stCold})
+                append(outSitePcs, tgt); append(outSiteOffs, p.at); append(outSiteKinds, byte(0))
+            }
+        }
+        for i in 0..len(coldBcPatches) {
+            let p = coldBcPatches[i]
+            let tgt = p.targetPc
+            let localHot = if tgt >= pcStart && tgt < pcEnd { pcToHot[tgt - pcStart] }
+                           else if tgt == codeLen && pcEnd == codeLen { pcToHot[spanLen] } else { -1 }
+            if localHot >= 0 {
+                append(hotLinks, HotLink{coldPatchAt: p.at, hotTarget: localHot})
+            } else if tgt < len(existingPcAddr) && existingPcAddr[tgt] > 0 {
+                append(outAbsColdLinks, AbsLink{patchAt: p.at, targetAddr: existingPcAddr[tgt]})
+            } else if tgt < len(existingStubOff) && existingStubOff[tgt] >= 0 {
+                append(outAbsColdLinks, AbsLink{patchAt: p.at, targetAddr: jit.arenaAddr + existingStubOff[tgt]})
+                append(outSitePcs, tgt); append(outSiteOffs, p.at); append(outSiteKinds, byte(1))
+            } else {
+                var stCold = -1
+                if !blkMode {
+                    stCold = batchStubColdOff[tgt]
+                } else {
+                    for si in 0..len(outNewStubs) {
+                        if outNewStubs[si].pc == tgt { stCold = outNewStubs[si].coldOff; break }
+                    }
+                }
+                if stCold < 0 {
+                    let stRec = emitLbbvStub(cb, jit.bridgeAddr, fnId, tgt)
+                    stCold = stRec.coldOff
+                    if !blkMode { batchStubColdOff[tgt] = stCold }
+                    append(outNewStubs, stRec)
+                }
+                cb.patchRel32(p.at, stCold)
+                append(outSitePcs, tgt); append(outSiteOffs, p.at); append(outSiteKinds, byte(1))
+            }
+        }
+        for si in swPatchStart..len(switchPatches) {
+            let tbl = &f.switchTables[switchPatches[si].tblIdx]
+            let tblColdOff = switchPatches[si].coldTableOff
+            var hts: []int = withCapacity(len(tbl.targets))
+            var tks: []byte = withCapacity(len(tbl.targets))
+            for tk in 0..len(tbl.targets) {
+                let tgt = int(tbl.targets[tk])
+                let localHot = if tgt >= pcStart && tgt < pcEnd { pcToHot[tgt - pcStart] }
+                               else if tgt == codeLen && pcEnd == codeLen { pcToHot[spanLen] } else { -1 }
+                if localHot >= 0 {
+                    append(mut &hts, localHot)
+                    append(mut &tks, byte(0))
+                } else if tgt < len(existingPcAddr) && existingPcAddr[tgt] > 0 {
+                    append(mut &hts, existingPcAddr[tgt])
+                    append(mut &tks, byte(2))
+                } else if tgt < len(existingStubOff) && existingStubOff[tgt] >= 0 {
+                    append(mut &hts, jit.arenaAddr + existingStubOff[tgt])
+                    append(mut &tks, byte(2))
+                    append(outSitePcs, tgt); append(outSiteOffs, tblColdOff + tk * 8); append(outSiteKinds, byte(2))
+                } else {
+                    var stCold = -1
+                    if !blkMode {
+                        stCold = batchStubColdOff[tgt]
+                    } else {
+                        for k in 0..len(outNewStubs) {
+                            if outNewStubs[k].pc == tgt { stCold = outNewStubs[k].coldOff; break }
+                        }
+                    }
+                    if stCold < 0 {
+                        let stRec = emitLbbvStub(cb, jit.bridgeAddr, fnId, tgt)
+                        stCold = stRec.coldOff
+                        if !blkMode { batchStubColdOff[tgt] = stCold }
+                        append(outNewStubs, stRec)
+                    }
+                    append(mut &hts, stCold)
+                    append(mut &tks, byte(1))
+                    append(outSitePcs, tgt); append(outSiteOffs, tblColdOff + tk * 8); append(outSiteKinds, byte(2))
+                }
+            }
+            switchPatches[si].hotTargets = hts
+            switchPatches[si].targetKinds = tks
+        }
+        for pc in pcStart..pcEnd {
+            let lp = pc - pcStart
+            if pcToHot[lp] >= 0 {
+                append(outCompiledPcs, pc)
+                append(outCompiledHotOffs, pcToHot[lp])
+                if isLoopHeader[lp] {
+                    append(outOsrPcs, pc)
+                    append(outOsrHotOffs, pcToHot[lp])
+                }
+            }
+        }
+    }
+}
+
+fn (jit: mut &JitEngine) compileLbbvBlock(vm: mut &js_vm.Vm, fnId: int, targetPc: int, stubOff: int) {
+    if jit.arenaFull || fnId < 0 || fnId >= len(vm.functions) { return }
+    let codeLen = len(vm.functions[fnId].code)
+    if targetPc < 0 || targetPc >= codeLen { return }
+    js_bc.markExecPc(mut &vm.functions[fnId], targetPc)
+
+    // Ensure lbbvPcAddr / lbbvStubOff exist
+    if len(vm.functions[fnId].lbbvPcAddr) <= targetPc { return }
+
+    if vm.functions[fnId].lbbvPcAddr[targetPc] == 0 {
+        // O(blkLen) greedy fallthrough trace extension: compile straight-line + fallthrough chain (up to ~64 ops),
+        // stopping at unconditional terminators or already-compiled PCs so TypeCtx propagates across fallthroughs!
+        var p = targetPc
+        while p < codeLen {
+            if p > targetPc && vm.functions[fnId].lbbvPcAddr[p] > 0 { break }
+            let w = vm.functions[fnId].code[p]
+            let op = js_bc.opOf(w)
+            if op == js_bc.OP_WIDE {
+                p += 1
+                if p >= codeLen { break }
+                let op2 = js_bc.opOf(vm.functions[fnId].code[p])
+                p += 1
+                if op2 == js_bc.OP_JMP || op2 == js_bc.OP_RET || op2 == js_bc.OP_THROW || op2 == js_bc.OP_SWITCH_TABLE { break }
+                if p - targetPc >= 64 { break }
+                continue
+            }
+            p += 1
+            if op == js_bc.OP_JMP || op == js_bc.OP_RET || op == js_bc.OP_THROW || op == js_bc.OP_SWITCH_TABLE { break }
+            let isCondBr = op == js_bc.OP_JMP_TRUE || op == js_bc.OP_JMP_FALSE ||
+                           op == js_bc.OP_JMP_LT_R || op == js_bc.OP_JMP_LE_R || op == js_bc.OP_JMP_GT_R ||
+                           op == js_bc.OP_JMP_GE_R || op == js_bc.OP_JMP_LT_SMI || op == js_bc.OP_JMP_EQ_SMI ||
+                           op == js_bc.OP_JMP_EQ_R || op == js_bc.OP_JMP_NE_R || op == js_bc.OP_INC_LT_LOOP
+            if p - targetPc >= 48 && (isCondBr || (p < codeLen && js_bc.isMergePc(&vm.functions[fnId], p))) { break }
+            if p - targetPc >= 96 { break }
+        }
+        let blkEnd = p
+
+        var hb = x64_v3.newBuf(128)
+        var cb = x64_v3.newBuf(128)
+        var coldLinks: []ColdLink = withCapacity(16)
+        var hotLinks: []HotLink = withCapacity(16)
+        var switchPatches: []SwitchPatch = []
+        var dummyRets: []int = []
+        var osrPcs: []int = []
+        var osrHotOffs: []int = []
+        var absHotLinks: []AbsLink = []
+        var absColdLinks: []AbsLink = []
+        var newStubs: []LbbvStubRec = []
+        var compPcs: []int = []
+        var compHotOffs: []int = []
+        var sitePcs: []int = []
+        var siteOffs: []int = []
+        var siteKinds: []byte = []
+        let emptyMask: []bool = []
+
+        let usesR13 = vm.functions[fnId].tier1UsesR13
+        emitBytecodeStream(
+            jit, vm, fnId, mut &hb, mut &cb, mut &coldLinks, mut &hotLinks, mut &switchPatches,
+            usesR13, false, mut &dummyRets, mut &osrPcs, mut &osrHotOffs,
+            &emptyMask, &vm.functions[fnId].lbbvPcAddr, &vm.functions[fnId].lbbvStubOff,
+            mut &absHotLinks, mut &absColdLinks, mut &newStubs, mut &compPcs, mut &compHotOffs,
+            targetPc, blkEnd, mut &sitePcs, mut &siteOffs, mut &siteKinds
+        )
+
+        let hotBytes = len(hb.bytes)
+        let coldBytes = len(cb.bytes)
+        let hotBase = (jit.hotCursor + 15) & (~15)
+        let coldBase = (jit.coldCursor - coldBytes) & (~15)
+        if hotBase + hotBytes + 64 >= coldBase {
+            jit.arenaFull = true
+            return
+        }
+
+        for i in 0..len(coldLinks) {
+            let lk = coldLinks[i]
+            hb.patchI32(lk.hotPatchAt, (coldBase + lk.coldTarget) - (hotBase + lk.hotPatchAt + 4))
+        }
+        for i in 0..len(hotLinks) {
+            let lk = hotLinks[i]
+            cb.patchI32(lk.coldPatchAt, (hotBase + lk.hotTarget) - (coldBase + lk.coldPatchAt + 4))
+        }
+        for i in 0..len(absHotLinks) {
+            let lk = absHotLinks[i]
+            hb.patchI32(lk.patchAt, lk.targetAddr - (jit.arenaAddr + hotBase + lk.patchAt + 4))
+        }
+        for i in 0..len(absColdLinks) {
+            let lk = absColdLinks[i]
+            cb.patchI32(lk.patchAt, lk.targetAddr - (jit.arenaAddr + coldBase + lk.patchAt + 4))
+        }
+        for i in 0..len(newStubs) {
+            let st = newStubs[i]
+            cb.patchI32(st.ecxImmAt, coldBase + st.coldOff)
+            vm.functions[fnId].lbbvStubOff[st.pc] = coldBase + st.coldOff
+        }
+        for si in 0..len(switchPatches) {
+            let sp = &switchPatches[si]
+            hb.patchU64(sp.imm64PatchAt, js_val.intBitsToU64(jit.arenaAddr + coldBase + sp.coldTableOff))
+            for tk in 0..len(sp.hotTargets) {
+                let kd = sp.targetKinds[tk]
+                let addr = if kd == byte(0) { jit.arenaAddr + hotBase + sp.hotTargets[tk] }
+                           else if kd == byte(1) { jit.arenaAddr + coldBase + sp.hotTargets[tk] }
+                           else { sp.hotTargets[tk] }
+                cb.patchU64(sp.coldTableOff + tk * 8, js_val.intBitsToU64(addr))
+            }
+        }
+
+        if hotBytes > 0 {
+            mprotectPageRange(jit.arenaAddr, hotBase, hotBytes, PROT_READ | PROT_WRITE)
+            cCopyInJit(jit.arena, hotBase, &hb.bytes, hotBytes)
+            mprotectPageRange(jit.arenaAddr, hotBase, hotBytes, PROT_READ | PROT_EXEC)
+        }
+        if coldBytes > 0 {
+            mprotectPageRange(jit.arenaAddr, coldBase, coldBytes, PROT_READ | PROT_WRITE)
+            cCopyInJit(jit.arena, coldBase, &cb.bytes, coldBytes)
+            mprotectPageRange(jit.arenaAddr, coldBase, coldBytes, PROT_READ | PROT_EXEC)
+        }
+        jit.hotCursor = hotBase + hotBytes
+        jit.coldCursor = coldBase
+        vm.functions[fnId].codeHotBytes += hotBytes
+        vm.functions[fnId].codeTotalBytes += hotBytes + coldBytes
+
+        for ci in 0..len(compPcs) {
+            vm.functions[fnId].lbbvPcAddr[compPcs[ci]] = jit.arenaAddr + hotBase + compHotOffs[ci]
+        }
+        for si in 0..len(sitePcs) {
+            let sk = siteKinds[si]
+            let absOff = if sk == byte(0) { hotBase + siteOffs[si] } else { coldBase + siteOffs[si] }
+            append(mut &vm.functions[fnId].lbbvSitePc, sitePcs[si])
+            append(mut &vm.functions[fnId].lbbvSiteOff, absOff)
+            append(mut &vm.functions[fnId].lbbvSiteKind, if sk == byte(2) { byte(1) } else { byte(0) })
+        }
+        for oi in 0..len(osrPcs) {
+            append(mut &vm.functions[fnId].osrPcs, osrPcs[oi])
+            append(mut &vm.functions[fnId].osrAddrs, jit.arenaAddr + hotBase + osrHotOffs[oi])
+        }
+    }
+
+    // 1. Patch the 5-byte NOP slot at `stubOff` with `E9 <rel32>` (`jmp dstAddr`) under strict page-granular W^X!
+    let dstAddr = vm.functions[fnId].lbbvPcAddr[targetPc]
+    if dstAddr != 0 && stubOff >= 0 {
+        let rel = dstAddr - (jit.arenaAddr + stubOff + 5)
+        var jmpB: []byte = [
+            byte(0xE9),
+            byte(rel & 0xFF),
+            byte((rel >> 8) & 0xFF),
+            byte((rel >> 16) & 0xFF),
+            byte((rel >> 24) & 0xFF)
+        ]
+        mprotectPageRange(jit.arenaAddr, stubOff, 5, PROT_READ | PROT_WRITE)
+        cCopyInJit(jit.arena, stubOff, &jmpB, 5)
+        mprotectPageRange(jit.arenaAddr, stubOff, 5, PROT_READ | PROT_EXEC)
+    }
+
+    // 2. Direct callsite patching: rewrite every hot/cold branch & switch-table slot pointing to any newly compiled PC!
+    // Eliminates permanent 2-hop `hot -> coldStub -> hotBlock` trampolines and cold L1i fetches!
+    var si = 0
+    while si < len(vm.functions[fnId].lbbvSitePc) {
+        let spc = vm.functions[fnId].lbbvSitePc[si]
+        let sDst = if spc >= 0 && spc < len(vm.functions[fnId].lbbvPcAddr) { vm.functions[fnId].lbbvPcAddr[spc] } else { 0 }
+        if sDst != 0 {
+            let soff = vm.functions[fnId].lbbvSiteOff[si]
+            let sk = vm.functions[fnId].lbbvSiteKind[si]
+            if sk == byte(0) {
+                let rel = sDst - (jit.arenaAddr + soff + 4)
+                var rB: []byte = [
+                    byte(rel & 0xFF),
+                    byte((rel >> 8) & 0xFF),
+                    byte((rel >> 16) & 0xFF),
+                    byte((rel >> 24) & 0xFF)
+                ]
+                mprotectPageRange(jit.arenaAddr, soff, 4, PROT_READ | PROT_WRITE)
+                cCopyInJit(jit.arena, soff, &rB, 4)
+                mprotectPageRange(jit.arenaAddr, soff, 4, PROT_READ | PROT_EXEC)
+            } else {
+                let u = js_val.intBitsToU64(sDst)
+                var uB: []byte = [
+                    byte(u & u64(0xFF)), byte((u >> 8) & u64(0xFF)),
+                    byte((u >> 16) & u64(0xFF)), byte((u >> 24) & u64(0xFF)),
+                    byte((u >> 32) & u64(0xFF)), byte((u >> 40) & u64(0xFF)),
+                    byte((u >> 48) & u64(0xFF)), byte((u >> 56) & u64(0xFF))
+                ]
+                mprotectPageRange(jit.arenaAddr, soff, 8, PROT_READ | PROT_WRITE)
+                cCopyInJit(jit.arena, soff, &uB, 8)
+                mprotectPageRange(jit.arenaAddr, soff, 8, PROT_READ | PROT_EXEC)
+            }
+            let last = len(vm.functions[fnId].lbbvSitePc) - 1
+            if si < last {
+                vm.functions[fnId].lbbvSitePc[si] = vm.functions[fnId].lbbvSitePc[last]
+                vm.functions[fnId].lbbvSiteOff[si] = vm.functions[fnId].lbbvSiteOff[last]
+                vm.functions[fnId].lbbvSiteKind[si] = vm.functions[fnId].lbbvSiteKind[last]
+            }
+            let _p1 = pop(mut &vm.functions[fnId].lbbvSitePc)
+            let _p2 = pop(mut &vm.functions[fnId].lbbvSiteOff)
+            let _p3 = pop(mut &vm.functions[fnId].lbbvSiteKind)
+        } else {
+            si += 1
         }
     }
 }
@@ -6203,7 +6658,56 @@ pub fn (jit: mut &JitEngine) compileFnEx(vm: mut &js_vm.Vm, fnId: int, forceReco
     hb.patchRel32(pStackHiOk, hb.pos())
     var osrPcs: []int = []
     var osrHotOffs: []int = []
-    emitBytecodeStream(jit, vm, fnId, mut &hb, mut &cb, mut &coldLinks, mut &hotLinks, mut &switchPatches, usesR13, false, mut &dummyRets, mut &osrPcs, mut &osrHotOffs)
+    var absHotLinks: []AbsLink = []
+    var absColdLinks: []AbsLink = []
+    var newStubs: []LbbvStubRec = []
+    var compPcs: []int = []
+    var compHotOffs: []int = []
+    var sitePcs: []int = []
+    var siteOffs: []int = []
+    var siteKinds: []byte = []
+
+    // Wave 39b: Enable LBBV lazy cold-branch compilation on large functions (>256 ops)!
+    // If Tier-0 profiled branch targets (`len(execMask) > 0`), seed all warm blocks contiguously;
+    // otherwise seed entry block 0 (true pure LBBV) so giant functions compile ONLY executed blocks!
+    let codeLen = len(vm.functions[fnId].code)
+    var emitMask: []bool = []
+    var useLbbv = false
+    if codeLen > 256 {
+        var isMergeTarget = array(codeLen + 1, false)
+        var isBlockLeader = array(codeLen + 1, false)
+        var isLoopHeader = array(codeLen + 1, false)
+        markBasicBlockLeaders(&vm.functions[fnId], mut &isMergeTarget, mut &isBlockLeader, mut &isLoopHeader)
+        let hasExec = len(vm.functions[fnId].execMask) > 0
+        var candMask = array(codeLen, false)
+        var warmCnt = 0
+        var blkStart = 0
+        while blkStart < codeLen {
+            var blkEnd = blkStart + 1
+            while blkEnd < codeLen && !isBlockLeader[blkEnd] { blkEnd += 1 }
+            if blkStart == 0 || (hasExec && js_bc.isExecPc(&vm.functions[fnId], blkStart)) {
+                for p in blkStart..blkEnd { candMask[p] = true }
+                warmCnt += blkEnd - blkStart
+            }
+            blkStart = blkEnd
+        }
+        if codeLen - warmCnt >= 64 {
+            emitMask = candMask
+            useLbbv = true
+            vm.functions[fnId].lbbvMergeMask = []
+            for pc in 0..codeLen {
+                if isMergeTarget[pc] { js_bc.markMergePc(mut &vm.functions[fnId], pc) }
+            }
+        }
+    }
+    let emptyInts: []int = []
+    emitBytecodeStream(
+        jit, vm, fnId, mut &hb, mut &cb, mut &coldLinks, mut &hotLinks, mut &switchPatches,
+        usesR13, false, mut &dummyRets, mut &osrPcs, mut &osrHotOffs,
+        &emitMask, &emptyInts, &emptyInts,
+        mut &absHotLinks, mut &absColdLinks, mut &newStubs, mut &compPcs, mut &compHotOffs,
+        0, codeLen, mut &sitePcs, mut &siteOffs, mut &siteKinds
+    )
 
     let hotBytes = len(hb.bytes)
     let coldBytes = len(cb.bytes)
@@ -6214,7 +6718,7 @@ pub fn (jit: mut &JitEngine) compileFnEx(vm: mut &js_vm.Vm, fnId: int, forceReco
         return false // Arena full
     }
 
-    // Resolve all hot->cold, cold->hot, and O(1) switch jump-table addresses using exact final arena offsets!
+    // Resolve all hot->cold, cold->hot, LBBV stubs, and O(1) switch jump-table addresses using exact final arena offsets!
     for i in 0..len(coldLinks) {
         let lk = coldLinks[i]
         let srcNext = hotBase + lk.hotPatchAt + 4
@@ -6227,11 +6731,27 @@ pub fn (jit: mut &JitEngine) compileFnEx(vm: mut &js_vm.Vm, fnId: int, forceReco
         let dst = hotBase + lk.hotTarget
         cb.patchI32(lk.coldPatchAt, dst - srcNext)
     }
+    for i in 0..len(absHotLinks) {
+        let lk = absHotLinks[i]
+        hb.patchI32(lk.patchAt, lk.targetAddr - (jit.arenaAddr + hotBase + lk.patchAt + 4))
+    }
+    for i in 0..len(absColdLinks) {
+        let lk = absColdLinks[i]
+        cb.patchI32(lk.patchAt, lk.targetAddr - (jit.arenaAddr + coldBase + lk.patchAt + 4))
+    }
+    for i in 0..len(newStubs) {
+        let st = newStubs[i]
+        cb.patchI32(st.ecxImmAt, coldBase + st.coldOff)
+    }
     for si in 0..len(switchPatches) {
         let sp = &switchPatches[si]
         hb.patchU64(sp.imm64PatchAt, js_val.intBitsToU64(jit.arenaAddr + coldBase + sp.coldTableOff))
         for tk in 0..len(sp.hotTargets) {
-            cb.patchU64(sp.coldTableOff + tk * 8, js_val.intBitsToU64(jit.arenaAddr + hotBase + sp.hotTargets[tk]))
+            let kd = sp.targetKinds[tk]
+            let addr = if kd == byte(0) { jit.arenaAddr + hotBase + sp.hotTargets[tk] }
+                       else if kd == byte(1) { jit.arenaAddr + coldBase + sp.hotTargets[tk] }
+                       else { sp.hotTargets[tk] }
+            cb.patchU64(sp.coldTableOff + tk * 8, js_val.intBitsToU64(addr))
         }
     }
 
@@ -6261,6 +6781,27 @@ pub fn (jit: mut &JitEngine) compileFnEx(vm: mut &js_vm.Vm, fnId: int, forceReco
     vm.functions[fnId].tier1UsesR13 = usesR13
     vm.functions[fnId].osrPcs = osrPcs
     vm.functions[fnId].osrAddrs = osrAddrs
+    if useLbbv || len(vm.functions[fnId].lbbvPcAddr) > 0 {
+        var pcAddrs = array(codeLen + 1, 0)
+        var stubOffs = array(codeLen + 1, -1)
+        for ci in 0..len(compPcs) { pcAddrs[compPcs[ci]] = jit.arenaAddr + hotBase + compHotOffs[ci] }
+        for si in 0..len(newStubs) { stubOffs[newStubs[si].pc] = coldBase + newStubs[si].coldOff }
+        vm.functions[fnId].lbbvPcAddr = pcAddrs
+        vm.functions[fnId].lbbvStubOff = stubOffs
+        var fSitePcs: []int = withCapacity(len(sitePcs))
+        var fSiteOffs: []int = withCapacity(len(sitePcs))
+        var fSiteKinds: []byte = withCapacity(len(sitePcs))
+        for si in 0..len(sitePcs) {
+            let sk = siteKinds[si]
+            let absOff = if sk == byte(0) { hotBase + siteOffs[si] } else { coldBase + siteOffs[si] }
+            append(mut &fSitePcs, sitePcs[si])
+            append(mut &fSiteOffs, absOff)
+            append(mut &fSiteKinds, if sk == byte(2) { byte(1) } else { byte(0) })
+        }
+        vm.functions[fnId].lbbvSitePc = fSitePcs
+        vm.functions[fnId].lbbvSiteOff = fSiteOffs
+        vm.functions[fnId].lbbvSiteKind = fSiteKinds
+    }
     vm.functions[fnId].codePtrExact = entryAddr
     vm.functions[fnId].codePtrGeneric = entryAddr
     vm.functions[fnId].codeHotBytes = hotBytes
@@ -6286,7 +6827,7 @@ fn shouldTierUp(f: &js_bc.FunctionHeader, defaultThresh: u32, inEval: bool): boo
     if inEval { return f.hotness >= u32(64) }
     if f.name == "<eval>" { return f.hotness >= u32(4) }
     if f.hasLoops {
-        if len(f.code) <= 256 || f.icCount <= 24 { return f.hotness >= u32(1) }
+        if len(f.code) <= 256 { return f.hotness >= u32(1) }
         return f.hotness >= u32(2)
     }
     if f.icCount == 0 { return f.hotness >= u32(4) }
@@ -6739,6 +7280,10 @@ fn jitSlowBridge(op: int, fnId: int, arg1: int, arg2: int, accBits: int, rbxAddr
     }
     else if op == SLOW_RECOMPILE {
         let _ok = jit.compileFn(mut &vm, arg1)
+        res = js_val.JS_UNDEF
+    }
+    else if op == SLOW_LBBV_COMPILE {
+        jit.compileLbbvBlock(mut &vm, fnId, arg1, arg2)
         res = js_val.JS_UNDEF
     }
     else if op == SLOW_INTRINSIC {
