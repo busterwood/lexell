@@ -329,7 +329,7 @@ pub fn newHeap(): Heap {
         cage: cage,
         cageAddr: addr,
         nurseryTop: NURSERY_BASE,
-        nurseryLimit: NURSERY_BASE + u32(2 * 1024 * 1024),
+        nurseryLimit: NURSERY_BASE + u32(1536 * 1024),
         oldPages: withCapacity(8),
         oldAllocHint: 0,
         oldAllocHint64: 0,
@@ -898,7 +898,7 @@ pub fn (h: mut &Heap) allocCell(shapeId: u32, cap7: bool, stackBase: ptr, active
         if h.gcPhase != GC_IDLE && h.nurseryTop >= h.markTripwire {
             h.markTripwire = h.nurseryTop + u32(256 * 1024)
             if h.gcPhase == GC_MARK && h.majorGreyHead < len(h.majorGreyQueue) {
-                h.stepMajorMark(20480)
+                h.stepMajorMark(16384)
             } else if h.gcPhase == GC_SWEEP_STR {
                 h.stepMajorSweepStr(65536)
                 if h.sweepStrCursor >= h.sweepStrLimit { let _r = h.finalizeMajorGc() }
@@ -1192,6 +1192,24 @@ pub fn (h: mut &Heap) concatStr(a: js_val.JsVal, b: js_val.JsVal): js_val.JsVal 
     if tot <= 6 {
         let pay = (a & js_val.PAYLOAD_MASK) | ((b & js_val.PAYLOAD_MASK) << (la * 8))
         return (js_val.TAG_ISTR_BASE + (u64(tot) << 48)) | pay
+    }
+    // Wave 38b: Reuse freeHeapStrs slot in-place for ropes (zero HeapString struct move / empty str drop!)
+    if len(h.freeHeapStrs) > 0 {
+        let id = pop(mut &h.freeHeapStrs)
+        let idx = int(id)
+        var fl = HSTR_ALIVE | HSTR_ROPE
+        if h.gcPhase == GC_MARK || (h.gcPhase == GC_SWEEP_STR && idx >= h.sweepStrCursor && idx < h.sweepStrLimit) {
+            fl |= HSTR_MARKED
+        }
+        h.heapStrs[idx].flags = fl
+        h.heapStrs[idx].byteLen = u32(tot)
+        h.heapStrs[idx].left = a
+        h.heapStrs[idx].right = b
+        if h.gcPhase == GC_MARK {
+            h.markHeapStr(a)
+            h.markHeapStr(b)
+        }
+        return js_val.valHeapStr(id)
     }
     return h.allocHeapStrRec(HeapString{
         flags: HSTR_ALIVE | HSTR_ROPE, byteLen: u32(tot), text: "",
@@ -1792,8 +1810,8 @@ fn (h: mut &Heap) evacuateOff(oldOff: u32): u32 {
     let newOff = h.allocOldCellRaw(sid, cap7)
     let _cp0 = cMemcpyAddr(h.cageAddr + int(newOff) + 8, h.cageAddr + int(oldOff) + 8, if cap7 { 56 } else { 24 })
     // Evacuate variable-length slice if it lived inside Nursery (fast-skip when rawAux has no ptr bits!)
-    if sid >= FIRST_USER_SCHEMA || ((VAR_AUX_MASK >> int(sid)) & u32(1)) != u32(0) {
-        let auxOff = rawAux & AUX_OFF_MASK
+    let auxOff = rawAux & AUX_OFF_MASK
+    if sid >= FIRST_USER_SCHEMA {
         if auxOff != u32(0) {
             if isInNursery(auxOff) {
                 let capWords = int(h.readU32(auxOff + u32(4)))
@@ -1803,12 +1821,25 @@ fn (h: mut &Heap) evacuateOff(oldOff: u32): u32 {
                 }
                 cPokeI32(h.cage, int((newOff + u32(4)) >> 2), int(js_val.u32BitsToI32(newAux | (if cap7 { AUX_FLAG_CAP7 } else { u32(0) }))))
             } else {
-                // Aux slice was already in Old-Gen variable slab: update its owner back-pointer!
                 h.writeU32(auxOff, newOff)
                 cPokeI32(h.cage, int((newOff + u32(4)) >> 2), int(js_val.u32BitsToI32(auxOff | (if cap7 { AUX_FLAG_CAP7 } else { u32(0) }))))
             }
         }
-    } else {
+    } else if ((VAR_AUX_MASK >> int(sid)) & u32(1)) != u32(0) {
+        if auxOff != u32(0) {
+            if isInNursery(auxOff) {
+                let capWords = int(h.readU32(auxOff + u32(4)))
+                let newAux = h.allocVarSliceOldRaw(newOff, capWords)
+                if capWords > 0 {
+                    let _cp1 = cMemcpyAddr(h.cageAddr + int(newAux) + 8, h.cageAddr + int(auxOff) + 8, capWords * 8)
+                }
+                cPokeI32(h.cage, int((newOff + u32(4)) >> 2), int(js_val.u32BitsToI32(newAux | (if cap7 { AUX_FLAG_CAP7 } else { u32(0) }))))
+            } else {
+                h.writeU32(auxOff, newOff)
+                cPokeI32(h.cage, int((newOff + u32(4)) >> 2), int(js_val.u32BitsToI32(auxOff | (if cap7 { AUX_FLAG_CAP7 } else { u32(0) }))))
+            }
+        }
+    } else if rawAux != u32(0) {
         // Non-var aux (e.g., SCHEMA_CLOSURE fn_id or DOM handle)
         h.setCellAuxRaw(newOff, rawAux)
     }
@@ -1851,23 +1882,40 @@ fn (h: mut &Heap) scanOldCellMinor(cellOff: u32): int {
         let pc = int(h.schemas[int(sid)].propCount)
         let nInline = if pc < cap { pc } else { cap }
         let cellQ = int(cellOff >> 3) + 1
-        for s in 0..nInline {
-            let v = peekU64(h.cage, cellQ + s)
-            let tag = v >> 48
-            if tag == u64(js_val.TAG16_OBJ) {
-                let oldO = u32(v & u64(0xFFFFFFFF))
-                if isInNursery(oldO) {
-                    let newO = h.evacuateOff(oldO)
-                    cPokeI32(h.cage, (cellQ + s) << 1, int(js_val.u32BitsToI32(newO)))
-                } else if isMarking {
-                    h.markOldCell(oldO)
+        if !isMarking {
+            for s in 0..nInline {
+                let v = peekU64(h.cage, cellQ + s)
+                let tag = v >> 48
+                if tag == u64(js_val.TAG16_OBJ) {
+                    let oldO = u32(v & u64(0xFFFFFFFF))
+                    if isInNursery(oldO) {
+                        let newO = h.evacuateOff(oldO)
+                        cPokeI32(h.cage, (cellQ + s) << 1, int(js_val.u32BitsToI32(newO)))
+                    }
+                } else if tag == u64(js_val.TAG16_ACCESSOR) {
+                    let nv = h.evacuateVal(v)
+                    if nv != v { pokeU64(h.cage, cellQ + s, nv) }
                 }
-            } else if isMarking && tag == u64(js_val.TAG16_HSTR) {
-                h.markHeapStr(v)
-            } else if tag == u64(js_val.TAG16_ACCESSOR) {
-                let nv = h.evacuateVal(v)
-                if nv != v { pokeU64(h.cage, cellQ + s, nv) }
-                if isMarking { h.markValMajor(nv) }
+            }
+        } else {
+            for s in 0..nInline {
+                let v = peekU64(h.cage, cellQ + s)
+                let tag = v >> 48
+                if tag == u64(js_val.TAG16_OBJ) {
+                    let oldO = u32(v & u64(0xFFFFFFFF))
+                    if isInNursery(oldO) {
+                        let newO = h.evacuateOff(oldO)
+                        cPokeI32(h.cage, (cellQ + s) << 1, int(js_val.u32BitsToI32(newO)))
+                    } else {
+                        h.markOldCell(oldO)
+                    }
+                } else if tag == u64(js_val.TAG16_HSTR) {
+                    h.markHeapStr(v)
+                } else if tag == u64(js_val.TAG16_ACCESSOR) {
+                    let nv = h.evacuateVal(v)
+                    if nv != v { pokeU64(h.cage, cellQ + s, nv) }
+                    h.markValMajor(nv)
+                }
             }
         }
         if pc > cap {
@@ -2055,36 +2103,59 @@ pub fn (h: mut &Heap) collectMinor(stackBase: ptr, activeRbx: ptr): GcStats {
         pokeU64(h.cage, int(CAGE_STACK_HIGH_OFF >> 3), js_val.intBitsToU64(activeStkAddr + scannedSlots * 8))
     }
 
-    // 3. Scan dirty 512B cards in Old-Gen Card Table (bit 0 = Minor GC; preserve bit 1 when GC_MARK active!)
+    // 3. Scan dirty 512B cards in Old-Gen Card Table (8-card qword scan + tzcnt occupied-unit skip!)
     let firstCard = int(OLD_CELL_BASE >> CARD_SHIFT)
     let lastCard = int(h.oldHighWater >> CARD_SHIFT)
     let keepMajorBit = h.gcPhase == GC_MARK
     var ci = firstCard
     while ci < lastCard {
-        // Fast 8-card (4 KB heap) skip when aligned
         if (ci & 7) == 0 && ci + 8 <= lastCard {
-            let word = h.readU64(CARD_BASE + u32(ci))
-            if (word & u64(0x0101010101010101)) == u64(0) { ci += 8; continue }
+            let qIdx = int((CARD_BASE + u32(ci)) >> 3)
+            let word = peekU64(h.cage, qIdx)
+            if word == u64(0) { ci += 8; continue }
+            var minorMask = word & u64(0x0101010101010101)
+            if minorMask == u64(0) {
+                if !keepMajorBit { pokeU64(h.cage, qIdx, u64(0)) }
+                ci += 8
+                continue
+            }
+            pokeU64(h.cage, qIdx, if keepMajorBit { word & u64(0x0202020202020202) } else { u64(0) })
+            while minorMask != u64(0) {
+                let k = int(minorMask.trailingZeros()) >> 3
+                minorMask &= ~(u64(0xFF) << (k * 8))
+                let cardOff = u32(ci + k) << CARD_SHIFT
+                let pageIdx = int((cardOff - OLD_CELL_BASE) >> 16)
+                if pageIdx >= 0 && pageIdx < len(h.oldPages) {
+                    let unitStart = int((cardOff - h.oldPages[pageIdx].baseOff) >> 5)
+                    let w = unitStart >> 6
+                    let shift = unitStart & 63
+                    var bits = (h.oldPages[pageIdx].allocBits[w] >> shift) & u64(0xFFFF)
+                    while bits != u64(0) {
+                        let b = int(bits.trailingZeros())
+                        let cellOff = h.oldPages[pageIdx].baseOff + u32((unitStart + b) * 32)
+                        let step = h.scanOldCellMinor(cellOff)
+                        bits &= ~((if step == 2 { u64(3) } else { u64(1) }) << b)
+                    }
+                }
+            }
+            ci += 8
+            continue
         }
         let cb = h.readU8(CARD_BASE + u32(ci))
         if (cb & byte(1)) != byte(0) {
             h.writeU8(CARD_BASE + u32(ci), if keepMajorBit { cb & byte(2) } else { byte(0) })
             let cardOff = u32(ci) << CARD_SHIFT
-            let pageIdx = int((cardOff - OLD_CELL_BASE) / OLD_PAGE_BYTES)
+            let pageIdx = int((cardOff - OLD_CELL_BASE) >> 16)
             if pageIdx >= 0 && pageIdx < len(h.oldPages) {
                 let unitStart = int((cardOff - h.oldPages[pageIdx].baseOff) >> 5)
-                var u = unitStart
-                let uEnd = unitStart + 16
-                while u < uEnd {
-                    let w = u >> 6
-                    let b = u & 63
-                    if (h.oldPages[pageIdx].allocBits[w] & (u64(1) << b)) != u64(0) {
-                        let cellOff = h.oldPages[pageIdx].baseOff + u32(u * 32)
-                        let step = h.scanOldCellMinor(cellOff)
-                        u += step
-                    } else {
-                        u += 1
-                    }
+                let w = unitStart >> 6
+                let shift = unitStart & 63
+                var bits = (h.oldPages[pageIdx].allocBits[w] >> shift) & u64(0xFFFF)
+                while bits != u64(0) {
+                    let b = int(bits.trailingZeros())
+                    let cellOff = h.oldPages[pageIdx].baseOff + u32((unitStart + b) * 32)
+                    let step = h.scanOldCellMinor(cellOff)
+                    bits &= ~((if step == 2 { u64(3) } else { u64(1) }) << b)
                 }
             }
         } else if !keepMajorBit && cb != byte(0) {
@@ -2393,30 +2464,47 @@ fn (h: mut &Heap) finishMajorMarkAndSweepCells(stackBase: ptr, activeRbx: ptr) {
     var ci = firstCard
     while ci < lastCard {
         if (ci & 7) == 0 && ci + 8 <= lastCard {
-            let word = h.readU64(CARD_BASE + u32(ci))
-            if (word & u64(0x0202020202020202)) == u64(0) { ci += 8; continue }
+            let qIdx = int((CARD_BASE + u32(ci)) >> 3)
+            let word = peekU64(h.cage, qIdx)
+            if word == u64(0) { ci += 8; continue }
+            var majMask = word & u64(0x0202020202020202)
+            pokeU64(h.cage, qIdx, u64(0))
+            while majMask != u64(0) {
+                let k = int(majMask.trailingZeros()) >> 3
+                majMask &= ~(u64(0xFF) << (k * 8))
+                let cardOff = u32(ci + k) << CARD_SHIFT
+                let pageIdx = int((cardOff - OLD_CELL_BASE) >> 16)
+                if pageIdx >= 0 && pageIdx < len(h.oldPages) {
+                    let unitStart = int((cardOff - h.oldPages[pageIdx].baseOff) >> 5)
+                    let w = unitStart >> 6
+                    let shift = unitStart & 63
+                    var bits = ((h.oldPages[pageIdx].allocBits[w] & h.oldPages[pageIdx].markBits[w]) >> shift) & u64(0xFFFF)
+                    while bits != u64(0) {
+                        let b = int(bits.trailingZeros())
+                        let cellOff = h.oldPages[pageIdx].baseOff + u32((unitStart + b) * 32)
+                        let step = h.scanOldCellMajor(cellOff)
+                        bits &= ~((if step == 2 { u64(3) } else { u64(1) }) << b)
+                    }
+                }
+            }
+            ci += 8
+            continue
         }
         let cb = h.readU8(CARD_BASE + u32(ci))
         if (cb & byte(2)) != byte(0) {
             h.writeU8(CARD_BASE + u32(ci), byte(0))
             let cardOff = u32(ci) << CARD_SHIFT
-            let pageIdx = int((cardOff - OLD_CELL_BASE) / OLD_PAGE_BYTES)
+            let pageIdx = int((cardOff - OLD_CELL_BASE) >> 16)
             if pageIdx >= 0 && pageIdx < len(h.oldPages) {
                 let unitStart = int((cardOff - h.oldPages[pageIdx].baseOff) >> 5)
-                var u = unitStart
-                let uEnd = unitStart + 16
-                while u < uEnd {
-                    let w = u >> 6
-                    let b = u & 63
-                    let bit = u64(1) << b
-                    if (h.oldPages[pageIdx].allocBits[w] & bit) != u64(0) &&
-                       (h.oldPages[pageIdx].markBits[w] & bit) != u64(0) {
-                        let cellOff = h.oldPages[pageIdx].baseOff + u32(u * 32)
-                        let step = h.scanOldCellMajor(cellOff)
-                        u += step
-                    } else {
-                        u += 1
-                    }
+                let w = unitStart >> 6
+                let shift = unitStart & 63
+                var bits = ((h.oldPages[pageIdx].allocBits[w] & h.oldPages[pageIdx].markBits[w]) >> shift) & u64(0xFFFF)
+                while bits != u64(0) {
+                    let b = int(bits.trailingZeros())
+                    let cellOff = h.oldPages[pageIdx].baseOff + u32((unitStart + b) * 32)
+                    let step = h.scanOldCellMajor(cellOff)
+                    bits &= ~((if step == 2 { u64(3) } else { u64(1) }) << b)
                 }
             }
         }
