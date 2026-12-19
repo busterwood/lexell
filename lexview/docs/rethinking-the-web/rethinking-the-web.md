@@ -53,7 +53,10 @@ What we call "a web page" was never a single medium. It is **three distinct jobs
 2. **`LexDoc` (The Knowledge & Prose Ribbon):** Built for Wikipedia, documentation, journalism, and books. Content arrives as pure semantic prose—and **the human reader** owns typography, text scale, dark mode, and reading comfort.
 3. **`Media` & `.lexw` Widgets (Direct Streams & Fenced Compute):** Built for video streams, charts, spreadsheets, CAD, and bespoke controls. When an interface genuinely needs millisecond local calculation or custom vector graphics, markup gets out of the way and hands a zero-authority rectangle to a compiled, cached widget.
 
-Instead of stuffing toolbars and canvases *inside* a text document, we invert the hierarchy: **the window is a spatial shell, and each pane mounts the exact protocol built for its job.**
+Instead of forcing a text document to own the entire application window, we invert the root hierarchy: **the outer window is a spatial shell, and any surface can delegate a fenced sub-rectangle back to the compositor.**
+
+> **Wait—does separating protocols mean you can't put a video, a live chart, or an interactive poll in the middle of an article?**
+> Not at all. Separation applies to **parsers and styling rules**, not visual nesting. When a `LexDoc` article includes `![video aspect=16:9](media://...)` between two paragraphs, the document engine only needs to know one thing: *"reserve a `width × 9/16` blank rectangle in the vertical reading flow."* It hands those exact pixel coordinates to the compositor, which renders the hardware video decoder (or `.lexw` widget, or `LexShell` mini-form) right inside that moving scroll window—with zero layout shift when it loads and zero CSS/script leakage in either direction.
 
 ---
 
