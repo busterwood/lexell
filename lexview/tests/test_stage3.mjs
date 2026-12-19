@@ -148,7 +148,7 @@ function readSlots() {
   const embedSlot = slots.find((s) => s.kind === 1);
   const videoSlot = slots.find((s) => s.kind === 2);
   assert.equal(embedSlot.uri, "https://cdn.example.org/sim/cap-partition.lexw");
-  assert.equal(videoSlot.uri, "/media/podc-2000-brewer-keynote.mp4");
+  assert.equal(videoSlot.uri, "./media/cap-demo.mp4");
   assert.ok(Math.abs(embedSlot.w / embedSlot.h - 16 / 5) < 0.02, "16:5 aspect ratio preserved");
 
   // Verify integrity="sha256-4a89f0..." stored in cold slot metadata!
@@ -185,7 +185,7 @@ function readSlots() {
   assert.equal(widget.ok, true);
   assert.equal(widget.contentType, "application/lex-widget");
 
-  const video = await backend.getStream("/media/podc-2000-brewer-keynote.mp4", { expect: "media" });
+  const video = await backend.getStream("./media/cap-demo.mp4", { expect: "media" });
   assert.equal(video.ok, true);
   assert.equal(video.contentType, "video/mp4");
 
@@ -217,7 +217,7 @@ function readSlots() {
       const full = path.join(dir, ent.name);
       if (ent.isDirectory()) {
         checked += checkDir(full, label);
-      } else if (!ent.name.endsWith(".wasm")) {
+      } else if (!/\.(wasm|mp4|png|jpe?g|webp)$/i.test(ent.name)) {
         const txt = fs.readFileSync(full, "utf8");
         const m1 = txt.match(forbiddenUriRe);
         assert.equal(m1, null, `${label}/${ent.name} contains forbidden custom URI scheme: ${m1}`);
@@ -311,7 +311,116 @@ function readSlots() {
   for (let i = 0; i < 30; i++) ex.lv_tick(16);
   const syHome = withStr("doc:root", (p, n) => ex.lv_get_pane_scroll(p, n));
   assert.equal(syHome, 0, `Home should return doc scroll to 0, got ${syHome}`);
-  console.log(`PASS [6/6] Keyboard navigation verified (ArrowUp/Down thread stepping, / + ArrowDown + Enter search, PageDown=${syAfterPgDn}px -> Home=0px)`);
+  console.log(`PASS [6/7] Keyboard navigation verified (ArrowUp/Down thread stepping, / + ArrowDown + Enter search, PageDown=${syAfterPgDn}px -> Home=0px)`);
+}
+
+// =========================================================================
+// TEST 7: Dirty-Only lv_pointer_move + Hovered Link Bridge (lv_hover_info)
+// =========================================================================
+{
+  function readHoverInfo() {
+    const ptr = ex.lv_hover_info() >>> 0;
+    assert.ok(ptr > 0, "lv_hover_info() must return valid pointer");
+    const i32 = new Int32Array(wasmMemory.buffer, ptr, 7);
+    const f32 = new Float32Array(wasmMemory.buffer, ptr, 7);
+    const u32 = new Uint32Array(wasmMemory.buffer, ptr, 7);
+    return {
+      isLink: i32[0] === 1,
+      x: f32[1], y: f32[2], w: f32[3], h: f32[4],
+      href: u32[6] > 0 ? readStr(u32[5], u32[6]) : "",
+    };
+  }
+
+  const shellSrc = `<Shell dir="col" w="grow" h="grow" theme="slate">
+  <Param name="page" value="overview" />
+  <Row h="fixed(48)" pad="0 4" gap="3" align="center" bg="surface-raised">
+    <Text weight="bold" size="lg">lexell.net</Text>
+    <Spacer w="grow(1)" />
+    <Button id="btn-gh" variant="ghost" label="GitHub" navigate="https://github.com/busterwood/lexell" />
+  </Row>
+  <Row w="grow" h="grow(1)">
+    <Viewport w="fixed(240)" h="grow" bg="surface">
+      <Mount module="nav" src="/site/nav.lexsh" defer="eager" bind:active="{page}" on:select="set(page = event.id)" />
+    </Viewport>
+    <Viewport w="grow(1)" h="grow" bg="bg">
+      <Mount slot="reader" src="/site/docs/{page}.lexd" defer="eager" expect="doc" />
+    </Viewport>
+  </Row>
+</Shell>`;
+  const navSrc = `<Scroll id="nav-scroll" w="grow" h="grow" pad="3" gap="1">
+  <Item id="overview" pad="1 3" h="fixed(32)"><Text size="sm">Overview</Text></Item>
+  <Item id="lexdb" pad="1 3" h="fixed(32)"><Text size="sm">LexDB</Text></Item>
+</Scroll>`;
+  const docSrc = `# Overview\n\nRead the [LexDB internals](/docs/lexdb) guide for details.\n`;
+
+  ex.lv_init(1280, 800);
+  withStr(shellSrc, (p, n) => ex.lv_load_shell(p, n));
+  withStr("/site/nav.lexsh", (kp, kn) => withStr(navSrc, (dp, dn) => ex.lv_mount_stream(kp, kn, 1, dp, dn)));
+  withStr("/site/docs/overview.lexd", (kp, kn) => withStr(docSrc, (dp, dn) => ex.lv_mount_stream(kp, kn, 2, dp, dn)));
+  ex.lv_render();
+
+  // Move over plain empty background twice -> second move must report dirty=0, needsDwell=0, isLink=false
+  const bg1 = ex.lv_pointer_move(600, 700);
+  const bg2 = ex.lv_pointer_move(604, 702);
+  assert.equal(bg2 & 16, 0, "moving across empty background must have dirty=0");
+  assert.equal(bg2 & 32, 0, "empty background must have needsDwell=0");
+  assert.equal(readHoverInfo().isLink, false);
+
+  // Move into sidebar nav <Item id="lexdb"> (y ~ 48 + 12 + 32 + 4 + 16 = 112, x = 80)
+  const nav1 = ex.lv_pointer_move(80, 108);
+  assert.equal(nav1 & 15, 1, "sidebar nav item cursor must be CUR_POINTER");
+  assert.equal(nav1 & 16, 16, "entering sidebar nav item must return dirty=1");
+  assert.equal(nav1 & 32, 32, "prefetchable nav item must set needsDwell=1");
+  const navInfo = readHoverInfo();
+  assert.equal(navInfo.isLink, true);
+  assert.equal(navInfo.href, "/docs/lexdb");
+  assert.ok(navInfo.w > 100 && navInfo.h >= 28, `invalid nav link rect: ${JSON.stringify(navInfo)}`);
+
+  // Move 2px inside the SAME sidebar nav item -> dirty MUST be 0!
+  const nav2 = ex.lv_pointer_move(82, 109);
+  assert.equal(nav2 & 16, 0, "moving inside same sidebar nav item must return dirty=0");
+
+  // Move into <Button navigate="https://github.com/busterwood/lexell"> (top-right, x ~ 1230, y ~ 24)
+  const btn1 = ex.lv_pointer_move(1230, 24);
+  assert.equal(btn1 & 15, 1, "navigate button cursor must be CUR_POINTER");
+  assert.equal(btn1 & 16, 16, "entering navigate button must return dirty=1");
+  const btnInfo = readHoverInfo();
+  assert.equal(btnInfo.isLink, true);
+  assert.equal(btnInfo.href, "https://github.com/busterwood/lexell");
+  assert.ok(btnInfo.w > 40 && btnInfo.h > 20, `invalid button rect: ${JSON.stringify(btnInfo)}`);
+
+  // Move 2px inside the SAME button -> dirty MUST be 0!
+  const btn2 = ex.lv_pointer_move(1232, 25);
+  assert.equal(btn2 & 16, 0, "moving inside same navigate button must return dirty=0");
+
+  // Find the inline LexDoc link "LexDB internals" from lv_texts and hover it!
+  const tCount = ex.lv_texts_count(), tPtr = ex.lv_texts_ptr() >>> 0, tStride = ex.lv_text_stride();
+  const tf32 = new Float32Array(wasmMemory.buffer, tPtr, tCount * tStride);
+  const tu32 = new Uint32Array(wasmMemory.buffer, tPtr, tCount * tStride);
+  let linkPt = null;
+  for (let i = 0; i < tCount; i++) {
+    const b = i * tStride;
+    const s = readStr(tu32[b + 9], tu32[b + 10]);
+    if (s.includes("LexDB internals")) { linkPt = { x: Math.round(tf32[b] + 10), y: Math.round(tf32[b + 1] + 6) }; break; }
+  }
+  assert.ok(linkPt, "inline link text run not found");
+  const lnk1 = ex.lv_pointer_move(linkPt.x, linkPt.y);
+  assert.equal(lnk1 & 15, 1, "inline link cursor must be CUR_POINTER");
+  assert.equal(lnk1 & 16, 16, "entering inline link must return dirty=1");
+  const lnkInfo = readHoverInfo();
+  assert.equal(lnkInfo.isLink, true);
+  assert.equal(lnkInfo.href, "/docs/lexdb");
+  assert.ok(lnkInfo.w > 40 && lnkInfo.h > 10, `invalid inline link rect: ${JSON.stringify(lnkInfo)}`);
+
+  // Move 2px inside the SAME inline link -> dirty MUST be 0!
+  const lnk2 = ex.lv_pointer_move(linkPt.x + 2, linkPt.y);
+  assert.equal(lnk2 & 16, 0, "moving inside same inline link must return dirty=0");
+
+  // Dwell completes after >=80ms, then lv_tick returns 0 (0.0% idle CPU!)
+  assert.ok((ex.lv_tick(100) & 4) !== 0, "dwell should emit prefetch once");
+  assert.equal(ex.lv_tick(16), 0, "idle lv_tick must return 0 after dwell completes");
+
+  console.log(`PASS [7/7] Dirty-only lv_pointer_move (same-item dirty=0) + lv_hover_info() verified across nav, button & inline link`);
 }
 
 console.log("\nALL STAGE 3 NODE TESTS PASSED!");

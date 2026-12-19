@@ -1,0 +1,180 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { resolveImageUri } from "../web/lexw-runner.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const wasmPath = path.join(__dirname, "..", "web", "lexview.wasm");
+const wasmBytes = fs.readFileSync(wasmPath);
+
+const decoder = new TextDecoder("utf-8");
+const encoder = new TextEncoder();
+let wasmMemory = null;
+function readStr(ptr, len) {
+  return decoder.decode(new Uint8Array(wasmMemory.buffer, ptr >>> 0, len >>> 0));
+}
+
+const { instance } = await WebAssembly.instantiate(wasmBytes, {
+  env: {
+    host_measure_text(ptr, len, sizePx, styleFlags) {
+      if (!wasmMemory || len <= 0) return 0;
+      const s = readStr(ptr, len);
+      const factor = (styleFlags & 4) ? 0.60 : ((styleFlags & 1) ? 0.58 : 0.54);
+      return Math.max(1, Math.round(Array.from(s).length * sizePx * factor * 16));
+    },
+    wasm_trap(ptr, len) {
+      throw new Error(`WASM trap: ${wasmMemory ? readStr(ptr, len) : ptr}`);
+    },
+  },
+});
+const ex = instance.exports;
+wasmMemory = ex.memory;
+
+function withStr(str, fn) {
+  const enc = encoder.encode(str);
+  const p = ex.wasm_alloc(Math.max(1, enc.length));
+  if (enc.length > 0) new Uint8Array(wasmMemory.buffer, p >>> 0, enc.length).set(enc);
+  try { return fn(p, enc.length); } finally { ex.wasm_free(p); }
+}
+
+function readTexts() {
+  const n = ex.lv_texts_count(), s = ex.lv_text_stride(), ptr = ex.lv_texts_ptr() >>> 0;
+  if (!n) return [];
+  const f32 = new Float32Array(wasmMemory.buffer, ptr, n * s);
+  const u32 = new Uint32Array(wasmMemory.buffer, ptr, n * s);
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    const b = i * s;
+    out.push({ x: f32[b], y: f32[b + 1], sz: f32[b + 2], style: u32[b + 3], text: readStr(u32[b + 9], u32[b + 10]) });
+  }
+  return out;
+}
+
+function readSlots() {
+  const n = ex.lv_slots_count(), s = ex.lv_slot_stride(), ptr = ex.lv_slots_ptr() >>> 0;
+  if (!n) return [];
+  const f32 = new Float32Array(wasmMemory.buffer, ptr, n * s);
+  const i32 = new Int32Array(wasmMemory.buffer, ptr, n * s);
+  const u32 = new Uint32Array(wasmMemory.buffer, ptr, n * s);
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    const b = i * s;
+    out.push({
+      slotId: i32[b], kind: i32[b + 1],
+      x: f32[b + 2], y: f32[b + 3], w: f32[b + 4], h: f32[b + 5],
+      uri: readStr(u32[b + 10], u32[b + 11]),
+    });
+  }
+  return out;
+}
+
+const sampleDoc = `---
+title: LexDoc Tables & Images Test
+published: 2026-12-19
+tags: [lexview, tables, images]
+---
+
+# Lexell Overview
+
+#### Benchmark Summary
+
+| Area | Lexell | Baseline | Notes |
+|---|---:|---:|---|
+| Compile | **24.8 ms** | 54.5 ms | \`lxlc\` native build with [details](/docs/performance) |
+| HTTP/3 | **420k req/s** | 210k req/s | Zero-allocation framing and *fast* path |
+
+![image aspect=840:270 dark=./media/compile-dark.svg light=./media/compile-light.svg alt="Compile Chart"](./media/compile-light.svg)
+
+![image aspect=390:844 maxw=340 alt="Mobile Screenshot"](./media/mobile-cap.png)
+
+![Plain Markdown Screenshot](./media/plain-shot.png)
+
+![video aspect=16:9 defer=click poster=/assets/video/taskman-demo-poster.jpg title="Taskman Walkthrough"](/assets/video/taskman-demo.mp4)
+
+\`\`\`mermaid
+flowchart LR
+  A[LexDoc] --> B[WebGL2]
+\`\`\`
+`;
+
+// 1. Parse & layout on desktop 1280x800
+ex.lv_init(1280, 800);
+const blocks = withStr(sampleDoc, (p, n) => ex.lv_load_doc(p, n));
+assert.ok(blocks >= 6, `expected >= 6 blocks, got ${blocks}`);
+ex.lv_render();
+
+const texts = readTexts();
+const joined = texts.map((t) => t.text).join(" ");
+assert.ok(joined.includes("Benchmark Summary"), "H4 heading must render");
+assert.ok(joined.includes("Area") && joined.includes("Compile") && joined.includes("24.8 ms"), "Table header and body cells must render");
+assert.ok(joined.includes("lxlc"), "Inline code inside table cell must render");
+assert.ok(joined.includes("details"), "Inline link inside table cell must render");
+assert.ok(joined.includes("mermaid") && joined.includes("flowchart LR"), "Mermaid block must render with badge");
+
+// Verify table column ordering: Area.x < Lexell.x < Baseline.x < Notes.x
+const hdrArea = texts.find((t) => t.text === "Area");
+const hdrLexell = texts.find((t) => t.text === "Lexell");
+const hdrBaseline = texts.find((t) => t.text === "Baseline");
+const hdrNotes = texts.find((t) => t.text === "Notes");
+assert.ok(hdrArea && hdrLexell && hdrBaseline && hdrNotes, "All 4 table header columns must exist");
+assert.ok(hdrArea.x < hdrLexell.x && hdrLexell.x < hdrBaseline.x && hdrBaseline.x < hdrNotes.x,
+  `Table columns must be strictly ordered left-to-right: ${hdrArea.x}, ${hdrLexell.x}, ${hdrBaseline.x}, ${hdrNotes.x}`);
+assert.ok(hdrNotes.x - hdrBaseline.x < 300 && (hdrArea.x < hdrLexell.x), "Proportional column widths applied");
+console.log(`PASS [1/4] BLK_TABLE + BLK_H4 + mermaid parsed & laid out (cols at x=${hdrArea.x.toFixed(0)}, ${hdrLexell.x.toFixed(0)}, ${hdrBaseline.x.toFixed(0)}, ${hdrNotes.x.toFixed(0)})`);
+
+// 2. Verify all 3 BLK_IMAGE slots + 1 BLK_VIDEO slot with poster/title metadata
+const slots = readSlots();
+assert.equal(slots.length, 4, `expected 4 slots (3 image + 1 video), got ${slots.length}`);
+const imgSlots = slots.filter((s) => s.kind === 3);
+const vidSlots = slots.filter((s) => s.kind === 2);
+assert.equal(imgSlots.length, 3, "Expected 3 SLOT_IMAGE slots");
+assert.equal(vidSlots.length, 1, "Expected 1 SLOT_VIDEO slot");
+
+const chartSlot = imgSlots[0];
+assert.equal(chartSlot.uri, "./media/compile-dark.svg|./media/compile-light.svg");
+assert.ok(Math.abs(chartSlot.w / chartSlot.h - 840 / 270) < 0.02, `chart aspect ratio mismatch: ${chartSlot.w}/${chartSlot.h}`);
+
+const mobileSlot = imgSlots[1];
+assert.equal(mobileSlot.uri, "./media/mobile-cap.png");
+assert.ok(Math.abs(mobileSlot.w - 340) < 0.5, `maxw=340 must clamp slot width to 340, got ${mobileSlot.w}`);
+assert.ok(Math.abs(mobileSlot.w / mobileSlot.h - 390 / 844) < 0.02, `mobile aspect ratio mismatch: ${mobileSlot.w}/${mobileSlot.h}`);
+
+const plainSlot = imgSlots[2];
+assert.equal(plainSlot.uri, "./media/plain-shot.png");
+assert.ok(Math.abs(plainSlot.w / plainSlot.h - 16 / 10) < 0.02, `plain image default 16:10 mismatch: ${plainSlot.w}/${plainSlot.h}`);
+
+const vidSlot = vidSlots[0];
+assert.equal(vidSlot.uri, "/assets/video/taskman-demo.mp4");
+assert.ok(Math.abs(vidSlot.w / vidSlot.h - 16 / 9) < 0.02, `video 16:9 mismatch: ${vidSlot.w}/${vidSlot.h}`);
+assert.equal(ex.lv_stat(2, vidSlot.slotId), 2, "video deferMode must be DEFER_CLICK (2)");
+const vMetaLen = ex.lv_stat(10, vidSlot.slotId);
+assert.ok(vMetaLen > 0, "video slot must carry title|poster metadata");
+const vMeta = readStr(ex.lv_stat(11, 0) >>> 0, vMetaLen);
+assert.equal(vMeta, "Taskman Walkthrough|/assets/video/taskman-demo-poster.jpg");
+console.log(`PASS [2/4] BLK_IMAGE + BLK_VIDEO slots verified (chart=${chartSlot.w.toFixed(0)}x${chartSlot.h.toFixed(0)}, mobile=${mobileSlot.w.toFixed(0)}x${mobileSlot.h.toFixed(0)}, video=${vidSlot.w.toFixed(0)}x${vidSlot.h.toFixed(0)} meta="${vMeta}")`);
+
+// 3. Verify dark/light theme URI resolution
+assert.equal(resolveImageUri(chartSlot.uri, "slate"), "./media/compile-dark.svg");
+assert.equal(resolveImageUri(chartSlot.uri, "obsidian"), "./media/compile-dark.svg");
+assert.equal(resolveImageUri(chartSlot.uri, "nordic"), "./media/compile-light.svg");
+assert.equal(resolveImageUri(chartSlot.uri, "sepia"), "./media/compile-light.svg");
+assert.equal(resolveImageUri(plainSlot.uri, "nordic"), "./media/plain-shot.png");
+console.log("PASS [3/4] Dark/light theme image variant resolution verified (slate/obsidian -> dark, nordic/sepia -> light)");
+
+// 4. Verify zero heap growth over 250 consecutive render frames with tables + images!
+ex.lv_set_doc_scroll(10);
+ex.lv_render();
+const heapBefore = ex.wasm_heap_used();
+const pagesBefore = wasmMemory.buffer.byteLength;
+for (let i = 0; i < 250; i++) {
+  ex.lv_set_doc_scroll(i % 200);
+  ex.lv_render();
+}
+const heapAfter = ex.wasm_heap_used();
+const pagesAfter = wasmMemory.buffer.byteLength;
+assert.equal(heapAfter, heapBefore, `Heap grew over 250 frames: ${heapBefore} -> ${heapAfter}`);
+assert.equal(pagesAfter, pagesBefore, `Linear memory grew over 250 frames: ${pagesBefore} -> ${pagesAfter}`);
+console.log(`PASS [4/4] Zero heap growth over 250 table+image render frames (heap=${heapAfter} B, linearMem=${pagesAfter / 1024} KiB)`);
+
+console.log("\nALL STAGE 4 LEXDOC TABLE & IMAGE TESTS PASSED!");

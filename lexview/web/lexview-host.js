@@ -1,5 +1,5 @@
 /* LexView WebGL2 SDF + Text Atlas + Interactive Compositor Host */
-import { LexWWidgetSurface, buildMediaSlotEl, buildImageSlotEl } from './lexw-runner.js';
+import { LexWWidgetSurface, buildMediaSlotEl, buildImageSlotEl, resolveImageUri, createNativeLink, FindController } from './lexw-runner.js';
 
 const QUAD_VERT = `#version 300 es
 precision highp float; precision highp int;
@@ -175,6 +175,8 @@ export class LexViewHost {
     this.canvas = canvas;
     this.slotLayer = slotLayer;
     this.nativeInput = opts.nativeInput || null;
+    this.resolveHref = opts.resolveHref || ((h) => h);
+    this.onToggleSource = opts.onToggleSource || null;
     this.onEvent = opts.onEvent || null;
     this.onTelemetry = opts.onTelemetry || null;
     this.encoder = new TextEncoder();
@@ -185,14 +187,20 @@ export class LexViewHost {
     this.lexwSurfaces = new Map();
     this.schedStats = { opens: 0, images: 0, prefetches: 0, cancels: 0 };
     this.scrollY = 0; this.themeName = 'slate'; this.rtl = false; this.metered = false;
-    this.wasmBytesLen = 0; this.rafId = 0; this.lastTickTs = 0;
+    this.wasmBytesLen = 0; this.rafId = 0; this.lastTickTs = 0; this._renderRaf = 0;
+    this._rectW = 0; this._rectH = 0; this._rectL = 0; this._rectT = 0; this._dpr = 1; this._sizeDirty = true;
     this.telemetry = { quadCount: 0, textCount: 0, slotCount: 0, layoutMs: 0, renderMs: 0, docHeight: 0, sched: this.schedStats };
+
+    this.linkBridge = this.slotLayer ? createNativeLink(this.slotLayer, this) : null;
+    this.find = canvas.parentElement ? new FindController(canvas.parentElement, this, fontSpec) : null;
 
     const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, premultipliedAlpha: true, preserveDrawingBuffer: true });
     if (!gl) throw new Error('WebGL2 required');
     this.gl = gl;
 
     this.quadProg = compileProgram(gl, QUAD_VERT, QUAD_FRAG);
+    this.qLocRes = gl.getUniformLocation(this.quadProg, 'u_res');
+    this.qLocDpr = gl.getUniformLocation(this.quadProg, 'u_dpr');
     this.quadVao = gl.createVertexArray(); this.quadVbo = gl.createBuffer();
     gl.bindVertexArray(this.quadVao); gl.bindBuffer(gl.ARRAY_BUFFER, this.quadVbo);
     const qA = (l, s, t, n, o) => { gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l, s, t, n, 52, o); gl.vertexAttribDivisor(l, 1); };
@@ -201,6 +209,9 @@ export class LexViewHost {
     gl.enableVertexAttribArray(5); gl.vertexAttribIPointer(5, 1, gl.UNSIGNED_INT, 52, 48); gl.vertexAttribDivisor(5, 1);
 
     this.textProg = compileProgram(gl, TEXT_VERT, TEXT_FRAG);
+    this.tLocRes = gl.getUniformLocation(this.textProg, 'u_res');
+    this.tLocDpr = gl.getUniformLocation(this.textProg, 'u_dpr');
+    this.tLocAtlas = gl.getUniformLocation(this.textProg, 'u_atlas');
     this.textVao = gl.createVertexArray(); this.textVbo = gl.createBuffer();
     gl.bindVertexArray(this.textVao); gl.bindBuffer(gl.ARRAY_BUFFER, this.textVbo);
     const tA = (l, s, t, n, o) => { gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l, s, t, n, 52, o); gl.vertexAttribDivisor(l, 1); };
@@ -211,6 +222,7 @@ export class LexViewHost {
     this.textInstBuf = new ArrayBuffer(52 * 512);
     this.textInstF32 = new Float32Array(this.textInstBuf);
     this.textInstU32 = new Uint32Array(this.textInstBuf);
+    this._bindResizeObserver();
     this._bindInputHandlers();
   }
 
@@ -235,9 +247,10 @@ export class LexViewHost {
     });
     this.ex = instance.exports;
     this.memory = this.ex.memory;
-    const r = this.canvas.getBoundingClientRect();
-    this.ex.lv_init(Math.max(1, Math.round(r.width)), Math.max(1, Math.round(r.height)));
+    this._refreshRect();
+    this.ex.lv_init(Math.max(1, Math.round(this._rectW)), Math.max(1, Math.round(this._rectH)));
     this.ex.lv_set_dpr(Math.round((window.devicePixelRatio || 1) * 1000));
+    this.resize(true);
   }
 
   readStr(p, n) { return this.decoder.decode(new Uint8Array(this.memory.buffer, p >>> 0, n >>> 0)); }
@@ -260,6 +273,13 @@ export class LexViewHost {
     this.themeName = name;
     this.withWasmStr(name, (p, n) => this.ex.lv_set_theme(p, n));
     for (const w of this.lexwSurfaces.values()) w.setTheme(name);
+    for (const el of this.slotEls.values()) {
+      if (el.dataset.realImg === '1' && el.dataset.uri) {
+        const img = el.firstElementChild;
+        const nextSrc = resolveImageUri(el.dataset.uri, name);
+        if (img && img.getAttribute('src') !== nextSrc) img.setAttribute('src', nextSrc);
+      }
+    }
   }
   setReaderScale(pct) { this.ex.lv_set_reader_scale(pct); }
   setParam(k, v) { this.withWasmStr(k, (kp, kn) => this.withWasmStr(v, (vp, vn) => this.ex.lv_set_param(kp, kn, vp, vn))); }
@@ -271,10 +291,71 @@ export class LexViewHost {
     this.slotEls.clear();
     this.lexwSurfaces.clear();
     this._hideNativeInput();
+    if (this.linkBridge) this.linkBridge.hide();
+  }
+
+  _refreshRect() {
+    const r = this.canvas.getBoundingClientRect();
+    this._rectL = r.left; this._rectT = r.top;
+    this._rectW = r.width; this._rectH = r.height;
+    this._sizeDirty = true;
+  }
+
+  _bindResizeObserver() {
+    if (typeof ResizeObserver !== 'undefined') {
+      this._ro = new ResizeObserver(() => {
+        this._refreshRect();
+        if (this.ex) { this.resize(true); this.scheduleRender(); }
+      });
+      this._ro.observe(this.canvas);
+    }
+    window.addEventListener('resize', () => { this._refreshRect(); });
+  }
+
+  scheduleRender() {
+    if (this._renderRaf || !this.ex) return;
+    this._renderRaf = requestAnimationFrame(() => {
+      this._renderRaf = 0;
+      if (this.ex) this.render();
+    });
+  }
+
+  _pt(e) {
+    if (this._rectW <= 0) this._refreshRect();
+    return [Math.round(e.clientX - this._rectL), Math.round(e.clientY - this._rectT)];
+  }
+
+  _onPointerMove(e) {
+    if (!this.ex) return;
+    const [x, y] = this._pt(e);
+    const ret = this.ex.lv_pointer_move(x, y);
+    this.canvas.style.cursor = CURSORS[ret & 15] || 'default';
+    if (this.linkBridge) this.linkBridge.sync();
+    if (ret & 16) this.scheduleRender();
+    if (ret & 32) this._ensureTickLoop();
+  }
+
+  _onPointerDown(x, y) {
+    if (!this.ex) return;
+    if (this.ex.lv_pointer_down(x, y)) {
+      this._drainEvents();
+      this._drainScheduler();
+      this.scheduleRender();
+    }
+  }
+
+  _onWheel(e) {
+    if (!this.ex) return;
+    e.preventDefault();
+    if (this.linkBridge) this.linkBridge.hide();
+    const [x, y] = this._pt(e);
+    if (this.ex.lv_wheel(x, y, Math.round(e.deltaX), Math.round(e.deltaY))) {
+      this.scheduleRender();
+      this._ensureTickLoop();
+    }
   }
 
   _bindInputHandlers() {
-    const pt = (e) => { const r = this.canvas.getBoundingClientRect(); return [Math.round(e.clientX - r.left), Math.round(e.clientY - r.top)]; };
     let touchDrag = null;
     this.canvas.addEventListener('pointermove', (e) => {
       if (!this.ex) return;
@@ -289,53 +370,45 @@ export class LexViewHost {
         if (touchDrag.moved > 8) {
           touchDrag.scrolling = true;
           if (this.ex.lv_wheel(touchDrag.x, touchDrag.y, Math.round(dx), Math.round(dy))) {
-            this.render();
+            this.scheduleRender();
             this._ensureTickLoop();
           }
         }
         return;
       }
-      const [x, y] = pt(e);
-      const cur = this.ex.lv_pointer_move(x, y);
-      this.canvas.style.cursor = CURSORS[cur] || 'default';
-      this.render();
-      this._ensureTickLoop();
+      this._onPointerMove(e);
+    });
+    this.canvas.addEventListener('pointerleave', (e) => {
+      if (!this.ex || (this.linkBridge && e.relatedTarget === this.linkBridge.el)) return;
+      const ret = this.ex.lv_pointer_move(-1, -1);
+      if (this.linkBridge) this.linkBridge.hide();
+      if (ret & 16) this.scheduleRender();
     });
     this.canvas.addEventListener('pointerdown', (e) => {
       if (!this.ex) return;
-      const [x, y] = pt(e);
+      const [x, y] = this._pt(e);
       if (e.pointerType === 'touch') {
         touchDrag = { id: e.pointerId, x, y, lastX: e.clientX, lastY: e.clientY, moved: 0, scrolling: false, vy: 0, lastT: performance.now() };
         try { this.canvas.setPointerCapture(e.pointerId); } catch {}
         return;
       }
-      if (this.ex.lv_pointer_down(x, y)) {
-        this._drainEvents();
-        this._drainScheduler();
-        this.render();
-      }
+      this._onPointerDown(x, y);
     });
     window.addEventListener('pointerup', (e) => {
       if (!this.ex) return;
-      const [x, y] = pt(e);
+      const [x, y] = this._pt(e);
       if (e.pointerType === 'touch' && touchDrag && touchDrag.id === e.pointerId) {
         const td = touchDrag;
         touchDrag = null;
         if (!td.scrolling) {
-          // Clean tap (<= 8px travel): activate item/input/button now!
-          if (this.ex.lv_pointer_down(td.x, td.y)) {
-            this._drainEvents();
-            this._drainScheduler();
-            this.render();
-          }
-          if (this.ex.lv_pointer_up(td.x, td.y)) this.render();
+          this._onPointerDown(td.x, td.y);
+          if (this.ex.lv_pointer_up(td.x, td.y)) this.scheduleRender();
         } else if (Math.abs(td.vy) > 1.5) {
-          // Smooth inertial coast after finger lift
           let vy = Math.max(-52, Math.min(52, td.vy));
           const coast = () => {
             if (!this.ex || Math.abs(vy) < 0.6 || touchDrag) return;
             if (this.ex.lv_wheel(td.x, td.y, 0, Math.round(vy))) {
-              this.render();
+              this.scheduleRender();
               this._ensureTickLoop();
             }
             vy *= 0.91;
@@ -345,23 +418,23 @@ export class LexViewHost {
         }
         return;
       }
-      if (this.ex.lv_pointer_up(x, y)) this.render();
+      if (this.ex.lv_pointer_up(x, y)) this.scheduleRender();
     });
     window.addEventListener('pointercancel', (e) => {
       if (touchDrag && touchDrag.id === e.pointerId) touchDrag = null;
     });
-    this.canvas.addEventListener('wheel', (e) => {
-      if (!this.ex) return;
-      e.preventDefault();
-      const [x, y] = pt(e);
-      if (this.ex.lv_wheel(x, y, Math.round(e.deltaX), Math.round(e.deltaY))) {
-        this.render();
-        this._ensureTickLoop();
-      }
-    }, { passive: false });
+    this.canvas.addEventListener('wheel', (e) => this._onWheel(e), { passive: false });
     const KEY_MAP = { Escape: 27, Enter: 13, Tab: 9, ' ': 32, PageUp: 33, PageDown: 34, End: 35, Home: 36, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, '/': 191 };
     window.addEventListener('keydown', (e) => {
-      if (!this.ex || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (!this.ex) return;
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+        const k = e.key.toLowerCase();
+        if (k === 'f' && this.find) { e.preventDefault(); this.find.open(); return; }
+        if (k === 'u' && this.onToggleSource) { e.preventDefault(); this.onToggleSource(); return; }
+        return;
+      }
+      if (e.altKey) return;
+      if (e.key === 'Escape' && this.find?.isOpen()) { e.preventDefault(); this.find.close(); return; }
       const tag = document.activeElement?.tagName;
       if (tag === 'TEXTAREA' || tag === 'SELECT' || (tag === 'INPUT' && document.activeElement !== this.nativeInput)) return;
       if (document.activeElement === this.nativeInput && e.key !== 'Escape' && e.key !== 'ArrowUp' && e.key !== 'ArrowDown' && e.key !== 'Enter') return;
@@ -370,7 +443,7 @@ export class LexViewHost {
       if (this.ex.lv_key(code, e.shiftKey ? 1 : 0)) {
         e.preventDefault();
         this._drainEvents();
-        this.render();
+        this.scheduleRender();
         this._ensureTickLoop();
       }
     });
@@ -378,7 +451,7 @@ export class LexViewHost {
       this.nativeInput.addEventListener('input', () => {
         if (!this.ex) return;
         this.withWasmStr(this.nativeInput.value, (p, n) => this.ex.lv_input_text(p, n));
-        this.render();
+        this.scheduleRender();
         this._ensureTickLoop();
       });
     }
@@ -396,7 +469,7 @@ export class LexViewHost {
       if (mask & 2) this._drainEvents();
       if (mask & 4) this._drainScheduler();
       if (mask & 1) this.render();
-      if (mask !== 0 || (this.nativeInput && this.nativeInput.style.display !== 'none')) {
+      if (mask !== 0) {
         this.rafId = requestAnimationFrame(step);
       }
     };
@@ -469,9 +542,15 @@ export class LexViewHost {
     }
   }
 
-  resize() {
-    const dpr = window.devicePixelRatio || 1, r = this.canvas.getBoundingClientRect();
-    const pw = Math.max(1, Math.round(r.width * dpr)), ph = Math.max(1, Math.round(r.height * dpr));
+  resize(force = false) {
+    const dpr = window.devicePixelRatio || 1;
+    if (!force && !this._sizeDirty && this._rectW > 0 && dpr === this._dpr) return;
+    if (force || this._rectW <= 0) {
+      const r = this.canvas.getBoundingClientRect();
+      this._rectL = r.left; this._rectT = r.top; this._rectW = r.width; this._rectH = r.height;
+    }
+    this._dpr = dpr; this._sizeDirty = false;
+    const pw = Math.max(1, Math.round(this._rectW * dpr)), ph = Math.max(1, Math.round(this._rectH * dpr));
     const w = Math.max(1, Math.round(pw / dpr)), h = Math.max(1, Math.round(ph / dpr));
     this.viewW = w; this.viewH = h;
     if (this.canvas.width !== pw || this.canvas.height !== ph) { this.canvas.width = pw; this.canvas.height = ph; }
@@ -481,11 +560,13 @@ export class LexViewHost {
   }
 
   render() {
-    this.resize();
-    const dpr = window.devicePixelRatio || 1, t0 = performance.now();
+    if (this._renderRaf) { cancelAnimationFrame(this._renderRaf); this._renderRaf = 0; }
+    this.resize(false);
+    const dpr = this._dpr, t0 = performance.now();
     this.ex.lv_render();
     const t1 = performance.now();
     this._drainScheduler();
+    if (this.find?.query) this.find.collect();
 
     const gl = this.gl, pw = this.canvas.width, ph = this.canvas.height;
     gl.viewport(0, 0, pw, ph); gl.disable(gl.DEPTH_TEST); gl.enable(gl.BLEND);
@@ -502,8 +583,8 @@ export class LexViewHost {
       const cnt = end - start;
       if (cnt <= 0 || !qPtr) return;
       gl.useProgram(this.quadProg);
-      gl.uniform2f(gl.getUniformLocation(this.quadProg, 'u_res'), pw, ph);
-      gl.uniform1f(gl.getUniformLocation(this.quadProg, 'u_dpr'), dpr);
+      gl.uniform2f(this.qLocRes, pw, ph);
+      gl.uniform1f(this.qLocDpr, dpr);
       gl.bindVertexArray(this.quadVao); gl.bindBuffer(gl.ARRAY_BUFFER, this.quadVbo);
       gl.bufferData(gl.ARRAY_BUFFER, new Uint8Array(this.memory.buffer, qPtr + start * qStride * 4, cnt * qStride * 4), gl.STREAM_DRAW);
       gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, cnt);
@@ -535,18 +616,19 @@ export class LexViewHost {
       }
       if (drawn > 0) {
         gl.useProgram(this.textProg);
-        gl.uniform2f(gl.getUniformLocation(this.textProg, 'u_res'), pw, ph);
-        gl.uniform1f(gl.getUniformLocation(this.textProg, 'u_dpr'), dpr);
+        gl.uniform2f(this.tLocRes, pw, ph);
+        gl.uniform1f(this.tLocDpr, dpr);
         gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.atlas.tex);
-        gl.uniform1i(gl.getUniformLocation(this.textProg, 'u_atlas'), 0);
+        gl.uniform1i(this.tLocAtlas, 0);
         gl.bindVertexArray(this.textVao); gl.bindBuffer(gl.ARRAY_BUFFER, this.textVbo);
         gl.bufferData(gl.ARRAY_BUFFER, new Uint8Array(this.textInstBuf, 0, drawn * 52), gl.STREAM_DRAW);
         gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, drawn);
       }
     };
 
-    // Layer 1: Base workspace quads + text; Layer 2: Floating Popover quads + text (no bleed-through!)
+    // Layer 1: Base workspace quads + find highlights + text; Layer 2: Floating Popover quads + text
     drawQuadRange(0, qSplit);
+    if (this.find?.matches.length) this.find.draw(gl, this.quadProg, this.quadVao, this.quadVbo, this.qLocRes, this.qLocDpr, pw, ph, dpr);
     drawTextRange(0, tSplit);
     drawQuadRange(qSplit, qCount);
     drawTextRange(tSplit, tCount);
@@ -580,8 +662,8 @@ export class LexViewHost {
 
         let el = this.slotEls.get(id);
         if (!el || el.dataset.uri !== uri || Number(el.dataset.kind) !== kind || Number(el.dataset.state) !== state) {
-          if (el && kind === 1 && el.dataset.uri === uri) {
-            // Keep live .lexw instance mounted across state transitions
+          if (el && (kind === 1 || (kind === 3 && el.dataset.realImg === '1') || (kind === 2 && state >= 1 && Number(el.dataset.state) >= 1)) && el.dataset.uri === uri) {
+            // Keep live .lexw instance, real <img>, and active <video> mounted across state transitions
             el.dataset.state = String(state);
           } else {
             if (el) el.remove();
@@ -592,11 +674,16 @@ export class LexViewHost {
           }
         }
         if (kind === 1 && this.lexwSurfaces.has(id)) this.lexwSurfaces.get(id).resize(w, h);
-        const topC = Math.max(0, cy - y), leftC = Math.max(0, cx - x);
-        const rightC = Math.max(0, (x + w) - (cx + cw)), botC = Math.max(0, (y + h) - (cy + ch));
-        el.style.transform = `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px)`;
-        el.style.width = `${w.toFixed(1)}px`; el.style.height = `${h.toFixed(1)}px`;
-        el.style.clipPath = `inset(${topC.toFixed(1)}px ${rightC.toFixed(1)}px ${botC.toFixed(1)}px ${leftC.toFixed(1)}px round 10px)`;
+        const offscreen = (y + h <= cy || y >= cy + ch || x + w <= cx || x >= cx + cw);
+        el.style.visibility = offscreen ? 'hidden' : 'visible';
+        if (!offscreen) {
+          const topC = Math.max(0, cy - y), leftC = Math.max(0, cx - x);
+          const rightC = Math.max(0, (x + w) - (cx + cw)), botC = Math.max(0, (y + h) - (cy + ch));
+          const rad = kind === 3 && el.dataset.realImg === '1' ? '8px' : '10px';
+          el.style.transform = `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px)`;
+          el.style.width = `${w.toFixed(1)}px`; el.style.height = `${h.toFixed(1)}px`;
+          el.style.clipPath = `inset(${topC.toFixed(1)}px ${rightC.toFixed(1)}px ${botC.toFixed(1)}px ${leftC.toFixed(1)}px round ${rad})`;
+        }
       }
     }
     for (const [id, el] of this.slotEls) {
@@ -616,13 +703,15 @@ export class LexViewHost {
       return el;
     }
     if (kind === 2) {
+      const mLen = this.ex.lv_stat(10, id);
+      const meta = mLen > 0 ? this.readStr(this.ex.lv_stat(11, 0) >>> 0, mLen) : '';
       return buildMediaSlotEl(id, uri, state, (sid) => {
         this.ex.lv_set_slot_state(sid, 2);
         this.schedStats.opens++;
         this.render();
-      });
+      }, meta, (e) => this._onWheel(e));
     }
-    if (kind === 3) return buildImageSlotEl(uri, w, h);
+    if (kind === 3) return buildImageSlotEl(uri, w, h, this.themeName, (e) => this._onWheel(e));
     const el = document.createElement('div');
     el.className = 'lv-slot lv-slot-embed';
     return el;

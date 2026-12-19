@@ -3,7 +3,7 @@
 # via `lxlc --wasm --emit-c` + `clang --target=wasm32 -nostdlib -Oz`.
 #
 # Usage:
-#   lexview/tools/build_wasm.sh <input.lxl> [-o <out.wasm>] [-L <libroot>] [--emit-c <out.c>] [-O|-Oz]
+#   lexview/tools/build_wasm.sh <input.lxl> [-o <out.wasm>] [-L <libroot>] [--emit-c <out.c>] [-O|-Oz] [--profile]
 set -eu
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
@@ -12,7 +12,7 @@ LXLC="${LXLC:-$REPO_ROOT/lexell/compiler/out/lxlc}"
 export LXL_LIB="${LXL_LIB:-$REPO_ROOT/lexell/lib}"
 
 if [ $# -lt 1 ]; then
-    echo "usage: $0 <input.lxl> [-o <out.wasm>] [-L <libroot>] [--emit-c <out.c>] [-O|-Oz]" >&2
+    echo "usage: $0 <input.lxl> [-o <out.wasm>] [-L <libroot>] [--emit-c <out.c>] [-O|-Oz] [--profile]" >&2
     exit 1
 fi
 
@@ -21,6 +21,7 @@ OUT_WASM=""
 KEEP_C=""
 OPT_FLAG="-Oz"
 LIB_FLAGS=""
+PROFILE_MODE=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -42,8 +43,11 @@ while [ $# -gt 0 ]; do
         -O|-O2|-Os|-Oz)
             OPT_FLAG="$1"
             ;;
+        --profile)
+            PROFILE_MODE=1
+            ;;
         -h|--help)
-            echo "usage: $0 <input.lxl> [-o <out.wasm>] [-L <libroot>] [--emit-c <out.c>] [-O|-Oz]"
+            echo "usage: $0 <input.lxl> [-o <out.wasm>] [-L <libroot>] [--emit-c <out.c>] [-O|-Oz] [--profile]"
             exit 0
             ;;
         *)
@@ -87,10 +91,17 @@ fi
 # shellcheck disable=SC2086
 "$LXLC" "$INPUT" --wasm --emit-c $LIB_FLAGS -o "$C_FILE"
 
-clang --target=wasm32 -nostdlib "$OPT_FLAG" -w -std=gnu11 \
-    -ffunction-sections -fdata-sections \
-    -Wl,--no-entry -Wl,--gc-sections -Wl,--strip-all \
-    -o "$OUT_WASM" "$C_FILE"
+if [ "$PROFILE_MODE" -eq 1 ]; then
+    clang --target=wasm32 -nostdlib "$OPT_FLAG" -g -w -std=gnu11 \
+        -ffunction-sections -fdata-sections \
+        -Wl,--no-entry -Wl,--gc-sections \
+        -o "$OUT_WASM" "$C_FILE"
+else
+    clang --target=wasm32 -nostdlib "$OPT_FLAG" -w -std=gnu11 \
+        -ffunction-sections -fdata-sections \
+        -Wl,--no-entry -Wl,--gc-sections -Wl,--strip-all \
+        -o "$OUT_WASM" "$C_FILE"
+fi
 
 RAW_BYTES=$(wc -c < "$OUT_WASM" | tr -d ' ')
 GZ_BYTES=$(gzip -c -9 "$OUT_WASM" | wc -c | tr -d ' ')

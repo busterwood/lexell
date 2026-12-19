@@ -346,7 +346,7 @@ export class DemoBackend {
     if (uri.endsWith('.lexw')) {
       return this._pack('application/lex-widget', './widgets/cap-partition.lexw.wasm', expect);
     }
-    if (uri.startsWith('/media/') && uri.endsWith('.mp4')) {
+    if ((uri.startsWith('/media/') || uri.startsWith('./media/')) && uri.endsWith('.mp4')) {
       return this._pack('video/mp4', uri, expect);
     }
     return null;

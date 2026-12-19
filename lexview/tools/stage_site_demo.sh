@@ -21,7 +21,7 @@ echo "==> Rebuilding cap-partition.lexw.wasm..."
 
 echo "==> Staging self-contained bundle to $TARGET_DIR..."
 rm -rf "$TARGET_DIR"
-mkdir -p "$TARGET_DIR/demos" "$TARGET_DIR/widgets"
+mkdir -p "$TARGET_DIR/demos" "$TARGET_DIR/widgets" "$TARGET_DIR/media"
 
 cp "$WEB_DIR/index.html" "$TARGET_DIR/index.html"
 cp "$WEB_DIR/lexview.wasm" "$TARGET_DIR/lexview.wasm"
@@ -30,6 +30,9 @@ cp "$WEB_DIR/lexw-runner.js" "$TARGET_DIR/lexw-runner.js"
 cp "$WEB_DIR/demo-backend.js" "$TARGET_DIR/demo-backend.js"
 cp "$WEB_DIR/widgets/cap-partition.lexw.wasm" "$TARGET_DIR/widgets/cap-partition.lexw.wasm"
 cp "$WEB_DIR/demos/"* "$TARGET_DIR/demos/"
+if [ -d "$WEB_DIR/media" ]; then
+    cp "$WEB_DIR/media/"* "$TARGET_DIR/media/"
+fi
 
 echo ""
 echo "==> Staged Preview Bundle Size Audit ($TARGET_DIR):"
