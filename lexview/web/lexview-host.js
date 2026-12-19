@@ -120,8 +120,8 @@ function compileProgram(gl, vsSrc, fsSrc) {
 }
 
 class TextAtlas {
-  constructor(gl) {
-    this.gl = gl; this.dpr = 1;
+  constructor(gl, measureFn) {
+    this.gl = gl; this.dpr = 1; this.measureFn = measureFn;
     const maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 2048;
     this.w = Math.min(maxTex, 4096);
     this.h = Math.min(maxTex, 2048);
@@ -144,8 +144,8 @@ class TextAtlas {
     let e = this.entries.get(key);
     if (e) return e;
     const dpr = this.dpr, font = fontSpec(q, styleFlags), pad = 2;
-    this.ctx.font = font;
-    const pxW = Math.min(this.w - 2, Math.max(2, Math.ceil((Math.ceil(this.ctx.measureText(text).width) + pad * 2) * dpr)));
+    const textW = Math.ceil(this.measureFn(text, q, styleFlags)) + 4;
+    const pxW = Math.min(this.w - 2, Math.max(2, Math.ceil((textW + pad * 2) * dpr)));
     const pxH = Math.min(this.h - 2, Math.max(2, Math.ceil((Math.ceil(q * 1.42) + pad * 2) * dpr)));
     if (this.shelfX + pxW + 1 >= this.w) { this.shelfX = 1; this.shelfY += this.shelfH + 1; this.shelfH = 0; }
     if (this.shelfY + pxH + 1 >= this.h) {
@@ -189,7 +189,7 @@ export class LexViewHost {
     this.onTelemetry = opts.onTelemetry || null;
     this.encoder = new TextEncoder();
     this.decoder = new TextDecoder('utf-8');
-    this.measureCache = new Map();
+    this.fontTables = new Map();
     this.measureCtx = document.createElement('canvas').getContext('2d');
     this.slotEls = new Map();
     this.lexwSurfaces = new Map();
@@ -226,7 +226,7 @@ export class LexViewHost {
     tA(0, 4, gl.FLOAT, false, 0); tA(1, 4, gl.FLOAT, false, 16); tA(2, 4, gl.UNSIGNED_BYTE, true, 32); tA(3, 4, gl.FLOAT, false, 36);
     gl.bindVertexArray(null);
 
-    this.atlas = new TextAtlas(gl);
+    this.atlas = new TextAtlas(gl, (txt, sz, st) => this._measureStrWidth(txt, sz, st));
     this.imgPool = new ImageTexPool(gl, (sid) => {
       if (this.ex) this.ex.lv_set_slot_state(sid, 2);
       this.scheduleRender();
@@ -239,6 +239,59 @@ export class LexViewHost {
     this._bindInputHandlers();
   }
 
+  _getFontTable(sz, st) {
+    const key = (Math.round(sz * 4) << 6) | (st & 63);
+    let tbl = this.fontTables.get(key);
+    if (tbl) return tbl;
+    const ctx = this.measureCtx;
+    ctx.font = fontSpec(sz, st);
+    const ascii = new Float32Array(128);
+    if (st & 4) {
+      const mw = ctx.measureText('M').width || (sz * 0.6);
+      ascii.fill(mw, 32, 127);
+    } else {
+      for (let c = 32; c < 127; c++) ascii[c] = ctx.measureText(String.fromCharCode(c)).width;
+    }
+    tbl = { ascii, uni: new Map(), fallback: ascii[110] || sz * 0.55, sz, st };
+    this.fontTables.set(key, tbl);
+    return tbl;
+  }
+
+  _measureStrWidth(str, sz, st) {
+    const tbl = this._getFontTable(sz, st), a = tbl.ascii;
+    let w = 0;
+    for (let i = 0; i < str.length; i++) {
+      const c = str.charCodeAt(i);
+      if (c < 128) { w += a[c]; continue; }
+      const cp = str.codePointAt(i);
+      if (cp > 0xffff) i++;
+      let uw = tbl.uni.get(cp);
+      if (uw === undefined) {
+        if (tbl.uni.size < 256) {
+          this.measureCtx.font = fontSpec(sz, st);
+          uw = this.measureCtx.measureText(String.fromCodePoint(cp)).width || tbl.fallback;
+          tbl.uni.set(cp, uw);
+        } else {
+          uw = tbl.fallback;
+        }
+      }
+      w += uw;
+    }
+    return w;
+  }
+
+  _measureWasmBytes(ptr, len, sz, st) {
+    const tbl = this._getFontTable(sz, st), a = tbl.ascii;
+    const u8 = new Uint8Array(this.memory.buffer, ptr >>> 0, len >>> 0);
+    let w = 0;
+    for (let i = 0; i < len; i++) {
+      const b = u8[i];
+      if (b < 128) { w += a[b]; continue; }
+      return this._measureStrWidth(this.readStr(ptr, len), sz, st);
+    }
+    return w;
+  }
+
   async init(wasmUrl = './lexview.wasm') {
     const bytes = await (await fetch(wasmUrl)).arrayBuffer();
     this.wasmBytesLen = bytes.byteLength;
@@ -246,14 +299,7 @@ export class LexViewHost {
       env: {
         host_measure_text: (ptr, len, sz, st) => {
           if (!this.memory || len <= 0) return 0;
-          const str = this.readStr(ptr, len), key = `${sz}|${st}|${str}`;
-          let c = this.measureCache.get(key);
-          if (c !== undefined) return c;
-          this.measureCtx.font = fontSpec(sz, st);
-          c = Math.max(1, Math.round(this.measureCtx.measureText(str).width * 16));
-          if (this.measureCache.size > 4096) this.measureCache.clear();
-          this.measureCache.set(key, c);
-          return c;
+          return Math.max(1, Math.round(this._measureWasmBytes(ptr, len, sz, st) * 16));
         },
         wasm_trap: (ptr, len) => { throw new Error(`LexView WASM trap: ${this.memory ? this.readStr(ptr, len) : ptr}`); },
       },

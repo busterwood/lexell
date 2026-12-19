@@ -643,10 +643,9 @@ export class FindController {
           let pos = low.indexOf(q);
           if (pos < 0) continue;
           const sz = tf32[b + 2], st = tu32[b + 3];
-          h.measureCtx.font = this.fontSpec(sz, st);
           while (pos >= 0) {
-            const x0 = tf32[b] + (pos > 0 ? h.measureCtx.measureText(txt.slice(0, pos)).width : 0);
-            const w0 = Math.max(4, h.measureCtx.measureText(txt.slice(pos, pos + qLen)).width);
+            const x0 = tf32[b] + (pos > 0 ? h._measureStrWidth(txt.slice(0, pos), sz, st) : 0);
+            const w0 = Math.max(4, h._measureStrWidth(txt.slice(pos, pos + qLen), sz, st));
             out.push({ x: x0 - 1, y: tf32[b + 1] - 1, w: w0 + 2, h: sz * 1.32, cx: tf32[b + 5], cy: tf32[b + 6], cw, ch });
             pos = low.indexOf(q, pos + qLen);
           }
