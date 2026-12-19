@@ -1286,10 +1286,10 @@ def make_lexjs_size_chart(theme_name: str) -> str:
         parts.append(text_el(tx, grid_bot + 14, label, size=10.0, fill=t["sub"], anchor="middle"))
 
     loc_rows = [
-        ("LexJS v3 (2-tier JIT)", 43_504, 0, t["lex"], True, "43.5K LOC  (11 files · 1.0×)"),
+        ("LexJS v3 (2-tier JIT)", 43_634, 0, t["lex"], True, "43.6K LOC  (11 files · 1.0×)"),
         ("QuickJS (no JIT)", 82_256, 133_771, t["peer2"], False, "82.3K core / 133.8K w/ intl  (1.9×–3.1×)"),
-        ("V8 (x64 JS-only)", 1_334_748, 0, t["peer1"], False, "1.33M LOC  (30.7×)"),
-        ("V8 (all src + include)", 1_936_216, 0, t["peer3"], False, "1.94M LOC  (44.5×)"),
+        ("V8 (x64 JS-only)", 1_334_748, 0, t["peer1"], False, "1.33M LOC  (30.6×)"),
+        ("V8 (all src + include)", 1_936_216, 0, t["peer3"], False, "1.94M LOC  (44.4×)"),
     ]
     ry = grid_top + 6
     for rlabel, val, ext_val, col, bold, vtxt in loc_rows:
@@ -1306,7 +1306,7 @@ def make_lexjs_size_chart(theme_name: str) -> str:
 
     parts.append(text_el(
         px + 14, py + ph - 12,
-        "For scale: V8's src/regexp/ alone (50.2K LOC) is larger than all of LexJS v3 (43.5K); src/compiler/ alone is 356.6K LOC (8.2×).",
+        "For scale: V8's src/regexp/ alone (50.2K LOC) is larger than all of LexJS v3 (43.6K); src/compiler/ alone is 356.6K LOC (8.2×).",
         size=10.5, fill=t["badge_fg"], weight="600"
     ))
 
@@ -1331,10 +1331,10 @@ def make_lexjs_size_chart(theme_name: str) -> str:
         22, 298, 390, 148,
         "Octane 2.0 Geomean (fixed 3.8 GHz, higher ↑)",
         [
-            ("LexJS v3", 13_627, t["lex"], True, "13,627  (3.8× QJS)"),
-            ("QuickJS", 3_592, t["peer2"], False, "3,592"),
-            ("V8 --jitless", 5_675, t["peer1"], False, "5,675"),
-            ("V8 full JIT", 76_316, t["peer3"], False, "76,316"),
+            ("LexJS v3", 14_180, t["lex"], True, "14,180  (4.0× QJS)"),
+            ("QuickJS", 3_540, t["peer2"], False, "3,540"),
+            ("V8 --jitless", 5_549, t["peer1"], False, "5,549"),
+            ("V8 full JIT", 72_523, t["peer3"], False, "72,523"),
         ],
         85_000.0,
         "Stripped CLI binary: LexJS 2.0 MB · QuickJS 2.9 MB · Node/V8 146 MB"
@@ -1343,10 +1343,10 @@ def make_lexjs_size_chart(theme_name: str) -> str:
         428, 298, 390, 148,
         "Octane Score per 1K LOC (higher ↑)",
         [
-            ("LexJS v3", 313.2, t["lex"], True, "313 / 1K  (5.5× V8)"),
-            ("V8 full JIT", 57.2, t["peer3"], False, "57 / 1K  (x64 JS)"),
-            ("QuickJS", 43.7, t["peer2"], False, "44 / 1K  (core)"),
-            ("V8 --jitless", 4.3, t["peer1"], False, "4.3 / 1K  (x64 JS)"),
+            ("LexJS v3", 325.0, t["lex"], True, "325 / 1K  (6.0× V8)"),
+            ("V8 full JIT", 54.3, t["peer3"], False, "54 / 1K  (x64 JS)"),
+            ("QuickJS", 43.0, t["peer2"], False, "43 / 1K  (core)"),
+            ("V8 --jitless", 4.2, t["peer1"], False, "4.2 / 1K  (x64 JS)"),
         ],
         340.0,
         "V8 uses x64 JS-only LOC (1.33M); QuickJS uses core LOC (82.3K)"
