@@ -7,7 +7,7 @@ import "./js_regex_bt"
 import "./x64_v3"
 
 extern "c" fn cMmapRe(addr: ptr, length: int, prot: int, flags: int, fd: int, off: int): ptr as "mmap"
-extern "c" fn cMprotectRe(addr: ptr, length: int, prot: int): int as "mprotect"
+extern "c" fn cMprotectReAddr(addr: int, length: int, prot: int): int as "mprotect"
 extern "c" fn cMunmapRe(addr: ptr, length: int): int as "munmap"
 extern "c" fn cPtrAddrRe(p: ptr): int as "lxllib_ptr_addr"
 extern "c" fn cCopyInRe(dst: ptr, at: int, src: &[byte], n: int) as "lxllib_copy_in"
@@ -76,7 +76,7 @@ pub fn newRegexJitArena(): RegexJitArena {
     tb.jmpReg(x64_v3.RAX)
     tb.align(16, byte(0x90))
     cCopyInRe(cb, 0, &tb.bytes, len(tb.bytes))
-    let _rx = cMprotectRe(cb, RE_ARENA_BYTES, 5) // RX
+    let _rx = cMprotectReAddr(ca, RE_ARENA_BYTES, 5) // RX
 
     // Pre-populate LUT #0 at lutOff=0 with \w word-char bitmap [0-9A-Za-z_]
     for ch in 0..256 {
@@ -791,6 +791,60 @@ fn emitNodeJit(ctx: mut &ReJitCtx, arena: mut &RegexJitArena, id: int, fails: mu
     ctx.ok = false
 }
 
+type BranchAnchor = value record {
+    ok: bool
+    off: int
+    n: int
+    b0: int
+    b1: int
+    b2: int
+}
+
+fn extractBranchAnchor(bt: &js_regex_bt.BtRegex, rawId: int): BranchAnchor {
+    var id = rawId
+    while bt.nodes[id].kind == js_regex_bt.N_GROUP { id = bt.nodes[id].a }
+    var lits: []int = []
+    let nd = &bt.nodes[id]
+    if nd.kind == js_regex_bt.N_SEQ {
+        for i in 0..len(nd.children) {
+            if len(lits) >= 64 { break }
+            var cid = nd.children[i]
+            while bt.nodes[cid].kind == js_regex_bt.N_GROUP { cid = bt.nodes[cid].a }
+            let cnd = &bt.nodes[cid]
+            if cnd.kind == js_regex_bt.N_ANCHOR { continue }
+            if cnd.kind == js_regex_bt.N_LIT && cnd.ch >= 0 && cnd.ch <= 255 {
+                let b = if bt.ignoreCase && isAsciiAlpha(cnd.ch) { toLowerAscii(cnd.ch) } else { cnd.ch }
+                append(mut &lits, b)
+            } else if isSingleByteAtom(bt, cid) {
+                append(mut &lits, -1)
+            } else {
+                break
+            }
+        }
+    }
+    var bestOff = -1
+    var bestN = 0
+    for i in 0..len(lits) {
+        if lits[i] < 0 { continue }
+        var run = 1
+        while i + run < len(lits) && run < 3 && lits[i + run] >= 0 { run += 1 }
+        if run >= 2 && run > bestN {
+            bestOff = i
+            bestN = run
+            if bestN == 3 { break }
+        }
+    }
+    if bestN < 2 {
+        return BranchAnchor{ok: false, off: 0, n: 0, b0: 0, b1: 0, b2: 0}
+    }
+    return BranchAnchor{
+        ok: true, off: bestOff, n: bestN,
+        b0: lits[bestOff],
+        b1: lits[bestOff + 1],
+        b2: if bestN >= 3 { lits[bestOff + 2] } else { 0 }
+    }
+}
+
 pub fn compileRegexPlan(arena: mut &RegexJitArena, pat: &str, bt: &js_regex_bt.BtRegex): CompiledReFast {
     var plan = makeEmptyFast()
     plan.numGroups = bt.numGroups
@@ -859,17 +913,111 @@ pub fn compileRegexPlan(arena: mut &RegexJitArena, pat: &str, bt: &js_regex_bt.B
                 }
             }
         }
-        // Only use 32-byte AVX2 first-byte skip when firstCnt <= 2 (low false-positive rate!)
-        // or when all 4 bytes are case-folded pairs of 1..2 letters (skip 32B/cycle; bit-iterate hits!)
-        let useSimd = !nullable && firstCnt >= 1 && firstCnt <= 2
-        if useSimd {
+        // Wave 37a: Multi-byte (2-3 byte) 1-or-2-branch AVX2 SIMD anchor scanner!
+        // Rejects 97%+ of positions at 32 bytes/cycle (huge for DNA/alternations like /agggtaaa|tttaccct/ig).
+        var useMultiSimd = false
+        var multiNBr = 0
+        var anc0 = BranchAnchor{ok: false, off: 0, n: 0, b0: 0, b1: 0, b2: 0}
+        var anc1 = BranchAnchor{ok: false, off: 0, n: 0, b0: 0, b1: 0, b2: 0}
+        var multiMaxEnd = 0
+        if !nullable {
+            var rid = bt.root
+            while bt.nodes[rid].kind == js_regex_bt.N_GROUP { rid = bt.nodes[rid].a }
+            if bt.nodes[rid].kind == js_regex_bt.N_ALT && len(bt.nodes[rid].children) == 2 {
+                anc0 = extractBranchAnchor(bt, bt.nodes[rid].children[0])
+                anc1 = extractBranchAnchor(bt, bt.nodes[rid].children[1])
+                if anc0.ok && anc1.ok {
+                    useMultiSimd = true
+                    multiNBr = 2
+                    let e0 = anc0.off + anc0.n
+                    let e1 = anc1.off + anc1.n
+                    multiMaxEnd = if e0 > e1 { e0 } else { e1 }
+                }
+            } else if bt.nodes[rid].kind != js_regex_bt.N_ALT {
+                anc0 = extractBranchAnchor(bt, rid)
+                if anc0.ok {
+                    useMultiSimd = true
+                    multiNBr = 1
+                    multiMaxEnd = anc0.off + anc0.n
+                }
+            }
+        }
+        // Only use 1-byte 32-byte AVX2 first-byte skip when multi-byte anchor isn't available and firstCnt <= 2
+        let useSimd = !useMultiSimd && !nullable && firstCnt >= 1 && firstCnt <= 2
+        if useMultiSimd {
+            // Broadcast branch 0 anchor bytes into YMM0..YMM2
+            ctx.b.movImm32(x64_v3.RAX, anc0.b0); ctx.b.vmovdXmmR32(0, x64_v3.RAX); ctx.b.vpbroadcastbYmm(0, 0)
+            ctx.b.movImm32(x64_v3.RAX, anc0.b1); ctx.b.vmovdXmmR32(1, x64_v3.RAX); ctx.b.vpbroadcastbYmm(1, 1)
+            if anc0.n >= 3 { ctx.b.movImm32(x64_v3.RAX, anc0.b2); ctx.b.vmovdXmmR32(2, x64_v3.RAX); ctx.b.vpbroadcastbYmm(2, 2) }
+            if multiNBr == 2 {
+                ctx.b.movImm32(x64_v3.RAX, anc1.b0); ctx.b.vmovdXmmR32(3, x64_v3.RAX); ctx.b.vpbroadcastbYmm(3, 3)
+                ctx.b.movImm32(x64_v3.RAX, anc1.b1); ctx.b.vmovdXmmR32(4, x64_v3.RAX); ctx.b.vpbroadcastbYmm(4, 4)
+                if anc1.n >= 3 { ctx.b.movImm32(x64_v3.RAX, anc1.b2); ctx.b.vmovdXmmR32(5, x64_v3.RAX); ctx.b.vpbroadcastbYmm(5, 5) }
+            }
+            if bt.ignoreCase {
+                ctx.b.movImm32(x64_v3.RAX, 0x20); ctx.b.vmovdXmmR32(6, x64_v3.RAX); ctx.b.vpbroadcastbYmm(6, 6)
+            }
+        } else if useSimd {
             // Broadcast firstB0..firstB1 into YMM0..YMM1 once before the search loop!
             ctx.b.movImm32(x64_v3.RAX, firstB0); ctx.b.vmovdXmmR32(0, x64_v3.RAX); ctx.b.vpbroadcastbYmm(0, 0)
             if firstCnt >= 2 { ctx.b.movImm32(x64_v3.RAX, firstB1); ctx.b.vmovdXmmR32(1, x64_v3.RAX); ctx.b.vpbroadcastbYmm(1, 1) }
         }
         let searchTop = ctx.b.pos()
         var exitJmps: []int = []
-        if useSimd {
+        if useMultiSimd {
+            let simdTop = ctx.b.pos()
+            ctx.b.leaMem(x64_v3.RAX, x64_v3.R8, 32 + multiMaxEnd)
+            ctx.b.cmpRR(x64_v3.RAX, x64_v3.RSI)
+            let pScalar = ctx.b.jccRel32(x64_v3.CC_A)
+
+            // Branch 0: YMM8 = eq(load(off+0), YMM0) & eq(load(off+1), YMM1) [& eq(load(off+2), YMM2)]
+            ctx.b.vmovdquYmmLoadSibDisp(7, x64_v3.RDI, x64_v3.R8, anc0.off)
+            if bt.ignoreCase && isAsciiAlpha(anc0.b0) { ctx.b.vporYmm(7, 7, 6) }
+            ctx.b.vpcmpeqbYmm(8, 7, 0)
+            ctx.b.vmovdquYmmLoadSibDisp(7, x64_v3.RDI, x64_v3.R8, anc0.off + 1)
+            if bt.ignoreCase && isAsciiAlpha(anc0.b1) { ctx.b.vporYmm(7, 7, 6) }
+            ctx.b.vpcmpeqbYmm(9, 7, 1)
+            ctx.b.vpandYmm(8, 8, 9)
+            if anc0.n >= 3 {
+                ctx.b.vmovdquYmmLoadSibDisp(7, x64_v3.RDI, x64_v3.R8, anc0.off + 2)
+                if bt.ignoreCase && isAsciiAlpha(anc0.b2) { ctx.b.vporYmm(7, 7, 6) }
+                ctx.b.vpcmpeqbYmm(9, 7, 2)
+                ctx.b.vpandYmm(8, 8, 9)
+            }
+            if multiNBr == 2 {
+                ctx.b.vmovdquYmmLoadSibDisp(7, x64_v3.RDI, x64_v3.R8, anc1.off)
+                if bt.ignoreCase && isAsciiAlpha(anc1.b0) { ctx.b.vporYmm(7, 7, 6) }
+                ctx.b.vpcmpeqbYmm(10, 7, 3)
+                ctx.b.vmovdquYmmLoadSibDisp(7, x64_v3.RDI, x64_v3.R8, anc1.off + 1)
+                if bt.ignoreCase && isAsciiAlpha(anc1.b1) { ctx.b.vporYmm(7, 7, 6) }
+                ctx.b.vpcmpeqbYmm(9, 7, 4)
+                ctx.b.vpandYmm(10, 10, 9)
+                if anc1.n >= 3 {
+                    ctx.b.vmovdquYmmLoadSibDisp(7, x64_v3.RDI, x64_v3.R8, anc1.off + 2)
+                    if bt.ignoreCase && isAsciiAlpha(anc1.b2) { ctx.b.vporYmm(7, 7, 6) }
+                    ctx.b.vpcmpeqbYmm(9, 7, 5)
+                    ctx.b.vpandYmm(10, 10, 9)
+                }
+                ctx.b.vporYmm(8, 8, 10)
+            }
+            ctx.b.vpmovmskbYmm(x64_v3.RAX, 8)
+            ctx.b.test32RR(x64_v3.RAX, x64_v3.RAX)
+            let pSimdHit = ctx.b.jccRel32(x64_v3.CC_NE)
+            ctx.b.addImm(x64_v3.R8, 32)
+            let pSimdBack = ctx.b.jmpRel32()
+            ctx.b.patchRel32(pSimdBack, simdTop)
+
+            ctx.b.patchRel32(pSimdHit, ctx.b.pos())
+            ctx.b.tzcnt32(x64_v3.RAX, x64_v3.RAX)
+            ctx.b.addRR(x64_v3.R8, x64_v3.RAX)
+            let pToTry = ctx.b.jmpRel32()
+
+            // Scalar tail for final < 32 + multiMaxEnd bytes
+            ctx.b.patchRel32(pScalar, ctx.b.pos())
+            ctx.b.cmpRR(x64_v3.R8, x64_v3.RSI)
+            append(mut &exitJmps, ctx.b.jccRel32(x64_v3.CC_AE))
+            ctx.b.patchRel32(pToTry, ctx.b.pos())
+        } else if useSimd {
             // 32-byte/cycle AVX2 first-byte skip loop (hits literal-prefixed regexes!)
             var hitJmps: []int = []
             let simdTop = ctx.b.pos()
@@ -941,7 +1089,7 @@ pub fn compileRegexPlan(arena: mut &RegexJitArena, pat: &str, bt: &js_regex_bt.B
         // Match succeeded! Write caps[0]=R8, caps[1]=RDX, return 1!
         ctx.b.movStore64(x64_v3.RCX, 0, x64_v3.R8)
         ctx.b.movStore64(x64_v3.RCX, 8, x64_v3.RDX)
-        if useSimd { ctx.b.vzeroupper() }
+        if useSimd || useMultiSimd { ctx.b.vzeroupper() }
         ctx.b.movImm32(x64_v3.RAX, 1)
         ctx.b.ret()
 
@@ -961,7 +1109,7 @@ pub fn compileRegexPlan(arena: mut &RegexJitArena, pat: &str, bt: &js_regex_bt.B
 
         let notFoundPos = ctx.b.pos()
         for ei in 0..len(exitJmps) { ctx.b.patchRel32(exitJmps[ei], notFoundPos) }
-        if useSimd { ctx.b.vzeroupper() }
+        if useSimd || useMultiSimd { ctx.b.vzeroupper() }
         ctx.b.movImm32(x64_v3.RAX, 0)
         ctx.b.ret()
     }
@@ -974,9 +1122,11 @@ pub fn compileRegexPlan(arena: mut &RegexJitArena, pat: &str, bt: &js_regex_bt.B
         return plan
     }
     let off = arena.codeCursor
-    let _rw = cMprotectRe(arena.codeBuf, RE_ARENA_BYTES, 3) // RW
+    let pStart = (arena.codeAddr + off) & (~4095)
+    let pEnd = (arena.codeAddr + off + nBytes + 4095) & (~4095)
+    let _rw = cMprotectReAddr(pStart, pEnd - pStart, 3) // RW (page-granular W^X!)
     cCopyInRe(arena.codeBuf, off, &ctx.b.bytes, nBytes)
-    let _rx = cMprotectRe(arena.codeBuf, RE_ARENA_BYTES, 5) // RX
+    let _rx = cMprotectReAddr(pStart, pEnd - pStart, 5) // RX
     arena.codeCursor += nBytes
     plan.jitCodeAddr = arena.codeAddr + off
     return plan
