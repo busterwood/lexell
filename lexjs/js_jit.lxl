@@ -23,6 +23,7 @@ import "./js_bc"
 import "./js_compile"
 import "./js_vm"
 import "./js_regex_jit"
+import "./js_t2_loop"
 import "./x64_v3"
 
 extern "c" fn cMmapJit(addr: ptr, length: int, prot: int, flags: int, fd: int, off: int): ptr as "mmap"
@@ -190,6 +191,7 @@ pub type JitEngine = record {
     pub compiledCount: int
     pub inlinedLeaves: int
     pub avx2Pics: int
+    pub t2Loops: int
     pub bridgeCalls: int
     pub bridgeOps: []int
     pub arenaFull: bool
@@ -239,7 +241,7 @@ fn makeDummyJit(): JitEngine {
     return JitEngine{
         arena: nullPtr(), arenaAddr: 0, hotCursor: 0, coldCursor: 0,
         fnTable: nullPtr(), fnTableAddr: 0, excFlagAddr: 0, rngStateAddr: 0, dateCacheAddr: 0, trampolinePtr: nullPtr(), trampolineAddr: 0,
-        bridgeAddr: 0, taLoadOtherAddr: 0, taStoreOtherAddr: 0, ldElemFastAddr: 0, ldElemFastIntAddr: 0, stElemFastAddr: 0, stElemFastIntAddr: 0, mathSinAddr: 0, mathCosAddr: 0, mathPowAddr: 0, compiledCount: 0, inlinedLeaves: 0, avx2Pics: 0, bridgeCalls: 0, bridgeOps: [], arenaFull: false
+        bridgeAddr: 0, taLoadOtherAddr: 0, taStoreOtherAddr: 0, ldElemFastAddr: 0, ldElemFastIntAddr: 0, stElemFastAddr: 0, stElemFastIntAddr: 0, mathSinAddr: 0, mathCosAddr: 0, mathPowAddr: 0, compiledCount: 0, inlinedLeaves: 0, avx2Pics: 0, t2Loops: 0, bridgeCalls: 0, bridgeOps: [], arenaFull: false
     }
 }
 
@@ -914,6 +916,7 @@ pub fn newJitEngine(): JitEngine {
         compiledCount: 0,
         inlinedLeaves: 0,
         avx2Pics: 0,
+        t2Loops: 0,
         bridgeCalls: 0,
         bridgeOps: array(64, 0),
         arenaFull: false
@@ -1895,6 +1898,37 @@ fn emitBytecodeStream(
             }
         }
     }
+    // Wave 40: Detect eligible innermost hot loops for Tier-2 unboxed register-allocated codegen with LICM!
+    var t2Plans: []js_t2_loop.T2LoopPlan = []
+    var t2PlanAtPc: []int = []
+    var t2PreheaderAt: []int = []
+    var t2LoopBcLo: []int = []
+    var t2LoopBcHi: []int = []
+    var t2LoopColdLo: []int = []
+    var t2LoopColdHi: []int = []
+    var t2ActiveIdx = -1
+    if !isInline && !blkMode && f.hasLoops {
+        t2Plans = js_t2_loop.findTier2Loops(vm, f, &floatSite, usesR13)
+        if len(t2Plans) > 0 {
+            t2PlanAtPc = array(codeLen + 1, -1)
+            t2PreheaderAt = array(codeLen + 1, -1)
+            t2LoopBcLo = array(len(t2Plans), 0)
+            t2LoopBcHi = array(len(t2Plans), 0)
+            t2LoopColdLo = array(len(t2Plans), 0)
+            t2LoopColdHi = array(len(t2Plans), 0)
+            for pi in 0..len(t2Plans) {
+                let pl = &t2Plans[pi]
+                var allInMask = true
+                if useLbbv {
+                    for lpc in pl.loopStart..(pl.loopEnd + 1) {
+                        if !emitMask[lpc] { allInMask = false; break }
+                    }
+                }
+                if allInMask { t2PlanAtPc[pl.loopStart] = pi }
+            }
+        }
+    }
+
     var ctx = newTypeCtx()
     var wideA = 0; var wideB = 0; var wideC = 0; var wideBx = 0
     var skipNext = false
@@ -1902,6 +1936,11 @@ fn emitBytecodeStream(
 
     for pc in pcStart..pcEnd {
         let lp = pc - pcStart
+        if t2ActiveIdx >= 0 && pc > t2Plans[t2ActiveIdx].loopEnd {
+            t2LoopBcHi[t2ActiveIdx] = len(bcPatches)
+            t2LoopColdHi[t2ActiveIdx] = len(coldBcPatches)
+            t2ActiveIdx = -1
+        }
         if useLbbv && !blkMode && !emitMask[pc] {
             if prevFellThrough {
                 append(mut &bcPatches, PatchRef{at: hb.jmpRel32(), targetPc: pc})
@@ -1921,6 +1960,31 @@ fn emitBytecodeStream(
         if isTarget[lp] {
             ctx.clear()
             if isLoopHeader[lp] { hb.align(16, 0x90) }
+        }
+        if len(t2PlanAtPc) > 0 && t2PlanAtPc[pc] >= 0 {
+            let pi = t2PlanAtPc[pc]
+            t2ActiveIdx = pi
+            t2LoopBcLo[pi] = len(bcPatches)
+            t2LoopColdLo[pi] = len(coldBcPatches)
+            let t2Out = js_t2_loop.emitTier2Loop(vm, f, &t2Plans[pi], hb, cb)
+            t2PreheaderAt[pc] = t2Out.preheaderPos
+            jit.t2Loops += 1
+            for k in 0..len(t2Out.coldLinks) {
+                append(coldLinks, ColdLink{hotPatchAt: t2Out.coldLinks[k].hotPatchAt, coldTarget: t2Out.coldLinks[k].coldTarget})
+            }
+            for k in 0..len(t2Out.hotLinks) {
+                append(hotLinks, HotLink{coldPatchAt: t2Out.hotLinks[k].coldPatchAt, hotTarget: t2Out.hotLinks[k].hotTarget})
+            }
+            for k in 0..len(t2Out.pcPatches) {
+                let pp = t2Out.pcPatches[k]
+                if pp.inCold { append(mut &coldBcPatches, PatchRef{at: pp.at, targetPc: pp.targetPc}) }
+                else { append(mut &bcPatches, PatchRef{at: pp.at, targetPc: pp.targetPc}) }
+            }
+            let t1LoopStartPos = hb.pos()
+            for k in 0..len(t2Out.t1BailPatches) {
+                append(hotLinks, HotLink{coldPatchAt: t2Out.t1BailPatches[k], hotTarget: t1LoopStartPos})
+            }
+            ctx.clear()
         }
         pcToHot[lp] = hb.pos()
         let w = f.code[pc]
@@ -6322,6 +6386,11 @@ fn emitBytecodeStream(
         panic("js_jit: unhandled opcode " + js_bc.opName(op))
     }
 
+    if t2ActiveIdx >= 0 {
+        t2LoopBcHi[t2ActiveIdx] = len(bcPatches)
+        t2LoopColdHi[t2ActiveIdx] = len(coldBcPatches)
+        t2ActiveIdx = -1
+    }
     if useLbbv && blkMode && prevFellThrough && pcEnd < codeLen {
         append(mut &bcPatches, PatchRef{at: hb.jmpRel32(), targetPc: pcEnd})
     }
@@ -6330,18 +6399,32 @@ fn emitBytecodeStream(
         // Eager mode: all PCs compiled in THIS batch!
         for i in 0..len(bcPatches) {
             let p = bcPatches[i]
-            hb.patchRel32(p.at, pcToHot[p.targetPc])
+            let tgt = p.targetPc
+            var dst = pcToHot[tgt]
+            if len(t2PreheaderAt) > 0 && tgt >= 0 && tgt < len(t2PreheaderAt) && t2PreheaderAt[tgt] >= 0 {
+                let pi = t2PlanAtPc[tgt]
+                if !(i >= t2LoopBcLo[pi] && i < t2LoopBcHi[pi]) { dst = t2PreheaderAt[tgt] }
+            }
+            hb.patchRel32(p.at, dst)
         }
         for i in 0..len(coldBcPatches) {
             let p = coldBcPatches[i]
-            append(hotLinks, HotLink{coldPatchAt: p.at, hotTarget: pcToHot[p.targetPc]})
+            let tgt = p.targetPc
+            var dst = pcToHot[tgt]
+            if len(t2PreheaderAt) > 0 && tgt >= 0 && tgt < len(t2PreheaderAt) && t2PreheaderAt[tgt] >= 0 {
+                let pi = t2PlanAtPc[tgt]
+                if !(i >= t2LoopColdLo[pi] && i < t2LoopColdHi[pi]) { dst = t2PreheaderAt[tgt] }
+            }
+            append(hotLinks, HotLink{coldPatchAt: p.at, hotTarget: dst})
         }
         for si in swPatchStart..len(switchPatches) {
             let tbl = &f.switchTables[switchPatches[si].tblIdx]
             var hts: []int = withCapacity(len(tbl.targets))
             var tks: []byte = withCapacity(len(tbl.targets))
             for tk in 0..len(tbl.targets) {
-                append(mut &hts, pcToHot[int(tbl.targets[tk])])
+                let tgt = int(tbl.targets[tk])
+                let dst = if len(t2PreheaderAt) > 0 && tgt >= 0 && tgt < len(t2PreheaderAt) && t2PreheaderAt[tgt] >= 0 { t2PreheaderAt[tgt] } else { pcToHot[tgt] }
+                append(mut &hts, dst)
                 append(mut &tks, byte(0))
             }
             switchPatches[si].hotTargets = hts
@@ -6350,11 +6433,12 @@ fn emitBytecodeStream(
         if !isInline {
             for pc in 0..codeLen {
                 if pcToHot[pc] >= 0 {
+                    let hOff = if len(t2PreheaderAt) > 0 && t2PreheaderAt[pc] >= 0 { t2PreheaderAt[pc] } else { pcToHot[pc] }
                     append(outCompiledPcs, pc)
-                    append(outCompiledHotOffs, pcToHot[pc])
+                    append(outCompiledHotOffs, hOff)
                     if isLoopHeader[pc] {
                         append(outOsrPcs, pc)
-                        append(outOsrHotOffs, pcToHot[pc])
+                        append(outOsrHotOffs, hOff)
                     }
                 }
             }
@@ -6367,8 +6451,12 @@ fn emitBytecodeStream(
         for i in 0..len(bcPatches) {
             let p = bcPatches[i]
             let tgt = p.targetPc
-            let localHot = if tgt >= pcStart && tgt < pcEnd { pcToHot[tgt - pcStart] }
+            var localHot = if tgt >= pcStart && tgt < pcEnd { pcToHot[tgt - pcStart] }
                            else if tgt == codeLen && pcEnd == codeLen { pcToHot[spanLen] } else { -1 }
+            if localHot >= 0 && len(t2PreheaderAt) > 0 && tgt >= 0 && tgt < len(t2PreheaderAt) && t2PreheaderAt[tgt] >= 0 {
+                let pi = t2PlanAtPc[tgt]
+                if !(i >= t2LoopBcLo[pi] && i < t2LoopBcHi[pi]) { localHot = t2PreheaderAt[tgt] }
+            }
             if localHot >= 0 {
                 hb.patchRel32(p.at, localHot)
             } else if tgt < len(existingPcAddr) && existingPcAddr[tgt] > 0 {
@@ -6398,8 +6486,12 @@ fn emitBytecodeStream(
         for i in 0..len(coldBcPatches) {
             let p = coldBcPatches[i]
             let tgt = p.targetPc
-            let localHot = if tgt >= pcStart && tgt < pcEnd { pcToHot[tgt - pcStart] }
+            var localHot = if tgt >= pcStart && tgt < pcEnd { pcToHot[tgt - pcStart] }
                            else if tgt == codeLen && pcEnd == codeLen { pcToHot[spanLen] } else { -1 }
+            if localHot >= 0 && len(t2PreheaderAt) > 0 && tgt >= 0 && tgt < len(t2PreheaderAt) && t2PreheaderAt[tgt] >= 0 {
+                let pi = t2PlanAtPc[tgt]
+                if !(i >= t2LoopColdLo[pi] && i < t2LoopColdHi[pi]) { localHot = t2PreheaderAt[tgt] }
+            }
             if localHot >= 0 {
                 append(hotLinks, HotLink{coldPatchAt: p.at, hotTarget: localHot})
             } else if tgt < len(existingPcAddr) && existingPcAddr[tgt] > 0 {
@@ -6433,8 +6525,11 @@ fn emitBytecodeStream(
             var tks: []byte = withCapacity(len(tbl.targets))
             for tk in 0..len(tbl.targets) {
                 let tgt = int(tbl.targets[tk])
-                let localHot = if tgt >= pcStart && tgt < pcEnd { pcToHot[tgt - pcStart] }
+                var localHot = if tgt >= pcStart && tgt < pcEnd { pcToHot[tgt - pcStart] }
                                else if tgt == codeLen && pcEnd == codeLen { pcToHot[spanLen] } else { -1 }
+                if localHot >= 0 && len(t2PreheaderAt) > 0 && tgt >= 0 && tgt < len(t2PreheaderAt) && t2PreheaderAt[tgt] >= 0 {
+                    localHot = t2PreheaderAt[tgt]
+                }
                 if localHot >= 0 {
                     append(mut &hts, localHot)
                     append(mut &tks, byte(0))
@@ -6471,11 +6566,12 @@ fn emitBytecodeStream(
         for pc in pcStart..pcEnd {
             let lp = pc - pcStart
             if pcToHot[lp] >= 0 {
+                let hOff = if !blkMode && len(t2PreheaderAt) > 0 && t2PreheaderAt[pc] >= 0 { t2PreheaderAt[pc] } else { pcToHot[lp] }
                 append(outCompiledPcs, pc)
-                append(outCompiledHotOffs, pcToHot[lp])
+                append(outCompiledHotOffs, hOff)
                 if isLoopHeader[lp] {
                     append(outOsrPcs, pc)
-                    append(outOsrHotOffs, pcToHot[lp])
+                    append(outOsrHotOffs, hOff)
                 }
             }
         }
@@ -6722,13 +6818,13 @@ pub fn (jit: mut &JitEngine) compileFnEx(vm: mut &js_vm.Vm, fnId: int, forceReco
     var siteOffs: []int = []
     var siteKinds: []byte = []
 
-    // Wave 39b: Enable LBBV lazy cold-branch compilation on large functions (>256 ops)!
-    // If Tier-0 profiled branch targets (`len(execMask) > 0`), seed all warm blocks contiguously;
-    // otherwise seed entry block 0 (true pure LBBV) so giant functions compile ONLY executed blocks!
+    // Wave 39b: Enable LBBV lazy cold-branch compilation on large functions (>512 ops)!
+    // Keeps medium loop-heavy functions (256..512 ops, e.g. NavierStokes lin_solve2/advect/project)
+    // eligible for full Tier-2 unboxed loop optimization even when cold branches haven't run in Tier-0 yet!
     let codeLen = len(vm.functions[fnId].code)
     var emitMask: []bool = []
     var useLbbv = false
-    if codeLen > 256 {
+    if codeLen > 512 {
         var isMergeTarget = array(codeLen + 1, false)
         var isBlockLeader = array(codeLen + 1, false)
         var isLoopHeader = array(codeLen + 1, false)
