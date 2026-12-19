@@ -59,7 +59,7 @@ What we call "a web page" was rarely a single medium. In practice, it spans **th
 Instead of forcing a text document to own the entire application window, we invert the root hierarchy: **the outer window is a spatial shell, and any surface can delegate a fenced sub-rectangle back to the compositor.**
 
 > **Wait—does separating protocols mean you can't put a video, a live chart, or an interactive poll in the middle of an article?**
-> Not at all. Separation applies to **parsers and styling rules**, not visual nesting. When a `LexDoc` article includes `![video aspect=16:9](media://...)` between two paragraphs, the document engine only needs to know one thing: *"reserve a `width × 9/16` blank rectangle in the vertical reading flow."* It hands those exact pixel coordinates to the compositor, which renders the hardware video decoder (or `.lexw` widget, or `LexShell` mini-form) right inside that moving scroll window—with no layout shift when it loads and no CSS or script leakage in either direction.
+> Not at all. Separation applies to **parsers and styling rules**, not visual nesting. When a `LexDoc` article includes `![video aspect=16:9](/media/keynote.mp4)` between two paragraphs, the document engine only needs to know one thing: *"reserve a `width × 9/16` blank rectangle in the vertical reading flow."* It hands those exact pixel coordinates to the compositor, which renders the hardware video decoder (or `.lexw` widget, or `LexShell` mini-form) right inside that moving scroll window—with no layout shift when it loads and no CSS or script leakage in either direction.
 
 ---
 
@@ -101,7 +101,7 @@ $$P \implies \neg (C \land A)$$
 
 Try triggering a simulated partition across two live nodes below:
 
-![embed aspect=16:5](pkg://sim/cap-partition@sha256:4a89f0...)
+![embed aspect=16:5 integrity="sha256-4a89f0..."](https://cdn.example.org/sim/cap-partition.lexw)
 
 [^1]: Brewer, E. A. (2000). *Towards robust distributed systems.*
 ```
@@ -147,18 +147,18 @@ Every container (`Row`, `Col`, `Stack`, `Grid`, `Scroll`, `VirtualScroll`) uses 
   <!-- Multi-Pane Workspace Using Logical Borders (border_end mirrors automatically in RTL) -->
   <Row w="grow" h="grow(1)">
     <Viewport w="fixed(220)" h="grow" border_end="subtle">
-      <Mount module="folders" stream="ui:///mail/folders"
+      <Mount module="folders" src="/mail/folders"
              bind:active="{folder}" on:select="set(folder = event.id)" />
     </Viewport>
 
     <Viewport w="fixed(360)" resize="end(260..520)" h="grow" border_end="subtle">
-      <Mount module="threads" stream="ui:///mail/{folder}/threads"
+      <Mount module="threads" src="/mail/{folder}/threads"
              bind:selected="{thread}" on:select="set(thread = event.id)" />
     </Viewport>
 
-    <!-- Message Body mounts a script-free LexDoc reading stream -->
+    <!-- Message Body mounts a script-free LexDoc reading stream (strict Content-Type: text/lex-doc) -->
     <Viewport w="grow(1)" h="grow">
-      <Mount slot="reader" stream="doc:///mail/messages/{thread}" />
+      <Mount slot="reader" src="/mail/messages/{thread}" expect="doc" />
     </Viewport>
   </Row>
 </Shell>
@@ -172,7 +172,7 @@ To avoid repeating the W3C mistake of baking hundreds of complex widgets into th
 
 1. **Reusable UI Templates (`<Def>`):** Define custom cards, tabs, or table rows once out of `Row`/`Col`/`Text` with typed `props` and `<Slot>` projection—transmitting compact invocations over the wire.
 2. **Encapsulated Black-Box Panes (`<Module>`):** Each mounted feature hides its internal `#id`s completely, using `<VirtualScroll>` to stream 100,000-item slices effortlessly while communicating upward strictly via semantic `exports` signals.
-3. **Packaged Userland Controls (`.lexw` Widgets):** Rich block editors (outputting clean `.lexd` for CMS workflows), financial data grids, candlestick charts, fiscal date pickers, and spreadsheets ship as content-addressed `.lexw` packages (`pkg://ui.stdlib/rich-editor@sha256:...`). Cached once across apps, they inherit `<Theme>` and host locale hooks, participate natively in `<Form>` submissions and OS IME/accessibility trees, and run inside a zero-network sandbox.
+3. **Packaged Userland Controls (`.lexw` Widgets):** Rich block editors (outputting clean `.lexd` for CMS workflows), financial data grids, candlestick charts, fiscal date pickers, and spreadsheets ship over standard HTTPS as `application/lex-widget` files paired with subresource hash verification (`https://cdn.example.org/ui/rich-editor.lexw` + `integrity="sha256-..."`). Content-addressed cross-origin caching keys directly off the verified SHA-256 digest; widgets inherit `<Theme>` and host locale hooks, participate natively in `<Form>` submissions and OS IME/accessibility trees, and run inside a zero-network sandbox.
 
 *(See [`core-principles.md`](./core-principles.md) for the seven architectural red lines governing what is permanently barred from the core runtime.)*
 
@@ -186,8 +186,9 @@ A fair question for a minimal architecture is whether ~10 UI atoms, a prose ribb
 |---|---|---|
 | **Docs, Blogs & Wikis** *(Wikipedia, MDN, Static Sites)* | Raw **`.lexd` (`LexDoc`)** files served directly inside a persistent `site.lexsh` shell + declarative directory manifest. | Eliminates Hugo/Astro/MDX Markdown-to-HTML build pipelines while giving readers continuous selection, hover citations, and instant page swaps. |
 | **Newspapers & Media** *(The Guardian, NYT)* | **`LexShell` `<Grid>`** + `wrap` tracks for the asymmetric broadsheet **Front Page**, routing clicks into **`LexDoc` Articles**. | Editorial hierarchy gets crisp 2D grids on the front page and distraction-free reading on articles—while fixed-height sponsorship `<Viewport>` slots can't jump text or run tracking scripts. |
-| **Video Calls & Live Streams** *(Zoom, Teams, YouTube)* | **`LexShell`** tile grid + bidirectional **`media://` / `media-pub://`** tracks over QUIC (aligned with IETF Media over QUIC / MOQT). | Replaces WebRTC's heavy SDP/ICE/STUN stack with one multiplexed QUIC connection, geometry-driven video track resolution, and compositor-enforced `<CaptureToggle>` hardware mute switches. |
+| **Video Calls & Live Streams** *(Zoom, Teams, YouTube)* | **`LexShell`** tile grid + standard `video/*`, `audio/*`, or HTTP/3 Extended `CONNECT` / `WebTransport` tracks (`application/moq-track`) over `https://` (aligned with IETF Media over QUIC / MOQT). | Replaces WebRTC's heavy SDP/ICE/STUN stack with one multiplexed QUIC connection over standard HTTPS, geometry-driven video track resolution, and compositor-enforced `<CaptureToggle>` hardware mute switches. |
 | **Dense Enterprise Apps** *(Gmail, Trading Blotters)* | **`LexShell`** `<VirtualScroll>` + optimistic `<Form>` edits + reusable `.lexw` data-grid / rich-editor widgets. | 100,000-row windowed scrolling at native refresh rates with dirty-field protection during live server pushes and no Virtual DOM overhead. |
+| **Marketplaces & Retail** *(Amazon, eBay)* | **`LexShell`** faceted search (`<VirtualScroll>` + `wrap` product cards), live QUIC auction/stock pushes (`If-Match` bid guards), opaque cross-origin `<Mount>` for 3DS/payment challenges, and **`LexDoc`** slots for untrusted seller descriptions. | Sellers get rich headings, spec tables, and photos inside `LexDoc` while structurally unable to run scripts, plant tracking pixels, or break surrounding marketplace chrome. |
 | **Heavy Local Engines** *(Google Sheets, Figma, CAD)* | Thin **`LexShell`** toolbar wrapping a **`.lexw` compute surface** with direct 2D/GPU vector buffers and native OS IME/accessibility hooks. | Millisecond local formula/vector math straight to the GPU—avoiding the hidden `<textarea>` and fake side-DOM hacks canvas apps rely on today. |
 
 ---
@@ -209,9 +210,15 @@ When `LexView` opens a QUIC session, it negotiates the user's preferred locale c
 ### "Do we lose 'View Source', search indexing, and Accessibility?"
 `LexShell` and `LexDoc` maintain a **1-to-1 equivalence** between human-readable text (`.lexsh` / `.lexd`) and compact binary wire frames. Pressing *View Source* formats clean, readable markup—far clearer than minified bundler output. And unlike raw pixel canvases (such as Flash), `LexDoc` and `LexShell` enforce strict structural semantics, allowing the compositor to project native OS screen-reader trees and crisp DPI scaling automatically.
 
+### "Won't commercial sites hate flipping control back to the user?"
+Candidly: sites whose business model relies on coercive dark patterns, scroll hijacking, pop-under interstitials, and third-party surveillance scripts probably *won't* adopt `LexDoc` voluntarily. That refusal is a feature, not a bug—it proves the boundary actually restores the browser's original role as a **User Agent** acting on the human's behalf. Even so, real-world adoption has three strong commercial drivers:
+* **Storefronts and legitimate brands still shine:** Art direction, typography, palettes, and interactive product showcases remain well-served by `LexShell` + `<Theme>` tokens (and sandboxed `.lexw` 3D/media widgets), where cutting megabytes of JavaScript directly lifts checkout conversion.
+* **High-value early adopters win immediately:** Technical docs, open knowledge bases, B2B SaaS tools, subscriber-funded writers, and AI-agent endpoints get dramatic speed and engineering-cost wins from zero-bloat delivery.
+* **Reader bridges handle holdouts:** Uncooperative legacy `https://` content sites can still be stripped locally—or via edge reader gateways—into clean `LexDoc` streams for the reader.
+
 ### "How could this get adopted when Chrome and Safari already run the world?"
-Adoption doesn't require global permission—or everyone switching browsers at once—because a disciplined `LexView` kernel (~20k–30k estimated lines of systems code) can compile into a **~150 KB WebAssembly + WebGPU/Canvas shim**.
-* **In existing browsers today:** Teams can build in `LexShell` and `LexDoc` immediately. Visitors on Chrome, Safari, or Firefox load the cached ~150 KB Wasm renderer—often downloading *less* payload than a typical React + DataGrid + i18n bundle.
-* **In a native `LexView` client:** That same URL renders straight to Vulkan at native frame rates with minimal memory overhead—while legacy `https://` sites open inside an isolated compatibility tab during the transition.
+Adoption doesn't require global permission, custom URI schemes, or everyone switching browsers at once. `LexView` runs entirely over standard **`https://`** (HTTP/3 preferred, HTTP/2 fallback), distinguishing protocols via standard HTTP **`Content-Type`** and **`Accept`** negotiation—so existing CDNs, corporate firewalls, TLS tooling, and hyperlinks keep working unchanged, while a disciplined `LexView` kernel (~20k–30k estimated lines of systems code) compiles into a **~150 KB WebAssembly + WebGPU/Canvas shim**:
+* **Same-URL dual-serving (works in Chrome, Safari, and Firefox today):** A server can host a single `https://` URL for everyone. When visited from a native `LexView` client sending `Accept: application/lex-shell, text/lex-doc;q=0.9, */*;q=0.1`, the origin streams native `application/lex-shell` or `text/lex-doc` directly. When visited from Chrome, Safari, or Firefox, the exact same URL serves a tiny `text/html` wrapper booting the cached ~150 KB `lexview-shim.wasm` renderer—often downloading *less* payload than a typical React + DataGrid + i18n bundle.
+* **Clean `text/html` handoff in native `LexView`:** When a native `LexView` client navigates to a legacy `https://` site that responds with `Content-Type: text/html`, it aborts reading the body and immediately delegates that URL to the host OS browser (or an optional isolated `LexWeb` compatibility tab)—while native Lex origins render straight to Vulkan at native frame rates.
 
 By separating what was tangled into three small, composable contracts—and defending strict red lines around the kernel—the web becomes small enough once again for humans to understand, build, and own.

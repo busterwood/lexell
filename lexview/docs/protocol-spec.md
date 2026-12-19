@@ -4,17 +4,37 @@ This document records the binary TLV wire contracts and post-layout compositor s
 
 ---
 
+## 0. Standard `https://` Transport & MIME Type Registry
+
+`LexView` runs exclusively over standard **`https://`** (HTTP/3 preferred, HTTP/2 fallback) with **zero custom URI schemes** (`lex://`, `ui://`, `doc://`, `pkg://` are retired). Protocol dispatch uses standard HTTP `Content-Type` and `Accept` negotiation:
+
+| Surface / Payload | HTTP `Content-Type` | Notes |
+|---|---|---|
+| `LexShell` UI Snapshot | `application/lex-shell` (binary TLV) / `text/lex-shell` (`.lexsh`) | Spatial UI tree |
+| `LexShell` Incremental Patch | `application/lex-patch` | Binary `PATCH_TREE` frames |
+| `LexDoc` Prose Stream | `text/lex-doc` (`.lexd`) / `application/lex-doc` (binary blocks) | Pure semantic prose |
+| Sandboxed `.lexw` Widget | `application/lex-widget` | Paired with `integrity="sha256-..."` (content-addressed cross-origin cache keys off verified SHA-256) |
+| Media & Bidirectional Tracks | `video/*`, `audio/*`, or `application/moq-track` | Over HTTP/3 Extended `CONNECT` / `WebTransport` on the same `https://` connection |
+
+### Top-Level `Accept` Negotiation & `text/html` Handoff
+- Top-level navigations send: `Accept: application/lex-shell, text/lex-doc;q=0.9, */*;q=0.1`.
+- If the origin responds with `Content-Type: text/html` (or `application/xhtml+xml`), `LexView` aborts reading the stream body and immediately delegates the `https://` URL to the host OS default browser (or an optional embedded `LexWeb` compatibility tab).
+- Same-URL dual-serving: origins may serve `application/lex-shell` / `text/lex-doc` to `LexView` clients and a tiny `text/html` wrapper booting `lexview-shim.wasm` to Chrome, Safari, and Firefox at the exact same `https://` URL.
+
+---
+
 ## 1. Binary TLV Opcode Updates (`LexShell`)
 
 Every binary TLV frame maps **1-to-1** to canonical human-readable `.lexsh` text (Principle 7: Lossless Text/Binary Symmetry). No scripting expressions or CSS-style media queries are permitted.
 
 ### A. `OP_LEAF_MOUNT (0x23)`
-- **Canonical `.lexsh` form:** `<Mount module="..." stream="..." defer="eager|visible|click" />`
+- **Canonical `.lexsh` form:** `<Mount module="..." src="/mail/messages/{thread}" defer="eager|visible|click" expect="doc" />`
 - **Wire operands:**
   - `child_slot_id: u32`
   - `surface_type: u8` (`0x00 = LexShell`, `0x01 = LexDoc`, `0x02 = Media`, `0x03 = LexW`)
   - `defer_mode: u8` (`0x00 = Eager`, `0x01 = Visible`, `0x02 = Click`)
-- **Hot/Cold Arena Invariant:** `UiArena` hot layout arrays (`rule_w`, `rule_h`, `comp_w`, `comp_h`) MUST remain completely untouched by mount lifecycle state. Store `mount_state` (`UNMOUNTED | CONNECTING | ACTIVE | SUSPENDED`) and `defer_mode` strictly in cold metadata / slot tables indexed by `child_slot_id`.
+  - `expect: u8` (`0x00 = AnyLex`, `0x01 = StrictDoc`, `0x02 = StrictShell`, `0x03 = StrictMedia` — enforces response `Content-Type` regardless of server misconfiguration, e.g. untrusted marketplace seller descriptions requiring `text/lex-doc`)
+- **Hot/Cold Arena Invariant:** `UiArena` hot layout arrays (`rule_w`, `rule_h`, `comp_w`, `comp_h`) MUST remain completely untouched by mount lifecycle state. Store `mount_state` (`UNMOUNTED | CONNECTING | ACTIVE | SUSPENDED`), `defer_mode`, and `expect` strictly in cold metadata / slot tables indexed by `child_slot_id`.
 
 ### B. `OP_LEAF_IMAGE (0x24)`
 - **Canonical `.lexsh` form:** `<Image src="..." aspect="16:9" />`
@@ -26,8 +46,26 @@ Every binary TLV frame maps **1-to-1** to canonical human-readable `.lexsh` text
   - `uri_bytes: [u8; uri_len]`
 - **Zero-CLS Sizing Invariant:** If `ATTR_WIDTH` / `ATTR_HEIGHT` leaves one axis as `MODE_FIT`, Pass 3A derives intrinsic height directly from `comp_w * (aspect_h / aspect_w)` (or width from `comp_h * (aspect_w / aspect_h)`) so un-fetched images cause **zero layout shift**.
 
-### C. Navigation Speculation Opt-Out on `ATTR_ACTION (0x39)`
-- Reserve **bit 7** of `concurrency: u8` as `NO_PREFETCH (0x80)` so dynamic or expensive `GET` endpoints can opt out of automatic hover/touch-down stream speculation.
+### C. `OP_LEAF_FILE_INPUT (0x25)`
+- **Canonical `.lexsh` form:**
+  ```xml
+  <FileInput accept="image/*" max_dim="2048" multiple="true" name="listing_photos" strip_exif="true" />
+  ```
+- **Wire operands:**
+  - `flags: u8` (`Bit 0: multiple`, `Bit 1: strip_exif_gps` [default on for images], `Bit 2: allow_drop`)
+  - `field_id: u32` (binds selected file stream handle(s) to enclosing `<Form>` submission)
+  - `max_dim_px: u16` (`0` = untouched original bytes; `>0` = optional host GPU/image transcode cap before upload to save mobile bandwidth)
+  - `accept_mime_len: u16`
+  - `accept_mime_utf8: [u8; accept_mime_len]` (e.g., `image/*`, `application/pdf`)
+- **Capability & Cold Storage Invariant:** `.lexw` sandboxes remain zero-filesystem and zero-network by default; they may receive a read-only file buffer handle only when explicitly bound from a user-activated `<FileInput>` via `imports`. Store `<FileInput>` selection lists, upload progress counters, and Origin Session Vault handles in cold slot/session tables—never widen `UiArena` hot Pass 1–3 arrays (`rule_w`, `rule_h`, `comp_w`, `comp_h`).
+
+### D. Navigation Speculation Opt-Out on `ATTR_ACTION (0x39)` & Optimistic Concurrency on `ACTION_TRIGGER (0x20)`
+- Reserve **bit 7** of `concurrency: u8` on `ATTR_ACTION (0x39)` as `NO_PREFETCH (0x80)` so dynamic or expensive `GET` endpoints can opt out of automatic hover/touch-down stream speculation.
+- `ACTION_TRIGGER (0x20)` includes `base_epoch: u64` (mapped to `If-Match` semantics) so rapid concurrent mutations—such as final-second auction bids or 1-click checkout on changing inventory—are deterministically accepted or rejected with `FORM_STATUS (0x13 -> 409 StaleConflict)` without clobbering dirty user inputs.
+
+### E. Native QUIC Upload Progress & First-Party Origin Session Vault
+- **Zero-JS Upload Progress:** When an enclosing `<Form>` submits a `POST` containing `<FileInput>` handles, the compositor opens dedicated unidirectional/bidirectional QUIC data streams per attachment and drives the built-in `pending` byte-progress state directly from QUIC stream ACK offsets.
+- **Origin Session Vault:** The compositor stores scoped session capability handles per top-level origin (`https://shop.example`) in a cold session vault and attaches them strictly to top-level QUIC streams initiated by that origin—never implicitly on cross-origin sub-mounts or third-party embeds. Delegated checkout / 3DS challenges mount inside an opaque `<Viewport>` (`src="https://3ds.bank.example/..."`) and emit only a typed `on:verified` signal back to the parent `<Shell>`.
 
 ---
 
@@ -52,6 +90,7 @@ Immediately after `pass3_heights_and_positions` completes each frame, classify u
 ---
 
 ## 3. Acceptance Checklist
-- [ ] Zero scripting expressions or CSS-style media queries introduced.
-- [ ] `OP_LEAF_IMAGE (0x24)` and `OP_LEAF_MOUNT (0x23)` preserve 1-to-1 `.lexsh` text/binary round-tripping (`<Mount ... defer="visible" />`, `<Image src="..." aspect="16:9" />`).
-- [ ] `UiArena` hot layout arrays (`rule_w`, `rule_h`, `comp_w`, `comp_h`) remain untouched by mount lifecycle state (`mount_state` and `defer_mode` live exclusively in cold metadata/slot tables).
+- [ ] Zero scripting expressions, ambient cross-origin credential rules, or CSS-style media queries / layout-shifting attributes introduced.
+- [ ] `OP_LEAF_IMAGE (0x24)`, `OP_LEAF_MOUNT (0x23)`, and `OP_LEAF_FILE_INPUT (0x25)` preserve 1-to-1 `.lexsh` text/binary round-tripping (`<Mount ... defer="visible" />`, `<Image src="..." aspect="16:9" />`, `<FileInput accept="image/*" max_dim="2048" multiple="true" name="listing_photos" strip_exif="true" />`).
+- [ ] `.lexw` sandbox ABI remains zero-filesystem and zero-network by default (receiving file buffers only when explicitly bound from a user-activated `<FileInput>` capability).
+- [ ] `UiArena` hot layout arrays (`rule_w`, `rule_h`, `comp_w`, `comp_h`) remain untouched by mount lifecycle state, `<FileInput>` selection/upload counters, and Origin Session Vault handles (stored exclusively in cold metadata/slot/session tables).

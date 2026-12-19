@@ -12,7 +12,8 @@ This document defines the **seven core principles and non-negotiable red lines**
 
 Spatial application chrome, narrative reading prose, real-time media tracks, and local client compute have fundamentally different physics. Merging them into a single grammar forces every layout pass to pay for the worst-case interactions of all four.
 
-* **The Principle:** Keep `LexShell` (`ui://`), `LexDoc` (`doc://`), `Media` (`media://`), and `.lexw` compute widgets (`pkg://`) separate in parser, memory representation, and styling rules—meeting exclusively across compositor-managed rectangular `<Mount>` / `![embed]` slots.
+* **The Principle:** Run entirely over standard **`https://`** (HTTP/3 preferred, HTTP/2 fallback) using HTTP **`Content-Type`** and **`Accept`** negotiation—never custom URI schemes (`lex://`, `ui://`, `doc://`, `pkg://`) that break firewalls, CDNs, reverse proxies, and hyperlink interop. Keep `LexShell` (`application/lex-shell`, `text/lex-shell`, `application/lex-patch`), `LexDoc` (`text/lex-doc`, `application/lex-doc`), `Media` (`video/*`, `audio/*`, `application/moq-track`), and `.lexw` compute widgets (`application/lex-widget` + `integrity="sha256-..."`) strictly separate in parser, memory representation, and styling rules—meeting exclusively across compositor-managed rectangular `<Mount>` / `![embed]` slots.
+* **Standard `text/html` Handoff:** On top-level navigation, `LexView` sends `Accept: application/lex-shell, text/lex-doc;q=0.9, */*;q=0.1`. If an origin responds with `Content-Type: text/html` (or `application/xhtml+xml`), `LexView` aborts reading the stream body and delegates the `https://` URL immediately to the host OS default browser (or an optional isolated `LexWeb` tab). Sub-mount slots may enforce strict protocol expectations (`expect="doc"`) so untrusted slots reject any non-`text/lex-doc` response.
 * **Red Lines We Do Not Cross:**
   * `LexDoc` **does not** accept spatial UI containers, pixel padding overrides, or arbitrary background boxes (`Row`, `Col`, `pad`, `bg`).
   * `LexShell` **does not** implement flowing multi-paragraph inline prose mechanics (CSS-style `float` text wrapping, margin collapsing, or baseline-entangled block layouts).
@@ -60,7 +61,8 @@ Web security became an arms race of bolt-on headers (CORS, CSP, CSRF tokens, `Sa
 
 * **The Principle:** Every sensitive resource—authenticated streams, camera/microphone capture, clipboard write, local offline storage, and screen overlays—requires an explicit, revocable capability handle managed by the compositor host.
 * **Red Lines We Do Not Cross:**
-  * **No ambient domain cookies:** Credentials bind strictly to explicit QUIC stream sessions and are not attached automatically across origins.
+  * **No ambient domain cookies (First-Party Origin Session Vault instead):** Banning ambient cross-origin cookies does **not** break first-party session continuity (such as persistent guest shopping baskets or multi-tab logins). The compositor maintains an **Origin Session Vault** that stores a scoped session capability handle per top-level origin (`https://shop.example`) and attaches it strictly to top-level QUIC streams initiated by that origin. It is never attached implicitly when third-party origins embed resources or trigger cross-origin sub-mounts—blocking classic CSRF and cross-site tracking while keeping persistent carts seamless.
+  * **Delegated Checkout / 3D Secure Mounts:** Cross-origin payment or bank SCA challenges mount inside an opaque `<Viewport>` (`src="https://3ds.bank.example/..."`) and return a single typed completion signal (`on:verified`) to the parent `<Shell>` without redirect loops, popups, or merchant keystroke visibility.
   * **No untethered overlays or transparent click-throughs:** Cross-origin `<Mount>` slots are opaque scissor rectangles, unprivileged `<Popover>` overlays remain visually tethered to their anchor, and hardware capture switches (`<CaptureToggle>`) enforce mute at the host OS boundary.
   * **No ambient network or sibling read access for `.lexw` widgets:** Third-party UI packages run as pure visual/input transducers unless explicitly handed a scoped stream capability by the parent shell.
 
@@ -76,7 +78,7 @@ If you bake date pickers, rich-text editors, data grids, charts, and Kanban boar
 | Kept in the Compositor Kernel (Irreducible Bedrock) | Kept OUT of the Kernel (Built as `<Def>` or `.lexw` Packages) |
 |---|---|
 | **Spatial Containers:** `Row`, `Col`, `Stack`, `Grid` (explicit tracks), `Scroll`, `VirtualScroll` (windowed range emitter) | **High-Level Data Controls:** Full `<DataGrid>` (column pinning, multi-sort, cell editors), `<TreeTable>`, variable-height social feeds |
-| **Visual & Input Atoms:** `Text` (BiDi/OpenType shaped runs + host locale format hint), `Input` (`TextBuffer` + OS IME), `Image`, `Vector`, `Popover`, `Mount` | **Rich & Specialized Editors:** `<RichEditor>` (block/prose WYSIWYG outputting `.lexd`), code editors (Monaco-style), `<DatePicker>`, `<ColorWheel>` |
+| **Visual & Input Atoms:** `Text` (BiDi/OpenType shaped runs + host locale format hint), `Input` (`TextBuffer` + OS IME), `<FileInput>` (host OS file-picker / drag-drop capability + EXIF privacy stripping), `<CaptureToggle>`, `Image`, `Vector`, `Popover`, `Mount` | **Rich & Specialized Editors:** `<RichEditor>` (block/prose WYSIWYG outputting `.lexd`), code editors (Monaco-style), `<DatePicker>`, `<ColorWheel>` |
 | **Host Bridges:** QUIC stream mux, `epoch_seq` offline journal, `<Theme>` & host locale reader, `<Form>` value/dirty protocol, OS Accessibility tree | **Visualizations & Custom Canvases:** `<Chart>`, `<Sparkline>`, diagram renderers (Mermaid-style), spreadsheets, whiteboards, CAD viewports |
 | **Self-Contained `LexDoc` Stream:** Headings, paragraphs, lists, tables, code/math blocks, `<Aside>`, `<Footnote>`, continuous UTF-8 selection buffer | **Build-Time / Server Concerns:** Client-side `![include]` file transclusion waterfalls, pluralization DSLs, CMS admin workflows |
 
@@ -85,7 +87,8 @@ If you bake date pickers, rich-text editors, data grids, charts, and Kanban boar
   * **Permitted Lifecycle Policy (`defer`):** Allow a single declarative activation policy on `<Mount>` and `LexDoc` `![embed]` slots:
     * `defer="eager"` *(default for top-level `LexShell` panes)*: Opens the child stream immediately upon parent mount.
     * `defer="visible"` *(default for below-the-fold `LexDoc` embeds; opt-in for `LexShell` `<Mount>`)*: Defers opening the remote stream or booting a `.lexw` sandbox until the slot enters the compositor's visible scroll skirt, saving server compute and client memory.
-    * `defer="click"`: Renders a lightweight placeholder/poster frame and boots the `.lexw` widget or `media://` stream only upon explicit user activation.
+    * `defer="click"`: Renders a lightweight placeholder/poster frame and boots the `.lexw` widget or media stream only upon explicit user activation.
+* **Host `<FileInput>` Capability Rationale:** Userland `.lexw` modules must never hold ambient filesystem authority. Only a compositor-owned `<FileInput>` rectangle can accept OS file-picker selections or drag-and-drop payloads, strip EXIF/GPS metadata by default, and mint a scoped read-only stream/blob capability for the enclosing `<Form>` (or pass the buffer handle explicitly to a zero-network `.lexw` image cropper via `imports`).
 
 ---
 
