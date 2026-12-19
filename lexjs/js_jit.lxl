@@ -244,7 +244,7 @@ fn makeDummyVm(): js_vm.Vm {
         },
         ics: js_bc.IcArena{mem: nullPtr(), memAddr: 0, usedBytes: 0, warmSyms: []},
         functions: [], regexes: [], regexDfas: [], regexSearchers: [], regexCache: newFastMap(), regexPackedCache: newFastMap(), reJit: js_regex_jit.makeDummyArena(), arrayBuffers: [], evalCache: newFastMap(), evalIstrCache: newFastMap(),
-        forInCacheShape: js_val.NO_SHAPE, forInCacheKeys: [], asciiSyms: [], istrSymKeys: [], istrSymVals: [], vmStack: nullPtr(), vmStackAddr: 0,
+        forInCacheShape: js_val.NO_SHAPE, forInCacheKeys: [], asciiSyms: [], vmStack: nullPtr(), vmStackAddr: 0,
         symPrototype: u32(0), symLength: u32(0), symConstructor: u32(0), symMessage: u32(0),
         symValue: u32(0), symToString: u32(0), symCall: u32(0), symApply: u32(0),
         symPush: u32(0), symPop: u32(0), symDefineProperty: u32(0), symCtorSchema: u32(0), symSuperProto: u32(0), symIter: u32(0), symDone: u32(0), symNext: u32(0), errorProtoOff: u32(0), errorSchemaId: u32(0),
@@ -4125,7 +4125,23 @@ fn emitBytecodeStream(
             // Also fast path: both INT or both OBJ or SPECIAL (null/undef) -> bitwise compare!
             hb.cmpRR(x64_v3.RDX, x64_v3.RAX)
             let pBitEq = hb.jccRel32(x64_v3.CC_E)
+            // Either side nullish (`s == null`, `null != s`): equal iff BOTH are nullish, for ANY
+            // other operand type (strings, numbers, DOM nodes...) -- ES2025 §7.2.14 steps 2-3
+            // (LexJS has no [[IsHTMLDDA]] objects). JS_UNDEF|1 == JS_NULL, so one OR folds both.
+            hb.movImm32(x64_v3.R11, 1)
+            hb.movRR(x64_v3.RCX, x64_v3.RAX); hb.orRR(x64_v3.RCX, x64_v3.R11)
+            hb.movRR(x64_v3.R8, x64_v3.RDX); hb.orRR(x64_v3.R8, x64_v3.R11)
+            hb.movImm64(x64_v3.R11, js_val.JS_NULL)
+            hb.cmpRR(x64_v3.RCX, x64_v3.R11)
+            let pRNotNullish = hb.jccRel32(x64_v3.CC_NE)
+            hb.cmpRR(x64_v3.R8, x64_v3.R11)
+            let pNullishEq = hb.jccRel32(x64_v3.CC_E)
+            let pNullishNe1 = hb.jmpRel32()
+            hb.patchRel32(pRNotNullish, hb.pos())
+            hb.cmpRR(x64_v3.R8, x64_v3.R11)
+            let pNullishNe2 = hb.jccRel32(x64_v3.CC_E)
             // Not bitwise equal: if both are TAG_INT or TAG_OBJ, definitely NOT equal!
+
             hb.movRR(x64_v3.RCX, x64_v3.RDX)
             hb.shrImm(x64_v3.RCX, 48)
             hb.cmp32Imm(x64_v3.RCX, int(js_val.TAG16_INT))
@@ -4181,6 +4197,9 @@ fn emitBytecodeStream(
             if isEq {
                 // JMP_EQ_R jumps if !(lhs == rhs)
                 hb.patchRel32(pBitEq, resumePos)
+                hb.patchRel32(pNullishEq, resumePos)
+                append(mut &bcPatches, PatchRef{at: pNullishNe1, targetPc: tgt})
+                append(mut &bcPatches, PatchRef{at: pNullishNe2, targetPc: tgt})
                 append(mut &bcPatches, PatchRef{at: pDefNe1, targetPc: tgt})
                 append(mut &bcPatches, PatchRef{at: pDefNe2, targetPc: tgt})
                 append(mut &bcPatches, PatchRef{at: pDefNe3, targetPc: tgt})
@@ -4189,6 +4208,9 @@ fn emitBytecodeStream(
             } else {
                 // JMP_NE_R jumps if !(lhs != rhs), i.e., jumps if equal!
                 append(mut &bcPatches, PatchRef{at: pBitEq, targetPc: tgt})
+                append(mut &bcPatches, PatchRef{at: pNullishEq, targetPc: tgt})
+                hb.patchRel32(pNullishNe1, resumePos)
+                hb.patchRel32(pNullishNe2, resumePos)
                 hb.patchRel32(pDefNe1, resumePos)
                 hb.patchRel32(pDefNe2, resumePos)
                 hb.patchRel32(pDefNe3, resumePos)
@@ -5949,19 +5971,28 @@ fn emitBytecodeStream(
                 continue
             }
 
-            // Fast Path 4: Monomorphic Closure Extra Property Bag (e.g., Strength.REQUIRED, Ctor.superConstructor!)
-            if st == 1 && fl == js_bc.IC_FLAG_CLOSURE_BAG && int(vm.ics.getSlot(icBase, bx, 0)) < 7 {
+            // Fast Path 4: Monomorphic function-object property bag, any slot (e.g. `Strength.REQUIRED`,
+            // `Date.dayNames`, `String.leftPad`): guard recv kind + bag shape, then a plain slot load.
+            if st == 1 && fl == js_bc.IC_FLAG_CLOSURE_BAG {
                 let bagSid = vm.ics.getShape(icBase, bx, 0)
-                let bagSlot = int(vm.ics.getSlot(icBase, bx, 0))
+                let rawSl = vm.ics.getSlot(icBase, bx, 0)
+                let recvSid = if (rawSl & js_vm.IC_LD_BAG_NATIVE) != u16(0) { js_cage.SCHEMA_NATIVE_FN } else { js_cage.SCHEMA_CLOSURE }
+                let bagSlot = int(rawSl & js_vm.IC_LD_BAG_SLOT_MASK)
                 hb.movLoad64(x64_v3.RDX, x64_v3.RBX, objReg * 8)
                 let pTag1 = emitObjTagCheck(hb, x64_v3.RDX, x64_v3.RDX)
-                hb.cmpMem32ImmSib(x64_v3.R14, x64_v3.RDX, 1, 0, int(js_cage.SCHEMA_CLOSURE))
+                hb.cmpMem32ImmSib(x64_v3.R14, x64_v3.RDX, 1, 0, int(recvSid))
                 let pCl = hb.jccRel32(x64_v3.CC_NE)
                 hb.movLoad64Sib(x64_v3.RDX, x64_v3.R14, x64_v3.RDX, 1, 24) // inline_props[2] = bagVal
                 let pTag2 = emitObjTagCheck(hb, x64_v3.RDX, x64_v3.RDX)
                 hb.cmpMem32ImmSib(x64_v3.R14, x64_v3.RDX, 1, 0, int(js_val.u32BitsToI32(bagSid)))
                 let pBagSh = hb.jccRel32(x64_v3.CC_NE)
-                hb.movLoad64Sib(x64_v3.RAX, x64_v3.R14, x64_v3.RDX, 1, 8 + bagSlot * 8)
+                var bagMisses: []int = []
+                if bagSlot < 3 {
+                    hb.movLoad64Sib(x64_v3.RAX, x64_v3.R14, x64_v3.RDX, 1, 8 + bagSlot * 8)
+                } else {
+                    hb.movImm32(x64_v3.RCX, bagSlot)
+                    emitDynObjSlotAccess(hb, x64_v3.RDX, x64_v3.RCX, false, mut &bagMisses)
+                }
                 let resumePos = hb.pos()
                 ctx.accType = TY_UNK
 
@@ -5970,6 +6001,7 @@ fn emitBytecodeStream(
                 append(coldLinks, ColdLink{hotPatchAt: pCl, coldTarget: coldStart})
                 append(coldLinks, ColdLink{hotPatchAt: pTag2, coldTarget: coldStart})
                 append(coldLinks, ColdLink{hotPatchAt: pBagSh, coldTarget: coldStart})
+                for mi in 0..len(bagMisses) { append(coldLinks, ColdLink{hotPatchAt: bagMisses[mi], coldTarget: coldStart}) }
                 cb.movImm32(x64_v3.RDX, bx)
                 cb.movLoad64(x64_v3.RCX, x64_v3.RBX, objReg * 8)
                 emitBridgeCall(cb, jit.bridgeAddr, SLOW_LD_PROP, fnId)
@@ -6601,7 +6633,7 @@ fn emitBytecodeStream(
             hb.patchRel32(pDoneOther, resumePos)
             ctx.accType = TY_UNK
 
-            var pHeapStr = -1; var pNotStrKey = -1; var pAsciiUnset = -1; var pMegaMiss = -1
+            var pHeapStr = -1; var pNotStrKey = -1; var pAsciiUnset = -1; var pMegaMiss = -1; var pIstrMiss = -1
             var elemOvMisses: []int = []
             if pIdx >= 0 {
                 // Cold stub for dynamic string-key `obj[key]` via megaProp (kills string-fasta & PdfJS/TS dict loads!)
@@ -6619,14 +6651,31 @@ fn emitBytecodeStream(
 
                 cb.patchRel32(pTryIstr1, cb.pos())
                 cb.cmp32Imm(x64_v3.R8, int(js_val.TAG16_ISTR_BASE) + 1)
-                pNotStrKey = cb.jccRel32(x64_v3.CC_NE)
+                let pMultiIstr = cb.jccRel32(x64_v3.CC_NE)
                 cb.mov32RR(x64_v3.RCX, x64_v3.RAX)
                 cb.and32Imm(x64_v3.RCX, 0xFF)
                 cb.movLoad32Sib(x64_v3.RCX, x64_v3.R14, x64_v3.RCX, 4, int(js_cage.CAGE_ASCII_SYM_OFF))
                 cb.cmp32Imm(x64_v3.RCX, -1)
                 pAsciiUnset = cb.jccRel32(x64_v3.CC_E)
+                let pHaveSym2 = cb.jmpRel32()
+
+                // 2..6-byte inline-string key (`o["Y-m-d"]`, `this["format0"]`): probe the cage istr->sym
+                // cache exactly as Vm.symForKeyVal does (istrSymSlot); a miss takes the bridge, which fills it.
+                cb.patchRel32(pMultiIstr, cb.pos())
+                cb.sub32Imm(x64_v3.R8, int(js_val.TAG16_ISTR_BASE) + 2)
+                cb.cmp32Imm(x64_v3.R8, 4)
+                pNotStrKey = cb.jccRel32(x64_v3.CC_A)
+                cb.movRR(x64_v3.R9, x64_v3.RAX); cb.shrImm(x64_v3.R9, 11); cb.xorRR(x64_v3.R9, x64_v3.RAX)
+                cb.movRR(x64_v3.R10, x64_v3.RAX); cb.shrImm(x64_v3.R10, 23); cb.xorRR(x64_v3.R9, x64_v3.R10)
+                cb.and32Imm(x64_v3.R9, js_cage.ISTR_SYM_MASK)
+                cb.shl32Imm(x64_v3.R9, 4)
+                cb.movLoad64Sib(x64_v3.R10, x64_v3.R14, x64_v3.R9, 1, int(js_cage.CAGE_ISTR_SYM_OFF))
+                cb.cmpRR(x64_v3.R10, x64_v3.RAX)
+                pIstrMiss = cb.jccRel32(x64_v3.CC_NE)
+                cb.movLoad32Sib(x64_v3.RCX, x64_v3.R14, x64_v3.R9, 1, int(js_cage.CAGE_ISTR_SYM_OFF) + 8)
 
                 cb.patchRel32(pHaveSym1, cb.pos())
+                cb.patchRel32(pHaveSym2, cb.pos())
                 cb.movLoad32Sib(x64_v3.R8, x64_v3.R14, x64_v3.RDX, 1, 0) // shapeId
                 cb.mov32RR(x64_v3.R9, x64_v3.RCX)
                 cb.movImm32(x64_v3.R10, -1640531535) // 0x9E3779B1
@@ -6667,6 +6716,7 @@ fn emitBytecodeStream(
             if pNotStrKey >= 0 { cb.patchRel32(pNotStrKey, coldStart) }
             if pAsciiUnset >= 0 { cb.patchRel32(pAsciiUnset, coldStart) }
             if pMegaMiss >= 0 { cb.patchRel32(pMegaMiss, coldStart) }
+            if pIstrMiss >= 0 { cb.patchRel32(pIstrMiss, coldStart) }
             for mi in 0..len(elemOvMisses) { cb.patchRel32(elemOvMisses[mi], coldStart) }
             append(coldLinks, ColdLink{hotPatchAt: pObj, coldTarget: coldStart})
             append(coldLinks, ColdLink{hotPatchAt: pNegIdx, coldTarget: coldStart})
@@ -7457,12 +7507,13 @@ fn emitBytecodeStream(
                 let mp = vm.ics.getMonoPtr(icBase, bx)
                 let sh = u32(mp >> 32)
                 let slotRaw = u32(mp & u64(0xFFFFFFFF))
-                let isBag = (slotRaw & u32(0x80000000)) != u32(0)
-                let ownSlot = int(slotRaw & u32(0x7FFFFFFF))
+                let isBag = (slotRaw & js_vm.IC_BAG_BIT) != u32(0)
+                let ownSlot = int(slotRaw & js_vm.IC_BAG_SLOT_MASK)
                 let targetFn = int(vm.ics.getSlot(icBase, bx, 0))
                 let tf = &vm.functions[targetFn]
                 var missPatches: []int = []
-                let expectedRecvSh = if isBag { js_cage.SCHEMA_CLOSURE } else { sh }
+                let bagRecvSh = if (slotRaw & js_vm.IC_BAG_NATIVE_BIT) != u32(0) { js_cage.SCHEMA_NATIVE_FN } else { js_cage.SCHEMA_CLOSURE }
+                let expectedRecvSh = if isBag { bagRecvSh } else { sh }
                 if a < ctx.cap && ctx.regShape[a] == expectedRecvSh {
                     if ctx.cachedObjReg == a {
                         hb.mov32RR(x64_v3.RDX, x64_v3.R12)
@@ -9561,6 +9612,10 @@ pub fn (jit: mut &JitEngine) compileFn(vm: mut &js_vm.Vm, fnId: int): bool {
 }
 
 pub fn (jit: mut &JitEngine) compileFnEx(vm: mut &js_vm.Vm, fnId: int, forceRecompile: bool): bool {
+    // A top-level `<script>` body is activated exactly once, and a running activation never migrates
+    // to freshly compiled code, so IC-warmup recompiles of it are pure cost (0.1-0.8 ms per recompile
+    // on SunSpider-sized scripts, once per first-seen object-literal shape!).
+    if forceRecompile && vm.functions[fnId].tier1Compiled && vm.functions[fnId].name == "<script>" { return true }
     if jit.arenaFull { return false }
     if fnId < 0 || fnId >= len(vm.functions) { return false }
     if vm.functions[fnId].isLazy { vm.materializeLazyFn(fnId) }
@@ -9876,6 +9931,16 @@ fn isFastNonReentrantOp(op: int, arg1: int, hasAccessors: bool): bool {
     return false
 }
 
+fn dbgTag(v: js_val.JsVal): str {
+    if js_val.isInt(v) { return "int" }
+    if js_val.isFloat(v) { return "flt" }
+    if js_val.isObj(v) { return "obj" }
+    if js_val.isInlineStr(v) { return "istr" }
+    if js_val.isHeapStr(v) { return "hstr" }
+    if js_val.isStr(v) { return "str?" }
+    return "spec"
+}
+
 // C-ABI Slow-Path Runtime Bridge called from Tier-1 Cold Stubs
 fn jitSlowBridge(op: int, fnId: int, arg1: int, arg2: int, accBits: int, rbxAddr: int): int {
     // Fast Zero-Copy In-Place Path: 1 mutex lock, ZERO Vm/JitEngine struct moves (~95% of all bridge calls!)
@@ -9904,7 +9969,7 @@ fn jitSlowBridge(op: int, fnId: int, arg1: int, arg2: int, accBits: int, rbxAddr
                 if js_val.isObj(o1) && !js_val.isObj(k2) && !js_val.isDomNode(k2) {
                     let oOff = js_val.asObjOff(o1)
                     let sid = vm.h.cellShape(oOff)
-                    if sid == js_cage.SCHEMA_DICT || sid == js_cage.SCHEMA_EMPTY || sid >= js_cage.FIRST_USER_SCHEMA {
+                    if sid == js_cage.SCHEMA_DICT || sid == js_cage.SCHEMA_EMPTY || sid == js_cage.SCHEMA_DATE || sid >= js_cage.FIRST_USER_SCHEMA {
                         if isProtoChainPure(&vm.h, oOff) {
                             let kSym = vm.symForKeyVal(k2)
                             if kSym != vm.symProto && !vm.hasAccessorForSym(kSym) {
@@ -9924,6 +9989,8 @@ fn jitSlowBridge(op: int, fnId: int, arg1: int, arg2: int, accBits: int, rbxAddr
                                 if !js_val.isAccessor(v) {
                                     if v == js_val.JS_HOLE && sid >= js_cage.FIRST_USER_SCHEMA {
                                         vm.h.putMegaPropMissing(sid, kSym)
+                                    } else if v != js_val.JS_HOLE && sid != js_cage.SCHEMA_DICT && sid != js_cage.SCHEMA_EMPTY {
+                                        vm.cacheMegaProtoLoad(sid, kSym) // `this[name]()` on prototype methods
                                     }
                                     fastRet = js_val.u64BitsToInt(if v == js_val.JS_HOLE { js_val.JS_UNDEF } else { v })
                                     fastHandled = true
@@ -10002,6 +10069,20 @@ fn jitSlowBridge(op: int, fnId: int, arg1: int, arg2: int, accBits: int, rbxAddr
                                 fastRet = js_val.u64BitsToInt(vm.callNativePub(nid, bs, arg2, false))
                                 fastHandled = true
                                 return
+                            } else if nid == js_vm.NAT_STR_FROM_CHAR || nid == js_vm.NAT_DATE_NOW || nid == js_vm.NAT_PARSE_INT ||
+                                      nid == js_vm.NAT_PARSE_FLOAT || (nid >= js_vm.NAT_NUM_IS_NAN && nid <= js_vm.NAT_NUM_IS_SAFE_INT) {
+                                // Static natives (`String.fromCharCode`, `Date.now`, `Number.isInteger`...) over primitive
+                                // args: no JS re-entry, no throw, no cage-cell allocation (strings live off-cage).
+                                var primArgs = true
+                                for ai in 0..arg2 {
+                                    let av = vm.stkGet(bs + 1 + ai)
+                                    if js_val.isObj(av) || js_val.isDomNode(av) { primArgs = false; break }
+                                }
+                                if primArgs {
+                                    fastRet = js_val.u64BitsToInt(vm.callNativePub(nid, bs, arg2, false))
+                                    fastHandled = true
+                                    return
+                                }
                             } else if nid == js_vm.NAT_ARR_IS_ARRAY {
                                 let a0 = if arg2 >= 1 { vm.stkGet(bs + 1) } else { js_val.JS_UNDEF }
                                 if !js_val.isObj(a0) || vm.h.cellShape(js_val.asObjOff(a0)) != js_cage.SCHEMA_PROXY {
@@ -10250,6 +10331,11 @@ fn jitSlowBridge(op: int, fnId: int, arg1: int, arg2: int, accBits: int, rbxAddr
                             if js_val.isObj(av) || js_val.isDomNode(av) { canFast = false; break }
                         }
                     }
+                } else if nid == js_vm.NAT_STR_CTOR {
+                    // `String(v)` / `new String(v)`: ToString of a primitive never re-enters JS
+                    // (the receiver slot of a `new` call holds the callee, not an argument).
+                    let bs = (rbxAddr - vm.vmStackAddr) >> 3
+                    if arg2 >= 1 && (js_val.isObj(vm.stkGet(bs + 1)) || js_val.isDomNode(vm.stkGet(bs + 1))) { canFast = false }
                 } else if nid == js_vm.NAT_MATH_CLZ32 {
                     let bs = (rbxAddr - vm.vmStackAddr) >> 3
                     if arg2 >= 1 && (js_val.isObj(vm.stkGet(bs + 1)) || js_val.isDomNode(vm.stkGet(bs + 1))) { canFast = false }
@@ -10917,13 +11003,7 @@ fn jitSlowBridge(op: int, fnId: int, arg1: int, arg2: int, accBits: int, rbxAddr
         if js_val.isObj(recvVal) && js_val.isObj(mVal) {
             let recvOff = js_val.asObjOff(recvVal)
             let rSid = vm.h.cellShape(recvOff)
-            var isOwn = vm.h.getOwnProp(recvOff, sym) != js_val.JS_HOLE
-            if !isOwn && rSid == js_cage.SCHEMA_CLOSURE {
-                let bagV0 = vm.h.readInlineProp(recvOff, 2)
-                if js_val.isObj(bagV0) && vm.h.getOwnProp(js_val.asObjOff(bagV0), sym) != js_val.JS_HOLE {
-                    isOwn = true
-                }
-            }
+            var isOwn = vm.hasOwnPropOrBag(recvOff, rSid, sym)
             let mOff = js_val.asObjOff(mVal)
             let mSid = vm.h.cellShape(mOff)
             if isOwn && rSid >= js_cage.FIRST_USER_SCHEMA {
@@ -10946,28 +11026,13 @@ fn jitSlowBridge(op: int, fnId: int, arg1: int, arg2: int, accBits: int, rbxAddr
                               js_val.isObj(vm.h.readInlineProp(recvOff, 2))
             let canCacheSid = rSid != js_cage.SCHEMA_DICT && rSid != js_cage.SCHEMA_DOM_ELEMENT &&
                               rSid != js_cage.SCHEMA_CLOSURE && rSid != js_cage.SCHEMA_NATIVE_FN && !hasExtraBag
-            if isOwn && !isPureOwnNat && st == 0 && (rSid >= js_cage.FIRST_USER_SCHEMA || rSid == js_cage.SCHEMA_CLOSURE) && rSid != js_cage.SCHEMA_DICT && rSid != js_cage.SCHEMA_DOM_ELEMENT && mSid == js_cage.SCHEMA_CLOSURE {
+            if isOwn && !isPureOwnNat && st == 0 && (rSid >= js_cage.FIRST_USER_SCHEMA || js_vm.isFnBagSid(rSid)) && rSid != js_cage.SCHEMA_DICT && rSid != js_cage.SCHEMA_DOM_ELEMENT && mSid == js_cage.SCHEMA_CLOSURE {
                 let mFn = vm.h.cellAuxRaw(mOff)
                 if mFn < u32(0x8000) && int(mFn) < len(vm.functions) && !vm.functions[int(mFn)].isGenerator && !vm.functions[int(mFn)].isAsync && !vm.functions[int(mFn)].isLazy {
-                    var holderSid = rSid
-                    var ownSlot = -1
-                    var bagBit: u64 = u64(0)
-                    if rSid == js_cage.SCHEMA_CLOSURE {
-                        let bagV = vm.h.readInlineProp(recvOff, 2)
-                        if js_val.isObj(bagV) {
-                            let bSid = vm.h.cellShape(js_val.asObjOff(bagV))
-                            if bSid >= js_cage.FIRST_USER_SCHEMA && bSid != js_cage.SCHEMA_DICT {
-                                holderSid = bSid
-                                ownSlot = vm.h.lookupSchemaSlot(bSid, sym)
-                                bagBit = u64(0x80000000)
-                            }
-                        }
-                    } else {
-                        ownSlot = vm.h.lookupSchemaSlot(rSid, sym)
-                    }
-                    if ownSlot >= 0 && ownSlot < 256 {
+                    let ownMp = vm.ownMethMonoPtr(recvOff, rSid, sym)
+                    if ownMp != u64(0) {
                         vm.ics.setSlot(icBase, icIdx, 0, u16(mFn))
-                        vm.ics.setMonoPtr(icBase, icIdx, (u64(holderSid) << 32) | bagBit | u64(ownSlot))
+                        vm.ics.setMonoPtr(icBase, icIdx, ownMp)
                         vm.ics.setStateFlags(icBase, icIdx, u16(1), (fl & u16(0xFF00)) | js_bc.IC_FLAG_METH_OWN)
                     }
                 }

@@ -385,8 +385,6 @@ pub type Vm = record {
     pub forInCacheShape: u32
     pub forInCacheKeys: []js_val.JsVal
     pub asciiSyms: []u32
-    pub istrSymKeys: []u64
-    pub istrSymVals: []u32
     pub vmStack: ptr
     pub vmStackAddr: int
 
@@ -574,8 +572,6 @@ pub fn newVm(): Vm {
         forInCacheShape: js_val.NO_SHAPE,
         forInCacheKeys: [],
         asciiSyms: array(256, js_val.NO_SYM),
-        istrSymKeys: array(4096, u64(0)),
-        istrSymVals: array(4096, js_val.NO_SYM),
         vmStack: stk,
         vmStackAddr: stkAddr,
         symPrototype: symPrototype,
@@ -1896,13 +1892,14 @@ pub fn (vm: mut &Vm) icLoadProp(objVal: js_val.JsVal, icBase: int, icIdx: int): 
                 return vm.h.readObjSlot(holderOff, hSlot)
             }
         }
-    } else if st == 1 && fl == js_bc.IC_FLAG_CLOSURE_BAG && sid == js_cage.SCHEMA_CLOSURE {
-        let bagVal = vm.h.readInlineProp(objOff, 2)
-        if js_val.isObj(bagVal) {
-            let bagOff = js_val.asObjOff(bagVal)
-            if vm.h.cellShape(bagOff) == vm.ics.getShape(icBase, icIdx, 0) {
+    } else if st == 1 && fl == js_bc.IC_FLAG_CLOSURE_BAG {
+        let rawSl = vm.ics.getSlot(icBase, icIdx, 0)
+        let wantRecv = if (rawSl & IC_LD_BAG_NATIVE) != u16(0) { js_cage.SCHEMA_NATIVE_FN } else { js_cage.SCHEMA_CLOSURE }
+        if sid == wantRecv {
+            let bagOff = vm.fnBagOff(objOff)
+            if bagOff != u32(0) && vm.h.cellShape(bagOff) == vm.ics.getShape(icBase, icIdx, 0) {
                 vm.icHits += 1
-                return vm.h.readObjSlot(bagOff, int(vm.ics.getSlot(icBase, icIdx, 0)))
+                return vm.h.readObjSlot(bagOff, int(rawSl & IC_LD_BAG_SLOT_MASK))
             }
         }
     }
@@ -1911,21 +1908,19 @@ pub fn (vm: mut &Vm) icLoadProp(objVal: js_val.JsVal, icBase: int, icIdx: int): 
     vm.icMisses += 1
     let sym = vm.ics.getKeySym(icBase, icIdx)
     if sym == vm.symProto { return vm.getPropSlow(objVal, sym) }
-    if sid == js_cage.SCHEMA_CLOSURE && sym != vm.symPrototype && st == 0 {
-        let bagVal = vm.h.readInlineProp(objOff, 2)
-        if js_val.isObj(bagVal) {
-            let bagOff = js_val.asObjOff(bagVal)
+    if isFnBagSid(sid) && sym != vm.symPrototype && st == 0 {
+        let bagOff = vm.fnBagOff(objOff)
+        if bagOff != u32(0) {
             let bsid = vm.h.cellShape(bagOff)
-            if bsid >= js_cage.FIRST_USER_SCHEMA {
-                let bslot = vm.schemaSlot(bsid, sym)
-                if bslot >= 0 && bslot < 7 {
-                    let bv = vm.h.readObjSlot(bagOff, bslot)
-                    if js_val.isAccessor(bv) { return vm.getPropSlow(objVal, sym) }
-                    vm.ics.setShape(icBase, icIdx, 0, bsid)
-                    vm.ics.setSlot(icBase, icIdx, 0, u16(bslot))
-                    vm.ics.setStateFlags(icBase, icIdx, u16(1), js_bc.IC_FLAG_CLOSURE_BAG)
-                    return bv
-                }
+            let bslot = vm.schemaSlot(bsid, sym)
+            if bslot >= 0 && bslot <= int(IC_LD_BAG_SLOT_MASK) {
+                let bv = vm.h.readObjSlot(bagOff, bslot)
+                if js_val.isAccessor(bv) { return vm.getPropSlow(objVal, sym) }
+                let natBit = if sid == js_cage.SCHEMA_NATIVE_FN { IC_LD_BAG_NATIVE } else { u16(0) }
+                vm.ics.setShape(icBase, icIdx, 0, bsid)
+                vm.ics.setSlot(icBase, icIdx, 0, u16(bslot) | natBit)
+                vm.ics.setStateFlags(icBase, icIdx, u16(1), js_bc.IC_FLAG_CLOSURE_BAG)
+                return bv
             }
         }
     }
@@ -2174,6 +2169,11 @@ fn parseArrayIndexStr(s: &str): int {
     return v
 }
 
+// Slot of a 2..6-byte inline-string key in the cage CAGE_ISTR_SYM_OFF cache (mirrored by Tier-1 stubs).
+pub fn istrSymSlot(keyVal: js_val.JsVal): int {
+    return int((keyVal ^ (keyVal >> 11) ^ (keyVal >> 23)) & u64(js_cage.ISTR_SYM_MASK))
+}
+
 pub fn (vm: mut &Vm) symForKeyVal(keyVal: js_val.JsVal): u32 {
     if js_val.isInlineStr(keyVal) {
         if js_val.inlineStrLen(keyVal) == 1 {
@@ -2188,15 +2188,14 @@ pub fn (vm: mut &Vm) symForKeyVal(keyVal: js_val.JsVal): u32 {
             }
             return sym
         }
-        // Wave 37c: 4096-entry direct-mapped cache for 0..6B inline string keys (zero malloc/SecureMap!)
-        let slot = int((keyVal ^ (keyVal >> 11) ^ (keyVal >> 23)) & u64(4095))
-        if vm.istrSymKeys[slot] == keyVal {
-            return vm.istrSymVals[slot]
+        let slotOff = js_cage.CAGE_ISTR_SYM_OFF + u32(istrSymSlot(keyVal) * 16)
+        if vm.h.readU64(slotOff) == keyVal {
+            return vm.h.readU32(slotOff + u32(8))
         }
         let ks = js_val.inlineStrToStr(keyVal)
         let sym = vm.h.internSym(&ks)
-        vm.istrSymKeys[slot] = keyVal
-        vm.istrSymVals[slot] = sym
+        vm.h.writeU64(slotOff, keyVal)
+        vm.h.writeU32(slotOff + u32(8), sym)
         return sym
     }
     if js_val.isObj(keyVal) && vm.h.cellShape(js_val.asObjOff(keyVal)) == js_cage.SCHEMA_SYMBOL {
@@ -3708,7 +3707,7 @@ fn (vm: mut &Vm) callNative(natId: u32, winBase: int, argc: int, isNew: bool): j
             let liveSv = vm.h.tempPins[3]
             vm.h.tempPins[3] = savedPin
             vm.h.writeInlineProp(off, 0, liveSv)
-            vm.h.writeInlineProp(off, 1, js_val.valInt(i32(vm.h.strByteLen(liveSv))))
+            vm.h.writeInlineProp(off, 1, js_val.valInt(i32(vm.h.strUtf16Len(liveSv))))
             return js_val.valObj(off)
         }
         return sv
@@ -4743,7 +4742,7 @@ fn (vm: mut &Vm) callNativeSlow(natId: u32, thisVal: js_val.JsVal, winBase: int,
             let liveSv = vm.h.tempPins[3]
             vm.h.tempPins[3] = savedPin
             vm.h.writeInlineProp(off, 0, liveSv)
-            vm.h.writeInlineProp(off, 1, js_val.valInt(i32(vm.h.strByteLen(liveSv))))
+            vm.h.writeInlineProp(off, 1, js_val.valInt(i32(vm.h.strUtf16Len(liveSv))))
             return js_val.valObj(off)
         }
         return sv
@@ -8275,20 +8274,9 @@ pub fn (vm: mut &Vm) runTier0Hooked(entryFnId: int, entryBase: int, onTier1: &fn
                 let lowFl0 = flags & u16(0xFF)
                 if st == 1 && lowFl0 == js_bc.IC_FLAG_METH_OWN {
                     let mp = vm.ics.getMonoPtr(icBase, icIdx)
-                    let expSid = u32(mp >> 32)
-                    let slotRaw = u32(mp & u64(0xFFFFFFFF))
-                    let isBag = (slotRaw & u32(0x80000000)) != u32(0)
-                    let ownSlot = int(slotRaw & u32(0x7FFFFFFF))
-                    var holderOff = js_val.asObjOff(recvVal)
-                    var sidMatch = (!isBag && rSid == expSid)
-                    if isBag && rSid == js_cage.SCHEMA_CLOSURE {
-                        let bagV = vm.h.readInlineProp(holderOff, 2)
-                        if js_val.isObj(bagV) && vm.h.cellShape(js_val.asObjOff(bagV)) == expSid {
-                            holderOff = js_val.asObjOff(bagV)
-                            sidMatch = true
-                        }
-                    }
-                    if sidMatch {
+                    let ownSlot = int(u32(mp & u64(0xFFFFFFFF)) & IC_BAG_SLOT_MASK)
+                    let holderOff = vm.ownMethHolder(recvOff0, rSid, mp)
+                    if holderOff != u32(0) {
                         let mv = vm.h.readObjSlot(holderOff, ownSlot)
                         if js_val.isObj(mv) && vm.h.cellShape(js_val.asObjOff(mv)) == js_cage.SCHEMA_CLOSURE {
                             let expFn = vm.ics.getSlot(icBase, icIdx, 0)
@@ -8313,13 +8301,7 @@ pub fn (vm: mut &Vm) runTier0Hooked(entryFnId: int, entryBase: int, onTier1: &fn
                     vm.icMisses += 1
                     let sym = vm.ics.getKeySym(icBase, icIdx)
                     let recvOff = js_val.asObjOff(recvVal)
-                    var isOwn = vm.h.getOwnProp(recvOff, sym) != js_val.JS_HOLE
-                    if !isOwn && rSid == js_cage.SCHEMA_CLOSURE {
-                        let bagV0 = vm.h.readInlineProp(recvOff, 2)
-                        if js_val.isObj(bagV0) && vm.h.getOwnProp(js_val.asObjOff(bagV0), sym) != js_val.JS_HOLE {
-                            isOwn = true
-                        }
-                    }
+                    var isOwn = vm.hasOwnPropOrBag(recvOff, rSid, sym)
                     let mVal = vm.getPropSlow(recvVal, sym)
                     if vm.hasException {
                         if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
@@ -8336,32 +8318,17 @@ pub fn (vm: mut &Vm) runTier0Hooked(entryFnId: int, entryBase: int, onTier1: &fn
                                 (mAux == NAT_MATH_RANDOM && mathClean) || mAux == NAT_MATH_IMUL
                         }
                     }
-                    if isOwn && !isPureOwnNat && st == 0 && (rSid >= js_cage.FIRST_USER_SCHEMA || rSid == js_cage.SCHEMA_CLOSURE) && rSid != js_cage.SCHEMA_DICT && rSid != js_cage.SCHEMA_DOM_ELEMENT && js_val.isObj(mVal) {
+                    if isOwn && !isPureOwnNat && st == 0 && (rSid >= js_cage.FIRST_USER_SCHEMA || isFnBagSid(rSid)) && rSid != js_cage.SCHEMA_DICT && rSid != js_cage.SCHEMA_DOM_ELEMENT && js_val.isObj(mVal) {
                         let mOff = js_val.asObjOff(mVal)
                         if vm.h.cellShape(mOff) == js_cage.SCHEMA_CLOSURE {
                             let mFnId = vm.h.cellAuxRaw(mOff)
                             if mFnId < u32(0x8000) && int(mFnId) < len(vm.functions) && !vm.functions[int(mFnId)].isGenerator && !vm.functions[int(mFnId)].isAsync && !vm.functions[int(mFnId)].isLazy {
-                                var holderSid = rSid
-                                var ownSlot = -1
-                                var bagBit: u64 = u64(0)
-                                if rSid == js_cage.SCHEMA_CLOSURE {
-                                    let bagV = vm.h.readInlineProp(recvOff, 2)
-                                    if js_val.isObj(bagV) {
-                                        let bSid = vm.h.cellShape(js_val.asObjOff(bagV))
-                                        if bSid >= js_cage.FIRST_USER_SCHEMA && bSid != js_cage.SCHEMA_DICT {
-                                            holderSid = bSid
-                                            ownSlot = vm.h.lookupSchemaSlot(bSid, sym)
-                                            bagBit = u64(0x80000000)
-                                        }
-                                    }
-                                } else {
-                                    ownSlot = vm.h.lookupSchemaSlot(rSid, sym)
-                                }
-                                if ownSlot >= 0 && ownSlot < 256 {
+                                let ownMp = vm.ownMethMonoPtr(recvOff, rSid, sym)
+                                if ownMp != u64(0) {
                                     vm.stkSet(newBase - 3, mVal)
                                     targetSlot = u16(mFnId); resolved = true
                                     vm.ics.setSlot(icBase, icIdx, 0, targetSlot)
-                                    vm.ics.setMonoPtr(icBase, icIdx, (u64(holderSid) << 32) | bagBit | u64(ownSlot))
+                                    vm.ics.setMonoPtr(icBase, icIdx, ownMp)
                                     vm.ics.setStateFlags(icBase, icIdx, u16(1), (flags & u16(0xFF00)) | js_bc.IC_FLAG_METH_OWN)
                                 }
                             }
@@ -9049,6 +9016,92 @@ pub fn (vm: mut &Vm) getObjExtraProp(objOff: u32, sym: u32): js_val.JsVal {
         return vm.h.getOwnProp(js_val.asObjOff(bagVal), sym)
     }
     return js_val.JS_HOLE
+}
+
+// ---- Function-object property bags (closures AND native fns) ----
+// Function objects keep their own data properties (`Date.dayNames`, `String.leftPad`, static
+// class members) in a "bag" cell at inline[2]. Every bag starts its own schema lineage, so the
+// bag's shape alone identifies holder + layout: ICs cache (bagShape, slot) exactly like an own
+// property, with the receiver kind encoded in the cached slot bits below.
+pub const IC_BAG_BIT: u32         = 0x80000000 // METH_OWN monoPtr: slot lives in recv's bag
+pub const IC_BAG_NATIVE_BIT: u32  = 0x40000000 // METH_OWN monoPtr: recv is SCHEMA_NATIVE_FN
+pub const IC_BAG_SLOT_MASK: u32   = 0x3FFFFFFF
+pub const IC_LD_BAG_NATIVE: u16   = 0x4000     // IC_FLAG_CLOSURE_BAG lane slot: recv is SCHEMA_NATIVE_FN
+pub const IC_LD_BAG_SLOT_MASK: u16 = 0x3FFF
+
+pub fn isFnBagSid(sid: u32): bool { return sid == js_cage.SCHEMA_CLOSURE || sid == js_cage.SCHEMA_NATIVE_FN }
+
+// Bag cell of a function object if it has a cacheable (user-schema) layout, else 0.
+pub fn (vm: &Vm) fnBagOff(fnOff: u32): u32 {
+    let bagVal = vm.h.readInlineProp(fnOff, 2)
+    if !js_val.isObj(bagVal) { return u32(0) }
+    let bOff = js_val.asObjOff(bagVal)
+    if vm.h.cellShape(bOff) < js_cage.FIRST_USER_SCHEMA { return u32(0) }
+    return bOff
+}
+
+// IC_FLAG_METH_OWN monoPtr `(holderShape << 32) | bagBits | slot` for own method `sym` of recv
+// (a user-schema object, or a function object's bag). 0 = not cacheable.
+pub fn (vm: &Vm) ownMethMonoPtr(recvOff: u32, rSid: u32, sym: u32): u64 {
+    var holderSid = rSid
+    var bits = u32(0)
+    if isFnBagSid(rSid) {
+        let bOff = vm.fnBagOff(recvOff)
+        if bOff == u32(0) { return u64(0) }
+        holderSid = vm.h.cellShape(bOff)
+        bits = IC_BAG_BIT | (if rSid == js_cage.SCHEMA_NATIVE_FN { IC_BAG_NATIVE_BIT } else { u32(0) })
+    } else if rSid < js_cage.FIRST_USER_SCHEMA {
+        return u64(0)
+    }
+    let sl = vm.h.lookupSchemaSlot(holderSid, sym)
+    if sl < 0 || sl >= 256 { return u64(0) }
+    return (u64(holderSid) << 32) | u64(bits) | u64(sl)
+}
+
+// Holder cell named by a METH_OWN monoPtr if recv still matches its guard, else 0.
+pub fn (vm: &Vm) ownMethHolder(recvOff: u32, rSid: u32, mp: u64): u32 {
+    let expSid = u32(mp >> 32)
+    let raw = u32(mp & u64(0xFFFFFFFF))
+    if (raw & IC_BAG_BIT) == u32(0) { return if rSid == expSid { recvOff } else { u32(0) } }
+    let wantRecv = if (raw & IC_BAG_NATIVE_BIT) != u32(0) { js_cage.SCHEMA_NATIVE_FN } else { js_cage.SCHEMA_CLOSURE }
+    if rSid != wantRecv { return u32(0) }
+    let bOff = vm.fnBagOff(recvOff)
+    if bOff == u32(0) || vm.h.cellShape(bOff) != expSid { return u32(0) }
+    return bOff
+}
+
+// Records a megaProp proto entry for a data property `sym` that receivers of shape `sid` inherit
+// (sid has no own `sym`), so Tier-1 `obj[key]` stubs resolve it without the bridge. Old-gen
+// user-schema holders only, never accessors. Every object on the chain up to the holder is marked
+// SFLAG_IS_PROTO, so adding a shadowing property, deleting, or re-protoing any of them clears the
+// megaProp cache (Heap.setProp/deleteProp/setObjProto) -- e.g. `G.prototype = Object.create(F.prototype)`.
+pub fn (vm: mut &Vm) cacheMegaProtoLoad(sid: u32, sym: u32) {
+    if int(sid) >= len(vm.h.schemas) || vm.hasAccessorForSym(sym) { return }
+    var chain: []u32 = withCapacity(4)
+    var proto = vm.h.schemas[int(sid)].protoOff
+    var depth = 0
+    while proto != u32(0) && depth < 16 {
+        let psid = vm.h.cellShape(proto)
+        if psid < js_cage.FIRST_USER_SCHEMA || js_cage.isInNursery(proto) { return }
+        append(mut &chain, psid)
+        let pslot = vm.h.lookupSchemaSlot(psid, sym)
+        if pslot >= 0 {
+            if js_val.isAccessor(vm.h.readObjSlot(proto, pslot)) { return }
+            for i in 0..len(chain) { vm.h.schemas[int(chain[i])].flags |= js_cage.SFLAG_IS_PROTO }
+            vm.h.putMegaPropProto(sid, sym, proto, pslot)
+            return
+        }
+        proto = vm.h.schemas[int(psid)].protoOff
+        depth += 1
+    }
+}
+
+// Own-property test that also sees function-object bags (where `getOwnProp` cannot look).
+pub fn (vm: mut &Vm) hasOwnPropOrBag(recvOff: u32, rSid: u32, sym: u32): bool {
+    if vm.h.getOwnProp(recvOff, sym) != js_val.JS_HOLE { return true }
+    if !isFnBagSid(rSid) { return false }
+    let bagV = vm.h.readInlineProp(recvOff, 2)
+    return js_val.isObj(bagV) && vm.h.getOwnProp(js_val.asObjOff(bagV), sym) != js_val.JS_HOLE
 }
 
 fn (vm: mut &Vm) ensureExtraBag(objOff: u32): u32 {
