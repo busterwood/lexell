@@ -2,11 +2,11 @@
 
 When Tim Berners-Lee proposed the World Wide Web in 1989, he gave computing one of its finest ideas: **zero-install universal information delivery**. You clicked an address, a stream of plain text arrived over a wire, and your computer rendered a readable document linked to other documents across the globe. One engineer could hold the entire specification in their head over a weekend.
 
-Thirty-five years later, the web platform has grown so vast that no single human can reasonably hold all of HTML, CSS, the DOM, and browser security quirks in their head. Chromium alone now exceeds **39 million source lines of code** (over 43 million total repository lines). Even heroic clean-room efforts like Ladybird still face hundreds of thousands of lines of C++ and Rust simply to re-implement decades of standardized quirks.
+Thirty-five years later, the web platform has grown so vast that no single human can reasonably hold all of HTML, CSS, the DOM, and browser security quirks in their head. Chromium now exceeds **40 million lines of code** across its repository. Even ambitious clean-room browsers like Ladybird—which shipped its first public alpha in late 2026—still require hundreds of thousands of lines of Rust and C++ simply to re-implement decades of legacy specifications and undocumented editing quirks.
 
 ![Engine Codebase Scale vs LexView Target](./assets/01-codebase-scale.svg)
 
-That complexity isn't there because drawing text, buttons, and video on a modern GPU is inherently unfathomable. It is there because **we forced a 1991 academic paper viewer to mutate into a universal application operating system—without ever allowing it to shed a mistake.**
+That complexity isn't there because drawing text, buttons, and video on a modern GPU is inherently unfathomable. It is there because **we forced a 1991 academic paper viewer to mutate into a universal application operating system—without allowing it to shed its historical mistakes.**
 
 ---
 
@@ -15,27 +15,30 @@ That complexity isn't there because drawing text, buttons, and video on a modern
 The web didn't turn into geological sediment overnight. Four compounding compromises drove the explosion:
 
 * **Stuffing Applications Inside a Document.** Early HTML knew about paragraphs, headings, and links. When developers needed interactive software—webmail, trading blotters, dashboards—there was no application layout protocol alongside HTML. We hijacked `<table>` tags, abused CSS `float` (invented so prose could wrap around a magazine photo), and eventually bolted Flexbox and Grid directly onto the same node tree as flowing paragraphs and margin collapsing. Every new layout mode had to interact with every old one.
-* **The "Never Break 1996" Ratchet.** In most branches of engineering, obsolete mechanisms are deprecated and retired. On the web, early bugs from Netscape and Internet Explorer were relied upon by millions of pages and permanently codified into official specifications.
-* **Global Everything by Default.** CSS styles cascade globally, IDs share one flat namespace, and any script loaded on a page traditionally gained full authority to reach into any input box and mutate any pixel.
-* **1995 Network Assumptions.** Built for ephemeral connections over 14.4k modems, the browser bolted on ambient domain cookies and massive client-side JavaScript state caches—even though modern devices have unified-memory GPUs and persistent, multiplexed QUIC (HTTP/3) streams.
+* **The "Don't Break 1996" Ratchet.** In most branches of engineering, obsolete mechanisms are deprecated and retired. On the web, early bugs from Netscape and Internet Explorer—and hardcoded physical screen directions like `margin-left` that broke Right-to-Left languages—had to be supported indefinitely alongside their modern replacements.
+* **Global Everything by Default.** CSS styles cascade globally, IDs share one flat namespace, and any script loaded on a page traditionally gained wide authority to reach into input boxes and mutate arbitrary nodes.
+* **1995 Network Assumptions.** Built for ephemeral connections over 14.4k modems, the browser bolted on ambient domain cookies, heavy client-side JavaScript state caches, and later an entire parallel telecom stack (WebRTC) just to handle live audio and video—even though modern devices have unified-memory GPUs and persistent, multiplexed QUIC (HTTP/3) streams.
 
-![Inverting the Hierarchy: Document Soup vs Surface Compositor](./assets/02-inverted-hierarchy.svg)
+![Inverting the Hierarchy: Document Soup vs Recursive Surface Slots](./assets/02-inverted-hierarchy.svg)
 
 ---
 
-## 2. `node_modules` as Forensic Evidence
+## 2. `node_modules` and Build Pipelines as Forensic Evidence
 
-Developers didn't wake up wanting to install forty libraries and three build compilers just to render a searchable table and a form. Almost the entire modern frontend ecosystem is a **compensatory layer** patching missing primitives in the browser substrate:
+Developers didn't wake up wanting to install forty libraries, a static-site generator, and three build compilers just to publish documentation or render a searchable table. Much of the modern web toolchain acts as a **compensatory layer** patching missing primitives in the browser substrate (specific stacks vary across teams and workloads):
 
-| What Teams Install Today | The Browser Flaw It Compensates For |
+| What Teams Commonly Install | The Browser Flaw It Compensates For |
 |---|---|
 | **React, Vue, Svelte** | Direct DOM mutations lose cursor focus and scroll state; raw HTML lacks clean scoped component reuse. |
 | **Tailwind CSS & CSS-in-JS** | Global CSS cascades leak across teams, specificity turns into turf wars, and design token scales aren't native. |
 | **Radix UI, React Aria, Floating UI** | Native HTML widgets are hard to style, miss comboboxes/tabs, and clip dropdowns inside scrolling boxes. |
 | **Redux, Zustand, TanStack Query** | Synchronizing a header badge, a sidebar, and a form over stateless HTTP requires manual caches and spinners. |
 | **React Router & SPA Frameworks** | Standard links destroy the entire window and flash white instead of swapping just the content pane that changed. |
-| **AG Grid & TanStack Virtual** | Putting 50,000 rows in an HTML table stalls memory and layout because the DOM has no windowed stream contract. |
+| **AG Grid & TanStack Virtual** | Putting 50,000 rows in an HTML table stalls memory and layout because the DOM has no windowed scroll atom. |
 | **ProseMirror, TipTap, Lexical** | Browser `contenteditable` fields produce inconsistent tag soup across engines when pasting or editing rich text. |
+| **Hugo, Astro, MDX & CMS Themes** | Browsers can't render clean prose markup directly, forcing complex Markdown-to-HTML transpilation and navbar stitching on every edit. |
+| **`date-fns`, `i18next`, RTL PostCSS** | Servers ship raw strings without session-level locale negotiation, and physical CSS (`left`/`right`) breaks Arabic and Hebrew mirroring. |
+| **`<picture srcset>`, `loading="lazy"`, `<link rel="preload">`** | Browsers parse assets before knowing box sizes, forcing authors to hand-tune breakpoints and fetch priorities; `LexView` solves exact pixel widths *before* requesting media streams, fetching visible assets first at exact target DPI and holding off-screen images until scrolled near view. |
 
 ![Collapsing the Authoring Stack](./assets/05-stack-comparison.svg)
 
@@ -45,32 +48,38 @@ Developers didn't wake up wanting to install forty libraries and three build com
 
 If we keep everything the original web got right—**URLs, instant zero-install delivery, hyperlinking, and strict sandboxing**—while designing for modern GPUs and multiplexed HTTP/3 streams, a clean separation appears.
 
-What we call "a web page" was never a single medium. It is **three distinct jobs** that want three small, honest contracts—mounted side by side inside a lightweight **Networked Surface Compositor**:
+What we call "a web page" was rarely a single medium. In practice, it spans **three distinct jobs** that fit three small, focused contracts—mounted side by side inside a lightweight **Networked Surface Compositor**:
 
-![Three Honest Contracts](./assets/03-three-protocols.svg)
+![Three Focused Contracts](./assets/03-three-protocols.svg)
 
-1. **`LexShell` (Spatial Workspace & Structured UI):** Built for persistent toolbars, sidebars, forms, popovers, and 100,000-row virtualized grids. Layout uses deterministic box constraints, modules hide their internal details, and hypermedia swaps happen natively without client JavaScript.
-2. **`LexDoc` (The Knowledge & Prose Ribbon):** Built for Wikipedia, documentation, journalism, and books. Content arrives as pure semantic prose—and **the human reader** owns typography, text scale, dark mode, and reading comfort.
-3. **`Media` & `.lexw` Widgets (Direct Streams & Fenced Compute):** Built for video streams, charts, spreadsheets, CAD, and bespoke controls. When an interface genuinely needs millisecond local calculation or custom vector graphics, markup gets out of the way and hands a zero-authority rectangle to a compiled, cached widget.
+1. **`LexShell` (Spatial Workspace & Structured UI):** Built for persistent toolbars, newspaper front pages, forms, popovers, and windowed lists. The kernel stays small (~10 core layout and input atoms) using deterministic box/track constraints, logical `start`/`end` coordinates, black-box module boundaries, and native hypermedia swaps without client JavaScript.
+2. **`LexDoc` (The Knowledge & Prose Ribbon):** Built for Wikipedia, news articles, blogs, documentation, and books. Raw `.lexd` prose streams render directly in the client with **zero Markdown-to-HTML build step**—and **the human reader** holds final say over typography, text scale, dark mode, and reading comfort.
+3. **`Media` & `.lexw` Widgets (Bidirectional Streams & Fenced Compute):** Built for video playback, live audio/video conferencing over QUIC pub/sub tracks, and reusable userland controls (data grids, rich-text editors, charts, date pickers, spreadsheets). Pushing specialized controls into capability-locked `.lexw` packages keeps the core engine small and durable.
 
 Instead of forcing a text document to own the entire application window, we invert the root hierarchy: **the outer window is a spatial shell, and any surface can delegate a fenced sub-rectangle back to the compositor.**
 
 > **Wait—does separating protocols mean you can't put a video, a live chart, or an interactive poll in the middle of an article?**
-> Not at all. Separation applies to **parsers and styling rules**, not visual nesting. When a `LexDoc` article includes `![video aspect=16:9](media://...)` between two paragraphs, the document engine only needs to know one thing: *"reserve a `width × 9/16` blank rectangle in the vertical reading flow."* It hands those exact pixel coordinates to the compositor, which renders the hardware video decoder (or `.lexw` widget, or `LexShell` mini-form) right inside that moving scroll window—with zero layout shift when it loads and zero CSS/script leakage in either direction.
+> Not at all. Separation applies to **parsers and styling rules**, not visual nesting. When a `LexDoc` article includes `![video aspect=16:9](media://...)` between two paragraphs, the document engine only needs to know one thing: *"reserve a `width × 9/16` blank rectangle in the vertical reading flow."* It hands those exact pixel coordinates to the compositor, which renders the hardware video decoder (or `.lexw` widget, or `LexShell` mini-form) right inside that moving scroll window—with no layout shift when it loads and no CSS or script leakage in either direction.
 
 ---
 
 ## 4. What Authors Actually Write
 
-In this converged design, stylesheets, bundlers, Virtual DOM libraries, and state caches disappear from everyday authoring. Here is the entire surface area a third-party writer or developer interacts with.
+In this converged design, stylesheets, Markdown-to-HTML static site generators, Virtual DOM libraries, and manual state caches step out of everyday authoring. Here is the interface a third-party writer or developer interacts with.
 
 ![Anatomy of a Composed Workspace](./assets/04-workspace-anatomy.svg)
 
-### A. Publishing Knowledge (`LexDoc` — Pure Semantic Prose)
+### A. Publishing Knowledge (`LexDoc` — Zero-Build Semantic Prose)
 
-Writers publishing articles, encyclopedias, or technical manuals never wrestle with layout boxes or CSS. They write clean, Markdown-like prose with native support for responsive margin notes (`aside`), hoverable citations, math, tables, and sealed interactive embeds:
+Writers publishing articles, encyclopedias, or documentation drop plain `.lexd` files onto any static HTTP/3 server—no `remark`/`rehype` transpilers, no MDX bundlers, and no 5,000-page rebuilds when changing a header link. A single 30-line `site.lexsh` shell frames the navigation once, while `.lexd` files carry standard frontmatter, responsive margin notes (`aside`), hoverable citations, math, tables, and sealed interactive embeds:
 
 ```markdown
+---
+title: The CAP Theorem
+published: 2026-12-19T10:00:00Z
+tags: [distributed-systems, consensus]
+---
+
 # The CAP Theorem
 
 In distributed systems, the **CAP theorem**—formulated by
@@ -97,31 +106,25 @@ Try triggering a simulated partition across two live nodes below:
 [^1]: Brewer, E. A. (2000). *Towards robust distributed systems.*
 ```
 
-* **Reader sovereignty:** The client renders crisp typography automatically, places `aside` blocks in a margin rail on desktop or inline on mobile, and supports continuous multi-paragraph text selection and instant `Ctrl+F`.
-* **Sealed embeds:** That `![embed]` line reserves a deterministic aspect-ratio slot and mounts an interactive widget without letting styles or scripts leak into the surrounding article.
+* **Reader sovereignty with editorial hints:** Publishers can suggest brand accent tokens or headline fonts, while the reader's client retains override control for high-contrast palettes, dyslexia-friendly fonts, and text zoom without breaking layout.
+* **Continuous reading physics:** Multi-paragraph selection, mixed Left-to-Right / Right-to-Left (BiDi) text shaping, fast `Ctrl+F`, and responsive `aside` blocks (a margin rail on desktop, stacked inline on mobile) work out of the box.
 
 ---
 
-### B. Building Applications (`LexShell` — Four Sizing Rules & Native Hypermedia)
+### B. Building Applications (`LexShell` — Four Sizing Rules, Logical Coordinates & Native Hypermedia)
 
-For interactive software—webmail, admin portals, operations blotters—authors emit `LexShell` from any backend language (Go, Rust, Java, Python, TypeScript, or Lexell).
+For interactive software—webmail, newspaper front pages, operations blotters—authors emit `LexShell` from any backend language (Go, Rust, Java, Python, TypeScript, or Lexell).
 
-Every container (`Row`, `Col`, `Stack`, `Grid`, `Scroll`) uses **four predictable sizing primitives** instead of hundreds of CSS properties:
-* `fixed(260)` — exact logical pixels.
-* `fit` or `fit(120..360)` — wraps content cleanly within optional bounds.
-* `grow(1)` — claims remaining space proportionally.
-* `25%` — takes a direct fraction of its parent's size.
-
-Hypermedia requests (inspired by htmx), URL synchronization, design tokens, and unclipped `<Popover>` overlays are native to the language:
+Every container (`Row`, `Col`, `Stack`, `Grid`, `Scroll`, `VirtualScroll`) uses **four predictable sizing primitives** (`fixed`, `fit`, `grow`, and `%`), optional `wrap`, and **logical coordinates** (`start` and `end` rather than physical `left` and `right`). Attributes bind strictly to flat `<Param>` keys with **zero client-side expression scripting**, and Right-to-Left mirroring for Arabic or Hebrew happens automatically in the layout pass:
 
 ```xml
 <Shell dir="col" w="grow" h="grow" theme="slate">
-  <!-- Bidirectional URL parameters: free deep-linking and Back/Forward history -->
+  <!-- Flat, URL-synchronized state parameters (no scripting DSL in markup) -->
   <Param name="folder" value="inbox" url="path" history="push" />
   <Param name="thread" value="msg-402" url="query" history="push" />
   <Param name="search_open" value="false" />
 
-  <!-- Persistent Top Chrome (Never flashes or reloads during navigation) -->
+  <!-- Persistent Top Chrome (Stays live across navigation without full reloads) -->
   <Row h="fixed(48)" pad="0 4" gap="3" align="center" bg="surface-raised">
     <Text weight="bold">Mail</Text>
 
@@ -131,23 +134,24 @@ Hypermedia requests (inspired by htmx), URL synchronization, design tokens, and 
            get="/mail/search?q={q}" target="#results" swap="replace" />
 
     <Spacer w="grow(1)" />
+    <Text format="datetime:short" color="text-muted">2026-12-19T10:05:00Z</Text>
     <Button variant="primary" label="Compose" action="open(#compose_modal)" />
   </Row>
 
-  <!-- First-class Popover: immune to parent clipping, auto-flips at screen edges -->
+  <!-- First-class Popover: avoids parent clipping, auto-flips at screen edges & mirrors in RTL -->
   <Popover open="{search_open}" anchor="q" align="bottom-start" w="match-anchor" dismiss="light">
     <Scroll id="results" h="fit(0..320)" arrow_nav="vertical"
             on:pick="set(thread = event.id); set(search_open = false)" />
   </Popover>
 
-  <!-- Multi-Pane Workspace Mounting Isolated Streams -->
+  <!-- Multi-Pane Workspace Using Logical Borders (border_end mirrors automatically in RTL) -->
   <Row w="grow" h="grow(1)">
-    <Viewport w="fixed(220)" h="grow" border_r="subtle">
+    <Viewport w="fixed(220)" h="grow" border_end="subtle">
       <Mount module="folders" stream="ui:///mail/folders"
              bind:active="{folder}" on:select="set(folder = event.id)" />
     </Viewport>
 
-    <Viewport w="fixed(360)" resize="right(260..520)" h="grow" border_r="subtle">
+    <Viewport w="fixed(360)" resize="end(260..520)" h="grow" border_end="subtle">
       <Mount module="threads" stream="ui:///mail/{folder}/threads"
              bind:selected="{thread}" on:select="set(thread = event.id)" />
     </Viewport>
@@ -162,38 +166,52 @@ Hypermedia requests (inspired by htmx), URL synchronization, design tokens, and 
 
 ---
 
-### C. Modularity Without Framework Bloat (`<Def>`, `<Module>`, and `.lexw`)
+### C. Keeping the Kernel Tiny via Composable Components (`<Def>`, `<Module>`, and `.lexw`)
 
-Developers keep the component ergonomics they love in React and Web Components across three clean tiers:
+To avoid repeating the W3C mistake of baking hundreds of complex widgets into the browser engine, `LexView` enforces a strict **Bedrock Rule**: *if a control can be built safely at high frame rates out of core atoms, it lives in userland components, not the kernel.*
 
-1. **Reusable UI Templates (`<Def>`):** Define a custom tag once with typed `props` and `<Slot>` projection—eliminating repeated Tailwind class strings and transmitting compact invocations over the wire.
-2. **Encapsulated Black-Box Panes (`<Module>`):** Each mounted module hides its internal `#id`s completely, communicating with the parent shell strictly through declared `imports` and semantic `exports` signals.
-3. **Composable Third-Party Controls (`.lexw` Packages):** Rather than bloating the standard with hundreds of tags for charts, spreadsheets, or specialized fiscal date pickers, anyone can publish a content-addressed `.lexw` widget (`pkg://ui.stdlib/candlestick@sha256:...`). It automatically inherits active `<Theme>` tokens, participates natively in `<Form>` submissions and accessibility trees, and runs inside a strict zero-network sandbox.
+1. **Reusable UI Templates (`<Def>`):** Define custom cards, tabs, or table rows once out of `Row`/`Col`/`Text` with typed `props` and `<Slot>` projection—transmitting compact invocations over the wire.
+2. **Encapsulated Black-Box Panes (`<Module>`):** Each mounted feature hides its internal `#id`s completely, using `<VirtualScroll>` to stream 100,000-item slices effortlessly while communicating upward strictly via semantic `exports` signals.
+3. **Packaged Userland Controls (`.lexw` Widgets):** Rich block editors (outputting clean `.lexd` for CMS workflows), financial data grids, candlestick charts, fiscal date pickers, and spreadsheets ship as content-addressed `.lexw` packages (`pkg://ui.stdlib/rich-editor@sha256:...`). Cached once across apps, they inherit `<Theme>` and host locale hooks, participate natively in `<Form>` submissions and OS IME/accessibility trees, and run inside a zero-network sandbox.
+
+*(See [`core-principles.md`](./core-principles.md) for the seven architectural red lines governing what is permanently barred from the core runtime.)*
 
 ---
 
-## 5. Hard Questions Sceptics Rightly Ask
+## 5. Reality Check: Does This Cover the Real Web?
 
-Any clean-slate proposal has to answer for the adversarial, messy realities that shaped today's browser.
+A fair question for a minimal architecture is whether ~10 UI atoms, a prose ribbon, and `.lexw` sandboxes cover demanding real-world sites. Here is how major web archetypes decompose across the three contracts:
+
+| Website Archetype | How It Maps onto `LexView` | Why It Simplifies the Legacy Stack |
+|---|---|---|
+| **Docs, Blogs & Wikis** *(Wikipedia, MDN, Static Sites)* | Raw **`.lexd` (`LexDoc`)** files served directly inside a persistent `site.lexsh` shell + declarative directory manifest. | Eliminates Hugo/Astro/MDX Markdown-to-HTML build pipelines while giving readers continuous selection, hover citations, and instant page swaps. |
+| **Newspapers & Media** *(The Guardian, NYT)* | **`LexShell` `<Grid>`** + `wrap` tracks for the asymmetric broadsheet **Front Page**, routing clicks into **`LexDoc` Articles**. | Editorial hierarchy gets crisp 2D grids on the front page and distraction-free reading on articles—while fixed-height sponsorship `<Viewport>` slots can't jump text or run tracking scripts. |
+| **Video Calls & Live Streams** *(Zoom, Teams, YouTube)* | **`LexShell`** tile grid + bidirectional **`media://` / `media-pub://`** tracks over QUIC (aligned with IETF Media over QUIC / MOQT). | Replaces WebRTC's heavy SDP/ICE/STUN stack with one multiplexed QUIC connection, geometry-driven video track resolution, and compositor-enforced `<CaptureToggle>` hardware mute switches. |
+| **Dense Enterprise Apps** *(Gmail, Trading Blotters)* | **`LexShell`** `<VirtualScroll>` + optimistic `<Form>` edits + reusable `.lexw` data-grid / rich-editor widgets. | 100,000-row windowed scrolling at native refresh rates with dirty-field protection during live server pushes and no Virtual DOM overhead. |
+| **Heavy Local Engines** *(Google Sheets, Figma, CAD)* | Thin **`LexShell`** toolbar wrapping a **`.lexw` compute surface** with direct 2D/GPU vector buffers and native OS IME/accessibility hooks. | Millisecond local formula/vector math straight to the GPU—avoiding the hidden `<textarea>` and fake side-DOM hacks canvas apps rely on today. |
+
+---
+
+## 6. Hard Questions Sceptics Rightly Ask
 
 ### "What about web security—XSS, CSRF, CORS, and supply-chain skimming?"
-Most browser security complexity comes from two 1990s choices: **mixing executable code inside data markup** and **attaching cookies automatically to every request (ambient authority)**.
-* **Script Injection (XSS):** `LexDoc` and `LexShell` contain no script tags or `eval` opcodes. Untrusted text rendered into a label cannot wake up a JavaScript runtime. (Server frameworks still use typed builders or binary tokens—just like parameterized SQL—so untrusted strings cannot inject rogue hypermedia buttons.)
-* **CSRF & CORS:** There are no ambient domain cookies. Session capabilities live strictly on an authenticated QUIC stream and are never attached automatically when mounting third-party panes. Without ambient authority, classic CSRF and most CORS preflight gymnastics largely disappear.
-* **Supply-Chain Skimming & Clickjacking:** A third-party `.lexw` date picker or chart has zero network access and cannot read sibling password or credit-card fields. Cross-origin `<Mount>` slots are opaque rectangles owned by the compositor, preventing invisible clickjacking overlays, while unprivileged `<Popover>` menus stay visually tethered to their anchor so they cannot spoof system credential prompts.
+Much of browser security complexity stems from two 1990s choices: **mixing executable code inside data markup** and **attaching cookies automatically to every request (ambient authority)**.
+* **Script Injection (XSS):** `LexDoc` and `LexShell` contain no script tags, attribute expression evaluators, or `eval` opcodes, so untrusted text rendered into a label cannot wake up a client scripting engine. (Server SDKs emit binary tokens or typed AST builders—like parameterized SQL—so raw string concatenation cannot inject rogue hypermedia buttons.)
+* **CSRF & CORS:** There are no ambient domain cookies. Session capabilities belong strictly to an authenticated QUIC stream and aren't attached automatically when mounting third-party panes, removing the root mechanism behind classic CSRF and most CORS preflight hurdles.
+* **Supply-Chain Skimming & Clickjacking:** A third-party `.lexw` date picker, chart, or rich-text editor has no network socket capability and cannot inspect sibling password or payment fields. Cross-origin `<Mount>` slots are opaque scissor rectangles owned by the compositor to block invisible clickjacking overlays, while unprivileged `<Popover>` menus stay visually tethered to their anchor.
 
 ### "If UI actions talk to a server stream, won't slow mobile links or tunnels break it?"
-Only domain data fetches hit the network—which a React SPA also has to fetch as JSON. Immediate interaction physics—120Hz scrolling, text editing, input masks, local tab toggles, popover navigation, and optimistic pending states—run locally in the client compositor with zero network wait. When a train enters a tunnel, each stream caches its retained state at a monotonic sequence number (`epoch_seq`), queues user form intents locally, and reconciles cleanly when QUIC migrates or reconnects.
+Only domain data fetches hit the network—which a React SPA also fetches as JSON. Immediate interaction physics—high-refresh-rate scrolling, text editing, input masks, local `<Param>` toggles, popover navigation, and optimistic pending states—run locally in the client compositor without waiting on a round trip. When a train enters a tunnel, each stream caches its retained state at a monotonic sequence number (`epoch_seq`), queues user form intents locally, and reconciles when QUIC reconnects.
 
-### "Do we lose 'View Source', search indexing, and AI-agent readability?"
-Quite the opposite. `LexShell` and `LexDoc` have a **1-to-1 equivalence** between human-readable text (`.lexsh` / `.lexd`) and compact binary wire frames. Pressing *View Source* deterministically formats clean, readable markup—far clearer than minified Webpack bundles. Meanwhile, search crawlers, screen readers, and AI agents can read pure semantic prose and self-describing `<Form>` actions directly without spinning up headless Chromium clusters.
+### "How do internationalization and CMS workflows work?"
+When `LexView` opens a QUIC session, it negotiates the user's preferred locale chain, timezone, and text direction at the transport layer. Servers stream translated strings directly (keeping pluralization dictionaries on the server rather than in client JSON bundles), while `LexShell`'s logical `start`/`end` coordinates mirror Right-to-Left layouts automatically. For non-technical CMS authors, a visual `.lexw` block editor outputs clean, canonical `.lexd` files directly on form submit—shrinking a CMS backend to simple storage and auth.
 
-### "What about Accessibility and bespoke brand design?"
-Canvas-only experiments (like Flash) failed accessibility because they drew raw pixels and threw away semantics. `LexDoc` and `LexShell` are *more* strictly semantic than `<div>`-soup HTML, allowing the compositor to project native OS screen-reader trees and clean 200% DPI scaling automatically. For brand identity, `<Theme>` tokens cover typography, palettes, spacing, and radii across apps, while genuinely bespoke 3D product showcases mount cleanly inside dedicated media/GPU slots rather than contorting document CSS.
+### "Do we lose 'View Source', search indexing, and Accessibility?"
+`LexShell` and `LexDoc` maintain a **1-to-1 equivalence** between human-readable text (`.lexsh` / `.lexd`) and compact binary wire frames. Pressing *View Source* formats clean, readable markup—far clearer than minified bundler output. And unlike raw pixel canvases (such as Flash), `LexDoc` and `LexShell` enforce strict structural semantics, allowing the compositor to project native OS screen-reader trees and crisp DPI scaling automatically.
 
-### "How could this ever get adopted when Chrome and Safari already run the world?"
-You don't need global permission—or everyone switching browsers on day one—because the entire `LexView` engine is small enough (~25k–35k lines of systems code) to compile into a **~150 KB WebAssembly + WebGPU/Canvas shim**.
-* **In existing browsers today:** A team can build an application in `LexShell` and `LexDoc` right now. Visitors on Chrome, Safari, or Firefox automatically load the cached ~150 KB Wasm renderer—downloading *less* code than a typical React + DataGrid bundle.
-* **In a native `LexView` client:** The exact same URL renders straight to bare-metal Vulkan at high frame rates with a fraction of the memory footprint—while legacy `https://` websites still open safely inside an isolated compatibility tab during the transition.
+### "How could this get adopted when Chrome and Safari already run the world?"
+Adoption doesn't require global permission—or everyone switching browsers at once—because a disciplined `LexView` kernel (~20k–30k estimated lines of systems code) can compile into a **~150 KB WebAssembly + WebGPU/Canvas shim**.
+* **In existing browsers today:** Teams can build in `LexShell` and `LexDoc` immediately. Visitors on Chrome, Safari, or Firefox load the cached ~150 KB Wasm renderer—often downloading *less* payload than a typical React + DataGrid + i18n bundle.
+* **In a native `LexView` client:** That same URL renders straight to Vulkan at native frame rates with minimal memory overhead—while legacy `https://` sites open inside an isolated compatibility tab during the transition.
 
-By separating what was tangled into three small, composable contracts, the web stops being an unfathomable monument to 1990s accidents—and becomes small enough once again for humans to understand, build, and own.
+By separating what was tangled into three small, composable contracts—and defending strict red lines around the kernel—the web becomes small enough once again for humans to understand, build, and own.
