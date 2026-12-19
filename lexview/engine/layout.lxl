@@ -1,0 +1,1429 @@
+// Deterministic LexView Layout Engine:
+// - 2-pass LexShell box layout (fixed, fit, fit(min..max), grow, %)
+// - LexDoc vertical prose ribbon with responsive margin-rail asides,
+//   inline wrapping, math/code/footnotes, and aspect-locked recursive SlotRects
+// - Flat zero-copy output buffers (SDF Quads, Text Runs, Slot Rects)
+
+import "math"
+import "strings"
+import "./themes"
+import "./lexsh"
+import "./lexd"
+
+extern "c" fn host_measure_text(ptr: i32, len: i32, sizePx: i32, styleFlags: i32): i32
+extern "c" fn bytesAddr(b: &[byte]): int as "lxllib_bytes_addr"
+extern "c" fn i32SliceAddr(b: &[i32]): int as "lxllib_i32_addr"
+
+// Output buffer strides (in 32-bit words)
+pub const QUAD_STRIDE: int = 13
+pub const TEXT_STRIDE: int = 11
+pub const SLOT_STRIDE: int = 12
+
+// Text style bitflags
+pub const STYLE_BOLD: i32 = 1
+pub const STYLE_ITALIC: i32 = 2
+pub const STYLE_MONO: i32 = 4
+pub const STYLE_UNDERLINE: i32 = 8
+pub const STYLE_SEMIBOLD: i32 = 16
+
+// Quad shader bitflags
+pub const QFLAG_NONE: i32 = 0
+pub const QFLAG_SHADOW: i32 = 1
+pub const QFLAG_SHEEN: i32 = 2
+pub const QFLAG_INSET: i32 = 4
+
+// Stream kinds
+pub const STREAM_UI: int = 1
+pub const STREAM_DOC: int = 2
+
+// Slot kinds
+pub const SLOT_EMBED: int = 1
+pub const SLOT_VIDEO: int = 2
+
+pub type ClipRect = value record {
+    pub x: float
+    pub y: float
+    pub w: float
+    pub h: float
+}
+
+pub type AnchorRect = record {
+    pub id: str
+    pub x: float
+    pub y: float
+    pub w: float
+    pub h: float
+}
+
+pub type StreamEntry = record {
+    pub key: str
+    pub kind: int
+    pub shell: lexsh.ShellDoc
+    pub doc: lexd.LexDoc
+}
+
+pub type RenderBuffers = record {
+    pub quadBuf: []i32
+    pub quadLen: int
+    pub textBuf: []i32
+    pub textLen: int
+    pub slotBuf: []i32
+    pub slotLen: int
+    pub textArena: str
+    pub docContentHeight: float
+    pub nextSlotId: int
+}
+
+pub fn newRenderBuffers(): RenderBuffers {
+    return RenderBuffers{
+        quadBuf: [],
+        quadLen: 0,
+        textBuf: [],
+        textLen: 0,
+        slotBuf: [],
+        slotLen: 0,
+        textArena: "",
+        docContentHeight: 0.0f,
+        nextSlotId: 1
+    }
+}
+
+pub fn resetBuffers(b: mut &RenderBuffers) {
+    b.quadLen = 0
+    b.textLen = 0
+    b.slotLen = 0
+    b.textArena.clear()
+    b.docContentHeight = 0.0f
+    b.nextSlotId = 1
+}
+
+fn pushI32(buf: mut &[]i32, count: mut &int, v: i32) {
+    if count < len(buf) {
+        buf[count] = v
+    } else {
+        append(mut &buf, v)
+    }
+    count += 1
+}
+
+fn pushF32(buf: mut &[]i32, count: mut &int, v: float) {
+    pushI32(mut &buf, mut &count, math.bitsOf32(v))
+}
+
+fn arenaAppend(b: mut &RenderBuffers, s: &str): int {
+    let off = len(b.textArena)
+    b.textArena += s
+    return off
+}
+
+pub fn emitQuad(
+    b: mut &RenderBuffers,
+    x: float, y: float, w: float, h: float,
+    bg: i32, border: i32, radius: float, borderW: float,
+    clip: ClipRect, flags: i32
+): int {
+    if w <= 0.0f || h <= 0.0f { return -1 }
+    if bg == 0 && (border == 0 || borderW <= 0.0f) { return -1 }
+    let idx = b.quadLen
+    pushF32(mut &b.quadBuf, mut &b.quadLen, x)
+    pushF32(mut &b.quadBuf, mut &b.quadLen, y)
+    pushF32(mut &b.quadBuf, mut &b.quadLen, w)
+    pushF32(mut &b.quadBuf, mut &b.quadLen, h)
+    pushI32(mut &b.quadBuf, mut &b.quadLen, bg)
+    pushI32(mut &b.quadBuf, mut &b.quadLen, border)
+    pushF32(mut &b.quadBuf, mut &b.quadLen, radius)
+    pushF32(mut &b.quadBuf, mut &b.quadLen, borderW)
+    pushF32(mut &b.quadBuf, mut &b.quadLen, clip.x)
+    pushF32(mut &b.quadBuf, mut &b.quadLen, clip.y)
+    pushF32(mut &b.quadBuf, mut &b.quadLen, clip.w)
+    pushF32(mut &b.quadBuf, mut &b.quadLen, clip.h)
+    pushI32(mut &b.quadBuf, mut &b.quadLen, flags)
+    return idx
+}
+
+
+fn drawQuad(
+    b: mut &RenderBuffers,
+    x: float, y: float, w: float, h: float,
+    bg: i32, border: i32, radius: float, borderW: float,
+    clip: ClipRect, flags: i32
+) {
+    let q = emitQuad(mut &b, x, y, w, h, bg, border, radius, borderW, clip, flags)
+    if q < -999999 { return }
+}
+
+fn patchQuadH(b: mut &RenderBuffers, quadIdx: int, newH: float) {
+    if quadIdx >= 0 && quadIdx + 3 < b.quadLen {
+        b.quadBuf[quadIdx + 3] = math.bitsOf32(newH)
+    }
+}
+
+pub fn emitText(
+    b: mut &RenderBuffers,
+    x: float, y: float, sizePx: float, styleFlags: i32, rgba: i32,
+    clip: ClipRect, text: &str
+) {
+    if len(text) == 0 { return }
+    let off = arenaAppend(mut &b, text)
+    pushF32(mut &b.textBuf, mut &b.textLen, x)
+    pushF32(mut &b.textBuf, mut &b.textLen, y)
+    pushF32(mut &b.textBuf, mut &b.textLen, sizePx)
+    pushI32(mut &b.textBuf, mut &b.textLen, styleFlags)
+    pushI32(mut &b.textBuf, mut &b.textLen, rgba)
+    pushF32(mut &b.textBuf, mut &b.textLen, clip.x)
+    pushF32(mut &b.textBuf, mut &b.textLen, clip.y)
+    pushF32(mut &b.textBuf, mut &b.textLen, clip.w)
+    pushF32(mut &b.textBuf, mut &b.textLen, clip.h)
+    pushI32(mut &b.textBuf, mut &b.textLen, i32(off))
+    pushI32(mut &b.textBuf, mut &b.textLen, i32(len(text)))
+}
+
+pub fn emitSlot(
+    b: mut &RenderBuffers,
+    kind: int, x: float, y: float, w: float, h: float,
+    clip: ClipRect, uri: &str
+) {
+    let sid = b.nextSlotId
+    b.nextSlotId += 1
+    let off = arenaAppend(mut &b, uri)
+    pushI32(mut &b.slotBuf, mut &b.slotLen, i32(sid))
+    pushI32(mut &b.slotBuf, mut &b.slotLen, i32(kind))
+    pushF32(mut &b.slotBuf, mut &b.slotLen, x)
+    pushF32(mut &b.slotBuf, mut &b.slotLen, y)
+    pushF32(mut &b.slotBuf, mut &b.slotLen, w)
+    pushF32(mut &b.slotBuf, mut &b.slotLen, h)
+    pushF32(mut &b.slotBuf, mut &b.slotLen, clip.x)
+    pushF32(mut &b.slotBuf, mut &b.slotLen, clip.y)
+    pushF32(mut &b.slotBuf, mut &b.slotLen, clip.w)
+    pushF32(mut &b.slotBuf, mut &b.slotLen, clip.h)
+    pushI32(mut &b.slotBuf, mut &b.slotLen, i32(off))
+    pushI32(mut &b.slotBuf, mut &b.slotLen, i32(len(uri)))
+}
+
+// Fix up textArena byte offsets to absolute WASM linear-memory pointers
+// once all appends for the frame have finished.
+pub fn finalizeBuffers(b: mut &RenderBuffers) {
+    if len(b.textArena) == 0 { return }
+    let bs = b.textArena.bytes()
+    let baseAddr = i32(bytesAddr(&bs))
+
+    let tCount = b.textLen / TEXT_STRIDE
+    for i in 0..tCount {
+        let idx = i * TEXT_STRIDE + 9
+        b.textBuf[idx] = b.textBuf[idx] +% baseAddr
+    }
+
+    let sCount = b.slotLen / SLOT_STRIDE
+    for i in 0..sCount {
+        let idx = i * SLOT_STRIDE + 10
+        b.slotBuf[idx] = b.slotBuf[idx] +% baseAddr
+    }
+}
+
+pub fn quadsPtr(b: &RenderBuffers): i32 {
+    if b.quadLen == 0 { return 0 }
+    return i32(i32SliceAddr(&b.quadBuf))
+}
+
+pub fn textsPtr(b: &RenderBuffers): i32 {
+    if b.textLen == 0 { return 0 }
+    return i32(i32SliceAddr(&b.textBuf))
+}
+
+pub fn slotsPtr(b: &RenderBuffers): i32 {
+    if b.slotLen == 0 { return 0 }
+    return i32(i32SliceAddr(&b.slotBuf))
+}
+
+// ------------------------------------------------------------------ utilities
+
+fn fmax(a: float, b: float): float {
+    if a > b { return a }
+    return b
+}
+
+fn fmin(a: float, b: float): float {
+    if a < b { return a }
+    return b
+}
+
+fn clampF(v: float, lo: float, hi: float): float {
+    if v < lo { return lo }
+    if hi >= 0.0f && v > hi { return hi }
+    return v
+}
+
+fn intersectClip(a: ClipRect, b: ClipRect): ClipRect {
+    let x0 = fmax(a.x, b.x)
+    let y0 = fmax(a.y, b.y)
+    let x1 = fmin(a.x + a.w, b.x + b.w)
+    let y1 = fmin(a.y + a.h, b.y + b.h)
+    return ClipRect{
+        x: x0,
+        y: y0,
+        w: fmax(0.0f, x1 - x0),
+        h: fmax(0.0f, y1 - y0)
+    }
+}
+
+fn monthName(m: int): str {
+    if m == 1 { return "Jan" }
+    if m == 2 { return "Feb" }
+    if m == 3 { return "Mar" }
+    if m == 4 { return "Apr" }
+    if m == 5 { return "May" }
+    if m == 6 { return "Jun" }
+    if m == 7 { return "Jul" }
+    if m == 8 { return "Aug" }
+    if m == 9 { return "Sep" }
+    if m == 10 { return "Oct" }
+    if m == 11 { return "Nov" }
+    if m == 12 { return "Dec" }
+    return ""
+}
+
+fn parseTwoDigits(s: &str): int {
+    if len(s) != 2 { return 0 }
+    let bs = s.bytes()
+    if bs[0] < 48 || bs[0] > 57 || bs[1] < 48 || bs[1] > 57 { return 0 }
+    return (int(bs[0]) - 48) * 10 + (int(bs[1]) - 48)
+}
+
+fn formatDateShort(iso: &str, includeTime: bool): str {
+    // Parse YYYY-MM-DD[THH:MM...]
+    if len(iso) < 10 { return iso.clone() }
+    let yStr = iso[0..4]
+    let m = parseTwoDigits(iso[5..7])
+    let d = parseTwoDigits(iso[8..10])
+    let mn = monthName(m)
+    if len(mn) == 0 || d <= 0 { return iso.clone() }
+    if includeTime && len(iso) >= 16 && iso.bytes()[10] == 84 {
+        return mn + " " + intToStr(d) + ", " + iso[11..16]
+    }
+    return mn + " " + intToStr(d) + ", " + yStr
+}
+
+fn formatNodeText(node: &lexsh.ShNode, params: &FastMap[str, str]): str {
+    let raw = lexsh.interpolate(&node.text, params)
+    if node.format == "datetime:short" {
+        return formatDateShort(&raw, true)
+    }
+    if node.format == "date:short" {
+        return formatDateShort(&raw, false)
+    }
+    return raw
+}
+
+fn quantSize(sz: float): float {
+    let q = i32(sz + 0.5f)
+    if q < 8 { return 8.0f }
+    return float(q)
+}
+
+// Measure UTF-8 string width in logical pixels using host import (1/16th px),
+// with a clean proportional fallback if the host returns <= 0.
+pub fn measureText(s: &str, sizePx: float, styleFlags: i32): float {
+    let n = len(s)
+    if n == 0 { return 0.0f }
+    let bs = s.bytes()
+    let szInt = i32(sizePx + 0.5f)
+    let m16 = host_measure_text(i32(bytesAddr(&bs)), i32(n), szInt, styleFlags)
+    if m16 > 0 {
+        return float(m16) / 16.0f
+    }
+    // Count UTF-8 codepoints for safe fallback
+    var cps = 0
+    for i in 0..n {
+        if (int(bs[i]) & 192) != 128 { cps += 1 }
+    }
+    var factor = 0.54f
+    if (styleFlags & STYLE_MONO) != 0 { factor = 0.60f }
+    else if (styleFlags & STYLE_BOLD) != 0 { factor = 0.58f }
+    return float(cps) * float(szInt) * factor
+}
+
+// ------------------------------------------------------------------ LexDoc layout
+
+type InlineToken = record {
+    pub kind: int
+    pub text: str
+    pub isSpace: bool
+    pub style: i32
+    pub color: i32
+    pub sizePx: float
+    pub padX: float
+    pub yOff: float
+    pub width: float
+}
+
+fn tokenizeInlines(
+    doc: &lexd.LexDoc,
+    start: int,
+    count: int,
+    baseSize: float,
+    baseStyle: i32,
+    baseColor: i32,
+    theme: &themes.Theme
+): []InlineToken {
+    var toks: []InlineToken = []
+    for k in 0..count {
+        let inl = &doc.inlines[start + k]
+        if inl.kind == lexd.INL_FOOTNOTE_REF {
+            let lbl = "[" + inl.text + "]"
+            let fsz = quantSize(baseSize * 0.72f)
+            let st = STYLE_BOLD
+            let w = measureText(&lbl, fsz, st) + 2.0f
+            append(mut &toks, InlineToken{
+                kind: lexd.INL_FOOTNOTE_REF,
+                text: lbl,
+                isSpace: false,
+                style: st,
+                color: theme.accent,
+                sizePx: fsz,
+                padX: 1.0f,
+                yOff: -baseSize * 0.14f,
+                width: w
+            })
+            continue
+        }
+        if inl.kind == lexd.INL_CODE {
+            let csz = quantSize(baseSize * 0.88f)
+            let w = measureText(&inl.text, csz, STYLE_MONO) + 10.0f
+            append(mut &toks, InlineToken{
+                kind: lexd.INL_CODE,
+                text: inl.text.clone(),
+                isSpace: false,
+                style: STYLE_MONO,
+                color: theme.text,
+                sizePx: csz,
+                padX: 5.0f,
+                yOff: baseSize * 0.06f,
+                width: w
+            })
+            continue
+        }
+
+        var st = baseStyle
+        var col = baseColor
+        if inl.kind == lexd.INL_BOLD { st = st | STYLE_BOLD }
+        else if inl.kind == lexd.INL_ITALIC { st = st | STYLE_ITALIC }
+        else if inl.kind == lexd.INL_LINK {
+            col = theme.accent
+            st = st | STYLE_UNDERLINE
+        }
+
+        let bs = inl.text.bytes()
+        let n = len(bs)
+        var i = 0
+        while i < n {
+            if bs[i] == 32 || bs[i] == 9 {
+                while i < n && (bs[i] == 32 || bs[i] == 9) { i += 1 }
+                let sw = measureText(" ", baseSize, st)
+                append(mut &toks, InlineToken{
+                    kind: inl.kind,
+                    text: " ",
+                    isSpace: true,
+                    style: st,
+                    color: col,
+                    sizePx: baseSize,
+                    padX: 0.0f,
+                    yOff: 0.0f,
+                    width: sw
+                })
+            } else {
+                let wStart = i
+                while i < n && bs[i] != 32 && bs[i] != 9 { i += 1 }
+                let word = inl.text[wStart..i].clone()
+                let ww = measureText(&word, baseSize, st)
+                append(mut &toks, InlineToken{
+                    kind: inl.kind,
+                    text: word,
+                    isSpace: false,
+                    style: st,
+                    color: col,
+                    sizePx: baseSize,
+                    padX: 0.0f,
+                    yOff: 0.0f,
+                    width: ww
+                })
+            }
+        }
+    }
+    return toks
+}
+
+fn layoutWrappedInlines(
+    b: mut &RenderBuffers,
+    doc: &lexd.LexDoc,
+    start: int,
+    count: int,
+    x: float,
+    y: float,
+    maxW: float,
+    baseSize: float,
+    lineH: float,
+    baseStyle: i32,
+    baseColor: i32,
+    clip: ClipRect,
+    theme: &themes.Theme
+): float {
+    if count <= 0 { return y }
+    let toks = tokenizeInlines(doc, start, count, baseSize, baseStyle, baseColor, theme)
+    if len(toks) == 0 { return y }
+
+    var curX = x
+    var curY = y
+    var lineStart = true
+
+    // Coalesce consecutive same-style plain/bold/italic/link tokens on a line
+    // so text runs stay compact and kerning stays crisp.
+    var runText = ""
+    var runX = x
+    var runStyle: i32 = 0
+    var runColor: i32 = 0
+    var runSize: float = baseSize
+    var runKind: int = lexd.INL_TEXT
+    var runWidth: float = 0.0f
+
+    for i in 0..len(toks) {
+        let tk = &toks[i]
+        if tk.isSpace && lineStart {
+            continue
+        }
+        // Check wrap before non-space token
+        if !tk.isSpace && !lineStart && (curX + tk.width > x + maxW) {
+            // Flush current coalesced run
+            if len(runText) > 0 {
+                let trimmedRun = strings.trimRight(&runText)
+                if len(trimmedRun) > 0 {
+                    emitText(mut &b, runX, curY, runSize, runStyle, runColor, clip, &trimmedRun)
+                    if runKind == lexd.INL_LINK {
+                        let uw = measureText(&trimmedRun, runSize, runStyle)
+                        drawQuad(mut &b, runX, curY + runSize + 1.5f, uw, 1.0f, themes.withAlpha(theme.accent, 140), 0, 0.0f, 0.0f, clip, QFLAG_NONE)
+                    }
+                }
+                runText.clear()
+                runWidth = 0.0f
+            }
+            curX = x
+            curY = curY + lineH
+            lineStart = true
+        }
+
+        if tk.kind == lexd.INL_CODE || tk.kind == lexd.INL_FOOTNOTE_REF {
+            // Flush any active coalesced run first and snap curX to exact measured run width
+            if len(runText) > 0 {
+                emitText(mut &b, runX, curY, runSize, runStyle, runColor, clip, &runText)
+                let exactW = measureText(&runText, runSize, runStyle)
+                if runKind == lexd.INL_LINK {
+                    drawQuad(mut &b, runX, curY + runSize + 1.5f, exactW, 1.0f, themes.withAlpha(theme.accent, 140), 0, 0.0f, 0.0f, clip, QFLAG_NONE)
+                }
+                curX = runX + exactW
+                runText.clear()
+                runWidth = 0.0f
+            }
+            if tk.kind == lexd.INL_CODE {
+                let pillH = tk.sizePx + 5.0f
+                let pillY = curY - 1.5f
+                drawQuad(mut &b, curX, pillY, tk.width, pillH, theme.codeBg, theme.borderSubtle, 4.0f, 1.0f, clip, QFLAG_NONE)
+                emitText(mut &b, curX + tk.padX, curY + tk.yOff, tk.sizePx, tk.style, tk.color, clip, &tk.text)
+            } else {
+                emitText(mut &b, curX + tk.padX, curY + tk.yOff, tk.sizePx, tk.style, tk.color, clip, &tk.text)
+            }
+            curX = curX + tk.width
+            lineStart = false
+            continue
+        }
+
+        // Can we coalesce with active run?
+        let canJoin = len(runText) > 0 && runStyle == tk.style && runColor == tk.color && runKind == tk.kind
+        if canJoin {
+            runText += &tk.text
+            runWidth = measureText(&runText, runSize, runStyle)
+            curX = runX + runWidth
+        } else {
+            if len(runText) > 0 {
+                emitText(mut &b, runX, curY, runSize, runStyle, runColor, clip, &runText)
+                let exactW = measureText(&runText, runSize, runStyle)
+                if runKind == lexd.INL_LINK {
+                    drawQuad(mut &b, runX, curY + runSize + 1.5f, exactW, 1.0f, themes.withAlpha(theme.accent, 140), 0, 0.0f, 0.0f, clip, QFLAG_NONE)
+                }
+                curX = runX + exactW
+                runText.clear()
+            }
+            runText = tk.text.clone()
+            runX = curX
+            runStyle = tk.style
+            runColor = tk.color
+            runSize = tk.sizePx
+            runKind = tk.kind
+            runWidth = tk.width
+            curX = curX + tk.width
+        }
+        if !tk.isSpace { lineStart = false }
+    }
+
+    if len(runText) > 0 {
+        let trimmedRun = strings.trimRight(&runText)
+        if len(trimmedRun) > 0 {
+            emitText(mut &b, runX, curY, runSize, runStyle, runColor, clip, &trimmedRun)
+            if runKind == lexd.INL_LINK {
+                let uw = measureText(&trimmedRun, runSize, runStyle)
+                drawQuad(mut &b, runX, curY + runSize + 1.5f, uw, 1.0f, themes.withAlpha(theme.accent, 140), 0, 0.0f, 0.0f, clip, QFLAG_NONE)
+            }
+        }
+    }
+
+    return curY + lineH
+}
+
+fn layoutAsideCard(
+    b: mut &RenderBuffers,
+    doc: &lexd.LexDoc,
+    asideIdx: int,
+    x: float,
+    y: float,
+    w: float,
+    scale: float,
+    clip: ClipRect,
+    theme: &themes.Theme
+): float {
+    let blk = &doc.blocks[asideIdx]
+    let padX = 14.0f
+    let padY = 12.0f
+
+    // Reserve card background and left accent bar quads; patch heights after laying out children.
+    let bgQuad = emitQuad(mut &b, x, y, w, 40.0f, theme.asideBg, theme.borderSubtle, 8.0f, 1.0f, clip, QFLAG_NONE)
+    let barQuad = emitQuad(mut &b, x, y + 6.0f, 3.0f, 28.0f, theme.accent, 0, 1.5f, 0.0f, clip, QFLAG_NONE)
+
+    var curY = y + padY
+    let titleSz = quantSize(12.0f * scale)
+    let titleUp = strings.toUpperAscii(&blk.title)
+    emitText(mut &b, x + padX + 2.0f, curY, titleSz, STYLE_BOLD, theme.accent, clip, &titleUp)
+    curY = curY + titleSz * 1.55f + 4.0f
+
+    let innerX = x + padX + 2.0f
+    let innerW = fmax(80.0f, w - padX * 2.0f - 2.0f)
+    let bodySz = quantSize(13.0f * scale)
+    let bodyLH = bodySz * 1.52f
+
+    for ci in 0..len(doc.blocks) {
+        let child = &doc.blocks[ci]
+        if child.parentBlock != asideIdx { continue }
+        if child.kind == lexd.BLK_LIST_ITEM {
+            let bulletW = 14.0f
+            emitText(mut &b, innerX, curY, bodySz, STYLE_BOLD, theme.accent, clip, &child.title)
+            curY = layoutWrappedInlines(
+                mut &b, doc, child.inlStart, child.inlCount,
+                innerX + bulletW, curY, innerW - bulletW,
+                bodySz, bodyLH, 0, theme.text, clip, theme
+            )
+            curY = curY + 5.0f * scale
+        } else if child.kind == lexd.BLK_PARAGRAPH {
+            curY = layoutWrappedInlines(
+                mut &b, doc, child.inlStart, child.inlCount,
+                innerX, curY, innerW,
+                bodySz, bodyLH, 0, theme.textMuted, clip, theme
+            )
+            curY = curY + 6.0f * scale
+        }
+    }
+
+    let totalH = fmax(48.0f, (curY - y) + padY - 4.0f)
+    patchQuadH(mut &b, bgQuad, totalH)
+    patchQuadH(mut &b, barQuad, fmax(12.0f, totalH - 12.0f))
+    return y + totalH
+}
+
+pub fn layoutLexDoc(
+    b: mut &RenderBuffers,
+    doc: &lexd.LexDoc,
+    paneX: float, paneY: float, paneW: float, paneH: float,
+    clip: ClipRect,
+    scrollY: float,
+    readerScale: float,
+    theme: &themes.Theme
+) {
+    let scale = clampF(readerScale, 0.75f, 1.60f)
+    let wideAside = paneW >= 900.0f
+    let railGap = 36.0f
+    let railW = 248.0f
+
+    var proseW = fmin(680.0f, fmax(220.0f, paneW - 56.0f))
+    var proseX = paneX + fmax(28.0f, (paneW - proseW) * 0.5f)
+    var railX = 0.0f
+
+    if wideAside {
+        proseW = fmin(660.0f, paneW - railW - railGap - 80.0f)
+        let groupW = proseW + railGap + railW
+        proseX = paneX + fmax(40.0f, (paneW - groupW) * 0.5f)
+        railX = proseX + proseW + railGap
+    }
+
+    let topPad = 32.0f * scale
+    var curY = paneY + topPad - scrollY
+    var railBottomY = curY + 42.0f * scale
+    var railPlacedCount = 0
+
+    let bodySz = quantSize(15.0f * scale)
+    let bodyLH = bodySz * 1.62f
+
+    for bi in 0..len(doc.blocks) {
+        let blk = &doc.blocks[bi]
+        if blk.parentBlock >= 0 { continue }
+
+        if blk.kind == lexd.BLK_H1 {
+            let sz = quantSize(28.0f * scale)
+            let lh = sz * 1.24f
+            curY = layoutWrappedInlines(mut &b, doc, blk.inlStart, blk.inlCount, proseX, curY, proseW, sz, lh, STYLE_BOLD, theme.text, clip, theme)
+            // Subtle accent underline below title
+            drawQuad(mut &b, proseX, curY + 4.0f, 48.0f, 3.0f, theme.accent, 0, 1.5f, 0.0f, clip, QFLAG_NONE)
+            curY = curY + 14.0f * scale
+            // Optional frontmatter metadata bar (date + tag pills)
+            if len(doc.metaPublished) > 0 || len(doc.metaTags) > 0 {
+                var mx = proseX
+                let msz = quantSize(12.0f * scale)
+                let tsz = quantSize(11.0f * scale)
+                if len(doc.metaPublished) > 0 {
+                    let ds = formatDateShort(&doc.metaPublished, false)
+                    emitText(mut &b, mx, curY + 2.0f, msz, 0, theme.textDim, clip, &ds)
+                    mx = mx + measureText(&ds, msz, 0) + 12.0f
+                }
+                for ti in 0..len(doc.metaTags) {
+                    let tg = &doc.metaTags[ti]
+                    let tw = measureText(tg, tsz, STYLE_SEMIBOLD) + 14.0f
+                    let th = 19.0f * scale
+                    if mx + tw <= proseX + proseW {
+                        drawQuad(mut &b, mx, curY, tw, th, theme.badgeBg, theme.borderSubtle, 999.0f, 1.0f, clip, QFLAG_NONE)
+                        emitText(mut &b, mx + 7.0f, curY + (th - tsz * 1.15f) * 0.5f, tsz, STYLE_SEMIBOLD, theme.textMuted, clip, tg)
+                        mx = mx + tw + 6.0f
+                    }
+                }
+                curY = curY + 28.0f * scale
+            } else {
+                curY = curY + 6.0f * scale
+            }
+            railBottomY = fmax(railBottomY, curY)
+        } else if blk.kind == lexd.BLK_H2 {
+            curY = curY + 14.0f * scale
+            let sz = quantSize(20.0f * scale)
+            let lh = sz * 1.32f
+            curY = layoutWrappedInlines(mut &b, doc, blk.inlStart, blk.inlCount, proseX, curY, proseW, sz, lh, STYLE_BOLD, theme.text, clip, theme)
+            curY = curY + 8.0f * scale
+        } else if blk.kind == lexd.BLK_H3 {
+            curY = curY + 10.0f * scale
+            let sz = quantSize(16.0f * scale)
+            let lh = sz * 1.38f
+            curY = layoutWrappedInlines(mut &b, doc, blk.inlStart, blk.inlCount, proseX, curY, proseW, sz, lh, STYLE_SEMIBOLD, theme.text, clip, theme)
+            curY = curY + 6.0f * scale
+        } else if blk.kind == lexd.BLK_PARAGRAPH {
+            curY = layoutWrappedInlines(mut &b, doc, blk.inlStart, blk.inlCount, proseX, curY, proseW, bodySz, bodyLH, 0, theme.text, clip, theme)
+            curY = curY + 12.0f * scale
+        } else if blk.kind == lexd.BLK_ASIDE {
+            if wideAside {
+                let ay = if railPlacedCount == 0 { railBottomY } else { fmax(railBottomY, curY - 4.0f) }
+                railBottomY = layoutAsideCard(mut &b, doc, bi, railX, ay, railW, scale, clip, theme) + 16.0f
+                railPlacedCount += 1
+            } else {
+                curY = layoutAsideCard(mut &b, doc, bi, proseX, curY, proseW, scale, clip, theme) + 16.0f * scale
+            }
+        } else if blk.kind == lexd.BLK_MATH {
+            let msz = quantSize(21.0f * scale)
+            let padY = 16.0f * scale
+            let cardH = msz * 1.35f + padY * 2.0f
+            drawQuad(mut &b, proseX, curY, proseW, cardH, theme.surface, theme.borderSubtle, 8.0f, 1.0f, clip, QFLAG_NONE)
+            let mw = measureText(&blk.text, msz, STYLE_ITALIC)
+            let mx = proseX + fmax(16.0f, (proseW - mw) * 0.5f)
+            let my = curY + (cardH - msz * 1.15f) * 0.5f
+            emitText(mut &b, mx, my, msz, STYLE_ITALIC, theme.text, clip, &blk.text)
+            curY = curY + cardH + 16.0f * scale
+        } else if blk.kind == lexd.BLK_CODE {
+            let csz = quantSize(13.0f * scale)
+            let clh = csz * 1.52f
+            let padX = 16.0f
+            let padY = 14.0f
+            let codeLines = strings.split(&blk.text, "\n")
+            let cardH = float(len(codeLines)) * clh + padY * 2.0f
+            drawQuad(mut &b, proseX, curY, proseW, cardH, theme.codeBg, theme.borderSubtle, 8.0f, 1.0f, clip, QFLAG_NONE)
+            if len(blk.title) > 0 {
+                let lw = measureText(&blk.title, 11.0f, STYLE_MONO)
+                emitText(mut &b, proseX + proseW - lw - 12.0f, curY + 8.0f, 11.0f, STYLE_MONO, theme.textDim, clip, &blk.title)
+            }
+            var ly = curY + padY
+            for li in 0..len(codeLines) {
+                if len(codeLines[li]) > 0 {
+                    emitText(mut &b, proseX + padX, ly, csz, STYLE_MONO, theme.text, clip, codeLines[li])
+                }
+                ly = ly + clh
+            }
+            curY = curY + cardH + 16.0f * scale
+        } else if blk.kind == lexd.BLK_QUOTE {
+            let padX = 16.0f
+            let padY = 10.0f
+            let bgQ = emitQuad(mut &b, proseX, curY, proseW, 32.0f, theme.surface, 0, 6.0f, 0.0f, clip, QFLAG_NONE)
+            let barQ = emitQuad(mut &b, proseX, curY, 3.0f, 32.0f, theme.accent, 0, 1.5f, 0.0f, clip, QFLAG_NONE)
+            let qsz = quantSize(bodySz * 0.94f)
+            let endY = layoutWrappedInlines(
+                mut &b, doc, blk.inlStart, blk.inlCount,
+                proseX + padX, curY + padY, proseW - padX * 1.5f,
+                qsz, qsz * 1.55f, STYLE_ITALIC, theme.textMuted, clip, theme
+            )
+            let qh = fmax(32.0f, (endY - curY) + padY - 4.0f)
+            patchQuadH(mut &b, bgQ, qh)
+            patchQuadH(mut &b, barQ, qh)
+            curY = curY + qh + 14.0f * scale
+        } else if blk.kind == lexd.BLK_LIST_ITEM {
+            let indent = 20.0f
+            emitText(mut &b, proseX + 4.0f, curY, bodySz, STYLE_BOLD, theme.accent, clip, &blk.title)
+            curY = layoutWrappedInlines(
+                mut &b, doc, blk.inlStart, blk.inlCount,
+                proseX + indent, curY, proseW - indent,
+                bodySz, bodyLH, 0, theme.text, clip, theme
+            )
+            curY = curY + 6.0f * scale
+        } else if blk.kind == lexd.BLK_HR {
+            curY = curY + 8.0f * scale
+            drawQuad(mut &b, proseX, curY, proseW, 1.0f, theme.borderSubtle, 0, 0.0f, 0.0f, clip, QFLAG_NONE)
+            curY = curY + 16.0f * scale
+        } else if blk.kind == lexd.BLK_EMBED || blk.kind == lexd.BLK_VIDEO {
+            let slotW = proseW
+            let slotH = slotW * (blk.aspectH / blk.aspectW)
+            let skind = if blk.kind == lexd.BLK_VIDEO { SLOT_VIDEO } else { SLOT_EMBED }
+            // Reserve deterministic aspect-locked rectangle in SDF layer + emit SlotRect
+            drawQuad(mut &b, proseX, curY, slotW, slotH, theme.surface, theme.borderStrong, 10.0f, 1.0f, clip, QFLAG_NONE)
+            emitSlot(mut &b, skind, proseX, curY, slotW, slotH, clip, &blk.text)
+            curY = curY + slotH + 18.0f * scale
+        }
+    }
+
+    // Footnotes section
+    if len(doc.footnotes) > 0 {
+        curY = curY + 10.0f * scale
+        drawQuad(mut &b, proseX, curY, fmin(160.0f, proseW), 1.0f, theme.borderStrong, 0, 0.0f, 0.0f, clip, QFLAG_NONE)
+        curY = curY + 14.0f * scale
+        let fsz = quantSize(13.0f * scale)
+        let flh = fsz * 1.50f
+        for fi in 0..len(doc.footnotes) {
+            let fn0 = &doc.footnotes[fi]
+            let tag = "[" + fn0.id + "]"
+            let tagW = measureText(&tag, fsz, STYLE_BOLD) + 8.0f
+            emitText(mut &b, proseX, curY, fsz, STYLE_BOLD, theme.accent, clip, &tag)
+            curY = layoutWrappedInlines(
+                mut &b, doc, fn0.inlStart, fn0.inlCount,
+                proseX + tagW, curY, proseW - tagW,
+                fsz, flh, 0, theme.textMuted, clip, theme
+            )
+            curY = curY + 6.0f * scale
+        }
+    }
+
+    let bottomY = fmax(curY, railBottomY)
+    let totalH = (bottomY + scrollY) - paneY + 40.0f
+    if totalH > b.docContentHeight {
+        b.docContentHeight = totalH
+    }
+}
+
+// ------------------------------------------------------------------ LexShell layout
+
+type LayoutEnv = record {
+    pub theme: themes.Theme
+    pub viewW: float
+    pub viewH: float
+    pub readerScale: float
+    pub docScrollY: float
+    pub anchors: []AnchorRect
+    pub popovers: []int
+}
+
+fn findStream(streams: &[]StreamEntry, key: &str): int {
+    for i in 0..len(streams) {
+        if streams[i].key == key { return i }
+    }
+    return -1
+}
+
+fn findAnchor(anchors: &[]AnchorRect, id: &str): int {
+    for i in 0..len(anchors) {
+        if anchors[i].id == id { return i }
+    }
+    return -1
+}
+
+fn nodeTextStyle(node: &lexsh.ShNode): i32 {
+    var st: i32 = 0
+    if node.weight == 2 { st = st | STYLE_BOLD }
+    else if node.weight == 1 { st = st | STYLE_SEMIBOLD }
+    if node.mono { st = st | STYLE_MONO }
+    return st
+}
+
+fn nodeTextSize(node: &lexsh.ShNode): float {
+    if node.sizePx > 0.0f { return node.sizePx }
+    return 14.0f
+}
+
+fn resolveBoundBool(expr: &str, id: &str, boundVal: &str, params: &FastMap[str, str]): bool {
+    if len(expr) > 0 {
+        let v = lexsh.interpolate(expr, params)
+        if v == "true" || v == "1" { return true }
+        if v == "false" || v == "0" { return false }
+        if len(id) > 0 && v == id { return true }
+    }
+    if len(boundVal) > 0 && len(id) > 0 && boundVal == id {
+        return true
+    }
+    return false
+}
+
+// Pass 1: measure intrinsic (w, h) for fit / auto sizing.
+type Dim2 = value record {
+    pub w: float
+    pub h: float
+}
+
+fn measureShellNode(
+    shell: &lexsh.ShellDoc,
+    idx: int,
+    availW: float,
+    availH: float,
+    params: &FastMap[str, str],
+    streams: &[]StreamEntry
+): Dim2 {
+    let node = &shell.nodes[idx]
+    var mw: float = 0.0f
+    var mh: float = 0.0f
+
+    if node.tag == lexsh.TAG_POPOVER || node.tag == lexsh.TAG_PARAM || node.tag == lexsh.TAG_DEF {
+        return Dim2{w: 0.0f, h: 0.0f}
+    }
+
+    if node.tag == lexsh.TAG_TEXT {
+        let txt = formatNodeText(node, params)
+        let sz = nodeTextSize(node)
+        let st = nodeTextStyle(node)
+        mw = measureText(&txt, sz, st) + node.padL + node.padR
+        mh = sz * 1.38f + node.padT + node.padB
+    } else if node.tag == lexsh.TAG_BUTTON {
+        let lbl = lexsh.interpolate(if len(node.label) > 0 { &node.label } else { &node.text }, params)
+        let sz = if node.sizePx > 0.0f { node.sizePx } else { 13.5f }
+        let st = STYLE_SEMIBOLD
+        mw = measureText(&lbl, sz, st) + 28.0f
+        mh = 32.0f
+    } else if node.tag == lexsh.TAG_INPUT {
+        mw = 220.0f
+        mh = 32.0f
+    } else if node.tag == lexsh.TAG_BADGE {
+        let txt = lexsh.interpolate(if len(node.label) > 0 { &node.label } else { &node.text }, params)
+        let sz = if node.sizePx > 0.0f { node.sizePx } else { 11.5f }
+        mw = measureText(&txt, sz, STYLE_SEMIBOLD) + 14.0f
+        mh = 20.0f
+    } else if node.tag == lexsh.TAG_DIVIDER {
+        mw = 1.0f
+        mh = 1.0f
+    } else if node.tag == lexsh.TAG_SPACER {
+        mw = 0.0f
+        mh = 0.0f
+    } else if node.tag == lexsh.TAG_MOUNT {
+        let sUri = lexsh.interpolate(&node.stream, params)
+        var sIdx = findStream(streams, &sUri)
+        if sIdx < 0 && len(node.slotName) > 0 { sIdx = findStream(streams, &node.slotName) }
+        if sIdx < 0 && len(node.moduleName) > 0 { sIdx = findStream(streams, &node.moduleName) }
+        if sIdx >= 0 && streams[sIdx].kind == STREAM_UI && streams[sIdx].shell.root >= 0 {
+            let sub = measureShellNode(&streams[sIdx].shell, streams[sIdx].shell.root, availW, availH, params, streams)
+            mw = sub.w
+            mh = sub.h
+        } else {
+            mw = availW
+            mh = availH
+        }
+    } else {
+        // Container: Row, Col, Shell, Viewport, Scroll, Card, Item, Stack, Module
+        let isRow = (node.dir == lexsh.DIR_ROW)
+        let padX = node.padL + node.padR
+        let padY = node.padT + node.padB
+        let innerW = fmax(0.0f, availW - padX)
+        let innerH = fmax(0.0f, availH - padY)
+
+        var sumMain = 0.0f
+        var maxCross = 0.0f
+        var childCount = 0
+        var c = node.firstChild
+        while c >= 0 {
+            let cn = &shell.nodes[c]
+            if cn.tag != lexsh.TAG_POPOVER && cn.tag != lexsh.TAG_PARAM && cn.tag != lexsh.TAG_DEF {
+                let cd = measureShellNode(shell, c, innerW, innerH, params, streams)
+                if node.tag == lexsh.TAG_STACK {
+                    sumMain = fmax(sumMain, cd.w)
+                    maxCross = fmax(maxCross, cd.h)
+                } else if isRow {
+                    sumMain = sumMain + cd.w
+                    maxCross = fmax(maxCross, cd.h)
+                } else {
+                    sumMain = sumMain + cd.h
+                    maxCross = fmax(maxCross, cd.w)
+                }
+                childCount += 1
+            }
+            c = cn.nextSibling
+        }
+        if childCount > 1 && node.tag != lexsh.TAG_STACK {
+            sumMain = sumMain + node.gap * float(childCount - 1)
+        }
+        if isRow || node.tag == lexsh.TAG_STACK {
+            mw = sumMain + padX
+            mh = maxCross + padY
+        } else {
+            mw = maxCross + padX
+            mh = sumMain + padY
+        }
+    }
+
+    // Apply explicit size spec constraints
+    if node.w.kind == lexsh.SZ_FIXED { mw = node.w.val }
+    else if node.w.kind == lexsh.SZ_PCT { mw = availW * (node.w.val / 100.0f) }
+    else if node.w.kind == lexsh.SZ_FIT { mw = clampF(mw, node.w.minVal, node.w.maxVal) }
+
+    if node.h.kind == lexsh.SZ_FIXED { mh = node.h.val }
+    else if node.h.kind == lexsh.SZ_PCT { mh = availH * (node.h.val / 100.0f) }
+    else if node.h.kind == lexsh.SZ_FIT { mh = clampF(mh, node.h.minVal, node.h.maxVal) }
+
+    return Dim2{w: mw, h: mh}
+}
+
+fn layoutShellNode(
+    b: mut &RenderBuffers,
+    env: mut &LayoutEnv,
+    shell: &lexsh.ShellDoc,
+    idx: int,
+    x: float, y: float, w: float, h: float,
+    clip: ClipRect,
+    params: &FastMap[str, str],
+    streams: &[]StreamEntry,
+    boundActive: &str,
+    boundSelected: &str,
+    depth: int
+) {
+    if depth > 12 || w <= 0.0f || h <= 0.0f { return }
+    let node = &shell.nodes[idx]
+    let theme = env.theme
+
+    if len(node.id) > 0 {
+        append(mut &env.anchors, AnchorRect{id: node.id.clone(), x: x, y: y, w: w, h: h})
+    }
+
+    let isSelected = resolveBoundBool(&node.selectedExpr, &node.id, boundSelected, params)
+    let isActive = resolveBoundBool(&node.activeExpr, &node.id, boundActive, params)
+
+    // 1. Background & full border
+    var bgCol: i32 = 0
+    if len(node.bg) > 0 {
+        bgCol = themes.colorToken(theme, &node.bg, 0)
+    } else if node.tag == lexsh.TAG_SHELL {
+        bgCol = theme.bg
+    } else if node.tag == lexsh.TAG_CARD {
+        bgCol = theme.surface
+    } else if node.tag == lexsh.TAG_ITEM && (isActive || isSelected) {
+        bgCol = theme.surfaceActive
+    }
+
+    var borderCol: i32 = 0
+    var borderW: float = 0.0f
+    if len(node.border) > 0 {
+        borderCol = themes.colorToken(theme, &node.border, theme.borderSubtle)
+        borderW = 1.0f
+    } else if node.tag == lexsh.TAG_CARD {
+        borderCol = theme.borderSubtle
+        borderW = 1.0f
+    }
+
+    var rad = node.radius
+    if rad < 0.0f {
+        if node.tag == lexsh.TAG_CARD { rad = 8.0f }
+        else if node.tag == lexsh.TAG_ITEM { rad = 6.0f }
+        else { rad = 0.0f }
+    }
+
+    if bgCol != 0 || borderCol != 0 {
+        drawQuad(mut &b, x, y, w, h, bgCol, borderCol, rad, borderW, clip, QFLAG_NONE)
+    }
+
+    // Active/selected left indicator bar on Item
+    if node.tag == lexsh.TAG_ITEM && (isActive || isSelected) {
+        drawQuad(mut &b, x + 2.0f, y + 6.0f, 3.0f, fmax(8.0f, h - 12.0f), theme.accent, 0, 1.5f, 0.0f, clip, QFLAG_NONE)
+    }
+
+    // 2. Leaf widgets
+    if node.tag == lexsh.TAG_TEXT {
+        let txt = formatNodeText(node, params)
+        let sz = nodeTextSize(node)
+        let st = nodeTextStyle(node)
+        var col = theme.text
+        if len(node.color) > 0 {
+            col = themes.colorToken(theme, &node.color, theme.text)
+        } else if isActive || isSelected {
+            col = theme.text
+        }
+        let tx = x + node.padL
+        let ty = y + node.padT + fmax(0.0f, (h - node.padT - node.padB - sz * 1.2f) * 0.5f)
+        let textClip = intersectClip(clip, ClipRect{x: x, y: y, w: w, h: h})
+        emitText(mut &b, tx, ty, sz, st, col, textClip, &txt)
+    } else if node.tag == lexsh.TAG_INPUT {
+        let r = if node.radius >= 0.0f { node.radius } else { 6.0f }
+        let inputBg = if len(node.bg) > 0 { themes.colorToken(theme, &node.bg, theme.bg) } else { theme.bg }
+        drawQuad(mut &b, x, y, w, h, inputBg, theme.borderStrong, r, 1.0f, clip, QFLAG_INSET)
+        let val = lexsh.interpolate(&node.value, params)
+        let ph = lexsh.interpolate(&node.placeholder, params)
+        let hasVal = len(val) > 0
+        let shown = if hasVal { val } else { ph }
+        let col = if hasVal { theme.text } else { theme.textDim }
+        let sz = 13.5f
+        let ty = y + (h - sz * 1.2f) * 0.5f
+        let inClip = intersectClip(clip, ClipRect{x: x + 8.0f, y: y, w: fmax(0.0f, w - 16.0f), h: h})
+        emitText(mut &b, x + 12.0f, ty, sz, 0, col, inClip, &shown)
+    } else if node.tag == lexsh.TAG_BUTTON {
+        let r = if node.radius >= 0.0f { node.radius } else { 6.0f }
+        var bBg = theme.surfaceRaised
+        var bBorder = theme.borderStrong
+        var bBW = 1.0f
+        var bText = theme.text
+        var bFlags = QFLAG_NONE
+        if node.variant == "primary" {
+            bBg = theme.accent
+            bBorder = 0
+            bBW = 0.0f
+            bText = theme.accentText
+            bFlags = QFLAG_SHEEN
+        } else if node.variant == "danger" {
+            bBg = theme.danger
+            bBorder = 0
+            bBW = 0.0f
+            bText = theme.accentText
+            bFlags = QFLAG_SHEEN
+        } else if node.variant == "ghost" {
+            bBg = 0
+            bBorder = 0
+            bBW = 0.0f
+        }
+        drawQuad(mut &b, x, y, w, h, bBg, bBorder, r, bBW, clip, bFlags)
+        let lbl = lexsh.interpolate(if len(node.label) > 0 { &node.label } else { &node.text }, params)
+        let sz = if node.sizePx > 0.0f { node.sizePx } else { 13.5f }
+        let tw = measureText(&lbl, sz, STYLE_SEMIBOLD)
+        let tx = x + fmax(8.0f, (w - tw) * 0.5f)
+        let ty = y + (h - sz * 1.2f) * 0.5f
+        let btnClip = intersectClip(clip, ClipRect{x: x, y: y, w: w, h: h})
+        emitText(mut &b, tx, ty, sz, STYLE_SEMIBOLD, bText, btnClip, &lbl)
+    } else if node.tag == lexsh.TAG_BADGE {
+        let r = if node.radius >= 0.0f { node.radius } else { 999.0f }
+        var bBg = theme.badgeBg
+        var bTxt = theme.textMuted
+        if node.variant == "primary" || node.variant == "accent" {
+            bBg = theme.accentSoft
+            bTxt = theme.accent
+        }
+        if len(node.bg) > 0 { bBg = themes.colorToken(theme, &node.bg, bBg) }
+        if len(node.color) > 0 { bTxt = themes.colorToken(theme, &node.color, bTxt) }
+        drawQuad(mut &b, x, y, w, h, bBg, 0, r, 0.0f, clip, QFLAG_NONE)
+        let lbl = lexsh.interpolate(if len(node.label) > 0 { &node.label } else { &node.text }, params)
+        let sz = if node.sizePx > 0.0f { node.sizePx } else { 11.5f }
+        let tw = measureText(&lbl, sz, STYLE_SEMIBOLD)
+        let tx = x + fmax(4.0f, (w - tw) * 0.5f)
+        let ty = y + (h - sz * 1.2f) * 0.5f
+        emitText(mut &b, tx, ty, sz, STYLE_SEMIBOLD, bTxt, clip, &lbl)
+    } else if node.tag == lexsh.TAG_DIVIDER {
+        let dc = if len(node.color) > 0 { themes.colorToken(theme, &node.color, theme.borderSubtle) } else { theme.borderSubtle }
+        drawQuad(mut &b, x, y, w, h, dc, 0, 0.0f, 0.0f, clip, QFLAG_NONE)
+    } else if node.tag == lexsh.TAG_MOUNT {
+        let sUri = lexsh.interpolate(&node.stream, params)
+        var sIdx = findStream(streams, &sUri)
+        if sIdx < 0 && len(node.slotName) > 0 { sIdx = findStream(streams, &node.slotName) }
+        if sIdx < 0 && len(node.moduleName) > 0 { sIdx = findStream(streams, &node.moduleName) }
+        let mClip = intersectClip(clip, ClipRect{x: x, y: y, w: w, h: h})
+        let nextActive = if len(node.activeExpr) > 0 { lexsh.interpolate(&node.activeExpr, params) } else { boundActive.clone() }
+        let nextSelected = if len(node.selectedExpr) > 0 { lexsh.interpolate(&node.selectedExpr, params) } else { boundSelected.clone() }
+        if sIdx >= 0 {
+            if streams[sIdx].kind == STREAM_UI && streams[sIdx].shell.root >= 0 {
+                layoutShellNode(
+                    mut &b, mut &env, &streams[sIdx].shell, streams[sIdx].shell.root,
+                    x, y, w, h, mClip, params, streams, &nextActive, &nextSelected, depth + 1
+                )
+            } else if streams[sIdx].kind == STREAM_DOC {
+                layoutLexDoc(
+                    mut &b, &streams[sIdx].doc,
+                    x, y, w, h, mClip, env.docScrollY, env.readerScale, &env.theme
+                )
+            }
+        } else {
+            // Helpful placeholder if stream not mounted yet
+            let msg = "Unmounted: " + sUri
+            emitText(mut &b, x + 16.0f, y + 16.0f, 13.0f, STYLE_MONO, theme.textDim, mClip, &msg)
+        }
+    } else {
+        // 3. Container layout
+        let childClip = if node.tag == lexsh.TAG_VIEWPORT || node.tag == lexsh.TAG_SCROLL || node.tag == lexsh.TAG_CARD {
+            intersectClip(clip, ClipRect{x: x, y: y, w: w, h: h})
+        } else {
+            clip
+        }
+
+        let innerX = x + node.padL
+        let innerY = y + node.padT
+        let innerW = fmax(0.0f, w - node.padL - node.padR)
+        let innerH = fmax(0.0f, h - node.padT - node.padB)
+
+        // Collect flow children & defer Popovers
+        var kids: []int = []
+        var c = node.firstChild
+        while c >= 0 {
+            let cn = &shell.nodes[c]
+            if cn.tag == lexsh.TAG_POPOVER {
+                if depth == 0 {
+                    append(mut &env.popovers, c)
+                }
+            } else if cn.tag != lexsh.TAG_PARAM && cn.tag != lexsh.TAG_DEF {
+                append(mut &kids, c)
+            }
+            c = cn.nextSibling
+        }
+
+        let nKids = len(kids)
+        if nKids > 0 {
+            if node.tag == lexsh.TAG_STACK {
+                for ki in 0..nKids {
+                    layoutShellNode(
+                        mut &b, mut &env, shell, kids[ki],
+                        innerX, innerY, innerW, innerH, childClip,
+                        params, streams, boundActive, boundSelected, depth
+                    )
+                }
+            } else {
+                let isRow = (node.dir == lexsh.DIR_ROW)
+                let parentMainFit = if isRow { node.w.kind == lexsh.SZ_FIT } else { node.h.kind == lexsh.SZ_FIT }
+                let availMain = if isRow { innerW } else { innerH }
+                let availCross = if isRow { innerH } else { innerW }
+                let totalGap = if nKids > 1 { node.gap * float(nKids - 1) } else { 0.0f }
+
+                var mainSizes: []float = array(nKids, 0.0f)
+                var crossSizes: []float = array(nKids, 0.0f)
+                var growWeights: []float = array(nKids, 0.0f)
+                var usedMain = 0.0f
+                var totalGrow = 0.0f
+
+                for ki in 0..nKids {
+                    let cn = &shell.nodes[kids[ki]]
+                    let mainSpec = if isRow { cn.w } else { cn.h }
+                    let crossSpec = if isRow { cn.h } else { cn.w }
+
+                    let measured = measureShellNode(shell, kids[ki], innerW, innerH, params, streams)
+                    let mMain = if isRow { measured.w } else { measured.h }
+                    let mCross = if isRow { measured.h } else { measured.w }
+
+                    // Resolve main size (Red Line #2: grow/% degrade to fit inside a fit parent axis)
+                    if mainSpec.kind == lexsh.SZ_GROW {
+                        if parentMainFit {
+                            mainSizes[ki] = mMain
+                            usedMain = usedMain + mMain
+                        } else {
+                            let gw = if mainSpec.val > 0.0f { mainSpec.val } else { 1.0f }
+                            growWeights[ki] = gw
+                            totalGrow = totalGrow + gw
+                        }
+                    } else if mainSpec.kind == lexsh.SZ_FIXED {
+                        mainSizes[ki] = mainSpec.val
+                        usedMain = usedMain + mainSizes[ki]
+                    } else if mainSpec.kind == lexsh.SZ_PCT {
+                        if parentMainFit {
+                            mainSizes[ki] = mMain
+                            usedMain = usedMain + mMain
+                        } else {
+                            mainSizes[ki] = availMain * (mainSpec.val / 100.0f)
+                            usedMain = usedMain + mainSizes[ki]
+                        }
+                    } else if mainSpec.kind == lexsh.SZ_FIT {
+                        mainSizes[ki] = clampF(mMain, mainSpec.minVal, mainSpec.maxVal)
+                        usedMain = usedMain + mainSizes[ki]
+                    } else {
+                        // SZ_AUTO defaults: Mount fills parent; Divider is 1px; others use measured
+                        if cn.tag == lexsh.TAG_MOUNT || cn.tag == lexsh.TAG_SCROLL || cn.tag == lexsh.TAG_VIEWPORT {
+                            growWeights[ki] = 1.0f
+                            totalGrow = totalGrow + 1.0f
+                        } else if cn.tag == lexsh.TAG_DIVIDER {
+                            mainSizes[ki] = 1.0f
+                            usedMain = usedMain + 1.0f
+                        } else {
+                            mainSizes[ki] = mMain
+                            usedMain = usedMain + mMain
+                        }
+                    }
+
+                    // Resolve cross size
+                    if crossSpec.kind == lexsh.SZ_GROW {
+                        crossSizes[ki] = availCross
+                    } else if crossSpec.kind == lexsh.SZ_FIXED {
+                        crossSizes[ki] = crossSpec.val
+                    } else if crossSpec.kind == lexsh.SZ_PCT {
+                        crossSizes[ki] = availCross * (crossSpec.val / 100.0f)
+                    } else if crossSpec.kind == lexsh.SZ_FIT {
+                        crossSizes[ki] = clampF(mCross, crossSpec.minVal, crossSpec.maxVal)
+                    } else {
+                        // Auto cross sizing: stretch containers/dividers/items in Col, fit controls in Row
+                        if cn.tag == lexsh.TAG_DIVIDER || cn.tag == lexsh.TAG_MOUNT {
+                            crossSizes[ki] = availCross
+                        } else if !isRow && (cn.tag == lexsh.TAG_ROW || cn.tag == lexsh.TAG_COL || cn.tag == lexsh.TAG_ITEM || cn.tag == lexsh.TAG_CARD || cn.tag == lexsh.TAG_SCROLL || cn.tag == lexsh.TAG_VIEWPORT || cn.tag == lexsh.TAG_TEXT) {
+                            crossSizes[ki] = availCross
+                        } else if node.align == lexsh.ALIGN_STRETCH {
+                            crossSizes[ki] = availCross
+                        } else {
+                            crossSizes[ki] = fmin(availCross, mCross)
+                        }
+                    }
+                }
+
+                // Distribute remaining space to grow children
+                let remMain = fmax(0.0f, availMain - usedMain - totalGap)
+                if totalGrow > 0.0f {
+                    for ki in 0..nKids {
+                        if growWeights[ki] > 0.0f {
+                            mainSizes[ki] = remMain * (growWeights[ki] / totalGrow)
+                        }
+                    }
+                }
+
+                // Position children
+                var cursor = if isRow { innerX } else { innerY }
+                for ki in 0..nKids {
+                    let ms = mainSizes[ki]
+                    let cs = crossSizes[ki]
+                    var crossPos = if isRow { innerY } else { innerX }
+                    if node.align == lexsh.ALIGN_CENTER {
+                        crossPos = crossPos + (availCross - cs) * 0.5f
+                    } else if node.align == lexsh.ALIGN_END {
+                        crossPos = crossPos + (availCross - cs)
+                    }
+
+                    let cx = if isRow { cursor } else { crossPos }
+                    let cy = if isRow { crossPos } else { cursor }
+                    let cw = if isRow { ms } else { cs }
+                    let ch = if isRow { cs } else { ms }
+
+                    layoutShellNode(
+                        mut &b, mut &env, shell, kids[ki],
+                        cx, cy, cw, ch, childClip,
+                        params, streams, boundActive, boundSelected, depth
+                    )
+                    cursor = cursor + ms + node.gap
+                }
+            }
+        }
+    }
+
+    // 4. Logical directional borders (drawn on top of children so pane dividers stay crisp)
+    if len(node.borderStart) > 0 {
+        let sc = themes.colorToken(theme, &node.borderStart, theme.borderSubtle)
+        drawQuad(mut &b, x, y, 1.0f, h, sc, 0, 0.0f, 0.0f, clip, QFLAG_NONE)
+    }
+    if len(node.borderEnd) > 0 {
+        let rc = themes.colorToken(theme, &node.borderEnd, theme.borderSubtle)
+        drawQuad(mut &b, x + w - 1.0f, y, 1.0f, h, rc, 0, 0.0f, 0.0f, clip, QFLAG_NONE)
+    }
+    if len(node.borderB) > 0 {
+        let bc = themes.colorToken(theme, &node.borderB, theme.borderSubtle)
+        drawQuad(mut &b, x, y + h - 1.0f, w, 1.0f, bc, 0, 0.0f, 0.0f, clip, QFLAG_NONE)
+    }
+}
+
+fn layoutDeferredPopovers(
+    b: mut &RenderBuffers,
+    env: mut &LayoutEnv,
+    shell: &lexsh.ShellDoc,
+    params: &FastMap[str, str],
+    streams: &[]StreamEntry
+) {
+    let fullClip = ClipRect{x: 0.0f, y: 0.0f, w: env.viewW, h: env.viewH}
+    for pi in 0..len(env.popovers) {
+        let pidx = env.popovers[pi]
+        let pop = &shell.nodes[pidx]
+        let openVal = lexsh.interpolate(&pop.openExpr, params)
+        if openVal != "true" && openVal != "1" { continue }
+
+        var px = 16.0f
+        var py = 56.0f
+        var pw = 300.0f
+        var ph = 200.0f
+
+        let aIdx = findAnchor(&env.anchors, &pop.anchor)
+        if aIdx >= 0 {
+            let anc = &env.anchors[aIdx]
+            px = anc.x
+            py = anc.y + anc.h + 6.0f
+            if pop.w.kind == lexsh.SZ_MATCH_ANCHOR {
+                pw = anc.w
+            }
+        }
+        if pop.w.kind == lexsh.SZ_FIXED { pw = pop.w.val }
+
+        // Measure popover content height
+        let measured = measureShellNode(shell, pidx, pw, env.viewH - 32.0f, params, streams)
+        ph = fmax(48.0f, fmin(360.0f, measured.h + 16.0f))
+
+        // Auto-flip above anchor if overflowing bottom edge
+        if py + ph > env.viewH - 12.0f && aIdx >= 0 {
+            let anc = &env.anchors[aIdx]
+            let aboveY = anc.y - ph - 6.0f
+            if aboveY >= 8.0f { py = aboveY }
+        }
+        if px + pw > env.viewW - 12.0f {
+            px = fmax(8.0f, env.viewW - pw - 12.0f)
+        }
+
+        // Drop shadow + raised card surface
+        drawQuad(mut &b, px - 2.0f, py + 4.0f, pw + 4.0f, ph + 4.0f, env.theme.shadow, 0, 10.0f, 0.0f, fullClip, QFLAG_SHADOW)
+        drawQuad(mut &b, px, py, pw, ph, env.theme.surfaceRaised, env.theme.borderStrong, 8.0f, 1.0f, fullClip, QFLAG_NONE)
+
+        let popClip = ClipRect{x: px, y: py, w: pw, h: ph}
+        var c = pop.firstChild
+        while c >= 0 {
+            layoutShellNode(mut &b, mut &env, shell, c, px + 8.0f, py + 8.0f, pw - 16.0f, ph - 16.0f, popClip, params, streams, "", "", 1)
+            c = shell.nodes[c].nextSibling
+        }
+    }
+}
+
+pub fn renderShell(
+    b: mut &RenderBuffers,
+    shell: &lexsh.ShellDoc,
+    viewW: float, viewH: float,
+    theme: themes.Theme,
+    readerScale: float,
+    docScrollY: float,
+    params: &FastMap[str, str],
+    streams: &[]StreamEntry
+) {
+    if shell.root < 0 { return }
+    var env = LayoutEnv{
+        theme: theme,
+        viewW: viewW,
+        viewH: viewH,
+        readerScale: readerScale,
+        docScrollY: docScrollY,
+        anchors: [],
+        popovers: []
+    }
+    let fullClip = ClipRect{x: 0.0f, y: 0.0f, w: viewW, h: viewH}
+    layoutShellNode(mut &b, mut &env, shell, shell.root, 0.0f, 0.0f, viewW, viewH, fullClip, params, streams, "", "", 0)
+    layoutDeferredPopovers(mut &b, mut &env, shell, params, streams)
+}
+
+pub fn renderDoc(
+    b: mut &RenderBuffers,
+    doc: &lexd.LexDoc,
+    viewW: float, viewH: float,
+    theme: themes.Theme,
+    readerScale: float,
+    docScrollY: float
+) {
+    let fullClip = ClipRect{x: 0.0f, y: 0.0f, w: viewW, h: viewH}
+    // Full viewport background quad
+    drawQuad(mut &b, 0.0f, 0.0f, viewW, viewH, theme.bg, 0, 0.0f, 0.0f, fullClip, QFLAG_NONE)
+    layoutLexDoc(mut &b, doc, 0.0f, 0.0f, viewW, viewH, fullClip, docScrollY, readerScale, &theme)
+}
