@@ -578,13 +578,14 @@ def build_index_html() -> str:
   }
   @media (max-width: 1160px) { #telemetry { display: none; } }
 
-  #mobile-bar {
+  #mobile-bar, #mobile-mail-bar {
     display: none; align-items: center; gap: 6px; padding: 6px 8px;
     background: var(--panel-bg); border-bottom: 1px solid var(--bar-border); flex-shrink: 0;
   }
-  #mobile-bar .seg { width: 100%; }
-  #mobile-bar .seg button { flex: 1; padding: 6px 8px; font-size: 12px; }
+  #mobile-bar .seg, #mobile-mail-bar .seg { width: 100%; }
+  #mobile-bar .seg button, #mobile-mail-bar .seg button { flex: 1; padding: 6px 8px; font-size: 12px; }
   body.mobile-site #mobile-bar { display: flex; }
+  body.mobile-mail #mobile-mail-bar { display: flex; }
 
   #workspace { display: flex; flex: 1; min-height: 0; width: 100%; position: relative; overflow: hidden; }
   #surface { display: block; width: 100%; height: 100%; touch-action: none; }
@@ -741,6 +742,14 @@ def build_index_html() -> str:
     </div>
   </div>
 
+  <div id="mobile-mail-bar" aria-label="Mobile Mail Panes">
+    <div class="seg" id="mobile-mail-pane-seg">
+      <button data-pane="folders">Folders</button>
+      <button data-pane="threads" class="active">Threads</button>
+      <button data-pane="reader">Message</button>
+    </div>
+  </div>
+
   <div id="workspace">
     <aside id="playground-pane">
       <div class="pg-bar">
@@ -825,6 +834,9 @@ def build_index_html() -> str:
     let currentScale = Math.max(85, Math.min(140, Number(qp.get('scale')) || 100));
     let currentRtl = qp.get('rtl') === '1';
     let mobilePane = qp.get('pane') === 'nav' ? 'nav' : 'reader';
+    let mobileMailPane = ['folders', 'threads', 'reader'].includes(qp.get('pane')) ? qp.get('pane') : 'threads';
+    let activeFolder = qp.get('folder') || 'inbox';
+    let activeThread = qp.get('thread') || 'msg-402';
     let sourceOpen = qp.get('source') === '1';
     let pgKind = 'lexsh';
     let lastIsMobile = window.innerWidth <= 768;
@@ -907,6 +919,68 @@ def build_index_html() -> str:
 </Shell>`;
     }
 
+    function buildMobileMailShell(pane, folder, thread) {
+      const mountXml = pane === 'folders'
+        ? `<Viewport w="grow(1)" h="grow" bg="surface">
+      <Mount module="folders" src="/mail/folders" defer="eager"
+             bind:active="{folder}" on:select="set(folder = event.id)" />
+    </Viewport>`
+        : pane === 'threads'
+        ? `<Viewport w="grow(1)" h="grow" bg="bg">
+      <Mount module="threads" src="/mail/{folder}/threads" defer="eager"
+             bind:selected="{thread}" on:select="set(thread = event.id)" />
+    </Viewport>`
+        : `<Viewport w="grow(1)" h="grow" bg="bg">
+      <Mount slot="reader" src="/mail/messages/{thread}" defer="eager" expect="doc" />
+    </Viewport>`;
+
+      return `<Shell dir="col" w="grow" h="grow" theme="${currentTheme}">
+  <Param name="folder" value="${xmlEsc(folder)}" url="path" history="push" />
+  <Param name="thread" value="${xmlEsc(thread)}" url="query" history="push" />
+  <Param name="search_open" value="false" />
+  <Param name="compose_open" value="false" />
+  <Row h="fixed(46)" pad="0 3" gap="2" align="center" bg="surface-raised" border_b="subtle">
+    <Text weight="bold" size="md">Mail</Text>
+    <Input id="q" w="grow(1)" placeholder="Search messages..."
+           on:focus="set(search_open = true)"
+           trigger="input delay:120ms" concurrency="latest"
+           get="/mail/search?q={q}" target="#results" swap="replace" />
+    <Button id="btn-compose" variant="primary" label="New" action="open(#compose_modal)" />
+  </Row>
+  <Popover id="search_popover" open="{search_open}" anchor="q" align="bottom-start" w="match-anchor" dismiss="light">
+    <Scroll id="results" h="fit(0..280)" arrow_nav="vertical"
+            on:pick="set(thread = event.id); set(search_open = false)">
+      ${backend.searchFragment('')}
+    </Scroll>
+  </Popover>
+  <Popover id="compose_modal" open="{compose_open}" anchor="btn-compose" align="bottom-end" w="fixed(320)" dismiss="light">
+    <Col pad="2" gap="2">
+      <Row w="grow" align="center">
+        <Text weight="bold" size="md">New Message</Text>
+        <Spacer w="grow(1)" />
+        <Button variant="ghost" label="Close" action="close(#compose_modal)" />
+      </Row>
+      <Divider />
+      <Col gap="1">
+        <Text size="xs" color="text-dim">TO</Text>
+        <Input id="compose_to" w="grow" placeholder="team@lexview.dev" value="core-eng@lexview.dev" />
+      </Col>
+      <Col gap="1">
+        <Text size="xs" color="text-dim">SUBJECT</Text>
+        <Input id="compose_subject" w="grow" placeholder="Subject..." value="Mobile Mail Check" />
+      </Col>
+      <Row w="grow" pad="2 0 0 0" gap="2" align="center">
+        <Spacer w="grow(1)" />
+        <Button variant="primary" label="Send" action="send_compose" />
+      </Row>
+    </Col>
+  </Popover>
+  <Row w="grow" h="grow(1)">
+    ${mountXml}
+  </Row>
+</Shell>`;
+    }
+
     function buildSearchFragment(query) {
       const q = (query || '').trim().toLowerCase();
       const hits = [];
@@ -963,8 +1037,10 @@ def build_index_html() -> str:
       document.querySelectorAll('#mode-seg button').forEach((b) => b.classList.toggle('active', b.dataset.mode === currentMode));
       document.querySelectorAll('#theme-seg button').forEach((b) => b.classList.toggle('active', b.dataset.theme === currentTheme));
       document.querySelectorAll('#mobile-pane-seg button').forEach((b) => b.classList.toggle('active', b.dataset.pane === mobilePane));
+      document.querySelectorAll('#mobile-mail-pane-seg button').forEach((b) => b.classList.toggle('active', b.dataset.pane === mobileMailPane));
       document.querySelectorAll('#pg-mode-seg button').forEach((b) => b.classList.toggle('active', b.dataset.pg === pgKind));
       document.body.classList.toggle('mobile-site', currentMode === 'site' && isMobile());
+      document.body.classList.toggle('mobile-mail', currentMode === 'mail' && isMobile());
       workspaceEl.classList.toggle('playground-open', currentMode === 'playground');
       sourceBtn.classList.toggle('active', sourceOpen);
       sourceDrawer.classList.toggle('open', sourceOpen);
@@ -1072,19 +1148,8 @@ def build_index_html() -> str:
         return;
       }
       if (mode === 'mail') {
-        const [shell, folders, threads, msg402] = await Promise.all([
-          backend.fetchStatic('./demos/mail.lexsh'),
-          backend.getStream('/mail/folders', { expect: 'shell' }),
-          backend.getStream('/mail/inbox/threads', { expect: 'shell' }),
-          backend.getStream('/mail/messages/msg-402', { expect: 'doc' }),
-        ]);
-        activeShellSrc = shell;
-        activeRoute = '/demos/mail.lexsh';
-        document.title = 'Mail Workspace Demo — LexView';
-        host.loadShell(shell);
-        if (folders?.ok) host.mountStream('/mail/folders', 1, folders.body);
-        if (threads?.ok) host.mountStream('/mail/inbox/threads', 1, threads.body);
-        if (msg402?.ok) host.mountStream('/mail/messages/msg-402', 2, msg402.body);
+        await loadMailMode(push);
+        return;
       } else if (mode === 'cap') {
         const capSrc = await backend.fetchStatic('./demos/cap-theorem.lexd');
         activeDocSrc = capSrc;
@@ -1097,6 +1162,35 @@ def build_index_html() -> str:
         if (push) pushUrl(false);
         return;
       }
+      host.setTheme(currentTheme);
+      host.setRtl(currentRtl);
+      host.setReaderScale(currentScale);
+      if (push) pushUrl(false);
+      host.render();
+      refreshInspector();
+    }
+
+    async function loadMailMode(push = false) {
+      currentMode = 'mail';
+      syncControls();
+      const mobile = isMobile();
+      const [shell, folders, threads, activeMsg] = await Promise.all([
+        mobile
+          ? Promise.resolve(buildMobileMailShell(mobileMailPane, activeFolder, activeThread))
+          : backend.fetchStatic('./demos/mail.lexsh'),
+        backend.getStream('/mail/folders', { expect: 'shell' }),
+        backend.getStream(`/mail/${activeFolder}/threads`, { expect: 'shell' }),
+        backend.getStream(`/mail/messages/${activeThread}`, { expect: 'doc' }),
+      ]);
+      activeShellSrc = shell;
+      activeRoute = mobile ? `/demos/mail.lexsh?pane=${mobileMailPane}` : '/demos/mail.lexsh';
+      document.title = 'Mail Workspace Demo — LexView';
+      host.loadShell(shell);
+      host.setParam('folder', activeFolder);
+      host.setParam('thread', activeThread);
+      if (folders?.ok) host.mountStream('/mail/folders', 1, folders.body);
+      if (threads?.ok) host.mountStream(`/mail/${activeFolder}/threads`, 1, threads.body);
+      if (activeMsg?.ok) host.mountStream(`/mail/messages/${activeThread}`, 2, activeMsg.body);
       host.setTheme(currentTheme);
       host.setRtl(currentRtl);
       host.setReaderScale(currentScale);
@@ -1128,7 +1222,9 @@ def build_index_html() -> str:
         if (ev.a === 'page' && currentMode === 'site') {
           await navigateToPage(ev.b, true);
         } else if (ev.a === 'folder' && currentMode === 'mail') {
+          activeFolder = ev.b;
           const first = backend.firstThreadForFolder(ev.b);
+          activeThread = first;
           host.setParam('thread', first);
           const [tS, mS] = await Promise.all([
             backend.getStream(`/mail/${ev.b}/threads`, { expect: 'shell' }),
@@ -1136,10 +1232,21 @@ def build_index_html() -> str:
           ]);
           if (tS?.ok) host.mountStream(`/mail/${ev.b}/threads`, 1, tS.body);
           if (mS?.ok) host.mountStream(`/mail/messages/${first}`, 2, mS.body);
+          if (isMobile()) {
+            mobileMailPane = 'threads';
+            await loadMailMode(false);
+            return;
+          }
           host.render();
         } else if (ev.a === 'thread' && currentMode === 'mail') {
+          activeThread = ev.b;
           const mS = await backend.getStream(`/mail/messages/${ev.b}`, { expect: 'doc' });
           if (mS?.ok) host.mountStream(`/mail/messages/${ev.b}`, 2, mS.body);
+          if (isMobile()) {
+            mobileMailPane = 'reader';
+            await loadMailMode(false);
+            return;
+          }
           host.render();
         }
       } else if (ev.kind === 2) { // EVT_FETCH_STREAM
@@ -1158,6 +1265,8 @@ def build_index_html() -> str:
         }
       } else if (ev.kind === 6 && currentMode === 'mail') { // EVT_COMPOSE_SEND
         const newId = backend.addSentMessage(ev.a, ev.b);
+        activeFolder = 'sent';
+        activeThread = newId;
         host.setParam('folder', 'sent');
         host.setParam('thread', newId);
         const [tS, mS] = await Promise.all([
@@ -1166,6 +1275,11 @@ def build_index_html() -> str:
         ]);
         if (tS?.ok) host.mountStream('/mail/sent/threads', 1, tS.body);
         if (mS?.ok) host.mountStream(`/mail/messages/${newId}`, 2, mS.body);
+        if (isMobile()) {
+          mobileMailPane = 'reader';
+          await loadMailMode(false);
+          return;
+        }
         host.render();
       } else if (ev.kind === 7) { // EVT_LINK_CLICK
         const href = ev.a || '';
@@ -1258,6 +1372,13 @@ def build_index_html() -> str:
         loadSiteMode(false);
       });
     });
+    document.querySelectorAll('#mobile-mail-pane-seg button').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (btn.dataset.pane === mobileMailPane) return;
+        mobileMailPane = btn.dataset.pane;
+        loadMailMode(false);
+      });
+    });
     rtlBtn.addEventListener('click', () => {
       currentRtl = !currentRtl;
       syncControls();
@@ -1307,12 +1428,13 @@ def build_index_html() -> str:
 
     window.addEventListener('resize', () => {
       const nowMobile = isMobile();
-      if (currentMode === 'site' && nowMobile !== lastIsMobile) {
+      if (nowMobile !== lastIsMobile) {
         lastIsMobile = nowMobile;
-        loadSiteMode(false);
-      } else {
-        host.render();
+        if (currentMode === 'site') { loadSiteMode(false); return; }
+        if (currentMode === 'mail') { loadMailMode(false); return; }
+        syncControls();
       }
+      host.render();
     });
 
     window.addEventListener('popstate', () => {
