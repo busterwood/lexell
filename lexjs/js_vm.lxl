@@ -312,7 +312,10 @@ pub type JsRegex = record {
     pub global: bool
     pub ignoreCase: bool
     pub multiline: bool
-    pub re: regex.Regex
+    pub dfaIdx: int
+    pub numGroups: int
+    pub patVal: js_val.JsVal
+    pub flagsVal: js_val.JsVal
     pub useBacktrack: bool
     pub bt: js_regex_bt.BtRegex
     pub fast: js_regex_jit.CompiledReFast
@@ -338,8 +341,10 @@ pub type Vm = record {
     pub ics: js_bc.IcArena
     pub functions: []js_bc.FunctionHeader
     pub regexes: []JsRegex
+    pub regexDfas: []regex.Regex
     pub regexSearchers: []regex.Searcher
     pub regexCache: FastMap[str, int]
+    pub regexPackedCache: FastMap[u64, int]
     pub reJit: js_regex_jit.RegexJitArena
     pub arrayBuffers: []JsArrayBuf
     pub evalCache: FastMap[str, u32]
@@ -347,6 +352,8 @@ pub type Vm = record {
     pub forInCacheShape: u32
     pub forInCacheKeys: []js_val.JsVal
     pub asciiSyms: []u32
+    pub istrSymKeys: []u64
+    pub istrSymVals: []u32
     pub vmStack: ptr
     pub vmStackAddr: int
 
@@ -378,6 +385,7 @@ pub type Vm = record {
     // Exception & diagnostics state
     pub hasException: bool
     pub hasAccessors: bool
+    pub accessorSyms: []u64
     pub excVal: js_val.JsVal
     pub logs: []str
     pub quietPrint: bool
@@ -388,6 +396,8 @@ pub type Vm = record {
     pub jitTrampolinePtr: ptr
     pub jitFnTablePtr: ptr
     pub tier1Hook: fn(mut &Vm, int, int, int, bool): js_val.JsVal
+    pub osrHook: fn(mut &Vm, int, int, int, js_val.JsVal): js_val.JsVal
+    pub hasOsrHook: bool
     pub icHits: int
     pub icMisses: int
     pub hasLastDate: bool
@@ -482,8 +492,10 @@ pub fn newVm(): Vm {
         ics: ics,
         functions: withCapacity(64),
         regexes: withCapacity(32),
-        regexSearchers: withCapacity(32),
+        regexDfas: withCapacity(16),
+        regexSearchers: withCapacity(16),
         regexCache: newFastMap(),
+        regexPackedCache: newFastMap(),
         reJit: js_regex_jit.makeDummyArena(),
         arrayBuffers: withCapacity(16),
         evalCache: newFastMap(),
@@ -491,6 +503,8 @@ pub fn newVm(): Vm {
         forInCacheShape: js_val.NO_SHAPE,
         forInCacheKeys: [],
         asciiSyms: array(256, js_val.NO_SYM),
+        istrSymKeys: array(4096, u64(0)),
+        istrSymVals: array(4096, js_val.NO_SYM),
         vmStack: stk,
         vmStackAddr: stkAddr,
         symPrototype: symPrototype,
@@ -518,6 +532,7 @@ pub fn newVm(): Vm {
         reMatchBagSchema: reMatchBagSchema,
         hasException: false,
         hasAccessors: false,
+        accessorSyms: [],
         excVal: js_val.JS_UNDEF,
         logs: [],
         quietPrint: false,
@@ -526,6 +541,8 @@ pub fn newVm(): Vm {
         jitTrampolinePtr: nullPtr(),
         jitFnTablePtr: nullPtr(),
         tier1Hook: dummyTier1Hook,
+        osrHook: dummyOsrHook,
+        hasOsrHook: false,
         icHits: 0,
         icMisses: 0,
         hasLastDate: false,
@@ -759,6 +776,7 @@ pub fn newVm(): Vm {
     vm.h.writeU32(js_cage.CAGE_ARR_PROTO_DIRTY_OFF, u32(0))
     vm.h.arrayProtoIsClean = true
     vm.h.writeU32(js_cage.CAGE_NUM_PROTO_DIRTY_OFF, u32(0))
+    vm.h.writeU32(js_cage.CAGE_DATE_PROTO_DIRTY_OFF, u32(0))
     vm.h.writeU32(js_cage.CAGE_FORIN_SHAPE_OFF, js_val.NO_SHAPE)
     for ch in 0..256 {
         vm.h.writeU32(js_cage.CAGE_ASCII_SYM_OFF + u32(ch * 4), js_val.NO_SYM)
@@ -977,15 +995,57 @@ pub fn (vm: mut &Vm) opEqLoose(a: js_val.JsVal, b: js_val.JsVal): bool {
     return false
 }
 
+fn cmpInlineStrs(a: js_val.JsVal, b: js_val.JsVal): int {
+    let la = js_val.inlineStrLen(a)
+    let lb = js_val.inlineStrLen(b)
+    let mn = if la < lb { la } else { lb }
+    for i in 0..mn {
+        let ba = int(js_val.inlineStrByte(a, i))
+        let bb = int(js_val.inlineStrByte(b, i))
+        if ba != bb { return if ba < bb { -1 } else { 1 } }
+    }
+    if la < lb { return -1 }
+    if la > lb { return 1 }
+    return 0
+}
+
+fn cmpByteSlices(a: &[byte], b: &[byte]): int {
+    let la = len(a); let lb = len(b)
+    let mn = if la < lb { la } else { lb }
+    for i in 0..mn {
+        if a[i] != b[i] { return if a[i] < b[i] { -1 } else { 1 } }
+    }
+    if la < lb { return -1 }
+    if la > lb { return 1 }
+    return 0
+}
+
+fn (vm: mut &Vm) cmpStrVals(a: js_val.JsVal, b: js_val.JsVal): int {
+    if a == b { return 0 }
+    if js_val.isInlineStr(a) && js_val.isInlineStr(b) { return cmpInlineStrs(a, b) }
+    if js_val.isHeapStr(a) && js_val.isHeapStr(b) {
+        vm.h.flattenStr(a)
+        vm.h.flattenStr(b)
+        let ia = int(js_val.hstrId(a))
+        let ib = int(js_val.hstrId(b))
+        let sa: &str = if js_val.hstrIsHeap(a) { &vm.h.heapStrs[ia].text } else { &vm.h.symNames[ia] }
+        let sb: &str = if js_val.hstrIsHeap(b) { &vm.h.heapStrs[ib].text } else { &vm.h.symNames[ib] }
+        return cmpByteSlices(strBytes(sa), strBytes(sb))
+    }
+    let la = vm.h.strToLex(a)
+    let lb = vm.h.strToLex(b)
+    return cmpByteSlices(strBytes(&la), strBytes(&lb))
+}
+
 pub fn (vm: mut &Vm) opLt(a: js_val.JsVal, b: js_val.JsVal): bool {
     if js_val.isInt(a) && js_val.isInt(b) { return js_val.asInt(a) < js_val.asInt(b) }
-    if js_val.isStr(a) && js_val.isStr(b) { return vm.h.strToLex(a) < vm.h.strToLex(b) }
+    if js_val.isStr(a) && js_val.isStr(b) { return vm.cmpStrVals(a, b) < 0 }
     return vm.toNumber(a) < vm.toNumber(b)
 }
 
 pub fn (vm: mut &Vm) opLe(a: js_val.JsVal, b: js_val.JsVal): bool {
     if js_val.isInt(a) && js_val.isInt(b) { return js_val.asInt(a) <= js_val.asInt(b) }
-    if js_val.isStr(a) && js_val.isStr(b) { return vm.h.strToLex(a) <= vm.h.strToLex(b) }
+    if js_val.isStr(a) && js_val.isStr(b) { return vm.cmpStrVals(a, b) <= 0 }
     return vm.toNumber(a) <= vm.toNumber(b)
 }
 
@@ -1025,7 +1085,7 @@ pub fn (vm: mut &Vm) opIn(keyVal: js_val.JsVal, objVal: js_val.JsVal): bool {
                 if depth == 0 {
                     let sl = vm.schemaSlot(sid, sym)
                     if sl >= 0 { vm.h.putMegaPropOwn(sid, sym, sl) }
-                } else if csid >= js_cage.FIRST_USER_SCHEMA && !vm.hasAccessors {
+                } else if csid >= js_cage.FIRST_USER_SCHEMA && !vm.hasAccessorForSym(sym) {
                     let hSlot = vm.schemaSlot(csid, sym)
                     if hSlot >= 0 { vm.h.putMegaPropProto(sid, sym, cur, hSlot) }
                 }
@@ -1035,10 +1095,24 @@ pub fn (vm: mut &Vm) opIn(keyVal: js_val.JsVal, objVal: js_val.JsVal): bool {
         cur = vm.h.objProtoOff(cur)
         depth += 1
     }
-    if sid >= js_cage.FIRST_USER_SCHEMA && !vm.hasAccessors {
+    if sid >= js_cage.FIRST_USER_SCHEMA && !vm.hasAccessorForSym(sym) {
         vm.h.putMegaPropMissing(sid, sym)
     }
     return false
+}
+
+pub fn (vm: mut &Vm) markAccessorSym(sym: js_val.SymId) {
+    vm.hasAccessors = true
+    let wi = int(sym) >> 6
+    while len(vm.accessorSyms) <= wi { append(mut &vm.accessorSyms, u64(0)) }
+    vm.accessorSyms[wi] |= u64(1) << (int(sym) & 63)
+}
+
+pub fn (vm: &Vm) hasAccessorForSym(sym: js_val.SymId): bool {
+    if !vm.hasAccessors { return false }
+    let wi = int(sym) >> 6
+    if wi >= len(vm.accessorSyms) { return false }
+    return (vm.accessorSyms[wi] & (u64(1) << (int(sym) & 63))) != u64(0)
 }
 
 pub fn (vm: mut &Vm) opInstanceof(objVal: js_val.JsVal, ctorVal: js_val.JsVal): bool {
@@ -1600,14 +1674,20 @@ pub fn (vm: mut &Vm) icStoreProp(objVal: js_val.JsVal, icBase: int, icIdx: int, 
 
     vm.icMisses += 1
     let sym = vm.ics.getKeySym(icBase, icIdx)
-    if vm.hasAccessors && js_val.isAccessor(vm.h.getProp(objOff, sym)) {
+    var slotIdx = -1
+    if (sid >= js_cage.FIRST_USER_SCHEMA || sid == js_cage.SCHEMA_EMPTY) && !vm.hasAccessorForSym(sym) {
+        slotIdx = vm.h.setPropRetSlot(objOff, sym, val)
+    } else {
+        if vm.hasAccessorForSym(sym) && js_val.isAccessor(vm.h.getProp(objOff, sym)) {
+            vm.setPropSlow(objVal, sym, val)
+            return
+        }
         vm.setPropSlow(objVal, sym, val)
-        return
+        let afterSid0 = vm.h.cellShape(objOff)
+        if afterSid0 >= js_cage.FIRST_USER_SCHEMA { slotIdx = vm.schemaSlot(afterSid0, sym) }
     }
-    vm.setPropSlow(objVal, sym, val)
     let afterSid = vm.h.cellShape(objOff)
     if afterSid >= js_cage.FIRST_USER_SCHEMA {
-        let slotIdx = vm.schemaSlot(afterSid, sym)
         if slotIdx >= 0 {
             if afterSid == sid {
                 if st < 8 && (st == 0 || fl == js_bc.IC_FLAG_OWN) {
@@ -1622,7 +1702,7 @@ pub fn (vm: mut &Vm) icStoreProp(objVal: js_val.JsVal, icBase: int, icIdx: int, 
                 }
                 vm.h.putMegaPropOwn(sid, sym, slotIdx)
             } else {
-                if slotIdx < 7 { vm.h.putMegaTrans(sid, sym, afterSid, slotIdx) }
+                if !vm.hasAccessorForSym(sym) { vm.h.putMegaTrans(sid, sym, afterSid, slotIdx) }
                 if st == 0 && slotIdx < vm.h.cellInlineCap(objOff) {
                     vm.ics.setShape(icBase, icIdx, 0, sid)
                     vm.ics.setSlot(icBase, icIdx, 0, u16(slotIdx))
@@ -1707,17 +1787,29 @@ fn parseArrayIndexStr(s: &str): int {
     return v
 }
 
-fn (vm: mut &Vm) symForKeyVal(keyVal: js_val.JsVal): u32 {
-    if js_val.isInlineStr(keyVal) && js_val.inlineStrLen(keyVal) == 1 {
-        let ch = int(js_val.inlineStrByte(keyVal, 0))
-        var sym = vm.asciiSyms[ch]
-        if sym == js_val.NO_SYM {
-            let bs = [byte(ch)]
-            let s = strFromBytes(&bs)
-            sym = vm.h.internSym(&s)
-            vm.asciiSyms[ch] = sym
-            vm.h.writeU32(js_cage.CAGE_ASCII_SYM_OFF + u32(ch * 4), sym)
+pub fn (vm: mut &Vm) symForKeyVal(keyVal: js_val.JsVal): u32 {
+    if js_val.isInlineStr(keyVal) {
+        if js_val.inlineStrLen(keyVal) == 1 {
+            let ch = int(js_val.inlineStrByte(keyVal, 0))
+            var sym = vm.asciiSyms[ch]
+            if sym == js_val.NO_SYM {
+                let bs = [byte(ch)]
+                let s = strFromBytes(&bs)
+                sym = vm.h.internSym(&s)
+                vm.asciiSyms[ch] = sym
+                vm.h.writeU32(js_cage.CAGE_ASCII_SYM_OFF + u32(ch * 4), sym)
+            }
+            return sym
         }
+        // Wave 37c: 4096-entry direct-mapped cache for 0..6B inline string keys (zero malloc/SecureMap!)
+        let slot = int((keyVal ^ (keyVal >> 11) ^ (keyVal >> 23)) & u64(4095))
+        if vm.istrSymKeys[slot] == keyVal {
+            return vm.istrSymVals[slot]
+        }
+        let ks = js_val.inlineStrToStr(keyVal)
+        let sym = vm.h.internSym(&ks)
+        vm.istrSymKeys[slot] = keyVal
+        vm.istrSymVals[slot] = sym
         return sym
     }
     if js_val.isObj(keyVal) && vm.h.cellShape(js_val.asObjOff(keyVal)) == js_cage.SCHEMA_SYMBOL {
@@ -1763,7 +1855,7 @@ pub fn (vm: mut &Vm) loadElem(objVal: js_val.JsVal, keyVal: js_val.JsVal): js_va
                 vm.h.putMegaPropOwn(sid, sym, sl)
                 return v
             }
-        } else if !vm.hasAccessors {
+        } else if !vm.hasAccessorForSym(sym) {
             let v = vm.getPropSlow(objVal, sym)
             if v == js_val.JS_UNDEF { vm.h.putMegaPropMissing(sid, sym) }
             return v
@@ -1841,6 +1933,32 @@ fn (vm: mut &Vm) natRegExpTest(thisVal: js_val.JsVal, winBase: int, argc: int): 
     let isGlobal = vm.regexes[idx].global
     let inputVal = if argc >= 1 { vm.toStringVal(vm.stkGet(winBase + 1)) } else { vm.h.newStrInterned("undefined") }
     let ascii = vm.h.ensureFlatAscii(inputVal)
+    // Wave 37a: Fast native x86-64 RegExp JIT / RE_FAST path for RegExp.prototype.test()!
+    if ascii && !isNull(vm.reJit.codeBuf) {
+        var bufPtr = nullPtr(); var bufOff = 0; var strPtr = 0; var sLen = 0
+        if vm.getAsciiPtrLen(inputVal, mut &bufPtr, mut &bufOff, mut &strPtr, mut &sLen) {
+            var startByte = 0
+            if isGlobal {
+                let li = int(vm.toInt32(vm.h.readInlineProp(reOff, 1)))
+                if li < 0 || li > sLen {
+                    vm.h.writeInlineProp(reOff, 1, js_val.valInt(i32(0)))
+                    return js_val.JS_FALSE
+                }
+                startByte = li
+            }
+            var adjStart = startByte
+            let fRes = vm.execRegexFastAscii(idx, bufPtr, bufOff, strPtr, sLen, mut &adjStart)
+            if fRes == 0 {
+                if isGlobal { vm.h.writeInlineProp(reOff, 1, js_val.valInt(i32(0))) }
+                return js_val.JS_FALSE
+            }
+            if fRes == 1 {
+                if isGlobal { vm.h.writeInlineProp(reOff, 1, js_val.valInt(i32(vm.reJit.capGet(1)))) }
+                return js_val.JS_TRUE
+            }
+        }
+    }
+    let dfaIdx = vm.ensureRegexDfa(idx)
     if ascii && js_val.isHeapStr(inputVal) {
         let hid = int(js_val.hstrId(inputVal))
         let sLen = if js_val.hstrIsHeap(inputVal) { len(vm.h.heapStrs[hid].text) } else { len(vm.h.symNames[hid]) }
@@ -1857,15 +1975,15 @@ fn (vm: mut &Vm) natRegExpTest(thisVal: js_val.JsVal, winBase: int, argc: int): 
         var endPos = 0
         if true {
             let uText: &str = if js_val.hstrIsHeap(inputVal) { &vm.h.heapStrs[hid].text } else { &vm.h.symNames[hid] }
-            if vm.regexes[idx].useBacktrack {
+            if dfaIdx < 0 {
                 match js_regex_bt.btExec(&vm.regexes[idx].bt, uText, startByte) {
                     Some(caps) { matched = true; endPos = caps[1] }
                     None {}
                 }
             } else if !isGlobal {
-                matched = vm.regexes[idx].re.matchEndWith(mut &vm.regexSearchers[idx], uText, 0) >= 0
+                matched = vm.regexDfas[dfaIdx].matchEndWith(mut &vm.regexSearchers[dfaIdx], uText, 0) >= 0
             } else {
-                match vm.regexes[idx].re.findWith(mut &vm.regexSearchers[idx], uText, startByte) {
+                match vm.regexDfas[dfaIdx].findWith(mut &vm.regexSearchers[dfaIdx], uText, startByte) {
                     Some(sp) { matched = true; endPos = sp.end }
                     None {}
                 }
@@ -1889,7 +2007,7 @@ fn (vm: mut &Vm) natRegExpTest(thisVal: js_val.JsVal, winBase: int, argc: int): 
         }
         startByte = if ascii { li } else { latin1ToUtf8Pos(&s, li) }
     }
-    if vm.regexes[idx].useBacktrack {
+    if dfaIdx < 0 {
         match js_regex_bt.btExec(&vm.regexes[idx].bt, uText, startByte) {
             Some(caps) {
                 if isGlobal {
@@ -1905,10 +2023,10 @@ fn (vm: mut &Vm) natRegExpTest(thisVal: js_val.JsVal, winBase: int, argc: int): 
         }
     }
     if !isGlobal {
-        let endPos = vm.regexes[idx].re.matchEndWith(mut &vm.regexSearchers[idx], uText, 0)
+        let endPos = vm.regexDfas[dfaIdx].matchEndWith(mut &vm.regexSearchers[dfaIdx], uText, 0)
         return if endPos >= 0 { js_val.JS_TRUE } else { js_val.JS_FALSE }
     }
-    match vm.regexes[idx].re.findWith(mut &vm.regexSearchers[idx], uText, startByte) {
+    match vm.regexDfas[dfaIdx].findWith(mut &vm.regexSearchers[dfaIdx], uText, startByte) {
         Some(sp) {
             let endChar = if ascii { sp.end } else { utf8ByteToLatin1Pos(uText, sp.end) }
             vm.h.writeInlineProp(reOff, 1, js_val.valInt(i32(endChar)))
@@ -1940,6 +2058,20 @@ fn (vm: mut &Vm) natDateGetter(natId: u32, thisVal: js_val.JsVal): js_val.JsVal 
         vm.hasLastDate = true
     }
     let dp = vm.lastDateParts
+    if !isNull(vm.jitFnTablePtr) {
+        // Populate shared 80B JIT DateCache at fnTableAddr + FN_TABLE_BYTES - 128 (u64 idx 131056..131065)
+        let dcBase = 131056
+        js_cage.pokeU64(vm.jitFnTablePtr, dcBase + 0, mv)
+        js_cage.pokeU64(vm.jitFnTablePtr, dcBase + 1, js_val.valInt(i32(dp.year)))
+        js_cage.pokeU64(vm.jitFnTablePtr, dcBase + 2, js_val.valInt(i32(dp.year - 1900)))
+        js_cage.pokeU64(vm.jitFnTablePtr, dcBase + 3, js_val.valInt(i32(dp.month - 1)))
+        js_cage.pokeU64(vm.jitFnTablePtr, dcBase + 4, js_val.valInt(i32(dp.day)))
+        js_cage.pokeU64(vm.jitFnTablePtr, dcBase + 5, js_val.valInt(i32(dp.weekday)))
+        js_cage.pokeU64(vm.jitFnTablePtr, dcBase + 6, js_val.valInt(i32(dp.hour)))
+        js_cage.pokeU64(vm.jitFnTablePtr, dcBase + 7, js_val.valInt(i32(dp.minute)))
+        js_cage.pokeU64(vm.jitFnTablePtr, dcBase + 8, js_val.valInt(i32(dp.second)))
+        js_cage.pokeU64(vm.jitFnTablePtr, dcBase + 9, js_val.valInt(i32(dp.ms)))
+    }
     if natId == NAT_DATE_GET_FULL_YEAR { return js_val.valInt(i32(dp.year)) }
     if natId == NAT_DATE_GET_YEAR { return js_val.valInt(i32(dp.year - 1900)) }
     if natId == NAT_DATE_GET_MONTH { return js_val.valInt(i32(dp.month - 1)) }
@@ -2249,7 +2381,119 @@ fn (vm: mut &Vm) natStrReplace(thisVal: js_val.JsVal, winBase: int, argc: int): 
                 }
             }
         }
-        let needGroups = vm.regexes[idx].re.numGroups() > 0 && (replIsFn || replHasDollar)
+        // Wave 37a: Fast native x86-64 RegExp JIT path for replace(re, callbackFn)!
+        if ascii && replIsFn && !isNull(vm.reJit.codeBuf) {
+            if fk == js_regex_jit.RE_FAST_LIT || fk == js_regex_jit.RE_FAST_ANCHORED_LIT ||
+               vm.regexes[idx].fast.jitCodeAddr != 0 {
+                var bufPtrF = nullPtr(); var bufOffF = 0; var strPtrF = 0; var sLenF = 0
+                if vm.getAsciiPtrLen(thisStrVal, mut &bufPtrF, mut &bufOffF, mut &strPtrF, mut &sLenF) {
+                    let nGroupsF = 1 + vm.regexes[idx].fast.numGroups
+                    let stride = nGroupsF * 2
+                    var posF = 0
+                    var fallbackF = false
+                    var spansF: []int = withCapacity(64)
+                    while posF <= sLenF {
+                        var adjPosF = posF
+                        let fRes = vm.execRegexFastAscii(idx, bufPtrF, bufOffF, strPtrF, sLenF, mut &adjPosF)
+                        if fRes < 0 { fallbackF = true; break }
+                        if fRes == 0 { break }
+                        let ms = vm.reJit.capGet(0)
+                        let me = vm.reJit.capGet(1)
+                        append(mut &spansF, ms)
+                        append(mut &spansF, me)
+                        for g in 1..nGroupsF {
+                            append(mut &spansF, vm.reJit.capGet(g * 2))
+                            append(mut &spansF, vm.reJit.capGet(g * 2 + 1))
+                        }
+                        if !isGlobal { break }
+                        if me == ms {
+                            if me < sLenF { posF = me + 1 } else { break }
+                        } else {
+                            posF = me
+                        }
+                    }
+                    if !fallbackF {
+                        if isGlobal { vm.h.writeInlineProp(reOff, 1, js_val.valInt(i32(0))) }
+                        let nMatches = len(spansF) / stride
+                        if nMatches == 0 { return thisStrVal }
+                        var outF: []byte = withCapacity(sLenF + 32)
+                        var lastEndF = 0
+                        let subBaseF = winBase + argc + 5
+                        let fnArgcF = nGroupsF + 2
+                        let isHstr = js_val.isHeapStr(thisStrVal)
+                        let isHeapH = if isHstr { js_val.hstrIsHeap(thisStrVal) } else { false }
+                        let hidF = if isHstr { int(js_val.hstrId(thisStrVal)) } else { 0 }
+                        var inlineSrcOwned = ""
+                        if !isHstr { inlineSrcOwned = vm.h.strToLex(thisStrVal) }
+                        for mi in 0..nMatches {
+                            let baseI = mi * stride
+                            let ms = spansF[baseI]
+                            let me = spansF[baseI + 1]
+                            if ms > lastEndF {
+                                if isHstr {
+                                    let sRef: &str = if isHeapH { &vm.h.heapStrs[hidF].text } else { &vm.h.symNames[hidF] }
+                                    let sb = strBytes(sRef)
+                                    for bi in lastEndF..ms { append(mut &outF, sb[bi]) }
+                                } else {
+                                    let sb = strBytes(&inlineSrcOwned)
+                                    for bi in lastEndF..ms { append(mut &outF, sb[bi]) }
+                                }
+                            }
+                            let matchVal = vm.h.strSliceVal(thisStrVal, ms, me)
+                            let curRepl = vm.stkGet(winBase + 2)
+                            vm.stkSet(subBaseF - 3, curRepl)
+                            vm.stkSet(subBaseF, js_val.JS_UNDEF)
+                            vm.stkSet(subBaseF + 1, matchVal)
+                            for g in 1..nGroupsF {
+                                let gs = spansF[baseI + g * 2]
+                                let ge = spansF[baseI + g * 2 + 1]
+                                if gs >= 0 && ge >= gs {
+                                    vm.stkSet(subBaseF + 1 + g, vm.h.strSliceVal(thisStrVal, gs, ge))
+                                } else {
+                                    vm.stkSet(subBaseF + 1 + g, js_val.JS_UNDEF)
+                                }
+                            }
+                            vm.stkSet(subBaseF + 1 + nGroupsF, js_val.valInt(i32(ms)))
+                            vm.stkSet(subBaseF + 2 + nGroupsF, thisStrVal)
+                            vm.setLiveTop(subBaseF + fnArgcF + 8)
+                            var rv = js_val.JS_UNDEF
+                            if js_val.isObj(curRepl) && vm.h.cellShape(js_val.asObjOff(curRepl)) == js_cage.SCHEMA_CLOSURE {
+                                let cFnId = int(vm.h.cellAuxRaw(js_val.asObjOff(curRepl)))
+                                if vm.functions[cFnId].tier1Compiled && !vm.functions[cFnId].isGenerator && !vm.functions[cFnId].isAsync {
+                                    let cArity = int(vm.functions[cFnId].arity)
+                                    vm.stkSet(subBaseF - 2, js_val.valInt(i32(fnArgcF)))
+                                    vm.stkSet(subBaseF - 1, js_val.JS_UNDEF)
+                                    for ak in fnArgcF..cArity { vm.stkSet(subBaseF + 1 + ak, js_val.JS_UNDEF) }
+                                    let hookF = vm.tier1Hook
+                                    rv = hookF(vm, cFnId, subBaseF, fnArgcF, false)
+                                } else {
+                                    rv = vm.invokeVal(curRepl, subBaseF, fnArgcF, false)
+                                }
+                            } else {
+                                rv = vm.invokeVal(curRepl, subBaseF, fnArgcF, false)
+                            }
+                            if vm.hasException { return js_val.JS_UNDEF }
+                            vm.appendJsStrVal(mut &outF, rv)
+                            lastEndF = me
+                        }
+                        if lastEndF < sLenF {
+                            if isHstr {
+                                let sRef: &str = if isHeapH { &vm.h.heapStrs[hidF].text } else { &vm.h.symNames[hidF] }
+                                let sb = strBytes(sRef)
+                                for bi in lastEndF..sLenF { append(mut &outF, sb[bi]) }
+                            } else {
+                                let sb = strBytes(&inlineSrcOwned)
+                                for bi in lastEndF..sLenF { append(mut &outF, sb[bi]) }
+                            }
+                        }
+                        let resStrF = strFromBytes(&outF)
+                        return vm.h.newStr(&resStrF)
+                    }
+                }
+            }
+        }
+        let dfaIdx = vm.ensureRegexDfa(idx)
+        let needGroups = vm.regexes[idx].numGroups > 0 && (replIsFn || replHasDollar)
         let s = vm.h.strToLex(thisStrVal)
         var uOwned = ""
         if !ascii { uOwned = latin1ToUtf8(&s) }
@@ -2258,17 +2502,23 @@ fn (vm: mut &Vm) natStrReplace(thisVal: js_val.JsVal, winBase: int, argc: int): 
         var pos = 0
         var lastEnd = 0
         if replIsFn {
-            var srch = vm.regexes[idx].re.searcher()
+            var srchOpt: []regex.Searcher = []
+            if dfaIdx >= 0 { append(mut &srchOpt, vm.regexDfas[dfaIdx].searcher()) }
             let subBase = winBase + argc + 5
             while pos <= len(uText) {
                 var ms = -1; var me = -1
                 var sm: []int = []
-                if needGroups {
-                    if !vm.regexes[idx].re.submatchIndexWith(mut &srch, uText, pos) { break }
-                    sm = srch.submatch().clone()
+                if dfaIdx < 0 {
+                    match js_regex_bt.btExec(&vm.regexes[idx].bt, uText, pos) {
+                        Some(caps) { ms = caps[0]; me = caps[1]; sm = caps }
+                        None { break }
+                    }
+                } else if needGroups {
+                    if !vm.regexDfas[dfaIdx].submatchIndexWith(mut &srchOpt[0], uText, pos) { break }
+                    sm = srchOpt[0].submatch().clone()
                     ms = sm[0]; me = sm[1]
                 } else {
-                    match vm.regexes[idx].re.findWith(mut &srch, uText, pos) {
+                    match vm.regexDfas[dfaIdx].findWith(mut &srchOpt[0], uText, pos) {
                         Some(sp) { ms = sp.start; me = sp.end }
                         None { break }
                     }
@@ -2341,12 +2591,17 @@ fn (vm: mut &Vm) natStrReplace(thisVal: js_val.JsVal, winBase: int, argc: int): 
             while pos <= len(uText) {
                 var ms = -1; var me = -1
                 var sm: []int = []
-                if needGroups {
-                    if !vm.regexes[idx].re.submatchIndexWith(mut &vm.regexSearchers[idx], uText, pos) { break }
-                    sm = vm.regexSearchers[idx].submatch().clone()
+                if dfaIdx < 0 {
+                    match js_regex_bt.btExec(&vm.regexes[idx].bt, uText, pos) {
+                        Some(caps) { ms = caps[0]; me = caps[1]; sm = caps }
+                        None { break }
+                    }
+                } else if needGroups {
+                    if !vm.regexDfas[dfaIdx].submatchIndexWith(mut &vm.regexSearchers[dfaIdx], uText, pos) { break }
+                    sm = vm.regexSearchers[dfaIdx].submatch().clone()
                     ms = sm[0]; me = sm[1]
                 } else {
-                    match vm.regexes[idx].re.findWith(mut &vm.regexSearchers[idx], uText, pos) {
+                    match vm.regexDfas[dfaIdx].findWith(mut &vm.regexSearchers[dfaIdx], uText, pos) {
                         Some(sp) { ms = sp.start; me = sp.end }
                         None { break }
                     }
@@ -2693,8 +2948,74 @@ fn (vm: mut &Vm) callNative(natId: u32, winBase: int, argc: int, isNew: bool): j
     if natId >= NAT_STR_FROM_CHAR && natId <= NAT_STR_LAST_INDEX_OF { return vm.natStrFastOp(natId, thisVal, winBase, argc) }
     if natId >= NAT_STR_SUBSTRING && natId <= NAT_STR_SLICE { return vm.natStrSliceOp(natId, thisVal, winBase, argc) }
     if natId == NAT_STR_REPLACE { return vm.natStrReplace(thisVal, winBase, argc) }
+    if natId == NAT_STR_TO_LOWER {
+        let sv = vm.toStringVal(thisVal)
+        if js_val.isHeapStr(sv) {
+            vm.h.flattenStr(sv)
+            let hid = int(js_val.hstrId(sv))
+            let sRef: &str = if js_val.hstrIsHeap(sv) { &vm.h.heapStrs[hid].text } else { &vm.h.symNames[hid] }
+            let sb = strBytes(sRef)
+            var hasUp = false
+            for bi in 0..len(sb) {
+                if sb[bi] >= byte('A') && sb[bi] <= byte('Z') { hasUp = true; break }
+            }
+            if !hasUp { return sv }
+        }
+        let s = strings.toLowerAscii(&vm.h.strToLex(sv))
+        return vm.h.newStr(&s)
+    }
+    if natId == NAT_STR_TO_UPPER {
+        let sv = vm.toStringVal(thisVal)
+        if js_val.isHeapStr(sv) {
+            vm.h.flattenStr(sv)
+            let hid = int(js_val.hstrId(sv))
+            let sRef: &str = if js_val.hstrIsHeap(sv) { &vm.h.heapStrs[hid].text } else { &vm.h.symNames[hid] }
+            let sb = strBytes(sRef)
+            var hasLo = false
+            for bi in 0..len(sb) {
+                if sb[bi] >= byte('a') && sb[bi] <= byte('z') { hasLo = true; break }
+            }
+            if !hasLo { return sv }
+        }
+        let s = strings.toUpperAscii(&vm.h.strToLex(sv))
+        return vm.h.newStr(&s)
+    }
+    if natId == NAT_STR_CONCAT {
+        var cur = vm.toStringVal(thisVal)
+        for i in 0..argc { cur = vm.h.concatStr(cur, vm.toStringVal(vm.stkGet(winBase + 1 + i))) }
+        return cur
+    }
+    if natId == NAT_STR_CTOR {
+        let sv = if argc < 1 { js_val.JS_EMPTY_STR } else { vm.toStringVal(vm.stkGet(winBase + 1)) }
+        if isNew {
+            let savedPin = vm.h.tempPins[3]
+            vm.h.tempPins[3] = sv
+            let off = vm.h.allocCell(js_cage.SCHEMA_STRING_OBJ, false, nullPtr(), nullPtr())
+            let liveSv = vm.h.tempPins[3]
+            vm.h.tempPins[3] = savedPin
+            vm.h.writeInlineProp(off, 0, liveSv)
+            vm.h.writeInlineProp(off, 1, js_val.valInt(i32(vm.h.strByteLen(liveSv))))
+            return js_val.valObj(off)
+        }
+        return sv
+    }
     if natId == NAT_REGEXP_EXEC { return vm.natRegExpExec(thisVal, winBase, argc) }
     if natId == NAT_REGEXP_TEST { return vm.natRegExpTest(thisVal, winBase, argc) }
+    if natId == NAT_DATE_GET_TIME {
+        if js_val.isObj(thisVal) && vm.h.cellShape(js_val.asObjOff(thisVal)) == js_cage.SCHEMA_DATE {
+            return vm.h.readInlineProp(js_val.asObjOff(thisVal), 0)
+        }
+        return js_val.JS_NAN
+    }
+    if natId == NAT_DATE_SET_TIME {
+        if js_val.isObj(thisVal) && vm.h.cellShape(js_val.asObjOff(thisVal)) == js_cage.SCHEMA_DATE {
+            let ms = if argc >= 1 { vm.toNumber(vm.stkGet(winBase + 1)) } else { 0.0f / 0.0f }
+            let v = js_val.valFloat(ms)
+            vm.h.writeInlineProp(js_val.asObjOff(thisVal), 0, v)
+            return v
+        }
+        return js_val.JS_NAN
+    }
     if natId >= NAT_DATE_GET_YEAR && natId <= NAT_DATE_TO_STR { return vm.natDateGetter(natId, thisVal) }
     if natId == NAT_PARSE_INT { return vm.natParseInt(winBase, argc) }
     if natId == NAT_NUM_TO_STR { return vm.natNumToStr(thisVal, winBase, argc) }
@@ -2742,7 +3063,7 @@ fn (vm: mut &Vm) callNativeSlow(natId: u32, thisVal: js_val.JsVal, winBase: int,
                     sOff = js_val.asObjOff(setVal)
                     append(mut &vm.h.extraRoots, setVal)
                 }
-                vm.hasAccessors = true
+                vm.markAccessorSym(sym)
                 vm.h.setProp(tgtOff, sym, js_val.valAccessor(gOff, sOff))
                 return tgt
             }
@@ -3643,12 +3964,21 @@ fn (vm: mut &Vm) callNativeSlow(natId: u32, thisVal: js_val.JsVal, winBase: int,
                 var uOwned = ""
                 if !ascii { uOwned = latin1ToUtf8(&s) }
                 let uText: &str = if ascii { &s } else { &uOwned }
+                let dfaIdx = vm.ensureRegexDfa(idx)
                 var pos = 0
                 var lastEnd = 0
                 while pos <= len(uText) {
-                    if !vm.regexes[idx].re.submatchIndexWith(mut &vm.regexSearchers[idx], uText, pos) { break }
-                    let sm = vm.regexSearchers[idx].submatch()
-                    let ms = sm[0]; let me = sm[1]
+                    var ms = -1; var me = -1
+                    if dfaIdx < 0 {
+                        match js_regex_bt.btExec(&vm.regexes[idx].bt, uText, pos) {
+                            Some(caps) { ms = caps[0]; me = caps[1] }
+                            None { break }
+                        }
+                    } else {
+                        if !vm.regexDfas[dfaIdx].submatchIndexWith(mut &vm.regexSearchers[dfaIdx], uText, pos) { break }
+                        let sm = vm.regexSearchers[dfaIdx].submatch()
+                        ms = sm[0]; me = sm[1]
+                    }
                     let part = if ascii { uText[lastEnd..ms].clone() } else { utf8SliceToLatin1(uText, lastEnd, ms) }
                     let _k = vm.h.arrayPush(resOff, vm.h.newStr(&part))
                     lastEnd = me
@@ -3750,20 +4080,33 @@ fn (vm: mut &Vm) callNativeSlow(natId: u32, thisVal: js_val.JsVal, winBase: int,
                     return js_val.valObj(arrOff)
                 }
             }
+            let dfaIdx = vm.ensureRegexDfa(idx)
             let hid = int(js_val.hstrId(thisStrVal))
             if true {
                 let uText: &str = if js_val.hstrIsHeap(thisStrVal) { &vm.h.heapStrs[hid].text } else { &vm.h.symNames[hid] }
                 var pos = 0
                 while pos <= len(uText) {
-                    match vm.regexes[idx].re.findWith(mut &vm.regexSearchers[idx], uText, pos) {
-                        Some(sp) {
-                            append(mut &spans, sp.start)
-                            append(mut &spans, sp.end)
-                            if sp.end > pos { pos = sp.end }
-                            else if sp.end < len(uText) { pos = sp.end + 1 }
-                            else { break }
+                    if dfaIdx < 0 {
+                        match js_regex_bt.btExec(&vm.regexes[idx].bt, uText, pos) {
+                            Some(caps) {
+                                append(mut &spans, caps[0]); append(mut &spans, caps[1])
+                                if caps[1] > pos { pos = caps[1] }
+                                else if caps[1] < len(uText) { pos = caps[1] + 1 }
+                                else { break }
+                            }
+                            None { break }
                         }
-                        None { break }
+                    } else {
+                        match vm.regexDfas[dfaIdx].findWith(mut &vm.regexSearchers[dfaIdx], uText, pos) {
+                            Some(sp) {
+                                append(mut &spans, sp.start)
+                                append(mut &spans, sp.end)
+                                if sp.end > pos { pos = sp.end }
+                                else if sp.end < len(uText) { pos = sp.end + 1 }
+                                else { break }
+                            }
+                            None { break }
+                        }
                     }
                 }
             }
@@ -3780,21 +4123,29 @@ fn (vm: mut &Vm) callNativeSlow(natId: u32, thisVal: js_val.JsVal, winBase: int,
         var uOwned = ""
         if !ascii { uOwned = latin1ToUtf8(&tmpOwned) }
         let uText: &str = if ascii { &tmpOwned } else { &uOwned }
+        let dfaIdxM = vm.ensureRegexDfa(idx)
         let arrOff = vm.h.newArray(8, nullPtr(), nullPtr())
         var count = 0
         var pos = 0
         while pos <= len(uText) {
-            match vm.regexes[idx].re.findWith(mut &vm.regexSearchers[idx], uText, pos) {
-                Some(sp) {
-                    let m = if ascii { uText[sp.start..sp.end].clone() } else { utf8SliceToLatin1(uText, sp.start, sp.end) }
-                    let _k = vm.h.arrayPush(arrOff, vm.h.newStr(&m))
-                    count += 1
-                    if sp.end > pos { pos = sp.end }
-                    else if sp.end < len(uText) { pos = utf8NextCharEnd(uText, sp.end) }
-                    else { break }
+            var spS = -1; var spE = -1
+            if dfaIdxM < 0 {
+                match js_regex_bt.btExec(&vm.regexes[idx].bt, uText, pos) {
+                    Some(caps) { spS = caps[0]; spE = caps[1] }
+                    None { break }
                 }
-                None { break }
+            } else {
+                match vm.regexDfas[dfaIdxM].findWith(mut &vm.regexSearchers[dfaIdxM], uText, pos) {
+                    Some(sp) { spS = sp.start; spE = sp.end }
+                    None { break }
+                }
             }
+            let m = if ascii { uText[spS..spE].clone() } else { utf8SliceToLatin1(uText, spS, spE) }
+            let _k = vm.h.arrayPush(arrOff, vm.h.newStr(&m))
+            count += 1
+            if spE > pos { pos = spE }
+            else if spE < len(uText) { pos = utf8NextCharEnd(uText, spE) }
+            else { break }
         }
         if count == 0 { return js_val.JS_NULL }
         return js_val.valObj(arrOff)
@@ -3818,18 +4169,35 @@ fn (vm: mut &Vm) callNativeSlow(natId: u32, thisVal: js_val.JsVal, winBase: int,
                 if fRes == 0 { return js_val.valInt(i32(-1)) }
                 if fRes == 1 { return js_val.valInt(i32(vm.reJit.capGet(0))) }
             }
+            let dfaIdxS = vm.ensureRegexDfa(idx)
             let hid = int(js_val.hstrId(thisStrVal))
             let uText: &str = if js_val.hstrIsHeap(thisStrVal) { &vm.h.heapStrs[hid].text } else { &vm.h.symNames[hid] }
-            match vm.regexes[idx].re.findWith(mut &vm.regexSearchers[idx], uText, 0) {
+            if dfaIdxS < 0 {
+                match js_regex_bt.btExec(&vm.regexes[idx].bt, uText, 0) {
+                    Some(caps) { return js_val.valInt(i32(caps[0])) }
+                    None { return js_val.valInt(i32(-1)) }
+                }
+            }
+            match vm.regexDfas[dfaIdxS].findWith(mut &vm.regexSearchers[dfaIdxS], uText, 0) {
                 Some(sp) { return js_val.valInt(i32(sp.start)) }
                 None { return js_val.valInt(i32(-1)) }
             }
         }
+        let dfaIdxS2 = vm.ensureRegexDfa(idx)
         let s = vm.h.strToLex(thisStrVal)
         var uOwned = ""
         if !ascii { uOwned = latin1ToUtf8(&s) }
         let uText: &str = if ascii { &s } else { &uOwned }
-        match vm.regexes[idx].re.findWith(mut &vm.regexSearchers[idx], uText, 0) {
+        if dfaIdxS2 < 0 {
+            match js_regex_bt.btExec(&vm.regexes[idx].bt, uText, 0) {
+                Some(caps) {
+                    let off = if ascii { caps[0] } else { utf8ByteToLatin1Pos(uText, caps[0]) }
+                    return js_val.valInt(i32(off))
+                }
+                None { return js_val.valInt(i32(-1)) }
+            }
+        }
+        match vm.regexDfas[dfaIdxS2].findWith(mut &vm.regexSearchers[dfaIdxS2], uText, 0) {
             Some(sp) {
                 let off = if ascii { sp.start } else { utf8ByteToLatin1Pos(uText, sp.start) }
                 return js_val.valInt(i32(off))
@@ -3944,9 +4312,14 @@ fn (vm: mut &Vm) callNativeSlow(natId: u32, thisVal: js_val.JsVal, winBase: int,
     }
     if natId == NAT_JSON_PARSE {
         if argc < 1 { return js_val.JS_UNDEF }
-        let code = "(" + vm.toStringLex(vm.stkGet(winBase + 1)) + ")"
-        let emptyNames: []str = []
-        return vm.evalInEnv(&code, &emptyNames, js_val.JS_NULL, js_val.valObj(vm.h.globalOff), winBase + argc + 5, -1)
+        let s = vm.toStringLex(vm.stkGet(winBase + 1))
+        let rootSlot = winBase + argc + 5
+        var ok = false
+        let jv = vm.tryParseJson(&s, rootSlot, true, mut &ok)
+        if ok { return jv }
+        vm.hasException = true
+        vm.excVal = vm.h.newStr("SyntaxError: JSON.parse: unexpected token")
+        return js_val.JS_UNDEF
     }
     if natId == NAT_EVAL {
         if argc < 1 { return js_val.JS_UNDEF }
@@ -4526,6 +4899,28 @@ fn jsPatternToLexRegex(pat: &str, flags: &str): str {
     return strFromBytes(&out)
 }
 
+fn (vm: mut &Vm) ensureRegexDfa(idx: int): int {
+    if vm.regexes[idx].dfaIdx >= 0 { return vm.regexes[idx].dfaIdx }
+    if vm.regexes[idx].useBacktrack { return -1 }
+    let lexPat = jsPatternToLexRegex(&vm.regexes[idx].pattern, &vm.regexes[idx].flags)
+    match regex.compile(&lexPat) {
+        Ok(re) {
+            let srch = re.searcher()
+            let d = len(vm.regexDfas)
+            append(mut &vm.regexDfas, re)
+            append(mut &vm.regexSearchers, srch)
+            vm.regexes[idx].dfaIdx = d
+            return d
+        }
+        Err(_) {
+            vm.regexes[idx].useBacktrack = true
+            vm.regexes[idx].bt = js_regex_bt.compileBtRegex(&vm.regexes[idx].pattern, vm.regexes[idx].ignoreCase, vm.regexes[idx].multiline)
+            return -1
+        }
+    }
+    return -1
+}
+
 fn (vm: mut &Vm) compileJsRegex(pat: &str, flags: &str): int {
     let key = pat + "\x01" + flags
     match vm.regexCache.find(&key) {
@@ -4542,54 +4937,57 @@ fn (vm: mut &Vm) compileJsRegex(pat: &str, flags: &str): int {
     if isNull(vm.reJit.codeBuf) {
         vm.reJit = js_regex_jit.newRegexJitArena()
     }
-    let lexPat = jsPatternToLexRegex(pat, flags)
-    match regex.compile(&lexPat) {
-        Ok(re) {
-            let srch = re.searcher()
-            let btAst = js_regex_bt.compileBtRegex(pat, ic, ml)
-            let fastPlan = js_regex_jit.compileRegexPlan(mut &vm.reJit, pat, &btAst)
-            let idx = len(vm.regexes)
-            append(mut &vm.regexes, JsRegex{
-                pattern: pat.clone(), flags: flags.clone(),
-                global: g, ignoreCase: ic, multiline: ml, re: re,
-                useBacktrack: false, bt: js_regex_bt.compileBtRegex("", false, false),
-                fast: fastPlan
-            })
-            append(mut &vm.regexSearchers, srch)
-            vm.regexCache.put(key, idx)
-            return idx
-        }
-        Err(_) {
-            // Pattern uses PCRE/JS features beyond linear-time RE2 (e.g., \1..\9 backrefs, lookaheads):
-            // compile with our pure-Lexell backtracking JS regex fallback!
-            let q = regex.quote(pat)
-            let re = regex.mustCompile(&q)
-            let srch = re.searcher()
-            let bt = js_regex_bt.compileBtRegex(pat, ic, ml)
-            let fastPlan = js_regex_jit.compileRegexPlan(mut &vm.reJit, pat, &bt)
-            let idx = len(vm.regexes)
-            append(mut &vm.regexes, JsRegex{
-                pattern: pat.clone(), flags: flags.clone(),
-                global: g, ignoreCase: ic, multiline: ml, re: re,
-                useBacktrack: true, bt: bt,
-                fast: fastPlan
-            })
-            append(mut &vm.regexSearchers, srch)
-            vm.regexCache.put(key, idx)
-            return idx
-        }
-    }
-    return -1
+    // Wave 37a: Compile fast native x86-64 RegExp JIT plan FIRST; defer slow stdlib regex.compile DFA until fallback!
+    let btAst = js_regex_bt.compileBtRegex(pat, ic, ml)
+    let fastPlan = js_regex_jit.compileRegexPlan(mut &vm.reJit, pat, &btAst)
+    let patVal = vm.h.newStr(pat)
+    let flagsVal = vm.h.newStr(flags)
+    append(mut &vm.h.extraRoots, patVal)
+    append(mut &vm.h.extraRoots, flagsVal)
+    let idx = len(vm.regexes)
+    append(mut &vm.regexes, JsRegex{
+        pattern: pat.clone(), flags: flags.clone(),
+        global: g, ignoreCase: ic, multiline: ml,
+        dfaIdx: -1, numGroups: btAst.numGroups,
+        patVal: patVal, flagsVal: flagsVal,
+        useBacktrack: false, bt: js_regex_bt.compileBtRegex("", false, false),
+        fast: fastPlan
+    })
+    vm.regexCache.put(key, idx)
+    return idx
+}
+
+fn (vm: mut &Vm) allocRegExpIdx(idx: int): js_val.JsVal {
+    let off = vm.h.allocCell(js_cage.SCHEMA_REGEXP, false, nullPtr(), nullPtr())
+    vm.h.setCellAuxRaw(off, u32(idx))
+    vm.h.writeInlineProp(off, 0, vm.regexes[idx].patVal)
+    vm.h.writeInlineProp(off, 1, js_val.valInt(i32(0)))
+    vm.h.writeInlineProp(off, 2, vm.regexes[idx].flagsVal)
+    return js_val.valObj(off)
 }
 
 pub fn (vm: mut &Vm) newRegExpVal(pat: &str, flags: &str): js_val.JsVal {
     let idx = vm.compileJsRegex(pat, flags)
-    let off = vm.h.allocCell(js_cage.SCHEMA_REGEXP, false, nullPtr(), nullPtr())
-    vm.h.setCellAuxRaw(off, u32(idx))
-    vm.h.writeInlineProp(off, 0, vm.h.newStr(pat))
-    vm.h.writeInlineProp(off, 1, js_val.valInt(i32(0)))
-    vm.h.writeInlineProp(off, 2, vm.h.newStr(flags))
-    return js_val.valObj(off)
+    return vm.allocRegExpIdx(idx)
+}
+
+pub fn (vm: mut &Vm) newRegExpFromConstVal(constVal: js_val.JsVal): js_val.JsVal {
+    var hitIdx = -1
+    match vm.regexPackedCache.find(&constVal) {
+        Some(idx) { hitIdx = idx }
+        None {}
+    }
+    if hitIdx >= 0 { return vm.allocRegExpIdx(hitIdx) }
+    let packed = vm.h.strToLex(constVal)
+    var sep = -1
+    for i in 0..len(packed) {
+        if strByte(&packed, i) == byte(1) { sep = i; break }
+    }
+    let pat = if sep >= 0 { packed[0..sep].clone() } else { packed.clone() }
+    let fl = if sep >= 0 && sep + 1 < len(packed) { packed[(sep + 1)..len(packed)].clone() } else { "" }
+    let idx = vm.compileJsRegex(&pat, &fl)
+    vm.regexPackedCache.put(constVal, idx)
+    return vm.allocRegExpIdx(idx)
 }
 
 pub fn (vm: mut &Vm) newRegExpFromPacked(packed: &str): js_val.JsVal {
@@ -4852,7 +5250,8 @@ fn (vm: mut &Vm) execRegexVal(reOff: u32, inputVal: js_val.JsVal, updateLastInde
         }
     }
 
-    let hasCaptures = vm.regexes[idx].re.numGroups() > 0
+    let dfaIdx = vm.ensureRegexDfa(idx)
+    let hasCaptures = vm.regexes[idx].numGroups > 0
 
     if ascii && js_val.isHeapStr(inputVal) {
         let hid = int(js_val.hstrId(inputVal))
@@ -4866,12 +5265,12 @@ fn (vm: mut &Vm) execRegexVal(reOff: u32, inputVal: js_val.JsVal, updateLastInde
             }
             startByte = li
         }
-        if !vm.regexes[idx].useBacktrack && !hasCaptures {
+        if dfaIdx >= 0 && !hasCaptures {
             var found = false
             var ms = 0; var me = 0
             if true {
                 let uText: &str = if js_val.hstrIsHeap(inputVal) { &vm.h.heapStrs[hid].text } else { &vm.h.symNames[hid] }
-                match vm.regexes[idx].re.findWith(mut &vm.regexSearchers[idx], uText, startByte) {
+                match vm.regexDfas[dfaIdx].findWith(mut &vm.regexSearchers[dfaIdx], uText, startByte) {
                     Some(sp) { found = true; ms = sp.start; me = sp.end }
                     None {}
                 }
@@ -4891,17 +5290,17 @@ fn (vm: mut &Vm) execRegexVal(reOff: u32, inputVal: js_val.JsVal, updateLastInde
         var found = false
         if true {
             let uText: &str = if js_val.hstrIsHeap(inputVal) { &vm.h.heapStrs[hid].text } else { &vm.h.symNames[hid] }
-            if vm.regexes[idx].useBacktrack {
+            if dfaIdx < 0 {
                 match js_regex_bt.btExec(&vm.regexes[idx].bt, uText, startByte) {
                     Some(caps) { sm = caps; found = true }
                     None {}
                 }
             } else {
                 // Linear-time DFA pre-check: skips BitState completely on non-matches and starts BitState right at sp.start!
-                match vm.regexes[idx].re.findWith(mut &vm.regexSearchers[idx], uText, startByte) {
+                match vm.regexDfas[dfaIdx].findWith(mut &vm.regexSearchers[dfaIdx], uText, startByte) {
                     Some(sp) {
-                        if vm.regexes[idx].re.submatchIndexWith(mut &vm.regexSearchers[idx], uText, sp.start) {
-                            sm = vm.regexSearchers[idx].submatch().clone()
+                        if vm.regexDfas[dfaIdx].submatchIndexWith(mut &vm.regexSearchers[dfaIdx], uText, sp.start) {
+                            sm = vm.regexSearchers[dfaIdx].submatch().clone()
                             found = true
                         }
                     }
@@ -4950,8 +5349,9 @@ fn (vm: mut &Vm) execRegex(reOff: u32, s: &str, updateLastIndex: bool): js_val.J
         }
         startByte = if ascii { li } else { latin1ToUtf8Pos(s, li) }
     }
+    let dfaIdx = vm.ensureRegexDfa(idx)
     var sm: []int = []
-    if vm.regexes[idx].useBacktrack {
+    if dfaIdx < 0 {
         match js_regex_bt.btExec(&vm.regexes[idx].bt, uText, startByte) {
             Some(caps) { sm = caps }
             None {
@@ -4960,11 +5360,11 @@ fn (vm: mut &Vm) execRegex(reOff: u32, s: &str, updateLastIndex: bool): js_val.J
             }
         }
     } else {
-        if !vm.regexes[idx].re.submatchIndexWith(mut &vm.regexSearchers[idx], uText, startByte) {
+        if !vm.regexDfas[dfaIdx].submatchIndexWith(mut &vm.regexSearchers[dfaIdx], uText, startByte) {
             if updateLastIndex && isGlobal { vm.h.writeInlineProp(reOff, 1, js_val.valInt(i32(0))) }
             return js_val.JS_NULL
         }
-        sm = vm.regexSearchers[idx].submatch().clone()
+        sm = vm.regexSearchers[dfaIdx].submatch().clone()
     }
     let nGroups = len(sm) / 2
     let arrOff = vm.h.newArray(nGroups, nullPtr(), nullPtr())
@@ -5027,7 +5427,253 @@ pub fn (vm: mut &Vm) evalInEnvVal(argVal: js_val.JsVal, callerEnvVal: js_val.JsV
     return res
 }
 
+fn jsonSkipWs(b: &[byte], n: int, pos: mut &int) {
+    while pos < n {
+        let c = b[pos]
+        if c == byte(32) || c == byte(9) || c == byte(10) || c == byte(13) { pos += 1 } else { break }
+    }
+}
+
+fn jsonHexVal(c: byte): int {
+    if c >= byte('0') && c <= byte('9') { return int(c) - 48 }
+    if c >= byte('a') && c <= byte('f') { return int(c) - 87 }
+    if c >= byte('A') && c <= byte('F') { return int(c) - 55 }
+    return -1
+}
+
+fn jsonReadStr(b: &[byte], n: int, pos: mut &int, ok: mut &bool): str {
+    if pos >= n || b[pos] != byte('"') { ok = false; return "" }
+    pos += 1
+    let start = pos + 0
+    var hasEsc = false
+    while pos < n {
+        let c = b[pos]
+        if c == byte('"') {
+            if !hasEsc {
+                let ln = pos - start
+                var raw: []byte = withCapacity(ln)
+                for i in start..pos { append(mut &raw, b[i]) }
+                pos += 1
+                return strFromBytes(&raw)
+            }
+            break
+        }
+        if c < byte(32) { ok = false; return "" }
+        if c == byte('\\') { hasEsc = true; break }
+        pos += 1
+    }
+    if !hasEsc { ok = false; return "" }
+    var out: []byte = withCapacity(pos - start + 16)
+    for i in start..pos { append(mut &out, b[i]) }
+    while pos < n {
+        let c = b[pos]
+        if c == byte('"') { pos += 1; return strFromBytes(&out) }
+        if c < byte(32) { ok = false; return "" }
+        if c == byte('\\') {
+            pos += 1
+            if pos >= n { ok = false; return "" }
+            let e = b[pos]; pos += 1
+            if e == byte('"') || e == byte('\\') || e == byte('/') { append(mut &out, e) }
+            else if e == byte('b') { append(mut &out, byte(8)) }
+            else if e == byte('f') { append(mut &out, byte(12)) }
+            else if e == byte('n') { append(mut &out, byte(10)) }
+            else if e == byte('r') { append(mut &out, byte(13)) }
+            else if e == byte('t') { append(mut &out, byte(9)) }
+            else if e == byte('u') {
+                if pos + 4 > n { ok = false; return "" }
+                let h0 = jsonHexVal(b[pos]); let h1 = jsonHexVal(b[pos + 1])
+                let h2 = jsonHexVal(b[pos + 2]); let h3 = jsonHexVal(b[pos + 3])
+                if h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0 { ok = false; return "" }
+                let cp = (h0 << 12) | (h1 << 8) | (h2 << 4) | h3
+                pos += 4
+                append(mut &out, byte(cp & 0xFF))
+            } else {
+                ok = false; return ""
+            }
+        } else {
+            append(mut &out, c); pos += 1
+        }
+    }
+    ok = false
+    return ""
+}
+
+fn (vm: mut &Vm) jsonParseValRec(b: &[byte], n: int, pos: mut &int, rootSlot: int, depth: int, allowProto: bool, ok: mut &bool): js_val.JsVal {
+    if depth > 128 { ok = false; return js_val.JS_UNDEF }
+    jsonSkipWs(b, n, mut &pos)
+    if pos >= n { ok = false; return js_val.JS_UNDEF }
+    let c = b[pos]
+    if c == byte('"') {
+        let start = pos + 1
+        var p = start
+        var plain = true
+        while p < n {
+            let ch = b[p]
+            if ch == byte('"') { break }
+            if ch == byte('\\') || ch < byte(32) { plain = false; break }
+            p += 1
+        }
+        if plain && p < n && b[p] == byte('"') {
+            let ln = p - start
+            pos = p + 1
+            if ln <= 6 {
+                return js_val.valInlineStrBytes(b, start, ln)
+            }
+            var raw: []byte = withCapacity(ln)
+            for i in start..(start + ln) { append(mut &raw, b[i]) }
+            let sv = strFromBytes(&raw)
+            return vm.h.newStr(&sv)
+        }
+        let s = jsonReadStr(b, n, mut &pos, mut &ok)
+        if !ok { return js_val.JS_UNDEF }
+        return vm.h.newStr(&s)
+    }
+    if c == byte('{') {
+        pos += 1
+        jsonSkipWs(b, n, mut &pos)
+        let objOff = vm.h.allocCell(js_cage.SCHEMA_EMPTY, false, nullPtr(), nullPtr())
+        vm.stkSet(rootSlot + depth, js_val.valObj(objOff))
+        vm.setLiveTop(rootSlot + depth + 4)
+        if pos < n && b[pos] == byte('}') {
+            pos += 1
+            return vm.stkGet(rootSlot + depth)
+        }
+        while true {
+            jsonSkipWs(b, n, mut &pos)
+            let key = jsonReadStr(b, n, mut &pos, mut &ok)
+            if !ok { return js_val.JS_UNDEF }
+            if !allowProto && key == "__proto__" { ok = false; return js_val.JS_UNDEF }
+            jsonSkipWs(b, n, mut &pos)
+            if pos >= n || b[pos] != byte(':') { ok = false; return js_val.JS_UNDEF }
+            pos += 1
+            let val = vm.jsonParseValRec(b, n, mut &pos, rootSlot, depth + 1, allowProto, mut &ok)
+            if !ok { return js_val.JS_UNDEF }
+            let curObj = js_val.asObjOff(vm.stkGet(rootSlot + depth))
+            let sym = vm.h.internSym(&key)
+            vm.h.setProp(curObj, sym, val)
+            jsonSkipWs(b, n, mut &pos)
+            if pos >= n { ok = false; return js_val.JS_UNDEF }
+            if b[pos] == byte('}') { pos += 1; break }
+            if b[pos] != byte(',') { ok = false; return js_val.JS_UNDEF }
+            pos += 1
+        }
+        return vm.stkGet(rootSlot + depth)
+    }
+    if c == byte('[') {
+        pos += 1
+        jsonSkipWs(b, n, mut &pos)
+        let arrOff = vm.h.newArray(8, nullPtr(), nullPtr())
+        vm.stkSet(rootSlot + depth, js_val.valObj(arrOff))
+        vm.setLiveTop(rootSlot + depth + 4)
+        if pos < n && b[pos] == byte(']') {
+            pos += 1
+            return vm.stkGet(rootSlot + depth)
+        }
+        while true {
+            let elem = vm.jsonParseValRec(b, n, mut &pos, rootSlot, depth + 1, allowProto, mut &ok)
+            if !ok { return js_val.JS_UNDEF }
+            let curArr = js_val.asObjOff(vm.stkGet(rootSlot + depth))
+            let _k = vm.h.arrayPush(curArr, elem)
+            jsonSkipWs(b, n, mut &pos)
+            if pos >= n { ok = false; return js_val.JS_UNDEF }
+            if b[pos] == byte(']') { pos += 1; break }
+            if b[pos] != byte(',') { ok = false; return js_val.JS_UNDEF }
+            pos += 1
+        }
+        return vm.stkGet(rootSlot + depth)
+    }
+    if c == byte('t') && pos + 4 <= n && b[pos + 1] == byte('r') && b[pos + 2] == byte('u') && b[pos + 3] == byte('e') {
+        pos += 4; return js_val.JS_TRUE
+    }
+    if c == byte('f') && pos + 5 <= n && b[pos + 1] == byte('a') && b[pos + 2] == byte('l') && b[pos + 3] == byte('s') && b[pos + 4] == byte('e') {
+        pos += 5; return js_val.JS_FALSE
+    }
+    if c == byte('n') && pos + 4 <= n && b[pos + 1] == byte('u') && b[pos + 2] == byte('l') && b[pos + 3] == byte('l') {
+        pos += 4; return js_val.JS_NULL
+    }
+    if c == byte('-') || (c >= byte('0') && c <= byte('9')) {
+        let start = pos + 0
+        var neg = false
+        if c == byte('-') { neg = true; pos += 1 }
+        if pos >= n || b[pos] < byte('0') || b[pos] > byte('9') { ok = false; return js_val.JS_UNDEF }
+        var iv = 0
+        var digs = 0
+        if b[pos] == byte('0') {
+            pos += 1; digs = 1
+            if pos < n && b[pos] >= byte('0') && b[pos] <= byte('9') { ok = false; return js_val.JS_UNDEF }
+        } else {
+            while pos < n && b[pos] >= byte('0') && b[pos] <= byte('9') {
+                if digs < 15 { iv = iv * 10 + (int(b[pos]) - 48) }
+                digs += 1
+                pos += 1
+            }
+        }
+        var isFlt = false
+        if pos < n && b[pos] == byte('.') {
+            isFlt = true; pos += 1
+            if pos >= n || b[pos] < byte('0') || b[pos] > byte('9') { ok = false; return js_val.JS_UNDEF }
+            while pos < n && b[pos] >= byte('0') && b[pos] <= byte('9') { pos += 1 }
+        }
+        if pos < n && (b[pos] == byte('e') || b[pos] == byte('E')) {
+            isFlt = true; pos += 1
+            if pos < n && (b[pos] == byte('+') || b[pos] == byte('-')) { pos += 1 }
+            if pos >= n || b[pos] < byte('0') || b[pos] > byte('9') { ok = false; return js_val.JS_UNDEF }
+            while pos < n && b[pos] >= byte('0') && b[pos] <= byte('9') { pos += 1 }
+        }
+        if !isFlt && digs <= 15 {
+            if neg {
+                if iv == 0 { return js_val.valFloat(-0.0f) }
+                let sv = -iv
+                if sv >= -2147483648 { return js_val.valInt(i32(sv)) }
+                return js_val.valFloat(float(sv))
+            }
+            if iv <= 2147483647 { return js_val.valInt(i32(iv)) }
+            return js_val.valFloat(float(iv))
+        }
+        var nb: []byte = withCapacity(pos - start)
+        for i in start..pos { append(mut &nb, b[i]) }
+        let ns = strFromBytes(&nb)
+        var fv = 0.0f
+        if !parseFloat(&ns, mut &fv) { ok = false; return js_val.JS_UNDEF }
+        return js_val.valNum(fv)
+    }
+    ok = false
+    return js_val.JS_UNDEF
+}
+
+fn (vm: mut &Vm) tryParseJson(src: &str, rootSlot: int, allowProto: bool, ok: mut &bool): js_val.JsVal {
+    let b = strBytes(src)
+    let n = len(b)
+    var pos = 0
+    ok = true
+    let v = vm.jsonParseValRec(b, n, mut &pos, rootSlot, 0, allowProto, mut &ok)
+    if !ok { return js_val.JS_UNDEF }
+    jsonSkipWs(b, n, mut &pos)
+    if pos != n { ok = false; return js_val.JS_UNDEF }
+    return v
+}
+
 pub fn (vm: mut &Vm) evalInEnv(src: &str, callerEnvNames: &[]str, callerEnvVal: js_val.JsVal, thisVal: js_val.JsVal, subBase: int, callerFnId: int): js_val.JsVal {
+    // Wave 37b: Fast native pure-JSON path for `eval('(' + json + ')')` (10-20x faster than JS compiler!)
+    if len(src) > 64 {
+        let sb = strBytes(src)
+        var lo = 0; var hi = len(sb)
+        while lo < hi && (sb[lo] == byte(32) || sb[lo] == byte(9) || sb[lo] == byte(10) || sb[lo] == byte(13)) { lo += 1 }
+        while hi > lo && (sb[hi - 1] == byte(32) || sb[hi - 1] == byte(9) || sb[hi - 1] == byte(10) || sb[hi - 1] == byte(13)) { hi -= 1 }
+        if hi - lo >= 4 && sb[lo] == byte('(') && sb[hi - 1] == byte(')') {
+            var ilo = lo + 1; var ihi = hi - 1
+            while ilo < ihi && (sb[ilo] == byte(32) || sb[ilo] == byte(9) || sb[ilo] == byte(10) || sb[ilo] == byte(13)) { ilo += 1 }
+            if ilo < ihi && (sb[ilo] == byte('[') || sb[ilo] == byte('{')) {
+                var posJ = ilo
+                var okJ = true
+                let jv = vm.jsonParseValRec(sb, ihi, mut &posJ, subBase, 0, false, mut &okJ)
+                if okJ {
+                    jsonSkipWs(sb, ihi, mut &posJ)
+                    if posJ == ihi { return jv }
+                }
+            }
+        }
+    }
     let cacheable = len(src) <= 128
     var cacheKey = ""
     if cacheable {
@@ -5115,7 +5761,7 @@ pub fn (vm: mut &Vm) defineAccessor(objVal: js_val.JsVal, sym: u32, fnVal: js_va
         var gOff = if js_val.isAccessor(cur) { js_val.accessorGetterOff(cur) } else { u32(0) }
         var sOff = if js_val.isAccessor(cur) { js_val.accessorSetterOff(cur) } else { u32(0) }
         if isSetter { sOff = js_val.asObjOff(fnVal) } else { gOff = js_val.asObjOff(fnVal) }
-        vm.hasAccessors = true
+        vm.markAccessorSym(sym)
         vm.h.setProp(bagOff, sym, js_val.valAccessor(gOff, sOff))
         return
     }
@@ -5123,7 +5769,7 @@ pub fn (vm: mut &Vm) defineAccessor(objVal: js_val.JsVal, sym: u32, fnVal: js_va
     var gOff = if js_val.isAccessor(cur) { js_val.accessorGetterOff(cur) } else { u32(0) }
     var sOff = if js_val.isAccessor(cur) { js_val.accessorSetterOff(cur) } else { u32(0) }
     if isSetter { sOff = js_val.asObjOff(fnVal) } else { gOff = js_val.asObjOff(fnVal) }
-    vm.hasAccessors = true
+    vm.markAccessorSym(sym)
     vm.h.setProp(tgtOff, sym, js_val.valAccessor(gOff, sOff))
 }
 
@@ -5998,6 +6644,11 @@ pub fn dummyTier1Hook(vm: mut &Vm, targetFn: int, winBase: int, argc: int, isNew
     return js_val.JS_UNDEF
 }
 
+pub fn dummyOsrHook(vm: mut &Vm, fnId: int, winBase: int, targetPc: int, acc: js_val.JsVal): js_val.JsVal {
+    let _v = vm; let _f = fnId; let _w = winBase; let _p = targetPc; let _a = acc
+    return js_val.JS_HOLE
+}
+
 fn shouldUseTier1InT0(vm: &Vm, fnId: int): bool {
     if !vm.jitEnabled { return false }
     let f = &vm.functions[fnId]
@@ -6006,7 +6657,7 @@ fn shouldUseTier1InT0(vm: &Vm, fnId: int): bool {
     if vm.inEvalDepth > 0 { return f.hotness >= u32(64) }
     if f.name == "<eval>" { return f.hotness >= u32(4) }
     if f.hasLoops {
-        if len(f.code) <= 256 || f.icCount <= 24 { return f.hotness >= u32(1) }
+        if len(f.code) <= 256 { return f.hotness >= u32(1) }
         return f.hotness >= u32(2)
     }
     if f.icCount == 0 { return f.hotness >= u32(4) }
@@ -6026,12 +6677,14 @@ pub fn (vm: mut &Vm) runTier0Hooked(entryFnId: int, entryBase: int, onTier1: &fn
     var base = entryBase
     var ip = vm.genEntryIp
     var acc: js_val.JsVal = vm.genEntryAcc
+    var backEdges = 0
     let throwOnEntry = vm.genThrowOnEntry
     vm.genEntryIp = 0
     vm.genEntryAcc = js_val.JS_UNDEF
     vm.genThrowOnEntry = false
 
     vm.functions[fnId].hotness += u32(1)
+    if len(vm.functions[fnId].code) > 256 { js_bc.markExecPc(mut &vm.functions[fnId], ip) }
     vm.setLiveTop(base + int(vm.functions[fnId].frameSize) + 8)
     if throwOnEntry {
         vm.hasException = true
@@ -6120,62 +6773,153 @@ pub fn (vm: mut &Vm) runTier0Hooked(entryFnId: int, entryBase: int, onTier1: &fn
             continue
         }
 
-        // ---- Fused Comparisons & Jumps ----
+        // ---- Fused Comparisons & Jumps (with Wave 37d Loop Back-Edge OSR & Wave 39b LBBV exec profiling!) ----
         if op == js_bc.OP_JMP {
-            ip += js_bc.immSBx(w)
+            let sbx = js_bc.immSBx(w)
+            ip += sbx
+            if len(vm.functions[fnId].code) > 256 { js_bc.markExecPc(mut &vm.functions[fnId], ip) }
+            if sbx < 0 {
+                backEdges += 1
+                if backEdges >= 16 && vm.jitEnabled && vm.hasOsrHook && vm.inEvalDepth == 0 &&
+                   !vm.functions[fnId].isGenerator && !vm.functions[fnId].isAsync {
+                    backEdges = 0
+                    vm.setLiveTop(base + int(vm.functions[fnId].frameSize) + 8)
+                    let hookO = vm.osrHook
+                    let osrRes = hookO(vm, fnId, base, ip, acc)
+                    if osrRes != js_val.JS_HOLE {
+                        if vm.hasException {
+                            if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+                            continue
+                        }
+                        acc = osrRes
+                        if len(frames) == 0 { return acc }
+                        let prev = pop(mut &frames)
+                        if prev.isCtor && !js_val.isObj(acc) { acc = vm.stkGet(prev.ctorObjSlot) }
+                        fnId = prev.fnId; base = prev.base; ip = prev.ip
+                        vm.setLiveTop(base + int(vm.functions[fnId].frameSize) + 8)
+                        continue
+                    }
+                }
+            }
             continue
         }
         if op == js_bc.OP_JMP_FALSE {
-            if !vm.h.isTruthy(acc) { ip += js_bc.immSBx(w) }
+            if !vm.h.isTruthy(acc) {
+                let sbx = js_bc.immSBx(w)
+                ip += sbx
+                if len(vm.functions[fnId].code) > 256 { js_bc.markExecPc(mut &vm.functions[fnId], ip) }
+                if sbx < 0 {
+                    backEdges += 1
+                    if backEdges >= 16 && vm.jitEnabled && vm.hasOsrHook && vm.inEvalDepth == 0 &&
+                       !vm.functions[fnId].isGenerator && !vm.functions[fnId].isAsync {
+                        backEdges = 0
+                        vm.setLiveTop(base + int(vm.functions[fnId].frameSize) + 8)
+                        let hookO = vm.osrHook
+                        let osrRes = hookO(vm, fnId, base, ip, acc)
+                        if osrRes != js_val.JS_HOLE {
+                            if vm.hasException {
+                                if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+                                continue
+                            }
+                            acc = osrRes
+                            if len(frames) == 0 { return acc }
+                            let prev = pop(mut &frames)
+                            if prev.isCtor && !js_val.isObj(acc) { acc = vm.stkGet(prev.ctorObjSlot) }
+                            fnId = prev.fnId; base = prev.base; ip = prev.ip
+                            vm.setLiveTop(base + int(vm.functions[fnId].frameSize) + 8)
+                            continue
+                        }
+                    }
+                }
+            } else if len(vm.functions[fnId].code) > 256 {
+                js_bc.markExecPc(mut &vm.functions[fnId], ip)
+            }
             continue
         }
         if op == js_bc.OP_JMP_TRUE {
-            if vm.h.isTruthy(acc) { ip += js_bc.immSBx(w) }
+            if vm.h.isTruthy(acc) {
+                let sbx = js_bc.immSBx(w)
+                ip += sbx
+                if len(vm.functions[fnId].code) > 256 { js_bc.markExecPc(mut &vm.functions[fnId], ip) }
+                if sbx < 0 {
+                    backEdges += 1
+                    if backEdges >= 16 && vm.jitEnabled && vm.hasOsrHook && vm.inEvalDepth == 0 &&
+                       !vm.functions[fnId].isGenerator && !vm.functions[fnId].isAsync {
+                        backEdges = 0
+                        vm.setLiveTop(base + int(vm.functions[fnId].frameSize) + 8)
+                        let hookO = vm.osrHook
+                        let osrRes = hookO(vm, fnId, base, ip, acc)
+                        if osrRes != js_val.JS_HOLE {
+                            if vm.hasException {
+                                if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+                                continue
+                            }
+                            acc = osrRes
+                            if len(frames) == 0 { return acc }
+                            let prev = pop(mut &frames)
+                            if prev.isCtor && !js_val.isObj(acc) { acc = vm.stkGet(prev.ctorObjSlot) }
+                            fnId = prev.fnId; base = prev.base; ip = prev.ip
+                            vm.setLiveTop(base + int(vm.functions[fnId].frameSize) + 8)
+                            continue
+                        }
+                    }
+                }
+            } else if len(vm.functions[fnId].code) > 256 {
+                js_bc.markExecPc(mut &vm.functions[fnId], ip)
+            }
             continue
         }
         if op == js_bc.OP_JMP_LT_SMI {
             let imm = i32(opA)
             let cond = if js_val.isInt(acc) { js_val.asInt(acc) < imm } else { vm.toNumber(acc) < float(imm) }
             if !cond { ip += js_bc.immSBx(w) }
+            if len(vm.functions[fnId].code) > 256 { js_bc.markExecPc(mut &vm.functions[fnId], ip) }
             continue
         }
         if op == js_bc.OP_JMP_LT_R {
             let lhs = vm.stkGet(base + opA)
             if js_val.isFloat(lhs) || js_val.isFloat(acc) { js_bc.markFloatPc(mut &vm.functions[fnId], ip - 1) }
             if !vm.opLt(lhs, acc) { ip += js_bc.immSBx(w) }
+            if len(vm.functions[fnId].code) > 256 { js_bc.markExecPc(mut &vm.functions[fnId], ip) }
             continue
         }
         if op == js_bc.OP_JMP_LE_R {
             let lhs = vm.stkGet(base + opA)
             if js_val.isFloat(lhs) || js_val.isFloat(acc) { js_bc.markFloatPc(mut &vm.functions[fnId], ip - 1) }
             if !vm.opLe(lhs, acc) { ip += js_bc.immSBx(w) }
+            if len(vm.functions[fnId].code) > 256 { js_bc.markExecPc(mut &vm.functions[fnId], ip) }
             continue
         }
         if op == js_bc.OP_JMP_GT_R {
             let lhs = vm.stkGet(base + opA)
             if js_val.isFloat(lhs) || js_val.isFloat(acc) { js_bc.markFloatPc(mut &vm.functions[fnId], ip - 1) }
             if !vm.opLt(acc, lhs) { ip += js_bc.immSBx(w) }
+            if len(vm.functions[fnId].code) > 256 { js_bc.markExecPc(mut &vm.functions[fnId], ip) }
             continue
         }
         if op == js_bc.OP_JMP_GE_R {
             let lhs = vm.stkGet(base + opA)
             if js_val.isFloat(lhs) || js_val.isFloat(acc) { js_bc.markFloatPc(mut &vm.functions[fnId], ip - 1) }
             if !vm.opLe(acc, lhs) { ip += js_bc.immSBx(w) }
+            if len(vm.functions[fnId].code) > 256 { js_bc.markExecPc(mut &vm.functions[fnId], ip) }
             continue
         }
         if op == js_bc.OP_JMP_EQ_R {
             let lhs = vm.stkGet(base + opA)
             if !vm.opEqLoose(lhs, acc) { ip += js_bc.immSBx(w) }
+            if len(vm.functions[fnId].code) > 256 { js_bc.markExecPc(mut &vm.functions[fnId], ip) }
             continue
         }
         if op == js_bc.OP_JMP_NE_R {
             let lhs = vm.stkGet(base + opA)
             if vm.opEqLoose(lhs, acc) { ip += js_bc.immSBx(w) }
+            if len(vm.functions[fnId].code) > 256 { js_bc.markExecPc(mut &vm.functions[fnId], ip) }
             continue
         }
         if op == js_bc.OP_JMP_EQ_SMI {
             let imm = js_val.valInt(i32(opA))
             if acc == imm { ip += js_bc.immSBx(w) }
+            if len(vm.functions[fnId].code) > 256 { js_bc.markExecPc(mut &vm.functions[fnId], ip) }
             continue
         }
         if op == js_bc.OP_SWITCH_TABLE {
@@ -6203,6 +6947,7 @@ pub fn (vm: mut &Vm) runTier0Hooked(entryFnId: int, entryBase: int, onTier1: &fn
             } else {
                 ip = int(tbl.defaultPc)
             }
+            if len(vm.functions[fnId].code) > 256 { js_bc.markExecPc(mut &vm.functions[fnId], ip) }
             continue
         }
         if op == js_bc.OP_INC_LT_LOOP {
@@ -6210,17 +6955,42 @@ pub fn (vm: mut &Vm) runTier0Hooked(entryFnId: int, entryBase: int, onTier1: &fn
             let rLim = base + opB
             let iv = vm.stkGet(rIdx)
             let lv = vm.stkGet(rLim)
+            var tookBack = false
             if js_val.isInt(iv) && js_val.isInt(lv) {
                 let nxt = int(js_val.asInt(iv)) + 1
                 let nv = js_val.valInt(i32(nxt))
                 vm.stkSet(rIdx, nv)
                 acc = nv
-                if nxt < int(js_val.asInt(lv)) { ip -= opC + 1 }
+                if nxt < int(js_val.asInt(lv)) { ip -= opC + 1; tookBack = true }
             } else {
                 let nv = vm.opAdd(iv, js_val.valInt(i32(1)))
                 vm.stkSet(rIdx, nv)
                 acc = nv
-                if vm.opLt(nv, lv) { ip -= opC + 1 }
+                if vm.opLt(nv, lv) { ip -= opC + 1; tookBack = true }
+            }
+            if tookBack {
+                if len(vm.functions[fnId].code) > 256 { js_bc.markExecPc(mut &vm.functions[fnId], ip) }
+                backEdges += 1
+                if backEdges >= 16 && vm.jitEnabled && vm.hasOsrHook && vm.inEvalDepth == 0 &&
+                   !vm.functions[fnId].isGenerator && !vm.functions[fnId].isAsync {
+                    backEdges = 0
+                    vm.setLiveTop(base + int(vm.functions[fnId].frameSize) + 8)
+                    let hookO = vm.osrHook
+                    let osrRes = hookO(vm, fnId, base, ip, acc)
+                    if osrRes != js_val.JS_HOLE {
+                        if vm.hasException {
+                            if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+                            continue
+                        }
+                        acc = osrRes
+                        if len(frames) == 0 { return acc }
+                        let prev = pop(mut &frames)
+                        if prev.isCtor && !js_val.isObj(acc) { acc = vm.stkGet(prev.ctorObjSlot) }
+                        fnId = prev.fnId; base = prev.base; ip = prev.ip
+                        vm.setLiveTop(base + int(vm.functions[fnId].frameSize) + 8)
+                        continue
+                    }
+                }
             }
             continue
         }
@@ -6759,8 +7529,7 @@ pub fn (vm: mut &Vm) runTier0Hooked(entryFnId: int, entryBase: int, onTier1: &fn
             continue
         }
         if op == js_bc.OP_NEW_REGEXP {
-            let packed = vm.h.strToLex(vm.functions[fnId].consts[opBx])
-            acc = vm.newRegExpFromPacked(&packed)
+            acc = vm.newRegExpFromConstVal(vm.functions[fnId].consts[opBx])
             continue
         }
         if op == js_bc.OP_EVAL {
