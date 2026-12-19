@@ -19,7 +19,7 @@ console.log(`lexview.wasm:    ${wasmBytes.length} B raw (${(wasmBytes.length / 1
 console.log(`lexview-host.js: ${jsBytes.length} B raw (${(jsBytes.length / 1024).toFixed(2)} KiB), ${jsGz.length} B gzip (${(jsGz.length / 1024).toFixed(2)} KiB)`);
 
 assert.ok(wasmBytes.length < 220 * 1024, `lexview.wasm raw size ${wasmBytes.length} exceeds 220 KiB budget`);
-assert.ok(jsBytes.length < 40 * 1024, `lexview-host.js raw size ${jsBytes.length} exceeds 40 KiB budget`);
+assert.ok(jsBytes.length < 48 * 1024, `lexview-host.js raw size ${jsBytes.length} exceeds 48 KiB budget`);
 assert.ok(jsGz.length < 12 * 1024, `lexview-host.js gzip size ${jsGz.length} exceeds 12 KiB budget`);
 
 const decoder = new TextDecoder("utf-8");

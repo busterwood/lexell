@@ -515,6 +515,7 @@ export class LexViewHost {
 
   _bindInputHandlers() {
     let touchDrag = null;
+    let lastTouchTap = { ts: 0, x: -999, y: -999 };
     const clearTouchTimer = (td) => { if (td?.lpTimer) { clearTimeout(td.lpTimer); td.lpTimer = 0; } };
     window.addEventListener('pointermove', (e) => {
       if (!this.ex || e.pointerType === 'touch') return;
@@ -526,6 +527,11 @@ export class LexViewHost {
       if (!this.ex) return;
       if (e.pointerType === 'touch') {
         if (!touchDrag || touchDrag.id !== e.pointerId) return;
+        if (touchDrag.selecting) {
+          const [px, py] = this._pt(e);
+          this.selection?.updateTouchDrag(px, py);
+          return;
+        }
         const now = performance.now();
         const dy = touchDrag.lastY - e.clientY, dx = touchDrag.lastX - e.clientX;
         touchDrag.moved += Math.abs(dy) + Math.abs(dx);
@@ -556,12 +562,24 @@ export class LexViewHost {
       if (!this.ex) return;
       const [x, y] = this._pt(e);
       if (e.pointerType === 'touch') {
-        const td = { id: e.pointerId, x, y, lastX: e.clientX, lastY: e.clientY, moved: 0, scrolling: false, longPressed: false, vy: 0, lastT: performance.now(), lpTimer: 0 };
-        td.lpTimer = setTimeout(() => {
-          td.lpTimer = 0;
-          if (touchDrag !== td || td.scrolling || td.moved >= 8) return;
-          if (this.selection?.selectWordAt(td.x, td.y, true)) td.longPressed = true;
-        }, 480);
+        const now = performance.now();
+        const td = { id: e.pointerId, x, y, lastX: e.clientX, lastY: e.clientY, moved: 0, scrolling: false, selecting: false, vy: 0, lastT: now, lpTimer: 0 };
+        const isDoubleTap = (now - lastTouchTap.ts) < 380 && Math.hypot(x - lastTouchTap.x, y - lastTouchTap.y) < 26;
+        if (isDoubleTap) {
+          const curIdx = this.ex.lv_pointer_move(x, y) & 15;
+          if (curIdx === 0 && this.selection?.beginTouchWordDrag(x, y)) {
+            td.selecting = true;
+            lastTouchTap.ts = 0;
+          }
+        }
+        if (!td.selecting) {
+          td.lpTimer = setTimeout(() => {
+            td.lpTimer = 0;
+            if (touchDrag !== td || td.scrolling || td.moved >= 8) return;
+            const curIdx = this.ex.lv_pointer_move(td.x, td.y) & 15;
+            if (curIdx === 0 && this.selection?.beginTouchWordDrag(td.x, td.y)) td.selecting = true;
+          }, 420);
+        }
         touchDrag = td;
         try { this.canvas.setPointerCapture(e.pointerId); } catch {}
         return;
@@ -584,8 +602,12 @@ export class LexViewHost {
         const td = touchDrag;
         clearTouchTimer(td);
         touchDrag = null;
-        if (td.longPressed) return;
+        if (td.selecting) {
+          this.selection?.endTouchDrag();
+          return;
+        }
         if (!td.scrolling) {
+          lastTouchTap = { ts: performance.now(), x: td.x, y: td.y };
           if (this.selection?.hasSelection()) this.selection.clear();
           this._onPointerDown(td.x, td.y);
           if (this.ex.lv_pointer_up(td.x, td.y)) this.scheduleRender();
@@ -608,7 +630,11 @@ export class LexViewHost {
       if (this.ex.lv_pointer_up(x, y)) this.scheduleRender();
     });
     window.addEventListener('pointercancel', (e) => {
-      if (touchDrag && touchDrag.id === e.pointerId) { clearTouchTimer(touchDrag); touchDrag = null; }
+      if (touchDrag && touchDrag.id === e.pointerId) {
+        clearTouchTimer(touchDrag);
+        if (touchDrag.selecting) this.selection?.endTouchDrag();
+        touchDrag = null;
+      }
       if (this.selection) this.selection.onPointerUp();
     });
     this.canvas.addEventListener('contextmenu', (e) => {

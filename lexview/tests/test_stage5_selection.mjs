@@ -187,21 +187,39 @@ assert.ok(draggedText.includes('Niklaus Emil Wirth was a Swiss computer scientis
 assert.ok(!draggedText.includes('Winterthur'), 'Right-rail infobox NOT accidentally dragged when selecting H1 -> Paragraph 1');
 console.log('PASS [2/8] Drag across H1 -> inline bold/link prose excludes right-rail aside');
 
-// [3] Double-click word selection & triple-click paragraph selection
+// [3] Double-click word selection, word-by-word drag extension (forward & backward), & triple-click paragraph selection
 sel.clear(false);
 const swissRun = readerPane.runs.find((r) => { sel._ensureRunMetrics(r); return r.text.includes('Swiss'); });
 const swissX = swissRun.x + sel._measurePrefix(swissRun, swissRun.text.indexOf('Swiss') + 2);
 sel.onPointerDown({ button: 0, clientX: swissX, clientY: swissRun.y + 6, shiftKey: false });
 sel.onPointerUp();
 sel.onPointerDown({ button: 0, clientX: swissX, clientY: swissRun.y + 6, shiftKey: false });
-sel.onPointerUp();
 assert.equal(sel.getSelectedText(), 'Swiss', 'Double-click should select whole word "Swiss"');
+// Drag forward while still holding button 0 -> snaps by whole words across inline link!
+const csRun = readerPane.runs.find((r) => { sel._ensureRunMetrics(r); return r.text.includes('computer scientist'); });
+assert.ok(csRun, 'Should locate "computer scientist" run');
+sel.onPointerMove({ clientX: csRun.x + sel._measurePrefix(csRun, 4), clientY: csRun.y + 6 });
+assert.equal(sel.getSelectedText(), 'Swiss computer', 'Double-click + forward drag extends by whole word to "Swiss computer"');
+// Drag backward past original word -> keeps original word included and snaps backward by whole word!
+sel.onPointerMove({ clientX: swissRun.x + sel._measurePrefix(swissRun, swissRun.text.indexOf('was') + 1), clientY: swissRun.y + 6 });
+assert.equal(sel.getSelectedText(), 'was a Swiss', 'Double-click + backward drag keeps origin word and snaps whole word back');
+sel.onPointerUp();
 
+// Re-anchor at swissX for triple-click paragraph test
 sel.onPointerDown({ button: 0, clientX: swissX, clientY: swissRun.y + 6, shiftKey: false });
 sel.onPointerUp();
 const paraText = sel.getSelectedText();
 assert.ok(paraText.startsWith('Niklaus Emil Wirth') && paraText.includes('ETH Zurich.'), 'Triple-click should select whole paragraph');
-console.log('PASS [3/8] Double-click word & triple-click paragraph selection');
+
+// Touch word-drag (double-tap / long-press + slide)
+sel.clear(false);
+assert.equal(sel.beginTouchWordDrag(swissX, swissRun.y + 6), true);
+assert.equal(sel.getSelectedText(), 'Swiss');
+sel.updateTouchDrag(csRun.x + sel._measurePrefix(csRun, 12), csRun.y + 6);
+assert.equal(sel.getSelectedText(), 'Swiss computer scientist', 'Touch double-tap/long-press drag extends cleanly word-by-word');
+sel.endTouchDrag();
+assert.equal(sel.touchUI, true, 'Touch selection enables draggable handle UI');
+console.log('PASS [3/9] Double-click/touch word-drag (forward & backward) & triple-click paragraph');
 
 // [4] Monospace code block preserves newlines
 const codeStart = readerPane.runs.find((r) => { sel._ensureRunMetrics(r); return r.text.includes('MODULE Hello'); });

@@ -317,7 +317,8 @@ export function resolveImageUri(uri, themeName = 'slate') {
 export function isRealImageUrl(url) {
   const clean = url.split('?')[0].toLowerCase();
   return clean.startsWith('./media/') || clean.startsWith('media/')
-    || clean.endsWith('.png') || clean.endsWith('.svg')
+    || clean.startsWith('/mail/attachments/') || clean.startsWith('/mail/proxy-img')
+    || clean.endsWith('.png') || clean.endsWith('.svg') || clean.endsWith('.gif')
     || clean.endsWith('.jpg') || clean.endsWith('.jpeg') || clean.endsWith('.webp');
 }
 
@@ -408,7 +409,7 @@ export class ImageTexPool {
       if (entry.dead) return;
       const gl = this.gl;
       let tex = null, natW = maxW, natH = maxH;
-      if (clean.endsWith('.svg')) {
+      if (clean.endsWith('.svg') || (blob.type && blob.type.toLowerCase().includes('svg'))) {
         const bu = URL.createObjectURL(blob);
         try {
           const im = await new Promise((resolve, reject) => {
@@ -773,6 +774,10 @@ export class SelectionController {
     this.paneKey = null;
     this.paneClip = null;
     this.dragging = false;
+    this.dragMode = 'char'; // 'char' | 'word' | 'para'
+    this.originRange = null;
+    this.touchUI = false;
+    this.handleDrag = null; // null | { side, pointerId }
     this.pending = null;
     this.suppressLinkClick = false;
     this.lastClick = { ts: 0, x: -999, y: -999, count: 0 };
@@ -814,15 +819,59 @@ export class SelectionController {
     document.body.appendChild(menu);
     this.menuEl = menu;
 
-    const pill = document.createElement('button');
+    const pill = document.createElement('div');
     pill.id = 'lv-sel-copy-pill';
-    pill.type = 'button';
-    pill.textContent = 'Copy';
-    pill.style.cssText = 'display:none;position:absolute;z-index:40;padding:5px 12px;border-radius:999px;border:1px solid var(--bar-border,#334561);background:var(--panel-bg,#0f1520);color:var(--bar-text,#e2e8f0);box-shadow:0 6px 18px rgba(0,0,0,0.36);font:600 12px/1.2 Inter,system-ui,sans-serif;cursor:pointer;pointer-events:auto;';
+    pill.style.cssText = 'display:none;position:absolute;z-index:44;align-items:center;gap:2px;padding:3px;border-radius:999px;border:1px solid var(--bar-border,#334561);background:var(--panel-bg,#0f1520);color:var(--bar-text,#e2e8f0);box-shadow:0 8px 24px rgba(0,0,0,0.42);font:600 12px/1.2 Inter,system-ui,sans-serif;pointer-events:auto;touch-action:none;';
+    const mkPillBtn = (id, label, fn) => {
+      const b = document.createElement('button');
+      b.id = id; b.type = 'button'; b.textContent = label;
+      b.style.cssText = 'border:none;background:transparent;color:inherit;padding:5px 11px;border-radius:999px;font:inherit;cursor:pointer;white-space:nowrap;';
+      b.addEventListener('pointerdown', (e) => e.stopPropagation());
+      b.addEventListener('click', (e) => { e.stopPropagation(); fn(); });
+      return b;
+    };
+    pill.append(
+      mkPillBtn('lv-pill-copy', 'Copy', () => { this.copySelection(true); this.clear(); }),
+      mkPillBtn('lv-pill-all', 'Select All', () => { this.touchUI = true; this.selectAll(); }),
+      mkPillBtn('lv-pill-close', '✕', () => this.clear()),
+    );
     pill.addEventListener('pointerdown', (e) => e.stopPropagation());
-    pill.addEventListener('click', (e) => { e.stopPropagation(); this.copySelection(true); pill.style.display = 'none'; });
     container.appendChild(pill);
     this.pillEl = pill;
+
+    const mkHandle = (side) => {
+      const h = document.createElement('div');
+      h.id = side === 'start' ? 'lv-sel-h-start' : 'lv-sel-h-end';
+      h.style.cssText = 'display:none;position:absolute;z-index:42;width:36px;height:36px;margin-left:-18px;margin-top:-4px;pointer-events:auto;touch-action:none;cursor:grab;';
+      const drop = document.createElement('div');
+      const rad = side === 'start' ? '50% 0 50% 50%' : '0 50% 50% 50%';
+      const offX = side === 'start' ? '-7px' : '7px';
+      drop.style.cssText = `width:15px;height:15px;margin:4px auto 0;background:var(--accent,#3b82f6);border:2px solid #fff;box-shadow:0 2px 8px rgba(0,0,0,0.38);border-radius:${rad};transform:translateX(${offX});pointer-events:none;`;
+      h.appendChild(drop);
+      h.dropEl = drop;
+      h.addEventListener('pointerdown', (e) => {
+        e.stopPropagation();
+        e.preventDefault();
+        this._beginHandleDrag(side, e);
+      });
+      h.addEventListener('pointermove', (e) => {
+        if (!this.handleDrag || this.handleDrag.pointerId !== e.pointerId) return;
+        e.stopPropagation();
+        e.preventDefault();
+        this._moveHandleDrag(e);
+      });
+      const endH = (e) => {
+        if (!this.handleDrag || this.handleDrag.pointerId !== e.pointerId) return;
+        e.stopPropagation();
+        this._endHandleDrag();
+      };
+      h.addEventListener('pointerup', endH);
+      h.addEventListener('pointercancel', endH);
+      container.appendChild(h);
+      return h;
+    };
+    this.handleStartEl = mkHandle('start');
+    this.handleEndEl = mkHandle('end');
 
     const toast = document.createElement('div');
     toast.id = 'lv-sel-toast';
@@ -866,6 +915,11 @@ export class SelectionController {
     this.pillEl.style.display = 'none';
   }
 
+  _hideHandles() {
+    this.handleStartEl.style.display = 'none';
+    this.handleEndEl.style.display = 'none';
+  }
+
   _flashToast(msg = 'Copied to clipboard') {
     this.toastEl.textContent = msg;
     this.toastEl.style.display = 'block';
@@ -874,15 +928,20 @@ export class SelectionController {
   }
 
   clear(render = true) {
-    const had = this.hasSelection() || this.dragging || !!this.pending;
+    const had = this.hasSelection() || this.dragging || !!this.pending || this.touchUI;
     this.anchor = null;
     this.focus = null;
     this.paneKey = null;
     this.paneClip = null;
     this.dragging = false;
+    this.dragMode = 'char';
+    this.originRange = null;
+    this.touchUI = false;
+    this.handleDrag = null;
     this.pending = null;
     this._stopAutoScroll();
     this.hideMenu();
+    this._hideHandles();
     this._clearMirror();
     if (had && render) this.host.scheduleRender();
   }
@@ -1189,6 +1248,11 @@ export class SelectionController {
     const isWord = (ch) => WORD_CHAR_RE.test(ch);
     const isSpace = (ch) => /\s/.test(ch);
     const cls = (ch) => (isWord(ch) ? 1 : (isSpace(ch) ? 2 : 3));
+    // When double-tapping a space/gap between words, snap cleanly to the adjacent word
+    if (cls(text[i]) === 2) {
+      if (i + 1 < text.length && isWord(text[i + 1])) i++;
+      else if (i > 0 && isWord(text[i - 1])) i--;
+    }
     const target = cls(text[i]);
     let s = i, e = i + 1;
     while (s > 0 && cls(text[s - 1]) === target) s--;
@@ -1217,7 +1281,7 @@ export class SelectionController {
     return { start: { id: runs[s].id, off: 0 }, end: { id: runs[e].id, off: runs[e].text.length } };
   }
 
-  selectWordAt(px, py, showPill = false) {
+  selectWordAt(px, py, showTouchUI = false) {
     const idx = this._buildIndex();
     const pane = this._findPaneForPoint(idx, px, py);
     if (!pane) return false;
@@ -1230,23 +1294,99 @@ export class SelectionController {
     this.paneClip = { ...pane.clip };
     this.anchor = { id: hit.run.id, off: s };
     this.focus = { id: hit.run.id, off: e };
+    this.originRange = { start: { id: hit.run.id, off: s }, end: { id: hit.run.id, off: e } };
+    this.touchUI = !!showTouchUI;
     this._syncMirror();
     this.host.scheduleRender();
-    if (showPill) {
-      const x0 = hit.run.x + this._measurePrefix(hit.run, s);
-      const x1 = hit.run.x + this._measurePrefix(hit.run, e);
-      const cx = Math.max(12, Math.min((this.host.viewW || 360) - 72, (x0 + x1) * 0.5 - 26));
-      const cy = Math.max(8, hit.run.y - 34);
-      this.pillEl.style.left = `${Math.round(cx)}px`;
-      this.pillEl.style.top = `${Math.round(cy)}px`;
-      this.pillEl.style.display = 'block';
-    }
     return true;
+  }
+
+  beginTouchWordDrag(px, py) {
+    if (!this.selectWordAt(px, py, true)) return false;
+    this.dragging = true;
+    this.dragMode = 'word';
+    this.lastDragPt = [px, py];
+    this.pillEl.style.display = 'none';
+    return true;
+  }
+
+  updateTouchDrag(px, py) {
+    if (!this.dragging) return false;
+    this.lastDragPt = [px, py];
+    this._updateDragFocus(px, py);
+    this._checkAutoScroll(px, py);
+    return true;
+  }
+
+  endTouchDrag() {
+    if (!this.dragging) return false;
+    this.dragging = false;
+    this.dragMode = 'char';
+    this._stopAutoScroll();
+    this._syncMirror();
+    setTimeout(() => { if (this.hasSelection() && !this.dragging) this._syncMirror(); }, 0);
+    this.host.scheduleRender();
+    return true;
+  }
+
+  _beginHandleDrag(side, e) {
+    const rng = this._orderedRange();
+    if (!rng) return;
+    const { sRun, eRun, sOff, eOff } = rng;
+    // Lock anchor to the opposite endpoint so dragging this handle smoothly moves focus (even crossing over!)
+    if (side === 'start') {
+      this.anchor = { id: eRun.id, off: eOff };
+      this.focus = { id: sRun.id, off: sOff };
+    } else {
+      this.anchor = { id: sRun.id, off: sOff };
+      this.focus = { id: eRun.id, off: eOff };
+    }
+    this.dragMode = 'char';
+    this.originRange = null;
+    this.dragging = true;
+    this.touchUI = true;
+    this.handleDrag = { side, pointerId: e.pointerId };
+    this.pillEl.style.display = 'none';
+    const el = side === 'start' ? this.handleStartEl : this.handleEndEl;
+    try { el.setPointerCapture(e.pointerId); } catch {}
+    this._moveHandleDrag(e);
+  }
+
+  _moveHandleDrag(e) {
+    const [px, py] = this.host._pt(e);
+    // Offset vertically above the teardrop so the user's thumb never hides the target line
+    const aimY = py - 18;
+    this.lastDragPt = [px, aimY];
+    this._updateDragFocus(px, aimY);
+    this._checkAutoScroll(px, aimY);
+  }
+
+  _endHandleDrag() {
+    if (this.handleDrag) {
+      const el = this.handleDrag.side === 'start' ? this.handleStartEl : this.handleEndEl;
+      try { el.releasePointerCapture(this.handleDrag.pointerId); } catch {}
+    }
+    this.handleDrag = null;
+    this.dragging = false;
+    this.dragMode = 'char';
+    this._stopAutoScroll();
+    this._syncMirror();
+    setTimeout(() => { if (this.hasSelection() && !this.dragging) this._syncMirror(); }, 0);
+    this.host.scheduleRender();
+  }
+
+  _cmpPos(idx, a, b) {
+    const ra = idx.byId.get(a.id), rb = idx.byId.get(b.id);
+    if (!ra || !rb) return 0;
+    if (ra.order !== rb.order) return ra.order - rb.order;
+    return a.off - b.off;
   }
 
   onPointerDown(e, opts = {}) {
     if (e.button !== 0) return false;
     this.suppressLinkClick = false;
+    this.touchUI = false;
+    this._hideHandles();
     this.hideMenu();
     const [px, py] = this.host._pt(e);
     const idx = this._buildIndex();
@@ -1282,8 +1422,11 @@ export class SelectionController {
       this.paneClip = { ...pane.clip };
       this.anchor = { id: hit.run.id, off: s };
       this.focus = { id: hit.run.id, off: en };
-      this.dragging = false;
+      this.originRange = { start: { id: hit.run.id, off: s }, end: { id: hit.run.id, off: en } };
+      this.dragMode = 'word';
+      this.dragging = true;
       this.pending = null;
+      this.lastDragPt = [px, py];
       this._syncMirror();
       this.host.scheduleRender();
       return true;
@@ -1294,8 +1437,11 @@ export class SelectionController {
       this.paneClip = { ...pane.clip };
       this.anchor = pb.start;
       this.focus = pb.end;
-      this.dragging = false;
+      this.originRange = { start: { ...pb.start }, end: { ...pb.end } };
+      this.dragMode = 'para';
+      this.dragging = true;
       this.pending = null;
+      this.lastDragPt = [px, py];
       this._syncMirror();
       this.host.scheduleRender();
       return true;
@@ -1303,6 +1449,8 @@ export class SelectionController {
 
     // Single press: arm pending drag (do not clear yet if fromLink until drag or click resolves)
     if (!opts.fromLink && this.hasSelection()) this.clear();
+    this.dragMode = 'char';
+    this.originRange = null;
     this.pending = {
       x: px, y: py, clientX: e.clientX, clientY: e.clientY,
       fromLink: !!opts.fromLink, paneKey: pane.key, paneClip: { ...pane.clip },
@@ -1314,11 +1462,14 @@ export class SelectionController {
 
   onPointerMove(e) {
     if (!this.pending && !this.dragging) return false;
+    if (this.handleDrag) return true;
     const [px, py] = this.host._pt(e);
     this.lastDragPt = [px, py];
     if (this.pending && !this.dragging) {
       if (Math.hypot(e.clientX - this.pending.clientX, e.clientY - this.pending.clientY) < 4) return false;
       this.dragging = true;
+      this.dragMode = 'char';
+      this.originRange = null;
       this.paneKey = this.pending.paneKey;
       this.paneClip = this.pending.paneClip;
       this.anchor = this.pending.anchor;
@@ -1333,9 +1484,12 @@ export class SelectionController {
   }
 
   onPointerUp() {
+    if (this.handleDrag) { this._endHandleDrag(); return true; }
     const wasDragging = this.dragging;
     this.pending = null;
     this.dragging = false;
+    this.dragMode = 'char';
+    this.originRange = null;
     this._stopAutoScroll();
     if (this.suppressLinkClick) setTimeout(() => { this.suppressLinkClick = false; }, 0);
     if (wasDragging) {
@@ -1353,6 +1507,48 @@ export class SelectionController {
     const anchorRun = this.anchor ? idx.byId.get(this.anchor.id) : null;
     const hit = this._hitTestPane(pane, px, py, anchorRun ? anchorRun.isRail : null);
     if (!hit) return;
+
+    if (this.dragMode === 'word' && this.originRange) {
+      this._ensureRunMetrics(hit.run);
+      const [ws, we] = this._wordBounds(hit.run.text, hit.off);
+      const curS = { id: hit.run.id, off: ws }, curE = { id: hit.run.id, off: we };
+      let nextA, nextF;
+      if (this._cmpPos(idx, curE, this.originRange.end) >= 0) {
+        nextA = this.originRange.start;
+        nextF = curE;
+      } else if (this._cmpPos(idx, curS, this.originRange.start) <= 0) {
+        nextA = this.originRange.end;
+        nextF = curS;
+      } else {
+        nextA = this.originRange.start;
+        nextF = this.originRange.end;
+      }
+      if (!this.anchor || !this.focus || this.anchor.id !== nextA.id || this.anchor.off !== nextA.off || this.focus.id !== nextF.id || this.focus.off !== nextF.off) {
+        this.anchor = nextA;
+        this.focus = nextF;
+        this.host.scheduleRender();
+      }
+      return;
+    }
+
+    if (this.dragMode === 'para' && this.originRange) {
+      const pb = this._paragraphBounds(pane, hit.run);
+      let nextA, nextF;
+      if (this._cmpPos(idx, pb.end, this.originRange.end) >= 0) {
+        nextA = this.originRange.start;
+        nextF = pb.end;
+      } else {
+        nextA = this.originRange.end;
+        nextF = pb.start;
+      }
+      if (!this.anchor || !this.focus || this.anchor.id !== nextA.id || this.anchor.off !== nextA.off || this.focus.id !== nextF.id || this.focus.off !== nextF.off) {
+        this.anchor = nextA;
+        this.focus = nextF;
+        this.host.scheduleRender();
+      }
+      return;
+    }
+
     if (!this.focus || this.focus.id !== hit.run.id || this.focus.off !== hit.off) {
       this.focus = { id: hit.run.id, off: hit.off };
       this.host.scheduleRender();
@@ -1499,11 +1695,66 @@ export class SelectionController {
     return true;
   }
 
+  _syncTouchUI(rng, active) {
+    if (!this.touchUI || !rng) {
+      this._hideHandles();
+      if (!this.touchUI) this.pillEl.style.display = 'none';
+      return;
+    }
+    const { sRun, eRun, sOff, eOff } = rng;
+    this._ensureRunMetrics(sRun);
+    this._ensureRunMetrics(eRun);
+    const accent = active?.accent || '#3b82f6';
+    const sx = sRun.x + this._measurePrefix(sRun, Math.min(sOff, sRun.text.length));
+    const sy = sRun.y + sRun.sz * 1.32;
+    const sVis = sRun.y + sRun.h >= sRun.cy && sRun.y <= sRun.cy + sRun.ch;
+    if (sVis) {
+      this.handleStartEl.style.left = `${Math.round(sx)}px`;
+      this.handleStartEl.style.top = `${Math.round(sy)}px`;
+      this.handleStartEl.dropEl.style.background = accent;
+      this.handleStartEl.style.display = 'block';
+    } else {
+      this.handleStartEl.style.display = 'none';
+    }
+
+    const ex = eRun.x + this._measurePrefix(eRun, Math.min(eOff, eRun.text.length));
+    const ey = eRun.y + eRun.sz * 1.32;
+    const eVis = eRun.y + eRun.h >= eRun.cy && eRun.y <= eRun.cy + eRun.ch;
+    if (eVis) {
+      this.handleEndEl.style.left = `${Math.round(ex)}px`;
+      this.handleEndEl.style.top = `${Math.round(ey)}px`;
+      this.handleEndEl.dropEl.style.background = accent;
+      this.handleEndEl.style.display = 'block';
+    } else {
+      this.handleEndEl.style.display = 'none';
+    }
+
+    if (this.dragging) {
+      this.pillEl.style.display = 'none';
+      return;
+    }
+    if (sVis || eVis) {
+      const vw = this.host.viewW || 360;
+      const anchorX = sVis && eVis ? (sx + ex) * 0.5 : (sVis ? sx : ex);
+      const topY = sVis ? sRun.y : eRun.y;
+      const botY = eVis ? ey : sy;
+      const pillW = 176;
+      const left = Math.max(8, Math.min(vw - pillW - 8, anchorX - pillW * 0.5));
+      const top = topY > 46 ? (topY - 40) : Math.min((this.host.viewH || 640) - 44, botY + 26);
+      this.pillEl.style.left = `${Math.round(left)}px`;
+      this.pillEl.style.top = `${Math.round(top)}px`;
+      this.pillEl.style.display = 'flex';
+    } else {
+      this.pillEl.style.display = 'none';
+    }
+  }
+
   draw(gl, prog, vao, vbo, locRes, locDpr, pw, ph, dpr) {
     const rng = this._orderedRange();
-    if (!rng) return;
+    if (!rng) { this._hideHandles(); return; }
     const { pane, sRun, eRun, sOff, eOff } = rng;
     const active = this.host.getActiveTheme();
+    this._syncTouchUI(rng, active);
     const isLight = active ? active.isLight : (this.host.themeName === 'nordic' || this.host.themeName === 'sepia');
     const fillCol = hexToAbgrAlpha(active?.accent, isLight ? 0x42 : 0x5c, isLight ? 0x42cc6633 : 0x5cf6823b);
 
