@@ -89,7 +89,42 @@ Immediately after `pass3_heights_and_positions` completes each frame, classify u
 
 ---
 
-## 3. Acceptance Checklist
+## 3. Native SSE-Style Server Push Over Open `https://` `GET` Streams (No WebSockets)
+
+Do **not** introduce WebSockets for `LexShell` or `LexDoc` live updates. Downstream server push uses standard, long-lived HTTP/2 and HTTP/3 `GET` response bodies (the SSE lifecycle model applied directly to binary TLV frames and textual `.lexsh`/`.lexd` streams), while upstream user actions use standard `POST`/`GET` requests multiplexed over the same connection.
+
+### A. Stream Lifecycle on `<Mount>` & Top-Level Loads
+- **Finite Snapshot:** Server sends `MOUNT_SNAPSHOT (0x10)` and closes the HTTP response stream (`END_STREAM`). Compositor marks the stream complete and does not reconnect.
+- **Live Push Stream (`live`):** Server sends `MOUNT_SNAPSHOT (0x10)` without closing the HTTP response body, flushing subsequent `PATCH_TREE (0x11)`, `TOAST`, or appended `LexDoc` block frames over time (with `Cache-Control: no-cache` and `X-Accel-Buffering: no` for legacy reverse proxies).
+- **Wasm Shim Compatibility:** In the browser polyfill, consume live push streams via standard `fetch()` `ReadableStream` (`response.body.getReader()`), avoiding `WebSocket` dependencies completely.
+
+### B. Reconnection, Keep-Alive, & Thundering-Herd Protection
+- **Heartbeat Frame (`FrameOp = 0x00 / HEARTBEAT`):** Zero-payload frame (or `#\n` comment line in textual stream mode) ignored by the arena decoder, flushed every ~30–45 s to prevent idle proxy timeouts.
+- **Automatic Resume Header (`Lex-Resume-Epoch`):** Equivalent to SSE's `Last-Event-ID`. If an open live `GET` stream drops unexpectedly (without an explicit `STREAM_DONE (0x0F)` frame or `204 No Content`), `LexView` reconnects with **exponential backoff + random jitter**, sending `Lex-Resume-Epoch: <last_applied_epoch>` so the server can either replay missed deltas or send a fresh `MOUNT_SNAPSHOT`.
+- **Clean Termination:** A `STREAM_DONE (0x0F)` frame (or HTTP `204 No Content` on reconnect) signals that a live event (e.g., a finished auction or completed AI generation) has concluded permanently and suppresses further reconnects.
+
+---
+
+## 4. Multiplayer Canvas Sync via Parent-Bound HTTP/3 `WebTransport` Capabilities
+
+Keep `.lexw` widgets strictly zero-ambient-network (no arbitrary `fetch` or raw socket syscalls inside `.lexw`) and do **not** introduce WebSockets. For high-frequency collaborative surfaces (Miro/Figma whiteboards, multiplayer editors, CAD), the parent `LexShell` explicitly binds a scoped HTTP/3 `WebTransport` channel capability (`channel:<name>="https://..."`) onto the `<Widget>` tag.
+
+### A. Two-Tier Collaboration Model
+- **Discrete Multi-User UIs (Kanban boards, shared checklists, live polls):** Pure `LexShell` — standard open-`GET` SSE push downstream + standard HTTP/3 `POST` actions upstream.
+- **Continuous 30–60 Hz Multiplayer Surfaces (Miro/Figma `.lexw` canvases):** Parent-granted `WebTransport` session over the existing `https://` QUIC connection:
+  - **Ephemeral Presence (live cursors, laser pointers, camera boxes):** Unreliable **QUIC / WebTransport Datagrams** (RFC 9297) — zero head-of-line blocking, stale dropped packets skipped automatically.
+  - **Durable State Deltas (CRDT ops, batched pen strokes, shape transforms):** Reliable **WebTransport Bidirectional Streams** (typically batched every 30–50 ms while rendering locally at 120 Hz).
+
+### B. `.lexw` Host Sandbox ABI Addition (Integer Handles Only — Never URLs or Raw Sockets)
+Exposed to `.lexw` instances **only** when explicitly declared by the parent `<Widget channel:sync="https://...">`:
+- `host_chan_send_datagram(chan_handle: u32, ptr: *const u8, len: u32) -> i32` *(non-blocking; drops if congested)*
+- `host_chan_write_stream(chan_handle: u32, ptr: *const u8, len: u32) -> i32` *(reliable ordered delta pipe)*
+- Host callbacks: `lexw_on_chan_datagram(chan_handle: u32, ptr: *const u8, len: u32)` and `lexw_on_chan_stream(chan_handle: u32, ptr: *const u8, len: u32)`.
+- **HTTP/2 Corporate Proxy Fallback:** If UDP/443 is blocked on the client network, the compositor (or Wasm shim) transparently multiplexes `host_chan_*` calls over an HTTP/2 Extended `CONNECT` stream so `.lexw` widget bytecode remains 100% transport-agnostic.
+
+---
+
+## 5. Acceptance Checklist
 - [ ] Zero scripting expressions, ambient cross-origin credential rules, or CSS-style media queries / layout-shifting attributes introduced.
 - [ ] `OP_LEAF_IMAGE (0x24)`, `OP_LEAF_MOUNT (0x23)`, and `OP_LEAF_FILE_INPUT (0x25)` preserve 1-to-1 `.lexsh` text/binary round-tripping (`<Mount ... defer="visible" />`, `<Image src="..." aspect="16:9" />`, `<FileInput accept="image/*" max_dim="2048" multiple="true" name="listing_photos" strip_exif="true" />`).
 - [ ] `.lexw` sandbox ABI remains zero-filesystem and zero-network by default (receiving file buffers only when explicitly bound from a user-activated `<FileInput>` capability).
