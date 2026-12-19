@@ -378,9 +378,9 @@ function loadMail() {
   ex.lv_init(1280, 800);
   ex.lv_set_rtl(0);
   withStr(mailShell, (p, n) => ex.lv_load_shell(p, n));
-  withStr("ui:///mail/folders", (kp, kn) => withStr(mailFolders, (dp, dn) => ex.lv_mount_stream(kp, kn, 1, dp, dn)));
-  withStr("ui:///mail/inbox/threads", (kp, kn) => withStr(mailThreads, (dp, dn) => ex.lv_mount_stream(kp, kn, 1, dp, dn)));
-  withStr("doc:///mail/messages/msg-402", (kp, kn) => withStr(mailMsg, (dp, dn) => ex.lv_mount_stream(kp, kn, 2, dp, dn)));
+  withStr("/mail/folders", (kp, kn) => withStr(mailFolders, (dp, dn) => ex.lv_mount_stream(kp, kn, 1, dp, dn)));
+  withStr("/mail/inbox/threads", (kp, kn) => withStr(mailThreads, (dp, dn) => ex.lv_mount_stream(kp, kn, 1, dp, dn)));
+  withStr("/mail/messages/msg-402", (kp, kn) => withStr(mailMsg, (dp, dn) => ex.lv_mount_stream(kp, kn, 2, dp, dn)));
 }
 
 {
@@ -418,7 +418,7 @@ function loadMail() {
   ex.lv_pointer_down(Math.round(starredTxt.x + 10), Math.round(starredTxt.y + 5));
   assert.equal(getParam("folder"), "starred", "clicking Starred folder must update folder param");
   const folderEvts = readEvents();
-  assert.ok(folderEvts.some((e) => e.kind === 2 && e.a === "ui:///mail/starred/threads"), "clicking folder must emit stream fetch event");
+  assert.ok(folderEvts.some((e) => e.kind === 2 && e.a === "/mail/starred/threads"), "clicking folder must emit stream fetch event");
 
   // Reset to inbox & click Marcus Chen thread (msg-401)
   withStr("folder", (kp, kn) => withStr("inbox", (vp, vn) => ex.lv_set_param(kp, kn, vp, vn)));

@@ -1,7 +1,5 @@
-/* LexView Stage 2 WebGL2 SDF + Text Atlas + Interactive Compositor Host
- * Zero-copy WASM SDF quads, WebGL2 text atlas, per-pane 120Hz scrolling,
- * post-layout frustum scheduler execution, native IME input overlay, and .lexw slot sandboxes. */
-import { LexWWidgetSurface, buildMediaSlotEl } from './lexw-runner.js';
+/* LexView WebGL2 SDF + Text Atlas + Interactive Compositor Host */
+import { LexWWidgetSurface, buildMediaSlotEl, buildImageSlotEl } from './lexw-runner.js';
 
 const QUAD_VERT = `#version 300 es
 precision highp float; precision highp int;
@@ -86,8 +84,11 @@ void main() {
   vec2 cd = min(fp - v_clip.xy, v_clip.xy + v_clip.zw - fp) * u_dpr;
   float c = clamp(min(cd.x, cd.y) + 0.5, 0.0, 1.0);
   if (c <= 0.0) discard;
-  float a = v_col.a * texture(u_atlas, v_uv).a * c;
-  if (a <= 0.004) discard;
+  float ta = texture(u_atlas, v_uv).a;
+  if (ta <= 0.004) discard;
+  float luma = dot(v_col.rgb, vec3(0.299, 0.587, 0.114));
+  float g = mix(1.04, 0.84, smoothstep(0.25, 0.75, luma));
+  float a = v_col.a * pow(ta, g) * c;
   out_col = vec4(v_col.rgb * a, a);
 }`;
 
@@ -124,8 +125,8 @@ class TextAtlas {
     this.tex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, this.tex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, size, size, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     this.scratch = document.createElement('canvas');
@@ -416,9 +417,9 @@ export class LexViewHost {
 
   resize() {
     const dpr = window.devicePixelRatio || 1, r = this.canvas.getBoundingClientRect();
-    const w = Math.max(1, Math.round(r.width)), h = Math.max(1, Math.round(r.height));
+    const pw = Math.max(1, Math.round(r.width * dpr)), ph = Math.max(1, Math.round(r.height * dpr));
+    const w = Math.max(1, Math.round(pw / dpr)), h = Math.max(1, Math.round(ph / dpr));
     this.viewW = w; this.viewH = h;
-    const pw = Math.round(w * dpr), ph = Math.round(h * dpr);
     if (this.canvas.width !== pw || this.canvas.height !== ph) { this.canvas.width = pw; this.canvas.height = ph; }
     if (this.atlas.dpr !== dpr) this.atlas.reset(dpr);
     this.ex.lv_resize(w, h);
@@ -471,7 +472,9 @@ export class LexViewHost {
         if (!len || cw <= 0 || ch <= 0 || y + sz * 1.5 < cy || y > cy + ch) continue;
         const e = this.atlas.get(this.readStr(tu32[b + 9], len), sz, tu32[b + 3]);
         const o = drawn * 13;
-        oF[o] = tf32[b] - e.pad; oF[o + 1] = y - e.pad; oF[o + 2] = e.w; oF[o + 3] = e.h;
+        oF[o] = Math.round((tf32[b] - e.pad) * dpr) / dpr;
+        oF[o + 1] = Math.round((y - e.pad) * dpr) / dpr;
+        oF[o + 2] = e.w; oF[o + 3] = e.h;
         oF[o + 4] = e.u0; oF[o + 5] = e.v0; oF[o + 6] = e.u1; oF[o + 7] = e.v1;
         oU[o + 8] = tu32[b + 4]; oF[o + 9] = tf32[b + 5]; oF[o + 10] = cy; oF[o + 11] = cw; oF[o + 12] = ch;
         drawn++;
@@ -528,7 +531,7 @@ export class LexViewHost {
             el.dataset.state = String(state);
           } else {
             if (el) el.remove();
-            el = this.buildSlotCard(id, kind, uri, state);
+            el = this.buildSlotCard(id, kind, uri, state, w, h);
             el.dataset.uri = uri; el.dataset.kind = String(kind); el.dataset.state = String(state);
             this.slotLayer.appendChild(el);
             this.slotEls.set(id, el);
@@ -548,8 +551,8 @@ export class LexViewHost {
     return sCount;
   }
 
-  buildSlotCard(id, kind, uri, state) {
-    if (kind === 1 && uri.startsWith('pkg://')) {
+  buildSlotCard(id, kind, uri, state, w, h) {
+    if (kind === 1 && (uri.endsWith('.lexw') || uri.includes('cap-partition'))) {
       const el = document.createElement('div');
       el.className = 'lv-slot lv-slot-lexw';
       const wSurf = new LexWWidgetSurface('./widgets/cap-partition.lexw.wasm', this.themeName);
@@ -565,6 +568,7 @@ export class LexViewHost {
         this.render();
       });
     }
+    if (kind === 3) return buildImageSlotEl(uri, w, h);
     const el = document.createElement('div');
     el.className = 'lv-slot lv-slot-embed';
     return el;

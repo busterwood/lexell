@@ -17,7 +17,7 @@ I wanted the quick edit–compile–run loop I remember from Turbo Pascal, with 
 
 **In active development.** The language and library APIs may change. You can try it today from a source checkout.
 
-[Performance](#performance) · [Concurrency](#concurrency-without-threads-or-locks) · [Quick start](#quick-start) · [LexDB](#lexdb) · [LexWeb](#lexweb) · [LexJS](#lexjs) · [LexKernel](#lexkernel) · [LexDesk](#lexdesk) · [LexPlex](#lexplex) · [Why I built Lexell](#why-i-built-lexell) · [Documentation](#documentation)
+[Performance](#performance) · [Concurrency](#concurrency-without-threads-or-locks) · [Quick start](#quick-start) · [LexDB](#lexdb) · [LexWeb](#lexweb) · [LexView](#lexview) · [LexJS](#lexjs) · [LexKernel](#lexkernel) · [LexDesk](#lexdesk) · [LexPlex](#lexplex) · [Why I built Lexell](#why-i-built-lexell) · [Documentation](#documentation)
 
 ## Performance
 
@@ -227,6 +227,10 @@ This also prints `24.49`. The repository includes [other command-line tools, a R
 
 [LexWeb](LEXWEB.md) is a clean-room, multi-process desktop web browser written from scratch in Lexell and rendered by [LexUI](LEXUI.md) — with no Chromium, Gecko, or WebKit underneath. It keeps memory usage low (~9–20 MiB for lightweight reading tabs, ~16 MB total across all compiled executables, automatic background tab trimming, same-origin tab sharing, and configurable sleeping-tab eviction with zero idle CPU wakeups), isolates each website in a Landlock + seccomp-BPF sandboxed process, and blocks common ads and trackers out of the box. [LEXWEB.md](LEXWEB.md) has screenshots, memory numbers, shortcuts, and build/run instructions.
 
+## LexView
+
+[LexView](LEXVIEW.md) is a clean-slate networked surface compositor and **~68 KiB gzipped WebAssembly + WebGL2 browser shim** compiled from pure Lexell (`lxlc --wasm`), separating spatial application chrome (`LexShell`), zero-build semantic prose (`LexDoc`), and zero-network compute widgets (`.lexw`) over standard `https://` and HTTP `Content-Type` negotiation. It includes a deterministic `O(N)` 4-rule layout engine with automatic Right-to-Left mirroring, Parnas `<Module>` scope salting, a post-layout Frustum Scheduler, lossless 1-to-1 binary TLV wire framing, and a standalone zero-network `.lexw` CAP Theorem partition simulator. [LEXVIEW.md](LEXVIEW.md) has screenshots, bundle sizes, and build/run instructions.
+
 ## LexJS
 
 [LexJS](LEXJS.md) is a clean-room JavaScript engine written in 100% pure Lexell (`17,162` LOC across 8 modules, `1.1 MB` standalone CLI) with an AST-less single-pass bytecode compiler, a 4 GB virtual pointer cage with generational Cheney Nursery + bitmap Old-Gen GC, scalar/AVX2 polymorphic inline caches, and a strict `W^X` Tier-1 x86-64-v3 baseline JIT. On Octane 2.0 (17/17) it scores **11,602** (**2.54×** QuickJS, **1.63×** V8 `--jitless`), and on SunSpider 1.0.2 (26/26) it finishes in **186.5 ms** (**1.98×** QuickJS, **1.48×** V8 `--jitless`, beating full V8 JIT on 9/26 tests). [LEXJS.md](LEXJS.md) has the full benchmark tables, architecture overview, and reproduction steps.
@@ -281,6 +285,7 @@ See the [database streaming design](lexell/design/db-streaming.md) for an exampl
 | [LexDesk](LEXDESK.md) and [technical reference](lexell/kernel-poc/docs/LEXDESK.md) | Native tiling desktop on LexellKernel/LexOS: LexBar, workspaces, terminals, launcher, LexUI apps, multi-head GOP and DP MST hot-attach. |
 | [LexUI](LEXUI.md) | A graphical toolkit built around a display protocol: one app can run in a local window, in a headless test, or across the network. |
 | [LexWeb](LEXWEB.md) | A fast, low-memory, multi-process web browser built from scratch in Lexell with sandboxed tabs, sleeping-tab memory caps, and built-in tracker blocking. |
+| [LexView](LEXVIEW.md) | A networked surface compositor (`LexShell`, `LexDoc`, `.lexw`) and ~68 KiB gzipped WebAssembly + WebGL2 shim compiled from Lexell via `lxlc --wasm`. |
 | [LexJS](LEXJS.md) | A clean-room ~17K LOC pure-Lexell JavaScript engine with a 4 GB pointer-cage GC, scalar/AVX2 inline caches, and a strict `W^X` Tier-1 x86-64-v3 JIT. |
 | [LexPlex](LEXPLEX.md) and [deep dives](lexell/docs/lexplex/failover-and-partitions.md) | Multi-server clustering without Kubernetes: 2–4 ms failover, canary kernel rollouts, `LexCAS` deduplicated containers, and `LexWire` DNS/VIP priority routing. |
 | [lxa](LXA.md) and its [design](lexell/design/lxa.md) | The terminal coding agent: features, memory measurements, and how it is built and tested. |

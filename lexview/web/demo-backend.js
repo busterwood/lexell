@@ -1,5 +1,10 @@
 /* Static In-Browser Hypermedia Router for LexView Mail Demo (zero server needed!)
- * Serves ui:///mail/{folder}/threads, doc:///mail/messages/{id}, and GET /mail/search?q=... */
+ * Serves standard https:// paths with HTTP Content-Type negotiation:
+ *   - /mail/folders, /mail/{folder}/threads  -> text/lex-shell
+ *   - /mail/messages/{id}                    -> text/lex-doc
+ *   - *.lexw                                 -> application/lex-widget
+ *   - /media/*.mp4                           -> video/mp4
+ * Enforces slot expect="doc|shell|media" contracts for untrusted content isolation! */
 
 const MESSAGES = {
   'msg-402': {
@@ -11,7 +16,7 @@ const MESSAGES = {
   'msg-401': {
     folder: 'inbox', starred: true, sender: 'Marcus Chen', time: '09:41', badge: 'WASM',
     subject: 'WASM size budget check: under 150 KB',
-    snippet: 'Freestanding wasm32-clang -Oz hits 57 KB gzipped.',
+    snippet: 'Freestanding wasm32-clang -Oz hits ~58 KB gzipped.',
     doc: `---
 title: WASM size budget check: under 150 KB
 published: 2026-12-19T09:41:00Z
@@ -22,14 +27,14 @@ tags: [wasm, performance, budget]
 
 **From:** Marcus Chen \`marcus@lexview.dev\` — **To:** Core Engineering
 
-Stage 2 adds the lossless binary TLV codec, post-layout frustum scheduler, Parnas module scope salting, logical RTL mirroring, \`<Def>\` template expansion, and full pointer/wheel/keyboard hit-testing—while keeping the entire freestanding \`lexview.wasm\` binary **under 150 KB raw**!
+The complete LexView compositor—including both \`LexShell\` and \`LexDoc\` parsers, deterministic layout, lossless binary TLV codec (\`0x23\`/\`0x24\`/\`0x25\`/\`0x39\`), post-layout frustum scheduler, Parnas module scope salting, logical RTL mirroring, \`<Def>\` template expansion, and full pointer/wheel/keyboard hit-testing—compiles to **under 150 KiB raw** (~58 KiB gzipped)!
 
-> **The 30,000-Line Litmus Test:** Keeping userland widgets like the CAP simulator in isolated \`.lexw\` packages keeps the compositor kernel lean and fast.
+> **The 30,000-Line Litmus Test:** Keeping userland widgets like the CAP simulator in isolated \`.lexw\` packages (\`application/lex-widget\` + \`integrity="sha256-..."\`) keeps the compositor kernel lean and fast.
 
 ## Binary Breakdown
 
-- **Core Compositor (\`lexview.wasm\`):** < 150 KB raw, ~57 KB gzipped — includes both \`LexShell\` and \`LexDoc\` parsers, layout, TLV codec, and frustum scheduler.
-- **CAP Simulator (\`cap-partition.lexw.wasm\`):** ~15 KB raw, ~6.5 KB gzipped — zero-network sandbox importing only \`wasm_trap\` and \`host_measure_text\`.
+- **Core Compositor (\`lexview.wasm\`):** < 150 KiB raw, ~58 KiB gzipped — includes both \`LexShell\` and \`LexDoc\` parsers, layout, TLV codec, and frustum scheduler.
+- **CAP Simulator (\`cap-partition.lexw.wasm\`):** ~15 KiB raw, ~6.5 KiB gzipped — zero-network sandbox importing only \`wasm_trap\` and \`host_measure_text\`.
 - **Steady-State Heap:** 0 bytes leaked across 250+ consecutive render frames.
 
 \`\`\`sh
@@ -166,7 +171,7 @@ Every \`<Mount module="...">\` receives a deterministic, non-zero \`ModuleScopeI
   'msg-379': {
     folder: 'inbox', starred: false, sender: 'Kenji Watanabe', time: 'Dec 14', badge: 'TLV',
     subject: 'Lossless TLV View Source round-trip',
-    snippet: 'OP_LEAF_MOUNT & OP_LEAF_IMAGE decode 1-to-1 back to .lexsh.',
+    snippet: 'OP_LEAF_MOUNT (with expect) & OP_LEAF_IMAGE decode 1-to-1.',
     doc: `---
 title: Lossless TLV View Source Round-Trip
 published: 2026-12-14T09:50:00Z
@@ -177,7 +182,9 @@ tags: [tlv, protocol, view-source]
 
 **From:** Kenji Watanabe \`kenji@lexview.dev\` — **To:** Core Engineering
 
-\`tlv.lxl\` encodes every \`LexShell\` document into compact binary TLV frames (\`OP_LEAF_MOUNT 0x23\`, \`OP_LEAF_IMAGE 0x24\`, \`ATTR_ACTION 0x39\` with \`NO_PREFETCH 0x80\`) and decodes it back **1-to-1** to canonical human-readable \`.lexsh\` text via \`lv_encode_tlv()\` and \`lv_decode_tlv_to_text()\`.
+\`tlv.lxl\` encodes every \`LexShell\` document into compact binary TLV frames (\`OP_LEAF_MOUNT 0x23\` with \`expect:u8\`, \`OP_LEAF_IMAGE 0x24\`, \`OP_LEAF_FILE_INPUT 0x25\`, \`ATTR_ACTION 0x39\` with \`NO_PREFETCH 0x80\`) and decodes it back **1-to-1** to canonical human-readable \`.lexsh\` text via \`lv_encode_tlv()\` and \`lv_decode_tlv_to_text()\`.
+
+Click **View Source / TLV** in the top host bar to inspect the live binary wire hex and lossless decoded \`.lexsh\` right inside your browser!
 `,
   },
   'msg-501': {
@@ -286,25 +293,61 @@ export class DemoBackend {
     return list.length > 0 ? list[0][0] : 'msg-402';
   }
 
-  async getStream(uri) {
-    if (uri === 'ui:///mail/folders') {
-      return { kind: 1, text: await this.fetchStatic('./demos/mail-folders.lexsh') };
+  validateExpect(expect, contentType) {
+    if (!expect || expect === 'any') return null;
+    if (expect === 'doc' && contentType !== 'text/lex-doc' && contentType !== 'application/lex-doc') {
+      return `expect="doc" rejected response Content-Type "${contentType}" (requires text/lex-doc)`;
     }
-    if (uri === 'ui:///mail/inbox/threads') {
-      return { kind: 1, text: await this.fetchStatic('./demos/mail-threads-inbox.lexsh') };
+    if (expect === 'shell' && contentType !== 'text/lex-shell' && contentType !== 'application/lex-shell') {
+      return `expect="shell" rejected response Content-Type "${contentType}" (requires text/lex-shell or application/lex-shell)`;
     }
-    if (uri.startsWith('ui:///mail/') && uri.endsWith('/threads')) {
-      const folder = uri.slice('ui:///mail/'.length, -'/threads'.length);
-      return { kind: 1, text: this.buildThreadsShell(folder) };
+    if (expect === 'media' && !contentType.startsWith('video/') && !contentType.startsWith('audio/') && contentType !== 'application/moq-track') {
+      return `expect="media" rejected response Content-Type "${contentType}" (requires video/*, audio/*, or application/moq-track)`;
     }
-    if (uri.startsWith('doc:///mail/messages/')) {
-      const id = uri.slice('doc:///mail/messages/'.length);
+    return null;
+  }
+
+  _pack(contentType, body, expect) {
+    const err = this.validateExpect(expect, contentType);
+    if (err) {
+      return { ok: false, rejected: true, status: 415, contentType, expected: expect, error: err, body: '', text: '' };
+    }
+    const kind = contentType === 'text/lex-shell' || contentType === 'application/lex-shell' ? 1
+      : contentType === 'text/lex-doc' || contentType === 'application/lex-doc' ? 2
+      : contentType === 'application/lex-widget' ? 3 : 4;
+    return { ok: true, rejected: false, status: 200, contentType, kind, body, text: body };
+  }
+
+  async getStream(uri, opts = {}) {
+    const expect = opts.expect || 'any';
+    if (uri === '/mail/folders') {
+      return this._pack('text/lex-shell', await this.fetchStatic('./demos/mail-folders.lexsh'), expect);
+    }
+    if (uri === '/mail/inbox/threads') {
+      return this._pack('text/lex-shell', await this.fetchStatic('./demos/mail-threads-inbox.lexsh'), expect);
+    }
+    if (uri.startsWith('/mail/') && uri.endsWith('/threads')) {
+      const folder = uri.slice('/mail/'.length, -'/threads'.length);
+      return this._pack('text/lex-shell', this.buildThreadsShell(folder), expect);
+    }
+    if (uri === '/mail/messages/spoofed-shell') {
+      // Malicious or misconfigured endpoint attempting to inject LexShell UI into a doc-only reader slot!
+      return this._pack('text/lex-shell', '<Col><Button variant="danger" label="Spoofed Chrome" /></Col>', expect);
+    }
+    if (uri.startsWith('/mail/messages/')) {
+      const id = uri.slice('/mail/messages/'.length);
       if (id === 'msg-402') {
-        return { kind: 2, text: await this.fetchStatic('./demos/mail-msg-402.lexd') };
+        return this._pack('text/lex-doc', await this.fetchStatic('./demos/mail-msg-402.lexd'), expect);
       }
       const msg = MESSAGES[id];
-      if (msg && msg.doc) return { kind: 2, text: msg.doc };
-      return { kind: 2, text: `# Message ${id}\n\nNo content available.` };
+      if (msg && msg.doc) return this._pack('text/lex-doc', msg.doc, expect);
+      return this._pack('text/lex-doc', `# Message ${id}\n\nNo content available.`, expect);
+    }
+    if (uri.endsWith('.lexw')) {
+      return this._pack('application/lex-widget', './widgets/cap-partition.lexw.wasm', expect);
+    }
+    if (uri.startsWith('/media/') && uri.endsWith('.mp4')) {
+      return this._pack('video/mp4', uri, expect);
     }
     return null;
   }

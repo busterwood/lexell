@@ -159,7 +159,7 @@ export class LexWWidgetSurface {
         const b = i * tStride;
         ctx.font = widgetFont(f32[b + 2], u32[b + 3]);
         ctx.fillStyle = abgrToCss(u32[b + 4]);
-        ctx.fillText(this.readStr(u32[b + 5], u32[b + 6]), f32[b + 0], f32[b + 1]);
+        ctx.fillText(this.readStr(u32[b + 5], u32[b + 6]), Math.round(f32[b + 0] * dpr) / dpr, Math.round(f32[b + 1] * dpr) / dpr);
       }
     }
   }
@@ -173,15 +173,24 @@ export function buildMediaSlotEl(id, uri, state, onActivate) {
   const active = state >= 1;
   el.innerHTML = active
     ? `<div class="lv-slot-top"><span class="lv-pill lv-pill-ok">MEDIA ACTIVE · 16:9</span><span class="lv-uri">${esc(uri)}</span></div>
-       <div class="lv-video-center"><div class="lv-play-btn lv-playing">❚❚</div><div class="lv-video-title">Playing: PODC 2000 Keynote — Eric Brewer</div><div class="lv-video-sub">Activated via click · Hardware-decoded media:// track</div></div>
+       <div class="lv-video-center"><div class="lv-play-btn lv-playing">❚❚</div><div class="lv-video-title">Playing: PODC 2000 Keynote — Eric Brewer</div><div class="lv-video-sub">Activated via click · Hardware-decoded video/mp4 track over https://</div></div>
        <div class="lv-video-bar"><span>11:42</span><div class="lv-scrub"><div class="lv-scrub-fill" style="width:44%"></div></div><span>42:18</span></div>`
     : `<div class="lv-slot-top"><span class="lv-pill">DEFER="CLICK" · UNMOUNTED</span><span class="lv-uri">${esc(uri)}</span></div>
-       <div class="lv-video-center"><div class="lv-play-btn">▶</div><div class="lv-video-title">PODC 2000 Keynote — Brewer's CAP Conjecture</div><div class="lv-video-sub">Click poster frame to open media:// stream (Zero-CLS 16:9)</div></div>
+       <div class="lv-video-center"><div class="lv-play-btn">▶</div><div class="lv-video-title">PODC 2000 Keynote — Brewer's CAP Conjecture</div><div class="lv-video-sub">Click poster frame to open video/mp4 stream (Zero-CLS 16:9)</div></div>
        <div class="lv-video-bar"><span>00:00</span><div class="lv-scrub"><div class="lv-scrub-fill" style="width:0%"></div></div><span>42:18</span></div>`;
   if (!active) {
     el.style.cursor = 'pointer';
     el.addEventListener('pointerdown', (e) => { e.stopPropagation(); onActivate(id); });
   }
+  return el;
+}
+
+export function buildImageSlotEl(uri, w, h) {
+  const el = document.createElement('div');
+  el.className = 'lv-slot lv-slot-img';
+  const reqW = Math.ceil(w * (window.devicePixelRatio || 1));
+  el.innerHTML = `<div class="lv-slot-top"><span class="lv-pill lv-pill-ok">ZERO-CLS IMAGE · 16:9</span><span class="lv-uri">${esc(uri)}</span></div>
+    <div class="lv-img-center"><strong>${Math.round(w)}×${Math.round(h)} CSS px</strong><span>Frustum pre-fetch target: req_w=${reqW} px (aspect locked in Pass 3A)</span></div>`;
   return el;
 }
 
