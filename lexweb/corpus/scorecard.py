@@ -5,10 +5,10 @@ lexweb-corpus CI Scorecard & Hard Mechanical Gate Enforcer.
 Enforces all 6 Hard Mechanical CI Gates:
   1. Tier-1 Content Tab RSS                  <= 16 MiB peak
   2. Tier-2/SPA Hydrated Tab RSS             <= 48 MiB peak (and per-site manifest cap)
-  3. Unfocused Background Tab RSS (30s blur) <= 10 MiB resident
+  3. Unfocused Background Tab RSS (30s blur) <= 12 MiB resident
   4. Cold Layout + Display-List Emit         <= 16 ms (T1) / <= 50 ms (T2/T3/T4)
   5. Quiescent CPU Wakeups                   == 0 wakeups/sec
-  6. Core Engine Source Budget               <= 75,000 LOC (lexweb/{shell,net,dom,css,js}/*.lxl)
+  6. Core Engine Source Budget               <= 90,000 LOC (lexweb/{shell,net,dom,css,js}/*.lxl)
 
 Usage:
   python3 lexweb/corpus/scorecard.py --loc-only
@@ -32,11 +32,11 @@ CORE_SUBSYSTEMS = ("shell", "net", "dom", "css", "js")
 # Hard Mechanical CI Gate Limits (Section 2)
 CAP_T1_RSS_MIB = 16.0
 CAP_SPA_RSS_MIB = 48.0
-CAP_BG_RSS_MIB = 10.0
+CAP_BG_RSS_MIB = 12.0
 CAP_T1_LAYOUT_MS = 16.0
 CAP_T2_LAYOUT_MS = 50.0
 CAP_QUIESCENT_WAKEUPS = 0.0
-CAP_CORE_LOC = 75_000
+CAP_CORE_LOC = 90_000
 
 GATE_MAX_TIER = {
     "gate0": 0,

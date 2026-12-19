@@ -8,7 +8,7 @@
 //   ./lexweb/out/conformance-test262 [rootDir] [--subdir PATH] [--limit N] [--batch B] [--direct]
 //
 // Default mode is crash-proof supervised batching: if any Test262 file triggers a
-// Lexell runtime panic or signal inside js_parse/js_vm, the supervisor records the
+// Lexell runtime panic or signal inside js_compile/js_vm/js_jit, the supervisor records the
 // exact crashing test file + panic line and resumes immediately on the next test.
 
 import "collections"
@@ -19,9 +19,10 @@ import "os"
 import "proc"
 import "strings"
 import "time"
-import "../js/js_value"
-import "../js/js_parse"
-import "../js/js_vm"
+import "../../lexjs/js_val"
+import "../../lexjs/js_compile"
+import "../../lexjs/js_vm"
+import "../../lexjs/js_jit"
 
 const DEFAULT_MAX_OPS: int = 200000
 const DEFAULT_DEADLINE_NS: int = 200000000 // 200ms wall-clock safety cap per test
@@ -235,27 +236,28 @@ fn loadHarnessFile(harnessDir: &str, name: &str, cache: mut &FastMap[str, str]):
     }
 }
 
-fn compileAndRun(vm: mut &js_vm.JsVm, src: &str): Result[js_value.JsVal, str] {
-    let bs = strToBytes(src)
-    let protoIdx = match js_parse.compileScript(mut &vm.heap, &bs, u16(0), false) {
-        Ok(p) { p }
-        Err(e) { return Err("parse: " + e) }
+fn compileAndRun(vm: mut &js_vm.Vm, jit: mut &js_jit.JitEngine, src: &str): Result[js_val.JsVal, str] {
+    match js_jit.evalJit(vm, jit, src) {
+        Ok(v) { return Ok(v) }
+        Err(e) {
+            if !vm.hasException { return Err("parse: " + e) }
+            return Err(formatJsValErr(vm, vm.excVal))
+        }
     }
-    return vm.runProto(protoIdx)
 }
 
-fn formatJsValErr(vm: mut &js_vm.JsVm, v: js_value.JsVal): str {
-    if js_value.isObj(v) {
-        let oi = js_value.asIdx(v)
-        let nm = vm.heap.getProp(oi, vm.heap.internProp("name"))
-        let msg = vm.heap.getProp(oi, vm.heap.internProp("message"))
-        let ns = if js_value.isStr(nm) { vm.heap.strToLex(nm) } else { "" }
-        let ms = if js_value.isStr(msg) { vm.heap.strToLex(msg) } else { "" }
+fn formatJsValErr(vm: mut &js_vm.Vm, v: js_val.JsVal): str {
+    if js_val.isObj(v) {
+        let oi = js_val.asObjOff(v)
+        let nm = vm.h.getProp(oi, vm.h.internSym("name"))
+        let msg = vm.h.getProp(oi, vm.h.internSym("message"))
+        let ns = if js_val.isStr(nm) { vm.h.strToLex(nm) } else { "" }
+        let ms = if js_val.isStr(msg) { vm.h.strToLex(msg) } else { "" }
         if len(ns) > 0 && len(ms) > 0 { return ns + ": " + ms }
         if len(ms) > 0 { return "Test262Error: " + ms }
         if len(ns) > 0 { return ns }
     }
-    return vm.valToStr(v)
+    return vm.toStringLex(v)
 }
 
 fn matchesNegType(errMsg: &str, negType: &str): bool {
@@ -306,29 +308,17 @@ const T262_ASYNC_PRELUDE: str =
     "  globalThis.__t262_done = true;\n" +
     "};\n"
 
-fn runSingleTest(fullPath: &str, harnessDir: &str, harnessCache: mut &FastMap[str, str]): TestOutcome {
-    var src = ""
-    match io.read(fullPath) {
-        Ok(s) { src = s }
-        Err(e) { return TestOutcome{code: "FR", detail: "io: " + e.toStr()} }
-    }
+fn runSingleTestOnVm(
+    vm: mut &js_vm.Vm, jit: mut &js_jit.JitEngine,
+    meta: &TestMeta, src: &str, harnessDir: &str, harnessCache: mut &FastMap[str, str]
+): TestOutcome {
+    vm.setTurnBudget(DEFAULT_MAX_OPS, DEFAULT_DEADLINE_NS)
 
-    let meta = parseFrontmatter(&src)
-    if meta.isModule || meta.negPhase == "resolution" {
-        return TestOutcome{code: "S", detail: "module"}
-    }
-
-    var vm = js_vm.newVm()
-    vm.lazyCompile = Some(js_parse.compileLazy)
-    vm.maxOpsPerTurn = DEFAULT_MAX_OPS
-    vm.turnDeadlineNs = DEFAULT_DEADLINE_NS
-
-    let testCode = if meta.isOnlyStrict { "\"use strict\";\n" + src } else { src }
+    let testCode = if meta.isOnlyStrict { "\"use strict\";\n" + src.clone() } else { src.clone() }
 
     // Parse-phase negative tests: compile test source directly without harness
     if meta.hasNegative && (meta.negPhase == "parse" || meta.negPhase == "early") {
-        let bs = strToBytes(&testCode)
-        match js_parse.compileScript(mut &vm.heap, &bs, u16(0), false) {
+        match js_compile.compileScript(&testCode, mut &vm.h, mut &vm.ics, mut &vm.functions) {
             Err(_) { return TestOutcome{code: "P", detail: ""} }
             Ok(_) {
                 return TestOutcome{
@@ -341,7 +331,7 @@ fn runSingleTest(fullPath: &str, harnessDir: &str, harnessCache: mut &FastMap[st
 
     // Load harness files (unless raw)
     if !meta.isRaw {
-        vm.maxOpsPerTurn = 500000
+        vm.setTurnBudget(500000, DEFAULT_DEADLINE_NS)
         var harnessNames: []str = ["sta.js", "assert.js"]
         for ii in 0..len(meta.includes) {
             let inc = &meta.includes[ii]
@@ -356,18 +346,18 @@ fn runSingleTest(fullPath: &str, harnessDir: &str, harnessCache: mut &FastMap[st
                 Ok(s) { hSrc = s }
                 Err(e) { return TestOutcome{code: "FR", detail: e} }
             }
-            match compileAndRun(mut &vm, &hSrc) {
+            match compileAndRun(vm, jit, &hSrc) {
                 Ok(_) {}
                 Err(e) {
                     return TestOutcome{code: "FR", detail: "harness(" + hName + "): " + sanitizeSingleLine(&e, 140)}
                 }
             }
             if hName == "sta.js" {
-                let _hookRes = compileAndRun(mut &vm, T262_ERR_HOOK)
+                let _hookRes = compileAndRun(vm, jit, T262_ERR_HOOK)
             }
         }
         if meta.isAsync {
-            match compileAndRun(mut &vm, T262_ASYNC_PRELUDE) {
+            match compileAndRun(vm, jit, T262_ASYNC_PRELUDE) {
                 Ok(_) {}
                 Err(e) { return TestOutcome{code: "FR", detail: "harness($DONE): " + sanitizeSingleLine(&e, 140)} }
             }
@@ -375,25 +365,18 @@ fn runSingleTest(fullPath: &str, harnessDir: &str, harnessCache: mut &FastMap[st
     }
 
     // Reset turn quotas for actual test execution
-    vm.maxOpsPerTurn = DEFAULT_MAX_OPS
-    vm.turnDeadlineNs = DEFAULT_DEADLINE_NS
+    vm.setTurnBudget(DEFAULT_MAX_OPS, DEFAULT_DEADLINE_NS)
 
-    let testBytes = strToBytes(&testCode)
-    var protoIdx = u32(0)
-    match js_parse.compileScript(mut &vm.heap, &testBytes, u16(0), false) {
-        Ok(p) { protoIdx = p }
-        Err(e) {
-            return TestOutcome{code: "FP", detail: "parse: " + sanitizeSingleLine(&e, 140)}
-        }
-    }
-
-    match vm.runProto(protoIdx) {
+    match js_jit.evalJit(vm, jit, &testCode) {
         Err(rawErr) {
-            var errMsg = rawErr
+            if !vm.hasException {
+                return TestOutcome{code: "FP", detail: "parse: " + sanitizeSingleLine(&rawErr, 140)}
+            }
+            var errMsg = formatJsValErr(vm, vm.excVal)
             if errMsg == "[object Object]" {
-                let lastVal = vm.heap.getProp(vm.globalObjIdx, vm.heap.internProp("__t262_last_err"))
-                if js_value.isStr(lastVal) {
-                    let s = vm.heap.strToLex(lastVal)
+                let lastVal = vm.h.getProp(vm.h.globalOff, vm.h.internSym("__t262_last_err"))
+                if js_val.isStr(lastVal) {
+                    let s = vm.h.strToLex(lastVal)
                     if len(s) > 0 { errMsg = "Test262Error: " + s }
                 }
             }
@@ -412,25 +395,16 @@ fn runSingleTest(fullPath: &str, harnessDir: &str, harnessCache: mut &FastMap[st
     }
 
     if meta.isAsync {
-        match vm.drainMicrotasks() {
-            Ok(_) {}
-            Err(e) {
-                if meta.hasNegative && meta.negPhase == "runtime" && matchesNegType(&e, &meta.negType) {
-                    return TestOutcome{code: "P", detail: ""}
-                }
-                return TestOutcome{code: "FR", detail: "microtask: " + sanitizeSingleLine(&e, 140)}
-            }
-        }
-        let errVal = vm.heap.getProp(vm.globalObjIdx, vm.heap.internProp("__t262_err"))
-        if !js_value.isNullish(errVal) {
-            let errStr = formatJsValErr(mut &vm, errVal)
+        let errVal = vm.h.getProp(vm.h.globalOff, vm.h.internSym("__t262_err"))
+        if !js_val.isNullish(errVal) {
+            let errStr = formatJsValErr(vm, errVal)
             if meta.hasNegative && meta.negPhase == "runtime" && matchesNegType(&errStr, &meta.negType) {
                 return TestOutcome{code: "P", detail: ""}
             }
             return TestOutcome{code: "FR", detail: "async: " + sanitizeSingleLine(&errStr, 140)}
         }
-        let doneVal = vm.heap.getProp(vm.globalObjIdx, vm.heap.internProp("__t262_done"))
-        if doneVal != js_value.JS_TRUE {
+        let doneVal = vm.h.getProp(vm.h.globalOff, vm.h.internSym("__t262_done"))
+        if doneVal != js_val.JS_TRUE {
             return TestOutcome{code: "FR", detail: "async: $DONE not called"}
         }
     }
@@ -442,6 +416,26 @@ fn runSingleTest(fullPath: &str, harnessDir: &str, harnessCache: mut &FastMap[st
         }
     }
     return TestOutcome{code: "P", detail: ""}
+}
+
+fn runSingleTest(fullPath: &str, harnessDir: &str, harnessCache: mut &FastMap[str, str]): TestOutcome {
+    var src = ""
+    match io.read(fullPath) {
+        Ok(s) { src = s }
+        Err(e) { return TestOutcome{code: "FR", detail: "io: " + e.toStr()} }
+    }
+
+    let meta = parseFrontmatter(&src)
+    if meta.isModule || meta.negPhase == "resolution" {
+        return TestOutcome{code: "S", detail: "module"}
+    }
+
+    var vm = js_vm.newVm()
+    var jit = js_jit.newJitEngine()
+    let outcome = runSingleTestOnVm(mut &vm, mut &jit, &meta, &src, harnessDir, harnessCache)
+    jit.destroy()
+    vm.destroy()
+    return outcome
 }
 
 // ---------------------------------------------------------------- File Discovery & Categorization
