@@ -1,5 +1,5 @@
 /* LexView WebGL2 SDF + Text Atlas + Interactive Compositor Host */
-import { LexWWidgetSurface, buildMediaSlotEl, buildImageSlotEl, resolveImageUri, isRealImageUrl, ImageTexPool, createNativeLink, FindController, parseThemeLine, loadDeclaredFonts } from './lexw-runner.js';
+import { LexWWidgetSurface, buildMediaSlotEl, buildImageSlotEl, resolveImageUri, isRealImageUrl, ImageTexPool, createNativeLink, FindController, SelectionController, parseThemeLine, loadDeclaredFonts } from './lexw-runner.js';
 
 const QUAD_VERT = `#version 300 es
 precision highp float; precision highp int;
@@ -203,12 +203,13 @@ export class LexViewHost {
     this.lexwSurfaces = new Map();
     this.schedStats = { opens: 0, images: 0, prefetches: 0, cancels: 0 };
     this.scrollY = 0; this.themeName = 'slate'; this.rtl = false; this.metered = false;
-    this.wasmBytesLen = 0; this.rafId = 0; this.lastTickTs = 0; this._renderRaf = 0;
+    this.wasmBytesLen = 0; this.rafId = 0; this.lastTickTs = 0; this._renderRaf = 0; this._frameGen = 0;
     this._rectW = 0; this._rectH = 0; this._rectL = 0; this._rectT = 0; this._dpr = 1; this._sizeDirty = true;
     this.telemetry = { quadCount: 0, textCount: 0, slotCount: 0, layoutMs: 0, renderMs: 0, docHeight: 0, sched: this.schedStats };
 
     this.linkBridge = this.slotLayer ? createNativeLink(this.slotLayer, this) : null;
     this.find = canvas.parentElement ? new FindController(canvas.parentElement, this, fontSpec) : null;
+    this.selection = canvas.parentElement ? new SelectionController(canvas.parentElement, this) : null;
 
     const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, premultipliedAlpha: true, preserveDrawingBuffer: true });
     if (!gl) throw new Error('WebGL2 required');
@@ -402,9 +403,11 @@ export class LexViewHost {
   }
   loadDoc(src) { this.scrollY = 0; this._clearSlots(); return this.withWasmStr(src, (p, n) => this.ex.lv_load_doc(p, n)); }
   mountStream(key, kind, src) {
+    if (this.selection) this.selection.clear(false);
     return this.withWasmStr(key, (kp, kn) => this.withWasmStr(src, (dp, dn) => this.ex.lv_mount_stream(kp, kn, kind, dp, dn)));
   }
   swapTarget(scopeId, targetId, frag) {
+    if (this.selection) this.selection.clear(false);
     return this.withWasmStr(targetId, (tp, tn) => this.withWasmStr(frag, (fp, fn) => this.ex.lv_swap_target(scopeId, tp, tn, fp, fn)));
   }
   setTheme(name) {
@@ -438,6 +441,7 @@ export class LexViewHost {
     this._visibleImgRects = [];
     this._hideNativeInput();
     if (this.linkBridge) this.linkBridge.hide();
+    if (this.selection) this.selection.clear(false);
   }
 
   _refreshRect() {
@@ -473,9 +477,17 @@ export class LexViewHost {
 
   _onPointerMove(e) {
     if (!this.ex) return;
+    if (this.selection && (this.selection.dragging || this.selection.pending)) {
+      if (this.selection.onPointerMove(e)) return;
+    }
     const [x, y] = this._pt(e);
     const ret = this.ex.lv_pointer_move(x, y);
-    this.canvas.style.cursor = CURSORS[ret & 15] || 'default';
+    const curIdx = ret & 15;
+    if (curIdx === 0 && this.selection && this.selection.isOverText(x, y)) {
+      this.canvas.style.cursor = 'text';
+    } else {
+      this.canvas.style.cursor = CURSORS[curIdx] || 'default';
+    }
     if (this.linkBridge) this.linkBridge.sync(x, y);
     if (ret & 16) this.scheduleRender();
     if (ret & 32) this._ensureTickLoop();
@@ -503,6 +515,13 @@ export class LexViewHost {
 
   _bindInputHandlers() {
     let touchDrag = null;
+    const clearTouchTimer = (td) => { if (td?.lpTimer) { clearTimeout(td.lpTimer); td.lpTimer = 0; } };
+    window.addEventListener('pointermove', (e) => {
+      if (!this.ex || e.pointerType === 'touch') return;
+      if (this.selection && (this.selection.dragging || this.selection.pending)) {
+        this.selection.onPointerMove(e);
+      }
+    });
     this.canvas.addEventListener('pointermove', (e) => {
       if (!this.ex) return;
       if (e.pointerType === 'touch') {
@@ -514,7 +533,9 @@ export class LexViewHost {
         touchDrag.vy = (dy / Math.max(1, now - touchDrag.lastT)) * 16;
         touchDrag.lastT = now;
         if (touchDrag.moved > 8) {
+          clearTouchTimer(touchDrag);
           touchDrag.scrolling = true;
+          if (this.selection) this.selection.hideMenu();
           if (this.ex.lv_wheel(touchDrag.x, touchDrag.y, Math.round(dx), Math.round(dy))) {
             this.scheduleRender();
             this._ensureTickLoop();
@@ -526,6 +547,7 @@ export class LexViewHost {
     });
     this.canvas.addEventListener('pointerleave', (e) => {
       if (!this.ex || (this.linkBridge && e.relatedTarget === this.linkBridge.el)) return;
+      if (this.selection?.dragging) return;
       const ret = this.ex.lv_pointer_move(-1, -1);
       if (this.linkBridge) this.linkBridge.hide();
       if (ret & 16) this.scheduleRender();
@@ -534,9 +556,24 @@ export class LexViewHost {
       if (!this.ex) return;
       const [x, y] = this._pt(e);
       if (e.pointerType === 'touch') {
-        touchDrag = { id: e.pointerId, x, y, lastX: e.clientX, lastY: e.clientY, moved: 0, scrolling: false, vy: 0, lastT: performance.now() };
+        const td = { id: e.pointerId, x, y, lastX: e.clientX, lastY: e.clientY, moved: 0, scrolling: false, longPressed: false, vy: 0, lastT: performance.now(), lpTimer: 0 };
+        td.lpTimer = setTimeout(() => {
+          td.lpTimer = 0;
+          if (touchDrag !== td || td.scrolling || td.moved >= 8) return;
+          if (this.selection?.selectWordAt(td.x, td.y, true)) td.longPressed = true;
+        }, 480);
+        touchDrag = td;
         try { this.canvas.setPointerCapture(e.pointerId); } catch {}
         return;
+      }
+      if (e.button === 0) {
+        const curIdx = this.ex.lv_pointer_move(x, y) & 15;
+        if (curIdx === 0 && this.selection) {
+          if (e.detail >= 2) e.preventDefault();
+          this.selection.onPointerDown(e, { fromLink: false });
+        } else if (this.selection && !e.shiftKey) {
+          this.selection.clear();
+        }
       }
       this._onPointerDown(x, y);
     });
@@ -545,8 +582,11 @@ export class LexViewHost {
       const [x, y] = this._pt(e);
       if (e.pointerType === 'touch' && touchDrag && touchDrag.id === e.pointerId) {
         const td = touchDrag;
+        clearTouchTimer(td);
         touchDrag = null;
+        if (td.longPressed) return;
         if (!td.scrolling) {
+          if (this.selection?.hasSelection()) this.selection.clear();
           this._onPointerDown(td.x, td.y);
           if (this.ex.lv_pointer_up(td.x, td.y)) this.scheduleRender();
         } else if (Math.abs(td.vy) > 1.5) {
@@ -564,10 +604,15 @@ export class LexViewHost {
         }
         return;
       }
+      if (this.selection?.onPointerUp()) return;
       if (this.ex.lv_pointer_up(x, y)) this.scheduleRender();
     });
     window.addEventListener('pointercancel', (e) => {
-      if (touchDrag && touchDrag.id === e.pointerId) touchDrag = null;
+      if (touchDrag && touchDrag.id === e.pointerId) { clearTouchTimer(touchDrag); touchDrag = null; }
+      if (this.selection) this.selection.onPointerUp();
+    });
+    this.canvas.addEventListener('contextmenu', (e) => {
+      if (this.selection) this.selection.onContextMenu(e);
     });
     this.canvas.addEventListener('wheel', (e) => this._onWheel(e), { passive: false });
     const KEY_MAP = { Escape: 27, Enter: 13, Tab: 9, ' ': 32, PageUp: 33, PageDown: 34, End: 35, Home: 36, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, '/': 191 };
@@ -577,10 +622,17 @@ export class LexViewHost {
         const k = e.key.toLowerCase();
         if (k === 'f' && this.find) { e.preventDefault(); this.find.open(); return; }
         if (k === 'u' && this.onToggleSource) { e.preventDefault(); this.onToggleSource(); return; }
+        if (k === 'c' && this.selection && !this.selection._isEditableFocused() && this.selection.hasSelection()) {
+          e.preventDefault(); this.selection.copySelection(false); return;
+        }
+        if (k === 'a' && this.selection && !this.selection._isEditableFocused()) {
+          e.preventDefault(); this.selection.selectAll(); return;
+        }
         return;
       }
       if (e.altKey) return;
       if (e.key === 'Escape' && this.find?.isOpen()) { e.preventDefault(); this.find.close(); return; }
+      if (e.key === 'Escape' && this.selection?.hasSelection()) { e.preventDefault(); this.selection.clear(); return; }
       const tag = document.activeElement?.tagName;
       if (tag === 'TEXTAREA' || tag === 'SELECT' || (tag === 'INPUT' && document.activeElement !== this.nativeInput)) return;
       if (document.activeElement === this.nativeInput && e.key !== 'Escape' && e.key !== 'ArrowUp' && e.key !== 'ArrowDown' && e.key !== 'Enter') return;
@@ -696,9 +748,11 @@ export class LexViewHost {
       this._rectL = r.left; this._rectT = r.top; this._rectW = r.width; this._rectH = r.height;
     }
     this._dpr = dpr; this._sizeDirty = false;
+    const prevW = this.viewW;
     const pw = Math.max(1, Math.round(this._rectW * dpr)), ph = Math.max(1, Math.round(this._rectH * dpr));
     const w = Math.max(1, Math.round(pw / dpr)), h = Math.max(1, Math.round(ph / dpr));
     this.viewW = w; this.viewH = h;
+    if (prevW && prevW !== w && this.selection) this.selection.clear(false);
     if (this.canvas.width !== pw || this.canvas.height !== ph) { this.canvas.width = pw; this.canvas.height = ph; }
     if (this.atlas.dpr !== dpr) this.atlas.reset(dpr);
     this.ex.lv_resize(w, h);
@@ -710,6 +764,8 @@ export class LexViewHost {
     this.resize(false);
     const dpr = this._dpr, t0 = performance.now();
     this.ex.lv_render();
+    this._frameGen++;
+    if (this.selection) this.selection.invalidateCache();
     const t1 = performance.now();
     this._drainScheduler();
     if (this.find?.query) this.find.collect();
@@ -776,9 +832,10 @@ export class LexViewHost {
     };
 
     const { sCount, imgDraws } = this.syncSlots(dpr);
-    // Layer 1: Base workspace quads + WebGL2 frustum-gated images + find highlights + text; Layer 2: Popover quads + text
+    // Layer 1: Base workspace quads + WebGL2 frustum-gated images + selection & find highlights + text; Layer 2: Popover quads + text
     drawQuadRange(0, qSplit);
     this.imgPool.draw(imgDraws, pw, ph, dpr);
+    if (this.selection?.hasSelection()) this.selection.draw(gl, this.quadProg, this.quadVao, this.quadVbo, this.qLocRes, this.qLocDpr, pw, ph, dpr);
     if (this.find?.matches.length) this.find.draw(gl, this.quadProg, this.quadVao, this.quadVbo, this.qLocRes, this.qLocDpr, pw, ph, dpr);
     drawTextRange(0, tSplit);
     drawQuadRange(qSplit, qCount);

@@ -545,17 +545,24 @@ export function createNativeLink(slotLayer, host) {
   let cx = 0, cy = 0;
   const a = document.createElement('a');
   a.id = 'lv-native-link';
-  a.style.cssText = 'display:none;position:absolute;top:0;left:0;pointer-events:auto;background:transparent;z-index:15;cursor:pointer;text-decoration:none;';
+  a.draggable = false;
+  a.style.cssText = 'display:none;position:absolute;top:0;left:0;pointer-events:auto;background:transparent;z-index:15;cursor:pointer;text-decoration:none;user-select:none;-webkit-user-drag:none;';
   slotLayer.appendChild(a);
+  a.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0 || e.pointerType === 'touch' || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+    if (host.selection) host.selection.onPointerDown(e, { fromLink: true });
+  });
   a.addEventListener('pointermove', (e) => host._onPointerMove(e));
   a.addEventListener('pointerleave', (e) => {
     if (!host.ex || e.relatedTarget === host.canvas) return;
+    if (host.selection?.dragging) return;
     const ret = host.ex.lv_pointer_move(-1, -1);
     a.style.display = 'none';
     if (ret & 16) host.scheduleRender();
   });
   a.addEventListener('wheel', (e) => host._onWheel(e), { passive: false });
   a.addEventListener('click', (e) => {
+    if (host.selection?.consumeSuppressedLinkClick()) { e.preventDefault(); return; }
     if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || e.button !== 0) return;
     e.preventDefault();
     a.style.display = 'none';
@@ -577,6 +584,7 @@ export function createNativeLink(slotLayer, host) {
       else { a.removeAttribute('target'); a.removeAttribute('rel'); }
     },
     sync(px = -1, py = -1) {
+      if (host.selection?.dragging) { a.style.display = 'none'; return; }
       if (!host.ex || !host.ex.lv_hover_info) return;
       const ptr = host.ex.lv_hover_info() >>> 0;
       if (ptr) {
@@ -745,6 +753,806 @@ export class FindController {
     gl.bindVertexArray(vao); gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
     gl.bufferData(gl.ARRAY_BUFFER, new Uint8Array(this.quadBuf, 0, n * 52), gl.STREAM_DRAW);
     gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, n);
+  }
+}
+
+const WORD_CHAR_RE = /[\p{L}\p{N}_'-]/u;
+
+function hexToAbgrAlpha(hex, alphaByte, fallback) {
+  if (!hex || hex[0] !== '#' || hex.length < 7) return fallback;
+  const r = parseInt(hex.slice(1, 3), 16), g = parseInt(hex.slice(3, 5), 16), b = parseInt(hex.slice(5, 7), 16);
+  return (((alphaByte & 255) << 24) | (b << 16) | (g << 8) | r) >>> 0;
+}
+
+export class SelectionController {
+  constructor(container, host) {
+    this.container = container;
+    this.host = host;
+    this.anchor = null;
+    this.focus = null;
+    this.paneKey = null;
+    this.paneClip = null;
+    this.dragging = false;
+    this.pending = null;
+    this.suppressLinkClick = false;
+    this.lastClick = { ts: 0, x: -999, y: -999, count: 0 };
+    this.lastDragPt = [0, 0];
+    this.autoScrollRaf = 0;
+    this._cacheGen = -1;
+    this._cacheData = null;
+    this._toastTimer = 0;
+    this.quadBuf = new ArrayBuffer(52 * 128);
+
+    const mirror = document.createElement('div');
+    mirror.id = 'lv-sel-mirror';
+    mirror.setAttribute('aria-hidden', 'true');
+    mirror.style.cssText = 'position:fixed;left:-9999px;top:0;width:1px;height:1px;overflow:hidden;opacity:0;pointer-events:none;white-space:pre-wrap;user-select:text;';
+    document.body.appendChild(mirror);
+    this.mirrorEl = mirror;
+
+    const menu = document.createElement('div');
+    menu.id = 'lv-sel-menu';
+    menu.style.cssText = 'display:none;position:fixed;z-index:80;min-width:168px;padding:4px;border-radius:8px;background:var(--panel-bg,#0f1520);border:1px solid var(--bar-border,#334561);box-shadow:0 10px 28px rgba(0,0,0,0.42);color:var(--bar-text,#e2e8f0);font:13px/1.35 Inter,system-ui,sans-serif;pointer-events:auto;';
+    const mkItem = (id, label, hint, fn) => {
+      const b = document.createElement('button');
+      b.id = id; b.type = 'button';
+      b.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:14px;width:100%;border:none;background:transparent;color:inherit;padding:6px 10px;border-radius:5px;font:inherit;cursor:pointer;text-align:left;';
+      b.innerHTML = `<span>${label}</span>${hint ? `<span style="opacity:0.55;font-size:11px;font-family:ui-monospace,monospace;">${hint}</span>` : ''}`;
+      b.addEventListener('pointerenter', () => { b.style.background = 'rgba(128,128,128,0.18)'; });
+      b.addEventListener('pointerleave', () => { b.style.background = 'transparent'; });
+      b.addEventListener('click', (e) => { e.stopPropagation(); this.hideMenu(); fn(); });
+      return b;
+    };
+    const isMac = typeof navigator !== 'undefined' && /mac|iphone|ipad/i.test(navigator.platform || navigator.userAgent || '');
+    const mod = isMac ? '⌘' : 'Ctrl+';
+    menu.append(
+      mkItem('lv-ctx-copy', 'Copy', `${mod}C`, () => this.copySelection(true)),
+      mkItem('lv-ctx-select-all', 'Select All', `${mod}A`, () => this.selectAll()),
+      mkItem('lv-ctx-clear', 'Clear Selection', 'Esc', () => this.clear()),
+    );
+    menu.addEventListener('pointerdown', (e) => e.stopPropagation());
+    document.body.appendChild(menu);
+    this.menuEl = menu;
+
+    const pill = document.createElement('button');
+    pill.id = 'lv-sel-copy-pill';
+    pill.type = 'button';
+    pill.textContent = 'Copy';
+    pill.style.cssText = 'display:none;position:absolute;z-index:40;padding:5px 12px;border-radius:999px;border:1px solid var(--bar-border,#334561);background:var(--panel-bg,#0f1520);color:var(--bar-text,#e2e8f0);box-shadow:0 6px 18px rgba(0,0,0,0.36);font:600 12px/1.2 Inter,system-ui,sans-serif;cursor:pointer;pointer-events:auto;';
+    pill.addEventListener('pointerdown', (e) => e.stopPropagation());
+    pill.addEventListener('click', (e) => { e.stopPropagation(); this.copySelection(true); pill.style.display = 'none'; });
+    container.appendChild(pill);
+    this.pillEl = pill;
+
+    const toast = document.createElement('div');
+    toast.id = 'lv-sel-toast';
+    toast.textContent = 'Copied to clipboard';
+    toast.style.cssText = 'display:none;position:absolute;bottom:14px;right:16px;z-index:45;padding:6px 12px;border-radius:7px;background:var(--panel-bg,#0f1520);border:1px solid var(--bar-border,#334561);color:var(--bar-text,#e2e8f0);box-shadow:0 8px 22px rgba(0,0,0,0.34);font:500 12px/1.2 Inter,system-ui,sans-serif;pointer-events:none;';
+    container.appendChild(toast);
+    this.toastEl = toast;
+
+    window.addEventListener('copy', (e) => {
+      if (this._isEditableFocused() || !this.hasSelection()) return;
+      const txt = this.getSelectedText();
+      if (!txt) return;
+      e.preventDefault();
+      e.clipboardData?.setData('text/plain', txt);
+    });
+    window.addEventListener('pointerdown', (e) => {
+      if (this.menuEl.style.display !== 'none' && !this.menuEl.contains(e.target)) this.hideMenu();
+    });
+    window.addEventListener('blur', () => this.hideMenu());
+  }
+
+  _isEditableFocused() {
+    const el = document.activeElement;
+    if (!el) return false;
+    const tag = el.tagName;
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable;
+  }
+
+  hasSelection() {
+    return !!(this.anchor && this.focus && (this.anchor.id !== this.focus.id || this.anchor.off !== this.focus.off));
+  }
+
+  consumeSuppressedLinkClick() {
+    if (!this.suppressLinkClick) return false;
+    this.suppressLinkClick = false;
+    return true;
+  }
+
+  hideMenu() {
+    this.menuEl.style.display = 'none';
+    this.pillEl.style.display = 'none';
+  }
+
+  _flashToast(msg = 'Copied to clipboard') {
+    this.toastEl.textContent = msg;
+    this.toastEl.style.display = 'block';
+    clearTimeout(this._toastTimer);
+    this._toastTimer = setTimeout(() => { this.toastEl.style.display = 'none'; }, 1200);
+  }
+
+  clear(render = true) {
+    const had = this.hasSelection() || this.dragging || !!this.pending;
+    this.anchor = null;
+    this.focus = null;
+    this.paneKey = null;
+    this.paneClip = null;
+    this.dragging = false;
+    this.pending = null;
+    this._stopAutoScroll();
+    this.hideMenu();
+    this._clearMirror();
+    if (had && render) this.host.scheduleRender();
+  }
+
+  invalidateCache() { this._cacheGen = -1; this._cacheData = null; }
+
+  _clearMirror() {
+    if (!this.mirrorEl.textContent) return;
+    this.mirrorEl.textContent = '';
+    const sel = window.getSelection?.();
+    if (sel && sel.anchorNode && (sel.anchorNode === this.mirrorEl || this.mirrorEl.contains(sel.anchorNode))) {
+      try { sel.removeAllRanges(); } catch {}
+    }
+  }
+
+  _syncMirror() {
+    if (this._isEditableFocused()) return;
+    const txt = this.getSelectedText();
+    if (!txt) { this._clearMirror(); return; }
+    this.mirrorEl.textContent = txt;
+    const sel = window.getSelection?.();
+    if (!sel) return;
+    try {
+      const range = document.createRange();
+      range.selectNodeContents(this.mirrorEl);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    } catch {}
+  }
+
+  _baseTextLimit() {
+    const h = this.host;
+    if (!h.ex) return 0;
+    const tCount = h.ex.lv_texts_count();
+    const pTS = h.ex.lv_stat(8, 0);
+    return (pTS >= 0 && pTS < tCount) ? pTS : tCount;
+  }
+
+  isOverText(px, py) {
+    const h = this.host;
+    if (!h.ex) return false;
+    const tLimit = this._baseTextLimit(), tPtr = h.ex.lv_texts_ptr() >>> 0, tStride = h.ex.lv_text_stride();
+    if (!tLimit || !tPtr) return false;
+    const tf32 = new Float32Array(h.memory.buffer, tPtr, tLimit * tStride);
+    const tu32 = new Uint32Array(h.memory.buffer, tPtr, tLimit * tStride);
+    for (let i = 0; i < tLimit; i++) {
+      const b = i * tStride, len = tu32[b + 10], cw = tf32[b + 7], ch = tf32[b + 8];
+      if (!len || cw <= 0 || ch <= 0) continue;
+      const cx = tf32[b + 5], cy = tf32[b + 6];
+      if (px < cx || px > cx + cw || py < cy || py > cy + ch) continue;
+      const y = tf32[b + 1], sz = tf32[b + 2];
+      if (py < y - 2 || py > y + sz * 1.44) continue;
+      const x = tf32[b];
+      if (px < x - 3) continue;
+      const w = h._measureWasmBytes(tu32[b + 9], len, sz, tu32[b + 3]);
+      if (px <= x + w + 3) return true;
+    }
+    return false;
+  }
+
+  _buildIndex() {
+    const h = this.host;
+    if (this._cacheData && this._cacheGen === h._frameGen) return this._cacheData;
+    const empty = { runs: [], panes: [], byId: new Map() };
+    if (!h.ex) return empty;
+    const tLimit = this._baseTextLimit(), tPtr = h.ex.lv_texts_ptr() >>> 0, tStride = h.ex.lv_text_stride();
+    if (!tLimit || !tPtr) return empty;
+    const tf32 = new Float32Array(h.memory.buffer, tPtr, tLimit * tStride);
+    const tu32 = new Uint32Array(h.memory.buffer, tPtr, tLimit * tStride);
+
+    const raw = [];
+    const byId = new Map();
+    const clipMap = new Map();
+    for (let i = 0; i < tLimit; i++) {
+      const b = i * tStride, len = tu32[b + 10], cw = tf32[b + 7], ch = tf32[b + 8];
+      if (!len || cw <= 0 || ch <= 0) continue;
+      const x = tf32[b], y = tf32[b + 1], sz = tf32[b + 2], st = tu32[b + 3];
+      const cx = tf32[b + 5], cy = tf32[b + 6];
+      const r = { id: i, x, y, sz, st, h: sz * 1.36, cx, cy, cw, ch, ptr: tu32[b + 9], len, text: null, w: -1, paneIdx: -1, order: -1, isRail: false };
+      raw.push(r);
+      byId.set(i, r);
+      const ck = `${Math.round(cx)}|${Math.round(cy)}|${Math.round(cw)}|${Math.round(ch)}`;
+      const ce = clipMap.get(ck);
+      if (ce) ce.count++;
+      else clipMap.set(ck, { x: cx, y: cy, w: cw, h: ch, area: cw * ch, count: 1 });
+    }
+
+    // 1. Identify root large panes via strict clip containment (ignore stray root-viewport clips from single badges)
+    const allLarge = [...clipMap.values()].filter((c) => c.w >= 140 && c.h >= 100);
+    const uniqClips = allLarge.filter((c) => {
+      if (c.count > 2) return true;
+      return !allLarge.some((s) => s !== c && s.count > 2 && s.area < c.area
+        && s.x >= c.x - 2 && s.y >= c.y - 2 && s.x + s.w <= c.x + c.w + 2 && s.y + s.h <= c.y + c.h + 2);
+    }).sort((a, b) => b.area - a.area);
+    const largePanes = [];
+    for (const c of uniqClips) {
+      const inside = largePanes.some((p) => {
+        const pc = p.clip;
+        return c.x >= pc.x - 2 && c.y >= pc.y - 2 && c.x + c.w <= pc.x + pc.w + 2 && c.y + c.h <= pc.y + pc.h + 2;
+      });
+      if (!inside) largePanes.push({ key: `L:${Math.round(c.x)},${Math.round(c.y)}`, clip: { x: c.x, y: c.y, w: c.w, h: c.h }, runs: [], railStart: 0, isLarge: true });
+    }
+
+    // 2. Assign runs to large panes or shell column buckets
+    const loose = [];
+    for (const r of raw) {
+      let placed = -1;
+      for (let pi = 0; pi < largePanes.length; pi++) {
+        const p = largePanes[pi].clip;
+        if (r.cx >= p.x - 2 && r.cy >= p.y - 2 && r.cx + r.cw <= p.x + p.w + 2 && r.cy + r.ch <= p.y + p.h + 2) {
+          placed = pi;
+          break;
+        }
+      }
+      if (placed >= 0) { r.paneIdx = placed; largePanes[placed].runs.push(r); }
+      else loose.push(r);
+    }
+
+    // Group loose LexShell runs by vertical region (top bar vs body) + overlapping X columns
+    const shellPanes = [];
+    for (const r of loose) {
+      const band = (r.y + r.h <= 56) ? 'top' : 'body';
+      const x0 = r.cx, x1 = r.cx + r.cw;
+      let match = -1;
+      for (let si = 0; si < shellPanes.length; si++) {
+        const sp = shellPanes[si];
+        if (sp.band !== band) continue;
+        if (x0 <= sp.x1 + 6 && x1 >= sp.x0 - 6) { match = si; break; }
+      }
+      if (match < 0) {
+        match = shellPanes.length;
+        shellPanes.push({ band, x0, x1, y0: r.cy, y1: r.cy + r.ch, runs: [] });
+      } else {
+        const sp = shellPanes[match];
+        if (x0 < sp.x0) sp.x0 = x0;
+        if (x1 > sp.x1) sp.x1 = x1;
+        if (r.cy < sp.y0) sp.y0 = r.cy;
+        if (r.cy + r.ch > sp.y1) sp.y1 = r.cy + r.ch;
+      }
+      shellPanes[match].runs.push(r);
+    }
+
+    const panes = [...largePanes];
+    for (let si = 0; si < shellPanes.length; si++) {
+      const sp = shellPanes[si];
+      const pi = panes.length;
+      const clip = { x: sp.x0, y: sp.y0, w: Math.max(1, sp.x1 - sp.x0), h: Math.max(1, sp.y1 - sp.y0) };
+      for (const r of sp.runs) r.paneIdx = pi;
+      panes.push({ key: `S:${sp.band}:${Math.round(sp.x0)}`, clip, runs: sp.runs, railStart: sp.runs.length, isLarge: false });
+    }
+
+    // 3. Reorder right-rail asides to the end of each LexDoc pane so vertical prose drag never crosses the infobox
+    for (const p of panes) {
+      if (!p.isLarge || p.runs.length < 4) {
+        p.railStart = p.runs.length;
+      } else {
+        const main = [], rail = [];
+        const src = p.runs;
+        let i = 0;
+        while (i < src.length) {
+          main.push(src[i]);
+          if (i + 1 < src.length) {
+            const cur = src[i], nxt = src[i + 1];
+            if (nxt.y + nxt.sz < cur.y - 16 && cur.x > nxt.x + 120) {
+              const railMinX = nxt.x + 100;
+              let cut = main.length;
+              while (cut > 0 && main[cut - 1].x > railMinX) cut--;
+              if (cut < main.length) {
+                const moved = main.splice(cut);
+                for (const mr of moved) { mr.isRail = true; rail.push(mr); }
+              }
+            }
+          }
+          i++;
+        }
+        p.railStart = main.length;
+        p.runs = main.concat(rail);
+      }
+      for (let oi = 0; oi < p.runs.length; oi++) p.runs[oi].order = oi;
+    }
+
+    this._cacheGen = h._frameGen;
+    this._cacheData = { runs: raw, panes, byId };
+    return this._cacheData;
+  }
+
+  _ensureRunMetrics(r) {
+    if (r.text === null) {
+      r.text = this.host.readStr(r.ptr, r.len);
+      r.w = this.host._measureStrWidth(r.text, r.sz, r.st);
+    }
+    return r;
+  }
+
+  _charOffsetAtX(r, px) {
+    this._ensureRunMetrics(r);
+    const txt = r.text;
+    if (!txt.length || px <= r.x) return 0;
+    if (px >= r.x + r.w) return txt.length;
+    const target = px - r.x;
+    const h = this.host;
+    const tbl = h._getFontTable(r.sz, r.st), a = tbl.ascii;
+    let acc = 0, i = 0;
+    while (i < txt.length) {
+      const c = txt.charCodeAt(i);
+      let step = 1, cw = 0;
+      if (c < 128) {
+        cw = a[c];
+      } else {
+        const cp = txt.codePointAt(i);
+        if (cp > 0xffff) step = 2;
+        cw = h._measureStrWidth(txt.slice(i, i + step), r.sz, r.st);
+      }
+      if (acc + cw * 0.5 >= target) return i;
+      acc += cw;
+      i += step;
+    }
+    return txt.length;
+  }
+
+  _measurePrefix(r, off) {
+    this._ensureRunMetrics(r);
+    if (off <= 0) return 0;
+    if (off >= r.text.length) return r.w;
+    return this.host._measureStrWidth(r.text.slice(0, off), r.sz, r.st);
+  }
+
+  _findPaneForPoint(idx, px, py) {
+    // Prefer direct run hit first
+    for (let pi = 0; pi < idx.panes.length; pi++) {
+      const p = idx.panes[pi];
+      for (const r of p.runs) {
+        if (px < r.cx || px > r.cx + r.cw || py < r.cy || py > r.cy + r.ch) continue;
+        if (py < r.y - 3 || py > r.y + r.h + 3) continue;
+        if (px < r.x - 4) continue;
+        this._ensureRunMetrics(r);
+        if (px <= r.x + r.w + 4) return p;
+      }
+    }
+    // Otherwise containing pane clip (prefer smallest area containing point)
+    let best = null;
+    for (const p of idx.panes) {
+      const c = p.clip;
+      if (px >= c.x && px <= c.x + c.w && py >= c.y && py <= c.y + c.h) {
+        if (!best || (c.w * c.h) < (best.clip.w * best.clip.h)) best = p;
+      }
+    }
+    return best;
+  }
+
+  _hitTestPane(pane, px, py, preferRail = null) {
+    if (!pane || !pane.runs.length) return null;
+    let cands = pane.runs;
+    if (preferRail !== null && pane.railStart < pane.runs.length) {
+      const filtered = pane.runs.filter((r) => r.isRail === preferRail);
+      if (filtered.length) cands = filtered;
+    }
+
+    // 1. Direct visible box hit
+    for (const r of cands) {
+      if (r.y + r.h < r.cy || r.y > r.cy + r.ch) continue;
+      if (py >= r.y - 2 && py <= r.y + r.h + 2 && px >= r.x - 3) {
+        this._ensureRunMetrics(r);
+        if (px <= r.x + r.w + 3) return { run: r, off: this._charOffsetAtX(r, px) };
+      }
+    }
+
+    // 2. Nearest run on overlapping visual line
+    let bestLine = null, bestDx = Infinity;
+    for (const r of cands) {
+      if (r.y + r.h < r.cy - 24 || r.y > r.cy + r.ch + 24) continue;
+      if (py >= r.y - r.sz * 0.45 && py <= r.y + r.h + r.sz * 0.45) {
+        this._ensureRunMetrics(r);
+        const dx = px < r.x ? (r.x - px) : (px > r.x + r.w ? (px - (r.x + r.w)) : 0);
+        if (dx < bestDx) { bestDx = dx; bestLine = r; }
+      }
+    }
+    if (bestLine) return { run: bestLine, off: this._charOffsetAtX(bestLine, px) };
+
+    // 3. Nearest vertical line across all runs in pane (supports dragged auto-scroll)
+    let minY = Infinity, maxY = -Infinity, firstR = cands[0], lastR = cands[cands.length - 1];
+    for (const r of cands) {
+      if (r.y < minY) { minY = r.y; firstR = r; }
+      if (r.y + r.h > maxY) { maxY = r.y + r.h; lastR = r; }
+    }
+    if (py <= minY) return { run: firstR, off: 0 };
+    if (py >= maxY) { this._ensureRunMetrics(lastR); return { run: lastR, off: lastR.text.length }; }
+
+    let bestR = null, bestScore = Infinity;
+    for (const r of cands) {
+      const midY = r.y + r.h * 0.5;
+      const dy = Math.abs(py - midY);
+      this._ensureRunMetrics(r);
+      const dx = px < r.x ? (r.x - px) : (px > r.x + r.w ? (px - (r.x + r.w)) : 0);
+      const score = dy * 4 + dx * 0.25;
+      if (score < bestScore) { bestScore = score; bestR = r; }
+    }
+    return bestR ? { run: bestR, off: this._charOffsetAtX(bestR, px) } : null;
+  }
+
+  _wordBounds(text, off) {
+    if (!text.length) return [0, 0];
+    let i = Math.min(Math.max(0, off), text.length - 1);
+    const isWord = (ch) => WORD_CHAR_RE.test(ch);
+    const isSpace = (ch) => /\s/.test(ch);
+    const cls = (ch) => (isWord(ch) ? 1 : (isSpace(ch) ? 2 : 3));
+    const target = cls(text[i]);
+    let s = i, e = i + 1;
+    while (s > 0 && cls(text[s - 1]) === target) s--;
+    while (e < text.length && cls(text[e]) === target) e++;
+    return [s, e];
+  }
+
+  _paragraphBounds(pane, run) {
+    const runs = pane.runs;
+    let s = run.order, e = run.order;
+    while (s > 0) {
+      const prev = runs[s - 1], cur = runs[s];
+      if (prev.isRail !== cur.isRail) break;
+      const dy = cur.y - prev.y;
+      if (dy > prev.sz * 1.92 || dy < -prev.sz) break;
+      s--;
+    }
+    while (e + 1 < runs.length) {
+      const cur = runs[e], nxt = runs[e + 1];
+      if (nxt.isRail !== cur.isRail) break;
+      const dy = nxt.y - cur.y;
+      if (dy > cur.sz * 1.92 || dy < -cur.sz) break;
+      e++;
+    }
+    this._ensureRunMetrics(runs[e]);
+    return { start: { id: runs[s].id, off: 0 }, end: { id: runs[e].id, off: runs[e].text.length } };
+  }
+
+  selectWordAt(px, py, showPill = false) {
+    const idx = this._buildIndex();
+    const pane = this._findPaneForPoint(idx, px, py);
+    if (!pane) return false;
+    const hit = this._hitTestPane(pane, px, py, null);
+    if (!hit) return false;
+    this._ensureRunMetrics(hit.run);
+    const [s, e] = this._wordBounds(hit.run.text, hit.off);
+    if (s === e) return false;
+    this.paneKey = pane.key;
+    this.paneClip = { ...pane.clip };
+    this.anchor = { id: hit.run.id, off: s };
+    this.focus = { id: hit.run.id, off: e };
+    this._syncMirror();
+    this.host.scheduleRender();
+    if (showPill) {
+      const x0 = hit.run.x + this._measurePrefix(hit.run, s);
+      const x1 = hit.run.x + this._measurePrefix(hit.run, e);
+      const cx = Math.max(12, Math.min((this.host.viewW || 360) - 72, (x0 + x1) * 0.5 - 26));
+      const cy = Math.max(8, hit.run.y - 34);
+      this.pillEl.style.left = `${Math.round(cx)}px`;
+      this.pillEl.style.top = `${Math.round(cy)}px`;
+      this.pillEl.style.display = 'block';
+    }
+    return true;
+  }
+
+  onPointerDown(e, opts = {}) {
+    if (e.button !== 0) return false;
+    this.suppressLinkClick = false;
+    this.hideMenu();
+    const [px, py] = this.host._pt(e);
+    const idx = this._buildIndex();
+    const pane = this._findPaneForPoint(idx, px, py);
+    if (!pane || !pane.runs.length) {
+      if (!e.shiftKey) this.clear();
+      return false;
+    }
+
+    const hit = this._hitTestPane(pane, px, py, null);
+    if (!hit) {
+      if (!e.shiftKey) this.clear();
+      return false;
+    }
+
+    // Shift+Click extends existing selection in same pane
+    if (e.shiftKey && this.anchor && this.paneKey === pane.key) {
+      this.focus = { id: hit.run.id, off: hit.off };
+      this._syncMirror();
+      this.host.scheduleRender();
+      return true;
+    }
+
+    const now = performance.now();
+    const sameSpot = (now - this.lastClick.ts) < 420 && Math.hypot(px - this.lastClick.x, py - this.lastClick.y) < 8;
+    const count = (!opts.fromLink && sameSpot) ? ((this.lastClick.count % 3) + 1) : 1;
+    this.lastClick = { ts: now, x: px, y: py, count };
+
+    if (count === 2) {
+      this._ensureRunMetrics(hit.run);
+      const [s, en] = this._wordBounds(hit.run.text, hit.off);
+      this.paneKey = pane.key;
+      this.paneClip = { ...pane.clip };
+      this.anchor = { id: hit.run.id, off: s };
+      this.focus = { id: hit.run.id, off: en };
+      this.dragging = false;
+      this.pending = null;
+      this._syncMirror();
+      this.host.scheduleRender();
+      return true;
+    }
+    if (count === 3) {
+      const pb = this._paragraphBounds(pane, hit.run);
+      this.paneKey = pane.key;
+      this.paneClip = { ...pane.clip };
+      this.anchor = pb.start;
+      this.focus = pb.end;
+      this.dragging = false;
+      this.pending = null;
+      this._syncMirror();
+      this.host.scheduleRender();
+      return true;
+    }
+
+    // Single press: arm pending drag (do not clear yet if fromLink until drag or click resolves)
+    if (!opts.fromLink && this.hasSelection()) this.clear();
+    this.pending = {
+      x: px, y: py, clientX: e.clientX, clientY: e.clientY,
+      fromLink: !!opts.fromLink, paneKey: pane.key, paneClip: { ...pane.clip },
+      anchor: { id: hit.run.id, off: hit.off }, anchorRail: hit.run.isRail,
+    };
+    this.lastDragPt = [px, py];
+    return !opts.fromLink;
+  }
+
+  onPointerMove(e) {
+    if (!this.pending && !this.dragging) return false;
+    const [px, py] = this.host._pt(e);
+    this.lastDragPt = [px, py];
+    if (this.pending && !this.dragging) {
+      if (Math.hypot(e.clientX - this.pending.clientX, e.clientY - this.pending.clientY) < 4) return false;
+      this.dragging = true;
+      this.paneKey = this.pending.paneKey;
+      this.paneClip = this.pending.paneClip;
+      this.anchor = this.pending.anchor;
+      this.focus = { ...this.pending.anchor };
+      if (this.pending.fromLink) this.suppressLinkClick = true;
+      if (this.host.linkBridge) this.host.linkBridge.hide();
+      this.host.canvas.style.cursor = 'text';
+    }
+    this._updateDragFocus(px, py);
+    this._checkAutoScroll(px, py);
+    return true;
+  }
+
+  onPointerUp() {
+    const wasDragging = this.dragging;
+    this.pending = null;
+    this.dragging = false;
+    this._stopAutoScroll();
+    if (this.suppressLinkClick) setTimeout(() => { this.suppressLinkClick = false; }, 0);
+    if (wasDragging) {
+      this._syncMirror();
+      this.host.scheduleRender();
+      return true;
+    }
+    return false;
+  }
+
+  _updateDragFocus(px, py) {
+    const idx = this._buildIndex();
+    const pane = idx.panes.find((p) => p.key === this.paneKey) || this._findPaneForPoint(idx, px, py);
+    if (!pane) return;
+    const anchorRun = this.anchor ? idx.byId.get(this.anchor.id) : null;
+    const hit = this._hitTestPane(pane, px, py, anchorRun ? anchorRun.isRail : null);
+    if (!hit) return;
+    if (!this.focus || this.focus.id !== hit.run.id || this.focus.off !== hit.off) {
+      this.focus = { id: hit.run.id, off: hit.off };
+      this.host.scheduleRender();
+    }
+  }
+
+  _checkAutoScroll(px, py) {
+    if (!this.dragging || !this.paneClip) { this._stopAutoScroll(); return; }
+    const c = this.paneClip;
+    const margin = 24;
+    const dy = py < c.y + margin ? Math.max(-28, Math.round((py - (c.y + margin)) * 0.45) - 4)
+      : (py > c.y + c.h - margin ? Math.min(28, Math.round((py - (c.y + c.h - margin)) * 0.45) + 4) : 0);
+    if (!dy) { this._stopAutoScroll(); return; }
+    if (this.autoScrollRaf) return;
+    const step = () => {
+      this.autoScrollRaf = 0;
+      if (!this.dragging || !this.paneClip || !this.host.ex) return;
+      const [lx, ly] = this.lastDragPt, pc = this.paneClip;
+      const d = ly < pc.y + margin ? Math.max(-28, Math.round((ly - (pc.y + margin)) * 0.45) - 4)
+        : (ly > pc.y + pc.h - margin ? Math.min(28, Math.round((ly - (pc.y + pc.h - margin)) * 0.45) + 4) : 0);
+      if (!d) return;
+      const sx = Math.round(pc.x + pc.w * 0.5), sy = Math.round(pc.y + pc.h * 0.5);
+      if (this.host.ex.lv_wheel(sx, sy, 0, d)) {
+        this.host.render();
+        this._updateDragFocus(lx, ly);
+        this.autoScrollRaf = requestAnimationFrame(step);
+      }
+    };
+    this.autoScrollRaf = requestAnimationFrame(step);
+  }
+
+  _stopAutoScroll() {
+    if (this.autoScrollRaf) { cancelAnimationFrame(this.autoScrollRaf); this.autoScrollRaf = 0; }
+  }
+
+  selectAll() {
+    const idx = this._buildIndex();
+    if (!idx.panes.length) return false;
+    let pane = this.paneKey ? idx.panes.find((p) => p.key === this.paneKey) : null;
+    if (!pane || !pane.runs.length) {
+      // Pick the largest pane by area (always the LexDoc article or primary reading pane)
+      pane = [...idx.panes].filter((p) => p.runs.length > 0)
+        .sort((a, b) => (b.clip.w * b.clip.h) - (a.clip.w * a.clip.h))[0];
+    }
+    if (!pane || !pane.runs.length) return false;
+    const first = pane.runs[0], last = pane.runs[pane.runs.length - 1];
+    this._ensureRunMetrics(last);
+    this.paneKey = pane.key;
+    this.paneClip = { ...pane.clip };
+    this.anchor = { id: first.id, off: 0 };
+    this.focus = { id: last.id, off: last.text.length };
+    this._syncMirror();
+    this.host.scheduleRender();
+    return true;
+  }
+
+  _orderedRange() {
+    if (!this.hasSelection()) return null;
+    const idx = this._buildIndex();
+    const aRun = idx.byId.get(this.anchor.id), fRun = idx.byId.get(this.focus.id);
+    if (!aRun || !fRun || aRun.paneIdx !== fRun.paneIdx) return null;
+    const pane = idx.panes[aRun.paneIdx];
+    if (!pane) return null;
+    const forward = aRun.order < fRun.order || (aRun.order === fRun.order && this.anchor.off <= this.focus.off);
+    const sRun = forward ? aRun : fRun, eRun = forward ? fRun : aRun;
+    const sOff = forward ? this.anchor.off : this.focus.off;
+    const eOff = forward ? this.focus.off : this.anchor.off;
+    return { pane, sRun, eRun, sOff, eOff };
+  }
+
+  getSelectedText() {
+    const rng = this._orderedRange();
+    if (!rng) return '';
+    const { pane, sRun, eRun, sOff, eOff } = rng;
+    let out = '', prev = null, lineStartX = sRun.x;
+    for (let oi = sRun.order; oi <= eRun.order; oi++) {
+      const r = pane.runs[oi];
+      this._ensureRunMetrics(r);
+      const c0 = oi === sRun.order ? Math.min(sOff, r.text.length) : 0;
+      const c1 = oi === eRun.order ? Math.min(eOff, r.text.length) : r.text.length;
+      if (c1 <= c0) continue;
+      const slice = r.text.slice(c0, c1);
+      if (prev) {
+        const dy = r.y - prev.y;
+        const maxSz = Math.max(r.sz, prev.sz);
+        if (r.isRail !== prev.isRail) {
+          out += '\n\n';
+          lineStartX = r.x;
+        } else if (Math.abs(dy) <= maxSz * 0.48) {
+          const gx = r.x - (prev.x + prev.w);
+          const endsSp = /\s$/.test(out), startsSp = /^\s/.test(slice);
+          if (gx > maxSz * 1.25 && prev.text !== '•' && prev.text !== '-') out += '\t';
+          else if (gx > r.sz * 0.16 && !endsSp && !startsSp) out += ' ';
+        } else {
+          const isMono = ((r.st & 4) !== 0) && ((prev.st & 4) !== 0);
+          const isBullet = r.text === '•' || r.text === '-' || /^\d+\.$/.test(r.text);
+          if (isMono) out += '\n';
+          else if (dy > prev.sz * 2.05 || dy < -prev.sz) out += '\n\n';
+          else if (isBullet || dy > prev.sz * 1.72 || Math.abs(r.x - lineStartX) > 14) out += '\n';
+          else if (!/\s$/.test(out) && !/^\s/.test(slice)) out += ' ';
+          lineStartX = r.x;
+        }
+      }
+      out += slice;
+      prev = r;
+    }
+    return out;
+  }
+
+  copySelection(showToast = false) {
+    const txt = this.getSelectedText();
+    if (!txt) return false;
+    this._syncMirror();
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(txt).catch(() => this._execCopyFallback(txt));
+    } else {
+      this._execCopyFallback(txt);
+    }
+    if (showToast) this._flashToast('Copied to clipboard');
+    return true;
+  }
+
+  _execCopyFallback(txt) {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = txt;
+      ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0;';
+      document.body.appendChild(ta);
+      ta.focus(); ta.select();
+      document.execCommand('copy');
+      ta.remove();
+    } catch {}
+  }
+
+  onContextMenu(e) {
+    if (!this.hasSelection()) return false;
+    e.preventDefault();
+    const mw = 176, mh = 104;
+    const x = Math.min(window.innerWidth - mw - 8, Math.max(8, e.clientX));
+    const y = Math.min(window.innerHeight - mh - 8, Math.max(8, e.clientY));
+    this.menuEl.style.left = `${x}px`;
+    this.menuEl.style.top = `${y}px`;
+    this.menuEl.style.display = 'block';
+    return true;
+  }
+
+  draw(gl, prog, vao, vbo, locRes, locDpr, pw, ph, dpr) {
+    const rng = this._orderedRange();
+    if (!rng) return;
+    const { pane, sRun, eRun, sOff, eOff } = rng;
+    const active = this.host.getActiveTheme();
+    const isLight = active ? active.isLight : (this.host.themeName === 'nordic' || this.host.themeName === 'sepia');
+    const fillCol = hexToAbgrAlpha(active?.accent, isLight ? 0x42 : 0x5c, isLight ? 0x42cc6633 : 0x5cf6823b);
+
+    const rawRects = [];
+    for (let oi = sRun.order; oi <= eRun.order; oi++) {
+      const r = pane.runs[oi];
+      if (r.y + r.h < r.cy || r.y > r.cy + r.ch) continue;
+      this._ensureRunMetrics(r);
+      const c0 = oi === sRun.order ? Math.min(sOff, r.text.length) : 0;
+      const c1 = oi === eRun.order ? Math.min(eOff, r.text.length) : r.text.length;
+      if (c1 <= c0) continue;
+      const x0 = r.x + this._measurePrefix(r, c0);
+      const x1 = r.x + this._measurePrefix(r, c1);
+      if (x1 <= x0) continue;
+      rawRects.push({ x: x0, y: r.y - 1, w: x1 - x0, h: r.sz * 1.34, cx: r.cx, cy: r.cy, cw: r.cw, ch: r.ch });
+    }
+    if (!rawRects.length) return;
+    // Merge adjacent inline runs on the same visual line into seamless highlight bars
+    const rects = [rawRects[0]];
+    for (let i = 1; i < rawRects.length; i++) {
+      const cur = rawRects[i], prev = rects[rects.length - 1];
+      if (Math.abs(cur.y - prev.y) <= 2.5 && Math.abs(cur.h - prev.h) <= 3.5
+          && cur.x >= prev.x - 1 && cur.x <= prev.x + prev.w + 5
+          && cur.cx === prev.cx && cur.cy === prev.cy && cur.cw === prev.cw && cur.ch === prev.ch) {
+        const right = Math.max(prev.x + prev.w, cur.x + cur.w);
+        prev.x = Math.min(prev.x, cur.x);
+        prev.w = right - prev.x;
+        prev.y = Math.min(prev.y, cur.y);
+        prev.h = Math.max(prev.h, cur.h);
+      } else {
+        rects.push(cur);
+      }
+    }
+    if (this.quadBuf.byteLength < rects.length * 52) this.quadBuf = new ArrayBuffer(rects.length * 52);
+    const f32 = new Float32Array(this.quadBuf), u32 = new Uint32Array(this.quadBuf);
+    for (let i = 0; i < rects.length; i++) {
+      const m = rects[i], o = i * 13;
+      f32[o] = m.x - 0.5; f32[o + 1] = m.y; f32[o + 2] = m.w + 1; f32[o + 3] = m.h;
+      u32[o + 4] = fillCol; u32[o + 5] = 0;
+      f32[o + 6] = 2.5; f32[o + 7] = 0;
+      f32[o + 8] = m.cx; f32[o + 9] = m.cy; f32[o + 10] = m.cw; f32[o + 11] = m.ch;
+      u32[o + 12] = 0;
+    }
+    gl.useProgram(prog);
+    gl.uniform2f(locRes, pw, ph);
+    gl.uniform1f(locDpr, dpr);
+    gl.bindVertexArray(vao); gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.bufferData(gl.ARRAY_BUFFER, new Uint8Array(this.quadBuf, 0, rects.length * 52), gl.STREAM_DRAW);
+    gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, rects.length);
   }
 }
 
