@@ -155,6 +155,7 @@ type FnBuild = record {
     locals: []LocalVar
     scopeDepth: int
     nextReg: int
+    localFloor: int
     maxReg: int
     maxCallWindow: int
     envReg: int        // -1 if no heap Env needed; else local reg holding current Env
@@ -176,6 +177,7 @@ type FnBuild = record {
     withRegs: []int
     withConstMap: FastMap[u32, int]
     hoistedLocals: []LocalHoist
+    hoistedUndefRegs: []int
     lastJmpTarget: int
     lastCmpPc: int
 }
@@ -902,9 +904,9 @@ fn (c: mut &Compiler) pushFn(name: &str, nameSym: u32, arity: int, isScript: boo
         superVarName: "", isStaticMethod: false, pendingInstFields: [],
         code: withCapacity(16), consts: [],
         constMap: newFastMap(), ics: [], excTable: [], switchTables: [], locals: [],
-        scopeDepth: 0, nextReg: firstLocalReg, maxReg: firstLocalReg, maxCallWindow: firstLocalReg,
+        scopeDepth: 0, nextReg: firstLocalReg, localFloor: firstLocalReg, maxReg: firstLocalReg, maxCallWindow: firstLocalReg,
         envReg: -1, reservedEnvReg: resEnv, envSlots: 0, argsReg: -1, restReg: -1, restStart: 0, usesUpvals: false, needsOwnEnv: false, hasDirectEval: false, hasCalls: false, hasLoops: false, hasThrows: false,
-        hasWide: false, thisPropCount: 0, loops: [], finFrames: [], withRegs: [], withConstMap: newFastMap(), hoistedLocals: [], lastJmpTarget: -1, lastCmpPc: -1
+        hasWide: false, thisPropCount: 0, loops: [], finFrames: [], withRegs: [], withConstMap: newFastMap(), hoistedLocals: [], hoistedUndefRegs: [], lastJmpTarget: -1, lastCmpPc: -1
     })
     c.curFn = len(c.fns) - 1
     return id
@@ -957,7 +959,55 @@ fn (c: mut &Compiler) popFn(h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena): 
     // CRITICAL: OP_LD_ARGUMENTS MUST run FIRST (before OP_LD_CALLEE_ENV / OP_NEW_ENV overwrite r[1..N]!)
     let allocOwnEnv = f.envSlots > 0 || f.needsOwnEnv
     if !allocOwnEnv && !f.usesUpvals { f.envReg = -1 }
-    if f.envReg >= 0 || f.usesUpvals || allocOwnEnv || f.argsReg >= 0 || f.restReg >= 0 || len(f.hoistedLocals) > 0 {
+
+    // Ensure every function-scoped local (`depth == 0`, non-param, non-captured) that isn't
+    // unconditionally written in the straight-line entry block is initialized to `undefined` on entry.
+    // Prevents stale stack-frame values from leaking into conditional `var x = ...` or hoisted reads!
+    if len(f.locals) > 0 && f.maxReg > f.arity {
+        var defInit = array(f.maxReg + 2, false)
+        var seenRead = array(f.maxReg + 2, false)
+        if len(f.excTable) == 0 {
+            for pc in 0..len(f.code) {
+                let w = f.code[pc]
+                let op = js_bc.opOf(w)
+                if op == js_bc.OP_WIDE || isRelJmpOp(op) || op == js_bc.OP_SWITCH_TABLE ||
+                   op == js_bc.OP_RET || op == js_bc.OP_THROW || op == js_bc.OP_INC_LT_LOOP ||
+                   op == js_bc.OP_CALL || op == js_bc.OP_CALL_DIRECT || op == js_bc.OP_CALL_METH_IC || op == js_bc.OP_NEW_CALL {
+                    break
+                }
+                let a = js_bc.regA(w)
+                if op == js_bc.OP_STAR {
+                    if a < len(defInit) && !seenRead[a] { defInit[a] = true }
+                } else if op == js_bc.OP_MOV {
+                    let b = js_bc.regB(w)
+                    if b < len(seenRead) { seenRead[b] = true }
+                    if a < len(defInit) && !seenRead[a] { defInit[a] = true }
+                } else {
+                    if (op == js_bc.OP_LDAR || opReadsRegA(op)) && a < len(seenRead) { seenRead[a] = true }
+                    if op == js_bc.OP_ST_ELEM || op == js_bc.OP_ST_THIS_PROP {
+                        let b = js_bc.regB(w)
+                        if b < len(seenRead) { seenRead[b] = true }
+                    }
+                }
+            }
+        }
+        var addedUndef = array(f.maxReg + 2, false)
+        for ui in 0..len(f.hoistedUndefRegs) {
+            let ur = f.hoistedUndefRegs[ui]
+            if ur >= 0 && ur < len(addedUndef) { addedUndef[ur] = true }
+        }
+        for li in 0..len(f.locals) {
+            let lv = &f.locals[li]
+            if lv.depth == 0 && !lv.captured && lv.reg > f.arity &&
+               lv.reg != f.argsReg && lv.reg != f.restReg && lv.reg != f.envReg &&
+               lv.reg < len(defInit) && !defInit[lv.reg] && !addedUndef[lv.reg] {
+                addedUndef[lv.reg] = true
+                append(mut &f.hoistedUndefRegs, lv.reg)
+            }
+        }
+    }
+
+    if f.envReg >= 0 || f.usesUpvals || allocOwnEnv || f.argsReg >= 0 || f.restReg >= 0 || len(f.hoistedLocals) > 0 || len(f.hoistedUndefRegs) > 0 {
         var pro: []u32 = []
         if f.argsReg >= 0 {
             let _a0 = pushWideABC(mut &pro, js_bc.OP_LD_ARGUMENTS, 0, 0, 0)
@@ -1055,7 +1105,12 @@ fn (c: mut &Compiler) popFn(h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena): 
                             Some(es) { let _p = pushWideABC(mut &newCode, js_bc.OP_ST_UPVAL, f.envReg, 0, es); rewritten = true }
                             None {}
                         }
-                        if !rewritten { let _p = pushWideABC(mut &newCode, op, a, 0, 0) }
+                        if !rewritten {
+                            let _p = pushWideABC(mut &newCode, op, a, 0, 0)
+                            if a == 0 && f.needsLexThis && f.lexThisEnvSlot >= 0 {
+                                let _t1 = pushWideABC(mut &newCode, js_bc.OP_ST_UPVAL, f.envReg, 0, f.lexThisEnvSlot)
+                            }
+                        }
                     } else if op == js_bc.OP_INC_R || op == js_bc.OP_DEC_R {
                         var rewritten = false
                         match capMap.find(&a) {
@@ -1195,6 +1250,16 @@ fn (c: mut &Compiler) popFn(h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena): 
             } else {
                 let _e0 = pushWideABC(mut &pro, js_bc.OP_LD_CALLEE_ENV, f.envReg, 0, 0)
             }
+            // Initialize hoisted uninitialized `var` locals to undefined ONCE on function entry (never at declaration site!)
+            if len(f.hoistedUndefRegs) > 0 {
+                let _lu = pushWideABC(mut &pro, js_bc.OP_LDA_SPEC, int(js_val.SPEC_UNDEF), 0, 0)
+                for ui in 0..len(f.hoistedUndefRegs) {
+                    let ur = f.hoistedUndefRegs[ui]
+                    if !capMap.has(&ur) {
+                        let _su = pushWideABC(mut &pro, js_bc.OP_STAR, ur, 0, 0)
+                    }
+                }
+            }
             // Hoist inner function declarations into the function prologue (ES5 semantics!)
             for hi in 0..len(f.hoistedLocals) {
                 let hl = f.hoistedLocals[hi]
@@ -1211,7 +1276,13 @@ fn (c: mut &Compiler) popFn(h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena): 
                     let _st = pushWideABC(mut &pro, js_bc.OP_STAR, hl.reg, 0, 0)
                 }
             }
-        } else if len(f.hoistedLocals) > 0 {
+        } else if len(f.hoistedLocals) > 0 || len(f.hoistedUndefRegs) > 0 {
+            if len(f.hoistedUndefRegs) > 0 {
+                let _lu = pushWideABC(mut &pro, js_bc.OP_LDA_SPEC, int(js_val.SPEC_UNDEF), 0, 0)
+                for ui in 0..len(f.hoistedUndefRegs) {
+                    let _su = pushWideABC(mut &pro, js_bc.OP_STAR, f.hoistedUndefRegs[ui], 0, 0)
+                }
+            }
             for hi in 0..len(f.hoistedLocals) {
                 let hl = f.hoistedLocals[hi]
                 let _mc = pushWideABx(mut &pro, js_bc.OP_MAKE_CLOSURE, 255, int(hl.fnId))
@@ -1379,7 +1450,10 @@ fn (c: mut &Compiler) allocReg(): int {
 }
 
 fn (c: mut &Compiler) markRegs(): int { return c.fns[c.curFn].nextReg }
-fn (c: mut &Compiler) freeRegs(mark: int) { c.fns[c.curFn].nextReg = mark }
+fn (c: mut &Compiler) freeRegs(mark: int) {
+    let floor = c.fns[c.curFn].localFloor
+    c.fns[c.curFn].nextReg = if mark > floor { mark } else { floor }
+}
 
 fn (c: mut &Compiler) addConst(v: js_val.JsVal): int {
     let fi = c.curFn
@@ -1414,6 +1488,7 @@ fn (c: mut &Compiler) declareLocalAtSpan(st: int, ln: int, depth: int): int {
     let r = c.fns[fi].maxReg
     c.fns[fi].maxReg = r + 1
     if c.fns[fi].nextReg < c.fns[fi].maxReg { c.fns[fi].nextReg = c.fns[fi].maxReg }
+    if c.fns[fi].localFloor < c.fns[fi].maxReg { c.fns[fi].localFloor = c.fns[fi].maxReg }
     var cap = false
     var es = -1
     if c.fns[fi].hasDirectEval {
@@ -1437,6 +1512,7 @@ fn (c: mut &Compiler) declareLocalAt(name: &str, depth: int): int {
     let r = c.fns[fi].maxReg
     c.fns[fi].maxReg = r + 1
     if c.fns[fi].nextReg < c.fns[fi].maxReg { c.fns[fi].nextReg = c.fns[fi].maxReg }
+    if c.fns[fi].localFloor < c.fns[fi].maxReg { c.fns[fi].localFloor = c.fns[fi].maxReg }
     var cap = false
     var es = -1
     if c.fns[fi].hasDirectEval {
@@ -1829,6 +1905,7 @@ type SkipBlockRes = value record {
     pos: int
     line: int
     hasEval: bool
+    hasArgs: bool
 }
 
 fn kwCanPrecedeRegex(src: &str, st: int, ln: int): bool {
@@ -1872,6 +1949,7 @@ fn skipNestedFnBody(src: &str, startPos: int, startLine: int, alreadyHasEval: bo
     var line = startLine
     var depth = 1
     var hasEval = alreadyHasEval
+    var hasArgs = false
     var canRegex = true
     var prevDot = false
     var tmplBraces: []int = []
@@ -1982,6 +2060,9 @@ fn skipNestedFnBody(src: &str, startPos: int, startLine: int, alreadyHasEval: bo
             if !hasEval && !prevDot && ln == 4 && b == byte('e') && strByte(src, st + 1) == byte('v') && strByte(src, st + 2) == byte('a') && strByte(src, st + 3) == byte('l') {
                 hasEval = true
             }
+            if !hasArgs && !prevDot && ln == 9 && isSpanArgs(src, st, ln) {
+                hasArgs = true
+            }
             canRegex = kwCanPrecedeRegex(src, st, ln)
             prevDot = false
             continue
@@ -2007,7 +2088,7 @@ fn skipNestedFnBody(src: &str, startPos: int, startLine: int, alreadyHasEval: bo
         }
         canRegex = true; prevDot = false; pos += 1
     }
-    return SkipBlockRes{pos: pos, line: line, hasEval: hasEval}
+    return SkipBlockRes{pos: pos, line: line, hasEval: hasEval, hasArgs: hasArgs}
 }
 
 fn (c: mut &Compiler) prescanDeclPattern() {
@@ -2105,15 +2186,49 @@ fn (c: mut &Compiler) prescanFunctionBody(): PrescanRes {
         prevWasAsync = false
         if k == TK_ARROW {
             hasInnerFn = true
-            c.nextTok(); continue
+            c.nextTok()
+            if c.tok.kind == TK_LBRACE {
+                let sr = skipNestedFnBody(&c.src, c.pos, c.line, hasEval)
+                c.pos = sr.pos
+                c.line = sr.line
+                hasEval = sr.hasEval
+                if sr.hasArgs { hasArgs = true }
+                c.tok.kind = TK_RBRACE
+                c.nextTok()
+            }
+            continue
         }
         if k == TK_CLASS {
-            hasInnerFn = true
             let pk = c.prevTokKind
-            let canBeDecl = braceDepth == 1 && (pk == TK_SEMI || pk == TK_LBRACE || pk == TK_RBRACE || pk == TK_COLON || pk == TK_ELSE || pk == TK_EOF || pk == TK_EXPORT || pk == TK_DEFAULT || c.tok.hadNewline)
             c.nextTok()
-            if canBeDecl && c.tok.kind == TK_IDENT {
-                let _r = c.declareLocalAtSpan(c.tok.start, c.tok.length, 0)
+            if pk == TK_DOT || (c.tok.kind != TK_IDENT && c.tok.kind != TK_EXTENDS && c.tok.kind != TK_LBRACE) {
+                continue
+            }
+            hasInnerFn = true
+            let canBeDecl = braceDepth == 1 && (pk == TK_SEMI || pk == TK_LBRACE || pk == TK_RBRACE || pk == TK_COLON || pk == TK_ELSE || pk == TK_EOF || pk == TK_EXPORT || pk == TK_DEFAULT || c.tok.hadNewline)
+            if c.tok.kind == TK_IDENT {
+                if canBeDecl { let _r = c.declareLocalAtSpan(c.tok.start, c.tok.length, 0) }
+                c.nextTok()
+            }
+            if c.tok.kind == TK_EXTENDS {
+                c.nextTok()
+                var extP = 0; var extB = 0
+                while c.tok.kind != TK_EOF {
+                    if c.tok.kind == TK_LPAREN { extP += 1 }
+                    else if c.tok.kind == TK_RPAREN && extP > 0 { extP -= 1 }
+                    else if c.tok.kind == TK_LBRACK { extB += 1 }
+                    else if c.tok.kind == TK_RBRACK && extB > 0 { extB -= 1 }
+                    else if extP == 0 && extB == 0 && c.tok.kind == TK_LBRACE { break }
+                    c.nextTok()
+                }
+            }
+            if c.tok.kind == TK_LBRACE {
+                let sr = skipNestedFnBody(&c.src, c.pos, c.line, hasEval)
+                c.pos = sr.pos
+                c.line = sr.line
+                hasEval = sr.hasEval
+                c.tok.kind = TK_RBRACE
+                c.nextTok()
             }
             continue
         }
@@ -2228,7 +2343,7 @@ fn (c: mut &Compiler) prescanFunctionBody(): PrescanRes {
             else if inVar && varParen == 0 && varBrack == 0 { inVar = false; expectVarName = false }
             c.nextTok(); continue
         }
-        if k == TK_VAR || (braceDepth == 1 && (k == TK_LET || k == TK_CONST) && c.prevTokKind != TK_LPAREN) {
+        if !inVar && (k == TK_VAR || (braceDepth == 1 && (k == TK_LET || k == TK_CONST) && c.prevTokKind != TK_LPAREN)) {
             inVar = true; expectVarName = true
             varParen = 0; varBrack = 0; varBrace = 0
             c.nextTok(); continue
@@ -3301,9 +3416,14 @@ fn (c: mut &Compiler) parseClass(h: mut &js_cage.Heap, icArena: mut &js_bc.IcAre
         else if members[i].kind == byte(3) && !members[i].isStatic { append(mut &instFields, members[i]) }
     }
     // Pre-declare class name local BEFORE compiling constructor/methods/static blocks so inner references capture it cleanly!
+    // For named class expressions (`let A = class B { ... new B() ... }`), bind `B` in a private inner lexical scope.
     var clsLocalReg = -1
+    let clsExprScope = isExpr && len(cName) > 0
     let clsIsGlobal = !isExpr && len(cName) > 0 && c.fns[c.curFn].isScript && c.fns[c.curFn].scopeDepth == 0
-    if !isExpr && len(cName) > 0 && !clsIsGlobal {
+    if clsExprScope {
+        c.enterScope()
+        clsLocalReg = c.declareLocal(&cName)
+    } else if !isExpr && len(cName) > 0 && !clsIsGlobal {
         clsLocalReg = c.declareLocal(&cName)
     }
     let ctorFnId = c.emitClassCtor(h, icArena, &cName, &superVar, hasCtor, ctorSpec, &instFields)
@@ -3324,13 +3444,13 @@ fn (c: mut &Compiler) parseClass(h: mut &js_cage.Heap, icArena: mut &js_bc.IcAre
     let protoR = c.allocReg()
     let _sp2 = c.emitABC(js_bc.OP_STAR, protoR, 0, 0)
 
-    // Bind class declaration before running static blocks/fields so static initializers can reference class name!
-    if !isExpr && len(cName) > 0 {
+    // Bind class name before running static blocks/fields so static initializers & methods can reference it!
+    if len(cName) > 0 {
         let _lc = c.emitABC(js_bc.OP_LDAR, ctorR, 0, 0)
         if clsIsGlobal {
             let ic = c.addIc(h.internSym(&cName), js_bc.IC_FLAG_GLOBAL)
             let _sg = c.emitABx(js_bc.OP_ST_GLOBAL_IC, 0, ic)
-        } else {
+        } else if clsLocalReg >= 0 {
             let _sl2 = c.emitABC(js_bc.OP_STAR, clsLocalReg, 0, 0)
         }
     }
@@ -3342,6 +3462,7 @@ fn (c: mut &Compiler) parseClass(h: mut &js_cage.Heap, icArena: mut &js_bc.IcAre
     }
     let _res = c.emitABC(js_bc.OP_LDAR, ctorR, 0, 0)
     if isExpr { c.freeRegs(rm) }
+    if clsExprScope { c.leaveScope() }
     c.activeClassId = prevClassId
 }
 
@@ -4812,9 +4933,17 @@ fn (c: mut &Compiler) parseVarDecl(h: mut &js_cage.Heap, icArena: mut &js_bc.IcA
             let _e = c.parseAssign(h, icArena)
             c.freeRegs(rm)
             c.emitStoreLVal(lv)
-        } else if !isTopScript && lv.reg > c.fns[c.curFn].arity && lv.reg != c.fns[c.curFn].argsReg && (!isVar || len(c.fns[c.curFn].loops) == 0) {
-            let _u = c.emitABC(js_bc.OP_LDA_SPEC, int(js_val.SPEC_UNDEF), 0, 0)
-            c.emitStoreLVal(lv)
+        } else if !isTopScript && lv.reg > c.fns[c.curFn].arity && lv.reg != c.fns[c.curFn].argsReg {
+            if isVar {
+                var seenU = false
+                for ui in 0..len(c.fns[c.curFn].hoistedUndefRegs) {
+                    if c.fns[c.curFn].hoistedUndefRegs[ui] == lv.reg { seenU = true; break }
+                }
+                if !seenU { append(mut &c.fns[c.curFn].hoistedUndefRegs, lv.reg) }
+            } else {
+                let _u = c.emitABC(js_bc.OP_LDA_SPEC, int(js_val.SPEC_UNDEF), 0, 0)
+                c.emitStoreLVal(lv)
+            }
         }
         if c.tok.kind == TK_COMMA { c.nextTok() } else { break }
     }
@@ -5748,10 +5877,10 @@ pub fn compileEval(src: &str, callerEnvNames: &[]str, h: mut &js_cage.Heap, icAr
             isScript: false, isStrict: false, isArrow: false, isGenerator: false, isAsync: false, needsLexThis: false, lexThisEnvSlot: -1,
             superVarName: "", isStaticMethod: false, pendingInstFields: [], code: [], consts: [],
             constMap: newFastMap(), ics: [], excTable: [], switchTables: [], locals: fakeLocals,
-            scopeDepth: 0, nextReg: 1, maxReg: 1, maxCallWindow: 1,
+            scopeDepth: 0, nextReg: 1, localFloor: 1, maxReg: 1, maxCallWindow: 1,
             envReg: 0, reservedEnvReg: 0, envSlots: len(callerEnvNames), argsReg: -1, restReg: -1, restStart: 0, usesUpvals: false, needsOwnEnv: false, hasDirectEval: false,
             hasCalls: false, hasLoops: false, hasThrows: false, hasWide: false,
-            thisPropCount: 0, loops: [], finFrames: [], withRegs: [], withConstMap: newFastMap(), hoistedLocals: [], lastJmpTarget: -1, lastCmpPc: -1
+            thisPropCount: 0, loops: [], finFrames: [], withRegs: [], withConstMap: newFastMap(), hoistedLocals: [], hoistedUndefRegs: [], lastJmpTarget: -1, lastCmpPc: -1
         })
         c.curFn = 0
     }
@@ -6184,10 +6313,10 @@ pub fn compileEvalLazy(src: &str, lazySrcIdx: int, callerEnvNames: &[]str, h: mu
             isScript: false, isStrict: false, isArrow: false, isGenerator: false, isAsync: false, needsLexThis: false, lexThisEnvSlot: -1,
             superVarName: "", isStaticMethod: false, pendingInstFields: [], code: [], consts: [],
             constMap: newFastMap(), ics: [], excTable: [], switchTables: [], locals: fakeLocals,
-            scopeDepth: 0, nextReg: 1, maxReg: 1, maxCallWindow: 1,
+            scopeDepth: 0, nextReg: 1, localFloor: 1, maxReg: 1, maxCallWindow: 1,
             envReg: 0, reservedEnvReg: 0, envSlots: len(callerEnvNames), argsReg: -1, restReg: -1, restStart: 0, usesUpvals: false, needsOwnEnv: false, hasDirectEval: false,
             hasCalls: false, hasLoops: false, hasThrows: false, hasWide: false,
-            thisPropCount: 0, loops: [], finFrames: [], withRegs: [], withConstMap: newFastMap(), hoistedLocals: [], lastJmpTarget: -1, lastCmpPc: -1
+            thisPropCount: 0, loops: [], finFrames: [], withRegs: [], withConstMap: newFastMap(), hoistedLocals: [], hoistedUndefRegs: [], lastJmpTarget: -1, lastCmpPc: -1
         })
         c.curFn = 0
     }
