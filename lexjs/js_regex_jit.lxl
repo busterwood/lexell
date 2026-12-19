@@ -1,0 +1,983 @@
+// js_regex_jit: Wave 33 Native x86-64 RegExp JIT + Fast Pattern Classifier + Required-Literal Pre-Filter
+// Compiles JS RegExp ASTs (js_regex_bt.BtRegex) directly to native x86-64 machine code via x64_v3.
+
+import "./js_val"
+import "./js_cage"
+import "./js_regex_bt"
+import "./x64_v3"
+
+extern "c" fn cMmapRe(addr: ptr, length: int, prot: int, flags: int, fd: int, off: int): ptr as "mmap"
+extern "c" fn cMprotectRe(addr: ptr, length: int, prot: int): int as "mprotect"
+extern "c" fn cMunmapRe(addr: ptr, length: int): int as "munmap"
+extern "c" fn cPtrAddrRe(p: ptr): int as "lxllib_ptr_addr"
+extern "c" fn cCopyInRe(dst: ptr, at: int, src: &[byte], n: int) as "lxllib_copy_in"
+extern "c" fn cCallJit4Re(code: ptr, a0: int, a1: int, a2: int, a3: int): int as "lxllib_call_jit4"
+extern "c" fn cPokeByteRe(p: ptr, i: int, v: int) as "lxllib_poke"
+
+pub const RE_FAST_NONE: byte         = 0
+pub const RE_FAST_ANCHORED_LIT: byte = 1   // ^literal (case-sens or ascii -i)
+pub const RE_FAST_LIT: byte          = 2   // literal or \bliteral\b (case-sens or ascii -i)
+pub const RE_FAST_TRIM_WS: byte      = 3   // ^\s*|\s*$, ^\s+|\s+$, ^[\s\xa0]+|[\s\xa0]+$
+pub const RE_FAST_FULL_TRIM: byte    = 4   // ^\s*(\S*(\s+\S+)*)\s*$ (always matches full string; $1 = trimmed)
+
+const RE_ARENA_BYTES: int = 2 * 1024 * 1024   // 2 MiB RX code arena
+const RE_LUT_BYTES: int   = 256 * 1024        // 256 KiB RW char-class LUTs (1024 x 256B)
+const RE_CAPS_SLOTS: int  = 128               // up to 63 capture groups
+
+pub type RegexJitArena = record {
+    pub codeBuf: ptr
+    pub codeAddr: int
+    pub codeCursor: int
+    pub lutBuf: ptr
+    pub lutAddr: int
+    pub lutCursor: int
+    pub capsBuf: ptr
+    pub capsAddr: int
+    pub full: bool
+}
+
+pub type CompiledReFast = record {
+    pub fastKind: byte
+    pub litBytes: []byte
+    pub litWordBound: bool
+    pub trimNbsp: bool
+    pub reqLit: []byte
+    pub reqMaxPrefix: int   // >= 0 if max bytes before reqLit is bounded, else -1
+    pub jitCodeAddr: int    // != 0 if native x86-64 JIT compiled!
+    pub numGroups: int
+}
+
+pub fn makeEmptyFast(): CompiledReFast {
+    return CompiledReFast{
+        fastKind: RE_FAST_NONE, litBytes: [], litWordBound: false, trimNbsp: false,
+        reqLit: [], reqMaxPrefix: -1, jitCodeAddr: 0, numGroups: 0
+    }
+}
+
+pub fn newRegexJitArena(): RegexJitArena {
+    let cb = cMmapRe(nullPtr(), RE_ARENA_BYTES, 3, 34, -1, 0) // RW
+    let ca = cPtrAddrRe(cb)
+    let lb = cMmapRe(nullPtr(), RE_LUT_BYTES, 3, 34, -1, 0)   // RW
+    let la = cPtrAddrRe(lb)
+    let capb = cMmapRe(nullPtr(), RE_CAPS_SLOTS * 8, 3, 34, -1, 0)
+    let capa = cPtrAddrRe(capb)
+    if ca == 0 || ca == -1 || la == 0 || la == -1 || capa == 0 || capa == -1 {
+        panic("js_regex_jit: mmap failed")
+    }
+    // Emit 18-byte trampoline at offset 0:
+    //   cCallJit4Re(tramp, fnAddr, strPtr, strLen, startPos)
+    //   mov rax, rdi; mov rdi, rsi; mov rsi, rdx; mov rdx, rcx; mov rcx, capsAddr; jmp rax
+    var tb = x64_v3.newBuf(32)
+    tb.movRR(x64_v3.RAX, x64_v3.RDI)
+    tb.movRR(x64_v3.RDI, x64_v3.RSI)
+    tb.movRR(x64_v3.RSI, x64_v3.RDX)
+    tb.movRR(x64_v3.RDX, x64_v3.RCX)
+    tb.movImm64(x64_v3.RCX, js_val.intBitsToU64(capa))
+    tb.jmpReg(x64_v3.RAX)
+    tb.align(16, byte(0x90))
+    cCopyInRe(cb, 0, &tb.bytes, len(tb.bytes))
+    let _rx = cMprotectRe(cb, RE_ARENA_BYTES, 5) // RX
+
+    // Pre-populate LUT #0 at lutOff=0 with \w word-char bitmap [0-9A-Za-z_]
+    for ch in 0..256 {
+        let isW = (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95
+        cPokeByteRe(lb, ch, if isW { 1 } else { 0 })
+    }
+    return RegexJitArena{
+        codeBuf: cb, codeAddr: ca, codeCursor: len(tb.bytes),
+        lutBuf: lb, lutAddr: la, lutCursor: 256,
+        capsBuf: capb, capsAddr: capa, full: false
+    }
+}
+
+pub fn makeDummyArena(): RegexJitArena {
+    return RegexJitArena{
+        codeBuf: nullPtr(), codeAddr: 0, codeCursor: 0,
+        lutBuf: nullPtr(), lutAddr: 0, lutCursor: 0,
+        capsBuf: nullPtr(), capsAddr: 0, full: true
+    }
+}
+
+pub fn (a: mut &RegexJitArena) destroy() {
+    if !isNull(a.codeBuf) { let _r = cMunmapRe(a.codeBuf, RE_ARENA_BYTES); a.codeBuf = nullPtr(); a.codeAddr = 0 }
+    if !isNull(a.lutBuf) { let _r = cMunmapRe(a.lutBuf, RE_LUT_BYTES); a.lutBuf = nullPtr(); a.lutAddr = 0 }
+    if !isNull(a.capsBuf) { let _r = cMunmapRe(a.capsBuf, RE_CAPS_SLOTS * 8); a.capsBuf = nullPtr(); a.capsAddr = 0 }
+}
+
+pub fn (a: &RegexJitArena) runJit(codeAddr: int, strPtr: int, strLen: int, startPos: int): bool {
+    return cCallJit4Re(a.codeBuf, codeAddr, strPtr, strLen, startPos) != 0
+}
+
+pub fn (a: &RegexJitArena) capGet(idx: int): int {
+    return js_val.u64BitsToInt(js_cage.peekU64(a.capsBuf, idx))
+}
+
+fn (a: mut &RegexJitArena) allocLut(table: &[]byte): int {
+    if a.lutCursor + 256 > RE_LUT_BYTES { return -1 }
+    let off = a.lutCursor
+    cCopyInRe(a.lutBuf, off, table, 256)
+    a.lutCursor += 256
+    return off
+}
+
+fn toLowerAscii(c: int): int {
+    if c >= 65 && c <= 90 { return c + 32 }
+    return c
+}
+
+fn isAsciiAlpha(c: int): bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+// ---------------------------------------------------------------- Byte-Set & AST Analysis Helpers
+
+fn fillNodeByteSet(bt: &js_regex_bt.BtRegex, id: int, out: mut &[]byte): bool {
+    // Sets out[b] = 1 for every byte b that a single-byte atom node can match; returns false if not a 1-byte atom.
+    let nd = &bt.nodes[id]
+    if nd.kind == js_regex_bt.N_LIT {
+        let ch = nd.ch
+        if ch < 0 || ch > 255 { return false }
+        if bt.ignoreCase && isAsciiAlpha(ch) {
+            out[toLowerAscii(ch)] = byte(1)
+            out[toLowerAscii(ch) - 32] = byte(1)
+        } else {
+            out[ch] = byte(1)
+        }
+        return true
+    }
+    if nd.kind == js_regex_bt.N_ANY {
+        for b in 0..256 {
+            if b != 10 && b != 13 { out[b] = byte(1) }
+        }
+        return true
+    }
+    if nd.kind == js_regex_bt.N_CLASS {
+        for b in 0..256 {
+            var matched = false
+            for ri in 0..len(nd.ranges) {
+                let r = nd.ranges[ri]
+                if b >= r.lo && b <= r.hi { matched = true; break }
+                if bt.ignoreCase && isAsciiAlpha(b) {
+                    let alt = if b >= 97 { b - 32 } else { b + 32 }
+                    if alt >= r.lo && alt <= r.hi { matched = true; break }
+                }
+            }
+            if nd.neg { matched = !matched }
+            if matched { out[b] = byte(1) }
+        }
+        return true
+    }
+    return false
+}
+
+fn isSingleByteAtom(bt: &js_regex_bt.BtRegex, id: int): bool {
+    let k = bt.nodes[id].kind
+    if k == js_regex_bt.N_LIT { return bt.nodes[id].ch >= 0 && bt.nodes[id].ch <= 255 }
+    if k == js_regex_bt.N_ANY || k == js_regex_bt.N_CLASS { return true }
+    return false
+}
+
+fn isNullable(bt: &js_regex_bt.BtRegex, id: int): bool {
+    let nd = &bt.nodes[id]
+    if nd.kind == js_regex_bt.N_ANCHOR { return true }
+    if nd.kind == js_regex_bt.N_LIT || nd.kind == js_regex_bt.N_ANY || nd.kind == js_regex_bt.N_CLASS { return false }
+    if nd.kind == js_regex_bt.N_GROUP { return isNullable(bt, nd.a) }
+    if nd.kind == js_regex_bt.N_QUANT { return nd.qmin == 0 || isNullable(bt, nd.a) }
+    if nd.kind == js_regex_bt.N_SEQ {
+        for i in 0..len(nd.children) {
+            if !isNullable(bt, nd.children[i]) { return false }
+        }
+        return true
+    }
+    if nd.kind == js_regex_bt.N_ALT {
+        for i in 0..len(nd.children) {
+            if isNullable(bt, nd.children[i]) { return true }
+        }
+        return false
+    }
+    return false
+}
+
+// Compute the set of bytes that can start a match of node `id` (returns false if unbounded/unknown).
+fn computeFirstSet(bt: &js_regex_bt.BtRegex, id: int, out: mut &[]byte): bool {
+    let nd = &bt.nodes[id]
+    if isSingleByteAtom(bt, id) {
+        return fillNodeByteSet(bt, id, out)
+    }
+    if nd.kind == js_regex_bt.N_ANCHOR { return true }
+    if nd.kind == js_regex_bt.N_GROUP { return computeFirstSet(bt, nd.a, out) }
+    if nd.kind == js_regex_bt.N_QUANT { return computeFirstSet(bt, nd.a, out) }
+    if nd.kind == js_regex_bt.N_SEQ {
+        for i in 0..len(nd.children) {
+            if !computeFirstSet(bt, nd.children[i], out) { return false }
+            if !isNullable(bt, nd.children[i]) { break }
+        }
+        return true
+    }
+    if nd.kind == js_regex_bt.N_ALT {
+        for i in 0..len(nd.children) {
+            if !computeFirstSet(bt, nd.children[i], out) { return false }
+        }
+        return true
+    }
+    return false
+}
+
+fn byteSetsDisjoint(a: &[]byte, b: &[]byte): bool {
+    for i in 0..256 {
+        if a[i] != byte(0) && b[i] != byte(0) { return false }
+    }
+    return true
+}
+
+fn collectGroups(bt: &js_regex_bt.BtRegex, id: int, out: mut &[]int) {
+    let nd = &bt.nodes[id]
+    if nd.kind == js_regex_bt.N_GROUP {
+        if nd.groupIdx > 0 { append(out, nd.groupIdx) }
+        collectGroups(bt, nd.a, out)
+    } else if nd.kind == js_regex_bt.N_QUANT {
+        collectGroups(bt, nd.a, out)
+    } else if nd.kind == js_regex_bt.N_SEQ || nd.kind == js_regex_bt.N_ALT {
+        for i in 0..len(nd.children) { collectGroups(bt, nd.children[i], out) }
+    }
+}
+
+fn isStartAnchored(bt: &js_regex_bt.BtRegex, id: int): bool {
+    if bt.multiline { return false }
+    let nd = &bt.nodes[id]
+    if nd.kind == js_regex_bt.N_ANCHOR { return nd.ch == 0 }
+    if nd.kind == js_regex_bt.N_GROUP { return isStartAnchored(bt, nd.a) }
+    if nd.kind == js_regex_bt.N_SEQ && len(nd.children) > 0 { return isStartAnchored(bt, nd.children[0]) }
+    return false
+}
+
+// ---------------------------------------------------------------- Fast Pattern Classifier & Required-Literal Extractor
+
+fn maxNodeLen(bt: &js_regex_bt.BtRegex, id: int): int {
+    let nd = &bt.nodes[id]
+    if nd.kind == js_regex_bt.N_ANCHOR { return 0 }
+    if isSingleByteAtom(bt, id) { return 1 }
+    if nd.kind == js_regex_bt.N_GROUP { return maxNodeLen(bt, nd.a) }
+    if nd.kind == js_regex_bt.N_QUANT {
+        if nd.qmax < 0 { return -1 }
+        let cl = maxNodeLen(bt, nd.a)
+        if cl < 0 { return -1 }
+        return cl * nd.qmax
+    }
+    if nd.kind == js_regex_bt.N_SEQ {
+        var tot = 0
+        for i in 0..len(nd.children) {
+            let cl = maxNodeLen(bt, nd.children[i])
+            if cl < 0 { return -1 }
+            tot += cl
+        }
+        return tot
+    }
+    if nd.kind == js_regex_bt.N_ALT {
+        var mx = 0
+        for i in 0..len(nd.children) {
+            let cl = maxNodeLen(bt, nd.children[i])
+            if cl < 0 { return -1 }
+            if cl > mx { mx = cl }
+        }
+        return mx
+    }
+    return -1
+}
+
+fn extractReqLit(bt: &js_regex_bt.BtRegex, id: int, bestLit: mut &[]byte, bestMaxPref: mut &int, curMaxPref: mut &int) {
+    let nd = &bt.nodes[id]
+    if nd.kind == js_regex_bt.N_GROUP {
+        extractReqLit(bt, nd.a, bestLit, bestMaxPref, curMaxPref)
+        return
+    }
+    if nd.kind == js_regex_bt.N_SEQ {
+        var run: []byte = []
+        var runPref = curMaxPref + 0
+        for i in 0..len(nd.children) {
+            let cid = nd.children[i]
+            let cnd = &bt.nodes[cid]
+            if cnd.kind == js_regex_bt.N_LIT && cnd.ch >= 0 && cnd.ch <= 255 {
+                if len(run) == 0 { runPref = curMaxPref + 0 }
+                append(mut &run, byte(cnd.ch))
+                if curMaxPref >= 0 { curMaxPref += 1 }
+            } else {
+                if len(run) > len(bestLit) {
+                    bestLit = run.clone()
+                    bestMaxPref = runPref
+                }
+                run = []
+                if cnd.kind == js_regex_bt.N_GROUP {
+                    extractReqLit(bt, cid, bestLit, bestMaxPref, curMaxPref)
+                } else {
+                    let ml = maxNodeLen(bt, cid)
+                    if curMaxPref >= 0 && ml >= 0 { curMaxPref += ml } else { curMaxPref = -1 }
+                }
+            }
+        }
+        if len(run) > len(bestLit) {
+            bestLit = run.clone()
+            bestMaxPref = runPref
+        }
+        return
+    }
+    if nd.kind == js_regex_bt.N_LIT && nd.ch >= 0 && nd.ch <= 255 {
+        if len(bestLit) == 0 {
+            append(bestLit, byte(nd.ch))
+            bestMaxPref = curMaxPref
+        }
+        if curMaxPref >= 0 { curMaxPref += 1 }
+        return
+    }
+    let ml = maxNodeLen(bt, id)
+    if curMaxPref >= 0 && ml >= 0 { curMaxPref += ml } else { curMaxPref = -1 }
+}
+
+fn classifyFastPattern(pat: &str, bt: &js_regex_bt.BtRegex, out: mut &CompiledReFast) {
+    // 1. Exact trim patterns (super hot in JS frameworks & Octane RegExp!)
+    if pat == "^\\s*|\\s*$" || pat == "^\\s+|\\s+$" {
+        out.fastKind = RE_FAST_TRIM_WS
+        out.trimNbsp = false
+        return
+    }
+    if pat == "^[\\s\\xa0]+|[\\s\\xa0]+$" {
+        out.fastKind = RE_FAST_TRIM_WS
+        out.trimNbsp = true
+        return
+    }
+    if pat == "^\\s*(\\S*(\\s+\\S+)*)\\s*$" {
+        out.fastKind = RE_FAST_FULL_TRIM
+        return
+    }
+    // 2. Pure literal / ^literal / \bliteral\b (no captures, not multiline)
+    if bt.numGroups == 0 && !bt.multiline {
+        let root = &bt.nodes[bt.root]
+        if root.kind == js_regex_bt.N_LIT && root.ch >= 0 && root.ch <= 255 {
+            out.fastKind = RE_FAST_LIT
+            out.litBytes = [byte(root.ch)]
+            return
+        }
+        if root.kind == js_regex_bt.N_SEQ && len(root.children) > 0 {
+            var si = 0
+            var ei = len(root.children)
+            var ancStart = false
+            var wbStart = false
+            var wbEnd = false
+            if bt.nodes[root.children[0]].kind == js_regex_bt.N_ANCHOR {
+                if bt.nodes[root.children[0]].ch == 0 { ancStart = true; si += 1 }
+                else if bt.nodes[root.children[0]].ch == 2 { wbStart = true; si += 1 }
+            }
+            if ei > si && bt.nodes[root.children[ei - 1]].kind == js_regex_bt.N_ANCHOR && bt.nodes[root.children[ei - 1]].ch == 2 {
+                wbEnd = true; ei -= 1
+            }
+            var allLit = ei > si
+            var lits: []byte = []
+            for i in si..ei {
+                let cnd = &bt.nodes[root.children[i]]
+                if cnd.kind == js_regex_bt.N_LIT && cnd.ch >= 0 && cnd.ch <= 255 {
+                    append(mut &lits, byte(cnd.ch))
+                } else {
+                    allLit = false; break
+                }
+            }
+            if allLit && len(lits) > 0 {
+                if ancStart && !wbStart && !wbEnd {
+                    out.fastKind = RE_FAST_ANCHORED_LIT
+                    out.litBytes = lits
+                    return
+                }
+                if !ancStart && wbStart == wbEnd {
+                    out.fastKind = RE_FAST_LIT
+                    out.litBytes = lits
+                    out.litWordBound = wbStart
+                    return
+                }
+            }
+        }
+    }
+    // 3. Extract longest mandatory literal for pre-filtering (case-sensitive patterns)
+    if !bt.ignoreCase {
+        var bestLit: []byte = []
+        var bestPref = -1
+        var curPref = 0
+        extractReqLit(bt, bt.root, mut &bestLit, mut &bestPref, mut &curPref)
+        if len(bestLit) >= 2 || (len(bestLit) == 1 && !isStartAnchored(bt, bt.root) && !isNullable(bt, bt.root)) {
+            out.reqLit = bestLit
+            out.reqMaxPrefix = bestPref
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Native x86-64 RegExp JIT Compiler
+
+type ReJitCtx = record {
+    bt: js_regex_bt.BtRegex
+    b: x64_v3.Buf
+    ok: bool
+}
+
+// Check if AST `id` can be compiled cleanly to deterministic/branching x86-64 with follow set `followSet` (or `followNullable`).
+fn isAlwaysMatchEmpty(bt: &js_regex_bt.BtRegex, id: int): bool {
+    let nd = &bt.nodes[id]
+    if nd.kind == js_regex_bt.N_GROUP { return isAlwaysMatchEmpty(bt, nd.a) }
+    if nd.kind == js_regex_bt.N_QUANT { return nd.qmin == 0 || isAlwaysMatchEmpty(bt, nd.a) }
+    if nd.kind == js_regex_bt.N_SEQ {
+        for i in 0..len(nd.children) { if !isAlwaysMatchEmpty(bt, nd.children[i]) { return false } }
+        return true
+    }
+    if nd.kind == js_regex_bt.N_ALT {
+        for i in 0..len(nd.children) { if isAlwaysMatchEmpty(bt, nd.children[i]) { return true } }
+        return false
+    }
+    return false
+}
+
+fn canJitNode(bt: &js_regex_bt.BtRegex, id: int, followNullable: bool, followSet: &[]byte): bool {
+    let nd = &bt.nodes[id]
+    if nd.kind == js_regex_bt.N_BACKREF || nd.kind == js_regex_bt.N_LOOKAHEAD { return false }
+    if isSingleByteAtom(bt, id) { return true }
+    if nd.kind == js_regex_bt.N_ANCHOR { return true }
+    if nd.kind == js_regex_bt.N_GROUP {
+        return canJitNode(bt, nd.a, followNullable, followSet)
+    }
+    if nd.kind == js_regex_bt.N_ALT {
+        // An alternation needs continuation backtracking if a branch can match a prefix while failing later;
+        // safe without continuation stack when nothing mandatory follows (`followNullable`) or branches are disjoint 1-byte atoms!
+        if !followNullable {
+            var allAtom = true
+            for i in 0..len(nd.children) {
+                if !isSingleByteAtom(bt, nd.children[i]) { allAtom = false; break }
+            }
+            if !allAtom { return false }
+        }
+        for i in 0..len(nd.children) {
+            if !canJitNode(bt, nd.children[i], followNullable, followSet) { return false }
+        }
+        return true
+    }
+    if nd.kind == js_regex_bt.N_SEQ {
+        var i = len(nd.children) - 1
+        var curNull = followNullable
+        var curFollow = followSet.clone()
+        while i >= 0 {
+            let cid = nd.children[i]
+            if !canJitNode(bt, cid, curNull, &curFollow) { return false }
+            var nextSet: []byte = array(256, byte(0))
+            if !computeFirstSet(bt, cid, mut &nextSet) {
+                for k in 0..256 { nextSet[k] = byte(1) }
+            }
+            if isAlwaysMatchEmpty(bt, cid) {
+                for k in 0..256 { if curFollow[k] != byte(0) { nextSet[k] = byte(1) } }
+            } else {
+                curNull = false
+            }
+            curFollow = nextSet
+            i -= 1
+        }
+        return true
+    }
+    if nd.kind == js_regex_bt.N_QUANT {
+        if nd.neg { return false } // lazy quantifier -> fallback
+        // Optional `X?` (qmin == 0, qmax == 1): safe when continuation is nullable OR first(X) is disjoint from followSet!
+        if nd.qmin == 0 && nd.qmax == 1 {
+            if !followNullable {
+                var xFirst: []byte = array(256, byte(0))
+                if !computeFirstSet(bt, nd.a, mut &xFirst) || !byteSetsDisjoint(&xFirst, followSet) {
+                    return false
+                }
+            }
+            return canJitNode(bt, nd.a, followNullable, followSet)
+        }
+        // Greedy `*`, `+`, `{m,n}` on single-byte atom (e.g. \w+, [^/:]*, [^#?]*, \d+, \s+, \D*):
+        if isSingleByteAtom(bt, nd.a) {
+            // Exact fixed repetition `{m,m}` needs no backtracking!
+            if nd.qmin == nd.qmax { return true }
+            // Greedy loop needs no backtracking iff continuation is nullable OR disjoint from atom's byte set!
+            if followNullable { return true }
+            var atomSet: []byte = array(256, byte(0))
+            if fillNodeByteSet(bt, nd.a, mut &atomSet) && byteSetsDisjoint(&atomSet, followSet) {
+                return true
+            }
+        }
+        // Also allow `(atom)+` / `(atom)*` where child is a capturing group wrapping a single-byte atom (e.g. `(\s)+e`)!
+        if bt.nodes[nd.a].kind == js_regex_bt.N_GROUP && isSingleByteAtom(bt, bt.nodes[nd.a].a) {
+            if followNullable { return true }
+            var atomSet: []byte = array(256, byte(0))
+            if fillNodeByteSet(bt, bt.nodes[nd.a].a, mut &atomSet) && byteSetsDisjoint(&atomSet, followSet) {
+                return true
+            }
+        }
+        return false
+    }
+    return false
+}
+
+// Emit check that byte in EAX matches single-byte atom `id`; appends fail jump patches to `fails`.
+fn emitMatchByteEax(ctx: mut &ReJitCtx, arena: mut &RegexJitArena, id: int, fails: mut &[]int) {
+    let nd = &ctx.bt.nodes[id]
+    if nd.kind == js_regex_bt.N_LIT {
+        let ch = nd.ch
+        if ctx.bt.ignoreCase && isAsciiAlpha(ch) {
+            ctx.b.or32Imm(x64_v3.RAX, 0x20)
+            ctx.b.cmp32Imm(x64_v3.RAX, toLowerAscii(ch))
+            append(fails, ctx.b.jccRel32(x64_v3.CC_NE))
+        } else {
+            ctx.b.cmp32Imm(x64_v3.RAX, ch)
+            append(fails, ctx.b.jccRel32(x64_v3.CC_NE))
+        }
+        return
+    }
+    if nd.kind == js_regex_bt.N_ANY {
+        ctx.b.cmp32Imm(x64_v3.RAX, 10)
+        append(fails, ctx.b.jccRel32(x64_v3.CC_E))
+        ctx.b.cmp32Imm(x64_v3.RAX, 13)
+        append(fails, ctx.b.jccRel32(x64_v3.CC_E))
+        return
+    }
+    if nd.kind == js_regex_bt.N_CLASS {
+        // Fast inline 1-range / 2-excluded-char checks (e.g. [0-9], [^#?], [^/:], [^;], [^\\])!
+        if !ctx.bt.ignoreCase && !nd.neg && len(nd.ranges) == 1 {
+            let r = nd.ranges[0]
+            if r.lo == r.hi {
+                ctx.b.cmp32Imm(x64_v3.RAX, r.lo)
+                append(fails, ctx.b.jccRel32(x64_v3.CC_NE))
+            } else {
+                if r.lo > 0 { ctx.b.sub32Imm(x64_v3.RAX, r.lo) }
+                ctx.b.cmp32Imm(x64_v3.RAX, r.hi - r.lo)
+                append(fails, ctx.b.jccRel32(x64_v3.CC_A))
+            }
+            return
+        }
+        if !ctx.bt.ignoreCase && nd.neg && len(nd.ranges) <= 3 {
+            var allSingle = true
+            for ri in 0..len(nd.ranges) { if nd.ranges[ri].lo != nd.ranges[ri].hi { allSingle = false; break } }
+            if allSingle {
+                for ri in 0..len(nd.ranges) {
+                    ctx.b.cmp32Imm(x64_v3.RAX, nd.ranges[ri].lo)
+                    append(fails, ctx.b.jccRel32(x64_v3.CC_E))
+                }
+                return
+            }
+        }
+        // General 256-byte LUT lookup via R9 (`lutAddr`): 3 instructions, 1-cycle L1d hit!
+        var lut: []byte = array(256, byte(0))
+        let _ok = fillNodeByteSet(&ctx.bt, id, mut &lut)
+        let lutOff = arena.allocLut(&lut)
+        if lutOff < 0 { ctx.ok = false; return }
+        ctx.b.movzx8Sib(x64_v3.RAX, x64_v3.R9, x64_v3.RAX, 1, lutOff)
+        ctx.b.test32RR(x64_v3.RAX, x64_v3.RAX)
+        append(fails, ctx.b.jccRel32(x64_v3.CC_E))
+        return
+    }
+    ctx.ok = false
+}
+
+fn emitClearGroups(b: mut &x64_v3.Buf, grps: &[]int) {
+    if len(grps) == 0 { return }
+    b.movImm64(x64_v3.R10, js_val.intBitsToU64(-1))
+    for i in 0..len(grps) {
+        let g = grps[i]
+        b.movStore64(x64_v3.RCX, g * 16, x64_v3.R10)
+        b.movStore64(x64_v3.RCX, g * 16 + 8, x64_v3.R10)
+    }
+}
+
+fn emitNodeJit(ctx: mut &ReJitCtx, arena: mut &RegexJitArena, id: int, fails: mut &[]int) {
+    if !ctx.ok { return }
+    let kind = ctx.bt.nodes[id].kind
+    if isSingleByteAtom(&ctx.bt, id) {
+        ctx.b.cmpRR(x64_v3.RDX, x64_v3.RSI)
+        append(fails, ctx.b.jccRel32(x64_v3.CC_AE))
+        ctx.b.movzx8Sib(x64_v3.RAX, x64_v3.RDI, x64_v3.RDX, 1, 0)
+        emitMatchByteEax(ctx, arena, id, fails)
+        ctx.b.addImm(x64_v3.RDX, 1)
+        return
+    }
+    if kind == js_regex_bt.N_ANCHOR {
+        let ch = ctx.bt.nodes[id].ch
+        if ch == 0 { // ^
+            if !ctx.bt.multiline {
+                ctx.b.cmpImm(x64_v3.RDX, 0)
+                append(fails, ctx.b.jccRel32(x64_v3.CC_NE))
+            } else {
+                ctx.b.cmpImm(x64_v3.RDX, 0)
+                let pOk = ctx.b.jccRel32(x64_v3.CC_E)
+                ctx.b.movzx8Sib(x64_v3.RAX, x64_v3.RDI, x64_v3.RDX, 1, -1)
+                ctx.b.cmp32Imm(x64_v3.RAX, 10)
+                append(fails, ctx.b.jccRel32(x64_v3.CC_NE))
+                ctx.b.patchRel32(pOk, ctx.b.pos())
+            }
+        } else if ch == 1 { // $
+            if !ctx.bt.multiline {
+                ctx.b.cmpRR(x64_v3.RDX, x64_v3.RSI)
+                append(fails, ctx.b.jccRel32(x64_v3.CC_NE))
+            } else {
+                ctx.b.cmpRR(x64_v3.RDX, x64_v3.RSI)
+                let pOk = ctx.b.jccRel32(x64_v3.CC_E)
+                ctx.b.movzx8Sib(x64_v3.RAX, x64_v3.RDI, x64_v3.RDX, 1, 0)
+                ctx.b.cmp32Imm(x64_v3.RAX, 10)
+                append(fails, ctx.b.jccRel32(x64_v3.CC_NE))
+                ctx.b.patchRel32(pOk, ctx.b.pos())
+            }
+        } else { // \b (2) or \B (3): compare word-status of [rdx-1] vs [rdx] via LUT #0 at [r9 + rax]
+            ctx.b.movImm32(x64_v3.R10, 0)
+            ctx.b.cmpImm(x64_v3.RDX, 0)
+            let pNoLeft = ctx.b.jccRel32(x64_v3.CC_E)
+            ctx.b.movzx8Sib(x64_v3.RAX, x64_v3.RDI, x64_v3.RDX, 1, -1)
+            ctx.b.movzx8Sib(x64_v3.R10, x64_v3.R9, x64_v3.RAX, 1, 0)
+            ctx.b.patchRel32(pNoLeft, ctx.b.pos())
+
+            ctx.b.movImm32(x64_v3.R11, 0)
+            ctx.b.cmpRR(x64_v3.RDX, x64_v3.RSI)
+            let pNoRight = ctx.b.jccRel32(x64_v3.CC_AE)
+            ctx.b.movzx8Sib(x64_v3.RAX, x64_v3.RDI, x64_v3.RDX, 1, 0)
+            ctx.b.movzx8Sib(x64_v3.R11, x64_v3.R9, x64_v3.RAX, 1, 0)
+            ctx.b.patchRel32(pNoRight, ctx.b.pos())
+
+            ctx.b.cmp32RR(x64_v3.R10, x64_v3.R11)
+            append(fails, ctx.b.jccRel32(if ch == 2 { x64_v3.CC_E } else { x64_v3.CC_NE }))
+        }
+        return
+    }
+    if kind == js_regex_bt.N_GROUP {
+        let g = ctx.bt.nodes[id].groupIdx
+        let child = ctx.bt.nodes[id].a
+        if g > 0 && g < 63 {
+            ctx.b.movStore64(x64_v3.RCX, g * 16, x64_v3.RDX)
+        }
+        emitNodeJit(ctx, arena, child, fails)
+        if g > 0 && g < 63 {
+            ctx.b.movStore64(x64_v3.RCX, g * 16 + 8, x64_v3.RDX)
+        }
+        return
+    }
+    if kind == js_regex_bt.N_SEQ {
+        let children = ctx.bt.nodes[id].children.clone()
+        var i = 0
+        while i < len(children) {
+            // Coalesce consecutive literal bytes (case-sensitive OR ASCII case-insensitive!) into ONE bounds check + 4-byte DWORD compares!
+            if ctx.bt.nodes[children[i]].kind == js_regex_bt.N_LIT {
+                var j = i
+                while j < len(children) && ctx.bt.nodes[children[j]].kind == js_regex_bt.N_LIT && (j - i) < 16 { j += 1 }
+                let runLen = j - i
+                if runLen >= 2 {
+                    ctx.b.leaMem(x64_v3.RAX, x64_v3.RDX, runLen)
+                    ctx.b.cmpRR(x64_v3.RAX, x64_v3.RSI)
+                    append(fails, ctx.b.jccRel32(x64_v3.CC_A))
+                    var k = 0
+                    while k + 4 <= runLen {
+                        var mask32 = 0
+                        var want32 = 0
+                        for m in 0..4 {
+                            let ch = ctx.bt.nodes[children[i + k + m]].ch
+                            if ctx.bt.ignoreCase && isAsciiAlpha(ch) {
+                                mask32 |= 0x20 << (m * 8)
+                                want32 |= toLowerAscii(ch) << (m * 8)
+                            } else {
+                                want32 |= (ch & 0xFF) << (m * 8)
+                            }
+                        }
+                        ctx.b.movLoad32Sib(x64_v3.RAX, x64_v3.RDI, x64_v3.RDX, 1, k)
+                        if mask32 != 0 { ctx.b.or32Imm(x64_v3.RAX, mask32) }
+                        ctx.b.cmp32Imm(x64_v3.RAX, want32)
+                        append(fails, ctx.b.jccRel32(x64_v3.CC_NE))
+                        k += 4
+                    }
+                    while k < runLen {
+                        let ch = ctx.bt.nodes[children[i + k]].ch
+                        ctx.b.movzx8Sib(x64_v3.RAX, x64_v3.RDI, x64_v3.RDX, 1, k)
+                        if ctx.bt.ignoreCase && isAsciiAlpha(ch) {
+                            ctx.b.or32Imm(x64_v3.RAX, 0x20)
+                            ctx.b.cmp32Imm(x64_v3.RAX, toLowerAscii(ch))
+                        } else {
+                            ctx.b.cmp32Imm(x64_v3.RAX, ch)
+                        }
+                        append(fails, ctx.b.jccRel32(x64_v3.CC_NE))
+                        k += 1
+                    }
+                    ctx.b.addImm(x64_v3.RDX, runLen)
+                    i = j
+                    continue
+                }
+            }
+            emitNodeJit(ctx, arena, children[i], fails)
+            i += 1
+        }
+        return
+    }
+    if kind == js_regex_bt.N_ALT {
+        let children = ctx.bt.nodes[id].children.clone()
+        ctx.b.push(x64_v3.RDX)
+        var doneJmps: []int = []
+        for bi in 0..len(children) {
+            var bFails: []int = []
+            emitNodeJit(ctx, arena, children[bi], mut &bFails)
+            append(mut &doneJmps, ctx.b.jmpRel32())
+            let nextBranchPos = ctx.b.pos()
+            for fi in 0..len(bFails) { ctx.b.patchRel32(bFails[fi], nextBranchPos) }
+            // Restore RDX from [RSP] and clear any capture groups touched by this failed branch
+            ctx.b.movLoad64(x64_v3.RDX, x64_v3.RSP, 0)
+            var grps: []int = []
+            collectGroups(&ctx.bt, children[bi], mut &grps)
+            emitClearGroups(mut &ctx.b, &grps)
+        }
+        // All branches failed -> pop saved RDX and jump to outer fail!
+        ctx.b.pop(x64_v3.RDX)
+        append(fails, ctx.b.jmpRel32())
+        let donePos = ctx.b.pos()
+        for di in 0..len(doneJmps) { ctx.b.patchRel32(doneJmps[di], donePos) }
+        ctx.b.addImm(x64_v3.RSP, 8)
+        return
+    }
+    if kind == js_regex_bt.N_QUANT {
+        let child = ctx.bt.nodes[id].a
+        let qmin = ctx.bt.nodes[id].qmin
+        let qmax = ctx.bt.nodes[id].qmax
+        // Optional `X?` (0..1):
+        if qmin == 0 && qmax == 1 {
+            ctx.b.push(x64_v3.RDX)
+            var optFails: []int = []
+            emitNodeJit(ctx, arena, child, mut &optFails)
+            let pTaken = ctx.b.jmpRel32()
+            let skipPos = ctx.b.pos()
+            for fi in 0..len(optFails) { ctx.b.patchRel32(optFails[fi], skipPos) }
+            ctx.b.movLoad64(x64_v3.RDX, x64_v3.RSP, 0)
+            var grps: []int = []
+            collectGroups(&ctx.bt, child, mut &grps)
+            emitClearGroups(mut &ctx.b, &grps)
+            ctx.b.patchRel32(pTaken, ctx.b.pos())
+            ctx.b.addImm(x64_v3.RSP, 8)
+            return
+        }
+        // Greedy single-byte atom loop (or `(atom)+` / `(atom)*` capturing last iteration)
+        var atomId = child
+        var capGrp = 0
+        if ctx.bt.nodes[child].kind == js_regex_bt.N_GROUP {
+            capGrp = ctx.bt.nodes[child].groupIdx
+            atomId = ctx.bt.nodes[child].a
+        }
+        ctx.b.movRR(x64_v3.R10, x64_v3.RDX) // save startPos of quantifier
+        if qmax > 0 {
+            ctx.b.leaMem(x64_v3.R11, x64_v3.RDX, qmax)
+            ctx.b.cmpRR(x64_v3.R11, x64_v3.RSI)
+            let pLimOk = ctx.b.jccRel32(x64_v3.CC_BE)
+            ctx.b.movRR(x64_v3.R11, x64_v3.RSI)
+            ctx.b.patchRel32(pLimOk, ctx.b.pos())
+        }
+        let loopTop = ctx.b.pos()
+        ctx.b.cmpRR(x64_v3.RDX, if qmax > 0 { x64_v3.R11 } else { x64_v3.RSI })
+        var loopExits: []int = [ctx.b.jccRel32(x64_v3.CC_AE)]
+        ctx.b.movzx8Sib(x64_v3.RAX, x64_v3.RDI, x64_v3.RDX, 1, 0)
+        emitMatchByteEax(ctx, arena, atomId, mut &loopExits)
+        if capGrp > 0 && capGrp < 63 {
+            ctx.b.movStore64(x64_v3.RCX, capGrp * 16, x64_v3.RDX)
+        }
+        ctx.b.addImm(x64_v3.RDX, 1)
+        if capGrp > 0 && capGrp < 63 {
+            ctx.b.movStore64(x64_v3.RCX, capGrp * 16 + 8, x64_v3.RDX)
+        }
+        let pBack = ctx.b.jmpRel32()
+        ctx.b.patchRel32(pBack, loopTop)
+        let afterLoop = ctx.b.pos()
+        for ei in 0..len(loopExits) { ctx.b.patchRel32(loopExits[ei], afterLoop) }
+        if qmin > 0 {
+            ctx.b.movRR(x64_v3.RAX, x64_v3.RDX)
+            ctx.b.subRR(x64_v3.RAX, x64_v3.R10)
+            ctx.b.cmpImm(x64_v3.RAX, qmin)
+            append(fails, ctx.b.jccRel32(x64_v3.CC_B))
+        }
+        return
+    }
+    ctx.ok = false
+}
+
+pub fn compileRegexPlan(arena: mut &RegexJitArena, pat: &str, bt: &js_regex_bt.BtRegex): CompiledReFast {
+    var plan = makeEmptyFast()
+    plan.numGroups = bt.numGroups
+    classifyFastPattern(pat, bt, mut &plan)
+    // Pure literal / anchored literal / trim patterns already have dedicated ultra-fast paths (unless multiline)
+    if plan.fastKind != RE_FAST_NONE { return plan }
+    if arena.full || bt.numGroups >= 62 { return plan }
+
+    var emptyFollow: []byte = array(256, byte(0))
+    if !canJitNode(bt, bt.root, true, &emptyFollow) { return plan }
+
+    var ctx = ReJitCtx{
+        bt: js_regex_bt.compileBtRegex(pat, bt.ignoreCase, bt.multiline),
+        b: x64_v3.newBuf(256),
+        ok: true
+    }
+    // Prologue: RDI=strPtr, RSI=strLen, RDX=startPos, RCX=capsPtr, R9=lutAddr
+    ctx.b.movImm64(x64_v3.R9, js_val.intBitsToU64(arena.lutAddr))
+    // Initialize capture slots [1..numGroups] to -1
+    if bt.numGroups > 0 {
+        ctx.b.movImm64(x64_v3.R10, js_val.intBitsToU64(-1))
+        for g in 1..(bt.numGroups + 1) {
+            ctx.b.movStore64(x64_v3.RCX, g * 16, x64_v3.R10)
+            ctx.b.movStore64(x64_v3.RCX, g * 16 + 8, x64_v3.R10)
+        }
+    }
+
+    let anchored = isStartAnchored(bt, bt.root)
+    let nullable = isNullable(bt, bt.root)
+
+    if anchored {
+        // Anchored `^...`: try ONLY at startPos == 0!
+        var fails: []int = []
+        ctx.b.cmpImm(x64_v3.RDX, 0)
+        append(mut &fails, ctx.b.jccRel32(x64_v3.CC_NE))
+        ctx.b.movStore64(x64_v3.RCX, 0, x64_v3.RDX)
+        emitNodeJit(mut &ctx, arena, ctx.bt.root, mut &fails)
+        ctx.b.movStore64(x64_v3.RCX, 8, x64_v3.RDX)
+        ctx.b.movImm32(x64_v3.RAX, 1)
+        ctx.b.ret()
+        let failPos = ctx.b.pos()
+        for fi in 0..len(fails) { ctx.b.patchRel32(fails[fi], failPos) }
+        ctx.b.movImm32(x64_v3.RAX, 0)
+        ctx.b.ret()
+    } else {
+        // Outer search loop: R8 = candidate startPos (RDX -> R8)
+        ctx.b.movRR(x64_v3.R8, x64_v3.RDX)
+        // Compute first-byte acceleration table when pattern cannot match empty!
+        var firstLutOff = -1
+        var firstCnt = 0
+        var firstB0 = -1; var firstB1 = -1; var firstB2 = -1; var firstB3 = -1
+        if !nullable {
+            var fset: []byte = array(256, byte(0))
+            if computeFirstSet(bt, bt.root, mut &fset) {
+                for b in 0..256 {
+                    if fset[b] != byte(0) {
+                        if firstCnt == 0 { firstB0 = b }
+                        else if firstCnt == 1 { firstB1 = b }
+                        else if firstCnt == 2 { firstB2 = b }
+                        else if firstCnt == 3 { firstB3 = b }
+                        firstCnt += 1
+                    }
+                }
+                if firstCnt > 4 && firstCnt < 200 {
+                    firstLutOff = arena.allocLut(&fset)
+                }
+            }
+        }
+        // Only use 32-byte AVX2 first-byte skip when firstCnt <= 2 (low false-positive rate!)
+        // or when all 4 bytes are case-folded pairs of 1..2 letters (skip 32B/cycle; bit-iterate hits!)
+        let useSimd = !nullable && firstCnt >= 1 && firstCnt <= 2
+        if useSimd {
+            // Broadcast firstB0..firstB1 into YMM0..YMM1 once before the search loop!
+            ctx.b.movImm32(x64_v3.RAX, firstB0); ctx.b.vmovdXmmR32(0, x64_v3.RAX); ctx.b.vpbroadcastbYmm(0, 0)
+            if firstCnt >= 2 { ctx.b.movImm32(x64_v3.RAX, firstB1); ctx.b.vmovdXmmR32(1, x64_v3.RAX); ctx.b.vpbroadcastbYmm(1, 1) }
+        }
+        let searchTop = ctx.b.pos()
+        var exitJmps: []int = []
+        if useSimd {
+            // 32-byte/cycle AVX2 first-byte skip loop (hits literal-prefixed regexes!)
+            var hitJmps: []int = []
+            let simdTop = ctx.b.pos()
+            ctx.b.leaMem(x64_v3.RAX, x64_v3.R8, 32)
+            ctx.b.cmpRR(x64_v3.RAX, x64_v3.RSI)
+            let pScalar = ctx.b.jccRel32(x64_v3.CC_A)
+            ctx.b.vmovdquYmmLoadSib(4, x64_v3.RDI, x64_v3.R8)
+            ctx.b.vpcmpeqbYmm(5, 4, 0)
+            if firstCnt >= 2 { ctx.b.vpcmpeqbYmm(6, 4, 1); ctx.b.vporYmm(5, 5, 6) }
+            ctx.b.vpmovmskbYmm(x64_v3.RAX, 5)
+            ctx.b.test32RR(x64_v3.RAX, x64_v3.RAX)
+            let pSimdHit = ctx.b.jccRel32(x64_v3.CC_NE)
+            ctx.b.addImm(x64_v3.R8, 32)
+            let pSimdBack = ctx.b.jmpRel32()
+            ctx.b.patchRel32(pSimdBack, simdTop)
+
+            ctx.b.patchRel32(pSimdHit, ctx.b.pos())
+            ctx.b.tzcnt32(x64_v3.RAX, x64_v3.RAX)
+            ctx.b.addRR(x64_v3.R8, x64_v3.RAX)
+            append(mut &hitJmps, ctx.b.jmpRel32())
+
+            // Scalar tail for final <32 bytes
+            let skipTop = ctx.b.pos()
+            ctx.b.patchRel32(pScalar, skipTop)
+            ctx.b.cmpRR(x64_v3.R8, x64_v3.RSI)
+            append(mut &exitJmps, ctx.b.jccRel32(x64_v3.CC_AE))
+            ctx.b.movzx8Sib(x64_v3.RAX, x64_v3.RDI, x64_v3.R8, 1, 0)
+            ctx.b.cmp32Imm(x64_v3.RAX, firstB0); append(mut &hitJmps, ctx.b.jccRel32(x64_v3.CC_E))
+            if firstCnt >= 2 { ctx.b.cmp32Imm(x64_v3.RAX, firstB1); append(mut &hitJmps, ctx.b.jccRel32(x64_v3.CC_E)) }
+            ctx.b.addImm(x64_v3.R8, 1)
+            let pSkipBack = ctx.b.jmpRel32()
+            ctx.b.patchRel32(pSkipBack, skipTop)
+            let hitPos = ctx.b.pos()
+            for hi in 0..len(hitJmps) { ctx.b.patchRel32(hitJmps[hi], hitPos) }
+        } else if !nullable && firstCnt >= 3 && firstCnt <= 4 {
+            let skipTop = ctx.b.pos()
+            ctx.b.cmpRR(x64_v3.R8, x64_v3.RSI)
+            append(mut &exitJmps, ctx.b.jccRel32(x64_v3.CC_AE))
+            ctx.b.movzx8Sib(x64_v3.RAX, x64_v3.RDI, x64_v3.R8, 1, 0)
+            var hitJmps: []int = []
+            ctx.b.cmp32Imm(x64_v3.RAX, firstB0); append(mut &hitJmps, ctx.b.jccRel32(x64_v3.CC_E))
+            ctx.b.cmp32Imm(x64_v3.RAX, firstB1); append(mut &hitJmps, ctx.b.jccRel32(x64_v3.CC_E))
+            ctx.b.cmp32Imm(x64_v3.RAX, firstB2); append(mut &hitJmps, ctx.b.jccRel32(x64_v3.CC_E))
+            if firstCnt >= 4 { ctx.b.cmp32Imm(x64_v3.RAX, firstB3); append(mut &hitJmps, ctx.b.jccRel32(x64_v3.CC_E)) }
+            ctx.b.addImm(x64_v3.R8, 1)
+            let pSkipBack = ctx.b.jmpRel32()
+            ctx.b.patchRel32(pSkipBack, skipTop)
+            let hitPos = ctx.b.pos()
+            for hi in 0..len(hitJmps) { ctx.b.patchRel32(hitJmps[hi], hitPos) }
+        } else if !nullable && firstLutOff >= 0 {
+            let skipTop = ctx.b.pos()
+            ctx.b.cmpRR(x64_v3.R8, x64_v3.RSI)
+            append(mut &exitJmps, ctx.b.jccRel32(x64_v3.CC_AE))
+            ctx.b.movzx8Sib(x64_v3.RAX, x64_v3.RDI, x64_v3.R8, 1, 0)
+            ctx.b.movzx8Sib(x64_v3.RAX, x64_v3.R9, x64_v3.RAX, 1, firstLutOff)
+            ctx.b.test32RR(x64_v3.RAX, x64_v3.RAX)
+            let pHit = ctx.b.jccRel32(x64_v3.CC_NE)
+            ctx.b.addImm(x64_v3.R8, 1)
+            let pSkipBack = ctx.b.jmpRel32()
+            ctx.b.patchRel32(pSkipBack, skipTop)
+            ctx.b.patchRel32(pHit, ctx.b.pos())
+        } else {
+            ctx.b.cmpRR(x64_v3.R8, x64_v3.RSI)
+            append(mut &exitJmps, ctx.b.jccRel32(if nullable { x64_v3.CC_A } else { x64_v3.CC_AE }))
+        }
+        ctx.b.movRR(x64_v3.RDX, x64_v3.R8)
+        var tryFails: []int = []
+        emitNodeJit(mut &ctx, arena, ctx.bt.root, mut &tryFails)
+        // Match succeeded! Write caps[0]=R8, caps[1]=RDX, return 1!
+        ctx.b.movStore64(x64_v3.RCX, 0, x64_v3.R8)
+        ctx.b.movStore64(x64_v3.RCX, 8, x64_v3.RDX)
+        if useSimd { ctx.b.vzeroupper() }
+        ctx.b.movImm32(x64_v3.RAX, 1)
+        ctx.b.ret()
+
+        let failAtPos = ctx.b.pos()
+        for fi in 0..len(tryFails) { ctx.b.patchRel32(tryFails[fi], failAtPos) }
+        // Clear capture groups if any were partially written before failing at R8
+        if bt.numGroups > 0 {
+            ctx.b.movImm64(x64_v3.R10, js_val.intBitsToU64(-1))
+            for g in 1..(bt.numGroups + 1) {
+                ctx.b.movStore64(x64_v3.RCX, g * 16, x64_v3.R10)
+                ctx.b.movStore64(x64_v3.RCX, g * 16 + 8, x64_v3.R10)
+            }
+        }
+        ctx.b.addImm(x64_v3.R8, 1)
+        let pNext = ctx.b.jmpRel32()
+        ctx.b.patchRel32(pNext, searchTop)
+
+        let notFoundPos = ctx.b.pos()
+        for ei in 0..len(exitJmps) { ctx.b.patchRel32(exitJmps[ei], notFoundPos) }
+        if useSimd { ctx.b.vzeroupper() }
+        ctx.b.movImm32(x64_v3.RAX, 0)
+        ctx.b.ret()
+    }
+
+    if !ctx.ok { return plan }
+    ctx.b.align(16, byte(0x90))
+    let nBytes = len(ctx.b.bytes)
+    if arena.codeCursor + nBytes > RE_ARENA_BYTES {
+        arena.full = true
+        return plan
+    }
+    let off = arena.codeCursor
+    let _rw = cMprotectRe(arena.codeBuf, RE_ARENA_BYTES, 3) // RW
+    cCopyInRe(arena.codeBuf, off, &ctx.b.bytes, nBytes)
+    let _rx = cMprotectRe(arena.codeBuf, RE_ARENA_BYTES, 5) // RX
+    arena.codeCursor += nBytes
+    plan.jitCodeAddr = arena.codeAddr + off
+    return plan
+}
