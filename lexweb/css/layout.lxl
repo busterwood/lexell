@@ -6,6 +6,7 @@
 
 import "io"
 import "math"
+import "task"
 import "../dom/arena_dom" as dom
 import "./css_parse" as css
 import "./cascade"
@@ -471,21 +472,126 @@ type FloatBox = value record {
     isRight: bool
 }
 
+type CachedSubtree = value record {
+    boxStart:    u32
+    boxEnd:      u32
+    lineStart:   u32
+    lineEnd:     u32
+    pseudoStart: u32
+    pseudoEnd:   u32
+    relDx:       float
+    relDy:       float
+    availW:      float
+    availH:      float
+    forcedW:     float
+    forcedH:     float
+    flags:       byte
+}
+
+type LayoutSession = record {
+    arenaId:  u64
+    styleGen: u64
+    vpW:      float
+    vpH:      float
+    fmSig:    u64
+    useTick:  u64
+    tree:     LayoutTree
+    subtrees: FastMap[u32, CachedSubtree]
+    intrW:    FastMap[u32, float]
+    minW:     FastMap[u32, float]
+}
+
+const LAYOUT_CACHE_SLOTS: int = 2
+var gLayoutCache: once task.Shared[[]LayoutSession]
+var gLayoutTick: u64 = u64(1)
+
+fn emptyLayoutSession(): LayoutSession {
+    return LayoutSession{
+        arenaId: u64(0), styleGen: u64(0), vpW: 0.0f, vpH: 0.0f, fmSig: u64(0), useTick: u64(0),
+        tree: newEmptyLayoutTree(0.0f, 0.0f),
+        subtrees: newFastMap[u32, CachedSubtree](),
+        intrW: newFastMap[u32, float](),
+        minW: newFastMap[u32, float]()
+    }
+}
+
+fn takeLayoutSession(arenaId: u64): Option[LayoutSession] {
+    let sh = gLayoutCache.getOrSet(fn(): task.Shared[[]LayoutSession] { return task.shared([]) })
+    var out: Option[LayoutSession] = None
+    sh.with(fn(list: mut &[]LayoutSession) {
+        for i in 0..len(list) {
+            if list[i].arenaId == arenaId {
+                out = Some(replace(mut &list[i], emptyLayoutSession()))
+                return
+            }
+        }
+    })
+    return out
+}
+
+fn putLayoutSession(sess: LayoutSession) {
+    let sh = gLayoutCache.getOrSet(fn(): task.Shared[[]LayoutSession] { return task.shared([]) })
+    var moved = sess
+    sh.with(fn(list: mut &[]LayoutSession) {
+        let aid = moved.arenaId
+        for i in 0..len(list) {
+            if list[i].arenaId == aid || list[i].arenaId == u64(0) {
+                list[i] = replace(mut &moved, emptyLayoutSession())
+                return
+            }
+        }
+        if len(list) < LAYOUT_CACHE_SLOTS {
+            append(mut &list, replace(mut &moved, emptyLayoutSession()))
+            return
+        }
+        var best = 0; var minTick = list[0].useTick
+        for i in 1..len(list) {
+            if list[i].useTick < minTick { minTick = list[i].useTick; best = i }
+        }
+        list[best] = replace(mut &moved, emptyLayoutSession())
+    })
+}
+
+pub fn clearLayoutSessionCache() {
+    if gLayoutCache.isSet() {
+        gLayoutCache.get().with(fn(list: mut &[]LayoutSession) {
+            list = []
+        })
+    }
+}
+
+fn fontMetricsSig(fm: &FontMetricsTable): u64 {
+    var h = u64(1469598103934665603)
+    h = (h ^ (if fm.sans.loadedFromTtf { u64(1) } else { u64(0) }) ^ (u64(len(fm.customTables)) << 8)) *% u64(1099511628211)
+    h = (h ^ u64(math.bitsOf32(fm.sans.avgAdv)) ^ (u64(math.bitsOf32(fm.mono.avgAdv)) << 32)) *% u64(1099511628211)
+    return h
+}
+
 type LayoutCtx = record {
-    tree:         LayoutTree
-    lastChild:    []u32
-    famSlotCache: []i32
-    intrWCache:   FastMap[u32, float]
-    minWCache:    FastMap[u32, float]
-    vw:           float
-    vh:           float
-    absQueue:     []PositionedItem
-    floats:       []FloatBox
-    floatBase:    int
-    subgridCols:  []float
-    subgridColGap: float
-    subgridRows:  []float
-    subgridRowGap: float
+    tree:            LayoutTree
+    lastChild:       []u32
+    famSlotCache:    []i32
+    snappedKeys:     []u32
+    snappedAdvs:     [][]float
+    snappedNonAscii: []float
+    intrWCache:      FastMap[u32, float]
+    minWCache:       FastMap[u32, float]
+    vw:              float
+    vh:              float
+    absQueue:        []PositionedItem
+    floats:          []FloatBox
+    floatBase:       int
+    subgridCols:     []float
+    subgridColGap:   float
+    subgridRows:     []float
+    subgridRowGap:   float
+    hasPrev:         bool
+    prevTree:        LayoutTree
+    prevSubtrees:    FastMap[u32, CachedSubtree]
+    prevIntrW:       FastMap[u32, float]
+    prevMinW:        FastMap[u32, float]
+    newSubtrees:     FastMap[u32, CachedSubtree]
+    slotEncountered: int
 }
 
 fn emptyBox(): LayoutBox {
@@ -504,10 +610,47 @@ fn newLayoutCtx(nodeCap: int, famCap: int, vw: float, vh: float): LayoutCtx {
     return LayoutCtx{
         tree: LayoutTree{boxes: boxes, lines: withCapacity(nodeCap), pseudoTexts: [], gridResolved: newFastMap[u32, GridTrackResolved](), contentHeight: 0.0f, viewportW: vw, viewportH: vh, rootBox: BOX_NONE},
         lastChild: lc, famSlotCache: array(max(1, famCap), i32(-99)),
+        snappedKeys: withCapacity(16), snappedAdvs: withCapacity(16), snappedNonAscii: withCapacity(16),
         intrWCache: newFastMap[u32, float](), minWCache: newFastMap[u32, float](),
         vw: vw, vh: vh, absQueue: [], floats: [], floatBase: 0,
-        subgridCols: [], subgridColGap: 0.0f, subgridRows: [], subgridRowGap: 0.0f
+        subgridCols: [], subgridColGap: 0.0f, subgridRows: [], subgridRowGap: 0.0f,
+        hasPrev: false,
+        prevTree: newEmptyLayoutTree(0.0f, 0.0f),
+        prevSubtrees: newFastMap[u32, CachedSubtree](),
+        prevIntrW: newFastMap[u32, float](),
+        prevMinW: newFastMap[u32, float](),
+        newSubtrees: newFastMap[u32, CachedSubtree](),
+        slotEncountered: 0
     }
+}
+
+fn pushSnappedAdv(ctx: mut &LayoutCtx, key: u32, tblRef: &AsciiAdvTable, scale: float): int {
+    let idx = len(ctx.snappedKeys)
+    var snapped: []float = withCapacity(128)
+    for c in 0..128 { append(mut &snapped, snapGlyphAdv(tblRef.adv128[c] * scale)) }
+    append(mut &ctx.snappedKeys, key)
+    append(mut &ctx.snappedAdvs, snapped)
+    append(mut &ctx.snappedNonAscii, snapGlyphAdv(tblRef.avgAdv * scale))
+    return idx
+}
+
+fn ensureSnappedAdvIdx(ctx: mut &LayoutCtx, fm: &FontMetricsTable, slot: i32, st: &cascade.ComputedStyle): int {
+    let isBold = st.fontWeight >= u16(600)
+    let effPx = max(8, min(96, int(st.fontSizePx + 0.5f)))
+    let key = (u32(int(slot) + 16) << 10) | (u32(effPx) << 1) | (if isBold { u32(1) } else { u32(0) })
+    let n = len(ctx.snappedKeys)
+    for i in 0..n {
+        if ctx.snappedKeys[i] == key { return i }
+    }
+    let bScale = if isBold { 1.04f } else { 1.0f }
+    if slot >= i32(0) && int(slot) < len(fm.customTables) {
+        return pushSnappedAdv(mut &ctx, key, &fm.customTables[int(slot)], float(effPx) * bScale)
+    }
+    let sys = sysFontMetrics(fm)
+    if slot == i32(-3) { return pushSnappedAdv(mut &ctx, key, &sys.mono, float(effPx)) }
+    if slot == i32(-4) { return pushSnappedAdv(mut &ctx, key, &sys.serif, float(effPx) * bScale) }
+    if isBold && sys.sansBold.loadedFromTtf { return pushSnappedAdv(mut &ctx, key, &sys.sansBold, float(effPx)) }
+    return pushSnappedAdv(mut &ctx, key, &sys.sans, float(effPx) * bScale)
 }
 
 fn cachedFamilySlot(ctx: mut &LayoutCtx, fm: &FontMetricsTable, styles: &cascade.StyleTable, fontFamilyIdx: u16): i32 {
@@ -524,7 +667,26 @@ fn cachedFamilySlot(ctx: mut &LayoutCtx, fm: &FontMetricsTable, styles: &cascade
 
 fn measureCtxStr(ctx: mut &LayoutCtx, fm: &FontMetricsTable, styles: &cascade.StyleTable, st: &cascade.ComputedStyle, txt: &str): float {
     if len(txt) == 0 { return 0.0f }
-    return measureStrBySlot(fm, cachedFamilySlot(mut &ctx, fm, styles, st.fontFamilyIdx), st, txt)
+    let slot = cachedFamilySlot(mut &ctx, fm, styles, st.fontFamilyIdx)
+    if slot == i32(-5) { return measureAhemStr(txt, st.fontSizePx) }
+    let si = ensureSnappedAdvIdx(mut &ctx, fm, slot, st)
+    let adv = &ctx.snappedAdvs[si]; let nonAsciiPx = ctx.snappedNonAscii[si]; let tt = st.textTransform
+    let n = len(txt); var sumPx = 0.0f; var i = 0
+    while i < n {
+        let b = strByte(txt, i)
+        if b < byte(128) {
+            let tb = if tt != css.TT_NONE { transformAsciiByte(b, tt) } else { b }
+            sumPx += adv[int(tb)]
+            i += 1
+        } else {
+            sumPx += nonAsciiPx
+            if (b & byte(0xE0)) == byte(0xC0) { i += 2 }
+            else if (b & byte(0xF0)) == byte(0xE0) { i += 3 }
+            else if (b & byte(0xF8)) == byte(0xF0) { i += 4 }
+            else { i += 1 }
+        }
+    }
+    return sumPx
 }
 
 fn measureCtxSliceRange(
@@ -534,13 +696,8 @@ fn measureCtxSliceRange(
     if endIdx <= start { return 0.0f }
     let slot = cachedFamilySlot(mut &ctx, fm, styles, st.fontFamilyIdx)
     if slot == i32(-5) { return measureAhemSlice(a, sl, start, endIdx, st.fontSizePx) }
-    let isBold = st.fontWeight >= u16(600); let bScale = if isBold { 1.04f } else { 1.0f }; let tt = st.textTransform
-    if slot >= i32(0) && int(slot) < len(fm.customTables) { return measureSliceWithAdv(&fm.customTables[int(slot)], a, sl, start, endIdx, st.fontSizePx, bScale, tt) }
-    let sys = sysFontMetrics(fm)
-    if slot == i32(-3) { return measureSliceWithAdv(&sys.mono, a, sl, start, endIdx, st.fontSizePx, 1.0f, tt) }
-    if slot == i32(-4) { return measureSliceWithAdv(&sys.serif, a, sl, start, endIdx, st.fontSizePx, bScale, tt) }
-    if isBold && sys.sansBold.loadedFromTtf { return measureSliceWithAdv(&sys.sansBold, a, sl, start, endIdx, st.fontSizePx, 1.0f, tt) }
-    return measureSliceWithAdv(&sys.sans, a, sl, start, endIdx, st.fontSizePx, bScale, tt)
+    let si = ensureSnappedAdvIdx(mut &ctx, fm, slot, st)
+    return a.measureSliceAdv(sl, start, endIdx, &ctx.snappedAdvs[si], ctx.snappedNonAscii[si], st.textTransform)
 }
 
 fn fmax(a: float, b: float): float { return if a > b { a } else { b } }
@@ -551,12 +708,7 @@ fn isWs(b: byte): bool {
 }
 
 fn isWhitespaceOnlyText(a: &dom.DomArena, nodeId: u32): bool {
-    let sl = a.textSlice(nodeId); let n = int(sl.len)
-    if n == 0 { return true }
-    for i in 0..n {
-        if !isWs(a.sliceByteAt(sl, i)) { return false }
-    }
-    return true
+    return a.isSliceWsOnly(a.textSlice(nodeId))
 }
 
 fn effectiveLineHeight(st: &cascade.ComputedStyle): float {
@@ -871,13 +1023,12 @@ fn shiftSubtree(tree: mut &LayoutTree, boxId: u32, dx: float, dy: float) {
 }
 
 fn isDefiniteLen(l: cascade.LenVal): bool {
-    return l.kind != cascade.LEN_AUTO && l.kind != cascade.LEN_NONE &&
-           l.kind != cascade.LEN_FIT_CONTENT && l.kind != cascade.LEN_MIN_CONTENT &&
-           l.kind != cascade.LEN_MAX_CONTENT && l.kind != cascade.LEN_CONTENT
+    return l.kind >= byte(1) && l.kind <= byte(7)
 }
 
 fn resolveEdge(l: cascade.LenVal, refW: float, vw: float, vh: float): float {
-    if !isDefiniteLen(l) { return 0.0f }
+    if l.kind == cascade.LEN_PX { return if l.pxBits == i32(0) { 0.0f } else { math.fromBits32(l.pxBits) } }
+    if l.kind == byte(0) || l.kind > byte(7) { return 0.0f }
     return l.resolve(refW, vw, vh)
 }
 
@@ -907,10 +1058,8 @@ fn clampBorderW(w: float, st: &cascade.ComputedStyle, refW: float, vw: float, vh
 }
 
 fn usesPct(l: cascade.LenVal): bool {
-    return l.kind == cascade.LEN_PCT ||
-           (l.kind == cascade.LEN_CALC && l.pctBits != i32(0)) ||
-           l.kind == cascade.LEN_MIN_PCT_PX ||
-           l.kind == cascade.LEN_MAX_PCT_PX
+    return (l.kind >= cascade.LEN_PCT && l.kind <= cascade.LEN_MAX_PCT_PX) ||
+           (l.kind == cascade.LEN_CALC && l.pctBits != i32(0))
 }
 
 fn isDefiniteHeightLen(l: cascade.LenVal, availH: float): bool {
@@ -1617,7 +1766,14 @@ fn measureCollapsedTextW(
     ctx: mut &LayoutCtx, fm: &FontMetricsTable, styles: &cascade.StyleTable,
     st: &cascade.ComputedStyle, a: &dom.DomArena, sl: dom.StrSlice
 ): float {
-    let n = int(sl.len); var i = 0
+    let n = int(sl.len)
+    if n == 0 { return 0.0f }
+    let slot = cachedFamilySlot(mut &ctx, fm, styles, st.fontFamilyIdx)
+    if slot != i32(-5) {
+        let si = ensureSnappedAdvIdx(mut &ctx, fm, slot, st)
+        return a.measureCollapsedSliceAdv(sl, &ctx.snappedAdvs[si], ctx.snappedNonAscii[si], st.textTransform)
+    }
+    var i = 0
     while i < n && isWs(a.sliceByteAt(sl, i)) { i += 1 }
     if i >= n { return 0.0f }
     var total = 0.0f; var spW = -1.0f; var firstWord = true
@@ -1629,7 +1785,7 @@ fn measureCollapsedTextW(
                 if spW < 0.0f { spW = measureCtxStr(mut &ctx, fm, styles, st, " ") }
                 total += spW
             }
-            total += measureCtxSliceRange(mut &ctx, fm, styles, st, a, sl, ws, i)
+            total += measureAhemSlice(a, sl, ws, i, st.fontSizePx)
             firstWord = false
         }
         while i < n && isWs(a.sliceByteAt(sl, i)) { i += 1 }
@@ -1830,6 +1986,12 @@ fn measureGridIntrinsicW(
 fn measureNodeIntrinsicWCore(ctx: mut &LayoutCtx, a: &dom.DomArena, styles: &cascade.StyleTable, fm: &FontMetricsTable, nodeId: u32, availW: float, ignoreRootMinMax: bool): float {
     let cacheKey = (nodeId << 1) | (if ignoreRootMinMax { u32(1) } else { u32(0) })
     match ctx.intrWCache.get(&cacheKey) { Some(cached) { return cached } None {} }
+    if ctx.hasPrev && (a.nodes[int(nodeId)].flags & dom.FLAG_DIRTY_LAYOUT) == u16(0) && a.nodes[int(nodeId)].treeScopeId == u16(0) {
+        match ctx.prevIntrW.get(&cacheKey) {
+            Some(pc) { ctx.intrWCache.put(cacheKey, pc); return pc }
+            None {}
+        }
+    }
     let tag = a.nodes[int(nodeId)].tagOrKind
     if tag == dom.KIND_TEXT {
         let sl = a.textSlice(nodeId); var res = 0.0f
@@ -1994,24 +2156,43 @@ fn measureNodeIntrinsicWCore(ctx: mut &LayoutCtx, a: &dom.DomArena, styles: &cas
 fn measureNodeMinContentWCore(ctx: mut &LayoutCtx, a: &dom.DomArena, styles: &cascade.StyleTable, fm: &FontMetricsTable, nodeId: u32, availW: float, ignoreRootW: bool): float {
     let cacheKey = (nodeId << 1) | (if ignoreRootW { u32(1) } else { u32(0) })
     match ctx.minWCache.get(&cacheKey) { Some(cached) { return cached } None {} }
+    if ctx.hasPrev && (a.nodes[int(nodeId)].flags & dom.FLAG_DIRTY_LAYOUT) == u16(0) && a.nodes[int(nodeId)].treeScopeId == u16(0) {
+        match ctx.prevMinW.get(&cacheKey) {
+            Some(pc) { ctx.minWCache.put(cacheKey, pc); return pc }
+            None {}
+        }
+    }
     let tag = a.nodes[int(nodeId)].tagOrKind
     if tag == dom.KIND_TEXT {
         let sl = a.textSlice(nodeId)
-        if isWhitespaceOnlyText(a, nodeId) { return 0.0f }
+        if a.isSliceWsOnly(sl) { ctx.minWCache.put(cacheKey, 0.0f); return 0.0f }
         let st = &styles.styles[int(a.nodes[int(nodeId)].styleId)]
-        if st.whiteSpace == css.WS_PRE { return measureCtxSliceRange(mut &ctx, fm, styles, st, a, sl, 0, int(sl.len)) }
-        if st.whiteSpace == css.WS_NOWRAP { return measureCollapsedTextW(mut &ctx, fm, styles, st, a, sl) }
-        var maxWord = 0.0f; var i = 0; let n = int(sl.len)
-        while i < n {
-            while i < n && isWs(a.sliceByteAt(sl, i)) { i += 1 }
-            let ws = i
-            while i < n && !isWs(a.sliceByteAt(sl, i)) { i += 1 }
-            if i > ws {
-                let ww = measureCtxSliceRange(mut &ctx, fm, styles, st, a, sl, ws, i)
-                if ww > maxWord { maxWord = ww }
+        var resM = 0.0f
+        if st.whiteSpace == css.WS_PRE {
+            resM = measureCtxSliceRange(mut &ctx, fm, styles, st, a, sl, 0, int(sl.len))
+        } else if st.whiteSpace == css.WS_NOWRAP {
+            resM = measureCollapsedTextW(mut &ctx, fm, styles, st, a, sl)
+        } else {
+            let slot = cachedFamilySlot(mut &ctx, fm, styles, st.fontFamilyIdx)
+            if slot != i32(-5) {
+                let si = ensureSnappedAdvIdx(mut &ctx, fm, slot, st)
+                resM = a.measureMaxWordSliceAdv(sl, &ctx.snappedAdvs[si], ctx.snappedNonAscii[si], st.textTransform)
+            } else {
+                var maxWord = 0.0f; var i = 0; let n = int(sl.len)
+                while i < n {
+                    while i < n && isWs(a.sliceByteAt(sl, i)) { i += 1 }
+                    let ws = i
+                    while i < n && !isWs(a.sliceByteAt(sl, i)) { i += 1 }
+                    if i > ws {
+                        let ww = measureAhemSlice(a, sl, ws, i, st.fontSizePx)
+                        if ww > maxWord { maxWord = ww }
+                    }
+                }
+                resM = maxWord
             }
         }
-        return maxWord
+        ctx.minWCache.put(cacheKey, resM)
+        return resM
     }
     if tag < dom.TAG_FIRST { return 0.0f }
     let st = &styles.styles[int(a.nodes[int(nodeId)].styleId)]
@@ -5042,6 +5223,112 @@ fn layoutTable(
 
 // ---------------------------------------------------------------- Core Element Layout Dispatcher
 
+fn replayCachedSubtree(
+    ctx: mut &LayoutCtx, a: mut &dom.DomArena, parentBox: u32, nodeId: u32,
+    x: float, y: float, cs: CachedSubtree
+): u32 {
+    let oldStart = int(cs.boxStart)
+    let oldEnd = int(cs.boxEnd)
+    let count = oldEnd - oldStart
+    let newBaseBox = u32(len(ctx.tree.boxes))
+    let newBaseLine = u32(len(ctx.tree.lines))
+    let newBasePseudo = u32(len(ctx.tree.pseudoTexts))
+    let boxDelta = i32(newBaseBox) - i32(cs.boxStart)
+    let lineDelta = i32(newBaseLine) - i32(cs.lineStart)
+    let pseudoDelta = i32(newBasePseudo) - i32(cs.pseudoStart)
+    let prevRoot = ctx.prevTree.boxes[oldStart]
+    let dx = (x + cs.relDx) - prevRoot.x
+    let dy = (y + cs.relDy) - prevRoot.y
+    let needShift = dx != 0.0f || dy != 0.0f
+    let nNodes = len(a.nodes)
+    for k in 0..count {
+        let oldBid = cs.boxStart + u32(k)
+        let newBid = newBaseBox + u32(k)
+        var bx = ctx.prevTree.boxes[oldStart + k]
+        let isLive = k == 0 || bx.parentBox != BOX_NONE
+        if k == 0 {
+            bx.parentBox = parentBox
+            bx.nextSibling = BOX_NONE
+        } else {
+            if bx.parentBox != BOX_NONE { bx.parentBox = u32(i32(bx.parentBox) + boxDelta) }
+            if bx.nextSibling != BOX_NONE { bx.nextSibling = u32(i32(bx.nextSibling) + boxDelta) }
+        }
+        if bx.firstChild != BOX_NONE { bx.firstChild = u32(i32(bx.firstChild) + boxDelta) }
+        if needShift {
+            bx.x += dx; bx.y += dy
+            bx.contentX += dx; bx.contentY += dy
+            bx.baselineY += dy
+        }
+        if bx.boxKind == BOX_TEXT && bx.lineCount > u16(0) {
+            bx.lineStart = u32(i32(bx.lineStart) + lineDelta)
+        } else if bx.boxKind == BOX_PSEUDO_TEXT {
+            bx.lineStart = u32(i32(bx.lineStart) + pseudoDelta)
+        }
+        append(mut &ctx.tree.boxes, bx)
+        append(mut &ctx.lastChild, BOX_NONE)
+        if isLive && bx.nodeId != dom.NONE_NODE && int(bx.nodeId) < nNodes {
+            if a.nodes[int(bx.nodeId)].layoutBoxId == BOX_NONE { append(mut &a.laidOutNodes, bx.nodeId) }
+            a.nodes[int(bx.nodeId)].layoutBoxId = newBid
+            a.nodes[int(bx.nodeId)].flags = a.nodes[int(bx.nodeId)].flags & (~dom.FLAG_DIRTY_LAYOUT)
+            if bx.boxKind == BOX_GRID {
+                let grOpt = match ctx.prevTree.gridResolved.find(&bx.nodeId) {
+                    Some(gr) { Some(gr.clone()) }
+                    None { None }
+                }
+                match grOpt {
+                    Some(grCopy) { ctx.tree.gridResolved.put(bx.nodeId, grCopy) }
+                    None {}
+                }
+            }
+            if k > 0 {
+                match ctx.prevSubtrees.get(&bx.nodeId) {
+                    Some(sub) {
+                        if sub.boxStart == oldBid {
+                            ctx.newSubtrees.put(bx.nodeId, CachedSubtree{
+                                boxStart: u32(i32(sub.boxStart) + boxDelta),
+                                boxEnd: u32(i32(sub.boxEnd) + boxDelta),
+                                lineStart: u32(i32(sub.lineStart) + lineDelta),
+                                lineEnd: u32(i32(sub.lineEnd) + lineDelta),
+                                pseudoStart: u32(i32(sub.pseudoStart) + pseudoDelta),
+                                pseudoEnd: u32(i32(sub.pseudoEnd) + pseudoDelta),
+                                relDx: sub.relDx, relDy: sub.relDy,
+                                availW: sub.availW, availH: sub.availH,
+                                forcedW: sub.forcedW, forcedH: sub.forcedH, flags: sub.flags
+                            })
+                        }
+                    }
+                    None {}
+                }
+            }
+        }
+    }
+    let lStart = int(cs.lineStart); let lEnd = int(cs.lineEnd)
+    for li in lStart..lEnd {
+        var ln = ctx.prevTree.lines[li]
+        if needShift { ln.x += dx; ln.y += dy }
+        append(mut &ctx.tree.lines, ln)
+    }
+    let pStart = int(cs.pseudoStart); let pEnd = int(cs.pseudoEnd)
+    for pi in pStart..pEnd {
+        append(mut &ctx.tree.pseudoTexts, ctx.prevTree.pseudoTexts[pi].clone())
+    }
+    if parentBox != BOX_NONE {
+        let prev = ctx.lastChild[int(parentBox)]
+        if prev != BOX_NONE { ctx.tree.boxes[int(prev)].nextSibling = newBaseBox }
+        else { ctx.tree.boxes[int(parentBox)].firstChild = newBaseBox }
+        ctx.lastChild[int(parentBox)] = newBaseBox
+    }
+    ctx.newSubtrees.put(nodeId, CachedSubtree{
+        boxStart: newBaseBox, boxEnd: u32(len(ctx.tree.boxes)),
+        lineStart: newBaseLine, lineEnd: u32(len(ctx.tree.lines)),
+        pseudoStart: newBasePseudo, pseudoEnd: u32(len(ctx.tree.pseudoTexts)),
+        relDx: cs.relDx, relDy: cs.relDy,
+        availW: cs.availW, availH: cs.availH,
+        forcedW: cs.forcedW, forcedH: cs.forcedH, flags: cs.flags
+    })
+    return newBaseBox
+}
+
 fn layoutElement(
     ctx: mut &LayoutCtx, a: mut &dom.DomArena, styles: &cascade.StyleTable, fm: &FontMetricsTable,
     parentBox: u32, nodeId: u32, x: float, y: float, availW: float, availH: float,
@@ -5050,13 +5337,44 @@ fn layoutElement(
     let tag = a.nodes[int(nodeId)].tagOrKind
     if tag < dom.TAG_FIRST { return BOX_NONE }
     let sid = a.nodes[int(nodeId)].styleId; let st = &styles.styles[int(sid)]
-    if st.display == css.DISP_NONE { return BOX_NONE }
+    if st.display == css.DISP_NONE {
+        a.nodes[int(nodeId)].flags = a.nodes[int(nodeId)].flags & (~dom.FLAG_DIRTY_LAYOUT)
+        return BOX_NONE
+    }
 
-    let pctEdgeRef = if parentBox != BOX_NONE && styles.styles[int(ctx.tree.boxes[int(parentBox)].styleId)].writingMode != css.WM_HTB && availH >= 0.0f { availH } else { availW }
+    let parentVertWm = parentBox != BOX_NONE && styles.styles[int(ctx.tree.boxes[int(parentBox)].styleId)].writingMode != css.WM_HTB
+    let isFlexOrGridItem = parentBox != BOX_NONE && (ctx.tree.boxes[int(parentBox)].boxKind == BOX_GRID || ctx.tree.boxes[int(parentBox)].boxKind == BOX_FLEX)
+    let curFlags = (if fillAvailW { byte(1) } else { byte(0) }) |
+                   (if isFlexOrGridItem { byte(2) } else { byte(0) }) |
+                   (if parentVertWm { byte(4) } else { byte(0) })
+    let noExtFloats = ctx.floatBase == len(ctx.floats)
+    let noSubgrid = len(ctx.subgridCols) == 0 && len(ctx.subgridRows) == 0
+    if ctx.hasPrev && noExtFloats && noSubgrid &&
+       (a.nodes[int(nodeId)].flags & dom.FLAG_DIRTY_LAYOUT) == u16(0) {
+        match ctx.prevSubtrees.get(&nodeId) {
+            Some(cs) {
+                if cs.availW == availW && cs.availH == availH &&
+                   cs.forcedW == forcedBorderW && cs.forcedH == forcedBorderH &&
+                   cs.flags == curFlags &&
+                   int(cs.boxStart) < len(ctx.prevTree.boxes) &&
+                   int(cs.boxEnd) <= len(ctx.prevTree.boxes) &&
+                   ctx.prevTree.boxes[int(cs.boxStart)].nodeId == nodeId &&
+                   ctx.prevTree.boxes[int(cs.boxStart)].styleId == sid {
+                    return replayCachedSubtree(mut &ctx, mut &a, parentBox, nodeId, x, y, cs)
+                }
+            }
+            None {}
+        }
+    }
+
+    let lineMark = u32(len(ctx.tree.lines))
+    let pseudoMark = u32(len(ctx.tree.pseudoTexts))
+    let slotMark = ctx.slotEncountered
+    if tag == dom.TAG_SLOT { ctx.slotEncountered += 1 }
+    let pctEdgeRef = if parentVertWm && availH >= 0.0f { availH } else { availW }
     let padL = resolveEdge(st.paddingL, pctEdgeRef, ctx.vw, ctx.vh); let padR = resolveEdge(st.paddingR, pctEdgeRef, ctx.vw, ctx.vh)
     let padT = resolveEdge(st.paddingT, pctEdgeRef, ctx.vw, ctx.vh); let padB = resolveEdge(st.paddingB, pctEdgeRef, ctx.vw, ctx.vh)
     let hChrome = padL + padR + st.borderL + st.borderR; let vChrome = padT + padB + st.borderT + st.borderB
-    let isFlexOrGridItem = parentBox != BOX_NONE && (ctx.tree.boxes[int(parentBox)].boxKind == BOX_GRID || ctx.tree.boxes[int(parentBox)].boxKind == BOX_FLEX)
     var kind = boxKindForNode(a, nodeId, st)
     if isFlexOrGridItem && kind == BOX_INLINE { kind = BOX_BLOCK }
     let bid = allocBox(mut &ctx, mut &a, parentBox, nodeId, sid, kind, computeBoxFlags(a, styles, nodeId, st), st.zIndex)
@@ -5214,6 +5532,18 @@ fn layoutElement(
         for pi in 0..len(toPlace) { layoutOutOfFlowItem(mut &ctx, mut &a, styles, fm, toPlace[pi], false) }
     }
     applyRelativeAndTransform(mut &ctx, styles, bid, st, availW, availH)
+    if noExtFloats && noSubgrid && len(ctx.absQueue) == absMark && len(ctx.floats) == savedFloatLen &&
+       a.nodes[int(nodeId)].treeScopeId == u16(0) {
+        let outBx = ctx.tree.boxes[int(bid)]
+        ctx.newSubtrees.put(nodeId, CachedSubtree{
+            boxStart: bid, boxEnd: u32(len(ctx.tree.boxes)),
+            lineStart: lineMark, lineEnd: u32(len(ctx.tree.lines)),
+            pseudoStart: pseudoMark, pseudoEnd: u32(len(ctx.tree.pseudoTexts)),
+            relDx: outBx.x - x, relDy: outBx.y - y,
+            availW: availW, availH: availH,
+            forcedW: forcedBorderW, forcedH: forcedBorderH, flags: curFlags
+        })
+    }
     return bid
 }
 
@@ -5283,6 +5613,20 @@ pub fn computeLayoutWithFonts(a: mut &dom.DomArena, styles: &cascade.StyleTable,
     let prevLaid = len(a.laidOutNodes)
     let estCap = if prevLaid > 0 { min(len(a.nodes), max(256, prevLaid + 64)) } else { min(len(a.nodes), 4096) }
     var ctx = newLayoutCtx(estCap, len(styles.fontFamilies), vpW, vpH)
+    let curFmSig = fontMetricsSig(fm)
+    match takeLayoutSession(a.arenaId) {
+        Some(prev) {
+            if prev.styleGen == styles.styleGen && prev.vpW == vpW && prev.vpH == vpH && prev.fmSig == curFmSig && len(prev.tree.boxes) > 1 {
+                var prevMut = prev
+                ctx.hasPrev = true
+                ctx.prevTree = replace(mut &prevMut.tree, newEmptyLayoutTree(0.0f, 0.0f))
+                ctx.prevSubtrees = replace(mut &prevMut.subtrees, newFastMap[u32, CachedSubtree]())
+                ctx.prevIntrW = replace(mut &prevMut.intrW, newFastMap[u32, float]())
+                ctx.prevMinW = replace(mut &prevMut.minW, newFastMap[u32, float]())
+            }
+        }
+        None {}
+    }
     // Reset only previously laid-out nodes (O(#boxes) instead of O(len(a.nodes))!)
     for i in 0..prevLaid {
         let nid = a.laidOutNodes[i]
@@ -5317,6 +5661,19 @@ pub fn computeLayoutWithFonts(a: mut &dom.DomArena, styles: &cascade.StyleTable,
         }
     }
     ctx.tree.contentHeight = fmax(vpH, maxBot)
+    if len(ctx.tree.boxes) > 1 && len(ctx.tree.boxes) <= 32768 {
+        gLayoutTick = gLayoutTick +% u64(1)
+        let retTree = ctx.tree.clone()
+        let movedTree = replace(mut &ctx.tree, newEmptyLayoutTree(0.0f, 0.0f))
+        let movedSubs = replace(mut &ctx.newSubtrees, newFastMap[u32, CachedSubtree]())
+        let movedIntr = replace(mut &ctx.intrWCache, newFastMap[u32, float]())
+        let movedMin = replace(mut &ctx.minWCache, newFastMap[u32, float]())
+        putLayoutSession(LayoutSession{
+            arenaId: a.arenaId, styleGen: styles.styleGen, vpW: vpW, vpH: vpH, fmSig: curFmSig, useTick: gLayoutTick,
+            tree: movedTree, subtrees: movedSubs, intrW: movedIntr, minW: movedMin
+        })
+        return retTree
+    }
     return ctx.tree
 }
 
