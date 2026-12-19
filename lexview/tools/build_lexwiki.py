@@ -1,140 +1,168 @@
 #!/usr/bin/env python3
-"""Build a 14-article LexView Wikipedia preview (CC BY-SA 4.0 attributed) using
-Wikimedia's public MediaWiki API, custom Wikipedia Light/Dark <Theme> palettes,
-self-hosted Serif display <Font>, ::: aside Infobox rails, and internal cross-links."""
+"""Build LexWiki: a deep, sidebar-free LexView Wikipedia reader.
+
+Fetches 14 seed Wikipedia articles at full depth plus every linked mainspace
+Wikipedia article from those 14 seed pages (depth-1 link graph), resolves all
+redirects and cross-links across the entire downloaded corpus, preserves
+infoboxes as native LexDoc `::: aside` rails, converts simple wikitables into
+GFM pipe tables, and emits a clean sidebar-free Vector 2022 LexView site.
+
+All Wikipedia prose is CC BY-SA 4.0 with per-article source links, revision IDs,
+and Wikimedia Commons image credits.
+"""
 
 from __future__ import annotations
 
 import argparse
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import html
+from html.parser import HTMLParser
 import json
-import os
-import posixpath
+from pathlib import Path
+import random
 import re
 import shutil
-import struct
+import threading
 import time
+import unicodedata
+import urllib.error
 import urllib.parse
 import urllib.request
-from html.parser import HTMLParser
-from pathlib import Path
 
-USER_AGENT = "LexViewWikiDemo/1.0 (https://lexell.net; educational LexView compositor preview)"
+UA = "LexWikiPreview/0.2 (https://lexell.net; LexView research demo; polite cached crawler)"
 
-# (slug, Wikipedia page title, sidebar category, short sidebar label)
-ARTICLES: list[tuple[str, str, str, str]] = [
-    ("niklaus-wirth", "Niklaus Wirth", "PIONEERS & IDEAS", "Niklaus Wirth"),
-    ("wirths-law", "Wirth's law", "PIONEERS & IDEAS", "Wirth's law"),
-    ("david-parnas", "David Parnas", "PIONEERS & IDEAS", "David Parnas"),
-    ("oberon", "Oberon (programming language)", "THE WIRTH FAMILY", "Oberon (language)"),
-    ("oberon-os", "Oberon (operating system)", "THE WIRTH FAMILY", "Oberon (OS)"),
-    ("pascal", "Pascal (programming language)", "THE WIRTH FAMILY", "Pascal"),
-    ("modula-2", "Modula-2", "THE WIRTH FAMILY", "Modula-2"),
-    ("rust", "Rust (programming language)", "SYSTEMS LANGUAGES", "Rust"),
-    ("c", "C (programming language)", "SYSTEMS LANGUAGES", "C"),
-    ("go", "Go (programming language)", "SYSTEMS LANGUAGES", "Go"),
-    ("plan-9", "Plan 9 from Bell Labs", "SYSTEMS & WEB", "Plan 9"),
-    ("sqlite", "SQLite", "SYSTEMS & WEB", "SQLite"),
-    ("webassembly", "WebAssembly", "SYSTEMS & WEB", "WebAssembly"),
-    ("http-3", "HTTP/3", "SYSTEMS & WEB", "HTTP/3"),
+# 14 seed articles (Chris's inspirations)
+SEED_ARTICLES: list[tuple[str, str, str, str]] = [
+    ("niklaus-wirth", "Niklaus Wirth", "Pioneers & Ideas", "Niklaus Wirth"),
+    ("wirths-law", "Wirth's law", "Pioneers & Ideas", "Wirth's law"),
+    ("david-parnas", "David Parnas", "Pioneers & Ideas", "David Parnas"),
+    ("oberon", "Oberon (programming language)", "The Wirth Family", "Oberon (language)"),
+    ("oberon-os", "Oberon (operating system)", "The Wirth Family", "Oberon (OS)"),
+    ("pascal", "Pascal (programming language)", "The Wirth Family", "Pascal"),
+    ("modula-2", "Modula-2", "The Wirth Family", "Modula-2"),
+    ("rust", "Rust (programming language)", "Systems Languages", "Rust"),
+    ("c", "C (programming language)", "Systems Languages", "C"),
+    ("go", "Go (programming language)", "Systems Languages", "Go"),
+    ("plan-9", "Plan 9 from Bell Labs", "Systems & Web", "Plan 9"),
+    ("sqlite", "SQLite", "Systems & Web", "SQLite"),
+    ("webassembly", "WebAssembly", "Systems & Web", "WebAssembly"),
+    ("http-3", "HTTP/3", "Systems & Web", "HTTP/3"),
 ]
 
-# Extra alias title mappings -> slug for rich internal cross-linking
-TITLE_ALIASES: dict[str, str] = {
-    "niklaus_wirth": "niklaus-wirth",
-    "wirth's_law": "wirths-law",
-    "wirth%27s_law": "wirths-law",
-    "david_parnas": "david-parnas",
-    "david_l._parnas": "david-parnas",
-    "oberon_(programming_language)": "oberon",
-    "oberon-2": "oberon",
-    "oberon-07": "oberon",
-    "oberon_(operating_system)": "oberon-os",
-    "eth_oberon": "oberon-os",
-    "pascal_(programming_language)": "pascal",
-    "modula-2": "modula-2",
-    "rust_(programming_language)": "rust",
-    "c_(programming_language)": "c",
-    "go_(programming_language)": "go",
-    "plan_9_from_bell_labs": "plan-9",
-    "plan_9": "plan-9",
-    "sqlite": "sqlite",
-    "webassembly": "webassembly",
-    "wasm": "webassembly",
-    "http/3": "http-3",
-    "http%2f3": "http-3",
-}
-for _slug, _title, _cat, _lbl in ARTICLES:
-    TITLE_ALIASES[_title.replace(" ", "_").lower()] = _slug
+SEED_BY_TITLE = {title.replace(" ", "_").lower(): slug for slug, title, _, _ in SEED_ARTICLES}
+
+SKIP_NS_PREFIXES = (
+    "file:", "image:", "special:", "help:", "wikipedia:", "category:",
+    "portal:", "template:", "talk:", "user:", "module:", "book:", "draft:",
+    "timedtext:", "mediawiki:", "wiktionary:", "wikibooks:", "wikisource:",
+    "wikiquote:", "commons:", "meta:", "mw:", "d:", "q:", "s:", "w:",
+    "template_talk:", "wikipedia_talk:", "category_talk:", "file_talk:",
+)
+
+DATE_MONTHS = (
+    "january", "february", "march", "april", "may", "june",
+    "july", "august", "september", "october", "november", "december",
+)
+DATE_RE = re.compile(
+    rf"^(?:(?:\d{{1,2}}_)?(?:{'|'.join(DATE_MONTHS)})(?:_\d{{1,2}})?|\d{{3,4}}s?|\d{{4}}_in_\w+)$",
+    re.I,
+)
 
 
-def xml_esc(s: str) -> str:
-    return (
-        s.replace("&", "&amp;")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
-        .replace('"', "&quot;")
-    )
+def slugify_title(title: str) -> str:
+    key = title.replace(" ", "_").lower()
+    if key in SEED_BY_TITLE:
+        return SEED_BY_TITLE[key]
+    norm = unicodedata.normalize("NFKD", title).encode("ascii", "ignore").decode("ascii")
+    s = norm.lower().replace("+", "-plus").replace("#", "-sharp")
+    s = re.sub(r"[^a-z0-9]+", "-", s).strip("-")
+    if not s or s in ("portal", "index", "random", "search"):
+        h = hashlib.sha1(title.encode("utf-8")).hexdigest()[:6]
+        s = f"art-{s or 'page'}-{h}"
+    if len(s) > 72:
+        h = hashlib.sha1(title.encode("utf-8")).hexdigest()[:6]
+        s = f"{s[:65].rstrip('-')}-{h}"
+    return s
+
+
+def is_valid_wiki_target(raw_target: str) -> bool:
+    if not raw_target:
+        return False
+    low = raw_target.lower()
+    if any(low.startswith(p) for p in SKIP_NS_PREFIXES):
+        return False
+    if ":" in raw_target and low.split(":", 1)[0] in (
+        "doi", "isbn", "issn", "pmid", "pmc", "arxiv", "bibcode", "oclc", "s2cid", "hdl", "rfc"
+    ):
+        return False
+    if DATE_RE.match(raw_target.replace(" ", "_")):
+        return False
+    if raw_target.startswith(("List_of_", "Category_", "Outline_of_")):
+        return False
+    return True
+
+
+def fetch_url(url: str, retries: int = 4, timeout: int = 25) -> bytes:
+    last_err: Exception | None = None
+    for attempt in range(retries):
+        req = urllib.request.Request(url, headers={"User-Agent": UA})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read()
+        except urllib.error.HTTPError as e:
+            last_err = e
+            if e.code in (429, 500, 502, 503, 504):
+                wait = float(e.headers.get("Retry-After") or (1.5 * (attempt + 1)))
+                time.sleep(min(wait, 12.0))
+                continue
+            raise
+        except Exception as e:
+            last_err = e
+            time.sleep(0.8 * (attempt + 1))
+    assert last_err is not None
+    raise last_err
 
 
 def fetch_json(url: str) -> dict:
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        return json.loads(resp.read().decode("utf-8"))
-
-
-def fetch_bytes(url: str) -> bytes:
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        return resp.read()
+    return json.loads(fetch_url(url).decode("utf-8"))
 
 
 def clean_text(s: str) -> str:
-    # Strip citation brackets like [1], [23], [citation needed], [a]
-    s = re.sub(r"\[\s*(?:\d+|[a-z]|citation needed|note \d+|clarification needed)\s*\]", "", s, flags=re.I)
-    s = re.sub(r"\s+", " ", s)
+    s = html.unescape(s)
+    s = s.replace("\xa0", " ").replace("\u200b", "").replace("\ufeff", "")
+    s = re.sub(r"\[\s*(?:\d+|[a-z]|citation needed|clarification needed|dubious|note \d+|better source needed)\s*\](?!\()", "", s, flags=re.I)
+    s = re.sub(r"[ \t\r\n]+", " ", s)
+    s = re.sub(r"\s+([,.;:)\]])", r"\1", s)
+    s = re.sub(r"([(\[])\s+", r"\1", s)
     return s.strip()
 
 
-def resolve_wiki_href(href: str) -> str | None:
-    if not href:
-        return None
-    if href.startswith("#"):
-        return None
-    if href.startswith("/wiki/"):
-        target = href[len("/wiki/"):].split("#", 1)[0]
-        if ":" in target:
-            # Skip File:, Category:, Help:, Special:, Wikipedia:
-            return None
-        key = urllib.parse.unquote(target).replace(" ", "_").lower()
-        if key in TITLE_ALIASES:
-            return f"/wiki/{TITLE_ALIASES[key]}"
-        return f"https://en.wikipedia.org/wiki/{target.replace('(', '%28').replace(')', '%29')}"
-    if href.startswith(("http://", "https://")):
-        return href.replace("(", "%28").replace(")", "%29")
-    return None
-
-
 class WikiHtmlToLexDoc(HTMLParser):
-    """Lightweight stdlib HTML -> LexDoc converter tailored for MediaWiki parser output."""
+    """Full-depth MediaWiki HTML -> LexDoc converter (prose, infobox, tables, code, links)."""
 
     SKIP_CLASSES = {
         "mw-editsection", "reference", "reflist", "navbox", "vertical-navbox",
         "metadata", "ambox", "mbox-small", "sistersitebox", "hatnote", "shortdescription",
         "toc", "catlinks", "noprint", "mw-empty-elt", "portal", "sidebar",
         "mw-references-wrap", "side-box", "box-More_citations_needed",
+        "mw-authority-control", "navbox-styles", "sister-bar", "portal-bar",
+        "mw-cite-backlink", "refbegin", "citation-needed-content",
     }
     STOP_HEADINGS = {
-        "references", "external links", "further reading", "see also", "notes",
-        "bibliography", "sources", "citations", "footnotes",
+        "references", "external links", "further reading", "notes",
+        "bibliography", "sources", "citations", "footnotes", "works cited",
     }
 
-    def __init__(self) -> None:
+    def __init__(self, resolve_target_fn) -> None:
         super().__init__(convert_charrefs=True)
+        self.resolve_target_fn = resolve_target_fn
         self.blocks: list[str] = []
         self.headings: list[str] = []
         self.infobox_rows: list[tuple[str, str]] = []
+        self.outbound_wiki_targets: list[str] = []
+        self.internal_links_count = 0
 
         self.skip_depth = 0
         self.stopped = False
@@ -145,20 +173,24 @@ class WikiHtmlToLexDoc(HTMLParser):
         self.ib_k: list[str] = []
         self.ib_v: list[str] = []
 
+        # Simple wikitable -> GFM pipe table support
+        self.in_wikitable = 0
+        self.wt_rows: list[tuple[bool, list[str]]] = []
+        self.wt_cur_row: list[str] = []
+        self.wt_row_is_hdr = False
+        self.wt_in_cell = False
+        self.wt_cell_buf: list[str] = []
+        self.other_table_depth = 0
+
         self.block_tag: str | None = None
         self.block_buf: list[str] = []
         self.in_pre = False
         self.pre_buf: list[str] = []
-        self.in_quote = False
-        self.in_li = False
         self.list_stack: list[str] = []
         self.link_stack: list[tuple[str | None, list[str]]] = []
         self.bold_depth = 0
         self.italic_depth = 0
         self.code_depth = 0
-
-        # Skip non-infobox tables cleanly
-        self.other_table_depth = 0
 
     def _emit_inline(self, text: str) -> None:
         if self.link_stack:
@@ -166,62 +198,117 @@ class WikiHtmlToLexDoc(HTMLParser):
         else:
             self.block_buf.append(text)
 
+    def _flush_wikitable(self) -> None:
+        rows = [r for r in self.wt_rows if r[1] and any(c for c in r[1])]
+        self.wt_rows = []
+        if len(rows) < 2 or len(rows) > 30:
+            return
+        ncols = max(len(r[1]) for r in rows)
+        if ncols < 2 or ncols > 6:
+            return
+        # Ensure cells aren't giant prose walls
+        max_cell = max(len(c) for _, cells in rows for c in cells)
+        if max_cell > 140:
+            return
+        norm_rows = []
+        for _, cells in rows:
+            padded = [c.replace("|", "\\/") for c in cells[:ncols]]
+            while len(padded) < ncols:
+                padded.append("")
+            norm_rows.append(padded)
+        hdr = norm_rows[0]
+        sep = ["---"] * ncols
+        tbl = ["| " + " | ".join(hdr) + " |", "| " + " | ".join(sep) + " |"]
+        for r in norm_rows[1:]:
+            tbl.append("| " + " | ".join(r) + " |")
+        self.blocks.append("\n".join(tbl))
+
     def _flush_block(self) -> None:
         if not self.block_tag:
             return
         raw = "".join(self.block_buf)
-        raw = re.sub(r"\[\s*(?:\d+|[a-z]|citation needed|note \d+)\s*\]", "", raw, flags=re.I)
+        raw = re.sub(r"\[\s*(?:\d+|[a-z]|citation needed|clarification needed|note \d+|better source needed)\s*\](?!\()", "", raw, flags=re.I)
         raw = re.sub(r"[ \t]+", " ", raw).strip()
-        # Clean stray empty parens left by stripped IPA/pronunciation spans
-        raw = re.sub(r"\(\s*[;, ]*\s*\)", "", raw)
-        raw = re.sub(r"\s+([,.;:])", r"\1", raw).strip()
-
+        raw = re.sub(r"\(\s*[,;:]?\s*\)", "", raw)
+        raw = re.sub(r"\s+([,.;:])", r"\1", raw)
         tag = self.block_tag
         self.block_tag = None
         self.block_buf = []
-        if not raw or len(raw) < 2:
+        self.link_stack.clear()
+        self.bold_depth = 0
+        self.italic_depth = 0
+        self.code_depth = 0
+        if not raw:
             return
-
         if tag in ("h2", "h3", "h4"):
             plain = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", raw)
             plain = re.sub(r"[`*_]", "", plain).strip()
-            if plain.lower() in self.STOP_HEADINGS:
+            low = plain.lower()
+            if tag == "h2" and low in self.STOP_HEADINGS:
                 self.stopped = True
                 return
-            lvl = {"h2": "##", "h3": "###", "h4": "####"}[tag]
-            self.blocks.append(f"{lvl} {plain}")
-            if len(self.headings) < 28:
-                self.headings.append(plain)
-        elif tag == "li":
-            if len(raw) >= 4:
-                self.blocks.append(f"- {raw}")
+            if not plain or low in ("contents",):
+                return
+            prefix = {"h2": "##", "h3": "###", "h4": "####"}[tag]
+            self.headings.append(plain)
+            self.blocks.append(f"{prefix} {plain}")
         elif tag == "blockquote":
             self.blocks.append(f"> {raw}")
-        elif tag == "p":
+        elif tag == "li":
+            bullet = "1." if (self.list_stack and self.list_stack[-1] == "ol") else "-"
+            self.blocks.append(f"{bullet} {raw}")
+        else:
             if len(raw) >= 12:
                 self.blocks.append(raw)
+
+    def _resolve_href(self, href: str) -> str | None:
+        if not href or href.startswith("#"):
+            return None
+        if href.startswith("/wiki/"):
+            target = href[len("/wiki/"):].split("#", 1)[0]
+            if not target:
+                return None
+            decoded = urllib.parse.unquote(target)
+            if is_valid_wiki_target(decoded):
+                self.outbound_wiki_targets.append(decoded.replace("_", " "))
+            resolved = self.resolve_target_fn(decoded)
+            if resolved:
+                self.internal_links_count += 1
+                return resolved
+            low = decoded.lower()
+            if any(low.startswith(p) for p in SKIP_NS_PREFIXES):
+                return None
+            safe = target.replace("(", "%28").replace(")", "%29")
+            return f"https://en.wikipedia.org/wiki/{safe}"
+        if href.startswith(("http://", "https://")):
+            return href.replace("(", "%28").replace(")", "%29")
+        return None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if self.stopped:
             return
-        attr_map = dict(attrs)
-        cls_set = set((attr_map.get("class") or "").split())
-        style = (attr_map.get("style") or "").lower()
+        amap = dict(attrs)
+        cls = set((amap.get("class") or "").split())
+        role = amap.get("role") or ""
+        el_id = amap.get("id") or ""
+        style = (amap.get("style") or "").replace(" ", "").lower()
 
         if self.skip_depth > 0:
-            self.skip_depth += 1
+            if tag not in ("br", "hr", "img", "input", "meta", "link", "col", "source", "wbr"):
+                self.skip_depth += 1
             return
 
-        if tag in ("script", "style", "sup", "figure", "figcaption", "audio", "video", "math") or (
-            cls_set & self.SKIP_CLASSES
-        ) or "display:none" in style.replace(" ", ""):
-            self.skip_depth = 1
+        if (
+            tag in ("style", "script", "noscript", "sup", "figure", "math", "audio", "video", "svg")
+            or (cls & self.SKIP_CLASSES)
+            or role == "navigation"
+            or el_id == "toc"
+            or "display:none" in style
+        ):
+            if tag not in ("br", "hr", "img", "input", "meta", "link", "col", "source", "wbr"):
+                self.skip_depth = 1
             return
 
-        # Infobox capture
-        if tag == "table" and ("infobox" in cls_set or any(c.startswith("infobox") for c in cls_set)) and self.in_infobox == 0:
-            self.in_infobox = 1
-            return
         if self.in_infobox > 0:
             if tag == "table":
                 self.in_infobox += 1
@@ -230,19 +317,44 @@ class WikiHtmlToLexDoc(HTMLParser):
                     self.in_ib_tr = True
                     self.ib_k = []
                     self.ib_v = []
-                elif tag == "th" and self.in_ib_tr:
+                elif tag == "th":
                     self.in_ib_th = True
-                elif tag == "td" and self.in_ib_tr:
+                elif tag == "td":
                     self.in_ib_td = True
-                elif tag == "br" and self.in_ib_td:
+                elif tag in ("br", "li") and self.in_ib_td:
                     self.ib_v.append(", ")
             return
 
-        # Skip other tables (complex Wikipedia wikitables/navboxes)
-        if tag == "table":
-            self.other_table_depth += 1
+        if self.in_wikitable > 0:
+            if tag == "table":
+                self.in_wikitable += 1
+            elif self.in_wikitable == 1:
+                if tag == "tr":
+                    self.wt_cur_row = []
+                    self.wt_row_is_hdr = False
+                elif tag in ("th", "td"):
+                    self.wt_in_cell = True
+                    self.wt_cell_buf = []
+                    if tag == "th":
+                        self.wt_row_is_hdr = True
+                elif tag in ("br", "li") and self.wt_in_cell:
+                    self.wt_cell_buf.append(" ")
             return
+
         if self.other_table_depth > 0:
+            if tag == "table":
+                self.other_table_depth += 1
+            return
+
+        if tag == "table":
+            self._flush_block()
+            if "infobox" in cls and not self.infobox_rows:
+                self.in_infobox = 1
+            elif "wikitable" in cls:
+                self.in_wikitable = 1
+                self.wt_rows = []
+            else:
+                self.other_table_depth = 1
             return
 
         if tag == "pre":
@@ -250,37 +362,31 @@ class WikiHtmlToLexDoc(HTMLParser):
             self.in_pre = True
             self.pre_buf = []
             return
+
         if self.in_pre:
             return
 
-        if tag in ("h2", "h3", "h4"):
+        if tag in ("h2", "h3", "h4", "p", "blockquote"):
             self._flush_block()
             self.block_tag = tag
-            self.block_buf = []
-        elif tag == "p" and self.block_tag is None:
-            self.block_tag = "p"
-            self.block_buf = []
-        elif tag == "blockquote":
-            self._flush_block()
-            self.block_tag = "blockquote"
             self.block_buf = []
         elif tag in ("ul", "ol"):
             self._flush_block()
             self.list_stack.append(tag)
-        elif tag == "li" and self.list_stack:
+        elif tag == "li":
             self._flush_block()
             self.block_tag = "li"
             self.block_buf = []
         elif tag == "a" and self.block_tag is not None:
-            href = resolve_wiki_href(attr_map.get("href") or "")
+            href = self._resolve_href(amap.get("href") or "")
             self.link_stack.append((href, []))
         elif tag in ("b", "strong") and self.block_tag is not None:
             self.bold_depth += 1
-            if self.bold_depth == 1 and self.code_depth == 0:
+            if self.bold_depth == 1:
                 self._emit_inline("**")
         elif tag in ("i", "em") and self.block_tag is not None:
             self.italic_depth += 1
-            if self.italic_depth == 1 and self.code_depth == 0:
+            if self.italic_depth == 1:
                 self._emit_inline("*")
         elif tag == "code" and self.block_tag is not None:
             self.code_depth += 1
@@ -306,11 +412,24 @@ class WikiHtmlToLexDoc(HTMLParser):
                     self.in_ib_tr = False
                     k = clean_text(" ".join(self.ib_k))
                     v = clean_text(" ".join(self.ib_v))
-                    v = re.sub(r"\s+([,.;:)\]])", r"\1", v)
-                    v = re.sub(r"([(\[])\s+", r"\1", v)
                     v = re.sub(r"\s*,\s*,+", ", ", v).strip(" ,;")
-                    if k and v and len(k) <= 32 and len(v) <= 120 and len(self.infobox_rows) < 9:
+                    if k and v and len(k) <= 34 and len(v) <= 130 and len(self.infobox_rows) < 12:
                         self.infobox_rows.append((k, v))
+            return
+
+        if self.in_wikitable > 0:
+            if tag == "table":
+                self.in_wikitable -= 1
+                if self.in_wikitable == 0:
+                    self._flush_wikitable()
+            elif self.in_wikitable == 1:
+                if tag in ("th", "td") and self.wt_in_cell:
+                    self.wt_in_cell = False
+                    self.wt_cur_row.append(clean_text("".join(self.wt_cell_buf)))
+                    self.wt_cell_buf = []
+                elif tag == "tr" and self.wt_cur_row:
+                    self.wt_rows.append((self.wt_row_is_hdr, self.wt_cur_row))
+                    self.wt_cur_row = []
             return
 
         if self.other_table_depth > 0:
@@ -323,7 +442,7 @@ class WikiHtmlToLexDoc(HTMLParser):
                 code = "".join(self.pre_buf).strip("\n")
                 self.in_pre = False
                 self.pre_buf = []
-                if code and len(code.splitlines()) <= 28:
+                if code and len(code.splitlines()) <= 64:
                     self.blocks.append(f"```\n{code}\n```")
             return
 
@@ -332,23 +451,22 @@ class WikiHtmlToLexDoc(HTMLParser):
             lbl = "".join(buf).strip()
             if lbl:
                 if href and self.block_tag not in ("h2", "h3", "h4"):
-                    # Avoid nested markdown brackets
                     safe_lbl = lbl.replace("[", "(").replace("]", ")")
                     self._emit_inline(f"[{safe_lbl}]({href})")
                 else:
                     self._emit_inline(lbl)
-        elif tag in ("b", "strong") and self.bold_depth > 0:
-            if self.bold_depth == 1 and self.code_depth == 0:
-                self._emit_inline("**")
+        elif tag in ("b", "strong") and self.block_tag is not None and self.bold_depth > 0:
             self.bold_depth -= 1
-        elif tag in ("i", "em") and self.italic_depth > 0:
-            if self.italic_depth == 1 and self.code_depth == 0:
-                self._emit_inline("*")
+            if self.bold_depth == 0:
+                self._emit_inline("**")
+        elif tag in ("i", "em") and self.block_tag is not None and self.italic_depth > 0:
             self.italic_depth -= 1
-        elif tag == "code" and self.code_depth > 0:
-            if self.code_depth == 1:
-                self._emit_inline("`")
+            if self.italic_depth == 0:
+                self._emit_inline("*")
+        elif tag == "code" and self.block_tag is not None and self.code_depth > 0:
             self.code_depth -= 1
+            if self.code_depth == 0:
+                self._emit_inline("`")
         elif tag in ("h2", "h3", "h4", "p", "blockquote", "li") and self.block_tag == tag:
             self._flush_block()
         elif tag in ("ul", "ol") and self.list_stack:
@@ -365,6 +483,10 @@ class WikiHtmlToLexDoc(HTMLParser):
                 elif self.in_ib_td:
                     self.ib_v.append(data)
             return
+        if self.in_wikitable > 0:
+            if self.in_wikitable == 1 and self.wt_in_cell:
+                self.wt_cell_buf.append(data)
+            return
         if self.in_pre:
             self.pre_buf.append(data)
             return
@@ -372,70 +494,180 @@ class WikiHtmlToLexDoc(HTMLParser):
             self._emit_inline(data)
 
 
-def fetch_article(slug: str, title: str, cat: str, media_dir: Path) -> dict:
-    q_title = urllib.parse.quote(title)
-    parse_url = (
-        f"https://en.wikipedia.org/w/api.php?action=parse&page={q_title}"
+def cache_key(title: str) -> str:
+    return hashlib.sha1(title.replace(" ", "_").lower().encode("utf-8")).hexdigest()[:16]
+
+
+def fetch_parse_cached(title: str, cache_dir: Path) -> dict | None:
+    pdir = cache_dir / "parse"
+    pdir.mkdir(parents=True, exist_ok=True)
+    fp = pdir / f"{cache_key(title)}.json"
+    if fp.exists():
+        try:
+            return json.loads(fp.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    q = urllib.parse.quote(title)
+    url = (
+        f"https://en.wikipedia.org/w/api.php?action=parse&page={q}"
         f"&prop=text|displaytitle|revid&redirects=1&format=json&formatversion=2"
     )
-    pdata = fetch_json(parse_url)["parse"]
-    real_title = re.sub(r"<[^>]+>", "", pdata.get("displaytitle") or pdata.get("title") or title)
-    real_title = html.unescape(real_title).strip()
-    revid = pdata.get("revid", 0)
-    raw_html = pdata.get("text", "")
-
-    # Also fetch lead thumbnail + image license metadata via MediaWiki query API
-    img_url = None
-    img_w = 0
-    img_h = 0
-    img_credit = ""
     try:
-        q_url = (
-            f"https://en.wikipedia.org/w/api.php?action=query&titles={q_title}"
-            f"&prop=pageimages|info&inprop=url&piprop=thumbnail|name&pithumbsize=640&redirects=1&format=json&formatversion=2"
-        )
-        qpage = fetch_json(q_url)["query"]["pages"][0]
-        fullurl = qpage.get("fullurl") or f"https://en.wikipedia.org/wiki/{urllib.parse.quote(title.replace(' ', '_'))}"
-        thumb = qpage.get("thumbnail")
-        pageimage = qpage.get("pageimage")
-        if thumb and thumb.get("source"):
-            src_u = thumb["source"]
-            ext = Path(urllib.parse.urlparse(src_u).path).suffix.lower()
-            if ext not in (".png", ".jpg", ".jpeg", ".webp", ".svg"):
-                ext = ".png"
-            # Wikimedia thumbnails for SVGs are PNGs
-            if ".svg." in src_u.lower() and ext == ".svg":
-                ext = ".png"
-            raw_img = fetch_bytes(src_u)
-            out_name = f"{slug}{ext}"
-            (media_dir / out_name).write_bytes(raw_img)
-            img_url = f"./media/{out_name}"
-            img_w = int(thumb.get("width") or 640)
-            img_h = int(thumb.get("height") or 420)
-            if pageimage:
-                img_credit = f"Wikimedia Commons (`File:{pageimage}`)"
+        data = fetch_json(url)
     except Exception:
-        fullurl = f"https://en.wikipedia.org/wiki/{urllib.parse.quote(title.replace(' ', '_'))}"
+        return None
+    if "error" in data or "parse" not in data:
+        return None
+    p = data["parse"]
+    out = {
+        "title": p.get("title") or title,
+        "displaytitle": p.get("displaytitle") or p.get("title") or title,
+        "revid": int(p.get("revid") or 0),
+        "text": p.get("text") or "",
+    }
+    fp.write_text(json.dumps(out), encoding="utf-8")
+    return out
 
-    parser = WikiHtmlToLexDoc()
-    parser.feed(raw_html)
+
+def batch_query_metadata(titles: list[str], cache_dir: Path) -> tuple[dict[str, str], dict[str, dict]]:
+    """Resolve redirects + URLs + lead thumbnail metadata in 50-title batches."""
+    mdir = cache_dir / "meta"
+    mdir.mkdir(parents=True, exist_ok=True)
+    alias_to_canon: dict[str, str] = {}
+    meta_by_canon: dict[str, dict] = {}
+
+    # Check cached batch map first if we want per-title cache
+    missing: list[str] = []
+    for t in titles:
+        fp = mdir / f"{cache_key(t)}.json"
+        if fp.exists():
+            try:
+                rec = json.loads(fp.read_text(encoding="utf-8"))
+                canon = rec.get("canon")
+                if canon:
+                    alias_to_canon[t.replace(" ", "_").lower()] = canon
+                    alias_to_canon[canon.replace(" ", "_").lower()] = canon
+                    if rec.get("meta"):
+                        meta_by_canon[canon] = rec["meta"]
+                continue
+            except Exception:
+                pass
+        missing.append(t)
+
+    BATCH = 45
+    for i in range(0, len(missing), BATCH):
+        chunk = missing[i : i + BATCH]
+        joined = "|".join(chunk)
+        url = (
+            f"https://en.wikipedia.org/w/api.php?action=query"
+            f"&titles={urllib.parse.quote(joined, safe='|')}"
+            f"&prop=pageimages|info&inprop=url&piprop=thumbnail|name&pithumbsize=520"
+            f"&redirects=1&format=json&formatversion=2"
+        )
+        try:
+            data = fetch_json(url).get("query", {})
+        except Exception:
+            time.sleep(1.0)
+            continue
+
+        norm_map = {n["from"]: n["to"] for n in data.get("normalized", [])}
+        redir_map = {r["from"]: r["to"] for r in data.get("redirects", [])}
+        pages = {}
+        for pg in data.get("pages", []):
+            if pg.get("missing") or pg.get("invalid") or int(pg.get("ns", 0)) != 0:
+                continue
+            ct = pg["title"]
+            pages[ct] = {
+                "title": ct,
+                "fullurl": pg.get("fullurl") or f"https://en.wikipedia.org/wiki/{urllib.parse.quote(ct.replace(' ', '_'))}",
+                "thumbnail": pg.get("thumbnail"),
+                "pageimage": pg.get("pageimage") or "",
+            }
+
+        for orig in chunk:
+            cur = norm_map.get(orig, orig)
+            seen = set()
+            while cur in redir_map and cur not in seen:
+                seen.add(cur)
+                cur = redir_map[cur]
+            fp = mdir / f"{cache_key(orig)}.json"
+            if cur in pages:
+                meta = pages[cur]
+                alias_to_canon[orig.replace(" ", "_").lower()] = cur
+                alias_to_canon[cur.replace(" ", "_").lower()] = cur
+                meta_by_canon[cur] = meta
+                fp.write_text(json.dumps({"canon": cur, "meta": meta}), encoding="utf-8")
+            else:
+                fp.write_text(json.dumps({"canon": None}), encoding="utf-8")
+        time.sleep(0.1)
+
+    return alias_to_canon, meta_by_canon
+
+
+def download_thumbnail(slug: str, thumb: dict, media_dir: Path, cache_dir: Path) -> tuple[str, int, int] | None:
+    if not thumb or not thumb.get("source"):
+        return None
+    src_u = thumb["source"]
+    ext = Path(urllib.parse.urlparse(src_u).path).suffix.lower()
+    if ext not in (".png", ".jpg", ".jpeg", ".webp"):
+        ext = ".png"
+    if ".svg." in src_u.lower():
+        ext = ".png"
+    w = int(thumb.get("width") or 480)
+    h = int(thumb.get("height") or 360)
+    out_name = f"{slug}{ext}"
+    out_path = media_dir / out_name
+    cdir = cache_dir / "media"
+    cdir.mkdir(parents=True, exist_ok=True)
+    cpath = cdir / f"{cache_key(src_u)}{ext}"
+    if cpath.exists() and cpath.stat().st_size > 200:
+        shutil.copy2(cpath, out_path)
+        return (f"./media/{out_name}", w, h)
+    if out_path.exists() and out_path.stat().st_size > 200:
+        shutil.copy2(out_path, cpath)
+        return (f"./media/{out_name}", w, h)
+    try:
+        raw = fetch_url(src_u, retries=2, timeout=15)
+        if len(raw) < 200:
+            return None
+        cpath.write_bytes(raw)
+        out_path.write_bytes(raw)
+        return (f"./media/{out_name}", w, h)
+    except Exception:
+        return None
+
+
+def convert_article_to_lexd(
+    slug: str,
+    pdata: dict,
+    meta: dict,
+    cat_badge: str,
+    resolve_target_fn,
+    img_info: tuple[str, int, int] | None,
+) -> dict:
+    real_title = re.sub(r"<[^>]+>", "", pdata.get("displaytitle") or pdata.get("title") or slug)
+    real_title = html.unescape(real_title).strip()
+    revid = int(pdata.get("revid") or 0)
+    fullurl = (meta or {}).get("fullurl") or f"https://en.wikipedia.org/wiki/{urllib.parse.quote(real_title.replace(' ', '_'))}"
+    pageimage = (meta or {}).get("pageimage") or ""
+
+    parser = WikiHtmlToLexDoc(resolve_target_fn)
+    parser.feed(pdata.get("text") or "")
     parser._flush_block()
 
-    # Keep article rich yet concise (~45 blocks max so pages are snappy & pleasant to read)
-    blocks = parser.blocks[:55]
+    blocks = parser.blocks
 
     lines: list[str] = [
         "---",
         f"title: {real_title}",
         f"published: Wikipedia · rev {revid}",
-        f"tags: [{cat.title()}, CC BY-SA 4.0]",
+        f"tags: [{cat_badge}, CC BY-SA 4.0]",
         "---",
         "",
         f"# {real_title}",
         "",
     ]
 
-    # Insert Wikipedia Infobox as a native LexDoc ::: aside margin rail!
     if parser.infobox_rows:
         safe_title = real_title.replace('"', "'")
         lines.append(f'::: aside "{safe_title}"')
@@ -444,111 +676,183 @@ def fetch_article(slug: str, title: str, cat: str, media_dir: Path) -> dict:
         lines.append(":::")
         lines.append("")
 
-    # Lead paragraph(s) first, then lead Wikimedia image cleanly framed
     lead_emitted = False
     for b in blocks:
         lines.append(b)
         lines.append("")
-        if not lead_emitted and not b.startswith(("#", "-", ">", "`")):
+        if not lead_emitted and not b.startswith(("#", "-", ">", "`", "|")):
             lead_emitted = True
-            if img_url and img_w > 0 and img_h > 0:
+            if img_info:
+                img_url, img_w, img_h = img_info
                 is_logo = img_url.endswith(".png") and abs(img_w - img_h) <= int(max(img_w, img_h) * 0.35)
                 maxw = min(img_w, 210 if is_logo else (320 if img_h > img_w else 380))
-                lines.append(f'![image aspect={img_w}:{img_h} maxw={maxw} alt="{real_title}"]({img_url})')
+                safe_alt = real_title.replace('"', "'")
+                lines.append(f'![image aspect={img_w}:{img_h} maxw={maxw} alt="{safe_alt}"]({img_url})')
                 lines.append("")
 
     lines.append("---")
     lines.append("")
     lines.append("## Source & License")
     lines.append("")
-    credit_note = f" Lead illustration via {img_credit}." if img_credit else ""
+    credit = f" Lead illustration via Wikimedia Commons (`File:{pageimage}`)." if (img_info and pageimage) else ""
+    safe_src_url = fullurl.replace("(", "%28").replace(")", "%29")
     lines.append(
-        f"Adapted from the Wikipedia article [{real_title}]({fullurl}) (revision `{revid}`), "
-        f"available under the [Creative Commons Attribution-ShareAlike 4.0 License](https://creativecommons.org/licenses/by-sa/4.0/).{credit_note} "
+        f"Adapted from the Wikipedia article [{real_title}]({safe_src_url}) (revision `{revid}`), "
+        f"available under the [Creative Commons Attribution-ShareAlike 4.0 License](https://creativecommons.org/licenses/by-sa/4.0/).{credit} "
         f"Rendered directly from script-free `text/lex-doc` inside WebGL2 by `lexview.wasm`."
     )
     lines.append("")
 
     summary = ""
     for b in blocks:
-        if not b.startswith(("#", "-", ">", "`")) and len(b) > 40:
+        if not b.startswith(("#", "-", ">", "`", "|")) and len(b) > 30:
             plain = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", b)
             plain = re.sub(r"[`*_]", "", plain).strip()
-            summary = plain[:220]
+            summary = plain[:150]
             break
 
     return {
         "slug": slug,
         "title": real_title,
-        "category": cat,
-        "headings": parser.headings,
+        "category": cat_badge,
         "summary": summary,
-        "source_url": fullurl,
-        "revid": revid,
+        "headings": parser.headings[:16],
+        "internal_links": parser.internal_links_count,
+        "blocks": len(blocks),
         "lexd": "\n".join(lines),
-        "has_image": bool(img_url),
     }
 
 
-def build_nav_lexsh() -> str:
-    lines = ['<Scroll id="nav-scroll" w="grow" h="grow" pad="3" gap="1">']
-    groups: list[tuple[str, list[tuple[str, str]]]] = []
-    by_cat: dict[str, list[tuple[str, str]]] = {}
-    for slug, _title, cat, label in ARTICLES:
-        if cat not in by_cat:
-            by_cat[cat] = []
-            groups.append((cat, by_cat[cat]))
-        by_cat[cat].append((slug, label))
+def build_portal_lexd(
+    total_articles: int,
+    total_links: int,
+    seed_infos: list[tuple[str, str, str, int]],
+    top_connected: list[tuple[str, str, int]],
+    all_entries: list[dict],
+) -> str:
+    lines: list[str] = [
+        "---",
+        "title: LexWiki — Encyclopedia Explorer",
+        f"published: {total_articles} interconnected Wikipedia articles",
+        "tags: [LexView, Wikipedia, CC BY-SA 4.0]",
+        "---",
+        "",
+        "# LexWiki",
+        "",
+        '::: aside "About This Graph"',
+        f"- **Articles:** {total_articles} full Wikipedia pages",
+        f"- **Internal links:** {total_links:,} instant `/wiki/` jumps",
+        "- **Seed topics:** 14 inspirations + depth-1 link graph",
+        "- **Format:** Pure script-free `text/lex-doc` + WebGL2",
+        "- **License:** Wikipedia CC BY-SA 4.0",
+        ":::",
+        "",
+        f"Welcome to **LexWiki**, a fast, script-free encyclopedia rendered directly in WebGL2 by `lexview.wasm`. "
+        f"Starting from 14 foundational computing articles and following every linked Wikipedia page across them, "
+        f"this local graph holds **{total_articles} full-depth articles** connected by **{total_links:,} instant internal links**. "
+        f"Use the **Search** bar above (`/`), hit **Random**, or start exploring below.",
+        "",
+        "## Starting Points (14 Seed Articles)",
+        "",
+    ]
+    by_cat: dict[str, list[tuple[str, str, int]]] = {}
+    for slug, title, cat, nblk in seed_infos:
+        by_cat.setdefault(cat, []).append((slug, title, nblk))
+    for cat, items in by_cat.items():
+        lines.append(f"### {cat}")
+        lines.append("")
+        for slug, title, nblk in items:
+            lines.append(f"- [{title}](/wiki/{slug}) — {nblk} sections & blocks")
+        lines.append("")
 
-    for gi, (cat, items) in enumerate(groups):
-        if gi > 0:
-            lines.append('  <Row pad="2 0" h="fit"><Divider /></Row>')
-        lines.append(f'  <Row pad="1 2" h="fit"><Text size="xs" weight="bold" color="text-dim">{xml_esc(cat)}</Text></Row>')
-        for slug, label in items:
-            lines.append(f'  <Item id="{slug}" pad="1 3" h="fixed(31)">')
-            lines.append('    <Row w="grow" align="center" gap="2">')
-            lines.append(f'      <Text size="sm">{xml_esc(label)}</Text>')
-            lines.append('    </Row>')
-            lines.append('  </Item>')
+    lines.append("## Most-Connected Articles Across the Graph")
+    lines.append("")
+    lines.append("| Article | Seed Citations | Article | Seed Citations |")
+    lines.append("| --- | --- | --- | --- |")
+    half = (len(top_connected) + 1) // 2
+    for i in range(half):
+        l_slug, l_t, l_c = top_connected[i]
+        left = f"[{l_t}](/wiki/{l_slug}) | {l_c}"
+        if i + half < len(top_connected):
+            r_slug, r_t, r_c = top_connected[i + half]
+            right = f"[{r_t}](/wiki/{r_slug}) | {r_c}"
+        else:
+            right = " | "
+        lines.append(f"| {left} | {right} |")
+    lines.append("")
 
-    lines.append('</Scroll>')
-    return "\n".join(lines) + "\n"
+    lines.append("## Browse A–Z (Sample)")
+    lines.append("")
+    # Group links compactly by first letter (inline links per letter!)
+    by_letter: dict[str, list[tuple[str, str]]] = {}
+    for e in sorted(all_entries, key=lambda x: x["title"].lower()):
+        ch = e["title"][0].upper() if e["title"] else "#"
+        if not ("A" <= ch <= "Z"):
+            ch = "#"
+        by_letter.setdefault(ch, []).append((e["slug"], e["title"]))
+    for ch in sorted(by_letter.keys()):
+        items = by_letter[ch]
+        shown = items[:28]
+        links_str = " · ".join(f"[{t}](/wiki/{s})" for s, t in shown)
+        more = f" *… (+{len(items) - len(shown)} more via Search)*" if len(items) > len(shown) else ""
+        lines.append(f"**{ch}** ({len(items)}): {links_str}{more}")
+        lines.append("")
+
+    lines.append("---")
+    lines.append("")
+    lines.append(
+        "All encyclopedia text is adapted from [Wikipedia](https://en.wikipedia.org/wiki/Main_Page) under "
+        "[CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). Every article page links directly to its exact Wikipedia revision."
+    )
+    lines.append("")
+    return "\n".join(lines)
 
 
-def build_site_lexsh(font_sha256: str) -> str:
-    quick_items = []
-    for slug, title, cat, _lbl in ARTICLES[:7]:
-        quick_items.append(
-            f'        <Item id="{slug}" pad="2 3">\n'
-            f'          <Col gap="1">\n'
-            f'            <Text weight="semibold" size="sm">{xml_esc(title)}</Text>\n'
-            f'            <Text size="xs" color="text-muted">{xml_esc(cat.title())}</Text>\n'
-            f'          </Col>\n'
-            f'        </Item>'
-        )
-    quick_xml = "\n".join(quick_items)
+def build_site_lexsh(font_sha256: str, total_articles: int) -> str:
+    quick = [
+        ("portal", "LexWiki Start Portal", f"Browse all {total_articles} articles"),
+        ("niklaus-wirth", "Niklaus Wirth", "Pioneers & Ideas"),
+        ("oberon", "Oberon (programming language)", "The Wirth Family"),
+        ("rust", "Rust (programming language)", "Systems Languages"),
+        ("plan-9", "Plan 9 from Bell Labs", "Systems & Web"),
+        ("sqlite", "SQLite", "Systems & Web"),
+        ("webassembly", "WebAssembly", "Systems & Web"),
+        ("david-parnas", "David Parnas", "Pioneers & Ideas"),
+    ]
+    quick_xml = "\n".join(
+        f'      <Item id="{s}" pad="2 3"><Col gap="1"><Text weight="semibold" size="sm">{html.escape(t)}</Text>'
+        f'<Text size="xs" color="text-muted">{html.escape(sub)}</Text></Col></Item>'
+        for s, t, sub in quick
+    )
     return f"""<Shell dir="col" w="grow" h="grow" theme="auto">
-  <Theme name="wiki-light" label="Light" scheme="light" bg="#ffffff" surface="#f8f9fa" surface_raised="#ffffff" text="#202122" text_muted="#54595d" accent="#3366cc" border_subtle="#eaecf0" border_strong="#a2a9b1" />
-  <Theme name="wiki-dark" label="Dark" scheme="dark" bg="#101418" surface="#1a1f24" surface_raised="#20262d" text="#eaecf0" text_muted="#a2a9b1" accent="#6b9eff" border_subtle="#2b323a" border_strong="#54595d" />
-  <Font role="display" name="Wiki Serif" src="./fonts/wiki-serif-bold.woff2" weight="700" integrity="sha256-{font_sha256}" />
+  <Theme name="wiki-light" label="Light" scheme="light"
+         bg="#ffffff" surface="#f8f9fa" surface_raised="#ffffff"
+         text="#202122" text_muted="#54595d" accent="#3366cc"
+         border_subtle="#eaecf0" border_strong="#a2a9b1" />
+  <Theme name="wiki-dark" label="Dark" scheme="dark"
+         bg="#101418" surface="#1a1f24" surface_raised="#20262d"
+         text="#eaecf0" text_muted="#a2a9b1" accent="#6b9eff"
+         border_subtle="#2b323a" border_strong="#54595d" />
+  <Font role="display" name="Wiki Serif" src="./fonts/wiki-serif-bold.woff2"
+        weight="700" integrity="sha256-{font_sha256}" />
+
   <Param name="page" value="niklaus-wirth" url="query" history="push" />
   <Param name="search_open" value="false" />
 
-  <Row h="fixed(50)" pad="0 4" gap="3" align="center" bg="surface-raised" border_b="subtle">
+  <Row h="fixed(52)" pad="0 4" gap="3" align="center" bg="surface-raised" border_b="subtle">
     <Text font="display" weight="bold" size="lg">LexWiki</Text>
-    <Badge label="Wikipedia · CC BY-SA 4.0" />
-
-    <Input id="q" w="fixed(320)" placeholder="Search 14 encyclopedia articles... ( / )"
+    <Badge label="{total_articles} articles · CC BY-SA 4.0" />
+    <Input id="q" w="grow(1)" placeholder="Search {total_articles} encyclopedia articles... ( / )"
            on:focus="set(search_open = true)"
-           trigger="input delay:120ms" concurrency="latest"
+           trigger="input delay:90ms" concurrency="latest"
            get="/wiki/search?q={{q}}" target="#results" swap="replace" />
-
-    <Spacer w="grow(1)" />
+    <Button id="btn-portal" variant="ghost" label="Browse" navigate="/wiki/portal" />
+    <Button id="btn-random" variant="ghost" label="Random" navigate="/wiki/__random__" />
     <Button id="btn-wp" variant="ghost" label="Wikipedia.org" navigate="https://en.wikipedia.org/wiki/Main_Page" />
   </Row>
 
-  <Popover id="search_popover" open="{{search_open}}" anchor="q" align="bottom-start" w="fixed(400)" dismiss="light">
-    <Scroll id="results" h="fit(0..340)" arrow_nav="vertical"
+  <Popover id="search_popover" open="{{search_open}}" anchor="q" align="bottom-start" w="fixed(460)" dismiss="light">
+    <Scroll id="results" h="fit(0..360)" arrow_nav="vertical"
             on:pick="set(page = event.id); set(search_open = false)">
       <Col gap="1">
 {quick_xml}
@@ -557,11 +861,6 @@ def build_site_lexsh(font_sha256: str) -> str:
   </Popover>
 
   <Row w="grow" h="grow(1)">
-    <Viewport w="fixed(240)" resize="end(190..340)" h="grow" bg="surface" border_end="subtle">
-      <Mount module="nav" src="/wiki/nav.lexsh" defer="eager"
-             bind:active="{{page}}" on:select="set(page = event.id)" />
-    </Viewport>
-
     <Viewport w="grow(1)" h="grow" bg="bg">
       <Mount slot="reader" src="/wiki/docs/{{page}}.lexd" defer="eager" expect="doc" />
     </Viewport>
@@ -570,14 +869,14 @@ def build_site_lexsh(font_sha256: str) -> str:
 """
 
 
-def build_index_html(font_sha256: str) -> str:
+def build_index_html(font_sha256: str, total_articles: int) -> str:
     return rf"""<!doctype html>
 <html lang="en" data-theme="wiki-light">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <meta name="robots" content="noindex, nofollow, noarchive" />
-<title>LexWiki — Wikipedia in LexView (WebGL2 + WASM)</title>
+<title>LexWiki — {total_articles} Wikipedia Articles in LexView</title>
 <style>
   :root {{
     --bar-bg: #f8f9fa; --bar-border: #eaecf0; --bar-text: #202122; --bar-muted: #54595d;
@@ -598,7 +897,7 @@ def build_index_html(font_sha256: str) -> str:
     scrollbar-width: none;
   }}
   #host-bar::-webkit-scrollbar {{ display: none; }}
-  .brand {{ font-weight: 700; display: flex; align-items: center; gap: 6px; margin-right: 4px; flex-shrink: 0; }}
+  .brand {{ font-weight: 700; display: flex; align-items: center; gap: 6px; margin-right: 4px; flex-shrink: 0; cursor: pointer; }}
   .brand-dot {{ width: 7px; height: 7px; border-radius: 50%; background: var(--slot-accent); }}
   .seg {{ display: flex; gap: 2px; background: rgba(128,128,128,0.12); padding: 2px; border-radius: 6px; flex-shrink: 0; }}
   .seg button, .pill-btn {{
@@ -621,13 +920,6 @@ def build_index_html(font_sha256: str) -> str:
     border: 1px solid var(--bar-border); padding: 3px 7px; border-radius: 999px; white-space: nowrap; flex-shrink: 0;
   }}
   @media (max-width: 960px) {{ #telemetry {{ display: none; }} }}
-  #mobile-bar {{
-    display: none; align-items: center; gap: 6px; padding: 6px 8px;
-    background: var(--panel-bg); border-bottom: 1px solid var(--bar-border); flex-shrink: 0;
-  }}
-  #mobile-bar .seg {{ width: 100%; }}
-  #mobile-bar .seg button {{ flex: 1; padding: 6px 8px; font-size: 12px; }}
-  body.mobile-wiki #mobile-bar {{ display: flex; }}
   #stage {{ position: relative; flex: 1; min-width: 0; min-height: 0; height: 100%; overflow: hidden; }}
   #surface {{ display: block; width: 100%; height: 100%; touch-action: none; }}
   #slot-layer {{ position: absolute; inset: 0; pointer-events: none; overflow: hidden; }}
@@ -674,7 +966,7 @@ def build_index_html(font_sha256: str) -> str:
 </head>
 <body>
   <header id="host-bar">
-    <div class="brand"><span class="brand-dot"></span>LexWiki</div>
+    <div class="brand" id="brand-home" title="Go to LexWiki Start Portal"><span class="brand-dot"></span>LexWiki</div>
     <div class="seg" id="theme-seg">
       <button data-theme="auto" class="active">Auto</button>
       <button data-theme="wiki-light">Light</button>
@@ -691,13 +983,6 @@ def build_index_html(font_sha256: str) -> str:
     <div class="spacer"></div>
     <div id="telemetry">loading lexview.wasm…</div>
   </header>
-
-  <div id="mobile-bar" aria-label="Mobile Navigation">
-    <div class="seg" id="mobile-pane-seg">
-      <button data-pane="nav">Articles (14)</button>
-      <button data-pane="reader" class="active">Article</button>
-    </div>
-  </div>
 
   <main id="stage">
     <canvas id="surface"></canvas>
@@ -726,12 +1011,12 @@ def build_index_html(font_sha256: str) -> str:
     import {{ LexViewHost }} from './lexview-host.js';
 
     const FONT_SHA = '{font_sha256}';
+    const TOTAL_ARTICLES = {total_articles};
     const qp = new URLSearchParams(location.search);
     let currentPage = qp.get('page') || 'niklaus-wirth';
     let currentTheme = qp.get('theme') || 'auto';
     let currentScale = Math.max(85, Math.min(140, Number(qp.get('scale')) || 100));
     let currentRtl = qp.get('rtl') === '1';
-    let mobilePane = qp.get('pane') === 'nav' ? 'nav' : 'reader';
     let sourceOpen = qp.get('source') === '1';
     let lastIsMobile = window.innerWidth <= 768;
 
@@ -745,7 +1030,7 @@ def build_index_html(font_sha256: str) -> str:
     const sourceDrawer = document.getElementById('source-drawer');
 
     const docCache = new Map();
-    let siteShellSrc = '', navShellSrc = '', searchIndex = [], activeDocSrc = '', activeShellSrc = '';
+    let siteShellSrc = '', searchIndex = [], slugMap = new Map(), activeDocSrc = '', activeShellSrc = '';
 
     function isMobile() {{ return window.innerWidth <= 768; }}
     function xmlEsc(s) {{ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }}
@@ -754,51 +1039,62 @@ def build_index_html(font_sha256: str) -> str:
       if (docCache.has(slug)) return docCache.get(slug);
       try {{
         const t = await fetchText(`./docs/${{slug}}.lexd`);
-        if (docCache.size >= 3) docCache.delete(docCache.keys().next().value);
+        if (docCache.size >= 4) docCache.delete(docCache.keys().next().value);
         docCache.set(slug, t);
         return t;
       }} catch {{
-        return fetchText('./docs/niklaus-wirth.lexd');
+        return fetchText('./docs/portal.lexd');
       }}
     }}
 
     function buildSearchFragment(query) {{
       const q = (query || '').trim().toLowerCase();
       const hits = [];
-      for (const e of searchIndex) {{
-        if (!q) {{ hits.push({{ slug: e.slug, title: e.title, sub: e.category }}); continue; }}
-        const mh = (e.headings || []).find((h) => h.toLowerCase().includes(q));
-        if (e.title.toLowerCase().includes(q) || e.slug.includes(q) || mh || (e.summary || '').toLowerCase().includes(q)) {{
-          hits.push({{ slug: e.slug, title: e.title, sub: mh ? `${{e.category}} · § ${{mh}}` : e.category }});
+      if (!q) {{
+        const seeds = searchIndex.slice(0, 10);
+        for (const [slug, title, cat] of seeds) hits.push({{ slug, title, sub: cat, score: 0 }});
+      }} else {{
+        for (let i = 0; i < searchIndex.length; i++) {{
+          const [slug, title, cat, sum] = searchIndex[i];
+          const lt = title.toLowerCase();
+          if (lt === q) hits.push({{ slug, title, sub: cat, score: 0 }});
+          else if (lt.startsWith(q)) hits.push({{ slug, title, sub: cat, score: 1 }});
+          else if (lt.includes(q) || slug.includes(q)) hits.push({{ slug, title, sub: cat, score: 2 }});
+          else if (sum && sum.toLowerCase().includes(q)) hits.push({{ slug, title, sub: `${{cat}} · ${{sum.slice(0, 48)}}…`, score: 3 }});
+          if (hits.length >= 60) break;
         }}
+        hits.sort((a, b) => a.score - b.score || a.title.length - b.title.length);
       }}
-      const top = hits.slice(0, 8);
-      if (!top.length) return `<Col gap="1" pad="2"><Text size="sm" color="text-muted">No matching articles</Text></Col>`;
+      const top = hits.slice(0, 10);
+      if (!top.length) return `<Col gap="1" pad="2"><Text size="sm" color="text-muted">No matching articles in ${{TOTAL_ARTICLES}}-page graph</Text></Col>`;
       return `<Col gap="1">\n${{top.map((h) => `<Item id="${{xmlEsc(h.slug)}}" pad="2 3"><Col gap="1"><Text weight="semibold" size="sm">${{xmlEsc(h.title)}}</Text><Text size="xs" color="text-muted">${{xmlEsc(h.sub)}}</Text></Col></Item>`).join('\n')}}\n</Col>`;
     }}
 
-    function buildMobileShell(pane, page) {{
-      const mountXml = pane === 'nav'
-        ? `<Viewport w="grow(1)" h="grow" bg="surface"><Mount module="nav" src="/wiki/nav.lexsh" defer="eager" bind:active="{{page}}" on:select="set(page = event.id)" /></Viewport>`
-        : `<Viewport w="grow(1)" h="grow" bg="bg"><Mount slot="reader" src="/wiki/docs/{{page}}.lexd" defer="eager" expect="doc" /></Viewport>`;
+    function buildMobileShell(page) {{
       return `<Shell dir="col" w="grow" h="grow" theme="${{xmlEsc(currentTheme)}}">
   <Theme name="wiki-light" label="Light" scheme="light" bg="#ffffff" surface="#f8f9fa" surface_raised="#ffffff" text="#202122" text_muted="#54595d" accent="#3366cc" border_subtle="#eaecf0" border_strong="#a2a9b1" />
   <Theme name="wiki-dark" label="Dark" scheme="dark" bg="#101418" surface="#1a1f24" surface_raised="#20262d" text="#eaecf0" text_muted="#a2a9b1" accent="#6b9eff" border_subtle="#2b323a" border_strong="#54595d" />
   <Font role="display" name="Wiki Serif" src="./fonts/wiki-serif-bold.woff2" weight="700" integrity="sha256-${{FONT_SHA}}" />
   <Param name="page" value="${{xmlEsc(page)}}" url="query" history="push" />
   <Param name="search_open" value="false" />
-  <Row h="fixed(44)" pad="0 3" gap="2" align="center" bg="surface-raised" border_b="subtle">
+  <Row h="fixed(46)" pad="0 2" gap="2" align="center" bg="surface-raised" border_b="subtle">
     <Text font="display" weight="bold" size="md">LexWiki</Text>
-    <Input id="q" w="grow(1)" placeholder="Search articles..."
-           on:focus="set(search_open = true)" trigger="input delay:120ms" concurrency="latest"
+    <Input id="q" w="grow(1)" placeholder="Search ${{TOTAL_ARTICLES}} articles..."
+           on:focus="set(search_open = true)" trigger="input delay:90ms" concurrency="latest"
            get="/wiki/search?q={{q}}" target="#results" swap="replace" />
+    <Button id="btn-portal" variant="ghost" label="Browse" navigate="/wiki/portal" />
+    <Button id="btn-random" variant="ghost" label="Rnd" navigate="/wiki/__random__" />
   </Row>
   <Popover id="search_popover" open="{{search_open}}" anchor="q" align="bottom-start" w="match-anchor" dismiss="light">
     <Scroll id="results" h="fit(0..280)" arrow_nav="vertical" on:pick="set(page = event.id); set(search_open = false)">
       ${{buildSearchFragment('')}}
     </Scroll>
   </Popover>
-  <Row w="grow" h="grow(1)">${{mountXml}}</Row>
+  <Row w="grow" h="grow(1)">
+    <Viewport w="grow(1)" h="grow" bg="bg">
+      <Mount slot="reader" src="/wiki/docs/{{page}}.lexd" defer="eager" expect="doc" />
+    </Viewport>
+  </Row>
 </Shell>`;
     }}
 
@@ -821,8 +1117,6 @@ def build_index_html(font_sha256: str) -> str:
 
     function syncControls() {{
       document.querySelectorAll('#theme-seg button').forEach((b) => b.classList.toggle('active', b.dataset.theme === currentTheme));
-      document.querySelectorAll('#mobile-pane-seg button').forEach((b) => b.classList.toggle('active', b.dataset.pane === mobilePane));
-      document.body.classList.toggle('mobile-wiki', isMobile());
       rtlBtn.textContent = currentRtl ? 'RTL' : 'LTR';
       rtlBtn.classList.toggle('active', currentRtl);
       scaleValEl.textContent = `${{currentScale}}%`;
@@ -855,33 +1149,30 @@ def build_index_html(font_sha256: str) -> str:
     }}
 
     async function navigateToPage(slug, push = true) {{
-      const valid = searchIndex.some((d) => d.slug === slug);
-      currentPage = valid ? slug : 'niklaus-wirth';
-      const entry = searchIndex.find((d) => d.slug === currentPage);
-      document.title = entry ? `${{entry.title}} — LexWiki (LexView)` : 'LexWiki — Wikipedia in LexView';
+      if (slug === '__random__' && searchIndex.length > 1) {{
+        const pick = searchIndex[Math.floor(Math.random() * searchIndex.length)];
+        slug = pick[0];
+      }}
+      currentPage = (slug === 'portal' || slugMap.has(slug)) ? slug : 'portal';
+      const entry = slugMap.get(currentPage);
+      document.title = entry ? `${{entry[1]}} — LexWiki (LexView)` : `LexWiki — ${{TOTAL_ARTICLES}} Wikipedia Articles`;
       activeDocSrc = await loadDocText(currentPage);
       host.mountStream(`/wiki/docs/${{currentPage}}.lexd`, 2, activeDocSrc);
       host.setParam('page', currentPage);
       host.ex.lv_set_doc_scroll(0);
       if (push) pushUrl(false);
-      if (isMobile() && mobilePane !== 'reader') {{
-        mobilePane = 'reader';
-        await loadWorkspace(false);
-        return;
-      }}
       host.render();
       refreshInspector();
     }}
 
     async function loadWorkspace(push = false) {{
-      activeShellSrc = isMobile() ? buildMobileShell(mobilePane, currentPage) : siteShellSrc;
+      activeShellSrc = isMobile() ? buildMobileShell(currentPage) : siteShellSrc;
       host.loadShell(activeShellSrc);
       host.setParam('page', currentPage);
-      host.mountStream('/wiki/nav.lexsh', 1, navShellSrc);
       activeDocSrc = await loadDocText(currentPage);
       host.mountStream(`/wiki/docs/${{currentPage}}.lexd`, 2, activeDocSrc);
-      const entry = searchIndex.find((d) => d.slug === currentPage);
-      document.title = entry ? `${{entry.title}} — LexWiki (LexView)` : 'LexWiki — Wikipedia in LexView';
+      const entry = slugMap.get(currentPage);
+      document.title = entry ? `${{entry[1]}} — LexWiki (LexView)` : `LexWiki — ${{TOTAL_ARTICLES}} Wikipedia Articles`;
       host.setTheme(currentTheme);
       host.setRtl(currentRtl);
       host.setReaderScale(currentScale);
@@ -898,6 +1189,7 @@ def build_index_html(font_sha256: str) -> str:
         if (!href) return '';
         if (href.startsWith('/wiki/')) {{
           const slug = href.slice('/wiki/'.length).split('#')[0];
+          if (slug === '__random__') return location.pathname;
           const u = new URL(location.href);
           u.searchParams.set('page', slug);
           return u.pathname + u.search;
@@ -907,7 +1199,7 @@ def build_index_html(font_sha256: str) -> str:
       onToggleSource() {{ sourceOpen = !sourceOpen; syncControls(); refreshInspector(); }},
       onTelemetry(t) {{
         const wasmKB = (host.wasmBytesLen / 1024).toFixed(1);
-        telemetryEl.textContent = `${{wasmKB}} KB wasm · ${{t.quadCount}}q · ${{t.textCount}}t · ${{(t.layoutMs + t.renderMs).toFixed(1)}} ms`;
+        telemetryEl.textContent = `${{wasmKB}} KB wasm · ${{TOTAL_ARTICLES}} pages · ${{t.quadCount}}q · ${{(t.layoutMs + t.renderMs).toFixed(1)}} ms`;
       }},
       async onEvent(ev) {{
         if (ev.kind === 1 && ev.a === 'page') {{
@@ -928,6 +1220,7 @@ def build_index_html(font_sha256: str) -> str:
     }});
     window.__lexviewHost = host;
 
+    document.getElementById('brand-home').addEventListener('click', () => navigateToPage('portal', true));
     document.getElementById('theme-seg').addEventListener('click', (e) => {{
       const btn = e.target.closest('button[data-theme]');
       if (!btn) return;
@@ -936,12 +1229,6 @@ def build_index_html(font_sha256: str) -> str:
       syncControls();
       pushUrl(true);
       host.render();
-    }});
-    document.getElementById('mobile-pane-seg').addEventListener('click', (e) => {{
-      const btn = e.target.closest('button[data-pane]');
-      if (!btn || btn.dataset.pane === mobilePane) return;
-      mobilePane = btn.dataset.pane;
-      loadWorkspace(false);
     }});
     rtlBtn.addEventListener('click', () => {{ currentRtl = !currentRtl; host.setRtl(currentRtl); syncControls(); host.render(); }});
     document.getElementById('scale-dec').addEventListener('click', () => {{ currentScale = Math.max(85, currentScale - 10); host.setReaderScale(currentScale); syncControls(); host.render(); }});
@@ -959,11 +1246,11 @@ def build_index_html(font_sha256: str) -> str:
     }});
 
     await host.init('./lexview.wasm');
-    [siteShellSrc, navShellSrc, searchIndex] = await Promise.all([
+    [siteShellSrc, searchIndex] = await Promise.all([
       fetchText('./site.lexsh'),
-      fetchText('./nav.lexsh'),
       fetch('./search-index.json').then((r) => r.json()),
     ]);
+    for (const row of searchIndex) slugMap.set(row[0], row);
     await loadWorkspace(true);
   </script>
 </body>
@@ -972,11 +1259,15 @@ def build_index_html(font_sha256: str) -> str:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description="Build deep depth-1 Wikipedia LexWiki site")
     ap.add_argument("--out", required=True, help="Output directory for LexWiki preview")
     ap.add_argument("--web", default="", help="Path to lexview/web runtime directory")
-    ap.add_argument("--font", default="/home/chris/Work/postmark/web/fonts/postmark-serif-bold.woff2", help="Path to serif display woff2 font")
-    ap.add_argument("--html-only", action="store_true", help="Only regenerate HTML/LexShell without re-fetching Wikipedia")
+    ap.add_argument("--font", default="/home/chris/Work/postmark/web/fonts/postmark-serif-bold.woff2")
+    ap.add_argument("--cache", default="/tmp/lexwiki-wiki-cache", help="Local disk cache for Wikipedia API responses")
+    ap.add_argument("--workers", type=int, default=5, help="Polite concurrent workers for Wikipedia API")
+    ap.add_argument("--max-linked", type=int, default=0, help="Max linked depth-1 articles (0 = all linked from seeds)")
+    ap.add_argument("--max-images", type=int, default=160, help="Max lead Commons thumbnails to download locally")
+    ap.add_argument("--html-only", action="store_true", help="Only regenerate site.lexsh/index.html")
     args = ap.parse_args()
 
     repo_root = Path(__file__).resolve().parents[2]
@@ -985,45 +1276,220 @@ def main() -> None:
     docs_dir = out_dir / "docs"
     media_dir = out_dir / "media"
     fonts_dir = out_dir / "fonts"
-    for d in (out_dir, docs_dir, media_dir, fonts_dir):
+    cache_dir = Path(args.cache)
+    for d in (out_dir, docs_dir, media_dir, fonts_dir, cache_dir):
         d.mkdir(parents=True, exist_ok=True)
 
     # Copy LexView runtime
     for f in ("lexview.wasm", "lexview-host.js", "lexw-runner.js"):
         shutil.copy2(web_dir / f, out_dir / f)
 
-    # Copy self-hosted Wikipedia Serif display font + compute integrity SHA-256
-    font_src = Path(args.font)
+    # Copy self-hosted Serif display font + SHA-256
     font_dst = fonts_dir / "wiki-serif-bold.woff2"
-    shutil.copy2(font_src, font_dst)
+    font_src = Path(args.font)
+    if font_src.exists():
+        shutil.copy2(font_src, font_dst)
     font_sha256 = hashlib.sha256(font_dst.read_bytes()).hexdigest()
 
-    if not args.html_only:
-        # Fetch and convert all 14 Wikipedia articles politely
-        search_index: list[dict] = []
-        img_count = 0
-        for idx, (slug, title, cat, _lbl) in enumerate(ARTICLES):
-            print(f"  [{idx+1:2d}/{len(ARTICLES)}] Fetching Wikipedia: {title} ...")
-            art = fetch_article(slug, title, cat, media_dir)
-            (docs_dir / f"{slug}.lexd").write_text(art["lexd"], encoding="utf-8")
-            if art["has_image"]:
-                img_count += 1
-            search_index.append({
-                "slug": art["slug"],
-                "title": art["title"],
-                "category": art["category"],
-                "headings": art["headings"],
-                "summary": art["summary"],
-                "source_url": art["source_url"],
-                "revid": art["revid"],
-            })
-            time.sleep(0.2)
-        (out_dir / "search-index.json").write_text(json.dumps(search_index, indent=2), encoding="utf-8")
+    # Clean obsolete nav.lexsh if present
+    nav_old = out_dir / "nav.lexsh"
+    if nav_old.exists():
+        nav_old.unlink()
 
-    (out_dir / "nav.lexsh").write_text(build_nav_lexsh(), encoding="utf-8")
-    (out_dir / "site.lexsh").write_text(build_site_lexsh(font_sha256), encoding="utf-8")
-    (out_dir / "index.html").write_text(build_index_html(font_sha256), encoding="utf-8")
-    print(f"==> Built LexWiki in {out_dir} (font sha256-{font_sha256[:12]}...)")
+    if args.html_only:
+        idx = json.loads((out_dir / "search-index.json").read_text(encoding="utf-8"))
+        total_articles = len(idx)
+        (out_dir / "site.lexsh").write_text(build_site_lexsh(font_sha256, total_articles), encoding="utf-8")
+        (out_dir / "index.html").write_text(build_index_html(font_sha256, total_articles), encoding="utf-8")
+        print(f"==> Rebuilt HTML/Shell for {total_articles} articles in {out_dir}")
+        return
+
+    t0 = time.time()
+    print(f"==> Phase 1: Fetching {len(SEED_ARTICLES)} seed articles at full depth...")
+    seed_parsed: dict[str, dict] = {}
+    seed_targets = Counter()
+    for slug, title, _cat, _lbl in SEED_ARTICLES:
+        p = fetch_parse_cached(title, cache_dir)
+        if not p:
+            print(f"  WARN: failed seed {title}")
+            continue
+        seed_parsed[title] = p
+        # Dry-parse to collect every outbound Wikipedia link in full seed body
+        dry = WikiHtmlToLexDoc(lambda _t: None)
+        dry.feed(p["text"])
+        dry._flush_block()
+        for tgt in set(dry.outbound_wiki_targets):
+            seed_targets[tgt] += 1
+
+    seed_titles_set = {t for _, t, _, _ in SEED_ARTICLES}
+    print(f"    Collected {len(seed_targets)} unique outbound targets across {len(seed_parsed)} full seed pages ({time.time()-t0:.1f}s)")
+
+    print("==> Phase 2: Resolving redirects & metadata in 45-title batches...")
+    all_query_titles = list(seed_titles_set | set(seed_targets.keys()))
+    alias_to_canon, meta_by_canon = batch_query_metadata(all_query_titles, cache_dir)
+
+    # Deduplicate canonical titles and count seed in-degree
+    canon_indegree = Counter()
+    for raw_t, cnt in seed_targets.items():
+        canon = alias_to_canon.get(raw_t.replace(" ", "_").lower())
+        if canon and is_valid_wiki_target(canon):
+            canon_indegree[canon] += cnt
+
+    seed_canons: dict[str, tuple[str, str]] = {}  # canon_title -> (slug, category)
+    for slug, title, cat, _lbl in SEED_ARTICLES:
+        canon = alias_to_canon.get(title.replace(" ", "_").lower(), title)
+        seed_canons[canon] = (slug, cat)
+
+    # Order depth-1 linked articles by seed in-degree descending
+    linked_canons = [c for c, _ in canon_indegree.most_common() if c not in seed_canons]
+    if args.max_linked > 0:
+        linked_canons = linked_canons[: args.max_linked]
+
+    print(f"    Resolved {len(seed_canons)} seeds + {len(linked_canons)} unique linked articles ({time.time()-t0:.1f}s)")
+
+    print(f"==> Phase 3: Fetching {len(linked_canons)} depth-1 articles ({args.workers} polite workers, cached)...")
+    parsed_by_canon: dict[str, dict] = {}
+    for slug, title, _cat, _lbl in SEED_ARTICLES:
+        canon = alias_to_canon.get(title.replace(" ", "_").lower(), title)
+        if title in seed_parsed:
+            parsed_by_canon[canon] = seed_parsed[title]
+
+    done_cnt = 0
+    lock = threading.Lock()
+
+    def worker(canon_title: str) -> tuple[str, dict | None]:
+        p = fetch_parse_cached(canon_title, cache_dir)
+        return canon_title, p
+
+    with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+        futs = [pool.submit(worker, c) for c in linked_canons]
+        for fut in as_completed(futs):
+            ct, pdata = fut.result()
+            with lock:
+                done_cnt += 1
+                if pdata:
+                    parsed_by_canon[ct] = pdata
+                if done_cnt % 100 == 0 or done_cnt == len(linked_canons):
+                    print(f"    [{done_cnt}/{len(linked_canons)}] fetched ({len(parsed_by_canon)} total parsed, {time.time()-t0:.1f}s)")
+
+    # Assign unique slugs to every fetched canonical article
+    canon_to_slug: dict[str, str] = {}
+    used_slugs: set[str] = {"portal"}
+    for canon, (sslug, _cat) in seed_canons.items():
+        if canon in parsed_by_canon:
+            canon_to_slug[canon] = sslug
+            used_slugs.add(sslug)
+
+    for canon in linked_canons:
+        if canon not in parsed_by_canon:
+            continue
+        base = slugify_title(canon)
+        slug = base
+        if slug in used_slugs:
+            slug = f"{base}-{hashlib.sha1(canon.encode('utf-8')).hexdigest()[:5]}"
+        used_slugs.add(slug)
+        canon_to_slug[canon] = slug
+
+    # Complete lookup map (canonical titles + all redirect aliases -> /wiki/<slug>)
+    lower_to_slug: dict[str, str] = {}
+    for canon, slug in canon_to_slug.items():
+        lower_to_slug[canon.replace(" ", "_").lower()] = slug
+    for alias_low, canon in alias_to_canon.items():
+        if canon in canon_to_slug:
+            lower_to_slug[alias_low] = canon_to_slug[canon]
+
+    def resolve_target(decoded_target: str) -> str | None:
+        key = decoded_target.replace(" ", "_").lower()
+        s = lower_to_slug.get(key)
+        return f"/wiki/{s}" if s else None
+
+    # Download lead thumbnails for seeds + highest-connected articles
+    print(f"==> Phase 4: Downloading up to {args.max_images} lead Commons thumbnails...")
+    img_priority = list(seed_canons.keys()) + [c for c in linked_canons if c in canon_to_slug]
+    img_map: dict[str, tuple[str, int, int]] = {}
+    img_candidates = [
+        c for c in img_priority
+        if c in canon_to_slug and (meta_by_canon.get(c) or {}).get("thumbnail")
+    ][: args.max_images]
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futs = {
+            pool.submit(download_thumbnail, canon_to_slug[c], meta_by_canon[c]["thumbnail"], media_dir, cache_dir): c
+            for c in img_candidates
+        }
+        for fut in as_completed(futs):
+            c = futs[fut]
+            res = fut.result()
+            if res:
+                img_map[c] = res
+    print(f"    Ready with {len(img_map)} local lead images ({time.time()-t0:.1f}s)")
+
+    # Phase 5: Convert every article to full-depth .lexd with full-corpus cross-links
+    print(f"==> Phase 5: Writing {len(canon_to_slug)} cross-linked .lexd articles...")
+    # Clear old .lexd files first so no stale slugs remain
+    for old in docs_dir.glob("*.lexd"):
+        old.unlink()
+
+    all_entries: list[dict] = []
+    seed_infos: list[tuple[str, str, str, int]] = []
+    total_internal_links = 0
+
+    ordered_canons = [c for _, t, _, _ in SEED_ARTICLES for c in [alias_to_canon.get(t.replace(" ", "_").lower(), t)] if c in canon_to_slug]
+    seen_ord = set(ordered_canons)
+    for c in linked_canons:
+        if c in canon_to_slug and c not in seen_ord:
+            ordered_canons.append(c)
+            seen_ord.add(c)
+
+    for canon in ordered_canons:
+        slug = canon_to_slug[canon]
+        is_seed = canon in seed_canons
+        cat_badge = seed_canons[canon][1] if is_seed else (f"Linked · {canon_indegree[canon]} seeds" if canon_indegree[canon] >= 2 else "Wikipedia")
+        art = convert_article_to_lexd(
+            slug=slug,
+            pdata=parsed_by_canon[canon],
+            meta=meta_by_canon.get(canon) or {},
+            cat_badge=cat_badge,
+            resolve_target_fn=resolve_target,
+            img_info=img_map.get(canon),
+        )
+        (docs_dir / f"{slug}.lexd").write_text(art["lexd"], encoding="utf-8")
+        total_internal_links += art["internal_links"]
+        all_entries.append(art)
+        if is_seed:
+            seed_infos.append((slug, art["title"], seed_canons[canon][1], art["blocks"]))
+
+    top_connected = [
+        (canon_to_slug[c], parsed_by_canon[c].get("title") or c, canon_indegree[c])
+        for c, _ in canon_indegree.most_common(60)
+        if c in canon_to_slug and c not in seed_canons
+    ][:36]
+
+    portal_lexd = build_portal_lexd(
+        total_articles=len(all_entries),
+        total_links=total_internal_links,
+        seed_infos=seed_infos,
+        top_connected=top_connected,
+        all_entries=all_entries,
+    )
+    (docs_dir / "portal.lexd").write_text(portal_lexd, encoding="utf-8")
+
+    # Compact search index: [slug, title, badge, summary]
+    search_rows = [
+        ["portal", "LexWiki Start Portal", f"{len(all_entries)} articles", "Browse all 14 seed inspirations and most-connected topics"],
+    ]
+    for e in all_entries:
+        search_rows.append([e["slug"], e["title"], e["category"], e["summary"]])
+    (out_dir / "search-index.json").write_text(json.dumps(search_rows, separators=(",", ":")), encoding="utf-8")
+
+    total_articles = len(all_entries)
+    (out_dir / "site.lexsh").write_text(build_site_lexsh(font_sha256, total_articles), encoding="utf-8")
+    (out_dir / "index.html").write_text(build_index_html(font_sha256, total_articles), encoding="utf-8")
+
+    print(
+        f"==> Built LexWiki in {out_dir}: {total_articles} articles, "
+        f"{total_internal_links:,} internal links, {len(img_map)} images ({time.time()-t0:.1f}s)"
+    )
 
 
 if __name__ == "__main__":
