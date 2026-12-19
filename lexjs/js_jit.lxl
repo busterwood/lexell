@@ -206,7 +206,7 @@ fn makeDummyVm(): js_vm.Vm {
         symPush: u32(0), symPop: u32(0), symDefineProperty: u32(0), symCtorSchema: u32(0), symSuperProto: u32(0), symIter: u32(0), symDone: u32(0), symNext: u32(0), errorProtoOff: u32(0), errorSchemaId: u32(0),
         nextSymId: 1, symForMap: newFastMap(), symKeyById: newFastMap(), symByPropKey: newFastMap(), reMatchBagSchema: u32(0),
         hasException: false, hasAccessors: false, excVal: js_val.JS_UNDEF, logs: [], quietPrint: false,
-        jitEnabled: false, jitThreshold: u32(30), jitTrampolinePtr: nullPtr(), jitFnTablePtr: nullPtr(), tier1Hook: js_vm.dummyTier1Hook, icHits: 0, icMisses: 0,
+        jitEnabled: false, jitThreshold: u32(30), jitTrampolinePtr: nullPtr(), jitFnTablePtr: nullPtr(), tier1Hook: js_vm.dummyTier1Hook, osrHook: js_vm.dummyOsrHook, hasOsrHook: false, icHits: 0, icMisses: 0,
         hasLastDate: false, lastDateMs: 0, lastDateParts: js_vm.JsDateParts{year: 1970, month: 1, day: 1, weekday: 4, hour: 0, minute: 0, second: 0, ms: 0},
         genDidSuspend: false, genResumeIp: 0, genEntryIp: 0, genEntryAcc: js_val.JS_UNDEF, genThrowOnEntry: false,
         moduleLoader: js_vm.defaultModuleLoader, moduleCache: newFastMap(), moduleExportsStack: [], currentModuleUrl: "", inEvalDepth: 0, lazySources: []
@@ -297,7 +297,68 @@ fn tier1DispatchFromTier0(vm: mut &js_vm.Vm, targetFn: int, winBase: int, argc: 
     return rv
 }
 
+// Wave 37d: Loop Back-Edge On-Stack Replacement (OSR) from Tier-0 directly into Tier-1 loop header!
+fn osrDispatchFromTier0(vm: mut &js_vm.Vm, fnId: int, winBase: int, targetPc: int, acc: js_val.JsVal): js_val.JsVal {
+    var compiled = vm.functions[fnId].tier1Compiled
+    var tramp = vm.jitTrampolinePtr
+    if !compiled || isNull(tramp) {
+        var jit = takeActiveJit()
+        if !vm.functions[fnId].tier1Compiled {
+            let _ok = jit.compileFn(vm, fnId)
+        }
+        compiled = vm.functions[fnId].tier1Compiled
+        tramp = jit.trampolinePtr
+        vm.jitTrampolinePtr = tramp
+        vm.jitFnTablePtr = jit.fnTable
+        putActiveJit(jit)
+    }
+    if !compiled || isNull(vm.jitFnTablePtr) { return js_val.JS_HOLE }
+    var targetAddr = 0
+    let pcs = &vm.functions[fnId].osrPcs
+    for i in 0..len(pcs) {
+        if pcs[i] == targetPc {
+            targetAddr = vm.functions[fnId].osrAddrs[i]
+            break
+        }
+    }
+    if targetAddr == 0 { return js_val.JS_HOLE }
+    let stubSlot = if vm.functions[fnId].tier1UsesR13 { FN_TABLE_SLOTS * 2 - 19 } else { FN_TABLE_SLOTS * 2 - 20 }
+    let stubAddr = js_val.u64BitsToInt(js_cage.peekU64(vm.jitFnTablePtr, stubSlot))
+    if stubAddr == 0 { return js_val.JS_HOLE }
+
+    js_cage.pokeU64(vm.jitFnTablePtr, FN_TABLE_SLOTS * 2 - 17, acc)
+    js_cage.pokeU64(vm.jitFnTablePtr, FN_TABLE_SLOTS * 2 - 18, js_val.intBitsToU64(targetAddr))
+    js_cage.pokeU64(vm.jitFnTablePtr, (FN_TABLE_BYTES - 16) >> 3, u64(0))
+
+    let stkAddr = vm.vmStackAddr
+    let cageAddr = vm.h.cageAddr
+    let icAddr = vm.ics.icAddr(vm.functions[fnId].icBaseOff)
+    vm.h.syncCageNurseryToMem()
+    putActiveVm(replace(vm, takeDummyVm()))
+    let rawRet = cCallJit4(tramp, stkAddr + winBase * 8, cageAddr, icAddr, stubAddr)
+    putDummyVm(replace(vm, takeActiveVm()))
+    vm.h.syncCageNurseryFromMem()
+    return js_val.intBitsToU64(rawRet)
+}
+
 // ---------------------------------------------------------------- Arena Construction & W^X
+
+fn emitOsrEntryStub(osrAccAddr: int, osrTgtAddr: int, pushR13: bool): []byte {
+    // Called via emitRootTrampoline `call rcx` -> RBX=entryRbx, R14=cageBase, R13=icBase, R15=TAG_INT, R12=0!
+    var b = x64_v3.newBuf(64)
+    b.movLoad64(x64_v3.R10, x64_v3.R14, int(js_cage.CAGE_STACK_HIGH_OFF))
+    b.cmpRR(x64_v3.RBX, x64_v3.R10)
+    let pOk = b.jccRel32(x64_v3.CC_BE)
+    b.movStore64(x64_v3.R14, int(js_cage.CAGE_STACK_HIGH_OFF), x64_v3.RBX)
+    b.patchRel32(pOk, b.pos())
+    if pushR13 { b.push(x64_v3.R13) }
+    b.movImm64(x64_v3.R10, js_val.intBitsToU64(osrAccAddr))
+    b.movLoad64(x64_v3.RAX, x64_v3.R10, 0)
+    b.movImm64(x64_v3.R10, js_val.intBitsToU64(osrTgtAddr))
+    b.movLoad64(x64_v3.RCX, x64_v3.R10, 0)
+    b.jmpReg(x64_v3.RCX)
+    return b.bytes
+}
 
 fn emitRootTrampoline(): []byte {
     // SysV entry: rdi = entryRbx, rsi = cageBase, rdx = icBase, rcx = targetFnAddr
@@ -761,7 +822,17 @@ pub fn newJitEngine(): JitEngine {
     let stElemOff = (ldElemOff + len(ldElemCode) + 31) & (~31)
     let stElemCode = emitStElemFastHelper()
     for i in 0..len(stElemCode) { cPokeByteJit(arena, stElemOff + i, int(stElemCode[i])) }
-    let hotStart = (stElemOff + len(stElemCode) + 63) & (~63)
+    let osrAccAddr = fnTableAddr + FN_TABLE_BYTES - 136
+    let osrTgtAddr = fnTableAddr + FN_TABLE_BYTES - 144
+    let osrOff = (stElemOff + len(stElemCode) + 31) & (~31)
+    let osrCode = emitOsrEntryStub(osrAccAddr, osrTgtAddr, false)
+    for i in 0..len(osrCode) { cPokeByteJit(arena, osrOff + i, int(osrCode[i])) }
+    let osrR13Off = (osrOff + len(osrCode) + 31) & (~31)
+    let osrR13Code = emitOsrEntryStub(osrAccAddr, osrTgtAddr, true)
+    for i in 0..len(osrR13Code) { cPokeByteJit(arena, osrR13Off + i, int(osrR13Code[i])) }
+    js_cage.pokeU64(fnTable, FN_TABLE_SLOTS * 2 - 20, js_val.intBitsToU64(arenaAddr + osrOff))
+    js_cage.pokeU64(fnTable, FN_TABLE_SLOTS * 2 - 19, js_val.intBitsToU64(arenaAddr + osrR13Off))
+    let hotStart = (osrR13Off + len(osrR13Code) + 63) & (~63)
     let _rx = cMprotectJit(arena, JIT_ARENA_SIZE, PROT_READ | PROT_EXEC)
 
     let bAddr = cBridgeAddr(jitSlowBridge)
@@ -1538,7 +1609,9 @@ fn emitBytecodeStream(
     switchPatches: mut &[]SwitchPatch,
     usesR13: bool,
     isInline: bool,
-    inlineRetPatches: mut &[]int
+    inlineRetPatches: mut &[]int,
+    outOsrPcs: mut &[]int,
+    outOsrHotOffs: mut &[]int
 ) {
     let f = &vm.functions[fnId]
     let codeLen = len(f.code)
@@ -5221,7 +5294,9 @@ fn emitBytecodeStream(
                                 hb.push(x64_v3.R13)
                                 hb.movImm64(x64_v3.R13, js_val.intBitsToU64(vm.ics.icAddr(tf.icBaseOff)))
                             }
-                            emitBytecodeStream(jit, vm, targetFn, hb, cb, coldLinks, hotLinks, switchPatches, leafUsesR13, true, mut &leafRets)
+                            var leafOsrPcs: []int = []
+                            var leafOsrOffs: []int = []
+                            emitBytecodeStream(jit, vm, targetFn, hb, cb, coldLinks, hotLinks, switchPatches, leafUsesR13, true, mut &leafRets, mut &leafOsrPcs, mut &leafOsrOffs)
                             let leafEnd = hb.pos()
                             for ri in 0..len(leafRets) { hb.patchRel32(leafRets[ri], leafEnd) }
                             if leafUsesR13 { hb.pop(x64_v3.R13) }
@@ -6070,6 +6145,14 @@ fn emitBytecodeStream(
         }
         switchPatches[si].hotTargets = hts
     }
+    if !isInline {
+        for pc in 0..codeLen {
+            if isLoopHeader[pc] {
+                append(outOsrPcs, pc)
+                append(outOsrHotOffs, pcToHot[pc])
+            }
+        }
+    }
 }
 
 pub fn (jit: mut &JitEngine) compileFn(vm: mut &js_vm.Vm, fnId: int): bool {
@@ -6101,7 +6184,9 @@ pub fn (jit: mut &JitEngine) compileFnEx(vm: mut &js_vm.Vm, fnId: int, forceReco
     let pStackHiOk = hb.jccRel32(x64_v3.CC_BE)
     hb.movStore64(x64_v3.R14, int(js_cage.CAGE_STACK_HIGH_OFF), x64_v3.RBX)
     hb.patchRel32(pStackHiOk, hb.pos())
-    emitBytecodeStream(jit, vm, fnId, mut &hb, mut &cb, mut &coldLinks, mut &hotLinks, mut &switchPatches, usesR13, false, mut &dummyRets)
+    var osrPcs: []int = []
+    var osrHotOffs: []int = []
+    emitBytecodeStream(jit, vm, fnId, mut &hb, mut &cb, mut &coldLinks, mut &hotLinks, mut &switchPatches, usesR13, false, mut &dummyRets, mut &osrPcs, mut &osrHotOffs)
 
     let hotBytes = len(hb.bytes)
     let coldBytes = len(cb.bytes)
@@ -6144,7 +6229,14 @@ pub fn (jit: mut &JitEngine) compileFnEx(vm: mut &js_vm.Vm, fnId: int, forceReco
     jit.compiledCount += 1
 
     let entryAddr = js_val.intBitsToU64(jit.arenaAddr + hotBase)
+    var osrAddrs: []int = withCapacity(len(osrHotOffs))
+    for oi in 0..len(osrHotOffs) {
+        append(mut &osrAddrs, jit.arenaAddr + hotBase + osrHotOffs[oi])
+    }
     vm.functions[fnId].tier1Compiled = true
+    vm.functions[fnId].tier1UsesR13 = usesR13
+    vm.functions[fnId].osrPcs = osrPcs
+    vm.functions[fnId].osrAddrs = osrAddrs
     vm.functions[fnId].codePtrExact = entryAddr
     vm.functions[fnId].codePtrGeneric = entryAddr
     vm.functions[fnId].codeHotBytes = hotBytes
@@ -7042,6 +7134,8 @@ pub fn evalJit(vm: mut &js_vm.Vm, jit: mut &JitEngine, src: &str): Result[js_val
     vm.jitTrampolinePtr = jit.trampolinePtr
     vm.jitFnTablePtr = jit.fnTable
     vm.tier1Hook = tier1DispatchFromTier0
+    vm.osrHook = osrDispatchFromTier0
+    vm.hasOsrHook = true
     let _ok = jit.compileFn(vm, int(entryFnId))
     vm.hasException = false
     vm.excVal = js_val.JS_UNDEF
