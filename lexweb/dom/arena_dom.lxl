@@ -30,9 +30,12 @@ pub const FLAG_SHADOW_OPEN:    u16 = 64
 pub const FLAG_SVG_NS:         u16 = 128
 pub const FLAG_MATHML_NS:      u16 = 256
 pub const FLAG_HTML_INT_PT:    u16 = 512
-pub const FLAG_CHECKED_DIRTY:  u16 = 1024
-pub const FLAG_CHECKED_VAL:    u16 = 2048
-pub const FLAG_CE_DEFINED:     u16 = 4096
+pub const FLAG_CHECKED_DIRTY:      u16 = 1024
+pub const FLAG_CHECKED_VAL:        u16 = 2048
+pub const FLAG_CE_DEFINED:         u16 = 4096
+pub const FLAG_DIRTY_STYLE_SUBTREE: u16 = 8192
+pub const FLAG_DIRTY_STYLE_DESC:   u16 = 16384
+pub const FLAG_DIRTY_BLOOM:        u16 = 32768
 
 pub const SLICE_FLAG_DECODED: u16 = 1
 
@@ -281,10 +284,13 @@ pub type DomArena = record {
     pub mutPool:         []byte
     sources:             []SourceBuf
     customTags:          []str
-    customTagMap:        SecureMap[str, u16]
+    customTagHt:         []u16
+    hasExactCustomTag:   bool
     customAttrs:         []str
-    customAttrMap:       SecureMap[str, u16]
+    customAttrHt:        []u16
+    hasExactCustomAttr:  bool
     idMap:               SecureMap[str, u32]
+    pub idHasDupes:      bool
     shadowRoots:         FastMap[u32, u32]
     formValues:          FastMap[u32, str]
     pub imgSizes:        FastMap[u32, u32]
@@ -293,6 +299,20 @@ pub type DomArena = record {
     pub focusedNodeId:   u32
     pub nextTreeScopeId: u16
     pub dirtyGen:        u32
+    pub arenaId:         u64
+    pub styleInvalidFull: bool
+    pub shadowChanged:   bool
+    pub dirtySibAfter:   []u32
+    pub dirtyChildrenOf: []u32
+}
+
+var gNextArenaId: u64 = u64(1)
+
+fn allocArenaId(): u64 {
+    let id = gNextArenaId
+    gNextArenaId = gNextArenaId +% u64(1)
+    if gNextArenaId == u64(0) { gNextArenaId = u64(1) }
+    return id
 }
 
 fn sentinelNode(): DomNode {
@@ -328,10 +348,13 @@ pub fn newArenaWithCap(nodeCap: int, attrCap: int, textCap: int): DomArena {
         mutPool: [],
         sources: [],
         customTags: [],
-        customTagMap: newSecureMap[str, u16](),
+        customTagHt: [],
+        hasExactCustomTag: false,
         customAttrs: [],
-        customAttrMap: newSecureMap[str, u16](),
+        customAttrHt: [],
+        hasExactCustomAttr: false,
         idMap: newSecureMap[str, u32](),
+        idHasDupes: false,
         shadowRoots: newFastMap[u32, u32](),
         formValues: newFastMap[u32, str](),
         imgSizes: newFastMap[u32, u32](),
@@ -339,7 +362,12 @@ pub fn newArenaWithCap(nodeCap: int, attrCap: int, textCap: int): DomArena {
         laidOutNodes: [],
         focusedNodeId: NONE_NODE,
         nextTreeScopeId: u16(0),
-        dirtyGen: u32(1)
+        dirtyGen: u32(1),
+        arenaId: allocArenaId(),
+        styleInvalidFull: true,
+        shadowChanged: false,
+        dirtySibAfter: [],
+        dirtyChildrenOf: []
     }
 }
 
@@ -356,6 +384,23 @@ fn bytesEqLower(bs: &[byte], off: int, n: int, lit: &str): bool {
         if lowerByte(bs[off + i]) != strByte(lit, i) { return false }
     }
     return true
+}
+
+fn strEqLowerLit(s: &str, lit: &str): bool {
+    let n = len(s)
+    if n != len(lit) { return false }
+    for i in 0..n {
+        if lowerByte(strByte(s, i)) != strByte(lit, i) { return false }
+    }
+    return true
+}
+
+fn strHasUpperAscii(s: &str): bool {
+    for i in 0..len(s) {
+        let b = strByte(s, i)
+        if b >= 'A' && b <= 'Z' { return true }
+    }
+    return false
 }
 
 pub fn isCustomTagBytes(bs: &[byte], off: int, n: int): bool {
@@ -436,6 +481,22 @@ pub fn lookupStaticTag(bs: &[byte], off: int, n: int): u16 {
     return KIND_NONE
 }
 
+pub fn lookupStaticTagStr(s: &str): u16 {
+    let n = len(s)
+    if n <= 0 || n > 10 { return KIND_NONE }
+    let ht = STATIC_TAG_HT.getOrSet(fn(): []u16 {
+        return buildStaticHashTable(&STATIC_TAG_NAMES, 0, int(TAG_FIRST), TAG_HT_MASK + 1)
+    })
+    var slot = int(hashStrLower(s)) & TAG_HT_MASK
+    while true {
+        let id = ht[slot]
+        if id == u16(0) { return KIND_NONE }
+        if strEqLowerLit(s, &STATIC_TAG_NAMES[int(id) - int(TAG_FIRST)]) { return id }
+        slot = (slot + 1) & TAG_HT_MASK
+    }
+    return KIND_NONE
+}
+
 /// Zero-allocation static lookup for common HTML5/SVG attributes. Returns ATTR_NONE if dynamic.
 pub fn lookupStaticAttr(bs: &[byte], off: int, n: int): u16 {
     if n <= 0 || n > 11 { return ATTR_NONE }
@@ -452,6 +513,26 @@ pub fn lookupStaticAttr(bs: &[byte], off: int, n: int): u16 {
     return ATTR_NONE
 }
 
+fn lookupStaticAttrStrWithHash(s: &str, h: u32): u16 {
+    let n = len(s)
+    if n <= 0 || n > 11 { return ATTR_NONE }
+    let ht = STATIC_ATTR_HT.getOrSet(fn(): []u16 {
+        return buildStaticHashTable(&STATIC_ATTR_NAMES, 1, 0, ATTR_HT_MASK + 1)
+    })
+    var slot = int(h) & ATTR_HT_MASK
+    while true {
+        let id = ht[slot]
+        if id == u16(0) { return ATTR_NONE }
+        if strEqLowerLit(s, &STATIC_ATTR_NAMES[int(id)]) { return id }
+        slot = (slot + 1) & ATTR_HT_MASK
+    }
+    return ATTR_NONE
+}
+
+pub fn lookupStaticAttrStr(s: &str): u16 {
+    return lookupStaticAttrStrWithHash(s, hashStrLower(s))
+}
+
 fn lowerBytesToStr(bs: &[byte], off: int, n: int): str {
     var out = array(n, byte(0))
     for i in 0..n {
@@ -460,80 +541,162 @@ fn lowerBytesToStr(bs: &[byte], off: int, n: int): str {
     return strFromBytes(&out)
 }
 
+fn lowerStrAscii(s: &str): str {
+    if !strHasUpperAscii(s) { return s.clone() }
+    let n = len(s)
+    var out = array(n, byte(0))
+    for i in 0..n { out[i] = lowerByte(strByte(s, i)) }
+    return strFromBytes(&out)
+}
+
+fn customHtInsert(ht: mut &[]u16, names: &[str], idx: int) {
+    if len(ht) == 0 || (idx + 1) * 2 >= len(ht) {
+        var newCap = if len(ht) == 0 { 32 } else { len(ht) * 2 }
+        while (idx + 1) * 2 >= newCap { newCap *= 2 }
+        var nht = array(newCap, u16(0))
+        let mask = newCap - 1
+        for i in 0..len(names) {
+            var sl = int(hashStrLower(&names[i])) & mask
+            while nht[sl] != u16(0) { sl = (sl + 1) & mask }
+            nht[sl] = u16(i + 1)
+        }
+        ht = nht
+        return
+    }
+    let mask = len(ht) - 1
+    var sl = int(hashStrLower(&names[idx])) & mask
+    while ht[sl] != u16(0) { sl = (sl + 1) & mask }
+    ht[sl] = u16(idx + 1)
+}
+
+fn findCustomExactWithHash(ht: &[u16], names: &[str], baseId: int, name: &str, h: u32): u16 {
+    let htLen = len(ht)
+    if htLen == 0 { return u16(0) }
+    let mask = htLen - 1
+    var sl = int(h) & mask
+    while true {
+        let entry = ht[sl]
+        if entry == u16(0) { return u16(0) }
+        if names[int(entry) - 1] == name { return u16(baseId + int(entry) - 1) }
+        sl = (sl + 1) & mask
+    }
+    return u16(0)
+}
+
+fn findCustomLowerStrWithHash(ht: &[u16], names: &[str], baseId: int, name: &str, h: u32): u16 {
+    let htLen = len(ht)
+    if htLen == 0 { return u16(0) }
+    let mask = htLen - 1
+    var sl = int(h) & mask
+    while true {
+        let entry = ht[sl]
+        if entry == u16(0) { return u16(0) }
+        if strEqLowerLit(name, &names[int(entry) - 1]) { return u16(baseId + int(entry) - 1) }
+        sl = (sl + 1) & mask
+    }
+    return u16(0)
+}
+
+fn findCustomLowerBytesWithHash(ht: &[u16], names: &[str], baseId: int, bs: &[byte], off: int, n: int, h: u32): u16 {
+    let htLen = len(ht)
+    if htLen == 0 { return u16(0) }
+    let mask = htLen - 1
+    var sl = int(h) & mask
+    while true {
+        let entry = ht[sl]
+        if entry == u16(0) { return u16(0) }
+        if bytesEqLower(bs, off, n, &names[int(entry) - 1]) { return u16(baseId + int(entry) - 1) }
+        sl = (sl + 1) & mask
+    }
+    return u16(0)
+}
+
 pub fn (a: mut &DomArena) internTagBytes(bs: &[byte], off: int, n: int): u16 {
     let st = lookupStaticTag(bs, off, n)
     if st != KIND_NONE { return st }
-    let key = lowerBytesToStr(bs, off, n)
-    match a.customTagMap.get(&key) {
-        Some(id) { return id }
-        None {
-            if len(a.customTags) >= MAX_CUSTOM_TAGS {
-                return u16(int(TAG_CUSTOM) + len(a.customTags) - 1)
-            }
-            let newId = u16(int(TAG_CUSTOM) + len(a.customTags))
-            append(mut &a.customTags, key.clone())
-            a.customTagMap.put(key, newId)
-            return newId
-        }
+    let h = hashLowerBytes(bs, off, n)
+    let ex = findCustomLowerBytesWithHash(&a.customTagHt, &a.customTags, int(TAG_CUSTOM), bs, off, n, h)
+    if ex != KIND_NONE { return ex }
+    if len(a.customTags) >= MAX_CUSTOM_TAGS {
+        return u16(int(TAG_CUSTOM) + len(a.customTags) - 1)
     }
+    let idx = len(a.customTags)
+    append(mut &a.customTags, lowerBytesToStr(bs, off, n))
+    customHtInsert(mut &a.customTagHt, &a.customTags, idx)
+    return u16(int(TAG_CUSTOM) + idx)
 }
 
 pub fn (a: mut &DomArena) internTagExact(name: &str): u16 {
-    match a.customTagMap.get(name) {
-        Some(id) { return id }
-        None {
-            if len(a.customTags) >= MAX_CUSTOM_TAGS {
-                return u16(int(TAG_CUSTOM) + len(a.customTags) - 1)
-            }
-            let newId = u16(int(TAG_CUSTOM) + len(a.customTags))
-            append(mut &a.customTags, name.clone())
-            a.customTagMap.put(name.clone(), newId)
-            return newId
-        }
+    let h = hashStrLower(name)
+    let ex = findCustomExactWithHash(&a.customTagHt, &a.customTags, int(TAG_CUSTOM), name, h)
+    if ex != KIND_NONE { return ex }
+    if len(a.customTags) >= MAX_CUSTOM_TAGS {
+        return u16(int(TAG_CUSTOM) + len(a.customTags) - 1)
     }
+    let idx = len(a.customTags)
+    append(mut &a.customTags, name.clone())
+    customHtInsert(mut &a.customTagHt, &a.customTags, idx)
+    a.hasExactCustomTag = true
+    return u16(int(TAG_CUSTOM) + idx)
 }
 
 pub fn (a: mut &DomArena) internAttrExact(name: &str): u16 {
-    match a.customAttrMap.get(name) {
-        Some(id) { return id }
-        None {
-            if len(a.customAttrs) >= MAX_CUSTOM_ATTRS {
-                return u16(int(ATTR_CUSTOM) + len(a.customAttrs) - 1)
-            }
-            let newId = u16(int(ATTR_CUSTOM) + len(a.customAttrs))
-            append(mut &a.customAttrs, name.clone())
-            a.customAttrMap.put(name.clone(), newId)
-            return newId
-        }
+    let h = hashStrLower(name)
+    let ex = findCustomExactWithHash(&a.customAttrHt, &a.customAttrs, int(ATTR_CUSTOM), name, h)
+    if ex != ATTR_NONE { return ex }
+    if len(a.customAttrs) >= MAX_CUSTOM_ATTRS {
+        return u16(int(ATTR_CUSTOM) + len(a.customAttrs) - 1)
     }
+    let idx = len(a.customAttrs)
+    append(mut &a.customAttrs, name.clone())
+    customHtInsert(mut &a.customAttrHt, &a.customAttrs, idx)
+    a.hasExactCustomAttr = true
+    return u16(int(ATTR_CUSTOM) + idx)
 }
 
 pub fn (a: mut &DomArena) internTag(name: &str): u16 {
-    let bs = strToBytes(name)
-    return a.internTagBytes(&bs, 0, len(bs))
+    let st = lookupStaticTagStr(name)
+    if st != KIND_NONE { return st }
+    let h = hashStrLower(name)
+    let ex = findCustomLowerStrWithHash(&a.customTagHt, &a.customTags, int(TAG_CUSTOM), name, h)
+    if ex != KIND_NONE { return ex }
+    if len(a.customTags) >= MAX_CUSTOM_TAGS {
+        return u16(int(TAG_CUSTOM) + len(a.customTags) - 1)
+    }
+    let idx = len(a.customTags)
+    append(mut &a.customTags, lowerStrAscii(name))
+    customHtInsert(mut &a.customTagHt, &a.customTags, idx)
+    return u16(int(TAG_CUSTOM) + idx)
 }
 
 pub fn (a: mut &DomArena) internAttrBytes(bs: &[byte], off: int, n: int): u16 {
     let sa = lookupStaticAttr(bs, off, n)
     if sa != ATTR_NONE { return sa }
-    let key = lowerBytesToStr(bs, off, n)
-    match a.customAttrMap.get(&key) {
-        Some(id) { return id }
-        None {
-            if len(a.customAttrs) >= MAX_CUSTOM_ATTRS {
-                return u16(int(ATTR_CUSTOM) + len(a.customAttrs) - 1)
-            }
-            let newId = u16(int(ATTR_CUSTOM) + len(a.customAttrs))
-            append(mut &a.customAttrs, key.clone())
-            a.customAttrMap.put(key, newId)
-            return newId
-        }
+    let h = hashLowerBytes(bs, off, n)
+    let ex = findCustomLowerBytesWithHash(&a.customAttrHt, &a.customAttrs, int(ATTR_CUSTOM), bs, off, n, h)
+    if ex != ATTR_NONE { return ex }
+    if len(a.customAttrs) >= MAX_CUSTOM_ATTRS {
+        return u16(int(ATTR_CUSTOM) + len(a.customAttrs) - 1)
     }
+    let idx = len(a.customAttrs)
+    append(mut &a.customAttrs, lowerBytesToStr(bs, off, n))
+    customHtInsert(mut &a.customAttrHt, &a.customAttrs, idx)
+    return u16(int(ATTR_CUSTOM) + idx)
 }
 
 pub fn (a: mut &DomArena) internAttr(name: &str): u16 {
-    let bs = strToBytes(name)
-    return a.internAttrBytes(&bs, 0, len(bs))
+    let h = hashStrLower(name)
+    let sa = lookupStaticAttrStrWithHash(name, h)
+    if sa != ATTR_NONE { return sa }
+    let ex = findCustomLowerStrWithHash(&a.customAttrHt, &a.customAttrs, int(ATTR_CUSTOM), name, h)
+    if ex != ATTR_NONE { return ex }
+    if len(a.customAttrs) >= MAX_CUSTOM_ATTRS {
+        return u16(int(ATTR_CUSTOM) + len(a.customAttrs) - 1)
+    }
+    let idx = len(a.customAttrs)
+    append(mut &a.customAttrs, lowerStrAscii(name))
+    customHtInsert(mut &a.customAttrHt, &a.customAttrs, idx)
+    return u16(int(ATTR_CUSTOM) + idx)
 }
 
 pub fn (a: &DomArena) tagName(tag: u16): str {
@@ -550,7 +713,47 @@ pub fn (a: &DomArena) tagName(tag: u16): str {
 }
 
 pub fn (a: &DomArena) findCustomAttrId(lowerName: &str): u16 {
-    return match a.customAttrMap.get(lowerName) { Some(id) { id } None { ATTR_NONE } }
+    return findCustomExactWithHash(&a.customAttrHt, &a.customAttrs, int(ATTR_CUSTOM), lowerName, hashStrLower(lowerName))
+}
+
+/// Zero-alloc read-only attribute ID lookup for selector pre-resolution.
+/// Returns ATTR_NONE if not present anywhere in arena, u16(65535) if ambiguous (mixed-case SVG/MathML alias), else exact u16 ID.
+pub fn (a: &DomArena) resolveAttrIdReadOnly(name: &str): u16 {
+    let h = hashStrLower(name)
+    let staticId = lookupStaticAttrStrWithHash(name, h)
+    if !a.hasExactCustomAttr {
+        if staticId != ATTR_NONE { return staticId }
+        return findCustomLowerStrWithHash(&a.customAttrHt, &a.customAttrs, int(ATTR_CUSTOM), name, h)
+    }
+    let exactId = findCustomExactWithHash(&a.customAttrHt, &a.customAttrs, int(ATTR_CUSTOM), name, h)
+    if staticId != ATTR_NONE {
+        return if exactId != ATTR_NONE { u16(65535) } else { staticId }
+    }
+    let lowerId = findCustomLowerStrWithHash(&a.customAttrHt, &a.customAttrs, int(ATTR_CUSTOM), name, h)
+    if exactId != ATTR_NONE && lowerId != ATTR_NONE && exactId != lowerId { return u16(65535) }
+    return if exactId != ATTR_NONE { exactId } else { lowerId }
+}
+
+/// Zero-alloc read-only lowercase tag ID lookup (static or custom element like `todo-item`).
+/// Returns KIND_NONE if never interned in arena, u16(65535) if ambiguous exact-case SVG/MathML tag exists, else exact u16 tag ID.
+pub fn (a: &DomArena) resolveTagIdReadOnly(lowerName: &str): u16 {
+    let st = lookupStaticTagStr(lowerName)
+    if st != KIND_NONE { return if a.hasExactCustomTag { u16(65535) } else { st } }
+    let htLen = len(a.customTagHt)
+    if htLen == 0 { return KIND_NONE }
+    let mask = htLen - 1
+    var sl = int(hashStrLower(lowerName)) & mask
+    var found = KIND_NONE
+    while true {
+        let entry = a.customTagHt[sl]
+        if entry == u16(0) { break }
+        if strEqLowerLit(&a.customTags[int(entry) - 1], lowerName) {
+            if found != KIND_NONE { return u16(65535) }
+            found = u16(int(TAG_CUSTOM) + int(entry) - 1)
+        }
+        sl = (sl + 1) & mask
+    }
+    return found
 }
 
 pub fn (a: &DomArena) attrName(id: u16): str {
@@ -756,6 +959,153 @@ pub fn (a: &DomArena) appendSliceToStr(out: mut &str, s: StrSlice) {
     }
 }
 
+fn transformAsciiByteFast(b: byte, tt: byte): byte {
+    if tt == byte(1) && b >= 'a' && b <= 'z' { return byte(int(b) - 32) }
+    if tt == byte(2) && b >= 'A' && b <= 'Z' { return byte(int(b) + 32) }
+    return b
+}
+
+fn utf8ByteStep(b: byte): int {
+    if (b & byte(0xE0)) == byte(0xC0) { return 2 }
+    if (b & byte(0xF0)) == byte(0xE0) { return 3 }
+    if (b & byte(0xF8)) == byte(0xF0) { return 4 }
+    return 1
+}
+
+fn measureBytesAdv(bs: &[byte], startPos: int, endPos: int, adv128: &[float], nonAsciiPx: float, tt: byte): float {
+    var sumPx = 0.0f
+    var i = startPos
+    if tt == byte(0) {
+        while i < endPos {
+            let b = bs[i]
+            if b < byte(128) { sumPx += adv128[int(b)]; i += 1 }
+            else { sumPx += nonAsciiPx; i += utf8ByteStep(b) }
+        }
+    } else {
+        while i < endPos {
+            let b = bs[i]
+            if b < byte(128) { sumPx += adv128[int(transformAsciiByteFast(b, tt))]; i += 1 }
+            else { sumPx += nonAsciiPx; i += utf8ByteStep(b) }
+        }
+    }
+    return sumPx
+}
+
+fn measureCollapsedBytesAdv(bs: &[byte], off: int, n: int, adv128: &[float], nonAsciiPx: float, tt: byte): float {
+    let endPos = off + n
+    var i = off
+    while i < endPos && isAsciiWs(bs[i]) { i += 1 }
+    if i >= endPos { return 0.0f }
+    let spW = adv128[32]
+    var total = 0.0f
+    var firstWord = true
+    while i < endPos {
+        let ws = i
+        while i < endPos && !isAsciiWs(bs[i]) { i += 1 }
+        if i > ws {
+            if !firstWord { total += spW }
+            total += measureBytesAdv(bs, ws, i, adv128, nonAsciiPx, tt)
+            firstWord = false
+        }
+        while i < endPos && isAsciiWs(bs[i]) { i += 1 }
+    }
+    return total
+}
+
+fn measureMaxWordBytesAdv(bs: &[byte], off: int, n: int, adv128: &[float], nonAsciiPx: float, tt: byte): float {
+    let endPos = off + n
+    var i = off
+    var maxW = 0.0f
+    while i < endPos {
+        while i < endPos && isAsciiWs(bs[i]) { i += 1 }
+        let ws = i
+        while i < endPos && !isAsciiWs(bs[i]) { i += 1 }
+        if i > ws {
+            let ww = measureBytesAdv(bs, ws, i, adv128, nonAsciiPx, tt)
+            if ww > maxW { maxW = ww }
+        }
+    }
+    return maxW
+}
+
+pub fn (a: &DomArena) isSliceWsOnly(sl: StrSlice): bool {
+    let n = int(sl.len)
+    if n == 0 { return true }
+    let off = int(sl.off)
+    if sl.bufId == u16(0) {
+        for i in 0..n { if !isAsciiWs(a.mutPool[off + i]) { return false } }
+        return true
+    }
+    let si = int(sl.bufId) - 1
+    match &a.sources[si] {
+        SourceBuf.Bytes(bs) {
+            for i in 0..n { if !isAsciiWs(bs[off + i]) { return false } }
+            return true
+        }
+        SourceBuf.Ro(ro) {
+            for i in 0..n { if !isAsciiWs(ro.byteAt(off + i)) { return false } }
+            return true
+        }
+    }
+}
+
+pub fn (a: &DomArena) measureSliceAdv(sl: StrSlice, start: int, endIdx: int, adv128: &[float], nonAsciiPx: float, tt: byte): float {
+    if endIdx <= start { return 0.0f }
+    let base = int(sl.off)
+    if sl.bufId == u16(0) { return measureBytesAdv(&a.mutPool, base + start, base + endIdx, adv128, nonAsciiPx, tt) }
+    let si = int(sl.bufId) - 1
+    match &a.sources[si] {
+        SourceBuf.Bytes(bs) { return measureBytesAdv(bs, base + start, base + endIdx, adv128, nonAsciiPx, tt) }
+        SourceBuf.Ro(ro) {
+            var sumPx = 0.0f; var i = start
+            while i < endIdx {
+                let b = ro.byteAt(base + i)
+                if b < byte(128) {
+                    let tb = if tt != byte(0) { transformAsciiByteFast(b, tt) } else { b }
+                    sumPx += adv128[int(tb)]
+                    i += 1
+                } else {
+                    sumPx += nonAsciiPx
+                    i += utf8ByteStep(b)
+                }
+            }
+            return sumPx
+        }
+    }
+}
+
+pub fn (a: &DomArena) measureCollapsedSliceAdv(sl: StrSlice, adv128: &[float], nonAsciiPx: float, tt: byte): float {
+    let n = int(sl.len)
+    if n == 0 { return 0.0f }
+    let off = int(sl.off)
+    if sl.bufId == u16(0) { return measureCollapsedBytesAdv(&a.mutPool, off, n, adv128, nonAsciiPx, tt) }
+    let si = int(sl.bufId) - 1
+    match &a.sources[si] {
+        SourceBuf.Bytes(bs) { return measureCollapsedBytesAdv(bs, off, n, adv128, nonAsciiPx, tt) }
+        SourceBuf.Ro(ro) {
+            let tmp = ro.strSlice(off, n)
+            let bs = strToBytes(&tmp)
+            return measureCollapsedBytesAdv(&bs, 0, n, adv128, nonAsciiPx, tt)
+        }
+    }
+}
+
+pub fn (a: &DomArena) measureMaxWordSliceAdv(sl: StrSlice, adv128: &[float], nonAsciiPx: float, tt: byte): float {
+    let n = int(sl.len)
+    if n == 0 { return 0.0f }
+    let off = int(sl.off)
+    if sl.bufId == u16(0) { return measureMaxWordBytesAdv(&a.mutPool, off, n, adv128, nonAsciiPx, tt) }
+    let si = int(sl.bufId) - 1
+    match &a.sources[si] {
+        SourceBuf.Bytes(bs) { return measureMaxWordBytesAdv(bs, off, n, adv128, nonAsciiPx, tt) }
+        SourceBuf.Ro(ro) {
+            let tmp = ro.strSlice(off, n)
+            let bs = strToBytes(&tmp)
+            return measureMaxWordBytesAdv(&bs, 0, n, adv128, nonAsciiPx, tt)
+        }
+    }
+}
+
 // ---------------------------------------------------------------- Node allocation
 
 pub fn (a: mut &DomArena) allocNode(tagOrKind: u16, flags: u16, textOrAttr: u32): u32 {
@@ -778,8 +1128,9 @@ pub fn (a: mut &DomArena) allocNode(tagOrKind: u16, flags: u16, textOrAttr: u32)
 }
 
 pub fn (a: mut &DomArena) allocDocument(): u32 {
-    let id = a.allocNode(KIND_DOCUMENT, FLAG_DIRTY_STYLE | FLAG_DIRTY_LAYOUT, u32(0))
+    let id = a.allocNode(KIND_DOCUMENT, FLAG_DIRTY_STYLE | FLAG_DIRTY_LAYOUT | FLAG_DIRTY_BLOOM, u32(0))
     append(mut &a.docRoots, id)
+    a.styleInvalidFull = true
     return id
 }
 
@@ -788,7 +1139,7 @@ pub fn (a: &DomArena) shadowHostAt(i: int): u32 { return a.shadowRoots.keyAt(i) 
 pub fn (a: &DomArena) shadowRootAt(i: int): u32 { return a.shadowRoots.valAt(i) }
 
 pub fn (a: mut &DomArena) allocElement(tag: u16, extraFlags: u16): u32 {
-    return a.allocNode(tag, FLAG_DIRTY_STYLE | FLAG_DIRTY_LAYOUT | extraFlags, NONE_ATTR)
+    return a.allocNode(tag, FLAG_DIRTY_STYLE | FLAG_DIRTY_LAYOUT | FLAG_DIRTY_BLOOM | extraFlags, NONE_ATTR)
 }
 
 pub fn (a: mut &DomArena) allocText(slice: StrSlice): u32 {
@@ -850,6 +1201,9 @@ pub fn (a: mut &DomArena) cloneElement(srcId: u32): u32 {
     var k = len(attrsTmp) - 1
     while k >= 0 {
         a.addAttrFast(dstId, attrsTmp[k].nameId, attrsTmp[k].val)
+        if attrsTmp[k].nameId == ATTR_ID {
+            a.indexIdIfDoc(dstId, attrsTmp[k].val)
+        }
         k -= 1
     }
     return dstId
@@ -918,10 +1272,41 @@ pub fn (a: &DomArena) isInclusiveAncestor(ancestorId: u32, nodeId: u32): bool {
     return false
 }
 
+fn (a: mut &DomArena) recordDirtyChildParent(parentId: u32) {
+    if a.styleInvalidFull || parentId == NONE_NODE { return }
+    let pk = a.nodes[int(parentId)].tagOrKind
+    if a.nodes[int(parentId)].parent == NONE_NODE && pk != KIND_DOCUMENT && pk != KIND_SHADOW_ROOT { return }
+    let n = len(a.dirtyChildrenOf)
+    let checkStart = if n > 8 { n - 8 } else { 0 }
+    for i in checkStart..n { if a.dirtyChildrenOf[i] == parentId { return } }
+    if n >= 2048 { a.styleInvalidFull = true; return }
+    append(mut &a.dirtyChildrenOf, parentId)
+}
+
+fn (a: mut &DomArena) recordDirtySibAfter(nodeId: u32) {
+    if a.styleInvalidFull || nodeId == NONE_NODE { return }
+    if a.nodes[int(nodeId)].nextSibling == NONE_NODE { return }
+    let p = a.nodes[int(nodeId)].parent
+    if p == NONE_NODE { return }
+    let n = len(a.dirtySibAfter)
+    let checkStart = if n > 8 { n - 8 } else { 0 }
+    for i in checkStart..n { if a.dirtySibAfter[i] == nodeId { return } }
+    if n >= 2048 { a.styleInvalidFull = true; return }
+    append(mut &a.dirtySibAfter, nodeId)
+}
+
 pub fn (a: mut &DomArena) appendChild(parentId: u32, childId: u32) {
     if parentId == NONE_NODE || childId == NONE_NODE || a.isInclusiveAncestor(childId, parentId) { return }
-    if a.nodes[int(childId)].parent != NONE_NODE {
+    let oldParent = a.nodes[int(childId)].parent
+    if oldParent != NONE_NODE {
+        let oldNext = a.nodes[int(childId)].nextSibling
         a.detachNode(childId)
+        a.recordDirtyChildParent(oldParent)
+        a.markDirtyStyleSubtreeUp(oldParent, false)
+        if oldNext != NONE_NODE {
+            a.markDirtyStyleDesc(oldNext)
+            a.recordDirtySibAfter(oldNext)
+        }
     }
     let last = a.lastChild[int(parentId)]
     a.nodes[int(childId)].parent = parentId
@@ -937,7 +1322,15 @@ pub fn (a: mut &DomArena) appendChild(parentId: u32, childId: u32) {
     if a.nodes[int(childId)].treeScopeId != pScope {
         a.setSubtreeScope(childId, pScope)
     }
+    let ck = a.nodes[int(childId)].tagOrKind
+    let pk = a.nodes[int(parentId)].tagOrKind
+    if ck == TAG_STYLE || pk == TAG_STYLE || (a.nodes[int(parentId)].flags & FLAG_HAS_SHADOW) != u16(0) {
+        a.styleInvalidFull = true
+    }
+    a.nodes[int(childId)].flags |= (FLAG_DIRTY_STYLE | FLAG_DIRTY_STYLE_DESC | FLAG_DIRTY_BLOOM)
     a.nodes[int(parentId)].flags |= FLAG_DIRTY_LAYOUT
+    a.markDirtyStyleSubtreeUp(parentId, true)
+    a.recordDirtyChildParent(parentId)
 }
 
 pub fn (a: mut &DomArena) insertBefore(parentId: u32, newChildId: u32, refChildId: u32) {
@@ -948,8 +1341,16 @@ pub fn (a: mut &DomArena) insertBefore(parentId: u32, newChildId: u32, refChildI
     if parentId == NONE_NODE || newChildId == NONE_NODE || newChildId == refChildId { return }
     if a.isInclusiveAncestor(newChildId, parentId) { return }
     if a.nodes[int(refChildId)].parent != parentId { return }
-    if a.nodes[int(newChildId)].parent != NONE_NODE {
+    let oldParent = a.nodes[int(newChildId)].parent
+    if oldParent != NONE_NODE {
+        let oldNext = a.nodes[int(newChildId)].nextSibling
         a.detachNode(newChildId)
+        a.recordDirtyChildParent(oldParent)
+        a.markDirtyStyleSubtreeUp(oldParent, false)
+        if oldNext != NONE_NODE {
+            a.markDirtyStyleDesc(oldNext)
+            a.recordDirtySibAfter(oldNext)
+        }
     }
     let prev = a.nodes[int(refChildId)].prevSibling
     a.nodes[int(newChildId)].parent = parentId
@@ -965,14 +1366,35 @@ pub fn (a: mut &DomArena) insertBefore(parentId: u32, newChildId: u32, refChildI
     if a.nodes[int(newChildId)].treeScopeId != pScope {
         a.setSubtreeScope(newChildId, pScope)
     }
+    let ck = a.nodes[int(newChildId)].tagOrKind
+    let pk = a.nodes[int(parentId)].tagOrKind
+    if ck == TAG_STYLE || pk == TAG_STYLE || (a.nodes[int(parentId)].flags & FLAG_HAS_SHADOW) != u16(0) {
+        a.styleInvalidFull = true
+    }
+    a.nodes[int(newChildId)].flags |= (FLAG_DIRTY_STYLE | FLAG_DIRTY_STYLE_DESC | FLAG_DIRTY_BLOOM)
     a.nodes[int(parentId)].flags |= FLAG_DIRTY_LAYOUT
+    a.markDirtyStyleSubtreeUp(parentId, true)
+    a.recordDirtyChildParent(parentId)
+    a.recordDirtySibAfter(newChildId)
 }
 
 pub fn (a: mut &DomArena) removeChild(parentId: u32, childId: u32): bool {
     if parentId == NONE_NODE || childId == NONE_NODE { return false }
     if a.nodes[int(childId)].parent != parentId { return false }
+    let ck = a.nodes[int(childId)].tagOrKind
+    let pk = a.nodes[int(parentId)].tagOrKind
+    if ck == TAG_STYLE || pk == TAG_STYLE || (a.nodes[int(parentId)].flags & FLAG_HAS_SHADOW) != u16(0) {
+        a.styleInvalidFull = true
+    }
+    let nextSib = a.nodes[int(childId)].nextSibling
     a.detachNode(childId)
     a.nodes[int(parentId)].flags |= FLAG_DIRTY_LAYOUT
+    a.markDirtyStyleSubtreeUp(parentId, false)
+    a.recordDirtyChildParent(parentId)
+    if nextSib != NONE_NODE {
+        a.nodes[int(nextSib)].flags |= (FLAG_DIRTY_STYLE | FLAG_DIRTY_STYLE_DESC)
+        a.recordDirtySibAfter(nextSib)
+    }
     return true
 }
 
@@ -990,9 +1412,16 @@ pub fn (a: mut &DomArena) setTextContent(nodeId: u32, text: &str) {
             a.nodes[int(nodeId)].textOrAttr = newTid
         }
         a.nodes[int(nodeId)].flags |= (FLAG_IS_MUTATED_STR | FLAG_DIRTY_LAYOUT)
+        let par = a.nodes[int(nodeId)].parent
+        if par != NONE_NODE {
+            if a.nodes[int(par)].tagOrKind == TAG_STYLE { a.styleInvalidFull = true }
+            a.recordDirtyChildParent(par)
+            a.markDirtyStyleSubtreeUp(par, false)
+        }
         a.markDirtyLayout(nodeId)
         return
     }
+    if kind == TAG_STYLE { a.styleInvalidFull = true }
     // Clear existing children (preserving <template>'s inert KIND_DOC_FRAGMENT content)
     var ch = a.nodes[int(nodeId)].firstChild
     while ch != NONE_NODE {
@@ -1001,6 +1430,7 @@ pub fn (a: mut &DomArena) setTextContent(nodeId: u32, text: &str) {
             ch = next
             continue
         }
+        if a.nodes[int(ch)].tagOrKind == TAG_STYLE { a.styleInvalidFull = true }
         a.detachNode(ch)
         ch = next
     }
@@ -1008,6 +1438,8 @@ pub fn (a: mut &DomArena) setTextContent(nodeId: u32, text: &str) {
         let tn = a.allocText(slice)
         a.appendChild(nodeId, tn)
     }
+    a.recordDirtyChildParent(nodeId)
+    a.markDirtyStyleSubtreeUp(nodeId, false)
     a.markDirtyLayout(nodeId)
 }
 
@@ -1052,6 +1484,10 @@ pub fn (a: mut &DomArena) addAttrFast(nodeId: u32, nameId: u16, val: StrSlice) {
     let head = a.nodes[int(nodeId)].textOrAttr
     append(mut &a.attrs, DomAttr{nameId: nameId, flags: val.flags, nextAttr: head, val: val})
     a.nodes[int(nodeId)].textOrAttr = aid
+    if (a.nodes[int(nodeId)].flags & FLAG_DIRTY_BLOOM) == u16(0) {
+        a.nodes[int(nodeId)].flags |= (FLAG_DIRTY_STYLE | FLAG_DIRTY_STYLE_DESC | FLAG_DIRTY_BLOOM)
+        a.markDirtyStyleSubtreeUp(nodeId, true)
+    }
 }
 
 pub fn (a: &DomArena) getAttr(nodeId: u32, nameId: u16): Option[StrSlice] {
@@ -1068,29 +1504,30 @@ pub fn (a: &DomArena) getAttr(nodeId: u32, nameId: u16): Option[StrSlice] {
 
 pub fn (a: &DomArena) getAttrSliceByName(nodeId: u32, name: &str): Option[StrSlice] {
     if !a.isElement(nodeId) { return None }
-    // Check exact-case custom attribute first (handles adjusted SVG/MathML attrs like viewBox, definitionURL)
-    match a.customAttrMap.get(name) {
-        Some(exactId) {
+    if a.nodes[int(nodeId)].textOrAttr == NONE_ATTR { return None }
+    let h = hashStrLower(name)
+    // Check exact-case custom attribute first only when arena has exact-case SVG/MathML attrs
+    if a.hasExactCustomAttr {
+        let exactId = findCustomExactWithHash(&a.customAttrHt, &a.customAttrs, int(ATTR_CUSTOM), name, h)
+        if exactId != ATTR_NONE {
             match a.getAttr(nodeId, exactId) {
                 Some(v) { return Some(v) }
                 None { }
             }
         }
-        None { }
     }
-    let bs = strToBytes(name)
-    let staticId = lookupStaticAttr(&bs, 0, len(bs))
+    let staticId = lookupStaticAttrStrWithHash(name, h)
     if staticId != ATTR_NONE {
         match a.getAttr(nodeId, staticId) {
             Some(v) { return Some(v) }
             None { }
         }
     }
-    let lower = lowerBytesToStr(&bs, 0, len(bs))
-    match a.customAttrMap.get(&lower) {
-        Some(id) { return a.getAttr(nodeId, id) }
-        None { return None }
+    let customId = findCustomLowerStrWithHash(&a.customAttrHt, &a.customAttrs, int(ATTR_CUSTOM), name, h)
+    if customId != ATTR_NONE {
+        return a.getAttr(nodeId, customId)
     }
+    return None
 }
 
 pub fn (a: &DomArena) getViewBoxSlice(nodeId: u32): Option[StrSlice] {
@@ -1098,21 +1535,18 @@ pub fn (a: &DomArena) getViewBoxSlice(nodeId: u32): Option[StrSlice] {
         Some(v) { return Some(v) }
         None { }
     }
-    match a.customAttrMap.get("viewBox") {
-        Some(id) { return a.getAttr(nodeId, id) }
-        None { return None }
+    if a.hasExactCustomAttr {
+        let id = findCustomExactWithHash(&a.customAttrHt, &a.customAttrs, int(ATTR_CUSTOM), "viewBox", hashStrLower("viewBox"))
+        if id != ATTR_NONE { return a.getAttr(nodeId, id) }
     }
+    return None
 }
 
 pub fn (a: mut &DomArena) resolveAttrIdForNode(nodeId: u32, name: &str): u16 {
-    if a.isElement(nodeId) {
+    if a.hasExactCustomAttr && a.isElement(nodeId) {
         let isForeign = (a.nodes[int(nodeId)].flags & (FLAG_SVG_NS | FLAG_MATHML_NS)) != u16(0)
-        match a.customAttrMap.get(name) {
-            Some(exactId) {
-                if isForeign || a.getAttr(nodeId, exactId).isSome() { return exactId }
-            }
-            None { }
-        }
+        let exactId = findCustomExactWithHash(&a.customAttrHt, &a.customAttrs, int(ATTR_CUSTOM), name, hashStrLower(name))
+        if exactId != ATTR_NONE && (isForeign || a.getAttr(nodeId, exactId).isSome()) { return exactId }
     }
     return a.internAttr(name)
 }
@@ -1127,16 +1561,18 @@ pub fn (a: &DomArena) getAttrByName(nodeId: u32, name: &str): Option[str] {
 pub fn (a: mut &DomArena) indexIdIfDoc(nodeId: u32, val: StrSlice) {
     if a.nodes[int(nodeId)].treeScopeId != u16(0) || val.len == u32(0) { return }
     let s = a.sliceToStr(val)
-    if !a.idMap.has(&s) {
-        a.idMap.put(s, nodeId)
+    match a.idMap.get(&s) {
+        Some(ex) { if ex != nodeId { a.idHasDupes = true } }
+        None { a.idMap.put(s, nodeId) }
     }
 }
 
 pub fn (a: mut &DomArena) indexIdFromBytes(nodeId: u32, bs: &[byte], off: int, n: int) {
     if a.nodes[int(nodeId)].treeScopeId != u16(0) || n <= 0 { return }
     let s = strFromBytes(&bs[off..off + n])
-    if !a.idMap.has(&s) {
-        a.idMap.put(s, nodeId)
+    match a.idMap.get(&s) {
+        Some(ex) { if ex != nodeId { a.idHasDupes = true } }
+        None { a.idMap.put(s, nodeId) }
     }
 }
 
@@ -1160,8 +1596,31 @@ pub fn (a: mut &DomArena) setAttr(nodeId: u32, nameId: u16, val: StrSlice) {
         a.nodes[int(nodeId)].flags |= FLAG_IS_MUTATED_STR
     }
     if nameId == ATTR_ID && a.nodes[int(nodeId)].treeScopeId == u16(0) && val.len > u32(0) {
-        a.idMap.put(a.sliceToStr(val), nodeId)
+        let idS = a.sliceToStr(val)
+        match a.idMap.get(&idS) {
+            Some(ex) { if ex != nodeId { a.idHasDupes = true } }
+            None { }
+        }
+        a.idMap.put(idS, nodeId)
     }
+    if nameId == ATTR_ID || nameId == ATTR_CLASS {
+        a.nodes[int(nodeId)].bloom64 = u64(0)
+        a.nodes[int(nodeId)].flags |= (FLAG_DIRTY_STYLE | FLAG_DIRTY_STYLE_DESC | FLAG_DIRTY_BLOOM)
+        a.markDirtyStyleSubtreeUp(nodeId, true)
+    } else if nameId == ATTR_STYLE && found {
+        a.nodes[int(nodeId)].flags |= FLAG_DIRTY_STYLE
+        a.markDirtyStyleSubtreeUp(nodeId, false)
+    } else {
+        a.nodes[int(nodeId)].flags |= (FLAG_DIRTY_STYLE | FLAG_DIRTY_STYLE_DESC)
+        a.markDirtyStyleSubtreeUp(nodeId, false)
+    }
+    if nameId == ATTR_DIR || nameId == ATTR_SLOT || nameId == ATTR_NAME {
+        if nameId == ATTR_DIR { a.styleInvalidFull = true }
+        else if a.nodes[int(nodeId)].tagOrKind == TAG_SLOT || (a.nodes[int(nodeId)].parent != NONE_NODE && (a.nodes[int(a.nodes[int(nodeId)].parent)].flags & FLAG_HAS_SHADOW) != u16(0)) {
+            a.styleInvalidFull = true
+        }
+    }
+    a.recordDirtySibAfter(nodeId)
     a.markDirtyStyle(nodeId)
 }
 
@@ -1183,6 +1642,17 @@ pub fn (a: mut &DomArena) removeAttr(nodeId: u32, nameId: u16): bool {
             } else {
                 a.attrs[int(prev)].nextAttr = next
             }
+            if nameId == ATTR_ID { a.idHasDupes = true }
+            if nameId == ATTR_ID || nameId == ATTR_CLASS {
+                a.nodes[int(nodeId)].bloom64 = u64(0)
+                a.nodes[int(nodeId)].flags |= (FLAG_DIRTY_STYLE | FLAG_DIRTY_STYLE_DESC | FLAG_DIRTY_BLOOM)
+                a.markDirtyStyleSubtreeUp(nodeId, true)
+            } else {
+                a.nodes[int(nodeId)].flags |= (FLAG_DIRTY_STYLE | FLAG_DIRTY_STYLE_DESC)
+                a.markDirtyStyleSubtreeUp(nodeId, false)
+            }
+            if nameId == ATTR_DIR { a.styleInvalidFull = true }
+            a.recordDirtySibAfter(nodeId)
             a.markDirtyStyle(nodeId)
             return true
         }
@@ -1200,23 +1670,17 @@ fn isAsciiWs(b: byte): bool {
     return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == byte(0x0c)
 }
 
-pub fn (a: &DomArena) hasClass(nodeId: u32, cls: &str): bool {
-    let clen = len(cls)
-    if clen == 0 { return false }
-    let sl = match a.getAttr(nodeId, ATTR_CLASS) {
-        Some(v) { v }
-        None { return false }
-    }
-    let n = int(sl.len)
+fn hasClassInBytes(bs: &[byte], off: int, n: int, cls: &str, clen: int): bool {
+    let c0 = strByte(cls, 0)
     var i = 0
     while i < n {
-        while i < n && isAsciiWs(a.sliceByteAt(sl, i)) { i += 1 }
+        while i < n && isAsciiWs(bs[off + i]) { i += 1 }
         let start = i
-        while i < n && !isAsciiWs(a.sliceByteAt(sl, i)) { i += 1 }
-        if i - start == clen {
+        while i < n && !isAsciiWs(bs[off + i]) { i += 1 }
+        if i - start == clen && bs[off + start] == c0 {
             var matched = true
-            for k in 0..clen {
-                if a.sliceByteAt(sl, start + k) != strByte(cls, k) {
+            for k in 1..clen {
+                if bs[off + start + k] != strByte(cls, k) {
                     matched = false
                     break
                 }
@@ -1225,6 +1689,45 @@ pub fn (a: &DomArena) hasClass(nodeId: u32, cls: &str): bool {
         }
     }
     return false
+}
+
+pub fn (a: &DomArena) hasClass(nodeId: u32, cls: &str): bool {
+    let clen = len(cls)
+    if clen == 0 { return false }
+    let sl = match a.getAttr(nodeId, ATTR_CLASS) {
+        Some(v) { v }
+        None { return false }
+    }
+    let n = int(sl.len)
+    if n < clen { return false }
+    let off = int(sl.off)
+    if sl.bufId == u16(0) {
+        return hasClassInBytes(&a.mutPool, off, n, cls, clen)
+    }
+    let si = int(sl.bufId) - 1
+    match &a.sources[si] {
+        SourceBuf.Bytes(bs) { return hasClassInBytes(bs, off, n, cls, clen) }
+        SourceBuf.Ro(ro) {
+            let c0 = strByte(cls, 0)
+            var i = 0
+            while i < n {
+                while i < n && isAsciiWs(ro.byteAt(off + i)) { i += 1 }
+                let start = i
+                while i < n && !isAsciiWs(ro.byteAt(off + i)) { i += 1 }
+                if i - start == clen && ro.byteAt(off + start) == c0 {
+                    var matched = true
+                    for k in 1..clen {
+                        if ro.byteAt(off + start + k) != strByte(cls, k) {
+                            matched = false
+                            break
+                        }
+                    }
+                    if matched { return true }
+                }
+            }
+            return false
+        }
+    }
 }
 
 // ---------------------------------------------------------------- Shadow DOM v1 & queries
@@ -1363,6 +1866,9 @@ pub fn (a: mut &DomArena) attachShadow(hostId: u32, open: bool): u32 {
         a.nodes[int(hostId)].flags |= FLAG_SHADOW_OPEN
     }
     a.shadowRoots.put(hostId, srId)
+    a.shadowChanged = true
+    a.nodes[int(hostId)].flags |= (FLAG_DIRTY_STYLE | FLAG_DIRTY_STYLE_DESC | FLAG_DIRTY_STYLE_SUBTREE)
+    a.markDirtyStyleSubtreeUp(a.nodes[int(hostId)].parent, false)
     return srId
 }
 
@@ -1410,7 +1916,43 @@ pub fn (a: &DomArena) queryByIdInScope(scopeId: u16, id: &str): u32 {
     return NONE_NODE
 }
 
+/// Fast O(1) lookup via idMap only (no linear fallback scan); valid only when `!a.idHasDupes`.
+pub fn (a: &DomArena) queryByIdFastDoc(id: &str): u32 {
+    if len(id) == 0 { return NONE_NODE }
+    match a.idMap.get(id) {
+        Some(idx) {
+            if idx != NONE_NODE && int(idx) < len(a.nodes) && a.nodes[int(idx)].treeScopeId == u16(0) {
+                match a.idSlice(idx) {
+                    Some(sl) { if a.sliceEqStr(sl, id) { return idx } }
+                    None { }
+                }
+            }
+        }
+        None { }
+    }
+    return NONE_NODE
+}
+
 // ---------------------------------------------------------------- Dirty tracking & memory accounting
+
+pub fn (a: mut &DomArena) markDirtyStyleSubtreeUp(nodeId: u32, dirtyBloom: bool) {
+    let addFlags = if dirtyBloom { FLAG_DIRTY_STYLE_SUBTREE | FLAG_DIRTY_BLOOM } else { FLAG_DIRTY_STYLE_SUBTREE }
+    var cur = nodeId
+    while cur != NONE_NODE {
+        let fl = a.nodes[int(cur)].flags
+        if (fl & addFlags) == addFlags { break }
+        a.nodes[int(cur)].flags = fl | addFlags
+        cur = a.nodes[int(cur)].parent
+    }
+}
+
+pub fn (a: mut &DomArena) markDirtyStyleDesc(nodeId: u32) {
+    if nodeId == NONE_NODE || int(nodeId) >= len(a.nodes) { return }
+    a.nodes[int(nodeId)].flags |= (FLAG_DIRTY_STYLE | FLAG_DIRTY_STYLE_DESC | FLAG_DIRTY_LAYOUT)
+    a.dirtyGen = a.dirtyGen +% u32(1)
+    a.markDirtyStyleSubtreeUp(a.nodes[int(nodeId)].parent, false)
+    a.recordDirtySibAfter(nodeId)
+}
 
 pub fn (a: mut &DomArena) markDirtyStyle(nodeId: u32) {
     if nodeId == NONE_NODE || int(nodeId) >= len(a.nodes) { return }
@@ -1418,8 +1960,9 @@ pub fn (a: mut &DomArena) markDirtyStyle(nodeId: u32) {
     a.dirtyGen = a.dirtyGen +% u32(1)
     var cur = a.nodes[int(nodeId)].parent
     while cur != NONE_NODE {
-        if (a.nodes[int(cur)].flags & FLAG_DIRTY_LAYOUT) != u16(0) { break }
-        a.nodes[int(cur)].flags |= FLAG_DIRTY_LAYOUT
+        let fl = a.nodes[int(cur)].flags
+        if (fl & (FLAG_DIRTY_LAYOUT | FLAG_DIRTY_STYLE_SUBTREE)) == (FLAG_DIRTY_LAYOUT | FLAG_DIRTY_STYLE_SUBTREE) { break }
+        a.nodes[int(cur)].flags = fl | FLAG_DIRTY_LAYOUT | FLAG_DIRTY_STYLE_SUBTREE
         cur = a.nodes[int(cur)].parent
     }
 }
@@ -1597,30 +2140,56 @@ pub fn (a: &DomArena) selfBloom(nodeId: u32): u64 {
     return mask
 }
 
-/// Computes node.bloom64 = parent.bloom64 | selfBloom(node) in one linear preorder pass.
+/// Computes node.bloom64 = parent.bloom64 | selfBloom(node) in one incremental preorder pass.
+/// Clean subtrees without FLAG_DIRTY_BLOOM whose parent bloom did not change are skipped in O(1)!
 pub fn (a: mut &DomArena) propagateBloom(rootId: u32) {
     if rootId == NONE_NODE || int(rootId) >= len(a.nodes) { return }
+    let rootFl = a.nodes[int(rootId)].flags
+    let rootTk = a.nodes[int(rootId)].tagOrKind
+    let rootClean = (rootFl & FLAG_DIRTY_BLOOM) == u16(0) && (rootTk < TAG_FIRST || a.nodes[int(rootId)].bloom64 != u64(0))
+    if rootClean { return }
+
     let rootParent = a.nodes[int(rootId)].parent
-    let initParentBloom = if rootParent != NONE_NODE && a.nodes[int(rootId)].tagOrKind != KIND_SHADOW_ROOT {
+    let initParentBloom = if rootParent != NONE_NODE && rootTk != KIND_SHADOW_ROOT {
         a.nodes[int(rootParent)].bloom64
     } else {
         u64(0)
     }
-    a.nodes[int(rootId)].bloom64 = initParentBloom | a.selfBloom(rootId)
+    let oldRootBloom = a.nodes[int(rootId)].bloom64
+    let newRootBloom = if rootTk >= TAG_FIRST { initParentBloom | a.selfBloom(rootId) } else { u64(0) }
+    a.nodes[int(rootId)].bloom64 = newRootBloom
+    a.nodes[int(rootId)].flags = rootFl & (~FLAG_DIRTY_BLOOM)
+    let rootChanged = rootTk >= TAG_FIRST && newRootBloom != oldRootBloom
 
     var cur = a.nodes[int(rootId)].firstChild
+    var forceSubtreeRoot = if rootChanged { rootId } else { NONE_NODE }
     while cur != NONE_NODE {
         let tk = a.nodes[int(cur)].tagOrKind
+        let fl = a.nodes[int(cur)].flags
+        var descend = false
         if tk >= TAG_FIRST {
-            let pBloom = a.nodes[int(a.nodes[int(cur)].parent)].bloom64
-            a.nodes[int(cur)].bloom64 = pBloom | a.selfBloom(cur)
-            let fc = a.nodes[int(cur)].firstChild
-            if fc != NONE_NODE {
-                cur = fc
-                continue
+            let needsWork = forceSubtreeRoot != NONE_NODE || (fl & FLAG_DIRTY_BLOOM) != u16(0) || a.nodes[int(cur)].bloom64 == u64(0)
+            if needsWork {
+                let pId = a.nodes[int(cur)].parent
+                let pBloom = if pId != NONE_NODE && a.nodes[int(pId)].tagOrKind != KIND_SHADOW_ROOT { a.nodes[int(pId)].bloom64 } else { u64(0) }
+                let oldB = a.nodes[int(cur)].bloom64
+                let newB = pBloom | a.selfBloom(cur)
+                a.nodes[int(cur)].bloom64 = newB
+                a.nodes[int(cur)].flags = fl & (~FLAG_DIRTY_BLOOM)
+                if forceSubtreeRoot == NONE_NODE && newB != oldB {
+                    forceSubtreeRoot = cur
+                }
+                descend = true
             }
         } else if tk == KIND_DOCUMENT || tk == KIND_SHADOW_ROOT {
-            a.nodes[int(cur)].bloom64 = u64(0)
+            let needsWork = forceSubtreeRoot != NONE_NODE || (fl & FLAG_DIRTY_BLOOM) != u16(0)
+            if needsWork {
+                a.nodes[int(cur)].bloom64 = u64(0)
+                a.nodes[int(cur)].flags = fl & (~FLAG_DIRTY_BLOOM)
+                descend = true
+            }
+        }
+        if descend {
             let fc = a.nodes[int(cur)].firstChild
             if fc != NONE_NODE {
                 cur = fc
@@ -1628,6 +2197,7 @@ pub fn (a: mut &DomArena) propagateBloom(rootId: u32) {
             }
         }
         while cur != rootId {
+            if cur == forceSubtreeRoot { forceSubtreeRoot = NONE_NODE }
             let ns = a.nodes[int(cur)].nextSibling
             if ns != NONE_NODE {
                 cur = ns
@@ -1837,6 +2407,7 @@ pub fn (a: mut &DomArena) setControlChecked(nodeId: u32, checked: bool): u32 {
                                 if a.isControlChecked(cur) { prevCheckedId = cur }
                                 a.nodes[int(cur)].flags |= FLAG_CHECKED_DIRTY
                                 a.nodes[int(cur)].flags &= ~FLAG_CHECKED_VAL
+                                a.markDirtyStyleDesc(cur)
                             }
                         }
                         None {}
@@ -1846,7 +2417,7 @@ pub fn (a: mut &DomArena) setControlChecked(nodeId: u32, checked: bool): u32 {
             }
         }
     }
-    a.dirtyGen += u32(1)
+    a.markDirtyStyleDesc(nodeId)
     return prevCheckedId
 }
 
