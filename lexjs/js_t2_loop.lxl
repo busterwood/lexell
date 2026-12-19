@@ -145,6 +145,44 @@ const MATH_MIN: int   = 5
 const MATH_MAX: int   = 6
 const MATH_IMUL: int  = 7
 
+// Wave 46B: 4-Wide AVX2 + FMA3 Straight-Line Vectorizer IR
+const VB_XMM: byte       = 1 // broadcast scalar XMM(srcVal)
+const VB_I32_REG: byte   = 2 // cvtsi2sd GPR(srcVal) then broadcast
+const VB_F64_BITS: byte  = 3 // broadcast constant u64 raw bits
+
+const VOP_LOAD_F64: byte = 1 // dst = load4(ai=s1, iv=s2, off=s3) + f64/TAG_INT(0) check if dense
+const VOP_LOAD_RAW: byte = 2 // dst = load4(ai=s1, iv=s2, off=s3) + raw-primitive check if dense
+const VOP_ADD: byte      = 3 // dst = s1 + s2
+const VOP_SUB: byte      = 4 // dst = s1 - s2
+const VOP_MUL: byte      = 5 // dst = s1 * s2
+const VOP_FMA: byte      = 6 // dst = s1 * s2 + s3
+const VOP_NEG: byte      = 7 // dst = s1 ^ s2 (signMask)
+
+type VecBcast = value record {
+    kind: byte
+    dstYmm: int
+    srcVal: int
+    bits: u64
+}
+
+type VecOp = value record {
+    op: byte
+    dst: int
+    s1: int
+    s2: int
+    s3: int
+    lp: int
+}
+
+type VecStore = value record {
+    ai: int
+    iv: int
+    off: int
+    srcYmm: int
+    needNanCheck: bool
+    lp: int
+}
+
 pub type T2ColdLink = value record {
     pub hotPatchAt: int
     pub coldTarget: int
@@ -233,6 +271,28 @@ pub type T2LoopPlan = record {
     pub usesR13Scratch: bool
     pub isIntTarget: []bool    // internal targets inside [0..flatLen-1]
     pub targetNeedsBoxAcc: []bool
+    // Wave 46A: Forward Fact pass (trip count, Unit IVs, BCE, overflow-free INC_R, dense-only arrays)
+    pub hasTripFact: bool
+    pub tripIsBottom: bool
+    pub tripIsLe: bool
+    pub tripIvVreg: int
+    pub tripBoundKind: byte    // 1 = vreg, 2 = HoistInv, 3 = imm32
+    pub tripBoundVal: int
+    pub unitIvVregs: []int
+    pub noOvInc: []bool
+    pub pcBceSafe: []bool
+    pub bceArrIdx: []int
+    pub bceIvVreg: []int
+    pub bceMinOff: []int
+    pub bceMaxOff: []int
+    pub arrDenseOnly: []bool
+    // Wave 46B: 4-Wide AVX2 + FMA3 Vector Loop Plan
+    pub hasVec4: bool
+    pub vecRawMaskYmm: int
+    pub vecRawLimitYmm: int
+    pub vecBcasts: []VecBcast
+    pub vecOps: []VecOp
+    pub vecStores: []VecStore
 }
 
 pub type T2EmitOut = record {
@@ -883,9 +943,10 @@ pub fn findTier2Loops(
                         if pl.vk[rr] == VK_F64 && pl.physReg[rr] >= 0 { nF += 1 }
                     }
                     for ai in 0..len(pl.arrs) { if pl.arrs[ai].bufReg >= 0 { nPin += 1 } }
+                    let vecTag = if pl.hasVec4 { " vec4=1(ops=" + intToStr(len(pl.vecOps)) + ",st=" + intToStr(len(pl.vecStores)) + ")" } else { "" }
                     println("  [T2-OK]   " + f.name + " [" + intToStr(startPc) + ".." + intToStr(endPc) +
                             "] arrs=" + intToStr(len(pl.arrs)) + "(pin=" + intToStr(nPin) + ") invs=" + intToStr(len(pl.invs)) +
-                            " i32=" + intToStr(nI) + " f64=" + intToStr(nF))
+                            " i32=" + intToStr(nI) + " f64=" + intToStr(nF) + vecTag)
                 }
                 for pc in startPc..(endPc + 1) { covered[pc] = true }
                 append(mut &plans, pl)
@@ -2004,6 +2065,608 @@ fn analyzeLoop(
                     (opc >= 0 && js_bc.isFloatPc(srcFn, opc))
         if pcWantsFloatOut[lp] || isFpc { pcIsFloat[lp] = true }
     }
+
+    // ---- Wave 46A: Preheader Dense-Array Kind Hoisting + Forward Fact Pass (BCE + INC_R Overflow) ----
+    var arrDenseOnly = array(len(arrs), false)
+    if len(vm.h.arrayBufs) == 0 {
+        for ai in 0..len(arrs) {
+            if arrs[ai].knownTaKind < 0 { arrDenseOnly[ai] = true }
+        }
+    }
+
+    var hasTripFact = false
+    var tripIsBottom = false
+    var tripIsLe = false
+    var tripIvVreg = -1
+    var tripBoundKind = byte(0)
+    var tripBoundVal = 0
+    var unitIvVregs: []int = []
+    var noOvInc = array(flatLen, false)
+    var pcBceSafe = array(flatLen, false)
+    var bceArrIdx: []int = []
+    var bceIvVreg: []int = []
+    var bceMinOff: []int = []
+    var bceMaxOff: []int = []
+
+    var singleBack = true
+    var backLp = -1
+    for lp in 0..flatLen {
+        let ft = fl.flatJmpTgt[lp]
+        if ft >= 0 && ft <= lp {
+            if ft == 0 && backLp < 0 { backLp = lp }
+            else { singleBack = false; break }
+        }
+    }
+
+    var headerLp0 = -1
+    var headerExitLp = -1
+    if singleBack && backLp >= 0 {
+        // Case B: bottom-tested fused `OP_INC_LT_LOOP iv, bound`
+        if !skipPc[backLp] && fl.guardKind[backLp] == GK_NONE && fl.ops[backLp] == js_bc.OP_INC_LT_LOOP {
+            let iv = fl.decA[backLp]
+            let br = fl.decB[backLp]
+            if iv >= 0 && br >= 0 && vk[iv] == VK_I32 && physReg[iv] >= 0 &&
+               !isWritten[br] && vk[br] == VK_I32 && physReg[br] >= 0 {
+                tripIvVreg = iv
+                tripBoundKind = byte(1)
+                tripBoundVal = br
+                tripIsLe = false
+                tripIsBottom = true
+                hasTripFact = true
+            }
+        }
+        // Case T: top-tested `lp0 (bound/iv); lp1 (OP_JMP_LT_R / OP_JMP_LE_R / OP_JMP_LT_SMI -> exit)`
+        if !hasTripFact {
+            var lp0 = 0
+            while lp0 < flatLen && (skipPc[lp0] || fl.guardKind[lp0] != GK_NONE) { lp0 += 1 }
+            var lp1 = lp0 + 1
+            while lp1 < flatLen && (skipPc[lp1] || fl.guardKind[lp1] != GK_NONE) { lp1 += 1 }
+            if lp0 < flatLen && lp1 < flatLen && !isIntTarget[lp1] && fl.flatJmpTgt[lp1] == -2 {
+                let op1 = fl.ops[lp1]
+                if op1 == js_bc.OP_JMP_LT_R || op1 == js_bc.OP_JMP_LE_R {
+                    let iv = fl.decA[lp1]
+                    if iv >= 0 && vk[iv] == VK_I32 && physReg[iv] >= 0 {
+                        if pcInvIdx[lp0] >= 0 && invs[pcInvIdx[lp0]].vk == VK_I32 && invs[pcInvIdx[lp0]].physReg >= 0 {
+                            tripIvVreg = iv; tripBoundKind = byte(2); tripBoundVal = pcInvIdx[lp0]
+                            tripIsLe = (op1 == js_bc.OP_JMP_LE_R); headerLp0 = lp0; headerExitLp = lp1; hasTripFact = true
+                        } else if fl.ops[lp0] == js_bc.OP_LDAR {
+                            let br = fl.decA[lp0]
+                            if br >= 0 && !isWritten[br] && vk[br] == VK_I32 && physReg[br] >= 0 {
+                                tripIvVreg = iv; tripBoundKind = byte(1); tripBoundVal = br
+                                tripIsLe = (op1 == js_bc.OP_JMP_LE_R); headerLp0 = lp0; headerExitLp = lp1; hasTripFact = true
+                            }
+                        } else if fl.ops[lp0] == js_bc.OP_LDA_SMI {
+                            tripIvVreg = iv; tripBoundKind = byte(3); tripBoundVal = fl.decSbx[lp0]
+                            tripIsLe = (op1 == js_bc.OP_JMP_LE_R); headerLp0 = lp0; headerExitLp = lp1; hasTripFact = true
+                        }
+                    }
+                } else if op1 == js_bc.OP_JMP_LT_SMI {
+                    if fl.ops[lp0] == js_bc.OP_LDAR && pcInvIdx[lp0] < 0 {
+                        let iv = fl.decA[lp0]
+                        if iv >= 0 && vk[iv] == VK_I32 && physReg[iv] >= 0 {
+                            tripIvVreg = iv; tripBoundKind = byte(3); tripBoundVal = fl.decA[lp1]
+                            tripIsLe = false; headerLp0 = lp0; headerExitLp = lp1; hasTripFact = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if hasTripFact {
+        var totWrites = array(numVregs, 0)
+        var incPcOf = array(numVregs, -1)
+        for lp in 0..flatLen {
+            if fl.guardKind[lp] != GK_NONE { continue }
+            let op = fl.ops[lp]
+            let a = fl.decA[lp]
+            if op == js_bc.OP_STAR || op == js_bc.OP_MOV || op == js_bc.OP_DEC_R {
+                if a >= 0 && a < numVregs { totWrites[a] += 1 }
+            } else if op == js_bc.OP_INC_R || op == js_bc.OP_INC_LT_LOOP {
+                if a >= 0 && a < numVregs {
+                    totWrites[a] += 1
+                    if !skipPc[lp] { incPcOf[a] = lp }
+                }
+            }
+        }
+        var isUnitIv = array(numVregs, false)
+        for u in 0..numVregs {
+            if vk[u] != VK_I32 || physReg[u] < 0 { continue }
+            let ilp = incPcOf[u]
+            if totWrites[u] != 1 || ilp < 0 { continue }
+            if !tripIsBottom && ilp <= headerExitLp { continue }
+            // Verify no internal forward jump skips over `ilp`
+            var skippedByBranch = false
+            for j in 0..flatLen {
+                let ft = fl.flatJmpTgt[j]
+                if ft > j && j < ilp && ft > ilp { skippedByBranch = true; break }
+            }
+            if !skippedByBranch {
+                isUnitIv[u] = true
+                append(mut &unitIvVregs, u)
+                noOvInc[ilp] = true
+            }
+        }
+        if !isUnitIv[tripIvVreg] {
+            hasTripFact = false
+            unitIvVregs = []
+            noOvInc = array(flatLen, false)
+        } else {
+            // Forward affine Fact pass: track (factIv, factOff) relative to iteration-start Unit IVs!
+            var factIv = array(numVregs, -1)
+            var factOff = array(numVregs, 0)
+            for u in 0..numVregs {
+                if isUnitIv[u] { factIv[u] = u; factOff[u] = 0 }
+            }
+            var accIv = -1
+            var accOff = 0
+            for lp in 0..flatLen {
+                if isIntTarget[lp] && lp > 0 {
+                    accIv = -1; accOff = 0
+                    for r in 0..numVregs {
+                        if isUnitIv[r] {
+                            factIv[r] = r
+                            factOff[r] = if lp > incPcOf[r] { 1 } else { 0 }
+                        } else {
+                            factIv[r] = -1; factOff[r] = 0
+                        }
+                    }
+                }
+                if skipPc[lp] || fl.guardKind[lp] != GK_NONE { continue }
+                let op = fl.ops[lp]
+                let a = fl.decA[lp]
+                let b = fl.decB[lp]
+                let sbx = fl.decSbx[lp]
+                if op == js_bc.OP_LDAR {
+                    accIv = factIv[a]; accOff = factOff[a]
+                } else if op == js_bc.OP_STAR {
+                    if !isUnitIv[a] { factIv[a] = accIv; factOff[a] = accOff }
+                } else if op == js_bc.OP_MOV {
+                    if !isUnitIv[a] { factIv[a] = factIv[b]; factOff[a] = factOff[b] }
+                } else if op == js_bc.OP_INC_R {
+                    if isUnitIv[a] {
+                        factOff[a] += 1
+                        accIv = a; accOff = factOff[a]
+                    } else {
+                        factIv[a] = -1; accIv = -1
+                    }
+                } else if op == js_bc.OP_DEC_R {
+                    factIv[a] = -1; accIv = -1
+                } else if op == js_bc.OP_ADD_SMI {
+                    if accIv >= 0 && accOff + sbx >= -1024 && accOff + sbx <= 1024 { accOff += sbx }
+                    else { accIv = -1 }
+                } else if op == js_bc.OP_SUB_SMI {
+                    if accIv >= 0 && accOff - sbx >= -1024 && accOff - sbx <= 1024 { accOff -= sbx }
+                    else { accIv = -1 }
+                } else if op == js_bc.OP_LD_ELEM {
+                    let ai = pcArrIdx[lp]
+                    if ai >= 0 && accIv >= 0 {
+                        pcBceSafe[lp] = true
+                        var found = -1
+                        for bi in 0..len(bceArrIdx) {
+                            if bceArrIdx[bi] == ai && bceIvVreg[bi] == accIv { found = bi; break }
+                        }
+                        if found >= 0 {
+                            if accOff < bceMinOff[found] { bceMinOff[found] = accOff }
+                            if accOff > bceMaxOff[found] { bceMaxOff[found] = accOff }
+                        } else {
+                            append(mut &bceArrIdx, ai); append(mut &bceIvVreg, accIv)
+                            append(mut &bceMinOff, accOff); append(mut &bceMaxOff, accOff)
+                        }
+                    }
+                    accIv = -1
+                } else if op == js_bc.OP_ST_ELEM {
+                    let ai = pcArrIdx[lp]
+                    if ai >= 0 && b >= 0 && factIv[b] >= 0 && vk[b] != VK_F64 {
+                        pcBceSafe[lp] = true
+                        let iv = factIv[b]; let off = factOff[b]
+                        var found = -1
+                        for bi in 0..len(bceArrIdx) {
+                            if bceArrIdx[bi] == ai && bceIvVreg[bi] == iv { found = bi; break }
+                        }
+                        if found >= 0 {
+                            if off < bceMinOff[found] { bceMinOff[found] = off }
+                            if off > bceMaxOff[found] { bceMaxOff[found] = off }
+                        } else {
+                            append(mut &bceArrIdx, ai); append(mut &bceIvVreg, iv)
+                            append(mut &bceMinOff, off); append(mut &bceMaxOff, off)
+                        }
+                    }
+                } else if op == js_bc.OP_NOP {
+                } else {
+                    accIv = -1
+                }
+            }
+        }
+    }
+
+    // ---- Wave 46B: 4-Wide AVX2 + FMA3 Straight-Line Vectorizer (`lvec.lxl` style) ----
+    var hasVec4 = false
+    var vecRawMaskYmm = -1
+    var vecRawLimitYmm = -1
+    var vecBcasts: []VecBcast = []
+    var vecOps: []VecOp = []
+    var vecStores: []VecStore = []
+
+    if hasTripFact && len(arrs) > 0 && len(unitIvVregs) > 0 &&
+       !hasGlobalStore && !needsMathGuard && len(fl.guardGlobalSlots) == 0 && nextXmm <= 13 {
+        var vecOk = true
+        for lp in 1..flatLen {
+            if isIntTarget[lp] { vecOk = false; break }
+        }
+        var hasArith = false
+        var anyF64Ta = false
+        var anyDense = false
+        var storeCount = 0
+        var lastReadLp = array(numVregs, -1)
+        var writtenYet = array(numVregs, false)
+        var readBeforeWrite = array(numVregs, false)
+        var isUnitIvV = array(numVregs, false)
+        for ui in 0..len(unitIvVregs) { isUnitIvV[unitIvVregs[ui]] = true }
+
+        if vecOk {
+            for lp in 0..flatLen {
+                if fl.guardKind[lp] != GK_NONE { vecOk = false; break }
+                if skipPc[lp] { continue }
+                if lp == backLp || (!tripIsBottom && (lp == headerLp0 || lp == headerExitLp)) { continue }
+                let ft = fl.flatJmpTgt[lp]
+                if ft != -1 { vecOk = false; break }
+                let op = fl.ops[lp]
+                let a = fl.decA[lp]
+                let b = fl.decB[lp]
+                // Track read-before-write & lastReadLp
+                if op == js_bc.OP_LDAR {
+                    if a >= 0 && a < numVregs {
+                        if !writtenYet[a] { readBeforeWrite[a] = true }
+                        lastReadLp[a] = lp
+                    }
+                } else if op == js_bc.OP_MOV {
+                    if b >= 0 && b < numVregs {
+                        if !writtenYet[b] { readBeforeWrite[b] = true }
+                        lastReadLp[b] = lp
+                    }
+                    if a >= 0 && a < numVregs { writtenYet[a] = true }
+                } else if op == js_bc.OP_STAR {
+                    if a >= 0 && a < numVregs { writtenYet[a] = true }
+                } else if op == js_bc.OP_INC_R {
+                    if a < 0 || a >= numVregs || !isUnitIvV[a] { vecOk = false; break }
+                    writtenYet[a] = true
+                } else if op == js_bc.OP_ADD_R || op == js_bc.OP_SUB_R || op == js_bc.OP_MUL_R {
+                    hasArith = true
+                    if a >= 0 && a < numVregs {
+                        if !writtenYet[a] { readBeforeWrite[a] = true }
+                        lastReadLp[a] = lp
+                    }
+                } else if op == js_bc.OP_NEG {
+                    hasArith = true
+                } else if op == js_bc.OP_LD_ELEM {
+                    let ai = pcArrIdx[lp]
+                    if ai < 0 || !pcBceSafe[lp] { vecOk = false; break }
+                    if arrDenseOnly[ai] { anyDense = true }
+                    else if arrs[ai].knownTaKind == 8 { anyF64Ta = true }
+                    else { vecOk = false; break }
+                } else if op == js_bc.OP_ST_ELEM {
+                    let ai = pcArrIdx[lp]
+                    if ai < 0 || !pcBceSafe[lp] { vecOk = false; break }
+                    if b >= 0 && b < numVregs {
+                        if !writtenYet[b] { readBeforeWrite[b] = true }
+                        lastReadLp[b] = lp
+                    }
+                    if arrDenseOnly[ai] { anyDense = true }
+                    else if arrs[ai].knownTaKind == 8 { anyF64Ta = true }
+                    else { vecOk = false; break }
+                    storeCount += 1
+                } else if op == js_bc.OP_LDA_SMI || op == js_bc.OP_LDA_CONST ||
+                          op == js_bc.OP_ADD_SMI || op == js_bc.OP_SUB_SMI || op == js_bc.OP_NOP {
+                } else if pcInvIdx[lp] >= 0 {
+                } else {
+                    vecOk = false; break
+                }
+            }
+        }
+        if storeCount == 0 { vecOk = false }
+        if vecOk {
+            // Reject any loop-carried non-IV vreg (read before written AND written in the loop!)
+            for r in 0..numVregs {
+                if !isUnitIvV[r] && writtenYet[r] && readBeforeWrite[r] { vecOk = false; break }
+            }
+        }
+
+        if vecOk {
+            var vFactIv = array(numVregs, -1)
+            var vFactOff = array(numVregs, 0)
+            for ui in 0..len(unitIvVregs) {
+                let u = unitIvVregs[ui]
+                vFactIv[u] = u; vFactOff[u] = 0
+            }
+            var curYmm = array(numVregs, -1)
+            var minBcastYmm = 16
+            var maxDynYmm = nextXmm - 1
+            var accMode = 0 // 0=none, 1=IV, 2=VEC
+            var accIv = -1
+            var accOff = 0
+            var accYmm = -1
+            var accIsArith = false
+            var prevOpMulIdx = -1
+
+            for lp in 0..flatLen {
+                if !vecOk { break }
+                if skipPc[lp] { continue }
+                if lp == backLp || (!tripIsBottom && (lp == headerLp0 || lp == headerExitLp)) { continue }
+                let op = fl.ops[lp]
+                let a = fl.decA[lp]
+                let b = fl.decB[lp]
+                let bx = fl.decBx[lp]
+                let sbx = fl.decSbx[lp]
+
+                // Helper inline: check if YMM y is live after lp
+                // (pre-broadcast >= minBcastYmm, or in vecStores, or in curYmm[r] with lastReadLp[r] > lp)
+                if pcInvIdx[lp] >= 0 {
+                    let ii = pcInvIdx[lp]
+                    let iv = &invs[ii]
+                    if iv.physReg < 0 { vecOk = false; break }
+                    let bk = if iv.vk == VK_F64 { VB_XMM } else { VB_I32_REG }
+                    if bk == VB_I32_REG && !hasArith && !anyF64Ta { vecOk = false; break }
+                    var foundY = -1
+                    for bi in 0..len(vecBcasts) {
+                        if vecBcasts[bi].kind == bk && vecBcasts[bi].srcVal == iv.physReg { foundY = vecBcasts[bi].dstYmm; break }
+                    }
+                    if foundY < 0 {
+                        minBcastYmm -= 1
+                        if minBcastYmm <= maxDynYmm { vecOk = false; break }
+                        foundY = minBcastYmm
+                        append(mut &vecBcasts, VecBcast{kind: bk, dstYmm: foundY, srcVal: iv.physReg, bits: u64(0)})
+                    }
+                    accMode = 2; accYmm = foundY; accIsArith = false; prevOpMulIdx = -1
+                } else if op == js_bc.OP_LDAR {
+                    if vFactIv[a] >= 0 {
+                        accMode = 1; accIv = vFactIv[a]; accOff = vFactOff[a]; prevOpMulIdx = -1
+                    } else if curYmm[a] >= 0 {
+                        accMode = 2; accYmm = curYmm[a]; accIsArith = true; prevOpMulIdx = -1
+                    } else if !writtenYet[a] {
+                        if vk[a] == VK_F64 && physReg[a] >= 0 {
+                            var foundY = -1
+                            for bi in 0..len(vecBcasts) {
+                                if vecBcasts[bi].kind == VB_XMM && vecBcasts[bi].srcVal == physReg[a] { foundY = vecBcasts[bi].dstYmm; break }
+                            }
+                            if foundY < 0 {
+                                minBcastYmm -= 1
+                                if minBcastYmm <= maxDynYmm { vecOk = false; break }
+                                foundY = minBcastYmm
+                                append(mut &vecBcasts, VecBcast{kind: VB_XMM, dstYmm: foundY, srcVal: physReg[a], bits: u64(0)})
+                            }
+                            accMode = 2; accYmm = foundY; accIsArith = false; prevOpMulIdx = -1
+                        } else if vk[a] == VK_I32 && physReg[a] >= 0 && (hasArith || anyF64Ta) {
+                            var foundY = -1
+                            for bi in 0..len(vecBcasts) {
+                                if vecBcasts[bi].kind == VB_I32_REG && vecBcasts[bi].srcVal == physReg[a] { foundY = vecBcasts[bi].dstYmm; break }
+                            }
+                            if foundY < 0 {
+                                minBcastYmm -= 1
+                                if minBcastYmm <= maxDynYmm { vecOk = false; break }
+                                foundY = minBcastYmm
+                                append(mut &vecBcasts, VecBcast{kind: VB_I32_REG, dstYmm: foundY, srcVal: physReg[a], bits: u64(0)})
+                            }
+                            accMode = 2; accYmm = foundY; accIsArith = false; prevOpMulIdx = -1
+                        } else {
+                            vecOk = false; break
+                        }
+                    } else {
+                        vecOk = false; break
+                    }
+                } else if op == js_bc.OP_STAR {
+                    if accMode == 1 {
+                        vFactIv[a] = accIv; vFactOff[a] = accOff; curYmm[a] = -1
+                    } else if accMode == 2 {
+                        curYmm[a] = accYmm; vFactIv[a] = -1
+                    } else {
+                        vecOk = false; break
+                    }
+                    prevOpMulIdx = -1
+                } else if op == js_bc.OP_MOV {
+                    if vFactIv[b] >= 0 {
+                        vFactIv[a] = vFactIv[b]; vFactOff[a] = vFactOff[b]; curYmm[a] = -1
+                    } else if curYmm[b] >= 0 {
+                        curYmm[a] = curYmm[b]; vFactIv[a] = -1
+                    } else if !writtenYet[b] && vk[b] == VK_F64 && physReg[b] >= 0 {
+                        var foundY = -1
+                        for bi in 0..len(vecBcasts) {
+                            if vecBcasts[bi].kind == VB_XMM && vecBcasts[bi].srcVal == physReg[b] { foundY = vecBcasts[bi].dstYmm; break }
+                        }
+                        if foundY < 0 {
+                            minBcastYmm -= 1
+                            if minBcastYmm <= maxDynYmm { vecOk = false; break }
+                            foundY = minBcastYmm
+                            append(mut &vecBcasts, VecBcast{kind: VB_XMM, dstYmm: foundY, srcVal: physReg[b], bits: u64(0)})
+                        }
+                        curYmm[a] = foundY; vFactIv[a] = -1
+                    } else {
+                        vecOk = false; break
+                    }
+                    prevOpMulIdx = -1
+                } else if op == js_bc.OP_INC_R {
+                    vFactOff[a] += 1
+                    accMode = 1; accIv = a; accOff = vFactOff[a]; prevOpMulIdx = -1
+                } else if op == js_bc.OP_ADD_SMI || op == js_bc.OP_SUB_SMI {
+                    if accMode != 1 { vecOk = false; break }
+                    let delta = if op == js_bc.OP_ADD_SMI { sbx } else { -sbx }
+                    accOff += delta
+                    prevOpMulIdx = -1
+                } else if op == js_bc.OP_LDA_SMI {
+                    if anyDense && anyF64Ta && !hasArith { vecOk = false; break }
+                    var bits = u64(0)
+                    if hasArith || anyF64Ta {
+                        bits = js_val.valFloat(float(sbx))
+                    } else {
+                        bits = js_val.valInt(i32(sbx))
+                    }
+                    var foundY = -1
+                    for bi in 0..len(vecBcasts) {
+                        if vecBcasts[bi].kind == VB_F64_BITS && vecBcasts[bi].bits == bits { foundY = vecBcasts[bi].dstYmm; break }
+                    }
+                    if foundY < 0 {
+                        minBcastYmm -= 1
+                        if minBcastYmm <= maxDynYmm { vecOk = false; break }
+                        foundY = minBcastYmm
+                        append(mut &vecBcasts, VecBcast{kind: VB_F64_BITS, dstYmm: foundY, srcVal: 0, bits: bits})
+                    }
+                    accMode = 2; accYmm = foundY; accIsArith = false; prevOpMulIdx = -1
+                } else if op == js_bc.OP_LDA_CONST {
+                    let srcFn = &vm.functions[fl.origFn[lp]]
+                    let cv = srcFn.consts[bx]
+                    var bits = u64(0)
+                    if js_val.isFloat(cv) {
+                        bits = cv
+                    } else if js_val.isInt(cv) {
+                        if anyDense && anyF64Ta && !hasArith { vecOk = false; break }
+                        if hasArith || anyF64Ta { bits = js_val.valFloat(float(js_val.u32BitsToI32(u32(cv)))) }
+                        else { bits = cv }
+                    } else {
+                        vecOk = false; break
+                    }
+                    var foundY = -1
+                    for bi in 0..len(vecBcasts) {
+                        if vecBcasts[bi].kind == VB_F64_BITS && vecBcasts[bi].bits == bits { foundY = vecBcasts[bi].dstYmm; break }
+                    }
+                    if foundY < 0 {
+                        minBcastYmm -= 1
+                        if minBcastYmm <= maxDynYmm { vecOk = false; break }
+                        foundY = minBcastYmm
+                        append(mut &vecBcasts, VecBcast{kind: VB_F64_BITS, dstYmm: foundY, srcVal: 0, bits: bits})
+                    }
+                    accMode = 2; accYmm = foundY; accIsArith = false; prevOpMulIdx = -1
+                } else if op == js_bc.OP_LD_ELEM {
+                    if accMode != 1 { vecOk = false; break }
+                    let ai = pcArrIdx[lp]
+                    let useRaw = !hasArith && arrDenseOnly[ai] && !anyF64Ta
+                    if useRaw && vecRawMaskYmm < 0 {
+                        minBcastYmm -= 2
+                        if minBcastYmm <= maxDynYmm { vecOk = false; break }
+                        vecRawMaskYmm = minBcastYmm
+                        vecRawLimitYmm = minBcastYmm + 1
+                        append(mut &vecBcasts, VecBcast{kind: VB_F64_BITS, dstYmm: vecRawMaskYmm, srcVal: 0, bits: u64(0x7FFF000000000000)})
+                        append(mut &vecBcasts, VecBcast{kind: VB_F64_BITS, dstYmm: vecRawLimitYmm, srcVal: 0, bits: u64(0x7FFA000000000000)})
+                    }
+                    // Allocate lowest free dynamic YMM in [nextXmm .. minBcastYmm-1]
+                    var dstY = -1
+                    for y in nextXmm..minBcastYmm {
+                        var busy = false
+                        for si in 0..len(vecStores) { if vecStores[si].srcYmm == y { busy = true; break } }
+                        if !busy {
+                            for rr in 0..numVregs { if curYmm[rr] == y && lastReadLp[rr] > lp { busy = true; break } }
+                        }
+                        if !busy { dstY = y; break }
+                    }
+                    if dstY < 0 { vecOk = false; break }
+                    if dstY > maxDynYmm { maxDynYmm = dstY }
+                    let lop = if useRaw { VOP_LOAD_RAW } else { VOP_LOAD_F64 }
+                    append(mut &vecOps, VecOp{op: lop, dst: dstY, s1: ai, s2: accIv, s3: accOff, lp: lp})
+                    accMode = 2; accYmm = dstY; accIsArith = arrs[ai].knownTaKind == 8; prevOpMulIdx = -1
+                } else if op == js_bc.OP_ADD_R || op == js_bc.OP_SUB_R || op == js_bc.OP_MUL_R {
+                    if accMode != 2 { vecOk = false; break }
+                    var lhsY = curYmm[a]
+                    if lhsY < 0 && !writtenYet[a] {
+                        if vk[a] == VK_F64 && physReg[a] >= 0 {
+                            for bi in 0..len(vecBcasts) {
+                                if vecBcasts[bi].kind == VB_XMM && vecBcasts[bi].srcVal == physReg[a] { lhsY = vecBcasts[bi].dstYmm; break }
+                            }
+                            if lhsY < 0 {
+                                minBcastYmm -= 1
+                                if minBcastYmm <= maxDynYmm { vecOk = false; break }
+                                lhsY = minBcastYmm
+                                append(mut &vecBcasts, VecBcast{kind: VB_XMM, dstYmm: lhsY, srcVal: physReg[a], bits: u64(0)})
+                            }
+                        } else if vk[a] == VK_I32 && physReg[a] >= 0 {
+                            for bi in 0..len(vecBcasts) {
+                                if vecBcasts[bi].kind == VB_I32_REG && vecBcasts[bi].srcVal == physReg[a] { lhsY = vecBcasts[bi].dstYmm; break }
+                            }
+                            if lhsY < 0 {
+                                minBcastYmm -= 1
+                                if minBcastYmm <= maxDynYmm { vecOk = false; break }
+                                lhsY = minBcastYmm
+                                append(mut &vecBcasts, VecBcast{kind: VB_I32_REG, dstYmm: lhsY, srcVal: physReg[a], bits: u64(0)})
+                            }
+                        }
+                    }
+                    if lhsY < 0 { vecOk = false; break }
+                    let rhsY = accYmm
+                    // FMA3 peephole: VOP_MUL(mDst, A, B) immediately followed by OP_ADD_R(lhsY, mDst) -> VOP_FMA(dst, A, B, lhsY)!
+                    var fusedFma = false
+                    if op == js_bc.OP_ADD_R && prevOpMulIdx >= 0 && prevOpMulIdx == len(vecOps) - 1 && vecOps[prevOpMulIdx].dst == rhsY {
+                        var mulLiveAfter = false
+                        for si in 0..len(vecStores) { if vecStores[si].srcYmm == rhsY { mulLiveAfter = true; break } }
+                        if !mulLiveAfter {
+                            for rr in 0..numVregs { if curYmm[rr] == rhsY && lastReadLp[rr] > lp { mulLiveAfter = true; break } }
+                        }
+                        if !mulLiveAfter {
+                            vecOps[prevOpMulIdx].op = VOP_FMA
+                            vecOps[prevOpMulIdx].s3 = lhsY
+                            accYmm = rhsY; accIsArith = true; prevOpMulIdx = -1; fusedFma = true
+                        }
+                    }
+                    if !fusedFma {
+                        var dstY = -1
+                        for y in nextXmm..minBcastYmm {
+                            var busy = false
+                            for si in 0..len(vecStores) { if vecStores[si].srcYmm == y { busy = true; break } }
+                            if !busy {
+                                for rr in 0..numVregs { if curYmm[rr] == y && lastReadLp[rr] > lp { busy = true; break } }
+                            }
+                            if !busy { dstY = y; break }
+                        }
+                        if dstY < 0 { vecOk = false; break }
+                        if dstY > maxDynYmm { maxDynYmm = dstY }
+                        let vop = if op == js_bc.OP_ADD_R { VOP_ADD } else if op == js_bc.OP_SUB_R { VOP_SUB } else { VOP_MUL }
+                        append(mut &vecOps, VecOp{op: vop, dst: dstY, s1: lhsY, s2: rhsY, s3: 0, lp: lp})
+                        prevOpMulIdx = if vop == VOP_MUL { len(vecOps) - 1 } else { -1 }
+                        accYmm = dstY; accIsArith = true
+                    }
+                } else if op == js_bc.OP_NEG {
+                    if accMode != 2 { vecOk = false; break }
+                    let signBits = u64(1) << 63
+                    var signY = -1
+                    for bi in 0..len(vecBcasts) {
+                        if vecBcasts[bi].kind == VB_F64_BITS && vecBcasts[bi].bits == signBits { signY = vecBcasts[bi].dstYmm; break }
+                    }
+                    if signY < 0 {
+                        minBcastYmm -= 1
+                        if minBcastYmm <= maxDynYmm { vecOk = false; break }
+                        signY = minBcastYmm
+                        append(mut &vecBcasts, VecBcast{kind: VB_F64_BITS, dstYmm: signY, srcVal: 0, bits: signBits})
+                    }
+                    var dstY = -1
+                    for y in nextXmm..minBcastYmm {
+                        var busy = false
+                        for si in 0..len(vecStores) { if vecStores[si].srcYmm == y { busy = true; break } }
+                        if !busy {
+                            for rr in 0..numVregs { if curYmm[rr] == y && lastReadLp[rr] > lp { busy = true; break } }
+                        }
+                        if !busy { dstY = y; break }
+                    }
+                    if dstY < 0 { vecOk = false; break }
+                    if dstY > maxDynYmm { maxDynYmm = dstY }
+                    append(mut &vecOps, VecOp{op: VOP_NEG, dst: dstY, s1: accYmm, s2: signY, s3: 0, lp: lp})
+                    accYmm = dstY; accIsArith = true; prevOpMulIdx = -1
+                } else if op == js_bc.OP_ST_ELEM {
+                    if accMode != 2 || b < 0 || vFactIv[b] < 0 { vecOk = false; break }
+                    let ai = pcArrIdx[lp]
+                    let needNan = arrDenseOnly[ai] && accIsArith
+                    append(mut &vecStores, VecStore{ai: ai, iv: vFactIv[b], off: vFactOff[b], srcYmm: accYmm, needNanCheck: needNan, lp: lp})
+                    prevOpMulIdx = -1
+                } else if op == js_bc.OP_NOP {
+                } else {
+                    vecOk = false; break
+                }
+            }
+            if vecOk && len(vecStores) > 0 && len(vecOps) <= 24 {
+                hasVec4 = true
+            } else {
+                vecRawMaskYmm = -1; vecRawLimitYmm = -1
+                vecBcasts = []; vecOps = []; vecStores = []
+            }
+        }
+    }
+
     return Some(T2LoopPlan{
         loopStart: startPc,
         loopEnd: endPc,
@@ -2048,7 +2711,27 @@ fn analyzeLoop(
         skipPc: skipPc,
         usesR13Scratch: !usesR13 && nextGpr == len(gprPool),
         isIntTarget: isIntTarget,
-        targetNeedsBoxAcc: targetNeedsBoxAcc
+        targetNeedsBoxAcc: targetNeedsBoxAcc,
+        hasTripFact: hasTripFact,
+        tripIsBottom: tripIsBottom,
+        tripIsLe: tripIsLe,
+        tripIvVreg: tripIvVreg,
+        tripBoundKind: tripBoundKind,
+        tripBoundVal: tripBoundVal,
+        unitIvVregs: unitIvVregs,
+        noOvInc: noOvInc,
+        pcBceSafe: pcBceSafe,
+        bceArrIdx: bceArrIdx,
+        bceIvVreg: bceIvVreg,
+        bceMinOff: bceMinOff,
+        bceMaxOff: bceMaxOff,
+        arrDenseOnly: arrDenseOnly,
+        hasVec4: hasVec4,
+        vecRawMaskYmm: vecRawMaskYmm,
+        vecRawLimitYmm: vecRawLimitYmm,
+        vecBcasts: vecBcasts,
+        vecOps: vecOps,
+        vecStores: vecStores
     })
 }
 
@@ -2627,6 +3310,22 @@ pub fn emitTier2Loop(
             hb.movStore32(x64_v3.RSP, disp + 8, x64_v3.RDX)
             hb.movImm32(x64_v3.RDX, ar.knownTaKind)
             hb.movStore32(x64_v3.RSP, disp + 12, x64_v3.RDX)
+        } else if pl.arrDenseOnly[k] {
+            hb.cmp32Imm(x64_v3.RCX, int(js_cage.SCHEMA_ARRAY))
+            append(mut &preBails, hb.jccRel32(x64_v3.CC_NE))
+            hb.movLoad32Sib(x64_v3.RDX, x64_v3.R14, x64_v3.RAX, 1, 4) // auxOff
+            hb.andImm(x64_v3.RDX, -8)
+            hb.test32RR(x64_v3.RDX, x64_v3.RDX)
+            append(mut &preBails, hb.jccRel32(x64_v3.CC_E))
+            hb.leaSib(x64_v3.RCX, x64_v3.R14, x64_v3.RDX, 1, 8) // &elems[0]
+            hb.movStore64(x64_v3.RSP, disp, x64_v3.RCX)
+            hb.movLoad32Sib(x64_v3.RCX, x64_v3.R14, x64_v3.RAX, 1, 8) // arr.length
+            hb.movLoad32Sib(x64_v3.R11, x64_v3.R14, x64_v3.RDX, 1, 4) // aux.capWords
+            hb.cmp32RR(x64_v3.R11, x64_v3.RCX)
+            append(mut &preBails, hb.jccRel32(x64_v3.CC_B))
+            hb.movStore32(x64_v3.RSP, disp + 8, x64_v3.RCX)
+            hb.movImm32(x64_v3.RCX, KIND_DENSE_ARR)
+            hb.movStore32(x64_v3.RSP, disp + 12, x64_v3.RCX)
         } else {
             hb.cmp32Imm(x64_v3.RCX, int(js_cage.SCHEMA_ARRAY))
             let pNotArr = hb.jccRel32(x64_v3.CC_NE)
@@ -2773,6 +3472,249 @@ pub fn emitTier2Loop(
         hb.cmpMem32Imm(x64_v3.R14, gOff, int(js_cage.SCHEMA_DICT))
         append(mut &preBails, hb.jccRel32(x64_v3.CC_E))
         append(mut &preBailCodes, 4000)
+    }
+
+    // 1e. Wave 46A: Preheader 64-bit Trip-Count, Unit-IV Overflow & Array BCE Proofs!
+    if pl.hasTripFact && (len(pl.unitIvVregs) > 0 || len(pl.bceArrIdx) > 0) {
+        let pb0 = len(preBails)
+        var skipBceToHdr = -1
+        if pl.tripBoundKind == byte(1) {
+            hb.movsxdRR(x64_v3.R11, pl.physReg[pl.tripBoundVal])
+        } else if pl.tripBoundKind == byte(2) {
+            hb.movsxdRR(x64_v3.R11, pl.invs[pl.tripBoundVal].physReg)
+        } else {
+            hb.movImm64(x64_v3.R11, js_val.intBitsToU64(pl.tripBoundVal))
+        }
+        hb.movsxdRR(x64_v3.RAX, pl.physReg[pl.tripIvVreg])
+        hb.subRR(x64_v3.R11, x64_v3.RAX)
+        if pl.tripIsLe { hb.addImm(x64_v3.R11, 1) }
+
+        hb.cmpImm(x64_v3.R11, 0)
+        if pl.tripIsBottom {
+            append(mut &preBails, hb.jccRel32(x64_v3.CC_LE))
+        } else {
+            skipBceToHdr = hb.jccRel32(x64_v3.CC_LE)
+        }
+
+        hb.movImm64(x64_v3.RDX, u64(0x7FFFFFFF))
+        for ui in 0..len(pl.unitIvVregs) {
+            let u = pl.unitIvVregs[ui]
+            hb.movsxdRR(x64_v3.RAX, pl.physReg[u])
+            hb.addRR(x64_v3.RAX, x64_v3.R11)
+            hb.cmpRR(x64_v3.RAX, x64_v3.RDX)
+            append(mut &preBails, hb.jccRel32(x64_v3.CC_G))
+        }
+
+        if len(pl.bceArrIdx) > 0 {
+            hb.movRR(x64_v3.RDX, x64_v3.R11)
+            hb.subImm(x64_v3.RDX, 1) // RDX = trip - 1 (>= 0)
+            for bi in 0..len(pl.bceArrIdx) {
+                let ai = pl.bceArrIdx[bi]
+                let u = pl.bceIvVreg[bi]
+                let minO = pl.bceMinOff[bi]
+                let maxO = pl.bceMaxOff[bi]
+                hb.movsxdRR(x64_v3.RAX, pl.physReg[u])
+                if minO != 0 { hb.addImm(x64_v3.RAX, minO) }
+                hb.cmpImm(x64_v3.RAX, 0)
+                append(mut &preBails, hb.jccRel32(x64_v3.CC_L))
+
+                hb.movsxdRR(x64_v3.RAX, pl.physReg[u])
+                hb.addRR(x64_v3.RAX, x64_v3.RDX)
+                if maxO != 0 { hb.addImm(x64_v3.RAX, maxO) }
+                hb.movLoad32(x64_v3.RCX, x64_v3.RSP, ai * ARR_SLOT_BYTES + 8)
+                hb.cmpRR(x64_v3.RAX, x64_v3.RCX)
+                append(mut &preBails, hb.jccRel32(x64_v3.CC_GE))
+            }
+        }
+        while len(preBailCodes) < len(preBails) { append(mut &preBailCodes, 4500 + (len(preBailCodes) - pb0)) }
+
+        // 1f. Wave 46B: 4-Wide AVX2 + FMA3 Vector Loop (leaves 1..4 iters for scalar tail!)
+        if pl.hasVec4 {
+            var skipVecJumps: []int = []
+            // Require rem >= 5 so at least 1 final iteration ALWAYS runs in scalar tail!
+            hb.cmpImm(x64_v3.R11, 5)
+            append(mut &skipVecJumps, hb.jccRel32(x64_v3.CC_L))
+
+            // Runtime alias checks between every (store, load) and (store1, store2) pair!
+            for si in 0..len(pl.vecStores) {
+                let st = pl.vecStores[si]
+                for oi in 0..len(pl.vecOps) {
+                    let vo = pl.vecOps[oi]
+                    if vo.op != VOP_LOAD_F64 && vo.op != VOP_LOAD_RAW { continue }
+                    let lai = vo.s1; let liv = vo.s2; let loff = vo.s3
+                    if st.ai == lai && st.iv == liv && st.off == loff && vo.lp < st.lp { continue }
+                    let allowEq = vo.lp < st.lp
+                    var sBase = x64_v3.RDX
+                    if pl.arrs[st.ai].bufReg >= 0 { sBase = pl.arrs[st.ai].bufReg }
+                    else { hb.movLoad64(x64_v3.RDX, x64_v3.RSP, st.ai * ARR_SLOT_BYTES) }
+                    hb.movsxdRR(x64_v3.RAX, pl.physReg[st.iv])
+                    hb.leaSib(x64_v3.RAX, sBase, x64_v3.RAX, 8, st.off * 8)
+                    var lBase = x64_v3.RDX
+                    if pl.arrs[lai].bufReg >= 0 { lBase = pl.arrs[lai].bufReg }
+                    else { hb.movLoad64(x64_v3.RDX, x64_v3.RSP, lai * ARR_SLOT_BYTES) }
+                    hb.movsxdRR(x64_v3.RCX, pl.physReg[liv])
+                    hb.leaSib(x64_v3.RCX, lBase, x64_v3.RCX, 8, loff * 8)
+                    hb.subRR(x64_v3.RAX, x64_v3.RCX)
+                    var pEqOk = -1
+                    if allowEq { pEqOk = hb.jccRel32(x64_v3.CC_E) }
+                    hb.addImm(x64_v3.RAX, 31)
+                    hb.cmpImm(x64_v3.RAX, 63)
+                    append(mut &skipVecJumps, hb.jccRel32(x64_v3.CC_B))
+                    if pEqOk >= 0 { hb.patchRel32(pEqOk, hb.pos()) }
+                }
+                for sj in (si + 1)..len(pl.vecStores) {
+                    let st2 = pl.vecStores[sj]
+                    if st.ai == st2.ai && st.iv == st2.iv && st.off == st2.off { continue }
+                    var sBase = x64_v3.RDX
+                    if pl.arrs[st.ai].bufReg >= 0 { sBase = pl.arrs[st.ai].bufReg }
+                    else { hb.movLoad64(x64_v3.RDX, x64_v3.RSP, st.ai * ARR_SLOT_BYTES) }
+                    hb.movsxdRR(x64_v3.RAX, pl.physReg[st.iv])
+                    hb.leaSib(x64_v3.RAX, sBase, x64_v3.RAX, 8, st.off * 8)
+                    var s2Base = x64_v3.RDX
+                    if pl.arrs[st2.ai].bufReg >= 0 { s2Base = pl.arrs[st2.ai].bufReg }
+                    else { hb.movLoad64(x64_v3.RDX, x64_v3.RSP, st2.ai * ARR_SLOT_BYTES) }
+                    hb.movsxdRR(x64_v3.RCX, pl.physReg[st2.iv])
+                    hb.leaSib(x64_v3.RCX, s2Base, x64_v3.RCX, 8, st2.off * 8)
+                    hb.subRR(x64_v3.RAX, x64_v3.RCX)
+                    let pEqOk = hb.jccRel32(x64_v3.CC_E)
+                    hb.addImm(x64_v3.RAX, 31)
+                    hb.cmpImm(x64_v3.RAX, 63)
+                    append(mut &skipVecJumps, hb.jccRel32(x64_v3.CC_B))
+                    hb.patchRel32(pEqOk, hb.pos())
+                }
+            }
+
+            // Pre-broadcast all loop-invariant scalars & constants once before vector loop!
+            for bi in 0..len(pl.vecBcasts) {
+                let bc = pl.vecBcasts[bi]
+                if bc.kind == VB_XMM {
+                    hb.vbroadcastsdYmmXmm(bc.dstYmm, bc.srcVal)
+                } else if bc.kind == VB_I32_REG {
+                    hb.cvtsi2sdXmmR32(1, bc.srcVal)
+                    hb.vbroadcastsdYmmXmm(bc.dstYmm, 1)
+                } else {
+                    if bc.bits == u64(0) {
+                        hb.vxorpdYmm(bc.dstYmm, bc.dstYmm, bc.dstYmm)
+                    } else if bc.bits == js_val.TAG_INT {
+                        hb.movqXmmR64(1, x64_v3.R15)
+                        hb.vbroadcastsdYmmXmm(bc.dstYmm, 1)
+                    } else {
+                        hb.movImm64(x64_v3.RAX, bc.bits)
+                        hb.movqXmmR64(1, x64_v3.RAX)
+                        hb.vbroadcastsdYmmXmm(bc.dstYmm, 1)
+                    }
+                }
+            }
+
+            var vecBailHot: []int = []
+            var vecBailCold: []int = []
+            let vecLoopTop = hb.pos()
+
+            // Emit all 4-wide vector loads & compute ops (ZERO stores until all checks pass!)
+            for oi in 0..len(pl.vecOps) {
+                let vo = pl.vecOps[oi]
+                if vo.op == VOP_LOAD_F64 || vo.op == VOP_LOAD_RAW {
+                    let ai = vo.s1; let iv = vo.s2; let off = vo.s3
+                    let ar = &pl.arrs[ai]
+                    var baseReg = x64_v3.RDX
+                    if ar.bufReg >= 0 { baseReg = ar.bufReg }
+                    else { hb.movLoad64(x64_v3.RDX, x64_v3.RSP, ai * ARR_SLOT_BYTES) }
+                    hb.movsxdRR(x64_v3.RCX, pl.physReg[iv])
+                    hb.vmovupdYmmLoadSib(vo.dst, baseReg, x64_v3.RCX, 8, off * 8)
+                    if pl.arrDenseOnly[ai] {
+                        if vo.op == VOP_LOAD_F64 {
+                            hb.vcmppdEqOqYmm(1, vo.dst, vo.dst)
+                            hb.vmovmskpdYmm(x64_v3.RAX, 1)
+                            hb.cmp32Imm(x64_v3.RAX, 15)
+                            let pNotF64 = hb.jccRel32(x64_v3.CC_NE)
+                            let resumeV = hb.pos()
+                            let coldZ = cb.pos()
+                            append(mut &coldLinks, T2ColdLink{hotPatchAt: pNotF64, coldTarget: coldZ})
+                            cb.movqXmmR64(1, x64_v3.R15)
+                            cb.vbroadcastsdYmmXmm(1, 1)
+                            cb.vxorpdYmm(1, vo.dst, 1)
+                            cb.vptestYmm(1, 1)
+                            append(mut &vecBailCold, cb.jccRel32(x64_v3.CC_NE))
+                            cb.vxorpdYmm(vo.dst, vo.dst, vo.dst)
+                            append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeV})
+                        } else {
+                            hb.vpandYmm(1, vo.dst, pl.vecRawMaskYmm)
+                            hb.vpcmpgtqYmm(1, pl.vecRawLimitYmm, 1)
+                            hb.vmovmskpdYmm(x64_v3.RAX, 1)
+                            hb.cmp32Imm(x64_v3.RAX, 15)
+                            append(mut &vecBailHot, hb.jccRel32(x64_v3.CC_NE))
+                        }
+                    }
+                } else if vo.op == VOP_ADD {
+                    hb.vaddpdYmm(vo.dst, vo.s1, vo.s2)
+                } else if vo.op == VOP_SUB {
+                    hb.vsubpdYmm(vo.dst, vo.s1, vo.s2)
+                } else if vo.op == VOP_MUL {
+                    hb.vmulpdYmm(vo.dst, vo.s1, vo.s2)
+                } else if vo.op == VOP_FMA {
+                    if vo.dst != vo.s1 && vo.dst != vo.s2 {
+                        hb.vmovapdYmm(vo.dst, vo.s3)
+                        hb.vfmadd231pdYmm(vo.dst, vo.s1, vo.s2)
+                    } else {
+                        hb.vmovapdYmm(1, vo.s3)
+                        hb.vfmadd231pdYmm(1, vo.s1, vo.s2)
+                        hb.vmovapdYmm(vo.dst, 1)
+                    }
+                } else if vo.op == VOP_NEG {
+                    hb.vxorpdYmm(vo.dst, vo.s1, vo.s2)
+                }
+            }
+
+            // Verify NO NaN lane before committing ANY store to a dense JS Array!
+            for si in 0..len(pl.vecStores) {
+                let st = pl.vecStores[si]
+                if st.needNanCheck {
+                    hb.vcmppdEqOqYmm(1, st.srcYmm, st.srcYmm)
+                    hb.vmovmskpdYmm(x64_v3.RAX, 1)
+                    hb.cmp32Imm(x64_v3.RAX, 15)
+                    append(mut &vecBailHot, hb.jccRel32(x64_v3.CC_NE))
+                }
+            }
+
+            // Transactionally commit all 4-wide vector stores in original bytecode order!
+            for si in 0..len(pl.vecStores) {
+                let st = pl.vecStores[si]
+                let ar = &pl.arrs[st.ai]
+                var baseReg = x64_v3.RDX
+                if ar.bufReg >= 0 { baseReg = ar.bufReg }
+                else { hb.movLoad64(x64_v3.RDX, x64_v3.RSP, st.ai * ARR_SLOT_BYTES) }
+                hb.movsxdRR(x64_v3.RCX, pl.physReg[st.iv])
+                hb.vmovupdYmmStoreSib(baseReg, x64_v3.RCX, 8, st.off * 8, st.srcYmm)
+            }
+
+            // Advance all Unit IVs by +4 and count 4 scalar iterations in trace mode!
+            if statSlotAddr != 0 {
+                hb.movImm64(x64_v3.RDX, js_val.intBitsToU64(statSlotAddr))
+                hb.movLoad64(x64_v3.RAX, x64_v3.RDX, 8)
+                hb.addImm(x64_v3.RAX, 4)
+                hb.movStore64(x64_v3.RDX, 8, x64_v3.RAX)
+            }
+            for ui in 0..len(pl.unitIvVregs) {
+                hb.add32Imm(pl.physReg[pl.unitIvVregs[ui]], 4)
+            }
+            hb.subImm(x64_v3.R11, 4)
+            hb.cmpImm(x64_v3.R11, 5)
+            let jVecBack = hb.jccRel32(x64_v3.CC_GE)
+            hb.patchRel32(jVecBack, vecLoopTop)
+
+            // Single vzeroupper exit for both normal completion & any vector bailout!
+            let vecDonePos = hb.pos()
+            for j in 0..len(vecBailHot) { hb.patchRel32(vecBailHot[j], vecDonePos) }
+            if len(vecBailCold) > 0 {
+                let cBail = cb.pos()
+                for j in 0..len(vecBailCold) { cb.patchRel32(vecBailCold[j], cBail) }
+                append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: vecDonePos})
+            }
+            hb.vzeroupper()
+            let afterVecPos = hb.pos()
+            for j in 0..len(skipVecJumps) { hb.patchRel32(skipVecJumps[j], afterVecPos) }
+        }
+        if skipBceToHdr >= 0 { hb.patchRel32(skipBceToHdr, hb.pos()) }
     }
 
     // Emit cold preheader bailout stub (unwinds RSP/R12/RBP and jumps straight to Tier-1 loopStart!)
@@ -3213,10 +4155,15 @@ pub fn emitTier2Loop(
             let isInc = op == js_bc.OP_INC_R
             let k = pl.vk[a]; let pr = pl.physReg[a]
             if k == VK_I32 && pr >= 0 {
-                hb.mov32RR(x64_v3.RAX, pr)
-                if isInc { hb.add32Imm(x64_v3.RAX, 1) } else { hb.sub32Imm(x64_v3.RAX, 1) }
-                append(mut &pcDeopts, hb.jccRel32(x64_v3.CC_O))
-                hb.mov32RR(pr, x64_v3.RAX)
+                if isInc && pl.noOvInc[lp] {
+                    hb.add32Imm(pr, 1)
+                    hb.mov32RR(x64_v3.RAX, pr)
+                } else {
+                    hb.mov32RR(x64_v3.RAX, pr)
+                    if isInc { hb.add32Imm(x64_v3.RAX, 1) } else { hb.sub32Imm(x64_v3.RAX, 1) }
+                    append(mut &pcDeopts, hb.jccRel32(x64_v3.CC_O))
+                    hb.mov32RR(pr, x64_v3.RAX)
+                }
                 ak = AK_I32
             } else if k == VK_F64 && pr >= 0 {
                 hb.movImm32(x64_v3.RCX, 1)
@@ -3248,6 +4195,14 @@ pub fn emitTier2Loop(
                 emitLoadVregI32(hb, pl, b, x64_v3.RDX, mut &pcDeopts)
             }
             if ka == VK_I32 && pra >= 0 {
+                if pl.noOvInc[lp] && kb == VK_I32 && prb >= 0 {
+                    hb.add32Imm(pra, 1)
+                    hb.cmp32RR(pra, prb)
+                    let jBack = hb.jccRel32(x64_v3.CC_L)
+                    append(mut &intJmpPatches, jBack); append(mut &intJmpTargets, backTgt)
+                    ak = AK_NONE
+                    continue
+                }
                 hb.mov32RR(x64_v3.RAX, pra)
                 hb.add32Imm(x64_v3.RAX, 1)
                 append(mut &pcDeopts, hb.jccRel32(x64_v3.CC_O))
@@ -3452,9 +4407,11 @@ pub fn emitTier2Loop(
             let baseReg = if ar.bufReg >= 0 { ar.bufReg } else { x64_v3.RDX }
             emitAccToI32(hb, ak, mut &pcDeopts) // idx in RAX
             hb.mov32RR(x64_v3.RCX, x64_v3.RAX)  // idx in RCX (zero-extended 64-bit!)
-            hb.movLoad32(x64_v3.RDX, x64_v3.RSP, disp + 8) // hoisted length
-            hb.cmp32RR(x64_v3.RCX, x64_v3.RDX)
-            append(mut &pcDeopts, hb.jccRel32(x64_v3.CC_AE))
+            if !pl.pcBceSafe[lp] {
+                hb.movLoad32(x64_v3.RDX, x64_v3.RSP, disp + 8) // hoisted length
+                hb.cmp32RR(x64_v3.RCX, x64_v3.RDX)
+                append(mut &pcDeopts, hb.jccRel32(x64_v3.CC_AE))
+            }
             if ar.bufReg < 0 { hb.movLoad64(x64_v3.RDX, x64_v3.RSP, disp) } // hoisted bufPtr / dataPtr
 
             if ar.knownTaKind >= 0 {
@@ -3489,27 +4446,29 @@ pub fn emitTier2Loop(
                     ak = AK_I32
                 }
             } else {
-                hb.movLoad32(x64_v3.R11, x64_v3.RSP, disp + 12)
-                hb.cmp32Imm(x64_v3.R11, KIND_DENSE_ARR)
-                let pNotDense = hb.jccRel32(x64_v3.CC_NE)
-                hb.movLoad64Sib(x64_v3.RDX, baseReg, x64_v3.RCX, 8, 0)
+                let denseOnly = pl.arrDenseOnly[ai]
+                var pNotDense = -1
+                if !denseOnly {
+                    hb.movLoad32(x64_v3.R11, x64_v3.RSP, disp + 12)
+                    hb.cmp32Imm(x64_v3.R11, KIND_DENSE_ARR)
+                    pNotDense = hb.jccRel32(x64_v3.CC_NE)
+                }
                 if pl.pcElemBox[lp] {
+                    hb.movLoad64Sib(x64_v3.RDX, baseReg, x64_v3.RCX, 8, 0)
                     hb.movImm64(x64_v3.R11, js_val.JS_HOLE)
                     hb.cmpRR(x64_v3.RDX, x64_v3.R11)
                     append(mut &pcDeopts, hb.jccRel32(x64_v3.CC_E))
                     hb.movRR(x64_v3.RAX, x64_v3.RDX)
-                    append(mut &pcDeopts, pNotDense)
+                    if pNotDense >= 0 { append(mut &pcDeopts, pNotDense) }
                     ak = AK_BOX
                 } else if ar.isFloatArr {
-                    hb.movRR(x64_v3.R11, x64_v3.RDX)
-                    hb.shrImm(x64_v3.R11, 48)
-                    hb.and32Imm(x64_v3.R11, 0x7FFF)
-                    hb.cmp32Imm(x64_v3.R11, int(js_val.TAG16_NAN))
-                    let pNotF64 = hb.jccRel32(x64_v3.CC_AE)
-                    hb.movqXmmR64(0, x64_v3.RDX)
+                    hb.movsdLoadSib(0, baseReg, x64_v3.RCX, 8, 0)
+                    hb.ucomisd(0, 0)
+                    let pNotF64 = hb.jccRel32(x64_v3.CC_P)
                     let resumeF = hb.pos()
                     let coldF = cb.pos()
                     append(mut &coldLinks, T2ColdLink{hotPatchAt: pNotF64, coldTarget: coldF})
+                    cb.movqR64Xmm(x64_v3.RDX, 0)
                     cb.movRR(x64_v3.R11, x64_v3.RDX)
                     cb.xorRR(x64_v3.R11, x64_v3.R15)
                     cb.shrImm(x64_v3.R11, 48)
@@ -3517,28 +4476,31 @@ pub fn emitTier2Loop(
                     cb.cvtsi2sdXmmR32(0, x64_v3.RDX)
                     append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeF})
 
-                    let taCold = cb.pos()
-                    append(mut &coldLinks, T2ColdLink{hotPatchAt: pNotDense, coldTarget: taCold})
-                    cb.cmp32Imm(x64_v3.R11, 8)
-                    let pNF64 = cb.jccRel32(x64_v3.CC_NE)
-                    cb.movsdLoadSib(0, baseReg, x64_v3.RCX, 8, 0)
-                    append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeF})
-                    cb.patchRel32(pNF64, cb.pos())
-                    cb.cmp32Imm(x64_v3.R11, 7)
-                    let pNF32 = cb.jccRel32(x64_v3.CC_NE)
-                    cb.movssLoadSib(0, baseReg, x64_v3.RCX, 4, 0)
-                    cb.cvtss2sd(0, 0)
-                    append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeF})
-                    cb.patchRel32(pNF32, cb.pos())
-                    cb.cmp32Imm(x64_v3.R11, 5)
-                    let pNI32 = cb.jccRel32(x64_v3.CC_NE)
-                    cb.movLoad32Sib(x64_v3.RDX, baseReg, x64_v3.RCX, 4, 0)
-                    cb.cvtsi2sdXmmR32(0, x64_v3.RDX)
-                    append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeF})
-                    cb.patchRel32(pNI32, cb.pos())
-                    append(mut &pcColdDeopts, cb.jmpRel32())
+                    if pNotDense >= 0 {
+                        let taCold = cb.pos()
+                        append(mut &coldLinks, T2ColdLink{hotPatchAt: pNotDense, coldTarget: taCold})
+                        cb.cmp32Imm(x64_v3.R11, 8)
+                        let pNF64 = cb.jccRel32(x64_v3.CC_NE)
+                        cb.movsdLoadSib(0, baseReg, x64_v3.RCX, 8, 0)
+                        append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeF})
+                        cb.patchRel32(pNF64, cb.pos())
+                        cb.cmp32Imm(x64_v3.R11, 7)
+                        let pNF32 = cb.jccRel32(x64_v3.CC_NE)
+                        cb.movssLoadSib(0, baseReg, x64_v3.RCX, 4, 0)
+                        cb.cvtss2sd(0, 0)
+                        append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeF})
+                        cb.patchRel32(pNF32, cb.pos())
+                        cb.cmp32Imm(x64_v3.R11, 5)
+                        let pNI32 = cb.jccRel32(x64_v3.CC_NE)
+                        cb.movLoad32Sib(x64_v3.RDX, baseReg, x64_v3.RCX, 4, 0)
+                        cb.cvtsi2sdXmmR32(0, x64_v3.RDX)
+                        append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeF})
+                        cb.patchRel32(pNI32, cb.pos())
+                        append(mut &pcColdDeopts, cb.jmpRel32())
+                    }
                     ak = AK_F64
                 } else if lp + 1 < flatLen && !pl.isIntTarget[lp + 1] && pl.guardKind[lp + 1] == GK_NONE && pl.ops[lp + 1] == js_bc.OP_ST_ELEM {
+                    hb.movLoad64Sib(x64_v3.RDX, baseReg, x64_v3.RCX, 8, 0)
                     hb.movRR(x64_v3.R11, x64_v3.RDX)
                     hb.shrImm(x64_v3.R11, 48)
                     hb.cmp32Imm(x64_v3.R11, int(js_val.TAG16_OBJ))
@@ -3548,9 +4510,10 @@ pub fn emitTier2Loop(
                     hb.cmp32Imm(x64_v3.R11, int(js_val.TAG16_SPECIAL))
                     append(mut &pcDeopts, hb.jccRel32(x64_v3.CC_E))
                     hb.movRR(x64_v3.RAX, x64_v3.RDX)
-                    append(mut &pcDeopts, pNotDense)
+                    if pNotDense >= 0 { append(mut &pcDeopts, pNotDense) }
                     ak = AK_BOX
                 } else {
+                    hb.movLoad64Sib(x64_v3.RDX, baseReg, x64_v3.RCX, 8, 0)
                     hb.movRR(x64_v3.R11, x64_v3.RDX)
                     hb.xorRR(x64_v3.R11, x64_v3.R15)
                     hb.shrImm(x64_v3.R11, 48)
@@ -3558,42 +4521,44 @@ pub fn emitTier2Loop(
                     hb.mov32RR(x64_v3.RAX, x64_v3.RDX)
                     let resumeI = hb.pos()
 
-                    let taCold = cb.pos()
-                    append(mut &coldLinks, T2ColdLink{hotPatchAt: pNotDense, coldTarget: taCold})
-                    cb.cmp32Imm(x64_v3.R11, 5)
-                    let pNI32 = cb.jccRel32(x64_v3.CC_NE)
-                    cb.movLoad32Sib(x64_v3.RAX, baseReg, x64_v3.RCX, 4, 0)
-                    append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeI})
-                    cb.patchRel32(pNI32, cb.pos())
-                    cb.cmp32Imm(x64_v3.R11, 1)
-                    let pNU8 = cb.jccRel32(x64_v3.CC_NE)
-                    cb.movzx8Sib(x64_v3.RAX, baseReg, x64_v3.RCX, 1, 0)
-                    append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeI})
-                    cb.patchRel32(pNU8, cb.pos())
-                    cb.cmp32Imm(x64_v3.R11, 0)
-                    let pNI8 = cb.jccRel32(x64_v3.CC_NE)
-                    cb.movsx8Sib(x64_v3.RAX, baseReg, x64_v3.RCX, 1, 0)
-                    append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeI})
-                    cb.patchRel32(pNI8, cb.pos())
-                    cb.cmp32Imm(x64_v3.R11, 4)
-                    let pNU16 = cb.jccRel32(x64_v3.CC_NE)
-                    cb.movzx16Sib(x64_v3.RAX, baseReg, x64_v3.RCX, 2, 0)
-                    append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeI})
-                    cb.patchRel32(pNU16, cb.pos())
-                    cb.cmp32Imm(x64_v3.R11, 3)
-                    let pNI16 = cb.jccRel32(x64_v3.CC_NE)
-                    cb.movsx16Sib(x64_v3.RAX, baseReg, x64_v3.RCX, 2, 0)
-                    append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeI})
-                    cb.patchRel32(pNI16, cb.pos())
-                    cb.cmp32Imm(x64_v3.R11, 6)
-                    let pNU32 = cb.jccRel32(x64_v3.CC_NE)
-                    cb.movLoad32Sib(x64_v3.R11, baseReg, x64_v3.RCX, 4, 0)
-                    cb.test32RR(x64_v3.R11, x64_v3.R11)
-                    append(mut &pcColdDeopts, cb.jccRel32(x64_v3.CC_S))
-                    cb.mov32RR(x64_v3.RAX, x64_v3.R11)
-                    append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeI})
-                    cb.patchRel32(pNU32, cb.pos())
-                    append(mut &pcColdDeopts, cb.jmpRel32())
+                    if pNotDense >= 0 {
+                        let taCold = cb.pos()
+                        append(mut &coldLinks, T2ColdLink{hotPatchAt: pNotDense, coldTarget: taCold})
+                        cb.cmp32Imm(x64_v3.R11, 5)
+                        let pNI32 = cb.jccRel32(x64_v3.CC_NE)
+                        cb.movLoad32Sib(x64_v3.RAX, baseReg, x64_v3.RCX, 4, 0)
+                        append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeI})
+                        cb.patchRel32(pNI32, cb.pos())
+                        cb.cmp32Imm(x64_v3.R11, 1)
+                        let pNU8 = cb.jccRel32(x64_v3.CC_NE)
+                        cb.movzx8Sib(x64_v3.RAX, baseReg, x64_v3.RCX, 1, 0)
+                        append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeI})
+                        cb.patchRel32(pNU8, cb.pos())
+                        cb.cmp32Imm(x64_v3.R11, 0)
+                        let pNI8 = cb.jccRel32(x64_v3.CC_NE)
+                        cb.movsx8Sib(x64_v3.RAX, baseReg, x64_v3.RCX, 1, 0)
+                        append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeI})
+                        cb.patchRel32(pNI8, cb.pos())
+                        cb.cmp32Imm(x64_v3.R11, 4)
+                        let pNU16 = cb.jccRel32(x64_v3.CC_NE)
+                        cb.movzx16Sib(x64_v3.RAX, baseReg, x64_v3.RCX, 2, 0)
+                        append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeI})
+                        cb.patchRel32(pNU16, cb.pos())
+                        cb.cmp32Imm(x64_v3.R11, 3)
+                        let pNI16 = cb.jccRel32(x64_v3.CC_NE)
+                        cb.movsx16Sib(x64_v3.RAX, baseReg, x64_v3.RCX, 2, 0)
+                        append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeI})
+                        cb.patchRel32(pNI16, cb.pos())
+                        cb.cmp32Imm(x64_v3.R11, 6)
+                        let pNU32 = cb.jccRel32(x64_v3.CC_NE)
+                        cb.movLoad32Sib(x64_v3.R11, baseReg, x64_v3.RCX, 4, 0)
+                        cb.test32RR(x64_v3.R11, x64_v3.R11)
+                        append(mut &pcColdDeopts, cb.jccRel32(x64_v3.CC_S))
+                        cb.mov32RR(x64_v3.RAX, x64_v3.R11)
+                        append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeI})
+                        cb.patchRel32(pNU32, cb.pos())
+                        append(mut &pcColdDeopts, cb.jmpRel32())
+                    }
                     ak = AK_I32
                 }
             }
@@ -3618,9 +4583,11 @@ pub fn emitTier2Loop(
                     emitAccToI32(hb, ak, mut &pcDeopts)
                 }
                 emitLoadVregI32(hb, pl, b, x64_v3.RCX, mut &pcDeopts) // idx in RCX
-                hb.movLoad32(x64_v3.RDX, x64_v3.RSP, disp + 8) // hoisted length
-                hb.cmp32RR(x64_v3.RCX, x64_v3.RDX)
-                append(mut &pcDeopts, hb.jccRel32(x64_v3.CC_AE))
+                if !pl.pcBceSafe[lp] {
+                    hb.movLoad32(x64_v3.RDX, x64_v3.RSP, disp + 8) // hoisted length
+                    hb.cmp32RR(x64_v3.RCX, x64_v3.RDX)
+                    append(mut &pcDeopts, hb.jccRel32(x64_v3.CC_AE))
+                }
                 if ar.bufReg < 0 { hb.movLoad64(x64_v3.RDX, x64_v3.RSP, disp) }
                 if k == 7 || k == 8 {
                     if k == 7 {
@@ -3637,53 +4604,61 @@ pub fn emitTier2Loop(
                     ak = AK_I32
                 }
             } else {
+                let denseOnly = pl.arrDenseOnly[ai]
                 emitLoadVregI32(hb, pl, b, x64_v3.RCX, mut &pcDeopts) // idx in RCX
-                hb.movLoad32(x64_v3.RDX, x64_v3.RSP, disp + 8) // hoisted length
-                hb.cmp32RR(x64_v3.RCX, x64_v3.RDX)
-                append(mut &pcDeopts, hb.jccRel32(x64_v3.CC_AE))
+                if !pl.pcBceSafe[lp] {
+                    hb.movLoad32(x64_v3.RDX, x64_v3.RSP, disp + 8) // hoisted length
+                    hb.cmp32RR(x64_v3.RCX, x64_v3.RDX)
+                    append(mut &pcDeopts, hb.jccRel32(x64_v3.CC_AE))
+                }
                 if ar.bufReg < 0 { hb.movLoad64(x64_v3.RDX, x64_v3.RSP, disp) }
-                hb.movLoad32(x64_v3.R11, x64_v3.RSP, disp + 12)
-                hb.cmp32Imm(x64_v3.R11, KIND_DENSE_ARR)
-                let pNotDense = hb.jccRel32(x64_v3.CC_NE)
+                var pNotDense = -1
+                if !denseOnly {
+                    hb.movLoad32(x64_v3.R11, x64_v3.RSP, disp + 12)
+                    hb.cmp32Imm(x64_v3.R11, KIND_DENSE_ARR)
+                    pNotDense = hb.jccRel32(x64_v3.CC_NE)
+                }
                 if ak == AK_I32 {
                     hb.mov32RR(x64_v3.R11, x64_v3.RAX)
                     hb.orRR(x64_v3.R11, x64_v3.R15)
                     hb.movStore64Sib(baseReg, x64_v3.RCX, 8, 0, x64_v3.R11)
                     let resumeS = hb.pos()
-                    let taCold = cb.pos()
-                    append(mut &coldLinks, T2ColdLink{hotPatchAt: pNotDense, coldTarget: taCold})
-                    cb.cmp32Imm(x64_v3.R11, 5)
-                    let pIsI32 = cb.jccRel32(x64_v3.CC_E)
-                    cb.cmp32Imm(x64_v3.R11, 6)
-                    let pNI32 = cb.jccRel32(x64_v3.CC_NE)
-                    cb.patchRel32(pIsI32, cb.pos())
-                    cb.movStore32Sib(baseReg, x64_v3.RCX, 4, 0, x64_v3.RAX)
-                    append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeS})
-                    cb.patchRel32(pNI32, cb.pos())
-                    cb.cmp32Imm(x64_v3.R11, 1)
-                    let pGt1 = cb.jccRel32(x64_v3.CC_A)
-                    cb.movStore8Sib(baseReg, x64_v3.RCX, 1, 0, x64_v3.RAX)
-                    append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeS})
-                    cb.patchRel32(pGt1, cb.pos())
-                    cb.cmp32Imm(x64_v3.R11, 4)
-                    let pGt4 = cb.jccRel32(x64_v3.CC_A)
-                    cb.movStore16Sib(baseReg, x64_v3.RCX, 2, 0, x64_v3.RAX)
-                    append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeS})
-                    cb.patchRel32(pGt4, cb.pos())
-                    cb.cmp32Imm(x64_v3.R11, 8)
-                    let pNF64 = cb.jccRel32(x64_v3.CC_NE)
-                    cb.cvtsi2sdXmmR32(1, x64_v3.RAX)
-                    cb.movsdStoreSib(baseReg, x64_v3.RCX, 8, 0, 1)
-                    append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeS})
-                    cb.patchRel32(pNF64, cb.pos())
-                    cb.cmp32Imm(x64_v3.R11, 7)
-                    let pNF32 = cb.jccRel32(x64_v3.CC_NE)
-                    cb.cvtsi2sdXmmR32(1, x64_v3.RAX)
-                    cb.cvtsd2ss(1, 1)
-                    cb.movssStoreSib(baseReg, x64_v3.RCX, 4, 0, 1)
-                    append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeS})
-                    cb.patchRel32(pNF32, cb.pos())
-                    append(mut &pcColdDeopts, cb.jmpRel32())
+                    if pNotDense >= 0 {
+                        let taCold = cb.pos()
+                        append(mut &coldLinks, T2ColdLink{hotPatchAt: pNotDense, coldTarget: taCold})
+                        cb.cmp32Imm(x64_v3.R11, 5)
+                        let pIsI32 = cb.jccRel32(x64_v3.CC_E)
+                        cb.cmp32Imm(x64_v3.R11, 6)
+                        let pNI32 = cb.jccRel32(x64_v3.CC_NE)
+                        cb.patchRel32(pIsI32, cb.pos())
+                        cb.movStore32Sib(baseReg, x64_v3.RCX, 4, 0, x64_v3.RAX)
+                        append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeS})
+                        cb.patchRel32(pNI32, cb.pos())
+                        cb.cmp32Imm(x64_v3.R11, 1)
+                        let pGt1 = cb.jccRel32(x64_v3.CC_A)
+                        cb.movStore8Sib(baseReg, x64_v3.RCX, 1, 0, x64_v3.RAX)
+                        append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeS})
+                        cb.patchRel32(pGt1, cb.pos())
+                        cb.cmp32Imm(x64_v3.R11, 4)
+                        let pGt4 = cb.jccRel32(x64_v3.CC_A)
+                        cb.movStore16Sib(baseReg, x64_v3.RCX, 2, 0, x64_v3.RAX)
+                        append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeS})
+                        cb.patchRel32(pGt4, cb.pos())
+                        cb.cmp32Imm(x64_v3.R11, 8)
+                        let pNF64 = cb.jccRel32(x64_v3.CC_NE)
+                        cb.cvtsi2sdXmmR32(1, x64_v3.RAX)
+                        cb.movsdStoreSib(baseReg, x64_v3.RCX, 8, 0, 1)
+                        append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeS})
+                        cb.patchRel32(pNF64, cb.pos())
+                        cb.cmp32Imm(x64_v3.R11, 7)
+                        let pNF32 = cb.jccRel32(x64_v3.CC_NE)
+                        cb.cvtsi2sdXmmR32(1, x64_v3.RAX)
+                        cb.cvtsd2ss(1, 1)
+                        cb.movssStoreSib(baseReg, x64_v3.RCX, 4, 0, 1)
+                        append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeS})
+                        cb.patchRel32(pNF32, cb.pos())
+                        append(mut &pcColdDeopts, cb.jmpRel32())
+                    }
                 } else if ak == AK_F64 {
                     hb.ucomisd(0, 0)
                     let pNan = hb.jccRel32(x64_v3.CC_P)
@@ -3694,20 +4669,22 @@ pub fn emitTier2Loop(
                     cb.movImm64(x64_v3.R11, js_val.JS_NAN)
                     cb.movStore64Sib(baseReg, x64_v3.RCX, 8, 0, x64_v3.R11)
                     append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeS})
-                    let taCold = cb.pos()
-                    append(mut &coldLinks, T2ColdLink{hotPatchAt: pNotDense, coldTarget: taCold})
-                    cb.cmp32Imm(x64_v3.R11, 8)
-                    let pNF64 = cb.jccRel32(x64_v3.CC_NE)
-                    cb.movsdStoreSib(baseReg, x64_v3.RCX, 8, 0, 0)
-                    append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeS})
-                    cb.patchRel32(pNF64, cb.pos())
-                    cb.cmp32Imm(x64_v3.R11, 7)
-                    let pNF32 = cb.jccRel32(x64_v3.CC_NE)
-                    cb.cvtsd2ss(1, 0)
-                    cb.movssStoreSib(baseReg, x64_v3.RCX, 4, 0, 1)
-                    append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeS})
-                    cb.patchRel32(pNF32, cb.pos())
-                    append(mut &pcColdDeopts, cb.jmpRel32())
+                    if pNotDense >= 0 {
+                        let taCold = cb.pos()
+                        append(mut &coldLinks, T2ColdLink{hotPatchAt: pNotDense, coldTarget: taCold})
+                        cb.cmp32Imm(x64_v3.R11, 8)
+                        let pNF64 = cb.jccRel32(x64_v3.CC_NE)
+                        cb.movsdStoreSib(baseReg, x64_v3.RCX, 8, 0, 0)
+                        append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeS})
+                        cb.patchRel32(pNF64, cb.pos())
+                        cb.cmp32Imm(x64_v3.R11, 7)
+                        let pNF32 = cb.jccRel32(x64_v3.CC_NE)
+                        cb.cvtsd2ss(1, 0)
+                        cb.movssStoreSib(baseReg, x64_v3.RCX, 4, 0, 1)
+                        append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeS})
+                        cb.patchRel32(pNF32, cb.pos())
+                        append(mut &pcColdDeopts, cb.jmpRel32())
+                    }
                 } else {
                     hb.movRR(x64_v3.R11, x64_v3.RAX)
                     hb.shrImm(x64_v3.R11, 48)
@@ -3717,47 +4694,49 @@ pub fn emitTier2Loop(
                     append(mut &pcDeopts, hb.jccRel32(x64_v3.CC_E))
                     hb.movStore64Sib(baseReg, x64_v3.RCX, 8, 0, x64_v3.RAX)
                     let resumeSB = hb.pos()
-                    // Cold TypedArray store for AK_BOX (e.g. zlib/Gameboy upval TypedArrays!)
-                    let taColdB = cb.pos()
-                    append(mut &coldLinks, T2ColdLink{hotPatchAt: pNotDense, coldTarget: taColdB})
-                    // Verify TAG_INT on RAX (preserve R11 = kind, RCX = idx, baseReg = bufPtr!)
-                    cb.movRR(x64_v3.R11, x64_v3.RAX)
-                    cb.xorRR(x64_v3.R11, x64_v3.R15)
-                    cb.shrImm(x64_v3.R11, 48)
-                    append(mut &pcColdDeopts, cb.jccRel32(x64_v3.CC_NE))
-                    cb.movLoad32(x64_v3.R11, x64_v3.RSP, disp + 12)
-                    cb.cmp32Imm(x64_v3.R11, 5)
-                    let pBIsI32 = cb.jccRel32(x64_v3.CC_E)
-                    cb.cmp32Imm(x64_v3.R11, 6)
-                    let pBNI32 = cb.jccRel32(x64_v3.CC_NE)
-                    cb.patchRel32(pBIsI32, cb.pos())
-                    cb.movStore32Sib(baseReg, x64_v3.RCX, 4, 0, x64_v3.RAX)
-                    append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeSB})
-                    cb.patchRel32(pBNI32, cb.pos())
-                    cb.cmp32Imm(x64_v3.R11, 1)
-                    let pBGt1 = cb.jccRel32(x64_v3.CC_A)
-                    cb.movStore8Sib(baseReg, x64_v3.RCX, 1, 0, x64_v3.RAX)
-                    append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeSB})
-                    cb.patchRel32(pBGt1, cb.pos())
-                    cb.cmp32Imm(x64_v3.R11, 4)
-                    let pBGt4 = cb.jccRel32(x64_v3.CC_A)
-                    cb.movStore16Sib(baseReg, x64_v3.RCX, 2, 0, x64_v3.RAX)
-                    append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeSB})
-                    cb.patchRel32(pBGt4, cb.pos())
-                    cb.cmp32Imm(x64_v3.R11, 8)
-                    let pBNF64 = cb.jccRel32(x64_v3.CC_NE)
-                    cb.cvtsi2sdXmmR32(1, x64_v3.RAX)
-                    cb.movsdStoreSib(baseReg, x64_v3.RCX, 8, 0, 1)
-                    append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeSB})
-                    cb.patchRel32(pBNF64, cb.pos())
-                    cb.cmp32Imm(x64_v3.R11, 7)
-                    let pBNF32 = cb.jccRel32(x64_v3.CC_NE)
-                    cb.cvtsi2sdXmmR32(1, x64_v3.RAX)
-                    cb.cvtsd2ss(1, 1)
-                    cb.movssStoreSib(baseReg, x64_v3.RCX, 4, 0, 1)
-                    append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeSB})
-                    cb.patchRel32(pBNF32, cb.pos())
-                    append(mut &pcColdDeopts, cb.jmpRel32())
+                    if pNotDense >= 0 {
+                        // Cold TypedArray store for AK_BOX (e.g. zlib/Gameboy upval TypedArrays!)
+                        let taColdB = cb.pos()
+                        append(mut &coldLinks, T2ColdLink{hotPatchAt: pNotDense, coldTarget: taColdB})
+                        // Verify TAG_INT on RAX (preserve R11 = kind, RCX = idx, baseReg = bufPtr!)
+                        cb.movRR(x64_v3.R11, x64_v3.RAX)
+                        cb.xorRR(x64_v3.R11, x64_v3.R15)
+                        cb.shrImm(x64_v3.R11, 48)
+                        append(mut &pcColdDeopts, cb.jccRel32(x64_v3.CC_NE))
+                        cb.movLoad32(x64_v3.R11, x64_v3.RSP, disp + 12)
+                        cb.cmp32Imm(x64_v3.R11, 5)
+                        let pBIsI32 = cb.jccRel32(x64_v3.CC_E)
+                        cb.cmp32Imm(x64_v3.R11, 6)
+                        let pBNI32 = cb.jccRel32(x64_v3.CC_NE)
+                        cb.patchRel32(pBIsI32, cb.pos())
+                        cb.movStore32Sib(baseReg, x64_v3.RCX, 4, 0, x64_v3.RAX)
+                        append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeSB})
+                        cb.patchRel32(pBNI32, cb.pos())
+                        cb.cmp32Imm(x64_v3.R11, 1)
+                        let pBGt1 = cb.jccRel32(x64_v3.CC_A)
+                        cb.movStore8Sib(baseReg, x64_v3.RCX, 1, 0, x64_v3.RAX)
+                        append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeSB})
+                        cb.patchRel32(pBGt1, cb.pos())
+                        cb.cmp32Imm(x64_v3.R11, 4)
+                        let pBGt4 = cb.jccRel32(x64_v3.CC_A)
+                        cb.movStore16Sib(baseReg, x64_v3.RCX, 2, 0, x64_v3.RAX)
+                        append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeSB})
+                        cb.patchRel32(pBGt4, cb.pos())
+                        cb.cmp32Imm(x64_v3.R11, 8)
+                        let pBNF64 = cb.jccRel32(x64_v3.CC_NE)
+                        cb.cvtsi2sdXmmR32(1, x64_v3.RAX)
+                        cb.movsdStoreSib(baseReg, x64_v3.RCX, 8, 0, 1)
+                        append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeSB})
+                        cb.patchRel32(pBNF64, cb.pos())
+                        cb.cmp32Imm(x64_v3.R11, 7)
+                        let pBNF32 = cb.jccRel32(x64_v3.CC_NE)
+                        cb.cvtsi2sdXmmR32(1, x64_v3.RAX)
+                        cb.cvtsd2ss(1, 1)
+                        cb.movssStoreSib(baseReg, x64_v3.RCX, 4, 0, 1)
+                        append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeSB})
+                        cb.patchRel32(pBNF32, cb.pos())
+                        append(mut &pcColdDeopts, cb.jmpRel32())
+                    }
                 }
             }
             if len(pcDeopts) > 0 || len(pcColdDeopts) > 0 {
