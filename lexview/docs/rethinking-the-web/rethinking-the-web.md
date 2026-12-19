@@ -212,7 +212,7 @@ When `LexView` opens a QUIC session, it negotiates the user's preferred locale c
 
 ### "Won't commercial sites hate flipping control back to the user?"
 Candidly: sites whose business model relies on coercive dark patterns, scroll hijacking, pop-under interstitials, and third-party surveillance scripts probably *won't* adopt `LexDoc` voluntarily. That refusal is a feature, not a bug—it proves the boundary actually restores the browser's original role as a **User Agent** acting on the human's behalf. Even so, real-world adoption has three strong commercial drivers:
-* **Storefronts and legitimate brands still shine:** Art direction, typography, palettes, and interactive product showcases remain well-served by `LexShell` + `<Theme>` tokens (and sandboxed `.lexw` 3D/media widgets), where cutting megabytes of JavaScript directly lifts checkout conversion.
+* **Storefronts and legitimate brands still shine:** Art direction, custom light/dark brand palettes (`<Theme scheme="light|dark">`), declarative `.woff2` brand typography (`<Font role="display|body|serif|mono">` with zero third-party font tracking), and interactive product showcases remain well-served by `LexShell` (and sandboxed `.lexw` 3D/media widgets), where cutting megabytes of JavaScript directly lifts checkout conversion.
 * **High-value early adopters win immediately:** Technical docs, open knowledge bases, B2B SaaS tools, subscriber-funded writers, and AI-agent endpoints get dramatic speed and engineering-cost wins from zero-bloat delivery.
 * **Reader bridges handle holdouts:** Uncooperative legacy `https://` content sites can still be stripped locally—or via edge reader gateways—into clean `LexDoc` streams for the reader.
 

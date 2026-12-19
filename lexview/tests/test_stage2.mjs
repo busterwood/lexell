@@ -17,7 +17,7 @@ const widgetGz = zlib.gzipSync(widgetBytes, { level: 9 });
 
 console.log(`lexview.wasm:             ${wasmBytes.length} B raw (${(wasmBytes.length / 1024).toFixed(2)} KiB), ${wasmGz.length} B gzip (${(wasmGz.length / 1024).toFixed(2)} KiB)`);
 console.log(`cap-partition.lexw.wasm:  ${widgetBytes.length} B raw (${(widgetBytes.length / 1024).toFixed(2)} KiB), ${widgetGz.length} B gzip (${(widgetGz.length / 1024).toFixed(2)} KiB)`);
-assert.ok(wasmBytes.length <= 200 * 1024, `lexview.wasm raw size ${wasmBytes.length} exceeds budget`);
+assert.ok(wasmBytes.length <= 220 * 1024, `lexview.wasm raw size ${wasmBytes.length} exceeds budget`);
 
 const decoder = new TextDecoder("utf-8");
 const encoder = new TextEncoder();

@@ -115,6 +115,21 @@ export class LexWWidgetSurface {
     this.render();
   }
 
+  setPalette(p) {
+    if (!p || !this.ex) return;
+    const hx = (s, fb) => {
+      if (!s || s[0] !== '#' || s.length < 7) return fb;
+      const r = parseInt(s.slice(1, 3), 16), g = parseInt(s.slice(3, 5), 16), b = parseInt(s.slice(5, 7), 16);
+      return ((255 << 24) | (b << 16) | (g << 8) | r) | 0;
+    };
+    this.ex.lexw_set_theme(
+      hx(p.bg, 0xff1c140f), hx(p.surface, 0xff261b14), hx(p.border, 0xff644b3a),
+      hx(p.text, 0xfff7ede6), hx(p.textMuted, 0xffbea89a), hx(p.accent, 0xfff6823b),
+      hx(p.success, 0xff5ec522), 0xff0b9ef5, hx(p.danger, 0xff4444ef)
+    );
+    this.render();
+  }
+
   resize(w, h) {
     if (Math.abs(w - this.w) < 0.5 && Math.abs(h - this.h) < 0.5) return;
     this.w = w;
@@ -239,6 +254,55 @@ export function buildMediaSlotEl(id, uri, state, onActivate, meta = '', onWheel 
     el.addEventListener('wheel', (e) => { e.preventDefault(); onWheel(e); }, { passive: false });
   }
   return el;
+}
+
+const _loadedFonts = new Set();
+
+export function parseThemeLine(raw) {
+  if (!raw) return null;
+  const p = raw.split('|');
+  if (p.length < 14) return null;
+  return {
+    name: p[0], label: p[1], scheme: p[2], isLight: p[2] === 'light',
+    bg: p[3], surface: p[4], surfaceRaised: p[5], border: p[6],
+    text: p[7], textMuted: p[8], accent: p[9], accentText: p[10],
+    codeBg: p[11], danger: p[12], success: p[13],
+  };
+}
+
+export function loadDeclaredFonts(fonts, onLoaded) {
+  if (typeof FontFace === 'undefined' || !fonts?.length) return;
+  let pending = 0, loadedAny = false;
+  const done = () => { if (--pending === 0 && loadedAny && onLoaded) onLoaded(); };
+  for (const f of fonts) {
+    if (!f.src || !f.name) continue;
+    const key = `${f.name}|${f.weight}|${f.style}|${f.src}`;
+    if (_loadedFonts.has(key)) continue;
+    _loadedFonts.add(key);
+    pending++;
+    (async () => {
+      try {
+        const resp = await fetch(f.src, { credentials: 'omit' });
+        if (!resp.ok) return;
+        const buf = await resp.arrayBuffer();
+        if (f.integrity && f.integrity.startsWith('sha256-') && typeof crypto !== 'undefined' && crypto.subtle) {
+          const dig = await crypto.subtle.digest('SHA-256', buf);
+          const hex = Array.from(new Uint8Array(dig)).map((b) => b.toString(16).padStart(2, '0')).join('');
+          const b64 = btoa(String.fromCharCode(...new Uint8Array(dig)));
+          const want = f.integrity.slice(7);
+          if (want !== hex && want !== b64) return;
+        }
+        const face = new FontFace(f.name, buf, { weight: String(f.weight || 400), style: f.style || 'normal' });
+        await face.load();
+        document.fonts.add(face);
+        loadedAny = true;
+      } catch {
+        // Fallback system font remains active cleanly
+      } finally {
+        done();
+      }
+    })();
+  }
 }
 
 export function resolveImageUri(uri, themeName = 'slate') {

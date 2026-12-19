@@ -30,6 +30,7 @@ A layout engine should run as a small, predictable sequence of linear sweeps ove
 * **Red Lines We Do Not Cross:**
   * **No circular parent-child sizing dependencies:** When a container axis is set to `fit`, direct children on that axis cannot resolve `grow` or `%` against it (degrading deterministically to `fit`).
   * **No global selector matching:** Styling resolves in `O(1)` via indexed `<Theme>` tokens on the node—no `O(nodes × rules)` CSS selector engines and no upward tree invalidation (such as CSS `:has()`).
+  * **Site Brand `<Theme>` & Declarative `<Font>` (With User-Agent Override):** Alongside built-in default palettes (`slate`, `obsidian`, `nordic`, `sepia`), a `<Shell>` may declare one or more custom `<Theme name="..." scheme="light|dark" bg="#..." surface="#..." text="#..." accent="#..." />` palettes (locking to a single brand look or offering a curated light/dark pair resolved via `theme="auto"`) and declarative `.woff2` `<Font role="display|body|serif|mono" name="..." src="..." integrity="sha256-..." />` declarations fetched with zero ambient cookies and zero local-font fingerprinting. Brand palettes propagate automatically to `.lexw` widgets; users retain host-level text scale (`A−`/`A+`) and an explicit optional Reader / High-Contrast accessibility override.
   * **No physical directional hardcoding:** Layout coordinates are strictly logical (`start` / `end`), enabling automatic Right-to-Left (RTL) mirroring in the final positioning pass without duplicate rulesets.
 
 ---
@@ -80,7 +81,7 @@ If you bake date pickers, rich-text editors, data grids, charts, and Kanban boar
 |---|---|
 | **Spatial Containers:** `Row`, `Col`, `Stack`, `Grid` (explicit tracks), `Scroll`, `VirtualScroll` (windowed range emitter) | **High-Level Data Controls:** Full `<DataGrid>` (column pinning, multi-sort, cell editors), `<TreeTable>`, variable-height social feeds |
 | **Visual & Input Atoms:** `Text` (BiDi/OpenType shaped runs + host locale format hint), `Input` (`TextBuffer` + OS IME), `<FileInput>` (host OS file-picker / drag-drop capability + EXIF privacy stripping), `<CaptureToggle>`, `Image`, `Vector`, `Popover`, `Mount` | **Rich & Specialized Editors:** `<RichEditor>` (block/prose WYSIWYG outputting `.lexd`), code editors (Monaco-style), `<DatePicker>`, `<ColorWheel>` |
-| **Host Bridges:** QUIC stream mux, `epoch_seq` offline journal, `<Theme>` & host locale reader, `<Form>` value/dirty protocol, OS Accessibility tree | **Visualizations & Custom Canvases:** `<Chart>`, `<Sparkline>`, diagram renderers (Mermaid-style), spreadsheets, whiteboards, CAD viewports |
+| **Host Bridges:** QUIC stream mux, `epoch_seq` offline journal, `<Theme>` (built-in + site-declared light/dark tokens), `<Font>` (`.woff2` semantic roles `display`/`body`/`serif`/`mono` with zero cookies), host locale reader, `<Form>` value/dirty protocol, OS Accessibility tree | **Visualizations & Custom Canvases:** `<Chart>`, `<Sparkline>`, diagram renderers (Mermaid-style), spreadsheets, whiteboards, CAD viewports |
 | **Self-Contained `LexDoc` Stream:** Headings, paragraphs, lists, tables, code/math blocks, `<Aside>`, `<Footnote>`, continuous UTF-8 selection buffer | **Build-Time / Server Concerns:** Client-side `![include]` file transclusion waterfalls, pluralization DSLs, CMS admin workflows |
 
 * **Resource & Stream Scheduling Boundary:**

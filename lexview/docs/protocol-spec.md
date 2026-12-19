@@ -14,6 +14,7 @@ This document records the binary TLV wire contracts and post-layout compositor s
 | `LexShell` Incremental Patch | `application/lex-patch` | Binary `PATCH_TREE` frames |
 | `LexDoc` Prose Stream | `text/lex-doc` (`.lexd`) / `application/lex-doc` (binary blocks) | Pure semantic prose |
 | Sandboxed `.lexw` Widget | `application/lex-widget` | Paired with `integrity="sha256-..."` (content-addressed cross-origin cache keys off verified SHA-256) |
+| Custom Web Font | `font/woff2` | Declared via `<Font role="display\|body\|serif\|mono" src="..." integrity="sha256-..." />`; fetched with zero ambient cookies |
 | Media & Bidirectional Tracks | `video/*`, `audio/*`, or `application/moq-track` | Over HTTP/3 Extended `CONNECT` / `WebTransport` on the same `https://` connection |
 
 ### Top-Level `Accept` Negotiation & `text/html` Handoff
@@ -59,11 +60,25 @@ Every binary TLV frame maps **1-to-1** to canonical human-readable `.lexsh` text
   - `accept_mime_utf8: [u8; accept_mime_len]` (e.g., `image/*`, `application/pdf`)
 - **Capability & Cold Storage Invariant:** `.lexw` sandboxes remain zero-filesystem and zero-network by default; they may receive a read-only file buffer handle only when explicitly bound from a user-activated `<FileInput>` via `imports`. Store `<FileInput>` selection lists, upload progress counters, and Origin Session Vault handles in cold slot/session tables—never widen `UiArena` hot Pass 1–3 arrays (`rule_w`, `rule_h`, `comp_w`, `comp_h`).
 
-### D. Navigation Speculation Opt-Out on `ATTR_ACTION (0x39)` & Optimistic Concurrency on `ACTION_TRIGGER (0x20)`
+### D. Site-Defined Brand Themes (`OP_DECL_THEME 0x27`) & Declarative Web Fonts (`OP_DECL_FONT 0x28`)
+- **`OP_DECL_THEME (0x27)` — Canonical `.lexsh` form:**
+  ```xml
+  <Theme name="postmark-paper" scheme="light" bg="#faf7f2" surface="#f2ece2" text="#1f1b16" accent="#b45309" />
+  ```
+  - Wire operands: `scheme: u8` (`0 = Dark`, `1 = Light`), `name_len: u16`, `name_bytes`, followed by token key-value attributes (`bg`, `surface`, `surface_raised`, `text`, `text_muted`, `accent`, `border_subtle`, `border_strong`, `code_bg`, `badge_bg`, `danger`, `success`) terminated by `OP_END_ATTRS (0x00)`. Unspecified derived tokens (hover/active/soft/muted/border) are synthesized deterministically from the core brand tokens.
+  - Sites may lock to a single `<Theme>` or declare a curated light/dark pair; `<Shell theme="auto">` resolves against the host OS `prefers-color-scheme`, while the host toolbar exposes the site's declared palettes (plus an explicit opt-in Reader/High-Contrast accessibility override). Active theme tokens propagate automatically to mounted `.lexw` widgets.
+- **`OP_DECL_FONT (0x28)` — Canonical `.lexsh` form:**
+  ```xml
+  <Font role="display" name="Newsreader" src="/static/fonts/newsreader-700.woff2" weight="700" integrity="sha256-..." />
+  ```
+  - Wire operands: `role: u8` (`0 = Body`, `1 = Display`, `2 = Serif`, `3 = Mono`), `weight: u16` (e.g. `400`, `600`, `700`), `style: u8` (`0 = Normal`, `1 = Italic`), `name`, `src`, `integrity` strings (length-prefixed `u16`).
+  - Only `font/woff2` assets are permitted; hosts fetch with `credentials: "omit"` (zero ambient cookies, zero local-font enumeration) and content-address cache entries by verified `integrity` SHA-256. Upon load, the host invalidates its glyph advance table, text atlas, and `DocLayoutCache` for a single-frame swap.
+
+### E. Navigation Speculation Opt-Out on `ATTR_ACTION (0x39)` & Optimistic Concurrency on `ACTION_TRIGGER (0x20)`
 - Reserve **bit 7** of `concurrency: u8` on `ATTR_ACTION (0x39)` as `NO_PREFETCH (0x80)` so dynamic or expensive `GET` endpoints can opt out of automatic hover/touch-down stream speculation.
 - `ACTION_TRIGGER (0x20)` includes `base_epoch: u64` (mapped to `If-Match` semantics) so rapid concurrent mutations—such as final-second auction bids or 1-click checkout on changing inventory—are deterministically accepted or rejected with `FORM_STATUS (0x13 -> 409 StaleConflict)` without clobbering dirty user inputs.
 
-### E. Native QUIC Upload Progress & First-Party Origin Session Vault
+### F. Native QUIC Upload Progress & First-Party Origin Session Vault
 - **Zero-JS Upload Progress:** When an enclosing `<Form>` submits a `POST` containing `<FileInput>` handles, the compositor opens dedicated unidirectional/bidirectional QUIC data streams per attachment and drives the built-in `pending` byte-progress state directly from QUIC stream ACK offsets.
 - **Origin Session Vault:** The compositor stores scoped session capability handles per top-level origin (`https://shop.example`) in a cold session vault and attaches them strictly to top-level QUIC streams initiated by that origin—never implicitly on cross-origin sub-mounts or third-party embeds. Delegated checkout / 3DS challenges mount inside an opaque `<Viewport>` (`src="https://3ds.bank.example/..."`) and emit only a typed `on:verified` signal back to the parent `<Shell>`.
 
@@ -126,6 +141,6 @@ Exposed to `.lexw` instances **only** when explicitly declared by the parent `<W
 
 ## 5. Acceptance Checklist
 - [ ] Zero scripting expressions, ambient cross-origin credential rules, or CSS-style media queries / layout-shifting attributes introduced.
-- [ ] `OP_LEAF_IMAGE (0x24)`, `OP_LEAF_MOUNT (0x23)`, and `OP_LEAF_FILE_INPUT (0x25)` preserve 1-to-1 `.lexsh` text/binary round-tripping (`<Mount ... defer="visible" />`, `<Image src="..." aspect="16:9" />`, `<FileInput accept="image/*" max_dim="2048" multiple="true" name="listing_photos" strip_exif="true" />`).
+- [ ] `OP_LEAF_IMAGE (0x24)`, `OP_LEAF_MOUNT (0x23)`, `OP_LEAF_FILE_INPUT (0x25)`, `OP_DECL_THEME (0x27)`, and `OP_DECL_FONT (0x28)` preserve 1-to-1 `.lexsh` text/binary round-tripping.
 - [ ] `.lexw` sandbox ABI remains zero-filesystem and zero-network by default (receiving file buffers only when explicitly bound from a user-activated `<FileInput>` capability).
 - [ ] `UiArena` hot layout arrays (`rule_w`, `rule_h`, `comp_w`, `comp_h`) remain untouched by mount lifecycle state, `<FileInput>` selection/upload counters, and Origin Session Vault handles (stored exclusively in cold metadata/slot/session tables).

@@ -1,5 +1,5 @@
 /* LexView WebGL2 SDF + Text Atlas + Interactive Compositor Host */
-import { LexWWidgetSurface, buildMediaSlotEl, buildImageSlotEl, resolveImageUri, isRealImageUrl, ImageTexPool, createNativeLink, FindController } from './lexw-runner.js';
+import { LexWWidgetSurface, buildMediaSlotEl, buildImageSlotEl, resolveImageUri, isRealImageUrl, ImageTexPool, createNativeLink, FindController, parseThemeLine, loadDeclaredFonts } from './lexw-runner.js';
 
 const QUAD_VERT = `#version 300 es
 precision highp float; precision highp int;
@@ -94,12 +94,19 @@ void main() {
 
 const CURSORS = ['default', 'pointer', 'text', 'col-resize'];
 
-function fontSpec(sizePx, styleFlags) {
+const DEFAULT_FONTS = {
+  body: 'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
+  display: 'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
+  serif: 'Georgia, "Times New Roman", serif',
+  mono: 'ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace',
+};
+
+function fontSpec(sizePx, styleFlags, fontMap = DEFAULT_FONTS) {
   const it = (styleFlags & 2) ? 'italic ' : '';
   const wt = (styleFlags & 1) ? '700 ' : ((styleFlags & 16) ? '600 ' : '400 ');
-  const fam = (styleFlags & 4)
-    ? 'ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace'
-    : 'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+  const fam = (styleFlags & 4) ? fontMap.mono
+    : ((styleFlags & 32) ? fontMap.display
+      : ((styleFlags & 64) ? fontMap.serif : fontMap.body));
   return `${it}${wt}${sizePx}px ${fam}`;
 }
 
@@ -120,8 +127,8 @@ function compileProgram(gl, vsSrc, fsSrc) {
 }
 
 class TextAtlas {
-  constructor(gl, measureFn) {
-    this.gl = gl; this.dpr = 1; this.measureFn = measureFn;
+  constructor(gl, measureFn, fontFn) {
+    this.gl = gl; this.dpr = 1; this.measureFn = measureFn; this.fontFn = fontFn;
     const maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 2048;
     this.w = Math.min(maxTex, 4096);
     this.h = Math.min(maxTex, 2048);
@@ -143,7 +150,7 @@ class TextAtlas {
     const key = `${q}|${styleFlags}|${text}`;
     let e = this.entries.get(key);
     if (e) return e;
-    const dpr = this.dpr, font = fontSpec(q, styleFlags), pad = 2;
+    const dpr = this.dpr, font = this.fontFn(q, styleFlags), pad = 2;
     const textW = Math.ceil(this.measureFn(text, q, styleFlags)) + 4;
     const pxW = Math.min(this.w - 2, Math.max(2, Math.ceil((textW + pad * 2) * dpr)));
     const pxH = Math.min(this.h - 2, Math.max(2, Math.ceil((Math.ceil(q * 1.42) + pad * 2) * dpr)));
@@ -189,6 +196,7 @@ export class LexViewHost {
     this.onTelemetry = opts.onTelemetry || null;
     this.encoder = new TextEncoder();
     this.decoder = new TextDecoder('utf-8');
+    this.fontMap = { ...DEFAULT_FONTS };
     this.fontTables = new Map();
     this.measureCtx = document.createElement('canvas').getContext('2d');
     this.slotEls = new Map();
@@ -226,7 +234,7 @@ export class LexViewHost {
     tA(0, 4, gl.FLOAT, false, 0); tA(1, 4, gl.FLOAT, false, 16); tA(2, 4, gl.UNSIGNED_BYTE, true, 32); tA(3, 4, gl.FLOAT, false, 36);
     gl.bindVertexArray(null);
 
-    this.atlas = new TextAtlas(gl, (txt, sz, st) => this._measureStrWidth(txt, sz, st));
+    this.atlas = new TextAtlas(gl, (txt, sz, st) => this._measureStrWidth(txt, sz, st), (sz, st) => fontSpec(sz, st, this.fontMap));
     this.imgPool = new ImageTexPool(gl, (sid) => {
       if (this.ex) this.ex.lv_set_slot_state(sid, 2);
       this.scheduleRender();
@@ -240,11 +248,11 @@ export class LexViewHost {
   }
 
   _getFontTable(sz, st) {
-    const key = (Math.round(sz * 4) << 6) | (st & 63);
+    const key = (Math.round(sz * 4) << 7) | (st & 127);
     let tbl = this.fontTables.get(key);
     if (tbl) return tbl;
     const ctx = this.measureCtx;
-    ctx.font = fontSpec(sz, st);
+    ctx.font = fontSpec(sz, st, this.fontMap);
     const ascii = new Float32Array(128);
     if (st & 4) {
       const mw = ctx.measureText('M').width || (sz * 0.6);
@@ -268,7 +276,7 @@ export class LexViewHost {
       let uw = tbl.uni.get(cp);
       if (uw === undefined) {
         if (tbl.uni.size < 256) {
-          this.measureCtx.font = fontSpec(sz, st);
+          this.measureCtx.font = fontSpec(sz, st, this.fontMap);
           uw = this.measureCtx.measureText(String.fromCodePoint(cp)).width || tbl.fallback;
           tbl.uni.set(cp, uw);
         } else {
@@ -309,7 +317,73 @@ export class LexViewHost {
     this._refreshRect();
     this.ex.lv_init(Math.max(1, Math.round(this._rectW)), Math.max(1, Math.round(this._rectH)));
     this.ex.lv_set_dpr(Math.round((window.devicePixelRatio || 1) * 1000));
+    if (typeof window !== 'undefined' && window.matchMedia && this.ex.lv_set_color_scheme) {
+      const mq = window.matchMedia('(prefers-color-scheme: dark)');
+      this.ex.lv_set_color_scheme(mq.matches ? 1 : 0);
+      mq.addEventListener?.('change', (ev) => {
+        if (!this.ex) return;
+        this.ex.lv_set_color_scheme(ev.matches ? 1 : 0);
+        this._syncWidgetTheme();
+        this.scheduleRender();
+      });
+    }
     this.resize(true);
+  }
+
+  _readStatStr(kind, arg = 0) {
+    const n = this.ex.lv_stat(kind, arg);
+    return n > 0 ? this.readStr(this.ex.lv_stat(11, 0) >>> 0, n) : '';
+  }
+
+  getSiteThemes() {
+    if (!this.ex) return [];
+    const cnt = this.ex.lv_stat(12, 0), out = [];
+    for (let i = 0; i < cnt; i++) {
+      const t = parseThemeLine(this._readStatStr(13, i));
+      if (t) out.push(t);
+    }
+    return out;
+  }
+
+  getActiveTheme() { return this.ex ? parseThemeLine(this._readStatStr(14, 0)) : null; }
+
+  getSiteFonts() {
+    if (!this.ex) return [];
+    const cnt = this.ex.lv_stat(15, 0), out = [];
+    for (let i = 0; i < cnt; i++) {
+      const raw = this._readStatStr(16, i);
+      if (!raw) continue;
+      const p = raw.split('|');
+      out.push({ role: p[0], name: p[1], src: p[2], weight: Number(p[3]) || 400, style: p[4] || 'normal', integrity: p[5] || '' });
+    }
+    return out;
+  }
+
+  _syncWidgetTheme() {
+    const active = this.getActiveTheme();
+    if (!active) return;
+    this.themeName = active.name;
+    this.activeIsLight = active.isLight;
+    for (const w of this.lexwSurfaces.values()) w.setPalette(active);
+  }
+
+  _syncShellAssets() {
+    const fonts = this.getSiteFonts();
+    const nextMap = { ...DEFAULT_FONTS };
+    for (const f of fonts) {
+      if (f.role && f.name && nextMap[f.role]) nextMap[f.role] = `"${f.name}", ${DEFAULT_FONTS[f.role]}`;
+    }
+    this.fontMap = nextMap;
+    this.fontTables.clear();
+    this.atlas.reset(this._dpr);
+    loadDeclaredFonts(fonts, () => {
+      if (!this.ex) return;
+      this.fontTables.clear();
+      this.atlas.reset(this._dpr);
+      if (this.ex.lv_invalidate_layout) this.ex.lv_invalidate_layout();
+      this.scheduleRender();
+    });
+    this._syncWidgetTheme();
   }
 
   readStr(p, n) { return this.decoder.decode(new Uint8Array(this.memory.buffer, p >>> 0, n >>> 0)); }
@@ -320,7 +394,12 @@ export class LexViewHost {
     try { return fn(p, enc.length); } finally { this.ex.wasm_free(p); }
   }
 
-  loadShell(src) { this.scrollY = 0; this._clearSlots(); return this.withWasmStr(src, (p, n) => this.ex.lv_load_shell(p, n)); }
+  loadShell(src) {
+    this.scrollY = 0; this._clearSlots();
+    const n = this.withWasmStr(src, (p, n2) => this.ex.lv_load_shell(p, n2));
+    this._syncShellAssets();
+    return n;
+  }
   loadDoc(src) { this.scrollY = 0; this._clearSlots(); return this.withWasmStr(src, (p, n) => this.ex.lv_load_doc(p, n)); }
   mountStream(key, kind, src) {
     return this.withWasmStr(key, (kp, kn) => this.withWasmStr(src, (dp, dn) => this.ex.lv_mount_stream(kp, kn, kind, dp, dn)));
@@ -331,7 +410,11 @@ export class LexViewHost {
   setTheme(name) {
     this.themeName = name;
     this.withWasmStr(name, (p, n) => this.ex.lv_set_theme(p, n));
-    for (const w of this.lexwSurfaces.values()) w.setTheme(name);
+    this._syncWidgetTheme();
+  }
+  setColorScheme(isDark) {
+    if (this.ex?.lv_set_color_scheme) this.ex.lv_set_color_scheme(isDark ? 1 : 0);
+    this._syncWidgetTheme();
   }
   setReaderScale(pct) { this.ex.lv_set_reader_scale(pct); }
   setParam(k, v) { this.withWasmStr(k, (kp, kn) => this.withWasmStr(v, (vp, vn) => this.ex.lv_set_param(kp, kn, vp, vn))); }
@@ -731,7 +814,7 @@ export class LexViewHost {
 
         // Real images render directly via WebGL2 ImageTexPool — zero DOM <img>, zero Blink MemoryCache leak!
         if (kind === 3) {
-          const resolved = resolveImageUri(uri, this.themeName);
+          const resolved = resolveImageUri(uri, this.activeIsLight ? 'light' : this.themeName);
           if (isRealImageUrl(resolved)) {
             if (state >= 1) {
               activeTex.add(id);

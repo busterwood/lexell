@@ -215,6 +215,62 @@ ex.lv_render();
 assert.equal(ex.lv_stat(0, 0), 2, `expected 2 active slots (1 mount + 1 image), got ${ex.lv_stat(0, 0)}`);
 const heapEnd = ex.wasm_heap_used();
 assert.ok(heapEnd < heapBaseline + 64 * 1024, `WASM heap accumulated across 16 docs: baseline=${heapBaseline} B, end=${heapEnd} B`);
-console.log(`PASS [5/5] Multi-doc stream & slot eviction verified across 17 docs (activeSlots=2, heap=${heapBaseline}->${heapEnd} B)`);
+console.log(`PASS [5/6] Multi-doc stream & slot eviction verified across 17 docs (activeSlots=2, heap=${heapBaseline}->${heapEnd} B)`);
+
+// 6. Verify custom <Theme scheme="light|dark"> + <Font role="display|body|serif|mono"> + 0x27/0x28 TLV round-trip
+const brandedShell = `<Shell dir="col" w="grow" h="grow" theme="auto">
+  <Theme name="postmark-paper" label="Paper" scheme="light" bg="#faf7f2" surface="#f2ece2" text="#1f1b16" accent="#b45309" />
+  <Theme name="postmark-night" label="Night" scheme="dark" bg="#141210" surface="#1e1b18" text="#f4efe6" accent="#f59e0b" />
+  <Font role="display" name="Newsreader" src="/static/fonts/newsreader-700.woff2" weight="700" integrity="sha256-deadbeef" />
+  <Font role="body" name="Plus Jakarta Sans" src="/static/fonts/jakarta-400.woff2" weight="400" />
+  <Font role="serif" name="Newsreader" src="/static/fonts/newsreader-400.woff2" weight="400" style="italic" />
+  <Row h="fixed(48)" pad="0 4" align="center" bg="surface">
+    <Text font="display" weight="bold" size="lg">Postmark</Text>
+  </Row>
+  <Viewport w="grow(1)" h="grow(1)" bg="bg">
+    <Mount slot="reader" src="/branded/letter.lexd" defer="eager" expect="doc" />
+  </Viewport>
+</Shell>`;
+
+// Verify 1-to-1 lossless TLV round-trip for OP_DECL_THEME (0x27) & OP_DECL_FONT (0x28)
+const tlvLen1 = withStr(brandedShell, (p, n) => ex.lv_encode_tlv(p, n));
+assert.ok(tlvLen1 > 120, `expected branded shell TLV > 120 B, got ${tlvLen1}`);
+const tlvBytes1 = new Uint8Array(wasmMemory.buffer.slice(ex.lv_tlv_buf_ptr() >>> 0, (ex.lv_tlv_buf_ptr() >>> 0) + tlvLen1));
+assert.ok(tlvBytes1.includes(0x27), "TLV must contain OP_DECL_THEME (0x27)");
+assert.ok(tlvBytes1.includes(0x28), "TLV must contain OP_DECL_FONT (0x28)");
+const pTlv = ex.wasm_alloc(tlvBytes1.length);
+new Uint8Array(wasmMemory.buffer, pTlv >>> 0, tlvBytes1.length).set(tlvBytes1);
+const decLen = ex.lv_decode_tlv_to_text(pTlv, tlvBytes1.length);
+ex.wasm_free(pTlv);
+const decText = readStr(ex.lv_tlv_text_ptr() >>> 0, decLen);
+assert.ok(decText.includes('<Theme name="postmark-paper" scheme="light"'), "Decoded TLV must contain light Theme");
+assert.ok(decText.includes('<Font role="display" name="Newsreader"'), "Decoded TLV must contain display Font");
+const tlvLen2 = withStr(decText, (p, n) => ex.lv_encode_tlv(p, n));
+const tlvBytes2 = new Uint8Array(wasmMemory.buffer.slice(ex.lv_tlv_buf_ptr() >>> 0, (ex.lv_tlv_buf_ptr() >>> 0) + tlvLen2));
+assert.deepEqual(Array.from(tlvBytes2), Array.from(tlvBytes1), "OP_DECL_THEME & OP_DECL_FONT TLV round-trip must be byte-identical");
+
+// Verify auto light/dark scheme resolution + declared theme/font metadata + STYLE_DISPLAY/STYLE_SERIF flags
+withStr(brandedShell, (p, n) => ex.lv_load_shell(p, n));
+withStr("/branded/letter.lexd", (kp, kn) => withStr("# Evening Dispatch\n\nCalm serif body prose.\n", (dp, dn) => ex.lv_mount_stream(kp, kn, 2, dp, dn)));
+assert.equal(ex.lv_stat(12, 0), 2, "Expected 2 declared themes");
+assert.equal(ex.lv_stat(15, 0), 3, "Expected 3 declared fonts");
+const readStatStr = (k, a = 0) => { const n = ex.lv_stat(k, a); return n > 0 ? readStr(ex.lv_stat(11, 0) >>> 0, n) : ""; };
+ex.lv_set_color_scheme(0); // OS Light
+const activeLight = readStatStr(14, 0);
+assert.ok(activeLight.startsWith("postmark-paper|") && activeLight.includes("|#faf7f2|") && activeLight.includes("|#b45309|"), `expected postmark-paper active in light mode, got ${activeLight}`);
+ex.lv_set_color_scheme(1); // OS Dark
+const activeDark = readStatStr(14, 0);
+assert.ok(activeDark.startsWith("postmark-night|") && activeDark.includes("|#141210|") && activeDark.includes("|#f59e0b|"), `expected postmark-night active in dark mode, got ${activeDark}`);
+assert.ok(readStatStr(16, 0).startsWith("display|Newsreader|/static/fonts/newsreader-700.woff2|700|normal|sha256-deadbeef"), "Font 0 metadata mismatch");
+
+ex.lv_render();
+const brandedTexts = readTexts();
+const brandTitle = brandedTexts.find((t) => t.text === "Postmark");
+const docH1 = brandedTexts.find((t) => t.text.includes("Evening"));
+const docBody = brandedTexts.find((t) => t.text.includes("Calm"));
+assert.ok(brandTitle && (brandTitle.style & 32) !== 0, "Text font=display must emit STYLE_DISPLAY (32)");
+assert.ok(docH1 && (docH1.style & 32) !== 0, "LexDoc H1 must emit STYLE_DISPLAY (32)");
+assert.ok(docBody && (docBody.style & 64) !== 0, "LexDoc body must emit STYLE_SERIF (64) when serif font declared");
+console.log(`PASS [6/6] Custom <Theme scheme=light|dark> + <Font role=display|body|serif> + 0x27/0x28 TLV round-trip verified (${tlvLen1} B)`);
 
 console.log("\nALL STAGE 4 LEXDOC TABLE & IMAGE TESTS PASSED!");
