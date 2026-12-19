@@ -299,6 +299,7 @@ pub type Heap = record {
     pub strMarkQueue: []js_val.JsVal
     pub minorGcRuns: int
     pub majorGcRuns: int
+    pub gcEpoch: i32
     pub needMinorGc: bool
     pub needMajorGc: bool
     // Host embedding, GC rooting, OOM guard & ArrayBuffer GC management
@@ -453,6 +454,7 @@ pub fn newHeap(): Heap {
         strMarkQueue: withCapacity(256),
         minorGcRuns: 0,
         majorGcRuns: 0,
+        gcEpoch: i32(1),
         needMinorGc: false,
         needMajorGc: false,
         tempRoots: withCapacity(32),
@@ -1519,14 +1521,72 @@ pub fn (h: mut &Heap) concatStr(a: js_val.JsVal, b: js_val.JsVal): js_val.JsVal 
     })
 }
 
+pub fn (h: mut &Heap) strHash32(v: js_val.JsVal): u32 {
+    var hash: int = 2166136261
+    if js_val.isInlineStr(v) {
+        let ln = js_val.inlineStrLen(v)
+        for i in 0..ln {
+            hash = ((hash ^ int(js_val.inlineStrByte(v, i))) *% 16777619) & 0xFFFFFFFF
+        }
+        return u32(hash)
+    }
+    if js_val.isHeapStr(v) {
+        let id = int(js_val.hstrId(v))
+        let isHeap = js_val.hstrIsHeap(v)
+        if isHeap && (h.heapStrs[id].flags & HSTR_ROPE) != byte(0) { h.flattenStr(v) }
+        let s: &str = if isHeap { &h.heapStrs[id].text } else { &h.symNames[id] }
+        let n = len(s)
+        for i in 0..n {
+            hash = ((hash ^ int(strByte(s, i))) *% 16777619) & 0xFFFFFFFF
+        }
+        return u32(hash)
+    }
+    return u32(hash)
+}
+
 pub fn (h: mut &Heap) strEq(a: js_val.JsVal, b: js_val.JsVal): bool {
     if a == b { return true }
-    if js_val.isInlineStr(a) || js_val.isInlineStr(b) { return false }
+    let aIstr = js_val.isInlineStr(a)
+    let bIstr = js_val.isInlineStr(b)
+    if aIstr && bIstr { return false }
+    if aIstr || bIstr {
+        let iv = if aIstr { a } else { b }
+        let hv = if aIstr { b } else { a }
+        if !js_val.isHeapStr(hv) { return false }
+        let ln = js_val.inlineStrLen(iv)
+        if h.strByteLen(hv) != ln { return false }
+        let hid = int(js_val.hstrId(hv))
+        if js_val.hstrIsHeap(hv) {
+            if (h.heapStrs[hid].flags & HSTR_ROPE) != byte(0) { h.flattenStr(hv) }
+            let s = &h.heapStrs[hid].text
+            for i in 0..ln {
+                if js_val.inlineStrByte(iv, i) != strByte(s, i) { return false }
+            }
+            return true
+        }
+        let s = &h.symNames[hid]
+        for i in 0..ln {
+            if js_val.inlineStrByte(iv, i) != strByte(s, i) { return false }
+        }
+        return true
+    }
     if !js_val.isHeapStr(a) || !js_val.isHeapStr(b) { return false }
+    let aHeap = js_val.hstrIsHeap(a)
+    let bHeap = js_val.hstrIsHeap(b)
     // Both interned symbols -> equality is already `a == b`
-    if !js_val.hstrIsHeap(a) && !js_val.hstrIsHeap(b) { return false }
+    if !aHeap && !bHeap { return false }
     if h.strByteLen(a) != h.strByteLen(b) { return false }
-    return h.strToLex(a) == h.strToLex(b)
+    let idA = int(js_val.hstrId(a))
+    let idB = int(js_val.hstrId(b))
+    if aHeap && (h.heapStrs[idA].flags & HSTR_ROPE) != byte(0) { h.flattenStr(a) }
+    if bHeap && (h.heapStrs[idB].flags & HSTR_ROPE) != byte(0) { h.flattenStr(b) }
+    let sa: &str = if aHeap { &h.heapStrs[idA].text } else { &h.symNames[idA] }
+    let sb: &str = if bHeap { &h.heapStrs[idB].text } else { &h.symNames[idB] }
+    let ln = len(sa)
+    for i in 0..ln {
+        if strByte(sa, i) != strByte(sb, i) { return false }
+    }
+    return true
 }
 
 pub fn (h: &Heap) isTruthy(v: js_val.JsVal): bool {
@@ -2132,7 +2192,7 @@ pub fn (h: mut &Heap) dequeueMicrotask(): js_val.JsVal {
 // Bitmasks for reserved schemas 0..31 (all user schemas >= 32 have varAux + can be cap7).
 // Bits clear in VAR_AUX_MASK: 4(CLOSURE), 9(NATIVE_FN), 11(REGEXP), 13(ARRAY_BUFFER), 14(TYPED_ARRAY), 16..31
 const VAR_AUX_MASK: u32 = 0x000095EF
-const CAP7_MASK: u32    = 0x0420D5EF // adds bit 14 (SCHEMA_TYPED_ARRAY) + bit 21 (SCHEMA_MAP) + bit 26 (SCHEMA_GENERATOR)
+const CAP7_MASK: u32    = 0x05E0D5EF // adds bit 14 (SCHEMA_TYPED_ARRAY) + bits 21..24 (MAP/SET/WEAKMAP/WEAKSET) + bit 26 (SCHEMA_GENERATOR)
 
 fn shapeHasVarAux(sid: u32): bool {
     return sid >= FIRST_USER_SCHEMA || ((VAR_AUX_MASK >> int(sid)) & u32(1)) != u32(0)
@@ -2534,6 +2594,9 @@ pub fn (h: mut &Heap) collectMinor(stackBase: ptr, activeRbx: ptr): GcStats {
     while len(h.greyQueue) > 0 { let _d = pop(mut &h.greyQueue) }
 
     // 5. O(1) Nursery reset
+    if promoted > 0 {
+        h.gcEpoch = if h.gcEpoch >= i32(2000000000) { i32(1) } else { h.gcEpoch + i32(1) }
+    }
     h.nurseryTop = NURSERY_BASE
     h.markTripwire = NURSERY_BASE + u32(256 * 1024)
     if h.megaHasNursery { h.clearMegaCaches() }
