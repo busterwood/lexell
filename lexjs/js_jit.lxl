@@ -117,6 +117,7 @@ const SLOW_INTRINSIC: int      = 51
 const SLOW_LBBV_COMPILE: int   = 52
 const SLOW_STACK_OVERFLOW: int = 53
 const SLOW_QUOTA_CHECK: int    = 54
+const SLOW_LD_PROP_SYM: int    = 55
 
 // TypeCtx abstract types
 const TY_UNK: byte   = 0
@@ -1924,6 +1925,1011 @@ fn emitLbbvStub(cb: mut &x64_v3.Buf, bridgeAddr: int, fnId: int, targetPc: int):
 }
 
 // Check whether `tf` is safe and small enough to inline at the current depth & call chain.
+// ---- Wave 45B: Leaf Constructor Inlining & Direct Final-Shape Allocation ----
+const SC_CONST: byte     = 0
+const SC_ARG_RAW: byte   = 1
+const SC_ARG_OR_0: byte  = 2
+const SC_ARG_DEF: byte   = 3
+
+type SimpleCtorPlan = record {
+    ctorFnId: int
+    initFnId: int
+    baseShape: u32
+    finalShape: u32
+    isCustom: bool
+    isForwarder: bool
+    expectedInitPacked: u32
+    numSlots: int
+    isCap7: bool
+    slotSym: []u32
+    slotKind: []byte
+    slotArg: []int
+    slotConst: []u64
+}
+
+fn specValForImm(s: int): js_val.JsVal {
+    if s == 0 { return js_val.JS_UNDEF }
+    if s == 1 { return js_val.JS_NULL }
+    if s == 2 { return js_val.JS_FALSE }
+    return js_val.JS_TRUE
+}
+
+fn decodeSimpleConstOp(inf: &js_bc.FunctionHeader, w: u32): Option[u64] {
+    let op = js_bc.opOf(w)
+    if op == js_bc.OP_LDA_SMI {
+        return Some(js_val.valInt(i32(js_bc.immSBx(w))))
+    }
+    if op == js_bc.OP_LDA_SPEC {
+        return Some(specValForImm(js_bc.regA(w)))
+    }
+    if op == js_bc.OP_LDA_CONST {
+        let bx = js_bc.immBx(w)
+        if bx >= len(inf.consts) { return None }
+        let cv = inf.consts[bx]
+        if js_val.isInt(cv) || js_val.isFloat(cv) || js_val.isBool(cv) ||
+           cv == js_val.JS_NULL || cv == js_val.JS_UNDEF {
+            return Some(cv)
+        }
+    }
+    return None
+}
+
+fn analyzeSimpleCtor(vm: &js_vm.Vm, initFnId: int, baseShape: u32): Option[SimpleCtorPlan] {
+    if initFnId < 0 || initFnId >= len(vm.functions) { return None }
+    if baseShape == js_val.NO_SHAPE || int(baseShape) >= len(vm.h.schemas) { return None }
+    let inf = &vm.functions[initFnId]
+    let n = len(inf.code)
+    if n < 2 || n > 64 || inf.isLazy || inf.isGenerator || inf.isAsync || inf.usesUpvals || inf.needsEnv || inf.hasLoops { return None }
+    if len(inf.excTable) > 0 || len(inf.switchTables) > 0 || !fnOnlyReturnsUndef(inf) { return None }
+    let arity = int(inf.arity)
+    if arity > 8 { return None }
+
+    var argDefSet = array(10, false)
+    var argOr0Set = array(10, false)
+    var argDefVal = array(10, u64(0))
+    var curShape = baseShape
+    var slotSym: []u32 = []
+    var slotKind: []byte = []
+    var slotArg: []int = []
+    var slotConst: []u64 = []
+
+    var ip = 0
+    // 1. Optional default-arg preamble:
+    //    (a) `if (arg === undefined) arg = <const>;` -> LDA_SPEC 0; EQ_STRICT arg; JMP_FALSE +2; <const>; STAR arg
+    //    (b) `if (!arg) arg = 0;` (Color.initialize!) -> LDAR arg; NOT; JMP_FALSE +2; LDA_SMI 0; STAR arg
+    while ip + 4 < n {
+        let w0 = inf.code[ip]
+        let w1 = inf.code[ip + 1]
+        let w2 = inf.code[ip + 2]
+        let w3 = inf.code[ip + 3]
+        let w4 = inf.code[ip + 4]
+        if js_bc.opOf(w0) == js_bc.OP_LDA_SPEC && js_bc.regA(w0) == 0 &&
+           js_bc.opOf(w1) == js_bc.OP_EQ_STRICT &&
+           js_bc.opOf(w2) == js_bc.OP_JMP_FALSE && js_bc.immSBx(w2) == 2 &&
+           js_bc.opOf(w4) == js_bc.OP_STAR {
+            let argR = js_bc.regA(w1)
+            if argR >= 1 && argR <= arity && js_bc.regA(w4) == argR && !argDefSet[argR] && !argOr0Set[argR] {
+                match decodeSimpleConstOp(inf, w3) {
+                    Some(dv) {
+                        argDefSet[argR] = true
+                        argDefVal[argR] = dv
+                        ip += 5
+                        continue
+                    }
+                    None {}
+                }
+            }
+        }
+        if js_bc.opOf(w0) == js_bc.OP_LDAR &&
+           js_bc.opOf(w1) == js_bc.OP_NOT &&
+           js_bc.opOf(w2) == js_bc.OP_JMP_FALSE && js_bc.immSBx(w2) == 2 &&
+           js_bc.opOf(w3) == js_bc.OP_LDA_SMI && js_bc.immSBx(w3) == 0 &&
+           js_bc.opOf(w4) == js_bc.OP_STAR {
+            let argR = js_bc.regA(w0)
+            if argR >= 1 && argR <= arity && js_bc.regA(w4) == argR && !argDefSet[argR] && !argOr0Set[argR] {
+                argOr0Set[argR] = true
+                ip += 5
+                continue
+            }
+        }
+        break
+    }
+
+    // 2. Straight-line `this.prop = <arg | arg?arg:0 | const>` sequence
+    while ip < n {
+        let w0 = inf.code[ip]
+        let op0 = js_bc.opOf(w0)
+        // Epilogue: `LDA_SPEC 0; RET` or `RET`
+        if op0 == js_bc.OP_RET { ip += 1; break }
+        if op0 == js_bc.OP_LDA_SPEC && js_bc.regA(w0) == 0 && ip + 1 < n && js_bc.opOf(inf.code[ip + 1]) == js_bc.OP_RET {
+            ip += 2; break
+        }
+
+        var sk: byte = SC_CONST
+        var sa = 0
+        var sc: u64 = u64(0)
+        var stIc = -1
+        var step = 0
+
+        // Pattern A: `arg ? arg : 0` -> LDAR arg; JMP_FALSE +2; LDAR arg; JMP +1; LDA_SMI 0; ST_THIS_PROP_IC
+        if ip + 5 < n && op0 == js_bc.OP_LDAR &&
+           js_bc.opOf(inf.code[ip + 1]) == js_bc.OP_JMP_FALSE && js_bc.immSBx(inf.code[ip + 1]) == 2 &&
+           js_bc.opOf(inf.code[ip + 2]) == js_bc.OP_LDAR && js_bc.regA(inf.code[ip + 2]) == js_bc.regA(w0) &&
+           js_bc.opOf(inf.code[ip + 3]) == js_bc.OP_JMP && js_bc.immSBx(inf.code[ip + 3]) == 1 &&
+           js_bc.opOf(inf.code[ip + 4]) == js_bc.OP_LDA_SMI && js_bc.immSBx(inf.code[ip + 4]) == 0 &&
+           js_bc.opOf(inf.code[ip + 5]) == js_bc.OP_ST_THIS_PROP_IC {
+            let argR = js_bc.regA(w0)
+            if argR < 1 || argR > arity || argDefSet[argR] { return None }
+            sk = SC_ARG_OR_0; sa = argR - 1; stIc = js_bc.immBx(inf.code[ip + 5]); step = 6
+        } else if ip + 1 < n && op0 == js_bc.OP_LDAR && js_bc.opOf(inf.code[ip + 1]) == js_bc.OP_ST_THIS_PROP_IC {
+            let argR = js_bc.regA(w0)
+            if argR < 1 || argR > arity { return None }
+            if argOr0Set[argR] {
+                sk = SC_ARG_OR_0; sa = argR - 1
+            } else if argDefSet[argR] {
+                sk = SC_ARG_DEF; sa = argR - 1; sc = argDefVal[argR]
+            } else {
+                sk = SC_ARG_RAW; sa = argR - 1
+            }
+            stIc = js_bc.immBx(inf.code[ip + 1]); step = 2
+        } else if ip + 1 < n && js_bc.opOf(inf.code[ip + 1]) == js_bc.OP_ST_THIS_PROP_IC {
+            match decodeSimpleConstOp(inf, w0) {
+                Some(cv) { sk = SC_CONST; sc = cv; stIc = js_bc.immBx(inf.code[ip + 1]); step = 2 }
+                None { return None }
+            }
+        } else {
+            return None
+        }
+
+        if len(slotSym) >= 7 { return None }
+        let icBase = inf.icBaseOff
+        if vm.ics.getState(icBase, stIc) != u16(1) { return None }
+        if vm.ics.getFlags(icBase, stIc) != js_bc.IC_FLAG_TRANS { return None }
+        if vm.ics.getShape(icBase, stIc, 0) != curShape { return None }
+        if int(vm.ics.getSlot(icBase, stIc, 0)) != len(slotSym) { return None }
+        let sym = vm.ics.getKeySym(icBase, stIc)
+        if vm.hasAccessorForSym(sym) { return None }
+        let nextSid = u32(vm.ics.getMonoPtr(icBase, stIc))
+        if nextSid < js_cage.FIRST_USER_SCHEMA || int(nextSid) >= len(vm.h.schemas) { return None }
+
+        append(mut &slotSym, sym)
+        append(mut &slotKind, sk)
+        append(mut &slotArg, sa)
+        append(mut &slotConst, sc)
+        curShape = nextSid
+        ip += step
+    }
+
+    if ip != n || len(slotSym) == 0 || curShape == baseShape { return None }
+    return Some(SimpleCtorPlan{
+        ctorFnId: initFnId,
+        initFnId: initFnId,
+        baseShape: baseShape,
+        finalShape: curShape,
+        isCustom: false,
+        isForwarder: false,
+        expectedInitPacked: u32(0),
+        numSlots: len(slotSym),
+        isCap7: len(slotSym) > 3 || inf.ctorCap7,
+        slotSym: slotSym,
+        slotKind: slotKind,
+        slotArg: slotArg,
+        slotConst: slotConst
+    })
+}
+
+fn resolveSimpleNewSite(vm: &js_vm.Vm, f: &js_bc.FunctionHeader, pc: int): Option[SimpleCtorPlan] {
+    var nsIdx = -1
+    let upc = u32(pc)
+    for i in 0..len(f.newSites) {
+        if f.newSites[i].pc == upc { nsIdx = i; break }
+    }
+    if nsIdx < 0 { return None }
+    let ns = &f.newSites[nsIdx]
+    if ns.ctorFnId == u32(0xFFFFFFFF) || int(ns.ctorFnId) >= len(vm.functions) { return None }
+    let ctorFn = int(ns.ctorFnId)
+    let baseSid = ns.ctorSid
+    if baseSid == js_val.NO_SHAPE || baseSid >= u32(js_cage.SCHEMA_PROTO_SLOTS) || int(baseSid) >= len(vm.h.schemas) { return None }
+    let cf = &vm.functions[ctorFn]
+    let isFwd = cf.forwardCtorSym != js_val.NO_SYM
+    var initFn = ctorFn
+    var expPacked: u32 = u32(0)
+    if isFwd {
+        if !ns.isCustom { return None }
+        expPacked = vm.h.getSchemaInitFn(baseSid)
+        if expPacked == u32(0) { return None }
+        initFn = int((expPacked & u32(0x7FFFFFFF)) - u32(1))
+    }
+    match analyzeSimpleCtor(vm, initFn, baseSid) {
+        Some(p) {
+            var res = p
+            res.ctorFnId = ctorFn
+            res.initFnId = initFn
+            res.isCap7 = res.isCap7 || (!isFwd && cf.ctorCap7)
+            res.isCustom = ns.isCustom
+            res.isForwarder = isFwd
+            res.expectedInitPacked = expPacked
+            return Some(res)
+        }
+        None { return None }
+    }
+}
+
+fn warmForwardNewSitesForFn(jit: &JitEngine, vm: mut &js_vm.Vm, fnId: int) {
+    if fnId < 0 || fnId >= len(vm.functions) { return }
+    let nSites = len(vm.functions[fnId].newSites)
+    for si in 0..nSites {
+        let ctorFnU = vm.functions[fnId].newSites[si].ctorFnId
+        let baseSid = vm.functions[fnId].newSites[si].ctorSid
+        let isCust = vm.functions[fnId].newSites[si].isCustom
+        if ctorFnU == u32(0xFFFFFFFF) || int(ctorFnU) >= len(vm.functions) { continue }
+        let ctorFn = int(ctorFnU)
+        if !isCust {
+            // Ensure fnTable[ctorFn].ctorInfo is populated even if ctorFn hasn't been Tier-1 compiled yet!
+            if ctorFn < FN_TABLE_SLOTS && vm.functions[ctorFn].protoObjOff != u32(0) {
+                let prevMeta = js_cage.peekU64(jit.fnTable, ctorFn * 2 + 1)
+                if (prevMeta >> 32) == u64(0) {
+                    let cap7Bit = if vm.functions[ctorFn].ctorCap7 { u32(0x80000000) } else { u32(0) }
+                    let ci = cap7Bit | (vm.functions[ctorFn].ctorSchemaId & u32(0x7FFFFFFF))
+                    js_cage.pokeU64(jit.fnTable, ctorFn * 2 + 1, (u64(ci) << 32) | (prevMeta & u64(0xFFFFFFFF)))
+                }
+            }
+            continue
+        }
+        if vm.functions[ctorFn].forwardCtorSym == js_val.NO_SYM {
+            let fsym = detectForwardCtorSym(vm, &vm.functions[ctorFn])
+            if fsym != js_val.NO_SYM { vm.functions[ctorFn].forwardCtorSym = fsym }
+        }
+        let fwdSym = vm.functions[ctorFn].forwardCtorSym
+        if fwdSym == js_val.NO_SYM || baseSid >= u32(js_cage.SCHEMA_PROTO_SLOTS) || int(baseSid) >= len(vm.h.schemas) { continue }
+        if vm.h.getSchemaInitFn(baseSid) != u32(0) { continue }
+        let po = vm.h.schemas[int(baseSid)].protoOff
+        let fpApply = vm.h.getOwnProp(vm.h.funcProtoOff, vm.symApply)
+        let applyClean = js_val.isObj(fpApply) &&
+                         vm.h.cellShape(js_val.asObjOff(fpApply)) == js_cage.SCHEMA_NATIVE_FN &&
+                         vm.h.cellAuxRaw(js_val.asObjOff(fpApply)) == js_vm.NAT_FN_APPLY
+        if po != u32(0) && applyClean {
+            let initV = vm.h.getProp(po, fwdSym)
+            if js_val.isObj(initV) && vm.h.cellShape(js_val.asObjOff(initV)) == js_cage.SCHEMA_CLOSURE {
+                let initFn = int(vm.h.cellAuxRaw(js_val.asObjOff(initV)))
+                if initFn >= 0 && initFn < len(vm.functions) {
+                    if vm.functions[initFn].isLazy { vm.materializeLazyFn(initFn) }
+                    let inf = &vm.functions[initFn]
+                    if !inf.isGenerator && !inf.isAsync && !inf.usesUpvals && !inf.needsEnv &&
+                       inf.forwardCtorSym == js_val.NO_SYM && fnOnlyReturnsUndef(inf) {
+                        let iCap7 = if inf.ctorCap7 { u32(0x80000000) } else { u32(0) }
+                        vm.h.setSchemaInitFn(baseSid, iCap7 | u32(initFn + 1))
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn emitArgOrZeroCheck(hb: mut &x64_v3.Buf, valReg: int, tmpReg: int) {
+    // Replaces falsy `valReg` with `valInt(0)` (`R15`)! 100% ES-exact (handles 0, -0, +0, NaN, false, null, undef, "")!
+    hb.movRR(tmpReg, valReg)
+    hb.shrImm(tmpReg, 48)
+    // 1. TAG16_INT: truthy iff low32 != 0
+    hb.cmp32Imm(tmpReg, int(js_val.TAG16_INT))
+    let pNotInt = hb.jccRel32(x64_v3.CC_NE)
+    hb.test32RR(valReg, valReg)
+    let pKeepInt = hb.jccRel32(x64_v3.CC_NE)
+    let pZero1 = hb.jmpRel32()
+
+    // 2. Normal/Inf f64 (`(tag & 0x7FFF) < TAG16_NAN`): truthy iff `(val << 1) != 0` (+0.0 & -0.0 are falsy!)
+    hb.patchRel32(pNotInt, hb.pos())
+    hb.mov32RR(x64_v3.R10, tmpReg)
+    hb.and32Imm(x64_v3.R10, 0x7FFF)
+    hb.cmp32Imm(x64_v3.R10, int(js_val.TAG16_NAN))
+    let pNotF64 = hb.jccRel32(x64_v3.CC_AE)
+    hb.movRR(x64_v3.R10, valReg)
+    hb.shlImm(x64_v3.R10, 1)
+    hb.cmpImm(x64_v3.R10, 0)
+    let pKeepF64 = hb.jccRel32(x64_v3.CC_NE)
+    let pZero2 = hb.jmpRel32()
+
+    // 3. Special / NaN / Empty-string (`TAG16_ISTR_BASE` len 0): falsy unless JS_TRUE or non-empty str/obj!
+    hb.patchRel32(pNotF64, hb.pos())
+    hb.cmp32Imm(tmpReg, int(js_val.TAG16_NAN))
+    let pZero3 = hb.jccRel32(x64_v3.CC_E)
+    hb.cmp32Imm(tmpReg, int(js_val.TAG16_ISTR_BASE))
+    let pZero4 = hb.jccRel32(x64_v3.CC_E)
+    hb.cmp32Imm(tmpReg, int(js_val.TAG16_SPECIAL))
+    let pKeepOther = hb.jccRel32(x64_v3.CC_NE)
+    hb.movImm64(x64_v3.R10, js_val.JS_TRUE)
+    hb.cmpRR(valReg, x64_v3.R10)
+    let pKeepTrue = hb.jccRel32(x64_v3.CC_E)
+
+    let zeroPos = hb.pos()
+    hb.patchRel32(pZero1, zeroPos)
+    hb.patchRel32(pZero2, zeroPos)
+    hb.patchRel32(pZero3, zeroPos)
+    hb.patchRel32(pZero4, zeroPos)
+    hb.movRR(valReg, x64_v3.R15) // valInt(0)
+
+    let donePos = hb.pos()
+    hb.patchRel32(pKeepInt, donePos)
+    hb.patchRel32(pKeepF64, donePos)
+    hb.patchRel32(pKeepOther, donePos)
+    hb.patchRel32(pKeepTrue, donePos)
+}
+
+// ---- Wave 45C: Value-Record Scalar Replacement (VRSR, lxlc opt.lxl style) ----
+type SrVarDesc = record {
+    shape: u32
+    numSlots: int
+    slotSym: []u32
+    stackBase: int // slot index relative to current RBX (can be negative inside an inlined callee!)
+}
+
+type SrCtx = record {
+    active: bool
+    vars: []SrVarDesc
+    pcDefSr: []int       // -1 none, -2 dead OP_NEW_CALL, >= 0 index into vars[]
+    pcSkipStar: []bool   // true for STAR v right after defPc (virtual var!)
+    pcBindDynSr: []int   // >= 0: STAR v at pc binds dynRegSr[v] = idx (for reused temp call-arg slots!)
+    regSr: []int         // vreg -> index into vars[] (permanent binding for local/param)
+    retSrIdx: int        // >= 0 if inlined factory returns directly into vars[retSrIdx]
+    retNewPc: int        // pc of OP_NEW_CALL inside factory producing vars[retSrIdx]
+    retLocalReg: int     // -1 for Form 1 (NEW_CALL; RET), >= 0 for Form 2 (NEW_CALL; STAR loc; ...; LDAR loc; RET)
+    extraFrameSlots: int
+}
+
+type ScalarFactoryPlan = record {
+    sc: SimpleCtorPlan
+    newPc: int
+    localReg: int
+}
+
+fn emptySrCtx(): SrCtx {
+    return SrCtx{
+        active: false, vars: [], pcDefSr: [], pcSkipStar: [], pcBindDynSr: [], regSr: [],
+        retSrIdx: -1, retNewPc: -1, retLocalReg: -1, extraFrameSlots: 0
+    }
+}
+
+fn findSrSymSlot(sv: &SrVarDesc, sym: u32): int {
+    for j in 0..sv.numSlots {
+        if sv.slotSym[j] == sym { return j }
+    }
+    return -1
+}
+
+fn getRegSr(sr: &SrCtx, dynRegSr: &[]int, r: int): int {
+    if !sr.active { return -1 }
+    if r >= 0 && r < len(dynRegSr) && dynRegSr[r] >= 0 { return dynRegSr[r] }
+    if r >= 0 && r < len(sr.regSr) { return sr.regSr[r] }
+    return -1
+}
+
+fn opIsBranchOrCall(op: byte): bool {
+    return op == js_bc.OP_JMP || op == js_bc.OP_JMP_TRUE || op == js_bc.OP_JMP_FALSE ||
+           (op >= js_bc.OP_JMP_LT_R && op <= js_bc.OP_JMP_NE_R) ||
+           op == js_bc.OP_JMP_LT_SMI || op == js_bc.OP_INC_LT_LOOP ||
+           op == js_bc.OP_CALL || op == js_bc.OP_CALL_DIRECT || op == js_bc.OP_CALL_METH_IC ||
+           op == js_bc.OP_NEW_CALL || op == js_bc.OP_RET || op == js_bc.OP_THROW || op == js_bc.OP_SWITCH_TABLE
+}
+
+fn opReadsRegInSr(w: u32, r: int): bool {
+    let op = js_bc.opOf(w)
+    let a = js_bc.regA(w)
+    let b = js_bc.regB(w)
+    if op == js_bc.OP_LDAR || op == js_bc.OP_LD_PROP_IC || op == js_bc.OP_ST_PROP_IC ||
+       op == js_bc.OP_LD_ELEM || op == js_bc.OP_ST_ELEM || op == js_bc.OP_DEL_PROP ||
+       op == js_bc.OP_INC_R || op == js_bc.OP_DEC_R || op == js_bc.OP_INC_LT_LOOP ||
+       op == js_bc.OP_IN || op == js_bc.OP_INSTANCEOF ||
+       op == js_bc.OP_ADD_R || op == js_bc.OP_SUB_R || op == js_bc.OP_MUL_R || op == js_bc.OP_DIV_R || op == js_bc.OP_MOD_R ||
+       op == js_bc.OP_BIT_AND || op == js_bc.OP_BIT_OR || op == js_bc.OP_BIT_XOR ||
+       op == js_bc.OP_SHL_R || op == js_bc.OP_SHR_R || op == js_bc.OP_USHR_R ||
+       (op >= js_bc.OP_EQ_STRICT && op <= js_bc.OP_GE_R) ||
+       (op >= js_bc.OP_JMP_LT_R && op <= js_bc.OP_JMP_NE_R) {
+        if a == r { return true }
+    }
+    if op == js_bc.OP_MOV || op == js_bc.OP_ST_ELEM {
+        if b == r { return true }
+    }
+    if op == js_bc.OP_INC_LT_LOOP && b == r { return true }
+    if op == js_bc.OP_CALL_METH_IC || op == js_bc.OP_CALL_DIRECT || op == js_bc.OP_CALL || op == js_bc.OP_NEW_CALL {
+        // Call window reads `a .. a + argc` (and `a - 3` for CALL/NEW_CALL)
+        if r == a { return true }
+        if (op == js_bc.OP_CALL || op == js_bc.OP_NEW_CALL) && (r == a - 3 || (r >= a && r <= a + b)) { return true }
+        if op == js_bc.OP_CALL_METH_IC && r >= a && r <= a + 8 { return true }
+        if op == js_bc.OP_CALL_DIRECT && r >= a && r <= a + 8 { return true }
+    }
+    return false
+}
+
+fn opWritesRegInSr(w: u32): int {
+    let op = js_bc.opOf(w)
+    if op == js_bc.OP_STAR || op == js_bc.OP_MOV || op == js_bc.OP_INC_R || op == js_bc.OP_DEC_R || op == js_bc.OP_INC_LT_LOOP {
+        return js_bc.regA(w)
+    }
+    return -1
+}
+
+fn resolveMonoMethTarget(vm: &js_vm.Vm, icBase: int, bx: int, expectedShape: u32): int {
+    let st = int(vm.ics.getState(icBase, bx))
+    if st != 1 { return -1 }
+    let lowFl = vm.ics.getFlags(icBase, bx) & u16(0xFF)
+    let sl = vm.ics.getSlot(icBase, bx, 0)
+    if (sl & u16(0x8000)) != u16(0) { return -1 }
+    if lowFl == js_bc.IC_FLAG_METH {
+        if expectedShape != js_val.NO_SHAPE && vm.ics.getShape(icBase, bx, 0) != expectedShape { return -1 }
+        return int(sl)
+    }
+    if lowFl == js_bc.IC_FLAG_METH_OWN {
+        if expectedShape != js_val.NO_SHAPE { return -1 }
+        return int(sl)
+    }
+    return -1
+}
+
+fn paramDoesNotEscape(vm: &js_vm.Vm, tf: &js_bc.FunctionHeader, paramReg: int, slotSym: &[]u32): bool {
+    let n = len(tf.code)
+    let icBase = tf.icBaseOff
+    var pc = 0
+    while pc < n {
+        let w = tf.code[pc]
+        let op = js_bc.opOf(w)
+        if op == js_bc.OP_WIDE { return false }
+        if opWritesRegInSr(w) == paramReg { return false }
+        if paramReg == 0 && (op == js_bc.OP_LD_THIS_PROP_IC || op == js_bc.OP_ST_THIS_PROP_IC) {
+            let sym = vm.ics.getKeySym(icBase, js_bc.immBx(w))
+            var found = false
+            for j in 0..len(slotSym) { if slotSym[j] == sym { found = true; break } }
+            if !found { return false }
+            pc += 1
+            continue
+        }
+        if op == js_bc.OP_LDAR && js_bc.regA(w) == paramReg {
+            // Allowed use A: `LDAR p; NOT` (truthiness/null check like `if (!v || !w) throw ...`!)
+            if pc + 1 < n && js_bc.opOf(tf.code[pc + 1]) == js_bc.OP_NOT {
+                pc += 2
+                continue
+            }
+            // Allowed use B: `LDAR p; STAR tmp; LD_PROP_IC tmp, sym` (where sym is in slotSym and tmp is not reused!)
+            if pc + 2 < n && js_bc.opOf(tf.code[pc + 1]) == js_bc.OP_STAR &&
+               js_bc.opOf(tf.code[pc + 2]) == js_bc.OP_LD_PROP_IC {
+                let tmpR = js_bc.regA(tf.code[pc + 1])
+                if tmpR != paramReg && js_bc.regA(tf.code[pc + 2]) == tmpR {
+                    let sym = vm.ics.getKeySym(icBase, js_bc.immBx(tf.code[pc + 2]))
+                    var found = false
+                    for j in 0..len(slotSym) { if slotSym[j] == sym { found = true; break } }
+                    if found {
+                        // Ensure tmpR is not read again before being overwritten!
+                        var tmpSafe = true
+                        for k in (pc + 3)..n {
+                            let wk = tf.code[k]
+                            if opReadsRegInSr(wk, tmpR) { tmpSafe = false; break }
+                            if opWritesRegInSr(wk) == tmpR { break }
+                            if opIsBranchOrCall(js_bc.opOf(wk)) { break }
+                        }
+                        if tmpSafe { pc += 3; continue }
+                    }
+                }
+            }
+            return false
+        }
+        if opReadsRegInSr(w, paramReg) { return false }
+        pc += 1
+    }
+    return true
+}
+
+fn analyzeScalarFactory(vm: &js_vm.Vm, targetFn: int, inlineChain: &[]int): Option[ScalarFactoryPlan] {
+    if targetFn < 0 || targetFn >= len(vm.functions) { return None }
+    let tf = &vm.functions[targetFn]
+    if !isInlineableFn(tf, 64, inlineChain) { return None }
+    let n = len(tf.code)
+    var newPc = -1
+    var retCount = 0
+    for pc in 0..n {
+        let op = js_bc.opOf(tf.code[pc])
+        if op == js_bc.OP_CALL || op == js_bc.OP_CALL_DIRECT || op == js_bc.OP_CALL_METH_IC { return None }
+        if op == js_bc.OP_NEW_CALL {
+            if newPc >= 0 { return None }
+            newPc = pc
+        }
+        if op == js_bc.OP_RET {
+            let isTrailingUndef = (pc == n - 1 && pc > 0 && js_bc.opOf(tf.code[pc - 1]) == js_bc.OP_LDA_SPEC && js_bc.regA(tf.code[pc - 1]) == 0)
+            if !isTrailingUndef { retCount += 1 }
+        }
+    }
+    if newPc < 0 || retCount != 1 { return None }
+    var scOpt = resolveSimpleNewSite(vm, tf, newPc)
+    var sc = SimpleCtorPlan{
+        ctorFnId: 0, initFnId: 0, baseShape: u32(0), finalShape: u32(0),
+        isCustom: false, isForwarder: false, expectedInitPacked: u32(0),
+        numSlots: 0, isCap7: false, slotSym: [], slotKind: [], slotArg: [], slotConst: []
+    }
+    match scOpt {
+        Some(p) { sc = p }
+        None { return None }
+    }
+    // Form 1: `NEW_CALL; RET` (e.g., Vector.prototype.add / subtract / multiplyScalar / cross!)
+    if newPc + 1 < n && js_bc.opOf(tf.code[newPc + 1]) == js_bc.OP_RET {
+        return Some(ScalarFactoryPlan{ sc: sc, newPc: newPc, localReg: -1 })
+    }
+    // Form 2: `NEW_CALL; STAR locR; (LDAR locR; STAR tmp; ...; ST_PROP_IC tmp, sym)*; LDAR locR; RET` (e.g., Color.add/multiplyScalar!)
+    if newPc + 2 < n && js_bc.opOf(tf.code[newPc + 1]) == js_bc.OP_STAR {
+        let locR = js_bc.regA(tf.code[newPc + 1])
+        if locR <= int(tf.arity) { return None }
+        let icBase = tf.icBaseOff
+        var retSeen = false
+        var pc = 0
+        while pc < n {
+            let w = tf.code[pc]
+            let op = js_bc.opOf(w)
+            if pc == newPc + 1 { pc += 1; continue }
+            if opWritesRegInSr(w) == locR { return None }
+            if op == js_bc.OP_LDAR && js_bc.regA(w) == locR {
+                if pc <= newPc { return None }
+                if pc + 1 < n && js_bc.opOf(tf.code[pc + 1]) == js_bc.OP_RET {
+                    retSeen = true
+                    pc += 2
+                    continue
+                }
+                if pc + 2 < n && js_bc.opOf(tf.code[pc + 1]) == js_bc.OP_STAR {
+                    let tmpR = js_bc.regA(tf.code[pc + 1])
+                    if tmpR == locR { return None }
+                    // Find matching ST_PROP_IC tmpR, sym before any branch or other read of tmpR!
+                    var stPc = -1
+                    for k in (pc + 2)..n {
+                        let wk = tf.code[k]
+                        let opk = js_bc.opOf(wk)
+                        if opIsBranchOrCall(opk) { break }
+                        if opk == js_bc.OP_ST_PROP_IC && js_bc.regA(wk) == tmpR {
+                            let sym = vm.ics.getKeySym(icBase, js_bc.immBx(wk))
+                            var found = false
+                            for j in 0..sc.numSlots { if sc.slotSym[j] == sym { found = true; break } }
+                            if found { stPc = k }
+                            break
+                        }
+                        if opReadsRegInSr(wk, tmpR) || opWritesRegInSr(wk) == tmpR { break }
+                    }
+                    if stPc >= 0 {
+                        // Ensure tmpR is not read right after stPc before overwrite
+                        var tmpOk = true
+                        for k in (stPc + 1)..n {
+                            let wk = tf.code[k]
+                            if opReadsRegInSr(wk, tmpR) { tmpOk = false; break }
+                            if opWritesRegInSr(wk) == tmpR { break }
+                            if opIsBranchOrCall(js_bc.opOf(wk)) { break }
+                        }
+                        if tmpOk { pc += 2; continue }
+                    }
+                }
+                return None
+            }
+            if opReadsRegInSr(w, locR) { return None }
+            pc += 1
+        }
+        if retSeen {
+            return Some(ScalarFactoryPlan{ sc: sc, newPc: newPc, localReg: locR })
+        }
+    }
+    return None
+}
+
+fn planScalarReplacements(vm: &js_vm.Vm, f: &js_bc.FunctionHeader, baseFrameSize: int): SrCtx {
+    var sr = emptySrCtx()
+    let codeLen = len(f.code)
+    if codeLen < 4 || codeLen > 384 || len(f.excTable) > 0 || len(f.switchTables) > 0 { return sr }
+    if f.isGenerator || f.isAsync || baseFrameSize <= 0 || baseFrameSize >= 230 { return sr }
+    for pc in 0..codeLen {
+        if js_bc.opOf(f.code[pc]) == js_bc.OP_WIDE { return sr }
+    }
+    let icBase = f.icBaseOff
+    let fnId = int(f.fnId)
+    let selfChain: []int = [fnId]
+
+    var isTgt = array(codeLen + 1, false)
+    var isBlk = array(codeLen + 1, false)
+    var isLp = array(codeLen + 1, false)
+    markBasicBlockLeaders(f, mut &isTgt, mut &isBlk, mut &isLp)
+
+    var writeCnt = array(baseFrameSize, 0)
+    for pc in 0..codeLen {
+        let wr = opWritesRegInSr(f.code[pc])
+        if wr >= 0 && wr < baseFrameSize { writeCnt[wr] += 1 }
+    }
+
+    var safeSrBase = baseFrameSize
+    for pc in 0..codeLen {
+        let w = f.code[pc]
+        let op = js_bc.opOf(w)
+        if op == js_bc.OP_CALL_METH_IC {
+            let winW = js_bc.regA(w)
+            let cBx = js_bc.immBx(w)
+            let st = int(vm.ics.getState(icBase, cBx))
+            if st == 1 {
+                let sl = vm.ics.getSlot(icBase, cBx, 0)
+                if (sl & u16(0x8000)) == u16(0) && int(sl) < len(vm.functions) {
+                    let endSlot = winW + int(vm.functions[int(sl)].frameSize)
+                    if endSlot > safeSrBase { safeSrBase = endSlot }
+                }
+            }
+        }
+    }
+    if safeSrBase >= 230 { return sr }
+
+    var vars: []SrVarDesc = []
+    var pcDefSr = array(codeLen, -1)
+    var pcSkipStar = array(codeLen, false)
+    var pcBindDynSr = array(codeLen, -1)
+    var regSr = array(baseFrameSize, -1)
+    var extraSlots = 0
+
+    for defPc in 0..(codeLen - 1) {
+        if len(vars) >= 8 || safeSrBase + extraSlots + 7 > 240 { break }
+        let wDef = f.code[defPc]
+        let opDef = js_bc.opOf(wDef)
+        if opDef != js_bc.OP_NEW_CALL && opDef != js_bc.OP_CALL_METH_IC { continue }
+        let wNext = f.code[defPc + 1]
+        if js_bc.opOf(wNext) != js_bc.OP_STAR || isTgt[defPc + 1] { continue }
+        let v = js_bc.regA(wNext)
+        if v <= int(f.arity) || v >= baseFrameSize || regSr[v] >= 0 { continue }
+
+        // Resolve SimpleCtorPlan for either direct OP_NEW_CALL or monomorphic ScalarFactory CALL_METH_IC!
+        var hasSc = false
+        var sc = SimpleCtorPlan{
+            ctorFnId: 0, initFnId: 0, baseShape: u32(0), finalShape: u32(0),
+            isCustom: false, isForwarder: false, expectedInitPacked: u32(0),
+            numSlots: 0, isCap7: false, slotSym: [], slotKind: [], slotArg: [], slotConst: []
+        }
+        if opDef == js_bc.OP_NEW_CALL {
+            match resolveSimpleNewSite(vm, f, defPc) {
+                Some(p) { sc = p; hasSc = true }
+                None {}
+            }
+        } else {
+            let bxDef = js_bc.immBx(wDef)
+            let argcDef = int(vm.ics.getFlags(icBase, bxDef) >> 8)
+            let tFn = resolveMonoMethTarget(vm, icBase, bxDef, js_val.NO_SHAPE)
+            if tFn >= 0 && argcDef <= int(vm.functions[tFn].arity) {
+                match analyzeScalarFactory(vm, tFn, &selfChain) {
+                    Some(fp) { sc = fp.sc; hasSc = true }
+                    None {}
+                }
+            }
+        }
+        if !hasSc { continue }
+
+        // Fast Dead-Allocation Check (e.g. Color.prototype.blend's unused `var result = new Color(0,0,0); result = ...`)
+        if opDef == js_bc.OP_NEW_CALL {
+            var deadAlloc = false
+            for k in (defPc + 2)..codeLen {
+                if isTgt[k] { break }
+                let wk = f.code[k]
+                let opk = js_bc.opOf(wk)
+                if opReadsRegInSr(wk, v) { break }
+                if opWritesRegInSr(wk) == v { deadAlloc = true; break }
+                if opk != js_bc.OP_CALL_METH_IC && opIsBranchOrCall(opk) { break }
+            }
+            if deadAlloc {
+                pcDefSr[defPc] = -2
+                pcSkipStar[defPc + 1] = true
+                continue
+            }
+        }
+
+        // Fast Straight-Line Temp Call-Arg VRSR (handles reused temp slots like `multiplyScalar` -> `add` in
+        // getReflectionRay, Color.prototype.blend, Sphere.intersect even when writeCnt[v] > 1!)
+        if writeCnt[v] > 1 {
+            var tempCallPc = -1
+            for k in (defPc + 2)..codeLen {
+                if isTgt[k] { break }
+                let wk = f.code[k]
+                let opk = js_bc.opOf(wk)
+                if opk == js_bc.OP_CALL_METH_IC {
+                    let winW = js_bc.regA(wk)
+                    let cBx = js_bc.immBx(wk)
+                    let cArgc = int(vm.ics.getFlags(icBase, cBx) >> 8)
+                    let argIdx = v - winW
+                    if argIdx >= 1 && argIdx <= cArgc {
+                        let tFn = resolveMonoMethTarget(vm, icBase, cBx, js_val.NO_SHAPE)
+                        let tFnS = if tFn >= 0 { tFn } else { resolveMonoMethTarget(vm, icBase, cBx, sc.finalShape) }
+                        if tFnS >= 0 && cArgc <= int(vm.functions[tFnS].arity) &&
+                           isInlineableFn(&vm.functions[tFnS], 64, &selfChain) &&
+                           paramDoesNotEscape(vm, &vm.functions[tFnS], argIdx, &sc.slotSym) {
+                            tempCallPc = k
+                        }
+                        break
+                    }
+                    if opReadsRegInSr(wk, v) { break }
+                    continue
+                }
+                if opReadsRegInSr(wk, v) || opWritesRegInSr(wk) == v { break }
+                if opIsBranchOrCall(opk) { break }
+            }
+            if tempCallPc >= 0 {
+                // Verify `v` is NOT read after `tempCallPc` before being overwritten or function exit!
+                var deadAfter = true
+                for k in (tempCallPc + 1)..codeLen {
+                    if isTgt[k] { deadAfter = false; break }
+                    let wk = f.code[k]
+                    let opk = js_bc.opOf(wk)
+                    if opReadsRegInSr(wk, v) { deadAfter = false; break }
+                    if opWritesRegInSr(wk) == v || opk == js_bc.OP_RET || opk == js_bc.OP_THROW { break }
+                    if opk != js_bc.OP_CALL_METH_IC && opIsBranchOrCall(opk) { deadAfter = false; break }
+                }
+                if deadAfter {
+                    let srIdx = len(vars)
+                    append(mut &vars, SrVarDesc{
+                        shape: sc.finalShape,
+                        numSlots: sc.numSlots,
+                        slotSym: sc.slotSym.clone(),
+                        stackBase: safeSrBase + extraSlots
+                    })
+                    extraSlots += sc.numSlots
+                    pcDefSr[defPc] = srIdx
+                    pcBindDynSr[defPc + 1] = srIdx
+                    continue
+                }
+            }
+            continue
+        }
+
+        if writeCnt[v] != 1 { continue }
+
+        // Check EVERY use of `v` across `f.code`!
+        var ok = true
+        var lastUsePc = defPc + 1
+        var useCount = 0
+        var pc = 0
+        while pc < codeLen {
+            let w = f.code[pc]
+            let op = js_bc.opOf(w)
+            if pc == defPc + 1 { pc += 1; continue }
+            if op == js_bc.OP_LDAR && js_bc.regA(w) == v {
+                if pc <= defPc + 1 { ok = false; break }
+                useCount += 1
+                // Use 1: `LDAR v; NOT`
+                if pc + 1 < codeLen && !isTgt[pc + 1] && js_bc.opOf(f.code[pc + 1]) == js_bc.OP_NOT {
+                    if pc + 1 > lastUsePc { lastUsePc = pc + 1 }
+                    pc += 2; continue
+                }
+                // Use 2: `LDAR v; STAR tmp; LD_PROP_IC tmp, sym`
+                if pc + 2 < codeLen && !isTgt[pc + 1] && !isTgt[pc + 2] &&
+                   js_bc.opOf(f.code[pc + 1]) == js_bc.OP_STAR &&
+                   js_bc.opOf(f.code[pc + 2]) == js_bc.OP_LD_PROP_IC {
+                    let tmpR = js_bc.regA(f.code[pc + 1])
+                    if tmpR != v && js_bc.regA(f.code[pc + 2]) == tmpR {
+                        let sym = vm.ics.getKeySym(icBase, js_bc.immBx(f.code[pc + 2]))
+                        var found = false
+                        for j in 0..sc.numSlots { if sc.slotSym[j] == sym { found = true; break } }
+                        if found {
+                            var tmpSafe = true
+                            for k in (pc + 3)..codeLen {
+                                if isTgt[k] { break }
+                                let wk = f.code[k]
+                                if opReadsRegInSr(wk, tmpR) { tmpSafe = false; break }
+                                if opWritesRegInSr(wk) == tmpR { break }
+                                if opIsBranchOrCall(js_bc.opOf(wk)) { break }
+                            }
+                            if tmpSafe {
+                                if pc + 2 > lastUsePc { lastUsePc = pc + 2 }
+                                pc += 3; continue
+                            }
+                        }
+                    }
+                }
+                // Use 3: `LDAR v; STAR tmp; MOV winW, tmp; ... CALL_METH_IC winW, icIdx` (method receiver `this`!)
+                if pc + 3 < codeLen && !isTgt[pc + 1] && !isTgt[pc + 2] &&
+                   js_bc.opOf(f.code[pc + 1]) == js_bc.OP_STAR &&
+                   js_bc.opOf(f.code[pc + 2]) == js_bc.OP_MOV {
+                    let tmpR = js_bc.regA(f.code[pc + 1])
+                    let winW = js_bc.regA(f.code[pc + 2])
+                    if tmpR != v && winW != v && js_bc.regB(f.code[pc + 2]) == tmpR {
+                        var callPc = -1
+                        for k in (pc + 3)..codeLen {
+                            if isTgt[k] { break }
+                            let wk = f.code[k]
+                            let opk = js_bc.opOf(wk)
+                            if opk == js_bc.OP_CALL_METH_IC && js_bc.regA(wk) == winW {
+                                callPc = k; break
+                            }
+                            if opIsBranchOrCall(opk) { break }
+                            if opReadsRegInSr(wk, tmpR) || opReadsRegInSr(wk, winW) || opWritesRegInSr(wk) == winW { break }
+                        }
+                        if callPc >= 0 {
+                            let cBx = js_bc.immBx(f.code[callPc])
+                            let cArgc = int(vm.ics.getFlags(icBase, cBx) >> 8)
+                            let tFn = resolveMonoMethTarget(vm, icBase, cBx, sc.finalShape)
+                            if tFn >= 0 && cArgc <= int(vm.functions[tFn].arity) &&
+                               isInlineableFn(&vm.functions[tFn], 64, &selfChain) &&
+                               paramDoesNotEscape(vm, &vm.functions[tFn], 0, &sc.slotSym) {
+                                // Ensure tmpR & winW not read after callPc before each is overwritten!
+                                var afterOk = true
+                                var tmpDead = false
+                                var winDead = false
+                                for k in (callPc + 1)..codeLen {
+                                    if isTgt[k] || (tmpDead && winDead) { break }
+                                    let wk = f.code[k]
+                                    if (!tmpDead && opReadsRegInSr(wk, tmpR)) || (!winDead && opReadsRegInSr(wk, winW)) { afterOk = false; break }
+                                    let wrk = opWritesRegInSr(wk)
+                                    if wrk == tmpR { tmpDead = true }
+                                    if wrk == winW { winDead = true }
+                                    if opIsBranchOrCall(js_bc.opOf(wk)) { break }
+                                }
+                                if afterOk {
+                                    if callPc > lastUsePc { lastUsePc = callPc }
+                                    pc += 3; continue
+                                }
+                            }
+                        }
+                    }
+                }
+                // Use 4: `LDAR v; STAR argSlot; ... CALL_METH_IC winW, icIdx` (arg `k` of inlineable call!)
+                // OR `LDAR v; STAR tmp; ... ST_PROP_IC tmp, sym`
+                if pc + 2 < codeLen && !isTgt[pc + 1] && js_bc.opOf(f.code[pc + 1]) == js_bc.OP_STAR {
+                    let argSlot = js_bc.regA(f.code[pc + 1])
+                    if argSlot != v {
+                        var matchedU4 = false
+                        // Check direct ST_PROP_IC first
+                        for k in (pc + 2)..codeLen {
+                            if isTgt[k] { break }
+                            let wk = f.code[k]
+                            let opk = js_bc.opOf(wk)
+                            if opk == js_bc.OP_ST_PROP_IC && js_bc.regA(wk) == argSlot {
+                                let sym = vm.ics.getKeySym(icBase, js_bc.immBx(wk))
+                                var found = false
+                                for j in 0..sc.numSlots { if sc.slotSym[j] == sym { found = true; break } }
+                                if found {
+                                    if k > lastUsePc { lastUsePc = k }
+                                    matchedU4 = true
+                                }
+                                break
+                            }
+                            if opk == js_bc.OP_CALL_METH_IC {
+                                let winW = js_bc.regA(wk)
+                                let cBx = js_bc.immBx(wk)
+                                let cArgc = int(vm.ics.getFlags(icBase, cBx) >> 8)
+                                let argIdx = argSlot - winW
+                                if argIdx >= 1 && argIdx <= cArgc {
+                                    let tFn = resolveMonoMethTarget(vm, icBase, cBx, js_val.NO_SHAPE)
+                                    let tFnS = if tFn >= 0 { tFn } else { resolveMonoMethTarget(vm, icBase, cBx, sc.finalShape) }
+                                    if tFnS >= 0 && cArgc <= int(vm.functions[tFnS].arity) &&
+                                       isInlineableFn(&vm.functions[tFnS], 64, &selfChain) &&
+                                       paramDoesNotEscape(vm, &vm.functions[tFnS], argIdx, &sc.slotSym) {
+                                        if k > lastUsePc { lastUsePc = k }
+                                        matchedU4 = true
+                                    }
+                                }
+                                break
+                            }
+                            if opIsBranchOrCall(opk) { break }
+                            if opReadsRegInSr(wk, argSlot) || opWritesRegInSr(wk) == argSlot { break }
+                        }
+                        if matchedU4 { pc += 2; continue }
+                    }
+                }
+                ok = false; break
+            }
+            // Use 5 (Pattern 6): `v` is directly an argument slot `winW + k` of a subsequent `CALL_METH_IC winW, icIdx`!
+            if op == js_bc.OP_CALL_METH_IC {
+                let winW = js_bc.regA(w)
+                let cBx = js_bc.immBx(w)
+                let cArgc = int(vm.ics.getFlags(icBase, cBx) >> 8)
+                let argIdx = v - winW
+                if argIdx >= 1 && argIdx <= cArgc {
+                    if pc <= defPc + 1 { ok = false; break }
+                    useCount += 1
+                    let tFn = resolveMonoMethTarget(vm, icBase, cBx, js_val.NO_SHAPE)
+                    if tFn >= 0 && cArgc <= int(vm.functions[tFn].arity) &&
+                       isInlineableFn(&vm.functions[tFn], 64, &selfChain) &&
+                       paramDoesNotEscape(vm, &vm.functions[tFn], argIdx, &sc.slotSym) {
+                        if pc > lastUsePc { lastUsePc = pc }
+                        pc += 1; continue
+                    }
+                    ok = false; break
+                }
+            }
+            if opReadsRegInSr(w, v) { ok = false; break }
+            pc += 1
+        }
+        if !ok || useCount == 0 { continue }
+
+        // Check CFG & out-of-line call soundness:
+        // 1. No jump enters (defPc .. lastUsePc] from outside, and no jump inside exits back across defPc.
+        // 2. No out-of-line call occurs in (defPc + 1 .. lastUsePc) (so callee vm_stack frames can never overlap safeSrBase!).
+        for midPc in (defPc + 2)..lastUsePc {
+            let mw = f.code[midPc]
+            let mop = js_bc.opOf(mw)
+            if mop == js_bc.OP_CALL || mop == js_bc.OP_CALL_DIRECT || mop == js_bc.OP_NEW_CALL {
+                ok = false; break
+            }
+            if mop == js_bc.OP_CALL_METH_IC {
+                let mBx = js_bc.immBx(mw)
+                let mArgc = int(vm.ics.getFlags(icBase, mBx) >> 8)
+                let mFn = resolveMonoMethTarget(vm, icBase, mBx, js_val.NO_SHAPE)
+                let mFnS = if mFn >= 0 { mFn } else { resolveMonoMethTarget(vm, icBase, mBx, sc.finalShape) }
+                if mFnS < 0 || mArgc > int(vm.functions[mFnS].arity) || !isInlineableFn(&vm.functions[mFnS], 64, &selfChain) {
+                    ok = false; break
+                }
+            }
+        }
+        if !ok { continue }
+        for jpc in 0..codeLen {
+            let jw = f.code[jpc]
+            let jop = js_bc.opOf(jw)
+            var tgt = -1
+            if jop == js_bc.OP_JMP || jop == js_bc.OP_JMP_TRUE || jop == js_bc.OP_JMP_FALSE ||
+               (jop >= js_bc.OP_JMP_LT_R && jop <= js_bc.OP_JMP_NE_R) || jop == js_bc.OP_JMP_LT_SMI {
+                tgt = jpc + 1 + js_bc.immSBx(jw)
+            } else if jop == js_bc.OP_INC_LT_LOOP {
+                tgt = jpc - js_bc.regC(jw)
+            }
+            if tgt >= 0 {
+                let srcIn = jpc >= defPc && jpc <= lastUsePc
+                let tgtIn = tgt > defPc && tgt <= lastUsePc
+                if !srcIn && tgtIn { ok = false; break }
+                if jpc > lastUsePc && tgt > defPc && tgt <= lastUsePc { ok = false; break }
+            }
+        }
+        if !ok { continue }
+
+        let srIdx = len(vars)
+        append(mut &vars, SrVarDesc{
+            shape: sc.finalShape,
+            numSlots: sc.numSlots,
+            slotSym: sc.slotSym.clone(),
+            stackBase: safeSrBase + extraSlots
+        })
+        extraSlots += sc.numSlots
+        pcDefSr[defPc] = srIdx
+        pcSkipStar[defPc + 1] = true
+        regSr[v] = srIdx
+    }
+
+    var anyDead = false
+    for pc in 0..codeLen { if pcDefSr[pc] == -2 { anyDead = true; break } }
+    let totalExtra = if extraSlots > 0 { (safeSrBase - baseFrameSize) + extraSlots } else { 0 }
+    if len(vars) > 0 || anyDead {
+        if js_t2_loop.traceT2 {
+            println("  [SR-OK] fn#" + intToStr(fnId) + " " + f.name + " vars=" + intToStr(len(vars)) + " extraSlots=" + intToStr(totalExtra) + " anyDead=" + (if anyDead { "1" } else { "0" }))
+        }
+        sr.active = true
+        sr.vars = vars
+        sr.pcDefSr = pcDefSr
+        sr.pcSkipStar = pcSkipStar
+        sr.pcBindDynSr = pcBindDynSr
+        sr.regSr = regSr
+        sr.extraFrameSlots = totalExtra
+    }
+    return sr
+}
+
+// Emit cold-path unpack of a real heap JsVal (in RAX) into virtual scalar slots `[RBX + (sv.stackBase + j)*8]`!
+// Fast path checks TAG_OBJ + sv.shape; ultra-cold fallback calls SLOW_LD_PROP_SYM per field (100% ES-exact!).
+fn emitUnpackSrObj(cb: mut &x64_v3.Buf, bridgeAddr: int, fnId: int, sv: &SrVarDesc) {
+    cb.movRR(x64_v3.R9, x64_v3.RAX) // save objVal in R9? No, RAX is caller-saved across SLOW_LD_PROP_SYM -> save in slot 0!
+    let pNotObj = emitObjTagCheck(cb, x64_v3.RAX, x64_v3.RDX)
+    cb.cmpMem32ImmSib(x64_v3.R14, x64_v3.RDX, 1, 0, int(js_val.u32BitsToI32(sv.shape)))
+    let pBadSh = cb.jccRel32(x64_v3.CC_NE)
+    for j in 0..sv.numSlots {
+        cb.movLoad64Sib(x64_v3.RCX, x64_v3.R14, x64_v3.RDX, 1, 8 + j * 8)
+        cb.movStore64(x64_v3.RBX, (sv.stackBase + j) * 8, x64_v3.RCX)
+    }
+    let pDone = cb.jmpRel32()
+
+    let slowPos = cb.pos()
+    cb.patchRel32(pNotObj, slowPos)
+    cb.patchRel32(pBadSh, slowPos)
+    // Save RAX safely in `[RBX + sv.stackBase * 8]` temporarily while reading remaining fields via SLOW_LD_PROP_SYM
+    cb.movStore64(x64_v3.RBX, sv.stackBase * 8, x64_v3.RAX)
+    var jRev = sv.numSlots - 1
+    while jRev >= 0 {
+        cb.movLoad64(x64_v3.RDX, x64_v3.RBX, sv.stackBase * 8)
+        cb.movImm32(x64_v3.RCX, int(js_val.u32BitsToI32(sv.slotSym[jRev])))
+        emitBridgeCall(cb, bridgeAddr, SLOW_LD_PROP_SYM, fnId)
+        cb.movStore64(x64_v3.RBX, (sv.stackBase + jRev) * 8, x64_v3.RAX)
+        jRev -= 1
+    }
+    cb.patchRel32(pDone, cb.pos())
+}
+
 fn isInlineableFn(tf: &js_bc.FunctionHeader, maxOps: int, inlineChain: &[]int): bool {
     if tf.isLazy || len(tf.code) == 0 || len(tf.code) > maxOps { return false }
     if tf.isGenerator || tf.isAsync || tf.needsEnv || tf.usesUpvals || tf.hasLoops { return false }
@@ -1958,6 +2964,70 @@ fn emitStackHighUpdate(hb: mut &x64_v3.Buf) {
     hb.patchRel32(pOk, hb.pos())
 }
 
+fn buildSubSrCtx(
+    vm: &js_vm.Vm,
+    srCtx: &SrCtx,
+    dynRegSr: &[]int,
+    winW: int,
+    argc: int,
+    pc: int,
+    targetFn: int,
+    callerChain: &[]int
+): SrCtx {
+    var sub = emptySrCtx()
+    if !srCtx.active { return sub }
+    let tf = &vm.functions[targetFn]
+    let defSrIdx = if pc < len(srCtx.pcDefSr) { srCtx.pcDefSr[pc] } else { -1 }
+    var hasAny = false
+    for k in 0..(argc + 1) {
+        if getRegSr(srCtx, dynRegSr, winW + k) >= 0 { hasAny = true; break }
+    }
+    if !hasAny && defSrIdx < 0 { return sub }
+    var regSr = array(int(tf.frameSize), -1)
+    var pcSkipStar = array(len(tf.code), false)
+    for k in 0..(argc + 1) {
+        let si = getRegSr(srCtx, dynRegSr, winW + k)
+        if si >= 0 && k < len(regSr) {
+            let sv = &srCtx.vars[si]
+            let newIdx = len(sub.vars)
+            append(mut &sub.vars, SrVarDesc{
+                shape: sv.shape, numSlots: sv.numSlots,
+                slotSym: sv.slotSym.clone(), stackBase: sv.stackBase - winW
+            })
+            regSr[k] = newIdx
+            sub.active = true
+        }
+    }
+    if defSrIdx >= 0 {
+        match analyzeScalarFactory(vm, targetFn, callerChain) {
+            Some(fp) {
+                let sv = &srCtx.vars[defSrIdx]
+                if fp.sc.finalShape == sv.shape {
+                    let retIdx = len(sub.vars)
+                    append(mut &sub.vars, SrVarDesc{
+                        shape: sv.shape, numSlots: sv.numSlots,
+                        slotSym: sv.slotSym.clone(), stackBase: sv.stackBase - winW
+                    })
+                    sub.retSrIdx = retIdx
+                    sub.retNewPc = fp.newPc
+                    sub.retLocalReg = fp.localReg
+                    if fp.localReg >= 0 && fp.localReg < len(regSr) && fp.newPc + 1 < len(pcSkipStar) {
+                        regSr[fp.localReg] = retIdx
+                        pcSkipStar[fp.newPc + 1] = true
+                    }
+                    sub.active = true
+                }
+            }
+            None {}
+        }
+    }
+    if sub.active {
+        sub.regSr = regSr
+        sub.pcSkipStar = pcSkipStar
+    }
+    return sub
+}
+
 // Emit a single bytecode stream (either full function, inlined method/function, or Wave 39b LBBV warm/cold subset!).
 // When `pcStart > 0 || pcEnd < codeLen` (`blkMode`), ONLY `[pcStart..pcEnd)` is scanned/allocated in O(blkLen) time!
 fn emitBytecodeStream(
@@ -1989,7 +3059,8 @@ fn emitBytecodeStream(
     pcEnd: int,
     outSitePcs: mut &[]int,
     outSiteOffs: mut &[]int,
-    outSiteKinds: mut &[]byte
+    outSiteKinds: mut &[]byte,
+    srCtx: &SrCtx
 ) {
     let f = &vm.functions[fnId]
     let codeLen = len(f.code)
@@ -2174,6 +3245,8 @@ fn emitBytecodeStream(
     var skipNext = false
     var prevFellThrough = false
     var prevKeptShapes = true
+    var dynRegSr: []int = if srCtx.active { array(int(f.frameSize), -1) } else { [] }
+    var accSr = -1
 
     for pc in pcStart..pcEnd {
         let lp = pc - pcStart
@@ -2202,6 +3275,8 @@ fn emitBytecodeStream(
         prevKeptShapes = false
         if isTarget[lp] {
             ctx.clear()
+            accSr = -1
+            if srCtx.active { for r in 0..len(dynRegSr) { dynRegSr[r] = -1 } }
             if isLoopHeader[lp] { hb.align(16, 0x90) }
         }
         if len(t2PlanAtPc) > 0 && t2PlanAtPc[pc] >= 0 {
@@ -2254,11 +3329,23 @@ fn emitBytecodeStream(
         if op != js_bc.OP_NOP && op != js_bc.OP_LDAR && op != js_bc.OP_STAR && op != js_bc.OP_MOV {
             ctx.accReg = -1
             ctx.accTaObj = u64(0)
+            if op != js_bc.OP_NOT && op != js_bc.OP_RET { accSr = -1 }
         }
 
         // ---- Data Moves ----
         if op == js_bc.OP_NOP { prevKeptShapes = true; continue }
         if op == js_bc.OP_LDAR {
+            if srCtx.active {
+                let si = getRegSr(srCtx, &dynRegSr, a)
+                if si >= 0 {
+                    accSr = si
+                    ctx.accReg = -1
+                    ctx.accType = TY_OBJ
+                    prevKeptShapes = true
+                    continue
+                }
+                accSr = -1
+            }
             if ctx.accReg != a {
                 hb.movLoad64(x64_v3.RAX, x64_v3.RBX, a * 8)
                 ctx.accType = if a < ctx.cap { ctx.regType[a] } else { TY_UNK }
@@ -2269,6 +3356,25 @@ fn emitBytecodeStream(
             continue
         }
         if op == js_bc.OP_STAR {
+            if srCtx.active {
+                if pc < len(srCtx.pcBindDynSr) && srCtx.pcBindDynSr[pc] >= 0 {
+                    if a < len(dynRegSr) { dynRegSr[a] = srCtx.pcBindDynSr[pc] }
+                    accSr = -1
+                    prevKeptShapes = true
+                    continue
+                }
+                if pc < len(srCtx.pcSkipStar) && srCtx.pcSkipStar[pc] {
+                    accSr = -1
+                    prevKeptShapes = true
+                    continue
+                }
+                if accSr >= 0 {
+                    if a < len(dynRegSr) { dynRegSr[a] = accSr }
+                    prevKeptShapes = true
+                    continue
+                }
+                if a < len(dynRegSr) { dynRegSr[a] = -1 }
+            }
             hb.movStore64(x64_v3.RBX, a * 8, x64_v3.RAX)
             if a < ctx.cap {
                 ctx.regType[a] = ctx.accType
@@ -2282,6 +3388,15 @@ fn emitBytecodeStream(
             continue
         }
         if op == js_bc.OP_MOV {
+            if srCtx.active {
+                let si = getRegSr(srCtx, &dynRegSr, b)
+                if si >= 0 {
+                    if a < len(dynRegSr) { dynRegSr[a] = si }
+                    prevKeptShapes = true
+                    continue
+                }
+                if a < len(dynRegSr) { dynRegSr[a] = -1 }
+            }
             hb.movLoad64(x64_v3.RCX, x64_v3.RBX, b * 8)
             hb.movStore64(x64_v3.RBX, a * 8, x64_v3.RCX)
             if a < ctx.cap {
@@ -3773,6 +4888,14 @@ fn emitBytecodeStream(
         }
 
         if op == js_bc.OP_NOT {
+            if accSr >= 0 {
+                // Virtual scalar object is ALWAYS truthy -> `!obj === false` in 1 instruction!
+                hb.movImm64(x64_v3.RAX, js_val.JS_FALSE)
+                accSr = -1
+                ctx.accType = TY_BOOL
+                prevKeptShapes = true
+                continue
+            }
             // Inline fast path for bool / null / undef / TAG_OBJ / TAG_INT (eliminates 1.26M bridge calls in RayTrace/Splay/DeltaBlue!)
             hb.movImm64(x64_v3.RCX, js_val.JS_TRUE)
             hb.cmpRR(x64_v3.RAX, x64_v3.RCX)
@@ -4181,6 +5304,18 @@ fn emitBytecodeStream(
         // ---- Property Load IC (Fast Array.length + Pre-Warmed Monomorphic + 8-Way AVX2 PIC!) ----
         if op == js_bc.OP_LD_PROP_IC || op == js_bc.OP_LD_THIS_PROP_IC {
             let objReg = if op == js_bc.OP_LD_THIS_PROP_IC { 0 } else { a }
+            if srCtx.active {
+                let si = getRegSr(srCtx, &dynRegSr, objReg)
+                if si >= 0 {
+                    let slotJ = findSrSymSlot(&srCtx.vars[si], vm.ics.getKeySym(icBase, bx))
+                    if slotJ >= 0 {
+                        hb.movLoad64(x64_v3.RAX, x64_v3.RBX, (srCtx.vars[si].stackBase + slotJ) * 8)
+                        ctx.accType = TY_UNK
+                        prevKeptShapes = true
+                        continue
+                    }
+                }
+            }
             let st = int(vm.ics.getState(icBase, bx))
             let fl = vm.ics.getFlags(icBase, bx)
 
@@ -4606,6 +5741,17 @@ fn emitBytecodeStream(
         // ---- Property Store IC (Monomorphic Own + Shape Transition + 8-Way AVX2 + 3-Op Card Barrier!) ----
         if op == js_bc.OP_ST_PROP_IC || op == js_bc.OP_ST_THIS_PROP_IC {
             let objReg = if op == js_bc.OP_ST_THIS_PROP_IC { 0 } else { a }
+            if srCtx.active {
+                let si = getRegSr(srCtx, &dynRegSr, objReg)
+                if si >= 0 {
+                    let slotJ = findSrSymSlot(&srCtx.vars[si], vm.ics.getKeySym(icBase, bx))
+                    if slotJ >= 0 {
+                        hb.movStore64(x64_v3.RBX, (srCtx.vars[si].stackBase + slotJ) * 8, x64_v3.RAX)
+                        prevKeptShapes = true
+                        continue
+                    }
+                }
+            }
             let st = int(vm.ics.getState(icBase, bx))
             let fl = vm.ics.getFlags(icBase, bx)
 
@@ -5439,7 +6585,8 @@ fn emitBytecodeStream(
                 var subSitePcs: []int = []
                 var subSiteOffs: []int = []
                 var subSiteKinds: []byte = []
-                emitBytecodeStream(jit, vm, targetFn, hb, cb, coldLinks, hotLinks, switchPatches, subUsesR13, inlineDepth + 1, &subChain, inlineBudget, js_val.NO_SHAPE, mut &subRets, mut &subOsrPcs, mut &subOsrOffs, &emptyMask, &emptyInts, &emptyInts, mut &subAbsH, mut &subAbsC, mut &subStubs, mut &subCPcs, mut &subCOffs, 0, len(tf.code), mut &subSitePcs, mut &subSiteOffs, mut &subSiteKinds)
+                let emptySrD = emptySrCtx()
+                emitBytecodeStream(jit, vm, targetFn, hb, cb, coldLinks, hotLinks, switchPatches, subUsesR13, inlineDepth + 1, &subChain, inlineBudget, js_val.NO_SHAPE, mut &subRets, mut &subOsrPcs, mut &subOsrOffs, &emptyMask, &emptyInts, &emptyInts, mut &subAbsH, mut &subAbsC, mut &subStubs, mut &subCPcs, mut &subCOffs, 0, len(tf.code), mut &subSitePcs, mut &subSiteOffs, mut &subSiteKinds, &emptySrD)
                 let subEnd = hb.pos()
                 for ri in 0..len(subRets) { hb.patchRel32(subRets[ri], subEnd) }
                 if subUsesR13 { hb.pop(x64_v3.R13) }
@@ -5975,10 +7122,156 @@ fn emitBytecodeStream(
                 continue
             }
 
+            if st == 1 && lowFl == js_bc.IC_FLAG_METH_OWN {
+                // Wave 45A: Monomorphic Own-Method IC (`Vector.prototype.*`, `b2Math.*`, `Strength.*`)!
+                // 100% Nursery-GC-safe & mutation-safe: checks recv.shape (or closure.bag.shape), reads slot, verifies SCHEMA_CLOSURE(targetFn)!
+                let mp = vm.ics.getMonoPtr(icBase, bx)
+                let sh = u32(mp >> 32)
+                let slotRaw = u32(mp & u64(0xFFFFFFFF))
+                let isBag = (slotRaw & u32(0x80000000)) != u32(0)
+                let ownSlot = int(slotRaw & u32(0x7FFFFFFF))
+                let targetFn = int(vm.ics.getSlot(icBase, bx, 0))
+                let tf = &vm.functions[targetFn]
+                var missPatches: []int = []
+                let expectedRecvSh = if isBag { js_cage.SCHEMA_CLOSURE } else { sh }
+                if a < ctx.cap && ctx.regShape[a] == expectedRecvSh {
+                    if ctx.cachedObjReg == a {
+                        hb.mov32RR(x64_v3.RDX, x64_v3.R12)
+                    } else {
+                        hb.movLoad32(x64_v3.RDX, x64_v3.RBX, winBytes)
+                    }
+                } else {
+                    hb.movLoad64(x64_v3.RDX, x64_v3.RBX, winBytes)
+                    append(mut &missPatches, emitObjTagCheck(hb, x64_v3.RDX, x64_v3.RDX))
+                    hb.cmpMem32ImmSib(x64_v3.R14, x64_v3.RDX, 1, 0, int(js_val.u32BitsToI32(expectedRecvSh)))
+                    append(mut &missPatches, hb.jccRel32(x64_v3.CC_NE))
+                }
+                var holderReg = x64_v3.RDX
+                if isBag {
+                    hb.movLoad64Sib(x64_v3.R11, x64_v3.R14, x64_v3.RDX, 1, 24) // closure.inline[2] = bagVal
+                    append(mut &missPatches, emitObjTagCheck(hb, x64_v3.R11, x64_v3.R11))
+                    hb.cmpMem32ImmSib(x64_v3.R14, x64_v3.R11, 1, 0, int(js_val.u32BitsToI32(sh)))
+                    append(mut &missPatches, hb.jccRel32(x64_v3.CC_NE))
+                    holderReg = x64_v3.R11
+                }
+                // Load own property slot `ownSlot` from holderReg into RAX (handles both inline and overflow!)
+                if ownSlot < 3 {
+                    hb.movLoad64Sib(x64_v3.RAX, x64_v3.R14, holderReg, 1, 8 + ownSlot * 8)
+                } else {
+                    hb.movImm32(x64_v3.RCX, ownSlot)
+                    emitDynObjSlotAccess(hb, holderReg, x64_v3.RCX, false, mut &missPatches)
+                }
+                // Verify RAX is TAG_OBJ + SCHEMA_CLOSURE + cellAuxRaw == targetFn!
+                append(mut &missPatches, emitObjTagCheck(hb, x64_v3.RAX, x64_v3.R8))
+                hb.cmpMem32ImmSib(x64_v3.R14, x64_v3.R8, 1, 0, int(js_cage.SCHEMA_CLOSURE))
+                append(mut &missPatches, hb.jccRel32(x64_v3.CC_NE))
+                hb.cmpMem32ImmSib(x64_v3.R14, x64_v3.R8, 1, 4, targetFn)
+                append(mut &missPatches, hb.jccRel32(x64_v3.CC_NE))
+
+                let defSrOwn = if srCtx.active && pc < len(srCtx.pcDefSr) { srCtx.pcDefSr[pc] } else { -1 }
+                let subSrOwn = buildSubSrCtx(vm, srCtx, &dynRegSr, a, argc, pc, targetFn, inlineChain)
+                let ownMaxOps = if inlineDepth == 0 {
+                    if codeLen <= 256 { if tf.isLeaf { 48 } else { 64 } } else if tf.isLeaf { 20 } else { 0 }
+                } else if inlineDepth == 1 && tf.isLeaf { 20 } else { 0 }
+                let forceInlineOwn = subSrOwn.active && argc <= int(tf.arity) && isInlineableFn(tf, 64, inlineChain)
+                if forceInlineOwn || (ownMaxOps > 0 && argc <= int(tf.arity) && len(tf.code) <= inlineBudget && isInlineableFn(tf, ownMaxOps, inlineChain)) {
+                    if !forceInlineOwn { inlineBudget -= len(tf.code) }
+                    jit.inlinedLeaves += 1
+                    if argc < int(tf.arity) {
+                        hb.movImm64(x64_v3.R9, js_val.JS_UNDEF)
+                        for k in argc..int(tf.arity) {
+                            hb.movStore64(x64_v3.RBX, winBytes + (1 + k) * 8, x64_v3.R9)
+                        }
+                    }
+                    hb.mov32RR(x64_v3.R12, x64_v3.RDX)
+                    hb.addImm(x64_v3.RBX, winBytes)
+                    if !tf.isLeaf { emitStackHighUpdate(hb) }
+                    var leafRets: []int = withCapacity(4)
+                    let leafUsesR13 = tf.icCount > 0
+                    if leafUsesR13 {
+                        hb.push(x64_v3.R13)
+                        hb.movImm64(x64_v3.R13, js_val.intBitsToU64(vm.ics.icAddr(tf.icBaseOff)))
+                    }
+                    var subChain: []int = withCapacity(len(inlineChain) + 1)
+                    for ci in 0..len(inlineChain) { append(mut &subChain, inlineChain[ci]) }
+                    append(mut &subChain, targetFn)
+                    var leafOsrPcs: []int = []
+                    var leafOsrOffs: []int = []
+                    let emptyMask: []bool = []
+                    let emptyInts: []int = []
+                    var leafAbsH: []AbsLink = []
+                    var leafAbsC: []AbsLink = []
+                    var leafStubs: []LbbvStubRec = []
+                    var leafCPcs: []int = []
+                    var leafCOffs: []int = []
+                    var leafSitePcs: []int = []
+                    var leafSiteOffs: []int = []
+                    var leafSiteKinds: []byte = []
+                    emitBytecodeStream(jit, vm, targetFn, hb, cb, coldLinks, hotLinks, switchPatches, leafUsesR13, inlineDepth + 1, &subChain, inlineBudget, expectedRecvSh, mut &leafRets, mut &leafOsrPcs, mut &leafOsrOffs, &emptyMask, &emptyInts, &emptyInts, mut &leafAbsH, mut &leafAbsC, mut &leafStubs, mut &leafCPcs, mut &leafCOffs, 0, len(tf.code), mut &leafSitePcs, mut &leafSiteOffs, mut &leafSiteKinds, &subSrOwn)
+                    let leafEnd = hb.pos()
+                    for ri in 0..len(leafRets) { hb.patchRel32(leafRets[ri], leafEnd) }
+                    if leafUsesR13 { hb.pop(x64_v3.R13) }
+                    hb.subImm(x64_v3.RBX, winBytes)
+                } else {
+                    if tf.usesUpvals {
+                        hb.movStore64(x64_v3.RBX, winBytes - 24, x64_v3.RAX)
+                    }
+                    if argc < int(tf.arity) {
+                        hb.movImm64(x64_v3.R9, js_val.JS_UNDEF)
+                        for k in argc..int(tf.arity) {
+                            hb.movStore64(x64_v3.RBX, winBytes + (1 + k) * 8, x64_v3.R9)
+                        }
+                    }
+                    hb.addImm(x64_v3.RBX, winBytes)
+                    hb.movImm64(x64_v3.R10, js_val.intBitsToU64(jit.fnTableAddr + targetFn * 16))
+                    hb.movLoad64(x64_v3.R10, x64_v3.R10, 0)
+                    hb.cmpImm(x64_v3.R10, 0)
+                    let pCompile = hb.jccRel32(x64_v3.CC_E)
+                    hb.callReg(x64_v3.R10)
+                    let afterC = hb.pos()
+                    hb.subImm(x64_v3.RBX, winBytes)
+
+                    let coldC = cb.pos()
+                    append(coldLinks, ColdLink{hotPatchAt: pCompile, coldTarget: coldC})
+                    cb.movImm32(x64_v3.RDX, targetFn)
+                    cb.movImm32(x64_v3.RCX, argc)
+                    emitBridgeCall(cb, jit.bridgeAddr, SLOW_CALL_METH_FN, fnId)
+                    append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: afterC})
+                }
+
+                let allDone = hb.pos()
+                if len(missPatches) > 0 {
+                    let coldMiss = cb.pos()
+                    for mi in 0..len(missPatches) { append(coldLinks, ColdLink{hotPatchAt: missPatches[mi], coldTarget: coldMiss}) }
+                    if defSrOwn < 0 {
+                        emitMegaMethCallStub(cb, hotLinks, vm.h.megaMethAddr, vm.h.megaPropAddr, jit.fnTableAddr, jit.bridgeAddr, fnId, methSym, strNatId, numNatId, winBytes, argc, allDone)
+                    }
+                    cb.addImm(x64_v3.RBX, winBytes)
+                    cb.movImm32(x64_v3.RDX, bx)
+                    cb.movImm32(x64_v3.RCX, argc)
+                    emitBridgeCall(cb, jit.bridgeAddr, SLOW_CALL_METH, fnId)
+                    cb.subImm(x64_v3.RBX, winBytes)
+                    if defSrOwn >= 0 {
+                        emitUnpackSrObj(cb, jit.bridgeAddr, fnId, &srCtx.vars[defSrOwn])
+                    }
+                    append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: allDone})
+                }
+                emitExcCheckAfterCall(jit, f, pc, hb, cb, coldLinks, hotLinks, mut &bcPatches, usesR13, isInline, inlineRetPatches)
+                ctx.clear()
+                continue
+            }
+
             if st >= 1 && st <= 4 && lowFl == js_bc.IC_FLAG_METH {
                 let nLanes = st
+                let recvSrM = getRegSr(srCtx, &dynRegSr, a)
+                let defSrM = if srCtx.active && pc < len(srCtx.pcDefSr) { srCtx.pcDefSr[pc] } else { -1 }
                 var knownLane = -1
-                if a < ctx.cap && ctx.regShape[a] != js_val.NO_SHAPE {
+                if recvSrM >= 0 {
+                    let ks = srCtx.vars[recvSrM].shape
+                    for lane in 0..nLanes {
+                        if vm.ics.getShape(icBase, bx, lane) == ks { knownLane = lane; break }
+                    }
+                } else if a < ctx.cap && ctx.regShape[a] != js_val.NO_SHAPE {
                     let ks = ctx.regShape[a]
                     for lane in 0..nLanes {
                         if vm.ics.getShape(icBase, bx, lane) == ks { knownLane = lane; break }
@@ -5986,7 +7279,9 @@ fn emitBytecodeStream(
                 }
                 var pTag = -1
                 if knownLane >= 0 {
-                    if ctx.cachedObjReg == a {
+                    if recvSrM >= 0 {
+                        // Virtual scalar-replaced receiver: statically proven shape, ZERO load / tag / shape check!
+                    } else if ctx.cachedObjReg == a {
                         hb.mov32RR(x64_v3.RDX, x64_v3.R12)
                     } else {
                         hb.movLoad32(x64_v3.RDX, x64_v3.RBX, winBytes)
@@ -6247,14 +7542,16 @@ fn emitBytecodeStream(
                     } else {
                         let targetFn = int(sl)
                         let tf = &vm.functions[targetFn]
+                        let subSrM = buildSubSrCtx(vm, srCtx, &dynRegSr, a, argc, pc, targetFn, inlineChain)
+                        let forceInlineM = subSrM.active && argc <= int(tf.arity) && isInlineableFn(tf, 64, inlineChain)
                         // Wave 42b: L1i-tuned Method Inlining + `this`-shape TypeCtx seeding!
                         let methMaxOps = if inlineDepth == 0 {
                             if nLanes == 1 || knownLane >= 0 {
                                 if codeLen <= 256 { if tf.isLeaf { 48 } else { 32 } } else if tf.isLeaf { 16 } else { 0 }
                             } else if tf.isLeaf { 18 } else { 0 }
                         } else if inlineDepth == 1 && tf.isLeaf { 18 } else { 0 }
-                        if methMaxOps > 0 && argc <= int(tf.arity) && len(tf.code) <= inlineBudget && isInlineableFn(tf, methMaxOps, inlineChain) {
-                            inlineBudget -= len(tf.code)
+                        if forceInlineM || (methMaxOps > 0 && argc <= int(tf.arity) && len(tf.code) <= inlineBudget && isInlineableFn(tf, methMaxOps, inlineChain)) {
+                            if !forceInlineM { inlineBudget -= len(tf.code) }
                             jit.inlinedLeaves += 1
                             if argc < int(tf.arity) {
                                 hb.movImm64(x64_v3.R9, js_val.JS_UNDEF)
@@ -6262,7 +7559,7 @@ fn emitBytecodeStream(
                                     hb.movStore64(x64_v3.RBX, winBytes + (1 + k) * 8, x64_v3.R9)
                                 }
                             }
-                            hb.mov32RR(x64_v3.R12, x64_v3.RDX) // seed R12 = verified recvObjOff!
+                            if recvSrM < 0 { hb.mov32RR(x64_v3.R12, x64_v3.RDX) } else { hb.xor32RR(x64_v3.R12, x64_v3.R12) }
                             hb.addImm(x64_v3.RBX, winBytes)
                             if !tf.isLeaf { emitStackHighUpdate(hb) }
                             var leafRets: []int = withCapacity(4)
@@ -6286,7 +7583,7 @@ fn emitBytecodeStream(
                             var leafSitePcs: []int = []
                             var leafSiteOffs: []int = []
                             var leafSiteKinds: []byte = []
-                            emitBytecodeStream(jit, vm, targetFn, hb, cb, coldLinks, hotLinks, switchPatches, leafUsesR13, inlineDepth + 1, &subChain, inlineBudget, sh, mut &leafRets, mut &leafOsrPcs, mut &leafOsrOffs, &emptyMask, &emptyInts, &emptyInts, mut &leafAbsH, mut &leafAbsC, mut &leafStubs, mut &leafCPcs, mut &leafCOffs, 0, len(tf.code), mut &leafSitePcs, mut &leafSiteOffs, mut &leafSiteKinds)
+                            emitBytecodeStream(jit, vm, targetFn, hb, cb, coldLinks, hotLinks, switchPatches, leafUsesR13, inlineDepth + 1, &subChain, inlineBudget, if recvSrM >= 0 { js_val.NO_SHAPE } else { sh }, mut &leafRets, mut &leafOsrPcs, mut &leafOsrOffs, &emptyMask, &emptyInts, &emptyInts, mut &leafAbsH, mut &leafAbsC, mut &leafStubs, mut &leafCPcs, mut &leafCOffs, 0, len(tf.code), mut &leafSitePcs, mut &leafSiteOffs, mut &leafSiteKinds, &subSrM)
                             let leafEnd = hb.pos()
                             for ri in 0..len(leafRets) { hb.patchRel32(leafRets[ri], leafEnd) }
                             if leafUsesR13 { hb.pop(x64_v3.R13) }
@@ -6335,12 +7632,17 @@ fn emitBytecodeStream(
                     let coldMiss = cb.pos()
                     if pTag >= 0 { append(coldLinks, ColdLink{hotPatchAt: pTag, coldTarget: coldMiss}) }
                     for mi in 0..len(missPatches) { append(coldLinks, ColdLink{hotPatchAt: missPatches[mi], coldTarget: coldMiss}) }
-                    emitMegaMethCallStub(cb, hotLinks, vm.h.megaMethAddr, vm.h.megaPropAddr, jit.fnTableAddr, jit.bridgeAddr, fnId, methSym, strNatId, numNatId, winBytes, argc, allDone)
+                    if defSrM < 0 {
+                        emitMegaMethCallStub(cb, hotLinks, vm.h.megaMethAddr, vm.h.megaPropAddr, jit.fnTableAddr, jit.bridgeAddr, fnId, methSym, strNatId, numNatId, winBytes, argc, allDone)
+                    }
                     cb.addImm(x64_v3.RBX, winBytes)
                     cb.movImm32(x64_v3.RDX, bx)
                     cb.movImm32(x64_v3.RCX, argc)
                     emitBridgeCall(cb, jit.bridgeAddr, SLOW_CALL_METH, fnId)
                     cb.subImm(x64_v3.RBX, winBytes)
+                    if defSrM >= 0 {
+                        emitUnpackSrObj(cb, jit.bridgeAddr, fnId, &srCtx.vars[defSrM])
+                    }
                     append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: allDone})
                 }
                 emitExcCheckAfterCall(jit, f, pc, hb, cb, coldLinks, hotLinks, mut &bcPatches, usesR13, isInline, inlineRetPatches)
@@ -6640,6 +7942,175 @@ fn emitBytecodeStream(
             let winBytes = a * 8
             hb.movImm64(x64_v3.R8, js_val.valInt(i32(b)))
             hb.movStore64(x64_v3.RBX, winBytes - 16, x64_v3.R8)
+
+            // Wave 45B: Direct Final-Shape Allocation + Leaf Constructor Inlining!
+            // Eliminates call frame + all intermediate shape transitions for Vector/Color/Ray/b2Vec2/Node/TreeNode!
+            match resolveSimpleNewSite(vm, f, pc) {
+                Some(sc) {
+                    var missPatches: []int = []
+                    hb.movLoad64(x64_v3.RDX, x64_v3.RBX, winBytes - 24) // calVal = r[W - 3]
+                    append(mut &missPatches, emitObjTagCheck(hb, x64_v3.RDX, x64_v3.RDX))
+                    hb.cmpMem32ImmSib(x64_v3.R14, x64_v3.RDX, 1, 0, int(js_cage.SCHEMA_CLOSURE))
+                    append(mut &missPatches, hb.jccRel32(x64_v3.CC_NE))
+                    hb.cmpMem32ImmSib(x64_v3.R14, x64_v3.RDX, 1, 4, sc.ctorFnId)
+                    append(mut &missPatches, hb.jccRel32(x64_v3.CC_NE))
+                    hb.movLoad32Sib(x64_v3.R9, x64_v3.R14, x64_v3.RDX, 1, 16) // per-closure custom ctorInfo
+                    if sc.isCustom {
+                        hb.and32Imm(x64_v3.R9, 0x7FFFFFFF)
+                        hb.cmp32Imm(x64_v3.R9, int(js_val.u32BitsToI32(sc.baseShape)))
+                        append(mut &missPatches, hb.jccRel32(x64_v3.CC_NE))
+                        if sc.isForwarder {
+                            hb.movImm64(x64_v3.R11, js_val.intBitsToU64(vm.h.schemaInitFnAddr))
+                            hb.cmpMem32Imm(x64_v3.R11, int(sc.baseShape) * 4, int(js_val.u32BitsToI32(sc.expectedInitPacked)))
+                            append(mut &missPatches, hb.jccRel32(x64_v3.CC_NE))
+                        }
+                    } else {
+                        hb.test32RR(x64_v3.R9, x64_v3.R9)
+                        append(mut &missPatches, hb.jccRel32(x64_v3.CC_NE))
+                        hb.movImm64(x64_v3.R10, js_val.intBitsToU64(jit.fnTableAddr + sc.ctorFnId * 16))
+                        hb.movLoad32(x64_v3.R9, x64_v3.R10, 12)
+                        hb.and32Imm(x64_v3.R9, 0x7FFFFFFF)
+                        hb.cmp32Imm(x64_v3.R9, int(js_val.u32BitsToI32(sc.baseShape)))
+                        append(mut &missPatches, hb.jccRel32(x64_v3.CC_NE))
+                    }
+                    // Wave 45C: Dead OP_NEW_CALL (`-2`) OR Scalar-Replaced Virtual Record (`srTargetIdx >= 0`) -> ZERO Nursery alloc!
+                    let isDeadNew = srCtx.active && pc < len(srCtx.pcDefSr) && srCtx.pcDefSr[pc] == -2
+                    let srTargetIdx = if srCtx.active && srCtx.retSrIdx >= 0 && pc == srCtx.retNewPc { srCtx.retSrIdx }
+                                      else if srCtx.active && pc < len(srCtx.pcDefSr) && srCtx.pcDefSr[pc] >= 0 { srCtx.pcDefSr[pc] }
+                                      else { -1 }
+                    if isDeadNew || (srTargetIdx >= 0 && srCtx.vars[srTargetIdx].shape == sc.finalShape) {
+                        if !isDeadNew {
+                            let sv = &srCtx.vars[srTargetIdx]
+                            for j in 0..sc.numSlots {
+                                let sk = sc.slotKind[j]
+                                if sk == SC_CONST {
+                                    hb.movImm64(x64_v3.R9, sc.slotConst[j])
+                                } else if sk == SC_ARG_RAW {
+                                    let ai = sc.slotArg[j]
+                                    if ai < b { hb.movLoad64(x64_v3.R9, x64_v3.RBX, winBytes + (1 + ai) * 8) }
+                                    else { hb.movImm64(x64_v3.R9, js_val.JS_UNDEF) }
+                                } else if sk == SC_ARG_DEF {
+                                    let ai = sc.slotArg[j]
+                                    if ai < b {
+                                        hb.movLoad64(x64_v3.R9, x64_v3.RBX, winBytes + (1 + ai) * 8)
+                                        hb.movImm64(x64_v3.R11, js_val.JS_UNDEF)
+                                        hb.cmpRR(x64_v3.R9, x64_v3.R11)
+                                        let pNotU = hb.jccRel32(x64_v3.CC_NE)
+                                        hb.movImm64(x64_v3.R9, sc.slotConst[j])
+                                        hb.patchRel32(pNotU, hb.pos())
+                                    } else { hb.movImm64(x64_v3.R9, sc.slotConst[j]) }
+                                } else {
+                                    let ai = sc.slotArg[j]
+                                    if ai < b {
+                                        hb.movLoad64(x64_v3.R9, x64_v3.RBX, winBytes + (1 + ai) * 8)
+                                        emitArgOrZeroCheck(hb, x64_v3.R9, x64_v3.R11)
+                                    } else { hb.movRR(x64_v3.R9, x64_v3.R15) }
+                                }
+                                hb.movStore64(x64_v3.RBX, (sv.stackBase + j) * 8, x64_v3.R9)
+                            }
+                        }
+                        let afterSrNew = hb.pos()
+                        let coldSrNew = cb.pos()
+                        for mi in 0..len(missPatches) { append(coldLinks, ColdLink{hotPatchAt: missPatches[mi], coldTarget: coldSrNew}) }
+                        cb.addImm(x64_v3.RBX, winBytes)
+                        cb.movImm32(x64_v3.RDX, b)
+                        cb.movImm32(x64_v3.RCX, 0)
+                        emitBridgeCall(cb, jit.bridgeAddr, SLOW_NEW_CALL, fnId)
+                        cb.subImm(x64_v3.RBX, winBytes)
+                        emitColdExcCheck(jit, f, pc, hb, cb, hotLinks, mut &bcPatches, usesR13, isInline, inlineRetPatches)
+                        if !isDeadNew {
+                            emitUnpackSrObj(cb, jit.bridgeAddr, fnId, &srCtx.vars[srTargetIdx])
+                        }
+                        append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: afterSrNew})
+
+                        jit.inlinedLeaves += 1
+                        ctx.clear()
+                        if srCtx.retSrIdx >= 0 && pc == srCtx.retNewPc && srCtx.retLocalReg < 0 { accSr = srCtx.retSrIdx }
+                        continue
+                    }
+
+                    // Direct bump-allocate final-shape Nursery cell (32B or 64B statically known!)
+                    let alignAdd = if sc.isCap7 { 63 } else { 31 }
+                    let alignMask = if sc.isCap7 { -64 } else { -32 }
+                    let cellSz = if sc.isCap7 { 64 } else { 32 }
+                    let inlineCap = if sc.isCap7 { 7 } else { 3 }
+                    hb.movLoad32(x64_v3.RDX, x64_v3.R14, int(js_cage.CAGE_NURSERY_TOP_OFF))
+                    hb.add32Imm(x64_v3.RDX, alignAdd)
+                    hb.and32Imm(x64_v3.RDX, alignMask)
+                    hb.mov32RR(x64_v3.RCX, x64_v3.RDX)
+                    hb.add32Imm(x64_v3.RCX, cellSz)
+                    hb.movLoad32(x64_v3.R9, x64_v3.R14, int(js_cage.CAGE_NURSERY_LIM_OFF))
+                    hb.cmp32RR(x64_v3.RCX, x64_v3.R9)
+                    append(mut &missPatches, hb.jccRel32(x64_v3.CC_A))
+                    hb.movStore32(x64_v3.R14, int(js_cage.CAGE_NURSERY_TOP_OFF), x64_v3.RCX)
+                    hb.movStoreImm32Sib(x64_v3.R14, x64_v3.RDX, 1, 0, int(js_val.u32BitsToI32(sc.finalShape)))
+                    hb.movStoreImm32Sib(x64_v3.R14, x64_v3.RDX, 1, 4, if sc.isCap7 { 1 } else { 0 })
+                    for j in 0..sc.numSlots {
+                        let sk = sc.slotKind[j]
+                        if sk == SC_CONST {
+                            hb.movImm64(x64_v3.R9, sc.slotConst[j])
+                            hb.movStore64Sib(x64_v3.R14, x64_v3.RDX, 1, 8 + j * 8, x64_v3.R9)
+                        } else if sk == SC_ARG_RAW {
+                            let ai = sc.slotArg[j]
+                            if ai < b {
+                                hb.movLoad64(x64_v3.R9, x64_v3.RBX, winBytes + (1 + ai) * 8)
+                            } else {
+                                hb.movImm64(x64_v3.R9, js_val.JS_UNDEF)
+                            }
+                            hb.movStore64Sib(x64_v3.R14, x64_v3.RDX, 1, 8 + j * 8, x64_v3.R9)
+                        } else if sk == SC_ARG_DEF {
+                            let ai = sc.slotArg[j]
+                            if ai < b {
+                                hb.movLoad64(x64_v3.R9, x64_v3.RBX, winBytes + (1 + ai) * 8)
+                                hb.movImm64(x64_v3.R11, js_val.JS_UNDEF)
+                                hb.cmpRR(x64_v3.R9, x64_v3.R11)
+                                let pNotU = hb.jccRel32(x64_v3.CC_NE)
+                                hb.movImm64(x64_v3.R9, sc.slotConst[j])
+                                hb.patchRel32(pNotU, hb.pos())
+                            } else {
+                                hb.movImm64(x64_v3.R9, sc.slotConst[j])
+                            }
+                            hb.movStore64Sib(x64_v3.R14, x64_v3.RDX, 1, 8 + j * 8, x64_v3.R9)
+                        } else {
+                            // SC_ARG_OR_0
+                            let ai = sc.slotArg[j]
+                            if ai < b {
+                                hb.movLoad64(x64_v3.R9, x64_v3.RBX, winBytes + (1 + ai) * 8)
+                                emitArgOrZeroCheck(hb, x64_v3.R9, x64_v3.R11)
+                            } else {
+                                hb.movRR(x64_v3.R9, x64_v3.R15) // valInt(0)
+                            }
+                            hb.movStore64Sib(x64_v3.R14, x64_v3.RDX, 1, 8 + j * 8, x64_v3.R9)
+                        }
+                    }
+                    if sc.numSlots < inlineCap {
+                        hb.movImm64(x64_v3.R9, js_val.JS_UNDEF)
+                        for j in sc.numSlots..inlineCap {
+                            hb.movStore64Sib(x64_v3.R14, x64_v3.RDX, 1, 8 + j * 8, x64_v3.R9)
+                        }
+                    }
+                    hb.mov32RR(x64_v3.RAX, x64_v3.RDX)
+                    hb.movImm64(x64_v3.R9, js_val.TAG_OBJ)
+                    hb.orRR(x64_v3.RAX, x64_v3.R9)
+                    let afterSimple = hb.pos()
+
+                    let coldSimple = cb.pos()
+                    for mi in 0..len(missPatches) { append(coldLinks, ColdLink{hotPatchAt: missPatches[mi], coldTarget: coldSimple}) }
+                    cb.addImm(x64_v3.RBX, winBytes)
+                    cb.movImm32(x64_v3.RDX, b)
+                    cb.movImm32(x64_v3.RCX, 0)
+                    emitBridgeCall(cb, jit.bridgeAddr, SLOW_NEW_CALL, fnId)
+                    cb.subImm(x64_v3.RBX, winBytes)
+                    emitColdExcCheck(jit, f, pc, hb, cb, hotLinks, mut &bcPatches, usesR13, isInline, inlineRetPatches)
+                    append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: afterSimple})
+
+                    jit.inlinedLeaves += 1
+                    ctx.clear()
+                    ctx.accType = TY_OBJ
+                    continue
+                }
+                None {}
+            }
 
             // Inline Tier-1 Fast Path for `new Ctor(args...)`: Nursery bump alloc + direct fnTable call!
             // Supports BOTH default fn.prototype AND per-closure custom prototype (stored in closure inline[1], e.g. Class.create()!)
@@ -7412,12 +8883,13 @@ fn (jit: mut &JitEngine) compileLbbvBlock(vm: mut &js_vm.Vm, fnId: int, targetPc
         let usesR13 = vm.functions[fnId].tier1UsesR13
         let rootChain: []int = [fnId]
         var lbbvBudget = 128
+        let emptySrL = emptySrCtx()
         emitBytecodeStream(
             jit, vm, fnId, mut &hb, mut &cb, mut &coldLinks, mut &hotLinks, mut &switchPatches,
             usesR13, 0, &rootChain, mut &lbbvBudget, js_val.NO_SHAPE, mut &dummyRets, mut &osrPcs, mut &osrHotOffs,
             &emptyMask, &vm.functions[fnId].lbbvPcAddr, &vm.functions[fnId].lbbvStubOff,
             mut &absHotLinks, mut &absColdLinks, mut &newStubs, mut &compPcs, mut &compHotOffs,
-            targetPc, blkEnd, mut &sitePcs, mut &siteOffs, mut &siteKinds
+            targetPc, blkEnd, mut &sitePcs, mut &siteOffs, mut &siteKinds, &emptySrL
         )
 
         let hotBytes = len(hb.bytes)
@@ -7634,6 +9106,17 @@ pub fn (jit: mut &JitEngine) compileFnEx(vm: mut &js_vm.Vm, fnId: int, forceReco
     if vm.functions[fnId].isLazy { vm.materializeLazyFn(fnId) }
     if vm.functions[fnId].isGenerator || vm.functions[fnId].isAsync { return false }
     if vm.functions[fnId].tier1Compiled && !forceRecompile { return true }
+    warmForwardNewSitesForFn(jit, vm, fnId)
+    let icCntW = vm.functions[fnId].icCount
+    let icBaseW = vm.functions[fnId].icBaseOff
+    for idxW in 0..icCntW {
+        let stW = vm.ics.getState(icBaseW, idxW)
+        let flW = vm.ics.getFlags(icBaseW, idxW) & u16(0xFF)
+        if stW == u16(1) && (flW == js_bc.IC_FLAG_METH || flW == js_bc.IC_FLAG_METH_OWN) {
+            let slW = vm.ics.getSlot(icBaseW, idxW, 0)
+            if (slW & u16(0x8000)) == u16(0) { warmForwardNewSitesForFn(jit, vm, int(slW)) }
+        }
+    }
 
     var hb = x64_v3.newBuf(256)
     var cb = x64_v3.newBuf(256)
@@ -7664,6 +9147,18 @@ pub fn (jit: mut &JitEngine) compileFnEx(vm: mut &js_vm.Vm, fnId: int, forceReco
     cb.ret()
     if (vm.maxOpsPerTurn > 0 || vm.turnDeadlineNs > 0) && (!vm.functions[fnId].isLeaf || vm.functions[fnId].hasLoops) {
         emitBudgetCheck(jit, mut &hb, mut &cb, mut &coldLinks, mut &hotLinks, usesR13, false, mut &dummyRets, fnId)
+    }
+
+    // Wave 45C: Plan non-escaping value-record scalar replacements & zero-init GC-traced stack slots in prologue!
+    let baseFrameSz = int(vm.functions[fnId].frameSize) - int(vm.functions[fnId].srExtraSlots)
+    let srPlan = planScalarReplacements(&vm, &vm.functions[fnId], baseFrameSz)
+    vm.functions[fnId].srExtraSlots = u16(srPlan.extraFrameSlots)
+    vm.functions[fnId].frameSize = u16(baseFrameSz + srPlan.extraFrameSlots)
+    if srPlan.extraFrameSlots > 0 {
+        hb.movImm64(x64_v3.R9, js_val.JS_UNDEF)
+        for sk in 0..srPlan.extraFrameSlots {
+            hb.movStore64(x64_v3.RBX, (baseFrameSz + sk) * 8, x64_v3.R9)
+        }
     }
 
     var osrPcs: []int = []
@@ -7718,7 +9213,7 @@ pub fn (jit: mut &JitEngine) compileFnEx(vm: mut &js_vm.Vm, fnId: int, forceReco
         usesR13, 0, &rootChain, mut &fnInlineBudget, js_val.NO_SHAPE, mut &dummyRets, mut &osrPcs, mut &osrHotOffs,
         &emitMask, &emptyInts, &emptyInts,
         mut &absHotLinks, mut &absColdLinks, mut &newStubs, mut &compPcs, mut &compHotOffs,
-        0, codeLen, mut &sitePcs, mut &siteOffs, mut &siteKinds
+        0, codeLen, mut &sitePcs, mut &siteOffs, mut &siteKinds, &srPlan
     )
 
     let hotBytes = len(hb.bytes)
@@ -8489,6 +9984,9 @@ fn jitSlowBridge(op: int, fnId: int, arg1: int, arg2: int, accBits: int, rbxAddr
         let _q = vm.checkTurnQuotaFromJit()
         res = acc
     }
+    else if op == SLOW_LD_PROP_SYM {
+        res = vm.getPropSlow(js_val.intBitsToU64(arg1), js_val.SymId(arg2))
+    }
     else if op == SLOW_CALL_NAT {
         if u32(arg1) == js_vm.NAT_LOAD {
             if arg2 >= 1 {
@@ -8619,8 +10117,14 @@ fn jitSlowBridge(op: int, fnId: int, arg1: int, arg2: int, accBits: int, rbxAddr
         jit = takeActiveJit()
         if js_val.isObj(recvVal) && js_val.isObj(mVal) {
             let recvOff = js_val.asObjOff(recvVal)
-            let isOwn = vm.h.getOwnProp(recvOff, sym) != js_val.JS_HOLE
             let rSid = vm.h.cellShape(recvOff)
+            var isOwn = vm.h.getOwnProp(recvOff, sym) != js_val.JS_HOLE
+            if !isOwn && rSid == js_cage.SCHEMA_CLOSURE {
+                let bagV0 = vm.h.readInlineProp(recvOff, 2)
+                if js_val.isObj(bagV0) && vm.h.getOwnProp(js_val.asObjOff(bagV0), sym) != js_val.JS_HOLE {
+                    isOwn = true
+                }
+            }
             let mOff = js_val.asObjOff(mVal)
             let mSid = vm.h.cellShape(mOff)
             if isOwn && rSid >= js_cage.FIRST_USER_SCHEMA {
@@ -8638,7 +10142,32 @@ fn jitSlowBridge(op: int, fnId: int, arg1: int, arg2: int, accBits: int, rbxAddr
                 (mAux == js_vm.NAT_MATH_RANDOM && mathClean) ||
                 mAux == js_vm.NAT_MATH_IMUL
             )
-            if (!isOwn || isPureOwnNat) && rSid != js_cage.SCHEMA_DICT && rSid != js_cage.SCHEMA_DOM_ELEMENT {
+            if isOwn && !isPureOwnNat && st == 0 && (rSid >= js_cage.FIRST_USER_SCHEMA || rSid == js_cage.SCHEMA_CLOSURE) && rSid != js_cage.SCHEMA_DICT && rSid != js_cage.SCHEMA_DOM_ELEMENT && mSid == js_cage.SCHEMA_CLOSURE {
+                let mFn = vm.h.cellAuxRaw(mOff)
+                if mFn < u32(0x8000) && int(mFn) < len(vm.functions) && !vm.functions[int(mFn)].isGenerator && !vm.functions[int(mFn)].isAsync && !vm.functions[int(mFn)].isLazy {
+                    var holderSid = rSid
+                    var ownSlot = -1
+                    var bagBit: u64 = u64(0)
+                    if rSid == js_cage.SCHEMA_CLOSURE {
+                        let bagV = vm.h.readInlineProp(recvOff, 2)
+                        if js_val.isObj(bagV) {
+                            let bSid = vm.h.cellShape(js_val.asObjOff(bagV))
+                            if bSid >= js_cage.FIRST_USER_SCHEMA && bSid != js_cage.SCHEMA_DICT {
+                                holderSid = bSid
+                                ownSlot = vm.h.lookupSchemaSlot(bSid, sym)
+                                bagBit = u64(0x80000000)
+                            }
+                        }
+                    } else {
+                        ownSlot = vm.h.lookupSchemaSlot(rSid, sym)
+                    }
+                    if ownSlot >= 0 && ownSlot < 256 {
+                        vm.ics.setSlot(icBase, icIdx, 0, u16(mFn))
+                        vm.ics.setMonoPtr(icBase, icIdx, (u64(holderSid) << 32) | bagBit | u64(ownSlot))
+                        vm.ics.setStateFlags(icBase, icIdx, u16(1), (fl & u16(0xFF00)) | js_bc.IC_FLAG_METH_OWN)
+                    }
+                }
+            } else if (!isOwn || isPureOwnNat) && rSid != js_cage.SCHEMA_DICT && rSid != js_cage.SCHEMA_DOM_ELEMENT {
                 if !isOwn && mSid == js_cage.SCHEMA_CLOSURE && vm.h.cellAuxRaw(mOff) < u32(FN_TABLE_SLOTS) {
                     vm.h.putMegaMeth(rSid, sym, mVal)
                 }
@@ -8691,6 +10220,7 @@ fn jitSlowBridge(op: int, fnId: int, arg1: int, arg2: int, accBits: int, rbxAddr
         let maxRecM = if clenM > 1024 { byte(3) } else if clenM > 256 { byte(6) } else { byte(16) }
         // Promote 1..4-way static IC when it grows past 4 lanes (to live 8-way AVX2!), or warm st==0 for leaf inlining/push/pop
         let needRecM = (stAfterM == u16(5) && stBefore == u16(4)) ||
+                       (stAfterM == u16(1) && stBefore == u16(0) && flAfterM == js_bc.IC_FLAG_METH_OWN) ||
                        (stAfterM > stBefore && stBefore >= u16(1) && stAfterM <= u16(4) && flAfterM == js_bc.IC_FLAG_METH)
         if needRecM && vm.functions[fnId].tier1Recompiles < maxRecM {
             vm.functions[fnId].tier1Recompiles += byte(1)
