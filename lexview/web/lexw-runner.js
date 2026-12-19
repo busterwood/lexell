@@ -318,6 +318,7 @@ export function isRealImageUrl(url) {
   const clean = url.split('?')[0].toLowerCase();
   return clean.startsWith('./media/') || clean.startsWith('media/')
     || clean.startsWith('/mail/attachments/') || clean.startsWith('/mail/proxy-img')
+    || clean.endsWith('/api/img')
     || clean.endsWith('.png') || clean.endsWith('.svg') || clean.endsWith('.gif')
     || clean.endsWith('.jpg') || clean.endsWith('.jpeg') || clean.endsWith('.webp');
 }
