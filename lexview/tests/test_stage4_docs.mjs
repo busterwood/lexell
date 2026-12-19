@@ -175,6 +175,46 @@ const heapAfter = ex.wasm_heap_used();
 const pagesAfter = wasmMemory.buffer.byteLength;
 assert.equal(heapAfter, heapBefore, `Heap grew over 250 frames: ${heapBefore} -> ${heapAfter}`);
 assert.equal(pagesAfter, pagesBefore, `Linear memory grew over 250 frames: ${pagesBefore} -> ${pagesAfter}`);
-console.log(`PASS [4/4] Zero heap growth over 250 table+image render frames (heap=${heapAfter} B, linearMem=${pagesAfter / 1024} KiB)`);
+console.log(`PASS [4/5] Zero heap growth over 250 table+image render frames (heap=${heapAfter} B, linearMem=${pagesAfter / 1024} KiB)`);
+
+// 5. Verify multi-doc stream & cold slot eviction (switching through 16 docs must NOT accumulate WASM memory or slots!)
+const siteShell = `<Shell dir="col" w="grow" h="grow" theme="slate">
+  <Param name="page" value="doc0" />
+  <Viewport w="grow(1)" h="grow(1)" bg="bg">
+    <Mount slot="reader" src="/site/docs/{page}.lexd" defer="eager" expect="doc" />
+  </Viewport>
+</Shell>`;
+withStr(siteShell, (p, n) => ex.lv_load_shell(p, n));
+function makeDoc(idx, nImgs) {
+  let out = `---\ntitle: Doc ${idx}\n---\n\n# Document ${idx}\n\n`;
+  for (let k = 0; k < 20; k++) out += `Paragraph ${k} of document ${idx} with **bold**, \`code\`, and [link](/docs/d${k}).\n\n`;
+  for (let m = 0; m < nImgs; m++) out += `![image aspect=16:9 alt="Shot ${m}"](./media/d${idx}-img${m}.png)\n\n`;
+  return out;
+}
+// Warm up on doc 0 (6 images) and doc 1 (12 images)
+withStr("/site/docs/doc0.lexd", (kp, kn) => withStr(makeDoc(0, 6), (dp, dn) => ex.lv_mount_stream(kp, kn, 2, dp, dn)));
+withStr("page", (kp, kn) => withStr("doc0", (vp, vn) => ex.lv_set_param(kp, kn, vp, vn)));
+ex.lv_render();
+const slotsDoc0 = ex.lv_stat(0, 0);
+assert.equal(slotsDoc0, 7, `expected 1 mount + 6 image slots on doc0, got ${slotsDoc0}`);
+
+const heapBaseline = ex.wasm_heap_used();
+for (let i = 1; i <= 16; i++) {
+  const slug = `doc${i}`;
+  const imgs = (i % 3 === 0) ? 10 : 4;
+  withStr(`/site/docs/${slug}.lexd`, (kp, kn) => withStr(makeDoc(i, imgs), (dp, dn) => ex.lv_mount_stream(kp, kn, 2, dp, dn)));
+  withStr("page", (kp, kn) => withStr(slug, (vp, vn) => ex.lv_set_param(kp, kn, vp, vn)));
+  ex.lv_render();
+  const activeSlots = ex.lv_stat(0, 0);
+  assert.equal(activeSlots, 1 + imgs, `stale slots leaked on ${slug}: expected ${1 + imgs}, got ${activeSlots}`);
+}
+// Return to a small 1-image doc: active slots and heap must stay bounded (no 16-doc accumulation!)
+withStr("/site/docs/small.lexd", (kp, kn) => withStr(makeDoc(99, 1), (dp, dn) => ex.lv_mount_stream(kp, kn, 2, dp, dn)));
+withStr("page", (kp, kn) => withStr("small", (vp, vn) => ex.lv_set_param(kp, kn, vp, vn)));
+ex.lv_render();
+assert.equal(ex.lv_stat(0, 0), 2, `expected 2 active slots (1 mount + 1 image), got ${ex.lv_stat(0, 0)}`);
+const heapEnd = ex.wasm_heap_used();
+assert.ok(heapEnd < heapBaseline + 64 * 1024, `WASM heap accumulated across 16 docs: baseline=${heapBaseline} B, end=${heapEnd} B`);
+console.log(`PASS [5/5] Multi-doc stream & slot eviction verified across 17 docs (activeSlots=2, heap=${heapBaseline}->${heapEnd} B)`);
 
 console.log("\nALL STAGE 4 LEXDOC TABLE & IMAGE TESTS PASSED!");

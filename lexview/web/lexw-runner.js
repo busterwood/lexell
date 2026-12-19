@@ -132,6 +132,13 @@ export class LexWWidgetSurface {
     return changed;
   }
 
+  destroy() {
+    this.ex = null;
+    this.memory = null;
+    this.canvas.width = 0;
+    this.canvas.height = 0;
+  }
+
   render() {
     if (!this.ex) return;
     const dpr = window.devicePixelRatio || 1;
@@ -243,11 +250,203 @@ export function resolveImageUri(uri, themeName = 'slate') {
   return (isLight ? lightUrl : darkUrl) || darkUrl || lightUrl;
 }
 
-function isRealImageUrl(url) {
+export function isRealImageUrl(url) {
   const clean = url.split('?')[0].toLowerCase();
   return clean.startsWith('./media/') || clean.startsWith('media/')
     || clean.endsWith('.png') || clean.endsWith('.svg')
     || clean.endsWith('.jpg') || clean.endsWith('.jpeg') || clean.endsWith('.webp');
+}
+
+const IMG_VERT = `#version 300 es
+precision highp float;
+uniform vec2 u_res; uniform float u_dpr; uniform vec4 u_rect;
+out vec2 v_uv, v_local;
+const vec2 C[6] = vec2[6](vec2(0,0),vec2(1,0),vec2(0,1),vec2(1,0),vec2(1,1),vec2(0,1));
+void main() {
+  vec2 c = C[gl_VertexID];
+  v_uv = c; v_local = c * u_rect.zw;
+  vec2 px = (u_rect.xy + v_local) * u_dpr;
+  gl_Position = vec4(px.x / u_res.x * 2.0 - 1.0, 1.0 - px.y / u_res.y * 2.0, 0.0, 1.0);
+}`;
+
+const IMG_FRAG = `#version 300 es
+precision highp float;
+in vec2 v_uv, v_local; out vec4 out_col;
+uniform sampler2D u_tex; uniform vec2 u_res; uniform float u_dpr;
+uniform vec2 u_size; uniform float u_rad; uniform vec4 u_clip;
+float sdBox(vec2 p, vec2 b, float r) {
+  vec2 q = abs(p) - b + vec2(r);
+  return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+}
+void main() {
+  vec2 fp = vec2(gl_FragCoord.x, u_res.y - gl_FragCoord.y) / u_dpr;
+  vec2 cd = min(fp - u_clip.xy, u_clip.xy + u_clip.zw - fp) * u_dpr;
+  float clipCov = clamp(min(cd.x, cd.y) + 0.5, 0.0, 1.0);
+  if (clipCov <= 0.0) discard;
+  vec2 hs = u_size * 0.5;
+  float r = clamp(u_rad, 0.0, min(hs.x, hs.y));
+  float aa = max(0.75 / u_dpr, 0.25);
+  float oA = clamp(0.5 - sdBox(v_local - hs, hs, r) / aa, 0.0, 1.0);
+  if (oA <= 0.0) discard;
+  vec4 tex = texture(u_tex, v_uv);
+  float m = oA * clipCov;
+  out_col = vec4(tex.rgb * m, tex.a * m);
+}`;
+
+export class ImageTexPool {
+  constructor(gl, onReady) {
+    this.gl = gl;
+    this.onReady = onReady;
+    this.entries = new Map();
+    this.svgCanvas = document.createElement('canvas');
+    this.svgCtx = this.svgCanvas.getContext('2d');
+    const mk = (t, s) => {
+      const sh = gl.createShader(t); gl.shaderSource(sh, s); gl.compileShader(sh);
+      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(sh));
+      return sh;
+    };
+    const p = gl.createProgram();
+    gl.attachShader(p, mk(gl.VERTEX_SHADER, IMG_VERT));
+    gl.attachShader(p, mk(gl.FRAGMENT_SHADER, IMG_FRAG));
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+    this.prog = p;
+    this.vao = gl.createVertexArray();
+    this.locRes = gl.getUniformLocation(p, 'u_res');
+    this.locDpr = gl.getUniformLocation(p, 'u_dpr');
+    this.locRect = gl.getUniformLocation(p, 'u_rect');
+    this.locSize = gl.getUniformLocation(p, 'u_size');
+    this.locRad = gl.getUniformLocation(p, 'u_rad');
+    this.locClip = gl.getUniformLocation(p, 'u_clip');
+    this.locTex = gl.getUniformLocation(p, 'u_tex');
+  }
+
+  ensure(slotId, url, reqW, reqH) {
+    const cur = this.entries.get(slotId);
+    if (cur) {
+      if (cur.url === url) return cur;
+      this.release(slotId);
+    }
+    const entry = { url, tex: null, natW: 0, natH: 0, dead: false, ctrl: new AbortController() };
+    this.entries.set(slotId, entry);
+    this._load(slotId, entry, reqW, reqH);
+    return entry;
+  }
+
+  async _load(slotId, entry, reqW, reqH) {
+    const clean = entry.url.split('?')[0].toLowerCase();
+    const maxW = Math.min(2048, Math.max(2, Math.round(reqW)));
+    const maxH = Math.min(2048, Math.max(2, Math.round(reqH)));
+    try {
+      const resp = await fetch(entry.url, { signal: entry.ctrl.signal });
+      if (!resp.ok || entry.dead) return;
+      const blob = await resp.blob();
+      if (entry.dead) return;
+      const gl = this.gl;
+      let tex = null, natW = maxW, natH = maxH;
+      if (clean.endsWith('.svg')) {
+        const bu = URL.createObjectURL(blob);
+        try {
+          const im = await new Promise((resolve, reject) => {
+            const img = new Image();
+            img.onload = () => resolve(img);
+            img.onerror = reject;
+            img.src = bu;
+          });
+          if (entry.dead) { im.src = ''; return; }
+          const nw = im.naturalWidth || maxW, nh = im.naturalHeight || maxH;
+          const sc = Math.min(maxW / Math.max(1, nw), maxH / Math.max(1, nh), 2);
+          const cw = Math.max(2, Math.min(2048, Math.round(nw * sc)));
+          const ch = Math.max(2, Math.min(2048, Math.round(nh * sc)));
+          this.svgCanvas.width = cw; this.svgCanvas.height = ch;
+          this.svgCtx.clearRect(0, 0, cw, ch);
+          this.svgCtx.drawImage(im, 0, 0, cw, ch);
+          im.src = '';
+          tex = this._uploadTex(this.svgCanvas);
+          natW = cw; natH = ch;
+          this.svgCanvas.width = 1; this.svgCanvas.height = 1;
+        } finally {
+          URL.revokeObjectURL(bu);
+        }
+      } else {
+        const bm = await createImageBitmap(blob, { resizeWidth: maxW, resizeQuality: 'high' });
+        if (entry.dead) { bm.close(); return; }
+        tex = this._uploadTex(bm);
+        natW = bm.width; natH = bm.height;
+        bm.close();
+      }
+      if (entry.dead) { if (tex) gl.deleteTexture(tex); return; }
+      entry.tex = tex; entry.natW = natW; entry.natH = natH;
+      if (this.onReady) this.onReady(slotId);
+    } catch {
+      // Aborted by frustum cancel / doc switch or offline asset
+    }
+  }
+
+  _uploadTex(src) {
+    const gl = this.gl;
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    return tex;
+  }
+
+  release(slotId) {
+    const e = this.entries.get(slotId);
+    if (!e) return;
+    e.dead = true;
+    try { e.ctrl.abort(); } catch {}
+    if (e.tex) { this.gl.deleteTexture(e.tex); e.tex = null; }
+    this.entries.delete(slotId);
+  }
+
+  prune(activeIds) {
+    for (const id of [...this.entries.keys()]) {
+      if (!activeIds.has(id)) this.release(id);
+    }
+  }
+
+  clear() {
+    for (const id of [...this.entries.keys()]) this.release(id);
+  }
+
+  draw(items, pw, ph, dpr) {
+    if (!items.length) return;
+    const gl = this.gl;
+    gl.useProgram(this.prog);
+    gl.uniform2f(this.locRes, pw, ph);
+    gl.uniform1f(this.locDpr, dpr);
+    gl.uniform1i(this.locTex, 0);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindVertexArray(this.vao);
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      const e = this.entries.get(it.id);
+      if (!e || !e.tex) continue;
+      // Preserve exact object-fit: contain aspect inside (x, y, w, h)
+      let dx = it.x, dy = it.y, dw = it.w, dh = it.h;
+      if (e.natW > 0 && e.natH > 0) {
+        const sc = Math.min(it.w / e.natW, it.h / e.natH);
+        dw = e.natW * sc; dh = e.natH * sc;
+        dx = it.x + (it.w - dw) * 0.5;
+        dy = it.y + (it.h - dh) * 0.5;
+      }
+      gl.bindTexture(gl.TEXTURE_2D, e.tex);
+      gl.uniform4f(this.locRect, dx, dy, dw, dh);
+      gl.uniform2f(this.locSize, dw, dh);
+      gl.uniform1f(this.locRad, 8.0);
+      gl.uniform4f(this.locClip, it.cx, it.cy, it.cw, it.ch);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+    }
+    gl.bindVertexArray(null);
+  }
 }
 
 export function buildImageSlotEl(uri, w, h, themeName = 'slate', onWheel = null) {
@@ -302,23 +501,38 @@ export function createNativeLink(slotLayer, host) {
   return {
     el: a,
     hide() { a.style.display = 'none'; },
-    sync() {
-      if (!host.ex || !host.ex.lv_hover_info) return;
-      const ptr = host.ex.lv_hover_info() >>> 0;
-      if (!ptr) { a.style.display = 'none'; return; }
-      const i32 = new Int32Array(host.memory.buffer, ptr, 7);
-      const f32 = new Float32Array(host.memory.buffer, ptr, 7);
-      const u32 = new Uint32Array(host.memory.buffer, ptr, 7);
-      if (!i32[0] || f32[3] <= 0 || f32[4] <= 0 || !u32[6]) { a.style.display = 'none'; return; }
-      const href = host.resolveHref(host.readStr(u32[5], u32[6]));
-      if (!href) { a.style.display = 'none'; return; }
-      cx = Math.round(f32[1] + f32[3] * 0.5); cy = Math.round(f32[2] + f32[4] * 0.5);
-      a.style.left = `${f32[1]}px`; a.style.top = `${f32[2]}px`;
-      a.style.width = `${f32[3]}px`; a.style.height = `${f32[4]}px`;
+    showUrl(x, y, w, h, href, isImg = false) {
+      if (!href || w <= 0 || h <= 0) { a.style.display = 'none'; return; }
+      cx = Math.round(x + w * 0.5); cy = Math.round(y + h * 0.5);
+      a.style.left = `${x}px`; a.style.top = `${y}px`;
+      a.style.width = `${w}px`; a.style.height = `${h}px`;
+      a.style.cursor = isImg ? 'default' : 'pointer';
       a.style.display = 'block';
       if (a.getAttribute('href') !== href) a.href = href;
-      if (/^https?:\/\//i.test(href)) { a.target = '_blank'; a.rel = 'noopener noreferrer'; }
+      if (isImg || /^https?:\/\//i.test(href)) { a.target = '_blank'; a.rel = 'noopener noreferrer'; }
       else { a.removeAttribute('target'); a.removeAttribute('rel'); }
+    },
+    sync(px = -1, py = -1) {
+      if (!host.ex || !host.ex.lv_hover_info) return;
+      const ptr = host.ex.lv_hover_info() >>> 0;
+      if (ptr) {
+        const i32 = new Int32Array(host.memory.buffer, ptr, 7);
+        const f32 = new Float32Array(host.memory.buffer, ptr, 7);
+        const u32 = new Uint32Array(host.memory.buffer, ptr, 7);
+        if (i32[0] && f32[3] > 0 && f32[4] > 0 && u32[6]) {
+          const href = host.resolveHref(host.readStr(u32[5], u32[6]));
+          if (href) { this.showUrl(f32[1], f32[2], f32[3], f32[4], href, false); return; }
+        }
+      }
+      if (px >= 0 && py >= 0 && host._visibleImgRects) {
+        for (const r of host._visibleImgRects) {
+          if (px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h) {
+            this.showUrl(r.x, r.y, r.w, r.h, r.url, true);
+            return;
+          }
+        }
+      }
+      a.style.display = 'none';
     },
   };
 }

@@ -864,10 +864,12 @@ def build_index_html() -> str:
       if (docCache.has(slug)) return docCache.get(slug);
       try {
         const txt = await fetchText(`./docs/${slug}.lexd`);
+        if (docCache.size >= 3) docCache.delete(docCache.keys().next().value);
         docCache.set(slug, txt);
         return txt;
       } catch {
         const fallback = await fetchText('./docs/overview.lexd');
+        if (docCache.size >= 3) docCache.delete(docCache.keys().next().value);
         docCache.set('overview', fallback);
         return fallback;
       }

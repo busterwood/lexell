@@ -1,5 +1,5 @@
 /* LexView WebGL2 SDF + Text Atlas + Interactive Compositor Host */
-import { LexWWidgetSurface, buildMediaSlotEl, buildImageSlotEl, resolveImageUri, createNativeLink, FindController } from './lexw-runner.js';
+import { LexWWidgetSurface, buildMediaSlotEl, buildImageSlotEl, resolveImageUri, isRealImageUrl, ImageTexPool, createNativeLink, FindController } from './lexw-runner.js';
 
 const QUAD_VERT = `#version 300 es
 precision highp float; precision highp int;
@@ -84,7 +84,7 @@ void main() {
   vec2 cd = min(fp - v_clip.xy, v_clip.xy + v_clip.zw - fp) * u_dpr;
   float c = clamp(min(cd.x, cd.y) + 0.5, 0.0, 1.0);
   if (c <= 0.0) discard;
-  float ta = texture(u_atlas, v_uv).a;
+  float ta = texture(u_atlas, v_uv).r;
   if (ta <= 0.004) discard;
   float luma = dot(v_col.rgb, vec3(0.299, 0.587, 0.114));
   float g = mix(1.04, 0.84, smoothstep(0.25, 0.75, luma));
@@ -120,11 +120,15 @@ function compileProgram(gl, vsSrc, fsSrc) {
 }
 
 class TextAtlas {
-  constructor(gl, size = 2048) {
-    this.gl = gl; this.size = size; this.dpr = 1;
+  constructor(gl) {
+    this.gl = gl; this.dpr = 1;
+    const maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 2048;
+    this.w = Math.min(maxTex, 4096);
+    this.h = Math.min(maxTex, 2048);
     this.tex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, this.tex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, size, size, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, this.w, this.h, 0, gl.RED, gl.UNSIGNED_BYTE, null);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -134,17 +138,20 @@ class TextAtlas {
     this.reset(1);
   }
   reset(dpr) { this.dpr = dpr; this.shelfX = 1; this.shelfY = 1; this.shelfH = 0; this.entries = new Map(); }
-  get(text, sizePx, styleFlags) {
+  get(text, sizePx, styleFlags, onBeforeReset = null) {
     const q = Math.round(sizePx * 4) / 4;
     const key = `${q}|${styleFlags}|${text}`;
     let e = this.entries.get(key);
     if (e) return e;
     const dpr = this.dpr, font = fontSpec(q, styleFlags), pad = 2;
     this.ctx.font = font;
-    const pxW = Math.min(this.size - 2, Math.max(2, Math.ceil((Math.ceil(this.ctx.measureText(text).width) + pad * 2) * dpr)));
-    const pxH = Math.min(this.size - 2, Math.max(2, Math.ceil((Math.ceil(q * 1.42) + pad * 2) * dpr)));
-    if (this.shelfX + pxW + 1 >= this.size) { this.shelfX = 1; this.shelfY += this.shelfH + 1; this.shelfH = 0; }
-    if (this.shelfY + pxH + 1 >= this.size) this.reset(dpr);
+    const pxW = Math.min(this.w - 2, Math.max(2, Math.ceil((Math.ceil(this.ctx.measureText(text).width) + pad * 2) * dpr)));
+    const pxH = Math.min(this.h - 2, Math.max(2, Math.ceil((Math.ceil(q * 1.42) + pad * 2) * dpr)));
+    if (this.shelfX + pxW + 1 >= this.w) { this.shelfX = 1; this.shelfY += this.shelfH + 1; this.shelfH = 0; }
+    if (this.shelfY + pxH + 1 >= this.h) {
+      if (onBeforeReset) onBeforeReset();
+      this.reset(dpr);
+    }
     if (this.scratch.width < pxW || this.scratch.height < pxH) {
       this.scratch.width = Math.max(this.scratch.width, pxW);
       this.scratch.height = Math.max(this.scratch.height, pxH);
@@ -160,11 +167,12 @@ class TextAtlas {
     if (pxH > this.shelfH) this.shelfH = pxH;
     const gl = this.gl;
     gl.bindTexture(gl.TEXTURE_2D, this.tex);
-    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
     gl.pixelStorei(gl.UNPACK_ROW_LENGTH, this.scratch.width);
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, ax, ay, pxW, pxH, gl.RGBA, gl.UNSIGNED_BYTE, this.scratch);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, ax, ay, pxW, pxH, gl.RED, gl.UNSIGNED_BYTE, this.scratch);
     gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
-    e = { u0: ax / this.size, v0: ay / this.size, u1: (ax + pxW) / this.size, v1: (ay + pxH) / this.size, w: pxW / dpr, h: pxH / dpr, pad };
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    e = { u0: ax / this.w, v0: ay / this.h, u1: (ax + pxW) / this.w, v1: (ay + pxH) / this.h, w: pxW / dpr, h: pxH / dpr, pad };
     this.entries.set(key, e);
     return e;
   }
@@ -218,7 +226,12 @@ export class LexViewHost {
     tA(0, 4, gl.FLOAT, false, 0); tA(1, 4, gl.FLOAT, false, 16); tA(2, 4, gl.UNSIGNED_BYTE, true, 32); tA(3, 4, gl.FLOAT, false, 36);
     gl.bindVertexArray(null);
 
-    this.atlas = new TextAtlas(gl, 2048);
+    this.atlas = new TextAtlas(gl);
+    this.imgPool = new ImageTexPool(gl, (sid) => {
+      if (this.ex) this.ex.lv_set_slot_state(sid, 2);
+      this.scheduleRender();
+    });
+    this._visibleImgRects = [];
     this.textInstBuf = new ArrayBuffer(52 * 512);
     this.textInstF32 = new Float32Array(this.textInstBuf);
     this.textInstU32 = new Uint32Array(this.textInstBuf);
@@ -273,23 +286,27 @@ export class LexViewHost {
     this.themeName = name;
     this.withWasmStr(name, (p, n) => this.ex.lv_set_theme(p, n));
     for (const w of this.lexwSurfaces.values()) w.setTheme(name);
-    for (const el of this.slotEls.values()) {
-      if (el.dataset.realImg === '1' && el.dataset.uri) {
-        const img = el.firstElementChild;
-        const nextSrc = resolveImageUri(el.dataset.uri, name);
-        if (img && img.getAttribute('src') !== nextSrc) img.setAttribute('src', nextSrc);
-      }
-    }
   }
   setReaderScale(pct) { this.ex.lv_set_reader_scale(pct); }
   setParam(k, v) { this.withWasmStr(k, (kp, kn) => this.withWasmStr(v, (vp, vn) => this.ex.lv_set_param(kp, kn, vp, vn))); }
   setRtl(rtl) { this.rtl = !!rtl; this.ex.lv_set_rtl(this.rtl ? 1 : 0); }
   setMetered(m) { this.metered = !!m; this.ex.lv_set_metered(this.metered ? 1 : 0); }
 
+  _releaseSlotEl(id, el) {
+    if (el) {
+      for (const v of el.querySelectorAll('video')) { try { v.pause(); v.removeAttribute('src'); v.load(); } catch {} }
+      for (const im of el.querySelectorAll('img')) { im.src = ''; im.removeAttribute('src'); }
+      el.remove();
+    }
+    this.slotEls.delete(id);
+    const ws = this.lexwSurfaces.get(id);
+    if (ws) { ws.destroy(); this.lexwSurfaces.delete(id); }
+  }
+
   _clearSlots() {
-    for (const el of this.slotEls.values()) el.remove();
-    this.slotEls.clear();
-    this.lexwSurfaces.clear();
+    for (const [id, el] of [...this.slotEls]) this._releaseSlotEl(id, el);
+    this.imgPool.clear();
+    this._visibleImgRects = [];
     this._hideNativeInput();
     if (this.linkBridge) this.linkBridge.hide();
   }
@@ -330,7 +347,7 @@ export class LexViewHost {
     const [x, y] = this._pt(e);
     const ret = this.ex.lv_pointer_move(x, y);
     this.canvas.style.cursor = CURSORS[ret & 15] || 'default';
-    if (this.linkBridge) this.linkBridge.sync();
+    if (this.linkBridge) this.linkBridge.sync(x, y);
     if (ret & 16) this.scheduleRender();
     if (ret & 32) this._ensureTickLoop();
   }
@@ -602,19 +619,8 @@ export class LexViewHost {
       }
       const oF = this.textInstF32, oU = this.textInstU32;
       let drawn = 0;
-      for (let i = start; i < end; i++) {
-        const b = i * tStride, y = tf32[b + 1], sz = tf32[b + 2], cy = tf32[b + 6], cw = tf32[b + 7], ch = tf32[b + 8], len = tu32[b + 10];
-        if (!len || cw <= 0 || ch <= 0 || y + sz * 1.5 < cy || y > cy + ch) continue;
-        const e = this.atlas.get(this.readStr(tu32[b + 9], len), sz, tu32[b + 3]);
-        const o = drawn * 13;
-        oF[o] = Math.round((tf32[b] - e.pad) * dpr) / dpr;
-        oF[o + 1] = Math.round((y - e.pad) * dpr) / dpr;
-        oF[o + 2] = e.w; oF[o + 3] = e.h;
-        oF[o + 4] = e.u0; oF[o + 5] = e.v0; oF[o + 6] = e.u1; oF[o + 7] = e.v1;
-        oU[o + 8] = tu32[b + 4]; oF[o + 9] = tf32[b + 5]; oF[o + 10] = cy; oF[o + 11] = cw; oF[o + 12] = ch;
-        drawn++;
-      }
-      if (drawn > 0) {
+      const flushText = () => {
+        if (drawn <= 0) return;
         gl.useProgram(this.textProg);
         gl.uniform2f(this.tLocRes, pw, ph);
         gl.uniform1f(this.tLocDpr, dpr);
@@ -623,18 +629,34 @@ export class LexViewHost {
         gl.bindVertexArray(this.textVao); gl.bindBuffer(gl.ARRAY_BUFFER, this.textVbo);
         gl.bufferData(gl.ARRAY_BUFFER, new Uint8Array(this.textInstBuf, 0, drawn * 52), gl.STREAM_DRAW);
         gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, drawn);
+        drawn = 0;
+      };
+      for (let i = start; i < end; i++) {
+        const b = i * tStride, y = tf32[b + 1], sz = tf32[b + 2], cy = tf32[b + 6], cw = tf32[b + 7], ch = tf32[b + 8], len = tu32[b + 10];
+        if (!len || cw <= 0 || ch <= 0 || y + sz * 1.5 < cy || y > cy + ch) continue;
+        const e = this.atlas.get(this.readStr(tu32[b + 9], len), sz, tu32[b + 3], flushText);
+        const o = drawn * 13;
+        oF[o] = Math.round((tf32[b] - e.pad) * dpr) / dpr;
+        oF[o + 1] = Math.round((y - e.pad) * dpr) / dpr;
+        oF[o + 2] = e.w; oF[o + 3] = e.h;
+        oF[o + 4] = e.u0; oF[o + 5] = e.v0; oF[o + 6] = e.u1; oF[o + 7] = e.v1;
+        oU[o + 8] = tu32[b + 4]; oF[o + 9] = tf32[b + 5]; oF[o + 10] = cy; oF[o + 11] = cw; oF[o + 12] = ch;
+        drawn++;
       }
+      flushText();
     };
 
-    // Layer 1: Base workspace quads + find highlights + text; Layer 2: Floating Popover quads + text
+    const { sCount, imgDraws } = this.syncSlots(dpr);
+    // Layer 1: Base workspace quads + WebGL2 frustum-gated images + find highlights + text; Layer 2: Popover quads + text
     drawQuadRange(0, qSplit);
+    this.imgPool.draw(imgDraws, pw, ph, dpr);
     if (this.find?.matches.length) this.find.draw(gl, this.quadProg, this.quadVao, this.quadVbo, this.qLocRes, this.qLocDpr, pw, ph, dpr);
     drawTextRange(0, tSplit);
     drawQuadRange(qSplit, qCount);
     drawTextRange(tSplit, tCount);
     gl.bindVertexArray(null);
 
-    const sCount = this.syncSlots(), t2 = performance.now();
+    const t2 = performance.now();
     this.telemetry = {
       quadCount: qCount, textCount: tCount, slotCount: sCount,
       layoutMs: +(t1 - t0).toFixed(2), renderMs: +(t2 - t1).toFixed(2),
@@ -644,10 +666,11 @@ export class LexViewHost {
     return this.telemetry;
   }
 
-  syncSlots() {
-    if (!this.slotLayer) return 0;
+  syncSlots(dpr = 1) {
+    const imgDraws = [], visImgs = [];
+    if (!this.slotLayer) { this.imgPool.clear(); this._visibleImgRects = visImgs; return { sCount: 0, imgDraws }; }
     const sCount = this.ex.lv_slots_count(), sPtr = this.ex.lv_slots_ptr() >>> 0, sStride = this.ex.lv_slot_stride();
-    const seen = new Set();
+    const seenDom = new Set(), activeTex = new Set();
     if (sCount > 0 && sPtr > 0) {
       const sf32 = new Float32Array(this.memory.buffer, sPtr, sCount * sStride);
       const si32 = new Int32Array(this.memory.buffer, sPtr, sCount * sStride);
@@ -658,15 +681,33 @@ export class LexViewHost {
         const cx = sf32[b + 6], cy = sf32[b + 7], cw = sf32[b + 8], ch = sf32[b + 9];
         const uri = this.readStr(su32[b + 10], su32[b + 11]);
         const state = this.ex.lv_stat(1, id); // 0=UNMOUNTED, 1=CONNECTING, 2=ACTIVE
-        seen.add(id);
+        const offscreen = (y + h <= cy || y >= cy + ch || x + w <= cx || x >= cx + cw);
 
+        // Real images render directly via WebGL2 ImageTexPool — zero DOM <img>, zero Blink MemoryCache leak!
+        if (kind === 3) {
+          const resolved = resolveImageUri(uri, this.themeName);
+          if (isRealImageUrl(resolved)) {
+            if (state >= 1) {
+              activeTex.add(id);
+              this.imgPool.ensure(id, resolved, Math.ceil(w * dpr), Math.ceil(h * dpr));
+              if (!offscreen) {
+                imgDraws.push({ id, x, y, w, h, cx, cy, cw, ch });
+                const x1 = Math.max(x, cx), y1 = Math.max(y, cy);
+                const x2 = Math.min(x + w, cx + cw), y2 = Math.min(y + h, cy + ch);
+                if (x2 > x1 && y2 > y1) visImgs.push({ x: x1, y: y1, w: x2 - x1, h: y2 - y1, url: resolved });
+              }
+            }
+            continue;
+          }
+        }
+
+        seenDom.add(id);
         let el = this.slotEls.get(id);
         if (!el || el.dataset.uri !== uri || Number(el.dataset.kind) !== kind || Number(el.dataset.state) !== state) {
-          if (el && (kind === 1 || (kind === 3 && el.dataset.realImg === '1') || (kind === 2 && state >= 1 && Number(el.dataset.state) >= 1)) && el.dataset.uri === uri) {
-            // Keep live .lexw instance, real <img>, and active <video> mounted across state transitions
+          if (el && (kind === 1 || (kind === 2 && state >= 1 && Number(el.dataset.state) >= 1)) && el.dataset.uri === uri) {
             el.dataset.state = String(state);
           } else {
-            if (el) el.remove();
+            if (el) this._releaseSlotEl(id, el);
             el = this.buildSlotCard(id, kind, uri, state, w, h);
             el.dataset.uri = uri; el.dataset.kind = String(kind); el.dataset.state = String(state);
             this.slotLayer.appendChild(el);
@@ -674,22 +715,22 @@ export class LexViewHost {
           }
         }
         if (kind === 1 && this.lexwSurfaces.has(id)) this.lexwSurfaces.get(id).resize(w, h);
-        const offscreen = (y + h <= cy || y >= cy + ch || x + w <= cx || x >= cx + cw);
         el.style.visibility = offscreen ? 'hidden' : 'visible';
         if (!offscreen) {
           const topC = Math.max(0, cy - y), leftC = Math.max(0, cx - x);
           const rightC = Math.max(0, (x + w) - (cx + cw)), botC = Math.max(0, (y + h) - (cy + ch));
-          const rad = kind === 3 && el.dataset.realImg === '1' ? '8px' : '10px';
           el.style.transform = `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px)`;
           el.style.width = `${w.toFixed(1)}px`; el.style.height = `${h.toFixed(1)}px`;
-          el.style.clipPath = `inset(${topC.toFixed(1)}px ${rightC.toFixed(1)}px ${botC.toFixed(1)}px ${leftC.toFixed(1)}px round ${rad})`;
+          el.style.clipPath = `inset(${topC.toFixed(1)}px ${rightC.toFixed(1)}px ${botC.toFixed(1)}px ${leftC.toFixed(1)}px round 10px)`;
         }
       }
     }
-    for (const [id, el] of this.slotEls) {
-      if (!seen.has(id)) { el.remove(); this.slotEls.delete(id); this.lexwSurfaces.delete(id); }
+    this.imgPool.prune(activeTex);
+    this._visibleImgRects = visImgs;
+    for (const [id, el] of [...this.slotEls]) {
+      if (!seenDom.has(id)) this._releaseSlotEl(id, el);
     }
-    return sCount;
+    return { sCount, imgDraws };
   }
 
   buildSlotCard(id, kind, uri, state, w, h) {
