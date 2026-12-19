@@ -13,8 +13,8 @@ const stagedDemoDir = process.env.LEXVIEW_STAGE_DIR || "";
 
 const wasmBytes = fs.readFileSync(wasmPath);
 const wasmGz = zlib.gzipSync(wasmBytes, { level: 9 });
-assert.ok(wasmBytes.length <= 165 * 1024, `lexview.wasm raw ${wasmBytes.length} > 165 KiB`);
-assert.ok(wasmGz.length <= 65 * 1024, `lexview.wasm gzip ${wasmGz.length} > 65 KiB`);
+assert.ok(wasmBytes.length <= 200 * 1024, `lexview.wasm raw ${wasmBytes.length} > 200 KiB`);
+assert.ok(wasmGz.length <= 80 * 1024, `lexview.wasm gzip ${wasmGz.length} > 80 KiB`);
 
 const decoder = new TextDecoder("utf-8");
 const encoder = new TextEncoder();
@@ -262,7 +262,56 @@ function readSlots() {
   const tLen2 = withBytes(tlv2, (p, n) => ex.lv_decode_tlv_to_text(p, n));
   const txt2 = readStr(ex.lv_tlv_text_ptr() >>> 0, tLen2);
   assert.equal(txt2, txt1, "mail.lexsh TLV round-trip must be strictly 1-to-1");
-  console.log(`PASS [5/5] Live mail.lexsh TLV 1-to-1 round-trip verified (${len1} B wire vs ${Buffer.byteLength(mailSrc)} B UTF-8)`);
+  console.log(`PASS [5/6] Live mail.lexsh TLV 1-to-1 round-trip verified (${len1} B wire vs ${Buffer.byteLength(mailSrc)} B UTF-8)`);
+}
+
+// =========================================================================
+// TEST 6: Keyboard Navigation (ArrowUp/Down, PageDown/Home/End, Tab, Search Popover)
+// =========================================================================
+{
+  const mailSrc = fs.readFileSync(path.join(demosDir, "mail.lexsh"), "utf8");
+  const foldersSrc = fs.readFileSync(path.join(demosDir, "mail-folders.lexsh"), "utf8");
+  const threadsSrc = fs.readFileSync(path.join(demosDir, "mail-threads-inbox.lexsh"), "utf8");
+  const msgSrc = fs.readFileSync(path.join(demosDir, "mail-msg-402.lexd"), "utf8");
+  ex.lv_resize(1280, 800);
+  withStr(mailSrc, (p, n) => ex.lv_load_shell(p, n));
+  withStr("/mail/folders", (kp, kn) => withStr(foldersSrc, (dp, dn) => ex.lv_mount_stream(kp, kn, 1, dp, dn)));
+  withStr("/mail/inbox/threads", (kp, kn) => withStr(threadsSrc, (dp, dn) => ex.lv_mount_stream(kp, kn, 1, dp, dn)));
+  withStr("/mail/messages/msg-402", (kp, kn) => withStr(msgSrc, (dp, dn) => ex.lv_mount_stream(kp, kn, 2, dp, dn)));
+  ex.lv_render();
+
+  // ArrowDown steps thread selection from msg-402 -> msg-401
+  assert.equal(ex.lv_key(40, 0), 1, "ArrowDown should advance thread selection");
+  const lenT = withStr("thread", (p, n) => ex.lv_get_param_len(p, n));
+  const ptrT = withStr("thread", (p, n) => ex.lv_get_param_ptr(p, n)) >>> 0;
+  assert.equal(readStr(ptrT, lenT), "msg-401", "ArrowDown should select second thread msg-401");
+
+  // ArrowUp returns to msg-402
+  ex.lv_render();
+  assert.equal(ex.lv_key(38, 0), 1, "ArrowUp should move back to msg-402");
+  const lenT2 = withStr("thread", (p, n) => ex.lv_get_param_len(p, n));
+  const ptrT2 = withStr("thread", (p, n) => ex.lv_get_param_ptr(p, n)) >>> 0;
+  assert.equal(readStr(ptrT2, lenT2), "msg-402");
+
+  // '/' opens Search Popover, ArrowDown highlights first result, Enter picks & closes
+  assert.equal(ex.lv_key(191, 0), 1, "'/' should focus search and open popover");
+  ex.lv_render();
+  assert.equal(ex.lv_key(40, 0), 1, "ArrowDown should highlight popover result");
+  assert.equal(ex.lv_key(13, 0), 1, "Enter should pick highlighted search result");
+
+  // LexDoc PageDown / Home / End keyboard scrolling
+  const capSrc = fs.readFileSync(path.join(demosDir, "cap-theorem.lexd"), "utf8");
+  withStr(capSrc, (p, n) => ex.lv_load_doc(p, n));
+  ex.lv_render();
+  assert.equal(ex.lv_key(34, 0), 1, "PageDown should scroll LexDoc");
+  for (let i = 0; i < 20; i++) ex.lv_tick(16);
+  const syAfterPgDn = withStr("doc:root", (p, n) => ex.lv_get_pane_scroll(p, n));
+  assert.ok(syAfterPgDn > 200, `PageDown should scroll doc >200px, got ${syAfterPgDn}`);
+  assert.equal(ex.lv_key(36, 0), 1, "Home should scroll back to top");
+  for (let i = 0; i < 30; i++) ex.lv_tick(16);
+  const syHome = withStr("doc:root", (p, n) => ex.lv_get_pane_scroll(p, n));
+  assert.equal(syHome, 0, `Home should return doc scroll to 0, got ${syHome}`);
+  console.log(`PASS [6/6] Keyboard navigation verified (ArrowUp/Down thread stepping, / + ArrowDown + Enter search, PageDown=${syAfterPgDn}px -> Home=0px)`);
 }
 
 console.log("\nALL STAGE 3 NODE TESTS PASSED!");

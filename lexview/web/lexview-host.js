@@ -306,11 +306,19 @@ export class LexViewHost {
         this._ensureTickLoop();
       }
     }, { passive: false });
+    const KEY_MAP = { Escape: 27, Enter: 13, Tab: 9, ' ': 32, PageUp: 33, PageDown: 34, End: 35, Home: 36, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, '/': 191 };
     window.addEventListener('keydown', (e) => {
-      if (!this.ex) return;
-      if (e.key === 'Escape' && this.ex.lv_key(27, 0)) {
+      if (!this.ex || e.ctrlKey || e.metaKey || e.altKey) return;
+      const tag = document.activeElement?.tagName;
+      if (tag === 'TEXTAREA' || tag === 'SELECT' || (tag === 'INPUT' && document.activeElement !== this.nativeInput)) return;
+      if (document.activeElement === this.nativeInput && e.key !== 'Escape' && e.key !== 'ArrowUp' && e.key !== 'ArrowDown' && e.key !== 'Enter') return;
+      const code = KEY_MAP[e.key];
+      if (!code) return;
+      if (this.ex.lv_key(code, e.shiftKey ? 1 : 0)) {
+        e.preventDefault();
         this._drainEvents();
         this.render();
+        this._ensureTickLoop();
       }
     });
     if (this.nativeInput) {
@@ -319,13 +327,6 @@ export class LexViewHost {
         this.withWasmStr(this.nativeInput.value, (p, n) => this.ex.lv_input_text(p, n));
         this.render();
         this._ensureTickLoop();
-      });
-      this.nativeInput.addEventListener('keydown', (e) => {
-        if (e.key === 'Escape' && this.ex) {
-          this.ex.lv_key(27, 0);
-          this._drainEvents();
-          this.render();
-        }
       });
     }
   }

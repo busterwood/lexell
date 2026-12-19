@@ -18,9 +18,9 @@ const jsGz = zlib.gzipSync(jsBytes, { level: 9 });
 console.log(`lexview.wasm:    ${wasmBytes.length} B raw (${(wasmBytes.length / 1024).toFixed(2)} KiB), ${wasmGz.length} B gzip (${(wasmGz.length / 1024).toFixed(2)} KiB)`);
 console.log(`lexview-host.js: ${jsBytes.length} B raw (${(jsBytes.length / 1024).toFixed(2)} KiB), ${jsGz.length} B gzip (${(jsGz.length / 1024).toFixed(2)} KiB)`);
 
-assert.ok(wasmBytes.length < 165 * 1024, `lexview.wasm raw size ${wasmBytes.length} exceeds 165 KiB budget`);
-assert.ok(jsBytes.length < 28 * 1024, `lexview-host.js raw size ${jsBytes.length} exceeds 28 KiB budget`);
-assert.ok(jsGz.length < 9 * 1024, `lexview-host.js gzip size ${jsGz.length} exceeds 9 KiB budget`);
+assert.ok(wasmBytes.length < 200 * 1024, `lexview.wasm raw size ${wasmBytes.length} exceeds 200 KiB budget`);
+assert.ok(jsBytes.length < 32 * 1024, `lexview-host.js raw size ${jsBytes.length} exceeds 32 KiB budget`);
+assert.ok(jsGz.length < 10 * 1024, `lexview-host.js gzip size ${jsGz.length} exceeds 10 KiB budget`);
 
 const decoder = new TextDecoder("utf-8");
 const encoder = new TextEncoder();

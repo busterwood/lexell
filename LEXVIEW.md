@@ -83,11 +83,11 @@ Measured from `lexview/tools/build_wasm.sh` (`clang --target=wasm32 -nostdlib -O
 
 | Artifact | Raw | `gzip -9` | Role |
 |---|---:|---:|---|
-| `lexview.wasm` | 153,444 B (149.9 KiB) | **59,459 B (58.1 KiB)** | Full `LexShell` + `LexDoc` + `O(N)` layout + RTL + TLV + Frustum Scheduler |
-| `lexview-host.js` | 25,700 B (25.1 KiB) | **7,502 B (7.3 KiB)** | WebGL2 SDF quad pass, pixel-snapped text atlas, IME & slot compositor |
+| `lexview.wasm` | 163,064 B (159.2 KiB) | **62,317 B (60.9 KiB)** | Full `LexShell` + `LexDoc` + `O(N)` layout + RTL + Keyboard Nav + TLV + Frustum Scheduler |
+| `lexview-host.js` | 26,150 B (25.5 KiB) | **7,718 B (7.5 KiB)** | WebGL2 SDF quad pass, pixel-snapped text atlas, IME, keyboard & slot compositor |
 | `lexw-runner.js` | 8,280 B (8.1 KiB) | **3,042 B (3.0 KiB)** | Zero-network `.lexw` sandbox runner |
 | `cap-partition.lexw.wasm` | 18,505 B (18.1 KiB) | **7,485 B (7.3 KiB)** | Standalone Lexell `.lexw` CAP Partition Simulator (2 imports only) |
-| **Core Runtime Total** (`wasm` + `host` + `runner`) | **187.4 KiB** | **68.4 KiB** | Well under the ~150 KB adoption-bridge target |
+| **Core Runtime Total** (`wasm` + `host` + `runner`) | **192.9 KiB** | **71.4 KiB** | Well under the ~150 KB adoption-bridge target |
 
 ---
 
