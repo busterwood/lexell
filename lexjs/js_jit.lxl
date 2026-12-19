@@ -188,6 +188,7 @@ pub type JitEngine = record {
     pub mathSinAddr: int
     pub mathCosAddr: int
     pub mathPowAddr: int
+    pub t2PreLoadPropAddr: int
     pub compiledCount: int
     pub inlinedLeaves: int
     pub avx2Pics: int
@@ -241,7 +242,7 @@ fn makeDummyJit(): JitEngine {
     return JitEngine{
         arena: nullPtr(), arenaAddr: 0, hotCursor: 0, coldCursor: 0,
         fnTable: nullPtr(), fnTableAddr: 0, excFlagAddr: 0, rngStateAddr: 0, dateCacheAddr: 0, trampolinePtr: nullPtr(), trampolineAddr: 0,
-        bridgeAddr: 0, taLoadOtherAddr: 0, taStoreOtherAddr: 0, ldElemFastAddr: 0, ldElemFastIntAddr: 0, stElemFastAddr: 0, stElemFastIntAddr: 0, mathSinAddr: 0, mathCosAddr: 0, mathPowAddr: 0, compiledCount: 0, inlinedLeaves: 0, avx2Pics: 0, t2Loops: 0, bridgeCalls: 0, bridgeOps: [], arenaFull: false
+        bridgeAddr: 0, taLoadOtherAddr: 0, taStoreOtherAddr: 0, ldElemFastAddr: 0, ldElemFastIntAddr: 0, stElemFastAddr: 0, stElemFastIntAddr: 0, mathSinAddr: 0, mathCosAddr: 0, mathPowAddr: 0, t2PreLoadPropAddr: 0, compiledCount: 0, inlinedLeaves: 0, avx2Pics: 0, t2Loops: 0, bridgeCalls: 0, bridgeOps: [], arenaFull: false
     }
 }
 
@@ -259,6 +260,52 @@ fn putActiveVm(v: js_vm.Vm) {
     gActiveVm.with(fn(s: mut &[]js_vm.Vm) {
         match replace(mut &tmp, None) { Some(vv) { append(s, vv) } None {} }
     })
+}
+
+// Pure read-only (zero-alloc, zero-GC, zero-side-effect) preheader property lookup for Tier-2 loops.
+// Handles SCHEMA_ARRAY extra-prop bags (e.g. BigInteger.t), SCHEMA_DICT (e.g. GameBoyCore), prototype
+// data properties, and cold ICs on Call #1. Returns JS_HOLE for accessors, Proxies, or unsupported shapes.
+fn jitT2PreLoadProp(objBits: int, symInt: int, _c: int, _d: int, _e: int, _f: int): int {
+    var out = js_val.u64BitsToInt(js_val.JS_HOLE)
+    gActiveVm.with(fn(s: mut &[]js_vm.Vm) {
+        if len(s) == 0 { return }
+        let vm = mut &s[0]
+        let objVal = js_val.intBitsToU64(objBits)
+        if !js_val.isObj(objVal) { return }
+        let sym = u32(symInt)
+        let objOff = js_val.asObjOff(objVal)
+        let sid = vm.h.cellShape(objOff)
+        var cur = objOff
+        if sid == js_cage.SCHEMA_ARRAY {
+            if sym == vm.symLength { out = js_val.u64BitsToInt(vm.h.readInlineProp(objOff, 0)); return }
+            let bagVal = vm.h.readInlineProp(objOff, 2)
+            if js_val.isObj(bagVal) {
+                let bv = vm.h.getOwnProp(js_val.asObjOff(bagVal), sym)
+                if bv != js_val.JS_HOLE {
+                    if js_val.isAccessor(bv) { return }
+                    out = js_val.u64BitsToInt(bv)
+                    return
+                }
+            }
+            cur = vm.h.arrayProtoOff
+        } else if sid != js_cage.SCHEMA_DICT && sid < js_cage.FIRST_USER_SCHEMA && sid != js_cage.SCHEMA_EMPTY {
+            return
+        }
+        var depth = 0
+        while cur != u32(0) && depth < 32 {
+            if vm.h.cellShape(cur) == js_cage.SCHEMA_PROXY { return }
+            let v = vm.h.getOwnProp(cur, sym)
+            if v != js_val.JS_HOLE {
+                if js_val.isAccessor(v) { return }
+                out = js_val.u64BitsToInt(v)
+                return
+            }
+            cur = vm.h.objProtoOff(cur)
+            depth += 1
+        }
+        out = js_val.u64BitsToInt(js_val.JS_UNDEF)
+    })
+    return out
 }
 
 fn takeActiveJit(): JitEngine {
@@ -891,6 +938,7 @@ pub fn newJitEngine(): JitEngine {
     let sinAddr = cBridgeAddr(jitMathSin)
     let cosAddr = cBridgeAddr(jitMathCos)
     let powAddr = cBridgeAddr(jitMathPow)
+    let t2PropAddr = cBridgeAddr(jitT2PreLoadProp)
     return JitEngine{
         arena: arena,
         arenaAddr: arenaAddr,
@@ -913,6 +961,7 @@ pub fn newJitEngine(): JitEngine {
         mathSinAddr: sinAddr,
         mathCosAddr: cosAddr,
         mathPowAddr: powAddr,
+        t2PreLoadPropAddr: t2PropAddr,
         compiledCount: 0,
         inlinedLeaves: 0,
         avx2Pics: 0,
@@ -1906,6 +1955,7 @@ fn emitBytecodeStream(
     var t2LoopBcHi: []int = []
     var t2LoopColdLo: []int = []
     var t2LoopColdHi: []int = []
+    var t2Covered: []bool = []
     var t2ActiveIdx = -1
     if !isInline && !blkMode && f.hasLoops {
         t2Plans = js_t2_loop.findTier2Loops(vm, f, &floatSite, usesR13)
@@ -1916,15 +1966,15 @@ fn emitBytecodeStream(
             t2LoopBcHi = array(len(t2Plans), 0)
             t2LoopColdLo = array(len(t2Plans), 0)
             t2LoopColdHi = array(len(t2Plans), 0)
+            if useLbbv { t2Covered = array(codeLen, false) }
             for pi in 0..len(t2Plans) {
                 let pl = &t2Plans[pi]
-                var allInMask = true
-                if useLbbv {
-                    for lpc in pl.loopStart..(pl.loopEnd + 1) {
-                        if !emitMask[lpc] { allInMask = false; break }
+                if !useLbbv || emitMask[pl.loopStart] {
+                    t2PlanAtPc[pl.loopStart] = pi
+                    if useLbbv {
+                        for lpc in pl.loopStart..(pl.loopEnd + 1) { t2Covered[lpc] = true }
                     }
                 }
-                if allInMask { t2PlanAtPc[pl.loopStart] = pi }
             }
         }
     }
@@ -1941,7 +1991,7 @@ fn emitBytecodeStream(
             t2LoopColdHi[t2ActiveIdx] = len(coldBcPatches)
             t2ActiveIdx = -1
         }
-        if useLbbv && !blkMode && !emitMask[pc] {
+        if useLbbv && !blkMode && !emitMask[pc] && !(len(t2Covered) > 0 && t2Covered[pc]) {
             if prevFellThrough {
                 append(mut &bcPatches, PatchRef{at: hb.jmpRel32(), targetPc: pc})
                 prevFellThrough = false
@@ -1966,7 +2016,7 @@ fn emitBytecodeStream(
             t2ActiveIdx = pi
             t2LoopBcLo[pi] = len(bcPatches)
             t2LoopColdLo[pi] = len(coldBcPatches)
-            let t2Out = js_t2_loop.emitTier2Loop(vm, f, &t2Plans[pi], hb, cb)
+            let t2Out = js_t2_loop.emitTier2Loop(vm, f, &t2Plans[pi], jit.t2PreLoadPropAddr, hb, cb)
             t2PreheaderAt[pc] = t2Out.preheaderPos
             jit.t2Loops += 1
             for k in 0..len(t2Out.coldLinks) {
@@ -2042,7 +2092,7 @@ fn emitBytecodeStream(
         if op == js_bc.OP_LDA_SMI || (op == js_bc.OP_LDA_CONST && js_val.isInt(f.consts[bx])) {
             let imm = if op == js_bc.OP_LDA_SMI { sbx } else { int(js_val.asInt(f.consts[bx])) }
             // 2-Instruction Immediate Superinstruction Fusion (eliminates movabs + variable cl shifts + 150B eq-branches!)
-            if pc + 1 < pcEnd && !isTarget[lp + 1] && (!useLbbv || blkMode || emitMask[pc + 1]) {
+            if pc + 1 < pcEnd && !isTarget[lp + 1] && (!useLbbv || blkMode || emitMask[pc + 1] || (len(t2Covered) > 0 && t2Covered[pc + 1])) {
                 let w2 = f.code[pc + 1]
                 let op2 = js_bc.opOf(w2)
                 if op2 != js_bc.OP_WIDE {

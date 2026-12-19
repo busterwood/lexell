@@ -17,7 +17,7 @@ import "./js_cage"
 import "./js_bc"
 import "./js_vm"
 
-pub const MAX_LOOP_VREGS: int = 256
+pub const MAX_LOOP_VREGS: int = 1024
 pub var traceT2: bool = false
 const MAX_HOIST_ARRS: int     = 8
 const MAX_HOIST_INVS: int     = 8
@@ -149,23 +149,26 @@ pub type T2PcPatch = value record {
 }
 
 type HoistArr = record {
-    srcKind: byte      // 0 = local vreg, 1 = OP_LD_GLOBAL_IC, 2 = OP_LD_UPVAL
-    srcVreg: int       // local vreg (if srcKind==0)
-    srcBx: int         // global IC idx (if srcKind==1)
+    srcKind: byte      // 0 = local vreg, 1 = OP_LD_GLOBAL_IC, 2 = OP_LD_UPVAL, 3 = OP_LD_PROP_IC/OP_LD_THIS_PROP_IC
+    srcVreg: int       // local vreg (if srcKind==0 or 3; 0 for THIS)
+    srcBx: int         // IC idx (if srcKind==1 or 3)
     srcGlobalSlot: int // resolved globalOff slot (if srcKind==1)
+    srcSym: u32        // property keySym (if srcKind==3)
     srcA: int          // envReg (if srcKind==2)
     srcB: int          // depth (if srcKind==2)
     srcC: int          // slot (if srcKind==2)
     knownTaKind: int   // -1 = runtime check, 0..8 = compile-time known TypedArray kind
     isFloatArr: bool   // true if loop reads/writes float64 values from/to this array
     isStored: bool     // true if OP_ST_ELEM writes to this array
+    bufReg: int        // spare physical GPR pinning bufPtr (-1 = reload from [rsp + disp])
 }
 
 type HoistInv = record {
-    srcKind: byte      // 1 = OP_LD_GLOBAL_IC, 2 = OP_LD_UPVAL
+    srcKind: byte      // 1 = OP_LD_GLOBAL_IC, 2 = OP_LD_UPVAL, 3 = monomorphic own prop, 4 = array/TA .length
     srcBx: int
     srcGlobalSlot: int
-    srcA: int
+    srcSym: u32
+    srcA: int          // envReg (srcKind==2) or objReg (srcKind==3/4, 0 for THIS)
     srcB: int
     srcC: int
     vk: byte           // VK_I32 or VK_F64
@@ -175,14 +178,23 @@ type HoistInv = record {
 pub type T2LoopPlan = record {
     pub loopStart: int
     pub loopEnd: int
+    pub numVregs: int
     pub vk: []byte
     pub physReg: []int
     pub isLiveIn: []bool
     pub isLiveOut: []bool
     pub isWritten: []bool
+    pub isWidePrefix: []bool   // per-pc: true if this bytecode word is an OP_WIDE prefix
+    pub decA: []int            // pre-decoded operands (folding OP_WIDE prefixes!)
+    pub decB: []int
+    pub decC: []int
+    pub decBx: []int
+    pub deoptPc: []int         // exact resume PC for Tier-1 deopt (pc-1 if preceded by OP_WIDE!)
     pub pcArrIdx: []int        // per-pc index into `arrs` for OP_LD_ELEM/OP_ST_ELEM (-1 otherwise)
     pub pcAliasArr: []int      // per-pc: if this pc is a skipped `STAR tmp` for arr `ai`, stores `ai`, else -1
-    pub pcArrLoadIdx: []int    // per-pc: if a non-skipped LD_GLOBAL/LD_UPVAL loads hoisted arr `ai`, stores `ai`, else -1
+    pub pcArrLoadIdx: []int    // per-pc: if a non-skipped LD_GLOBAL/LD_UPVAL/LD_PROP loads hoisted arr `ai`, stores `ai`, else -1
+    pub pcStGlobalSlot: []int  // per-pc global slot for OP_ST_GLOBAL_IC (-1 otherwise)
+    pub hasGlobalStore: bool
     pub arrs: []HoistArr
     pub invs: []HoistInv
     pub pcInvIdx: []int        // per-pc index into `invs` (length = loopLen)
@@ -202,13 +214,14 @@ pub type T2EmitOut = record {
 }
 
 fn isSupportedLoopOp(op: byte): bool {
-    if op == js_bc.OP_NOP || op == js_bc.OP_LDAR || op == js_bc.OP_STAR || op == js_bc.OP_MOV ||
+    if op == js_bc.OP_NOP || op == js_bc.OP_WIDE || op == js_bc.OP_LDAR || op == js_bc.OP_STAR || op == js_bc.OP_MOV ||
        op == js_bc.OP_LDA_SMI || op == js_bc.OP_LDA_CONST || op == js_bc.OP_LDA_SPEC ||
-       op == js_bc.OP_LD_GLOBAL_IC || op == js_bc.OP_LD_UPVAL {
+       op == js_bc.OP_LD_GLOBAL_IC || op == js_bc.OP_ST_GLOBAL_IC || op == js_bc.OP_LD_UPVAL ||
+       op == js_bc.OP_LD_PROP_IC || op == js_bc.OP_LD_THIS_PROP_IC || op == js_bc.OP_RET {
         return true
     }
     if op >= js_bc.OP_ADD_R && op <= js_bc.OP_INC_R {
-        return op != js_bc.OP_MOD_R
+        return true
     }
     if op == js_bc.OP_DEC_R ||
        op == js_bc.OP_LT_R || op == js_bc.OP_LE_R || op == js_bc.OP_GT_R || op == js_bc.OP_GE_R ||
@@ -234,15 +247,17 @@ fn isRelJmpOp(op: byte): bool {
 fn opOverwritesAccWithoutRead(op: byte): bool {
     return op == js_bc.OP_LDAR || op == js_bc.OP_LDA_SMI || op == js_bc.OP_LDA_CONST ||
            op == js_bc.OP_LDA_SPEC || op == js_bc.OP_LD_GLOBAL_IC || op == js_bc.OP_LD_UPVAL ||
+           op == js_bc.OP_LD_PROP_IC || op == js_bc.OP_LD_THIS_PROP_IC ||
            op == js_bc.OP_INC_R || op == js_bc.OP_DEC_R || op == js_bc.OP_INC_LT_LOOP
 }
 
 fn opReadsRegA(op: byte): bool {
-    if op == js_bc.OP_LDAR || op == js_bc.OP_LD_UPVAL || op == js_bc.OP_INC_R || op == js_bc.OP_DEC_R ||
+    if op == js_bc.OP_LDAR || op == js_bc.OP_LD_UPVAL || op == js_bc.OP_LD_PROP_IC ||
+       op == js_bc.OP_INC_R || op == js_bc.OP_DEC_R ||
        op == js_bc.OP_INC_LT_LOOP || op == js_bc.OP_LD_ELEM || op == js_bc.OP_ST_ELEM {
         return true
     }
-    if op == js_bc.OP_ADD_R || op == js_bc.OP_SUB_R || op == js_bc.OP_MUL_R || op == js_bc.OP_DIV_R ||
+    if op == js_bc.OP_ADD_R || op == js_bc.OP_SUB_R || op == js_bc.OP_MUL_R || op == js_bc.OP_DIV_R || op == js_bc.OP_MOD_R ||
        op == js_bc.OP_BIT_AND || op == js_bc.OP_BIT_OR || op == js_bc.OP_BIT_XOR ||
        op == js_bc.OP_SHL_R || op == js_bc.OP_SHR_R || op == js_bc.OP_USHR_R {
         return true
@@ -282,6 +297,10 @@ fn findOrAddArr(arrs: mut &[]HoistArr, cand: HoistArr): int {
                 return i
             }
             if cand.srcKind == byte(2) && arrs[i].srcA == cand.srcA && arrs[i].srcB == cand.srcB && arrs[i].srcC == cand.srcC {
+                if cand.isStored { arrs[i].isStored = true }
+                return i
+            }
+            if cand.srcKind == byte(3) && arrs[i].srcVreg == cand.srcVreg && arrs[i].srcSym == cand.srcSym {
                 if cand.isStored { arrs[i].isStored = true }
                 return i
             }
@@ -359,17 +378,25 @@ pub fn findTier2Loops(
         }
         if !ok { continue }
 
-        // Must be innermost (no backward jump inside to > startPc) and all ops whitelisted (no OP_WIDE)
+        // Must be innermost (no backward jump inside to > startPc) and all ops whitelisted (supports OP_WIDE!)
         var badOp: byte = byte(0)
         var badReason = ""
+        var wBxChk = 0
         for pc in startPc..(endPc + 1) {
             let w = f.code[pc]
             let op = js_bc.opOf(w)
+            if op == js_bc.OP_WIDE {
+                if pc == endPc { ok = false; badReason = "wideAtEnd"; break }
+                wBxChk = js_bc.immBx(w) << 16
+                continue
+            }
+            let curWBx = wBxChk
+            wBxChk = 0
             if !isSupportedLoopOp(op) { ok = false; badOp = op; badReason = "op:" + js_bc.opName(op); break }
             let tgt = jmpTarget[pc]
             if tgt >= 0 && tgt <= pc && tgt != startPc { ok = false; badReason = "innerLoop"; break }
             if op == js_bc.OP_LDA_CONST {
-                let bx = js_bc.immBx(w)
+                let bx = curWBx | js_bc.immBx(w)
                 if bx >= len(f.consts) { ok = false; badReason = "constOob"; break }
                 let cv = f.consts[bx]
                 if !js_val.isInt(cv) && !js_val.isFloat(cv) && !js_val.isBool(cv) &&
@@ -403,13 +430,14 @@ pub fn findTier2Loops(
         match planOpt {
             Some(pl) {
                 if traceT2 {
-                    var nI = 0; var nF = 0
-                    for rr in 0..MAX_LOOP_VREGS {
+                    var nI = 0; var nF = 0; var nPin = 0
+                    for rr in 0..pl.numVregs {
                         if pl.vk[rr] == VK_I32 && pl.physReg[rr] >= 0 { nI += 1 }
                         if pl.vk[rr] == VK_F64 && pl.physReg[rr] >= 0 { nF += 1 }
                     }
+                    for ai in 0..len(pl.arrs) { if pl.arrs[ai].bufReg >= 0 { nPin += 1 } }
                     println("  [T2-OK]   " + f.name + " [" + intToStr(startPc) + ".." + intToStr(endPc) +
-                            "] arrs=" + intToStr(len(pl.arrs)) + " invs=" + intToStr(len(pl.invs)) +
+                            "] arrs=" + intToStr(len(pl.arrs)) + "(pin=" + intToStr(nPin) + ") invs=" + intToStr(len(pl.invs)) +
                             " i32=" + intToStr(nI) + " f64=" + intToStr(nF))
                 }
                 for pc in startPc..(endPc + 1) { covered[pc] = true }
@@ -437,29 +465,72 @@ fn analyzeLoop(
     let codeLen = len(f.code)
     let loopLen = endPc - startPc + 1
     let icBase = f.icBaseOff
+    let numVregs = if int(f.frameSize) > 0 && int(f.frameSize) <= MAX_LOOP_VREGS { int(f.frameSize) } else { MAX_LOOP_VREGS }
+
+    // Pre-decode loop instructions folding any OP_WIDE prefixes!
+    var isWidePrefix = array(loopLen, false)
+    var decA = array(loopLen, 0)
+    var decB = array(loopLen, 0)
+    var decC = array(loopLen, 0)
+    var decBx = array(loopLen, 0)
+    var deoptPc = array(loopLen, 0)
+    var dWA = 0; var dWB = 0; var dWC = 0; var dWBx = 0
+    var prevWasWide = false
+    for pc in startPc..(endPc + 1) {
+        let lp = pc - startPc
+        let w = f.code[pc]
+        let op = js_bc.opOf(w)
+        if op == js_bc.OP_WIDE {
+            isWidePrefix[lp] = true
+            deoptPc[lp] = pc
+            dWA = js_bc.regA(w) << 8
+            dWB = js_bc.regB(w) << 8
+            dWC = js_bc.regC(w) << 8
+            dWBx = js_bc.immBx(w) << 16
+            prevWasWide = true
+            continue
+        }
+        let a = dWA | js_bc.regA(w)
+        let b = dWB | js_bc.regB(w)
+        let c = dWC | js_bc.regC(w)
+        let bx = dWBx | js_bc.immBx(w)
+        decA[lp] = a; decB[lp] = b; decC[lp] = c; decBx[lp] = bx
+        deoptPc[lp] = if prevWasWide { pc - 1 } else { pc }
+        dWA = 0; dWB = 0; dWC = 0; dWBx = 0
+        prevWasWide = false
+        // Bounds-check decoded register indices against `numVregs`
+        if (op == js_bc.OP_STAR || op == js_bc.OP_MOV || opReadsRegA(op)) && a >= numVregs { return None }
+        if (op == js_bc.OP_MOV || op == js_bc.OP_ST_ELEM || op == js_bc.OP_INC_LT_LOOP) && b >= numVregs { return None }
+    }
 
     // Internal jump targets inside [startPc..endPc]
     var isIntTarget = array(loopLen, false)
     var targetNeedsBoxAcc = array(loopLen, false)
     isIntTarget[0] = true
+    if isWidePrefix[0] && loopLen > 1 { isIntTarget[1] = true }
     for pc in startPc..(endPc + 1) {
         let tgt = jmpTarget[pc]
         if tgt >= startPc && tgt <= endPc {
-            isIntTarget[tgt - startPc] = true
-            let top = js_bc.opOf(f.code[tgt])
+            let tlp = tgt - startPc
+            isIntTarget[tlp] = true
+            let realTgt = if isWidePrefix[tlp] && tlp + 1 < loopLen { tgt + 1 } else { tgt }
+            if realTgt != tgt { isIntTarget[tlp + 1] = true }
+            let top = js_bc.opOf(f.code[realTgt])
             if !opOverwritesAccWithoutRead(top) {
-                targetNeedsBoxAcc[tgt - startPc] = true
+                targetNeedsBoxAcc[tlp] = true
+                if realTgt != tgt { targetNeedsBoxAcc[tlp + 1] = true }
             }
         }
     }
     if targetNeedsBoxAcc[0] { return None }
 
     // Count raw writes per vreg inside the loop
-    var rawWriteCnt = array(MAX_LOOP_VREGS, 0)
+    var rawWriteCnt = array(numVregs, 0)
     for pc in startPc..(endPc + 1) {
-        let w = f.code[pc]
-        let op = js_bc.opOf(w)
-        let a = js_bc.regA(w)
+        let lp = pc - startPc
+        if isWidePrefix[lp] { continue }
+        let op = js_bc.opOf(f.code[pc])
+        let a = decA[lp]
         if op == js_bc.OP_STAR || op == js_bc.OP_MOV || op == js_bc.OP_INC_R ||
            op == js_bc.OP_DEC_R || op == js_bc.OP_INC_LT_LOOP {
             rawWriteCnt[a] += 1
@@ -467,7 +538,7 @@ fn analyzeLoop(
     }
 
     // Compute isLiveOut[r] across all PCs outside [startPc..endPc]
-    var isLiveOut = array(MAX_LOOP_VREGS, false)
+    var isLiveOut = array(numVregs, false)
     var wA = 0; var wB = 0
     for pc in 0..codeLen {
         if pc >= startPc && pc <= endPc { wA = 0; wB = 0; continue }
@@ -481,17 +552,17 @@ fn analyzeLoop(
         wA = 0; wB = 0
         if op == js_bc.OP_CALL || op == js_bc.OP_CALL_DIRECT || op == js_bc.OP_CALL_METH_IC || op == js_bc.OP_NEW_CALL {
             let base = if ra >= 3 { ra - 3 } else { 0 }
-            let hi = if ra + 16 < MAX_LOOP_VREGS { ra + 16 } else { MAX_LOOP_VREGS }
+            let hi = if ra + 16 < numVregs { ra + 16 } else { numVregs }
             for rr in base..hi { isLiveOut[rr] = true }
         } else if op == js_bc.OP_NEW_ARR || op == js_bc.OP_INTRINSIC {
-            let hi = if ra + rb + 4 < MAX_LOOP_VREGS { ra + rb + 4 } else { MAX_LOOP_VREGS }
-            for rr in ra..hi { if rr < MAX_LOOP_VREGS { isLiveOut[rr] = true } }
+            let hi = if ra + rb + 4 < numVregs { ra + rb + 4 } else { numVregs }
+            for rr in ra..hi { if rr < numVregs { isLiveOut[rr] = true } }
         } else if op != js_bc.OP_STAR && op != js_bc.OP_LDA_SMI && op != js_bc.OP_LDA_CONST &&
                   op != js_bc.OP_LDA_SPEC && op != js_bc.OP_JMP && op != js_bc.OP_JMP_TRUE &&
                   op != js_bc.OP_JMP_FALSE && op != js_bc.OP_JMP_LT_SMI && op != js_bc.OP_JMP_EQ_SMI &&
                   op != js_bc.OP_LD_GLOBAL_IC && op != js_bc.OP_ST_GLOBAL_IC && op != js_bc.OP_NOP {
-            if ra < MAX_LOOP_VREGS { isLiveOut[ra] = true }
-            if rb < MAX_LOOP_VREGS && (op == js_bc.OP_MOV || op == js_bc.OP_ST_ELEM || op == js_bc.OP_INC_LT_LOOP) {
+            if ra < numVregs { isLiveOut[ra] = true }
+            if rb < numVregs && (op == js_bc.OP_MOV || op == js_bc.OP_ST_ELEM || op == js_bc.OP_INC_LT_LOOP) {
                 isLiveOut[rb] = true
             }
         }
@@ -502,27 +573,28 @@ fn analyzeLoop(
     //   - Direct invariant local `LD_ELEM arr` (rawWriteCnt[arr] == 0)
     //   - `LDAR arr -> STAR tmp -> ... -> LD_ELEM/ST_ELEM tmp` (NavierStokes / Crypto!)
     //   - `MOV tmp, arr -> ... -> LD_ELEM/ST_ELEM tmp`
-    //   - `LD_GLOBAL_IC HEAP32 -> STAR tmp -> ... -> LD_ELEM/ST_ELEM tmp` (Mandreel / zlib / Gameboy!)
+    //   - `LD_GLOBAL_IC HEAP32 -> STAR tmp -> ... -> LD_ELEM/ST_ELEM tmp` (Mandreel / zlib!)
     //   - `LD_UPVAL arr -> STAR tmp -> ... -> LD_ELEM/ST_ELEM tmp`
+    //   - `LD_THIS_PROP_IC/LD_PROP_IC obj.arr -> STAR tmp -> ... -> LD_ELEM/ST_ELEM tmp` (Gameboy / Crypto / Box2D!)
     var arrs: []HoistArr = []
     var pcArrIdx = array(loopLen, -1)
     var pcAliasArr = array(loopLen, -1)
     var pcArrLoadIdx = array(loopLen, -1)
     var skipPc = array(loopLen, false)
-    var isArrSrcVreg = array(MAX_LOOP_VREGS, false)
+    var isArrSrcVreg = array(numVregs, false)
 
     for pc in startPc..(endPc + 1) {
         let lp = pc - startPc
-        let w = f.code[pc]
-        let op = js_bc.opOf(w)
+        if isWidePrefix[lp] { continue }
+        let op = js_bc.opOf(f.code[pc])
         if op != js_bc.OP_LD_ELEM && op != js_bc.OP_ST_ELEM { continue }
-        let a = js_bc.regA(w)
+        let a = decA[lp]
         let isSt = op == js_bc.OP_ST_ELEM
 
         if rawWriteCnt[a] == 0 {
             let ai = findOrAddArr(mut &arrs, HoistArr{
-                srcKind: byte(0), srcVreg: a, srcBx: 0, srcGlobalSlot: -1,
-                srcA: 0, srcB: 0, srcC: 0, knownTaKind: -1, isFloatArr: false, isStored: isSt
+                srcKind: byte(0), srcVreg: a, srcBx: 0, srcGlobalSlot: -1, srcSym: u32(0),
+                srcA: 0, srcB: 0, srcC: 0, knownTaKind: -1, isFloatArr: false, isStored: isSt, bufReg: -1
             })
             if ai < 0 { return None }
             pcArrIdx[lp] = ai
@@ -535,15 +607,19 @@ fn analyzeLoop(
         var cur = pc - 1
         while cur >= startPc {
             let clp = cur - startPc
-            let cw = f.code[cur]
-            let cop = js_bc.opOf(cw)
-            if cop == js_bc.OP_STAR && js_bc.regA(cw) == a {
+            if isWidePrefix[clp] {
+                if isIntTarget[clp] { break }
+                cur -= 1; continue
+            }
+            let cop = js_bc.opOf(f.code[cur])
+            let ca = decA[clp]
+            if cop == js_bc.OP_STAR && ca == a {
                 defPc = cur; break
             }
-            if cop == js_bc.OP_MOV && js_bc.regA(cw) == a {
+            if cop == js_bc.OP_MOV && ca == a {
                 defPc = cur; break
             }
-            if (cop == js_bc.OP_INC_R || cop == js_bc.OP_DEC_R || cop == js_bc.OP_INC_LT_LOOP) && js_bc.regA(cw) == a {
+            if (cop == js_bc.OP_INC_R || cop == js_bc.OP_DEC_R || cop == js_bc.OP_INC_LT_LOOP) && ca == a {
                 break // numeric mutation, not an array alias
             }
             if isIntTarget[clp] { break } // reached start of basic block without finding def
@@ -552,36 +628,40 @@ fn analyzeLoop(
         if defPc < startPc { return None }
 
         let defLp = defPc - startPc
-        let dw = f.code[defPc]
-        let dop = js_bc.opOf(dw)
+        let defStartPc = deoptPc[defLp] // includes OP_WIDE prefix if defPc is widened
+        let dop = js_bc.opOf(f.code[defPc])
         var ai = -1
+        var srcOpPc = -1
         var srcDefStart = -1
 
         if dop == js_bc.OP_MOV {
-            let src = js_bc.regB(dw)
+            let src = decB[defLp]
             if rawWriteCnt[src] != 0 { return None }
             ai = findOrAddArr(mut &arrs, HoistArr{
-                srcKind: byte(0), srcVreg: src, srcBx: 0, srcGlobalSlot: -1,
-                srcA: 0, srcB: 0, srcC: 0, knownTaKind: -1, isFloatArr: false, isStored: isSt
+                srcKind: byte(0), srcVreg: src, srcBx: 0, srcGlobalSlot: -1, srcSym: u32(0),
+                srcA: 0, srcB: 0, srcC: 0, knownTaKind: -1, isFloatArr: false, isStored: isSt, bufReg: -1
             })
             if ai < 0 { return None }
             isArrSrcVreg[src] = true
-            srcDefStart = defPc
-        } else if dop == js_bc.OP_STAR && defPc > startPc && !isIntTarget[defLp] {
-            let pw = f.code[defPc - 1]
-            let pop = js_bc.opOf(pw)
+            srcOpPc = defPc
+            srcDefStart = defStartPc
+        } else if dop == js_bc.OP_STAR && defStartPc > startPc && !isIntTarget[defStartPc - startPc] {
+            let prevPc = defStartPc - 1
+            let prevLp = prevPc - startPc
+            let pop = js_bc.opOf(f.code[prevPc])
             if pop == js_bc.OP_LDAR {
-                let src = js_bc.regA(pw)
+                let src = decA[prevLp]
                 if rawWriteCnt[src] != 0 { return None }
                 ai = findOrAddArr(mut &arrs, HoistArr{
-                    srcKind: byte(0), srcVreg: src, srcBx: 0, srcGlobalSlot: -1,
-                    srcA: 0, srcB: 0, srcC: 0, knownTaKind: -1, isFloatArr: false, isStored: isSt
+                    srcKind: byte(0), srcVreg: src, srcBx: 0, srcGlobalSlot: -1, srcSym: u32(0),
+                    srcA: 0, srcB: 0, srcC: 0, knownTaKind: -1, isFloatArr: false, isStored: isSt, bufReg: -1
                 })
                 if ai < 0 { return None }
                 isArrSrcVreg[src] = true
-                srcDefStart = defPc - 1
+                srcOpPc = prevPc
+                srcDefStart = deoptPc[prevLp]
             } else if pop == js_bc.OP_LD_GLOBAL_IC {
-                let bx1 = js_bc.immBx(pw)
+                let bx1 = decBx[prevLp]
                 let gSlot = resolveKnownGlobalSlot(vm, icBase, bx1)
                 if gSlot < 0 { return None }
                 var kTa = -1
@@ -594,22 +674,38 @@ fn analyzeLoop(
                     }
                 }
                 ai = findOrAddArr(mut &arrs, HoistArr{
-                    srcKind: byte(1), srcVreg: -1, srcBx: bx1, srcGlobalSlot: gSlot,
+                    srcKind: byte(1), srcVreg: -1, srcBx: bx1, srcGlobalSlot: gSlot, srcSym: u32(0),
                     srcA: 0, srcB: 0, srcC: 0, knownTaKind: kTa,
-                    isFloatArr: kTa == 7 || kTa == 8, isStored: isSt
+                    isFloatArr: kTa == 7 || kTa == 8, isStored: isSt, bufReg: -1
                 })
                 if ai < 0 { return None }
-                srcDefStart = defPc - 1
+                srcOpPc = prevPc
+                srcDefStart = deoptPc[prevLp]
             } else if pop == js_bc.OP_LD_UPVAL {
-                let ua = js_bc.regA(pw)
+                let ua = decA[prevLp]
                 if rawWriteCnt[ua] != 0 { return None }
                 ai = findOrAddArr(mut &arrs, HoistArr{
-                    srcKind: byte(2), srcVreg: -1, srcBx: 0, srcGlobalSlot: -1,
-                    srcA: ua, srcB: js_bc.regB(pw), srcC: js_bc.regC(pw),
-                    knownTaKind: -1, isFloatArr: false, isStored: isSt
+                    srcKind: byte(2), srcVreg: -1, srcBx: 0, srcGlobalSlot: -1, srcSym: u32(0),
+                    srcA: ua, srcB: decB[prevLp], srcC: decC[prevLp],
+                    knownTaKind: -1, isFloatArr: false, isStored: isSt, bufReg: -1
                 })
                 if ai < 0 { return None }
-                srcDefStart = defPc - 1
+                srcOpPc = prevPc
+                srcDefStart = deoptPc[prevLp]
+            } else if pop == js_bc.OP_LD_THIS_PROP_IC || pop == js_bc.OP_LD_PROP_IC {
+                let objReg = if pop == js_bc.OP_LD_THIS_PROP_IC { 0 } else { decA[prevLp] }
+                if rawWriteCnt[objReg] != 0 { return None }
+                let bx1 = decBx[prevLp]
+                let sym1 = vm.ics.getKeySym(icBase, bx1)
+                if sym1 == vm.symLength { return None }
+                ai = findOrAddArr(mut &arrs, HoistArr{
+                    srcKind: byte(3), srcVreg: objReg, srcBx: bx1, srcGlobalSlot: -1, srcSym: sym1,
+                    srcA: 0, srcB: 0, srcC: 0, knownTaKind: -1, isFloatArr: false, isStored: isSt, bufReg: -1
+                })
+                if ai < 0 { return None }
+                isArrSrcVreg[objReg] = true
+                srcOpPc = prevPc
+                srcDefStart = deoptPc[prevLp]
             } else {
                 return None
             }
@@ -618,45 +714,45 @@ fn analyzeLoop(
         }
 
         pcArrIdx[lp] = ai
-        if srcDefStart < defPc {
-            let spOp = js_bc.opOf(f.code[srcDefStart])
-            if spOp == js_bc.OP_LD_GLOBAL_IC || spOp == js_bc.OP_LD_UPVAL {
-                pcArrLoadIdx[srcDefStart - startPc] = ai
+        if srcOpPc < defPc {
+            let spOp = js_bc.opOf(f.code[srcOpPc])
+            if spOp == js_bc.OP_LD_GLOBAL_IC || spOp == js_bc.OP_LD_UPVAL ||
+               spOp == js_bc.OP_LD_PROP_IC || spOp == js_bc.OP_LD_THIS_PROP_IC {
+                pcArrLoadIdx[srcOpPc - startPc] = ai
             }
         }
-        // Skip the `LDAR/LD_GLOBAL/LD_UPVAL -> STAR a` (or `MOV a, src`) setup if ACC is overwritten right after `defPc`
-        // AND `a` is not read as a non-array between defPc and pc! (Live-out aliases are restored on exit/deopt!)
-        if defPc + 1 <= endPc && opOverwritesAccWithoutRead(js_bc.opOf(f.code[defPc + 1])) {
+        // Skip the `LDAR/LD_GLOBAL/LD_UPVAL/LD_PROP -> STAR a` (or `MOV a, src`) setup if ACC is overwritten right after `defPc`
+        let nextRealPc = if defPc + 1 <= endPc && isWidePrefix[defLp + 1] && defPc + 2 <= endPc { defPc + 2 } else { defPc + 1 }
+        if nextRealPc <= endPc && opOverwritesAccWithoutRead(js_bc.opOf(f.code[nextRealPc])) {
             var onlyArrUse = true
             for chk in (defPc + 1)..pc {
-                let cw = f.code[chk]
-                let cop = js_bc.opOf(cw)
-                if cop != js_bc.OP_LD_ELEM && cop != js_bc.OP_ST_ELEM && opReadsRegA(cop) && js_bc.regA(cw) == a {
+                let clp = chk - startPc
+                if isWidePrefix[clp] { continue }
+                let cop = js_bc.opOf(f.code[chk])
+                if cop != js_bc.OP_LD_ELEM && cop != js_bc.OP_ST_ELEM && opReadsRegA(cop) && decA[clp] == a {
                     onlyArrUse = false; break
                 }
-                if (cop == js_bc.OP_MOV || cop == js_bc.OP_ST_ELEM || cop == js_bc.OP_INC_LT_LOOP) && js_bc.regB(cw) == a {
+                if (cop == js_bc.OP_MOV || cop == js_bc.OP_ST_ELEM || cop == js_bc.OP_INC_LT_LOOP) && decB[clp] == a {
                     onlyArrUse = false; break
                 }
             }
             if onlyArrUse {
-                if srcDefStart < defPc { skipPc[srcDefStart - startPc] = true }
-                skipPc[defLp] = true
+                for spc in srcDefStart..(defPc + 1) { skipPc[spc - startPc] = true }
                 pcAliasArr[defLp] = ai
             }
         }
     }
 
     // Count reads & writes on NON-skipped instructions!
-    var readCnt = array(MAX_LOOP_VREGS, 0)
-    var writeCnt = array(MAX_LOOP_VREGS, 0)
-    var nonArrRead = array(MAX_LOOP_VREGS, false)
+    var readCnt = array(numVregs, 0)
+    var writeCnt = array(numVregs, 0)
+    var nonArrRead = array(numVregs, false)
     for pc in startPc..(endPc + 1) {
         let lp = pc - startPc
-        if skipPc[lp] { continue }
-        let w = f.code[pc]
-        let op = js_bc.opOf(w)
-        let a = js_bc.regA(w)
-        let b = js_bc.regB(w)
+        if skipPc[lp] || isWidePrefix[lp] { continue }
+        let op = js_bc.opOf(f.code[pc])
+        let a = decA[lp]
+        let b = decB[lp]
         if op == js_bc.OP_STAR {
             writeCnt[a] += 1
         } else if op == js_bc.OP_MOV {
@@ -670,24 +766,31 @@ fn analyzeLoop(
             // `a` handled via pcArrIdx[lp]
         } else if op == js_bc.OP_ST_ELEM {
             readCnt[b] += 1; nonArrRead[b] = true
-        } else if op == js_bc.OP_LD_UPVAL {
-            // `a` is env base
+        } else if op == js_bc.OP_LD_UPVAL || op == js_bc.OP_LD_PROP_IC {
+            // `a` is env / obj base
         } else if opReadsRegA(op) {
             readCnt[a] += 1; nonArrRead[a] = true
         }
     }
 
-    // Collect remaining scalar LD_UPVAL / LD_GLOBAL_IC inside the loop to hoist into registers
-    // (Skip any LD_GLOBAL_IC / LD_UPVAL that feeds a hoisted array in `arrs[]` — it loads from `[rsp + ai*32 + 16]`!)
+    // Collect remaining scalar LD_UPVAL / LD_GLOBAL_IC / LD_PROP_IC / LD_THIS_PROP_IC inside the loop to hoist!
+    // Also resolve OP_ST_GLOBAL_IC slots and ensure no hoisted global is mutated in the same loop.
     var invs: []HoistInv = []
     var pcInvIdx = array(loopLen, -1)
+    var pcStGlobalSlot = array(loopLen, -1)
+    var hasGlobalStore = false
     for pc in startPc..(endPc + 1) {
         let lp = pc - startPc
-        if skipPc[lp] || pcArrLoadIdx[lp] >= 0 { continue }
-        let w = f.code[pc]
-        let op = js_bc.opOf(w)
-        if op == js_bc.OP_LD_GLOBAL_IC {
-            let bx = js_bc.immBx(w)
+        if skipPc[lp] || isWidePrefix[lp] || pcArrLoadIdx[lp] >= 0 { continue }
+        let op = js_bc.opOf(f.code[pc])
+        if op == js_bc.OP_ST_GLOBAL_IC {
+            let bx = decBx[lp]
+            let gSlot = resolveKnownGlobalSlot(vm, icBase, bx)
+            if gSlot < 0 { return None }
+            pcStGlobalSlot[lp] = gSlot
+            hasGlobalStore = true
+        } else if op == js_bc.OP_LD_GLOBAL_IC {
+            let bx = decBx[lp]
             let gSlot = resolveKnownGlobalSlot(vm, icBase, bx)
             if gSlot < 0 { return None }
             var hit = -1
@@ -698,13 +801,13 @@ fn analyzeLoop(
                 if len(invs) >= MAX_HOIST_INVS { return None }
                 hit = len(invs)
                 append(mut &invs, HoistInv{
-                    srcKind: byte(1), srcBx: bx, srcGlobalSlot: gSlot,
+                    srcKind: byte(1), srcBx: bx, srcGlobalSlot: gSlot, srcSym: u32(0),
                     srcA: 0, srcB: 0, srcC: 0, vk: VK_I32, physReg: -1
                 })
             }
             pcInvIdx[lp] = hit
         } else if op == js_bc.OP_LD_UPVAL {
-            let ua = js_bc.regA(w); let ub = js_bc.regB(w); let uc = js_bc.regC(w)
+            let ua = decA[lp]; let ub = decB[lp]; let uc = decC[lp]
             if rawWriteCnt[ua] > 0 { return None }
             var hit = -1
             for ii in 0..len(invs) {
@@ -716,32 +819,79 @@ fn analyzeLoop(
                 if len(invs) >= MAX_HOIST_INVS { return None }
                 hit = len(invs)
                 append(mut &invs, HoistInv{
-                    srcKind: byte(2), srcBx: 0, srcGlobalSlot: -1,
+                    srcKind: byte(2), srcBx: 0, srcGlobalSlot: -1, srcSym: u32(0),
                     srcA: ua, srcB: ub, srcC: uc, vk: VK_I32, physReg: -1
                 })
             }
             pcInvIdx[lp] = hit
+        } else if op == js_bc.OP_LD_PROP_IC || op == js_bc.OP_LD_THIS_PROP_IC {
+            let objReg = if op == js_bc.OP_LD_THIS_PROP_IC { 0 } else { decA[lp] }
+            if rawWriteCnt[objReg] > 0 { return None }
+            isArrSrcVreg[objReg] = true
+            let bx = decBx[lp]
+            let sym = vm.ics.getKeySym(icBase, bx)
+            if sym == vm.symLength {
+                var hit = -1
+                for ii in 0..len(invs) {
+                    if invs[ii].srcKind == byte(4) && invs[ii].srcA == objReg { hit = ii; break }
+                }
+                if hit < 0 {
+                    if len(invs) >= MAX_HOIST_INVS { return None }
+                    hit = len(invs)
+                    append(mut &invs, HoistInv{
+                        srcKind: byte(4), srcBx: bx, srcGlobalSlot: -1, srcSym: sym,
+                        srcA: objReg, srcB: 0, srcC: 0, vk: VK_I32, physReg: -1
+                    })
+                }
+                pcInvIdx[lp] = hit
+            } else {
+                var hit = -1
+                for ii in 0..len(invs) {
+                    if invs[ii].srcKind == byte(3) && invs[ii].srcA == objReg && invs[ii].srcSym == sym {
+                        hit = ii; break
+                    }
+                }
+                if hit < 0 {
+                    if len(invs) >= MAX_HOIST_INVS { return None }
+                    hit = len(invs)
+                    append(mut &invs, HoistInv{
+                        srcKind: byte(3), srcBx: bx, srcGlobalSlot: -1, srcSym: sym,
+                        srcA: objReg, srcB: 0, srcC: 0, vk: VK_I32, physReg: -1
+                    })
+                }
+                pcInvIdx[lp] = hit
+            }
+        }
+    }
+    // Soundness: reject if any ST_GLOBAL_IC writes to a global slot hoisted by arrs[] or invs[]!
+    if hasGlobalStore {
+        for lp in 0..loopLen {
+            let gs = pcStGlobalSlot[lp]
+            if gs < 0 { continue }
+            for ai in 0..len(arrs) {
+                if arrs[ai].srcKind == byte(1) && arrs[ai].srcGlobalSlot == gs { return None }
+            }
+            for ii in 0..len(invs) {
+                if invs[ii].srcKind == byte(1) && invs[ii].srcGlobalSlot == gs { return None }
+            }
         }
     }
 
     // Exact live-in analysis on NON-skipped instructions!
-    // Loop-exit jumps (`tgt < startPc || tgt > endPc`) do NOT split the body's entry path;
-    // only internal forward branches / merge points break straight-line dominance!
-    var isLiveIn = array(MAX_LOOP_VREGS, false)
-    var defBeforeBranch = array(MAX_LOOP_VREGS, false)
-    var defInCurBlock = array(MAX_LOOP_VREGS, false)
+    var isLiveIn = array(numVregs, false)
+    var defBeforeBranch = array(numVregs, false)
+    var defInCurBlock = array(numVregs, false)
     var sawInternalBranch = false
     for pc in startPc..(endPc + 1) {
         let lp = pc - startPc
         if lp > 0 && isIntTarget[lp] {
             sawInternalBranch = true
-            for rr in 0..MAX_LOOP_VREGS { defInCurBlock[rr] = false }
+            for rr in 0..numVregs { defInCurBlock[rr] = false }
         }
-        if skipPc[lp] { continue }
-        let w = f.code[pc]
-        let op = js_bc.opOf(w)
-        let a = js_bc.regA(w)
-        let b = js_bc.regB(w)
+        if skipPc[lp] || isWidePrefix[lp] { continue }
+        let op = js_bc.opOf(f.code[pc])
+        let a = decA[lp]
+        let b = decB[lp]
         if op == js_bc.OP_STAR {
             defInCurBlock[a] = true
             if !sawInternalBranch { defBeforeBranch[a] = true }
@@ -758,7 +908,7 @@ fn analyzeLoop(
             if !defBeforeBranch[b] && !defInCurBlock[b] { isLiveIn[b] = true }
         } else if op == js_bc.OP_ST_ELEM {
             if !defBeforeBranch[b] && !defInCurBlock[b] { isLiveIn[b] = true }
-        } else if opReadsRegA(op) && op != js_bc.OP_LD_ELEM && op != js_bc.OP_LD_UPVAL {
+        } else if opReadsRegA(op) && op != js_bc.OP_LD_ELEM && op != js_bc.OP_LD_UPVAL && op != js_bc.OP_LD_PROP_IC {
             if !defBeforeBranch[a] && !defInCurBlock[a] { isLiveIn[a] = true }
         }
         let tgt = jmpTarget[pc]
@@ -766,19 +916,21 @@ fn analyzeLoop(
     }
 
     // Identify strict-int32 vregs & invariants so backward float propagation never demotes loop counters,
-    // array indices, or `x | 0` integer results (e.g. `i`, `pos`, `i0`, `j0`, `i1`, `j1`, `row1`, `row2` in advect)!
-    var strictInt = array(MAX_LOOP_VREGS, false)
+    // array indices, `.length`, or `x | 0` integer results!
+    var strictInt = array(numVregs, false)
     var invStrictInt = array(len(invs), false)
+    for ii in 0..len(invs) {
+        if invs[ii].srcKind == byte(4) { invStrictInt[ii] = true } // `.length` is always int32!
+    }
     var hasBitwiseOp = false
-    var usedInCmp = array(MAX_LOOP_VREGS, false)
-    var usedInArith = array(MAX_LOOP_VREGS, false)
+    var usedInCmp = array(numVregs, false)
+    var usedInArith = array(numVregs, false)
     for pc in startPc..(endPc + 1) {
         let lp = pc - startPc
-        if skipPc[lp] { continue }
-        let w = f.code[pc]
-        let op = js_bc.opOf(w)
-        let a = js_bc.regA(w)
-        let b = js_bc.regB(w)
+        if skipPc[lp] || isWidePrefix[lp] { continue }
+        let op = js_bc.opOf(f.code[pc])
+        let a = decA[lp]
+        let b = decB[lp]
         if op == js_bc.OP_INC_R || op == js_bc.OP_DEC_R {
             strictInt[a] = true
         } else if op == js_bc.OP_INC_LT_LOOP {
@@ -786,14 +938,17 @@ fn analyzeLoop(
         } else if op == js_bc.OP_ST_ELEM {
             strictInt[b] = true
         } else if op == js_bc.OP_LD_ELEM {
-            if lp > 0 && !skipPc[lp - 1] && js_bc.opOf(f.code[pc - 1]) == js_bc.OP_LDAR {
-                strictInt[js_bc.regA(f.code[pc - 1])] = true
+            let pLp = deoptPc[lp] - startPc - 1
+            if pLp >= 0 && !skipPc[pLp] && !isWidePrefix[pLp] && js_bc.opOf(f.code[startPc + pLp]) == js_bc.OP_LDAR {
+                strictInt[decA[pLp]] = true
             }
         } else if op == js_bc.OP_BIT_AND || op == js_bc.OP_BIT_OR || op == js_bc.OP_BIT_XOR ||
-                  op == js_bc.OP_BIT_NOT || op == js_bc.OP_SHL_R || op == js_bc.OP_SHR_R || op == js_bc.OP_USHR_R {
-            hasBitwiseOp = true
-            if pc + 1 <= endPc && !skipPc[lp + 1] && js_bc.opOf(f.code[pc + 1]) == js_bc.OP_STAR {
-                strictInt[js_bc.regA(f.code[pc + 1])] = true
+                  op == js_bc.OP_BIT_NOT || op == js_bc.OP_SHL_R || op == js_bc.OP_SHR_R || op == js_bc.OP_USHR_R ||
+                  op == js_bc.OP_MOD_R {
+            if op != js_bc.OP_MOD_R { hasBitwiseOp = true }
+            let nLp = if lp + 1 < loopLen && isWidePrefix[lp + 1] { lp + 2 } else { lp + 1 }
+            if nLp < loopLen && !skipPc[nLp] && js_bc.opOf(f.code[startPc + nLp]) == js_bc.OP_STAR {
+                strictInt[decA[nLp]] = true
             }
         } else if op >= js_bc.OP_JMP_LT_R && op <= js_bc.OP_JMP_GE_R {
             usedInCmp[a] = true
@@ -805,71 +960,67 @@ fn analyzeLoop(
     for _si in 0..2 {
         for pc in startPc..(endPc + 1) {
             let lp = pc - startPc
-            if skipPc[lp] { continue }
-            let w = f.code[pc]
-            let op = js_bc.opOf(w)
-            let a = js_bc.regA(w)
+            if skipPc[lp] || isWidePrefix[lp] { continue }
+            let op = js_bc.opOf(f.code[pc])
+            let a = decA[lp]
+            let pLp = deoptPc[lp] - startPc - 1
+            let nLp = if lp + 1 < loopLen && isWidePrefix[lp + 1] { lp + 2 } else { lp + 1 }
             if (op >= js_bc.OP_JMP_LT_R && op <= js_bc.OP_JMP_GE_R) && strictInt[a] {
-                if lp > 0 && pcInvIdx[lp - 1] >= 0 { invStrictInt[pcInvIdx[lp - 1]] = true }
+                if pLp >= 0 && pcInvIdx[pLp] >= 0 { invStrictInt[pcInvIdx[pLp]] = true }
             }
-            if (op == js_bc.OP_ADD_SMI || op == js_bc.OP_SUB_SMI) && lp > 0 && !skipPc[lp - 1] {
-                let pw = f.code[pc - 1]
-                if js_bc.opOf(pw) == js_bc.OP_LDAR && strictInt[js_bc.regA(pw)] {
-                    if pc + 1 <= endPc && !skipPc[lp + 1] && js_bc.opOf(f.code[pc + 1]) == js_bc.OP_STAR {
-                        strictInt[js_bc.regA(f.code[pc + 1])] = true
+            if (op == js_bc.OP_ADD_SMI || op == js_bc.OP_SUB_SMI) && pLp >= 0 && !skipPc[pLp] && !isWidePrefix[pLp] {
+                if js_bc.opOf(f.code[startPc + pLp]) == js_bc.OP_LDAR && strictInt[decA[pLp]] {
+                    if nLp < loopLen && !skipPc[nLp] && js_bc.opOf(f.code[startPc + nLp]) == js_bc.OP_STAR {
+                        strictInt[decA[nLp]] = true
                     }
                 }
             }
             if (op == js_bc.OP_ADD_R || op == js_bc.OP_SUB_R || op == js_bc.OP_MUL_R) && strictInt[a] {
                 var rhsStrict = false
-                if lp > 0 && !skipPc[lp - 1] {
-                    let pw = f.code[pc - 1]
-                    let pop = js_bc.opOf(pw)
+                if pLp >= 0 && !skipPc[pLp] && !isWidePrefix[pLp] {
+                    let pop = js_bc.opOf(f.code[startPc + pLp])
                     if pop == js_bc.OP_LDA_SMI { rhsStrict = true }
-                    else if pop == js_bc.OP_LDAR && strictInt[js_bc.regA(pw)] { rhsStrict = true }
-                    else if pcInvIdx[lp - 1] >= 0 {
-                        // e.g. `j0 * rowSize` where `j0` is strictInt and result feeds array index
-                        if pc + 1 <= endPc && !skipPc[lp + 1] && js_bc.opOf(f.code[pc + 1]) == js_bc.OP_STAR {
-                            let dst = js_bc.regA(f.code[pc + 1])
-                            if strictInt[dst] { rhsStrict = true; invStrictInt[pcInvIdx[lp - 1]] = true }
+                    else if pop == js_bc.OP_LDAR && strictInt[decA[pLp]] { rhsStrict = true }
+                    else if pcInvIdx[pLp] >= 0 {
+                        if nLp < loopLen && !skipPc[nLp] && js_bc.opOf(f.code[startPc + nLp]) == js_bc.OP_STAR {
+                            let dst = decA[nLp]
+                            if strictInt[dst] { rhsStrict = true; invStrictInt[pcInvIdx[pLp]] = true }
                         }
                     }
                 }
-                if rhsStrict && pc + 1 <= endPc && !skipPc[lp + 1] && js_bc.opOf(f.code[pc + 1]) == js_bc.OP_STAR {
-                    strictInt[js_bc.regA(f.code[pc + 1])] = true
+                if rhsStrict && nLp < loopLen && !skipPc[nLp] && js_bc.opOf(f.code[startPc + nLp]) == js_bc.OP_STAR {
+                    strictInt[decA[nLp]] = true
                 }
             }
         }
     }
 
     // Iterative forward + backward type inference (6 passes) over vregs, hoisted arrays, and hoisted invs
-    var wantsFloat = array(MAX_LOOP_VREGS, false)
-    var wantsInt = array(MAX_LOOP_VREGS, false)
-    var wantsBool = array(MAX_LOOP_VREGS, false)
+    var wantsFloat = array(numVregs, false)
+    var wantsInt = array(numVregs, false)
+    var wantsBool = array(numVregs, false)
     var invWantsFloat = array(len(invs), false)
     var pcWantsFloatOut = array(loopLen, false)
 
-    // Heuristic for cold-compiled float-array scale loops (e.g. `addFields`: `x[i] += dt * s[i]`):
-    // When a loop has dense SCHEMA_ARRAYs and NO bitwise ops, a read-only live-in param used only in
-    // arithmetic (not a loop bound, index, or counter) is safer as VK_F64 because VK_F64 preheader accepts BOTH int32 & f64!
+    // Heuristic for cold-compiled float-array scale loops (e.g. `addFields`: `x[i] += dt * s[i]`)
     var hasDenseArr = false
     for ai in 0..len(arrs) {
         if arrs[ai].knownTaKind < 0 { hasDenseArr = true; break }
     }
     if hasDenseArr && !hasBitwiseOp {
-        for r in 0..MAX_LOOP_VREGS {
+        for r in 0..numVregs {
             if isLiveIn[r] && writeCnt[r] == 0 && !isArrSrcVreg[r] && !strictInt[r] && !usedInCmp[r] && usedInArith[r] {
                 wantsFloat[r] = true
             }
         }
-        // Also: if a read-only live-in param `dt` was copied to a temp `STAR tmp` before `MUL_R tmp`
         for pc in startPc..(endPc + 1) {
             let lp = pc - startPc
-            if skipPc[lp] { continue }
-            if js_bc.opOf(f.code[pc]) == js_bc.OP_LDAR && pc + 1 <= endPc && !skipPc[lp + 1] &&
-               js_bc.opOf(f.code[pc + 1]) == js_bc.OP_STAR {
-                let src = js_bc.regA(f.code[pc])
-                let dst = js_bc.regA(f.code[pc + 1])
+            if skipPc[lp] || isWidePrefix[lp] { continue }
+            let nLp = if lp + 1 < loopLen && isWidePrefix[lp + 1] { lp + 2 } else { lp + 1 }
+            if js_bc.opOf(f.code[pc]) == js_bc.OP_LDAR && nLp < loopLen && !skipPc[nLp] &&
+               js_bc.opOf(f.code[startPc + nLp]) == js_bc.OP_STAR {
+                let src = decA[lp]
+                let dst = decA[nLp]
                 if isLiveIn[src] && writeCnt[src] == 0 && !isArrSrcVreg[src] && !strictInt[src] && !usedInCmp[src] && usedInArith[dst] {
                     wantsFloat[src] = true; wantsFloat[dst] = true
                 }
@@ -887,15 +1038,15 @@ fn analyzeLoop(
         var srcArr = -1
         for pc in startPc..(endPc + 1) {
             let lp = pc - startPc
-            if skipPc[lp] { continue }
+            if skipPc[lp] || isWidePrefix[lp] { continue }
             if isIntTarget[lp] {
                 accF = false; accI = false; accB = false
                 srcPc = -1; srcVreg = -1; srcInv = -1; srcArr = -1
             }
-            let w = f.code[pc]
-            let op = js_bc.opOf(w)
-            let a = js_bc.regA(w)
-            let b = js_bc.regB(w)
+            let op = js_bc.opOf(f.code[pc])
+            let a = decA[lp]
+            let b = decB[lp]
+            let bx = decBx[lp]
             let isFpc = (pc < len(floatSite) && floatSite[pc]) || js_bc.isFloatPc(f, pc)
             let outF = pcWantsFloatOut[lp]
 
@@ -907,7 +1058,6 @@ fn analyzeLoop(
                 if (accF || outF) && !strictInt[a] { wantsFloat[a] = true }
                 else if accB { wantsBool[a] = true }
                 else if accI || strictInt[a] { wantsInt[a] = true }
-                // Backward propagation: if `a` is float (e.g. used in float MUL_R downstream), mark ACC producer float!
                 if wantsFloat[a] && !strictInt[a] {
                     if srcPc >= 0 { pcWantsFloatOut[srcPc] = true }
                     if srcVreg >= 0 && !strictInt[srcVreg] { wantsFloat[srcVreg] = true }
@@ -925,13 +1075,14 @@ fn analyzeLoop(
                 accF = false; accI = true; accB = false
                 srcPc = lp; srcVreg = -1; srcInv = -1; srcArr = -1
             } else if op == js_bc.OP_LDA_CONST {
-                let cv = f.consts[js_bc.immBx(w)]
+                let cv = f.consts[bx]
                 accF = js_val.isFloat(cv); accI = js_val.isInt(cv); accB = js_val.isBool(cv)
                 srcPc = lp; srcVreg = -1; srcInv = -1; srcArr = -1
             } else if op == js_bc.OP_LDA_SPEC {
                 accF = false; accI = false; accB = true
                 srcPc = lp; srcVreg = -1; srcInv = -1; srcArr = -1
-            } else if op == js_bc.OP_LD_UPVAL || op == js_bc.OP_LD_GLOBAL_IC {
+            } else if op == js_bc.OP_LD_UPVAL || op == js_bc.OP_LD_GLOBAL_IC ||
+                      op == js_bc.OP_LD_PROP_IC || op == js_bc.OP_LD_THIS_PROP_IC {
                 if pcArrLoadIdx[lp] >= 0 {
                     accF = false; accI = false; accB = false
                     srcPc = -1; srcVreg = -1; srcInv = -1; srcArr = -1
@@ -941,6 +1092,8 @@ fn analyzeLoop(
                     accF = ii >= 0 && invWantsFloat[ii]; accI = !accF; accB = false
                     srcPc = lp; srcVreg = -1; srcInv = ii; srcArr = -1
                 }
+            } else if op == js_bc.OP_ST_GLOBAL_IC {
+                // preserves ACC
             } else if op == js_bc.OP_DIV_R {
                 if !strictInt[a] { wantsFloat[a] = true }
                 accF = true; accI = false; accB = false
@@ -950,6 +1103,9 @@ fn analyzeLoop(
                 if srcArr >= 0 && (arrs[srcArr].knownTaKind < 0 || arrs[srcArr].knownTaKind == 7 || arrs[srcArr].knownTaKind == 8) {
                     arrs[srcArr].isFloatArr = true
                 }
+                srcPc = lp; srcVreg = -1; srcInv = -1; srcArr = -1
+            } else if op == js_bc.OP_MOD_R {
+                wantsInt[a] = true; accF = false; accI = true; accB = false
                 srcPc = lp; srcVreg = -1; srcInv = -1; srcArr = -1
             } else if op == js_bc.OP_ADD_R || op == js_bc.OP_SUB_R || op == js_bc.OP_MUL_R {
                 if isFpc || outF || accF || wantsFloat[a] {
@@ -1012,13 +1168,15 @@ fn analyzeLoop(
                     accF = true; accI = false; accB = false
                 } else {
                     var nextF = false
-                    if pc + 1 <= endPc {
-                        let wN = f.code[pc + 1]
-                        let opN = js_bc.opOf(wN)
+                    let nLp = if lp + 1 < loopLen && isWidePrefix[lp + 1] { lp + 2 } else { lp + 1 }
+                    if nLp < loopLen {
+                        let nPc = startPc + nLp
+                        let opN = js_bc.opOf(f.code[nPc])
+                        let aN = decA[nLp]
                         if opN == js_bc.OP_DIV_R ||
                            ((opN == js_bc.OP_ADD_R || opN == js_bc.OP_SUB_R || opN == js_bc.OP_MUL_R) &&
-                            (((pc + 1) < len(floatSite) && floatSite[pc + 1]) || js_bc.isFloatPc(f, pc + 1) || wantsFloat[js_bc.regA(wN)])) ||
-                           (opN == js_bc.OP_STAR && wantsFloat[js_bc.regA(wN)]) ||
+                            ((nPc < len(floatSite) && floatSite[nPc]) || js_bc.isFloatPc(f, nPc) || wantsFloat[aN])) ||
+                           (opN == js_bc.OP_STAR && wantsFloat[aN]) ||
                            (opN == js_bc.OP_NEG && ai >= 0 && arrs[ai].knownTaKind < 0) {
                             nextF = true
                         }
@@ -1071,9 +1229,9 @@ fn analyzeLoop(
     }
 
     // Finalize vreg kinds
-    var vk = array(MAX_LOOP_VREGS, VK_NONE)
-    var isWritten = array(MAX_LOOP_VREGS, false)
-    for r in 0..MAX_LOOP_VREGS {
+    var vk = array(numVregs, VK_NONE)
+    var isWritten = array(numVregs, false)
+    for r in 0..numVregs {
         isWritten[r] = writeCnt[r] > 0
         if isArrSrcVreg[r] {
             vk[r] = VK_ARR
@@ -1093,7 +1251,7 @@ fn analyzeLoop(
         }
     }
     for ii in 0..len(invs) {
-        invs[ii].vk = if invWantsFloat[ii] { VK_F64 } else { VK_I32 }
+        invs[ii].vk = if invWantsFloat[ii] && !invStrictInt[ii] { VK_F64 } else { VK_I32 }
     }
 
     // Register Allocation:
@@ -1104,7 +1262,7 @@ fn analyzeLoop(
     var nextGpr = 0
     var nextXmm = 2
 
-    var physReg = array(MAX_LOOP_VREGS, -1)
+    var physReg = array(numVregs, -1)
 
     for ii in 0..len(invs) {
         if invs[ii].vk == VK_I32 {
@@ -1124,11 +1282,11 @@ fn analyzeLoop(
         }
     }
 
-    var i32Assigned = array(MAX_LOOP_VREGS, false)
+    var i32Assigned = array(numVregs, false)
     while nextGpr < len(gprPool) {
         var bestR = -1
         var bestScore = 0
-        for r in 0..MAX_LOOP_VREGS {
+        for r in 0..numVregs {
             if vk[r] == VK_I32 && !i32Assigned[r] {
                 let sc = readCnt[r] + writeCnt[r] * 2
                 if sc > bestScore { bestScore = sc; bestR = r }
@@ -1139,15 +1297,35 @@ fn analyzeLoop(
         i32Assigned[bestR] = true
         nextGpr += 1
     }
-    for r in 0..MAX_LOOP_VREGS {
+    for r in 0..numVregs {
         if vk[r] == VK_I32 && physReg[r] < 0 { vk[r] = VK_BOX }
     }
 
-    var f64Assigned = array(MAX_LOOP_VREGS, false)
+    // Pin top 1..2 hottest hoisted arrays' `bufPtr` into any remaining spare GPRs!
+    if nextGpr < len(gprPool) && len(arrs) > 0 {
+        var arrUseCnt = array(len(arrs), 0)
+        for lp in 0..loopLen {
+            if pcArrIdx[lp] >= 0 { arrUseCnt[pcArrIdx[lp]] += 1 }
+        }
+        while nextGpr < len(gprPool) {
+            var bestK = -1
+            var bestCnt = 0
+            for k in 0..len(arrs) {
+                if arrs[k].bufReg < 0 && arrUseCnt[k] > bestCnt {
+                    bestCnt = arrUseCnt[k]; bestK = k
+                }
+            }
+            if bestK < 0 { break }
+            arrs[bestK].bufReg = gprPool[nextGpr]
+            nextGpr += 1
+        }
+    }
+
+    var f64Assigned = array(numVregs, false)
     while nextXmm <= 15 {
         var bestR = -1
         var bestScore = 0
-        for r in 0..MAX_LOOP_VREGS {
+        for r in 0..numVregs {
             if vk[r] == VK_F64 && !f64Assigned[r] {
                 let sc = readCnt[r] + writeCnt[r] * 2
                 if sc > bestScore { bestScore = sc; bestR = r }
@@ -1158,7 +1336,7 @@ fn analyzeLoop(
         f64Assigned[bestR] = true
         nextXmm += 1
     }
-    for r in 0..MAX_LOOP_VREGS {
+    for r in 0..numVregs {
         if vk[r] == VK_F64 && physReg[r] < 0 { vk[r] = VK_BOX }
     }
 
@@ -1167,14 +1345,23 @@ fn analyzeLoop(
     return Some(T2LoopPlan{
         loopStart: startPc,
         loopEnd: endPc,
+        numVregs: numVregs,
         vk: vk,
         physReg: physReg,
         isLiveIn: isLiveIn,
         isLiveOut: isLiveOut,
         isWritten: isWritten,
+        isWidePrefix: isWidePrefix,
+        decA: decA,
+        decB: decB,
+        decC: decC,
+        decBx: decBx,
+        deoptPc: deoptPc,
         pcArrIdx: pcArrIdx,
         pcAliasArr: pcAliasArr,
         pcArrLoadIdx: pcArrLoadIdx,
+        pcStGlobalSlot: pcStGlobalSlot,
+        hasGlobalStore: hasGlobalStore,
         arrs: arrs,
         invs: invs,
         pcInvIdx: pcInvIdx,
@@ -1272,6 +1459,129 @@ fn emitPreLoadUpval(b: mut &x64_v3.Buf, envReg: int, depth: int, slot: int, preB
     }
 }
 
+fn emitPreLoadOwnProp(b: mut &x64_v3.Buf, vm: &js_vm.Vm, icBase: int, objReg: int, bx: int, preLoadPropAddr: int, preBails: mut &[]int) {
+    // Load obj from [RBX + objReg*8], verify TAG16_OBJ, extract 32-bit objOff into RDX
+    b.movLoad64(x64_v3.RDX, x64_v3.RBX, objReg * 8)
+    b.movRR(x64_v3.RCX, x64_v3.RDX)
+    b.shrImm(x64_v3.RCX, 48)
+    b.cmp32Imm(x64_v3.RCX, int(js_val.TAG16_OBJ))
+    append(preBails, b.jccRel32(x64_v3.CC_NE))
+    b.mov32RR(x64_v3.RDX, x64_v3.RDX)
+
+    let sym = vm.ics.getKeySym(icBase, bx)
+    let st = int(vm.ics.getState(icBase, bx))
+    let fl = vm.ics.getFlags(icBase, bx)
+    var slowJumps: []int = []
+    var fastDoneJumps: []int = []
+    var needDynSlot = true
+
+    if st == 1 && fl == js_bc.IC_FLAG_OWN && vm.ics.getSlot(icBase, bx, 0) != u16(0xFFFF) {
+        let shape0 = vm.ics.getShape(icBase, bx, 0)
+        let slot0 = int(vm.ics.getSlot(icBase, bx, 0))
+        b.cmpMem32ImmSib(x64_v3.R14, x64_v3.RDX, 1, 0, int(js_val.u32BitsToI32(shape0)))
+        append(mut &slowJumps, b.jccRel32(x64_v3.CC_NE))
+        if slot0 < 3 {
+            b.movLoad64Sib(x64_v3.RAX, x64_v3.R14, x64_v3.RDX, 1, 8 + slot0 * 8)
+            append(mut &fastDoneJumps, b.jmpRel32())
+            needDynSlot = false
+        } else {
+            b.movImm32(x64_v3.RAX, slot0)
+        }
+    } else {
+        // Runtime 8-way polymorphic own-property IC check
+        let icAddr = vm.ics.icAddr(icBase) + bx * js_bc.IC_BYTES
+        b.movImm64(x64_v3.R11, js_val.intBitsToU64(icAddr))
+        b.movLoad32(x64_v3.RCX, x64_v3.R11, js_bc.IC_OFF_STATE) // state | (flags << 16)
+        b.sub32Imm(x64_v3.RCX, 1)
+        b.cmp32Imm(x64_v3.RCX, 8) // flags == IC_FLAG_OWN (0) && state in 1..8!
+        append(mut &slowJumps, b.jccRel32(x64_v3.CC_AE))
+        b.movLoad32Sib(x64_v3.RAX, x64_v3.R14, x64_v3.RDX, 1, 0) // objShape in EAX
+        var pHits: []int = []
+        for lane in 0..8 {
+            b.movLoad32(x64_v3.RCX, x64_v3.R11, js_bc.IC_OFF_SHAPES + lane * 4)
+            b.cmp32RR(x64_v3.RAX, x64_v3.RCX)
+            append(mut &pHits, b.jccRel32(x64_v3.CC_E))
+        }
+        append(mut &slowJumps, b.jmpRel32())
+        var pGotSlot: []int = []
+        for lane in 0..8 {
+            b.patchRel32(pHits[lane], b.pos())
+            b.movzx16Mem(x64_v3.RAX, x64_v3.R11, js_bc.IC_OFF_SLOTS + lane * 2)
+            if lane < 7 { append(mut &pGotSlot, b.jmpRel32()) }
+        }
+        for gi in 0..len(pGotSlot) { b.patchRel32(pGotSlot[gi], b.pos()) }
+        b.cmp32Imm(x64_v3.RAX, 0xFFFF)
+        append(mut &slowJumps, b.jccRel32(x64_v3.CC_E))
+    }
+
+    if needDynSlot {
+        // Dynamic own slot load: slot in EAX, objOff in EDX -> boxed JsVal in RAX
+        b.movLoad32Sib(x64_v3.RCX, x64_v3.R14, x64_v3.RDX, 1, 4) // auxRaw
+        b.mov32RR(x64_v3.R11, x64_v3.RCX)
+        b.and32Imm(x64_v3.R11, 1)
+        b.shl32Imm(x64_v3.R11, 2)
+        b.add32Imm(x64_v3.R11, 3) // capInline = 3 or 7
+        b.cmp32RR(x64_v3.RAX, x64_v3.R11)
+        let pInline = b.jccRel32(x64_v3.CC_B)
+        b.andImm(x64_v3.RCX, -8)
+        b.test32RR(x64_v3.RCX, x64_v3.RCX)
+        append(mut &slowJumps, b.jccRel32(x64_v3.CC_E))
+        b.sub32RR(x64_v3.RAX, x64_v3.R11)
+        b.movLoad32Sib(x64_v3.R11, x64_v3.R14, x64_v3.RCX, 1, 4) // ov.capWords
+        b.cmp32RR(x64_v3.RAX, x64_v3.R11)
+        append(mut &slowJumps, b.jccRel32(x64_v3.CC_AE))
+        b.leaSib(x64_v3.RCX, x64_v3.R14, x64_v3.RCX, 1, 8)
+        b.movLoad64Sib(x64_v3.RAX, x64_v3.RCX, x64_v3.RAX, 8, 0)
+        append(mut &fastDoneJumps, b.jmpRel32())
+        b.patchRel32(pInline, b.pos())
+        b.leaSib(x64_v3.RDX, x64_v3.R14, x64_v3.RDX, 1, 8)
+        b.movLoad64Sib(x64_v3.RAX, x64_v3.RDX, x64_v3.RAX, 8, 0)
+        append(mut &fastDoneJumps, b.jmpRel32())
+    }
+
+    // Slow preheader fallback: pure read-only helper for SCHEMA_ARRAY bags (BigInteger.t),
+    // SCHEMA_DICT (GameBoyCore), prototype data properties, and cold ICs on Call #1!
+    let slowPos = b.pos()
+    for si in 0..len(slowJumps) { b.patchRel32(slowJumps[si], slowPos) }
+    if preLoadPropAddr == 0 {
+        append(preBails, b.jmpRel32())
+    } else {
+        b.push(x64_v3.RBP)
+        b.movRR(x64_v3.RBP, x64_v3.RSP)
+        b.andImm(x64_v3.RSP, -16)
+        b.vzeroupper()
+        b.movLoad64(x64_v3.RDI, x64_v3.RBX, objReg * 8)
+        b.movImm32(x64_v3.RSI, int(js_val.u32BitsToI32(sym)))
+        b.movImm64(x64_v3.R10, js_val.intBitsToU64(preLoadPropAddr))
+        b.callReg(x64_v3.R10)
+        b.movRR(x64_v3.RSP, x64_v3.RBP)
+        b.pop(x64_v3.RBP)
+        b.movImm64(x64_v3.RCX, js_val.JS_HOLE)
+        b.cmpRR(x64_v3.RAX, x64_v3.RCX)
+        append(preBails, b.jccRel32(x64_v3.CC_E))
+    }
+    for fi in 0..len(fastDoneJumps) { b.patchRel32(fastDoneJumps[fi], b.pos()) }
+}
+
+fn emitPreLoadLength(b: mut &x64_v3.Buf, objReg: int, preBails: mut &[]int) {
+    // Load SCHEMA_ARRAY / SCHEMA_TYPED_ARRAY `.length` as unboxed non-negative int32 in EAX!
+    b.movLoad64(x64_v3.RDX, x64_v3.RBX, objReg * 8)
+    b.movRR(x64_v3.RCX, x64_v3.RDX)
+    b.shrImm(x64_v3.RCX, 48)
+    b.cmp32Imm(x64_v3.RCX, int(js_val.TAG16_OBJ))
+    append(preBails, b.jccRel32(x64_v3.CC_NE))
+    b.mov32RR(x64_v3.RDX, x64_v3.RDX)
+    b.movLoad32Sib(x64_v3.RCX, x64_v3.R14, x64_v3.RDX, 1, 0)
+    b.cmp32Imm(x64_v3.RCX, int(js_cage.SCHEMA_ARRAY))
+    let pOk1 = b.jccRel32(x64_v3.CC_E)
+    b.cmp32Imm(x64_v3.RCX, int(js_cage.SCHEMA_TYPED_ARRAY))
+    append(preBails, b.jccRel32(x64_v3.CC_NE))
+    b.patchRel32(pOk1, b.pos())
+    b.movLoad32Sib(x64_v3.RAX, x64_v3.R14, x64_v3.RDX, 1, 8)
+    b.test32RR(x64_v3.RAX, x64_v3.RAX)
+    append(preBails, b.jccRel32(x64_v3.CC_S))
+}
+
 fn emitSpillAndRestore(
     b: mut &x64_v3.Buf,
     pl: &T2LoopPlan,
@@ -1283,7 +1593,7 @@ fn emitSpillAndRestore(
 ) {
     if preserveRax { b.movRR(x64_v3.RDX, x64_v3.RAX) }
     // 1. Spill register-allocated vregs FIRST.
-    for r in 0..MAX_LOOP_VREGS {
+    for r in 0..pl.numVregs {
         if !pl.isWritten[r] { continue }
         if onlyLiveOut && !pl.isLiveOut[r] { continue }
         let k = pl.vk[r]
@@ -1531,6 +1841,7 @@ pub fn emitTier2Loop(
     vm: &js_vm.Vm,
     f: &js_bc.FunctionHeader,
     pl: &T2LoopPlan,
+    preLoadPropAddr: int,
     hb: mut &x64_v3.Buf,
     cb: mut &x64_v3.Buf
 ): T2EmitOut {
@@ -1543,7 +1854,11 @@ pub fn emitTier2Loop(
     let endPc = pl.loopEnd
     let loopLen = endPc - startPc + 1
     let gOff = int(vm.h.globalOff)
-    let arrFrameBytes = len(pl.arrs) * ARR_SLOT_BYTES
+    var hasPropInv = false
+    for ii in 0..len(pl.invs) { if pl.invs[ii].srcKind == byte(3) { hasPropInv = true } }
+    let arrSlotsBytes = len(pl.arrs) * ARR_SLOT_BYTES
+    let invTmpBytes = if hasPropInv { ((len(pl.invs) * 8) + 15) & (~15) } else { 0 }
+    let arrFrameBytes = arrSlotsBytes + invTmpBytes
     let statSlotAddr = allocT2StatSlot(&f.name, startPc, endPc)
 
     // ---- 1. Tier-2 Preheader (runs ONCE per loop entry!) ----
@@ -1559,6 +1874,8 @@ pub fn emitTier2Loop(
 
     // 1a. Hoist all loop-invariant arrays / TypedArrays into `[rsp + k*32]`
     //     Layout: +0: bufPtr (u64), +8: length (u32), +12: kind (u32), +16: boxedObjVal (u64)
+    //     NOTE: pinned `ar.bufReg` is loaded in step 1b-pin AFTER all helper calls finish so ZERO
+    //     caller-saved registers are live during `emitPreLoadOwnProp` slow fallback calls!
     for k in 0..len(pl.arrs) {
         let ar = &pl.arrs[k]
         let disp = k * ARR_SLOT_BYTES
@@ -1567,8 +1884,10 @@ pub fn emitTier2Loop(
             hb.movLoad64(x64_v3.RAX, x64_v3.RBX, ar.srcVreg * 8)
         } else if ar.srcKind == byte(1) {
             emitPreLoadGlobal(hb, gOff, ar.srcGlobalSlot, mut &preBails)
-        } else {
+        } else if ar.srcKind == byte(2) {
             emitPreLoadUpval(hb, ar.srcA, ar.srcB, ar.srcC, mut &preBails)
+        } else {
+            emitPreLoadOwnProp(hb, vm, f.icBaseOff, ar.srcVreg, ar.srcBx, preLoadPropAddr, mut &preBails)
         }
         hb.movRR(x64_v3.RCX, x64_v3.RAX)
         hb.shrImm(x64_v3.RCX, 48)
@@ -1628,30 +1947,87 @@ pub fn emitTier2Loop(
         while len(preBailCodes) < len(preBails) { append(mut &preBailCodes, 1000 + k * 10 + (len(preBailCodes) - pb0)) }
     }
 
-    // 1b. Hoist all scalar OP_LD_GLOBAL_IC / OP_LD_UPVAL invariants into their assigned GPR/XMM!
-    for ii in 0..len(pl.invs) {
-        let iv = &pl.invs[ii]
-        let pb0 = len(preBails)
-        if iv.srcKind == byte(1) {
-            emitPreLoadGlobal(hb, gOff, iv.srcGlobalSlot, mut &preBails)
-        } else {
-            emitPreLoadUpval(hb, iv.srcA, iv.srcB, iv.srcC, mut &preBails)
+    // 1b. Hoist all scalar OP_LD_GLOBAL_IC / OP_LD_UPVAL / OP_LD_PROP_IC / .length invariants into GPR/XMM!
+    //     When any invariant uses OP_LD_PROP_IC, stage raw values in `[rsp + arrSlotsBytes + ii*8]` first
+    //     so slow helper calls never clobber previously loaded caller-saved GPR/XMM invariants!
+    if hasPropInv {
+        for ii in 0..len(pl.invs) {
+            let iv = &pl.invs[ii]
+            let pb0 = len(preBails)
+            let tmpDisp = arrSlotsBytes + ii * 8
+            if iv.srcKind == byte(4) {
+                emitPreLoadLength(hb, iv.srcA, mut &preBails)
+                hb.movStore32(x64_v3.RSP, tmpDisp, x64_v3.RAX)
+            } else {
+                if iv.srcKind == byte(1) {
+                    emitPreLoadGlobal(hb, gOff, iv.srcGlobalSlot, mut &preBails)
+                } else if iv.srcKind == byte(2) {
+                    emitPreLoadUpval(hb, iv.srcA, iv.srcB, iv.srcC, mut &preBails)
+                } else {
+                    emitPreLoadOwnProp(hb, vm, f.icBaseOff, iv.srcA, iv.srcBx, preLoadPropAddr, mut &preBails)
+                }
+                hb.movStore64(x64_v3.RSP, tmpDisp, x64_v3.RAX)
+            }
+            while len(preBailCodes) < len(preBails) { append(mut &preBailCodes, 2000 + ii * 10 + (len(preBailCodes) - pb0)) }
         }
-        if iv.vk == VK_I32 {
-            hb.movRR(x64_v3.RCX, x64_v3.RAX)
-            hb.xorRR(x64_v3.RCX, x64_v3.R15)
-            hb.shrImm(x64_v3.RCX, 48)
-            append(mut &preBails, hb.jccRel32(x64_v3.CC_NE))
-            hb.mov32RR(iv.physReg, x64_v3.RAX)
-        } else {
-            let pBad = emitUnboxNumToXmmT2(hb, x64_v3.RAX, iv.physReg, x64_v3.RCX)
-            append(mut &preBails, pBad)
+        for ii in 0..len(pl.invs) {
+            let iv = &pl.invs[ii]
+            let pb0 = len(preBails)
+            let tmpDisp = arrSlotsBytes + ii * 8
+            if iv.srcKind == byte(4) {
+                hb.movLoad32(iv.physReg, x64_v3.RSP, tmpDisp)
+            } else {
+                hb.movLoad64(x64_v3.RAX, x64_v3.RSP, tmpDisp)
+                if iv.vk == VK_I32 {
+                    hb.movRR(x64_v3.RCX, x64_v3.RAX)
+                    hb.xorRR(x64_v3.RCX, x64_v3.R15)
+                    hb.shrImm(x64_v3.RCX, 48)
+                    append(mut &preBails, hb.jccRel32(x64_v3.CC_NE))
+                    hb.mov32RR(iv.physReg, x64_v3.RAX)
+                } else {
+                    let pBad = emitUnboxNumToXmmT2(hb, x64_v3.RAX, iv.physReg, x64_v3.RCX)
+                    append(mut &preBails, pBad)
+                }
+            }
+            while len(preBailCodes) < len(preBails) { append(mut &preBailCodes, 2005 + ii * 10 + (len(preBailCodes) - pb0)) }
         }
-        while len(preBailCodes) < len(preBails) { append(mut &preBailCodes, 2000 + ii * 10 + (len(preBailCodes) - pb0)) }
+    } else {
+        for ii in 0..len(pl.invs) {
+            let iv = &pl.invs[ii]
+            let pb0 = len(preBails)
+            if iv.srcKind == byte(4) {
+                emitPreLoadLength(hb, iv.srcA, mut &preBails)
+                hb.mov32RR(iv.physReg, x64_v3.RAX)
+            } else {
+                if iv.srcKind == byte(1) {
+                    emitPreLoadGlobal(hb, gOff, iv.srcGlobalSlot, mut &preBails)
+                } else {
+                    emitPreLoadUpval(hb, iv.srcA, iv.srcB, iv.srcC, mut &preBails)
+                }
+                if iv.vk == VK_I32 {
+                    hb.movRR(x64_v3.RCX, x64_v3.RAX)
+                    hb.xorRR(x64_v3.RCX, x64_v3.R15)
+                    hb.shrImm(x64_v3.RCX, 48)
+                    append(mut &preBails, hb.jccRel32(x64_v3.CC_NE))
+                    hb.mov32RR(iv.physReg, x64_v3.RAX)
+                } else {
+                    let pBad = emitUnboxNumToXmmT2(hb, x64_v3.RAX, iv.physReg, x64_v3.RCX)
+                    append(mut &preBails, pBad)
+                }
+            }
+            while len(preBailCodes) < len(preBails) { append(mut &preBailCodes, 2000 + ii * 10 + (len(preBailCodes) - pb0)) }
+        }
+    }
+
+    // 1b-pin. Load pinned array buffer pointers into spare GPRs now that all preheader calls are done!
+    for k in 0..len(pl.arrs) {
+        if pl.arrs[k].bufReg >= 0 {
+            hb.movLoad64(pl.arrs[k].bufReg, x64_v3.RSP, k * ARR_SLOT_BYTES)
+        }
     }
 
     // 1c. Unbox & load all live-in register-allocated vregs into their assigned GPR/XMM!
-    for r in 0..MAX_LOOP_VREGS {
+    for r in 0..pl.numVregs {
         let k = pl.vk[r]
         let pr = pl.physReg[r]
         if pr < 0 { continue }
@@ -1673,6 +2049,13 @@ pub fn emitTier2Loop(
             append(mut &preBails, pBad)
         }
         while len(preBailCodes) < len(preBails) { append(mut &preBailCodes, 3000 + r) }
+    }
+
+    // 1d. If loop has OP_ST_GLOBAL_IC, guard globalOff != SCHEMA_DICT once in the preheader!
+    if pl.hasGlobalStore {
+        hb.cmpMem32Imm(x64_v3.R14, gOff, int(js_cage.SCHEMA_DICT))
+        append(mut &preBails, hb.jccRel32(x64_v3.CC_E))
+        append(mut &preBailCodes, 4000)
     }
 
     // Emit cold preheader bailout stub (unwinds RSP/R12/RBP and jumps straight to Tier-1 loopStart!)
@@ -1709,24 +2092,27 @@ pub fn emitTier2Loop(
     var t2PcOff = array(loopLen + 1, -1)
     var intJmpPatches: []int = []
     var intJmpTargets: []int = []
+    var coldIntJmpPatches: []int = []
+    var coldIntJmpTargets: []int = []
     var deopts: []DeoptRec = []
     var exits: []ExitRec = []
 
     var ak = AK_NONE
     var skipNext = false
-    var activeAlias = array(MAX_LOOP_VREGS, -1)
+    var activeAlias = array(pl.numVregs, -1)
 
     for pc in startPc..(endPc + 1) {
         let lp = pc - startPc
         t2PcOff[lp] = hb.pos()
         if lp == 0 { emitT2StatInc(hb, statSlotAddr, 8) } // iters++
+        if pl.isWidePrefix[lp] { continue }
         if pl.isIntTarget[lp] {
             ak = if pl.targetNeedsBoxAcc[lp] { AK_BOX } else { AK_NONE }
-            for rr in 0..MAX_LOOP_VREGS { activeAlias[rr] = -1 }
+            for rr in 0..pl.numVregs { activeAlias[rr] = -1 }
         }
         if pl.skipPc[lp] {
             if pl.pcAliasArr[lp] >= 0 {
-                activeAlias[js_bc.regA(f.code[pc])] = pl.pcAliasArr[lp]
+                activeAlias[pl.decA[lp]] = pl.pcAliasArr[lp]
             }
             continue
         }
@@ -1734,11 +2120,12 @@ pub fn emitTier2Loop(
 
         let w = f.code[pc]
         let op = js_bc.opOf(w)
-        let a = js_bc.regA(w)
-        let b = js_bc.regB(w)
-        let c = js_bc.regC(w)
-        let bx = js_bc.immBx(w)
+        let a = pl.decA[lp]
+        let b = pl.decB[lp]
+        let c = pl.decC[lp]
+        let bx = pl.decBx[lp]
         let sbx = js_bc.immSBx(w)
+        let dpc = pl.deoptPc[lp]
 
         // If a non-skipped instruction writes to a vreg that previously held a skipped array alias, clear alias
         if op == js_bc.OP_STAR || op == js_bc.OP_MOV || op == js_bc.OP_INC_R || op == js_bc.OP_DEC_R {
@@ -1794,7 +2181,7 @@ pub fn emitTier2Loop(
             if len(pcDeopts) > 0 {
                 var av: []int = []; var aa: []int = []
                 snapshotAliases(&activeAlias, mut &av, mut &aa)
-                append(mut &deopts, DeoptRec{pc: pc, akAtPc: akBefore, hotJumps: pcDeopts, coldJumps: pcColdDeopts, aliasVregs: av, aliasArrs: aa})
+                append(mut &deopts, DeoptRec{pc: dpc, akAtPc: akBefore, hotJumps: pcDeopts, coldJumps: pcColdDeopts, aliasVregs: av, aliasArrs: aa})
             }
             continue
         }
@@ -1813,16 +2200,16 @@ pub fn emitTier2Loop(
             if len(pcDeopts) > 0 {
                 var av: []int = []; var aa: []int = []
                 snapshotAliases(&activeAlias, mut &av, mut &aa)
-                append(mut &deopts, DeoptRec{pc: pc, akAtPc: akBefore, hotJumps: pcDeopts, coldJumps: pcColdDeopts, aliasVregs: av, aliasArrs: aa})
+                append(mut &deopts, DeoptRec{pc: dpc, akAtPc: akBefore, hotJumps: pcDeopts, coldJumps: pcColdDeopts, aliasVregs: av, aliasArrs: aa})
             }
             continue
         }
         if op == js_bc.OP_LDA_SMI || (op == js_bc.OP_LDA_CONST && js_val.isInt(f.consts[bx])) {
             let imm = if op == js_bc.OP_LDA_SMI { sbx } else { int(js_val.asInt(f.consts[bx])) }
-            if pc + 1 <= endPc && !pl.isIntTarget[lp + 1] && !pl.skipPc[lp + 1] {
+            if pc + 1 <= endPc && !pl.isIntTarget[lp + 1] && !pl.skipPc[lp + 1] && !pl.isWidePrefix[lp + 1] {
                 let w2 = f.code[pc + 1]
                 let op2 = js_bc.opOf(w2)
-                let a2 = js_bc.regA(w2)
+                let a2 = pl.decA[lp + 1]
                 let sbx2 = js_bc.immSBx(w2)
                 if op2 == js_bc.OP_BIT_AND || op2 == js_bc.OP_BIT_OR || op2 == js_bc.OP_BIT_XOR ||
                    op2 == js_bc.OP_SHL_R || op2 == js_bc.OP_SHR_R || op2 == js_bc.OP_USHR_R {
@@ -1841,7 +2228,7 @@ pub fn emitTier2Loop(
                     if len(pcDeopts) > 0 {
                         var av: []int = []; var aa: []int = []
                         snapshotAliases(&activeAlias, mut &av, mut &aa)
-                        append(mut &deopts, DeoptRec{pc: pc, akAtPc: AK_NONE, hotJumps: pcDeopts, coldJumps: pcColdDeopts, aliasVregs: av, aliasArrs: aa})
+                        append(mut &deopts, DeoptRec{pc: dpc, akAtPc: AK_NONE, hotJumps: pcDeopts, coldJumps: pcColdDeopts, aliasVregs: av, aliasArrs: aa})
                     }
                     skipNext = true
                     continue
@@ -1854,7 +2241,7 @@ pub fn emitTier2Loop(
                     if len(pcDeopts) > 0 {
                         var av: []int = []; var aa: []int = []
                         snapshotAliases(&activeAlias, mut &av, mut &aa)
-                        append(mut &deopts, DeoptRec{pc: pc, akAtPc: akBefore, hotJumps: pcDeopts, coldJumps: pcColdDeopts, aliasVregs: av, aliasArrs: aa})
+                        append(mut &deopts, DeoptRec{pc: dpc, akAtPc: akBefore, hotJumps: pcDeopts, coldJumps: pcColdDeopts, aliasVregs: av, aliasArrs: aa})
                     }
                     skipNext = true
                     continue
@@ -1878,7 +2265,7 @@ pub fn emitTier2Loop(
                     if len(pcDeopts) > 0 {
                         var av: []int = []; var aa: []int = []
                         snapshotAliases(&activeAlias, mut &av, mut &aa)
-                        append(mut &deopts, DeoptRec{pc: pc, akAtPc: akBefore, hotJumps: pcDeopts, coldJumps: pcColdDeopts, aliasVregs: av, aliasArrs: aa})
+                        append(mut &deopts, DeoptRec{pc: dpc, akAtPc: akBefore, hotJumps: pcDeopts, coldJumps: pcColdDeopts, aliasVregs: av, aliasArrs: aa})
                     }
                     skipNext = true
                     continue
@@ -1898,7 +2285,7 @@ pub fn emitTier2Loop(
                     if len(pcDeopts) > 0 {
                         var av: []int = []; var aa: []int = []
                         snapshotAliases(&activeAlias, mut &av, mut &aa)
-                        append(mut &deopts, DeoptRec{pc: pc, akAtPc: akBefore, hotJumps: pcDeopts, coldJumps: pcColdDeopts, aliasVregs: av, aliasArrs: aa})
+                        append(mut &deopts, DeoptRec{pc: dpc, akAtPc: akBefore, hotJumps: pcDeopts, coldJumps: pcColdDeopts, aliasVregs: av, aliasArrs: aa})
                     }
                     skipNext = true
                     continue
@@ -1925,7 +2312,8 @@ pub fn emitTier2Loop(
             ak = AK_BOX
             continue
         }
-        if op == js_bc.OP_LD_UPVAL || op == js_bc.OP_LD_GLOBAL_IC {
+        if op == js_bc.OP_LD_UPVAL || op == js_bc.OP_LD_GLOBAL_IC ||
+           op == js_bc.OP_LD_PROP_IC || op == js_bc.OP_LD_THIS_PROP_IC {
             if pl.pcArrLoadIdx[lp] >= 0 {
                 let ai = pl.pcArrLoadIdx[lp]
                 hb.movLoad64(x64_v3.RAX, x64_v3.RSP, ai * ARR_SLOT_BYTES + 16)
@@ -1941,6 +2329,45 @@ pub fn emitTier2Loop(
                 hb.movsdRR(0, iv.physReg)
                 ak = AK_F64
             }
+            continue
+        }
+        if op == js_bc.OP_ST_GLOBAL_IC {
+            let gSlot = pl.pcStGlobalSlot[lp]
+            if ak == AK_I32 {
+                hb.mov32RR(x64_v3.RCX, x64_v3.RAX)
+                hb.orRR(x64_v3.RCX, x64_v3.R15)
+            } else if ak == AK_F64 {
+                emitBoxXmmToRegT2(hb, x64_v3.RCX, 0)
+            } else if ak == AK_NONE {
+                hb.movImm64(x64_v3.RCX, js_val.JS_UNDEF)
+            } else {
+                hb.movRR(x64_v3.R11, x64_v3.RAX)
+                hb.shrImm(x64_v3.R11, 48)
+                hb.cmp32Imm(x64_v3.R11, int(js_val.TAG16_OBJ))
+                append(mut &pcDeopts, hb.jccRel32(x64_v3.CC_E))
+                hb.cmp32Imm(x64_v3.R11, int(js_val.TAG16_HSTR))
+                append(mut &pcDeopts, hb.jccRel32(x64_v3.CC_E))
+                hb.movRR(x64_v3.RCX, x64_v3.RAX)
+            }
+            if gSlot < 7 {
+                hb.movStore64(x64_v3.R14, gOff + 8 + gSlot * 8, x64_v3.RCX)
+            } else {
+                hb.movLoad32(x64_v3.RDX, x64_v3.R14, gOff + 4)
+                hb.andImm(x64_v3.RDX, -8)
+                hb.test32RR(x64_v3.RDX, x64_v3.RDX)
+                append(mut &pcDeopts, hb.jccRel32(x64_v3.CC_E))
+                hb.movStore64Sib(x64_v3.R14, x64_v3.RDX, 1, 8 + (gSlot - 7) * 8, x64_v3.RCX)
+            }
+            if len(pcDeopts) > 0 {
+                var av: []int = []; var aa: []int = []
+                snapshotAliases(&activeAlias, mut &av, mut &aa)
+                append(mut &deopts, DeoptRec{pc: dpc, akAtPc: akBefore, hotJumps: pcDeopts, coldJumps: pcColdDeopts, aliasVregs: av, aliasArrs: aa})
+            }
+            continue
+        }
+        if op == js_bc.OP_RET {
+            recordExit(mut &exits, dpc, ak, hb.jmpRel32(), &activeAlias)
+            ak = AK_NONE
             continue
         }
 
@@ -1972,7 +2399,7 @@ pub fn emitTier2Loop(
             if len(pcDeopts) > 0 {
                 var av: []int = []; var aa: []int = []
                 snapshotAliases(&activeAlias, mut &av, mut &aa)
-                append(mut &deopts, DeoptRec{pc: pc, akAtPc: akBefore, hotJumps: pcDeopts, coldJumps: pcColdDeopts, aliasVregs: av, aliasArrs: aa})
+                append(mut &deopts, DeoptRec{pc: dpc, akAtPc: akBefore, hotJumps: pcDeopts, coldJumps: pcColdDeopts, aliasVregs: av, aliasArrs: aa})
             }
             continue
         }
@@ -2007,7 +2434,7 @@ pub fn emitTier2Loop(
             if len(pcDeopts) > 0 {
                 var av: []int = []; var aa: []int = []
                 snapshotAliases(&activeAlias, mut &av, mut &aa)
-                append(mut &deopts, DeoptRec{pc: pc, akAtPc: akBefore, hotJumps: pcDeopts, coldJumps: pcColdDeopts, aliasVregs: av, aliasArrs: aa})
+                append(mut &deopts, DeoptRec{pc: dpc, akAtPc: akBefore, hotJumps: pcDeopts, coldJumps: pcColdDeopts, aliasVregs: av, aliasArrs: aa})
             }
             continue
         }
@@ -2031,7 +2458,7 @@ pub fn emitTier2Loop(
             if len(pcDeopts) > 0 {
                 var av: []int = []; var aa: []int = []
                 snapshotAliases(&activeAlias, mut &av, mut &aa)
-                append(mut &deopts, DeoptRec{pc: pc, akAtPc: akBefore, hotJumps: pcDeopts, coldJumps: pcColdDeopts, aliasVregs: av, aliasArrs: aa})
+                append(mut &deopts, DeoptRec{pc: dpc, akAtPc: akBefore, hotJumps: pcDeopts, coldJumps: pcColdDeopts, aliasVregs: av, aliasArrs: aa})
             }
             continue
         }
@@ -2085,7 +2512,27 @@ pub fn emitTier2Loop(
             if len(pcDeopts) > 0 {
                 var av: []int = []; var aa: []int = []
                 snapshotAliases(&activeAlias, mut &av, mut &aa)
-                append(mut &deopts, DeoptRec{pc: pc, akAtPc: akBefore, hotJumps: pcDeopts, coldJumps: pcColdDeopts, aliasVregs: av, aliasArrs: aa})
+                append(mut &deopts, DeoptRec{pc: dpc, akAtPc: akBefore, hotJumps: pcDeopts, coldJumps: pcColdDeopts, aliasVregs: av, aliasArrs: aa})
+            }
+            continue
+        }
+        if op == js_bc.OP_MOD_R {
+            emitAccToI32(hb, ak, mut &pcDeopts) // RHS in EAX (RAX untouched on deopt)
+            hb.cmp32Imm(x64_v3.RAX, 0)
+            append(mut &pcDeopts, hb.jccRel32(x64_v3.CC_LE)) // deopt on rhs <= 0
+            emitLoadVregI32(hb, pl, a, x64_v3.R11, mut &pcDeopts) // LHS in R11
+            hb.test32RR(x64_v3.R11, x64_v3.R11)
+            append(mut &pcDeopts, hb.jccRel32(x64_v3.CC_S)) // deopt on lhs < 0 (avoids -0 / sign quirks)
+            hb.mov32RR(x64_v3.RCX, x64_v3.RAX) // divisor
+            hb.mov32RR(x64_v3.RAX, x64_v3.R11) // dividend
+            hb.xor32RR(x64_v3.RDX, x64_v3.RDX)
+            hb.idiv32(x64_v3.RCX)
+            hb.mov32RR(x64_v3.RAX, x64_v3.RDX) // remainder
+            ak = AK_I32
+            if len(pcDeopts) > 0 {
+                var av: []int = []; var aa: []int = []
+                snapshotAliases(&activeAlias, mut &av, mut &aa)
+                append(mut &deopts, DeoptRec{pc: dpc, akAtPc: akBefore, hotJumps: pcDeopts, coldJumps: pcColdDeopts, aliasVregs: av, aliasArrs: aa})
             }
             continue
         }
@@ -2108,7 +2555,7 @@ pub fn emitTier2Loop(
             if len(pcDeopts) > 0 {
                 var av: []int = []; var aa: []int = []
                 snapshotAliases(&activeAlias, mut &av, mut &aa)
-                append(mut &deopts, DeoptRec{pc: pc, akAtPc: akBefore, hotJumps: pcDeopts, coldJumps: pcColdDeopts, aliasVregs: av, aliasArrs: aa})
+                append(mut &deopts, DeoptRec{pc: dpc, akAtPc: akBefore, hotJumps: pcDeopts, coldJumps: pcColdDeopts, aliasVregs: av, aliasArrs: aa})
             }
             continue
         }
@@ -2123,7 +2570,7 @@ pub fn emitTier2Loop(
             if len(pcDeopts) > 0 {
                 var av: []int = []; var aa: []int = []
                 snapshotAliases(&activeAlias, mut &av, mut &aa)
-                append(mut &deopts, DeoptRec{pc: pc, akAtPc: akBefore, hotJumps: pcDeopts, coldJumps: pcColdDeopts, aliasVregs: av, aliasArrs: aa})
+                append(mut &deopts, DeoptRec{pc: dpc, akAtPc: akBefore, hotJumps: pcDeopts, coldJumps: pcColdDeopts, aliasVregs: av, aliasArrs: aa})
             }
             continue
         }
@@ -2135,7 +2582,7 @@ pub fn emitTier2Loop(
             if len(pcDeopts) > 0 {
                 var av: []int = []; var aa: []int = []
                 snapshotAliases(&activeAlias, mut &av, mut &aa)
-                append(mut &deopts, DeoptRec{pc: pc, akAtPc: akBefore, hotJumps: pcDeopts, coldJumps: pcColdDeopts, aliasVregs: av, aliasArrs: aa})
+                append(mut &deopts, DeoptRec{pc: dpc, akAtPc: akBefore, hotJumps: pcDeopts, coldJumps: pcColdDeopts, aliasVregs: av, aliasArrs: aa})
             }
             continue
         }
@@ -2155,7 +2602,7 @@ pub fn emitTier2Loop(
             if len(pcDeopts) > 0 {
                 var av: []int = []; var aa: []int = []
                 snapshotAliases(&activeAlias, mut &av, mut &aa)
-                append(mut &deopts, DeoptRec{pc: pc, akAtPc: akBefore, hotJumps: pcDeopts, coldJumps: pcColdDeopts, aliasVregs: av, aliasArrs: aa})
+                append(mut &deopts, DeoptRec{pc: dpc, akAtPc: akBefore, hotJumps: pcDeopts, coldJumps: pcColdDeopts, aliasVregs: av, aliasArrs: aa})
             }
             continue
         }
@@ -2165,39 +2612,40 @@ pub fn emitTier2Loop(
             let ai = pl.pcArrIdx[lp]
             let ar = &pl.arrs[ai]
             let disp = ai * ARR_SLOT_BYTES
+            let baseReg = if ar.bufReg >= 0 { ar.bufReg } else { x64_v3.RDX }
             emitAccToI32(hb, ak, mut &pcDeopts) // idx in RAX
             hb.mov32RR(x64_v3.RCX, x64_v3.RAX)  // idx in RCX (zero-extended 64-bit!)
             hb.movLoad32(x64_v3.RDX, x64_v3.RSP, disp + 8) // hoisted length
             hb.cmp32RR(x64_v3.RCX, x64_v3.RDX)
             append(mut &pcDeopts, hb.jccRel32(x64_v3.CC_AE))
-            hb.movLoad64(x64_v3.RDX, x64_v3.RSP, disp) // hoisted bufPtr / dataPtr
+            if ar.bufReg < 0 { hb.movLoad64(x64_v3.RDX, x64_v3.RSP, disp) } // hoisted bufPtr / dataPtr
 
             if ar.knownTaKind >= 0 {
                 let k = ar.knownTaKind
                 if k == 5 {
-                    hb.movLoad32Sib(x64_v3.RAX, x64_v3.RDX, x64_v3.RCX, 4, 0)
+                    hb.movLoad32Sib(x64_v3.RAX, baseReg, x64_v3.RCX, 4, 0)
                     ak = AK_I32
                 } else if k == 7 {
-                    hb.movssLoadSib(0, x64_v3.RDX, x64_v3.RCX, 4, 0)
+                    hb.movssLoadSib(0, baseReg, x64_v3.RCX, 4, 0)
                     hb.cvtss2sd(0, 0)
                     ak = AK_F64
                 } else if k == 8 {
-                    hb.movsdLoadSib(0, x64_v3.RDX, x64_v3.RCX, 8, 0)
+                    hb.movsdLoadSib(0, baseReg, x64_v3.RCX, 8, 0)
                     ak = AK_F64
                 } else if k == 1 || k == 2 {
-                    hb.movzx8Sib(x64_v3.RAX, x64_v3.RDX, x64_v3.RCX, 1, 0)
+                    hb.movzx8Sib(x64_v3.RAX, baseReg, x64_v3.RCX, 1, 0)
                     ak = AK_I32
                 } else if k == 0 {
-                    hb.movsx8Sib(x64_v3.RAX, x64_v3.RDX, x64_v3.RCX, 1, 0)
+                    hb.movsx8Sib(x64_v3.RAX, baseReg, x64_v3.RCX, 1, 0)
                     ak = AK_I32
                 } else if k == 4 {
-                    hb.movzx16Sib(x64_v3.RAX, x64_v3.RDX, x64_v3.RCX, 2, 0)
+                    hb.movzx16Sib(x64_v3.RAX, baseReg, x64_v3.RCX, 2, 0)
                     ak = AK_I32
                 } else if k == 3 {
-                    hb.movsx16Sib(x64_v3.RAX, x64_v3.RDX, x64_v3.RCX, 2, 0)
+                    hb.movsx16Sib(x64_v3.RAX, baseReg, x64_v3.RCX, 2, 0)
                     ak = AK_I32
                 } else {
-                    hb.movLoad32Sib(x64_v3.R11, x64_v3.RDX, x64_v3.RCX, 4, 0)
+                    hb.movLoad32Sib(x64_v3.R11, baseReg, x64_v3.RCX, 4, 0)
                     hb.test32RR(x64_v3.R11, x64_v3.R11)
                     append(mut &pcDeopts, hb.jccRel32(x64_v3.CC_S))
                     hb.mov32RR(x64_v3.RAX, x64_v3.R11)
@@ -2207,7 +2655,7 @@ pub fn emitTier2Loop(
                 hb.movLoad32(x64_v3.R11, x64_v3.RSP, disp + 12)
                 hb.cmp32Imm(x64_v3.R11, KIND_DENSE_ARR)
                 let pNotDense = hb.jccRel32(x64_v3.CC_NE)
-                hb.movLoad64Sib(x64_v3.RDX, x64_v3.RDX, x64_v3.RCX, 8, 0)
+                hb.movLoad64Sib(x64_v3.RDX, baseReg, x64_v3.RCX, 8, 0)
                 if ar.isFloatArr {
                     hb.movRR(x64_v3.R11, x64_v3.RDX)
                     hb.shrImm(x64_v3.R11, 48)
@@ -2229,26 +2677,24 @@ pub fn emitTier2Loop(
                     append(mut &coldLinks, T2ColdLink{hotPatchAt: pNotDense, coldTarget: taCold})
                     cb.cmp32Imm(x64_v3.R11, 8)
                     let pNF64 = cb.jccRel32(x64_v3.CC_NE)
-                    cb.movsdLoadSib(0, x64_v3.RDX, x64_v3.RCX, 8, 0)
+                    cb.movsdLoadSib(0, baseReg, x64_v3.RCX, 8, 0)
                     append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeF})
                     cb.patchRel32(pNF64, cb.pos())
                     cb.cmp32Imm(x64_v3.R11, 7)
                     let pNF32 = cb.jccRel32(x64_v3.CC_NE)
-                    cb.movssLoadSib(0, x64_v3.RDX, x64_v3.RCX, 4, 0)
+                    cb.movssLoadSib(0, baseReg, x64_v3.RCX, 4, 0)
                     cb.cvtss2sd(0, 0)
                     append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeF})
                     cb.patchRel32(pNF32, cb.pos())
                     cb.cmp32Imm(x64_v3.R11, 5)
                     let pNI32 = cb.jccRel32(x64_v3.CC_NE)
-                    cb.movLoad32Sib(x64_v3.RDX, x64_v3.RDX, x64_v3.RCX, 4, 0)
+                    cb.movLoad32Sib(x64_v3.RDX, baseReg, x64_v3.RCX, 4, 0)
                     cb.cvtsi2sdXmmR32(0, x64_v3.RDX)
                     append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeF})
                     cb.patchRel32(pNI32, cb.pos())
                     append(mut &pcColdDeopts, cb.jmpRel32())
                     ak = AK_F64
-                } else if pc + 1 <= endPc && !pl.isIntTarget[lp + 1] && js_bc.opOf(f.code[pc + 1]) == js_bc.OP_ST_ELEM {
-                    // Pure array-to-array element copy (`x[i] = x0[j]`): pass raw 64-bit primitive JsVal
-                    // (both TAG_INT and f64!) with zero boxing/unboxing and zero deopts!
+                } else if pc + 1 <= endPc && !pl.isIntTarget[lp + 1] && !pl.isWidePrefix[lp + 1] && js_bc.opOf(f.code[pc + 1]) == js_bc.OP_ST_ELEM {
                     hb.movRR(x64_v3.R11, x64_v3.RDX)
                     hb.shrImm(x64_v3.R11, 48)
                     hb.cmp32Imm(x64_v3.R11, int(js_val.TAG16_OBJ))
@@ -2272,29 +2718,37 @@ pub fn emitTier2Loop(
                     append(mut &coldLinks, T2ColdLink{hotPatchAt: pNotDense, coldTarget: taCold})
                     cb.cmp32Imm(x64_v3.R11, 5)
                     let pNI32 = cb.jccRel32(x64_v3.CC_NE)
-                    cb.movLoad32Sib(x64_v3.RAX, x64_v3.RDX, x64_v3.RCX, 4, 0)
+                    cb.movLoad32Sib(x64_v3.RAX, baseReg, x64_v3.RCX, 4, 0)
                     append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeI})
                     cb.patchRel32(pNI32, cb.pos())
                     cb.cmp32Imm(x64_v3.R11, 1)
                     let pNU8 = cb.jccRel32(x64_v3.CC_NE)
-                    cb.movzx8Sib(x64_v3.RAX, x64_v3.RDX, x64_v3.RCX, 1, 0)
+                    cb.movzx8Sib(x64_v3.RAX, baseReg, x64_v3.RCX, 1, 0)
                     append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeI})
                     cb.patchRel32(pNU8, cb.pos())
                     cb.cmp32Imm(x64_v3.R11, 0)
                     let pNI8 = cb.jccRel32(x64_v3.CC_NE)
-                    cb.movsx8Sib(x64_v3.RAX, x64_v3.RDX, x64_v3.RCX, 1, 0)
+                    cb.movsx8Sib(x64_v3.RAX, baseReg, x64_v3.RCX, 1, 0)
                     append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeI})
                     cb.patchRel32(pNI8, cb.pos())
                     cb.cmp32Imm(x64_v3.R11, 4)
                     let pNU16 = cb.jccRel32(x64_v3.CC_NE)
-                    cb.movzx16Sib(x64_v3.RAX, x64_v3.RDX, x64_v3.RCX, 2, 0)
+                    cb.movzx16Sib(x64_v3.RAX, baseReg, x64_v3.RCX, 2, 0)
                     append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeI})
                     cb.patchRel32(pNU16, cb.pos())
                     cb.cmp32Imm(x64_v3.R11, 3)
                     let pNI16 = cb.jccRel32(x64_v3.CC_NE)
-                    cb.movsx16Sib(x64_v3.RAX, x64_v3.RDX, x64_v3.RCX, 2, 0)
+                    cb.movsx16Sib(x64_v3.RAX, baseReg, x64_v3.RCX, 2, 0)
                     append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeI})
                     cb.patchRel32(pNI16, cb.pos())
+                    cb.cmp32Imm(x64_v3.R11, 6)
+                    let pNU32 = cb.jccRel32(x64_v3.CC_NE)
+                    cb.movLoad32Sib(x64_v3.R11, baseReg, x64_v3.RCX, 4, 0)
+                    cb.test32RR(x64_v3.R11, x64_v3.R11)
+                    append(mut &pcColdDeopts, cb.jccRel32(x64_v3.CC_S))
+                    cb.mov32RR(x64_v3.RAX, x64_v3.R11)
+                    append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeI})
+                    cb.patchRel32(pNU32, cb.pos())
                     append(mut &pcColdDeopts, cb.jmpRel32())
                     ak = AK_I32
                 }
@@ -2302,7 +2756,7 @@ pub fn emitTier2Loop(
             if len(pcDeopts) > 0 || len(pcColdDeopts) > 0 {
                 var av: []int = []; var aa: []int = []
                 snapshotAliases(&activeAlias, mut &av, mut &aa)
-                append(mut &deopts, DeoptRec{pc: pc, akAtPc: akBefore, hotJumps: pcDeopts, coldJumps: pcColdDeopts, aliasVregs: av, aliasArrs: aa})
+                append(mut &deopts, DeoptRec{pc: dpc, akAtPc: akBefore, hotJumps: pcDeopts, coldJumps: pcColdDeopts, aliasVregs: av, aliasArrs: aa})
             }
             continue
         }
@@ -2310,10 +2764,10 @@ pub fn emitTier2Loop(
             let ai = pl.pcArrIdx[lp]
             let ar = &pl.arrs[ai]
             let disp = ai * ARR_SLOT_BYTES
+            let baseReg = if ar.bufReg >= 0 { ar.bufReg } else { x64_v3.RDX }
 
             if ar.knownTaKind >= 0 {
                 let k = ar.knownTaKind
-                // Convert ACC FIRST (emitAccToF64 / emitAccToI32 use RCX as scratch — MUST run before loading idx into RCX!)
                 if k == 7 || k == 8 {
                     emitAccToF64(hb, ak, mut &pcDeopts)
                 } else {
@@ -2323,19 +2777,19 @@ pub fn emitTier2Loop(
                 hb.movLoad32(x64_v3.RDX, x64_v3.RSP, disp + 8) // hoisted length
                 hb.cmp32RR(x64_v3.RCX, x64_v3.RDX)
                 append(mut &pcDeopts, hb.jccRel32(x64_v3.CC_AE))
-                hb.movLoad64(x64_v3.RDX, x64_v3.RSP, disp) // hoisted bufPtr / dataPtr
+                if ar.bufReg < 0 { hb.movLoad64(x64_v3.RDX, x64_v3.RSP, disp) }
                 if k == 7 || k == 8 {
                     if k == 7 {
                         hb.cvtsd2ss(1, 0)
-                        hb.movssStoreSib(x64_v3.RDX, x64_v3.RCX, 4, 0, 1)
+                        hb.movssStoreSib(baseReg, x64_v3.RCX, 4, 0, 1)
                     } else {
-                        hb.movsdStoreSib(x64_v3.RDX, x64_v3.RCX, 8, 0, 0)
+                        hb.movsdStoreSib(baseReg, x64_v3.RCX, 8, 0, 0)
                     }
                     ak = AK_F64
                 } else {
-                    if k == 5 || k == 6 { hb.movStore32Sib(x64_v3.RDX, x64_v3.RCX, 4, 0, x64_v3.RAX) }
-                    else if k == 0 || k == 1 { hb.movStore8Sib(x64_v3.RDX, x64_v3.RCX, 1, 0, x64_v3.RAX) }
-                    else { hb.movStore16Sib(x64_v3.RDX, x64_v3.RCX, 2, 0, x64_v3.RAX) }
+                    if k == 5 || k == 6 { hb.movStore32Sib(baseReg, x64_v3.RCX, 4, 0, x64_v3.RAX) }
+                    else if k == 0 || k == 1 { hb.movStore8Sib(baseReg, x64_v3.RCX, 1, 0, x64_v3.RAX) }
+                    else { hb.movStore16Sib(baseReg, x64_v3.RCX, 2, 0, x64_v3.RAX) }
                     ak = AK_I32
                 }
             } else {
@@ -2343,67 +2797,70 @@ pub fn emitTier2Loop(
                 hb.movLoad32(x64_v3.RDX, x64_v3.RSP, disp + 8) // hoisted length
                 hb.cmp32RR(x64_v3.RCX, x64_v3.RDX)
                 append(mut &pcDeopts, hb.jccRel32(x64_v3.CC_AE))
-                hb.movLoad64(x64_v3.RDX, x64_v3.RSP, disp) // hoisted bufPtr / dataPtr
+                if ar.bufReg < 0 { hb.movLoad64(x64_v3.RDX, x64_v3.RSP, disp) }
                 hb.movLoad32(x64_v3.R11, x64_v3.RSP, disp + 12)
                 hb.cmp32Imm(x64_v3.R11, KIND_DENSE_ARR)
                 let pNotDense = hb.jccRel32(x64_v3.CC_NE)
                 if ak == AK_I32 {
                     hb.mov32RR(x64_v3.R11, x64_v3.RAX)
                     hb.orRR(x64_v3.R11, x64_v3.R15)
-                    hb.movStore64Sib(x64_v3.RDX, x64_v3.RCX, 8, 0, x64_v3.R11)
+                    hb.movStore64Sib(baseReg, x64_v3.RCX, 8, 0, x64_v3.R11)
                     let resumeS = hb.pos()
                     let taCold = cb.pos()
                     append(mut &coldLinks, T2ColdLink{hotPatchAt: pNotDense, coldTarget: taCold})
                     cb.cmp32Imm(x64_v3.R11, 5)
+                    let pIsI32 = cb.jccRel32(x64_v3.CC_E)
+                    cb.cmp32Imm(x64_v3.R11, 6)
                     let pNI32 = cb.jccRel32(x64_v3.CC_NE)
-                    cb.movStore32Sib(x64_v3.RDX, x64_v3.RCX, 4, 0, x64_v3.RAX)
+                    cb.patchRel32(pIsI32, cb.pos())
+                    cb.movStore32Sib(baseReg, x64_v3.RCX, 4, 0, x64_v3.RAX)
                     append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeS})
                     cb.patchRel32(pNI32, cb.pos())
                     cb.cmp32Imm(x64_v3.R11, 1)
                     let pGt1 = cb.jccRel32(x64_v3.CC_A)
-                    cb.movStore8Sib(x64_v3.RDX, x64_v3.RCX, 1, 0, x64_v3.RAX)
+                    cb.movStore8Sib(baseReg, x64_v3.RCX, 1, 0, x64_v3.RAX)
                     append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeS})
                     cb.patchRel32(pGt1, cb.pos())
                     cb.cmp32Imm(x64_v3.R11, 4)
                     let pGt4 = cb.jccRel32(x64_v3.CC_A)
-                    cb.movStore16Sib(x64_v3.RDX, x64_v3.RCX, 2, 0, x64_v3.RAX)
+                    cb.movStore16Sib(baseReg, x64_v3.RCX, 2, 0, x64_v3.RAX)
                     append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeS})
                     cb.patchRel32(pGt4, cb.pos())
                     cb.cmp32Imm(x64_v3.R11, 8)
                     let pNF64 = cb.jccRel32(x64_v3.CC_NE)
                     cb.cvtsi2sdXmmR32(1, x64_v3.RAX)
-                    cb.movsdStoreSib(x64_v3.RDX, x64_v3.RCX, 8, 0, 1)
+                    cb.movsdStoreSib(baseReg, x64_v3.RCX, 8, 0, 1)
                     append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeS})
                     cb.patchRel32(pNF64, cb.pos())
                     cb.cmp32Imm(x64_v3.R11, 7)
                     let pNF32 = cb.jccRel32(x64_v3.CC_NE)
                     cb.cvtsi2sdXmmR32(1, x64_v3.RAX)
                     cb.cvtsd2ss(1, 1)
-                    cb.movssStoreSib(x64_v3.RDX, x64_v3.RCX, 4, 0, 1)
+                    cb.movssStoreSib(baseReg, x64_v3.RCX, 4, 0, 1)
                     append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeS})
                     cb.patchRel32(pNF32, cb.pos())
                     append(mut &pcColdDeopts, cb.jmpRel32())
                 } else if ak == AK_F64 {
                     hb.ucomisd(0, 0)
                     let pNan = hb.jccRel32(x64_v3.CC_P)
-                    hb.movsdStoreSib(x64_v3.RDX, x64_v3.RCX, 8, 0, 0)
+                    hb.movsdStoreSib(baseReg, x64_v3.RCX, 8, 0, 0)
                     let resumeS = hb.pos()
                     let coldNan = cb.pos()
                     append(mut &coldLinks, T2ColdLink{hotPatchAt: pNan, coldTarget: coldNan})
                     cb.movImm64(x64_v3.R11, js_val.JS_NAN)
-                    cb.movStore64Sib(x64_v3.RDX, x64_v3.RCX, 8, 0, x64_v3.R11)
+                    cb.movStore64Sib(baseReg, x64_v3.RCX, 8, 0, x64_v3.R11)
                     append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeS})
                     let taCold = cb.pos()
                     append(mut &coldLinks, T2ColdLink{hotPatchAt: pNotDense, coldTarget: taCold})
                     cb.cmp32Imm(x64_v3.R11, 8)
                     let pNF64 = cb.jccRel32(x64_v3.CC_NE)
-                    cb.movsdStoreSib(x64_v3.RDX, x64_v3.RCX, 8, 0, 0)
+                    cb.movsdStoreSib(baseReg, x64_v3.RCX, 8, 0, 0)
                     append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeS})
                     cb.patchRel32(pNF64, cb.pos())
                     cb.cmp32Imm(x64_v3.R11, 7)
                     let pNF32 = cb.jccRel32(x64_v3.CC_NE)
                     cb.cvtsd2ss(1, 0)
-                    cb.movssStoreSib(x64_v3.RDX, x64_v3.RCX, 4, 0, 1)
+                    cb.movssStoreSib(baseReg, x64_v3.RCX, 4, 0, 1)
                     append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeS})
                     cb.patchRel32(pNF32, cb.pos())
                     append(mut &pcColdDeopts, cb.jmpRel32())
@@ -2414,14 +2871,55 @@ pub fn emitTier2Loop(
                     append(mut &pcDeopts, hb.jccRel32(x64_v3.CC_E))
                     hb.cmp32Imm(x64_v3.R11, int(js_val.TAG16_HSTR))
                     append(mut &pcDeopts, hb.jccRel32(x64_v3.CC_E))
-                    hb.movStore64Sib(x64_v3.RDX, x64_v3.RCX, 8, 0, x64_v3.RAX)
-                    append(mut &pcDeopts, pNotDense)
+                    hb.movStore64Sib(baseReg, x64_v3.RCX, 8, 0, x64_v3.RAX)
+                    let resumeSB = hb.pos()
+                    // Cold TypedArray store for AK_BOX (e.g. zlib/Gameboy upval TypedArrays!)
+                    let taColdB = cb.pos()
+                    append(mut &coldLinks, T2ColdLink{hotPatchAt: pNotDense, coldTarget: taColdB})
+                    // Verify TAG_INT on RAX (preserve R11 = kind, RCX = idx, baseReg = bufPtr!)
+                    cb.movRR(x64_v3.R11, x64_v3.RAX)
+                    cb.xorRR(x64_v3.R11, x64_v3.R15)
+                    cb.shrImm(x64_v3.R11, 48)
+                    append(mut &pcColdDeopts, cb.jccRel32(x64_v3.CC_NE))
+                    cb.movLoad32(x64_v3.R11, x64_v3.RSP, disp + 12)
+                    cb.cmp32Imm(x64_v3.R11, 5)
+                    let pBIsI32 = cb.jccRel32(x64_v3.CC_E)
+                    cb.cmp32Imm(x64_v3.R11, 6)
+                    let pBNI32 = cb.jccRel32(x64_v3.CC_NE)
+                    cb.patchRel32(pBIsI32, cb.pos())
+                    cb.movStore32Sib(baseReg, x64_v3.RCX, 4, 0, x64_v3.RAX)
+                    append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeSB})
+                    cb.patchRel32(pBNI32, cb.pos())
+                    cb.cmp32Imm(x64_v3.R11, 1)
+                    let pBGt1 = cb.jccRel32(x64_v3.CC_A)
+                    cb.movStore8Sib(baseReg, x64_v3.RCX, 1, 0, x64_v3.RAX)
+                    append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeSB})
+                    cb.patchRel32(pBGt1, cb.pos())
+                    cb.cmp32Imm(x64_v3.R11, 4)
+                    let pBGt4 = cb.jccRel32(x64_v3.CC_A)
+                    cb.movStore16Sib(baseReg, x64_v3.RCX, 2, 0, x64_v3.RAX)
+                    append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeSB})
+                    cb.patchRel32(pBGt4, cb.pos())
+                    cb.cmp32Imm(x64_v3.R11, 8)
+                    let pBNF64 = cb.jccRel32(x64_v3.CC_NE)
+                    cb.cvtsi2sdXmmR32(1, x64_v3.RAX)
+                    cb.movsdStoreSib(baseReg, x64_v3.RCX, 8, 0, 1)
+                    append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeSB})
+                    cb.patchRel32(pBNF64, cb.pos())
+                    cb.cmp32Imm(x64_v3.R11, 7)
+                    let pBNF32 = cb.jccRel32(x64_v3.CC_NE)
+                    cb.cvtsi2sdXmmR32(1, x64_v3.RAX)
+                    cb.cvtsd2ss(1, 1)
+                    cb.movssStoreSib(baseReg, x64_v3.RCX, 4, 0, 1)
+                    append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeSB})
+                    cb.patchRel32(pBNF32, cb.pos())
+                    append(mut &pcColdDeopts, cb.jmpRel32())
                 }
             }
             if len(pcDeopts) > 0 || len(pcColdDeopts) > 0 {
                 var av: []int = []; var aa: []int = []
                 snapshotAliases(&activeAlias, mut &av, mut &aa)
-                append(mut &deopts, DeoptRec{pc: pc, akAtPc: akBefore, hotJumps: pcDeopts, coldJumps: pcColdDeopts, aliasVregs: av, aliasArrs: aa})
+                append(mut &deopts, DeoptRec{pc: dpc, akAtPc: akBefore, hotJumps: pcDeopts, coldJumps: pcColdDeopts, aliasVregs: av, aliasArrs: aa})
             }
             continue
         }
@@ -2457,7 +2955,7 @@ pub fn emitTier2Loop(
             if len(pcDeopts) > 0 {
                 var av: []int = []; var aa: []int = []
                 snapshotAliases(&activeAlias, mut &av, mut &aa)
-                append(mut &deopts, DeoptRec{pc: pc, akAtPc: akBefore, hotJumps: pcDeopts, coldJumps: pcColdDeopts, aliasVregs: av, aliasArrs: aa})
+                append(mut &deopts, DeoptRec{pc: dpc, akAtPc: akBefore, hotJumps: pcDeopts, coldJumps: pcColdDeopts, aliasVregs: av, aliasArrs: aa})
             }
             continue
         }
@@ -2490,7 +2988,7 @@ pub fn emitTier2Loop(
             if len(pcDeopts) > 0 {
                 var av: []int = []; var aa: []int = []
                 snapshotAliases(&activeAlias, mut &av, mut &aa)
-                append(mut &deopts, DeoptRec{pc: pc, akAtPc: akBefore, hotJumps: pcDeopts, coldJumps: pcColdDeopts, aliasVregs: av, aliasArrs: aa})
+                append(mut &deopts, DeoptRec{pc: dpc, akAtPc: akBefore, hotJumps: pcDeopts, coldJumps: pcColdDeopts, aliasVregs: av, aliasArrs: aa})
             }
             continue
         }
@@ -2522,7 +3020,7 @@ pub fn emitTier2Loop(
             if len(pcDeopts) > 0 {
                 var av: []int = []; var aa: []int = []
                 snapshotAliases(&activeAlias, mut &av, mut &aa)
-                append(mut &deopts, DeoptRec{pc: pc, akAtPc: akBefore, hotJumps: pcDeopts, coldJumps: pcColdDeopts, aliasVregs: av, aliasArrs: aa})
+                append(mut &deopts, DeoptRec{pc: dpc, akAtPc: akBefore, hotJumps: pcDeopts, coldJumps: pcColdDeopts, aliasVregs: av, aliasArrs: aa})
             }
             continue
         }
@@ -2562,8 +3060,10 @@ pub fn emitTier2Loop(
                 hb.movImm64(x64_v3.RCX, js_val.JS_TRUE)
                 hb.cmpRR(x64_v3.RAX, x64_v3.RCX)
                 let pT = hb.jccRel32(x64_v3.CC_E)
-                hb.movImm64(x64_v3.RCX, js_val.JS_FALSE)
-                hb.cmpRR(x64_v3.RAX, x64_v3.RCX)
+                // JS_UNDEF (0), JS_NULL (1), JS_FALSE (2) under TAG16_SPECIAL are all falsy!
+                hb.movRR(x64_v3.RCX, x64_v3.RAX)
+                hb.shrImm(x64_v3.RCX, 48)
+                hb.cmp32Imm(x64_v3.RCX, int(js_val.TAG16_SPECIAL))
                 let pF = hb.jccRel32(x64_v3.CC_E)
                 hb.movRR(x64_v3.RCX, x64_v3.RAX)
                 hb.xorRR(x64_v3.RCX, x64_v3.R15)
@@ -2589,7 +3089,8 @@ pub fn emitTier2Loop(
                     let cBox = cb.pos()
                     append(mut &coldLinks, T2ColdLink{hotPatchAt: jTake, coldTarget: cBox})
                     emitBoxAcc(cb, ak)
-                    append(mut &pcColdDeopts, cb.jmpRel32())
+                    append(mut &coldIntJmpPatches, cb.jmpRel32())
+                    append(mut &coldIntJmpTargets, tgt)
                 } else {
                     append(mut &intJmpPatches, jTake); append(mut &intJmpTargets, tgt)
                 }
@@ -2599,7 +3100,7 @@ pub fn emitTier2Loop(
             if len(pcDeopts) > 0 || len(pcColdDeopts) > 0 {
                 var av: []int = []; var aa: []int = []
                 snapshotAliases(&activeAlias, mut &av, mut &aa)
-                append(mut &deopts, DeoptRec{pc: pc, akAtPc: akBefore, hotJumps: pcDeopts, coldJumps: pcColdDeopts, aliasVregs: av, aliasArrs: aa})
+                append(mut &deopts, DeoptRec{pc: dpc, akAtPc: akBefore, hotJumps: pcDeopts, coldJumps: pcColdDeopts, aliasVregs: av, aliasArrs: aa})
             }
             continue
         }
@@ -2641,7 +3142,7 @@ pub fn emitTier2Loop(
             if len(pcDeopts) > 0 {
                 var av: []int = []; var aa: []int = []
                 snapshotAliases(&activeAlias, mut &av, mut &aa)
-                append(mut &deopts, DeoptRec{pc: pc, akAtPc: akBefore, hotJumps: pcDeopts, coldJumps: pcColdDeopts, aliasVregs: av, aliasArrs: aa})
+                append(mut &deopts, DeoptRec{pc: dpc, akAtPc: akBefore, hotJumps: pcDeopts, coldJumps: pcColdDeopts, aliasVregs: av, aliasArrs: aa})
             }
             continue
         }
@@ -2659,7 +3160,7 @@ pub fn emitTier2Loop(
             if len(pcDeopts) > 0 {
                 var av: []int = []; var aa: []int = []
                 snapshotAliases(&activeAlias, mut &av, mut &aa)
-                append(mut &deopts, DeoptRec{pc: pc, akAtPc: akBefore, hotJumps: pcDeopts, coldJumps: pcColdDeopts, aliasVregs: av, aliasArrs: aa})
+                append(mut &deopts, DeoptRec{pc: dpc, akAtPc: akBefore, hotJumps: pcDeopts, coldJumps: pcColdDeopts, aliasVregs: av, aliasArrs: aa})
             }
             continue
         }
@@ -2676,7 +3177,7 @@ pub fn emitTier2Loop(
             if len(pcDeopts) > 0 {
                 var av: []int = []; var aa: []int = []
                 snapshotAliases(&activeAlias, mut &av, mut &aa)
-                append(mut &deopts, DeoptRec{pc: pc, akAtPc: akBefore, hotJumps: pcDeopts, coldJumps: pcColdDeopts, aliasVregs: av, aliasArrs: aa})
+                append(mut &deopts, DeoptRec{pc: dpc, akAtPc: akBefore, hotJumps: pcDeopts, coldJumps: pcColdDeopts, aliasVregs: av, aliasArrs: aa})
             }
             continue
         }
@@ -2721,7 +3222,7 @@ pub fn emitTier2Loop(
             if len(pcDeopts) > 0 {
                 var av: []int = []; var aa: []int = []
                 snapshotAliases(&activeAlias, mut &av, mut &aa)
-                append(mut &deopts, DeoptRec{pc: pc, akAtPc: akBefore, hotJumps: pcDeopts, coldJumps: pcColdDeopts, aliasVregs: av, aliasArrs: aa})
+                append(mut &deopts, DeoptRec{pc: dpc, akAtPc: akBefore, hotJumps: pcDeopts, coldJumps: pcColdDeopts, aliasVregs: av, aliasArrs: aa})
             }
             continue
         }
@@ -2732,10 +3233,14 @@ pub fn emitTier2Loop(
     recordExit(mut &exits, endPc + 1, ak, jFallOut, &activeAlias)
     t2PcOff[loopLen] = hb.pos()
 
-    // Patch all internal loop branches inside `hb`
+    // Patch all internal loop branches inside `hb` (and cold short-circuit boxing bridges!)
     for i in 0..len(intJmpPatches) {
         let tgt = intJmpTargets[i]
         hb.patchRel32(intJmpPatches[i], t2PcOff[tgt - startPc])
+    }
+    for i in 0..len(coldIntJmpPatches) {
+        let tgt = coldIntJmpTargets[i]
+        append(mut &hotLinks, T2HotLink{coldPatchAt: coldIntJmpPatches[i], hotTarget: t2PcOff[tgt - startPc]})
     }
 
     // ---- 3. Loop Exit Epilogues ----
