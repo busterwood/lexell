@@ -88,7 +88,8 @@ fi
 "$LXLC" "$INPUT" --wasm --emit-c $LIB_FLAGS -o "$C_FILE"
 
 clang --target=wasm32 -nostdlib "$OPT_FLAG" -w -std=gnu11 \
-    -Wl,--no-entry -Wl,--gc-sections \
+    -ffunction-sections -fdata-sections \
+    -Wl,--no-entry -Wl,--gc-sections -Wl,--strip-all \
     -o "$OUT_WASM" "$C_FILE"
 
 RAW_BYTES=$(wc -c < "$OUT_WASM" | tr -d ' ')

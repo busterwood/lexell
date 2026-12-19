@@ -1,18 +1,42 @@
-// LexView WASM Reactor Entry Point & Public ABI.
-// Exports deterministic parse/layout/render functions and zero-copy output
-// buffers for WebGL2 SDF quads, text runs, and aspect-locked recursive slots.
+// LexView WASM Reactor Entry Point & Public ABI (Stage 2).
+// Exports deterministic parse/layout/render, lossless binary TLV round-trip,
+// post-layout frustum scheduler, Parnas scope-isolated fragment swaps,
+// RTL mirroring, hit-testing, per-pane smooth scrolling, and declarative hypermedia events.
 
 import "ffi"
+import "math"
+import "strings"
 import "./themes"
 import "./lexsh"
 import "./lexd"
 import "./layout"
+import "./scheduler"
+import "./tlv"
 
 extern "c" fn addrToPtr(a: int): ptr as "lxllib_addr_to_ptr"
+extern "c" fn bytesAddr(b: &[byte]): int as "lxllib_bytes_addr"
+extern "c" fn i32SliceAddr(b: &[i32]): int as "lxllib_i32_addr"
 
 const MODE_NONE: int = 0
 const MODE_SHELL: int = 1
 const MODE_DOC: int = 2
+
+// Cursor kinds returned by lv_pointer_move
+const CUR_DEFAULT: i32 = 0
+const CUR_POINTER: i32 = 1
+const CUR_TEXT: i32 = 2
+const CUR_COL_RESIZE: i32 = 3
+
+// Host event kinds (stride = 10 i32 words):
+// [evtKind, aPtr, aLen, bPtr, bLen, x_f32, y_f32, w_f32, h_f32, flags]
+const EVT_STRIDE: int = 10
+const EVT_PARAM_CHANGE: int = 1
+const EVT_FETCH_STREAM: int = 2
+const EVT_FOCUS_INPUT: int = 3
+const EVT_BLUR_INPUT: int = 4
+const EVT_ACTIVATE_SLOT: int = 5
+const EVT_COMPOSE_SEND: int = 6
+const EVT_LINK_CLICK: int = 7
 
 type Engine = record {
     viewW: float
@@ -24,9 +48,40 @@ type Engine = record {
     docScrollY: float
     shell: lexsh.ShellDoc
     doc: lexd.LexDoc
-    params: FastMap[str, str]
+    params: []lexsh.ShParam
     streams: []layout.StreamEntry
     out: layout.RenderBuffers
+    sched: scheduler.FrustumScheduler
+    inter: layout.InteractiveState
+
+    // Pointer / drag / hover / debounce / smooth scroll runtime state
+    pointerX: float
+    pointerY: float
+    hoverHitIdx: int
+    hoverDwellMs: float
+    hoverPrefetched: bool
+    dragPaneKey: str
+    dragStartX: float
+    dragStartW: float
+    dragMinW: float
+    dragMaxW: float
+    inputDebounceMs: float
+    inputPendingUri: str
+    inputPendingTarget: str
+    paneScrollTargets: []layout.KeyFloat
+    scrollKeys: []str
+
+    // Host event buffer (zero-copy)
+    evtBuf: []i32
+    evtOffA: []i32
+    evtOffB: []i32
+    evtLen: int
+    evtArena: str
+
+    // Reusable TLV & param readback buffers
+    tlvBuf: []byte
+    tlvText: str
+    paramReadBuf: str
 }
 
 fn newEngine(): Engine {
@@ -40,9 +95,34 @@ fn newEngine(): Engine {
         docScrollY: 0.0f,
         shell: lexsh.emptyShell(),
         doc: lexd.emptyDoc(),
-        params: newFastMap(),
+        params: [],
         streams: [],
-        out: layout.newRenderBuffers()
+        out: layout.newRenderBuffers(),
+        sched: scheduler.newScheduler(),
+        inter: layout.newInteractiveState(),
+        pointerX: -1.0f,
+        pointerY: -1.0f,
+        hoverHitIdx: -1,
+        hoverDwellMs: 0.0f,
+        hoverPrefetched: false,
+        dragPaneKey: "",
+        dragStartX: 0.0f,
+        dragStartW: 0.0f,
+        dragMinW: 200.0f,
+        dragMaxW: 600.0f,
+        inputDebounceMs: -1.0f,
+        inputPendingUri: "",
+        inputPendingTarget: "",
+        paneScrollTargets: [],
+        scrollKeys: [],
+        evtBuf: [],
+        evtOffA: [],
+        evtOffB: [],
+        evtLen: 0,
+        evtArena: "",
+        tlvBuf: [],
+        tlvText: "",
+        paramReadBuf: ""
     }
 }
 
@@ -53,33 +133,322 @@ fn readJsStr(p: i32, n: i32): str {
     return ffi.bytes(addrToPtr(int(p)), int(n))
 }
 
-pub fn lv_init(w: i32, h: i32) {
-    gEngine.with(fn(e: mut &Engine) {
-        e.viewW = float(w)
-        e.viewH = float(h)
-        e.docScrollY = 0.0f
-        if e.readerScale <= 0.0f { e.readerScale = 1.0f }
-        if len(e.themeName) == 0 { e.themeName = "slate" }
-    })
+// ------------------------------------------------------------------ Event buffer helpers
+
+fn clearEvents(e: mut &Engine) {
+    e.evtLen = 0
+    e.evtArena.clear()
 }
 
-pub fn lv_resize(w: i32, h: i32) {
-    gEngine.with(fn(e: mut &Engine) {
-        if w > 0 { e.viewW = float(w) }
-        if h > 0 { e.viewH = float(h) }
-    })
+fn pushEvtI32(e: mut &Engine, v: i32) {
+    if e.evtLen < len(e.evtBuf) {
+        e.evtBuf[e.evtLen] = v
+    } else {
+        append(mut &e.evtBuf, v)
+    }
+    e.evtLen += 1
 }
+
+fn emitEvent(
+    e: mut &Engine,
+    kind: int,
+    a: &str,
+    b: &str,
+    x: float, y: float, w: float, h: float,
+    flags: int
+) {
+    let idx = e.evtLen / EVT_STRIDE
+    let offA = len(e.evtArena)
+    e.evtArena += a
+    let offB = len(e.evtArena)
+    e.evtArena += b
+    if idx < len(e.evtOffA) {
+        e.evtOffA[idx] = i32(offA)
+        e.evtOffB[idx] = i32(offB)
+    } else {
+        append(mut &e.evtOffA, i32(offA))
+        append(mut &e.evtOffB, i32(offB))
+    }
+    pushEvtI32(mut &e, i32(kind))
+    pushEvtI32(mut &e, i32(offA))
+    pushEvtI32(mut &e, i32(len(a)))
+    pushEvtI32(mut &e, i32(offB))
+    pushEvtI32(mut &e, i32(len(b)))
+    pushEvtI32(mut &e, math.bitsOf32(x))
+    pushEvtI32(mut &e, math.bitsOf32(y))
+    pushEvtI32(mut &e, math.bitsOf32(w))
+    pushEvtI32(mut &e, math.bitsOf32(h))
+    pushEvtI32(mut &e, i32(flags))
+}
+
+fn emitEvt(e: mut &Engine, kind: int, a: &str, b: &str) {
+    emitEvent(mut &e, kind, a, b, 0.0f, 0.0f, 0.0f, 0.0f, 0)
+}
+
+fn finalizeEvents(e: mut &Engine) {
+    if len(e.evtArena) == 0 || e.evtLen == 0 { return }
+    let bs = e.evtArena.bytes()
+    let baseAddr = i32(bytesAddr(&bs))
+    let cnt = e.evtLen / EVT_STRIDE
+    for i in 0..cnt {
+        let b = i * EVT_STRIDE
+        if e.evtBuf[b + 2] > 0 { e.evtBuf[b + 1] = e.evtOffA[i] +% baseAddr }
+        else { e.evtBuf[b + 1] = 0 }
+        if e.evtBuf[b + 4] > 0 { e.evtBuf[b + 3] = e.evtOffB[i] +% baseAddr }
+        else { e.evtBuf[b + 3] = 0 }
+    }
+}
+
+// ------------------------------------------------------------------ Hit testing & declarative actions
+
+fn ptInRect(px: float, py: float, x: float, y: float, w: float, h: float): bool {
+    return px >= x && px <= x + w && py >= y && py <= y + h
+}
+
+fn hitMatches(h: &layout.HitRegion, px: float, py: float): bool {
+    if !ptInRect(px, py, h.x, h.y, h.w, h.h) { return false }
+    if h.clip.w > 0.0f && h.clip.h > 0.0f {
+        if !ptInRect(px, py, h.clip.x, h.clip.y, h.clip.w, h.clip.h) { return false }
+    }
+    return true
+}
+
+fn findTopHit(e: &Engine, px: float, py: float, ignoreScrollPane: bool): int {
+    var i = e.out.hitLen - 1
+    while i >= 0 {
+        let h = &e.out.hits[i]
+        if ignoreScrollPane && h.kind == layout.HIT_SCROLL_PANE {
+            i -= 1
+            continue
+        }
+        if hitMatches(h, px, py) {
+            return i
+        }
+        i -= 1
+    }
+    return -1
+}
+
+fn findTopScrollPane(e: &Engine, px: float, py: float): int {
+    var i = e.out.hitLen - 1
+    while i >= 0 {
+        let h = &e.out.hits[i]
+        if h.kind == layout.HIT_SCROLL_PANE && hitMatches(h, px, py) {
+            return i
+        }
+        i -= 1
+    }
+    return -1
+}
+
+fn setParamAndNotify(e: mut &Engine, k: &str, v: &str) {
+    lexsh.paramSet(mut &e.params, k, v)
+    emitEvt(mut &e, EVT_PARAM_CHANGE, k, v)
+}
+
+// Red Line #3: Strictly declarative finite-state directive executor.
+// Only supports flat `set(k = v)` / `set(k = event.id)` and `open(#id)` / `close(#id)`.
+fn execDeclarativeStmt(e: mut &Engine, stmt: &str, eventId: &str) {
+    if len(stmt) == 0 { return }
+    let bs = stmt.bytes()
+    let n = len(bs)
+    var pos = 0
+    while pos < n {
+        var end = pos
+        while end < n && bs[end] != 59 { end += 1 }
+        let s = strings.trim(stmt[pos..end])
+        pos = end + 1
+        if len(s) < 4 { continue }
+        let sb = s.bytes()
+        if sb[0] == 115 && sb[1] == 101 && sb[2] == 116 && sb[3] == 40 { // "set("
+            let eq = strings.indexOfByte(&s, 61, 4)
+            let cl = strings.indexOfByte(&s, 41, 4)
+            if eq > 4 && cl > eq {
+                let k = strings.trim(s[4..eq])
+                var v = strings.trim(s[eq + 1..cl])
+                if v == "event.id" { v = eventId.clone() }
+                if len(k) > 0 {
+                    setParamAndNotify(mut &e, &k, &v)
+                    if k == "folder" {
+                        let uri = "ui:///mail/" + v + "/threads"
+                        emitEvent(mut &e, EVT_FETCH_STREAM, &uri, "threads", 0.0f, 0.0f, 0.0f, 0.0f, 1)
+                    } else if k == "thread" {
+                        let uri = "doc:///mail/messages/" + v
+                        emitEvent(mut &e, EVT_FETCH_STREAM, &uri, "reader", 0.0f, 0.0f, 0.0f, 0.0f, 2)
+                        layout.kfSet(mut &e.inter.paneScrolls, "doc:reader", 0.0f)
+                        layout.kfSet(mut &e.paneScrollTargets, "doc:reader", 0.0f)
+                    }
+                }
+            }
+        } else if (sb[0] == 111 && sb[1] == 112) || (sb[0] == 99 && sb[1] == 108) { // "open(" or "close("
+            let isOpen = (sb[0] == 111)
+            let op = strings.indexOfByte(&s, 40, 0)
+            let cl = strings.indexOfByte(&s, 41, op + 1)
+            if op > 0 && cl > op + 1 {
+                var tgt = strings.trim(s[op + 1..cl])
+                if len(tgt) > 0 && tgt.bytes()[0] == 35 { tgt = tgt[1..len(tgt)].clone() }
+                let flag = if tgt == "compose_modal" { "compose_open" } else { tgt + "_open" }
+                setParamAndNotify(mut &e, &flag, if isOpen { "true" } else { "false" })
+            }
+        } else if s == "send_compose" {
+            let toVal = lexsh.paramGet(&e.params, "compose_to", "team@lexview.dev")
+            let subjVal = lexsh.paramGet(&e.params, "compose_subject", "Quick update on Stage 2")
+            emitEvt(mut &e, EVT_COMPOSE_SEND, &toVal, &subjVal)
+            setParamAndNotify(mut &e, "compose_open", "false")
+        }
+    }
+}
+
+fn ensureScrollKey(e: mut &Engine, key: &str) {
+    for i in 0..len(e.scrollKeys) {
+        if e.scrollKeys[i] == key { return }
+    }
+    append(mut &e.scrollKeys, key.clone())
+}
+
+// ------------------------------------------------------------------ Parnas Scope-Isolated Swap
+
+fn findNodeById(doc: &lexsh.ShellDoc, id: &str): int {
+    for i in 0..len(doc.nodes) {
+        if doc.nodes[i].id == id { return i }
+    }
+    return -1
+}
+
+fn findStreamIdxForScope(e: &Engine, targetScope: int): int {
+    // Walk root shell mounts to find which stream corresponds to targetScope
+    for i in 0..len(e.shell.nodes) {
+        let n = &e.shell.nodes[i]
+        let modN = lexsh.getAttr(n, "module")
+        if n.tag == lexsh.TAG_MOUNT && len(modN) > 0 {
+            let sc = layout.scopeIdForModule(0, &modN)
+            if sc == targetScope {
+                let rawSt = lexsh.getAttr(n, "stream")
+                let sUri = lexsh.interpolate(&rawSt, &e.params)
+                for si in 0..len(e.streams) {
+                    if e.streams[si].key == sUri || e.streams[si].key == modN {
+                        return si
+                    }
+                }
+            }
+        }
+    }
+    return -1
+}
+
+fn spliceFragmentChildren(doc: mut &lexsh.ShellDoc, targetIdx: int, frag: mut &lexsh.ShellDoc) {
+    if frag.root < 0 || targetIdx < 0 || targetIdx >= len(doc.nodes) { return }
+    // Clear existing children of target node
+    doc.nodes[targetIdx].firstChild = -1
+    doc.nodes[targetIdx].lastChild = -1
+
+    let baseOff = len(doc.nodes)
+    for i in 0..len(frag.nodes) {
+        var cloned = frag.nodes[i].clone()
+        if cloned.parent >= 0 { cloned.parent += baseOff }
+        if cloned.firstChild >= 0 { cloned.firstChild += baseOff }
+        if cloned.lastChild >= 0 { cloned.lastChild += baseOff }
+        if cloned.nextSibling >= 0 { cloned.nextSibling += baseOff }
+        append(mut &doc.nodes, cloned)
+    }
+
+    let fragRootIdx = baseOff + frag.root
+    doc.nodes[fragRootIdx].parent = targetIdx
+    doc.nodes[fragRootIdx].nextSibling = -1
+    doc.nodes[targetIdx].firstChild = fragRootIdx
+    doc.nodes[targetIdx].lastChild = fragRootIdx
+}
+
+fn resetViewState(e: mut &Engine) {
+    e.docScrollY = 0.0f
+    scheduler.clearSlots(mut &e.sched)
+    e.inter.paneScrolls = []
+    e.inter.paneMaxScrolls = []
+    e.paneScrollTargets = []
+    e.scrollKeys = []
+    e.inter.focusedInputId = ""
+    e.inter.hoverScope = -1
+    e.inter.hoverId = ""
+    e.hoverHitIdx = -1
+    e.hoverDwellMs = 0.0f
+}
+
+// Single-closure dispatcher for all scalar getters/setters on gEngine!
+fn engineOp(op: i32, a: i32, b: i32): i32 {
+    var out: i32 = 0
+    gEngine.with(fn(e: mut &Engine) {
+        if op == 1 { // lv_init
+            e.viewW = float(a); e.viewH = float(b); e.docScrollY = 0.0f
+            if e.readerScale <= 0.0f { e.readerScale = 1.0f }
+            if len(e.themeName) == 0 { e.themeName = "slate" }
+        } else if op == 2 { // lv_resize
+            if a > 0 { e.viewW = float(a) }
+            if b > 0 { e.viewH = float(b) }
+        } else if op == 3 { // lv_set_reader_scale
+            var pct = a
+            if pct < 75 { pct = 75 }
+            if pct > 160 { pct = 160 }
+            e.readerScale = float(pct) / 100.0f
+        } else if op == 4 { // lv_set_doc_scroll
+            let sy = if a < 0 { 0.0f } else { float(a) }
+            e.docScrollY = sy
+            layout.kfSet(mut &e.inter.paneScrolls, "doc:root", sy)
+            layout.kfSet(mut &e.paneScrollTargets, "doc:root", sy)
+            layout.kfSet(mut &e.inter.paneScrolls, "doc:reader", sy)
+            layout.kfSet(mut &e.paneScrollTargets, "doc:reader", sy)
+        } else if op == 5 { e.inter.rtl = (a != 0) }
+        else if op == 6 {
+            var d = float(a) / 1000.0f
+            if d < 0.5f { d = 1.0f }
+            e.sched.dpr = d
+        }
+        else if op == 7 { e.sched.metered = (a != 0) }
+        else if op == 8 { scheduler.setSlotState(mut &e.sched, int(a), int(b)) }
+        else if op == 9 { out = layout.quadsPtr(&e.out) }
+        else if op == 10 { out = i32(e.out.quadLen / layout.QUAD_STRIDE) }
+        else if op == 11 { out = layout.textsPtr(&e.out) }
+        else if op == 12 { out = i32(e.out.textLen / layout.TEXT_STRIDE) }
+        else if op == 13 { out = layout.slotsPtr(&e.out) }
+        else if op == 14 { out = i32(e.out.slotLen / layout.SLOT_STRIDE) }
+        else if op == 15 { out = i32(e.out.docContentHeight + 0.5f) }
+        else if op == 16 { out = scheduler.cmdsPtr(&e.sched) }
+        else if op == 17 { out = scheduler.cmdsCount(&e.sched) }
+        else if op == 18 { if e.evtLen > 0 { out = i32(i32SliceAddr(&e.evtBuf)) } }
+        else if op == 19 { out = i32(e.evtLen / EVT_STRIDE) }
+        else if op == 20 { if len(e.tlvBuf) > 0 { out = i32(bytesAddr(&e.tlvBuf)) } }
+        else if op == 21 {
+            if len(e.tlvText) > 0 { let bs = e.tlvText.bytes(); out = i32(bytesAddr(&bs)) }
+        } else if op == 22 { // lv_stat(a=kind, b=arg)
+            out = -1
+            if a == 0 { out = i32(len(e.sched.slots)) }
+            else if a == 1 { out = i32(scheduler.getSlotState(&e.sched, int(b))) }
+            else if a == 2 { out = i32(scheduler.getSlotDefer(&e.sched, int(b))) }
+            else if a == 3 { out = i32(e.out.hotArena.count) }
+            else if a == 4 && int(b) >= 0 && int(b) < e.out.hotArena.count { out = i32(e.out.hotArena.compW[int(b)] * 16.0f + 0.5f) }
+            else if a == 5 && int(b) >= 0 && int(b) < e.out.hotArena.count { out = i32(e.out.hotArena.compH[int(b)] * 16.0f + 0.5f) }
+            else if a == 6 { out = i32(e.shell.bannedAttrDrops) }
+            else if a == 7 { out = i32(e.out.popQuadStart) }
+            else if a == 8 { out = i32(e.out.popTextStart) }
+        } else if op == 23 {
+            if len(e.paramReadBuf) > 0 { let bs = e.paramReadBuf.bytes(); out = i32(bytesAddr(&bs)) }
+        }
+    })
+    return out
+}
+
+// ------------------------------------------------------------------ Stage 1 + Stage 2 Public WASM ABI
+
+pub fn lv_init(w: i32, h: i32) { let _ = engineOp(1, w, h) }
+pub fn lv_resize(w: i32, h: i32) { let _ = engineOp(2, w, h) }
 
 pub fn lv_load_shell(p: i32, n: i32): i32 {
     let src = readJsStr(p, n)
     var nodeCount: i32 = 0
     gEngine.with(fn(e: mut &Engine) {
         let parsed = lexsh.parse(&src)
-        // Populate default <Param> values (without clobbering explicitly set params?
-        // Actually loading a fresh shell resets shell params to its declared defaults.)
-        var nextParams: FastMap[str, str] = newFastMap()
+        var nextParams: []lexsh.ShParam = []
         for i in 0..len(parsed.params) {
-            nextParams.put(parsed.params[i].name.clone(), parsed.params[i].value.clone())
+            lexsh.paramSet(mut &nextParams, &parsed.params[i].name, &parsed.params[i].value)
         }
         e.params = nextParams
         if !e.themeOverridden && len(parsed.themeName) > 0 {
@@ -88,7 +457,7 @@ pub fn lv_load_shell(p: i32, n: i32): i32 {
         nodeCount = i32(len(parsed.nodes))
         e.shell = parsed
         e.mode = MODE_SHELL
-        e.docScrollY = 0.0f
+        resetViewState(mut &e)
     })
     return nodeCount
 }
@@ -101,12 +470,11 @@ pub fn lv_load_doc(p: i32, n: i32): i32 {
         blockCount = i32(len(parsed.blocks))
         e.doc = parsed
         e.mode = MODE_DOC
-        e.docScrollY = 0.0f
+        resetViewState(mut &e)
     })
     return blockCount
 }
 
-// Mount a ui:// (kind=1) or doc:// (kind=2) stream for <Mount stream="..." />.
 pub fn lv_mount_stream(keyPtr: i32, keyLen: i32, kind: i32, dataPtr: i32, dataLen: i32): i32 {
     let key = readJsStr(keyPtr, keyLen)
     let data = readJsStr(dataPtr, dataLen)
@@ -153,119 +521,468 @@ pub fn lv_set_theme(p: i32, n: i32) {
     })
 }
 
-pub fn lv_set_reader_scale(scalePct: i32) {
-    var pct = scalePct
-    if pct < 75 { pct = 75 }
-    if pct > 160 { pct = 160 }
-    gEngine.with(fn(e: mut &Engine) {
-        e.readerScale = float(pct) / 100.0f
-    })
-}
-
-pub fn lv_set_doc_scroll(scrollY: i32) {
-    var sy = float(scrollY)
-    if sy < 0.0f { sy = 0.0f }
-    gEngine.with(fn(e: mut &Engine) {
-        e.docScrollY = sy
-    })
-}
+pub fn lv_set_reader_scale(scalePct: i32) { let _ = engineOp(3, scalePct, 0) }
+pub fn lv_set_doc_scroll(scrollY: i32) { let _ = engineOp(4, scrollY, 0) }
 
 pub fn lv_set_param(kPtr: i32, kLen: i32, vPtr: i32, vLen: i32) {
     let k = readJsStr(kPtr, kLen)
     let v = readJsStr(vPtr, vLen)
     if len(k) == 0 { return }
     gEngine.with(fn(e: mut &Engine) {
-        e.params.put(k.clone(), v.clone())
+        lexsh.paramSet(mut &e.params, &k, &v)
     })
 }
+
+pub fn lv_get_param_len(kPtr: i32, kLen: i32): i32 {
+    let k = readJsStr(kPtr, kLen)
+    var out: i32 = 0
+    gEngine.with(fn(e: mut &Engine) {
+        e.paramReadBuf = lexsh.paramGet(&e.params, &k, "")
+        out = i32(len(e.paramReadBuf))
+    })
+    return out
+}
+
+pub fn lv_get_param_ptr(kPtr: i32, kLen: i32): i32 {
+    let _ = lv_get_param_len(kPtr, kLen)
+    return engineOp(23, 0, 0)
+}
+
+pub fn lv_set_rtl(rtl: i32) { let _ = engineOp(5, rtl, 0) }
+pub fn lv_set_dpr(dprMilli: i32) { let _ = engineOp(6, dprMilli, 0) }
+pub fn lv_set_metered(metered: i32) { let _ = engineOp(7, metered, 0) }
 
 pub fn lv_render(): i32 {
     var quads: i32 = 0
     gEngine.with(fn(e: mut &Engine) {
         layout.resetBuffers(mut &e.out)
+        scheduler.beginFrame(mut &e.sched)
         let theme = themes.getTheme(&e.themeName)
         if e.mode == MODE_SHELL {
             layout.renderShell(
-                mut &e.out, &e.shell, e.viewW, e.viewH,
-                theme, e.readerScale, e.docScrollY,
+                mut &e.out, mut &e.sched, mut &e.inter, &e.shell,
+                e.viewW, e.viewH, theme, e.readerScale, e.docScrollY,
                 &e.params, &e.streams
             )
         } else if e.mode == MODE_DOC {
             layout.renderDoc(
-                mut &e.out, &e.doc, e.viewW, e.viewH,
-                theme, e.readerScale, e.docScrollY
+                mut &e.out, mut &e.sched, mut &e.inter, &e.doc,
+                e.viewW, e.viewH, theme, e.readerScale, e.docScrollY
             )
         }
+        // Post-layout compositor frustum scheduler pass!
+        scheduler.runFrustumPass(mut &e.sched, e.viewH)
+        scheduler.finalizeCmds(mut &e.sched)
         layout.finalizeBuffers(mut &e.out)
         quads = i32(e.out.quadLen / layout.QUAD_STRIDE)
     })
     return quads
 }
 
-pub fn lv_quads_ptr(): i32 {
+// ------------------------------------------------------------------ Interactive Event ABI
+
+pub fn lv_pointer_move(x: i32, y: i32): i32 {
+    var cursor = CUR_DEFAULT
+    gEngine.with(fn(e: mut &Engine) {
+        let px = float(x)
+        let py = float(y)
+        e.pointerX = px
+        e.pointerY = py
+
+        // Active splitter drag
+        if len(e.dragPaneKey) > 0 {
+            let delta = if e.inter.rtl { e.dragStartX - px } else { px - e.dragStartX }
+            var nw = e.dragStartW + delta
+            if nw < e.dragMinW { nw = e.dragMinW }
+            if nw > e.dragMaxW { nw = e.dragMaxW }
+            let dk = e.dragPaneKey.clone()
+            layout.kfSet(mut &e.inter.paneWidths, &dk, nw)
+            cursor = CUR_COL_RESIZE
+            return
+        }
+
+        let hi = findTopHit(e, px, py, true)
+        if hi != e.hoverHitIdx {
+            e.hoverHitIdx = hi
+            e.hoverDwellMs = 0.0f
+            e.hoverPrefetched = false
+        }
+        if hi >= 0 {
+            let h = &e.out.hits[hi]
+            if h.kind == layout.HIT_SPLITTER {
+                cursor = CUR_COL_RESIZE
+                e.inter.hoverScope = -1
+                e.inter.hoverId = ""
+            } else if h.kind == layout.HIT_INPUT {
+                cursor = CUR_TEXT
+                e.inter.hoverScope = h.scopeId
+                e.inter.hoverId = h.nodeId.clone()
+            } else if h.kind == layout.HIT_ITEM || h.kind == layout.HIT_BUTTON || h.kind == layout.HIT_SLOT_CLICK || h.kind == layout.HIT_LINK {
+                cursor = CUR_POINTER
+                e.inter.hoverScope = h.scopeId
+                e.inter.hoverId = h.nodeId.clone()
+            } else {
+                e.inter.hoverScope = -1
+                e.inter.hoverId = ""
+            }
+        } else {
+            e.inter.hoverScope = -1
+            e.inter.hoverId = ""
+        }
+    })
+    return cursor
+}
+
+pub fn lv_pointer_down(x: i32, y: i32): i32 {
+    var handled: i32 = 0
+    gEngine.with(fn(e: mut &Engine) {
+        clearEvents(mut &e)
+        let px = float(x)
+        let py = float(y)
+        e.pointerX = px
+        e.pointerY = py
+
+        let hi = findTopHit(e, px, py, true)
+
+        // Light-dismiss open search popover if clicking outside popover & outside search input
+        let searchOpen = lexsh.paramGet(&e.params, "search_open", "false") == "true"
+        if searchOpen {
+            var insidePopOrAnchor = false
+            if hi >= 0 {
+                let hk = e.out.hits[hi].kind
+                let hId = &e.out.hits[hi].nodeId
+                if hk == layout.HIT_POPOVER_BG || (hk == layout.HIT_INPUT && hId == "q") {
+                    insidePopOrAnchor = true
+                } else if hk == layout.HIT_ITEM && strings.indexOf(&e.out.hits[hi].stmt, "search_open", 0) >= 0 {
+                    insidePopOrAnchor = true
+                }
+            }
+            if !insidePopOrAnchor {
+                setParamAndNotify(mut &e, "search_open", "false")
+                e.inter.focusedInputId = ""
+                emitEvt(mut &e, EVT_BLUR_INPUT, "q", "")
+                handled = 1
+            }
+        }
+
+        if hi >= 0 {
+            let h = e.out.hits[hi].clone()
+            if h.kind == layout.HIT_SPLITTER {
+                e.dragPaneKey = h.nodeId.clone()
+                e.dragStartX = px
+                e.dragStartW = layout.kfGet(&e.inter.paneWidths, &h.nodeId, 360.0f)
+                e.dragMinW = h.minVal
+                e.dragMaxW = h.maxVal
+                handled = 1
+            } else if h.kind == layout.HIT_INPUT {
+                e.inter.focusedInputId = h.nodeId.clone()
+                if len(h.stmt) > 0 {
+                    execDeclarativeStmt(mut &e, &h.stmt, &h.nodeId)
+                }
+                let curVal = lexsh.paramGet(&e.params, &h.nodeId, "")
+                emitEvent(mut &e, EVT_FOCUS_INPUT, &h.nodeId, &curVal, h.x, h.y, h.w, h.h, 0)
+                handled = 1
+            } else if h.kind == layout.HIT_ITEM {
+                if len(h.stmt) > 0 {
+                    execDeclarativeStmt(mut &e, &h.stmt, &h.nodeId)
+                    if strings.indexOf(&h.stmt, "search_open = false", 0) >= 0 {
+                        e.inter.focusedInputId = ""
+                        emitEvt(mut &e, EVT_BLUR_INPUT, "q", "")
+                    }
+                    handled = 1
+                }
+            } else if h.kind == layout.HIT_BUTTON {
+                if len(h.stmt) > 0 {
+                    execDeclarativeStmt(mut &e, &h.stmt, &h.nodeId)
+                    handled = 1
+                }
+            } else if h.kind == layout.HIT_SLOT_CLICK {
+                // Activate defer="click" slot!
+                e.sched.cmdLen = 0
+                e.sched.cmdArena.clear()
+                if scheduler.activateClickSlot(mut &e.sched, h.slotId) {
+                    scheduler.finalizeCmds(mut &e.sched)
+                    emitEvent(mut &e, EVT_ACTIVATE_SLOT, &h.actionUri, "", h.x, h.y, h.w, h.h, h.slotId)
+                    handled = 1
+                }
+            } else if h.kind == layout.HIT_LINK {
+                emitEvent(mut &e, EVT_LINK_CLICK, &h.actionUri, "", h.x, h.y, h.w, h.h, 0)
+                handled = 1
+            }
+        } else if len(e.inter.focusedInputId) > 0 {
+            let prevId = e.inter.focusedInputId.clone()
+            e.inter.focusedInputId = ""
+            emitEvt(mut &e, EVT_BLUR_INPUT, &prevId, "")
+            handled = 1
+        }
+        finalizeEvents(mut &e)
+    })
+    return handled
+}
+
+pub fn lv_pointer_up(x: i32, y: i32): i32 {
+    var wasDragging: i32 = 0
+    gEngine.with(fn(e: mut &Engine) {
+        e.pointerX = float(x)
+        e.pointerY = float(y)
+        if len(e.dragPaneKey) > 0 {
+            e.dragPaneKey = ""
+            wasDragging = 1
+        }
+    })
+    return wasDragging
+}
+
+pub fn lv_wheel(x: i32, y: i32, dx: i32, dy: i32): i32 {
+    var scrolled: i32 = 0
+    gEngine.with(fn(e: mut &Engine) {
+        let _ = dx
+        let px = float(x)
+        let py = float(y)
+        let si = findTopScrollPane(e, px, py)
+        if si < 0 { return }
+        let paneKey = e.out.hits[si].nodeId.clone()
+        let maxS = layout.kfGet(&e.inter.paneMaxScrolls, &paneKey, e.out.hits[si].maxVal)
+        if maxS <= 0.0f { return }
+        let curS = layout.kfGet(&e.inter.paneScrolls, &paneKey, 0.0f)
+        let curT = layout.kfGet(&e.paneScrollTargets, &paneKey, curS)
+        var nextT = curT + float(dy)
+        if nextT < 0.0f { nextT = 0.0f }
+        if nextT > maxS { nextT = maxS }
+        layout.kfSet(mut &e.paneScrollTargets, &paneKey, nextT)
+        ensureScrollKey(mut &e, &paneKey)
+        let stepS = curS + (nextT - curS) * 0.40f
+        layout.kfSet(mut &e.inter.paneScrolls, &paneKey, stepS)
+        if paneKey == "doc:root" || paneKey == "doc:reader" {
+            e.docScrollY = stepS
+        }
+        scrolled = 1
+    })
+    return scrolled
+}
+
+pub fn lv_key(keyCode: i32, mods: i32): i32 {
+    let _ = mods
+    var handled: i32 = 0
+    gEngine.with(fn(e: mut &Engine) {
+        clearEvents(mut &e)
+        if keyCode == 27 { // Escape
+            if lexsh.paramGet(&e.params, "search_open", "false") == "true" {
+                setParamAndNotify(mut &e, "search_open", "false")
+                handled = 1
+            }
+            if lexsh.paramGet(&e.params, "compose_open", "false") == "true" {
+                setParamAndNotify(mut &e, "compose_open", "false")
+                handled = 1
+            }
+            if len(e.inter.focusedInputId) > 0 {
+                let fid = e.inter.focusedInputId.clone()
+                e.inter.focusedInputId = ""
+                emitEvt(mut &e, EVT_BLUR_INPUT, &fid, "")
+                handled = 1
+            }
+        }
+        finalizeEvents(mut &e)
+    })
+    return handled
+}
+
+pub fn lv_input_text(p: i32, n: i32): i32 {
+    let val = readJsStr(p, n)
+    var changed: i32 = 0
+    gEngine.with(fn(e: mut &Engine) {
+        let fid = if len(e.inter.focusedInputId) > 0 { e.inter.focusedInputId.clone() } else { "q" }
+        lexsh.paramSet(mut &e.params, &fid, &val)
+        if fid == "q" {
+            lexsh.paramSet(mut &e.params, "search_open", "true")
+            e.inputDebounceMs = 0.0f
+            e.inputPendingUri = "/mail/search?q=" + val
+            e.inputPendingTarget = "#results"
+        }
+        changed = 1
+    })
+    return changed
+}
+
+// Advances 120Hz smooth scrolling, 120ms input debounce, and >=80ms hover prefetch dwell!
+// Returns bitmask: bit 0 = needsRedraw, bit 1 = hasEvents, bit 2 = hasSchedCmds.
+pub fn lv_tick(dtMs: i32): i32 {
+    var mask: i32 = 0
+    gEngine.with(fn(e: mut &Engine) {
+        clearEvents(mut &e)
+        let dt = float(if dtMs > 0 { dtMs } else { 1 })
+
+        // 1. 120Hz smooth scroll convergence per pane
+        for ki in 0..len(e.scrollKeys) {
+            let pk = e.scrollKeys[ki].clone()
+            let cur = layout.kfGet(&e.inter.paneScrolls, &pk, 0.0f)
+            let tgt = layout.kfGet(&e.paneScrollTargets, &pk, cur)
+            let diff = tgt - cur
+            let adiff = if diff < 0.0f { -diff } else { diff }
+            if adiff > 0.4f {
+                var alpha = dt / 45.0f
+                if alpha > 1.0f { alpha = 1.0f }
+                let nextS = cur + diff * alpha
+                layout.kfSet(mut &e.inter.paneScrolls, &pk, nextS)
+                if pk == "doc:root" || pk == "doc:reader" { e.docScrollY = nextS }
+                mask = mask | 1
+            } else if adiff > 0.0f {
+                layout.kfSet(mut &e.inter.paneScrolls, &pk, tgt)
+                if pk == "doc:root" || pk == "doc:reader" { e.docScrollY = tgt }
+                mask = mask | 1
+            }
+        }
+
+        // 2. 120ms input debounce for <Input id="q" trigger="input delay:120ms" get="/mail/search?q={q}" target="#results" />
+        if e.inputDebounceMs >= 0.0f {
+            e.inputDebounceMs = e.inputDebounceMs + dt
+            if e.inputDebounceMs >= 120.0f {
+                e.inputDebounceMs = -1.0f
+                let pUri = e.inputPendingUri.clone()
+                let pTgt = e.inputPendingTarget.clone()
+                emitEvent(mut &e, EVT_FETCH_STREAM, &pUri, &pTgt, 0.0f, 0.0f, 0.0f, 0.0f, 0)
+                mask = mask | 2
+            }
+        }
+
+        // 3. Hover dwell >= 80ms navigation intent speculation (Milestone 1 protocol-spec.md)
+        if e.hoverHitIdx >= 0 && e.hoverHitIdx < e.out.hitLen && !e.hoverPrefetched {
+            let h = e.out.hits[e.hoverHitIdx].clone()
+            let isNavOrGet = (h.actionKind == lexsh.ACT_GET || h.actionKind == lexsh.ACT_NAVIGATE)
+            let noPrefetch = (h.concurrency & lexsh.CONC_NO_PREFETCH) != 0
+            if isNavOrGet && !noPrefetch && len(h.actionUri) > 0 {
+                e.hoverDwellMs = e.hoverDwellMs + dt
+                if e.hoverDwellMs >= 80.0f {
+                    e.hoverPrefetched = true
+                    e.sched.cmdLen = 0
+                    e.sched.cmdArena.clear()
+                    let surf = lexsh.inferSurfaceType(&h.actionUri)
+                    scheduler.emitCmd(mut &e.sched, scheduler.SCHED_PREFETCH, 0, 6, 0, 0, surf, &h.actionUri)
+                    scheduler.finalizeCmds(mut &e.sched)
+                    mask = mask | 4
+                }
+            }
+        }
+
+        finalizeEvents(mut &e)
+    })
+    return mask
+}
+
+// ------------------------------------------------------------------ Parnas Scope & Swap ABI
+
+pub fn lv_scope_id_for_module(parentScope: i32, namePtr: i32, nameLen: i32): i32 {
+    let name = readJsStr(namePtr, nameLen)
+    return i32(layout.scopeIdForModule(int(parentScope), &name))
+}
+
+pub fn lv_resolve_scoped_id(scopeId: i32, idPtr: i32, idLen: i32): i32 {
+    var id = readJsStr(idPtr, idLen)
+    if len(id) > 0 && id.bytes()[0] == 35 { id = id[1..len(id)].clone() }
+    var found: i32 = -1
+    gEngine.with(fn(e: mut &Engine) {
+        if int(scopeId) == 0 {
+            found = i32(findNodeById(&e.shell, &id))
+        } else {
+            let si = findStreamIdxForScope(e, int(scopeId))
+            if si >= 0 && e.streams[si].kind == layout.STREAM_UI {
+                found = i32(findNodeById(&e.streams[si].shell, &id))
+            }
+        }
+    })
+    return found
+}
+
+// Swap fragment into #targetId strictly inside the given Parnas ModuleScopeId!
+pub fn lv_swap_target(scopeId: i32, targetPtr: i32, targetLen: i32, fragPtr: i32, fragLen: i32): i32 {
+    var targetId = readJsStr(targetPtr, targetLen)
+    if len(targetId) > 0 && targetId.bytes()[0] == 35 { targetId = targetId[1..len(targetId)].clone() }
+    let fragSrc = readJsStr(fragPtr, fragLen)
+    if len(targetId) == 0 || len(fragSrc) == 0 { return 0 }
+
+    var swapped: i32 = 0
+    gEngine.with(fn(e: mut &Engine) {
+        var frag = lexsh.parse(&fragSrc)
+        if frag.root < 0 { return }
+        if int(scopeId) == 0 {
+            let idx = findNodeById(&e.shell, &targetId)
+            if idx >= 0 {
+                spliceFragmentChildren(mut &e.shell, idx, mut &frag)
+                swapped = 1
+            }
+        } else {
+            let si = findStreamIdxForScope(e, int(scopeId))
+            if si >= 0 && e.streams[si].kind == layout.STREAM_UI {
+                let idx = findNodeById(&e.streams[si].shell, &targetId)
+                if idx >= 0 {
+                    spliceFragmentChildren(mut &e.streams[si].shell, idx, mut &frag)
+                    swapped = 1
+                }
+            }
+        }
+    })
+    return swapped
+}
+
+// ------------------------------------------------------------------ Lossless TLV Codec ABI
+
+pub fn lv_encode_tlv(srcPtr: i32, srcLen: i32): i32 {
+    let src = readJsStr(srcPtr, srcLen)
+    var outLen: i32 = 0
+    gEngine.with(fn(e: mut &Engine) {
+        let doc = lexsh.parse(&src)
+        e.tlvBuf = tlv.encodeShell(&doc)
+        outLen = i32(len(e.tlvBuf))
+    })
+    return outLen
+}
+
+pub fn lv_tlv_buf_ptr(): i32 { return engineOp(20, 0, 0) }
+
+pub fn lv_decode_tlv_to_text(tlvPtr: i32, tlvLen: i32): i32 {
+    let raw = readJsStr(tlvPtr, tlvLen)
+    let bs = raw.bytes()
+    var outLen: i32 = 0
+    gEngine.with(fn(e: mut &Engine) {
+        e.tlvText = tlv.decodeTlvToText(&bs)
+        outLen = i32(len(e.tlvText))
+    })
+    return outLen
+}
+
+pub fn lv_tlv_text_ptr(): i32 { return engineOp(21, 0, 0) }
+
+// ------------------------------------------------------------------ Scheduler, Hot/Cold Arena & Output Buffers ABI
+
+pub fn lv_scheduler_cmds_ptr(): i32 { return engineOp(16, 0, 0) }
+pub fn lv_scheduler_cmds_count(): i32 { return engineOp(17, 0, 0) }
+pub fn lv_scheduler_cmd_stride(): i32 { return i32(scheduler.SCHED_CMD_STRIDE) }
+pub fn lv_stat(kind: i32, arg: i32): i32 { return engineOp(22, kind, arg) }
+pub fn lv_set_slot_state(slotId: i32, state: i32) { let _ = engineOp(8, slotId, state) }
+
+pub fn lv_get_pane_scroll(kPtr: i32, kLen: i32): i32 {
+    let k = readJsStr(kPtr, kLen)
     var out: i32 = 0
     gEngine.with(fn(e: mut &Engine) {
-        out = layout.quadsPtr(&e.out)
+        out = i32(layout.kfGet(&e.inter.paneScrolls, &k, 0.0f) + 0.5f)
     })
     return out
 }
 
-pub fn lv_quads_count(): i32 {
-    var out: i32 = 0
-    gEngine.with(fn(e: mut &Engine) {
-        out = i32(e.out.quadLen / layout.QUAD_STRIDE)
-    })
-    return out
-}
+pub fn lv_events_ptr(): i32 { return engineOp(18, 0, 0) }
+pub fn lv_events_count(): i32 { return engineOp(19, 0, 0) }
+pub fn lv_event_stride(): i32 { return i32(EVT_STRIDE) }
 
-pub fn lv_quad_stride(): i32 {
-    return i32(layout.QUAD_STRIDE)
-}
+pub fn lv_quads_ptr(): i32 { return engineOp(9, 0, 0) }
+pub fn lv_quads_count(): i32 { return engineOp(10, 0, 0) }
+pub fn lv_quad_stride(): i32 { return i32(layout.QUAD_STRIDE) }
 
-pub fn lv_texts_ptr(): i32 {
-    var out: i32 = 0
-    gEngine.with(fn(e: mut &Engine) {
-        out = layout.textsPtr(&e.out)
-    })
-    return out
-}
+pub fn lv_texts_ptr(): i32 { return engineOp(11, 0, 0) }
+pub fn lv_texts_count(): i32 { return engineOp(12, 0, 0) }
+pub fn lv_text_stride(): i32 { return i32(layout.TEXT_STRIDE) }
 
-pub fn lv_texts_count(): i32 {
-    var out: i32 = 0
-    gEngine.with(fn(e: mut &Engine) {
-        out = i32(e.out.textLen / layout.TEXT_STRIDE)
-    })
-    return out
-}
+pub fn lv_slots_ptr(): i32 { return engineOp(13, 0, 0) }
+pub fn lv_slots_count(): i32 { return engineOp(14, 0, 0) }
+pub fn lv_slot_stride(): i32 { return i32(layout.SLOT_STRIDE) }
 
-pub fn lv_text_stride(): i32 {
-    return i32(layout.TEXT_STRIDE)
-}
-
-pub fn lv_slots_ptr(): i32 {
-    var out: i32 = 0
-    gEngine.with(fn(e: mut &Engine) {
-        out = layout.slotsPtr(&e.out)
-    })
-    return out
-}
-
-pub fn lv_slots_count(): i32 {
-    var out: i32 = 0
-    gEngine.with(fn(e: mut &Engine) {
-        out = i32(e.out.slotLen / layout.SLOT_STRIDE)
-    })
-    return out
-}
-
-pub fn lv_slot_stride(): i32 {
-    return i32(layout.SLOT_STRIDE)
-}
-
-pub fn lv_doc_content_height(): i32 {
-    var out: i32 = 0
-    gEngine.with(fn(e: mut &Engine) {
-        out = i32(e.out.docContentHeight + 0.5f)
-    })
-    return out
-}
+pub fn lv_doc_content_height(): i32 { return engineOp(15, 0, 0) }

@@ -1,0 +1,375 @@
+// Post-Layout Compositor Frustum Scheduler & Hot/Cold Arena Separation.
+// Obeys Milestone 1 protocol-spec.md:
+//   - HotLayoutArena stores ONLY sizing rules & resolved geometry (zero mount lifecycle state).
+//   - ColdSlotTable stores mount_state & defer_mode indexed by child_slot_id.
+//   - Post-layout frustum pass classifies unfetched images & unmounted slots into
+//     RFC 9218 urgencies (viewport=1, skirt=5 incremental, cancel > 2*vh, prefetch=6).
+
+import "./lexsh"
+
+extern "c" fn bytesAddr(b: &[byte]): int as "lxllib_bytes_addr"
+extern "c" fn i32SliceAddr(b: &[i32]): int as "lxllib_i32_addr"
+
+// Mount lifecycle states (strictly in ColdSlotTable)
+pub const MOUNT_UNMOUNTED: int = 0
+pub const MOUNT_CONNECTING: int = 1
+pub const MOUNT_ACTIVE: int = 2
+pub const MOUNT_SUSPENDED: int = 3
+
+// Scheduler command kinds
+pub const SCHED_FETCH_IMAGE: int = 1
+pub const SCHED_MOUNT_OPEN: int = 2
+pub const SCHED_CANCEL: int = 3
+pub const SCHED_PREFETCH: int = 4
+
+// Zero-copy command buffer stride (in i32 words):
+// [cmdKind, slotId, urgency, incremental, reqW, surfaceType, uriPtr, uriLen]
+pub const SCHED_CMD_STRIDE: int = 8
+
+// Hot layout arrays: strictly geometry & sizing rules, zero lifecycle state!
+pub type HotLayoutArena = record {
+    pub ruleW: []i32
+    pub ruleH: []i32
+    pub compW: []float
+    pub compH: []float
+    pub absX: []float
+    pub absY: []float
+    pub count: int
+}
+
+pub fn newHotArena(): HotLayoutArena {
+    return HotLayoutArena{
+        ruleW: [],
+        ruleH: [],
+        compW: [],
+        compH: [],
+        absX: [],
+        absY: [],
+        count: 0
+    }
+}
+
+pub fn resetHotArena(h: mut &HotLayoutArena) {
+    h.count = 0
+}
+
+pub fn pushHotNode(h: mut &HotLayoutArena, rw: int, rh: int, x: float, y: float, w: float, hc: float) {
+    let i = h.count
+    if i < len(h.ruleW) {
+        h.ruleW[i] = i32(rw)
+        h.ruleH[i] = i32(rh)
+        h.compW[i] = w
+        h.compH[i] = hc
+        h.absX[i] = x
+        h.absY[i] = y
+    } else {
+        append(mut &h.ruleW, i32(rw))
+        append(mut &h.ruleH, i32(rh))
+        append(mut &h.compW, w)
+        append(mut &h.compH, hc)
+        append(mut &h.absX, x)
+        append(mut &h.absY, y)
+    }
+    h.count += 1
+}
+
+// Cold slot metadata entry (indexed by slotId - 1)
+pub type ColdSlot = record {
+    pub slotId: int
+    pub key: str
+    pub uri: str
+    pub surfaceType: int
+    pub deferMode: int
+    pub mountState: int
+    pub lastUrgency: int
+    pub lastReqW: int
+    pub frameSeen: int
+    pub absX: float
+    pub absY: float
+    pub compW: float
+    pub compH: float
+    pub clipX: float
+    pub clipY: float
+    pub clipW: float
+    pub clipH: float
+    pub lastDist: float
+}
+
+pub type FrustumScheduler = record {
+    pub slots: []ColdSlot
+    pub dpr: float
+    pub metered: bool
+    pub frameSeq: int
+    pub cmdBuf: []i32
+    pub cmdOffs: []i32
+    pub cmdLen: int
+    pub cmdArena: str
+}
+
+pub fn newScheduler(): FrustumScheduler {
+    return FrustumScheduler{
+        slots: [],
+        dpr: 1.0f,
+        metered: false,
+        frameSeq: 0,
+        cmdBuf: [],
+        cmdOffs: [],
+        cmdLen: 0,
+        cmdArena: ""
+    }
+}
+
+pub fn clearSlots(s: mut &FrustumScheduler) {
+    s.slots = []
+    s.cmdLen = 0
+    s.cmdArena.clear()
+}
+
+pub fn beginFrame(s: mut &FrustumScheduler) {
+    s.frameSeq += 1
+    s.cmdLen = 0
+    s.cmdArena.clear()
+}
+
+fn pushCmdI32(s: mut &FrustumScheduler, v: i32) {
+    if s.cmdLen < len(s.cmdBuf) {
+        s.cmdBuf[s.cmdLen] = v
+    } else {
+        append(mut &s.cmdBuf, v)
+    }
+    s.cmdLen += 1
+}
+
+pub fn emitCmd(
+    s: mut &FrustumScheduler,
+    cmdKind: int,
+    slotId: int,
+    urgency: int,
+    incremental: int,
+    reqW: int,
+    surfaceType: int,
+    uri: &str
+) {
+    let idx = s.cmdLen / SCHED_CMD_STRIDE
+    let off = len(s.cmdArena)
+    s.cmdArena += uri
+    if idx < len(s.cmdOffs) {
+        s.cmdOffs[idx] = i32(off)
+    } else {
+        append(mut &s.cmdOffs, i32(off))
+    }
+    pushCmdI32(mut &s, i32(cmdKind))
+    pushCmdI32(mut &s, i32(slotId))
+    pushCmdI32(mut &s, i32(urgency))
+    pushCmdI32(mut &s, i32(incremental))
+    pushCmdI32(mut &s, i32(reqW))
+    pushCmdI32(mut &s, i32(surfaceType))
+    pushCmdI32(mut &s, i32(off))
+    pushCmdI32(mut &s, i32(len(uri)))
+}
+
+// Register or update a slot's post-layout geometry in the cold metadata table.
+// Returns stable 1-based child_slot_id.
+pub fn recordSlot(
+    s: mut &FrustumScheduler,
+    key: &str,
+    uri: &str,
+    surfaceType: int,
+    deferMode: int,
+    x: float, y: float, w: float, h: float,
+    clipX: float, clipY: float, clipW: float, clipH: float
+): int {
+    for i in 0..len(s.slots) {
+        if s.slots[i].key == key {
+            if s.slots[i].uri != uri {
+                s.slots[i].uri = uri.clone()
+            }
+            s.slots[i].surfaceType = surfaceType
+            s.slots[i].deferMode = deferMode
+            s.slots[i].absX = x
+            s.slots[i].absY = y
+            s.slots[i].compW = w
+            s.slots[i].compH = h
+            s.slots[i].clipX = clipX
+            s.slots[i].clipY = clipY
+            s.slots[i].clipW = clipW
+            s.slots[i].clipH = clipH
+            s.slots[i].frameSeen = s.frameSeq
+            return s.slots[i].slotId
+        }
+    }
+    let sid = len(s.slots) + 1
+    append(mut &s.slots, ColdSlot{
+        slotId: sid,
+        key: key.clone(),
+        uri: uri.clone(),
+        surfaceType: surfaceType,
+        deferMode: deferMode,
+        mountState: MOUNT_UNMOUNTED,
+        lastUrgency: 0,
+        lastReqW: 0,
+        frameSeen: s.frameSeq,
+        absX: x,
+        absY: y,
+        compW: w,
+        compH: h,
+        clipX: clipX,
+        clipY: clipY,
+        clipW: clipW,
+        clipH: clipH,
+        lastDist: 0.0f
+    })
+    return sid
+}
+
+fn ceilPos(v: float): int {
+    if v <= 0.0f { return 0 }
+    let i = int(v)
+    if float(i) < v { return i + 1 }
+    return i
+}
+
+fn slotDistToClip(sl: &ColdSlot): float {
+    var dx = 0.0f
+    if sl.absX + sl.compW < sl.clipX {
+        dx = sl.clipX - (sl.absX + sl.compW)
+    } else if sl.absX > sl.clipX + sl.clipW {
+        dx = sl.absX - (sl.clipX + sl.clipW)
+    }
+    var dy = 0.0f
+    if sl.absY + sl.compH < sl.clipY {
+        dy = sl.clipY - (sl.absY + sl.compH)
+    } else if sl.absY > sl.clipY + sl.clipH {
+        dy = sl.absY - (sl.clipY + sl.clipH)
+    }
+    if dx > dy { return dx }
+    return dy
+}
+
+// Post-layout frustum pass: runs right after layout resolves exact (x, y, compW, compH).
+pub fn runFrustumPass(s: mut &FrustumScheduler, viewH: float) {
+    let skirtPx = if s.metered { 0.5f * viewH } else { 1.5f * viewH }
+    let cancelPx = 2.0f * viewH
+
+    for i in 0..len(s.slots) {
+        if s.slots[i].frameSeen != s.frameSeq { continue }
+        let d = slotDistToClip(&s.slots[i])
+        s.slots[i].lastDist = d
+        let surf = s.slots[i].surfaceType
+        let st = s.slots[i].mountState
+        let sid = s.slots[i].slotId
+        let uri = s.slots[i].uri.clone()
+
+        if surf == lexsh.SURF_IMAGE {
+            let reqW = ceilPos(s.slots[i].compW * s.dpr)
+            if d == 0.0f {
+                if st == MOUNT_UNMOUNTED || (st == MOUNT_CONNECTING && s.slots[i].lastUrgency > 1) {
+                    s.slots[i].mountState = MOUNT_CONNECTING
+                    s.slots[i].lastUrgency = 1
+                    s.slots[i].lastReqW = reqW
+                    emitCmd(mut &s, SCHED_FETCH_IMAGE, sid, 1, 0, reqW, surf, &uri)
+                }
+            } else if d <= skirtPx {
+                if st == MOUNT_UNMOUNTED {
+                    s.slots[i].mountState = MOUNT_CONNECTING
+                    s.slots[i].lastUrgency = 5
+                    s.slots[i].lastReqW = reqW
+                    emitCmd(mut &s, SCHED_FETCH_IMAGE, sid, 5, 1, reqW, surf, &uri)
+                }
+            } else if d > cancelPx && st == MOUNT_CONNECTING {
+                s.slots[i].mountState = MOUNT_UNMOUNTED
+                s.slots[i].lastUrgency = 0
+                emitCmd(mut &s, SCHED_CANCEL, sid, 0, 0, 0, surf, &uri)
+            }
+        } else {
+            let dm = s.slots[i].deferMode
+            if dm == lexsh.DEFER_CLICK {
+                // Remains UNMOUNTED until explicit hit-test click activates it!
+                continue
+            }
+            if dm == lexsh.DEFER_EAGER {
+                if st == MOUNT_UNMOUNTED {
+                    s.slots[i].mountState = MOUNT_CONNECTING
+                    s.slots[i].lastUrgency = 1
+                    emitCmd(mut &s, SCHED_MOUNT_OPEN, sid, 1, 0, 0, surf, &uri)
+                }
+            } else {
+                // DEFER_VISIBLE
+                if d == 0.0f {
+                    if st == MOUNT_UNMOUNTED {
+                        s.slots[i].mountState = MOUNT_CONNECTING
+                        s.slots[i].lastUrgency = 1
+                        emitCmd(mut &s, SCHED_MOUNT_OPEN, sid, 1, 0, 0, surf, &uri)
+                    }
+                } else if d <= skirtPx {
+                    if st == MOUNT_UNMOUNTED {
+                        s.slots[i].mountState = MOUNT_CONNECTING
+                        s.slots[i].lastUrgency = 5
+                        emitCmd(mut &s, SCHED_MOUNT_OPEN, sid, 5, 1, 0, surf, &uri)
+                    }
+                } else if d > cancelPx && st == MOUNT_CONNECTING {
+                    s.slots[i].mountState = MOUNT_UNMOUNTED
+                    s.slots[i].lastUrgency = 0
+                    emitCmd(mut &s, SCHED_CANCEL, sid, 0, 0, 0, surf, &uri)
+                }
+            }
+        }
+    }
+}
+
+pub fn activateClickSlot(s: mut &FrustumScheduler, slotId: int): bool {
+    let idx = slotId - 1
+    if idx < 0 || idx >= len(s.slots) { return false }
+    if s.slots[idx].mountState == MOUNT_UNMOUNTED {
+        s.slots[idx].mountState = MOUNT_CONNECTING
+        s.slots[idx].lastUrgency = 1
+        let uri = s.slots[idx].uri.clone()
+        let surf = s.slots[idx].surfaceType
+        emitCmd(mut &s, SCHED_MOUNT_OPEN, slotId, 1, 0, 0, surf, &uri)
+        return true
+    }
+    return false
+}
+
+pub fn setSlotState(s: mut &FrustumScheduler, slotId: int, state: int) {
+    let idx = slotId - 1
+    if idx >= 0 && idx < len(s.slots) {
+        s.slots[idx].mountState = state
+    }
+}
+
+pub fn getSlotState(s: &FrustumScheduler, slotId: int): int {
+    let idx = slotId - 1
+    if idx >= 0 && idx < len(s.slots) {
+        return s.slots[idx].mountState
+    }
+    return -1
+}
+
+pub fn getSlotDefer(s: &FrustumScheduler, slotId: int): int {
+    let idx = slotId - 1
+    if idx >= 0 && idx < len(s.slots) {
+        return s.slots[idx].deferMode
+    }
+    return -1
+}
+
+pub fn finalizeCmds(s: mut &FrustumScheduler) {
+    if len(s.cmdArena) == 0 || s.cmdLen == 0 { return }
+    let bs = s.cmdArena.bytes()
+    let baseAddr = i32(bytesAddr(&bs))
+    let count = s.cmdLen / SCHED_CMD_STRIDE
+    for i in 0..count {
+        let idx = i * SCHED_CMD_STRIDE + 6
+        s.cmdBuf[idx] = s.cmdOffs[i] +% baseAddr
+    }
+}
+
+pub fn cmdsPtr(s: &FrustumScheduler): i32 {
+    if s.cmdLen == 0 { return 0 }
+    return i32(i32SliceAddr(&s.cmdBuf))
+}
+
+pub fn cmdsCount(s: &FrustumScheduler): i32 {
+    return i32(s.cmdLen / SCHED_CMD_STRIDE)
+}
