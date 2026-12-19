@@ -6,6 +6,12 @@ LexJS (v3) is built from first principles around modern Linux `x86-64-v3` hardwa
 
 > **Status.** LexJS v3 lives in [`lexjs/`](lexjs/) and passes **17/17 Octane 2.0**, **26/26 SunSpider 1.0.2**, **20/20 Speedometer 3.1** (Score **9.37** / `106.74 ms` geomean integrated with [LexWeb](LEXWEB.md)), the full **ES6–ES2023** test suite, and the embedding/GC safety suite with zero detected memory leaks (`LXL_CHECK=1`). See [Current status & limitations](#current-status--limitations).
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexjs-size-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexjs-size-light.svg">
+  <img alt="LexJS v3 codebase size vs QuickJS and V8, plus Octane 2.0 score and score per 1K LOC" src="lexell/docs/charts/lexjs-size-light.svg">
+</picture>
+
 ## What makes it different
 
 - **Fast without an SSA IR.** At a fixed **3.8 GHz** clock (turbo boost off, eliminating thermal variance), LexJS scores **13,627** geomean on **Octane 2.0 (17/17)** — **3.79× faster than QuickJS** (`3,592`, winning **16/17**) and **2.40× faster than V8 `--jitless`** (`5,675`, winning **12/17**), reaching **15.3× QuickJS / 53% of V8 JIT** on `Box2D` (`74,133`) and **7.0× QuickJS / 36% of V8 JIT** on `NavierStokes` (`16,800`). On **SunSpider 1.0.2 (26/26)**, LexJS finishes in **203.4 ms** total — **2.21× faster than QuickJS** (`448.8 ms`, winning **25/26**), **1.66× faster than V8 `--jitless`** (`337.7 ms`, winning **18/26**), and faster than full **V8 JIT** on **8 of 26** tests.
@@ -19,7 +25,7 @@ LexJS (v3) is built from first principles around modern Linux `x86-64-v3` hardwa
 
 Measured on an **AMD Ryzen 7 8745HS** running Linux `x86_64` at a **fixed 3.8 GHz clock** (CPU turbo boost disabled to eliminate thermal throttling variance) via [`lexweb/benchmarks/run_js_bench.py`](lexweb/benchmarks/run_js_bench.py) (19 December 2026). All four engines ran on the same machine at the same fixed clock with the same unmodified benchmark suites:
 
-- **LexJS v3** — `lexjs/cli/lexjs_cli.lxl` compiled with `lxlc -O` (2.0 MB binary, 3-run median)
+- **LexJS v3** — `lexjs/cli/lexjs_cli.lxl` compiled with `lxlc -O` (2.1 MB binary / 2.0 MB stripped, 3-run median)
 - **QuickJS** — Fabrice Bellard's QuickJS (`2026-06-04`, C bytecode interpreter)
 - **V8 `--jitless`** — Node.js `v26.14.0` running V8's Ignition bytecode interpreter without JIT
 - **V8 JIT** — Node.js `v26.14.0` running V8's full multi-tier optimizing JIT (Sparkplug + Maglev + TurboFan) as the reference ceiling
@@ -134,22 +140,33 @@ Key design choices:
 
 ## Codebase & footprint
 
-The standalone CLI binary is **2.0 MB** (`lxlc -O`). The entire core engine is **42,311 LOC** across 11 pure-Lexell source files:
+The standalone CLI binary is **2.1 MB** (`2.0 MB` stripped, `lxlc -O`) compared to **2.9 MB** stripped for QuickJS (`qjs`) and **146 MB** for Node.js `v26.14.0` (V8 + ICU + libuv). Across source lines of code (excluding tests and third-party dependencies):
+
+| Engine | Core source LOC | Files | Relative size | Octane 2.0 (3.8 GHz) | Octane / 1K LOC |
+|---|---:|---:|---:|---:|---:|
+| **LexJS v3** (`lexjs/*.lxl`, 2-tier JIT + RegExp JIT) | **43,504** | **11** | **1.0×** | **13,627** | **313** |
+| **QuickJS** (`2026-06-04`, core `.c`/`.h`, no JIT) | 82,256 *(133,771 w/ `intl/`)* | 15 | 1.9× *(3.1×)* | 3,592 | 44 |
+| **V8** (`src/` + `include/`, x64 JS-only, excl. `wasm/` & other arches) | 1,334,748 | 2,912 | 30.7× | 5,675 (`--jitless`) / 76,316 (JIT) | 4.3 / 57 |
+| **V8** (`src/` + `include/`, all targets + WebAssembly) | 1,936,216 | 3,410 | 44.5× | 5,675 (`--jitless`) / 76,316 (JIT) | 2.9 / 39 |
+
+For scale, V8's `src/regexp/` subsystem alone (**50,225 LOC**) is larger than the entire LexJS v3 engine (**43,504 LOC**), `src/maglev/` alone is **124,732 LOC** (`2.9×`), and `src/compiler/` alone is **356,628 LOC** (`8.2×`).
+
+### LexJS v3 module breakdown (**43,504 LOC** across 11 pure-Lexell files)
 
 | File | Lines | Role |
 |---|---:|---|
 | [`lexjs/js_val.lxl`](lexjs/js_val.lxl) | 248 | Dual-Bank 64-bit NaN-boxed `JsVal` and 0–6B inline strings |
 | [`lexjs/js_json.lxl`](lexjs/js_json.lxl) | 436 | Fast native `JSON.parse` / `JSON.stringify` implementation |
-| [`lexjs/js_bc.lxl`](lexjs/js_bc.lxl) | 502 | 32-bit bytecode ISA and 64-byte `ICDescriptor64` layout |
+| [`lexjs/js_bc.lxl`](lexjs/js_bc.lxl) | 519 | 32-bit bytecode ISA and 64-byte `ICDescriptor64` layout |
 | [`lexjs/js_regex_bt.lxl`](lexjs/js_regex_bt.lxl) | 533 | Backtracking RegExp AST parser & engine (backreferences & lookarounds) |
-| [`lexjs/x64_v3.lxl`](lexjs/x64_v3.lxl) | 688 | `x86-64-v3` (SSE2 / AVX2 / FMA3 / BMI2) machine-code emitter |
+| [`lexjs/x64_v3.lxl`](lexjs/x64_v3.lxl) | 691 | `x86-64-v3` (SSE2 / AVX2 / FMA3 / BMI2) machine-code emitter |
 | [`lexjs/js_regex_jit.lxl`](lexjs/js_regex_jit.lxl) | 1,133 | Native `x86-64` RegExp JIT with AVX2 scanning & `W^X` code arena |
-| [`lexjs/js_cage.lxl`](lexjs/js_cage.lxl) | 3,151 | 4 GB pointer cage, Cheney Nursery, bitmap Major GC, card table, hidden classes, SwissTables, UTF-16/ropes |
+| [`lexjs/js_cage.lxl`](lexjs/js_cage.lxl) | 3,272 | 4 GB pointer cage, Cheney Nursery, bitmap Major GC, card table, hidden classes, SwissTables, UTF-16/ropes |
 | [`lexjs/js_t2_loop.lxl`](lexjs/js_t2_loop.lxl) | 5,167 | Non-SSA Tier-2 unboxed loop JIT: LICM, `FlatLoop` inlining, `Fact`-pass BCE, 4-wide AVX2/FMA3 vectorizer |
-| [`lexjs/js_compile.lxl`](lexjs/js_compile.lxl) | 6,784 | Single-pass AST-less ES6–ES2023 compiler with lazy function pre-parsing & ES modules |
-| [`lexjs/js_jit.lxl`](lexjs/js_jit.lxl) | 10,716 | Tier-1 x86-64 JIT, strict `W^X` arena, scalar/AVX2 PICs, depth-2 inlining, VRSR, LBBV cold stubs |
-| [`lexjs/js_vm.lxl`](lexjs/js_vm.lxl) | 12,953 | Tier-0 bytecode interpreter, IC pre-warmer, ES6–ES2023 built-ins, Promises, generators, modules |
-| **Core engine total** | **42,311** | **11 pure-Lexell modules** (+ 118 LOC CLI) |
+| [`lexjs/js_compile.lxl`](lexjs/js_compile.lxl) | 6,790 | Single-pass AST-less ES6–ES2023 compiler with lazy function pre-parsing & ES modules |
+| [`lexjs/js_jit.lxl`](lexjs/js_jit.lxl) | 11,464 | Tier-1 x86-64 JIT, strict `W^X` arena, scalar/AVX2 PICs, depth-2 inlining, VRSR, LBBV cold stubs |
+| [`lexjs/js_vm.lxl`](lexjs/js_vm.lxl) | 13,251 | Tier-0 bytecode interpreter, IC pre-warmer, ES6–ES2023 built-ins, O(1) Map/Set, Promises, generators, modules |
+| **Core engine total** | **43,504** | **11 pure-Lexell modules** (+ 118 LOC CLI) |
 
 ## Build, run, and benchmark
 

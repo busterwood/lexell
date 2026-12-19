@@ -1255,6 +1255,106 @@ def make_lexell_xml_chart(theme_name: str) -> str:
     return svg_wrap(w, h, "\n".join(parts), t)
 
 
+def make_lexjs_size_chart(theme_name: str) -> str:
+    t = THEMES[theme_name]
+    w, h = 840, 462
+    parts = [
+        text_el(22, 30, "LexJS v3 — Codebase Size vs QuickJS & V8", size=15.5, fill=t["title"], weight="700"),
+        text_el(22, 48, "Measured core source lines (excl. tests & third-party) and Octane 2.0 efficiency at fixed 3.8 GHz", size=11.5, fill=t["sub"]),
+        draw_legend([
+            ("LexJS v3 (2-tier JIT)", t["lex"]),
+            ("QuickJS (no JIT)", t["peer2"]),
+            ("V8 (x64 JS-only)", t["peer1"]),
+            ("V8 (all targets + Wasm)", t["peer3"]),
+        ], 22, 70, t),
+    ]
+
+    # Top panel: linear-scale source codebase size
+    px, py, pw, ph = 22, 84, 796, 200
+    parts.append(f'  <rect x="{px}" y="{py}" width="{pw}" height="{ph}" rx="8" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
+    parts.append(text_el(px + 14, py + 22, "Source Codebase Size (Lines of Code — true linear scale, lower is smaller)", size=12.5, fill=t["title"], weight="700"))
+
+    left = px + 168
+    right = px + pw - 152
+    bar_span = right - left
+    max_loc = 2_000_000.0
+    grid_top = py + 34
+    grid_bot = py + 152
+    for tick, label in [(0, "0"), (500_000, "500K"), (1_000_000, "1.0M"), (1_500_000, "1.5M"), (2_000_000, "2.0M")]:
+        tx = left + (tick / max_loc) * bar_span
+        parts.append(f'  <line x1="{tx:.1f}" y1="{grid_top}" x2="{tx:.1f}" y2="{grid_bot}" stroke="{t["grid"]}" stroke-width="1"/>')
+        parts.append(text_el(tx, grid_bot + 14, label, size=10.0, fill=t["sub"], anchor="middle"))
+
+    loc_rows = [
+        ("LexJS v3 (2-tier JIT)", 43_504, 0, t["lex"], True, "43.5K LOC  (11 files · 1.0×)"),
+        ("QuickJS (no JIT)", 82_256, 133_771, t["peer2"], False, "82.3K core / 133.8K w/ intl  (1.9×–3.1×)"),
+        ("V8 (x64 JS-only)", 1_334_748, 0, t["peer1"], False, "1.33M LOC  (30.7×)"),
+        ("V8 (all src + include)", 1_936_216, 0, t["peer3"], False, "1.94M LOC  (44.5×)"),
+    ]
+    ry = grid_top + 6
+    for rlabel, val, ext_val, col, bold, vtxt in loc_rows:
+        bh = 20.0
+        parts.append(text_el(left - 10, ry + 14, rlabel, size=11.5, fill=t["label"], weight="600" if bold else "400", anchor="end"))
+        if ext_val > val:
+            ew = max(2.0, (ext_val / max_loc) * bar_span)
+            parts.append(f'  <rect x="{left:.1f}" y="{ry:.1f}" width="{ew:.1f}" height="{bh:.1f}" rx="3" fill="{col}" fill-opacity="0.32"/>')
+        bw = max(3.0, (val / max_loc) * bar_span)
+        parts.append(f'  <rect x="{left:.1f}" y="{ry:.1f}" width="{bw:.1f}" height="{bh:.1f}" rx="3" fill="{col}"/>')
+        label_x = left + (max(ew if ext_val > val else 0.0, bw)) + 8
+        parts.append(text_el(label_x, ry + 14, vtxt, size=10.5, fill=t["val"] if bold else t["val_muted"], weight="700" if bold else "500"))
+        ry += 28
+
+    parts.append(text_el(
+        px + 14, py + ph - 12,
+        "For scale: V8's src/regexp/ alone (50.2K LOC) is larger than all of LexJS v3 (43.5K); src/compiler/ alone is 356.6K LOC (8.2×).",
+        size=10.5, fill=t["badge_fg"], weight="600"
+    ))
+
+    # Bottom-left panel: Octane 2.0 score
+    # Bottom-right panel: Octane 2.0 score per 1K LOC (codebase efficiency)
+    def draw_mini_panel(mx, my, mw, mh, title, rows, max_v, sub_note):
+        parts.append(f'  <rect x="{mx}" y="{my}" width="{mw}" height="{mh}" rx="8" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
+        parts.append(text_el(mx + 14, my + 22, title, size=12.0, fill=t["title"], weight="700"))
+        bleft = mx + 104
+        bspan = mw - 210
+        cy = my + 38
+        for rname, rval, col, bold, rtxt in rows:
+            bh = 16.0
+            parts.append(text_el(bleft - 8, cy + 12, rname, size=11.0, fill=t["label"], weight="600" if bold else "400", anchor="end"))
+            bw = max(3.0, (rval / max_v) * bspan)
+            parts.append(f'  <rect x="{bleft:.1f}" y="{cy:.1f}" width="{bw:.1f}" height="{bh:.1f}" rx="3" fill="{col}"/>')
+            parts.append(text_el(bleft + bw + 7, cy + 12, rtxt, size=10.5, fill=t["val"] if bold else t["val_muted"], weight="700" if bold else "500"))
+            cy += 23
+        parts.append(text_el(mx + 14, my + mh - 11, sub_note, size=10.0, fill=t["sub"]))
+
+    draw_mini_panel(
+        22, 298, 390, 148,
+        "Octane 2.0 Geomean (fixed 3.8 GHz, higher ↑)",
+        [
+            ("LexJS v3", 13_627, t["lex"], True, "13,627  (3.8× QJS)"),
+            ("QuickJS", 3_592, t["peer2"], False, "3,592"),
+            ("V8 --jitless", 5_675, t["peer1"], False, "5,675"),
+            ("V8 full JIT", 76_316, t["peer3"], False, "76,316"),
+        ],
+        85_000.0,
+        "Stripped CLI binary: LexJS 2.0 MB · QuickJS 2.9 MB · Node/V8 146 MB"
+    )
+    draw_mini_panel(
+        428, 298, 390, 148,
+        "Octane Score per 1K LOC (higher ↑)",
+        [
+            ("LexJS v3", 313.2, t["lex"], True, "313 / 1K  (5.5× V8)"),
+            ("V8 full JIT", 57.2, t["peer3"], False, "57 / 1K  (x64 JS)"),
+            ("QuickJS", 43.7, t["peer2"], False, "44 / 1K  (core)"),
+            ("V8 --jitless", 4.3, t["peer1"], False, "4.3 / 1K  (x64 JS)"),
+        ],
+        340.0,
+        "V8 uses x64 JS-only LOC (1.33M); QuickJS uses core LOC (82.3K)"
+    )
+
+    return svg_wrap(w, h, "\n".join(parts), t)
+
+
 GENERATORS = {
     "lexell-http": make_http_chart,
     "lexell-compile": make_compile_chart,
@@ -1276,11 +1376,16 @@ GENERATORS = {
     "lexdb-match-recognize": make_lexdb_match_recognize_chart,
     "lexdb-compression": make_lexdb_compression_chart,
     "lxa-summary": make_lxa_summary_chart,
+    "lexjs-size": make_lexjs_size_chart,
 }
 
 
 def main():
+    import sys
+    wanted = set(sys.argv[1:]) if len(sys.argv) > 1 else set(GENERATORS.keys())
     for name, fn in GENERATORS.items():
+        if name not in wanted:
+            continue
         for theme in ("light", "dark"):
             out = OUT_DIR / f"{name}-{theme}.svg"
             out.write_text(fn(theme), encoding="utf-8")
