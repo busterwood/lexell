@@ -275,5 +275,36 @@ assert.equal(sel.suppressLinkClick, true);
 assert.ok(sel.getSelectedText().includes('Pascal'), 'Drag starting on link selects link text');
 assert.equal(sel.consumeSuppressedLinkClick(), true, 'Drag on link suppresses click navigation');
 sel.onPointerUp();
-console.log('PASS [8/8] Link drag selects text & suppresses navigation; normal click navigates cleanly');
+console.log('PASS [8/9] Link drag selects text & suppresses navigation; normal click navigates cleanly');
+
+// [9] Regression test: scrolling a tall <Scroll> list then switching to a shorter list must NOT cause an infinite lv_tick loop!
+const shellWithScroll = `<Shell dir="col" w="grow" h="grow">
+  <Viewport w="fixed(360)" h="grow">
+    <Mount module="threads" src="/mail/threads" defer="eager" />
+  </Viewport>
+</Shell>`;
+let tallList = '<Col w="grow" h="grow"><Scroll id="thread-list" w="grow" h="grow(1)" pad="2" gap="1">';
+for (let i = 0; i < 40; i++) tallList += `<Item id="t${i}" h="fixed(64)"><Text>Thread ${i}</Text></Item>`;
+tallList += '</Scroll></Col>';
+const shortList = '<Col w="grow" h="grow"><Scroll id="thread-list" w="grow" h="grow(1)" pad="2" gap="1"><Item id="s0" h="fixed(64)"><Text>Holiday 1</Text></Item></Scroll></Col>';
+
+withStr(shellWithScroll, (p, n) => ex.lv_load_shell(p, n));
+withStr('/mail/threads', (kp, kn) => withStr(tallList, (dp, dn) => ex.lv_mount_stream(kp, kn, 1, dp, dn)));
+mockHost.render();
+// Scroll tall list down by 500px
+assert.equal(ex.lv_wheel(120, 200, 0, 500), 1);
+for (let f = 0; f < 3; f++) { ex.lv_tick(16); mockHost.render(); }
+// Switch to short list (maxScroll = 0)
+withStr('/mail/threads', (kp, kn) => withStr(shortList, (dp, dn) => ex.lv_mount_stream(kp, kn, 1, dp, dn)));
+mockHost.render();
+// lv_tick must settle immediately to 0 (no infinite layout/render loop!)
+let stuckFrames = 0;
+for (let f = 0; f < 10; f++) {
+  const m = ex.lv_tick(16);
+  if (m & 1) { mockHost.render(); stuckFrames++; }
+  if (m === 0) break;
+}
+assert.ok(stuckFrames <= 2, `Expected lv_tick to settle immediately after switching to short list, got stuckFrames=${stuckFrames}`);
+assert.equal(ex.lv_tick(16), 0, 'lv_tick must return 0 once settled on shorter scroll pane');
+console.log('PASS [9/9] Tall-to-short scroll pane transition settles cleanly (0 infinite lv_tick loop)');
 console.log('\nALL STAGE 5 TEXT SELECTION TESTS PASSED!');
