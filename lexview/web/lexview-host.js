@@ -275,8 +275,26 @@ export class LexViewHost {
 
   _bindInputHandlers() {
     const pt = (e) => { const r = this.canvas.getBoundingClientRect(); return [Math.round(e.clientX - r.left), Math.round(e.clientY - r.top)]; };
+    let touchDrag = null;
     this.canvas.addEventListener('pointermove', (e) => {
       if (!this.ex) return;
+      if (e.pointerType === 'touch') {
+        if (!touchDrag || touchDrag.id !== e.pointerId) return;
+        const now = performance.now();
+        const dy = touchDrag.lastY - e.clientY, dx = touchDrag.lastX - e.clientX;
+        touchDrag.moved += Math.abs(dy) + Math.abs(dx);
+        touchDrag.lastY = e.clientY; touchDrag.lastX = e.clientX;
+        touchDrag.vy = (dy / Math.max(1, now - touchDrag.lastT)) * 16;
+        touchDrag.lastT = now;
+        if (touchDrag.moved > 8) {
+          touchDrag.scrolling = true;
+          if (this.ex.lv_wheel(touchDrag.x, touchDrag.y, Math.round(dx), Math.round(dy))) {
+            this.render();
+            this._ensureTickLoop();
+          }
+        }
+        return;
+      }
       const [x, y] = pt(e);
       const cur = this.ex.lv_pointer_move(x, y);
       this.canvas.style.cursor = CURSORS[cur] || 'default';
@@ -286,6 +304,11 @@ export class LexViewHost {
     this.canvas.addEventListener('pointerdown', (e) => {
       if (!this.ex) return;
       const [x, y] = pt(e);
+      if (e.pointerType === 'touch') {
+        touchDrag = { id: e.pointerId, x, y, lastX: e.clientX, lastY: e.clientY, moved: 0, scrolling: false, vy: 0, lastT: performance.now() };
+        try { this.canvas.setPointerCapture(e.pointerId); } catch {}
+        return;
+      }
       if (this.ex.lv_pointer_down(x, y)) {
         this._drainEvents();
         this._drainScheduler();
@@ -295,7 +318,37 @@ export class LexViewHost {
     window.addEventListener('pointerup', (e) => {
       if (!this.ex) return;
       const [x, y] = pt(e);
+      if (e.pointerType === 'touch' && touchDrag && touchDrag.id === e.pointerId) {
+        const td = touchDrag;
+        touchDrag = null;
+        if (!td.scrolling) {
+          // Clean tap (<= 8px travel): activate item/input/button now!
+          if (this.ex.lv_pointer_down(td.x, td.y)) {
+            this._drainEvents();
+            this._drainScheduler();
+            this.render();
+          }
+          if (this.ex.lv_pointer_up(td.x, td.y)) this.render();
+        } else if (Math.abs(td.vy) > 1.5) {
+          // Smooth inertial coast after finger lift
+          let vy = Math.max(-52, Math.min(52, td.vy));
+          const coast = () => {
+            if (!this.ex || Math.abs(vy) < 0.6 || touchDrag) return;
+            if (this.ex.lv_wheel(td.x, td.y, 0, Math.round(vy))) {
+              this.render();
+              this._ensureTickLoop();
+            }
+            vy *= 0.91;
+            requestAnimationFrame(coast);
+          };
+          requestAnimationFrame(coast);
+        }
+        return;
+      }
       if (this.ex.lv_pointer_up(x, y)) this.render();
+    });
+    window.addEventListener('pointercancel', (e) => {
+      if (touchDrag && touchDrag.id === e.pointerId) touchDrag = null;
     });
     this.canvas.addEventListener('wheel', (e) => {
       if (!this.ex) return;

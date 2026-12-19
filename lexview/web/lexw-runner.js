@@ -40,15 +40,34 @@ export class LexWWidgetSurface {
     this.h = 206;
     this.ready = this.boot();
 
+    let wTouch = null;
     this.canvas.addEventListener('pointerdown', (e) => {
       if (!this.ex) return;
+      if (e.pointerType === 'touch') {
+        wTouch = { id: e.pointerId, x: e.clientX, y: e.clientY, moved: 0 };
+        return;
+      }
       e.stopPropagation();
       const rect = this.canvas.getBoundingClientRect();
       const x = Math.round(e.clientX - rect.left);
       const y = Math.round(e.clientY - rect.top);
-      if (this.ex.lexw_pointer_down(x, y)) {
-        this.render();
-      }
+      if (this.ex.lexw_pointer_down(x, y)) this.render();
+    });
+    this.canvas.addEventListener('pointermove', (e) => {
+      if (!wTouch || wTouch.id !== e.pointerId) return;
+      wTouch.moved += Math.abs(e.clientX - wTouch.x) + Math.abs(e.clientY - wTouch.y);
+      wTouch.x = e.clientX; wTouch.y = e.clientY;
+    });
+    this.canvas.addEventListener('pointerup', (e) => {
+      if (!this.ex || !wTouch || wTouch.id !== e.pointerId) return;
+      const moved = wTouch.moved;
+      wTouch = null;
+      if (moved > 8) return; // Dragged to scroll page — do not accidentally tap widget button!
+      e.stopPropagation();
+      const rect = this.canvas.getBoundingClientRect();
+      const x = Math.round(e.clientX - rect.left);
+      const y = Math.round(e.clientY - rect.top);
+      if (this.ex.lexw_pointer_down(x, y)) this.render();
     });
   }
 
