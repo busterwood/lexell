@@ -23,7 +23,7 @@ LexWeb is a clean-room desktop web browser built on [LexUI](LEXUI.md), with no C
 - **Sandboxed per-site tabs.** Each website runs in its own Linux-sandboxed worker process (Landlock + seccomp-BPF). A heavy or misbehaving tab will not freeze the toolbar or crash the rest of your tabs — just press `F5` or click **Reload**.
 - **Built-in ad & tracker shield.** Common tracking scripts and pixels are blocked automatically with a live counter in the toolbar, with no extensions to install.
 - **Familiar everyday controls.** Persistent bookmarks and history with instant address-bar autocomplete, per-tab zoom (`Ctrl++` / `Ctrl+-` / `Ctrl+0`), `Ctrl+Click` background tabs, 14 dark and light themes (`Obsidian Glass`, `Nordic Paper`, `Cupertino`, and more), and a pop-out **Inspect** window (`F12`) for Network, Console, Elements, and Performance.
-- **Small native footprint.** The full browser suite (`lexweb-shell`, `lexweb-tab`, `lexweb-net`, `lexweb-media`, and `lexui-host`) compiles to **~16 MB** total on disk.
+- **Small native footprint.** The full browser suite (`lexweb-shell`, `lexweb-tab`, `lexweb-net`, `lexweb-media`, and `lexui-host`) compiles to **~20 MB** total on disk (with `61,017` core engine LOC in `lexweb/{shell,net,dom,css,js}/` plus the [LexJS](LEXJS.md) v3 JavaScript engine).
 
 ## Screenshots
 
@@ -66,7 +66,53 @@ Typical measured figures on Linux x86-64 (live multi-process mode):
 | Sleeping background tab (`[Z]`, evicted under budget) | **0 MiB** |
 | Default total tab memory cap (`--tab-ram-budget-mb`) | 256 MiB |
 | Quiescent CPU wakeups when idle | **0.00 / sec** |
-| Total compiled binary size (all 5 executables) | **~16 MB** |
+| Total compiled binary size (all 5 executables) | **~20 MB** |
+
+## Web benchmarks (Speedometer 3.1)
+
+LexWeb passes all **20/20** unmodified **Speedometer 3.1** workloads (`800×600` viewport, real HTML5 parse → incremental CSS cascade → cached subtree layout → LexUI display-list emit + [LexJS](LEXJS.md) v3 two-tier JIT, 3-iteration median on AMD Ryzen 7 8745HS Linux `x86_64`, turbo boost enabled across all three browsers):
+
+| Browser | Passing | Geomean (lower is better) | Score (higher is better) |
+|---|---:|---:|---:|
+| **LexWeb (LexJS v3 JIT)** | **20/20** | **106.74 ms** | **9.37** |
+| Chromium (V8 `--jitless`) | 20/20 | 51.16 ms | 19.64 |
+| Chromium (V8 full JIT) | 20/20 | 33.25 ms | 30.31 |
+
+LexWeb runs at **2.09×** of Chromium with V8 `--jitless` overall (reaching **1.14×** on `Perf-Dashboard`, **1.43×** on `Charts-chartjs`, **1.44×** on `NewsSite-Next`, **1.63×** on `TodoMVC-jQuery`, and **1.84×** on `TodoMVC-Preact-Complex-DOM` and `Charts-observable-plot`).
+
+<details>
+<summary>Full 20-suite Speedometer 3.1 breakdown</summary>
+
+| Suite | LexWeb Sync | LexWeb Async | LexWeb Total | Chromium V8 `--jitless` | Ratio vs `--jitless` | Chromium V8 JIT |
+|---|---:|---:|---:|---:|---:|---:|
+| `TodoMVC-JavaScript-ES5` | 72.2 ms | 3.2 ms | **75.3 ms** | 32.8 ms | 2.30× | 27.4 ms |
+| `TodoMVC-JavaScript-ES6-Webpack-Complex-DOM` | 89.7 ms | 12.6 ms | **102.3 ms** | 31.3 ms | 3.27× | 27.1 ms |
+| `TodoMVC-WebComponents` | 26.1 ms | 4.7 ms | **30.8 ms** | 14.3 ms | 2.16× | 17.0 ms |
+| `TodoMVC-React-Complex-DOM` | 152.1 ms | 11.4 ms | **163.5 ms** | 81.5 ms | 2.01× | 31.6 ms |
+| `TodoMVC-React-Redux` | 198.3 ms | 3.0 ms | **201.2 ms** | 99.5 ms | 2.02× | 30.6 ms |
+| `TodoMVC-Backbone` | 75.2 ms | 8.6 ms | **83.8 ms** | 28.2 ms | 2.97× | 23.3 ms |
+| `TodoMVC-Angular-Complex-DOM` | 146.4 ms | 12.1 ms | **158.5 ms** | 80.0 ms | 1.98× | 27.3 ms |
+| `TodoMVC-Vue` | 84.4 ms | 2.7 ms | **87.0 ms** | 29.3 ms | 2.97× | 19.0 ms |
+| `TodoMVC-jQuery` | 218.3 ms | 7.4 ms | **225.7 ms** | 138.4 ms | 1.63× | 93.7 ms |
+| `TodoMVC-Preact-Complex-DOM` | 13.9 ms | 7.2 ms | **21.1 ms** | 11.5 ms | 1.84× | 11.8 ms |
+| `TodoMVC-Svelte-Complex-DOM` | 11.6 ms | 7.2 ms | **18.8 ms** | 9.7 ms | 1.94× | 10.0 ms |
+| `TodoMVC-Lit-Complex-DOM` | 58.9 ms | 10.9 ms | **69.8 ms** | 15.2 ms | 4.59× | 14.4 ms |
+| `NewsSite-Next` | 151.2 ms | 11.4 ms | **162.5 ms** | 113.1 ms | 1.44× | 81.4 ms |
+| `NewsSite-Nuxt` | 218.3 ms | 14.4 ms | **232.7 ms** | 85.9 ms | 2.71× | 62.1 ms |
+| `Editor-CodeMirror` | 61.8 ms | 13.2 ms | **75.0 ms** | 37.0 ms | 2.03× | 18.6 ms |
+| `Editor-TipTap` | 192.0 ms | 5.4 ms | **197.3 ms** | 71.0 ms | 2.78× | 49.4 ms |
+| `Charts-observable-plot` | 129.3 ms | 3.8 ms | **133.0 ms** | 72.2 ms | 1.84× | 41.4 ms |
+| `Charts-chartjs` | 164.2 ms | 1.0 ms | **165.2 ms** | 115.7 ms | 1.43× | 75.0 ms |
+| `React-Stockcharts-SVG` | 248.5 ms | 77.6 ms | **326.1 ms** | 154.1 ms | 2.12× | 70.9 ms |
+| `Perf-Dashboard` | 158.8 ms | 3.3 ms | **162.1 ms** | 142.4 ms | 1.14× | 54.0 ms |
+
+</details>
+
+```sh
+# Reproduce Speedometer 3.1 locally
+./lexell/compiler/out/lxlc -L lexui/host/plat_headless lexweb/benchmarks/run_speedometer3.lxl -O -o lexweb/out/bench-speedometer3
+./lexweb/out/bench-speedometer3 --iters 3
+```
 
 ## Build and run
 
@@ -133,7 +179,7 @@ Usage: lexweb [options] [URL]
 
 ## More documentation
 
-- [LexJS](LEXJS.md) — the clean-room pure-Lexell JavaScript engine (`17.2K` LOC, Tier-1 `x86-64-v3` JIT) slated to replace LexWeb's legacy v2 JS engine.
+- [LexJS](LEXJS.md) — the clean-room pure-Lexell ES6–ES2023 JavaScript engine (`~43.5K` LOC, two-tier non-SSA `x86-64` JIT) powering LexWeb.
 - [LexUI](LEXUI.md) — the native GPU display protocol and widget toolkit powering LexWeb.
 - [LexDesk](LEXDESK.md) — native tiling desktop for LexKernel/LexOS.
 - [Taskman](TASKMAN.md) — native Linux Task Manager rendered with LexUI.
