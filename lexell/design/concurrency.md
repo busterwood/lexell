@@ -50,7 +50,9 @@ section 5 records how it was built.
   that run only C code, never Lexell code, invisible to the language.
   A second, narrow one (2026-11-14, [parallel.md](parallel.md)): `par.map`'s
   pool, whose threads run only closures the compiler has proved pure, with a
-  heap per thread and no count changed across threads.
+  heap per thread and no count changed across threads. A third (2026-12-20,
+  design record only): [cells.md](cells.md)'s Cells, threads that each run
+  their own reactor over a private heap fenced by an MPK protection key.
 
 - **Q1, Q3 to Q8 as recommended** (section 8): processes are the only way to
   use several cores for now; every task is started from a scope; scheduling
