@@ -34,7 +34,11 @@ enum { S_READ = 0, S_WRITE = 1, S_OPEN = 2, S_CLOSE = 3, S_LSEEK = 8, S_MMAP = 9
        S_NANOSLEEP = 35, S_GETPID = 39, S_FORK = 57, S_EXECVE = 59, S_WAIT4 = 61, S_KILL = 62, S_GETCWD = 79, S_READLINK = 89, S_IOCTL = 16,
        S_CHDIR = 80, S_RENAME = 82, S_MKDIR = 83, S_RMDIR = 84, S_UNLINK = 87, S_SYMLINK = 88,
        S_CHMOD = 90, S_GETRLIMIT = 97, S_SIGALTSTACK = 131, S_GETDENTS64 = 217, S_FCNTL = 72,
-       S_CLOCK_GETTIME = 228, S_EXIT_GROUP = 231, S_NEWFSTATAT = 262, S_GETRANDOM = 318 };
+       S_CLOCK_GETTIME = 228, S_EXIT_GROUP = 231, S_NEWFSTATAT = 262, S_GETRANDOM = 318
+#ifdef RT_CELLS
+       , S_ARCH_PRCTL = 158
+#endif
+       };
 
 /* In a dynamically linked program (design/native.md, "Dynamic linking") the dynamic linker
    fills these with libc's exit, getenv and __errno_location, so that the runtime ends the
@@ -288,7 +292,25 @@ struct rt_chunk {
    or rt_free. inline_ok is 0 until the heap is set up, under LXL_CHECK (which counts every
    block) and once a par pool has started (malloc then goes through the pool's hooks). x64gen
    has these offsets and constants as RT_HP_*: */
+#ifdef RT_CELLS
+/* A Cell's private half, reached through %gs (design/cells.md 3): the heap at offset 0 (so
+   x64gen's RT_HP_* constants are unchanged), and at RT_CTX_SELF its address, which generated
+   code loads for inline allocation in place of an immediate (memInline, x64gen). Cell 0's
+   rt_cell0 is this process's one Cell in this slice: no worker Cells exist yet. */
+typedef struct rt_cell rt_cell;
+struct rt_cell {
+    rt_hp heap;                     /* offset 0 */
+    rt_cell* self;                  /* RT_CTX_SELF = 1096: generated code loads the heap's address here */
+};
+#define RT_CTX_SELF 1096
+_Static_assert(__builtin_offsetof(rt_cell, self) == RT_CTX_SELF, "x64gen RT_CTX_SELF");
+/* The running Cell's private half: gs:offsetof(rt_cell, x), one segment-relative instruction. */
+#define RTC() ((__seg_gs rt_cell*)0)
+#define rt_mheap (RTC()->self->heap)
+static rt_cell rt_cell0;             /* Cell 0's private half (%gs base) */
+#else
 rt_hp rt_mheap;
+#endif
 _Static_assert(__builtin_offsetof(rt_hp, inline_ok) == 0, "x64gen RT_HP_OK");
 _Static_assert(__builtin_offsetof(rt_hp, cur) == 8, "x64gen RT_HP_CUR");
 _Static_assert(__builtin_offsetof(rt_hp, cur_live) == 16, "x64gen RT_HP_LIVE");
@@ -315,10 +337,18 @@ typedef struct rt_wctx {
     rt_pjob* job;                   /* the job being worked on */
     int id;
 } rt_wctx;
+#ifndef RT_CELLS
 #define PAR_SLOT ((size_t)8 << 20)      /* a worker's stack slot: guard page, stack, altstack, context */
 static char* rt_par_base;               /* the slots, or 0 before the pool starts */
 static size_t rt_par_span;
 static int rt_npar;                     /* par workers started: 0 not yet, -1 none (LXL_PAR=0, one CPU) */
+#endif
+#ifdef RT_CELLS
+#define rt_par_span ((size_t)0)
+#define rt_npar (-1)
+/* No par pool in the cell build: par.map runs as a loop on the calling thread. */
+static inline __attribute__((always_inline)) rt_wctx* rt_wme(void) { return 0; }
+#else
 static inline __attribute__((always_inline)) rt_wctx* rt_wme(void) {
     char* sp;
     __asm__("mov %%rsp, %0" : "=r"(sp));        /* not __builtin_frame_address: no frame for its callers */
@@ -326,6 +356,7 @@ static inline __attribute__((always_inline)) rt_wctx* rt_wme(void) {
     if (__builtin_expect(o >= rt_par_span, 1)) return 0;
     return (rt_wctx*)(rt_par_base + (o & ~(PAR_SLOT - 1)) + PAR_SLOT - sizeof(rt_wctx));
 }
+#endif
 static inline rt_hp* rt_hp_me(void) {
     rt_wctx* w = rt_wme();
     return w ? &w->heap : &rt_mheap;
@@ -844,6 +875,7 @@ static void rt_dgrow(rt_dact** ds, int64_t* cap) {
     *ds = realloc(*ds, (size_t)*cap * sizeof **ds);
     if (!*ds) rt_trap(2, "out of memory", "runtime");
 }
+#ifndef RT_CELLS
 /* A par worker's stack outlives its jobs, so it is a mapping of its own, not a block of its heap
    (whose blocks belong to one job). */
 __attribute__((noinline)) static void rt_wdgrow(rt_wctx* w) {
@@ -874,13 +906,18 @@ __attribute__((noinline)) static void rt_drun_w(rt_dfn f, void* p) {
     f(p);
     while (*dn > base) { rt_dact a = (w ? w->ds : rt_ds)[--*dn]; a.f(a.p); }
 }
+#endif
 void rt_dpush(rt_dfn f, void* p) {
+#ifndef RT_CELLS
     if (__builtin_expect(rt_par_span != 0, 0)) { rt_dpush_w(f, p); return; }
+#endif
     if (rt_dn == rt_dcap) rt_dgrow(&rt_ds, &rt_dcap);
     rt_ds[rt_dn].f = f; rt_ds[rt_dn++].p = p;
 }
 void rt_drun(rt_dfn f, void* p) {
+#ifndef RT_CELLS
     if (__builtin_expect(rt_par_span != 0, 0)) { rt_drun_w(f, p); return; }
+#endif
     int64_t base = rt_dn;
     f(p);
     while (rt_dn > base) { rt_dact a = rt_ds[--rt_dn]; a.f(a.p); }
@@ -1787,6 +1824,10 @@ static void rt_cpu_check(void) {
 }
 
 void rt_init(int argc, char** argv) {
+#ifdef RT_CELLS
+    rt_cell0.self = &rt_cell0;
+    if (SYS4(S_ARCH_PRCTL, 0x1001, &rt_cell0, 0, 0) != 0) sys_exit(15);   /* ARCH_SET_GS */
+#endif
     rt_cpu_check();
     static char alt[1 << 16];
     struct { void* sp; int flags; size_t size; } ss = {alt, 0, sizeof alt};
@@ -3557,7 +3598,9 @@ static void rt_hup_seen(int64_t fd, uint32_t e);
 static int64_t rt_nio;
 static int64_t rt_nsig;                    /* bindings of signals to cancellation: the loop reads the signalfd */
 static int64_t rt_njobs;                   /* tasks parked in a blocking C call (the helper pool) or a par.map */
+#ifndef RT_CELLS
 static int64_t rt_npjobs;                  /* of them, those in a par.map: while any is, malloc is the pool's (rt_heap_slow) */
+#endif
 #define RT_POOL_TAG (~(uint64_t)0)
 static void rt_pool_drain(bool rd);
 static int rt_pool_check(int ms);
@@ -5778,6 +5821,7 @@ int64_t lxllib_net_wait_for(int64_t fd, int64_t dir, int64_t ms, bool cancellabl
    A trap on a worker (or an exit, or stack overflow) is recorded in the job, which finishes at
    once; the main thread then stops the program with that message and code. */
 
+#ifndef RT_CELLS
 struct rt_clog {                        /* a worker's count changes, block -> net change */
     void** k;
     int64_t* d;
@@ -5969,12 +6013,14 @@ static bool rt_clone(void* top, void (*fn)(rt_wctx*), rt_wctx* arg) {
         : "rcx", "r11", "memory");
     return r > 0;
 }
+#endif
 static int rt_ncpu(void) {
     uint64_t cpus[16] = {0};                                     /* sched_getaffinity */
     i64 nb = SYS(204, 0, sizeof cpus, cpus), n = 0;
     for (i64 i = 0; i < nb / 8; i++) n += __builtin_popcountll(cpus[i]);
     return n > 0 ? (int)n : 1;
 }
+#ifndef RT_CELLS
 static void rt_par_start(void) {
     const char* e = getenv("LXL_PAR");
     int ncpu = rt_ncpu();
@@ -6016,8 +6062,15 @@ static void rt_par_start(void) {
     SYS4(S_RT_SIGPROCMASK, 2, &old, 0, 8);
     rt_npar = k > 0 ? k : -1;
 }
+#endif
 
 void* lxllib_par_run(int64_t n, void* (*item)(void*, void*, int64_t), void* f, void* xs, const char* w) {
+#ifdef RT_CELLS
+    rt_nopark(w);
+    void** r = (void**)rt_alloc((size_t)n * sizeof(void*));
+    for (int64_t i = 0; i < n; i++) r[i] = item(f, xs, i);
+    return r;
+#else
     rt_nopark(w);
     void** r = (void**)rt_alloc((size_t)n * sizeof(void*));
     if (!rt_npar) rt_par_start();
@@ -6071,10 +6124,14 @@ void* lxllib_par_run(int64_t n, void* (*item)(void*, void*, int64_t), void* f, v
     }
     if (rt_check) rt_live += j.live;
     return r;
+#endif
 }
 void* lxllib_par_get(void* r, int64_t i) { return ((void**)r)[i]; }
 void lxllib_par_free(void* r) { rt_free(r); }
 int64_t lxllib_par_threads(void) {
+#ifdef RT_CELLS
+    return 1;
+#else
     if (rt_npar > 0) return (int64_t)rt_npar;
     if (rt_npar < 0) return 1;
     const char* e = getenv("LXL_PAR");
@@ -6082,6 +6139,7 @@ int64_t lxllib_par_threads(void) {
     int n = e && *e ? atoi(e) : (ncpu > 1 ? ncpu : 0);
     if (n > 64) n = 64;
     return n > 0 ? (int64_t)n : 1;
+#endif
 }
 
 /* ------------------------------------------------------------ rcstat (exp/borrow: compiler/rcstat.lxl)

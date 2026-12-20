@@ -250,7 +250,7 @@ of instructions (section 2):
 ```
 pop_static: movq rt_mheap+24(,%rdi,8), %rax ... addq $1, rt_mheap+16(%rip)
 pop_gs:     movq %gs:24(,%rdi,8), %rax      ... addq $1, %gs:16
-heap_static: movl $rt_mheap, %eax           heap_gs: movq %gs:344, %rax
+heap_static: movl $rt_mheap, %eax           heap_gs: movq %gs:1096, %rax
 ```
 
 No relocation is involved (`%gs:24` is a plain displacement), so gen_rtx.py's
@@ -1177,3 +1177,32 @@ timings under `flock ~/tpch/.bench.lock taskset -c 4-7`.
 - The dynamic build creates Cell threads with libc's `pthread_create`
   (`rt_n_libc[3]`, rt.c:49) and needs `pthread_detach` and a stack-size
   attribute: new imports, in cell programs only.
+
+## 17. As built: partial M2
+
+Written while M2 is in progress (2026-12-20); the design above stands.
+
+- **`--cells` is experimental.** `lxlc --cells` builds a program against the
+  cell runtime (`rtx_cells.lxl`) on Linux x64 native only; `LXL_RCSTAT` is
+  refused, and the other back ends and targets reject the flag.
+- **Cell 0 only, heap and `self`.** `rt_cell` holds only `rt_hp heap` (offset
+  0) and `rt_cell* self`, and `rt_cell0` is the one Cell, reached through
+  `%gs`. There are no worker Cells, spawn/join, rings, keys or isolation yet.
+- **`rt_cell.self` is at offset 1096, not the 344 estimated in 3.2:** `rt_hp`
+  is 1096 bytes, so `self` follows it (corrected in 3.2). `native/rt.c` asserts
+  the offset and `x64gen.lxl`'s `RT_CTX_SELF` is 1096.
+- **`par.map` is serial.** The cell build has no par pool (and ignores
+  `LXL_PAR`); `par.map` runs its loop in one task.
+- **Native identity check (partial).** `tools/same_output.sh --native` builds
+  every `fn main` program natively (`--native -O`) with both compilers and
+  compares the executables byte for byte (protocol 4.3 step 1). Verified:
+  normal runtime binaries are byte-identical, and seven optimized binaries
+  (fib, array, strings, trees, alloc, lists, maps) match the pre-change
+  compiler; fib retains two lock instructions. Full corpus identity and
+  measurements are pending. Cell 0 regression and `native_inline_drop_dyn`,
+  `task_sleep_order`, `task_spawn`, `task_yield_order` pass `LXL_CHECK=0/1`;
+  the dynamic and task tests ran with `LXL_URING=0`.
+- **`gen_rtx.py`** runs gcc twice on `native/rt.c` (the second with
+  `-DRT_CELLS`) and writes `rtx.lxl` and `rtx_cells.lxl` with the same API;
+  the first output does not depend on the cell build. `rtx_cells.lxl` repeats
+  sections shared with `rtx.lxl` (4.2).
