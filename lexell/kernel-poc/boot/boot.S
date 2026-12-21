@@ -862,6 +862,7 @@ _start_bsp:
     push rbx
     mov dword ptr [r14 + 456], 0
     mov dword ptr [r14 + 460], 0
+    mov dword ptr [r14 + 464], 0
     xor eax, eax; cpuid; mov r15d, eax
     cmp r15d, 1; jb .Lcpuid_kvm
     mov eax, 1; xor ecx, ecx; cpuid; mov dword ptr [r14 + 176], ecx
@@ -989,6 +990,7 @@ _start_bsp:
     mov eax, 0x8000000a
     xor ecx, ecx
     cpuid
+    mov dword ptr [r14 + 464], edx      /* cpuid8000000aEdx: tsc_rate_msr(4), vmcb_clean(5), flush_by_asid(6), pause_filter(10), v_gif(16), x2avic(18) */
     test edx, 1
     jz .Lsvm_probe_done
     mov byte ptr [r14 + 254], 1         /* svmCapable */

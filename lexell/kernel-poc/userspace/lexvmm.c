@@ -28,6 +28,7 @@
 #define QOS_BATCH_BG     3
 
 #define VMEXIT_INTR     0x060ULL
+#define VMEXIT_PAUSE    0x077ULL
 #define VMEXIT_HLT      0x078ULL
 #define VMEXIT_IOIO     0x07bULL
 #define VMEXIT_SHUTDOWN 0x07fULL
@@ -763,6 +764,8 @@ static int run_lpar(const struct LparConfig *cfg) {
         }
         if (st.exitCode == VMEXIT_INTR) {
             continue;
+        } else if (st.exitCode == VMEXIT_PAUSE) {
+            st.rip = (st.nRip > st.rip) ? st.nRip : (st.rip + 2);
         } else if (st.exitCode == VMEXIT_IOIO) {
             uint16_t port = (uint16_t)(st.exitInfo1 >> 16);
             int is_in = (int)(st.exitInfo1 & 1ULL);
@@ -1131,6 +1134,8 @@ static int run_gate46_selftest(void) {
 
         if (st.exitCode == VMEXIT_INTR) {
             continue;
+        } else if (st.exitCode == VMEXIT_PAUSE) {
+            st.rip = (st.nRip > st.rip) ? st.nRip : (st.rip + 2);
         } else if (st.exitCode == VMEXIT_IOIO) {
             uint16_t port = (uint16_t)(st.exitInfo1 >> 16);
             int is_in = (int)(st.exitInfo1 & 1ULL);

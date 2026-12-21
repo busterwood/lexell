@@ -109,7 +109,9 @@ pub fn bspMain(
         u64(j.addr) + u64(k.id) + u64(l.reqType) + m.livePages() +
         u64(n.qosClass) + o.tick + u64(p.writeSeq) +
         q.bar0Va + r.faultCount + u64(s.magic) + t.data + u.bufPhys +
-        v.exitCode + w.vmcbPhys + x2.hostVmcbPhys + u64(y2.state) + u64(y3.vipIp) + u64(z2.size) + u64(sc.serviceId) +
+        v.exitCode + w.vmcbPhys + u64(w.nptEpoch) + u64(w.lastNptEpoch) + w.tscOffset +
+        u64(w.cleanBits) + u64(w.cleanValid) + u64(w.lastCore) + u64(c.cpuid8000000aEdx) +
+        u64(f.svmFeatures) + x2.hostVmcbPhys + u64(y2.state) + u64(y3.vipIp) + u64(z2.size) + u64(sc.serviceId) +
         ee.vruntime + cm.words[0] + u64(cp.apicIds[0]) + u64(cs.ffdc.writeSeq) +
         c01.physSrc + c02.coroPtr + c03.page0Phys + c04.handoffPhys +
         c07.physAddr + c08.physAddr + c09.physAddr1 + u64(c10.tcbIdx) + c11.physAddr2 +
@@ -275,6 +277,7 @@ ABI_SPECS = [
         "f_vdsoCodeVaddr": 448,
         "f_cpuid7Ecx": 456,
         "f_cpuid80000001Ecx": 460,
+        "f_cpuid8000000aEdx": 464,
     }),
     ("FbHeadInfo", "tcb_FbHeadInfo", 32, None, {
         "f_physBase": 0,
@@ -531,7 +534,7 @@ ABI_SPECS = [
         "f_exitInfo2": 168,
         "f_nRip": 176,
     }),
-    ("LexVmSlot", "lexvm_LexVmSlot", 160, None, {
+    ("LexVmSlot", "lexvm_LexVmSlot", 184, None, {
         "f_gprs": 0,
         "f_vmcbPhys": 128,
         "f_iopmPhys": 136,
@@ -539,8 +542,16 @@ ABI_SPECS = [
         "f_ownerGen": 152,
         "f_ownerTcbIdx": 154,
         "f_used": 155,
+        "f_pad": 156,
+        "f_nptEpoch": 160,
+        "f_lastNptEpoch": 164,
+        "f_tscOffset": 168,
+        "f_cleanBits": 176,
+        "f_cleanValid": 180,
+        "f_lastCore": 181,
+        "f_pad2": 182,
     }),
-    ("LexVmTable", "lexvm_LexVmTable", 672, None, {
+    ("LexVmTable", "lexvm_LexVmTable", 768, None, {
         "f_activeVmcbPhys": 0,
         "f_activeGprsVa": 8,
         "f_hostVmcbPhys": 16,

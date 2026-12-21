@@ -16,6 +16,23 @@ pub const MAX_LEXVMS: int = 4
 const MAX_MAP_PAGES: u64 = 1024
 const STATE_BYTES: int   = 184
 
+// SVM VMCB control area policy constants (AMD APM Vol 2, VMCB layout)
+const TLB_CONTROL_DO_NOTHING: byte = 0
+const TLB_CONTROL_FLUSH_ALL: byte  = 1
+const TLB_CONTROL_FLUSH_ASID: byte = 3
+const INTERCEPT_WORD3_BASE: u32    = 0x8900_0000 // HLT(24) | IOIO_PROT(27) | SHUTDOWN(31)
+const INTERCEPT_PAUSE: u32         = 1 << 23
+const PAUSE_FILTER_THRESH: u16     = 400
+const PAUSE_FILTER_COUNT: u16      = 3000
+const VMCB_CLEAN_IOPM: u32         = 1 << 1
+const VMCB_CLEAN_NP: u32           = 1 << 5
+const VMCB_CLEAN_CRX: u32          = 1 << 6
+const VMCB_CLEAN_DRX: u32          = 1 << 7
+const VMCB_CLEAN_SEG: u32          = 1 << 8
+const VMCB_CLEAN_USED_MASK: u32    = VMCB_CLEAN_IOPM | VMCB_CLEAN_NP | VMCB_CLEAN_CRX | VMCB_CLEAN_DRX | VMCB_CLEAN_SEG
+const VMCB_EXIT_INVALID: u64       = 0xffff_ffff_ffff_ffff
+const NO_LAST_CORE: byte           = 0xff
+
 // Shared Ring-3 <-> Ring-0 vCPU register & #VMEXIT state (184 bytes)
 pub type LexVmRunState = extern value record {
     pub rax: u64       // +0
@@ -52,6 +69,13 @@ pub type LexVmSlot = extern value record {
     pub ownerTcbIdx: byte // +154
     pub used: byte        // +155
     pub pad: u32          // +156
+    pub nptEpoch: u32     // +160 nonzero while live; bumped on NPT map mutation
+    pub lastNptEpoch: u32 // +164 nptEpoch captured at last valid VMRUN completion
+    pub tscOffset: u64    // +168 per-VM VMCB TSC_OFFSET (default 0)
+    pub cleanBits: u32    // +176 VMCB clean word written for the last run
+    pub cleanValid: byte  // +180 1 = last valid run state usable for TLB/clean reuse
+    pub lastCore: byte    // +181 coreId of last valid VMRUN (0xff = none)
+    pub pad2: [2]byte     // +182..183
 }
 
 // Lazily allocated in core.lexVmTablePhys (4 KiB page); prefix +0..+23 read by trap.S
@@ -60,7 +84,7 @@ pub type LexVmTable = extern value record {
     pub activeGprsVa: u64   // +8
     pub hostVmcbPhys: u64   // +16
     pub reserved: u64       // +24
-    pub slots: [4]LexVmSlot  // +32..671
+    pub slots: [4]LexVmSlot  // +32..767
 }
 
 fn ensureLexVmInfra(core: mut &tcb.CoreLocal, pm: arch.PhysMapper): bool {
@@ -150,6 +174,16 @@ fn freeSlotResources(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, slotIdx: int
         core.pool.freeFrame(pm, tbl[0].slots[slotIdx].vmcbPhys)
         tbl[0].slots[slotIdx].vmcbPhys = 0
     }
+    // Invalidate all per-slot run/TLB/clean/TSC state so slot reuse always
+    // starts with a full VMCB reload and flush.
+    tbl[0].slots[slotIdx].nptEpoch = 0
+    tbl[0].slots[slotIdx].lastNptEpoch = 0
+    tbl[0].slots[slotIdx].tscOffset = 0
+    tbl[0].slots[slotIdx].cleanBits = 0
+    tbl[0].slots[slotIdx].cleanValid = 0
+    tbl[0].slots[slotIdx].lastCore = NO_LAST_CORE
+    tbl[0].slots[slotIdx].pad2[0] = 0
+    tbl[0].slots[slotIdx].pad2[1] = 0
     tbl[0].slots[slotIdx].used = 0
     tbl[0].slots[slotIdx].ownerTcbIdx = 0
     tbl[0].slots[slotIdx].ownerGen = 0
@@ -242,6 +276,14 @@ pub fn sysCreate(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int): u64 {
     tbl[0].slots[freeIdx].vmcbPhys = vmcbPhys
     tbl[0].slots[freeIdx].iopmPhys = iopmPhys
     tbl[0].slots[freeIdx].nptRootPhys = nptRoot
+    tbl[0].slots[freeIdx].nptEpoch = 1
+    tbl[0].slots[freeIdx].lastNptEpoch = 0
+    tbl[0].slots[freeIdx].tscOffset = 0
+    tbl[0].slots[freeIdx].cleanBits = 0
+    tbl[0].slots[freeIdx].cleanValid = 0
+    tbl[0].slots[freeIdx].lastCore = NO_LAST_CORE
+    tbl[0].slots[freeIdx].pad2[0] = 0
+    tbl[0].slots[freeIdx].pad2[1] = 0
     tbl[0].slots[freeIdx].ownerTcbIdx = byte(idx)
     tbl[0].slots[freeIdx].ownerGen = core.tcbPtr(idx)[0].generation
     tbl[0].slots[freeIdx].used = 1
@@ -276,33 +318,52 @@ pub fn sysMapMem(
     let nptRoot = tbl[0].slots[s].nptRootPhys
     let cr3 = core.tcbPtr(idx)[0].regs.cr3
     var i: u64 = 0
+    var err: u64 = 0
+    var mappedAny = false
     while i < pageCount {
         let va = userVa + i * pmm.PAGE_SIZE
-        let pte = match vm.lookupUserPte(pm, cr3, va) {
-            Some(p) { p }
-            None    { return ~u64(13) } // -EFAULT
+        var pte: u64 = 0
+        match vm.lookupUserPte(pm, cr3, va) {
+            Some(p) { pte = p }
+            None    { err = ~u64(13); break } // -EFAULT
         }
         if (pte & vm.PTE_MMIO) != 0 {
-            return ~u64(0) // -EPERM
+            err = ~u64(0) // -EPERM
+            break
         }
         if (pte & vm.PTE_COW) != 0 {
             if !vm.resolveCowPage(mut &core.pool, pm, cr3, va) {
-                return ~u64(11)
+                err = ~u64(11)
+                break
             }
             if arch.readCr3() == cr3 {
                 arch.writeCr3(cr3)
             }
         }
-        let hpa = match vm.lookupUserPage(pm, cr3, va) {
-            Some(p) { p }
-            None    { return ~u64(13) }
+        var hpa: u64 = 0
+        match vm.lookupUserPage(pm, cr3, va) {
+            Some(p) { hpa = p }
+            None    { err = ~u64(13); break }
         }
         if !vm_ept.mapPage4k(mut &core.pool, pm, nptRoot, gpa + i * pmm.PAGE_SIZE, hpa, true, true, false) {
-            return ~u64(11) // -ENOMEM
+            err = ~u64(11) // -ENOMEM
+            break
         }
+        mappedAny = true
         i += 1
     }
-    return 0
+    if mappedAny {
+        // Any NPT mutation invalidates guest translations and VMCB clean
+        // state: bump the per-slot epoch so the next VM_RUN uses
+        // TLB_CONTROL=3/1 (flush) and force a full VMCB reload.
+        let ep = tbl[0].slots[s].nptEpoch
+        tbl[0].slots[s].nptEpoch = if ep == 0 || ep == 0xffff_ffff { 1 } else { ep + 1 }
+        tbl[0].slots[s].lastNptEpoch = 0
+        tbl[0].slots[s].cleanBits = 0
+        tbl[0].slots[s].cleanValid = 0
+        tbl[0].slots[s].lastCore = NO_LAST_CORE
+    }
+    return err
 }
 
 fn writeVmcbSeg(
@@ -321,26 +382,125 @@ fn writeVmcbSeg(
     v64[(off + 8) >> 3] = base
 }
 
+fn vmcbSegEquals(
+    v16: &[u16],
+    v32: &[u32],
+    v64: &[u64],
+    off: int,
+    sel: u16,
+    attrib: u16,
+    limit: u32,
+    base: u64
+): bool {
+    return v16[off >> 1] == sel &&
+           v16[(off + 2) >> 1] == attrib &&
+           v32[(off + 4) >> 2] == limit &&
+           v64[(off + 8) >> 3] == base
+}
+
+// VMCB clean-bit policy (AMD APM Vol 2 "VMCB Clean Bits", offset 0x0c0):
+//   bit 1 (IOPM): iopm_base_pa at 0x040
+//   bit 5 (NP):   misc_ctl.NP_ENABLE at 0x090 and nested_cr3 at 0x0b0
+//   bit 6 (CRx):  CR4 0x548, CR3 0x550, CR0 0x558 (guest CR3 compared!)
+//   bit 7 (DRx):  DR7 0x560, DR6 0x568
+//   bit 8 (SEG):  ES/CS/SS/DS/GDTR/LDTR/IDTR/TR at 0x400..0x49f,
+//                 CPL 0x4cb and EFER 0x4d0; FS/GS 0x440/0x450 are
+//                 preserved guest state and only allow SEG clean while
+//                 null, so guest segment changes cannot be hidden.
+// ASID (bit 2), TLB_CONTROL (bit 3), interrupt control (bit 4), intercepts
+// (bit 0), CR2 (bit 9) and unknown bits are NEVER marked clean. GPRs, RIP,
+// RSP, RFLAGS and RAX are always written and have no clean bit, and
+// TSC_OFFSET (0x050) is always written too. A group bit is set only when
+// cleanValid says a previous VMRUN for this slot completed validly and
+// every field in that group equals the value about to be written; if any
+// field differs the new value is written and the group bit stays clear.
+// create/free/NPT-map invalidation clears cleanValid/cleanBits so the next
+// run reloads all groups. When CPUID.8000000AH:EDX[5] (vmcb_clean) is
+// absent, the clean word is always cleared to 0.
+//
+// Future interrupt-exit design (documented, not enabled in M6A):
+// vGIF (CPUID.8000000AH:EDX[16]) can set VMCB int_ctl.V_GIF_ENABLE (bit 25)
+// so guest GIF stays virtualized across #VMEXIT without host STGI/CLGI
+// round trips; x2AVIC (EDX[18], with AVIC EDX[13]) would populate the AVIC
+// VMCB fields (avic_vapic_bar at 0x98, avic_backing_page at 0xe0, logical/
+// physical IDs) and use the AVIC doorbell to inject guest x2APIC IPIs
+// without exits. Until then interrupts stay host-trapped and lexvm exports
+// only synchronous exits (HLT/IOIO/VMMCALL/NPF/PAUSE). Enabling either path
+// must preserve these clean-bit invalidation rules (mark int_ctl/AVIC
+// groups dirty on change).
 fn populateVmcb(
     pm: arch.PhysMapper,
     vmcbPhys: u64,
     iopmPhys: u64,
     nptRootPhys: u64,
     asid: u32,
-    buf: &[byte]
-) {
+    buf: &[byte],
+    tlbControl: byte,
+    pauseFilterEnabled: bool,
+    tscOffset: u64,
+    useClean: bool,
+    cleanValid: bool,
+    prevClean: u32
+): u32 {
     let v8  = pm.sliceMut[byte](vmcbPhys, 4096)
     let v16 = pm.sliceMut[u16](vmcbPhys, 2048)
     let v32 = pm.sliceMut[u32](vmcbPhys, 1024)
     let v64 = pm.sliceMut[u64](vmcbPhys, 512)
 
-    // Control area: intercept HLT (bit 24) | IOIO_PROT (bit 27) | SHUTDOWN (bit 31)
-    v32[0x00c >> 2] = 0x8900_0000
+    // Snapshot old VMCB fields BEFORE overwriting them so each clean-bit
+    // group can be compared against the previous VMRUN state.
+    let oldIopm = v64[0x040 >> 3]
+    let oldNpEnable = v64[0x090 >> 3]
+    let oldNestedCr3 = v64[0x0b0 >> 3]
+    let oldCr4 = v64[0x548 >> 3]
+    let oldCr3 = v64[0x550 >> 3]
+    let oldCr0 = v64[0x558 >> 3]
+    let oldDr7 = v64[0x560 >> 3]
+    let oldDr6 = v64[0x568 >> 3]
+    let oldEfer = v64[0x4d0 >> 3]
+    let oldCpl = v8[0x4cb]
+
+    let newCr3 = ring.getU64LE(buf, 144)
+    let newRflags = (ring.getU64LE(buf, 136) & (~u64(0x200))) | 2
+    let newRip = ring.getU64LE(buf, 120)
+    let newRsp = ring.getU64LE(buf, 128)
+    let newRax = ring.getU64LE(buf, 0)
+
+    let iopmSame = oldIopm == iopmPhys
+    let npSame = oldNpEnable == 1 && oldNestedCr3 == nptRootPhys
+    let crxSame = oldCr4 == 0x20 && oldCr3 == newCr3 && oldCr0 == 0x8005_0033
+    let drxSame = oldDr7 == 0x400 && oldDr6 == 0xffff_0ff0
+    let segSame =
+        vmcbSegEquals(v16, v32, v64, 0x400, 0x0010, 0x0c93, 0xffff_ffff, 0) &&
+        vmcbSegEquals(v16, v32, v64, 0x410, 0x0008, 0x029b, 0xffff_ffff, 0) &&
+        vmcbSegEquals(v16, v32, v64, 0x420, 0x0010, 0x0c93, 0xffff_ffff, 0) &&
+        vmcbSegEquals(v16, v32, v64, 0x430, 0x0010, 0x0c93, 0xffff_ffff, 0) &&
+        vmcbSegEquals(v16, v32, v64, 0x460, 0,      0,      0x0000_ffff, 0) &&
+        vmcbSegEquals(v16, v32, v64, 0x470, 0,      0x0082, 0,           0) &&
+        vmcbSegEquals(v16, v32, v64, 0x480, 0,      0,      0x0000_ffff, 0) &&
+        vmcbSegEquals(v16, v32, v64, 0x490, 0x0028, 0x008b, 0x0000_0067, 0) &&
+        vmcbSegEquals(v16, v32, v64, 0x440, 0, 0, 0, 0) &&
+        vmcbSegEquals(v16, v32, v64, 0x450, 0, 0, 0, 0) &&
+        oldCpl == 0 && oldEfer == 0x1d01
+
+    // Control area: intercept HLT (24) | IOIO_PROT (27) | SHUTDOWN (31);
+    // PAUSE (23) only when the pause-filter is both supported and contended.
+    var intercepts3: u32 = INTERCEPT_WORD3_BASE
+    if pauseFilterEnabled {
+        intercepts3 |= INTERCEPT_PAUSE
+        v16[0x3c >> 1] = PAUSE_FILTER_THRESH
+        v16[0x3e >> 1] = PAUSE_FILTER_COUNT
+    } else {
+        v16[0x3c >> 1] = 0
+        v16[0x3e >> 1] = 0
+    }
+    v32[0x00c >> 2] = intercepts3
     // Intercept VMRUN (bit 0, mandatory) | VMMCALL (bit 1)
     v32[0x010 >> 2] = 0x0000_0003
     v64[0x040 >> 3] = iopmPhys
+    v64[0x050 >> 3] = tscOffset // TSC_OFFSET (per-VM migration hook)
     v32[0x058 >> 2] = asid
-    v8[0x05c] = 1 // TLB_CONTROL = flush guest TLB
+    v8[0x05c] = tlbControl // 0 reuse same ASID/core/epoch, else 3/1 flush
     v64[0x070 >> 3] = 0
     v64[0x078 >> 3] = 0
     v64[0x080 >> 3] = 0
@@ -361,15 +521,29 @@ fn populateVmcb(
 
     v64[0x4d0 >> 3] = 0x1d01 // EFER: SVME | NXE | LMA | LME | SCE
     v64[0x548 >> 3] = 0x20   // CR4: PAE
-    v64[0x550 >> 3] = ring.getU64LE(buf, 144) // guest CR3
+    v64[0x550 >> 3] = newCr3 // guest CR3
     v64[0x558 >> 3] = 0x8005_0033 // CR0: PG | WP | NE | ET | MP | PE
     v64[0x560 >> 3] = 0x400       // DR7
     v64[0x568 >> 3] = 0xffff_0ff0 // DR6
-    v64[0x570 >> 3] = (ring.getU64LE(buf, 136) & (~u64(0x200))) | 2 // RFLAGS (IF=0)
-    v64[0x578 >> 3] = ring.getU64LE(buf, 120) // RIP
-    v64[0x5d8 >> 3] = ring.getU64LE(buf, 128) // RSP
-    v64[0x5f8 >> 3] = ring.getU64LE(buf, 0)   // RAX
+    v64[0x570 >> 3] = newRflags // RFLAGS (IF=0)
+    v64[0x578 >> 3] = newRip
+    v64[0x5d8 >> 3] = newRsp
+    v64[0x5f8 >> 3] = newRax
     v64[0x668 >> 3] = 0x0007_0406_0007_0406   // G_PAT
+
+    var clean: u32 = 0
+    if useClean && cleanValid {
+        // Keep/set a group bit only while every field in that group is
+        // identical to the previous VMRUN state; any change clears the bit.
+        clean = prevClean & VMCB_CLEAN_USED_MASK
+        if iopmSame { clean |= VMCB_CLEAN_IOPM } else { clean &= ~VMCB_CLEAN_IOPM }
+        if npSame   { clean |= VMCB_CLEAN_NP }   else { clean &= ~VMCB_CLEAN_NP }
+        if crxSame  { clean |= VMCB_CLEAN_CRX }  else { clean &= ~VMCB_CLEAN_CRX }
+        if drxSame  { clean |= VMCB_CLEAN_DRX }  else { clean &= ~VMCB_CLEAN_DRX }
+        if segSame  { clean |= VMCB_CLEAN_SEG }  else { clean &= ~VMCB_CLEAN_SEG }
+    }
+    v32[0x0c0 >> 2] = clean
+    return clean
 }
 
 pub fn sysRunOption(
@@ -399,9 +573,37 @@ pub fn sysRunOption(
         tbl[0].slots[s].gprs[g] = ring.getU64LE(&buf, g * 8)
     }
     let vmcbPhys = tbl[0].slots[s].vmcbPhys
-    populateVmcb(
-        pm, vmcbPhys, tbl[0].slots[s].iopmPhys, tbl[0].slots[s].nptRootPhys, u32(s + 1), &buf
+    let iopmPhys = tbl[0].slots[s].iopmPhys
+    let nptRootPhys = tbl[0].slots[s].nptRootPhys
+    let tscOffset = tbl[0].slots[s].tscOffset
+    let prevCleanValid = tbl[0].slots[s].cleanValid != 0
+    let prevClean = tbl[0].slots[s].cleanBits
+
+    // Conditional TLB_CONTROL: skip the guest TLB flush only when the exact
+    // same slot/ASID previously completed a valid VMRUN on this core with an
+    // unchanged NPT epoch. First run, slot reuse, destroy, NPT mutation and
+    // core change always flush; prefer FLUSH_ASID (3) when CPUID 8000000AH:
+    // EDX[6] flush_by_asid is present, otherwise flush all (1).
+    let sameRun = prevCleanValid &&
+                  tbl[0].slots[s].lastCore == core.coreId &&
+                  tbl[0].slots[s].lastNptEpoch == tbl[0].slots[s].nptEpoch &&
+                  tbl[0].slots[s].nptEpoch != 0
+    let hasFlushByAsid = (core.svmFeatures & tcb.SVM_FEAT_FLUSH_BY_ASID) != 0
+    let tlbControl: byte = if sameRun { TLB_CONTROL_DO_NOTHING } else if hasFlushByAsid { TLB_CONTROL_FLUSH_ASID } else { TLB_CONTROL_FLUSH_ALL }
+
+    // Pause-filter exiting: enable only when CPUID 8000000AH:EDX[10] is
+    // present and this core has contention (more than one active LexVM slot
+    // or another EEVDF-runnable task on this core). Otherwise clear the
+    // PAUSE intercept and zero both filter fields.
+    let multiVcpu = core.lexVmActiveCount > 1 || core.eevdfReadyCount > 0
+    let pauseFilterEnabled = (core.svmFeatures & tcb.SVM_FEAT_PAUSE_FILTER) != 0 && multiVcpu
+    let useClean = (core.svmFeatures & tcb.SVM_FEAT_VMCB_CLEAN) != 0
+
+    let clean = populateVmcb(
+        pm, vmcbPhys, iopmPhys, nptRootPhys, u32(s + 1), &buf,
+        tlbControl, pauseFilterEnabled, tscOffset, useClean, prevCleanValid, prevClean
     )
+    tbl[0].slots[s].cleanBits = clean
     tbl[0].activeVmcbPhys = vmcbPhys
     tbl[0].activeGprsVa = arch.addrOf[u64](&tbl[0].slots[s].gprs[0])
 
@@ -444,14 +646,28 @@ pub fn completeVmExit(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
     for g in 1..15 {
         ring.putU64LE(mut &buf, g * 8, tbl[0].slots[s].gprs[g])
     }
+    let exitCode = v64[0x070 >> 3]
     ring.putU64LE(mut &buf, 120, v64[0x578 >> 3]) // RIP
     ring.putU64LE(mut &buf, 128, v64[0x5d8 >> 3]) // RSP
     ring.putU64LE(mut &buf, 136, v64[0x570 >> 3]) // RFLAGS
     ring.putU64LE(mut &buf, 144, v64[0x550 >> 3]) // CR3
-    ring.putU64LE(mut &buf, 152, v64[0x070 >> 3]) // exitCode
+    ring.putU64LE(mut &buf, 152, exitCode) // exitCode
     ring.putU64LE(mut &buf, 160, v64[0x078 >> 3]) // exitInfo1
     ring.putU64LE(mut &buf, 168, v64[0x080 >> 3]) // exitInfo2
     ring.putU64LE(mut &buf, 176, v64[0x0c8 >> 3]) // nRip
+
+    // Record the last-run state only after a valid VMEXIT completed. An
+    // invalid VMCB exit forces the next run to flush/reload all state.
+    if exitCode != VMCB_EXIT_INVALID {
+        tbl[0].slots[s].lastCore = core.coreId
+        tbl[0].slots[s].lastNptEpoch = tbl[0].slots[s].nptEpoch
+        tbl[0].slots[s].cleanValid = 1
+    } else {
+        tbl[0].slots[s].lastCore = NO_LAST_CORE
+        tbl[0].slots[s].lastNptEpoch = 0
+        tbl[0].slots[s].cleanBits = 0
+        tbl[0].slots[s].cleanValid = 0
+    }
 
     let ok = uaccess.copyToUser(mut &core.pool, pm, core.tcbPtr(idx)[0].regs.cr3, stateVa, &buf)
     core.tcbPtr(idx)[0].regs.rax = if ok { 0 } else { ~u64(13) }
@@ -469,5 +685,36 @@ pub fn sysDestroy(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, vmId:
     }
     freeSlotResources(core, pm, s)
     releaseInfraIfEmpty(core, pm)
+    return 0
+}
+
+// Per-VM TSC offset/scale hook for cross-node migration invariance.
+// VMCB TSC_OFFSET at 0x050 defines guest TSC = host TSC + offset. On
+// migration, the coordinator pauses the vCPU, computes
+//   newOffset = guestTscAtStop - destinationHostTsc
+// and calls setVmTscOffset before the next VM_RUN; populateVmcb writes
+// TSC_OFFSET unconditionally (no clean bit covers it), so no VMCB clean
+// state needs invalidation. If source and destination host TSC frequencies
+// differ, the destination must additionally program MSR_AMD64_TSC_RATIO
+// (0xC0000104) around VMRUN with guestKHz/hostKHz, gated on
+// CPUID.8000000AH:EDX[4] (tsc_rate_msr / SVM_FEAT_TSC_RATE_MSR). That
+// scale-MSR path is reserved for the future migration controller; the
+// default offset stays 0 so existing guests see unmodified host TSC.
+pub fn setVmTscOffset(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    idx: int,
+    vmId: u64,
+    offset: u64
+): u64 {
+    if (core.tcbPtr(idx)[0].caps & tcb.CAP_HW_VFIO) == 0 {
+        return ~u64(0) // -EPERM
+    }
+    let s = checkSlotOwned(core, pm, idx, vmId)
+    if s < 0 {
+        return ~u64(21) // -EINVAL
+    }
+    let tbl = pm.sliceMut[LexVmTable](core.lexVmTablePhys, 1)
+    tbl[0].slots[s].tscOffset = offset
     return 0
 }
