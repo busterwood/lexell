@@ -1438,8 +1438,44 @@ accepted.
   blocked child followed by all 31 slots, and the 32-slot limit/free/reuse;
   static and dynamic pthread probes and repeated triple-depth fault probes
   passed. Do not read this as full M2 or nested-join cycle support.
+- **Ring spin window and local benchmarks (2026-12-21):** `rt_poll` now lets
+  parked ring and join waits use the adaptive `LXL_SPIN_US` window (design
+  8.4), scans ring waits directly each iteration, and skips epoll/io_uring
+  polling when only ring waits are parked; `rt_spin_note` has a cell-only
+  fast path at the 10 us minimum window. On this Ryzen 7 8745HS host (boost
+  on, exclusive `~/tpch/.bench.lock`, `taskset -c 4-7`, native `-O`), 1M
+  round trips of `tools/cells/pingpong.lxl --pin` took 1.897-2.067 s before
+  the change (median 1.955 s, 1.955 us/roundtrip); the final adaptive build
+  took 225.5-260.7 ms (median 231.9 ms, 231.9 ns/roundtrip, 8.4x lower
+  median latency), a fixed `LXL_SPIN_US=10` took 191.9-193.2 ms (median
+  192.5 ns), and `LXL_SPIN_US=0` on the final build took 1.851-1.972 s.
+  With `LXL_CELL_KEYS=0` adaptive ping-pong took 226.7-230.4 ms (median
+  227.6 ms). `tools/cells/worker.lxl 200000 5` (1M messages) improved from
+  83.7-91.6 ms (median 87.0 ms, 87 ns/message) to 49.3-55.6 ms (median
+  50.8 ms, 50.8 ns/message, 1.7x), and 48.5-50.5 ms keyless. Interleaved
+  `perf stat -e cycles:u,instructions:u` over 1M ping-pong round trips
+  reported 2.23-2.24B user cycles and 3.01-3.02B user instructions after
+  the change, versus 2.83-2.96B cycles and 1.97-2.02B instructions before;
+  spinning trades extra user instructions for avoiding sleeps, and
+  `cycles:u` excludes sleeping threads' kernel time. Worker 1M messages
+  measured 440-487M cycles and 502-517M instructions after, versus
+  477-478M cycles and 490-492M instructions before. The shared host load
+  average was 2.7-7.0 during these runs; the interleaved A/B ratios were
+  consistent. Checked (`LXL_CHECK=1`) runs passed for ping-pong across keys
+  0/2/15 and `LXL_SPIN_US=0/10`, 10 repeated keyed-2 ping-pong runs, worker,
+  mesh and `reply.lxl 1000`; the post-change quick gate passed all 12 steps
+  (427 s, seed fixed point 14,217,851 bytes, 237 cells fixtures, 986
+  conformance, 537 library, 79 doc examples, 977 native comparisons at
+  three settings). `perf_event_paranoid=2` limits call-graph recording;
+  before the spin change, `perf record -e instructions:u` sampled
+  `lxllib_ring_get`, `rt_wake_ring_flag`, `rt_poll`, `cell_ringSend`,
+  `rt_free` and `lxllib_ring_put`. Ordinary `rtx.lxl` stayed byte-identical
+  (sha256 `b58209e5...`). AC6's 1 MiB `cells_pipe` comparison and the full
+  transferable-reply AC3 mesh remain open.
 - **Still open:** full acceptance of M2; full AC3 scale (the 8-Cell 128-task
   mesh uses tier-A messages; `reply.lxl` covers request/reply endpoints
   without that task mesh); the remaining AC4 pieces (address/`keyOf`
   assertions on deep copies and general handles inside deep payloads); the
-  full gate; and the measurements of section 4.3.
+  full gate; and the remaining measurements of section 4.3 (the AC6
+  `cells_pipe` OS-pipe comparison, the cell-build own-cost matrix, and the
+  membarrier/fence A/B).
