@@ -62,7 +62,7 @@ From the repository root:
 
 ### Web monitoring over HTTP/3
 
-Taskman can expose the same live UI to a modern browser while keeping its native window:
+Taskman can run as a browser-driven headless session:
 
 ```sh
 ./lexui/tools/build.sh
@@ -70,16 +70,20 @@ Taskman can expose the same live UI to a modern browser while keeping its native
 # open https://127.0.0.1:8443/  (HTTP/3 preferred, HTTP/2/1.1 fallback)
 ```
 
-The browser receives the host's exact 64-byte SDF quad instantiations, clip
-rectangles, glyph-atlas uploads and image uploads, and renders them with WebGL2
-using the same SDF shader as the native host — so the monitoring UI is visually
-identical to the desktop application (scaled to fit the browser window). The
-web mode is **read-only**: process signals, efficiency changes, service actions
-and startup toggles are rejected by `readOnlyOps`; navigation, search, theme
-switching, time-travel scrubbing, hover and process inspection remain live.
-`--listen` starts a private `lexui-host` and cannot be combined with `--socket`.
-`--read-only` applies the same mutating-action guard without starting the web
-listener.
+`--listen` starts a private headless `lexui-host`; the browser is the window
+(run plain `taskman` for the native desktop window). The browser receives the
+host's exact 64-byte SDF quad instantiations, clip rectangles, glyph-atlas
+uploads and image uploads, and renders them with WebGL2 using the same SDF
+shader as the native host — so the monitoring UI is visually identical to the
+desktop application. The canvas fills the browser viewport and is responsive:
+on load and on browser resize it sends the viewport size and device pixel ratio
+to the host, which re-lays out and re-renders Taskman at that size; the canvas
+backing store maps 1:1 to device pixels rather than letterboxing a fixed frame.
+The web mode is **read-only**: process signals, efficiency changes, service
+actions and startup toggles are rejected by `readOnlyOps`; navigation, search,
+theme switching, time-travel scrubbing, hover and process inspection remain
+live. `--listen` cannot be combined with `--socket`. `--read-only` applies the
+same mutating-action guard without starting the web listener.
 
 #### TLS, ports and startup
 
@@ -95,20 +99,22 @@ listener.
   (`h2,http/1.1`) and advertises `Alt-Svc: h3=":PORT"`. A browser's first visit
   may use HTTP/2 and switch to HTTP/3 on a subsequent connection; keep both
   TCP and UDP reachable so HTTP/2/1.1 fallback still works when UDP is blocked.
-- Every connected browser and the native window drive the same Taskman
-  instance and UI state: navigation, pause/time-travel, search and theme
-  changes are shared, not per-client. There is no session isolation.
-- The listener is stopped when Taskman (and its private host) exits. Closing
-  the native window exits Taskman; a clean exit removes the temporary
-  self-signed certificate directory. An unclean kill can leave the temporary
-  directory behind.
+- Every connected browser drives the same Taskman instance and UI state:
+  navigation, pause/time-travel, search and theme changes are shared, not
+  per-client. There is no session isolation. In web mode there is no native
+  Taskman window; closing one browser tab does not stop Taskman.
+- Stop Taskman with Ctrl+C in the terminal where it is running (or terminate
+  its process). The listener and private host exit with it; a clean exit
+  removes the temporary self-signed certificate directory. An unclean kill can
+  leave the temporary directory behind.
 - Implementation: `lexui/host/web_proto.lxl` (LXWF framing), `web_frame.lxl`
-  (VkFrameBuilder capture), `web_hub.lxl` (shareable frame/input queues),
-  `web_server.lxl` (HTTPS + HTTP/3 server), `lexui/web/index.html` and
-  `lexui/web/app.js` (WebGL2 renderer), embedded by
-  `lexui/tools/gen_web_assets.py` into `lexui/host/web_assets.lxl`. The host
-  starts the server from its `--listen` option and feeds browser input events
-  into the normal host input path.
+  (VkFrameBuilder capture, including a headless binary-only capture path),
+  `web_hub.lxl` (shareable frame/input queues), `web_server.lxl` (HTTPS +
+  HTTP/3 server), `lexui/web/index.html` and `lexui/web/app.js` (WebGL2
+  renderer), embedded by `lexui/tools/gen_web_assets.py` into
+  `lexui/host/web_assets.lxl`. `lexui-host --headless` runs the Linux platform
+  without SDL/Vulkan while keeping IPC and the web server; browser resize
+  input applies the viewport through the normal host layout path.
 
 #### Security implications
 

@@ -438,14 +438,34 @@ void main() {
   const MAGIC = 0x4657584c; // "LXWF" little-endian
   const HEADER = 48;
 
-  function fitCanvas() {
-    if (!canvas.width || !canvas.height) return;
-    const scale = Math.min(window.innerWidth / canvas.width,
-                           window.innerHeight / canvas.height);
-    canvas.style.width = Math.max(1, Math.floor(canvas.width * scale)) + 'px';
-    canvas.style.height = Math.max(1, Math.floor(canvas.height * scale)) + 'px';
+  // The host lays out and renders at the browser viewport size. The canvas
+  // backing store is viewport CSS pixels times devicePixelRatio, so it maps
+  // 1:1 to device pixels and fills the window without letterboxing.
+  function viewportParams() {
+    const w = Math.max(320, Math.floor(window.innerWidth || 1280));
+    const h = Math.max(240, Math.floor(window.innerHeight || 720));
+    const dpr = Math.max(0.5, Math.min(4, window.devicePixelRatio || 1));
+    return {w, h, dpr};
   }
-  window.addEventListener('resize', fitCanvas);
+
+  let lastViewportKey = "";
+  function syncViewport(force) {
+    const vp = viewportParams();
+    const key = vp.w + "x" + vp.h + "@" + vp.dpr.toFixed(2);
+    if (!force && key === lastViewportKey) return;
+    lastViewportKey = key;
+    sendInput({t: 'resize', w: vp.w, h: vp.h,
+               scale: Math.round(vp.dpr * 1000)});
+  }
+
+  let viewportTimer = 0;
+  window.addEventListener('resize', () => {
+    if (viewportTimer) clearTimeout(viewportTimer);
+    viewportTimer = window.setTimeout(() => {
+      viewportTimer = 0;
+      syncViewport(false);
+    }, 70);
+  });
 
   let acc = new Uint8Array(0);
   let haveFrame = false;
@@ -472,7 +492,6 @@ void main() {
     if (width !== canvas.width || height !== canvas.height) {
       canvas.width = width;
       canvas.height = height;
-      fitCanvas();
     }
 
     if (nInst > 0) {
@@ -553,6 +572,7 @@ void main() {
     }
     if (!haveFrame) {
       haveFrame = true;
+      canvas.classList.add('ready');
       statusEl.classList.add('hidden');
     }
   }
@@ -586,6 +606,7 @@ void main() {
       try {
         const res = await fetch('/stream', {cache: 'no-store'});
         if (!res.ok || !res.body) throw new Error('stream HTTP ' + res.status);
+        syncViewport(true);
         if (!haveFrame) {
           statusEl.textContent = 'Connected — waiting for first frame…';
           statusEl.classList.remove('hidden');
@@ -746,6 +767,6 @@ void main() {
     statusEl.classList.add('hidden');
   });
 
-  fitCanvas();
+  syncViewport(true);
   streamLoop();
 })();

@@ -114,6 +114,29 @@ def main() -> int:
                 print("FAIL: HTTP/2 input POST failed", file=sys.stderr)
                 return 1
 
+            # 2b. Browser viewport resize drives host layout dimensions.
+            rz = curl("--http2", "--max-time", "3", "-X", "POST",
+                      "-H", "Content-Type: application/x-www-form-urlencoded",
+                      "--data", "t=resize&w=800&h=600&scale=1000", base + "/api/input")
+            if rz.returncode != 0 or rz.stdout != b"ok":
+                print("FAIL: resize input POST failed", file=sys.stderr)
+                return 1
+            resized = False
+            for _ in range(20):
+                stream = curl("--http2", "--max-time", "1", base + "/stream")
+                data = stream.stdout
+                if len(data) >= 48:
+                    magic, ver, kind, flags, seq, w, h, bg, ni, nc, na, nim, plen = (
+                        struct.unpack_from("<IHBBQIIIIIIII", data, 0)
+                    )
+                    if magic == 0x4657584C and w == 800 and h == 600:
+                        resized = True
+                        break
+                time.sleep(0.05)
+            if not resized:
+                print("FAIL: host did not resize its rendered frame to 800x600", file=sys.stderr)
+                return 1
+
             # 3. HTTP/3 GET, stream, and input when curl supports nghttp3.
             if has_http3():
                 h3 = curl("--http3-only", "--max-time", "5", "-D", "-", base + "/")
