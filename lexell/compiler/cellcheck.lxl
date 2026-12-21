@@ -1,0 +1,467 @@
+// cellcheck: worker safety for Cells, on the IR after emit (design/cells.md 10.3).
+//
+// The function given to cell.spawn (and spawnRx/spawnTx), and everything it can reach, may
+// not read or write a var or once global, and may not reach the effects that belong to Cell 0
+// (signals, task.workers, proc.fork, setenv/unsetenv/chdir, the user database). Roots are the
+// statically named f arguments of the calls to the library module cell's spawn functions.
+// Calls through function values follow every address-taken function of the type (the same
+// conservative rule as kernel.lxl), or the trampolines of the function; an indirect call
+// with no known target is refused. Calls into the library are walked like any other body.
+//
+// The same pass selects the cell runtime (ir.cells): a program whose reachable instances
+// include a function of the library module cell, or that reaches a cell runtime extern,
+// is a cell program. Direct calls to cell runtime externs outside the library are refused.
+
+import "strings"
+import "./ir"
+
+const CELL_PREFIXES: []str = ["lxllib_cell_", "lxllib_ring_", "lxllib_arena_", "lxllib_x_"]
+
+type CellWalk = record {
+    taken: []bool               // the address is taken (an E_FUNC not called directly)
+    tramps: FastMap[int, int]       // a trampoline -> its list in tlists
+    tlists: [][]int
+    seen: []bool
+    from: []int                 // the function that reached it, -1 for a root
+    rootAt: []str               // the spawn call's "file:line"
+    rootLabel: []str            // spawn, spawnRx or spawnTx
+    queue: []int
+    head: int
+}
+
+// A runtime extern that makes a program a cell program: the cell API's own symbols, the
+// ring and arena helpers the library may name, and the runtime's exchange-arena helpers.
+fn isCellRuntimeName(name: &str): bool {
+    if !strings.startsWith(name, "lxllib_") { return false }
+    for pf in CELL_PREFIXES {
+        if strings.startsWith(name, &pf) { return true }
+    }
+    return false
+}
+
+// The two probes that the native MPK fixtures call directly (native/rt.c).
+fn isCellTestHook(name: &str): bool {
+    return name == "lxllib_cell_test_address" || name == "lxllib_cell_test_poke"
+}
+
+fn isUserDb(name: &str): bool {
+    return match name {
+        "getpwnam" { true } "getpwuid" { true } "getpwent" { true } "setpwent" { true }
+        "endpwent" { true } "getpwnam_r" { true } "getpwuid_r" { true }
+        "getgrnam" { true } "getgrgid" { true } "getgrent" { true } "setgrent" { true }
+        "endgrent" { true } "getgrouplist" { true } "initgroups" { true }
+        "getlogin" { true } "getlogin_r" { true }
+        else { false }
+    }
+}
+
+// What a worker Cell's function may not reach (beside mutable globals), or "".
+fn effectWhy(name: &str): str {
+    if strings.startsWith(name, "lxllib_sig_") || strings.startsWith(name, "lxllib_creg_") {
+        return "a signal disposition (" + name + ")"
+    }
+    if strings.startsWith(name, "lxllib_workers_") {
+        return "task.workers or fork (" + name + ")"
+    }
+    if name == "lxllib_proc_fork" { return "fork (" + name + ")" }
+    if name == "setenv" || name == "unsetenv" { return "the process environment (" + name + ")" }
+    if name == "chdir" { return "the process working directory (" + name + ")" }
+    if isUserDb(name) { return "the user database (" + name + ")" }
+    return ""
+}
+
+fn effectDetail(name: &str, why: &str): str {
+    if strings.startsWith(name, "lxllib_sig_") || strings.startsWith(name, "lxllib_creg_") {
+        return why + ": signals belong to Cell 0"
+    }
+    if strings.startsWith(name, "lxllib_workers_") || name == "lxllib_proc_fork" {
+        return why + ": fork is unsafe once Cells exist"
+    }
+    if name == "setenv" || name == "unsetenv" || name == "chdir" {
+        return why + ": it is shared by every Cell"
+    }
+    if isUserDb(name) { return why + ": its static parse state is shared by threads" }
+    return why.clone()
+}
+
+fn sameTy(p: &ir.Ir, a: int, b: int): bool {
+    if a == b { return true }
+    let ka = p.tys[a].k
+    if ka != p.tys[b].k { return false }
+    if ka == ir.TY_PTR { return sameTy(p, p.tys[a].base, p.tys[b].base) }
+    if ka == ir.TY_ARR { return p.tys[a].n == p.tys[b].n && sameTy(p, p.tys[a].base, p.tys[b].base) }
+    if ka == ir.TY_STRUCT { return p.tys[a].sid == p.tys[b].sid }
+    if ka == ir.TY_FN {
+        if p.tys[a].sid != p.tys[b].sid || !sameTy(p, p.tys[a].base, p.tys[b].base) { return false }
+        let la = p.tys[a].n
+        let lb = p.tys[b].n
+        if p.listLen(la) != p.listLen(lb) { return false }
+        for j in 0..p.listLen(la) {
+            if !sameTy(p, p.listAt(la, j), p.listAt(lb, j)) { return false }
+        }
+        return true
+    }
+    return true
+}
+
+fn directCallee(p: &ir.Ir, x: int): int {
+    let c = p.nodes[x].a
+    if p.nk(c) != ir.E_DECAY || p.nk(p.nodes[c].a) != ir.E_FUNC { return -1 }
+    return p.nodes[p.nodes[c].a].a
+}
+
+fn kids(p: &ir.Ir, x: int): []int {
+    var out: []int = []
+    let n = p.nodes[x]
+    let kk = if n.k >= 0 && n.k < len(ir.KIDS) { ir.KIDS[n.k] } else { -1 }
+    if kk == ir.K_A || kk == ir.K_AB || kk == ir.K_ABC || kk == ir.K_FOR || kk == ir.K_CALL { if n.a >= 0 { append(mut &out, n.a) } }
+    if kk == ir.K_AB || kk == ir.K_ABC || kk == ir.K_FOR { if n.b >= 0 { append(mut &out, n.b) } }
+    if kk == ir.K_ABC || kk == ir.K_FOR { if n.c >= 0 { append(mut &out, n.c) } }
+    if kk == ir.K_FOR { if n.d >= 0 { append(mut &out, n.d) } }
+    if kk == ir.K_CALL || kk == ir.K_CLIT { if n.b >= 0 { for j in 0..p.listLen(n.b) { append(mut &out, p.listAt(n.b, j)) } } }
+    if kk == ir.K_BLOCK { if n.a >= 0 { for j in 0..p.listLen(n.a) { append(mut &out, p.listAt(n.a, j)) } } }
+    if kk == ir.K_DECL {
+        if n.b >= 0 { append(mut &out, n.b) }
+        if n.c >= 0 { for j in 0..p.listLen(n.c) { append(mut &out, p.listAt(n.c, j)) } }
+    }
+    return out
+}
+
+fn funcIn(p: &ir.Ir, x0: int): int {
+    var x = x0
+    while x >= 0 && (p.nk(x) == ir.E_IENT || p.nk(x) == ir.E_CAST || p.nk(x) == ir.E_DECAY) { x = p.nodes[x].a }
+    return if x >= 0 && p.nk(x) == ir.E_FUNC { p.nodes[x].a } else { -1 }
+}
+
+fn copyInts(xs: &[]int): []int {
+    var out: []int = []
+    for x in xs { append(mut &out, x) }
+    return out
+}
+
+fn display(p: &ir.Ir, f: int): str {
+    let s = p.fsrc.getOr(&p.funcs[f].name, "")
+    if s == "" { return p.funcs[f].name.clone() }
+    return s
+}
+
+// The instance's source location, "file:line" (the basename of its module and its line).
+fn baseLoc(p: &ir.Ir, f: int): str {
+    if f < 0 { return "" }
+    let fp = p.fpath.getOr(&p.funcs[f].name, "")
+    if len(fp) == 0 { return p.funcs[f].name.clone() }
+    var colon = len(fp) - 1
+    while colon > 0 && strByte(fp, colon) != ':' { colon -= 1 }
+    if colon <= 0 { return fp.clone() }
+    var sl = colon
+    while sl > 0 && strByte(fp, sl - 1) != '/' { sl -= 1 }
+    return fp[sl..len(fp)].clone()
+}
+
+fn spawnFail(at: &str, label: &str, why: &str): never {
+    let pre = if len(at) > 0 { at + ": " } else { "" }
+    writeFd(2, pre + "cell." + label + ": " + why + "\n")
+    exit(1)
+}
+
+fn refuse(p: &ir.Ir, k: &CellWalk, f: int, what: &str, detail: &str): never {
+    var chain: []str = []
+    var g = f
+    var root = f
+    while g >= 0 {
+        append(mut &chain, display(p, g))
+        root = g
+        g = k.from[g]
+    }
+    var rev: []str = []
+    var i = len(chain) - 1
+    while i >= 0 {
+        append(mut &rev, chain[i].clone())
+        i -= 1
+    }
+    let at = k.rootAt[root].clone()
+    let label = k.rootLabel[root].clone()
+    var msg = if len(at) > 0 { at + ": " } else { "" }
+    msg += "cell." + label + ": the Cell's function can reach " + what + "\n"
+    for c in rev { msg += "    " + c + "\n" }
+    msg += "    -> " + detail + "\n"
+    writeFd(2, msg)
+    exit(1)
+}
+
+fn reach(p: &ir.Ir, k: mut &CellWalk, from: int, g: int) {
+    if g < 0 || k.seen[g] { return }
+    if g < p.nRtFuncs {
+        let nm = p.funcs[g].name.clone()
+        let why = effectWhy(&nm)
+        if len(why) > 0 {
+            let from0 = if from >= 0 { from } else { g }
+            refuse(p, k, from0, &why, &effectDetail(&nm, &why))
+        }
+        k.seen[g] = true
+        return
+    }
+    if p.funcs[g].isExtern {
+        let nm = p.funcs[g].asmName.clone()
+        let why = effectWhy(&nm)
+        if len(why) > 0 {
+            let from0 = if from >= 0 { from } else { g }
+            refuse(p, k, from0, &why, &effectDetail(&nm, &why))
+        }
+        k.seen[g] = true
+        return
+    }
+    if p.funcs[g].body < 0 {
+        let nm = p.funcs[g].name.clone()
+        let what = "a function without a body (" + nm + ")"
+        refuse(p, k, if from >= 0 { from } else { g }, &what, &what)
+    }
+    k.seen[g] = true
+    k.from[g] = from
+    append(mut &k.queue, g)
+}
+
+fn walk(p: &ir.Ir, k: mut &CellWalk, f: int, x: int, bound: bool) {
+    let nk = p.nk(x)
+    if nk == ir.E_FUNC {
+        reach(p, k, f, p.nodes[x].a)
+        return
+    }
+    if nk == ir.E_GLOBAL {
+        let gl = p.nodes[x].a
+        if !p.globals[gl].isConst && !p.kglobals.has(&p.globals[gl].name) {
+            let gn = p.gsrc.getOr(&p.globals[gl].name, p.globals[gl].name.clone())
+            let gp = p.gpath.getOr(&p.globals[gl].name, "")
+            let what = "the global " + gn
+            let detail = if len(gp) > 0 {
+                "the global " + gn + " (" + gp + "): one copy, shared by every Cell"
+            } else {
+                "the global " + gn + ": one copy, shared by every Cell"
+            }
+            refuse(p, k, f, &what, &detail)
+        }
+        return
+    }
+    if nk == ir.E_CALL && directCallee(p, x) < 0 && !bound {
+        let li = k.tramps.getOr(&f, -1)
+        if li >= 0 {
+            let ts = copyInts(&k.tlists[li])
+            if len(ts) == 0 {
+                let why = "an indirect call whose target is not known"
+                refuse(p, k, f, &why, &why)
+            }
+            for g in ts { reach(p, k, f, g) }
+        } else {
+            let ft = p.nodes[x].c
+            var nfound = 0
+            for g in p.nRtFuncs..len(p.funcs) {
+                if k.taken[g] && sameTy(p, p.funcs[g].ty, ft) {
+                    nfound += 1
+                    reach(p, k, f, g)
+                }
+            }
+            if nfound == 0 {
+                let why = "an indirect call whose target is not known"
+                refuse(p, k, f, &why, &why)
+            }
+        }
+    }
+    for c in kids(p, x) { walk(p, k, f, c, bound) }
+}
+
+// The checker's temporary locals are named t<N>; source variables are v_<name>_<n>, so a
+// temporary that snapshots a named function before a later argument acts is still a
+// statically known named function (the user cannot write such a local).
+fn isCompilerTemp(s: &str): bool {
+    if len(s) < 2 || strByte(s, 0) != 't' { return false }
+    for i in 1..len(s) {
+        let ch = strByte(s, i)
+        if ch < '0' || ch > '9' { return false }
+    }
+    return true
+}
+
+fn declInit(p: &ir.Ir, x: int, l: int): int {
+    if x < 0 { return -1 }
+    if p.nk(x) == ir.S_DECL && p.nodes[x].a == l { return p.nodes[x].b }
+    for c in kids(p, x) {
+        let r = declInit(p, c, l)
+        if r >= 0 { return r }
+    }
+    return -1
+}
+
+// The function a spawn argument names: E_FUNC through the casts and decays that pass a
+// named function as a fn value (and through a checker temporary that holds one), or -1 for
+// any other value (a parameter, a user local, a closure, an expression).
+fn namedFn(p: &ir.Ir, f: int, x0: int): int {
+    var x = x0
+    while x >= 0 {
+        let k = p.nk(x)
+        if k == ir.E_FUNC { return p.nodes[x].a }
+        if k == ir.E_CAST || k == ir.E_DECAY || k == ir.E_ADDR {
+            x = p.nodes[x].a
+        } else if k == ir.E_LOCAL && f >= 0 && isCompilerTemp(&p.locals[p.nodes[x].a].name) {
+            let init = declInit(p, p.funcs[f].body, p.nodes[x].a)
+            if init < 0 { return -1 }
+            return namedFn(p, f, init)
+        } else {
+            return -1
+        }
+    }
+    return -1
+}
+
+fn firstStr(p: &ir.Ir, x: int): str {
+    if p.nk(x) == ir.E_STR { return p.strs[p.nodes[x].v].clone() }
+    for c in kids(p, x) {
+        let s = firstStr(p, c)
+        if len(s) > 0 { return s }
+    }
+    return ""
+}
+
+// The call site's "file:line": the implicit Where (arg 2) first, then any string argument,
+// else the caller's declaration.
+fn spawnAt(p: &ir.Ir, args: int, caller: int): str {
+    var at = ""
+    if p.listLen(args) > 2 { at = firstStr(p, p.listAt(args, 2)) }
+    if len(at) == 0 {
+        for j in 0..p.listLen(args) {
+            if len(at) == 0 {
+                let s = firstStr(p, p.listAt(args, j))
+                if len(s) > 0 { at = s.clone() }
+            }
+        }
+    }
+    if len(at) == 0 { at = baseLoc(p, caller) }
+    return at
+}
+
+// One pass over a function's (or global initializer's) tree: taken functions and trampolines,
+// spawn calls and spawn values, and cell runtime extern references. found records a runtime
+// reference so the program selects the cell runtime.
+fn scanTree(p: &ir.Ir, k: mut &CellWalk, f: int, x: int, callee: bool, found: mut &bool) {
+    if x < 0 { return }
+    let nk = p.nk(x)
+    if nk == ir.E_FUNC {
+        let fg = p.nodes[x].a
+        if !callee { k.taken[fg] = true }
+        if p.funcs[fg].isExtern || fg < p.nRtFuncs {
+            let nm = if p.funcs[fg].isExtern { p.funcs[fg].asmName.clone() } else { p.funcs[fg].name.clone() }
+            if isCellRuntimeName(&nm) {
+                found = true
+                if !isCellTestHook(&nm) {
+                    if f < 0 || !p.cellFns.has(&p.funcs[f].name) {
+                        let at = if f >= 0 { baseLoc(p, f) } else { "cell runtime extern" }
+                        writeFd(2, at + ": cell runtime extern '" + nm + "' cannot be called directly (use the cell library)\n")
+                        exit(1)
+                    }
+                }
+            }
+        }
+        if p.cellSpawns.size() > 0 && p.cellSpawns.has(&p.funcs[fg].name) {
+            let label = p.cellSpawns.getOr(&p.funcs[fg].name, "spawn".clone())
+            let at = baseLoc(p, f)
+            spawnFail(&at, &label, "it must be called directly with a named function, not used as a function value")
+        }
+        return
+    }
+    if nk == ir.E_CLIT && p.nodes[x].b >= 0 && p.listLen(p.nodes[x].b) == 2 {
+        let trTramp = funcIn(p, p.listAt(p.nodes[x].b, 0))
+        let trFunc = funcIn(p, p.listAt(p.nodes[x].b, 1))
+        if trTramp >= 0 && trFunc >= 0 {
+            let li = k.tramps.getOr(&trTramp, -1)
+            if li < 0 {
+                k.tramps.put(trTramp, len(k.tlists))
+                append(mut &k.tlists, [trFunc])
+            } else {
+                append(mut &k.tlists[li], trFunc)
+            }
+        }
+    }
+    if nk == ir.E_CALL {
+        let dc = directCallee(p, x)
+        if dc >= 0 && p.cellSpawns.size() > 0 && p.cellSpawns.has(&p.funcs[dc].name) {
+            let spLabel = p.cellSpawns.getOr(&p.funcs[dc].name, "spawn".clone())
+            let spArgs = p.nodes[x].b
+            let spAt = spawnAt(p, spArgs, f)
+            if p.listLen(spArgs) < 1 { spawnFail(&spAt, &spLabel, "the Cell's function is missing") }
+            let a0 = p.listAt(spArgs, 0)
+            let target = namedFn(p, f, a0)
+            if target < 0 {
+                spawnFail(&spAt, &spLabel, "the Cell's function must be a named function, not a function value")
+            }
+            if target < p.nRtFuncs || p.funcs[target].isExtern || p.funcs[target].body < 0 {
+                spawnFail(&spAt, &spLabel, "the Cell's function must be a named Lexell function with a body")
+            }
+            if !k.seen[target] {
+                k.seen[target] = true
+                k.rootAt[target] = spAt.clone()
+                k.rootLabel[target] = spLabel.clone()
+                append(mut &k.queue, target)
+            }
+            for j in 0..p.listLen(spArgs) { scanTree(p, k, f, p.listAt(spArgs, j), false, found) }
+            return
+        }
+        let ks = kids(p, x)
+        for j in 0..len(ks) {
+            let direct = j == 0 && dc >= 0
+            scanTree(p, k, f, if direct { p.nodes[ks[j]].a } else { ks[j] }, direct, found)
+        }
+        return
+    }
+    for c in kids(p, x) { scanTree(p, k, f, c, false, found) }
+}
+
+pub fn check(p: mut &ir.Ir) {
+    if p.cellFns.size() > 0 { p.cells = true }
+    if p.cellFns.size() == 0 && p.cellSpawns.size() == 0 {
+        // Fast exit for ordinary programs: only the runtime's declarations and externs can
+        // name the cell runtime.
+        var hasRt = false
+        var fi = 0
+        while fi < len(p.funcs) && !hasRt {
+            let fu = &p.funcs[fi]
+            if fu.isExtern {
+                if isCellRuntimeName(&fu.asmName) { hasRt = true }
+            } else if fi < p.nRtFuncs {
+                if isCellRuntimeName(&fu.name) { hasRt = true }
+            }
+            fi += 1
+        }
+        if !hasRt { return }
+    }
+    let n = len(p.funcs)
+    var k = CellWalk{taken: [], tramps: newFastMap(), tlists: [], seen: [], from: [], rootAt: [],
+        rootLabel: [], queue: [], head: 0}
+    for f in 0..n {
+        append(mut &k.taken, false)
+        append(mut &k.seen, false)
+        append(mut &k.from, -1)
+        append(mut &k.rootAt, "")
+        append(mut &k.rootLabel, "spawn".clone())
+    }
+    var found = false
+    for f in p.nRtFuncs..n {
+        if p.funcs[f].body >= 0 { scanTree(p, mut &k, f, p.funcs[f].body, false, mut &found) }
+    }
+    for gl in 0..len(p.globals) {
+        let init = p.globals[gl].init
+        if init >= 0 {
+            for j in 0..p.listLen(init) { scanTree(p, mut &k, -1, p.listAt(init, j), false, mut &found) }
+        }
+    }
+    if found { p.cells = true }
+    if p.cellSpawns.size() == 0 { return }
+    while k.head < len(k.queue) {
+        let f = k.queue[k.head]
+        k.head += 1
+        if f < p.nRtFuncs || p.funcs[f].isExtern { continue }
+        if p.funcs[f].body < 0 {
+            let what = "a function without a body (" + p.funcs[f].name + ")"
+            refuse(p, &k, f, &what, &what)
+        }
+        walk(p, mut &k, f, p.funcs[f].body, p.parBounds.has(&p.funcs[f].name))
+    }
+}

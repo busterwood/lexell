@@ -305,6 +305,9 @@ pub type Program = record {
     pub shared: int          // the TypeDecl of task.Shared (a lang item, SPEC 15), or -1
     pub where: int           // the TypeDecl of std.Where (a lang item, SPEC 15), or -1
     pub rc: int              // the TypeDecl of std.Rc, what rc T names (design/owned-str.md), or -1
+    pub cellMod: int         // the library module `cell` (design/cells.md), or -1
+    pub cellTx: int          // the TypeDecl of cell.Tx[T], or -1
+    pub cellRx: int          // the TypeDecl of cell.Rx[T], or -1
     pub main: int
     bcMemo: []int            // isBorrowClass per type: -1 unknown, 0, 1
     bcDecl: []int            // declBC per declaration: -1 unknown, 0, 1, 2 (being computed)
@@ -422,7 +425,8 @@ pub fn newProgram(stdPath: &str, libroots: []str, mainFile: &str): Program {
     var pg = Program{libroots: libroots, mainFile: mainFile.clone(), mods: [], modIndex: newFastMap(), types: [],
         variants: [], fns: [], consts: [], globals: [], tparams: [], tys: [], tlists: [], tindex: newFastMap(),
         primMethods: [], primMethodNames: [], prelude: newFastMap(), preludeNames: [], externs: newFastMap(),
-        externNames: [], pending: [], pendingObj: [], pendingFixed: [], resolved: false, wraps: [], gwrap: "", std: -1, shared: -1, where: -1, rc: -1, main: -1, bcMemo: [], bcDecl: [],
+        externNames: [], pending: [], pendingObj: [], pendingFixed: [], resolved: false, wraps: [], gwrap: "", std: -1, shared: -1, where: -1, rc: -1,
+        cellMod: -1, cellTx: -1, cellRx: -1, main: -1, bcMemo: [], bcDecl: [],
         migrate: os.envOr("LXL_OWNED_STR", "") == "1" || os.envOr("LXL_OWNED_SHARED", "") == "1", legacy: false,
         paramReport: os.envOr("LXL_PARAM_REPORT", "") == "1", deterministic: false, isWasm: false}
     let none: []int = []
@@ -1139,6 +1143,399 @@ fn (pg: mut &Program) holdsMutAt(t: int, seen: mut &[]int): bool {
     }
 }
 
+// ---------------------------------------------------------------- MPK Cells: plain payloads
+
+// The kind of spawn's argument A carried to emit (design/cells.md 9, 10).
+pub const CELL_SIDE_PLAIN = 0
+pub const CELL_SIDE_RX = 1
+pub const CELL_SIDE_TX = 2
+
+// Whether m is the library module `cell` (never a user module of the same name).
+pub fn (pg: &Program) isCellModule(m: int): bool {
+    return m >= 0 && m < len(pg.mods) && pg.mods[m].isLib && pg.mods[m].name == "cell"
+}
+
+// What a library cell function is: 1 spawn, 2 channel, 0 anything else.
+pub fn (pg: &Program) cellFnKind(f: int): int {
+    if f < 0 || f >= len(pg.fns) { return 0 }
+    if !pg.isCellModule(pg.fns[f].mod) { return 0 }
+    let n = &pg.fns[f].name
+    if n == "spawn" { return 1 }
+    if n == "channel" { return 2 }
+    return 0
+}
+
+fn (pg: &Program) isCellRxType(t: int): bool {
+    return pg.cellRx >= 0 && pg.tk(t) == TK_INST && pg.ta(t) == pg.cellRx && pg.tn(t) == 1 &&
+        pg.types[pg.cellRx].value
+}
+
+fn (pg: &Program) isCellTxType(t: int): bool {
+    return pg.cellTx >= 0 && pg.tk(t) == TK_INST && pg.ta(t) == pg.cellTx && pg.tn(t) == 1 &&
+        pg.types[pg.cellTx].value
+}
+
+fn cellWhyUnknown(w: &str): bool { return len(w) > 0 && strByte(w, 0) == '?' }
+
+fn cellWhyAdd(prefix: &str, w: &str): str {
+    if cellWhyUnknown(w) { return "?" + prefix + w[1..len(w)].clone() }
+    return prefix + w
+}
+
+// Why t is not plain: "" when it is, "?..." when a type parameter leaves that undecided
+// (the concretion check decides it). Structural and default-deny: only numeric prims, bool,
+// vectors, fixed arrays of plain, and inline value records/closed types without drop whose
+// substituted fields are all plain.
+fn (pg: mut &Program) cellPlainWhyAt(t: int, seen: mut &[]int): str {
+    let k = pg.tk(t)
+    if k == TK_PRIM {
+        if pg.isInt(t) || t == T_FLOAT || t == T_BOOL { return "" }
+        if t == T_STR { return "str" }
+        if t == T_PTR { return "a pointer" }
+        return "no value type"
+    }
+    if k == TK_VEC { return "" }
+    if k == TK_FIXED {
+        let w = pg.cellPlainWhyAt(pg.ta(t), seen)
+        if len(w) == 0 { return "" }
+        return cellWhyAdd("an array element is ", &w)
+    }
+    if k == TK_ARR { return "a dynamic array" }
+    if k == TK_REF { return if pg.tm(t) { "a mut borrow" } else { "a borrow" } }
+    if k == TK_SLICE { return if pg.tm(t) { "a mut slice" } else { "a slice" } }
+    if k == TK_FN { return "a function type" }
+    if k == TK_CLO { return "a closure" }
+    if k == TK_BOX { return "a box" }
+    if k == TK_TP || k == TK_SELF { return "?a type parameter" }
+    if k != TK_INST { return "not a plain type" }
+    let d = pg.ta(t)
+    let form = pg.types[d].form
+    if form == sx.F_ALIAS {
+        let env = pg.declEnv(t)
+        return pg.cellPlainWhyAt(pg.subst(pg.aliasTarget(d), &env), seen)
+    }
+    if form == sx.F_INTERFACE { return "an interface" }
+    if form == sx.F_RECORD && !pg.types[d].value { return "a boxed record" }
+    if form == sx.F_CLOSED && !pg.types[d].value { return "a boxed closed type" }
+    if form != sx.F_RECORD && form != sx.F_CLOSED { return "not a plain type" }
+    if d == pg.shared { return "a task.Shared handle" }
+    if d == pg.rc { return "an rc handle" }
+    if pg.types[d].drop >= 0 { return "a value type with a drop method" }
+    for x in seen {
+        if x == t { return "a recursive inline type" }
+    }
+    append(seen, t)
+    let env = pg.declEnv(t)
+    var unk = ""
+    if form == sx.F_RECORD {
+        let nf = len(pg.types[d].fields)
+        for i in 0..nf {
+            let f = pg.types[d].fields[i].clone()
+            let w = pg.cellPlainWhyAt(pg.subst(f.ty, &env), seen)
+            if len(w) > 0 && !cellWhyUnknown(&w) {
+                let pfx = "field '" + f.name + "' is "
+                pop(seen)
+                return cellWhyAdd(&pfx, &w)
+            }
+            if len(w) > 0 && len(unk) == 0 {
+                let pfx = "field '" + f.name + "' is "
+                unk = cellWhyAdd(&pfx, &w)
+            }
+        }
+    } else {
+        let nv = len(pg.types[d].variants)
+        for vi in 0..nv {
+            let vr = pg.types[d].variants[vi]
+            let vn = pg.variants[vr].name.clone()
+            let nf = len(pg.variants[vr].fields)
+            for j in 0..nf {
+                let f = pg.variants[vr].fields[j].clone()
+                let w = pg.cellPlainWhyAt(pg.subst(f.ty, &env), seen)
+                let pfx = "field '" + f.name + "' of variant " + vn + " is "
+                if len(w) > 0 && !cellWhyUnknown(&w) {
+                    pop(seen)
+                    return cellWhyAdd(&pfx, &w)
+                }
+                if len(w) > 0 && len(unk) == 0 { unk = cellWhyAdd(&pfx, &w) }
+            }
+        }
+    }
+    pop(seen)
+    return unk
+}
+
+// "" if t is structurally plain, else the reason.
+pub fn (pg: mut &Program) cellPlainWhy(t: int): str {
+    var seen: []int = []
+    let w = pg.cellPlainWhyAt(t, mut &seen)
+    if cellWhyUnknown(&w) { return w[1..len(w)].clone() }
+    return w
+}
+
+// 1 plain, 0 not plain, -1 undecided (contains a type parameter).
+pub fn (pg: mut &Program) cellPlainTri(t: int): int {
+    var seen: []int = []
+    let w = pg.cellPlainWhyAt(t, mut &seen)
+    if len(w) == 0 { return 1 }
+    if cellWhyUnknown(&w) { return -1 }
+    return 0
+}
+
+fn cellAlignUp(v: int, a: int): int {
+    if a <= 1 { return v }
+    return (v + a - 1) / a * a
+}
+
+// The inline size and alignment of a plain type, matching lower.lxl/emit.lxl layout.
+fn (pg: mut &Program) cellPlainSizeAt(t: int, seen: mut &[]int): int {
+    let k = pg.tk(t)
+    if k == TK_PRIM {
+        if pg.isInt(t) { return BITS[t] / 8 }
+        if t == T_FLOAT { return 8 }
+        if t == T_BOOL { return 1 }
+        return -1
+    }
+    if k == TK_VEC { return 32 }
+    if k == TK_FIXED {
+        let es = pg.cellPlainSizeAt(pg.ta(t), seen)
+        if es < 0 { return -1 }
+        let n = pg.tb(t)
+        return if n == 0 { es } else { es * n }
+    }
+    if k == TK_TP || k == TK_SELF { return -1 }
+    if k != TK_INST { return -1 }
+    let d = pg.ta(t)
+    let form = pg.types[d].form
+    if form == sx.F_ALIAS {
+        let env = pg.declEnv(t)
+        return pg.cellPlainSizeAt(pg.subst(pg.aliasTarget(d), &env), seen)
+    }
+    if form != sx.F_RECORD && form != sx.F_CLOSED { return -1 }
+    for x in seen {
+        if x == t { return -1 }
+    }
+    append(seen, t)
+    let env = pg.declEnv(t)
+    if form == sx.F_RECORD {
+        let nf = len(pg.types[d].fields)
+        if nf == 0 { pop(seen); return 1 }
+        var off = 0
+        var al = 1
+        for i in 0..nf {
+            let f = pg.types[d].fields[i].clone()
+            let ft = pg.subst(f.ty, &env)
+            let fs = pg.cellPlainSizeAt(ft, seen)
+            let fa = pg.cellPlainAlign(ft)
+            if fs < 0 || fa < 0 { pop(seen); return -1 }
+            off = cellAlignUp(off, fa)
+            off += fs
+            if fa > al { al = fa }
+        }
+        pop(seen)
+        return cellAlignUp(off, al)
+    }
+    var usize = 1
+    var ualign = 1
+    let nv = len(pg.types[d].variants)
+    for vi in 0..nv {
+        let vr = pg.types[d].variants[vi]
+        let nf = len(pg.variants[vr].fields)
+        var off = 0
+        var al = 1
+        for j in 0..nf {
+            let f = pg.variants[vr].fields[j].clone()
+            let ft = pg.subst(f.ty, &env)
+            let fsz = pg.cellPlainSizeAt(ft, seen)
+            let fa = pg.cellPlainAlign(ft)
+            if fsz < 0 || fa < 0 { pop(seen); return -1 }
+            off = cellAlignUp(off, fa)
+            off += fsz
+            if fa > al { al = fa }
+        }
+        let vsz = if nf == 0 { 1 } else { cellAlignUp(off, al) }
+        if vsz > usize { usize = vsz }
+        if al > ualign { ualign = al }
+    }
+    pop(seen)
+    var off = 8
+    off = cellAlignUp(off, ualign)
+    off += usize
+    let oal = if ualign > 8 { ualign } else { 8 }
+    return cellAlignUp(off, oal)
+}
+
+fn (pg: mut &Program) cellPlainAlign(t: int): int {
+    var seen: []int = []
+    return pg.cellPlainAlignAt(t, mut &seen)
+}
+
+fn (pg: mut &Program) cellPlainAlignAt(t: int, seen: mut &[]int): int {
+    let k = pg.tk(t)
+    if k == TK_PRIM {
+        if pg.isInt(t) { return BITS[t] / 8 }
+        if t == T_FLOAT { return 8 }
+        if t == T_BOOL { return 1 }
+        return -1
+    }
+    if k == TK_VEC { return 32 }
+    if k == TK_FIXED { return pg.cellPlainAlignAt(pg.ta(t), seen) }
+    if k == TK_TP || k == TK_SELF { return -1 }
+    if k != TK_INST { return -1 }
+    let d = pg.ta(t)
+    let form = pg.types[d].form
+    if form == sx.F_ALIAS {
+        let env = pg.declEnv(t)
+        return pg.cellPlainAlignAt(pg.subst(pg.aliasTarget(d), &env), seen)
+    }
+    if form != sx.F_RECORD && form != sx.F_CLOSED { return -1 }
+    for x in seen {
+        if x == t { return -1 }
+    }
+    append(seen, t)
+    let env = pg.declEnv(t)
+    if form == sx.F_RECORD {
+        let nf = len(pg.types[d].fields)
+        if nf == 0 { pop(seen); return 1 }
+        var al = 1
+        for i in 0..nf {
+            let f = pg.types[d].fields[i].clone()
+            let fa = pg.cellPlainAlignAt(pg.subst(f.ty, &env), seen)
+            if fa < 0 { pop(seen); return -1 }
+            if fa > al { al = fa }
+        }
+        pop(seen)
+        return al
+    }
+    var ualign = 1
+    let nv = len(pg.types[d].variants)
+    for vi in 0..nv {
+        let vr = pg.types[d].variants[vi]
+        let nf = len(pg.variants[vr].fields)
+        for j in 0..nf {
+            let f = pg.variants[vr].fields[j].clone()
+            let fa = pg.cellPlainAlignAt(pg.subst(f.ty, &env), seen)
+            if fa < 0 { pop(seen); return -1 }
+            if fa > ualign { ualign = fa }
+        }
+    }
+    pop(seen)
+    return if ualign > 8 { ualign } else { 8 }
+}
+
+// The inline size of a plain type in bytes (the channel payload limit is 64).
+pub fn (pg: mut &Program) cellPlainSize(t: int): int {
+    var seen: []int = []
+    return pg.cellPlainSizeAt(t, mut &seen)
+}
+
+// The spawn argument kind (CELL_SIDE_PLAIN, RX or TX) when t is allowed, else -1:
+// plain, or exactly cell.Rx[T] / cell.Tx[T] with plain T.
+pub fn (pg: mut &Program) cellSideValue(t: int): int {
+    if pg.isCellRxType(t) {
+        return if pg.cellPlainTri(pg.ti(t, 0)) == 1 { CELL_SIDE_RX } else { -1 }
+    }
+    if pg.isCellTxType(t) {
+        return if pg.cellPlainTri(pg.ti(t, 0)) == 1 { CELL_SIDE_TX } else { -1 }
+    }
+    return if pg.cellPlainTri(t) == 1 { CELL_SIDE_PLAIN } else { -1 }
+}
+
+// Why cellSideValue(t) is -1 ("" when it is valid).
+pub fn (pg: mut &Program) cellSideCheckWhy(t: int): str {
+    if pg.isCellRxType(t) || pg.isCellTxType(t) {
+        let inner = pg.ti(t, 0)
+        let w = pg.cellPlainWhy(inner)
+        if len(w) == 0 { return "" }
+        let nm = if pg.isCellRxType(t) { "cell.Rx" } else { "cell.Tx" }
+        return nm + "[T] needs a plain T, not " + pg.tstr(inner) + " (" + w + ")"
+    }
+    return pg.cellPlainWhy(t)
+}
+
+// Check the type arguments of a library cell spawn/channel instance. Returns the spawn A
+// kind (plain=0, Rx=1, Tx=2), or -1 when deferred (a type still has a type parameter and
+// deferOk is set). Every actual instance is checked at its concretion (deferOk false).
+pub fn (pg: mut &Program) cellCheckTargs(f: int, targs: &[]int, m: int, line: int, deferOk: bool): int {
+    let kind = pg.cellFnKind(f)
+    if kind == 0 { return -1 }
+    let tps = copyInts(&pg.fns[f].tps)
+    var env: []int = []
+    for i in 0..len(tps) {
+        append(mut &env, tps[i])
+        let at = if i < len(targs) { targs[i] } else { pg.mkTp(tps[i]) }
+        append(mut &env, at)
+    }
+    var unknown = false
+    if kind == 1 {
+        var a = -1
+        var r = -1
+        let np = len(pg.fns[f].params)
+        if np > 0 {
+            let ft = pg.subst(pg.fns[f].params[0].ty, &env)
+            if pg.tk(ft) == TK_FN {
+                if pg.tn(ft) > 0 { a = pg.ti(ft, 0) }
+                r = pg.tb(ft)
+            }
+        }
+        if a < 0 && np > 1 { a = pg.subst(pg.fns[f].params[1].ty, &env) }
+        if a < 0 && len(tps) > 0 { a = pg.subst(pg.mkTp(tps[0]), &env) }
+        if r < 0 && len(tps) > 1 { r = pg.subst(pg.mkTp(tps[1]), &env) }
+        if a < 0 || r < 0 {
+            pg.err(m, line, "cell.spawn: expected spawn[A, R](f: fn(A): R, arg: A, ...)")
+        }
+        var side = -1
+        if pg.isCellRxType(a) || pg.isCellTxType(a) {
+            let inner = pg.ti(a, 0)
+            let innTri = pg.cellPlainTri(inner)
+            if innTri == 0 {
+                let nm = if pg.isCellRxType(a) { "cell.Rx" } else { "cell.Tx" }
+                pg.err(m, line, "cell.spawn: A must be plain or cell.Tx[T] or cell.Rx[T] with plain T, not " +
+                    pg.tstr(a) + ": " + nm + "[T] needs a plain T (" + pg.cellPlainWhy(inner) + ")")
+            }
+            if innTri < 0 { unknown = true } else { side = if pg.isCellRxType(a) { CELL_SIDE_RX } else { CELL_SIDE_TX } }
+        } else {
+            let ta = pg.cellPlainTri(a)
+            if ta == 0 {
+                pg.err(m, line, "cell.spawn: A must be plain or cell.Tx[T] or cell.Rx[T] with plain T, not " +
+                    pg.tstr(a) + " (" + pg.cellPlainWhy(a) + ")")
+            }
+            if ta < 0 { unknown = true } else { side = CELL_SIDE_PLAIN }
+        }
+        let tr = pg.cellPlainTri(r)
+        if tr == 0 {
+            pg.err(m, line, "cell.spawn: R must be plain, not " + pg.tstr(r) + " (" + pg.cellPlainWhy(r) + ")")
+        }
+        if tr < 0 { unknown = true }
+        if unknown {
+            if deferOk { return -1 }
+            pg.err(m, line, "cell.spawn: its argument and result types must be plain (a type parameter is still unresolved)")
+        }
+        return side
+    }
+    var t = -1
+    if len(tps) > 0 { t = pg.subst(pg.mkTp(tps[0]), &env) }
+    if t < 0 {
+        let rt = pg.fns[f].ret
+        if pg.tk(rt) == TK_INST && pg.tn(rt) > 0 { t = pg.ti(rt, 0) }
+    }
+    if t < 0 { return -1 }
+    let tt = pg.cellPlainTri(t)
+    if tt == 0 {
+        pg.err(m, line, "cell.channel: T must be plain inline data of at most 64 bytes, not " +
+            pg.tstr(t) + " (" + pg.cellPlainWhy(t) + ")")
+    }
+    if tt < 0 {
+        if deferOk { return -1 }
+        pg.err(m, line, "cell.channel: T must be plain inline data of at most 64 bytes (a type parameter is still unresolved)")
+    }
+    let sz = pg.cellPlainSize(t)
+    if sz < 0 || sz > 64 {
+        pg.err(m, line, "cell.channel: T must be inline and at most 64 bytes, not " + pg.tstr(t) +
+            " (" + intToStr(sz) + " bytes)")
+    }
+    return CELL_SIDE_PLAIN
+}
+
 // ---------------------------------------------------------------- AST access
 
 pub fn (pg: &Program) nd(m: int, n: int): &sx.Node { return &pg.mods[m].ast.nodes[n] }
@@ -1178,6 +1575,7 @@ fn (pg: mut &Program) load(path0: &str, chain0: &[]str, name: &str, isStd: bool,
         ast: ast, importNames: [], importMods: [], scope: newFastMap(), scopeNames: [], fns: [], loading: true})
     let m = len(pg.mods) - 1
     pg.modIndex.put(path.clone(), m)
+    if isLib && name == "cell" { pg.cellMod = m }
     let imps = pg.mods[m].ast.imports
     for k in 0..pg.count(m, imps) {
         let imp = pg.node(m, pg.item(m, imps, k))
@@ -1299,6 +1697,11 @@ fn (pg: mut &Program) collect(m: int) {
                 if pg.mods[m].isStd && n.s == "Where" && n.b == sx.F_RECORD && pg.types[d].value { pg.where = d }
                 // std.Rc, a record { n: int; v: T }, is what rc T names: a counted handle
                 if pg.mods[m].isStd && n.s == "Rc" && n.b == sx.F_RECORD && !pg.types[d].value { pg.rc = d }
+                // the library cell's inline channel endpoints (design/cells.md 12)
+                if pg.isCellModule(m) && n.b == sx.F_RECORD {
+                    if n.s == "Tx" { pg.cellTx = d }
+                    else if n.s == "Rx" { pg.cellRx = d }
+                }
                 if n.b == sx.F_CLOSED {
                     for i in 0..pg.count(m, n.c) {
                         let vn = pg.item(m, n.c, i)

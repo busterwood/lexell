@@ -280,6 +280,7 @@ See the [database streaming design](lexell/design/db-streaming.md) for an exampl
 | [Programs and examples](lexell/cmd/README.md) | How to build and run the programs, with supported behaviour and test instructions. |
 | [Database streaming](lexell/design/db-streaming.md) | How typed row mapping and bounded batches work. |
 | [Concurrency](lexell/design/concurrency.md) | Tasks, the event loop and worker processes. |
+| [Cells (experimental)](lexell/docs/lang/cells.md) | Native Linux workers, typed channels, fault handling and protection-key limits. |
 | [Pure-Lexell TLS & cryptography](lexell/design/crypto-tls.md) | Provenance (Go 1.27 / MIT Fiat-Crypto / BearSSL GHASH), RFC/Wycheproof/x509-limbo/Go/OpenSSL test & interop coverage, and security caveats. |
 | [LexDB](LEXDB.md), [documentation](lexell/docs/lexdb/README.md), and [performance](lexell/docs/lexdb/performance.md) | Introduction, shared-nothing design, benchmarks, materialized views, skipping indexes, and SQL references for all three doors. |
 | [LexKernel](LEXKERNEL.md) and [deep dives](lexell/docs/lexkernel/verification-and-gates.md) | Zero-reboot live kernel upgrades, task-level fault isolation, end-to-end SLA disk scheduling, user-space IOMMU drivers & `ext4`, and Linux binary compatibility. |

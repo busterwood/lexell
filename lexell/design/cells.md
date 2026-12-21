@@ -1178,31 +1178,61 @@ timings under `flock ~/tpch/.bench.lock taskset -c 4-7`.
   (`rt_n_libc[3]`, rt.c:49) and needs `pthread_detach` and a stack-size
   attribute: new imports, in cell programs only.
 
-## 17. As built: partial M2
+## 17. As built: experimental worker subset
 
-Written while M2 is in progress (2026-12-20); the design above stands.
+Updated 2026-12-21; the design above stands. A worker subset is now implemented
+(`lib/cell.lxl`, `docs/lang/cells.md`, `native/cell_*.inc`), not yet fully
+accepted.
 
-- **`--cells` is experimental.** `lxlc --cells` builds a program against the
-  cell runtime (`rtx_cells.lxl`) on Linux x64 native only; `LXL_RCSTAT` is
-  refused, and the other back ends and targets reject the flag.
-- **Cell 0 only, heap and `self`.** `rt_cell` holds only `rt_hp heap` (offset
-  0) and `rt_cell* self`, and `rt_cell0` is the one Cell, reached through
-  `%gs`. There are no worker Cells, spawn/join, rings, keys or isolation yet.
-- **`rt_cell.self` is at offset 1096, not the 344 estimated in 3.2:** `rt_hp`
-  is 1096 bytes, so `self` follows it (corrected in 3.2). `native/rt.c` asserts
-  the offset and `x64gen.lxl`'s `RT_CTX_SELF` is 1096.
-- **`par.map` is serial.** The cell build has no par pool (and ignores
-  `LXL_PAR`); `par.map` runs its loop in one task.
-- **Native identity check (partial).** `tools/same_output.sh --native` builds
-  every `fn main` program natively (`--native -O`) with both compilers and
-  compares the executables byte for byte (protocol 4.3 step 1). Verified:
-  normal runtime binaries are byte-identical, and seven optimized binaries
-  (fib, array, strings, trees, alloc, lists, maps) match the pre-change
-  compiler; fib retains two lock instructions. Full corpus identity and
-  measurements are pending. Cell 0 regression and `native_inline_drop_dyn`,
-  `task_sleep_order`, `task_spawn`, `task_yield_order` pass `LXL_CHECK=0/1`;
-  the dynamic and task tests ran with `LXL_URING=0`.
-- **`gen_rtx.py`** runs gcc twice on `native/rt.c` (the second with
-  `-DRT_CELLS`) and writes `rtx.lxl` and `rtx_cells.lxl` with the same API;
-  the first output does not depend on the cell build. `rtx_cells.lxl` repeats
-  sections shared with `rtx.lxl` (4.2).
+- **`--cells` is experimental.** Native Linux x64 only (also inferred when a
+  program reaches `cell`); `--c`, `--emit-c`, `--emit-c-json`, `--emit-obj`,
+  `--kernel`, `--wasm` and `--target win64` reject it, and `LXL_RCSTAT` is
+  refused. Cell 0 keeps `rt_cell` (`heap` at 0, `self` at offset 1096 as
+  asserted in `native/rt.c`), reached through `%gs`.
+- **Cell 0 plus up to 31 workers.** `cell.spawn` returns an owned `Handle`,
+  `join` yields its `Result[R, CellFault]`, dropping an unjoined `Handle`
+  cancels cooperatively; `cell.id` and `pinSelf` exist. Workers have per-Cell
+  keyed heap/state (`cell_memory.inc`), worker stacks (`cell_stack.inc`) and
+  raw clone or dynamic pthread threads (`cell_worker.inc`).
+- **SPSC channels.** `cell.channel[T](cap)` gives top-level `Tx[T]`/`Rx[T]`
+  endpoints; at most 1024 live rings, cap rounded to a power of two, at least
+  2 and at most `1 << 28`; `send`/`recv` park cooperatively, `trySend`/
+  `tryRecv` do not. Dropping closes a side; peer faults surface as
+  `Closed`/`PeerFaulted`; rings and directory are key-0 memory (`cell_ring.inc`).
+- **Fault containment and keys.** Up to 15 keys are allocated (`id % n`), or
+  `NoKeys` with `LXL_CELL_KEYS=0`; worker faults are `MemoryViolation`,
+  `Panicked`, `StackOverflow`, `Deadlock` or `Exited`. A fault in a helper,
+  in a critical section or during reclamation can still end the process.
+  Reclamation frees keyed mappings, rings and marked runtime fds
+  (`cell_fds.inc`).
+- **Documented caveats (current subset).** Workers are epoll-only (no io_uring
+  until quiescence is implemented for reclamation); ring waits are currently
+  polling (yield/spin plus short sleep; eventfd wake path and `need_wakeup`/
+  `need_space` are pending); no join timeout and no nested Cells (only Cell 0
+  spawns, a worker's `spawn` returns `Err`); channel boxes are at most 64
+  bytes; spawn takes a plain value or one top-level `Tx[T]`/`Rx[T]` endpoint
+  (plain `T`) and a syntactically named function, not closures/function values or
+  nested endpoints; no Exchange Arena types, WAL, persistence or recovery;
+  raw `ffi`/C bypasses the fence and keys are not a security boundary. The
+  worker joins its helpers and closes its epoll and helper eventfd separately
+  from tracked descriptors. Stdio and C-library resources are not tracked.
+- **`par.map` is serial** in the cell build and ignores `LXL_PAR`. `gen_rtx.py`
+  still generates both runtimes; `rtx_cells.lxl` repeats shared sections (4.2).
+
+## 18. Measured coverage vs pending acceptance
+
+- **Measured locally:** the prior `gate.sh quick` passed for the Cell 0
+  baseline. Worker tests have been exercised with actual key counts 0/1/2/15;
+  the foreign-write check runs only when at least 2 keys exist; and
+  `lifecycle_stack`, `stress_slot_reuse` (plus its dynamic variant) and
+  `cell_channel_peer_panic` each ran 10 repetitions while varying keys 0/1/2.
+  Native identity is still partial: normal binaries match and seven optimized
+  binaries were checked; full corpus identity is pending. The Cell 0
+  regression and `native_inline_drop_dyn`, `task_sleep_order`, `task_spawn`,
+  `task_yield_order` passed `LXL_CHECK=0/1` (dynamic/task tests with
+  `LXL_URING=0`).
+- **Pending acceptance (not claimed):** no worker `gate.sh quick` or full gate
+  yet; M2's AC3/AC4/AC5 suites and their siblings, the full `cells/` matrix,
+  `LXL_URING=0`/`LXL_CELL_KEYS=0` combinations beyond those measured,
+  benchmarks, and protocol 4.3 measurements remain open. Do not read this
+  section as a completed M2.

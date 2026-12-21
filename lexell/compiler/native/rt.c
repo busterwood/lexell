@@ -15,6 +15,20 @@
 typedef long i64;
 typedef unsigned long u64;
 
+#ifdef RT_CELLS
+/* Worker Cells (native/cell_worker.inc, included at the end of this file). */
+struct rt_cellpub;
+__attribute__((noreturn)) static void rt_cell_contain(int code, const char* msg, const char* where);
+__attribute__((noreturn)) static void rt_cell_contain_with(int code, const char* msg, const char* with, const char* where);
+__attribute__((noreturn)) static void rt_cell_contain_panic(lxl_str msg, const char* where);
+__attribute__((noreturn)) static void rt_cell_contain_exit(int64_t code);
+static int rt_cell_signal_fault(int sig, void* si, void* uc);
+static int rt_cell_cancel_pending(void);
+static void rt_cell_cancel_point(void);
+static void rt_cell_crit_add(int d);
+static void rt_cell_set_stack(char* stk);
+#endif
+
 /* ---- syscalls */
 
 static i64 sys6(i64 n, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f) {
@@ -49,10 +63,23 @@ enum { S_READ = 0, S_WRITE = 1, S_OPEN = 2, S_CLOSE = 3, S_LSEEK = 8, S_MMAP = 9
    (stage C2): with libc loaded the fork must be libc's, which runs the atfork handlers and gives
    the child's thread its own id in libc's thread structure (raise, abort and libc's locks use
    it); a raw fork leaves the parent's there. The seventh is the address of libc's environ: there
-   the environment is libc's (the program's setenv is libc's too), and rt_environ is never set. */
+   the environment is libc's (the program's setenv is libc's too), and rt_environ is never set.
+   The eighth (cell build only, x64gen's CELL_HOOKS) is libc's pthread_join, to stop and join a
+   worker Cell's helper pool before its memory is reclaimed (design/cells.md 11.3). The ninth
+   and tenth (cell build only too) are libc's setenv and unsetenv, which the runtime's guarded
+   setenv/unsetenv delegate to after the after-spawn guard, so a dynamic cell program's
+   environment stays libc's. */
+#ifdef RT_CELLS
+void* rt_n_libc[10];
+#else
 void* rt_n_libc[7];
+#endif
+#ifndef RT_CELLS
 static int rt_errno_v;
 __attribute__((noinline)) static int* rt_errno_at(void) { return rt_n_libc[2] ? ((int* (*)(void))rt_n_libc[2])() : &rt_errno_v; }
+#else
+static int* rt_errno_at(void);
+#endif
 #define rt_errno (*rt_errno_at())
 /* a syscall result as libc returns it: -1 with errno set on failure */
 static i64 sysret(i64 r) {
@@ -292,22 +319,236 @@ struct rt_chunk {
    or rt_free. inline_ok is 0 until the heap is set up, under LXL_CHECK (which counts every
    block) and once a par pool has started (malloc then goes through the pool's hooks). x64gen
    has these offsets and constants as RT_HP_*: */
+/* Whole chunks returned (MADV_DONTNEED), for reuse. Their list is kept here, not in the chunks:
+   one word written into a returned chunk faults it in again, and where the kernel's huge pages
+   are "always" that is the whole 2 MiB (each retired chunk stayed resident). Past HP_FREE, a
+   retired chunk is unmapped. */
+#define HP_FREE 4096
+/* Types held by a Cell (design/cells.md 3.1). rt_dact, rt_task and kstat are defined here so
+   that rt_cell can hold them by value in the cell build; their earlier definitions (with the
+   same contents) are moved here once, which changes no object symbol. */
+typedef struct rt_dact { rt_dfn f; void* p; } rt_dact;
+typedef struct rt_shared rt_shared;
+typedef struct rt_job rt_job;
+typedef struct rt_cc rt_cc;
+typedef struct rt_fdw rt_fdw;
+typedef struct rt_task rt_task;
+typedef struct rt_scope rt_scope;
+struct rt_task {
+    void* sp;
+    char* stk;
+    void* (*run)(void*);
+    void* job;
+    void* res;
+    void (*resdrop)(void*);
+    rt_task* waiter;
+    rt_task* next;
+    rt_scope* scope;
+    rt_task *snext, *sprev;
+    rt_scope* scopes;
+    int state, refs;
+    bool cancelled, cancellable, promise, abandoned, forgotten;
+    bool rcancel;                   /* cancelled only by a signal's cancellation region (task.cancellable) */
+    const char* pw;                 /* while parked: where (the user's call, "file:line") */
+    int why;                        /* the event loop's fields: see rt.h */
+    int64_t deadline;
+    int64_t wake_at, hidx;
+    uint64_t tseq;
+    int64_t hup_chk_fd;             /* 1-based fd awaiting lazy POLLRDHUP check before park/yield */
+    int shdrop;
+    rt_dact* ds;
+    int64_t dn, dcap;
+    char** ctmp;
+    int64_t nctmp, cctmp;
+};
+#define RT_NEVER INT64_MAX
+#define RT_SPIN_N 32                       /* idle gaps remembered */
+struct kstat { u64 dev, ino, nlink; unsigned mode, uid, gid, pad0; u64 rdev; i64 size, blksize, blocks;
+               i64 atime, atime_ns, mtime, mtime_ns, ctime, ctime_ns; i64 unused[3]; };
+struct rt_cellpub;
+struct rt_region;
+struct rt_rwait;
+struct rt_jwait;
+struct k_sqe;
+struct k_cqe;
 #ifdef RT_CELLS
 /* A Cell's private half, reached through %gs (design/cells.md 3): the heap at offset 0 (so
    x64gen's RT_HP_* constants are unchanged), and at RT_CTX_SELF its address, which generated
-   code loads for inline allocation in place of an immediate (memInline, x64gen). Cell 0's
-   rt_cell0 is this process's one Cell in this slice: no worker Cells exist yet. */
+   code loads for inline allocation in place of an immediate (memInline, x64gen). */
 typedef struct rt_cell rt_cell;
 struct rt_cell {
     rt_hp heap;                     /* offset 0 */
     rt_cell* self;                  /* RT_CTX_SELF = 1096: generated code loads the heap's address here */
+    unsigned id;
+    int key;
+    struct rt_region* regions;
+    size_t nregions, cregions;
+    struct rt_cellpub* pub;
+    /* scheduler */
+    rt_task root;                   /* initialised by rt_cell_defaults */
+    rt_task* cur;
+    rt_task *rq_head, *rq_tail, *dead;
+    rt_shared* with_top;
+    char* stk_free;
+    int nstk_free;
+    int64_t ntasks;
+    rt_dact* ds;
+    int64_t dn, dcap;
+    char** ctmp;
+    int64_t nctmp, cctmp;
+    char* stack_top;
+    size_t stack_max;
+    /* timers and the reactor */
+    rt_task** theap;
+    int64_t nheap, cheap;
+    uint64_t tseq;
+    unsigned ticks;
+    rt_fdw* fds;
+    int64_t nfds;
+    int epfd;
+    int64_t nreg, nio, nsig, njobs, nring;
+    int uring, ring;
+    uint32_t *sqh, *sqt, *cqh, *cqt;
+    uint32_t sqmask, sqn, cqmask, sqlocal;
+    struct k_sqe* sqes;
+    struct k_cqe* cqes;
+    bool ur_epoll_armed;
+    int64_t ur_inflight;
+    int64_t spin_cur;
+    int64_t spin_gaps[RT_SPIN_N];
+    int spin_ngap;
+    int64_t idle_from;
+    int64_t now_cached, wall_sec_cached, wall_sec_mono;
+    uint32_t exp_skips;
+    /* the helper pool */
+    int pool_lk, pool_seq, pool_idle, npool, pool_spinning, jqn, pool_asleep;
+    int pool_efd;
+    bool pool_spins;
+    unsigned long helpers[64];
+    int helper_stop;
+    rt_job *jq, *jq_tail, *jdone;
+    rt_cc* ccs;
+    /* cross-Cell waits */
+    struct rt_rwait* rwaits;
+    struct rt_jwait* jwaits;
+    /* LXL_CHECK, errno (static builds), two-call protocols and returned buffers */
+    int64_t live;
+    int errno_v;
+    char errbuf[32];
+    struct kstat st;
+    char link[4097];
+    char cwd[4096];
+    rt_chunk* hp_free[HP_FREE];
+    int hp_nfree;
+    /* reclamation and output */
+    uint64_t* fdown;
+    int64_t nfdown;
+    int ring_status;
+    size_t olen, elen;
+    int oerr;
+    char ebuf[4096];
+    char obuf[1 << 16];
 };
 #define RT_CTX_SELF 1096
 _Static_assert(__builtin_offsetof(rt_cell, self) == RT_CTX_SELF, "x64gen RT_CTX_SELF");
 /* The running Cell's private half: gs:offsetof(rt_cell, x), one segment-relative instruction. */
 #define RTC() ((__seg_gs rt_cell*)0)
+#define RTP() (RTC()->self)
+#define RTG(x) (RTP()->x)
+/* Nonzero defaults for a zeroed rt_cell (the normal build's static initialisers). Defined
+   before the field-name macros so that its own member accesses are not rewritten. */
+static void rt_cell_defaults(rt_cell* ctx) {
+    ctx->root.refs = 1;
+    ctx->root.deadline = RT_NEVER;
+    ctx->cur = &ctx->root;
+    ctx->epfd = -1;
+    ctx->uring = -1;
+    ctx->ring = -1;
+    ctx->pool_efd = -1;
+}
+/* Per-Cell state: in the cell build every Cell-class static of rt.c is a field of the running
+   Cell, reached through its %gs base (self holds the plain pointer to the Cell's rt_cell). */
 #define rt_mheap (RTC()->self->heap)
-static rt_cell rt_cell0;             /* Cell 0's private half (%gs base) */
+#define hp_free (RTC()->self->hp_free)
+#define hp_nfree (RTC()->self->hp_nfree)
+#define rt_errno_v (RTC()->self->errno_v)
+#define rt_live (RTC()->self->live)
+#define rt_obuf (RTC()->self->obuf)
+#define rt_olen (RTC()->self->olen)
+#define rt_oerr (RTC()->self->oerr)
+#define ebuf (RTC()->self->ebuf)
+#define elen (RTC()->self->elen)
+#define rt_ds (RTC()->self->ds)
+#define rt_dn (RTC()->self->dn)
+#define rt_dcap (RTC()->self->dcap)
+#define rt_ctmp (RTC()->self->ctmp)
+#define rt_nctmp (RTC()->self->nctmp)
+#define rt_cctmp (RTC()->self->cctmp)
+#define errbuf (RTC()->self->errbuf)
+#define lxl_st (RTC()->self->st)
+#define lxllib_link (RTC()->self->link)
+#define rt_root (RTC()->self->root)
+#define rt_cur (RTC()->self->cur)
+#define rt_stack_top (RTC()->self->stack_top)
+#define rt_stack_max (RTC()->self->stack_max)
+#define rt_now_cached (RTC()->self->now_cached)
+#define rt_exp_skips (RTC()->self->exp_skips)
+#define rt_wall_sec_cached (RTC()->self->wall_sec_cached)
+#define rt_wall_sec_mono (RTC()->self->wall_sec_mono)
+#define rt_rq_head (RTC()->self->rq_head)
+#define rt_rq_tail (RTC()->self->rq_tail)
+#define rt_dead (RTC()->self->dead)
+#define rt_with_top (RTC()->self->with_top)
+#define rt_stk_free (RTC()->self->stk_free)
+#define rt_nstk_free (RTC()->self->nstk_free)
+#define rt_ntasks (RTC()->self->ntasks)
+#define rt_fds (RTC()->self->fds)
+#define rt_nfds (RTC()->self->nfds)
+#define rt_epfd (RTC()->self->epfd)
+#define rt_nreg (RTC()->self->nreg)
+#define rt_nio (RTC()->self->nio)
+#define rt_nsig (RTC()->self->nsig)
+#define rt_njobs (RTC()->self->njobs)
+#define rt_heap (RTC()->self->theap)
+#define rt_nheap (RTC()->self->nheap)
+#define rt_cheap (RTC()->self->cheap)
+#define rt_tseq (RTC()->self->tseq)
+#define rt_ticks (RTC()->self->ticks)
+#define rt_uring (RTC()->self->uring)
+#define rt_ring (RTC()->self->ring)
+#define rt_sqh (RTC()->self->sqh)
+#define rt_sqt (RTC()->self->sqt)
+#define rt_cqh (RTC()->self->cqh)
+#define rt_cqt (RTC()->self->cqt)
+#define rt_sqmask (RTC()->self->sqmask)
+#define rt_sqn (RTC()->self->sqn)
+#define rt_cqmask (RTC()->self->cqmask)
+#define rt_sqlocal (RTC()->self->sqlocal)
+#define rt_sqes (RTC()->self->sqes)
+#define rt_cqes (RTC()->self->cqes)
+#define rt_ur_epoll_armed (RTC()->self->ur_epoll_armed)
+#define rt_spin_cur (RTC()->self->spin_cur)
+#define rt_spin_gaps (RTC()->self->spin_gaps)
+#define rt_spin_ngap (RTC()->self->spin_ngap)
+#define rt_idle_from (RTC()->self->idle_from)
+#define rt_pool_lk (RTC()->self->pool_lk)
+#define rt_pool_seq (RTC()->self->pool_seq)
+#define rt_jq (RTC()->self->jq)
+#define rt_jq_tail (RTC()->self->jq_tail)
+#define rt_jdone (RTC()->self->jdone)
+#define rt_pool_idle (RTC()->self->pool_idle)
+#define rt_pool_efd (RTC()->self->pool_efd)
+#define rt_npool (RTC()->self->npool)
+#define rt_pool_spins (RTC()->self->pool_spins)
+#define rt_pool_spinning (RTC()->self->pool_spinning)
+#define rt_jqn (RTC()->self->jqn)
+#define rt_pool_asleep (RTC()->self->pool_asleep)
+#define rt_ccs (RTC()->self->ccs)
+__attribute__((noinline)) static int* rt_errno_at(void) { return rt_n_libc[2] ? ((int* (*)(void))rt_n_libc[2])() : &rt_errno_v; }
+#include "cell_memory.inc"
+#include "cell_fds.inc"
+static int rt_cell_spawned;
+static int64_t rt_cells_leaked;   /* only normally completed workers contribute */
 #else
 rt_hp rt_mheap;
 #endif
@@ -316,16 +557,12 @@ _Static_assert(__builtin_offsetof(rt_hp, cur) == 8, "x64gen RT_HP_CUR");
 _Static_assert(__builtin_offsetof(rt_hp, cur_live) == 16, "x64gen RT_HP_LIVE");
 _Static_assert(__builtin_offsetof(rt_hp, cur_free) == 24, "x64gen RT_HP_FREE");
 _Static_assert(NCLASS == 40 && CHUNK == ((size_t)1 << 21), "x64gen RT_NCLASS, RT_CHUNK_BITS");
-/* Whole chunks returned (MADV_DONTNEED), for reuse. Their list is kept here, not in the chunks:
-   one word written into a returned chunk faults it in again, and where the kernel's huge pages
-   are "always" that is the whole 2 MiB (each retired chunk stayed resident). Past HP_FREE, a
-   retired chunk is unmapped. */
-#define HP_FREE 4096
+#ifndef RT_CELLS
 static rt_chunk* hp_free[HP_FREE];
 static int hp_nfree;
+#endif
 /* A par worker's context, at the top of its stack slot (design/parallel.md 2.1). rt_wme() is the
    calling thread's, or 0 on the main thread: a stack-range test, no TLS. */
-typedef struct { rt_dfn f; void* p; } rt_dact;
 typedef struct rt_clog rt_clog;
 typedef struct rt_pjob rt_pjob;
 typedef struct rt_wctx {
@@ -400,6 +637,9 @@ __attribute__((noinline)) static void* sys_mmap_thp(size_t n) {
     if (lead) SYS(S_MUNMAP, p, lead, 0);
     if (HUGE - lead) SYS(S_MUNMAP, p + lead + n, HUGE - lead, 0);
     p += lead;
+#ifdef RT_CELLS
+    if (!rt_key_region(RTP(), p, n)) { SYS(S_MUNMAP, p, n, 0); return 0; }
+#endif
     SYS(S_MADVISE, p, n, rt_thp_adv);
     return p;
 }
@@ -522,7 +762,11 @@ __attribute__((noinline)) static void* malloc_large(rt_hp* h, size_t need) {
         m = (m + HUGE - 1) & ~(HUGE - 1);
         p = sys_mmap_thp(m);
     } else
+#ifdef RT_CELLS
+        p = rt_mmap_keyed(m);
+#else
         p = sys_mmap(m);
+#endif
     if (!p) return 0;
     ((size_t*)p)[0] = m;
     ((size_t*)p)[1] = LARGE_MARK | h->tag << 8;
@@ -537,7 +781,11 @@ __attribute__((noinline, cold)) static void pool_put(rt_hp* h, size_t* k) {
         h->pool_bytes -= o[0];
         h->npool--;
         for (int i = 0; i < h->npool; i++) h->pool[i] = h->pool[i + 1];
+#ifdef RT_CELLS
+        rt_munmap_keyed(o, o[0]);
+#else
         SYS(S_MUNMAP, o, o[0], 0);
+#endif
     }
     h->pool[h->npool++] = k;
     h->pool_bytes += k[0];
@@ -545,13 +793,22 @@ __attribute__((noinline, cold)) static void pool_put(rt_hp* h, size_t* k) {
 /* A block over KEEP is unmapped at once. */
 __attribute__((noinline)) static void free_large(rt_hp* h, size_t* k) {
     if (k[0] <= KEEP) pool_put(h, k);
-    else SYS(S_MUNMAP, k, k[0], 0);
+    else
+#ifdef RT_CELLS
+        rt_munmap_keyed(k, k[0]);
+#else
+        SYS(S_MUNMAP, k, k[0], 0);
+#endif
 }
 /* Unmap a heap's kept large blocks (the idle trim). */
 static void pool_release(rt_hp* h) {
     while (h->npool) {
         size_t* o = h->pool[--h->npool];
+#ifdef RT_CELLS
+        rt_munmap_keyed(o, o[0]);
+#else
         SYS(S_MUNMAP, o, o[0], 0);
+#endif
     }
     h->pool_bytes = 0;
 }
@@ -641,7 +898,11 @@ static inline __attribute__((always_inline)) void free_h(rt_hp* hp, void* p) {
     if (__builtin_expect(c >= NCLASS, 0)) {
         if (c == ALIGNED_MARK) {
             size_t* base = ((size_t**)p)[-2];
+#ifdef RT_CELLS
+            rt_munmap_keyed(base, base[0]);
+#else
             SYS(S_MUNMAP, base, base[0], 0);
+#endif
             return;
         }
         free_large(hp, (size_t*)((char*)p - 16));
@@ -683,7 +944,11 @@ __attribute__((noinline)) static void heap_drain_remote(rt_hp* h) {
 __attribute__((noinline)) static void free_slow(void* p, size_t h) {
     if ((h & 0xff) == ALIGNED_MARK) {
         size_t* base = ((size_t**)p)[-2];
+#ifdef RT_CELLS
+        rt_munmap_keyed(base, base[0]);
+#else
         SYS(S_MUNMAP, base, base[0], 0);
+#endif
         return;
     }
     if (rt_par_span) { RT_HOOK(free)(p, h); return; }   /* the pool's (worker or main thread) */
@@ -711,7 +976,11 @@ void* realloc(void* p, size_t n) {
             free_large(h, k);
             return q + 2;
         }
+#ifdef RT_CELLS
+        i64 r = rt_mremap_keyed(k, k[0], m);                         /* keeps the key */
+#else
         i64 r = sys6(S_MREMAP, (i64)k, (i64)k[0], (i64)m, 1, 0, 0);    /* MREMAP_MAYMOVE */
+#endif
         if (r < 0 && r > -4096) return 0;
         ((size_t*)r)[0] = m;
         return (char*)r + 16;
@@ -725,13 +994,17 @@ void* realloc(void* p, size_t n) {
 
 /* ---- process state, output, traps */
 
+#ifndef RT_CELLS
 static int64_t rt_live;             /* live objects, counted only when rt_check */
+#endif
 static bool rt_check;               /* LXL_CHECK=1: a leak at exit stops the program (exit 5) */
 static int rt_argc;
 static char** rt_argv;
 static char** rt_environ;           /* the initial environment, or the copy setenv made */
+#ifndef RT_CELLS
 static char rt_obuf[1 << 16];
 static size_t rt_olen;
+#endif
 
 static void write_all(int fd, const char* p, size_t n) {
     while (n > 0) {
@@ -742,7 +1015,9 @@ static void write_all(int fd, const char* p, size_t n) {
     }
 }
 
+#ifndef RT_CELLS
 static int rt_oerr;                 /* the first failed write of rt_obuf (lxllib_flush_out) */
+#endif
 void rt_flush(void) {
     if (__builtin_expect(rt_par_span != 0, 0) && rt_wme()) return;     /* the buffer is the main thread's */
     size_t off = 0;
@@ -755,8 +1030,10 @@ void rt_flush(void) {
 }
 
 /* stderr text, built in one buffer and written at once (as fprintf to unbuffered stderr) */
+#ifndef RT_CELLS
 static char ebuf[4096];
 static size_t elen;
+#endif
 static void eput(const char* s, size_t n) {
     for (size_t i = 0; i < n && elen < sizeof ebuf; i++) ebuf[elen++] = s[i];
 }
@@ -787,17 +1064,38 @@ int64_t lxllib_heaptrim(void) {
         SYS(S_MADVISE, (char*)ch, CHUNK, 4);        /* MADV_DONTNEED: nothing written to it after */
         hp_free[hp_nfree++] = ch;
     } else
+#ifdef RT_CELLS
+        rt_munmap_keyed((char*)ch, CHUNK);
+#else
         SYS(S_MUNMAP, (char*)ch, CHUNK, 0);
+#endif
     return 1;
 }
 
 __attribute__((noreturn)) void rt_trap(int code, const char* msg, const char* where) {
+#ifdef RT_CELLS
+    if (RTC()->id != 0) rt_cell_contain(code, msg, where);
+#endif
     if (__builtin_expect(rt_par_span != 0, 0)) { rt_wctx* w = rt_wme(); if (w) RT_HOOK(trap)(w, code, msg, "", 0, where); }
     rt_flush();
     eputs("Lexell: "); eputs(msg); eputs(" at "); eputs(where); eputs("\n");
     eflush();
     rt_quit(code);
 }
+#ifdef RT_CELLS
+/* Cell-build refusals (design/cells.md 5, 10.3): exit 15, a CellFault.Panicked in a worker Cell.
+   Process-wide state (fork, environment, working directory, task.workers) closes when the first
+   Cell starts; Cell 0's signal and user-database state is never a worker Cell's to touch. */
+static inline bool rt_cell_after_spawn(void) {
+    return __atomic_load_n(&rt_cell_spawned, __ATOMIC_ACQUIRE) != 0;
+}
+static inline void rt_cell_refuse_after_spawn(const char* msg, const char* where) {
+    if (__builtin_expect(rt_cell_after_spawn(), 0)) rt_trap(15, msg, where);
+}
+static inline void rt_cell_refuse_worker(const char* msg, const char* where) {
+    if (__builtin_expect(RTC()->id != 0, 0)) rt_trap(15, msg, where);
+}
+#endif
 __attribute__((noreturn, cold)) void rt_trap_fl(int code, const char* msg, uint32_t fl, const char* const* files) {
     const char* f = files[fl >> 18];
     uint32_t ln = fl & 0x3ffffu;
@@ -814,6 +1112,9 @@ __attribute__((noreturn, cold)) void rt_trap_fl(int code, const char* msg, uint3
 }
 /* A trap about a Shared.with that is open: "Lexell: <msg> (the with at <with>) at <where>". */
 __attribute__((noreturn)) static void rt_trap_with(int code, const char* msg, const char* with, const char* where) {
+#ifdef RT_CELLS
+    if (RTC()->id != 0) rt_cell_contain_with(code, msg, with, where);
+#endif
     rt_flush();
     eputs("Lexell: "); eputs(msg); eputs(" (the with at "); eputs(with); eputs(") at "); eputs(where); eputs("\n");
     eflush();
@@ -868,8 +1169,10 @@ void rt_free(void* p) { free_fast(p); if (rt_check) rt_live_add(-1); }
 
 /* Drop actions: drop glue pushes the parts of a value instead of recursing (SPEC 9.4). The
    stack is the current task's (rt_switch swaps it), or a par worker's own. */
+#ifndef RT_CELLS
 static rt_dact* rt_ds;
 static int64_t rt_dn, rt_dcap;
+#endif
 static void rt_dgrow(rt_dact** ds, int64_t* cap) {
     *cap = *cap ? *cap * 2 : 256;
     *ds = realloc(*ds, (size_t)*cap * sizeof **ds);
@@ -944,6 +1247,75 @@ char* getenv(const char* name) {
 /* The environment a child inherits: libc's in a dynamically linked program, else the runtime's. */
 static char** rt_env_now(void) { return rt_n_libc[6] ? *(char***)rt_n_libc[6] : rt_environ; }
 
+#ifdef RT_CELLS
+/* The static cell build keeps its environment in key-0 memory, never on Cell 0's keyed heap: a
+   worker Cell's PKRU denies Cell 0's key, so an entry or list malloc'd there faults when a worker
+   calls getenv (or the runtime reads an LXL_* variable). The whole environment is rebuilt into one
+   raw key-0 mmap on each setenv/unsetenv (both refused after the first spawn, so only Cell 0 writes
+   it before any worker exists and getenv needs no lock); the old mapping is unmapped whole, so
+   repeated mutations leak neither strings nor the pointer array. A dynamically linked program
+   has libc's environment (getenv and the setenv/unsetenv hooks in rt_n_libc) and never builds
+   this snapshot. */
+static char* rt_env_map;            /* the key-0 mapping holding rt_environ, or 0 for the initial stack */
+static size_t rt_env_map_len;       /* its page-rounded length */
+
+/* Drop entries named drop_name (when non-null) and append set_name=set_value (when non-null)
+   into a fresh key-0 mmap. Returns 0, or -1 with errno 12 leaving the old environment intact. */
+static int rt_env_rebuild(const char* drop_name, const char* set_name, const char* set_value) {
+    size_t n = 0;
+    if (rt_environ) while (rt_environ[n]) n++;
+    size_t dl = drop_name ? strlen(drop_name) : 0;
+    size_t nl = set_name ? strlen(set_name) : 0;
+    size_t vl = set_value ? strlen(set_value) : 0;
+    size_t cnt = 0, bytes = 0;
+    int changed = set_name != 0;
+    for (size_t i = 0; i < n; i++) {
+        const char* s = rt_environ[i];
+        if (drop_name && str_eqn(s, drop_name, dl) && s[dl] == '=') { changed = 1; continue; }
+        cnt++;
+        bytes += strlen(s) + 1;
+    }
+    if (!changed) return 0;
+    if (set_name) {
+        if (nl > ~(size_t)0 - vl - 2) { rt_errno = 12; return -1; }
+        cnt++;
+        bytes += nl + vl + 2;
+    }
+    if (cnt > ~(size_t)0 / sizeof(char*) - 1) { rt_errno = 12; return -1; }
+    size_t arr = (cnt + 1) * sizeof(char*);
+    if (bytes > ~(size_t)0 - arr) { rt_errno = 12; return -1; }
+    size_t maplen = rt_cm_page_up(arr + bytes);
+    if (!maplen) { rt_errno = 12; return -1; }
+    char* p = (char*)sys_mmap(maplen);
+    if (!p) { rt_errno = 12; return -1; }
+    char** ep = (char**)p;
+    char* w = p + arr;
+    size_t k = 0;
+    for (size_t i = 0; i < n; i++) {
+        const char* s = rt_environ[i];
+        if (drop_name && str_eqn(s, drop_name, dl) && s[dl] == '=') continue;
+        size_t sl = strlen(s);
+        memcpy(w, s, sl + 1);
+        ep[k++] = w;
+        w += sl + 1;
+    }
+    if (set_name) {
+        memcpy(w, set_name, nl);
+        w[nl] = '=';
+        memcpy(w + nl + 1, set_value, vl);
+        w[nl + 1 + vl] = 0;
+        ep[k++] = w;
+    }
+    ep[k] = 0;
+    char* old = rt_env_map;
+    size_t oldlen = rt_env_map_len;
+    rt_environ = ep;
+    rt_env_map = p;
+    rt_env_map_len = maplen;
+    if (old) SYS(S_MUNMAP, old, oldlen, 0);
+    return 0;
+}
+#else
 static int env_owned;           /* rt_environ is a malloc'd copy */
 static void env_own(void) {
     if (env_owned) return;
@@ -956,6 +1328,7 @@ static void env_own(void) {
     rt_environ = e;
     env_owned = 1;
 }
+#endif
 static int env_name_ok(const char* name) {
     if (!name || !*name) return 0;
     for (const char* p = name; *p; p++)
@@ -963,17 +1336,32 @@ static int env_name_ok(const char* name) {
     return 1;
 }
 int unsetenv(const char* name) {
+#ifdef RT_CELLS
+    rt_cell_refuse_after_spawn("unsetenv after the first Cell spawn (the environment is process-wide)", "runtime");
+    if (rt_n_libc[9]) return ((int (*)(const char*))rt_n_libc[9])(name);
+#endif
     if (!env_name_ok(name)) { rt_errno = 22; return -1; }
+#ifdef RT_CELLS
+    return rt_env_rebuild(name, 0, 0);
+#else
     env_own();
     size_t n = strlen(name), j = 0;
     for (size_t i = 0; rt_environ[i]; i++)
         if (!(str_eqn(rt_environ[i], name, n) && rt_environ[i][n] == '=')) rt_environ[j++] = rt_environ[i];
     rt_environ[j] = 0;
     return 0;
+#endif
 }
 int setenv(const char* name, const char* value, int overwrite) {
+#ifdef RT_CELLS
+    rt_cell_refuse_after_spawn("setenv after the first Cell spawn (the environment is process-wide)", "runtime");
+    if (rt_n_libc[8]) return ((int (*)(const char*, const char*, int))rt_n_libc[8])(name, value, overwrite);
+#endif
     if (!env_name_ok(name)) { rt_errno = 22; return -1; }
     if (getenv(name) && !overwrite) return 0;
+#ifdef RT_CELLS
+    return rt_env_rebuild(name, name, value);
+#else
     unsetenv(name);
     size_t n = strlen(name), m = strlen(value), k = 0;
     char* s = malloc(n + m + 2);
@@ -985,6 +1373,7 @@ int setenv(const char* name, const char* value, int overwrite) {
     e[k] = s; e[k + 1] = 0;
     rt_environ = e;
     return 0;
+#endif
 }
 
 /* ---- the clock through the vDSO
@@ -1719,49 +2108,31 @@ __asm__(".pushsection .text.rt_n_restore,\"ax\",@progbits\n.globl rt_n_restore\n
 /* Tasks (see the end of this file and rt.h): the root task is main's stack. */
 #define RT_STACK (256 * 1024)
 #define RT_GUARD 4096
-typedef struct rt_task rt_task;
-typedef struct rt_scope rt_scope;
 struct rt_scope { rt_task* owner; rt_scope* outer; rt_task *tasks, *last; int64_t live; bool closing; };
 enum { RT_RUN, RT_PARKED, RT_DONE };
-struct rt_task {
-    void* sp;
-    char* stk;
-    void* (*run)(void*);
-    void* job;
-    void* res;
-    void (*resdrop)(void*);
-    rt_task* waiter;
-    rt_task* next;
-    rt_scope* scope;
-    rt_task *snext, *sprev;
-    rt_scope* scopes;
-    int state, refs;
-    bool cancelled, cancellable, promise, abandoned, forgotten;
-    bool rcancel;                   /* cancelled only by a signal's cancellation region (task.cancellable) */
-    const char* pw;                 /* while parked: where (the user's call, "file:line") */
-    int why;                        /* the event loop's fields: see rt.h */
-    int64_t deadline;
-    int64_t wake_at, hidx;
-    uint64_t tseq;
-    int64_t hup_chk_fd;             /* 1-based fd awaiting lazy POLLRDHUP check before park/yield */
-    int shdrop;
-    rt_dact* ds;
-    int64_t dn, dcap;
-    char** ctmp;
-    int64_t nctmp, cctmp;
-};
-#define RT_NEVER INT64_MAX
+#ifndef RT_CELLS
 static rt_task rt_root = {.refs = 1, .deadline = RT_NEVER};
 static rt_task* rt_cur = &rt_root;
+#endif
 
+#ifndef RT_CELLS
 static char* rt_stack_top;
 static size_t rt_stack_max;
+#endif
 static i64 rt_main_tid;         /* a fault on a helper thread (C code, stage C1c) is not ours */
 static int64_t rt_loop_pid;                /* the process the event loop's kernel objects belong to */
 static void rt_segv(int sig, void* si, void* uc) {
+#ifdef RT_CELLS
+    if (rt_cell_signal_fault(sig, si, uc)) return;
+#endif
     char* a = *(char**)((char*)si + 16);        /* si_addr */
     (void)uc;
     if (rt_par_span) RT_HOOK(segv)(a);          /* a par worker's guard page (design/parallel.md 2.7) */
+#ifdef RT_CELLS
+    /* sigreturn restores a worker's PKRU. Cell 0 reads keyed state in the handler itself. */
+    if (SYS(186, 0, 0, 0) == rt_main_tid)
+        rt_sig_pkru_restore();
+#endif
     if (SYS(186, 0, 0, 0) == rt_main_tid &&    /* gettid */
         ((a <= rt_stack_top && (size_t)(rt_stack_top - a) <= rt_stack_max + (1 << 20)) ||
          (rt_cur->stk && a >= rt_cur->stk && a < rt_cur->stk + RT_GUARD))) {
@@ -1823,10 +2194,13 @@ static void rt_cpu_check(void) {
     sys_exit(16);
 }
 
+#ifdef RT_CELLS
+static void rt_poll_env_cfg(void);
+#endif
 void rt_init(int argc, char** argv) {
 #ifdef RT_CELLS
-    rt_cell0.self = &rt_cell0;
-    if (SYS4(S_ARCH_PRCTL, 0x1001, &rt_cell0, 0, 0) != 0) sys_exit(15);   /* ARCH_SET_GS */
+    rt_keys_init();
+    if (!rt_cell_enter(0, 0)) sys_exit(15);
 #endif
     rt_cpu_check();
     static char alt[1 << 16];
@@ -1835,12 +2209,23 @@ void rt_init(int argc, char** argv) {
     struct k_sigaction sa = {0};
     const char* c = getenv("LXL_CHECK");
     rt_check = c && c[0] == '1';
+#ifdef RT_CELLS
+    heap_init();                                    /* before any Cell allocates */
+    rt_heap_slow = false;
+#endif
     if (!rt_heap_slow) rt_mheap.inline_ok = !rt_check;
     const char* t = getenv("LXL_THP");
     if (t && t[0] == '0') rt_thp_adv = 15;          /* MADV_NOHUGEPAGE */
     rt_argc = argc; rt_argv = argv;
     rt_at_random = (const unsigned char*)rt_auxval(argv + argc + 1, 25);     /* AT_RANDOM */
     rt_vdso_init(argv + argc + 1);
+#ifdef RT_CELLS
+    /* The shared lazy state is forced here, before any worker Cell can race on it. */
+    lxllib_hash_key(0);
+    rt_has_shani();
+    rt_has_aesni();
+    rt_poll_env_cfg();
+#endif
     rt_stack_top = __builtin_frame_address(0);
     rt_main_tid = SYS(186, 0, 0, 0);            /* gettid */
     rt_loop_pid = SYS(39, 0, 0, 0);              /* getpid: whose event loop this is (proc.afterFork) */
@@ -1850,6 +2235,11 @@ void rt_init(int argc, char** argv) {
     sa.flags = 4 | 0x08000000 | 0x04000000;      /* SA_SIGINFO | SA_ONSTACK | SA_RESTORER */
     sa.restorer = rt_n_restore;
     SYS4(S_RT_SIGACTION, 11, &sa, 0, 8);
+#ifdef RT_CELLS
+    SYS4(S_RT_SIGACTION, 7, &sa, 0, 8);   /* SIGBUS, SIGFPE, SIGILL */
+    SYS4(S_RT_SIGACTION, 8, &sa, 0, 8);
+    SYS4(S_RT_SIGACTION, 4, &sa, 0, 8);
+#endif
 }
 
 /* The entry: the native program's _start passes the initial stack pointer and its main. */
@@ -1869,6 +2259,9 @@ void rt_finish(void) {
     rt_flush();
     rt_rc_done();           /* a dynamic program returns from main into libc's exit, not rt_quit */
     rt_ended = 1;
+#ifdef RT_CELLS
+    if (rt_check) rt_live += __atomic_load_n(&rt_cells_leaked, __ATOMIC_ACQUIRE);
+#endif
     if (rt_check && rt_live != 0) {
         eputs("Lexell: leak: "); eputd(rt_live); eputs(" live objects at exit at runtime\n");
         eflush();
@@ -1880,6 +2273,9 @@ void rt_finish(void) {
     }
 }
 __attribute__((noreturn)) void rt_exit(int64_t code) {
+#ifdef RT_CELLS
+    if (RTC()->id != 0) rt_cell_contain_exit(code);
+#endif
     if (__builtin_expect(rt_par_span != 0, 0)) { rt_wctx* w = rt_wme(); if (w) RT_HOOK(stop)(w, (int)code, "", 0); }
     rt_flush();
     rt_quit((int)code);
@@ -2458,8 +2854,10 @@ static char* rt_cdup(lxl_str s) {
     c[s.len] = 0;
     return c;
 }
+#ifndef RT_CELLS
 static char** rt_ctmp;
 static int64_t rt_nctmp, rt_cctmp;
+#endif
 const char* rt_cstr(lxl_str s, const char* w) {
     if (memchr(RT_SP(s), 0, (size_t)s.len)) rt_trap(12, "a string passed to C contains a NUL byte", w);
     if (RT_SP(s)[s.len] == 0) return RT_SP(s);
@@ -2943,17 +3341,30 @@ int64_t rt_read_file(lxl_str path, lxl_str* out) {
     int fd = (int)sysret(SYS(S_OPEN, cp, 0, 0));
     free(cp);
     if (fd < 0) return rt_errno;
+#ifdef RT_CELLS
+    rt_cell_fd_mark(fd);
+#endif
     size_t cap = 4096, len = 0;
     char* buf = malloc(cap);
     for (;;) {
         if (len == cap) { cap *= 2; buf = realloc(buf, cap); }
         if (!buf) rt_trap(2, "out of memory", "runtime");
         i64 n = sysret(SYS(S_READ, fd, buf + len, cap - len));
-        if (n < 0) { int e = rt_errno; free(buf); SYS(S_CLOSE, fd, 0, 0); return e; }
+        if (n < 0) { int e = rt_errno; free(buf);
+#ifdef RT_CELLS
+            rt_cell_fd_close(fd);
+#else
+            SYS(S_CLOSE, fd, 0, 0);
+#endif
+            return e; }
         if (n == 0) break;
         len += (size_t)n;
     }
+#ifdef RT_CELLS
+    rt_cell_fd_close(fd);
+#else
     SYS(S_CLOSE, fd, 0, 0);
+#endif
     lxl_str s = rt_str_of(buf, (int64_t)len);
     free(buf);
     rt_str_drop(*out);
@@ -2971,6 +3382,9 @@ bool rt_getenv(lxl_str name, lxl_str* out) {
     return true;
 }
 __attribute__((noreturn)) void rt_panic(lxl_str msg, const char* w) {
+#ifdef RT_CELLS
+    if (RTC()->id != 0) rt_cell_contain_panic(msg, w);
+#endif
     if (__builtin_expect(rt_par_span != 0, 0)) { rt_wctx* wc = rt_wme(); if (wc) RT_HOOK(trap)(wc, 12, "panic: ", RT_SP(msg), msg.len, w); }
     rt_flush();
     eputs("Lexell: panic: "); eput(RT_SP(msg), msg.len); eputs(" at "); eputs(w); eputs("\n");
@@ -3189,7 +3603,9 @@ uint64_t rt_n_double_to_u64(double d) { return (uint64_t)d; }
 /* ---- the part of libc that lib/ (and the tests) declare as externs */
 
 #include "strerror.inc"
+#ifndef RT_CELLS
 static char errbuf[32];
+#endif
 char* strerror(int e) {
     if (e >= 0 && e < (int)(sizeof err_text / sizeof err_text[0])) return (char*)err_text[e];
     elen = 0;
@@ -3198,14 +3614,25 @@ char* strerror(int e) {
     elen = 0;
     return errbuf;
 }
-int close(int fd) { return (int)sysret(SYS(S_CLOSE, fd, 0, 0)); }
+int close(int fd) {
+#ifdef RT_CELLS
+    return (int)sysret(rt_cell_fd_close(fd));
+#else
+    return (int)sysret(SYS(S_CLOSE, fd, 0, 0));
+#endif
+}
 int mkdir(const char* p, unsigned mode) { return (int)sysret(SYS(S_MKDIR, p, mode, 0)); }
 int rmdir(const char* p) { return (int)sysret(SYS(S_RMDIR, p, 0, 0)); }
 int unlink(const char* p) { return (int)sysret(SYS(S_UNLINK, p, 0, 0)); }
 int rename(const char* a, const char* b) { return (int)sysret(SYS(S_RENAME, a, b, 0)); }
 int symlink(const char* a, const char* b) { return (int)sysret(SYS(S_SYMLINK, a, b, 0)); }
 int chmod(const char* p, unsigned mode) { return (int)sysret(SYS(S_CHMOD, p, mode, 0)); }
-int chdir(const char* p) { return (int)sysret(SYS(S_CHDIR, p, 0, 0)); }
+int chdir(const char* p) {
+#ifdef RT_CELLS
+    rt_cell_refuse_after_spawn("chdir after the first Cell spawn (the working directory is process-wide)", "runtime");
+#endif
+    return (int)sysret(SYS(S_CHDIR, p, 0, 0));
+}
 int getpid(void) { return (int)SYS(S_GETPID, 0, 0, 0); }
 int usleep(unsigned us) {
     struct { i64 s, ns; } t = {us / 1000000, (i64)(us % 1000000) * 1000};
@@ -3243,6 +3670,9 @@ DIR* opendir(const char* path) {
     DIR* d = malloc(sizeof(DIR));
     if (!d) { SYS(S_CLOSE, fd, 0, 0); rt_errno = 12; return 0; }
     d->fd = fd; d->pos = d->len = 0;
+#ifdef RT_CELLS
+    rt_cell_fd_mark(fd);
+#endif
     return d;
 }
 void* readdir(DIR* d) {
@@ -3256,7 +3686,11 @@ void* readdir(DIR* d) {
     return e;
 }
 int closedir(DIR* d) {
+#ifdef RT_CELLS
+    int r = (int)sysret(rt_cell_fd_close(d->fd));
+#else
     int r = (int)sysret(SYS(S_CLOSE, d->fd, 0, 0));
+#endif
     free(d);
     return r;
 }
@@ -3297,9 +3731,9 @@ int64_t lxl_errno(void) { return rt_errno; }
 void* lxl_dirent_name(void* d) { return (char*)d + 19; }
 int64_t lxl_dirent_type(void* d) { return *((unsigned char*)d + 18); }
 
-struct kstat { u64 dev, ino, nlink; unsigned mode, uid, gid, pad0; u64 rdev; i64 size, blksize, blocks;
-               i64 atime, atime_ns, mtime, mtime_ns, ctime, ctime_ns; i64 unused[3]; };
+#ifndef RT_CELLS
 static struct kstat lxl_st;
+#endif
 int64_t lxl_stat(const char* path, int64_t follow) {
     int r = (int)sysret(SYS4(S_NEWFSTATAT, -100, path, &lxl_st, follow ? 0 : 0x100));
     return r == 0 ? 0 : rt_errno;
@@ -3325,6 +3759,9 @@ int64_t lxl_open(const char* path, int64_t how) {
     static const int flags[4] = {0, 1 | 0x40 | 0x200, 1 | 0x40 | 0x400, 1 | 0x40 | 0x80};
     if (how < 0 || how > 3) return -22;
     int fd = (int)sysret(SYS(S_OPEN, path, flags[how] | 0x80000, 0666));
+#ifdef RT_CELLS
+    if (fd >= 0) rt_cell_fd_mark(fd);
+#endif
     return fd < 0 ? -(int64_t)rt_errno : fd;
 }
 int64_t lxl_read(int64_t fd, void* b, int64_t n) { return SYS(S_READ, fd, b, n); }
@@ -3335,7 +3772,9 @@ int64_t lxllib_flush_out(void) {
     rt_oerr = 0;
     return e;
 }
+#ifndef RT_CELLS
 static char lxllib_link[4097];
+#endif
 int64_t lxllib_readlink(const char* path) {
     i64 n = SYS(S_READLINK, path, lxllib_link, sizeof lxllib_link - 1);
     if (n < 0) return n;
@@ -3349,7 +3788,13 @@ void* lxllib_readlink_text(void) { return lxllib_link; }
    dynamic (x64gen.dynNames). So each one only makes system calls, writes only into the caller's
    buffers, and returns -errno (never through errno). */
 int64_t lxllib_dir_open(const char* path) {
+#ifdef RT_CELLS
+    i64 fd = SYS(S_OPEN, path, 0x10000 | 0x800 | 0x80000, 0);   /* O_DIRECTORY|O_NONBLOCK|O_CLOEXEC */
+    if (fd >= 0) rt_cell_fd_mark(fd);
+    return fd;
+#else
     return SYS(S_OPEN, path, 0x10000 | 0x800 | 0x80000, 0);     /* O_DIRECTORY|O_NONBLOCK|O_CLOEXEC */
+#endif
 }
 int64_t lxllib_dir_read(int64_t fd, void* buf, int64_t n) { return SYS(S_GETDENTS64, fd, buf, n); }
 /* stat (follow != 0) or lstat: out[0..11] are size, mode, mtime, mtime_ns, nlink, uid, gid, ino,
@@ -3424,9 +3869,11 @@ int64_t lxllib_math_fn_addr(int64_t which) {
         default: return 0;
     }
 }
+#ifndef RT_CELLS
 static int64_t rt_now_cached;
 static uint32_t rt_exp_skips;
 static int64_t rt_wall_sec_cached, rt_wall_sec_mono;
+#endif
 int64_t lxl_clock_ns(int64_t which) {
     rt_ts t;
     rt_clock(which ? 1 : 0, &t);
@@ -3445,8 +3892,13 @@ int64_t lxllib_clock_coarse_sec(void) {
     return rt_wall_sec_cached;
 }
 void* lxl_getcwd(void) {
+#ifdef RT_CELLS
+    char* buf = RTC()->self->cwd;
+    return sysret(SYS(S_GETCWD, buf, sizeof RTC()->self->cwd, 0)) < 0 ? 0 : buf;
+#else
     static char buf[4096];
     return sysret(SYS(S_GETCWD, buf, sizeof buf, 0)) < 0 ? 0 : buf;
+#endif
 }
 
 /* ------------------------------------------------------------ libm
@@ -3497,13 +3949,17 @@ __asm__(".pushsection .text.rt_ctx_swap,\"ax\",@progbits\n.p2align 4\n.globl rt_
         "\tpopq %r15\n\tpopq %r14\n\tpopq %r13\n\tpopq %r12\n\tpopq %rbx\n\tpopq %rbp\n\tret\n"
         ".size rt_ctx_swap, .-rt_ctx_swap\n.popsection\n");
 
+#ifndef RT_CELLS
 static rt_task *rt_rq_head, *rt_rq_tail;
 static rt_task* rt_dead;
+#endif
 typedef struct rt_shared rt_shared;
+#ifndef RT_CELLS
 static rt_shared* rt_with_top;             /* the innermost open Shared.with (no task may park) */
 static char* rt_stk_free;
 static int rt_nstk_free;
 static int64_t rt_ntasks;                  /* started tasks not yet finished (task.workers) */
+#endif
 
 static void rt_enqueue(rt_task* t) {
     t->next = 0;
@@ -3522,14 +3978,26 @@ static char* rt_stack_get(void) {
         rt_nstk_free--;
         return s;
     }
+#ifdef RT_CELLS
+    s = (char*)rt_mmap_keyed_flags(RT_STACK + RT_GUARD, 3, 0x4022, -1, 0);
+    if (!s) rt_trap(2, "out of memory (a task's stack)", "runtime");
+#else
     i64 r = sys6(S_MMAP, 0, RT_STACK + RT_GUARD, 3, 0x4022, -1, 0);    /* MAP_PRIVATE|ANONYMOUS|NORESERVE */
     if (r < 0 && r > -4096) rt_trap(2, "out of memory (a task's stack)", "runtime");
     s = (char*)r;
+#endif
     SYS(10, s, RT_GUARD, 0);                    /* mprotect: PROT_NONE */
     return s;
 }
 static void rt_stack_put(char* s) {
-    if (rt_nstk_free >= 256) { SYS(S_MUNMAP, s, RT_STACK + RT_GUARD, 0); return; }
+    if (rt_nstk_free >= 256) {
+#ifdef RT_CELLS
+        rt_munmap_keyed(s, RT_STACK + RT_GUARD);
+#else
+        SYS(S_MUNMAP, s, RT_STACK + RT_GUARD, 0);
+#endif
+        return;
+    }
     *(char**)(s + RT_GUARD) = rt_stk_free;
     rt_stk_free = s;
     rt_nstk_free++;
@@ -3551,6 +4019,9 @@ static void rt_switch(rt_task* to) {
     rt_ds = to->ds; rt_dn = to->dn; rt_dcap = to->dcap;
     rt_ctmp = to->ctmp; rt_nctmp = to->nctmp; rt_cctmp = to->cctmp;
     rt_cur = to;
+#ifdef RT_CELLS
+    if (RTC()->id != 0) rt_cell_set_stack(to->stk);
+#endif
     rt_ctx_swap(&me->sp, to->sp);
     rt_resumed();
 }
@@ -3587,29 +4058,33 @@ struct k_epoll_event { uint32_t events; uint64_t data; } __attribute__((packed))
 #define K_O_CLOEXEC 0x80000
 #define K_EPOLLEXCLUSIVE (1u << 28)
 /* ur: a socket read through io_uring (below); not in rt.h, whose sockets are epoll's only */
-typedef struct { rt_task *rd, *wr; uint8_t reg, lazy; rt_task* hup; uint8_t hupmode, gone, halves, ur; } rt_fdw;    /* see rt.h */
+typedef struct rt_fdw { rt_task *rd, *wr; uint8_t reg, lazy; rt_task* hup; uint8_t hupmode, gone, halves, ur; } rt_fdw;    /* see rt.h */
+#ifndef RT_CELLS
 static rt_fdw* rt_fds;
 static int64_t rt_nfds;
 static int rt_epfd = -1;
 static int64_t rt_nreg;
+#endif
 #define RT_SIG_TAG (~(uint64_t)1)
 static void rt_sig_read(void);
 static void rt_hup_seen(int64_t fd, uint32_t e);
+#ifndef RT_CELLS
 static int64_t rt_nio;
 static int64_t rt_nsig;                    /* bindings of signals to cancellation: the loop reads the signalfd */
 static int64_t rt_njobs;                   /* tasks parked in a blocking C call (the helper pool) or a par.map */
-#ifndef RT_CELLS
 static int64_t rt_npjobs;                  /* of them, those in a par.map: while any is, malloc is the pool's (rt_heap_slow) */
 #endif
 #define RT_POOL_TAG (~(uint64_t)0)
 static void rt_pool_drain(bool rd);
 static int rt_pool_check(int ms);
 static bool rt_pool_done(void);
+#ifndef RT_CELLS
 static int rt_pool_asleep;
 static rt_task** rt_heap;
 static int64_t rt_nheap, rt_cheap;
 static uint64_t rt_tseq;
 static unsigned rt_ticks;
+#endif
 
 /* out of line, and rt_expired in line: a call there only when a deadline is set, so that the
    paths without one (yield, wait) stay as they were with the inline system call */
@@ -3716,6 +4191,7 @@ struct k_ur_params { uint32_t sq_entries, cq_entries, flags, sq_thread_cpu, sq_t
 #define K_UR_TAG_EPOLL (2ull << 56)
 #define K_UR_TAG_CANCEL (3ull << 56)
 #define K_ECANCELED 125
+#ifndef RT_CELLS
 static int rt_uring = -1;                 /* -1 not decided yet, 0 epoll only, 1 the ring */
 static int rt_ring = -1;
 static uint32_t *rt_sqh, *rt_sqt, *rt_cqh, *rt_cqt;
@@ -3723,6 +4199,7 @@ static uint32_t rt_sqmask, rt_sqn, rt_cqmask, rt_sqlocal;
 static struct k_sqe* rt_sqes;
 static struct k_cqe* rt_cqes;
 static bool rt_ur_epoll_armed;
+#endif
 typedef struct { rt_task* t; int32_t res; uint8_t done, file; } rt_uop;   /* file: a file operation */
 static uint64_t rt_uop_ud(rt_uop* o) { return K_UR_TAG_OP | (uint64_t)o; }
 static i64 rt_ur_submit(uint32_t minc, int ms) {
@@ -3759,6 +4236,12 @@ static i64 rt_fd_high(i64 fd);
 static bool rt_uring_on(void) {
     if (rt_uring >= 0) return rt_uring;
     rt_uring = 0;
+#ifdef RT_CELLS
+    /* Worker Cells stay on epoll until io_uring quiescence is implemented for reclamation: an
+       epoll set has no user-memory write in flight once its descriptor is closed, while the
+       kernel may still write a receive or read buffer until its io_uring completion arrives. */
+    if (RTC()->self->id != 0) return false;
+#endif
     const char* v = getenv("LXL_URING");
     if (v && v[0] == '0') return false;
     if (rt_fd_room(0) < 0) return false;                            /* the epoll set, watched from the ring */
@@ -3770,11 +4253,23 @@ static bool rt_uring_on(void) {
     fd = rt_fd_high(fd);
     i64 sl = p.sq_array + p.sq_entries * 4, cl = p.cq_cqes + (i64)p.cq_entries * sizeof(struct k_cqe);
     if (cl > sl) sl = cl;
+#ifdef RT_CELLS
+    i64 m = (i64)rt_mmap_keyed_flags(sl, 3, 0x8001, fd, 0);             /* MAP_SHARED|MAP_POPULATE, IORING_OFF_SQ_RING */
+    i64 e = (i64)rt_mmap_keyed_flags((i64)p.sq_entries * sizeof(struct k_sqe), 3, 0x8001, fd, 0x10000000);
+#else
     i64 m = sys6(S_MMAP, 0, sl, 3, 0x8001, fd, 0);                    /* MAP_SHARED|MAP_POPULATE, IORING_OFF_SQ_RING */
     i64 e = sys6(S_MMAP, 0, (i64)p.sq_entries * sizeof(struct k_sqe), 3, 0x8001, fd, 0x10000000);
     if (m < 0 && m > -4096) m = 0;
     if (e < 0 && e > -4096) e = 0;
-    if (!m || !e) { SYS(S_CLOSE, fd, 0, 0); return false; }
+#endif
+    if (!m || !e) {
+#ifdef RT_CELLS
+        if (m) rt_munmap_keyed((void*)m, (size_t)sl);
+        if (e) rt_munmap_keyed((void*)e, (size_t)p.sq_entries * sizeof(struct k_sqe));
+#endif
+        SYS(S_CLOSE, fd, 0, 0);
+        return false;
+    }
     char* b = (char*)m;
     rt_sqh = (uint32_t*)(b + p.sq_head);
     rt_sqt = (uint32_t*)(b + p.sq_tail);
@@ -3829,11 +4324,14 @@ static void rt_ur_interest(int64_t fd, uint32_t extra) {
    every time, LXL_SPIN_US=0 never, LXL_SPIN_US=aN adapts up to N us. */
 static int64_t rt_spin_ns = -1;
 static bool rt_spin_adapt;                 /* the window adapts, up to rt_spin_ns */
+#ifndef RT_CELLS
 static int64_t rt_spin_cur;                /* the adaptive window now */
+#endif
 #define RT_SPIN_STEP 10000                 /* windows are multiples of 10 us */
-#define RT_SPIN_N 32                       /* idle gaps remembered */
+#ifndef RT_CELLS
 static int64_t rt_spin_gaps[RT_SPIN_N];
 static int rt_spin_ngap;
+#endif
 /* An idle gap (the loop found nothing to run until an event came, took ns later) is noted; the
    window becomes the least multiple of RT_SPIN_STEP, up to the maximum, that would have caught
    80% of the last RT_SPIN_N gaps, else 0: polling pays when the next event nearly always comes
@@ -3854,7 +4352,9 @@ static void rt_spin_note(int64_t took) {
    LXL_TRIM=0 turns it off. */
 static int rt_trim_on = -1;
 static int64_t rt_trim_delay;
+#ifndef RT_CELLS
 static int64_t rt_idle_from;
+#endif
 static void rt_trim_cfg(void) {
     const char* e = getenv("LXL_TRIM");
     rt_trim_on = !(e && e[0] == '0');
@@ -3872,9 +4372,25 @@ static void rt_trim_cfg(void) {
     }
     rt_trim_delay = ms * 1000000;
 }
+#ifdef RT_CELLS
+/* Initialise the process-wide poll/trim knobs in rt_init, before any Cell starts, so that no
+   worker Cell races on their lazy initialisation (design/cells.md 5: Init). */
+static void rt_poll_env_cfg(void) {
+    const char* v = getenv("LXL_SPIN_US");
+    int64_t us = 0;
+    if (!v) { v = "50"; rt_spin_adapt = true; }
+    else if (*v == 'a') { rt_spin_adapt = true; v++; }
+    if (v) for (; *v >= '0' && *v <= '9'; v++) us = us * 10 + (*v - '0');
+    rt_spin_ns = us > 1000000 ? 1000000000 : us * 1000;
+    rt_trim_cfg();
+}
+#endif
 static void rt_poll(bool block, const char* w) {
     struct k_epoll_event ev[256];
     bool spun = false;
+#ifdef RT_CELLS
+    bool wk_cancel_done = false;
+#endif
     int64_t idle_from = 0;                 /* adaptive: when the loop found nothing to run */
     if (rt_spin_ns < 0) {
         const char* v = getenv("LXL_SPIN_US");
@@ -3885,6 +4401,12 @@ static void rt_poll(bool block, const char* w) {
         rt_spin_ns = us > 1000000 ? 1000000000 : us * 1000;
     }
     for (;;) {
+#ifdef RT_CELLS
+        if (!wk_cancel_done && RTC()->id != 0 && rt_cell_cancel_pending()) {
+            wk_cancel_done = true;
+            rt_cell_cancel_point();
+        }
+#endif
         int64_t wait = block && !rt_rq_head ? -1 : 0;
         if (rt_nheap) {
             int64_t now = rt_mono();
@@ -3898,6 +4420,10 @@ static void rt_poll(bool block, const char* w) {
             else if (rt_nheap && wait) wait = rt_heap[0]->wake_at - now;
         }
         if (wait < 0 && !rt_nio && !rt_nsig && !rt_njobs) rt_trap(14, "deadlock: every task is parked", w);
+#ifdef RT_CELLS
+        /* No eventfd wake yet: a worker's wait is bounded so a drop's cancel flag is seen. */
+        if (RTC()->id != 0 && (wait < 0 || wait > 10000000)) wait = 10000000;
+#endif
         if (rt_trim_on < 0) rt_trim_cfg();
         if (!block || rt_rq_head || !rt_trim_on || (rt_mheap.queued < 4 && !rt_mheap.npool)) {
             rt_idle_from = 0;
@@ -3937,8 +4463,14 @@ static void rt_poll(bool block, const char* w) {
         }
         if (wait != 0 && rt_mheap.queue) {
             static int trim_on = -1;
+#ifdef RT_CELLS
+            int trim_v = __atomic_load_n(&trim_on, __ATOMIC_RELAXED);
+            if (trim_v < 0) { const char* e = getenv("LXL_TRIM"); trim_v = e && e[0] == '1'; __atomic_store_n(&trim_on, trim_v, __ATOMIC_RELAXED); }
+            if (trim_v && rt_mheap.queued >= 4) {    /* keep a few chunks; do not thrash */
+#else
             if (trim_on < 0) { const char* e = getenv("LXL_TRIM"); trim_on = e && e[0] == '1'; }
             if (trim_on && rt_mheap.queued >= 4) {   /* keep a few chunks; do not thrash */
+#endif
                 int64_t until = rt_mono() + 250000;      /* at most 250 us of retiring */
                 while (rt_mheap.queue && lxllib_heaptrim() && rt_mono() < until) {}
             }
@@ -4130,6 +4662,9 @@ void* lxllib_task_take(void* p) {
    them (a long computation yielding now and then lets a waiting client in at once). */
 int64_t lxllib_task_yield(const char* w) {
     rt_nopark(w);
+#ifdef RT_CELLS
+    rt_cell_cancel_point();
+#endif
     if (rt_cur->hup_chk_fd) rt_hup_flush(rt_cur);
     if (rt_nio | rt_nsig | rt_nheap | rt_njobs) rt_poll(false, w);
     if (rt_rq_head) {
@@ -4144,11 +4679,17 @@ int64_t lxllib_task_cancelled(void) { return rt_cur->cancelled; }
    frame. A program that recurses on input checks it to fail gracefully before an overflow (exit 4). */
 int64_t lxllib_task_stack_left(void) {
     char* sp = (char*)__builtin_frame_address(0);
+#ifdef RT_CELLS
+    if (rt_cur == &rt_root) return (int64_t)rt_stack_max - (int64_t)(rt_stack_top - sp);
+#endif
     if (rt_cur->stk) return (int64_t)(sp - (rt_cur->stk + RT_GUARD));
     return (int64_t)rt_stack_max - (int64_t)(rt_stack_top - sp);
 }
 int64_t lxllib_task_check(const char* w) {
     rt_nopark(w);
+#ifdef RT_CELLS
+    rt_cell_cancel_point();
+#endif
     return rt_cur->cancelled ? 1 : rt_expired() ? 3 : 0;
 }
 int64_t lxllib_task_sleep(int64_t ms, const char* w) {
@@ -4229,6 +4770,9 @@ static int64_t rt_net_new(i64 fd) {
     rt_fds[fd].hup = 0;
     rt_fds[fd].hupmode = rt_fds[fd].gone = rt_fds[fd].halves = 0;
     rt_nreg++;
+#ifdef RT_CELLS
+    rt_cell_fd_mark(fd);
+#endif
     return fd;
 }
 /* struct sockaddr_in or sockaddr_in6 in ss (28 bytes); its length */
@@ -4255,6 +4799,9 @@ int64_t lxllib_net_listen(int64_t fam, const uint8_t* a, int64_t port, int64_t b
     rt_fd_table(fd);
     rt_fds[fd].reg = 0;
     rt_fds[fd].lazy = 1;
+#ifdef RT_CELLS
+    rt_cell_fd_mark(fd);
+#endif
     return fd;
 }
 int64_t lxllib_net_connect(int64_t fam, const uint8_t* a, int64_t port, int64_t* pending) {
@@ -4314,7 +4861,11 @@ void lxllib_net_close(int64_t fd) {
         rt_fds[fd].hupmode = rt_fds[fd].gone = rt_fds[fd].halves = 0;
         rt_fds[fd].ur = 0;
     }
+#ifdef RT_CELLS
+    rt_cell_fd_close(fd);
+#else
     SYS(S_CLOSE, fd, 0, 0);
+#endif
 }
 int64_t lxllib_net_wait(int64_t fd, int64_t dir, const char* w) {
     rt_nopark(w);
@@ -4588,6 +5139,7 @@ struct rt_job {
     rt_task* t;
     rt_job* next;
 };
+#ifndef RT_CELLS
 static int rt_pool_lk;                     /* the queues' lock: 0 free, 1 taken, 2 taken with waiters */
 static int rt_pool_seq;                    /* changed (and woken) when a job is queued */
 static rt_job *rt_jq, *rt_jq_tail;         /* queued (under the lock) */
@@ -4595,6 +5147,7 @@ static rt_job* rt_jdone;                   /* finished, the latest first (under 
 static int rt_pool_idle;                   /* helpers waiting for a job (under the lock) */
 static int rt_pool_efd = -1;
 static int rt_npool;                       /* helpers started; -1: none */
+#endif
 /* Spinning (stage C1c): a short C call is done in a few microseconds, while putting a thread
    to sleep and waking it costs tens (55 us a round trip measured on WSL2). So a helper that
    finds no job looks again for RT_SPIN_NS before it sleeps, and the event loop, with no task to
@@ -4603,9 +5156,11 @@ static int rt_npool;                       /* helpers started; -1: none */
    would only delay the thread it waits for. A queued job wakes a sleeping helper only when the
    spinning ones are fewer than the jobs queued. */
 #define RT_SPIN_NS 50000
+#ifndef RT_CELLS
 static bool rt_pool_spins;
 static int rt_pool_spinning;                /* helpers spinning for a job (atomic) */
 static int rt_jqn;                          /* jobs queued (under the lock) */
+#endif
 static bool rt_pool_spin(void) {
     if (!rt_pool_spins) return false;
     int64_t t0 = rt_mono();
@@ -4629,14 +5184,25 @@ static void rt_helper_spin(void) {
 
 static void rt_pool_lock(void) {
     int c = 0;
-    if (__atomic_compare_exchange_n(&rt_pool_lk, &c, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+    if (__atomic_compare_exchange_n(&rt_pool_lk, &c, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+#ifdef RT_CELLS
+        rt_cell_crit_add(1);
+#endif
+        return;
+    }
     if (c != 2) c = __atomic_exchange_n(&rt_pool_lk, 2, __ATOMIC_ACQUIRE);
     while (c != 0) {
         SYS4(S_FUTEX, &rt_pool_lk, K_FUTEX_WAIT_PRIVATE, 2, 0);
         c = __atomic_exchange_n(&rt_pool_lk, 2, __ATOMIC_ACQUIRE);
     }
+#ifdef RT_CELLS
+    rt_cell_crit_add(1);
+#endif
 }
 static void rt_pool_unlock(void) {
+#ifdef RT_CELLS
+    rt_cell_crit_add(-1);
+#endif
     if (__atomic_exchange_n(&rt_pool_lk, 0, __ATOMIC_RELEASE) == 2) SYS4(S_FUTEX, &rt_pool_lk, K_FUTEX_WAKE_PRIVATE, 1, 0);
 }
 static void* rt_helper(void* unused) {
@@ -4645,6 +5211,11 @@ static void* rt_helper(void* unused) {
         rt_helper_spin();
         rt_pool_lock();
         while (!rt_jq) {
+#ifdef RT_CELLS
+            /* A Cell stopping its pool has this set only after its last job was queued: queued
+               jobs still run (drained), then the helper exits. */
+            if (RTC()->self->helper_stop) { rt_pool_unlock(); return 0; }
+#endif
             int seq = __atomic_load_n(&rt_pool_seq, __ATOMIC_RELAXED);
             rt_pool_idle++;
             rt_pool_unlock();
@@ -4688,6 +5259,11 @@ static void rt_pool_start(void) {
     const char* e = getenv("LXL_HELPERS");
     int n = e && *e ? atoi(e) : 4;
     rt_npool = -1;
+#ifdef RT_CELLS
+    rt_cell* c = RTC()->self;
+    c->helper_stop = 0;
+    for (int i = 0; i < 64; i++) c->helpers[i] = 0;
+#endif
     if (n <= 0 || !rt_n_libc[3]) return;
     if (n > 64) n = 64;
     uint64_t cpus[16] = {0};                                     /* sched_getaffinity */
@@ -4703,6 +5279,9 @@ static void rt_pool_start(void) {
     for (; k < n; k++) {
         unsigned long t;
         if (create(&t, 0, rt_helper, 0) != 0) break;
+#ifdef RT_CELLS
+        c->helpers[k] = t;              /* joinable (the default attr): quiesce joins them */
+#endif
     }
     SYS4(S_RT_SIGPROCMASK, 2, &old, 0, 8);
     if (k == 0) rt_trap(2, "out of memory (a helper thread)", "runtime");
@@ -4746,7 +5325,9 @@ static int rt_pool_check(int ms) {
     return 0;
 }
 typedef struct rt_cc rt_cc;
+#ifndef RT_CELLS
 static rt_cc* rt_ccs;                      /* task.onCancelCall's registrations (stage S1) */
+#endif
 static void rt_cc_wait(bool* done, const char* w);
 static bool rt_cc_timed(void);
 void rt_blocking(rt_dfn fn, void* a, const char* w) {
@@ -4777,6 +5358,46 @@ void rt_blocking(rt_dfn fn, void* a, const char* w) {
     rt_errno = j.err;
 }
 
+#ifdef RT_CELLS
+/* Stop a worker Cell's helper pool and close its reactor descriptors, on the Cell's OS stack
+   after its root task returned or faulted and before reclamation (design/cells.md 11.3). No task
+   or reactor runs any more, and this thread alone owns the pool. Helpers drain the jobs still
+   queued (their buffers stay mapped until reclamation), then exit on helper_stop; pthread_join
+   (rt_n_libc[7]) waits for every helper, and with it the job it was running, so no helper can
+   touch the Cell's memory or eventfd afterwards. io_uring is not used by a worker Cell until its
+   own quiescence exists (rt_uring_on), so closing the epoll set leaves nothing in flight. */
+static void rt_cell_quiesce(void) {
+    rt_cell* c = RTC()->self;
+    __atomic_store_n(&rt_pool_asleep, 0, __ATOMIC_RELAXED);
+    if (rt_npool > 0) {
+        rt_pool_lock();
+        c->helper_stop = 1;
+        __atomic_add_fetch(&rt_pool_seq, 1, __ATOMIC_RELEASE);
+        rt_pool_unlock();
+        SYS4(S_FUTEX, &rt_pool_seq, K_FUTEX_WAKE_PRIVATE, 0x7fffffff, 0);
+        int (*join)(unsigned long, void**) = (int (*)(unsigned long, void**))rt_n_libc[7];
+        if (join) {
+            for (int i = 0; i < rt_npool; i++) {
+                if (c->helpers[i]) join(c->helpers[i], 0);
+                c->helpers[i] = 0;
+            }
+        }
+        rt_pool_lock();
+        rt_jq = rt_jq_tail = 0;
+        rt_jdone = 0;
+        rt_jqn = 0;
+        rt_pool_idle = 0;
+        rt_pool_spinning = 0;
+        rt_npool = 0;
+        rt_pool_unlock();
+    }
+    /* The Cell's own reactor descriptors; no task or helper uses them now. If reclamation keeps
+       an fdown bitmap, these two must not be closed a second time (a number may be reused). */
+    if (rt_pool_efd >= 0) { SYS(S_CLOSE, rt_pool_efd, 0, 0); rt_pool_efd = -1; }
+    if (rt_epfd >= 0) { SYS(S_CLOSE, rt_epfd, 0, 0); rt_epfd = -1; }
+}
+#endif
+
 /* ------------------------------------------------------------ signals and workers (stage C2)
    rt.h's signal watch (a signalfd in the epoll set) and task.workers (fork, a supervisor that
    waits with rt_sigtimedwait), with raw system calls: the kernel's sigset is one 64-bit word,
@@ -4797,6 +5418,9 @@ struct rt_sigw { rt_task* t; uint64_t mask; int got; rt_sigw* next; };
 static rt_sigw* rt_sigws;
 static void rt_fork_check(void);
 int64_t lxllib_sig_watch(uint64_t mask) {
+#ifdef RT_CELLS
+    rt_cell_refuse_worker("signals in a worker Cell (signals belong to Cell 0)", "runtime");
+#endif
     rt_fork_check();
     uint64_t m = rt_sig_watched | (uint64_t)mask;
     if (m == rt_sig_watched) return 0;
@@ -4832,6 +5456,9 @@ static void rt_sig_read(void) {
     }
 }
 int64_t lxllib_sig_wait(uint64_t mask, const char* w) {
+#ifdef RT_CELLS
+    rt_cell_refuse_worker("signals in a worker Cell (signals belong to Cell 0)", w);
+#endif
     rt_nopark(w);
     for (;;) {
         uint64_t hit = rt_sig_pending & (uint64_t)mask;
@@ -4901,6 +5528,9 @@ static bool rt_sig_cancel(int s) {
 /* task.cancelOn: signals of mask cancel the root task. */
 static uint64_t rt_sig_inbox;              /* signals owned by an inbox (task.signals) */
 int64_t lxllib_sig_root(uint64_t mask) {
+#ifdef RT_CELLS
+    rt_cell_refuse_worker("signals in a worker Cell (signals belong to Cell 0)", "runtime");
+#endif
     if (rt_sig_inbox & (uint64_t)mask) return -16;                   /* EBUSY: an inbox has it */
     int64_t e = lxllib_sig_watch(mask);
     if (e < 0) return e;
@@ -4908,9 +5538,17 @@ int64_t lxllib_sig_root(uint64_t mask) {
     rt_sig_root |= (uint64_t)mask;
     return 0;
 }
-int64_t lxllib_sig_root_sig(void) { return rt_root_sig; }
+int64_t lxllib_sig_root_sig(void) {
+#ifdef RT_CELLS
+    rt_cell_refuse_worker("signals in a worker Cell (signals belong to Cell 0)", "runtime");
+#endif
+    return rt_root_sig;
+}
 /* task.signals: an inbox takes the signals of mask; -16 when one is owned already. */
 int64_t lxllib_sig_own(uint64_t mask) {
+#ifdef RT_CELLS
+    rt_cell_refuse_worker("signals in a worker Cell (signals belong to Cell 0)", "runtime");
+#endif
     if ((rt_sig_root | rt_sig_inbox) & (uint64_t)mask) return -16;
     int64_t e = lxllib_sig_watch(mask);
     if (e < 0) return e;
@@ -4920,16 +5558,25 @@ int64_t lxllib_sig_own(uint64_t mask) {
 /* task.trySignals: the lowest signal of mask that an owner has (cancelOn or an inbox), or 0.
    A read, so that the -16 of lxllib_sig_own can name the signal it refused. */
 int64_t lxllib_sig_busy(uint64_t mask) {
+#ifdef RT_CELLS
+    rt_cell_refuse_worker("signals in a worker Cell (signals belong to Cell 0)", "runtime");
+#endif
     uint64_t b = (rt_sig_root | rt_sig_inbox) & (uint64_t)mask;
     return b ? __builtin_ctzll(b) + 1 : 0;
 }
 /* task.tryCancelOn: the lowest signal of mask that an inbox has, or 0. */
 int64_t lxllib_sig_busy_cancel(uint64_t mask) {
+#ifdef RT_CELLS
+    rt_cell_refuse_worker("signals in a worker Cell (signals belong to Cell 0)", "runtime");
+#endif
     uint64_t b = rt_sig_inbox & (uint64_t)mask;
     return b ? __builtin_ctzll(b) + 1 : 0;
 }
 /* task.cancellable: a region of the running task, until lxllib_creg_leave. */
 void* lxllib_creg_enter(uint64_t mask) {
+#ifdef RT_CELLS
+    rt_cell_refuse_worker("signals in a worker Cell (signals belong to Cell 0)", "runtime");
+#endif
     rt_creg* r = rt_alloc(sizeof *r);
     *r = (rt_creg){rt_cur, (uint64_t)mask, rt_cur->scopes, 0, false, rt_cregs};
     rt_cregs = r;
@@ -4938,6 +5585,9 @@ void* lxllib_creg_enter(uint64_t mask) {
 }
 /* Ends the region: the signal that cancelled it, or 0. */
 int64_t lxllib_creg_leave(void* p) {
+#ifdef RT_CELLS
+    rt_cell_refuse_worker("signals in a worker Cell (signals belong to Cell 0)", "runtime");
+#endif
     rt_creg* r = p;
     for (rt_creg** q = &rt_cregs; *q; q = &(*q)->outer)
         if (*q == r) { *q = r->outer; rt_nsig--; break; }   /* not there after proc.afterFork */
@@ -4949,6 +5599,9 @@ int64_t lxllib_creg_leave(void* p) {
 /* task.checkpoint: reads the signalfd without waiting, at most once a millisecond, so a loop
    that never parks still sees a signal; then 1 cancelled, 3 past the deadline, or 0. */
 int64_t lxllib_checkpoint(void) {
+#ifdef RT_CELLS
+    if (RTC()->id != 0) return lxllib_task_check("task.checkpoint");
+#endif
     if (rt_sigfd >= 0) {
         int64_t ns = rt_mono();
         if (ns - rt_sig_checked >= 1000000) { rt_sig_checked = ns; rt_sig_read(); }
@@ -4959,6 +5612,9 @@ int64_t lxllib_checkpoint(void) {
 }
 /* The inbox without waiting: a pending signal of mask (taken), or 0. */
 int64_t lxllib_sig_try(uint64_t mask) {
+#ifdef RT_CELLS
+    rt_cell_refuse_worker("signals in a worker Cell (signals belong to Cell 0)", "runtime");
+#endif
     if (rt_sigfd >= 0) rt_sig_read();
     uint64_t hit = rt_sig_pending & (uint64_t)mask;
     if (!hit) return 0;
@@ -4968,6 +5624,9 @@ int64_t lxllib_sig_try(uint64_t mask) {
 }
 /* Stops watching signal s and gives it disposition h (0 SIG_DFL, 1 SIG_IGN). */
 int64_t lxllib_sig_disp(int64_t s, int64_t h) {
+#ifdef RT_CELLS
+    rt_cell_refuse_worker("signals in a worker Cell (signals belong to Cell 0)", "runtime");
+#endif
     rt_fork_check();
     if (s < 1 || s > 64) return -22;
     uint64_t b = K_SIG(s);
@@ -4989,6 +5648,9 @@ int64_t lxllib_sig_disp(int64_t s, int64_t h) {
    2 a caught handler, or -errno. A watched signal is blocked and read from the signalfd, so
    its disposition is unchanged (SIG_DFL unless the program inherited SIG_IGN). */
 int64_t lxllib_sig_query(int64_t s) {
+#ifdef RT_CELLS
+    rt_cell_refuse_worker("signals in a worker Cell (signals belong to Cell 0)", "runtime");
+#endif
     if (s < 1 || s > 64) return -22;                                 /* EINVAL */
     struct k_sigaction old = {0};
     i64 e = SYS4(S_RT_SIGACTION, s, 0, &old, 8);
@@ -4999,6 +5661,9 @@ int64_t lxllib_sig_query(int64_t s) {
 /* task.stopSelf: SIGTSTP's default action now (the process stops); returns after SIGCONT, with
    SIGTSTP watched again if it was. */
 void lxllib_sig_stop_self(void) {
+#ifdef RT_CELLS
+    rt_cell_refuse_worker("signals in a worker Cell (signals belong to Cell 0)", "runtime");
+#endif
     rt_flush();
     uint64_t b = K_SIG(20);
     bool w = rt_sig_watched & b;
@@ -5007,6 +5672,9 @@ void lxllib_sig_stop_self(void) {
 }
 /* task.dieBySignal: flushes, then dies of signal s (its default action); 128+s if it survives. */
 __attribute__((noreturn)) void lxllib_sig_die(int64_t s) {
+#ifdef RT_CELLS
+    rt_cell_refuse_worker("signals in a worker Cell (signals belong to Cell 0)", "runtime");
+#endif
     rt_flush();
     rt_sig_raise((int)s);
     rt_quit(128 + (int)s);
@@ -5019,6 +5687,9 @@ __attribute__((noreturn)) void lxllib_sig_die(int64_t s) {
    watched (the watched ones get their default action and are unblocked, as exec would do to C's
    handled signals). The signal calls and io.poll do it themselves when they find a new pid. */
 void lxllib_after_fork(void) {
+#ifdef RT_CELLS
+    rt_cell_refuse_worker("signals in a worker Cell (signals belong to Cell 0)", "runtime");
+#endif
     rt_loop_pid = SYS(S_GETPID, 0, 0, 0);
     rt_main_tid = SYS(S_GETTID, 0, 0, 0);
     if (rt_epfd >= 0) { SYS(S_CLOSE, rt_epfd, 0, 0); rt_epfd = -1; }
@@ -5051,9 +5722,20 @@ static void rt_fork_check(void) {
     if (SYS(S_GETPID, 0, 0, 0) != rt_loop_pid) lxllib_after_fork();
 }
 /* proc.adopt: a pidfd for a child this program forked itself (close-on-exec), or -errno. */
-int64_t lxllib_pidfd_open(int64_t pid) { return SYS(434, pid, 0, 0); }
+int64_t lxllib_pidfd_open(int64_t pid) {
+#ifdef RT_CELLS
+    i64 fd = SYS(434, pid, 0, 0);
+    if (fd >= 0) rt_cell_fd_mark(fd);
+    return fd;
+#else
+    return SYS(434, pid, 0, 0);
+#endif
+}
 /* proc.prepareExec: in a forked child before exec, no signal blocked (exec keeps the mask). */
 void lxllib_sig_prepare_exec(void) {
+#ifdef RT_CELLS
+    rt_cell_refuse_worker("signals in a worker Cell (signals belong to Cell 0)", "runtime");
+#endif
     for (int s = 1; s <= 64; s++)                                    /* watched = handled: SIG_DFL at exec */
         if (rt_sig_watched & K_SIG(s)) {
             struct k_sigaction sa = {0};
@@ -5067,6 +5749,9 @@ void lxllib_sig_prepare_exec(void) {
    The count of ready descriptors, 0 on timeout or a signal, -1 cancelled, -3 past the deadline,
    or -errno. A descriptor may have one waiting task at a time. */
 int64_t lxllib_poll(int64_t* fds, int64_t n, int64_t ms, uint64_t sigmask, int64_t* sig, const char* w) {
+#ifdef RT_CELLS
+    if (sigmask) rt_cell_refuse_worker("io.poll with a signal mask in a worker Cell (signals belong to Cell 0)", w);
+#endif
     rt_nopark(w);
     rt_fork_check();
     *sig = 0;
@@ -5148,6 +5833,9 @@ static int64_t rt_regs(void) {
     return n;
 }
 void lxllib_workers_begin(const char* w) {
+#ifdef RT_CELLS
+    rt_cell_refuse_after_spawn("task.workers after the first Cell spawn (fork is unsafe once Cells exist)", w);
+#endif
     rt_nopark(w);
     if (rt_npool > 0) rt_trap(15, "task.workers after the helper pool has started (fork is unsafe once threads exist)", w);
     if (rt_npar > 0) rt_trap(15, "task.workers after the par pool has started (fork is unsafe once threads exist)", w);
@@ -5157,6 +5845,9 @@ void lxllib_workers_begin(const char* w) {
     SYS4(S_RT_SIGPROCMASK, 0, &s, &rt_sup_old, 8);
 }
 void lxllib_workers_end(void) {
+#ifdef RT_CELLS
+    rt_cell_refuse_after_spawn("task.workers after the first Cell spawn (fork is unsafe once Cells exist)", "runtime");
+#endif
     uint64_t s = K_SUP_SET;
     struct { i64 s, ns; } z = {0, 0};
     uint32_t si[32];
@@ -5164,6 +5855,9 @@ void lxllib_workers_end(void) {
     SYS4(S_RT_SIGPROCMASK, 2, &rt_sup_old, 0, 8);
 }
 int64_t lxllib_proc_fork(void) {
+#ifdef RT_CELLS
+    rt_cell_refuse_after_spawn("proc.fork after the first Cell spawn (fork is unsafe once Cells exist)", "runtime");
+#endif
     rt_flush();
     if (rt_n_libc[5]) ((int (*)(void*))rt_n_libc[5])(0);
     i64 parent = SYS(S_GETPID, 0, 0, 0);
@@ -5188,6 +5882,9 @@ int64_t lxllib_proc_fork(void) {
     return p;
 }
 int64_t lxllib_proc_wait(int64_t ms, int64_t* status) {
+#ifdef RT_CELLS
+    rt_cell_refuse_after_spawn("task.workers after the first Cell spawn (fork is unsafe once Cells exist)", "runtime");
+#endif
     int64_t end = ms < 0 ? RT_NEVER : rt_after(ms);
     uint64_t s = K_SUP_SET;
     for (;;) {
@@ -5214,6 +5911,9 @@ int64_t lxllib_proc_kill(int64_t pid, int64_t sig) {
 }
 int64_t lxllib_proc_start_time(int64_t pid) { (void)pid; return 0; }
 void lxllib_worker_exit(int64_t code) {
+#ifdef RT_CELLS
+    rt_cell_refuse_worker("task.workers in a worker Cell (task.workers belongs to Cell 0)", "runtime");
+#endif
     if (rt_end_fn) rt_end_fn(0);
     rt_flush();
     rt_ended = 1;
@@ -5225,6 +5925,9 @@ void lxllib_worker_exit(int64_t code) {
     rt_quit((int)code);
 }
 int64_t lxllib_worker_stop(void) {
+#ifdef RT_CELLS
+    rt_cell_refuse_worker("task.workers in a worker Cell (task.workers belongs to Cell 0)", "runtime");
+#endif
     if (!rt_worker_parent || SYS(S_GETPPID, 0, 0, 0) != rt_worker_parent) return -1;
     return SYS(S_KILL, rt_worker_parent, K_SIGTERM, 0) == 0 ? 0 : -1;
 }
@@ -5419,6 +6122,9 @@ int64_t lxllib_proc_spawn(const uint8_t* blob, int64_t argc, int64_t envc, int64
             }
         }
     }
+#ifdef RT_CELLS
+    if (out[0] >= 0) rt_cell_fd_mark(out[0]);
+#endif
     return pid;
 }
 /* A write to a pipe: the same as a socket's, except that a closed reader raises SIGPIPE, which
@@ -5503,7 +6209,13 @@ int64_t lxllib_net_defer(int64_t fd, int64_t secs) {
     return r < 0 ? r : 0;
 }
 int64_t lxllib_net_spare(void) {
+#ifdef RT_CELLS
+    i64 fd = SYS(S_OPEN, "/dev/null", K_O_CLOEXEC, 0);            /* O_RDONLY */
+    if (fd >= 0) rt_cell_fd_mark(fd);
+    return fd;
+#else
     return SYS(S_OPEN, "/dev/null", K_O_CLOEXEC, 0);              /* O_RDONLY */
+#endif
 }
 int64_t lxllib_random(uint8_t* b, int64_t n) {
     if (n < 0) return -22;
@@ -5702,6 +6414,9 @@ void lxllib_task_cancel_call_end(void* h) {
 static uint8_t* rt_wmarks;
 static int64_t rt_nwmarks, rt_wself = -1;
 int64_t lxllib_worker_marks(int64_t n) {
+#ifdef RT_CELLS
+    rt_cell_refuse_worker("task.workers in a worker Cell (task.workers belongs to Cell 0)", "runtime");
+#endif
     if (rt_wmarks) { SYS(S_MUNMAP, rt_wmarks, rt_nwmarks, 0); rt_wmarks = 0; }
     i64 p = sys6(S_MMAP, 0, n, 3, 0x21, -1, 0);                     /* PROT_READ|WRITE, MAP_SHARED|ANONYMOUS */
     if (p < 0 && p > -4096) return p;
@@ -5710,18 +6425,32 @@ int64_t lxllib_worker_marks(int64_t n) {
     return 0;
 }
 void lxllib_worker_marks_free(void) {
+#ifdef RT_CELLS
+    rt_cell_refuse_worker("task.workers in a worker Cell (task.workers belongs to Cell 0)", "runtime");
+#endif
     if (rt_wmarks) SYS(S_MUNMAP, rt_wmarks, rt_nwmarks, 0);
     rt_wmarks = 0;
     rt_nwmarks = 0;
 }
 int64_t lxllib_worker_mark(int64_t i, int64_t v) {
+#ifdef RT_CELLS
+    rt_cell_refuse_worker("task.workers in a worker Cell (task.workers belongs to Cell 0)", "runtime");
+#endif
     if (!rt_wmarks || i < 0 || i >= rt_nwmarks) return -1;
     int64_t old = __atomic_load_n(&rt_wmarks[i], __ATOMIC_SEQ_CST);
     if (v >= 0) __atomic_store_n(&rt_wmarks[i], (uint8_t)v, __ATOMIC_SEQ_CST);
     return old;
 }
-void lxllib_worker_self(int64_t i) { rt_wself = i; }
+void lxllib_worker_self(int64_t i) {
+#ifdef RT_CELLS
+    rt_cell_refuse_worker("task.workers in a worker Cell (task.workers belongs to Cell 0)", "runtime");
+#endif
+    rt_wself = i;
+}
 int64_t lxllib_worker_ready(void) {
+#ifdef RT_CELLS
+    rt_cell_refuse_worker("task.workers in a worker Cell (task.workers belongs to Cell 0)", "runtime");
+#endif
     if (!rt_worker_parent || rt_wself < 0 || !rt_wmarks || rt_wself >= rt_nwmarks) return -1;
     __atomic_store_n(&rt_wmarks[rt_wself], (uint8_t)1, __ATOMIC_SEQ_CST);
     return 0;
@@ -5766,6 +6495,9 @@ int64_t lxllib_net_listen_unix(const uint8_t* path, int64_t n, int64_t backlog) 
     rt_fd_table(fd);
     rt_fds[fd].reg = 0;
     rt_fds[fd].lazy = 1;
+#ifdef RT_CELLS
+    rt_cell_fd_mark(fd);
+#endif
     return fd;
 }
 int64_t lxllib_net_keepalive(int64_t fd, int64_t on, int64_t idle, int64_t intvl, int64_t cnt) {
@@ -6216,7 +6948,13 @@ int* __errno_location(void) { return rt_errno_at(); }
 
 int open(const char* path, int flags, unsigned mode) {
     unsigned m = ((flags & 0x40) || ((flags & 0x410000) == 0x410000)) ? mode : 0;
+#ifdef RT_CELLS
+    int fd = (int)sysret(SYS(S_OPEN, path, flags, m));
+    if (fd >= 0) rt_cell_fd_mark(fd);
+    return fd;
+#else
     return (int)sysret(SYS(S_OPEN, path, flags, m));
+#endif
 }
 i64 read(int fd, void* buf, size_t n) { return sysret(SYS(S_READ, fd, buf, n)); }
 i64 write(int fd, const void* buf, size_t n) { return sysret(SYS(S_WRITE, fd, buf, n)); }
@@ -6260,12 +6998,34 @@ int access(const char* path, int mode) { return (int)sysret(SYS(S_ACCESS, path, 
 int chown(const char* path, unsigned uid, unsigned gid) { return (int)sysret(SYS(S_CHOWN, path, uid, gid)); }
 int chroot(const char* path) { return (int)sysret(SYS(S_CHROOT, path, 0, 0)); }
 unsigned umask(unsigned mask) { return (unsigned)SYS(S_UMASK, mask, 0, 0); }
-int pipe(int fds[2]) { return (int)sysret(SYS(S_PIPE, fds, 0, 0)); }
-int dup2(int oldfd, int newfd) { return (int)sysret(SYS(S_DUP2, oldfd, newfd, 0)); }
+int pipe(int fds[2]) {
+#ifdef RT_CELLS
+    int r = (int)sysret(SYS(S_PIPE, fds, 0, 0));
+    if (r == 0) { rt_cell_fd_mark(fds[0]); rt_cell_fd_mark(fds[1]); }
+    return r;
+#else
+    return (int)sysret(SYS(S_PIPE, fds, 0, 0));
+#endif
+}
+int dup2(int oldfd, int newfd) {
+#ifdef RT_CELLS
+    return (int)sysret(rt_cell_fd_dup2(oldfd, newfd));
+#else
+    return (int)sysret(SYS(S_DUP2, oldfd, newfd, 0));
+#endif
+}
 int flock(int fd, int op) { return (int)sysret(SYS(S_FLOCK, fd, op, 0)); }
 int fstat(int fd, void* st) { return (int)sysret(SYS(S_FSTAT, fd, st, 0)); }
 int ftruncate(int fd, i64 len) { return (int)sysret(SYS(S_FTRUNCATE, fd, len, 0)); }
-int inotify_init1(int flags) { return (int)sysret(SYS(S_INOTIFY_INIT1, flags, 0, 0)); }
+int inotify_init1(int flags) {
+#ifdef RT_CELLS
+    int fd = (int)sysret(SYS(S_INOTIFY_INIT1, flags, 0, 0));
+    if (fd >= 0) rt_cell_fd_mark(fd);
+    return fd;
+#else
+    return (int)sysret(SYS(S_INOTIFY_INIT1, flags, 0, 0));
+#endif
+}
 int inotify_add_watch(int fd, const char* path, uint32_t mask) {
     return (int)sysret(SYS(S_INOTIFY_ADD_WATCH, fd, path, mask));
 }
@@ -6346,9 +7106,15 @@ int posix_memalign(void** memptr, size_t align, size_t size) {
     if (pad > ~(size_t)0 - 24 - 4095 || size > ~(size_t)0 - pad - 24 - 4095) return 12;
     size_t total = (size + pad + 24 + 4095) & ~(size_t)4095;
     if (total < size) return 12;
+#ifdef RT_CELLS
+    void* pm = rt_mmap_keyed(total);
+    if (!pm) return 12;
+    size_t* base = (size_t*)pm;
+#else
     i64 r = sys6(S_MMAP, 0, (i64)total, 3, 0x22, -1, 0);   /* PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS */
     if (r < 0 && r > -4096) return 12;
     size_t* base = (size_t*)r;
+#endif
     base[0] = total;
     uintptr_t p = ((uintptr_t)base + 24 + align - 1) & ~(align - 1);
     ((size_t**)p)[-2] = base;
@@ -6490,11 +7256,25 @@ long sysconf(int name) {
 
 /* ---- IPC / Net / Event */
 
-int socket(int domain, int ty, int proto) { return (int)sysret(SYS(S_SOCKET, domain, ty, proto)); }
+int socket(int domain, int ty, int proto) {
+#ifdef RT_CELLS
+    int fd = (int)sysret(SYS(S_SOCKET, domain, ty, proto));
+    if (fd >= 0) rt_cell_fd_mark(fd);
+    return fd;
+#else
+    return (int)sysret(SYS(S_SOCKET, domain, ty, proto));
+#endif
+}
 int bind(int fd, const void* sa, unsigned len) { return (int)sysret(SYS(S_BIND, fd, sa, len)); }
 int listen(int fd, int backlog) { return (int)sysret(SYS(S_LISTEN, fd, backlog, 0)); }
 int accept4(int fd, void* sa, unsigned* len, int flags) {
+#ifdef RT_CELLS
+    int c = (int)sysret(SYS4(S_ACCEPT4, fd, sa, len, flags));
+    if (c >= 0) rt_cell_fd_mark(c);
+    return c;
+#else
     return (int)sysret(SYS4(S_ACCEPT4, fd, sa, len, flags));
+#endif
 }
 int connect(int fd, const void* sa, unsigned len) { return (int)sysret(SYS(S_CONNECT, fd, sa, len)); }
 int setsockopt(int fd, int level, int name, const void* val, unsigned len) {
@@ -6513,12 +7293,28 @@ i64 recvfrom(int fd, void* buf, size_t n, int flags, void* sa, unsigned* salen) 
 }
 i64 recv(int fd, void* buf, size_t n, int flags) { return recvfrom(fd, buf, n, flags, 0, 0); }
 int poll(void* fds, unsigned long nfds, int timeout) { return (int)sysret(SYS(S_POLL, fds, nfds, timeout)); }
-int epoll_create1(int flags) { return (int)sysret(SYS(S_EPOLL_CREATE1, flags, 0, 0)); }
+int epoll_create1(int flags) {
+#ifdef RT_CELLS
+    int fd = (int)sysret(SYS(S_EPOLL_CREATE1, flags, 0, 0));
+    if (fd >= 0) rt_cell_fd_mark(fd);
+    return fd;
+#else
+    return (int)sysret(SYS(S_EPOLL_CREATE1, flags, 0, 0));
+#endif
+}
 int epoll_ctl(int epfd, int op, int fd, void* ev) { return (int)sysret(SYS4(S_EPOLL_CTL, epfd, op, fd, ev)); }
 int epoll_wait(int epfd, void* evs, int maxev, int timeout) {
     return (int)sysret(SYS4(S_EPOLL_WAIT, epfd, evs, maxev, timeout));
 }
-int eventfd(unsigned initval, int flags) { return (int)sysret(SYS(S_EVENTFD2, initval, flags, 0)); }
+int eventfd(unsigned initval, int flags) {
+#ifdef RT_CELLS
+    int fd = (int)sysret(SYS(S_EVENTFD2, initval, flags, 0));
+    if (fd >= 0) rt_cell_fd_mark(fd);
+    return fd;
+#else
+    return (int)sysret(SYS(S_EVENTFD2, initval, flags, 0));
+#endif
+}
 int eventfd_read(int fd, uint64_t* value) {
     i64 r = sysret(SYS(S_READ, fd, value, 8));
     return r == 8 ? 0 : -1;
@@ -6549,7 +7345,15 @@ void cfmakeraw(void* tp) {
     ((uint8_t*)tp)[17 + 6] = 1;           /* VMIN = 1 */
     ((uint8_t*)tp)[17 + 5] = 0;           /* VTIME = 0 */
 }
-int posix_openpt(int flags) { return (int)sysret(SYS(S_OPEN, "/dev/ptmx", flags, 0)); }
+int posix_openpt(int flags) {
+#ifdef RT_CELLS
+    int fd = (int)sysret(SYS(S_OPEN, "/dev/ptmx", flags, 0));
+    if (fd >= 0) rt_cell_fd_mark(fd);
+    return fd;
+#else
+    return (int)sysret(SYS(S_OPEN, "/dev/ptmx", flags, 0));
+#endif
+}
 int grantpt(int fd) { (void)fd; return 0; }
 int unlockpt(int fd) {
     int unlock = 0;
@@ -6676,8 +7480,18 @@ static struct u_passwd* rt_pw_scan(int by_uid, uint32_t uid, const char* name) {
     return 0;
 }
 
-void* getpwuid(uint32_t uid) { return rt_pw_scan(1, uid, 0); }
-void* getpwnam(const char* name) { return name ? rt_pw_scan(0, 0, name) : 0; }
+void* getpwuid(uint32_t uid) {
+#ifdef RT_CELLS
+    rt_cell_refuse_worker("the user database in a worker Cell (its parse state belongs to Cell 0)", "runtime");
+#endif
+    return rt_pw_scan(1, uid, 0);
+}
+void* getpwnam(const char* name) {
+#ifdef RT_CELLS
+    rt_cell_refuse_worker("the user database in a worker Cell (its parse state belongs to Cell 0)", "runtime");
+#endif
+    return name ? rt_pw_scan(0, 0, name) : 0;
+}
 
 static int rt_pw_fd = -1;
 static char rt_pw_ebuf[4096];
@@ -6685,15 +7499,24 @@ static i64 rt_pw_epos, rt_pw_elen;
 static int rt_pw_fb_idx;
 
 void endpwent(void) {
+#ifdef RT_CELLS
+    rt_cell_refuse_worker("the user database in a worker Cell (its parse state belongs to Cell 0)", "runtime");
+#endif
     if (rt_pw_fd >= 0) { SYS(S_CLOSE, rt_pw_fd, 0, 0); rt_pw_fd = -1; }
     rt_pw_epos = rt_pw_elen = 0;
     rt_pw_fb_idx = 0;
 }
 void setpwent(void) {
+#ifdef RT_CELLS
+    rt_cell_refuse_worker("the user database in a worker Cell (its parse state belongs to Cell 0)", "runtime");
+#endif
     endpwent();
     rt_pw_fd = (int)SYS(S_OPEN, "/etc/passwd", 0x80000, 0);
 }
 void* getpwent(void) {
+#ifdef RT_CELLS
+    rt_cell_refuse_worker("the user database in a worker Cell (its parse state belongs to Cell 0)", "runtime");
+#endif
     if (rt_pw_fd < 0) {
         if (rt_pw_fb_idx == 0) {
             rt_pw_fd = (int)SYS(S_OPEN, "/etc/passwd", 0x80000, 0);
@@ -7316,3 +8139,12 @@ int getaddrinfo(const char* node, const char* service, const void* hints_p, void
     *res_out = head;
     return 0;
 }
+
+#ifdef RT_CELLS
+#include "cell_ring.inc"
+#include "cell_worker.inc"
+
+/* Native fixtures use these unlinked-unless-referenced probes to exercise SEGV_PKUERR. */
+int64_t lxllib_cell_test_address(void* p) { return (int64_t)(uintptr_t)p; }
+void lxllib_cell_test_poke(int64_t addr) { *(volatile unsigned char*)(uintptr_t)addr = 0; }
+#endif

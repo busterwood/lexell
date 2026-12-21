@@ -1,9 +1,11 @@
 # Concurrent code: tasks, timers, sockets, C calls, `par.map`
 
-Lexell runs Lexell code on one thread. Tasks are coroutines that switch where
+By default, Lexell runs Lexell code on one thread. Tasks are coroutines that switch where
 they wait, a pool of helper threads runs blocking C calls, and `par.map`
 spreads a pure closure over more cores. For several cores in a server, use
-several processes. [idioms.md](idioms.md) sections 9 and 10 show the first
+several processes. On native Linux x86-64, [experimental Cells](cells.md)
+offer a second option: separate worker heaps in one process, communicating
+through typed channels. [idioms.md](idioms.md) sections 9 and 10 show the first
 patterns; this page covers what they leave out. The rules are
 [SPEC.md](../../SPEC.md) 16 and 12, the reasons
 [design/concurrency.md](../../design/concurrency.md) and

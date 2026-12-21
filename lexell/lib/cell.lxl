@@ -1,0 +1,341 @@
+// cell: native Cells, several reactors in one process (design/cells.md).
+//
+// A Cell is an OS thread with its own private heap and runtime state. This module is the safe
+// face of the runtime's C bridge: the externs and the raw handle pointer stay private, a Handle
+// owns its Cell, and a Cell's outcome is a typed value (Result or CellFault).
+//
+// A worker runs one value-producing function: f(arg) is boxed into a private Job[A, R], the
+// runtime copies the box into the new Cell (and frees the caller's box on success), and the
+// result comes back boxed in a private Pkg[R]. f must be a syntactically named function
+// (design/cells.md 10.3), not a closure or a function value; A must be plain or an inline
+// cell.Tx[T]/cell.Rx[T] with plain T, and R must be plain (the structural checks in sema).
+//
+//     let h = cell.spawn(double, 21).unwrap()
+//     match h.join() {
+//         Ok(v) { println(v) }
+//         Err(f) { println(f.toStr()) }
+//     }
+//
+// Cells talk over typed integer SPSC rings: cell.channel[T](cap) gives a Pipe with one Tx[T] and
+// one Rx[T], each owned and closed when dropped. send parks while the ring is full, recv parks
+// while it is empty; dropping the Tx ends the stream as Closed, and dropping the Rx makes sends
+// fail with SendError.Closed(v) (v is returned). T is a plain copy type of at most 64 bytes.
+//
+//     let cell.Pipe{tx: ptx, rx: prx} = cell.channel[Msg](64)
+//     let h = cell.spawn(serve, prx).unwrap()
+//     var tx = ptx
+//     tx.send(Msg{...}).unwrap()
+//     ...
+//     let n = h.join().unwrap()
+//
+// spawn starts the Cell and returns an owned Handle. join consumes the Handle, waits for the
+// Cell to end and gives its result or fault; the Cell's slot is freed before join returns.
+// Dropping a Handle without joining cancels the Cell and waits for it to end, discarding its
+// result (and printing an unjoined fault on stderr). Cell 0 is main; cell.id() is 0 there.
+
+import "hash"
+
+// The runtime's C ABI (design/cells.md 11 and 15). Private: callers use spawn, join, id,
+// isolation and pinSelf below.
+extern "c" fn cellSpawn(run: extern fn(ptr): ptr, job: ptr, side: int, jobSize: int, resultSize: int): ptr as "lxllib_cell_spawn"
+extern "c" fn cellJoin(h: ptr): ptr as "lxllib_cell_join"
+extern "c" fn cellStatus(h: ptr): int as "lxllib_cell_status"
+extern "c" fn cellDetail(h: ptr): int as "lxllib_cell_detail"
+extern "c" fn cellDrop(h: ptr) as "lxllib_cell_drop"
+extern "c" fn cellId(): int as "lxllib_cell_id"
+extern "c" fn cellIsolation(): int as "lxllib_cell_isolation"
+extern "c" fn cellPin(cpu: int): int as "lxllib_cell_pin"
+extern "c" fn cellMessage(h: ptr): str as "lxllib_cell_message"
+extern "c" fn cellWhere(h: ptr): str as "lxllib_cell_where"
+extern "c" fn cellAddress(h: ptr): int as "lxllib_cell_address"
+
+extern "c" fn ringCreate(cap: int): ptr as "lxllib_ring_create"
+extern "c" fn ringPut(r: ptr, box: ptr, wait: int, size: int): int as "lxllib_ring_put"
+extern "c" fn ringGet(r: ptr, wait: int): ptr as "lxllib_ring_get"
+extern "c" fn ringStatus(): int as "lxllib_ring_status"
+extern "c" fn ringClose(r: ptr, tx: int) as "lxllib_ring_close"
+
+// Why a Cell could not be started, or a Cell operation failed.
+// Spawn: lxllib_cell_spawn returned NULL (the process could not start another Cell).
+// TooMany(n): the runtime's Cell limit n was reached.
+// NoMemory: the runtime could not allocate the Cell's state.
+// System(n): a system call failed with errno n (e.g. pinSelf).
+pub type CellError = value closed {
+    Spawn
+    TooMany(int)
+    NoMemory
+    System(int)
+}
+
+pub fn (e: &CellError) toStr(): str {
+    return match e {
+        CellError.Spawn { "could not start a cell" }
+        CellError.TooMany(n) { "too many cells (limit " + intToStr(n) + ")" }
+        CellError.NoMemory { "out of memory" }
+        CellError.System(n) { "system error " + intToStr(n) }
+    }
+}
+
+// How a Cell ended when it did not return a value normally.
+// MemoryViolation: a key fault or a fault at an unmapped address; pkey is -1 when it was not a
+// protection-key fault.
+// Panicked: a trap or panic; code is the program's exit code (10 overflow, 3 conversion,
+// 2 memory, 12 panic, ...), msg and where are the runtime's message and source location.
+// StackOverflow: the Cell's stack guard page was hit.
+// Deadlock: every task of the Cell was parked with nothing to wake it; where is that wait.
+// Exited: the Cell called exit(code), contained to that Cell.
+pub type CellFault = closed {
+    MemoryViolation { addr: int; pkey: int }
+    Panicked { code: int; msg: str; where: str }
+    StackOverflow
+    Deadlock { where: str }
+    Exited(int)
+}
+
+pub fn (f: &CellFault) toStr(): str {
+    return match f {
+        CellFault.MemoryViolation(addr, pkey) {
+            "memory violation at address " + intToStr(addr) + " (protection key " + intToStr(pkey) + ")"
+        }
+        CellFault.Panicked(code, msg, where) {
+            "panic (code " + intToStr(code) + "): " + msg + " at " + where
+        }
+        CellFault.StackOverflow { "stack overflow" }
+        CellFault.Deadlock(where) { "deadlock at " + where }
+        CellFault.Exited(code) { "exited with code " + intToStr(code) }
+    }
+}
+
+// A Cell's isolation fence (design/cells.md 7.1): the number of protection keys the process
+// allocated, or NoKeys when the CPU, kernel or LXL_CELL_KEYS=0 leaves none.
+pub type Isolation = value closed { Keys(int); NoKeys }
+
+pub fn (i: &Isolation) toStr(): str {
+    return match i {
+        Isolation.Keys(n) { "keys " + intToStr(n) }
+        Isolation.NoKeys { "no keys" }
+    }
+}
+
+// The error of a send: the ring was full (Full(v)), closed at either end (Closed(v)), the
+// sending task was cancelled (Cancelled(v)) or its deadline passed (Timeout(v)). The value
+// that could not be sent is returned in every case.
+pub type SendError[T] = closed {
+    Closed(T)
+    Full(T)
+    Cancelled(T)
+    Timeout(T)
+}
+
+// The error of a receive: the sender closed or dropped its Tx (Closed), the sender's Cell
+// faulted (PeerFaulted), this task was cancelled (Cancelled), or its deadline passed (Timeout).
+pub type RecvError = value closed {
+    Closed
+    PeerFaulted
+    Cancelled
+    Timeout
+}
+
+pub fn (e: &RecvError) toStr(): str {
+    return match e {
+        RecvError.Closed { "channel closed" }
+        RecvError.PeerFaulted { "peer cell faulted" }
+        RecvError.Cancelled { "cancelled" }
+        RecvError.Timeout { "timeout" }
+    }
+}
+
+// One side of a channel (design/cells.md 8.5). Both are owned handles: moving one into a
+// message or into spawn's argument transfers it to the receiving Cell. Dropping a Tx closes
+// the sending side; dropping an Rx closes the receiving side. The field is private.
+pub type Tx[T] = value record { r: ptr }
+pub type Rx[T] = value record { r: ptr }
+
+// A channel's two ends, one of each (as task.Handoff).
+pub type Pipe[T] = record {
+    pub tx: Tx[T]
+    pub rx: Rx[T]
+}
+
+// What a spawned Cell runs (a private box until the runtime copies it into the Cell), and the
+// box of a result.
+type Job[A, R] = record { f: fn(A): R; arg: A }
+type Pkg[R] = record { v: R }
+
+fn run[A, R](p: ptr): ptr {
+    let j: Job[A, R] = fromPtr(p)
+    let Job{f: f, arg: a} = move(j)
+    return intoPtr(Pkg[R]{v: f(a)})
+}
+
+// The handle of a spawned Cell, owned by its holder (the field is private). join consumes it;
+// dropping it cancels the Cell and waits for its end.
+pub type Handle[R] = record { c: ptr }
+
+// The status codes lxllib_cell_status returns; join maps them to CellFault.
+const STATUS_OK = 0
+const STATUS_PANIC = 1
+const STATUS_MEMORY = 2
+const STATUS_STACK = 3
+const STATUS_DEADLOCK = 4
+const STATUS_EXIT = 5
+
+// The status codes the ring calls return; send, recv and trySend map them to SendError and
+// RecvError.
+const RING_OK = 0
+const RING_FULL_EMPTY = 1
+const RING_CLOSED = 2
+const RING_PEER_FAULT = 3
+const RING_CANCELLED = 4
+const RING_TIMEOUT = 5
+
+fn newFault(c: ptr, st: int): CellFault {
+    if st == STATUS_PANIC {
+        return CellFault.Panicked{code: cellDetail(c), msg: cellMessage(c), where: cellWhere(c)}
+    }
+    if st == STATUS_MEMORY {
+        return CellFault.MemoryViolation{addr: cellAddress(c), pkey: cellDetail(c)}
+    }
+    if st == STATUS_STACK { return CellFault.StackOverflow }
+    if st == STATUS_DEADLOCK { return CellFault.Deadlock{where: cellWhere(c)} }
+    if st == STATUS_EXIT { return CellFault.Exited(cellDetail(c)) }
+    // The runtime contract defines only 0..5; keep an unexpected status a typed fault rather
+    // than leaking the raw pointer or stopping the program.
+    return CellFault.Panicked{code: st, msg: "unknown cell fault status " + intToStr(st), where: cellWhere(c)}
+}
+
+// Starts f(arg) in a new Cell. f must be a syntactically named function (not a closure or a
+// function value; design/cells.md 10.3), and A must be plain or an inline cell.Tx[T] or
+// cell.Rx[T] with plain T, and R plain. Fails with CellError.Spawn when the runtime returns
+// NULL; the boxed job (and its arg) is then reclaimed and dropped here, because the runtime
+// frees the transferred box only on success. w: the call site, for diagnostics.
+pub fn spawn[A, R](f: fn(A): R, arg: A, w: Where): Result[Handle[R], CellError] {
+    hash.keyReady()
+    let j = intoPtr(Job[A, R]{f: f, arg: arg})
+    let c = cellSpawn(run[A, R], j, cellSide[A](), cellSize[Job[A, R]](), cellSize[Pkg[R]]())
+    if isNull(c) {
+        let back: Job[A, R] = fromPtr(j)
+        return Err(CellError.Spawn)
+    }
+    return Ok(Handle[R]{c: c})
+}
+
+// Waits for the Cell to end and gives its result, or its fault. Consumes the handle; the
+// runtime handle is freed once, after its status and fault text have been read, and the
+// result's box is taken over here as Pkg[R] as well.
+pub fn (var h: Handle[R]) join(w: Where): Result[R, CellFault] {
+    let c = replace(mut &h.c, nullPtr())
+    if isNull(c) { panic("cell.Handle.join: empty handle at " + w.toStr()) }
+    let p = cellJoin(c)
+    let st = cellStatus(c)
+    if st == STATUS_OK {
+        cellDrop(c)
+        let pkg: Pkg[R] = fromPtr(p)
+        let Pkg{v: v} = move(pkg)
+        return Ok(v)
+    }
+    let f = newFault(c, st)
+    cellDrop(c)
+    return Err(f)
+}
+
+// Dropping an unjoined Handle cancels the Cell and waits for its end. A joined handle is
+// already empty, so this frees nothing twice.
+pub fn (h: mut &Handle[R]) drop() {
+    if !isNull(h.c) {
+        let c = replace(mut &h.c, nullPtr())
+        cellDrop(c)
+    }
+}
+
+// Creates a channel with room for cap messages (the runtime rounds cap up to a power of two,
+// at least 2). Stops the program when the runtime cannot create the ring.
+pub fn channel[T](cap: int): Pipe[T] {
+    let r = ringCreate(cap)
+    if isNull(r) { panic("cell.channel: cannot create a channel of capacity " + intToStr(cap)) }
+    return Pipe[T]{tx: Tx[T]{r: r}, rx: Rx[T]{r: r}}
+}
+
+fn ringSend[T](r: ptr, v: T, wait: int): Result[Unit, SendError[T]] {
+    let box = intoPtr(Pkg[T]{v: v})
+    let st = ringPut(r, box, wait, cellSize[Pkg[T]]())
+    if st == RING_OK { return Ok(Unit{}) }
+    // The runtime consumes the box only on success.
+    let back: Pkg[T] = fromPtr(box)
+    let Pkg{v: x} = move(back)
+    if st == RING_FULL_EMPTY { return Err(SendError.Full(x)) }
+    if st == RING_CANCELLED { return Err(SendError.Cancelled(x)) }
+    if st == RING_TIMEOUT { return Err(SendError.Timeout(x)) }
+    return Err(SendError.Closed(x))
+}
+
+fn ringRecvError(st: int): RecvError {
+    if st == RING_PEER_FAULT { return RecvError.PeerFaulted }
+    if st == RING_CANCELLED { return RecvError.Cancelled }
+    if st == RING_TIMEOUT { return RecvError.Timeout }
+    return RecvError.Closed
+}
+
+// Sends v, parking this task while the ring is full (the Cell's other tasks keep running).
+// w: the call site, for diagnostics.
+pub fn (t: mut &Tx[T]) send(v: T, w: Where): Result[Unit, SendError[T]] {
+    return ringSend[T](t.r, v, 1)
+}
+
+// Sends v if there is room, else Full(v) at once (never parks).
+pub fn (t: mut &Tx[T]) trySend(v: T): Result[Unit, SendError[T]] {
+    return ringSend[T](t.r, v, 0)
+}
+
+// Receives a message, parking this task while the ring is empty. Closed when the sender
+// dropped its Tx and every queued message has been read.
+pub fn (r: mut &Rx[T]) recv(w: Where): Result[T, RecvError] {
+    let p = ringGet(r.r, 1)
+    if isNull(p) { return Err(ringRecvError(ringStatus())) }
+    let pkg: Pkg[T] = fromPtr(p)
+    let Pkg{v: v} = move(pkg)
+    return Ok(v)
+}
+
+// Receives a message if one is queued: Ok(None) when the ring is empty (never parks).
+pub fn (r: mut &Rx[T]) tryRecv(): Result[Option[T], RecvError] {
+    let p = ringGet(r.r, 0)
+    if isNull(p) {
+        let st = ringStatus()
+        if st == RING_FULL_EMPTY { return Ok(None) }
+        return Err(ringRecvError(st))
+    }
+    let pkg: Pkg[T] = fromPtr(p)
+    let Pkg{v: v} = move(pkg)
+    return Ok(Some(v))
+}
+
+// Dropping a Tx closes its side: a receiver drains what is queued, then sees Closed.
+pub fn (t: mut &Tx[T]) drop() {
+    let r = replace(mut &t.r, nullPtr())
+    if !isNull(r) { ringClose(r, 1) }
+}
+
+// Dropping an Rx closes its side: a sender's next send fails with SendError.Closed(v).
+pub fn (r: mut &Rx[T]) drop() {
+    let rp = replace(mut &r.r, nullPtr())
+    if !isNull(rp) { ringClose(rp, 0) }
+}
+
+// This Cell's number: 0 for main (Cell 0), 1.. for workers.
+pub fn id(): int { return cellId() }
+
+// What isolation this process has: Keys(n) with n protection keys, or NoKeys.
+pub fn isolation(): Isolation {
+    let n = cellIsolation()
+    if n <= 0 { return Isolation.NoKeys }
+    return Isolation.Keys(n)
+}
+
+// Pins this Cell's thread to CPU cpu (sched_setaffinity). Err(CellError.System(errno)) when
+// the system call fails (the runtime returns a positive errno).
+pub fn pinSelf(cpu: int): Result[Unit, CellError] {
+    let r = cellPin(cpu)
+    if r != 0 { return Err(CellError.System(r)) }
+    return Ok(Unit{})
+}

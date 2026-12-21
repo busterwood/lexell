@@ -109,6 +109,11 @@ pub const H_DYNREF = 19    // build &I / mut &I from concrete pointer x of type 
 pub const H_DYNSPILL = 20  // spill slot init for generic shared &T -> &I: x if isRefByVal(t) else (C(t)){0}
 pub const H_BOXCLO = 21    // build escaping closure box fn(...) from lifted closure f and capture args
 pub const H_BOXFN = 22     // coerce plain fn(...) value x of type t to box fn(...) (zero-alloc)
+// H_CELLSIDE: the constant spawn A kind (plain=0, Rx=1, Tx=2) of type t, decided per instance.
+// H_CELLSIZE: the exact native byte size of the heap body of boxed type t, emitted as sizeof
+// of its C struct so the IR layout decides it. x/r carry the call line and module for diagnostics.
+pub const H_CELLSIDE = 23
+pub const H_CELLSIZE = 24
 
 pub type Hole = value record {
     pub k: int
@@ -4088,13 +4093,23 @@ fn (c: mut &Checker) staticValue(st: St, e: int, exp: int): Val {
             c.pg.unify(ft, et, mut &bind, &tps)
         }
         if len(bind) / 2 < len(tps) {
+            if c.pg.cellFnKind(di) == 1 {
+                c.err(line, "cell.spawn: it must be called directly with a named function, or written with its " +
+                    "type arguments (cell.spawn[A, R]), not used as a bare function value")
+            }
             c.err(line, "cannot infer the type arguments of " + fname + "; write " + fname + "[...]")
         }
         var targs: []int = []
         for tp in tps { append(mut &targs, bindGet(&bind, tp)) }
-        c.pg.checkTargs(&targs, &tps, c.cx.mod, line)
+        let cellKind = c.pg.cellFnKind(di)
+        if cellKind > 0 {
+            let _ = c.pg.cellCheckTargs(di, &targs, c.cx.mod, line, true)
+        } else {
+            c.pg.checkTargs(&targs, &tps, c.cx.mod, line)
+        }
         var h = mkHole(H_FN, c.tuple(&targs), "")
         h.f = di
+        if cellKind > 0 { h.x = line; h.r = c.cx.mod }
         return rv(c.hole(h), c.pg.subst(ft, &bind))
     }
     c.err(line, c.declName(st) + " is a type, not a value")
@@ -6482,6 +6497,7 @@ fn (c: &Checker) checkDetFn(fi: int, line: int) {
 
 fn (c: mut &Checker) call(sig: &Sig, hasRecv: bool, recv: Val, args: &[]Arg, line: int, exp: int, o: &CallOpts): Val {
     if sig.kind == SK_FN || sig.kind == SK_EXTERN { c.checkDetFn(sig.fd, line) }
+    let cellFn = sig.kind == SK_FN && sig.fd >= 0 && c.pg.cellFnKind(sig.fd) > 0
     let tps = copyInts(&sig.tps)
     var bind = copyInts(&sig.bind)
     if o.targs >= 0 {
@@ -6498,7 +6514,17 @@ fn (c: mut &Checker) call(sig: &Sig, hasRecv: bool, recv: Val, args: &[]Arg, lin
             append(mut &given, t)
             bindSet(mut &bind, own[i], t)
         }
-        for i in 0..len(given) { c.pg.checkBorrowTarg(given[i], own[i], c.cx.mod, line) }
+        if cellFn {
+            var allb = true
+            var cellTa: []int = []
+            for tp in sig.tps {
+                let bt = bindGet(&bind, tp)
+                if bt < 0 { allb = false } else { append(mut &cellTa, bt) }
+            }
+            if allb { let _ = c.pg.cellCheckTargs(sig.fd, &cellTa, c.cx.mod, line, true) }
+        } else {
+            for i in 0..len(given) { c.pg.checkBorrowTarg(given[i], own[i], c.cx.mod, line) }
+        }
     }
     if exp >= 0 && exp != sema.T_VOID && c.pg.tk(sig.ret) != sema.TK_REF && c.hasTpIn(sig.ret, &tps) {
         var trial = copyInts(&bind)
@@ -6739,7 +6765,11 @@ fn (c: mut &Checker) call(sig: &Sig, hasRecv: bool, recv: Val, args: &[]Arg, lin
         c.err(line, "cannot infer the type argument " + missing + " of " + sig.label +
             "; give it explicitly or declare the result type")
     }
-    if len(sig.tps) > 0 && distinct(&sig.tps) {
+    if cellFn {
+        var cellTa: []int = []
+        for tp in sig.tps { append(mut &cellTa, bindGet(&bind, tp)) }
+        let _ = c.pg.cellCheckTargs(sig.fd, &cellTa, c.cx.mod, line, true)
+    } else if len(sig.tps) > 0 && distinct(&sig.tps) {
         var ta: []int = []
         for tp in sig.tps { append(mut &ta, bindGet(&bind, tp)) }
         c.pg.checkTargs(&ta, &sig.tps, c.cx.mod, line)
@@ -6796,6 +6826,7 @@ fn (c: mut &Checker) call(sig: &Sig, hasRecv: bool, recv: Val, args: &[]Arg, lin
         for tp in sig.tps { append(mut &ta, bindGet(&bind, tp)) }
         var h = mkHole(H_FN, c.tuple(&ta), "")
         h.f = sig.fd
+        if cellFn { h.x = line; h.r = c.cx.mod }
         text = c.x.callx(c.hole(h), cs)
     } else if sig.kind == SK_IMETH {
         var ras: []int = []
@@ -7131,6 +7162,53 @@ fn (c: mut &Checker) implicitWhere(sig: &Sig, hasRecv: bool, args: mut &[]Arg, l
     append(args, Arg{isVal: true, n: -1, v: rv(c.build(pt, -1, &[c.W(line)]), pt)})
 }
 
+// The trusted library-only builtins in lib/cell (design/cells.md 9, 10): cellSide[T]()
+// returns the spawn A kind plain=0, Rx=1, Tx=2; cellSize[T]() returns the exact native byte
+// size of the heap body of a boxed record or closed type (the layout intoPtr allocates).
+// 1 for cellSide, 2 for cellSize, 0 otherwise.
+fn (c: mut &Checker) cellBuiltinName(f: int): int {
+    if !c.pg.isCellModule(c.cx.mod) { return 0 }
+    var nm = ""
+    if c.kind(f) == sx.N_NAME { nm = c.nd(f).s.clone() }
+    else if c.kind(f) == sx.N_INDEX && c.kind(c.nd(f).a) == sx.N_NAME {
+        nm = c.nd(c.nd(f).a).s.clone()
+    } else { return 0 }
+    if nm != "cellSide" && nm != "cellSize" { return 0 }
+    if c.pg.lookup(c.cx.mod, &nm).k >= 0 { return 0 }
+    if c.lookupVar(&nm, true) >= 0 { return 0 }
+    return if nm == "cellSide" { 1 } else { 2 }
+}
+
+fn (c: mut &Checker) cellBuiltinCall(k: int, e: int, f: int, line: int): Val {
+    let nm = if k == 1 { "cellSide" } else { "cellSize" }
+    if c.count(c.nd(e).b) != 0 { c.err(line, nm + "[T]() takes no arguments") }
+    if c.kind(f) != sx.N_INDEX || c.count(c.nd(f).b) != 1 {
+        c.err(line, nm + " needs one type argument: " + nm + "[T]()")
+    }
+    let t = c.resolve(c.texpr(c.item(c.nd(f).b, 0)), sema.P_TARG, line)
+    if k == 1 {
+        if c.pg.hasTp(t, &[]) || c.pg.hasSelf(t) {
+            var h = mkHole(H_CELLSIDE, t, "")
+            h.x = line
+            h.r = c.cx.mod
+            return rv(c.hole(h), sema.T_INT)
+        }
+        let why = c.pg.cellSideCheckWhy(t)
+        if len(why) > 0 {
+            c.err(line, "cellSide: T must be plain or inline cell.Tx[T] or cell.Rx[T] with plain T, not " +
+                c.tstr(t) + " (" + why + ")")
+        }
+        return rv(c.lit(c.pg.cellSideValue(t)), sema.T_INT)
+    }
+    if c.pg.tk(t) != sema.TK_INST || c.pg.types[c.pg.ta(t)].value {
+        c.err(line, "cellSize: T must be a boxed record or closed type, not " + c.tstr(t))
+    }
+    var h = mkHole(H_CELLSIZE, t, "")
+    h.x = line
+    h.r = c.cx.mod
+    return rv(c.hole(h), sema.T_INT)
+}
+
 fn (c: mut &Checker) callArgs(e: int): []Arg {
     var out: []Arg = []
     let l = c.nd(e).b
@@ -7142,6 +7220,8 @@ fn (c: mut &Checker) xCall(e: int, exp: int): Val {
     let n = c.node(e)
     var f = n.a
     var args = c.callArgs(e)
+    let cellBuiltin = c.cellBuiltinName(f)
+    if cellBuiltin > 0 { return c.cellBuiltinCall(cellBuiltin, e, f, n.line) }
     if c.kind(f) == sx.N_NAME && c.lookupVar(&(c.node(f).s), true) < 0 {
         let fname = c.nd(f).s.clone()
         if c.isBuiltinHere(&fname) {

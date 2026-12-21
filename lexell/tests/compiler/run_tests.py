@@ -12,8 +12,9 @@ for a newer CPU); one whose `// needs:` library is missing passes. They are buil
 through tools/cbuild.py (lxlc --emit-c-json, extra flags, cached gcc).
 
 cells() covers Linux x64 native --cells: tests/run/native_inline_alloc with LXL_CHECK on/off,
-the gs:[RT_CTX_SELF] encoding, and serial par.map (no worker threads, LXL_PAR ignored)."""
-import importlib.util, os, subprocess, sys, tempfile
+the gs:[RT_CTX_SELF] encoding, serial par.map (no worker threads, LXL_PAR ignored),
+tests/compiler/cells/*.lxl fixtures, native --cells restrictions and LXL_RCSTAT refusal."""
+import glob, importlib.util, os, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, '..', '..', 'tools'))
@@ -304,8 +305,11 @@ def cells():
         return None
     with tempfile.TemporaryDirectory(prefix='lxlcell_') as tmp:
         def build(src, name, *flags):
-            return cbuild.build_lxl(src, os.path.join(tmp, name), extra_args=flags, lxlc=cbuild.LXLC,
-                                    cwd=tmp, timeout=90, backend='native')
+            try:
+                return cbuild.build_lxl(src, os.path.join(tmp, name), extra_args=flags, lxlc=cbuild.LXLC,
+                                        cwd=tmp, timeout=90, backend='native')
+            except subprocess.TimeoutExpired:
+                return 1, '', 'compile timeout'
         def run(name, check):
             return subprocess.run([os.path.join(tmp, name)], capture_output=True, text=True, timeout=30,
                                   env=dict(os.environ, LXL_CHECK=check, LXL_PAR='4'))
@@ -348,6 +352,102 @@ fn main() {
                     return [f"par cells LXL_CHECK={check}: exit {r.returncode}, stdout {r.stdout!r} (want {want!r}): {r.stderr.strip()[:200]}"]
                 if not serial and (r.returncode != 0 or not r.stdout.startswith('85344 ') or r.stdout == want):
                     return [f"par baseline with LXL_PAR=4 did not run in parallel: exit {r.returncode}, stdout {r.stdout!r}"]
+
+        fails = []
+        # tests/compiler/cells/*.lxl: // error: must be rejected by the default native
+        # compile; otherwise inferred cell mode (no flag) with and without -O runs,
+        # under LXL_CHECK=0, LXL_CHECK=1 and the keys/io_uring-off fallback.
+        cdir = os.path.join(HERE, 'cells')
+        fixtures = sorted(glob.glob(os.path.join(cdir, '*.lxl'))) if os.path.isdir(cdir) else []
+        for path in fixtures:
+            rel = os.path.relpath(path, HERE)
+            d = runner.parse_directives(path)
+            stem = os.path.splitext(os.path.basename(path))[0]
+            with tempfile.TemporaryDirectory(prefix='lxlcellfix_', dir=tmp) as ftmp:
+                if d['error']:
+                    rc, out, err = build(path, os.path.relpath(os.path.join(ftmp, 'p'), tmp))
+                    msg = (out or '') + (err or '')
+                    if rc == 0:
+                        fails.append(f"{rel}: compiled, but an error was expected")
+                    elif err.strip() == 'compile timeout' and not out:
+                        fails.append(f"{rel}: compile timeout")
+                    else:
+                        low = msg.lower()
+                        for want in d['error']:
+                            alts = [w.strip().lower() for w in want.split('|')]
+                            if not any(w in low for w in alts):
+                                fails.append(f"{rel}: message lacks {want!r}; got: {msg.strip()[:200]}")
+                    continue
+                want = ''.join(l + '\n' for l in d['expect'])
+                werr = ''.join(l + '\n' for l in d['stderr'])
+                timeout = d['timeout'] or 10
+                for tag, flags in (('', ()), ('-O', ('-O',))):
+                    fname = 'p_O' if flags else 'p'
+                    rc, out, err = build(path, os.path.relpath(os.path.join(ftmp, fname), tmp), *flags)
+                    if rc:
+                        fails.append(f"{rel} {tag or 'default'}: build failed: {(out + err).strip()[:300]}")
+                        continue
+                    exe = os.path.join(ftmp, fname)
+                    for env_name, extra in (
+                        ('LXL_CHECK=0', {'LXL_CHECK': '0'}),
+                        ('LXL_CHECK=1', {'LXL_CHECK': '1'}),
+                        ('LXL_CHECK=1 LXL_CELL_KEYS=0 LXL_URING=0',
+                         {'LXL_CHECK': '1', 'LXL_CELL_KEYS': '0', 'LXL_URING': '0'}),
+                    ):
+                        try:
+                            r = subprocess.run([exe], capture_output=True, text=True, errors='replace',
+                                               timeout=timeout, cwd=ftmp, env=dict(os.environ, **extra))
+                        except subprocess.TimeoutExpired:
+                            fails.append(f"{rel} {tag or 'default'} {env_name}: run timeout after {timeout}s")
+                            continue
+                        bad = None
+                        if r.stdout != want:
+                            bad = f"stdout {r.stdout!r} (want {want!r})"
+                        elif r.returncode != d['exit']:
+                            bad = f"exit {r.returncode} (want {d['exit']})"
+                        elif d['stderr'] and r.stderr != werr:
+                            bad = f"stderr {r.stderr!r} (want {werr!r})"
+                        if bad:
+                            detail = f": {r.stderr.strip()[:200]}" if bad.startswith(('stdout', 'exit')) and r.stderr.strip() else ''
+                            fails.append(f"{rel} {tag or 'default'} {env_name}: {bad}{detail}")
+
+        # CLI: --cells is native Linux x64 only, and LXL_RCSTAT is refused for a cell program.
+        probe = os.path.join(tmp, 'probe.lxl')
+        with open(probe, 'w') as f:
+            f.write('fn main() { }\n')
+        py = cbuild.lxlc_argv(cbuild.LXLC)
+        def cli(args, env=None):
+            try:
+                return subprocess.run(py + args, capture_output=True, text=True, errors='replace',
+                                      timeout=90, cwd=tmp, env=env)
+            except subprocess.TimeoutExpired:
+                return None
+        for flag, extra in (
+            ('--c', ('--c',)),
+            ('--emit-c', ('--emit-c',)),
+            ('--emit-c-json', ('--emit-c-json',)),
+            ('--emit-obj', ('--emit-obj',)),
+            ('--kernel', ('--kernel',)),
+            ('--wasm', ('--wasm',)),
+            ('--target win64', ('--target', 'win64')),
+        ):
+            r = cli([probe, '--cells', *extra, '-o', os.path.join(tmp, 'rejected')])
+            if r is None:
+                fails.append(f"cli --cells {flag}: compile timeout")
+                continue
+            msg = (r.stdout + r.stderr).lower()
+            if r.returncode != 1 or 'requires the native linux backend' not in msg:
+                fails.append(f"cli --cells {flag}: exit {r.returncode}, output {msg.strip()[:200]!r}")
+        for mode in ('1', 'sites'):
+            r = cli([probe, '--cells', '-o', os.path.join(tmp, 'rc_' + mode)],
+                    env=dict(os.environ, LXL_RCSTAT=mode))
+            if r is None:
+                fails.append(f"cli LXL_RCSTAT={mode} --cells: compile timeout")
+                continue
+            msg = (r.stdout + r.stderr).lower()
+            if r.returncode != 1 or 'lxl_rcstat cannot be used for a cell program' not in msg:
+                fails.append(f"cli LXL_RCSTAT={mode} --cells: exit {r.returncode}, output {msg.strip()[:200]!r}")
+        return fails
     return []
 
 bad_cli = cli()
@@ -364,5 +464,5 @@ if bad_cells is None:
 else:
     for m in bad_cells:
         print(f"FAIL cells {m}")
-    print(f"== tests/compiler/cells: {1 - len(bad_cells)} passed, {len(bad_cells)} failed")
+    print(f"== tests/compiler/cells: {0 if bad_cells else 1} passed, {len(bad_cells)} failed")
 sys.exit(status or (1 if bad or bad_cli or bad_os or bad_cells or bad_abi or bad_fixed_abi or bad_mask or bad_ast else 0))
