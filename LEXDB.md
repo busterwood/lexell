@@ -49,7 +49,7 @@ flowchart LR
 
 ## Why the design is different
 
-LexDB follows the exact same **shared-nothing** architecture as the [Lexell language](README.md#concurrency-without-threads-or-locks):
+LexDB follows the exact same **shared-nothing** architecture as the [Lexell language](README.md#concurrency-the-right-tool-for-each-problem):
 
 - **One event loop, zero locks.** Every client connection runs as a lightweight cooperative task on a single thread using Linux `io_uring` for both network sockets and disk I/O. Only one task runs at a time, and a commit never yields partway through — so there are no mutexes, no spinlocks, no page latches, and no lock-ordering deadlocks anywhere in the storage engine.
 - **Copy-on-write columnar B+trees.** Tables are stored as B+trees whose leaves pack rows column by column. Pages referenced by the last checkpoint are never overwritten in place, so power loss cannot corrupt a page and there is no doublewrite buffer, no full-page logging, and no undo pass on crash recovery. Commits arriving in the same event-loop turn automatically share one durable flush (`group commit`).

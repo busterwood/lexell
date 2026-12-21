@@ -4,7 +4,7 @@ Lexell is a memory-safe language that compiles in milliseconds and produces smal
 
 - **Memory safe, without a garbage collector.** Every value has one owner, and the compiler checks that a borrow never outlives what it borrows, so there is no use after free and no double free. Memory is released as soon as its owner goes away: no collector, no pauses, and a small footprint (2–31 MB peak across 19 of 20 benchmarks, where the JVM takes 43 MB–2.3 GB). Reference counting is there when you ask for it (`rc T`).
 - **No nulls, no unchecked memory access.** A value that may be missing is an `Option`, and the compiler makes you handle the missing case. Indexes are bounds-checked, and integer overflow stops the program instead of wrapping silently. There is no pointer arithmetic and no `unsafe` block; the only unchecked code is a call into a C library declared `extern`, which the standard library wraps.
-- **No data races, and no shared-memory threads.** A server handles thousands of connections as cooperative tasks on one thread, written as plain sequential code, with no locks, atomics or `async`. For CPU-bound work inside a native Linux x86-64 process, **Cells** are sub-processes within a process: each has its own private heap, task scheduler and event loop, protected by hardware memory-protection keys, and they communicate only through typed, lock-free single-producer/single-consumer ring buffers and a shared Exchange Arena. For multi-core servers and stronger isolation, run separate processes that share nothing, as nginx does, so adding cores adds no locks and no contention (see [concurrency](#concurrency-without-shared-memory-threads)).
+- **No data races, and no shared-memory threads.** A server handles thousands of connections as cooperative tasks on one thread, written as plain sequential code, with no locks, atomics or `async`. For CPU-bound work inside a native Linux x86-64 process, **Cells** are sub-processes within a process: each has its own private heap, task scheduler and event loop, protected by hardware memory-protection keys, and they communicate only through typed, lock-free single-producer/single-consumer ring buffers and a shared Exchange Arena. For multi-core servers and stronger isolation, run separate processes that share nothing, as nginx does, so adding cores adds no locks and no contention (see [concurrency](#concurrency-the-right-tool-for-each-problem)).
 - **A quick feedback loop.** Hello world compiles in 24.8 ms, against 54.5 ms for Rust, and the nine benchmark programs in 232.4 ms, against 4.36 s (at fixed 3.8 GHz).
 - **Small, fast executables.** The compiler writes Linux executables directly (with experimental Windows x64 cross-compilation via `--target win64`). Hello world is 22 KB, against Rust's 330 KB, and the generated normal (scalar) code is faster than Rust's on 17 of the 19 [benchmarks](#performance) they share (with the remaining two within 7–12%).
 - **Built for modern Linux, without legacy baggage.** Rather than targeting decades-old baselines, the native backend assumes Linux `x86-64-v3` (AVX2, BMI2, CRC32C) out of the box with built-in explicit `vector[T]` SIMD types, and the event loop uses `io_uring` natively for sockets and files with an automatic `epoll` fallback on older kernels or restricted containers.
@@ -17,7 +17,7 @@ I wanted the quick edit–compile–run loop I remember from Turbo Pascal, with 
 
 **In active development.** The language and library APIs may change. You can try it today from a source checkout.
 
-[Performance](#performance) · [Concurrency](#concurrency-without-shared-memory-threads) · [Quick start](#quick-start) · [LexDB](#lexdb) · [LexWeb](#lexweb) · [LexView](#lexview) · [LexJS](#lexjs) · [LexKernel](#lexkernel) · [LexDesk](#lexdesk) · [LexPlex](#lexplex) · [Why I built Lexell](#why-i-built-lexell) · [Documentation](#documentation)
+[Performance](#performance) · [Concurrency](#concurrency-the-right-tool-for-each-problem) · [Quick start](#quick-start) · [LexDB](#lexdb) · [LexWeb](#lexweb) · [LexView](#lexview) · [LexJS](#lexjs) · [LexKernel](#lexkernel) · [LexDesk](#lexdesk) · [LexPlex](#lexplex) · [Why I built Lexell](#why-i-built-lexell) · [Documentation](#documentation)
 
 ## Performance
 
@@ -52,17 +52,81 @@ Measured on an AMD Ryzen 7 8745HS running Linux 7.2 at a fixed 3.8 GHz clock (`c
 
 Where others are ahead: Rust leads on floating-point (`nbody`), byte tokenizing (`tokens`), `matmul_vec` (plus `dot_vec` at +2%), single-connection multiplexed HTTP/2, and HTTP/3 `1×10` (+5%); Java leads on allocation-heavy microbenchmarks (`lists`, `trees`, `strings`), scalar `matmul`, `enum_eval`, and `matmul_vec`/`dot_vec` (+7%); Node.js leads on single-connection `1×100` HTTP/2; PostgreSQL leads on single-process multi-threaded reads and high-concurrency multi-statement read-write transactions. See the linked reports for the full breakdown.
 
-## Concurrency without shared-memory threads
+## Concurrency: the right tool for each problem
+
+Lexell has three concurrency tools, each aimed at a different problem. None of them uses a shared-memory threading model, locks, atomic user data or data races:
+
+- **Problem: thousands of connections mostly waiting on I/O.** Solution: **tasks**—cooperative coroutines on one thread, with handlers written as plain sequential code. A task parks at a wait and the event loop runs another task; there is no `async`/`await` and nothing to lock.
+- **Problem: CPU-bound work that needs more cores inside one process.** Solution: **Cells**—sub-processes inside one process, each with its own private heap, coroutines and event loop, protected by x86 memory-protection keys and communicating only over typed, lock-free SPSC ring buffers (and a key-0 Exchange Arena for moving large buffers). The compiler forbids shared pointers, borrows, `Shared` handles and closures across the boundary; a stray cross-Cell write faults only the Cell that made it.
+- **Problem: a service needs more cores, separate crash domains, or a hard security boundary.** Solution: **processes**—separate address spaces started with `task.workers`, sharing nothing behind a shared listener, with a supervisor that restarts crashed workers.
+
+### Problem: waiting on I/O — solution: tasks on one thread
 
 A Lexell server runs each connection as a lightweight task on one thread, and you write the handler as plain sequential code. When a task waits for a socket, a database reply or a timer, it parks, and the event loop runs another task until the reply arrives. There is no `async` or `await` to write, and a function that waits looks like any other function.
 
 Only one task runs at a time, and a task can only be switched out where it waits. Code between two waits cannot be interrupted, so there are no data races and nothing to lock: no mutexes, no atomics, no lock ordering.
 
-### One thread per process, by default
+A task parks on I/O and the event loop runs another task on the same thread:
+
+```mermaid
+sequenceDiagram
+    participant T1 as Task 1 (GET /orders)
+    participant EvLoop as Event Loop (1 thread, io_uring)
+    participant T2 as Task 2 (GET /orders)
+    participant DB as Database Socket
+
+    T1->>EvLoop: c.conn().query(...) — parks on I/O
+    EvLoop->>DB: submit async read/write via io_uring
+    rect rgba(9, 105, 218, 0.14)
+        EvLoop->>T2: resume Task 2 on the same thread
+        T2->>EvLoop: send response / wait for next request
+    end
+    DB-->>EvLoop: io_uring completion ready
+    EvLoop->>T1: resume Task 1 with rows — zero locks
+```
+
+Tasks hide I/O latency on one core; when the work itself is CPU-bound, use Cells below.
+
+### Problem: computational work — solution: Cells
+
+When the work is CPU-bound—analytical scans, compression, parsing, encoding—a single thread is not enough, but ordinary shared-memory threads would bring back locks, atomic reference counts and data races. **Cells** are Lexell's solution for safe computational concurrency inside one native Linux x86-64 process. A Cell is closer to a sub-process than a thread: it has its own private heap and allocator, its own coroutines on its own event loop, its own lifetime (an owned `Handle`), and its own x86 protection key. The compiler forbids pointers, borrows, `Shared` handles and closures from crossing a Cell boundary, so Cells communicate only by owned messages over typed, lock-free single-producer/single-consumer **ring buffers** (channels), or by moving unique handles to large blocks in a key-0 Exchange Arena. The hardware protection key catches a stray cross-Cell write and faults only the Cell that made it, while each Cell's heap can be allocated without locks or atomics because only its own thread touches it.
+
+```mermaid
+flowchart LR
+    subgraph c0["Cell 0 — main thread"]
+        h0["private heap<br/>coroutines · event loop"]
+    end
+    subgraph c1["Worker Cell 1 — its own thread"]
+        h1["private heap<br/>coroutines · event loop"]
+    end
+    subgraph c2["Worker Cell 2 — its own thread"]
+        h2["private heap<br/>coroutines · event loop"]
+    end
+    r1[("lock-free<br/>SPSC ring buffers")]
+    r2[("lock-free<br/>SPSC ring buffers")]
+    h0 <-->|"typed messages"| r1
+    r1 <-->|"typed messages"| h1
+    h0 <-->|"typed messages"| r2
+    r2 <-->|"typed messages"| h2
+```
+
+Under the hood, each Cell is a thread with its own heap, coroutines and event loop; a channel is a pair of typed, lock-free SPSC ring buffers (one per direction). The chart compares Cells with ordinary thread/process alternatives:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexell-cells-bench-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexell-cells-bench-light.svg">
+  <img alt="Cells vs C pthreads and two-process OS pipes: latency in nanoseconds and 1 GiB arena pipeline throughput in GB/s at fixed 3.8 GHz" src="lexell/docs/charts/lexell-cells-bench-light.svg">
+</picture>
+
+Cells is 33.7× lower latency than pthread mutex/condvar queues and 35.1× lower than two-process OS pipes on the ping-pong; the hand-written C11 atomic SPSC ring is faster on the two throughput rows, while Cells adds typed payloads, handle ownership and fault containment. Measurements and method are in the [Cells reference](lexell/docs/lang/cells.md).
+
+Workers are ordinary Lexell code—tasks, timers, sockets, files—started by `cell.spawn` with a named function. Cells are experimental and native Linux x86-64 only, with 32 Cell slots and up to 15 protection keys in the current prototype. [LexDB](#lexdb) uses a lazy pool of Worker Cells for analytical scans and checkpoint compression. Server processes remain the model for shared-nothing scale-out and for a boundary that must hold against hostile code. The [concurrency guide](lexell/docs/lang/concurrency.md) explains the model, payloads, lifetimes and limits with diagrams and examples; the [Cells reference](lexell/docs/lang/cells.md) has the API and prototype limits, and the [design record](lexell/design/cells.md) covers the implementation.
+
+### Problem: scale and isolation — solution: processes
 
 A single thread is not a limitation to be fixed later. On a multicore machine, threads that share memory pay for it all the time: in locks, in atomic counters, and in cache lines passed back and forth between cores. Those costs grow as cores are added. The fastest servers avoid them by sharing nothing between cores: nginx runs one process per core, Redis executes commands on one thread, and LMAX matched millions of orders a second on one. A Lexell process pays none of these costs: its tasks share one heap on one thread, reference counts are plain increments, the allocator takes no lock, and nothing waits for another core.
 
-To use more cores for a server, run more processes. Each worker has its own event loop, memory and connections, and they share nothing but the database, so adding a core adds capacity without adding a lock. A crash stops one worker, not the server. `task.workers` starts the workers, restarts any that crash and stops them together. What you give up is memory that every core reads and writes, such as one in-process cache for all workers. Keep that state in the database or Redis, where it is shared safely already.
+When a server needs more cores across connections, or a robust isolation boundary, run more processes. Each worker has its own event loop, memory and connections, and they share nothing but the database, so adding a core adds capacity without adding a lock. A crash stops one worker, not the server. `task.workers` starts the workers, restarts any that crash and stops them together. What you give up is memory that every core reads and writes, such as one in-process cache for all workers. Keep that state in the database or Redis, where it is shared safely already. Cells fill the gap for CPU-bound work inside one process; processes provide separate address spaces and crash domains.
 
 ```mermaid
 flowchart TB
@@ -108,25 +172,6 @@ flowchart TB
     style wn fill:none,stroke:#0969da,stroke-width:2px
 ```
 
-Inside each worker process, sequential handlers yield automatically on `io_uring` waits without `async`/`await` or locks:
-
-```mermaid
-sequenceDiagram
-    participant T1 as Task 1 (GET /orders)
-    participant EvLoop as Event Loop (1 thread, io_uring)
-    participant T2 as Task 2 (GET /orders)
-    participant DB as Database Socket
-
-    T1->>EvLoop: c.conn().query(...) — parks on I/O
-    EvLoop->>DB: submit async read/write via io_uring
-    rect rgba(9, 105, 218, 0.14)
-        EvLoop->>T2: resume Task 2 on the same thread
-        T2->>EvLoop: send response / wait for next request
-    end
-    DB-->>EvLoop: io_uring completion ready
-    EvLoop->>T1: resume Task 1 with rows — zero locks
-```
-
 This web server runs that way on four cores:
 
 ```lexell
@@ -167,41 +212,6 @@ fn main() {
     })
 }
 ```
-
-### Cells: sub-processes inside one process
-
-For CPU-bound work, a native Linux x86-64 Lexell process can also use **Cells**. A Cell is closer to a sub-process than a thread: it has its own private heap and allocator, its own coroutines on its own event loop, its own lifetime (an owned `Handle`), and its own x86 protection key. The compiler forbids pointers, borrows, `Shared` handles and closures from crossing a Cell boundary, so Cells communicate only by owned messages over typed, lock-free single-producer/single-consumer **ring buffers** (channels), or by moving unique handles to large blocks in a key-0 Exchange Arena. The hardware protection key catches a stray cross-Cell write and faults only the Cell that made it, while each Cell's heap can be allocated without locks or atomics because only its own thread touches it.
-
-```mermaid
-flowchart LR
-    subgraph c0["Cell 0 — main thread"]
-        h0["private heap<br/>coroutines · event loop"]
-    end
-    subgraph c1["Worker Cell 1 — its own thread"]
-        h1["private heap<br/>coroutines · event loop"]
-    end
-    subgraph c2["Worker Cell 2 — its own thread"]
-        h2["private heap<br/>coroutines · event loop"]
-    end
-    r1[("lock-free<br/>SPSC ring buffers")]
-    r2[("lock-free<br/>SPSC ring buffers")]
-    h0 <-->|"typed messages"| r1
-    r1 <-->|"typed messages"| h1
-    h0 <-->|"typed messages"| r2
-    r2 <-->|"typed messages"| h2
-```
-
-Under the hood, each Cell is a thread with its own heap, coroutines and event loop; a channel is a pair of typed, lock-free SPSC ring buffers (one per direction). The chart compares Cells with ordinary thread/process alternatives:
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexell-cells-bench-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexell-cells-bench-light.svg">
-  <img alt="Cells vs C pthreads and two-process OS pipes: latency in nanoseconds and 1 GiB arena pipeline throughput in GB/s at fixed 3.8 GHz" src="lexell/docs/charts/lexell-cells-bench-light.svg">
-</picture>
-
-Cells is 33.7× lower latency than pthread mutex/condvar queues and 35.1× lower than two-process OS pipes on the ping-pong; the hand-written C11 atomic SPSC ring is faster on the two throughput rows, while Cells adds typed payloads, handle ownership and fault containment. Measurements and method are in the [Cells reference](lexell/docs/lang/cells.md).
-
-Workers are ordinary Lexell code—tasks, timers, sockets, files—started by `cell.spawn` with a named function. Cells are experimental and native Linux x86-64 only, with 32 Cell slots and up to 15 protection keys in the current prototype. [LexDB](#lexdb) uses a lazy pool of Worker Cells for analytical scans and checkpoint compression. Server processes remain the model for shared-nothing scale-out and for a boundary that must hold against hostile code. The [concurrency guide](lexell/docs/lang/concurrency.md) explains the model, payloads, lifetimes and limits with diagrams and examples; the [Cells reference](lexell/docs/lang/cells.md) has the API and prototype limits, and the [design record](lexell/design/cells.md) covers the implementation.
 
 These designs run through the library and LexDB:
 
