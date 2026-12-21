@@ -1,12 +1,17 @@
 # Cells (experimental)
 
 Cells are experimental native workers for Linux x86-64: separate OS threads in
-one process, each with its own Lexell heap and runtime state, communicating
-over typed single-producer/single-consumer channels. This page describes the
-subset currently implemented and checked by the compiler. It is not the full
-design: the design record is [design/cells.md](../../design/cells.md), and the
-module is [lib/cell.lxl](../../lib/cell.lxl). For tasks on one thread, and for
-separate processes, see [concurrency.md](concurrency.md).
+one process, each with its own Lexell heap and runtime state, protected by x86
+protection keys and communicating over typed single-producer/single-consumer
+channels. It is useful to think of a Cell as a **sub-process inside one
+process**: it has its own heap, task scheduler, event loop and lifetime, shares
+no private memory with other Cells, and cannot receive a pointer, borrow or
+`Shared` handle from another Cell. This page is the complete reference for the
+currently implemented and compiler-checked prototype. The
+[concurrency guide](concurrency.md) explains the model, compares Cells with
+tasks and processes, and shows payloads, diagrams and worked examples; the
+design record is [design/cells.md](../../design/cells.md), and the module is
+[lib/cell.lxl](../../lib/cell.lxl).
 
 The cell runtime is selected automatically by a program that reaches the
 `cell` library; `--cells` forces it. It requires the native Linux x86-64
