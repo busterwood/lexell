@@ -58,6 +58,8 @@ struct sc_stats {
     uint64_t borrows;
     uint64_t reclaims;
     uint64_t poll_hits;
+    uint64_t poll_spins;
+    uint64_t poll_misses;
 };
 
 static int cur_cpu(void) {
@@ -93,6 +95,8 @@ static int read_sc_stats(struct sc_stats *st) {
     if (parse_kv(buf, "service_core_borrows=", &st->borrows) != 0) return -1;
     if (parse_kv(buf, "service_core_reclaims=", &st->reclaims) != 0) return -1;
     if (parse_kv(buf, "service_core_poll_hits=", &st->poll_hits) != 0) return -1;
+    if (parse_kv(buf, "service_core_poll_spins=", &st->poll_spins) != 0) return -1;
+    if (parse_kv(buf, "service_core_poll_misses=", &st->poll_misses) != 0) return -1;
     return 0;
 }
 
@@ -284,8 +288,11 @@ int main(void) {
         fprintf(stderr, "[elastic_test] FAIL phase2 expected service_core_poll_hits > 0, got 0\n");
         return 12;
     }
-    printf("[elastic_test] PASS phase2 zero-IPI polling: ap_cpu=%d poll_hits_delta=%llu\n",
-           pa.cpu, (unsigned long long)poll_hits_delta);
+    printf("[elastic_test] PASS phase2 zero-IPI polling: ap_cpu=%d poll_hits_delta=%llu poll_spins_delta=%llu poll_misses_delta=%llu\n",
+           pa.cpu,
+           (unsigned long long)poll_hits_delta,
+           (unsigned long long)(sp_after.poll_spins - sp_before.poll_spins),
+           (unsigned long long)(sp_after.poll_misses - sp_before.poll_misses));
 
     /* ---- Phase 3A: Light interactive load (N-1 threads) stays off Core 0 ---- */
     struct sc_stats sl_before, sl_after;
@@ -386,13 +393,15 @@ int main(void) {
         }
         printf("[elastic_test] PASS phase3B/4 saturated borrow+reclaim: "
                "cpus=%d mask=0x%x core0_threads=%d borrows=%llu reclaims=%llu poll_hits=%llu "
-               "fs_40ops_under_sat_us=%llu (%llu ms)\n",
+               "fs_40ops_under_sat_us=%llu (%llu ms) poll_spins=%llu poll_misses=%llu\n",
                ncpus, mask, on_core0,
                (unsigned long long)ss_after.borrows,
                (unsigned long long)ss_after.reclaims,
                (unsigned long long)ss_after.poll_hits,
                (unsigned long long)fp.elapsed_us,
-               (unsigned long long)fs_ms);
+               (unsigned long long)fs_ms,
+               (unsigned long long)ss_after.poll_spins,
+               (unsigned long long)ss_after.poll_misses);
     }
 
     unlink("/mnt/poll_burst.dat");
