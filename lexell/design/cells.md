@@ -1,8 +1,9 @@
 # MPK Cells: several reactors in one process, fenced by protection keys
 
 Status: design record, 2026-12-20 (milestone M1 of the `feat/mpk-cells`
-branch, from main at 4b5bd7e6). Nothing here is built yet. Sections 2 and 4.3
-record what was measured on the development machine to decide it. This note
+branch, from main at 4b5bd7e6). **Sections 17–18 describe the implemented
+native subset and its validation.** Sections 1–16 describe the target design;
+sections 2 and 4.3 include the original development measurements. This note
 narrows the "no threads" decision of [concurrency.md](concurrency.md) section
 0 for the third time, after the helper pool and [parallel.md](parallel.md)'s
 `par.map` pool.
@@ -1205,14 +1206,19 @@ accepted.
   in a critical section or during reclamation can still end the process.
   Reclamation frees keyed mappings, rings and marked runtime fds
   (`cell_fds.inc`).
+- **Reactor wakeups.** `cell_wake.inc` uses one eventfd per participating
+  Cell. The scheduler arms `need_wakeup`/`need_space` and rechecks the ring
+  before blocking, with private expedited membarrier or symmetric fences.
+  Same-Cell tasks use local readiness scans. Join and cancellation also wake
+  the reactor; bounded polling remains the fallback if eventfd setup fails.
 - **Documented caveats (current subset).** Workers are epoll-only (no io_uring
-  until quiescence is implemented for reclamation); ring waits are currently
-  polling (yield/spin plus short sleep; eventfd wake path and `need_wakeup`/
-  `need_space` are pending); no join timeout and no nested Cells (only Cell 0
-  spawns, a worker's `spawn` returns `Err`); channel boxes are at most 64
-  bytes; spawn takes a plain value or one top-level `Tx[T]`/`Rx[T]` endpoint
-  (plain `T`) and a syntactically named function, not closures/function values or
-  nested endpoints; no Exchange Arena types, WAL, persistence or recovery;
+  until quiescence is implemented for reclamation); no join timeout and no
+  nested Cells (only Cell 0 spawns, a worker's `spawn` returns `Err`);
+  channel boxes are at most 64
+  bytes; spawn takes a plain value, one top-level `Tx[T]`/`Rx[T]` endpoint
+  or a `Ports[I, O]` pair (Rx then Tx) and a syntactically named function,
+  not closures/function values or arbitrary nested endpoints. There are no
+  Exchange Arena types, WAL, persistence or recovery in this subset;
   raw `ffi`/C bypasses the fence and keys are not a security boundary. The
   worker joins its helpers and closes its epoll and helper eventfd separately
   from tracked descriptors. Stdio and C-library resources are not tracked.
@@ -1221,18 +1227,20 @@ accepted.
 
 ## 18. Measured coverage vs pending acceptance
 
-- **Measured locally:** the prior `gate.sh quick` passed for the Cell 0
-  baseline. Worker tests have been exercised with actual key counts 0/1/2/15;
-  the foreign-write check runs only when at least 2 keys exist; and
-  `lifecycle_stack`, `stress_slot_reuse` (plus its dynamic variant) and
-  `cell_channel_peer_panic` each ran 10 repetitions while varying keys 0/1/2.
-  Native identity is still partial: normal binaries match and seven optimized
-  binaries were checked; full corpus identity is pending. The Cell 0
-  regression and `native_inline_drop_dyn`, `task_sleep_order`, `task_spawn`,
-  `task_yield_order` passed `LXL_CHECK=0/1` (dynamic/task tests with
-  `LXL_URING=0`).
-- **Pending acceptance (not claimed):** no worker `gate.sh quick` or full gate
-  yet; M2's AC3/AC4/AC5 suites and their siblings, the full `cells/` matrix,
-  `LXL_URING=0`/`LXL_CELL_KEYS=0` combinations beyond those measured,
-  benchmarks, and protocol 4.3 measurements remain open. Do not read this
-  section as a completed M2.
+- **Worker fixtures:** `tests/compiler/cells` runs inferred native builds at
+  default and `-O`, checked and unchecked, plus a keyless epoll run. Negative
+  cases check the diagnostic, including shadow library modules, indirect
+  calls and use after move. The two foreign-write fixtures use real unsafe
+  FFI stores when at least two keys are available and skip the store otherwise.
+- **Stress:** 768 optimized runs across wakeup, reuse, sibling MPK, descriptor
+  reclamation and peer panic fixtures passed with keys 0/1/2/15 and both
+  allocator modes. The four `ports_` run fixtures (ping-pong, three-worker
+  pipeline, same-ring pair and peer fault) passed 3,840 runs across static
+  and dynamic linkage, both optimization and allocator modes, the same four
+  key counts and default/disabled io_uring. These are correctness checks, not
+  timings. `tools/cells/` holds manual checks and benchmark commands.
+- **Identity:** the ordinary generated `rtx.lxl` is byte-identical to the
+  4b5bd7e6 baseline. The quick gate passed for the Cell 0 baseline.
+- **Still open:** full acceptance of M2, the general AC3 mesh with transferable
+  reply endpoints, AC4 arena and deep-copy support, the remaining AC5
+  reclamation cases, the full gate and the measurements of section 4.3.

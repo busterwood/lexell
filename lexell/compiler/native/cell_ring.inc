@@ -18,31 +18,29 @@
        int64_t lxllib_ring_status(void);
        void lxllib_ring_close(void* r, int64_t tx);
        static void rt_ring_reclaim(unsigned id, int fault);
-       static int rt_ring_transfer(void* r, int tx, unsigned from, unsigned to);
+       static int rt_ring_transfer(void* rx, void* tx, unsigned from, unsigned to);
 
    Status: 0 ok, 1 full/empty, 2 closed/error, 3 peer fault, 4 cancelled,
    5 timeout. get returns NULL on error and records the status in the current
    Cell's ring_status for lxllib_ring_status(); it is written only on a final
    return, never while yielding. `wait` is a boolean: 0 tries and returns 1
-   when full/empty; nonzero parks the calling task cooperatively (task yield,
-   then a short task sleep, with rt_cell_cancel_point() on every pass).
+   when full/empty; nonzero parks the calling task cooperatively.
    Cancellation and the task's deadline become 4 and 5.
 
    Endpoint ownership is a Cell id (or RT_RING_TRANSIT). Each side is in one
    per-Cell owner list, so a Cell end/fault reclaims its sides without scanning
-   the directory. rt_ring_transfer moves one side between Cells (or transit)
+   the directory. rt_ring_transfer moves one or both sides between Cells
    under the directory lock. A ring is unmapped only when both sides are closed
    and its directory slot is reusable with a fresh generation.
 
-   Waiting is bounded cooperative yielding followed by a 1 ms task sleep;
-   need_wakeup and need_space and the cache-line layout are kept for a later
-   eventfd wake path. */
+   cell_wake.inc uses need_wakeup and need_space to signal sleeping peers.
+   A bounded yield/sleep loop is the fallback without an eventfd. */
 
 #ifndef RT_CELL_RING_INC
 #define RT_CELL_RING_INC
 
 /* Defined by the worker Cells include; a cancellation point on every wait pass. */
-static void rt_cell_cancel_point(void);
+static void rt_cell_cancel_point(bool parking);
 
 #define RT_RING_SLOT_BYTES 64u
 
@@ -90,6 +88,13 @@ enum {
     RT_RING_CANCELLED = 4,
     RT_RING_TIMEOUT = 5
 };
+
+/* native/cell_wake.inc (included after this file): eventfd wake handshake. */
+static void rt_wake_ensure_self(void);
+static void rt_wake_ring_produce(rt_cell_ring* r);
+static void rt_wake_ring_consume(rt_cell_ring* r);
+static void rt_wake_scan_current(void);
+static int rt_wake_ring_wait(rt_cell_ring* r, int dir, uint32_t* burst);
 
 typedef struct rt_ring_entry {
     rt_cell_ring* ring;
@@ -209,6 +214,9 @@ static rt_cell_ring* rt_ring_close_locked(rt_cell_ring* r, int side, uint32_t cl
         /* A closed Rx discards every undelivered slot at once. */
         uint64_t h = rt_ring_ld64_acq(&r->head);
         rt_ring_st64_rel(&r->tail, h);
+        rt_wake_ring_consume(r);        /* wake a producer parked on a full ring */
+    } else {
+        rt_wake_ring_produce(r);        /* wake a consumer parked on an empty ring */
     }
     uint32_t refs = r->refs - 1;
     r->refs = refs;
@@ -250,7 +258,7 @@ static int rt_ring_box_ok(void* box, int64_t size) {
 /* ---- cooperative wait */
 
 static int rt_ring_cancel_status(void) {
-    rt_cell_cancel_point();
+    rt_cell_cancel_point(false);
     if (rt_cur->cancelled) return RT_RING_CANCELLED;
     if (rt_expired()) return RT_RING_TIMEOUT;
     return RT_RING_OK;
@@ -289,6 +297,7 @@ void* lxllib_ring_create(int64_t cap) {
     if (c > (1u << 28)) return 0;
     if (!RTC()->self || (uint32_t)RTC()->self->id >= RT_RING_MAX_CELLS) return 0;
     uint32_t owner = (uint32_t)RTC()->self->id;
+    rt_wake_ensure_self();
     size_t n = sizeof(rt_cell_ring) + (size_t)c * sizeof(struct rt_cell_ring_slot);
     if (n < sizeof(rt_cell_ring)) return 0;
     rt_cell_ring* r = (rt_cell_ring*)rt_ring_mmap(n);
@@ -348,15 +357,15 @@ int64_t lxllib_ring_put(void* rp, void* box, int64_t wait, int64_t size) {
             break;
         }
         if (!wait) return rt_ring_record_status(RT_RING_FULL_EMPTY);
-        int c = rt_ring_wait_step(&burst);
+        int c = rt_wake_ring_wait(r, 1, &burst);
         if (c) return rt_ring_record_status(c);
     }
     struct rt_cell_ring_slot* s = &r->slots[h & r->mask];
     memset(s->data, 0, RT_RING_SLOT_BYTES);
     if (size) memcpy(s->data, box, (size_t)size);
     rt_ring_st64_rel(&r->head, h + 1);
-    /* The waiter polls; keep the protocol's flag handshake for the wake path. */
-    if (rt_ring_ld32_rlx(&r->need_wakeup)) rt_ring_xchg32(&r->need_wakeup, 0);
+    rt_wake_ring_produce(r);
+    rt_wake_scan_current();
     rt_free(box);
     return rt_ring_record_status(RT_RING_OK);
 }
@@ -379,7 +388,8 @@ void* lxllib_ring_get(void* rp, int64_t wait) {
             void* box = rt_alloc(RT_RING_SLOT_BYTES);
             memcpy(box, s->data, RT_RING_SLOT_BYTES);
             rt_ring_st64_rel(&r->tail, t + 1);
-            if (rt_ring_ld32_rlx(&r->need_space)) rt_ring_xchg32(&r->need_space, 0);
+            rt_wake_ring_consume(r);
+            rt_wake_scan_current();
             rt_ring_record_status(RT_RING_OK);
             return box;
         }
@@ -393,7 +403,7 @@ void* lxllib_ring_get(void* rp, int64_t wait) {
             return rt_ring_get_error(tx == 2 ? RT_RING_PEER_FAULT : RT_RING_CLOSED);
         }
         if (!wait) return rt_ring_get_error(RT_RING_FULL_EMPTY);
-        int c = rt_ring_wait_step(&burst);
+        int c = rt_wake_ring_wait(r, 0, &burst);
         if (c) return rt_ring_get_error(c);
     }
 }
@@ -410,6 +420,7 @@ void lxllib_ring_close(void* rp, int64_t tx) {
     rt_ring_lock();
     rt_cell_ring* free_r = rt_ring_close_locked(r, side, 1, &bytes);
     rt_ring_unlock();
+    rt_wake_scan_current();
     if (free_r) rt_ring_munmap(free_r, bytes);
 }
 
@@ -436,31 +447,32 @@ static void rt_ring_reclaim(unsigned id, int fault) {
     rt_ring_unlock();
 }
 
-/* Move one endpoint's ownership from Cell `from` (or transit) to Cell `to`
-   (or transit), updating the per-Cell owner index. Returns 1 on success. */
-static int rt_ring_transfer(void* rp, int tx, unsigned from, unsigned to) __attribute__((unused));
-static int rt_ring_transfer(void* rp, int tx, unsigned from, unsigned to) {
-    rt_cell_ring* r = (rt_cell_ring*)rp;
-    if (!r) return 0;
-    if (to != RT_RING_TRANSIT && to >= RT_RING_MAX_CELLS) return 0;
-    if (from != RT_RING_TRANSIT && from >= RT_RING_MAX_CELLS) return 0;
-    int side = tx ? 0 : 1;
-    int ok = 0;
+/* A spawn transfers one or both sides as a unit. Check both before moving
+   either. A Ports pair may contain opposite sides of the same ring. */
+static int rt_ring_transfer(void* rx, void* tx, unsigned from, unsigned to) {
+    if (from >= RT_RING_MAX_CELLS || to >= RT_RING_MAX_CELLS) return 0;
+    rt_cell_ring* rings[2] = {tx, rx};
+    uint32_t idx[2];
     rt_ring_lock();
-    uint32_t idx;
-    if (!rt_ring_lookup(r, &idx)) { rt_ring_unlock(); return 0; }
-    uint32_t* owner = side ? &r->rx_owner : &r->tx_owner;
-    uint32_t* closed = side ? &r->rx_closed : &r->tx_closed;
-    uint32_t ow = *owner;
-    if (rt_ring_ld32_acq(closed)) { rt_ring_unlock(); return 0; }
-    if (ow != from && ow != RT_RING_TRANSIT) { rt_ring_unlock(); return 0; }
-    if (ow == to) { rt_ring_unlock(); return 1; }
-    if (ow < RT_RING_MAX_CELLS) rt_ring_list_remove(idx, side, ow);
-    __atomic_store_n(owner, to, __ATOMIC_RELAXED);
-    if (to < RT_RING_MAX_CELLS) rt_ring_list_add(idx, side, to);
-    ok = 1;
+    for (int side = 0; side < 2; side++) {
+        rt_cell_ring* r = rings[side];
+        if (!r) continue;
+        if (!rt_ring_lookup(r, &idx[side]) ||
+            rt_ring_ld32_acq(side ? &r->rx_closed : &r->tx_closed) ||
+            rt_ring_ld32_acq(side ? &r->rx_owner : &r->tx_owner) != from) {
+            rt_ring_unlock();
+            return 0;
+        }
+    }
+    for (int side = 0; side < 2; side++) {
+        rt_cell_ring* r = rings[side];
+        if (!r) continue;
+        rt_ring_list_remove(idx[side], side, from);
+        __atomic_store_n(side ? &r->rx_owner : &r->tx_owner, to, __ATOMIC_RELEASE);
+        rt_ring_list_add(idx[side], side, to);
+    }
     rt_ring_unlock();
-    return ok;
+    return 1;
 }
 
 #endif /* RT_CELL_RING_INC */

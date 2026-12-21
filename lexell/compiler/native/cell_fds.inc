@@ -16,6 +16,7 @@
 #define RT_FDOWN_MAX_FD ((int64_t)1 << 24)       /* at most 16 Mi descriptor numbers */
 #define RT_MAP_PRIV_ANON 0x22                    /* MAP_PRIVATE | MAP_ANONYMOUS */
 #define RT_S_DUP2 33                             /* declared later in the tasks section */
+#define RT_FDOWN_EBADF 9                         /* EBADF: not this Cell's descriptor */
 
 static uint32_t rt_fdown_lk;                     /* process-wide spinlock for both tables */
 static uint64_t* rt_fdown_owner;                 /* [fd] -> CellCtx pointer, 0 for none */
@@ -83,30 +84,59 @@ static bool rt_fdown_bit_add(rt_cell* ctx, int64_t fd) {
     return true;
 }
 
+/* The owner table entry for fd; lock held. An entry is 0 for untracked descriptors: Cell 0's
+   (the process's, including stdio), the runtime's own high-numbered descriptors, and ones a C
+   library opened. */
+static uint64_t rt_fdown_owner_of(int64_t fd) {
+    if (fd < 0 || fd >= rt_fdown_cap) return 0;
+    return __atomic_load_n(&rt_fdown_owner[fd], __ATOMIC_RELAXED);
+}
+
 /* Record that fd is a runtime-opened descriptor owned by the running Cell. Call after the
    creating syscall succeeded, before returning it to the program. Cell 0 is not tracked: its
-   descriptors are the process's and a fault in Cell 0 ends every thread. */
+   descriptors are the process's and a fault in Cell 0 ends every thread. A descriptor already
+   registered to another Cell is left with that owner and bit (marking never steals another
+   Cell's registration); reclamation checks the entry against its Cell before closing, so a
+   stale candidate bit is harmless. */
 static void rt_cell_fd_mark(int64_t fd) {
     if (fd < 0 || fd > RT_FDOWN_MAX_FD) return;
     rt_cell* ctx = RTC()->self;
     if (!ctx || ctx->id == 0) return;
+    uint64_t self = (uint64_t)(uintptr_t)ctx;
     rt_fdown_lock();
-    if (rt_fdown_own_room(fd) && rt_fdown_bit_add(ctx, fd))
-        __atomic_store_n(&rt_fdown_owner[fd], (uint64_t)(uintptr_t)ctx, __ATOMIC_RELEASE);
+    if (rt_fdown_own_room(fd)) {
+        uint64_t old = rt_fdown_owner_of(fd);
+        if ((old == 0 || old == self) && rt_fdown_bit_add(ctx, fd))
+            __atomic_store_n(&rt_fdown_owner[fd], self, __ATOMIC_RELEASE);
+    }
     rt_fdown_unlock();
 }
 
-/* Close fd through the runtime: clear its ownership and candidate bit, then close while the
+/* Close fd for the running Cell: clear its ownership and candidate bit, then close while the
    table lock is held so a concurrent reclamation or another close cannot race the number's
-   reuse. Returns the raw syscall result (callers wrap it in sysret where they need errno). */
+   reuse. A Cell can close only descriptors it owns: Cell 0 owns untracked descriptors, and a
+   worker owns the marked descriptors the runtime opened for it. Closing another Cell's
+   descriptor, or a worker closing an untracked one (stdio, the runtime's epoll/eventfd, a C
+   library's), fails with EBADF and leaves it open and owned. Returns the raw syscall result
+   (callers wrap it in sysret where they need errno). */
 static i64 rt_cell_fd_close(int64_t fd) {
-    if (!__atomic_load_n(&rt_fdown_cap, __ATOMIC_ACQUIRE)) return SYS(S_CLOSE, fd, 0, 0);
     rt_cell* ctx = RTC()->self;
+    bool worker = ctx && ctx->id != 0;
+    uint64_t self = ctx ? (uint64_t)(uintptr_t)ctx : 0;
+    if (fd < 0) return -(i64)RT_FDOWN_EBADF;
+    if (!worker && !__atomic_load_n(&rt_fdown_cap, __ATOMIC_ACQUIRE))
+        return SYS(S_CLOSE, fd, 0, 0);
     rt_fdown_lock();
-    if (fd >= 0 && fd < rt_fdown_cap)
+    uint64_t own = rt_fdown_owner_of(fd);
+    if ((own != 0 && own != self) || (own == 0 && worker)) {
+        rt_fdown_unlock();
+        return -(i64)RT_FDOWN_EBADF;
+    }
+    if (own != 0) {
         __atomic_store_n(&rt_fdown_owner[fd], 0, __ATOMIC_RELEASE);
-    if (ctx && ctx->fdown && fd >= 0 && fd < ctx->nfdown)
-        ctx->fdown[fd >> 6] &= ~((uint64_t)1 << (fd & 63));
+        if (ctx->fdown && fd < ctx->nfdown)
+            ctx->fdown[fd >> 6] &= ~((uint64_t)1 << (fd & 63));
+    }
     i64 r = SYS(S_CLOSE, fd, 0, 0);
     rt_fdown_unlock();
     return r;
@@ -125,26 +155,29 @@ static void rt_cell_fd_close_owned(rt_cell* ctx, int64_t fd) {
     rt_fdown_unlock();
 }
 
-/* dup2 wrapper: the kernel closes newfd and makes it a copy of oldfd. Clear newfd's old
-   ownership; if oldfd was a runtime-owned descriptor, the duplicate belongs to the Cell that
-   called dup2. Hold the lock across the syscall so the replacement cannot interleave with
-   another Cell's mark or reclamation. */
+/* dup2 wrapper: the kernel closes newfd and makes it a copy of oldfd. dup2 is allowed only
+   between descriptors the calling Cell already owns (or, for Cell 0, untracked ones): newfd
+   must not belong to another worker, and a worker may not target an untracked descriptor
+   (stdio, the runtime's high-numbered epoll/eventfd/signalfd, a C library's) or duplicate
+   one. Refusing before the syscall with EBADF leaves every descriptor and its owner entry
+   untouched; on success the number keeps the same owner (or stays untracked), and the lock
+   keeps a concurrent mark or reclamation from interleaving with the replacement. */
 static i64 rt_cell_fd_dup2(int64_t oldfd, int64_t newfd) {
     rt_cell* ctx = RTC()->self;
-    if (!ctx || ctx->id == 0 || !__atomic_load_n(&rt_fdown_cap, __ATOMIC_ACQUIRE))
+    bool worker = ctx && ctx->id != 0;
+    uint64_t self = ctx ? (uint64_t)(uintptr_t)ctx : 0;
+    if (oldfd < 0 || newfd < 0) return -(i64)RT_FDOWN_EBADF;
+    if (!worker && !__atomic_load_n(&rt_fdown_cap, __ATOMIC_ACQUIRE))
         return SYS(RT_S_DUP2, oldfd, newfd, 0);
     rt_fdown_lock();
-    i64 r = SYS(RT_S_DUP2, oldfd, newfd, 0);
-    if (r >= 0 && oldfd != newfd) {
-        uint64_t oldtok = oldfd >= 0 && oldfd < rt_fdown_cap
-                              ? __atomic_load_n(&rt_fdown_owner[oldfd], __ATOMIC_RELAXED) : 0;
-        if (newfd >= 0 && newfd < rt_fdown_cap)
-            __atomic_store_n(&rt_fdown_owner[newfd], 0, __ATOMIC_RELEASE);
-        if (ctx->fdown && newfd >= 0 && newfd < ctx->nfdown)
-            ctx->fdown[newfd >> 6] &= ~((uint64_t)1 << (newfd & 63));
-        if (oldtok != 0 && rt_fdown_own_room(newfd) && rt_fdown_bit_add(ctx, newfd))
-            __atomic_store_n(&rt_fdown_owner[newfd], (uint64_t)(uintptr_t)ctx, __ATOMIC_RELEASE);
+    uint64_t oo = rt_fdown_owner_of(oldfd);
+    uint64_t no = rt_fdown_owner_of(newfd);
+    if ((oo != 0 && oo != self) || (no != 0 && no != self) ||
+        (worker && (oo != self || no != self))) {
+        rt_fdown_unlock();
+        return -(i64)RT_FDOWN_EBADF;
     }
+    i64 r = SYS(RT_S_DUP2, oldfd, newfd, 0);
     rt_fdown_unlock();
     return r;
 }

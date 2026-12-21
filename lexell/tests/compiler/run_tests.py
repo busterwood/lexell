@@ -359,16 +359,21 @@ fn main() {
         # under LXL_CHECK=0, LXL_CHECK=1 and the keys/io_uring-off fallback.
         cdir = os.path.join(HERE, 'cells')
         fixtures = sorted(glob.glob(os.path.join(cdir, '*.lxl'))) if os.path.isdir(cdir) else []
-        for path in fixtures:
+        shadow = os.path.join(cdir, 'module_shadow')
+        roots = {os.path.join(shadow, 'main.lxl'): shadow,
+                 os.path.join(shadow, 'shadow_main.lxl'): os.path.join(shadow, 'shadow')}
+        for path in fixtures + list(roots):
+            lib_flags = ('-L', roots[path]) if path in roots else ()
             rel = os.path.relpath(path, HERE)
             d = runner.parse_directives(path)
-            stem = os.path.splitext(os.path.basename(path))[0]
             with tempfile.TemporaryDirectory(prefix='lxlcellfix_', dir=tmp) as ftmp:
                 if d['error']:
-                    rc, out, err = build(path, os.path.relpath(os.path.join(ftmp, 'p'), tmp))
+                    rc, out, err = build(path, os.path.relpath(os.path.join(ftmp, 'p'), tmp), *lib_flags)
                     msg = (out or '') + (err or '')
                     if rc == 0:
                         fails.append(f"{rel}: compiled, but an error was expected")
+                    elif rc != 1:
+                        fails.append(f"{rel}: unexpected compiler exit {rc}: {msg.strip()[:200]}")
                     elif err.strip() == 'compile timeout' and not out:
                         fails.append(f"{rel}: compile timeout")
                     else:
@@ -383,7 +388,7 @@ fn main() {
                 timeout = d['timeout'] or 10
                 for tag, flags in (('', ()), ('-O', ('-O',))):
                     fname = 'p_O' if flags else 'p'
-                    rc, out, err = build(path, os.path.relpath(os.path.join(ftmp, fname), tmp), *flags)
+                    rc, out, err = build(path, os.path.relpath(os.path.join(ftmp, fname), tmp), *lib_flags, *flags)
                     if rc:
                         fails.append(f"{rel} {tag or 'default'}: build failed: {(out + err).strip()[:300]}")
                         continue
@@ -448,7 +453,6 @@ fn main() {
             if r.returncode != 1 or 'lxl_rcstat cannot be used for a cell program' not in msg:
                 fails.append(f"cli LXL_RCSTAT={mode} --cells: exit {r.returncode}, output {msg.strip()[:200]!r}")
         return fails
-    return []
 
 bad_cli = cli()
 for m in bad_cli:

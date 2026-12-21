@@ -42,10 +42,10 @@ struct rt_cellpub {
     uint32_t key;               /* protection key of this Cell's memory (0: none) */
     uint32_t pkru;              /* the Cell's PKRU value, for diagnostics */
     int32_t tid;                /* the worker thread's Linux tid (handler lookup) */
-    int32_t efd;                /* reserved: no eventfd yet (poll is bounded) */
+    int32_t efd;                /* this Cell's internal eventfd, or -1 (diagnostics) */
     uint32_t cancel;            /* atomic: drop asked this Cell to stop */
     uint32_t cancel_seen;       /* the root task has been cancelled once */
-    uint32_t joiner;            /* reserved for a futex joiner */
+    uint32_t joiner;            /* atomic: joiner Cell id + 1, 0 when none */
     uint32_t parent;            /* spawning Cell's id */
     uint32_t exited;            /* CLONE_CHILD_CLEARTID / CLONE_CHILD_SETTID word */
     uint32_t crit;              /* atomic: helper-pool lock held (escalation) */
@@ -71,10 +71,9 @@ struct rt_cellpub {
     int64_t result_size;        /* trusted sizeof(Pkg[R]) */
     void* stage;                /* key-0 raw mmap: Job in, Pkg out */
     size_t stage_size;          /* mapped bytes of stage */
-    void* endpoint;             /* inline Rx/Tx endpoint word from Job byte 8 */
-    uint32_t side;              /* 0 plain, 1 Rx, 2 Tx */
+    void* endpoint_rx;          /* Rx at Job byte 8 (sides 1 and 3) */
+    void* endpoint_tx;          /* Tx at Job byte 8 (side 2) or 16 (side 3) */
     uint32_t ep_owned;          /* atomic: endpoint ownership transferred to this slot */
-    void* result;               /* legacy accessor value (0; result bytes live in stage) */
     char msg[512];
     char where[256];
 } __attribute__((aligned(64)));
@@ -124,17 +123,16 @@ static void rt_cs_stage_free(rt_cellpub* pub) {
     pub->stage_size = 0;
 }
 
-/* A failed spawn before the worker starts gives the endpoint back to the
-   spawning Cell (the caller owns both job and endpoint on failure). */
+/* No thread was launched. Restore both owners before the library drops Job. */
 static void rt_cs_transfer_back(rt_cellpub* pub) {
     if (!__atomic_exchange_n(&pub->ep_owned, 0, __ATOMIC_ACQ_REL)) return;
-    if (!pub->endpoint) return;
-    rt_ring_transfer(pub->endpoint, pub->side == 2, pub->id, pub->parent);
+    if (!rt_ring_transfer(pub->endpoint_rx, pub->endpoint_tx, pub->id, pub->parent))
+        rt_ring_reclaim(pub->id, 1);
 }
 
-/* A worker that failed during startup closed its endpoint as a fault (its
-   owner thread could not run the normal reclaim path). A leftover from the
-   pre-setjmp signal path is closed by the joining/dropping Cell instead. */
+/* A worker that failed during startup closed its endpoints as a fault (its
+   owner thread could not run the normal reclaim path). Any leftover endpoint
+   ownership is closed by the joining/dropping Cell instead. */
 static void rt_cs_settle_endpoint(rt_cellpub* pub) {
     if (__atomic_exchange_n(&pub->ep_owned, 0, __ATOMIC_ACQ_REL))
         rt_ring_reclaim(pub->id, 1);
@@ -320,7 +318,6 @@ __attribute__((noreturn)) static void rt_cell_contain_exit(int64_t code) {
     pub->code = (int32_t)code;
     pub->pkey = -1;
     pub->addr = 0;
-    pub->result = 0;
     rt_cs_copy(pub->msg, sizeof pub->msg, "exit", 4);
     pub->where[0] = 0;
     rt_cell_finish_unwind(pub);
@@ -330,10 +327,6 @@ __attribute__((noreturn)) static void rt_cell_contain_exit(int64_t code) {
    off the altstack; the same entry as the trap path. */
 __attribute__((noreturn, used, noinline)) static void rt_cell_unwound(void* p) {
     rt_cellpub* pub = (rt_cellpub*)p;
-#ifndef RT_CELL_PKRU_AFTER_SIGNAL
-#define RT_CELL_PKRU_AFTER_SIGNAL(pub) ((void)(pub))
-#endif
-    RT_CELL_PKRU_AFTER_SIGNAL(pub);
     rt_cell_unwind(pub->jb);
 }
 
@@ -368,20 +361,6 @@ static int rt_cell_signal_fault(int sig, void* si, void* uc) {
         rt_cell_default_action(sig);
         return 1;
     }
-    if (!pub->jb[6]) {
-        /* Fault during startup before the setjmp point: end this thread. */
-        pub->unwinding = 1;
-        pub->status = RT_CS_PANIC;
-        pub->fault = 1;
-        pub->detail = 128 + sig;
-        pub->code = 128 + sig;
-        pub->pkey = -1;
-        rt_cs_hcopy(pub->msg, sizeof pub->msg, "fault during startup");
-        pub->where[0] = 0;
-        pub->tid = 0;
-        __atomic_store_n(&pub->state, RT_CS_FAULTED, __ATOMIC_RELEASE);
-        SYS(RT_CS_S_EXIT, 0, 0, 0);
-    }
     int code = *(int*)((char*)si + 8);            /* si_code */
     uint64_t addr = *(uint64_t*)((char*)si + 16); /* si_addr */
     int pkey = (sig == 11 && code == 4) ? *(int*)((char*)si + 32) : -1; /* SEGV_PKUERR */
@@ -398,7 +377,6 @@ static int rt_cell_signal_fault(int sig, void* si, void* uc) {
     if (!is_stack && sig == 11 && code != 4 && addr <= ursp && ursp - addr <= 65536) is_stack = 1;
 
     pub->addr = addr;
-    pub->result = 0;
     pub->unwinding = 1;
     if (is_stack) {
         pub->status = RT_CS_STACK;
@@ -452,14 +430,13 @@ __attribute__((noreturn)) static void rt_cell_cancel_unwind(rt_cellpub* pub) {
     pub->code = 0;
     pub->pkey = -1;
     pub->addr = 0;
-    pub->result = 0;
     pub->msg[0] = 0;
     pub->where[0] = 0;
     rt_cell_begin_unwind(pub);
     rt_cell_finish_unwind(pub);
 }
 
-static void rt_cell_cancel_point(void) {
+static void rt_cell_cancel_point(bool parking) {
     if (RTC()->id == 0) return;
     rt_cellpub* pub = RTC()->pub;
     if (!pub || !__atomic_load_n(&pub->cancel, __ATOMIC_ACQUIRE)) return;
@@ -469,7 +446,8 @@ static void rt_cell_cancel_point(void) {
         if (rt_root.state == RT_PARKED) rt_wake(&rt_root);
         return;
     }
-    rt_cell_cancel_unwind(pub);
+    /* Observation (checkpoint/yield) must still return Cancelled during cleanup. */
+    if (parking) rt_cell_cancel_unwind(pub);
 }
 
 /* Raised around the helper pool's lock: a fault while it is held escalates. */
@@ -479,7 +457,7 @@ static void rt_cell_crit_add(int d) {
     if (!pub) return;
     /* Helper threads inherit the Cell's %gs base; only the Cell's own thread
        counts, so a helper taking the pool or ring lock never touches crit. */
-    if ((int32_t)SYS(S_GETTID, 0, 0, 0) != pub->tid) return;
+    if ((int32_t)SYS(S_GETTID, 0, 0, 0) != __atomic_load_n(&pub->tid, __ATOMIC_ACQUIRE)) return;
     if (d > 0) __atomic_add_fetch(&pub->crit, 1, __ATOMIC_ACQ_REL);
     else __atomic_sub_fetch(&pub->crit, 1, __ATOMIC_RELEASE);
 }
@@ -507,18 +485,26 @@ static void rt_cell_thread_setup(rt_cellpub* pub) {
     SYS4(S_RT_SIGPROCMASK, 2, &mask, 0, 8);
 }
 
+/* The terminal state store (release) is paired with the joiner's seq-cst
+   store of pub->joiner + recheck; see rt_cell_wait_terminal(). */
+static void rt_cell_wake_joiner(rt_cellpub* pub) {
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    uint32_t j = __atomic_load_n(&pub->joiner, __ATOMIC_ACQUIRE);
+    if (j) rt_wake_raw_cell(j - 1u);
+}
+
 static void rt_cell_publish_failed(rt_cellpub* pub, int status, int64_t detail,
                                    const char* msg, const char* where) {
     pub->fault = 1;
     pub->unwinding = 1;
     rt_cs_set_fault(pub, status, detail, msg, msg ? 511 : 0, where);
-    pub->result = 0;
-    /* Startup failed before rt_cell_enter: the endpoint moved to this slot
+    /* Startup failed before rt_cell_enter: endpoints moved to this slot
        must be closed as a fault before the terminal state is published. */
     if (__atomic_exchange_n(&pub->ep_owned, 0, __ATOMIC_ACQ_REL))
         rt_ring_reclaim(pub->id, 1);
     pub->tid = 0;
     __atomic_store_n(&pub->state, RT_CS_FAULTED, __ATOMIC_RELEASE);
+    rt_cell_wake_joiner(pub);
 }
 
 /* The worker's user callback runs on a keyed, guarded root stack. */
@@ -528,7 +514,6 @@ static void rt_cell_body(rt_cellpub* pub) {
     /* The unwind target is set before any runtime call, so a signal fault at
        any point after the thread starts returns through sigreturn here. */
     if (rt_cell_setjmp(pub->jb) == 0) {
-        rt_cell_thread_setup(pub);
         while (__atomic_load_n(&pub->state, __ATOMIC_ACQUIRE) == RT_CS_STARTING) {
             SYS4(S_FUTEX, &pub->state, K_FUTEX_WAIT_PRIVATE, RT_CS_STARTING, 0);
         }
@@ -536,6 +521,7 @@ static void rt_cell_body(rt_cellpub* pub) {
             rt_cell_publish_failed(pub, RT_CS_PANIC, 12, "worker start cancelled", "runtime");
             return;
         }
+        rt_cell_thread_setup(pub);
         rt_cell* ctx = rt_cell_enter(pub->id, pub);
         if (!ctx) {
             rt_cell_publish_failed(pub, RT_CS_PANIC, 2, "out of memory", "runtime");
@@ -544,6 +530,8 @@ static void rt_cell_body(rt_cellpub* pub) {
         pub->ctx = ctx;
         pub->key = ctx->key;
         ctx->heap.inline_ok = !rt_check;
+        rt_wake_ensure_self();
+        pub->efd = rt_wake_self_fd();
         pub->root_stk = pub->osstack ? (uint64_t)(uintptr_t)pub->osstack : 0;
         pub->cur_stk = pub->root_stk;
         char* sp = (char*)__builtin_frame_address(0);
@@ -574,38 +562,40 @@ static void rt_cell_body(rt_cellpub* pub) {
             if (pub->result_size > 0 && pub->stage)
                 memcpy(pub->stage, rbox, (size_t)pub->result_size);
             rt_free(rbox);
-            if (rt_check && rt_live != 0)
-                __atomic_add_fetch(&rt_cells_leaked, rt_live, __ATOMIC_ACQ_REL);
             pub->status = RT_CS_OK;
             pub->detail = 0;
             pub->code = 0;
             pub->pkey = -1;
             pub->fault = 0;
         }
-        pub->result = 0;
     }
     /* Reclaim (a normal end, a trap containment or a signal fault). Read the
        context from pub: locals changed after setjmp are not preserved. */
     rt_cell* ctx = pub->ctx;
     pub->unwinding = 1;
-    if (pub->status != RT_CS_OK) { pub->fault = 1; pub->result = 0; }
+    if (pub->status != RT_CS_OK) pub->fault = 1;
     __atomic_store_n(&pub->state, RT_CS_FAULTING, __ATOMIC_RELEASE);
     if (ctx) {
         rt_flush();
         int fault_flag = pub->fault ? 1 : 0;
         rt_ring_reclaim(pub->id, fault_flag);
+        rt_wake_close_self();
         rt_cell_quiesce();
+        if (rt_check && !pub->fault && !pub->cancel_seen && rt_live != 0)
+            __atomic_add_fetch(&rt_cells_leaked, rt_live, __ATOMIC_ACQ_REL);
         rt_cell_fds_close();
     } else if (__atomic_load_n(&pub->ep_owned, __ATOMIC_ACQUIRE)) {
-        /* Startup failed before rt_cell_enter: the endpoint belongs to this
-           slot, so close it as a fault rather than leaving its peer waiting. */
+        /* Startup failed before rt_cell_enter: the endpoints belong to this
+           slot, so close them as a fault rather than leaving peers waiting. */
         rt_ring_reclaim(pub->id, 1);
     }
     __atomic_store_n(&pub->ep_owned, 0, __ATOMIC_RELEASE);
     pub->tid = 0;
+    pub->efd = -1;
     if (ctx) rt_cell_leave(ctx);
     pub->ctx = 0;
     __atomic_store_n(&pub->state, pub->fault ? RT_CS_FAULTED : RT_CS_ENDED, __ATOMIC_RELEASE);
+    rt_cell_wake_joiner(pub);
 }
 
 static void rt_cell_clone_child(void* p) __asm__("rt_cell_clone_child") __attribute__((noreturn, used));
@@ -642,9 +632,11 @@ void* lxllib_cell_spawn(void* (*run)(void*), void* job, int64_t side,
                         int64_t job_size, int64_t result_size) {
     /* Nested workers are not safe on a parent fault yet: only Cell 0 spawns. */
     if (!run || !job || RTC()->id != 0) return 0;
-    if (side < 0 || side > 2) return 0;
+    if (side < 0 || side > 3) return 0;
     if (job_size < 0 || result_size < 0) return 0;
-    if (side != 0 && job_size < 16) return 0;
+    if (side == 3 && job_size != 24) return 0;
+    if (side != 0 && side != 3 && job_size < 16) return 0;
+    rt_wake_ensure_self();
 
     /* Dynamic programs use libc's pthread_create and pthread_join (the
        dynamic linker fills rt_n_libc[3]/[7]); static programs use raw clone
@@ -679,8 +671,6 @@ void* lxllib_cell_spawn(void* (*run)(void*), void* job, int64_t side,
     pub->run = run;
     pub->job_size = job_size;
     pub->result_size = result_size;
-    pub->side = (uint32_t)side;
-    pub->result = 0;
 
     size_t stage_size = 0;
     if (!rt_cs_stage_map(job_size, result_size, &stage_size)) goto fail;
@@ -702,20 +692,23 @@ void* lxllib_cell_spawn(void* (*run)(void*), void* job, int64_t side,
         if (SYS(RT_CS_S_MPROTECT, stk, RT_CS_OGUARD, 0) != 0) goto fail;
     }
 
-    /* The endpoint word is the inline Rx/Tx at Job byte 8 (Job.f is the first
-       8 bytes, the write of A starts at its 8-byte aligned offset). Move its
-       ring ownership to the worker slot before the thread can start. */
+    /* The endpoint words are the inline Rx/Tx (Job.f is the first 8 bytes, A
+       starts at its 8-byte aligned offset): side 1/2 has one at byte 8 and
+       side 3 has Rx at byte 8 and Tx at byte 16. Move ring ownership to the
+       worker slot before the thread can start. */
     if (side != 0) {
         void* ep = 0;
         memcpy(&ep, (const char*)job + 8, sizeof ep);
-        pub->endpoint = ep;
-        int tx = side == 2;
-        if (!rt_ring_transfer(ep, tx, (unsigned)pub->parent, id)) goto fail;
+        if (!ep) goto fail;
+        if (side == 2) pub->endpoint_tx = ep;
+        else pub->endpoint_rx = ep;
+        if (side == 3) {
+            memcpy(&pub->endpoint_tx, (const char*)job + 16, sizeof ep);
+            if (!pub->endpoint_tx) goto fail;
+        }
+        if (!rt_ring_transfer(pub->endpoint_rx, pub->endpoint_tx, pub->parent, id)) goto fail;
         __atomic_store_n(&pub->ep_owned, 1, __ATOMIC_RELEASE);
     }
-
-    /* From here on a Cell exists: fork/setenv/chdir are refused (exit 15). */
-    __atomic_store_n(&rt_cell_spawned, 1, __ATOMIC_RELEASE);
 
     unsigned long all = ~0UL, old = 0;
     SYS4(S_RT_SIGPROCMASK, 2, &all, &old, 8);
@@ -742,6 +735,9 @@ void* lxllib_cell_spawn(void* (*run)(void*), void* job, int64_t side,
         __atomic_store_n(&pub->tid, (int32_t)tid, __ATOMIC_RELEASE);
     }
     SYS4(S_RT_SIGPROCMASK, 2, &old, 0, 8);
+    /* From here on a Cell exists: fork/setenv/chdir are refused (exit 15). */
+    __atomic_store_n(&rt_cell_spawned, 1, __ATOMIC_RELEASE);
+
     /* Spawn succeeded: the caller's Job box is consumed by the runtime. */
     rt_free(job);
     __atomic_store_n(&pub->state, RT_CS_RUNNING, __ATOMIC_RELEASE);
@@ -749,23 +745,24 @@ void* lxllib_cell_spawn(void* (*run)(void*), void* job, int64_t side,
     return (void*)pub;
 
 fail:
-    /* Failure leaves both job and its endpoint with the caller. */
+    /* Failure leaves both job and its endpoints with the caller. */
     rt_cs_transfer_back(pub);
     rt_cs_stage_free(pub);
     if (pub->osstack) SYS(S_MUNMAP, pub->osstack, pub->osstack_size, 0);
     if (pub->altstack) SYS(S_MUNMAP, pub->altstack, RT_CS_ALTSTACK, 0);
     pub->osstack = 0;
     pub->altstack = 0;
-    pub->endpoint = 0;
+    pub->endpoint_rx = 0;
+    pub->endpoint_tx = 0;
     pub->id = 0;
     __atomic_store_n(&pub->state, RT_CS_FREE, __ATOMIC_RELEASE);
     return 0;
 }
 
-/* Cooperative wait: park this task 1 ms at a time so its Cell's reactor keeps
-   running; when lxllib_task_sleep cannot park (cancelled or past the deadline)
-   fall back to a raw 1 ms sleep so the loop never busy-spins. */
-static void rt_cell_wait_terminal(rt_cellpub* pub) {
+/* Fallback when this Cell has no eventfd/epoll: park 1 ms at a time so its
+   reactor keeps running; a cancelled or expired park falls back to a raw
+   1 ms sleep so the loop never busy-spins. */
+static void rt_cell_wait_terminal_fallback(rt_cellpub* pub) {
     for (;;) {
         uint32_t st = __atomic_load_n(&pub->state, __ATOMIC_ACQUIRE);
         if (st >= RT_CS_ENDED) return;
@@ -778,13 +775,61 @@ static void rt_cell_wait_terminal(rt_cellpub* pub) {
     }
 }
 
+/* Park the calling task until pub reaches ENDED/FAULTED, woken by the target's
+   eventfd write or by the periodic same-Cell scan. The joiner flag is stored
+   before the terminal recheck with a seq-cst fence, paired with the target's
+   state store-release + seq-cst fence + joiner load; exactly one side sees the
+   other, so no wakeup is lost around the sleep. */
+static void rt_cell_wait_terminal(rt_cellpub* pub) {
+    rt_wake_ensure_self();
+    if (!rt_wake_self_active()) {
+        rt_cell_wait_terminal_fallback(pub);
+        return;
+    }
+    rt_cell* cell = RTC()->self;
+    uint32_t me = (uint32_t)RTC()->id + 1u;
+    for (;;) {
+        uint32_t st = __atomic_load_n(&pub->state, __ATOMIC_ACQUIRE);
+        if (st >= RT_CS_ENDED) {
+            if (__atomic_load_n(&pub->joiner, __ATOMIC_ACQUIRE) == me)
+                __atomic_store_n(&pub->joiner, 0, __ATOMIC_RELEASE);
+            return;
+        }
+        __atomic_store_n(&pub->joiner, me, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        st = __atomic_load_n(&pub->state, __ATOMIC_ACQUIRE);
+        if (st >= RT_CS_ENDED) {
+            if (__atomic_load_n(&pub->joiner, __ATOMIC_ACQUIRE) == me)
+                __atomic_store_n(&pub->joiner, 0, __ATOMIC_RELEASE);
+            return;
+        }
+        rt_jwait jw;
+        jw.next = cell->jwaits;
+        jw.state = &pub->state;
+        jw.terminal = RT_CS_ENDED;
+        jw.task = rt_cur;
+        cell->jwaits = &jw;
+        /* Join consumes the handle: a task deadline cannot abandon the worker. */
+        rt_park(false, "cells: wait");
+        struct rt_jwait** pp = &cell->jwaits;
+        while (*pp && *pp != &jw) pp = &(*pp)->next;
+        if (*pp == &jw) *pp = jw.next;
+        st = __atomic_load_n(&pub->state, __ATOMIC_ACQUIRE);
+        if (st >= RT_CS_ENDED) {
+            if (__atomic_load_n(&pub->joiner, __ATOMIC_ACQUIRE) == me)
+                __atomic_store_n(&pub->joiner, 0, __ATOMIC_RELEASE);
+            return;
+        }
+    }
+}
+
 void* lxllib_cell_join(void* handle) {
     rt_cellpub* pub = rt_cell_handle(handle);
     if (!pub) return 0;
     rt_cell_wait_terminal(pub);
     pub->joined = 1;
     rt_cs_settle_endpoint(pub);
-    if (pub->status != RT_CS_OK || !pub->stage) return 0;
+    if (pub->status != RT_CS_OK || pub->cancel_seen || !pub->stage) return 0;
     size_t n = (size_t)pub->result_size;
     void* pkg = rt_alloc(n);
     if (n) memcpy(pkg, pub->stage, n);
@@ -803,12 +848,6 @@ int64_t lxllib_cell_detail(void* handle) {
     rt_cellpub* pub = rt_cell_handle(handle);
     if (!pub) return -1;
     return pub->detail;
-}
-
-int64_t lxllib_cell_result(void* handle) {
-    rt_cellpub* pub = rt_cell_handle(handle);
-    if (!pub) return 0;
-    return (int64_t)(intptr_t)pub->result;
 }
 
 const char* lxllib_cell_message(void* handle) {
@@ -833,7 +872,11 @@ void lxllib_cell_drop(void* handle) {
     rt_cellpub* pub = rt_cell_handle(handle);
     if (!pub) return;
     uint32_t st = __atomic_load_n(&pub->state, __ATOMIC_ACQUIRE);
-    if (st < RT_CS_ENDED) __atomic_store_n(&pub->cancel, 1, __ATOMIC_RELEASE);
+    if (st < RT_CS_ENDED) {
+        __atomic_store_n(&pub->cancel, 1, __ATOMIC_RELEASE);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        rt_wake_cell(pub->id);
+    }
     rt_cell_wait_terminal(pub);
     rt_cs_settle_endpoint(pub);
     if (!pub->joined && pub->status != RT_CS_OK) {
@@ -865,10 +908,9 @@ void lxllib_cell_drop(void* handle) {
     pub->run = 0;
     pub->job_size = 0;
     pub->result_size = 0;
-    pub->endpoint = 0;
-    pub->side = 0;
+    pub->endpoint_rx = 0;
+    pub->endpoint_tx = 0;
     pub->ep_owned = 0;
-    pub->result = 0;
     pub->tid = 0;
     pub->id = 0;
     __atomic_store_n(&pub->state, RT_CS_FREE, __ATOMIC_RELEASE);

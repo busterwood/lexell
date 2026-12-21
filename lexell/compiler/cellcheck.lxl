@@ -1,9 +1,9 @@
 // cellcheck: worker safety for Cells, on the IR after emit (design/cells.md 10.3).
 //
-// The function given to cell.spawn (and spawnRx/spawnTx), and everything it can reach, may
-// not read or write a var or once global, and may not reach the effects that belong to Cell 0
-// (signals, task.workers, proc.fork, setenv/unsetenv/chdir, the user database). Roots are the
-// statically named f arguments of the calls to the library module cell's spawn functions.
+// The function given to cell.spawn, and everything it can reach, may not read or write a var
+// or once global, and may not reach the effects that belong to Cell 0 (signals, task.workers,
+// proc.fork, fork/vfork/system, setenv/unsetenv/putenv/clearenv/chdir/fchdir, the user database).
+// Roots are the statically named f arguments of calls to the library module cell's spawn.
 // Calls through function values follow every address-taken function of the type (the same
 // conservative rule as kernel.lxl), or the trampolines of the function; an indirect call
 // with no known target is refused. Calls into the library are walked like any other body.
@@ -14,6 +14,7 @@
 
 import "strings"
 import "./ir"
+import "./irwalk"
 
 const CELL_PREFIXES: []str = ["lxllib_cell_", "lxllib_ring_", "lxllib_arena_", "lxllib_x_"]
 
@@ -24,7 +25,7 @@ type CellWalk = record {
     seen: []bool
     from: []int                 // the function that reached it, -1 for a root
     rootAt: []str               // the spawn call's "file:line"
-    rootLabel: []str            // spawn, spawnRx or spawnTx
+    rootLabel: []str            // the spawn call label (spawn)
     queue: []int
     head: int
 }
@@ -39,18 +40,22 @@ fn isCellRuntimeName(name: &str): bool {
     return false
 }
 
-// The two probes that the native MPK fixtures call directly (native/rt.c).
-fn isCellTestHook(name: &str): bool {
-    return name == "lxllib_cell_test_address" || name == "lxllib_cell_test_poke"
-}
-
 fn isUserDb(name: &str): bool {
     return match name {
         "getpwnam" { true } "getpwuid" { true } "getpwent" { true } "setpwent" { true }
-        "endpwent" { true } "getpwnam_r" { true } "getpwuid_r" { true }
+        "endpwent" { true } "getpwnam_r" { true } "getpwuid_r" { true } "getpwent_r" { true }
+        "fgetpwent" { true }
         "getgrnam" { true } "getgrgid" { true } "getgrent" { true } "setgrent" { true }
-        "endgrent" { true } "getgrouplist" { true } "initgroups" { true }
-        "getlogin" { true } "getlogin_r" { true }
+        "endgrent" { true } "getgrnam_r" { true } "getgrgid_r" { true } "getgrent_r" { true }
+        "fgetgrent" { true } "getgrouplist" { true } "initgroups" { true }
+        "getspnam" { true } "getspnam_r" { true } "getspent" { true } "getspent_r" { true }
+        "setspent" { true } "endspent" { true } "fgetspent" { true }
+        "getlogin" { true } "getlogin_r" { true } "cuserid" { true }
+        "getutent" { true } "getutent_r" { true } "setutent" { true } "endutent" { true }
+        "getutid" { true } "getutid_r" { true } "getutline" { true } "getutline_r" { true }
+        "pututline" { true } "getutxent" { true } "getutxent_r" { true } "setutxent" { true }
+        "endutxent" { true } "getutxid" { true } "getutxid_r" { true } "getutxline" { true }
+        "getutxline_r" { true } "pututxline" { true }
         else { false }
     }
 }
@@ -63,9 +68,12 @@ fn effectWhy(name: &str): str {
     if strings.startsWith(name, "lxllib_workers_") {
         return "task.workers or fork (" + name + ")"
     }
-    if name == "lxllib_proc_fork" { return "fork (" + name + ")" }
-    if name == "setenv" || name == "unsetenv" { return "the process environment (" + name + ")" }
-    if name == "chdir" { return "the process working directory (" + name + ")" }
+    if name == "lxllib_proc_fork" || name == "fork" || name == "vfork" { return "fork (" + name + ")" }
+    if name == "system" { return "a shell command (" + name + ")" }
+    if name == "setenv" || name == "unsetenv" || name == "putenv" || name == "clearenv" {
+        return "the process environment (" + name + ")"
+    }
+    if name == "chdir" || name == "fchdir" { return "the process working directory (" + name + ")" }
     if isUserDb(name) { return "the user database (" + name + ")" }
     return ""
 }
@@ -74,10 +82,12 @@ fn effectDetail(name: &str, why: &str): str {
     if strings.startsWith(name, "lxllib_sig_") || strings.startsWith(name, "lxllib_creg_") {
         return why + ": signals belong to Cell 0"
     }
-    if strings.startsWith(name, "lxllib_workers_") || name == "lxllib_proc_fork" {
+    if strings.startsWith(name, "lxllib_workers_") || name == "lxllib_proc_fork" ||
+            name == "fork" || name == "vfork" || name == "system" {
         return why + ": fork is unsafe once Cells exist"
     }
-    if name == "setenv" || name == "unsetenv" || name == "chdir" {
+    if name == "setenv" || name == "unsetenv" || name == "putenv" || name == "clearenv" ||
+            name == "chdir" || name == "fchdir" {
         return why + ": it is shared by every Cell"
     }
     if isUserDb(name) { return why + ": its static parse state is shared by threads" }
@@ -108,29 +118,6 @@ fn directCallee(p: &ir.Ir, x: int): int {
     let c = p.nodes[x].a
     if p.nk(c) != ir.E_DECAY || p.nk(p.nodes[c].a) != ir.E_FUNC { return -1 }
     return p.nodes[p.nodes[c].a].a
-}
-
-fn kids(p: &ir.Ir, x: int): []int {
-    var out: []int = []
-    let n = p.nodes[x]
-    let kk = if n.k >= 0 && n.k < len(ir.KIDS) { ir.KIDS[n.k] } else { -1 }
-    if kk == ir.K_A || kk == ir.K_AB || kk == ir.K_ABC || kk == ir.K_FOR || kk == ir.K_CALL { if n.a >= 0 { append(mut &out, n.a) } }
-    if kk == ir.K_AB || kk == ir.K_ABC || kk == ir.K_FOR { if n.b >= 0 { append(mut &out, n.b) } }
-    if kk == ir.K_ABC || kk == ir.K_FOR { if n.c >= 0 { append(mut &out, n.c) } }
-    if kk == ir.K_FOR { if n.d >= 0 { append(mut &out, n.d) } }
-    if kk == ir.K_CALL || kk == ir.K_CLIT { if n.b >= 0 { for j in 0..p.listLen(n.b) { append(mut &out, p.listAt(n.b, j)) } } }
-    if kk == ir.K_BLOCK { if n.a >= 0 { for j in 0..p.listLen(n.a) { append(mut &out, p.listAt(n.a, j)) } } }
-    if kk == ir.K_DECL {
-        if n.b >= 0 { append(mut &out, n.b) }
-        if n.c >= 0 { for j in 0..p.listLen(n.c) { append(mut &out, p.listAt(n.c, j)) } }
-    }
-    return out
-}
-
-fn funcIn(p: &ir.Ir, x0: int): int {
-    var x = x0
-    while x >= 0 && (p.nk(x) == ir.E_IENT || p.nk(x) == ir.E_CAST || p.nk(x) == ir.E_DECAY) { x = p.nodes[x].a }
-    return if x >= 0 && p.nk(x) == ir.E_FUNC { p.nodes[x].a } else { -1 }
 }
 
 fn copyInts(xs: &[]int): []int {
@@ -266,7 +253,7 @@ fn walk(p: &ir.Ir, k: mut &CellWalk, f: int, x: int, bound: bool) {
             }
         }
     }
-    for c in kids(p, x) { walk(p, k, f, c, bound) }
+    for c in irwalk.kids(p, x) { walk(p, k, f, c, bound) }
 }
 
 // The checker's temporary locals are named t<N>; source variables are v_<name>_<n>, so a
@@ -284,7 +271,7 @@ fn isCompilerTemp(s: &str): bool {
 fn declInit(p: &ir.Ir, x: int, l: int): int {
     if x < 0 { return -1 }
     if p.nk(x) == ir.S_DECL && p.nodes[x].a == l { return p.nodes[x].b }
-    for c in kids(p, x) {
+    for c in irwalk.kids(p, x) {
         let r = declInit(p, c, l)
         if r >= 0 { return r }
     }
@@ -314,7 +301,7 @@ fn namedFn(p: &ir.Ir, f: int, x0: int): int {
 
 fn firstStr(p: &ir.Ir, x: int): str {
     if p.nk(x) == ir.E_STR { return p.strs[p.nodes[x].v].clone() }
-    for c in kids(p, x) {
+    for c in irwalk.kids(p, x) {
         let s = firstStr(p, c)
         if len(s) > 0 { return s }
     }
@@ -351,12 +338,10 @@ fn scanTree(p: &ir.Ir, k: mut &CellWalk, f: int, x: int, callee: bool, found: mu
             let nm = if p.funcs[fg].isExtern { p.funcs[fg].asmName.clone() } else { p.funcs[fg].name.clone() }
             if isCellRuntimeName(&nm) {
                 found = true
-                if !isCellTestHook(&nm) {
-                    if f < 0 || !p.cellFns.has(&p.funcs[f].name) {
-                        let at = if f >= 0 { baseLoc(p, f) } else { "cell runtime extern" }
-                        writeFd(2, at + ": cell runtime extern '" + nm + "' cannot be called directly (use the cell library)\n")
-                        exit(1)
-                    }
+                if f < 0 || !p.cellFns.has(&p.funcs[f].name) {
+                    let at = if f >= 0 { baseLoc(p, f) } else { "cell runtime extern" }
+                    writeFd(2, at + ": cell runtime extern '" + nm + "' cannot be called directly (use the cell library)\n")
+                    exit(1)
                 }
             }
         }
@@ -367,10 +352,10 @@ fn scanTree(p: &ir.Ir, k: mut &CellWalk, f: int, x: int, callee: bool, found: mu
         }
         return
     }
-    if nk == ir.E_CLIT && p.nodes[x].b >= 0 && p.listLen(p.nodes[x].b) == 2 {
-        let trTramp = funcIn(p, p.listAt(p.nodes[x].b, 0))
-        let trFunc = funcIn(p, p.listAt(p.nodes[x].b, 1))
-        if trTramp >= 0 && trFunc >= 0 {
+    if irwalk.isClosureLit(p, x) {
+        let trTramp = irwalk.funcIn(p, p.listAt(p.nodes[x].b, 0))
+        let trFunc = irwalk.funcIn(p, p.listAt(p.nodes[x].b, 1))
+        if trTramp >= 0 && trFunc >= 0 && irwalk.isClosureGlue(p, trTramp) {
             let li = k.tramps.getOr(&trTramp, -1)
             if li < 0 {
                 k.tramps.put(trTramp, len(k.tlists))
@@ -404,14 +389,14 @@ fn scanTree(p: &ir.Ir, k: mut &CellWalk, f: int, x: int, callee: bool, found: mu
             for j in 0..p.listLen(spArgs) { scanTree(p, k, f, p.listAt(spArgs, j), false, found) }
             return
         }
-        let ks = kids(p, x)
+        let ks = irwalk.kids(p, x)
         for j in 0..len(ks) {
             let direct = j == 0 && dc >= 0
             scanTree(p, k, f, if direct { p.nodes[ks[j]].a } else { ks[j] }, direct, found)
         }
         return
     }
-    for c in kids(p, x) { scanTree(p, k, f, c, false, found) }
+    for c in irwalk.kids(p, x) { scanTree(p, k, f, c, false, found) }
 }
 
 pub fn check(p: mut &ir.Ir) {

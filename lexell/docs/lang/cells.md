@@ -72,11 +72,12 @@ with `Err(CellError.Spawn)` when the runtime returns no handle.
   directly as `cell.spawn(f, arg)`. A closure, a function value, a parameter or
   a local holding a function is refused, as is using `cell.spawn` itself as a
   function value. The compiler reports the error at the call.
-- The argument `A` must be plain, or exactly a top-level `cell.Tx[T]` or
-  `cell.Rx[T]` with plain `T`. The result `R` must be plain. Endpoints cannot be
-  nested in a record, array or message, and cannot be returned as `R`. For now
-  this means one endpoint can be handed to a worker per spawn; a one-way
-  channel plus the worker's return value covers request/reply.
+- The argument `A` can be plain, a `cell.Tx[T]` or `cell.Rx[T]`, or a
+  `cell.Ports[I, O]` containing one input `rx: Rx[I]` and one output
+  `tx: Tx[O]`. For example, give a worker the receiving end of a request
+  channel and the sending end of a reply channel. Each message type must
+  be plain and fit in 64 bytes. The result `R` must be plain. Other records,
+  arrays, messages and results cannot contain endpoints.
 - Moving an endpoint into `spawn` transfers ownership of that ring side to the
   worker Cell. The worker binds it to a mutable local (for example
   `var rx = rx0`) and drops it to close its side.
@@ -103,8 +104,8 @@ Not plain: `str`, `[]T`, `ptr`, any borrow or slice, a function type, closure
 or `box`, a boxed record or closed type, `rc`/`task.Shared`, a type with
 `drop`, a recursive inline type, and a type parameter not yet concretized.
 Channel messages must also fit inline in **64 bytes**; a larger `T` is a
-compile error. Oversized or non-plain arguments and results are refused at
-`cell.spawn` and `cell.channel`.
+compile error. The 64-byte limit does not apply to plain spawn arguments
+or results.
 
 ## Channels, capacity and closing
 
@@ -164,12 +165,13 @@ deadline (`task.within`) gives `SendError.Timeout(v)` and `RecvError.Timeout`.
 `cell.isolation()` reports the process's fence as `Isolation.Keys(n)` or
 `Isolation.NoKeys`. With protection keys available, the runtime allocates up
 to 15 keys and assigns each Cell a key by `id % n` (so Cells share a key when
-there are more Cells than keys). A write into another Cell's keyed memory
-faults that Cell with `SEGV_PKUERR`, which `join` reports as
-`MemoryViolation` with the key that faulted.
+there are more Cells than keys). A worker writing memory protected by a
+different key faults with `SEGV_PKUERR`. Its `join` reports `MemoryViolation`
+with the fault address and the key that protected it. Workers sharing a key
+are not fenced from each other.
 
-**This is not a security boundary.** Keys 0 and the runtime's shared state
-(rings, globals, the allocator and C library heap) are reachable by every Cell,
+**This is not a security boundary.** Key 0 and the runtime's shared state
+(rings, globals and the C library heap) are reachable by every Cell,
 and unsafe `ffi`/C code can bypass the fence. Treat protection keys as fault
 containment for accidental cross-Cell writes, not as a sandbox; use separate
 processes when the boundary must hold against hostile code.
@@ -178,8 +180,9 @@ If the CPU or kernel lacks OSPKE, if key allocation fails, or when the program
 is started with `LXL_CELL_KEYS=0`, no keys are allocated:
 `cell.isolation()` returns `NoKeys`, Cells still run and channels still work,
 but cross-Cell writes are no longer trapped (`pkey` is `-1` on a memory fault).
-The C backend tests skip key-only checks with exit 77 when `NoKeys` is
-reported.
+Faults in Cell 0, on helper threads, while holding runtime locks or during
+fault cleanup can still terminate the process. The C backend does not yet
+support Cells.
 
 There is no persistence, write-ahead log, checkpoint or crash recovery in this
 layer: a faulted Cell's memory is reclaimed and lost, and nothing restarts it.

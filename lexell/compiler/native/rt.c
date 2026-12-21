@@ -24,9 +24,20 @@ __attribute__((noreturn)) static void rt_cell_contain_panic(lxl_str msg, const c
 __attribute__((noreturn)) static void rt_cell_contain_exit(int64_t code);
 static int rt_cell_signal_fault(int sig, void* si, void* uc);
 static int rt_cell_cancel_pending(void);
-static void rt_cell_cancel_point(void);
+static void rt_cell_cancel_point(bool parking);
 static void rt_cell_crit_add(int d);
 static void rt_cell_set_stack(char* stk);
+/* Cross-Cell eventfd wakeups (native/cell_wake.inc, included at the end). */
+#define RT_CELL_TAG (~(uint64_t)2)
+static void rt_wake_membar_init(void);
+static void rt_wake_ensure_self(void);
+static bool rt_wake_self_active(void);
+static bool rt_wake_has_waits(void);
+static void rt_wake_scan_current(void);
+static int rt_wake_pre_sleep(void);
+static void rt_wake_after_block(void);
+static void rt_wake_on_event(void);
+static void rt_wake_after_fork_reset(void);
 #endif
 
 /* ---- syscalls */
@@ -2225,6 +2236,7 @@ void rt_init(int argc, char** argv) {
     rt_has_shani();
     rt_has_aesni();
     rt_poll_env_cfg();
+    rt_wake_membar_init();
 #endif
     rt_stack_top = __builtin_frame_address(0);
     rt_main_tid = SYS(186, 0, 0, 0);            /* gettid */
@@ -3697,6 +3709,9 @@ int closedir(DIR* d) {
 
 int system(const char* cmd) {
     if (!cmd) return 1;
+#ifdef RT_CELLS
+    rt_cell_refuse_after_spawn("system after the first Cell spawn (fork is unsafe once Cells exist)", "runtime");
+#endif
     i64 pid = SYS(S_FORK, 0, 0, 0);
     if (pid == 0) {
         const char* argv[] = {"sh", "-c", cmd, 0};
@@ -4147,6 +4162,9 @@ static void rt_timer_del(rt_task* t) {
 }
 static void rt_epoll_events(struct k_epoll_event* ev, i64 n) {
     for (i64 i = 0; i < n; i++) {
+#ifdef RT_CELLS
+        if (ev[i].data == RT_CELL_TAG) { rt_wake_on_event(); continue; }
+#endif
         if (ev[i].data == RT_POOL_TAG) { rt_pool_drain(true); continue; }
         if (ev[i].data == RT_SIG_TAG) { rt_sig_read(); continue; }
         int64_t fd = (int64_t)ev[i].data;
@@ -4390,6 +4408,7 @@ static void rt_poll(bool block, const char* w) {
     bool spun = false;
 #ifdef RT_CELLS
     bool wk_cancel_done = false;
+    bool wk_block = false;
 #endif
     int64_t idle_from = 0;                 /* adaptive: when the loop found nothing to run */
     if (rt_spin_ns < 0) {
@@ -4402,10 +4421,11 @@ static void rt_poll(bool block, const char* w) {
     }
     for (;;) {
 #ifdef RT_CELLS
-        if (!wk_cancel_done && RTC()->id != 0 && rt_cell_cancel_pending()) {
+        if (block && !wk_cancel_done && RTC()->id != 0 && rt_cell_cancel_pending()) {
             wk_cancel_done = true;
-            rt_cell_cancel_point();
+            rt_cell_cancel_point(true);
         }
+        rt_wake_scan_current();
 #endif
         int64_t wait = block && !rt_rq_head ? -1 : 0;
         if (rt_nheap) {
@@ -4419,10 +4439,15 @@ static void rt_poll(bool block, const char* w) {
             if (rt_rq_head) wait = 0;
             else if (rt_nheap && wait) wait = rt_heap[0]->wake_at - now;
         }
+#ifndef RT_CELLS
         if (wait < 0 && !rt_nio && !rt_nsig && !rt_njobs) rt_trap(14, "deadlock: every task is parked", w);
-#ifdef RT_CELLS
-        /* No eventfd wake yet: a worker's wait is bounded so a drop's cancel flag is seen. */
-        if (RTC()->id != 0 && (wait < 0 || wait > 10000000)) wait = 10000000;
+#else
+        if (wait < 0 && !rt_nio && !rt_nsig && !rt_njobs && !rt_wake_has_waits())
+            rt_trap(14, "deadlock: every task is parked", w);
+        /* Without the Cell's eventfd the old bounded poll remains the fallback so a remote
+           ring change or a drop's cancel flag is still seen. */
+        if (!rt_wake_self_active() && (RTC()->id != 0 || rt_wake_has_waits()) &&
+            (wait < 0 || wait > 10000000)) wait = 10000000;
 #endif
         if (rt_trim_on < 0) rt_trim_cfg();
         if (!block || rt_rq_head || !rt_trim_on || (rt_mheap.queued < 4 && !rt_mheap.npool)) {
@@ -4475,7 +4500,13 @@ static void rt_poll(bool block, const char* w) {
                 while (rt_mheap.queue && lxllib_heaptrim() && rt_mono() < until) {}
             }
         }
+#ifdef RT_CELLS
+        wk_block = rt_wake_self_active() && wait != 0;
+        if (wk_block && rt_wake_pre_sleep()) continue;
+        if (rt_nio || rt_nsig || rt_njobs || wk_block) {
+#else
         if (rt_nio || rt_nsig || rt_njobs) {
+#endif
             int ms = wait < 0 ? -1 : wait > (int64_t)INT32_MAX * 1000000 ? INT32_MAX
                    : (int)(wait / 1000000 + (wait % 1000000 != 0));
             if (rt_njobs) ms = rt_pool_check(ms);
@@ -4490,6 +4521,9 @@ static void rt_poll(bool block, const char* w) {
                 __atomic_store_n(&rt_pool_asleep, 0, __ATOMIC_RELAXED);
                 rt_epoll_events(ev, n);
             }
+#ifdef RT_CELLS
+            if (wk_block) rt_wake_after_block();
+#endif
         } else if (wait > 0) {
             struct { i64 s, ns; } d = {wait / 1000000000, wait % 1000000000};
             SYS(S_NANOSLEEP, &d, 0, 0);
@@ -4502,7 +4536,12 @@ static void rt_poll(bool block, const char* w) {
     }
 }
 static rt_task* rt_next(const char* w) {
+#ifdef RT_CELLS
+    if ((rt_nio | rt_nsig | rt_nheap | rt_njobs | (rt_wake_has_waits() ? 1 : 0)) &&
+        (++rt_ticks & 63) == 0) rt_poll(false, w);
+#else
     if ((rt_nio | rt_nsig | rt_nheap | rt_njobs) && (++rt_ticks & 63) == 0) rt_poll(false, w);
+#endif
     rt_task* t = rt_dequeue();
     if (!t) { rt_poll(true, w); t = rt_dequeue(); }
     return t;
@@ -4663,10 +4702,14 @@ void* lxllib_task_take(void* p) {
 int64_t lxllib_task_yield(const char* w) {
     rt_nopark(w);
 #ifdef RT_CELLS
-    rt_cell_cancel_point();
+    rt_cell_cancel_point(false);
 #endif
     if (rt_cur->hup_chk_fd) rt_hup_flush(rt_cur);
+#ifdef RT_CELLS
+    if (rt_nio | rt_nsig | rt_nheap | rt_njobs || rt_wake_has_waits()) rt_poll(false, w);
+#else
     if (rt_nio | rt_nsig | rt_nheap | rt_njobs) rt_poll(false, w);
+#endif
     if (rt_rq_head) {
         rt_enqueue(rt_cur);
         rt_switch(rt_dequeue());
@@ -4688,7 +4731,7 @@ int64_t lxllib_task_stack_left(void) {
 int64_t lxllib_task_check(const char* w) {
     rt_nopark(w);
 #ifdef RT_CELLS
-    rt_cell_cancel_point();
+    rt_cell_cancel_point(false);
 #endif
     return rt_cur->cancelled ? 1 : rt_expired() ? 3 : 0;
 }
@@ -5693,6 +5736,9 @@ void lxllib_after_fork(void) {
     rt_loop_pid = SYS(S_GETPID, 0, 0, 0);
     rt_main_tid = SYS(S_GETTID, 0, 0, 0);
     if (rt_epfd >= 0) { SYS(S_CLOSE, rt_epfd, 0, 0); rt_epfd = -1; }
+#ifdef RT_CELLS
+    rt_wake_after_fork_reset();
+#endif
     if (rt_ring >= 0) { SYS(S_CLOSE, rt_ring, 0, 0); rt_ring = -1; }
     rt_uring = -1;
     if (rt_sigfd >= 0) { SYS(S_CLOSE, rt_sigfd, 0, 0); rt_sigfd = -1; }
@@ -5874,6 +5920,9 @@ int64_t lxllib_proc_fork(void) {
         rt_worker_parent = parent;
         rt_worker_base = rt_live;
         if (rt_epfd >= 0) { SYS(S_CLOSE, rt_epfd, 0, 0); rt_epfd = -1; }
+#ifdef RT_CELLS
+        rt_wake_after_fork_reset();
+#endif
         if (rt_ring >= 0) { SYS(S_CLOSE, rt_ring, 0, 0); rt_ring = -1; rt_uring = -1; }
         SYS4(S_RT_SIGPROCMASK, 2, &rt_sup_old, 0, 8);
         SYS(S_PRCTL, 1, K_SIGTERM, 0);                             /* PR_SET_PDEATHSIG */
@@ -7600,17 +7649,27 @@ void freeifaddrs(void* ifa) {
 
 struct rt_iflink { int idx; unsigned flags; char name[32]; };
 
+/* Resolver temporaries also belong to the worker if it faults mid-lookup. */
+#ifdef RT_CELLS
+#define RT_RESOLVER_CLOSE(fd) rt_cell_fd_close(fd)
+#else
+#define RT_RESOLVER_CLOSE(fd) SYS(S_CLOSE, fd, 0, 0)
+#endif
+
 int getifaddrs(void** ifap) {
     *ifap = 0;
     int fd = (int)SYS(S_SOCKET, 16, 2 | 0x80000, 0);   /* AF_NETLINK, SOCK_DGRAM|SOCK_CLOEXEC, NETLINK_ROUTE */
     if (fd < 0) return 0;   /* non-netlink kernel: empty list cleanly */
+#ifdef RT_CELLS
+    rt_cell_fd_mark(fd);
+#endif
 
     struct rt_iflink* links = malloc(128 * sizeof *links);
     uint8_t* rbuf = malloc(16384);
     if (!links || !rbuf) {
         free(links);
         free(rbuf);
-        SYS(S_CLOSE, fd, 0, 0);
+        RT_RESOLVER_CLOSE(fd);
         rt_errno = 12;
         return -1;
     }
@@ -7741,7 +7800,7 @@ int getifaddrs(void** ifap) {
     }
     free(links);
     free(rbuf);
-    SYS(S_CLOSE, fd, 0, 0);
+    RT_RESOLVER_CLOSE(fd);
     *ifap = head;
     return 0;
 }
@@ -7919,6 +7978,9 @@ static int rt_dns_query(const uint8_t ns4[4], const char* host, uint16_t qtype,
 
     int fd = (int)SYS(S_SOCKET, 2, 2 | 0x80000, 17);
     if (fd < 0) return 0;
+#ifdef RT_CELLS
+    rt_cell_fd_mark(fd);
+#endif
     struct rt_sin4 dst;
     memset(&dst, 0, sizeof dst);
     dst.fam = 2;
@@ -7966,7 +8028,7 @@ static int rt_dns_query(const uint8_t ns4[4], const char* host, uint16_t qtype,
             }
         }
     }
-    SYS(S_CLOSE, fd, 0, 0);
+    RT_RESOLVER_CLOSE(fd);
     return found;
 }
 
@@ -8056,6 +8118,9 @@ int getaddrinfo(const char* node, const char* service, const void* hints_p, void
     /* Scan /etc/hosts */
     i64 hfd = SYS(S_OPEN, "/etc/hosts", 0x80000, 0);
     if (hfd >= 0) {
+#ifdef RT_CELLS
+        rt_cell_fd_mark(hfd);
+#endif
         char hbuf[4096], line[1024];
         size_t llen = 0;
         int skip = 0;
@@ -8069,7 +8134,7 @@ int getaddrinfo(const char* node, const char* service, const void* hints_p, void
                         if (line[llen - 1] == '\r') llen--;
                         line[llen] = 0;
                         int e = rt_hosts_line(line, node, fam, socktype, proto, port, &tail);
-                        if (e) { SYS(S_CLOSE, hfd, 0, 0); freeaddrinfo(head); return e; }
+                        if (e) { RT_RESOLVER_CLOSE(hfd); freeaddrinfo(head); return e; }
                     }
                     llen = 0;
                     skip = 0;
@@ -8083,9 +8148,9 @@ int getaddrinfo(const char* node, const char* service, const void* hints_p, void
             if (line[llen - 1] == '\r') llen--;
             line[llen] = 0;
             int e = rt_hosts_line(line, node, fam, socktype, proto, port, &tail);
-            if (e) { SYS(S_CLOSE, hfd, 0, 0); freeaddrinfo(head); return e; }
+            if (e) { RT_RESOLVER_CLOSE(hfd); freeaddrinfo(head); return e; }
         }
-        SYS(S_CLOSE, hfd, 0, 0);
+        RT_RESOLVER_CLOSE(hfd);
     }
 
     if (!head) {
@@ -8106,9 +8171,12 @@ int getaddrinfo(const char* node, const char* service, const void* hints_p, void
     if (!head) {
         i64 rfd = SYS(S_OPEN, "/etc/resolv.conf", 0x80000, 0);
         if (rfd >= 0) {
+#ifdef RT_CELLS
+            rt_cell_fd_mark(rfd);
+#endif
             char rbuf[2048];
             i64 rn = SYS(S_READ, rfd, rbuf, sizeof rbuf - 1);
-            SYS(S_CLOSE, rfd, 0, 0);
+            RT_RESOLVER_CLOSE(rfd);
             if (rn > 0) {
                 rbuf[rn] = 0;
                 char* p = rbuf;
@@ -8140,11 +8208,9 @@ int getaddrinfo(const char* node, const char* service, const void* hints_p, void
     return 0;
 }
 
+#undef RT_RESOLVER_CLOSE
 #ifdef RT_CELLS
 #include "cell_ring.inc"
+#include "cell_wake.inc"
 #include "cell_worker.inc"
-
-/* Native fixtures use these unlinked-unless-referenced probes to exercise SEGV_PKUERR. */
-int64_t lxllib_cell_test_address(void* p) { return (int64_t)(uintptr_t)p; }
-void lxllib_cell_test_poke(int64_t addr) { *(volatile unsigned char*)(uintptr_t)addr = 0; }
 #endif
