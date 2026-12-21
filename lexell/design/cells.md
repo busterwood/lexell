@@ -1212,7 +1212,19 @@ accepted.
   and owned handles. This prototype has one mmap per buffer, no slab cache,
   no public views or explicit FFI pinning, and no `ArenaStr`/`ArenaArray`.
   Compiler checks admit the canonical `ArenaBuf` only at the top-level
-  channel element and Rx/Tx/Ports element positions.
+  channel element, Rx/Tx/Ports element positions, and the `U` of an endpoint
+  message's `cell.Tx[U]` field.
+- **Endpoint messages (Tx-only prototype).** A channel payload `T` can be a
+  `value record` with top-level canonical `cell.Tx[U]` fields (`U` plain or
+  `ArenaBuf`, no explicit drop, up to 8 fields, total ≤64 bytes). The compiler
+  computes field offsets into a packed descriptor passed to ring creation;
+  direct/self endpoint-message types and `Rx` fields are rejected. Ring
+  ownership moves carried `Tx` sides sender → `RT_RING_TRANSIT` on send and
+  transit → receiver on receive under the directory lock. An Rx close/fault
+  closes contained transit `Tx` sides with the close/fault code and wakes
+  their consumers; sender reclamation leaves transit endpoints in peers'
+  queued messages. This unlocks AC3-style request/reply (`Ping`/`Query`
+  carrying `Tx[Reply]`), not the full general tier-C serialization.
 - **SPSC channels.** `cell.channel[T](cap)` gives top-level `Tx[T]`/`Rx[T]`
   endpoints; at most 1024 live rings, cap rounded to a power of two, at least
   2 and at most `1 << 28`; `send`/`recv` park cooperatively, `trySend`/
@@ -1234,7 +1246,9 @@ accepted.
   join cycles; nested spawn is allowed; channel boxes are at most 64
   bytes; spawn takes a plain value, one top-level `Tx[T]`/`Rx[T]` endpoint
   or a `Ports[I, O]` pair (Rx then Tx), and a syntactically named function,
-  not closures/function values or arbitrary nested endpoints. There are no
+  not closures/function values or arbitrary nested endpoints. Endpoint
+  messages carry `Tx` only (no `Rx`, nested endpoint records or value-closed
+  variants). There are no
   `ArenaStr`/`ArenaArray`, general tier-C copies, WAL, persistence or
   recovery in this subset;
   raw `ffi`/C bypasses the fence and keys are not a security boundary. The
@@ -1258,10 +1272,10 @@ accepted.
   key counts and default/disabled io_uring. These are correctness checks, not
   timings. `tools/cells/` holds manual checks and benchmark commands.
 - **Integrated checks:** the `gate.sh quick` passed all 12 steps after the
-  worker/paired-channel changes (533 s, 986 conformance, 136 compiler,
-  537 library, 77 doc, 977 native comparisons at three settings, Windows,
-  native/C self-build, kernel). The ordinary generated `rtx.lxl` stayed
-  byte-identical to the baseline. Arena fixtures cover the 1 MiB address/CRC
+  endpoint-message changes too (429 s, 986 conformance, 136 compiler,
+  537 library, 78 doc examples, 977 native comparisons at three settings,
+  Windows, native/C self-build, kernel). The ordinary generated `rtx.lxl`
+  stayed byte-identical to the baseline. Arena fixtures cover the 1 MiB address/CRC
   pipeline, failed send returns, closed-receiver discard, worker fault
   reclamation, zero length, bounds, slot exhaustion, peer-close/fault
   races, use-after-move and ownership/forgery/extern rejection. The 1 MiB
@@ -1274,11 +1288,28 @@ accepted.
   `tools/cells/reuse.lxl` completed 1,000 rounds of all 31 workers with
   stable fds and mappings; `tools/cells/pingpong.lxl` passed smoke runs with
   0, 2 and 15 keys.
+- **Endpoint messages:** `epmsg_*` fixtures cover Ping/Ports request/reply,
+  multiple endpoints, `ArenaBuf` replies, failed-send endpoint return, generic
+  layout, ownership/rejection diagnostics, Rx-close discard, Tx-close drain,
+  reply-held worker panic (`PeerFaulted` on the reply Rx), and sender panic
+  with queued requests. `tools/cells/reply.lxl` dispatches 128 requests through
+  seven workers with a fresh `Tx[Reply]` in each request and checks totals.
+  Positive fixtures passed the six-way matrix, and the four fault/close
+  fixtures plus `reply.lxl` passed default/`-O`, checked/unchecked and keyless
+  epoll runs; the endpoint fault/close paths also passed 180 repeated checked
+  runs across key counts 0/2/15, and `reply.lxl 1000` passed three checked
+  rounds at the 1024-ring boundary. Ordinary `rtx.lxl` remains byte-identical;
+  seven benchmark binaries and a frozen self-build match the 4b5bd7e6
+  baseline compiler. `fault_mixed_reclaim.lxl` faults a worker holding a
+  file, listening socket, both port rings, an arena buffer and a blocked child,
+  checking stable fds over repeated rounds, arena reuse and all 31 slots.
 - **Nested Cells:** five `nested_spawn_*` fixtures cover plain and Ports
   children, three levels (48 sequential Cells), parent-fault reclamation of a
   blocked child followed by all 31 slots, and the 32-slot limit/free/reuse;
   static and dynamic pthread probes and repeated triple-depth fault probes
   passed. Do not read this as full M2 or nested-join cycle support.
-- **Still open:** full acceptance of M2; general AC3 with transferable reply
-  endpoints; the remaining AC4 deep-copy and arena view/String/Array pieces;
-  the full gate; and the measurements of section 4.3.
+- **Still open:** full acceptance of M2; full AC3 scale (the 8-Cell 128-task
+  mesh uses tier-A messages; `reply.lxl` covers request/reply endpoints
+  without that task mesh); the remaining AC4 deep-copy and arena
+  view/String/Array pieces; the full gate; and the measurements of section
+  4.3.

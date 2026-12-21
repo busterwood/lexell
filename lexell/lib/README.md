@@ -65,7 +65,7 @@ for leaks.
 | `tns.lxl` | 3,308 | Oracle's TNS and TTC protocol, ported from python-oracledb's thin mode: packets, connect (TLS renegotiation over tcps), fast auth and the classic login with the 12c and 11g verifiers, execute, fetch, binds, the value codecs (NUMBER, DATE, TIMESTAMP[ TZ], BINARY_FLOAT/DOUBLE, BOOLEAN), OUT and IN OUT binds, REF CURSORs and implicit results, the bind placeholder parser |
 | `oracle.lxl` | 1,696 | Oracle Database natively over `tns`, for tasks: connection strings, Conn, Value and typed Param binds, buffered Rows, Stream, errors with ORA- codes, transaction[T], call with OUT binds and REF CURSORs, Pool/Lease on `pool` (stages O1 to O3, O5) |
 | `task.lxl` | 702 | concurrent tasks on one thread: Scope, Future, Promise, Shared, all/any, yield, cancellation, sleep, deadlines; signals; worker processes |
-| [`cell.lxl`](../docs/lang/cells.md) | 440 | experimental native Linux x86-64 workers: separate heaps, typed channels, arena buffers, fault handling and joins |
+| [`cell.lxl`](../docs/lang/cells.md) | 444 | experimental native Linux x86-64 workers: separate heaps, typed channels, arena buffers, endpoint messages, fault handling and joins |
 | `par.lxl` | 50 | par.map: a map over a slice on a pool of threads, of a closure the compiler proves pure (design/parallel.md) |
 | `net.lxl` | 1,118 | TCP over IPv4 and IPv6 for tasks: listen (also with SO_REUSEPORT), accept, connect, read, write; name lookup and dial |
 | `udp.lxl` | 660 | non-blocking UDP over IPv4 and IPv6 for tasks (`bind`, `connect`/`connectAddr`, `resolve`, `recvFrom`/`recvFromFor`, `send`/`sendTo`, `tryRecv`/`trySend`, `Sender`) via `lxllib_fd_wait` |

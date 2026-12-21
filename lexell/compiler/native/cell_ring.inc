@@ -12,7 +12,7 @@
    those bytes. put consumes the box with rt_free only on success; get returns
    a fresh Pkg[T] box from rt_alloc with the whole 64-byte slot initialized.
 
-       void* lxllib_ring_create(int64_t cap, int64_t arena);
+       void* lxllib_ring_create(int64_t cap, int64_t arena, int64_t epdesc);
        int64_t lxllib_ring_put(void* r, void* box, int64_t wait, int64_t size);
        void* lxllib_ring_get(void* r, int64_t wait);
        int64_t lxllib_ring_status(void);
@@ -36,7 +36,22 @@
    An arena ring (arena != 0) carries exactly one 8-byte opaque handle per
    message: the body of Pkg[ArenaBuf], a value record { h: int }. The flag is
    immutable and lives in pad4 for the ring's lifetime; a plain ring
-   (arena == 0) keeps the byte-copy path and its lock-free metadata unchanged.
+   (arena == 0, ep_count == 0) keeps the byte-copy path and its lock-free
+   metadata unchanged.
+
+   An endpoint ring (epdesc has count > 0) carries a Pkg[T] value record whose
+   fields at ep_off[0..ep_count-1] are direct Tx[U] pointers. The packed
+   descriptor has count in bits 0..3 (0..8), then one nibble per field at bits
+   4 + 4*i: low three bits are the byte offset / 8 (0..56), the high bit is
+   the side (must be 1 for Tx). The layout is compile-time fixed on the ring;
+   arena + endpoints is refused. The ring directory lock serializes the whole
+   message and endpoint transfer. All endpoint pointers are validated against
+   the live directory by pointer equality before any field is dereferenced or
+   mutated, so a stale or foreign word is rejected without a fault. Put moves
+   every carried Tx side from the sender Cell to RT_RING_TRANSIT before the
+   slot becomes visible; get moves them from RT_RING_TRANSIT to the receiver.
+   An Rx close/fault drains queued slots and closes each contained transit Tx
+   side with the close code, without recursing into that endpoint's Rx queue.
 
    The Exchange Arena registry (native/cell_arena.inc) owns the slot table and
    exports the four functions called here under rt_ring_dir_lock:
@@ -99,7 +114,9 @@ struct rt_cell_ring {
     /* line 4: fixed at creation */
     uint32_t mask, gen, idx, refs;  /* cap - 1, generation, directory index, open sides */
     uint32_t arena;                 /* 1: arena handle ring, 0: plain payload ring (immutable) */
-    char pad4[44];
+    uint32_t ep_count;              /* carried Tx endpoint fields (0..8, immutable) */
+    uint8_t ep_off[8];              /* byte offset of each carried Tx field (multiple of 8) */
+    char pad4[32];
     struct rt_cell_ring_slot {
         uint8_t data[RT_RING_SLOT_BYTES];
     } slots[];
@@ -220,6 +237,21 @@ static int rt_ring_lookup(rt_cell_ring* r, uint32_t* slot_out) {
     return 1;
 }
 
+/* Validate a candidate endpoint pointer from a message word without dereferencing
+   it: only a pointer equal to a live directory entry is accepted. Caller holds
+   rt_ring_lock(). */
+static int rt_ring_find_ptr_locked(rt_cell_ring* p, uint32_t* slot_out) {
+    if (!p) return 0;
+    for (uint32_t i = 0; i < RT_RING_MAX; i++) {
+        rt_ring_entry* e = &rt_ring_dir[i];
+        if (e->live && e->ring == p) {
+            if (slot_out) *slot_out = i;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static size_t rt_ring_bytes(const rt_cell_ring* r) {
     return sizeof(rt_cell_ring) + ((size_t)r->mask + 1) * sizeof(struct rt_cell_ring_slot);
 }
@@ -228,6 +260,32 @@ static size_t rt_ring_bytes(const rt_cell_ring* r) {
    after rt_ring_lock/rt_ring_unlock and before rt_ring_close_locked: the arena
    functions below are called only with rt_ring_dir_lock held. */
 #include "cell_arena.inc"
+
+/* Close one transit Tx side contained in an endpoint message: mark it closed,
+   wake its Rx consumer, drop a ref and unmap the endpoint ring when both sides
+   are gone. No recursion into its Rx queue (a Tx-only payload table is acyclic;
+   put rejects a self-reference). Caller holds rt_ring_lock(). */
+static void rt_ring_close_transit_tx_locked(rt_cell_ring* ep, rt_cell_ring* current,
+                                            uint32_t closed_code) {
+    if (!ep || ep == current) return;
+    uint32_t idx;
+    if (!rt_ring_find_ptr_locked(ep, &idx)) return;
+    if (rt_ring_ld32_acq(&ep->tx_owner) != RT_RING_TRANSIT) return;
+    if (rt_ring_ld32_acq(&ep->tx_closed)) return;
+    __atomic_store_n(&ep->tx_owner, RT_RING_NONE, __ATOMIC_RELAXED);
+    __atomic_store_n(&ep->tx_closed, closed_code, __ATOMIC_RELEASE);
+    rt_wake_ring_produce(ep);
+    if (ep->refs <= 1) ep->refs = 0;
+    else ep->refs--;
+    if (ep->refs) return;
+    size_t bytes = rt_ring_bytes(ep);
+    rt_ring_entry* e = &rt_ring_dir[idx];
+    e->live = 0;
+    e->ring = 0;
+    e->gen = 0;
+    ep->tx_owner = ep->rx_owner = RT_RING_NONE;
+    rt_ring_munmap(ep, bytes);
+}
 
 /* Close one side under the lock; returns the block to unmap, or 0. */
 static rt_cell_ring* rt_ring_close_locked(rt_cell_ring* r, int side, uint32_t closed_code, size_t* bytes) {
@@ -250,8 +308,9 @@ static rt_cell_ring* rt_ring_close_locked(rt_cell_ring* r, int side, uint32_t cl
     __atomic_store_n(closed, closed_code, __ATOMIC_RELEASE);
     if (side == 1) {
         /* A closed Rx discards every undelivered slot at once. An arena ring
-           releases each queued handle under the lock first; only the 8-byte
-           handle payload is inspected, never plain-ring bytes. */
+           releases each queued handle under the lock first; an endpoint ring
+           closes each contained transit Tx side. Plain-ring bytes are never
+           scanned or interpreted as handles. */
         uint64_t h = rt_ring_ld64_acq(&r->head);
         if (r->arena) {
             uint64_t t = rt_ring_ld64_acq(&r->tail);
@@ -259,6 +318,18 @@ static rt_cell_ring* rt_ring_close_locked(rt_cell_ring* r, int side, uint32_t cl
                 uint64_t handle;
                 memcpy(&handle, r->slots[t & r->mask].data, sizeof handle);
                 rt_arena_discard_locked(handle);
+                t++;
+            }
+        } else if (r->ep_count) {
+            uint64_t t = rt_ring_ld64_acq(&r->tail);
+            uint32_t count = r->ep_count <= 8u ? r->ep_count : 0u;
+            while (t != h) {
+                struct rt_cell_ring_slot* s = &r->slots[t & r->mask];
+                for (uint32_t i = 0; i < count; i++) {
+                    rt_cell_ring* ep = 0;
+                    memcpy(&ep, s->data + r->ep_off[i], sizeof ep);
+                    rt_ring_close_transit_tx_locked(ep, r, closed_code);
+                }
                 t++;
             }
         }
@@ -302,6 +373,56 @@ static int rt_ring_box_ok(void* box, int64_t size) {
     size_t max_bs = class_size[class_of(RT_RING_SLOT_BYTES)];
     if (bs < (size_t)size) return 0;
     if (max_bs && bs > max_bs) return 0;
+    return 1;
+}
+
+/* Decode the packed endpoint descriptor at creation. Returns the field count
+   0..8, or -1 when the descriptor is malformed (negative, extra high bits,
+   count > 8, non-Tx side bit, a bad offset or a duplicate offset). */
+static int rt_ring_decode_epdesc(int64_t desc, uint8_t offs[8]) {
+    if (desc < 0) return -1;
+    if (((uint64_t)desc) >> 36) return -1;
+    uint32_t count = (uint32_t)(desc & 0xf);
+    if (count > 8) return -1;
+    uint32_t used = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t nib = (uint32_t)(((uint64_t)desc >> (4u + 4u * i)) & 0xfu);
+        if ((nib & 8u) == 0) return -1;              /* side must be 1 (Tx) */
+        uint32_t off8 = nib & 7u;
+        uint32_t off = off8 * 8u;
+        if (off > RT_RING_SLOT_BYTES - 8u) return -1;
+        if (used & (1u << off8)) return -1;          /* duplicate offset */
+        used |= 1u << off8;
+        offs[i] = (uint8_t)off;
+    }
+    for (uint32_t i = count; i < 8; i++) offs[i] = 0;
+    return (int)count;
+}
+
+/* Validate every carried endpoint pointer in a box/slot before any ownership
+   mutation. expected_owner is the sender Cell id on put and RT_RING_TRANSIT
+   on get. All pointers must be live rings, distinct, not the carrying ring
+   itself, with an open Tx side. Caller holds rt_ring_lock(). */
+static int rt_ring_ep_collect_locked(rt_cell_ring* r, const uint8_t* data,
+                                     uint32_t expected_owner, rt_cell_ring** eps,
+                                     uint32_t* idxs) {
+    uint32_t count = r->ep_count;
+    if (!count || count > 8u) return 0;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t off = r->ep_off[i];
+        if (off > RT_RING_SLOT_BYTES - 8u) return 0;
+        rt_cell_ring* ep = 0;
+        memcpy(&ep, data + off, sizeof ep);
+        if (!ep || ep == r) return 0;
+        for (uint32_t j = 0; j < i; j++)
+            if (eps[j] == ep) return 0;
+        uint32_t idx;
+        if (!rt_ring_find_ptr_locked(ep, &idx)) return 0;
+        if (rt_ring_ld32_acq(&ep->tx_closed)) return 0;
+        if (rt_ring_ld32_acq(&ep->tx_owner) != expected_owner) return 0;
+        eps[i] = ep;
+        idxs[i] = idx;
+    }
     return 1;
 }
 
@@ -459,9 +580,166 @@ static void* rt_ring_get_arena(rt_cell_ring* r, int64_t wait) {
     }
 }
 
+/* ---- endpoint rings (design/cells.md 9.1, AC3 reply endpoints) */
+
+/* Put one Pkg[T] carrying direct Tx endpoint fields. Under the ring lock the
+   closed/full recheck, descriptor-size check, validation of every carried Tx
+   side (live, distinct, not this ring, open, owned by this Cell), the atomic
+   move of all of them to RT_RING_TRANSIT, the slot copy and the head release
+   are one transaction. Any refusal before mutation leaves every owner as it
+   was and the box owned by the caller. Wakes and the box free run after unlock. */
+static int64_t rt_ring_put_endpoint(rt_cell_ring* r, void* box, int64_t wait, int64_t size) {
+    rt_cell* self = RTC()->self;
+    if (!self) return rt_ring_record_status(RT_RING_CLOSED);
+    unsigned from = (unsigned)self->id;
+    if (from >= RT_RING_MAX_CELLS) return rt_ring_record_status(RT_RING_CLOSED);
+    uint32_t burst = 0;
+    for (;;) {
+        rt_ring_lock();
+        uint32_t own = rt_ring_ld32_acq(&r->tx_closed);
+        if (own) {
+            rt_ring_unlock();
+            return rt_ring_record_status(own == 2 ? RT_RING_PEER_FAULT : RT_RING_CLOSED);
+        }
+        uint32_t rx = rt_ring_ld32_acq(&r->rx_closed);
+        if (rx) {
+            rt_ring_unlock();
+            return rt_ring_record_status(rx == 2 ? RT_RING_PEER_FAULT : RT_RING_CLOSED);
+        }
+        uint64_t head = rt_ring_ld64_acq(&r->head);
+        uint64_t tail = rt_ring_ld64_acq(&r->tail);
+        if (head - tail > (uint64_t)r->mask) {
+            if (!wait) {
+                rt_ring_unlock();
+                return rt_ring_record_status(RT_RING_FULL_EMPTY);
+            }
+            rt_ring_unlock();
+            int c = rt_wake_ring_wait(r, 1, &burst);
+            if (c) return rt_ring_record_status(c);
+            continue;
+        }
+        uint32_t count = r->ep_count;
+        if (!count || count > 8u) {
+            rt_ring_unlock();
+            return rt_ring_record_status(RT_RING_CLOSED);
+        }
+        int fits = 1;
+        for (uint32_t i = 0; i < count; i++) {
+            uint32_t off = r->ep_off[i];
+            if (off > RT_RING_SLOT_BYTES - 8u ||
+                (uint64_t)off + 8u > (uint64_t)size) {
+                fits = 0;
+                break;
+            }
+        }
+        if (!fits) {
+            rt_ring_unlock();
+            return rt_ring_record_status(RT_RING_CLOSED);
+        }
+        rt_cell_ring* eps[8];
+        uint32_t idxs[8];
+        if (!rt_ring_ep_collect_locked(r, (const uint8_t*)box, from, eps, idxs)) {
+            rt_ring_unlock();
+            return rt_ring_record_status(RT_RING_CLOSED);
+        }
+        for (uint32_t i = 0; i < count; i++) {
+            rt_ring_list_remove(idxs[i], 0, from);
+            __atomic_store_n(&eps[i]->tx_owner, RT_RING_TRANSIT, __ATOMIC_RELEASE);
+        }
+        struct rt_cell_ring_slot* s = &r->slots[head & r->mask];
+        memset(s->data, 0, RT_RING_SLOT_BYTES);
+        if (size) memcpy(s->data, box, (size_t)size);
+        rt_ring_st64_rel(&r->head, head + 1);
+        rt_ring_unlock();
+        rt_wake_ring_produce(r);
+        rt_wake_scan_current();
+        rt_free(box);
+        return rt_ring_record_status(RT_RING_OK);
+    }
+}
+
+/* Receive one Pkg[T] carrying direct Tx endpoint fields. The receiver's 64-byte
+   box is allocated before the lock. Under the lock the slot is revalidated,
+   every endpoint side is validated live/open/TRANSIT/distinct, then all are
+   moved to this Cell id (owner index added), copied to the box and tail is
+   released. Queued messages drain after Tx close. On error the box is freed
+   after unlock and the status is recorded. */
+static void* rt_ring_get_endpoint(rt_cell_ring* r, int64_t wait) {
+    rt_cell* self = RTC()->self;
+    if (!self) return rt_ring_get_error(RT_RING_CLOSED);
+    unsigned to = (unsigned)self->id;
+    if (to >= RT_RING_MAX_CELLS) return rt_ring_get_error(RT_RING_CLOSED);
+    uint32_t burst = 0;
+    for (;;) {
+        uint32_t own = rt_ring_ld32_acq(&r->rx_closed);
+        if (own) return rt_ring_get_error(RT_RING_CLOSED);
+        uint64_t t = rt_ring_ld64_acq(&r->tail);
+        uint64_t head = rt_ring_ld64_acq(&r->head);
+        if (t == head) {
+            own = rt_ring_ld32_acq(&r->rx_closed);
+            if (own) return rt_ring_get_error(RT_RING_CLOSED);
+            uint32_t tx = rt_ring_ld32_acq(&r->tx_closed);
+            if (tx) {
+                head = rt_ring_ld64_acq(&r->head);
+                if (t == head)
+                    return rt_ring_get_error(tx == 2 ? RT_RING_PEER_FAULT : RT_RING_CLOSED);
+            } else if (!wait) {
+                return rt_ring_get_error(RT_RING_FULL_EMPTY);
+            } else {
+                int c = rt_wake_ring_wait(r, 0, &burst);
+                if (c) return rt_ring_get_error(c);
+                continue;
+            }
+        }
+        void* box = rt_alloc(RT_RING_SLOT_BYTES);
+        rt_ring_lock();
+        own = rt_ring_ld32_acq(&r->rx_closed);
+        if (own) {
+            rt_ring_unlock();
+            rt_free(box);
+            return rt_ring_get_error(RT_RING_CLOSED);
+        }
+        t = rt_ring_ld64_acq(&r->tail);
+        head = rt_ring_ld64_acq(&r->head);
+        if (t == head) {
+            uint32_t tx = rt_ring_ld32_acq(&r->tx_closed);
+            rt_ring_unlock();
+            rt_free(box);
+            if (tx)
+                return rt_ring_get_error(tx == 2 ? RT_RING_PEER_FAULT : RT_RING_CLOSED);
+            continue;
+        }
+        struct rt_cell_ring_slot* s = &r->slots[t & r->mask];
+        rt_cell_ring* eps[8];
+        uint32_t idxs[8];
+        if (!rt_ring_ep_collect_locked(r, s->data, RT_RING_TRANSIT, eps, idxs)) {
+            rt_ring_unlock();
+            rt_free(box);
+            return rt_ring_get_error(RT_RING_CLOSED);
+        }
+        uint32_t count = r->ep_count;
+        for (uint32_t i = 0; i < count; i++) {
+            __atomic_store_n(&eps[i]->tx_owner, to, __ATOMIC_RELEASE);
+            rt_ring_list_add(idxs[i], 0, to);
+        }
+        memset(box, 0, RT_RING_SLOT_BYTES);
+        memcpy(box, s->data, RT_RING_SLOT_BYTES);
+        rt_ring_st64_rel(&r->tail, t + 1);
+        rt_ring_unlock();
+        rt_wake_ring_consume(r);
+        rt_wake_scan_current();
+        rt_ring_record_status(RT_RING_OK);
+        return box;
+    }
+}
+
 /* ---- the API */
 
-void* lxllib_ring_create(int64_t cap, int64_t arena) {
+void* lxllib_ring_create(int64_t cap, int64_t arena, int64_t epdesc) {
+    uint8_t ep_off[8];
+    int epc = rt_ring_decode_epdesc(epdesc, ep_off);
+    if (epc < 0) return 0;
+    if (arena && epc) return 0;             /* arena and endpoint messages do not mix */
     if (cap < 1) return 0;
     uint64_t want = (uint64_t)cap;
     if (want > (1u << 28)) return 0;
@@ -484,6 +762,9 @@ void* lxllib_ring_create(int64_t cap, int64_t arena) {
     r->tx_closed = r->rx_closed = 0;
     r->need_wakeup = r->need_space = 0;
     r->arena = arena ? 1u : 0u;              /* immutable after creation (pad4) */
+    r->ep_count = (uint32_t)epc;
+    for (uint32_t i = 0; i < 8; i++) r->ep_off[i] = ep_off[i];
+    memset(r->pad4, 0, sizeof r->pad4);
 
     rt_ring_lock();
     uint32_t idx = RT_RING_MAX;
@@ -519,6 +800,7 @@ int64_t lxllib_ring_put(void* rp, void* box, int64_t wait, int64_t size) {
         if (size != (int64_t)sizeof(uint64_t)) return rt_ring_record_status(RT_RING_CLOSED);
         return rt_ring_put_arena(r, box, wait);
     }
+    if (r->ep_count) return rt_ring_put_endpoint(r, box, wait, size);
     uint64_t h = rt_ring_ld64_rlx(&r->head);
     uint64_t ctail = r->ctail;
     uint32_t burst = 0;
@@ -554,6 +836,7 @@ void* lxllib_ring_get(void* rp, int64_t wait) {
     rt_cell_ring* r = (rt_cell_ring*)rp;
     if (!r) return rt_ring_get_error(RT_RING_CLOSED);
     if (r->arena) return rt_ring_get_arena(r, wait);
+    if (r->ep_count) return rt_ring_get_endpoint(r, wait);
     uint64_t t = rt_ring_ld64_rlx(&r->tail);
     uint64_t chead = r->chead;
     uint32_t burst = 0;

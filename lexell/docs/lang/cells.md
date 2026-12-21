@@ -14,14 +14,21 @@ backend: `--c`, `--emit-c`, `--emit-c-json`, `--emit-obj`, `--kernel`,
 `--wasm` and `--target win64` refuse a cell program. This is an experimental
 worker subset, not the full design: it has plain value channels, paired endpoint
 arguments, fault containment and a basic `ArenaBuf`; general `send` payloads
-(including nested endpoints and general deep copies), the other arena types
-and the C backend are not implemented here.
+(including `Rx` endpoints in messages and general deep copies), the other arena
+types and the C backend are not implemented here.
 
 ## A worker and a channel
 
 `cell.channel[T](cap)` returns a `Pipe` with one sending `Tx[T]` and one
 receiving `Rx[T]`. A worker receives one endpoint as its argument and returns a
-plain value through `join`.
+plain value through `join`. A message record `T` may also carry direct
+`cell.Tx[U]` fields (up to eight, with `U` plain or `ArenaBuf`), so a request
+can include the sending side of its own reply channel. Sending moves those
+endpoints to the message; the receiver gets them as owned fields. The endpoint
+fields must be top level in a `value record` with plain other fields, total
+size at most 64 bytes, and no explicit drop method. An endpoint field cannot
+itself contain another endpoint message, and `Rx` fields in messages are not
+supported in this prototype.
 
 ```lxl
 import "cell"
@@ -60,6 +67,42 @@ fn main() {
 // expect: total 50
 ```
 
+A request can carry its own reply endpoint:
+
+```lxl
+import "cell"
+
+type Request = value record { id: int; reply: cell.Tx[int] }
+
+fn worker(rx0: cell.Rx[Request]): int {
+    var rx = rx0
+    match rx.recv() {
+        Ok(req) {
+            let Request{id: id, reply: reply0} = move(req)
+            var reply = reply0
+            reply.send(id * 2).unwrap()
+            return id
+        }
+        Err(_) { return -1 }
+    }
+}
+
+fn main() {
+    let cell.Pipe{tx: reqTx, rx: reqRx} = cell.channel[Request](2)
+    let cell.Pipe{tx: replyTx, rx: replyRx} = cell.channel[int](2)
+    let h = cell.spawn(worker, reqRx).unwrap()
+    {
+        var tx = reqTx
+        tx.send(Request{id: 7, reply: replyTx}).unwrap()
+    }
+    var rx = replyRx
+    println("reply " + rx.recv().unwrap().toStr())
+    println("worker " + h.join().unwrap().toStr())
+}
+// expect: reply 14
+// expect: worker 7
+```
+
 `cell.id()` is `0` for main (Cell 0) and positive for each worker.
 `cell.pinSelf(cpu)` pins the calling Cell's thread to a CPU with
 `sched_setaffinity`, returning `Err(CellError.System(errno))` when the system
@@ -77,9 +120,11 @@ with `Err(CellError.Spawn)` when the runtime returns no handle.
 - The argument `A` can be plain, a `cell.Tx[T]` or `cell.Rx[T]`, or a
   `cell.Ports[I, O]` containing one input `rx: Rx[I]` and one output
   `tx: Tx[O]`. For example, give a worker the receiving end of a request
-  channel and the sending end of a reply channel. Each message type must
-  be plain and fit in 64 bytes. The result `R` must be plain. Other records,
-  arrays, messages and results cannot contain endpoints.
+  channel and the sending end of a reply channel. Each channel payload type
+  must be plain, an `ArenaBuf`, or an endpoint message record as described
+  above, and fit in 64 bytes. The result `R` must be plain. Endpoint records
+  cannot be returned as `R` or nested in another record, array or closed type;
+  `Rx` fields in messages are not supported yet.
 - On a fault or normal end, a worker also cancels and reaps any live cells it
   spawned before its own resources are reclaimed. Nested cells share the same
   32 process-wide slots.
@@ -145,8 +190,9 @@ never park: they return `SendError.Full(v)` and `Ok(None)` respectively.
 `cell.arenaBuf(n)` allocates a key-0 block and returns an owned
 `Result[ArenaBuf, CellError]`; `n < 0` is a panic, and allocation failure is
 `Err(CellError.NoMemory)`. An `ArenaBuf` is a unique private handle. It can
-cross a `cell.channel[cell.ArenaBuf]`, or be the `I` or `O` of a
-`cell.Ports[I, O]` handed to a worker. It cannot be a spawn argument directly,
+cross a `cell.channel[cell.ArenaBuf]`, be the `I` or `O` of a
+`cell.Ports[I, O]` handed to a worker, or be the `U` of a `cell.Tx[U]` field
+in an endpoint message. It cannot be a spawn argument directly,
 a nested field, a plain message field or a join result. Sending moves the
 buffer, and its bytes stay at the same address in every Cell. A failed
 `full`, `closed` or `cancelled` send returns the buffer; a timeout returns it
@@ -221,5 +267,5 @@ There is no persistence, write-ahead log, checkpoint or crash recovery in this
 layer: a faulted Cell's memory is reclaimed and lost, and nothing restarts it.
 Keep durable state in your own storage and handle failures at the application
 level. The full design's additional pieces, including `ArenaStr`/`ArenaArray`,
-borrow views, tier-C deep copies, nested transferable endpoints and the C
+borrow views, tier-C deep copies, `Rx` fields inside messages and the C
 backend, are not part of this subset.

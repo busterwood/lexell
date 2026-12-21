@@ -84,3 +84,15 @@ mapping baseline for dynamically linked programs.
         flock -s ~/tpch/.bench.lock env LXL_CHECK=1 /tmp/cells_$name
         flock -s ~/tpch/.bench.lock env LXL_CHECK=1 LXL_CELL_KEYS=0 LXL_URING=0 /tmp/cells_$name
     done
+
+`reply.lxl [requests]` connects Cell 0 and seven workers, each receiving a
+`cell.Ports[Request, Reply]` whose `Request` carries a fresh `cell.Tx[Reply]`
+endpoint for its own answer. Cell 0 dispatches `requests` round-robin (default
+128, range 1..1000), verifies every per-request reply and each worker's final
+`Reply`, and checks the closed-form totals (`sum(2*i+1) = n*n`); no timing is
+measured or asserted. Each in-flight request holds one reply ring until read,
+so 1000 stays under the runtime's 1024-ring limit.
+
+    flock -s ~/tpch/.bench.lock env LXL_LIB="$PWD/lexell/lib" lexell/compiler/out/lxlc -O lexell/tools/cells/reply.lxl -o /tmp/cells_reply
+    flock -s ~/tpch/.bench.lock env LXL_CHECK=1 /tmp/cells_reply
+    flock -s ~/tpch/.bench.lock env LXL_CHECK=1 LXL_CELL_KEYS=0 LXL_URING=0 /tmp/cells_reply 37

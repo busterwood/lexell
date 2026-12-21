@@ -1216,19 +1216,245 @@ pub fn (pg: &Program) isCellArenaType(t: int): bool {
         pg.tn(t) == 0 && pg.isCellArenaBufDecl(pg.cellArenaBuf)
 }
 
+// What an endpoint-message record scan found. Private to sema: a channel message T with
+// top-level cell.Tx[U] fields (design/cells.md 9, AC3, Tx-only prototype). It is one value
+// record, has no explicit drop method, every non-Tx field is plain inline data, and its
+// total inline size is at most 64 bytes. The packed descriptor passed to the runtime has
+// its low 4 bits as the endpoint count and then one nibble per endpoint in field order at
+// bit 4 + 4*i: low 3 bits = offset / 8, high bit = 1 (Tx).
+type CellEpInfo = value record {
+    hasTx: bool       // the record has at least one direct cell.Tx[U] field
+    undecided: bool   // a field type still mentions a type parameter
+    ok: bool
+    why: str          // a definite reason t is not a valid endpoint message
+    size: int         // inline size in bytes when ok
+    desc: int         // packed endpoint descriptor when ok
+    n: int            // number of direct cell.Tx fields
+}
+
+fn (pg: &Program) cellEpNone(): CellEpInfo {
+    return CellEpInfo{hasTx: false, undecided: false, ok: false, why: "", size: -1, desc: 0, n: 0}
+}
+
+// Whether a cell.Tx[U] field of an endpoint message record has a valid U: plain inline
+// data or the canonical cell.ArenaBuf, never another endpoint message (that would make
+// the endpoint-message graph cyclic). "" when valid, "?" when undecided, else the reason.
+fn (pg: mut &Program) cellEpInnerWhy(u: int): str {
+    if pg.isCellArenaType(u) { return "" }
+    let tri = pg.cellPlainTri(u)
+    if tri == 1 { return "" }
+    if tri < 0 { return "?" }
+    if pg.cellEpDirectTx(u) {
+        return "a cell.Tx message type cannot itself be a channel endpoint message, not " + pg.tstr(u)
+    }
+    return "a cell.Tx message type must be plain or cell.ArenaBuf, not " + pg.tstr(u) +
+        " (" + pg.cellPlainWhy(u) + ")"
+}
+
+// Shallow: whether t is (or follows an alias to) a value record with a direct cell.Tx field.
+// Does not recurse into fields, so a self-referential Tx[Req] field is still rejected.
+fn (pg: mut &Program) cellEpDirectTx(t: int): bool {
+    var seen: []int = []
+    return pg.cellEpDirectTxAt(t, mut &seen)
+}
+
+fn (pg: mut &Program) cellEpDirectTxAt(t: int, seen: mut &[]int): bool {
+    if pg.tk(t) != TK_INST { return false }
+    let d = pg.ta(t)
+    let form = pg.types[d].form
+    if form == sx.F_ALIAS {
+        for x in seen {
+            if x == t { return false }
+        }
+        append(seen, t)
+        let env = pg.declEnv(t)
+        let r = pg.cellEpDirectTxAt(pg.subst(pg.aliasTarget(d), &env), seen)
+        pop(seen)
+        return r
+    }
+    if form != sx.F_RECORD || !pg.types[d].value || pg.types[d].drop >= 0 { return false }
+    let env = pg.declEnv(t)
+    for i in 0..len(pg.types[d].fields) {
+        let ft = pg.subst(pg.types[d].fields[i].ty, &env)
+        if pg.isCellTxType(ft) { return true }
+    }
+    return false
+}
+
+fn (pg: mut &Program) cellEpInfoAt(t: int, seen: mut &[]int): CellEpInfo {
+    if pg.tk(t) != TK_INST { return pg.cellEpNone() }
+    let d = pg.ta(t)
+    let form = pg.types[d].form
+    if form == sx.F_ALIAS {
+        for x in seen {
+            if x == t { return pg.cellEpNone() }
+        }
+        append(seen, t)
+        let env = pg.declEnv(t)
+        let r = pg.cellEpInfoAt(pg.subst(pg.aliasTarget(d), &env), seen)
+        pop(seen)
+        return r
+    }
+    if form != sx.F_RECORD || !pg.types[d].value || pg.types[d].drop >= 0 { return pg.cellEpNone() }
+    let env = pg.declEnv(t)
+    let nf = len(pg.types[d].fields)
+    var off = 0
+    var al = 1
+    var hasTx = false
+    var undecided = false
+    var why = ""
+    var txOffsets: []int = []
+    for i in 0..nf {
+        let f = pg.types[d].fields[i].clone()
+        let ft = pg.subst(f.ty, &env)
+        if pg.isCellTxType(ft) {
+            // The canonical cell.Tx[U] is a one-pointer value record: 8 bytes, align 8.
+            hasTx = true
+            let u = pg.ti(ft, 0)
+            let iw = pg.cellEpInnerWhy(u)
+            if iw == "?" {
+                undecided = true
+            } else if len(iw) > 0 && len(why) == 0 {
+                why = "field '" + f.name + "' is " + iw
+            }
+            off = cellAlignUp(off, 8)
+            append(mut &txOffsets, off)
+            off += 8
+            if al < 8 { al = 8 }
+        } else {
+            let tri = pg.cellPlainTri(ft)
+            if tri == 0 {
+                if len(why) == 0 {
+                    why = "field '" + f.name + "' is " + pg.cellPlainWhy(ft)
+                }
+            } else if tri < 0 {
+                undecided = true
+            } else {
+                let fs = pg.cellPlainSize(ft)
+                let fa = pg.cellPlainAlign(ft)
+                if fs < 0 || fa < 0 {
+                    undecided = true
+                } else {
+                    off = cellAlignUp(off, fa)
+                    off += fs
+                    if fa > al { al = fa }
+                }
+            }
+        }
+    }
+    if !hasTx { return pg.cellEpNone() }
+    if len(why) > 0 {
+        return CellEpInfo{hasTx: true, undecided: false, ok: false, why: why, size: -1, desc: 0, n: len(txOffsets)}
+    }
+    var info = CellEpInfo{hasTx: true, undecided: false, ok: false, why: "", size: -1, desc: 0, n: len(txOffsets)}
+    if undecided || pg.hasTp(t, &[]) || pg.hasSelf(t) {
+        info.undecided = true
+        return info
+    }
+    let n = len(txOffsets)
+    if n > 8 {
+        info.why = "a channel message can carry at most 8 cell.Tx endpoints (has " + intToStr(n) + ")"
+        return info
+    }
+    let size = cellAlignUp(off, al)
+    if size > 64 {
+        info.why = "a channel message with cell.Tx endpoints must be at most 64 bytes (" +
+            intToStr(size) + " bytes)"
+        return info
+    }
+    var desc = n
+    var seenOffsets: []int = []
+    for i in 0..n {
+        let o = txOffsets[i]
+        let k = o / 8
+        if o % 8 != 0 || k < 0 || k > 7 {
+            info.why = "a cell.Tx endpoint field at offset " + intToStr(o) + " cannot be encoded"
+            return info
+        }
+        for prev in seenOffsets {
+            if prev == o {
+                info.why = "two cell.Tx endpoint fields share offset " + intToStr(o)
+                return info
+            }
+        }
+        append(mut &seenOffsets, o)
+        // Low 3 bits: offset / 8; high bit: 1 (Tx endpoint).
+        desc = desc | ((8 | k) << (4 + 4 * i))
+    }
+    info.ok = true
+    info.size = size
+    info.desc = desc
+    return info
+}
+
+fn (pg: mut &Program) cellEpInfo(t: int): CellEpInfo {
+    var seen: []int = []
+    return pg.cellEpInfoAt(t, mut &seen)
+}
+
+// Whether t is a value record with direct cell.Tx fields (valid or not); diagnostics use
+// this to distinguish a channel message with endpoints from a plain payload.
+pub fn (pg: mut &Program) cellEndpointHasTx(t: int): bool {
+    return pg.cellEpInfo(t).hasTx
+}
+
+// Whether t is a valid channel message with top-level Tx endpoint fields.
+pub fn (pg: mut &Program) cellEndpointIsMsg(t: int): bool {
+    return pg.cellEpInfo(t).ok
+}
+
+// Why t is not a valid channel payload (plain, canonical ArenaBuf or endpoint message).
+fn (pg: mut &Program) cellPayloadWhy(t: int): str {
+    let ep = pg.cellEpInfo(t)
+    if len(ep.why) > 0 { return ep.why }
+    return pg.cellPlainWhy(t)
+}
+
 // Whether t is a payload element type a cell channel or Rx/Tx/Ports element may carry:
-// 1 plain, 2 canonical cell.ArenaBuf, 0 not allowed, -1 undecided (a type parameter).
-// The plain predicate itself is not widened: ArenaBuf is admitted only here, at the
-// positions the cell API names.
+// 1 plain, 2 canonical cell.ArenaBuf, 3 endpoint message record with top-level cell.Tx
+// fields, 0 not allowed, -1 undecided (a type parameter). The plain predicate itself is
+// not widened: ArenaBuf and endpoint messages are admitted only here, at the positions
+// the cell API names, and endpoint records nested in plain types are rejected because
+// cellPlainTri sees the drop method of their cell.Tx fields.
 pub fn (pg: mut &Program) cellPayloadTri(t: int): int {
     if pg.isCellArenaType(t) { return 2 }
+    let ep = pg.cellEpInfo(t)
+    if ep.ok { return 3 }
+    if len(ep.why) > 0 { return 0 }
+    if ep.undecided { return -1 }
     return pg.cellPlainTri(t)
 }
 
-fn (pg: mut &Program) cellPayloadSize(t: int): int {
+pub fn (pg: mut &Program) cellPayloadSize(t: int): int {
     // The canonical ArenaBuf is one int handle: { h: int } is 8 bytes inline.
     if pg.isCellArenaType(t) { return 8 }
+    let ep = pg.cellEpInfo(t)
+    if ep.ok { return ep.size }
     return pg.cellPlainSize(t)
+}
+
+// The packed endpoint descriptor passed to ringCreate: 0 for plain data and ArenaBuf,
+// the layout descriptor for an endpoint message record.
+pub fn (pg: mut &Program) cellEndpointsValue(t: int): int {
+    let ep = pg.cellEpInfo(t)
+    return if ep.ok { ep.desc } else { 0 }
+}
+
+// Why cellEndpoints[T]() is invalid ("" when valid: plain, canonical cell.ArenaBuf or a
+// valid channel message with top-level cell.Tx fields).
+pub fn (pg: mut &Program) cellEndpointsCheckWhy(t: int): str {
+    let tri = pg.cellPayloadTri(t)
+    if tri == 1 || tri == 2 || tri == 3 { return "" }
+    let w = if tri < 0 { "a type parameter is still unresolved" } else { pg.cellPayloadWhy(t) }
+    return "T must be plain, cell.ArenaBuf or a channel message with cell.Tx endpoints, not " +
+        pg.cellTstr(t) + " (" + w + ")"
+}
+
+// The full error of cellEndpoints[T]() ("" when valid), shared by check and emit.
+pub fn (pg: mut &Program) cellEndpointsError(t: int): str {
+    let why = pg.cellEndpointsCheckWhy(t)
+    if len(why) == 0 { return "" }
+    return "cellEndpoints: " + why
 }
 
 // Whether t is the canonical cell.Ports[I, O]: a value record with exactly two pointer
@@ -1519,7 +1745,7 @@ fn (pg: mut &Program) cellPortsOneWhy(t: int, p: &str): str {
     let tri = pg.cellPayloadTri(t)
     if tri == 0 {
         return "cell.Ports[I, O] needs a plain " + p + " of at most 64 bytes, not " +
-            pg.tstr(t) + " (" + pg.cellPlainWhy(t) + ")"
+            pg.tstr(t) + " (" + pg.cellPayloadWhy(t) + ")"
     }
     if tri < 0 { return "" }
     let sz = pg.cellPayloadSize(t)
@@ -1550,7 +1776,8 @@ fn (pg: mut &Program) cellPortsSideWhy(t: int): str {
 fn (pg: mut &Program) cellHandleInnerWhy(inner: int, nm: &str): str {
     let tri = pg.cellPayloadTri(inner)
     if tri == 0 || tri < 0 {
-        return nm + "[T] needs a plain T, not " + pg.tstr(inner) + " (" + pg.cellPlainWhy(inner) + ")"
+        let w = if tri < 0 { "a type parameter is still unresolved" } else { pg.cellPayloadWhy(inner) }
+        return nm + "[T] needs a plain T, not " + pg.tstr(inner) + " (" + w + ")"
     }
     let sz = pg.cellPayloadSize(inner)
     if sz < 0 || sz > 64 {
@@ -1611,12 +1838,17 @@ pub fn (pg: &Program) cellSizeError(t: int): str {
     return "cellSize: T must be a boxed record or closed type, not " + pg.tstr(t)
 }
 
-// Why cellArena[T]() is invalid ("" when valid: plain or canonical cell.ArenaBuf).
+// Why cellArena[T]() is invalid ("" when valid: plain, canonical cell.ArenaBuf or an
+// endpoint message record, which has no arena handle).
 pub fn (pg: mut &Program) cellArenaCheckWhy(t: int): str {
     if pg.isCellArenaType(t) { return "" }
-    let tri = pg.cellPlainTri(t)
-    if tri == 1 { return "" }
-    let w = if tri < 0 { "a type parameter is still unresolved" } else { pg.cellPlainWhy(t) }
+    let tri = pg.cellPayloadTri(t)
+    if tri == 1 || tri == 2 || tri == 3 { return "" }
+    let w = if tri < 0 { "a type parameter is still unresolved" } else { pg.cellPayloadWhy(t) }
+    if pg.cellEndpointHasTx(t) {
+        return "T must be a valid channel message with cell.Tx endpoints, not " +
+            pg.cellTstr(t) + " (" + w + ")"
+    }
     return "T must be plain or cell.ArenaBuf, not " + pg.cellTstr(t) + " (" + w + ")"
 }
 
@@ -1627,7 +1859,7 @@ pub fn (pg: mut &Program) cellArenaError(t: int): str {
     return "cellArena: " + why
 }
 
-// cellArena[T](): 1 for the canonical cell.ArenaBuf, 0 for plain data.
+// cellArena[T](): 1 for the canonical cell.ArenaBuf, 0 for plain data and endpoint messages.
 pub fn (pg: &Program) cellArenaValue(t: int): int {
     return if pg.isCellArenaType(t) { 1 } else { 0 }
 }
@@ -1692,7 +1924,7 @@ pub fn (pg: mut &Program) cellCheckTargs(f: int, targs: &[]int, m: int, line: in
             let ta = pg.cellPlainTri(a)
             if ta == 0 {
                 pg.err(m, line, "cell.spawn: A must be plain or cell.Tx[T] or cell.Rx[T] with plain T, not " +
-                    pg.tstr(a) + " (" + pg.cellPlainWhy(a) + ")")
+                    pg.tstr(a) + " (" + pg.cellPayloadWhy(a) + ")")
             }
             if ta < 0 { unknown = true } else { side = CELL_SIDE_PLAIN }
         }
@@ -1714,11 +1946,12 @@ pub fn (pg: mut &Program) cellCheckTargs(f: int, targs: &[]int, m: int, line: in
         if pg.tk(rt) == TK_INST && pg.tn(rt) > 0 { t = pg.ti(rt, 0) }
     }
     if t < 0 { return -1 }
-    // channel[T] accepts plain T and the canonical cell.ArenaBuf, nothing nested.
+    // channel[T] accepts plain T, the canonical cell.ArenaBuf and a value record message
+    // with top-level cell.Tx endpoint fields, nothing nested.
     let tt = pg.cellPayloadTri(t)
     if tt == 0 {
         pg.err(m, line, "cell.channel: T must be plain inline data of at most 64 bytes, not " +
-            pg.cellTstr(t) + " (" + pg.cellPlainWhy(t) + ")")
+            pg.cellTstr(t) + " (" + pg.cellPayloadWhy(t) + ")")
     }
     if tt < 0 {
         if deferOk { return -1 }
