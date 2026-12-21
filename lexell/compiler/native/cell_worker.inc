@@ -87,6 +87,8 @@ static void rt_cell_leave(rt_cell* ctx);
 static void rt_cell_quiesce(void);
 static void rt_cell_fds_close(void);
 static void rt_ring_reclaim(unsigned id, int fault);
+static void rt_cell_wake_joiner(rt_cellpub* pub);
+static void rt_cell_publish_terminal(rt_cellpub* pub, uint32_t state);
 
 /* ---- small helpers */
 
@@ -258,8 +260,13 @@ static void rt_cell_begin_unwind(rt_cellpub* pub) {
 
 __attribute__((noreturn)) static void rt_cell_finish_unwind(rt_cellpub* pub) {
     if (!pub->jb[6]) {
+        /* A fault before the setjmp point (startup): no thread frame to return
+           to. Close any endpoint ownership left on the slot, publish the
+           terminal state with both wakes, and end this thread. */
+        if (__atomic_exchange_n(&pub->ep_owned, 0, __ATOMIC_ACQ_REL))
+            rt_ring_reclaim(pub->id, 1);
         pub->tid = 0;
-        __atomic_store_n(&pub->state, RT_CS_FAULTED, __ATOMIC_RELEASE);
+        rt_cell_publish_terminal(pub, RT_CS_FAULTED);
         for (;;) SYS(RT_CS_S_EXIT, 0, 0, 0);
     }
     rt_cell_unwind(pub->jb);
@@ -493,6 +500,16 @@ static void rt_cell_wake_joiner(rt_cellpub* pub) {
     if (j) rt_wake_raw_cell(j - 1u);
 }
 
+/* Publish ENDED/FAULTED with release ordering, then wake both kinds of waiter:
+   a joining task in another Cell through that Cell's eventfd, and a parent
+   reaping children in its own reclaim through the key-0 state futex (no
+   scheduler is available there). */
+static void rt_cell_publish_terminal(rt_cellpub* pub, uint32_t state) {
+    __atomic_store_n(&pub->state, state, __ATOMIC_RELEASE);
+    SYS4(S_FUTEX, &pub->state, K_FUTEX_WAKE_PRIVATE, 0x7fffffff, 0);
+    rt_cell_wake_joiner(pub);
+}
+
 static void rt_cell_publish_failed(rt_cellpub* pub, int status, int64_t detail,
                                    const char* msg, const char* where) {
     pub->fault = 1;
@@ -503,8 +520,113 @@ static void rt_cell_publish_failed(rt_cellpub* pub, int status, int64_t detail,
     if (__atomic_exchange_n(&pub->ep_owned, 0, __ATOMIC_ACQ_REL))
         rt_ring_reclaim(pub->id, 1);
     pub->tid = 0;
-    __atomic_store_n(&pub->state, RT_CS_FAULTED, __ATOMIC_RELEASE);
-    rt_cell_wake_joiner(pub);
+    rt_cell_publish_terminal(pub, RT_CS_FAULTED);
+}
+
+/* Wait for a launched child to reach ENDED/FAULTED on its own thread. Used
+   only during the parent's reclaim, where the scheduler must not run: a key-0
+   futex wait on pub->state, paired with rt_cell_publish_terminal's wake. */
+static void rt_cell_wait_terminal_futex(rt_cellpub* pub) {
+    for (;;) {
+        uint32_t st = __atomic_load_n(&pub->state, __ATOMIC_ACQUIRE);
+        if (st >= RT_CS_ENDED) return;
+        SYS4(S_FUTEX, &pub->state, K_FUTEX_WAIT_PRIVATE, st, 0);
+    }
+}
+
+/* Shared slot finalizer: the child is terminal (or was never launched and is
+   still STARTING). Settle any endpoint ownership, reap the OS thread, free
+   the key-0 mappings and staging blob, clear every field, and publish FREE.
+   No fault text is printed here (the Handle drop prints for an unjoined fault;
+   a parent's reclaim must not). */
+static void rt_cell_free_slot(rt_cellpub* pub) {
+    rt_cs_settle_endpoint(pub);
+    /* Until FREE is published no other live Cell can own this id, so also
+       close any ring side or arena slot that a fault in the spawn transfer
+       window may have left with this id without an ep_owned marker. */
+    rt_ring_reclaim(pub->id, 1);
+    if (pub->dyn) {
+        int (*joinfn)(unsigned long, void**) =
+            (int (*)(unsigned long, void**))rt_n_libc[7];
+        if (joinfn && pub->pthread) joinfn((unsigned long)pub->pthread, 0);
+    } else {
+        /* CLONE_CHILD_CLEARTID wakes with FUTEX_WAKE (shared), not private. */
+        for (;;) {
+            uint32_t v = __atomic_load_n(&pub->exited, __ATOMIC_ACQUIRE);
+            if (!v) break;
+            SYS4(S_FUTEX, &pub->exited, 0 /* FUTEX_WAIT */, v, 0);
+        }
+    }
+    if (pub->osstack) SYS(S_MUNMAP, pub->osstack, pub->osstack_size, 0);
+    if (pub->altstack) SYS(S_MUNMAP, pub->altstack, RT_CS_ALTSTACK, 0);
+    rt_cs_stage_free(pub);
+    pub->osstack = 0;
+    pub->altstack = 0;
+    pub->osstack_size = 0;
+    pub->pthread = 0;
+    pub->dyn = 0;
+    pub->ctx = 0;
+    pub->run = 0;
+    pub->job_size = 0;
+    pub->result_size = 0;
+    pub->endpoint_rx = 0;
+    pub->endpoint_tx = 0;
+    pub->ep_owned = 0;
+    pub->tid = 0;
+    pub->efd = -1;
+    __atomic_store_n(&pub->parent, 0, __ATOMIC_RELEASE);
+    pub->key = 0;
+    pub->pkru = 0;
+    pub->cancel = 0;
+    pub->cancel_seen = 0;
+    pub->joiner = 0;
+    pub->exited = 0;
+    pub->crit = 0;
+    pub->unwinding = 0;
+    pub->joined = 0;
+    pub->fault = 0;
+    pub->status = 0;
+    pub->code = 0;
+    pub->pkey = -1;
+    pub->detail = 0;
+    pub->addr = 0;
+    pub->cur_stk = 0;
+    pub->root_stk = 0;
+    pub->msg[0] = 0;
+    pub->where[0] = 0;
+    pub->id = 0;
+    __atomic_store_n(&pub->state, RT_CS_FREE, __ATOMIC_RELEASE);
+}
+
+/* On a Cell's normal end or fault reclaim, before it closes its rings, arena
+   or fds: cancel every live child whose parent is this Cell, wait for each
+   child's terminal state (the child reaps its own descendants first), and
+   free each child slot exactly once. The Cell's own ring and arena mappings
+   stay alive until the children have closed their endpoints. */
+static void rt_cell_reap_children(rt_cellpub* self) {
+    uint32_t pid = self->id;
+    if (!pid) return;               /* Cell 0 faults end the process */
+    for (uint32_t i = 1; i < RT_CS_SLOTS; i++) {
+        rt_cellpub* p = &rt_cellpubs[i];
+        uint32_t st = __atomic_load_n(&p->state, __ATOMIC_ACQUIRE);
+        if (st == RT_CS_FREE) continue;
+        if (__atomic_load_n(&p->parent, __ATOMIC_ACQUIRE) != pid) continue;
+        if (p->id != i) continue;
+        if (st == RT_CS_STARTING) {
+            /* Spawn never published RUNNING: the launch and the RUNNING store
+               are one crit window, and a fault inside it escalates, so no
+               thread is live for this slot. Recover it without waiting. */
+            rt_cell_free_slot(p);
+            continue;
+        }
+        if (st == RT_CS_RUNNING) {
+            __atomic_store_n(&p->cancel, 1, __ATOMIC_RELEASE);
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            rt_wake_cell(i);
+        }
+        rt_cell_wait_terminal_futex(p);
+        rt_cell_free_slot(p);
+    }
 }
 
 /* The worker's user callback runs on a keyed, guarded root stack. */
@@ -578,6 +700,7 @@ static void rt_cell_body(rt_cellpub* pub) {
     if (ctx) {
         rt_flush();
         int fault_flag = pub->fault ? 1 : 0;
+        rt_cell_reap_children(pub);
         rt_ring_reclaim(pub->id, fault_flag);
         rt_wake_close_self();
         rt_cell_quiesce();
@@ -594,8 +717,7 @@ static void rt_cell_body(rt_cellpub* pub) {
     pub->efd = -1;
     if (ctx) rt_cell_leave(ctx);
     pub->ctx = 0;
-    __atomic_store_n(&pub->state, pub->fault ? RT_CS_FAULTED : RT_CS_ENDED, __ATOMIC_RELEASE);
-    rt_cell_wake_joiner(pub);
+    rt_cell_publish_terminal(pub, pub->fault ? RT_CS_FAULTED : RT_CS_ENDED);
 }
 
 static void rt_cell_clone_child(void* p) __asm__("rt_cell_clone_child") __attribute__((noreturn, used));
@@ -630,8 +752,7 @@ static rt_cellpub* rt_cell_handle(void* h) {
 
 void* lxllib_cell_spawn(void* (*run)(void*), void* job, int64_t side,
                         int64_t job_size, int64_t result_size) {
-    /* Nested workers are not safe on a parent fault yet: only Cell 0 spawns. */
-    if (!run || !job || RTC()->id != 0) return 0;
+    if (!run || !job) return 0;
     if (side < 0 || side > 3) return 0;
     if (job_size < 0 || result_size < 0) return 0;
     if (side == 3 && job_size != 24) return 0;
@@ -666,7 +787,7 @@ void* lxllib_cell_spawn(void* (*run)(void*), void* job, int64_t side,
     if (!pub) return 0;
     memset((char*)pub + sizeof(uint32_t), 0, sizeof *pub - sizeof(uint32_t));
     pub->id = id;
-    pub->parent = RTC()->id;
+    __atomic_store_n(&pub->parent, RTC()->id, __ATOMIC_RELEASE);
     pub->pkey = -1;
     pub->run = run;
     pub->job_size = job_size;
@@ -706,10 +827,18 @@ void* lxllib_cell_spawn(void* (*run)(void*), void* job, int64_t side,
             memcpy(&pub->endpoint_tx, (const char*)job + 16, sizeof ep);
             if (!pub->endpoint_tx) goto fail;
         }
-        if (!rt_ring_transfer(pub->endpoint_rx, pub->endpoint_tx, pub->parent, id)) goto fail;
+        /* Mark ownership before the transfer: a fault between a successful
+           transfer and a later store would otherwise orphan the sides under
+           the child id. transfer_back treats a failed transfer as a no-op. */
         __atomic_store_n(&pub->ep_owned, 1, __ATOMIC_RELEASE);
+        if (!rt_ring_transfer(pub->endpoint_rx, pub->endpoint_tx, pub->parent, id)) goto fail;
     }
 
+    /* Launching the thread and publishing RUNNING are one crit window: a
+       synchronous fault inside it escalates instead of leaving a STARTING
+       slot with a live thread, so a parent reclaim that sees STARTING knows
+       no thread exists and can recover the slot directly. */
+    rt_cell_crit_add(1);
     unsigned long all = ~0UL, old = 0;
     SYS4(S_RT_SIGPROCMASK, 2, &all, &old, 8);
     long tid = 0;
@@ -721,6 +850,7 @@ void* lxllib_cell_spawn(void* (*run)(void*), void* job, int64_t side,
         int rc = create(&th, 0, rt_cell_pthread_entry, pub);
         if (rc != 0) {
             SYS4(S_RT_SIGPROCMASK, 2, &old, 0, 8);
+            rt_cell_crit_add(-1);
             goto fail;
         }
         pub->pthread = (uint64_t)th;
@@ -730,6 +860,7 @@ void* lxllib_cell_spawn(void* (*run)(void*), void* job, int64_t side,
         tid = rt_cell_clone_call(pub, top, (int*)&pub->tid, (int*)&pub->exited);
         if (rt_cs_is_err(tid)) {
             SYS4(S_RT_SIGPROCMASK, 2, &old, 0, 8);
+            rt_cell_crit_add(-1);
             goto fail;
         }
         __atomic_store_n(&pub->tid, (int32_t)tid, __ATOMIC_RELEASE);
@@ -738,10 +869,12 @@ void* lxllib_cell_spawn(void* (*run)(void*), void* job, int64_t side,
     /* From here on a Cell exists: fork/setenv/chdir are refused (exit 15). */
     __atomic_store_n(&rt_cell_spawned, 1, __ATOMIC_RELEASE);
 
-    /* Spawn succeeded: the caller's Job box is consumed by the runtime. */
-    rt_free(job);
     __atomic_store_n(&pub->state, RT_CS_RUNNING, __ATOMIC_RELEASE);
     SYS4(S_FUTEX, &pub->state, K_FUTEX_WAKE_PRIVATE, 1, 0);
+    rt_cell_crit_add(-1);
+
+    /* Spawn succeeded: the caller's Job box is consumed by the runtime. */
+    rt_free(job);
     return (void*)pub;
 
 fail:
@@ -752,8 +885,11 @@ fail:
     if (pub->altstack) SYS(S_MUNMAP, pub->altstack, RT_CS_ALTSTACK, 0);
     pub->osstack = 0;
     pub->altstack = 0;
+    pub->osstack_size = 0;
     pub->endpoint_rx = 0;
     pub->endpoint_tx = 0;
+    pub->ep_owned = 0;
+    pub->parent = 0;
     pub->id = 0;
     __atomic_store_n(&pub->state, RT_CS_FREE, __ATOMIC_RELEASE);
     return 0;
@@ -886,34 +1022,7 @@ void lxllib_cell_drop(void* handle) {
         eputs(" (not joined)\n");
         eflush();
     }
-    if (pub->dyn) {
-        int (*joinfn)(unsigned long, void**) =
-            (int (*)(unsigned long, void**))rt_n_libc[7];
-        if (joinfn) joinfn((unsigned long)pub->pthread, 0);
-    } else {
-        /* CLONE_CHILD_CLEARTID wakes with FUTEX_WAKE (shared), not private. */
-        for (;;) {
-            uint32_t v = __atomic_load_n(&pub->exited, __ATOMIC_ACQUIRE);
-            if (!v) break;
-            SYS4(S_FUTEX, &pub->exited, 0 /* FUTEX_WAIT */, v, 0);
-        }
-    }
-    if (pub->osstack) SYS(S_MUNMAP, pub->osstack, pub->osstack_size, 0);
-    if (pub->altstack) SYS(S_MUNMAP, pub->altstack, RT_CS_ALTSTACK, 0);
-    rt_cs_stage_free(pub);
-    pub->osstack = 0;
-    pub->altstack = 0;
-    pub->pthread = 0;
-    pub->ctx = 0;
-    pub->run = 0;
-    pub->job_size = 0;
-    pub->result_size = 0;
-    pub->endpoint_rx = 0;
-    pub->endpoint_tx = 0;
-    pub->ep_owned = 0;
-    pub->tid = 0;
-    pub->id = 0;
-    __atomic_store_n(&pub->state, RT_CS_FREE, __ATOMIC_RELEASE);
+    rt_cell_free_slot(pub);
 }
 
 int64_t lxllib_cell_id(void) { return (int64_t)RTC()->id; }

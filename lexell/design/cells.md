@@ -1190,11 +1190,18 @@ accepted.
   `--kernel`, `--wasm` and `--target win64` reject it, and `LXL_RCSTAT` is
   refused. Cell 0 keeps `rt_cell` (`heap` at 0, `self` at offset 1096 as
   asserted in `native/rt.c`), reached through `%gs`.
-- **Cell 0 plus up to 31 workers.** `cell.spawn` returns an owned `Handle`,
-  `join` yields its `Result[R, CellFault]`, dropping an unjoined `Handle`
-  cancels cooperatively; `cell.id` and `pinSelf` exist. Workers have per-Cell
+- **Cell 0 plus up to 31 workers, including nested Cells.** `cell.spawn`
+  returns an owned `Handle`, `join` yields its `Result[R, CellFault]`,
+  dropping an unjoined `Handle` cancels cooperatively; `cell.id` and `pinSelf`
+  exist. Any Cell can spawn within the shared 32 slots. Workers have per-Cell
   keyed heap/state (`cell_memory.inc`), worker stacks (`cell_stack.inc`) and
-  raw clone or dynamic pthread threads (`cell_worker.inc`).
+  raw clone or dynamic pthread threads (`cell_worker.inc`). On a Cell's normal
+  end or fault reclamation, `rt_cell_reap_children` cancels live children,
+  waits on their terminal state through a key-0 futex (no scheduler), and
+  frees their slots through the shared finalizer before closing its own rings,
+  arena and fds. A child that never observes cancellation can still hold the
+  parent's reclamation waiting; a fault in the tiny launch critical section
+  escalates to process default action.
 - **ArenaBuf (prototype).** `cell.ArenaBuf` is an owned handle
   (`{ h: int }`, private, with drop). `cell.arenaBuf(n)` allocates a key-0
   mmap tracked by a 4096-slot, generation-checked registry
@@ -1224,8 +1231,7 @@ accepted.
   the reactor; bounded polling remains the fallback if eventfd setup fails.
 - **Documented caveats (current subset).** Workers are epoll-only (no io_uring
   until quiescence is implemented for reclamation); no join timeout and no
-  nested Cells (only Cell 0 spawns, a worker's `spawn` returns `Err`);
-  channel boxes are at most 64
+  join cycles; nested spawn is allowed; channel boxes are at most 64
   bytes; spawn takes a plain value, one top-level `Tx[T]`/`Rx[T]` endpoint
   or a `Ports[I, O]` pair (Rx then Tx), and a syntactically named function,
   not closures/function values or arbitrary nested endpoints. There are no
@@ -1268,7 +1274,11 @@ accepted.
   `tools/cells/reuse.lxl` completed 1,000 rounds of all 31 workers with
   stable fds and mappings; `tools/cells/pingpong.lxl` passed smoke runs with
   0, 2 and 15 keys.
+- **Nested Cells:** five `nested_spawn_*` fixtures cover plain and Ports
+  children, three levels (48 sequential Cells), parent-fault reclamation of a
+  blocked child followed by all 31 slots, and the 32-slot limit/free/reuse;
+  static and dynamic pthread probes and repeated triple-depth fault probes
+  passed. Do not read this as full M2 or nested-join cycle support.
 - **Still open:** full acceptance of M2; general AC3 with transferable reply
   endpoints; the remaining AC4 deep-copy and arena view/String/Array pieces;
-  remaining AC5 cases such as nested children; the full gate; and the
-  measurements of section 4.3.
+  the full gate; and the measurements of section 4.3.

@@ -80,6 +80,9 @@ with `Err(CellError.Spawn)` when the runtime returns no handle.
   channel and the sending end of a reply channel. Each message type must
   be plain and fit in 64 bytes. The result `R` must be plain. Other records,
   arrays, messages and results cannot contain endpoints.
+- On a fault or normal end, a worker also cancels and reaps any live cells it
+  spawned before its own resources are reclaimed. Nested cells share the same
+  32 process-wide slots.
 - Moving an endpoint into `spawn` transfers ownership of that ring side to the
   worker Cell. The worker binds it to a mutable local (for example
   `var rx = rx0`) and drops it to close its side.
@@ -89,10 +92,15 @@ with `Err(CellError.Spawn)` when the runtime returns no handle.
   `const` tables, string literal blocks and `hash`'s key globals are exempt.
   The same walk refuses Cell-0 process state: signals, `task.workers`/fork,
   `setenv`/`unsetenv`/`chdir`, and the user database.
-- Only Cell 0 may start workers. A worker calling `cell.spawn` gets
-  `Err(CellError.Spawn)` at run time; nested Cells are not supported. There are
-  32 Cell slots in all (Cell 0 plus 31 possible workers); `spawn` also returns
-  `Err(CellError.Spawn)` when no slot or thread can be started.
+- Any Cell may start another Cell (nested Cells) as long as a slot is free.
+  There are 32 Cell slots in all, shared by Cell 0 and every worker; `spawn`
+  returns `Err(CellError.Spawn)` when no slot or thread can be started. A
+  worker's `join` and dropped `Handle` work on its own reactor. When a Cell
+  ends or faults, it cancels and waits for live children before closing its
+  own rings and other resources; a child's result is discarded. Cancellation
+  is cooperative, so a child that never parks or checks cancellation can keep
+  its parent's cleanup waiting. Do not make a parent wait on a Handle owned
+  by its own child.
 
 ## Values that cross
 
