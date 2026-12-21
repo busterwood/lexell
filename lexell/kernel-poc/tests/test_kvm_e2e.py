@@ -1437,6 +1437,8 @@ def test_gate15_mainframe_frr_ffdc(tmpdir: Path, kbuild: Path) -> None:
         "[FFDC core 0 seq 1]",
         "sys=459",
         "test frr",
+        "lbrseq=0",
+        "pairs=0",
         "PHASE_A_GATE15_PASS",
         "[core 0] process exited cleanly with status 0",
     ]

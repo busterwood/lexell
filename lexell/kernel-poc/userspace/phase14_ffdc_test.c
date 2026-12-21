@@ -155,6 +155,42 @@ int main(void) {
     }
     printf("[phase14 @ core 0] PASS: /proc/ffdc contains both captured FFDC records\n");
 
+    /* 3b. Read /proc/ffdc_lbr and verify the extended LBR scaffold ring */
+    struct stat st_lbr;
+    if (stat("/proc/ffdc_lbr", &st_lbr) != 0) {
+        die("stat /proc/ffdc_lbr");
+    }
+    int lbr_fd = open("/proc/ffdc_lbr", O_RDONLY);
+    if (lbr_fd < 0) {
+        die("open /proc/ffdc_lbr");
+    }
+    char lbuf[4096];
+    size_t ltotal = 0;
+    while (ltotal + 1 < sizeof(lbuf)) {
+        ssize_t r = read(lbr_fd, lbuf + ltotal, sizeof(lbuf) - 1 - ltotal);
+        if (r < 0) {
+            die("read /proc/ffdc_lbr");
+        }
+        if (r == 0) {
+            break;
+        }
+        ltotal += (size_t)r;
+    }
+    lbuf[ltotal] = '\0';
+    close(lbr_fd);
+    printf("--- /proc/ffdc_lbr (%zu bytes, stat.st_size=%ld) ---\n%s--- end /proc/ffdc_lbr ---\n",
+           ltotal, (long)st_lbr.st_size, lbuf);
+    if (strstr(lbuf, "lbrseq=0 ") == NULL || strstr(lbuf, "lbrseq=1 ") == NULL) {
+        die("/proc/ffdc_lbr missing lbrseq=0 or lbrseq=1");
+    }
+    if (strstr(lbuf, "pairs=0") == NULL) {
+        die("/proc/ffdc_lbr missing pairs=0 scaffold marker");
+    }
+    if (strstr(lbuf, "capture=") == NULL || strstr(lbuf, "lbrv2=") == NULL || strstr(lbuf, "stack=") == NULL) {
+        die("/proc/ffdc_lbr missing LBR state fields");
+    }
+    printf("[phase14 @ core 0] PASS: /proc/ffdc_lbr exposes LBR scaffold ring (pairs=0, never reads unverified MSRs)\n");
+
     /* 4. Spawn a normal post-recovery child to prove core/scheduler/PMM/pipes are healthy */
     int pfd3[2];
     if (pipe(pfd3) != 0) {

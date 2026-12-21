@@ -56,6 +56,8 @@ pub fn bspMain(
     n: &wlm.EnclaveTag,
     o: &ffdc.FfdcRecord,
     p: &ffdc.FfdcRing,
+    p2: &ffdc.FfdcLbrRecord,
+    p3: &ffdc.FfdcLbrRing,
     q: &vfio.VfioDeviceInfo,
     r: &vfio.VfioFaultInfo,
     s: &lexfs.LexFsShmHdr,
@@ -108,13 +110,16 @@ pub fn bspMain(
         u64(f.ticks) + u64(g.sqTail) + u64(h.opcode) + u64(i.coroPtr) +
         u64(j.addr) + u64(k.id) + u64(l.reqType) + m.livePages() +
         u64(n.qosClass) + o.tick + u64(p.writeSeq) +
+        u64(p2.pairCount) + u64(p2.pairs[0].fromRip) + u64(p3.writeSeq) +
         q.bar0Va + r.faultCount + u64(s.magic) + t.data + u.bufPhys +
         v.exitCode + w.vmcbPhys + u64(w.nptEpoch) + u64(w.lastNptEpoch) + w.tscOffset +
         u64(w.cleanBits) + u64(w.cleanValid) + u64(w.lastCore) + u64(c.cpuid8000000aEdx) +
         u64(c.cpuid7Ebx) + u64(c.cpuid80000001Edx) + u64(c.padBootInfo) +
+        u64(c.cpuid80000022Eax) + u64(c.cpuid80000022Ebx) + u64(c.padBootInfo2[0]) +
         u64(f.svmFeatures) + u64(f.curCos) + u64(f.hasInvpcid) + u64(f.hasPdpe1gb) +
+        u64(f.hasLbrV2) + u64(f.lbrV2StackSize) + u64(f.lbrPmcFreeze) + u64(f.lbrV2Enabled) +
         x2.hostVmcbPhys + u64(y2.state) + u64(y3.vipIp) + u64(z2.size) + u64(sc.serviceId) +
-        ee.vruntime + cm.words[0] + u64(cp.apicIds[0]) + u64(cs.ffdc.writeSeq) +
+        ee.vruntime + cm.words[0] + u64(cp.apicIds[0]) + u64(cs.ffdc.writeSeq) + u64(cs.ffdcLbr.writeSeq) +
         c01.physSrc + c02.coroPtr + c03.page0Phys + c04.handoffPhys +
         c07.physAddr + c08.physAddr + c09.physAddr1 + u64(c10.tcbIdx) + c11.physAddr2 +
         c12.physAddr + u64(c13.callerTcbIdx) + c14.physAddr2 + u64(c15.tcbIdx) +
@@ -148,6 +153,33 @@ ABI_SPECS = [
     }),
     ("FfdcRing", "ffdc_FfdcRing", 3208, None, {
         "f_writeSeq": 0,
+        "f_entries": 8,
+    }),
+    ("FfdcLbrPair", "ffdc_FfdcLbrPair", 16, None, {
+        "f_fromRip": 0,
+        "f_toRip": 8,
+    }),
+    ("FfdcLbrRecord", "ffdc_FfdcLbrRecord", 168, None, {
+        "f_tick": 0,
+        "f_userRip": 8,
+        "f_userRsp": 16,
+        "f_tcbId": 24,
+        "f_tcbGeneration": 26,
+        "f_coreId": 28,
+        "f_activeTcbIdx": 29,
+        "f_trapCode": 30,
+        "f_hasLbrV2": 31,
+        "f_lbrV2Enabled": 32,
+        "f_lbrPmcFreeze": 33,
+        "f_stackSize": 34,
+        "f_captureMode": 35,
+        "f_pairCount": 36,
+        "f_pad0": 37,
+        "f_pairs": 40,
+    }),
+    ("FfdcLbrRing", "ffdc_FfdcLbrRing", 1352, None, {
+        "f_writeSeq": 0,
+        "f_pad": 4,
         "f_entries": 8,
     }),
     ("KernelMsg", "ring_KernelMsg", 64, None, {
@@ -221,7 +253,7 @@ ABI_SPECS = [
         "f_consumerWakeSeqPtr": 152,
         "f_slots": 192,
     }),
-    ("BootInfo", "tcb_BootInfo", None, 512, {
+    ("BootInfo", "tcb_BootInfo", 496, None, {
         "f_hhdmBase": 0,
         "f_kernelCr3": 8,
         "f_usablePhysBase": 16,
@@ -283,6 +315,9 @@ ABI_SPECS = [
         "f_cpuid7Ebx": 468,
         "f_cpuid80000001Edx": 472,
         "f_padBootInfo": 476,
+        "f_cpuid80000022Eax": 480,
+        "f_cpuid80000022Ebx": 484,
+        "f_padBootInfo2": 488,
     }),
     ("FbHeadInfo", "tcb_FbHeadInfo", 32, None, {
         "f_physBase": 0,
@@ -499,9 +534,15 @@ ABI_SPECS = [
         "f_curCos": 9686,
         "f_hasInvpcid": 19864,
         "f_hasPdpe1gb": 19865,
+        "f_hasLbrV2": 19866,
+        "f_lbrV2StackSize": 19867,
+        "f_lbrPmcFreeze": 19868,
+        "f_lbrV2Enabled": 19869,
+        "f_padEnd": 19870,
     }),
     ("CoreColdState", "cold_CoreColdState", None, 32768, {
         "f_ffdc": 0,
+        "f_ffdcLbr": 26368,
     }),
     ("CoreLexFsCache", "lexfs_CoreLexFsCache", 320, 320, {
         "f_seq": 0,

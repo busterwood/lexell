@@ -6443,19 +6443,19 @@ int main(int argc, char **argv) {
         assert(strcmp(p_pstatm, "160 160 0 0 0 0 0\\n") == 0);
         assert(strcmp(p_pcmd, "/bin/htop") == 0);
         /* Verify /proc & /proc/2 getdents64 dirent names */
-        const char *req_root[] = { ".", "..", "stat", "meminfo", "loadavg", "uptime", "lexkernel", "ffdc", "acpi", "pci", "fb", "self", "cores", "1", "2" };
+        const char *req_root[] = { ".", "..", "stat", "meminfo", "loadavg", "uptime", "lexkernel", "ffdc", "ffdc_lbr", "acpi", "pci", "fb", "self", "cores", "1", "2" };
         const uint8_t *d_root = (const uint8_t *)(p_base + 13824);
         int seen_root = 0;
         for (int off = 0; off < 1536; ) {
             uint16_t rl = (uint16_t)d_root[off + 16] | ((uint16_t)d_root[off + 17] << 8);
             if (rl == 0) break;
             const char *nm = (const char *)(d_root + off + 19);
-            for (int k = 0; k < 15; k++) {
+            for (int k = 0; k < 16; k++) {
                 if (strcmp(nm, req_root[k]) == 0) seen_root |= (1 << k);
             }
             off += rl;
         }
-        assert(seen_root == ((1 << 15) - 1));
+        assert(seen_root == ((1 << 16) - 1));
         const char *req_pid[] = { ".", "..", "stat", "statm", "cmdline", "status", "enclave" };
         const uint8_t *d_pid = (const uint8_t *)(p_base + 15360);
         int seen_pid = 0;

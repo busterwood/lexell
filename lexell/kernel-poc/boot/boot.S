@@ -865,6 +865,8 @@ _start_bsp:
     mov dword ptr [r14 + 464], 0
     mov dword ptr [r14 + 468], 0
     mov dword ptr [r14 + 472], 0
+    mov dword ptr [r14 + 480], 0
+    mov dword ptr [r14 + 484], 0
     xor eax, eax; cpuid; mov r15d, eax
     cmp r15d, 1; jb .Lcpuid_kvm
     mov eax, 1; xor ecx, ecx; cpuid; mov dword ptr [r14 + 176], ecx
@@ -999,6 +1001,18 @@ _start_bsp:
     jz .Lsvm_probe_done
     mov byte ptr [r14 + 254], 1         /* svmCapable */
 .Lsvm_probe_done:
+    /* Probe AMD extended PMU / LBR v2 leaf 0x80000022 only when max ext leaf advertises it */
+    mov eax, 0x80000000
+    xor ecx, ecx
+    cpuid
+    cmp eax, 0x80000022
+    jb .Lcpuid_80000022_done
+    mov eax, 0x80000022
+    xor ecx, ecx
+    cpuid
+    mov dword ptr [r14 + 480], eax      /* cpuid80000022Eax: bit1 lbr_v2, bit2 lbr_pmc_freeze */
+    mov dword ptr [r14 + 484], ebx      /* cpuid80000022Ebx: bits 9:4 lbr_v2_stack_size */
+.Lcpuid_80000022_done:
     /* Probe XSAVEOPT via CPUID leaf 0x0d subleaf 1 EAX[0] -> hasXsaveopt (+410) */
     mov byte ptr [r14 + 410], 0
     cmp r15d, 0x0d
