@@ -1694,7 +1694,7 @@ fn bspMain(
 
     if step == 19 { return runStep19Impl(core0, pm, rep) }
 
-    if step == 20 { return runStep20(mut &r01) }
+    if step == 20 { return runStep20(core0, mut &r01) }
 
     if step == 21 { return runStep21(core0, pm, KERNEL_CR3_PHYS) }
     if step == 22 { return runStep22(core0, pm, KERNEL_CR3_PHYS) }
@@ -1882,10 +1882,40 @@ fn runStep18(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
     return 0
 }
 
-fn runStep20(r01: mut &ring.SpscRing): i32 {
+fn runStep20(core0: mut &tcb.CoreLocal, r01: mut &ring.SpscRing): i32 {
+    let mp = arch.virtSliceMut[tcb.CorePeerTable](core0.peerTableVa, 1)
+    let savedSleep = r01.consumerSleeping
+    let savedApic = r01.consumerApicId
+    let savedWakePtr = r01.consumerWakeSeqPtr
+    let savedPb = r01.pendingBytePtr
+    while true {
+        match r01.tryPop() {
+            Some(_) {}
+            None { break }
+        }
+    }
+    mp[0].wakeSeq = 7
+    r01.consumerSleeping = ring.SLEEP_MWAIT
+    r01.consumerApicId = 0x100 | 1
+    r01.consumerWakeSeqPtr = arch.addrOf[u32](&mp[0].wakeSeq)
+    r01.pendingBytePtr = 0
+    if !r01.tryPush(ring.KernelMsg.tlbAck(1, 0x1234)) { return 2001 }
+    if r01.consumerSleeping != ring.SLEEP_AWAKE { return 2002 }
+    if mp[0].wakeSeq != 8 { return 2003 }
+    if ring.SLEEP_AWAKE != 0 || ring.SLEEP_HLT != 1 || ring.SLEEP_MWAIT != 2 { return 2004 }
+    while true {
+        match r01.tryPop() {
+            Some(_) {}
+            None { break }
+        }
+    }
+    r01.consumerSleeping = savedSleep
+    r01.consumerApicId = savedApic
+    r01.consumerWakeSeqPtr = savedWakePtr
+    r01.pendingBytePtr = savedPb
     r01.consumerSleeping = 1
     r01.consumerApicId = 0
-    if r01.consumerSleeping != 1 { return 2001 }
+    if r01.consumerSleeping != 1 { return 2005 }
     var dsdt: [64]byte = [0; 64]
     dsdt[36] = 0x08; dsdt[37] = 0x5c
     dsdt[38] = 0x5f; dsdt[39] = 0x53; dsdt[40] = 0x35; dsdt[41] = 0x5f
@@ -2677,15 +2707,15 @@ fn runStep30(
     r10.consumerApicId = savedApic10
     r10.pendingBytePtr = savedPb10
 
-    // 3. ringOffsetBytesWithStride for 128 and 255 cores (ringStride = 4224)
-    let o01 = ring.ringOffsetBytesWithStride(0, 1, 255, 4224)
-    let o10 = ring.ringOffsetBytesWithStride(1, 0, 255, 4224)
-    let oLastLo = ring.ringOffsetBytesWithStride(253, 254, 255, 4224)
-    let oLastHi = ring.ringOffsetBytesWithStride(254, 253, 255, 4224)
-    let total255 = oLastHi + 4224
-    if o01 != 0 || o10 != 4224 || oLastHi != oLastLo + 4224 { return 3019 }
-    // 255*254/2 * 8448 = 273,588,480 bytes (~261 MiB)
-    if total255 != u64(273588480) { return 3020 }
+    // 3. ringOffsetBytesWithStride for 128 and 255 cores (ringStride = 4288)
+    let o01 = ring.ringOffsetBytesWithStride(0, 1, 255, 4288)
+    let o10 = ring.ringOffsetBytesWithStride(1, 0, 255, 4288)
+    let oLastLo = ring.ringOffsetBytesWithStride(253, 254, 255, 4288)
+    let oLastHi = ring.ringOffsetBytesWithStride(254, 253, 255, 4288)
+    let total255 = oLastHi + 4288
+    if o01 != 0 || o10 != 4288 || oLastHi != oLastLo + 4288 { return 3019 }
+    // 255*254/2 * 8576 = 277,733,760 bytes (~265 MiB)
+    if total255 != u64(277733760) { return 3020 }
 
     // 4. High-word inboundPending scan (sender cores 70 [word 8] and 200 [word 25] with cpuCount=255)
     let pva = core0.peerTableVa
@@ -6136,10 +6166,15 @@ int main(int argc, char **argv) {
     _Static_assert(sizeof(struct __PEER_TYPE__) <= 24576, "CorePeerTable sizeof exceeded 24576");
     _Static_assert(offsetof(struct __PEER_TYPE__, f_inboundPending) == 18944, "CorePeerTable.inboundPending != 18944");
     _Static_assert((offsetof(struct __PEER_TYPE__, f_inboundPending) % 64) == 0, "CorePeerTable.inboundPending not 64B aligned");
-    _Static_assert(sizeof(struct __RING_TYPE__) == 16512, "SpscRing sizeof != 16512");
+    _Static_assert(offsetof(struct __PEER_TYPE__, f_wakeSeq) == 24448, "CorePeerTable.wakeSeq != 24448");
+    _Static_assert((offsetof(struct __PEER_TYPE__, f_wakeSeq) % 64) == 0, "CorePeerTable.wakeSeq not 64B aligned");
+    _Static_assert(sizeof(struct __RING_TYPE__) == 16576, "SpscRing sizeof != 16576");
     _Static_assert(offsetof(struct __RING_TYPE__, f_pendingBytePtr) == 8, "SpscRing.pendingBytePtr != 8");
     _Static_assert(offsetof(struct __RING_TYPE__, f_ringMask) == 16, "SpscRing.ringMask != 16");
     _Static_assert(offsetof(struct __RING_TYPE__, f_tail) == 64, "SpscRing.tail != 64");
+    _Static_assert(offsetof(struct __RING_TYPE__, f_consumerSleeping) == 128, "SpscRing.consumerSleeping != 128");
+    _Static_assert(offsetof(struct __RING_TYPE__, f_consumerWakeSeqPtr) == 152, "SpscRing.consumerWakeSeqPtr != 152");
+    _Static_assert(offsetof(struct __RING_TYPE__, f_slots) == 192, "SpscRing.slots != 192");
     _Static_assert(sizeof(struct __CORE_TYPE__) <= 20480, "CoreLocal sizeof exceeded 20480");
     _Static_assert(sizeof(struct __COLD_TYPE__) <= 32768, "CoreColdState sizeof exceeded 32768");
     assert(g_core0.f_inCommitSection == 0);
@@ -6423,13 +6458,13 @@ int main(int argc, char **argv) {
     }
     printf("PASS G1 Host: /proc/stat, meminfo, uptime, loadavg, lexkernel, /proc/<pid>/* (52 fields) + getdents64 + lookup/self\\n");
 
-    /* ---- Step 20: Milestone PM1 SpscRing.consumerSleeping + DSDT _S5_ scanner ---- */
-    _Static_assert(sizeof(struct __RING_TYPE__) == 16512, "SpscRing sizeof != 16512");
+    /* ---- Step 20: Milestone PM1 SpscRing wakeSeq doorbell + DSDT _S5_ scanner ---- */
+    _Static_assert(sizeof(struct __RING_TYPE__) == 16576, "SpscRing sizeof != 16576");
     rc = bspMain(20, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
                  hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
                  (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
     if (rc != 0) { fprintf(stderr, "Step 20 (PM1) failed rc=%d\\n", rc); return 1; }
-    printf("PASS PM1 Host: SpscRing.consumerSleeping ABI (sizeof==16512) + static DSDT _S5_ scanner (SLP_TYPa=5)\\n");
+    printf("PASS PM1 Host: SpscRing wakeSeq doorbell + ABI (sizeof==16576) + static DSDT _S5_ scanner (SLP_TYPa=5)\\n");
 
     /* ---- Step 21: H1A Order-9 Buddy PMM (100x 2 MiB cycles + splits/coalesce + 2M PTE_HUGE COW) ---- */
     rc = bspMain(21, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,

@@ -56,16 +56,18 @@ Look at what `MONITOR` + `MWAIT` (`CPUID.01H:ECX[3]`) gives us on bare metal:
 ### Safe Implementation Pattern (Works Identically on Bare Metal & KVM)
 > **KVM Virtualization Note:** By default, QEMU/KVM intercepts or disables `MONITOR`/`MWAIT` in guest `CPUID` (`CPUID.01H:ECX[3] == 0`) unless `-overcommit cpu-pm=on` is passed. Therefore, combine **an explicit wake-needed flag + x2APIC IPI doorbell** with **optional `MWAIT` C-state entry** when `CPUID.01H:ECX[3] == 1`!
 
-1. **Add `pub coreSleeping: u32` to Each Core's Inbound `SpscRing` Header (or `CoreWakeBlock` cache line):**
+1. **Add `consumerSleeping: u32` on the Ring Wake Line + Per-Core `CorePeerTable.wakeSeq` Doorbell:**
+   * `SpscRing` keeps producer (`head`/`cachedTail`), consumer (`tail`/`cachedHead`), and shared sleep/wake control on three separate 64-byte cache lines, so a producer push never invalidates the consumer's hot index line. Sleep states are `0 = awake`, `1 = HLT` (IPI wake), `2 = MWAIT` (doorbell wake).
    * Before Core $N$ goes idle in `scheduleNext`:
-     1. Set `arch.storeReleaseU32(mut &inboundWakeFlag, 1)` (and `ctrl[0].kernelAwake = 0` for `lexring`, per our P99 tail plan).
-     2. Issue `arch.mfence()` (ensures store is globally visible before re-reading `SpscRing.head` and `lexring.sqTail`—prevents lost-wakeup races!).
-     3. Re-check all inbound `SpscRing` heads and `lexring.sqTail`. If any work arrived, set `inboundWakeFlag = 0` and loop immediately without sleeping!
-     4. Otherwise, program `IA32_TSC_DEADLINE` to `earliestWakeTsc` (or `0` if none) and call `arch.enterIdle(cStateHint)`.
+     1. Sample the current `CorePeerTable.wakeSeq` value, then set every inbound ring's `consumerSleeping` to `SLEEP_MWAIT` (or `SLEEP_HLT` when `MWAIT` or the peer table is unavailable). Set `ctrl[0].kernelAwake = 0` for `lexring`.
+     2. Issue `arch.mfence()` (ensures the sleep state is visible before re-reading `SpscRing.head` and `lexring.sqTail`—prevents lost-wakeup races!).
+     3. Re-check all inbound `SpscRing` heads/`inboundPending` and `lexring.sqTail`. If any work arrived, set `consumerSleeping = 0` and loop immediately without sleeping!
+     4. Otherwise program `IA32_TSC_DEADLINE` to `earliestWakeTsc` (or `0` if none). For `SLEEP_MWAIT`, arm `MONITOR` on `wakeSeq`, compare it to the sampled value (if it changed, return without waiting), and execute `sti; mwait` with `ECX = 1`. For `SLEEP_HLT`, execute `sti; hlt`.
 2. **Producer Cross-Core Doorbell (`SpscRing.tryPush` + Wake Check):**
-   * After Core $A$ advances `r.head = h +% 1` on `Ring[A -> B]`, issue `mfence` (or atomic exchange on the wake flag *only* on the cold idle transition—or `mfence` + load `peerWakeFlag`):
-   * **Only if `peerWakeFlag == 1`:** Clear `peerWakeFlag = 0` and send a 1-MSR **x2APIC IPI** (`MSR_X2APIC_ICR = 0x830`, vector `0x21 = IPI_WAKE_VECTOR`, empty ISR that simply `wrmsr(EOI, 0)` and `iretq`s!).
-   * Under load, `peerWakeFlag` is `0`, so `tryPush` sends **0 IPIs** and executes **0 fences** on the fast path; when Core $B$ is sleeping ticklessly with its APIC timer disarmed (`IA32_TSC_DEADLINE = 0`), Core $A$'s IPI wakes it in `< 1 µs`!
+   * After Core $A$ advances `r.head = h +% 1` on `Ring[A -> B]`, issue `mfence`, then load `consumerSleeping`.
+   * **Only if `consumerSleeping != 0`:** Clear it to `0`. If it was `SLEEP_MWAIT` and `consumerWakeSeqPtr != 0`, bump the target core's `wakeSeq` doorbell (one plain release store; `MONITOR` wakes on the cache-line write without an IPI). Otherwise send the x2APIC **IPI** (`MSR_X2APIC_ICR` vector `0x21 = IPI_WAKE_VECTOR`, empty ISR + EOI).
+   * The monitor arm → wakeSeq check → `mwait` sequence closes the race with a sender that pushes between the receiver's recheck and `mwait`: a store before `MONITOR` is seen by the post-`MONITOR` load, and a store after it triggers the monitor.
+   * Under load, `consumerSleeping` is `0`, so `tryPush` sends **0 IPIs**; when Core $B$ is sleeping ticklessly with its APIC timer disarmed (`IA32_TSC_DEADLINE = 0`), Core $A$'s doorbell wakes it in hardware, with the IPI fallback covering HLT and CPUs without usable `MONITOR`/`MWAIT`.
 3. **`arch.enterIdle` Dispatch (`lib/arch.lxl`):**
    * At boot, detect `hasMwait = (cpuid(1).ecx & (1 << 3)) != 0` and inspect `CPUID` leaf `0x05` supported C-substates.
    * If `hasMwait` and expected sleep duration `> 200 µs` (deep sleep break-even threshold): enter deep C-state via `monitor` + `sti; mwait` (`EAX = 0x20` for `C3` / `0x50` for `C6` when leaf `0x05` reports support).

@@ -4,6 +4,11 @@ import "./wlm"
 
 const RING_SIZE = 256
 const RING_MASK = 255
+pub const RING_HEADER_BYTES: u32 = 192
+
+pub const SLEEP_AWAKE: u32 = 0
+pub const SLEEP_HLT: u32 = 1
+pub const SLEEP_MWAIT: u32 = 2
 
 pub const OP_LOG_LINE: u32    = 1
 pub const OP_PING: u32        = 2
@@ -124,7 +129,7 @@ pub fn ringOffsetBytesWithStride(srcCore: int, dstCore: int, nCpus: int, ringStr
 }
 
 pub fn ringOffsetBytes(srcCore: int, dstCore: int, nCpus: int): u64 {
-    return ringOffsetBytesWithStride(srcCore, dstCore, nCpus, 16512)
+    return ringOffsetBytesWithStride(srcCore, dstCore, nCpus, 16576)
 }
 
 pub const MSG_F_URGENT: byte     = 0x01
@@ -691,14 +696,19 @@ pub fn (m: &KernelMsg) decodeFdProxyAck(): FdProxyAckCmd {
 
 // LOCK-FREE INVARIANT (3/5): SpscRing memory ordering, urgency flags & wake-IPI contract.
 // 1. Strict SPSC ownership: Exactly one producer core writes head/cachedTail/slots[h&mask]
-//    (CL 0, +0..+63) and one consumer core writes tail/cachedHead (CL 1, +64..+127) — 0 LOCK.
+//    (CL 0, +0..+63), one consumer core writes tail/cachedHead (CL 1, +64..+127), and the
+//    shared sleep/wake control lives on its own line (CL 2, +128..+191) — 0 LOCK.
+//    Producer pushes therefore never touch the consumer's hot tail/cachedHead line.
 // 2. Publish/consume ordering: Producer writes slots[h&mask] then storeReleaseU32(head, h+1),
 //    then marks pendingBytePtr=1; consumer loadAcquireU32(head), reads slots[t&mask], then
 //    storeReleaseU32(tail, t+1). Strict FIFO guarantees earlier handoff frees complete before
 //    later exit/ack messages on the same ring.
-// 3. Sleep-wake Dekker protocol (mfence required): Consumer sets consumerSleeping=1, mfence,
-//    then re-checks ring empty before hlt/mwait; producer stores head, mfence, then checks
-//    loadAcquireU32(consumerSleeping)!=0 — if set, clears it and sends IPI_WAKE_VECTOR.
+// 3. Sleep-wake Dekker protocol (mfence required): Consumer sets consumerSleeping to
+//    SLEEP_HLT (1) or SLEEP_MWAIT (2), mfence, then re-checks inbound work before hlt/mwait;
+//    producer stores head, mfence, then checks loadAcquireU32(consumerSleeping)!=0 — if set,
+//    clears it and wakes the consumer. SLEEP_HLT sends IPI_WAKE_VECTOR; SLEEP_MWAIT bumps the
+//    target core's isolated CorePeerTable.wakeSeq doorbell (monitored by MONITOR/MWAIT),
+//    avoiding an APIC IPI on the wake path. A zero wakeSeq pointer falls back to the IPI.
 // 4. Busy-kick urgency flags (never snoop payloads in tryPush):
 //    - MSG_F_URGENT     : kick consumer in Ring-3 (uPtr[0]!=0) if !consumerBusyKicked.
 //    - MSG_F_MUX_URGENT : kick Ring-3 consumer ONLY if parked mux/net waiters exist (uPtr[1]!=0).
@@ -712,12 +722,15 @@ pub type SpscRing = extern value record {
 
     tail: u32
     cachedHead: u32
+    pad1: [56]byte
+
     pub consumerSleeping: u32
     pub consumerApicId: u32
     pub consumerBusyKicked: u32
     padBusy: u32
     pub consumerUserFlagPtr: u64
-    pad1: [32]byte
+    pub consumerWakeSeqPtr: u64
+    pad2: [32]byte
 
     slots: [256]KernelMsg
 }
@@ -767,9 +780,16 @@ pub fn (r: mut &SpscRing) tryPush(msg: KernelMsg): bool {
         } else {
             r.consumerApicId & 0xff
         }
-        if arch.loadAcquireU32(&r.consumerSleeping) != 0 {
-            arch.storeReleaseU32(mut &r.consumerSleeping, 0)
-            arch.sendX2ApicIpi(apic, arch.IPI_WAKE_VECTOR)
+        let sleepState = arch.loadAcquireU32(&r.consumerSleeping)
+        if sleepState != 0 {
+            arch.storeReleaseU32(mut &r.consumerSleeping, SLEEP_AWAKE)
+            if sleepState == SLEEP_MWAIT && r.consumerWakeSeqPtr != 0 {
+                let wakeSlot = arch.virtSliceMut[u32](r.consumerWakeSeqPtr, 1)
+                let seq = arch.loadAcquireU32(&wakeSlot[0])
+                arch.storeReleaseU32(mut &wakeSlot[0], seq +% 1)
+            } else {
+                arch.sendX2ApicIpi(apic, arch.IPI_WAKE_VECTOR)
+            }
         } else if (msg.flags & (MSG_F_URGENT | MSG_F_MUX_URGENT)) != 0 && r.consumerUserFlagPtr != 0 {
             let uPtr = arch.virtSlice[u32](r.consumerUserFlagPtr, 2)
             if arch.loadAcquireU32(&uPtr[0]) != 0 && arch.loadAcquireU32(&r.consumerBusyKicked) == 0 {

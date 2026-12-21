@@ -1273,11 +1273,11 @@ _start_bsp:
     mov eax, dword ptr [rbx + 88]       /* cpuCount (1..255) */
     mov r12, rax
     mov dword ptr [rbx + 428], 256      /* ringSlots = 256 for <= 64 cores */
-    mov r11d, 16512                     /* ringStride = 128 + 256 * 64 */
+    mov r11d, 16576                     /* ringStride = 192 + 256 * 64 */
     cmp r12d, 64
     jbe .Lring_stride_ok
     mov dword ptr [rbx + 428], 64       /* ringSlots = 64 for 65..255 cores */
-    mov r11d, 4224                      /* ringStride = 128 + 64 * 64 */
+    mov r11d, 4288                      /* ringStride = 192 + 64 * 64 */
 .Lring_stride_ok:
     mov dword ptr [rbx + 432], r11d     /* BootInfo.ringStride */
     mov dword ptr [rbx + 424], PEER_TABLE_STRIDE

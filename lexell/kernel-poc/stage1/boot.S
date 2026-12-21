@@ -20,7 +20,7 @@ mp_response:
 .equ MP_CPUS,             24
 .equ MP_CPU_LAPIC_ID,     4
 .equ MP_CPU_GOTO_ADDRESS, 16
-.equ SPSC_RING_BYTES,     16512
+.equ SPSC_RING_BYTES,     16576
 .equ STACK_BYTES,         16384
 
 .intel_syntax noprefix

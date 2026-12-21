@@ -203,16 +203,19 @@ ABI_SPECS = [
     }),
     ("FdProxyReqCmd", "ring_FdProxyReqCmd", 48, 48, {}),
     ("FdProxyAckCmd", "ring_FdProxyAckCmd", None, 48, {}),
-    ("SpscRing", "ring_SpscRing", 16512, None, {
+    ("SpscRing", "ring_SpscRing", 16576, None, {
         "f_head": 0,
         "f_cachedTail": 4,
         "f_pendingBytePtr": 8,
         "f_ringMask": 16,
         "f_tail": 64,
         "f_cachedHead": 68,
-        "f_consumerSleeping": 72,
-        "f_consumerApicId": 76,
-        "f_slots": 128,
+        "f_consumerSleeping": 128,
+        "f_consumerApicId": 132,
+        "f_consumerBusyKicked": 136,
+        "f_consumerUserFlagPtr": 144,
+        "f_consumerWakeSeqPtr": 152,
+        "f_slots": 192,
     }),
     ("BootInfo", "tcb_BootInfo", None, 512, {
         "f_hhdmBase": 0,
@@ -406,6 +409,7 @@ ABI_SPECS = [
         "f_corePhysId": 23088,
         "f_coreL2Group": 23600,
         "f_coreTopoFlags": 24112,
+        "f_wakeSeq": 24448,
     }),
     ("CoreLocal", "tcb_CoreLocal", None, 20480, {
         "f_ticks": 0,
