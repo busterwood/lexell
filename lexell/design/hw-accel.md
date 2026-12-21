@@ -421,6 +421,77 @@ build, command, instruction/cycle delta and the reason it was reverted.)
   on long kernel workloads, not those parsers).
 
 
+### M6 — LexVM and LexKernel (2026-12-21, commits `4f04a91a`, `23429e99`, `84f450ec`)
+
+- **LexVM:** `BootInfo.cpuid8000000aEdx` and `CoreLocal.svmFeatures` gate
+  `vmcb_clean`, `flushbyasid`, `pausefilter`, `tsc_rate_msr`, `vgif`, `x2avic`.
+  `LexVmSlot` tracks `nptEpoch`/last-run state: TLB_CONTROL is 0 only for
+  same-slot/same-core re-entry with unchanged NPT epoch, else 3 with
+  `flushbyasid` (1 fallback); `sysMapMem` bumps the epoch and invalidates state.
+  VMCB clean bits (offset 0x0c0) are computed conservatively by comparing old vs
+  new IOPM/NP/CRx/DRx/SEG groups before overwrite (ASID/TLB/intercepts remain
+  clear; GPR/RIP/RSP/RFLAGS always written); clean state resets on create/free/
+  mutation/invalid exit. Pause filter (thresh 400/count 3000, INTERCEPT_PAUSE
+  word3 bit23) enables only with `pausefilter` and contention; `lexvmm.c`
+  advances RIP on `SVM_EXIT_PAUSE` (0x077). `setVmTscOffset` writes VMCB
+  TSC_OFFSET (migration offset hook; MSR_AMD64_TSC_RATIO scale documented).
+  `vgif`/`x2avic` interrupt-exit design is documented in `lexvm.lxl` comments.
+- **LexKernel probes and INVPCID:** BootInfo now carries CPUID leaf7 EBX,
+  `0x80000001` EDX, `0x8000000a` EDX and `0x80000022` EAX/EBX; CoreLocal carries
+  `hasInvpcid`, `hasPdpe1gb`, `hasLbrV2`, LBR stack size/freeze/enabled flags and
+  renamed `curCos` at the same offset. A GPR-only `lxl_invpcid` intrinsic is
+  implemented in the encoder, native kernel stub, freestanding C preamble and
+  deterministic bans; `arch.invpcidAddr/AddrPcid/Ctx/All` build the 16-byte
+  descriptor. `PhysMapper` carries `hasInvpcid`; single-page CoW/unmap
+  invalidation in `uaccess` (both copy paths), `sched` (5 CoW/blk-batch sites),
+  `lexvm.sysMapMem` and `vm.invalidateCurrentPage` uses INVPCID type 0 with the
+  current CR3 PCID when possible and falls back to full CR3 reload; address-space
+  switches, shootsowns and multi-page/global MMIO syncs keep full reloads.
+- **CAT/MBA QoS:** `CoreLocal.curCos` plus `tcb.catTargetCos/setCatCos/
+  applyCatCos/applyGuestCatCos` coalesce `WRMSR(IA32_PQR_ASSOC)` strictly on
+  cross-COS transitions. CRITICAL/SLA/INTERACTIVE use COS0 (full L3); BATCH and
+  LexVM guests use COS1 (half L3) only while tier-0/SLA work is ready/active,
+  else COS0. CAT switching is disabled unless at least two COS and >=2 CBM bits
+  were programmed; the raw WRMSR bypass in `lexvm.lxl` was removed. AMD PQoS MBA
+  left at firmware default 100% (MSR semantics not locally verified; documented).
+- **LBR v2/FFDC, PAT WC, 1 GiB:** AMD LBR v2 is probed from CPUID `0x80000022`
+  (max-leaf checked), `MSR_AMD_DBG_EXTN_CFG` bit6 LBRV2EN is read-modify-written
+  only when supported, and an 8-entry `FfdcLbrRing` (up to 8 pairs) is wired
+  into CoreColdState, Ring-0 FRR/user-fault capture hooks and `/proc/ffdc_lbr`
+  as a safe scaffold (zero pairs until FROM/TO MSR addresses are verified; no
+  unverified MSR reads/writes). PAT verification: boot programs IA32_PAT with
+  PA1=WC and `desktop_mod` framebuffer mmap -> `mapDeviceBarToUserProt` selects
+  PTE_WC=PWT (PAT index 1) for 4 KiB/2 MiB; Gate 26 confirms `pat=0x00070106...`
+  and `/dev/fb0` WC mmap. 1 GiB direct-map pages are deferred: HHDM tables are
+  Limine-owned/shared by `newUserPml4`/`ensureKernelHhdmRoots`; mutating them is
+  unsafe (risk ledger) and a future kernel-owned direct-map hierarchy with PMM
+  frames is required.
+- **Verification:** verify_abi PASS (535 static asserts; BootInfo 496, CoreLocal
+  19872, CoreColdState 28744); kernel link-only full/`--emit-c`/server PASS with
+  0 XMM/YMM/ZMM, 0 LOCK, 0 XCHG and server symbol exclusion; kernel stage1 PASS;
+  host subsystem smoke PASS; Gate 15/46/26 PASS under KVM (nested SVM
+  `vmexits=120`, lexlink 100, `/proc/ffdc_lbr`, PAT/WC framebuffer); M6B1 full
+  conformance 988/988, compiler 136 + layout/CLI/opt_size/cells, lib 537/537;
+  x64_encode_test 33,198 instructions identical (seeds 1/2); reseed fixed point.
+  Final quick gate results are reported with the hand-off.
+
+
+### M6: 1 GiB direct map, MBA and LBR stack MSRs — deferred
+
+- **1 GiB direct-map pages:** deferred because Limine owns/shares the HHDM page
+  tables (`kernelCr3` and upper-half entries reused by `newUserPml4`); changing
+  PDPT PS=1 entries in place would require validating holes/MMIO attributes and
+  cross-core TLB shootdowns and risks boot corruption.  Requires a future
+  kernel-owned direct-map hierarchy built from PMM frames for usable ranges.
+- **AMD PQoS MBA:** host reports `mba`, but the base/throttle MSR packing was not
+  verified from local sources; left at firmware default (100% DRAM), no risky
+  WRMSR added.
+- **AMD LBR v2 stack capture/freeze:** CPUID probing and `DBG_EXTN_CFG.LBRV2EN`
+  enable are implemented safely, but FROM/TO stack MSRs and freeze-on-trap
+  control bits are absent from local verified headers, so `/proc/ffdc_lbr` is a
+  non-faulting scaffold (`pairs=0`) rather than hardware capture.
+
+
 ## 7. Milestone implementation log
 
 ### M4 — crypto, PQC and masked string/JSON kernels (2026-12-21, commits `5753f53a`, `1837124b`)
