@@ -111,7 +111,9 @@ pub fn bspMain(
         q.bar0Va + r.faultCount + u64(s.magic) + t.data + u.bufPhys +
         v.exitCode + w.vmcbPhys + u64(w.nptEpoch) + u64(w.lastNptEpoch) + w.tscOffset +
         u64(w.cleanBits) + u64(w.cleanValid) + u64(w.lastCore) + u64(c.cpuid8000000aEdx) +
-        u64(f.svmFeatures) + x2.hostVmcbPhys + u64(y2.state) + u64(y3.vipIp) + u64(z2.size) + u64(sc.serviceId) +
+        u64(c.cpuid7Ebx) + u64(c.cpuid80000001Edx) + u64(c.padBootInfo) +
+        u64(f.svmFeatures) + u64(f.curCos) + u64(f.hasInvpcid) + u64(f.hasPdpe1gb) +
+        x2.hostVmcbPhys + u64(y2.state) + u64(y3.vipIp) + u64(z2.size) + u64(sc.serviceId) +
         ee.vruntime + cm.words[0] + u64(cp.apicIds[0]) + u64(cs.ffdc.writeSeq) +
         c01.physSrc + c02.coroPtr + c03.page0Phys + c04.handoffPhys +
         c07.physAddr + c08.physAddr + c09.physAddr1 + u64(c10.tcbIdx) + c11.physAddr2 +
@@ -278,6 +280,9 @@ ABI_SPECS = [
         "f_cpuid7Ecx": 456,
         "f_cpuid80000001Ecx": 460,
         "f_cpuid8000000aEdx": 464,
+        "f_cpuid7Ebx": 468,
+        "f_cpuid80000001Edx": 472,
+        "f_padBootInfo": 476,
     }),
     ("FbHeadInfo", "tcb_FbHeadInfo", 32, None, {
         "f_physBase": 0,
@@ -491,6 +496,9 @@ ABI_SPECS = [
         "f_lockedInoBloom": 1064,
         "f_coldVa": 1096,
         "f_waits": 1152,
+        "f_curCos": 9686,
+        "f_hasInvpcid": 19864,
+        "f_hasPdpe1gb": 19865,
     }),
     ("CoreColdState", "cold_CoreColdState", None, 32768, {
         "f_ffdc": 0,

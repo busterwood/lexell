@@ -463,7 +463,7 @@ def gen(r):
     """One instruction: (encoder test line, as text)."""
     if r.random() < 0.6:
         return gen_evex(r)
-    k = r.randint(0, 41)
+    k = r.randint(0, 42)
     size = r.choice([1, 2, 4, 8])
     a, b = r.randint(0, 15), r.randint(0, 15)
     if k == 0:
@@ -626,6 +626,10 @@ def gen(r):
         d = r.randint(0, 15)
         mt, ma = mem_text(rnd_mem(r))
         return f'movbe {sz} {d} {mt}', f'movbe {REGS[sz][d]}, {PTR[sz]} ptr {ma}'
+    if k == 42:
+        typ = r.choice([0, 1, 2, 3, r.randint(0, 15)])
+        mt, ma = mem_text(rnd_mem(r))
+        return f'invpcid {typ} {mt}', f'invpcid {R64[typ]}, xmmword ptr {ma}'
     if r.random() < 0.5:
         n = r.randint(0, 63)
         return (f'shldi {a} {b} {n}', f'shld {R64[a]}, {R64[b]}, {n}') if r.random() < 0.5 else \
@@ -677,6 +681,11 @@ def explicit_cases():
             for d in (0, 5, 8, 15):
                 cases.append((f'movbe {sz} {d} {mt}',
                               f'movbe {regs[d]}, {PTR[sz]} ptr {ma}'))
+    # INVPCID type register forms (66 0F 38 82 /r) with 16-byte memory descriptors.
+    for mt, ma in memtexts:
+        for typ in (0, 1, 2, 3, 8, 15):
+            cases.append((f'invpcid {typ} {mt}',
+                          f'invpcid {R64[typ]}, xmmword ptr {ma}'))
     return cases
 
 

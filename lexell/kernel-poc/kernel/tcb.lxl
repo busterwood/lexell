@@ -350,6 +350,9 @@ pub const CAP_WLM_ADMIN: u64   = 1 << 4
 pub const CAP_PRIV_MASK: u64   = CAP_SYS_HOTSWAP | CAP_HW_VFIO | CAP_SYS_MOUNT | CAP_NET_PRIV | CAP_WLM_ADMIN
 pub const CAP_ALL: u64         = 0xffff_ffff_ffff_ffff
 
+pub const CPUID7_EBX_INVPCID: u32 = 1 << 10       // CPUID.7H:EBX[10] INVPCID
+pub const CPUID80000001_EDX_PDPE1GB: u32 = 1 << 26 // CPUID.80000001H:EDX[26] 1 GiB pages
+
 // AMD-V SVM feature bits decoded from CPUID.8000000AH:EDX into CoreLocal.svmFeatures
 pub const SVM_FEAT_VMCB_CLEAN: byte    = 1 << 0 // EDX[5]  VMCB clean bits
 pub const SVM_FEAT_FLUSH_BY_ASID: byte = 1 << 1 // EDX[6]  TLB_CONTROL=3 FLUSH_ASID
@@ -432,6 +435,9 @@ pub type BootInfo = extern value record {
     pub cpuid7Ecx: u32         // +456 (CPUID.7H:ECX; bit 5 = WAITPKG)
     pub cpuid80000001Ecx: u32  // +460 (CPUID.80000001H:ECX; bit 29 = MWAITX)
     pub cpuid8000000aEdx: u32  // +464 (CPUID.8000000AH:EDX: bit4 tsc_rate_msr, bit5 vmcb_clean, bit6 flush_by_asid, bit10 pause_filter, bit16 v_gif, bit18 x2avic)
+    pub cpuid7Ebx: u32         // +468 (CPUID.7H:EBX; bit 10 = INVPCID)
+    pub cpuid80000001Edx: u32  // +472 (CPUID.80000001H:EDX; bit 26 = PDPE1GB)
+    pub padBootInfo: u32       // +476..479 (tail pad to 8-byte alignment)
 }
 
 // Prefix offsets +0..+159 MUST match trap.S `.equ REG_*` constants!
@@ -1052,7 +1058,7 @@ pub type CoreLocal = extern value record {
     pub catCapable: byte
     pub catCosCount: byte
     pub lexVmActiveCount: u16
-    pub lexVmCurCos: byte
+    pub curCos: byte           // current hardware IA32_PQR_ASSOC COS (coalesced CAT/QoS state)
     pub svmFeatures: byte      // SVM_FEAT_* bitmask from CPUID.8000000AH:EDX
     pub execCachePhys: u64
     pub vfsRoCachePhys: u64
@@ -1112,6 +1118,9 @@ pub type CoreLocal = extern value record {
     pub asyncFdPad: byte
     pub asyncClosedFds: [4]i32
     pub asyncEpollFds: [4]i32
+    pub hasInvpcid: byte       // CPUID.7H:EBX[10] INVPCID available
+    pub hasPdpe1gb: byte       // CPUID.80000001H:EDX[26] 1 GiB pages available
+    pub padEnd: [6]byte        // keep CoreLocal 8-byte aligned
 }
 
 pub fn remoteCoreRoAt(dynArenaBase: u64, targetCore: int): &[CoreLocal] {
@@ -1223,6 +1232,49 @@ pub fn (c: mut &CoreLocal) clearActiveSlot() {
     c.activeTcbIdx = 0xffff
     c.activeIdx = 0xff
     c.activeTcbPtr = 0
+}
+
+// CAT / QoS COS policy (design/hw-accel.md Track F.2):
+//   COS 0 = full L3 mask + 100% DRAM (QOS_CRITICAL_SYS, QOS_LATENCY_SLA,
+//           QOS_INTERACTIVE, and batch/guest without tier-0 pressure)
+//   COS 1 = constrained L3 mask (QOS_BATCH_BG and LexVM guests) ONLY while a
+//           tier-0 (CRITICAL_SYS / LATENCY_SLA) task is active or ready.
+// QOS_INTERACTIVE deliberately keeps COS 0: short UI/request bursts must not
+// lose L3 capacity, and only explicit batch/background work is throttled.
+// LexVM guests are treated as batch/background for this purpose.  MBA stays at
+// its firmware default 100%: AMD PQoS MBA MSR addresses/semantics are not
+// verified across the supported platforms, so no speculative WRMSR is issued.
+pub fn (c: mut &CoreLocal) catTargetCos(qos: byte, guest: bool): byte {
+    if c.catCapable == 0 || c.catCosCount < 2 { return 0 }
+    if !guest {
+        if qos <= wlm.QOS_LATENCY_SLA { return 0 }
+        if qos == wlm.QOS_INTERACTIVE { return 0 }
+    }
+    var tier0 = c.eevdfTierReady[0] > 0
+    if !tier0 {
+        let s = c.activeSlot()
+        if s >= 0 && s < c.tcbLoopEnd() {
+            if c.tcbPtrRo(s)[0].enclave.qosClass <= wlm.QOS_LATENCY_SLA { tier0 = true }
+        }
+    }
+    return if tier0 { 1 } else { 0 }
+}
+
+// Coalesced IA32_PQR_ASSOC update: WRMSR only on an actual COS change.
+pub fn (c: mut &CoreLocal) setCatCos(target: byte) {
+    if c.catCapable == 0 || c.catCosCount < 2 { return }
+    let t: byte = if target < c.catCosCount { target } else { 0 }
+    if c.curCos == t { return }
+    arch.wrmsr(arch.MSR_IA32_PQR_ASSOC, u64(t) << 32)
+    c.curCos = t
+}
+
+pub fn (c: mut &CoreLocal) applyCatCos(qos: byte) {
+    c.setCatCos(c.catTargetCos(qos, false))
+}
+
+pub fn (c: mut &CoreLocal) applyGuestCatCos() {
+    c.setCatCos(c.catTargetCos(byte(0), true))
 }
 
 pub fn (c: mut &CoreLocal) tcbPtr(slot: int): mut &[Tcb] {
