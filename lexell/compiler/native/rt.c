@@ -2390,8 +2390,12 @@ static inline rt_v8u64 rt_ghash_swap64(rt_v8u64 v) {
     return __builtin_shuffle(v, idx);
 }
 __attribute__((target(RT_VAES_TGT)))
-static inline rt_v8u64 rt_ghash_vpclmul(rt_v8u64 a, rt_v8u64 b, int imm) {
-    return (rt_v8u64)__builtin_ia32_vpclmulqdq_v8di((rt_v8di)a, (rt_v8di)b, imm);
+static inline rt_v8u64 rt_ghash_vpclmul00(rt_v8u64 a, rt_v8u64 b) {
+    return (rt_v8u64)__builtin_ia32_vpclmulqdq_v8di((rt_v8di)a, (rt_v8di)b, 0x00);
+}
+__attribute__((target(RT_VAES_TGT)))
+static inline rt_v8u64 rt_ghash_vpclmul11(rt_v8u64 a, rt_v8u64 b) {
+    return (rt_v8u64)__builtin_ia32_vpclmulqdq_v8di((rt_v8di)a, (rt_v8di)b, 0x11);
 }
 __attribute__((target(RT_VAES_TGT)))
 static inline rt_v8u64 rt_ghash_hsum4(rt_v8u64 v) {
@@ -2423,11 +2427,11 @@ static rt_v2di rt_ghash_update_vp(rt_v2di y, const uint8_t* htab, const uint8_t*
         uint64_t ylo = (uint64_t)y[0], yhi = (uint64_t)y[1];
         rt_v8u64 yb = {ylo, yhi, ylo, yhi, ylo, yhi, ylo, yhi};
         da ^= (yb & lane0mask);
-        rt_v8u64 lo = rt_ghash_vpclmul(da, ha, 0x00) ^ rt_ghash_vpclmul(db, hb, 0x00);
-        rt_v8u64 hi = rt_ghash_vpclmul(da, ha, 0x11) ^ rt_ghash_vpclmul(db, hb, 0x11);
+        rt_v8u64 lo = rt_ghash_vpclmul00(da, ha) ^ rt_ghash_vpclmul00(db, hb);
+        rt_v8u64 hi = rt_ghash_vpclmul11(da, ha) ^ rt_ghash_vpclmul11(db, hb);
         rt_v8u64 daz = rt_ghash_swap64(da) ^ da;
         rt_v8u64 dbz = rt_ghash_swap64(db) ^ db;
-        rt_v8u64 mid = rt_ghash_vpclmul(daz, haz, 0x00) ^ rt_ghash_vpclmul(dbz, hbz, 0x00);
+        rt_v8u64 mid = rt_ghash_vpclmul00(daz, haz) ^ rt_ghash_vpclmul00(dbz, hbz);
         lo = rt_ghash_hsum4(lo);
         hi = rt_ghash_hsum4(hi);
         mid = rt_ghash_hsum4(mid);
