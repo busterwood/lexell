@@ -70,6 +70,10 @@ const FP_REGS: []int = [8, 9, 10, 11, 12, 13, 14]
 // Extra ymm registers for call-free vector[T] locals (quietLive on loudBefore as well as fpBefore).
 // pairV keeps vTmp in ymm3..4 so ymm5..7 are never touched outside calls.
 const FP_QUIET_REGS: []int = [5, 6, 7]
+// 64-byte (512-bit) vector locals and zmm scratch registers: zmm16..23 for locals, zmm24..31
+// for temporaries (design/hw-accel.md guardrail 3: zmm16..31 keep xmm0..15 clean).
+const ZMM_LOCAL_REGS: []int = [16, 17, 18, 19, 20, 21, 22, 23]
+const ZMM_SCRATCH = 24
 
 // The largest frame that needs no stack probe: below a page, so that no access of the frame
 // (nor the return address of a call from it) can skip the guard page.
@@ -256,6 +260,7 @@ type Gen = record {
     retReg: int                 // callee-saved register holding retPtr, or -1 (on stack at retPtr)
     hasVec: bool                // current function uses TY_VEC or E_VECOP
     vTmp: int                   // active scratch ymm registers (3..7) in pairV
+    wDepth: int                 // active zmm scratch registers (24..31) in wide vector codegen
     wideAt: int                 // the code position right after rax was set to an array element's address (copyMem)
     initVia: int                // fillEntries: 0 (into the frame) or the slot of the hidden result pointer
     viaLoaded: bool             // ... r11 holds that pointer
@@ -389,7 +394,7 @@ fn newGenBare(u: ir.Ir): Gen { return newGenMode(u, false, true, false) }
 fn newGenMode(u: ir.Ir, win: bool, bare: bool, cells: bool): Gen {
     var g = Gen{u: u, a: x64.newAsm(), syms: [], rtSym: newFastMap(), rtLive: [], rtAt: [], rtCodeEnd: 0, rtDataEnd: 0, rtBssEnd: 0, codeBase: 0, unit: false, lsyms: [], lFunc: newFastMap(), lStr: newFastMap(), lFlt: newFastMap(), lImp: newFastMap(), funcSym: [], globalSym: [], strSym: newFastMap(),
         strs: [], flts: [], fltSym: newFastMap(), funcPos: [], pend: [], pendLo: 0, pendN: 0, order: [], gLive: [], gQueue: [], relocSeen: 0, slots: [], frame: 0, maxFrame: 0, outArgs: 0, declMark: 0, breakL: [], contL: [],
-        caseL: newFastMap(), retPtr: 0, retReg: -1, hasVec: false, vTmp: 0, wideAt: -1, initVia: 0, viaLoaded: false, retTy: 0, epiL: -1, epiJmps: [], loopTops: [], funcAlign: padFromEnv("LXL_FALIGN", FUNC_ALIGN), funcAlignEnv: os.envOr("LXL_FALIGN", "") != "", strip: os.envOr("LXL_STRIP", "") == "1", padBefore: padFromEnv("LXL_PADB", 0), shortJ: padFromEnv("LXL_SHORTJ", 1) != 0, loopLines: padFromEnv("LXL_LOOPLINES", LOOP_LINES), loopEnds: [], entrySym: -1, dyn: false, libs: [], imports: [], importSym: newFastMap(), stubs: [], grows: [],
+        caseL: newFastMap(), retPtr: 0, retReg: -1, hasVec: false, vTmp: 0, wDepth: 0, wideAt: -1, initVia: 0, viaLoaded: false, retTy: 0, epiL: -1, epiJmps: [], loopTops: [], funcAlign: padFromEnv("LXL_FALIGN", FUNC_ALIGN), funcAlignEnv: os.envOr("LXL_FALIGN", "") != "", strip: os.envOr("LXL_STRIP", "") == "1", padBefore: padFromEnv("LXL_PADB", 0), shortJ: padFromEnv("LXL_SHORTJ", 1) != 0, loopLines: padFromEnv("LXL_LOOPLINES", LOOP_LINES), loopEnds: [], entrySym: -1, dyn: false, libs: [], imports: [], importSym: newFastMap(), stubs: [], grows: [],
         stubOf: newFastMap(), trapTrampSym: newFastMap(), trapTrampCode: [], trapTrampMsg: [], trapTrampPos: [], trapFileMap: newFastMap(), trapFileSyms: [], trapFilesSym: -1, growTrampSym: [-1, -1, -1, -1, -1, -1], growTrampPos: [-1, -1, -1, -1, -1, -1], growSizedSym: newFastMap(), growSizedMem: [], growSizedVal: [], growSizedPos: [], preSlot: [], codeEnd: 0, icfHead: newFastMap(), icfNext: [], icfLen: [], icfAl: [], icfCanon: [], icfRelStart: [], icfRelEnd: [], reg: [], freg: [], preg: [], preg2: [], fpLoud: [], vecLoud: [], fpKeep: newFastMap(), uses: [], weight: [], rawW: [], bad: [], touched: [], first: [], last: [],
         noInit: [], inner: [], pts: [], defAt: [], coal: [], coalBy: [], declLoop: [], declDepth: [], tmpRegs: [], tmpMask: 0, dstBusy: 0, promoMask: 0, rdxHeld: false, given: [], loudBefore: [], l89Before: [], loopRegion: newFastMap(), unused: false, prevDecl: -1, tailEnd: [], pos: 0, scanExpr: 0, loud: [], loud89: [], loud10: [], loud1011: [], any89: false, regions: [], openLoops: [],
         saved: [], seen: [], stamp: 1, counting: false, scanStack: [], inlStack: [], inlEnd: [], inl: [], curFunc: -1,
@@ -1378,16 +1383,61 @@ fn (g: &Gen) isV(t: int): bool { return g.tk(t) == ir.TY_VEC }
 
 fn (g: &Gen) isFV(t: int): bool { return g.tk(t) == ir.TY_F64 || g.tk(t) == ir.TY_VEC }
 
+// A 512-bit (64-byte) vector type: the lvec 8-wide f64 bodies. Such registers are zmm16..23
+// for locals and zmm24..31 for temporaries (design/hw-accel.md guardrail 3).
+fn (g: &Gen) isWideV(t: int): bool { return g.tk(t) == ir.TY_VEC && g.size(t) > 32 }
+
+// The zmm register of a wide scratch index (0..7 -> zmm24..31); actual wide registers (16..23
+// and 24..31) pass through.
+fn wreg(r: int): int { return if r >= 0 && r < 8 { ZMM_SCRATCH + r } else { r } }
+
+fn (g: mut &Gen) vMoveRR(t: int, dst: int, src: int) {
+    if g.isWideV(t) {
+        g.a.vmovdqu64RR(wreg(dst), wreg(src), x64.EVEX_512, 0, 0)
+    } else {
+        g.a.vmovdquRR(dst, src)
+    }
+}
+
+// A vector load/store of type t (float vectors use vmovupd, the others vmovdqu; 64-byte
+// vectors use the EVEX 512-bit forms).
+fn (g: mut &Gen) vLoadMem(t: int, dst: int, m: x64.Mem, tryUpd: bool) {
+    let f64 = g.tk(g.u.tys[t].base) == ir.TY_F64
+    if g.isWideV(t) {
+        if tryUpd && f64 { g.a.vmovupdEvexLoad(wreg(dst), m, x64.EVEX_512, 0, 0) }
+        else { g.a.vmovdqu64Load(wreg(dst), m, x64.EVEX_512, 0, 0) }
+    } else if tryUpd && f64 {
+        g.a.vmovupdLoad(dst, m)
+    } else {
+        g.a.vmovdquLoad(dst, m)
+    }
+}
+
+fn (g: mut &Gen) vStoreMem(t: int, m: x64.Mem, src: int, tryUpd: bool) {
+    let f64 = g.tk(g.u.tys[t].base) == ir.TY_F64
+    if g.isWideV(t) {
+        if tryUpd && f64 { g.a.vmovupdEvexStore(m, wreg(src), x64.EVEX_512, 0) }
+        else { g.a.vmovdqu64Store(m, wreg(src), x64.EVEX_512, 0) }
+    } else if tryUpd && f64 {
+        g.a.vmovupdStore(m, src)
+    } else {
+        g.a.vmovdquStore(m, src)
+    }
+}
+
 fn (g: mut &Gen) movFReg(t: int, dst: int, src: int) {
-    if g.isV(t) { g.a.vmovdquRR(dst, src) } else { g.a.vmovapd(dst, src) }
+    if g.isV(t) {
+        if g.isWideV(t) { g.a.vmovdqu64RR(wreg(dst), wreg(src), x64.EVEX_512, 0, 0) }
+        else { g.a.vmovdquRR(dst, src) }
+    } else { g.a.vmovapd(dst, src) }
 }
 
 fn (g: mut &Gen) loadFReg(t: int, dst: int, m: x64.Mem) {
-    if g.isV(t) { g.a.vmovdquLoad(dst, m) } else { g.a.vmovsdLoad(dst, m) }
+    if g.isV(t) { g.vLoadMem(t, dst, m, false) } else { g.a.vmovsdLoad(dst, m) }
 }
 
 fn (g: mut &Gen) storeFReg(t: int, m: x64.Mem, src: int) {
-    if g.isV(t) { g.a.vmovdquStore(m, src) } else { g.a.vmovsdStore(m, src) }
+    if g.isV(t) { g.vStoreMem(t, m, src, false) } else { g.a.vmovsdStore(m, src) }
 }
 
 fn (g: &Gen) isAggr(t: int): bool { return g.u.isAggr(t) }
@@ -1463,6 +1513,7 @@ fn (g: mut &Gen) genFunc(f: int) {
     g.retTy = g.u.tys[ft].base
     g.hasVec = !g.bare && g.u.funcHasVec(f)
     g.vTmp = 0
+    g.wDepth = 0
     g.epiL = -1
     g.epiJmps = []
     g.loopTops = []
@@ -2086,7 +2137,7 @@ fn (g: mut &Gen) allocRegs(f: int) {
     }
     // the locals given each register so far, by register number (regFree looks at one register's)
     var given: [][]int = []
-    for i in 0..32 { append(mut &given, []) }       // xmm registers at 16 + their number
+    for i in 0..48 { append(mut &given, []) }       // xmm/zmm registers at 16 + their number
     var nSaved = 0
     // first, a parameter that arrives in one of QUIET_REGS stays there when nothing after the entry
     // (the only loud position of its range: arguments arrive there) changes it: no move in the
@@ -2196,6 +2247,18 @@ fn (g: mut &Gen) allocRegs(f: int) {
     }
     for l in order {
         if !g.isFV(g.u.locals[l].ty) || !g.quietLive(l, &fpBefore) { continue }
+        // 512-bit vector locals live in zmm16..23 (never xmm0..15)
+        if g.isV(g.u.locals[l].ty) && g.isWideV(g.u.locals[l].ty) {
+            if g.quietLive(l, &loudBefore) {
+                for x in ZMM_LOCAL_REGS {
+                    if g.freg[l] < 0 && g.regFree(&given, 16 + x, l) {
+                        g.freg[l] = x
+                        append(mut &given[16 + x], l)
+                    }
+                }
+            }
+            continue
+        }
         // the register of a local it joins (joins), if free: no copy between them
         for o in [g.coal[l], g.coalBy[l]] {
             let x = if o >= 0 { g.freg[o] } else { -1 }
@@ -4046,6 +4109,7 @@ fn (g: &Gen) quietRt(e: int): bool {
     if name == "rt_str_append_byte" { return g.addByteInline(e) }
     if name == "rt_alloc" || name == "rt_free" { return g.memInline(e) > 0 }
     if name == "rt_str_view" { return g.viewInline(e) }
+    if name == "lxllib_hw_caps" && nargs == 0 { return true }     // inlined load of rt_hw_caps (genCall)
     if name == "rt_as_slice" { return nargs == 1 }
     return false     // rt_str_dup copies (design/owned-str.md): a call of the runtime
 }
@@ -6845,7 +6909,8 @@ fn (g: mut &Gen) loadT(t: int, m: x64.Mem) {
     } else if g.isF(t) {
         g.a.vmovsdLoad(0, m)
     } else if g.isV(t) {
-        g.a.vmovdquLoad(0, m)
+        let vr = if g.isWideV(t) { ZMM_SCRATCH } else { 0 }
+        g.vLoadMem(t, vr, m, false)
     } else if g.is128(t) {
         if m.base == RAX || m.index == RAX {
             g.a.load(8, RDX, at(m, 8))
@@ -6884,7 +6949,8 @@ fn (g: mut &Gen) storeT(t: int, m: x64.Mem) {
     } else if g.isF(t) {
         g.a.vmovsdStore(m, 0)
     } else if g.isV(t) {
-        g.a.vmovdquStore(m, 0)
+        let vr = if g.isWideV(t) { ZMM_SCRATCH } else { 0 }
+        g.vStoreMem(t, m, vr, false)
     } else if g.is128(t) {
         g.a.store(8, m, RAX)
         g.a.store(8, at(m, 8), RDX)
@@ -9333,13 +9399,14 @@ fn (g: mut &Gen) genAssign(e: int) {
         let r = g.fregOf(lhs)
         if g.isV(t) {
             let local = g.u.nodes[lhs].a
+            let home = if g.isWideV(t) { ZMM_SCRATCH } else { 0 }
             if !g.assignsLocal(n.b, local) {
                 g.genVec(n.b, r)
-                if !unused && r != 0 { g.a.vmovdquRR(0, r) }
+                if !unused && r != home { g.vMoveRR(t, home, r) }
                 return
             }
             g.gen(n.b)
-            g.a.vmovdquRR(r, 0)
+            g.vMoveRR(t, r, home)
             return
         }
         let v = g.u.nodes[n.b]
@@ -11706,6 +11773,14 @@ fn (g: mut &Gen) genCall(e: int) {
     var direct = -1
     if g.u.nk(callee) == ir.E_DECAY && g.u.nk(g.u.nodes[callee].a) == ir.E_FUNC {
         direct = g.u.nodes[g.u.nodes[callee].a].a
+    }
+    // lxllib_hw_caps() is a read-only global after rt_init: inline the load so the
+    // preheader capability test of lvec costs two instructions (no call/ret/vzeroupper).
+    if direct >= 0 && g.u.funcs[direct].body < 0 && !g.u.funcs[direct].isExtern &&
+        g.u.funcs[direct].name == "lxllib_hw_caps" && g.u.listLen(n.b) == 0 {
+        g.a.loadAt(RAX, g.symRt("rt_hw_caps"))
+        g.destUsed = false
+        return
     }
     if direct >= 0 && g.u.funcs[direct].body < 0 && len(pts) >= 1 && len(pts) <= 3 && g.allF(&pts) && g.isF(rt) {
         let asm = g.u.funcs[direct].asmName.clone()      // a copy: inlineMath takes g mutably
@@ -15604,28 +15679,32 @@ fn (g: mut &Gen) pairV(a: int, b: int): VecPair {
 
 fn (g: mut &Gen) genVec(e: int, dst: int) {
     let k = g.u.nk(e)
+    let vt = g.u.nty(e)
+    let wide = g.isWideV(vt)
+    let d = if wide { wreg(dst) } else { dst }
     if k == ir.E_LOCAL {
         let r = g.fregOf(e)
         if r >= 0 {
-            if r != dst { g.a.vmovdquRR(dst, r) }
+            if r != d { g.vMoveRR(vt, d, r) }
             return
         }
         let m = g.staticMem(e)
         if m.base != -9 {
-            g.a.vmovdquLoad(dst, m)
+            g.vLoadMem(vt, d, m, true)
             return
         }
     }
     if k == ir.E_BIN && g.isV(g.u.nodes[e].c) {
-        g.genVecBinInto(e, dst)
+        g.genVecBinInto(e, d)
         return
     }
     if k == ir.E_VECOP {
-        g.genVecOpInto(e, dst)
+        g.genVecOpInto(e, d)
         return
     }
     g.gen(e)
-    if dst != 0 { g.a.vmovdquRR(dst, 0) }
+    let home = if wide { ZMM_SCRATCH } else { 0 }
+    if d != home { g.vMoveRR(vt, d, home) }
 }
 
 fn vecBinMemOk(op: int, ek: int): bool {
@@ -15677,9 +15756,97 @@ fn (g: mut &Gen) emitVecBinMem(dst: int, ra: int, m: x64.Mem, op: int, ek: int) 
 
 fn (g: mut &Gen) genVecBin(e: int) { g.genVecBinInto(e, 0) }
 
+fn (g: mut &Gen) emitWideBin(dst: int, s1: int, s2: int, op: int) {
+    if op == ir.OP_ADD { g.a.vaddpd(dst, s1, s2, x64.EVEX_512, 0, 0) }
+    else if op == ir.OP_SUB { g.a.vsubpd(dst, s1, s2, x64.EVEX_512, 0, 0) }
+    else if op == ir.OP_MUL { g.a.vmulpd(dst, s1, s2, x64.EVEX_512, 0, 0) }
+    else { g.a.vdivpd(dst, s1, s2, x64.EVEX_512, 0, 0) }
+}
+
+fn (g: mut &Gen) emitWideBinMem(dst: int, s1: int, m: x64.Mem, op: int) {
+    if op == ir.OP_ADD { g.a.vaddpdMem(dst, s1, m, x64.EVEX_512, 0, 0, 0) }
+    else if op == ir.OP_SUB { g.a.vsubpdMem(dst, s1, m, x64.EVEX_512, 0, 0, 0) }
+    else if op == ir.OP_MUL { g.a.vmulpdMem(dst, s1, m, x64.EVEX_512, 0, 0, 0) }
+    else { g.a.vdivpdMem(dst, s1, m, x64.EVEX_512, 0, 0, 0) }
+}
+
+// A wide operand into a zmm register: its local's register, or a scratch (zmm24 + depth).
+fn (g: mut &Gen) wideOperand(x: int): int {
+    let r = g.fregOf(x)
+    if r >= 0 { return r }
+    let s = ZMM_SCRATCH + g.wDepth
+    if g.wDepth >= 8 { g.fail(x, "wide vector scratch exhausted") }
+    g.wDepth += 1
+    let k = g.u.nk(x)
+    let vt = g.u.nty(x)
+    if k == ir.E_LOCAL && g.staticMem(x).base != -9 {
+        let m = g.staticMem(x)
+        g.vLoadMem(vt, s, m, true)
+        return s
+    }
+    if k == ir.E_VECOP && g.u.nodes[x].v == ir.V_LOAD && !g.u.nodeHasVec(g.u.nodes[x].a) && g.quietTree(g.u.nodes[x].a) {
+        let m = g.vecPtrMem(g.u.nodes[x].a)
+        g.vLoadMem(vt, s, m, true)
+        return s
+    }
+    g.genVec(x, s)
+    return s
+}
+
+fn (g: mut &Gen) genVecBinWide(e: int, dst: int) {
+    let n = g.u.nodes[e]
+    let op = n.v
+    if op > ir.OP_DIV || g.u.tys[n.c].base != ir.TY_F64 { g.fail(e, "wide vector op") }
+    let save = g.wDepth
+    if g.isQuietVecLoad(n.b) {
+        let ra = g.fregOf(n.a)
+        if ra >= 0 {
+            let m = g.vecPtrMem(g.u.nodes[n.b].a)
+            g.emitWideBinMem(dst, ra, m, op)
+            g.wDepth = save
+            return
+        }
+        let s = ZMM_SCRATCH + g.wDepth
+        if g.wDepth >= 8 { g.fail(e, "wide vector scratch exhausted") }
+        g.wDepth += 1
+        g.genVec(n.a, s)
+        let m = g.vecPtrMem(g.u.nodes[n.b].a)
+        g.emitWideBinMem(dst, s, m, op)
+        g.wDepth = save
+        return
+    }
+    if (op == ir.OP_ADD || op == ir.OP_MUL) && g.isQuietVecLoad(n.a) {
+        let rb = g.fregOf(n.b)
+        if rb >= 0 {
+            let m = g.vecPtrMem(g.u.nodes[n.a].a)
+            g.emitWideBinMem(dst, rb, m, op)
+            g.wDepth = save
+            return
+        }
+        let s = ZMM_SCRATCH + g.wDepth
+        if g.wDepth >= 8 { g.fail(e, "wide vector scratch exhausted") }
+        g.wDepth += 1
+        g.genVec(n.b, s)
+        let m = g.vecPtrMem(g.u.nodes[n.a].a)
+        g.emitWideBinMem(dst, s, m, op)
+        g.wDepth = save
+        return
+    }
+    let ra = g.wideOperand(n.a)
+    let rb = g.wideOperand(n.b)
+    g.emitWideBin(dst, ra, rb, op)
+    g.wDepth = save
+}
+
 fn (g: mut &Gen) genVecBinInto(e: int, dst: int) {
     let n = g.u.nodes[e]
     let op = n.v
+    if g.isWideV(n.ty) {
+        var d = dst
+        if d < 8 { d = wreg(d) }
+        g.genVecBinWide(e, d)
+        return
+    }
     let ek = g.u.tys[n.c].base
     if vecBinMemOk(op, ek) {
         if g.isQuietVecLoad(n.b) && g.u.tys[g.u.nty(n.b)].base == ek {
@@ -15768,9 +15935,115 @@ fn (g: mut &Gen) emitBlendV(dst: int, rf: int, rt: int, rm: int, ek: int) {
 
 fn (g: mut &Gen) genVecOp(e: int) { g.genVecOpInto(e, 0) }
 
+// Computes the {k1} byte mask for the last count elements of element size es: k1 = (1 <<
+// (count * es)) - 1 (the count of a masked tail is 1..7, so the shift stays below 64).
+fn (g: mut &Gen) tailMask(count: int, es: int) {
+    g.gen(count)
+    let sh = pow2Exp(es)
+    if sh > 0 { g.a.shiftI(x64.SHL, 8, RAX, sh) }
+    g.a.movRI(RDX, -1)
+    g.a.bzhi(8, RDX, RDX, RAX)
+    g.a.kmovqK(1, RDX)
+}
+
+fn (g: mut &Gen) genVecOpWide(e: int, dst: int) {
+    let n = g.u.nodes[e]
+    let op = n.v
+    if op == ir.V_ZERO {
+        g.a.vpxorq(dst, dst, dst, x64.EVEX_512, 0, 0)
+        return
+    }
+    if op == ir.V_SPLAT {
+        let ek = g.u.tys[n.ty].base
+        if ek == ir.TY_F64 {
+            let rf = g.fregOf(n.a)
+            if rf >= 0 { g.a.vbroadcastsdEvex(dst, rf, x64.EVEX_512, 0, 0) }
+            else {
+                g.gen(n.a)
+                g.a.vbroadcastsdEvex(dst, 0, x64.EVEX_512, 0, 0)
+            }
+        } else if ek == ir.TY_I64 {
+            let ra = g.regOf(n.a)
+            if ra >= 0 { g.a.vmovqEvexXR(dst, ra) }
+            else {
+                g.gen(n.a)
+                g.a.vmovqEvexXR(dst, RAX)
+            }
+            g.a.vpbroadcastqEvex(dst, dst, x64.EVEX_512, 0, 0)
+        } else if ek == ir.TY_I32 {
+            let ra = g.regOf(n.a)
+            if ra >= 0 { g.a.vmovdEvexXR(dst, ra) }
+            else {
+                g.gen(n.a)
+                g.a.vmovdEvexXR(dst, RAX)
+            }
+            g.a.vpbroadcastdEvex(dst, dst, x64.EVEX_512, 0, 0)
+        } else {
+            g.fail(e, "wide vector splat")
+        }
+        return
+    }
+    if op == ir.V_LOAD {
+        let m = g.vecPtrMem(n.a)
+        g.vLoadMem(n.ty, dst, m, true)
+        return
+    }
+    if op == ir.V_STORE {
+        let t = g.u.nty(n.b)
+        let save = g.wDepth
+        var src = g.fregOf(n.b)
+        if src < 0 {
+            let s = ZMM_SCRATCH + g.wDepth
+            if g.wDepth >= 8 { g.fail(e, "wide vector scratch exhausted") }
+            g.wDepth += 1
+            g.genVec(n.b, s)
+            src = s
+        }
+        let m = g.vecPtrMem(n.a)
+        g.vStoreMem(t, m, src, true)
+        g.wDepth = save
+        return
+    }
+    if op == ir.V_LOAD_MASK {
+        let es = g.size(g.u.tys[n.ty].base)
+        g.tailMask(n.b, es)
+        let m = g.vecPtrMem(n.a)
+        g.a.vmovdqu8Load(dst, m, x64.EVEX_512, 1, 1)
+        return
+    }
+    if op == ir.V_STORE_MASK {
+        let t = g.u.nty(n.c)
+        let save = g.wDepth
+        var src = g.fregOf(n.c)
+        if src < 0 {
+            let s = ZMM_SCRATCH + g.wDepth
+            if g.wDepth >= 8 { g.fail(e, "wide vector scratch exhausted") }
+            g.wDepth += 1
+            g.genVec(n.c, s)
+            src = s
+        }
+        let es = g.size(g.u.tys[t].base)
+        g.tailMask(n.b, es)
+        let m = g.vecPtrMem(n.a)
+        g.a.vmovdqu8Store(m, src, x64.EVEX_512, 1)
+        g.wDepth = save
+        return
+    }
+    g.fail(e, "wide vector op")
+}
+
 fn (g: mut &Gen) genVecOpInto(e: int, dst: int) {
     let n = g.u.nodes[e]
     let op = n.v
+    let vty = if op == ir.V_STORE { g.u.nty(n.b) }
+        else if op == ir.V_STORE_MASK { g.u.nty(n.c) }
+        else { n.ty }
+    if g.isWideV(vty) {
+        var d = dst
+        if d < 8 { d = wreg(d) }
+        g.genVecOpWide(e, d)
+        return
+    }
     if op == ir.V_CTZ || op == ir.V_CLZ || op == ir.V_POPCNT {
         let sz = if g.tk(g.u.nty(n.a)) == ir.TY_U64 { 8 } else { 4 }
         g.gen(n.a)

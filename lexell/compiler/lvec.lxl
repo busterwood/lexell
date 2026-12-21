@@ -1,4 +1,5 @@
-// lvec: element-wise loops of doubles, four lanes at a time (AVX), after loops and cse (-O).
+// lvec: element-wise loops of doubles, four lanes at a time (AVX2) or eight lanes (AVX-512),
+// after loops and cse (-O).
 //
 // An innermost counted loop whose every iteration works on element j of some arrays and on
 // nothing else,
@@ -13,12 +14,24 @@
 // is the unchecked copy of a versioned loop), becomes
 //
 //   if (h >= lo && h <= 2^40 && <every stored array is each other array or apart from it>) {
-//       <s as four lanes>; int64_t e = lo + ((h - lo) & -4);
-//       for (int64_t v = lo; v < e; v = v + 4) { <the body on lanes v .. v + 3> }
-//       for (int64_t r = e; r < h; r++) { <the body on element r> }
+//       span = h - lo;
+//       if (span >= 32 && (lxllib_hw_caps() & HW_AVX512_HEAVY_OK) != 0) {
+//           <s as eight lanes>; int64_t e = lo + (span & -8);
+//           for (int64_t v = lo; v < e; v = v + 8) { <the body on lanes v .. v + 7> }
+//           if (span & 7 > 0) { <{k1} masked body on the last span & 7 elements> }
+//       } else {
+//           <s as four lanes>; int64_t e = lo + (span & -4);
+//           for (int64_t v = lo; v < e; v = v + 4) { <the body on lanes v .. v + 3> }
+//           for (int64_t r = e; r < h; r++) { <the body on element r> }
+//       }
 //   } else {
 //       <the loop as it was>
 //   }
+//
+// --arch=x86-64-v4 drops the four-lane fallback: the guard and span >= 32 go straight to the
+// eight-lane body and masked tail (the target assumes the AVX-512 subset at run time). The
+// masked tail loads with vmovdqu8 zmm{k1}{z} (zeroing) and stores with vmovdqu8 zmm{k1}, so no
+// byte past the wanted elements is touched and page edges are safe.
 //
 // Each lane computes what the iteration of its element computes, by the same operations in the
 // same order (no fused multiply-add, no reassociation), so the doubles are bit for bit the
@@ -45,12 +58,18 @@ type LVec = record {
     stored: []bool                  // per base: written
     inv: []int                      // loop-invariant double locals read
     flts: []int                     // E_FLT nodes read (each its own splat)
+    v4: bool                        // --arch=x86-64-v4: 8-wide zmm loops only
+    hwFn: int                       // lxllib_hw_caps in the runtime, or -1
 }
 
-pub fn optimize(p: ir.Ir): ir.Ir {
+pub fn optimize(p: ir.Ir, v4: bool): ir.Ir {
     let mode = os.envOr("LXL_LVEC", "")
     if mode == "0" { return p }
-    var o = LVec{u: p, n: 0, iv: -1, idx: newFastMap(), tmp: newFastMap(), bases: [], stored: [], inv: [], flts: []}
+    var o = LVec{u: p, n: 0, iv: -1, idx: newFastMap(), tmp: newFastMap(), bases: [], stored: [], inv: [], flts: [],
+        v4: v4, hwFn: -1}
+    for f in 0..len(o.u.funcs) {
+        if o.u.funcs[f].name == "lxllib_hw_caps" { o.hwFn = f }
+    }
     for f in o.u.nRtFuncs..len(o.u.funcs) {
         if o.u.funcs[f].body >= 0 { o.walk(o.u.funcs[f].body) }
     }
@@ -260,67 +279,132 @@ fn (o: mut &LVec) tryLoop(s: int) {
 
 // ---------------------------------------------------------------- the rewrite
 
-fn (o: mut &LVec) rewrite(s: int, xs: &[]int, lo: int, h: int) {
-    let vty = o.u.vecOf(ir.TY_F64, 4)
-    let fpty = o.u.ptrTo(ir.TY_F64)
-    let line = o.u.nodes[s].line
-    // the guard
-    let loV = o.u.nodes[lo].v
-    var g = o.bin(ir.OP_GE, o.copy(h), o.int64(loV), ir.TY_BOOL, ir.TY_I64)
-    g = o.land(g, o.bin(ir.OP_LE, o.copy(h), o.int64(MAX_LEN), ir.TY_BOOL, ir.TY_I64))
-    for i in 0..len(o.bases) {
-        if !o.stored[i] { continue }
-        for j in 0..len(o.bases) {
-            if j == i || o.stored[j] && j < i { continue }
-            g = o.land(g, o.apart(o.bases[i], o.bases[j], h))
-        }
-    }
-    var fast: []int = []
-    // the splats
-    var splatOf: FastMap[int, int] = newFastMap()
+// `(lxllib_hw_caps() & (1 << 1)) != 0`: HW_AVX512_HEAVY_OK (design/hw-accel.md 1).
+fn (o: mut &LVec) hwHeavy(): int {
+    let f = o.hwFn
+    if f < 0 { return -1 }
+    let ft = o.u.funcs[f].ty
+    let fnN = o.node(ir.E_FUNC, ft, f, 0, 0, 0)
+    let dec = o.node(ir.E_DECAY, o.u.ptrTo(ft), fnN, 0, 0, 0)
+    var args: []int = []
+    let call = o.mk(ir.Node{k: ir.E_CALL, ty: ir.TY_U64, line: 0, a: dec, b: o.u.list(&args), c: ft, d: -1, v: 0})
+    let bit = o.node(ir.E_INT, ir.TY_U64, 0, 0, 0, 2)
+    let anded = o.bin(ir.OP_AND, call, bit, ir.TY_U64, ir.TY_U64)
+    let z = o.node(ir.E_INT, ir.TY_U64, 0, 0, 0, 0)
+    return o.bin(ir.OP_NE, anded, z, ir.TY_BOOL, ir.TY_U64)
+}
+
+// The vector splats shared by the lanes and the masked tail: invariant doubles and float
+// constants, one broadcast local each for the vector type vty.
+fn (o: mut &LVec) splats(vty: int, out: mut &[]int, splatOf: mut &FastMap[int, int], fltOf: mut &FastMap[int, int]) {
     for i in 0..len(o.inv) {
         let l = o.inv[i]
         let v = o.newLocal("lv_s", vty)
-        append(mut &fast, o.sDecl(v, o.node(ir.E_VECOP, vty, o.loc(l), -1, -1, ir.V_SPLAT)))
+        append(out, o.sDecl(v, o.node(ir.E_VECOP, vty, o.loc(l), -1, -1, ir.V_SPLAT)))
         splatOf.put(l, v)
     }
-    var fltOf: FastMap[int, int] = newFastMap()
     for i in 0..len(o.flts) {
         let e = o.flts[i]
         let v = o.newLocal("lv_c", vty)
-        append(mut &fast, o.sDecl(v, o.node(ir.E_VECOP, vty, o.copy(e), -1, -1, ir.V_SPLAT)))
+        append(out, o.sDecl(v, o.node(ir.E_VECOP, vty, o.copy(e), -1, -1, ir.V_SPLAT)))
         fltOf.put(e, v)
     }
-    // e = lo + ((h - lo) & -4) (a loop of eight a pass was 3% slower on bench matmul, whose loop
-    // waits on memory)
-    let eL = o.newLocal("lv_e", ir.TY_I64)
-    let span = o.bin(ir.OP_SUB, o.copy(h), o.int64(loV), ir.TY_I64, ir.TY_I64)
-    let whole = o.bin(ir.OP_AND, span, o.int64(-4), ir.TY_I64, ir.TY_I64)
-    append(mut &fast, o.sDecl(eL, o.bin(ir.OP_ADD, o.int64(loV), whole, ir.TY_I64, ir.TY_I64)))
-    // the lanes: each statement of the body in its order, on lanes v .. v + 3
-    let vL = o.newLocal("lv_j", ir.TY_I64)
+}
+
+// The vector body statements for lanes of type vty (step is the lane count). flat splits
+// every binary operation into its own temporary declaration (for the 8-wide zmm body, so a
+// narrow EVEX expression needs at most two scratch registers); masked uses the {k1} tail
+// loads and stores with countL elements.
+fn (o: mut &LVec) vecStmts(xs: &[]int, vty: int, flat: bool, masked: bool, countL: int, vL: int, splatOf: &FastMap[int, int], fltOf: &FastMap[int, int]): []int {
+    let fpty = o.u.ptrTo(ir.TY_F64)
     var vmap: FastMap[int, int] = newFastMap()
     var vbody: []int = []
     for x in xs {
         if o.u.nk(x) == ir.S_DECL {
             let l = o.u.nodes[x].a
             if o.idx.has(&l) { continue }
-            let t = o.newLocal("lv_t", vty)
-            let v = o.vexpr(o.u.nodes[x].b, vL, &vmap, &splatOf, &fltOf, vty, fpty)
-            append(mut &vbody, o.sDecl(t, v))
-            vmap.put(l, t)
+            if flat {
+                let v = o.vexprFlat(o.u.nodes[x].b, vL, mut &vbody, &vmap, splatOf, fltOf, vty, fpty, masked, countL)
+                if o.u.nk(v) == ir.E_LOCAL {
+                    vmap.put(l, o.u.nodes[v].a)
+                } else {
+                    let t = o.newLocal("lv_t", vty)
+                    append(mut &vbody, o.sDecl(t, v))
+                    vmap.put(l, t)
+                }
+            } else {
+                let t = o.newLocal("lv_t", vty)
+                let v = o.vexpr(o.u.nodes[x].b, vL, &vmap, splatOf, fltOf, vty, fpty)
+                append(mut &vbody, o.sDecl(t, v))
+                vmap.put(l, t)
+            }
         } else {
             let e = o.u.nodes[x].a
             let p = o.vaddr(o.u.nodes[e].a, vL, fpty)
-            let v = o.vexpr(o.u.nodes[e].b, vL, &vmap, &splatOf, &fltOf, vty, fpty)
-            append(mut &vbody, o.sExpr(o.node(ir.E_VECOP, ir.TY_VOID, p, v, -1, ir.V_STORE)))
+            if flat {
+                let v = o.vexprFlat(o.u.nodes[e].b, vL, mut &vbody, &vmap, splatOf, fltOf, vty, fpty, masked, countL)
+                if masked {
+                    append(mut &vbody, o.sExpr(o.node(ir.E_VECOP, ir.TY_VOID, p, o.loc(countL), v, ir.V_STORE_MASK)))
+                } else {
+                    append(mut &vbody, o.sExpr(o.node(ir.E_VECOP, ir.TY_VOID, p, v, -1, ir.V_STORE)))
+                }
+            } else {
+                let v = o.vexpr(o.u.nodes[e].b, vL, &vmap, splatOf, fltOf, vty, fpty)
+                append(mut &vbody, o.sExpr(o.node(ir.E_VECOP, ir.TY_VOID, p, v, -1, ir.V_STORE)))
+            }
         }
     }
+    return vbody
+}
+
+// The 8-wide zmm body: bars of eight lanes while v < lo + (span & -8), then one {k1} masked
+// body over the remaining span & 7 elements (vmovdqu8 with zeroing loads and masked stores,
+// so no byte past the wanted elements is touched).
+fn (o: mut &LVec) zmmBlock(xs: &[]int, loV: int, spanL: int, line: int): []int {
+    let vty = o.u.vecOf(ir.TY_F64, 8)
+    var stmts: []int = []
+    var splatOf: FastMap[int, int] = newFastMap()
+    var fltOf: FastMap[int, int] = newFastMap()
+    o.splats(vty, mut &stmts, mut &splatOf, mut &fltOf)
+    let eL = o.newLocal("lv_e", ir.TY_I64)
+    let whole = o.bin(ir.OP_AND, o.loc(spanL), o.int64(-8), ir.TY_I64, ir.TY_I64)
+    append(mut &stmts, o.sDecl(eL, o.bin(ir.OP_ADD, o.int64(loV), whole, ir.TY_I64, ir.TY_I64)))
+    let vL = o.newLocal("lv_j", ir.TY_I64)
+    var vbody = o.vecStmts(xs, vty, true, false, -1, vL, &splatOf, &fltOf)
+    let vstep = o.node(ir.E_ASSIGN, ir.TY_I64, o.loc(vL), o.bin(ir.OP_ADD, o.loc(vL), o.int64(8), ir.TY_I64, ir.TY_I64), 0, 0)
+    let vfor = o.mk(ir.Node{k: ir.S_FOR, ty: ir.TY_VOID, line: line, a: o.sDecl(vL, o.int64(loV)),
+        b: o.bin(ir.OP_LT, o.loc(vL), o.loc(eL), ir.TY_BOOL, ir.TY_I64), c: vstep, d: o.sBlock(&vbody), v: 0})
+    append(mut &stmts, vfor)
+    let remL = o.newLocal("lv_rem", ir.TY_I64)
+    append(mut &stmts, o.sDecl(remL, o.bin(ir.OP_AND, o.loc(spanL), o.int64(7), ir.TY_I64, ir.TY_I64)))
+    let tL = o.newLocal("lv_q", ir.TY_I64)
+    var tbody: []int = []
+    append(mut &tbody, o.sDecl(tL, o.loc(eL)))
+    let ts = o.vecStmts(xs, vty, true, true, remL, tL, &splatOf, &fltOf)
+    for x in ts { append(mut &tbody, x) }
+    let tif = o.mk(ir.Node{k: ir.S_IF, ty: ir.TY_VOID, line: line,
+        a: o.bin(ir.OP_GT, o.loc(remL), o.int64(0), ir.TY_BOOL, ir.TY_I64), b: o.sBlock(&tbody), c: -1, d: -1, v: 0})
+    append(mut &stmts, tif)
+    return stmts
+}
+
+// The 4-wide ymm body and scalar tail (the x86-64-v3 path).
+fn (o: mut &LVec) ymmBlock(xs: &[]int, loV: int, h: int, spanL: int, line: int): []int {
+    let vty = o.u.vecOf(ir.TY_F64, 4)
+    let fpty = o.u.ptrTo(ir.TY_F64)
+    var fast: []int = []
+    var splatOf: FastMap[int, int] = newFastMap()
+    var fltOf: FastMap[int, int] = newFastMap()
+    o.splats(vty, mut &fast, mut &splatOf, mut &fltOf)
+    let eL = o.newLocal("lv_e", ir.TY_I64)
+    let whole = o.bin(ir.OP_AND, o.loc(spanL), o.int64(-4), ir.TY_I64, ir.TY_I64)
+    append(mut &fast, o.sDecl(eL, o.bin(ir.OP_ADD, o.int64(loV), whole, ir.TY_I64, ir.TY_I64)))
+    let vL = o.newLocal("lv_j", ir.TY_I64)
+    var vbody = o.vecStmts(xs, vty, false, false, -1, vL, &splatOf, &fltOf)
     let vstep = o.node(ir.E_ASSIGN, ir.TY_I64, o.loc(vL), o.bin(ir.OP_ADD, o.loc(vL), o.int64(4), ir.TY_I64, ir.TY_I64), 0, 0)
     let vfor = o.mk(ir.Node{k: ir.S_FOR, ty: ir.TY_VOID, line: line, a: o.sDecl(vL, o.int64(loV)),
         b: o.bin(ir.OP_LT, o.loc(vL), o.loc(eL), ir.TY_BOOL, ir.TY_I64), c: vstep, d: o.sBlock(&vbody), v: 0})
     append(mut &fast, vfor)
-    // the rest, one element at a time
     let rL = o.newLocal("lv_r", ir.TY_I64)
     var smap: FastMap[int, int] = newFastMap()
     smap.put(o.iv, rL)
@@ -330,9 +414,57 @@ fn (o: mut &LVec) rewrite(s: int, xs: &[]int, lo: int, h: int) {
         b: o.bin(ir.OP_LT, o.loc(rL), o.copy(h), ir.TY_BOOL, ir.TY_I64),
         c: o.node(ir.E_POSTINC, ir.TY_I64, o.loc(rL), 0, 0, 1), d: o.sBlock(&sbody), v: 0})
     append(mut &fast, rfor)
-    // the original loop as the other branch
+    return fast
+}
+
+fn (o: mut &LVec) rewrite(s: int, xs: &[]int, lo: int, h: int) {
+    let line = o.u.nodes[s].line
+    let loV = o.u.nodes[lo].v
+    // the guard: h in range and every stored array the same as or apart from each other
+    var g = o.bin(ir.OP_GE, o.copy(h), o.int64(loV), ir.TY_BOOL, ir.TY_I64)
+    g = o.land(g, o.bin(ir.OP_LE, o.copy(h), o.int64(MAX_LEN), ir.TY_BOOL, ir.TY_I64))
+    for i in 0..len(o.bases) {
+        if !o.stored[i] { continue }
+        for j in 0..len(o.bases) {
+            if j == i || o.stored[j] && j < i { continue }
+            g = o.land(g, o.apart(o.bases[i], o.bases[j], h))
+        }
+    }
+    // the original loop as the fallback
     append(mut &o.u.nodes, o.u.nodes[s])
     let orig = len(o.u.nodes) - 1
+    if o.v4 {
+        // --arch=x86-64-v4: the 8-wide zmm body and masked tail alone, n >= 32
+        let span = o.bin(ir.OP_SUB, o.copy(h), o.int64(loV), ir.TY_I64, ir.TY_I64)
+        let cond = o.land(g, o.bin(ir.OP_GE, span, o.int64(32), ir.TY_BOOL, ir.TY_I64))
+        var fast: []int = []
+        let spL = o.newLocal("lv_n", ir.TY_I64)
+        append(mut &fast, o.sDecl(spL, o.bin(ir.OP_SUB, o.copy(h), o.int64(loV), ir.TY_I64, ir.TY_I64)))
+        let zs = o.zmmBlock(xs, loV, spL, line)
+        for x in zs { append(mut &fast, x) }
+        let fb = o.sBlock(&fast)
+        o.u.nodes[s] = ir.Node{k: ir.S_IF, ty: ir.TY_VOID, line: line, a: cond, b: fb, c: orig, d: -1, v: 0}
+        return
+    }
+    // default x86-64-v3: in the guard, span >= 32 and HW_AVX512_HEAVY_OK selects the zmm
+    // body and masked tail; otherwise the existing ymm loop and scalar tail
+    var fast: []int = []
+    let spL = o.newLocal("lv_n", ir.TY_I64)
+    append(mut &fast, o.sDecl(spL, o.bin(ir.OP_SUB, o.copy(h), o.int64(loV), ir.TY_I64, ir.TY_I64)))
+    let ge = o.bin(ir.OP_GE, o.loc(spL), o.int64(32), ir.TY_BOOL, ir.TY_I64)
+    let hw = o.hwHeavy()
+    var cond = ge
+    if hw >= 0 {
+        cond = o.land(ge, hw)
+    } else {
+        cond = o.node(ir.E_INT, ir.TY_BOOL, 0, 0, 0, 0)
+    }
+    var zs = o.zmmBlock(xs, loV, spL, line)
+    var ys = o.ymmBlock(xs, loV, h, spL, line)
+    let zb = o.sBlock(&zs)
+    let yb = o.sBlock(&ys)
+    let inner = o.mk(ir.Node{k: ir.S_IF, ty: ir.TY_VOID, line: line, a: cond, b: zb, c: yb, d: -1, v: 0})
+    append(mut &fast, inner)
     let fb = o.sBlock(&fast)
     o.u.nodes[s] = ir.Node{k: ir.S_IF, ty: ir.TY_VOID, line: line, a: g, b: fb, c: orig, d: -1, v: 0}
 }
@@ -380,6 +512,29 @@ fn (o: mut &LVec) vexpr(e: int, vL: int, vmap: &FastMap[int, int], splatOf: &Fas
     let a = o.vexpr(n.a, vL, vmap, splatOf, fltOf, vty, fpty)
     let b = o.vexpr(n.b, vL, vmap, splatOf, fltOf, vty, fpty)
     return o.bin(n.v, a, b, vty, vty)
+}
+
+// The value of e for a flattened vector body: each E_BIN becomes a temporary declaration in
+// out, so no EVEX expression nests deeper than one operation; a load stays a V_LOAD (masked
+// when masked) so it can fold into a memory operand.
+fn (o: mut &LVec) vexprFlat(e: int, vL: int, out: mut &[]int, vmap: &FastMap[int, int], splatOf: &FastMap[int, int], fltOf: &FastMap[int, int], vty: int, fpty: int, masked: bool, countL: int): int {
+    let n = o.u.nodes[e]
+    if n.k == ir.E_FLT { return o.loc(fltOf.getOr(&e, -1)) }
+    if n.k == ir.E_LOCAL {
+        let t = vmap.getOr(&n.a, -1)
+        if t >= 0 { return o.loc(t) }
+        return o.loc(splatOf.getOr(&n.a, -1))
+    }
+    if n.k == ir.E_DEREF {
+        let p = o.vaddr(e, vL, fpty)
+        if masked { return o.node(ir.E_VECOP, vty, p, o.loc(countL), -1, ir.V_LOAD_MASK) }
+        return o.node(ir.E_VECOP, vty, p, -1, -1, ir.V_LOAD)
+    }
+    let a = o.vexprFlat(n.a, vL, out, vmap, splatOf, fltOf, vty, fpty, masked, countL)
+    let b = o.vexprFlat(n.b, vL, out, vmap, splatOf, fltOf, vty, fpty, masked, countL)
+    let t = o.newLocal("lv_t", vty)
+    append(out, o.sDecl(t, o.bin(n.v, a, b, vty, vty)))
+    return o.loc(t)
 }
 
 // A copy of the statement or expression x with the locals renamed by m (declarations in it get

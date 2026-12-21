@@ -81,13 +81,18 @@ def mem_text(m):
 
 BIN_OPS = [('vpaddq', 8), ('vpsubq', 8), ('vpmullq', 8),
            ('vpaddd', 4), ('vpsubd', 4), ('vpmulld', 4),
-           ('vpermi2q', 8), ('vpmadd52luq', 8), ('vpmadd52huq', 8)]
+           ('vpermi2q', 8), ('vpmadd52luq', 8), ('vpmadd52huq', 8),
+           ('vaddpd', 8), ('vsubpd', 8), ('vmulpd', 8), ('vdivpd', 8),
+           ('vminpd', 8), ('vmaxpd', 8), ('vpxorq', 8)]
+CMP_OPS = ['vpcmpq', 'vpcmpuq', 'vcmppd']
+UN_OPS = ['vsqrtpd']
 IMM_OPS = [('vpternlogq', 8), ('vpternlogd', 4), ('vpshldq', 8), ('vpshrdq', 8)]
 ROT_OPS = [('vprolq', 8), ('vprold', 4)]
 CRYPTO_OPS = ['vaesenc', 'vaesenclast', 'vaesdec', 'vaesdeclast']
 PB_OPS = [('vpbroadcastb', 'byte', 1), ('vpbroadcastw', 'word', 2),
-          ('vpbroadcastd', 'dword', 4), ('vpbroadcastq', 'qword', 8)]
-MOV_OPS = ['vmovdqu8', 'vmovdqu16', 'vmovdqu32', 'vmovdqu64']
+          ('vpbroadcastd', 'dword', 4), ('vpbroadcastq', 'qword', 8),
+          ('vbroadcastsd', 'qword', 8)]
+MOV_OPS = ['vmovdqu8', 'vmovdqu16', 'vmovdqu32', 'vmovdqu64', 'vmovupd']
 
 
 def rnd_vec(r):
@@ -203,6 +208,16 @@ def pair_cmp(op, kd, s1, s2, imm, l, mask=0):
 def pair_cmp_mem(op, kd, s1, mt, mas, imm, l, mask=0, bcast=0):
     return (f'evex {op}mem {kd} {s1} {mt} {imm} {l} {mask} {bcast}',
             f'{op} {ev_k(kd, mask)}, {VEC[l][s1]}, {mas}, {imm}')
+
+
+def pair_unary(op, dst, src, l, z=0, mask=0):
+    return (f'evex {op} {dst} {src} {l} {z} {mask}',
+            f'{op} {VEC[l][dst]}{ev_deco(mask, z)}, {VEC[l][src]}')
+
+
+def pair_unary_mem(op, dst, mt, mas, l, z=0, mask=0, bcast=0):
+    return (f'evex {op}mem {dst} {mt} {l} {z} {mask} {bcast}',
+            f'{op} {VEC[l][dst]}{ev_deco(mask, z)}, {mas}')
 
 
 def pair_popcnt(dst, src, l, z=0, mask=0):
@@ -328,6 +343,18 @@ def gen_evex_cmp(r, op):
     return pair_cmp_mem(op, kd, s1, mt, mas, imm, l, mask, bcast)
 
 
+def gen_evex_unary(r, op):
+    l = r.choice([0, 1, 2, 2])
+    dst, src = rnd_vec(r), rnd_vec(r)
+    mask, z = rnd_mask(r)
+    if r.random() < 0.5:
+        return pair_unary(op, dst, src, l, z, mask)
+    bcast = 1 if r.random() < 0.45 else 0
+    unit, ptr, suf = ev_full_mem(l, 8, bcast)
+    mt, mas = rnd_ev_mem(r, unit, ptr, suf)
+    return pair_unary_mem(op, dst, mt, mas, l, z, mask, bcast)
+
+
 def gen_evex_popcnt(r):
     l = r.choice([0, 1, 2, 2])
     dst, src = rnd_vec(r), rnd_vec(r)
@@ -393,7 +420,7 @@ def gen_evex_pclmul(r):
 
 
 def gen_evex_pbcast(r, op, ptr, elem):
-    l = r.choice([0, 1, 2, 2])
+    l = r.choice([1, 2, 2]) if op == 'vbroadcastsd' else r.choice([0, 1, 2, 2])
     dst = rnd_vec(r)
     mask, z = rnd_mask(r)
     if r.random() < 0.5:
@@ -404,13 +431,13 @@ def gen_evex_pbcast(r, op, ptr, elem):
 
 def gen_evex(r):
     """One random EVEX instruction: (encoder test line, as text)."""
-    k = r.randint(0, 12)
+    k = r.randint(0, 13)
     if k <= 1:
         return gen_evex_move(r, r.choice(MOV_OPS))
     if k == 2:
         return gen_evex_bin(r, *r.choice(BIN_OPS))
     if k == 3:
-        return gen_evex_cmp(r, r.choice(['vpcmpq', 'vpcmpuq']))
+        return gen_evex_cmp(r, r.choice(CMP_OPS))
     if k == 4:
         return gen_evex_rot(r, *r.choice(ROT_OPS))
     if k == 5:
@@ -427,6 +454,8 @@ def gen_evex(r):
         return gen_evex_crypto(r, r.choice(CRYPTO_OPS))
     if k == 11:
         return gen_evex_pbcast(r, *r.choice(PB_OPS))
+    if k == 12:
+        return gen_evex_unary(r, r.choice(UN_OPS))
     return gen_evex_bin(r, *r.choice(BIN_OPS))
 
 
@@ -695,13 +724,33 @@ def evex_explicit_cases():
                     for mask, z in ((0, 0), (1, 0), (7, 1)):
                         cases.append(pair_rot(op, dst, src, imm, l, z, mask))
     # k-destination compares: all predicates 0..7 plus an out-of-range imm, k0/k1/k7.
-    for op in ('vpcmpq', 'vpcmpuq'):
+    for op in CMP_OPS:
         for l in (0, 1, 2):
             for kd in (0, 1, 7):
                 for s1, s2 in [(0, 0), (31, 31), (17, 18), (16, 31)]:
                     for imm in list(range(8)) + [8, 255]:
                         for mask in (0, 1, 7):
                             cases.append(pair_cmp(op, kd, s1, s2, imm, l, mask))
+    # vsqrtpd unary and EVEX vmovq/vmovd xmm, r; KMOVQ k<->r.
+    for op in UN_OPS:
+        for l in (0, 1, 2):
+            for dst, src in [(0, 0), (31, 31), (16, 17), (24, 8)]:
+                for mask, z in MZ:
+                    cases.append(pair_unary(op, dst, src, l, z, mask))
+        for l in (0, 1, 2):
+            for m in EDGE_MEMS:
+                mt, ma = ev_mem_text(m)
+                cases.append(pair_unary_mem(op, 17, mt, f'{PTR_V[l]} ptr {ma}', l, 1, 3, 0))
+                n = (16 << l) // 8
+                cases.append(pair_unary_mem(op, 17, mt, f'qword ptr {ma}{{1to{n}}}', l, 0, 5, 1))
+    for x in (0, 16, 17, 31):
+        for r in (0, 5, 15):
+            cases.append((f'evex vmovq {x} {r}', f'vmovq xmm{x}, {R64[r]}'))
+            cases.append((f'evex vmovd {x} {r}', f'vmovd xmm{x}, {R32[r]}'))
+    for kr in range(8):
+        for r in (0, 1, 2, 7, 8, 15):
+            cases.append((f'kmovq {kr} {r}', f'kmovq k{kr}, {R64[r]}'))
+            cases.append((f'kmovqr {r} {kr}', f'kmovq {R64[r]}, k{kr}'))
     # vpopcntq, vpcompressq (register form only), vpmovm2q/vpmovq2m.
     for l in (0, 1, 2):
         for dst, src in [(0, 0), (31, 31), (16, 17), (24, 8)]:
@@ -730,9 +779,11 @@ def evex_explicit_cases():
         for dst, s1, s2 in PAT3[:5]:
             for imm in (0, 1, 0x10, 0x11, 0xff):
                 cases.append(pair_pclmul(dst, s1, s2, imm, l))
-    # vpbroadcast* register forms.
+    # vpbroadcast*/vbroadcastsd register forms (vbroadcastsd has no 128-bit form).
     for op, ptr, elem in PB_OPS:
         for l in (0, 1, 2):
+            if op == 'vbroadcastsd' and l == 0:
+                continue
             for dst in (0, 16, 31):
                 for mask, z in ((0, 0), (1, 0), (7, 1)):
                     cases.append(pair_pbcast(op, dst, (dst * 3 + 1) % 32, l, z, mask))
@@ -766,6 +817,8 @@ def evex_explicit_cases():
     # Scalar broadcast disp8*1/2/4/8 boundaries.
     for op, ptr, elem in PB_OPS:
         for l in (0, 1, 2):
+            if op == 'vbroadcastsd' and l == 0:
+                continue
             for b, i, s in SHAPES[:6]:
                 for d in disp_edges(elem)[:8]:
                     mt, ma = ev_mem_text((b, i, s, d))
@@ -785,7 +838,7 @@ def evex_explicit_cases():
             ptr = 'qword' if elem == 8 else 'dword'
             n = 64 // elem
             cases.append(pair_bin_mem(op, 17, 18, mt, f'{ptr} ptr {ma}{{1to{n}}}', 2, 0, 5, 1))
-    for op in ('vpcmpq', 'vpcmpuq'):
+    for op in CMP_OPS:
         for m in EDGE_MEMS:
             mt, ma = ev_mem_text(m)
             cases.append(pair_cmp_mem(op, 7, 16, mt, f'zmmword ptr {ma}', 2, 2, 3, 0))
