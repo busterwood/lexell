@@ -1362,7 +1362,7 @@ def make_lexell_cells_chart(theme_name: str) -> str:
     (1024 x 1 MiB, GB/s, higher is better). Bars use log-scale axes so the
     small and large contenders are both readable; labels are exact values."""
     t = THEMES[theme_name]
-    w, h = 860, 560
+    w, h = 860, 590
     parts = [
         text_el(22, 30, "Cells vs Threads & Processes: Latency and Throughput", size=15.5, fill=t["title"], weight="700"),
         text_el(22, 48, "Fixed 3.8 GHz · same protocols and payloads · latency: ns per operation, lower is better (log scale) · throughput: GB/s, higher is better (log scale)", size=10.5, fill=t["sub"]),
@@ -1398,7 +1398,7 @@ def make_lexell_cells_chart(theme_name: str) -> str:
             tx = left + (logw(tick, lo, hi) / span) * span
             parts.append(f'  <line x1="{tx:.1f}" y1="{top}" x2="{tx:.1f}" y2="{bottom}" stroke="{t["grid"]}" stroke-width="1"/>')
             label = f"{tick:,.0f}" if tick >= 1 else f"{tick:g}"
-            parts.append(text_el(tx, bottom + 15, label, size=10.0, fill=t["sub"], anchor="middle"))
+            parts.append(text_el(tx, bottom + 18, label, size=10.0, fill=t["sub"], anchor="middle"))
             k += 1
         ry = top + 8
         for gname, vals in rows:
@@ -1414,17 +1414,17 @@ def make_lexell_cells_chart(theme_name: str) -> str:
                                      fill=t["val"] if idx == 0 else t["val_muted"], weight="700" if idx == 0 else "500"))
             ry += gh + 24
 
-    panel(88, 232, "Latency — ns per operation, lower is better (log scale)", [
+    panel(88, 250, "Latency — ns per operation, lower is better (log scale)", [
         ("1M int ping-pong round trips", [182.7, 6162.0, 225.7, 6421.0]),
         ("1M 16-byte messages", [42.03, 108.91, 32.90, 504.75]),
     ], 10.0, 10000.0, lambda v: f"{v:,.1f} ns" if v < 100 else f"{v:,.0f} ns")
 
-    panel(334, 160, "Throughput — 1 GiB arena pipeline (1024 × 1 MiB), GB/s, higher is better (log scale)", [
+    panel(350, 170, "Throughput — 1 GiB arena pipeline (1024 × 1 MiB), GB/s, higher is better (log scale)", [
         ("1 GiB arena pipeline", [1898.7, 775.0, 8510.0, 3.034]),
     ], 1.0, 10000.0, lambda v: f"{v:,.0f} GB/s" if v >= 10 else f"{v:.1f} GB/s")
 
-    parts.append(text_el(22, 524, "Cells: 33.7× lower ping-pong latency than mutex+condvar queues and 35.1× lower than two-process OS pipes; 2.6×/12× on 16-byte messages.", size=10.5, fill=t["badge_fg"], weight="600"))
-    parts.append(text_el(22, 541, "The hand-written C11 atomic SPSC ring is faster on the two throughput rows; Cells adds typed payloads, handle ownership and fault containment.", size=10.0, fill=t["val_muted"]))
+    parts.append(text_el(22, 552, "Cells: 33.7× lower ping-pong latency than mutex+condvar queues and 35.1× lower than two-process OS pipes; 2.6×/12× on 16-byte messages.", size=10.5, fill=t["badge_fg"], weight="600"))
+    parts.append(text_el(22, 570, "The hand-written C11 atomic SPSC ring is faster on the two throughput rows; Cells adds typed payloads, handle ownership and fault containment.", size=10.0, fill=t["val_muted"]))
     return svg_wrap(w, h, "\n".join(parts), t)
 
 
