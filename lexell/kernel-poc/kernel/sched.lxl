@@ -3061,6 +3061,60 @@ fn hasActiveApTask(core: &tcb.CoreLocal): bool {
     return false
 }
 
+const IDLE_POLL_MIN_SPINS: u32 = 150
+const IDLE_POLL_OVERSUB_CAP: u32 = 300
+const IDLE_POLL_SCALE_MIN: u32 = 32
+const IDLE_POLL_SCALE_MAX: u32 = 256
+
+fn idlePollScaleOf(core: &tcb.CoreLocal): u32 {
+    let s = u32(core.idlePollScale)
+    if s == 0 { return IDLE_POLL_SCALE_MAX }
+    if s < IDLE_POLL_SCALE_MIN { return IDLE_POLL_SCALE_MIN }
+    if s > IDLE_POLL_SCALE_MAX { return IDLE_POLL_SCALE_MAX }
+    return s
+}
+
+fn idlePollOverSubscribed(core: &tcb.CoreLocal): bool {
+    let nCpus = if core.cpuCount == 0 { 1 } else if int(core.cpuCount) > tcb.MAX_CORES { tcb.MAX_CORES } else { int(core.cpuCount) }
+    if nCpus <= 1 { return false }
+    let limit = u64(nCpus) * 2
+    var total = u64(core.activeTaskCount)
+    if total > limit { return true }
+    if core.dynArenaBase == 0 { return false }
+    let me = int(core.coreId)
+    for c in 0..nCpus {
+        if c == me { continue }
+        total += u64(core.remoteCoreRo(c)[0].activeTaskCount)
+        if total > limit { return true }
+    }
+    return false
+}
+
+// Effective spin budget for the adaptive idle poll: scale the role/device base
+// by the recent hit/miss scale, keep a floor for wake latency, and clamp when
+// runnable tasks across the machine exceed twice the online CPUs.
+pub fn idlePollMaxSpins(core: &tcb.CoreLocal, base: u32): u32 {
+    let scale = idlePollScaleOf(core)
+    var spins = (base * scale + 255) / 256
+    if spins < IDLE_POLL_MIN_SPINS { spins = IDLE_POLL_MIN_SPINS }
+    if idlePollOverSubscribed(core) && spins > IDLE_POLL_OVERSUB_CAP {
+        spins = IDLE_POLL_OVERSUB_CAP
+    }
+    return spins
+}
+
+pub fn idlePollNoteResult(core: mut &tcb.CoreLocal, pollWork: bool) {
+    let scale = idlePollScaleOf(core)
+    if pollWork {
+        let doubled = if scale > (IDLE_POLL_SCALE_MAX / 2) { IDLE_POLL_SCALE_MAX } else { scale * 2 }
+        core.idlePollScale = u16(doubled)
+    } else {
+        let halved = if scale > IDLE_POLL_SCALE_MIN { scale / 2 } else { IDLE_POLL_SCALE_MIN }
+        core.idlePollScale = u16(if halved < IDLE_POLL_SCALE_MIN { IDLE_POLL_SCALE_MIN } else { halved })
+        core.serviceCorePollMisses += 1
+    }
+}
+
 // Single-stack per-core adaptive idle poll (zero-waste: entered ONLY when popReadySlot() == None).
 fn serviceCoreIdlePoll(core: mut &tcb.CoreLocal, rxPeer: mut &ring.SpscRing, pm: arch.PhysMapper): bool {
     let cd = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)
@@ -3073,11 +3127,12 @@ fn serviceCoreIdlePoll(core: mut &tcb.CoreLocal, rxPeer: mut &ring.SpscRing, pm:
         availHdr[0] = 1
         arch.mfence()
     }
-    let maxSpins: u32 = if isServiceCore {
+    let baseSpins: u32 = if isServiceCore {
         if pollBlk || pollNvme || pollNet { 2400 } else { 900 }
     } else {
         if pollBlk || pollNvme { 1200 } else { 600 }
     }
+    let maxSpins = idlePollMaxSpins(core, baseSpins)
     var spins: u32 = 0
     var pollWork = false
     while spins < maxSpins {
@@ -3124,9 +3179,11 @@ fn serviceCoreIdlePoll(core: mut &tcb.CoreLocal, rxPeer: mut &ring.SpscRing, pm:
         let devUsed = u16(arch.loadAcquireU32(&usedHdr32[0]) >> 16)
         if devUsed != cd[0].blkQueue.lastUsedIdx { pollWork = true }
     }
+    core.serviceCorePollSpins += u64(spins)
     if pollWork && isServiceCore {
         core.serviceCorePollHits += 1
     }
+    idlePollNoteResult(core, pollWork)
     return pollWork
 }
 
@@ -3315,14 +3372,22 @@ pub fn scheduleNext(
                 }
                 programIdleTimer(core, curTick, earliestMs, earliestTsc)
                 let canMwait = core.hasMwait != 0 && earliestTsc == 0 && (earliestMs == 0 || (earliestMs - curTick) * 1000 > 200)
+                let directRing = canMwait && core.cpuCount == 2 && core.hasPeers()
                 var wakeAddr: u64 = 0
                 var wakeExpected: u32 = 0
-                if canMwait && core.peerTableVa != 0 && core.dynPeerBase != 0 {
+                if directRing {
+                    wakeAddr = arch.addrOf[u32](&rxPeer.head)
+                    wakeExpected = arch.loadAcquireU32(&rxPeer.head)
+                } else if canMwait && core.peerTableVa != 0 && core.dynPeerBase != 0 {
                     wakeAddr = arch.addrOf[u32](&core.peersRo()[0].wakeSeq)
                     let wakeSlot = arch.virtSlice[u32](wakeAddr, 1)
                     wakeExpected = arch.loadAcquireU32(&wakeSlot[0])
                 }
-                let sleepState: u32 = if canMwait && wakeAddr != 0 { ring.SLEEP_MWAIT } else { ring.SLEEP_HLT }
+                let sleepState: u32 = if canMwait && wakeAddr != 0 {
+                    if directRing { ring.SLEEP_MWAIT_RING } else { ring.SLEEP_MWAIT }
+                } else {
+                    ring.SLEEP_HLT
+                }
                 setInboundSleeping(core, rxPeer, sleepState)
                 if core.nativeRing.active {
                     let ctrl = pm.sliceMut[lexring.RingCtrlPage](core.nativeRing.ctrlPhys, 1)

@@ -1902,12 +1902,26 @@ fn runStep20(core0: mut &tcb.CoreLocal, r01: mut &ring.SpscRing): i32 {
     if !r01.tryPush(ring.KernelMsg.tlbAck(1, 0x1234)) { return 2001 }
     if r01.consumerSleeping != ring.SLEEP_AWAKE { return 2002 }
     if mp[0].wakeSeq != 8 { return 2003 }
-    if ring.SLEEP_AWAKE != 0 || ring.SLEEP_HLT != 1 || ring.SLEEP_MWAIT != 2 { return 2004 }
+    if ring.SLEEP_AWAKE != 0 || ring.SLEEP_HLT != 1 || ring.SLEEP_MWAIT != 2 || ring.SLEEP_MWAIT_RING != 3 { return 2004 }
     while true {
         match r01.tryPop() {
             Some(_) {}
             None { break }
         }
+    }
+    mp[0].wakeSeq = 11
+    r01.consumerSleeping = ring.SLEEP_MWAIT_RING
+    r01.consumerApicId = 0x100 | 1
+    r01.consumerWakeSeqPtr = arch.addrOf[u32](&mp[0].wakeSeq)
+    r01.pendingBytePtr = 0
+    if !r01.tryPush(ring.KernelMsg.tlbAck(1, 0x2345)) { return 2011 }
+    if r01.consumerSleeping != ring.SLEEP_AWAKE { return 2012 }
+    if mp[0].wakeSeq != 11 { return 2013 }
+    match r01.tryPop() {
+        Some(m) {
+            if ring.getU64LE(&m.payload, 0) != 0x2345 { return 2014 }
+        }
+        None { return 2015 }
     }
     r01.consumerSleeping = savedSleep
     r01.consumerApicId = savedApic
@@ -1930,6 +1944,39 @@ fn runStep20(core0: mut &tcb.CoreLocal, r01: mut &ring.SpscRing): i32 {
     core0.tscPerUs = u64(0)
     if core0.ringWaitCycles() != u32(500) { return 2010 }
     core0.tscPerUs = savedTscPerUs
+    let savedPollScale = core0.idlePollScale
+    let savedPollDyn = core0.dynArenaBase
+    let savedPollCpus = core0.cpuCount
+    let savedPollAct = core0.activeTaskCount
+    core0.dynArenaBase = 0
+    core0.cpuCount = byte(2)
+    core0.activeTaskCount = u32(0)
+    core0.idlePollScale = u16(256)
+    if sched.idlePollMaxSpins(core0, u32(2400)) != u32(2400) { return 2016 }
+    core0.idlePollScale = u16(128)
+    if sched.idlePollMaxSpins(core0, u32(2400)) != u32(1200) { return 2017 }
+    core0.idlePollScale = u16(32)
+    if sched.idlePollMaxSpins(core0, u32(600)) != u32(150) { return 2018 }
+    core0.idlePollScale = u16(256)
+    core0.activeTaskCount = u32(5)
+    if sched.idlePollMaxSpins(core0, u32(2400)) != u32(300) { return 2019 }
+    core0.activeTaskCount = u32(0)
+    core0.idlePollScale = u16(32)
+    sched.idlePollNoteResult(core0, false)
+    if core0.idlePollScale != u16(32) { return 2020 }
+    sched.idlePollNoteResult(core0, true)
+    if core0.idlePollScale != u16(64) { return 2021 }
+    sched.idlePollNoteResult(core0, true)
+    if core0.idlePollScale != u16(128) { return 2022 }
+    let savedMisses = core0.serviceCorePollMisses
+    sched.idlePollNoteResult(core0, true)
+    sched.idlePollNoteResult(core0, true)
+    if core0.idlePollScale != u16(256) { return 2023 }
+    if core0.serviceCorePollMisses != savedMisses { return 2024 }
+    core0.idlePollScale = savedPollScale
+    core0.dynArenaBase = savedPollDyn
+    core0.cpuCount = savedPollCpus
+    core0.activeTaskCount = savedPollAct
     var dsdt: [64]byte = [0; 64]
     dsdt[36] = 0x08; dsdt[37] = 0x5c
     dsdt[38] = 0x5f; dsdt[39] = 0x53; dsdt[40] = 0x35; dsdt[41] = 0x5f
@@ -6428,7 +6475,7 @@ int main(int argc, char **argv) {
         assert(strcmp(p_up, "5.23 9.03\\n") == 0);
         assert(strcmp(p_load, "0.10 0.05 0.02 1/2 3\\n") == 0);
         assert(strstr(p_lk, "version=0.1.0-shared-nothing cpus=2 ticks=5230 syscalls=300 preempts=120") != NULL);
-        assert(strstr(p_lk, "busy_ticks=1200 idle_ticks=9030 idle_wakeups=450 tickless=0 tsc_mhz=0 hwp=0 c0_wakeups=450 c1_wakeups=0 fs_cache_hits=0 fs_cache_misses=0 fs_pinned_ro_pages=0 smep=0 umip=0 pcid=0 rdrand=0 svm=0 vmx=0 cat=0 lexvm_active=0 lexvm_vmexits=0 kernel_ver=1 hotswaps=0 schema=3 wlm_crit=1 wlm_inter=2 wlm_batch=3 wlm_dma_reserved=8 numa_nodes=1 ring_slots=256 eevdf_picks=0 eevdf_preempts=0 eevdf_vclock=0 eevdf_donations=0 service_core_borrows=0 service_core_reclaims=0 service_core_poll_hits=0 sock_migrations=0 sock_mig_forwards=0\\n") != NULL);
+        assert(strstr(p_lk, "busy_ticks=1200 idle_ticks=9030 idle_wakeups=450 tickless=0 tsc_mhz=0 hwp=0 c0_wakeups=450 c1_wakeups=0 fs_cache_hits=0 fs_cache_misses=0 fs_pinned_ro_pages=0 smep=0 umip=0 pcid=0 rdrand=0 svm=0 vmx=0 cat=0 lexvm_active=0 lexvm_vmexits=0 kernel_ver=1 hotswaps=0 schema=3 wlm_crit=1 wlm_inter=2 wlm_batch=3 wlm_dma_reserved=8 numa_nodes=1 ring_slots=256 eevdf_picks=0 eevdf_preempts=0 eevdf_vclock=0 eevdf_donations=0 service_core_borrows=0 service_core_reclaims=0 service_core_poll_hits=0 service_core_poll_spins=0 service_core_poll_misses=0 sock_migrations=0 sock_mig_forwards=0\\n") != NULL);
         assert(strncmp(p_pstat, "2 (htop) S 1 2 2 0 -1 0 0 0 0 0 14 0 0 0 20 0 1 0 2 655360 160 ", 61) == 0);
         /* Count space-separated fields in /proc/2/stat -> must be exactly 52 */
         int fields = 0, in_tok = 0;
