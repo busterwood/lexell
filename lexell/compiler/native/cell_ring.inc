@@ -1,4 +1,4 @@
-/* Boxed plain-payload SPSC rings for native Cells (design/cells.md 8).
+/* Tiered SPSC rings for native Cells (design/cells.md 8).
 
    Included in native/rt.c after rt_cell/RTC(), sys6, rt_cur, rt_expired(),
    lxllib_task_yield(), lxllib_task_sleep(), rt_alloc()/rt_free() and the
@@ -7,19 +7,25 @@
    raw anonymous mmap, never the keyed heap or the Exchange Arena.
 
    A slot carries a plain Lexell tier-A payload of at most 64 bytes. The
-   compiler limits T and passes its trusted byte size: the plain put path
-   accepts a stack pointer (no heap-box class check), copies exactly `size`
-   bytes (8 bytes with one uint64_t move, no full-slot zeroing) and never
-   frees the source. The plain receive path is lxllib_ring_get_into: the
-   caller's stack slot is filled with exactly `size` bytes and no heap box is
-   allocated or freed. Only arena and endpoint rings keep the boxed Pkg[T]
-   protocol: put validates the heap box's allocation class (rt_ring_box_ok),
-   copies it into the slot and frees it on success; lxllib_ring_get allocates
-   a fresh box for those tiers only.
+   compiler limits T and passes its trusted byte size: lxllib_ring_put_plain /
+   lxllib_ring_get_into_plain accept a stack pointer/slot (no heap-box class
+   check), copy exactly `size` bytes (8/16-byte common cases are simple moves,
+   no full-slot zeroing) and never allocate or free. Unboxed arena handles use
+   lxllib_ring_put_arena_ptr / lxllib_ring_get_arena_into: the sender's
+   owned handle is validated and cleared on success (suppressing its Lexell
+   drop), and the receiver writes the one handle into its stack slot. Only
+   endpoint rings (and the compatibility arena entry points) keep the boxed
+   Pkg[T] protocol: put validates the heap box's allocation class
+   (rt_ring_box_ok), copies it into the slot and frees it on success;
+   lxllib_ring_get allocates a fresh box for those tiers only.
 
        void* lxllib_ring_create(int64_t cap, int64_t arena, int64_t epdesc, int64_t xdeep);
        int64_t lxllib_ring_put(void* r, void* box, int64_t wait, int64_t size);
+       int64_t lxllib_ring_put_plain(void* r, void* src, int64_t wait, int64_t size);
+       int64_t lxllib_ring_put_arena_ptr(void* r, void* src, int64_t wait, int64_t size);
        void* lxllib_ring_get(void* r, int64_t wait);
+       int64_t lxllib_ring_get_into_plain(void* r, void* dst, int64_t wait, int64_t size);
+       int64_t lxllib_ring_get_arena_into(void* r, void* dst, int64_t wait, int64_t size);
        int64_t lxllib_ring_get_into(void* r, void* dst, int64_t wait, int64_t size);
        int64_t lxllib_x_ring_put(void* r, void* p, int64_t wait);
        int64_t lxllib_x_ring_get(void* r, int64_t wait);
@@ -44,7 +50,7 @@
 
    An arena ring (arena != 0) carries exactly one 8-byte opaque handle per
    message: the body of Pkg[ArenaBuf], a value record { h: int }. The flag is
-   immutable and lives in pad4 for the ring's lifetime; a plain ring
+   immutable and lives in pad3 for the ring's lifetime; a plain ring
    (arena == 0, ep_count == 0) keeps the byte-copy path and its lock-free
    metadata unchanged.
 
@@ -86,13 +92,15 @@
      serialized by rt_ring_dir_lock. No trap, allocation or task parking runs
      while that lock is held; a wake is issued after unlock.
    - Publish: under the lock recheck both closed flags, validate the handle's
-     owner (from) and move it to transit via rt_arena_publish_locked, zero the
-     slot, copy the 8-byte handle, then store head with release ordering. The
-     sender's box is freed only on success.
-   - Receive: allocate the receiver rt_alloc box before taking the lock; under
-     the lock adopt the handle transit -> to via rt_arena_adopt_locked, copy it
-     into the box and store tail with release ordering. A closed Tx still lets
-     the receiver drain every handle already queued (Tx close allows drain).
+     owner (from) and move it to transit via rt_arena_publish_locked, copy the
+     8-byte handle, then store head with release ordering. The unboxed sender's
+     handle is cleared only on success; a boxed sender's box is freed only on
+     success.
+   - Receive: the unboxed path adopts transit -> to and copies the handle into
+     the caller's stack slot without allocating; the boxed compatibility path
+     allocates its rt_alloc box before the lock and copies into that. Either
+     stores tail with release ordering. A closed Tx still lets the receiver
+     drain every handle already queued (Tx close allows drain).
    - Rx close/fault drains all queued handles under the lock, passing each
      published slot's 8-byte handle to rt_arena_discard_locked before tail is
      set to head.
@@ -101,8 +109,13 @@
    - Only an arena ring's 8-byte slot payload is a handle. Plain-ring payload
      bytes and other slot bytes are never scanned or interpreted as handles.
 
-   cell_wake.inc uses need_wakeup and need_space to signal sleeping peers.
-   A bounded yield/sleep loop is the fallback without an eventfd. */
+   The control block is four cache lines: line 0 holds head/tail and the
+   cached indexes together (one line transfer per message direction when a
+   full ring exchanges both indexes); lines 1 and 2 hold the sleep flags and
+   the producer/consumer close words (read-mostly, written only for sleep or
+   close); line 3 is fixed metadata. cell_wake.inc uses need_wakeup and
+   need_space to signal sleeping peers, and a bounded direct spin before
+   parking. A bounded yield/sleep loop is the fallback without an eventfd. */
 
 #ifndef RT_CELL_RING_INC
 #define RT_CELL_RING_INC
@@ -114,36 +127,37 @@ static void rt_cell_cancel_point(bool parking);
 
 typedef struct rt_cell_ring rt_cell_ring;
 struct rt_cell_ring {
-    /* line 0: written by the producer only */
+    /* line 0: the hot indices. Keeping head and tail on one cache line makes a
+       full-ring stream exchange one line per message direction instead of two
+       isolated lines ping-ponging in both directions; ctail/chead are the
+       producer/consumer caches. All accesses below use atomics. */
     uint64_t head;                  /* next slot to fill; store-release */
-    uint64_t ctail;                 /* the producer's cached tail */
-    uint32_t tx_owner;              /* Cell holding the Tx, RT_RING_TRANSIT, or NONE */
-    uint32_t tx_closed;             /* 1: Tx closed; 2: its Cell faulted */
-    char pad0[40];
-    /* line 1: written by the consumer only */
     uint64_t tail;                  /* next slot to read; store-release */
+    uint64_t ctail;                 /* the producer's cached tail */
     uint64_t chead;                 /* the consumer's cached head */
+    uint32_t tx_owner;              /* Cell holding the Tx, RT_RING_TRANSIT, or NONE */
     uint32_t rx_owner;              /* Cell holding the Rx, RT_RING_TRANSIT, or NONE */
-    uint32_t rx_closed;             /* 1: Rx closed; 2: its Cell faulted */
-    char pad1[40];
-    /* line 2: set by the consumer before it waits, cleared by the producer */
+    char pad0[24];
+    /* line 1: consumer sleep flag and producer-side close state (read-mostly) */
     uint32_t need_wakeup;
-    char pad2[60];
-    /* line 3: the same for a producer waiting on a full ring */
+    uint32_t tx_closed;             /* 1: Tx closed; 2: its Cell faulted */
+    char pad1[56];
+    /* line 2: producer sleep flag and consumer-side close state (read-mostly) */
     uint32_t need_space;
-    char pad3[60];
-    /* line 4: fixed at creation */
+    uint32_t rx_closed;             /* 1: Rx closed; 2: its Cell faulted */
+    char pad2[56];
+    /* line 3: fixed at creation */
     uint32_t mask, gen, idx, refs;  /* cap - 1, generation, directory index, open sides */
     uint32_t arena;                 /* 1: arena handle ring, 0: plain payload ring (immutable) */
     uint32_t ep_count;              /* carried Tx endpoint fields (0..8, immutable) */
     uint32_t xdeep;                 /* 1: tier-C transit blob ring (immutable) */
     uint8_t ep_off[8];              /* byte offset of each carried Tx field (multiple of 8) */
-    char pad4[28];
+    char pad3[28];
     struct rt_cell_ring_slot {
         uint8_t data[RT_RING_SLOT_BYTES];
     } slots[];
 };
-_Static_assert(sizeof(rt_cell_ring) == 5 * 64, "rt_cell_ring control block is five cache lines");
+_Static_assert(sizeof(rt_cell_ring) == 4 * 64, "rt_cell_ring control block is four cache lines");
 _Static_assert(sizeof(struct rt_cell_ring_slot) == RT_RING_SLOT_BYTES, "ring slot is one cache line");
 
 #define RT_RING_MAX 1024u           /* directory slots (reused) */
@@ -196,15 +210,20 @@ static inline void rt_ring_munmap(void* p, size_t n) {
 /* A fault while the directory lock is held has no safe cleanup path, so a Cell's
    fault escalates (rt_cell_crit_add) for the whole hold, including the wait for it. */
 static inline void rt_ring_lock(void) {
-    rt_cell_crit_add(1);
+    rt_cell_crit_add_self(1);
+    uint32_t c = 0;
+    if (__atomic_compare_exchange_n(&rt_ring_dir_lock, &c, 1u, false,
+                                    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+        return;
     while (__atomic_exchange_n(&rt_ring_dir_lock, 1u, __ATOMIC_ACQUIRE)) {
-        __asm__ volatile ("pause");
+        while (__atomic_load_n(&rt_ring_dir_lock, __ATOMIC_RELAXED))
+            __asm__ volatile ("pause");
     }
 }
 
 static inline void rt_ring_unlock(void) {
     __atomic_store_n(&rt_ring_dir_lock, 0u, __ATOMIC_RELEASE);
-    rt_cell_crit_add(-1);
+    rt_cell_crit_add_self(-1);
 }
 
 /* ---- 64-bit / 32-bit ring atomics (x86 TSO; no locked operations on the message path) */
@@ -409,8 +428,9 @@ static int rt_ring_box_ok(void* box, int64_t size) {
     return 1;
 }
 
-/* Copy exactly size payload bytes (0..64). The 8-byte common case is one
-   uint64_t move; no slot padding is zeroed and no byte past size is touched. */
+/* Copy exactly size payload bytes (0..64). The 8- and 16-byte common cases
+   are one/two uint64_t moves; no slot padding is zeroed and no byte past size
+   is touched. */
 static inline void rt_ring_copy_payload(void* dst, const void* src, int64_t size) {
     if (size == 8) {
         uint64_t v;
@@ -418,7 +438,22 @@ static inline void rt_ring_copy_payload(void* dst, const void* src, int64_t size
         memcpy(dst, &v, sizeof v);
         return;
     }
+    if (size == 16) {
+        uint64_t a, b;
+        memcpy(&a, src, sizeof a);
+        memcpy(&b, (const char*)src + sizeof a, sizeof b);
+        memcpy(dst, &a, sizeof a);
+        memcpy((char*)dst + sizeof a, &b, sizeof b);
+        return;
+    }
     if (size > 0) memcpy(dst, src, (size_t)size);
+}
+
+/* Waking local ring/join waiters is only needed when this Cell has any; in
+   the single-task Cell benchmark paths both lists are empty. */
+static inline void rt_ring_wake_local(void) {
+    rt_cell* c = RTC()->self;
+    if (c && (c->rwaits || c->jwaits)) rt_wake_scan_current();
 }
 
 /* Decode the packed endpoint descriptor at creation. Returns the field count
@@ -503,15 +538,18 @@ static int rt_ring_wait_step(uint32_t* burst) {
 
 /* ---- arena handle rings (design/cells.md 9.1 tier B, 9.3, 11.3) */
 
-/* Publish one 8-byte ArenaBuf handle. The ring lock spans the closed recheck,
+/* Publish one 8-byte arena handle. The ring lock spans the closed recheck,
    the owner validation/transit switch and the release store of head; wakes and
-   the sender's box free happen after unlock. The box is not consumed on error. */
-static int64_t rt_ring_put_arena(rt_cell_ring* r, void* box, int64_t wait) {
+   source disposal happen after unlock. zero_src is the unboxed tier-B path: the
+   source is the caller's owned value, so clear its handle on success to
+   suppress the Lexell drop; otherwise src is the boxed Pkg[T] to free. The
+   source is not consumed on error. */
+static int64_t rt_ring_put_arena(rt_cell_ring* r, void* src, int64_t wait, int zero_src) {
     rt_cell* self = RTC()->self;
     if (!self) return rt_ring_record_status(RT_RING_CLOSED);
     unsigned from = (unsigned)self->id;
     uint64_t handle;
-    memcpy(&handle, box, sizeof handle);
+    memcpy(&handle, src, sizeof handle);
     uint32_t burst = 0;
     for (;;) {
         rt_ring_lock();
@@ -542,14 +580,18 @@ static int64_t rt_ring_put_arena(rt_cell_ring* r, void* box, int64_t wait) {
             return rt_ring_record_status(RT_RING_CLOSED);
         }
         struct rt_cell_ring_slot* s = &r->slots[head & r->mask];
-        memset(s->data, 0, RT_RING_SLOT_BYTES);
         memcpy(s->data, &handle, sizeof handle);
         rt_ring_st64_rel(&r->head, head + 1);
         rt_ring_unlock();
         rt_wake_ring_produce(r);
-        rt_wake_scan_current();
-        rt_free(box);
-        return rt_ring_record_status(RT_RING_OK);
+        rt_ring_wake_local();
+        if (zero_src) {
+            uint64_t zero = 0;
+            memcpy(src, &zero, sizeof zero);
+        } else {
+            rt_free(src);
+        }
+        return RT_RING_OK;
     }
 }
 
@@ -586,7 +628,7 @@ static void* rt_ring_get_arena(rt_cell_ring* r, int64_t wait) {
                 continue;
             }
         }
-        void* box = rt_alloc(RT_RING_SLOT_BYTES);     /* before the lock: rt_alloc can trap */
+        void* box = rt_alloc(sizeof(uint64_t));       /* Pkg[ArenaBuf]: one handle */
         rt_ring_lock();
         own = rt_ring_ld32_acq(&r->rx_closed);
         if (own) {
@@ -614,14 +656,72 @@ static void* rt_ring_get_arena(rt_cell_ring* r, int64_t wait) {
             rt_free(box);
             return rt_ring_get_error(RT_RING_CLOSED);
         }
-        memset(box, 0, RT_RING_SLOT_BYTES);
         memcpy(box, &handle, sizeof handle);
         rt_ring_st64_rel(&r->tail, t + 1);
         rt_ring_unlock();
         rt_wake_ring_consume(r);
-        rt_wake_scan_current();
-        rt_ring_record_status(RT_RING_OK);
+        rt_ring_wake_local();
         return box;
+    }
+}
+
+/* Unboxed tier-B receive: adopt one 8-byte handle and copy it into the
+   caller's stack slot, with no Pkg[T] allocation. Same lock protocol and
+   queued-drain behavior as rt_ring_get_arena. */
+static int64_t rt_ring_get_arena_into(rt_cell_ring* r, void* dst, int64_t wait) {
+    rt_cell* self = RTC()->self;
+    if (!self) return rt_ring_record_status(RT_RING_CLOSED);
+    unsigned to = (unsigned)self->id;
+    uint32_t burst = 0;
+    for (;;) {
+        uint32_t own = rt_ring_ld32_acq(&r->rx_closed);
+        if (own) return rt_ring_record_status(RT_RING_CLOSED);
+        uint64_t t = rt_ring_ld64_acq(&r->tail);
+        uint64_t head = rt_ring_ld64_acq(&r->head);
+        if (t == head) {
+            own = rt_ring_ld32_acq(&r->rx_closed);
+            if (own) return rt_ring_record_status(RT_RING_CLOSED);
+            uint32_t tx = rt_ring_ld32_acq(&r->tx_closed);
+            if (tx) {
+                head = rt_ring_ld64_acq(&r->head);
+                if (t == head)
+                    return rt_ring_record_status(tx == 2 ? RT_RING_PEER_FAULT : RT_RING_CLOSED);
+            } else if (!wait) {
+                return rt_ring_record_status(RT_RING_FULL_EMPTY);
+            } else {
+                int c = rt_wake_ring_wait(r, 0, &burst);
+                if (c) return rt_ring_record_status(c);
+                continue;
+            }
+        }
+        rt_ring_lock();
+        own = rt_ring_ld32_acq(&r->rx_closed);
+        if (own) {
+            rt_ring_unlock();
+            return rt_ring_record_status(RT_RING_CLOSED);
+        }
+        t = rt_ring_ld64_acq(&r->tail);
+        head = rt_ring_ld64_acq(&r->head);
+        if (t == head) {
+            uint32_t tx = rt_ring_ld32_acq(&r->tx_closed);
+            rt_ring_unlock();
+            if (tx)
+                return rt_ring_record_status(tx == 2 ? RT_RING_PEER_FAULT : RT_RING_CLOSED);
+            continue;
+        }
+        struct rt_cell_ring_slot* s = &r->slots[t & r->mask];
+        uint64_t handle;
+        memcpy(&handle, s->data, sizeof handle);
+        if (!rt_arena_adopt_locked(handle, to)) {
+            rt_ring_unlock();
+            return rt_ring_record_status(RT_RING_CLOSED);
+        }
+        memcpy(dst, &handle, sizeof handle);
+        rt_ring_st64_rel(&r->tail, t + 1);
+        rt_ring_unlock();
+        rt_wake_ring_consume(r);
+        rt_ring_wake_local();
+        return RT_RING_OK;
     }
 }
 
@@ -675,8 +775,8 @@ static int64_t rt_ring_put_deep(rt_cell_ring* r, void* p, int64_t wait) {
         rt_ring_st64_rel(&r->head, head + 1);
         rt_ring_unlock();
         rt_wake_ring_produce(r);
-        rt_wake_scan_current();
-        return rt_ring_record_status(RT_RING_OK);
+        rt_ring_wake_local();
+        return RT_RING_OK;
     }
 }
 
@@ -762,8 +862,7 @@ static int64_t rt_ring_get_deep(rt_cell_ring* r, int64_t wait) {
         rt_ring_st64_rel(&r->tail, t + 1);
         rt_ring_unlock();
         rt_wake_ring_consume(r);
-        rt_wake_scan_current();
-        rt_ring_record_status(RT_RING_OK);
+        rt_ring_wake_local();
         return (int64_t)h;
     }
 }
@@ -840,9 +939,9 @@ static int64_t rt_ring_put_endpoint(rt_cell_ring* r, void* box, int64_t wait, in
         rt_ring_st64_rel(&r->head, head + 1);
         rt_ring_unlock();
         rt_wake_ring_produce(r);
-        rt_wake_scan_current();
+        rt_ring_wake_local();
         rt_free(box);
-        return rt_ring_record_status(RT_RING_OK);
+        return RT_RING_OK;
     }
 }
 
@@ -915,8 +1014,7 @@ static void* rt_ring_get_endpoint(rt_cell_ring* r, int64_t wait) {
         rt_ring_st64_rel(&r->tail, t + 1);
         rt_ring_unlock();
         rt_wake_ring_consume(r);
-        rt_wake_scan_current();
-        rt_ring_record_status(RT_RING_OK);
+        rt_ring_wake_local();
         return box;
     }
 }
@@ -955,7 +1053,7 @@ void* lxllib_ring_create(int64_t cap, int64_t arena, int64_t epdesc, int64_t xde
     r->ep_count = (uint32_t)epc;
     r->xdeep = xdeep ? 1u : 0u;
     for (uint32_t i = 0; i < 8; i++) r->ep_off[i] = ep_off[i];
-    memset(r->pad4, 0, sizeof r->pad4);
+    memset(r->pad3, 0, sizeof r->pad3);
 
     rt_ring_lock();
     uint32_t idx = RT_RING_MAX;
@@ -991,7 +1089,7 @@ int64_t lxllib_ring_put(void* rp, void* box, int64_t wait, int64_t size) {
         /* An arena ring carries exactly one 8-byte opaque handle in a heap box. */
         if (size != (int64_t)sizeof(uint64_t)) return rt_ring_record_status(RT_RING_CLOSED);
         if (!rt_ring_box_ok(box, size)) return rt_ring_record_status(RT_RING_CLOSED);
-        return rt_ring_put_arena(r, box, wait);
+        return rt_ring_put_arena(r, box, wait, 0);
     }
     if (r->ep_count) {
         if (!rt_ring_box_ok(box, size)) return rt_ring_record_status(RT_RING_CLOSED);
@@ -1024,8 +1122,8 @@ int64_t lxllib_ring_put(void* rp, void* box, int64_t wait, int64_t size) {
     rt_ring_copy_payload(s->data, box, size);
     rt_ring_st64_rel(&r->head, h + 1);
     rt_wake_ring_produce(r);
-    rt_wake_scan_current();
-    return rt_ring_record_status(RT_RING_OK);
+    rt_ring_wake_local();
+    return RT_RING_OK;
 }
 
 /* Boxed receive for arena and endpoint rings only (plain rings use
@@ -1040,18 +1138,81 @@ void* lxllib_ring_get(void* rp, int64_t wait) {
     return rt_ring_get_error(RT_RING_CLOSED);
 }
 
-/* Plain tier-A receive into the caller's stack slot: copy exactly size bytes
-   from the slot (one uint64_t move when size == 8), advance tail, wake/scan.
-   Returns status 0 ok, 1 empty, 2 closed, 3 peer fault, 4 cancelled,
-   5 timeout (also recorded in the Cell's ring_status). No allocation. */
-int64_t lxllib_ring_get_into(void* rp, void* dst, int64_t wait, int64_t size) {
+int64_t lxllib_ring_put_arena_ptr(void* rp, void* src, int64_t wait, int64_t size) {
     rt_cell_ring* r = (rt_cell_ring*)rp;
-    if (!r || !dst || size < 0 || (uint64_t)size > RT_RING_SLOT_BYTES) {
+    if (!r || !src || size != (int64_t)sizeof(uint64_t) || !r->arena)
         return rt_ring_record_status(RT_RING_CLOSED);
+    return rt_ring_put_arena(r, src, wait, 1);
+}
+
+int64_t lxllib_ring_get_arena_into(void* rp, void* dst, int64_t wait, int64_t size) {
+    rt_cell_ring* r = (rt_cell_ring*)rp;
+    if (!r || !dst || size != (int64_t)sizeof(uint64_t) || !r->arena)
+        return rt_ring_record_status(RT_RING_CLOSED);
+    return rt_ring_get_arena_into(r, dst, wait);
+}
+
+/* Plain tier-A compute fast paths. The boxed arena/endpoint/deep code stays
+   in lxllib_ring_put / lxllib_ring_get; plain send/recv calls these small
+   entry points directly, so the common in-order send/receive executes without
+   the large dispatcher prologue or any boxed-tier branches. */
+
+static int64_t rt_ring_put_plain_wait(rt_cell_ring* r, const void* box, int64_t wait,
+                                       int64_t size) __attribute__((noinline));
+static int64_t rt_ring_put_plain_wait(rt_cell_ring* r, const void* box, int64_t wait,
+                                       int64_t size) {
+    uint64_t h = rt_ring_ld64_rlx(&r->head);
+    uint64_t ctail = r->ctail;
+    uint32_t burst = 0;
+    for (;;) {
+        uint32_t own = rt_ring_ld32_acq(&r->tx_closed);
+        if (own) return rt_ring_record_status(own == 2 ? RT_RING_PEER_FAULT : RT_RING_CLOSED);
+        uint32_t rx = rt_ring_ld32_acq(&r->rx_closed);
+        if (rx) return rt_ring_record_status(rx == 2 ? RT_RING_PEER_FAULT : RT_RING_CLOSED);
+        if (h - ctail <= r->mask) break;
+        ctail = rt_ring_ld64_acq(&r->tail);
+        r->ctail = ctail;
+        if (h - ctail <= r->mask) {
+            uint32_t rx2 = rt_ring_ld32_acq(&r->rx_closed);
+            if (rx2) return rt_ring_record_status(rx2 == 2 ? RT_RING_PEER_FAULT : RT_RING_CLOSED);
+            break;
+        }
+        if (!wait) return rt_ring_record_status(RT_RING_FULL_EMPTY);
+        int c = rt_wake_ring_wait(r, 1, &burst);
+        if (c) return rt_ring_record_status(c);
     }
-    if (r->xdeep || r->arena || r->ep_count) return rt_ring_record_status(RT_RING_CLOSED);
-    uint64_t t = rt_ring_ld64_rlx(&r->tail);
-    uint64_t chead = r->chead;
+    struct rt_cell_ring_slot* s = &r->slots[h & r->mask];
+    rt_ring_copy_payload(s->data, box, size);
+    rt_ring_st64_rel(&r->head, h + 1);
+    rt_wake_ring_produce(r);
+    rt_ring_wake_local();
+    return RT_RING_OK;
+}
+
+int64_t lxllib_ring_put_plain(void* rp, void* box, int64_t wait, int64_t size) {
+    rt_cell_ring* r = (rt_cell_ring*)rp;
+    if (!r || !box || size < 0 || (uint64_t)size > RT_RING_SLOT_BYTES)
+        return rt_ring_record_status(RT_RING_CLOSED);
+    uint32_t own = rt_ring_ld32_acq(&r->tx_closed);
+    if (own) return rt_ring_record_status(own == 2 ? RT_RING_PEER_FAULT : RT_RING_CLOSED);
+    uint32_t rx = rt_ring_ld32_acq(&r->rx_closed);
+    if (rx) return rt_ring_record_status(rx == 2 ? RT_RING_PEER_FAULT : RT_RING_CLOSED);
+    uint64_t h = rt_ring_ld64_rlx(&r->head);
+    uint64_t ctail = r->ctail;
+    if (h - ctail > r->mask) return rt_ring_put_plain_wait(r, box, wait, size);
+    struct rt_cell_ring_slot* s = &r->slots[h & r->mask];
+    rt_ring_copy_payload(s->data, box, size);
+    rt_ring_st64_rel(&r->head, h + 1);
+    rt_wake_ring_produce(r);
+    rt_ring_wake_local();
+    return RT_RING_OK;
+}
+
+static int64_t rt_ring_get_into_slow(rt_cell_ring* r, void* dst, int64_t wait,
+                                      int64_t size, uint64_t t, uint64_t chead)
+    __attribute__((noinline));
+static int64_t rt_ring_get_into_slow(rt_cell_ring* r, void* dst, int64_t wait,
+                                      int64_t size, uint64_t t, uint64_t chead) {
     uint32_t burst = 0;
     for (;;) {
         uint32_t own = rt_ring_ld32_acq(&r->rx_closed);
@@ -1065,8 +1226,8 @@ int64_t lxllib_ring_get_into(void* rp, void* dst, int64_t wait, int64_t size) {
             rt_ring_copy_payload(dst, s->data, size);
             rt_ring_st64_rel(&r->tail, t + 1);
             rt_wake_ring_consume(r);
-            rt_wake_scan_current();
-            return rt_ring_record_status(RT_RING_OK);
+            rt_ring_wake_local();
+            return RT_RING_OK;
         }
         uint32_t tx = rt_ring_ld32_acq(&r->tx_closed);
         if (tx) {
@@ -1081,6 +1242,41 @@ int64_t lxllib_ring_get_into(void* rp, void* dst, int64_t wait, int64_t size) {
         int c = rt_wake_ring_wait(r, 0, &burst);
         if (c) return rt_ring_record_status(c);
     }
+}
+
+/* Plain tier-A receive into the caller's stack slot: copy exactly size bytes
+   from the slot (one uint64_t move when size == 8), advance tail, wake/scan.
+   Returns status 0 ok, 1 empty, 2 closed, 3 peer fault, 4 cancelled,
+   5 timeout (also recorded in the Cell's ring_status on errors). No allocation. */
+int64_t lxllib_ring_get_into_plain(void* rp, void* dst, int64_t wait, int64_t size) {
+    rt_cell_ring* r = (rt_cell_ring*)rp;
+    if (!r || !dst || size < 0 || (uint64_t)size > RT_RING_SLOT_BYTES)
+        return rt_ring_record_status(RT_RING_CLOSED);
+    uint32_t own = rt_ring_ld32_acq(&r->rx_closed);
+    if (own) return rt_ring_record_status(RT_RING_CLOSED);
+    uint64_t t = rt_ring_ld64_rlx(&r->tail);
+    uint64_t chead = r->chead;
+    if (t == chead) {
+        chead = rt_ring_ld64_acq(&r->head);
+        r->chead = chead;
+    }
+    if (t != chead) {
+        struct rt_cell_ring_slot* s = &r->slots[t & r->mask];
+        rt_ring_copy_payload(dst, s->data, size);
+        rt_ring_st64_rel(&r->tail, t + 1);
+        rt_wake_ring_consume(r);
+        rt_ring_wake_local();
+        return RT_RING_OK;
+    }
+    return rt_ring_get_into_slow(r, dst, wait, size, t, chead);
+}
+
+/* Compatibility entry point for the plain get_into ABI. */
+int64_t lxllib_ring_get_into(void* rp, void* dst, int64_t wait, int64_t size) {
+    rt_cell_ring* r = (rt_cell_ring*)rp;
+    if (!r || r->xdeep || r->arena || r->ep_count)
+        return rt_ring_record_status(RT_RING_CLOSED);
+    return lxllib_ring_get_into_plain(rp, dst, wait, size);
 }
 
 /* Deep-copy blob ring API: the library allocates a key-0 blob, writes the
@@ -1115,7 +1311,7 @@ void lxllib_ring_close(void* rp, int64_t tx) {
     rt_ring_lock();
     rt_cell_ring* free_r = rt_ring_close_locked(r, side, 1, &bytes);
     rt_ring_unlock();
-    rt_wake_scan_current();
+    rt_ring_wake_local();
     if (free_r) rt_ring_munmap(free_r, bytes);
 }
 

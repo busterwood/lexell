@@ -571,39 +571,41 @@ is shared by everyone: rings, the arena, `rt_cellpub`, globals, libc's heap.
 
 ### 8.1 Layout
 
-A ring is a key-0 block from the ring directory: a control block of five
+A ring is a key-0 block from the ring directory: a control block of four
 cache lines, then `cap` slots of 64 bytes (`cap` a power of two, at least 2).
+The implemented control block (`native/cell_ring.inc`) puts the four hot
+indexes together on line 0: when a full-ring stream exchanges head and tail
+every message, one line moves per direction instead of two isolated lines
+ping-ponging in both directions. Sleep flags and close words live on
+read-mostly lines 1 and 2 (written only for sleep or close), and immutable
+metadata is on line 3. All accesses to the hot indexes and close words use
+atomics; an aligned 8-byte store cannot tear.
 
 ```c
-typedef struct rt_ring {
-    /* line 0: written by the producer only */
+typedef struct rt_cell_ring {
+    /* line 0: hot SPSC indexes and owners */
     uint64_t head;              /* next slot to fill; store-release */
-    uint64_t ctail;             /* the producer's cached copy of tail */
-    uint32_t tx_owner;          /* Cell holding the Tx, or RT_TRANSIT while it is in a message */
-    uint32_t tx_closed;         /* 1: Tx dropped; 2: its Cell faulted */
-    char pad0[40];
-    /* line 1: written by the consumer only */
     uint64_t tail;              /* next slot to read; store-release */
-    uint64_t chead;
-    uint32_t rx_owner;
-    uint32_t rx_closed;
-    char pad1[40];
-    /* line 2: set by the consumer's Cell before it sleeps, cleared by the producer that wakes it */
-    uint32_t need_wakeup; char pad2[60];
-    /* line 3: the same for a producer parked on a full ring */
-    uint32_t need_space; char pad3[60];
-    /* line 4: fixed at creation */
-    uint32_t mask, gen, idx; uint32_t refs;      /* refs: 2 endpoints, atomic decrement on close */
-    void (*release)(void*);     /* unused by the runtime: kept 0 (payload handles are self-describing, 9.3) */
-    char pad4[40];
-    struct rt_slot slots[];
-} rt_ring;
-// The implemented slot (native/cell_ring.inc) is one cache line with no
-// per-slot header: the ring's immutable tier selects how data is read, and the
-// receive path copies only the payload's byte size.
-typedef struct rt_slot {
-    uint8_t data[64];
-} rt_slot;
+    uint64_t ctail;             /* the producer's cached copy of tail */
+    uint64_t chead;             /* the consumer's cached copy of head */
+    uint32_t tx_owner;          /* Cell holding the Tx, RT_TRANSIT, or NONE */
+    uint32_t rx_owner;          /* Cell holding the Rx, RT_TRANSIT, or NONE */
+    char pad0[24];
+    /* line 1: consumer sleep flag and producer-side close state (read-mostly) */
+    uint32_t need_wakeup;
+    uint32_t tx_closed;         /* 1: Tx dropped; 2: its Cell faulted */
+    char pad1[56];
+    /* line 2: producer sleep flag and consumer-side close state (read-mostly) */
+    uint32_t need_space;
+    uint32_t rx_closed;         /* 1: Rx dropped; 2: its Cell faulted */
+    char pad2[56];
+    /* line 3: fixed at creation */
+    uint32_t mask, gen, idx, refs;  /* cap - 1, generation, directory index, open sides */
+    uint32_t arena, ep_count, xdeep;
+    uint8_t ep_off[8];
+    char pad3[28];
+    /* followed by cap slots of 64 bytes, one cache line each, no slot header */
+} rt_cell_ring;
 ```
 
 ### 8.2 Ordering
@@ -611,16 +613,19 @@ typedef struct rt_slot {
 x86 is TSO: store-release and load-acquire are plain moves with compiler
 barriers; nothing on the message path is `lock`-prefixed.
 
-- **send:** `h = head`; if `h - ctail > mask`, reload `ctail = tail` (acquire);
-  still full: park (8.4) or `Full`. Fill `slots[h & mask]`, then
+- **send:** check `tx_closed` and `rx_closed` on their read-mostly lines, then
+  `h = head`; if `h - ctail > mask`, reload `ctail = tail` (acquire); still
+  full: spin/park (8.4) or `Full`. Fill `slots[h & mask]`, then
   `head = h + 1` (release). Then `if (need_wakeup && xchg(&need_wakeup, 0))
   write(rt_cellpub[rx_owner].efd, 1)`: the load is a read of a line the
   consumer rarely writes; the `xchg` and the system call happen only when the
-  consumer's Cell sleeps.
-- **recv:** `t = tail`; if `t == chead`, reload `chead = head` (acquire);
-  still empty: if `tx_closed`, end of stream; else park. Read the slot, then
-  `tail = t + 1` (release). Then the mirror test of `need_space` for a parked
-  producer.
+  consumer's Cell sleeps. A plain send with room never touches the consumer's
+  tail line, so the index line simply moves producer -> consumer once per
+  message.
+- **recv:** check `rx_closed` (own, read-mostly); `t = tail`; if `t == chead`,
+  reload `chead = head` (acquire); still empty: if `tx_closed`, end of stream;
+  else spin/park. Read the slot, then `tail = t + 1` (release). Then the mirror
+  test of `need_space` for a parked producer.
 
 ### 8.3 Sleeping without a lost wakeup
 
@@ -645,6 +650,14 @@ about 20-30 cycles a message. Instead the fence is asymmetric:
 
 ### 8.4 Parking only the calling task
 
+- Before parking, a Cell with no other runnable task, I/O, jobs or io_uring
+  spins directly on the peer index for the adaptive/fixed `LXL_SPIN_US` window
+  (`rt_wake_ring_wait`): recv waits for `head != tail`, send for
+  `head - tail <= mask`, one acquire load and a `pause` per iteration, checking
+  close state, cancellation/deadline and another task's timers every 32
+  iterations. The clock is read lazily after the first 32 iterations (and only
+  then every 32), so a ping-pong response that arrives promptly costs no vDSO
+  call. A spin miss falls back to the cooperative park below.
 - A task that finds its ring empty (recv) or full (send) records `(ring, task,
   direction)` in its Cell's `rwaits`, increments `nring`, and parks
   (`rt_park_until`, rt.c:3936, cancellable, with the task's deadline). Other
@@ -656,7 +669,8 @@ about 20-30 cycles a message. Instead the fence is asymmetric:
   does for sockets (rt.c:3880-3894): the condition `rt_nio` gains `nring`, so
   two Cells passing messages back and forth spin on each other's rings inside
   the adaptive window (default up to 50 µs) and make no system call while
-  traffic flows. Only then does 8.3's sleep protocol run.
+  traffic flows. At the minimum adaptive window a spin-found gap is recorded
+  without an extra clock read. Only then does 8.3's sleep protocol run.
 - The deadlock test (rt.c:3857) counts `nring` as a wait: a Cell parked on a
   ring is waiting for another Cell. A cycle of Cells waiting on each other is
   not detected (section 16).
@@ -1240,8 +1254,13 @@ accepted.
   helper to return a view of its handle parameter; a clone of a slice view
   keeps that root. An arena ring carries only the 8-byte handle and validates
   publishing/adoption against ownership; closing an Rx or faulting a Cell
-  discards or reclaims queued and owned handles of every kind. This prototype
-  has one mmap per block, no slab cache, and no explicit FFI pinning. Compiler
+  discards or reclaims queued and owned handles of every kind. Arena channel
+  send/receive use a stack-slot fast path (`lxllib_ring_put_arena_ptr` /
+  `lxllib_ring_get_arena_into`): the runtime validates and publishes the
+  sender's handle, clears it on success so the Lexell drop is a no-op, and
+  writes the adopted handle into the receiver's 8-byte stack slot without a
+  `Pkg[T]` heap box; only endpoint messages retain the boxed protocol. This
+  prototype has one mmap per block, no slab cache, and no explicit FFI pinning. Compiler
   checks admit the canonical handles at the top-level channel element,
   Rx/Tx/Ports element positions, and the `U` of an endpoint message's
   `cell.Tx[U]` field; nested arena handles inside tier-C deep values remain
@@ -1309,6 +1328,12 @@ accepted.
   2 and at most `1 << 28`; `send`/`recv` park cooperatively, `trySend`/
   `tryRecv` do not. Dropping closes a side; peer faults surface as
   `Closed`/`PeerFaulted`; rings and directory are key-0 memory (`cell_ring.inc`).
+  The control block is four cache lines (sleep flags and close words are
+  read-mostly lines off the hot index line), plain sends/receives call small
+  `*_plain` entry points, and a single-task Cell spins directly on the peer
+  index before parking with a lazy clock check. Ring directory/wake-slot
+  critical sections use a Cell-thread-only crit counter (no `gettid`), while
+  the helper-pool and descriptor-table locks keep the tid-checked path.
 - **Fault containment and keys.** Up to 15 keys are allocated (`id % n`), or
   `NoKeys` with `LXL_CELL_KEYS=0`; worker faults are `MemoryViolation`,
   `Panicked`, `StackOverflow`, `Deadlock` or `Exited`. A fault in a helper,
@@ -1570,6 +1595,84 @@ accepted.
     ring. The C pipe references pass raw pointers with no ownership checks;
     the Cells pipe payload is still the boxed Tier-B `ArenaBuf` path with the
     ring directory lock, a candidate for a later fast path.
+- **Runtime performance tuning (fixed 3.8 GHz, 2026-12-21):** the Cells
+  runtime and `lib/cell.lxl` were tuned after the tier-A/arena prototypes:
+  * The ring control block is now four cache lines. Line 0 packs
+    `head`, `tail`, `ctail` and `chead` (one line transfer per direction when a
+    full ring exchanges both indexes, instead of two isolated lines
+    ping-ponging); lines 1 and 2 hold the sleep flags plus the producer/consumer
+    close words (read-mostly, written only for sleep/close); line 3 is fixed
+    metadata. `rt_ring_lock` uses a CAS fast path + TTAS backoff, and
+    Cell-thread-only locks (ring directory, arena and wake slots) use
+    `rt_cell_crit_add_self` (no `gettid`, no locked RMW) while the helper-pool
+    and descriptor-table locks retain `rt_cell_crit_add`'s tid check.
+  * A single-task Cell with no runnable local task, I/O, jobs or io_uring spins
+    directly before parking: one acquire load of the peer index plus `pause`
+    per iteration, checking close/cancellation/deadline every 32 iterations and
+    reading the clock lazily after the first 32 (only then every 32). The poll
+    spin note also skips its extra clock read at the minimum adaptive window.
+  * Plain send/receive use small specialized runtime entries
+    (`lxllib_ring_put_plain`, `lxllib_ring_get_into_plain`) with 16-byte copy
+    fast path and no success-path ring-status store; `Tx.send`/`Rx.recv`
+    dispatch non-plain tiers through out-of-line helpers so the hot wrapper and
+    stack frame stay small.
+  * Arena channel handles now use a stack-slot path
+    (`lxllib_ring_put_arena_ptr`, `lxllib_ring_get_arena_into`): the runtime
+    validates/publishes the sender's handle and clears its 8-byte source on
+    success (suppressing the Lexell drop), and writes the adopted handle into
+    the receiver's 8-byte stack slot; no `Pkg[T]` box is allocated or freed for
+    arena sends/receives. Endpoint messages and the boxed compatibility entry
+    points remain unchanged.
+  * `tests/compiler/cells/deep_fault_cleanup.lxl` queued its three messages
+    before spawning the faulting worker: the faster worker could receive the
+    first message and close the Rx before a later `trySend`, making that send
+    legitimately fail `Closed`. The corrected fixture passed 2,000 parallel
+    checked runs at `-P 32`.
+  Two interleaved fixed-clock sessions (`cpu-boost off`, boost=0,
+  `scaling_max_freq` 3,801,000 kHz, ~3.766 GHz current, governor performance,
+  exclusive `~/tpch/.bench.lock`, `taskset -c 4-7`; worker `taskset -c 4,5`;
+  load average 1.8-5.5) gave these medians/ranges (Cells/C 10 runs except the
+  slow mutex/OS-pipe pingpong rows, 6):
+  * ping-pong 1M `--pin`: before 292.9 ms (291.2-295.7, 292.9 ns/roundtrip);
+    after adaptive 182.7 ms (180.9-214.5; 9 of 10 runs 180.9-186.0, 182.7
+    ns/roundtrip, 1.60x lower); fixed `LXL_SPIN_US=10` 181.5 ms; keyless
+    `LXL_CELL_KEYS=0` 182.5 ms.
+  * worker `200000 5` (1M messages): before 45.44 ms (42.2-47.5, 45.4
+    ns/message); after 42.03 ms (40.0-44.3 typical, 35.3 low outlier, 42.0
+    ns/message); keyless 39.44 ms median. The worker is memory-bound across
+    two cores, so its wall gain (1.08x) is smaller than ping-pong while its
+    instruction count falls 1.81x (514.2M -> 284.3M).
+  * 1 MiB pipeline, 1024 chunks (1 GiB logical): before 708.4 GB/s (1.516 ms);
+    after unboxed arena handles 1898.7 GB/s (0.566 ms, 2.68x).
+  * Same-session C references: ping-pong C mutex 6162 ms, C atomic SPSC
+    225.7 ms, two-process OS pipes 6420.7 ms; worker 108.9 ms / 32.90 ms /
+    504.7 ms; pipeline 775.0 GB/s / 8.51 TB/s / 3.034 GB/s. Cells is now
+    1.24x faster than the atomic SPSC ping-pong (33.7x lower latency than
+    mutex threads, 35.1x lower than pipes), 2.59x faster than mutex threads and
+    12.0x faster than pipes in the worker stream (1.28x behind atomic), and
+    2.45x faster than the C mutex pointer ring and 626x faster than the OS pipe
+    in the pipeline (4.48x behind the raw atomic pointer ring; the Cells arena
+    path still takes the ring directory lock and checks ownership).
+  * `perf stat -e cycles:u,instructions:u` medians: ping-pong 2.196B cycles /
+    2.790B instructions before vs 1.375B / 823.3M after; worker 339.4M / 514.2M
+    before vs 302.5M / 284.3M after. `perf record -e instructions:u` profiles
+    of the final binaries show no `rt_alloc` or `rt_free` samples: ping-pong
+    is dominated by `rt_wake_ring_wait`, `cell.Rx.recv`, `cell.Tx.send`,
+    `rt_ring_get_into_slow` and `lxllib_ring_get_into_plain`; worker by
+    `lxllib_ring_put_plain`, `lxllib_ring_get_into_plain`, `cell.Rx.recv`,
+    `cell.Tx.send` and the consumer loop; the pipeline by
+    `lxllib_ring_get_arena_into`, `rt_ring_put_arena`, `rt_ring_lock.part.0`
+    and `rt_wake_ring_wait`.
+  * Validation: the final `gate.sh quick` passed all 12 steps (335 s, seed
+    fixed point 14,248,808 bytes, 986 conformance, 537 library, 79 doc
+    examples, 977 native comparisons at three settings, 521 win64, kernel
+    stage 1, native self-build); cell fixtures ran under `LXL_CHECK=1`,
+    including the new arena unboxed paths and targeted keys 0/2/15,
+    `LXL_SPIN_US=0/10` and `LXL_URING=0` checks. `gen_rtx.py` regenerated
+    `rtx_cells.lxl` (sha256 `1d456ccd...`); ordinary `rtx.lxl` stayed
+    byte-identical (`b58209e5...`), `gen_rt.py --check` passed, `rt.lxl` was
+    already current, and `rtx_win.lxl` was not regenerated because no Windows
+    source changed.
 - **Still open:** full acceptance of M2; full AC3 scale (the 8-Cell 128-task
   mesh uses tier-A messages; `reply.lxl` covers request/reply endpoints
   without that task mesh); the remaining AC4 pieces (address/`keyOf`

@@ -457,16 +457,28 @@ static void rt_cell_cancel_point(bool parking) {
     if (parking) rt_cell_cancel_unwind(pub);
 }
 
-/* Raised around the helper pool's lock: a fault while it is held escalates. */
+/* Raised around the helper pool's lock: a fault while it is held escalates.
+   Helper threads inherit the Cell's %gs base, so this path checks the tid. */
 static void rt_cell_crit_add(int d) {
     if (RTC()->id == 0) return;
     rt_cellpub* pub = RTC()->pub;
     if (!pub) return;
-    /* Helper threads inherit the Cell's %gs base; only the Cell's own thread
-       counts, so a helper taking the pool or ring lock never touches crit. */
     if ((int32_t)SYS(S_GETTID, 0, 0, 0) != __atomic_load_n(&pub->tid, __ATOMIC_ACQUIRE)) return;
     if (d > 0) __atomic_add_fetch(&pub->crit, 1, __ATOMIC_ACQ_REL);
     else __atomic_sub_fetch(&pub->crit, 1, __ATOMIC_RELEASE);
+}
+
+/* Raised around locks that only a Cell's own thread can take (the ring
+   directory, arena and wake-slot locks). Helpers never take these locks, so
+   no gettid system call or locked instruction is needed: only this thread
+   writes pub->crit and its own signal handler reads it. The helper-pool and
+   descriptor-table locks keep rt_cell_crit_add with its tid check. */
+static void rt_cell_crit_add_self(int d) {
+    if (RTC()->id == 0) return;
+    rt_cellpub* pub = RTC()->pub;
+    if (!pub) return;
+    uint32_t v = __atomic_load_n(&pub->crit, __ATOMIC_RELAXED);
+    __atomic_store_n(&pub->crit, d > 0 ? v + 1u : v - 1u, __ATOMIC_RELEASE);
 }
 
 /* rt_switch hook: the key-0 mirror of the running task's stack guard. */

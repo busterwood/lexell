@@ -3,8 +3,8 @@
    Included by native/cell_ring.inc after rt_ring_lock()/rt_ring_unlock() and
    before rt_ring_close_locked(). All state is key-0 memory and every operation
    shares the ring directory lock; a fault inside a critical section escalates
-   through rt_cell_crit_add() from rt_ring_lock(). Mappings are raw key-0
-   anonymous mmap (rt_ring_mmap), never the keyed heap.
+   through the cell-only critical-section helper from rt_ring_lock(). Mappings
+   are raw key-0 anonymous mmap (rt_ring_mmap), never the keyed heap.
 
    First iteration: one mmap per buffer, a bounded table of 4096 reusable
    slots, and no slab cache. A handle is nonzero positive and follows the

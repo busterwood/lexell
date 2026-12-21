@@ -97,13 +97,13 @@ static inline void rt_wake_raw_lock(rt_wake_slot* s) {
 }
 
 static inline void rt_wake_slot_lock(rt_wake_slot* s) {
-    rt_cell_crit_add(1);
+    rt_cell_crit_add_self(1);
     rt_wake_raw_lock(s);
 }
 
 static inline void rt_wake_slot_unlock(rt_wake_slot* s) {
     __atomic_store_n(&s->lock, 0u, __ATOMIC_RELEASE);
-    rt_cell_crit_add(-1);
+    rt_cell_crit_add_self(-1);
 }
 
 /* Terminal publication runs after rt_cell_leave: no GS-relative access. */
@@ -126,9 +126,9 @@ static void rt_wake_raw_cell(uint32_t id) {
 }
 
 static void rt_wake_cell(uint32_t id) {
-    rt_cell_crit_add(1);
+    rt_cell_crit_add_self(1);
     rt_wake_raw_cell(id);
-    rt_cell_crit_add(-1);
+    rt_cell_crit_add_self(-1);
 }
 
 static void rt_wake_cell_other(uint32_t id) {
@@ -256,10 +256,11 @@ static bool rt_wake_has_waits(void) {
 }
 
 /* A remote publisher may read/write the ring only with atomics; mask is fixed
-   at creation. recv: data available or either closed; send: room or closed. */
-static int rt_wake_ring_ready(const rt_rwait* w) {
-    rt_cell_ring* r = w->ring;
-    if (w->dir == 0) {
+   at creation. dir 0 (recv): data available or either closed; dir 1 (send):
+   room or closed. Kept inline: the polling loop checks this every iteration. */
+static inline __attribute__((always_inline)) int
+rt_wake_ring_cond(rt_cell_ring* r, uint8_t dir) {
+    if (dir == 0) {
         if (rt_ring_ld32_acq(&r->rx_closed)) return 1;
         if (rt_ring_ld32_acq(&r->tx_closed)) return 1;
         uint64_t t = rt_ring_ld64_acq(&r->tail);
@@ -290,7 +291,7 @@ static void rt_wake_scan_current(void) {
     rt_cell* c = RTC()->self;
     if (!c) return;
     for (struct rt_rwait* w = c->rwaits; w; w = w->next)
-        if (w->task && w->task->state == RT_PARKED && rt_wake_ring_ready(w))
+        if (w->task && w->task->state == RT_PARKED && rt_wake_ring_cond(w->ring, w->dir))
             rt_wake(w->task);
     for (struct rt_jwait* j = c->jwaits; j; j = j->next)
         if (j->task && j->task->state == RT_PARKED &&
@@ -305,7 +306,7 @@ static int rt_wake_pre_sleep(void) {
     rt_cell* c = RTC()->self;
     int any = 0;
     for (struct rt_rwait* w = c->rwaits; w; w = w->next)
-        if (w->task && w->task->state == RT_PARKED && rt_wake_ring_ready(w)) {
+        if (w->task && w->task->state == RT_PARKED && rt_wake_ring_cond(w->ring, w->dir)) {
             rt_wake(w->task);
             any = 1;
         }
@@ -331,7 +332,7 @@ static int rt_wake_pre_sleep(void) {
     if (__atomic_load_n(&rt_wake_membar_state, __ATOMIC_ACQUIRE) == 1)
         rt_wake_membar_call();
     for (struct rt_rwait* w = c->rwaits; w; w = w->next)
-        if (w->task && w->task->state == RT_PARKED && rt_wake_ring_ready(w)) {
+        if (w->task && w->task->state == RT_PARKED && rt_wake_ring_cond(w->ring, w->dir)) {
             rt_wake(w->task);
             any = 1;
         }
@@ -376,15 +377,21 @@ static void rt_wake_after_block(void) {
 
 /* ---- ring publication side (after the head/tail/closed store-release) */
 
-static void rt_wake_ring_flag(uint32_t* flag, uint32_t* owner) {
-    /* Keep the publisher's store before this flag load for the compiler; the
-       seq-cst fence is the hardware half when membarrier is unavailable. */
-    __atomic_signal_fence(__ATOMIC_SEQ_CST);
-    if (rt_wake_prod_fence_needed()) __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (!rt_ring_ld32_acq(flag)) return;
+static void rt_wake_ring_flag_slow(uint32_t* flag, uint32_t* owner) {
     if (!rt_ring_xchg32(flag, 0)) return;
     uint32_t ow = rt_ring_ld32_acq(owner);
     if (ow < RT_RING_MAX_CELLS) rt_wake_cell_other(ow);
+}
+
+static inline void rt_wake_ring_flag(uint32_t* flag, uint32_t* owner) {
+    /* Keep the publisher's store before this flag load for the compiler; the
+       seq-cst fence is the hardware half when membarrier is unavailable and
+       must precede the load so a missed flag cannot leave the store buffered.
+       The common case is an unarmed waiter: one flag load, no call. */
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    if (rt_wake_prod_fence_needed()) __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (!rt_ring_ld32_acq(flag)) return;
+    rt_wake_ring_flag_slow(flag, owner);
 }
 
 static void rt_wake_ring_produce(rt_cell_ring* r) {
@@ -397,7 +404,61 @@ static void rt_wake_ring_consume(rt_cell_ring* r) {
 
 /* ---- blocking ring wait */
 
-static int rt_wake_ring_wait(rt_cell_ring* r, int dir, uint32_t* burst) {
+/* A Cell with no other runnable task, I/O, jobs or io_uring can spin on the
+   peer's index directly before parking. The caller has already found the ring
+   empty/full; tail (recv) or head (send) cannot change while this Cell spins,
+   so each iteration is one acquire load plus a pause. Closed states and
+   cancellation/deadline are checked every 32 iterations. The spin is bounded
+   by the same adaptive/fixed window as rt_poll. */
+static inline __attribute__((always_inline)) int
+rt_wake_ring_spin_try(rt_cell_ring* r, int dir) {
+    rt_cell* cell = RTC()->self;
+    if (!cell || rt_rq_head || rt_nio || rt_nsig || rt_njobs || rt_ring >= 0) return 0;
+    int64_t win = rt_spin_adapt ? rt_spin_cur : rt_spin_ns;
+    if (win <= 0) return 0;
+    int64_t end = 0;
+    /* Timers or a task deadline need the clock before the first spin round;
+       the common ping-pong/stream path has neither and reads it only if the
+       first 32 iterations do not see the peer index change (avoiding two vDSO
+       calls per round trip). */
+    if (rt_nheap || rt_cur->deadline != RT_NEVER) {
+        int64_t now = rt_mono();
+        if (rt_nheap) {
+            int64_t rem = rt_heap[0]->wake_at - now;
+            if (rem <= 0) return 0;
+            if (rem < win) win = rem;
+        }
+        int64_t dl = rt_cur->deadline;
+        if (dl != RT_NEVER) {
+            int64_t rem = dl - now;
+            if (rem <= 0) return 0;
+            if (rem < win) win = rem;
+        }
+        end = now + win;
+    }
+    uint8_t d = (uint8_t)(dir ? 1 : 0);
+    uint64_t fixed = d == 0 ? rt_ring_ld64_rlx(&r->tail) : rt_ring_ld64_rlx(&r->head);
+    uint64_t mask = r->mask;
+    for (;;) {
+        for (uint32_t k = 32u; k != 0; k--) {
+            if (d == 0) {
+                if (rt_ring_ld64_acq(&r->head) != fixed) return 1;
+            } else {
+                if (fixed - rt_ring_ld64_acq(&r->tail) <= mask) return 1;
+            }
+            __builtin_ia32_pause();
+        }
+        if (rt_wake_ring_cond(r, d)) return 1;
+        if (rt_ring_cancel_status()) return 0;
+        int64_t now = rt_mono();
+        if (!end) end = now + win;
+        else if (now >= end) return 0;
+    }
+}
+
+static int rt_wake_ring_wait_park(rt_cell_ring* r, int dir, uint32_t* burst)
+    __attribute__((noinline));
+static int rt_wake_ring_wait_park(rt_cell_ring* r, int dir, uint32_t* burst) {
     rt_wake_ensure_self();
     if (!rt_wake_self_active()) return rt_ring_wait_step(burst);
     int c = rt_ring_cancel_status();
@@ -421,6 +482,14 @@ static int rt_wake_ring_wait(rt_cell_ring* r, int dir, uint32_t* burst) {
     if (why == RT_WCANCEL) return RT_RING_CANCELLED;
     if (why == RT_WTIMEOUT) return RT_RING_TIMEOUT;
     return rt_ring_cancel_status();
+}
+
+static int rt_wake_ring_wait(rt_cell_ring* r, int dir, uint32_t* burst) {
+    if (rt_wake_ring_cond(r, (uint8_t)(dir ? 1 : 0))) return RT_RING_OK;
+    int c = rt_ring_cancel_status();
+    if (c) return c;
+    if (rt_wake_ring_spin_try(r, dir)) return RT_RING_OK;
+    return rt_wake_ring_wait_park(r, dir, burst);
 }
 
 #endif /* RT_CELL_WAKE_INC */

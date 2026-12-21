@@ -26,6 +26,7 @@ static int rt_cell_signal_fault(int sig, void* si, void* uc);
 static int rt_cell_cancel_pending(void);
 static void rt_cell_cancel_point(bool parking);
 static void rt_cell_crit_add(int d);
+static void rt_cell_crit_add_self(int d);
 static int64_t rt_arena_live_count(void);
 static int64_t rt_x_live_count(void);
 static void rt_cell_set_stack(char* stk);
@@ -4509,7 +4510,18 @@ static void rt_poll(bool block, const char* w) {
                     }
 #endif
                 } while (!rt_rq_head && !rt_pool_done() && rt_mono() < end);
+#ifdef RT_CELLS
+                if (rt_rq_head && idle_from) {
+                    /* At the minimum adaptive window a spin-found gap is at most
+                       RT_SPIN_STEP, so skip the extra clock read: the fast path in
+                       rt_spin_note would only recompute the same window. */
+                    rt_spin_note(rt_spin_cur == RT_SPIN_STEP ? RT_SPIN_STEP
+                                                            : rt_mono() - idle_from);
+                    idle_from = 0;
+                }
+#else
                 if (rt_rq_head && idle_from) { rt_spin_note(rt_mono() - idle_from); idle_from = 0; }
+#endif
             }
             continue;                       /* timers again; then sleep if still nothing */
         }
