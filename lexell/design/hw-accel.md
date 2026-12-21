@@ -60,7 +60,7 @@ and preserves it.
 | 5 | `HW_IFMA` | CPUID leaf 7 EBX[21] (`AVX512IFMA`) and `HW_AVX512` |
 | 6 | `HW_ADX` | CPUID leaf 7 EBX[19] |
 | 7 | `HW_FSRM` | CPUID leaf 7 EDX[4] |
-| 8 | `HW_CLZERO` | CPUID `0x80000001` EBX[0] |
+| 8 | `HW_CLZERO` | CPUID `0x80000008` EBX[0] (AMD64 APM; verified on Zen 4) |
 | 9 | `HW_RDPID` | CPUID leaf 7 ECX[22] |
 | 10 | `HW_RDPRU` | CPUID `0x80000008` EBX[4] |
 | 11 | `HW_MPK` | CPUID leaf 7 ECX[4] (`OSPKE`) **and** a live `SYS_pkey_alloc(0, 0)` followed by `SYS_pkey_free` probe (catches KVM masking and seccomp filters) |
@@ -364,3 +364,46 @@ build, command, instruction/cycle delta and the reason it was reverted.)
   Matching hoisted mask locals safely would need range facts from
   `loops.lxl` (to prove `0 <= n <= 62` and keep the original
   shift/overflow traps) before this is worth revisiting.
+
+## 7. Milestone implementation log
+
+### M3 — runtime capability contract, waits and MPK (2026-12-21)
+
+- Added `uint64_t rt_hw_caps` and `uint64_t lxllib_hw_caps(void)` to the
+  ordinary and Cells native runtimes (`native/rt.c`), the hosted C runtime
+  (`rt.h`) and the Windows native runtime (`native/rt_win.c`).  The accessor is
+  declared in `native/lxlrt.h` (the native header parser accepts functions, not
+  global variables; `rt_hw_caps` is still a non-static exported symbol in every
+  runtime) and every runtime is regenerated into `rt.lxl`, `rtx.lxl`,
+  `rtx_cells.lxl` and `rtx_win.lxl`.
+- `rt_hw_init()` runs once from `rt_init` after `rt_cpu_check()` and before
+  `rt_keys_init()`/`rt_cell_enter()`: CPUID/OS probing (XGETBV only behind
+  OSXSAVE+AVX), live `pkey_alloc`/`pkey_free` for `HW_MPK`, independent timed
+  self-tests for `HW_MWAITX` and `HW_WAITPKG` (100-cycle C0 wait, temporary
+  SIGILL recovery, 1,500-cycle cutoff), the full `LXL_CPU` grammar and
+  `LXL_MWAIT=0`.  Features disabled by an override skip their live probe.
+  `rt_mwait_init()` now derives the Cells wait kind from the caps bits and only
+  calibrates the TSC.
+- Corrected the design-table CPUID leaf for `HW_CLZERO` to AMD64 APM
+  `0x80000008 EBX[0]` after checking Zen 4 (`0x80000001 EBX[0]` is clear on the
+  host while Linux exposes `clzero`).  `LXL_CPU=v3` clears optional bits 0..14
+  and keeps `HW_BASE_V3`; `HW_AESNI` includes PCLMULQDQ because the legacy
+  AES-GCM helpers use it.
+- `rt_has_shani()`/`rt_has_aesni()` read the mask directly (no lazy CPUID cache),
+  so `LXL_CPU=v3`, `no-shani` and `no-aesni` route SHA-NI/AES-NI to the scalar
+  fallback.  MPK hardening reserves Key 15 (`RT_CM_KEYS_MAX=14`, never allocated,
+  `AD=1` in every PKRU value) and uses the live MPK bit so `no-mpk`/`v3`/seccomp
+  disable key allocation safely.
+- Verification: `reseed.sh` fixed point and `seed_check.py` pass; conformance
+  986/986 both default and `LXL_CPU=v3`; compiler/cells tests (including
+  `spin_multiwait`, `stress_mpk_write`, `cell_isolation`, `fault_sibling_mpk`)
+  pass under default, `v3`, `no-mpk`, `no-mwaitx` and `LXL_MWAIT=0`; crypto lib
+  tests 10/10 default and `v3`; host mask `0xdeff` before the CLZERO correction
+  (`0xdfff` after) and `0x8000` under `LXL_CPU=v3`, identical native/`--c`.
+- Startup A/B (trivial `-O` program, 7 interleaved pinned runs under the bench
+  lock): baseline 8,886 instructions; new default 13,138 (+47.9%); new
+  `LXL_CPU=v3` 11,056 (+24.4%).  Minimal-environment control: 1,920 -> 2,368
+  (+448; `v3` 2,188, +268).  The full-environment delta is the one-time scan of
+  the 211-entry environment for `LXL_CPU`/`LXL_MWAIT` (the native `getenv` is a
+  linear scan); steady-state and kernel/probe work is unaffected.  The probe
+  itself costs ~180 instructions.

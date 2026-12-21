@@ -2317,14 +2317,14 @@ static void rt_hw_init(void) {
         rt_cpuid(7, 0, &l7a, &b7, &c7, &l7d);
         d7 = l7d;
     }
-    uint32_t max_ext = 0, e1b = 0, e1c = 0, e8b = 0;
+    uint32_t max_ext = 0, e1c = 0, e8b = 0;
     {
         uint32_t ea = 0, eb = 0, ec = 0, ed = 0;
         rt_cpuid(0x80000000u, 0, &ea, &eb, &ec, &ed);
         max_ext = ea;
         if (max_ext >= 0x80000001u) {
             rt_cpuid(0x80000001u, 0, &ea, &eb, &ec, &ed);
-            e1b = eb; e1c = ec;
+            e1c = ec;
         }
         if (max_ext >= 0x80000008u) {
             rt_cpuid(0x80000008u, 0, &ea, &eb, &ec, &ed);
@@ -2353,7 +2353,7 @@ static void rt_hw_init(void) {
     if ((caps & RT_HW_BIT(HW_AVX512)) && have7 && (b7 & (1u << 21))) caps |= RT_HW_BIT(HW_IFMA);
     if (have7 && (b7 & (1u << 19))) caps |= RT_HW_BIT(HW_ADX);
     if (have7 && (d7 & (1u << 4))) caps |= RT_HW_BIT(HW_FSRM);
-    if (max_ext >= 0x80000001u && (e1b & 1u)) caps |= RT_HW_BIT(HW_CLZERO);
+    if (max_ext >= 0x80000008u && (e8b & 1u)) caps |= RT_HW_BIT(HW_CLZERO);
     if (have7 && (c7 & (1u << 22))) caps |= RT_HW_BIT(HW_RDPID);
     if (max_ext >= 0x80000008u && (e8b & (1u << 4))) caps |= RT_HW_BIT(HW_RDPRU);
     if ((l1c & ((1u << 25) | (1u << 1) | (1u << 9) | (1u << 19))) ==
