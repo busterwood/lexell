@@ -365,7 +365,57 @@ build, command, instruction/cycle delta and the reason it was reverted.)
   `loops.lxl` (to prove `0 <= n <= 62` and keep the original
   shift/overflow traps) before this is worth revisiting.
 
+### M4: ADX/IFMA field multiplies and 512 B `find_set` — evaluated / threshold
+
+- **ADX (MULX/ADCX/ADOX) and AVX512-IFMA on `crypto_fiat.lxl` / `crypto_ecc.lxl`:**
+  evaluated on the hot field workload (`X25519` x8 + 20,000 `p256Mul`).  Native
+  disassembly contains 87 `mul`, 172 `adc`, 29 `imul` and zero `mulx`/`adcx`/
+  `adox`/`vpmadd52*`; `x64gen.lxl` has no ADX emission and fiat/ECC field work is
+  serial 64-bit Montgomery arithmetic.  A runtime helper per field multiply would
+  add call/boxing overhead and risk constant-time/inlining regressions, while IFMA
+  would require changing the limb representation and a batched workload.  Deferred
+  to backend codegen work (Track A/E), no production change.
+- **AVX-512 `find_set` below 1024 B:** measured 512 B break-even: 1.046x cycles
+  (regression) versus ~0.88x at >=1024 B, so the 64-byte nibble-LUT path is gated
+  at 1024 B and smaller sets stay on the AVX2 path.  Kept kernel wins on 64 KiB
+  and multi-block scans (see §7).
+
+
 ## 7. Milestone implementation log
+
+### M4 — crypto, PQC and masked string/JSON kernels (2026-12-21, commits `5753f53a`, `1837124b`)
+
+- **SHA-256/SHA-1:** existing SHA-NI block helpers now route through `rt_hw_caps`;
+  64 KiB hashing is -92.8% instructions versus scalar (`v3`/`no-avx512`) with
+  bit-identical digests.  `crypto_hash.lxl` adds `sha384Chunks`/`sha512Chunks`
+  backed by the 8-way AVX-512 `lxllib_sha512_chunks8` runtime helper (zmm lanes,
+  `vprolq`/`vpternlogq`, lane padding identical to `sha512Block`) and LexCAS
+  `packBinaryWithAlg` batches full 64 KiB SHA-384 chunks.
+- **AES-GCM:** existing `lxllib_aes_gcm_*` internals gain a VAES/VPCLMULQDQ bulk
+  path (`HW_VAES512`, >=256 B): 16-block zmm CTR and multi-block GHASH
+  aggregation, keeping AES-NI for small inputs and software for non-AESNI.
+  Bench default vs `no-vaes512`: 11.57M vs 26.64M instructions (-56.6%); vs
+  software `v3`: -99.7%; seal/open parity and tamper tests included.
+- **PQC:** `lxllib_keccak_f1600_x4` (4 independent states in ymm lanes under
+  AVX512F/VL) batches ML-KEM-1024 matrix A and ML-DSA-87 `dsaComputeMatrixA`
+  SHAKE128 sampling with scalar fallback; `lxllib_mlkem_ntt_avx512` supplies a
+  16-wide zmm NTT (scalar steps 4/2) with an isolated A/B of -8.84% instructions
+  and -7.0% median cycles.  ML-KEM/ML-DSA tests and ACVP KATs pass on native,
+  `--c` and `LXL_CPU=v3`.
+- **Strings/JSON:** runtime `rt_find1`/`rt_find_set`/`rt_find_str`/`rt_find_pair`
+  gain 64-byte AVX-512 masked-tail scans (`vmovdqu8 zmm{k}{z}`), and
+  `json_scan.lxl` uses gated zmm helper paths for whitespace, plain-ASCII string,
+  string and container scans.  Benchmarks show -41% to -81% instructions on
+  long scans with identical hashes across default/`v3`/`no-avx512`, native/`--c`;
+  guard-page tests confirm no over-read.  GCC 16's IPA-CP miscompile in the C
+  backend (`MAX_EXPR` jump function narrowing `from`) was worked around with a
+  branchless normalization in the find helpers.  `strings.lxl`'s 32-byte VB
+  helpers and JSON UTF-8/unescape remain AVX2/scalar by design.
+- **Verification:** full conformance 986/986 under default, `v3`, `no-avx512`;
+  compiler tests 136 + unit/cells pass; full library suite 537 passed, 0 failed;
+  crypto/string/JSON matrices pass default, `v3`, `no-vaes512`, `no-avx512`,
+  `no-shani`, `no-aesni`; reseed fixed point and `seed_check.py` pass; win64
+  scans compile/run under Wine.
 
 ### M3 — runtime capability contract, waits and MPK (2026-12-21)
 
