@@ -220,8 +220,9 @@ static pid_t rt_loop_pid;                  /* the process the event loop's kerne
 static void rt_segv(int sig, siginfo_t* si, void* uc) {
     char* a = si->si_addr;
     (void)uc;
+    /* Large frames, especially under ASan, can jump several MiB past the stack limit. */
     if (pthread_equal(pthread_self(), rt_main_thr) &&
-        ((a <= rt_stack_top && (size_t)(rt_stack_top - a) <= rt_stack_max + (1 << 20)) ||
+        ((a <= rt_stack_top && (size_t)(rt_stack_top - a) <= rt_stack_max + (16 << 20)) ||
          (rt_cur->stk && a >= rt_cur->stk && a < rt_cur->stk + RT_GUARD))) {
         static const char m[] = "Lexell: stack overflow\n";
         rt_flush();
@@ -5449,16 +5450,3 @@ int64_t lxllib_net_wait_for(int64_t fd, int64_t dir, int64_t ms, bool cancellabl
     if (dir) rt_fds[fd].wr = 0; else rt_fds[fd].rd = 0;
     return r;
 }
-
-/* ---- par.map (lib/par.lxl; design/parallel.md): the C backend runs every map as a loop on the
-   calling thread. The native runtime has the pool. Results are kept in one array the caller reads
-   back with lxllib_par_get and frees with lxllib_par_free. */
-void* lxllib_par_run(int64_t n, void* (*item)(void*, void*, int64_t), void* f, void* xs, const char* w) {
-    rt_nopark(w);
-    void** r = (void**)rt_alloc((size_t)n * sizeof(void*));
-    for (int64_t i = 0; i < n; i++) r[i] = item(f, xs, i);
-    return r;
-}
-void* lxllib_par_get(void* r, int64_t i) { return ((void**)r)[i]; }
-void lxllib_par_free(void* r) { rt_free(r); }
-int64_t lxllib_par_threads(void) { return 1; }

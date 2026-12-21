@@ -1,4 +1,4 @@
-// par_copy: the CPU work of a wide COPY, as a loop or on par.map's pool.
+// par_copy: the CPU work of a wide COPY, as a loop or on Worker Cells.
 // The data is the 12-column load of design/lexdb.md 9.118 (w1m.tsv).
 //     par_copy split1|splitN   FILE N R [CHUNKS]   split fields only, owned fields
 //     par_copy splitB1|splitBN FILE ...            split fields only, borrowed fields
@@ -6,9 +6,10 @@
 //     par_copy parseB1|parseBN FILE ...            split and parse, borrowed
 //     par_copy all1|allN       FILE ...            split, parse, encode, owned
 //     par_copy borrow1|borrowN FILE ...            split, parse, encode, borrowed
-// Run with LXL_PAR=0, 1, 3, 7 for 1, 2, 4 and 8 threads. N caps the lines
-// read; CHUNKS is the number of par.map items (default 16).
-import "par"
+// Run with LXL_WORKERS=1 for a loop or 2, 4, 8 for Worker Cells. N caps the lines
+// read; CHUNKS is the number of input chunks (default 16).
+import "cell"
+import "os"
 import "strings"
 import "binary"
 import "time"
@@ -21,7 +22,6 @@ fn hexVal(c: byte): int {
 }
 
 type Words = value record { a: int; b: int }
-type Span = value record { lo: int; hi: int }
 
 // The 32 hex digits of a uuid, as two words (what uuidBytes makes: 16 bytes).
 fn uuidWords(s: &str): Words {
@@ -186,33 +186,6 @@ fn encodeBorrow(line: &str): int {
     return len(row)
 }
 
-fn partSplitB(lines: &[str], c: &int, nc: int): int {
-    let sp = chunkRange(len(lines), c, nc)
-    var k = 0
-    for i in sp.lo..sp.hi { k = (k + splitBorrow(&lines[i])) % 1000000007 }
-    return k
-}
-
-fn partParseB(lines: &[str], c: &int, nc: int): int {
-    let sp = chunkRange(len(lines), c, nc)
-    var k = 0
-    for i in sp.lo..sp.hi { k = (k + parseBorrowOnly(&lines[i])) % 1000000007 }
-    return k
-}
-
-fn partAllB(lines: &[str], c: &int, nc: int): int {
-    let sp = chunkRange(len(lines), c, nc)
-    var k = 0
-    for i in sp.lo..sp.hi { k = (k + encodeBorrow(&lines[i])) % 1000000007 }
-    return k
-}
-
-fn chunkRange(n: int, c: &int, nc: int): Span {
-    let per = (n + nc - 1) / nc
-    let lo = c * per
-    return Span{lo: lo, hi: min(n, lo + per)}
-}
-
 fn oneSplit(lines: &[str], lo: int, hi: int): int {
     var k = 0
     for i in lo..hi { k = (k + splitOnly(&lines[i])) % 1000000007 }
@@ -249,19 +222,29 @@ fn oneAllB(lines: &[str], lo: int, hi: int): int {
     return k
 }
 
-fn partSplit(lines: &[str], c: &int, nc: int): int {
-    let sp = chunkRange(len(lines), c, nc)
-    return oneSplit(lines, sp.lo, sp.hi)
+type Job = record { op: int; chunks: [][]str }
+type Worker = record { tx: cell.Tx[Job]; rx: cell.Rx[int]; h: cell.Handle[int] }
+
+fn compute(op: int, lines: &[str]): int {
+    if op == 0 { return oneSplit(lines, 0, len(lines)) }
+    if op == 1 { return oneSplitB(lines, 0, len(lines)) }
+    if op == 2 { return oneParseB(lines, 0, len(lines)) }
+    if op == 3 { return oneAllB(lines, 0, len(lines)) }
+    if op == 4 { return oneParse(lines, 0, len(lines)) }
+    return oneAll(lines, 0, len(lines))
 }
 
-fn partParse(lines: &[str], c: &int, nc: int): int {
-    let sp = chunkRange(len(lines), c, nc)
-    return oneParse(lines, sp.lo, sp.hi)
-}
-
-fn partAll(lines: &[str], c: &int, nc: int): int {
-    let sp = chunkRange(len(lines), c, nc)
-    return oneAll(lines, sp.lo, sp.hi)
+fn work(var p: cell.Ports[Job, int]): int {
+    let init = p.rx.recv().unwrap()
+    p.tx.send(0).unwrap()
+    while true {
+        let j = p.rx.recv().unwrap()
+        if j.op < 0 { return 0 }
+        var total = 0
+        for chunk in &init.chunks { total += compute(j.op, &chunk[0..len(chunk)]) }
+        p.tx.send(total).unwrap()
+    }
+    return 0
 }
 
 fn ms(ns: int): str { return (ns / 1000000).toStr() }
@@ -276,33 +259,49 @@ fn main() {
     let nc = if len(a) > 5 { strings.parseInt(&a[5]).unwrap() } else { 16 }
     var all: []str = strings.splitByte(&text, '\n')
     let end = if len(all) > 0 && all[len(all) - 1] == "" { len(all) - 1 } else { len(all) }
-    // a borrow of the line views, not the owned slice: the closure copies no counts
     let lines: &[str] = &all[0..min(end, n)]
-    var chunks: []int = []
-    for c in 0..nc { append(mut &chunks, c) }
+    let op = if strings.startsWith(mode, "splitB") { 1 } else if strings.startsWith(mode, "split") { 0 }
+             else if strings.startsWith(mode, "parseB") { 2 } else if strings.startsWith(mode, "borrow") { 3 }
+             else if strings.startsWith(mode, "parse") { 4 } else { 5 }
+    let serial = strings.endsWith(mode, "1")
+    let width = if serial { 1 } else { min(nc, min(31, strings.parseInt(&os.envOr("LXL_WORKERS", "1")).unwrapOr(1))) }
+    let per = (len(lines) + nc - 1) / nc
+    var ws: []Worker = []
+    if width > 1 {
+        for i in 0..width {
+            let cell.Pipe{tx: tx0, rx: input} = cell.channel[Job](1)
+            let cell.Pipe{tx: output, rx: rx} = cell.channel[int](1)
+            let h = cell.spawn(work, cell.Ports[Job, int]{rx: input, tx: output}).unwrap()
+            var chunks: [][]str = []
+            var c = i
+            while c < nc {
+                var chunk: []str = []
+                for k in min(c * per, len(lines))..min((c + 1) * per, len(lines)) { append(mut &chunk, lines[k].clone()) }
+                append(mut &chunks, chunk)
+                c += width
+            }
+            var tx = tx0
+            tx.send(Job{op: op, chunks: chunks}).unwrap()
+            append(mut &ws, Worker{tx: tx, rx: rx, h: h})
+        }
+        for i in 0..width { ws[i].rx.recv().unwrap() }
+    }
     var check = 0
     for r in 0..rounds {
         let t0 = time.monotonicNs()
-        if mode == "split1" { check += oneSplit(lines, 0, len(lines)) }
-        else if mode == "splitN" {
-            for k in par.map(&chunks, fn(c): int { return partSplit(lines, c, nc) }) { check += k }
-        } else if mode == "splitB1" { check += oneSplitB(lines, 0, len(lines)) }
-        else if mode == "splitBN" {
-            for k in par.map(&chunks, fn(c): int { return partSplitB(lines, c, nc) }) { check += k }
-        } else if mode == "parseB1" { check += oneParseB(lines, 0, len(lines)) }
-        else if mode == "parseBN" {
-            for k in par.map(&chunks, fn(c): int { return partParseB(lines, c, nc) }) { check += k }
-        } else if mode == "borrow1" { check += oneAllB(lines, 0, len(lines)) }
-        else if mode == "borrowN" {
-            for k in par.map(&chunks, fn(c): int { return partAllB(lines, c, nc) }) { check += k }
-        } else if mode == "parse1" { check += oneParse(lines, 0, len(lines)) }
-        else if mode == "parseN" {
-            for k in par.map(&chunks, fn(c): int { return partParse(lines, c, nc) }) { check += k }
-        } else if mode == "all1" { check += oneAll(lines, 0, len(lines)) }
-        else {
-            for k in par.map(&chunks, fn(c): int { return partAll(lines, c, nc) }) { check += k }
+        if serial { check += compute(op, lines) }
+        else if width <= 1 {
+            for c in 0..nc { check += compute(op, &lines[min(c * per, len(lines))..min((c + 1) * per, len(lines))]) }
+        } else {
+            for i in 0..width { ws[i].tx.send(Job{op: op, chunks: []}).unwrap() }
+            for i in 0..width { check += ws[i].rx.recv().unwrap() }
         }
         let t1 = time.monotonicNs()
         println(mode + "\t" + ms(t1 - t0) + "\t" + check.toStr())
+    }
+    while len(ws) > 0 {
+        var w = pop(mut &ws)
+        w.tx.send(Job{op: -1, chunks: []}).unwrap()
+        w.h.join().unwrap()
     }
 }

@@ -305,7 +305,7 @@ static int str_eqn(const char* a, const char* b, size_t n) {
    heap's per-class chunk lists without walking them.
 
    Freed large blocks of up to KEEP bytes each are kept in a small pool per heap (POOL blocks, at
-   most POOL_MAIN bytes in all on the main thread's heap, KEEP on a worker's), the oldest unmapped
+   most POOL_MAIN bytes in all), the oldest unmapped
    first when it is full. A large malloc, or a large block's growth in realloc, takes the smallest
    kept block of its size to twice its size, so a vector built by doubling again and again reuses
    the blocks of the last one instead of mapping and faulting fresh pages. The idle trim unmaps
@@ -321,12 +321,7 @@ static uint8_t class_tab[(LARGE >> 4) + 1];   /* class_of's table, set by heap_i
 #define KEEP ((size_t)32 << 20)          /* the largest freed large block kept */
 #define POOL 8                           /* freed large blocks kept per heap */
 #define POOL_MAIN ((size_t)64 << 20)     /* their bytes at most, the main thread's heap */
-/* A thread's heap (design/parallel.md 2.2). The main thread's is rt_mheap; each par worker has
-   its own in its context (rt_wctx). A block's header word is its class (or LARGE_MARK) in the
-   low 8 bits and its owner's tag in the other 56: 0 for the main thread, a fresh tag for each
-   par.map a worker works on. A large block's mapping size is in word 0 of its mapping. Blocks
-   pass from a worker to the main thread with par.map's results and are then the main thread's:
-   it frees them onto its own lists (their stale tags match no worker's again). */
+/* Each Cell owns its heap. Block headers hold a size class or a large/aligned marker. */
 typedef struct rt_chunk rt_chunk;
 typedef struct rt_hp {
     uint64_t inline_ok;             /* rt_mheap only: generated code may use the inline paths */
@@ -336,12 +331,9 @@ typedef struct rt_hp {
     rt_chunk* class_head[NCLASS];   /* chunks with a free block of a class, doubly linked */
     rt_chunk* queue;                /* chunks with no live block, to retire */
     int64_t queued;                 /* the queue's length */
-    void* legacy[NCLASS];           /* blocks freed here whose chunk another heap owns */
     size_t* pool[POOL];             /* freed large blocks kept (size in word 0), oldest first */
     int npool;
     size_t pool_bytes;
-    uint64_t tag;                   /* the owner tag written into each block's header */
-    void* remote_free;              /* lock-free stack of blocks freed on another thread */
 } rt_hp;
 struct rt_chunk {
     rt_chunk* qnext;                /* the retire queue */
@@ -352,15 +344,13 @@ struct rt_chunk {
     size_t left;
     uint64_t live;                  /* blocks of this chunk not freed */
     uint32_t queued;                /* in the retire queue */
-    struct rt_hp* owner;
 };
 #define CHUNK_HDR ((sizeof(rt_chunk) + 15) & ~(size_t)15)
-/* The main thread's heap. Generated code allocates and frees small blocks of it inline
+/* Generated code allocates and frees small blocks of the current heap inline
    (x64gen memInline): when inline_ok, a block of class c is popped from or pushed onto
    cur_free[c] (a freed block only when its chunk is cur and its header is a bare class) and
    cur_live counts it, as malloc_h's and free_h's first paths do; anything else calls rt_alloc
-   or rt_free. inline_ok is 0 until the heap is set up, under LXL_CHECK (which counts every
-   block) and once a par pool has started (malloc then goes through the pool's hooks). x64gen
+   or rt_free. inline_ok is 0 until heap setup and under LXL_CHECK (which counts every block). x64gen
    has these offsets and constants as RT_HP_*: */
 /* Whole chunks returned (MADV_DONTNEED), for reuse. Their list is kept here, not in the chunks:
    one word written into a returned chunk faults it in again, and where the kernel's huge pages
@@ -421,7 +411,7 @@ struct k_cqe;
 typedef struct rt_cell rt_cell;
 struct rt_cell {
     rt_hp heap;                     /* offset 0 */
-    rt_cell* self;                  /* RT_CTX_SELF = 1096: generated code loads the heap's address here */
+    rt_cell* self;                  /* RT_CTX_SELF = 760: generated code loads the heap's address here */
     unsigned id;
     int key;
     struct rt_region* regions;
@@ -492,7 +482,7 @@ struct rt_cell {
     char ebuf[4096];
     char obuf[1 << 16];
 };
-#define RT_CTX_SELF 1096
+#define RT_CTX_SELF 760
 _Static_assert(__builtin_offsetof(rt_cell, self) == RT_CTX_SELF, "x64gen RT_CTX_SELF");
 /* The running Cell's private half: gs:offsetof(rt_cell, x), one segment-relative instruction. */
 #define RTC() ((__seg_gs rt_cell*)0)
@@ -608,60 +598,6 @@ _Static_assert(NCLASS == 40 && CHUNK == ((size_t)1 << 21), "x64gen RT_NCLASS, RT
 static rt_chunk* hp_free[HP_FREE];
 static int hp_nfree;
 #endif
-/* A par worker's context, at the top of its stack slot (design/parallel.md 2.1). rt_wme() is the
-   calling thread's, or 0 on the main thread: a stack-range test, no TLS. */
-typedef struct rt_clog rt_clog;
-typedef struct rt_pjob rt_pjob;
-typedef struct rt_wctx {
-    rt_hp heap;
-    rt_dact* ds;                    /* the drop-action stack (rt_dpush) */
-    int64_t dn, dcap;
-    int64_t live;                   /* LXL_CHECK's count of this worker's objects, given to the job */
-    rt_clog* log;                   /* the counts of foreign strings changed (2.3) */
-    rt_pjob* job;                   /* the job being worked on */
-    int id;
-} rt_wctx;
-#ifndef RT_CELLS
-#define PAR_SLOT ((size_t)8 << 20)      /* a worker's stack slot: guard page, stack, altstack, context */
-static char* rt_par_base;               /* the slots, or 0 before the pool starts */
-static size_t rt_par_span;
-static int rt_npar;                     /* par workers started: 0 not yet, -1 none (LXL_PAR=0, one CPU) */
-#endif
-#ifdef RT_CELLS
-#define rt_par_span ((size_t)0)
-#define rt_npar (-1)
-/* No par pool in the cell build: par.map runs as a loop on the calling thread. */
-static inline __attribute__((always_inline)) rt_wctx* rt_wme(void) { return 0; }
-#else
-static inline __attribute__((always_inline)) rt_wctx* rt_wme(void) {
-    char* sp;
-    __asm__("mov %%rsp, %0" : "=r"(sp));        /* not __builtin_frame_address: no frame for its callers */
-    size_t o = (size_t)(sp - rt_par_base);
-    if (__builtin_expect(o >= rt_par_span, 1)) return 0;
-    return (rt_wctx*)(rt_par_base + (o & ~(PAR_SLOT - 1)) + PAR_SLOT - sizeof(rt_wctx));
-}
-#endif
-static inline rt_hp* rt_hp_me(void) {
-    rt_wctx* w = rt_wme();
-    return w ? &w->heap : &rt_mheap;
-}
-/* The par pool's side of allocation, traps and str counts (the par.map section at the end of this
-   file), reached only through these, which rt_par_start sets: a program without par.map links none
-   of it (the link keeps what is reachable). Called only when rt_wme() is a worker's. */
-typedef struct {
-    void* (*malloc)(size_t n);
-    void (*free)(void* p, size_t h);
-    lxl_str (*dup)(lxl_str s);
-    void (*drop)(lxl_str s);
-    __attribute__((noreturn)) void (*stop)(rt_wctx* w, int code, const char* text, size_t n);
-    __attribute__((noreturn)) void (*trap)(rt_wctx* w, int code, const char* a, const char* b, size_t bn, const char* where);
-    int64_t (*write)(int64_t fd, const char* p, int64_t n);
-    void (*segv)(char* a);
-} rt_par_hooks_t;
-static rt_par_hooks_t rt_par_hooks;
-/* A hook's value, opaque to gcc (which would otherwise call the one function stored in it, and so
-   link it into every program). */
-#define RT_HOOK(f) ({ __typeof__(rt_par_hooks.f) h_ = rt_par_hooks.f; __asm__("" : "+r"(h_)); h_; })
 
 static void* sys_mmap(size_t n) {
     i64 r = sys6(S_MMAP, 0, (i64)n, 3, 0x22, -1, 0);       /* PROT_READ|WRITE, MAP_PRIVATE|ANONYMOUS */
@@ -692,7 +628,6 @@ __attribute__((noinline)) static void* sys_mmap_thp(size_t n) {
 }
 static void class_link(rt_hp* h, rt_chunk* ch, int c);
 static inline void class_unlink(rt_hp* h, rt_chunk* ch, int c);
-static void heap_drain_remote(rt_hp* h);
 /* Take one wholly free chunk from h's retire queue and unlink its class lists for reuse or unmap. */
 static rt_chunk* heap_take_queued(rt_hp* h) {
     while (h->queue) {
@@ -730,7 +665,6 @@ static inline void chunk_queue(rt_hp* h, rt_chunk* ch) {
 }
 /* A fresh (or pooled) chunk for the small classes, out of line. */
 __attribute__((noinline)) static bool heap_chunk(rt_hp* h) {
-    if (__atomic_load_n(&h->remote_free, __ATOMIC_RELAXED)) heap_drain_remote(h);
     char* p;
     rt_chunk* qch = heap_take_queued(h);
     if (qch) {
@@ -750,7 +684,6 @@ __attribute__((noinline)) static bool heap_chunk(rt_hp* h) {
     }
     rt_chunk* ch = (rt_chunk*)p;
     memset(ch, 0, sizeof *ch);
-    ch->owner = h;
     ch->at = p + CHUNK_HDR;
     ch->left = CHUNK - CHUNK_HDR;
     h->cur = ch;
@@ -801,7 +734,7 @@ __attribute__((noinline)) static void* malloc_large(rt_hp* h, size_t need) {
     if (m < need) return 0;
     size_t* k = pool_take(h, m);
     if (k) {
-        k[1] = LARGE_MARK | h->tag << 8;
+        k[1] = LARGE_MARK;
         return (char*)k + 16;       /* k[0] stays its mapping size */
     }
     char* p;
@@ -816,13 +749,13 @@ __attribute__((noinline)) static void* malloc_large(rt_hp* h, size_t need) {
 #endif
     if (!p) return 0;
     ((size_t*)p)[0] = m;
-    ((size_t*)p)[1] = LARGE_MARK | h->tag << 8;
+    ((size_t*)p)[1] = LARGE_MARK;
     return p + 16;
 }
 /* A freed large block goes into the pool, and the oldest kept blocks out of it (unmapped) while
    it holds more than POOL blocks or its heap's bytes. */
 __attribute__((noinline, cold)) static void pool_put(rt_hp* h, size_t* k) {
-    size_t cap = h == &rt_mheap ? POOL_MAIN : KEEP;
+    size_t cap = POOL_MAIN;
     while (h->npool == POOL || (h->npool && h->pool_bytes + k[0] > cap)) {
         size_t* o = h->pool[0];
         h->pool_bytes -= o[0];
@@ -859,9 +792,6 @@ static void pool_release(rt_hp* h) {
     }
     h->pool_bytes = 0;
 }
-/* The main thread's paths test one word (rt_par_span: 0 until the pool starts) and then work on
-   rt_mheap at fixed addresses, as before there were workers. A block popped from the main thread's
-   lists keeps its header: a stale worker tag in it matches no worker's tag again. */
 static inline void class_link(rt_hp* h, rt_chunk* ch, int c) {
     rt_chunk* old = h->class_head[c];
     ch->class_next[c] = old;
@@ -876,10 +806,7 @@ static inline void class_unlink(rt_hp* h, rt_chunk* ch, int c) {
     ch->class_next[c] = 0;
     ch->class_prev[c] = 0;
 }
-/* The main thread's paths test one word (rt_par_span: 0 until the pool starts) and then work on
-   rt_mheap at fixed addresses, as before there were workers. A block popped from the main thread's
-   lists keeps its header: a stale worker tag in it matches no worker's tag again. */
-static inline __attribute__((always_inline)) void* malloc_h(rt_hp* h, size_t n, bool tagit) {
+static inline __attribute__((always_inline)) void* malloc_h(rt_hp* h, size_t n) {
     size_t need = n ? n : 1;
     if (__builtin_expect(need > LARGE, 0)) return malloc_large(h, need);
     int c = class_of(need);
@@ -887,7 +814,6 @@ static inline __attribute__((always_inline)) void* malloc_h(rt_hp* h, size_t n, 
     if (f) {
         h->cur_free[c] = *(void**)f;
         h->cur_live++;
-        if (tagit) ((size_t*)f)[-1] = (size_t)c | h->tag << 8;
         return f;
     }
     rt_chunk* ch = h->class_head[c];
@@ -896,13 +822,6 @@ static inline __attribute__((always_inline)) void* malloc_h(rt_hp* h, size_t n, 
         ch->free_list[c] = *(void**)f;
         if (!ch->free_list[c]) class_unlink(h, ch, c);
         ch->live++;
-        if (tagit) ((size_t*)f)[-1] = (size_t)c | h->tag << 8;
-        return f;
-    }
-    f = h->legacy[c];
-    if (f) {
-        h->legacy[c] = *(void**)f;
-        if (tagit) ((size_t*)f)[-1] = (size_t)c | h->tag << 8;
         return f;
     }
     size_t bs = class_size[c] + 8;
@@ -911,25 +830,23 @@ static inline __attribute__((always_inline)) void* malloc_h(rt_hp* h, size_t n, 
     char* b = cur->at;
     cur->at += bs;
     cur->left -= bs;
-    ((size_t*)b)[0] = tagit ? (size_t)c | h->tag << 8 : (size_t)c;     /* the main thread's tag is 0 */
+    ((size_t*)b)[0] = (size_t)c;
     h->cur_live++;
     return b + 8;
 }
-/* malloc's one test, as before there were workers: rt_heap_slow is set until the heap is set up,
-   and again once a par pool has started (then a worker's malloc is its own heap's). */
+/* Use the slow path until heap setup. */
 static bool rt_heap_slow = true;
 static bool rt_check;               /* LXL_CHECK=1 (below) */
 void* malloc(size_t n);
 __attribute__((noinline)) static void* malloc_slow(size_t n) {
-    if (rt_par_span) return RT_HOOK(malloc)(n);       /* the pool's (worker or main thread) */
-    heap_init();                                      /* the first malloc, before any pool */
+    heap_init();
     rt_heap_slow = false;
     rt_mheap.inline_ok = !rt_check;
     return malloc(n);
 }
 void* malloc(size_t n) {
     if (__builtin_expect(rt_heap_slow, 0)) return malloc_slow(n);
-    return malloc_h(&rt_mheap, n, false);
+    return malloc_h(&rt_mheap, n);
 }
 static size_t block_size(void* p) {
     size_t h = ((size_t*)p)[-1] & 0xff;
@@ -962,14 +879,6 @@ static inline __attribute__((always_inline)) void free_h(rt_hp* hp, void* p) {
         hp->cur_live--;
         return;
     }
-    if (__builtin_expect(ch->owner != hp, 0)) {         /* a block whose chunk another heap owns: return it lock-free */
-        rt_hp* ow = ch->owner;
-        void* old = __atomic_load_n(&ow->remote_free, __ATOMIC_RELAXED);
-        do {
-            *(void**)p = old;
-        } while (!__atomic_compare_exchange_n(&ow->remote_free, &old, p, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-        return;
-    }
     bool was_empty = ch->free_list[c] == 0;
     *(void**)p = ch->free_list[c];
     ch->free_list[c] = p;
@@ -977,17 +886,6 @@ static inline __attribute__((always_inline)) void free_h(rt_hp* hp, void* p) {
     ch->live--;
     if (ch->live == 0) chunk_queue(hp, ch);
 }
-__attribute__((noinline)) static void heap_drain_remote(rt_hp* h) {
-    void* list = __atomic_exchange_n(&h->remote_free, 0, __ATOMIC_ACQUIRE);
-    while (list) {
-        void* nx = *(void**)list;
-        free_h(h, list);
-        list = nx;
-    }
-}
-/* free's one test, as before there were workers: a header word at or above NCLASS is a large
-   block, or a block with a worker's tag (a worker's own, or one that came to the main thread with
-   par.map's results). Only untagged blocks of the main thread take the short path. */
 __attribute__((noinline)) static void free_slow(void* p, size_t h) {
     if ((h & 0xff) == ALIGNED_MARK) {
         size_t* base = ((size_t**)p)[-2];
@@ -998,7 +896,6 @@ __attribute__((noinline)) static void free_slow(void* p, size_t h) {
 #endif
         return;
     }
-    if (rt_par_span) { RT_HOOK(free)(p, h); return; }   /* the pool's (worker or main thread) */
     free_large(&rt_mheap, (size_t*)((char*)p - 16));
 }
 static inline __attribute__((always_inline)) void free_fast(void* p) {
@@ -1016,10 +913,10 @@ void* realloc(void* p, size_t n) {
         size_t* k = (size_t*)((char*)p - 16);
         size_t m = (n + 16 + 4095) & ~(size_t)4095;
         if (m < n) return 0;
-        rt_hp* h = rt_hp_me();
+        rt_hp* h = &rt_mheap;
         size_t* q = pool_take(h, m);        /* a kept block: a copy, but no fresh pages to fault */
         if (q) {
-            memcpy(q + 1, k + 1, have + 8);     /* the header word (its owner's tag) and the bytes */
+            memcpy(q + 1, k + 1, have + 8);     /* the header word and the bytes */
             free_large(h, k);
             return q + 2;
         }
@@ -1066,7 +963,6 @@ static void write_all(int fd, const char* p, size_t n) {
 static int rt_oerr;                 /* the first failed write of rt_obuf (lxllib_flush_out) */
 #endif
 void rt_flush(void) {
-    if (__builtin_expect(rt_par_span != 0, 0) && rt_wme()) return;     /* the buffer is the main thread's */
     size_t off = 0;
     while (off < rt_olen) {
         i64 n = SYS(S_WRITE, 1, rt_obuf + off, rt_olen - off);
@@ -1123,7 +1019,6 @@ __attribute__((noreturn)) void rt_trap(int code, const char* msg, const char* wh
 #ifdef RT_CELLS
     if (RTC()->id != 0) rt_cell_contain(code, msg, where);
 #endif
-    if (__builtin_expect(rt_par_span != 0, 0)) { rt_wctx* w = rt_wme(); if (w) RT_HOOK(trap)(w, code, msg, "", 0, where); }
     rt_flush();
     eputs("Lexell: "); eputs(msg); eputs(" at "); eputs(where); eputs("\n");
     eflush();
@@ -1168,11 +1063,8 @@ __attribute__((noreturn)) static void rt_trap_with(int code, const char* msg, co
     rt_quit(code);
 }
 
-/* Not zeroed: every caller stores each byte it later reads. A par worker counts its own objects,
-   and gives the count to its job (design/parallel.md 2.4): rt_live is the main thread's. */
 __attribute__((noinline, cold)) static void rt_live_add(int64_t d) {
-    rt_wctx* w = rt_wme();
-    if (w) w->live += d; else rt_live += d;
+    rt_live += d;
 }
 void* rt_alloc(size_t n) {
     void* p = malloc(n ? n : 1);
@@ -1185,7 +1077,7 @@ void* rt_alloc(size_t n) {
    malloc into it changed how gcc laid out the allocator (jq +2% cycles at fewer instructions). */
 __attribute__((noinline)) void* rt_alloc_miss(size_t n) {
     size_t need = n ? n : 1;
-    void* p = __builtin_expect(rt_heap_slow, 0) ? malloc_slow(need) : malloc_h(&rt_mheap, need, false);
+    void* p = __builtin_expect(rt_heap_slow, 0) ? malloc_slow(need) : malloc_h(&rt_mheap, need);
     if (!p) rt_trap(2, "out of memory", "runtime");
     if (rt_check) rt_live_add(1);
     return p;
@@ -1215,7 +1107,7 @@ void* rt_alloc_c7(void) { return rt_alloc_c(7); }
 void rt_free(void* p) { free_fast(p); if (rt_check) rt_live_add(-1); }
 
 /* Drop actions: drop glue pushes the parts of a value instead of recursing (SPEC 9.4). The
-   stack is the current task's (rt_switch swaps it), or a par worker's own. */
+   stack is the current task's (rt_switch swaps it). */
 #ifndef RT_CELLS
 static rt_dact* rt_ds;
 static int64_t rt_dn, rt_dcap;
@@ -1225,49 +1117,11 @@ static void rt_dgrow(rt_dact** ds, int64_t* cap) {
     *ds = realloc(*ds, (size_t)*cap * sizeof **ds);
     if (!*ds) rt_trap(2, "out of memory", "runtime");
 }
-#ifndef RT_CELLS
-/* A par worker's stack outlives its jobs, so it is a mapping of its own, not a block of its heap
-   (whose blocks belong to one job). */
-__attribute__((noinline)) static void rt_wdgrow(rt_wctx* w) {
-    int64_t cap = w->dcap ? w->dcap * 2 : 4096;
-    rt_dact* d = sys_mmap((size_t)cap * sizeof *d);
-    if (!d) rt_trap(2, "out of memory", "runtime");
-    if (w->ds) {
-        memcpy(d, w->ds, (size_t)w->dn * sizeof *d);
-        SYS(S_MUNMAP, w->ds, (size_t)w->dcap * sizeof *d, 0);
-    }
-    w->ds = d;
-    w->dcap = cap;
-}
-__attribute__((noinline)) static void rt_dpush_w(rt_dfn f, void* p) {
-    rt_wctx* w = rt_wme();
-    if (!w) {
-        if (rt_dn == rt_dcap) rt_dgrow(&rt_ds, &rt_dcap);
-        rt_ds[rt_dn].f = f; rt_ds[rt_dn++].p = p;
-        return;
-    }
-    if (w->dn == w->dcap) rt_wdgrow(w);
-    w->ds[w->dn].f = f; w->ds[w->dn++].p = p;
-}
-__attribute__((noinline)) static void rt_drun_w(rt_dfn f, void* p) {
-    rt_wctx* w = rt_wme();
-    int64_t* dn = w ? &w->dn : &rt_dn;
-    int64_t base = *dn;
-    f(p);
-    while (*dn > base) { rt_dact a = (w ? w->ds : rt_ds)[--*dn]; a.f(a.p); }
-}
-#endif
 void rt_dpush(rt_dfn f, void* p) {
-#ifndef RT_CELLS
-    if (__builtin_expect(rt_par_span != 0, 0)) { rt_dpush_w(f, p); return; }
-#endif
     if (rt_dn == rt_dcap) rt_dgrow(&rt_ds, &rt_dcap);
     rt_ds[rt_dn].f = f; rt_ds[rt_dn++].p = p;
 }
 void rt_drun(rt_dfn f, void* p) {
-#ifndef RT_CELLS
-    if (__builtin_expect(rt_par_span != 0, 0)) { rt_drun_w(f, p); return; }
-#endif
     int64_t base = rt_dn;
     f(p);
     while (rt_dn > base) { rt_dact a = rt_ds[--rt_dn]; a.f(a.p); }
@@ -3117,14 +2971,14 @@ static void rt_segv(int sig, void* si, void* uc) {
 #endif
     char* a = *(char**)((char*)si + 16);        /* si_addr */
     (void)uc;
-    if (rt_par_span) RT_HOOK(segv)(a);          /* a par worker's guard page (design/parallel.md 2.7) */
 #ifdef RT_CELLS
     /* sigreturn restores a worker's PKRU. Cell 0 reads keyed state in the handler itself. */
     if (SYS(186, 0, 0, 0) == rt_main_tid)
         rt_sig_pkru_restore();
 #endif
+    /* Large frames, especially under ASan, can jump several MiB past the stack limit. */
     if (SYS(186, 0, 0, 0) == rt_main_tid &&    /* gettid */
-        ((a <= rt_stack_top && (size_t)(rt_stack_top - a) <= rt_stack_max + (1 << 20)) ||
+        ((a <= rt_stack_top && (size_t)(rt_stack_top - a) <= rt_stack_max + (16 << 20)) ||
          (rt_cur->stk && a >= rt_cur->stk && a < rt_cur->stk + RT_GUARD))) {
         static const char m[] = "Lexell: stack overflow\n";
         rt_flush();
@@ -3266,7 +3120,6 @@ __attribute__((noreturn)) void rt_exit(int64_t code) {
 #ifdef RT_CELLS
     if (RTC()->id != 0) rt_cell_contain_exit(code);
 #endif
-    if (__builtin_expect(rt_par_span != 0, 0)) { rt_wctx* w = rt_wme(); if (w) RT_HOOK(stop)(w, (int)code, "", 0); }
     rt_flush();
     rt_quit((int)code);
 }
@@ -3294,7 +3147,7 @@ lxl_str rt_str_of(const char* p, int64_t len) {
     return s;
 }
 /* A second owner: static bytes (cap 0) are shared, a heap buffer is copied. Strings have no
-   counts (design/owned-str.md), so a par worker copies and frees as any thread does. */
+   counts (design/owned-str.md). */
 lxl_str rt_str_dup(lxl_str s) { return s.cap == 0 ? s : rt_str_of(RT_SP(s), s.len); }
 void rt_str_drop(lxl_str s) { if (s.cap) rt_free(s.p); }
 /* strStatic(s): a copy of s whose bytes are never freed, so copies of it share them (cap 0).
@@ -4639,7 +4492,7 @@ static const char* flt_parse(const char* p, const char* e, double* out) {
         *out = flt_of_bits((uint64_t)neg << 63 | 0x7ff8000000000000ULL);
         return s;
     }
-    rt_big m, d, r, t;          /* on the stack: par workers parse floats too */
+    rt_big m, d, r, t;
     big_set(&m, 0);
     int digits = 0, k = 0, any = 0;
     if (e - s >= 3 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') &&
@@ -4754,7 +4607,7 @@ static int flt_fmt(double d, int p, char* b) {
     if (ex == 0 && mant == 0) { b[n++] = '0'; return n; }
     uint64_t m = ex ? mant | (uint64_t)1 << 52 : mant;
     int e2 = ex ? ex - 1075 : -1074;
-    rt_big a, t;                /* on the stack: par workers format floats too */
+    rt_big a, t;
     char dg[800];
     big_set(&a, m);
     int dexp = 0;
@@ -4818,7 +4671,6 @@ lxl_str rt_float_to_str(double d) {
     return rt_str_of(buf, n);
 }
 int64_t rt_write_fd(int64_t fd, lxl_str s) {
-    if (__builtin_expect(rt_par_span != 0, 0) && rt_wme()) return RT_HOOK(write)(fd, RT_SP(s), s.len);  /* a par worker's stop */
     if (fd == 1 && !rt_ended) {
         if (rt_olen + (size_t)s.len > sizeof rt_obuf) rt_flush();
         if ((size_t)s.len <= sizeof rt_obuf) {
@@ -4886,7 +4738,6 @@ __attribute__((noreturn)) void rt_panic(lxl_str msg, const char* w) {
 #ifdef RT_CELLS
     if (RTC()->id != 0) rt_cell_contain_panic(msg, w);
 #endif
-    if (__builtin_expect(rt_par_span != 0, 0)) { rt_wctx* wc = rt_wme(); if (wc) RT_HOOK(trap)(wc, 12, "panic: ", RT_SP(msg), msg.len, w); }
     rt_flush();
     eputs("Lexell: panic: "); eput(RT_SP(msg), msg.len); eputs(" at "); eputs(w); eputs("\n");
     eflush();
@@ -5575,8 +5426,7 @@ static void rt_hup_seen(int64_t fd, uint32_t e);
 #ifndef RT_CELLS
 static int64_t rt_nio;
 static int64_t rt_nsig;                    /* bindings of signals to cancellation: the loop reads the signalfd */
-static int64_t rt_njobs;                   /* tasks parked in a blocking C call (the helper pool) or a par.map */
-static int64_t rt_npjobs;                  /* of them, those in a par.map: while any is, malloc is the pool's (rt_heap_slow) */
+static int64_t rt_njobs;                   /* tasks parked in a blocking C call (the helper pool) */
 #endif
 #define RT_POOL_TAG (~(uint64_t)0)
 static void rt_pool_drain(bool rd);
@@ -6881,7 +6731,7 @@ static void* rt_helper(void* unused) {
     }
     return 0;
 }
-/* The eventfd in the epoll set that a finished job (a helper's, or a par.map's) writes when the
+/* The eventfd in the epoll set that a finished job writes when the
    event loop sleeps: opened by whichever pool starts first. */
 static void rt_pool_efd_open(void) {
     if (rt_pool_efd >= 0) return;
@@ -7479,7 +7329,6 @@ void lxllib_workers_begin(const char* w) {
 #endif
     rt_nopark(w);
     if (rt_npool > 0) rt_trap(15, "task.workers after the helper pool has started (fork is unsafe once threads exist)", w);
-    if (rt_npar > 0) rt_trap(15, "task.workers after the par pool has started (fork is unsafe once threads exist)", w);
     if (rt_ntasks) rt_trap(15, "task.workers while other tasks exist", w);
     if (rt_regs()) rt_trap(15, "task.workers while the event loop holds registrations (a socket in use, or a signal watch)", w);
     uint64_t s = K_SUP_SET;
@@ -8175,347 +8024,11 @@ int64_t lxllib_net_wait_for(int64_t fd, int64_t dir, int64_t ms, bool cancellabl
     return r;
 }
 
-/* ------------------------------------------------------------ par.map (design/parallel.md)
-   lib/par.lxl's runtime: n items, item(f, xs, i) boxing the result of item i into res[i].
-
-   The pool: LXL_PAR worker threads (at most 64; by default the CPUs the process may use, less
-   one), started at the first map, by raw clone (they run only kernels: no libc, no TLS). Each has
-   a slot of PAR_SLOT bytes in one mapping: a guard page, its stack, an alternate signal stack and
-   its context (rt_wctx) at the top, so rt_wme() finds the context from the stack pointer.
-
-   A map is a job on the stack of its caller, queued under rt_pool_lk (the helper pool's lock).
-   Workers take ranges of indexes with an atomic add. The calling task parks until the job is done
-   (rt_njobs counts it, so the loop waits for it as for a helper's call); when no other task could
-   run, the calling thread first takes ranges itself, as ordinary main-thread code. The last thread
-   to leave the job (users 0, every range handed out) finishes it: a worker pushes it on rt_jdone
-   and wakes the loop as a helper does.
-
-   A worker runs each job under a fresh tag: the blocks it allocates are its own while the job
-   runs and pass to the main thread with the results. Strings have no counts (design/owned-str.md):
-   a worker copies and frees them as any thread does. (rt_clog, its log of count changes to
-   strings it did not own, is no longer written.)
-   A trap on a worker (or an exit, or stack overflow) is recorded in the job, which finishes at
-   once; the main thread then stops the program with that message and code. */
-
-#ifndef RT_CELLS
-struct rt_clog {                        /* a worker's count changes, block -> net change */
-    void** k;
-    int64_t* d;
-    size_t cap, n;
-    rt_clog* next;
-};
-struct rt_pjob {
-    rt_job done;                        /* the loop's record (rt_jdone, rt_pool_drain) */
-    void* (*item)(void*, void*, int64_t);
-    void* f;
-    void* xs;
-    void** res;
-    int64_t n, chunk;
-    int64_t next;                       /* the next index handed out (atomic) */
-    int users;                          /* threads working on it (under the lock) */
-    bool removed, finished;             /* out of the queue; finished (under the lock) */
-    int fail;                           /* a stop's exit code, 0 for none (under the lock) */
-    size_t msgn;
-    char msg[1024];                     /* its message */
-    rt_clog* logs;                      /* the workers' logs (under the lock) */
-    int64_t live;                       /* the workers' LXL_CHECK counts (under the lock) */
-    rt_pjob* qnext;
-};
-static rt_pjob *rt_pq, *rt_pq_tail;     /* the jobs not yet handed out whole (under the lock) */
-static int rt_par_seq;                  /* changed (and woken) when a job is queued */
-static uint64_t rt_par_tags;            /* the last tag given to a worker (atomic) */
-#define PAR_ALT (1 << 16)
-
-__attribute__((noreturn)) static void rt_wstop(rt_wctx* w, int code, const char* text, size_t n);
-/* Once the pool has started: malloc and free of any thread (a worker's heap, or the main thread's). */
-static void* rt_pmalloc(size_t n) {
-    rt_wctx* w = rt_wme();
-    return w ? malloc_h(&w->heap, n, true) : malloc_h(&rt_mheap, n, false);
-}
-static void rt_pfree(void* p, size_t h) {          /* a large block, or one with a worker's tag */
-    rt_wctx* w = rt_wme();
-    rt_hp* hp = w ? &w->heap : &rt_mheap;
-    if ((h & 0xff) >= NCLASS) { free_large(hp, (size_t*)((char*)p - 16)); return; }
-    static const char m[] = "Lexell: internal error: a par worker freed a block it does not own\n";
-    if (w && h >> 8 != w->heap.tag) rt_wstop(w, 2, m, sizeof m - 1);
-    free_h(hp, p);
-}
-/* "Lexell: <a><b> at <where>\n" for a par worker's stop, in its own buffer. */
-__attribute__((noreturn, noinline)) static void rt_wtrap(rt_wctx* w, int code, const char* a, const char* b, size_t bn,
-                                                          const char* where) {
-    char t[1024];
-    size_t n = 0;
-    const char* parts[3] = {"Lexell: ", a, 0};
-    for (int i = 0; parts[i]; i++) for (const char* q = parts[i]; *q && n < 900; q++) t[n++] = *q;
-    for (size_t i = 0; i < bn && n < 900; i++) t[n++] = b[i];
-    for (const char* q = " at "; *q; q++) t[n++] = *q;
-    for (const char* q = where; *q && n < 1020; q++) t[n++] = *q;
-    t[n++] = '\n';
-    rt_wstop(w, code, t, n);
-}
-static int64_t rt_wwrite(int64_t fd, const char* p, int64_t n) {    /* a stop's message: unbuffered */
-    write_all((int)fd, p, (size_t)n);
-    return n;
-}
-static void rt_wsegv(char* a) {
-    size_t o = (size_t)(a - rt_par_base);
-    rt_wctx* w = rt_wme();
-    if (w && o < rt_par_span && o % PAR_SLOT < 4096) {
-        static const char m[] = "Lexell: stack overflow\n";
-        rt_wstop(w, 4, m, sizeof m - 1);
-    }
-}
-/* Under the lock: j out of the queue, once every index is handed out. */
-static void rt_par_unqueue(rt_pjob* j) {
-    if (j->removed || __atomic_load_n(&j->next, __ATOMIC_RELAXED) < j->n) return;
-    j->removed = true;
-    rt_pjob** pp = &rt_pq;
-    rt_pjob* prev = 0;
-    while (*pp && *pp != j) { prev = *pp; pp = &(*pp)->qnext; }
-    if (*pp) {
-        *pp = j->qnext;
-        if (rt_pq_tail == j) rt_pq_tail = prev;
-    }
-}
-/* Under the lock: whether this leave finishes j. A worker then hands it to the loop. */
-static bool rt_par_last(rt_pjob* j) {
-    if (j->users != 0 || !j->removed || j->finished) return false;
-    j->finished = true;
-    return true;
-}
-static void rt_par_post(rt_pjob* j) {           /* a worker finished j: wake its task */
-    rt_pool_lock();
-    j->done.next = rt_jdone;
-    __atomic_store_n(&rt_jdone, &j->done, __ATOMIC_RELEASE);
-    rt_pool_unlock();
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&rt_pool_asleep, __ATOMIC_RELAXED)) {
-        uint64_t one = 1;
-        SYS(S_WRITE, rt_pool_efd, &one, 8);
-    }
-}
-/* Items of j until none is left (or it failed), on any thread. */
-static void rt_par_items(rt_pjob* j) {
-    for (;;) {
-        int64_t i0 = __atomic_fetch_add(&j->next, j->chunk, __ATOMIC_RELAXED);
-        if (i0 >= j->n) return;
-        int64_t i1 = i0 + j->chunk < j->n ? i0 + j->chunk : j->n;
-        for (int64_t i = i0; i < i1; i++) {
-            if (__atomic_load_n(&j->fail, __ATOMIC_RELAXED)) return;
-            j->res[i] = j->item(j->f, j->xs, i);
-        }
-    }
-}
-__attribute__((noreturn)) static void rt_wstop(rt_wctx* w, int code, const char* text, size_t n) {
-    rt_pjob* j = w->job;
-    if (!j) sys_exit(code);             /* not in a job: cannot happen */
-    rt_pool_lock();
-    if (!j->fail) {
-        j->fail = code ? code : 1;
-        if (n > sizeof j->msg) n = sizeof j->msg;
-        memcpy(j->msg, text, n);
-        j->msgn = n;
-    }
-    __atomic_store_n(&j->next, j->n, __ATOMIC_RELAXED);    /* nothing more is handed out */
-    rt_par_unqueue(j);
-    j->users--;
-    bool fin = rt_par_last(j);
-    rt_pool_unlock();
-    if (fin) rt_par_post(j);
-    for (;;) { int z = 0; SYS4(S_FUTEX, &z, K_FUTEX_WAIT_PRIVATE, 0, 0); }     /* the main thread stops the program */
-}
-static void rt_par_worker(rt_wctx* w) {
-    struct { void* sp; int flags; size_t size; } ss = {(char*)w - PAR_ALT, 0, PAR_ALT};
-    SYS(S_SIGALTSTACK, &ss, 0, 0);
-    unsigned long segv = (unsigned long)1 << 10;                 /* SIGSEGV: stack overflow is reported */
-    SYS4(S_RT_SIGPROCMASK, 1, &segv, 0, 8);                       /* SIG_UNBLOCK */
-    for (;;) {
-        rt_pool_lock();
-        while (!rt_pq) {
-            int seq = __atomic_load_n(&rt_par_seq, __ATOMIC_RELAXED);
-            rt_pool_unlock();
-            SYS4(S_FUTEX, &rt_par_seq, K_FUTEX_WAIT_PRIVATE, seq, 0);
-            rt_pool_lock();
-        }
-        rt_pjob* j = rt_pq;
-        j->users++;
-        rt_pool_unlock();
-        if (__atomic_load_n(&w->heap.remote_free, __ATOMIC_RELAXED)) heap_drain_remote(&w->heap);
-        w->heap.tag = __atomic_add_fetch(&rt_par_tags, 1, __ATOMIC_RELAXED);
-        w->log = 0;
-        w->live = 0;
-        w->job = j;
-        rt_par_items(j);
-        while (w->heap.queued > 4) {
-            rt_chunk* qch = heap_take_queued(&w->heap);
-            if (!qch) break;
-            SYS(S_MUNMAP, qch, CHUNK, 0);
-        }
-        rt_pool_lock();
-        if (w->log) { w->log->next = j->logs; j->logs = w->log; }
-        j->live += w->live;
-        rt_par_unqueue(j);
-        j->users--;
-        bool fin = rt_par_last(j);
-        rt_pool_unlock();
-        w->job = 0;
-        w->log = 0;
-        if (fin) rt_par_post(j);
-    }
-}
-/* clone(2) of a thread on stack top running fn(arg); 0 on failure. */
-static bool rt_clone(void* top, void (*fn)(rt_wctx*), rt_wctx* arg) {
-    void** sp = (void**)top;
-    *--sp = (void*)arg;
-    *--sp = (void*)fn;
-    register long r10 __asm__("r10") = 0;
-    register long r8 __asm__("r8") = 0;
-    long r;
-    __asm__ volatile(
-        "syscall\n\t"
-        "test %%rax, %%rax\n\t"
-        "jnz 1f\n\t"
-        "xor %%ebp, %%ebp\n\t"
-        "pop %%rax\n\t"
-        "pop %%rdi\n\t"
-        "and $-16, %%rsp\n\t"
-        "call *%%rax\n\t"
-        "mov $60, %%eax\n\t"
-        "xor %%edi, %%edi\n\t"
-        "syscall\n\t"
-        "1:\n\t"
-        : "=a"(r)
-        : "0"(56L), "D"(0x50f00L), "S"(sp), "d"(0L), "r"(r10), "r"(r8)
-        : "rcx", "r11", "memory");
-    return r > 0;
-}
-#endif
 static int rt_ncpu(void) {
     uint64_t cpus[16] = {0};                                     /* sched_getaffinity */
     i64 nb = SYS(204, 0, sizeof cpus, cpus), n = 0;
     for (i64 i = 0; i < nb / 8; i++) n += __builtin_popcountll(cpus[i]);
     return n > 0 ? (int)n : 1;
-}
-#ifndef RT_CELLS
-static void rt_par_start(void) {
-    const char* e = getenv("LXL_PAR");
-    int ncpu = rt_ncpu();
-    int n = e && *e ? atoi(e) : (ncpu > 1 ? ncpu : 0);
-    if (n > 64) n = 64;
-    rt_npar = -1;
-    if (n <= 0) return;
-    lxllib_hash_key(0);                                          /* its key, before any worker reads it */
-    if (!class_size[0]) heap_init();
-    rt_par_hooks.malloc = rt_pmalloc;
-    rt_par_hooks.free = rt_pfree;
-    rt_par_hooks.stop = rt_wstop;
-    rt_par_hooks.trap = rt_wtrap;
-    rt_par_hooks.write = rt_wwrite;
-    rt_par_hooks.segv = rt_wsegv;
-    rt_pool_efd_open();
-    if (ncpu > 1) rt_pool_spins = true;
-    i64 m = sys6(S_MMAP, 0, (i64)((size_t)n * PAR_SLOT), 3, 0x4022, -1, 0);  /* MAP_PRIVATE|ANONYMOUS|NORESERVE */
-    if (m < 0 && m > -4096) return;
-    char* base = (char*)m;
-    for (int i = 0; i < n; i++) {
-        char* slot = base + (size_t)i * PAR_SLOT;
-        SYS(10, slot, 4096, 0);                                  /* mprotect PROT_NONE: the guard page */
-        rt_wctx* w = (rt_wctx*)(slot + PAR_SLOT - sizeof(rt_wctx));
-        memset(w, 0, sizeof *w);
-        w->id = i + 1;
-    }
-    rt_par_base = base;
-    __atomic_store_n(&rt_par_span, (size_t)n * PAR_SLOT, __ATOMIC_RELEASE);
-    unsigned long all = ~0UL, old = 0;
-    SYS4(S_RT_SIGPROCMASK, 2, &all, &old, 8);                    /* SIG_SETMASK: workers start with all blocked */
-    int k = 0;
-    for (; k < n; k++) {
-        char* slot = base + (size_t)k * PAR_SLOT;
-        rt_wctx* w = (rt_wctx*)(slot + PAR_SLOT - sizeof(rt_wctx));
-        char* top = (char*)(((uintptr_t)w - PAR_ALT - 64) & ~(uintptr_t)63);
-        if (!rt_clone(top, rt_par_worker, w)) break;
-    }
-    SYS4(S_RT_SIGPROCMASK, 2, &old, 0, 8);
-    rt_npar = k > 0 ? k : -1;
-}
-#endif
-
-void* lxllib_par_run(int64_t n, void* (*item)(void*, void*, int64_t), void* f, void* xs, const char* w) {
-#ifdef RT_CELLS
-    rt_nopark(w);
-    void** r = (void**)rt_alloc((size_t)n * sizeof(void*));
-    for (int64_t i = 0; i < n; i++) r[i] = item(f, xs, i);
-    return r;
-#else
-    rt_nopark(w);
-    void** r = (void**)rt_alloc((size_t)n * sizeof(void*));
-    if (!rt_npar) rt_par_start();
-    if (rt_npar < 0 || n == 1) {
-        for (int64_t i = 0; i < n; i++) r[i] = item(f, xs, i);
-        return r;
-    }
-    bool alone = !rt_rq_head && !rt_nio && !rt_nheap && !rt_njobs && !rt_cc_timed();
-    int64_t chunk = n / (8 * (int64_t)(rt_npar + 1));
-    if (chunk < 1) chunk = 1;
-    rt_pjob j;
-    memset(&j, 0, sizeof j);
-    j.done.t = rt_cur;
-    j.item = item; j.f = f; j.xs = xs; j.res = r; j.n = n; j.chunk = chunk;
-    /* The pool's allocation from the first map on (its workers' heaps), whatever helper calls are parked: keyed on
-       rt_njobs, a map that began while a task was in a blocking call left the workers on the main thread's heap. */
-    if (rt_npjobs == 0) {
-        rt_heap_slow = true;
-        rt_mheap.inline_ok = 0;
-    }
-    rt_npjobs++;
-    rt_njobs++;
-    rt_pool_lock();
-    if (rt_pq_tail) rt_pq_tail->qnext = &j; else rt_pq = &j;
-    rt_pq_tail = &j;
-    if (alone) j.users++;
-    __atomic_add_fetch(&rt_par_seq, 1, __ATOMIC_RELEASE);
-    rt_pool_unlock();
-    int64_t ranges = (n + chunk - 1) / chunk;
-    int maxw = (alone && rt_npar > 1) ? rt_npar - 1 : rt_npar;
-    SYS4(S_FUTEX, &rt_par_seq, K_FUTEX_WAKE_PRIVATE, ranges < maxw ? ranges : maxw, 0);
-    if (alone) {                                            /* nothing else to run: work too */
-        rt_par_items(&j);
-        rt_pool_lock();
-        rt_par_unqueue(&j);
-        j.users--;
-        if (rt_par_last(&j)) j.done.done = true;
-        rt_pool_unlock();
-    }
-    while (!__atomic_load_n(&j.done.done, __ATOMIC_ACQUIRE)) rt_park(false, w);
-    rt_njobs--;
-    rt_npjobs--;
-    if (rt_npjobs == 0) {
-        rt_heap_slow = false;
-        rt_mheap.inline_ok = !rt_check;
-    }
-    if (j.fail) {                                           /* a worker stopped: stop the program */
-        rt_flush();
-        write_all(2, j.msg, j.msgn);
-        rt_quit(j.fail);
-    }
-    if (rt_check) rt_live += j.live;
-    return r;
-#endif
-}
-void* lxllib_par_get(void* r, int64_t i) { return ((void**)r)[i]; }
-void lxllib_par_free(void* r) { rt_free(r); }
-int64_t lxllib_par_threads(void) {
-#ifdef RT_CELLS
-    return 1;
-#else
-    if (rt_npar > 0) return (int64_t)rt_npar;
-    if (rt_npar < 0) return 1;
-    const char* e = getenv("LXL_PAR");
-    int ncpu = rt_ncpu();
-    int n = e && *e ? atoi(e) : (ncpu > 1 ? ncpu : 0);
-    if (n > 64) n = 64;
-    return n > 0 ? (int64_t)n : 1;
-#endif
 }
 
 /* ------------------------------------------------------------ rcstat (exp/borrow: compiler/rcstat.lxl)

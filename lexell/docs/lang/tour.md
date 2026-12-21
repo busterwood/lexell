@@ -361,17 +361,16 @@ fn main() {
 // expect: xyz
 ```
 
-## Tasks and par.map
+## Tasks and Cells
 
 Tasks are cooperative coroutines on one thread, started on a `task.Scope` that
 returns only when they finish. A task takes a plain `fn` value and an owned
-argument. `par.map(&xs, f)` runs a closure over a slice on a thread pool; the
-closure must be pure: no I/O, no global state, no writes to what it captures.
+argument. To use multiple cores in a native Linux x86-64 process, see
+[Cells](cells.md): workers have private heaps and communicate over channels.
 SPEC 16; see also [idioms.md](idioms.md).
 
 ```lxl
 import "task"
-import "par"
 
 fn work(n: int): int { return n * n }
 
@@ -381,12 +380,9 @@ fn main() {
         let f2 = s.start(work, 4)
         return f1.wait().unwrap() + f2.wait().unwrap()
     })
-    let xs: []int = [1, 2, 3, 4]
-    let k = 3
-    let ys = par.map(&xs, fn(x: &int): int { return x * k })
-    println(r + ys[3])
+    println(r)
 }
-// expect: 37
+// expect: 25
 ```
 
 ## C interop

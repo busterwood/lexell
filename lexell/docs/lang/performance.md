@@ -162,8 +162,8 @@ The patterns are in [idioms.md](idioms.md); the reasons here are speed.
   an allocation (idiom 5).
 - **Consume, do not copy**: `for x in move(xs)` and a `match` that owns its
   fields (idiom 6).
-- **`par.map` for CPU-bound work** over a slice, with a pure closure, mapping
-  over chunks and merging on the caller (idiom 10, [concurrency.md](concurrency.md)).
+- **[Cells](cells.md) for CPU-bound work** on native Linux x86-64. Send
+  chunks over channels and merge partial results on the caller (idiom 10).
 - **Let the loop pass see the bound.** It hoists array headers and proves
   checks from the conditions and ranges it sees. `LXL_LOOPS=v` prints what it
   proved, and `LXL_NATIVE_IR` shows which checks a loop keeps.

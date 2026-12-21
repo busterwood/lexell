@@ -8,7 +8,8 @@ For a high-level introduction to LexDB's architecture, features, and performance
 
 - **Host:** AMD Ryzen 7 8745HS (8 cores, 16 threads), 46 GB RAM, Linux 7.2 (Arch).
 - **Reference:** PostgreSQL 18.6, sysbench 1.0.20, `pgbench` from PostgreSQL 18.6.
-- **Pinning & core budget:** Both servers are pinned to the same four physical cores (CPUs 0–3, SMT siblings idle), with clients on CPUs 4–7 and 12–15. PostgreSQL's parallel queries are capped at four processes — matching LexDB's four-core replica shape (one master process plus three read replicas) and `par.map` analytical worker pool.
+- **Historical measurements:** Analytical pool results below predate the migration to Worker Cells and do not measure the current implementation.
+- **Pinning & core budget:** Both servers are pinned to the same four physical cores (CPUs 0–3, SMT siblings idle), with clients on CPUs 4–7 and 12–15. PostgreSQL's parallel queries are capped at four processes — matching LexDB's four-core replica shape (one master process plus three read replicas) and legacy analytical worker pool.
 - **Durability:** Both servers run durable by default (PostgreSQL with `fsync` and `synchronous_commit` on; LexDB with synchronous WAL flushes and group commit).
 - **Clock stability & background isolation:** Every suite runs at a fixed CPU clock (`cpu-boost off`, 3.8 GHz) with `LXL_HASH_SEED=42` and `localsearch-3` masked so background indexers cannot steal CPU. One benchmark runs at a time under `~/tpch/.bench.lock`.
 
@@ -28,12 +29,12 @@ For a high-level introduction to LexDB's architecture, features, and performance
 
 | Area | LexDB | PostgreSQL 18 | Result |
 |---|---:|---:|---|
-| **TPC-H SF1** (22 queries, 4 cores via `par.map`) | **3,149 ms** *(4,696 ms CPU)* | 8,926 ms (4 proc) *(15,207 ms 1c CPU)* | **2.83× faster** than 4-proc PG (`0.48` geomean, 19/22 level or faster; `q1` **270 ms** — **3.19×**, `q6` **106 ms** — **1.95×**, `q9` **318 ms** — **2.39×**, `q13` **211 ms** — **3.81×**, `q18` **98 ms** — **30.6×**); **3.24× less total CPU** (`0.35` geomean) |
-| **ClickBench 1M** (43 queries, 105 cols, 4 cores via `par.map`) | **4,365 ms** *(6,529 ms CPU)* | 11,474 ms (4 proc) *(23,171 ms 1c CPU)* | **2.63× faster** than 4-proc PG (**43/43** faster, `0.47` geomean, no MVs); **3.55× less total CPU** (`0.27` geomean) |
+| **TPC-H SF1** (22 queries, 4 cores via legacy) | **3,149 ms** *(4,696 ms CPU)* | 8,926 ms (4 proc) *(15,207 ms 1c CPU)* | **2.83× faster** than 4-proc PG (`0.48` geomean, 19/22 level or faster; `q1` **270 ms** — **3.19×**, `q6` **106 ms** — **1.95×**, `q9` **318 ms** — **2.39×**, `q13` **211 ms** — **3.81×**, `q18` **98 ms** — **30.6×**); **3.24× less total CPU** (`0.35` geomean) |
+| **ClickBench 1M** (43 queries, 105 cols, 4 cores via legacy) | **4,365 ms** *(6,529 ms CPU)* | 11,474 ms (4 proc) *(23,171 ms 1c CPU)* | **2.63× faster** than 4-proc PG (**43/43** faster, `0.47` geomean, no MVs); **3.55× less total CPU** (`0.27` geomean) |
 | **ClickBench 1M + 8 MVs** (unmodified queries, 1 core) | **0.43–84.36 ms** *(21 rewritten)* | 22,261 ms (1 core) / 11,474 ms (4 proc) | 21 of 43 queries transparently rewritten (`0.022` rewritten / `0.103` all 43 geomean vs PG4); 1 / 100 live INSERT: **4.16 / 9.65 ms** |
 | **ClickBench 1M + 3 skipping indexes** | 212.2–2,819.1 ms | — | Regressed after `2ed41259` persistent skipping (`q19` 212.2 ms, `q22` 731.8 ms, `q20`/`q21`/`q23` 2,801–2,819 ms from leaf re-summarization when chunks skip) |
 | **Selective star-schema joins** (1M fact rows, 6 patterns, 1 core) | **1.63–90.35 ms** | 0.24–76.49 ms (1 core) / 0.24–49.64 ms (4 proc) | `J6` **1.63 ms** (**15.2×** PG4), `J5` **46.65 ms** (**1.77×** PG1); `J1`/`J2`/`J4` at `49.4–83.0 ms` under `2ed41259` |
-| **35 Analytic Queries** (1M rows, 4 cores via `par.map`) | **`0.36×` CPU / `0.61×` wall** | 1 core / 4 proc | **2.76× less total CPU** than 1-core PG (**35/35** ahead of PG1 on wall, `0.37` geomean); **1.64× faster** geomean wall than 4-proc PG (**31/35** level or ahead; summed 3,401 vs 4,858 ms) |
+| **35 Analytic Queries** (1M rows, 4 cores via legacy) | **`0.36×` CPU / `0.61×` wall** | 1 core / 4 proc | **2.76× less total CPU** than 1-core PG (**35/35** ahead of PG1 on wall, `0.37` geomean); **1.64× faster** geomean wall than 4-proc PG (**31/35** level or ahead; summed 3,401 vs 4,858 ms) |
 | **Materialized view maintenance** (1M rows, 1 row) | **0.47–0.83 ms** (`FAST`) | 61–418 ms (`REFRESH`) | **73–884× faster** incremental updates; sketch MV build **200 vs 428 ms**; hot-key `realtime` **21,885 commits/s** |
 | **Durable OLTP updates** (1–32 clients) | up to **65.2k/s** (`pgbench`) / **56.6k/s** (`sysbench`) | 23.4k/s / 23.0k/s | **2.69–2.79×** (`pgbench`); **2.46–3.25×** (`sysbench` non-index); **1.51–2.81×** (`sysbench` indexed) |
 | **Point selects (3 read replicas, 32 clients)** | **470–472k/s** (`pgbench`) / **424.7k/s** (`sysbench`) | 325.1k/s / 334.1k/s (4 cores) | **1.45×** (`pgbench`, half the CPU/op); **1.27×** (`sysbench`, 41% less CPU); replica lag **0.18–0.19 ms** p50 / **1.13–1.84 ms** p99 |
@@ -48,7 +49,7 @@ PostgreSQL is ahead on single-process multi-thread reads (before adding replicas
 
 ## TPC-H derived (SF1)
 
-22 queries, SF1, warm, median of 5, at a fixed clock with boost off (`LXL_HASH_SEED=42`), both servers pinned to the same four physical cores (CPUs 0–3; LexDB parallelizes large columnar scans, probes, and aggregations across the 4-core `par.map` pool, while PostgreSQL runs with up to 4 parallel processes). Wall time is compared strictly **4 cores vs 4 cores**; total server CPU time (summed across all LexDB threads) is compared against single-core PostgreSQL's CPU time. Every result is checked against PostgreSQL's (22/22 exact match):
+22 queries, SF1, warm, median of 5, at a fixed clock with boost off (`LXL_HASH_SEED=42`), both servers pinned to the same four physical cores (CPUs 0–3; LexDB parallelizes large columnar scans, probes, and aggregations across the 4-core legacy pool, while PostgreSQL runs with up to 4 parallel processes). Wall time is compared strictly **4 cores vs 4 cores**; total server CPU time (summed across all LexDB threads) is compared against single-core PostgreSQL's CPU time. Every result is checked against PostgreSQL's (22/22 exact match):
 
 | | LexDB (4 cores) | PostgreSQL (4 processes) | Ratio (LexDB / PG) |
 |---|---:|---:|---:|
@@ -507,7 +508,7 @@ The tables above measure **warm** operation (both buffer pools and Linux OS page
 | Cold suite (OS cache flushed per trial) | LexDB (warm → cold) | PostgreSQL 18 (warm → cold) | Cold ratio (LexDB / PG) | Notes |
 |---|---:|---:|---:|---|
 | **TPC-H SF1** (22 queries, 4c vs 4p) | `3.15 s` → **13.53 s** *(4.30×)* | `9.23 s` → 39.86 s *(4.32×)* | **0.34×** (**2.95× faster**) | Compact single-file `data.lxdb` + parallel 1–2 MiB slab `io_uring` read-ahead + lazy `cdir`: `q22` **125.7 ms**, `q2` **133.5 ms**, `q17` **157.1 ms**, `q13` **298.7 ms**, `q20` **362.5 ms**, `q18` **469.5 ms** |
-| **ClickBench 1M** (43 queries, 4c vs 4p) | `4.36 s` → **19.83 s** *(4.54×)* | `11.40 s` → 21.83 s *(1.91×)* | **0.91×** (**1.10× faster**) | `runAcross` 1–2 MiB slab `io_uring` read-ahead + `par.map` `decodeChunks` + lazy `cdir` (`q0` **334.3 ms**, `q19` **361.6 ms**, `q28` **487.5 ms**, `q32` **514.5 ms**) |
+| **ClickBench 1M** (43 queries, 4c vs 4p) | `4.36 s` → **19.83 s** *(4.54×)* | `11.40 s` → 21.83 s *(1.91×)* | **0.91×** (**1.10× faster**) | `runAcross` 1–2 MiB slab `io_uring` read-ahead + legacy `decodeChunks` + lazy `cdir` (`q0` **334.3 ms**, `q19` **361.6 ms**, `q28` **487.5 ms**, `q32` **514.5 ms**) |
 | **ClickBench + 3 skipping indexes** (`q19`–`q23`, 4c) | `361.6–575.0 ms` *(no index, cold)* → `284.8–1,635.5 ms` | — | — | Cold first query with persisted `2ed41259` summaries: `q19` **284.77 ms** (faster than 361.6 ms unindexed), `q20`/`q21`/`q23` **1,598–1,635 ms**, `q22` **1,184 ms** |
 | **Social Graph 11q** (`G1`–`G11`, 1c) | `451.2 ms` → **841.7 ms** *(1.87×)* | `5,661 ms` → 8,151 ms *(1.44×)* | **0.10×** (**9.68× faster**) | `G1` **3.17 ms**, `G2` **4.86 ms**, `G10` **21.81 ms**, `G11` **63.67 ms**, `G8` **176.57 ms**, `G9` **247.58 ms** |
 | **JSONBench 1M / 10M** (5 queries, 1c vs 4p) | `0.84 s` → **3.20 s** / `9.33 s` → **32.69 s** | `1.98 s` → 21.21 s / `16.36 s` → 179.02 s | **0.15× / 0.18×** (**6.62× / 5.48× faster**, **5/5** both) | Q2 reads its index alone: **0.22 vs 6.24 s** (1M), **2.68 vs 65.72 s** (10M); a compressed table **2.23 s / 24.10 s** ([JSON](#json)) |

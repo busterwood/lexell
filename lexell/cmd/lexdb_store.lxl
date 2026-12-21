@@ -16,7 +16,9 @@
 // next checkpoint writes it to a new page (copy on write): its old page is
 // freed once that checkpoint's meta page is durable.
 import "task"
-import "par"
+import "cell"
+import "./lexdb_workers"
+import "./lexdb_worker_ops"
 import "hash"
 import "binary"
 import "collections"
@@ -1585,7 +1587,7 @@ fn (db: mut &Db) ensureLeafDir(s: int, v: int) {
     }
 }
 
-// Installs a node already verified and decoded (outside st.sh.with, e.g. via par.map).
+// Installs a node already verified and decoded (outside st.sh.with, e.g. via Worker Cells).
 fn (db: mut &Db) installDecoded(r: LoadReq, dec: lexdb_page.DecodedPage) {
     let s = r.slot
     if !db.meta[s].used || db.meta[s].gen != r.gen || db.meta[s].loaded || db.meta[s].disk != r.page {
@@ -1634,7 +1636,7 @@ fn (st: &Store) load(slot: int): Result[Unit, lexdb_base.DbErr] {
 // write a tree's leaves in key order, so a run is most of a parent's children.
 // A scan's first read is AHEAD_MIN pages, each next one twice its last, up to
 // AHEAD_MAX (2 MiB): a short scan reads little ahead, a long one reads at the
-// NVMe's parallel speed and decodes pages across cores via par.map.
+// NVMe's parallel speed and decodes pages across cores via Worker Cells.
 const AHEAD_MIN = 8
 const AHEAD_MAX = 512
 const AHEAD_CHUNK = 256         // up to 1 MiB per concurrent io_uring pread (covers full ~150-212 page leaf runs in 1 call)
@@ -1759,191 +1761,150 @@ fn checkChunkHeaders(c: mut &DecodeChunk): Result[Unit, lexdb_base.DbErr] {
     return Ok(Unit{})
 }
 
-type DecodeRes = record { ok: bool; err: lexdb_base.DbErr; pages: []lexdb_page.DecodedPage }
-
-fn emptyDecodeRes(): DecodeRes {
-    return DecodeRes{ok: true, err: lexdb_base.err("", ""), pages: []}
-}
-
-fn decodeChunkRes(c: &DecodeChunk): DecodeRes {
-    var out: []lexdb_page.DecodedPage = withCapacity(c.n)
-    for j in 0..c.n {
-        let off = j * PAGE
-        match lexdb_page.decodeChecked(&c.raw[off..off + PAGE], c.page0 + j, c.pts[j]) {
-            Ok(nd) { append(mut &out, nd) }
-            Err(e) { return DecodeRes{ok: false, err: e, pages: []} }
-        }
-    }
-    return DecodeRes{ok: true, err: lexdb_base.err("", ""), pages: out}
-}
-
-type DecodeSpan = value record { a: int; b: int }
-
-fn decodeSpanRes(c: &DecodeChunk, sp: &DecodeSpan): DecodeRes {
-    var ns: []lexdb_page.DecodedPage = withCapacity(sp.b - sp.a)
-    for j in sp.a..sp.b {
-        let off = j * PAGE
-        match lexdb_page.decodeChecked(&c.raw[off..off + PAGE], c.page0 + j, c.pts[j]) {
-            Ok(nd) { append(mut &ns, nd) }
-            Err(e) { return DecodeRes{ok: false, err: e, pages: []} }
-        }
-    }
-    return DecodeRes{ok: true, err: lexdb_base.err("", ""), pages: ns}
-}
-
-// Checks headers (CRC32C) and decodes chunks of contiguous pages, fanning out
-// across CPU cores via par.map when worthwhile; then unpacks the compressed
-// leaves (T_ZLEAF, 9.152) here, on this thread: zstd is not a kernel's.
-fn decodeChunks(chunks: mut &[]DecodeChunk, totalPages: int): Result[[]lexdb_page.DecodedPage, lexdb_base.DbErr] {
-    var all = try decodeChunksPar(chunks, totalPages)
-    var zi: []int = []          // the compressed ones: their places in all, and their pages
-    var zp: []int = []
-    var at = 0
-    for c in chunks {
-        for j in 0..c.n {
-            if at < len(all) && len(all[at].zraw) > 0 {
-                append(mut &zi, at)
-                append(mut &zp, c.page0 + j)
-            }
-            at += 1
-        }
-    }
-    if len(zi) < ZIP_BATCH_MIN {
-        for k in 0..len(zi) { all[zi[k]] = try lexdb_page.finishDecoded(replace(mut &all[zi[k]], lexdb_page.emptyDecoded()), zp[k]) }
-        return Ok(all)
-    }
-    try unzipPages(mut &all, &zi, &zp)
-    return Ok(all)
-}
-
-// Compressed leaves read together (9.152): their frames in batches, each
-// unpacked by one zstd call on a helper thread (lexdb_zip.unpackBatch: zstd
-// is not a kernel's), the batches at once; then the column leaves decoded
-// across the cores (par.map). Fewer than ZIP_BATCH_MIN: one by one, here.
-const ZIP_BATCH_MIN = 8
-const ZIP_BATCHES = 4
-
-type ZipAt = value record { batch: int; at: int; k: int }
+type WorkerJob = lexdb_worker_ops.Job
+type WorkerReply = lexdb_worker_ops.Reply
 
 fn hasIntIn(xs: &[]int, x: int): bool {
     for y in xs { if y == x { return true } }
     return false
 }
 
-fn unzipPages(all: mut &[]lexdb_page.DecodedPage, zi: &[]int, zp: &[]int): Result[Unit, lexdb_base.DbErr] {
-    let n = len(zi)
-    let nb = min(ZIP_BATCHES, (n + ZIP_BATCH_MIN - 1) / ZIP_BATCH_MIN)
-    let per = (n + nb - 1) / nb
-    var batches: []lexdb_zip.Batch = []
-    var where: []ZipAt = withCapacity(n)
-    // the pages by their dictionary (one batch, one dictionary: 9.153), in their order within it
-    var dicts: []int = withCapacity(n)
-    for k0 in 0..n { append(mut &dicts, lexdb_page.zipFrameDict(&all[zi[k0]])) }
-    var order: []int = []
-    var seenD: []int = []
-    for d in dicts { if !hasIntIn(&seenD, d) { append(mut &seenD, d) } }
-    for d in seenD { for k0 in 0..n { if dicts[k0] == d { append(mut &order, k0) } } }
-    var o = 0
-    while o < n {
-        var src: []byte = []
-        var total = 0
-        let bi = len(batches)
-        let d = dicts[order[o]]
-        var cnt = 0
-        while o < n && cnt < per && dicts[order[o]] == d {
-            let k = order[o]
-            let got = lexdb_page.appendZipFrame(&all[zi[k]], mut &src)
-            if got < 0 { return Err(lexdb_base.corrupt(&("page " + zp[k].toStr() + ": a compressed leaf's frame"))) }
-            append(mut &where, ZipAt{batch: bi, at: total, k: k})
-            total += got
-            o += 1
-            cnt += 1
-        }
-        append(mut &batches, lexdb_zip.Batch{src: src, total: total, dict: d, dctx: lexdb_zip.newDCtx(), out: array(total, byte(0))})
+// Check headers first, as before. Flatten chunk boundaries into ordered
+// spans; each Cell does both zstd and column decoding. Keep the caller's
+// flat buffers for recycleFlat. Small and simulated reads stay inline.
+// The caller's thread also decodes the first span, so four cores give four
+// decoders (Cell 0 plus up to three Worker Cells).
+fn decodeChunks(chunks: mut &[]DecodeChunk, totalPages: int, f: &lexdb_disk.File): Result[[]lexdb_page.DecodedPage, lexdb_base.DbErr] {
+    var zipped = 0
+    for i in 0..len(chunks) {
+        try checkChunkHeaders(mut &chunks[i])
+        for pt in &chunks[i].pts { if pt == lexdb_page.T_ZLEAF { zipped += 1 } }
     }
-    var ctxs: []ptr = []
-    for b in batches { append(mut &ctxs, b.dctx) }
-    var outs: []lexdb_zip.Unpacked = []
-    var res: Result[Unit, lexdb_base.DbErr] = Ok(Unit{})
-    task.scope(fn(sc: mut &task.Scope) {
-        var fs: []task.Future[lexdb_zip.Unpacked] = []
-        while len(batches) > 0 { append(mut &fs, sc.start(lexdb_zip.unpackBatch, pop(mut &batches))) }
-        match task.all(fs) {
-            Ok(rs) { outs = rs }
-            Err(_) { res = Err(lexdb_base.err(lexdb_base.S_INTERNAL, "load: an unpack was cancelled")) }
+    var nw = 0
+    if totalPages >= 64 || (len(chunks) == 1 && totalPages >= 16) || zipped >= 8 {
+        match f {
+            lexdb_disk.File.Real(_, _) { nw = lexdb_workers.width(max(2, totalPages / 8)) }
+            lexdb_disk.File.Sim(_, _) {}
+            lexdb_disk.File.LexRing(_, _) {}
         }
-    })
-    for c in ctxs { lexdb_zip.freeDCtx(c) }
-    try res
-    // (started from the end: pop above)
-    var pays: [][]byte = []
-    for i in 0..len(outs) {
-        let u = len(outs) - 1 - i
-        if !outs[u].ok { return Err(lexdb_base.corrupt(&("pages " + zp[0].toStr() + "...: a compressed leaf's frame (or its dictionary is not known)"))) }
-        append(mut &pays, replace(mut &outs[u].out, []))
     }
-    let src: &[]lexdb_page.DecodedPage = all
-    let paysV: &[][]byte = &pays
-    let decs = par.map(&where, fn(w: &ZipAt): DecodeRes {
-        match lexdb_page.decodeUnzipped(&src[zi[w.k]], &paysV[w.batch], w.at, zp[w.k]) {
-            Ok(d) { return DecodeRes{ok: true, err: lexdb_base.err("", ""), pages: [d]} }
-            Err(e) { return DecodeRes{ok: false, err: e, pages: []} }
-        }
-    })
-    for j in 0..len(decs) {
-        if !decs[j].ok { return Err(decs[j].err.clone()) }
-    }
-    var decs2 = decs
-    for j in 0..len(decs2) { all[zi[where[j].k]] = replace(mut &decs2[j].pages[0], lexdb_page.emptyDecoded()) }
-    return Ok(Unit{})
-}
-
-fn decodeChunksPar(chunks: mut &[]DecodeChunk, totalPages: int): Result[[]lexdb_page.DecodedPage, lexdb_base.DbErr] {
-    for i in 0..len(chunks) { try checkChunkHeaders(mut &chunks[i]) }
-    var all: []lexdb_page.DecodedPage = withCapacity(totalPages)
-    if len(chunks) > 1 && totalPages >= 64 && par.threads() > 1 {
-        let cview: &[]DecodeChunk = chunks
-        var res = par.map(cview, fn(c: &DecodeChunk): DecodeRes {
-            return decodeChunkRes(c)
-        })
-        for i in 0..len(res) {
-            if !res[i].ok { return Err(res[i].err.clone()) }
-            for j in 0..len(res[i].pages) {
-                append(mut &all, replace(mut &res[i].pages[j], lexdb_page.emptyDecoded()))
+    if nw == 0 {
+        var all: []lexdb_page.DecodedPage = withCapacity(totalPages)
+        for c in chunks {
+            for j in 0..c.n {
+                let off = j * lexdb_page.PAGE
+                let d = try lexdb_page.decodeChecked(&c.raw[off..off + lexdb_page.PAGE], c.page0 + j, c.pts[j])
+                append(mut &all, try lexdb_page.finishDecoded(d, c.page0 + j))
             }
         }
         return Ok(all)
     }
-    if len(chunks) == 1 && totalPages >= 16 && par.threads() > 1 {
-        let nth = par.threads()
-        let parts = min(nth * 2, totalPages / 8)
-        if parts > 1 {
-            var spans: []DecodeSpan = withCapacity(parts)
-            let step = (totalPages + parts - 1) / parts
-            var s0 = 0
-            while s0 < totalPages {
-                let s1 = min(s0 + step, totalPages)
-                append(mut &spans, DecodeSpan{a: s0, b: s1})
-                s0 = s1
-            }
-            let c0: &DecodeChunk = &chunks[0]
-            var res = par.map(&spans, fn(sp: &DecodeSpan): DecodeRes {
-                return decodeSpanRes(c0, sp)
-            })
-            for i in 0..len(res) {
-                if !res[i].ok { return Err(res[i].err.clone()) }
-                for j in 0..len(res[i].pages) {
-                    append(mut &all, replace(mut &res[i].pages[j], lexdb_page.emptyDecoded()))
-                }
-            }
-            return Ok(all)
+    let parts = min(nw + 1, totalPages)
+    let step = (totalPages + parts - 1) / parts
+    let mainN = min(step, totalPages)
+    let wstep = if totalPages > mainN { (totalPages - mainN + nw - 1) / nw } else { 0 }
+    var mainPages: []lexdb_page.DecodedPage = withCapacity(mainN)
+    var partSlab: []cell.ArenaStr = []
+    var partMeta: [][]int = []
+    var partDs: [][]lexdb_zip.Dictionary = []
+    var partAt: []int = []
+    // Slabs are held in reverse job order: pop() in startSpans gives job 0
+    // its slab first.
+    for i in 0..nw {
+        let k = nw - 1 - i
+        let lo = mainN + k * wstep
+        let hi = if wstep > 0 { min(totalPages, lo + wstep) } else { mainN }
+        let cnt = if hi > lo { hi - lo } else { 1 }
+        match cell.arenaStrAlloc(cnt * lexdb_page.PAGE) {
+            Ok(sl) { append(mut &partSlab, sl) }
+            Err(e) { return Err(lexdb_base.err(lexdb_base.S_INTERNAL, &e.toStr())) }
         }
     }
-    for i in 0..len(chunks) {
-        var r = decodeChunkRes(&chunks[i])
-        if !r.ok { return Err(r.err.clone()) }
-        for j in 0..len(r.pages) {
-            append(mut &all, replace(mut &r.pages[j], lexdb_page.emptyDecoded()))
+    for k in 0..nw {
+        append(mut &partMeta, withCapacity(0))
+        var ds0: []lexdb_zip.Dictionary = []
+        append(mut &partDs, ds0)
+        append(mut &partAt, 0)
+    }
+    var pi = 0
+    for c in chunks {
+        for j in 0..c.n {
+            let rawOff = j * lexdb_page.PAGE
+            let pt = c.pts[j]
+            if pi >= mainN && wstep > 0 {
+                let k = (pi - mainN) / wstep
+                if k < nw {
+                    let at = partAt[k]
+                    let raw = &c.raw[rawOff..rawOff + lexdb_page.PAGE]
+                    partSlab[nw - 1 - k].copyAt(at, raw)
+                    append(mut &partMeta[k], at)
+                    append(mut &partMeta[k], c.page0 + j)
+                    append(mut &partMeta[k], pt)
+                    if pt == lexdb_page.T_ZLEAF {
+                        let z = binary.readU16LE(raw, 26)
+                        if z > 0 && z <= lexdb_rows.ZROOM {
+                            lexdb_zip.includeDict(mut &partDs[k], lexdb_zip.frameDict(&raw[28..28 + z], z))
+                        }
+                    }
+                    partAt[k] = at + lexdb_page.PAGE
+                }
+            }
+            pi += 1
+        }
+    }
+    var batch: []WorkerJob = withCapacity(nw)
+    for k in 0..nw {
+        let meta = replace(mut &partMeta[k], [])
+        let ds = replace(mut &partDs[k], [])
+        append(mut &batch, WorkerJob.Decode{meta: meta, ds: ds})
+    }
+    // partSlab is held in reverse job order (its last element is job 0's slab).
+    var pending: Option[lexdb_workers.Pending] = None
+    if len(batch) > 0 {
+        match lexdb_workers.startSpans(batch, replace(mut &partSlab, [])) {
+            Ok(p) { pending = Some(p) }
+            Err(e) { return Err(e) }
+        }
+    }
+    var mainErr: Option[lexdb_base.DbErr] = None
+    if mainN > 0 {
+        var pi2 = 0
+        for c in chunks {
+            for j in 0..c.n {
+                if pi2 < mainN {
+                    let off = j * lexdb_page.PAGE
+                    match lexdb_page.decodeChecked(&c.raw[off..off + lexdb_page.PAGE], c.page0 + j, c.pts[j]) {
+                        Ok(d) {
+                            match lexdb_page.finishDecoded(d, c.page0 + j) {
+                                Ok(dd) { append(mut &mainPages, dd) }
+                                Err(e) { if mainErr.isNone() { mainErr = Some(e) } }
+                            }
+                        }
+                        Err(e) { if mainErr.isNone() { mainErr = Some(e) } }
+                    }
+                }
+                pi2 += 1
+            }
+        }
+    }
+    var replies: []WorkerReply = []
+    if pending.isSome() {
+        match lexdb_workers.finish(pending.unwrap()) {
+            Ok(rs) { replies = rs }
+            Err(e) { if mainErr.isNone() { mainErr = Some(e) } }
+        }
+    }
+    if mainErr.isSome() { return Err(mainErr.unwrap()) }
+    var all: []lexdb_page.DecodedPage = withCapacity(totalPages)
+    for p in mainPages { append(mut &all, p) }
+    for i in 0..len(replies) {
+        match replace(mut &replies[i], WorkerReply.Dirs([])) {
+            WorkerReply.Pages(ps) {
+                var span = ps
+                for k in 0..len(span) { append(mut &all, replace(mut &span[k], lexdb_page.emptyDecoded())) }
+            }
+            WorkerReply.Error(e) { return Err(e) }
+            else { panic("unexpected worker reply") }
         }
     }
     return Ok(all)
@@ -1951,7 +1912,7 @@ fn decodeChunksPar(chunks: mut &[]DecodeChunk, totalPages: int): Result[[]lexdb_
 
 // Loads slot need, and the run read ahead with it (runAt) when there is
 // one: large runs issue concurrent 256 KiB reads, check & decode in parallel
-// via par.map outside st.sh.with, and install together with one eviction check.
+// via Worker Cells outside st.sh.with, and install together with one eviction check.
 fn (st: &Store) loadAhead(need: int, run: &[]LoadReq): Result[Unit, lexdb_base.DbErr] {
     let n = len(run)
     if n <= 1 || run[0].slot != need { return st.load(need) }
@@ -1995,7 +1956,7 @@ fn (st: &Store) loadAhead(need: int, run: &[]LoadReq): Result[Unit, lexdb_base.D
             ci += 1
         }
     }
-    var nodes = try decodeChunks(mut &chunks, n)
+    var nodes = try decodeChunks(mut &chunks, n, &f)
     for i in 0..len(chunks) { lexdb_disk.recycleFlat(replace(mut &chunks[i].raw, [])) }
     st.sh.with(fn(db: mut &Db) {
         for j in 0..n {
@@ -2095,7 +2056,7 @@ fn (st: &Store) loadMany(slots: &[]int): Result[Unit, lexdb_base.DbErr] {
             ci += 1
         }
         let total = end - at
-        var nodes = try decodeChunks(mut &chunks, total)
+        var nodes = try decodeChunks(mut &chunks, total, &f)
         for ci2 in 0..len(chunks) { lexdb_disk.recycleFlat(replace(mut &chunks[ci2].raw, [])) }
         st.sh.with(fn(db: mut &Db) {
             for j in 0..total {
@@ -4645,7 +4606,7 @@ pub fn (st: &Store) sampleTree(
 
             var decs: []lexdb_page.DecodedPage = []
             if len(chunks) > 0 {
-                decs = try decodeChunks(mut &chunks, len(chunks))
+                decs = try decodeChunks(mut &chunks, len(chunks), &f)
             }
 
             var bKeys: []str = []
@@ -5759,23 +5720,8 @@ const LEAF_BATCH = 256
 
 type CdirJob = record { slot: int; gen: int; cols: str; cnt: int }
 
-type CdirSpan = value record { a: int; b: int }
-
-fn parseCdirSpan(jobs: &[]CdirJob, sp: &CdirSpan): [][]int {
-    var out: [][]int = withCapacity(sp.b - sp.a)
-    for i in sp.a..sp.b {
-        let j = &jobs[i]
-        let d = match lexdb_cols.parse(&j.cols, j.cnt) {
-            Some(x) { x }
-            None { panic("a column leaf's columns") }
-        }
-        append(mut &out, d)
-    }
-    return out
-}
-
 // Collects up to most loaded live T_CLEAF leaves starting at the current parent stack
-// whose cdir has not been parsed yet, for parallel par.map warmup on warm scans.
+// whose cdir has not been parsed yet, for warm scans to parse across Worker Cells.
 fn (db: &Db) collectUnparsedDirs(pslot: &[]int, pidx: &[]int, most: int): []CdirJob {
     var out: []CdirJob = []
     let depth = len(pslot)
@@ -5825,30 +5771,34 @@ fn (db: &Db) collectUnparsedDirs(pslot: &[]int, pidx: &[]int, most: int): []Cdir
     return out
 }
 
-// Parses a batch of warm T_CLEAF column directories in parallel across cores via par.map
-// and installs them into the live node pool.
-fn (st: &Store) warmDirs(jobs: &[]CdirJob) {
+// Ordered spans keep the slot/generation check on Cell 0.
+fn (st: &Store) warmDirs(jobs: &[]CdirJob): Result[Unit, lexdb_base.DbErr] {
     let n = len(jobs)
-    if n == 0 { return }
     var dirs: [][]int = withCapacity(n)
-    if n >= 16 && par.threads() > 1 {
-        let parts = min(par.threads() * 2, n / 8)
-        if parts > 1 {
-            var spans: []CdirSpan = withCapacity(parts)
-            let step = (n + parts - 1) / parts
-            var s0 = 0
-            while s0 < n {
-                let s1 = min(s0 + step, n)
-                append(mut &spans, CdirSpan{a: s0, b: s1})
-                s0 = s1
+    var nw = 0
+    if n >= 16 {
+        st.sh.with(fn(db: mut &Db) { if db.fs.isReal() { nw = lexdb_workers.width(n / 8) } })
+    }
+    if nw > 0 {
+        let step = (n + nw - 1) / nw
+        var batch: []WorkerJob = []
+        var at = 0
+        while at < n {
+            var items: []lexdb_worker_ops.Dir = []
+            for i in at..min(at + step, n) {
+                append(mut &items, lexdb_worker_ops.Dir{cols: jobs[i].cols.clone(), cnt: jobs[i].cnt})
             }
-            var res = par.map(&spans, fn(sp: &CdirSpan): [][]int {
-                return parseCdirSpan(jobs, sp)
-            })
-            for i in 0..len(res) {
-                for j in 0..len(res[i]) {
-                    append(mut &dirs, replace(mut &res[i][j], []))
+            append(mut &batch, WorkerJob.Dirs(items))
+            at += step
+        }
+        var replies = try lexdb_workers.run(batch)
+        for i in 0..len(replies) {
+            match replace(mut &replies[i], WorkerReply.Dirs([])) {
+                WorkerReply.Dirs(ds) {
+                    var span = ds
+                    for k in 0..len(span) { append(mut &dirs, replace(mut &span[k], [])) }
                 }
+            else { panic("unexpected worker reply") }
             }
         }
     }
@@ -5874,6 +5824,7 @@ fn (st: &Store) warmDirs(jobs: &[]CdirJob) {
             }
         }
     })
+    return Ok(Unit{})
 }
 
 pub fn (st: &Store) scanLeaves(t: mut &Txn, tree: int, from: &str, to: str,
@@ -5889,7 +5840,7 @@ pub fn (st: &Store) scanLeavesRaw(t: mut &Txn, tree: int, from: &str, to: str,
 }
 
 // Like scanLeavesRaw during cold disk scans (didLoad == true -> zero cdir parsing on load!),
-// while on warm in-cache scans (!didLoad) it warms missing cdirs in parallel via par.map
+// while on warm in-cache scans (!didLoad) it warms missing cdirs in parallel via Worker Cells
 // so subsequent warm queries get full packed-column speed with zero warm regression!
 pub fn (st: &Store) scanLeavesWarmRaw(t: mut &Txn, tree: int, from: &str, to: str,
                                       f: &fn(&lexdb_rows.LeafView, int, int): bool): Result[Unit, lexdb_base.DbErr] {
@@ -6128,7 +6079,7 @@ fn (st: &Store) scanLeavesIn(t: mut &Txn, tree: int, from: &str, to: str, dirMod
         })
         if len(bad) > 0 { return Err(bad[0].clone()) }
         if len(warmJobs) > 0 {
-            st.warmDirs(&warmJobs)
+            try st.warmDirs(&warmJobs)
             if hasUpper {
                 if noting { t.noteRead(tree, &cursor, &upper, rseq) }
                 cursor = upper
@@ -8451,6 +8402,10 @@ fn (st: &Store) commitLive(t: mut &Txn, durable: bool): Result[Unit, lexdb_base.
             continue
         }
         if len(dropNeeds) > 0 {
+            // Sweep only once per pass: a second sweep can evict another
+            // drop's path before the next descent marks it again. On error,
+            // retry individually to identify which trees to skip.
+            if len(dropNeeds) > 1 && st.loadMany(&dropNeeds).isOk() { continue }
             // Loading a dropped tree's leftmost path is an optimization to learn
             // its height up front; if a leaf body is corrupt, skip loading it so
             // DROP TABLE still succeeds and walkDropped frees the tree via checkHeader.
@@ -9811,8 +9766,6 @@ pub fn (st: &Store) checkpoint(): Result[Unit, lexdb_base.DbErr] {
     })
     if len(bad) > 0 { return Err(bad[0].clone()) }
     var zcache: FastMap[int, ZipMemo] = newFastMap()
-    var cctxPool: []ptr = []
-    var dctxPool: []ptr = []
     var tries = 0
     var done = false
     while !done && tries < CUT_TRIES {
@@ -9828,7 +9781,6 @@ pub fn (st: &Store) checkpoint(): Result[Unit, lexdb_base.DbErr] {
             db.lateRelease = false
         })
         if len(bad) > 0 {
-            freeZipPools(mut &cctxPool, mut &dctxPool)
             return Err(bad[0].clone())
         }
         // its leaves, encoded a chunk at a time
@@ -9877,11 +9829,12 @@ pub fn (st: &Store) checkpoint(): Result[Unit, lexdb_base.DbErr] {
             if lost { break }
             var encs: []LeafEnc = []
             if len(jobs) > 0 {
-                var zipOk = true
-                encs = encodeChunk(&jobs, &c.specs, c.colsOn, c.check, realFs, mut &cctxPool, mut &dctxPool, mut &zipOk)
-                if !zipOk {
-                    lost = true
-                    break
+                match encodeChunk(&jobs, &c.specs, c.colsOn, c.check, realFs) {
+                    Ok(es) { encs = es }
+                    Err(e) {
+                        st.sh.with(fn(db: mut &Db) { db.endSnapIn(c.snap) })
+                        return Err(e)
+                    }
                 }
             }
             st.sh.with(fn(db: mut &Db) {
@@ -9972,7 +9925,6 @@ pub fn (st: &Store) checkpoint(): Result[Unit, lexdb_base.DbErr] {
                 done = true
             })
             if len(bad) > 0 {
-                freeZipPools(mut &cctxPool, mut &dctxPool)
                 return Err(bad[0].clone())
             }
         }
@@ -9984,7 +9936,6 @@ pub fn (st: &Store) checkpoint(): Result[Unit, lexdb_base.DbErr] {
             st.sh.with(fn(db: mut &Db) { db.cutRetries += 1 })
         }
     }
-    freeZipPools(mut &cctxPool, mut &dctxPool)
     if !done {
         // whole, under one with
         st.sh.with(fn(db: mut &Db) {
@@ -10133,8 +10084,7 @@ fn (db: mut &Db) takeCut(): CkCut {
     var c = db.cutHead(id)
     c.colsOn = db.colsOn()
     c.check = lexdb_cols.checking()
-    // Columnar encoding runs on par.map and zstd compression runs asynchronously
-    // on helper threads, so a chunk of db.cutChunk (default CUT_CHUNK = 64;
+    // Cells encode and compress in one pass. A chunk of db.cutChunk (default CUT_CHUNK = 64;
     // tests may call setCutChunk(st, 1)) keeps the event loop free while giving
     // parallel workers enough leaves per batch.
     c.chunk = max(db.cutChunk, 1)
@@ -10389,11 +10339,6 @@ fn refitAll(st: &Store, trees: &[]int, keys: &[]str, zcache: mut &FastMap[int, Z
     }
 }
 
-fn freeZipPools(cctxPool: mut &[]ptr, dctxPool: mut &[]ptr) {
-    while len(cctxPool) > 0 { lexdb_zip.freeCCtx(pop(cctxPool)) }
-    while len(dctxPool) > 0 { lexdb_zip.freeDCtx(pop(dctxPool)) }
-}
-
 type CachedLeaf = record { ci: int; body: str; zb: str; n: int }
 
 // A leaf to encode (encodeChunk): its version at the cut, and the index of
@@ -10408,48 +10353,6 @@ type LeafJob = record { node: lexdb_page.Node; spec: int }
 // zb: a compressed leaf's page body (9.152), written instead of body.
 type LeafEnc = record { body: str; kind: int; conv: bool; packed: Option[lexdb_page.Node]; zb: str }
 
-// Stage 1 output of encodeLeafCol (pure Lexell, par.map-safe): when needZip is
-// true, pay holds colPayload(body) of kl key bytes to be zstd-compressed in
-// Stage 2 with dictionary zdict.
-type LeafCol = record { body: str; kind: int; conv: bool; wantPack: bool; needZip: bool; kl: int; pay: []byte; zdict: int }
-
-// Stage 1: columnar/row encoding without zstd or rc handles (pure Lexell kernel).
-fn encodeLeafCol(j: &LeafJob, specs: &[]lexdb_rows.Spec, colsOn: bool, check: bool): LeafCol {
-    let n = &j.node
-    if j.spec >= 0 {
-        if colsOn {
-            if n.isCols() {
-                let b = n.colBodyBytes()
-                // a compressed table's leaf over a page of columns (read from a T_ZLEAF page, 9.152)
-                if lexdb_page.colPageBytes(&b, n.count()) > lexdb_page.PAGE {
-                    var kl = 0
-                    let pay = lexdb_rows.colPayload(&b, n.count(), mut &kl)
-                    if len(pay) > lexdb_rows.ZMAX {
-                        return LeafCol{body: "", kind: 2, conv: false, wantPack: false, needZip: false, kl: 0, pay: [], zdict: 0}
-                    }
-                    return LeafCol{body: b, kind: 1, conv: false, wantPack: false, needZip: true, kl: kl, pay: pay, zdict: specs[j.spec].zdict}
-                }
-                return LeafCol{body: b, kind: 1, conv: false, wantPack: false, needZip: false, kl: 0, pay: [], zdict: 0}
-            }
-            var conv = false
-            var needZip = false
-            var kl = 0
-            var pay: []byte = []
-            match lexdb_page.colBodyRangeNoZip(n, 0, n.count(), &specs[j.spec], check, mut &conv, mut &needZip, mut &kl, mut &pay) {
-                Some(b) {
-                    return LeafCol{body: b, kind: 1, conv: conv, wantPack: true, needZip: needZip, kl: kl, pay: pay, zdict: specs[j.spec].zdict}
-                }
-                None {}
-            }
-        }
-        if n.size > lexdb_page.NODE_ROOM && !n.isCols() && n.count() > 0 {
-            return LeafCol{body: "", kind: 2, conv: false, wantPack: false, needZip: false, kl: 0, pay: [], zdict: 0}
-        }
-    }
-    let b = lexdb_page.leafNodeBody(n)
-    return LeafCol{body: b, kind: 0, conv: false, wantPack: !n.lazy, needZip: false, kl: 0, pay: [], zdict: 0}
-}
-
 // Fallback when a compressed leaf's zstd frame does not fit ZROOM: matches
 // original encodeLeaf (refit when over NODE_ROOM or already isCols, else row leaf).
 fn zipOverflowEnc(n: &lexdb_page.Node): LeafEnc {
@@ -10463,116 +10366,89 @@ fn zipOverflowEnc(n: &lexdb_page.Node): LeafEnc {
 }
 
 const ZIP_PACK_MIN = 4
-const ZIP_PACK_WORKERS = 12
 
-// Two-stage parallel chunk encoder:
-//   Stage 1: columnar/row encoding across CPU cores via par.map (pure Lexell).
-//   Stage 2: zstd compression across LXL_HELPERS pthreads via blocking externs,
-//            sharing each table's read-only ZSTD_CDict with per-worker CCtx.
-fn encodeChunk(jobs: &[]LeafJob, specs: &[]lexdb_rows.Spec, colsOn: bool, check: bool,
-               realFs: bool, cctxPool: mut &[]ptr, dctxPool: mut &[]ptr, ok: mut &bool): []LeafEnc {
-    ok = true
-    var stage1: []LeafCol = []
-    let ranPar = realFs && len(jobs) >= ZIP_PACK_MIN && par.threads() > 1
-    if ranPar {
-        stage1 = par.map(jobs, fn(j: &LeafJob): LeafCol { return encodeLeafCol(j, specs, colsOn, check) })
-    } else {
-        for j in jobs { append(mut &stage1, encodeLeafCol(j, specs, colsOn, check)) }
+fn encodeInline(j: &LeafJob, specs: &[]lexdb_rows.Spec, colsOn: bool, check: bool): LeafEnc {
+    let cnt = j.node.count()
+    var x = lexdb_worker_ops.encodeLeafCol(&j.node, j.spec, specs, colsOn, check)
+    let why = lexdb_worker_ops.invalid(&x, cnt)
+    if len(why) > 0 {
+        eprintln("lexdb: WARNING: corrupt zip payload: " + why)
+        x = lexdb_worker_ops.encodeLeafCol(&j.node, j.spec, specs, colsOn, check)
+        let again = lexdb_worker_ops.invalid(&x, cnt)
+        if len(again) > 0 { panic("lexdb: sequential encodeLeafCol also produced corrupt payload: " + again) }
     }
-    // Verify Stage 1 zip payloads before compression; if par.map ever produced a malformed
-    // payload, log it and re-encode that leaf sequentially on the main thread.
-    for i in 0..len(stage1) {
-        if stage1[i].needZip {
-            let cnt = jobs[i].node.count()
-            let kl = stage1[i].kl
-            let cl = len(stage1[i].pay) - kl
-            if !lexdb_page.colPartsOkSlice(&stage1[i].pay, 0, cnt, kl, cl) {
-                let why = lexdb_page.colPartsErr(&stage1[i].pay, 0, cnt, kl, cl)
-                eprintln("lexdb: WARNING: stage1 corrupt zip payload (ranPar=" + ranPar.toStr() + " isCols=" + jobs[i].node.isCols().toStr() + "): " + why)
-                stage1[i] = encodeLeafCol(&jobs[i], specs, colsOn, check)
-                if stage1[i].needZip {
-                    let kl2 = stage1[i].kl
-                    let cl2 = len(stage1[i].pay) - kl2
-                    if !lexdb_page.colPartsOkSlice(&stage1[i].pay, 0, cnt, kl2, cl2) {
-                        panic("lexdb: sequential encodeLeafCol also produced corrupt payload: " + lexdb_page.colPartsErr(&stage1[i].pay, 0, cnt, kl2, cl2))
+    var zb = ""
+    if x.needZip {
+        match lexdb_zip.pack(&x.pay, len(x.pay), lexdb_rows.ZROOM, x.zdict) {
+            Some(fr) { zb = lexdb_rows.wrapZipBody(x.kl, len(x.pay) - x.kl, &fr) }
+            None { return zipOverflowEnc(&j.node) }
+        }
+    }
+    let packed = if x.wantPack { Some(lexdb_page.packedLeaf(&x.body, cnt)) } else { None }
+    return LeafEnc{kind: x.kind, conv: x.conv, packed: packed, zb: zb, body: replace(mut &x.body, "")}
+}
+
+// Send only the layouts used in a span. The Cell returns finished bodies;
+// packed nodes and overflow fallbacks use the original cut on Cell 0.
+fn encodeChunk(jobs: &[]LeafJob, specs: &[]lexdb_rows.Spec, colsOn: bool, check: bool,
+               realFs: bool): Result[[]LeafEnc, lexdb_base.DbErr] {
+    let n = len(jobs)
+    var encs: []LeafEnc = withCapacity(n)
+    let nw = if realFs && n >= ZIP_PACK_MIN { lexdb_workers.width(max(2, n / 4)) } else { 0 }
+    if nw == 0 {
+        for j in jobs { append(mut &encs, encodeInline(j, specs, colsOn, check)) }
+        return Ok(encs)
+    }
+    var batch: []WorkerJob = []
+    let step = (n + nw - 1) / nw
+    var at = 0
+    while at < n {
+        var leaves: []lexdb_worker_ops.Leaf = []
+        var layouts: []lexdb_rows.Spec = []
+        var ids: []int = []
+        var ds: []lexdb_zip.Dictionary = []
+        for i in at..min(n, at + step) {
+            let j = &jobs[i]
+            var sp = -1
+            if j.spec >= 0 {
+                for k in 0..len(ids) { if ids[k] == j.spec { sp = k } }
+                if sp < 0 {
+                    sp = len(ids)
+                    append(mut &ids, j.spec)
+                    append(mut &layouts, specs[j.spec].clone())
+                    lexdb_zip.includeDict(mut &ds, specs[j.spec].zdict)
+                }
+            }
+            append(mut &leaves, lexdb_worker_ops.Leaf{body: lexdb_page.leafNodeBody(&j.node), cnt: j.node.count(), size: j.node.size, spec: sp})
+        }
+        append(mut &batch, WorkerJob.Encode{leaves: leaves, specs: layouts, colsOn: colsOn, check: check, ds: ds})
+        at += step
+    }
+    var replies = try lexdb_workers.run(batch)
+    for i in 0..len(replies) {
+        match replace(mut &replies[i], WorkerReply.Dirs([])) {
+            WorkerReply.Leaves(ls) {
+                var span = ls
+                for k in 0..len(span) {
+                    let j = &jobs[len(encs)]
+                    if len(span[k].retry) > 0 {
+                        eprintln("lexdb: WARNING: worker corrupt zip payload: " + span[k].retry)
+                        append(mut &encs, encodeInline(j, specs, colsOn, check))
+                    } else if span[k].overflow {
+                        append(mut &encs, zipOverflowEnc(&j.node))
+                    } else {
+                        let body = replace(mut &span[k].body, "")
+                        // The wire representation is always lazy, even for a mutable row leaf.
+                        let pack = span[k].pack || (span[k].kind == 0 && !j.node.lazy)
+                        let packed = if pack { Some(lexdb_page.packedLeaf(&body, j.node.count())) } else { None }
+                        append(mut &encs, LeafEnc{body: body, kind: span[k].kind, conv: span[k].conv, packed: packed, zb: replace(mut &span[k].zb, "")})
                     }
                 }
             }
+            else { panic("unexpected worker reply") }
         }
     }
-    var zipIdx: []int = []
-    for i in 0..len(stage1) { if stage1[i].needZip { append(mut &zipIdx, i) } }
-    var encs: []LeafEnc = withCapacity(len(stage1))
-    for i in 0..len(stage1) {
-        let b = replace(mut &stage1[i].body, "")
-        let p = if stage1[i].wantPack && !stage1[i].needZip { Some(lexdb_page.packedLeaf(&b, jobs[i].node.count())) } else { None }
-        append(mut &encs, LeafEnc{body: b, kind: stage1[i].kind, conv: stage1[i].conv, packed: p, zb: ""})
-    }
-    let nz = len(zipIdx)
-    if nz == 0 { return encs }
-    if nz >= ZIP_PACK_MIN && realFs {
-        let nw = min(nz, min(ZIP_PACK_WORKERS, max(2, par.threads())))
-        while len(cctxPool) < nw { append(mut &cctxPool, lexdb_zip.newCCtx()) }
-        while len(dctxPool) < nw { append(mut &dctxPool, lexdb_zip.newDCtx()) }
-        var perW: [][]lexdb_zip.PackItem = []
-        for w in 0..nw { append(mut &perW, []) }
-        var kls: []int = withCapacity(nz)
-        var cls: []int = withCapacity(nz)
-        for q in 0..nz {
-            let idx = zipIdx[q]
-            let pay = replace(mut &stage1[idx].pay, [])
-            append(mut &kls, stage1[idx].kl)
-            append(mut &cls, len(pay) - stage1[idx].kl)
-            let cd = lexdb_zip.cdictOf(stage1[idx].zdict)
-            let dd = lexdb_zip.ddictOf(stage1[idx].zdict)
-            append(mut &perW[q % nw], lexdb_zip.PackItem{idx: q, pay: pay, cd: cd, dd: dd})
-        }
-        var batches: []lexdb_zip.PackBatch = []
-        for w in 0..nw {
-            let items = replace(mut &perW[w], [])
-            if len(items) > 0 { append(mut &batches, lexdb_zip.PackBatch{items: items, room: lexdb_rows.ZROOM, cctx: cctxPool[w], dctx: dctxPool[w]}) }
-        }
-        var outs: [][]lexdb_zip.PackOut = []
-        var zok = true
-        task.scope(fn(sc: mut &task.Scope) {
-            var fs: []task.Future[[]lexdb_zip.PackOut] = []
-            while len(batches) > 0 { append(mut &fs, sc.start(lexdb_zip.packBatch, pop(mut &batches))) }
-            match task.all(fs) {
-                Ok(rs) { outs = rs }
-                Err(_) { zok = false }
-            }
-        })
-        if !zok {
-            ok = false
-            return encs
-        }
-        for batchOut in &outs {
-            for po in batchOut {
-                if len(po.err) > 0 { eprintln("lexdb: WARNING: " + po.err) }
-                let q = po.idx
-                let idx = zipIdx[q]
-                if len(po.frame) > 0 {
-                    encs[idx].zb = lexdb_rows.wrapZipBody(kls[q], cls[q], &po.frame)
-                    if stage1[idx].wantPack { encs[idx].packed = Some(lexdb_page.packedLeaf(&encs[idx].body, jobs[idx].node.count())) }
-                } else {
-                    encs[idx] = zipOverflowEnc(&jobs[idx].node)
-                }
-            }
-        }
-    } else {
-        for q in 0..nz {
-            let idx = zipIdx[q]
-            let pay = &stage1[idx].pay
-            match lexdb_zip.pack(pay, len(pay), lexdb_rows.ZROOM, stage1[idx].zdict) {
-                Some(fr) {
-                    encs[idx].zb = lexdb_rows.wrapZipBody(stage1[idx].kl, len(pay) - stage1[idx].kl, &fr)
-                    if stage1[idx].wantPack { encs[idx].packed = Some(lexdb_page.packedLeaf(&encs[idx].body, jobs[idx].node.count())) }
-                }
-                None { encs[idx] = zipOverflowEnc(&jobs[idx].node) }
-            }
-        }
-    }
-    return encs
+    return Ok(encs)
 }
 
 // A run of consecutive pages, written with one call (writePages).
@@ -10673,6 +10549,9 @@ fn (st: &Store) finishCheckpoint(f: &lexdb_disk.File, out: &[]PageOut, metaPage:
 // The checkpointer's loop: a checkpoint whenever the writer says the log
 // has grown by ckptBytes.
 pub fn checkpointer(st: Store): int {
+    var real = false
+    st.sh.with(fn(db: mut &Db) { real = db.fs.isReal() })
+    if real { lexdb_workers.retain() }
     while true {
         var stop = false
         var idle: []task.Future[Unit] = []
@@ -10706,6 +10585,7 @@ pub fn checkpointer(st: Store): int {
             }
         }
     }
+    if real { lexdb_workers.retire() }
     return 0
 }
 
@@ -11171,6 +11051,7 @@ fn openIn(fs: lexdb_disk.Fs, logFs: lexdb_disk.Fs, split: bool, opts: Options): 
         rootCkptMap.put(rootCkptVals[rcIdx], rootCkptVals[rcIdx + 1])
         rcIdx += 2
     }
+    let real = fs.isReal()
     var db = newDb(fs, logFs, data, opts, &m)
     db.fileEnd = size
     db.free = runs
@@ -11200,6 +11081,7 @@ fn openIn(fs: lexdb_disk.Fs, logFs: lexdb_disk.Fs, split: bool, opts: Options): 
     // the compressed tables' dictionaries, before a page that names one is read (9.153)
     try st.loadZipDicts()
     try st.replay(&m)
+    if real { lexdb_workers.retain() }
     return Ok(st)
 }
 
@@ -11421,7 +11303,9 @@ pub fn (st: &Store) close() {
         None {}
     }
     var wake: []task.Promise[Unit] = []
+    var retire = false
     st.sh.with(fn(db: mut &Db) {
+        retire = !db.closing && db.fs.isReal()
         db.closing = true
         while len(db.writerWake) > 0 { append(mut &wake, pop(mut &db.writerWake)) }
         while len(db.ckptWake) > 0 { append(mut &wake, pop(mut &db.ckptWake)) }
@@ -11432,6 +11316,7 @@ pub fn (st: &Store) close() {
         }
     })
     while len(wake) > 0 { pop(mut &wake).complete(Unit{}) }
+    if retire { lexdb_workers.retire() }
 }
 
 // Counters, for the tests and the server's log.

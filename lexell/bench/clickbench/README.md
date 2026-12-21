@@ -21,6 +21,7 @@ lexell/bench/clickbench/run.sh /tmp/lexdb ~/clickbench-full all 3
 ## Notes
 
 - Both servers run one at a time on CPUs `0-3` (`CB_CPUS=0-3`), with CPU boost off (`CB_BOOST=off`) for a fixed clock, matching `bench/tpch/run.sh`.
+- `LXL_WORKERS` caps LexDB Worker Cells (at most 31 and CPUs minus one); 0 or 1 disables fan-out.
 - PostgreSQL runs single-core (`pg1`, `max_parallel_workers_per_gather=0`) and 4-process parallel (`pg4`, `max_parallel_workers_per_gather=3`).
 - `compare.py` checks exact MD5 parity against `pg1` on deterministic queries, and checks row counts on top-N/unordered queries (`q18` has no `ORDER BY`; several `LIMIT` queries can tie on equal sort keys).
 - Pass `CB_ONLY=lexdb` or `CB_QUERIES=0,1,28` to iterate on specific queries without reloading.

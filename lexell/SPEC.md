@@ -516,8 +516,7 @@ an error once `Shared[Node]` is used). A link back is made with a weak
 handle, `task.Weak[T]` (section 16), which the check does not follow. So
 counted values are always freed with their last handle.
 Every box is freed with its last handle, without a collector. Counts are not
-atomic, so a `par.map` closure may read through a handle but not share or
-drop one: the kernel check refuses it (design/parallel.md).
+atomic; counted handles cannot cross Cell boundaries.
 
 ### 4.10 SIMD vectors: vector[T]
 
@@ -1406,10 +1405,9 @@ cannot be borrowed (section 5.2).
 `blocking`, not a keyword; the two may not be combined) is the declarer's
 promise that the C function does no I/O, shares no state with anything (no
 globals, no static buffers, no locale or `errno` it relies on afterwards) and
-makes no callbacks: what it computes depends only on its arguments. A
-`par.map` kernel may call such a function (section 16; otherwise kernels may
-call only the C maths and the runtime's own helpers). The compiler cannot
-check the promise.
+makes no callbacks: what it computes depends only on its arguments. The
+compiler requires `pure` for externs under `--deterministic` but cannot
+verify the promise.
 
 ```lxl
 extern "c" fn labs(x: int): int pure
@@ -1491,10 +1489,8 @@ compiler small. None of them needs a change to the rules above.
   inside a process, parking sockets and timers, C calls on helper threads
   (`blocking`, section 12), and multi-process workers (`task.workers`) are in
   section 16 ([design/concurrency.md](design/concurrency.md)).
-  Lexell code has no threads (the helper threads run only C) but for
-  `par.map`'s pool, whose threads run only closures the compiler has proved
-  pure (section 16): a shared-nothing decision, for safety and for
-  performance.
+  For parallel Lexell code in one process, native Linux x86-64 supports
+  experimental Cells (section 16).
 
 ## 14. Runtime errors
 
@@ -1644,19 +1640,10 @@ loop for sockets (`net`) and timers. The rules the language relies on:
   finishes); `LXL_SPIN_US=N` polls a fixed N
   microseconds, `0` never, `aN` adapts up to N. Observable behaviour is the
   same either way; only CPU time and latency change.
-- `par.map(xs, f)` (`lib/par.lxl`; design/parallel.md) gives what a loop of
-  `f` over `xs` would, in order, computed on a pool of `LXL_PAR` threads
-  (`par.threads()` returns the thread count it will use).
-  The calling task parks until the items are done, and is not cancellable
-  meanwhile. `f` must be written at the call (a closure or a named
-  function) and may not change what it captures. Everything `f` can reach,
-  after instantiation, must be a kernel: no I/O, no park, no `var` or
-  `once` global, and no extern other than the maths functions, float
-  bit-casts, and those declared `pure` (section 12). A call
-  through a function value counts every function of its type whose address
-  is taken. A function whose result is `never` may write to stderr and exit.
-  Otherwise the call is a compile error naming the chain of calls. A trap in
-  `f` stops the program as it would in a loop.
+- [Cells](docs/lang/cells.md) run named functions on separate native Linux
+  x86-64 threads with independent heaps and task schedulers. `cell.spawn`
+  returns a handle; `join` waits for a result or fault. Workers communicate
+  through typed channels and cannot access `var` or `once` globals.
 - `Future[T]` is owned (one place waits for it). Dropping it without
   waiting cancels its task; its scope still waits for the task to finish,
   and its result is dropped then.
@@ -1688,8 +1675,8 @@ loop for sockets (`net`) and timers. The rules the language relies on:
   last handle. A handle is owned: `sh.share()` makes another (`clone()` does
   not apply: section 4.7), and passing one to a task moves it
   (design/owned-str.md). Tasks share one thread, so a `Shared` is for state
-  that several tasks change, not for threads (`par.map` kernels may not use
-  one). `sh.weak()` makes a `Weak[T]`, a handle that does not keep the value:
+  that several tasks change, not for communication between Cells.
+  `sh.weak()` makes a `Weak[T]`, a handle that does not keep the value:
   `w.upgrade()` gives `Some(Shared[T])` while a `Shared` handle exists and
   `None` once the value was dropped; `w.share()` makes another weak handle.
   A `Weak` is how a value points back at what holds it (a parent, an owner,
@@ -1783,8 +1770,8 @@ loop for sockets (`net`) and timers. The rules the language relies on:
   nothing written before is written twice. A worker shares no memory with
   the supervisor or the other workers: each has a copy of what existed at
   its fork (copy on write). `task.workers` stops the program with exit 15
-  (section 14) when it cannot fork safely: the helper pool or the par pool
-  has started (threads exist), another task exists, or the event loop holds a
+  (section 14) when it cannot fork safely: the helper pool has started, a
+  Cell has been spawned, another task exists, or the event loop holds a
   registration (a socket that has been waited on, or a signal watch). A
   listener made before the call and not yet used is not a registration: it
   joins each worker's own event loop at its first `accept`, so the workers

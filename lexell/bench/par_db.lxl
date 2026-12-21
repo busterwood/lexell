@@ -1,14 +1,14 @@
-// par_db: CPU-bound kernels shaped like lexdb's, run as a loop or on par.map's pool.
+// par_db: CPU-bound kernels shaped like lexdb's, run as a loop or on Worker Cells.
 //     par_db group1 N R   one Map over N rows, R rounds (the current serial shape)
-//     par_db groupN N R   N rows in 16 chunks, one Map each, merged (the parallel shape)
+//     par_db groupN N R   N rows in worker shards, one Map each, merged (the parallel shape)
 //     par_db distinct ... two-column DISTINCT through a Map[Key2, int]
 //     par_db join ...     1M probes of a 20-key Map[str, int]
 //     par_db expr ...     a + b, price * 2, upper(city), made into text
-// Run with LXL_PAR=0, 1, 3, 7 for 1, 2, 4 and 8 threads.
+// Run with LXL_WORKERS=1 for a loop or 2, 4, 8 for Worker Cells.
 // groupN copies a str key per row (Map.atOrPut); lexdb's batch path carries
 // a group id. Its absolute time is a little heavy; the scaling is the point.
-import "par"
-import "collections"
+import "cell"
+import "os"
 import "time"
 import "strings"
 import "hash"
@@ -27,10 +27,10 @@ fn cities(): []str {
             "Stockholm", "Vienna", "Warsaw", "Zurich"]
 }
 
-fn rowsOf(n: int): []Row {
+fn rowsOf(lo: int, hi: int): []Row {
     let cs = cities()
-    var rs: []Row = withCapacity(n)
-    for i in 0..n {
+    var rs: []Row = withCapacity(hi - lo)
+    for i in lo..hi {
         append(mut &rs, Row{a: i % 1000, city: cs[(i * 7) % 20].clone(), price: Decimal.fromUnits(i % 100000, 2)})
     }
     return rs
@@ -54,33 +54,6 @@ fn groupSerial(rows: &[]Row): int {
     return k + m.size()
 }
 
-fn groupChunk(rows: &[]Row, c: &int): FastMap[str, Agg] {
-    let n = len(rows)
-    let per = (n + 15) / 16
-    let lo = c * per
-    let hi = min(n, lo + per)
-    return groupOne(rows, lo, hi)
-}
-
-fn mergeInto(into: mut &FastMap[str, Agg], m: &FastMap[str, Agg]) {
-    for i in 0..m.size() {
-        let g = into.atOrPut(m.keyAt(i).clone(), Agg{n: 0, sum: Decimal.zero()})
-        let o = m.valAt(i)
-        g.n += o.n
-        g.sum = g.sum.add(o.sum)
-    }
-}
-
-fn groupParallel(rows: &[]Row): int {
-    var chunks: []int = []
-    for c in 0..16 { append(mut &chunks, c) }
-    var all: FastMap[str, Agg] = newFastMap()
-    for part in par.map(&chunks, fn(c): FastMap[str, Agg] { return groupChunk(&rows, c) }) { mergeInto(mut &all, &part) }
-    var k = 0
-    for i in 0..all.size() { let g = all.valAt(i); k += g.n + len(all.keyAt(i)) }
-    return k + all.size()
-}
-
 fn distinctOne(rows: &[]Row, lo: int, hi: int): FastMap[Key2, int] {
     var m: FastMap[Key2, int] = newFastMap()
     for i in lo..hi {
@@ -98,29 +71,6 @@ fn distinctSerial(rows: &[]Row): int {
     return k + m.size()
 }
 
-fn distinctChunk(rows: &[]Row, c: &int): FastMap[Key2, int] {
-    let n = len(rows)
-    let per = (n + 15) / 16
-    let lo = c * per
-    return distinctOne(rows, lo, min(n, lo + per))
-}
-
-fn distinctParallel(rows: &[]Row): int {
-    var chunks: []int = []
-    for c in 0..16 { append(mut &chunks, c) }
-    var all: FastMap[Key2, int] = newFastMap()
-    for part in par.map(&chunks, fn(c): FastMap[Key2, int] { return distinctChunk(&rows, c) }) {
-        for i in 0..part.size() {
-            let g = all.atOrPut(part.keyAt(i).clone(), 0)
-            g += part.valAt(i)
-        }
-    }
-    var k = 0
-    for i in 0..all.size() { k += all.valAt(i) }
-    return k + all.size()
-}
-
-// A read-only build map: 20 city names to a count.
 fn buildMap(): FastMap[str, int] {
     let cs = cities()
     var m: FastMap[str, int] = newFastMap()
@@ -138,21 +88,6 @@ fn probeSerial(m: &FastMap[str, int], rows: &[]Row): int {
     return probeOne(m, rows, 0, len(rows))
 }
 
-fn probeChunk(m: &FastMap[str, int], rows: &[]Row, c: &int): int {
-    let n = len(rows)
-    let per = (n + 15) / 16
-    let lo = c * per
-    return probeOne(m, rows, lo, min(n, lo + per))
-}
-
-fn probeParallel(m: &FastMap[str, int], rows: &[]Row): int {
-    var chunks: []int = []
-    for c in 0..16 { append(mut &chunks, c) }
-    var k = 0
-    for n in par.map(&chunks, fn(c): int { return probeChunk(&m, &rows, c) }) { k += n }
-    return k
-}
-
 fn exprOne(rows: &[]Row, lo: int, hi: int): int {
     var b = ""
     for i in lo..hi {
@@ -166,19 +101,58 @@ fn exprOne(rows: &[]Row, lo: int, hi: int): int {
 
 fn exprSerial(rows: &[]Row): int { return exprOne(rows, 0, len(rows)) }
 
-fn exprChunk(rows: &[]Row, c: &int): int {
-    let n = len(rows)
-    let per = (n + 15) / 16
-    let lo = c * per
-    return exprOne(rows, lo, min(n, lo + per))
+// Generate the same input by global index on each worker before timing.
+// Maps stay private: send just the entries needed by the final reduction.
+type Job = value record { op: int; lo: int; hi: int }
+type Entry = value record { key: Key2; agg: Agg }
+type Reply = record { check: int; entries: []Entry }
+type Worker = record { tx: cell.Tx[Job]; rx: cell.Rx[Reply]; h: cell.Handle[int] }
+
+fn work(var p: cell.Ports[Job, Reply]): int {
+    let init = p.rx.recv().unwrap()
+    let rows = rowsOf(init.lo, init.hi)
+    let bm = buildMap()
+    p.tx.send(Reply{check: 0, entries: []}).unwrap()
+    while true {
+        let j = p.rx.recv().unwrap()
+        if j.op < 0 { return 0 }
+        var entries: []Entry = []
+        var check = 0
+        if j.op == 0 {
+            let m = groupOne(&rows, 0, len(rows))
+            for i in 0..m.size() {
+                append(mut &entries, Entry{key: Key2{a: 0, city: m.keyAt(i).clone()}, agg: m.valAt(i)})
+            }
+        } else if j.op == 1 {
+            let m = distinctOne(&rows, 0, len(rows))
+            for i in 0..m.size() {
+                append(mut &entries, Entry{key: m.keyAt(i).clone(), agg: Agg{n: m.valAt(i), sum: Decimal.zero()}})
+            }
+        } else if j.op == 2 { check = probeSerial(&bm, &rows) }
+        else { check = exprSerial(&rows) }
+        p.tx.send(Reply{check: check, entries: entries}).unwrap()
+    }
+    return 0
 }
 
-fn exprParallel(rows: &[]Row): int {
-    var chunks: []int = []
-    for c in 0..16 { append(mut &chunks, c) }
-    var k = 0
-    for n in par.map(&chunks, fn(c): int { return exprChunk(&rows, c) }) { k += n }
-    return k
+fn parallel(ws: mut &[]Worker, op: int): int {
+    for i in 0..len(ws) { ws[i].tx.send(Job{op: op, lo: 0, hi: 0}).unwrap() }
+    var all: FastMap[Key2, Agg] = newFastMap()
+    var check = 0
+    for i in 0..len(ws) {
+        let reply = ws[i].rx.recv().unwrap()
+        check += reply.check
+        for e in &reply.entries {
+            let g = all.atOrPut(e.key.clone(), Agg{n: 0, sum: Decimal.zero()})
+            g.n += e.agg.n
+            g.sum = g.sum.add(e.agg.sum)
+        }
+    }
+    for i in 0..all.size() {
+        check += all.valAt(i).n
+        if op == 0 { check += len(all.keyAt(i).city) }
+    }
+    return check + all.size()
 }
 
 fn ms(ns: int): str { return (ns / 1000000).toStr() }
@@ -188,20 +162,37 @@ fn main() {
     let mode = &a[1]
     let n = strings.parseInt(&a[2]).unwrap()
     let rounds = strings.parseInt(&a[3]).unwrap()
-    let rows = rowsOf(n)
+    let op = if strings.startsWith(mode, "group") { 0 } else if strings.startsWith(mode, "distinct") { 1 }
+             else if strings.startsWith(mode, "join") { 2 } else { 3 }
+    let width = if strings.endsWith(mode, "1") { 1 } else { min(31, strings.parseInt(&os.envOr("LXL_WORKERS", "1")).unwrapOr(1)) }
+    var ws: []Worker = []
+    if width > 1 {
+        for i in 0..width {
+            let cell.Pipe{tx: tx0, rx: input} = cell.channel[Job](1)
+            let cell.Pipe{tx: output, rx: rx} = cell.channel[Reply](1)
+            let h = cell.spawn(work, cell.Ports[Job, Reply]{rx: input, tx: output}).unwrap()
+            var tx = tx0
+            tx.send(Job{op: op, lo: n * i / width, hi: n * (i + 1) / width}).unwrap()
+            append(mut &ws, Worker{tx: tx, rx: rx, h: h})
+        }
+        for i in 0..width { ws[i].rx.recv().unwrap() }
+    }
+    let rows = rowsOf(0, if width > 1 { 0 } else { n })
     let bm = buildMap()
     var check = 0
     for r in 0..rounds {
         let t0 = time.monotonicNs()
-        if mode == "group1" { check += groupSerial(&rows) }
-        else if mode == "groupN" { check += groupParallel(&rows) }
-        else if mode == "distinct1" { check += distinctSerial(&rows) }
-        else if mode == "distinctN" { check += distinctParallel(&rows) }
-        else if mode == "join1" { check += probeSerial(&bm, &rows) }
-        else if mode == "joinN" { check += probeParallel(&bm, &rows) }
-        else if mode == "expr1" { check += exprSerial(&rows) }
-        else { check += exprParallel(&rows) }
+        if width > 1 { check += parallel(mut &ws, op) }
+        else if op == 0 { check += groupSerial(&rows) }
+        else if op == 1 { check += distinctSerial(&rows) }
+        else if op == 2 { check += probeSerial(&bm, &rows) }
+        else { check += exprSerial(&rows) }
         let t1 = time.monotonicNs()
         println(mode + "\t" + ms(t1 - t0) + "\t" + check.toStr())
+    }
+    while len(ws) > 0 {
+        var w = pop(mut &ws)
+        w.tx.send(Job{op: -1, lo: 0, hi: 0}).unwrap()
+        w.h.join().unwrap()
     }
 }

@@ -1,12 +1,17 @@
 # Cells (experimental)
 
 Cells are experimental native workers for Linux x86-64: separate OS threads in
-one process, each with its own Lexell heap and runtime state, communicating
-over typed single-producer/single-consumer channels. This page describes the
-subset currently implemented and checked by the compiler. It is not the full
-design: the design record is [design/cells.md](../../design/cells.md), and the
-module is [lib/cell.lxl](../../lib/cell.lxl). For tasks on one thread, and for
-separate processes, see [concurrency.md](concurrency.md).
+one process, each with its own Lexell heap and runtime state, protected by x86
+protection keys and communicating over typed single-producer/single-consumer
+channels. It is useful to think of a Cell as a **sub-process inside one
+process**: it has its own heap, task scheduler, event loop and lifetime, shares
+no private memory with other Cells, and cannot receive a pointer, borrow or
+`Shared` handle from another Cell. This page is the complete reference for the
+currently implemented and compiler-checked prototype. The
+[concurrency guide](concurrency.md) explains the model, compares Cells with
+tasks and processes, and shows payloads, diagrams and worked examples; the
+design record is [design/cells.md](../../design/cells.md), and the module is
+[lib/cell.lxl](../../lib/cell.lxl).
 
 The cell runtime is selected automatically by a program that reaches the
 `cell` library; `--cells` forces it. It requires the native Linux x86-64
@@ -219,6 +224,8 @@ cross Cells without copying:
 - `cell.arenaStr(s)` copies the bytes of `s` (embedded NULs and exact length
   kept) plus a trailing NUL and returns `Result[ArenaStr, CellError]`. The block
   holds `len(s) + 1` bytes, so the string is at most 1 GiB - 1 bytes.
+  `cell.arenaStrAlloc(n)` allocates an `ArenaStr` of `n` content bytes without
+  filling it for bulk data copied in slices with `copyAt(at, src)`.
 - `cell.arenaArray[T](xs)` copies the elements of `xs` and returns
   `Result[ArenaArray[T], CellError]`. The block holds `count * sizeof(T)` bytes
   (at most 1 GiB). The element type must be a pointer-free plain copy type of
@@ -244,7 +251,8 @@ The methods are:
   `address()`, `bytes(): &[byte]` and `bytesMut(): mut &[byte]`. `address()` is
   a numeric address for identity checks, not a pointer.
 - `ArenaStr`: `str(): &str`, a zero-copy view of the stored bytes whose length
-  excludes the trailing NUL.
+  excludes the trailing NUL; `copyAt(at, src)` fills content bytes allocated by
+  `cell.arenaStrAlloc(n)`.
 - `ArenaArray[T]`: `items(): &[T]`, a zero-copy slice of the stored elements.
 
 The views are borrows of the owning handle: while a `bytes()`/`bytesMut()`,
@@ -348,7 +356,8 @@ Keep durable state in your own storage and handle failures at the application
 level. The full design's additional pieces, including `Rx` fields inside
 messages and the C backend, are not part of this subset. The tier-C deep-copy
 prototype has its own limits: at most 4096
-live transit blobs process-wide (one key-0 mmap each, up to 1 GiB each), its
+live transit blobs process-wide (one key-0 mmap each, up to 1 GiB each; freed
+mappings are reused from a bounded cache), its
 serialized form is native x86-64 byte order and layout rather than a portable
 wire format, nested handles inside deep payloads are refused, and no
 address/`keyOf` AC4 verification is exposed yet. A blob allocation failure

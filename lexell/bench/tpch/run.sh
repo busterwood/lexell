@@ -17,10 +17,8 @@
 # cgroup's. Both are confined to TPCH_CPUS (default 0-3: four physical
 # cores, their SMT siblings 8-11 left idle, as the other suites pin servers;
 # design/lexdb-benchmarks.md 2), and they run one at a time. lexdb is deliberately not CPU-capped
-# to one core: its SQL execution is one thread, but checkpoints encode leaves
-# on the par pool (LEXDB_CKPT_POOL=1) and its I/O helpers use other cores. A
-# 100% quota would throttle all of them; par.map would still start its pool
-# and the threads would contend for one core. LEXDB_CPU_QUOTA and
+# to one core: query and checkpoint Worker Cells and I/O helpers can all
+# use other cores. A 100% quota would throttle them. LEXDB_CPU_QUOTA and
 # PG_CPU_QUOTA add a quota when a budget-matched run is wanted.
 #
 # Env:
@@ -33,7 +31,7 @@
 #   QUERY_TIMEOUT=900         seconds per query; lexdb cancels on the server
 #                             (statement_timeout), psql gets 30 s more
 #   LEXDB_CACHE_MB=N          passed to lexdb when set
-#   LEXDB_CKPT_POOL=1, LXL_PAR=N   passed to lexdb when set
+#   LEXDB_CKPT_POOL=1, LXL_WORKERS=N   passed to lexdb when set
 #   LEXDB_CPU_QUOTA=400%      lexdb cgroup quota (default: none; a 100%
 #                             quota throttles its parallel checkpoint pool)
 #   PG_CPU_QUOTA=400%         PostgreSQL cgroup quota (default: none, no quota)
@@ -187,7 +185,7 @@ start_lexdb() {
     local envargs=() cap=() v
     # systemd-run does not inherit the caller's environment: the pool knobs
     # must be passed explicitly or they never reach the server.
-    for v in LEXDB_CACHE_MB LEXDB_CKPT_POOL LXL_PAR; do
+    for v in LEXDB_CACHE_MB LEXDB_CKPT_POOL LXL_WORKERS; do
         if [ -n "${!v:-}" ]; then
             envargs+=(--setenv="$v=${!v}")
         fi
@@ -357,7 +355,7 @@ rm -f "$OUT"/lexdb.tsv "$OUT"/pg1.tsv "$OUT"/pg4.tsv \
     printf 'lexdb_cpu_quota\t%s\n' "${LEXDB_CPU_QUOTA:-none}"
     printf 'lexdb_cache_mb\t%s\n' "${LEXDB_CACHE_MB:-default}"
     printf 'lexdb_ckpt_pool\t%s\n' "${LEXDB_CKPT_POOL:-default}"
-    printf 'lxl_par\t%s\n' "${LXL_PAR:-default}"
+    printf 'lxl_workers\t%s\n' "${LXL_WORKERS:-default}"
     printf 'pg_cpu_quota\t%s\n' "${PG_CPU_QUOTA:-none}"
     printf 'pg_shared_buffers\t%s\n' "$PG_SHARED_BUFFERS"
     printf 'pg_binary\t%s\n' "$POSTGRES"

@@ -60,6 +60,48 @@ static rt_xfer_slot rt_xfer_slots[RT_XFER_MAX];
 static uint32_t rt_xfer_cursor;
 static int64_t rt_xfer_live;
 
+/* Freed blobs keep their mappings for reuse: a decode batch sends hundreds of
+   transit messages and an mmap/munmap per message costs more than the copy. */
+#define RT_XFER_CACHE_ENTRIES 128
+#define RT_XFER_CACHE_MAXLEN ((size_t)8 << 20)
+#define RT_XFER_CACHE_TOTAL ((size_t)64 << 20)
+typedef struct rt_xfer_cached { void* p; size_t n; } rt_xfer_cached;
+static rt_xfer_cached rt_xfer_cache[RT_XFER_CACHE_ENTRIES];
+static uint32_t rt_xfer_cache_count;
+static size_t rt_xfer_cache_bytes;
+
+/* Under rt_ring_lock(). */
+static void* rt_xfer_take_cached_locked(size_t need) {
+    int best = -1;
+    for (uint32_t i = 0; i < rt_xfer_cache_count; i++) {
+        if (rt_xfer_cache[i].n < need) continue;
+        if (best < 0 || rt_xfer_cache[i].n < rt_xfer_cache[best].n) best = (int)i;
+    }
+    if (best < 0) return 0;
+    void* p = rt_xfer_cache[best].p;
+    size_t n = rt_xfer_cache[best].n;
+    rt_xfer_cache_count--;
+    rt_xfer_cache[best] = rt_xfer_cache[rt_xfer_cache_count];
+    rt_xfer_cache[rt_xfer_cache_count].p = 0;
+    rt_xfer_cache[rt_xfer_cache_count].n = 0;
+    rt_xfer_cache_bytes -= n;
+    return p;
+}
+
+/* Under rt_ring_lock(). */
+static void rt_xfer_release_locked(void* p, size_t n) {
+    if (!p || !n) return;
+    if (n <= RT_XFER_CACHE_MAXLEN && rt_xfer_cache_count < RT_XFER_CACHE_ENTRIES &&
+        rt_xfer_cache_bytes + n <= RT_XFER_CACHE_TOTAL) {
+        uint32_t i = rt_xfer_cache_count++;
+        rt_xfer_cache[i].p = p;
+        rt_xfer_cache[i].n = n;
+        rt_xfer_cache_bytes += n;
+        return;
+    }
+    rt_ring_munmap(p, n);
+}
+
 static inline size_t rt_xfer_map_len(uint64_t len) {
     uint64_t n = len ? len : 1u;
     if (n > RT_XFER_MAX_LEN) return 0;
@@ -139,7 +181,8 @@ int64_t lxllib_x_alloc(int64_t n) {
         rt_ring_unlock();
         return 0;
     }
-    void* p = rt_ring_mmap(maplen);
+    void* p = rt_xfer_take_cached_locked(maplen);
+    if (!p) p = rt_ring_mmap(maplen);
     if (!p) {
         rt_ring_unlock();
         return 0;
@@ -168,7 +211,7 @@ void lxllib_x_free(int64_t h) {
         void* p = 0;
         size_t maplen = 0;
         rt_xfer_clear_locked(s, &p, &maplen);
-        if (p && maplen) rt_ring_munmap(p, maplen);
+        rt_xfer_release_locked(p, maplen);
     }
     rt_ring_unlock();
 }
@@ -237,7 +280,7 @@ static void rt_x_discard_locked(void* p) {
     void* mp = 0;
     size_t maplen = 0;
     rt_xfer_clear_locked(s, &mp, &maplen);
-    if (mp && maplen) rt_ring_munmap(mp, maplen);
+    rt_xfer_release_locked(mp, maplen);
 }
 
 /* Free every blob still owned by Cell id (normal end or fault reclaim). */
@@ -251,7 +294,7 @@ static void rt_xfer_reclaim_locked(unsigned id) {
         void* p = 0;
         size_t maplen = 0;
         rt_xfer_clear_locked(s, &p, &maplen);
-        if (p && maplen) rt_ring_munmap(p, maplen);
+        rt_xfer_release_locked(p, maplen);
     }
 }
 

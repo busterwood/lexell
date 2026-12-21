@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-# par_db_run.py: the par.map database-kernel experiments (design/par-db-perf.md).
+# par_db_run.py: database kernels on Worker Cells.
 #
 #   python3 lexell/bench/par_db_run.py kernels [ROUNDS] [OUT.tsv]
 #   python3 lexell/bench/par_db_run.py copy DATA.tsv [ROUNDS] [OUT.tsv] [CHUNKS]
 #
 # kernels: aggregation, DISTINCT, hash-join probes and output expressions over
 # 1M rows built in memory. copy: the wide COPY of design/lexdb.md 9.118,
-# parsed and encoded from a TSV file. Each mode runs as a loop at LXL_PAR=0
-# and on 2, 4 and 8 threads (LXL_PAR=1, 3, 7). The time is the program's own
+# parsed and encoded from a TSV file. Each mode runs as a loop at LXL_WORKERS=1
+# and on 2, 4 and 8 Worker Cells for N modes. The time is the program's own
 # monotonic clock around the kernel, so reading and building the input are
-# outside it; the first round is dropped (the pool starts lazily).
+# outside it; the first round is dropped.
 import os, resource, statistics, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -23,7 +23,7 @@ def build(name):
     return out
 
 def run(binary, args, par, rounds):
-    env = dict(os.environ, LXL_PAR=str(par))
+    env = dict(os.environ, LXL_WORKERS=str(par))
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
     t0 = time.perf_counter()
     p = subprocess.run([binary] + args + [str(rounds)], stdout=subprocess.PIPE,
@@ -43,7 +43,7 @@ def run(binary, args, par, rounds):
     return statistics.median(steady), min(times), user, wall, check
 
 def table(rows, out_path):
-    lines = ["bench\tmode\tLXL_PAR\tthreads\tmedian_ms\tmin_ms\tuser_s\twall_s\tcheck"]
+    lines = ["bench\tmode\tLXL_WORKERS\tmedian_ms\tmin_ms\tuser_s\twall_s\tcheck"]
     lines += ["\t".join(str(x) for x in r) for r in rows]
     text = "\n".join(lines) + "\n"
     print(text, end="")
@@ -54,18 +54,18 @@ def kernels(rounds, out_path):
     binary = build("par_db")
     rows = []
     for mode in ["group1", "groupN", "distinct1", "distinctN", "join1", "joinN", "expr1", "exprN"]:
-        for par in [0, 1, 3, 7]:
+        for par in ([1] if mode.endswith("1") else [1, 2, 4, 8]):
             med, low, user, wall, check = run(binary, [mode, "1000000"], par, rounds)
-            rows.append(("par_db", mode, par, par + 1, round(med), round(low), round(user, 2), round(wall, 2), check))
+            rows.append(("par_db", mode, par, round(med), round(low), round(user, 2), round(wall, 2), check))
     table(rows, out_path)
 
 def copy(data, rounds, out_path, chunks):
     binary = build("par_copy")
     rows = []
     for mode in ["split1", "splitN", "splitB1", "splitBN", "parse1", "parseN", "parseB1", "parseBN", "all1", "allN", "borrow1", "borrowN"]:
-        for par in [0, 1, 3, 7]:
+        for par in ([1] if mode.endswith("1") else [1, 2, 4, 8]):
             # par_copy takes MODE FILE N ROUNDS [CHUNKS]
-            env = dict(os.environ, LXL_PAR=str(par))
+            env = dict(os.environ, LXL_WORKERS=str(par))
             before = resource.getrusage(resource.RUSAGE_CHILDREN)
             t0 = time.perf_counter()
             p = subprocess.run([binary, mode, data, "1000000", str(rounds), str(chunks)],
@@ -78,7 +78,7 @@ def copy(data, rounds, out_path, chunks):
             times = [float(l.split("\t")[1]) for l in p.stdout.splitlines() if l.count("\t") >= 2]
             check = p.stdout.splitlines()[-1].split("\t")[2] if times else ""
             steady = times[1:] if len(times) > 1 else times
-            rows.append(("par_copy", mode, par, par + 1, round(statistics.median(steady)),
+            rows.append(("par_copy", mode, par, round(statistics.median(steady)),
                          round(min(times)), round(user, 2), round(wall, 2), check))
     table(rows, out_path)
 

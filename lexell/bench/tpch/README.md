@@ -79,15 +79,14 @@ Both servers are confined to `TPCH_CPUS` (default `0-7`), half of this
 16-thread machine, leaving the other half for everything else. They run one
 at a time, so each sees the same set. Neither is CPU-capped by default;
 `LEXDB_CPU_QUOTA` and `PG_CPU_QUOTA` add a quota on top. lexdb is
-deliberately **not** capped to one core: its SQL execution is one thread,
-but checkpoint encode runs on the `par.map` pool (`LEXDB_CKPT_POOL=1` on
-the checkpoint branch) and its I/O helpers use other cores. A 100% quota
+deliberately **not** capped to one core: large queries and checkpoint encoding
+use Worker Cells, and I/O helpers use other cores. A 100% quota
 would make the pool's threads contend for one core and measure an
 artificial server, not lexdb. PostgreSQL gets `shared_buffers=12GB`;
-`LEXDB_CPU_QUOTA=400%` plus `LXL_PAR=3` gives lexdb the same four-way
+`LEXDB_CPU_QUOTA=400%` plus `LXL_WORKERS=3` gives lexdb the same four-way
 budget as PostgreSQL's leader + 3 workers, for a separately reported run.
 lexdb's cache defaults to a quarter of RAM; `LEXDB_CACHE_MB` passes
-through, as do `LEXDB_CKPT_POOL` and `LXL_PAR` (systemd-run does not
+through, as do `LEXDB_CKPT_POOL` and `LXL_WORKERS` (systemd-run does not
 inherit them). Both are warm.
 
 TPC-H is read-only: after the load there is no new log, so checkpoints are
@@ -121,7 +120,7 @@ name, rows, median/min/max wall ms, median/min/max CPU ms, MD5, status),
 | `LEXDB_CPU_QUOTA` | unset | lexdb's cgroup quota; `400%` budget-matches PG |
 | `PG_CPU_QUOTA` | unset | PostgreSQL's cgroup quota; unset for none |
 | `LEXDB_CKPT_POOL` | lexdb's default | `1` enables the parallel checkpoint encode on the checkpoint branch |
-| `LXL_PAR` | lexdb's default | par.map threads (`0` runs the caller's thread only) |
+| `LXL_WORKERS` | lexdb's default | Worker Cell limit (at most 31 and CPUs minus one; 0 or 1 disables fan-out) |
 | `POSTGRES` | `command -v postgres` | PostgreSQL server binary |
 | `LEXDB_PORT`, `PG_PORT` | `5598`, `5599` | ports |
 

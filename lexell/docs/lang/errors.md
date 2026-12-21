@@ -400,22 +400,6 @@ fn f() {
 // error: argument 1 of Scope.start
 ```
 
-**`par.map: the closure is not a kernel: it can reach <what> (<call>)`**, then
-the chain of calls. The closure, or something it calls, does I/O, parks, uses a
-`var` global, calls a C function that is not `pure`, or touches an `rc` handle.
-**`par.map: the closure changes '<x>', which it captures`**: it may only read
-what it captures. Compute in the closure and return the value.
-
-```lxl
-import "par"
-
-fn f(xs: &[]int) {
-    var total = 0
-    let ys = par.map(xs, fn(x: &int): int { total += x; return x })
-}
-// error: the closure changes 'total'
-```
-
 ## Run-time stops
 
 A stopped program prints `Lexell: <message> at <file>:<line>` to stderr and

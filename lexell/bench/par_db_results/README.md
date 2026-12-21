@@ -1,4 +1,4 @@
-# par.map database-kernel results
+# Historical database-kernel results
 
 The raw tables behind [design/par-db-perf.md](../../design/par-db-perf.md),
 made on 2026-11-14 on an 8-core/16-thread Ryzen, Linux, `-O`.
@@ -14,7 +14,9 @@ made on 2026-11-14 on an 8-core/16-thread Ryzen, Linux, `-O`.
 | `queries.txt` | the query list used by `measure.py` and `pgmeasure.py` |
 | `pgmeasure.py` | a small wall-time harness for PostgreSQL |
 
-The `LXL_PAR` column is the pool size: 0 is a loop on the calling thread, 1
+These measurements used the retired pool, not Cells. The original pool-size column is labeled `legacy_pool_size` here.
+
+The `legacy_pool_size` column is the pool size: 0 is a loop on the calling thread, 1
 is 2 threads, 3 is 4 and 7 is 8. `median_ms` drops the first round (lazy
 pool start). `user_s` is the process's user and system CPU, from
 `getrusage(RUSAGE_CHILDREN)`, for the whole program including reading the
