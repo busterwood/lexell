@@ -4473,7 +4473,13 @@ static void rt_poll(bool block, const char* w) {
                 if (wait < 0 || wait > rem) wait = rem;   /* wake when the idle time is up */
             }
         }
+#ifdef RT_CELLS
+        /* Design 8.4: nring joins rt_nio, so a Cell parked on a ring spins on its
+           peers' rings in the adaptive window before the 8.3 sleep handshake. */
+        if (wait != 0 && (rt_nio || rt_wake_has_waits()) && rt_spin_ns && !spun) {
+#else
         if (wait != 0 && rt_nio && rt_spin_ns && !spun) {
+#endif
             spun = true;
             int64_t win = rt_spin_adapt ? rt_spin_cur : rt_spin_ns;
             int64_t now = rt_mono();
@@ -4481,8 +4487,18 @@ static void rt_poll(bool block, const char* w) {
             if (win) {
                 int64_t end = now + (wait > 0 && wait < win ? wait : win);
                 do {
+#ifdef RT_CELLS
+                    /* Scan ring/join waits directly: pure ring traffic needs no
+                       system call. Poll epoll/io_uring only when there is I/O,
+                       signals, jobs or the uring to service, as before. */
+                    rt_wake_scan_current();
+                    if (!rt_rq_head && (rt_nio || rt_nsig || rt_njobs || rt_ring >= 0)) {
+#endif
                     if (rt_ring >= 0) { rt_ur_submit(0, 0); rt_ur_reap(ev, 256); }
                     else rt_epoll_events(ev, SYS4(S_EPOLL_WAIT, rt_epfd, ev, 256, 0));
+#ifdef RT_CELLS
+                    }
+#endif
                 } while (!rt_rq_head && !rt_pool_done() && rt_mono() < end);
                 if (rt_rq_head && idle_from) { rt_spin_note(rt_mono() - idle_from); idle_from = 0; }
             }
