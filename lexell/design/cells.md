@@ -1540,6 +1540,36 @@ accepted.
     already current; `rtx_win.lxl` was restored after local mingw symbol
     churn with no Windows source change. The 56-byte plain-limit wording in
     this note was reconciled to 64 bytes.
+- **In-process C pthread references (fixed 3.8 GHz, 2026-12-21):**
+  `tools/cells/thread_ref.c` runs the same three workloads between pthreads in
+  one process, using either canonical `pthread_mutex_t` + `pthread_cond_t`
+  bounded queues (`--mutex`, default) or lock-free C11 atomic SPSC rings with
+  inline slots and pause spinning (`--atomic`); message queues hold values
+  inline (no per-message heap allocation), and the pipe variant passes
+  pointers to 8 preallocated 1 MiB buffers around a 3-thread ring. Both
+  mechanisms passed ASan/UBSan/TSan smoke and repeated correctness runs.
+  Fixed-3.8 GHz (`cpu-boost off`, max 3,801,000 kHz, exclusive lock, load
+  average 1.1-1.3; Cells and thread_ref pinned CPUs 4/5/6, OS pipe reference
+  in the same session):
+  * ping-pong 1M `--pin` (`taskset -c 4-7`): Cells median 292.7 ms (292.7
+    ns/roundtrip); C mutex+condvar median 6.160 s (6160 ns/roundtrip); C
+    atomic SPSC median 224.1 ms (224.1 ns/roundtrip); two-process OS pipes
+    median 6.110 s (6110 ns/roundtrip). Cells is 21.0x lower latency than
+    mutex threads and 20.9x lower than OS pipes, and 1.31x slower than the
+    hand-written atomic spin ring.
+  * worker 1M messages (`200000 5`, `taskset -c 4,5`): Cells median 46.59 ms
+    (46.6 ns/message); C mutex median 107.42 ms (107.4 ns/message); C atomic
+    median 34.04 ms (34.0 ns/message); OS pipes median 498.34 ms (498.3
+    ns/message). Cells is 2.31x faster than mutex threads, 10.7x faster than
+    OS pipes, and 1.37x slower than the atomic spin ring.
+  * 1 MiB pipe, 1024 chunks (1 GiB logical, `taskset -c 4-7`): Cells 3-Cell
+    ring median 1.533 ms = 700.6 GB/s; C mutex pointer-ring median 1.381 ms =
+    777.3 GB/s; C atomic pointer-ring median 0.116 ms = 9.30 TB/s; two-process
+    OS pipe median 335.3 ms = 3.203 GB/s. Cells is 219x faster than the OS
+    pipe, 1.11x behind C mutex here, and 13.3x behind the raw atomic pointer
+    ring. The C pipe references pass raw pointers with no ownership checks;
+    the Cells pipe payload is still the boxed Tier-B `ArenaBuf` path with the
+    ring directory lock, a candidate for a later fast path.
 - **Still open:** full acceptance of M2; full AC3 scale (the 8-Cell 128-task
   mesh uses tier-A messages; `reply.lxl` covers request/reply endpoints
   without that task mesh); the remaining AC4 pieces (address/`keyOf`
