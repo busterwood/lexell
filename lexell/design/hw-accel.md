@@ -381,6 +381,46 @@ build, command, instruction/cycle delta and the reason it was reverted.)
   and multi-block scans (see §7).
 
 
+### M5 — EVEX, multi-versioning and LexDB (2026-12-21, commits `15bb488d`, `047b2b37`, `58167035`)
+
+- **EVEX encoder:** `x64.lxl` gains `evexHead/evexRR/evexRM` (all 0..31 zmm
+  registers, masks k0..k7, `{z}`, broadcast, 128/256/512 lengths, compressed
+  `disp8*N` tuple scales 1..64 with disp32/RIP/absolute/SIB fallbacks) and the
+  required move/integer/compare/rotate/ternary/popcnt/compress/mask-move/permute/
+  shift/IFMA/VAES/VPCLMUL instruction wrappers, plus 512-bit f64 arithmetic and
+  compare/mask wrappers needed by vector loops.  `x64_encode_test.py` random and
+  explicit cases cover zmm16..31, masks, zeroing, broadcast, k-destination
+  compares, register-only `vpcompressq`, and disp8*N boundaries; 33,075/110,261
+  instruction batches match GNU as/objdump byte for byte.
+- **Multi-versioning and `--arch`:** `-O` f64 element-wise loops with dynamic
+  span >=32 branch once in the preheader on `(rt_hw_caps & HW_AVX512_HEAVY_OK)`
+  (inline RIP load, no call) into an 8-wide zmm body with `{k1}` masked tail
+  (`vmovdqu8 zmm{k}{z}` load/store, k1 via bzhi/kmovq), otherwise the existing
+  4-wide ymm AVX2 loop plus scalar tail.  zmm16..23 hold vector locals and
+  zmm24..31 are scratch; no zmm0..15, no EVEX in `rt_init`, no memory-destination
+  `vpcompress*`.  `--arch=x86-64-v3` is the default; `--arch=x86-64-v4` omits
+  the ymm fallback (native and C `-march=x86-64-v4`).  Results are bit-identical
+  across default/`v3`/`no-avx512`/`v4` for trip counts around 31..33 and tails.
+  Matmul A/B: instructions -42.1% but cycles +7.8%/+8.7% on this Zen 4 host
+  (double-pumped 512-bit ALU/store throughput plus per-invocation gate; the
+  required default zmm path is kept and the cycle regression is recorded rather
+  than claimed as a win; compute-heavy synthetic loop cycles -2.5% min).
+- **LexDB filter/bitpack:** an AVX-512 `IF_FILTER` select path uses
+  register-to-register `vpcompressq zmm_dst{k1}{z}, zmm_src` followed by
+  unaligned `vmovdqu64` stores for i64 index/value and 3-test conjunction
+  filters, with scalar `selIf` fallback and exact output order/semantics.
+  `bench/bitpack.lxl`: -21.2% instructions and -30.0% median/min cycles;
+  focused filter loops -77%..-80% instructions, -66%..-68% min cycles.  Single-row
+  primary-key SELECT binaries and the `lexdb` server binary are byte-identical
+  to HEAD, so real clickbench/tpch server queries neither regress nor change;
+  i32/pointer filters stay scalar.
+- **Deferred/negative:** int32/int64 checked arithmetic loops are not vectorized
+  (trap-point parity would need lane-wise overflow checks); `fvec` keeps its
+  specialized small triangular AVX2 path (no demonstrated 8-wide win);
+  `bench/strings.lxl`/json_bench were neutral/noise in M4 A/B (masked scans win
+  on long kernel workloads, not those parsers).
+
+
 ## 7. Milestone implementation log
 
 ### M4 — crypto, PQC and masked string/JSON kernels (2026-12-21, commits `5753f53a`, `1837124b`)
