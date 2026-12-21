@@ -133,6 +133,67 @@ at 1e9 bytes per second for the logical payload bytes (the handle moves around
 the ring; the data stays in the arena). Elapsed nanoseconds and throughput are
 printed for local comparison only; no timing is asserted here.
 
+## In-process pthread reference
+
+`thread_ref.c` is a standalone C reference that runs the same ping-pong, worker
+and 1 MiB pipeline workloads between pthreads in one process, comparing Cells
+with traditional C threads communicating through a bounded queue. Build it with
+gcc:
+
+    gcc -O2 -std=gnu11 -pthread -Wall -Wextra -o /tmp/cells_thread_ref lexell/tools/cells/thread_ref.c
+
+Its subcommands and optional arguments match the other references:
+`thread_ref pingpong [roundtrips]` (default 1000000),
+`thread_ref worker [messages] [reps]` (defaults 200000 and 1), and
+`thread_ref pipe [chunks] [chunk_bytes]` (defaults 1024 and 1048576). Each
+takes `--mutex` or `--atomic` after the subcommand or its arguments; the
+default is `--mutex`. Every run verifies all counts/checksums (and, for `pipe`,
+every byte of every returned buffer), exiting 0 on success, 1 on a mismatch or
+thread error and 2 on bad arguments. Output lines are `isolation none`,
+`threads 2` (or 3 for `pipe`), `mechanism mutex|atomic`, `verified ...` and
+`elapsed_ns`; `pipe` also prints `gbps_milli` as in `pipe.lxl`.
+
+The two queue mechanisms store messages inline in queue slots, never allocating
+an object per message:
+
+- `--mutex`: canonical bounded ring queues protected by one `pthread_mutex_t`
+  with `not_empty` and `not_full` condition variables; closing broadcasts both
+  condition variables and draining stops only when the queue is closed and
+  empty.
+- `--atomic`: lock-free C11 `<stdatomic.h>` single-producer/single-consumer
+  rings with power-of-two capacity, inline slots and acquire/release head/tail
+  publication; waits spin with `pause` and fall back to `sched_yield` after a
+  bounded spin count. Close publishes a release flag that the consumer
+  re-checks after observing an empty ring.
+
+`pingpong` uses two int64 queues with one sequence number in flight, pinning
+main to CPU 4 and the worker to CPU 5 and readying both at a
+`pthread_barrier_t` before the timer. `worker` creates one consumer pthread per
+repetition (main CPU 4, consumer CPU 5) with a capacity-64 queue of 16-byte
+`Msg` records and includes queue init, thread creation, sends, close, join and
+verification in the timer. `pipe` mirrors `pipe.lxl`'s three-thread ring (main
+CPU 4, relay1 CPU 5, relay2 CPU 6), handing pointers to W = 8 preallocated
+buffers around three capacity-16 queues, with WARMUP = 8 cycles before the
+timer, a NULL sentinel to stop the relays, and pattern verification outside the
+timer; the pointer handoff matches the Cells `ArenaBuf` zero-copy semantics.
+Elapsed nanoseconds and throughput are printed for local comparison only; no
+timing is asserted here.
+
+Smoke runs (shared bench lock):
+
+    flock -s ~/tpch/.bench.lock /tmp/cells_thread_ref pingpong 1000
+    flock -s ~/tpch/.bench.lock /tmp/cells_thread_ref pingpong 1000 --atomic
+    flock -s ~/tpch/.bench.lock /tmp/cells_thread_ref worker 1000 2 --atomic
+    flock -s ~/tpch/.bench.lock /tmp/cells_thread_ref pipe 20 --atomic
+
+For local comparisons, take the exclusive bench lock and keep the process on
+the bench CPUs (the process pins its threads internally to CPUs 4-6):
+
+    flock ~/tpch/.bench.lock taskset -c 4-7 /tmp/cells_thread_ref pingpong 1000000
+    flock ~/tpch/.bench.lock taskset -c 4-7 /tmp/cells_thread_ref worker
+    flock ~/tpch/.bench.lock taskset -c 4-7 /tmp/cells_thread_ref pipe
+    flock ~/tpch/.bench.lock taskset -c 4-7 /tmp/cells_thread_ref pingpong 1000000 --atomic
+
 ## Extended correctness checks
 
 `mesh.lxl` connects Cell 0 and seven workers in a directed ring. Each Cell
