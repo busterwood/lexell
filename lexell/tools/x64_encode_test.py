@@ -74,7 +74,7 @@ def mem_text(m):
 
 def gen(r):
     """One instruction: (encoder test line, as text)."""
-    k = r.randint(0, 37)
+    k = r.randint(0, 41)
     size = r.choice([1, 2, 4, 8])
     a, b = r.randint(0, 15), r.randint(0, 15)
     if k == 0:
@@ -83,6 +83,9 @@ def gen(r):
     if k == 1:
         op, sz = r.randint(0, 7), r.choice([4, 8])
         v = rnd_imm(r)
+        # the encoder writes `cmp r, 0` as `test r, r` (same flags), so its bytes differ from as's
+        if op == 7 and v == 0:
+            v = 1
         return f'alui {ALU[op]} {sz} {a} {v}', f'{ALU[op]} {REGS[sz][a]}, {v}'
     if k == 2:
         op = r.randint(0, 7)
@@ -207,12 +210,85 @@ def gen(r):
     if k == 32:
         return (f'cvtsi2sd {a} {b}', f'cvtsi2sd xmm{a}, {R64[b]}') if r.random() < 0.5 else \
                (f'cvttsd2si {a} {b}', f'cvttsd2si {R64[a]}, xmm{b}')
+    if k == 38:
+        op, oname = r.choice([('shl', 'shlx'), ('shr', 'shrx'), ('sar', 'sarx')])
+        sz = r.choice([4, 8])
+        d, s, c = r.randint(0, 15), r.randint(0, 15), r.randint(0, 15)
+        if r.random() < 0.3:
+            mt, ma = mem_text(rnd_mem(r))
+            return f'shxm {op} {sz} {d} {mt} {c}', f'{oname} {REGS[sz][d]}, {PTR[sz]} ptr {ma}, {REGS[sz][c]}'
+        return f'shx {op} {sz} {d} {s} {c}', f'{oname} {REGS[sz][d]}, {REGS[sz][s]}, {REGS[sz][c]}'
+    if k == 39:
+        sz = r.choice([4, 8])
+        d, s1, s2 = r.randint(0, 15), r.randint(0, 15), r.randint(0, 15)
+        if r.random() < 0.35:
+            mt, ma = mem_text(rnd_mem(r))
+            return f'andnm {sz} {d} {s1} {mt}', f'andn {REGS[sz][d]}, {REGS[sz][s1]}, {PTR[sz]} ptr {ma}'
+        return f'andn {sz} {d} {s1} {s2}', f'andn {REGS[sz][d]}, {REGS[sz][s1]}, {REGS[sz][s2]}'
+    if k == 40:
+        sz = r.choice([4, 8])
+        d, s, ix = r.randint(0, 15), r.randint(0, 15), r.randint(0, 15)
+        if r.random() < 0.35:
+            mt, ma = mem_text(rnd_mem(r))
+            return f'bzhim {sz} {d} {mt} {ix}', f'bzhi {REGS[sz][d]}, {PTR[sz]} ptr {ma}, {REGS[sz][ix]}'
+        return f'bzhi {sz} {d} {s} {ix}', f'bzhi {REGS[sz][d]}, {REGS[sz][s]}, {REGS[sz][ix]}'
+    if k == 41:
+        sz = r.choice([2, 4, 8])
+        d = r.randint(0, 15)
+        mt, ma = mem_text(rnd_mem(r))
+        return f'movbe {sz} {d} {mt}', f'movbe {REGS[sz][d]}, {PTR[sz]} ptr {ma}'
     if r.random() < 0.5:
         n = r.randint(0, 63)
         return (f'shldi {a} {b} {n}', f'shld {R64[a]}, {R64[b]}, {n}') if r.random() < 0.5 else \
                (f'shrdi {a} {b} {n}', f'shrd {R64[a]}, {R64[b]}, {n}')
     return (f'shld {a} {b}', f'shld {R64[a]}, {R64[b]}, cl') if r.random() < 0.5 else \
            (f'shrd {a} {b}', f'shrd {R64[a]}, {R64[b]}, cl')
+
+
+def explicit_cases():
+    """Fixed edge cases for the BMI/MOVBE encoders: high registers, memory operands, REX/66."""
+    cases = []
+    mems = [
+        (0, -1, 1, 0), (6, 2, 4, 8), (-1, -1, 1, 4096), (-2, -1, 1, -8),
+        (15, 14, 8, 16), (4, -1, 1, -128), (5, 3, 2, 128), (13, 12, 1, 0),
+    ]
+    memtexts = [mem_text(m) for m in mems]
+    for op, oname in (('shl', 'shlx'), ('shr', 'shrx'), ('sar', 'sarx')):
+        for sz in (4, 8):
+            regs = REGS[sz]
+            for d, s, c in [(0, 1, 2), (15, 14, 13), (8, 9, 10), (0, 15, 8),
+                            (5, 4, 5), (1, 0, 15), (12, 11, 10), (7, 6, 3)]:
+                cases.append((f'shx {op} {sz} {d} {s} {c}',
+                              f'{oname} {regs[d]}, {regs[s]}, {regs[c]}'))
+            for mt, ma in memtexts:
+                for d, c in [(0, 1), (15, 0), (8, 15), (5, 14)]:
+                    cases.append((f'shxm {op} {sz} {d} {mt} {c}',
+                                  f'{oname} {regs[d]}, {PTR[sz]} ptr {ma}, {regs[c]}'))
+    for sz in (4, 8):
+        regs = REGS[sz]
+        for d, s1, s2 in [(0, 1, 2), (15, 14, 13), (8, 9, 10), (0, 15, 8),
+                          (5, 4, 5), (1, 0, 15), (12, 11, 10), (7, 6, 3)]:
+            cases.append((f'andn {sz} {d} {s1} {s2}',
+                          f'andn {regs[d]}, {regs[s1]}, {regs[s2]}'))
+        for mt, ma in memtexts:
+            for d, s1 in [(0, 1), (15, 14), (8, 9), (7, 0)]:
+                cases.append((f'andnm {sz} {d} {s1} {mt}',
+                              f'andn {regs[d]}, {regs[s1]}, {PTR[sz]} ptr {ma}'))
+        for d, s, ix in [(0, 1, 2), (15, 14, 13), (8, 9, 10), (0, 15, 8),
+                         (5, 4, 5), (1, 0, 15), (12, 11, 10), (7, 6, 3)]:
+            cases.append((f'bzhi {sz} {d} {s} {ix}',
+                          f'bzhi {regs[d]}, {regs[s]}, {regs[ix]}'))
+        for mt, ma in memtexts:
+            for d, ix in [(0, 1), (15, 8), (8, 15), (5, 14)]:
+                cases.append((f'bzhim {sz} {d} {mt} {ix}',
+                              f'bzhi {regs[d]}, {PTR[sz]} ptr {ma}, {regs[ix]}'))
+    for sz in (2, 4, 8):
+        regs = REGS[sz]
+        for mt, ma in memtexts:
+            for d in (0, 5, 8, 15):
+                cases.append((f'movbe {sz} {d} {mt}',
+                              f'movbe {regs[d]}, {PTR[sz]} ptr {ma}'))
+    return cases
 
 
 def assemble(lines, t):
@@ -235,7 +311,7 @@ def main():
     ap.add_argument('--lxlc', default=LXLC)
     args = ap.parse_args()
     r = random.Random(args.seed)
-    cases = [gen(r) for _ in range(args.n)]
+    cases = explicit_cases() + [gen(r) for _ in range(args.n)]
     with tempfile.TemporaryDirectory() as t:
         inp = os.path.join(t, 'in.txt')
         with open(inp, 'w') as f:
