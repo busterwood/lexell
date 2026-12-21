@@ -1,7 +1,9 @@
 # Hardware acceleration roadmap and guardrails
 
 Status: design record and risk ledger, 2026-12-21, branch `feat/hw-roadmap` from
-main at `3b56e0c5`.  This is Milestone 1 of the roadmap.  It fixes the
+main at `6faed62c` (which added bounded MONITORX/MWAITX/UMWAIT ring waits in
+the kernel; M3 unifies the runtime capability bits with those guarded probes).
+This is Milestone 1 of the roadmap.  It fixes the
 capability contract, the `LXL_CPU` override grammar, the EVEX encoding shape,
 the seven microarchitectural guardrails, and the experiment protocol that every
 later milestone must follow.  No production code changes are part of M1.
@@ -64,7 +66,7 @@ and preserves it.
 | 11 | `HW_MPK` | CPUID leaf 7 ECX[4] (`OSPKE`) **and** a live `SYS_pkey_alloc(0, 0)` followed by `SYS_pkey_free` probe (catches KVM masking and seccomp filters) |
 | 12 | `HW_MWAITX` | AMD CPUID `0x80000001` ECX[29] **and** the timed startup self-test below |
 | 13 | `HW_WAITPKG` | Intel CPUID leaf 7 ECX[5] (`WAITPKG`) **and** the timed startup self-test below |
-| 14 | `HW_AESNI` | CPUID leaf 1 ECX[25] and SSSE3/SSE4.1 (routing gate for legacy AES-NI helpers) |
+| 14 | `HW_AESNI` | CPUID leaf 1 ECX[25] plus PCLMULQDQ/SSSE3/SSE4.1 (routing gate for legacy AES-NI helpers) |
 | 15 | `HW_BASE_V3` | set after `rt_cpu_check()` confirms the mandatory x86-64-v3 baseline |
 | 16..63 | reserved | must read zero; tests may use them for future features |
 
@@ -96,8 +98,8 @@ The existing Cells probe is kept and generalised:
 `LXL_CPU` is a comma/space/semicolon-separated token list, parsed once before
 capability probing:
 
-- `v3` or `x86-64-v3`: force `rt_hw_caps = 0` (all optional bits off), the CI
-  simulation of an OpenStack KVM v3 guest;
+- `v3` or `x86-64-v3`: clear all optional bits 0..14 (keep `HW_BASE_V3`, since
+  `rt_cpu_check` passed), the CI simulation of an OpenStack KVM v3 guest;
 - `no-avx512`, `no-avx512-heavy`, `no-shani`, `no-vaes512`, `no-gfni`,
   `no-ifma`, `no-adx`, `no-fsrm`, `no-clzero`, `no-rdpid`, `no-rdpru`,
   `no-mpk`, `no-mwaitx`, `no-waitpkg`, `no-aesni`: clear the named bit after
@@ -115,9 +117,9 @@ Existing `rt_has_shani()` / `rt_has_aesni()` call sites are rerouted through
 - Key 0 stays enabled (`00`) at all times.
 - Every Cell's `sigaltstack` lives on Key 0 (Linux enters signal handlers with
   `PKRU = 0x55555554`).
-- Keep at least one unused high key (Key 15 when available) with `AD = 1` so
-  `PKRU != 0` and AMD Zen's `XINUSE[PKRU]` state is never cleared to zero
-  across `sigreturn` `XRSTOR`.
+- Keep Key 15 unused with `AD = 1` (the Cell key pool holds at most 14 keys,
+  1..14) so `PKRU != 0` and AMD Zen's `XINUSE[PKRU]` state is never cleared to
+  zero across `sigreturn` `XRSTOR`.
 - The live `pkey_alloc`/`pkey_free` probe allocates and immediately frees a
   key before `rt_keys_init` allocates the Cell key pool.
 
@@ -183,8 +185,9 @@ Each peephole is a separate commit with isolated `lxlc` self-build,
 - Implement `rt_hw_caps` and the `LXL_CPU` parser in `native/rt.c`; mirror the
   capability state in `rt.h`, regenerate `rt.lxl`/`rtx.lxl`/`rtx_cells.lxl`
   with `gen_rt.py`/`gen_rtx.py` and verify the seed fixed point.
-- Generalise the existing Cells `MONITORX`/`MWAITX`/`WAITPKG` path to the
-  unified bits and keep the existing re-check-after-arm and slice limits.
+- Generalise the existing Cells and kernel `MONITORX`/`MWAITX`/`WAITPKG` paths
+  to the unified bits and keep the existing re-check-after-arm and slice limits
+  (the kernel intrinsics and ring wait paths landed in `6faed62c`).
 - Add the live MPK key probe and Key 15 `AD=1` signal hardening; keep Key 0
   and signal stacks on Key 0.
 
