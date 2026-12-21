@@ -380,6 +380,98 @@ build, command, instruction/cycle delta and the reason it was reverted.)
   at 1024 B and smaller sets stay on the AVX2 path.  Kept kernel wins on 64 KiB
   and multi-block scans (see §7).
 
+### M6: 1 GiB direct map, MBA and LBR stack MSRs — deferred
+
+- **1 GiB direct-map pages:** deferred because Limine owns/shares the HHDM page
+  tables (`kernelCr3` and upper-half entries reused by `newUserPml4`); changing
+  PDPT PS=1 entries in place would require validating holes/MMIO attributes and
+  cross-core TLB shootdowns and risks boot corruption.  Requires a future
+  kernel-owned direct-map hierarchy built from PMM frames for usable ranges.
+- **AMD PQoS MBA:** host reports `mba`, but the base/throttle MSR packing was not
+  verified from local sources; left at firmware default (100% DRAM), no risky
+  WRMSR added.
+- **AMD LBR v2 stack capture/freeze:** CPUID probing and `DBG_EXTN_CFG.LBRV2EN`
+  enable are implemented safely, but FROM/TO stack MSRs and freeze-on-trap
+  control bits are absent from local verified headers, so `/proc/ffdc_lbr` is a
+  non-faulting scaffold (`pairs=0`) rather than hardware capture.
+
+## 7. Milestone implementation log
+
+
+### M3 — runtime capability contract, waits and MPK (2026-12-21)
+
+- Added `uint64_t rt_hw_caps` and `uint64_t lxllib_hw_caps(void)` to the
+  ordinary and Cells native runtimes (`native/rt.c`), the hosted C runtime
+  (`rt.h`) and the Windows native runtime (`native/rt_win.c`).  The accessor is
+  declared in `native/lxlrt.h` (the native header parser accepts functions, not
+  global variables; `rt_hw_caps` is still a non-static exported symbol in every
+  runtime) and every runtime is regenerated into `rt.lxl`, `rtx.lxl`,
+  `rtx_cells.lxl` and `rtx_win.lxl`.
+- `rt_hw_init()` runs once from `rt_init` after `rt_cpu_check()` and before
+  `rt_keys_init()`/`rt_cell_enter()`: CPUID/OS probing (XGETBV only behind
+  OSXSAVE+AVX), live `pkey_alloc`/`pkey_free` for `HW_MPK`, independent timed
+  self-tests for `HW_MWAITX` and `HW_WAITPKG` (100-cycle C0 wait, temporary
+  SIGILL recovery, 1,500-cycle cutoff), the full `LXL_CPU` grammar and
+  `LXL_MWAIT=0`.  Features disabled by an override skip their live probe.
+  `rt_mwait_init()` now derives the Cells wait kind from the caps bits and only
+  calibrates the TSC.
+- Corrected the design-table CPUID leaf for `HW_CLZERO` to AMD64 APM
+  `0x80000008 EBX[0]` after checking Zen 4 (`0x80000001 EBX[0]` is clear on the
+  host while Linux exposes `clzero`).  `LXL_CPU=v3` clears optional bits 0..14
+  and keeps `HW_BASE_V3`; `HW_AESNI` includes PCLMULQDQ because the legacy
+  AES-GCM helpers use it.
+- `rt_has_shani()`/`rt_has_aesni()` read the mask directly (no lazy CPUID cache),
+  so `LXL_CPU=v3`, `no-shani` and `no-aesni` route SHA-NI/AES-NI to the scalar
+  fallback.  MPK hardening reserves Key 15 (`RT_CM_KEYS_MAX=14`, never allocated,
+  `AD=1` in every PKRU value) and uses the live MPK bit so `no-mpk`/`v3`/seccomp
+  disable key allocation safely.
+- Verification: `reseed.sh` fixed point and `seed_check.py` pass; conformance
+  986/986 both default and `LXL_CPU=v3`; compiler/cells tests (including
+  `spin_multiwait`, `stress_mpk_write`, `cell_isolation`, `fault_sibling_mpk`)
+  pass under default, `v3`, `no-mpk`, `no-mwaitx` and `LXL_MWAIT=0`; crypto lib
+  tests 10/10 default and `v3`; host mask `0xdeff` before the CLZERO correction
+  (`0xdfff` after) and `0x8000` under `LXL_CPU=v3`, identical native/`--c`.
+- Startup A/B (trivial `-O` program, 7 interleaved pinned runs under the bench
+  lock): baseline 8,886 instructions; new default 13,138 (+47.9%); new
+  `LXL_CPU=v3` 11,056 (+24.4%).  Minimal-environment control: 1,920 -> 2,368
+  (+448; `v3` 2,188, +268).  The full-environment delta is the one-time scan of
+  the 211-entry environment for `LXL_CPU`/`LXL_MWAIT` (the native `getenv` is a
+  linear scan); steady-state and kernel/probe work is unaffected.  The probe
+  itself costs ~180 instructions.
+
+### M4 — crypto, PQC and masked string/JSON kernels (2026-12-21, commits `5753f53a`, `1837124b`)
+
+- **SHA-256/SHA-1:** existing SHA-NI block helpers now route through `rt_hw_caps`;
+  64 KiB hashing is -92.8% instructions versus scalar (`v3`/`no-avx512`) with
+  bit-identical digests.  `crypto_hash.lxl` adds `sha384Chunks`/`sha512Chunks`
+  backed by the 8-way AVX-512 `lxllib_sha512_chunks8` runtime helper (zmm lanes,
+  `vprolq`/`vpternlogq`, lane padding identical to `sha512Block`) and LexCAS
+  `packBinaryWithAlg` batches full 64 KiB SHA-384 chunks.
+- **AES-GCM:** existing `lxllib_aes_gcm_*` internals gain a VAES/VPCLMULQDQ bulk
+  path (`HW_VAES512`, >=256 B): 16-block zmm CTR and multi-block GHASH
+  aggregation, keeping AES-NI for small inputs and software for non-AESNI.
+  Bench default vs `no-vaes512`: 11.57M vs 26.64M instructions (-56.6%); vs
+  software `v3`: -99.7%; seal/open parity and tamper tests included.
+- **PQC:** `lxllib_keccak_f1600_x4` (4 independent states in ymm lanes under
+  AVX512F/VL) batches ML-KEM-1024 matrix A and ML-DSA-87 `dsaComputeMatrixA`
+  SHAKE128 sampling with scalar fallback; `lxllib_mlkem_ntt_avx512` supplies a
+  16-wide zmm NTT (scalar steps 4/2) with an isolated A/B of -8.84% instructions
+  and -7.0% median cycles.  ML-KEM/ML-DSA tests and ACVP KATs pass on native,
+  `--c` and `LXL_CPU=v3`.
+- **Strings/JSON:** runtime `rt_find1`/`rt_find_set`/`rt_find_str`/`rt_find_pair`
+  gain 64-byte AVX-512 masked-tail scans (`vmovdqu8 zmm{k}{z}`), and
+  `json_scan.lxl` uses gated zmm helper paths for whitespace, plain-ASCII string,
+  string and container scans.  Benchmarks show -41% to -81% instructions on
+  long scans with identical hashes across default/`v3`/`no-avx512`, native/`--c`;
+  guard-page tests confirm no over-read.  GCC 16's IPA-CP miscompile in the C
+  backend (`MAX_EXPR` jump function narrowing `from`) was worked around with a
+  branchless normalization in the find helpers.  `strings.lxl`'s 32-byte VB
+  helpers and JSON UTF-8/unescape remain AVX2/scalar by design.
+- **Verification:** full conformance 986/986 under default, `v3`, `no-avx512`;
+  compiler tests 136 + unit/cells pass; full library suite 537 passed, 0 failed;
+  crypto/string/JSON matrices pass default, `v3`, `no-vaes512`, `no-avx512`,
+  `no-shani`, `no-aesni`; reseed fixed point and `seed_check.py` pass; win64
+  scans compile/run under Wine.
 
 ### M5 — EVEX, multi-versioning and LexDB (2026-12-21, commits `15bb488d`, `047b2b37`, `58167035`)
 
@@ -419,7 +511,6 @@ build, command, instruction/cycle delta and the reason it was reverted.)
   specialized small triangular AVX2 path (no demonstrated 8-wide win);
   `bench/strings.lxl`/json_bench were neutral/noise in M4 A/B (masked scans win
   on long kernel workloads, not those parsers).
-
 
 ### M6 — LexVM and LexKernel (2026-12-21, commits `4f04a91a`, `23429e99`, `84f450ec`)
 
@@ -475,96 +566,3 @@ build, command, instruction/cycle delta and the reason it was reverted.)
   x64_encode_test 33,198 instructions identical (seeds 1/2); reseed fixed point.
   Final quick gate results are reported with the hand-off.
 
-
-### M6: 1 GiB direct map, MBA and LBR stack MSRs — deferred
-
-- **1 GiB direct-map pages:** deferred because Limine owns/shares the HHDM page
-  tables (`kernelCr3` and upper-half entries reused by `newUserPml4`); changing
-  PDPT PS=1 entries in place would require validating holes/MMIO attributes and
-  cross-core TLB shootdowns and risks boot corruption.  Requires a future
-  kernel-owned direct-map hierarchy built from PMM frames for usable ranges.
-- **AMD PQoS MBA:** host reports `mba`, but the base/throttle MSR packing was not
-  verified from local sources; left at firmware default (100% DRAM), no risky
-  WRMSR added.
-- **AMD LBR v2 stack capture/freeze:** CPUID probing and `DBG_EXTN_CFG.LBRV2EN`
-  enable are implemented safely, but FROM/TO stack MSRs and freeze-on-trap
-  control bits are absent from local verified headers, so `/proc/ffdc_lbr` is a
-  non-faulting scaffold (`pairs=0`) rather than hardware capture.
-
-
-## 7. Milestone implementation log
-
-### M4 — crypto, PQC and masked string/JSON kernels (2026-12-21, commits `5753f53a`, `1837124b`)
-
-- **SHA-256/SHA-1:** existing SHA-NI block helpers now route through `rt_hw_caps`;
-  64 KiB hashing is -92.8% instructions versus scalar (`v3`/`no-avx512`) with
-  bit-identical digests.  `crypto_hash.lxl` adds `sha384Chunks`/`sha512Chunks`
-  backed by the 8-way AVX-512 `lxllib_sha512_chunks8` runtime helper (zmm lanes,
-  `vprolq`/`vpternlogq`, lane padding identical to `sha512Block`) and LexCAS
-  `packBinaryWithAlg` batches full 64 KiB SHA-384 chunks.
-- **AES-GCM:** existing `lxllib_aes_gcm_*` internals gain a VAES/VPCLMULQDQ bulk
-  path (`HW_VAES512`, >=256 B): 16-block zmm CTR and multi-block GHASH
-  aggregation, keeping AES-NI for small inputs and software for non-AESNI.
-  Bench default vs `no-vaes512`: 11.57M vs 26.64M instructions (-56.6%); vs
-  software `v3`: -99.7%; seal/open parity and tamper tests included.
-- **PQC:** `lxllib_keccak_f1600_x4` (4 independent states in ymm lanes under
-  AVX512F/VL) batches ML-KEM-1024 matrix A and ML-DSA-87 `dsaComputeMatrixA`
-  SHAKE128 sampling with scalar fallback; `lxllib_mlkem_ntt_avx512` supplies a
-  16-wide zmm NTT (scalar steps 4/2) with an isolated A/B of -8.84% instructions
-  and -7.0% median cycles.  ML-KEM/ML-DSA tests and ACVP KATs pass on native,
-  `--c` and `LXL_CPU=v3`.
-- **Strings/JSON:** runtime `rt_find1`/`rt_find_set`/`rt_find_str`/`rt_find_pair`
-  gain 64-byte AVX-512 masked-tail scans (`vmovdqu8 zmm{k}{z}`), and
-  `json_scan.lxl` uses gated zmm helper paths for whitespace, plain-ASCII string,
-  string and container scans.  Benchmarks show -41% to -81% instructions on
-  long scans with identical hashes across default/`v3`/`no-avx512`, native/`--c`;
-  guard-page tests confirm no over-read.  GCC 16's IPA-CP miscompile in the C
-  backend (`MAX_EXPR` jump function narrowing `from`) was worked around with a
-  branchless normalization in the find helpers.  `strings.lxl`'s 32-byte VB
-  helpers and JSON UTF-8/unescape remain AVX2/scalar by design.
-- **Verification:** full conformance 986/986 under default, `v3`, `no-avx512`;
-  compiler tests 136 + unit/cells pass; full library suite 537 passed, 0 failed;
-  crypto/string/JSON matrices pass default, `v3`, `no-vaes512`, `no-avx512`,
-  `no-shani`, `no-aesni`; reseed fixed point and `seed_check.py` pass; win64
-  scans compile/run under Wine.
-
-### M3 — runtime capability contract, waits and MPK (2026-12-21)
-
-- Added `uint64_t rt_hw_caps` and `uint64_t lxllib_hw_caps(void)` to the
-  ordinary and Cells native runtimes (`native/rt.c`), the hosted C runtime
-  (`rt.h`) and the Windows native runtime (`native/rt_win.c`).  The accessor is
-  declared in `native/lxlrt.h` (the native header parser accepts functions, not
-  global variables; `rt_hw_caps` is still a non-static exported symbol in every
-  runtime) and every runtime is regenerated into `rt.lxl`, `rtx.lxl`,
-  `rtx_cells.lxl` and `rtx_win.lxl`.
-- `rt_hw_init()` runs once from `rt_init` after `rt_cpu_check()` and before
-  `rt_keys_init()`/`rt_cell_enter()`: CPUID/OS probing (XGETBV only behind
-  OSXSAVE+AVX), live `pkey_alloc`/`pkey_free` for `HW_MPK`, independent timed
-  self-tests for `HW_MWAITX` and `HW_WAITPKG` (100-cycle C0 wait, temporary
-  SIGILL recovery, 1,500-cycle cutoff), the full `LXL_CPU` grammar and
-  `LXL_MWAIT=0`.  Features disabled by an override skip their live probe.
-  `rt_mwait_init()` now derives the Cells wait kind from the caps bits and only
-  calibrates the TSC.
-- Corrected the design-table CPUID leaf for `HW_CLZERO` to AMD64 APM
-  `0x80000008 EBX[0]` after checking Zen 4 (`0x80000001 EBX[0]` is clear on the
-  host while Linux exposes `clzero`).  `LXL_CPU=v3` clears optional bits 0..14
-  and keeps `HW_BASE_V3`; `HW_AESNI` includes PCLMULQDQ because the legacy
-  AES-GCM helpers use it.
-- `rt_has_shani()`/`rt_has_aesni()` read the mask directly (no lazy CPUID cache),
-  so `LXL_CPU=v3`, `no-shani` and `no-aesni` route SHA-NI/AES-NI to the scalar
-  fallback.  MPK hardening reserves Key 15 (`RT_CM_KEYS_MAX=14`, never allocated,
-  `AD=1` in every PKRU value) and uses the live MPK bit so `no-mpk`/`v3`/seccomp
-  disable key allocation safely.
-- Verification: `reseed.sh` fixed point and `seed_check.py` pass; conformance
-  986/986 both default and `LXL_CPU=v3`; compiler/cells tests (including
-  `spin_multiwait`, `stress_mpk_write`, `cell_isolation`, `fault_sibling_mpk`)
-  pass under default, `v3`, `no-mpk`, `no-mwaitx` and `LXL_MWAIT=0`; crypto lib
-  tests 10/10 default and `v3`; host mask `0xdeff` before the CLZERO correction
-  (`0xdfff` after) and `0x8000` under `LXL_CPU=v3`, identical native/`--c`.
-- Startup A/B (trivial `-O` program, 7 interleaved pinned runs under the bench
-  lock): baseline 8,886 instructions; new default 13,138 (+47.9%); new
-  `LXL_CPU=v3` 11,056 (+24.4%).  Minimal-environment control: 1,920 -> 2,368
-  (+448; `v3` 2,188, +268).  The full-environment delta is the one-time scan of
-  the 211-entry environment for `LXL_CPU`/`LXL_MWAIT` (the native `getenv` is a
-  linear scan); steady-state and kernel/probe work is unaffected.  The probe
-  itself costs ~180 instructions.
