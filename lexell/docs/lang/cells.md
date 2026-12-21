@@ -14,7 +14,8 @@ backend: `--c`, `--emit-c`, `--emit-c-json`, `--emit-obj`, `--kernel`,
 `--wasm` and `--target win64` refuse a cell program. This is an experimental
 worker subset, not the full design: it has plain value channels, paired endpoint
 arguments, fault containment, the Exchange Arena handles (`ArenaBuf`,
-`ArenaStr`, `ArenaArray[T: copy]`) with zero-copy borrow views, and a tier-C
+`ArenaStr` and `ArenaArray[T]` over pointer-free plain copy elements of nonzero
+size) with zero-copy borrow views, and a tier-C
 deep-copy prototype (native Linux x86-64 only). General handles inside deep
 payloads, `Rx` endpoints in messages, and the C backend are not implemented
 here.
@@ -161,7 +162,8 @@ A channel payload is one of four kinds:
   have no `drop` method. A `value closed` type is plain only when every
   variant's fields are plain.
 - **An Exchange Arena handle**: `cell.ArenaBuf`, `cell.ArenaStr` or
-  `cell.ArenaArray[T: copy]` (see [Large buffers](#large-buffers)).
+  `cell.ArenaArray[T]`, where `T` is a pointer-free plain copy type of nonzero
+  size (see [Large buffers](#large-buffers)).
 - **An endpoint message record**: a `value record` of at most 64 bytes with
   top-level `cell.Tx[U]` fields as described above.
 - **A deep-send type** (tier C): `str`, `[]T`, fixed arrays `[N]T` of
@@ -212,12 +214,17 @@ never park: they return `SendError.Full(v)` and `Ok(None)` respectively.
 Three owned handles share the Exchange Arena, a key-0 area for values that
 cross Cells without copying:
 
-- `cell.arenaBuf(n)` allocates `n` bytes and returns `Result[ArenaBuf, CellError]`.
+- `cell.arenaBuf(n)` allocates `n` bytes (at most 1 GiB) and returns
+  `Result[ArenaBuf, CellError]`.
 - `cell.arenaStr(s)` copies the bytes of `s` (embedded NULs and exact length
-  kept) plus a trailing NUL and returns `Result[ArenaStr, CellError]`.
-- `cell.arenaArray[T: copy](xs)` copies the elements of `xs` and returns
-  `Result[ArenaArray[T], CellError]`. The element type must be a copy type, so
-  `ArenaArray[str]` and `ArenaArray[cell.ArenaBuf]` are refused.
+  kept) plus a trailing NUL and returns `Result[ArenaStr, CellError]`. The block
+  holds `len(s) + 1` bytes, so the string is at most 1 GiB - 1 bytes.
+- `cell.arenaArray[T](xs)` copies the elements of `xs` and returns
+  `Result[ArenaArray[T], CellError]`. The block holds `count * sizeof(T)` bytes
+  (at most 1 GiB). The element type must be a pointer-free plain copy type of
+  nonzero size: `ptr` (including a record or fixed array containing one), `str`,
+  functions and closures, types with a `drop` method, boxes and interfaces, and
+  zero-sized types such as `Unit` or empty value records are refused.
 
 All three are unique private handles (with a private `h: int` field and a
 `drop` method). `n < 0` is a panic; allocation failure, a full 4096-slot table
@@ -246,7 +253,10 @@ moved, and a view may be returned from a helper function whose parameter is a
 borrow of the handle. `bytesMut()` writes through to the block. A zero-length
 buffer or array is valid and gives an empty view. `get`/`set` bounds-check;
 using a released handle in `get`/`set` panics, and `bytes()`, `bytesMut()`,
-`str()` and `items()` panic on a released handle. A handle type is never
+`str()` and `items()` panic on a released handle. A `clone()` or
+concatenation of a `str()` view is an owned copy, not an alias of the arena
+block; cloning a `bytes()`/`items()` view keeps the same borrow of the handle,
+so the handle stays frozen while the clone lives. A handle type is never
 accepted inside a deep-send value.
 
 ```lxl
@@ -273,8 +283,10 @@ fn main() {
 ```
 
 The prototype tracks at most 4096 live arena slots process-wide shared by the
-three kinds (one mapping each, up to 1 GiB each) and uses no slab cache. It does
-not support FFI retention of a block while it is sent or dropped.
+three kinds (one mapping each: `arenaBuf` and `arenaArray` at most 1 GiB,
+`arenaStr` at most 1 GiB - 1 bytes of string because of its trailing NUL) and
+uses no slab cache. It does not support FFI retention of a block while it is
+sent or dropped.
 
 ## Joins, faults and cancellation
 

@@ -46,9 +46,11 @@
    transit slot with no receiver. Each release clears the slot and unmaps
    exactly its mapping, and rt_arena_live_count() is a lock-free atomic load
    for LXL_CHECK. ArenaStr stores its bytes plus a trailing NUL (slot len is
-   byte count + 1); its view has len slot_len - 1 and cap 0. ArenaArray stores
-   count * elem bytes and its view has len slot_len / elem. All three kinds
-   share the same 4096-slot table and 1 GiB per-allocation cap. */
+   byte count + 1, at most RT_ARENA_MAX_LEN, so a string is at most 1 GiB - 1
+   bytes); its view has len slot_len - 1 and the view marker cap 1, so
+   rt_str_dup copies it instead of sharing the arena slot. ArenaArray stores
+   count * elem bytes (at most 1 GiB) and its view has len slot_len / elem. All
+   three kinds share the same 4096-slot table and 1 GiB per-allocation cap. */
 
 #ifndef RT_CELL_ARENA_INC
 #define RT_CELL_ARENA_INC
@@ -144,6 +146,7 @@ static inline void rt_arena_clear_locked(rt_arena_slot* s, void** p_out, size_t*
 
 /* Map a fresh slot of kind and length want bytes; caller holds rt_ring_lock(). */
 static int64_t rt_arena_alloc_locked(unsigned owner, uint64_t want, uint32_t kind, void** p_out) {
+    if (!rt_arena_kind_ok(kind)) return 0;
     size_t maplen = rt_arena_map_len(want);
     if (!maplen) return 0;
     uint32_t idx = rt_arena_find_free_locked();
@@ -185,7 +188,7 @@ int64_t lxllib_arena_alloc(int64_t n) {
 }
 
 /* The kind-3 allocator used by lib/cell's arenaStr: the library still fills
-   the bytes itself (strToBytes + copy + trailing NUL); this only claims an
+   the bytes itself (strBytes view + copy + trailing NUL); this only claims an
    ArenaStr slot so the kind-checked registry and str_view stay type-safe. */
 int64_t lxllib_arena_alloc_kind(int64_t n, int64_t kind) {
     if (kind < 0 || kind > 255 || !rt_arena_kind_ok((uint32_t)kind)) return 0;
@@ -263,10 +266,13 @@ lxl_slice lxllib_arena_view(int64_t h, int64_t elem) {
 }
 
 /* Zero-copy &str view of an ArenaStr: the slot holds length bytes plus a
-   trailing NUL, and the view has cap 0 so it is never freed. Invalid, stale,
-   wrong-owner and transit handles return {0, 0, 0}. */
+   trailing NUL. The view carries cap 1 (a view marker, as rt_str_view_bytes
+   does): rt_str_dup copies it instead of treating it as static, and it is
+   never dropped because a &str borrow is not owned. An invalid, stale,
+   wrong-owner or transit handle returns the safe empty view {rt_empty, 0, 1}
+   (p non-NULL, len 0, cap 1) rather than a NULL pointer. */
 lxl_str lxllib_arena_str_view(int64_t h) {
-    lxl_str out = {0, 0, 0};
+    lxl_str out = {rt_empty, 0, 1};
     if (h <= 0) return out;
     rt_cell* self = RTC()->self;
     if (!self) return out;
@@ -277,7 +283,7 @@ lxl_str lxllib_arena_str_view(int64_t h) {
     if (s && s->owner == owner && s->kind == RT_ARENA_KIND_STR && s->len >= 1) {
         out.p = (char*)s->p;
         out.len = (uint32_t)(s->len - 1);
-        out.cap = 0;
+        out.cap = 1;
     }
     rt_ring_unlock();
     return out;

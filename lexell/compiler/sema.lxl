@@ -1238,10 +1238,33 @@ pub fn (pg: &Program) isCellArenaType(t: int): bool {
     return pg.tn(t) == 1 && pg.isCellArenaArrayDecl(d)
 }
 
-// Why an arena view/array builtin cannot name element type t ("" when T is copy).
+// Why an arena view/array builtin cannot name element type t: "" when t is a
+// pointer-free plain copy type of nonzero size (or a type parameter still
+// unresolved, which the concretion checks), else the reason. Unit, empty value
+// records and other zero-sized types are refused because the arena allocation
+// would be zero bytes and the view could not form items.
 pub fn (pg: mut &Program) cellArenaElemWhy(t: int): str {
-    if pg.isCopy(t) { return "" }
-    return "T must be a copy type, not " + pg.tstr(t)
+    let pt = pg.cellPlainTri(t)
+    if pt < 0 { return "" }
+    if pt == 0 {
+        return "T must be a pointer-free plain copy type, not " + pg.tstr(t) + " (" + pg.cellPlainWhy(t) + ")"
+    }
+    if !pg.isCopy(t) { return "T must be a copy type, not " + pg.tstr(t) }
+    if pg.cellZeroSized(t) {
+        return "T must be a plain copy type of nonzero size, not " + pg.tstr(t) + " (a zero-sized type)"
+    }
+    return ""
+}
+
+// Why a canonical arena handle type t is not a valid arena type: "" when t is
+// valid (ArenaBuf, ArenaStr, or ArenaArray[T] with a valid element), "?..." while
+// an element type is still a type parameter, else the reason.
+fn (pg: mut &Program) cellArenaTypeWhy(t: int): str {
+    if !pg.isCellArenaType(t) { return "" }
+    if pg.tk(t) != TK_INST || pg.tn(t) != 1 { return "" }
+    let et = pg.ti(t, 0)
+    if pg.cellPlainTri(et) < 0 { return "?a type parameter" }
+    return pg.cellArenaElemWhy(et)
 }
 
 // What an endpoint-message record scan found. Private to sema: a channel message T with
@@ -1268,7 +1291,12 @@ fn (pg: &Program) cellEpNone(): CellEpInfo {
 // data or a canonical cell arena handle, never another endpoint message (that would make
 // the endpoint-message graph cyclic). "" when valid, "?" when undecided, else the reason.
 fn (pg: mut &Program) cellEpInnerWhy(u: int): str {
-    if pg.isCellArenaType(u) { return "" }
+    if pg.isCellArenaType(u) {
+        let aw = pg.cellArenaTypeWhy(u)
+        if len(aw) == 0 { return "" }
+        if cellWhyUnknown(&aw) { return "?" }
+        return "a cell.Tx message type must be a sendable channel payload, not " + pg.tstr(u) + " (" + aw + ")"
+    }
     if pg.cellEpDirectTx(u) {
         return "a cell.Tx message type cannot itself be a channel endpoint message, not " + pg.tstr(u)
     }
@@ -1434,6 +1462,12 @@ pub fn (pg: mut &Program) cellEndpointIsMsg(t: int): bool {
 // Why t is not a valid channel payload (plain, canonical ArenaBuf, endpoint
 // message or deep-send value).
 fn (pg: mut &Program) cellPayloadWhy(t: int): str {
+    if pg.isCellArenaType(t) {
+        let aw = pg.cellArenaTypeWhy(t)
+        if len(aw) == 0 { return "" }
+        if cellWhyUnknown(&aw) { return aw[1..len(aw)].clone() }
+        return aw
+    }
     let ep = pg.cellEpInfo(t)
     if len(ep.why) > 0 { return ep.why }
     let dt = pg.cellDeepTri(t)
@@ -1450,7 +1484,11 @@ fn (pg: mut &Program) cellPayloadWhy(t: int): str {
 // top-level cell.Tx fields of at most 64 bytes, 4 deep-send value (tier C), 0 not
 // allowed, -1 undecided (a type parameter).
 pub fn (pg: mut &Program) cellPayloadTri(t: int): int {
-    if pg.isCellArenaType(t) { return 2 }
+    if pg.isCellArenaType(t) {
+        let aw = pg.cellArenaTypeWhy(t)
+        if len(aw) == 0 { return 2 }
+        return if cellWhyUnknown(&aw) { -1 } else { 0 }
+    }
     let ep = pg.cellEpInfo(t)
     if ep.ok { return 3 }
     if len(ep.why) > 0 { return 0 }
@@ -1479,8 +1517,11 @@ pub fn (pg: mut &Program) cellPayloadFits(t: int): bool {
 }
 
 pub fn (pg: mut &Program) cellPayloadSize(t: int): int {
-    // The canonical ArenaBuf is one int handle: { h: int } is 8 bytes inline.
-    if pg.isCellArenaType(t) { return 8 }
+    // The canonical arena handle is one int handle: { h: int } is 8 bytes inline.
+    if pg.isCellArenaType(t) {
+        if len(pg.cellArenaTypeWhy(t)) > 0 { return -1 }
+        return 8
+    }
     let ep = pg.cellEpInfo(t)
     if ep.ok { return ep.size }
     return pg.cellPlainSize(t)
@@ -1643,6 +1684,49 @@ pub fn (pg: mut &Program) cellPlainTri(t: int): int {
     if len(w) == 0 { return 1 }
     if cellWhyUnknown(&w) { return -1 }
     return 0
+}
+
+// Whether a plain type is zero-sized in the native layout (mirroring lower/emit):
+// an empty value record (std.Unit, for example), a value record whose fields are
+// all zero-sized, or a fixed array of a zero-sized element ([0]T has one backing
+// element, so it is zero-sized exactly when T is). Closed types always carry a
+// tag, and prims, vectors and boxed records are nonzero. An alias recurses; a
+// type parameter is unknown and reported false (allowed until concretion).
+fn (pg: mut &Program) cellZeroSizeAt(t: int, seen: mut &[]int): bool {
+    let k = pg.tk(t)
+    if k == TK_FIXED { return pg.cellZeroSizeAt(pg.ta(t), seen) }
+    if k == TK_TP || k == TK_SELF { return false }
+    if k != TK_INST { return false }
+    let d = pg.ta(t)
+    let form = pg.types[d].form
+    if form == sx.F_ALIAS {
+        let env = pg.declEnv(t)
+        return pg.cellZeroSizeAt(pg.subst(pg.aliasTarget(d), &env), seen)
+    }
+    if form != sx.F_RECORD || !pg.types[d].value { return false }
+    for x in seen {
+        if x == t { return false }
+    }
+    append(seen, t)
+    let env = pg.declEnv(t)
+    let nf = len(pg.types[d].fields)
+    var zero = true
+    for i in 0..nf {
+        let f = pg.types[d].fields[i].clone()
+        if !pg.cellZeroSizeAt(pg.subst(f.ty, &env), seen) {
+            zero = false
+            break
+        }
+    }
+    pop(seen)
+    return zero
+}
+
+// Whether a concrete plain type has zero native size (false for a type parameter
+// or any non-value-record/fixed type that is known to occupy bytes).
+pub fn (pg: mut &Program) cellZeroSized(t: int): bool {
+    var seen: []int = []
+    return pg.cellZeroSizeAt(t, mut &seen)
 }
 
 // ---- tier-C deep-send payloads (design/cells.md 9, 10)
@@ -2044,7 +2128,12 @@ pub fn (pg: &Program) cellSizeError(t: int): str {
 // Why cellArena[T]() is invalid ("" when valid: plain, canonical cell.ArenaBuf or an
 // endpoint message record, which has no arena handle).
 pub fn (pg: mut &Program) cellArenaCheckWhy(t: int): str {
-    if pg.isCellArenaType(t) { return "" }
+    if pg.isCellArenaType(t) {
+        let aw = pg.cellArenaTypeWhy(t)
+        if len(aw) == 0 { return "" }
+        let w = if cellWhyUnknown(&aw) { "a type parameter is still unresolved" } else { aw }
+        return "T must be a sendable channel payload, not " + pg.cellTstr(t) + " (" + w + ")"
+    }
     let tri = pg.cellPayloadTri(t)
     if tri == 1 || tri == 2 || tri == 3 || tri == 4 { return "" }
     let w = if tri < 0 { "a type parameter is still unresolved" } else { pg.cellPayloadWhy(t) }
@@ -2062,9 +2151,12 @@ pub fn (pg: mut &Program) cellArenaError(t: int): str {
     return "cellArena: " + why
 }
 
-// cellArena[T](): 1 for the canonical cell.ArenaBuf, 0 for plain data and endpoint messages.
-pub fn (pg: &Program) cellArenaValue(t: int): int {
-    return if pg.isCellArenaType(t) { 1 } else { 0 }
+// cellArena[T](): 1 for a valid canonical arena handle (ArenaBuf, ArenaStr or
+// ArenaArray[T] with a valid element), 0 for plain data, endpoint messages and
+// invalid arena handles.
+pub fn (pg: mut &Program) cellArenaValue(t: int): int {
+    if !pg.isCellArenaType(t) { return 0 }
+    return if len(pg.cellArenaTypeWhy(t)) == 0 { 1 } else { 0 }
 }
 
 // Check the type arguments of a library cell spawn/channel instance. Returns the spawn A

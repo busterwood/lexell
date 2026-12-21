@@ -687,7 +687,7 @@ about 20-30 cycles a message. Instead the fence is asymmetric:
 | Tier | Types | What crosses | Cost |
 |---|---|---|---|
 | A | `isPod(T)` (check.lxl:553) and `send`, at most 56 bytes: ints, floats, `value record`/`value closed` of plain data | the bytes, `memcpy` into the slot | no glue, no allocation |
-| B | `cell.ArenaBuf`, `ArenaStr`, `ArenaArray[T: copy]` (alone or inside a tier-C value) | an 8-byte handle; the data stays where it is | owner field switched; same data pointer in every Cell |
+| B | `cell.ArenaBuf`, `ArenaStr`, `ArenaArray[T]` (top level only; nested inside a tier-C value is rejected) | an 8-byte handle; the data stays where it is | owner field switched; same data pointer in every Cell |
 | C | everything else that is `send`: `str`, `[]T`, boxed records, closed types, `Tx`/`Rx` inside values | the serialized form: in the slot when it is at most 56 bytes, else a key-0 transit blob | a size pass, one write pass that also frees the sender's parts, one rebuild in the receiver's heap |
 
 `isPod` alone is not enough for tier A: it counts borrows, slices, `&fn` and
@@ -788,7 +788,7 @@ message for `copy` is `X is not a copy type (type parameter T needs copy)`).
 | `[]T`, `[N]T` | if T is | |
 | `rc T`, `task.Shared[T]` (sema's `pg.rc`, `pg.shared`, sema.lxl:305-307) | no | "a counted handle: its count is not atomic" |
 | a type with a `drop` method | no | "its drop may release a resource of this Cell (a socket in its reactor, a C handle)" |
-| `cell.Tx`, `cell.Rx`, `cell.ArenaBuf`, `cell.ArenaStr`, `cell.ArenaArray` | yes | lang items of lib/cell (SPEC 15), handled by the runtime |
+| `cell.Tx`, `cell.Rx`, `cell.ArenaBuf`, `cell.ArenaStr`, `cell.ArenaArray[T]` (with a pointer-free plain copy element of nonzero size) | yes | lang items of lib/cell (SPEC 15), handled by the runtime |
 | `cell.Handle[R]` | no (for now) | section 16, Q6 |
 | any other record or closed type | if every field (after substitution) is | the message names the field: `Msg is not send: field reply of variant Query is &Reply, a borrow` |
 | a type parameter `U` | if `U: send` | "type parameter U needs send" |
@@ -1012,7 +1012,7 @@ pub fn arenaBuf(n: int): Result[ArenaBuf, CellError]
 pub fn (b: &ArenaBuf) bytes(): &[byte]
 pub fn arenaStr(s: &str): Result[ArenaStr, CellError]
 pub fn (s: &ArenaStr) str(): &str
-pub fn arenaArray[T: copy](xs: &[T]): Result[ArenaArray[T], CellError]
+pub fn arenaArray[T: copy](xs: &[T]): Result[ArenaArray[T], CellError]    // T: pointer-free plain copy, nonzero size
 pub fn (a: &ArenaArray[T]) items(): &[T]
 ```
 
@@ -1203,30 +1203,43 @@ accepted.
   parent's reclamation waiting; a fault in the tiny launch critical section
   escalates to process default action.
 - **Exchange Arena handles (prototype).** `cell.ArenaBuf`, `cell.ArenaStr`
-  and `cell.ArenaArray[T: copy]` are owned handles (`{ h: int }`, private,
-  with drop). `cell.arenaBuf(n)`, `cell.arenaStr(s)` and
-  `cell.arenaArray[T](xs)` allocate key-0 mmaps tracked by one shared
-  4096-slot, generation-checked registry (`cell_arena.inc`); allocation,
-  ownership transfer through channel queues, release and reclamation use the
-  ring directory lock. The slot records a kind and handles encode
-  `kind:8 | gen:24 | index:32`: buffer kind 1, string kind 3, array kind 4
-  (`RT_XFER_KIND=2` is the separate transit blob registry in `cell_xfer.inc`);
-  validation requires the handle kind to be an arena kind and match the slot
-  kind, while publish/adopt/discard/reclaim are kind-agnostic. `arenaStr`
+  and `cell.ArenaArray[T]` (T a pointer-free plain copy type of nonzero size)
+  are owned handles (`{ h: int }`, private, with drop). `cell.arenaBuf(n)`,
+  `cell.arenaStr(s)` and `cell.arenaArray[T](xs)` allocate key-0 mmaps tracked
+  by one shared 4096-slot, generation-checked registry (`cell_arena.inc`);
+  allocation, ownership transfer through channel queues, release and
+  reclamation use the ring directory lock. `arenaBuf` holds at most 1 GiB,
+  `arenaStr` allocates `len(s) + 1` bytes (at most 1 GiB - 1 bytes of string,
+  because of the trailing NUL), and `arenaArray` allocates
+  `count * sizeof(T)` bytes (at most 1 GiB; a zero-length slice is valid). The
+  slot records a kind and handles encode `kind:8 | gen:24 | index:32`: buffer
+  kind 1, string kind 3, array kind 4 (`RT_XFER_KIND=2` is the separate transit
+  blob registry in `cell_xfer.inc`); validation requires the handle kind to be
+  an arena kind and match the slot kind (`rt_arena_alloc_locked` also checks
+  the kind), while publish/adopt/discard/reclaim are kind-agnostic. `arenaStr`
   allocates a kind-3 slot with the library's `arenaAllocKind` helper and
-  copies the bytes itself (`strToBytes` + `copyIn` + trailing NUL), preserving
-  embedded NULs and exact length. Views and allocation are compiler-only
-  builtins in `lib/cell.lxl` lowered to `lxllib_arena_view`,
+  copies the bytes itself from a `strBytes` view (`copyIn` + trailing NUL, no
+  heap copy), preserving embedded NULs and exact length. Views and allocation
+  are compiler-only builtins in `lib/cell.lxl` lowered to `lxllib_arena_view`,
   `lxllib_arena_str_view` and `lxllib_arena_array_new`, declared only in
   `native/lxlrt_cells.h` (appended to `rtx_cells.lxl`'s HEADER; ordinary
   `rtx.lxl` is byte-identical): `b.bytes()`/`b.bytesMut()` and `a.items()`
-  return zero-copy slices (with a compile-time copy check on T), `s.str()`
-  returns a `&str` view with cap 0, and `arenaArray` copies `count * elem`
-  bytes into a kind-4 slot inside the ring-lock critical section (so a fault
-  during the copy escalates rather than leaking). The returned borrows are
-  rooted at the handle's variable, so the borrow checker freezes mutation and
-  moves while a view lives and allows a helper to return a view of its handle
-  parameter. An arena ring carries only the 8-byte handle and validates
+  return zero-copy slices (after the compile-time pointer-free plain copy and
+  nonzero-size check on T), `s.str()` returns a `&str` view with the cap-1 copy
+  marker (so `clone()` and concatenation make owned copies rather than aliasing
+  the arena slot; an invalid runtime handle returns the safe empty view
+  `{rt_empty, 0, 1}`), and `arenaArray` copies `count * elem` bytes into a
+  kind-4 slot inside the ring-lock critical section (so a fault during the copy
+  escalates rather than leaking). Concrete `ArenaArray[T]` elements are
+  validated at every payload/arena classification point (`cellPayloadTri`/
+  `cellPayloadWhy`, `cellEpInnerWhy`, `cellArenaCheckWhy`, `cellArenaValue`,
+  views and allocation); `ptr`, `str`, functions/closures, drop types,
+  boxes/interfaces, `Unit`/empty records and records or fixed arrays containing
+  a pointer are rejected, while unresolved type parameters stay deferred to
+  concretion. The returned borrows are rooted at the handle's variable, so the
+  borrow checker freezes mutation and moves while a view lives and allows a
+  helper to return a view of its handle parameter; a clone of a slice view
+  keeps that root. An arena ring carries only the 8-byte handle and validates
   publishing/adoption against ownership; closing an Rx or faulting a Cell
   discards or reclaims queued and owned handles of every kind. This prototype
   has one mmap per block, no slab cache, and no explicit FFI pinning. Compiler
@@ -1237,7 +1250,8 @@ accepted.
 - **Endpoint messages (Tx-only prototype).** A channel payload `T` can be a
   `value record` with top-level canonical `cell.Tx[U]` fields (`U` a sendable
   channel payload: plain, an arena handle (`ArenaBuf`, `ArenaStr`,
-  `ArenaArray[T: copy]`) or a deep-send type; no explicit drop, up to 8 fields,
+  `ArenaArray[T]` with a valid pointer-free plain copy element) or a deep-send
+  type; no explicit drop, up to 8 fields,
   total ≤64 bytes). The compiler computes field offsets into a
   packed descriptor passed to ring creation; direct/self endpoint-message
   types and `Rx` fields are rejected. Ring ownership moves carried `Tx` sides
@@ -1397,21 +1411,25 @@ accepted.
   passed (193 fixtures); `doc_check.py docs/lang/cells.md` passed its 2
   examples. The deep fixtures are native x86-64 only like the rest of the
   subset.
-- **Arena views, strings and arrays:** 35 new `arena_*`/`epmsg_arena_kinds`
+- **Arena views, strings and arrays:** 44 new `arena_*`/`epmsg_arena_kinds`
   fixtures cover `ArenaBuf` `bytes()`/`bytesMut()` (read, write, zero length,
   helper-returned view, worker view, live-view mutation/move rejection),
-  `ArenaStr` (content, empty, embedded NUL, a 9,000-byte string, cross-Cell
-  send, failed-send handle return, drop), `ArenaArray[int]` and a copy value
-  record (zero length, cross-Cell send), `Ports[ArenaStr, ArenaArray[int]]`,
+  `ArenaStr` (content, empty, embedded NUL, a 9,000-byte string, retained
+  `clone()`/concatenation after drop and slot reuse, cross-Cell send,
+  failed-send handle return, drop), `ArenaArray[int]`, `bool`, `u16` and a copy
+  value record containing a fixed array (layouts, zero length, cross-Cell
+  send), cloned-view live and move checks, `Ports[ArenaStr, ArenaArray[int]]`,
   endpoint `Tx[U]` replies for both kinds, fault/Rx-close reclaim of owned,
   queued and discarded handles, the shared 4096-slot table with a mixed
-  `ArenaBuf`/`ArenaStr`/`ArenaArray` exhaustion and reuse check, and 28
+  `ArenaBuf`/`ArenaStr`/`ArenaArray` exhaustion and reuse check, and 34
   rejection diagnostics (private `h` forge/field/pattern/drop, clone, copy,
-  `ArenaArray[str]` copy constraint, direct spawn argument/result, nested
-  record/array/`Option` handles, and a user `ArenaStr` lookalike not trusted).
-  The new positive fixtures passed default and `-O` builds under
-  `LXL_CHECK=0`, `LXL_CHECK=1`, and `LXL_CHECK=1 LXL_CELL_KEYS=0 LXL_URING=0`
-  in `tests/compiler/run_tests.py cells` (228 root fixtures in total), plus
+  `ArenaArray[str]` copy constraint, `ArenaArray[ptr]`, record-with-pointer
+  and `Unit` element policy including channel rejection, direct spawn
+  argument/result, nested record/array/`Option` handles, cloned-view moves,
+  and a user `ArenaStr` lookalike not trusted). The new positive fixtures
+  passed default and `-O` builds under `LXL_CHECK=0`, `LXL_CHECK=1`, and
+  `LXL_CHECK=1 LXL_CELL_KEYS=0 LXL_URING=0` in
+  `tests/compiler/run_tests.py cells` (237 root fixtures in total), plus
   targeted default and `-O` `LXL_CELL_KEYS=2` runs; `doc_check.py
   docs/lang/cells.md` passed its 3 examples and ordinary `rtx.lxl` remained
   byte-identical (sha256 `b58209e5...`).
