@@ -4359,6 +4359,15 @@ static int rt_spin_ngap;
 static void rt_spin_note(int64_t took) {
     rt_spin_gaps[rt_spin_ngap++ % RT_SPIN_N] = took;
     int n = rt_spin_ngap < RT_SPIN_N ? rt_spin_ngap : RT_SPIN_N;
+#ifdef RT_CELLS
+    /* Already at the minimum window: the previous n-sample window had at
+       least 80% of gaps <= RT_SPIN_STEP, and adding a gap <= RT_SPIN_STEP
+       while dropping the oldest can only keep or raise that fraction, so
+       re-scanning is guaranteed to select RT_SPIN_STEP again. A gap larger
+       than RT_SPIN_STEP still recomputes (the window may grow or drop to 0
+       after idle). */
+    if (rt_spin_cur == RT_SPIN_STEP && took <= RT_SPIN_STEP) return;
+#endif
     rt_spin_cur = 0;
     if (n < RT_SPIN_N / 2) return;
     for (int64_t w = RT_SPIN_STEP; w <= rt_spin_ns; w += RT_SPIN_STEP) {
