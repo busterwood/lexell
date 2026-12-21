@@ -196,6 +196,13 @@ Run these from the repository root (`~/Work/lexell`).
   for a timing (`flock ~/tpch/.bench.lock taskset -c 4-7 ./prog`) and shared
   for builds and test runs (`flock -s ~/tpch/.bench.lock ...`), so neither
   disturbs the other.
+- **Parallel work:** `par.map` is retired (library, compiler purity pass and
+  runtime pool removed). For CPU-bound work on native Linux x86-64 use Cells
+  (`lib/cell.lxl`; [lexell/docs/lang/cells.md](lexell/docs/lang/cells.md)) with
+  typed channels, private heaps and the Exchange Arena; use `task.workers` for
+  multi-process scale-out and hard isolation. See
+  [lexell/docs/lang/concurrency.md](lexell/docs/lang/concurrency.md) for the
+  model, payload rules and limits.
 
 ## Where to read next
 
@@ -207,6 +214,7 @@ Run these from the repository root (`~/Work/lexell`).
 | [lexell/docs/lang/testing.md](lexell/docs/lang/testing.md) | adding or running a test: which suite, the directives, the gate tiers, the generators |
 | [lexell/docs/lang/performance.md](lexell/docs/lang/performance.md) | timing, profiling or speeding up code: the `-O` and perf recipes, A/B by instructions, pinning and the bench lock |
 | [lexell/docs/lang/concurrency.md](lexell/docs/lang/concurrency.md) | writing code with tasks, timers, sockets, `Shared`, blocking C calls or Cells, or a program that stops with exit 13, 14 or 15 |
+| [lexell/docs/lang/cells.md](lexell/docs/lang/cells.md) | writing CPU-bound multi-core code with Cells: channels, Exchange Arena, payloads, faults and prototype limits |
 | [lexell/docs/lang/c-interop.md](lexell/docs/lang/c-interop.md) | calling C: externs, `ptr` and `ffi`, strings and arrays, linking, and wrapping an extern safely |
 | [lexell/docs/lang/compiler.md](lexell/docs/lang/compiler.md) | changing the compiler: building it beside `out/`, the reseed, debugging a miscompile, what to run before a merge |
 | `python3 lexell/tools/libapi.py [MODULE [NAME...]] [-s]` | looking for a library function: no arguments lists the modules and their most-called functions; a module prints its `pub` API (signatures, comments, `file:line`); names filter it |

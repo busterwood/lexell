@@ -54,6 +54,13 @@ section 5 records how it was built.
   design record only): [cells.md](cells.md)'s Cells, threads that each run
   their own reactor over a private heap fenced by an MPK protection key.
 
+**Update 2026-12-21:** the `par.map` exception noted above was retired
+(library, purity pass and runtime pool removed). The in-process multi-core
+route is now Cells ([cells.md](cells.md)); see
+[docs/lang/concurrency.md](../docs/lang/concurrency.md) for the current guide.
+The historical statements about `par.map` and threads below are retained as
+the decision record.
+
 - **Q1, Q3 to Q8 as recommended** (section 8): processes are the only way to
   use several cores for now; every task is started from a scope; scheduling
   is cooperative with `task.yield()`, yield checks later as an IR pass if

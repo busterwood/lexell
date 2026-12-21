@@ -1,9 +1,14 @@
 # Parallel map: pure closures on more cores
 
-Status: built, 2026-11-14, on the `par` branch (stages 1 to 5 of section 4;
-section 6 records what was built and measured). The note
-narrows the "no threads" decision of [concurrency.md](concurrency.md)
-section 0 by one exception, like the helper pool's.
+Status: **retired 2026-12-21**. `par.map` (`lib/par.lxl`), the compiler purity
+pass (`compiler/kernel.lxl`) and the runtime par pool were removed; Cells
+([docs/lang/cells.md](../docs/lang/cells.md),
+[docs/lang/concurrency.md](../docs/lang/concurrency.md)) are now the in-process
+multi-core model. This page is the historical design record: built
+2026-11-14 on the `par` branch (stages 1 to 5 of section 4; section 6 records
+what was built and measured). It narrowed the "no threads" decision of
+[concurrency.md](concurrency.md) section 0 by one exception, like the helper
+pool's.
 
 - The helper pool's threads run only C.
 - The par pool's threads run only **kernels**: closures that the compiler

@@ -237,8 +237,9 @@ instead of nullable references, the list `sum` recursing over borrows,
 ## Worker Cells
 
 Build `par.lxl`, `par_db.lxl` and `par_copy.lxl` with the native Linux x86-64
-backend and `-O`. Set `LXL_WORKERS=1` for a local loop or `2`, `4`, `8` for
-that many Worker Cells. `par.lxl` measures CPU kernels and repeated dispatch.
+backend and `-O`. They retain their historical `par*.lxl` names but now use
+Worker Cells. Set `LXL_WORKERS=1` for a local loop or `2`, `4`, `8` for that
+many Worker Cells. `par.lxl` measures CPU kernels and repeated dispatch.
 `par_db_run.py` runs aggregation, DISTINCT, hash probes, expressions and wide
 COPY parsing/encoding. Workers prepare private row shards or receive their
 COPY lines before timing; timed rounds include dispatch and result merging.

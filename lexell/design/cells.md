@@ -8,6 +8,13 @@ narrows the "no threads" decision of [concurrency.md](concurrency.md) section
 0 for the third time, after the helper pool and [parallel.md](parallel.md)'s
 `par.map` pool.
 
+**Update 2026-12-21:** `par.map`, `compiler/kernel.lxl` and the runtime par
+pool have been retired. Statements below about `par.map` running as a loop in
+cell builds, and pre-retirement source line numbers/offsets, describe the
+historical state; current user documentation is
+[docs/lang/cells.md](../docs/lang/cells.md) and
+[docs/lang/concurrency.md](../docs/lang/concurrency.md).
+
 A **Cell** is one OS thread running its own reactor (scopes, futures,
 promises, `Shared.with`, timers, its own io_uring or epoll set) over its own
 private, non-atomic heap. A process has 1 to 32 Cells; Cell 0 is the program's
