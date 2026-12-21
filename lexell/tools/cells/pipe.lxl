@@ -1,0 +1,244 @@
+// Cells 1 MiB ArenaBuf pipeline check/benchmark: the AC6 OS-pipe comparison workload.
+// Not part of bench.py and outside the same_output.sh corpus (tools/ is not scanned).
+//
+//     pipe [chunks]   (chunks a positive integer up to 8000000000; default 1024)
+//
+// Three Cells form a ring: Cell 0 (main) -> Cell 1 -> Cell 2 -> Cell 0, linked by three
+// cell.channel[cell.ArenaBuf] channels of capacity CAP. Cell 1 pins itself to CPU 5 and
+// Cell 2 to CPU 6 before relaying ArenaBuf handles unchanged; Cell 0 pins itself to CPU 4.
+// A window of W = 8 preallocated 1 MiB ArenaBufs is filled with a byte pattern and sent
+// into the ring; WARMUP = 8 cycles then receive one returned buffer from Cell 2 and send
+// it straight back to Cell 1 so both relays are started and pinned before timing. The
+// timed region runs `chunks` cycles of that same receive-and-return step, one 1 MiB
+// buffer in flight per cycle on top of the window. Afterwards the remaining W buffers are
+// drained from Cell 2, Cell 1's input is closed, both relays are joined, and their counts
+// must equal W + WARMUP + chunks; every returned buffer's size and CRC32C (`hash.crc32c`
+// of the pattern) are checked before all buffers are released.
+//
+// `elapsed_ns` is printed from time.monotonicNs() for local comparison only; no timing
+// is asserted. `gbps_milli` is bytes * 1000 / elapsed_ns with bytes = chunks * 1048576,
+// so gbps_milli / 1000 is decimal GB/s (1e9 bytes per second).
+import "cell"
+import "time"
+import "hash"
+import "strings"
+
+const CAP = 16
+const W = 8
+const WARMUP = 8
+const CHUNK_BYTES = 1 << 20
+const DEFAULT_CHUNKS = 1024
+// chunks * CHUNK_BYTES * 1000 must fit in int64: 8e9 * 1048576 * 1000 = 8.39e18.
+const MAX_CHUNKS = 8000000000
+const MAIN_CPU = 4
+const RELAY1_CPU = 5
+const RELAY2_CPU = 6
+
+fn fillPattern(b: mut &cell.ArenaBuf) {
+    b.fill(byte(0x5a))
+    var i = 0
+    while i < b.size() {
+        b.set(i, byte(i / 4096))
+        i += 4096
+    }
+}
+
+fn patternCrc(): u32 {
+    var bytes = array(CHUNK_BYTES, byte(0x5a))
+    var i = 0
+    while i < CHUNK_BYTES {
+        bytes[i] = byte(i / 4096)
+        i += 4096
+    }
+    return hash.crc32c(&bytes)
+}
+
+fn relayAt(ports0: cell.Ports[cell.ArenaBuf, cell.ArenaBuf], cpu: int): int {
+    cell.pinSelf(cpu).unwrap()
+    let cell.Ports{rx: rx0, tx: tx0} = move(ports0)
+    var rx = rx0
+    var tx = tx0
+    var count = 0
+    var open = true
+    while open {
+        match rx.recv() {
+            Ok(b) {
+                count += 1
+                match tx.send(b) {
+                    Ok(_) { }
+                    Err(_) { panic("relay send failed") }
+                }
+            }
+            Err(e) {
+                match e {
+                    cell.RecvError.Closed { open = false }
+                    else { panic("relay recv failed: " + e.toStr()) }
+                }
+            }
+        }
+    }
+    return count
+}
+
+fn relay1(ports0: cell.Ports[cell.ArenaBuf, cell.ArenaBuf]): int {
+    return relayAt(ports0, RELAY1_CPU)
+}
+
+fn relay2(ports0: cell.Ports[cell.ArenaBuf, cell.ArenaBuf]): int {
+    return relayAt(ports0, RELAY2_CPU)
+}
+
+fn parsePositive(s: &str): int {
+    let v = strings.parseIntOpt(s).unwrapOr(-1)
+    return if v > 0 { v } else { -1 }
+}
+
+fn fail(msg: &str) {
+    eprintln("pipe: " + msg)
+    exit(1)
+}
+
+fn usage() {
+    eprintln("usage: pipe [chunks] (chunks a positive integer up to " + MAX_CHUNKS.toStr() + ")")
+}
+
+fn main() {
+    let argv = args()
+    var chunks = DEFAULT_CHUNKS
+    if len(argv) > 2 {
+        usage()
+        exit(2)
+    }
+    if len(argv) == 2 {
+        chunks = parsePositive(&argv[1])
+    }
+    if chunks < 1 || chunks > MAX_CHUNKS {
+        usage()
+        exit(2)
+    }
+
+    let cell.Pipe{tx: tx01_0, rx: rx01} = cell.channel[cell.ArenaBuf](CAP)
+    let cell.Pipe{tx: tx12, rx: rx12} = cell.channel[cell.ArenaBuf](CAP)
+    let cell.Pipe{tx: tx20, rx: rx20_0} = cell.channel[cell.ArenaBuf](CAP)
+
+    let h1 = cell.spawn(relay1, cell.Ports[cell.ArenaBuf, cell.ArenaBuf]{rx: rx01, tx: tx12}).unwrap()
+    let h2 = cell.spawn(relay2, cell.Ports[cell.ArenaBuf, cell.ArenaBuf]{rx: rx12, tx: tx20}).unwrap()
+
+    var rx20 = rx20_0
+    cell.pinSelf(MAIN_CPU).unwrap()
+
+    let expectedCrc = patternCrc()
+    var bufs: []cell.ArenaBuf = []
+    var i = 0
+    while i < W {
+        var b = cell.arenaBuf(CHUNK_BYTES).unwrap()
+        fillPattern(mut &b)
+        if b.size() != CHUNK_BYTES || b.crc32c() != expectedCrc {
+            fail("initial pattern CRC mismatch")
+        }
+        append(mut &bufs, b)
+        i += 1
+    }
+
+    var elapsedNs = 0
+    {
+        // tx01 lives only in this block; dropping it at the end of the block closes
+        // Cell 1's input after the drain.
+        var tx01 = tx01_0
+        while len(bufs) > 0 {
+            let b = pop(mut &bufs)
+            match tx01.send(b) {
+                Ok(_) { }
+                Err(_) { fail("initial send failed") }
+            }
+        }
+
+        var w = 0
+        while w < WARMUP {
+            match rx20.recv() {
+                Ok(b) {
+                    match tx01.send(b) {
+                        Ok(_) { }
+                        Err(_) { fail("warmup send failed") }
+                    }
+                }
+                Err(e) { fail("warmup recv failed: " + e.toStr()) }
+            }
+            w += 1
+        }
+
+        let t0 = time.monotonicNs()
+        var c = 0
+        while c < chunks {
+            match rx20.recv() {
+                Ok(b) {
+                    match tx01.send(b) {
+                        Ok(_) { }
+                        Err(_) { fail("timed send failed") }
+                    }
+                }
+                Err(e) { fail("timed recv failed: " + e.toStr()) }
+            }
+            c += 1
+        }
+        elapsedNs = time.monotonicNs() - t0
+
+        // Drain the remaining W buffers back to Cell 0.
+        var drained = 0
+        while drained < W {
+            match rx20.recv() {
+                Ok(b) {
+                    append(mut &bufs, b)
+                    drained += 1
+                }
+                Err(e) { fail("drain recv failed: " + e.toStr()) }
+            }
+        }
+    }
+
+    // Check every returned buffer against the pattern CRC; each handle is released at
+    // the end of its loop iteration.
+    var crcOk = true
+    while len(bufs) > 0 {
+        let b = pop(mut &bufs)
+        if b.size() != CHUNK_BYTES || b.crc32c() != expectedCrc {
+            crcOk = false
+        }
+    }
+
+    let expectedCount = W + WARMUP + chunks
+    var count1 = 0
+    var count2 = 0
+    var faulted = false
+    match h1.join() {
+        Ok(n) { count1 = n }
+        Err(f) {
+            eprintln("relay 1 fault: " + f.toStr())
+            faulted = true
+        }
+    }
+    match h2.join() {
+        Ok(n) { count2 = n }
+        Err(f) {
+            eprintln("relay 2 fault: " + f.toStr())
+            faulted = true
+        }
+    }
+    let countsOk = !faulted && count1 == expectedCount && count2 == expectedCount
+
+    println("isolation " + cell.isolation().toStr())
+    println("pipe cells 3 buffers " + W.toStr() + " chunk_bytes " + CHUNK_BYTES.toStr() +
+        " chunks " + chunks.toStr() + " warmup " + WARMUP.toStr())
+    println("pipe counts " + countsOk.toStr() + " crc " + crcOk.toStr())
+    println("elapsed_ns " + elapsedNs.toStr())
+    if elapsedNs <= 0 {
+        fail("elapsed_ns is not positive")
+    }
+    let bytes = chunks * CHUNK_BYTES
+    let gbpsMilli = bytes * 1000 / elapsedNs
+    println("gbps_milli " + gbpsMilli.toStr())
+    if !countsOk || !crcOk {
+        fail("verification failed: count1 " + count1.toStr() + " expected " + expectedCount.toStr() +
+            " count2 " + count2.toStr() + " crc " + crcOk.toStr())
+    }
+}
