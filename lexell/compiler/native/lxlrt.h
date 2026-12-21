@@ -23,6 +23,8 @@ void rt_panic(lxl_str msg, const char* w);
 void rt_flush(void);
 
 /* memory and drop actions */
+void* memcpy(void* d, const void* s, size_t n);
+void* memset(void* d, int c, size_t n);
 void* rt_alloc(size_t n);
 void* rt_alloc_miss(size_t n);
 void* rt_alloc_c0(void);

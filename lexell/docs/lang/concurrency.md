@@ -397,8 +397,8 @@ sees the same bytes. The borrow views freeze the handle while they live, and a
 dropped or released handle is not usable. Allocation failure, a full 4096-slot
 arena table or an oversize block is `Err(CellError.NoMemory)`; negative sizes
 panic. In this prototype there is no slab cache and no shared read-only
-handle: one handle has one owner at a time, and there is no clone/broadcast
-API. If several workers need the same immutable bytes, give each a disjoint
+handle (freed mappings are reused from a bounded cache): one handle has one
+owner at a time, and there is no clone/broadcast API. If several workers need the same immutable bytes, give each a disjoint
 block (as LexDB does by splitting a leaf slab by span) or copy the data into
 each worker. Passing an arena handle as a channel payload, as the `I`/`O` of a `Ports`
 pair, or as the `U` of a `Tx` endpoint transfers ownership; a failed send

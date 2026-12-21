@@ -83,6 +83,47 @@ static rt_arena_slot rt_arena_slots[RT_ARENA_MAX];
 static uint32_t rt_arena_cursor;        /* next index to probe under the lock */
 static int64_t rt_arena_live;           /* live slots, atomic load on the check path */
 
+/* Freed arena mappings are kept for reuse under the directory lock: bulk
+   transfer through a reused arena block costs one copy instead of an
+   mmap/munmap pair per message. */
+#define RT_ARENA_CACHE_ENTRIES 128
+#define RT_ARENA_CACHE_MAXLEN ((size_t)8 << 20)
+#define RT_ARENA_CACHE_TOTAL ((size_t)64 << 20)
+typedef struct rt_arena_cached { void* p; size_t n; } rt_arena_cached;
+static rt_arena_cached rt_arena_cache[RT_ARENA_CACHE_ENTRIES];
+static uint32_t rt_arena_cache_count;
+static size_t rt_arena_cache_bytes;
+
+static void* rt_arena_take_cached_locked(size_t need) {
+    int best = -1;
+    for (uint32_t i = 0; i < rt_arena_cache_count; i++) {
+        if (rt_arena_cache[i].n < need) continue;
+        if (best < 0 || rt_arena_cache[i].n < rt_arena_cache[best].n) best = (int)i;
+    }
+    if (best < 0) return 0;
+    void* p = rt_arena_cache[best].p;
+    size_t n = rt_arena_cache[best].n;
+    rt_arena_cache_count--;
+    rt_arena_cache[best] = rt_arena_cache[rt_arena_cache_count];
+    rt_arena_cache[rt_arena_cache_count].p = 0;
+    rt_arena_cache[rt_arena_cache_count].n = 0;
+    rt_arena_cache_bytes -= n;
+    return p;
+}
+
+static void rt_arena_release_locked(void* p, size_t n) {
+    if (!p || !n) return;
+    if (n <= RT_ARENA_CACHE_MAXLEN && rt_arena_cache_count < RT_ARENA_CACHE_ENTRIES &&
+        rt_arena_cache_bytes + n <= RT_ARENA_CACHE_TOTAL) {
+        uint32_t i = rt_arena_cache_count++;
+        rt_arena_cache[i].p = p;
+        rt_arena_cache[i].n = n;
+        rt_arena_cache_bytes += n;
+        return;
+    }
+    rt_ring_munmap(p, n);
+}
+
 static inline size_t rt_arena_map_len(uint64_t len) {
     uint64_t n = len ? len : 1u;
     if (n > RT_ARENA_MAX_LEN) return 0;
@@ -151,7 +192,8 @@ static int64_t rt_arena_alloc_locked(unsigned owner, uint64_t want, uint32_t kin
     if (!maplen) return 0;
     uint32_t idx = rt_arena_find_free_locked();
     if (idx >= RT_ARENA_MAX) return 0;
-    void* p = rt_ring_mmap(maplen);
+    void* p = rt_arena_take_cached_locked(maplen);
+    if (!p) p = rt_ring_mmap(maplen);
     if (!p) return 0;
     rt_arena_slot* s = &rt_arena_slots[idx];
     uint32_t gen = rt_arena_next_gen(s->gen);
@@ -209,7 +251,7 @@ void lxllib_arena_drop(int64_t h) {
         void* p = 0;
         size_t maplen = 0;
         rt_arena_clear_locked(s, &p, &maplen);
-        if (p && maplen) rt_ring_munmap(p, maplen);
+        rt_arena_release_locked(p, maplen);
     }
     rt_ring_unlock();
 }
@@ -338,7 +380,7 @@ static void rt_arena_discard_locked(uint64_t h) {
     void* p = 0;
     size_t maplen = 0;
     rt_arena_clear_locked(s, &p, &maplen);
-    if (p && maplen) rt_ring_munmap(p, maplen);
+    rt_arena_release_locked(p, maplen);
 }
 
 /* Free every slot owned by Cell id (normal end or fault reclaim). */
@@ -352,7 +394,7 @@ static void rt_arena_reclaim_locked(unsigned id) {
         void* p = 0;
         size_t maplen = 0;
         rt_arena_clear_locked(s, &p, &maplen);
-        if (p && maplen) rt_ring_munmap(p, maplen);
+        rt_arena_release_locked(p, maplen);
     }
 }
 

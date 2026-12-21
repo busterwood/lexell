@@ -16,6 +16,7 @@
 // next checkpoint writes it to a new page (copy on write): its old page is
 // freed once that checkpoint's meta page is durable.
 import "task"
+import "cell"
 import "./lexdb_workers"
 import "./lexdb_worker_ops"
 import "hash"
@@ -1771,6 +1772,8 @@ fn hasIntIn(xs: &[]int, x: int): bool {
 // Check headers first, as before. Flatten chunk boundaries into ordered
 // spans; each Cell does both zstd and column decoding. Keep the caller's
 // flat buffers for recycleFlat. Small and simulated reads stay inline.
+// The caller's thread also decodes the first span, so four cores give four
+// decoders (Cell 0 plus up to three Worker Cells).
 fn decodeChunks(chunks: mut &[]DecodeChunk, totalPages: int, f: &lexdb_disk.File): Result[[]lexdb_page.DecodedPage, lexdb_base.DbErr] {
     var zipped = 0
     for i in 0..len(chunks) {
@@ -1785,39 +1788,115 @@ fn decodeChunks(chunks: mut &[]DecodeChunk, totalPages: int, f: &lexdb_disk.File
             lexdb_disk.File.LexRing(_, _) {}
         }
     }
-    var all: []lexdb_page.DecodedPage = withCapacity(totalPages)
     if nw == 0 {
+        var all: []lexdb_page.DecodedPage = withCapacity(totalPages)
         for c in chunks {
             for j in 0..c.n {
-                let off = j * PAGE
-                let d = try lexdb_page.decodeChecked(&c.raw[off..off + PAGE], c.page0 + j, c.pts[j])
+                let off = j * lexdb_page.PAGE
+                let d = try lexdb_page.decodeChecked(&c.raw[off..off + lexdb_page.PAGE], c.page0 + j, c.pts[j])
                 append(mut &all, try lexdb_page.finishDecoded(d, c.page0 + j))
             }
         }
         return Ok(all)
     }
-    let step = (totalPages + nw - 1) / nw
-    var batch: []WorkerJob = []
-    var pages: []lexdb_worker_ops.Page = []
-    var ds: []lexdb_zip.Dictionary = []
+    let parts = min(nw + 1, totalPages)
+    let step = (totalPages + parts - 1) / parts
+    let mainN = min(step, totalPages)
+    let wstep = if totalPages > mainN { (totalPages - mainN + nw - 1) / nw } else { 0 }
+    var mainPages: []lexdb_page.DecodedPage = withCapacity(mainN)
+    var partSlab: []cell.ArenaStr = []
+    var partMeta: [][]int = []
+    var partDs: [][]lexdb_zip.Dictionary = []
+    var partAt: []int = []
+    // Slabs are held in reverse job order: pop() in startSpans gives job 0
+    // its slab first.
+    for i in 0..nw {
+        let k = nw - 1 - i
+        let lo = mainN + k * wstep
+        let hi = if wstep > 0 { min(totalPages, lo + wstep) } else { mainN }
+        let cnt = if hi > lo { hi - lo } else { 1 }
+        match cell.arenaStrAlloc(cnt * lexdb_page.PAGE) {
+            Ok(sl) { append(mut &partSlab, sl) }
+            Err(e) { return Err(lexdb_base.err(lexdb_base.S_INTERNAL, &e.toStr())) }
+        }
+    }
+    for k in 0..nw {
+        append(mut &partMeta, withCapacity(0))
+        var ds0: []lexdb_zip.Dictionary = []
+        append(mut &partDs, ds0)
+        append(mut &partAt, 0)
+    }
+    var pi = 0
     for c in chunks {
         for j in 0..c.n {
-            let off = j * PAGE
-            let raw = &c.raw[off..off + PAGE]
-            if c.pts[j] == lexdb_page.T_ZLEAF {
-                let z = binary.readU16LE(raw, 26)
-                if z > 0 && z <= lexdb_rows.ZROOM {
-                    lexdb_zip.includeDict(mut &ds, lexdb_zip.frameDict(&raw[28..28 + z], z))
+            let rawOff = j * lexdb_page.PAGE
+            let pt = c.pts[j]
+            if pi >= mainN && wstep > 0 {
+                let k = (pi - mainN) / wstep
+                if k < nw {
+                    let at = partAt[k]
+                    let raw = &c.raw[rawOff..rawOff + lexdb_page.PAGE]
+                    partSlab[nw - 1 - k].copyAt(at, raw)
+                    append(mut &partMeta[k], at)
+                    append(mut &partMeta[k], c.page0 + j)
+                    append(mut &partMeta[k], pt)
+                    if pt == lexdb_page.T_ZLEAF {
+                        let z = binary.readU16LE(raw, 26)
+                        if z > 0 && z <= lexdb_rows.ZROOM {
+                            lexdb_zip.includeDict(mut &partDs[k], lexdb_zip.frameDict(&raw[28..28 + z], z))
+                        }
+                    }
+                    partAt[k] = at + lexdb_page.PAGE
                 }
             }
-            append(mut &pages, lexdb_worker_ops.Page{raw: strFromBytes(raw), number: c.page0 + j, pt: c.pts[j]})
-            if len(pages) == step {
-                append(mut &batch, WorkerJob.Decode{pages: replace(mut &pages, []), ds: replace(mut &ds, [])})
+            pi += 1
+        }
+    }
+    var batch: []WorkerJob = withCapacity(nw)
+    for k in 0..nw {
+        let meta = replace(mut &partMeta[k], [])
+        let ds = replace(mut &partDs[k], [])
+        append(mut &batch, WorkerJob.Decode{meta: meta, ds: ds})
+    }
+    // partSlab is held in reverse job order (its last element is job 0's slab).
+    var pending: Option[lexdb_workers.Pending] = None
+    if len(batch) > 0 {
+        match lexdb_workers.startSpans(batch, replace(mut &partSlab, [])) {
+            Ok(p) { pending = Some(p) }
+            Err(e) { return Err(e) }
+        }
+    }
+    var mainErr: Option[lexdb_base.DbErr] = None
+    if mainN > 0 {
+        var pi2 = 0
+        for c in chunks {
+            for j in 0..c.n {
+                if pi2 < mainN {
+                    let off = j * lexdb_page.PAGE
+                    match lexdb_page.decodeChecked(&c.raw[off..off + lexdb_page.PAGE], c.page0 + j, c.pts[j]) {
+                        Ok(d) {
+                            match lexdb_page.finishDecoded(d, c.page0 + j) {
+                                Ok(dd) { append(mut &mainPages, dd) }
+                                Err(e) { if mainErr.isNone() { mainErr = Some(e) } }
+                            }
+                        }
+                        Err(e) { if mainErr.isNone() { mainErr = Some(e) } }
+                    }
+                }
+                pi2 += 1
             }
         }
     }
-    if len(pages) > 0 { append(mut &batch, WorkerJob.Decode{pages: pages, ds: ds}) }
-    var replies = try lexdb_workers.run(batch)
+    var replies: []WorkerReply = []
+    if pending.isSome() {
+        match lexdb_workers.finish(pending.unwrap()) {
+            Ok(rs) { replies = rs }
+            Err(e) { if mainErr.isNone() { mainErr = Some(e) } }
+        }
+    }
+    if mainErr.isSome() { return Err(mainErr.unwrap()) }
+    var all: []lexdb_page.DecodedPage = withCapacity(totalPages)
+    for p in mainPages { append(mut &all, p) }
     for i in 0..len(replies) {
         match replace(mut &replies[i], WorkerReply.Dirs([])) {
             WorkerReply.Pages(ps) {

@@ -1287,7 +1287,8 @@ accepted.
   sender's handle, clears it on success so the Lexell drop is a no-op, and
   writes the adopted handle into the receiver's 8-byte stack slot without a
   `Pkg[T]` heap box; only endpoint messages retain the boxed protocol. This
-  prototype has one mmap per block, no slab cache, and no explicit FFI pinning. Compiler
+  prototype has one live mmap per block and no slab cache; freed mappings are
+  kept in a bounded reuse cache, and there is no explicit FFI pinning. Compiler
   checks admit the canonical handles at the top-level channel element,
   Rx/Tx/Ports element positions, and the `U` of an endpoint message's
   `cell.Tx[U]` field; nested arena handles inside tier-C deep values remain
@@ -1336,7 +1337,8 @@ accepted.
     blob validation/ownership move and slot publication or adoption under the
     ring directory lock. `native/cell_xfer.inc` owns a 4096-slot,
     generation-checked transit blob registry: one key-0 mmap per blob, up to
-    1 GiB each. Publish moves owner → `RT_RING_TRANSIT`; adopt moves transit
+    1 GiB each, with freed mappings reused from a bounded cache. Publish moves
+    owner → `RT_RING_TRANSIT`; adopt moves transit
     → receiver Cell; an Rx close/fault drains queued blobs via
     `rt_x_discard_locked`; a Cell's end or fault reclaims blobs it still owns
     via `rt_xfer_reclaim_locked`. No Lexell code runs to release a blob. The

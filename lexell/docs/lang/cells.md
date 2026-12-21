@@ -224,6 +224,8 @@ cross Cells without copying:
 - `cell.arenaStr(s)` copies the bytes of `s` (embedded NULs and exact length
   kept) plus a trailing NUL and returns `Result[ArenaStr, CellError]`. The block
   holds `len(s) + 1` bytes, so the string is at most 1 GiB - 1 bytes.
+  `cell.arenaStrAlloc(n)` allocates an `ArenaStr` of `n` content bytes without
+  filling it for bulk data copied in slices with `copyAt(at, src)`.
 - `cell.arenaArray[T](xs)` copies the elements of `xs` and returns
   `Result[ArenaArray[T], CellError]`. The block holds `count * sizeof(T)` bytes
   (at most 1 GiB). The element type must be a pointer-free plain copy type of
@@ -249,7 +251,8 @@ The methods are:
   `address()`, `bytes(): &[byte]` and `bytesMut(): mut &[byte]`. `address()` is
   a numeric address for identity checks, not a pointer.
 - `ArenaStr`: `str(): &str`, a zero-copy view of the stored bytes whose length
-  excludes the trailing NUL.
+  excludes the trailing NUL; `copyAt(at, src)` fills content bytes allocated by
+  `cell.arenaStrAlloc(n)`.
 - `ArenaArray[T]`: `items(): &[T]`, a zero-copy slice of the stored elements.
 
 The views are borrows of the owning handle: while a `bytes()`/`bytesMut()`,
@@ -353,7 +356,8 @@ Keep durable state in your own storage and handle failures at the application
 level. The full design's additional pieces, including `Rx` fields inside
 messages and the C backend, are not part of this subset. The tier-C deep-copy
 prototype has its own limits: at most 4096
-live transit blobs process-wide (one key-0 mmap each, up to 1 GiB each), its
+live transit blobs process-wide (one key-0 mmap each, up to 1 GiB each; freed
+mappings are reused from a bounded cache), its
 serialized form is native x86-64 byte order and layout rather than a portable
 wire format, nested handles inside deep payloads are refused, and no
 address/`keyOf` AC4 verification is exposed yet. A blob allocation failure
