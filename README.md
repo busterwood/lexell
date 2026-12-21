@@ -191,13 +191,13 @@ flowchart LR
     r2 <-->|"typed messages"| h2
 ```
 
-Under the hood, each Cell is a thread with its own heap, coroutines and event loop; a channel is a pair of typed, lock-free SPSC ring buffers (one per direction), and the benchmark numbers against ordinary thread/process alternatives are:
+Under the hood, each Cell is a thread with its own heap, coroutines and event loop; a channel is a pair of typed, lock-free SPSC ring buffers (one per direction), and the benchmark numbers against ordinary thread/process alternatives are (latency is in nanoseconds, so lower is better; 1 µs = 1,000 ns; throughput is in GB/s, so higher is better):
 
 | Workload (fixed 3.8 GHz) | Cells | C pthreads: mutex + condvar | C pthreads: atomic SPSC ring | Two processes: OS pipes |
 |---|---:|---:|---:|---:|
-| 1M int ping-pong round trips | **183 ns/round trip** | 6.16 µs | 226 ns | 6.42 µs |
-| 1M 16-byte messages | **42 ns/message** | 109 ns | 33 ns | 505 ns |
-| 1 GiB arena pipeline (1024 × 1 MiB) | **1.9 TB/s** | 775 GB/s | 8.5 TB/s | 3.0 GB/s |
+| 1M int ping-pong round trips (ns each) | **183 ns** | 6,162 ns | 226 ns | 6,421 ns |
+| 1M 16-byte messages (ns each) | **42 ns** | 109 ns | 33 ns | 505 ns |
+| 1 GiB arena pipeline, 1024 × 1 MiB (GB/s) | **1,899 GB/s** | 775 GB/s | 8,510 GB/s | 3.0 GB/s |
 
 Cells is 33.7× lower latency than pthread mutex/condvar queues and 35.1× lower than two-process OS pipes on the ping-pong; the hand-written C11 atomic SPSC ring is faster on the two throughput rows, while Cells adds typed payloads, handle ownership and fault containment. Measurements and method are in the [Cells reference](lexell/docs/lang/cells.md).
 
