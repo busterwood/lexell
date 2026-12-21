@@ -860,6 +860,8 @@ _start_bsp:
     /* Probe CPUID leaves for PM1 (TSC calibration, MWAIT, TSC-Deadline, HWP/CPPC) */
     mov r14, rbx
     push rbx
+    mov dword ptr [r14 + 456], 0
+    mov dword ptr [r14 + 460], 0
     xor eax, eax; cpuid; mov r15d, eax
     cmp r15d, 1; jb .Lcpuid_kvm
     mov eax, 1; xor ecx, ecx; cpuid; mov dword ptr [r14 + 176], ecx
@@ -924,6 +926,7 @@ _start_bsp:
     mov eax, 7
     xor ecx, ecx
     cpuid
+    mov dword ptr [r14 + 456], ecx      /* cpuid7Ecx: WAITPKG bit 5 */
     test ebx, (1 << 7)                  /* SMEP */
     jz .Lno_smep_flag
     mov byte ptr [r14 + 248], 1
@@ -974,6 +977,7 @@ _start_bsp:
     mov eax, 0x80000001
     xor ecx, ecx
     cpuid
+    mov dword ptr [r14 + 460], ecx      /* cpuid80000001Ecx: MWAITX bit 29 */
     test edx, (1 << 27)
     jz .Lno_rdtscp_flag
     mov byte ptr [r14 + 409], 1         /* hasRdtscp */

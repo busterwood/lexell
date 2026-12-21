@@ -18,6 +18,8 @@ Cross-core communication never takes a spinlock or executes an atomic read-modif
 
 To avoid polling cold rings across 255 cores, each `SpscRing` maintains a `pendingBytePtr` targeting the receiver's 64-byte-aligned **`inboundPending`** summary array (Dekker `mfence` ordered). The receiver scans `inboundPending` **8 bytes at a time via `u64` loads** and visits only peers with pending traffic.
 
+Full-ring backpressure in `pushRingSpin` uses a bounded hardware wait: a 32-iteration `pause` burst, then `MONITORX`/`UMONITOR` arm on the consumer's `tail` line, a space recheck, and a timed C0 slice via AMD `MWAITX` or Intel `WAITPKG` `UMWAIT` when boot CPUID reports them (otherwise pure `PAUSE`). The TSC slice is capped to 10 µs so interrupt-disabled kernel paths still retry bounded; the hardware instructions keep the zero-`LOCK`/GPR-only invariants.
+
 ```mermaid
 flowchart LR
     subgraph c0["Core 0 Island (NUMA-Local PMM • 16 KiB Stack • 0 Locks)"]
@@ -82,6 +84,11 @@ LexKernel schedules every core with a **lock-free per-core EEVDF scheduler** (Ea
 - **`Gate NUMA` (2-Node QEMU `-numa` KVM):** Verifies ACPI SRAT + CPUID L3/CCD topology, strictly disjoint NUMA-local physical RAM pools, locality-aware `CLONE_VM` placement, and `/proc/cores` (`live_pages == 22`).
 - **`Gate SMP72` (72-vCPU Live KVM):** Verifies **72 online cores** (`71` APs) with `MAX_CORES = 255`, 4-word `CoreMask[4]u64`, adaptive `64`-slot SPSC rings (`ring_slots=64`, 192-byte 3-line header), 8-byte `inboundPending` scans, `72` `/proc/cores` lines, cross-core futexes, and targeted TLB shootdowns (`live_pages == 22`).
 - **SPSC queue layout microbenchmark:** On a two-thread pinned host run (2M messages, 5-run interleaved medians), moving shared sleep/wake control to its own cache line and using the `wakeSeq` doorbell reduced producer/consumer ping-pong from **172.9 ms to 115.2 ms** with the wake-check active (91 → 60 ns/message, ~33% faster), and from **103.8 ms to 90.0 ms** even with wake checks disabled.
+- **Timed ring-backpressure wait:** On a two-thread pinned host benchmark of the generated kernel `SpscRing.pushSpin` (capacity 8, 5-run wall medians and 3-run `perf` medians), the bounded `MONITORX`/`MWAITX` wait reduced waiter cost versus the pure PAUSE fallback:
+  * prompt backpressure (100k messages, ~0.8 µs consumer work): wall 81.36 → 81.20 ms, cycles 750M → 702M (-6.5%), instructions 234M → 193M (-17.4%);
+  * delayed consumer (20k messages, ~8 µs work before pop): wall 159.16 → 159.15 ms, cycles 1.452B → 805M (-44.6%), instructions 447M → 116M (-74.0%);
+  * long-delayed consumer (2k messages, ~79 µs work before pop): wall 158.34 → 158.32 ms, cycles 1.461B → 757M (-48.2%), instructions 438M → 90M (-79.5%).
+  Wall throughput stays consumer-limited while the waiting producer burns far fewer cycles and instructions. The 3-line ring/doorbell and live KVM gates used the `wait=0` PAUSE fallback under default KVM CPUID; the timed path is selected automatically when boot CPUID exposes AMD `MWAITX` or Intel `WAITPKG`.
 - **Head-to-Head Unmodified Runtimes vs. Linux 7.3.6 (`benchmarks/run_runtimes_vs_linux.py`, fixed 3.8 GHz KVM):** Unmodified **`.NET 10.0.14` Kestrel beats Linux `7.3.6` (`1.15×` faster workload, `1.03×` faster total VM)**, with **OpenJDK 21 LTS** at `1.14×` workload time — see the full 8-runtime table in [`lexell/docs/lexkernel/linux-compatibility.md`](../../docs/lexkernel/linux-compatibility.md#2-head-to-head-runtime-benchmarks-vs-linux-736-fixed-38-ghz).
 
 ---

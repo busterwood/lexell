@@ -273,6 +273,8 @@ ABI_SPECS = [
         "f_ringStride": 432,
         "f_vdsoVvarVaddr": 440,
         "f_vdsoCodeVaddr": 448,
+        "f_cpuid7Ecx": 456,
+        "f_cpuid80000001Ecx": 460,
     }),
     ("FbHeadInfo", "tcb_FbHeadInfo", 32, None, {
         "f_physBase": 0,

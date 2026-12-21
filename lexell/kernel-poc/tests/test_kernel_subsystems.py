@@ -1916,6 +1916,20 @@ fn runStep20(core0: mut &tcb.CoreLocal, r01: mut &ring.SpscRing): i32 {
     r01.consumerSleeping = 1
     r01.consumerApicId = 0
     if r01.consumerSleeping != 1 { return 2005 }
+    r01.pushSpin(ring.KernelMsg.tlbAck(1, 0x5678), byte(0), u32(0))
+    match r01.tryPop() {
+        Some(m) {
+            if ring.getU64LE(&m.payload, 0) != 0x5678 { return 2006 }
+        }
+        None { return 2007 }
+    }
+    if arch.WAIT_PAUSE != byte(0) || arch.WAIT_MWAITX != byte(1) || arch.WAIT_UMWAIT != byte(2) { return 2008 }
+    let savedTscPerUs = core0.tscPerUs
+    core0.tscPerUs = u64(3800)
+    if core0.ringWaitCycles() != u32(38000) { return 2009 }
+    core0.tscPerUs = u64(0)
+    if core0.ringWaitCycles() != u32(500) { return 2010 }
+    core0.tscPerUs = savedTscPerUs
     var dsdt: [64]byte = [0; 64]
     dsdt[36] = 0x08; dsdt[37] = 0x5c
     dsdt[38] = 0x5f; dsdt[39] = 0x53; dsdt[40] = 0x35; dsdt[41] = 0x5f
