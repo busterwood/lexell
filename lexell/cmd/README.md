@@ -654,7 +654,7 @@ directory). `--cache-mb N` sets the cache, by default a quarter of the
 memory. `--unsafe-no-sync` is for tests only: commits do not wait for the
 disk.
 
-**Source.** The server is `lexdb.lxl` and 108 `lexdb_*.lxl` modules (plus
+**Source.** The server is `lexdb.lxl` and 112 `lexdb_*.lxl` modules (plus
 `lexmigrate.lxl` and `lexmigrate_*.lxl` for SQL Server migration):
 
 | Layer | Modules |

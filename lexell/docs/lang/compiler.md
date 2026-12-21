@@ -15,7 +15,7 @@ constraints) and `check.lxl` (bodies: moves, borrows, drops, the order of
 run-time checks), which writes templates (`tmpl.lxl`). `emit.lxl` instantiates
 them and `lower.lxl` builds the IR (`ir.lxl`). The IR passes run in this
 order: `borrow.lxl` (`-O`/`-Os`) and `linrec.lxl` (`-O` only), `opt.lxl` (inlining), then with `-O` `bfold.lxl`,
-`loops.lxl`, `cse.lxl`, `fvec.lxl` and `lvec.lxl` (with `-Os`: `bfold.lxl`, non-duplicating `loops.lxl`, and `cse.lxl`); `kernel.lxl` checks `par.map` closures. Two back
+`loops.lxl`, `cse.lxl`, `fvec.lxl` and `lvec.lxl` (with `-Os`: `bfold.lxl`, non-duplicating `loops.lxl`, and `cse.lxl`); `cellcheck.lxl` checks worker reachability. Two back
 ends read the IR: `cgen.lxl` prints C, and `x64gen.lxl`, `x64.lxl` and `elf.lxl`
 write the executable. `main.lxl` is the driver.
 

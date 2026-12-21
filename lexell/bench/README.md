@@ -234,14 +234,15 @@ benchmarks and do the same work, written the Lexell way: `Option[Node]` links
 instead of nullable references, the list `sum` recursing over borrows,
 `StrBuf` for building identifiers.
 
-## Parallel map
+## Worker Cells
 
-`par.lxl` measures `par.map`'s kernels and the cost of a call
-(design/parallel.md 6.2). `par_db.lxl` and `par_copy.lxl` apply it to work
-shaped like lexdb's (aggregation, DISTINCT, hash probes, expressions, and
-the wide COPY parse/encode). `par_db_run.py` runs the matrix and writes its
-TSV; design/par-db-perf.md gives the results, the profiles and the
-projections.
+Build `par.lxl`, `par_db.lxl` and `par_copy.lxl` with the native Linux x86-64
+backend and `-O`. Set `LXL_WORKERS=1` for a local loop or `2`, `4`, `8` for
+that many Worker Cells. `par.lxl` measures CPU kernels and repeated dispatch.
+`par_db_run.py` runs aggregation, DISTINCT, hash probes, expressions and wide
+COPY parsing/encoding. Workers prepare private row shards or receive their
+COPY lines before timing; timed rounds include dispatch and result merging.
+The older results in `par_db_results/` predate Cells.
 
 ## TPC-H, derived
 

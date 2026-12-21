@@ -12,7 +12,7 @@ for a newer CPU); one whose `// needs:` library is missing passes. They are buil
 through tools/cbuild.py (lxlc --emit-c-json, extra flags, cached gcc).
 
 cells() covers Linux x64 native --cells: tests/run/native_inline_alloc with LXL_CHECK on/off,
-the gs:[RT_CTX_SELF] encoding, serial par.map (no worker threads, LXL_PAR ignored),
+the gs:[RT_CTX_SELF] encoding,
 tests/compiler/cells/*.lxl fixtures, native --cells restrictions and LXL_RCSTAT refusal."""
 import glob, importlib.util, os, subprocess, sys, tempfile
 
@@ -68,7 +68,7 @@ def cli():
         r = subprocess.run([cbuild.LXLC, flag], capture_output=True, text=True)
         need = ['usage: lxlc', '-Os', '--run', '--emit-c-json', '--borrow-report', '-L dir', 'LXL_LIB', 'TMPDIR', 'LXL_NOBORROW',
                 'LXL_RCSTAT', 'LXL_NATIVE_IR', 'LXL_NATIVE_MAP', 'LXL_INLINE', 'LXL_CSE', 'LXL_LOOPS', 'LXL_STRS',
-                'LXL_PAR', 'LXL_URING', 'LXL_HELPERS', 'LXL_CHECK', 'LXL_HASH_SEED', 'LXL_SPIN_US', 'LXL_MWAIT', 'LXL_THP', 'LXL_NOCACHE',
+                'LXL_URING', 'LXL_HELPERS', 'LXL_CHECK', 'LXL_HASH_SEED', 'LXL_SPIN_US', 'LXL_MWAIT', 'LXL_THP', 'LXL_NOCACHE',
                 '--cells']
         miss = [w for w in need if w not in r.stdout]
         if r.returncode or r.stderr or miss:
@@ -300,7 +300,7 @@ else:
 
 
 def cells():
-    """Linux x64 native --cells: inline alloc/free under LXL_CHECK on/off, GS bytes, serial par.map."""
+    """Linux x64 native --cells: inline alloc/free under LXL_CHECK on/off, GS bytes."""
     if not (sys.platform.startswith('linux') and os.uname().machine in ('x86_64', 'amd64')):
         return None
     with tempfile.TemporaryDirectory(prefix='lxlcell_') as tmp:
@@ -312,7 +312,7 @@ def cells():
                 return 1, '', 'compile timeout'
         def run(name, check):
             return subprocess.run([os.path.join(tmp, name)], capture_output=True, text=True, timeout=30,
-                                  env=dict(os.environ, LXL_CHECK=check, LXL_PAR='4'))
+                                  env=dict(os.environ, LXL_CHECK=check))
         alloc = os.path.join(HERE, '..', 'run', 'native_inline_alloc.lxl')
         rc, out, err = build(alloc, 'a', '--cells', '-O')
         if rc:
@@ -325,34 +325,6 @@ def cells():
             r = run('a', check)
             if r.returncode != d['exit'] or r.stdout != want:
                 return [f"native_inline_alloc LXL_CHECK={check}: exit {r.returncode}, stdout {r.stdout!r} (want {want!r}): {r.stderr.strip()[:200]}"]
-        # 64 items > rt.c's n == 1 serial fallback; the baseline with LXL_PAR=4 must fail the task count.
-        src = """import "fs"
-import "par"
-fn sq(x: &int): int { return x * x }
-fn main() {
-    var xs: []int = []
-    for i in 0..64 { append(mut &xs, i) }
-    let ys = par.map(&xs, sq)
-    var sum = 0
-    for y in ys { sum += y }
-    let tasks = len(fs.listNames("/proc/self/task").unwrap())
-    println(sum.toStr() + " " + tasks.toStr())
-}
-"""
-        par = os.path.join(tmp, 'par.lxl')
-        open(par, 'w').write(src)
-        want = '85344 1\n'
-        for tag, flags, serial in (('base', ('-O',), False), ('cells', ('--cells', '-O'), True)):
-            rc, out, err = build(par, tag, *flags)
-            if rc:
-                return [f"par {tag} build failed: {(out + err).strip()[:300]}"]
-            for check in (('1', '0') if serial else ('0',)):
-                r = run(tag, check)
-                if serial and (r.returncode != 0 or r.stdout != want):
-                    return [f"par cells LXL_CHECK={check}: exit {r.returncode}, stdout {r.stdout!r} (want {want!r}): {r.stderr.strip()[:200]}"]
-                if not serial and (r.returncode != 0 or not r.stdout.startswith('85344 ') or r.stdout == want):
-                    return [f"par baseline with LXL_PAR=4 did not run in parallel: exit {r.returncode}, stdout {r.stdout!r}"]
-
         fails = []
         # tests/compiler/cells/*.lxl: // error: must be rejected by the default native
         # compile; otherwise inferred cell mode (no flag) with and without -O runs,

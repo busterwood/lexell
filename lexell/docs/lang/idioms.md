@@ -272,8 +272,8 @@ fn main() {
 **Don't** `.clone()` the buffer once per reader.
 
 **Why** `share()` costs a count and the value cannot change while shared. The
-TDS and TNS clients keep a reply this way. `rc` counts are not atomic: a
-`par.map` closure may read through a handle but not share or drop one.
+TDS and TNS clients keep a reply this way. `rc` counts are not atomic.
+Keep handles within one Cell.
 
 ## 9. Tasks: scopes, futures, `Shared`
 
@@ -327,39 +327,13 @@ lives in a `Shared`, touched inside `with`, where no call may park (exit 13). A
 task that never parks starves the others: call `task.yield()` in a long loop.
 SPEC 16.
 
-## 10. `par.map` over a pure kernel
+## 10. Cells for parallel work
 
-**Do**
+**Do** divide independent work into batches. Start named workers with
+`cell.spawn`, send requests over typed channels and join each worker.
 
-```lxl
-import "par"
-
-fn main() {
-    let xs: []int = [1, 2, 3, 4]
-    let k = 3
-    println(par.map(&xs, fn(x: &int): int { return x * k })[3])
-}
-// expect: 12
-```
-
-**Don't** print, touch a `var` global, write a captured variable or call a
-function that does:
-
-```lxl
-import "par"
-
-fn main() {
-    let xs: []int = [1, 2]
-    let ys = par.map(&xs, fn(x: &int): int { println(x); return x })
-    println(len(ys))
-}
-// error: not a kernel
-```
-
-**Why** the closure runs on pool threads, so the compiler proves that
-everything it reaches is pure and names the chain of calls when it is not. It
-may read what it captures. Use it for CPU-bound work over a slice; I/O belongs
-to tasks. SPEC 16, `design/parallel.md`.
+**Don’t** share pointers into the caller’s heap. Each worker has its own.
+See [Cells](cells.md) for a complete request and reply example.
 
 ## 11. Borrowed closures for parameters; `fn` or `box fn` when stored
 

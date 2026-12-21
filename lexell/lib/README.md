@@ -19,10 +19,12 @@ for leaks.
 
 ## Modules
 
+There are 121 top-level `.lxl` files, including the prelude.
+
 | Module | Lines | Contents |
 |---|---:|---|
 | `std.lxl` | 782 | the prelude facade: Option, Result, Unit, Where; Eq/Ord/Hash/FastHash/KeyHash/Show/Error/WrappedError/Serialize/Deserialize; checked arithmetic and float methods; print/println/eprint/eprintln; min/max; prelude aliases/wrappers for Decimal, FastMap/SecureMap/HashMap/Map interface and sort; in-place string building (addByte, addInt, addLine, clear, bytes) |
-| `hash.lxl` | 224 | SipHash-1-3 and the per-process hash key (AT_RANDOM); `sipHash13`, `sipStr`, `sipWords`, `hashSeed`; CRC32C with the CPU's crc32 instruction, `crc32c`, `crc32cMore` |
+| `hash.lxl` | 285 | SipHash-1-3 and the per-process hash key (AT_RANDOM); `sipHash13`, `sipStr`, `sipWords`, `hashSeed`; CRC32C with the CPU's crc32 instruction, `crc32c`, `crc32cMore` |
 | `decimal.lxl` | 1,041 | Decimal, Rounding, DecError, exact arithmetic, parse/format, POW10, sumDecimals (the `m` literal's implementation) |
 | `money.lxl` | 196 | Currency, USD/EUR/GBP/JPY/CHF, Money[C] |
 | `math.lxl` | 306 | float constants, parse, fixed, toDecimal, near, IEEE bit patterns |
@@ -66,7 +68,6 @@ for leaks.
 | `oracle.lxl` | 1,696 | Oracle Database natively over `tns`, for tasks: connection strings, Conn, Value and typed Param binds, buffered Rows, Stream, errors with ORA- codes, transaction[T], call with OUT binds and REF CURSORs, Pool/Lease on `pool` (stages O1 to O3, O5) |
 | `task.lxl` | 702 | concurrent tasks on one thread: Scope, Future, Promise, Shared, all/any, yield, cancellation, sleep, deadlines; signals; worker processes |
 | [`cell.lxl`](../docs/lang/cells.md) | 618 | experimental native Linux x86-64 workers: separate heaps, typed channels (including deep-copy channels), Exchange Arena buffers/strings/arrays with zero-copy views, endpoint messages, fault handling and joins |
-| `par.lxl` | 50 | par.map: a map over a slice on a pool of threads, of a closure the compiler proves pure (design/parallel.md) |
 | `net.lxl` | 1,118 | TCP over IPv4 and IPv6 for tasks: listen (also with SO_REUSEPORT), accept, connect, read, write; name lookup and dial |
 | `udp.lxl` | 660 | non-blocking UDP over IPv4 and IPv6 for tasks (`bind`, `connect`/`connectAddr`, `resolve`, `recvFrom`/`recvFromFor`, `send`/`sendTo`, `tryRecv`/`trySend`, `Sender`) via `lxllib_fd_wait` |
 | `tls.lxl` | 1,164 | pure-Lexell TLS 1.2 and 1.3 (with post-quantum hybrid `X25519MLKEM768` / `SecP256r1MLKEM768` / `SecP384r1MLKEM1024` / `MLKEM1024`): an engine over memory buffers, connections over net sockets for tasks, and `QuicSsl` for QUIC; client and server contexts, verification, pins, client certificates, ALPN |
@@ -834,38 +835,10 @@ HTTP/1.1 server built on it, `cmd/httpd.lxl` an example program on that
 (with worker processes and a shared listener: `httpd ADDR POOL WORKERS`),
 `cmd/httpload.lxl` a load client, and `http` an HTTP client.
 
-### par
+### cell
 
-`par.map(xs: &[A], f: &fn(&A): T): []T` gives what a loop of `f` over `xs`
-would, in order, while a pool of threads works through the items
-(design/parallel.md):
-
-- `par.threads(): int` returns the number of threads `par.map` will use (`1`
-  when `LXL_PAR=0` or pinned to 1 CPU) without starting the pool.
-- `f` is a kernel. The compiler refuses the call when `f`, or anything it
-  can reach, could do I/O, park, read or write a `var` or `once` global, or
-  call a C function other than the maths functions, float bit-casts
-  (`math.bitsOf`/`fromBits`), and the hash key. The
-  error names the chain of calls from the closure to the first such call.
-  Calls through function values count every function of that type whose
-  address is taken. A function whose result is `never` may write its message
-  to stderr and exit, as `Decimal`'s overflow does; on a pool thread, the
-  main thread then stops the program.
-- `f` is written at the call: a closure, or the name of a function. It may
-  read the variables around it but not change them.
-- The calling task waits as it would for a socket, and other tasks run
-  meanwhile. When no other task could run, the calling thread works through
-  items as well. `par.map` is not cancellable. Inside `Shared.with` it is
-  exit 13, like any park.
-- A trap in `f` (a panic, an overflow, a stack overflow) stops the program
-  with its message and code, as it would in a loop.
-- The pool starts at the first map: `LXL_PAR=N` threads, at most 64. The
-  default is the CPUs the process may use, less one. `LXL_PAR=0` runs every
-  map as a loop on the calling thread. The C backend always runs the loop.
-  `task.workers` refuses to fork once the pool has started.
-- One call costs about 1.6 µs with 8 threads, against 0.08 µs as a loop of
-  8 trivial items. Give it work of tens of microseconds or more per call, and
-  map over chunks to build partial aggregates that the caller merges.
+For native Linux x86-64 workers with independent heaps, see [Cells](../docs/lang/cells.md)
+for `cell.spawn`, typed channels, Exchange Arena buffers and joining a worker.
 
 ### proc
 

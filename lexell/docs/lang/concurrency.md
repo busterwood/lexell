@@ -1,21 +1,20 @@
-# Concurrent code: tasks, timers, sockets, C calls, `par.map`
+# Concurrent code: tasks, timers, sockets, C calls, Cells
 
 By default, Lexell runs Lexell code on one thread. Tasks are coroutines that switch where
-they wait, a pool of helper threads runs blocking C calls, and `par.map`
-spreads a pure closure over more cores. For several cores in a server, use
-several processes. On native Linux x86-64, [experimental Cells](cells.md)
+they wait. A pool of helper threads runs blocking C calls. For several cores
+in a server, use several processes. On native Linux x86-64, [experimental Cells](cells.md)
 offer a second option: separate worker heaps in one process, communicating
 through typed channels. [idioms.md](idioms.md) sections 9 and 10 show the first
 patterns; this page covers what they leave out. The rules are
 [SPEC.md](../../SPEC.md) 16 and 12, the reasons
 [design/concurrency.md](../../design/concurrency.md) and
-[design/parallel.md](../../design/parallel.md), the API
-`python3 lexell/tools/libapi.py task` (also `net`, `par`).
+[design/cells.md](../../design/cells.md), the API
+`python3 lexell/tools/libapi.py task` (also `net`, `cell`).
 
 ## The model
 
 A task runs until it parks: at `wait`, `task.all`, `task.any`, `task.yield()`,
-`task.sleep(ms)`, a `net` call that would block, a blocking extern, `par.map`,
+`task.sleep(ms)`, a `net` call that would block, a blocking extern,
 and the end of a scope. The next runnable task then runs, first in first out. A
 task that never parks keeps every other task and socket waiting: call
 `task.yield()` in a long loop. `main` is the first task. Each task has its own
@@ -122,7 +121,7 @@ fn main() {
 `task.shared(v)` makes a counted handle, `sh.share()` another, and a handle
 passed to a task is moved. The only access is `sh.with(fn(x: mut &T) { ... })`.
 No other task runs during `with`, so it is not a lock, and nothing in it may
-park: `yield`, `wait`, `sleep`, a `net` call, a blocking extern or `par.map` there
+park: `yield`, `wait`, `sleep`, a `net` call or a blocking extern there
 stops the program with exit 13, whether or not it would have parked, and so does
 a `with` on a value whose `with` is open (`with` on different values may nest).
 `sh.weak()` makes a `Weak[T]` that does not keep the value, and `w.upgrade()`
@@ -200,50 +199,15 @@ a cancellation point: the task waits for it, unless it registered
 `task.onCancelCall(f, arg)` with an `f` the C library documents as safe to call
 meanwhile (`lib/sqlite.lxl` registers `sqlite3_interrupt`).
 
-## `par.map`: more cores for pure work
+## Cells: more cores in one process
 
-`par.map(&xs, f)` gives what a loop of `f` over `xs` would, in order, computed
-on `LXL_PAR` pool threads (default: the CPUs the process may use, less one, at
-most 64; `0` runs it as a loop on the calling thread; `par.threads()` returns the
-count it will use without starting the pool). The calling task parks
-and cannot be cancelled meanwhile. A trap in `f` stops the program as in a loop.
-`f` is written at the call, as a closure or a function's name, may read what it
-captures and never change it, and must be a kernel: it and everything it can
-reach do no I/O, no park, touch no `var` or `once` global, and call no extern
-except the maths functions, float bit-casts (`math.bitsOf`/`fromBits`), and
-those declared `pure`. A function whose result is
-`never` may print and exit. The compiler checks this after instantiation and
-names the chain of calls (`the closure is not a kernel: it can reach the global
-hits`). It also refuses a closure that assigns a captured variable and one
-passed in as a parameter. Map over chunks and merge on the caller; write the
-closure's parameter and result types.
-
-```lxl
-import "par"
-
-type Row = value record { price: int; qty: int }
-
-extern "c" fn labs(x: int): int pure
-
-fn sumChunk(rows: &[]Row, c: &[]int): int {
-    var t = 0
-    for i in c[0]..c[1] { t += rows[i].price * rows[i].qty }
-    return t
-}
-
-fn main() {
-    var rows: []Row = []
-    for i in 0..1000 { append(mut &rows, Row{price: i, qty: 2}) }
-    let chunks: [][]int = [[0, 250], [250, 500], [500, 750], [750, 1000]]
-    let parts = par.map(&chunks, fn(c: &[]int): int { return sumChunk(&rows, c) })
-    var total = 0
-    for p in parts { total += p }
-    println(total)
-    println(par.map(&[-1, 2, -3], fn(x: &int): int { return labs(x) })[2])
-}
-// expect: 999000
-// expect: 3
-```
+On native Linux x86-64, use [Cells](cells.md) to run CPU-bound work on
+separate threads. Give `cell.spawn` a named function and a plain argument
+or channel endpoints, not a closure over caller data. Each worker has its
+own heap and task scheduler. Split work into chunks, send each chunk to
+one worker and combine results in input order if order matters. Reuse
+workers for repeated batches; account for the cost of copying large messages.
+See [lib/cell.lxl](../../lib/cell.lxl) for channel and join operations.
 
 ## Signals
 
@@ -317,7 +281,7 @@ to 50).
 |---:|---|---|
 | 13 | a park inside `Shared.with`, or a nested `with` on one value | the message names the `with` and the call |
 | 14 | deadlock: every task is parked, no socket is waited on, no timer is pending | a promise nobody completes, tasks waiting for each other; the line is the call that found nothing to run |
-| 15 | `task.workers` could not fork safely: a pool has started, another task exists, or the loop holds a socket or signal watch | call `workers` first in `main`; make the listener before it |
+| 15 | `task.workers` could not fork safely: a helper pool has started or a Cell has been spawned, another task exists, or the loop holds a socket or signal watch | call `workers` first in `main`; make the listener before it |
 
 ```lxl
 import "task"

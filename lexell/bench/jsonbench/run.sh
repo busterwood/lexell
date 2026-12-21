@@ -131,7 +131,7 @@ write_restart() {
 start_lexdb() {
     stop lexdb
     local envargs=() cap=() v
-    for v in LEXDB_CACHE_MB LXL_PAR; do
+    for v in LEXDB_CACHE_MB LXL_WORKERS; do
         if [ -n "${!v:-}" ]; then envargs+=(--setenv="$v=${!v}"); fi
     done
     if [ -n "$JB_CPUS" ]; then cap+=(-p "CPUAffinity=$JB_CPUS"); fi

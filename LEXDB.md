@@ -309,7 +309,9 @@ On durable transactional writes, LexDB's lock-free `io_uring` event loop with gr
 
 ### 2. OLAP analytics and bulk loads
 
-With **no materialized views and no explicit skipping indexes**, LexDB's AVX2-vectorized columnar engine — using pure `par.map` worker threads across the same 4-core budget as PostgreSQL for large scans, hash-join probes, and aggregations while keeping small tables and low-compute scans single-threaded — beats 4-process PostgreSQL across every analytical suite and bulk load:
+These historical results used the retired thread pool. Current LexDB uses Worker Cells; the numbers below do not measure that implementation.
+
+With **no materialized views and no explicit skipping indexes**, LexDB's AVX2-vectorized columnar engine — using the legacy pool across the same 4-core budget as PostgreSQL for large scans, hash-join probes, and aggregations while keeping small tables and low-compute scans single-threaded — beats 4-process PostgreSQL across every analytical suite and bulk load:
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexdb-olap-dark.svg">
@@ -319,9 +321,9 @@ With **no materialized views and no explicit skipping indexes**, LexDB's AVX2-ve
 
 | OLAP & load workload (3.8 GHz) | LexDB | PostgreSQL 18 | Takeaway |
 |---|---:|---:|---|
-| **TPC-H SF1** (22 queries, 4 cores via `par.map`) | **3.15 s** *(4.70 s CPU)* | 8.93 s (4 proc) *(15.21 s 1c CPU)* | **2.83× faster** than 4-process PG overall (`0.48×` geomean, 19/22 faster; `q1` **270 ms** — **3.19×**, `q6` **106 ms** — **1.95×**, `q9` **318 ms** — **2.39×**, `q13` **211 ms** — **3.81×**, `q18` **98 ms** — **30.6×**); **3.24× less total CPU** |
-| **ClickBench 1M** (43 queries, 105 cols, 4 cores via `par.map`) | **4.36 s** *(6.53 s CPU)* | 11.47 s (4 proc) *(23.17 s 1c CPU)* | **2.63× faster** than 4-process PG (**43/43** faster, `0.47×` geomean, no MVs); **3.55× less total CPU** (`0.27×` geomean) |
-| **35 Analytic Queries** (1M rows, 4 cores via `par.map`) | **0.36× CPU / 0.61× wall** | 1 core / 4 proc | **2.76× less total CPU** than 1-core PG (**35/35** ahead of PG1 on wall); **1.64× faster** geomean wall time than 4-process PG (**31/35** level or ahead, summed **3,401** vs 4,858 ms) |
+| **TPC-H SF1** (22 queries, 4 cores via the legacy pool) | **3.15 s** *(4.70 s CPU)* | 8.93 s (4 proc) *(15.21 s 1c CPU)* | **2.83× faster** than 4-process PG overall (`0.48×` geomean, 19/22 faster; `q1` **270 ms** — **3.19×**, `q6` **106 ms** — **1.95×**, `q9` **318 ms** — **2.39×**, `q13` **211 ms** — **3.81×**, `q18` **98 ms** — **30.6×**); **3.24× less total CPU** |
+| **ClickBench 1M** (43 queries, 105 cols, 4 cores via the legacy pool) | **4.36 s** *(6.53 s CPU)* | 11.47 s (4 proc) *(23.17 s 1c CPU)* | **2.63× faster** than 4-process PG (**43/43** faster, `0.47×` geomean, no MVs); **3.55× less total CPU** (`0.27×` geomean) |
+| **35 Analytic Queries** (1M rows, 4 cores via the legacy pool) | **0.36× CPU / 0.61× wall** | 1 core / 4 proc | **2.76× less total CPU** than 1-core PG (**35/35** ahead of PG1 on wall); **1.64× faster** geomean wall time than 4-process PG (**31/35** level or ahead, summed **3,401** vs 4,858 ms) |
 | **JSONBench 1M** (5 queries over one `JSONB` column, LexDB on 1 core) | **0.84 s** wall | 1.98 s (4 proc) / 2.28 s (1 core) | **2.37× faster** than 4-process PG, **2.73×** than 1-core PG; **5/5** queries ahead of both ([JSON](#3-json)) |
 | **JSONBench 10M** (the same, 10M documents) | **9.33 s** wall | 16.36 s (4 proc) / 23.37 s (1 core) | **1.75× faster** than 4-process PG, **2.51×** than 1-core PG; 4/5 ahead of 4-process PG (Q3 **4.53 vs 3.48 s**, PG parallel) |
 | **Selective star-schema joins** (1M fact rows, 6 patterns, 1 core) | **1.63–90.35 ms** | 0.24–76.49 ms (1 core) / 0.24–49.64 ms (4 proc) | `J6` **1.63 ms** (**15.2×** PG4), `J5` **46.65 ms** (**1.17×** PG1); `J1`/`J2`/`J4` at `49.4–83.0 ms` under `2ed41259` |

@@ -99,7 +99,7 @@ trap 'exit 130' INT TERM
 start_lexdb() {
     stop lexdb
     local envargs=() cap=() v
-    for v in LEXDB_CACHE_MB LEXDB_CKPT_POOL LXL_PAR; do
+    for v in LEXDB_CACHE_MB LEXDB_CKPT_POOL LXL_WORKERS; do
         if [ -n "${!v:-}" ]; then envargs+=(--setenv="$v=${!v}"); fi
     done
     if [ -n "$CB_CPUS" ]; then cap+=(-p "CPUAffinity=$CB_CPUS"); fi
