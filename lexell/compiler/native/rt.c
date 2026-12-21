@@ -2217,8 +2217,9 @@ static void rt_segv(int sig, void* si, void* uc) {
     if (SYS(186, 0, 0, 0) == rt_main_tid)
         rt_sig_pkru_restore();
 #endif
+    /* Large frames, especially under ASan, can jump several MiB past the stack limit. */
     if (SYS(186, 0, 0, 0) == rt_main_tid &&    /* gettid */
-        ((a <= rt_stack_top && (size_t)(rt_stack_top - a) <= rt_stack_max + (1 << 20)) ||
+        ((a <= rt_stack_top && (size_t)(rt_stack_top - a) <= rt_stack_max + (16 << 20)) ||
          (rt_cur->stk && a >= rt_cur->stk && a < rt_cur->stk + RT_GUARD))) {
         static const char m[] = "Lexell: stack overflow\n";
         rt_flush();

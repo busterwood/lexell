@@ -189,8 +189,9 @@ static pid_t rt_loop_pid;                  /* the process the event loop's kerne
 static void rt_segv(int sig, siginfo_t* si, void* uc) {
     char* a = si->si_addr;
     (void)uc;
+    /* Large frames, especially under ASan, can jump several MiB past the stack limit. */
     if (pthread_equal(pthread_self(), rt_main_thr) &&
-        ((a <= rt_stack_top && (size_t)(rt_stack_top - a) <= rt_stack_max + (1 << 20)) ||
+        ((a <= rt_stack_top && (size_t)(rt_stack_top - a) <= rt_stack_max + (16 << 20)) ||
          (rt_cur->stk && a >= rt_cur->stk && a < rt_cur->stk + RT_GUARD))) {
         static const char m[] = "Lexell: stack overflow\n";
         rt_flush();
