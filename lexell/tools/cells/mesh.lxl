@@ -1,0 +1,198 @@
+// Cells mesh manual check: AC3 tier-A partial acceptance (current worker subset).
+// Topology: 8 Cells (Cell 0 main + 7 workers) in a ring: Cell 0 -> Cell 1 -> ... -> Cell 7 -> Cell 0.
+// Workers get cell.Ports[Msg, Msg] (rx from predecessor, tx to successor); Cell 0 holds e0's
+// Tx and e7's Rx. Endpoints move once and are never sent in messages. Msg is a plain 40-byte
+// tier-A record (tag 0=Ping even rounds, 1=Query odd); unlike full AC3 Query carries plain
+// fields, not Tx[Reply], since this subset has no endpoint forwarding. Each Cell starts 128
+// tasks (deterministic loops with yields, work checked against a closed form) and runs 128
+// lockstep rounds of one message through 8 hops, checking tag/round/hop/prefix and the return.
+// 128 tasks/sends/receives per Cell (1024 hops); cap 2, one in flight: no backpressure/drain.
+import "cell"
+import "task"
+
+const WORKERS = 7
+const TASKS = 128
+const CAP = 2
+const HOPS = 8
+const STEPS = 4
+const KSUM = 6
+
+type Msg = value record { tag: int; round: int; hop: int; value: int; check: int }
+type Arg = value record { cell: int; task: int }
+type Work = value record { value: int; ok: bool }
+type Batch = record { values: []int; sum: int; ok: bool }
+type State = value record { v: int; c: int }
+type RoundResult = value record { v: int; c: int; ok: bool }
+type Summary = value record { id: int; tasks: int; received: int; sent: int; work: int; ok: bool }
+
+// Closed form of the task loop: sum_k((cell+1)*(task+1) + k*((task % 5)+1)).
+fn taskValue(cellNo: int, taskNo: int): int {
+    return STEPS * (cellNo + 1) * (taskNo + 1) + KSUM * ((taskNo % 5) + 1)
+}
+
+fn taskWorker(a: Arg): Work {
+    let Arg{cell: c, task: t} = move(a)
+    var acc = 0
+    for k in 0..STEPS {
+        let _y = task.yield()
+        acc += (c + 1) * (t + 1) + k * ((t % 5) + 1)
+    }
+    return Work{value: acc, ok: acc == taskValue(c, t)}
+}
+
+// Starts 128 sibling tasks, waits in order, and checks each task's returned work value.
+fn runTasks(cellNo: int): Batch {
+    return task.scoped(fn(s: mut &task.Scope): Batch {
+        var fs: []task.Future[Work] = []
+        for t in 0..TASKS {
+            append(mut &fs, s.start(taskWorker, Arg{cell: cellNo, task: t}))
+        }
+        let ws = task.all(fs).unwrap()
+        var values: []int = []
+        var sum = 0
+        var ok = len(ws) == TASKS
+        for i in 0..len(ws) {
+            if !ws[i].ok || ws[i].value != taskValue(cellNo, i) { ok = false }
+            append(mut &values, ws[i].value)
+            sum += ws[i].value
+        }
+        return Batch{values: values, sum: sum, ok: ok}
+    })
+}
+
+// State after `hops` Cells (0..hops-1) applied their task work for `round`.
+fn prefix(hops: int, round: int): State {
+    var v = 0
+    var c = 0
+    for k in 0..hops {
+        let w = taskValue(k, round)
+        v += w
+        c = c * 3 + w * (k + 1) + k
+    }
+    return State{v: v, c: c}
+}
+
+fn checkIncoming(m: &Msg, cellNo: int, round: int): bool {
+    let p = prefix(cellNo, round)
+    return m.tag == round % 2 && m.round == round && m.hop == cellNo && m.value == p.v && m.check == p.c
+}
+
+fn step(m: Msg, cellNo: int, w: int): Msg {
+    return Msg{tag: m.tag, round: m.round, hop: m.hop + 1, value: m.value + w,
+        check: m.check * 3 + w * (cellNo + 1) + m.hop}
+}
+
+fn serve(ports0: cell.Ports[Msg, Msg]): Summary {
+    let c = cell.id()
+    let b = runTasks(c)
+    let cell.Ports{rx: rx0, tx: tx0} = move(ports0)
+    var rx = rx0
+    var tx = tx0
+    var recvN = 0
+    var sentN = 0
+    var ok = b.ok && len(b.values) == TASKS
+    var r = 0
+    while r < TASKS {
+        let m = rx.recv().unwrap()
+        recvN += 1
+        if !checkIncoming(&m, c, r) { ok = false }
+        tx.send(step(m, c, b.values[r])).unwrap()
+        sentN += 1
+        r += 1
+    }
+    return Summary{id: c, tasks: len(b.values), received: recvN, sent: sentN,
+        work: b.sum, ok: ok}
+}
+
+fn runMainRing(tx0: cell.Tx[Msg], rx0: cell.Rx[Msg], b: &Batch): RoundResult {
+    var tx = tx0
+    var rx = rx0
+    var vs = 0
+    var cs = 0
+    var ok = b.ok && len(b.values) == TASKS
+    var r = 0
+    while r < TASKS {
+        let start = Msg{tag: r % 2, round: r, hop: 0, value: 0, check: 0}
+        tx.send(step(start, 0, b.values[r])).unwrap()
+        let m = rx.recv().unwrap()
+        if !checkIncoming(&m, HOPS, r) { ok = false }
+        vs += m.value
+        cs += m.check
+        r += 1
+    }
+    return RoundResult{v: vs, c: cs, ok: ok}
+}
+
+fn totalExpected(): State {
+    var v = 0
+    var c = 0
+    for r in 0..TASKS { let p = prefix(HOPS, r); v += p.v; c += p.c }
+    return State{v: v, c: c}
+}
+
+fn expectedCellSum(cellNo: int): int {
+    var s = 0
+    for t in 0..TASKS { s += taskValue(cellNo, t) }
+    return s
+}
+
+fn fail(msg: &str) {
+    eprintln("mesh: " + msg)
+    exit(1)
+}
+
+fn main() {
+    let cell.Pipe{tx: e0tx, rx: e0rx} = cell.channel[Msg](CAP)
+    let cell.Pipe{tx: e1tx, rx: e1rx} = cell.channel[Msg](CAP)
+    let cell.Pipe{tx: e2tx, rx: e2rx} = cell.channel[Msg](CAP)
+    let cell.Pipe{tx: e3tx, rx: e3rx} = cell.channel[Msg](CAP)
+    let cell.Pipe{tx: e4tx, rx: e4rx} = cell.channel[Msg](CAP)
+    let cell.Pipe{tx: e5tx, rx: e5rx} = cell.channel[Msg](CAP)
+    let cell.Pipe{tx: e6tx, rx: e6rx} = cell.channel[Msg](CAP)
+    let cell.Pipe{tx: e7tx, rx: e7rx} = cell.channel[Msg](CAP)
+    var hs: []cell.Handle[Summary] = []
+    append(mut &hs, cell.spawn(serve, cell.Ports[Msg, Msg]{rx: e0rx, tx: e1tx}).unwrap())
+    append(mut &hs, cell.spawn(serve, cell.Ports[Msg, Msg]{rx: e1rx, tx: e2tx}).unwrap())
+    append(mut &hs, cell.spawn(serve, cell.Ports[Msg, Msg]{rx: e2rx, tx: e3tx}).unwrap())
+    append(mut &hs, cell.spawn(serve, cell.Ports[Msg, Msg]{rx: e3rx, tx: e4tx}).unwrap())
+    append(mut &hs, cell.spawn(serve, cell.Ports[Msg, Msg]{rx: e4rx, tx: e5tx}).unwrap())
+    append(mut &hs, cell.spawn(serve, cell.Ports[Msg, Msg]{rx: e5rx, tx: e6tx}).unwrap())
+    append(mut &hs, cell.spawn(serve, cell.Ports[Msg, Msg]{rx: e6rx, tx: e7tx}).unwrap())
+
+    let mb = runTasks(0)
+    let rr = runMainRing(e0tx, e7rx, &mb)
+
+    var idsOk = cell.id() == 0 && len(hs) == WORKERS
+    var idsMask = 0
+    var countsOk = mb.ok && len(mb.values) == TASKS
+    var orderOk = rr.ok
+    var workOk = mb.ok && mb.sum == expectedCellSum(0)
+    var totalWork = mb.sum
+    while len(hs) > 0 {
+        let h = pop(mut &hs)
+        match h.join() {
+            Ok(s) {
+                if s.id < 1 || s.id > WORKERS { idsOk = false } else { idsMask |= 1 << s.id }
+                if s.tasks != TASKS || s.received != TASKS || s.sent != TASKS { countsOk = false }
+                if !s.ok { orderOk = false }
+                if s.work != expectedCellSum(s.id) { workOk = false }
+                totalWork += s.work
+            }
+            Err(f) { fail("worker fault: " + f.toStr()) }
+        }
+    }
+    if idsMask != 254 { idsOk = false }
+    let et = totalExpected()
+    let ringOk = rr.v == et.v && rr.c == et.c
+    if totalWork != et.v { workOk = false }
+
+    println("isolation " + cell.isolation().toStr())
+    println("mesh cells " + (1 + WORKERS).toStr() + " workers " + WORKERS.toStr() +
+        " tasks_per_cell " + TASKS.toStr() + " rounds " + TASKS.toStr())
+    println("mesh ids " + idsOk.toStr() + " counts " + countsOk.toStr() +
+        " tasks " + mb.ok.toStr() + " order " + orderOk.toStr() +
+        " work " + workOk.toStr() + " ring " + ringOk.toStr())
+    println("mesh messages " + (HOPS * TASKS).toStr() + " total_value " + rr.v.toStr() +
+        " total_check " + rr.c.toStr() + " total_task_work " + totalWork.toStr())
+    if !(idsOk && countsOk && orderOk && workOk && ringOk) { fail("verification failed") }
+}

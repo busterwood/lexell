@@ -65,3 +65,22 @@ timed local run, take the exclusive bench lock and pin to the bench CPUs:
 
     flock ~/tpch/.bench.lock taskset -c 4-7 /tmp/cells_worker
     flock ~/tpch/.bench.lock taskset -c 4-7 env LXL_CELL_KEYS=0 /tmp/cells_worker
+
+## Extended correctness checks
+
+`mesh.lxl` connects Cell 0 and seven workers in a directed ring. Each Cell
+checks work from 128 tasks. The program verifies 1,024 message hops with
+plain payloads; it does not test transferring reply endpoints in messages.
+
+`reuse.lxl [rounds]` fills all 31 worker slots, waits for all workers to
+report ready, sends work and verifies each response and join. It checks
+`/proc/self/fd`, normalized mapping count and mapped bytes after each round
+against a warmed-up baseline. The default is 1,000 checked rounds plus two
+warmups. This is a static Linux test; pthread stack caching can change the
+mapping baseline for dynamically linked programs.
+
+    for name in mesh reuse; do
+        flock -s ~/tpch/.bench.lock lexell/compiler/out/lxlc -O lexell/tools/cells/$name.lxl -o /tmp/cells_$name
+        flock -s ~/tpch/.bench.lock env LXL_CHECK=1 /tmp/cells_$name
+        flock -s ~/tpch/.bench.lock env LXL_CHECK=1 LXL_CELL_KEYS=0 LXL_URING=0 /tmp/cells_$name
+    done

@@ -1,0 +1,285 @@
+// Cells slot-reuse stress (manual acceptance check, design/cells.md 14/M2):
+// 31 concurrent workers every round, with real ring participation.
+//
+//     reuse [rounds]
+//
+// `rounds` is the checked rounds (default 1000); two warmup rounds always run first.
+// Each round spawns all 31 workers; each worker verifies its input ring is empty, sends
+// its cell id as ready, then parks in recv until Cell 0 has all 31 ready messages. Cell 0
+// sends one value per worker; the worker allocates a small non-persistent array in its
+// heap, replies and returns a Summary through join. Totals are checked per round/overall.
+//
+// After warmup and a discarded checker sample (lazy descriptors and temporary heap
+// allocations absorbed), /proc/self/fd and /proc/self/maps are sampled every checked
+// round. Mapping normalization coalesces contiguous map lines with identical remaining
+// fields (perms, offset, dev, inode, path); the normalized count and total mapped bytes
+// must match the baseline (bytes catch a leak merged into a same-attribute range).
+// Exit 0 on success; 1 on mismatch, fault or drift; 2 on bad arguments. No timing.
+import "cell"
+import "fs"
+import "io"
+import "strings"
+
+const WORKERS = 31
+const CAP = 2
+const DEFAULT_ROUNDS = 1000
+const WARMUP_ROUNDS = 2
+
+type Summary = value record { count: int; checksum: int; id: int }
+type RoundResult = value record { workers: int; checksum: int; expected: int }
+type MapCount = value record { maps: int; raw: int; bytes: int }
+type Snapshot = value record { fds: int; maps: int; raw: int; bytes: int }
+
+fn failExit(msg: &str) {
+    eprintln("reuse: " + msg)
+    exit(1)
+}
+
+fn parsePositive(s: &str): int {
+    let v = strings.parseIntOpt(s).unwrapOr(-1)
+    return if v > 0 { v } else { -1 }
+}
+
+fn usage() {
+    eprintln("usage: reuse [rounds] (rounds is a positive integer, default 1000)")
+}
+
+fn worker(ports0: cell.Ports[int, int]): Summary {
+    if cell.id() <= 0 { panic("worker has a non-positive cell id") }
+    let cell.Ports{rx: rx0, tx: tx0} = move(ports0)
+    var rx = rx0
+    var tx = tx0
+    // Cell 0 sends only after all 31 ready messages, so this must be empty.
+    match rx.tryRecv() {
+        Ok(v) { match v { None {} Some(_) { panic("input before ready") } } }
+        Err(e) { panic("tryRecv failed: " + e.toStr()) }
+    }
+    tx.send(cell.id()).unwrap()
+    let value = rx.recv().unwrap()
+    var xs: []int = withCapacity(4)
+    for j in 0..4 { append(mut &xs, value + j) }
+    var acc = 0
+    for x in xs { acc += x }
+    tx.send(acc * 2 + 1).unwrap()
+    return Summary{count: 1, checksum: acc, id: cell.id()}
+}
+
+fn recvOrFail(rx: mut &cell.Rx[int], label: &str): int {
+    match rx.recv() {
+        Ok(x) { return x }
+        Err(e) { failExit(label + ": recv failed: " + e.toStr()) }
+    }
+    return 0
+}
+
+fn sendOrFail(tx: mut &cell.Tx[int], v: int, label: &str) {
+    match tx.send(v) {
+        Ok(_) {}
+        Err(_) { failExit(label + ": send failed") }
+    }
+}
+
+fn runRound(round: int, label: &str): RoundResult {
+    var hs: []cell.Handle[Summary] = withCapacity(WORKERS)
+    var txs: []cell.Tx[int] = withCapacity(WORKERS)
+    var rxs: []cell.Rx[int] = withCapacity(WORKERS)
+    // Spawn all 31 before reading ready, so all slots are in use at once.
+    for i in 0..WORKERS {
+        let cell.Pipe{tx: ptx, rx: prx} = cell.channel[int](CAP)
+        let cell.Pipe{tx: wtx, rx: wrx} = cell.channel[int](CAP)
+        let h = cell.spawn(worker, cell.Ports[int, int]{rx: prx, tx: wtx}).unwrap()
+        append(mut &hs, h)
+        append(mut &txs, ptx)
+        append(mut &rxs, wrx)
+    }
+    var ids: []int = withCapacity(WORKERS)
+    var mask = 0
+    for i in 0..WORKERS {
+        let id = recvOrFail(mut &rxs[i], label)
+        if id < 1 || id > WORKERS {
+            failExit(label + ": bad worker id " + id.toStr())
+        }
+        mask |= 1 << id
+        append(mut &ids, id)
+    }
+    if mask != 0xFFFFFFFE {
+        failExit(label + ": workers did not fill ids 1..31 (mask " + mask.toStr() + ")")
+    }
+    var expected = 0
+    for i in 0..WORKERS {
+        let value = round * WORKERS + ids[i]
+        expected += 4 * value + 6
+        sendOrFail(mut &txs[i], value, label)
+    }
+    for i in 0..WORKERS {
+        let value = round * WORKERS + ids[i]
+        let want = (4 * value + 6) * 2 + 1
+        let got = recvOrFail(mut &rxs[i], label)
+        if got != want {
+            failExit(label + ": reply " + i.toStr() + " was " + got.toStr() +
+                ", expected " + want.toStr())
+        }
+    }
+    var workers = 0
+    var checksum = 0
+    while len(hs) > 0 {
+        let h = pop(mut &hs)
+        let id = pop(mut &ids)
+        let want = 4 * (round * WORKERS + id) + 6
+        match h.join() {
+            Ok(s) {
+                if s.id != id || s.count != 1 || s.checksum != want {
+                    failExit(label + ": bad summary from worker " + id.toStr() + ": count " +
+                        s.count.toStr() + " checksum " + s.checksum.toStr() + " id " +
+                        s.id.toStr())
+                }
+                workers += s.count
+                checksum += s.checksum
+            }
+            Err(f) { failExit(label + ": join fault: " + f.toStr()) }
+        }
+    }
+    if workers != WORKERS || checksum != expected {
+        failExit(label + ": totals workers " + workers.toStr() + " checksum " +
+            checksum.toStr() + ", expected " + WORKERS.toStr() + " and " + expected.toStr())
+    }
+    return RoundResult{workers: workers, checksum: checksum, expected: expected}
+}
+
+fn hexDigit(b: byte): int {
+    if b >= '0' && b <= '9' { return int(b) - int('0') }
+    if b >= 'a' && b <= 'f' { return int(b) - int('a') + 10 }
+    if b >= 'A' && b <= 'F' { return int(b) - int('A') + 10 }
+    return -1
+}
+
+// Wrapping so high addresses such as [vsyscall] parse and end - start is exact.
+fn parseHex(s: &str, from: int, to: int): int {
+    var v = 0
+    var i = from
+    while i < to {
+        let d = hexDigit(s[i])
+        if d < 0 { failExit("malformed /proc/self/maps address") }
+        v = v *% 16 +% d
+        i += 1
+    }
+    return v
+}
+
+fn parseMaps(text: &str): MapCount {
+    let lines = io.splitLines(text)
+    var raw = 0
+    var maps = 0
+    var bytes = 0
+    var prevIdx = -1
+    var prevEnd = 0
+    var prevTailStart = 0
+    var i = 0
+    while i < len(lines) {
+        let line = &lines[i]
+        if len(line) > 0 {
+            var dash = 0
+            while dash < len(line) && line[dash] != '-' { dash += 1 }
+            var sp = dash + 1
+            while sp < len(line) && line[sp] != ' ' { sp += 1 }
+            if dash == 0 || dash >= len(line) || sp <= dash + 1 || sp >= len(line) {
+                failExit("malformed /proc/self/maps line")
+            }
+            let start = parseHex(line, 0, dash)
+            let end = parseHex(line, dash + 1, sp)
+            if end <= start { failExit("malformed /proc/self/maps range") }
+            raw += 1
+            bytes += end - start
+            let tail = &lines[i][sp..]
+            var same = false
+            if prevIdx >= 0 && start == prevEnd {
+                same = tail == &lines[prevIdx][prevTailStart..]
+            }
+            if !same { maps += 1 }
+            prevIdx = i
+            prevEnd = end
+            prevTailStart = sp
+        }
+        i += 1
+    }
+    return MapCount{maps: maps, raw: raw, bytes: bytes}
+}
+
+fn sample(): Snapshot {
+    var fds = 0
+    match fs.listNames("/proc/self/fd") {
+        Ok(names) { fds = len(names) }
+        Err(e) { failExit("cannot list /proc/self/fd (errno " + e.errno.toStr() + ")") }
+    }
+    var text = ""
+    match io.read("/proc/self/maps") {
+        Ok(t) { text = t }
+        Err(e) { failExit("cannot read /proc/self/maps (errno " + e.errno.toStr() + ")") }
+    }
+    let m = parseMaps(&text)
+    if fds <= 0 || m.maps <= 0 || m.bytes <= 0 { failExit("empty /proc snapshot") }
+    return Snapshot{fds: fds, maps: m.maps, raw: m.raw, bytes: m.bytes}
+}
+
+fn main() {
+    let argv = args()
+    var rounds = DEFAULT_ROUNDS
+    if len(argv) == 2 {
+        rounds = parsePositive(&argv[1])
+    } else if len(argv) > 2 {
+        usage()
+        exit(2)
+    }
+    if rounds < 1 {
+        usage()
+        exit(2)
+    }
+
+    var nextRound = 0
+    var totalWorkers = 0
+    var totalChecksum = 0
+    var totalExpected = 0
+    for w in 0..WARMUP_ROUNDS {
+        let label = "warmup " + (w + 1).toStr()
+        let res = runRound(nextRound, label)
+        totalWorkers += res.workers
+        totalChecksum += res.checksum
+        totalExpected += res.expected
+        nextRound += 1
+    }
+    let _ = sample()                 // absorb the checker's own lazy allocations
+    let base = sample()
+    var last = base
+    for r in 0..rounds {
+        let label = "round " + (r + 1).toStr()
+        let res = runRound(nextRound, label)
+        totalWorkers += res.workers
+        totalChecksum += res.checksum
+        totalExpected += res.expected
+        nextRound += 1
+        let now = sample()
+        if now.fds != base.fds || now.maps != base.maps || now.bytes != base.bytes {
+            eprintln("reuse: " + label + ": drift from baseline: fds " +
+                base.fds.toStr() + " -> " + now.fds.toStr() + ", mappings " +
+                base.maps.toStr() + " -> " + now.maps.toStr() + " (raw " +
+                base.raw.toStr() + " -> " + now.raw.toStr() + "), mapped bytes " +
+                base.bytes.toStr() + " -> " + now.bytes.toStr())
+            exit(1)
+        }
+        last = now
+    }
+    if totalWorkers != WORKERS * (WARMUP_ROUNDS + rounds) || totalChecksum != totalExpected {
+        failExit("final totals workers " + totalWorkers.toStr() + " checksum " +
+            totalChecksum.toStr() + ", expected " +
+            (WORKERS * (WARMUP_ROUNDS + rounds)).toStr() + " and " + totalExpected.toStr())
+    }
+
+    println("isolation " + cell.isolation().toStr())
+    println("workers_per_round " + WORKERS.toStr())
+    println("checked_rounds " + rounds.toStr() + " warmup_rounds " + WARMUP_ROUNDS.toStr())
+    println("verified_workers " + totalWorkers.toStr() + " checksum " + totalChecksum.toStr())
+    println("fds " + base.fds.toStr() + " -> " + last.fds.toStr())
+    println("mappings " + base.maps.toStr() + " -> " + last.maps.toStr() + " raw " +
+        base.raw.toStr() + " -> " + last.raw.toStr() + " bytes " +
+        base.bytes.toStr() + " -> " + last.bytes.toStr())
+}
