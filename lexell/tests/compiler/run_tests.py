@@ -68,7 +68,7 @@ def cli():
         r = subprocess.run([cbuild.LXLC, flag], capture_output=True, text=True)
         need = ['usage: lxlc', '-Os', '--run', '--emit-c-json', '--borrow-report', '-L dir', 'LXL_LIB', 'TMPDIR', 'LXL_NOBORROW',
                 'LXL_RCSTAT', 'LXL_NATIVE_IR', 'LXL_NATIVE_MAP', 'LXL_INLINE', 'LXL_CSE', 'LXL_LOOPS', 'LXL_STRS',
-                'LXL_PAR', 'LXL_URING', 'LXL_HELPERS', 'LXL_CHECK', 'LXL_HASH_SEED', 'LXL_SPIN_US', 'LXL_THP', 'LXL_NOCACHE',
+                'LXL_PAR', 'LXL_URING', 'LXL_HELPERS', 'LXL_CHECK', 'LXL_HASH_SEED', 'LXL_SPIN_US', 'LXL_MWAIT', 'LXL_THP', 'LXL_NOCACHE',
                 '--cells']
         miss = [w for w in need if w not in r.stdout]
         if r.returncode or r.stderr or miss:
@@ -393,12 +393,20 @@ fn main() {
                         fails.append(f"{rel} {tag or 'default'}: build failed: {(out + err).strip()[:300]}")
                         continue
                     exe = os.path.join(ftmp, fname)
-                    for env_name, extra in (
+                    envs = [
                         ('LXL_CHECK=0', {'LXL_CHECK': '0'}),
                         ('LXL_CHECK=1', {'LXL_CHECK': '1'}),
+                        ('LXL_CHECK=1 LXL_MWAIT=0', {'LXL_CHECK': '1', 'LXL_MWAIT': '0'}),
                         ('LXL_CHECK=1 LXL_CELL_KEYS=0 LXL_URING=0',
                          {'LXL_CHECK': '1', 'LXL_CELL_KEYS': '0', 'LXL_URING': '0'}),
-                    ):
+                    ]
+                    if os.path.basename(path) == 'spin_multiwait.lxl':
+                        envs += [
+                            ('LXL_CHECK=1 LXL_MWAIT=1', {'LXL_CHECK': '1', 'LXL_MWAIT': '1'}),
+                            ('LXL_CHECK=1 LXL_CPU=v3', {'LXL_CHECK': '1', 'LXL_CPU': 'v3'}),
+                            ('LXL_CHECK=1 LXL_CPU=no-mwaitx', {'LXL_CHECK': '1', 'LXL_CPU': 'no-mwaitx'}),
+                        ]
+                    for env_name, extra in envs:
                         try:
                             r = subprocess.run([exe], capture_output=True, text=True, errors='replace',
                                                timeout=timeout, cwd=ftmp, env=dict(os.environ, **extra))

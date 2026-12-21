@@ -573,32 +573,34 @@ is shared by everyone: rings, the arena, `rt_cellpub`, globals, libc's heap.
 
 A ring is a key-0 block from the ring directory: a control block of four
 cache lines, then `cap` slots of 64 bytes (`cap` a power of two, at least 2).
-The implemented control block (`native/cell_ring.inc`) puts the four hot
-indexes together on line 0: when a full-ring stream exchanges head and tail
-every message, one line moves per direction instead of two isolated lines
-ping-ponging in both directions. Sleep flags and close words live on
-read-mostly lines 1 and 2 (written only for sleep or close), and immutable
-metadata is on line 3. All accesses to the hot indexes and close words use
+The implemented control block (`native/cell_ring.inc`) puts the producer's
+fields on line 0 (`head` and its cached `ctail`) and the consumer's fields on
+line 1 (`tail` and its cached `chead`). The monitored index of each direction
+therefore sits on a line that only its own side writes: a recv waiter watches
+line 0's `head`, a send waiter watches line 1's `tail`, and the waiter's own
+cache and sleep bookkeeping cannot spuriously trip the monitor. Line 2 holds
+the read-mostly sleep flags, close words and endpoint owners; line 3 is
+immutable metadata. All accesses to the hot indexes and close words use
 atomics; an aligned 8-byte store cannot tear.
 
 ```c
 typedef struct rt_cell_ring {
-    /* line 0: hot SPSC indexes and owners */
+    /* line 0: producer fields; recv waiters monitor head */
     uint64_t head;              /* next slot to fill; store-release */
-    uint64_t tail;              /* next slot to read; store-release */
     uint64_t ctail;             /* the producer's cached copy of tail */
+    char pad0[48];
+    /* line 1: consumer fields; send waiters monitor tail */
+    uint64_t tail;              /* next slot to read; store-release */
     uint64_t chead;             /* the consumer's cached copy of head */
-    uint32_t tx_owner;          /* Cell holding the Tx, RT_TRANSIT, or NONE */
-    uint32_t rx_owner;          /* Cell holding the Rx, RT_TRANSIT, or NONE */
-    char pad0[24];
-    /* line 1: consumer sleep flag and producer-side close state (read-mostly) */
+    char pad1[48];
+    /* line 2: read-mostly sleep flags, close words and endpoint owners */
     uint32_t need_wakeup;
     uint32_t tx_closed;         /* 1: Tx dropped; 2: its Cell faulted */
-    char pad1[56];
-    /* line 2: producer sleep flag and consumer-side close state (read-mostly) */
     uint32_t need_space;
     uint32_t rx_closed;         /* 1: Rx dropped; 2: its Cell faulted */
-    char pad2[56];
+    uint32_t tx_owner;          /* Cell holding the Tx, RT_TRANSIT, or NONE */
+    uint32_t rx_owner;          /* Cell holding the Rx, RT_TRANSIT, or NONE */
+    char pad2[40];
     /* line 3: fixed at creation */
     uint32_t mask, gen, idx, refs;  /* cap - 1, generation, directory index, open sides */
     uint32_t arena, ep_count, xdeep;
@@ -619,9 +621,9 @@ barriers; nothing on the message path is `lock`-prefixed.
   `head = h + 1` (release). Then `if (need_wakeup && xchg(&need_wakeup, 0))
   write(rt_cellpub[rx_owner].efd, 1)`: the load is a read of a line the
   consumer rarely writes; the `xchg` and the system call happen only when the
-  consumer's Cell sleeps. A plain send with room never touches the consumer's
-  tail line, so the index line simply moves producer -> consumer once per
-  message.
+  consumer's Cell sleeps. A plain send with room never touches line 1 (the
+  consumer's `tail`/`chead` line), so the producer line simply moves
+  producer -> consumer once per message.
 - **recv:** check `rx_closed` (own, read-mostly); `t = tail`; if `t == chead`,
   reload `chead = head` (acquire); still empty: if `tx_closed`, end of stream;
   else spin/park. Read the slot, then `tail = t + 1` (release). Then the mirror
@@ -651,13 +653,25 @@ about 20-30 cycles a message. Instead the fence is asymmetric:
 ### 8.4 Parking only the calling task
 
 - Before parking, a Cell with no other runnable task, I/O, jobs or io_uring
-  spins directly on the peer index for the adaptive/fixed `LXL_SPIN_US` window
+  waits directly on the peer index for the adaptive/fixed `LXL_SPIN_US` window
   (`rt_wake_ring_wait`): recv waits for `head != tail`, send for
-  `head - tail <= mask`, one acquire load and a `pause` per iteration, checking
-  close state, cancellation/deadline and another task's timers every 32
-  iterations. The clock is read lazily after the first 32 iterations (and only
-  then every 32), so a ping-pong response that arrives promptly costs no vDSO
-  call. A spin miss falls back to the cooperative park below.
+  `head - tail <= mask`. A short 32-iteration `pause` burst preserves the
+  low-latency prompt-reply path; if the peer has not answered, an out-of-line
+  hardware slice arms `MONITORX`/`UMONITOR` on the watched index line,
+  rechecks readiness after arming, and sleeps in C0 with `MWAITX` (EAX `0xF0`
+  C0 sub-state, ECX `2`, EBX cycle timeout) or `UMWAIT` (EDI `1` C0.1 state,
+  EDX:EAX `rdtsc + timeout`) until a store, interrupt, or a bounded (10 us)
+  slice timeout. The clock is read lazily after the first burst, so a prompt
+  ping-pong response costs no vDSO call. Close state, cancellation/deadline
+  and a task's timers are rechecked after each burst/slice; a spin miss falls
+  back to the cooperative park below. `LXL_MWAIT=0`, `LXL_CPU=v3` and
+  `LXL_CPU=no-mwaitx` force the baseline `pause` loop.
+- Hardware waits are enabled only after a two-level startup probe (CPUID plus
+  a 100-cycle live wait under a temporary SIGILL handler, rejected when it
+  traps or takes more than 1,500 TSC ticks) and are disabled when live Cells
+  outnumber the process's affinity CPUs (unless `LXL_SPIN_US` was explicitly
+  set): the effective window clamps to 1 us so parked Cells yield logical CPUs
+  to runnable siblings instead of holding `TASK_RUNNING` in `pause`/C0.
 - A task that finds its ring empty (recv) or full (send) records `(ring, task,
   direction)` in its Cell's `rwaits`, increments `nring`, and parks
   (`rt_park_until`, rt.c:3936, cancellable, with the task's deadline). Other
@@ -669,8 +683,14 @@ about 20-30 cycles a message. Instead the fence is asymmetric:
   does for sockets (rt.c:3880-3894): the condition `rt_nio` gains `nring`, so
   two Cells passing messages back and forth spin on each other's rings inside
   the adaptive window (default up to 50 µs) and make no system call while
-  traffic flows. At the minimum adaptive window a spin-found gap is recorded
-  without an extra clock read. Only then does 8.3's sleep protocol run.
+  traffic flows. A single parked ring wait watches that ring's index line
+  directly; multiple ring/join waits watch the Cell's per-Cell doorbell
+  `wake_seq` line (isolated from `waiting_receiver`), with ring sleep flags
+  armed and a membarrier/fence before each arm; remote wakers bump `wake_seq`
+  instead of writing the eventfd while the Cell spins, then fall back to the
+  eventfd before it sleeps. At the minimum adaptive window a spin-found gap is
+  recorded without an extra clock read. Only then does 8.3's sleep protocol
+  run.
 - The deadlock test (rt.c:3857) counts `nring` as a wait: a Cell parked on a
   ring is waiting for another Cell. A cycle of Cells waiting on each other is
   not detected (section 16).
@@ -1328,11 +1348,12 @@ accepted.
   2 and at most `1 << 28`; `send`/`recv` park cooperatively, `trySend`/
   `tryRecv` do not. Dropping closes a side; peer faults surface as
   `Closed`/`PeerFaulted`; rings and directory are key-0 memory (`cell_ring.inc`).
-  The control block is four cache lines (sleep flags and close words are
-  read-mostly lines off the hot index line), plain sends/receives call small
-  `*_plain` entry points, and a single-task Cell spins directly on the peer
-  index before parking with a lazy clock check. Ring directory/wake-slot
-  critical sections use a Cell-thread-only crit counter (no `gettid`), while
+  The control block is four cache lines: the producer line (`head`/`ctail`),
+  the consumer line (`tail`/`chead`), read-mostly flags/close/owners, and
+  fixed metadata. Plain sends/receives call small `*_plain` entry points; a
+  single-task Cell pauses briefly and then waits on the peer index with a
+  lazy clock check before parking. Ring directory/wake-slot critical sections
+  use a Cell-thread-only crit counter (no `gettid`), while
   the helper-pool and descriptor-table locks keep the tid-checked path.
 - **Fault containment and keys.** Up to 15 keys are allocated (`id % n`), or
   `NoKeys` with `LXL_CELL_KEYS=0`; worker faults are `MemoryViolation`,
@@ -1345,6 +1366,11 @@ accepted.
   before blocking, with private expedited membarrier or symmetric fences.
   Same-Cell tasks use local readiness scans. Join and cancellation also wake
   the reactor; bounded polling remains the fallback if eventfd setup fails.
+  On hardware-wait-capable CPUs a single-wait spin watches the ring index line
+  and a multi-wait spin watches the per-Cell `wake_seq` doorbell line (lined
+  apart from `waiting_receiver`); wakers bump `wake_seq` instead of the
+  eventfd while `waiting_receiver` is set, then revert to eventfd wakeups
+  before the Cell blocks.
 - **Documented caveats (current subset).** Workers are epoll-only (no io_uring
   until quiescence is implemented for reclamation); no join timeout and no
   join cycles; nested spawn is allowed; inline channel boxes are at most 64
@@ -1673,6 +1699,63 @@ accepted.
     byte-identical (`b58209e5...`), `gen_rt.py --check` passed, `rt.lxl` was
     already current, and `rtx_win.lxl` was not regenerated because no Windows
     source changed.
+- **Hardware cache-line waits and over-subscription guard (2026-12-21):**
+  `native/rt.c` now probes `CPUID.7H:ECX[5]` (Intel WAITPKG) and
+  `CPUID.80000001H:ECX[29]` (AMD MWAITX) at startup, then executes a
+  100-cycle `MONITORX`/`UMONITOR` + `MWAITX`/`UMWAIT` wait on an aligned stack
+  line under a temporary `SIGILL` handler that is restored immediately; `#UD`
+  or >1,500 TSC ticks leaves the baseline `PAUSE` path in place. `LXL_MWAIT=0`,
+  `LXL_CPU=v3` and `LXL_CPU=no-mwaitx` force the fallback. The raw encodings
+  are `.byte` sequences (`MWAITX` EAX `0xF0`/ECX `2`/EBX slice; `UMWAIT` EDI
+  `1` and EDX:EAX deadline), so the x86-64-v3 build keeps no unguarded
+  instructions.
+  * `rt_active_cells` (incremented by `rt_cell_enter`, decremented by
+    `rt_cell_leave`) is compared with `rt_ncpus` from `sched_getaffinity`;
+    unless `LXL_SPIN_US` was explicitly set, an over-subscribed process clamps
+    the effective spin window to 1 us in direct ring waits, `rt_poll`, and the
+    helper-pool pause spins.
+  * Ring lines are separated into producer (`head`/`ctail`) and consumer
+    (`tail`/`chead`) lines with flags/owners on line 2 and metadata on line 3;
+    `rt_wake_slot` is two 64-byte lines with `waiting_receiver` on line 0 and
+    `wake_seq` on line 1 (static-asserted). Direct ring spin and `rt_poll`
+    use the mandatory arm -> recheck -> C0-wait sequence after a short
+    prompt-reply pause burst; `rt_poll` watches one ring index for a single
+    wait and the doorbell for multiple ring/join waits, rearming ring flags
+    with membarrier/fence before each multi-wait arm via a non-inlined helper
+    so the pause fallback keeps its baseline code shape.
+  * `tests/compiler/cells/spin_multiwait.lxl` adds two sibling Cell 0 tasks
+    waiting on different rings plus two worker echo Cells; the fixture matrix
+    now runs every fixture with `LXL_MWAIT=0` and the new fixture also with
+    `LXL_MWAIT=1`, `LXL_CPU=v3` and `LXL_CPU=no-mwaitx`. The fixture passed 20
+    repeated default checked runs, 20 over-subscribed (`taskset -c 4,5`)
+    checked runs, and the full Cells fixture matrix passed under both the
+    default and `LXL_MWAIT=0` environments.
+  * Fixed 3.8 GHz (`boost=0`, `scaling_max_freq` 3,801,000 kHz, exclusive
+    bench lock, interleaved 10-run plain timings, 3-run `perf stat`, load
+    average 0.57): ping-pong 1M `--pin` base 181.93 ms (180.24-213.05) ->
+    hardware wait **161.57 ms** (160.13-161.90), `LXL_MWAIT=0` 161.71 ms;
+    worker `200000 5` base 41.51 ms (38.96-45.74) -> 43.30 ms (40.66-46.58),
+    fallback 43.64 ms; 1 MiB pipe base 1917.4 GB/s (0.560 ms) -> 1820.2 GB/s
+    (0.590 ms), fallback 1831.0 GB/s (0.586 ms); delayed-peer
+    (`LXL_SPIN_US=1000`) hardware 4.71M cycles / 12.25M instructions vs
+    fallback 8.73M / 12.87M. `perf stat` medians: ping-pong 1.353B cycles /
+    823.1M instructions before vs 1.198B / 825.4M hardware and 1.198B / 825.2M
+    fallback; worker 299.3M / 264.8M before vs 320.5M / 297.6M hardware and
+    316.5M / 297.2M fallback. The split monitored lines gain 11% on ping-pong
+    and cost about 4% on the worker stream's full-ring exchange; the C0 sleep
+    cuts delayed-wait cycles 46% while the probe and opt-out preserve the
+    baseline on CPUs without usable waits.
+  * Validation: `gen_rt.py --check` passed; `gen_rtx.py` regenerated
+    `rtx_cells.lxl` (sha256 `16c5ba3b...`); ordinary `rtx.lxl` stayed
+    byte-identical (`b58209e5...`); `seed/lxlc.c` reached a fixed point
+    (stage 2 == stage 3 == seed, 14,279,212 bytes) and `seed_check.py`
+    rebuilt `out/lxlc` from it. The final `gate.sh quick` passed all 12 steps
+    in 335 s (986 conformance, 537 library, 79 doc examples, 977 native
+    comparisons at three settings, 521 win64 conformance, kernel stage 1,
+    native self-build); the Cells matrix ran all fixtures with `LXL_CHECK=1`,
+    `LXL_MWAIT=0` fallback and the additional `spin_multiwait` opt-out
+    variants, and the fixture's default/over-subscribed stress runs passed
+    40 checked repetitions.
 - **Still open:** full acceptance of M2; full AC3 scale (the 8-Cell 128-task
   mesh uses tier-A messages; `reply.lxl` covers request/reply endpoints
   without that task mesh); the remaining AC4 pieces (address/`keyOf`

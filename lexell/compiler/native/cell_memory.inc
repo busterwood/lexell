@@ -251,6 +251,7 @@ static rt_cell* rt_cell_enter(unsigned id, struct rt_cellpub* pub) {
     if (key) rt_pkru_write(pkru);
     if (id == 0) rt_main_pkru = pkru;          /* key-0 state for Cell 0's rt_segv */
     rt_cell_defaults(ctx);
+    __atomic_add_fetch(&rt_active_cells, 1, __ATOMIC_RELAXED);
     return ctx;
 }
 
@@ -266,6 +267,7 @@ static void rt_cell_leave(rt_cell* ctx) {
     size_t cap = ctx->cregions;
     int had_keys = rt_nkeys > 0;
     size_t ctxmap = rt_cm_page_up(sizeof(rt_cell));
+    __atomic_sub_fetch(&rt_active_cells, 1, __ATOMIC_RELAXED);
     SYS4(S_ARCH_PRCTL, RT_CM_ARCH_SET_GS, 0, 0, 0);       /* no more %gs:0 accesses */
     if (rs) {
         for (size_t i = 0; i < n; i++)

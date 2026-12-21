@@ -44,13 +44,23 @@ enum {
 };
 
 typedef struct rt_wake_slot {
+    /* line 0: slot lifetime and this Cell's waiting mode */
     uint32_t lock;
     uint32_t state;
     int32_t efd;
-    uint32_t pad[13];
+    uint32_t waiting_receiver;      /* 1: multi-wait poll spin watches wake_seq */
+    uint32_t pad[12];
+    /* line 1: per-Cell multi-wait doorbell.  Wakers bump wake_seq (release)
+       only when the waiter is spinning on this line; the waiting Cell never
+       writes it, and waiting_receiver is on the other line. */
+    uint64_t wake_seq;
+    char door_pad[56];
 } __attribute__((aligned(64))) rt_wake_slot;
 
 static rt_wake_slot rt_wake_slots[RT_WAKE_CELLS];
+_Static_assert(sizeof(rt_wake_slot) == 128, "wake slot has two cache lines");
+_Static_assert(__builtin_offsetof(rt_wake_slot, wake_seq) == 64, "doorbell on its own line");
+_Static_assert(__builtin_offsetof(rt_wake_slot, waiting_receiver) / 64 == 0, "waiting mode off doorbell line");
 
 /* ---- membarrier(PRIVATE_EXPEDITED): the asymmetric fence of design 8.3 */
 
@@ -112,13 +122,17 @@ static void rt_wake_raw_cell(uint32_t id) {
     rt_wake_slot* s = &rt_wake_slots[id];
     rt_wake_raw_lock(s);
     if (__atomic_load_n(&s->state, __ATOMIC_ACQUIRE) == RT_WAKE_OPEN) {
-        int fd = __atomic_load_n(&s->efd, __ATOMIC_RELAXED);
-        if (fd >= 0) {
-            uint64_t one = 1;
-            for (;;) {
-                i64 r = SYS(S_WRITE, fd, &one, 8);
-                if (r == -4) continue;                           /* EINTR */
-                break;
+        if (__atomic_load_n(&s->waiting_receiver, __ATOMIC_ACQUIRE)) {
+            __atomic_add_fetch(&s->wake_seq, 1u, __ATOMIC_RELEASE);
+        } else {
+            int fd = __atomic_load_n(&s->efd, __ATOMIC_RELAXED);
+            if (fd >= 0) {
+                uint64_t one = 1;
+                for (;;) {
+                    i64 r = SYS(S_WRITE, fd, &one, 8);
+                    if (r == -4) continue;                       /* EINTR */
+                    break;
+                }
             }
         }
     }
@@ -176,6 +190,8 @@ static int rt_wake_init_self(void) {
         return 1;
     }
     __atomic_store_n(&s->efd, (int32_t)fd, __ATOMIC_RELAXED);
+    __atomic_store_n(&s->waiting_receiver, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&s->wake_seq, 0ull, __ATOMIC_RELAXED);
     __atomic_store_n(&s->state, RT_WAKE_OPEN, __ATOMIC_RELEASE);
     rt_wake_slot_unlock(s);
     return 1;
@@ -183,6 +199,7 @@ static int rt_wake_init_self(void) {
 fail:
     rt_wake_slot_lock(s);
     __atomic_store_n(&s->efd, -1, __ATOMIC_RELAXED);
+    __atomic_store_n(&s->waiting_receiver, 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&s->state, RT_WAKE_FAILED, __ATOMIC_RELEASE);
     rt_wake_slot_unlock(s);
     return 0;
@@ -207,10 +224,12 @@ static void rt_wake_close_self(void) {
     if (st == RT_WAKE_OPEN) {
         int fd = __atomic_load_n(&s->efd, __ATOMIC_RELAXED);
         __atomic_store_n(&s->efd, -1, __ATOMIC_RELAXED);
+        __atomic_store_n(&s->waiting_receiver, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&s->state, RT_WAKE_GONE, __ATOMIC_RELEASE);
         if (fd >= 0) SYS(S_CLOSE, fd, 0, 0);
     } else {
         /* FREE or FAILED: leave the slot reusable by the next Cell with this id. */
+        __atomic_store_n(&s->waiting_receiver, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&s->state, RT_WAKE_FREE, __ATOMIC_RELEASE);
     }
     rt_wake_slot_unlock(s);
@@ -227,6 +246,8 @@ static void rt_wake_after_fork_reset(void) {
             __atomic_store_n(&s->efd, -1, __ATOMIC_RELAXED);
             if (fd >= 0) SYS(S_CLOSE, fd, 0, 0);
         }
+        __atomic_store_n(&s->waiting_receiver, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&s->wake_seq, 0ull, __ATOMIC_RELAXED);
         __atomic_store_n(&s->state, RT_WAKE_FREE, __ATOMIC_RELEASE);
         rt_wake_slot_unlock(s);
     }
@@ -404,17 +425,35 @@ static void rt_wake_ring_consume(rt_cell_ring* r) {
 
 /* ---- blocking ring wait */
 
-/* A Cell with no other runnable task, I/O, jobs or io_uring can spin on the
+/* One hardware wait slice: arm the watched index line, recheck readiness after
+   arming, then sleep in C0 until a store, interrupt, or slice timeout.  Out of
+   line so the PAUSE fast path and the LXL_MWAIT=0 fallback keep the baseline
+   code shape; returns 1 ready, 2 cancelled/expired, 0 keep spinning. */
+static int rt_wake_ring_hw_slice(rt_cell_ring* r, uint8_t d, int64_t win)
+    __attribute__((noinline));
+static int rt_wake_ring_hw_slice(rt_cell_ring* r, uint8_t d, int64_t win) {
+    const void* watch = d == 0 ? (const void*)&r->head : (const void*)&r->tail;
+    int64_t slice_ns = win < RT_MWAIT_SLICE_NS ? win : RT_MWAIT_SLICE_NS;
+    rt_monitor_arm(watch);
+    if (rt_wake_ring_cond(r, d)) return 1;
+    rt_monitor_wait_c0(rt_mwait_slice_cycles(slice_ns));
+    if (rt_wake_ring_cond(r, d)) return 1;
+    if (rt_ring_cancel_status()) return 2;
+    return 0;
+}
+
+/* A Cell with no other runnable task, I/O, jobs or io_uring can wait on the
    peer's index directly before parking. The caller has already found the ring
-   empty/full; tail (recv) or head (send) cannot change while this Cell spins,
-   so each iteration is one acquire load plus a pause. Closed states and
-   cancellation/deadline are checked every 32 iterations. The spin is bounded
-   by the same adaptive/fixed window as rt_poll. */
+   empty/full; the watched word is the producer index (recv) or consumer index
+   (send) on its own cache line, so no local ring bookkeeping can trip the
+   monitor.  A short PAUSE burst preserves prompt-reply latency; a longer wait
+   takes an out-of-line hardware C0 slice.  Without hardware waits (or with
+   LXL_MWAIT=0) it runs the baseline PAUSE loop only. */
 static inline __attribute__((always_inline)) int
 rt_wake_ring_spin_try(rt_cell_ring* r, int dir) {
     rt_cell* cell = RTC()->self;
     if (!cell || rt_rq_head || rt_nio || rt_nsig || rt_njobs || rt_ring >= 0) return 0;
-    int64_t win = rt_spin_adapt ? rt_spin_cur : rt_spin_ns;
+    int64_t win = rt_spin_effective_ns();
     if (win <= 0) return 0;
     int64_t end = 0;
     /* Timers or a task deadline need the clock before the first spin round;
@@ -440,6 +479,8 @@ rt_wake_ring_spin_try(rt_cell_ring* r, int dir) {
     uint64_t fixed = d == 0 ? rt_ring_ld64_rlx(&r->tail) : rt_ring_ld64_rlx(&r->head);
     uint64_t mask = r->mask;
     for (;;) {
+        /* Short PAUSE burst preserves the latency of prompt peer replies; a
+           longer wait then sleeps in C0 on the watched index line. */
         for (uint32_t k = 32u; k != 0; k--) {
             if (d == 0) {
                 if (rt_ring_ld64_acq(&r->head) != fixed) return 1;
@@ -453,6 +494,10 @@ rt_wake_ring_spin_try(rt_cell_ring* r, int dir) {
         int64_t now = rt_mono();
         if (!end) end = now + win;
         else if (now >= end) return 0;
+        if (!rt_mwait_kind) continue;
+        int hw = rt_wake_ring_hw_slice(r, d, win);
+        if (hw == 1) return 1;
+        if (hw == 2) return 0;
     }
 }
 
@@ -490,6 +535,75 @@ static int rt_wake_ring_wait(rt_cell_ring* r, int dir, uint32_t* burst) {
     if (c) return c;
     if (rt_wake_ring_spin_try(r, dir)) return RT_RING_OK;
     return rt_wake_ring_wait_park(r, dir, burst);
+}
+
+/* ---- rt_poll hardware-wait spin: single ring watch vs multi-wait doorbell ---- */
+
+/* Choose the cache line monitored by rt_poll's reactor spin.  A single parked
+   ring wait watches that ring's producer/consumer index directly.  Two or
+   more waits (or a join plus a ring wait) watch the Cell's doorbell wake_seq;
+   remote wakers bump it instead of writing the eventfd while the Cell is
+   spinning.  Returns 0 when there is nothing to monitor. */
+static void* rt_wake_poll_spin_begin(void) {
+    rt_cell* c = RTC()->self;
+    if (!c) return 0;
+    struct rt_rwait* w = c->rwaits;
+    if (w && !w->next && !c->jwaits && w->task && w->task->state == RT_PARKED) {
+        rt_cell_ring* r = w->ring;
+        return w->dir ? (void*)&r->tail : (void*)&r->head;
+    }
+    if (!w && !c->jwaits) return 0;
+    unsigned id = RTC()->id;
+    if (id >= RT_WAKE_CELLS) return 0;
+    rt_wake_slot* s = &rt_wake_slots[id];
+    if (__atomic_load_n(&s->state, __ATOMIC_ACQUIRE) != RT_WAKE_OPEN) return 0;
+    __atomic_store_n(&s->waiting_receiver, 1u, __ATOMIC_RELEASE);
+    return (void*)&s->wake_seq;
+}
+
+/* Called before each monitor arm when the watch is the multi-wait doorbell:
+   arm every ring sleep flag so a producer/consumer signals via wake_seq, then
+   fence (membarrier where registered) before arming and rechecking.  Single
+   ring watches need no flag handshake because the watched index itself is the
+   producer/consumer store. */
+static void* rt_wake_poll_spin_prepare(void) {
+    rt_cell* c = RTC()->self;
+    if (!c) return 0;
+    struct rt_rwait* w = c->rwaits;
+    if (w && !w->next && !c->jwaits && w->task && w->task->state == RT_PARKED) {
+        rt_cell_ring* r = w->ring;
+        return w->dir ? (void*)&r->tail : (void*)&r->head;
+    }
+    if (!w && !c->jwaits) return 0;
+    unsigned id = RTC()->id;
+    if (id >= RT_WAKE_CELLS) return 0;
+    int rearmed = 0;
+    for (; w; w = w->next) {
+        if (!w->task || w->task->state != RT_PARKED) continue;
+        uint32_t* f = w->dir ? &w->ring->need_space : &w->ring->need_wakeup;
+        if (!rt_ring_ld32_rlx(f)) {
+            __atomic_store_n(f, 1u, __ATOMIC_RELEASE);
+            rearmed = 1;
+        }
+    }
+    if (rearmed) {
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&rt_wake_membar_state, __ATOMIC_ACQUIRE) == 1)
+            rt_wake_membar_call();
+    }
+    rt_wake_slot* s = &rt_wake_slots[id];
+    if (__atomic_load_n(&s->state, __ATOMIC_ACQUIRE) != RT_WAKE_OPEN) return 0;
+    return (void*)&s->wake_seq;
+}
+
+/* Leave spin mode before rt_poll proceeds to the sleep handshake: any waker
+   after this store writes the eventfd instead of bumping wake_seq. */
+static void rt_wake_poll_spin_end(void) {
+    unsigned id = RTC()->id;
+    if (id >= RT_WAKE_CELLS) return;
+    rt_wake_slot* s = &rt_wake_slots[id];
+    if (__atomic_load_n(&s->waiting_receiver, __ATOMIC_ACQUIRE))
+        __atomic_store_n(&s->waiting_receiver, 0u, __ATOMIC_RELEASE);
 }
 
 #endif /* RT_CELL_WAKE_INC */

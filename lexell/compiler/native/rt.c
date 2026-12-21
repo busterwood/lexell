@@ -30,6 +30,7 @@ static void rt_cell_crit_add_self(int d);
 static int64_t rt_arena_live_count(void);
 static int64_t rt_x_live_count(void);
 static void rt_cell_set_stack(char* stk);
+static int rt_ncpu(void);
 /* Cross-Cell eventfd wakeups (native/cell_wake.inc, included at the end). */
 #define RT_CELL_TAG (~(uint64_t)2)
 static void rt_wake_membar_init(void);
@@ -41,6 +42,9 @@ static int rt_wake_pre_sleep(void);
 static void rt_wake_after_block(void);
 static void rt_wake_on_event(void);
 static void rt_wake_after_fork_reset(void);
+static void* rt_wake_poll_spin_begin(void);
+static void* rt_wake_poll_spin_prepare(void);
+static void rt_wake_poll_spin_end(void);
 #endif
 
 /* ---- syscalls */
@@ -559,6 +563,10 @@ static void rt_cell_defaults(rt_cell* ctx) {
 #define rt_pool_asleep (RTC()->self->pool_asleep)
 #define rt_ccs (RTC()->self->ccs)
 __attribute__((noinline)) static int* rt_errno_at(void) { return rt_n_libc[2] ? ((int* (*)(void))rt_n_libc[2])() : &rt_errno_v; }
+/* Process-wide live Cell count (Cell 0 plus worker Cells) and the process's
+   affinity CPU count.  The spin window clamps when live Cells exceed CPUs. */
+static int rt_ncpus = 1;
+static int64_t rt_active_cells;
 #include "cell_memory.inc"
 #include "cell_fds.inc"
 static int rt_cell_spawned;
@@ -2118,6 +2126,215 @@ void rt_n_restore(void);
 /* Top-level asm goes in a section of its own, as gcc puts each function (-ffunction-sections),
    so that the backend's link keeps it only when something reaches it (gen_rtx.py). */
 __asm__(".pushsection .text.rt_n_restore,\"ax\",@progbits\n.globl rt_n_restore\nrt_n_restore:\n\tmov $15, %eax\n\tsyscall\n\thlt\n.popsection\n");
+
+#ifdef RT_CELLS
+/* ---- hardware cache-line waits (AMD MONITORX/MWAITX, Intel WAITPKG) ----
+   The x86-64-v3 baseline has neither instruction, so every use is encoded
+   with .byte inside guarded runtime helpers.  Startup checks CPUID and then
+   runs a timed 100-cycle probe under a temporary SIGILL handler: a hypervisor
+   that traps the wait (or emulates it through an expensive #VMEXIT) fails the
+   probe and leaves the baseline PAUSE loop in place.  LXL_MWAIT=0,
+   LXL_CPU=v3 and LXL_CPU=no-mwaitx force the baseline path. */
+enum { RT_MWAIT_OFF = 0, RT_MWAIT_AMD = 1, RT_MWAIT_INTEL = 2 };
+static int rt_mwait_kind;
+static uint64_t rt_mwait_cycles_per_us;    /* calibrated TSC ticks per us */
+#define RT_MWAIT_PROBE_CYCLES 100u
+#define RT_MWAIT_PROBE_MAX_CYCLES 1500u
+#define RT_MWAIT_SLICE_NS 10000            /* check reactor state every <= 10 us */
+static volatile uint64_t rt_mwait_recover_rip;
+static volatile int rt_mwait_sigill;
+
+extern uint64_t rt_mwait_try_amd(void* line, uint64_t cycles);
+extern uint64_t rt_mwait_try_intel(void* line, uint64_t cycles);
+extern void rt_mwait_probe_recover(void);
+
+__asm__(
+".pushsection .text.rt_mwait_try_amd,\"ax\",@progbits\n"
+".type rt_mwait_try_amd,@function\n"
+".globl rt_mwait_try_amd\n"
+"rt_mwait_try_amd:\n"
+"  pushq %rbx\n"
+"  movq %rdi, %rax\n"
+"  xorl %ecx, %ecx\n"
+"  xorl %edx, %edx\n"
+"  .byte 0x0f, 0x01, 0xfa\n"          /* monitorx */
+"  rdtsc\n"
+"  shlq $32, %rdx\n"
+"  orq %rdx, %rax\n"
+"  movq %rax, %r8\n"
+"  movl $0xf0, %eax\n"                /* shallow C0 sub-state */
+"  movl $2, %ecx\n"                   /* TSC timeout enabled, interrupts off in ring 3 */
+"  movl %esi, %ebx\n"
+"  .byte 0x0f, 0x01, 0xfb\n"          /* mwaitx */
+"  rdtsc\n"
+"  shlq $32, %rdx\n"
+"  orq %rdx, %rax\n"
+"  subq %r8, %rax\n"
+"  popq %rbx\n"
+"  ret\n"
+".size rt_mwait_try_amd, .-rt_mwait_try_amd\n"
+".pushsection .text.rt_mwait_try_intel,\"ax\",@progbits\n"
+".type rt_mwait_try_intel,@function\n"
+".globl rt_mwait_try_intel\n"
+"rt_mwait_try_intel:\n"
+"  pushq %rbx\n"
+"  movq %rdi, %rax\n"
+"  .byte 0xf3, 0x0f, 0xae, 0xf0\n"     /* umonitor %rax */
+"  rdtsc\n"
+"  shlq $32, %rdx\n"
+"  orq %rdx, %rax\n"
+"  movq %rax, %r8\n"
+"  addq %rsi, %rax\n"
+"  adcq $0, %rdx\n"
+"  movl $1, %edi\n"                    /* C0.1 rapid-wake state */
+"  .byte 0xf2, 0x0f, 0xae, 0xf7\n"     /* umwait %edi */
+"  rdtsc\n"
+"  shlq $32, %rdx\n"
+"  orq %rdx, %rax\n"
+"  subq %r8, %rax\n"
+"  popq %rbx\n"
+"  ret\n"
+".size rt_mwait_try_intel, .-rt_mwait_try_intel\n"
+".pushsection .text.rt_mwait_probe_recover,\"ax\",@progbits\n"
+".type rt_mwait_probe_recover,@function\n"
+".globl rt_mwait_probe_recover\n"
+"rt_mwait_probe_recover:\n"
+"  popq %rbx\n"
+"  xorl %eax, %eax\n"
+"  ret\n"
+".size rt_mwait_probe_recover, .-rt_mwait_probe_recover\n"
+".popsection\n");
+
+static inline uint64_t rt_rdtsc(void) {
+    unsigned lo, hi;
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((uint64_t)hi << 32) | lo;
+}
+
+static void rt_mwait_sigill_handler(int sig, void* si, void* uc) {
+    (void)sig; (void)si;
+    rt_mwait_sigill = 1;
+    *(uint64_t*)((char*)uc + 168) = rt_mwait_recover_rip;   /* saved RIP */
+}
+
+static int rt_env_token(const char* p, const char* tok, size_t n) {
+    size_t i = 0;
+    while (i < n && p[i] == tok[i]) i++;
+    return i == n && (p[n] == 0 || p[n] == ' ' || p[n] == '\t' || p[n] == ',' || p[n] == ';');
+}
+
+static int rt_mwait_cpu_optout(void) {
+    const char* p = getenv("LXL_CPU");
+    if (!p) return 0;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == ',' || *p == ';') p++;
+        if (!*p) break;
+        if (rt_env_token(p, "v3", 2) || rt_env_token(p, "x86-64-v3", 9) ||
+            rt_env_token(p, "no-mwaitx", 9)) return 1;
+        while (*p && *p != ' ' && *p != '\t' && *p != ',' && *p != ';') p++;
+    }
+    return 0;
+}
+
+static int rt_env_mwait_zero(void) {
+    const char* p = getenv("LXL_MWAIT");
+    if (!p) return 0;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p != '0') return 0;
+    while (*p == '0') p++;
+    while (*p == ' ' || *p == '\t') p++;
+    return *p == 0;
+}
+
+static void rt_mwait_init(void) {
+    rt_mwait_kind = RT_MWAIT_OFF;
+    if (rt_env_mwait_zero() || rt_mwait_cpu_optout()) return;
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+    unsigned max_basic = a;
+    unsigned waitpkg = 0, mwaitx = 0;
+    if (max_basic >= 7) {
+        a = 7; c = 0;
+        __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+        waitpkg = (c >> 5) & 1u;                         /* CPUID.7H:ECX[5] WAITPKG */
+    }
+    a = 0x80000000u; c = 0;
+    __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+    if (a >= 0x80000001u) {
+        a = 0x80000001u; c = 0;
+        __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+        mwaitx = (c >> 29) & 1u;                         /* CPUID.80000001H:ECX[29] */
+    }
+    int kind = mwaitx ? RT_MWAIT_AMD : waitpkg ? RT_MWAIT_INTEL : RT_MWAIT_OFF;
+    if (kind == RT_MWAIT_OFF) return;
+
+    struct k_sigaction sa = {0}, old = {0};
+    sa.handler = rt_mwait_sigill_handler;
+    sa.flags = 4 | 0x04000000;                           /* SA_SIGINFO | SA_RESTORER */
+    sa.restorer = rt_n_restore;
+    rt_mwait_sigill = 0;
+    rt_mwait_recover_rip = (uint64_t)(uintptr_t)&rt_mwait_probe_recover;
+    SYS4(S_RT_SIGACTION, 4, &sa, &old, 8);               /* SIGILL */
+    uint64_t line[8] __attribute__((aligned(64))) = {0};
+    uint64_t cycles = kind == RT_MWAIT_AMD
+        ? rt_mwait_try_amd(line, RT_MWAIT_PROBE_CYCLES)
+        : rt_mwait_try_intel(line, RT_MWAIT_PROBE_CYCLES);
+    SYS4(S_RT_SIGACTION, 4, &old, 0, 8);                 /* restore prior handler */
+    if (rt_mwait_sigill || cycles > RT_MWAIT_PROBE_MAX_CYCLES) return;
+    rt_mwait_kind = kind;
+
+    /* Calibrate the TSC rate on the live CPU clock so slice_cycles tracks the
+       LXL_SPIN_US wall window even when TSC frequency differs from core MHz. */
+    rt_ts t0, t1;
+    rt_clock(1, &t0);
+    uint64_t c0 = rt_rdtsc();
+    int64_t n0 = (int64_t)t0.s * 1000000000 + t0.ns;
+    int64_t n1 = n0;
+    int spins = 0;
+    do {
+        rt_clock(1, &t1);
+        n1 = (int64_t)t1.s * 1000000000 + t1.ns;
+    } while (n1 - n0 < 50000 && ++spins < 100000);
+    uint64_t c1 = rt_rdtsc();
+    uint64_t dn = n1 > n0 ? (uint64_t)(n1 - n0) : 0;
+    uint64_t dc = c1 > c0 ? c1 - c0 : 0;
+    uint64_t cpns = dn ? dc * 1000 / dn : 0;
+    if (cpns < 100 || cpns > 10000000) cpns = 3800;
+    rt_mwait_cycles_per_us = cpns;
+}
+
+static inline uint32_t rt_mwait_slice_cycles(int64_t ns) {
+    if (ns <= 0) return 1;
+    uint64_t cpns = rt_mwait_cycles_per_us ? rt_mwait_cycles_per_us : 3800;
+    uint64_t c = (uint64_t)ns * cpns / 1000ull;
+    if (c < 500) c = 500;
+    if (c > 0xffffffffull) c = 0xffffffffull;
+    return (uint32_t)c;
+}
+
+static inline void rt_monitor_arm(const void* addr) {
+    uint64_t a = (uint64_t)(uintptr_t)addr;
+    if (rt_mwait_kind == RT_MWAIT_AMD) {
+        __asm__ volatile("mov %0, %%rax\n xor %%ecx, %%ecx\n xor %%edx, %%edx\n .byte 0x0f, 0x01, 0xfa"
+                         : : "r"(a) : "rax", "rcx", "rdx", "memory");
+    } else if (rt_mwait_kind == RT_MWAIT_INTEL) {
+        __asm__ volatile("mov %0, %%rax\n .byte 0xf3, 0x0f, 0xae, 0xf0"
+                         : : "r"(a) : "rax", "memory");
+    }
+}
+
+static inline void rt_monitor_wait_c0(uint32_t cycles) {
+    if (rt_mwait_kind == RT_MWAIT_AMD) {
+        __asm__ volatile("mov $0xf0, %%eax\n mov $2, %%ecx\n mov %0, %%ebx\n .byte 0x0f, 0x01, 0xfb"
+                         : : "r"(cycles) : "rax", "rbx", "rcx", "rdx", "memory");
+    } else if (rt_mwait_kind == RT_MWAIT_INTEL) {
+        uint64_t deadline = rt_rdtsc() + (uint64_t)cycles;
+        uint32_t lo = (uint32_t)deadline, hi = (uint32_t)(deadline >> 32);
+        __asm__ volatile("movl $1, %%edi\n .byte 0xf2, 0x0f, 0xae, 0xf7"
+                         : : "a"(lo), "d"(hi) : "rdi", "memory");
+    }
+}
+#endif /* RT_CELLS */
 
 /* Tasks (see the end of this file and rt.h): the root task is main's stack. */
 #define RT_STACK (256 * 1024)
@@ -4345,6 +4562,9 @@ static void rt_ur_interest(int64_t fd, uint32_t extra) {
    every time, LXL_SPIN_US=0 never, LXL_SPIN_US=aN adapts up to N us. */
 static int64_t rt_spin_ns = -1;
 static bool rt_spin_adapt;                 /* the window adapts, up to rt_spin_ns */
+#ifdef RT_CELLS
+static bool rt_spin_explicit;              /* LXL_SPIN_US was set by the user */
+#endif
 #ifndef RT_CELLS
 static int64_t rt_spin_cur;                /* the adaptive window now */
 #endif
@@ -4406,13 +4626,29 @@ static void rt_trim_cfg(void) {
 /* Initialise the process-wide poll/trim knobs in rt_init, before any Cell starts, so that no
    worker Cell races on their lazy initialisation (design/cells.md 5: Init). */
 static void rt_poll_env_cfg(void) {
+    rt_ncpus = rt_ncpu();
     const char* v = getenv("LXL_SPIN_US");
+    rt_spin_explicit = v != 0;
     int64_t us = 0;
     if (!v) { v = "50"; rt_spin_adapt = true; }
     else if (*v == 'a') { rt_spin_adapt = true; v++; }
     if (v) for (; *v >= '0' && *v <= '9'; v++) us = us * 10 + (*v - '0');
     rt_spin_ns = us > 1000000 ? 1000000000 : us * 1000;
     rt_trim_cfg();
+    rt_mwait_init();
+}
+#define RT_SPIN_OVER_NS 1000               /* over-subscribed clamp: 1 us */
+/* The effective user-space spin window for this Cell.  In the normal
+   one-Cell-per-CPU regime it is the configured/adaptive LXL_SPIN_US window;
+   when live Cells outnumber the process's affinity CPUs (and the user did not
+   explicitly choose LXL_SPIN_US), clamp it to 1 us so parked Cells yield
+   logical CPUs to runnable sibling Cells instead of holding TASK_RUNNING. */
+static inline int64_t rt_spin_effective_ns(void) {
+    int64_t win = rt_spin_adapt ? rt_spin_cur : rt_spin_ns;
+    if (!rt_spin_explicit && win > RT_SPIN_OVER_NS &&
+        __atomic_load_n(&rt_active_cells, __ATOMIC_RELAXED) > rt_ncpus)
+        win = RT_SPIN_OVER_NS;
+    return win;
 }
 #endif
 static void rt_poll(bool block, const char* w) {
@@ -4491,25 +4727,66 @@ static void rt_poll(bool block, const char* w) {
         if (wait != 0 && rt_nio && rt_spin_ns && !spun) {
 #endif
             spun = true;
+#ifdef RT_CELLS
+            int64_t win = rt_spin_effective_ns();
+#else
             int64_t win = rt_spin_adapt ? rt_spin_cur : rt_spin_ns;
+#endif
             int64_t now = rt_mono();
             if (rt_spin_adapt) idle_from = now;
             if (win) {
                 int64_t end = now + (wait > 0 && wait < win ? wait : win);
-                do {
 #ifdef RT_CELLS
-                    /* Scan ring/join waits directly: pure ring traffic needs no
-                       system call. Poll epoll/io_uring only when there is I/O,
-                       signals, jobs or the uring to service, as before. */
-                    rt_wake_scan_current();
-                    if (!rt_rq_head && (rt_nio || rt_nsig || rt_njobs || rt_ring >= 0)) {
-#endif
+                void* hw_watch = 0;
+                /* Pure ring/join waits can sleep in hardware on one watched
+                   cache line (the single ring's producer word or the Cell's
+                   multi-wait doorbell).  Keep the pause/epoll path when I/O,
+                   signals, jobs or io_uring also need polling each round. */
+                if (rt_mwait_kind && !rt_nio && !rt_nsig && !rt_njobs && rt_ring < 0)
+                    hw_watch = rt_wake_poll_spin_begin();
+                if (hw_watch) {
+                    for (;;) {
+                        /* Fast local scan burst before the hardware sleep. */
+                        for (int k = 0; k < 8 && !rt_rq_head && !rt_pool_done(); k++) {
+                            rt_wake_scan_current();
+                            if (rt_rq_head || rt_pool_done()) break;
+                            __builtin_ia32_pause();
+                        }
+                        if (rt_rq_head || rt_pool_done()) break;
+                        int64_t left = end - rt_mono();
+                        if (left <= 0) break;
+                        void* watch = rt_wake_poll_spin_prepare();
+                        if (!watch) break;
+                        /* Store-before-arm: arm the monitor, then recheck all
+                           readiness, then sleep until line invalidation or the
+                           bounded C0-slice timeout. */
+                        rt_monitor_arm(watch);
+                        rt_wake_scan_current();
+                        if (rt_rq_head || rt_pool_done()) break;
+                        left = end - rt_mono();
+                        if (left <= 0) break;
+                        int64_t slice_ns = left < RT_MWAIT_SLICE_NS ? left : RT_MWAIT_SLICE_NS;
+                        rt_monitor_wait_c0(rt_mwait_slice_cycles(slice_ns));
+                    }
+                    rt_wake_poll_spin_end();
+                } else {
+                    do {
+                        /* Scan ring/join waits directly: pure ring traffic needs no
+                           system call. Poll epoll/io_uring only when there is I/O,
+                           signals, jobs or the uring to service, as before. */
+                        rt_wake_scan_current();
+                        if (!rt_rq_head && (rt_nio || rt_nsig || rt_njobs || rt_ring >= 0)) {
+                            if (rt_ring >= 0) { rt_ur_submit(0, 0); rt_ur_reap(ev, 256); }
+                            else rt_epoll_events(ev, SYS4(S_EPOLL_WAIT, rt_epfd, ev, 256, 0));
+                        }
+                    } while (!rt_rq_head && !rt_pool_done() && rt_mono() < end);
+                }
+#else
+                do {
                     if (rt_ring >= 0) { rt_ur_submit(0, 0); rt_ur_reap(ev, 256); }
                     else rt_epoll_events(ev, SYS4(S_EPOLL_WAIT, rt_epfd, ev, 256, 0));
-#ifdef RT_CELLS
-                    }
-#endif
                 } while (!rt_rq_head && !rt_pool_done() && rt_mono() < end);
+#endif
 #ifdef RT_CELLS
                 if (rt_rq_head && idle_from) {
                     /* At the minimum adaptive window a spin-found gap is at most
@@ -5245,6 +5522,11 @@ static int rt_jqn;                          /* jobs queued (under the lock) */
 #endif
 static bool rt_pool_spin(void) {
     if (!rt_pool_spins) return false;
+#ifdef RT_CELLS
+    /* Over-subscribed Cell processes yield instead of holding a core in PAUSE. */
+    if (!rt_spin_explicit && __atomic_load_n(&rt_active_cells, __ATOMIC_RELAXED) > rt_ncpus)
+        return __atomic_load_n(&rt_jdone, __ATOMIC_ACQUIRE) != 0;
+#endif
     int64_t t0 = rt_mono();
     for (int k = 1;; k++) {
         if (__atomic_load_n(&rt_jdone, __ATOMIC_ACQUIRE)) return true;
@@ -5254,6 +5536,11 @@ static bool rt_pool_spin(void) {
 }
 static void rt_helper_spin(void) {
     if (!rt_pool_spins) return;
+#ifdef RT_CELLS
+    if (!rt_spin_explicit && __atomic_load_n(&rt_active_cells, __ATOMIC_RELAXED) > rt_ncpus &&
+        !__atomic_load_n(&rt_jq, __ATOMIC_RELAXED))
+        return;
+#endif
     __atomic_add_fetch(&rt_pool_spinning, 1, __ATOMIC_RELAXED);
     int64_t t0 = rt_mono();
     for (int k = 1;; k++) {

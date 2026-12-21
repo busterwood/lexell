@@ -109,13 +109,16 @@
    - Only an arena ring's 8-byte slot payload is a handle. Plain-ring payload
      bytes and other slot bytes are never scanned or interpreted as handles.
 
-   The control block is four cache lines: line 0 holds head/tail and the
-   cached indexes together (one line transfer per message direction when a
-   full ring exchanges both indexes); lines 1 and 2 hold the sleep flags and
-   the producer/consumer close words (read-mostly, written only for sleep or
-   close); line 3 is fixed metadata. cell_wake.inc uses need_wakeup and
-   need_space to signal sleeping peers, and a bounded direct spin before
-   parking. A bounded yield/sleep loop is the fallback without an eventfd. */
+   The control block is four cache lines: line 0 is the producer's line (head
+   plus its cached tail; the recv waiter's monitor watch word), line 1 is the
+   consumer's line (tail plus its cached head; the send waiter's watch word),
+   line 2 holds the read-mostly sleep flags, close words and endpoint owners,
+   and line 3 is fixed metadata. Keeping each side's writes on its own line
+   prevents hardware MONITORX/UMONITOR wakeups from local bookkeeping, and
+   avoids false sharing between producer and consumer. cell_wake.inc uses
+   need_wakeup and need_space to signal sleeping peers, a bounded pause burst
+   plus hardware C0 wait before parking, and a bounded yield/sleep loop as the
+   fallback without an eventfd. */
 
 #ifndef RT_CELL_RING_INC
 #define RT_CELL_RING_INC
@@ -127,25 +130,27 @@ static void rt_cell_cancel_point(bool parking);
 
 typedef struct rt_cell_ring rt_cell_ring;
 struct rt_cell_ring {
-    /* line 0: the hot indices. Keeping head and tail on one cache line makes a
-       full-ring stream exchange one line per message direction instead of two
-       isolated lines ping-ponging in both directions; ctail/chead are the
-       producer/consumer caches. All accesses below use atomics. */
-    uint64_t head;                  /* next slot to fill; store-release */
-    uint64_t tail;                  /* next slot to read; store-release */
-    uint64_t ctail;                 /* the producer's cached tail */
-    uint64_t chead;                 /* the consumer's cached head */
-    uint32_t tx_owner;              /* Cell holding the Tx, RT_RING_TRANSIT, or NONE */
-    uint32_t rx_owner;              /* Cell holding the Rx, RT_RING_TRANSIT, or NONE */
-    char pad0[24];
-    /* line 1: consumer sleep flag and producer-side close state (read-mostly) */
+    /* Hardware MONITORX/UMONITOR watches one 64-byte line for any store.  The
+       producer index and its producer-only cached consumer index share line 0
+       (head is the recv waiter's watch word); the consumer index and its
+       consumer-only cached producer index share line 1 (tail is the send
+       waiter's watch word).  The waiter's own fields are not on the watched
+       line, so local bookkeeping cannot spuriously trip the monitor.  All
+       accesses below use atomics. */
+    uint64_t head;                  /* next slot to fill; store-release (producer line) */
+    uint64_t ctail;                 /* the producer's cached tail (producer line) */
+    char pad0[48];
+    uint64_t tail;                  /* next slot to read; store-release (consumer line) */
+    uint64_t chead;                 /* the consumer's cached head (consumer line) */
+    char pad1[48];
+    /* line 2: read-mostly sleep flags, close words and endpoint owners */
     uint32_t need_wakeup;
     uint32_t tx_closed;             /* 1: Tx closed; 2: its Cell faulted */
-    char pad1[56];
-    /* line 2: producer sleep flag and consumer-side close state (read-mostly) */
     uint32_t need_space;
     uint32_t rx_closed;             /* 1: Rx closed; 2: its Cell faulted */
-    char pad2[56];
+    uint32_t tx_owner;              /* Cell holding the Tx, RT_RING_TRANSIT, or NONE */
+    uint32_t rx_owner;              /* Cell holding the Rx, RT_RING_TRANSIT, or NONE */
+    char pad2[40];
     /* line 3: fixed at creation */
     uint32_t mask, gen, idx, refs;  /* cap - 1, generation, directory index, open sides */
     uint32_t arena;                 /* 1: arena handle ring, 0: plain payload ring (immutable) */
@@ -158,6 +163,11 @@ struct rt_cell_ring {
     } slots[];
 };
 _Static_assert(sizeof(rt_cell_ring) == 4 * 64, "rt_cell_ring control block is four cache lines");
+_Static_assert(__builtin_offsetof(rt_cell_ring, head) == 0, "producer index line is 0");
+_Static_assert(__builtin_offsetof(rt_cell_ring, ctail) / 64 == 0, "producer cache shares producer line");
+_Static_assert(__builtin_offsetof(rt_cell_ring, tail) == 64, "consumer index line is 1");
+_Static_assert(__builtin_offsetof(rt_cell_ring, chead) / 64 == 1, "consumer cache shares consumer line");
+_Static_assert(__builtin_offsetof(rt_cell_ring, need_wakeup) / 64 == 2, "flags/owners line is 2");
 _Static_assert(sizeof(struct rt_cell_ring_slot) == RT_RING_SLOT_BYTES, "ring slot is one cache line");
 
 #define RT_RING_MAX 1024u           /* directory slots (reused) */

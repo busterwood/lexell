@@ -381,11 +381,14 @@ tools README.
 | ping-pong, 1M round trips (`--pin`) | 2.654 s median (2.514-2.691), 2.654 us/roundtrip | adaptive 303.9 ms (302.0-309.9), 303.9 ns/roundtrip; fixed `LXL_SPIN_US=10` 261.0 ms | adaptive 292.5 ms (292.2-293.2), 292.5 ns/roundtrip; fixed `LXL_SPIN_US=10` 239.1 ms | **182.7 ms median (180.9-186.0 typical), 182.7 ns/roundtrip**; fixed `LXL_SPIN_US=10` 181.5 ms; keyless 182.5 ms |
 | worker, 1M messages (`200000 5`) | 117.3 ms median (116.0-121.0), 117 ns/message | 71.5 ms median (69.0-72.5), 71.5 ns/message | 46.99 ms median (43.50-48.94), 47.0 ns/message | **42.03 ms median (40.0-44.3 typical), 42.0 ns/message**; keyless 39.44 ms |
 
-The ring now has a four-cache-line control block with `head`/`tail` and the
-cached indexes on the same hot line, and the sleep flags and close words on
-read-mostly lines. A single-task Cell spins directly on the peer index inside
-the adaptive/fixed `LXL_SPIN_US` window, reading the clock lazily after the
-first 32 iterations, before parking. Plain send/receive call small specialized
+The ring's four-cache-line control block separates the producer's line
+(`head` and cached `ctail`) from the consumer's line (`tail` and cached
+`chead`), with sleep flags, close words and owners on line 2 and immutable
+metadata on line 3. The monitored index therefore sits on a line only its own
+side writes, so hardware cache-line monitoring cannot be tripped by local
+bookkeeping. A single-task Cell waits directly on the peer index inside the
+adaptive/fixed `LXL_SPIN_US` window, reading the clock lazily after the first
+32 iterations, before parking. Plain send/receive call small specialized
 runtime entries, `Tx.send`/`Rx.recv` dispatch the non-plain tiers out of line,
 and copy 8/16-byte payloads with direct moves. Plain values still allocate and
 free nothing on the success path; `SendError` is built only on failure.
@@ -445,3 +448,35 @@ loop; the 1 MiB pipeline (whose timed loop is small compared with its CRC
 checks) by `lxllib_ring_get_arena_into`, `rt_ring_put_arena`,
 `rt_ring_lock.part.0` and `rt_wake_ring_wait`. `perf stat` adds wall-clock
 overhead, so the timing tables above come from plain runs.
+
+### Hardware cache-line waits and over-subscription
+
+On the same fixed-3.8-GHz setup (AMD Ryzen 7 8745HS, boost off,
+`scaling_max_freq` 3,801,000 kHz, load average 0.57, interleaved 10-run plain
+timings and 3-run `perf stat` medians), the runtime probes CPUID and a
+100-cycle live wait at startup. When AMD `MONITORX`/`MWAITX` (or Intel
+`UMONITOR`/`UMWAIT`/`TPAUSE`) passes the probe, a prompt-reply 32-iteration
+`pause` burst is followed by an out-of-line C0 sleep on the watched index line
+(or the per-Cell `wake_seq` doorbell for multi-wait reactors). `LXL_MWAIT=0`,
+`LXL_CPU=v3` and `LXL_CPU=no-mwaitx` select the `pause` fallback; when live
+Cells outnumber the affinity CPUs (unless `LXL_SPIN_US` is explicitly set),
+the effective spin window clamps to 1 us.
+
+| Workload (fixed 3.8 GHz) | Previous runtime | Hardware-wait runtime | `LXL_MWAIT=0` fallback |
+|---|---:|---:|---:|
+| ping-pong, 1M round trips | 181.93 ms median (180.24-213.05) | **161.57 ms** (160.13-161.90) | 161.71 ms (160.39-162.64) |
+| worker, 1M messages (`200000 5`) | 41.51 ms median (38.96-45.74) | 43.30 ms (40.66-46.58) | 43.64 ms (40.18-45.60) |
+| 1 MiB pipeline, 1024 chunks | 1917.4 GB/s (0.560 ms) | 1820.2 GB/s (0.590 ms) | 1831.0 GB/s (0.586 ms) |
+| delayed-peer wait, `LXL_SPIN_US=1000` | — | **4.71M cycles / 12.25M instr** | 8.73M cycles / 12.87M instr |
+
+`perf stat` medians for the same binaries: ping-pong 1.353B cycles / 823.1M
+instructions before versus 1.198B / 825.4M with hardware waits and 1.198B /
+825.2M with `LXL_MWAIT=0`; worker 299.3M / 264.8M before versus 320.5M /
+297.6M hardware and 316.5M / 297.2M fallback. The split monitored ring lines
+account for ping-pong's 11% latency drop; the worker stream's full-ring
+exchange pays one extra cache-line transfer (about 4% wall), while the
+hardware C0 sleep cuts the delayed-peer wait's user cycles by 46%. The startup
+probe rejects trapping/expensive hypervisor waits, and the fixture matrix runs
+every Cells test with both hardware waits and `LXL_MWAIT=0`; the
+`spin_multiwait` fixture also covers `LXL_MWAIT=1`, `LXL_CPU=v3` and
+`LXL_CPU=no-mwaitx`.

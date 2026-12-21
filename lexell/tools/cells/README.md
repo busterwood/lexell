@@ -30,9 +30,12 @@ checksums, and `elapsed_ns` from `time.monotonicNs()` for local comparison only;
 no timing is asserted. The runtime spins a single-task Cell directly on its
 ring before parking, and parked ring waits in the adaptive `LXL_SPIN_US`
 window (default up to 50 us) before sleeping; `LXL_SPIN_US=0` disables that
-window, and a fixed value such as `LXL_SPIN_US=10` uses a fixed window. The
-2026-12-21 fixed-3.8-GHz measurements, C-thread/process comparisons and host
-caveats are recorded in `lexell/docs/lang/cells.md` and
+window, and a fixed value such as `LXL_SPIN_US=10` uses a fixed window. On a
+CPU and hypervisor that pass the startup probe (AMD MONITORX/MWAITX or Intel
+WAITPKG), a short pause burst is followed by a cache-line-monitored C0 sleep;
+`LXL_MWAIT=0`, `LXL_CPU=v3` or `LXL_CPU=no-mwaitx` force the baseline `PAUSE`
+path. The 2026-12-21 fixed-3.8-GHz measurements, C-thread/process comparisons
+and host caveats are recorded in `lexell/docs/lang/cells.md` and
 `lexell/design/cells.md` section 18.
 
 ## Worker check
