@@ -1857,6 +1857,408 @@ int64_t lxllib_sha1_blocks(uint32_t* state, const uint8_t* data, int64_t nblocks
     return 1;
 }
 
+/* AVX-512 8-way SHA-384/SHA-512 for 8 equal-length chunks (design/hw-accel.md 3,
+   Track C): each zmm lane hashes one independent chunk at the same block index, so
+   the compression rounds and the padding block run in lockstep across lanes.  Gated
+   on HW_AVX512; returns 0 (and changes nothing) without it so callers use the
+   scalar sha512Block path, bit for bit. */
+typedef unsigned long long rt_v8u64 __attribute__((vector_size(64)));
+typedef char rt_v64qi __attribute__((vector_size(64)));
+typedef unsigned char rt_v64u8 __attribute__((vector_size(64)));
+
+#define RT_S512_TGT "avx512f,avx512bw,avx512vl"
+__attribute__((target(RT_S512_TGT)))
+static inline rt_v8u64 rt_s512_loadu(const void* p) { rt_v8u64 v; __builtin_memcpy(&v, p, 64); return v; }
+__attribute__((target(RT_S512_TGT)))
+static inline rt_v8u64 rt_s512_bcast(uint64_t x) { return (rt_v8u64){x, x, x, x, x, x, x, x}; }
+__attribute__((target(RT_S512_TGT)))
+static inline rt_v8u64 rt_s512_rotr(rt_v8u64 x, int n) { return (x >> n) | (x << (64 - n)); }
+__attribute__((target(RT_S512_TGT)))
+static inline rt_v8u64 rt_s512_bswap(rt_v8u64 x) {
+    const rt_v64u8 m = {
+        7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8,
+        23, 22, 21, 20, 19, 18, 17, 16, 31, 30, 29, 28, 27, 26, 25, 24,
+        39, 38, 37, 36, 35, 34, 33, 32, 47, 46, 45, 44, 43, 42, 41, 40,
+        55, 54, 53, 52, 51, 50, 49, 48, 63, 62, 61, 60, 59, 58, 57, 56
+    };
+    return (rt_v8u64)__builtin_shuffle((rt_v64u8)x, m);
+}
+
+/* 8x8 transpose of qwords: out[w][lane] = in[lane][w]. */
+#define RT_S512_T8(r0,r1,r2,r3,r4,r5,r6,r7,o0,o1,o2,o3,o4,o5,o6,o7) do { \
+    const rt_v8u64 iu1 = {0, 8, 2, 10, 4, 12, 6, 14}; \
+    const rt_v8u64 iu2 = {1, 9, 3, 11, 5, 13, 7, 15}; \
+    const rt_v8u64 ic0 = {0, 1, 8, 9, 2, 3, 10, 11}; \
+    const rt_v8u64 ic1 = {4, 5, 12, 13, 6, 7, 14, 15}; \
+    const rt_v8u64 ij0 = {0, 1, 2, 3, 8, 9, 10, 11}; \
+    const rt_v8u64 ij1 = {4, 5, 6, 7, 12, 13, 14, 15}; \
+    rt_v8u64 p01 = __builtin_shuffle((r0), (r1), iu1); \
+    rt_v8u64 q01 = __builtin_shuffle((r0), (r1), iu2); \
+    rt_v8u64 p23 = __builtin_shuffle((r2), (r3), iu1); \
+    rt_v8u64 q23 = __builtin_shuffle((r2), (r3), iu2); \
+    rt_v8u64 p45 = __builtin_shuffle((r4), (r5), iu1); \
+    rt_v8u64 q45 = __builtin_shuffle((r4), (r5), iu2); \
+    rt_v8u64 p67 = __builtin_shuffle((r6), (r7), iu1); \
+    rt_v8u64 q67 = __builtin_shuffle((r6), (r7), iu2); \
+    rt_v8u64 ae0 = __builtin_shuffle(p01, p23, ic0); \
+    rt_v8u64 ae1 = __builtin_shuffle(p01, p23, ic1); \
+    rt_v8u64 be0 = __builtin_shuffle(p45, p67, ic0); \
+    rt_v8u64 be1 = __builtin_shuffle(p45, p67, ic1); \
+    rt_v8u64 ao0 = __builtin_shuffle(q01, q23, ic0); \
+    rt_v8u64 ao1 = __builtin_shuffle(q01, q23, ic1); \
+    rt_v8u64 bo0 = __builtin_shuffle(q45, q67, ic0); \
+    rt_v8u64 bo1 = __builtin_shuffle(q45, q67, ic1); \
+    (o0) = __builtin_shuffle(ae0, be0, ij0); \
+    (o2) = __builtin_shuffle(ae0, be0, ij1); \
+    (o4) = __builtin_shuffle(ae1, be1, ij0); \
+    (o6) = __builtin_shuffle(ae1, be1, ij1); \
+    (o1) = __builtin_shuffle(ao0, bo0, ij0); \
+    (o3) = __builtin_shuffle(ao0, bo0, ij1); \
+    (o5) = __builtin_shuffle(ao1, bo1, ij0); \
+    (o7) = __builtin_shuffle(ao1, bo1, ij1); \
+} while (0)
+
+#define RT_S512_ROUND(A,B,C,D,E,F,G,H,WT,KC) do { \
+    rt_v8u64 ch = ((E) & (F)) ^ (~(E) & (G)); \
+    rt_v8u64 maj = (((A) & (B)) ^ ((A) & (C)) ^ ((B) & (C))); \
+    rt_v8u64 s1 = rt_s512_rotr((E), 14) ^ rt_s512_rotr((E), 18) ^ rt_s512_rotr((E), 41); \
+    rt_v8u64 s0 = rt_s512_rotr((A), 28) ^ rt_s512_rotr((A), 34) ^ rt_s512_rotr((A), 39); \
+    rt_v8u64 t1 = (H) + s1 + ch + rt_s512_bcast(rt_s512_k[(KC)]) + (WT); \
+    rt_v8u64 t2 = s0 + maj; \
+    (D) = (D) + t1; \
+    (H) = t1 + t2; \
+} while (0)
+
+#define RT_S512_WU(WT,WA,WB,WC) do { \
+    rt_v8u64 x = (WT); \
+    rt_v8u64 y = (WA); \
+    x += rt_s512_rotr(y, 1) ^ rt_s512_rotr(y, 8) ^ (y >> 7); \
+    x += (WB); \
+    y = (WC); \
+    x += rt_s512_rotr(y, 19) ^ rt_s512_rotr(y, 61) ^ (y >> 6); \
+    (WT) = x; \
+} while (0)
+
+#define RT_S512_INIT_BLOCK() do { \
+    RT_S512_ROUND(a,b,c,d,e,f,g,h,W0,0); \
+    RT_S512_ROUND(h,a,b,c,d,e,f,g,W1,1); \
+    RT_S512_ROUND(g,h,a,b,c,d,e,f,W2,2); \
+    RT_S512_ROUND(f,g,h,a,b,c,d,e,W3,3); \
+    RT_S512_ROUND(e,f,g,h,a,b,c,d,W4,4); \
+    RT_S512_ROUND(d,e,f,g,h,a,b,c,W5,5); \
+    RT_S512_ROUND(c,d,e,f,g,h,a,b,W6,6); \
+    RT_S512_ROUND(b,c,d,e,f,g,h,a,W7,7); \
+    RT_S512_ROUND(a,b,c,d,e,f,g,h,W8,8); \
+    RT_S512_ROUND(h,a,b,c,d,e,f,g,W9,9); \
+    RT_S512_ROUND(g,h,a,b,c,d,e,f,W10,10); \
+    RT_S512_ROUND(f,g,h,a,b,c,d,e,W11,11); \
+    RT_S512_ROUND(e,f,g,h,a,b,c,d,W12,12); \
+    RT_S512_ROUND(d,e,f,g,h,a,b,c,W13,13); \
+    RT_S512_ROUND(c,d,e,f,g,h,a,b,W14,14); \
+    RT_S512_ROUND(b,c,d,e,f,g,h,a,W15,15); \
+} while (0)
+
+#define RT_S512_GROUP(KB) do { \
+    RT_S512_WU(W0,W1,W9,W14);  RT_S512_ROUND(a,b,c,d,e,f,g,h,W0,(KB)+0); \
+    RT_S512_WU(W1,W2,W10,W15); RT_S512_ROUND(h,a,b,c,d,e,f,g,W1,(KB)+1); \
+    RT_S512_WU(W2,W3,W11,W0);  RT_S512_ROUND(g,h,a,b,c,d,e,f,W2,(KB)+2); \
+    RT_S512_WU(W3,W4,W12,W1);  RT_S512_ROUND(f,g,h,a,b,c,d,e,W3,(KB)+3); \
+    RT_S512_WU(W4,W5,W13,W2);  RT_S512_ROUND(e,f,g,h,a,b,c,d,W4,(KB)+4); \
+    RT_S512_WU(W5,W6,W14,W3);  RT_S512_ROUND(d,e,f,g,h,a,b,c,W5,(KB)+5); \
+    RT_S512_WU(W6,W7,W15,W4);  RT_S512_ROUND(c,d,e,f,g,h,a,b,W6,(KB)+6); \
+    RT_S512_WU(W7,W8,W0,W5);   RT_S512_ROUND(b,c,d,e,f,g,h,a,W7,(KB)+7); \
+    RT_S512_WU(W8,W9,W1,W6);   RT_S512_ROUND(a,b,c,d,e,f,g,h,W8,(KB)+8); \
+    RT_S512_WU(W9,W10,W2,W7);  RT_S512_ROUND(h,a,b,c,d,e,f,g,W9,(KB)+9); \
+    RT_S512_WU(W10,W11,W3,W8); RT_S512_ROUND(g,h,a,b,c,d,e,f,W10,(KB)+10); \
+    RT_S512_WU(W11,W12,W4,W9); RT_S512_ROUND(f,g,h,a,b,c,d,e,W11,(KB)+11); \
+    RT_S512_WU(W12,W13,W5,W10);RT_S512_ROUND(e,f,g,h,a,b,c,d,W12,(KB)+12); \
+    RT_S512_WU(W13,W14,W6,W11);RT_S512_ROUND(d,e,f,g,h,a,b,c,W13,(KB)+13); \
+    RT_S512_WU(W14,W15,W7,W12);RT_S512_ROUND(c,d,e,f,g,h,a,b,W14,(KB)+14); \
+    RT_S512_WU(W15,W0,W8,W13); RT_S512_ROUND(b,c,d,e,f,g,h,a,W15,(KB)+15); \
+} while (0)
+
+#define RT_S512_COMPRESS(P0,P1,P2,P3,P4,P5,P6,P7) do { \
+    rt_v8u64 sa=a, sb=b, sc=c, sd=d, se=e, sf=f, sg=g, sh=h; \
+    rt_v8u64 r0 = rt_s512_bswap(rt_s512_loadu((P0))); \
+    rt_v8u64 r1 = rt_s512_bswap(rt_s512_loadu((P1))); \
+    rt_v8u64 r2 = rt_s512_bswap(rt_s512_loadu((P2))); \
+    rt_v8u64 r3 = rt_s512_bswap(rt_s512_loadu((P3))); \
+    rt_v8u64 r4 = rt_s512_bswap(rt_s512_loadu((P4))); \
+    rt_v8u64 r5 = rt_s512_bswap(rt_s512_loadu((P5))); \
+    rt_v8u64 r6 = rt_s512_bswap(rt_s512_loadu((P6))); \
+    rt_v8u64 r7 = rt_s512_bswap(rt_s512_loadu((P7))); \
+    rt_v8u64 W0,W1,W2,W3,W4,W5,W6,W7,W8,W9,W10,W11,W12,W13,W14,W15; \
+    RT_S512_T8(r0,r1,r2,r3,r4,r5,r6,r7,W0,W1,W2,W3,W4,W5,W6,W7); \
+    r0 = rt_s512_bswap(rt_s512_loadu((P0)+64)); r1 = rt_s512_bswap(rt_s512_loadu((P1)+64)); \
+    r2 = rt_s512_bswap(rt_s512_loadu((P2)+64)); r3 = rt_s512_bswap(rt_s512_loadu((P3)+64)); \
+    r4 = rt_s512_bswap(rt_s512_loadu((P4)+64)); r5 = rt_s512_bswap(rt_s512_loadu((P5)+64)); \
+    r6 = rt_s512_bswap(rt_s512_loadu((P6)+64)); r7 = rt_s512_bswap(rt_s512_loadu((P7)+64)); \
+    RT_S512_T8(r0,r1,r2,r3,r4,r5,r6,r7,W8,W9,W10,W11,W12,W13,W14,W15); \
+    RT_S512_INIT_BLOCK(); \
+    RT_S512_GROUP(16); \
+    RT_S512_GROUP(32); \
+    RT_S512_GROUP(48); \
+    RT_S512_GROUP(64); \
+    a += sa; b += sb; c += sc; d += sd; e += se; f += sf; g += sg; h += sh; \
+} while (0)
+
+__attribute__((target(RT_S512_TGT)))
+int64_t lxllib_sha512_chunks8(const uint8_t* data, int64_t chunk_len, int64_t is384, uint8_t* out) {
+    if (!(rt_hw_caps & RT_HW_BIT(HW_AVX512))) return 0;
+    if (chunk_len < 0) return 0;
+    static const uint64_t rt_s512_k[80] = {
+        0x428a2f98d728ae22ULL, 0x7137449123ef65cdULL, 0xb5c0fbcfec4d3b2fULL, 0xe9b5dba58189dbbcULL,
+        0x3956c25bf348b538ULL, 0x59f111f1b605d019ULL, 0x923f82a4af194f9bULL, 0xab1c5ed5da6d8118ULL,
+        0xd807aa98a3030242ULL, 0x12835b0145706fbeULL, 0x243185be4ee4b28cULL, 0x550c7dc3d5ffb4e2ULL,
+        0x72be5d74f27b896fULL, 0x80deb1fe3b1696b1ULL, 0x9bdc06a725c71235ULL, 0xc19bf174cf692694ULL,
+        0xe49b69c19ef14ad2ULL, 0xefbe4786384f25e3ULL, 0x0fc19dc68b8cd5b5ULL, 0x240ca1cc77ac9c65ULL,
+        0x2de92c6f592b0275ULL, 0x4a7484aa6ea6e483ULL, 0x5cb0a9dcbd41fbd4ULL, 0x76f988da831153b5ULL,
+        0x983e5152ee66dfabULL, 0xa831c66d2db43210ULL, 0xb00327c898fb213fULL, 0xbf597fc7beef0ee4ULL,
+        0xc6e00bf33da88fc2ULL, 0xd5a79147930aa725ULL, 0x06ca6351e003826fULL, 0x142929670a0e6e70ULL,
+        0x27b70a8546d22ffcULL, 0x2e1b21385c26c926ULL, 0x4d2c6dfc5ac42aedULL, 0x53380d139d95b3dfULL,
+        0x650a73548baf63deULL, 0x766a0abb3c77b2a8ULL, 0x81c2c92e47edaee6ULL, 0x92722c851482353bULL,
+        0xa2bfe8a14cf10364ULL, 0xa81a664bbc423001ULL, 0xc24b8b70d0f89791ULL, 0xc76c51a30654be30ULL,
+        0xd192e819d6ef5218ULL, 0xd69906245565a910ULL, 0xf40e35855771202aULL, 0x106aa07032bbd1b8ULL,
+        0x19a4c116b8d2d0c8ULL, 0x1e376c085141ab53ULL, 0x2748774cdf8eeb99ULL, 0x34b0bcb5e19b48a8ULL,
+        0x391c0cb3c5c95a63ULL, 0x4ed8aa4ae3418acbULL, 0x5b9cca4f7763e373ULL, 0x682e6ff3d6b2b8a3ULL,
+        0x748f82ee5defb2fcULL, 0x78a5636f43172f60ULL, 0x84c87814a1f0ab72ULL, 0x8cc702081a6439ecULL,
+        0x90befffa23631e28ULL, 0xa4506cebde82bde9ULL, 0xbef9a3f7b2c67915ULL, 0xc67178f2e372532bULL,
+        0xca273eceea26619cULL, 0xd186b8c721c0c207ULL, 0xeada7dd6cde0eb1eULL, 0xf57d4f7fee6ed178ULL,
+        0x06f067aa72176fbaULL, 0x0a637dc5a2c898a6ULL, 0x113f9804bef90daeULL, 0x1b710b35131c471bULL,
+        0x28db77f523047d84ULL, 0x32caab7b40c72493ULL, 0x3c9ebe0a15c9bebcULL, 0x431d67c49c100d4cULL,
+        0x4cc5d4becb3e42b6ULL, 0x597f299cfc657e2aULL, 0x5fcb6fab3ad6faecULL, 0x6c44198c4a475817ULL
+    };
+    /* IVs are per-lane constants: the 8 lanes are independent chunks with the same IV. */
+    static const uint64_t iv512[8] = {
+        0x6a09e667f3bcc908ULL, 0xbb67ae8584caa73bULL, 0x3c6ef372fe94f82bULL, 0xa54ff53a5f1d36f1ULL,
+        0x510e527fade682d1ULL, 0x9b05688c2b3e6c1fULL, 0x1f83d9abfb41bd6bULL, 0x5be0cd19137e2179ULL
+    };
+    static const uint64_t iv384[8] = {
+        0xcbbb9d5dc1059ed8ULL, 0x629a292a367cd507ULL, 0x9159015a3070dd17ULL, 0x152fecd8f70e5939ULL,
+        0x67332667ffc00b31ULL, 0x8eb44a8768581511ULL, 0xdb0c2e0d64f98fa7ULL, 0x47b5481dbefa4fa4ULL
+    };
+    const uint64_t* iv = is384 ? iv384 : iv512;
+    rt_v8u64 a = rt_s512_bcast(iv[0]), b = rt_s512_bcast(iv[1]);
+    rt_v8u64 c = rt_s512_bcast(iv[2]), d = rt_s512_bcast(iv[3]);
+    rt_v8u64 e = rt_s512_bcast(iv[4]), f = rt_s512_bcast(iv[5]);
+    rt_v8u64 g = rt_s512_bcast(iv[6]), h = rt_s512_bcast(iv[7]);
+    int64_t full = chunk_len / 128;
+    int64_t rem = chunk_len % 128;
+    int64_t total = full + (rem <= 111 ? 1 : 2);
+    for (int64_t blk = 0; blk < full; blk++) {
+        const uint8_t* base = data + blk * 128;
+        RT_S512_COMPRESS(base + 0 * chunk_len, base + 1 * chunk_len, base + 2 * chunk_len,
+                         base + 3 * chunk_len, base + 4 * chunk_len, base + 5 * chunk_len,
+                         base + 6 * chunk_len, base + 7 * chunk_len);
+    }
+    if (total > full) {
+        uint8_t pad[8][256];
+        for (int i = 0; i < 8; i++) {
+            __builtin_memset(pad[i], 0, 256);
+            if (rem) __builtin_memcpy(pad[i], data + i * chunk_len + full * 128, (size_t)rem);
+            pad[i][rem] = 0x80;
+            int loff = (rem <= 111) ? 112 : 240;
+            uint64_t bits = (uint64_t)chunk_len * 8ULL;
+            uint64_t hi = (uint64_t)chunk_len >> 61;
+            for (int k = 0; k < 8; k++) {
+                pad[i][loff + k] = (uint8_t)(hi >> (56 - 8 * k));
+                pad[i][loff + 8 + k] = (uint8_t)(bits >> (56 - 8 * k));
+            }
+        }
+        RT_S512_COMPRESS(pad[0], pad[1], pad[2], pad[3], pad[4], pad[5], pad[6], pad[7]);
+        if (rem > 111) {
+            RT_S512_COMPRESS(pad[0] + 128, pad[1] + 128, pad[2] + 128, pad[3] + 128,
+                             pad[4] + 128, pad[5] + 128, pad[6] + 128, pad[7] + 128);
+        }
+    }
+    uint64_t st[8][8];
+    __builtin_memcpy(st[0], &a, 64); __builtin_memcpy(st[1], &b, 64);
+    __builtin_memcpy(st[2], &c, 64); __builtin_memcpy(st[3], &d, 64);
+    __builtin_memcpy(st[4], &e, 64); __builtin_memcpy(st[5], &f, 64);
+    __builtin_memcpy(st[6], &g, 64); __builtin_memcpy(st[7], &h, 64);
+    int nw = is384 ? 6 : 8;
+    for (int lane = 0; lane < 8; lane++) {
+        uint8_t* o = out + lane * nw * 8;
+        for (int w = 0; w < nw; w++) {
+            uint64_t v = st[w][lane];
+            for (int k = 0; k < 8; k++) o[w * 8 + k] = (uint8_t)(v >> (56 - 8 * k));
+        }
+    }
+    return 1;
+}
+#undef RT_S512_COMPRESS
+#undef RT_S512_GROUP
+#undef RT_S512_INIT_BLOCK
+#undef RT_S512_WU
+#undef RT_S512_ROUND
+#undef RT_S512_T8
+#undef RT_S512_TGT
+
+/* 16-wide AVX-512 ML-KEM NTT experimental helper (design/hw-accel.md 3, Track C):
+   same Montgomery arithmetic and canonicalisation as nttInPlace/inverseNttInPlace,
+   with 16 i32 lanes in zmm for steps >= 16 and 8-lane ymm for step 8.  Gated on
+   HW_AVX512; returns 0 without it so crypto_pq keeps its AVX2/scalar path. */
+typedef int rt_v16i32 __attribute__((vector_size(64)));
+typedef unsigned int rt_v16u32 __attribute__((vector_size(64)));
+typedef int rt_v8i32 __attribute__((vector_size(32)));
+typedef unsigned int rt_v8u32 __attribute__((vector_size(32)));
+#define RT_NTT_TGT "avx512f,avx512vl"
+__attribute__((target(RT_NTT_TGT)))
+static inline rt_v16i32 rt_ntt16_load(const int32_t* p) { rt_v16i32 v; __builtin_memcpy(&v, p, 64); return v; }
+__attribute__((target(RT_NTT_TGT)))
+static inline void rt_ntt16_store(int32_t* p, rt_v16i32 v) { __builtin_memcpy(p, &v, 64); }
+__attribute__((target(RT_NTT_TGT)))
+static inline rt_v8i32 rt_ntt8_load(const int32_t* p) { rt_v8i32 v; __builtin_memcpy(&v, p, 32); return v; }
+__attribute__((target(RT_NTT_TGT)))
+static inline void rt_ntt8_store(int32_t* p, rt_v8i32 v) { __builtin_memcpy(p, &v, 32); }
+__attribute__((target(RT_NTT_TGT)))
+static inline rt_v16i32 rt_ntt16_splat(int32_t x) { return (rt_v16i32){x,x,x,x,x,x,x,x,x,x,x,x,x,x,x,x}; }
+__attribute__((target(RT_NTT_TGT)))
+static inline rt_v8i32 rt_ntt8_splat(int32_t x) { return (rt_v8i32){x,x,x,x,x,x,x,x}; }
+__attribute__((target(RT_NTT_TGT)))
+static inline rt_v16i32 rt_ntt16_mul(rt_v16i32 a, rt_v16i32 b) {
+    return (rt_v16i32)((rt_v16u32)a * (rt_v16u32)b);
+}
+__attribute__((target(RT_NTT_TGT)))
+static inline rt_v8i32 rt_ntt8_mul(rt_v8i32 a, rt_v8i32 b) {
+    return (rt_v8i32)((rt_v8u32)a * (rt_v8u32)b);
+}
+__attribute__((target(RT_NTT_TGT)))
+static inline rt_v16i32 rt_ntt16_mont(rt_v16i32 a, rt_v16i32 z) {
+    const rt_v16i32 qinv = rt_ntt16_splat(-3327);
+    const rt_v16i32 q = rt_ntt16_splat(3329);
+    rt_v16i32 p = rt_ntt16_mul(a, z);
+    rt_v16i32 mt = rt_ntt16_mul(p, qinv);
+    mt = (rt_v16i32)((rt_v16u32)mt << 16) >> 16;
+    return (rt_v16i32)((rt_v16u32)(p - rt_ntt16_mul(mt, q))) >> 16;
+}
+__attribute__((target(RT_NTT_TGT)))
+static inline rt_v8i32 rt_ntt8_mont(rt_v8i32 a, rt_v8i32 z) {
+    const rt_v8i32 qinv = rt_ntt8_splat(-3327);
+    const rt_v8i32 q = rt_ntt8_splat(3329);
+    rt_v8i32 p = rt_ntt8_mul(a, z);
+    rt_v8i32 mt = rt_ntt8_mul(p, qinv);
+    mt = (rt_v8i32)((rt_v8u32)mt << 16) >> 16;
+    return (rt_v8i32)((rt_v8u32)(p - rt_ntt8_mul(mt, q))) >> 16;
+}
+__attribute__((target(RT_NTT_TGT)))
+int64_t lxllib_mlkem_ntt_avx512(int32_t* f, const int32_t* zetas, int64_t inverse) {
+    if (!(rt_hw_caps & RT_HW_BIT(HW_AVX512))) return 0;
+    const int32_t Q = 3329, QINV = -3327, BARRETT = 20159, HALF = 33554432, INV128 = 512;
+    if (!inverse) {
+        int k = 1;
+        for (int step = 128; step >= 8; step >>= 1) {
+            for (int start = 0; start < 256; start += step << 1) {
+                int32_t zeta = zetas[k++];
+                if (step >= 16) {
+                    rt_v16i32 vz = rt_ntt16_splat(zeta);
+                    for (int j = 0; j < step; j += 16) {
+                        rt_v16i32 f0 = rt_ntt16_load(f + start + j);
+                        rt_v16i32 f1 = rt_ntt16_load(f + start + j + step);
+                        rt_v16i32 t = rt_ntt16_mont(f1, vz);
+                        rt_ntt16_store(f + start + j, (rt_v16i32)((rt_v16u32)f0 + (rt_v16u32)t));
+                        rt_ntt16_store(f + start + j + step, (rt_v16i32)((rt_v16u32)f0 - (rt_v16u32)t));
+                    }
+                } else {
+                    rt_v8i32 vz = rt_ntt8_splat(zeta);
+                    rt_v8i32 f0 = rt_ntt8_load(f + start);
+                    rt_v8i32 f1 = rt_ntt8_load(f + start + step);
+                    rt_v8i32 t = rt_ntt8_mont(f1, vz);
+                    rt_ntt8_store(f + start, (rt_v8i32)((rt_v8u32)f0 + (rt_v8u32)t));
+                    rt_ntt8_store(f + start + step, (rt_v8i32)((rt_v8u32)f0 - (rt_v8u32)t));
+                }
+            }
+        }
+        for (int step = 4; step >= 2; step >>= 1) {
+            for (int start = 0; start < 256; start += step << 1) {
+                int32_t zeta = zetas[k++];
+                for (int j = 0; j < step; j++) {
+                    int i0 = start + j, i1 = i0 + step;
+                    uint32_t a = (uint32_t)f[i1] * (uint32_t)zeta;
+                    uint32_t aq = a * (uint32_t)QINV;
+                    int32_t mt = (int32_t)(int16_t)(uint16_t)aq;
+                    int32_t t = ((int32_t)(a - (uint32_t)mt * (uint32_t)Q)) >> 16;
+                    int32_t u = f[i0];
+                    f[i0] = (int32_t)((uint32_t)u + (uint32_t)t);
+                    f[i1] = (int32_t)((uint32_t)u - (uint32_t)t);
+                }
+            }
+        }
+        const rt_v16i32 vB = rt_ntt16_splat(BARRETT);
+        const rt_v16i32 vHalf = rt_ntt16_splat(HALF);
+        const rt_v16i32 vQ = rt_ntt16_splat(Q);
+        for (int i = 0; i < 256; i += 16) {
+            rt_v16i32 x = rt_ntt16_load(f + i);
+            rt_v16i32 q = (rt_v16i32)((rt_v16u32)(rt_ntt16_mul(x, vB) + vHalf)) >> 26;
+            rt_v16i32 r = (rt_v16i32)((rt_v16u32)x - (rt_v16u32)rt_ntt16_mul(q, vQ));
+            r = (rt_v16i32)((rt_v16u32)r + ((rt_v16u32)(r >> 31) & (rt_v16u32)vQ));
+            rt_v16i32 s = (rt_v16i32)((rt_v16u32)r - (rt_v16u32)vQ);
+            rt_v16i32 o = (rt_v16i32)((rt_v16u32)s + ((rt_v16u32)(s >> 31) & (rt_v16u32)vQ));
+            rt_ntt16_store(f + i, o);
+        }
+        return 1;
+    }
+    int k = 127;
+    for (int step = 2; step <= 4; step <<= 1) {
+        for (int start = 0; start < 256; start += step << 1) {
+            int32_t zeta = zetas[k--];
+            for (int j = 0; j < step; j++) {
+                int i0 = start + j, i1 = i0 + step;
+                int32_t u = f[i0], v = f[i1];
+                f[i0] = (int32_t)((uint32_t)u + (uint32_t)v);
+                uint32_t a = (uint32_t)((uint32_t)v - (uint32_t)u) * (uint32_t)zeta;
+                uint32_t aq = a * (uint32_t)QINV;
+                int32_t mt = (int32_t)(int16_t)(uint16_t)aq;
+                f[i1] = ((int32_t)(a - (uint32_t)mt * (uint32_t)Q)) >> 16;
+            }
+        }
+    }
+    for (int step = 8; step <= 128; step <<= 1) {
+        for (int start = 0; start < 256; start += step << 1) {
+            int32_t zeta = zetas[k--];
+            if (step >= 16) {
+                rt_v16i32 vz = rt_ntt16_splat(zeta);
+                for (int j = 0; j < step; j += 16) {
+                    rt_v16i32 u = rt_ntt16_load(f + start + j);
+                    rt_v16i32 v = rt_ntt16_load(f + start + j + step);
+                    rt_ntt16_store(f + start + j, (rt_v16i32)((rt_v16u32)u + (rt_v16u32)v));
+                    rt_ntt16_store(f + start + j + step, rt_ntt16_mont((rt_v16i32)((rt_v16u32)v - (rt_v16u32)u), vz));
+                }
+            } else {
+                rt_v8i32 vz = rt_ntt8_splat(zeta);
+                rt_v8i32 u = rt_ntt8_load(f + start);
+                rt_v8i32 v = rt_ntt8_load(f + start + step);
+                rt_ntt8_store(f + start, (rt_v8i32)((rt_v8u32)u + (rt_v8u32)v));
+                rt_ntt8_store(f + start + step, rt_ntt8_mont((rt_v8i32)((rt_v8u32)v - (rt_v8u32)u), vz));
+            }
+        }
+        if (step == 16) {
+            const rt_v16i32 vB = rt_ntt16_splat(BARRETT);
+            const rt_v16i32 vHalf = rt_ntt16_splat(HALF);
+            const rt_v16i32 vQ = rt_ntt16_splat(Q);
+            for (int i = 0; i < 256; i += 16) {
+                rt_v16i32 x = rt_ntt16_load(f + i);
+                rt_v16i32 q = (rt_v16i32)((rt_v16u32)(rt_ntt16_mul(x, vB) + vHalf)) >> 26;
+                rt_ntt16_store(f + i, (rt_v16i32)((rt_v16u32)x - (rt_v16u32)rt_ntt16_mul(q, vQ)));
+            }
+        }
+    }
+    const rt_v16i32 vInv = rt_ntt16_splat(INV128);
+    const rt_v16i32 vQinv = rt_ntt16_splat(QINV);
+    const rt_v16i32 vQ = rt_ntt16_splat(Q);
+    for (int i = 0; i < 256; i += 16) {
+        rt_v16i32 a = rt_ntt16_mul(rt_ntt16_load(f + i), vInv);
+        rt_v16i32 mt = (rt_v16i32)((rt_v16u32)rt_ntt16_mul(a, vQinv) << 16) >> 16;
+        rt_v16i32 r = (rt_v16i32)((rt_v16u32)(a - rt_ntt16_mul(mt, vQ))) >> 16;
+        r = (rt_v16i32)((rt_v16u32)r + ((rt_v16u32)(r >> 31) & (rt_v16u32)vQ));
+        rt_v16i32 s = (rt_v16i32)((rt_v16u32)r - (rt_v16u32)vQ);
+        rt_v16i32 o = (rt_v16i32)((rt_v16u32)s + ((rt_v16u32)(s >> 31) & (rt_v16u32)vQ));
+        rt_ntt16_store(f + i, o);
+    }
+    return 1;
+}
+#undef RT_NTT_TGT
+
 static inline int rt_has_aesni(void) { return (rt_hw_caps & RT_HW_BIT(HW_AESNI)) != 0; }
 
 int64_t lxllib_has_aesni(void) {
@@ -1952,10 +2354,237 @@ static inline rt_v2di rt_ghash_mul(rt_v2di x, rt_v2di h) {
     return rt_ghash_reduce(hi, lo);
 }
 
+/* VAES/VPCLMULQDQ bulk AES-GCM helpers (design/hw-accel.md 3, Track C).  Gated on
+   HW_VAES512, which already requires HW_AVX512: 16 AES blocks per loop iteration in
+   four zmm registers for CTR, and eight blocks per reduction for GHASH.  The bytes
+   are identical to the AES-NI/PCLMUL paths; small inputs keep the AES-NI path. */
+typedef long long rt_v8di __attribute__((vector_size(64)));
+typedef int rt_v16si __attribute__((vector_size(64)));
+
+#define RT_VAES_TGT "avx512f,avx512bw,avx512vl,vaes,vpclmulqdq,aes,pclmul,ssse3,sse4.1"
+__attribute__((target(RT_VAES_TGT)))
+static inline rt_v8u64 rt_vaes_loadu512(const void* p) { rt_v8u64 v; __builtin_memcpy(&v, p, 64); return v; }
+__attribute__((target(RT_VAES_TGT)))
+static inline void rt_vaes_storeu512(void* p, rt_v8u64 v) { __builtin_memcpy(p, &v, 64); }
+__attribute__((target(RT_VAES_TGT)))
+static inline rt_v16si rt_vaes_bcast128(const uint8_t* p) {
+    rt_v4si k = rt_loadu128(p);
+    return (rt_v16si){k[0], k[1], k[2], k[3], k[0], k[1], k[2], k[3],
+                      k[0], k[1], k[2], k[3], k[0], k[1], k[2], k[3]};
+}
+__attribute__((target(RT_VAES_TGT)))
+static inline rt_v16si rt_vaes_ctr_bcast(rt_v4si c) {
+    return (rt_v16si){c[0], c[1], c[2], c[3], c[0], c[1], c[2], c[3],
+                      c[0], c[1], c[2], c[3], c[0], c[1], c[2], c[3]};
+}
+__attribute__((target(RT_VAES_TGT)))
+static inline rt_v16si rt_vaes_cswap(rt_v16si c) {
+    const rt_v64u8 m = {
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 15, 14, 13, 12,
+        16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 31, 30, 29, 28,
+        32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 47, 46, 45, 44,
+        48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 63, 62, 61, 60
+    };
+    return (rt_v16si)__builtin_shuffle((rt_v64u8)c, m);
+}
+__attribute__((target(RT_VAES_TGT)))
+static inline rt_v16si rt_vaes_enc(rt_v16si a, rt_v16si b) {
+    return (rt_v16si)__builtin_ia32_vaesenc_v64qi((rt_v64qi)a, (rt_v64qi)b);
+}
+__attribute__((target(RT_VAES_TGT)))
+static inline rt_v16si rt_vaes_enclast(rt_v16si a, rt_v16si b) {
+    return (rt_v16si)__builtin_ia32_vaesenclast_v64qi((rt_v64qi)a, (rt_v64qi)b);
+}
+__attribute__((target(RT_VAES_TGT)))
+static int64_t rt_aes_ctr_vaes(const uint8_t* rk, int64_t rounds, rt_v4si* ctr_p,
+                               const uint8_t* src, uint8_t* dst, int64_t len) {
+    if (len < 256) return 0;
+    rt_v4si c4 = *ctr_p;
+    rt_v16si base = rt_vaes_ctr_bcast(c4);
+    const rt_v16si lane_inc = {0,0,0,0, 0,0,0,1, 0,0,0,2, 0,0,0,3};
+    const rt_v16si inc4 = {0,0,0,4, 0,0,0,4, 0,0,0,4, 0,0,0,4};
+    const rt_v16si inc8 = {0,0,0,8, 0,0,0,8, 0,0,0,8, 0,0,0,8};
+    const rt_v16si inc12 = {0,0,0,12, 0,0,0,12, 0,0,0,12, 0,0,0,12};
+    const rt_v16si inc16 = {0,0,0,16, 0,0,0,16, 0,0,0,16, 0,0,0,16};
+    base = base + lane_inc;
+    rt_v16si k0 = rt_vaes_bcast128(rk);
+    rt_v16si kl = rt_vaes_bcast128(rk + rounds * 16);
+    int64_t off = 0;
+    while (off + 256 <= len) {
+        rt_v16si x0 = rt_vaes_cswap(base);
+        rt_v16si x1 = rt_vaes_cswap(base + inc4);
+        rt_v16si x2 = rt_vaes_cswap(base + inc8);
+        rt_v16si x3 = rt_vaes_cswap(base + inc12);
+        x0 ^= k0; x1 ^= k0; x2 ^= k0; x3 ^= k0;
+        base = base + inc16;
+        for (int64_t r = 1; r < rounds; r++) {
+            rt_v16si k = rt_vaes_bcast128(rk + r * 16);
+            x0 = rt_vaes_enc(x0, k);
+            x1 = rt_vaes_enc(x1, k);
+            x2 = rt_vaes_enc(x2, k);
+            x3 = rt_vaes_enc(x3, k);
+        }
+        x0 = rt_vaes_enclast(x0, kl);
+        x1 = rt_vaes_enclast(x1, kl);
+        x2 = rt_vaes_enclast(x2, kl);
+        x3 = rt_vaes_enclast(x3, kl);
+        rt_v8u64 p0 = rt_vaes_loadu512(src + off);
+        rt_v8u64 p1 = rt_vaes_loadu512(src + off + 64);
+        rt_v8u64 p2 = rt_vaes_loadu512(src + off + 128);
+        rt_v8u64 p3 = rt_vaes_loadu512(src + off + 192);
+        rt_vaes_storeu512(dst + off,       (rt_v8u64)(p0 ^ (rt_v8u64)x0));
+        rt_vaes_storeu512(dst + off + 64,  (rt_v8u64)(p1 ^ (rt_v8u64)x1));
+        rt_vaes_storeu512(dst + off + 128, (rt_v8u64)(p2 ^ (rt_v8u64)x2));
+        rt_vaes_storeu512(dst + off + 192, (rt_v8u64)(p3 ^ (rt_v8u64)x3));
+        off += 256;
+    }
+    if (off > 0) {
+        rt_v4si nc = c4;
+        nc[3] = (int)((uint32_t)c4[3] + (uint32_t)(off / 16));
+        *ctr_p = nc;
+    }
+    return off;
+}
+
+__attribute__((target(RT_VAES_TGT)))
+static inline rt_v8u64 rt_ghash_pshufb512(rt_v8u64 v) {
+    const rt_v64u8 m = {
+        15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0,
+        31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16,
+        47, 46, 45, 44, 43, 42, 41, 40, 39, 38, 37, 36, 35, 34, 33, 32,
+        63, 62, 61, 60, 59, 58, 57, 56, 55, 54, 53, 52, 51, 50, 49, 48
+    };
+    return (rt_v8u64)__builtin_shuffle((rt_v64u8)v, m);
+}
+__attribute__((target(RT_VAES_TGT)))
+static inline rt_v8u64 rt_ghash_swap64(rt_v8u64 v) {
+    const rt_v8u64 idx = {1, 0, 3, 2, 5, 4, 7, 6};
+    return __builtin_shuffle(v, idx);
+}
+__attribute__((target(RT_VAES_TGT)))
+static inline rt_v8u64 rt_ghash_vpclmul(rt_v8u64 a, rt_v8u64 b, int imm) {
+    return (rt_v8u64)__builtin_ia32_vpclmulqdq_v8di((rt_v8di)a, (rt_v8di)b, imm);
+}
+__attribute__((target(RT_VAES_TGT)))
+static inline rt_v8u64 rt_ghash_hsum4(rt_v8u64 v) {
+    const rt_v8u64 s2 = {4, 5, 6, 7, 0, 1, 2, 3};
+    const rt_v8u64 s1 = {2, 3, 0, 1, 6, 7, 4, 5};
+    v ^= __builtin_shuffle(v, s2);
+    v ^= __builtin_shuffle(v, s1);
+    return v;
+}
+__attribute__((target(RT_VAES_TGT)))
+static inline rt_v2di rt_ghash_low128(rt_v8u64 v) {
+    rt_v2di r;
+    __builtin_memcpy(&r, &v, 16);
+    return r;
+}
+__attribute__((target(RT_VAES_TGT)))
+static rt_v2di rt_ghash_update_vp(rt_v2di y, const uint8_t* htab, const uint8_t* data,
+                                  int64_t len, int64_t* off_out) {
+    int64_t off = 0;
+    const rt_v8u64 rev = {6, 7, 4, 5, 2, 3, 0, 1};
+    const rt_v8u64 lane0mask = {~0ULL, ~0ULL, 0, 0, 0, 0, 0, 0};
+    rt_v8u64 ha = __builtin_shuffle(rt_vaes_loadu512(htab + 4 * 16), rev);  /* H^8..H^5 */
+    rt_v8u64 hb = __builtin_shuffle(rt_vaes_loadu512(htab), rev);          /* H^4..H^1 */
+    rt_v8u64 haz = rt_ghash_swap64(ha) ^ ha;
+    rt_v8u64 hbz = rt_ghash_swap64(hb) ^ hb;
+    while (off + 128 <= len) {
+        rt_v8u64 da = rt_ghash_pshufb512(rt_vaes_loadu512(data + off));
+        rt_v8u64 db = rt_ghash_pshufb512(rt_vaes_loadu512(data + off + 64));
+        uint64_t ylo = (uint64_t)y[0], yhi = (uint64_t)y[1];
+        rt_v8u64 yb = {ylo, yhi, ylo, yhi, ylo, yhi, ylo, yhi};
+        da ^= (yb & lane0mask);
+        rt_v8u64 lo = rt_ghash_vpclmul(da, ha, 0x00) ^ rt_ghash_vpclmul(db, hb, 0x00);
+        rt_v8u64 hi = rt_ghash_vpclmul(da, ha, 0x11) ^ rt_ghash_vpclmul(db, hb, 0x11);
+        rt_v8u64 daz = rt_ghash_swap64(da) ^ da;
+        rt_v8u64 dbz = rt_ghash_swap64(db) ^ db;
+        rt_v8u64 mid = rt_ghash_vpclmul(daz, haz, 0x00) ^ rt_ghash_vpclmul(dbz, hbz, 0x00);
+        lo = rt_ghash_hsum4(lo);
+        hi = rt_ghash_hsum4(hi);
+        mid = rt_ghash_hsum4(mid);
+        rt_v2di lo2 = rt_ghash_low128(lo);
+        rt_v2di hi2 = rt_ghash_low128(hi);
+        rt_v2di mid2 = rt_ghash_low128(mid);
+        mid2 ^= lo2 ^ hi2;
+        lo2 ^= __builtin_ia32_pslldqi128(mid2, 64);
+        hi2 ^= __builtin_ia32_psrldqi128(mid2, 64);
+        y = rt_ghash_reduce(hi2, lo2);
+        off += 128;
+    }
+    *off_out = off;
+    return y;
+}
+#undef RT_VAES_TGT
+
+/* 4-way AVX-512 (AVX512VL, 256-bit ymm with 32 vector registers) Keccak-f[1600]:
+   states is 4 contiguous 25-word states; each round runs four independent sponge
+   states in lockstep.  Gated on HW_AVX512; returns 0 without it so the caller runs
+   the scalar keccakF1600 and gets the same bytes. */
+typedef unsigned long long rt_v4u64 __attribute__((vector_size(32)));
+#define RT_KECCAK_TGT "avx512f,avx512vl"
+__attribute__((target(RT_KECCAK_TGT)))
+static inline rt_v4u64 rt_keccak_rotl(rt_v4u64 x, int n) {
+    return n ? (x << n) | (x >> (64 - n)) : x;
+}
+__attribute__((target(RT_KECCAK_TGT)))
+int64_t lxllib_keccak_f1600_x4(uint64_t* states) {
+    if (!(rt_hw_caps & RT_HW_BIT(HW_AVX512))) return 0;
+    static const uint64_t rc[24] = {
+        0x0000000000000001ULL, 0x0000000000008082ULL, 0x800000000000808aULL, 0x8000000080008000ULL,
+        0x000000000000808bULL, 0x0000000080000001ULL, 0x8000000080008081ULL, 0x8000000000008009ULL,
+        0x000000000000008aULL, 0x0000000000000088ULL, 0x0000000080008009ULL, 0x000000008000000aULL,
+        0x000000008000808bULL, 0x800000000000008bULL, 0x8000000000008089ULL, 0x8000000000008003ULL,
+        0x8000000000008002ULL, 0x8000000000000080ULL, 0x000000000000800aULL, 0x800000008000000aULL,
+        0x8000000080008081ULL, 0x8000000000008080ULL, 0x0000000080000001ULL, 0x8000000080008008ULL
+    };
+    rt_v4u64 a[25];
+    for (int i = 0; i < 25; i++)
+        a[i] = (rt_v4u64){states[i], states[25 + i], states[50 + i], states[75 + i]};
+    for (int r = 0; r < 24; r++) {
+        rt_v4u64 c0 = a[0] ^ a[5] ^ a[10] ^ a[15] ^ a[20];
+        rt_v4u64 c1 = a[1] ^ a[6] ^ a[11] ^ a[16] ^ a[21];
+        rt_v4u64 c2 = a[2] ^ a[7] ^ a[12] ^ a[17] ^ a[22];
+        rt_v4u64 c3 = a[3] ^ a[8] ^ a[13] ^ a[18] ^ a[23];
+        rt_v4u64 c4 = a[4] ^ a[9] ^ a[14] ^ a[19] ^ a[24];
+        rt_v4u64 d[5];
+        d[0] = c4 ^ rt_keccak_rotl(c1, 1);
+        d[1] = c0 ^ rt_keccak_rotl(c2, 1);
+        d[2] = c1 ^ rt_keccak_rotl(c3, 1);
+        d[3] = c2 ^ rt_keccak_rotl(c4, 1);
+        d[4] = c3 ^ rt_keccak_rotl(c0, 1);
+        rt_v4u64 b[25];
+#define RT_KECCAK_PI(x, y, rr) b[(y) + 5 * ((2 * (x) + 3 * (y)) % 5)] = \
+        rt_keccak_rotl(a[(x) + 5 * (y)] ^ d[(x)], (rr))
+        RT_KECCAK_PI(0,0,0);  RT_KECCAK_PI(1,0,1);  RT_KECCAK_PI(2,0,62); RT_KECCAK_PI(3,0,28); RT_KECCAK_PI(4,0,27);
+        RT_KECCAK_PI(0,1,36); RT_KECCAK_PI(1,1,44); RT_KECCAK_PI(2,1,6);  RT_KECCAK_PI(3,1,55); RT_KECCAK_PI(4,1,20);
+        RT_KECCAK_PI(0,2,3);  RT_KECCAK_PI(1,2,10); RT_KECCAK_PI(2,2,43); RT_KECCAK_PI(3,2,25); RT_KECCAK_PI(4,2,39);
+        RT_KECCAK_PI(0,3,41); RT_KECCAK_PI(1,3,45); RT_KECCAK_PI(2,3,15); RT_KECCAK_PI(3,3,21); RT_KECCAK_PI(4,3,8);
+        RT_KECCAK_PI(0,4,18); RT_KECCAK_PI(1,4,2);  RT_KECCAK_PI(2,4,61); RT_KECCAK_PI(3,4,56); RT_KECCAK_PI(4,4,14);
+#undef RT_KECCAK_PI
+#define RT_KECCAK_CH(x, y) a[(x) + 5 * (y)] = b[(x) + 5 * (y)] ^ \
+        ((~b[((x) + 1) % 5 + 5 * (y)]) & b[((x) + 2) % 5 + 5 * (y)])
+        RT_KECCAK_CH(0,0); RT_KECCAK_CH(1,0); RT_KECCAK_CH(2,0); RT_KECCAK_CH(3,0); RT_KECCAK_CH(4,0);
+        RT_KECCAK_CH(0,1); RT_KECCAK_CH(1,1); RT_KECCAK_CH(2,1); RT_KECCAK_CH(3,1); RT_KECCAK_CH(4,1);
+        RT_KECCAK_CH(0,2); RT_KECCAK_CH(1,2); RT_KECCAK_CH(2,2); RT_KECCAK_CH(3,2); RT_KECCAK_CH(4,2);
+        RT_KECCAK_CH(0,3); RT_KECCAK_CH(1,3); RT_KECCAK_CH(2,3); RT_KECCAK_CH(3,3); RT_KECCAK_CH(4,3);
+        RT_KECCAK_CH(0,4); RT_KECCAK_CH(1,4); RT_KECCAK_CH(2,4); RT_KECCAK_CH(3,4); RT_KECCAK_CH(4,4);
+#undef RT_KECCAK_CH
+        a[0] ^= (rt_v4u64){rc[r], rc[r], rc[r], rc[r]};
+    }
+    for (int l = 0; l < 4; l++)
+        for (int i = 0; i < 25; i++)
+            states[l * 25 + i] = a[i][l];
+    return 1;
+}
+#undef RT_KECCAK_TGT
+
 __attribute__((target("aes,pclmul,ssse3,sse4.1")))
 static rt_v2di rt_ghash_update(rt_v2di y, const uint8_t* htab, const uint8_t* data, int64_t len) {
     const rt_v16qi bswap = {15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0};
     int64_t off = 0;
+    if (len >= 256 && (rt_hw_caps & RT_HW_BIT(HW_VAES512)))
+        y = rt_ghash_update_vp(y, htab, data, len, &off);
     if (len >= 128) {
         rt_v2di h[8];
         for (int i = 0; i < 8; i++) h[i] = (rt_v2di)rt_loadu128(htab + i * 16);
@@ -2036,6 +2665,8 @@ static void rt_aes_ctr_crypt(const uint8_t* rk, int64_t rounds, rt_v4si ctr_le,
     const rt_v4si three = {0, 0, 0, 3};
     const rt_v4si four = {0, 0, 0, 4};
     int64_t off = 0;
+    if (len >= 256 && (rt_hw_caps & RT_HW_BIT(HW_VAES512)))
+        off = rt_aes_ctr_vaes(rk, rounds, &ctr_le, src, dst, len);
     if (len >= 64) {
         rt_v2di k0 = (rt_v2di)rt_loadu128(rk);
         rt_v2di kl = (rt_v2di)rt_loadu128(rk + rounds * 16);

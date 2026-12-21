@@ -2212,6 +2212,21 @@ int64_t lxllib_sha1_blocks(uint32_t* state, const uint8_t* data, int64_t nblocks
     return 1;
 }
 
+/* AVX-512 SHA-512 multibuffer and 4-way Keccak helpers are native-Linux only;
+   returning 0 leaves the libraries on their scalar paths with identical bytes. */
+int64_t lxllib_sha512_chunks8(const uint8_t* data, int64_t chunk_len, int64_t is384, uint8_t* out) {
+    (void)data; (void)chunk_len; (void)is384; (void)out;
+    return 0;
+}
+int64_t lxllib_mlkem_ntt_avx512(int32_t* f, const int32_t* zetas, int64_t inverse) {
+    (void)f; (void)zetas; (void)inverse;
+    return 0;
+}
+int64_t lxllib_keccak_f1600_x4(uint64_t* states) {
+    (void)states;
+    return 0;
+}
+
 static inline int rt_has_aesni(void) { return (rt_hw_caps & RT_HW_BIT(HW_AESNI)) != 0; }
 
 int64_t lxllib_has_aesni(void) {
