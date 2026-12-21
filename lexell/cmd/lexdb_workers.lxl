@@ -1,0 +1,136 @@
+// The process's only compute pool. Cell 0 takes the entire endpoint array
+// out of Shared before parking. Contenders wait on task promises, never on
+// the SPSC rings themselves. No Shared.with spans a send, receive or join.
+import "cell"
+import "os"
+import "strings"
+import "task"
+import "./lexdb_base"
+import "./lexdb_worker_ops"
+
+type Job = lexdb_worker_ops.Job
+type Reply = lexdb_worker_ops.Reply
+type Worker = record { tx: cell.Tx[Job]; rx: cell.Rx[Reply]; h: cell.Handle[int] }
+type Pool = record { idle: Option[[]Worker]; waiting: []task.Promise[Unit] }
+var POOL: once task.Shared[Pool]
+var LIMIT: once int
+
+extern "c" fn sched_getaffinity(pid: i32, size: int, mask: mut &[byte]): i32
+
+fn limit(): int {
+    var mask = array(1024, byte(0))
+    if sched_getaffinity(i32(0), 1024, mut &mask) != 0 { return 0 }
+    var cpus = 0
+    for b in &mask {
+        var bits = int(b)
+        while bits != 0 { cpus += 1; bits = bits & (bits - 1) }
+    }
+    let requested = strings.parseInt(&os.envOr("LXL_WORKERS", "")).unwrapOr(31)
+    if requested <= 1 { return 0 }
+    return max(0, min(cpus - 1, min(31, requested)))
+}
+
+pub fn width(n: int): int {
+    if !LIMIT.isSet() { LIMIT.set(limit()) }
+    return min(n, LIMIT.get())
+}
+
+fn acquire(): Result[[]Worker, lexdb_base.DbErr] {
+    if !POOL.isSet() { POOL.set(task.shared(Pool{idle: Some([]), waiting: []})) }
+    while true {
+        var idle: Option[[]Worker] = None
+        var wait: Option[task.Future[Unit]] = None
+        POOL.get().with(fn(p: mut &Pool) {
+            idle = replace(mut &p.idle, None)
+            if idle.isNone() {
+                let task.Handoff{promise: pr, future: fu} = task.promise[Unit]()
+                append(mut &p.waiting, pr)
+                wait = Some(fu)
+            }
+        })
+        if idle.isSome() { return Ok(idle.unwrap()) }
+        if wait.unwrap().wait().isErr() { return Err(lexdb_base.err(lexdb_base.S_INTERNAL, "worker wait cancelled")) }
+    }
+    return Ok([])
+}
+
+fn release(var ws: []Worker) {
+    var wake: []task.Promise[Unit] = []
+    POOL.get().with(fn(p: mut &Pool) {
+        p.idle = Some(replace(mut &ws, []))
+        wake = replace(mut &p.waiting, [])
+    })
+    while len(wake) > 0 { pop(mut &wake).complete(Unit{}) }
+}
+
+// One outstanding request and one reply slot per worker. Even on cancellation
+// a worker can finish sending, then see Stop. Never reuse a partial batch.
+fn stop(var ws: []Worker) {
+    while len(ws) > 0 {
+        var w = pop(mut &ws)
+        let sent = w.tx.trySend(Job.Stop)
+        if sent.isErr() { continue } // dropping the handle cancels and waits
+        match w.h.join() {
+            Ok(_) {}
+            Err(e) { eprintln("lexdb worker: " + e.toStr()) }
+        }
+    }
+}
+
+// One reference per open real store (not per shared handle) and one per
+// running checkpointer: it may still have a final cut after Store.close.
+// If main exits without closing a store, dropping POOL closes the endpoints
+// and the handles cancel and wait for their Cells.
+var users: int = 0
+
+pub fn retain() { users += 1 }
+
+pub fn retire() {
+    users -= 1
+    if users > 0 { return }
+    if !POOL.isSet() { return }
+    match acquire() {
+        Ok(arr) {
+            stop(arr)
+            release([])
+        }
+        Err(_) {}
+    }
+}
+
+fn dispatch(ws: mut &[]Worker, jobs: mut &[]Job): Result[[]Reply, lexdb_base.DbErr] {
+    while len(ws) < len(jobs) {
+        let cell.Pipe{tx: tx, rx: input} = cell.channel[Job](1)
+        let cell.Pipe{tx: output, rx: rx} = cell.channel[Reply](1)
+        let ports = cell.Ports[Job, Reply]{rx: input, tx: output}
+        match cell.spawn(lexdb_worker_ops.serve, ports) {
+            Ok(h) { append(ws, Worker{tx: tx, rx: rx, h: h}) }
+            Err(e) { return Err(lexdb_base.err(lexdb_base.S_INTERNAL, &e.toStr())) }
+        }
+    }
+    for i in 0..len(jobs) {
+        if ws[i].tx.send(replace(mut &jobs[i], Job.Stop)).isErr() {
+            return Err(lexdb_base.err(lexdb_base.S_INTERNAL, "worker send failed"))
+        }
+    }
+    var out: []Reply = withCapacity(len(jobs))
+    for i in 0..len(jobs) {
+        match ws[i].rx.recv() {
+            Ok(r) { append(mut &out, r) }
+            Err(e) { return Err(lexdb_base.err(lexdb_base.S_INTERNAL, &e.toStr())) }
+        }
+    }
+    return Ok(out)
+}
+
+pub fn run(var jobs: []Job): Result[[]Reply, lexdb_base.DbErr] {
+    var ws = try acquire()
+    let res = dispatch(mut &ws, mut &jobs)
+    if res.isErr() {
+        stop(ws)
+        release([])
+    } else {
+        release(ws)
+    }
+    return res
+}

@@ -1,0 +1,150 @@
+// Compute only: no store handles, registry, counters or nested fan-out.
+// Each request owns one ordered span. Extend Job/Reply here for query work;
+// the rings and their sole Cell-0 owner live in lexdb_workers.
+import "cell"
+import "./lexdb_base"
+import "./lexdb_cols"
+import "./lexdb_page"
+import "./lexdb_rows"
+import "./lexdb_zip"
+
+pub type Dir = record { pub cols: str; pub cnt: int }
+pub type Page = record { pub raw: str; pub number: int; pub pt: int }
+// The row/column body is the wire representation of a leaf: no rc values.
+pub type Leaf = record { pub body: str; pub cnt: int; pub size: int; pub spec: int }
+pub type Encoded = record { pub body: str; pub kind: int; pub conv: bool; pub pack: bool; pub zb: str; pub retry: str; pub overflow: bool }
+
+pub type Job = closed {
+    Stop
+    Dirs([]Dir)
+    Decode { pages: []Page; ds: []lexdb_zip.Dictionary }
+    Encode { leaves: []Leaf; specs: []lexdb_rows.Spec; colsOn: bool; check: bool; ds: []lexdb_zip.Dictionary }
+}
+
+pub type Reply = closed {
+    Dirs([][]int)
+    Pages([]lexdb_page.DecodedPage)
+    Error(lexdb_base.DbErr)
+    Leaves([]Encoded)
+}
+
+fn decode(pages: &[]Page, ds: &[]lexdb_zip.Dictionary, c: mut &lexdb_zip.Codec): Reply {
+    var out: []lexdb_page.DecodedPage = withCapacity(len(pages))
+    for p in pages {
+        var d = match lexdb_page.decodeChecked(p.raw.bytes(), p.number, p.pt) {
+            Ok(x) { x }
+            Err(e) { return Reply.Error(e) }
+        }
+        if len(d.zraw) > 0 {
+            var frame: []byte = []
+            let n = lexdb_page.appendZipFrame(&d, mut &frame)
+            let pay = if n > 0 { c.inflate(ds, &frame, n) } else { None }
+            match pay {
+                Some(b) {
+                    match lexdb_page.decodeUnzipped(&d, &b, 0, p.number) {
+                        Ok(x) { d = x }
+                        Err(e) { return Reply.Error(e) }
+                    }
+                }
+                None { return Reply.Error(lexdb_base.corrupt(&($"page {p.number}: a compressed leaf's frame (or its dictionary is not known)"))) }
+            }
+        }
+        append(mut &out, d)
+    }
+    return Reply.Pages(out)
+}
+
+pub type LeafCol = record { pub body: str; pub kind: int; pub conv: bool; pub wantPack: bool; pub needZip: bool; pub kl: int; pub pay: []byte; pub zdict: int }
+
+// Shared by the inline fallback and the fused worker loop.
+pub fn encodeLeafCol(n: &lexdb_page.Node, spec: int, specs: &[]lexdb_rows.Spec, colsOn: bool, check: bool): LeafCol {
+    if spec >= 0 {
+        if colsOn {
+            if n.isCols() {
+                let b = n.colBodyBytes()
+                // a compressed table's leaf over a page of columns (read from a T_ZLEAF page, 9.152)
+                if lexdb_page.colPageBytes(&b, n.count()) > lexdb_page.PAGE {
+                    var kl = 0
+                    let pay = lexdb_rows.colPayload(&b, n.count(), mut &kl)
+                    if len(pay) > lexdb_rows.ZMAX {
+                        return LeafCol{body: "", kind: 2, conv: false, wantPack: false, needZip: false, kl: 0, pay: [], zdict: 0}
+                    }
+                    return LeafCol{body: b, kind: 1, conv: false, wantPack: false, needZip: true, kl: kl, pay: pay, zdict: specs[spec].zdict}
+                }
+                return LeafCol{body: b, kind: 1, conv: false, wantPack: false, needZip: false, kl: 0, pay: [], zdict: 0}
+            }
+            var conv = false
+            var needZip = false
+            var kl = 0
+            var pay: []byte = []
+            match lexdb_page.colBodyRangeNoZip(n, 0, n.count(), &specs[spec], check, mut &conv, mut &needZip, mut &kl, mut &pay) {
+                Some(b) {
+                    return LeafCol{body: b, kind: 1, conv: conv, wantPack: true, needZip: needZip, kl: kl, pay: pay, zdict: specs[spec].zdict}
+                }
+                None {}
+            }
+        }
+        if n.size > lexdb_page.NODE_ROOM && !n.isCols() && n.count() > 0 {
+            return LeafCol{body: "", kind: 2, conv: false, wantPack: false, needZip: false, kl: 0, pay: [], zdict: 0}
+        }
+    }
+    let b = lexdb_page.leafNodeBody(n)
+    return LeafCol{body: b, kind: 0, conv: false, wantPack: !n.lazy, needZip: false, kl: 0, pay: [], zdict: 0}
+}
+
+pub fn invalid(x: &LeafCol, cnt: int): str {
+    if x.needZip {
+        let cl = len(x.pay) - x.kl
+        if !lexdb_page.colPartsOkSlice(&x.pay, 0, cnt, x.kl, cl) {
+            return lexdb_page.colPartsErr(&x.pay, 0, cnt, x.kl, cl)
+        }
+    }
+    return ""
+}
+
+fn encode(leaves: &[]Leaf, specs: &[]lexdb_rows.Spec, colsOn: bool, check: bool,
+          ds: &[]lexdb_zip.Dictionary, c: mut &lexdb_zip.Codec): Reply {
+    var out: []Encoded = withCapacity(len(leaves))
+    for l in leaves {
+        var n = lexdb_page.packedLeaf(&l.body, l.cnt)
+        n.size = l.size
+        var x = encodeLeafCol(&n, l.spec, specs, colsOn, check)
+        let retry = invalid(&x, l.cnt)
+        var zb = ""
+        var overflow = false
+        if x.needZip && len(retry) == 0 {
+            match c.compress(ds, x.zdict, &x.pay, lexdb_rows.ZROOM) {
+                Some(fr) { zb = lexdb_rows.wrapZipBody(x.kl, len(x.pay) - x.kl, &fr) }
+                None { overflow = true }
+            }
+        }
+        append(mut &out, Encoded{body: replace(mut &x.body, ""), kind: x.kind, conv: x.conv, pack: x.wantPack, zb: zb, retry: retry, overflow: overflow})
+    }
+    return Reply.Leaves(out)
+}
+
+pub fn serve(var ports: cell.Ports[Job, Reply]): int {
+    var c = lexdb_zip.codec()
+    while true {
+        let job = match ports.rx.recv() {
+            Ok(j) { j }
+            Err(_) { return 0 }
+        }
+        var reply = Reply.Dirs([])
+        match job {
+            Job.Stop { return 0 }
+            Job.Decode(pages, ds) { reply = decode(&pages, &ds, mut &c) }
+            Job.Encode(ls, specs, colsOn, check, ds) { reply = encode(&ls, &specs, colsOn, check, &ds, mut &c) }
+            Job.Dirs(items) {
+                var dirs: [][]int = withCapacity(len(items))
+                for it in items {
+                    let dir = lexdb_cols.parse(&it.cols, it.cnt).unwrap()
+                    append(mut &dirs, dir)
+                }
+                reply = Reply.Dirs(dirs)
+            }
+        }
+        if ports.tx.send(reply).isErr() { return 0 }
+    }
+    return 0
+}
