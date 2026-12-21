@@ -8,8 +8,8 @@
 // runtime copies the box into the new Cell (and frees the caller's box on success), and the
 // result comes back boxed in a private Pkg[R]. f must be a syntactically named function
 // (design/cells.md 10.3), not a closure or a function value; A must be plain, an inline
-// cell.Tx[T]/cell.Rx[T] with plain T, or a cell.Ports[I, O] pair with plain I and O of at
-// most 64 bytes, and R must be plain (the structural checks in sema).
+// cell.Tx[T]/cell.Rx[T] whose T is a sendable channel payload, or a cell.Ports[I, O] pair
+// with sendable I and O, and R must be plain (the structural checks in sema).
 //
 //     let h = cell.spawn(double, 21).unwrap()
 //     match h.join() {
@@ -17,15 +17,21 @@
 //         Err(f) { println(f.toStr()) }
 //     }
 //
-// Cells talk over typed integer SPSC rings: cell.channel[T](cap) gives a Pipe with one Tx[T] and
-// one Rx[T], each owned and closed when dropped. send parks while the ring is full, recv parks
+// Cells talk over typed SPSC rings: cell.channel[T](cap) gives a Pipe with one Tx[T] and one
+// Rx[T], each owned and closed when dropped. send parks while the ring is full, recv parks
 // while it is empty; dropping the Tx ends the stream as Closed, and dropping the Rx makes sends
-// fail with SendError.Closed(v) (v is returned). T is a value of at most 64 bytes: plain data
-// (design/cells.md 9 tier A), an ArenaBuf handle (tier B), or a value record message with
-// top-level cell.Tx[U] endpoint fields (Tx-only prototype for AC3). Each such endpoint's U must
-// be plain or an ArenaBuf, there may be at most 8 endpoints, and cell.Tx inside nested records,
-// arrays or value closed types is rejected for now. A Tx or Rx endpoint outside a message is
-// still allowed as spawn's argument directly or in a Ports[I, O] pair.
+// fail with SendError.Closed(v) (v is returned). T may be plain data of at most 64 bytes
+// (design/cells.md 9 tier A), an ArenaBuf handle (tier B), a value record message with top-level
+// cell.Tx[U] endpoint fields (Tx-only prototype for AC3; at most 8 endpoints, non-endpoint fields
+// plain, record at most 64 bytes), or a tier-C deep-send value: str, []T, fixed arrays, and
+// value/boxed records and closed types without drop methods whose fields are deep-send. Deep
+// sends serialize pointer-free into a key-0 transit blob and consume the sender's value;
+// receives decode fresh heap parts in the receiver's Cell and free the blob. Pointers, borrows,
+// slices, functions/closures/boxes, interfaces, rc, task.Shared and nested cell handles are
+// rejected. Each endpoint's U is a sendable channel payload (plain, ArenaBuf or deep-send). A Tx
+// or Rx endpoint outside a message is still allowed as spawn's argument directly or in a
+// Ports[I, O] pair (with sendable I and O). The prototype allows at most 4096 live transit blobs
+// process-wide (one key-0 mmap each, up to 1 GiB each); its form is native x86-64 layout.
 //
 //     let cell.Pipe{tx: ptx, rx: prx} = cell.channel[Msg](64)
 //     let h = cell.spawn(serve, prx).unwrap()
@@ -63,11 +69,21 @@ extern "c" fn cellMessage(h: ptr): str as "lxllib_cell_message"
 extern "c" fn cellWhere(h: ptr): str as "lxllib_cell_where"
 extern "c" fn cellAddress(h: ptr): int as "lxllib_cell_address"
 
-extern "c" fn ringCreate(cap: int, arena: int, epdesc: int): ptr as "lxllib_ring_create"
+extern "c" fn ringCreate(cap: int, arena: int, epdesc: int, deep: int): ptr as "lxllib_ring_create"
 extern "c" fn ringPut(r: ptr, box: ptr, wait: int, size: int): int as "lxllib_ring_put"
 extern "c" fn ringGet(r: ptr, wait: int): ptr as "lxllib_ring_get"
 extern "c" fn ringStatus(): int as "lxllib_ring_status"
 extern "c" fn ringClose(r: ptr, tx: int) as "lxllib_ring_close"
+
+// The tier-C transit blob registry and deep ring ABI (design/cells.md 9).
+// Blobs are key-0 mmaps owned by one Cell (or TRANSIT in a queued message);
+// the data pointer is handed to the codec glue, never to user code.
+extern "c" fn xBlobAlloc(n: int): int as "lxllib_x_alloc"
+extern "c" fn xBlobFree(h: int) as "lxllib_x_free"
+extern "c" fn xBlobData(h: int): ptr as "lxllib_x_data"
+extern "c" fn xBlobLen(h: int): int as "lxllib_x_len"
+extern "c" fn xRingPut(r: ptr, p: ptr, wait: int): int as "lxllib_x_ring_put"
+extern "c" fn xRingGet(r: ptr, wait: int): int as "lxllib_x_ring_get"
 
 // The Exchange Arena's C ABI (design/cells.md 9.5). The handle is a unique nonzero int; 0 means
 // allocation failed. Data stays in key-0 arena memory and is reached only through ArenaBuf.
@@ -283,13 +299,74 @@ pub fn (h: mut &Handle[R]) drop() {
 }
 
 // Creates a channel with room for cap messages (the runtime rounds cap up to a power of two,
-// at least 2). T may be plain data, an ArenaBuf or a channel message with top-level cell.Tx
-// endpoint fields; the endpoint message layout descriptor is passed to the runtime and 0 for
-// the other payloads. Stops the program when the runtime cannot create the ring.
+// at least 2). T may be plain data, an ArenaBuf, a channel message with top-level cell.Tx
+// endpoint fields, or a tier-C deep-send value; the endpoint message layout descriptor and
+// the deep flag are passed to the runtime (both 0 for the other payloads). Stops the program
+// when the runtime cannot create the ring.
 pub fn channel[T](cap: int): Pipe[T] {
-    let r = ringCreate(cap, cellArena[T](), cellEndpoints[T]())
+    let r = ringCreate(cap, cellArena[T](), cellEndpoints[T](), cellDeep[T]())
     if isNull(r) { panic("cell.channel: cannot create a channel of capacity " + intToStr(cap)) }
     return Pipe[T]{tx: Tx[T]{r: r}, rx: Rx[T]{r: r}}
+}
+
+// Tier-C send: serialize into a fresh key-0 transit blob, publish the blob
+// pointer to the deep ring, and only then let the caller's original value be
+// dropped. On any failed send the blob is freed and the original value is
+// returned intact (it was only read by the codec). The registry holds at most
+// 4096 live blobs process-wide (one mmap each, up to 1 GiB each); allocating a
+// blob when the registry or memory is exhausted panics.
+fn ringSendDeep[T](r: ptr, v: T, wait: int): Result[Unit, SendError[T]] {
+    let n = cellXSize[T](&v)
+    let h = xBlobAlloc(n)
+    if h == 0 { panic("cell.channel: cannot allocate a transfer buffer") }
+    let p = xBlobData(h)
+    if isNull(p) {
+        xBlobFree(h)
+        panic("cell.channel: cannot access a transfer buffer")
+    }
+    cellXPut[T](p, &v)
+    let st = xRingPut(r, p, wait)
+    if st == RING_OK { return Ok(Unit{}) }
+    xBlobFree(h)
+    if st == RING_FULL_EMPTY { return Err(SendError.Full(v)) }
+    if st == RING_CANCELLED { return Err(SendError.Cancelled(v)) }
+    if st == RING_TIMEOUT { return Err(SendError.Timeout(v)) }
+    return Err(SendError.Closed(v))
+}
+
+// Tier-C receive: adopt the queued blob, decode it into fresh values in this
+// Cell's heap, then free the transit blob. A decode trap leaves the blob owned
+// by this Cell, so its fault reclaim frees it without running Lexell code.
+fn ringRecvDeep[T](r: ptr, wait: int): Result[T, RecvError] {
+    let h = xRingGet(r, wait)
+    if h == 0 { return Err(ringRecvError(ringStatus())) }
+    let p = xBlobData(h)
+    let n = xBlobLen(h)
+    if isNull(p) || n < 0 {
+        xBlobFree(h)
+        panic("cell.channel: corrupt transfer buffer")
+    }
+    let v = cellXGet[T](p, n)
+    xBlobFree(h)
+    return Ok(v)
+}
+
+fn ringTryRecvDeep[T](r: ptr): Result[Option[T], RecvError] {
+    let h = xRingGet(r, 0)
+    if h == 0 {
+        let st = ringStatus()
+        if st == RING_FULL_EMPTY { return Ok(None) }
+        return Err(ringRecvError(st))
+    }
+    let p = xBlobData(h)
+    let n = xBlobLen(h)
+    if isNull(p) || n < 0 {
+        xBlobFree(h)
+        panic("cell.channel: corrupt transfer buffer")
+    }
+    let v = cellXGet[T](p, n)
+    xBlobFree(h)
+    return Ok(Some(v))
 }
 
 fn ringSend[T](r: ptr, v: T, wait: int): Result[Unit, SendError[T]] {
@@ -315,17 +392,20 @@ fn ringRecvError(st: int): RecvError {
 // Sends v, parking this task while the ring is full (the Cell's other tasks keep running).
 // w: the call site, for diagnostics.
 pub fn (t: mut &Tx[T]) send(v: T, w: Where): Result[Unit, SendError[T]] {
+    if cellDeep[T]() == 1 { return ringSendDeep[T](t.r, v, 1) }
     return ringSend[T](t.r, v, 1)
 }
 
 // Sends v if there is room, else Full(v) at once (never parks).
 pub fn (t: mut &Tx[T]) trySend(v: T): Result[Unit, SendError[T]] {
+    if cellDeep[T]() == 1 { return ringSendDeep[T](t.r, v, 0) }
     return ringSend[T](t.r, v, 0)
 }
 
 // Receives a message, parking this task while the ring is empty. Closed when the sender
 // dropped its Tx and every queued message has been read.
 pub fn (r: mut &Rx[T]) recv(w: Where): Result[T, RecvError] {
+    if cellDeep[T]() == 1 { return ringRecvDeep[T](r.r, 1) }
     let p = ringGet(r.r, 1)
     if isNull(p) { return Err(ringRecvError(ringStatus())) }
     let pkg: Pkg[T] = fromPtr(p)
@@ -335,6 +415,7 @@ pub fn (r: mut &Rx[T]) recv(w: Where): Result[T, RecvError] {
 
 // Receives a message if one is queued: Ok(None) when the ring is empty (never parks).
 pub fn (r: mut &Rx[T]) tryRecv(): Result[Option[T], RecvError] {
+    if cellDeep[T]() == 1 { return ringTryRecvDeep[T](r.r) }
     let p = ringGet(r.r, 0)
     if isNull(p) {
         let st = ringStatus()

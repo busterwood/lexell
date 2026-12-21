@@ -13,22 +13,23 @@ The cell runtime is selected automatically by a program that reaches the
 backend: `--c`, `--emit-c`, `--emit-c-json`, `--emit-obj`, `--kernel`,
 `--wasm` and `--target win64` refuse a cell program. This is an experimental
 worker subset, not the full design: it has plain value channels, paired endpoint
-arguments, fault containment and a basic `ArenaBuf`; general `send` payloads
-(including `Rx` endpoints in messages and general deep copies), the other arena
-types and the C backend are not implemented here.
+arguments, fault containment, a basic `ArenaBuf` and a tier-C deep-copy
+prototype (native Linux x86-64 only). General handles inside deep payloads, `Rx`
+endpoints in messages, the other arena types and views, and the C backend are
+not implemented here.
 
 ## A worker and a channel
 
 `cell.channel[T](cap)` returns a `Pipe` with one sending `Tx[T]` and one
 receiving `Rx[T]`. A worker receives one endpoint as its argument and returns a
 plain value through `join`. A message record `T` may also carry direct
-`cell.Tx[U]` fields (up to eight, with `U` plain or `ArenaBuf`), so a request
-can include the sending side of its own reply channel. Sending moves those
-endpoints to the message; the receiver gets them as owned fields. The endpoint
-fields must be top level in a `value record` with plain other fields, total
-size at most 64 bytes, and no explicit drop method. An endpoint field cannot
-itself contain another endpoint message, and `Rx` fields in messages are not
-supported in this prototype.
+`cell.Tx[U]` fields (up to eight, with `U` a sendable channel payload: plain,
+`ArenaBuf` or a deep-send type), so a request can include the sending side of
+its own reply channel. Sending moves those endpoints to the message; the
+receiver gets them as owned fields. The endpoint fields must be top level in a
+`value record` with plain other fields, total size at most 64 bytes, and no
+explicit drop method. An endpoint field cannot itself contain another endpoint
+message, and `Rx` fields in messages are not supported in this prototype.
 
 ```lxl
 import "cell"
@@ -120,11 +121,13 @@ with `Err(CellError.Spawn)` when the runtime returns no handle.
 - The argument `A` can be plain, a `cell.Tx[T]` or `cell.Rx[T]`, or a
   `cell.Ports[I, O]` containing one input `rx: Rx[I]` and one output
   `tx: Tx[O]`. For example, give a worker the receiving end of a request
-  channel and the sending end of a reply channel. Each channel payload type
-  must be plain, an `ArenaBuf`, or an endpoint message record as described
-  above, and fit in 64 bytes. The result `R` must be plain. Endpoint records
-  cannot be returned as `R` or nested in another record, array or closed type;
-  `Rx` fields in messages are not supported yet.
+  channel and the sending end of a reply channel. The inner payload of an
+  `Rx[T]`, `Tx[T]` or `Ports[I, O]` may be any sendable channel payload
+  (plain, `ArenaBuf`, endpoint message or deep-send type). A direct spawn
+  argument that is neither an endpoint nor `Ports`, and the result `R`, must
+  still be plain. Endpoint records cannot be returned as `R` or nested in
+  another record, array or closed type; `Rx` fields in messages are not
+  supported yet.
 - On a fault or normal end, a worker also cancels and reaps any live cells it
   spawned before its own resources are reclaimed. Nested cells share the same
   32 process-wide slots.
@@ -149,18 +152,34 @@ with `Err(CellError.Spawn)` when the runtime returns no handle.
 
 ## Values that cross
 
-A plain value is inline data: integers, `float`, `bool`, `Unit`, `Decimal`,
-`vector[T]`, fixed arrays `[N]T` of plain values, and `value record` or
-`value closed` types whose fields are all plain and that have no `drop`
-method. A `value closed` type is plain only when every variant's fields are
-plain.
+A channel payload is one of four kinds:
 
-Not plain: `str`, `[]T`, `ptr`, any borrow or slice, a function type, closure
-or `box`, a boxed record or closed type, `rc`/`task.Shared`, a type with
-`drop`, a recursive inline type, and a type parameter not yet concretized.
-Channel messages must also fit inline in **64 bytes**; a larger `T` is a
-compile error. The 64-byte limit does not apply to plain spawn arguments
-or results.
+- **Plain inline data** of at most **64 bytes**: integers, `float`, `bool`,
+  `Unit`, `Decimal`, `vector[T]`, fixed arrays `[N]T` of plain values, and
+  `value record` or `value closed` types whose fields are all plain and that
+  have no `drop` method. A `value closed` type is plain only when every
+  variant's fields are plain.
+- **`cell.ArenaBuf`** (see [Large buffers](#large-buffers)).
+- **An endpoint message record**: a `value record` of at most 64 bytes with
+  top-level `cell.Tx[U]` fields as described above.
+- **A deep-send type** (tier C): `str`, `[]T`, fixed arrays `[N]T` of
+  deep-send types, and `value` or boxed `record` and `closed` types without a
+  `drop` method whose fields are deep-send. Deep-send types have no 64-byte
+  limit; a plain value larger than 64 bytes also uses this tier.
+
+A deep send serializes the value pointer-free into a key-0 transit blob. On
+success it consumes the sender's value and the receiver decodes fresh heap
+values in its own Cell; the sender's original value stays intact when the send
+fails with `Full`, `Closed`, `Cancelled` or `Timeout` (returned inside the
+error). Rejected in a deep payload are `ptr`, any borrow or slice, function
+types, closures, `box`/`box fn`, interfaces, `rc`/`task.Shared`, types with
+`drop`, and nested cell handles (`cell.Tx`, `cell.Rx`, `cell.Ports`,
+`cell.ArenaBuf`, `cell.Handle`, `cell.Pipe`). A type parameter is allowed
+until it is concretized, then checked.
+
+The 64-byte limit does not apply to plain spawn arguments or results.
+Endpoint message inner `U` may be any sendable payload (including a deep-send
+type), while the other fields of an endpoint message stay plain.
 
 ## Channels, capacity and closing
 
@@ -267,5 +286,10 @@ There is no persistence, write-ahead log, checkpoint or crash recovery in this
 layer: a faulted Cell's memory is reclaimed and lost, and nothing restarts it.
 Keep durable state in your own storage and handle failures at the application
 level. The full design's additional pieces, including `ArenaStr`/`ArenaArray`,
-borrow views, tier-C deep copies, `Rx` fields inside messages and the C
-backend, are not part of this subset.
+borrow views, `Rx` fields inside messages and the C backend, are not part of
+this subset. The tier-C deep-copy prototype has its own limits: at most 4096
+live transit blobs process-wide (one key-0 mmap each, up to 1 GiB each), its
+serialized form is native x86-64 byte order and layout rather than a portable
+wire format, nested handles inside deep payloads are refused, and no
+address/`keyOf` AC4 verification is exposed yet. A blob allocation failure
+panics, and blob lookup scans the registry under the ring directory lock.

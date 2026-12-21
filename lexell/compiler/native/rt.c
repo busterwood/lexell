@@ -27,6 +27,7 @@ static int rt_cell_cancel_pending(void);
 static void rt_cell_cancel_point(bool parking);
 static void rt_cell_crit_add(int d);
 static int64_t rt_arena_live_count(void);
+static int64_t rt_x_live_count(void);
 static void rt_cell_set_stack(char* stk);
 /* Cross-Cell eventfd wakeups (native/cell_wake.inc, included at the end). */
 #define RT_CELL_TAG (~(uint64_t)2)
@@ -2273,7 +2274,7 @@ void rt_finish(void) {
     rt_rc_done();           /* a dynamic program returns from main into libc's exit, not rt_quit */
     rt_ended = 1;
 #ifdef RT_CELLS
-    if (rt_check) rt_live += __atomic_load_n(&rt_cells_leaked, __ATOMIC_ACQUIRE) + rt_arena_live_count();
+    if (rt_check) rt_live += __atomic_load_n(&rt_cells_leaked, __ATOMIC_ACQUIRE) + rt_arena_live_count() + rt_x_live_count();
 #endif
     if (rt_check && rt_live != 0) {
         eputs("Lexell: leak: "); eputd(rt_live); eputs(" live objects at exit at runtime\n");

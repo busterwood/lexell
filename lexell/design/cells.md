@@ -1215,16 +1215,61 @@ accepted.
   channel element, Rx/Tx/Ports element positions, and the `U` of an endpoint
   message's `cell.Tx[U]` field.
 - **Endpoint messages (Tx-only prototype).** A channel payload `T` can be a
-  `value record` with top-level canonical `cell.Tx[U]` fields (`U` plain or
-  `ArenaBuf`, no explicit drop, up to 8 fields, total ≤64 bytes). The compiler
-  computes field offsets into a packed descriptor passed to ring creation;
-  direct/self endpoint-message types and `Rx` fields are rejected. Ring
-  ownership moves carried `Tx` sides sender → `RT_RING_TRANSIT` on send and
-  transit → receiver on receive under the directory lock. An Rx close/fault
-  closes contained transit `Tx` sides with the close/fault code and wakes
-  their consumers; sender reclamation leaves transit endpoints in peers'
-  queued messages. This unlocks AC3-style request/reply (`Ping`/`Query`
-  carrying `Tx[Reply]`), not the full general tier-C serialization.
+  `value record` with top-level canonical `cell.Tx[U]` fields (`U` a sendable
+  channel payload: plain, `ArenaBuf` or a deep-send type; no explicit drop, up
+  to 8 fields, total ≤64 bytes). The compiler computes field offsets into a
+  packed descriptor passed to ring creation; direct/self endpoint-message
+  types and `Rx` fields are rejected. Ring ownership moves carried `Tx` sides
+  sender → `RT_RING_TRANSIT` on send and transit → receiver on receive under
+  the directory lock. An Rx close/fault closes contained transit `Tx` sides
+  with the close/fault code and wakes their consumers; sender reclamation
+  leaves transit endpoints in peers' queued messages. The other endpoint
+  fields remain plain. This unlocks AC3-style request/reply (`Ping`/`Query`
+  carrying `Tx[Reply]`), with a deep reply payload now allowed.
+- **Tier-C deep-copy prototype.** Native Linux x64 only, like the rest of this
+  subset. A channel payload, `Rx[T]`/`Tx[T]` or `Ports[I, O]` inner payload, or
+  an endpoint `Tx[U]` inner payload may now be a deep-send type: `str`, `[]T`,
+  `[N]T` of deep-send types, and value or boxed records and closed types
+  without a `drop` method whose fields are deep-send; a plain payload larger
+  than 64 bytes also takes this tier. `ptr`, borrows, slices, function types,
+  closures, `box`/`box fn`, interfaces, `rc`/`task.Shared`, types with `drop`
+  and nested cell handles (`Tx`, `Rx`, `Ports`, `ArenaBuf`, `Handle`, `Pipe`)
+  are rejected. Direct spawn arguments that are not endpoints and spawn
+  results remain plain; ownership moves only at the top level, never through
+  a handle nested inside a deep value.
+  - **Codec.** `emit.lxl` generates `G_XSIZE`, `G_XPUT` and `G_XGET` glue
+    (`cellXSize`/`cellXPut`/`cellXGet` in `lib/cell.lxl`). The form is
+    pointer-free and 8-byte aligned: scalars are copied in native x86-64 byte
+    order and zero-padded to 8 bytes, `str` is a `u64` length plus bytes and
+    padding, `[]T`/`[N]T` are a `u64` length plus elements, records are their
+    fields in order, and closed types are a `u64` tag plus the variant's
+    fields (a niche variant's tag is written explicitly). Boxed records and
+    closed types arrive as fresh boxes and owned arrays/strings are rebuilt in
+    the receiver's heap. Decode bounds-checks every read and traps on a
+    malformed or truncated blob (contained as a Cell fault). This is a native
+    x86-64 prototype layout, not a portable wire format.
+  - **Ring and transit blobs.** `lxllib_ring_create(cap, arena, epdesc, xdeep)`
+    takes a fourth deep flag (mutually exclusive with arena and endpoint
+    modes). A deep ring's slot carries a pair, the blob's key-0 mapping
+    pointer and its exact length; `lxllib_ring_put/get` refuse a deep ring and
+    `lxllib_x_ring_put/get` are its data path, with the closed/full recheck,
+    blob validation/ownership move and slot publication or adoption under the
+    ring directory lock. `native/cell_xfer.inc` owns a 4096-slot,
+    generation-checked transit blob registry: one key-0 mmap per blob, up to
+    1 GiB each. Publish moves owner → `RT_RING_TRANSIT`; adopt moves transit
+    → receiver Cell; an Rx close/fault drains queued blobs via
+    `rt_x_discard_locked`; a Cell's end or fault reclaims blobs it still owns
+    via `rt_xfer_reclaim_locked`. No Lexell code runs to release a blob. The
+    prototype looks a blob up by scanning the registry under the ring
+    directory lock.
+  - **Semantics.** A deep send serializes the value into a fresh blob, then
+    publishes it. On success the sender's value is consumed (dropped after
+    the write) and the receiver decodes fresh heap values and frees the blob.
+    On `Full`, `Closed`, `Cancelled` or `Timeout` the blob is freed and the
+    original value is returned intact, because the codec only reads it. A blob
+    allocation failure (registry full or mmap failure) panics. A fault while
+    decoding leaves the adopted blob owned by the faulting Cell so fault
+    reclaim frees it without running Lexell drop code.
 - **SPSC channels.** `cell.channel[T](cap)` gives top-level `Tx[T]`/`Rx[T]`
   endpoints; at most 1024 live rings, cap rounded to a power of two, at least
   2 and at most `1 << 28`; `send`/`recv` park cooperatively, `trySend`/
@@ -1243,17 +1288,24 @@ accepted.
   the reactor; bounded polling remains the fallback if eventfd setup fails.
 - **Documented caveats (current subset).** Workers are epoll-only (no io_uring
   until quiescence is implemented for reclamation); no join timeout and no
-  join cycles; nested spawn is allowed; channel boxes are at most 64
-  bytes; spawn takes a plain value, one top-level `Tx[T]`/`Rx[T]` endpoint
-  or a `Ports[I, O]` pair (Rx then Tx), and a syntactically named function,
-  not closures/function values or arbitrary nested endpoints. Endpoint
+  join cycles; nested spawn is allowed; inline channel boxes are at most 64
+  bytes (deep-send payloads have no inline size limit); spawn takes a plain
+  value, one top-level `Tx[T]`/`Rx[T]` endpoint whose `T` is a sendable
+  channel payload, or a `Ports[I, O]` pair (Rx then Tx) with sendable `I`
+  and `O`, and a syntactically named function, not closures/function values
+  or arbitrary nested endpoints; the result `R` remains plain. Endpoint
   messages carry `Tx` only (no `Rx`, nested endpoint records or value-closed
-  variants). There are no
-  `ArenaStr`/`ArenaArray`, general tier-C copies, WAL, persistence or
-  recovery in this subset;
-  raw `ffi`/C bypasses the fence and keys are not a security boundary. The
-  worker joins its helpers and closes its epoll and helper eventfd separately
-  from tracked descriptors. Stdio and C-library resources are not tracked.
+  variants). The tier-C deep-copy prototype is native x86-64 only, rejects
+  nested handles inside deep payloads, has no exposed address/`keyOf` AC4
+  verification yet, uses a native x86-64 prototype form (not a portable wire
+  format), allows at most 4096 live transit blobs process-wide (one key-0 mmap
+  each, up to 1 GiB each), panics on blob allocation failure, and scans the
+  blob registry under the ring directory lock. There are no
+  `ArenaStr`/`ArenaArray`, borrow views, WAL, persistence or recovery in this
+  subset; raw `ffi`/C bypasses the fence and keys are not a security boundary.
+  The worker joins its helpers and closes its epoll and helper eventfd
+  separately from tracked descriptors. Stdio and C-library resources are not
+  tracked.
 - **`par.map` is serial** in the cell build and ignores `LXL_PAR`. `gen_rtx.py`
   still generates both runtimes; `rtx_cells.lxl` repeats shared sections (4.2).
 
@@ -1303,6 +1355,27 @@ accepted.
   baseline compiler. `fault_mixed_reclaim.lxl` faults a worker holding a
   file, listening socket, both port rings, an arena buffer and a blocked child,
   checking stable fds over repeated rounds, arena reuse and all 31 slots.
+- **Deep-copy channels:** 28 `deep_*` fixtures (12 positive, 16 rejection
+  diagnostics) plus `epmsg_deep_reply.lxl` cover the tier-C prototype. The
+  positive fixtures exercise records/arrays/closed types, nested and generic
+  heap values, a recursive boxed node list, niche `Option[BoxedClosed]`,
+  aliases (field and channel), empty strings/arrays, `Unit`, wide integer
+  types, bool and float, closed variants with and without fields, heap-owned
+  strings, multi-page blobs (a 90,000-byte string and a 10,000-element
+  `[]int`), mutation isolation, failed sends returning the original value
+  (`Full`/`Closed`/`Timeout`), sender/receiver fault reclaim, queued close
+  drain, deep `Rx`/`Tx`/`Ports` spawn arguments, an endpoint `Tx[U]` with a
+  deep reply, a blocked deep send waking as `Closed` with its value intact,
+  a blocked deep receive cancelled by dropping its Handle, and 500 blocking
+  sends/receives with checksum 250000. The six new fixtures (`deep_edges`,
+  `deep_wake`, `deep_large`, `deep_heap_strings`, `deep_blocked_close`,
+  `deep_cancel`) passed default and `-O` builds under the default
+  environment, `LXL_CHECK=1`, key counts 0/2/15 and `LXL_URING=0` (72 runs);
+  the three wake/blocked/cancel fixtures also passed 20 repeated checked runs
+  each with keys=2. The whole `tests/compiler/run_tests.py cells` suite
+  passed (193 fixtures); `doc_check.py docs/lang/cells.md` passed its 2
+  examples. The deep fixtures are native x86-64 only like the rest of the
+  subset.
 - **Nested Cells:** five `nested_spawn_*` fixtures cover plain and Ports
   children, three levels (48 sequential Cells), parent-fault reclamation of a
   blocked child followed by all 31 slots, and the 32-slot limit/free/reuse;
@@ -1310,6 +1383,7 @@ accepted.
   passed. Do not read this as full M2 or nested-join cycle support.
 - **Still open:** full acceptance of M2; full AC3 scale (the 8-Cell 128-task
   mesh uses tier-A messages; `reply.lxl` covers request/reply endpoints
-  without that task mesh); the remaining AC4 deep-copy and arena
-  view/String/Array pieces; the full gate; and the measurements of section
-  4.3.
+  without that task mesh); the remaining AC4 pieces (address/`keyOf`
+  assertions on deep copies, arena views, `ArenaStr`/`ArenaArray`, and
+  general handles inside deep payloads); the full gate; and the measurements
+  of section 4.3.

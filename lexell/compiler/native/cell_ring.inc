@@ -12,9 +12,11 @@
    those bytes. put consumes the box with rt_free only on success; get returns
    a fresh Pkg[T] box from rt_alloc with the whole 64-byte slot initialized.
 
-       void* lxllib_ring_create(int64_t cap, int64_t arena, int64_t epdesc);
+       void* lxllib_ring_create(int64_t cap, int64_t arena, int64_t epdesc, int64_t xdeep);
        int64_t lxllib_ring_put(void* r, void* box, int64_t wait, int64_t size);
        void* lxllib_ring_get(void* r, int64_t wait);
+       int64_t lxllib_x_ring_put(void* r, void* p, int64_t wait);
+       int64_t lxllib_x_ring_get(void* r, int64_t wait);
        int64_t lxllib_ring_status(void);
        void lxllib_ring_close(void* r, int64_t tx);
        static void rt_ring_reclaim(unsigned id, int fault);
@@ -38,6 +40,18 @@
    immutable and lives in pad4 for the ring's lifetime; a plain ring
    (arena == 0, ep_count == 0) keeps the byte-copy path and its lock-free
    metadata unchanged.
+
+   A deep ring (xdeep == 1) is mutually exclusive with arena and endpoint
+   rings. Its slot carries a pair, the key-0 transit blob mapping pointer and
+   its exact byte length; lxllib_ring_put/get refuse a deep ring, and
+   lxllib_x_ring_put/get are its only data path. The ring directory lock spans
+   the closed/full recheck, the blob's validation and ownership move, and the
+   slot publication or adoption. The transit blob registry lives in
+   native/cell_xfer.inc (included below next to cell_arena.inc): one key-0
+   mmap per blob in at most 4096 live slots, a generation-checked handle, and
+   reclaim of every blob a Cell still owns on its end or fault. A queued blob
+   owned by RT_RING_TRANSIT is freed by the carrying ring's Rx close/fault
+   drain (rt_x_discard_locked) or adopted and freed by the receiver.
 
    An endpoint ring (epdesc has count > 0) carries a Pkg[T] value record whose
    fields at ep_off[0..ep_count-1] are direct Tx[U] pointers. The packed
@@ -115,8 +129,9 @@ struct rt_cell_ring {
     uint32_t mask, gen, idx, refs;  /* cap - 1, generation, directory index, open sides */
     uint32_t arena;                 /* 1: arena handle ring, 0: plain payload ring (immutable) */
     uint32_t ep_count;              /* carried Tx endpoint fields (0..8, immutable) */
+    uint32_t xdeep;                 /* 1: tier-C transit blob ring (immutable) */
     uint8_t ep_off[8];              /* byte offset of each carried Tx field (multiple of 8) */
-    char pad4[32];
+    char pad4[28];
     struct rt_cell_ring_slot {
         uint8_t data[RT_RING_SLOT_BYTES];
     } slots[];
@@ -260,6 +275,7 @@ static size_t rt_ring_bytes(const rt_cell_ring* r) {
    after rt_ring_lock/rt_ring_unlock and before rt_ring_close_locked: the arena
    functions below are called only with rt_ring_dir_lock held. */
 #include "cell_arena.inc"
+#include "cell_xfer.inc"
 
 /* Close one transit Tx side contained in an endpoint message: mark it closed,
    wake its Rx consumer, drop a ref and unmap the endpoint ring when both sides
@@ -312,7 +328,15 @@ static rt_cell_ring* rt_ring_close_locked(rt_cell_ring* r, int side, uint32_t cl
            closes each contained transit Tx side. Plain-ring bytes are never
            scanned or interpreted as handles. */
         uint64_t h = rt_ring_ld64_acq(&r->head);
-        if (r->arena) {
+        if (r->xdeep) {
+            uint64_t t = rt_ring_ld64_acq(&r->tail);
+            while (t != h) {
+                void* p = 0;
+                memcpy(&p, r->slots[t & r->mask].data, sizeof p);
+                rt_x_discard_locked(p);
+                t++;
+            }
+        } else if (r->arena) {
             uint64_t t = rt_ring_ld64_acq(&r->tail);
             while (t != h) {
                 uint64_t handle;
@@ -580,6 +604,149 @@ static void* rt_ring_get_arena(rt_cell_ring* r, int64_t wait) {
     }
 }
 
+/* ---- deep-copy blob rings (design/cells.md 9.1 tier C) */
+
+/* Publish one transit blob pointer: under the directory lock the closed/full
+   recheck, the pointer's validation as a blobs owned by this Cell, the move of
+   ownership to RT_RING_TRANSIT, the slot (pointer and length) and the release
+   store of head are one transaction. On failure the blob stays owned by this
+   Cell (the library frees it and returns the original value). Wakes happen
+   after unlock. */
+static int64_t rt_ring_put_deep(rt_cell_ring* r, void* p, int64_t wait) {
+    rt_cell* self = RTC()->self;
+    if (!self) return rt_ring_record_status(RT_RING_CLOSED);
+    unsigned from = (unsigned)self->id;
+    if (from >= RT_RING_MAX_CELLS) return rt_ring_record_status(RT_RING_CLOSED);
+    uint32_t burst = 0;
+    for (;;) {
+        rt_ring_lock();
+        uint32_t own = rt_ring_ld32_acq(&r->tx_closed);
+        if (own) {
+            rt_ring_unlock();
+            return rt_ring_record_status(own == 2 ? RT_RING_PEER_FAULT : RT_RING_CLOSED);
+        }
+        uint32_t rx = rt_ring_ld32_acq(&r->rx_closed);
+        if (rx) {
+            rt_ring_unlock();
+            return rt_ring_record_status(rx == 2 ? RT_RING_PEER_FAULT : RT_RING_CLOSED);
+        }
+        uint64_t head = rt_ring_ld64_acq(&r->head);
+        uint64_t tail = rt_ring_ld64_acq(&r->tail);
+        if (head - tail > (uint64_t)r->mask) {
+            if (!wait) {
+                rt_ring_unlock();
+                return rt_ring_record_status(RT_RING_FULL_EMPTY);
+            }
+            rt_ring_unlock();
+            int c = rt_wake_ring_wait(r, 1, &burst);
+            if (c) return rt_ring_record_status(c);
+            continue;
+        }
+        uint64_t len = 0;
+        if (!rt_x_publish_locked(p, from, &len)) {
+            rt_ring_unlock();
+            return rt_ring_record_status(RT_RING_CLOSED);
+        }
+        struct rt_cell_ring_slot* s = &r->slots[head & r->mask];
+        memset(s->data, 0, RT_RING_SLOT_BYTES);
+        memcpy(s->data, &p, sizeof p);
+        memcpy(s->data + sizeof p, &len, sizeof len);
+        rt_ring_st64_rel(&r->head, head + 1);
+        rt_ring_unlock();
+        rt_wake_ring_produce(r);
+        rt_wake_scan_current();
+        return rt_ring_record_status(RT_RING_OK);
+    }
+}
+
+/* Receive one transit blob pointer. The lock spans the closed recheck, the
+   validation of the slot's pointer and length, the adoption transit -> this
+   Cell and the release store of tail. Returns the blob handle (nonzero), or 0
+   with the status recorded in the Cell's ring_status. Queued blobs drain even
+   after the Tx side has closed. */
+static int64_t rt_ring_get_deep(rt_cell_ring* r, int64_t wait) {
+    rt_cell* self = RTC()->self;
+    if (!self) {
+        rt_ring_record_status(RT_RING_CLOSED);
+        return 0;
+    }
+    unsigned to = (unsigned)self->id;
+    if (to >= RT_RING_MAX_CELLS) {
+        rt_ring_record_status(RT_RING_CLOSED);
+        return 0;
+    }
+    uint32_t burst = 0;
+    for (;;) {
+        uint32_t own = rt_ring_ld32_acq(&r->rx_closed);
+        if (own) {
+            rt_ring_record_status(RT_RING_CLOSED);
+            return 0;
+        }
+        uint64_t t = rt_ring_ld64_acq(&r->tail);
+        uint64_t head = rt_ring_ld64_acq(&r->head);
+        if (t == head) {
+            own = rt_ring_ld32_acq(&r->rx_closed);
+            if (own) {
+                rt_ring_record_status(RT_RING_CLOSED);
+                return 0;
+            }
+            uint32_t tx = rt_ring_ld32_acq(&r->tx_closed);
+            if (tx) {
+                head = rt_ring_ld64_acq(&r->head);
+                if (t == head) {
+                    rt_ring_record_status(tx == 2 ? RT_RING_PEER_FAULT : RT_RING_CLOSED);
+                    return 0;
+                }
+            } else if (!wait) {
+                rt_ring_record_status(RT_RING_FULL_EMPTY);
+                return 0;
+            } else {
+                int c = rt_wake_ring_wait(r, 0, &burst);
+                if (c) {
+                    rt_ring_record_status(c);
+                    return 0;
+                }
+                continue;
+            }
+        }
+        rt_ring_lock();
+        own = rt_ring_ld32_acq(&r->rx_closed);
+        if (own) {
+            rt_ring_unlock();
+            rt_ring_record_status(RT_RING_CLOSED);
+            return 0;
+        }
+        t = rt_ring_ld64_acq(&r->tail);
+        head = rt_ring_ld64_acq(&r->head);
+        if (t == head) {
+            uint32_t tx = rt_ring_ld32_acq(&r->tx_closed);
+            rt_ring_unlock();
+            if (tx) {
+                rt_ring_record_status(tx == 2 ? RT_RING_PEER_FAULT : RT_RING_CLOSED);
+                return 0;
+            }
+            continue;
+        }
+        struct rt_cell_ring_slot* s = &r->slots[t & r->mask];
+        void* p = 0;
+        uint64_t len = 0;
+        memcpy(&p, s->data, sizeof p);
+        memcpy(&len, s->data + sizeof p, sizeof len);
+        uint64_t h = 0;
+        if (!rt_x_adopt_locked(p, len, to, &h)) {
+            rt_ring_unlock();
+            rt_ring_record_status(RT_RING_CLOSED);
+            return 0;
+        }
+        rt_ring_st64_rel(&r->tail, t + 1);
+        rt_ring_unlock();
+        rt_wake_ring_consume(r);
+        rt_wake_scan_current();
+        rt_ring_record_status(RT_RING_OK);
+        return (int64_t)h;
+    }
+}
+
 /* ---- endpoint rings (design/cells.md 9.1, AC3 reply endpoints) */
 
 /* Put one Pkg[T] carrying direct Tx endpoint fields. Under the ring lock the
@@ -735,11 +902,13 @@ static void* rt_ring_get_endpoint(rt_cell_ring* r, int64_t wait) {
 
 /* ---- the API */
 
-void* lxllib_ring_create(int64_t cap, int64_t arena, int64_t epdesc) {
+void* lxllib_ring_create(int64_t cap, int64_t arena, int64_t epdesc, int64_t xdeep) {
     uint8_t ep_off[8];
     int epc = rt_ring_decode_epdesc(epdesc, ep_off);
     if (epc < 0) return 0;
+    if (xdeep < 0 || xdeep > 1) return 0;
     if (arena && epc) return 0;             /* arena and endpoint messages do not mix */
+    if (xdeep && (arena || epc)) return 0;  /* deep blobs do not mix with arena or endpoint messages */
     if (cap < 1) return 0;
     uint64_t want = (uint64_t)cap;
     if (want > (1u << 28)) return 0;
@@ -763,6 +932,7 @@ void* lxllib_ring_create(int64_t cap, int64_t arena, int64_t epdesc) {
     r->need_wakeup = r->need_space = 0;
     r->arena = arena ? 1u : 0u;              /* immutable after creation (pad4) */
     r->ep_count = (uint32_t)epc;
+    r->xdeep = xdeep ? 1u : 0u;
     for (uint32_t i = 0; i < 8; i++) r->ep_off[i] = ep_off[i];
     memset(r->pad4, 0, sizeof r->pad4);
 
@@ -795,6 +965,7 @@ int64_t lxllib_ring_put(void* rp, void* box, int64_t wait, int64_t size) {
     rt_cell_ring* r = (rt_cell_ring*)rp;
     if (!r) return rt_ring_record_status(RT_RING_CLOSED);
     if (!rt_ring_box_ok(box, size)) return rt_ring_record_status(RT_RING_CLOSED);
+    if (r->xdeep) return rt_ring_record_status(RT_RING_CLOSED);
     if (r->arena) {
         /* An arena ring carries exactly one 8-byte opaque handle. */
         if (size != (int64_t)sizeof(uint64_t)) return rt_ring_record_status(RT_RING_CLOSED);
@@ -835,6 +1006,7 @@ int64_t lxllib_ring_put(void* rp, void* box, int64_t wait, int64_t size) {
 void* lxllib_ring_get(void* rp, int64_t wait) {
     rt_cell_ring* r = (rt_cell_ring*)rp;
     if (!r) return rt_ring_get_error(RT_RING_CLOSED);
+    if (r->xdeep) return rt_ring_get_error(RT_RING_CLOSED);
     if (r->arena) return rt_ring_get_arena(r, wait);
     if (r->ep_count) return rt_ring_get_endpoint(r, wait);
     uint64_t t = rt_ring_ld64_rlx(&r->tail);
@@ -870,6 +1042,26 @@ void* lxllib_ring_get(void* rp, int64_t wait) {
         int c = rt_wake_ring_wait(r, 0, &burst);
         if (c) return rt_ring_get_error(c);
     }
+}
+
+/* Deep-copy blob ring API: the library allocates a key-0 blob, writes the
+   serialized value into it and passes its data pointer (the slot stores the
+   pointer and length). On success the blob moves to transit; on failure it
+   stays owned by the sender Cell. get returns the adopted blob handle (0 on
+   error with ring_status set). */
+int64_t lxllib_x_ring_put(void* rp, void* p, int64_t wait) {
+    rt_cell_ring* r = (rt_cell_ring*)rp;
+    if (!r || !r->xdeep || !p) return rt_ring_record_status(RT_RING_CLOSED);
+    return rt_ring_put_deep(r, p, wait);
+}
+
+int64_t lxllib_x_ring_get(void* rp, int64_t wait) {
+    rt_cell_ring* r = (rt_cell_ring*)rp;
+    if (!r || !r->xdeep) {
+        rt_ring_record_status(RT_RING_CLOSED);
+        return 0;
+    }
+    return rt_ring_get_deep(r, wait);
 }
 
 int64_t lxllib_ring_status(void) {
@@ -912,6 +1104,7 @@ static void rt_ring_reclaim(unsigned id, int fault) {
        drained), free the arena slots still owned by the worker itself. Called
        once per worker, under the same ring lock. */
     rt_arena_reclaim_locked(id);
+    rt_xfer_reclaim_locked(id);
     rt_ring_unlock();
 }
 

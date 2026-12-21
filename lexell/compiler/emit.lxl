@@ -32,7 +32,11 @@ const G_SHOW = 8
 const G_TODATA = 9
 const G_FROMDATA = 10
 const G_FASTHASH = 11
-const GLUE_NAMES: []str = ["drop", "act", "rest", "dup", "tramp", "clone", "eq", "hash", "toStr", "toData", "fromData", "fastHash"]
+const G_XSIZE = 12       // tier-C deep-send codec (design/cells.md 9.4)
+const G_XPUT = 13
+const G_XGET = 14
+const GLUE_NAMES: []str = ["drop", "act", "rest", "dup", "tramp", "clone", "eq", "hash", "toStr", "toData", "fromData", "fastHash",
+    "xsize", "xput", "xget"]
 
 fn deriveKind(name: &str): int {
     return if name == "eq" { G_EQ } else if name == "hash" { G_HASH } else if name == "fastHash" { G_FASTHASH } else if name == "toStr" { G_SHOW }
@@ -148,6 +152,7 @@ pub type Emitter = record {
     cellSpawns: FastMap[str, str]
     cellFns: FastMap[str, bool]
     gpath: FastMap[str, str]
+    xctr: int               // fresh local names for the tier-C codec glue
 }
 
 pub fn newEmitter(c: ck.Checker): Emitter {
@@ -159,7 +164,7 @@ pub fn newEmitter(c: ck.Checker): Emitter {
         fns: [], ress: [], podMemo: [], fsrc: newFastMap(), gsrc: newFastMap(),
         parMaps: newFastMap(), parBounds: newFastMap(), kglobals: newFastMap(), kexterns: newFastMap(), optExterns: newFastMap(), extLibs: newFastMap(),
         stops: newFastMap(), pstr: newFastMap(), fpath: newFastMap(),
-        cellSpawns: newFastMap(), cellFns: newFastMap(), gpath: newFastMap()}
+        cellSpawns: newFastMap(), cellFns: newFastMap(), gpath: newFastMap(), xctr: 0}
 }
 
 fn (e: mut &Emitter) pod(t: int): bool { return ck.isPod(mut &e.c.pg, mut &e.podMemo, t) }
@@ -1709,9 +1714,22 @@ fn (e: mut &Emitter) makeGlue(kind: int, t: int) {
     let n = e.glue.getOr(&key, "")
     let gk: []str = ["the drop of", "a drop action of", "the drop of the rest of", "the copy of", "the closure made of",
         "the clone of", "the derived eq of", "the derived hash of", "the derived toStr of",
-        "the derived toData of", "the derived fromData of", "the derived fastHash of"]
+        "the derived toData of", "the derived fromData of", "the derived fastHash of",
+        "the tier-C size of", "the tier-C write of", "the tier-C read of"]
     e.fsrc.put(n.clone(), gk[kind] + " " + e.c.pg.tstr(t))
     let ct = e.ctype(t)
+    if kind == G_XSIZE {
+        e.makeXSize(t, &n)
+        return
+    }
+    if kind == G_XPUT {
+        e.makeXPut(t, &n)
+        return
+    }
+    if kind == G_XGET {
+        e.makeXGet(t, &n)
+        return
+    }
     if kind == G_EQ || kind == G_HASH || kind == G_FASTHASH || kind == G_SHOW {
         e.deriveGlue(kind, t, &n)
         return
@@ -1857,6 +1875,441 @@ fn (e: mut &Emitter) makeGlue(kind: int, t: int) {
     }
     append(mut &body, e.c.x.sret(e.nm("v")))
     e.define(&n, &ct, [ct.clone()], ["v"], body, -1)
+}
+
+// ---- tier-C deep-send codec glue (design/cells.md 9.2-9.4)
+//
+// Serialized form: every item starts and ends at an 8-byte boundary, every
+// scalar is written as its little-endian bytes padded to 8 with zeros, and
+// every value is at least 8 bytes. A str is u64 length, bytes and zero padding;
+// []T/[N]T are u64 length and elements; records are their fields in order
+// (boxed records arrive as new boxes); closed types are u64 tag then the
+// variant's fields, with the logical tag of a niche type written explicitly.
+// Pointer-free by construction: the deep-send type check rejects pointers,
+// borrows and nested handles before glue is generated. Decode checks every
+// read against the blob length and traps (contained as a Cell fault) rather
+// than reading past the blob.
+
+fn (e: mut &Emitter) xfresh(pre: &str): str {
+    e.xctr += 1
+    return pre + intToStr(e.xctr)
+}
+
+// The C type of the shared borrow &T (also the value parameter of the codec glue):
+// str and boxed records/closed types are passed by value; other types by pointer.
+fn (e: mut &Emitter) xParam(t: int): str {
+    let ct = e.ctype(t)
+    if e.c.pg.isRefByVal(t) { return ct }
+    return ct + "*"
+}
+
+// The C expression for a shared borrow of the place loc of type t.
+fn (e: mut &Emitter) xRef(t: int, loc: int): int {
+    if e.c.pg.isRefByVal(t) { return e.c.x.par(loc) }
+    return e.c.x.par(e.c.x.pre("&", e.c.x.par(loc)))
+}
+
+fn (e: &Emitter) xPrimBytes(t: int): int {
+    if e.c.pg.isInt(t) { return sema.BITS[t] / 8 }
+    if t == sema.T_FLOAT { return 8 }
+    if t == sema.T_BOOL { return 1 }
+    if t == sema.T_PTR { return 8 }
+    return 8
+}
+
+fn (e: mut &Emitter) xTrapStmt(body: mut &[]int) {
+    append(body, e.callS("rt_trap", [e.c.x.lit(2), e.c.x.str("malformed cell message"), e.c.x.str("cell")]))
+}
+
+fn (e: mut &Emitter) xIfTrap(body: mut &[]int, cond: int) {
+    append(body, e.c.x.sif(cond))
+    e.xTrapStmt(body)
+    append(body, e.c.x.send())
+}
+
+// if (o + k > n) trap
+fn (e: mut &Emitter) xBounds(body: mut &[]int, o: int, k: int, n: int) {
+    e.xIfTrap(body, e.c.x.bin(">", e.c.x.bin("+", o, e.c.x.lit(k)), n))
+}
+
+// *(uint64_t*)(b + off) = (uint64_t)v
+fn (e: mut &Emitter) xPutU64(body: mut &[]int, b: int, off: int, v: int) {
+    let at = e.c.x.at(e.ct("uint64_t"), e.c.x.bin("+", b, off))
+    append(body, e.c.x.sx(e.c.x.asg(at, e.c.x.cast(e.ct("uint64_t"), v))))
+}
+
+// The value of the closed type variant vr from decoded field locals prefix0..m-1.
+fn (e: mut &Emitter) xBuildValueClosed(t: int, d: int, vr: int, fnames: &[]str, prefix: &str): int {
+    let ct = e.ctype(t)
+    let m = len(fnames)
+    var its: []int = []
+    for i in 0..m {
+        append(mut &its, e.c.x.desig(&(".f_" + fnames[i]), e.nm(&(prefix + intToStr(i)))))
+    }
+    let nv = e.c.pg.niche(t)
+    if nv >= 0 {
+        let u = "V_" + e.c.pg.variants[nv].name
+        if vr == nv {
+            return e.c.x.par(e.c.x.clit(e.ct(&ct), e.c.x.init([e.c.x.desig(&(".u." + u), e.c.x.init(&its))])))
+        }
+        let fd = e.c.pg.variants[nv].fields[0].clone()
+        let fenv = e.c.pg.declEnv(t)
+        let ft = e.c.pg.subst(fd.ty, &fenv)
+        let fct = e.ctype(ft)
+        let z = e.c.x.desig(&(".f_" + fd.name), e.c.x.cast(e.ct(&fct), e.c.x.lit(0)))
+        return e.c.x.par(e.c.x.clit(e.ct(&ct), e.c.x.init([e.c.x.desig(&(".u." + u), e.c.x.init(&[z]))])))
+    }
+    let tag = e.c.x.desig(".tag", e.c.x.lit(e.c.pg.variants[vr].index))
+    if m == 0 { return e.c.x.par(e.c.x.clit(e.ct(&ct), e.c.x.init([tag]))) }
+    let u = "V_" + e.c.pg.variants[vr].name
+    return e.c.x.par(e.c.x.clit(e.ct(&ct), e.c.x.init([tag, e.c.x.desig(&(".u." + u), e.c.x.init(&its))])))
+}
+
+fn (e: mut &Emitter) makeXSize(t: int, n: &str) {
+    let pty = e.xParam(t)
+    var body: []int = []
+    let k = e.tk(t)
+    if k == sema.TK_PRIM && t != sema.T_STR {
+        let nb = e.xPrimBytes(t)
+        let ss = if nb <= 8 { 8 } else { nb }
+        append(mut &body, e.c.x.sret(e.c.x.lit(ss)))
+    } else if k == sema.TK_VEC {
+        append(mut &body, e.c.x.sret(e.c.x.lit(32)))
+    } else if t == sema.T_STR {
+        let v = e.nm("v")
+        let ln = e.xfresh("xl")
+        append(mut &body, e.c.x.decl(e.ct("int64_t"), &ln, e.c.x.cast(e.ct("int64_t"), e.c.x.dot(v, "len"))))
+        let pad = e.c.x.bin("*", e.c.x.bin("/", e.c.x.bin("+", e.nm(&ln), e.c.x.lit(7)), e.c.x.lit(8)), e.c.x.lit(8))
+        append(mut &body, e.c.x.sret(e.c.x.bin("+", e.c.x.lit(8), pad)))
+    } else if k == sema.TK_ARR || k == sema.TK_FIXED {
+        let et = e.c.pg.ta(t)
+        let v = e.nm("v")
+        let s = e.xfresh("xs")
+        append(mut &body, e.c.x.decl(e.ct("int64_t"), &s, e.c.x.lit(8)))
+        let i = e.xfresh("xi")
+        let ec = e.ctype(et)
+        let elem = if k == sema.TK_ARR {
+            e.c.x.idx(e.c.x.pcast(e.c.x.ptr(e.ct(&ec)), e.c.x.arrow(v, "data")), e.nm(&i))
+        } else {
+            e.c.x.idx(e.c.x.arrow(v, "data"), e.nm(&i))
+        }
+        let g = e.glueFn(G_XSIZE, et)
+        let call = e.call(&g, [e.xRef(et, elem)])
+        let lim = if k == sema.TK_ARR { e.c.x.arrow(v, "len") } else { e.c.x.lit(e.c.pg.tb(t)) }
+        append(mut &body, e.c.x.sfor(e.c.x.decl(e.ct("int64_t"), &i, e.c.x.lit(0)),
+            e.c.x.bin("<", e.nm(&i), lim), e.c.x.post(e.nm(&i), "++")))
+        append(mut &body, e.c.x.sx(e.c.x.asg(e.nm(&s), e.c.x.bin("+", e.nm(&s), call))))
+        append(mut &body, e.c.x.send())
+        append(mut &body, e.c.x.sret(e.nm(&s)))
+    } else {
+        // record or closed type (value or boxed)
+        let d = e.c.pg.ta(t)
+        let boxed = !e.c.pg.types[d].value
+        let v = e.nm("v")
+        let s = e.xfresh("xs")
+        append(mut &body, e.c.x.decl(e.ct("int64_t"), &s, if e.c.pg.types[d].form == sx.F_RECORD { e.c.x.lit(0) } else { e.c.x.lit(8) }))
+        if e.c.pg.types[d].form == sx.F_RECORD {
+            let locs = e.derivedFields(t, d, -1, v)
+            let fts = e.derivedTypes(t, d, -1)
+            for i in 0..len(fts) {
+                let g = e.glueFn(G_XSIZE, fts[i])
+                let call = e.call(&g, [e.xRef(fts[i], locs[i])])
+                append(mut &body, e.c.x.sx(e.c.x.asg(e.nm(&s), e.c.x.bin("+", e.nm(&s), call))))
+            }
+        } else {
+            let tg = e.xfresh("xt")
+            append(mut &body, e.c.x.decl(e.ct("int64_t"), &tg, e.tagC(t, boxed, v)))
+            append(mut &body, e.c.x.sswitch(e.nm(&tg)))
+            let vs = copyInts(&e.c.pg.types[d].variants)
+            for vv in vs {
+                append(mut &body, e.c.x.scase(e.c.x.lit(e.c.pg.variants[vv].index)))
+                let locs = e.derivedFields(t, d, vv, v)
+                let fts = e.derivedTypes(t, d, vv)
+                for i in 0..len(fts) {
+                    let g = e.glueFn(G_XSIZE, fts[i])
+                    let call = e.call(&g, [e.xRef(fts[i], locs[i])])
+                    append(mut &body, e.c.x.sx(e.c.x.asg(e.nm(&s), e.c.x.bin("+", e.nm(&s), call))))
+                }
+                append(mut &body, e.c.x.sbreak())
+            }
+            append(mut &body, e.c.x.send())
+        }
+        let ret = e.c.x.cond(e.c.x.bin("<", e.nm(&s), e.c.x.lit(8)), e.c.x.lit(8), e.nm(&s))
+        append(mut &body, e.c.x.sret(ret))
+    }
+    e.define(n, "int64_t", [pty], ["v"], body, -1)
+}
+
+fn (e: mut &Emitter) makeXPut(t: int, n: &str) {
+    let pty = e.xParam(t)
+    var body: []int = []
+    let k = e.tk(t)
+    let b = e.nm("b")
+    let o = e.nm("o")
+    let v = e.nm("v")
+    if (k == sema.TK_PRIM && t != sema.T_STR) || k == sema.TK_VEC {
+        let nb = if k == sema.TK_VEC { 32 } else { e.xPrimBytes(t) }
+        let ss = if nb <= 8 { 8 } else { nb }
+        let sp = e.xfresh("xp")
+        append(mut &body, e.c.x.decl(e.ct("uint8_t*"), &sp, e.c.x.pcast(e.ct("uint8_t*"), v)))
+        for j in 0..nb {
+            let dst = e.c.x.idx(b, e.c.x.bin("+", o, e.c.x.lit(j)))
+            let src = e.c.x.idx(e.nm(&sp), e.c.x.lit(j))
+            append(mut &body, e.c.x.sx(e.c.x.asg(dst, src)))
+        }
+        for j in nb..ss {
+            let dst = e.c.x.idx(b, e.c.x.bin("+", o, e.c.x.lit(j)))
+            append(mut &body, e.c.x.sx(e.c.x.asg(dst, e.c.x.lit(0))))
+        }
+        append(mut &body, e.c.x.sx(e.c.x.asg(o, e.c.x.bin("+", o, e.c.x.lit(ss)))))
+        append(mut &body, e.c.x.sret(o))
+    } else if t == sema.T_STR {
+        let ln = e.xfresh("xl")
+        let pad = e.xfresh("xp")
+        append(mut &body, e.c.x.decl(e.ct("int64_t"), &ln, e.c.x.cast(e.ct("int64_t"), e.c.x.dot(e.nm("v"), "len"))))
+        let padExpr = e.c.x.bin("*", e.c.x.bin("/", e.c.x.bin("+", e.nm(&ln), e.c.x.lit(7)), e.c.x.lit(8)), e.c.x.lit(8))
+        append(mut &body, e.c.x.decl(e.ct("int64_t"), &pad, padExpr))
+        e.xPutU64(mut &body, b, o, e.nm(&ln))
+        let i = e.xfresh("xi")
+        let srcBytes = e.c.x.pcast(e.ct("uint8_t*"), e.c.x.dot(e.nm("v"), "p"))
+        let byte = e.c.x.cond(e.c.x.bin("<", e.nm(&i), e.nm(&ln)), e.c.x.idx(srcBytes, e.nm(&i)), e.c.x.lit(0))
+        let dst = e.c.x.idx(b, e.c.x.bin("+", o, e.c.x.bin("+", e.c.x.lit(8), e.nm(&i))))
+        append(mut &body, e.c.x.sfor(e.c.x.decl(e.ct("int64_t"), &i, e.c.x.lit(0)),
+            e.c.x.bin("<", e.nm(&i), e.nm(&pad)), e.c.x.post(e.nm(&i), "++")))
+        append(mut &body, e.c.x.sx(e.c.x.asg(dst, byte)))
+        append(mut &body, e.c.x.send())
+        append(mut &body, e.c.x.sx(e.c.x.asg(o, e.c.x.bin("+", o, e.c.x.bin("+", e.c.x.lit(8), e.nm(&pad))))))
+        append(mut &body, e.c.x.sret(o))
+    } else if k == sema.TK_ARR || k == sema.TK_FIXED {
+        let et = e.c.pg.ta(t)
+        let ec = e.ctype(et)
+        let lim = if k == sema.TK_ARR { e.c.x.arrow(v, "len") } else { e.c.x.lit(e.c.pg.tb(t)) }
+        let cnt = e.xfresh("xn")
+        append(mut &body, e.c.x.decl(e.ct("int64_t"), &cnt, lim))
+        e.xPutU64(mut &body, b, o, e.nm(&cnt))
+        append(mut &body, e.c.x.sx(e.c.x.asg(o, e.c.x.bin("+", o, e.c.x.lit(8)))))
+        let i = e.xfresh("xi")
+        let elem = if k == sema.TK_ARR {
+            e.c.x.idx(e.c.x.pcast(e.c.x.ptr(e.ct(&ec)), e.c.x.arrow(v, "data")), e.nm(&i))
+        } else {
+            e.c.x.idx(e.c.x.arrow(v, "data"), e.nm(&i))
+        }
+        let g = e.glueFn(G_XPUT, et)
+        let call = e.call(&g, [b, o, e.xRef(et, elem)])
+        append(mut &body, e.c.x.sfor(e.c.x.decl(e.ct("int64_t"), &i, e.c.x.lit(0)),
+            e.c.x.bin("<", e.nm(&i), e.nm(&cnt)), e.c.x.post(e.nm(&i), "++")))
+        append(mut &body, e.c.x.sx(e.c.x.asg(o, call)))
+        append(mut &body, e.c.x.send())
+        append(mut &body, e.c.x.sret(o))
+    } else {
+        let d = e.c.pg.ta(t)
+        let boxed = !e.c.pg.types[d].value
+        if e.c.pg.types[d].form == sx.F_RECORD {
+            let locs = e.derivedFields(t, d, -1, v)
+            let fts = e.derivedTypes(t, d, -1)
+            if len(fts) == 0 {
+                e.xPutU64(mut &body, b, o, e.c.x.lit(0))
+                append(mut &body, e.c.x.sx(e.c.x.asg(o, e.c.x.bin("+", o, e.c.x.lit(8)))))
+            }
+            for i in 0..len(fts) {
+                let g = e.glueFn(G_XPUT, fts[i])
+                let call = e.call(&g, [b, o, e.xRef(fts[i], locs[i])])
+                append(mut &body, e.c.x.sx(e.c.x.asg(o, call)))
+            }
+        } else {
+            let tg = e.xfresh("xt")
+            append(mut &body, e.c.x.decl(e.ct("int64_t"), &tg, e.tagC(t, boxed, v)))
+            e.xPutU64(mut &body, b, o, e.nm(&tg))
+            append(mut &body, e.c.x.sx(e.c.x.asg(o, e.c.x.bin("+", o, e.c.x.lit(8)))))
+            append(mut &body, e.c.x.sswitch(e.nm(&tg)))
+            let vs = copyInts(&e.c.pg.types[d].variants)
+            for vv in vs {
+                append(mut &body, e.c.x.scase(e.c.x.lit(e.c.pg.variants[vv].index)))
+                let locs = e.derivedFields(t, d, vv, v)
+                let fts = e.derivedTypes(t, d, vv)
+                for i in 0..len(fts) {
+                    let g = e.glueFn(G_XPUT, fts[i])
+                    let call = e.call(&g, [b, o, e.xRef(fts[i], locs[i])])
+                    append(mut &body, e.c.x.sx(e.c.x.asg(o, call)))
+                }
+                append(mut &body, e.c.x.sbreak())
+            }
+            append(mut &body, e.c.x.send())
+        }
+        append(mut &body, e.c.x.sret(o))
+    }
+    e.define(n, "int64_t", ["uint8_t*", "int64_t", pty], ["b", "o", "v"], body, -1)
+}
+
+fn (e: mut &Emitter) makeXGet(t: int, n: &str) {
+    let ct = e.ctype(t)
+    let boxed = e.tk(t) == sema.TK_INST && !e.c.pg.types[e.c.pg.ta(t)].value
+    var body: []int = []
+    let k = e.tk(t)
+    let b = e.nm("b")
+    let nlen = e.nm("n")
+    let op = e.nm("op")
+    let o = e.xfresh("xo")
+    append(mut &body, e.c.x.decl(e.ct("int64_t"), &o, e.c.x.pre("*", op)))
+    if (k == sema.TK_PRIM && t != sema.T_STR) || k == sema.TK_VEC {
+        let nb = if k == sema.TK_VEC { 32 } else { e.xPrimBytes(t) }
+        let ss = if nb <= 8 { 8 } else { nb }
+        e.xBounds(mut &body, e.nm(&o), ss, nlen)
+        let r = e.xfresh("xr")
+        append(mut &body, e.c.x.decl(e.ct(&ct), &r, -1))
+        let rp = e.xfresh("xrp")
+        append(mut &body, e.c.x.decl(e.ct("uint8_t*"), &rp, e.c.x.pcast(e.ct("uint8_t*"), e.c.x.pre("&", e.nm(&r)))))
+        for j in 0..nb {
+            let dst = e.c.x.idx(e.nm(&rp), e.c.x.lit(j))
+            let src = e.c.x.idx(b, e.c.x.bin("+", e.nm(&o), e.c.x.lit(j)))
+            append(mut &body, e.c.x.sx(e.c.x.asg(dst, src)))
+        }
+        append(mut &body, e.c.x.sx(e.c.x.asg(e.nm(&o), e.c.x.bin("+", e.nm(&o), e.c.x.lit(ss)))))
+        append(mut &body, e.c.x.sx(e.c.x.asg(e.c.x.pre("*", op), e.nm(&o))))
+        append(mut &body, e.c.x.sret(e.nm(&r)))
+    } else if t == sema.T_STR {
+        e.xBounds(mut &body, e.nm(&o), 8, nlen)
+        let lu = e.xfresh("xu")
+        append(mut &body, e.c.x.decl(e.ct("uint64_t"), &lu, e.c.x.at(e.ct("uint64_t"), e.c.x.bin("+", b, e.nm(&o)))))
+        let rem = e.xfresh("xr")
+        append(mut &body, e.c.x.decl(e.ct("int64_t"), &rem, e.c.x.bin("-", nlen, e.c.x.bin("+", e.nm(&o), e.c.x.lit(8)))))
+        e.xIfTrap(mut &body, e.c.x.bin(">", e.nm(&lu), e.c.x.cast(e.ct("uint64_t"), e.nm(&rem))))
+        let ln = e.xfresh("xl")
+        append(mut &body, e.c.x.decl(e.ct("int64_t"), &ln, e.c.x.cast(e.ct("int64_t"), e.nm(&lu))))
+        let pad = e.xfresh("xp")
+        append(mut &body, e.c.x.decl(e.ct("int64_t"), &pad,
+            e.c.x.bin("*", e.c.x.bin("/", e.c.x.bin("+", e.nm(&ln), e.c.x.lit(7)), e.c.x.lit(8)), e.c.x.lit(8))))
+        e.xIfTrap(mut &body, e.c.x.bin(">", e.nm(&pad), e.nm(&rem)))
+        let res = e.xfresh("xr")
+        let p = e.c.x.pcast(e.ct("char*"), e.c.x.bin("+", b, e.c.x.bin("+", e.nm(&o), e.c.x.lit(8))))
+        append(mut &body, e.c.x.decl(e.ct("lxl_str"), &res, e.call("rt_str_of", [p, e.nm(&ln)])))
+        append(mut &body, e.c.x.sx(e.c.x.asg(e.nm(&o), e.c.x.bin("+", e.nm(&o), e.c.x.bin("+", e.c.x.lit(8), e.nm(&pad))))))
+        append(mut &body, e.c.x.sx(e.c.x.asg(e.c.x.pre("*", op), e.nm(&o))))
+        append(mut &body, e.c.x.sret(e.nm(&res)))
+    } else if k == sema.TK_ARR || k == sema.TK_FIXED {
+        let et = e.c.pg.ta(t)
+        let ec = e.ctype(et)
+        e.xBounds(mut &body, e.nm(&o), 8, nlen)
+        let cu = e.xfresh("xu")
+        append(mut &body, e.c.x.decl(e.ct("uint64_t"), &cu, e.c.x.at(e.ct("uint64_t"), e.c.x.bin("+", b, e.nm(&o)))))
+        append(mut &body, e.c.x.sx(e.c.x.asg(e.nm(&o), e.c.x.bin("+", e.nm(&o), e.c.x.lit(8)))))
+        let rem = e.xfresh("xr")
+        append(mut &body, e.c.x.decl(e.ct("int64_t"), &rem, e.c.x.bin("-", nlen, e.nm(&o))))
+        e.xIfTrap(mut &body, e.c.x.bin(">", e.nm(&cu), e.c.x.cast(e.ct("uint64_t"), e.c.x.bin("/", e.nm(&rem), e.c.x.lit(8)))))
+        if k == sema.TK_FIXED {
+            e.xIfTrap(mut &body, e.c.x.bin("!=", e.nm(&cu), e.c.x.lit(e.c.pg.tb(t))))
+        }
+        let cnt = e.xfresh("xn")
+        append(mut &body, e.c.x.decl(e.ct("int64_t"), &cnt, e.c.x.cast(e.ct("int64_t"), e.nm(&cu))))
+        let rname = e.xfresh("xr")
+        if k == sema.TK_ARR {
+            append(mut &body, e.c.x.decl(e.ct("lxl_arr"), &rname,
+                e.call("rt_arr_new", [e.nm(&cnt), e.c.x.szof(e.ct(&ec))])))
+        } else {
+            append(mut &body, e.c.x.decl(e.ct(&ct), &rname, -1))
+        }
+        let i = e.xfresh("xi")
+        let elem = if k == sema.TK_ARR {
+            e.c.x.idx(e.c.x.pcast(e.c.x.ptr(e.ct(&ec)), e.c.x.dot(e.nm(&rname), "data")), e.nm(&i))
+        } else {
+            e.c.x.idx(e.c.x.dot(e.nm(&rname), "data"), e.nm(&i))
+        }
+        let g = e.glueFn(G_XGET, et)
+        let call = e.call(&g, [b, nlen, e.c.x.pre("&", e.nm(&o))])
+        let lim = if k == sema.TK_ARR { e.nm(&cnt) } else { e.c.x.lit(e.c.pg.tb(t)) }
+        append(mut &body, e.c.x.sfor(e.c.x.decl(e.ct("int64_t"), &i, e.c.x.lit(0)),
+            e.c.x.bin("<", e.nm(&i), lim), e.c.x.post(e.nm(&i), "++")))
+        append(mut &body, e.c.x.sx(e.c.x.asg(elem, call)))
+        append(mut &body, e.c.x.send())
+        append(mut &body, e.c.x.sx(e.c.x.asg(e.c.x.pre("*", op), e.nm(&o))))
+        append(mut &body, e.c.x.sret(e.nm(&rname)))
+    } else {
+        let d = e.c.pg.ta(t)
+        if e.c.pg.types[d].form == sx.F_RECORD {
+            let rname = e.xfresh("xr")
+            var refn = rname.clone()
+            if boxed {
+                append(mut &body, e.c.x.decl(e.ct(&ct), &rname,
+                    e.call("rt_alloc", [e.c.x.szof(e.c.x.pre("*", e.nm(&rname)))])))
+            } else {
+                append(mut &body, e.c.x.decl(e.ct(&ct), &rname, -1))
+                let rp = e.xfresh("xrp")
+                append(mut &body, e.c.x.decl(e.c.x.ptr(e.ct(&ct)), &rp, e.c.x.pre("&", e.nm(&rname))))
+                refn = rp
+            }
+            let locs = e.derivedFields(t, d, -1, e.nm(&refn))
+            let fts = e.derivedTypes(t, d, -1)
+            for i in 0..len(fts) {
+                let g = e.glueFn(G_XGET, fts[i])
+                let call = e.call(&g, [b, nlen, e.c.x.pre("&", e.nm(&o))])
+                append(mut &body, e.c.x.sx(e.c.x.asg(locs[i], call)))
+            }
+            if len(fts) == 0 {
+                let zloc = if boxed { e.c.x.arrow(e.nm(&refn), "_e") } else { e.c.x.dot(e.nm(&rname), "_e") }
+                append(mut &body, e.c.x.sx(e.c.x.asg(zloc, e.c.x.lit(0))))
+                e.xBounds(mut &body, e.nm(&o), 8, nlen)
+                append(mut &body, e.c.x.sx(e.c.x.asg(e.nm(&o), e.c.x.bin("+", e.nm(&o), e.c.x.lit(8)))))
+            }
+            append(mut &body, e.c.x.sx(e.c.x.asg(e.c.x.pre("*", op), e.nm(&o))))
+            append(mut &body, e.c.x.sret(e.nm(&rname)))
+        } else {
+            e.xBounds(mut &body, e.nm(&o), 8, nlen)
+            let tu = e.xfresh("xu")
+            append(mut &body, e.c.x.decl(e.ct("uint64_t"), &tu, e.c.x.at(e.ct("uint64_t"), e.c.x.bin("+", b, e.nm(&o)))))
+            append(mut &body, e.c.x.sx(e.c.x.asg(e.nm(&o), e.c.x.bin("+", e.nm(&o), e.c.x.lit(8)))))
+            let nv = len(e.c.pg.types[d].variants)
+            e.xIfTrap(mut &body, e.c.x.bin(">=", e.nm(&tu), e.c.x.cast(e.ct("uint64_t"), e.c.x.lit(nv))))
+            let tg = e.xfresh("xt")
+            append(mut &body, e.c.x.decl(e.ct("int64_t"), &tg, e.c.x.cast(e.ct("int64_t"), e.nm(&tu))))
+            let rname = e.xfresh("xr")
+            append(mut &body, e.c.x.decl(e.ct(&ct), &rname, -1))
+            if boxed {
+                append(mut &body, e.c.x.sx(e.c.x.asg(e.nm(&rname),
+                    e.call("rt_alloc", [e.c.x.szof(e.c.x.pre("*", e.nm(&rname)))]))))
+            }
+            append(mut &body, e.c.x.sswitch(e.nm(&tg)))
+            let vs = copyInts(&e.c.pg.types[d].variants)
+            for vv in vs {
+                append(mut &body, e.c.x.scase(e.c.x.lit(e.c.pg.variants[vv].index)))
+                let fnames = e.fieldNames(d, vv)
+                let fts = e.derivedTypes(t, d, vv)
+                if boxed {
+                    append(mut &body, e.c.x.sx(e.c.x.asg(e.c.x.arrow(e.nm(&rname), "tag"),
+                        e.c.x.lit(e.c.pg.variants[vv].index))))
+                    let locs = e.derivedFields(t, d, vv, e.nm(&rname))
+                    for i in 0..len(fts) {
+                        let g = e.glueFn(G_XGET, fts[i])
+                        let call = e.call(&g, [b, nlen, e.c.x.pre("&", e.nm(&o))])
+                        append(mut &body, e.c.x.sx(e.c.x.asg(locs[i], call)))
+                    }
+                } else {
+                    let pref = e.xfresh("xc") + "_"
+                    for i in 0..len(fts) {
+                        let fnm = pref + intToStr(i)
+                        let g = e.glueFn(G_XGET, fts[i])
+                        let call = e.call(&g, [b, nlen, e.c.x.pre("&", e.nm(&o))])
+                        append(mut &body, e.c.x.decl(e.ct(&(e.ctype(fts[i]))), &fnm, call))
+                    }
+                    let built = e.xBuildValueClosed(t, d, vv, &fnames, &pref)
+                    append(mut &body, e.c.x.sx(e.c.x.asg(e.nm(&rname), built)))
+                }
+                append(mut &body, e.c.x.sbreak())
+            }
+            append(mut &body, e.c.x.send())
+            append(mut &body, e.c.x.sx(e.c.x.asg(e.c.x.pre("*", op), e.nm(&o))))
+            append(mut &body, e.c.x.sret(e.nm(&rname)))
+        }
+    }
+    e.define(n, &ct, ["uint8_t*", "int64_t", "int64_t*"], ["b", "n", "op"], body, -1)
+    // The top-level wrapper H_XGET calls: it owns the cursor local.
+    let top = n + "_top"
+    var tbody: []int = []
+    let io = e.xfresh("xo")
+    append(mut &tbody, e.c.x.decl(e.ct("int64_t"), &io, e.c.x.lit(0)))
+    let rv = e.xfresh("xr")
+    append(mut &tbody, e.c.x.decl(e.ct(&ct), &rv, e.call(n, [e.nm("b"), e.nm("n"), e.c.x.pre("&", e.nm(&io))])))
+    append(mut &tbody, e.c.x.sret(e.nm(&rv)))
+    e.define(&top, &ct, ["uint8_t*", "int64_t"], ["b", "n"], tbody, -1)
 }
 
 // ---- holes
@@ -2025,6 +2478,41 @@ fn (e: mut &Emitter) hole(i: int, holes: &[]ck.Hole, env: &[]int, name: &str, re
             sx.failText(why)
         }
         return e.c.x.lit(e.c.pg.cellEndpointsValue(t))
+    }
+    if k == ck.H_CELLDEEP {
+        let t = e.c.pg.subst(h.t, env)
+        let why = e.c.pg.cellDeepError(t)
+        if len(why) > 0 {
+            let ln = if h.x >= 0 { h.x } else { 0 }
+            if h.r >= 0 { sx.fail(e.c.pg.mods[h.r].fname, ln, why) }
+            sx.failText(why)
+        }
+        return e.c.x.lit(e.c.pg.cellDeepValue(t))
+    }
+    if k == ck.H_XSIZE || k == ck.H_XPUT || k == ck.H_XGET {
+        let t = e.c.pg.subst(h.t, env)
+        let why = e.c.pg.cellXferError(t)
+        if len(why) > 0 {
+            let ln = if h.x >= 0 { h.x } else { 0 }
+            if h.r >= 0 { sx.fail(e.c.pg.mods[h.r].fname, ln, why) }
+            sx.failText(why)
+        }
+        if k == ck.H_XSIZE {
+            e.fill(h.args[0], holes, env, name, res)
+            let g = e.glueFn(G_XSIZE, t)
+            return e.call(&g, [h.args[0]])
+        }
+        if k == ck.H_XPUT {
+            e.fill(h.args[0], holes, env, name, res)
+            e.fill(h.args[1], holes, env, name, res)
+            let g = e.glueFn(G_XPUT, t)
+            return e.call(&g, [h.args[0], e.c.x.lit(0), h.args[1]])
+        }
+        e.fill(h.args[0], holes, env, name, res)
+        e.fill(h.args[1], holes, env, name, res)
+        let g = e.glueFn(G_XGET, t)
+        let top = g + "_top"
+        return e.call(&top, [h.args[0], h.args[1]])
     }
     if k == ck.H_CL { return e.nm(&(name + "_c" + intToStr(h.f))) }
     if k == ck.H_TRAMP {
