@@ -7,26 +7,32 @@
    anonymous mmap (rt_ring_mmap), never the keyed heap.
 
    First iteration: one mmap per buffer, a bounded table of 4096 reusable
-   slots, and no public views. A handle is nonzero positive and follows the
+   slots, and no slab cache. A handle is nonzero positive and follows the
    tier-B word of design 9.2:
 
        kind:8 | gen:24 | index:32
 
-   with kind RT_ARENA_KIND. The generation is bumped whenever a slot is
+   with an arena kind: RT_ARENA_KIND_BUF (ArenaBuf, 1), RT_ARENA_KIND_STR
+   (ArenaStr, 3) or RT_ARENA_KIND_ARR (ArenaArray, 4); RT_XFER_KIND (2) is
+   separate in cell_xfer.inc. The generation is bumped whenever a slot is
    allocated, so a stale handle never names its reused slot. owner is a Cell
    id, RT_ARENA_TRANSIT while the handle is in a message, or RT_ARENA_NONE on
-   a free slot. Every operation validates the generation, index, state and
-   owner before touching a slot; data() and len() require the calling Cell to
-   be the owner (a transit handle or another Cell's handle returns 0).
-   Zero-length buffers get one anonymous page so the owner's data() still
-   returns a non-NULL pointer, and oversized or negative sizes fail before
+   a free slot. Every operation validates the generation, index, state, kind
+   and owner before touching a slot; data() and len() require the calling Cell
+   to be the owner (a transit handle or another Cell's handle returns 0).
+   Zero-length buffers get one anonymous page so the owner's data() and views
+   still return a non-NULL pointer, and oversized or negative sizes fail before
    mapping. Mapping, slot claim, clearing and unmapping each happen inside one
    critical section, so a fault escalates instead of leaking a mapping.
 
        int64_t lxllib_arena_alloc(int64_t n);
+       int64_t lxllib_arena_alloc_kind(int64_t n, int64_t kind);
        void    lxllib_arena_drop(int64_t h);
        void*   lxllib_arena_data(int64_t h);
        int64_t lxllib_arena_len(int64_t h);
+       lxl_slice lxllib_arena_view(int64_t h, int64_t elem);
+       lxl_str lxllib_arena_str_view(int64_t h);
+       int64_t lxllib_arena_array_new(lxl_slice xs, int64_t elem);
        static int  rt_arena_publish_locked(uint64_t h, unsigned from);
        static int  rt_arena_adopt_locked(uint64_t h, unsigned to);
        static void rt_arena_discard_locked(uint64_t h);
@@ -39,7 +45,10 @@
    publish/adopt move ownership through RT_ARENA_TRANSIT; discard releases a
    transit slot with no receiver. Each release clears the slot and unmaps
    exactly its mapping, and rt_arena_live_count() is a lock-free atomic load
-   for LXL_CHECK. */
+   for LXL_CHECK. ArenaStr stores its bytes plus a trailing NUL (slot len is
+   byte count + 1); its view has len slot_len - 1 and cap 0. ArenaArray stores
+   count * elem bytes and its view has len slot_len / elem. All three kinds
+   share the same 4096-slot table and 1 GiB per-allocation cap. */
 
 #ifndef RT_CELL_ARENA_INC
 #define RT_CELL_ARENA_INC
@@ -47,7 +56,9 @@
 #define RT_ARENA_MAX 4096u
 #define RT_ARENA_PAGE 4096u
 #define RT_ARENA_MAX_LEN (1ull << 30)   /* 1 GiB: reject oversized buffers before mmap */
-#define RT_ARENA_KIND 1u                /* kind byte of an ArenaBuf handle */
+#define RT_ARENA_KIND_BUF 1u            /* kind byte of an ArenaBuf handle */
+#define RT_ARENA_KIND_STR 3u            /* kind byte of an ArenaStr handle */
+#define RT_ARENA_KIND_ARR 4u            /* kind byte of an ArenaArray handle */
 #define RT_ARENA_GEN_MASK 0xffffffu
 #define RT_ARENA_TRANSIT RT_RING_TRANSIT
 #define RT_ARENA_NONE RT_RING_NONE
@@ -62,8 +73,8 @@ typedef struct rt_arena_slot {
     uint64_t len;           /* requested length in bytes */
     uint32_t gen;           /* 24-bit generation, never 0 for a live slot */
     uint32_t owner;         /* Cell id, RT_ARENA_TRANSIT, or RT_ARENA_NONE */
+    uint32_t kind;          /* RT_ARENA_KIND_BUF, RT_ARENA_KIND_STR or RT_ARENA_KIND_ARR */
     uint32_t state;         /* RT_ARENA_FREE or RT_ARENA_LIVE */
-    uint32_t pad;
 } rt_arena_slot;
 
 static rt_arena_slot rt_arena_slots[RT_ARENA_MAX];
@@ -81,20 +92,25 @@ static inline uint32_t rt_arena_next_gen(uint32_t g) {
     return g ? g : 1u;
 }
 
-static inline uint64_t rt_arena_handle(uint32_t idx, uint32_t gen) {
-    return ((uint64_t)RT_ARENA_KIND << 56) | ((uint64_t)(gen & RT_ARENA_GEN_MASK) << 32) | (uint64_t)idx;
+static inline int rt_arena_kind_ok(uint32_t kind) {
+    return kind == RT_ARENA_KIND_BUF || kind == RT_ARENA_KIND_STR || kind == RT_ARENA_KIND_ARR;
+}
+
+static inline uint64_t rt_arena_handle(uint32_t kind, uint32_t idx, uint32_t gen) {
+    return ((uint64_t)kind << 56) | ((uint64_t)(gen & RT_ARENA_GEN_MASK) << 32) | (uint64_t)idx;
 }
 
 /* Validate a handle and return its live slot, or 0. Caller holds rt_ring_lock(). */
 static inline rt_arena_slot* rt_arena_slot_locked(uint64_t h) {
     if (!h || (h >> 63)) return 0;
-    if ((uint32_t)(h >> 56) != RT_ARENA_KIND) return 0;
+    uint32_t kind = (uint32_t)(h >> 56);
+    if (!rt_arena_kind_ok(kind)) return 0;
     uint32_t idx = (uint32_t)h;
     if (idx >= RT_ARENA_MAX) return 0;
     uint32_t gen = (uint32_t)((h >> 32) & RT_ARENA_GEN_MASK);
     if (!gen) return 0;
     rt_arena_slot* s = &rt_arena_slots[idx];
-    if (s->state != RT_ARENA_LIVE || s->gen != gen || !s->p) return 0;
+    if (s->state != RT_ARENA_LIVE || s->gen != gen || s->kind != kind || !s->p) return 0;
     uint32_t ow = s->owner;
     if (ow != RT_ARENA_TRANSIT && ow >= RT_RING_MAX_CELLS) return 0;
     return s;
@@ -114,25 +130,43 @@ static inline uint32_t rt_arena_find_free_locked(void) {
     return RT_ARENA_MAX;
 }
 
-/* Clear a live slot and account for it; caller holds rt_ring_lock().
-   Returns the mapping and its length unless owner did not match. */
+/* Clear a live slot and account for it; caller holds rt_ring_lock(). */
 static inline void rt_arena_clear_locked(rt_arena_slot* s, void** p_out, size_t* n_out) {
     *p_out = s->p;
     *n_out = rt_arena_map_len(s->len);
     s->p = 0;
     s->len = 0;
+    s->kind = 0;
     s->owner = RT_ARENA_NONE;
     s->state = RT_ARENA_FREE;
     __atomic_sub_fetch(&rt_arena_live, 1, __ATOMIC_ACQ_REL);
 }
 
-/* ---- ABI ---- */
-
-int64_t lxllib_arena_alloc(int64_t n) {
-    if (n < 0 || (uint64_t)n > RT_ARENA_MAX_LEN) return 0;
-    uint64_t want = (uint64_t)n;
+/* Map a fresh slot of kind and length want bytes; caller holds rt_ring_lock(). */
+static int64_t rt_arena_alloc_locked(unsigned owner, uint64_t want, uint32_t kind, void** p_out) {
     size_t maplen = rt_arena_map_len(want);
     if (!maplen) return 0;
+    uint32_t idx = rt_arena_find_free_locked();
+    if (idx >= RT_ARENA_MAX) return 0;
+    void* p = rt_ring_mmap(maplen);
+    if (!p) return 0;
+    rt_arena_slot* s = &rt_arena_slots[idx];
+    uint32_t gen = rt_arena_next_gen(s->gen);
+    s->p = p;
+    s->len = want;
+    s->gen = gen;
+    s->owner = (uint32_t)owner;
+    s->kind = kind;
+    s->state = RT_ARENA_LIVE;
+    __atomic_add_fetch(&rt_arena_live, 1, __ATOMIC_ACQ_REL);
+    if (p_out) *p_out = p;
+    return (int64_t)rt_arena_handle(kind, idx, gen);
+}
+
+/* ---- ABI ---- */
+
+static int64_t rt_arena_alloc_abi(int64_t n, uint32_t kind) {
+    if (n < 0 || (uint64_t)n > RT_ARENA_MAX_LEN) return 0;
     rt_cell* self = RTC()->self;
     if (!self) return 0;
     unsigned owner = self->id;
@@ -141,26 +175,21 @@ int64_t lxllib_arena_alloc(int64_t n) {
     /* Probe, map and claim in one critical section: a fault after the mapping
        exists escalates rather than leaking it, and a full table maps nothing. */
     rt_ring_lock();
-    uint32_t idx = rt_arena_find_free_locked();
-    if (idx >= RT_ARENA_MAX) {
-        rt_ring_unlock();
-        return 0;
-    }
-    void* p = rt_ring_mmap(maplen);
-    if (!p) {
-        rt_ring_unlock();
-        return 0;
-    }
-    rt_arena_slot* s = &rt_arena_slots[idx];
-    uint32_t gen = rt_arena_next_gen(s->gen);
-    s->p = p;
-    s->len = want;
-    s->gen = gen;
-    s->owner = (uint32_t)owner;
-    s->state = RT_ARENA_LIVE;
-    __atomic_add_fetch(&rt_arena_live, 1, __ATOMIC_ACQ_REL);
+    int64_t h = rt_arena_alloc_locked(owner, (uint64_t)n, kind, 0);
     rt_ring_unlock();
-    return (int64_t)rt_arena_handle(idx, gen);
+    return h;
+}
+
+int64_t lxllib_arena_alloc(int64_t n) {
+    return rt_arena_alloc_abi(n, RT_ARENA_KIND_BUF);
+}
+
+/* The kind-3 allocator used by lib/cell's arenaStr: the library still fills
+   the bytes itself (strToBytes + copy + trailing NUL); this only claims an
+   ArenaStr slot so the kind-checked registry and str_view stay type-safe. */
+int64_t lxllib_arena_alloc_kind(int64_t n, int64_t kind) {
+    if (kind < 0 || kind > 255 || !rt_arena_kind_ok((uint32_t)kind)) return 0;
+    return rt_arena_alloc_abi(n, (uint32_t)kind);
 }
 
 void lxllib_arena_drop(int64_t h) {
@@ -208,6 +237,71 @@ int64_t lxllib_arena_len(int64_t h) {
     int64_t n = (s && s->owner == owner) ? (int64_t)s->len : 0;
     rt_ring_unlock();
     return n;
+}
+
+/* Zero-copy view of an ArenaBuf (elem 1) or ArenaArray (elem element bytes):
+   the owner Cell sees {p, len / elem}, or {0, 0} for an invalid, stale,
+   wrong-owner or transit handle. A zero-length buffer still returns its
+   non-NULL page pointer with len 0. */
+lxl_slice lxllib_arena_view(int64_t h, int64_t elem) {
+    lxl_slice out = {0, 0};
+    if (h <= 0 || elem <= 0) return out;
+    rt_cell* self = RTC()->self;
+    if (!self) return out;
+    unsigned owner = self->id;
+    if (owner >= RT_RING_MAX_CELLS) return out;
+    rt_ring_lock();
+    rt_arena_slot* s = rt_arena_slot_locked((uint64_t)h);
+    if (s && s->owner == owner && (s->kind == RT_ARENA_KIND_BUF || s->kind == RT_ARENA_KIND_ARR) &&
+            (s->kind != RT_ARENA_KIND_BUF || elem == 1) &&
+            ((uint64_t)s->len % (uint64_t)elem) == 0) {
+        out.data = s->p;
+        out.len = (int64_t)(s->len / (uint64_t)elem);
+    }
+    rt_ring_unlock();
+    return out;
+}
+
+/* Zero-copy &str view of an ArenaStr: the slot holds length bytes plus a
+   trailing NUL, and the view has cap 0 so it is never freed. Invalid, stale,
+   wrong-owner and transit handles return {0, 0, 0}. */
+lxl_str lxllib_arena_str_view(int64_t h) {
+    lxl_str out = {0, 0, 0};
+    if (h <= 0) return out;
+    rt_cell* self = RTC()->self;
+    if (!self) return out;
+    unsigned owner = self->id;
+    if (owner >= RT_RING_MAX_CELLS) return out;
+    rt_ring_lock();
+    rt_arena_slot* s = rt_arena_slot_locked((uint64_t)h);
+    if (s && s->owner == owner && s->kind == RT_ARENA_KIND_STR && s->len >= 1) {
+        out.p = (char*)s->p;
+        out.len = (uint32_t)(s->len - 1);
+        out.cap = 0;
+    }
+    rt_ring_unlock();
+    return out;
+}
+
+/* Allocate a kind-4 ArenaArray slot holding count * elem bytes copied from xs.
+   The count * elem overflow, table-full, mapping and copy faults are handled
+   inside one critical section like lxllib_arena_alloc: a fault during the copy
+   escalates rather than leaking a mapping. */
+int64_t lxllib_arena_array_new(lxl_slice xs, int64_t elem) {
+    if (elem <= 0 || xs.len < 0) return 0;
+    if ((uint64_t)xs.len > RT_ARENA_MAX_LEN / (uint64_t)elem) return 0;
+    uint64_t bytes = (uint64_t)xs.len * (uint64_t)elem;
+    if (bytes > 0 && !xs.data) return 0;
+    rt_cell* self = RTC()->self;
+    if (!self) return 0;
+    unsigned owner = self->id;
+    if (owner >= RT_RING_MAX_CELLS) return 0;
+    rt_ring_lock();
+    void* p = 0;
+    int64_t h = rt_arena_alloc_locked(owner, bytes, RT_ARENA_KIND_ARR, &p);
+    if (h != 0 && bytes > 0) memcpy(p, xs.data, (size_t)bytes);
+    rt_ring_unlock();
+    return h;
 }
 
 /* Move a sender's handle into a message: owner := RT_ARENA_TRANSIT. */

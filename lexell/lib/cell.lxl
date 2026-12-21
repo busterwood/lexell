@@ -21,17 +21,18 @@
 // Rx[T], each owned and closed when dropped. send parks while the ring is full, recv parks
 // while it is empty; dropping the Tx ends the stream as Closed, and dropping the Rx makes sends
 // fail with SendError.Closed(v) (v is returned). T may be plain data of at most 64 bytes
-// (design/cells.md 9 tier A), an ArenaBuf handle (tier B), a value record message with top-level
-// cell.Tx[U] endpoint fields (Tx-only prototype for AC3; at most 8 endpoints, non-endpoint fields
-// plain, record at most 64 bytes), or a tier-C deep-send value: str, []T, fixed arrays, and
-// value/boxed records and closed types without drop methods whose fields are deep-send. Deep
-// sends serialize pointer-free into a key-0 transit blob and consume the sender's value;
-// receives decode fresh heap parts in the receiver's Cell and free the blob. Pointers, borrows,
-// slices, functions/closures/boxes, interfaces, rc, task.Shared and nested cell handles are
-// rejected. Each endpoint's U is a sendable channel payload (plain, ArenaBuf or deep-send). A Tx
-// or Rx endpoint outside a message is still allowed as spawn's argument directly or in a
-// Ports[I, O] pair (with sendable I and O). The prototype allows at most 4096 live transit blobs
-// process-wide (one key-0 mmap each, up to 1 GiB each); its form is native x86-64 layout.
+// (design/cells.md 9 tier A), an arena handle: ArenaBuf, ArenaStr or ArenaArray[T: copy] (tier B),
+// a value record message with top-level cell.Tx[U] endpoint fields (Tx-only prototype for AC3; at
+// most 8 endpoints, non-endpoint fields plain, record at most 64 bytes), or a tier-C deep-send
+// value: str, []T, fixed arrays, and value/boxed records and closed types without drop methods
+// whose fields are deep-send. Deep sends serialize pointer-free into a key-0 transit blob and
+// consume the sender's value; receives decode fresh heap parts in the receiver's Cell and free the
+// blob. Pointers, borrows, slices, functions/closures/boxes, interfaces, rc, task.Shared and nested
+// cell handles are rejected. Each endpoint's U is a sendable channel payload (plain, an arena
+// handle or deep-send). A Tx or Rx endpoint outside a message is still allowed as spawn's argument
+// directly or in a Ports[I, O] pair (with sendable I and O). The prototype allows at most 4096
+// live transit blobs process-wide (one key-0 mmap each, up to 1 GiB each); its form is native
+// x86-64 layout.
 //
 //     let cell.Pipe{tx: ptx, rx: prx} = cell.channel[Msg](64)
 //     let h = cell.spawn(serve, prx).unwrap()
@@ -40,12 +41,14 @@
 //     ...
 //     let n = h.join().unwrap()
 //
-// Large buffers cross Cells without copying: cell.arenaBuf(n) allocates a key-0 Exchange Arena
-// buffer and returns an owned, unique ArenaBuf handle (Err(CellError.NoMemory) when the arena
-// cannot allocate). Sending an ArenaBuf moves its handle; every Cell sees the same bytes and the
-// receiver adopts ownership. size, get, set, fill and crc32c access the bytes with bounds checks,
-// and address is the numeric data address for the AC4 identity test only. No raw pointer or view
-// escapes this module; dropping the last owner frees the block.
+// Large values cross Cells without copying: cell.arenaBuf(n), cell.arenaStr(s) and
+// cell.arenaArray[T](xs) allocate key-0 Exchange Arena blocks and return owned, unique ArenaBuf,
+// ArenaStr and ArenaArray[T] handles (Err(CellError.NoMemory) when the arena cannot allocate).
+// Sending a handle moves it; every Cell sees the same bytes and the receiver adopts ownership.
+// bytes()/bytesMut(), str() and items() are zero-copy borrow views of the block; size, get, set,
+// fill and crc32c access the bytes with bounds checks, and address is the numeric data address
+// for the AC4 identity test only. The private raw externs do not escape this module; dropping the
+// last owner frees the block.
 //
 // spawn starts the Cell and returns an owned Handle. join consumes the Handle, waits for the
 // Cell to end and gives its result or fault; the Cell's slot is freed before join returns.
@@ -86,14 +89,17 @@ extern "c" fn xRingPut(r: ptr, p: ptr, wait: int): int as "lxllib_x_ring_put"
 extern "c" fn xRingGet(r: ptr, wait: int): int as "lxllib_x_ring_get"
 
 // The Exchange Arena's C ABI (design/cells.md 9.5). The handle is a unique nonzero int; 0 means
-// allocation failed. Data stays in key-0 arena memory and is reached only through ArenaBuf.
+// allocation failed. Data stays in key-0 arena memory and is reached only through ArenaBuf,
+// ArenaStr and ArenaArray (and their borrow views).
 extern "c" fn arenaAlloc(n: int): int as "lxllib_arena_alloc"
+extern "c" fn arenaAllocKind(n: int, kind: int): int as "lxllib_arena_alloc_kind"
 extern "c" fn arenaDrop(h: int) as "lxllib_arena_drop"
 extern "c" fn arenaLen(h: int): int as "lxllib_arena_len"
 extern "c" fn arenaData(h: int): ptr as "lxllib_arena_data"
 extern "c" fn arenaFill(h: int, v: int) as "lxllib_arena_fill"
 extern "c" fn arenaCrc32c(h: int): u32 as "lxllib_arena_crc32c"
 extern "c" fn arenaAddress(h: int): int as "lxllib_arena_address"
+extern "c" fn arenaCopyIn(dst: ptr, at: int, src: &[byte], n: int) as "lxllib_copy_in"
 
 // Why a Cell could not be started, or a Cell operation failed.
 // Spawn: lxllib_cell_spawn returned NULL (the process could not start another Cell).
@@ -441,7 +447,8 @@ pub fn (r: mut &Rx[T]) drop() {
 
 // One Exchange Arena buffer (design/cells.md 9.5): an owned, unique handle to a block in key-0
 // arena memory. Sending an ArenaBuf moves the handle (tier B); the data stays where it is and
-// every Cell sees the same bytes. The handle is private, and no raw pointer or view is exposed.
+// every Cell sees the same bytes. The handle is private. bytes() and bytesMut() lend the block
+// as zero-copy views; they panic on a released handle.
 pub type ArenaBuf = value record { h: int }
 
 // Allocates n bytes in the Exchange Arena. Err(CellError.NoMemory) when the arena cannot
@@ -475,6 +482,18 @@ pub fn (b: &ArenaBuf) size(): int {
     return arenaLen(b.h)
 }
 
+// The buffer's bytes as a zero-copy shared view (panics on a released handle).
+pub fn (b: &ArenaBuf) bytes(): &[byte] {
+    if b.h == 0 { panic("cell.ArenaBuf.bytes: the buffer has been released") }
+    return cellArenaView[byte](b.h)
+}
+
+// The buffer's bytes as a zero-copy mutable view (panics on a released handle).
+pub fn (b: mut &ArenaBuf) bytesMut(): mut &[byte] {
+    if b.h == 0 { panic("cell.ArenaBuf.bytesMut: the buffer has been released") }
+    return cellArenaViewMut[byte](b.h)
+}
+
 // Byte i (bounds-checked).
 pub fn (b: &ArenaBuf) get(i: int): byte {
     b.check(i, "get")
@@ -504,6 +523,78 @@ pub fn (b: &ArenaBuf) crc32c(): u32 {
 pub fn (b: &ArenaBuf) address(): int {
     if b.h == 0 { return 0 }
     return arenaAddress(b.h)
+}
+
+// One Exchange Arena string (design/cells.md 9.5): an owned, unique handle to a key-0 block
+// holding the string's bytes and a trailing NUL. Sending moves the handle (tier B); str() is a
+// zero-copy &str of the stored length (embedded NULs are kept) and panics on a released handle.
+pub type ArenaStr = value record { h: int }
+
+// Copies s's bytes into the Exchange Arena and returns an owned ArenaStr. Err(CellError.NoMemory)
+// when the arena cannot allocate; the empty string is valid.
+pub fn arenaStr(s: &str): Result[ArenaStr, CellError] {
+    let n = len(s)
+    let h = arenaAllocKind(n + 1, 3)   // kind 3: an ArenaStr slot
+    if h == 0 { return Err(CellError.NoMemory) }
+    let p = arenaData(h)
+    if isNull(p) {
+        arenaDrop(h)
+        return Err(CellError.NoMemory)
+    }
+    let b = strToBytes(s)
+    if n > 0 { arenaCopyIn(p, 0, &b, n) }
+    ffi.poke(p, n, byte(0))
+    return Ok(ArenaStr{h: h})
+}
+
+// Frees the block. A released handle has h == 0, so a drop (or a second drop) is a no-op.
+pub fn (s: mut &ArenaStr) drop() {
+    if s.h != 0 {
+        let h = replace(mut &s.h, 0)
+        arenaDrop(h)
+    }
+}
+
+// The stored bytes as a zero-copy &str: len is the source length, not counting the trailing NUL.
+// Panics when the handle has been released.
+pub fn (s: &ArenaStr) str(): &str {
+    if s.h == 0 { panic("cell.ArenaStr.str: the string has been released") }
+    return cellArenaStrView(s.h)
+}
+
+// One Exchange Arena array (design/cells.md 9.5): an owned, unique handle to a key-0 block of
+// count * sizeof(T) bytes. T must be a copy type. Sending moves the handle (tier B); items() is a
+// zero-copy view and panics on a released handle.
+pub type ArenaArray[T: copy] = value record { h: int }
+
+// Copies xs's elements into the Exchange Arena and returns an owned ArenaArray[T].
+// Err(CellError.NoMemory) when the arena cannot allocate or the element count would exceed 1 GiB.
+// A zero-length slice is valid.
+pub fn arenaArray[T: copy](xs: &[T]): Result[ArenaArray[T], CellError] {
+    let h = cellArenaArrayNew[T](xs)
+    if h == 0 { return Err(CellError.NoMemory) }
+    return Ok(ArenaArray[T]{h: h})
+}
+
+// Frees the block. A released handle has h == 0, so a drop (or a second drop) is a no-op.
+pub fn (a: mut &ArenaArray[T]) drop() {
+    if a.h != 0 {
+        let h = replace(mut &a.h, 0)
+        arenaDrop(h)
+    }
+}
+
+// The elements as a zero-copy shared slice. Panics when the handle has been released.
+pub fn (a: &ArenaArray[T]) items(): &[T] {
+    if a.h == 0 { panic("cell.ArenaArray.items: the array has been released") }
+    return cellArenaView[T](a.h)
+}
+
+// The bytes of s, preserving embedded NULs and length (the arena string helper).
+fn strToBytes(s: &str): []byte {
+    var b = array(len(s), byte(0))
+    for i in 0..len(s) { b[i] = s[i] }
+    return b
 }
 
 // This Cell's number: 0 for main (Cell 0), 1.. for workers.

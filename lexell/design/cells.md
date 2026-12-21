@@ -1202,22 +1202,43 @@ accepted.
   arena and fds. A child that never observes cancellation can still hold the
   parent's reclamation waiting; a fault in the tiny launch critical section
   escalates to process default action.
-- **ArenaBuf (prototype).** `cell.ArenaBuf` is an owned handle
-  (`{ h: int }`, private, with drop). `cell.arenaBuf(n)` allocates a key-0
-  mmap tracked by a 4096-slot, generation-checked registry
-  (`cell_arena.inc`); allocation, ownership transfer through channel
-  queues, release and reclamation use the ring directory lock. An arena ring
-  carries only the 8-byte handle and validates publishing/adoption against
-  ownership; closing an Rx or faulting a Cell discards or reclaims queued
-  and owned handles. This prototype has one mmap per buffer, no slab cache,
-  no public views or explicit FFI pinning, and no `ArenaStr`/`ArenaArray`.
-  Compiler checks admit the canonical `ArenaBuf` only at the top-level
-  channel element, Rx/Tx/Ports element positions, and the `U` of an endpoint
-  message's `cell.Tx[U]` field.
+- **Exchange Arena handles (prototype).** `cell.ArenaBuf`, `cell.ArenaStr`
+  and `cell.ArenaArray[T: copy]` are owned handles (`{ h: int }`, private,
+  with drop). `cell.arenaBuf(n)`, `cell.arenaStr(s)` and
+  `cell.arenaArray[T](xs)` allocate key-0 mmaps tracked by one shared
+  4096-slot, generation-checked registry (`cell_arena.inc`); allocation,
+  ownership transfer through channel queues, release and reclamation use the
+  ring directory lock. The slot records a kind and handles encode
+  `kind:8 | gen:24 | index:32`: buffer kind 1, string kind 3, array kind 4
+  (`RT_XFER_KIND=2` is the separate transit blob registry in `cell_xfer.inc`);
+  validation requires the handle kind to be an arena kind and match the slot
+  kind, while publish/adopt/discard/reclaim are kind-agnostic. `arenaStr`
+  allocates a kind-3 slot with the library's `arenaAllocKind` helper and
+  copies the bytes itself (`strToBytes` + `copyIn` + trailing NUL), preserving
+  embedded NULs and exact length. Views and allocation are compiler-only
+  builtins in `lib/cell.lxl` lowered to `lxllib_arena_view`,
+  `lxllib_arena_str_view` and `lxllib_arena_array_new`, declared only in
+  `native/lxlrt_cells.h` (appended to `rtx_cells.lxl`'s HEADER; ordinary
+  `rtx.lxl` is byte-identical): `b.bytes()`/`b.bytesMut()` and `a.items()`
+  return zero-copy slices (with a compile-time copy check on T), `s.str()`
+  returns a `&str` view with cap 0, and `arenaArray` copies `count * elem`
+  bytes into a kind-4 slot inside the ring-lock critical section (so a fault
+  during the copy escalates rather than leaking). The returned borrows are
+  rooted at the handle's variable, so the borrow checker freezes mutation and
+  moves while a view lives and allows a helper to return a view of its handle
+  parameter. An arena ring carries only the 8-byte handle and validates
+  publishing/adoption against ownership; closing an Rx or faulting a Cell
+  discards or reclaims queued and owned handles of every kind. This prototype
+  has one mmap per block, no slab cache, and no explicit FFI pinning. Compiler
+  checks admit the canonical handles at the top-level channel element,
+  Rx/Tx/Ports element positions, and the `U` of an endpoint message's
+  `cell.Tx[U]` field; nested arena handles inside tier-C deep values remain
+  rejected.
 - **Endpoint messages (Tx-only prototype).** A channel payload `T` can be a
   `value record` with top-level canonical `cell.Tx[U]` fields (`U` a sendable
-  channel payload: plain, `ArenaBuf` or a deep-send type; no explicit drop, up
-  to 8 fields, total ≤64 bytes). The compiler computes field offsets into a
+  channel payload: plain, an arena handle (`ArenaBuf`, `ArenaStr`,
+  `ArenaArray[T: copy]`) or a deep-send type; no explicit drop, up to 8 fields,
+  total ≤64 bytes). The compiler computes field offsets into a
   packed descriptor passed to ring creation; direct/self endpoint-message
   types and `Rx` fields are rejected. Ring ownership moves carried `Tx` sides
   sender → `RT_RING_TRANSIT` on send and transit → receiver on receive under
@@ -1233,8 +1254,8 @@ accepted.
   without a `drop` method whose fields are deep-send; a plain payload larger
   than 64 bytes also takes this tier. `ptr`, borrows, slices, function types,
   closures, `box`/`box fn`, interfaces, `rc`/`task.Shared`, types with `drop`
-  and nested cell handles (`Tx`, `Rx`, `Ports`, `ArenaBuf`, `Handle`, `Pipe`)
-  are rejected. Direct spawn arguments that are not endpoints and spawn
+  and nested cell handles (`Tx`, `Rx`, `Ports`, `ArenaBuf`, `ArenaStr`,
+  `ArenaArray`, `Handle`, `Pipe`) are rejected. Direct spawn arguments that are not endpoints and spawn
   results remain plain; ownership moves only at the top level, never through
   a handle nested inside a deep value.
   - **Codec.** `emit.lxl` generates `G_XSIZE`, `G_XPUT` and `G_XGET` glue
@@ -1300,9 +1321,9 @@ accepted.
   verification yet, uses a native x86-64 prototype form (not a portable wire
   format), allows at most 4096 live transit blobs process-wide (one key-0 mmap
   each, up to 1 GiB each), panics on blob allocation failure, and scans the
-  blob registry under the ring directory lock. There are no
-  `ArenaStr`/`ArenaArray`, borrow views, WAL, persistence or recovery in this
-  subset; raw `ffi`/C bypasses the fence and keys are not a security boundary.
+  blob registry under the ring directory lock. There is no WAL, persistence
+  or recovery in this subset; raw `ffi`/C bypasses the fence and keys are not a
+  security boundary.
   The worker joins its helpers and closes its epoll and helper eventfd
   separately from tracked descriptors. Stdio and C-library resources are not
   tracked.
@@ -1376,6 +1397,24 @@ accepted.
   passed (193 fixtures); `doc_check.py docs/lang/cells.md` passed its 2
   examples. The deep fixtures are native x86-64 only like the rest of the
   subset.
+- **Arena views, strings and arrays:** 35 new `arena_*`/`epmsg_arena_kinds`
+  fixtures cover `ArenaBuf` `bytes()`/`bytesMut()` (read, write, zero length,
+  helper-returned view, worker view, live-view mutation/move rejection),
+  `ArenaStr` (content, empty, embedded NUL, a 9,000-byte string, cross-Cell
+  send, failed-send handle return, drop), `ArenaArray[int]` and a copy value
+  record (zero length, cross-Cell send), `Ports[ArenaStr, ArenaArray[int]]`,
+  endpoint `Tx[U]` replies for both kinds, fault/Rx-close reclaim of owned,
+  queued and discarded handles, the shared 4096-slot table with a mixed
+  `ArenaBuf`/`ArenaStr`/`ArenaArray` exhaustion and reuse check, and 28
+  rejection diagnostics (private `h` forge/field/pattern/drop, clone, copy,
+  `ArenaArray[str]` copy constraint, direct spawn argument/result, nested
+  record/array/`Option` handles, and a user `ArenaStr` lookalike not trusted).
+  The new positive fixtures passed default and `-O` builds under
+  `LXL_CHECK=0`, `LXL_CHECK=1`, and `LXL_CHECK=1 LXL_CELL_KEYS=0 LXL_URING=0`
+  in `tests/compiler/run_tests.py cells` (228 root fixtures in total), plus
+  targeted default and `-O` `LXL_CELL_KEYS=2` runs; `doc_check.py
+  docs/lang/cells.md` passed its 3 examples and ordinary `rtx.lxl` remained
+  byte-identical (sha256 `b58209e5...`).
 - **Nested Cells:** five `nested_spawn_*` fixtures cover plain and Ports
   children, three levels (48 sequential Cells), parent-fault reclamation of a
   blocked child followed by all 31 slots, and the 32-slot limit/free/reuse;
@@ -1384,6 +1423,5 @@ accepted.
 - **Still open:** full acceptance of M2; full AC3 scale (the 8-Cell 128-task
   mesh uses tier-A messages; `reply.lxl` covers request/reply endpoints
   without that task mesh); the remaining AC4 pieces (address/`keyOf`
-  assertions on deep copies, arena views, `ArenaStr`/`ArenaArray`, and
-  general handles inside deep payloads); the full gate; and the measurements
-  of section 4.3.
+  assertions on deep copies and general handles inside deep payloads); the
+  full gate; and the measurements of section 4.3.
