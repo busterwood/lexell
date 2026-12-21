@@ -277,6 +277,36 @@ flowchart TB
     pku -.- m2
 ```
 
+### Performance
+
+Cells is designed to make safe computational concurrency cheap: a typed
+message takes tens of nanoseconds, and a large arena block moves without
+copying its bytes. The chart compares Cells with the same workloads implemented
+using C pthreads—a mutex/condvar bounded queue and a hand-written C11 atomic
+SPSC ring—and two processes over POSIX pipes, all at fixed 3.8 GHz:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../charts/lexell-cells-bench-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="../charts/lexell-cells-bench-light.svg">
+  <img alt="Cells vs C pthreads and two-process OS pipes: latency in nanoseconds and 1 GiB arena pipeline throughput in GB/s at fixed 3.8 GHz" src="../charts/lexell-cells-bench-light.svg">
+</picture>
+
+Latency is in nanoseconds (1 µs = 1,000 ns), so lower is better; throughput is
+in GB/s, so higher is better:
+
+| Workload (fixed 3.8 GHz) | Cells | C pthreads: mutex + condvar | C pthreads: atomic SPSC ring | Two processes: OS pipes |
+|---|---:|---:|---:|---:|
+| 1M int ping-pong round trips (ns each) | **183 ns** | 6,162 ns | 226 ns | 6,421 ns |
+| 1M 16-byte messages (ns each) | **42 ns** | 109 ns | 33 ns | 505 ns |
+| 1 GiB arena pipeline, 1024 × 1 MiB (GB/s) | **1,899 GB/s** | 775 GB/s | 8,510 GB/s | 3.0 GB/s |
+
+Cells is 33.7× lower latency than pthread mutex/condvar queues and 35.1× lower
+than two-process OS pipes on the ping-pong; the hand-written C11 atomic SPSC
+ring is faster on the throughput rows, while Cells adds typed payloads, handle
+ownership and fault containment. Measurements and method are in the
+[Cells reference](cells.md#benchmarks-at-fixed-38-ghz) and the
+[benchmark tools](../../tools/cells/README.md).
+
 ### What a Cell owns and how it starts
 
 Cell 0 is the main thread (`cell.id() == 0`). A worker Cell has a positive id.
