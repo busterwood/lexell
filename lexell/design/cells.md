@@ -1473,12 +1473,36 @@ accepted.
   before the spin change, `perf record -e instructions:u` sampled
   `lxllib_ring_get`, `rt_wake_ring_flag`, `rt_poll`, `cell_ringSend`,
   `rt_free` and `lxllib_ring_put`. Ordinary `rtx.lxl` stayed byte-identical
-  (sha256 `b58209e5...`). AC6's 1 MiB `cells_pipe` comparison and the full
-  transferable-reply AC3 mesh remain open.
+  (sha256 `b58209e5...`). The full transferable-reply AC3 mesh remains open.
+- **Two-process context comparisons (fixed 3.8 GHz, 2026-12-21):**
+  `tools/cells/process_ref.c` (built with gcc `-O2`, POSIX pipes, one
+  write/read syscall per message) runs the same protocols between two
+  separate processes as the Cells ping-pong and worker tools, and supplies
+  the OS-pipe reference for the 1 MiB pipeline. The design AC6 pipe workload
+  is implemented as `tools/cells/pipe.lxl` (Cell 0/1/2 ring, W = 8
+  preallocated 1 MiB `ArenaBuf`s, 8 warmup cycles, CRC checked after the
+  timed loop); it lives under `tools/cells/` because `bench/**/*.lxl` is the
+  compiler identity corpus. On the same fixed-3.8 GHz host, exclusive bench
+  lock, interleaved runs:
+  * ping-pong, 1M round trips, `taskset -c 4-7`, both sides pinned CPU 4/5:
+    Cells 307.6-356.1 ms (median 316.8 ms, 316.8 ns/roundtrip) versus two
+    processes 6.135-6.375 s (median 6.255 s, 6.255 us/roundtrip), 19.7x
+    lower latency for Cells.
+  * worker, 1M messages (`200000 5`), `taskset -c 4,5`, no internal pinning:
+    Cells 70.22-72.84 ms (median 70.35 ms, 70.3 ns/message) versus two
+    processes 484.6-517.1 ms (median 496.9 ms, 496.9 ns/message), 7.1x
+    faster for Cells.
+  * 1 MiB pipeline, 1024 chunks (1 GiB logical payload): three-Cell ring
+    (Cell 0/1/2 on CPUs 4/5/6) 1.513-2.084 ms (median 1.684 ms, 637.4 GB/s)
+    versus two-process OS pipe (`process_ref pipe 1024 1048576`, writer/reader
+    on CPUs 4/5) 335.9-390.4 ms (median 365.1 ms, 2.941 GB/s), 217x higher
+    logical payload throughput for Cells. The Cells figure moves 8-byte arena
+    handles without copying the 1 MiB bytes; the OS pipe copies every byte
+    through the kernel. Load average was 2.08-2.11; all counts, checksums and
+    CRCs verified and CPU boost was restored to 1 afterwards.
 - **Still open:** full acceptance of M2; full AC3 scale (the 8-Cell 128-task
   mesh uses tier-A messages; `reply.lxl` covers request/reply endpoints
   without that task mesh); the remaining AC4 pieces (address/`keyOf`
   assertions on deep copies and general handles inside deep payloads); the
-  full gate; and the remaining measurements of section 4.3 (the AC6
-  `cells_pipe` OS-pipe comparison, the cell-build own-cost matrix, and the
-  membarrier/fence A/B).
+  full gate; and the remaining measurements of section 4.3 (the cell-build
+  own-cost matrix and the membarrier/fence A/B).
