@@ -40,6 +40,24 @@
 // overlaps another array at a different offset, and the guard sends that case (and any other
 // overlap) to the original loop. Two arrays the same (`c[j] = c[j] + ...`) are element by element
 // already. LXL_LVEC=0 turns the pass off; LXL_LVEC=v prints how many loops it changed.
+//
+// The same pass also vectorises a narrow selection-vector filter loop after loops.lxl marked its
+// append IF_FILTER (design/hw-accel.md Track E):
+//
+//   for (int64_t i = lo; i < h; i++) {        // lo a constant >= 0, h a constant or a local
+//       int64_t v = *((int64_t*)a + i);       // i64 loads, optional copies of i
+//       if (v >= lo2 && v <= hi2 && q[i] < c) {   // an & of <= 4 signed i64 comparisons
+//           *((int64_t*)out + k) = i;         // store i, or one of the loaded values
+//           k = rt_wadd_int(k, 1);            // wrapping counter increment
+//       }
+//   }
+//
+// When span >= 32 and HW_AVX512_HEAVY_OK is set (and the output range is disjoint from the
+// loaded ranges, with 0 <= k <= 2^40), an 8-wide zmm body compares with vpcmpq/vpmovm2q,
+// compresses the selected lane indices or values with register-to-register vpcompressq (never
+// memory-destination vpcompress, guardrail 1) and stores only the selected lanes with a masked
+// unaligned vmovdqu64, adding the popcount to k; a scalar tail and the original branchless
+// selIf loop cover the rest and every case outside the gate.
 
 import "./ir"
 import "os"
@@ -60,13 +78,38 @@ type LVec = record {
     flts: []int                     // E_FLT nodes read (each its own splat)
     v4: bool                        // --arch=x86-64-v4: 8-wide zmm loops only
     hwFn: int                       // lxllib_hw_caps in the runtime, or -1
+    // the filter loop being tried: i64 element loads and a selection-vector append
+    fi: int
+    fh: int
+    flo: int
+    fidx: FastMap[int, bool]        // copies of the induction variable in the body
+    fload: FastMap[int, int]        // loaded value local -> base pointer local
+    floads: []int                   // loaded value locals, in declaration order
+    fcond: FastMap[int, int]        // bool local -> condition expression root
+    fdecl: FastMap[int, bool]       // locals declared in the body
+    floadvec: FastMap[int, int]     // loaded value local -> vector local
+    fsplatL: FastMap[int, int]      // invariant local -> splat vector local
+    fsplatC: FastMap[int, int]      // invariant constant node -> splat vector local
+    fpre: []int                     // splat/index preheader statements
+    fout: int                       // output selection array base pointer local
+    fk: int                         // selection counter local
+    fvkind: int                     // 0: store the row index, 1: store a loaded value
+    fvload: int                     // the loaded value local stored when fvkind == 1
+    fpa: int                        // the original store's E_PADD address
+    fcondL: int                     // the IF condition's bool local
+    fderef: FastMap[int, int]       // direct E_DEREF operand -> vector load local
+    fvL: int                        // the vector loop induction local
+    fbases: []int                   // distinct loaded base locals (declared and inline)
 }
 
 pub fn optimize(p: ir.Ir, v4: bool): ir.Ir {
     let mode = os.envOr("LXL_LVEC", "")
     if mode == "0" { return p }
     var o = LVec{u: p, n: 0, iv: -1, idx: newFastMap(), tmp: newFastMap(), bases: [], stored: [], inv: [], flts: [],
-        v4: v4, hwFn: -1}
+        v4: v4, hwFn: -1, fi: -1, fh: -1, flo: -1, fidx: newFastMap(), fload: newFastMap(), floads: [],
+        fcond: newFastMap(), fdecl: newFastMap(), floadvec: newFastMap(), fsplatL: newFastMap(),
+        fsplatC: newFastMap(), fpre: [], fout: -1, fk: -1, fvkind: 0, fvload: -1, fpa: -1, fcondL: -1,
+        fderef: newFastMap(), fvL: -1, fbases: []}
     for f in 0..len(o.u.funcs) {
         if o.u.funcs[f].name == "lxllib_hw_caps" { o.hwFn = f }
     }
@@ -124,8 +167,8 @@ fn (o: mut &LVec) walk(s: int) {
     } else if k == ir.S_FOR {
         if o.hasLoop(n.d) {
             o.walk(n.d)
-        } else {
-            o.tryLoop(s)
+        } else if !o.tryLoop(s) {
+            o.tryFilter(s)
         }
     }
 }
@@ -221,22 +264,22 @@ fn (o: &LVec) stmts(body: int): []int {
 }
 
 // The loop s, `for (int64_t j = lo; j < h; j++) body`, when lvec can make it four lanes wide.
-fn (o: mut &LVec) tryLoop(s: int) {
+fn (o: mut &LVec) tryLoop(s: int): bool {
     let n = o.u.nodes[s]
     let init = n.a
-    if init < 0 || n.b < 0 || n.c < 0 || n.d < 0 || o.u.nk(init) != ir.S_DECL || o.u.nodes[init].c >= 0 { return }
+    if init < 0 || n.b < 0 || n.c < 0 || n.d < 0 || o.u.nk(init) != ir.S_DECL || o.u.nodes[init].c >= 0 { return false }
     let iv = o.u.nodes[init].a
     let lo = o.u.nodes[init].b
-    if lo < 0 || o.u.tk(o.u.locals[iv].ty) != ir.TY_I64 || o.u.nk(lo) != ir.E_INT || o.u.nodes[lo].v < 0 { return }
+    if lo < 0 || o.u.tk(o.u.locals[iv].ty) != ir.TY_I64 || o.u.nk(lo) != ir.E_INT || o.u.nodes[lo].v < 0 { return false }
     var cond = n.b
     if o.u.nk(cond) == ir.E_CAST { cond = o.u.nodes[cond].a }
-    if o.u.nk(cond) != ir.E_BIN || o.u.nodes[cond].v != ir.OP_LT || !o.isLocal(o.u.nodes[cond].a, iv) { return }
+    if o.u.nk(cond) != ir.E_BIN || o.u.nodes[cond].v != ir.OP_LT || !o.isLocal(o.u.nodes[cond].a, iv) { return false }
     let h = o.u.nodes[cond].b
     let hk = o.u.nk(h)
-    if hk != ir.E_INT && hk != ir.E_LOCAL || o.u.tk(o.u.nodes[h].ty) != ir.TY_I64 { return }
-    if hk == ir.E_INT && o.u.nodes[h].v - o.u.nodes[lo].v < 8 { return }
+    if hk != ir.E_INT && hk != ir.E_LOCAL || o.u.tk(o.u.nodes[h].ty) != ir.TY_I64 { return false }
+    if hk == ir.E_INT && o.u.nodes[h].v - o.u.nodes[lo].v < 8 { return false }
     let st = n.c
-    if o.u.nk(st) != ir.E_POSTINC || o.u.nodes[st].v != 1 || !o.isLocal(o.u.nodes[st].a, iv) { return }
+    if o.u.nk(st) != ir.E_POSTINC || o.u.nodes[st].v != 1 || !o.isLocal(o.u.nodes[st].a, iv) { return false }
     o.iv = iv
     o.idx = newFastMap()
     o.tmp = newFastMap()
@@ -245,36 +288,505 @@ fn (o: mut &LVec) tryLoop(s: int) {
     o.inv = []
     o.flts = []
     let xs = o.stmts(n.d)
-    if len(xs) == 0 || len(xs) > MAX_STMTS { return }
+    if len(xs) == 0 || len(xs) > MAX_STMTS { return false }
     var nStore = 0
     for x in xs {
         let k = o.u.nk(x)
         if k == ir.S_DECL {
             let l = o.u.nodes[x].a
             let v = o.u.nodes[x].b
-            if v < 0 || o.u.nodes[x].c >= 0 { return }
+            if v < 0 || o.u.nodes[x].c >= 0 { return false }
             let lk = o.u.tk(o.u.locals[l].ty)
             if lk == ir.TY_I64 && o.isLocal(v, iv) {
                 o.idx.put(l, true)
             } else if lk == ir.TY_F64 && o.fexpr(v) {
                 o.tmp.put(l, true)
             } else {
-                return
+                return false
             }
         } else if k == ir.S_EXPR {
             let e = o.u.nodes[x].a
-            if o.u.nk(e) != ir.E_ASSIGN || !o.elem(o.u.nodes[e].a, true) || !o.fexpr(o.u.nodes[e].b) { return }
+            if o.u.nk(e) != ir.E_ASSIGN || !o.elem(o.u.nodes[e].a, true) || !o.fexpr(o.u.nodes[e].b) { return false }
             nStore += 1
         } else {
-            return
+            return false
         }
     }
-    if nStore == 0 { return }
+    if nStore == 0 { return false }
     // h, and the invariant locals and bases, are not written in the body: the body declares
     // only its own temporaries and copies, and stores only to elements
-    if hk == ir.E_LOCAL && (o.idx.has(&o.u.nodes[h].a) || o.tmp.has(&o.u.nodes[h].a) || o.u.nodes[h].a == iv) { return }
+    if hk == ir.E_LOCAL && (o.idx.has(&o.u.nodes[h].a) || o.tmp.has(&o.u.nodes[h].a) || o.u.nodes[h].a == iv) { return false }
     o.rewrite(s, &xs, lo, h)
     o.n += 1
+    return true
+}
+
+// ---------------------------------------------------------------- filter loops
+
+// Flatten nested statement blocks into xs (the inner blocks of the branch-free && tests in a
+// filter body), skipping S_EMPTY.
+fn (o: &LVec) stmtsFlat(x: int, out: mut &[]int) {
+    if x < 0 { return }
+    let n = o.u.nodes[x]
+    if n.k == ir.S_BLOCK {
+        for j in 0..o.u.listLen(n.a) { o.stmtsFlat(o.u.listAt(n.a, j), out) }
+    } else if n.k != ir.S_EMPTY {
+        append(out, x)
+    }
+}
+
+// The pointer local base of `(T*)p` or `p`, else -1.
+fn (o: &LVec) ptrBase(e: int): int {
+    var b = e
+    while o.u.nk(b) == ir.E_CAST { b = o.u.nodes[b].a }
+    if o.u.nk(b) != ir.E_LOCAL || o.u.tk(o.u.nodes[b].ty) != ir.TY_PTR { return -1 }
+    return o.u.nodes[b].a
+}
+
+// Whether e is `l = rt_wadd_int(l, 1)` (the loop pass's wrapping counter increment).
+fn (o: &LVec) wrapInc(e: int, l: int): bool {
+    let n = o.u.nodes[e]
+    if n.k == ir.E_CALL {
+        let c = o.u.nodes[n.a]
+        if c.k == ir.E_DECAY && o.u.nk(c.a) == ir.E_FUNC {
+            let f = o.u.nodes[c.a].a
+            if o.u.funcs[f].name == "rt_wadd_int" && o.u.listLen(n.b) == 2 {
+                let a0 = o.u.listAt(n.b, 0)
+                let a1 = o.u.listAt(n.b, 1)
+                return o.u.nk(a0) == ir.E_LOCAL && o.u.nodes[a0].a == l &&
+                    o.u.nk(a1) == ir.E_INT && o.u.nodes[a1].v == 1
+            }
+        }
+        return false
+    }
+    if n.k == ir.E_BIN && n.v == ir.OP_ADD {
+        let a0 = o.u.nodes[n.a]
+        let a1 = o.u.nodes[n.b]
+        return a0.k == ir.E_LOCAL && a0.a == l && a1.k == ir.E_INT && a1.v == 1
+    }
+    return false
+}
+
+// Collect the comparison leaves of a condition expression (casts to bool, `&` of bools).
+fn (o: &LVec) collectCmp(e: int, out: mut &[]int): bool {
+    if e < 0 { return false }
+    let n = o.u.nodes[e]
+    if n.k == ir.E_CAST && o.u.tk(n.ty) == ir.TY_BOOL { return o.collectCmp(n.a, out) }
+    if n.k == ir.E_BIN {
+        if n.v == ir.OP_AND && o.u.tk(n.ty) == ir.TY_BOOL {
+            return o.collectCmp(n.a, out) && o.collectCmp(n.b, out)
+        }
+        if n.v >= ir.OP_EQ && n.v <= ir.OP_GE {
+            if o.u.tk(n.c) != ir.TY_I64 { return false }
+            append(out, e)
+            return true
+        }
+    }
+    if n.k == ir.E_LOCAL && o.fcond.has(&n.a) { return o.collectCmp(o.fcond.getOr(&n.a, -1), out) }
+    return false
+}
+
+// Whether e is a direct loaded i64 element `*((i64*)base + i)` at the induction variable;
+// if it is, returns the base local, else -1.
+fn (o: &LVec) fderefBase(e: int): int {
+    let n = o.u.nodes[e]
+    if n.k != ir.E_DEREF || o.u.tk(n.ty) != ir.TY_I64 { return -1 }
+    let pa = o.u.nodes[n.a]
+    if pa.k != ir.E_PADD || pa.v != 8 { return -1 }
+    let ix = o.u.nodes[pa.b]
+    if ix.k != ir.E_LOCAL || (ix.a != o.fi && !o.fidx.has(&ix.a)) { return -1 }
+    let b = o.ptrBase(pa.a)
+    if b < 0 || b == o.fi || o.fdecl.has(&b) || b == o.fk { return -1 }
+    return b
+}
+
+// Whether a comparison operand of the filter can be a vector operand: an i64 invariant
+// (local or constant), a loaded local, or a direct loaded element.
+fn (o: &LVec) fcheckOperand(e: int): bool {
+    let n = o.u.nodes[e]
+    if n.k == ir.E_INT { return o.u.tk(n.ty) == ir.TY_I64 }
+    if n.k == ir.E_DEREF { return o.fderefBase(e) >= 0 }
+    if n.k == ir.E_LOCAL {
+        let l = n.a
+        if o.fload.has(&l) { return true }
+        if l == o.fi || o.fidx.has(&l) || o.fdecl.has(&l) || l == o.fk { return false }
+        return o.u.tk(n.ty) == ir.TY_I64 && o.u.tk(o.u.locals[l].ty) == ir.TY_I64
+    }
+    return false
+}
+
+fn (o: mut &LVec) noteBase(b: int) {
+    for x in o.fbases { if x == b { return } }
+    append(mut &o.fbases, b)
+}
+
+// Match the append `{ [i64 ix = k;] *(out + ix) = v; k = rt_wadd_int(k, 1); }` inside the
+// IF_FILTER statement x.
+fn (o: mut &LVec) matchFilterIf(x: int): bool {
+    let sn = o.u.nodes[x]
+    if sn.c >= 0 || sn.v != ir.IF_FILTER { return false }
+    var c = sn.a
+    while o.u.nk(c) == ir.E_CAST && o.u.tk(o.u.nodes[c].ty) == ir.TY_BOOL { c = o.u.nodes[c].a }
+    if o.u.nk(c) != ir.E_LOCAL { return false }
+    let cl = o.u.nodes[c].a
+    if !o.fcond.has(&cl) { return false }
+    var bs: []int = []
+    o.stmtsFlat(sn.b, mut &bs)
+    let m = len(bs)
+    if m != 2 && m != 3 { return false }
+    var alias = -1
+    if m == 3 {
+        let d = bs[0]
+        if o.u.nk(d) != ir.S_DECL || o.u.nodes[d].c >= 0 || o.u.nodes[d].b < 0 { return false }
+        let al = o.u.nodes[d].a
+        if o.u.tk(o.u.locals[al].ty) != ir.TY_I64 || o.u.nk(o.u.nodes[d].b) != ir.E_LOCAL { return false }
+        alias = al
+    }
+    let s1 = bs[m - 2]
+    let s2 = bs[m - 1]
+    if o.u.nk(s1) != ir.S_EXPR || o.u.nk(s2) != ir.S_EXPR { return false }
+    let st = o.u.nodes[s1].a
+    let inc = o.u.nodes[s2].a
+    if o.u.nk(st) != ir.E_ASSIGN || o.u.nk(inc) != ir.E_ASSIGN { return false }
+    let lhs = o.u.nodes[st].a
+    if o.u.nk(lhs) != ir.E_DEREF || o.u.tk(o.u.nodes[lhs].ty) != ir.TY_I64 { return false }
+    let pa = o.u.nodes[lhs].a
+    if o.u.nk(pa) != ir.E_PADD || o.u.nodes[pa].v != 8 { return false }
+    let ix = o.u.nodes[pa].b
+    if o.u.nk(ix) != ir.E_LOCAL { return false }
+    let incL = o.u.nodes[inc].a
+    if o.u.nk(incL) != ir.E_LOCAL { return false }
+    let k = o.u.nodes[incL].a
+    if o.u.tk(o.u.locals[k].ty) != ir.TY_I64 { return false }
+    if !o.wrapInc(o.u.nodes[inc].b, k) { return false }
+    let idxL = o.u.nodes[ix].a
+    if alias >= 0 {
+        let di = o.u.nodes[o.u.nodes[bs[0]].b]
+        if di.k != ir.E_LOCAL || di.a != k { return false }
+        if idxL != alias && idxL != k { return false }
+    } else if idxL != k { return false }
+    if k == o.fi || o.fidx.has(&k) || o.fload.has(&k) || o.fdecl.has(&k) || k == alias { return false }
+    let outb = o.ptrBase(o.u.nodes[pa].a)
+    if outb < 0 || outb == o.fi || o.fidx.has(&outb) || o.fload.has(&outb) ||
+       o.fdecl.has(&outb) || outb == k { return false }
+    let v = o.u.nodes[st].b
+    if o.u.nk(v) != ir.E_LOCAL { return false }
+    let rl = o.u.nodes[v].a
+    if rl == o.fi || o.fidx.has(&rl) {
+        o.fvkind = 0
+        o.fvload = -1
+    } else if o.fload.has(&rl) {
+        o.fvkind = 1
+        o.fvload = rl
+    } else {
+        return false
+    }
+    o.fout = outb
+    o.fk = k
+    o.fpa = pa
+    o.fcondL = cl
+    return true
+}
+
+// The vector operand for a comparison operand: a loaded value, a direct loaded element, an
+// invariant splat (hoisted into fpre), else -1.
+fn (o: mut &LVec) foperand(e: int, vty: int, pty: int, vbody: mut &[]int): int {
+    let n = o.u.nodes[e]
+    if n.k == ir.E_DEREF {
+        let b = o.fderefBase(e)
+        if b < 0 { return -1 }
+        if o.fderef.has(&e) { return o.loc(o.fderef.getOr(&e, -1)) }
+        let vl = o.newLocal("lv_v", vty)
+        append(vbody, o.sDecl(vl, o.node(ir.E_VECOP, vty, o.loadAddr64(b, o.fvL, pty), -1, -1, ir.V_LOAD)))
+        o.fderef.put(e, vl)
+        o.noteBase(b)
+        return o.loc(vl)
+    }
+    if n.k == ir.E_LOCAL {
+        let l = n.a
+        if o.floadvec.has(&l) { return o.loc(o.floadvec.getOr(&l, -1)) }
+        if l == o.fi || o.fidx.has(&l) || o.fdecl.has(&l) || l == o.fk { return -1 }
+        if o.u.tk(n.ty) != ir.TY_I64 || o.u.tk(o.u.locals[l].ty) != ir.TY_I64 { return -1 }
+        if o.fsplatL.has(&l) { return o.loc(o.fsplatL.getOr(&l, -1)) }
+        let sl = o.newLocal("lv_s", vty)
+        append(mut &o.fpre, o.sDecl(sl, o.node(ir.E_VECOP, vty, o.copy(e), -1, -1, ir.V_SPLAT)))
+        o.fsplatL.put(l, sl)
+        return o.loc(sl)
+    }
+    if n.k == ir.E_INT {
+        if o.u.tk(n.ty) != ir.TY_I64 { return -1 }
+        if o.fsplatC.has(&e) { return o.loc(o.fsplatC.getOr(&e, -1)) }
+        let sl = o.newLocal("lv_s", vty)
+        append(mut &o.fpre, o.sDecl(sl, o.node(ir.E_VECOP, vty, o.copy(e), -1, -1, ir.V_SPLAT)))
+        o.fsplatC.put(e, sl)
+        return o.loc(sl)
+    }
+    return -1
+}
+
+// The 8-lane mask expression for a condition tree: comparisons pack to mask vectors, bool `&`
+// combines them with vpternlogq AND.
+fn (o: mut &LVec) fbuild(e: int, vty: int, pty: int, vbody: mut &[]int): int {
+    let n = o.u.nodes[e]
+    if n.k == ir.E_CAST && o.u.tk(n.ty) == ir.TY_BOOL { return o.fbuild(n.a, vty, pty, vbody) }
+    if n.k == ir.E_BIN {
+        if n.v == ir.OP_AND && o.u.tk(n.ty) == ir.TY_BOOL {
+            let a = o.fbuild(n.a, vty, pty, vbody)
+            if a < 0 { return -1 }
+            let b = o.fbuild(n.b, vty, pty, vbody)
+            if b < 0 { return -1 }
+            return o.bin(ir.OP_AND, a, b, vty, vty)
+        }
+        if n.v >= ir.OP_EQ && n.v <= ir.OP_GE {
+            if o.u.tk(n.c) != ir.TY_I64 { return -1 }
+            let a = o.foperand(n.a, vty, pty, vbody)
+            if a < 0 { return -1 }
+            let b = o.foperand(n.b, vty, pty, vbody)
+            if b < 0 { return -1 }
+            return o.bin(n.v, a, b, vty, vty)
+        }
+    }
+    if n.k == ir.E_LOCAL && o.fcond.has(&n.a) { return o.fbuild(o.fcond.getOr(&n.a, -1), vty, pty, vbody) }
+    return -1
+}
+
+// The address of lane 0 of an 8-lane i64 vector load: (i64*)base + v.
+fn (o: mut &LVec) loadAddr64(base: int, vL: int, pty: int): int {
+    let bp = o.node(ir.E_CAST, pty, o.loc(base), 0, 0, 0)
+    return o.node(ir.E_PADD, pty, bp, o.loc(vL), 0, 8)
+}
+
+// Whether the output range [out + k*8, out + (k + span)*8) and the input range
+// [in + lo*8, in + h*8) are disjoint (as u64 addresses).
+fn (o: mut &LVec) fdisjoint(outb: int, inb: int, loV: int): int {
+    let u = ir.TY_U64
+    let ob = o.node(ir.E_CAST, u, o.loc(outb), 0, 0, 0)
+    let ib = o.node(ir.E_CAST, u, o.loc(inb), 0, 0, 0)
+    let k8 = o.bin(ir.OP_MUL, o.node(ir.E_CAST, u, o.loc(o.fk), 0, 0, 0), o.node(ir.E_INT, u, 0, 0, 0, 8), u, u)
+    let os = o.bin(ir.OP_ADD, ob, k8, u, u)
+    let sp = o.node(ir.E_CAST, u, o.bin(ir.OP_SUB, o.copy(o.fh), o.int64(loV), ir.TY_I64, ir.TY_I64), 0, 0, 0)
+    let sp8 = o.bin(ir.OP_MUL, sp, o.node(ir.E_INT, u, 0, 0, 0, 8), u, u)
+    let oe = o.bin(ir.OP_ADD, o.copy(os), sp8, u, u)
+    let is0 = o.bin(ir.OP_ADD, o.copy(ib), o.node(ir.E_INT, u, 0, 0, 0, loV * 8), u, u)
+    let h8 = o.bin(ir.OP_MUL, o.node(ir.E_CAST, u, o.copy(o.fh), 0, 0, 0), o.node(ir.E_INT, u, 0, 0, 0, 8), u, u)
+    let ie = o.bin(ir.OP_ADD, ib, h8, u, u)
+    let d1 = o.bin(ir.OP_LE, oe, is0, ir.TY_BOOL, u)
+    let d2 = o.bin(ir.OP_LE, ie, os, ir.TY_BOOL, u)
+    return o.node(ir.E_LOR, ir.TY_BOOL, d1, d2, 0, 0)
+}
+
+// A filter loop into a selection vector, after the loop pass proved the bounds and marked the
+// IF_FILTER: 8-wide zmm compares and register-to-register vpcompressq+vmovdqu64, with the
+// original scalar loop as the fallback and a scalar tail. Only a clean conjunction of signed
+// i64 comparisons over loaded elements and invariants, and a wrapping counter increment, match.
+fn (o: mut &LVec) tryFilter(s: int): bool {
+    if o.hwFn < 0 { return false }
+    let n = o.u.nodes[s]
+    if n.k != ir.S_FOR { return false }
+    let init = n.a
+    if init < 0 || n.b < 0 || n.c < 0 || n.d < 0 || o.u.nk(init) != ir.S_DECL || o.u.nodes[init].c >= 0 { return false }
+    let iv = o.u.nodes[init].a
+    let lo = o.u.nodes[init].b
+    if lo < 0 || o.u.tk(o.u.locals[iv].ty) != ir.TY_I64 || o.u.nk(lo) != ir.E_INT || o.u.nodes[lo].v < 0 { return false }
+    var cond = n.b
+    if o.u.nk(cond) == ir.E_CAST { cond = o.u.nodes[cond].a }
+    if o.u.nk(cond) != ir.E_BIN || o.u.nodes[cond].v != ir.OP_LT || !o.isLocal(o.u.nodes[cond].a, iv) { return false }
+    let h = o.u.nodes[cond].b
+    let hk = o.u.nk(h)
+    if hk != ir.E_INT && hk != ir.E_LOCAL || o.u.tk(o.u.nodes[h].ty) != ir.TY_I64 { return false }
+    let hmin = o.u.nodes[lo].v + 32
+    if hk == ir.E_INT && o.u.nodes[h].v < hmin { return false }
+    let st = n.c
+    if o.u.nk(st) != ir.E_POSTINC || o.u.nodes[st].v != 1 || !o.isLocal(o.u.nodes[st].a, iv) { return false }
+    o.fi = iv
+    o.fh = h
+    o.flo = lo
+    o.fidx = newFastMap()
+    o.fload = newFastMap()
+    o.floads = []
+    o.fcond = newFastMap()
+    o.fdecl = newFastMap()
+    o.floadvec = newFastMap()
+    o.fsplatL = newFastMap()
+    o.fsplatC = newFastMap()
+    o.fpre = []
+    o.fout = -1
+    o.fk = -1
+    o.fvkind = 0
+    o.fvload = -1
+    o.fpa = -1
+    o.fcondL = -1
+    o.fderef = newFastMap()
+    o.fvL = -1
+    o.fbases = []
+    var xs: []int = []
+    o.stmtsFlat(n.d, mut &xs)
+    if len(xs) == 0 || len(xs) > MAX_STMTS + 8 { return false }
+    var matchedIf = false
+    for j in 0..len(xs) {
+        if matchedIf { return false }
+        let x = xs[j]
+        let k = o.u.nk(x)
+        if k == ir.S_DECL {
+            let dn = o.u.nodes[x]
+            let l = dn.a
+            let v = dn.b
+            if v < 0 || dn.c >= 0 { return false }
+            o.fdecl.put(l, true)
+            let lk = o.u.tk(o.u.locals[l].ty)
+            let vn = o.u.nodes[v]
+            if lk == ir.TY_I64 && vn.k == ir.E_LOCAL && (vn.a == iv || o.fidx.has(&vn.a)) {
+                o.fidx.put(l, true)
+                continue
+            }
+            if lk == ir.TY_I64 && vn.k == ir.E_DEREF && o.u.tk(vn.ty) == ir.TY_I64 {
+                let pa = o.u.nodes[vn.a]
+                if pa.k == ir.E_PADD && pa.v == 8 {
+                    let ix = o.u.nodes[pa.b]
+                    if ix.k == ir.E_LOCAL && (ix.a == iv || o.fidx.has(&ix.a)) {
+                        let b = o.ptrBase(pa.a)
+                        if b >= 0 && b != iv && !o.fdecl.has(&b) && b != l {
+                            o.fload.put(l, b)
+                            append(mut &o.floads, l)
+                            continue
+                        }
+                    }
+                }
+            }
+            if lk == ir.TY_BOOL {
+                o.fcond.put(l, v)
+                continue
+            }
+            return false
+        }
+        if k == ir.S_EXPR {
+            let e = o.u.nodes[x].a
+            let en = o.u.nodes[e]
+            if en.k != ir.E_ASSIGN { return false }
+            let lhs = o.u.nodes[en.a]
+            if lhs.k != ir.E_LOCAL { return false }
+            let l = lhs.a
+            if o.u.tk(o.u.locals[l].ty) != ir.TY_BOOL { return false }
+            let old = o.fcond.getOr(&l, -1)
+            if old < 0 { return false }
+            let rhs = en.b
+            let rn = o.u.nodes[rhs]
+            if rn.k == ir.E_BIN && rn.v == ir.OP_AND && o.u.tk(rn.ty) == ir.TY_BOOL {
+                var other = -1
+                if o.u.nk(rn.a) == ir.E_LOCAL && o.u.nodes[rn.a].a == l { other = rn.b }
+                else if o.u.nk(rn.b) == ir.E_LOCAL && o.u.nodes[rn.b].a == l { other = rn.a }
+                else { return false }
+                let nn = o.node(ir.E_BIN, ir.TY_BOOL, old, other, ir.TY_BOOL, ir.OP_AND)
+                o.fcond.put(l, nn)
+                continue
+            }
+            if rn.k == ir.E_LOCAL && o.fcond.has(&rn.a) {
+                o.fcond.put(l, o.fcond.getOr(&rn.a, -1))
+                continue
+            }
+            return false
+        }
+        if k == ir.S_IF {
+            if !o.matchFilterIf(x) { return false }
+            matchedIf = true
+            continue
+        }
+        return false
+    }
+    if !matchedIf || o.fcondL < 0 || o.fk < 0 || o.fout < 0 { return false }
+    let root = o.fcond.getOr(&o.fcondL, -1)
+    if root < 0 { return false }
+    var cmps: []int = []
+    if !o.collectCmp(root, mut &cmps) || len(cmps) == 0 || len(cmps) > 4 { return false }
+    var invL: FastMap[int, bool] = newFastMap()
+    var invC: FastMap[int, bool] = newFastMap()
+    for ci in 0..len(cmps) {
+        let cn = o.u.nodes[cmps[ci]]
+        if !o.fcheckOperand(cn.a) || !o.fcheckOperand(cn.b) { return false }
+        for opx in [cn.a, cn.b] {
+            let on = o.u.nodes[opx]
+            if on.k == ir.E_LOCAL && !o.fload.has(&on.a) { invL.put(on.a, true) }
+            else if on.k == ir.E_INT { invC.put(opx, true) }
+        }
+    }
+    if invL.size() + invC.size() > 5 { return false }
+    if o.fvkind == 1 && !o.fload.has(&o.fvload) { return false }
+    let line = o.u.nodes[s].line
+    let loV = o.u.nodes[lo].v
+    let vty = o.u.vecOf(ir.TY_I64, 8)
+    let pty = o.u.ptrTo(ir.TY_I64)
+    var fast: []int = []
+    let spL = o.newLocal("lv_n", ir.TY_I64)
+    append(mut &fast, o.sDecl(spL, o.bin(ir.OP_SUB, o.copy(h), o.int64(loV), ir.TY_I64, ir.TY_I64)))
+    let eL = o.newLocal("lv_e", ir.TY_I64)
+    let whole = o.bin(ir.OP_AND, o.loc(spL), o.int64(-8), ir.TY_I64, ir.TY_I64)
+    append(mut &fast, o.sDecl(eL, o.bin(ir.OP_ADD, o.int64(loV), whole, ir.TY_I64, ir.TY_I64)))
+    let vL = o.newLocal("lv_j", ir.TY_I64)
+    o.fvL = vL
+    var vbody: []int = []
+    for i in 0..len(o.floads) {
+        let l = o.floads[i]
+        let b = o.fload.getOr(&l, -1)
+        o.noteBase(b)
+        let vl = o.newLocal("lv_v", vty)
+        append(mut &vbody, o.sDecl(vl, o.node(ir.E_VECOP, vty, o.loadAddr64(b, vL, pty), -1, -1, ir.V_LOAD)))
+        o.floadvec.put(l, vl)
+    }
+    let mask = o.fbuild(root, vty, pty, mut &vbody)
+    if mask < 0 { return false }
+    var source = -1
+    if o.fvkind == 0 {
+        let idxc = o.newLocal("lv_ix", vty)
+        let vi = o.node(ir.E_VECOP, vty, -1, -1, -1, ir.V_INDEX)
+        append(mut &o.fpre, o.sDecl(idxc, vi))
+        let vs = o.node(ir.E_VECOP, vty, o.loc(vL), -1, -1, ir.V_SPLAT)
+        source = o.bin(ir.OP_ADD, vs, o.loc(idxc), vty, vty)
+    } else {
+        let lv = o.floadvec.getOr(&o.fvload, -1)
+        if lv < 0 { return false }
+        source = o.loc(lv)
+    }
+    let opa = o.u.nodes[o.fpa]
+    let outPtr = o.node(ir.E_PADD, opa.ty, o.copy(opa.a), o.loc(o.fk), 0, 8)
+    let cs = o.node(ir.E_VECOP, ir.TY_I64, outPtr, mask, source, ir.V_COMPRESS_STORE)
+    let mL = o.newLocal("lv_m", ir.TY_I64)
+    append(mut &vbody, o.sDecl(mL, cs))
+    let newk = o.bin(ir.OP_ADD, o.loc(o.fk), o.loc(mL), ir.TY_I64, ir.TY_I64)
+    append(mut &vbody, o.sExpr(o.node(ir.E_ASSIGN, ir.TY_I64, o.loc(o.fk), newk, 0, 0)))
+    let vstep = o.node(ir.E_ASSIGN, ir.TY_I64, o.loc(vL), o.bin(ir.OP_ADD, o.loc(vL), o.int64(8), ir.TY_I64, ir.TY_I64), 0, 0)
+    let vfor = o.mk(ir.Node{k: ir.S_FOR, ty: ir.TY_VOID, line: line, a: o.sDecl(vL, o.int64(loV)),
+        b: o.bin(ir.OP_LT, o.loc(vL), o.loc(eL), ir.TY_BOOL, ir.TY_I64), c: vstep, d: o.sBlock(&vbody), v: 0})
+    for sp in o.fpre { append(mut &fast, sp) }
+    append(mut &fast, vfor)
+    let rL = o.newLocal("lv_r", ir.TY_I64)
+    var smap: FastMap[int, int] = newFastMap()
+    smap.put(o.fi, rL)
+    var sbody: []int = []
+    for x in xs { append(mut &sbody, o.clone(x, mut &smap)) }
+    let rfor = o.mk(ir.Node{k: ir.S_FOR, ty: ir.TY_VOID, line: line, a: o.sDecl(rL, o.loc(eL)),
+        b: o.bin(ir.OP_LT, o.loc(rL), o.copy(o.fh), ir.TY_BOOL, ir.TY_I64),
+        c: o.node(ir.E_POSTINC, ir.TY_I64, o.loc(rL), 0, 0, 1), d: o.sBlock(&sbody), v: 0})
+    append(mut &fast, rfor)
+    // The guard: h in [lo, 2^40], span >= 32, counter in range, HW_AVX512_HEAVY_OK, and the
+    // output range disjoint from every loaded range.
+    var g = o.bin(ir.OP_GE, o.copy(o.fh), o.int64(loV), ir.TY_BOOL, ir.TY_I64)
+    g = o.land(g, o.bin(ir.OP_LE, o.copy(o.fh), o.int64(MAX_LEN), ir.TY_BOOL, ir.TY_I64))
+    let sp2 = o.bin(ir.OP_SUB, o.copy(o.fh), o.int64(loV), ir.TY_I64, ir.TY_I64)
+    g = o.land(g, o.bin(ir.OP_GE, sp2, o.int64(32), ir.TY_BOOL, ir.TY_I64))
+    g = o.land(g, o.bin(ir.OP_GE, o.loc(o.fk), o.int64(0), ir.TY_BOOL, ir.TY_I64))
+    g = o.land(g, o.bin(ir.OP_LE, o.loc(o.fk), o.int64(MAX_LEN), ir.TY_BOOL, ir.TY_I64))
+    let hw = o.hwHeavy()
+    if hw < 0 { return false }
+    g = o.land(g, hw)
+    for i in 0..len(o.fbases) {
+        g = o.land(g, o.fdisjoint(o.fout, o.fbases[i], loV))
+    }
+    append(mut &o.u.nodes, o.u.nodes[s])
+    let orig = len(o.u.nodes) - 1
+    let fb = o.sBlock(&fast)
+    o.u.nodes[s] = ir.Node{k: ir.S_IF, ty: ir.TY_VOID, line: line, a: g, b: fb, c: orig, d: -1, v: 0}
+    o.n += 1
+    return true
 }
 
 // ---------------------------------------------------------------- the rewrite
@@ -553,6 +1065,11 @@ fn (o: mut &LVec) clone(x: int, m: mut &FastMap[int, int]): int {
     if k == ir.S_DECL {
         let nl = o.newLocal(&(o.u.locals[n.a].name.clone()), o.u.locals[n.a].ty)
         if n.b >= 0 { o.u.nodes[y].b = o.clone(n.b, m) }
+        if n.c >= 0 {
+            var ns: []int = []
+            for j in 0..o.u.listLen(n.c) { append(mut &ns, o.clone(o.u.listAt(n.c, j), m)) }
+            o.u.nodes[y].c = o.u.list(&ns)
+        }
         m.put(n.a, nl)
         o.u.nodes[y].a = nl
         return y
@@ -567,6 +1084,19 @@ fn (o: mut &LVec) clone(x: int, m: mut &FastMap[int, int]): int {
         o.u.nodes[y].a = o.clone(n.a, m)
         o.u.nodes[y].b = o.clone(n.b, m)
         o.u.nodes[y].c = o.clone(n.c, m)
+    } else if kc == ir.K_CALL {
+        o.u.nodes[y].a = o.clone(n.a, m)
+        var ns: []int = []
+        for j in 0..o.u.listLen(n.b) { append(mut &ns, o.clone(o.u.listAt(n.b, j), m)) }
+        o.u.nodes[y].b = o.u.list(&ns)
+    } else if kc == ir.K_BLOCK {
+        var ns: []int = []
+        for j in 0..o.u.listLen(n.a) { append(mut &ns, o.clone(o.u.listAt(n.a, j), m)) }
+        o.u.nodes[y].a = o.u.list(&ns)
+    } else if kc == ir.K_CLIT {
+        var ns: []int = []
+        for j in 0..o.u.listLen(n.b) { append(mut &ns, o.clone(o.u.listAt(n.b, j), m)) }
+        o.u.nodes[y].b = o.u.list(&ns)
     }
     return y
 }

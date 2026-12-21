@@ -764,6 +764,12 @@ def evex_explicit_cases():
         for i in range(8):
             cases.append(pair_movm2q((i * 4 + 3) % 32, i, l))
             cases.append(pair_movq2m(i, (i * 5 + 7) % 32, l))
+    # vpmovzxbq register forms, with masks/zeroing.
+    for l in (0, 1, 2):
+        for dst, src in [(0, 0), (31, 31), (16, 17), (24, 8), (8, 24)]:
+            for mask, z in MZ:
+                cases.append((f'evex vpmovzxbq {dst} {src} {l} {z} {mask}',
+                              f'vpmovzxbq {VEC[l][dst]}{ev_deco(mask, z)}, xmm{src}'))
     # Moves: register forms and (below) all memory forms.
     for op in MOV_OPS:
         for l in (0, 1, 2):
