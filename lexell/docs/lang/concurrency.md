@@ -285,11 +285,7 @@ copying its bytes. The chart compares Cells with the same workloads implemented
 using C pthreads—a mutex/condvar bounded queue and a hand-written C11 atomic
 SPSC ring—and two processes over POSIX pipes, all at fixed 3.8 GHz:
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="../charts/lexell-cells-bench-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="../charts/lexell-cells-bench-light.svg">
-  <img alt="Cells vs C pthreads and two-process OS pipes: latency in nanoseconds and 1 GiB arena pipeline throughput in GB/s at fixed 3.8 GHz" src="../charts/lexell-cells-bench-light.svg">
-</picture>
+![Cells vs C pthreads and two-process OS pipes: latency in nanoseconds and 1 GiB arena pipeline throughput in GB/s at fixed 3.8 GHz](../charts/lexell-cells-bench-light.svg)
 
 Latency is in nanoseconds (1 µs = 1,000 ns), so lower is better; throughput is
 in GB/s, so higher is better:
