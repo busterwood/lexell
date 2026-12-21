@@ -1,7 +1,7 @@
 # Concurrent code: tasks, Cells and processes
 
-Lexell has three ways to run work concurrently, and none of them uses a lock or a
-shared-memory data race:
+Lexell has three ways to run work concurrently, and none of them uses a lock or
+allows a shared-memory data race:
 
 - **Tasks** are cooperative coroutines inside one Cell (one OS thread). They
   park at waits (`task.sleep`, sockets, blocking C calls, channels) and their
@@ -19,7 +19,7 @@ shared-memory data race:
 | | Tasks | Cells | Processes (`task.workers`) |
 |---|---|---|---|
 | Unit | cooperative coroutine | OS thread with its own reactor, heap and tasks | OS process |
-| Private memory | one heap per Cell, shared by its tasks | one heap per Cell | one address space per process |
+| Private memory | one Cell heap, shared by its tasks | one heap per Cell | one address space per process |
 | Communication | calls, `Promise`/`Future`, `Shared.with` | typed SPSC channels; Exchange Arena; deep-send values | inherited sockets/listeners, databases, IPC; fork copies memory |
 | CPU parallelism | no (one thread) | yes, native Linux x86-64 | yes |
 | Isolation on failure | a fault in main ends the process; tasks cancel cooperatively | a worker fault is contained in that Cell (`CellFault`) | contained in that process; the supervisor can restart it |
@@ -240,8 +240,8 @@ function value or closure from crossing a boundary, and the hardware enforces
 the heap boundary: on native Linux x86-64, each Cell's heap pages carry a
 protection key (PKU/MPK), and a stray access from one Cell into another Cell's
 heap traps inside the accessing Cell as a `MemoryViolation` instead of
-corrupting the other Cell. The only things another Cell can reach are the
-messages it was explicitly sent and the key-0 blocks whose handles it owns.
+corrupting the other Cell. A Cell cannot reach another Cell's heap; data moves
+only through messages and key-0 blocks whose handles it owns.
 
 It is useful to picture a Cell as a sub-process: it has its own memory,
 scheduler, timers, runtime-tracked descriptors and lifecycle, but it lives in
@@ -374,8 +374,9 @@ panic. In this prototype there is no slab cache and no shared read-only
 handle: one handle has one owner at a time, and there is no clone/broadcast
 API. If several workers need the same immutable bytes, give each a disjoint
 block (as LexDB does by splitting a leaf slab by span) or copy the data into
-each worker. Passing an arena handle through a channel, a `Ports` pair or an
-endpoint message transfers ownership; a failed send returns the handle.
+each worker. Passing an arena handle as a channel payload, as the `I`/`O` of a `Ports`
+pair, or as the `U` of a `Tx` endpoint transfers ownership; a failed send
+returns the handle.
 
 Because the arena is key 0, it is deliberately accessible to every Cell. Its
 isolation comes from ownership and the type system, not from protection keys;
@@ -458,8 +459,8 @@ cross-Cell writes, not as sandboxing; use separate processes when the boundary
 must hold against hostile code. The worker subset is experimental: native
 Linux x86-64 only (`--c`, `--emit-c`, `--emit-c-json`, `--emit-obj`, `--kernel`,
 `--wasm` and `--target win64` refuse a Cell program); workers are currently
-epoll-only; it has 32 Cell slots, 15 keys, at most 1024 rings, 4096 live arena
-slots and 4096 live transit blobs; it has no shared read-only arena handle,
+epoll-only; it has 32 Cell slots, up to 15 keys, at most 1024 rings, 4096 live
+arena slots and 4096 live transit blobs; it has no shared read-only arena handle,
 broadcast channel, `select`, `Rx` endpoints in messages, or cross-Cell
 durability. Some prototype limits are detailed in [cells.md](cells.md); the
 benchmark comparisons and protection-key machine facts are in
@@ -478,8 +479,8 @@ Use Cells when the work is CPU-bound and belongs in one process:
   threads. LexDB does this with a process-wide Worker Cell pool shared by
   storage and query work; its `LXL_WORKERS` setting (default `min(CPUs - 1,
   31)`, `0`/`1` inline) is a LexDB convention, not part of `cell.lxl`.
-- Keep workers free of shared globals; pass configuration, callbacks and
-  tables as message data or arena blocks. Use `cell.ArenaStr` or
+- Keep workers free of shared globals; pass configuration, tables and job
+  descriptors as message data or arena blocks. Use `cell.ArenaStr` or
   `cell.ArenaBuf` when one worker needs a large immutable block without a
   copy; split the block into per-worker spans if several workers need parts of
   it.
@@ -557,10 +558,10 @@ fn main() {
 // expect: 7 arena text 5
 ```
 
-`cell.spawn`, channels, endpoint messages and the Exchange Arena are the whole
-of the current native prototype; see [cells.md](cells.md) for every variant,
-error type and prototype limitation, and [lib/cell.lxl](../../lib/cell.lxl) for
-the API signatures.
+`cell.spawn`, channels, endpoint messages and the Exchange Arena cover the
+current native prototype; see [cells.md](cells.md) for every variant, error
+type and prototype limitation, and [lib/cell.lxl](../../lib/cell.lxl) for the
+API signatures.
 
 ## Signals
 
