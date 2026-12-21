@@ -566,3 +566,23 @@ build, command, instruction/cycle delta and the reason it was reverted.)
   x64_encode_test 33,198 instructions identical (seeds 1/2); reseed fixed point.
   Final quick gate results are reported with the hand-off.
 
+### Gate follow-up fixes (2026-12-21, commits `ac42d29c`, `02936505`)
+
+- **`-O0` C builds:** `lxa_*` lib tests build the C side with gcc `-O0`; gcc
+  rejects a non-constant immediate passed through
+  `rt_ghash_vpclmul(..., imm)` to `__builtin_ia32_vpclmulqdq_v8di`.  Split into
+  `rt_ghash_vpclmul00`/`rt_ghash_vpclmul11` with literal immediates (ordinary
+  and native runtimes), regenerated `rt.lxl`/`rtx.lxl`/`rtx_cells.lxl` and the
+  seed.  All 57 `lxa_*` C builds now pass at `-O0`.
+- **Runtime size budget:** the M3 capability/probe code inlined into every
+  program's `rt_init` pushed the hello runtime part to 26,728 bytes (limit
+  24,576).  The cold capability/probe helpers now use `optimize("Os")` and
+  `rt_hw_init` stays out of `rt_init`; hello is 22,792 bytes and all four
+  reachable-runtime parts pass.  `LXL_CPU`/`LXL_MWAIT` behavior and masks are
+  unchanged.
+- **Final quick gate:** `lexell/tools/gate.sh quick` passes all steps: seed
+  fixed point, conformance 988/988, compiler tests (136 + layout/CLI/opt_size/
+  cells), lib 537/537, doc examples 79/79, borrow check, all three native
+  lib+run modes 979/979 with `runtime parts: ok`, native self-build fixed
+  point, kernel stage 1 smoke, win64 conformance 523/523.
+
