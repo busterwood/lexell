@@ -4,7 +4,7 @@ Lexell is a memory-safe language that compiles in milliseconds and produces smal
 
 - **Memory safe, without a garbage collector.** Every value has one owner, and the compiler checks that a borrow never outlives what it borrows, so there is no use after free and no double free. Memory is released as soon as its owner goes away: no collector, no pauses, and a small footprint (2–31 MB peak across 19 of 20 benchmarks, where the JVM takes 43 MB–2.3 GB). Reference counting is there when you ask for it (`rc T`).
 - **No nulls, no unchecked memory access.** A value that may be missing is an `Option`, and the compiler makes you handle the missing case. Indexes are bounds-checked, and integer overflow stops the program instead of wrapping silently. There is no pointer arithmetic and no `unsafe` block; the only unchecked code is a call into a C library declared `extern`, which the standard library wraps.
-- **No data races, and no shared-memory threads.** A server handles thousands of connections as cooperative tasks on one thread, written as plain sequential code, with no locks, atomics or `async`. For CPU-bound work inside a native Linux x86-64 process, **Cells** are sub-processes within a process: each has its own private heap, task scheduler and event loop, protected by hardware memory-protection keys, and they communicate only through typed queues and a shared Exchange Arena. For multi-core servers and stronger isolation, run separate processes that share nothing, as nginx does, so adding cores adds no locks and no contention (see [concurrency](#concurrency-without-shared-memory-threads)).
+- **No data races, and no shared-memory threads.** A server handles thousands of connections as cooperative tasks on one thread, written as plain sequential code, with no locks, atomics or `async`. For CPU-bound work inside a native Linux x86-64 process, **Cells** are sub-processes within a process: each has its own private heap, task scheduler and event loop, protected by hardware memory-protection keys, and they communicate only through typed, lock-free single-producer/single-consumer ring buffers and a shared Exchange Arena. For multi-core servers and stronger isolation, run separate processes that share nothing, as nginx does, so adding cores adds no locks and no contention (see [concurrency](#concurrency-without-shared-memory-threads)).
 - **A quick feedback loop.** Hello world compiles in 24.8 ms, against 54.5 ms for Rust, and the nine benchmark programs in 232.4 ms, against 4.36 s (at fixed 3.8 GHz).
 - **Small, fast executables.** The compiler writes Linux executables directly (with experimental Windows x64 cross-compilation via `--target win64`). Hello world is 22 KB, against Rust's 330 KB, and the generated normal (scalar) code is faster than Rust's on 17 of the 19 [benchmarks](#performance) they share (with the remaining two within 7–12%).
 - **Built for modern Linux, without legacy baggage.** Rather than targeting decades-old baselines, the native backend assumes Linux `x86-64-v3` (AVX2, BMI2, CRC32C) out of the box with built-in explicit `vector[T]` SIMD types, and the event loop uses `io_uring` natively for sockets and files with an automatic `epoll` fallback on older kernels or restricted containers.
@@ -170,36 +170,38 @@ fn main() {
 
 ### Cells: sub-processes inside one process
 
-For CPU-bound work, a native Linux x86-64 Lexell process can also use **Cells**. A Cell is closer to a sub-process than a thread: it has its own private heap and allocator, its own task scheduler and event loop, its own lifetime (an owned `Handle`), and its own x86 protection key. The compiler forbids pointers, borrows, `Shared` handles and closures from crossing a Cell boundary, so Cells communicate only by owned messages over typed single-producer/single-consumer queues and by moving unique handles to large blocks in a key-0 Exchange Arena. The hardware protection key catches a stray cross-Cell write and faults only the Cell that made it, while each Cell's heap can be allocated without locks or atomics because only its own thread touches it.
-
-Workers are ordinary Lexell code—tasks, timers, sockets, files—started by `cell.spawn` with a named function. Cells are experimental and native Linux x86-64 only, with 32 Cell slots and up to 15 protection keys in the current prototype. [LexDB](#lexdb) uses a lazy pool of Worker Cells for analytical scans and checkpoint compression. Server processes remain the model for shared-nothing scale-out and for a boundary that must hold against hostile code. The [concurrency guide](lexell/docs/lang/concurrency.md) explains the model, payloads, lifetimes and limits with diagrams and examples; the [Cells reference](lexell/docs/lang/cells.md) has the API and prototype limits, and the [design record](lexell/design/cells.md) covers the implementation.
+For CPU-bound work, a native Linux x86-64 Lexell process can also use **Cells**. A Cell is closer to a sub-process than a thread: it has its own private heap and allocator, its own coroutines on its own event loop, its own lifetime (an owned `Handle`), and its own x86 protection key. The compiler forbids pointers, borrows, `Shared` handles and closures from crossing a Cell boundary, so Cells communicate only by owned messages over typed, lock-free single-producer/single-consumer **ring buffers** (channels), or by moving unique handles to large blocks in a key-0 Exchange Arena. The hardware protection key catches a stray cross-Cell write and faults only the Cell that made it, while each Cell's heap can be allocated without locks or atomics because only its own thread touches it.
 
 ```mermaid
-flowchart TB
-    subgraph proc["One Lexell process — one address space"]
-        subgraph c0["Cell 0 (main)"]
-            m0["own heap, tasks, event loop"]
-        end
-        subgraph c1["Worker Cell 1"]
-            m1["own heap, tasks, event loop"]
-        end
-        subgraph c2["Worker Cell 2"]
-            m2["own heap, tasks, event loop"]
-        end
-        q[("typed SPSC channels<br/>owned messages")]
-        a[("Exchange Arena<br/>key-0 bytes, unique handles")]
-        m0 -->|"Tx / Rx"| q
-        q -->|"Tx / Rx"| m1
-        q -->|"Tx / Rx"| m2
-        m0 -.->|"move handle"| a
-        a -.->|"zero-copy view"| m1
-        a -.->|"zero-copy view"| m2
+flowchart LR
+    subgraph c0["Cell 0 — main thread"]
+        h0["private heap<br/>coroutines · event loop"]
     end
-    pku["x86 protection keys (PKU/MPK)<br/>each Cell's heap has its own key; a stray cross-Cell access faults only that Cell"]
-    pku -.- m0
-    pku -.- m1
-    pku -.- m2
+    subgraph c1["Worker Cell 1 — its own thread"]
+        h1["private heap<br/>coroutines · event loop"]
+    end
+    subgraph c2["Worker Cell 2 — its own thread"]
+        h2["private heap<br/>coroutines · event loop"]
+    end
+    r1[("lock-free<br/>SPSC ring buffers")]
+    r2[("lock-free<br/>SPSC ring buffers")]
+    h0 <-->|"typed messages"| r1
+    r1 <-->|"typed messages"| h1
+    h0 <-->|"typed messages"| r2
+    r2 <-->|"typed messages"| h2
 ```
+
+Under the hood, each Cell is a thread with its own heap, coroutines and event loop; a channel is a pair of typed, lock-free SPSC ring buffers (one per direction), and the benchmark numbers against ordinary thread/process alternatives are:
+
+| Workload (fixed 3.8 GHz) | Cells | C pthreads: mutex + condvar | C pthreads: atomic SPSC ring | Two processes: OS pipes |
+|---|---:|---:|---:|---:|
+| 1M int ping-pong round trips | **183 ns/round trip** | 6.16 µs | 226 ns | 6.42 µs |
+| 1M 16-byte messages | **42 ns/message** | 109 ns | 33 ns | 505 ns |
+| 1 GiB arena pipeline (1024 × 1 MiB) | **1.9 TB/s** | 775 GB/s | 8.5 TB/s | 3.0 GB/s |
+
+Cells is 33.7× lower latency than pthread mutex/condvar queues and 35.1× lower than two-process OS pipes on the ping-pong; the hand-written C11 atomic SPSC ring is faster on the two throughput rows, while Cells adds typed payloads, handle ownership and fault containment. Measurements and method are in the [Cells reference](lexell/docs/lang/cells.md).
+
+Workers are ordinary Lexell code—tasks, timers, sockets, files—started by `cell.spawn` with a named function. Cells are experimental and native Linux x86-64 only, with 32 Cell slots and up to 15 protection keys in the current prototype. [LexDB](#lexdb) uses a lazy pool of Worker Cells for analytical scans and checkpoint compression. Server processes remain the model for shared-nothing scale-out and for a boundary that must hold against hostile code. The [concurrency guide](lexell/docs/lang/concurrency.md) explains the model, payloads, lifetimes and limits with diagrams and examples; the [Cells reference](lexell/docs/lang/cells.md) has the API and prototype limits, and the [design record](lexell/design/cells.md) covers the implementation.
 
 These designs run through the library and LexDB:
 
