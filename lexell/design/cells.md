@@ -1499,6 +1499,47 @@ accepted.
     handles without copying the 1 MiB bytes; the OS pipe copies every byte
     through the kernel. Load average was 2.08-2.11; all counts, checksums and
     CRCs verified and CPU boost was restored to 1 afterwards.
+- **Unboxed Tier-A ring fast path (2026-12-21):** `ringSend`/`ringRecv` now
+  pass stack `ValSlot`s (via lib-only plain-value `rawAddr`/`rawAt`) and
+  `lxllib_ring_get_into`; the runtime plain put/get paths copy only the
+  payload size (one `uint64_t` move when size is 8), do no slot `memset` and
+  no `rt_alloc`/`rt_free`. Arena/endpoint boxed helpers and deep transit
+  blobs are unchanged. The earlier fixed-clock and two-process bullets above
+  record pre-unboxed Cells builds. On the same fixed-3.8 GHz setup
+  (`cpu-boost off`, `scaling_max_freq` 3,801,000 kHz, exclusive lock,
+  `taskset -c 4-7`, load average 0.9-1.2):
+  * ping-pong 1M `--pin`: before median 301.9 ms (300.6-336.8, 301.9
+    ns/roundtrip), after adaptive median 292.5 ms (292.2-293.2, 292.5
+    ns/roundtrip, 3.2% lower); keyless 292.9 ms median; fixed
+    `LXL_SPIN_US=10` before median 264.6 ms, after 239.1 ms (10.7% lower).
+  * worker `200000 5` (1M messages): before median 69.45 ms (65.95-69.57,
+    69.5 ns/message), after median 46.99 ms (43.50-48.94, 47.0 ns/message,
+    1.48x); keyless 44.55 ms median.
+  * Interleaved `perf stat -e cycles:u,instructions:u`: ping-pong after
+    2.159-2.160B cycles and 2.809-2.812B instructions versus before
+    2.248-2.258B cycles and 3.018-3.023B instructions; worker after
+    320-323M cycles and 492-500M instructions versus before 484-503M cycles
+    and 512-528M instructions.
+  * `perf record -e instructions:u` profiles have no `rt_alloc` or `rt_free`
+    samples: ping-pong top symbols are `rt_wake_ring_ready.isra.0`,
+    `__vdso_clock_gettime`, `lxllib_ring_get_into`, `f10_cell_Tx_send`,
+    `lxllib_ring_put`, `rt_poll`; worker top symbols are `f9_cell_Tx_send`,
+    `lxllib_ring_get_into`, `lxllib_ring_put`, `f7_worker_consume`,
+    `f28_cell_ringRecv`, `f24_cell_Rx_recv`.
+  * `LXL_NATIVE_IR` and `LXL_NATIVE_MAP` + `objdump -d` for `ringSend` and
+    `ringRecv` on int, small value record and small value closed payloads:
+    zero `rt_alloc`/`rt_free` calls (all 49 plain instances in the
+    `plain_unboxed` IR matrix); boxed helpers retain them only for
+    arena/endpoint/deep tiers.
+  * The post-change `gate.sh quick` passed all 12 steps (329 s, seed fixed
+    point 14,224,088 bytes, 238 cells fixtures; the cell matrix runs every
+    positive fixture under `LXL_CHECK=1` with default and `-O`); repeated
+    checked ping-pong/worker and `plain_unboxed` keys 0/2/15 stress passed.
+    All three generators were run: `rtx.lxl` stayed byte-identical
+    (`b58209e5...`), `rtx_cells.lxl` changed (`6af54e7e...`), `rt.lxl` was
+    already current; `rtx_win.lxl` was restored after local mingw symbol
+    churn with no Windows source change. The 56-byte plain-limit wording in
+    this note was reconciled to 64 bytes.
 - **Still open:** full acceptance of M2; full AC3 scale (the 8-Cell 128-task
   mesh uses tier-A messages; `reply.lxl` covers request/reply endpoints
   without that task mesh); the remaining AC4 pieces (address/`keyOf`
