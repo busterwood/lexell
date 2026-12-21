@@ -62,9 +62,9 @@ that one Cell, not the process.
   keys (no OSPKE, `pkey_alloc` fails, `LXL_CELL_KEYS=0`) Cells run the same
   without the fence, and `cell.isolation()` says so.
 - **One serialized form for all three payload tiers.** Tier A (plain data of at
-  most 56 bytes) is copied into the 64-byte slot; tier B (Exchange Arena
+  most 64 bytes) is copied into the 64-byte slot; tier B (Exchange Arena
   handles) moves an 8-byte handle; tier C (private heap values) is written by
-  generated glue into the slot when it fits in 56 bytes and into a key-0
+  generated glue into the slot when it fits in 64 bytes and into a key-0
   transit blob otherwise, consuming the sender's value, and rebuilt in the
   receiver's heap. Payloads in rings never point into a private heap, so a dead
   Cell's undelivered messages can be released by anyone without running
@@ -598,12 +598,11 @@ typedef struct rt_ring {
     char pad4[40];
     struct rt_slot slots[];
 } rt_ring;
+// The implemented slot (native/cell_ring.inc) is one cache line with no
+// per-slot header: the ring's immutable tier selects how data is read, and the
+// receive path copies only the payload's byte size.
 typedef struct rt_slot {
-    uint8_t kind;               /* INLINE: data holds len bytes; BLOB: data holds a transit handle */
-    uint8_t hmap;               /* INLINE: bit i set = data word i is a handle (9.3) */
-    uint16_t len;
-    uint32_t pad;
-    uint8_t data[56];
+    uint8_t data[64];
 } rt_slot;
 ```
 
@@ -686,9 +685,9 @@ about 20-30 cycles a message. Instead the fence is asymmetric:
 
 | Tier | Types | What crosses | Cost |
 |---|---|---|---|
-| A | `isPod(T)` (check.lxl:553) and `send`, at most 56 bytes: ints, floats, `value record`/`value closed` of plain data | the bytes, `memcpy` into the slot | no glue, no allocation |
+| A | `isPod(T)` (check.lxl:553) and `send`, at most 64 bytes: ints, floats, `value record`/`value closed` of plain data | the bytes, `memcpy` into the slot | no glue, no allocation |
 | B | `cell.ArenaBuf`, `ArenaStr`, `ArenaArray[T]` (top level only; nested inside a tier-C value is rejected) | an 8-byte handle; the data stays where it is | owner field switched; same data pointer in every Cell |
-| C | everything else that is `send`: `str`, `[]T`, boxed records, closed types, `Tx`/`Rx` inside values | the serialized form: in the slot when it is at most 56 bytes, else a key-0 transit blob | a size pass, one write pass that also frees the sender's parts, one rebuild in the receiver's heap |
+| C | everything else that is `send`: `str`, `[]T`, boxed records, closed types, `Tx`/`Rx` inside values | the serialized form: in the slot when it is at most 64 bytes, else a key-0 transit blob | a size pass, one write pass that also frees the sender's parts, one rebuild in the receiver's heap |
 
 `isPod` alone is not enough for tier A: it counts borrows, slices, `&fn` and
 `ptr` as plain data (check.lxl:563-564); the `send` rule (10.1) removes them.

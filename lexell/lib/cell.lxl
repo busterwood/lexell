@@ -78,6 +78,7 @@ extern "c" fn cellAddress(h: ptr): int as "lxllib_cell_address"
 extern "c" fn ringCreate(cap: int, arena: int, epdesc: int, deep: int): ptr as "lxllib_ring_create"
 extern "c" fn ringPut(r: ptr, box: ptr, wait: int, size: int): int as "lxllib_ring_put"
 extern "c" fn ringGet(r: ptr, wait: int): ptr as "lxllib_ring_get"
+extern "c" fn ringGetInto(r: ptr, dst: ptr, wait: int, size: int): int as "lxllib_ring_get_into"
 extern "c" fn ringStatus(): int as "lxllib_ring_status"
 extern "c" fn ringClose(r: ptr, tx: int) as "lxllib_ring_close"
 
@@ -219,6 +220,30 @@ pub type Pipe[T] = record {
 // box of a result.
 type Job[A, R] = record { f: fn(A): R; arg: A }
 type Pkg[R] = record { v: R }
+
+// A 64-byte inline stack slot for a plain tier-A receive: the runtime copies only T's bytes
+// into it and rawAt(p) (with expected type T) reads T back by value, with no heap box.
+type ValSlot = value record {
+    w0: int
+    w1: int
+    w2: int
+    w3: int
+    w4: int
+    w5: int
+    w6: int
+    w7: int
+}
+
+// The allocation-free result of ringSend: the status and, on failure, the original value
+// inline (value closed, not the boxed public SendError[T]). Tx.send maps a failure to
+// SendError only on the error path, so ringSend itself never allocates.
+type RingSent[T] = value closed {
+    Sent
+    Full(T)
+    Closed(T)
+    Cancelled(T)
+    Timeout(T)
+}
 
 fn run[A, R](p: ptr): ptr {
     let j: Job[A, R] = fromPtr(p)
@@ -378,7 +403,21 @@ fn ringTryRecvDeep[T](r: ptr): Result[Option[T], RecvError] {
     return Ok(Some(v))
 }
 
-fn ringSend[T](r: ptr, v: T, wait: int): Result[Unit, SendError[T]] {
+// Tier-A send with no heap box: T is plain and at most 64 bytes, so its stack address is
+// copied straight into the ring slot. On failure the original value comes back inline in
+// RingSent; the public SendError[T] (a boxed closed type) is built only by the caller.
+fn ringSend[T](r: ptr, v: T, wait: int): RingSent[T] {
+    let st = ringPut(r, rawAddr(v), wait, cellSize[Pkg[T]]())
+    if st == RING_OK { return RingSent.Sent }
+    if st == RING_FULL_EMPTY { return RingSent.Full(v) }
+    if st == RING_CANCELLED { return RingSent.Cancelled(v) }
+    if st == RING_TIMEOUT { return RingSent.Timeout(v) }
+    return RingSent.Closed(v)
+}
+
+// Tier-B / endpoint send: the runtime expects a heap box (it frees it on success and the
+// caller reclaims it on failure), so intoPtr/fromPtr keep the boxed protocol here.
+fn ringSendBoxed[T](r: ptr, v: T, wait: int): Result[Unit, SendError[T]] {
     let box = intoPtr(Pkg[T]{v: v})
     let st = ringPut(r, box, wait, cellSize[Pkg[T]]())
     if st == RING_OK { return Ok(Unit{}) }
@@ -402,30 +441,40 @@ fn ringRecvError(st: int): RecvError {
 // w: the call site, for diagnostics.
 pub fn (t: mut &Tx[T]) send(v: T, w: Where): Result[Unit, SendError[T]] {
     if cellDeep[T]() == 1 { return ringSendDeep[T](t.r, v, 1) }
-    return ringSend[T](t.r, v, 1)
+    if cellArena[T]() != 0 || cellEndpoints[T]() != 0 { return ringSendBoxed[T](t.r, v, 1) }
+    match ringSend[T](t.r, v, 1) {
+        RingSent.Sent { return Ok(Unit{}) }
+        RingSent.Full(x) { return Err(SendError.Full(x)) }
+        RingSent.Cancelled(x) { return Err(SendError.Cancelled(x)) }
+        RingSent.Timeout(x) { return Err(SendError.Timeout(x)) }
+        RingSent.Closed(x) { return Err(SendError.Closed(x)) }
+    }
 }
 
 // Sends v if there is room, else Full(v) at once (never parks).
 pub fn (t: mut &Tx[T]) trySend(v: T): Result[Unit, SendError[T]] {
     if cellDeep[T]() == 1 { return ringSendDeep[T](t.r, v, 0) }
-    return ringSend[T](t.r, v, 0)
+    if cellArena[T]() != 0 || cellEndpoints[T]() != 0 { return ringSendBoxed[T](t.r, v, 0) }
+    match ringSend[T](t.r, v, 0) {
+        RingSent.Sent { return Ok(Unit{}) }
+        RingSent.Full(x) { return Err(SendError.Full(x)) }
+        RingSent.Cancelled(x) { return Err(SendError.Cancelled(x)) }
+        RingSent.Timeout(x) { return Err(SendError.Timeout(x)) }
+        RingSent.Closed(x) { return Err(SendError.Closed(x)) }
+    }
 }
 
-// Receives a message, parking this task while the ring is empty. Closed when the sender
-// dropped its Tx and every queued message has been read.
-pub fn (r: mut &Rx[T]) recv(w: Where): Result[T, RecvError] {
-    if cellDeep[T]() == 1 { return ringRecvDeep[T](r.r, 1) }
-    let p = ringGet(r.r, 1)
+// Tier-B / endpoint receive: get allocates a heap Pkg[T] box and fromPtr adopts it.
+fn ringRecvBoxed[T](r: ptr, wait: int): Result[T, RecvError] {
+    let p = ringGet(r, wait)
     if isNull(p) { return Err(ringRecvError(ringStatus())) }
     let pkg: Pkg[T] = fromPtr(p)
     let Pkg{v: v} = move(pkg)
     return Ok(v)
 }
 
-// Receives a message if one is queued: Ok(None) when the ring is empty (never parks).
-pub fn (r: mut &Rx[T]) tryRecv(): Result[Option[T], RecvError] {
-    if cellDeep[T]() == 1 { return ringTryRecvDeep[T](r.r) }
-    let p = ringGet(r.r, 0)
+fn ringTryRecvBoxed[T](r: ptr): Result[Option[T], RecvError] {
+    let p = ringGet(r, 0)
     if isNull(p) {
         let st = ringStatus()
         if st == RING_FULL_EMPTY { return Ok(None) }
@@ -434,6 +483,43 @@ pub fn (r: mut &Rx[T]) tryRecv(): Result[Option[T], RecvError] {
     let pkg: Pkg[T] = fromPtr(p)
     let Pkg{v: v} = move(pkg)
     return Ok(Some(v))
+}
+
+// Tier-A receive with no heap box: the runtime copies only T's bytes into the stack slot,
+// then rawAt reads T back by value. The slot stays alive across the call and until the
+// function returns.
+fn ringRecv[T](r: ptr, wait: int): Result[T, RecvError] {
+    var slot = ValSlot{w0: 0, w1: 0, w2: 0, w3: 0, w4: 0, w5: 0, w6: 0, w7: 0}
+    let p = rawAddr(slot)
+    let st = ringGetInto(r, p, wait, cellSize[Pkg[T]]())
+    if st != RING_OK { return Err(ringRecvError(st)) }
+    let v: T = rawAt(p)
+    return Ok(v)
+}
+
+fn ringTryRecv[T](r: ptr): Result[Option[T], RecvError] {
+    var slot = ValSlot{w0: 0, w1: 0, w2: 0, w3: 0, w4: 0, w5: 0, w6: 0, w7: 0}
+    let p = rawAddr(slot)
+    let st = ringGetInto(r, p, 0, cellSize[Pkg[T]]())
+    if st == RING_FULL_EMPTY { return Ok(None) }
+    if st != RING_OK { return Err(ringRecvError(st)) }
+    let v: T = rawAt(p)
+    return Ok(Some(v))
+}
+
+// Receives a message, parking this task while the ring is empty. Closed when the sender
+// dropped its Tx and every queued message has been read.
+pub fn (r: mut &Rx[T]) recv(w: Where): Result[T, RecvError] {
+    if cellDeep[T]() == 1 { return ringRecvDeep[T](r.r, 1) }
+    if cellArena[T]() != 0 || cellEndpoints[T]() != 0 { return ringRecvBoxed[T](r.r, 1) }
+    return ringRecv[T](r.r, 1)
+}
+
+// Receives a message if one is queued: Ok(None) when the ring is empty (never parks).
+pub fn (r: mut &Rx[T]) tryRecv(): Result[Option[T], RecvError] {
+    if cellDeep[T]() == 1 { return ringTryRecvDeep[T](r.r) }
+    if cellArena[T]() != 0 || cellEndpoints[T]() != 0 { return ringTryRecvBoxed[T](r.r) }
+    return ringTryRecv[T](r.r)
 }
 
 // Dropping a Tx closes its side: a receiver drains what is queued, then sees Closed.
