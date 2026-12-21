@@ -2848,12 +2848,14 @@ __asm__(
 ".size rt_mwait_probe_recover, .-rt_mwait_probe_recover\n"
 ".popsection\n");
 
+__attribute__((optimize("Os")))
 static void rt_mwait_sigill_handler(int sig, void* si, void* uc) {
     (void)sig; (void)si;
     rt_mwait_sigill = 1;
     *(uint64_t*)((char*)uc + 168) = rt_mwait_recover_rip;   /* saved RIP (x86-64 Linux ucontext) */
 }
 
+__attribute__((optimize("Os")))
 static int rt_mwait_selftest(int kind) {
     struct k_sigaction sa = {0}, old = {0};
     sa.handler = rt_mwait_sigill_handler;
@@ -2870,6 +2872,7 @@ static int rt_mwait_selftest(int kind) {
     return !rt_mwait_sigill && cycles <= RT_MWAIT_PROBE_MAX_CYCLES;
 }
 
+__attribute__((optimize("Os")))
 static void rt_cpuid(uint32_t leaf, uint32_t sub, uint32_t* a, uint32_t* b, uint32_t* c, uint32_t* d) {
     uint32_t ra = leaf, rb = 0, rc = sub, rd = 0;
     __asm__ volatile("cpuid" : "+a"(ra), "=b"(rb), "+c"(rc), "=d"(rd));
@@ -2878,12 +2881,14 @@ static void rt_cpuid(uint32_t leaf, uint32_t sub, uint32_t* a, uint32_t* b, uint
 
 static int rt_env_sep(char c) { return c == ' ' || c == '\t' || c == ',' || c == ';'; }
 
+__attribute__((optimize("Os")))
 static int rt_env_tok(const char* p, size_t n, const char* tok) {
     size_t m = strlen(tok);
     return n == m && str_eqn(p, tok, m);
 }
 
 /* The LXL_CPU override mask: comma/space/tab/semicolon-separated tokens, exact matches. */
+__attribute__((optimize("Os")))
 static uint64_t rt_cpu_env_off(void) {
     uint64_t off = 0;
     const char* p = getenv("LXL_CPU");
@@ -2916,6 +2921,7 @@ static uint64_t rt_cpu_env_off(void) {
     return off;
 }
 
+__attribute__((optimize("Os")))
 static int rt_env_mwait_zero(void) {
     const char* p = getenv("LXL_MWAIT");
     if (!p) return 0;
@@ -2926,6 +2932,7 @@ static int rt_env_mwait_zero(void) {
     return *p == 0;
 }
 
+__attribute__((optimize("Os")))
 static void rt_hw_init(void) {
     uint64_t off = rt_cpu_env_off();
     if (off == RT_HW_OPT_MASK) {                 /* LXL_CPU=v3: no CPUID or live probes */
