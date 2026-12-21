@@ -1355,6 +1355,79 @@ def make_lexjs_size_chart(theme_name: str) -> str:
     return svg_wrap(w, h, "\n".join(parts), t)
 
 
+def make_lexell_cells_chart(theme_name: str) -> str:
+    """Cells vs C pthreads and two-process OS pipes, fixed 3.8 GHz, 2026-12-21
+    (lexell/docs/lang/cells.md). 1M integer ping-pong round trips and 1M 16-byte
+    messages (latency, ns each, lower is better), and a 1 GiB arena pipeline
+    (1024 x 1 MiB, GB/s, higher is better). Bars use log-scale axes so the
+    small and large contenders are both readable; labels are exact values."""
+    t = THEMES[theme_name]
+    w, h = 860, 560
+    parts = [
+        text_el(22, 30, "Cells vs Threads & Processes: Latency and Throughput", size=15.5, fill=t["title"], weight="700"),
+        text_el(22, 48, "Fixed 3.8 GHz · same protocols and payloads · latency: ns per operation, lower is better (log scale) · throughput: GB/s, higher is better (log scale)", size=10.5, fill=t["sub"]),
+        draw_legend([
+            ("Cells (native -O)", t["lex"]),
+            ("C pthreads: mutex + condvar", t["peer1"]),
+            ("C pthreads: atomic SPSC ring", t["peer2"]),
+            ("Two processes: OS pipes", t["peer3"]),
+        ], 22, 69, t),
+    ]
+    left = 252
+    right = 718
+    span = right - left
+    contenders = [
+        ("Cells", t["lex"]),
+        ("C mutex+condvar", t["peer1"]),
+        ("C atomic SPSC", t["peer2"]),
+        ("OS pipes", t["peer3"]),
+    ]
+
+    def logw(v: float, lo: float, hi: float) -> float:
+        import math
+        return max(0.02, min(1.0, (math.log10(v) - math.log10(lo)) / (math.log10(hi) - math.log10(lo)))) * span
+
+    def panel(py: int, ph: int, title: str, rows, lo: float, hi: float, fmt) -> None:
+        parts.append(f'  <rect x="22" y="{py}" width="816" height="{ph}" rx="8" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
+        parts.append(text_el(36, py + 22, title, size=12.5, fill=t["title"], weight="700"))
+        top = py + 38
+        bottom = py + ph - 30
+        k = 0
+        while lo * (10 ** k) <= hi * 1.0001:
+            tick = lo * (10 ** k)
+            tx = left + (logw(tick, lo, hi) / span) * span
+            parts.append(f'  <line x1="{tx:.1f}" y1="{top}" x2="{tx:.1f}" y2="{bottom}" stroke="{t["grid"]}" stroke-width="1"/>')
+            label = f"{tick:,.0f}" if tick >= 1 else f"{tick:g}"
+            parts.append(text_el(tx, bottom + 15, label, size=10.0, fill=t["sub"], anchor="middle"))
+            k += 1
+        ry = top + 8
+        for gname, vals in rows:
+            bh, gap = 13.0, 3.5
+            gh = len(vals) * bh + (len(vals) - 1) * gap
+            parts.append(text_el(left - 12, ry + gh / 2 + 4, gname, size=12.0, fill=t["label"], weight="600", anchor="end"))
+            for idx, val in enumerate(vals):
+                col = contenders[idx][1]
+                by = ry + idx * (bh + gap)
+                bw = logw(val, lo, hi)
+                parts.append(f'  <rect x="{left:.1f}" y="{by:.1f}" width="{bw:.1f}" height="{bh:.1f}" rx="3" fill="{col}"/>')
+                parts.append(text_el(left + bw + 7, by + bh - 2.5, fmt(val), size=10.5,
+                                     fill=t["val"] if idx == 0 else t["val_muted"], weight="700" if idx == 0 else "500"))
+            ry += gh + 24
+
+    panel(88, 232, "Latency — ns per operation, lower is better (log scale)", [
+        ("1M int ping-pong round trips", [182.7, 6162.0, 225.7, 6421.0]),
+        ("1M 16-byte messages", [42.03, 108.91, 32.90, 504.75]),
+    ], 10.0, 10000.0, lambda v: f"{v:,.1f} ns" if v < 100 else f"{v:,.0f} ns")
+
+    panel(334, 160, "Throughput — 1 GiB arena pipeline (1024 × 1 MiB), GB/s, higher is better (log scale)", [
+        ("1 GiB arena pipeline", [1898.7, 775.0, 8510.0, 3.034]),
+    ], 1.0, 10000.0, lambda v: f"{v:,.0f} GB/s" if v >= 10 else f"{v:.1f} GB/s")
+
+    parts.append(text_el(22, 524, "Cells: 33.7× lower ping-pong latency than mutex+condvar queues and 35.1× lower than two-process OS pipes; 2.6×/12× on 16-byte messages.", size=10.5, fill=t["badge_fg"], weight="600"))
+    parts.append(text_el(22, 541, "The hand-written C11 atomic SPSC ring is faster on the two throughput rows; Cells adds typed payloads, handle ownership and fault containment.", size=10.0, fill=t["val_muted"]))
+    return svg_wrap(w, h, "\n".join(parts), t)
+
+
 GENERATORS = {
     "lexell-http": make_http_chart,
     "lexell-compile": make_compile_chart,
@@ -1366,6 +1439,7 @@ GENERATORS = {
     "lexell-xml": make_lexell_xml_chart,
     "lexell-decimal": make_lexell_decimal_chart,
     "lexell-commands": make_lexell_commands_chart,
+    "lexell-cells-bench": make_lexell_cells_chart,
     "lexdb-summary": make_lexdb_summary_chart,
     "lexdb-olap": make_lexdb_olap_chart,
     "lexdb-jsonbench": make_lexdb_jsonbench_chart,
