@@ -1902,12 +1902,26 @@ fn runStep20(core0: mut &tcb.CoreLocal, r01: mut &ring.SpscRing): i32 {
     if !r01.tryPush(ring.KernelMsg.tlbAck(1, 0x1234)) { return 2001 }
     if r01.consumerSleeping != ring.SLEEP_AWAKE { return 2002 }
     if mp[0].wakeSeq != 8 { return 2003 }
-    if ring.SLEEP_AWAKE != 0 || ring.SLEEP_HLT != 1 || ring.SLEEP_MWAIT != 2 { return 2004 }
+    if ring.SLEEP_AWAKE != 0 || ring.SLEEP_HLT != 1 || ring.SLEEP_MWAIT != 2 || ring.SLEEP_MWAIT_RING != 3 { return 2004 }
     while true {
         match r01.tryPop() {
             Some(_) {}
             None { break }
         }
+    }
+    mp[0].wakeSeq = 11
+    r01.consumerSleeping = ring.SLEEP_MWAIT_RING
+    r01.consumerApicId = 0x100 | 1
+    r01.consumerWakeSeqPtr = arch.addrOf[u32](&mp[0].wakeSeq)
+    r01.pendingBytePtr = 0
+    if !r01.tryPush(ring.KernelMsg.tlbAck(1, 0x2345)) { return 2011 }
+    if r01.consumerSleeping != ring.SLEEP_AWAKE { return 2012 }
+    if mp[0].wakeSeq != 11 { return 2013 }
+    match r01.tryPop() {
+        Some(m) {
+            if ring.getU64LE(&m.payload, 0) != 0x2345 { return 2014 }
+        }
+        None { return 2015 }
     }
     r01.consumerSleeping = savedSleep
     r01.consumerApicId = savedApic
