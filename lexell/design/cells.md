@@ -1442,30 +1442,33 @@ accepted.
   parked ring and join waits use the adaptive `LXL_SPIN_US` window (design
   8.4), scans ring waits directly each iteration, and skips epoll/io_uring
   polling when only ring waits are parked; `rt_spin_note` has a cell-only
-  fast path at the 10 us minimum window. On this Ryzen 7 8745HS host (boost
-  on, exclusive `~/tpch/.bench.lock`, `taskset -c 4-7`, native `-O`), 1M
-  round trips of `tools/cells/pingpong.lxl --pin` took 1.897-2.067 s before
-  the change (median 1.955 s, 1.955 us/roundtrip); the final adaptive build
-  took 225.5-260.7 ms (median 231.9 ms, 231.9 ns/roundtrip, 8.4x lower
-  median latency), a fixed `LXL_SPIN_US=10` took 191.9-193.2 ms (median
-  192.5 ns), and `LXL_SPIN_US=0` on the final build took 1.851-1.972 s.
-  With `LXL_CELL_KEYS=0` adaptive ping-pong took 226.7-230.4 ms (median
-  227.6 ms). `tools/cells/worker.lxl 200000 5` (1M messages) improved from
-  83.7-91.6 ms (median 87.0 ms, 87 ns/message) to 49.3-55.6 ms (median
-  50.8 ms, 50.8 ns/message, 1.7x), and 48.5-50.5 ms keyless. Interleaved
+  fast path at the 10 us minimum window. On this Ryzen 7 8745HS host at a
+  fixed 3.8 GHz (`bench/tpch/cpu-boost off`: boost=0, `scaling_max_freq`
+  3,801,000 kHz, governor/EPP performance; restored to boost=1 afterwards),
+  exclusive `~/tpch/.bench.lock`, `taskset -c 4-7`, native `-O`, 1M round
+  trips of `tools/cells/pingpong.lxl --pin` took 2.514-2.691 s before the
+  change (median 2.654 s, 2.654 us/roundtrip); the final adaptive build took
+  302.0-309.9 ms (median 303.9 ms, 303.9 ns/roundtrip, 8.7x lower median
+  latency), a fixed `LXL_SPIN_US=10` took 257.5-270.2 ms (median 261.0 ms,
+  261 ns), and `LXL_SPIN_US=0` on the final build took 2.672-2.885 s. With
+  `LXL_CELL_KEYS=0` adaptive ping-pong took 304.3-311.1 ms (median 310.7
+  ms). `tools/cells/worker.lxl 200000 5` (1M messages) improved from
+  116.0-121.0 ms (median 117.3 ms, 117 ns/message) to 69.0-72.5 ms (median
+  71.5 ms, 71.5 ns/message, 1.6x), and 66.7-71.3 ms keyless. Interleaved
   `perf stat -e cycles:u,instructions:u` over 1M ping-pong round trips
-  reported 2.23-2.24B user cycles and 3.01-3.02B user instructions after
-  the change, versus 2.83-2.96B cycles and 1.97-2.02B instructions before;
+  reported 2.24-2.30B user cycles and 3.01-3.08B user instructions after
+  the change, versus 3.34-3.49B cycles and 2.24-2.31B instructions before;
   spinning trades extra user instructions for avoiding sleeps, and
   `cycles:u` excludes sleeping threads' kernel time. Worker 1M messages
-  measured 440-487M cycles and 502-517M instructions after, versus
-  477-478M cycles and 490-492M instructions before. The shared host load
-  average was 2.7-7.0 during these runs; the interleaved A/B ratios were
-  consistent. Checked (`LXL_CHECK=1`) runs passed for ping-pong across keys
-  0/2/15 and `LXL_SPIN_US=0/10`, 10 repeated keyed-2 ping-pong runs, worker,
-  mesh and `reply.lxl 1000`; the post-change quick gate passed all 12 steps
-  (427 s, seed fixed point 14,217,851 bytes, 237 cells fixtures, 986
-  conformance, 537 library, 79 doc examples, 977 native comparisons at
+  measured 533-549M cycles and 538-544M instructions after, versus
+  467-492M cycles and 486-498M instructions before (`perf stat` added wall
+  overhead, so wall figures come from the plain runs). The shared host load
+  average was 1.1-1.5 during these fixed-clock runs; interleaved A/B ratios
+  were consistent. Checked (`LXL_CHECK=1`) runs passed for ping-pong across
+  keys 0/2/15 and `LXL_SPIN_US=0/10`, 10 repeated keyed-2 ping-pong runs,
+  worker, mesh and `reply.lxl 1000`; the post-change quick gate passed all
+  12 steps (427 s, seed fixed point 14,217,851 bytes, 237 cells fixtures,
+  986 conformance, 537 library, 79 doc examples, 977 native comparisons at
   three settings). `perf_event_paranoid=2` limits call-graph recording;
   before the spin change, `perf record -e instructions:u` sampled
   `lxllib_ring_get`, `rt_wake_ring_flag`, `rt_poll`, `cell_ringSend`,
