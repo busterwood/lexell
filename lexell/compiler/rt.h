@@ -881,16 +881,519 @@ static inline rt_v32 rt_v32_at(const char* p) { rt_v32 v; __builtin_memcpy(&v, p
 static inline rt_v32 rt_v32_of(uint8_t c) { rt_v32 v = {0}; return v + (char)c; }
 static inline unsigned rt_v32_mask(rt_v32 v) { return (unsigned)__builtin_ia32_pmovmskb256(v); }
 #endif
+/* AVX-512 masked-tail 64-byte scan kernels (design/hw-accel.md 3, Track D).
+   Every kernel here is target-attributed and called only when HW_AVX512 is set, so the
+   baseline runtime and rt_init never execute EVEX/zmm.  Full 64-byte blocks are unaligned
+   loads; the final < 64 bytes always use a masked load (vmovdqu8 zmm{k}{z}, [p]) so a scan
+   never reads past the end of the string or across a page boundary. */
+#if defined(__AVX2__)
+#define RT_SCAN512_TGT "avx512f,avx512bw,avx512vl"
+#define RT_SCAN512_MIN 64
+#define RT_SCAN512_SET_MIN 1024       /* the nibble-LUT setup breaks even near 1 KiB */
+typedef char rt_v64b __attribute__((vector_size(64)));
+typedef unsigned short rt_v32u16b __attribute__((vector_size(64)));
+typedef unsigned long long rt_v8u64b __attribute__((vector_size(64)));
+__attribute__((target(RT_SCAN512_TGT)))
+static inline rt_v64b rt_scan512_at(const char* p) { rt_v64b v; __builtin_memcpy(&v, p, 64); return v; }
+__attribute__((target(RT_SCAN512_TGT)))
+static inline rt_v64b rt_scan512_at_mask(const char* p, unsigned long long k) {
+    rt_v64b z = {0};
+    return __builtin_ia32_loaddquqi512_mask(p, z, k);
+}
+__attribute__((target(RT_SCAN512_TGT)))
+static inline rt_v64b rt_scan512_of(uint8_t c) { rt_v64b v = {0}; return v + (char)c; }
+__attribute__((target(RT_SCAN512_TGT)))
+static inline rt_v64b rt_scan512_shuf(rt_v64b tab, rt_v64b idx, unsigned long long k) {
+    rt_v64b z = {0};
+    return __builtin_ia32_pshufb512_mask(tab, idx, z, k);
+}
+__attribute__((target(RT_SCAN512_TGT)))
+static inline unsigned long long rt_scan512_eq(rt_v64b a, rt_v64b b, unsigned long long k) {
+    return __builtin_ia32_pcmpeqb512_mask(a, b, k);
+}
+__attribute__((target(RT_SCAN512_TGT)))
+static inline unsigned long long rt_scan512_ltu(rt_v64b a, rt_v64b b, unsigned long long k) {
+    return __builtin_ia32_ucmpb512_mask(a, b, 1, k);
+}
+__attribute__((target(RT_SCAN512_TGT)))
+static inline unsigned long long rt_scan512_geu(rt_v64b a, rt_v64b b, unsigned long long k) {
+    return __builtin_ia32_ucmpb512_mask(a, b, 5, k);
+}
+__attribute__((target(RT_SCAN512_TGT)))
+static inline unsigned long long rt_scan512_lts(rt_v64b a, rt_v64b b, unsigned long long k) {
+    return __builtin_ia32_pcmpgtb512_mask(b, a, k);
+}
+__attribute__((target(RT_SCAN512_TGT)))
+static inline unsigned long long rt_scan512_test(rt_v64b a, rt_v64b b, unsigned long long k) {
+    return (unsigned long long)__builtin_ia32_ptestmb512(a, b, k);
+}
+__attribute__((target(RT_SCAN512_TGT)))
+static inline unsigned long long rt_scan512_or(unsigned long long a, unsigned long long b) {
+    return (unsigned long long)__builtin_ia32_kordi((unsigned long long)a, (unsigned long long)b);
+}
+__attribute__((target(RT_SCAN512_TGT)))
+static inline unsigned long long rt_scan512_and(unsigned long long a, unsigned long long b) {
+    return (unsigned long long)__builtin_ia32_kanddi((unsigned long long)a, (unsigned long long)b);
+}
+__attribute__((target(RT_SCAN512_TGT)))
+static inline unsigned long long rt_scan512_not(unsigned long long a) {
+    return (unsigned long long)__builtin_ia32_knotdi((unsigned long long)a);
+}
+__attribute__((target(RT_SCAN512_TGT)))
+static inline int rt_scan512_empty(unsigned long long m) {
+    return (int)__builtin_ia32_kortestzdi((unsigned long long)m, (unsigned long long)m);
+}
+__attribute__((target(RT_SCAN512_TGT)))
+static inline int rt_scan512_full(unsigned long long m) {
+    return (int)__builtin_ia32_kortestcdi((unsigned long long)m, (unsigned long long)m);
+}
+__attribute__((target(RT_SCAN512_TGT)))
+static inline unsigned long long rt_scan512_set2(rt_v64b v, rt_v64b a, rt_v64b b, unsigned long long k) {
+    return rt_scan512_or(rt_scan512_eq(v, a, k), rt_scan512_eq(v, b, k));
+}
+__attribute__((target(RT_SCAN512_TGT)))
+static inline unsigned long long rt_scan512_set4(rt_v64b v, rt_v64b a, rt_v64b b, rt_v64b c, rt_v64b d,
+                                                 unsigned long long k) {
+    return rt_scan512_or(rt_scan512_or(rt_scan512_eq(v, a, k), rt_scan512_eq(v, b, k)),
+                         rt_scan512_or(rt_scan512_eq(v, c, k), rt_scan512_eq(v, d, k)));
+}
+
+__attribute__((target(RT_SCAN512_TGT)))
+static int64_t rt_find1_avx512(const char* s, int64_t from, int64_t n, uint8_t c) {
+    const char* b = s + from;
+    int64_t len = n - from;
+    rt_v64b vc = rt_scan512_of(c);
+    int64_t i = 0;
+    for (; i + 128 <= len; i += 128) {
+        unsigned long long m0 = rt_scan512_eq(rt_scan512_at(b + i), vc, ~0ULL);
+        unsigned long long m1 = rt_scan512_eq(rt_scan512_at(b + i + 64), vc, ~0ULL);
+        unsigned long long m = rt_scan512_or(m0, m1);
+        if (rt_scan512_empty(m)) continue;
+        if (!rt_scan512_empty(m0)) return from + i + (int64_t)__builtin_ctzll(m0);
+        return from + i + 64 + (int64_t)__builtin_ctzll(m1);
+    }
+    for (; i + 64 <= len; i += 64) {
+        unsigned long long m = rt_scan512_eq(rt_scan512_at(b + i), vc, ~0ULL);
+        if (rt_scan512_empty(m)) continue;
+        return from + i + (int64_t)__builtin_ctzll(m);
+    }
+    int64_t rem = len - i;
+    if (rem > 0) {
+        unsigned long long mk = (1ULL << rem) - 1;
+        unsigned long long m = rt_scan512_eq(rt_scan512_at_mask(b + i, mk), vc, mk);
+        if (m) return from + i + (int64_t)__builtin_ctzll(m);
+    }
+    return -1;
+}
+
+__attribute__((target(RT_SCAN512_TGT)))
+static int64_t rt_find_set_avx512(const char* s, int64_t from, int64_t n, const char* set, int64_t k) {
+    const char* b = s + from;
+    int64_t len = n - from;
+    /* One vpshufb nibble lookup per 64 bytes: low/high nibble tables map each set byte j
+       to bit j, so (lowLUT[c & 15] & highLUT[c >> 4]) != 0 iff c is in set (k <= 4). */
+    uint64_t l0 = 0, l1 = 0, h0 = 0, h1 = 0;
+    for (int64_t j = 0; j < k; j++) {
+        uint8_t c = (uint8_t)set[j];
+        uint64_t bit = (uint64_t)1 << j;
+        unsigned ln = c & 15, hn = c >> 4;
+        if (ln < 8) l0 |= bit << (ln * 8); else l1 |= bit << ((ln - 8) * 8);
+        if (hn < 8) h0 |= bit << (hn * 8); else h1 |= bit << ((hn - 8) * 8);
+    }
+    rt_v64b lowv = (rt_v64b)(rt_v8u64b){l0, l1, l0, l1, l0, l1, l0, l1};
+    rt_v64b highv = (rt_v64b)(rt_v8u64b){h0, h1, h0, h1, h0, h1, h0, h1};
+    rt_v64b m0f = rt_scan512_of(0x0f);
+    int64_t i = 0;
+    for (; i + 128 <= len; i += 128) {
+        rt_v64b v0 = rt_scan512_at(b + i);
+        rt_v64b h0v = (rt_v64b)(((rt_v32u16b)v0) >> 4) & m0f;
+        unsigned long long nz0 = rt_scan512_test(rt_scan512_shuf(lowv, v0 & m0f, ~0ULL),
+                                                 rt_scan512_shuf(highv, h0v, ~0ULL), ~0ULL);
+        rt_v64b v1 = rt_scan512_at(b + i + 64);
+        rt_v64b h1v = (rt_v64b)(((rt_v32u16b)v1) >> 4) & m0f;
+        unsigned long long nz1 = rt_scan512_test(rt_scan512_shuf(lowv, v1 & m0f, ~0ULL),
+                                                 rt_scan512_shuf(highv, h1v, ~0ULL), ~0ULL);
+        if (rt_scan512_empty(rt_scan512_or(nz0, nz1))) continue;
+        if (!rt_scan512_empty(nz0)) return from + i + (int64_t)__builtin_ctzll(nz0);
+        return from + i + 64 + (int64_t)__builtin_ctzll(nz1);
+    }
+    for (; i + 64 <= len; i += 64) {
+        rt_v64b v = rt_scan512_at(b + i);
+        rt_v64b hv = (rt_v64b)(((rt_v32u16b)v) >> 4) & m0f;
+        unsigned long long nz = rt_scan512_test(rt_scan512_shuf(lowv, v & m0f, ~0ULL),
+                                                rt_scan512_shuf(highv, hv, ~0ULL), ~0ULL);
+        if (rt_scan512_empty(nz)) continue;
+        return from + i + (int64_t)__builtin_ctzll(nz);
+    }
+    int64_t rem = len - i;
+    if (rem > 0) {
+        unsigned long long mk = (1ULL << rem) - 1;
+        rt_v64b v = rt_scan512_at_mask(b + i, mk);
+        rt_v64b hv = (rt_v64b)(((rt_v32u16b)v) >> 4) & m0f;
+        unsigned long long nz = rt_scan512_test(rt_scan512_shuf(lowv, v & m0f, mk),
+                                                rt_scan512_shuf(highv, hv, mk), mk);
+        if (!rt_scan512_empty(nz)) return from + i + (int64_t)__builtin_ctzll(nz);
+    }
+    return -1;
+}
+
+/* Verify the packed-pair candidates of one block on the rare match path. */
+__attribute__((noinline))
+static int64_t rt_find_str_bits(const char* s, int64_t base, unsigned long long m, int64_t last_abs,
+                                const char* t, int64_t k) {
+    while (m) {
+        int64_t c = base + (int64_t)__builtin_ctzll(m);
+        if (c <= last_abs && (k == 2 || memcmp(s + c, t, (size_t)k) == 0)) return c;
+        m &= m - 1;
+    }
+    return -1;
+}
+__attribute__((target(RT_SCAN512_TGT)))
+static int64_t rt_find_str_avx512(const char* s, int64_t from, int64_t n, const char* t, int64_t k,
+                                  int64_t i1, int64_t i2) {
+    const char* b = s + from;
+    int64_t len = n - from;
+    int64_t last = len - k;
+    int64_t hi = i1 > i2 ? i1 : i2;
+    int64_t last_abs = from + last;
+    rt_v64b w1 = rt_scan512_of((uint8_t)t[i1]), w2 = rt_scan512_of((uint8_t)t[i2]);
+    int64_t i = 0;
+    /* Scan on the rarest needle byte first; the second byte (and full memcmp) runs only
+       for the few blocks where that byte occurs. */
+    for (; i + hi + 128 <= len; i += 128) {
+        unsigned long long m0 = rt_scan512_eq(rt_scan512_at(b + i + i1), w1, ~0ULL);
+        unsigned long long m1 = rt_scan512_eq(rt_scan512_at(b + i + 64 + i1), w1, ~0ULL);
+        if (rt_scan512_empty(rt_scan512_or(m0, m1))) continue;
+        if (!rt_scan512_empty(m0)) {
+            unsigned long long m = rt_scan512_and(m0, rt_scan512_eq(rt_scan512_at(b + i + i2), w2, ~0ULL));
+            if (!rt_scan512_empty(m)) {
+                int64_t c = rt_find_str_bits(s, from + i, m, last_abs, t, k);
+                if (c >= 0) return c;
+            }
+        }
+        if (!rt_scan512_empty(m1)) {
+            unsigned long long m = rt_scan512_and(m1, rt_scan512_eq(rt_scan512_at(b + i + 64 + i2), w2, ~0ULL));
+            if (!rt_scan512_empty(m)) {
+                int64_t c = rt_find_str_bits(s, from + i + 64, m, last_abs, t, k);
+                if (c >= 0) return c;
+            }
+        }
+    }
+    for (; i + hi + 64 <= len; i += 64) {
+        unsigned long long m = rt_scan512_eq(rt_scan512_at(b + i + i1), w1, ~0ULL);
+        if (rt_scan512_empty(m)) continue;
+        m = rt_scan512_and(m, rt_scan512_eq(rt_scan512_at(b + i + i2), w2, ~0ULL));
+        if (rt_scan512_empty(m)) continue;
+        int64_t c = rt_find_str_bits(s, from + i, m, last_abs, t, k);
+        if (c >= 0) return c;
+    }
+    int64_t rem = last - i + 1;
+    if (rem > 0) {
+        unsigned long long mk = (1ULL << rem) - 1;
+        unsigned long long m = rt_scan512_eq(rt_scan512_at_mask(b + i + i1, mk), w1, mk);
+        if (!rt_scan512_empty(m)) {
+            m = rt_scan512_and(m, rt_scan512_eq(rt_scan512_at_mask(b + i + i2, mk), w2, mk));
+            if (!rt_scan512_empty(m)) {
+                int64_t c = rt_find_str_bits(s, from + i, m, last_abs, t, k);
+                if (c >= 0) return c;
+            }
+        }
+    }
+    return -1;
+}
+
+__attribute__((target(RT_SCAN512_TGT)))
+static int64_t rt_find_pair_avx512(const char* s, int64_t from, int64_t n,
+                                   int64_t i1, const char* s1, int64_t k1, int64_t i2, const char* s2, int64_t k2) {
+    /* Scan the smaller set first; the other set is checked only on a primary hit. */
+    if (k1 > k2) {
+        int64_t ti = i1; i1 = i2; i2 = ti;
+        const char* ts = s1; s1 = s2; s2 = ts;
+        int64_t tk = k1; k1 = k2; k2 = tk;
+    }
+    const char* b = s + from;
+    int64_t len = n - from;
+    int64_t hi = i1 > i2 ? i1 : i2;
+    int64_t last = len - 1 - hi;
+    rt_v64b a0 = rt_scan512_of((uint8_t)s1[0]), a1 = rt_scan512_of((uint8_t)s1[k1 > 1 ? 1 : 0]);
+    rt_v64b a2 = rt_scan512_of((uint8_t)s1[k1 > 2 ? 2 : 0]), a3 = rt_scan512_of((uint8_t)s1[k1 > 3 ? 3 : 0]);
+    rt_v64b b0 = rt_scan512_of((uint8_t)s2[0]), b1 = rt_scan512_of((uint8_t)s2[k2 > 1 ? 1 : 0]);
+    rt_v64b b2 = rt_scan512_of((uint8_t)s2[k2 > 2 ? 2 : 0]), b3 = rt_scan512_of((uint8_t)s2[k2 > 3 ? 3 : 0]);
+    int p2 = k1 <= 2, q2 = k2 <= 2;
+    int64_t i = 0;
+    for (; i + 128 <= last + 1; i += 128) {
+        unsigned long long m0 = p2 ? rt_scan512_set2(rt_scan512_at(b + i + i1), a0, a1, ~0ULL)
+                                   : rt_scan512_set4(rt_scan512_at(b + i + i1), a0, a1, a2, a3, ~0ULL);
+        unsigned long long m1 = p2 ? rt_scan512_set2(rt_scan512_at(b + i + 64 + i1), a0, a1, ~0ULL)
+                                   : rt_scan512_set4(rt_scan512_at(b + i + 64 + i1), a0, a1, a2, a3, ~0ULL);
+        if (rt_scan512_empty(rt_scan512_or(m0, m1))) continue;
+        if (!rt_scan512_empty(m0)) {
+            unsigned long long sm = q2 ? rt_scan512_set2(rt_scan512_at(b + i + i2), b0, b1, ~0ULL)
+                                       : rt_scan512_set4(rt_scan512_at(b + i + i2), b0, b1, b2, b3, ~0ULL);
+            unsigned long long m = rt_scan512_and(m0, sm);
+            if (!rt_scan512_empty(m)) return from + i + (int64_t)__builtin_ctzll(m);
+        }
+        if (!rt_scan512_empty(m1)) {
+            unsigned long long sm = q2 ? rt_scan512_set2(rt_scan512_at(b + i + 64 + i2), b0, b1, ~0ULL)
+                                       : rt_scan512_set4(rt_scan512_at(b + i + 64 + i2), b0, b1, b2, b3, ~0ULL);
+            unsigned long long m = rt_scan512_and(m1, sm);
+            if (!rt_scan512_empty(m)) return from + i + 64 + (int64_t)__builtin_ctzll(m);
+        }
+    }
+    for (; i + 64 <= last + 1; i += 64) {
+        unsigned long long m = p2 ? rt_scan512_set2(rt_scan512_at(b + i + i1), a0, a1, ~0ULL)
+                                  : rt_scan512_set4(rt_scan512_at(b + i + i1), a0, a1, a2, a3, ~0ULL);
+        if (rt_scan512_empty(m)) continue;
+        unsigned long long sm = q2 ? rt_scan512_set2(rt_scan512_at(b + i + i2), b0, b1, ~0ULL)
+                                   : rt_scan512_set4(rt_scan512_at(b + i + i2), b0, b1, b2, b3, ~0ULL);
+        m = rt_scan512_and(m, sm);
+        if (!rt_scan512_empty(m)) return from + i + (int64_t)__builtin_ctzll(m);
+    }
+    int64_t rem = last - i + 1;
+    if (rem > 0) {
+        unsigned long long mk = (1ULL << rem) - 1;
+        unsigned long long m = p2 ? rt_scan512_set2(rt_scan512_at_mask(b + i + i1, mk), a0, a1, mk)
+                                  : rt_scan512_set4(rt_scan512_at_mask(b + i + i1, mk), a0, a1, a2, a3, mk);
+        if (!rt_scan512_empty(m)) {
+            unsigned long long sm = q2 ? rt_scan512_set2(rt_scan512_at_mask(b + i + i2, mk), b0, b1, mk)
+                                       : rt_scan512_set4(rt_scan512_at_mask(b + i + i2, mk), b0, b1, b2, b3, mk);
+            m = rt_scan512_and(m, sm);
+            if (!rt_scan512_empty(m)) return from + i + (int64_t)__builtin_ctzll(m);
+        }
+    }
+    return -1;
+}
+
+/* Branchless odd-backslash-run masking and prefix XOR (the same 64-bit arithmetic as
+   json_scan.findEscaped64/prefixXor64, used by the JSON scan helpers below). */
+static inline uint64_t rt_json_find_escaped64(uint64_t bs, uint64_t* prevEsc) {
+    uint64_t pe = *prevEsc;
+    if (bs == 0) { *prevEsc = 0; return pe; }
+    uint64_t bsNoPrev = bs & ~pe;
+    uint64_t starts = bsNoPrev & ~(bsNoPrev << 1);
+    uint64_t evenCarries = bsNoPrev + (starts & 0x5555555555555555ULL);
+    uint64_t oddStarts = starts & 0xAAAAAAAAAAAAAAAAULL;
+    uint64_t oddSum = bsNoPrev + oddStarts;
+    *prevEsc = oddSum < bsNoPrev ? 1 : 0;
+    uint64_t oddCarries = oddSum | pe;
+    return ((evenCarries & 0xAAAAAAAAAAAAAAAAULL) | (oddCarries & 0x5555555555555555ULL)) & ~bs;
+}
+static inline uint64_t rt_json_prefix_xor64(uint64_t x) {
+    x ^= x << 1;
+    x ^= x << 2;
+    x ^= x << 4;
+    x ^= x << 8;
+    x ^= x << 16;
+    x ^= x << 32;
+    return x;
+}
+
+/* JSON scan helpers for json_scan.lxl.  Each returns -1 (skip space) or -2 (the other three)
+   when HW_AVX512 is clear so the pure-Lexell AVX2/scalar path runs and produces the same
+   result; the final < 64 bytes use masked loads so no buffer is over-read. */
+__attribute__((target(RT_SCAN512_TGT)))
+int64_t lxllib_json_skip_space(const void* sp, int64_t pos, int64_t n) {
+    if (!(rt_hw_caps & RT_HW_BIT(HW_AVX512))) return -1;
+    if (pos < 0 || pos > n) return -1;
+    const char* s = (const char*)sp;
+    int64_t i = pos;
+    if (i >= n) return n;
+    if ((uint8_t)s[i] > ' ') return i;
+    if (s[i] != ' ' && s[i] != '\t' && s[i] != '\n' && s[i] != '\r') return i;
+    i += 1;
+    if (i < n && (uint8_t)s[i] > ' ') return i;
+    rt_v64b wlut = {
+        0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0x09, 0x0a, 0, 0, 0x0d, 0, 0,
+        0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0x09, 0x0a, 0, 0, 0x0d, 0, 0,
+        0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0x09, 0x0a, 0, 0, 0x0d, 0, 0,
+        0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0x09, 0x0a, 0, 0, 0x0d, 0, 0
+    };
+    for (; i + 64 <= n; i += 64) {
+        rt_v64b v = rt_scan512_at(s + i);
+        unsigned long long wsm = rt_scan512_eq(v, rt_scan512_shuf(wlut, v, ~0ULL), ~0ULL);
+        if (rt_scan512_full(wsm)) continue;
+        return i + (int64_t)__builtin_ctzll(rt_scan512_not(wsm));
+    }
+    int64_t rem = n - i;
+    if (rem > 0) {
+        unsigned long long mk = (1ULL << rem) - 1;
+        rt_v64b v = rt_scan512_at_mask(s + i, mk);
+        unsigned long long wsm = rt_scan512_eq(v, rt_scan512_shuf(wlut, v, mk), mk);
+        unsigned long long m = (~wsm) & mk;
+        if (m) return i + (int64_t)__builtin_ctzll(m);
+    }
+    return n;
+}
+
+__attribute__((target(RT_SCAN512_TGT)))
+int64_t lxllib_json_scan_plain_ascii(const void* sp, int64_t pos, int64_t n) {
+    if (!(rt_hw_caps & RT_HW_BIT(HW_AVX512))) return -2;
+    if (pos < 0 || pos > n) return -2;
+    const char* s = (const char*)sp;
+    int64_t i = pos;
+    if (i >= n) return -1;
+    rt_v64b vq = rt_scan512_of('"'), vb = rt_scan512_of('\\');
+    rt_v64b vlo = rt_scan512_of(0x20);
+    for (; i + 128 <= n; i += 128) {
+        rt_v64b v0 = rt_scan512_at(s + i);
+        unsigned long long m0 = rt_scan512_or(rt_scan512_or(rt_scan512_eq(v0, vq, ~0ULL), rt_scan512_eq(v0, vb, ~0ULL)),
+                                              rt_scan512_lts(v0, vlo, ~0ULL));
+        rt_v64b v1 = rt_scan512_at(s + i + 64);
+        unsigned long long m1 = rt_scan512_or(rt_scan512_or(rt_scan512_eq(v1, vq, ~0ULL), rt_scan512_eq(v1, vb, ~0ULL)),
+                                              rt_scan512_lts(v1, vlo, ~0ULL));
+        if (rt_scan512_empty(rt_scan512_or(m0, m1))) continue;
+        if (!rt_scan512_empty(m0)) {
+            int64_t hit = i + (int64_t)__builtin_ctzll(m0);
+            return s[hit] == '"' ? hit : -1;
+        }
+        int64_t hit = i + 64 + (int64_t)__builtin_ctzll(m1);
+        return s[hit] == '"' ? hit : -1;
+    }
+    for (; i + 64 <= n; i += 64) {
+        rt_v64b v = rt_scan512_at(s + i);
+        unsigned long long m = rt_scan512_or(rt_scan512_or(rt_scan512_eq(v, vq, ~0ULL), rt_scan512_eq(v, vb, ~0ULL)),
+                                             rt_scan512_lts(v, vlo, ~0ULL));
+        if (rt_scan512_empty(m)) continue;
+        int64_t hit = i + (int64_t)__builtin_ctzll(m);
+        return s[hit] == '"' ? hit : -1;
+    }
+    int64_t rem = n - i;
+    if (rem > 0) {
+        unsigned long long mk = (1ULL << rem) - 1;
+        rt_v64b v = rt_scan512_at_mask(s + i, mk);
+        unsigned long long m = rt_scan512_or(rt_scan512_or(rt_scan512_eq(v, vq, mk), rt_scan512_eq(v, vb, mk)),
+                               rt_scan512_lts(v, vlo, mk));
+        if (!rt_scan512_empty(m)) {
+            int64_t hit = i + (int64_t)__builtin_ctzll(m);
+            return s[hit] == '"' ? hit : -1;
+        }
+    }
+    return -1;
+}
+
+__attribute__((target(RT_SCAN512_TGT)))
+int64_t lxllib_json_skip_string(const void* sp, int64_t pos, int64_t n) {
+    if (!(rt_hw_caps & RT_HW_BIT(HW_AVX512))) return -2;
+    if (pos < 0 || pos > n) return -2;
+    const char* s = (const char*)sp;
+    int64_t at = pos;
+    rt_v64b vq = rt_scan512_of('"'), vb = rt_scan512_of('\\');
+    uint64_t prevEsc = 0;
+    for (; at + 64 <= n; at += 64) {
+        rt_v64b v = rt_scan512_at(s + at);
+        uint64_t q = rt_scan512_eq(v, vq, ~0ULL);
+        uint64_t bs = rt_scan512_eq(v, vb, ~0ULL);
+        uint64_t unq = q & ~rt_json_find_escaped64(bs, &prevEsc);
+        if (unq) return at + (int64_t)__builtin_ctzll(unq) + 1;
+    }
+    int64_t rem = n - at;
+    if (rem > 0) {
+        unsigned long long mk = (1ULL << rem) - 1;
+        rt_v64b v = rt_scan512_at_mask(s + at, mk);
+        uint64_t q = rt_scan512_eq(v, vq, mk);
+        uint64_t bs = rt_scan512_eq(v, vb, mk);
+        uint64_t unq = q & ~rt_json_find_escaped64(bs, &prevEsc);
+        if (unq) return at + (int64_t)__builtin_ctzll(unq) + 1;
+    }
+    return -1;
+}
+
+__attribute__((target(RT_SCAN512_TGT)))
+int64_t lxllib_json_skip_container(const void* sp, int64_t pos, int64_t n) {
+    if (!(rt_hw_caps & RT_HW_BIT(HW_AVX512))) return -2;
+    if (pos < 0 || pos > n) return -2;
+    const char* s = (const char*)sp;
+    rt_v64b vq = rt_scan512_of('"'), vb = rt_scan512_of('\\'), v20 = rt_scan512_of(0x20);
+    rt_v64b vopen = rt_scan512_of('{'), vclose = rt_scan512_of('}');
+    uint64_t prevEsc = 0, inStr = 0;
+    int64_t depth = 0;
+    int64_t at = pos;
+    while (at + 64 <= n) {
+        rt_v64b v = rt_scan512_at(s + at);
+        uint64_t q = rt_scan512_eq(v, vq, ~0ULL);
+        uint64_t bs = rt_scan512_eq(v, vb, ~0ULL);
+        uint64_t unq = q & ~rt_json_find_escaped64(bs, &prevEsc);
+        uint64_t strMask = rt_json_prefix_xor64(unq) ^ inStr;
+        inStr = (strMask >> 63) ? ~0ULL : 0;
+        uint64_t outMask = ~strMask;
+        rt_v64b lo = v | v20;
+        uint64_t openBr = rt_scan512_eq(lo, vopen, ~0ULL) & outMask;
+        uint64_t closeBr = rt_scan512_eq(lo, vclose, ~0ULL) & outMask;
+        if (closeBr == 0) {
+            depth += __builtin_popcountll(openBr);
+            at += 64;
+            continue;
+        }
+        if (openBr == 0) {
+            int cc = __builtin_popcountll(closeBr);
+            if (cc < depth) {
+                depth -= cc;
+                at += 64;
+                continue;
+            }
+        }
+        uint64_t m = openBr | closeBr;
+        while (m) {
+            uint64_t bit = m & (0ULL - m);
+            int kbit = __builtin_ctzll(m);
+            m &= m - 1;
+            if (openBr & bit) depth++;
+            else {
+                depth--;
+                if (depth <= 0) return at + kbit + 1;
+            }
+        }
+        at += 64;
+    }
+    if (at < n) {
+        int64_t rem = n - at;
+        unsigned long long mk = (1ULL << rem) - 1;
+        rt_v64b v = rt_scan512_at_mask(s + at, mk);
+        uint64_t q = rt_scan512_eq(v, vq, mk);
+        uint64_t bs = rt_scan512_eq(v, vb, mk);
+        uint64_t unq = q & ~rt_json_find_escaped64(bs, &prevEsc);
+        uint64_t strMask = rt_json_prefix_xor64(unq) ^ inStr;
+        uint64_t outMask = (~strMask) & mk;
+        rt_v64b lo = v | v20;
+        uint64_t openBr = rt_scan512_eq(lo, vopen, mk) & outMask;
+        uint64_t closeBr = rt_scan512_eq(lo, vclose, mk) & outMask;
+        uint64_t m = openBr | closeBr;
+        while (m) {
+            uint64_t bit = m & (0ULL - m);
+            int kbit = __builtin_ctzll(m);
+            m &= m - 1;
+            if (openBr & bit) depth++;
+            else {
+                depth--;
+                if (depth <= 0) return at + kbit + 1;
+            }
+        }
+    }
+    return -1;
+}
+#undef RT_SCAN512_TGT
+#endif
+/* Normalise a negative from to 0 as a bit expression, not MAX_EXPR: gcc 16 IPA-CP
+   mis-evaluates a MAX_EXPR jump function on a disjoint constant range and would
+   specialise the AVX-512 helper with from = 0. */
 static int64_t rt_find1(const char* s, int64_t from, int64_t n, uint8_t c) {
-    if (from < 0) from = 0;
+    from = (int64_t)((uint64_t)from & ~(0ULL - ((uint64_t)from >> 63)));
     if (from >= n) return -1;
+#if defined(__AVX2__)
+    if ((rt_hw_caps & RT_HW_BIT(HW_AVX512)) && n - from >= RT_SCAN512_MIN)
+        return rt_find1_avx512(s, from, n, c);
+#endif
     const char* p = memchr(s + from, c, (size_t)(n - from));
     return p ? p - s : -1;
 }
 static int64_t rt_find_set(const char* s, int64_t from, int64_t n, const char* set, int64_t k) {
-    if (from < 0) from = 0;
+    from = (int64_t)((uint64_t)from & ~(0ULL - ((uint64_t)from >> 63)));
     if (k == 0 || from >= n) return -1;
     if (k == 1) return rt_find1(s, from, n, (uint8_t)set[0]);
+#if defined(__AVX2__)
+    if ((rt_hw_caps & RT_HW_BIT(HW_AVX512)) && k <= 4 && n - from >= RT_SCAN512_SET_MIN)
+        return rt_find_set_avx512(s, from, n, set, k);
+#endif
     const char* p = s + from;
     const char* e = s + n;
 #if defined(__SSE2__)
@@ -940,12 +1443,16 @@ static inline int rt_in_set(const char* set, int64_t k, char c) {
 }
 static int64_t rt_find_pair(const char* s, int64_t from, int64_t n, int64_t i1, const char* s1, int64_t k1, int64_t i2,
                             const char* s2, int64_t k2) {
-    if (from < 0) from = 0;
+    from = (int64_t)((uint64_t)from & ~(0ULL - ((uint64_t)from >> 63)));
     if (k1 == 0 || k2 == 0 || i1 < 0 || i2 < 0) return -1;
     int64_t hi = i1 > i2 ? i1 : i2;
     if (from + hi >= n) return -1;
     const char* p = s + from;
     const char* last = s + n - 1 - hi;
+#if defined(__AVX2__)
+    if ((rt_hw_caps & RT_HW_BIT(HW_AVX512)) && k1 <= 4 && k2 <= 4 && n - from >= RT_SCAN512_MIN)
+        return rt_find_pair_avx512(s, from, n, i1, s1, k1, i2, s2, k2);
+#endif
 #if defined(__SSE2__)
     if (k1 <= 4 && k2 <= 4) {
 #if defined(__AVX2__)
@@ -1009,7 +1516,7 @@ static int64_t rt_find_pair(const char* s, int64_t from, int64_t n, int64_t i1, 
     return -1;
 }
 static int64_t rt_find_str(const char* s, int64_t from, int64_t n, const char* t, int64_t k) {
-    if (from < 0) from = 0;
+    from = (int64_t)((uint64_t)from & ~(0ULL - ((uint64_t)from >> 63)));
     if (k == 0) return from <= n ? from : -1;
     if (from > n - k) return -1;
     if (k == 1) return rt_find1(s, from, n, (uint8_t)t[0]);
@@ -1021,6 +1528,10 @@ static int64_t rt_find_str(const char* s, int64_t from, int64_t n, const char* t
         if (i != i1 && rt_byte_rank[(uint8_t)t[i]] < rt_byte_rank[(uint8_t)t[i2]]) i2 = i;
     const char* p = s + from;
     const char* last = s + n - k;
+#if defined(__AVX2__)
+    if ((rt_hw_caps & RT_HW_BIT(HW_AVX512)) && n - from >= RT_SCAN512_MIN)
+        return rt_find_str_avx512(s, from, n, t, k, i1, i2);
+#endif
 #if defined(__SSE2__)
     const char* e = s + n;
     int64_t hi = i1 > i2 ? i1 : i2;

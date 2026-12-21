@@ -2226,6 +2226,24 @@ int64_t lxllib_keccak_f1600_x4(uint64_t* states) {
     (void)states;
     return 0;
 }
+/* AVX-512 masked-tail JSON scan helpers are native-Linux only; -1/-2 leave the
+   pure-Lexell AVX2/scalar paths in json_scan.lxl with identical results. */
+int64_t lxllib_json_skip_space(const void* s, int64_t pos, int64_t n) {
+    (void)s; (void)pos; (void)n;
+    return -1;
+}
+int64_t lxllib_json_scan_plain_ascii(const void* s, int64_t pos, int64_t n) {
+    (void)s; (void)pos; (void)n;
+    return -2;
+}
+int64_t lxllib_json_skip_string(const void* s, int64_t pos, int64_t n) {
+    (void)s; (void)pos; (void)n;
+    return -2;
+}
+int64_t lxllib_json_skip_container(const void* s, int64_t pos, int64_t n) {
+    (void)s; (void)pos; (void)n;
+    return -2;
+}
 
 static inline int rt_has_aesni(void) { return (rt_hw_caps & RT_HW_BIT(HW_AESNI)) != 0; }
 

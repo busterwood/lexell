@@ -82,6 +82,11 @@ int64_t rt_str_find_byte(lxl_str s, int64_t from, uint8_t c);
 int64_t rt_str_find_any(lxl_str s, int64_t from, lxl_str set);
 int64_t rt_str_find(lxl_str s, int64_t from, lxl_str t);
 int64_t rt_str_find_pair(lxl_str s, int64_t from, int64_t i1, lxl_str set1, int64_t i2, lxl_str set2);
+/* AVX-512 masked-tail JSON scan helpers (design/hw-accel.md 3, Track D); -1/-2 when HW_AVX512 is clear */
+int64_t lxllib_json_skip_space(const void* s, int64_t pos, int64_t n);
+int64_t lxllib_json_scan_plain_ascii(const void* s, int64_t pos, int64_t n);
+int64_t lxllib_json_skip_string(const void* s, int64_t pos, int64_t n);
+int64_t lxllib_json_skip_container(const void* s, int64_t pos, int64_t n);
 const char* rt_cstr(lxl_str s, const char* w);
 int64_t rt_cmark(void);
 void* rt_cdata(void* p);
