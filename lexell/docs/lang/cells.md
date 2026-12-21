@@ -353,3 +353,81 @@ serialized form is native x86-64 byte order and layout rather than a portable
 wire format, nested handles inside deep payloads are refused, and no
 address/`keyOf` AC4 verification is exposed yet. A blob allocation failure
 panics, and blob lookup scans the registry under the ring directory lock.
+
+## Benchmarks at fixed 3.8 GHz
+
+The manual benchmark tools live in
+[`lexell/tools/cells/`](../../tools/cells/README.md): `pingpong.lxl`,
+`worker.lxl` and `pipe.lxl`, the in-process C pthread reference
+`thread_ref.c` (`--mutex` pthread mutex/condvar queues and `--atomic` C11
+atomic SPSC rings) and the two-process POSIX-pipe reference
+`process_ref.c`. Every run verifies its checksums, counts or buffer pattern.
+The numbers below were measured on 2026-12-21 on an AMD Ryzen 7 8745HS with
+native `-O` builds, CPU boost off (`lexell/bench/tpch/cpu-boost off`,
+`boost=0`, `scaling_max_freq` 3,801,000 kHz, restored to 1 afterwards), the
+exclusive `~/tpch/.bench.lock`, and `taskset -c 4-7` (worker runs on
+`taskset -c 4,5`). Cells and the C thread references pin their threads to
+CPUs 4, 5 and 6; medians and ranges are from interleaved runs on a shared
+host (load average roughly 0.8-2.1), so treat them as local comparisons, not
+guaranteed timings. Full history and command lines are in
+[`design/cells.md`](../../design/cells.md) section 18 and the tools README.
+
+### Optimization progression
+
+| Workload | Before ring spin window | After ring spin window | After unboxing Tier-A |
+|---|---:|---:|---:|
+| ping-pong, 1M round trips (`--pin`) | 2.654 s median (2.514-2.691), 2.654 us/roundtrip | adaptive 303.9 ms (302.0-309.9), 303.9 ns/roundtrip; fixed `LXL_SPIN_US=10` 261.0 ms | adaptive 292.5 ms (292.2-293.2), 292.5 ns/roundtrip; fixed `LXL_SPIN_US=10` 239.1 ms |
+| worker, 1M messages (`200000 5`) | 117.3 ms median (116.0-121.0), 117 ns/message | 71.5 ms median (69.0-72.5), 71.5 ns/message | 46.99 ms median (43.50-48.94), 47.0 ns/message |
+
+The ring spin window lets a Cell spin on parked ring waits inside the adaptive
+`LXL_SPIN_US` window before sleeping; the unboxed Tier-A path passes plain
+values through stack slots and copies only their byte count, with no
+per-message heap allocation or `rt_free` (IR and disassembly of `ringSend` and
+`ringRecv` contain neither call for `int`, small `value record` and small
+`value closed` payloads). Keyless `LXL_CELL_KEYS=0` runs were similar:
+292.9 ms ping-pong and 44.55 ms worker.
+
+### Compared with C threads and processes
+
+All rows use the same protocols and payloads: a 1M-round-trip `int` ping-pong,
+1M 16-byte `Msg` records in the worker stream, and 1024 x 1 MiB buffers (1 GiB
+logical payload) around a three-thread/Cell ring. The C mutex mode is a
+canonical `pthread_mutex_t` + `pthread_cond_t` bounded queue; the C atomic mode
+is a hand-written lock-free C11 SPSC ring with inline slots and `pause`
+spinning; both store messages inline with no per-message heap allocation. The
+two-process mode uses POSIX pipes with one `write`/`read` syscall per message
+(or one copied chunk for the pipeline).
+
+| Workload (fixed 3.8 GHz) | Cells | C pthreads: mutex+condvar | C pthreads: atomic SPSC | Two processes: OS pipes |
+|---|---:|---:|---:|---:|
+| ping-pong, 1M round trips | **292.7 ms** (292.7 ns/roundtrip) | 6.160 s (6160 ns/roundtrip) | 224.1 ms (224.1 ns/roundtrip) | 6.110 s (6110 ns/roundtrip) |
+| worker, 1M messages (`200000 5`) | **46.59 ms** (46.6 ns/message) | 107.42 ms (107.4 ns/message) | 34.04 ms (34.0 ns/message) | 498.34 ms (498.3 ns/message) |
+| 1 MiB pipeline, 1024 chunks (1 GiB logical) | **700.6 GB/s** (1.533 ms) | 777.3 GB/s (1.381 ms) | 9.30 TB/s (0.116 ms) | 3.203 GB/s (335.3 ms) |
+
+Cells is 21.0x lower latency than mutex/condvar threads and 20.9x lower than
+two-process pipes in ping-pong, 2.31x faster than mutex threads and 10.7x
+faster than OS pipes in the worker stream, and 219x faster than the OS pipe in
+the 1 MiB pipeline. The hand-written atomic spin ring is the toughest
+in-process C baseline: Cells is 1.31x slower on ping-pong and 1.37x slower on
+the worker stream. In the pipeline, Cells passes boxed `ArenaBuf` handles
+through the ring directory lock, so it trails the raw C mutex pointer ring by
+1.11x and the raw C atomic pointer ring by 13.3x; the C pipe references pass
+untracked pointers, while Cells checks handle ownership and can contain faults.
+
+### Performance counters
+
+`perf stat -e cycles:u,instructions:u` at fixed 3.8 GHz, before versus after
+the unboxed Tier-A path:
+
+| Workload | Before cycles:u / instructions:u | After cycles:u / instructions:u |
+|---|---:|---:|
+| ping-pong, 1M round trips | 2.248-2.258B / 3.018-3.023B | 2.159-2.160B / 2.809-2.812B |
+| worker, 1M messages | 484-503M / 512-528M | 320-323M / 492-500M |
+
+`perf record -e instructions:u` profiles of the final Cells binaries contain
+no `rt_alloc` or `rt_free` samples. Ping-pong is dominated by
+`rt_wake_ring_ready.isra.0`, `__vdso_clock_gettime`, `lxllib_ring_get_into`,
+`cell.Tx.send`, `lxllib_ring_put` and `rt_poll`; the worker stream by
+`cell.Tx.send`, `lxllib_ring_get_into`, `lxllib_ring_put`, the consumer loop,
+`cell.ringRecv` and `cell.Rx.recv`. `perf stat` adds wall-clock overhead, so
+the timing tables above come from plain runs.
