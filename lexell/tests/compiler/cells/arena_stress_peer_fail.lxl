@@ -1,0 +1,186 @@
+// A worker sends many ArenaBufs through a tiny ring while an ack channel keeps the
+// count exact. In the first case main receives a few buffers, drops its Rx and releases
+// the worker: the next send fails Closed carrying the original buffer (same address, size
+// and CRC32C). In the second case a receiver worker validates a few buffers and panics
+// without its final ack: the sender sees PeerFaulted on the ack, then its next send fails
+// Closed with the original buffer. LXL_CHECK catches any live arena slot at exit.
+// expect: close recv 5 true
+// expect: close sent 5 count true original true
+// expect: panic recv 4 fault true
+// expect: panic sent 4 count true original true
+// timeout: 15
+import "cell"
+import "strings"
+
+const TOTAL = 256
+const CLOSE_K = 5
+const PANIC_K = 4
+
+type SendReport = value record {
+    attempted: int
+    sent: int
+    failIndex: int
+    failedClosed: bool
+    original: bool
+    ackFaulted: bool
+}
+
+fn fillBuffer(i: int): cell.ArenaBuf {
+    let n = 32 + (i % 32)
+    var b = cell.arenaBuf(n).unwrap()
+    b.fill(byte(i % 251))
+    b.set(0, byte(i % 256))
+    b.set(n - 1, byte((i * 7 + 3) % 256))
+    return b
+}
+
+fn validBuffer(b: &cell.ArenaBuf, i: int): bool {
+    let n = 32 + (i % 32)
+    if b.size() != n { return false }
+    if b.get(0) != byte(i % 256) { return false }
+    if b.get(1) != byte(i % 251) { return false }
+    if b.get(n - 1) != byte((i * 7 + 3) % 256) { return false }
+    return true
+}
+
+fn sendOne(tx: mut &cell.Tx[cell.ArenaBuf], i: int): Result[bool, bool] {
+    var b = fillBuffer(i)
+    let addr = b.address()
+    let sz = b.size()
+    let crc = b.crc32c()
+    match tx.send(b) {
+        Ok(_) { return Ok(true) }
+        Err(e) {
+            match e {
+                cell.SendError.Closed(v) {
+                    let original = v.address() == addr && v.size() == sz &&
+                        v.crc32c() == crc && validBuffer(&v, i)
+                    return Err(original)
+                }
+                else { return Err(false) }
+            }
+        }
+    }
+    return Err(false)
+}
+
+fn sendMany(ports0: cell.Ports[int, cell.ArenaBuf]): SendReport {
+    let cell.Ports{rx: rx0, tx: tx0} = move(ports0)
+    var acks = rx0
+    var tx = tx0
+    var i = 0
+    var sent = 0
+    var attempted = 0
+    var failIndex = -1
+    var failedClosed = false
+    var original = false
+    var ackFaulted = false
+    var stop = false
+    while i < TOTAL && !stop {
+        attempted += 1
+        match sendOne(mut &tx, i) {
+            Ok(_) {
+                sent += 1
+                match acks.recv() {
+                    Ok(_) { i += 1 }
+                    Err(e) {
+                        match e {
+                            cell.RecvError.PeerFaulted { ackFaulted = true }
+                            else {}
+                        }
+                        stop = true
+                    }
+                }
+            }
+            Err(kept) {
+                failedClosed = true
+                original = kept
+                failIndex = i
+                stop = true
+            }
+        }
+    }
+    if stop && !failedClosed && sent < TOTAL {
+        attempted += 1
+        match sendOne(mut &tx, sent) {
+            Ok(_) { sent += 1 }
+            Err(kept) {
+                failedClosed = true
+                original = kept
+                failIndex = sent
+            }
+        }
+    }
+    return SendReport{attempted: attempted, sent: sent, failIndex: failIndex,
+        failedClosed: failedClosed, original: original, ackFaulted: ackFaulted}
+}
+
+fn recvThenPanic(ports0: cell.Ports[cell.ArenaBuf, int]): int {
+    let cell.Ports{rx: rx0, tx: tx0} = move(ports0)
+    var data = rx0
+    var ack = tx0
+    var i = 0
+    while i < PANIC_K {
+        var good = false
+        {
+            var b = data.recv().unwrap()
+            good = validBuffer(&b, i)
+        }
+        if !good { panic("bad buffer " + i.toStr()) }
+        if i == PANIC_K - 1 { panic("peer panic after few receives") }
+        ack.send(i + 1).unwrap()
+        i += 1
+    }
+    return 0
+}
+
+fn main() {
+    // Peer closes after CLOSE_K receives.
+    let cell.Pipe{tx: dtx, rx: drx} = cell.channel[cell.ArenaBuf](2)
+    let cell.Pipe{tx: atx, rx: arx} = cell.channel[int](4)
+    let h = cell.spawn(sendMany, cell.Ports[int, cell.ArenaBuf]{rx: arx, tx: dtx}).unwrap()
+    var dataRx = drx
+    var ackTx = atx
+    var recvOk = true
+    var i = 0
+    while i < CLOSE_K {
+        var b = dataRx.recv().unwrap()
+        if !validBuffer(&b, i) { recvOk = false }
+        i += 1
+        if i < CLOSE_K { ackTx.send(i).unwrap() }
+    }
+    {
+        var gone = dataRx
+    }
+    ackTx.send(CLOSE_K).unwrap()
+    let rep = h.join().unwrap()
+    let closeCount = rep.sent == CLOSE_K && rep.attempted == CLOSE_K + 1 &&
+        rep.failIndex == CLOSE_K && !rep.ackFaulted
+    println("close recv " + CLOSE_K.toStr() + " " + recvOk.toStr())
+    println("close sent " + rep.sent.toStr() + " count " + closeCount.toStr() +
+        " original " + (rep.failedClosed && rep.original).toStr())
+
+    // Peer cell panics after PANIC_K receives.
+    let cell.Pipe{tx: pdtx, rx: pdrx} = cell.channel[cell.ArenaBuf](2)
+    let cell.Pipe{tx: patx, rx: parx} = cell.channel[int](4)
+    let hs = cell.spawn(sendMany, cell.Ports[int, cell.ArenaBuf]{rx: parx, tx: pdtx}).unwrap()
+    let hr = cell.spawn(recvThenPanic, cell.Ports[cell.ArenaBuf, int]{rx: pdrx, tx: patx}).unwrap()
+    let rep2 = hs.join().unwrap()
+    var faultOk = false
+    match hr.join() {
+        Ok(_) {}
+        Err(f) {
+            match f {
+                cell.CellFault.Panicked(code, msg, _) {
+                    faultOk = code == 12 && strings.contains(msg, "peer panic")
+                }
+                else {}
+            }
+        }
+    }
+    let panicCount = rep2.sent == PANIC_K && rep2.attempted == PANIC_K + 1 &&
+        rep2.failIndex == PANIC_K && rep2.ackFaulted
+    println("panic recv " + PANIC_K.toStr() + " fault " + faultOk.toStr())
+    println("panic sent " + rep2.sent.toStr() + " count " + panicCount.toStr() +
+        " original " + (rep2.failedClosed && rep2.original).toStr())
+}

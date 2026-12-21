@@ -26,6 +26,7 @@ static int rt_cell_signal_fault(int sig, void* si, void* uc);
 static int rt_cell_cancel_pending(void);
 static void rt_cell_cancel_point(bool parking);
 static void rt_cell_crit_add(int d);
+static int64_t rt_arena_live_count(void);
 static void rt_cell_set_stack(char* stk);
 /* Cross-Cell eventfd wakeups (native/cell_wake.inc, included at the end). */
 #define RT_CELL_TAG (~(uint64_t)2)
@@ -2272,7 +2273,7 @@ void rt_finish(void) {
     rt_rc_done();           /* a dynamic program returns from main into libc's exit, not rt_quit */
     rt_ended = 1;
 #ifdef RT_CELLS
-    if (rt_check) rt_live += __atomic_load_n(&rt_cells_leaked, __ATOMIC_ACQUIRE);
+    if (rt_check) rt_live += __atomic_load_n(&rt_cells_leaked, __ATOMIC_ACQUIRE) + rt_arena_live_count();
 #endif
     if (rt_check && rt_live != 0) {
         eputs("Lexell: leak: "); eputd(rt_live); eputs(" live objects at exit at runtime\n");
@@ -8213,4 +8214,18 @@ int getaddrinfo(const char* node, const char* service, const void* hints_p, void
 #include "cell_ring.inc"
 #include "cell_wake.inc"
 #include "cell_worker.inc"
+
+/* No arena pointer escapes the library. The calling task owns the handle
+   throughout these non-parking operations; neither lookup retains a lock. */
+void lxllib_arena_fill(int64_t h, int64_t byte) {
+    void* p = lxllib_arena_data(h);
+    if (p) memset(p, (int)byte, (size_t)lxllib_arena_len(h));
+}
+uint32_t lxllib_arena_crc32c(int64_t h) {
+    void* p = lxllib_arena_data(h);
+    return p ? lxllib_hash_crc32c(p, lxllib_arena_len(h), 0) : 0;
+}
+int64_t lxllib_arena_address(int64_t h) {
+    return (int64_t)(uintptr_t)lxllib_arena_data(h);
+}
 #endif

@@ -20,7 +20,10 @@
 // Cells talk over typed integer SPSC rings: cell.channel[T](cap) gives a Pipe with one Tx[T] and
 // one Rx[T], each owned and closed when dropped. send parks while the ring is full, recv parks
 // while it is empty; dropping the Tx ends the stream as Closed, and dropping the Rx makes sends
-// fail with SendError.Closed(v) (v is returned). T is a plain copy type of at most 64 bytes.
+// fail with SendError.Closed(v) (v is returned). T is a value of at most 64 bytes: plain data
+// (design/cells.md 9 tier A) or an ArenaBuf handle (tier B). Messages carry values only: a Tx or
+// Rx endpoint is not yet allowed inside a message, only as spawn's argument directly or in a
+// Ports[I, O] pair.
 //
 //     let cell.Pipe{tx: ptx, rx: prx} = cell.channel[Msg](64)
 //     let h = cell.spawn(serve, prx).unwrap()
@@ -29,11 +32,19 @@
 //     ...
 //     let n = h.join().unwrap()
 //
+// Large buffers cross Cells without copying: cell.arenaBuf(n) allocates a key-0 Exchange Arena
+// buffer and returns an owned, unique ArenaBuf handle (Err(CellError.NoMemory) when the arena
+// cannot allocate). Sending an ArenaBuf moves its handle; every Cell sees the same bytes and the
+// receiver adopts ownership. size, get, set, fill and crc32c access the bytes with bounds checks,
+// and address is the numeric data address for the AC4 identity test only. No raw pointer or view
+// escapes this module; dropping the last owner frees the block.
+//
 // spawn starts the Cell and returns an owned Handle. join consumes the Handle, waits for the
 // Cell to end and gives its result or fault; the Cell's slot is freed before join returns.
 // Dropping a Handle without joining cancels the Cell and waits for it to end, discarding its
 // result (and printing an unjoined fault on stderr). Cell 0 is main; cell.id() is 0 there.
 
+import "ffi"
 import "hash"
 
 // The runtime's C ABI (design/cells.md 11 and 15). Private: callers use spawn, join, id,
@@ -50,16 +61,26 @@ extern "c" fn cellMessage(h: ptr): str as "lxllib_cell_message"
 extern "c" fn cellWhere(h: ptr): str as "lxllib_cell_where"
 extern "c" fn cellAddress(h: ptr): int as "lxllib_cell_address"
 
-extern "c" fn ringCreate(cap: int): ptr as "lxllib_ring_create"
+extern "c" fn ringCreate(cap: int, arena: int): ptr as "lxllib_ring_create"
 extern "c" fn ringPut(r: ptr, box: ptr, wait: int, size: int): int as "lxllib_ring_put"
 extern "c" fn ringGet(r: ptr, wait: int): ptr as "lxllib_ring_get"
 extern "c" fn ringStatus(): int as "lxllib_ring_status"
 extern "c" fn ringClose(r: ptr, tx: int) as "lxllib_ring_close"
 
+// The Exchange Arena's C ABI (design/cells.md 9.5). The handle is a unique nonzero int; 0 means
+// allocation failed. Data stays in key-0 arena memory and is reached only through ArenaBuf.
+extern "c" fn arenaAlloc(n: int): int as "lxllib_arena_alloc"
+extern "c" fn arenaDrop(h: int) as "lxllib_arena_drop"
+extern "c" fn arenaLen(h: int): int as "lxllib_arena_len"
+extern "c" fn arenaData(h: int): ptr as "lxllib_arena_data"
+extern "c" fn arenaFill(h: int, v: int) as "lxllib_arena_fill"
+extern "c" fn arenaCrc32c(h: int): u32 as "lxllib_arena_crc32c"
+extern "c" fn arenaAddress(h: int): int as "lxllib_arena_address"
+
 // Why a Cell could not be started, or a Cell operation failed.
 // Spawn: lxllib_cell_spawn returned NULL (the process could not start another Cell).
 // TooMany(n): the runtime's Cell limit n was reached.
-// NoMemory: the runtime could not allocate the Cell's state.
+// NoMemory: the runtime could not allocate the Cell's state or an arena buffer.
 // System(n): a system call failed with errno n (e.g. pinSelf).
 pub type CellError = value closed {
     Spawn
@@ -262,7 +283,7 @@ pub fn (h: mut &Handle[R]) drop() {
 // Creates a channel with room for cap messages (the runtime rounds cap up to a power of two,
 // at least 2). Stops the program when the runtime cannot create the ring.
 pub fn channel[T](cap: int): Pipe[T] {
-    let r = ringCreate(cap)
+    let r = ringCreate(cap, cellArena[T]())
     if isNull(r) { panic("cell.channel: cannot create a channel of capacity " + intToStr(cap)) }
     return Pipe[T]{tx: Tx[T]{r: r}, rx: Rx[T]{r: r}}
 }
@@ -331,6 +352,73 @@ pub fn (t: mut &Tx[T]) drop() {
 pub fn (r: mut &Rx[T]) drop() {
     let rp = replace(mut &r.r, nullPtr())
     if !isNull(rp) { ringClose(rp, 0) }
+}
+
+// One Exchange Arena buffer (design/cells.md 9.5): an owned, unique handle to a block in key-0
+// arena memory. Sending an ArenaBuf moves the handle (tier B); the data stays where it is and
+// every Cell sees the same bytes. The handle is private, and no raw pointer or view is exposed.
+pub type ArenaBuf = value record { h: int }
+
+// Allocates n bytes in the Exchange Arena. Err(CellError.NoMemory) when the arena cannot
+// allocate (the runtime returns 0); a negative size is a bug and stops the program.
+pub fn arenaBuf(n: int): Result[ArenaBuf, CellError] {
+    if n < 0 { panic("cell.arenaBuf: negative size " + intToStr(n)) }
+    let h = arenaAlloc(n)
+    if h == 0 { return Err(CellError.NoMemory) }
+    return Ok(ArenaBuf{h: h})
+}
+
+// Frees the block. A released handle has h == 0, so a drop (or a second drop) is a no-op.
+pub fn (b: mut &ArenaBuf) drop() {
+    if b.h != 0 {
+        let h = replace(mut &b.h, 0)
+        arenaDrop(h)
+    }
+}
+
+fn (b: &ArenaBuf) check(i: int, what: &str) {
+    if b.h == 0 { panic("cell.ArenaBuf." + what + ": the buffer has been released") }
+    let n = arenaLen(b.h)
+    if i < 0 || i >= n {
+        panic("cell.ArenaBuf." + what + ": index " + intToStr(i) + " out of range for " + intToStr(n) + " bytes")
+    }
+}
+
+// The buffer's size in bytes.
+pub fn (b: &ArenaBuf) size(): int {
+    if b.h == 0 { return 0 }
+    return arenaLen(b.h)
+}
+
+// Byte i (bounds-checked).
+pub fn (b: &ArenaBuf) get(i: int): byte {
+    b.check(i, "get")
+    return ffi.peek(arenaData(b.h), i)
+}
+
+// Sets byte i (bounds-checked).
+pub fn (b: mut &ArenaBuf) set(i: int, v: byte) {
+    b.check(i, "set")
+    ffi.poke(arenaData(b.h), i, v)
+}
+
+// Fills the whole buffer with v.
+pub fn (b: mut &ArenaBuf) fill(v: byte) {
+    if b.h == 0 { return }
+    arenaFill(b.h, int(v))
+}
+
+// The CRC32C of the whole buffer.
+pub fn (b: &ArenaBuf) crc32c(): u32 {
+    if b.h == 0 { return 0 }
+    return arenaCrc32c(b.h)
+}
+
+// The numeric address of the buffer's data, for the AC4 identity test only: every Cell sees the
+// same address. It is an int, not a ptr, and must not be used as one.
+pub fn (b: &ArenaBuf) address(): int {
+    if b.h == 0 { return 0 }
+    return arenaAddress(b.h)
 }
 
 // This Cell's number: 0 for main (Cell 0), 1.. for workers.

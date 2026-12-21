@@ -1195,6 +1195,17 @@ accepted.
   cancels cooperatively; `cell.id` and `pinSelf` exist. Workers have per-Cell
   keyed heap/state (`cell_memory.inc`), worker stacks (`cell_stack.inc`) and
   raw clone or dynamic pthread threads (`cell_worker.inc`).
+- **ArenaBuf (prototype).** `cell.ArenaBuf` is an owned handle
+  (`{ h: int }`, private, with drop). `cell.arenaBuf(n)` allocates a key-0
+  mmap tracked by a 4096-slot, generation-checked registry
+  (`cell_arena.inc`); allocation, ownership transfer through channel
+  queues, release and reclamation use the ring directory lock. An arena ring
+  carries only the 8-byte handle and validates publishing/adoption against
+  ownership; closing an Rx or faulting a Cell discards or reclaims queued
+  and owned handles. This prototype has one mmap per buffer, no slab cache,
+  no public views or explicit FFI pinning, and no `ArenaStr`/`ArenaArray`.
+  Compiler checks admit the canonical `ArenaBuf` only at the top-level
+  channel element and Rx/Tx/Ports element positions.
 - **SPSC channels.** `cell.channel[T](cap)` gives top-level `Tx[T]`/`Rx[T]`
   endpoints; at most 1024 live rings, cap rounded to a power of two, at least
   2 and at most `1 << 28`; `send`/`recv` park cooperatively, `trySend`/
@@ -1216,9 +1227,10 @@ accepted.
   nested Cells (only Cell 0 spawns, a worker's `spawn` returns `Err`);
   channel boxes are at most 64
   bytes; spawn takes a plain value, one top-level `Tx[T]`/`Rx[T]` endpoint
-  or a `Ports[I, O]` pair (Rx then Tx) and a syntactically named function,
+  or a `Ports[I, O]` pair (Rx then Tx), and a syntactically named function,
   not closures/function values or arbitrary nested endpoints. There are no
-  Exchange Arena types, WAL, persistence or recovery in this subset;
+  `ArenaStr`/`ArenaArray`, general tier-C copies, WAL, persistence or
+  recovery in this subset;
   raw `ffi`/C bypasses the fence and keys are not a security boundary. The
   worker joins its helpers and closes its epoll and helper eventfd separately
   from tracked descriptors. Stdio and C-library resources are not tracked.
@@ -1239,8 +1251,24 @@ accepted.
   and dynamic linkage, both optimization and allocator modes, the same four
   key counts and default/disabled io_uring. These are correctness checks, not
   timings. `tools/cells/` holds manual checks and benchmark commands.
-- **Identity:** the ordinary generated `rtx.lxl` is byte-identical to the
-  4b5bd7e6 baseline. The quick gate passed for the Cell 0 baseline.
-- **Still open:** full acceptance of M2, the general AC3 mesh with transferable
-  reply endpoints, AC4 arena and deep-copy support, the remaining AC5
-  reclamation cases, the full gate and the measurements of section 4.3.
+- **Integrated checks:** the `gate.sh quick` passed all 12 steps after the
+  worker/paired-channel changes (533 s, 986 conformance, 136 compiler,
+  537 library, 77 doc, 977 native comparisons at three settings, Windows,
+  native/C self-build, kernel). The ordinary generated `rtx.lxl` stayed
+  byte-identical to the baseline. Arena fixtures cover the 1 MiB address/CRC
+  pipeline, failed send returns, closed-receiver discard, worker fault
+  reclamation, zero length, bounds, slot exhaustion, peer-close/fault
+  races, use-after-move and ownership/forgery/extern rejection. The 1 MiB
+  pipeline passed with 0, 1, 2 and 15 keys; the 4096-slot exhaustion fixture
+  passed checked, and the peer-close/panic stress passed 20 consecutive runs
+  with leaks checked. The six-way fixture matrix includes default and `-O`,
+  checked and unchecked, plus keys-off/`LXL_URING=0`.
+- **Manual acceptance checks:** `tools/cells/mesh.lxl` passed with 8 Cells,
+  128 tasks each and 1,024 tier-A hops (not the full transferable-reply AC3);
+  `tools/cells/reuse.lxl` completed 1,000 rounds of all 31 workers with
+  stable fds and mappings; `tools/cells/pingpong.lxl` passed smoke runs with
+  0, 2 and 15 keys.
+- **Still open:** full acceptance of M2; general AC3 with transferable reply
+  endpoints; the remaining AC4 deep-copy and arena view/String/Array pieces;
+  remaining AC5 cases such as nested children; the full gate; and the
+  measurements of section 4.3.

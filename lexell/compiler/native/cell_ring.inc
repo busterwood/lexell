@@ -12,7 +12,7 @@
    those bytes. put consumes the box with rt_free only on success; get returns
    a fresh Pkg[T] box from rt_alloc with the whole 64-byte slot initialized.
 
-       void* lxllib_ring_create(int64_t cap);
+       void* lxllib_ring_create(int64_t cap, int64_t arena);
        int64_t lxllib_ring_put(void* r, void* box, int64_t wait, int64_t size);
        void* lxllib_ring_get(void* r, int64_t wait);
        int64_t lxllib_ring_status(void);
@@ -32,6 +32,38 @@
    the directory. rt_ring_transfer moves one or both sides between Cells
    under the directory lock. A ring is unmapped only when both sides are closed
    and its directory slot is reusable with a fresh generation.
+
+   An arena ring (arena != 0) carries exactly one 8-byte opaque handle per
+   message: the body of Pkg[ArenaBuf], a value record { h: int }. The flag is
+   immutable and lives in pad4 for the ring's lifetime; a plain ring
+   (arena == 0) keeps the byte-copy path and its lock-free metadata unchanged.
+
+   The Exchange Arena registry (native/cell_arena.inc) owns the slot table and
+   exports the four functions called here under rt_ring_dir_lock:
+       int  rt_arena_publish_locked(uint64_t h, unsigned from);
+       int  rt_arena_adopt_locked(uint64_t h, unsigned to);
+       void rt_arena_discard_locked(uint64_t h);
+       void rt_arena_reclaim_locked(unsigned id);
+
+   Arena ring invariants:
+   - All arena-ring metadata (head/tail, closed recheck, handle transfer) is
+     serialized by rt_ring_dir_lock. No trap, allocation or task parking runs
+     while that lock is held; a wake is issued after unlock.
+   - Publish: under the lock recheck both closed flags, validate the handle's
+     owner (from) and move it to transit via rt_arena_publish_locked, zero the
+     slot, copy the 8-byte handle, then store head with release ordering. The
+     sender's box is freed only on success.
+   - Receive: allocate the receiver rt_alloc box before taking the lock; under
+     the lock adopt the handle transit -> to via rt_arena_adopt_locked, copy it
+     into the box and store tail with release ordering. A closed Tx still lets
+     the receiver drain every handle already queued (Tx close allows drain).
+   - Rx close/fault drains all queued handles under the lock, passing each
+     published slot's 8-byte handle to rt_arena_discard_locked before tail is
+     set to head.
+   - rt_ring_reclaim invokes rt_arena_reclaim_locked(id) once at the end, still
+     under rt_ring_dir_lock, after closing the Cell's ring sides.
+   - Only an arena ring's 8-byte slot payload is a handle. Plain-ring payload
+     bytes and other slot bytes are never scanned or interpreted as handles.
 
    cell_wake.inc uses need_wakeup and need_space to signal sleeping peers.
    A bounded yield/sleep loop is the fallback without an eventfd. */
@@ -66,7 +98,8 @@ struct rt_cell_ring {
     char pad3[60];
     /* line 4: fixed at creation */
     uint32_t mask, gen, idx, refs;  /* cap - 1, generation, directory index, open sides */
-    char pad4[48];
+    uint32_t arena;                 /* 1: arena handle ring, 0: plain payload ring (immutable) */
+    char pad4[44];
     struct rt_cell_ring_slot {
         uint8_t data[RT_RING_SLOT_BYTES];
     } slots[];
@@ -191,6 +224,11 @@ static size_t rt_ring_bytes(const rt_cell_ring* r) {
     return sizeof(rt_cell_ring) + ((size_t)r->mask + 1) * sizeof(struct rt_cell_ring_slot);
 }
 
+/* Exchange Arena handle registry (design/cells.md 9.3, 9.5, 11.3). Included
+   after rt_ring_lock/rt_ring_unlock and before rt_ring_close_locked: the arena
+   functions below are called only with rt_ring_dir_lock held. */
+#include "cell_arena.inc"
+
 /* Close one side under the lock; returns the block to unmap, or 0. */
 static rt_cell_ring* rt_ring_close_locked(rt_cell_ring* r, int side, uint32_t closed_code, size_t* bytes) {
     uint32_t idx;
@@ -211,11 +249,23 @@ static rt_cell_ring* rt_ring_close_locked(rt_cell_ring* r, int side, uint32_t cl
        that sees the discarded tail space still observes the close. */
     __atomic_store_n(closed, closed_code, __ATOMIC_RELEASE);
     if (side == 1) {
-        /* A closed Rx discards every undelivered slot at once. */
+        /* A closed Rx discards every undelivered slot at once. An arena ring
+           releases each queued handle under the lock first; only the 8-byte
+           handle payload is inspected, never plain-ring bytes. */
         uint64_t h = rt_ring_ld64_acq(&r->head);
+        if (r->arena) {
+            uint64_t t = rt_ring_ld64_acq(&r->tail);
+            while (t != h) {
+                uint64_t handle;
+                memcpy(&handle, r->slots[t & r->mask].data, sizeof handle);
+                rt_arena_discard_locked(handle);
+                t++;
+            }
+        }
         rt_ring_st64_rel(&r->tail, h);
         rt_wake_ring_consume(r);        /* wake a producer parked on a full ring */
     } else {
+        /* A closed Tx leaves queued slots for the receiver to drain. */
         rt_wake_ring_produce(r);        /* wake a consumer parked on an empty ring */
     }
     uint32_t refs = r->refs - 1;
@@ -285,9 +335,133 @@ static int rt_ring_wait_step(uint32_t* burst) {
     return rt_ring_cancel_status();
 }
 
+/* ---- arena handle rings (design/cells.md 9.1 tier B, 9.3, 11.3) */
+
+/* Publish one 8-byte ArenaBuf handle. The ring lock spans the closed recheck,
+   the owner validation/transit switch and the release store of head; wakes and
+   the sender's box free happen after unlock. The box is not consumed on error. */
+static int64_t rt_ring_put_arena(rt_cell_ring* r, void* box, int64_t wait) {
+    rt_cell* self = RTC()->self;
+    if (!self) return rt_ring_record_status(RT_RING_CLOSED);
+    unsigned from = (unsigned)self->id;
+    uint64_t handle;
+    memcpy(&handle, box, sizeof handle);
+    uint32_t burst = 0;
+    for (;;) {
+        rt_ring_lock();
+        uint32_t own = rt_ring_ld32_acq(&r->tx_closed);
+        if (own) {
+            rt_ring_unlock();
+            return rt_ring_record_status(own == 2 ? RT_RING_PEER_FAULT : RT_RING_CLOSED);
+        }
+        uint32_t rx = rt_ring_ld32_acq(&r->rx_closed);
+        if (rx) {
+            rt_ring_unlock();
+            return rt_ring_record_status(rx == 2 ? RT_RING_PEER_FAULT : RT_RING_CLOSED);
+        }
+        uint64_t head = rt_ring_ld64_acq(&r->head);
+        uint64_t tail = rt_ring_ld64_acq(&r->tail);
+        if (head - tail > (uint64_t)r->mask) {        /* head - tail == mask + 1: full */
+            if (!wait) {
+                rt_ring_unlock();
+                return rt_ring_record_status(RT_RING_FULL_EMPTY);
+            }
+            rt_ring_unlock();
+            int c = rt_wake_ring_wait(r, 1, &burst);
+            if (c) return rt_ring_record_status(c);
+            continue;
+        }
+        if (!rt_arena_publish_locked(handle, from)) {
+            rt_ring_unlock();
+            return rt_ring_record_status(RT_RING_CLOSED);
+        }
+        struct rt_cell_ring_slot* s = &r->slots[head & r->mask];
+        memset(s->data, 0, RT_RING_SLOT_BYTES);
+        memcpy(s->data, &handle, sizeof handle);
+        rt_ring_st64_rel(&r->head, head + 1);
+        rt_ring_unlock();
+        rt_wake_ring_produce(r);
+        rt_wake_scan_current();
+        rt_free(box);
+        return rt_ring_record_status(RT_RING_OK);
+    }
+}
+
+/* Receive one 8-byte ArenaBuf handle. The receiver's box is allocated before
+   the ring lock; the lock spans the closed recheck, the adopt of the handle
+   transit -> this Cell and the release store of tail. Wakes happen after
+   unlock. Queued handles drain even after the Tx side has closed. */
+static void* rt_ring_get_arena(rt_cell_ring* r, int64_t wait) {
+    rt_cell* self = RTC()->self;
+    if (!self) return rt_ring_get_error(RT_RING_CLOSED);
+    unsigned to = (unsigned)self->id;
+    uint32_t burst = 0;
+    for (;;) {
+        /* Peek with atomics: head is released by the producer, tail by this
+           consumer or by an Rx close drain. A queued handle triggers an
+           allocation before the lock is taken. */
+        uint32_t own = rt_ring_ld32_acq(&r->rx_closed);
+        if (own) return rt_ring_get_error(RT_RING_CLOSED);
+        uint64_t t = rt_ring_ld64_acq(&r->tail);
+        uint64_t head = rt_ring_ld64_acq(&r->head);
+        if (t == head) {
+            own = rt_ring_ld32_acq(&r->rx_closed);
+            if (own) return rt_ring_get_error(RT_RING_CLOSED);
+            uint32_t tx = rt_ring_ld32_acq(&r->tx_closed);
+            if (tx) {
+                head = rt_ring_ld64_acq(&r->head);
+                if (t == head)
+                    return rt_ring_get_error(tx == 2 ? RT_RING_PEER_FAULT : RT_RING_CLOSED);
+            } else if (!wait) {
+                return rt_ring_get_error(RT_RING_FULL_EMPTY);
+            } else {
+                int c = rt_wake_ring_wait(r, 0, &burst);
+                if (c) return rt_ring_get_error(c);
+                continue;
+            }
+        }
+        void* box = rt_alloc(RT_RING_SLOT_BYTES);     /* before the lock: rt_alloc can trap */
+        rt_ring_lock();
+        own = rt_ring_ld32_acq(&r->rx_closed);
+        if (own) {
+            rt_ring_unlock();
+            rt_free(box);
+            return rt_ring_get_error(RT_RING_CLOSED);
+        }
+        t = rt_ring_ld64_acq(&r->tail);
+        head = rt_ring_ld64_acq(&r->head);
+        if (t == head) {
+            /* An Rx close drained the slot between the peek and the lock, or
+               a peer fault closed the Tx: report the terminal state. */
+            uint32_t tx = rt_ring_ld32_acq(&r->tx_closed);
+            rt_ring_unlock();
+            rt_free(box);
+            if (tx)
+                return rt_ring_get_error(tx == 2 ? RT_RING_PEER_FAULT : RT_RING_CLOSED);
+            continue;
+        }
+        struct rt_cell_ring_slot* s = &r->slots[t & r->mask];
+        uint64_t handle;
+        memcpy(&handle, s->data, sizeof handle);
+        if (!rt_arena_adopt_locked(handle, to)) {
+            rt_ring_unlock();
+            rt_free(box);
+            return rt_ring_get_error(RT_RING_CLOSED);
+        }
+        memset(box, 0, RT_RING_SLOT_BYTES);
+        memcpy(box, &handle, sizeof handle);
+        rt_ring_st64_rel(&r->tail, t + 1);
+        rt_ring_unlock();
+        rt_wake_ring_consume(r);
+        rt_wake_scan_current();
+        rt_ring_record_status(RT_RING_OK);
+        return box;
+    }
+}
+
 /* ---- the API */
 
-void* lxllib_ring_create(int64_t cap) {
+void* lxllib_ring_create(int64_t cap, int64_t arena) {
     if (cap < 1) return 0;
     uint64_t want = (uint64_t)cap;
     if (want > (1u << 28)) return 0;
@@ -309,6 +483,7 @@ void* lxllib_ring_create(int64_t cap) {
     r->rx_owner = owner;
     r->tx_closed = r->rx_closed = 0;
     r->need_wakeup = r->need_space = 0;
+    r->arena = arena ? 1u : 0u;              /* immutable after creation (pad4) */
 
     rt_ring_lock();
     uint32_t idx = RT_RING_MAX;
@@ -339,6 +514,11 @@ int64_t lxllib_ring_put(void* rp, void* box, int64_t wait, int64_t size) {
     rt_cell_ring* r = (rt_cell_ring*)rp;
     if (!r) return rt_ring_record_status(RT_RING_CLOSED);
     if (!rt_ring_box_ok(box, size)) return rt_ring_record_status(RT_RING_CLOSED);
+    if (r->arena) {
+        /* An arena ring carries exactly one 8-byte opaque handle. */
+        if (size != (int64_t)sizeof(uint64_t)) return rt_ring_record_status(RT_RING_CLOSED);
+        return rt_ring_put_arena(r, box, wait);
+    }
     uint64_t h = rt_ring_ld64_rlx(&r->head);
     uint64_t ctail = r->ctail;
     uint32_t burst = 0;
@@ -373,6 +553,7 @@ int64_t lxllib_ring_put(void* rp, void* box, int64_t wait, int64_t size) {
 void* lxllib_ring_get(void* rp, int64_t wait) {
     rt_cell_ring* r = (rt_cell_ring*)rp;
     if (!r) return rt_ring_get_error(RT_RING_CLOSED);
+    if (r->arena) return rt_ring_get_arena(r, wait);
     uint64_t t = rt_ring_ld64_rlx(&r->tail);
     uint64_t chead = r->chead;
     uint32_t burst = 0;
@@ -444,6 +625,10 @@ static void rt_ring_reclaim(unsigned id, int fault) {
             else if (*head == idx + 1) rt_ring_list_remove(idx, side, id);
         }
     }
+    /* After every ring side owned by this worker is closed (and its Rx queues
+       drained), free the arena slots still owned by the worker itself. Called
+       once per worker, under the same ring lock. */
+    rt_arena_reclaim_locked(id);
     rt_ring_unlock();
 }
 

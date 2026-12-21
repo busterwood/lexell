@@ -12,8 +12,10 @@ The cell runtime is selected automatically by a program that reaches the
 `cell` library; `--cells` forces it. It requires the native Linux x86-64
 backend: `--c`, `--emit-c`, `--emit-c-json`, `--emit-obj`, `--kernel`,
 `--wasm` and `--target win64` refuse a cell program. This is an experimental
-worker subset, not the full design: the Exchange Arena types and the general
-`send`-constrained payload rules are not implemented here.
+worker subset, not the full design: it has plain value channels, paired endpoint
+arguments, fault containment and a basic `ArenaBuf`; general `send` payloads
+(including nested endpoints and general deep copies), the other arena types
+and the C backend are not implemented here.
 
 ## A worker and a channel
 
@@ -130,6 +132,29 @@ never park: they return `SendError.Full(v)` and `Ok(None)` respectively.
   queued and then sees `Err(RecvError.PeerFaulted)`; a sender sees
   `Err(SendError.Closed(v))`.
 
+## Large buffers
+
+`cell.arenaBuf(n)` allocates a key-0 block and returns an owned
+`Result[ArenaBuf, CellError]`; `n < 0` is a panic, and allocation failure is
+`Err(CellError.NoMemory)`. An `ArenaBuf` is a unique private handle. It can
+cross a `cell.channel[cell.ArenaBuf]`, or be the `I` or `O` of a
+`cell.Ports[I, O]` handed to a worker. It cannot be a spawn argument directly,
+a nested field, a plain message field or a join result. Sending moves the
+buffer, and its bytes stay at the same address in every Cell. A failed
+`full`, `closed` or `cancelled` send returns the buffer; a timeout returns it
+too. Dropping the owner frees it. Dropping an `Rx` discards buffers queued on
+that channel, and a faulted worker releases the buffers it owned or held in a
+queued message.
+
+The methods are `size()`, `get(i)`, `set(i, v)`, `fill(v)`, `crc32c()` and
+`address()`. `address()` is a numeric address for identity checks, not a
+pointer; no raw pointer or slice view is exposed. `get`/`set` bounds-check,
+and using a released handle in `get`/`set` panics. A zero-length buffer is
+valid. The prototype tracks at most 4096 live buffers process-wide (one
+mapping each, up to 1 GiB each) and does not reuse slab storage, expose
+borrow views, or support FFI retention of a buffer while it is sent or
+dropped.
+
 ## Joins, faults and cancellation
 
 `h.join()` consumes the `Handle`, waits for the Cell to end, and gives
@@ -187,5 +212,6 @@ support Cells.
 There is no persistence, write-ahead log, checkpoint or crash recovery in this
 layer: a faulted Cell's memory is reclaimed and lost, and nothing restarts it.
 Keep durable state in your own storage and handle failures at the application
-level. The full design's additional pieces, including the Exchange Arena types
-and the C backend, are not part of this subset.
+level. The full design's additional pieces, including `ArenaStr`/`ArenaArray`,
+borrow views, tier-C deep copies, nested transferable endpoints and the C
+backend, are not part of this subset.
