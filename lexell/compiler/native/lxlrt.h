@@ -22,6 +22,9 @@ void rt_trap(int code, const char* msg, const char* where);
 void rt_panic(lxl_str msg, const char* w);
 void rt_flush(void);
 
+/* hardware capabilities (design/hw-accel.md 1): the rt_hw_caps mask after LXL_CPU overrides */
+uint64_t lxllib_hw_caps(void);
+
 /* memory and drop actions */
 void* rt_alloc(size_t n);
 void* rt_alloc_miss(size_t n);

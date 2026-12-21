@@ -15,6 +15,31 @@
 typedef long i64;
 typedef unsigned long u64;
 
+/* Hardware capability contract (design/hw-accel.md 1): bit positions of rt_hw_caps. */
+#define HW_AVX512 0
+#define HW_AVX512_HEAVY_OK 1
+#define HW_SHANI 2
+#define HW_VAES512 3
+#define HW_GFNI 4
+#define HW_IFMA 5
+#define HW_ADX 6
+#define HW_FSRM 7
+#define HW_CLZERO 8
+#define HW_RDPID 9
+#define HW_RDPRU 10
+#define HW_MPK 11
+#define HW_MWAITX 12
+#define HW_WAITPKG 13
+#define HW_AESNI 14
+#define HW_BASE_V3 15
+#define RT_HW_BIT(n) ((uint64_t)1 << (n))
+#define RT_HW_OPT_MASK (RT_HW_BIT(15) - 1)     /* optional bits 0..14 */
+
+/* The read-only capability mask, initialised once in rt_hw_init (called from rt_init after
+   rt_cpu_check) before any user code or worker Cell runs; bits 16..63 always read zero. */
+uint64_t rt_hw_caps;
+uint64_t lxllib_hw_caps(void) { return rt_hw_caps; }
+
 #ifdef RT_CELLS
 /* Worker Cells (native/cell_worker.inc, included at the end of this file). */
 struct rt_cellpub;
@@ -1556,18 +1581,9 @@ uint32_t lxllib_hash_crc32c(const void* p, i64 n, uint32_t crc) {
     return ~c32;
 }
 
-static int rt_has_shani(void) {
-    static int cached = 0;
-    if (cached) return cached > 0;
-    uint32_t eax, ebx, ecx, edx;
-    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0), "c"(0));
-    if (eax < 7) { cached = -1; return 0; }
-    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1), "c"(0));
-    if ((ecx & ((1u << 9) | (1u << 19))) != ((1u << 9) | (1u << 19))) { cached = -1; return 0; }
-    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(7), "c"(0));
-    cached = (ebx & (1u << 29)) ? 1 : -1;
-    return cached > 0;
-}
+/* Routed through rt_hw_caps (set once in rt_init): LXL_CPU=v3/no-shani/no-aesni disable the
+   helpers too, with no lazy CPUID cache left to race or to bypass the override. */
+static inline int rt_has_shani(void) { return (rt_hw_caps & RT_HW_BIT(HW_SHANI)) != 0; }
 
 typedef int rt_v4si __attribute__((vector_size(16)));
 typedef long long rt_v2di __attribute__((vector_size(16)));
@@ -1769,17 +1785,7 @@ int64_t lxllib_sha1_blocks(uint32_t* state, const uint8_t* data, int64_t nblocks
     return 1;
 }
 
-static int rt_has_aesni(void) {
-    static int cached = 0;
-    if (cached) return cached > 0;
-    uint32_t eax, ebx, ecx, edx;
-    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0), "c"(0));
-    if (eax < 1) { cached = -1; return 0; }
-    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1), "c"(0));
-    const uint32_t need = (1u << 1) | (1u << 9) | (1u << 19) | (1u << 25);
-    cached = ((ecx & need) == need) ? 1 : -1;
-    return cached > 0;
-}
+static inline int rt_has_aesni(void) { return (rt_hw_caps & RT_HW_BIT(HW_AESNI)) != 0; }
 
 int64_t lxllib_has_aesni(void) {
     return rt_has_aesni() ? 1 : 0;
@@ -2127,20 +2133,22 @@ void rt_n_restore(void);
    so that the backend's link keeps it only when something reaches it (gen_rtx.py). */
 __asm__(".pushsection .text.rt_n_restore,\"ax\",@progbits\n.globl rt_n_restore\nrt_n_restore:\n\tmov $15, %eax\n\tsyscall\n\thlt\n.popsection\n");
 
-#ifdef RT_CELLS
-/* ---- hardware cache-line waits (AMD MONITORX/MWAITX, Intel WAITPKG) ----
-   The x86-64-v3 baseline has neither instruction, so every use is encoded
-   with .byte inside guarded runtime helpers.  Startup checks CPUID and then
-   runs a timed 100-cycle probe under a temporary SIGILL handler: a hypervisor
-   that traps the wait (or emulates it through an expensive #VMEXIT) fails the
-   probe and leaves the baseline PAUSE loop in place.  LXL_MWAIT=0,
-   LXL_CPU=v3 and LXL_CPU=no-mwaitx force the baseline path. */
-enum { RT_MWAIT_OFF = 0, RT_MWAIT_AMD = 1, RT_MWAIT_INTEL = 2 };
-static int rt_mwait_kind;
-static uint64_t rt_mwait_cycles_per_us;    /* calibrated TSC ticks per us */
+/* ---- hardware capabilities (design/hw-accel.md 1) ----
+   rt_hw_init runs once from rt_init, after rt_cpu_check has confirmed the x86-64-v3 baseline
+   and before rt_keys_init/rt_cell_enter and before any rt_has_shani/rt_has_aesni use.  A bit is
+   set only when CPUID (and XCR0 for AVX-512) permits it and the live probe passes: pkey_alloc +
+   pkey_free for MPK, and a timed 100-cycle C0 wait under a temporary SIGILL handler for
+   MWAITX/WAITPKG (a #UD or an elapsed RDTSC over 1,500 cycles disables it).  LXL_CPU is parsed
+   once before probing: v3/x86-64-v3 clears optional bits 0..14 and keeps HW_BASE_V3; no-<name>
+   clears one named bit after probing; unknown tokens are ignored; LXL_MWAIT=0 clears MWAITX and
+   WAITPKG.  Features overridden off skip their live probe/self-test.  The baseline has neither
+   monitorx/mwaitx nor waitpkg, so every optional instruction is encoded .byte in a helper and
+   XGETBV is issued only when OSXSAVE and AVX are set. */
+#define RT_SYS_PKEY_ALLOC 330
+#define RT_SYS_PKEY_FREE 331
 #define RT_MWAIT_PROBE_CYCLES 100u
 #define RT_MWAIT_PROBE_MAX_CYCLES 1500u
-#define RT_MWAIT_SLICE_NS 10000            /* check reactor state every <= 10 us */
+enum { RT_MWAIT_OFF = 0, RT_MWAIT_AMD = 1, RT_MWAIT_INTEL = 2 };
 static volatile uint64_t rt_mwait_recover_rip;
 static volatile int rt_mwait_sigill;
 
@@ -2205,69 +2213,13 @@ __asm__(
 ".size rt_mwait_probe_recover, .-rt_mwait_probe_recover\n"
 ".popsection\n");
 
-static inline uint64_t rt_rdtsc(void) {
-    unsigned lo, hi;
-    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
-    return ((uint64_t)hi << 32) | lo;
-}
-
 static void rt_mwait_sigill_handler(int sig, void* si, void* uc) {
     (void)sig; (void)si;
     rt_mwait_sigill = 1;
-    *(uint64_t*)((char*)uc + 168) = rt_mwait_recover_rip;   /* saved RIP */
+    *(uint64_t*)((char*)uc + 168) = rt_mwait_recover_rip;   /* saved RIP (x86-64 Linux ucontext) */
 }
 
-static int rt_env_token(const char* p, const char* tok, size_t n) {
-    size_t i = 0;
-    while (i < n && p[i] == tok[i]) i++;
-    return i == n && (p[n] == 0 || p[n] == ' ' || p[n] == '\t' || p[n] == ',' || p[n] == ';');
-}
-
-static int rt_mwait_cpu_optout(void) {
-    const char* p = getenv("LXL_CPU");
-    if (!p) return 0;
-    while (*p) {
-        while (*p == ' ' || *p == '\t' || *p == ',' || *p == ';') p++;
-        if (!*p) break;
-        if (rt_env_token(p, "v3", 2) || rt_env_token(p, "x86-64-v3", 9) ||
-            rt_env_token(p, "no-mwaitx", 9)) return 1;
-        while (*p && *p != ' ' && *p != '\t' && *p != ',' && *p != ';') p++;
-    }
-    return 0;
-}
-
-static int rt_env_mwait_zero(void) {
-    const char* p = getenv("LXL_MWAIT");
-    if (!p) return 0;
-    while (*p == ' ' || *p == '\t') p++;
-    if (*p != '0') return 0;
-    while (*p == '0') p++;
-    while (*p == ' ' || *p == '\t') p++;
-    return *p == 0;
-}
-
-static void rt_mwait_init(void) {
-    rt_mwait_kind = RT_MWAIT_OFF;
-    if (rt_env_mwait_zero() || rt_mwait_cpu_optout()) return;
-    unsigned a = 0, b = 0, c = 0, d = 0;
-    __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
-    unsigned max_basic = a;
-    unsigned waitpkg = 0, mwaitx = 0;
-    if (max_basic >= 7) {
-        a = 7; c = 0;
-        __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
-        waitpkg = (c >> 5) & 1u;                         /* CPUID.7H:ECX[5] WAITPKG */
-    }
-    a = 0x80000000u; c = 0;
-    __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
-    if (a >= 0x80000001u) {
-        a = 0x80000001u; c = 0;
-        __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
-        mwaitx = (c >> 29) & 1u;                         /* CPUID.80000001H:ECX[29] */
-    }
-    int kind = mwaitx ? RT_MWAIT_AMD : waitpkg ? RT_MWAIT_INTEL : RT_MWAIT_OFF;
-    if (kind == RT_MWAIT_OFF) return;
-
+static int rt_mwait_selftest(int kind) {
     struct k_sigaction sa = {0}, old = {0};
     sa.handler = rt_mwait_sigill_handler;
     sa.flags = 4 | 0x04000000;                           /* SA_SIGINFO | SA_RESTORER */
@@ -2280,8 +2232,173 @@ static void rt_mwait_init(void) {
         ? rt_mwait_try_amd(line, RT_MWAIT_PROBE_CYCLES)
         : rt_mwait_try_intel(line, RT_MWAIT_PROBE_CYCLES);
     SYS4(S_RT_SIGACTION, 4, &old, 0, 8);                 /* restore prior handler */
-    if (rt_mwait_sigill || cycles > RT_MWAIT_PROBE_MAX_CYCLES) return;
-    rt_mwait_kind = kind;
+    return !rt_mwait_sigill && cycles <= RT_MWAIT_PROBE_MAX_CYCLES;
+}
+
+static void rt_cpuid(uint32_t leaf, uint32_t sub, uint32_t* a, uint32_t* b, uint32_t* c, uint32_t* d) {
+    uint32_t ra = leaf, rb = 0, rc = sub, rd = 0;
+    __asm__ volatile("cpuid" : "+a"(ra), "=b"(rb), "+c"(rc), "=d"(rd));
+    *a = ra; *b = rb; *c = rc; *d = rd;
+}
+
+static int rt_env_sep(char c) { return c == ' ' || c == '\t' || c == ',' || c == ';'; }
+
+static int rt_env_tok(const char* p, size_t n, const char* tok) {
+    size_t m = strlen(tok);
+    return n == m && str_eqn(p, tok, m);
+}
+
+/* The LXL_CPU override mask: comma/space/tab/semicolon-separated tokens, exact matches. */
+static uint64_t rt_cpu_env_off(void) {
+    uint64_t off = 0;
+    const char* p = getenv("LXL_CPU");
+    if (!p) return 0;
+    while (*p) {
+        while (*p && rt_env_sep(*p)) p++;
+        if (!*p) break;
+        const char* t = p;
+        while (*p && !rt_env_sep(*p)) p++;
+        size_t n = (size_t)(p - t);
+        if (rt_env_tok(t, n, "v3") || rt_env_tok(t, n, "x86-64-v3")) off |= RT_HW_OPT_MASK;
+        else if (rt_env_tok(t, n, "no-avx512")) off |= RT_HW_BIT(HW_AVX512);
+        else if (rt_env_tok(t, n, "no-avx512-heavy")) off |= RT_HW_BIT(HW_AVX512_HEAVY_OK);
+        else if (rt_env_tok(t, n, "no-shani")) off |= RT_HW_BIT(HW_SHANI);
+        else if (rt_env_tok(t, n, "no-vaes512")) off |= RT_HW_BIT(HW_VAES512);
+        else if (rt_env_tok(t, n, "no-gfni")) off |= RT_HW_BIT(HW_GFNI);
+        else if (rt_env_tok(t, n, "no-ifma")) off |= RT_HW_BIT(HW_IFMA);
+        else if (rt_env_tok(t, n, "no-adx")) off |= RT_HW_BIT(HW_ADX);
+        else if (rt_env_tok(t, n, "no-fsrm")) off |= RT_HW_BIT(HW_FSRM);
+        else if (rt_env_tok(t, n, "no-clzero")) off |= RT_HW_BIT(HW_CLZERO);
+        else if (rt_env_tok(t, n, "no-rdpid")) off |= RT_HW_BIT(HW_RDPID);
+        else if (rt_env_tok(t, n, "no-rdpru")) off |= RT_HW_BIT(HW_RDPRU);
+        else if (rt_env_tok(t, n, "no-mpk")) off |= RT_HW_BIT(HW_MPK);
+        else if (rt_env_tok(t, n, "no-mwaitx")) off |= RT_HW_BIT(HW_MWAITX);
+        else if (rt_env_tok(t, n, "no-waitpkg")) off |= RT_HW_BIT(HW_WAITPKG);
+        else if (rt_env_tok(t, n, "no-aesni")) off |= RT_HW_BIT(HW_AESNI);
+    }
+    if (off & RT_HW_BIT(HW_AVX512))      /* depend on the AVX-512 cohesive subset */
+        off |= RT_HW_BIT(HW_AVX512_HEAVY_OK) | RT_HW_BIT(HW_VAES512) | RT_HW_BIT(HW_IFMA);
+    return off;
+}
+
+static int rt_env_mwait_zero(void) {
+    const char* p = getenv("LXL_MWAIT");
+    if (!p) return 0;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p != '0') return 0;
+    while (*p == '0') p++;
+    while (*p == ' ' || *p == '\t') p++;
+    return *p == 0;
+}
+
+static void rt_hw_init(void) {
+    uint64_t off = rt_cpu_env_off();
+    if (off == RT_HW_OPT_MASK) {                 /* LXL_CPU=v3: no CPUID or live probes */
+        rt_hw_caps = RT_HW_BIT(HW_BASE_V3);
+        return;
+    }
+    if (rt_env_mwait_zero()) off |= RT_HW_BIT(HW_MWAITX) | RT_HW_BIT(HW_WAITPKG);
+    uint64_t caps = 0;
+    uint32_t l0a = 0, l0b = 0, l0c = 0, l0d = 0;
+    rt_cpuid(0, 0, &l0a, &l0b, &l0c, &l0d);
+    unsigned max_basic = l0a;
+    int intel = l0b == 0x756e6547u && l0d == 0x49656e69u && l0c == 0x6c65746eu;  /* "GenuineIntel" */
+    uint32_t l1a = 0, l1b = 0, l1c = 0, l1d = 0;
+    if (max_basic >= 1) rt_cpuid(1, 0, &l1a, &l1b, &l1c, &l1d);
+    unsigned base_family = (l1a >> 8) & 0xfu;
+    unsigned family = base_family == 0xfu ? base_family + ((l1a >> 20) & 0xffu) : base_family;
+    unsigned base_model = (l1a >> 4) & 0xfu;
+    unsigned model = (base_family == 0x6u || base_family == 0xfu)
+        ? base_model | (((l1a >> 16) & 0xfu) << 4) : base_model;
+    int have7 = max_basic >= 7;
+    uint32_t b7 = 0, c7 = 0, d7 = 0;
+    if (have7) {
+        uint32_t l7a = 0, l7d = 0;
+        rt_cpuid(7, 0, &l7a, &b7, &c7, &l7d);
+        d7 = l7d;
+    }
+    uint32_t max_ext = 0, e1b = 0, e1c = 0, e8b = 0;
+    {
+        uint32_t ea = 0, eb = 0, ec = 0, ed = 0;
+        rt_cpuid(0x80000000u, 0, &ea, &eb, &ec, &ed);
+        max_ext = ea;
+        if (max_ext >= 0x80000001u) {
+            rt_cpuid(0x80000001u, 0, &ea, &eb, &ec, &ed);
+            e1b = eb; e1c = ec;
+        }
+        if (max_ext >= 0x80000008u) {
+            rt_cpuid(0x80000008u, 0, &ea, &eb, &ec, &ed);
+            e8b = eb;
+        }
+    }
+
+    /* AVX-512: the cohesive modern subset, with the OS enabling the full ZMM state. */
+    if ((l1c & (1u << 27)) && (l1c & (1u << 28)) && have7) {      /* OSXSAVE and AVX */
+        const uint32_t ebx_need = (1u << 16) | (1u << 17) | (1u << 30) | (1u << 31);
+        const uint32_t ecx_need = (1u << 1) | (1u << 6) | (1u << 12) | (1u << 14);
+        if ((b7 & ebx_need) == ebx_need && (c7 & ecx_need) == ecx_need) {
+            unsigned lo = 0, hi = 0;
+            __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+            if ((lo & 0xE6u) == 0xE6u) caps |= RT_HW_BIT(HW_AVX512);
+        }
+    }
+    if ((caps & RT_HW_BIT(HW_AVX512)) && !(intel && family == 6 && model == 0x55))
+        caps |= RT_HW_BIT(HW_AVX512_HEAVY_OK);
+    if (have7 && (b7 & (1u << 29)) &&
+        (l1c & ((1u << 9) | (1u << 19))) == ((1u << 9) | (1u << 19)))
+        caps |= RT_HW_BIT(HW_SHANI);
+    if ((caps & RT_HW_BIT(HW_AVX512)) && have7 && (c7 & (1u << 9)) && (c7 & (1u << 10)))
+        caps |= RT_HW_BIT(HW_VAES512);
+    if (have7 && (c7 & (1u << 8))) caps |= RT_HW_BIT(HW_GFNI);
+    if ((caps & RT_HW_BIT(HW_AVX512)) && have7 && (b7 & (1u << 21))) caps |= RT_HW_BIT(HW_IFMA);
+    if (have7 && (b7 & (1u << 19))) caps |= RT_HW_BIT(HW_ADX);
+    if (have7 && (d7 & (1u << 4))) caps |= RT_HW_BIT(HW_FSRM);
+    if (max_ext >= 0x80000001u && (e1b & 1u)) caps |= RT_HW_BIT(HW_CLZERO);
+    if (have7 && (c7 & (1u << 22))) caps |= RT_HW_BIT(HW_RDPID);
+    if (max_ext >= 0x80000008u && (e8b & (1u << 4))) caps |= RT_HW_BIT(HW_RDPRU);
+    if ((l1c & ((1u << 25) | (1u << 1) | (1u << 9) | (1u << 19))) ==
+        ((1u << 25) | (1u << 1) | (1u << 9) | (1u << 19)))
+        caps |= RT_HW_BIT(HW_AESNI);
+
+    /* Live probes: skipped when the user disabled the feature via LXL_CPU or LXL_MWAIT=0. */
+    if (have7 && (c7 & (1u << 4)) && !(off & RT_HW_BIT(HW_MPK))) {      /* OSPKE */
+        i64 key = SYS(RT_SYS_PKEY_ALLOC, 0, 0, 0);
+        if (key > 0) {                                                 /* free unconditionally */
+            i64 fr = SYS(RT_SYS_PKEY_FREE, key, 0, 0);
+            if (key <= 15 && fr == 0) caps |= RT_HW_BIT(HW_MPK);
+        }
+    }
+    if (have7 && (c7 & (1u << 5)) && !(off & RT_HW_BIT(HW_WAITPKG))) {  /* WAITPKG */
+        if (rt_mwait_selftest(RT_MWAIT_INTEL)) caps |= RT_HW_BIT(HW_WAITPKG);
+    }
+    if (max_ext >= 0x80000001u && (e1c & (1u << 29)) && !(off & RT_HW_BIT(HW_MWAITX))) {
+        if (rt_mwait_selftest(RT_MWAIT_AMD)) caps |= RT_HW_BIT(HW_MWAITX);
+    }
+
+    caps &= ~off;
+    rt_hw_caps = (caps & RT_HW_OPT_MASK) | RT_HW_BIT(HW_BASE_V3);
+}
+
+#ifdef RT_CELLS
+/* ---- hardware cache-line waits (RT_CELLS; AMD MONITORX/MWAITX, Intel WAITPKG) ----
+   The runtime kind comes from rt_hw_caps, already CPUID- and self-test-gated in rt_hw_init:
+   prefer MWAITX when set, else WAITPKG, else the baseline PAUSE loop.  Only the TSC rate is
+   calibrated here, once, before any Cell starts. */
+static int rt_mwait_kind;
+static uint64_t rt_mwait_cycles_per_us;    /* calibrated TSC ticks per us */
+#define RT_MWAIT_SLICE_NS 10000            /* check reactor state every <= 10 us */
+
+static inline uint64_t rt_rdtsc(void) {
+    unsigned lo, hi;
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((uint64_t)hi << 32) | lo;
+}
+
+static void rt_mwait_init(void) {
+    rt_mwait_kind = RT_MWAIT_OFF;
+    if (rt_hw_caps & RT_HW_BIT(HW_MWAITX)) rt_mwait_kind = RT_MWAIT_AMD;
+    else if (rt_hw_caps & RT_HW_BIT(HW_WAITPKG)) rt_mwait_kind = RT_MWAIT_INTEL;
+    if (rt_mwait_kind == RT_MWAIT_OFF) return;
 
     /* Calibrate the TSC rate on the live CPU clock so slice_cycles tracks the
        LXL_SPIN_US wall window even when TSC frequency differs from core MHz. */
@@ -2429,11 +2546,12 @@ static void rt_cpu_check(void) {
 static void rt_poll_env_cfg(void);
 #endif
 void rt_init(int argc, char** argv) {
+    rt_cpu_check();
+    rt_hw_init();
 #ifdef RT_CELLS
     rt_keys_init();
     if (!rt_cell_enter(0, 0)) sys_exit(15);
 #endif
-    rt_cpu_check();
     static char alt[1 << 16];
     struct { void* sp; int flags; size_t size; } ss = {alt, 0, sizeof alt};
     struct { unsigned long cur, max; } rl;
@@ -2451,11 +2569,9 @@ void rt_init(int argc, char** argv) {
     rt_at_random = (const unsigned char*)rt_auxval(argv + argc + 1, 25);     /* AT_RANDOM */
     rt_vdso_init(argv + argc + 1);
 #ifdef RT_CELLS
-    /* The shared lazy state is forced here, before any worker Cell can race on it. */
+    /* The shared lazy hash key is forced here, before any worker Cell can race on it. */
     lxllib_hash_key(0);
-    rt_has_shani();
-    rt_has_aesni();
-    rt_poll_env_cfg();
+    rt_poll_env_cfg();                              /* TSC calibration for the hardware waits */
     rt_wake_membar_init();
 #endif
     rt_stack_top = __builtin_frame_address(0);

@@ -8,6 +8,33 @@
 #include <stddef.h>
 #include "lxlrt.h"
 
+/* Hardware capability contract (design/hw-accel.md 1): bit positions of rt_hw_caps. */
+#define HW_AVX512 0
+#define HW_AVX512_HEAVY_OK 1
+#define HW_SHANI 2
+#define HW_VAES512 3
+#define HW_GFNI 4
+#define HW_IFMA 5
+#define HW_ADX 6
+#define HW_FSRM 7
+#define HW_CLZERO 8
+#define HW_RDPID 9
+#define HW_RDPRU 10
+#define HW_MPK 11
+#define HW_MWAITX 12
+#define HW_WAITPKG 13
+#define HW_AESNI 14
+#define HW_BASE_V3 15
+#define RT_HW_BIT(n) ((uint64_t)1 << (n))
+#define RT_HW_OPT_MASK (RT_HW_BIT(15) - 1)     /* optional bits 0..14 */
+
+/* The read-only capability mask, initialised once in rt_hw_init before any user code runs;
+   bits 16..63 always read zero.  On Windows MPK and the MONITORX/MWAITX/WAITPKG wait bits stay
+   clear (no Linux pkey syscalls or SIGILL/self-test), while the CPUID bits still apply. */
+uint64_t rt_hw_caps;
+uint64_t lxllib_hw_caps(void) { return rt_hw_caps; }
+char* getenv(const char* name);
+
 #define DLLIMP __declspec(dllimport)
 #define WINAPI __stdcall
 
@@ -788,12 +815,145 @@ static long WINAPI rt_stack_veh(void* info) {
     return 0;
 }
 
+/* ---- hardware capabilities (design/hw-accel.md 1) ----
+   CPUID probe and the same LXL_CPU grammar as native/rt.c and rt.h.  Windows has no Linux
+   pkey syscalls and no SIGILL self-test here, so HW_MPK, HW_MWAITX and HW_WAITPKG stay clear;
+   HW_BASE_V3 is set (the target is x86-64-v3 and has no runtime CPU check). */
+static void rt_cpuid_hw(uint32_t leaf, uint32_t sub, uint32_t* a, uint32_t* b, uint32_t* c, uint32_t* d) {
+    uint32_t ra = leaf, rb = 0, rc = sub, rd = 0;
+    __asm__ volatile("cpuid" : "+a"(ra), "=b"(rb), "+c"(rc), "=d"(rd));
+    *a = ra; *b = rb; *c = rc; *d = rd;
+}
+
+static int rt_env_sep(char c) { return c == ' ' || c == '\t' || c == ',' || c == ';'; }
+
+static int rt_env_tok(const char* p, size_t n, const char* tok) {
+    size_t m = 0;
+    while (tok[m]) m++;
+    if (n != m) return 0;
+    for (size_t i = 0; i < m; i++) if (p[i] != tok[i]) return 0;
+    return 1;
+}
+
+static uint64_t rt_cpu_env_off(void) {
+    uint64_t off = 0;
+    const char* p = getenv("LXL_CPU");
+    if (!p) return 0;
+    while (*p) {
+        while (*p && rt_env_sep(*p)) p++;
+        if (!*p) break;
+        const char* t = p;
+        while (*p && !rt_env_sep(*p)) p++;
+        size_t n = (size_t)(p - t);
+        if (rt_env_tok(t, n, "v3") || rt_env_tok(t, n, "x86-64-v3")) off |= RT_HW_OPT_MASK;
+        else if (rt_env_tok(t, n, "no-avx512")) off |= RT_HW_BIT(HW_AVX512);
+        else if (rt_env_tok(t, n, "no-avx512-heavy")) off |= RT_HW_BIT(HW_AVX512_HEAVY_OK);
+        else if (rt_env_tok(t, n, "no-shani")) off |= RT_HW_BIT(HW_SHANI);
+        else if (rt_env_tok(t, n, "no-vaes512")) off |= RT_HW_BIT(HW_VAES512);
+        else if (rt_env_tok(t, n, "no-gfni")) off |= RT_HW_BIT(HW_GFNI);
+        else if (rt_env_tok(t, n, "no-ifma")) off |= RT_HW_BIT(HW_IFMA);
+        else if (rt_env_tok(t, n, "no-adx")) off |= RT_HW_BIT(HW_ADX);
+        else if (rt_env_tok(t, n, "no-fsrm")) off |= RT_HW_BIT(HW_FSRM);
+        else if (rt_env_tok(t, n, "no-clzero")) off |= RT_HW_BIT(HW_CLZERO);
+        else if (rt_env_tok(t, n, "no-rdpid")) off |= RT_HW_BIT(HW_RDPID);
+        else if (rt_env_tok(t, n, "no-rdpru")) off |= RT_HW_BIT(HW_RDPRU);
+        else if (rt_env_tok(t, n, "no-mpk")) off |= RT_HW_BIT(HW_MPK);
+        else if (rt_env_tok(t, n, "no-mwaitx")) off |= RT_HW_BIT(HW_MWAITX);
+        else if (rt_env_tok(t, n, "no-waitpkg")) off |= RT_HW_BIT(HW_WAITPKG);
+        else if (rt_env_tok(t, n, "no-aesni")) off |= RT_HW_BIT(HW_AESNI);
+    }
+    if (off & RT_HW_BIT(HW_AVX512))
+        off |= RT_HW_BIT(HW_AVX512_HEAVY_OK) | RT_HW_BIT(HW_VAES512) | RT_HW_BIT(HW_IFMA);
+    return off;
+}
+
+static int rt_env_mwait_zero(void) {
+    const char* p = getenv("LXL_MWAIT");
+    if (!p) return 0;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p != '0') return 0;
+    while (*p == '0') p++;
+    while (*p == ' ' || *p == '\t') p++;
+    return *p == 0;
+}
+
+static void rt_hw_init(void) {
+    uint64_t off = rt_cpu_env_off();
+    if (off == RT_HW_OPT_MASK) {
+        rt_hw_caps = RT_HW_BIT(HW_BASE_V3);
+        return;
+    }
+    if (rt_env_mwait_zero()) off |= RT_HW_BIT(HW_MWAITX) | RT_HW_BIT(HW_WAITPKG);
+    uint64_t caps = 0;
+    uint32_t l0a = 0, l0b = 0, l0c = 0, l0d = 0;
+    rt_cpuid_hw(0, 0, &l0a, &l0b, &l0c, &l0d);
+    unsigned max_basic = l0a;
+    int intel = l0b == 0x756e6547u && l0d == 0x49656e69u && l0c == 0x6c65746eu;
+    uint32_t l1a = 0, l1b = 0, l1c = 0, l1d = 0;
+    if (max_basic >= 1) rt_cpuid_hw(1, 0, &l1a, &l1b, &l1c, &l1d);
+    unsigned base_family = (l1a >> 8) & 0xfu;
+    unsigned family = base_family == 0xfu ? base_family + ((l1a >> 20) & 0xffu) : base_family;
+    unsigned base_model = (l1a >> 4) & 0xfu;
+    unsigned model = (base_family == 0x6u || base_family == 0xfu)
+        ? base_model | (((l1a >> 16) & 0xfu) << 4) : base_model;
+    int have7 = max_basic >= 7;
+    uint32_t b7 = 0, c7 = 0, d7 = 0;
+    if (have7) {
+        uint32_t l7a = 0, l7d = 0;
+        rt_cpuid_hw(7, 0, &l7a, &b7, &c7, &l7d);
+        d7 = l7d;
+    }
+    uint32_t max_ext = 0, e1b = 0, e8b = 0;
+    {
+        uint32_t ea = 0, eb = 0, ec = 0, ed = 0;
+        rt_cpuid_hw(0x80000000u, 0, &ea, &eb, &ec, &ed);
+        max_ext = ea;
+        if (max_ext >= 0x80000001u) {
+            rt_cpuid_hw(0x80000001u, 0, &ea, &eb, &ec, &ed);
+            e1b = eb;
+        }
+        if (max_ext >= 0x80000008u) {
+            rt_cpuid_hw(0x80000008u, 0, &ea, &eb, &ec, &ed);
+            e8b = eb;
+        }
+    }
+    if ((l1c & (1u << 27)) && (l1c & (1u << 28)) && have7) {
+        const uint32_t ebx_need = (1u << 16) | (1u << 17) | (1u << 30) | (1u << 31);
+        const uint32_t ecx_need = (1u << 1) | (1u << 6) | (1u << 12) | (1u << 14);
+        if ((b7 & ebx_need) == ebx_need && (c7 & ecx_need) == ecx_need) {
+            unsigned lo = 0, hi = 0;
+            __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+            if ((lo & 0xE6u) == 0xE6u) caps |= RT_HW_BIT(HW_AVX512);
+        }
+    }
+    if ((caps & RT_HW_BIT(HW_AVX512)) && !(intel && family == 6 && model == 0x55))
+        caps |= RT_HW_BIT(HW_AVX512_HEAVY_OK);
+    if (have7 && (b7 & (1u << 29)) &&
+        (l1c & ((1u << 9) | (1u << 19))) == ((1u << 9) | (1u << 19)))
+        caps |= RT_HW_BIT(HW_SHANI);
+    if ((caps & RT_HW_BIT(HW_AVX512)) && have7 && (c7 & (1u << 9)) && (c7 & (1u << 10)))
+        caps |= RT_HW_BIT(HW_VAES512);
+    if (have7 && (c7 & (1u << 8))) caps |= RT_HW_BIT(HW_GFNI);
+    if ((caps & RT_HW_BIT(HW_AVX512)) && have7 && (b7 & (1u << 21))) caps |= RT_HW_BIT(HW_IFMA);
+    if (have7 && (b7 & (1u << 19))) caps |= RT_HW_BIT(HW_ADX);
+    if (have7 && (d7 & (1u << 4))) caps |= RT_HW_BIT(HW_FSRM);
+    if (max_ext >= 0x80000001u && (e1b & 1u)) caps |= RT_HW_BIT(HW_CLZERO);
+    if (have7 && (c7 & (1u << 22))) caps |= RT_HW_BIT(HW_RDPID);
+    if (max_ext >= 0x80000008u && (e8b & (1u << 4))) caps |= RT_HW_BIT(HW_RDPRU);
+    if ((l1c & ((1u << 25) | (1u << 1) | (1u << 9) | (1u << 19))) ==
+        ((1u << 25) | (1u << 1) | (1u << 9) | (1u << 19)))
+        caps |= RT_HW_BIT(HW_AESNI);
+    caps &= ~off;
+    rt_hw_caps = (caps & RT_HW_OPT_MASK) | RT_HW_BIT(HW_BASE_V3);
+}
+
 /* Called from main()'s prologue with the entry's (argc, argv), and by rt_n_start_win
    before it: whichever comes first does the work, so main's own call is a no-op. */
 void rt_init(int argc, char** argv) {
     static int inited;
     if (inited) return;
     inited = 1;
+    rt_hw_init();
     uint16_t buf[8];
     uint32_t n = GetEnvironmentVariableW(L"LXL_CHECK", buf, 8);
     rt_check = n > 0 && buf[0] == '1';
@@ -1851,18 +2011,7 @@ uint32_t lxllib_hash_crc32c(const void* p, int64_t n, uint32_t crc) {
     return ~c32;
 }
 
-static int rt_has_shani(void) {
-    static int cached = 0;
-    if (cached) return cached > 0;
-    uint32_t eax, ebx, ecx, edx;
-    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0), "c"(0));
-    if (eax < 7) { cached = -1; return 0; }
-    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1), "c"(0));
-    if ((ecx & ((1u << 9) | (1u << 19))) != ((1u << 9) | (1u << 19))) { cached = -1; return 0; }
-    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(7), "c"(0));
-    cached = (ebx & (1u << 29)) ? 1 : -1;
-    return cached > 0;
-}
+static inline int rt_has_shani(void) { return (rt_hw_caps & RT_HW_BIT(HW_SHANI)) != 0; }
 
 typedef int rt_v4si __attribute__((vector_size(16)));
 typedef long long rt_v2di __attribute__((vector_size(16)));
@@ -2064,17 +2213,7 @@ int64_t lxllib_sha1_blocks(uint32_t* state, const uint8_t* data, int64_t nblocks
     return 1;
 }
 
-static int rt_has_aesni(void) {
-    static int cached = 0;
-    if (cached) return cached > 0;
-    uint32_t eax, ebx, ecx, edx;
-    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0), "c"(0));
-    if (eax < 1) { cached = -1; return 0; }
-    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1), "c"(0));
-    const uint32_t need = (1u << 1) | (1u << 9) | (1u << 19) | (1u << 25);
-    cached = ((ecx & need) == need) ? 1 : -1;
-    return cached > 0;
-}
+static inline int rt_has_aesni(void) { return (rt_hw_caps & RT_HW_BIT(HW_AESNI)) != 0; }
 
 int64_t lxllib_has_aesni(void) {
     return rt_has_aesni() ? 1 : 0;

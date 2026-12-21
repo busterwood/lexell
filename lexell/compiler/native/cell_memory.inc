@@ -12,12 +12,18 @@
    too. THP heap chunks are keyed by sys_mmap_thp after it trims the over-mapping (7.2). */
 
 #define RT_CM_PAGE 4096u
-#define RT_CM_KEYS_MAX 15
+/* Keys 1..14 at most: key 0 is always enabled and key 15 stays unused with AD=1 in every PKRU
+   value (rt_pkru_for_key), so PKRU != 0 and Zen's XINUSE[PKRU] state is never cleared to zero
+   across sigreturn XRSTOR.  Signal altstacks and worker OS stacks are key 0 (mapped directly,
+   not through the keyed allocator), and the kernel enters every handler with key 0 enabled. */
+#define RT_CM_KEYS_MAX 14
 #define RT_CM_ARCH_SET_GS 0x1001
 /* Linux pkey syscalls (x86-64); local so rt.c's syscall enum need not change. */
 #define RT_CM_S_PKEY_MPROTECT 329
 #define RT_CM_S_PKEY_ALLOC 330
-/* The kernel's initial PKRU in a signal handler: key 0 only, no write disables. */
+#define RT_CM_S_PKEY_FREE 331
+/* The kernel's initial PKRU in a signal handler: key 0 enabled (AD=0), every other key AD=1,
+   WD=0 (including key 15, which is never allocated). */
 #define RT_CM_PKRU_KEY0 0x55555554u
 
 static int rt_keys[RT_CM_KEYS_MAX];
@@ -37,8 +43,12 @@ static inline size_t rt_cm_page_up(size_t n) {
 
 /* ---- PKRU --------------------------------------------------------------------------------- */
 
+/* PKRU for a Cell holding key (1..RT_CM_KEYS_MAX = 14): key 0 and the Cell's key enabled
+   (AD=0, WD=0); every other key, key 15 included, keeps AD=1.  Any key outside 1..14 is left
+   untouched so key 0 stays enabled and key 15 keeps AD=1 (PKRU is never 0). */
 static inline uint32_t rt_pkru_for_key(int key) {
-    return RT_CM_PKRU_KEY0 & ~(1u << (2 * key));
+    if (key < 1 || key > RT_CM_KEYS_MAX) return RT_CM_PKRU_KEY0;
+    return RT_CM_PKRU_KEY0 & ~(3u << (2 * key));
 }
 
 /* WRPKRU. Only call when OSPKE was found and a key is held (rt_nkeys > 0). */
@@ -64,16 +74,11 @@ static void rt_sig_pkru_restore(void) {
 
 /* ---- keys --------------------------------------------------------------------------------- */
 
-/* CPUID leaf 7 ECX bit 4 is OSPKE (the OS enabled protection keys). Without it keys are off. */
+/* HW_MPK covers OSPKE plus the live pkey_alloc/pkey_free probe in rt_hw_init, so no-mpk,
+   LXL_CPU=v3, a KVM-masked OSPKE or a seccomp filter all leave the key pool empty (fallback). */
 static void rt_keys_init(void) {
     rt_nkeys = 0;
-    unsigned max = 0, b = 0, c = 0, d = 0;
-    __asm__ volatile("cpuid" : "+a"(max), "=b"(b), "+c"(c), "=d"(d));
-    if (max < 7) return;
-    unsigned a = 7;
-    b = 0; c = 0; d = 0;
-    __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
-    if (!(c & (1u << 4))) return;               /* OSPKE */
+    if (!(rt_hw_caps & RT_HW_BIT(HW_MPK))) return;
     int want = RT_CM_KEYS_MAX;
     const char* e = getenv("LXL_CELL_KEYS");
     if (e && *e) {
@@ -93,7 +98,11 @@ static void rt_keys_init(void) {
     if (want > RT_CM_KEYS_MAX) want = RT_CM_KEYS_MAX;
     for (int i = 0; i < want; i++) {
         i64 r = SYS(RT_CM_S_PKEY_ALLOC, 0, 0, 0);      /* pkey_alloc(0, 0) */
-        if (r <= 0 || r > 15) break;                   /* ENOSYS/EINVAL/ENOSPC or max */
+        if (r <= 0) break;                             /* ENOSYS/EINVAL/ENOSPC */
+        if (r > RT_CM_KEYS_MAX) {                      /* never hold key 15: it keeps AD=1 */
+            SYS(RT_CM_S_PKEY_FREE, r, 0, 0);
+            break;
+        }
         rt_keys[i] = (int)r;
         rt_nkeys++;
     }
