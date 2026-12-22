@@ -135,8 +135,9 @@ Run these from the repository root (`~/Work/lexell`).
     lexell/compiler/out/lxlc --help                # every option and environment variable
     python3 lexell/tools/libapi.py strings split   # a library function's signature and comment
 
-    lexell/tools/gate.sh quick                     # after every change (seed, conformance, compiler, library, docs; not lexdb)
-    lexell/tools/gate.sh full                      # before a merge: adds red-team rounds under sanitizers
+    lexell/tools/gate.sh quick                     # after every change: the steps your change can break
+    lexell/tools/gate.sh full                      # before a merge: every step and the lexdb suite
+    lexell/tools/gate.sh full-c                    # also tests the C backend (slow; for C backend or rt.h changes)
     python3 lexell/tests/run.py [filters]          # conformance suite only
     python3 lexell/lib/run_tests.py -j 8 [filters] # library tests only
     LXL_NOCACHE=1 python3 lexell/tests/lexdb.py -j 4 [filters]   # lexdb tests, native builds

@@ -125,21 +125,29 @@ that is not written `fn main() {` is built on its own.
 
 | Command | Runs | Use it |
 |---|---|---|
-| `lexell/tools/gate.sh quick` | the seed's fixed point (it also rebuilds `compiler/out/lxlc`), `tests/run.py`, the compiler tests, the library tests, `doc_check.py`, the borrow check, the native backend against the C backend (also with `-O`, and with `LXL_URING=0`), the native self-build | after every change |
-| `lexell/tools/gate.sh full` | quick, then red-team rounds 1 to 5 and the task, net, proc, url, http, pgwire, redis and regex tests under ASan and UBSan, the helper-pool and net tests under TSan, the native backend on the red-team corpora and on generated programs, the HTTP generators and the regex comparison with Go | before a merge, and at the end of a fix round |
+| `lexell/tools/gate.sh quick` | what your change can break: the seed's fixed point (it also rebuilds `compiler/out/lxlc`), `tests/run.py` and `doc_check.py` always; the compiler tests, library tests, borrow check, native variants (plain, `-O`, `LXL_URING=0`) and self-build for a compiler change; less for a library, program or lexdb change; the lexdb suite when lexdb changed | after every change |
+| `lexell/tools/gate.sh full` | every quick step and the lexdb suite, the red-team programs among the native variants, the HTTP server generator, the regex comparison with Go, the Windows library suite | before a merge, and at the end of a fix round |
+| `lexell/tools/gate.sh full-c` | full, with the C backend under test too: native compared against C, red-team rounds 1 to 5 and the net, task and regex tests under ASan, UBSan and TSan, the generators that take the C build as their reference | after a change to the C backend or `rt.h`, and now and then |
 | `lexell/tools/gate.sh live` | the `*_live*` library tests and the native backend on them | when the database servers and Redis are up |
 
-The gates are not for iterating: they take minutes, and quick fails until a
-compiler change is reseeded. Run the suite you changed, then the gate. The
-gate does not run the lexdb suite, `eza_gate.py`, `tools_gate.py` or
-`zoxide.py`; run `lexdb.py` for a lexdb change and the others for a change to
+The library tests of an area (`regex_*`, `http_*`, ...) are linked into one
+binary (`tools/bundle.py`), so what they import is compiled once for the area;
+each still runs as its own process, and one that fails that way is built alone
+and judged by that (`--no-bundle` builds every test alone). The conformance and
+compiler tests are never bundled. Only `full-c` builds tests through C: a test states what it should print
+(`// expect:`), and the other tiers compare with that. `quick` picks its steps
+from the files that differ from `origin/main` and prints what it left out;
+`GATE_ALL=1` runs them all. Each step is reported with its time as it finishes.
+
+A gate is not for iterating, and quick fails until a compiler change is
+reseeded. Run the suite you changed, then the gate. No tier runs
+`eza_gate.py`, `tools_gate.py` or `zoxide.py`; run them for a change to
 `cmd/eza.lxl`, `cat`, `grep` or `zoxide` (tests/README.md).
 
 ## Generators and comparison tools
 
-These sit outside the quick gate, or inside the full one. They use the C
-backend and gcc as the oracle, which is why they are the gate's steps and not
-your edit loop.
+These are not your edit loop. Those that take the C build as their reference
+run in `full-c`.
 
 | Tool | Checks | Run it |
 |---|---|---|
@@ -147,7 +155,7 @@ your edit loop.
 | `tests/vrgen.py -n N --seed S` | generated programs that pass value records with heap fields around, built three ways, equal output | after a change to inlining, record rewrites or `-O`'s load reuse (`opt.lxl`, `cse.lxl`) |
 | `tests/loopgen.py -n N --seed S` | generated array loops, many ending in a trap | after a change to the loop pass (`loops.lxl`) |
 | `compiler/fuzz.py -n N --seed S` | mutants of every test program must compile or fail with one `file:line: message`, never crash or leak; failures go to `--keep DIR` (default `compiler/out/fuzz/`) | after a change to the parser, sema or the body checker |
-| `redteam/rt.py` and `round2` to `round5/rt.py` | an independent review's cases under ASan, UBSan and `LXL_CHECK=1`; output classes `OK`, `ASAN`, `LEAK`, `CRASH`, `MISMATCH`, anything but `OK` fails | in the full gate; add a case (a `.lxl` with directives) when a review finds a bug, and name it for the finding |
+| `redteam/rt.py` and `round2` to `round5/rt.py` | an independent review's cases under ASan, UBSan and `LXL_CHECK=1`; output classes `OK`, `ASAN`, `LEAK`, `CRASH`, `MISMATCH`, anything but `OK` fails | in `full-c` (`full` runs the cases natively); add a case (a `.lxl` with directives) when a review finds a bug, and name it for the finding |
 | `tests/httpgen.py`, `httpsrvgen.py`, `regexgen.py` | the HTTP client and server and the regex library against reference implementations | after a change to those modules |
 
 `vrgen.py` and `loopgen.py` print their seed: rerun it with `--seed S` to get

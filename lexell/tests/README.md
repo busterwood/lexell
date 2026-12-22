@@ -26,31 +26,13 @@ default so that the quick and full gates are hermetic and deterministic;
 
 ## Test tiers and the build cache
 
-Quick gate, after every change (`lexell/tools/gate.sh quick`):
-
-    python3 lexell/tools/seed_check.py           # builds compiler/out/lxlc from the seed; seed fixed point
-    python3 lexell/tests/run.py                  # conformance
-    python3 lexell/tests/compiler/run_tests.py   # compiler tests
-    python3 lexell/lib/run_tests.py -j 8
-    python3 lexell/tools/doc_check.py            # the lxl blocks of AGENTS.md and docs/lang/
-    python3 lexell/tests/run_native.py --lib     # native backend against the C backend
-    bash lexell/tools/native_selfbuild.sh
-
-The seed check builds `compiler/out/lxlc` from `compiler/seed/lxlc.c`, has it
-compile the current sources (stage 2), stage 2 compile them again (stage 3),
-and requires the C of stages 2 and 3 to equal the seed; so a compiler change
-needs `compiler/reseed.sh` before the gate passes.
-
-Live gate, when the database servers and Redis are up (`lexell/tools/gate.sh live`):
-the `*_live*` library tests and the native backend on the same, with `--live`.
-
-Full gate, at the end of a fix round and before a merge (`lexell/tools/gate.sh full`):
-the quick gate plus the red-team harnesses, rounds 1 to 5 (`lexell/redteam/rt.py`,
-`round2/rt.py`, `round3/rt.py`, `round4/rt.py`, `round5/rt.py`) under ASan+UBSan, and the native
-backend on the red-team corpora and on 200 + 200 generated programs (`lexell/tests/vrgen.py`,
-`lexell/tests/loopgen.py`). The live tests are not part of it. The
-script prints a summary with the time of each
-step and the total, and exits 1 on any failure.
+The gate has four tiers (`lexell/tools/gate.sh quick|full|full-c|live`); what
+each runs, and when to run it, is in
+[../docs/lang/testing.md](../docs/lang/testing.md) and at the head of the
+script. A compiler change needs `compiler/reseed.sh` before the seed check
+passes: the compiler built from `compiler/seed/lxlc.c` must emit the seed for
+the current sources. The script reports each step with its time as it
+finishes, prints a summary, and exits 1 on any failure.
 
 `python3 lexell/cmd/eza_gate.py -j 8` (or `python3 lexell/tests/eza.py`) is the eza golden
 suite for `cmd/eza.lxl`, outside the gates (about 2.5 minutes; see
