@@ -14,6 +14,7 @@ import "time"
 import "task"
 import "cell"
 import "./lexdb_workers"
+import "./lexdb_agg_arena"
 import "./lexdb_worker_ops"
 import "./lexdb_query"
 import "strings"
@@ -6308,10 +6309,20 @@ fn aggBatches(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sc: &lexdb_plan
        !ag.set && len(ag.ags) == 1 && top.groupCap < 0 && len(ders) == 0 && canParAgg(&bconds, &ag.ags[0]) &&
        parAggWorthIt(t, &lazy, &bconds, &ag.ags[0]) && lexdb_workers.width(2) > 1 {
         var parCur = lexdb_access.newCursor()
-        let pr = try parAggBatches(st, txn, &rel, &src.scans[0], sc.part, mut &parCur, &bp, &lazy, &bconds,
+        var pr = 0
+        if arenaAggEligible(&ag.ags[0], top, &streamHb, streamOn) {
+            pr = try parAggArena(st, txn, &rel, &src.scans[0], sc.part, mut &parCur, &bp, &lazy, &bconds,
+                                 mut &ag.ags[0], mut &ag.rows, top, streamOn, &streamHb, streamRowLen,
+                                 give, mut &streamFirst, mut &streamAccs, bud,
+                                 mut &nRead, mut &nJoined, mut &nBatches, mut &streamed, mut &peakAdded)
+            if pr == 0 { parCur = lexdb_access.newCursor() }
+        }
+        if pr == 0 {
+            pr = try parAggBatches(st, txn, &rel, &src.scans[0], sc.part, mut &parCur, &bp, &lazy, &bconds,
                                    mut &ag.ags[0], mut &ag.rows, top, streamOn, &streamHb, streamRowLen,
                                    give, mut &streamFirst, mut &streamAccs, bud,
                                    mut &nRead, mut &nJoined, mut &nBatches, mut &streamed, mut &peakAdded)
+        }
         if pr == 2 { return Ok(None) }
         if pr == 4 {
             parDone = true
@@ -13176,7 +13187,7 @@ fn joinRowsWithAgg(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, top: &lexd
     if len(rt.bpRanges) > 0 { for r in rt.bpRanges { append(mut &bp.ranges, r) } }
     let after0 = join0After(&jr, sc, len(bp.kinds), pushCol)
     var parJoinDone = false
-    if len(parAg) == 1 && !exact && canParJoinAgg(&jr, &srcs[sc.level], &cn, &parAg[0]) && lexdb_workers.width(2) > 1 {
+    if false && len(parAg) == 1 && !exact && canParJoinAgg(&jr, &srcs[sc.level], &cn, &parAg[0]) && lexdb_workers.width(2) > 1 {
         var lazy0 = lazyOfAfter(&bp, t, &cn, pushCol, &after0)
         if rt.active { mergeRtIntoLazy(mut &lazy0, &rt) }
         let rel0 = lexdb_catalog.relOf(t)
@@ -14871,7 +14882,7 @@ fn aggJoin(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, top0: &lexdb_plan.
         var gaveWay = false
         let ks0 = collections.copyOf(&kinds)
         var parParts: []ParAggState = []
-        let tryParJoin = !ag.set && len(ag.ags) == 1 && ap.level < 0 && canPlanParJoin(top) && canParAgg(&[], &ag.ags[0]) && lexdb_workers.width(2) > 1
+        let tryParJoin = false && !ag.set && len(ag.ags) == 1 && ap.level < 0 && canPlanParJoin(top) && canParAgg(&[], &ag.ags[0]) && lexdb_workers.width(2) > 1
         var r: Result[Unit, DbErr] = Ok(Unit{})
         if tryParJoin {
             var parAgs = replace(mut &ag.ags, [])
@@ -18795,6 +18806,264 @@ fn aggRowLenOf(ag: &AggSt): int {
     if ag.keyCol1 >= 0 && ag.keyCol1 + 1 > rowLen { rowLen = ag.keyCol1 + 1 }
     if ag.elideComp { for c in ag.compCols { if c + 1 > rowLen { rowLen = c + 1 } } }
     return rowLen
+}
+
+fn arenaMetaOf(ag: &AggSt, top: &TopAgg, streamOn: bool): ParAggMeta {
+    let fastUrl = isFastUrlAgg(ag)
+    return ParAggMeta{
+        ns: len(ag.specs), nkeys: len(ag.keys), oneKey: ag.oneKey, twoInt: ag.twoInt, sorted: ag.sorted,
+        textCol: ag.textCol, fastUrlCol: if fastUrl { ag.reCol } else { -1 },
+        twoText: ag.twoText, twoTextC0: ag.twoTextC0, twoTextC1: ag.twoTextC1,
+        key0Typ: if len(ag.keys) > 0 { ag.keys[0].typ } else { 0 },
+        key1Typ: if len(ag.keys) > 1 { ag.keys[1].typ } else { 0 },
+        room: ag.room, maxHeld: ag.maxHeld, streamOn: streamOn,
+        havOn: top.havOn, havAgg: top.havAgg, havOp: top.havOp, padMask: ag.padMask
+    }
+}
+
+fn arenaTopOn(ag: &AggSt, top: &TopAgg, streamHb: &HavBound): bool {
+    return !streamHb.ok && top.on && top.aggIdx >= 0 && top.aggIdx < len(ag.specs) &&
+           (ag.specs[top.aggIdx].kind == BA_STAR || ag.specs[top.aggIdx].kind == BA_COUNT ||
+            (ag.specs[top.aggIdx].kind == BA_SUM && ag.specs[top.aggIdx].vcol < 0))
+}
+
+fn arenaAggEligible(ag: &AggSt, top: &TopAgg, streamHb: &HavBound, streamOn: bool): bool {
+    if streamOn || !arenaTopOn(ag, top, streamHb) { return false }
+    if top.topN <= 0 || top.topN > 16384 { return false }
+    let meta = arenaMetaOf(ag, top, streamOn)
+    let wa = workerAgg(ag, &meta, isFastUrlAgg(ag))
+    return lexdb_agg_arena.shapeSupported(&meta, &wa.specs, &wa.share, len(ag.fcols))
+}
+
+fn parAggArena(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, rel: &lexdb_access.Rel,
+               sc: &lexdb_access.Scan, scPart: bool, cur: mut &lexdb_access.Cursor, bp: &BPlan, lz: &Lazy,
+               bconds: &[]BNode, ag: mut &AggSt, totRows: mut &int, top: &TopAgg, streamOn: bool,
+               streamHb: &HavBound, streamRowLen: int,
+               give: &fn(mut &[]Val, int, mut &[]Acc): Result[Unit, DbErr],
+               streamFirst: mut &[]Val, streamAccs: mut &[]Acc, bud: mut &Budget,
+               nRead: mut &int, nJoined: mut &int, nBatches: mut &int, streamed: mut &int,
+               peakAdded: mut &int): Result[int, DbErr] {
+    let ww = lexdb_workers.width(31)
+    if ww < 2 { return Ok(0) }
+    let actors = ww + 1
+    var needPl: []bool = []
+    var maxPl = -1
+    buildNeedPlaces(bp, lz, mut &needPl, mut &maxPl)
+    let fastUrl = isFastUrlAgg(ag)
+    let meta = arenaMetaOf(ag, top, streamOn)
+    let nf = len(ag.fcols)
+    let wa = workerAgg(ag, &meta, fastUrl)
+    if !lexdb_agg_arena.shapeSupported(&meta, &wa.specs, &wa.share, nf) { return Ok(0) }
+    let allowDefer = !meta.sorted
+    let saved = cur.copy()
+    let chunk = try lexdb_access.collectParLeaves(st, txn, rel, sc, cur, bp, lz, &needPl, maxPl, PAR_AGG_MEGA, allowDefer)
+    if chunk.bail { return Ok(2) }
+    if chunk.fallback || !chunk.done { cur = saved; return Ok(0) }
+    let nl = len(chunk.leaves)
+    let nFb = len(chunk.fleafBatches)
+    let nApart = len(chunk.apartKeys)
+    if nl == 0 && nFb == 0 { cur = saved; return Ok(0) }
+    var estRows = nApart
+    for lv in chunk.leaves { estRows += lv.to - lv.from }
+    for fb in chunk.fleafBatches { estRows += fb.n }
+    if nl < PAR_MIN_LEAVES || estRows < PAR_MIN_ROWS { cur = saved; return Ok(0) }
+    let wantParts = actors
+    let nParts = min(max(1, max(nl / 8, nFb)), wantParts)
+    if nParts < 2 { cur = saved; return Ok(0) }
+    let spans = makeParSpans(nl, nParts)
+    let fspans = if nFb > 0 { makeParSpans(nFb, len(spans)) } else { [] }
+    let rw = lexdb_access.rowsFor(rel)
+    var jobs: []QJob = []
+    for pi in 0..len(spans) {
+        let scan = workerScan(&chunk, &spans[pi], bp, lz, &rw, bconds, &needPl, maxPl)
+        var fb: []Batch = []
+        if pi < len(fspans) {
+            for i in fspans[pi].lo..fspans[pi].hi { append(mut &fb, chunk.fleafBatches[i].clone()) }
+        }
+        append(mut &jobs, QJob.QueryArena(Work.Aggregate(scan, wa.clone(), fb, streamHb.clone(), allowDefer)))
+    }
+    var mainJob = pop(mut &jobs)
+    let mainAt = len(spans) - 1
+    let msp = &spans[mainAt]
+    let mstart = if msp.hi > msp.lo { chunk.leaves[msp.lo].off } else { 0 }
+    let mend = if msp.hi > msp.lo { chunk.leaves[msp.hi - 1].off + chunk.leaves[msp.hi - 1].slen } else { 0 }
+    var slabs: []cell.ArenaStr = []
+    for i in 0..len(jobs) {
+        let sp = &spans[len(jobs) - 1 - i]
+        let start = if sp.hi > sp.lo { chunk.leaves[sp.lo].off } else { 0 }
+        let end = if sp.hi > sp.lo { chunk.leaves[sp.hi - 1].off + chunk.leaves[sp.hi - 1].slen } else { 0 }
+        match cell.arenaStr(&chunk.slab[start..end]) {
+            Ok(s) { append(mut &slabs, s) }
+            Err(x) { return Err(e(lexdb_base.S_INTERNAL, &x.toStr())) }
+        }
+    }
+    let pending = try lexdb_workers.startSpans(jobs, slabs)
+    let mw = match mainJob {
+        QJob.QueryArena(w) { w }
+        else { return Err(e(lexdb_base.S_INTERNAL, "arena scan job kind")) }
+    }
+    let mout = lexdb_query.execute(&mw, &chunk.slab[mstart..mend])
+    var localBuf = match mout {
+        QOut.State(st0) {
+            match lexdb_agg_arena.packWork(&mw, &st0) {
+                Ok(b) { b }
+                Err(x) { return Err(x) }
+            }
+        }
+        else { return Err(batErr()) }
+    }
+    var done = try lexdb_workers.finishArena(pending)
+    var bufs: []cell.ArenaBuf = []
+    var stats: []lexdb_agg_arena.AggStats = []
+    var reps = replace(mut &done.replies, [])
+    for i in 0..len(reps) {
+        match replace(mut &reps[i], QReply.Count(0)) {
+            QReply.Agg(s) { append(mut &stats, s) }
+            else { return Err(batErr()) }
+        }
+    }
+    var dbufs = replace(mut &done.bufs, [])
+    while len(dbufs) > 0 { append(mut &bufs, pop(mut &dbufs)) }
+    append(mut &bufs, localBuf)
+    // apart rows
+    if nApart > 0 {
+        var apartSt = lexdb_query.newParAggState(meta.ns)
+        var b2 = lexdb_rows.newBatch(bp, lexdb_rows.BROWS)
+        let useLazy = lz.on && len(lz.br.usedP) > 0
+        var pos = 0
+        while pos < nApart {
+            let take = min(nApart - pos, lexdb_rows.BROWS)
+            b2.n = take
+            var needFull: []int = []
+            var ch: []int = withCapacity(take)
+            for q in 0..take {
+                let ak = &chunk.apartKeys[pos + q]
+                let av = &chunk.apartVals[pos + q]
+                if useLazy {
+                    let code = try lexdb_rows.decodeRow(av, q, mut &b2, &lz.bf, &rw)
+                    if code == 1 { return Ok(2) }
+                    if code == 2 {
+                        if !(try lexdb_access.bRowOf(st, txn, rel, ak, av, q, mut &b2, bp)) { return Ok(2) }
+                        append(mut &ch, q)
+                    } else {
+                        append(mut &ch, q)
+                        append(mut &needFull, q)
+                    }
+                } else {
+                    let code = try lexdb_rows.decodeRow(av, q, mut &b2, bp, &rw)
+                    if code == 1 { return Ok(2) }
+                    if code == 2 && !(try lexdb_access.bRowOf(st, txn, rel, ak, av, q, mut &b2, bp)) { return Ok(2) }
+                    append(mut &ch, q)
+                }
+            }
+            for ci in 0..len(bconds) {
+                if len(ch) == 0 { break }
+                let keep = try bTrue(&bconds[ci], &b2, &ch)
+                var nx: []int = withCapacity(len(keep))
+                for j in keep { append(mut &nx, ch[j]) }
+                ch = nx
+            }
+            if useLazy && len(ch) > 0 && len(needFull) > 0 {
+                var nfAt = 0
+                for r in ch {
+                    while nfAt < len(needFull) && needFull[nfAt] < r { nfAt += 1 }
+                    if nfAt < len(needFull) && needFull[nfAt] == r {
+                        let ak = &chunk.apartKeys[pos + r]
+                        let av = &chunk.apartVals[pos + r]
+                        let code = try lexdb_rows.decodeRow(av, r, mut &b2, &lz.br, &rw)
+                        if code == 1 { return Ok(2) }
+                        if code == 2 && !(try lexdb_access.bRowOf(st, txn, rel, ak, av, r, mut &b2, bp)) { return Ok(2) }
+                    }
+                }
+            }
+            apartSt.nRead += take
+            apartSt.nBatches += 1
+            if len(ch) > 0 {
+                apartSt.nJoined += len(ch)
+                if !(try lexdb_query.parAggEat(mut &apartSt, &meta, &wa.keys, &wa.specs, &wa.share, &wa.kinds, &wa.fcols, streamHb, &b2, &ch)) {
+                    return Ok(2)
+                }
+            }
+            lexdb_query.resetBatchInPlace(mut &b2, bp)
+            pos += take
+        }
+        append(mut &stats, lexdb_agg_arena.statsOf(&apartSt))
+        if apartSt.ngroups > 0 {
+            match lexdb_agg_arena.packState(&apartSt, &meta, &wa.specs, &wa.share, nf) {
+                Ok(b) { append(mut &bufs, b) }
+                Err(x) { return Err(x) }
+            }
+        }
+    }
+    var chunkRead = 0
+    var totalGroups = 0
+    for s in stats {
+        chunkRead += s.nRead
+        totalGroups += s.ngroups
+        nRead += s.nRead
+        nJoined += s.nJoined
+        totRows += s.nJoined
+        if s.kernRuns > 0 { lexdb_leafk.noteRun() }
+    }
+    try bud.tickN(chunkRead)
+    if chunkRead > 0 { nBatches += (chunkRead + lexdb_rows.BROWS - 1) / lexdb_rows.BROWS }
+    if totalGroups == 0 {
+        return Ok(4)
+    }
+    var refs: []cell.ArenaRef = []
+    for i in 0..len(bufs) { append(mut &refs, bufs[i].share()) }
+    let topOn = arenaTopOn(ag, top, streamHb)
+    let topAggIdx = top.aggIdx
+    let topN = top.topN
+    let topDesc = top.desc
+    let topOneOrd = top.oneOrd
+    var mp = 1
+    while mp * 2 <= actors { mp = mp * 2 }
+    if mp < 2 { return Ok(0) }
+    let estPerPart = totalGroups / mp
+    var mjobs: []QJob = []
+    for p in 0..mp {
+        append(mut &mjobs, QJob.MergeArena(lexdb_agg_arena.MergeArena{
+            refs: refs.clone(), meta: meta, specs: wa.specs.clone(), share: wa.share.clone(), nf: nf,
+            estimate: estPerPart, nparts: mp, part: p, top: topOn, idx: topAggIdx, n: topN,
+            desc: topDesc, one: topOneOrd
+        }))
+    }
+    var mainM = pop(mut &mjobs)
+    let pendingM = try lexdb_workers.start(mjobs)
+    let mainPart = match mainM {
+        QJob.MergeArena(m) { try lexdb_agg_arena.mergePartArena(&m) }
+        else { return Err(batErr()) }
+    }
+    var mreps = try lexdb_workers.finish(pendingM)
+    var parts: []ParAggState = []
+    for i in 0..len(mreps) {
+        match replace(mut &mreps[i], QReply.Count(0)) {
+            QReply.Query(out) {
+                match out {
+                    QOut.State(s) { append(mut &parts, s) }
+                    else { return Err(batErr()) }
+                }
+            }
+            else { return Err(batErr()) }
+        }
+    }
+    append(mut &parts, mainPart)
+    var totalAdded = 0
+    var totalDistinct = 0
+    for p in 0..len(parts) {
+        if parts[p].err.isSome() { return Err(parts[p].err.clone().unwrap()) }
+        totalAdded += parts[p].added
+        totalDistinct += parts[p].ngroups
+    }
+    if totalAdded > peakAdded { peakAdded = totalAdded }
+    if ag.room >= 0 && totalAdded > ag.room { return Err(memErr(ag.maxHeld)) }
+    let emitRowLen = aggRowLenOf(ag)
+    for p in 0..len(parts) {
+        try emitParPartition(ag, mut &parts[p], top, streamHb, emitRowLen, give)
+    }
+    streamed += totalDistinct
+    return Ok(4)
 }
 
 // Returns: 1 = completed in parallel (caller runs finishTop); 4 = completed & already emitted via give;

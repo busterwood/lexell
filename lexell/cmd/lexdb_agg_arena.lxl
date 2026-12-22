@@ -1,0 +1,396 @@
+// Arena-backed partial aggregate state for high-cardinality Engine B GROUP BY.
+// Workers pack keys and accumulator columns into one Exchange Arena buffer and
+// return the handle; main and merge workers view the immutable bytes directly
+// through cell.ArenaRef, avoiding deep-send copies of the whole state.
+import "cell"
+import "./lexdb_base"
+import "./lexdb_ht"
+import "./lexdb_query"
+
+type BSpec = lexdb_query.BSpec
+type ParAggMeta = lexdb_query.ParAggMeta
+type ParAggState = lexdb_query.ParAggState
+type DbErr = lexdb_base.DbErr
+
+pub type AggStats = value record {
+    pub ngroups: int
+    pub nRead: int
+    pub nJoined: int
+    pub nBatches: int
+    pub kernRuns: int
+    pub pushed: int
+    pub cut: int
+    pub added: int
+}
+
+pub type MergeArena = record {
+    pub refs: []cell.ArenaRef
+    pub meta: ParAggMeta
+    pub specs: []BSpec
+    pub share: []int
+    pub nf: int
+    pub estimate: int
+    pub nparts: int
+    pub part: int
+    pub top: bool
+    pub idx: int
+    pub n: int
+    pub desc: bool
+    pub one: bool
+}
+
+type Layout = value record {
+    n: int
+    ns: int
+    keyKind: int
+    keyBytes: int
+    k0Off: int
+    k1Off: int
+    nuOff: int
+    koffOff: int
+    klenOff: int
+    khashOff: int
+    khash2Off: int
+    kbytesOff: int
+    anOff: []int
+    adecOff: []int
+    total: int
+}
+
+const KK_TWO_INT: int = 1
+const KK_TEXT_HT: int = 2
+const KK_KEY_HT: int = 3
+
+fn align16(n: int): int { return (n + 15) & -16 }
+
+fn keyKindOf(meta: &ParAggMeta): int {
+    if meta.sorted || meta.oneKey { return 0 }
+    if meta.twoInt { return KK_TWO_INT }
+    if meta.textCol >= 0 || meta.fastUrlCol >= 0 { return KK_TEXT_HT }
+    return KK_KEY_HT
+}
+
+pub fn shapeSupported(meta: &ParAggMeta, specs: &[]BSpec, share: &[]int, nf: int): bool {
+    if nf != 0 { return false }
+    if keyKindOf(meta) == 0 { return false }
+    if len(share) != len(specs) { return false }
+    for i in 0..len(specs) {
+        if share[i] >= 0 { return false }
+        let kd = specs[i].kind
+        if !(kd == lexdb_query.BA_STAR || kd == lexdb_query.BA_COUNT || kd == lexdb_query.BA_SUM || kd == lexdb_query.BA_AVG) {
+            return false
+        }
+        if specs[i].vcol >= 0 { return false }
+    }
+    return true
+}
+
+pub fn supported(meta: &ParAggMeta, specs: &[]BSpec, share: &[]int, nf: int, st: &ParAggState): bool {
+    if !shapeSupported(meta, specs, share, nf) { return false }
+    if st.nullGroup >= 0 || st.bail || st.err.isSome() { return false }
+    return true
+}
+
+fn layoutFor(meta: &ParAggMeta, specs: &[]BSpec, n: int, keyBytes: int): Layout {
+    let kk = keyKindOf(meta)
+    var off = 32
+    var k0 = 0
+    var k1 = 0
+    var nu = 0
+    var koff = 0
+    var klen = 0
+    var khash = 0
+    var khash2 = 0
+    var kbytes = 0
+    if kk == KK_TWO_INT {
+        k0 = off; off += 8 * n
+        k1 = off; off += 8 * n
+        nu = off; off += 8 * n
+    } else {
+        koff = off; off += 8 * n
+        klen = off; off += 8 * n
+        khash = off; off += 8 * n
+        khash2 = off; off += 8 * n
+        off = align16(off)
+        kbytes = off; off += keyBytes
+        off = align16(off)
+    }
+    var an: []int = []
+    var adec: []int = []
+    for i in 0..len(specs) {
+        append(mut &an, off)
+        off += 8 * n
+        let kd = specs[i].kind
+        if kd == lexdb_query.BA_SUM || kd == lexdb_query.BA_AVG {
+            off = align16(off)
+            append(mut &adec, off)
+            off += 16 * n
+        } else {
+            append(mut &adec, -1)
+        }
+    }
+    return Layout{n: n, ns: len(specs), keyKind: kk, keyBytes: keyBytes, k0Off: k0, k1Off: k1, nuOff: nu,
+                  koffOff: koff, klenOff: klen, khashOff: khash, khash2Off: khash2, kbytesOff: kbytes, anOff: an, adecOff: adec, total: align16(off)}
+}
+
+fn putHeaderAndKeyInts(b: mut &cell.ArenaBuf, st: &ParAggState, l: &Layout) {
+    let ins = b.intsMut()
+    ins[0] = l.n
+    ins[1] = l.keyKind
+    ins[2] = l.ns
+    ins[3] = l.keyBytes
+    let n = l.n
+    if l.keyKind == KK_TWO_INT {
+        let o0 = l.k0Off / 8
+        let o1 = l.k1Off / 8
+        let on = l.nuOff / 8
+        for g in 0..n {
+            ins[o0 + g] = st.twoHt.key0At(g)
+            ins[o1 + g] = st.twoHt.key1At(g)
+            ins[on + g] = int(st.twoHt.nuAt(g))
+        }
+    } else {
+        let ht = if l.keyKind == KK_TEXT_HT { &st.textHt } else { &st.keyHt }
+        let oo = l.koffOff / 8
+        let ol = l.klenOff / 8
+        let oh = l.khashOff / 8
+        let oh2 = l.khash2Off / 8
+        if ht.twoLevel {
+            var base = 0
+            for bi in 0..lexdb_ht.NBUCKETS {
+                let bn = ht.bktLen(bi)
+                for i in 0..bn {
+                    let g = ht.bktGid(bi, i)
+                    let h = ht.bktHash(bi, i)
+                    ins[oo + g] = base + ht.bktOff(bi, i)
+                    ins[ol + g] = len(ht.bktSlice(bi, i))
+                    ins[oh + g] = int(h & u64(4294967295))
+                    ins[oh2 + g] = int((h >> 32) & u64(4294967295))
+                }
+                base += len(ht.bktArena(bi))
+            }
+        } else {
+            let bn = ht.l1Count()
+            for i in 0..bn {
+                let g = ht.l1Gid(i)
+                let h = ht.l1Hash(i)
+                ins[oo + g] = ht.l1Off(i)
+                ins[ol + g] = len(ht.l1Slice(i))
+                ins[oh + g] = int(h & u64(4294967295))
+                ins[oh2 + g] = int((h >> 32) & u64(4294967295))
+            }
+        }
+    }
+}
+
+fn putKeyBytes(b: mut &cell.ArenaBuf, st: &ParAggState, l: &Layout) {
+    if l.keyKind == KK_TWO_INT { return }
+    let ht = if l.keyKind == KK_TEXT_HT { &st.textHt } else { &st.keyHt }
+    var at = l.kbytesOff
+    if ht.twoLevel {
+        for bi in 0..lexdb_ht.NBUCKETS {
+            let a = ht.bktArena(bi)
+            if len(a) > 0 { b.copyAt(at, strBytes(a)) }
+            at += len(a)
+        }
+    } else {
+        let a = ht.l1Arena()
+        if len(a) > 0 { b.copyAt(at, strBytes(a)) }
+    }
+}
+
+fn putAnArrays(b: mut &cell.ArenaBuf, st: &ParAggState, l: &Layout) {
+    let ins = b.intsMut()
+    let n = l.n
+    for si in 0..l.ns {
+        let y = &st.an[si]
+        let o = l.anOff[si] / 8
+        for g in 0..n { ins[o + g] = y[g] }
+    }
+}
+
+fn putAdecArrays(b: mut &cell.ArenaBuf, st: &ParAggState, l: &Layout) {
+    let ai = b.i128sMut()
+    let n = l.n
+    for si in 0..l.ns {
+        if l.adecOff[si] < 0 { continue }
+        let y = &st.adec[si]
+        let o = l.adecOff[si] / 16
+        for g in 0..n { ai[o + g] = y[g] }
+    }
+}
+
+pub fn statsOf(st: &ParAggState): AggStats {
+    return AggStats{ngroups: st.ngroups, nRead: st.nRead, nJoined: st.nJoined, nBatches: st.nBatches,
+                    kernRuns: st.kernRuns, pushed: st.pushed, cut: st.cut, added: st.added}
+}
+
+pub fn packState(st: &ParAggState, meta: &ParAggMeta, specs: &[]BSpec, share: &[]int, nf: int): Result[cell.ArenaBuf, DbErr] {
+    if !supported(meta, specs, share, nf, st) {
+        return Err(lexdb_base.err(lexdb_base.S_INTERNAL, "aggregate state is not arena-packable"))
+    }
+    let kk = keyKindOf(meta)
+    var keyBytes = 0
+    if kk != KK_TWO_INT {
+        let ht = if kk == KK_TEXT_HT { &st.textHt } else { &st.keyHt }
+        if ht.twoLevel {
+            for bi in 0..lexdb_ht.NBUCKETS { keyBytes += len(ht.bktArena(bi)) }
+        } else { keyBytes = len(ht.l1Arena()) }
+    }
+    let l = layoutFor(meta, specs, st.ngroups, keyBytes)
+    var b = match cell.arenaBuf(l.total) {
+        Ok(x) { x }
+        Err(_) { return Err(lexdb_base.err(lexdb_base.S_INTERNAL, "arena aggregate allocation failed")) }
+    }
+    putHeaderAndKeyInts(mut &b, st, &l)
+    putKeyBytes(mut &b, st, &l)
+    putAnArrays(mut &b, st, &l)
+    putAdecArrays(mut &b, st, &l)
+    return Ok(b)
+}
+
+pub fn packWork(w: &lexdb_query.Work, st: &ParAggState): Result[cell.ArenaBuf, DbErr] {
+    if st.err.isSome() { return Err(st.err.clone().unwrap()) }
+    if st.bail { return Err(lexdb_base.err(lexdb_base.S_INTERNAL, "arena worker bailed")) }
+    match w {
+        lexdb_query.Work.Aggregate(_, a, _, _, _) {
+            return packState(st, &a.meta, &a.specs, &a.share, len(a.fcols))
+        }
+        else { return Err(lexdb_base.err(lexdb_base.S_INTERNAL, "arena pack needs an aggregate job")) }
+    }
+}
+
+fn copyAccToNew(out: mut &ParAggState, dg: int, ins: &[int], ai: &[i128], l: &Layout, g: int, isNew: bool, specs: &[]BSpec) {
+    for si in 0..l.ns {
+        let v = ins[l.anOff[si] / 8 + g]
+        if isNew { out.an[si][dg] = v } else { out.an[si][dg] += v }
+        if l.adecOff[si] >= 0 {
+            let d = ai[l.adecOff[si] / 16 + g]
+            if isNew { out.adec[si][dg] = d } else { out.adec[si][dg] += d }
+        }
+    }
+}
+
+fn pruneTop(out: &ParAggState, specs: &[]BSpec, keyKind: int): ParAggState {
+    let n = len(out.topKeep)
+    var small = lexdb_query.newParAggState(len(specs))
+    for si in 0..len(specs) {
+        small.an[si] = withCapacity(n)
+        if specs[si].kind == lexdb_query.BA_SUM || specs[si].kind == lexdb_query.BA_AVG {
+            small.adec[si] = withCapacity(n)
+        }
+    }
+    for k in 0..n {
+        let g = out.topKeep[k]
+        let dg = small.ngroups
+        if keyKind == KK_TWO_INT {
+            let k0 = out.twoHt.key0At(g)
+            let k1 = out.twoHt.key1At(g)
+            let nu = out.twoHt.nuAt(g)
+            small.twoHt.put(k0, k1, nu, dg)
+        } else if keyKind == KK_TEXT_HT {
+            small.textHt.putHash(out.textHt.keySliceAt(g), out.textHt.hashAt(g), dg)
+        } else {
+            small.keyHt.putHash(out.keyHt.keySliceAt(g), out.keyHt.hashAt(g), dg)
+        }
+        for si in 0..len(specs) {
+            append(mut &small.an[si], out.an[si][g])
+            if specs[si].kind == lexdb_query.BA_SUM || specs[si].kind == lexdb_query.BA_AVG {
+                append(mut &small.adec[si], out.adec[si][g])
+            }
+        }
+        append(mut &small.topKeep, dg)
+        small.ngroups += 1
+    }
+    return small
+}
+
+pub fn mergePartArena(m: &MergeArena): Result[ParAggState, DbErr] {
+    var out = lexdb_query.newParAggState(len(m.specs))
+    let ns = len(m.specs)
+    if m.estimate > 1024 {
+        for si in 0..ns {
+            let kd = m.specs[si].kind
+            out.an[si] = withCapacity(m.estimate)
+            if kd == lexdb_query.BA_SUM || kd == lexdb_query.BA_AVG {
+                out.adec[si] = withCapacity(m.estimate)
+            }
+        }
+        if m.estimate >= lexdb_ht.TWO_LEVEL_THRESH {
+            let kk0 = keyKindOf(&m.meta)
+            if kk0 == KK_TWO_INT { out.twoHt.prePromote(m.estimate) }
+            else if kk0 == KK_TEXT_HT { out.textHt.prePromote(m.estimate) }
+            else { out.keyHt.prePromote(m.estimate) }
+        }
+    }
+    let mask = u64(m.nparts - 1)
+    for ri in 0..len(m.refs) {
+        let r = &m.refs[ri]
+        let ins = r.ints()
+        let ai = r.i128s()
+        let n = ins[0]
+        let kk = ins[1]
+        let l = layoutFor(&m.meta, &m.specs, n, ins[3])
+        if kk == KK_TWO_INT {
+            let o0 = l.k0Off / 8
+            let o1 = l.k1Off / 8
+            let on = l.nuOff / 8
+            for g in 0..n {
+                let k0 = ins[o0 + g]
+                let k1 = ins[o1 + g]
+                let nu = byte(ins[on + g])
+                let h = lexdb_ht.hashTwoInt(k0, k1, nu)
+                if int((h >> 56) & mask) != m.part { continue }
+                let nextG = out.ngroups
+                let dg = out.twoHt.getOrPut(k0, k1, nu, nextG)
+                let isNew = dg == nextG
+                if isNew {
+                    out.ngroups += 1
+                    lexdb_query.parNewGroup(mut &out, &m.specs)
+                }
+                copyAccToNew(mut &out, dg, ins, ai, &l, g, isNew, &m.specs)
+            }
+        } else {
+            let oo = l.koffOff / 8
+            let ol = l.klenOff / 8
+            let oh = l.khashOff / 8
+            let oh2 = l.khash2Off / 8
+            let kb = l.kbytesOff
+            let keyAll = r.str()
+            for g in 0..n {
+                let kh = u64(ins[oh + g]) | (u64(ins[oh2 + g]) << 32)
+                if int((kh >> 56) & mask) != m.part { continue }
+                let off = kb + ins[oo + g]
+                let ks = &keyAll[off..off + ins[ol + g]]
+                let nextG = out.ngroups
+                let dg = if kk == KK_TEXT_HT { out.textHt.getOrPutHash(ks, kh, nextG) }
+                         else { out.keyHt.getOrPutHash(ks, kh, nextG) }
+                let isNew = dg == nextG
+                if isNew {
+                    out.ngroups += 1
+                    lexdb_query.parNewGroup(mut &out, &m.specs)
+                }
+                copyAccToNew(mut &out, dg, ins, ai, &l, g, isNew, &m.specs)
+            }
+        }
+    }
+    if m.top && out.ngroups > 2048 && m.idx >= 0 && m.idx < ns {
+        let tkd = m.specs[m.idx].kind
+        if tkd == lexdb_query.BA_STAR || tkd == lexdb_query.BA_COUNT {
+            out.topKeep = lexdb_ht.selectTopIntGroups(&out.an[m.idx], out.ngroups, m.n, m.desc, m.one)
+        } else if tkd == lexdb_query.BA_SUM {
+            out.topKeep = lexdb_ht.selectTopDecGroups(&out.adec[m.idx], &out.an[m.idx], out.ngroups, m.n, m.desc, m.one)
+        }
+    }
+    if len(out.topKeep) > 0 && len(out.topKeep) < out.ngroups {
+        let kk = insKindOfFirst(m)
+        return Ok(pruneTop(&out, &m.specs, kk))
+    }
+    return Ok(out)
+}
+
+fn insKindOfFirst(m: &MergeArena): int {
+    if len(m.refs) == 0 { return KK_TWO_INT }
+    let ins = m.refs[0].ints()
+    return ins[1]
+}

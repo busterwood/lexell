@@ -1288,7 +1288,7 @@ accepted.
   writes the adopted handle into the receiver's 8-byte stack slot without a
   `Pkg[T]` heap box; only endpoint messages retain the boxed protocol. This
   prototype has one live mmap per block and no slab cache; freed mappings are
-  kept in a bounded reuse cache, and there is no explicit FFI pinning. Compiler
+  kept in a bounded reuse cache, and there is no explicit FFI pinning. A plain `ArenaRef` from `ArenaBuf.share()` is a copyable read-only view valid while the owner keeps the buffer alive. Compiler
   checks admit the canonical handles at the top-level channel element,
   Rx/Tx/Ports element positions, and the `U` of an endpoint message's
   `cell.Tx[U]` field; nested arena handles inside tier-C deep values remain

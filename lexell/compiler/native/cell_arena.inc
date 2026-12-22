@@ -297,8 +297,8 @@ lxl_slice lxllib_arena_view(int64_t h, int64_t elem) {
     if (owner >= RT_RING_MAX_CELLS) return out;
     rt_ring_lock();
     rt_arena_slot* s = rt_arena_slot_locked((uint64_t)h);
-    if (s && s->owner == owner && (s->kind == RT_ARENA_KIND_BUF || s->kind == RT_ARENA_KIND_ARR) &&
-            (s->kind != RT_ARENA_KIND_BUF || elem == 1) &&
+    if (s && (s->owner == owner || (s->owner != RT_ARENA_TRANSIT && s->owner < RT_RING_MAX_CELLS)) &&
+            (s->kind == RT_ARENA_KIND_BUF || s->kind == RT_ARENA_KIND_ARR) &&
             ((uint64_t)s->len % (uint64_t)elem) == 0) {
         out.data = s->p;
         out.len = (int64_t)(s->len / (uint64_t)elem);
@@ -322,14 +322,17 @@ lxl_str lxllib_arena_str_view(int64_t h) {
     if (owner >= RT_RING_MAX_CELLS) return out;
     rt_ring_lock();
     rt_arena_slot* s = rt_arena_slot_locked((uint64_t)h);
-    if (s && s->owner == owner && s->kind == RT_ARENA_KIND_STR && s->len >= 1) {
+    if (s && (s->owner == owner || (s->owner != RT_ARENA_TRANSIT && s->owner < RT_RING_MAX_CELLS)) &&
+            (s->kind == RT_ARENA_KIND_STR || s->kind == RT_ARENA_KIND_BUF) &&
+            (s->kind != RT_ARENA_KIND_STR || s->len >= 1)) {
         out.p = (char*)s->p;
-        out.len = (uint32_t)(s->len - 1);
+        out.len = (uint32_t)(s->kind == RT_ARENA_KIND_STR ? s->len - 1 : s->len);
         out.cap = 1;
     }
     rt_ring_unlock();
     return out;
 }
+
 
 /* Allocate a kind-4 ArenaArray slot holding count * elem bytes copied from xs.
    The count * elem overflow, table-full, mapping and copy faults are handled
