@@ -18334,16 +18334,21 @@ fn workerAgg(ag: &AggSt, meta: &ParAggMeta, fastUrl: bool): lexdb_query.Agg {
                            kinds: ag.kinds.clone(), fcols: ag.fcols.clone()}
 }
 
-fn workerScan(chunk: &lexdb_access.ParChunk, sp: &ParSpan, bp: &BPlan, lz: &Lazy, rw: &lexdb_rows.Rows,
-              conds: &[]BNode, need: &[]bool, maxPl: int): lexdb_query.Scan {
+fn workerScanBase(chunk: &lexdb_access.ParChunk, sp: &ParSpan, bp: &BPlan, lz: &Lazy, rw: &lexdb_rows.Rows,
+                  conds: &[]BNode, need: &[]bool, maxPl: int, baseOff: int): lexdb_query.Scan {
     var leaves: []lexdb_query.ParLeaf = withCapacity(sp.hi - sp.lo)
     for i in sp.lo..sp.hi {
         let l = &chunk.leaves[i]
-        append(mut &leaves, lexdb_query.ParLeaf{off: l.off - chunk.leaves[sp.lo].off, slen: l.slen, n: l.n,
+        append(mut &leaves, lexdb_query.ParLeaf{off: l.off - baseOff, slen: l.slen, n: l.n,
                                                 from: l.from, to: l.to, kind: l.kind})
     }
     return lexdb_query.Scan{leaves: leaves, bp: bp.clone(), lazy: workerLazy(lz), layouts: rw.lays.clone(),
                             conds: workerNodes(conds), need: need.clone(), maxPl: maxPl}
+}
+
+fn workerScan(chunk: &lexdb_access.ParChunk, sp: &ParSpan, bp: &BPlan, lz: &Lazy, rw: &lexdb_rows.Rows,
+              conds: &[]BNode, need: &[]bool, maxPl: int): lexdb_query.Scan {
+    return workerScanBase(chunk, sp, bp, lz, rw, conds, need, maxPl, chunk.leaves[sp.lo].off)
 }
 
 // One copy per leaf from the collected slab into key 0, then a move and
@@ -18873,31 +18878,35 @@ fn parAggArena(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, rel: &lexdb_ac
     let spans = makeParSpans(nl, nParts)
     let fspans = if nFb > 0 { makeParSpans(nFb, len(spans)) } else { [] }
     let rw = lexdb_access.rowsFor(rel)
-    var jobs: []QJob = []
-    for pi in 0..len(spans) {
-        let scan = workerScan(&chunk, &spans[pi], bp, lz, &rw, bconds, &needPl, maxPl)
-        var fb: []Batch = []
-        if pi < len(fspans) {
-            for i in fspans[pi].lo..fspans[pi].hi { append(mut &fb, chunk.fleafBatches[i].clone()) }
-        }
-        append(mut &jobs, QJob.QueryArena(Work.Aggregate(scan, wa.clone(), fb, streamHb.clone(), allowDefer)))
-    }
-    var mainJob = pop(mut &jobs)
     let mainAt = len(spans) - 1
     let msp = &spans[mainAt]
     let mstart = if msp.hi > msp.lo { chunk.leaves[msp.lo].off } else { 0 }
     let mend = if msp.hi > msp.lo { chunk.leaves[msp.hi - 1].off + chunk.leaves[msp.hi - 1].slen } else { 0 }
-    var slabs: []cell.ArenaStr = []
-    for i in 0..len(jobs) {
-        let sp = &spans[len(jobs) - 1 - i]
-        let start = if sp.hi > sp.lo { chunk.leaves[sp.lo].off } else { 0 }
-        let end = if sp.hi > sp.lo { chunk.leaves[sp.hi - 1].off + chunk.leaves[sp.hi - 1].slen } else { 0 }
-        match cell.arenaStr(&chunk.slab[start..end]) {
-            Ok(s) { append(mut &slabs, s) }
-            Err(x) { return Err(e(lexdb_base.S_INTERNAL, &x.toStr())) }
-        }
+    let wlo = msp.lo
+    let wend = if wlo > 0 && wlo <= len(chunk.leaves) {
+        chunk.leaves[wlo - 1].off + chunk.leaves[wlo - 1].slen
+    } else { 0 }
+    var sharedSlab = match cell.arenaBuf(wend) {
+        Ok(x) { x }
+        Err(x) { return Err(e(lexdb_base.S_INTERNAL, &x.toStr())) }
     }
-    let pending = try lexdb_workers.startSpans(jobs, slabs)
+    if wend > 0 { sharedSlab.copyAt(0, strBytes(&chunk.slab[0..wend])) }
+    let slabRef = sharedSlab.share()
+    var jobs: []QJob = []
+    for pi in 0..len(spans) {
+        let isMain = pi == mainAt
+        let baseOff = if isMain { mstart } else { 0 }
+        let scan = workerScanBase(&chunk, &spans[pi], bp, lz, &rw, bconds, &needPl, maxPl, baseOff)
+        var fb: []Batch = []
+        if pi < len(fspans) {
+            for i in fspans[pi].lo..fspans[pi].hi { append(mut &fb, chunk.fleafBatches[i].clone()) }
+        }
+        let w = Work.Aggregate(scan, wa.clone(), fb, streamHb.clone(), allowDefer)
+        if isMain { append(mut &jobs, QJob.QueryArena(w)) }
+        else { append(mut &jobs, QJob.QueryArenaRef(w, slabRef)) }
+    }
+    var mainJob = pop(mut &jobs)
+    let pending = try lexdb_workers.start(jobs)
     let mw = match mainJob {
         QJob.QueryArena(w) { w }
         else { return Err(e(lexdb_base.S_INTERNAL, "arena scan job kind")) }
@@ -18913,6 +18922,8 @@ fn parAggArena(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, rel: &lexdb_ac
         else { return Err(batErr()) }
     }
     var done = try lexdb_workers.finishArena(pending)
+    let keepSlab = sharedSlab.size()
+    if keepSlab < 0 { return Err(batErr()) }
     var bufs: []cell.ArenaBuf = []
     var stats: []lexdb_agg_arena.AggStats = []
     var reps = replace(mut &done.replies, [])
