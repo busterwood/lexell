@@ -121,6 +121,23 @@ walked.
 - Library suite: 519 passed, 0 failed, 2 skipped, 37 live not run; JS cell
   smoke tests pass. `percell` probe tests pass in normal and `--cells` builds.
 
+## Fixes found in live cell use
+
+- **Background trim never resumed JS.** `WebRuntime.trimForBackground()` sets
+  `backgroundFrozen` (pausing timers/rAF); the restore path
+  (`PageSession.restoreFromBackground` -> `recomputeStylesAndLayout`) recomputed
+  styles/layout but never cleared the flag, so a tab clicked back after the 30 s
+  `[Z]` trim stayed frozen. `WebRuntime.resumeFromBackground()` now clears the
+  flag (and marks style/layout dirty); `recomputeStylesAndLayout` calls it when
+  `wasTrimmedForBg` was set, covering both cell and in-process paths.
+- **Blank canvas after wake/restore with a saved scroll offset.** A reloaded
+  page can be shorter than the offset saved before sleeping; `paintViewport`
+  painted at that offset, culled every box and emitted an empty page canvas.
+  `paintViewport` now clamps the live scroll offset and scroll row to
+  `max(0, contentHeight - viewportH)` for culling and painting, so a wake never
+  paints an empty viewport (host/worker scroll sync then settles on the clamped
+  row).
+
 ## Limits and next steps
 
 - **32 Cell slots** total (Cell 0 + broker + at most 30 origin renderer Cells).
