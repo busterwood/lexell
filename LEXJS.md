@@ -9,7 +9,7 @@ LexJS (v3) is built from first principles around modern Linux `x86-64-v3` hardwa
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexjs-size-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexjs-size-light.svg">
-  <img alt="LexJS v3 codebase size vs QuickJS and V8, plus Octane 2.0 score and score per 1K LOC" src="lexell/docs/charts/lexjs-size-light.svg">
+  <img alt="LexJS v3 codebase size vs QuickJS and V8, plus Octane 2.0 score and SunSpider 1.0.2 total time" src="lexell/docs/charts/lexjs-size-light.svg">
 </picture>
 
 ## What makes it different

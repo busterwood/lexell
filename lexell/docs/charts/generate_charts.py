@@ -1311,7 +1311,7 @@ def make_lexjs_size_chart(theme_name: str) -> str:
     ))
 
     # Bottom-left panel: Octane 2.0 score
-    # Bottom-right panel: Octane 2.0 score per 1K LOC (codebase efficiency)
+    # Bottom-right panel: SunSpider 1.0.2 total time (lower is better)
     def draw_mini_panel(mx, my, mw, mh, title, rows, max_v, sub_note):
         parts.append(f'  <rect x="{mx}" y="{my}" width="{mw}" height="{mh}" rx="8" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
         parts.append(text_el(mx + 14, my + 22, title, size=12.0, fill=t["title"], weight="700"))
@@ -1341,15 +1341,15 @@ def make_lexjs_size_chart(theme_name: str) -> str:
     )
     draw_mini_panel(
         428, 298, 390, 148,
-        "Octane Score per 1K LOC (higher ↑)",
+        "SunSpider 1.0.2 Total Time (fixed 3.8 GHz, lower ↓)",
         [
-            ("LexJS v3", 320.0, t["lex"], True, "320 / 1K  (5.9× V8)"),
-            ("V8 full JIT", 54.3, t["peer3"], False, "54 / 1K  (x64 JS)"),
-            ("QuickJS", 43.0, t["peer2"], False, "43 / 1K  (core)"),
-            ("V8 --jitless", 4.2, t["peer1"], False, "4.2 / 1K  (x64 JS)"),
+            ("LexJS v3", 190.3, t["lex"], True, "190.3 ms"),
+            ("QuickJS", 452.0, t["peer2"], False, "452.0 ms"),
+            ("V8 --jitless", 336.6, t["peer1"], False, "336.6 ms"),
+            ("V8 full JIT", 154.4, t["peer3"], False, "154.4 ms"),
         ],
-        340.0,
-        "V8 uses x64 JS-only LOC (1.33M); QuickJS uses core LOC (82.3K)"
+        500.0,
+        "Total of 26 tests · LexJS 2.38× QuickJS, 1.77× V8 --jitless"
     )
 
     return svg_wrap(w, h, "\n".join(parts), t)
