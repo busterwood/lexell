@@ -94,6 +94,12 @@ pub const STR_DATA_BYTES: int           = 64 * 1024 * 1024
 pub const NURSERY_BASE: u32       = 0x00810000
 pub const NURSERY_HARD_END: u32   = 0x01810000
 pub const NURSERY_SOFT_LIMIT: u32 = 0x01610000
+// Semi-space nursery parameters (aging + adaptive sizing). Each of the two semi-spaces occupies
+// one half of the 16 MiB nursery region; NURSERY_BASE stays the start of the first semi-space.
+pub const NURSERY_ADAPTIVE_MIN: u32 = 1536 * 1024
+pub const NURSERY_ADAPTIVE_MAX: u32 = 2048 * 1024
+pub const NURSERY_INITIAL: u32 = 1536 * 1024
+pub const NURSERY_SPACE_MAX: u32 = 8 * 1024 * 1024
 pub const OLD_CELL_BASE: u32      = 0x01810000
 pub const OLD_VAR_BASE: u32       = 0xA0000000
 pub const OLD_VAR_HARD_END: u32   = 0xFFF00000
@@ -212,7 +218,28 @@ pub type Heap = record {
     pub cage: ptr
     pub cageAddr: int
     pub nurseryTop: u32
-    pub nurseryLimit: u32        // Normally NURSERY_HARD_END; lowerable to 4KB for stress tests!
+    pub nurseryLimit: u32        // End of the active semi-space; lowerable to 4KB for stress tests!
+    pub nurseryBase: u32         // Start of the active semi-space (either half of the 16 MiB nursery)
+    pub nurserySize: u32         // Active semi-space capacity in bytes (<= NURSERY_SPACE_MAX)
+    pub nurserySurvivorEnd: u32  // Objects below this offset in the active space have aged one GC
+    pub nurseryAdaptive: bool    // True when sizing is GC-driven (false for externally pinned tiny limits)
+    pub nurseryAgeEnabled: bool  // Adaptive tenuring: age infants only while survival is moderate/low
+    pub nurseryFullMode: bool    // Current minor GC promotes every survivor directly (old one-space path)
+    pub lastAgedCopied: int      // Cells copied to to-space by the previous aging GC
+    pub ageSuppressGcs: int      // Backoff counter when aging is observed to be wasted work
+    pub nurseryFromBase: u32     // GC-in-flight from/to semi-space descriptor
+    pub nurseryFromEnd: u32
+    pub nurseryFromSurvEnd: u32
+    pub nurseryToBase: u32
+    pub nurseryToEnd: u32
+    pub nurseryToTop: u32
+    pub nurseryGcActive: bool
+    pub nurseryGcLiveBytes: int
+    pub nurseryGcPromoted: int
+    pub nurseryGcCopied: int
+    pub totalGcPromoted: int
+    pub gcTotalNs: int
+    pub totalGcCopied: int
     pub oldPages: []OldCellPage
     pub oldAllocHint: int
     pub oldAllocHint64: int
@@ -335,6 +362,13 @@ fn makeReservedSchema(id: u32, flags: u16, protoOff: u32): Schema {
     }
 }
 
+fn (h: &Heap) majorThresholdFloor(): int {
+    let f = h.maxHeapBytes / 128
+    if f < 1048576 { return 1048576 }
+    if f > 4194304 { return 4194304 }
+    return f
+}
+
 pub fn newHeap(): Heap {
     let cage = cMmap(nullPtr(), CAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)
     let addr = cPtrAddr(cage)
@@ -379,7 +413,28 @@ pub fn newHeap(): Heap {
         cage: cage,
         cageAddr: addr,
         nurseryTop: NURSERY_BASE,
-        nurseryLimit: NURSERY_BASE + u32(1536 * 1024),
+        nurseryLimit: NURSERY_BASE + NURSERY_INITIAL,
+        nurseryBase: NURSERY_BASE,
+        nurserySize: NURSERY_INITIAL,
+        nurserySurvivorEnd: NURSERY_BASE,
+        nurseryAdaptive: true,
+        nurseryAgeEnabled: true,
+        nurseryFullMode: false,
+        lastAgedCopied: 0,
+        ageSuppressGcs: 0,
+        nurseryFromBase: u32(0),
+        nurseryFromEnd: u32(0),
+        nurseryFromSurvEnd: u32(0),
+        nurseryToBase: u32(0),
+        nurseryToEnd: u32(0),
+        nurseryToTop: u32(0),
+        nurseryGcActive: false,
+        nurseryGcLiveBytes: 0,
+        nurseryGcPromoted: 0,
+        nurseryGcCopied: 0,
+        totalGcPromoted: 0,
+        gcTotalNs: 0,
+        totalGcCopied: 0,
         oldPages: withCapacity(8),
         oldAllocHint: 0,
         oldAllocHint64: 0,
@@ -478,6 +533,7 @@ pub fn newHeap(): Heap {
         abLiveBytes: 0,
         sweptArrayBufs: 0
     }
+    h.oldMajorThreshold = h.majorThresholdFloor()
     // Allocate core Old-Gen prototypes & global object (non-moving)
     // Object.prototype has null [[Prototype]] (protoOff = 0) so prototype walks terminate cleanly!
     let objProtoSchema = h.makeProtoSchema(u32(0))
@@ -536,7 +592,35 @@ pub fn (h: mut &Heap) setSchemaProto(sid: u32, protoOff: u32) {
     }
 }
 
+// Hosts/tests sometimes pin `nurseryLimit` to an absolute offset in the first semi-space (for
+// stress tests) or to NURSERY_HARD_END. Translate that into the currently active semi-space and
+// disable adaptive resizing so the requested tiny/fixed capacity is honored.
+pub fn (h: mut &Heap) nurseryNormalize() {
+    if h.nurseryGcActive { return }
+    let base = h.nurseryBase
+    var lim = h.nurseryLimit
+    if lim < base || lim > base + NURSERY_SPACE_MAX {
+        var requested = h.nurserySize
+        if lim >= NURSERY_BASE && lim <= NURSERY_HARD_END {
+            requested = lim - NURSERY_BASE
+        }
+        if requested < u32(512) { requested = u32(512) }
+        if requested > NURSERY_SPACE_MAX { requested = NURSERY_SPACE_MAX }
+        lim = base + requested
+        h.nurseryLimit = lim
+    }
+    let sz = lim - base
+    if sz != h.nurserySize {
+        h.nurserySize = sz
+        h.nurseryAdaptive = false
+    }
+    if h.nurserySurvivorEnd < base || h.nurserySurvivorEnd > h.nurseryTop {
+        h.nurserySurvivorEnd = base
+    }
+}
+
 pub fn (h: mut &Heap) syncCageNurseryToMem() {
+    h.nurseryNormalize()
     if !isNull(h.cage) {
         h.writeU32(CAGE_NURSERY_TOP_OFF, h.nurseryTop)
         var effLim = h.nurseryLimit
@@ -1019,6 +1103,9 @@ pub fn (h: mut &Heap) allocOldCell(shapeId: u32, cap7: bool): u32 {
 // Fast 2-instruction Nursery bump allocation (32B or 64B aligned).
 // Returns 0 if nursery is full (caller triggers collectMinor and retries!).
 pub fn (h: mut &Heap) tryAllocNurseryCell(shapeId: u32, cap7: bool): u32 {
+    if h.nurseryLimit < h.nurseryBase || h.nurseryLimit > h.nurseryBase + NURSERY_SPACE_MAX {
+        h.nurseryNormalize()
+    }
     var ptrOff = h.nurseryTop
     var sz: u32 = u32(32)
     if cap7 {
@@ -1118,6 +1205,9 @@ pub fn (h: mut &Heap) allocVarSliceOld(ownerOff: u32, capWords: int, fillVal: js
 }
 
 pub fn (h: mut &Heap) allocVarSlice(ownerOff: u32, capWords: int, fillVal: js_val.JsVal): u32 {
+    if h.nurseryLimit < h.nurseryBase || h.nurseryLimit > h.nurseryBase + NURSERY_SPACE_MAX {
+        h.nurseryNormalize()
+    }
     // Nursery cells allocate small var slices in Nursery when space permits; Old cells always in Old-Gen var slab.
     let bytes = u32(8 + capWords * 8)
     if isInNursery(ownerOff) && bytes <= u32(4096) {
@@ -2290,6 +2380,75 @@ fn shapeHasVarAux(sid: u32): bool {
     return sid >= FIRST_USER_SCHEMA || ((VAR_AUX_MASK >> int(sid)) & u32(1)) != u32(0)
 }
 
+// Re-dirty the card for an Old-Gen cell that still points at a Nursery survivor. Without this,
+// an old->nursery edge whose target was copied (not promoted) would be lost on the next Minor GC.
+fn (h: mut &Heap) markOldCardForNursery(cellOff: u32) {
+    if cellOff >= OLD_CELL_BASE {
+        let cOff = CARD_BASE + (cellOff >> CARD_SHIFT)
+        let add = if h.gcPhase == GC_MARK { byte(3) } else { byte(1) }
+        h.writeU8(cOff, h.readU8(cOff) | add)
+    }
+}
+
+fn (h: mut &Heap) evacuateOldRef(cellOff: u32, oldO: u32): u32 {
+    let newO = h.evacuateOff(oldO)
+    if isInNursery(newO) { h.markOldCardForNursery(cellOff) }
+    return newO
+}
+
+fn (h: mut &Heap) markOldCardIfNurseryAccessor(cellOff: u32, v: js_val.JsVal) {
+    if js_val.isAccessor(v) {
+        let g = js_val.accessorGetterOff(v)
+        let st = js_val.accessorSetterOff(v)
+        if (g != u32(0) && isInNursery(g)) || (st != u32(0) && isInNursery(st)) {
+            h.markOldCardForNursery(cellOff)
+        }
+    }
+}
+
+// Promote a Nursery cell to Old-Gen (used for aged-out survivors and full-promotion Minor GCs).
+fn (h: mut &Heap) evacuateOffToOld(oldOff: u32, sid: u32, rawAux: u32, cap7: bool): u32 {
+    let newOff = h.allocOldCellRaw(sid, cap7)
+    let _cp0 = cMemcpyAddr(h.cageAddr + int(newOff) + 8, h.cageAddr + int(oldOff) + 8, if cap7 { 56 } else { 24 })
+    let auxOff = rawAux & AUX_OFF_MASK
+    let isVarAux = sid >= FIRST_USER_SCHEMA || ((VAR_AUX_MASK >> int(sid)) & u32(1)) != u32(0)
+    if isVarAux {
+        if auxOff != u32(0) {
+            if auxOff >= h.nurseryFromBase && auxOff < h.nurseryFromEnd {
+                let capWords = int(h.readU32(auxOff + u32(4)))
+                let newAux = h.allocVarSliceOldRaw(newOff, capWords)
+                if capWords > 0 {
+                    let _cp1 = cMemcpyAddr(h.cageAddr + int(newAux) + 8, h.cageAddr + int(auxOff) + 8, capWords * 8)
+                }
+                h.setCellAuxRaw(newOff, newAux | (if cap7 { AUX_FLAG_CAP7 } else { u32(0) }))
+            } else {
+                h.writeU32(auxOff, newOff)
+                h.setCellAuxRaw(newOff, auxOff | (if cap7 { AUX_FLAG_CAP7 } else { u32(0) }))
+            }
+        }
+    } else if rawAux != u32(0) {
+        h.setCellAuxRaw(newOff, rawAux)
+    }
+    pokeU64(h.cage, int(oldOff >> 3), u64(0xFFFFFFFF) | (u64(newOff) << 32))
+    if sid != SCHEMA_ARRAY || h.readInlineProp(oldOff, 1) != js_val.valInt(i32(0)) {
+        append(mut &h.greyQueue, newOff)
+    }
+    return newOff
+}
+
+// Prototype objects must live in Old-Gen for the !isInNursery(proto) fast paths; promote them
+// explicitly even when they would otherwise be aged as infants.
+fn (h: mut &Heap) evacuateProtoOff(oldOff: u32): u32 {
+    if oldOff < h.nurseryFromBase || oldOff >= h.nurseryFromEnd { return oldOff }
+    let hdr = peekU64(h.cage, int(oldOff >> 3))
+    let sid = u32(hdr & u64(0xFFFFFFFF))
+    let rawAux = u32(hdr >> 32)
+    if sid == SHAPE_FORWARDED { return rawAux }
+    let cap7 = (rawAux & AUX_FLAG_CAP7) != u32(0) && (sid >= FIRST_USER_SCHEMA || ((CAP7_MASK >> int(sid)) & u32(1)) != u32(0))
+    let pOff = h.evacuateOffToOld(oldOff, sid, rawAux, cap7)
+    return pOff
+}
+
 fn (h: mut &Heap) evacuateOff(oldOff: u32): u32 {
     if !isInNursery(oldOff) { return oldOff }
     let hdr = peekU64(h.cage, int(oldOff >> 3))
@@ -2299,46 +2458,96 @@ fn (h: mut &Heap) evacuateOff(oldOff: u32): u32 {
         return rawAux
     }
     let cap7 = (rawAux & AUX_FLAG_CAP7) != u32(0) && (sid >= FIRST_USER_SCHEMA || ((CAP7_MASK >> int(sid)) & u32(1)) != u32(0))
-    let newOff = h.allocOldCellRaw(sid, cap7)
-    let _cp0 = cMemcpyAddr(h.cageAddr + int(newOff) + 8, h.cageAddr + int(oldOff) + 8, if cap7 { 56 } else { 24 })
-    // Evacuate variable-length slice if it lived inside Nursery (fast-skip when rawAux has no ptr bits!)
-    let auxOff = rawAux & AUX_OFF_MASK
-    if sid >= FIRST_USER_SCHEMA {
-        if auxOff != u32(0) {
-            if isInNursery(auxOff) {
-                let capWords = int(h.readU32(auxOff + u32(4)))
-                let newAux = h.allocVarSliceOldRaw(newOff, capWords)
-                if capWords > 0 {
-                    let _cp1 = cMemcpyAddr(h.cageAddr + int(newAux) + 8, h.cageAddr + int(auxOff) + 8, capWords * 8)
+    if h.nurseryFullMode {
+        // Fast one-space full-promotion path (identical to the original collector): avoids all
+        // semi-space range/aging/pretenure checks when every survivor goes to Old-Gen.
+        let newOff = h.allocOldCellRaw(sid, cap7)
+        let _cp0 = cMemcpyAddr(h.cageAddr + int(newOff) + 8, h.cageAddr + int(oldOff) + 8, if cap7 { 56 } else { 24 })
+        let auxOff = rawAux & AUX_OFF_MASK
+        if sid >= FIRST_USER_SCHEMA || ((VAR_AUX_MASK >> int(sid)) & u32(1)) != u32(0) {
+            if auxOff != u32(0) {
+                if isInNursery(auxOff) {
+                    let capWords = int(h.readU32(auxOff + u32(4)))
+                    let newAux = h.allocVarSliceOldRaw(newOff, capWords)
+                    if capWords > 0 {
+                        let _cp1 = cMemcpyAddr(h.cageAddr + int(newAux) + 8, h.cageAddr + int(auxOff) + 8, capWords * 8)
+                    }
+                    h.setCellAuxRaw(newOff, newAux | (if cap7 { AUX_FLAG_CAP7 } else { u32(0) }))
+                } else {
+                    h.writeU32(auxOff, newOff)
+                    h.setCellAuxRaw(newOff, auxOff | (if cap7 { AUX_FLAG_CAP7 } else { u32(0) }))
                 }
-                cPokeI32(h.cage, int((newOff + u32(4)) >> 2), int(js_val.u32BitsToI32(newAux | (if cap7 { AUX_FLAG_CAP7 } else { u32(0) }))))
-            } else {
-                h.writeU32(auxOff, newOff)
-                cPokeI32(h.cage, int((newOff + u32(4)) >> 2), int(js_val.u32BitsToI32(auxOff | (if cap7 { AUX_FLAG_CAP7 } else { u32(0) }))))
             }
+        } else if rawAux != u32(0) {
+            h.setCellAuxRaw(newOff, rawAux)
         }
-    } else if ((VAR_AUX_MASK >> int(sid)) & u32(1)) != u32(0) {
-        if auxOff != u32(0) {
-            if isInNursery(auxOff) {
-                let capWords = int(h.readU32(auxOff + u32(4)))
-                let newAux = h.allocVarSliceOldRaw(newOff, capWords)
-                if capWords > 0 {
-                    let _cp1 = cMemcpyAddr(h.cageAddr + int(newAux) + 8, h.cageAddr + int(auxOff) + 8, capWords * 8)
-                }
-                cPokeI32(h.cage, int((newOff + u32(4)) >> 2), int(js_val.u32BitsToI32(newAux | (if cap7 { AUX_FLAG_CAP7 } else { u32(0) }))))
-            } else {
-                h.writeU32(auxOff, newOff)
-                cPokeI32(h.cage, int((newOff + u32(4)) >> 2), int(js_val.u32BitsToI32(auxOff | (if cap7 { AUX_FLAG_CAP7 } else { u32(0) }))))
-            }
+        pokeU64(h.cage, int(oldOff >> 3), u64(0xFFFFFFFF) | (u64(newOff) << 32))
+        if sid != SCHEMA_ARRAY || h.readInlineProp(oldOff, 1) != js_val.valInt(i32(0)) {
+            append(mut &h.greyQueue, newOff)
         }
-    } else if rawAux != u32(0) {
-        // Non-var aux (e.g., SCHEMA_CLOSURE fn_id or DOM handle)
-        h.setCellAuxRaw(newOff, rawAux)
+        return newOff
     }
-    // Stamp forwarding pointer in old Nursery header in 1 qword write!
-    pokeU64(h.cage, int(oldOff >> 3), u64(0xFFFFFFFF) | (u64(newOff) << 32))
-    append(mut &h.greyQueue, newOff)
-    return newOff
+    let fromBase = h.nurseryFromBase
+    let fromEnd = h.nurseryFromEnd
+    if oldOff < fromBase || oldOff >= fromEnd { return oldOff }
+    // Aged survivors (below survivorEnd), forced full promotions, and cells that LexJS fast paths
+    // require in Old-Gen (closures/environments, TypedArrays/ArrayBuffers) go to Old-Gen.
+    let pretenure = sid == SCHEMA_CLOSURE || sid == SCHEMA_ENV || sid == SCHEMA_TYPED_ARRAY || sid == SCHEMA_ARRAY_BUFFER
+    if oldOff < h.nurseryFromSurvEnd || pretenure {
+        let pOff = h.evacuateOffToOld(oldOff, sid, rawAux, cap7)
+        return pOff
+    }
+    // Otherwise copy into the other semi-space (infant survives its first Minor GC, stays in Nursery).
+    let sz = if cap7 { u32(64) } else { u32(32) }
+    var ptr = h.nurseryToTop
+    if cap7 {
+        ptr = (ptr + u32(63)) & u32(0xFFFFFFC0)
+    } else {
+        ptr = (ptr + u32(31)) & u32(0xFFFFFFE0)
+    }
+    if ptr + sz > h.nurseryToEnd {
+        let pOff = h.evacuateOffToOld(oldOff, sid, rawAux, cap7)
+        return pOff
+    }
+    h.nurseryToTop = ptr + sz
+    h.nurseryGcCopied += 1
+    var newAuxRaw = rawAux
+    let auxOff = rawAux & AUX_OFF_MASK
+    let isVarAux = sid >= FIRST_USER_SCHEMA || ((VAR_AUX_MASK >> int(sid)) & u32(1)) != u32(0)
+    if isVarAux {
+        if auxOff == u32(0) {
+            newAuxRaw = if cap7 { AUX_FLAG_CAP7 } else { u32(0) }
+        } else if auxOff >= fromBase && auxOff < fromEnd {
+            let capWords = int(h.readU32(auxOff + u32(4)))
+            let bytes = u32(8 + capWords * 8)
+            let aptr = (h.nurseryToTop + u32(7)) & u32(0xFFFFFFF8)
+            if aptr + bytes <= h.nurseryToEnd {
+                h.nurseryToTop = aptr + bytes
+                h.writeU32(aptr, ptr)
+                h.writeU32(aptr + u32(4), u32(capWords))
+                if capWords > 0 {
+                    let _cp1 = cMemcpyAddr(h.cageAddr + int(aptr) + 8, h.cageAddr + int(auxOff) + 8, capWords * 8)
+                }
+                newAuxRaw = aptr | (if cap7 { AUX_FLAG_CAP7 } else { u32(0) })
+            } else {
+                let newAux = h.allocVarSliceOldRaw(ptr, capWords)
+                if capWords > 0 {
+                    let _cp1 = cMemcpyAddr(h.cageAddr + int(newAux) + 8, h.cageAddr + int(auxOff) + 8, capWords * 8)
+                }
+                newAuxRaw = newAux | (if cap7 { AUX_FLAG_CAP7 } else { u32(0) })
+            }
+        } else {
+            h.writeU32(auxOff, ptr)
+            newAuxRaw = auxOff | (if cap7 { AUX_FLAG_CAP7 } else { u32(0) })
+        }
+    }
+    let _cp0 = cMemcpyAddr(h.cageAddr + int(ptr) + 8, h.cageAddr + int(oldOff) + 8, if cap7 { 56 } else { 24 })
+    pokeU64(h.cage, int(ptr >> 3), u64(sid) | (u64(newAuxRaw) << 32))
+    pokeU64(h.cage, int(oldOff >> 3), u64(0xFFFFFFFF) | (u64(ptr) << 32))
+    if sid != SCHEMA_ARRAY || h.readInlineProp(oldOff, 1) != js_val.valInt(i32(0)) {
+        append(mut &h.greyQueue, ptr)
+    }
+    return ptr
 }
 
 fn (h: mut &Heap) evacuateVal(v: js_val.JsVal): js_val.JsVal {
@@ -2381,12 +2590,22 @@ fn (h: mut &Heap) scanOldCellMinor(cellOff: u32): int {
                 if tag == u64(js_val.TAG16_OBJ) {
                     let oldO = u32(v & u64(0xFFFFFFFF))
                     if isInNursery(oldO) {
-                        let newO = h.evacuateOff(oldO)
+                        var newO = oldO
+                        if isInNursery(oldO) {
+                            let fh = peekU64(h.cage, int(oldO >> 3))
+                            if (fh & u64(0xFFFFFFFF)) == u64(0xFFFFFFFF) {
+                                newO = u32(fh >> 32)
+                                if isInNursery(newO) { h.markOldCardForNursery(cellOff) }
+                            } else {
+                                newO = h.evacuateOldRef(cellOff, oldO)
+                            }
+                        }
                         cPokeI32(h.cage, (cellQ + s) << 1, int(js_val.u32BitsToI32(newO)))
                     }
                 } else if tag == u64(js_val.TAG16_ACCESSOR) {
                     let nv = h.evacuateVal(v)
                     if nv != v { pokeU64(h.cage, cellQ + s, nv) }
+                    h.markOldCardIfNurseryAccessor(cellOff, nv)
                 }
             }
         } else {
@@ -2396,7 +2615,16 @@ fn (h: mut &Heap) scanOldCellMinor(cellOff: u32): int {
                 if tag == u64(js_val.TAG16_OBJ) {
                     let oldO = u32(v & u64(0xFFFFFFFF))
                     if isInNursery(oldO) {
-                        let newO = h.evacuateOff(oldO)
+                        var newO = oldO
+                        if isInNursery(oldO) {
+                            let fh = peekU64(h.cage, int(oldO >> 3))
+                            if (fh & u64(0xFFFFFFFF)) == u64(0xFFFFFFFF) {
+                                newO = u32(fh >> 32)
+                                if isInNursery(newO) { h.markOldCardForNursery(cellOff) }
+                            } else {
+                                newO = h.evacuateOldRef(cellOff, oldO)
+                            }
+                        }
                         cPokeI32(h.cage, (cellQ + s) << 1, int(js_val.u32BitsToI32(newO)))
                     } else {
                         h.markOldCell(oldO)
@@ -2406,6 +2634,7 @@ fn (h: mut &Heap) scanOldCellMinor(cellOff: u32): int {
                 } else if tag == u64(js_val.TAG16_ACCESSOR) {
                     let nv = h.evacuateVal(v)
                     if nv != v { pokeU64(h.cage, cellQ + s, nv) }
+                    h.markOldCardIfNurseryAccessor(cellOff, nv)
                     h.markValMajor(nv)
                 }
             }
@@ -2421,7 +2650,16 @@ fn (h: mut &Heap) scanOldCellMinor(cellOff: u32): int {
                     if tag == u64(js_val.TAG16_OBJ) {
                         let oldO = u32(v & u64(0xFFFFFFFF))
                         if isInNursery(oldO) {
-                            let newO = h.evacuateOff(oldO)
+                            var newO = oldO
+                            if isInNursery(oldO) {
+                                let fh = peekU64(h.cage, int(oldO >> 3))
+                                if (fh & u64(0xFFFFFFFF)) == u64(0xFFFFFFFF) {
+                                    newO = u32(fh >> 32)
+                                    if isInNursery(newO) { h.markOldCardForNursery(cellOff) }
+                                } else {
+                                    newO = h.evacuateOldRef(cellOff, oldO)
+                                }
+                            }
                             cPokeI32(h.cage, (auxQ + k) << 1, int(js_val.u32BitsToI32(newO)))
                         } else if isMarking {
                             h.markOldCell(oldO)
@@ -2431,6 +2669,7 @@ fn (h: mut &Heap) scanOldCellMinor(cellOff: u32): int {
                     } else if tag == u64(js_val.TAG16_ACCESSOR) {
                         let nv = h.evacuateVal(v)
                         if nv != v { pokeU64(h.cage, auxQ + k, nv) }
+                        h.markOldCardIfNurseryAccessor(cellOff, nv)
                         if isMarking { h.markValMajor(nv) }
                     }
                 }
@@ -2465,7 +2704,16 @@ fn (h: mut &Heap) scanOldCellMinor(cellOff: u32): int {
             if tag == u64(js_val.TAG16_OBJ) {
                 let oldO = u32(v & u64(0xFFFFFFFF))
                 if isInNursery(oldO) {
-                    let newO = h.evacuateOff(oldO)
+                    var newO = oldO
+                    if isInNursery(oldO) {
+                        let fh = peekU64(h.cage, int(oldO >> 3))
+                        if (fh & u64(0xFFFFFFFF)) == u64(0xFFFFFFFF) {
+                            newO = u32(fh >> 32)
+                            if isInNursery(newO) { h.markOldCardForNursery(cellOff) }
+                        } else {
+                            newO = h.evacuateOldRef(cellOff, oldO)
+                        }
+                    }
                     cPokeI32(h.cage, (auxQ + k) << 1, int(js_val.u32BitsToI32(newO)))
                 } else if isMarking {
                     h.markOldCell(oldO)
@@ -2497,7 +2745,17 @@ fn (h: mut &Heap) scanOldCellMinor(cellOff: u32): int {
         if tag == u64(js_val.TAG16_OBJ) {
             let oldO = u32(v & u64(0xFFFFFFFF))
             if isInNursery(oldO) {
-                pokeU64(h.cage, cellQ + s, js_val.valObj(h.evacuateOff(oldO)))
+                var newO = oldO
+                if isInNursery(oldO) {
+                    let fh = peekU64(h.cage, int(oldO >> 3))
+                    if (fh & u64(0xFFFFFFFF)) == u64(0xFFFFFFFF) {
+                        newO = u32(fh >> 32)
+                        if isInNursery(newO) { h.markOldCardForNursery(cellOff) }
+                    } else {
+                        newO = h.evacuateOldRef(cellOff, oldO)
+                    }
+                }
+                pokeU64(h.cage, cellQ + s, js_val.valObj(newO))
             } else if isMarking {
                 h.markOldCell(oldO)
             }
@@ -2506,6 +2764,7 @@ fn (h: mut &Heap) scanOldCellMinor(cellOff: u32): int {
         } else if tag == u64(js_val.TAG16_ACCESSOR) {
             let nv = h.evacuateVal(v)
             if nv != v { pokeU64(h.cage, cellQ + s, nv) }
+            h.markOldCardIfNurseryAccessor(cellOff, nv)
             if isMarking { h.markValMajor(nv) }
         }
     }
@@ -2520,7 +2779,17 @@ fn (h: mut &Heap) scanOldCellMinor(cellOff: u32): int {
                 if tag == u64(js_val.TAG16_OBJ) {
                     let oldO = u32(v & u64(0xFFFFFFFF))
                     if isInNursery(oldO) {
-                        pokeU64(h.cage, auxQ + k, js_val.valObj(h.evacuateOff(oldO)))
+                        var newO = oldO
+                        if isInNursery(oldO) {
+                            let fh = peekU64(h.cage, int(oldO >> 3))
+                            if (fh & u64(0xFFFFFFFF)) == u64(0xFFFFFFFF) {
+                                newO = u32(fh >> 32)
+                                if isInNursery(newO) { h.markOldCardForNursery(cellOff) }
+                            } else {
+                                newO = h.evacuateOldRef(cellOff, oldO)
+                            }
+                        }
+                        pokeU64(h.cage, auxQ + k, js_val.valObj(newO))
                     } else if isMarking {
                         h.markOldCell(oldO)
                     }
@@ -2529,6 +2798,7 @@ fn (h: mut &Heap) scanOldCellMinor(cellOff: u32): int {
                 } else if tag == u64(js_val.TAG16_ACCESSOR) {
                     let nv = h.evacuateVal(v)
                     if nv != v { pokeU64(h.cage, auxQ + k, nv) }
+                    h.markOldCardIfNurseryAccessor(cellOff, nv)
                     if isMarking { h.markValMajor(nv) }
                 }
             }
@@ -2537,15 +2807,243 @@ fn (h: mut &Heap) scanOldCellMinor(cellOff: u32): int {
     return if cap7 { 2 } else { 1 }
 }
 
-// Minor GC: Evacuates live Nursery objects to Old-Gen CellUnit32 pages, rewrites all
-// root/card/stack slots, and resets Nursery bump pointer in O(1).
+// Scan every allocated Old-Gen cell covered by one dirty 512-byte card. User-schema cells are
+// handled by an inline fast path (same logic as drain) to keep card scanning cheap.
+fn (h: mut &Heap) scanCardAllCells(cardOff: u32) {
+    let pageIdx = int((cardOff - OLD_CELL_BASE) >> 16)
+    if pageIdx < 0 || pageIdx >= len(h.oldPages) { return }
+    let unitStart = int((cardOff - h.oldPages[pageIdx].baseOff) >> 5)
+    let w = unitStart >> 6
+    let shift = unitStart & 63
+    var bits = (h.oldPages[pageIdx].allocBits[w] >> shift) & u64(0xFFFF)
+    while bits != u64(0) {
+        let b = int(bits.trailingZeros())
+        let cellOff = h.oldPages[pageIdx].baseOff + u32((unitStart + b) * 32)
+        var step = 0
+        let cHdr = peekU64(h.cage, int(cellOff >> 3))
+        let cSid = u32(cHdr & u64(0xFFFFFFFF))
+        if cSid >= FIRST_USER_SCHEMA && h.gcPhase != GC_MARK {
+            let cRawAux = u32(cHdr >> 32)
+            let cCap7 = (cRawAux & AUX_FLAG_CAP7) != u32(0)
+            let cCap = if cCap7 { 7 } else { 3 }
+            let cPc = int(h.schemas[int(cSid)].propCount)
+            let cNInline = if cPc < cCap { cPc } else { cCap }
+            let cCellQ = int(cellOff >> 3) + 1
+            if cNInline > 0 {
+                let cv0 = peekU64(h.cage, cCellQ + 0)
+                let ctag0 = cv0 >> 48
+                if ctag0 == u64(js_val.TAG16_OBJ) {
+                    let cOld0 = u32(cv0 & u64(0xFFFFFFFF))
+                    if isInNursery(cOld0) {
+                        var cNew0 = cOld0
+                        let cfh0 = peekU64(h.cage, int(cOld0 >> 3))
+                        if (cfh0 & u64(0xFFFFFFFF)) == u64(0xFFFFFFFF) {
+                            cNew0 = u32(cfh0 >> 32)
+                            if isInNursery(cNew0) { h.markOldCardForNursery(cellOff) }
+                        } else if h.nurseryFullMode {
+                            cNew0 = h.evacuateOff(cOld0)
+                        } else {
+                            cNew0 = h.evacuateOldRef(cellOff, cOld0)
+                        }
+                        cPokeI32(h.cage, (cCellQ + 0) << 1, int(js_val.u32BitsToI32(cNew0)))
+                    }
+                } else if ctag0 == u64(js_val.TAG16_ACCESSOR) {
+                    let cnv0 = h.evacuateVal(cv0)
+                    if cnv0 != cv0 { pokeU64(h.cage, cCellQ + 0, cnv0) }
+                    h.markOldCardIfNurseryAccessor(cellOff, cnv0)
+                }
+            }
+            if cNInline > 1 {
+                let cv1 = peekU64(h.cage, cCellQ + 1)
+                let ctag1 = cv1 >> 48
+                if ctag1 == u64(js_val.TAG16_OBJ) {
+                    let cOld1 = u32(cv1 & u64(0xFFFFFFFF))
+                    if isInNursery(cOld1) {
+                        var cNew1 = cOld1
+                        let cfh1 = peekU64(h.cage, int(cOld1 >> 3))
+                        if (cfh1 & u64(0xFFFFFFFF)) == u64(0xFFFFFFFF) {
+                            cNew1 = u32(cfh1 >> 32)
+                            if isInNursery(cNew1) { h.markOldCardForNursery(cellOff) }
+                        } else if h.nurseryFullMode {
+                            cNew1 = h.evacuateOff(cOld1)
+                        } else {
+                            cNew1 = h.evacuateOldRef(cellOff, cOld1)
+                        }
+                        cPokeI32(h.cage, (cCellQ + 1) << 1, int(js_val.u32BitsToI32(cNew1)))
+                    }
+                } else if ctag1 == u64(js_val.TAG16_ACCESSOR) {
+                    let cnv1 = h.evacuateVal(cv1)
+                    if cnv1 != cv1 { pokeU64(h.cage, cCellQ + 1, cnv1) }
+                    h.markOldCardIfNurseryAccessor(cellOff, cnv1)
+                }
+            }
+            if cNInline > 2 {
+                let cv2 = peekU64(h.cage, cCellQ + 2)
+                let ctag2 = cv2 >> 48
+                if ctag2 == u64(js_val.TAG16_OBJ) {
+                    let cOld2 = u32(cv2 & u64(0xFFFFFFFF))
+                    if isInNursery(cOld2) {
+                        var cNew2 = cOld2
+                        let cfh2 = peekU64(h.cage, int(cOld2 >> 3))
+                        if (cfh2 & u64(0xFFFFFFFF)) == u64(0xFFFFFFFF) {
+                            cNew2 = u32(cfh2 >> 32)
+                            if isInNursery(cNew2) { h.markOldCardForNursery(cellOff) }
+                        } else if h.nurseryFullMode {
+                            cNew2 = h.evacuateOff(cOld2)
+                        } else {
+                            cNew2 = h.evacuateOldRef(cellOff, cOld2)
+                        }
+                        cPokeI32(h.cage, (cCellQ + 2) << 1, int(js_val.u32BitsToI32(cNew2)))
+                    }
+                } else if ctag2 == u64(js_val.TAG16_ACCESSOR) {
+                    let cnv2 = h.evacuateVal(cv2)
+                    if cnv2 != cv2 { pokeU64(h.cage, cCellQ + 2, cnv2) }
+                    h.markOldCardIfNurseryAccessor(cellOff, cnv2)
+                }
+            }
+            if cNInline > 3 {
+                let cv3 = peekU64(h.cage, cCellQ + 3)
+                let ctag3 = cv3 >> 48
+                if ctag3 == u64(js_val.TAG16_OBJ) {
+                    let cOld3 = u32(cv3 & u64(0xFFFFFFFF))
+                    if isInNursery(cOld3) {
+                        var cNew3 = cOld3
+                        let cfh3 = peekU64(h.cage, int(cOld3 >> 3))
+                        if (cfh3 & u64(0xFFFFFFFF)) == u64(0xFFFFFFFF) {
+                            cNew3 = u32(cfh3 >> 32)
+                            if isInNursery(cNew3) { h.markOldCardForNursery(cellOff) }
+                        } else if h.nurseryFullMode {
+                            cNew3 = h.evacuateOff(cOld3)
+                        } else {
+                            cNew3 = h.evacuateOldRef(cellOff, cOld3)
+                        }
+                        cPokeI32(h.cage, (cCellQ + 3) << 1, int(js_val.u32BitsToI32(cNew3)))
+                    }
+                } else if ctag3 == u64(js_val.TAG16_ACCESSOR) {
+                    let cnv3 = h.evacuateVal(cv3)
+                    if cnv3 != cv3 { pokeU64(h.cage, cCellQ + 3, cnv3) }
+                    h.markOldCardIfNurseryAccessor(cellOff, cnv3)
+                }
+            }
+            if cNInline > 4 {
+                for cs in 4..cNInline {
+                    let cvL = peekU64(h.cage, cCellQ + cs)
+                    let ctagL = cvL >> 48
+                    if ctagL == u64(js_val.TAG16_OBJ) {
+                        let cOldL = u32(cvL & u64(0xFFFFFFFF))
+                        if isInNursery(cOldL) {
+                            var cNewL = cOldL
+                            let cfhL = peekU64(h.cage, int(cOldL >> 3))
+                            if (cfhL & u64(0xFFFFFFFF)) == u64(0xFFFFFFFF) {
+                                cNewL = u32(cfhL >> 32)
+                                if isInNursery(cNewL) { h.markOldCardForNursery(cellOff) }
+                            } else if h.nurseryFullMode {
+                                cNewL = h.evacuateOff(cOldL)
+                            } else {
+                                cNewL = h.evacuateOldRef(cellOff, cOldL)
+                            }
+                            cPokeI32(h.cage, (cCellQ + cs) << 1, int(js_val.u32BitsToI32(cNewL)))
+                        }
+                    } else if ctagL == u64(js_val.TAG16_ACCESSOR) {
+                        let cnvL = h.evacuateVal(cvL)
+                        if cnvL != cvL { pokeU64(h.cage, cCellQ + cs, cnvL) }
+                        h.markOldCardIfNurseryAccessor(cellOff, cnvL)
+                    }
+                }
+            }
+            if cPc > cCap {
+                let cAuxOff = cRawAux & AUX_OFF_MASK
+                if cAuxOff != u32(0) {
+                    let cNOv = cPc - cCap
+                    let cAuxQ = int(cAuxOff >> 3) + 1
+                    for ck in 0..cNOv {
+                        let cv2 = peekU64(h.cage, cAuxQ + ck)
+                        let ctag2 = cv2 >> 48
+                        if ctag2 == u64(js_val.TAG16_OBJ) {
+                            let cOld2 = u32(cv2 & u64(0xFFFFFFFF))
+                            if isInNursery(cOld2) {
+                                var cNew2 = cOld2
+                                let cfh2 = peekU64(h.cage, int(cOld2 >> 3))
+                                if (cfh2 & u64(0xFFFFFFFF)) == u64(0xFFFFFFFF) {
+                                    cNew2 = u32(cfh2 >> 32)
+                                    if isInNursery(cNew2) { h.markOldCardForNursery(cellOff) }
+                                } else if h.nurseryFullMode {
+                                    cNew2 = h.evacuateOff(cOld2)
+                                } else {
+                                    cNew2 = h.evacuateOldRef(cellOff, cOld2)
+                                }
+                                cPokeI32(h.cage, (cAuxQ + ck) << 1, int(js_val.u32BitsToI32(cNew2)))
+                            }
+                        } else if ctag2 == u64(js_val.TAG16_ACCESSOR) {
+                            let cnv2 = h.evacuateVal(cv2)
+                            if cnv2 != cv2 { pokeU64(h.cage, cAuxQ + ck, cnv2) }
+                            h.markOldCardIfNurseryAccessor(cellOff, cnv2)
+                        }
+                    }
+                }
+            }
+            step = if cCap7 { 2 } else { 1 }
+        } else {
+            step = h.scanOldCellMinor(cellOff)
+        }
+        bits &= ~((if step == 2 { u64(3) } else { u64(1) }) << b)
+    }
+}
+
+// Minor GC: Semi-space evacuating collector. Infant survivors (above nurserySurvivorEnd) are
+// copied into the other semi-space and aged; aged survivors (below survivorEnd) and full-promotion
+// collections are promoted to Old-Gen. All roots/cards/stack slots are rewritten.
 pub fn (h: mut &Heap) collectMinor(stackBase: ptr, activeRbx: ptr): GcStats {
+    return h.collectMinorInternal(stackBase, activeRbx, false)
+}
+
+fn (h: mut &Heap) collectMinorInternal(stackBase: ptr, activeRbx: ptr, forceFull: bool): GcStats {
     let t0 = time.monotonicNs()
     h.minorGcRuns += 1
     h.needMinorGc = false
+    h.nurseryNormalize()
+    // Major GC marking/sweeping requires the Nursery to be empty (it marks/sweeps Old-Gen only).
+    let doFull = forceFull || !h.nurseryAgeEnabled || h.gcPhase != GC_IDLE || h.needMajorGc || h.oldLiveCells >= h.oldMajorThreshold
+    let fromBase = h.nurseryBase
+    let fromTop = h.nurseryTop
+    var cap = h.nurseryLimit - fromBase
+    if cap > NURSERY_SPACE_MAX { cap = NURSERY_SPACE_MAX }
+    if cap < u32(512) { cap = u32(512) }
+    let toBase = if fromBase == NURSERY_BASE { NURSERY_BASE + NURSERY_SPACE_MAX } else { NURSERY_BASE }
+    h.nurseryFullMode = doFull
+    if doFull {
+        h.nurseryFromBase = NURSERY_BASE
+        h.nurseryFromEnd = NURSERY_HARD_END
+        h.nurseryFromSurvEnd = NURSERY_HARD_END
+        h.nurseryToBase = NURSERY_BASE
+        h.nurseryToEnd = NURSERY_BASE
+        h.nurseryToTop = NURSERY_BASE
+    } else {
+        var survEnd = h.nurserySurvivorEnd
+        if survEnd < fromBase { survEnd = fromBase }
+        if survEnd > fromTop { survEnd = fromTop }
+        h.nurseryFromBase = fromBase
+        h.nurseryFromEnd = fromTop
+        h.nurseryFromSurvEnd = survEnd
+        h.nurseryToBase = toBase
+        h.nurseryToEnd = toBase + cap
+        h.nurseryToTop = toBase
+    }
+    h.nurseryGcActive = true
+    let oldLiveStart = h.oldLiveCells
+    let oldVarStart = h.oldVarTop
+    h.nurseryGcCopied = 0
     while len(h.greyQueue) > 0 { let _d = pop(mut &h.greyQueue) }
 
-    // 1. Pitfall #3: Unconditionally scan temp_pins[0..3], extraRoots, schema prototypes & microtasks
+    // Promote schema prototypes before generic root evacuation so they never remain in Nursery.
+    for si in 0..len(h.schemas) {
+        let po = h.schemas[si].protoOff
+        if po != u32(0) && po >= h.nurseryFromBase && po < h.nurseryFromEnd {
+            let newPo = h.evacuateProtoOff(po)
+            h.setSchemaProto(u32(si), newPo)
+        }
+    }
+    // 1. Pitfall #3: Unconditionally scan temp_pins[0..3], extraRoots, & microtasks
     for i in 0..len(h.tempPins) {
         h.tempPins[i] = h.evacuateVal(h.tempPins[i])
     }
@@ -2558,13 +3056,6 @@ pub fn (h: mut &Heap) collectMinor(stackBase: ptr, activeRbx: ptr): GcStats {
     match h.hostGcVisitHook {
         Some(cb) { cb(h, true) }
         None {}
-    }
-    for si in 0..len(h.schemas) {
-        let po = h.schemas[si].protoOff
-        if po != u32(0) && isInNursery(po) {
-            let newPo = h.evacuateOff(po)
-            h.setSchemaProto(u32(si), newPo)
-        }
     }
     var mt = h.microtaskHead
     while mt != h.microtaskTail {
@@ -2634,19 +3125,7 @@ pub fn (h: mut &Heap) collectMinor(stackBase: ptr, activeRbx: ptr): GcStats {
                 let k = int(minorMask.trailingZeros()) >> 3
                 minorMask &= ~(u64(0xFF) << (k * 8))
                 let cardOff = u32(ci + k) << CARD_SHIFT
-                let pageIdx = int((cardOff - OLD_CELL_BASE) >> 16)
-                if pageIdx >= 0 && pageIdx < len(h.oldPages) {
-                    let unitStart = int((cardOff - h.oldPages[pageIdx].baseOff) >> 5)
-                    let w = unitStart >> 6
-                    let shift = unitStart & 63
-                    var bits = (h.oldPages[pageIdx].allocBits[w] >> shift) & u64(0xFFFF)
-                    while bits != u64(0) {
-                        let b = int(bits.trailingZeros())
-                        let cellOff = h.oldPages[pageIdx].baseOff + u32((unitStart + b) * 32)
-                        let step = h.scanOldCellMinor(cellOff)
-                        bits &= ~((if step == 2 { u64(3) } else { u64(1) }) << b)
-                    }
-                }
+                h.scanCardAllCells(cardOff)
             }
             ci += 8
             continue
@@ -2655,42 +3134,255 @@ pub fn (h: mut &Heap) collectMinor(stackBase: ptr, activeRbx: ptr): GcStats {
         if (cb & byte(1)) != byte(0) {
             h.writeU8(CARD_BASE + u32(ci), if keepMajorBit { cb & byte(2) } else { byte(0) })
             let cardOff = u32(ci) << CARD_SHIFT
-            let pageIdx = int((cardOff - OLD_CELL_BASE) >> 16)
-            if pageIdx >= 0 && pageIdx < len(h.oldPages) {
-                let unitStart = int((cardOff - h.oldPages[pageIdx].baseOff) >> 5)
-                let w = unitStart >> 6
-                let shift = unitStart & 63
-                var bits = (h.oldPages[pageIdx].allocBits[w] >> shift) & u64(0xFFFF)
-                while bits != u64(0) {
-                    let b = int(bits.trailingZeros())
-                    let cellOff = h.oldPages[pageIdx].baseOff + u32((unitStart + b) * 32)
-                    let step = h.scanOldCellMinor(cellOff)
-                    bits &= ~((if step == 2 { u64(3) } else { u64(1) }) << b)
-                }
-            }
+            h.scanCardAllCells(cardOff)
         } else if !keepMajorBit && cb != byte(0) {
             h.writeU8(CARD_BASE + u32(ci), byte(0))
         }
         ci += 1
     }
 
-    // 4. Drain grey promotion queue transitively
-    var promoted = 0
+    // 4. Drain evacuation queue transitively (both to-space nursery cells and promoted old cells).
+    // Fast inline scan for common user-schema cells when Major marking is not active; avoids one
+    // function call per evacuated object in this hottest GC loop.
     var qHead = 0
     while qHead < len(h.greyQueue) {
         let cellOff = h.greyQueue[qHead]
         qHead += 1
-        promoted += 1
-        let _st = h.scanOldCellMinor(cellOff)
+        let dHdr = peekU64(h.cage, int(cellOff >> 3))
+        let dSid = u32(dHdr & u64(0xFFFFFFFF))
+        if dSid >= FIRST_USER_SCHEMA && h.gcPhase != GC_MARK {
+            let dRawAux = u32(dHdr >> 32)
+            let dCap7 = (dRawAux & AUX_FLAG_CAP7) != u32(0)
+            let dCap = if dCap7 { 7 } else { 3 }
+            let dPc = int(h.schemas[int(dSid)].propCount)
+            let dNInline = if dPc < dCap { dPc } else { dCap }
+            let dCellQ = int(cellOff >> 3) + 1
+            if dNInline > 0 {
+                let dv0 = peekU64(h.cage, dCellQ + 0)
+                let dtag0 = dv0 >> 48
+                if dtag0 == u64(js_val.TAG16_OBJ) {
+                    let dOld0 = u32(dv0 & u64(0xFFFFFFFF))
+                    if isInNursery(dOld0) {
+                        var dNew0 = dOld0
+                        let dfh0 = peekU64(h.cage, int(dOld0 >> 3))
+                        if (dfh0 & u64(0xFFFFFFFF)) == u64(0xFFFFFFFF) {
+                            dNew0 = u32(dfh0 >> 32)
+                            if isInNursery(dNew0) { h.markOldCardForNursery(cellOff) }
+                        } else if h.nurseryFullMode {
+                            dNew0 = h.evacuateOff(dOld0)
+                        } else {
+                            dNew0 = h.evacuateOldRef(cellOff, dOld0)
+                        }
+                        cPokeI32(h.cage, (dCellQ + 0) << 1, int(js_val.u32BitsToI32(dNew0)))
+                    }
+                } else if dtag0 == u64(js_val.TAG16_ACCESSOR) {
+                    let dnv0 = h.evacuateVal(dv0)
+                    if dnv0 != dv0 { pokeU64(h.cage, dCellQ + 0, dnv0) }
+                    h.markOldCardIfNurseryAccessor(cellOff, dnv0)
+                }
+            }
+            if dNInline > 1 {
+                let dv1 = peekU64(h.cage, dCellQ + 1)
+                let dtag1 = dv1 >> 48
+                if dtag1 == u64(js_val.TAG16_OBJ) {
+                    let dOld1 = u32(dv1 & u64(0xFFFFFFFF))
+                    if isInNursery(dOld1) {
+                        var dNew1 = dOld1
+                        let dfh1 = peekU64(h.cage, int(dOld1 >> 3))
+                        if (dfh1 & u64(0xFFFFFFFF)) == u64(0xFFFFFFFF) {
+                            dNew1 = u32(dfh1 >> 32)
+                            if isInNursery(dNew1) { h.markOldCardForNursery(cellOff) }
+                        } else if h.nurseryFullMode {
+                            dNew1 = h.evacuateOff(dOld1)
+                        } else {
+                            dNew1 = h.evacuateOldRef(cellOff, dOld1)
+                        }
+                        cPokeI32(h.cage, (dCellQ + 1) << 1, int(js_val.u32BitsToI32(dNew1)))
+                    }
+                } else if dtag1 == u64(js_val.TAG16_ACCESSOR) {
+                    let dnv1 = h.evacuateVal(dv1)
+                    if dnv1 != dv1 { pokeU64(h.cage, dCellQ + 1, dnv1) }
+                    h.markOldCardIfNurseryAccessor(cellOff, dnv1)
+                }
+            }
+            if dNInline > 2 {
+                let dv2 = peekU64(h.cage, dCellQ + 2)
+                let dtag2 = dv2 >> 48
+                if dtag2 == u64(js_val.TAG16_OBJ) {
+                    let dOld2 = u32(dv2 & u64(0xFFFFFFFF))
+                    if isInNursery(dOld2) {
+                        var dNew2 = dOld2
+                        let dfh2 = peekU64(h.cage, int(dOld2 >> 3))
+                        if (dfh2 & u64(0xFFFFFFFF)) == u64(0xFFFFFFFF) {
+                            dNew2 = u32(dfh2 >> 32)
+                            if isInNursery(dNew2) { h.markOldCardForNursery(cellOff) }
+                        } else if h.nurseryFullMode {
+                            dNew2 = h.evacuateOff(dOld2)
+                        } else {
+                            dNew2 = h.evacuateOldRef(cellOff, dOld2)
+                        }
+                        cPokeI32(h.cage, (dCellQ + 2) << 1, int(js_val.u32BitsToI32(dNew2)))
+                    }
+                } else if dtag2 == u64(js_val.TAG16_ACCESSOR) {
+                    let dnv2 = h.evacuateVal(dv2)
+                    if dnv2 != dv2 { pokeU64(h.cage, dCellQ + 2, dnv2) }
+                    h.markOldCardIfNurseryAccessor(cellOff, dnv2)
+                }
+            }
+            if dNInline > 3 {
+                let dv3 = peekU64(h.cage, dCellQ + 3)
+                let dtag3 = dv3 >> 48
+                if dtag3 == u64(js_val.TAG16_OBJ) {
+                    let dOld3 = u32(dv3 & u64(0xFFFFFFFF))
+                    if isInNursery(dOld3) {
+                        var dNew3 = dOld3
+                        let dfh3 = peekU64(h.cage, int(dOld3 >> 3))
+                        if (dfh3 & u64(0xFFFFFFFF)) == u64(0xFFFFFFFF) {
+                            dNew3 = u32(dfh3 >> 32)
+                            if isInNursery(dNew3) { h.markOldCardForNursery(cellOff) }
+                        } else if h.nurseryFullMode {
+                            dNew3 = h.evacuateOff(dOld3)
+                        } else {
+                            dNew3 = h.evacuateOldRef(cellOff, dOld3)
+                        }
+                        cPokeI32(h.cage, (dCellQ + 3) << 1, int(js_val.u32BitsToI32(dNew3)))
+                    }
+                } else if dtag3 == u64(js_val.TAG16_ACCESSOR) {
+                    let dnv3 = h.evacuateVal(dv3)
+                    if dnv3 != dv3 { pokeU64(h.cage, dCellQ + 3, dnv3) }
+                    h.markOldCardIfNurseryAccessor(cellOff, dnv3)
+                }
+            }
+            if dNInline > 4 {
+                for ds in 4..dNInline {
+                    let dvL = peekU64(h.cage, dCellQ + ds)
+                    let dtagL = dvL >> 48
+                    if dtagL == u64(js_val.TAG16_OBJ) {
+                        let dOldL = u32(dvL & u64(0xFFFFFFFF))
+                        if isInNursery(dOldL) {
+                            var dNewL = dOldL
+                            let dfhL = peekU64(h.cage, int(dOldL >> 3))
+                            if (dfhL & u64(0xFFFFFFFF)) == u64(0xFFFFFFFF) {
+                                dNewL = u32(dfhL >> 32)
+                                if isInNursery(dNewL) { h.markOldCardForNursery(cellOff) }
+                            } else if h.nurseryFullMode {
+                                dNewL = h.evacuateOff(dOldL)
+                            } else {
+                                dNewL = h.evacuateOldRef(cellOff, dOldL)
+                            }
+                            cPokeI32(h.cage, (dCellQ + ds) << 1, int(js_val.u32BitsToI32(dNewL)))
+                        }
+                    } else if dtagL == u64(js_val.TAG16_ACCESSOR) {
+                        let dnvL = h.evacuateVal(dvL)
+                        if dnvL != dvL { pokeU64(h.cage, dCellQ + ds, dnvL) }
+                        h.markOldCardIfNurseryAccessor(cellOff, dnvL)
+                    }
+                }
+            }
+            if dPc > dCap {
+                let dAuxOff = dRawAux & AUX_OFF_MASK
+                if dAuxOff != u32(0) {
+                    let dNOv = dPc - dCap
+                    let dAuxQ = int(dAuxOff >> 3) + 1
+                    for dk in 0..dNOv {
+                        let dv2 = peekU64(h.cage, dAuxQ + dk)
+                        let dtag2 = dv2 >> 48
+                        if dtag2 == u64(js_val.TAG16_OBJ) {
+                            let dOld2 = u32(dv2 & u64(0xFFFFFFFF))
+                            if isInNursery(dOld2) {
+                                var dNew2 = dOld2
+                                let dfh2 = peekU64(h.cage, int(dOld2 >> 3))
+                                if (dfh2 & u64(0xFFFFFFFF)) == u64(0xFFFFFFFF) {
+                                    dNew2 = u32(dfh2 >> 32)
+                                    if isInNursery(dNew2) { h.markOldCardForNursery(cellOff) }
+                                } else if h.nurseryFullMode {
+                                    dNew2 = h.evacuateOff(dOld2)
+                                } else {
+                                    dNew2 = h.evacuateOldRef(cellOff, dOld2)
+                                }
+                                cPokeI32(h.cage, (dAuxQ + dk) << 1, int(js_val.u32BitsToI32(dNew2)))
+                            }
+                        } else if dtag2 == u64(js_val.TAG16_ACCESSOR) {
+                            let dnv2 = h.evacuateVal(dv2)
+                            if dnv2 != dv2 { pokeU64(h.cage, dAuxQ + dk, dnv2) }
+                            h.markOldCardIfNurseryAccessor(cellOff, dnv2)
+                        }
+                    }
+                }
+            }
+        } else {
+            let _st = h.scanOldCellMinor(cellOff)
+        }
     }
     while len(h.greyQueue) > 0 { let _d = pop(mut &h.greyQueue) }
 
-    // 5. O(1) Nursery reset
-    if promoted > 0 {
+    // 5. Age/flip semi-spaces and adapt the nursery size.
+    let promotedCells = h.oldLiveCells - oldLiveStart
+    let copiedBytes = if doFull { 0 } else { int(h.nurseryToTop - toBase) }
+    h.nurseryGcPromoted = promotedCells
+    h.nurseryGcLiveBytes = promotedCells * 32 + int(h.oldVarTop - oldVarStart) + copiedBytes
+    h.totalGcPromoted += promotedCells
+    h.totalGcCopied += h.nurseryGcCopied
+    let moved = promotedCells + h.nurseryGcCopied
+    if moved > 0 {
         h.gcEpoch = if h.gcEpoch >= i32(2000000000) { i32(1) } else { h.gcEpoch + i32(1) }
     }
-    h.nurseryTop = NURSERY_BASE
-    h.markTripwire = NURSERY_BASE + u32(256 * 1024)
+    let livePct = if cap > u32(0) { h.nurseryGcLiveBytes * 100 / int(cap) } else { 0 }
+    // Adaptive sizing: grow modestly when nearly everything dies (fewer GCs); otherwise keep the
+    // default 1.5 MiB nursery, which keeps pauses short (important for SplayLatency).
+    var nextSize = cap
+    if h.nurseryAdaptive {
+        if livePct < 5 {
+            nextSize = NURSERY_ADAPTIVE_MAX
+        } else {
+            nextSize = NURSERY_ADAPTIVE_MIN
+        }
+        if nextSize < NURSERY_ADAPTIVE_MIN { nextSize = NURSERY_ADAPTIVE_MIN }
+        if nextSize > NURSERY_ADAPTIVE_MAX { nextSize = NURSERY_ADAPTIVE_MAX }
+        if !doFull && u32(copiedBytes + 65536) > nextSize {
+            if copiedBytes + 65536 <= int(NURSERY_SPACE_MAX) {
+                nextSize = u32(copiedBytes + 65536)
+            } else {
+                nextSize = NURSERY_SPACE_MAX
+            }
+        }
+    }
+    if nextSize < u32(512) { nextSize = u32(512) }
+    if doFull {
+        h.nurseryBase = NURSERY_BASE
+        h.nurseryTop = NURSERY_BASE
+        h.nurserySurvivorEnd = NURSERY_BASE
+    } else {
+        h.nurseryBase = toBase
+        h.nurseryTop = h.nurseryToTop
+        h.nurserySurvivorEnd = h.nurseryToTop
+    }
+    h.nurserySize = nextSize
+    h.nurseryLimit = h.nurseryBase + nextSize
+    h.nurseryFullMode = false
+    h.nurseryGcActive = false
+    // Adaptive tenuring: age only when survival is in a middle band. Very low survival has too
+    // few survivors for filtering to pay its extra copy; very high survival would copy nearly the
+    // whole nursery twice and lose half the space, so both extremes promote directly on the next GC.
+    let inBand = livePct >= 5 && livePct <= 50
+    if doFull {
+        // No objects were kept in the Nursery; there is no aging cohort to evaluate.
+        h.lastAgedCopied = 0
+    } else {
+        // Evaluate the previous aging cohort: if most of the objects we copied last time are
+        // being promoted now, the extra copy+scan was wasted; back off from aging for a while.
+        if h.lastAgedCopied >= 256 && promotedCells * 4 >= h.lastAgedCopied * 3 {
+            h.ageSuppressGcs = 256
+        }
+        h.lastAgedCopied = h.nurseryGcCopied
+    }
+    if h.ageSuppressGcs > 0 {
+        h.ageSuppressGcs -= 1
+        h.nurseryAgeEnabled = false
+    } else {
+        h.nurseryAgeEnabled = inBand
+    }
+    h.markTripwire = h.nurseryTop + u32(256 * 1024)
     if h.megaHasNursery { h.clearMegaCaches() }
     let varCompThresh = if h.maxHeapBytes > 0 && h.maxHeapBytes / 2 < 768 * 1024 * 1024 {
         u32(h.maxHeapBytes / 2)
@@ -2700,10 +3392,12 @@ pub fn (h: mut &Heap) collectMinor(stackBase: ptr, activeRbx: ptr): GcStats {
     if (h.oldVarTop - OLD_VAR_BASE) > varCompThresh {
         h.needMajorGc = true
     }
+    let gcDt = time.monotonicNs() - t0
+    h.gcTotalNs += gcDt
     return GcStats{
         minorRuns: h.minorGcRuns, majorRuns: h.majorGcRuns,
-        promotedCells: promoted, sweptCells: 0, sweptStrings: 0,
-        compactedVarBytes: 0, pauseNs: time.monotonicNs() - t0
+        promotedCells: h.nurseryGcPromoted, sweptCells: 0, sweptStrings: 0,
+        compactedVarBytes: 0, pauseNs: gcDt
     }
 }
 
@@ -3071,7 +3765,8 @@ fn (h: mut &Heap) finishMajorMarkAndSweepCells(stackBase: ptr, activeRbx: ptr) {
     h.oldAllocHint = 0
     h.oldAllocHint64 = 0
     let nextThresh = liveUnits * 4
-    h.oldMajorThreshold = if nextThresh > 1048576 { nextThresh } else { 1048576 }
+    let floorThresh = h.majorThresholdFloor()
+    h.oldMajorThreshold = if nextThresh > floorThresh { nextThresh } else { floorThresh }
 
     // Sweep unreachable ArrayBuffer backing memory atomically while mark bits are exact
     for bi in 0..len(h.arrayBufs) {
@@ -3139,15 +3834,19 @@ fn (h: mut &Heap) finalizeMajorGc(): int {
 fn (h: mut &Heap) incrementalMajorStep(stackBase: ptr, activeRbx: ptr) {
     if h.gcPhase == GC_IDLE {
         if h.oldLiveCells >= h.oldMajorThreshold {
+            // Final promotion of any still-infant survivors before Major marking starts.
+            if h.nurseryTop > h.nurseryBase {
+                let _m = h.collectMinorInternal(stackBase, activeRbx, true)
+            }
             h.startMajorMark(stackBase, activeRbx)
-            h.markTripwire = NURSERY_BASE + u32(256 * 1024)
+            h.markTripwire = h.nurseryTop + u32(256 * 1024)
         }
         return
     }
     if h.gcPhase == GC_MARK {
         if h.majorGreyHead >= len(h.majorGreyQueue) {
             h.finishMajorMarkAndSweepCells(stackBase, activeRbx)
-            h.markTripwire = NURSERY_BASE + u32(256 * 1024)
+            h.markTripwire = h.nurseryTop + u32(256 * 1024)
         }
         return
     }
@@ -3159,8 +3858,8 @@ fn (h: mut &Heap) incrementalMajorStep(stackBase: ptr, activeRbx: ptr) {
 
 pub fn (h: mut &Heap) collectMajor(stackBase: ptr, activeRbx: ptr): GcStats {
     let t0 = time.monotonicNs()
-    // First evacuate any live nursery cells into Old-Gen so Major GC sees the whole heap
-    let _m = h.collectMinor(stackBase, activeRbx)
+    // First promote every live nursery cell into Old-Gen so Major GC sees the whole heap.
+    let _m = h.collectMinorInternal(stackBase, activeRbx, true)
     if h.gcPhase == GC_IDLE {
         h.startMajorMark(stackBase, activeRbx)
     }
@@ -3272,7 +3971,12 @@ pub fn (h: mut &Heap) trimForBackground() {
     if (h.oldVarTop - OLD_VAR_BASE) > u32(0) {
         let _r = h.compactOldVarSlab()
     }
+    h.nurseryBase = NURSERY_BASE
+    h.nurserySize = NURSERY_INITIAL
+    h.nurseryLimit = NURSERY_BASE + NURSERY_INITIAL
+    h.nurserySurvivorEnd = NURSERY_BASE
     h.nurseryTop = NURSERY_BASE
+    h.nurseryAdaptive = true
     h.syncCageNurseryToMem()
     if h.cageAddr != 0 {
         // Release unused Nursery physical pages (64KB-aligned)
