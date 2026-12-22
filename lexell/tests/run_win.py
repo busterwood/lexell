@@ -55,12 +55,10 @@ def installed(names):
     return any(os.path.exists(os.path.join(d, n)) for d in wine_dirs() for n in names)
 
 
-def needs_name(path):
-    for line in open(path, encoding='utf-8'):
-        m = NEEDS.match(line)
-        if m:
-            return m.group(1)
-    return None
+def needs_names(path):
+    """Every `// needs:` tag of the test: each library has to be there."""
+    with open(path, encoding='utf-8') as f:
+        return [m.group(1) for m in map(NEEDS.match, f) if m]
 
 
 def posix_reason(path):
@@ -131,8 +129,7 @@ def main(argv=None):
         # a C library here is a DLL on Windows: the test runs when the DLL is where Wine's
         # loader finds it, and says so and is skipped when it is not (the runtime reports a
         # library's absence as an error rather than a crash; see design/win64.md)
-        need = needs_name(p)
-        if need:
+        for need in needs_names(p):
             if need in SERVICES:
                 return rel, 'skip (needs %s: %s)' % (need, SERVICES[need])
             names = DLLS.get(need)
