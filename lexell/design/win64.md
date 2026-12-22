@@ -75,43 +75,20 @@ native lib+run steps take about 900 each and set the total. The CI job
 `.github/workflows/ci.yml` (`win64`) installs mingw-w64 and Wine, builds from the seed, refuses
 a `rtx_win.lxl` that `native/rt_win.c` no longer builds, and runs both suites.
 
-## 3. Measured, 2026-12-07
+## 3. Measured, 2026-12-22
 
-Wine 11.23 on Linux x86-64, with zlib, zstd, SQLite and OpenSSL 3.3.2 cross-built into the Wine
-prefix (`win64_dlls.sh`), `-j 8`/`-j 6`.
+Wine 11.23 on Linux x86-64, `-j 8`, the C libraries installed.
 
-| suite | tests | passed | known failed | flaky | skipped |
-|---|---|---|---|---|---|
-| conformance (`win64check.py`) | 510 | 505 | 0 | 0 | 5 |
-| library (`run_win.py`) | 423 | 303 | 37 | 2 | 81 |
+| suite | tests | passed | failed | skipped |
+|---|---|---|---|---|
+| conformance (`win64check.py`) | 528 | 522 | 0 | 6 |
+| library (`run_win.py`) | 469 | 374 | 0 | 95 |
 
-All `lxa_*` tests (including `lxa_agent_harness` and `lxa_tools_harness` from `main`) and
-`fs_paths` pass now (native Windows paths in `os`, `fs` and `lxa`; non-blocking pipe reads via
-`PeekNamedPipe`; Win32 Job Objects for `newGroup` process-tree termination; `HeapAlloc` for
-helper-thread Win32 conversions; `cmd.exe` / `LXA_SHELL` in `lxa_tools`/`lxa_jobs`; and
-`OpenProcess`/`GetProcessTimes` for `processAlive` and `startTime`). The remaining 37 known
-failures are the non-`lxa` items in `win64-known-fail.txt` (`http_tls` and `par_trap_overflow`
-are marked `flaky`).
+A skip is a test that says `// posix:` (6 in the conformance suite, 53 of the library's),
+a `_live` test or one that exits 77 for want of a server, or a `// needs:` library whose DLL
+Wine does not have.
 
-The conformance suite's 5 skips say `// posix:` (section 4). The library's 81 are the 65 of
-the pre-merge run (28 `// posix:`, live services, a missing DLL) plus 16 tests main added that
-are signal, fork and exec tests of their own; they say `// posix:` in the test, as main's tests
-do. The one flaky test (`http_tls`) passes serially three times in three and fails under the
-suite's six-way load, at its redirect step, where the client races the in-process server's
-accept.
-
-Before the merge with main (branch tip `50e08c0f`) the library suite was 271 passed, 64 failed,
-65 skipped of 400, and the spawn of a child was broken for every program (`proc.output` of
-`cmd /c echo hi` said "No such file or directory"). The counts reconcile: 400 + 1 (the
-cross-platform spawn test) + 19 (main's new library tests) = 420; of main's 19, three pass and
-sixteen are signal/fork/exec tests that now say `// posix:`, so the skips are 65 + 16 = 81;
-six of the old 64 failures pass now (the spawn fix reached the clusters it was expected to),
-which leaves 58, and 271 + 1 + 3 + 6 = 281 passes (the table's 280 is that, less the flaky
-`http_tls` failure in the final run). Two Win64 miscompiles the merge exposed
-(`markdown_basic`, `tui_text_markdown`) were introduced and fixed within the merge and are not
-in these counts.
-
-The conformance suite's 5 skips (`// posix: why`), all added by main's signals work:
+The conformance suite's skips:
 
 - `runtime_fd_closed`, `runtime_fd_high`, `runtime_fd_low_limit`: `RLIMIT_NOFILE` and the
   runtime's epoll set and signalfd at the top of the descriptor range. Windows has neither
@@ -119,6 +96,7 @@ The conformance suite's 5 skips (`// posix: why`), all added by main's signals w
 - `runtime_sig_query`: a signal's disposition, including `Caught` after a handler C's
   `signal()` installed. Windows has no signal dispositions of that kind.
 - `runtime_sigrt_poll`: a real-time signal (`SIGRTMAX`) sent with `kill` and taken by `io.poll`.
+- `s12_extern_u16`: it uses libc's `htons`/`ntohs`, which Win64 takes from Winsock.
 
 ## 4. Permanently POSIX: the library tests that say `// posix:`
 
@@ -134,36 +112,31 @@ These are not failures to fix; Windows has no equivalent, and the reason is on t
   by fork; a child's own event loop; `exec`'s signal mask; `SIGUSR1`/`SIGUSR2`, `SIGTERM` and
   real-time signals sent with `kill`.
 - `task.workers` and the refusals that exist because fork copies threads, the loop or tasks
-  (`task_workers_codes`, `task_workers_drain`, `task_workers_giveup`, `task_workers_trap_pool`,
-  `task_workers_trap_socket`, `task_workers_trap_task`): there is no `fork`, so a worker cannot
-  be a copied process; the fork model is a documented gap (section 5), not something to skip
-  quietly.
+  (the `task_workers_*` tests, and `http_server_emfile` and `http_server_flood`, whose server
+  runs under it): there is no `fork`, so a worker cannot be a copied process; the fork model is
+  a documented gap (section 5), not something to skip quietly.
 - POSIX path and file semantics (`glob_unix`, `fs_realpath`, `fs_temp`, `os_files`,
   `fmt_basic`'s permission strings, `fswatch_basic`'s inotify, `fs_blocking`'s named pipes,
   `task_blocking_errno`'s `opendir` and errnos): `/` as the separator, `0600` modes, symlink
   chains, `mkfifo`.
 - sockets that Windows lacks (`net_unix`'s `AF_UNIX` paths, `net_listen_reuseport`'s
-  `SO_REUSEPORT`), `os_user`'s `getpwuid`, and `heap_trim_returns`' `/proc/self/status`.
+  `SO_REUSEPORT`, and `pgwire_fake_unix`: the runtime has no Unix sockets yet), `os_user`'s
+  `getpwuid`, and `heap_trim_returns`' `/proc/self/status`.
 
 ## 5. Known gaps
 
-Measured failures, in `lexell/tests/win64-known-fail.txt`, largest first. None of these is a
-silent skip: each is a test that runs and fails, or says `// posix:` with its reason.
+`lexell/tests/win64-known-fail.txt` holds only tests marked `flaky`. What Windows lacks, or
+does differently, is here; a test of it says `// posix:` with its reason.
 
 1. **The `task.workers` fork model.** Workers are forked processes on POSIX. The design for a
    Windows backend is a re-exec under `CreateProcess` and a quiet replay of the program up to the
-   same `workers` call; it is not written. Programs that need it (`http_server_emfile`,
-   `http_server_flood` in the conformance suite, and the library tests that say `// posix:`)
-   report "workers: gave up after 6 crashes" or are skipped.
-2. **The HTTP server's harder paths.** `http_server_drain` hangs; `http_server_hangup` closes the
-   connection but its handler runs to the end instead of being cancelled; `http_server_slow`
-   closes a slowloris after about 2000 ms where 1000 is expected; `http_server_log` and
-   `http_server_pg_cancel` stop before their first expected line. All five are library tests and
-   are in the known-fail list.
+   same `workers` call; it is not written. A program that calls it reports
+   "workers: gave up after 6 crashes".
+2. **Unix sockets.** `net.listenUnix` and `net.connect` on a path are not implemented.
 3. **Signals as cancellation.** Windows has console events, not signals: `task.cancelOn` and
    `task.cancellable` cannot cancel a park, so `lxllib_sig_root` answers `ENOSYS` and a
    cancellable region never fires. `task.signals` (an inbox) and `watchSignals` do work, for
-   Ctrl-C, Ctrl-Break and `SIGWINCH`.
+   Ctrl-C, Ctrl-Break and `SIGWINCH`. A process cannot send itself `SIGTERM`.
 4. **fork and exec APIs.** `proc.afterFork` and `proc.prepareExec` are no-ops, and
    `proc.adopt` (a pidfd for a process the program forked itself) is `ENOSYS`: neither fork nor
    exec exists here.
@@ -171,20 +144,21 @@ silent skip: each is a test that runs and fails, or says `// posix:` with its re
    parent's environment, because the runtime passes no environment block then and Win32 reads
    that as "inherit". The POSIX runtime gives an empty one. (Not covered by a Windows test
    today; `proc_output`'s clean-env line is `// posix:`.)
-6. **zlib's `z_stream` is the Linux one.** `lib/zlib.lxl` builds the struct by offsets and
-   passes `ZSTREAM_SIZE = 112`; on Win64 `uLong` is 4 bytes, so the struct is 88 bytes with
-   `next_out` at 16 and `avail_out` at 24 instead of 24 and 32. `deflateInit2_` checks the
-   size and answers `Z_VERSION_ERROR`, so every compression path fails (`csv_basic`,
-   `zlib_basic`, `http_compress_handlers`); decompression would read the wrong fields. The
-   runtime could export the size and the offsets per target; it does not yet.
-7. **TLS test PKI tooling.** Runtime TLS/HTTPS and cryptography are pure Lexell and require no
+6. **A peer's hang-up behind unread data.** `net.hangup` looks at an armed socket with a
+   non-blocking `MSG_PEEK` while tasks wait. A reset is seen at once; an end of stream that
+   follows data nobody has read is not seen until that data is read (Linux's `EPOLLRDHUP`
+   reports it at once).
+7. **TCP resets.** When a peer closes and more is then sent to it, the reset that comes back
+   makes Windows discard what was received and not yet read. A server's lingering close covers
+   the client that stops within it (500 ms in `httpserver`); one that keeps sending loses the
+   reply. Linux keeps the data.
+8. **TLS test PKI tooling.** Runtime TLS/HTTPS and cryptography are pure Lexell and require no
    OpenSSL DLLs (the Windows `ROOT` certificate store is read via `crypt32.dll`). The
    `// needs: ssl` tests still invoke `openssl.exe` at test time to generate ephemeral PKIs or
    run `openssl s_server`, so they are skipped unless `openssl.exe` is in Wine's `system32`
    (`win64_dlls.sh openssl`).
-8. **Live services.** The `_live` tests (PostgreSQL, ODBC, a running database) are not run, as
-   on Linux. The `pgwire_*` and `sqlserver_fake_*` tests that fake a server over a socket fail
-   for a different reason, also unisolated.
+9. **Live services.** The `_live` tests (PostgreSQL, ODBC, a running database) are not run, as
+   on Linux, and a test that exits 77 for want of a server counts as skipped.
 
 ## 6. Where Wine is not Windows
 

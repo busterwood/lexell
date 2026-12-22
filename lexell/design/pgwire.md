@@ -368,7 +368,7 @@ when the server asks for a password and none came from the first two.
 |---|---|
 | file | `passfile`, else `PGPASSFILE`, else `~/.pgpass` |
 | used | only when the server asks for a password and none was given |
-| ignored | when it is not a regular file, or when it gives group or world any access (libpq warns on stderr; we stay silent) |
+| ignored | when it is not a regular file, or when it gives group or world any access (libpq warns on stderr; we stay silent). Windows has no such mode bits: as libpq there, the check is left out, for the client key too |
 | lines | `hostname:port:database:username:password`; `#` lines are comments; `\:` and `\\` escape; the first four fields may be `*` |
 | host matched | `host`, else `hostaddr`, else `localhost`; for a Unix socket in the default directory, `localhost` |
 | match | the first matching line wins |
