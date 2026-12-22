@@ -4184,11 +4184,11 @@ WS2 int WINAPI WSAStartup(uint32_t wVersionRequested, void* lpWSAData);
 WS2 int WINAPI WSACleanup(void);
 WS2 int WINAPI WSAGetLastError(void);
 WS2 SOCKET WINAPI rt_wsa_socket(int af, int type, int protocol) __asm__("socket");
-WS2 int WINAPI connect(SOCKET s, const void* name, int namelen);
+WS2 int WINAPI rt_wsa_connect(SOCKET s, const void* name, int namelen) __asm__("connect");
 WS2 int WINAPI rt_wsa_bind(SOCKET s, const void* name, int namelen) __asm__("bind");
 WS2 int WINAPI listen(SOCKET s, int backlog);
 WS2 SOCKET WINAPI accept(SOCKET s, void* addr, int* addrlen);
-WS2 int WINAPI send(SOCKET s, const char* buf, int len, int flags);
+WS2 int WINAPI rt_wsa_send(SOCKET s, const char* buf, int len, int flags) __asm__("send");
 WS2 int WINAPI recv(SOCKET s, char* buf, int len, int flags);
 WS2 int WINAPI shutdown(SOCKET s, int how);
 WS2 int WINAPI closesocket(SOCKET s);
@@ -4390,7 +4390,7 @@ int64_t lxllib_net_connect(int64_t fam, const uint8_t* a, int64_t port, int64_t*
     *pending = 0;
     uint32_t one = 1;
     ioctlsocket(s, (int32_t)0x8004667E, &one);           /* FIONBIO: the connect does not block */
-    if (connect(s, ss, n) != 0) {
+    if (rt_wsa_connect(s, ss, n) != 0) {
         int e = WSAGetLastError();
         if (e == 10035 || e == 10036) {
             *pending = 1;                                /* in progress: wait for writable */
@@ -4459,7 +4459,7 @@ int64_t lxllib_net_write(int64_t fd, const void* b, int64_t n) {
     if (!s) return -9;
     int64_t off = 0;
     while (off < n) {
-        int r = send(s, (const char*)b + off, (int)(n - off > 0x40000000 ? 0x40000000 : n - off), 0);
+        int r = rt_wsa_send(s, (const char*)b + off, (int)(n - off > 0x40000000 ? 0x40000000 : n - off), 0);
         if (r == WSA_SOCKET_ERROR) {
             int e = WSAGetLastError();
             if (e == 10035) {                            /* full: park until writable */
@@ -6030,6 +6030,19 @@ int bind(int fd, const void* sa, int n) {
     if (!s) { rt_errno = 9; return -1; }
     if (rt_wsa_bind(s, sa, n) != 0) { rt_errno = rt_wsa(WSAGetLastError()); return -1; }
     return 0;
+}
+int connect(int fd, const void* sa, int n) {
+    SOCKET s = rt_net_h(fd);
+    if (!s) { rt_errno = 9; return -1; }
+    if (rt_wsa_connect(s, sa, n) != 0) { rt_errno = rt_wsa(WSAGetLastError()); return -1; }
+    return 0;
+}
+int64_t send(int fd, const void* b, int64_t n, int flags) {
+    SOCKET s = rt_net_h(fd);
+    if (!s) { rt_errno = 9; return -1; }
+    int r = rt_wsa_send(s, (const char*)b, n > 0x7fffffffLL ? 0x7fffffff : (int)n, flags);
+    if (r == WSA_SOCKET_ERROR) { rt_errno = rt_wsa(WSAGetLastError()); return -1; }
+    return r;
 }
 
 /* task.workers around a fork (lib/proc.lxl): Windows starts children with CreateProcess, so a
