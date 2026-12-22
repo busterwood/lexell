@@ -1,6 +1,6 @@
 # LexJS
 
-**A clean-room ES6–ES2023 JavaScript engine written in 100% pure Lexell — ~43,600 lines of code, a 2.1 MB standalone CLI, and a two-tier non-SSA x86-64 JIT (Tier-1 baseline + Tier-2 unboxed/AVX2 loop optimizer + native RegExp JIT) that runs 4.0× faster than QuickJS and 2.6× faster than V8 `--jitless` on Octane 2.0.**
+**A clean-room ES6–ES2023 JavaScript engine written in 100% pure Lexell — ~44,200 lines of code, a 2.1 MB standalone CLI, and a two-tier non-SSA x86-64 JIT (Tier-1 baseline + Tier-2 unboxed/AVX2 loop optimizer + native RegExp JIT) that runs 4.0× faster than QuickJS and 2.6× faster than V8 `--jitless` on Octane 2.0.**
 
 LexJS (v3) is built from first principles around modern Linux `x86-64-v3` hardware. Following the same non-SSA philosophy as Lexell's own `lxlc` compiler, it pairs an AST-less single-pass bytecode compiler (with lazy top-level function pre-parsing) with a 4 GB virtual pointer cage, generational garbage collection, hardware-aligned inline caches, a single-pass Tier-1 baseline JIT with value-record scalar replacement and LBBV-style cold-branch stubs, a non-SSA Tier-2 unboxed inner-loop optimizer with forward `Fact`-pass bounds-check elimination and 4-wide AVX2/FMA3 vectorization, and a native `x86-64` RegExp JIT under strict `W^X` memory protection.
 
@@ -15,9 +15,11 @@ LexJS (v3) is built from first principles around modern Linux `x86-64-v3` hardwa
 ## What makes it different
 
 - **Fast without an SSA IR.** At a fixed **3.8 GHz** clock (turbo boost off, eliminating thermal variance), LexJS scores **14,180** geomean on **Octane 2.0 (17/17)** — **4.01× faster than QuickJS** (`3,540`, winning **17/17**) and **2.56× faster than V8 `--jitless`** (`5,549`, winning **12/17**), reaching **26.5× QuickJS / 95% of V8 JIT** on `Box2D` (`123,620`) and **6.6× QuickJS / 36% of V8 JIT** on `NavierStokes` (`16,669`). On **SunSpider 1.0.2 (26/26)**, LexJS finishes in **190.3 ms** total — **2.38× faster than QuickJS** (`452.0 ms`, winning **26/26**), **1.77× faster than V8 `--jitless`** (`336.6 ms`, winning **21/26**), and faster than full **V8 JIT** on **8 of 26** tests.
-- **Compact, readable codebase.** The entire core engine — NaN-boxed value representation, 4 GB pointer-cage GC, single-pass ES6–ES2023 compiler, bytecode VM, Tier-1 x86-64 JIT, non-SSA Tier-2 unboxed/AVX2 loop optimizer, x86-64-v3/AVX2/FMA3 assembler, native RegExp JIT, backtracking RegExp engine, and JSON parser — is **43,634 lines of pure Lexell** across 11 files, compiling to a **2.1 MB** native CLI executable with no C++ or LLVM dependency.
+- **Compact, readable codebase.** The entire core engine — NaN-boxed value representation, 4 GB pointer-cage GC, single-pass ES6–ES2023 compiler, bytecode VM, Tier-1 x86-64 JIT, non-SSA Tier-2 unboxed/AVX2 loop optimizer, x86-64-v3/AVX2/FMA3 assembler, native RegExp JIT, backtracking RegExp engine, and JSON parser — is **44,243 lines of pure Lexell** across 11 files, compiling to a **2.1 MB** native CLI executable with no C++ or LLVM dependency.
 - **Zero-AST single-pass compilation with lazy parsing.** JavaScript source compiles directly to 32-bit register+accumulator bytecode in one pass without building an intermediate syntax tree, while cold top-level function bodies are pre-scanned lazily and compiled on first invocation (`CodeLoad` 33,532).
 - **Non-SSA Tier-2 loop optimizer & 4-wide AVX2/FMA3 vectorization.** Hot inner loops compile directly from bytecode into unboxed `int32`/`float64` x86-64 machine code with register allocation, LICM array/invariant hoisting, bytecode-level `FlatLoop` inlining, a forward `Fact` pass for preheader bounds-check & overflow elimination, and a transactional straight-line 4-wide AVX2 + FMA3 vectorizer (`NavierStokes` +63%, `Float64Array` & dense JS `Array` kernels).
+- **Adaptive semi-space nursery GC.** The 16 MiB nursery is split into two 8 MiB semi-spaces with a pause-friendly **1.5 MiB** default budget (adaptively growing to **2 MiB** when survival is low). Moderate-survival young objects are copied once into the to-space and aged before promotion, while very low/high-survival workloads take a fast one-space full-promotion path; closures, environments, TypedArrays, ArrayBuffers, and schema prototypes are pretenured so LexJS fast paths never see nursery-resident versions. Old→nursery card edges stay remembered across aging, the Major-GC threshold scales with `maxHeapBytes`, and all-primitive arrays skip transitive scanning.
+- **Cached string hashing.** Heap strings and interned symbols cache their FNV-1a byte hash in `HeapString.hash` / `Heap.symHashes` on first use, resetting on rope flatten, slot reuse, and sweep. This removes repeated full-string hashing for `Map`/`Set` keys and dense property/string workloads.
 - **Modern ES6–ES2023 JavaScript & UTF-16 strings.** Supports classes (`extends`, `super`, `#private` fields/methods, static blocks), arrow functions, destructuring, template literals, spread/rest, `?.`, `??`, `**`, `for..of`, `Symbol`, `Map`/`Set`/`WeakMap`/`WeakSet`, `Promise` + microtask queue, `Proxy`/`Reflect`, generators (`function*`/`yield`/`yield*`), `async`/`await`/`for await`, ES modules (`import`/`export`/`import()`/`import.meta`), opt-in UTF-16 `HSTR_UTF8` strings with an O(1) cursor cache, and the ES6–ES2023 standard library.
 - **Strict `W^X` & zero-leak verified.** Both JS and RegExp JIT code pages are never simultaneously writable and executable (strict `RW` ↔ `RX` `mprotect` transitions), and the moving generational garbage collector is verified with zero leaks under Lexell's `LXL_CHECK=1` allocator checker even with a 2 KB torture-test Nursery.
 
@@ -29,6 +31,8 @@ Measured on an **AMD Ryzen 7 8745HS** running Linux `x86_64` at a **fixed 3.8 GH
 - **QuickJS** — Fabrice Bellard's QuickJS (`2026-06-04`, C bytecode interpreter)
 - **V8 `--jitless`** — Node.js `v26.14.0` running V8's Ignition bytecode interpreter without JIT
 - **V8 JIT** — Node.js `v26.14.0` running V8's full multi-tier optimizing JIT (Sparkplug + Maglev + TurboFan) as the reference ceiling
+
+> **Engine revision note.** The reference table was recorded on 19 December 2026. The adaptive semi-space Nursery/GC pacing and cached string-hash work merged afterward were verified at the same fixed 3.8 GHz clock; they reduce GC collections/minor-GC time (e.g. `PdfJS` minor collections ~63→~50) and improve `Splay` (~+10% in a 3-round pinned-core comparison), while suite-level Octane and SunSpider totals remain within the machine's ~1–2% run-to-run noise.
 
 ### Headline summary (fixed 3.8 GHz)
 
@@ -114,7 +118,7 @@ flowchart LR
     vm -->|"RegExp"| rejit["Native x86-64 RegExp JIT<br/>(js_regex_jit.lxl — AVX2 scan)"]
     t2 -->|"strict W^X RW→RX"| arena["Hot / Cold x86-64 Arena<br/>(scalar + 8-way AVX2 PICs)"]
     jit --> arena
-    vm --- cage["4 GB Pointer Cage & Generational GC<br/>(Cheney Nursery + Bitmap Old Gen)"]
+    vm --- cage["4 GB Pointer Cage & Generational GC<br/>(Adaptive Semi-Space Nursery + Bitmap Old Gen)"]
     arena --- cage
 
     classDef cSlate fill:#334155,stroke:#1e293b,color:#ffffff
@@ -131,8 +135,8 @@ flowchart LR
 
 Key design choices:
 
-1. **Dual-Bank 64-bit NaN-boxing & inline/UTF-16 strings (`js_val.lxl`)** — Every JavaScript value fits in 8 bytes: full IEEE-754 `f64` doubles, signed 32-bit integers, booleans/`null`/`undefined`, 0–6 byte inline strings (stored directly inside the 64-bit value with zero heap allocation, including embedded NULs), and 32-bit byte offsets into the 4 GB pointer cage. Heap strings support fast ASCII/raw-Latin-1 and opt-in UTF-16 `HSTR_UTF8` indexing with an O(1) cursor cache.
-2. **4 GB virtual pointer cage & generational GC (`js_cage.lxl`)** — Heap objects live inside a single `MAP_NORESERVE` 4 GB virtual reservation addressed by 32-bit offsets (`[r14 + u32_off]`). Short-lived objects bump-allocate in a Cheney copying Nursery; survivors promote into non-moving **32-byte and 64-byte paired Old-Gen cells** swept via `tzcnt` bitmaps and tracked by a **512-byte card table** write barrier. Large TypedArrays (`>= 1024` elements) allocate directly in Old Gen, `SCHEMA_ARRAY` cells carry `ARRAY_ALL_PRIM` so GC skips all-numeric arrays, and long string concatenations use iterative lazy ropes.
+1. **Dual-Bank 64-bit NaN-boxing & inline/UTF-16 strings (`js_val.lxl`, `js_cage.lxl`)** — Every JavaScript value fits in 8 bytes: full IEEE-754 `f64` doubles, signed 32-bit integers, booleans/`null`/`undefined`, 0–6 byte inline strings (stored directly inside the 64-bit value with zero heap allocation, including embedded NULs), and 32-bit byte offsets into the 4 GB pointer cage. Heap strings support fast ASCII/raw-Latin-1 and opt-in UTF-16 `HSTR_UTF8` indexing with an O(1) cursor cache, plus lazily cached FNV-1a hashes for heap strings and interned symbols.
+2. **4 GB virtual pointer cage & adaptive generational GC (`js_cage.lxl`)** — Heap objects live inside a single `MAP_NORESERVE` 4 GB virtual reservation addressed by 32-bit offsets (`[r14 + u32_off]`). Short-lived objects bump-allocate in a semi-space Nursery (two 8 MiB halves; adaptive 1.5–2 MiB active budget): moderate-survival infants are copied to to-space and aged once, then promoted; high/low-survival collections use the fast one-space full-promotion path. Pretenured closures/environments/TypedArrays/ArrayBuffers/prototypes stay out of the Nursery so JIT fast paths remain available, and Old→Nursery card edges are re-dirtied when survivors remain. Survivors promote into non-moving **32-byte and 64-byte paired Old-Gen cells** swept via `tzcnt` bitmaps and tracked by a **512-byte card table** write barrier; Major-GC thresholds scale with `maxHeapBytes` (1–4 MiB-old-cell floor). Large TypedArrays (`>= 1024` elements) allocate directly in Old Gen, `SCHEMA_ARRAY` cells carry `ARRAY_ALL_PRIM` so GC skips all-numeric arrays (and no longer queues them for transitive scanning), long string concatenations use iterative lazy ropes, and overflow/drain card scans use unrolled inline user-object fast paths.
 3. **Hidden classes, own-method ICs & scalar/AVX2 polymorphic caches (`js_bc.lxl`, `js_jit.lxl`)** — Object shapes transition through hidden-class schemas (falling back to SwissTable dictionaries for large dynamic maps, with structured 512-prop companion bags on closures). Property and method sites hold cache-line-aligned 64-byte `ICDescriptor64` entries: monomorphic, own-method (`IC_FLAG_METH_OWN`), and 2–4-way polymorphic sites compile to compact inline scalar checks, wider polymorphic sites use a single **8-way AVX2 `vpcmpeqd`/`vpmovmskb`** parallel schema match, and megamorphic lookups/stores/transitions hit direct-mapped `megaProp` / `megaMeth` / `megaTrans` caches with zero runtime bridge calls.
 4. **Single-pass Tier-1 Sparkplug-Lite JIT with VRSR & LBBV cold-branch stubs (`js_jit.lxl`)** — Hot functions compile directly from bytecode to native `x86-64-v3` machine code in one pass with overlapping zero-copy register windows, depth-2 mid-size method/direct inlining, `Class.create()` direct constructor forwarding, final-shape `OP_NEW_CALL` leaf constructor inlining, **Value-Record Scalar Replacement (VRSR)** (eliminating short-lived vector/color allocations into GC-traced stack slots), 256-slot `TypeCtx` + `R12` shape-CSE, LBBV-style cold-branch stubs, and a **two-cursor hot/cold code arena**.
 5. **Non-SSA Tier-2 Optimizing Loop JIT (`js_t2_loop.lxl`, `x64_v3.lxl`)** — Pure hot inner loops compile directly from bytecode (with `FlatLoop` bytecode-level inlining of monomorphic methods, direct calls, and hardware `Math.*` intrinsics) into register-allocated unboxed `int32`/`float64` x86-64 machine code with LICM hoisting of arrays/TypedArrays/properties/globals, a forward linear **`Fact` pass** (64-bit preheader trip-count proofs, overflow-free `UnitIv` increments, grouped bounds-check elimination, preheader dense-array kind hoisting, and `movsd+ucomisd` FP loads), and a **transactional 4-wide AVX2 + FMA3 straight-line vectorizer** with runtime alias checks and exact atomic deoptimization back to Tier-1.
@@ -144,14 +148,14 @@ The standalone CLI binary is **2.1 MB** (`2.0 MB` stripped, `lxlc -O`) compared 
 
 | Engine | Core source LOC | Files | Relative size | Octane 2.0 (3.8 GHz) | Octane / 1K LOC |
 |---|---:|---:|---:|---:|---:|
-| **LexJS v3** (`lexjs/*.lxl`, 2-tier JIT + RegExp JIT) | **43,634** | **11** | **1.0×** | **14,180** | **325** |
-| **QuickJS** (`2026-06-04`, core `.c`/`.h`, no JIT) | 82,256 *(133,771 w/ `intl/`)* | 15 | 1.9× *(3.1×)* | 3,540 | 43 |
-| **V8** (`src/` + `include/`, x64 JS-only, excl. `wasm/` & other arches) | 1,334,748 | 2,912 | 30.6× | 5,549 (`--jitless`) / 72,523 (JIT) | 4.2 / 54 |
-| **V8** (`src/` + `include/`, all targets + WebAssembly) | 1,936,216 | 3,410 | 44.4× | 5,549 (`--jitless`) / 72,523 (JIT) | 2.9 / 37 |
+| **LexJS v3** (`lexjs/*.lxl`, 2-tier JIT + RegExp JIT) | **44,243** | **11** | **1.0×** | **14,180** | **320** |
+| **QuickJS** (`2026-06-04`, core `.c`/`.h`, no JIT) | 82,256 *(133,771 w/ `intl/`)* | 15 | 1.9× *(3.0×)* | 3,540 | 43 |
+| **V8** (`src/` + `include/`, x64 JS-only, excl. `wasm/` & other arches) | 1,334,748 | 2,912 | 30.2× | 5,549 (`--jitless`) / 72,523 (JIT) | 4.2 / 54 |
+| **V8** (`src/` + `include/`, all targets + WebAssembly) | 1,936,216 | 3,410 | 43.8× | 5,549 (`--jitless`) / 72,523 (JIT) | 2.9 / 37 |
 
-For scale, V8's `src/regexp/` subsystem alone (**50,225 LOC**) is larger than the entire LexJS v3 engine (**43,634 LOC**), `src/maglev/` alone is **124,732 LOC** (`2.9×`), and `src/compiler/` alone is **356,628 LOC** (`8.2×`).
+For scale, V8's `src/regexp/` subsystem alone (**50,225 LOC**) is larger than the entire LexJS v3 engine (**44,243 LOC**), `src/maglev/` alone is **124,732 LOC** (`2.8×`), and `src/compiler/` alone is **356,628 LOC** (`8.1×`).
 
-### LexJS v3 module breakdown (**43,634 LOC** across 11 pure-Lexell files)
+### LexJS v3 module breakdown (**44,243 LOC** across 11 pure-Lexell files)
 
 | File | Lines | Role |
 |---|---:|---|
@@ -161,12 +165,12 @@ For scale, V8's `src/regexp/` subsystem alone (**50,225 LOC**) is larger than th
 | [`lexjs/js_regex_bt.lxl`](lexjs/js_regex_bt.lxl) | 533 | Backtracking RegExp AST parser & engine (backreferences & lookarounds) |
 | [`lexjs/x64_v3.lxl`](lexjs/x64_v3.lxl) | 691 | `x86-64-v3` (SSE2 / AVX2 / FMA3 / BMI2) machine-code emitter |
 | [`lexjs/js_regex_jit.lxl`](lexjs/js_regex_jit.lxl) | 1,133 | Native `x86-64` RegExp JIT with AVX2 scanning & `W^X` code arena |
-| [`lexjs/js_cage.lxl`](lexjs/js_cage.lxl) | 3,284 | 4 GB pointer cage, Cheney Nursery, bitmap Major GC, card table, hidden classes, SwissTables, UTF-16/ropes |
+| [`lexjs/js_cage.lxl`](lexjs/js_cage.lxl) | 4,011 | 4 GB pointer cage, adaptive semi-space Nursery + aging/tenuring, bitmap Major GC, card table, cached string hashes, hidden classes, SwissTables, UTF-16/ropes |
 | [`lexjs/js_t2_loop.lxl`](lexjs/js_t2_loop.lxl) | 5,167 | Non-SSA Tier-2 unboxed loop JIT: LICM, `FlatLoop` inlining, `Fact`-pass BCE, 4-wide AVX2/FMA3 vectorizer |
 | [`lexjs/js_compile.lxl`](lexjs/js_compile.lxl) | 6,790 | Single-pass AST-less ES6–ES2023 compiler with lazy function pre-parsing & ES modules |
 | [`lexjs/js_jit.lxl`](lexjs/js_jit.lxl) | 11,529 | Tier-1 x86-64 JIT, strict `W^X` arena, scalar/AVX2 PICs, depth-2 inlining, VRSR, LBBV cold stubs |
 | [`lexjs/js_vm.lxl`](lexjs/js_vm.lxl) | 13,304 | Tier-0 bytecode interpreter, IC pre-warmer, ES6–ES2023 built-ins, O(1) Map/Set, Promises, generators, modules |
-| **Core engine total** | **43,634** | **11 pure-Lexell modules** (+ 118 LOC CLI) |
+| **Core engine total** | **44,243** | **11 pure-Lexell modules** (+ 118 LOC CLI) |
 
 ## Build, run, and benchmark
 
@@ -200,7 +204,7 @@ LXL_CHECK=1 ./lexjs/out/test_v3_m1
 ./lexell/compiler/out/lxlc -O -o lexjs/out/test_v3_m2 lexjs/tests/test_v3_m2.lxl
 LXL_CHECK=1 ./lexjs/out/test_v3_m2
 
-# Milestone 3: Tier-1 JIT, Tier-2 loop JIT, VRSR, Fact-BCE & AVX2/FMA3 vectorization, 2 KB Nursery GC torture test
+# Milestone 3: Tier-1 JIT, Tier-2 loop JIT, VRSR, Fact-BCE & AVX2/FMA3 vectorization, 2 KB Nursery GC torture test, string hash caching, aging/adaptive nursery tests
 ./lexell/compiler/out/lxlc -O -o lexjs/out/test_v3_m3 lexjs/tests/test_v3_m3.lxl
 LXL_CHECK=1 ./lexjs/out/test_v3_m3
 
