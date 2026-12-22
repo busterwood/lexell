@@ -3,8 +3,10 @@
 Status: implemented on `feat/lexweb-cells` (2026-12-22). This note records how the
 browser moves from a supervisor + worker-process model (`lexweb-shell` forking
 `lexweb-net` and one `lexweb-tab` per origin) to a **Cell-based application**:
-Cell 0 is the UI shell, Cell 1 is the network/storage broker, and each origin
-gets a renderer Cell. `lexui-host` remains the external display-server process.
+Cell 0 is the UI shell, one Cell is the embedded display host (`lexui-host`),
+one Cell is the network/storage broker, and each origin gets a renderer Cell.
+`--socket PATH` still connects to an existing external `lexui-host` (used by
+snapshot/replay tooling), and the standalone `lexui-host` binary remains.
 
 ## Why Cells
 
@@ -18,7 +20,8 @@ or duplicated interpreter/JIT code pages per tab.
 | | before | after |
 |---|---|---|
 | shell | process 0 | Cell 0 |
-| network/cache broker | `lexweb-net` process | Cell 1 (broker Cell) |
+| display host (`lexui-host`) | external process | display host Cell (default); external process with `--socket` |
+| network/cache broker | `lexweb-net` process | broker Cell |
 | renderer per origin | `lexweb-tab` process | renderer Cell |
 | isolation | process + Landlock/seccomp | MPK-keyed private heap + per-thread Landlock/seccomp |
 | transport | Unix `SEQPACKET` + `SCM_RIGHTS` | in-process socketpairs owned/tracked by each Cell |
@@ -54,7 +57,12 @@ Migrated modules: `sqlite`, `tls`, `postgres`, `sqlserver`, `oracle`,
 `crypto_ecc`, `http` default client, `tui_ttf` sans cache, `js_jit` active
 VM/JIT/dummy stacks, `js_t2_loop` trace stats, `web_api` active env,
 `css_parse`, `cascade`, `layout`, `paint_lexui`, `arena_dom`, `page_session`
-cosmetic sheet, `brotli_dict`, `lexui` tag salt, `lexui/host/icons` app icons.
+cosmetic sheet, `brotli_dict`, `lexui` tag salt, `lexui/host/icons` app icons,
+`os.environ` env-change log. The display host stores `HostState` in a per-Cell
+slot (`HOST_STATES`) rather than `gHostStates`; `vk_quads`/`lexterm_box` dropped
+their float-bit LUT globals (the conversion is computed directly), and
+`platform_linux` passes the SDL wake fd through `SDL_AddEventWatch` userdata
+instead of a global so the callback is safe from any SDL thread.
 `layout.defaultFontMetrics()` and `page_session.cachedCosmeticSheet()` now return
 owned clones (a borrow into a percell slot cannot escape).
 
@@ -71,6 +79,23 @@ walked.
 
 ## Browser architecture
 
+- **Embedded display host Cell.** `lexui/host/host_core.lxl` contains the host
+  implementation (refactored out of `main.lxl`); the standalone `lexui-host`
+  binary is a small wrapper that installs a `HostWebBridge` for `--listen`, while
+  `lexui/host/cell_entry.lxl` (`runHostCell`) runs the same host core inside a
+  Cell of `lexweb-shell`. The shell creates a private runtime dir/socket path
+  (`launch_linux.createSocketDir`), spawns the host Cell with a
+  `HostCellConfig` channel, and connects with the ordinary `lexui.connect`
+  framed protocol over the Unix socket (socket path removed after connect, while
+  the bound connection stays live). The display host therefore remains
+  protocol-identical: only its endpoint is now a Cell. On normal shutdown
+  `closeHostUi` closes the app socket; `--exit-on-app-disconnect` ends the host
+  loop and the shell joins the host Cell handle. `--socket PATH` keeps the old
+  external host process path for snapshot/replay and debugging. The host Cell
+  program does not include the HTTP web UI server: `host_core` calls an optional
+  `HostWebBridge` record of named function values; only the standalone
+  `lexui-host` binary installs the bridge, so the browser Cell program never
+  pulls in `httpserver` (and its signal/global dependencies).
 - `lexweb/ipc/cellmgr.lxl` replaces the process supervisor. `CellMgr` owns the
   socketpairs, portal paths and `cell.Handle[int]`s. `start` creates the broker
   Cell with `lexweb/net/net_daemon.runCellWorker` fed by a
@@ -101,7 +126,9 @@ walked.
   Cell build (non-cell builds keep `/proc/self/statm`). `browserMemStats`
   partitions process RSS into tabs (sum of renderer Cell mapped KiB), net
   (broker Cell reported over `NRPC_STATS`), shell (remainder) and the external
-  `lexui-host`; `procCount` remains the logical component count.
+  `lexui-host`; with the embedded display host its memory is part of the same
+  process RSS and the shell remainder, `hostEmbedded` flags the extra logical
+  component in `procCount`, and `hostPid` stays 0.
 
 ## Validation
 
@@ -140,12 +167,15 @@ walked.
 
 ## Limits and next steps
 
-- **32 Cell slots** total (Cell 0 + broker + at most 30 origin renderer Cells).
-  Distinct-origin tabs beyond that fail to spawn and are reported as crashed
-  tabs; same-origin tabs share. A future LRU origin eviction could lift this.
-- **`lexui-host` and the standalone daemons**: the display server stays a
-  separate process; `lexweb-net`/`lexweb-tab` binaries remain for corpus replay
-  and daemon tests, and `lexweb/corpus/replay_headless.lxl` still forks them.
+- **32 Cell slots** total (Cell 0 + embedded display host + broker + at most 29
+  origin renderer Cells). Distinct-origin tabs beyond that fail to spawn and
+  are reported as crashed tabs; same-origin tabs share. A future LRU origin
+  eviction could lift this.
+- **Standalone daemons and `--socket`**: the default GUI browser now embeds the
+  display host, broker and renderers as Cells, but `--socket PATH` still uses an
+  external `lexui-host` process and the `lexweb-net`/`lexweb-tab` binaries
+  remain for corpus replay/daemon tests; `lexweb/corpus/replay_headless.lxl`
+  still forks them.
 - **IPC transport**: the first migration keeps the existing framed protocol
   over in-process socketpairs (descriptor ownership + `SCM_RIGHTS` RoBufs).
   A later step can move shell<->broker<->renderer traffic to typed

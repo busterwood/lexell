@@ -1,8 +1,9 @@
 // lexweb: Native cell-based LexWeb Browser binary built on LexUI + shell_ui.
-// Connects to `lexui-host` via launch_linux (Linux Vulkan/Wayland/X11) or runs
-// deterministically with `--headless`. Pure event-driven main loop guarantees
-// 0 quiescent wakeups/sec when idle.
+// Runs the display host (lexui-host) as an embedded Cell by default, or connects to an
+// existing lexui-host given by --socket; `--headless` runs without a display host.
+// Pure event-driven main loop guarantees 0 quiescent wakeups/sec when idle.
 
+import "cell"
 import "fs"
 import "math"
 import "os"
@@ -11,6 +12,7 @@ import "strings"
 import "time"
 import "../../lexui/client/launch_linux"
 import "../../lexui/client/lexui"
+import "../../lexui/host/cell_entry"
 import "../../lexui/host/themes"
 import "../ipc/shm"
 import "./shell_ui"
@@ -38,7 +40,7 @@ fn die(msg: &str): never {
 
 fn printHelp() {
     println("Usage: lexweb [options] [URL]")
-    println("  --socket PATH      Connect to an existing lexui-host socket")
+    println("  --socket PATH      Connect to an existing lexui-host socket (default: embedded host Cell)")
     println("  --url URL          Initial URL to open (http://, https://, warc://<slug>, about:blank)")
     println("  --warc FILE        Load an ISO 28500 WARC/1.1 archive into the initial tab")
     println("  --corpus-dir DIR   Directory for warc://<slug> lookup (default: lexweb/corpus/warc)")
@@ -236,6 +238,67 @@ fn runHeadless(cfg: &LexwebCli) {
     shell_ui.shutdownMultiProc(mut &app)
 }
 
+/// Starts lexui-host inside a Cell of this process (the default GUI path). The host Cell
+/// binds the ordinary Unix socket and speaks the same LexUI wire protocol; Cell 0 simply
+/// connects to it via lexui.connect. The Cell handle is kept so shutdown can join it.
+fn startEmbeddedHost(outHandle: mut &Option[cell.Handle[int]]): Result[lexui.Ui, str] {
+    let dirRes = launch_linux.createSocketDir()
+    if dirRes.isErr() { return Err(dirRes.unwrapErr()) }
+    let sd = dirRes.unwrap()
+    let cell.Pipe{tx: cfgTx0, rx: cfgRx} = cell.channel[cell_entry.HostCellConfig](2)
+    let spRes = cell.spawn(cell_entry.runHostCell, cfgRx)
+    if spRes.isErr() {
+        let _rm = fs.removeAll(&sd.dir)
+        return Err("spawn lexui-host Cell: " + spRes.unwrapErr().toStr())
+    }
+    let handle = spRes.unwrap()
+    {
+        var tx = cfgTx0
+        let _sent = tx.send(cell_entry.HostCellConfig{
+            socketPath: sd.path.clone(), controlSocket: "", headless: false,
+            webListen: "", webCert: "", webKey: ""
+        })
+    }
+    let deadline = time.monotonicNs() + 5000000000
+    var uiOpt: Option[lexui.Ui] = None
+    while time.monotonicNs() < deadline {
+        match lexui.connect(&sd.path) {
+            Ok(u) { uiOpt = Some(u); break }
+            Err(_) {}
+        }
+        time.sleepMs(10)
+    }
+    if uiOpt.isNone() {
+        // Drop the handle (cancels the Cell) before reporting startup failure.
+        let _dropHandle = handle
+        let _rm = fs.removeAll(&sd.dir)
+        return Err("embedded lexui-host Cell did not bind its socket within 5s")
+    }
+    let _rm = fs.removeAll(&sd.dir)
+    outHandle = Some(handle)
+    return Ok(uiOpt.unwrap())
+}
+
+/// Closes the UI connection and waits for the embedded host Cell (or the launched host
+/// process when --socket was used) to finish its shutdown.
+fn closeHostUi(ui: mut &lexui.Ui, ownedHost: mut &Option[proc.Child], embeddedHost: mut &Option[cell.Handle[int]]) {
+    if embeddedHost.isSome() {
+        ui.close()
+        match replace(mut &embeddedHost, None) {
+            Some(ch) {
+                var hh = ch
+                match hh.join() {
+                    Ok(_) {}
+                    Err(f) { eprintln("lexweb: embedded lexui-host Cell ended: " + f.toStr()) }
+                }
+            }
+            None {}
+        }
+    } else {
+        launch_linux.close(ui, ownedHost)
+    }
+}
+
 fn main() {
     shm.ignoreSigpipe()
     let args = os.arguments()
@@ -253,7 +316,13 @@ fn main() {
     }
 
     var ownedHost: Option[proc.Child] = None
-    var ui = match launch_linux.connect(&cfg.sockPath, mut &ownedHost) {
+    var embeddedHost: Option[cell.Handle[int]] = None
+    let hostRes = if len(cfg.sockPath) > 0 {
+        launch_linux.connect(&cfg.sockPath, mut &ownedHost)
+    } else {
+        startEmbeddedHost(mut &embeddedHost)
+    }
+    var ui = match hostRes {
         Ok(u) { u }
         Err(e) { die(&e) }
     }
@@ -270,11 +339,12 @@ fn main() {
     }
     if appRes.isErr() {
         let e = appRes.unwrapErr()
-        launch_linux.close(mut &ui, mut &ownedHost)
+        closeHostUi(mut &ui, mut &ownedHost, mut &embeddedHost)
         die(&e)
     }
     var app = appRes.unwrap()
     match &ownedHost { Some(ch) { app.mp.hostPid = ch.pid() } None {} }
+    if embeddedHost.isSome() { app.mp.hostEmbedded = true }
     if cfg.themeId >= 0 { app.pendingThemeId = cfg.themeId }
     app.tabRamBudgetKiB = cfg.tabRamBudgetMb * 1024
 
@@ -288,7 +358,7 @@ fn main() {
     shell_ui.renderFrame(mut &ui, mut &app, initMs)
     if !ui.commitFrame() {
         shell_ui.shutdownMultiProc(mut &app)
-        launch_linux.close(mut &ui, mut &ownedHost)
+        closeHostUi(mut &ui, mut &ownedHost, mut &embeddedHost)
         die(&"initial commitFrame failed")
     }
 
@@ -327,5 +397,5 @@ fn main() {
     }
 
     shell_ui.shutdownMultiProc(mut &app)
-    launch_linux.close(mut &ui, mut &ownedHost)
+    closeHostUi(mut &ui, mut &ownedHost, mut &embeddedHost)
 }

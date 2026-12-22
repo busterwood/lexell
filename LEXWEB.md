@@ -23,7 +23,7 @@ LexWeb is a clean-room desktop web browser built on [LexUI](LEXUI.md), with no C
 - **Sandboxed per-site tabs.** Each origin runs in its own renderer Cell with a private MPK-keyed heap and a per-thread Landlock + seccomp-BPF sandbox. A faulting or misbehaving tab is contained as a `CellFault` and will not freeze the toolbar or crash the rest of your tabs — just press `F5` or click **Reload**.
 - **Built-in ad & tracker shield.** Common tracking scripts and pixels are blocked automatically with a live counter in the toolbar, with no extensions to install.
 - **Familiar everyday controls.** Persistent bookmarks and history with instant address-bar autocomplete, per-tab zoom (`Ctrl++` / `Ctrl+-` / `Ctrl+0`), `Ctrl+Click` background tabs, 14 dark and light themes (`Obsidian Glass`, `Nordic Paper`, `Cupertino`, and more), and a pop-out **Inspect** window (`F12`) for Network, Console, Elements, and Performance.
-- **Small native footprint.** The full browser suite (`lexweb-shell`, `lexweb-tab`, `lexweb-net`, `lexweb-media`, and `lexui-host`) compiles to **~20 MB** total on disk (with `61,017` core engine LOC in `lexweb/{shell,net,dom,css,js}/` plus the [LexJS](LEXJS.md) v3 JavaScript engine). `lexweb-shell` now embeds the broker and renderer Cells; the standalone `lexweb-net`/`lexweb-tab` binaries remain for corpus replay and daemon tests.
+- **Small native footprint.** The full browser suite (`lexweb-shell`, `lexweb-tab`, `lexweb-net`, `lexweb-media`, and `lexui-host`) compiles to **~20 MB** total on disk (with `61,017` core engine LOC in `lexweb/{shell,net,dom,css,js}/` plus the [LexJS](LEXJS.md) v3 JavaScript engine). `lexweb-shell` now embeds the display host (`lexui-host`), broker and renderer Cells; the standalone `lexui-host`/`lexweb-net`/`lexweb-tab` binaries remain for `--socket` attachment, snapshot tooling, corpus replay and daemon tests.
 
 ## Screenshots
 
@@ -55,16 +55,16 @@ Fast, distraction-free reading with table-of-contents navigation and crisp typog
 
 ## Memory & footprint
 
-The browser is one process containing Cells (Cell 0 shell + one broker Cell + up to 30
-per-origin renderer Cells; `lexui-host` remains a separate display-server process). Cells have
-private heaps, so the status bar reports the active renderer Cell's mapped heap as `Tab` and the
-browser process RSS (plus the owned host) as `Total`.
+The browser is one process containing Cells (Cell 0 shell + one embedded `lexui-host` display
+host Cell + one broker Cell + up to 29 per-origin renderer Cells; `--socket PATH` can still
+attach an external host). Cells have private heaps, so the status bar reports the active
+renderer Cell's mapped heap as `Tab` and the browser process RSS as `Total`.
 
 | Metric | Value |
 |---|---:|
 | Browser process (shell + broker + renderer Cells) | one address space; ~11 MiB total RSS for a headless Wikipedia WARC run (`LXL_CHECK=1`) |
 | Renderer Cell | private MPK-keyed heap; same-origin tabs share one Cell |
-| Cell slots | 32 total (Cell 0 + broker + up to 30 origin Cells) |
+| Cell slots | 32 total (Cell 0 + host + broker + up to 29 origin Cells) |
 | Sleeping background tab (`[Z]`, evicted under budget) | **0 MiB** tab heap (its Cell is reclaimed) |
 | Default total tab memory cap (`--tab-ram-budget-mb`) | 256 MiB |
 | Quiescent CPU wakeups when idle | **0.00 / sec** |
@@ -124,7 +124,7 @@ From the repository root:
 # Build all LexWeb binaries (-O) into lexweb/out/
 ./lexweb/tools/build.sh
 
-# Launch LexWeb (starts lexui-host and runs the shell, broker and per-origin tabs as Cells)
+# Launch LexWeb (runs the display host, shell, broker and per-origin tabs as Cells)
 ./lexweb/out/lexweb-shell https://en.wikipedia.org/wiki/Niklaus_Wirth
 ```
 
@@ -178,7 +178,7 @@ Usage: lexweb [options] [URL]
 - **Media & video.** Static images (PNG, JPEG, WebP, SVG, BMP, QOI) and web fonts (TTF, WOFF, WOFF2) are built in; streaming video/audio playback (MSE/EME/DRM) and WebRTC are not yet implemented.
 - **Complex web apps.** Many modern JavaScript sites (including React/Preact/Lit/Web Components pages, GitHub, Reddit, The Guardian, BBC News, MDN, Wikipedia, and Hacker News) render and run interactively, though very large single-page web apps, browser extensions, and rich WYSIWYG editors may still hit unimplemented Web APIs.
 - **Early security posture.** Renderer Cells run with MPK-keyed private heaps plus a per-thread Linux Landlock + seccomp-BPF sandbox and per-origin isolation, and the broker Cell enforces HTTPS/TLS 1.3, HSTS, CORS, CSP, and SameSite cookies, but LexWeb is an independent young browser and has not undergone a third-party security audit.
-- **Cell architecture.** The shell, broker and renderer tabs are Cells in one process. The standalone `lexweb-tab`/`lexweb-net` binaries remain for corpus replay and daemon tests, and `lexui-host` is still an external display-server process. See [lexell/design/lexweb-cells.md](lexell/design/lexweb-cells.md).
+- **Cell architecture.** The display host (`lexui-host`), shell, broker and renderer tabs are Cells in one process. The standalone `lexui-host`, `lexweb-tab` and `lexweb-net` binaries remain for `--socket` mode, snapshot tooling, corpus replay and daemon tests. See [lexell/design/lexweb-cells.md](lexell/design/lexweb-cells.md).
 
 ## More documentation
 

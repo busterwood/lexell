@@ -37,6 +37,7 @@ TESTS=(
     lexweb/tests/test_devtools_headless.lxl
     lexweb/tests/test_multiprocess_tab.lxl
     lexweb/tests/test_cell_browser.lxl
+    lexweb/tests/test_host_cell.lxl
 )
 
 TEST_COUNT=0
@@ -46,7 +47,10 @@ for t in "${TESTS[@]}"; do
     TEST_COUNT=$((TEST_COUNT + 1))
     echo ""
     echo "--- [$TEST_COUNT/${#TESTS[@]}] $t ---"
-    if [[ "$t" == lexui/* ]] || grep -q 'lexui/' "$t"; then
+    if [[ "$t" == *test_host_cell.lxl ]]; then
+        # the embedded display host uses the real Linux platform (headless SDL mode)
+        "$LXLC" -L lexui/host/plat_linux "$t" -O -o "$bin"
+    elif [[ "$t" == lexui/* ]] || grep -q 'lexui/' "$t"; then
         "$LXLC" -L lexui/host/plat_headless "$t" -O -o "$bin"
     else
         "$LXLC" "$t" -O -o "$bin"
