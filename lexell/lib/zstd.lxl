@@ -1,364 +1,1957 @@
-// zstd: Zstandard compression and decompression over libzstd.
+// zstd: pure-Lexell Zstandard (RFC 8878) compression and decompression,
+// plus XXH64 checksums and RFC 8878 dictionary support.
 //
-// One-shot helpers:
-//   compress / compressLevel / decompress / decompressMax
-//   minLevel / maxLevel / defaultLevel / versionNumber
-//
-// Streaming types (RAII: drop() frees the underlying ZSTD_CCtx / ZSTD_DCtx):
-//   Compressor (newCompressor(level)): setChecksum, write, flush, finish
-//   Decompressor (newDecompressor()): setMaxOut, write, finish
-//
-// All decompression entry points enforce an output size limit (default 64 MiB,
-// DEFAULT_MAX_OUT) to guard against decompression bombs. Pass a custom maxOut
-// (or -1 for unlimited) via decompressMax or Decompressor.setMaxOut.
+// No C / libzstd dependency: the codec can be linked into static binaries.
 
-import "ffi"
+import "binary"
 import "io"
 
-extern "zstd" fn ZSTD_versionNumber(): u32
-extern "zstd" fn ZSTD_isError(code: u64): u32
-extern "zstd" fn ZSTD_getErrorName(code: u64): str
-extern "zstd" fn ZSTD_compressBound(srcSize: int): u64
-extern "zstd" fn ZSTD_minCLevel(): i32
-extern "zstd" fn ZSTD_maxCLevel(): i32
-extern "zstd" fn ZSTD_defaultCLevel(): i32
-extern "zstd" fn ZSTD_createCCtx(): ptr
-extern "zstd" fn ZSTD_freeCCtx(cctx: ptr): u64
-extern "zstd" fn ZSTD_compressCCtx(cctx: ptr, dst: mut &[byte], dstCap: int, src: &[byte], srcSize: int, level: i32): u64
-extern "zstd" fn ZSTD_CCtx_setParameter(cctx: ptr, param: i32, value: i32): u64
-extern "zstd" fn ZSTD_compressStream2(cctx: ptr, output: ptr, input: ptr, endOp: i32): u64
-extern "zstd" fn ZSTD_createDCtx(): ptr
-extern "zstd" fn ZSTD_freeDCtx(dctx: ptr): u64
-extern "zstd" fn ZSTD_decompressStream(dctx: ptr, output: ptr, input: ptr): u64
-extern "zstd" fn ZSTD_CStreamOutSize(): u64
-extern "zstd" fn ZSTD_DStreamOutSize(): u64
-
-// ZSTD_inBuffer / ZSTD_outBuffer layout on Linux x86-64:
-//   offset 0:  void* / const void* (8 bytes, ptr index 0)
-//   offset 8:  size_t size         (8 bytes)
-//   offset 16: size_t pos          (8 bytes)
-const ZBUF_SIZE: int = 24
-const ZBUF_PTR_IDX: int = 0
-const ZBUF_SIZE_OFF: int = 8
-const ZBUF_POS_OFF: int = 16
-
-const ZSTD_C_COMPRESSION_LEVEL: i32 = 100
-const ZSTD_C_CHECKSUM_FLAG: i32 = 201
-
-const ZSTD_E_CONTINUE: i32 = 0
-const ZSTD_E_FLUSH: i32 = 1
-const ZSTD_E_END: i32 = 2
-
-const CHUNK_SIZE: int = 65536
-
-// Default maximum decompressed output size (64 MiB).
 pub const DEFAULT_MAX_OUT: int = 67108864
 
-pub type Error = record {
-    msg: str
-}
+const MIN_LEVEL: int = -5
+const MAX_LEVEL: int = 22
+const DEFAULT_LEVEL: int = 3
+// Compatibility value for versionNumber; not the version of a linked library.
+const PURE_ZSTD_VERSION: int = 10507
 
+const MAX_BLOCK_SIZE: int = 131072
+const STREAM_WIN_LOG: int = 21
+const STREAM_WIN_SIZE: int = 2097152
+
+const ZSTD_MAGIC: int = 0xfd2fb528
+const DICT_MAGIC: int = 0xec30a437
+
+const XXH_P1: u64 = 0x9e3779b185ebca87
+const XXH_P2: u64 = 0xc2b2ae3d27d4eb4f
+const XXH_P3: u64 = 0x165667b19e3779f9
+const XXH_P4: u64 = 0x85ebca77c2b2ae63
+const XXH_P5: u64 = 0x27d4eb2f165667c5
+
+const LL_BASE: []int = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    16, 18, 20, 22, 24, 28, 32, 40, 48, 64, 128, 256, 512,
+    1024, 2048, 4096, 8192, 16384, 32768, 65536
+]
+const LL_EXTRA: []int = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9,
+    10, 11, 12, 13, 14, 15, 16
+]
+const ML_BASE: []int = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+    19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34,
+    35, 37, 39, 41, 43, 47, 51, 59, 67, 83, 99, 131, 259, 515,
+    1027, 2051, 4099, 8195, 16387, 32771, 65539
+]
+const ML_EXTRA: []int = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9,
+    10, 11, 12, 13, 14, 15, 16
+]
+
+const LL_DEF_NORM: []int = [
+    4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1,
+    -1, -1, -1, -1
+]
+const ML_DEF_NORM: []int = [
+    1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    -1, -1, -1, -1, -1, -1, -1
+]
+const OF_DEF_NORM: []int = [
+    1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1
+]
+
+pub type Error = record { msg: str }
 pub fn (e: &Error) toStr(): str { return e.msg.clone() }
+fn errCorrupt(detail: &str): Error { return Error{msg: "zstd: " + detail} }
 
-fn zerr(op: &str, code: u64): Error {
-    return Error{msg: "zstd: " + op + ": " + ZSTD_getErrorName(code)}
+pub fn versionNumber(): int { return PURE_ZSTD_VERSION }
+pub fn minLevel(): int { return MIN_LEVEL }
+pub fn maxLevel(): int { return MAX_LEVEL }
+pub fn defaultLevel(): int { return DEFAULT_LEVEL }
+
+fn checkLevel(level: int): Result[Unit, Error] {
+    if level < MIN_LEVEL || level > MAX_LEVEL {
+        return Err(Error{msg: "zstd: invalid compression level " + intToStr(level) + " (expected " + intToStr(MIN_LEVEL) + ".." + intToStr(MAX_LEVEL) + ")"})
+    }
+    return Ok(Unit{})
 }
 
-fn getU64(m: &ffi.Mem, off: int): u64 {
-    let b0 = u64(m.get(off))
-    let b1 = u64(m.get(off + 1)) << 8
-    let b2 = u64(m.get(off + 2)) << 16
-    let b3 = u64(m.get(off + 3)) << 24
-    let b4 = u64(m.get(off + 4)) << 32
-    let b5 = u64(m.get(off + 5)) << 40
-    let b6 = u64(m.get(off + 6)) << 48
-    let b7 = u64(m.get(off + 7)) << 56
-    return b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7
+fn highBit32(v: int): int { return 31 - u32(v).leadingZeros() }
+
+// ---------------------------------------------------------------- XXH64
+
+fn rotl64(x: u64, r: int): u64 { return (x << r) | (x >> (64 - r)) }
+fn xxhRound(acc: u64, input: u64): u64 { return rotl64(acc +% (input *% XXH_P2), 31) *% XXH_P1 }
+fn xxhMergeRound(acc: u64, val: u64): u64 { return ((acc ^ xxhRound(u64(0), val)) *% XXH_P1) +% XXH_P4 }
+
+type Xxh64State = record {
+    v1: u64; v2: u64; v3: u64; v4: u64
+    totalLen: u64
+    mem: []byte
+    memSize: int
 }
 
-fn setU64(m: mut &ffi.Mem, off: int, v: u64) {
-    m.set(off, byte(v & 255))
-    m.set(off + 1, byte((v >> 8) & 255))
-    m.set(off + 2, byte((v >> 16) & 255))
-    m.set(off + 3, byte((v >> 24) & 255))
-    m.set(off + 4, byte((v >> 32) & 255))
-    m.set(off + 5, byte((v >> 40) & 255))
-    m.set(off + 6, byte((v >> 48) & 255))
-    m.set(off + 7, byte((v >> 56) & 255))
-}
-
-// Library version encoded as major*10000 + minor*100 + release.
-pub fn versionNumber(): int { return int(ZSTD_versionNumber()) }
-pub fn minLevel(): int { return int(ZSTD_minCLevel()) }
-pub fn maxLevel(): int { return int(ZSTD_maxCLevel()) }
-pub fn defaultLevel(): int { return int(ZSTD_defaultCLevel()) }
-
-// ---- owned contexts
-
-type CCtxGuard = record {
-    p: ptr
-}
-
-fn (g: mut &CCtxGuard) drop() {
-    if !isNull(g.p) {
-        let _ = ZSTD_freeCCtx(g.p)
-        g.p = nullPtr()
+fn newXxh64(seed: u64): Xxh64State {
+    return Xxh64State{
+        v1: seed +% XXH_P1 +% XXH_P2, v2: seed +% XXH_P2, v3: seed, v4: seed -% XXH_P1,
+        totalLen: u64(0), mem: array(32, byte(0)), memSize: 0
     }
 }
 
-// ---- one-shot compression
-
-// Compress data at the default Zstandard level (3).
-pub fn compress(data: &str): Result[str, Error] {
-    return compressLevel(data, defaultLevel())
+fn (x: mut &Xxh64State) reset(seed: u64) {
+    x.v1 = seed +% XXH_P1 +% XXH_P2
+    x.v2 = seed +% XXH_P2
+    x.v3 = seed
+    x.v4 = seed -% XXH_P1
+    x.totalLen = u64(0)
+    x.memSize = 0
 }
 
-// Compress data at an explicit Zstandard level (minLevel()..maxLevel()).
+fn (x: mut &Xxh64State) updateRange(data: &[byte], start: int, count: int) {
+    if count <= 0 { return }
+    x.totalLen = x.totalLen +% u64(count)
+    var p = start
+    let end = start + count
+    if x.memSize + count < 32 {
+        for i in 0..count { x.mem[x.memSize + i] = data[start + i] }
+        x.memSize += count
+        return
+    }
+    if x.memSize > 0 {
+        let fill = 32 - x.memSize
+        for i in 0..fill { x.mem[x.memSize + i] = data[p + i] }
+        x.v1 = xxhRound(x.v1, binary.readU64LE(&x.mem, 0))
+        x.v2 = xxhRound(x.v2, binary.readU64LE(&x.mem, 8))
+        x.v3 = xxhRound(x.v3, binary.readU64LE(&x.mem, 16))
+        x.v4 = xxhRound(x.v4, binary.readU64LE(&x.mem, 24))
+        p += fill
+        x.memSize = 0
+    }
+    if p + 32 <= end {
+        var v1 = x.v1; var v2 = x.v2; var v3 = x.v3; var v4 = x.v4
+        let limit = end - 32
+        while p <= limit {
+            v1 = xxhRound(v1, binary.readU64LE(data, p))
+            v2 = xxhRound(v2, binary.readU64LE(data, p + 8))
+            v3 = xxhRound(v3, binary.readU64LE(data, p + 16))
+            v4 = xxhRound(v4, binary.readU64LE(data, p + 24))
+            p += 32
+        }
+        x.v1 = v1; x.v2 = v2; x.v3 = v3; x.v4 = v4
+    }
+    if p < end {
+        let rem = end - p
+        for i in 0..rem { x.mem[i] = data[p + i] }
+        x.memSize = rem
+    }
+}
+
+fn (x: &Xxh64State) digest(): u64 {
+    var h = u64(0)
+    if x.totalLen >= u64(32) {
+        let m = rotl64(x.v1, 1) +% rotl64(x.v2, 7) +% rotl64(x.v3, 12) +% rotl64(x.v4, 18)
+        h = xxhMergeRound(xxhMergeRound(xxhMergeRound(xxhMergeRound(m, x.v1), x.v2), x.v3), x.v4)
+    } else {
+        h = x.v3 +% XXH_P5
+    }
+    h = h +% x.totalLen
+    var p = 0
+    let n = x.memSize
+    while p + 8 <= n {
+        let k1 = xxhRound(u64(0), binary.readU64LE(&x.mem, p))
+        h = (rotl64(h ^ k1, 27) *% XXH_P1) +% XXH_P4
+        p += 8
+    }
+    if p + 4 <= n {
+        let k32 = u64(binary.readU32LE(&x.mem, p))
+        h = (rotl64(h ^ (k32 *% XXH_P1), 23) *% XXH_P2) +% XXH_P3
+        p += 4
+    }
+    while p < n {
+        h = rotl64(h ^ (u64(x.mem[p]) *% XXH_P5), 11) *% XXH_P1
+        p += 1
+    }
+    h = (h ^ (h >> 33)) *% XXH_P2
+    h = (h ^ (h >> 29)) *% XXH_P3
+    return h ^ (h >> 32)
+}
+
+pub fn xxh64(data: &str): u64 { return xxh64Seed(data, u64(0)) }
+
+pub fn xxh64Seed(data: &str, seed: u64): u64 {
+    var st = newXxh64(seed)
+    let b = data.bytes()
+    st.updateRange(b, 0, len(b))
+    return st.digest()
+}
+
+// ---------------------------------------------------------------- Backward & Forward Bitstreams
+
+type BitReaderRev = value record {
+    start: int; ptr: int; bits: u64; consumed: int; maxConsumed: int
+}
+
+const BR_UNFINISHED: int = 0
+const BR_END_OF_BUF: int = 1
+const BR_COMPLETED: int = 2
+const BR_OVERFLOW: int = 3
+
+fn initBitReaderRev(src: &[byte], start: int, end: int): Result[BitReaderRev, Error] {
+    let sz = end - start
+    if sz <= 0 { return Err(errCorrupt("empty backward bitstream")) }
+    let last = int(src[end - 1])
+    if last == 0 { return Err(errCorrupt("corrupt backward bitstream sentinel")) }
+    let initConsumed = 8 - highBit32(last)
+    if sz >= 8 {
+        let p = end - 8
+        return Ok(BitReaderRev{start: start, ptr: p, bits: binary.readU64LE(src, p), consumed: initConsumed, maxConsumed: 64})
+    }
+    var w = u64(0)
+    let shiftBase = (8 - sz) * 8
+    for i in 0..sz { w = w | (u64(src[start + i]) << (shiftBase + i * 8)) }
+    return Ok(BitReaderRev{start: start, ptr: start, bits: w, consumed: initConsumed, maxConsumed: sz * 8})
+}
+
+fn (br: mut &BitReaderRev) reload(src: &[byte]): int {
+    if br.ptr == br.start && br.consumed > br.maxConsumed { return BR_OVERFLOW }
+    if br.ptr > br.start {
+        let back = br.consumed >> 3
+        if back > 0 {
+            if br.ptr - back >= br.start {
+                br.ptr -= back
+                br.consumed = br.consumed & 7
+                br.bits = binary.readU64LE(src, br.ptr)
+                return BR_UNFINISHED
+            }
+            let actual = br.ptr - br.start
+            br.ptr = br.start
+            br.consumed -= actual << 3
+            br.bits = binary.readU64LE(src, br.start)
+        } else {
+            return BR_UNFINISHED
+        }
+    }
+    if br.consumed < br.maxConsumed { return BR_END_OF_BUF }
+    if br.consumed == br.maxConsumed { return BR_COMPLETED }
+    return BR_OVERFLOW
+}
+
+fn (br: &BitReaderRev) peekBits(nbBits: int): int {
+    if nbBits <= 0 || br.consumed >= 64 { return 0 }
+    return int((br.bits << br.consumed) >> (64 - nbBits))
+}
+
+fn (br: mut &BitReaderRev) readBits(nbBits: int): int {
+    if nbBits <= 0 { return 0 }
+    let val = if br.consumed >= 64 { 0 } else { int((br.bits << br.consumed) >> (64 - nbBits)) }
+    br.consumed += nbBits
+    return val
+}
+
+fn (br: &BitReaderRev) isFinished(): bool { return br.ptr == br.start && br.consumed == br.maxConsumed }
+fn (br: &BitReaderRev) isOverflow(): bool { return br.ptr == br.start && br.consumed > br.maxConsumed }
+
+type BitWriterFwd = record { buf: []byte; acc: u64; bitPos: int }
+
+fn newBitWriterFwd(): BitWriterFwd { return BitWriterFwd{buf: [], acc: u64(0), bitPos: 0} }
+
+fn (bw: mut &BitWriterFwd) reset() {
+    bytesTrunc(mut &bw.buf, 0)
+    bw.acc = u64(0)
+    bw.bitPos = 0
+}
+
+fn (bw: mut &BitWriterFwd) addBits(val: u64, nbBits: int) {
+    if nbBits <= 0 { return }
+    let v = val & ((u64(1) << nbBits) -% u64(1))
+    if bw.bitPos + nbBits > 56 {
+        while bw.bitPos >= 8 {
+            append(mut &bw.buf, byte(bw.acc & u64(0xff)))
+            bw.acc = bw.acc >> 8
+            bw.bitPos -= 8
+        }
+    }
+    bw.acc = bw.acc | (v << bw.bitPos)
+    bw.bitPos += nbBits
+}
+
+fn (bw: mut &BitWriterFwd) finish() {
+    bw.acc = bw.acc | (u64(1) << bw.bitPos)
+    bw.bitPos += 1
+    while bw.bitPos > 0 {
+        append(mut &bw.buf, byte(bw.acc & u64(0xff)))
+        bw.acc = bw.acc >> 8
+        bw.bitPos -= 8
+    }
+    bw.acc = u64(0)
+    bw.bitPos = 0
+}
+
+// ---------------------------------------------------------------- FSE (Finite State Entropy)
+
+type NCountHeader = record { tableLog: int; maxSym: int; bytesRead: int; norm: []int }
+
+fn readNCount(src: &[byte], pos: int, end: int, maxSymbolAllowed: int, maxLogAllowed: int): Result[NCountHeader, Error] {
+    let avail = end - pos
+    if avail < 1 { return Err(errCorrupt("truncated FSE header")) }
+    let maxBitsTotal = avail * 8
+    let tableLog = (int(src[pos]) & 0x0f) + 5
+    if tableLog > maxLogAllowed { return Err(errCorrupt("FSE accuracy log exceeds maximum")) }
+
+    var bitPos = 4
+    var remaining = (1 << tableLog) + 1
+    var threshold = 1 << tableLog
+    var nbBits = tableLog + 1
+    var charnum = 0
+    var previous0 = false
+    var norm = array(maxSymbolAllowed + 2, 0)
+
+    while remaining > 1 && charnum <= maxSymbolAllowed {
+        if previous0 {
+            var repeat = true
+            while repeat {
+                if bitPos + 2 > maxBitsTotal { return Err(errCorrupt("truncated FSE zero-run")) }
+                let byteIdx = pos + (bitPos >> 3)
+                var raw = int(src[byteIdx])
+                if byteIdx + 1 < end { raw = raw | (int(src[byteIdx + 1]) << 8) }
+                let zc = (raw >> (bitPos & 7)) & 3
+                bitPos += 2
+                charnum += zc
+                if zc < 3 { repeat = false }
+            }
+            if charnum > maxSymbolAllowed + 1 { return Err(errCorrupt("FSE symbol count overflow")) }
+            if charnum > maxSymbolAllowed { break }
+        }
+
+        let maxVal = (2 * threshold - 1) - remaining
+        let byteIdx = pos + (bitPos >> 3)
+        if byteIdx >= end { return Err(errCorrupt("truncated FSE distribution")) }
+        var raw = int(src[byteIdx])
+        if byteIdx + 1 < end { raw = raw | (int(src[byteIdx + 1]) << 8) }
+        if byteIdx + 2 < end { raw = raw | (int(src[byteIdx + 2]) << 16) }
+        let shifted = raw >> (bitPos & 7)
+
+        var count = 0
+        let low = shifted & (threshold - 1)
+        if low < maxVal {
+            count = low
+            bitPos += nbBits - 1
+        } else {
+            count = shifted & ((1 << nbBits) - 1)
+            if count >= threshold { count -= maxVal }
+            bitPos += nbBits
+        }
+        if bitPos > maxBitsTotal { return Err(errCorrupt("FSE header read past end")) }
+
+        count -= 1
+        remaining -= if count >= 0 { count } else { 1 }
+        if remaining < 1 { return Err(errCorrupt("FSE distribution exceeds table size")) }
+        norm[charnum] = count
+        charnum += 1
+        previous0 = (count == 0)
+        while remaining < threshold {
+            nbBits -= 1
+            threshold = threshold >> 1
+        }
+    }
+
+    if remaining != 1 || charnum == 0 { return Err(errCorrupt("invalid FSE normalized sum")) }
+    let bytesUsed = (bitPos + 7) >> 3
+    if bytesUsed > avail { return Err(errCorrupt("FSE header size overflow")) }
+    return Ok(NCountHeader{tableLog: tableLog, maxSym: charnum - 1, bytesRead: bytesUsed, norm: norm})
+}
+
+type FseDecTable = record { tableLog: int; mask: int; isRle: bool; rleEntry: u64; entries: []u64 }
+
+fn newFseDecTable(): FseDecTable {
+    return FseDecTable{tableLog: 0, mask: 0, isRle: false, rleEntry: u64(0), entries: array(512, u64(0))}
+}
+
+fn packFseEntry(nbBits: int, extraBits: int, newBase: int, sym: int, baseVal: int): u64 {
+    return u64(nbBits & 0xff) | (u64(extraBits & 0xff) << 8) | (u64(newBase & 0xffff) << 16) |
+        (u64(sym & 0xff) << 32) | (u64(baseVal) << 40)
+}
+
+fn buildFseRleTable(dt: mut &FseDecTable, sym: int, kind: int): Result[Unit, Error] {
+    var extra = 0
+    var base = sym
+    if kind == 1 {
+        if sym >= len(LL_BASE) { return Err(errCorrupt("RLE LL symbol out of range")) }
+        base = LL_BASE[sym]; extra = LL_EXTRA[sym]
+    } else if kind == 2 {
+        if sym >= len(ML_BASE) { return Err(errCorrupt("RLE ML symbol out of range")) }
+        base = ML_BASE[sym]; extra = ML_EXTRA[sym]
+    } else if kind == 3 {
+        if sym > 31 { return Err(errCorrupt("RLE OF symbol out of range")) }
+        base = 0; extra = sym
+    }
+    let ent = packFseEntry(0, extra, 0, sym, base)
+    dt.tableLog = 0; dt.mask = 0; dt.isRle = true; dt.rleEntry = ent; dt.entries[0] = ent
+    return Ok(Unit{})
+}
+
+fn buildFseDecTable(dt: mut &FseDecTable, norm: &[int], maxSym: int, tableLog: int, kind: int): Result[Unit, Error] {
+    if tableLog < 5 || tableLog > 9 { return Err(errCorrupt("unsupported FSE tableLog")) }
+    let tableSize = 1 << tableLog
+    let tableMask = tableSize - 1
+    let step = (tableSize >> 1) + (tableSize >> 3) + 3
+
+    var tableSym = array(512, 0)
+    var symNext = array(256, 0)
+    var highThreshold = tableSize - 1
+
+    for s in 0..(maxSym + 1) {
+        let c = norm[s]
+        if c == -1 {
+            if highThreshold < 0 { return Err(errCorrupt("FSE low-prob overflow")) }
+            tableSym[highThreshold] = s
+            highThreshold -= 1
+            symNext[s] = 1
+        } else if c > 0 {
+            if c >= tableSize { return Err(errCorrupt("FSE single symbol covers table")) }
+            symNext[s] = c
+        }
+    }
+
+    var pos = 0
+    for s2 in 0..(maxSym + 1) {
+        let c = norm[s2]
+        if c > 0 {
+            for _i1 in 0..c {
+                tableSym[pos] = s2
+                pos = (pos + step) & tableMask
+                while pos > highThreshold { pos = (pos + step) & tableMask }
+            }
+        }
+    }
+    if pos != 0 { return Err(errCorrupt("FSE symbol spread failed")) }
+
+    for u in 0..tableSize {
+        let sym = tableSym[u]
+        let nextSt = symNext[sym]
+        symNext[sym] = nextSt + 1
+        let nbBits = tableLog - highBit32(nextSt)
+        let newBase = (nextSt << nbBits) - tableSize
+        var extra = 0
+        var base = sym
+        if kind == 1 {
+            if sym >= len(LL_BASE) { return Err(errCorrupt("FSE LL symbol out of range")) }
+            base = LL_BASE[sym]; extra = LL_EXTRA[sym]
+        } else if kind == 2 {
+            if sym >= len(ML_BASE) { return Err(errCorrupt("FSE ML symbol out of range")) }
+            base = ML_BASE[sym]; extra = ML_EXTRA[sym]
+        } else if kind == 3 {
+            if sym > 31 { return Err(errCorrupt("FSE OF symbol out of range")) }
+            base = 0; extra = sym
+        }
+        dt.entries[u] = packFseEntry(nbBits, extra, newBase, sym, base)
+    }
+    dt.tableLog = tableLog; dt.mask = tableMask; dt.isRle = false; dt.rleEntry = u64(0)
+    return Ok(Unit{})
+}
+
+// ---------------------------------------------------------------- Huff0 (1X & 4X)
+
+type HuffDecTable = record { maxBits: int; hasTree: bool; entries: []u32 }
+
+fn newHuffDecTable(): HuffDecTable {
+    return HuffDecTable{maxBits: 0, hasTree: false, entries: array(2048, u32(0))}
+}
+
+fn decodeHuffWeightsFse(src: &[byte], pos: int, compSize: int, weights: mut &[]int): Result[int, Error] {
+    let end = pos + compSize
+    let hdr = try readNCount(src, pos, end, 12, 6)
+    var wdt = newFseDecTable()
+    try buildFseDecTable(mut &wdt, &hdr.norm, hdr.maxSym, hdr.tableLog, 0)
+
+    let bsStart = pos + hdr.bytesRead
+    if bsStart >= end { return Err(errCorrupt("empty Huff0 weight bitstream")) }
+    var br = try initBitReaderRev(src, bsStart, end)
+    let mask = wdt.mask
+    var st1 = br.readBits(wdt.tableLog) & mask
+    var st2 = br.readBits(wdt.tableLog) & mask
+    if br.isOverflow() { return Err(errCorrupt("Huff0 weight initial state overflow")) }
+
+    var count = 0
+    while true {
+        if count >= 255 { return Err(errCorrupt("too many Huff0 weights")) }
+        let e1 = wdt.entries[st1 & 63]
+        weights[count] = int((e1 >> 32) & u64(0xff))
+        count += 1
+        st1 = (int((e1 >> 16) & u64(0xffff)) + br.readBits(int(e1 & u64(0xff)))) & mask
+        if br.reload(src) == BR_OVERFLOW {
+            if count >= 255 { return Err(errCorrupt("too many Huff0 weights")) }
+            weights[count] = int((wdt.entries[st2 & 63] >> 32) & u64(0xff))
+            count += 1
+            break
+        }
+        if count >= 255 { return Err(errCorrupt("too many Huff0 weights")) }
+        let e2 = wdt.entries[st2 & 63]
+        weights[count] = int((e2 >> 32) & u64(0xff))
+        count += 1
+        st2 = (int((e2 >> 16) & u64(0xffff)) + br.readBits(int(e2 & u64(0xff)))) & mask
+        if br.reload(src) == BR_OVERFLOW {
+            if count >= 255 { return Err(errCorrupt("too many Huff0 weights")) }
+            weights[count] = int((wdt.entries[st1 & 63] >> 32) & u64(0xff))
+            count += 1
+            break
+        }
+    }
+    return Ok(count)
+}
+
+fn readHuffTree(ht: mut &HuffDecTable, src: &[byte], pos: int, limit: int): Result[int, Error] {
+    if pos >= limit { return Err(errCorrupt("missing Huff0 header byte")) }
+    let headerByte = int(src[pos])
+    var weights = array(256, 0)
+    var numWeights = 0
+    var bytesConsumed = 0
+
+    if headerByte < 128 {
+        if headerByte == 0 || pos + 1 + headerByte > limit { return Err(errCorrupt("truncated FSE Huff0 weights")) }
+        numWeights = try decodeHuffWeightsFse(src, pos + 1, headerByte, mut &weights)
+        bytesConsumed = 1 + headerByte
+    } else {
+        numWeights = headerByte - 127
+        let byteCount = (numWeights + 1) >> 1
+        if pos + 1 + byteCount > limit { return Err(errCorrupt("truncated direct Huff0 weights")) }
+        for i in 0..numWeights {
+            let b = int(src[pos + 1 + (i >> 1)])
+            weights[i] = if (i & 1) == 0 { b >> 4 } else { b & 0x0f }
+        }
+        bytesConsumed = 1 + byteCount
+    }
+    if numWeights == 0 || numWeights >= 256 { return Err(errCorrupt("invalid Huff0 symbol count")) }
+
+    var weightSum = 0
+    var rankCount = array(13, 0)
+    for s in 0..numWeights {
+        let w = weights[s]
+        if w > 11 { return Err(errCorrupt("Huff0 weight exceeds 11")) }
+        if w > 0 { rankCount[w] += 1; weightSum += 1 << (w - 1) }
+    }
+    if weightSum == 0 { return Err(errCorrupt("empty Huff0 weight sum")) }
+    let maxBits = highBit32(weightSum) + 1
+    if maxBits > 11 { return Err(errCorrupt("Huff0 maxBits exceeds 11")) }
+    let totalSpace = 1 << maxBits
+    let leftOver = totalSpace - weightSum
+    if leftOver <= 0 || (leftOver & (leftOver - 1)) != 0 { return Err(errCorrupt("Huff0 Kraft remainder invalid")) }
+    let lastW = highBit32(leftOver) + 1
+    weights[numWeights] = lastW
+    rankCount[lastW] += 1
+
+    var rankIdx = array(13, 0)
+    var curIdx = 0
+    for w in 1..(maxBits + 1) {
+        rankIdx[w] = curIdx
+        curIdx += rankCount[w] << (w - 1)
+    }
+    if curIdx != totalSpace { return Err(errCorrupt("Huff0 table build mismatch")) }
+
+    for sym in 0..(numWeights + 1) {
+        let sw = weights[sym]
+        if sw > 0 {
+            let nbBits = maxBits + 1 - sw
+            let span = 1 << (sw - 1)
+            let startIdx = rankIdx[sw]
+            rankIdx[sw] = startIdx + span
+            let packed = u32((sym << 8) | nbBits)
+            for k in 0..span { ht.entries[(startIdx + k) & 2047] = packed }
+        }
+    }
+    ht.maxBits = maxBits
+    ht.hasTree = true
+    return Ok(bytesConsumed)
+}
+
+fn decodeHuffStream1X(ht: &HuffDecTable, src: &[byte], start: int, end: int, dst: mut &[byte], dstOff: int, regenLen: int): Result[Unit, Error] {
+    if regenLen == 0 { return Ok(Unit{}) }
+    var br = try initBitReaderRev(src, start, end)
+    let mb = ht.maxBits
+    var outIdx = 0
+    while br.ptr > br.start && outIdx + 4 <= regenLen {
+        let _u1 = br.reload(src)
+        for j in 0..4 {
+            let e = ht.entries[br.peekBits(mb) & 2047]
+            dst[dstOff + outIdx + j] = byte((e >> 8) & u32(0xff))
+            br.consumed += int(e & u32(0xff))
+        }
+        outIdx += 4
+    }
+    while outIdx < regenLen {
+        let _u2 = br.reload(src)
+        let e = ht.entries[br.peekBits(mb) & 2047]
+        dst[dstOff + outIdx] = byte((e >> 8) & u32(0xff))
+        br.consumed += int(e & u32(0xff))
+        if br.isOverflow() { return Err(errCorrupt("Huff0 stream overflow")) }
+        outIdx += 1
+    }
+    let _u3 = br.reload(src)
+    if !br.isFinished() { return Err(errCorrupt("Huff0 stream trailing bits")) }
+    return Ok(Unit{})
+}
+
+fn decodeHuffStream4X(ht: &HuffDecTable, src: &[byte], start: int, end: int, dst: mut &[byte], regenLen: int): Result[Unit, Error] {
+    if end - start < 10 { return Err(errCorrupt("Huff0 4-stream jump table truncated")) }
+    let sz1 = binary.readU16LE(src, start)
+    let sz2 = binary.readU16LE(src, start + 2)
+    let sz3 = binary.readU16LE(src, start + 4)
+    let s1 = start + 6
+    let s2 = s1 + sz1
+    let s3 = s2 + sz2
+    let s4 = s3 + sz3
+    if s2 > end || s3 > end || s4 >= end { return Err(errCorrupt("Huff0 4-stream offsets out of bounds")) }
+    let segLen = (regenLen + 3) >> 2
+    if segLen * 3 > regenLen { return Err(errCorrupt("Huff0 4-stream invalid size")) }
+    let len4 = regenLen - segLen * 3
+
+    try decodeHuffStream1X(ht, src, s1, s2, dst, 0, segLen)
+    try decodeHuffStream1X(ht, src, s2, s3, dst, segLen, segLen)
+    try decodeHuffStream1X(ht, src, s3, s4, dst, segLen * 2, segLen)
+    try decodeHuffStream1X(ht, src, s4, end, dst, segLen * 3, len4)
+    return Ok(Unit{})
+}
+
+// ---------------------------------------------------------------- Decoder Tables, Dictionaries & Block Execution
+
+type RepOffsets = value record { r0: int; r1: int; r2: int }
+
+type DecTables = record {
+    huff: HuffDecTable
+    llTab: FseDecTable; mlTab: FseDecTable; ofTab: FseDecTable
+    hasLL: bool; hasML: bool; hasOF: bool
+    defLL: FseDecTable; defML: FseDecTable; defOF: FseDecTable
+    litBuf: []byte
+}
+
+fn newDecTables(): DecTables {
+    var dll = newFseDecTable(); var dml = newFseDecTable(); var dof = newFseDecTable()
+    let _u1 = buildFseDecTable(mut &dll, &LL_DEF_NORM, 35, 6, 1)
+    let _u2 = buildFseDecTable(mut &dml, &ML_DEF_NORM, 52, 6, 2)
+    let _u3 = buildFseDecTable(mut &dof, &OF_DEF_NORM, 28, 5, 3)
+    return DecTables{
+        huff: newHuffDecTable(),
+        llTab: newFseDecTable(), mlTab: newFseDecTable(), ofTab: newFseDecTable(),
+        hasLL: false, hasML: false, hasOF: false,
+        defLL: dll, defML: dml, defOF: dof,
+        litBuf: array(MAX_BLOCK_SIZE + 32, byte(0))
+    }
+}
+
+fn (dt: mut &DecTables) resetFrame() {
+    dt.huff.hasTree = false; dt.hasLL = false; dt.hasML = false; dt.hasOF = false
+}
+
+pub type ParsedDict = record {
+    pub id: int
+    content: []byte
+    reps: RepOffsets
+    hasEntropy: bool
+    huff: HuffDecTable
+    llTab: FseDecTable; mlTab: FseDecTable; ofTab: FseDecTable
+}
+
+pub fn dictId(dict: &[byte]): int {
+    if len(dict) < 8 || binary.readU32LE(dict, 0) != DICT_MAGIC { return 0 }
+    return binary.readU32LE(dict, 4)
+}
+
+pub fn frameDictId(frame: &[byte]): int {
+    if len(frame) < 5 || binary.readU32LE(frame, 0) != ZSTD_MAGIC { return 0 }
+    let fhd = int(frame[4])
+    if ((fhd >> 3) & 1) != 0 { return 0 }
+    let dictField = fhd & 3
+    if dictField == 0 { return 0 }
+    let dictBytes = if dictField == 1 { 1 } else if dictField == 2 { 2 } else { 4 }
+    let p = 5 + (if ((fhd >> 5) & 1) != 0 { 0 } else { 1 })
+    if len(frame) < p + dictBytes { return 0 }
+    var id = 0
+    for b in 0..dictBytes { id = id | (int(frame[p + b]) << (b * 8)) }
+    return id
+}
+
+pub fn parseDict(raw: &[byte]): Result[ParsedDict, Error] {
+    let n = len(raw)
+    if n >= 8 && binary.readU32LE(raw, 0) == DICT_MAGIC {
+        let id = binary.readU32LE(raw, 4)
+        if id == 0 { return Err(errCorrupt("formatted dictionary has zero ID")) }
+        var pos = 8
+        var huff = newHuffDecTable()
+        pos += try readHuffTree(mut &huff, raw, pos, n)
+        let ofHdr = try readNCount(raw, pos, n, 31, 8)
+        var ofTab = newFseDecTable()
+        try buildFseDecTable(mut &ofTab, &ofHdr.norm, ofHdr.maxSym, ofHdr.tableLog, 3)
+        pos += ofHdr.bytesRead
+        let mlHdr = try readNCount(raw, pos, n, 52, 9)
+        var mlTab = newFseDecTable()
+        try buildFseDecTable(mut &mlTab, &mlHdr.norm, mlHdr.maxSym, mlHdr.tableLog, 2)
+        pos += mlHdr.bytesRead
+        let llHdr = try readNCount(raw, pos, n, 35, 9)
+        var llTab = newFseDecTable()
+        try buildFseDecTable(mut &llTab, &llHdr.norm, llHdr.maxSym, llHdr.tableLog, 1)
+        pos += llHdr.bytesRead
+        if pos + 12 > n { return Err(errCorrupt("dictionary truncated before repcodes")) }
+        let r0 = binary.readU32LE(raw, pos)
+        let r1 = binary.readU32LE(raw, pos + 4)
+        let r2 = binary.readU32LE(raw, pos + 8)
+        pos += 12
+        let clen = n - pos
+        if r0 <= 0 || r1 <= 0 || r2 <= 0 || r0 > clen || r1 > clen || r2 > clen {
+            return Err(errCorrupt("dictionary repcode exceeds content"))
+        }
+        var content = array(clen, byte(0))
+        for i in 0..clen { content[i] = raw[pos + i] }
+        return Ok(ParsedDict{id: id, content: content, reps: RepOffsets{r0: r0, r1: r1, r2: r2}, hasEntropy: true, huff: huff, llTab: llTab, mlTab: mlTab, ofTab: ofTab})
+    }
+    var content = array(n, byte(0))
+    for i in 0..n { content[i] = raw[i] }
+    return Ok(ParsedDict{id: 0, content: content, reps: RepOffsets{r0: 1, r1: 4, r2: 8}, hasEntropy: false, huff: newHuffDecTable(), llTab: newFseDecTable(), mlTab: newFseDecTable(), ofTab: newFseDecTable()})
+}
+
+fn copyFseTable(dst: mut &FseDecTable, src: &FseDecTable) {
+    dst.tableLog = src.tableLog; dst.mask = src.mask; dst.isRle = src.isRle; dst.rleEntry = src.rleEntry
+    for i in 0..512 { dst.entries[i] = src.entries[i] }
+}
+
+fn (dt: mut &DecTables) loadFromDict(pd: &ParsedDict) {
+    if !pd.hasEntropy { return }
+    dt.huff.maxBits = pd.huff.maxBits; dt.huff.hasTree = pd.huff.hasTree
+    for i in 0..2048 { dt.huff.entries[i] = pd.huff.entries[i] }
+    copyFseTable(mut &dt.llTab, &pd.llTab)
+    copyFseTable(mut &dt.mlTab, &pd.mlTab)
+    copyFseTable(mut &dt.ofTab, &pd.ofTab)
+    dt.hasLL = true; dt.hasML = true; dt.hasOF = true
+}
+
+fn decodeLiteralsSection(dt: mut &DecTables, src: &[byte], pos: int, end: int): Result[u64, Error] {
+    if pos >= end { return Err(errCorrupt("empty literals section")) }
+    let b0 = int(src[pos])
+    let ltype = b0 & 3
+    let szFmt = (b0 >> 2) & 3
+
+    if ltype == 0 || ltype == 1 {
+        var hdrSize = 1
+        var regenSize = 0
+        if szFmt == 0 || szFmt == 2 {
+            regenSize = b0 >> 3
+        } else if szFmt == 1 {
+            if pos + 2 > end { return Err(errCorrupt("truncated literals header")) }
+            regenSize = (b0 >> 4) | (int(src[pos + 1]) << 4); hdrSize = 2
+        } else {
+            if pos + 3 > end { return Err(errCorrupt("truncated literals header")) }
+            regenSize = (b0 >> 4) | (int(src[pos + 1]) << 4) | (int(src[pos + 2]) << 12); hdrSize = 3
+        }
+        if regenSize > MAX_BLOCK_SIZE { return Err(errCorrupt("literals exceed 128 KiB")) }
+        if ltype == 0 {
+            if pos + hdrSize + regenSize > end { return Err(errCorrupt("raw literals exceed block")) }
+            copyDecoded(mut &dt.litBuf, 0, src, pos + hdrSize, regenSize)
+            return Ok((u64(regenSize) << 32) | u64(hdrSize + regenSize))
+        }
+        if pos + hdrSize + 1 > end { return Err(errCorrupt("RLE literal missing byte")) }
+        let sym = src[pos + hdrSize]
+        fillDecoded(mut &dt.litBuf, 0, regenSize, sym)
+        return Ok((u64(regenSize) << 32) | u64(hdrSize + 1))
+    }
+
+    var hdrSize = 3; var numStreams = 4; var regenSize = 0; var compSize = 0
+    if szFmt == 0 || szFmt == 1 {
+        if pos + 3 > end { return Err(errCorrupt("truncated 3-byte literals header")) }
+        let v = b0 | (int(src[pos + 1]) << 8) | (int(src[pos + 2]) << 16)
+        numStreams = if szFmt == 0 { 1 } else { 4 }
+        regenSize = (v >> 4) & 0x3ff; compSize = (v >> 14) & 0x3ff
+    } else if szFmt == 2 {
+        if pos + 4 > end { return Err(errCorrupt("truncated 4-byte literals header")) }
+        let v = binary.readU32LE(src, pos)
+        regenSize = (v >> 4) & 0x3fff; compSize = (v >> 18) & 0x3fff; hdrSize = 4
+    } else {
+        if pos + 5 > end { return Err(errCorrupt("truncated 5-byte literals header")) }
+        let lo = binary.readU32LE(src, pos)
+        regenSize = (lo >> 4) & 0x3ffff
+        compSize = ((lo >> 22) & 0x3ff) | (int(src[pos + 4]) << 10); hdrSize = 5
+    }
+    if regenSize > MAX_BLOCK_SIZE || compSize <= 0 || pos + hdrSize + compSize > end {
+        return Err(errCorrupt("compressed literals out of bounds"))
+    }
+    var streamStart = pos + hdrSize
+    let streamEnd = streamStart + compSize
+    if ltype == 2 {
+        streamStart += try readHuffTree(mut &dt.huff, src, streamStart, streamEnd)
+    } else if !dt.huff.hasTree {
+        return Err(errCorrupt("treeless literals block without previous Huff0 tree"))
+    }
+    if numStreams == 1 {
+        try decodeHuffStream1X(&dt.huff, src, streamStart, streamEnd, mut &dt.litBuf, 0, regenSize)
+    } else {
+        try decodeHuffStream4X(&dt.huff, src, streamStart, streamEnd, mut &dt.litBuf, regenSize)
+    }
+    return Ok((u64(regenSize) << 32) | u64(hdrSize + compSize))
+}
+
+fn setupSeqTable(mode: int, active: mut &FseDecTable, hadPrev: bool, defTab: &FseDecTable, src: &[byte], pos: int, end: int, maxSym: int, maxLog: int, kind: int): Result[int, Error] {
+    if mode == 0 {
+        copyFseTable(active, defTab)
+        return Ok(0)
+    }
+    if mode == 1 {
+        if pos >= end { return Err(errCorrupt("truncated RLE sequence table")) }
+        try buildFseRleTable(active, int(src[pos]), kind)
+        return Ok(1)
+    }
+    if mode == 2 {
+        let hdr = try readNCount(src, pos, end, maxSym, maxLog)
+        try buildFseDecTable(active, &hdr.norm, hdr.maxSym, hdr.tableLog, kind)
+        return Ok(hdr.bytesRead)
+    }
+    if !hadPrev { return Err(errCorrupt("repeat sequence mode without previous table")) }
+    return Ok(0)
+}
+
+type DecodeBytes = vector[byte]
+
+// Copy only complete vectors, then the exact tail; neither buffer needs padding.
+fn copyDecoded(dst: mut &[byte], dstOff: int, src: &[byte], srcOff: int, n: int) {
+    var i = 0
+    while i + 32 <= n {
+        DecodeBytes.load(src, srcOff + i).store(dst, dstOff + i)
+        i += 32
+    }
+    while i < n {
+        dst[dstOff + i] = src[srcOff + i]
+        i += 1
+    }
+}
+
+fn appendDecoded(dst: mut &[]byte, src: &[byte], srcOff: int, n: int) {
+    let at = bytesGrow(dst, n)
+    copyDecoded(dst, at, src, srcOff, n)
+}
+
+fn fillDecoded(dst: mut &[byte], at: int, n: int, b: byte) {
+    let v = DecodeBytes.splat(b)
+    var i = 0
+    while i + 32 <= n {
+        v.store(dst, at + i)
+        i += 32
+    }
+    while i < n {
+        dst[at + i] = b
+        i += 1
+    }
+}
+
+// Every vector source is already decoded, even for overlapping LZ matches.
+fn copyMatchChunk(out: mut &[]byte, dst: int, src: int, n: int) {
+    var i = 0
+    while i + 32 <= n {
+        let v = DecodeBytes.load(out, src + i)
+        v.store(out, dst + i)
+        i += 32
+    }
+    while i < n {
+        out[dst + i] = out[src + i]
+        i += 1
+    }
+}
+
+fn copyMatchWithinOut(blkOut: mut &[]byte, outPos: int, offset: int, matchLen: int) {
+    let srcStart = outPos - offset
+    if offset == 1 {
+        let b = blkOut[srcStart]
+        fillDecoded(blkOut, outPos, matchLen, b)
+        return
+    }
+    if offset >= matchLen {
+        copyMatchChunk(blkOut, outPos, srcStart, matchLen)
+        return
+    }
+    copyMatchChunk(blkOut, outPos, srcStart, offset)
+    // Double the initialized prefix, keeping the same repeating pattern.
+    var copied = offset
+    while copied < matchLen {
+        let rem = matchLen - copied
+        let chunk = if rem < copied { rem } else { copied }
+        copyMatchChunk(blkOut, outPos + copied, outPos, chunk)
+        copied += chunk
+    }
+}
+
+fn decodeCompressedBlock(src: &[byte], blkPos: int, blkSize: int, win: &[byte], maxWinBack: int, reps: mut &RepOffsets, dt: mut &DecTables, outBuf: mut &[]byte): Result[int, Error] {
+    let blkEnd = blkPos + blkSize
+    let litRes = try decodeLiteralsSection(dt, src, blkPos, blkEnd)
+    let litLen = int(litRes >> 32)
+    var pos = blkPos + int(litRes & u64(0xffffffff))
+    if pos >= blkEnd { return Err(errCorrupt("missing sequences header")) }
+
+    let s0 = int(src[pos]); pos += 1
+    var numSeqs = 0
+    if s0 == 0 {
+        if pos != blkEnd { return Err(errCorrupt("trailing bytes after zero sequences")) }
+        copyDecoded(outBuf, 0, &dt.litBuf, 0, litLen)
+        return Ok(litLen)
+    } else if s0 < 128 {
+        numSeqs = s0
+    } else if s0 < 255 {
+        if pos >= blkEnd { return Err(errCorrupt("truncated 2-byte sequence count")) }
+        numSeqs = ((s0 - 128) << 8) + int(src[pos]); pos += 1
+    } else {
+        if pos + 2 > blkEnd { return Err(errCorrupt("truncated 3-byte sequence count")) }
+        numSeqs = int(src[pos]) + (int(src[pos + 1]) << 8) + 0x7f00; pos += 2
+    }
+
+    if pos >= blkEnd { return Err(errCorrupt("missing sequence modes byte")) }
+    let modes = int(src[pos]); pos += 1
+    if (modes & 3) != 0 { return Err(errCorrupt("reserved sequence mode bits set")) }
+
+    pos += try setupSeqTable((modes >> 6) & 3, mut &dt.llTab, dt.hasLL, &dt.defLL, src, pos, blkEnd, 35, 9, 1)
+    dt.hasLL = true
+    pos += try setupSeqTable((modes >> 4) & 3, mut &dt.ofTab, dt.hasOF, &dt.defOF, src, pos, blkEnd, 31, 8, 3)
+    dt.hasOF = true
+    pos += try setupSeqTable((modes >> 2) & 3, mut &dt.mlTab, dt.hasML, &dt.defML, src, pos, blkEnd, 52, 9, 2)
+    dt.hasML = true
+
+    if pos >= blkEnd { return Err(errCorrupt("empty sequence bitstream")) }
+    var br = try initBitReaderRev(src, pos, blkEnd)
+    var stLL = if dt.llTab.isRle { 0 } else { br.readBits(dt.llTab.tableLog) & dt.llTab.mask }
+    var stOF = if dt.ofTab.isRle { 0 } else { br.readBits(dt.ofTab.tableLog) & dt.ofTab.mask }
+    var stML = if dt.mlTab.isRle { 0 } else { br.readBits(dt.mlTab.tableLog) & dt.mlTab.mask }
+    if br.isOverflow() { return Err(errCorrupt("sequence initial state overflow")) }
+
+    var r0 = reps.r0; var r1 = reps.r1; var r2 = reps.r2
+    var litIdx = 0; var outPos = 0
+    let winLen = len(win)
+
+    for seq in 0..numSeqs {
+        let _u1 = br.reload(src)
+        let eLL = if dt.llTab.isRle { dt.llTab.rleEntry } else { dt.llTab.entries[stLL & 511] }
+        let eOF = if dt.ofTab.isRle { dt.ofTab.rleEntry } else { dt.ofTab.entries[stOF & 511] }
+        let eML = if dt.mlTab.isRle { dt.mlTab.rleEntry } else { dt.mlTab.entries[stML & 511] }
+
+        let ofExtra = int((eOF >> 8) & u64(0xff))
+        let mlExtra = int((eML >> 8) & u64(0xff))
+        let llExtra = int((eLL >> 8) & u64(0xff))
+
+        let ofVal = (1 << ofExtra) + br.readBits(ofExtra)
+        let _u2 = br.reload(src)
+        let mlVal = int(eML >> 40) + br.readBits(mlExtra)
+        let llVal = int(eLL >> 40) + br.readBits(llExtra)
+
+        if seq + 1 < numSeqs {
+            let _u3 = br.reload(src)
+            if !dt.llTab.isRle { stLL = (int((eLL >> 16) & u64(0xffff)) + br.readBits(int(eLL & u64(0xff)))) & dt.llTab.mask }
+            if !dt.mlTab.isRle { stML = (int((eML >> 16) & u64(0xffff)) + br.readBits(int(eML & u64(0xff)))) & dt.mlTab.mask }
+            if !dt.ofTab.isRle { stOF = (int((eOF >> 16) & u64(0xffff)) + br.readBits(int(eOF & u64(0xff)))) & dt.ofTab.mask }
+        }
+        if br.isOverflow() { return Err(errCorrupt("sequence bitstream overflow")) }
+
+        var offset = 0
+        if ofVal > 3 {
+            offset = ofVal - 3; r2 = r1; r1 = r0; r0 = offset
+        } else if llVal == 0 {
+            if ofVal == 1 { offset = r1; r1 = r0; r0 = offset }
+            else if ofVal == 2 { offset = r2; r2 = r1; r1 = r0; r0 = offset }
+            else {
+                offset = r0 - 1
+                if offset <= 0 { return Err(errCorrupt("zero repeat offset")) }
+                r2 = r1; r1 = r0; r0 = offset
+            }
+        } else {
+            if ofVal == 1 { offset = r0 }
+            else if ofVal == 2 { offset = r1; r1 = r0; r0 = offset }
+            else { offset = r2; r2 = r1; r1 = r0; r0 = offset }
+        }
+
+        if litIdx + llVal > litLen || outPos + llVal + mlVal > MAX_BLOCK_SIZE {
+            return Err(errCorrupt("sequence output exceeds block bounds"))
+        }
+        copyDecoded(outBuf, outPos, &dt.litBuf, litIdx, llVal)
+        litIdx += llVal; outPos += llVal
+
+        if offset <= 0 || offset > winLen + outPos || (maxWinBack > 0 && offset > maxWinBack) {
+            return Err(errCorrupt("match offset out of history bounds"))
+        }
+        if offset <= outPos {
+            copyMatchWithinOut(outBuf, outPos, offset, mlVal)
+            outPos += mlVal
+        } else {
+            let fromWin = offset - outPos
+            let winIdx = winLen - fromWin
+            let winTake = if fromWin < mlVal { fromWin } else { mlVal }
+            copyDecoded(outBuf, outPos, win, winIdx, winTake)
+            outPos += winTake
+            if mlVal > winTake {
+                copyMatchWithinOut(outBuf, outPos, offset, mlVal - winTake)
+                outPos += mlVal - winTake
+            }
+        }
+    }
+
+    let _u4 = br.reload(src)
+    if !br.isFinished() { return Err(errCorrupt("sequence bitstream trailing bits")) }
+    let remLit = litLen - litIdx
+    if remLit > 0 {
+        if outPos + remLit > MAX_BLOCK_SIZE { return Err(errCorrupt("trailing literals overflow block")) }
+        copyDecoded(outBuf, outPos, &dt.litBuf, litIdx, remLit)
+        outPos += remLit
+    }
+    reps.r0 = r0; reps.r1 = r1; reps.r2 = r2
+    return Ok(outPos)
+}
+
+// ---------------------------------------------------------------- Encoder (LZ77 + Huff0 + FSE)
+
+fn llCodeOf(ll: int): int {
+    if ll <= 15 { return ll }
+    if ll < 24 { return 16 + ((ll - 16) >> 1) }
+    if ll < 32 { return 20 + ((ll - 24) >> 2) }
+    if ll < 48 { return 22 + ((ll - 32) >> 3) }
+    if ll < 64 { return 24 }
+    let hb = highBit32(ll)
+    return if hb >= 16 { 35 } else { hb + 19 }
+}
+
+fn mlCodeOf(ml: int): int {
+    if ml <= 34 { return ml - 3 }
+    if ml < 43 { return 32 + ((ml - 35) >> 1) }
+    if ml < 51 { return 36 + ((ml - 43) >> 2) }
+    if ml < 67 { return 38 + ((ml - 51) >> 3) }
+    if ml < 99 { return 40 + ((ml - 67) >> 4) }
+    if ml < 131 { return 42 }
+    let hb = highBit32(ml - 3)
+    return if hb >= 16 { 52 } else { hb + 36 }
+}
+
+type FseEncSym = value record { deltaNbBits: int; deltaFindState: int }
+type FseEncTable = record { tableLog: int; stateTable: []int; symTT: []FseEncSym }
+
+fn newFseEncTable(norm: &[int], maxSym: int, tableLog: int): FseEncTable {
+    let tableSize = 1 << tableLog
+    let tableMask = tableSize - 1
+    let step = (tableSize >> 1) + (tableSize >> 3) + 3
+    var tableU = array(tableSize, 0)
+    var cumul = array(maxSym + 2, 0)
+    var symTT = array(maxSym + 1, FseEncSym{deltaNbBits: 0, deltaFindState: 0})
+    var stateTable = array(tableSize, 0)
+
+    var total = 0
+    for s in 0..(maxSym + 1) {
+        cumul[s] = total
+        if norm[s] == -1 { total += 1 } else if norm[s] > 0 { total += norm[s] }
+    }
+    cumul[maxSym + 1] = tableSize
+
+    var highThreshold = tableSize - 1
+    for s1 in 0..(maxSym + 1) {
+        if norm[s1] == -1 { tableU[highThreshold] = s1; highThreshold -= 1 }
+    }
+    var pos = 0
+    for s2 in 0..(maxSym + 1) {
+        if norm[s2] > 0 {
+            for _i1 in 0..norm[s2] {
+                tableU[pos] = s2
+                pos = (pos + step) & tableMask
+                while pos > highThreshold { pos = (pos + step) & tableMask }
+            }
+        }
+    }
+    for u in 0..tableSize {
+        let sym = tableU[u]
+        let slot = cumul[sym]
+        cumul[sym] = slot + 1
+        stateTable[slot] = u
+    }
+
+    total = 0
+    for s3 in 0..(maxSym + 1) {
+        let c = norm[s3]
+        if c == 0 {
+            symTT[s3] = FseEncSym{deltaNbBits: ((tableLog + 1) << 16) - tableSize, deltaFindState: 0}
+        } else if c == -1 || c == 1 {
+            symTT[s3] = FseEncSym{deltaNbBits: (tableLog << 16) - tableSize, deltaFindState: total - 1}
+            total += 1
+        } else {
+            let maxBitsOut = tableLog - highBit32(c - 1)
+            symTT[s3] = FseEncSym{deltaNbBits: (maxBitsOut << 16) - (c << maxBitsOut), deltaFindState: total - c}
+            total += c
+        }
+    }
+    return FseEncTable{tableLog: tableLog, stateTable: stateTable, symTT: symTT}
+}
+
+fn (ft: &FseEncTable) initState(sym: int): int {
+    let tt = ft.symTT[sym]
+    let nbBitsOut = (tt.deltaNbBits + (1 << 15)) >> 16
+    let idx = ((nbBitsOut << 16) - tt.deltaNbBits) >> nbBitsOut
+    return ft.stateTable[idx + tt.deltaFindState]
+}
+
+fn (ft: &FseEncTable) encodeSymbol(bw: mut &BitWriterFwd, state: int, sym: int): int {
+    let tt = ft.symTT[sym]
+    let stPlus = state + (1 << ft.tableLog)
+    let nbBitsOut = (stPlus + tt.deltaNbBits) >> 16
+    bw.addBits(u64(stPlus), nbBitsOut)
+    return ft.stateTable[(stPlus >> nbBitsOut) + tt.deltaFindState]
+}
+
+fn encodeHuffLiterals(lits: &[byte], litCount: int, out: mut &[]byte, bw1: mut &BitWriterFwd, bw2: mut &BitWriterFwd, bw3: mut &BitWriterFwd, bw4: mut &BitWriterFwd): bool {
+    if litCount < 48 { return false }
+    var freq = array(256, 0)
+    for i in 0..litCount { freq[int(lits[i])] += 1 }
+
+    var active: []int = []
+    var maxSym = 0
+    for s in 0..256 {
+        if freq[s] > 0 { append(mut &active, s); maxSym = s }
+    }
+    let na = len(active)
+    if na <= 1 {
+        if litCount < 32 {
+            append(out, byte((litCount << 3) | 1))
+        } else if litCount < 4096 {
+            append(out, byte(((litCount & 0x0f) << 4) | 5)); append(out, byte((litCount >> 4) & 0xff))
+        } else {
+            append(out, byte(((litCount & 0x0f) << 4) | 13)); append(out, byte((litCount >> 4) & 0xff)); append(out, byte((litCount >> 12) & 0xff))
+        }
+        append(out, lits[0])
+        return true
+    }
+    if maxSym > 128 { return false }
+
+    for a in 1..na {
+        let key = active[a]; let kf = freq[key]
+        var b = a - 1
+        while b >= 0 && freq[active[b]] > kf { active[b + 1] = active[b]; b -= 1 }
+        active[b + 1] = key
+    }
+
+    let totalNodes = 2 * na - 1
+    var nWeight = array(totalNodes, 0)
+    var parent = array(totalNodes, -1)
+    for i0 in 0..na { nWeight[i0] = freq[active[i0]] }
+
+    var leafIdx = 0; var intHead = na; var intTail = na
+    while (na - leafIdx) + (intTail - intHead) > 1 {
+        var n1 = 0
+        if leafIdx < na && (intHead >= intTail || nWeight[leafIdx] <= nWeight[intHead]) { n1 = leafIdx; leafIdx += 1 }
+        else { n1 = intHead; intHead += 1 }
+        var n2 = 0
+        if leafIdx < na && (intHead >= intTail || nWeight[leafIdx] <= nWeight[intHead]) { n2 = leafIdx; leafIdx += 1 }
+        else { n2 = intHead; intHead += 1 }
+        nWeight[intTail] = nWeight[n1] + nWeight[n2]
+        parent[n1] = intTail; parent[n2] = intTail
+        intTail += 1
+    }
+
+    var depth = array(totalNodes, 0)
+    var maxD = 0
+    var idx = totalNodes - 2
+    while idx >= 0 {
+        depth[idx] = depth[parent[idx]] + 1
+        if idx < na && depth[idx] > maxD { maxD = depth[idx] }
+        idx -= 1
+    }
+
+    var leafLen = array(na, 0)
+    for i1 in 0..na { leafLen[i1] = if depth[i1] > 11 { 11 } else { depth[i1] } }
+    if maxD > 11 {
+        let target = 2048
+        var kraft = 0
+        for i2 in 0..na { kraft += 1 << (11 - leafLen[i2]) }
+        while kraft > target {
+            var pick = -1
+            for i3 in 0..na {
+                if leafLen[i3] < 11 && (pick < 0 || leafLen[i3] > leafLen[pick]) { pick = i3 }
+            }
+            if pick < 0 { return false }
+            leafLen[pick] += 1
+            kraft -= 1 << (11 - leafLen[pick])
+        }
+        while kraft < target {
+            let slack = target - kraft
+            var pick = -1
+            var i4 = na - 1
+            while i4 >= 0 {
+                if leafLen[i4] > 1 && (1 << (11 - leafLen[i4])) <= slack { pick = i4; break }
+                i4 -= 1
+            }
+            if pick < 0 { break }
+            let oldL = leafLen[pick]
+            leafLen[pick] = oldL - 1
+            kraft += 1 << (11 - oldL)
+        }
+        if kraft != target { return false }
+    }
+
+    var maxBits = 0
+    for i5 in 0..na { if leafLen[i5] > maxBits { maxBits = leafLen[i5] } }
+    if maxBits < 1 || maxBits > 11 { return false }
+
+    var totalBits = 0
+    var codeLen = array(256, 0)
+    var weights = array(256, 0)
+    var rankCount = array(13, 0)
+    for i6 in 0..na {
+        let sym = active[i6]; let l = leafLen[i6]; let w = maxBits + 1 - l
+        codeLen[sym] = l; weights[sym] = w; rankCount[w] += 1
+        totalBits += freq[sym] * l
+    }
+    let treeWireBytes = 1 + ((maxSym + 1) >> 1)
+    if treeWireBytes + ((totalBits + 7) >> 3) + 12 >= litCount - 4 { return false }
+
+    var rankIdx = array(13, 0)
+    var curIdx = 0
+    for wv in 1..(maxBits + 1) { rankIdx[wv] = curIdx; curIdx += rankCount[wv] << (wv - 1) }
+    if curIdx != (1 << maxBits) { return false }
+
+    var symCode = array(256, u64(0))
+    for s2 in 0..(maxSym + 1) {
+        let sw = weights[s2]
+        if sw > 0 {
+            let startIdx = rankIdx[sw]
+            rankIdx[sw] = startIdx + (1 << (sw - 1))
+            symCode[s2] = u64(startIdx >> (sw - 1))
+        }
+    }
+
+    var treeBytes: []byte = [byte(127 + maxSym)]
+    let nibPairs = (maxSym + 1) >> 1
+    for np in 0..nibPairs {
+        let wHi = weights[np * 2]
+        let wLo = if np * 2 + 1 < maxSym { weights[np * 2 + 1] } else { 0 }
+        append(mut &treeBytes, byte(((wHi & 0x0f) << 4) | (wLo & 0x0f)))
+    }
+
+    if litCount < 256 {
+        bw1.reset()
+        var k1 = litCount - 1
+        while k1 >= 0 { let sym = int(lits[k1]); bw1.addBits(symCode[sym], codeLen[sym]); k1 -= 1 }
+        bw1.finish()
+        let compSize = len(treeBytes) + len(bw1.buf)
+        if compSize >= 1024 || compSize + 3 >= litCount { return false }
+        let hdr = 2 | (litCount << 4) | (compSize << 14)
+        append(out, byte(hdr & 0xff)); append(out, byte((hdr >> 8) & 0xff)); append(out, byte((hdr >> 16) & 0xff))
+        for tb1 in treeBytes { append(out, tb1) }
+        for bb in bw1.buf { append(out, bb) }
+        return true
+    }
+
+    let segLen = (litCount + 3) >> 2
+    if litCount - segLen * 3 <= 0 { return false }
+    bw1.reset(); var c1 = segLen - 1
+    while c1 >= 0 { let s = int(lits[c1]); bw1.addBits(symCode[s], codeLen[s]); c1 -= 1 }
+    bw1.finish()
+    bw2.reset(); var c2 = segLen * 2 - 1
+    while c2 >= segLen { let s = int(lits[c2]); bw2.addBits(symCode[s], codeLen[s]); c2 -= 1 }
+    bw2.finish()
+    bw3.reset(); var c3 = segLen * 3 - 1
+    while c3 >= segLen * 2 { let s = int(lits[c3]); bw3.addBits(symCode[s], codeLen[s]); c3 -= 1 }
+    bw3.finish()
+    bw4.reset(); var c4 = litCount - 1
+    while c4 >= segLen * 3 { let s = int(lits[c4]); bw4.addBits(symCode[s], codeLen[s]); c4 -= 1 }
+    bw4.finish()
+
+    let sz1 = len(bw1.buf); let sz2 = len(bw2.buf); let sz3 = len(bw3.buf); let sz4 = len(bw4.buf)
+    if sz1 > 65535 || sz2 > 65535 || sz3 > 65535 { return false }
+    let compSize = len(treeBytes) + 6 + sz1 + sz2 + sz3 + sz4
+    if compSize + 5 >= litCount { return false }
+
+    if litCount < 1024 && compSize < 1024 {
+        let hdr = 6 | (litCount << 4) | (compSize << 14)
+        append(out, byte(hdr & 0xff)); append(out, byte((hdr >> 8) & 0xff)); append(out, byte((hdr >> 16) & 0xff))
+    } else if litCount < 16384 && compSize < 16384 {
+        let hdr = 10 | (litCount << 4) | (compSize << 18)
+        append(out, byte(hdr & 0xff)); append(out, byte((hdr >> 8) & 0xff)); append(out, byte((hdr >> 16) & 0xff)); append(out, byte((hdr >> 24) & 0xff))
+    } else {
+        let lo = 14 | ((litCount & 0x3ffff) << 4) | ((compSize & 0x3ff) << 22)
+        append(out, byte(lo & 0xff)); append(out, byte((lo >> 8) & 0xff)); append(out, byte((lo >> 16) & 0xff)); append(out, byte((lo >> 24) & 0xff))
+        append(out, byte((compSize >> 10) & 0xff))
+    }
+    for tb2 in treeBytes { append(out, tb2) }
+    append(out, byte(sz1 & 0xff)); append(out, byte((sz1 >> 8) & 0xff))
+    append(out, byte(sz2 & 0xff)); append(out, byte((sz2 >> 8) & 0xff))
+    append(out, byte(sz3 & 0xff)); append(out, byte((sz3 >> 8) & 0xff))
+    for b3 in bw1.buf { append(out, b3) }
+    for b4 in bw2.buf { append(out, b4) }
+    for b5 in bw3.buf { append(out, b5) }
+    for b6 in bw4.buf { append(out, b6) }
+    return true
+}
+
+fn emitRawLiteralsHeaderAndBytes(lits: &[byte], litCount: int, out: mut &[]byte) {
+    if litCount < 32 {
+        append(out, byte(litCount << 3))
+    } else if litCount < 4096 {
+        append(out, byte(((litCount & 0x0f) << 4) | 4)); append(out, byte((litCount >> 4) & 0xff))
+    } else {
+        append(out, byte(((litCount & 0x0f) << 4) | 12)); append(out, byte((litCount >> 4) & 0xff)); append(out, byte((litCount >> 12) & 0xff))
+    }
+    for i in 0..litCount { append(out, lits[i]) }
+}
+
+fn countMatchBytes(src: &[byte], a: int, b: int, limit: int): int {
+    var lenM = 0
+    while b + lenM + 8 <= limit {
+        let diff = binary.readU64LE(src, a + lenM) ^ binary.readU64LE(src, b + lenM)
+        if diff != u64(0) { return lenM + (diff.trailingZeros() >> 3) }
+        lenM += 8
+    }
+    while b + lenM < limit && src[a + lenM] == src[b + lenM] { lenM += 1 }
+    return lenM
+}
+
+fn hash4(v: int, hashLog: int): int {
+    return int((((u64(v) & u64(0xffffffff)) *% u64(2654435761)) & u64(0xffffffff)) >> (32 - hashLog))
+}
+
+fn hash7(v: u64, hashLog: int): int {
+    return int(((v << 8) *% u64(889523592379)) >> (64 - hashLog))
+}
+
+type EncTables = record {
+    hashLogS: int; hashLogL: int; useLong: bool; useLazy: bool
+    hashS: []i32; hashL: []i32
+    litScratch: []byte
+    seqLL: []i32; seqOF: []i32; seqML: []i32
+    encLL: FseEncTable; encML: FseEncTable; encOF: FseEncTable
+    bw1: BitWriterFwd; bw2: BitWriterFwd; bw3: BitWriterFwd; bw4: BitWriterFwd
+    blkBuf: []byte
+}
+
+fn newEncTables(level: int): EncTables {
+    let hsLog = if level < 0 { 13 } else if level <= 2 { 15 } else if level <= 6 { 16 } else { 17 }
+    let useL = level >= 3
+    let hlLog = if useL { (if level <= 6 { 16 } else { 17 }) } else { 1 }
+    return EncTables{
+        hashLogS: hsLog, hashLogL: hlLog, useLong: useL, useLazy: level >= 6,
+        hashS: array(1 << hsLog, i32(-1)), hashL: array(if useL { 1 << hlLog } else { 2 }, i32(-1)),
+        litScratch: array(MAX_BLOCK_SIZE, byte(0)),
+        seqLL: array(44000, i32(0)), seqOF: array(44000, i32(0)), seqML: array(44000, i32(0)),
+        encLL: newFseEncTable(&LL_DEF_NORM, 35, 6),
+        encML: newFseEncTable(&ML_DEF_NORM, 52, 6),
+        encOF: newFseEncTable(&OF_DEF_NORM, 28, 5),
+        bw1: newBitWriterFwd(), bw2: newBitWriterFwd(), bw3: newBitWriterFwd(), bw4: newBitWriterFwd(),
+        blkBuf: []
+    }
+}
+
+fn (et: mut &EncTables) shiftIndices(dropBytes: int) {
+    for i in 0..len(et.hashS) {
+        let v = int(et.hashS[i]) - dropBytes
+        et.hashS[i] = if v >= 0 { i32(v) } else { i32(-1) }
+    }
+    if et.useLong {
+        for j in 0..len(et.hashL) {
+            let v = int(et.hashL[j]) - dropBytes
+            et.hashL[j] = if v >= 0 { i32(v) } else { i32(-1) }
+        }
+    }
+}
+
+fn (et: mut &EncTables) seedDict(src: &[byte], endPos: int) {
+    if endPos < 8 { return }
+    let hsMask = (1 << et.hashLogS) - 1
+    let hlMask = (1 << et.hashLogL) - 1
+    let step = if et.useLazy { 1 } else { 2 }
+    var p = 0
+    while p <= endPos - 8 {
+        et.hashS[hash4(binary.readU32LE(src, p), et.hashLogS) & hsMask] = i32(p)
+        if et.useLong { et.hashL[hash7(binary.readU64LE(src, p), et.hashLogL) & hlMask] = i32(p) }
+        p += step
+    }
+}
+
+fn emitRawOrRleBlock(out: mut &[]byte, src: &[byte], blkStart: int, blkLen: int, isLast: bool) {
+    let lastBit = if isLast { 1 } else { 0 }
+    if blkLen > 1 {
+        let first = src[blkStart]
+        var allSame = true
+        for i in 1..blkLen {
+            if src[blkStart + i] != first { allSame = false; break }
+        }
+        if allSame {
+            let bh = lastBit | 2 | (blkLen << 3)
+            append(out, byte(bh & 0xff)); append(out, byte((bh >> 8) & 0xff)); append(out, byte((bh >> 16) & 0xff))
+            append(out, first)
+            return
+        }
+    }
+    let bh = lastBit | (blkLen << 3)
+    append(out, byte(bh & 0xff)); append(out, byte((bh >> 8) & 0xff)); append(out, byte((bh >> 16) & 0xff))
+    for j in 0..blkLen { append(out, src[blkStart + j]) }
+}
+
+fn encodeOneBlock(out: mut &[]byte, src: &[byte], winStart: int, blkStart: int, blkLen: int, isLast: bool, level: int, reps: mut &RepOffsets, et: mut &EncTables) {
+    if blkLen < 16 { emitRawOrRleBlock(out, src, blkStart, blkLen, isLast); return }
+    let blkEnd = blkStart + blkLen
+    let matchLim = blkEnd - 8
+    let hsMask = (1 << et.hashLogS) - 1
+    let hlMask = (1 << et.hashLogL) - 1
+    let accelShift = if level < 0 { 3 } else if level <= 1 { 5 } else { 6 }
+
+    var r0 = reps.r0; var r1 = reps.r1; var r2 = reps.r2
+    var litCount = 0; var seqCount = 0
+    var anchor = blkStart
+    var ip = if blkStart == 0 { 1 } else { blkStart }
+
+    while ip <= matchLim {
+        let w4 = binary.readU32LE(src, ip)
+        var bestLen = 0; var bestOfVal = 0
+        let repProbe = if ip == anchor { r1 } else { r0 }
+        if ip - repProbe >= winStart && binary.readU32LE(src, ip - repProbe) == w4 {
+            bestLen = 4 + countMatchBytes(src, ip - repProbe + 4, ip + 4, blkEnd)
+            bestOfVal = 1
+        }
+
+        let h4 = hash4(w4, et.hashLogS) & hsMask
+        let candS = int(et.hashS[h4])
+        et.hashS[h4] = i32(ip)
+
+        var candL = -1
+        if et.useLong {
+            let h7 = hash7(binary.readU64LE(src, ip), et.hashLogL) & hlMask
+            candL = int(et.hashL[h7])
+            et.hashL[h7] = i32(ip)
+        }
+
+        if bestLen < 16 && et.useLong && candL >= winStart && candL < ip && ip - candL < 134217720 {
+            if binary.readU32LE(src, candL) == w4 {
+                let ml = 4 + countMatchBytes(src, candL + 4, ip + 4, blkEnd)
+                if ml > bestLen + 1 { bestLen = ml; bestOfVal = (ip - candL) + 3 }
+            }
+        }
+        if bestLen == 0 && candS >= winStart && candS < ip && ip - candS < 134217720 {
+            if binary.readU32LE(src, candS) == w4 {
+                bestLen = 4 + countMatchBytes(src, candS + 4, ip + 4, blkEnd)
+                bestOfVal = (ip - candS) + 3
+            }
+        }
+
+        if bestLen >= 4 && bestLen < 32 && et.useLazy && ip + 1 <= matchLim && bestOfVal > 3 {
+            let nextIp = ip + 1
+            let nw4 = binary.readU32LE(src, nextIp)
+            let nh7 = hash7(binary.readU64LE(src, nextIp), et.hashLogL) & hlMask
+            let nCandL = int(et.hashL[nh7])
+            if nCandL >= winStart && nCandL < nextIp && ip - nCandL < 134217720 && binary.readU32LE(src, nCandL) == nw4 {
+                let nml = 4 + countMatchBytes(src, nCandL + 4, nextIp + 4, blkEnd)
+                if nml > bestLen + 2 {
+                    et.hashL[nh7] = i32(nextIp)
+                    et.hashS[hash4(nw4, et.hashLogS) & hsMask] = i32(nextIp)
+                    ip = nextIp; bestLen = nml; bestOfVal = (ip - nCandL) + 3
+                }
+            }
+        }
+
+        if bestLen >= 4 {
+            if bestOfVal > 3 {
+                let rawOff = bestOfVal - 3
+                while ip > anchor && ip - rawOff > winStart && src[ip - 1] == src[ip - rawOff - 1] {
+                    ip -= 1; bestLen += 1
+                }
+            }
+            let ll = ip - anchor
+            for k in 0..ll { et.litScratch[litCount + k] = src[anchor + k] }
+            litCount += ll
+
+            if bestOfVal > 3 {
+                r2 = r1; r1 = r0; r0 = bestOfVal - 3
+            } else if ll == 0 {
+                let tmp = r1; r1 = r0; r0 = tmp
+            }
+
+            et.seqLL[seqCount] = i32(ll); et.seqOF[seqCount] = i32(bestOfVal); et.seqML[seqCount] = i32(bestLen)
+            seqCount += 1
+
+            let matchEnd = ip + bestLen
+            if et.useLong && ip + 2 <= matchLim {
+                let mid = ip + 2
+                et.hashS[hash4(binary.readU32LE(src, mid), et.hashLogS) & hsMask] = i32(mid)
+                et.hashL[hash7(binary.readU64LE(src, mid), et.hashLogL) & hlMask] = i32(mid)
+            }
+            ip = matchEnd; anchor = ip
+            if seqCount >= 43990 { break }
+        } else {
+            ip += 1 + ((ip - anchor) >> accelShift)
+        }
+    }
+
+    let tailLit = blkEnd - anchor
+    for t in 0..tailLit { et.litScratch[litCount + t] = src[anchor + t] }
+    litCount += tailLit
+
+    bytesTrunc(mut &et.blkBuf, 0)
+    if !encodeHuffLiterals(&et.litScratch, litCount, mut &et.blkBuf, mut &et.bw1, mut &et.bw2, mut &et.bw3, mut &et.bw4) {
+        if seqCount == 0 { emitRawOrRleBlock(out, src, blkStart, blkLen, isLast); return }
+        emitRawLiteralsHeaderAndBytes(&et.litScratch, litCount, mut &et.blkBuf)
+    }
+
+    if seqCount == 0 {
+        append(mut &et.blkBuf, byte(0))
+    } else {
+        if seqCount < 128 {
+            append(mut &et.blkBuf, byte(seqCount))
+        } else if seqCount < 0x7f00 {
+            append(mut &et.blkBuf, byte(((seqCount >> 8) + 0x80) & 0xff)); append(mut &et.blkBuf, byte(seqCount & 0xff))
+        } else {
+            let adj = seqCount - 0x7f00
+            append(mut &et.blkBuf, byte(255)); append(mut &et.blkBuf, byte(adj & 0xff)); append(mut &et.blkBuf, byte((adj >> 8) & 0xff))
+        }
+        append(mut &et.blkBuf, byte(0))
+
+        et.bw1.reset()
+        let lastIdx = seqCount - 1
+        let lastLL = int(et.seqLL[lastIdx]); let lastOF = int(et.seqOF[lastIdx]); let lastML = int(et.seqML[lastIdx])
+        let lastLLC = llCodeOf(lastLL); let lastOFC = highBit32(lastOF); let lastMLC = mlCodeOf(lastML)
+
+        var stLL = et.encLL.initState(lastLLC)
+        var stOF = et.encOF.initState(lastOFC)
+        var stML = et.encML.initState(lastMLC)
+
+        et.bw1.addBits(u64(lastLL - LL_BASE[lastLLC]), LL_EXTRA[lastLLC])
+        et.bw1.addBits(u64(lastML - ML_BASE[lastMLC]), ML_EXTRA[lastMLC])
+        et.bw1.addBits(u64(lastOF - (1 << lastOFC)), lastOFC)
+
+        var si = seqCount - 2
+        while si >= 0 {
+            let curLL = int(et.seqLL[si]); let curOF = int(et.seqOF[si]); let curML = int(et.seqML[si])
+            let llc = llCodeOf(curLL); let ofc = highBit32(curOF); let mlc = mlCodeOf(curML)
+            stOF = et.encOF.encodeSymbol(mut &et.bw1, stOF, ofc)
+            stML = et.encML.encodeSymbol(mut &et.bw1, stML, mlc)
+            stLL = et.encLL.encodeSymbol(mut &et.bw1, stLL, llc)
+            et.bw1.addBits(u64(curLL - LL_BASE[llc]), LL_EXTRA[llc])
+            et.bw1.addBits(u64(curML - ML_BASE[mlc]), ML_EXTRA[mlc])
+            et.bw1.addBits(u64(curOF - (1 << ofc)), ofc)
+            si -= 1
+        }
+        et.bw1.addBits(u64(stML), et.encML.tableLog)
+        et.bw1.addBits(u64(stOF), et.encOF.tableLog)
+        et.bw1.addBits(u64(stLL), et.encLL.tableLog)
+        et.bw1.finish()
+        for bb in et.bw1.buf { append(mut &et.blkBuf, bb) }
+    }
+
+    let compLen = len(et.blkBuf)
+    if compLen < blkLen && compLen <= MAX_BLOCK_SIZE {
+        reps.r0 = r0; reps.r1 = r1; reps.r2 = r2
+        let bh = (if isLast { 1 } else { 0 }) | 4 | (compLen << 3)
+        append(out, byte(bh & 0xff)); append(out, byte((bh >> 8) & 0xff)); append(out, byte((bh >> 16) & 0xff))
+        for cb in et.blkBuf { append(out, cb) }
+        return
+    }
+    emitRawOrRleBlock(out, src, blkStart, blkLen, isLast)
+}
+
+fn emitEmptyLastBlock(out: mut &[]byte) { append(out, byte(1)); append(out, byte(0)); append(out, byte(0)) }
+
+fn writeFrameHeader(out: mut &[]byte, contentSize: int, singleSegment: bool, checksum: bool, winLog: int, dictIdVal: int) {
+    append(out, byte(0x28)); append(out, byte(0xb5)); append(out, byte(0x2f)); append(out, byte(0xfd))
+    var fcsFlag = 0; var fcsBytes = 0
+    if contentSize >= 0 {
+        if contentSize <= 255 && singleSegment { fcsFlag = 0; fcsBytes = 1 }
+        else if contentSize <= 65791 { fcsFlag = 1; fcsBytes = 2 }
+        else if contentSize <= 0xffffffff { fcsFlag = 2; fcsBytes = 4 }
+        else { fcsFlag = 3; fcsBytes = 8 }
+    }
+    var dictFlag = 0; var dictBytes = 0
+    if dictIdVal > 0 {
+        if dictIdVal <= 255 { dictFlag = 1; dictBytes = 1 }
+        else if dictIdVal <= 65535 { dictFlag = 2; dictBytes = 2 }
+        else { dictFlag = 3; dictBytes = 4 }
+    }
+    let fhd = (fcsFlag << 6) | (if singleSegment { 32 } else { 0 }) | (if checksum { 4 } else { 0 }) | dictFlag
+    append(out, byte(fhd))
+    if !singleSegment { append(out, byte(((winLog - 10) & 0x1f) << 3)) }
+    for db in 0..dictBytes { append(out, byte((dictIdVal >> (db * 8)) & 0xff)) }
+    if fcsBytes == 1 { append(out, byte(contentSize & 0xff)) }
+    else if fcsBytes == 2 { let adj = contentSize - 256; append(out, byte(adj & 0xff)); append(out, byte((adj >> 8) & 0xff)) }
+    else if fcsBytes == 4 { for fb1 in 0..4 { append(out, byte((contentSize >> (fb1 * 8)) & 0xff)) } }
+    else if fcsBytes == 8 { let u = u64(contentSize); for fb2 in 0..8 { append(out, byte((u >> (fb2 * 8)) & u64(0xff))) } }
+}
+
+fn appendChecksum32(out: mut &[]byte, hash64: u64) {
+    for i in 0..4 { append(out, byte((hash64 >> (i * 8)) & u64(0xff))) }
+}
+
+// ---------------------------------------------------------------- Public One-Shot & Streaming API
+
+pub fn compress(data: &str): Result[str, Error] { return compressLevel(data, DEFAULT_LEVEL) }
+
 pub fn compressLevel(data: &str, level: int): Result[str, Error] {
-    let mn = minLevel()
-    let mx = maxLevel()
-    if level < mn || level > mx {
-        return Err(Error{msg: "zstd: invalid compression level " + intToStr(level) + " (expected " + intToStr(mn) + ".." + intToStr(mx) + ")"})
+    try checkLevel(level)
+    let src = data.bytes()
+    let total = len(src)
+    var out: []byte = []
+    writeFrameHeader(mut &out, total, total <= STREAM_WIN_SIZE, false, STREAM_WIN_LOG, 0)
+    if total == 0 { emitEmptyLastBlock(mut &out); return Ok(strFromBytes(&out)) }
+
+    var et = newEncTables(level)
+    var reps = RepOffsets{r0: 1, r1: 4, r2: 8}
+    var off = 0
+    while off < total {
+        let blkLen = if total - off > MAX_BLOCK_SIZE { MAX_BLOCK_SIZE } else { total - off }
+        let winStart = if off > STREAM_WIN_SIZE { off - STREAM_WIN_SIZE } else { 0 }
+        encodeOneBlock(mut &out, src, winStart, off, blkLen, off + blkLen == total, level, mut &reps, mut &et)
+        off += blkLen
     }
-    let boundU = ZSTD_compressBound(len(data))
-    if ZSTD_isError(boundU) != 0 { return Err(zerr("compressBound", boundU)) }
-    let bound = int(boundU)
-    var dst = array(bound, byte(0))
-    let src = strToBytes(data)
-    let ctx = CCtxGuard{p: ZSTD_createCCtx()}
-    if isNull(ctx.p) { return Err(Error{msg: "zstd: ZSTD_createCCtx failed"}) }
-    let rc = ZSTD_compressCCtx(ctx.p, mut &dst, bound, &src, len(src), i32(level))
-    if ZSTD_isError(rc) != 0 { return Err(zerr("compress", rc)) }
-    let n = int(rc)
-    return Ok(strFromBytes(dst[0..n]))
+    return Ok(strFromBytes(&out))
 }
 
-// ---- streaming compressor
+pub fn compressWithDict(src: &[byte], level: int, pd: &ParsedDict): Result[[]byte, Error] {
+    try checkLevel(level)
+    let dlen = len(pd.content); let slen = len(src)
+    var out: []byte = []
+    writeFrameHeader(mut &out, slen, slen <= STREAM_WIN_SIZE, false, STREAM_WIN_LOG, pd.id)
+    if slen == 0 { emitEmptyLastBlock(mut &out); return Ok(out) }
+
+    var combined = array(dlen + slen, byte(0))
+    for i in 0..dlen { combined[i] = pd.content[i] }
+    for j in 0..slen { combined[dlen + j] = src[j] }
+
+    var et = newEncTables(level)
+    et.seedDict(&combined, dlen)
+    var reps = pd.reps
+    var off = dlen
+    let end = dlen + slen
+    while off < end {
+        let blkLen = if end - off > MAX_BLOCK_SIZE { MAX_BLOCK_SIZE } else { end - off }
+        let winStart = if off > STREAM_WIN_SIZE { off - STREAM_WIN_SIZE } else { 0 }
+        encodeOneBlock(mut &out, &combined, winStart, off, blkLen, off + blkLen == end, level, mut &reps, mut &et)
+        off += blkLen
+    }
+    return Ok(out)
+}
 
 pub type Compressor = record {
-    ctx: ptr
-    inDesc: ffi.Mem
-    outDesc: ffi.Mem
-    outBuf: ffi.Mem
-    outCap: int
-    finished: bool
+    level: int; checksum: bool; started: bool; finished: bool
+    xxh: Xxh64State; reps: RepOffsets; et: EncTables
+    hist: []byte; pendingOff: int
 }
 
-pub fn (c: mut &Compressor) drop() {
-    if !isNull(c.ctx) {
-        let _ = ZSTD_freeCCtx(c.ctx)
-        c.ctx = nullPtr()
-    }
-}
+pub fn (c: mut &Compressor) drop() { c.finished = true }
 
 pub fn newCompressor(level: int): Result[Compressor, Error] {
-    let mn = minLevel()
-    let mx = maxLevel()
-    if level < mn || level > mx {
-        return Err(Error{msg: "zstd: invalid compression level " + intToStr(level) + " (expected " + intToStr(mn) + ".." + intToStr(mx) + ")"})
-    }
-    let ctx = ZSTD_createCCtx()
-    if isNull(ctx) { return Err(Error{msg: "zstd: ZSTD_createCCtx failed"}) }
-    let rc = ZSTD_CCtx_setParameter(ctx, ZSTD_C_COMPRESSION_LEVEL, i32(level))
-    if ZSTD_isError(rc) != 0 {
-        let _ = ZSTD_freeCCtx(ctx)
-        return Err(zerr("setParameter(compressionLevel)", rc))
-    }
-    let recCap = int(ZSTD_CStreamOutSize())
-    let cap = if recCap > 0 { recCap } else { CHUNK_SIZE }
+    try checkLevel(level)
     return Ok(Compressor{
-        ctx: ctx,
-        inDesc: ffi.alloc(ZBUF_SIZE),
-        outDesc: ffi.alloc(ZBUF_SIZE),
-        outBuf: ffi.alloc(cap),
-        outCap: cap,
-        finished: false
+        level: level, checksum: false, started: false, finished: false,
+        xxh: newXxh64(u64(0)), reps: RepOffsets{r0: 1, r1: 4, r2: 8},
+        et: newEncTables(level), hist: [], pendingOff: 0
     })
 }
 
-// Enable or disable the 32-bit frame content checksum (call before writing).
 pub fn (c: mut &Compressor) setChecksum(enabled: bool): Result[Unit, Error] {
-    if isNull(c.ctx) || c.finished { return Err(Error{msg: "zstd: Compressor already finished"}) }
-    let rc = ZSTD_CCtx_setParameter(c.ctx, ZSTD_C_CHECKSUM_FLAG, if enabled { i32(1) } else { i32(0) })
-    if ZSTD_isError(rc) != 0 { return Err(zerr("setParameter(checksumFlag)", rc)) }
+    if c.started || c.finished { return Err(Error{msg: "zstd: Compressor already started or finished"}) }
+    c.checksum = enabled
     return Ok(Unit{})
 }
 
-fn (c: mut &Compressor) step(chunk: &str, endOp: i32): Result[str, Error] {
-    if isNull(c.ctx) || c.finished { return Err(Error{msg: "zstd: Compressor already finished"}) }
-    var out = ""
-    var off = 0
-    var first = true
-    while first || off < len(chunk) {
-        first = false
-        let end = if off + CHUNK_SIZE < len(chunk) { off + CHUNK_SIZE } else { len(chunk) }
-        let isLast = end == len(chunk)
-        let inMem = ffi.copyBytes(chunk[off..end])
-        let nIn = end - off
-        c.inDesc.setPtr(ZBUF_PTR_IDX, inMem.ptr())
-        setU64(mut &c.inDesc, ZBUF_SIZE_OFF, u64(nIn))
-        setU64(mut &c.inDesc, ZBUF_POS_OFF, 0)
-        let op = if isLast { endOp } else { ZSTD_E_CONTINUE }
-        var done = false
-        while !done {
-            c.outDesc.setPtr(ZBUF_PTR_IDX, c.outBuf.ptr())
-            setU64(mut &c.outDesc, ZBUF_SIZE_OFF, u64(c.outCap))
-            setU64(mut &c.outDesc, ZBUF_POS_OFF, 0)
-            let rem = ZSTD_compressStream2(c.ctx, c.outDesc.ptr(), c.inDesc.ptr(), op)
-            if ZSTD_isError(rem) != 0 { return Err(zerr("compressStream2", rem)) }
-            let produced = int(getU64(&c.outDesc, ZBUF_POS_OFF))
-            if produced > 0 {
-                out += ffi.bytes(c.outBuf.ptr(), produced)
-            }
-            if op == ZSTD_E_CONTINUE {
-                if getU64(&c.inDesc, ZBUF_POS_OFF) >= u64(nIn) { done = true }
-            } else {
-                if rem == 0 { done = true }
-            }
-        }
-        off = end
+fn (c: mut &Compressor) trimHistory() {
+    if c.pendingOff > STREAM_WIN_SIZE * 2 {
+        let dropBytes = c.pendingOff - STREAM_WIN_SIZE
+        let keep = len(c.hist) - dropBytes
+        for i in 0..keep { c.hist[i] = c.hist[dropBytes + i] }
+        bytesTrunc(mut &c.hist, keep)
+        c.pendingOff -= dropBytes
+        c.et.shiftIndices(dropBytes)
     }
-    if endOp == ZSTD_E_END {
+}
+
+fn (c: mut &Compressor) drainBlocks(out: mut &[]byte, flushAll: bool, closeFrame: bool) {
+    if !c.started {
+        c.started = true
+        let knownLen = if closeFrame { len(c.hist) - c.pendingOff } else { -1 }
+        writeFrameHeader(out, knownLen, closeFrame && knownLen <= STREAM_WIN_SIZE, c.checksum, STREAM_WIN_LOG, 0)
+    }
+    var rem = len(c.hist) - c.pendingOff
+    if rem == 0 && closeFrame {
+        emitEmptyLastBlock(out)
+        if c.checksum { appendChecksum32(out, c.xxh.digest()) }
+        c.finished = true
+        return
+    }
+    while rem > 0 {
+        if !flushAll && !closeFrame && rem < MAX_BLOCK_SIZE { break }
+        let blkLen = if rem > MAX_BLOCK_SIZE { MAX_BLOCK_SIZE } else { rem }
+        let winStart = if c.pendingOff > STREAM_WIN_SIZE { c.pendingOff - STREAM_WIN_SIZE } else { 0 }
+        encodeOneBlock(out, &c.hist, winStart, c.pendingOff, blkLen, closeFrame && blkLen == rem, c.level, mut &c.reps, mut &c.et)
+        c.pendingOff += blkLen
+        rem = len(c.hist) - c.pendingOff
+        c.trimHistory()
+    }
+    if closeFrame {
+        if c.checksum { appendChecksum32(out, c.xxh.digest()) }
         c.finished = true
     }
-    return Ok(out)
 }
 
-// Feed uncompressed bytes and return compressed bytes produced so far.
 pub fn (c: mut &Compressor) write(chunk: &str): Result[str, Error] {
-    if len(chunk) == 0 {
-        if isNull(c.ctx) || c.finished { return Err(Error{msg: "zstd: Compressor already finished"}) }
-        return Ok("")
-    }
-    return c.step(chunk, ZSTD_E_CONTINUE)
+    if c.finished { return Err(Error{msg: "zstd: Compressor already finished"}) }
+    if len(chunk) == 0 { return Ok("") }
+    let bs = chunk.bytes()
+    if c.checksum { c.xxh.updateRange(bs, 0, len(bs)) }
+    appendStr(mut &c.hist, chunk)
+    var out: []byte = []
+    if len(c.hist) - c.pendingOff >= MAX_BLOCK_SIZE { c.drainBlocks(mut &out, false, false) }
+    return if len(out) == 0 { Ok("") } else { Ok(strFromBytes(&out)) }
 }
 
-// Flush buffered data so a receiver can decode everything written so far.
 pub fn (c: mut &Compressor) flush(): Result[str, Error] {
-    return c.step("", ZSTD_E_FLUSH)
+    if c.finished { return Err(Error{msg: "zstd: Compressor already finished"}) }
+    if !c.started && len(c.hist) == c.pendingOff { return Ok("") }
+    var out: []byte = []
+    c.drainBlocks(mut &out, true, false)
+    return Ok(strFromBytes(&out))
 }
 
-// Close the Zstandard frame and return the remaining compressed bytes.
 pub fn (c: mut &Compressor) finish(): Result[str, Error] {
-    return c.step("", ZSTD_E_END)
+    if c.finished { return Err(Error{msg: "zstd: Compressor already finished"}) }
+    var out: []byte = []
+    c.drainBlocks(mut &out, true, true)
+    return Ok(strFromBytes(&out))
 }
 
-// ---- streaming decompressor
+const DEC_IDLE: int = 0
+const DEC_HEADER: int = 1
+const DEC_BLOCK_HDR: int = 2
+const DEC_BLOCK_BODY: int = 3
+const DEC_CHECKSUM: int = 4
+const DEC_SKIPPABLE_HDR: int = 5
+const DEC_SKIPPABLE_BODY: int = 6
 
 pub type Decompressor = record {
-    ctx: ptr
-    inDesc: ffi.Mem
-    outDesc: ffi.Mem
-    outBuf: ffi.Mem
-    outCap: int
-    totalOut: int
-    maxOut: int
-    seenAny: bool
-    frameDone: bool
+    state: int; buf: []byte; pos: int
+    windowSize: int; maxWinBack: int; expectedContentSize: int; frameProduced: int
+    hasChecksum: bool; xxh: Xxh64State; reps: RepOffsets; dt: DecTables
+    win: []byte; blkScratch: []byte; dictOpt: Option[ParsedDict]
+    blkLast: bool; blkType: int; blkSize: int; skipRem: int
+    totalOut: int; maxOut: int; seenAny: bool; frameDone: bool
 }
 
-pub fn (d: mut &Decompressor) drop() {
-    if !isNull(d.ctx) {
-        let _ = ZSTD_freeDCtx(d.ctx)
-        d.ctx = nullPtr()
-    }
-}
+pub fn (d: mut &Decompressor) drop() { d.state = DEC_IDLE }
 
 pub fn newDecompressor(): Result[Decompressor, Error] {
-    let ctx = ZSTD_createDCtx()
-    if isNull(ctx) { return Err(Error{msg: "zstd: ZSTD_createDCtx failed"}) }
-    let recCap = int(ZSTD_DStreamOutSize())
-    let cap = if recCap > 0 { recCap } else { CHUNK_SIZE }
     return Ok(Decompressor{
-        ctx: ctx,
-        inDesc: ffi.alloc(ZBUF_SIZE),
-        outDesc: ffi.alloc(ZBUF_SIZE),
-        outBuf: ffi.alloc(cap),
-        outCap: cap,
-        totalOut: 0,
-        maxOut: DEFAULT_MAX_OUT,
-        seenAny: false,
-        frameDone: false
+        state: DEC_IDLE, buf: [], pos: 0,
+        windowSize: 0, maxWinBack: 0, expectedContentSize: -1, frameProduced: 0,
+        hasChecksum: false, xxh: newXxh64(u64(0)), reps: RepOffsets{r0: 1, r1: 4, r2: 8},
+        dt: newDecTables(), win: [], blkScratch: array(MAX_BLOCK_SIZE, byte(0)), dictOpt: None,
+        blkLast: false, blkType: 0, blkSize: 0, skipRem: 0,
+        totalOut: 0, maxOut: DEFAULT_MAX_OUT, seenAny: false, frameDone: false
     })
 }
 
-// Set the maximum total decompressed byte count (-1 for unlimited).
-pub fn (d: mut &Decompressor) setMaxOut(maxOut: int) {
-    d.maxOut = maxOut
-}
-
-// True when at least one complete frame has been decoded and no frame is mid-stream.
+pub fn (d: mut &Decompressor) setMaxOut(maxOut: int) { d.maxOut = maxOut }
+pub fn (d: mut &Decompressor) setDict(pd: ParsedDict) { d.dictOpt = Some(pd) }
 pub fn (d: &Decompressor) isDone(): bool { return d.seenAny && d.frameDone }
 
-// Feed compressed bytes (supporting multi-frame streams) and return decompressed output.
-pub fn (d: mut &Decompressor) write(chunk: &str): Result[str, Error] {
-    if isNull(d.ctx) { return Err(Error{msg: "zstd: Decompressor closed"}) }
-    if len(chunk) == 0 { return Ok("") }
-    d.seenAny = true
-    var out = ""
-    var off = 0
-    while off < len(chunk) {
-        let end = if off + CHUNK_SIZE < len(chunk) { off + CHUNK_SIZE } else { len(chunk) }
-        let inMem = ffi.copyBytes(chunk[off..end])
-        let nIn = end - off
-        d.inDesc.setPtr(ZBUF_PTR_IDX, inMem.ptr())
-        setU64(mut &d.inDesc, ZBUF_SIZE_OFF, u64(nIn))
-        setU64(mut &d.inDesc, ZBUF_POS_OFF, 0)
-        var keepGoing = true
-        while keepGoing {
-            var req = d.outCap
-            if d.maxOut >= 0 {
-                let left = d.maxOut - d.totalOut
-                if left < 0 {
-                    return Err(Error{msg: "zstd: decompressed output exceeds limit of " + intToStr(d.maxOut) + " bytes"})
-                }
-                if left + 1 < req { req = left + 1 }
-            }
-            let posBefore = getU64(&d.inDesc, ZBUF_POS_OFF)
-            d.outDesc.setPtr(ZBUF_PTR_IDX, d.outBuf.ptr())
-            setU64(mut &d.outDesc, ZBUF_SIZE_OFF, u64(req))
-            setU64(mut &d.outDesc, ZBUF_POS_OFF, 0)
-            let rc = ZSTD_decompressStream(d.ctx, d.outDesc.ptr(), d.inDesc.ptr())
-            if ZSTD_isError(rc) != 0 { return Err(zerr("decompressStream", rc)) }
-            let produced = int(getU64(&d.outDesc, ZBUF_POS_OFF))
-            if produced > 0 {
-                d.totalOut += produced
-                if d.maxOut >= 0 && d.totalOut > d.maxOut {
-                    return Err(Error{msg: "zstd: decompressed output exceeds limit of " + intToStr(d.maxOut) + " bytes"})
-                }
-                out += ffi.bytes(d.outBuf.ptr(), produced)
-            }
-            d.frameDone = rc == 0
-            let posAfter = getU64(&d.inDesc, ZBUF_POS_OFF)
-            if posAfter < u64(nIn) {
-                keepGoing = !(posAfter == posBefore && produced == 0 && rc != 0)
-            } else {
-                // Input chunk consumed, but drain any remaining buffered output when outBuf filled.
-                keepGoing = produced == req
-            }
-        }
-        off = end
+fn (d: mut &Decompressor) compactInput() {
+    if d.pos > 65536 || (d.pos > 0 && d.pos == len(d.buf)) {
+        let rem = len(d.buf) - d.pos
+        for i in 0..rem { d.buf[i] = d.buf[d.pos + i] }
+        bytesTrunc(mut &d.buf, rem)
+        d.pos = 0
     }
-    return Ok(out)
 }
 
-// Verify all fed frames completed cleanly (no truncation).
-pub fn (d: mut &Decompressor) finish(): Result[Unit, Error] {
-    if !d.seenAny { return Err(Error{msg: "zstd: empty input"}) }
-    if !d.frameDone { return Err(Error{msg: "zstd: truncated frame"}) }
+fn (d: mut &Decompressor) trimWin() {
+    let keepTarget = if d.maxWinBack > MAX_BLOCK_SIZE { d.maxWinBack } else { MAX_BLOCK_SIZE }
+    if len(d.win) > keepTarget * 2 {
+        let dropN = len(d.win) - keepTarget
+        for k in 0..keepTarget { d.win[k] = d.win[dropN + k] }
+        bytesTrunc(mut &d.win, keepTarget)
+    }
+}
+
+fn (d: mut &Decompressor) appendFromInput(chunkOut: mut &[]byte, start: int, count: int, keepHistory: bool): Result[Unit, Error] {
+    if count == 0 { return Ok(Unit{}) }
+    if d.maxOut >= 0 && d.totalOut + count > d.maxOut {
+        return Err(Error{msg: "zstd: decompressed output exceeds limit of " + intToStr(d.maxOut) + " bytes"})
+    }
+    d.totalOut += count; d.frameProduced += count
+    if d.hasChecksum { d.xxh.updateRange(&d.buf, start, count) }
+    appendDecoded(chunkOut, &d.buf, start, count)
+    if keepHistory {
+        appendDecoded(mut &d.win, &d.buf, start, count)
+        d.trimWin()
+    }
     return Ok(Unit{})
 }
 
-// ---- one-shot decompression
-
-// Decompress a Zstandard stream (single or concatenated frames) with DEFAULT_MAX_OUT limit.
-pub fn decompress(data: &str): Result[str, Error] {
-    return decompressMax(data, DEFAULT_MAX_OUT)
+fn (d: mut &Decompressor) appendFromScratch(chunkOut: mut &[]byte, count: int, keepHistory: bool): Result[Unit, Error] {
+    if count == 0 { return Ok(Unit{}) }
+    if d.maxOut >= 0 && d.totalOut + count > d.maxOut {
+        return Err(Error{msg: "zstd: decompressed output exceeds limit of " + intToStr(d.maxOut) + " bytes"})
+    }
+    d.totalOut += count; d.frameProduced += count
+    if d.hasChecksum { d.xxh.updateRange(&d.blkScratch, 0, count) }
+    appendDecoded(chunkOut, &d.blkScratch, 0, count)
+    if keepHistory {
+        appendDecoded(mut &d.win, &d.blkScratch, 0, count)
+        d.trimWin()
+    }
+    return Ok(Unit{})
 }
 
-// Decompress a Zstandard stream with an explicit output limit (-1 for unlimited).
+pub fn (d: mut &Decompressor) write(chunk: &str): Result[str, Error] {
+    if len(chunk) == 0 { return Ok("") }
+    d.seenAny = true
+    appendStr(mut &d.buf, chunk)
+    var out: []byte = []
+
+    while true {
+        let avail = len(d.buf) - d.pos
+        if d.state == DEC_IDLE {
+            if avail == 0 { break }
+            d.frameDone = false
+            if avail < 4 { break }
+            let magic = binary.readU32LE(&d.buf, d.pos)
+            if magic == ZSTD_MAGIC { d.pos += 4; d.state = DEC_HEADER }
+            else if (magic & 0xfffffff0) == 0x184d2a50 { d.pos += 4; d.state = DEC_SKIPPABLE_HDR }
+            else { return Err(errCorrupt("invalid frame magic number")) }
+        } else if d.state == DEC_SKIPPABLE_HDR {
+            if avail < 4 { break }
+            d.skipRem = binary.readU32LE(&d.buf, d.pos)
+            d.pos += 4; d.state = DEC_SKIPPABLE_BODY
+        } else if d.state == DEC_SKIPPABLE_BODY {
+            if avail == 0 && d.skipRem > 0 { break }
+            let take = if avail < d.skipRem { avail } else { d.skipRem }
+            d.pos += take; d.skipRem -= take
+            if d.skipRem == 0 { d.state = DEC_IDLE; d.frameDone = (len(d.buf) == d.pos) } else { break }
+        } else if d.state == DEC_HEADER {
+            if avail < 1 { break }
+            let fhd = int(d.buf[d.pos])
+            if ((fhd >> 3) & 1) != 0 { return Err(errCorrupt("reserved frame header bit set")) }
+            let fcsField = (fhd >> 6) & 3
+            let singleSeg = ((fhd >> 5) & 1) != 0
+            let chkFlag = ((fhd >> 2) & 1) != 0
+            let dictField = fhd & 3
+            let winBytes = if singleSeg { 0 } else { 1 }
+            let dictBytes = if dictField == 0 { 0 } else if dictField == 1 { 1 } else if dictField == 2 { 2 } else { 4 }
+            let fcsBytes = if fcsField == 0 { (if singleSeg { 1 } else { 0 }) } else if fcsField == 1 { 2 } else if fcsField == 2 { 4 } else { 8 }
+            if avail < 1 + winBytes + dictBytes + fcsBytes { break }
+
+            var p = d.pos + 1
+            var winSize = 0
+            if !singleSeg {
+                let wd = int(d.buf[p]); p += 1
+                let base = u64(1) << (10 + (wd >> 3))
+                let wsU = base + (base >> 3) * u64(wd & 7)
+                if wsU > u64(536870912) { return Err(errCorrupt("window exceeds 512 MiB")) }
+                winSize = int(wsU)
+            }
+            var frameDict = 0
+            for b in 0..dictBytes { frameDict = frameDict | (int(d.buf[p + b]) << (b * 8)) }
+            p += dictBytes
+
+            var fcs = -1
+            if fcsBytes == 1 { fcs = int(d.buf[p]) }
+            else if fcsBytes == 2 { fcs = binary.readU16LE(&d.buf, p) + 256 }
+            else if fcsBytes == 4 { fcs = binary.readU32LE(&d.buf, p) }
+            else if fcsBytes == 8 {
+                let u = binary.readU64LE(&d.buf, p)
+                if u > u64(0x7fffffffffffffff) { return Err(errCorrupt("FCS overflow")) }
+                fcs = int(u)
+            }
+            p += fcsBytes
+            if singleSeg { winSize = fcs }
+            if d.maxOut >= 0 && fcs > d.maxOut {
+                return Err(Error{msg: "zstd: decompressed output exceeds limit of " + intToStr(d.maxOut) + " bytes"})
+            }
+
+            d.pos = p; d.windowSize = winSize; d.expectedContentSize = fcs; d.frameProduced = 0
+            d.hasChecksum = chkFlag
+            if chkFlag { d.xxh.reset(u64(0)) }
+            d.dt.resetFrame()
+            bytesTrunc(mut &d.win, 0)
+
+            var dictBack = 0
+            var dictErr = 0
+            let dictHold = replace(mut &d.dictOpt, None)
+            match &dictHold {
+                Some(pd) {
+                    if frameDict != 0 && pd.id != frameDict {
+                        dictErr = 1
+                    } else {
+                        d.reps = pd.reps
+                        d.dt.loadFromDict(pd)
+                        if len(pd.content) > 0 { appendDecoded(mut &d.win, &pd.content, 0, len(pd.content)) }
+                        dictBack = len(pd.content)
+                    }
+                }
+                None {
+                    if frameDict != 0 {
+                        dictErr = 2
+                    } else {
+                        d.reps = RepOffsets{r0: 1, r1: 4, r2: 8}
+                    }
+                }
+            }
+            d.dictOpt = dictHold
+            if dictErr == 1 { return Err(errCorrupt("dictionary ID mismatch")) }
+            if dictErr == 2 { return Err(errCorrupt("frame requires dictionary")) }
+
+            d.maxWinBack = winSize + dictBack
+            d.state = DEC_BLOCK_HDR
+        } else if d.state == DEC_BLOCK_HDR {
+            if avail < 3 { break }
+            let bh = int(d.buf[d.pos]) | (int(d.buf[d.pos + 1]) << 8) | (int(d.buf[d.pos + 2]) << 16)
+            d.pos += 3
+            d.blkLast = (bh & 1) != 0; d.blkType = (bh >> 1) & 3; d.blkSize = bh >> 3
+            if d.blkType == 3 || d.blkSize > MAX_BLOCK_SIZE { return Err(errCorrupt("invalid block header")) }
+            d.state = DEC_BLOCK_BODY
+        } else if d.state == DEC_BLOCK_BODY {
+            let wireNeed = if d.blkType == 1 { 1 } else { d.blkSize }
+            if avail < wireNeed { break }
+            let keepHist = !d.blkLast
+            if d.blkType == 0 {
+                let rawPos = d.pos; d.pos += d.blkSize
+                try d.appendFromInput(mut &out, rawPos, d.blkSize, keepHist)
+            } else if d.blkType == 1 {
+                let sym = d.buf[d.pos]; d.pos += 1
+                if d.maxOut >= 0 && d.totalOut + d.blkSize > d.maxOut {
+                    return Err(Error{msg: "zstd: decompressed output exceeds limit of " + intToStr(d.maxOut) + " bytes"})
+                }
+                fillDecoded(mut &d.blkScratch, 0, d.blkSize, sym)
+                try d.appendFromScratch(mut &out, d.blkSize, keepHist)
+            } else {
+                let produced = try decodeCompressedBlock(&d.buf, d.pos, d.blkSize, &d.win, d.maxWinBack, mut &d.reps, mut &d.dt, mut &d.blkScratch)
+                d.pos += d.blkSize
+                try d.appendFromScratch(mut &out, produced, keepHist)
+            }
+            if d.blkLast {
+                if d.expectedContentSize >= 0 && d.frameProduced != d.expectedContentSize {
+                    return Err(errCorrupt("frame content size mismatch"))
+                }
+                if d.hasChecksum { d.state = DEC_CHECKSUM }
+                else { d.state = DEC_IDLE; d.frameDone = (len(d.buf) == d.pos) }
+            } else {
+                d.state = DEC_BLOCK_HDR
+            }
+        } else {
+            if avail < 4 { break }
+            let want = u32(binary.readU32LE(&d.buf, d.pos)); d.pos += 4
+            let got = u32(d.xxh.digest() & u64(0xffffffff))
+            if want != got { return Err(errCorrupt("frame content checksum mismatch")) }
+            d.state = DEC_IDLE; d.frameDone = (len(d.buf) == d.pos)
+        }
+    }
+    d.compactInput()
+    return if len(out) == 0 { Ok("") } else { Ok(strFromBytes(&out)) }
+}
+
+pub fn (d: mut &Decompressor) finish(): Result[Unit, Error] {
+    if !d.seenAny { return Err(errCorrupt("empty input")) }
+    if !d.frameDone || d.state != DEC_IDLE || d.pos < len(d.buf) { return Err(errCorrupt("truncated frame")) }
+    return Ok(Unit{})
+}
+
+pub fn decompress(data: &str): Result[str, Error] { return decompressMax(data, DEFAULT_MAX_OUT) }
+
 pub fn decompressMax(data: &str, maxOut: int): Result[str, Error] {
-    if len(data) == 0 { return Err(Error{msg: "zstd: empty input"}) }
+    if len(data) == 0 { return Err(errCorrupt("empty input")) }
     var d = try newDecompressor()
     d.setMaxOut(maxOut)
     let out = try d.write(data)
@@ -366,19 +1959,21 @@ pub fn decompressMax(data: &str, maxOut: int): Result[str, Error] {
     return Ok(out)
 }
 
-// ---- io.Read / io.Write streaming adapters
-
-// An io.Read that transparently decompresses a Zstandard stream from an inner box io.Read.
-pub type Reader = record {
-    src: box io.Read
-    dec: Decompressor
-    inBuf: []byte
-    outBuf: []byte
-    outPos: int
-    eof: bool
+pub fn decompressWithDict(frame: &[byte], maxOut: int, pd: ParsedDict): Result[[]byte, Error] {
+    if len(frame) == 0 { return Err(errCorrupt("empty input")) }
+    var d = try newDecompressor()
+    d.setMaxOut(maxOut)
+    d.setDict(pd)
+    let s = strFromBytes(frame)
+    let out = try d.write(&s)
+    try d.finish()
+    return Ok(strToBytes(out))
 }
 
-// Wrap any box io.Read with Zstandard decompression bounded by maxOut (-1 for unlimited).
+// ---------------------------------------------------------------- io.Read / io.Write & http.ContentCodec
+
+pub type Reader = record { src: box io.Read; dec: Decompressor; inBuf: []byte; outBuf: []byte; outPos: int; eof: bool }
+
 pub fn reader(src: box io.Read, maxOut: int): Result[Reader, Error] {
     var dec = try newDecompressor()
     dec.setMaxOut(maxOut)
@@ -403,29 +1998,19 @@ pub fn (r: mut &Reader) read(dst: mut &[byte]): Result[int, io.IoError] {
             Ok(s) { s }
             Err(e) { return Err(io.ioError(22, "zstd", &e.msg)) }
         }
-        if len(dec) > 0 {
-            r.outBuf = strToBytes(dec)
-            r.outPos = 0
-        }
+        if len(dec) > 0 { r.outBuf = strToBytes(dec); r.outPos = 0 }
     }
-    var take = len(r.outBuf) - r.outPos
-    if take > n { take = n }
+    let rem = len(r.outBuf) - r.outPos
+    let take = if rem > n { n } else { rem }
     for i in 0..take { dst[i] = r.outBuf[r.outPos + i] }
     r.outPos += take
     return Ok(take)
 }
 
-// An io.Write that Zstandard-compresses bytes written to it and forwards them to dst.
-// Call finish() to close the Zstandard frame and flush dst.
-pub type Writer = record {
-    dst: box io.Write
-    cmp: Compressor
-    finished: bool
-}
+pub type Writer = record { dst: box io.Write; cmp: Compressor; finished: bool }
 
 pub fn writer(dst: box io.Write, level: int): Result[Writer, Error] {
-    let cmp = try newCompressor(level)
-    return Ok(Writer{dst: dst, cmp: cmp, finished: false})
+    return Ok(Writer{dst: dst, cmp: try newCompressor(level), finished: false})
 }
 
 pub fn (w: mut &Writer) writeBytes(src: &[byte]): Result[int, io.IoError] {
@@ -436,10 +2021,7 @@ pub fn (w: mut &Writer) writeBytes(src: &[byte]): Result[int, io.IoError] {
         Ok(b) { b }
         Err(e) { return Err(io.ioError(22, "zstd", &e.msg)) }
     }
-    if len(out) > 0 {
-        let bs = strToBytes(out)
-        try io.writeAll(mut &w.dst, &bs)
-    }
+    if len(out) > 0 { let bs = strToBytes(out); try io.writeAll(mut &w.dst, &bs) }
     return Ok(len(src))
 }
 
@@ -449,10 +2031,7 @@ pub fn (w: mut &Writer) flush(): Result[Unit, io.IoError] {
         Ok(b) { b }
         Err(e) { return Err(io.ioError(22, "zstd", &e.msg)) }
     }
-    if len(out) > 0 {
-        let bs = strToBytes(out)
-        try io.writeAll(mut &w.dst, &bs)
-    }
+    if len(out) > 0 { let bs = strToBytes(out); try io.writeAll(mut &w.dst, &bs) }
     return w.dst.flush()
 }
 
@@ -463,40 +2042,21 @@ pub fn (w: mut &Writer) finish(): Result[Unit, io.IoError] {
         Ok(b) { b }
         Err(e) { return Err(io.ioError(22, "zstd", &e.msg)) }
     }
-    if len(out) > 0 {
-        let bs = strToBytes(out)
-        try io.writeAll(mut &w.dst, &bs)
-    }
+    if len(out) > 0 { let bs = strToBytes(out); try io.writeAll(mut &w.dst, &bs) }
     return w.dst.flush()
 }
 
-fn (w: mut &Writer) drop() {
-    if !w.finished {
-        let _ = w.finish()
-    }
-}
+fn (w: mut &Writer) drop() { if !w.finished { let _u1 = w.finish() } }
 
-// ---- HTTP ContentCodec implementation (structurally satisfies http.ContentCodec)
-
-pub type Codec = value record {
-    pub level: int
-}
-
-pub fn codec(): Codec { return Codec{level: defaultLevel()} }
+pub type Codec = value record { pub level: int }
+pub fn codec(): Codec { return Codec{level: DEFAULT_LEVEL} }
 pub fn codecLevel(level: int): Codec { return Codec{level: level} }
-
 pub fn (c: &Codec) name(): str { return "zstd" }
 
 pub fn (c: &Codec) encode(data: &str): Result[str, str] {
-    match compressLevel(data, c.level) {
-        Ok(s) { return Ok(s) }
-        Err(e) { return Err(e.toStr()) }
-    }
+    return match compressLevel(data, c.level) { Ok(s) { Ok(s) } Err(e) { Err(e.toStr()) } }
 }
 
 pub fn (c: &Codec) decode(data: &str, maxOut: int): Result[str, str] {
-    match decompressMax(data, maxOut) {
-        Ok(s) { return Ok(s) }
-        Err(e) { return Err(e.toStr()) }
-    }
+    return match decompressMax(data, maxOut) { Ok(s) { Ok(s) } Err(e) { Err(e.toStr()) } }
 }
