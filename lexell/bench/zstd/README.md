@@ -59,3 +59,9 @@ absolute throughput against the earlier table.
 | Incompressible | 12,237 | 12,323 | 1,533 |
 | Short-offset repeats | 10,976 | 10,826 | 1,873 |
 | Mixed 550 kB | 456 | 530 | 1,385 |
+
+An isolated encoder A/B (10 alternating pairs at each of four code layouts)
+kept the initial scalar word probe and used AVX2 for long match extension.
+Level-3 encode improved 13% on JSON and 93% on short-offset repeats; the
+other inputs were within 3%. All 25 differential output frames were identical
+between the two builds.
