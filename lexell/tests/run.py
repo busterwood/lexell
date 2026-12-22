@@ -10,6 +10,7 @@ import argparse, glob, os, re, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'tools'))
+import bundle  # noqa: E402
 import cbuild  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -134,26 +135,54 @@ def run_test(kind, path, compiler):
             return rel, None
         if c.returncode != 0:
             return rel, 'compile failed: %s' % msg.strip()[:300]
-        env = dict(os.environ, LXL_CHECK='1')
-        stdin = ''.join(l + '\n' for l in d['stdin'])
-        try:
-            r = subprocess.run([out], input=stdin, capture_output=True, text=True,
-                               errors='replace', timeout=d['timeout'] or RUN_TIMEOUT, env=env, cwd=tmp)
-        except subprocess.TimeoutExpired:
-            return rel, 'run timeout'
-        if r.returncode == SKIP_EXIT and d['exit'] != SKIP_EXIT:
-            return rel, SKIP
-        want = ''.join(l + '\n' for l in d['expect'])
-        if r.stdout != want:
-            return rel, 'stdout differs\n  want: %r\n  got:  %r\n  stderr: %s' % (
-                want, r.stdout, r.stderr.strip()[:200])
-        if r.returncode != d['exit']:
-            return rel, 'exit code %d, want %d (stderr: %s)' % (
-                r.returncode, d['exit'], r.stderr.strip()[:200])
-        werr = ''.join(l + '\n' for l in d['stderr'])
-        if d['stderr'] and r.stderr != werr:
-            return rel, 'stderr differs\n  want: %r\n  got:  %r' % (werr, r.stderr)
-        return rel, None
+        return judge(rel, d, [out], tmp)
+
+
+def judge(rel, d, argv, tmp):
+    """Runs a built test (argv, in tmp) against its directives: (rel, failure or None or SKIP)."""
+    env = dict(os.environ, LXL_CHECK='1')
+    stdin = ''.join(l + '\n' for l in d['stdin'])
+    try:
+        r = subprocess.run(argv, input=stdin, capture_output=True, text=True,
+                           errors='replace', timeout=d['timeout'] or RUN_TIMEOUT, env=env, cwd=tmp)
+    except subprocess.TimeoutExpired:
+        return rel, 'run timeout'
+    if r.returncode == SKIP_EXIT and d['exit'] != SKIP_EXIT:
+        return rel, SKIP
+    want = ''.join(l + '\n' for l in d['expect'])
+    if r.stdout != want:
+        return rel, 'stdout differs\n  want: %r\n  got:  %r\n  stderr: %s' % (
+            want, r.stdout, r.stderr.strip()[:200])
+    if r.returncode != d['exit']:
+        return rel, 'exit code %d, want %d (stderr: %s)' % (
+            r.returncode, d['exit'], r.stderr.strip()[:200])
+    werr = ''.join(l + '\n' for l in d['stderr'])
+    if d['stderr'] and r.stderr != werr:
+        return rel, 'stderr differs\n  want: %r\n  got:  %r' % (werr, r.stderr)
+    return rel, None
+
+
+def run_bundled(tests, compiler, jobs):
+    """The run tests, linked by area (tools/bundle.py). One that fails that way is built alone
+    and judged by that, so a bundle cannot make a test fail."""
+    paths = [p for k, p in tests if k == 'run' and not missing_lib(p)]
+    bundles, _ = bundle.groups(paths)
+    results = {}
+    with tempfile.TemporaryDirectory(prefix='lxlbundle_') as tmp:
+        lxlc = os.path.abspath(compiler)
+        with ThreadPoolExecutor(max_workers=jobs) as ex:
+            built = [t for ts in ex.map(lambda ps: bundle.build(ps, lxlc, tmp), bundles) for t in ts if t[1]]
+
+        def one(t):
+            path, exe, i = t
+            with tempfile.TemporaryDirectory(prefix='lxltest_') as cwd:
+                return path, judge(os.path.relpath(path, HERE), parse_directives(path), [exe, str(i)], cwd)
+
+        with ThreadPoolExecutor(max_workers=jobs) as ex:
+            for path, (rel, err) in ex.map(one, built):
+                if err is None or err == SKIP:
+                    results[path] = rel, err
+    return results
 
 
 def main():
@@ -161,6 +190,8 @@ def main():
     ap.add_argument('--compiler', default=cbuild.LXLC)
     ap.add_argument('-j', type=int, default=os.cpu_count() or 4)
     ap.add_argument('--live', action='store_true', help='also the tests that need a live service')
+    ap.add_argument('--bundle', action=argparse.BooleanOptionalAction, default=False,
+                    help='link the run tests of an area into one binary')
     ap.add_argument('filters', nargs='*')
     a = ap.parse_args()
     all_tests = find_tests(True)
@@ -169,8 +200,9 @@ def main():
                      if any(f in os.path.relpath(t[1], HERE) for f in a.filters)]
     tests = all_tests if a.live else [t for t in all_tests if not is_live(t[1])]
     live_skipped = len(all_tests) - len(tests)
+    done = run_bundled(tests, a.compiler, a.j) if a.bundle and not cbuild.enabled() else {}
     with ThreadPoolExecutor(max_workers=a.j) as ex:
-        results = list(ex.map(lambda t: run_test(t[0], t[1], a.compiler), tests))
+        results = list(ex.map(lambda t: done.get(t[1]) or run_test(t[0], t[1], a.compiler), tests))
     failed = skipped = 0
     for rel, err in results:
         if err == SKIP:

@@ -453,6 +453,7 @@ def main(argv):
     ap.add_argument('-n', type=int, default=300)
     ap.add_argument('--seed', type=int, default=None)
     ap.add_argument('-j', type=int, default=16)
+    ap.add_argument('--native-only', action='store_true', help='no --c build of the server')
     ap.add_argument('--show', action='store_true', help='print every stream and its replies')
     args = ap.parse_args(argv)
     seed = args.seed if args.seed is not None else random.randrange(1 << 30)
@@ -464,7 +465,10 @@ def main(argv):
         open(src, 'w').write(LXL_SERVER)
         servers = []
         env = dict(os.environ, LXL_CHECK='1')
-        for name, extra in [('lxl-c', ['--c']), ('lxl-native', ['--native'])]:
+        builds = [('lxl-native', ['--native'])]
+        if not args.native_only:
+            builds.insert(0, ('lxl-c', ['--c']))
+        for name, extra in builds:
             exe = os.path.join(tmp, name)
             r = subprocess.run([args.compiler, src, '-o', exe] + extra, capture_output=True, text=True)
             if r.returncode:
@@ -530,9 +534,9 @@ def main(argv):
                 acc['node'] = parsed[k]['msgs']
                 got['node'] = [(200, m) for m in parsed[k]['msgs']] + ([(400, parsed[k]['err'])] if parsed[k]['err'] else [])
             bad = []
-            if got['lxl-c'] != got['lxl-native'] or res['lxl-c'][1] != res['lxl-native'][1]:
+            if 'lxl-c' in got and (got['lxl-c'] != got['lxl-native'] or res['lxl-c'][1] != res['lxl-native'][1]):
                 bad.append('the lxl builds differ')
-            mine = acc['lxl-c']
+            mine = acc['lxl-native']
             for name in oracles:
                 a = acc[name]
                 # A known departure that is not a framing decision (EXEMPT): an oracle that took the

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """The library's str parameters that every program only reads (design/borrow-inference.md 7).
 
-Runs `lxlc --borrow-report` (with LXL_BORROW_REPORT=all) over the compiler, the programs in cmd/,
-bench/ and every library and conformance test, and combines the verdicts: a parameter of a module
+Runs `lxlc --borrow-report` (with LXL_BORROW_REPORT=all) over the application code (the compiler,
+the programs in cmd/ and bench/, not the tests) and combines the verdicts: a parameter of a module
 in lib/ declared str that no program keeps should be declared &str. Exits 1 when there is one
 that tools/borrow_allow.txt does not list (with the reason it stays str).
 
@@ -17,10 +17,8 @@ LINE = re.compile(r"^(?P<at>[^:]+:\d+): parameter '(?P<p>[^']+)' of (?P<f>\S+) i
 
 
 def programs():
-    pats = ['compiler/main.lxl', 'cmd/*.lxl', 'bench/*.lxl', 'bench/json/json_bench.lxl', 'lib/tests/run/*.lxl',
-            'lib/tests/run/*/main.lxl', 'tests/run/*.lxl', 'tests/lexdb/run/*.lxl']
-    out = []
-    for p in pats:
+    out = [os.path.join(R, 'compiler', 'main.lxl')]
+    for p in ('cmd/*.lxl', 'bench/*.lxl', 'bench/json/json_bench.lxl'):
         paths = sorted(glob.glob(os.path.join(R, p)))
         if p == 'cmd/*.lxl':
             paths = [x for x in paths if 'fn main(' in open(x, encoding='utf-8', errors='replace').read()]

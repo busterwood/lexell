@@ -5,8 +5,11 @@
 
 1. out/lxlc is built from compiler/seed/lxlc.c, as compiler/build.sh does (stage 1);
 2. rt.lxl must be up to date with rt.h (compiler/gen_rt.py --check);
-3. stage 1 builds the current sources (stage 2), stage 2 builds them again (stage 3);
-4. the C of stages 2 and 3 must be identical, and equal to the seed;
+3. stage 1 must emit exactly the seed for the current sources.
+
+(3) is the whole fixed point. A stage 2 would be gcc's build of the C that stage 1
+emitted, which is the seed again, so it is stage 1 once more and so is every later
+stage: there is nothing further to compile.
 5. on x86-64 Linux, stage 1 builds the compiler natively, and that becomes out/lxlc, as
    compiler/build.sh does: every later step of the gate uses the compiler as it is shipped.
 
@@ -14,7 +17,7 @@ So the seed is the compiler that the sources describe, and it reproduces itself.
 build goes through the tools/cbuild.py cache, so when nothing changed the check takes
 seconds. Run compiler/reseed.sh after changing the compiler.
 """
-import json, os, platform, subprocess, sys, tempfile
+import json, os, platform, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 COMP = os.path.normpath(os.path.join(HERE, '..', 'compiler'))
@@ -59,16 +62,9 @@ def main():
     r = subprocess.run([sys.executable, os.path.join(COMP, 'gen_rt.py'), '--check'])
     if r.returncode:
         sys.exit(1)
-    with tempfile.TemporaryDirectory(prefix='lxlseed_') as t:
-        c1, cmd = emit(LXLC)
-        build(c1, cmd, os.path.join(t, 's2'))
-        c2, cmd = emit(os.path.join(t, 's2'))
-        build(c2, cmd, os.path.join(t, 's3'))
-        c3, _ = emit(os.path.join(t, 's3'))
-    if c2 != c3:
-        fail("no fixed point: the C of stages 2 and 3 differ")
-    if c2 != seed:
-        fail("the seed is stale: stage 2's C differs from seed/lxlc.c (run compiler/reseed.sh)")
+    c1, _ = emit(LXLC)
+    if c1 != seed:
+        fail("the seed is stale: the compiler built from it emits other C (run compiler/reseed.sh)")
     how = 'built from it'
     if platform.system() == 'Linux' and platform.machine() == 'x86_64':
         tmp = LXLC + '.native.tmp'
