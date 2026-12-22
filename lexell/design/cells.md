@@ -898,6 +898,15 @@ server.lxl:40: cell.spawn: the Cell's function can reach the global DATE_SEC
     -> the global DATE_SEC (httpserver.lxl:3377): one copy, shared by every Cell
 ```
 
+**Update 2026-12-22 (LexWeb migration, [lexweb-cells.md](lexweb-cells.md)).**
+`cellcheck` now allows an indirect call whose type has *zero* address-taken
+functions in the whole program: no value of that type can be constructed (a
+named function, trampoline or closure would mark it), so the call is dead;
+when a callback of the type exists it is followed as before. Modules can move
+mutable state into the runtime's per-Cell local slots through
+`lib/percell.lxl` (`with`/`take`/`put`/integer slots, dropped at Cell end)
+instead of removing caches or passing a context everywhere.
+
 **Why refusal, not a copy per Cell.** Refusal is sound, small, and reuses a
 tested pass; the message names what to change. Per-Cell globals change what a
 global means (`postgres.CONNS` would count one Cell's connections), need lazy

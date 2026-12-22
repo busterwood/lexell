@@ -398,6 +398,7 @@ struct rt_task {
 #define RT_SPIN_N 32                       /* idle gaps remembered */
 struct kstat { u64 dev, ino, nlink; unsigned mode, uid, gid, pad0; u64 rdev; i64 size, blksize, blocks;
                i64 atime, atime_ns, mtime, mtime_ns, ctime, ctime_ns; i64 unused[3]; };
+#define RT_LOCAL_N 128
 struct rt_cellpub;
 struct rt_region;
 struct rt_rwait;
@@ -473,6 +474,10 @@ struct rt_cell {
     char cwd[4096];
     rt_chunk* hp_free[HP_FREE];
     int hp_nfree;
+    /* per-Cell local slots (lib/percell.lxl): pointers with drop callbacks and integers */
+    void* local_p[RT_LOCAL_N];
+    rt_dfn local_d[RT_LOCAL_N];
+    int64_t local_i[RT_LOCAL_N];
     /* reclamation and output */
     uint64_t* fdown;
     int64_t nfdown;
@@ -940,6 +945,9 @@ void* realloc(void* p, size_t n) {
 
 #ifndef RT_CELLS
 static int64_t rt_live;             /* live objects, counted only when rt_check */
+static void* rt_local_p[RT_LOCAL_N];
+static rt_dfn rt_local_d[RT_LOCAL_N];
+static int64_t rt_local_i[RT_LOCAL_N];
 #endif
 static bool rt_check;               /* LXL_CHECK=1: a leak at exit stops the program (exit 5) */
 static int rt_argc;
@@ -3095,6 +3103,91 @@ void rt_n_start(int64_t* sp, void* mainf) {
     rt_quit(r);
 }
 
+/* Per-Cell local slots (lib/percell.lxl): an integer or an owned pointer with a drop callback.
+   In a cell program they live in the Cell's private rt_cell; in the single-thread runtime they
+   are one process-wide table. The pointers are dropped before the leak check at the process or
+   Cell end (never for a faulted Cell, whose heap is reclaimed in bulk). */
+int64_t lxllib_self_mem_kib(void) {
+#ifdef RT_CELLS
+    rt_cell* c = RTP();
+    size_t total = 0;
+    for (size_t i = 0; i < c->nregions; i++) total += c->regions[i].n;
+    return (int64_t)(total >> 10);
+#else
+    return 0;
+#endif
+}
+void lxllib_fd_track(int64_t fd) {
+#ifdef RT_CELLS
+    rt_cell_fd_mark(fd);
+#else
+    (void)fd;
+#endif
+}
+void* lxllib_local_get(int64_t key) {
+    if (key < 0 || key >= RT_LOCAL_N) return 0;
+#ifdef RT_CELLS
+    return RTP()->local_p[key];
+#else
+    return rt_local_p[key];
+#endif
+}
+void lxllib_local_set(int64_t key, void* p, rt_dfn drop) {
+    if (key < 0 || key >= RT_LOCAL_N) return;
+#ifdef RT_CELLS
+    RTP()->local_p[key] = p;
+    RTP()->local_d[key] = drop;
+#else
+    rt_local_p[key] = p;
+    rt_local_d[key] = drop;
+#endif
+}
+void lxllib_local_clear(int64_t key) {
+    if (key < 0 || key >= RT_LOCAL_N) return;
+#ifdef RT_CELLS
+    RTP()->local_p[key] = 0;
+    RTP()->local_d[key] = 0;
+#else
+    rt_local_p[key] = 0;
+    rt_local_d[key] = 0;
+#endif
+}
+int64_t lxllib_local_iget(int64_t key) {
+    if (key < 0 || key >= RT_LOCAL_N) return 0;
+#ifdef RT_CELLS
+    return RTP()->local_i[key];
+#else
+    return rt_local_i[key];
+#endif
+}
+void lxllib_local_iset(int64_t key, int64_t v) {
+    if (key < 0 || key >= RT_LOCAL_N) return;
+#ifdef RT_CELLS
+    RTP()->local_i[key] = v;
+#else
+    rt_local_i[key] = v;
+#endif
+}
+static void rt_local_drop_all(void) {
+    int guard = 0;
+    for (int pass = 0; pass < 4; pass++) {
+        int any = 0;
+        for (int i = 0; i < RT_LOCAL_N; i++) {
+            void* p;
+            rt_dfn d;
+#ifdef RT_CELLS
+            p = RTP()->local_p[i]; d = RTP()->local_d[i];
+            RTP()->local_p[i] = 0; RTP()->local_d[i] = 0;
+#else
+            p = rt_local_p[i]; d = rt_local_d[i];
+            rt_local_p[i] = 0; rt_local_d[i] = 0;
+#endif
+            if (p && d) { any = 1; rt_drun(d, p); }
+        }
+        guard++;
+        if (!any || guard >= 4) break;
+    }
+}
 static rt_dfn rt_end_fn;                   /* the program's global drops (task.workers) */
 void rt_on_end(rt_dfn f) { rt_end_fn = f; }
 static int rt_root_sig;                    /* the signal that cancelled the root (design/signals.md) */
@@ -3103,6 +3196,7 @@ void rt_finish(void) {
     rt_flush();
     rt_rc_done();           /* a dynamic program returns from main into libc's exit, not rt_quit */
     rt_ended = 1;
+    rt_local_drop_all();
 #ifdef RT_CELLS
     if (rt_check) rt_live += __atomic_load_n(&rt_cells_leaked, __ATOMIC_ACQUIRE) + rt_arena_live_count() + rt_x_live_count();
 #endif
@@ -7408,6 +7502,7 @@ void lxllib_worker_exit(int64_t code) {
     rt_cell_refuse_worker("task.workers in a worker Cell (task.workers belongs to Cell 0)", "runtime");
 #endif
     if (rt_end_fn) rt_end_fn(0);
+    rt_local_drop_all();
     rt_flush();
     rt_ended = 1;
     if (rt_check && rt_live > rt_worker_base) {

@@ -458,9 +458,10 @@ The compiler enforces the Cell model at the `cell.spawn` call:
   and would race or be unreachable. Pass state in messages instead.
 - The same walk refuses Cell-0 process state from a worker: signals, `fork`/
   `task.workers`, `setenv`/`unsetenv`/`chdir`, and the user database. An
-  indirect call whose target is not known is refused; calls through function
-  values follow every function of that type whose address is taken, plus
-  known trampolines.
+  indirect call whose target is not known is refused, unless the program takes
+  the address of no function of that type at all (then no such value can exist
+  and the call is dead); calls through function values follow every function
+  of that type whose address is taken, plus known trampolines.
 - `send` and `spawn` type arguments are checked structurally: no `ptr`,
   borrows, slices, `&fn`, `box fn`, interfaces, `rc`, `task.Shared`, types with
   `drop`, or nested Cell handles where they are not allowed. The error names

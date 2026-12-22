@@ -621,6 +621,45 @@ void rt_ddefer(rt_dfn f, void* p, size_t n) {
     rt_dpush(f, q);
 }
 
+/* Per-Cell local slots (lib/percell.lxl): Windows has no Cells, so one process-wide table. */
+#define RT_LOCAL_N 128
+static void* rt_local_p[RT_LOCAL_N];
+static rt_dfn rt_local_d[RT_LOCAL_N];
+static int64_t rt_local_i[RT_LOCAL_N];
+void lxllib_fd_track(int64_t fd) { (void)fd; }
+int64_t lxllib_self_mem_kib(void) { return 0; }
+void* lxllib_local_get(int64_t key) {
+    if (key < 0 || key >= RT_LOCAL_N) return 0;
+    return rt_local_p[key];
+}
+void lxllib_local_set(int64_t key, void* p, rt_dfn drop) {
+    if (key < 0 || key >= RT_LOCAL_N) return;
+    rt_local_p[key] = p; rt_local_d[key] = drop;
+}
+void lxllib_local_clear(int64_t key) {
+    if (key < 0 || key >= RT_LOCAL_N) return;
+    rt_local_p[key] = 0; rt_local_d[key] = 0;
+}
+int64_t lxllib_local_iget(int64_t key) {
+    if (key < 0 || key >= RT_LOCAL_N) return 0;
+    return rt_local_i[key];
+}
+void lxllib_local_iset(int64_t key, int64_t v) {
+    if (key < 0 || key >= RT_LOCAL_N) return;
+    rt_local_i[key] = v;
+}
+static void rt_local_drop_all(void) {
+    for (int pass = 0; pass < 4; pass++) {
+        int any = 0;
+        for (int i = 0; i < RT_LOCAL_N; i++) {
+            void* p = rt_local_p[i]; rt_dfn d = rt_local_d[i];
+            rt_local_p[i] = 0; rt_local_d[i] = 0;
+            if (p && d) { any = 1; rt_drun(d, p); }
+        }
+        if (!any) break;
+    }
+}
+
 
 /* ---- UTF-8 / UTF-16 helpers, command line & env */
 
@@ -925,6 +964,7 @@ void rt_finish(void) {
     rt_cflush();
     rt_rc_done();
     rt_ended = 1;
+    rt_local_drop_all();
     if (rt_check && rt_live != 0) {
         eputs("Lexell: leak: "); eputd(rt_live); eputs(" live objects at exit at runtime\n");
         eflush();
@@ -3598,7 +3638,7 @@ void* lxllib_weak_upgrade(void* p) {
 int64_t lxllib_worker_ready(void) { return 0; }
 void lxllib_worker_self(int64_t i) { (void)i; }
 int64_t lxllib_worker_stop(void) { return 0; }
-void lxllib_worker_exit(int64_t code) { rt_quit((int)code); }
+void lxllib_worker_exit(int64_t code) { rt_local_drop_all(); rt_quit((int)code); }
 int64_t lxllib_worker_marks(int64_t n) { (void)n; return 0; }
 void lxllib_worker_marks_free(void) {}
 int64_t lxllib_worker_mark(int64_t i, int64_t v) { (void)v; return i; }

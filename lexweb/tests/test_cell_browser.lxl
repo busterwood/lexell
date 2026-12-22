@@ -1,21 +1,22 @@
-// test_multiproc_portal: Comprehensive headless multi-process & OP_MOUNT_PORTAL integration tests.
+// test_cell_browser: Comprehensive headless Cell-based browser & OP_MOUNT_PORTAL integration tests.
 //
 // Verifies:
-//   1. Two tabs on two distinct origins spawn TWO distinct sandboxed `lexweb-tab` PIDs
-//      + ONE shared `lexweb-net` broker PID, with real `/proc/self/statm` RSS > 0 and
-//      distinct `lexui+unix://` portal URIs.
-//   2. Same-origin navigation preserves the `lexweb-tab` PID; cross-origin navigation cleanly
-//      reaps the old `lexweb-tab` PID and spawns a fresh `lexweb-tab` PID for the new origin.
-//   3. Killing one `lexweb-tab` PID with SIGKILL triggers crash isolation in `lexweb-shell`
-//      without affecting other tabs, and Reload recovers with a fresh `lexweb-tab` PID.
+//   1. Two tabs on two distinct origins spawn TWO distinct sandboxed renderer Cells
+//      + ONE shared broker Cell, with per-Cell memory > 0 and distinct `lexui+unix://` portal URIs.
+//   2. Same-origin navigation preserves the renderer Cell; cross-origin navigation cleanly
+//      reclaims the old Cell and spawns a fresh renderer Cell for the new origin.
+//   3. A panic in one renderer Cell triggers crash isolation in `lexweb-shell`
+//      without affecting other tabs, and Reload recovers in a fresh Cell.
 //   4. DevTools Elements snapshot & JS REPL eval work over `--ctrl-fd`.
 //   5. Background tab `MSG_BLUR_TRIM` trims RSS and `MSG_FOCUS` restores cleanly.
-//   6. Clean shutdown reaps ALL children (ZERO orphan `lexweb-tab` or `lexweb-net` PIDs).
+//   6. Clean shutdown reclaims every worker Cell (zero leaked Cells or orphan sockets).
 //   7. `lexui-host` cross-portal font, image, and link ID namespacing prevents collisions
 //      between two mounted portals defining identical raw font/image/link IDs.
 
 import "io"
 import "net"
+import "percell"
+import "percell_keys"
 import "os"
 import "strings"
 import "task"
@@ -32,45 +33,40 @@ import "../../lexui/host/platform_headless"
 import "../../lexui/host/protocol_host"
 import "../../lexui/host/vk_quads"
 
-extern "c" fn sysKill(pid: i32, sig: i32): i32 as "kill"
-
-const SIGKILL: i32 = 9
-
-var CHECKS: int = 0
-var FAILURES: int = 0
 
 fn fail(msg: &str): never {
-    eprintln("FAIL(test_multiproc_portal): " + msg)
+    eprintln("FAIL(test_cell_browser): " + msg)
     os.quit(1)
 }
 
 fn assertTrue(cond: bool, msg: &str) {
-    CHECKS += 1
+    let _c = percell.iAdd(percell_keys.TEST_CHECKS, 1)
     if !cond {
         eprintln("FAIL: " + msg)
-        FAILURES += 1
+        let _f = percell.iAdd(percell_keys.TEST_FAILURES, 1)
     }
 }
 
 fn assertEqInt(got: int, want: int, msg: &str) {
-    CHECKS += 1
+    let _c = percell.iAdd(percell_keys.TEST_CHECKS, 1)
     if got != want {
         eprintln("FAIL: " + msg + " (got=" + intToStr(got) + ", want=" + intToStr(want) + ")")
-        FAILURES += 1
+        let _f = percell.iAdd(percell_keys.TEST_FAILURES, 1)
     }
 }
 
 fn assertEqStr(got: &str, want: &str, msg: &str) {
-    CHECKS += 1
+    let _c = percell.iAdd(percell_keys.TEST_CHECKS, 1)
     if got != want {
         eprintln("FAIL: " + msg + " (got='" + got.clone() + "', want='" + want.clone() + "')")
-        FAILURES += 1
+        let _f = percell.iAdd(percell_keys.TEST_FAILURES, 1)
     }
 }
 
-fn pidExists(pid: int): bool {
-    if pid <= 0 { return false }
-    return sysKill(i32(pid), i32(0)) == i32(0)
+// The browser now runs as Cells in one process: worker ids are synthetic cell ids, and
+// liveness is the shell's own worker table (a faulted Cell is joined and its tracked fds close).
+fn workerAlive(app: &shell_ui.ShellApp, pid: int): bool {
+    return app.mp.cellAliveByPid(pid)
 }
 
 fn readHttpReqPath(conn: &net.Conn): str {
@@ -187,13 +183,22 @@ fn waitForTabTrimmed(app: mut &shell_ui.ShellApp, ui: mut &lexui.Ui, tabIdx: int
     return false
 }
 
-fn waitForPidGone(pid: int, timeoutMs: int): bool {
+fn waitForWorkerGone(app: &shell_ui.ShellApp, pid: int, timeoutMs: int): bool {
     let deadline = time.monotonicNs() + timeoutMs * 1000000
     while time.monotonicNs() < deadline {
-        if !pidExists(pid) { return true }
+        if !app.mp.cellAliveByPid(pid) { return true }
         let _sl = task.sleep(10, here())
     }
-    return !pidExists(pid)
+    return !app.mp.cellAliveByPid(pid)
+}
+
+fn waitForNetGone(app: &shell_ui.ShellApp, timeoutMs: int): bool {
+    let deadline = time.monotonicNs() + timeoutMs * 1000000
+    while time.monotonicNs() < deadline {
+        if !app.mp.netAlive() { return true }
+        let _sl = task.sleep(10, here())
+    }
+    return !app.mp.netAlive()
 }
 
 fn waitForTabConsoleContains(
@@ -251,10 +256,10 @@ fn waitForTabScrollY(
     return false
 }
 
-// ================================================================ 1. Live Multi-Process Supervision Tests
+// ================================================================ 1. Live Cell Supervision Tests
 
 fn testLiveMultiProcessSupervision() {
-    println("[1/5] Testing live multi-process supervision (distinct origins, PID swap, SIGKILL crash recovery, trim, 0 orphans)...")
+    println("[1/5] Testing live Cell supervision (distinct origins, worker swap, fault recovery, trim, 0 leaked Cells)...")
     task.scope(fn(sc: mut &task.Scope) {
         let lnA = match net.listen("127.0.0.1:0") {
             Ok(l) { l }
@@ -289,10 +294,10 @@ fn testLiveMultiProcessSupervision() {
         }
 
         let netPid = app.mp.netPid
-        assertTrue(netPid > 0, "lexweb-net spawned with valid PID")
-        assertTrue(pidExists(netPid), "lexweb-net process is alive")
+        assertTrue(netPid > 0, "lexweb-net broker Cell registered")
+        assertTrue(app.mp.netAlive(), "lexweb-net broker Cell is alive")
 
-        // (a) Two tabs on two distinct origins -> two distinct lexweb-tab PIDs + one lexweb-net PID
+        // (a) Two tabs on two distinct origins -> two distinct renderer Cells + one broker Cell
         shell_ui.navigateTab(mut &app, mut &ui, 0, &urlA1)
         let nowMs0 = time.monotonicNs() / 1000000
         let tab1Idx = shell_ui.openTab(mut &app, mut &ui, &urlB1, nowMs0)
@@ -307,41 +312,41 @@ fn testLiveMultiProcessSupervision() {
         let tab1Id = app.tabs[1].id
         let pidA = app.mp.tabPid(tab0Id)
         let pidB = app.mp.tabPid(tab1Id)
-        assertTrue(pidA > 0, "Tab 0 has valid lexweb-tab PID")
-        assertTrue(pidB > 0, "Tab 1 has valid lexweb-tab PID")
-        assertTrue(pidA != pidB, "Two different origins spawned two DISTINCT lexweb-tab PIDs")
-        assertTrue(pidA != netPid && pidB != netPid, "lexweb-tab PIDs differ from shared lexweb-net PID")
+        assertTrue(pidA > 0, "Tab 0 has valid renderer Cell")
+        assertTrue(pidB > 0, "Tab 1 has valid renderer Cell")
+        assertTrue(pidA != pidB, "Two different origins spawned two DISTINCT renderer Cells")
+        assertTrue(pidA != netPid && pidB != netPid, "renderer Cells differ from shared broker Cell")
         assertTrue(app.tabs[0].useExternalPortal && strings.startsWith(&app.tabs[0].portalUri, &"lexui+unix://"),
                    "Tab 0 uses lexui+unix:// OP_MOUNT_PORTAL")
         assertTrue(app.tabs[1].useExternalPortal && strings.startsWith(&app.tabs[1].portalUri, &"lexui+unix://"),
                    "Tab 1 uses lexui+unix:// OP_MOUNT_PORTAL")
         assertTrue(app.tabs[0].portalUri != app.tabs[1].portalUri, "Tab 0 and Tab 1 have distinct portal socket URIs")
-        assertTrue(app.tabs[0].rssKiB > 0 && app.tabs[1].rssKiB > 0, "Real per-tab /proc/self/statm RSS > 0")
+        assertTrue(app.tabs[0].rssKiB > 0 && app.tabs[1].rssKiB > 0, "Per-cell tab memory > 0")
         assertTrue(app.tabs[0].remoteDomNodes > 0 && app.tabs[1].remoteDomNodes > 0, "Remote DOM node count synced")
 
-        // (b) Same-origin navigation preserves PID; cross-origin navigation swaps PID
+        // (b) Same-origin navigation preserves Cell; cross-origin navigation swaps Cell
         shell_ui.switchTab(mut &app, mut &ui, 0, time.monotonicNs() / 1000000)
         shell_ui.navigateTab(mut &app, mut &ui, 0, &urlA2)
         assertTrue(waitForTabTitle(mut &app, mut &ui, 0, &"Alpha Page 2", 8000),
                    "Tab 0 same-origin navigation to /page2 succeeded")
-        assertEqInt(app.mp.tabPid(tab0Id), pidA, "Same-origin navigation preserved lexweb-tab PID")
+        assertEqInt(app.mp.tabPid(tab0Id), pidA, "Same-origin navigation preserved renderer Cell")
 
         shell_ui.navigateTab(mut &app, mut &ui, 0, &urlC1)
         assertTrue(waitForTabTitle(mut &app, mut &ui, 0, &"Origin Gamma Page", 8000),
                    "Tab 0 cross-origin navigation to Origin C succeeded")
         let pidA2 = app.mp.tabPid(tab0Id)
-        assertTrue(pidA2 > 0, "Cross-origin navigation spawned valid new PID")
-        assertTrue(pidA2 != pidA, "Cross-origin navigation swapped to a FRESH lexweb-tab PID")
-        assertTrue(pidA2 != pidB, "Tab 0 new PID still distinct from Tab 1 PID")
-        assertTrue(waitForPidGone(pidA, 2000), "Old origin-A lexweb-tab PID cleanly reaped on cross-origin swap")
+        assertTrue(pidA2 > 0, "Cross-origin navigation spawned valid new Cell")
+        assertTrue(pidA2 != pidA, "Cross-origin navigation swapped to a FRESH renderer Cell")
+        assertTrue(pidA2 != pidB, "Tab 0 new Cell still distinct from Tab 1 Cell")
+        assertTrue(waitForWorkerGone(&app, pidA, 2000), "Old origin-A renderer Cell cleanly reaped on cross-origin swap")
 
-        // (c) SIGKILL crash isolation on Tab 0 -> Tab 1 stays alive & functional; Reload recovers Tab 0 with fresh PID
-        let _kr = sysKill(i32(pidA2), SIGKILL)
-        assertTrue(waitForTabCrash(mut &app, mut &ui, 0, 5000), "SIGKILL detected cleanly as Tab 0 crash")
+        // (c) renderer Cell fault isolation on Tab 0 -> Tab 1 stays alive & functional; Reload recovers Tab 0 with fresh Cell
+        let _kr = app.mp.sendTabCmd(tab0Id, proto.TCMD_CRASH, 0, 0, &"", &"")
+        assertTrue(waitForTabCrash(mut &app, mut &ui, 0, 5000), "renderer Cell fault detected cleanly as Tab 0 crash")
         assertTrue(app.tabs[0].crashed, "Tab 0 marked crashed")
         assertTrue(!app.tabs[0].useExternalPortal, "Crashed Tab 0 unmounted portal for crash card")
-        assertTrue(!app.tabs[1].crashed, "Tab 1 unaffected by Tab 0 SIGKILL crash")
-        assertTrue(pidExists(pidB), "Tab 1 lexweb-tab process still alive after Tab 0 crash")
+        assertTrue(!app.tabs[1].crashed, "Tab 1 unaffected by Tab 0 fault crash")
+        assertTrue(workerAlive(&app, pidB), "Tab 1 lexweb-tab process still alive after Tab 0 crash")
 
         // Render one frame to confirm crash card renders cleanly without panic
         shell_ui.renderFrame(mut &ui, mut &app, time.monotonicNs() / 1000000)
@@ -352,14 +357,14 @@ fn testLiveMultiProcessSupervision() {
         shell_ui.navigateTab(mut &app, mut &ui, 1, &urlB2)
         assertTrue(waitForTabTitle(mut &app, mut &ui, 1, &"Beta Page 2", 8000),
                    "Tab 1 still navigates cleanly while Tab 0 is crashed")
-        assertEqInt(app.mp.tabPid(tab1Id), pidB, "Tab 1 PID unchanged during Tab 0 crash")
+        assertEqInt(app.mp.tabPid(tab1Id), pidB, "Tab 1 Cell unchanged during Tab 0 crash")
 
-        // Reload crashed Tab 0 -> spawns fresh PID and recovers
+        // Reload crashed Tab 0 -> spawns fresh Cell and recovers
         shell_ui.reloadTab(mut &app, mut &ui)
         assertTrue(waitForTabTitle(mut &app, mut &ui, 0, &"Origin Gamma Page", 8000),
                    "Reload recovered crashed Tab 0 with fresh lexweb-tab")
         let pidA3 = app.mp.tabPid(tab0Id)
-        assertTrue(pidA3 > 0 && pidA3 != pidA2 && pidA3 != pidB, "Recovered Tab 0 has fresh distinct PID")
+        assertTrue(pidA3 > 0 && pidA3 != pidA2 && pidA3 != pidB, "Recovered Tab 0 has fresh distinct Cell")
         assertTrue(!app.tabs[0].crashed && app.tabs[0].useExternalPortal, "Recovered Tab 0 re-mounted portal")
 
         // (d) DevTools snapshot & JS REPL eval over multi-process control channel
@@ -394,9 +399,9 @@ fn testLiveMultiProcessSupervision() {
 
         // (f) Clean shutdown leaves ZERO orphan lexweb-tab or lexweb-net processes
         shell_ui.shutdownMultiProc(mut &app)
-        assertTrue(waitForPidGone(pidA3, 3000), "Tab 0 worker cleanly reaped on shutdown")
-        assertTrue(waitForPidGone(pidB, 3000), "Tab 1 worker cleanly reaped on shutdown")
-        assertTrue(waitForPidGone(netPid, 3000), "lexweb-net broker cleanly reaped on shutdown")
+        assertTrue(waitForWorkerGone(&app, pidA3, 3000), "Tab 0 worker cleanly reaped on shutdown")
+        assertTrue(waitForWorkerGone(&app, pidB, 3000), "Tab 1 worker cleanly reaped on shutdown")
+        assertTrue(waitForNetGone(&app, 3000), "lexweb-net broker cleanly reaped on shutdown")
 
         sendQuitSignal(&addrA)
         sendQuitSignal(&addrB)
@@ -404,10 +409,10 @@ fn testLiveMultiProcessSupervision() {
     })
 }
 
-// ================================================================ 2. Site-Instance Same-Origin Process Sharing Tests
+// ================================================================ 2. Site-Instance Same-Origin Cell Sharing Tests
 
 fn testSameOriginSiteInstanceSharing() {
-    println("[2/5] Testing Site-Instance same-origin lexweb-tab process sharing, focus isolation, ref-counted close & crash recovery...")
+    println("[2/5] Testing Site-Instance same-origin renderer Cell sharing, focus isolation, ref-counted close & crash recovery...")
     task.scope(fn(sc: mut &task.Scope) {
         let lnA = match net.listen("127.0.0.1:0") {
             Ok(l) { l }
@@ -434,7 +439,7 @@ fn testSameOriginSiteInstanceSharing() {
         }
         let netPid = app.mp.netPid
 
-        // (a) Open TWO tabs on the EXACT SAME origin -> MUST share ONE lexweb-tab PID & ONE portalUri!
+        // (a) Open TWO tabs on the EXACT SAME origin -> MUST share ONE renderer Cell & ONE portalUri!
         shell_ui.navigateTab(mut &app, mut &ui, 0, &urlA1)
         assertTrue(waitForTabTitle(mut &app, mut &ui, 0, &"Origin Alpha Page", 8000),
                    "SI: Tab 0 loaded Origin Alpha /")
@@ -447,8 +452,8 @@ fn testSameOriginSiteInstanceSharing() {
         let tab1Id = app.tabs[1].id
         let pid0 = app.mp.tabPid(tab0Id)
         let pid1 = app.mp.tabPid(tab1Id)
-        assertTrue(pid0 > 0, "SI: shared lexweb-tab PID > 0")
-        assertEqInt(pid1, pid0, "SI: Two same-origin tabs share the EXACT SAME lexweb-tab PID")
+        assertTrue(pid0 > 0, "SI: shared renderer Cell > 0")
+        assertEqInt(pid1, pid0, "SI: Two same-origin tabs share the EXACT SAME renderer Cell")
         assertEqStr(&app.tabs[1].portalUri, &app.tabs[0].portalUri,
                     "SI: Two same-origin tabs share the EXACT SAME portalUri")
         assertEqInt(app.mp.liveWorkerCount(), 1, "SI: Only 1 live lexweb-tab OS process for 2 same-origin tabs")
@@ -490,7 +495,7 @@ fn testSameOriginSiteInstanceSharing() {
         let _cf1 = ui.commitFrame()
         let _dw1 = ui.takeDownstreamBytes()
 
-        // (c) Background blur trim trims ONLY unfocused Tab 0 while sibling Tab 1 on SAME PID stays untrimmed!
+        // (c) Background blur trim trims ONLY unfocused Tab 0 while sibling Tab 1 on SAME Cell stays untrimmed!
         let blurBase = time.monotonicNs() / 1000000
         app.tabs[0].blurStartMs = blurBase
         let trimN = shell_ui.checkBackgroundTrim(mut &app, mut &ui, blurBase + 31000)
@@ -500,60 +505,60 @@ fn testSameOriginSiteInstanceSharing() {
         shell_ui.switchTab(mut &app, mut &ui, 0, blurBase + 32000)
         assertTrue(waitForTabTrimmed(mut &app, mut &ui, 0, false, 5000), "SI: Tab 0 restored cleanly on shared worker")
 
-        // (d) Cross-origin nav in Tab 0 (while Tab 1 stays on Origin A) keeps Origin A PID alive for Tab 1!
+        // (d) Cross-origin nav in Tab 0 (while Tab 1 stays on Origin A) keeps Origin A Cell alive for Tab 1!
         shell_ui.navigateTab(mut &app, mut &ui, 0, &urlB1)
         assertTrue(waitForTabTitle(mut &app, mut &ui, 0, &"Origin Beta Page", 8000),
                    "SI: Tab 0 cross-origin nav to Origin B succeeded")
         let pidB = app.mp.tabPid(tab0Id)
-        assertTrue(pidB > 0 && pidB != pid0, "SI: Tab 0 moved to distinct Origin B PID")
-        assertEqInt(app.mp.tabPid(tab1Id), pid0, "SI: Tab 1 kept Origin A PID untouched")
-        assertTrue(pidExists(pid0), "SI: Origin A worker stayed alive for Tab 1")
+        assertTrue(pidB > 0 && pidB != pid0, "SI: Tab 0 moved to distinct Origin B Cell")
+        assertEqInt(app.mp.tabPid(tab1Id), pid0, "SI: Tab 1 kept Origin A Cell untouched")
+        assertTrue(workerAlive(&app, pid0), "SI: Origin A worker stayed alive for Tab 1")
         assertEqInt(app.mp.liveWorkerCount(), 2, "SI: Now 2 distinct origin workers")
 
-        // Navigate Tab 0 back to Origin A -> rejoins Origin A PID & cleanly reaps Origin B PID!
+        // Navigate Tab 0 back to Origin A -> rejoins Origin A Cell & cleanly reaps Origin B Cell!
         shell_ui.navigateTab(mut &app, mut &ui, 0, &urlA1)
         assertTrue(waitForTabTitle(mut &app, mut &ui, 0, &"Origin Alpha Page", 8000),
                    "SI: Tab 0 navigated back to Origin A")
-        assertEqInt(app.mp.tabPid(tab0Id), pid0, "SI: Tab 0 rejoined existing Origin A PID")
-        assertTrue(waitForPidGone(pidB, 2000), "SI: Unused Origin B worker cleanly reaped")
+        assertEqInt(app.mp.tabPid(tab0Id), pid0, "SI: Tab 0 rejoined existing Origin A Cell")
+        assertTrue(waitForWorkerGone(&app, pidB, 2000), "SI: Unused Origin B worker cleanly reaped")
         assertEqInt(app.mp.liveWorkerCount(), 1, "SI: Back to 1 shared Origin A worker")
 
-        // (e) Shared worker SIGKILL crashes BOTH same-origin tabs while distinct-origin Tab 2 stays alive!
+        // (e) Shared worker fault crashes BOTH same-origin tabs while distinct-origin Tab 2 stays alive!
         let t2Idx = shell_ui.openTab(mut &app, mut &ui, &urlB1, time.monotonicNs() / 1000000)
         assertEqInt(t2Idx, 2, "SI: opened Tab 2 on Origin B")
         assertTrue(waitForTabTitle(mut &app, mut &ui, 2, &"Origin Beta Page", 8000),
                    "SI: Tab 2 loaded Origin B")
         let tab2Id = app.tabs[2].id
         let pidB2 = app.mp.tabPid(tab2Id)
-        assertTrue(pidB2 > 0 && pidB2 != pid0, "SI: Tab 2 has isolated Origin B PID")
+        assertTrue(pidB2 > 0 && pidB2 != pid0, "SI: Tab 2 has isolated Origin B Cell")
 
-        let _kShared = sysKill(i32(pid0), SIGKILL)
-        assertTrue(waitForTabCrash(mut &app, mut &ui, 0, 5000), "SI: Tab 0 detected shared worker SIGKILL")
-        assertTrue(waitForTabCrash(mut &app, mut &ui, 1, 5000), "SI: Tab 1 detected shared worker SIGKILL")
-        assertTrue(!app.tabs[2].crashed && pidExists(pidB2),
+        let _kShared = app.mp.sendTabCmd(tab0Id, proto.TCMD_CRASH, 0, 0, &"", &"")
+        assertTrue(waitForTabCrash(mut &app, mut &ui, 0, 5000), "SI: Tab 0 detected shared worker fault")
+        assertTrue(waitForTabCrash(mut &app, mut &ui, 1, 5000), "SI: Tab 1 detected shared worker fault")
+        assertTrue(!app.tabs[2].crashed && workerAlive(&app, pidB2),
                    "SI: Tab 2 on Origin B completely unaffected by Origin A worker crash")
 
-        // Reload Tab 0 -> spawns fresh Origin A PID; Reload Tab 1 -> joins that SAME fresh Origin A PID!
+        // Reload Tab 0 -> spawns fresh Origin A Cell; Reload Tab 1 -> joins that SAME fresh Origin A Cell!
         shell_ui.switchTab(mut &app, mut &ui, 0, time.monotonicNs() / 1000000)
         shell_ui.reloadTab(mut &app, mut &ui)
         assertTrue(waitForTabTitle(mut &app, mut &ui, 0, &"Origin Alpha Page", 8000),
                    "SI: Reload recovered Tab 0")
         let pidARecov = app.mp.tabPid(tab0Id)
         assertTrue(pidARecov > 0 && pidARecov != pid0 && pidARecov != pidB2,
-                   "SI: Recovered Tab 0 got fresh Origin A PID")
+                   "SI: Recovered Tab 0 got fresh Origin A Cell")
 
         shell_ui.switchTab(mut &app, mut &ui, 1, time.monotonicNs() / 1000000)
         shell_ui.reloadTab(mut &app, mut &ui)
         assertTrue(waitForTabTitle(mut &app, mut &ui, 1, &"Alpha Page 2", 8000),
                    "SI: Reload recovered Tab 1")
         assertEqInt(app.mp.tabPid(tab1Id), pidARecov,
-                    "SI: Reloaded Tab 1 joined Tab 0's fresh shared Origin A PID")
+                    "SI: Reloaded Tab 1 joined Tab 0's fresh shared Origin A Cell")
 
-        // (f) Ref-counted closeTab: closing Tab 0 keeps Origin A PID alive for Tab 1; closing Tab 1 reaps it!
+        // (f) Ref-counted closeTab: closing Tab 0 keeps Origin A Cell alive for Tab 1; closing Tab 1 reaps it!
         shell_ui.closeTab(mut &app, mut &ui, 0, time.monotonicNs() / 1000000)
         assertEqInt(len(app.tabs), 2, "SI: 2 tabs remain after closing Tab 0")
-        assertTrue(pidExists(pidARecov), "SI: Shared Origin A PID stays ALIVE after closing first sibling tab")
-        assertEqInt(app.mp.tabPid(app.tabs[0].id), pidARecov, "SI: Remaining Origin A tab still bound to shared PID")
+        assertTrue(workerAlive(&app, pidARecov), "SI: Shared Origin A Cell stays ALIVE after closing first sibling tab")
+        assertEqInt(app.mp.tabPid(app.tabs[0].id), pidARecov, "SI: Remaining Origin A tab still bound to shared Cell")
 
         // Confirm remaining Origin A tab (now at index 0) still works cleanly!
         shell_ui.switchTab(mut &app, mut &ui, 0, time.monotonicNs() / 1000000)
@@ -564,15 +569,15 @@ fn testSameOriginSiteInstanceSharing() {
 
         // Close last Origin A tab -> shared Origin A worker MUST be cleanly reaped (0 orphans)!
         shell_ui.closeTab(mut &app, mut &ui, 0, time.monotonicNs() / 1000000)
-        assertTrue(waitForPidGone(pidARecov, 2000),
+        assertTrue(waitForWorkerGone(&app, pidARecov, 2000),
                    "SI: Origin A worker cleanly reaped once its last tab closed")
-        assertTrue(pidExists(pidB2), "SI: Origin B worker still alive")
+        assertTrue(workerAlive(&app, pidB2), "SI: Origin B worker still alive")
         assertEqInt(app.mp.liveWorkerCount(), 1, "SI: Only Origin B worker remains")
 
         // Clean shutdown -> 0 orphans!
         shell_ui.shutdownMultiProc(mut &app)
-        assertTrue(waitForPidGone(pidB2, 3000), "SI: Origin B worker reaped on shutdown")
-        assertTrue(waitForPidGone(netPid, 3000), "SI: lexweb-net reaped on shutdown")
+        assertTrue(waitForWorkerGone(&app, pidB2, 3000), "SI: Origin B worker reaped on shutdown")
+        assertTrue(waitForNetGone(&app, 3000), "SI: lexweb-net reaped on shutdown")
 
         sendQuitSignal(&addrA)
         sendQuitSignal(&addrB)
@@ -636,15 +641,15 @@ fn testSleepingTabEvictionAndWake() {
 
         let pidA = app.mp.tabPid(tab0Id)
         let pidB = app.mp.tabPid(tab1Id)
-        assertTrue(pidA > 0 && pidB > 0 && pidA != pidB, "SLEEP: two distinct live lexweb-tab PIDs")
+        assertTrue(pidA > 0 && pidB > 0 && pidA != pidB, "SLEEP: two distinct live renderer Cells")
         assertEqInt(app.mp.liveWorkerCount(), 2, "SLEEP: 2 live workers before eviction")
         let rssBefore = app.mp.totalWorkerRssKiB()
         assertTrue(rssBefore > 0, "SLEEP: totalWorkerRssKiB() > 0 before eviction")
-        assertTrue(shm.pidRssKiB(pidA) > 0 && shm.pidRssKiB(pidB) > 0, "SLEEP: per-PID /proc/<pid>/statm RSS > 0")
+        assertTrue(app.tabs[0].rssKiB > 0 && app.tabs[1].rssKiB > 0, "SLEEP: per-cell tab RSS > 0")
         let bms = app.mp.browserMemStats()
         assertTrue(bms.shellKiB > 0 && bms.netKiB > 0 && bms.tabsKiB > 0 && bms.totalKiB == bms.shellKiB + bms.netKiB + bms.tabsKiB + bms.hostKiB,
                    "SLEEP: browserMemStats sums shell + net + live tabs")
-        assertEqInt(bms.procCount, 4, "SLEEP: browserMemStats reports 4 processes (shell + net + 2 tab workers)")
+        assertEqInt(bms.procCount, 4, "SLEEP: browserMemStats reports 4 browser components (shell + broker + 2 renderer Cells)")
 
         // (b) Trigger RAM-budget LRU eviction on unfocused Tab 0 (Tab 1 stays active!)
         app.tabRamBudgetKiB = 1024 // 1 MiB budget -> forces eviction of unfocused Tab 0
@@ -656,12 +661,12 @@ fn testSleepingTabEvictionAndWake() {
         assertTrue(app.tabs[0].page.trimmedForBg, "SLEEP: sleeping Tab 0 shows trimmed/sleeping indicator")
         assertEqInt(app.tabs[0].rssKiB, 0, "SLEEP: sleeping Tab 0 reports 0 KiB RSS")
         assertTrue(!app.tabs[0].useExternalPortal, "SLEEP: sleeping Tab 0 unmounted portal")
-        assertTrue(waitForPidGone(pidA, 2000), "SLEEP: old Tab 0 lexweb-tab PID terminated and reaped")
+        assertTrue(waitForWorkerGone(&app, pidA, 2000), "SLEEP: old Tab 0 renderer Cell terminated and reaped")
         assertEqInt(app.mp.liveWorkerCount(), 1, "SLEEP: liveWorkerCount dropped 2 -> 1")
         let rssAfter = app.mp.totalWorkerRssKiB()
         assertTrue(rssAfter > 0 && rssAfter < rssBefore,
                    "SLEEP: totalWorkerRssKiB dropped cleanly (" + intToStr(rssBefore) + " -> " + intToStr(rssAfter) + " KiB)")
-        assertTrue(!app.tabs[1].sleeping && pidExists(pidB) && app.mp.tabPid(tab1Id) == pidB,
+        assertTrue(!app.tabs[1].sleeping && workerAlive(&app, pidB) && app.mp.tabPid(tab1Id) == pidB,
                    "SLEEP: active Tab 1 untouched and alive during RAM-budget eviction")
         assertEqInt(shell_ui.nextWakeupMs(&app, evictNow), -1,
                     "SLEEP: nextWakeupMs == -1 when all background tabs are sleeping (0 wakeups/s!)")
@@ -671,7 +676,7 @@ fn testSleepingTabEvictionAndWake() {
         let _cfS = ui.commitFrame()
         let _dwS = ui.takeDownstreamBytes()
 
-        // (c) Switch back to sleeping Tab 0 -> wakes seamlessly with fresh PID, URL, title, history, zoom & scrollY=420!
+        // (c) Switch back to sleeping Tab 0 -> wakes seamlessly with fresh Cell, URL, title, history, zoom & scrollY=420!
         app.tabRamBudgetKiB = 262144 // Restore 256 MiB budget before waking
         app.sleepBudgetGraceMs = 10000
         let wakeNow = evictNow + 1000
@@ -681,7 +686,7 @@ fn testSleepingTabEvictionAndWake() {
                    "SLEEP: woken Tab 0 reloaded Alpha Page 2")
         let pidA2 = app.mp.tabPid(tab0Id)
         assertTrue(pidA2 > 0 && pidA2 != pidA && pidA2 != pidB,
-                   "SLEEP: woken Tab 0 spawned a fresh lexweb-tab PID")
+                   "SLEEP: woken Tab 0 spawned a fresh renderer Cell")
         assertEqInt(app.mp.liveWorkerCount(), 2, "SLEEP: liveWorkerCount restored to 2 after wake")
         assertEqStr(&app.tabs[0].page.url, &urlA2, "SLEEP: woken Tab 0 preserved URL")
         assertEqInt(len(app.tabs[0].history), histLenBefore, "SLEEP: woken Tab 0 preserved history length")
@@ -706,15 +711,15 @@ fn testSleepingTabEvictionAndWake() {
         let sleepN = shell_ui.checkBackgroundTrim(mut &app, mut &ui, wakeNow + 61000)
         assertEqInt(sleepN, 1, "SLEEP: Tab 1 hard-slept once idle >= sleepIdleMs")
         assertTrue(app.tabs[1].sleeping, "SLEEP: Tab 1 transitioned to sleeping=true on idle timeout")
-        assertTrue(waitForPidGone(pidB, 2000), "SLEEP: idle-slept Tab 1 lexweb-tab PID reaped")
+        assertTrue(waitForWorkerGone(&app, pidB, 2000), "SLEEP: idle-slept Tab 1 renderer Cell reaped")
         assertEqInt(app.mp.liveWorkerCount(), 1, "SLEEP: liveWorkerCount dropped to 1 after idle sleep")
         assertEqInt(shell_ui.nextWakeupMs(&app, wakeNow + 61000), -1,
                     "SLEEP: nextWakeupMs == -1 after idle sleep (0.00 quiescent wakeups/s!)")
 
         // (e) Clean shutdown -> 0 orphan processes!
         shell_ui.shutdownMultiProc(mut &app)
-        assertTrue(waitForPidGone(pidA2, 3000), "SLEEP: woken Tab 0 worker reaped on shutdown")
-        assertTrue(waitForPidGone(netPid, 3000), "SLEEP: lexweb-net reaped on shutdown")
+        assertTrue(waitForWorkerGone(&app, pidA2, 3000), "SLEEP: woken Tab 0 worker reaped on shutdown")
+        assertTrue(waitForNetGone(&app, 3000), "SLEEP: lexweb-net reaped on shutdown")
 
         sendQuitSignal(&addrA)
         sendQuitSignal(&addrB)
@@ -1134,8 +1139,8 @@ fn testPortalDisconnectSigpipeDeferredBgAndImageRestore() {
         assertTrue(app.tabs[bgIdx].sleeping, "BG: background tab starts sleeping=true")
         assertTrue(app.tabs[bgIdx].page.trimmedForBg, "BG: background tab has trimmedForBg=true")
         assertEqInt(app.tabs[bgIdx].rssKiB, 0, "BG: deferred background tab reports 0 KiB RSS")
-        assertEqInt(app.mp.liveWorkerCount(), 1, "BG: liveWorkerCount UNCHANGED (0 processes spawned for background tab!)")
-        assertEqInt(app.mp.tabPid(app.tabs[bgIdx].id), 0, "BG: deferred background tab has PID 0 before switch")
+        assertEqInt(app.mp.liveWorkerCount(), 1, "BG: liveWorkerCount UNCHANGED (0 renderer Cells spawned for background tab!)")
+        assertEqInt(app.mp.tabPid(app.tabs[bgIdx].id), 0, "BG: deferred background tab has Cell 0 before switch")
         assertEqInt(shell_ui.nextWakeupMs(&app, bgNow), -1, "BG: nextWakeupMs == -1 with deferred background tab (0 wakeups/s!)")
 
         // Switch to deferred Tab 1 -> wakes cleanly, spawns worker, loads Image Test Page!
@@ -1145,7 +1150,7 @@ fn testPortalDisconnectSigpipeDeferredBgAndImageRestore() {
                    "BG: woken Tab 1 loaded Image Test Page")
         let imgTabId = app.tabs[bgIdx].id
         let imgPid = app.mp.tabPid(imgTabId)
-        assertTrue(imgPid > 0 && pidExists(imgPid), "BG: woken Tab 1 has live lexweb-tab PID")
+        assertTrue(imgPid > 0 && workerAlive(&app, imgPid), "BG: woken Tab 1 has live renderer Cell")
         assertEqInt(app.mp.liveWorkerCount(), 2, "BG: liveWorkerCount == 2 after waking Tab 1")
 
         let pUri = app.tabs[bgIdx].portalUri.clone()
@@ -1169,7 +1174,7 @@ fn testPortalDisconnectSigpipeDeferredBgAndImageRestore() {
             let _pm = shell_ui.pumpMultiProc(mut &app, mut &ui, time.monotonicNs() / 1000000)
             let _sl = task.sleep(10, here())
         }
-        assertTrue(pidExists(imgPid), "SIGPIPE: lexweb-tab PID stayed 100% ALIVE after abrupt portal disconnect + reload")
+        assertTrue(workerAlive(&app, imgPid), "SIGPIPE: renderer Cell stayed 100% ALIVE after abrupt portal disconnect + reload")
         assertTrue(!app.tabs[bgIdx].crashed, "SIGPIPE: Tab 1 NOT marked crashed after portal disconnect")
 
         // (d) Reconnect Portal #2 -> resumes progressive work and sends fresh OP_DEFINE_IMAGE + DRAW_IMAGE!
@@ -1179,7 +1184,7 @@ fn testPortalDisconnectSigpipeDeferredBgAndImageRestore() {
         }
         let gotImg2 = awaitPortalImageAndDraw(fd2, mut &app, mut &ui, 6000)
         assertTrue(gotImg2, "PORTAL#2: reconnected portal received fresh OP_DEFINE_IMAGE + CANVAS_CMD_DRAW_IMAGE after reload")
-        assertTrue(pidExists(imgPid) && !app.tabs[bgIdx].crashed, "PORTAL#2: worker still alive after reconnect")
+        assertTrue(workerAlive(&app, imgPid) && !app.tabs[bgIdx].crashed, "PORTAL#2: worker still alive after reconnect")
 
         // (e) Pure switch-away / switch-back WITHOUT reload (imageRgba already consumed on Portal #2!)
         //     Abruptly disconnect Portal #2, then reconnect Portal #3 -> prepareSlotForPortalPaint MUST
@@ -1187,7 +1192,7 @@ fn testPortalDisconnectSigpipeDeferredBgAndImageRestore() {
         shm.closeFd(fd2)
         let _sl2 = task.sleep(50, here())
         let _pm2 = shell_ui.pumpMultiProc(mut &app, mut &ui, time.monotonicNs() / 1000000)
-        assertTrue(pidExists(imgPid) && !app.tabs[bgIdx].crashed, "PORTAL#3: worker alive after pure disconnect")
+        assertTrue(workerAlive(&app, imgPid) && !app.tabs[bgIdx].crashed, "PORTAL#3: worker alive after pure disconnect")
 
         let fd3 = match shm.unixConnect(&sockPath) {
             Ok(fd) { fd }
@@ -1199,8 +1204,8 @@ fn testPortalDisconnectSigpipeDeferredBgAndImageRestore() {
 
         // Clean shutdown -> 0 orphan processes
         shell_ui.shutdownMultiProc(mut &app)
-        assertTrue(waitForPidGone(imgPid, 3000), "CLEAN: Tab 1 worker reaped on shutdown")
-        assertTrue(waitForPidGone(netPid, 3000), "CLEAN: lexweb-net reaped on shutdown")
+        assertTrue(waitForWorkerGone(&app, imgPid, 3000), "CLEAN: Tab 1 worker reaped on shutdown")
+        assertTrue(waitForNetGone(&app, 3000), "CLEAN: lexweb-net reaped on shutdown")
 
         sendQuitSignal(&addrA)
         sendQuitSignal(&addrImg)
@@ -1213,8 +1218,10 @@ fn main() {
     testSleepingTabEvictionAndWake()
     testCrossPortalResourceIsolation()
     testPortalDisconnectSigpipeDeferredBgAndImageRestore()
-    if FAILURES > 0 {
-        fail(&("completed with " + intToStr(FAILURES) + " failure(s) out of " + intToStr(CHECKS) + " checks"))
+    let failures = percell.iGet(percell_keys.TEST_FAILURES)
+    let checks = percell.iGet(percell_keys.TEST_CHECKS)
+    if failures > 0 {
+        fail(&("completed with " + intToStr(failures) + " failure(s) out of " + intToStr(checks) + " checks"))
     }
-    println("PASS: test_multiproc_portal (" + intToStr(CHECKS) + " checks passed, 0 failures)")
+    println("PASS: test_cell_browser (" + intToStr(checks) + " checks passed, 0 failures)")
 }

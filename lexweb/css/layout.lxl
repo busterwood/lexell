@@ -7,6 +7,8 @@
 import "io"
 import "math"
 import "task"
+import "percell"
+import "percell_keys" as pk
 import "../dom/arena_dom" as dom
 import "./css_parse" as css
 import "./cascade"
@@ -281,13 +283,6 @@ fn loadSystemFontMetrics(): FontMetricsTable {
     return tbl
 }
 
-var DEFAULT_FONT_METRICS: once FontMetricsTable
-
-/// Returns the process-cached system FontMetricsTable (parsed once from system TTFs).
-pub fn defaultFontMetrics(): &FontMetricsTable {
-    return DEFAULT_FONT_METRICS.getOrSet(fn(): FontMetricsTable {return loadSystemFontMetrics()})
-}
-
 /// Creates a lightweight mutable FontMetricsTable for `@font-face` registration.
 /// System sans/serif/mono tables are shared read-only from `defaultFontMetrics()` with zero cloning.
 pub fn newFontMetricsTable(): FontMetricsTable {
@@ -425,17 +420,23 @@ fn measureSliceWithAdv(tbl: &AsciiAdvTable, a: &dom.DomArena, sl: dom.StrSlice, 
     return sumPx
 }
 
-fn sysFontMetrics(fm: &FontMetricsTable): &FontMetricsTable {
-    if len(fm.sans.adv128) > 0 { return fm }
-    return defaultFontMetrics()
+fn cloneAdvTable(t: &AsciiAdvTable): AsciiAdvTable {
+    return AsciiAdvTable{adv128: t.adv128.clone(), avgAdv: t.avgAdv, lineHeightRatio: t.lineHeightRatio, loadedFromTtf: t.loadedFromTtf}
 }
 
-fn measureStrBySlot(fm: &FontMetricsTable, slot: i32, st: &cascade.ComputedStyle, txt: &str): float {
+fn cloneFontMetricsTable(fm: &FontMetricsTable): FontMetricsTable {
+    return FontMetricsTable{
+        sans: cloneAdvTable(&fm.sans), sansBold: cloneAdvTable(&fm.sansBold),
+        mono: cloneAdvTable(&fm.mono), serif: cloneAdvTable(&fm.serif),
+        customByName: fm.customByName.clone(), customTables: fm.customTables.clone()
+    }
+}
+
+fn measureStrBySlot(fm: &FontMetricsTable, sys: &FontMetricsTable, slot: i32, st: &cascade.ComputedStyle, txt: &str): float {
     if len(txt) == 0 { return 0.0f }
     if slot == i32(-5) { return measureAhemStr(txt, st.fontSizePx) }
     let isBold = st.fontWeight >= u16(600); let bScale = if isBold { 1.04f } else { 1.0f }; let tt = st.textTransform
     if slot >= i32(0) && int(slot) < len(fm.customTables) { return measureStrWithAdv(&fm.customTables[int(slot)], txt, st.fontSizePx, bScale, tt) }
-    let sys = sysFontMetrics(fm)
     if slot == i32(-3) { return measureStrWithAdv(&sys.mono, txt, st.fontSizePx, 1.0f, tt) }
     if slot == i32(-4) { return measureStrWithAdv(&sys.serif, txt, st.fontSizePx, bScale, tt) }
     if isBold && sys.sansBold.loadedFromTtf { return measureStrWithAdv(&sys.sansBold, txt, st.fontSizePx, 1.0f, tt) }
@@ -444,7 +445,16 @@ fn measureStrBySlot(fm: &FontMetricsTable, slot: i32, st: &cascade.ComputedStyle
 
 /// Measures `txt` using real normalized TTF glyph advances from `fm` with zero heap allocations on the common path.
 pub fn measureGlyphRun(fm: &FontMetricsTable, st: &cascade.ComputedStyle, styles: &cascade.StyleTable, txt: &str): float {
-    return measureStrBySlot(fm, resolveFamilySlot(fm, styles, st.fontFamilyIdx), st, txt)
+    let slot = resolveFamilySlot(fm, styles, st.fontFamilyIdx)
+    if len(fm.sans.adv128) > 0 { return measureStrBySlot(fm, fm, slot, st, txt) }
+    var out = 0.0f
+    percell.with(pk.LAYOUT_STATE, initLayoutState, fn(state: mut &LayoutState) {
+        let fmOpt = replace(mut &state.fontMetrics, None)
+        var sysFm = match fmOpt { Some(f) { f } None { loadSystemFontMetrics() } }
+        out = measureStrBySlot(fm, &sysFm, slot, st, txt)
+        state.fontMetrics = Some(sysFm)
+    })
+    return out
 }
 
 // ---------------------------------------------------------------- Internal Layout Context & Helpers
@@ -502,8 +512,27 @@ type LayoutSession = record {
 }
 
 const LAYOUT_CACHE_SLOTS: int = 2
-var gLayoutCache: once task.Shared[[]LayoutSession]
-var gLayoutTick: u64 = u64(1)
+type LayoutState = record {
+    fontMetrics: Option[FontMetricsTable]
+    cache:       []LayoutSession
+    tick:        u64
+}
+
+fn initLayoutState(): LayoutState {
+    return LayoutState{fontMetrics: None, cache: [], tick: u64(1)}
+}
+
+/// Returns the Cell-cached system FontMetricsTable (parsed once from system TTFs per Cell).
+pub fn defaultFontMetrics(): FontMetricsTable {
+    var outOpt: Option[FontMetricsTable] = None
+    percell.with(pk.LAYOUT_STATE, initLayoutState, fn(st: mut &LayoutState) {
+        let fmOpt = replace(mut &st.fontMetrics, None)
+        var fm = match fmOpt { Some(f) { f } None { loadSystemFontMetrics() } }
+        outOpt = Some(cloneFontMetricsTable(&fm))
+        st.fontMetrics = Some(fm)
+    })
+    return match outOpt { Some(f) { f } None { loadSystemFontMetrics() } }
+}
 
 fn emptyLayoutSession(): LayoutSession {
     return LayoutSession{
@@ -515,49 +544,39 @@ fn emptyLayoutSession(): LayoutSession {
     }
 }
 
-fn takeLayoutSession(arenaId: u64): Option[LayoutSession] {
-    let sh = gLayoutCache.getOrSet(fn(): task.Shared[[]LayoutSession] { return task.shared([]) })
-    var out: Option[LayoutSession] = None
-    sh.with(fn(list: mut &[]LayoutSession) {
-        for i in 0..len(list) {
-            if list[i].arenaId == arenaId {
-                out = Some(replace(mut &list[i], emptyLayoutSession()))
-                return
-            }
+fn takeLayoutSession(cache: mut &[]LayoutSession, arenaId: u64): Option[LayoutSession] {
+    for i in 0..len(cache) {
+        if cache[i].arenaId == arenaId {
+            return Some(replace(mut &cache[i], emptyLayoutSession()))
         }
-    })
-    return out
+    }
+    return None
 }
 
-fn putLayoutSession(sess: LayoutSession) {
-    let sh = gLayoutCache.getOrSet(fn(): task.Shared[[]LayoutSession] { return task.shared([]) })
+fn putLayoutSession(cache: mut &[]LayoutSession, sess: LayoutSession) {
     var moved = sess
-    sh.with(fn(list: mut &[]LayoutSession) {
-        let aid = moved.arenaId
-        for i in 0..len(list) {
-            if list[i].arenaId == aid || list[i].arenaId == u64(0) {
-                list[i] = replace(mut &moved, emptyLayoutSession())
-                return
-            }
-        }
-        if len(list) < LAYOUT_CACHE_SLOTS {
-            append(mut &list, replace(mut &moved, emptyLayoutSession()))
+    let aid = moved.arenaId
+    for i in 0..len(cache) {
+        if cache[i].arenaId == aid || cache[i].arenaId == u64(0) {
+            cache[i] = replace(mut &moved, emptyLayoutSession())
             return
         }
-        var best = 0; var minTick = list[0].useTick
-        for i in 1..len(list) {
-            if list[i].useTick < minTick { minTick = list[i].useTick; best = i }
-        }
-        list[best] = replace(mut &moved, emptyLayoutSession())
-    })
+    }
+    if len(cache) < LAYOUT_CACHE_SLOTS {
+        append(mut &cache, replace(mut &moved, emptyLayoutSession()))
+        return
+    }
+    var best = 0; var minTick = cache[0].useTick
+    for i in 1..len(cache) {
+        if cache[i].useTick < minTick { minTick = cache[i].useTick; best = i }
+    }
+    cache[best] = replace(mut &moved, emptyLayoutSession())
 }
 
 pub fn clearLayoutSessionCache() {
-    if gLayoutCache.isSet() {
-        gLayoutCache.get().with(fn(list: mut &[]LayoutSession) {
-            list = []
-        })
-    }
+    percell.with(pk.LAYOUT_STATE, initLayoutState, fn(st: mut &LayoutState) {
+        st.cache = []
+    })
 }
 
 fn fontMetricsSig(fm: &FontMetricsTable): u64 {
@@ -646,11 +665,10 @@ fn ensureSnappedAdvIdx(ctx: mut &LayoutCtx, fm: &FontMetricsTable, slot: i32, st
     if slot >= i32(0) && int(slot) < len(fm.customTables) {
         return pushSnappedAdv(mut &ctx, key, &fm.customTables[int(slot)], float(effPx) * bScale)
     }
-    let sys = sysFontMetrics(fm)
-    if slot == i32(-3) { return pushSnappedAdv(mut &ctx, key, &sys.mono, float(effPx)) }
-    if slot == i32(-4) { return pushSnappedAdv(mut &ctx, key, &sys.serif, float(effPx) * bScale) }
-    if isBold && sys.sansBold.loadedFromTtf { return pushSnappedAdv(mut &ctx, key, &sys.sansBold, float(effPx)) }
-    return pushSnappedAdv(mut &ctx, key, &sys.sans, float(effPx) * bScale)
+    if slot == i32(-3) { return pushSnappedAdv(mut &ctx, key, &fm.mono, float(effPx)) }
+    if slot == i32(-4) { return pushSnappedAdv(mut &ctx, key, &fm.serif, float(effPx) * bScale) }
+    if isBold && fm.sansBold.loadedFromTtf { return pushSnappedAdv(mut &ctx, key, &fm.sansBold, float(effPx)) }
+    return pushSnappedAdv(mut &ctx, key, &fm.sans, float(effPx) * bScale)
 }
 
 fn cachedFamilySlot(ctx: mut &LayoutCtx, fm: &FontMetricsTable, styles: &cascade.StyleTable, fontFamilyIdx: u16): i32 {
@@ -5609,12 +5627,12 @@ fn findRootElement(a: &dom.DomArena): u32 {
     return dom.NONE_NODE
 }
 
-pub fn computeLayoutWithFonts(a: mut &dom.DomArena, styles: &cascade.StyleTable, vpW: float, vpH: float, fm: &FontMetricsTable): LayoutTree {
+fn computeLayoutCore(a: mut &dom.DomArena, styles: &cascade.StyleTable, vpW: float, vpH: float, fm: &FontMetricsTable, st: mut &LayoutState): LayoutTree {
     let prevLaid = len(a.laidOutNodes)
     let estCap = if prevLaid > 0 { min(len(a.nodes), max(256, prevLaid + 64)) } else { min(len(a.nodes), 4096) }
     var ctx = newLayoutCtx(estCap, len(styles.fontFamilies), vpW, vpH)
     let curFmSig = fontMetricsSig(fm)
-    match takeLayoutSession(a.arenaId) {
+    match takeLayoutSession(mut &st.cache, a.arenaId) {
         Some(prev) {
             if prev.styleGen == styles.styleGen && prev.vpW == vpW && prev.vpH == vpH && prev.fmSig == curFmSig && len(prev.tree.boxes) > 1 {
                 var prevMut = prev
@@ -5662,14 +5680,15 @@ pub fn computeLayoutWithFonts(a: mut &dom.DomArena, styles: &cascade.StyleTable,
     }
     ctx.tree.contentHeight = fmax(vpH, maxBot)
     if len(ctx.tree.boxes) > 1 && len(ctx.tree.boxes) <= 32768 {
-        gLayoutTick = gLayoutTick +% u64(1)
+        st.tick = st.tick +% u64(1)
+        let useTick = st.tick
         let retTree = ctx.tree.clone()
         let movedTree = replace(mut &ctx.tree, newEmptyLayoutTree(0.0f, 0.0f))
         let movedSubs = replace(mut &ctx.newSubtrees, newFastMap[u32, CachedSubtree]())
         let movedIntr = replace(mut &ctx.intrWCache, newFastMap[u32, float]())
         let movedMin = replace(mut &ctx.minWCache, newFastMap[u32, float]())
-        putLayoutSession(LayoutSession{
-            arenaId: a.arenaId, styleGen: styles.styleGen, vpW: vpW, vpH: vpH, fmSig: curFmSig, useTick: gLayoutTick,
+        putLayoutSession(mut &st.cache, LayoutSession{
+            arenaId: a.arenaId, styleGen: styles.styleGen, vpW: vpW, vpH: vpH, fmSig: curFmSig, useTick: useTick,
             tree: movedTree, subtrees: movedSubs, intrW: movedIntr, minW: movedMin
         })
         return retTree
@@ -5677,9 +5696,40 @@ pub fn computeLayoutWithFonts(a: mut &dom.DomArena, styles: &cascade.StyleTable,
     return ctx.tree
 }
 
-pub fn computeLayout(a: mut &dom.DomArena, styles: &cascade.StyleTable, viewportW: float, viewportH: float): LayoutTree {
-    return computeLayoutWithFonts(mut &a, styles, viewportW, viewportH, defaultFontMetrics())
+
+pub fn computeLayoutWithFonts(a: mut &dom.DomArena, styles: &cascade.StyleTable, vpW: float, vpH: float, fm: &FontMetricsTable): LayoutTree {
+    var outOpt: Option[LayoutTree] = None
+    if len(fm.sans.adv128) > 0 {
+        percell.with(pk.LAYOUT_STATE, initLayoutState, fn(st: mut &LayoutState) {
+            outOpt = Some(computeLayoutCore(a, styles, vpW, vpH, fm, st))
+        })
+    } else {
+        percell.with(pk.LAYOUT_STATE, initLayoutState, fn(st: mut &LayoutState) {
+            let fmOpt = replace(mut &st.fontMetrics, None)
+            var sysFm = match fmOpt { Some(f) { f } None { loadSystemFontMetrics() } }
+            var eff = cloneFontMetricsTable(fm)
+            eff.sans = cloneAdvTable(&sysFm.sans)
+            eff.sansBold = cloneAdvTable(&sysFm.sansBold)
+            eff.mono = cloneAdvTable(&sysFm.mono)
+            eff.serif = cloneAdvTable(&sysFm.serif)
+            outOpt = Some(computeLayoutCore(a, styles, vpW, vpH, &eff, st))
+            st.fontMetrics = Some(sysFm)
+        })
+    }
+    return match outOpt { Some(t) { t } None { newEmptyLayoutTree(vpW, vpH) } }
 }
+
+pub fn computeLayout(a: mut &dom.DomArena, styles: &cascade.StyleTable, viewportW: float, viewportH: float): LayoutTree {
+    var outOpt: Option[LayoutTree] = None
+    percell.with(pk.LAYOUT_STATE, initLayoutState, fn(st: mut &LayoutState) {
+        let fmOpt = replace(mut &st.fontMetrics, None)
+        var fm = match fmOpt { Some(f) { f } None { loadSystemFontMetrics() } }
+        outOpt = Some(computeLayoutCore(a, styles, viewportW, viewportH, &fm, st))
+        st.fontMetrics = Some(fm)
+    })
+    return match outOpt { Some(t) { t } None { newEmptyLayoutTree(viewportW, viewportH) } }
+}
+
 
 // ---------------------------------------------------------------- Hit Testing & IoU Verification
 

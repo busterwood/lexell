@@ -2,7 +2,7 @@
 
 **A fast, low-memory web browser written from scratch in Lexell — built to stay light on RAM, block trackers out of the box, and keep sites isolated.**
 
-LexWeb is a clean-room desktop web browser built on [LexUI](LEXUI.md), with no Chromium, Gecko, or WebKit underneath. It focuses on everyday reading, news, documentation, and interactive sites while keeping memory usage low, idle battery drain at zero, and each website isolated in its own sandboxed process.
+LexWeb is a clean-room desktop web browser built on [LexUI](LEXUI.md), with no Chromium, Gecko, or WebKit underneath. It focuses on everyday reading, news, documentation, and interactive sites while keeping memory usage low, idle battery drain at zero, and each website isolated in its own sandboxed Cell.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/lexweb/lexweb-guardian.png">
@@ -14,20 +14,20 @@ LexWeb is a clean-room desktop web browser built on [LexUI](LEXUI.md), with no C
 
 ## What makes it different
 
-- **Low memory by design.** Reading pages like Wikipedia, Hacker News, or documentation typically sit around **9–20 MiB** per tab, and even full news or social feeds use a fraction of mainstream browsers. The status bar shows both the active tab's memory and the **total memory across every LexWeb process** (`Tab` and `Total`), so nothing is hidden.
+- **Low memory by design.** The browser runs as Cells inside one process: Cell 0 is the shell, one Cell is the shared network/cache broker, and each origin gets its own renderer Cell with a private, MPK-fenced heap. The status bar shows the active renderer Cell's mapped memory and the browser process total (`Tab` and `Total`), so nothing is hidden.
 - **Automatic background memory savings.**
   - After 30 seconds unfocused, background tabs drop decoded images and trim unused heap memory while staying ready to resume.
-  - Multiple tabs open to the **same website** share one worker process instead of duplicating everything.
-  - When total tab memory crosses a configurable cap (default **256 MiB**) or a background tab sits idle for 3 minutes, LexWeb puts the oldest background tab to sleep (`[Z]`) and returns **100% of its RAM** to the operating system — then wakes it right back to your scroll position when you click it.
-- **Zero-CPU background tabs & zero idle wakeups.** Ctrl+clicking bookmarks or links adds tabs to the tab bar immediately without spiking CPU or spawning extra processes until you switch to them. When a page is idle, LexWeb wakes the CPU **0 times per second**.
-- **Sandboxed per-site tabs.** Each website runs in its own Linux-sandboxed worker process (Landlock + seccomp-BPF). A heavy or misbehaving tab will not freeze the toolbar or crash the rest of your tabs — just press `F5` or click **Reload**.
+  - Multiple tabs open to the **same website** share one renderer Cell instead of duplicating everything.
+  - When total tab memory crosses a configurable cap (default **256 MiB**) or a background tab sits idle for 3 minutes, LexWeb puts the oldest background tab to sleep (`[Z]`) and reclaims its renderer Cell's heap — then wakes it right back to your scroll position when you click it.
+- **Zero-CPU background tabs & zero idle wakeups.** Ctrl+clicking bookmarks or links adds tabs to the tab bar immediately without spiking CPU or starting a renderer Cell until you switch to them. When a page is idle, LexWeb wakes the CPU **0 times per second**.
+- **Sandboxed per-site tabs.** Each origin runs in its own renderer Cell with a private MPK-keyed heap and a per-thread Landlock + seccomp-BPF sandbox. A faulting or misbehaving tab is contained as a `CellFault` and will not freeze the toolbar or crash the rest of your tabs — just press `F5` or click **Reload**.
 - **Built-in ad & tracker shield.** Common tracking scripts and pixels are blocked automatically with a live counter in the toolbar, with no extensions to install.
 - **Familiar everyday controls.** Persistent bookmarks and history with instant address-bar autocomplete, per-tab zoom (`Ctrl++` / `Ctrl+-` / `Ctrl+0`), `Ctrl+Click` background tabs, 14 dark and light themes (`Obsidian Glass`, `Nordic Paper`, `Cupertino`, and more), and a pop-out **Inspect** window (`F12`) for Network, Console, Elements, and Performance.
-- **Small native footprint.** The full browser suite (`lexweb-shell`, `lexweb-tab`, `lexweb-net`, `lexweb-media`, and `lexui-host`) compiles to **~20 MB** total on disk (with `61,017` core engine LOC in `lexweb/{shell,net,dom,css,js}/` plus the [LexJS](LEXJS.md) v3 JavaScript engine).
+- **Small native footprint.** The full browser suite (`lexweb-shell`, `lexweb-tab`, `lexweb-net`, `lexweb-media`, and `lexui-host`) compiles to **~20 MB** total on disk (with `61,017` core engine LOC in `lexweb/{shell,net,dom,css,js}/` plus the [LexJS](LEXJS.md) v3 JavaScript engine). `lexweb-shell` now embeds the broker and renderer Cells; the standalone `lexweb-net`/`lexweb-tab` binaries remain for corpus replay and daemon tests.
 
 ## Screenshots
 
-All screenshots are live multi-process captures at `1280×800` showing the toolbar, bookmark bar, tracker shield, theme switcher, and live `Tab` / `Total` memory indicator in the status bar.
+Screenshots show live captures at `1280×800` of the toolbar, bookmark bar, tracker shield, theme switcher, and live `Tab` / `Total` memory indicator in the status bar (taken before the Cell migration; the visual UI is unchanged).
 
 ### News & editorial pages (`The Guardian`, Obsidian Glass)
 
@@ -55,15 +55,17 @@ Fast, distraction-free reading with table-of-contents navigation and crisp typog
 
 ## Memory & footprint
 
-Typical measured figures on Linux x86-64 (live multi-process mode):
+The browser is one process containing Cells (Cell 0 shell + one broker Cell + up to 30
+per-origin renderer Cells; `lexui-host` remains a separate display-server process). Cells have
+private heaps, so the status bar reports the active renderer Cell's mapped heap as `Tab` and the
+browser process RSS (plus the owned host) as `Total`.
 
-| Metric | Typical value |
+| Metric | Value |
 |---|---:|
-| Browser shell (`lexweb-shell`) | ~10–13 MiB |
-| Shared network & cache broker (`lexweb-net`) | ~11–23 MiB |
-| Lightweight content tab (Wikipedia, Hacker News, docs) | ~9–20 MiB |
-| Rich news / social tab (Reddit, BBC News, The Guardian) | ~30–67 MiB |
-| Sleeping background tab (`[Z]`, evicted under budget) | **0 MiB** |
+| Browser process (shell + broker + renderer Cells) | one address space; ~11 MiB total RSS for a headless Wikipedia WARC run (`LXL_CHECK=1`) |
+| Renderer Cell | private MPK-keyed heap; same-origin tabs share one Cell |
+| Cell slots | 32 total (Cell 0 + broker + up to 30 origin Cells) |
+| Sleeping background tab (`[Z]`, evicted under budget) | **0 MiB** tab heap (its Cell is reclaimed) |
 | Default total tab memory cap (`--tab-ram-budget-mb`) | 256 MiB |
 | Quiescent CPU wakeups when idle | **0.00 / sec** |
 | Total compiled binary size (all 5 executables) | **~20 MB** |
@@ -122,7 +124,7 @@ From the repository root:
 # Build all LexWeb binaries (-O) into lexweb/out/
 ./lexweb/tools/build.sh
 
-# Launch LexWeb (starts its own lexui-host, lexweb-net, and sandboxed tabs automatically)
+# Launch LexWeb (starts lexui-host and runs the shell, broker and per-origin tabs as Cells)
 ./lexweb/out/lexweb-shell https://en.wikipedia.org/wiki/Niklaus_Wirth
 ```
 
@@ -147,8 +149,8 @@ Usage: lexweb [options] [URL]
   --ephemeral            Use in-memory profile DB (do not persist history/cookies)
   --theme SLUG           Initial LexUI theme (obsidian, nordic-paper, cupertino, ...)
   --offline              Disable live network fetches (WARC/cache only)
-  --in-process           Run single-process mode instead of multi-process
-  --no-sandbox           Disable Landlock + seccomp-BPF sandbox on tab workers
+  --in-process           Run the single-Cell in-process mode (default: cells)
+  --no-sandbox           Disable the per-thread Landlock + seccomp-BPF sandbox on renderer Cells
   --tab-ram-budget-mb N  Max aggregate tab RSS in MiB before sleeping background tabs (default: 256, 0=off)
   --headless             Render initial page headlessly, print summary, and exit
   -h, --help             Show this help message
@@ -175,11 +177,13 @@ Usage: lexweb [options] [URL]
 - **Linux x86-64 desktop.** LexWeb currently targets Linux x86-64 via LexUI (`Wayland`/`X11`).
 - **Media & video.** Static images (PNG, JPEG, WebP, SVG, BMP, QOI) and web fonts (TTF, WOFF, WOFF2) are built in; streaming video/audio playback (MSE/EME/DRM) and WebRTC are not yet implemented.
 - **Complex web apps.** Many modern JavaScript sites (including React/Preact/Lit/Web Components pages, GitHub, Reddit, The Guardian, BBC News, MDN, Wikipedia, and Hacker News) render and run interactively, though very large single-page web apps, browser extensions, and rich WYSIWYG editors may still hit unimplemented Web APIs.
-- **Early security posture.** Tab workers run under Linux Landlock + seccomp-BPF and per-origin isolation, and the network broker enforces HTTPS/TLS 1.3, HSTS, CORS, CSP, and SameSite cookies, but LexWeb is an independent young browser and has not undergone a third-party security audit.
+- **Early security posture.** Renderer Cells run with MPK-keyed private heaps plus a per-thread Linux Landlock + seccomp-BPF sandbox and per-origin isolation, and the broker Cell enforces HTTPS/TLS 1.3, HSTS, CORS, CSP, and SameSite cookies, but LexWeb is an independent young browser and has not undergone a third-party security audit.
+- **Cell architecture.** The shell, broker and renderer tabs are Cells in one process. The standalone `lexweb-tab`/`lexweb-net` binaries remain for corpus replay and daemon tests, and `lexui-host` is still an external display-server process. See [lexell/design/lexweb-cells.md](lexell/design/lexweb-cells.md).
 
 ## More documentation
 
 - [LexJS](LEXJS.md) — the clean-room pure-Lexell ES6–ES2023 JavaScript engine (`~43.5K` LOC, two-tier non-SSA `x86-64` JIT) powering LexWeb.
+- [design/lexweb-cells.md](lexell/design/lexweb-cells.md) — the cell-based browser architecture, runtime per-Cell storage, and migration notes.
 - [LexUI](LEXUI.md) — the native GPU display protocol and widget toolkit powering LexWeb.
 - [LexDesk](LEXDESK.md) — native tiling desktop for LexKernel/LexOS.
 - [Taskman](TASKMAN.md) — native Linux Task Manager rendered with LexUI.

@@ -145,6 +145,10 @@ with `Err(CellError.Spawn)` when the runtime returns no handle.
   module `var` or `once` global. This is checked by the compiler at the
   `cell.spawn` call, and the error names the chain of calls and the global.
   `const` tables, string literal blocks and `hash`'s key globals are exempt.
+  The library module [`percell`](../../lib/percell.lxl) provides values and
+  integer slots private to each Cell (with drop cleanup at Cell end) for
+  porting code that used module globals (the browser's CSS/JS caches, library
+  open-handle counters and active-VM state use it).
   The same walk refuses Cell-0 process state: signals, `task.workers`/fork,
   `setenv`/`unsetenv`/`chdir`, and the user database.
 - Any Cell may start another Cell (nested Cells) as long as a slot is free.

@@ -1,4 +1,5 @@
-// lexweb_tab: Isolated single-threaded, site-instance (1-origin-per-process) tab worker binary.
+// lexweb_tab: Isolated single-threaded, site-instance (1-origin-per-Cell) renderer; runs as a
+// Cell inside lexweb-shell and as the standalone `lexweb-tab` worker binary for replay/tests.
 //
 // CLI:
 //   lexweb-tab [--sandbox] [--origin <origin>] [--ctrl-fd <N>] [--net-fd <N>]
@@ -7,16 +8,17 @@
 // Architecture:
 // - Binds `--portal-sock` (AF_UNIX SOCK_STREAM) BEFORE entering strict Landlock + seccomp-BPF
 //   sandbox (`sandbox.enterTabSandbox()`), then signals `MSG_TAB_READY` over `--ctrl-fd`.
-// - Multiplexes 1..N same-origin `TabSlot` sessions inside ONE sandboxed worker process over
-//   ONE `--net-fd` (`lexweb-net` broker) and ONE `--portal-sock` (`OP_MOUNT_PORTAL`).
+// - Multiplexes 1..N same-origin `TabSlot` sessions inside ONE sandboxed renderer Cell over
+//   ONE `--net-fd` (broker socketpair) and ONE `--portal-sock` (`OP_MOUNT_PORTAL`).
 // - All network fetches, form POSTs, cookies, localStorage, and SHA-256 Bytecode CAS route
 //   through `net_client.NetClient` over `--net-fd` (`ipc/proto` + kernel-sealed `SCM_RIGHTS`
-//   `SHARE_RO` memfds) to `lexweb-net`.
+//   `SHARE_RO` memfds) to the broker.
 // - In portal mode (`--portal-sock`), paints the active `TabSlot` directly to `lexui-host` via
 //   `OP_MOUNT_PORTAL` (`lexui+unix://`), handling tab switching, resize, scroll, form inputs,
 //   clicks, zoom, timers, progressive assets, and DevTools telemetry with 0 quiescent wakeups.
 
 import "binary"
+import "cell"
 import "math"
 import "os"
 import "strings"
@@ -45,6 +47,17 @@ type TabCli = value record {
     warcPath: str
     selfTest: bool
     help: bool
+}
+
+/// The configuration sent into a tab Cell over its one-shot startup channel.
+/// All fields are sendable (deep-send): strings and integers cross by value into the Cell's heap.
+pub type TabCellConfig = value record {
+    pub sandboxOn: bool
+    pub origin: str
+    pub ctrlFd: int
+    pub netFd: int
+    pub portalSock: str
+    pub warcPath: str
 }
 
 type TabSlot = record {
@@ -422,7 +435,8 @@ fn flushPortalFrame(w: mut &TabWorker) {
 
 fn buildTabStateMsg(w: &TabWorker, slotIdx: int): proto.TabStateMsg {
     let sl = &w.slots[slotIdx]
-    let rss = shm.statmRssKiB()
+    let cellMem = shm.cellMemKiB()
+    let rss = if cellMem > 0 { cellMem } else { shm.statmRssKiB() }
     let ms100 = int(sl.session.lastLayoutMs * 100.0f + 0.5f)
     let scY = int(sl.session.scrollY + 0.5f)
     return proto.TabStateMsg{
@@ -1057,6 +1071,10 @@ fn handleTabCmd(w: mut &TabWorker, reqId: u32, cmd: &proto.TabCmdMsg, nowMs: int
         let _prom = w.slots[slotIdx].session.promoteLazyImages()
         w.slots[slotIdx].needsRepaint = true
         let _s = try sendStateOnly(w, slotIdx, reqId)
+    } else if cmd.cmd == proto.TCMD_CRASH {
+        // Fault-containment test hook: a panic in this worker Cell must be caught by the Cell
+        // runtime and reported to the shell as a crashed tab without affecting other tabs.
+        panic("simulated tab crash")
     } else if cmd.cmd == proto.TCMD_LOAD_HTML {
         paint.purgePaintCaches(mut &w.ui, mut &w.slots[slotIdx].session.paintState)
         w.slots[slotIdx].savedCustomFonts = []
@@ -1351,6 +1369,66 @@ fn runSelfTest(cfg: &TabCli): Result[bool, str] {
     println("lexweb-tab self-test OK: wire=" + intToStr(len(wire1)) + "B post_trim_rss=" +
             math.fixed(float(rssKiB) / 1024.0f, 2) + " MiB (" + intToStr(rssKiB) + " KiB)")
     return Ok(true)
+}
+
+// ---------------------------------------------------------------- Cell entrypoint
+
+/// Runs one site-instance tab worker inside a Cell (the cell-based LexWeb runtime).
+/// The shell spawns this function with the receiving end of a one-shot config channel; the
+/// worker adopts the inherited control/network socketpairs (so the Cell runtime closes them
+/// on fault), binds the portal socket, optionally enters the per-thread sandbox, and runs the
+/// same event loop as the standalone `lexweb-tab` binary.
+pub fn runCellWorker(rx0: cell.Rx[TabCellConfig]): int {
+    var rx = rx0
+    let cfgRes = rx.recv()
+    if cfgRes.isErr() { eprintln("lexweb-tab cell: missing config"); return 1 }
+    let cfgVal = cfgRes.unwrap()
+    shm.trackFd(cfgVal.ctrlFd)
+    shm.trackFd(cfgVal.netFd)
+    let cfg = TabCli{
+        sandboxOn: cfgVal.sandboxOn, origin: cfgVal.origin.clone(),
+        ctrlFd: cfgVal.ctrlFd, netFd: cfgVal.netFd,
+        portalSock: cfgVal.portalSock.clone(), warcPath: cfgVal.warcPath.clone(),
+        selfTest: false, help: false
+    }
+    if cfg.ctrlFd < 0 {
+        eprintln("lexweb-tab cell: invalid ctrl fd")
+        return 1
+    }
+    let wRes = newTabWorker(&cfg)
+    if wRes.isErr() { eprintln("lexweb-tab cell: " + wRes.unwrapErr()); return 1 }
+    var worker = wRes.unwrap()
+    if cfg.sandboxOn {
+        match sandbox.enterTabSandbox() {
+            Ok(_) {}
+            Err(e) { eprintln("lexweb-tab cell: enterTabSandbox: " + e); return 1 }
+        }
+    }
+    if worker.portalListenFd >= 0 {
+        match sendTabReady(&worker) {
+            Ok(_) {}
+            Err(e) { eprintln("lexweb-tab cell: sendTabReady: " + e); return 1 }
+        }
+    }
+    let loopRes = if worker.portalListenFd >= 0 {
+        runPortalEventLoop(mut &worker)
+    } else {
+        runLegacyEventLoop(mut &worker)
+    }
+    if worker.portalConnFd >= 0 { shm.closeFd(worker.portalConnFd) }
+    if worker.portalListenFd >= 0 { shm.closeFd(worker.portalListenFd) }
+    shm.closeFd(worker.ctrlFd)
+    worker.net.closeSocket()
+    match loopRes {
+        Ok(_) { return 0 }
+        Err(e) {
+            if !strings.contains(&e, "Broken pipe") && !strings.contains(&e, "Connection reset") {
+                eprintln("lexweb-tab cell: " + e)
+                return 1
+            }
+        }
+    }
+    return 0
 }
 
 fn main() {

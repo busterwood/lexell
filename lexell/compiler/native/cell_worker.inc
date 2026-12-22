@@ -716,6 +716,7 @@ static void rt_cell_body(rt_cellpub* pub) {
         rt_ring_reclaim(pub->id, fault_flag);
         rt_wake_close_self();
         rt_cell_quiesce();
+        if (!pub->fault) rt_local_drop_all();
         if (rt_check && !pub->fault && !pub->cancel_seen && rt_live != 0)
             __atomic_add_fetch(&rt_cells_leaked, rt_live, __ATOMIC_ACQ_REL);
         rt_cell_fds_close();

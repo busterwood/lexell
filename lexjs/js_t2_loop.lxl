@@ -11,6 +11,8 @@
 //     (int32 overflow, array OOB/hole, unexpected tag, -0) with ZERO GC safepoint hazard!
 
 import "io"
+import "percell"
+import "percell_keys"
 import "./x64_v3"
 import "./js_val"
 import "./js_cage"
@@ -18,7 +20,6 @@ import "./js_bc"
 import "./js_vm"
 
 pub const MAX_LOOP_VREGS: int = 1024
-pub var traceT2: bool = false
 const MAX_HOIST_ARRS: int     = 8
 const MAX_HOIST_INVS: int     = 8
 const ARR_SLOT_BYTES: int     = 32 // +0: bufPtr(u64), +8: len(u32), +12: kind(u32), +16: boxedObjVal(u64)
@@ -30,34 +31,65 @@ extern "c" fn cPtrAddrT2(p: ptr): int as "lxllib_ptr_addr"
 const T2_STAT_MAX: int   = 4096
 const T2_STAT_BYTES: int = 80 // +0: enters, +8: iters, +16: preBails, +24: deopts, +32: lastDeoptPc, +40: startPc, +48: endPc, +56..79: name(24B)
 
-var t2StatBufPtr: ptr = nullPtr()
-var t2StatBufAddr: int = 0
-var t2StatCount: int = 0
+// Per-Cell Tier-2 tracing state: enabled flag plus the optional mmap'd stat buffer.
+type T2Stats = record {
+    trace: bool
+    bufPtr: ptr
+    bufAddr: int
+    count: int
+}
+
+fn (s: mut &T2Stats) drop() {
+    if !isNull(s.bufPtr) {
+        let _r = cMunmapT2(s.bufPtr, T2_STAT_MAX * T2_STAT_BYTES)
+        s.bufPtr = nullPtr()
+    }
+}
+
+fn withT2Stats(f: &fn(mut &T2Stats)) {
+    percell.with[T2Stats](percell_keys.JS_T2_STATS,
+        fn(): T2Stats { return T2Stats{trace: false, bufPtr: nullPtr(), bufAddr: 0, count: 0} },
+        f)
+}
+
+pub fn setTraceT2(on: bool) {
+    withT2Stats(fn(s: mut &T2Stats) { s.trace = on })
+}
+
+pub fn traceT2Enabled(): bool {
+    var on = false
+    withT2Stats(fn(s: mut &T2Stats) { on = s.trace })
+    return on
+}
 
 fn allocT2StatSlot(fnName: &str, startPc: int, endPc: int): int {
-    if !traceT2 { return 0 }
-    if t2StatBufAddr == 0 {
-        let p = cMmapT2(nullPtr(), T2_STAT_MAX * T2_STAT_BYTES, 3, 0x22, -1, 0)
-        t2StatBufPtr = p
-        t2StatBufAddr = cPtrAddrT2(p)
-    }
-    let idx = t2StatCount
-    if idx >= T2_STAT_MAX { return 0 }
-    t2StatCount = idx + 1
-    let qBase = idx * 10
-    js_cage.pokeU64(t2StatBufPtr, qBase + 5, js_val.intBitsToU64(startPc))
-    js_cage.pokeU64(t2StatBufPtr, qBase + 6, js_val.intBitsToU64(endPc))
-    // Pack up to 24 ASCII bytes of fnName into qwords 7, 8, 9
-    let n = len(fnName)
-    for qi in 0..3 {
-        var pack = u64(0)
-        for bi in 0..8 {
-            let si = qi * 8 + bi
-            if si < n { pack |= u64(fnName[si]) << (bi * 8) }
+    var out = 0
+    withT2Stats(fn(s: mut &T2Stats) {
+        if !s.trace { return }
+        if s.bufAddr == 0 {
+            let p = cMmapT2(nullPtr(), T2_STAT_MAX * T2_STAT_BYTES, 3, 0x22, -1, 0)
+            s.bufPtr = p
+            s.bufAddr = cPtrAddrT2(p)
         }
-        js_cage.pokeU64(t2StatBufPtr, qBase + 7 + qi, pack)
-    }
-    return t2StatBufAddr + idx * T2_STAT_BYTES
+        let idx = s.count
+        if idx >= T2_STAT_MAX { return }
+        s.count = idx + 1
+        let qBase = idx * 10
+        js_cage.pokeU64(s.bufPtr, qBase + 5, js_val.intBitsToU64(startPc))
+        js_cage.pokeU64(s.bufPtr, qBase + 6, js_val.intBitsToU64(endPc))
+        // Pack up to 24 ASCII bytes of fnName into qwords 7, 8, 9
+        let n = len(fnName)
+        for qi in 0..3 {
+            var pack = u64(0)
+            for bi in 0..8 {
+                let si = qi * 8 + bi
+                if si < n { pack |= u64(fnName[si]) << (bi * 8) }
+            }
+            js_cage.pokeU64(s.bufPtr, qBase + 7 + qi, pack)
+        }
+        out = s.bufAddr + idx * T2_STAT_BYTES
+    })
+    return out
 }
 
 fn emitT2StatInc(b: mut &x64_v3.Buf, slotAddr: int, fieldOff: int) {
@@ -76,21 +108,31 @@ fn emitT2StatSet(b: mut &x64_v3.Buf, slotAddr: int, fieldOff: int, val: int) {
 }
 
 pub fn dumpTraceStats() {
-    if !traceT2 || t2StatBufAddr == 0 { return }
+    var trace = false
+    var bufPtr = nullPtr()
+    var bufAddr = 0
+    var count = 0
+    withT2Stats(fn(s: mut &T2Stats) {
+        trace = s.trace
+        bufPtr = s.bufPtr
+        bufAddr = s.bufAddr
+        count = s.count
+    })
+    if !trace || bufAddr == 0 { return }
     println("=== Tier-2 Loop Runtime Stats ===")
-    for i in 0..t2StatCount {
+    for i in 0..count {
         let qBase = i * 10
-        let enters = js_cage.peekU64(t2StatBufPtr, qBase + 0)
-        let iters = js_cage.peekU64(t2StatBufPtr, qBase + 1)
-        let preBails = js_cage.peekU64(t2StatBufPtr, qBase + 2)
-        let deopts = js_cage.peekU64(t2StatBufPtr, qBase + 3)
-        let lastPc = js_cage.peekU64(t2StatBufPtr, qBase + 4)
-        let sp = js_val.u64BitsToInt(js_cage.peekU64(t2StatBufPtr, qBase + 5))
-        let ep = js_val.u64BitsToInt(js_cage.peekU64(t2StatBufPtr, qBase + 6))
+        let enters = js_cage.peekU64(bufPtr, qBase + 0)
+        let iters = js_cage.peekU64(bufPtr, qBase + 1)
+        let preBails = js_cage.peekU64(bufPtr, qBase + 2)
+        let deopts = js_cage.peekU64(bufPtr, qBase + 3)
+        let lastPc = js_cage.peekU64(bufPtr, qBase + 4)
+        let sp = js_val.u64BitsToInt(js_cage.peekU64(bufPtr, qBase + 5))
+        let ep = js_val.u64BitsToInt(js_cage.peekU64(bufPtr, qBase + 6))
         if enters > u64(0) || iters > u64(0) {
             var bs: []byte = []
             for qi in 0..3 {
-                let pack = js_cage.peekU64(t2StatBufPtr, qBase + 7 + qi)
+                let pack = js_cage.peekU64(bufPtr, qBase + 7 + qi)
                 for bi in 0..8 {
                     let ch = byte((pack >> (bi * 8)) & u64(0xFF))
                     if ch != byte(0) { append(mut &bs, ch) }
@@ -111,10 +153,12 @@ pub fn dumpTraceStats() {
                     " preBails=" + intToStr(int(preBails)) + " deopts=" + intToStr(int(deopts)) + codeStr)
         }
     }
-    let _r = cMunmapT2(t2StatBufPtr, T2_STAT_MAX * T2_STAT_BYTES)
-    t2StatBufPtr = nullPtr()
-    t2StatBufAddr = 0
-    t2StatCount = 0
+    let _r = cMunmapT2(bufPtr, T2_STAT_MAX * T2_STAT_BYTES)
+    withT2Stats(fn(s: mut &T2Stats) {
+        s.bufPtr = nullPtr()
+        s.bufAddr = 0
+        s.count = 0
+    })
 }
 
 // Vreg classifications inside an eligible Tier-2 loop
@@ -810,6 +854,7 @@ pub fn findTier2Loops(
     floatSite: &[]bool,
     usesR13: bool
 ): []T2LoopPlan {
+    let tracing = traceT2Enabled()
     var plans: []T2LoopPlan = []
     let codeLen = len(f.code)
     if codeLen < 4 { return plans }
@@ -913,7 +958,7 @@ pub fn findTier2Loops(
             }
         }
         if !ok {
-            if traceT2 && badReason != "innerLoop" {
+            if tracing && badReason != "innerLoop" {
                 println("  [T2-SKIP] " + f.name + " [" + intToStr(startPc) + ".." + intToStr(endPc) + "] " + badReason)
             }
             continue
@@ -926,7 +971,7 @@ pub fn findTier2Loops(
             if tgt > startPc && tgt <= endPc { ok = false; badReason = "multiEntry"; break }
         }
         if !ok {
-            if traceT2 {
+            if tracing {
                 println("  [T2-SKIP] " + f.name + " [" + intToStr(startPc) + ".." + intToStr(endPc) + "] " + badReason)
             }
             continue
@@ -936,7 +981,7 @@ pub fn findTier2Loops(
         let planOpt = analyzeLoop(vm, f, floatSite, usesR13, startPc, endPc, &jmpTarget)
         match planOpt {
             Some(pl) {
-                if traceT2 {
+                if tracing {
                     var nI = 0; var nF = 0; var nPin = 0
                     for rr in 0..pl.numVregs {
                         if pl.vk[rr] == VK_I32 && pl.physReg[rr] >= 0 { nI += 1 }
@@ -952,7 +997,7 @@ pub fn findTier2Loops(
                 append(mut &plans, pl)
             }
             None {
-                if traceT2 {
+                if tracing {
                     println("  [T2-ANAL] " + f.name + " [" + intToStr(startPc) + ".." + intToStr(endPc) + "] rejected in analyzeLoop")
                 }
             }
@@ -970,6 +1015,7 @@ fn analyzeLoop(
     endPc: int,
     jmpTarget: &[]int
 ): Option[T2LoopPlan] {
+    let tracing = traceT2Enabled()
     let codeLen = len(f.code)
     let flOpt = flattenLoopCode(vm, f, startPc, endPc, jmpTarget)
     var fl = FlatLoop{
@@ -1102,29 +1148,29 @@ fn analyzeLoop(
             if isIntTarget[cur] { break }
             cur -= 1
         }
-        if defLp < 1 { if traceT2 { println("    [T2-WHY] math noDef") }; return None }
+        if defLp < 1 { if tracing { println("    [T2-WHY] math noDef") }; return None }
         var starLp = defLp
         if fl.ops[defLp] == js_bc.OP_MOV {
             let tmpR = fl.decB[defLp]
             if defLp < 2 || isIntTarget[defLp] || fl.guardKind[defLp - 1] != GK_NONE ||
                fl.ops[defLp - 1] != js_bc.OP_STAR || fl.decA[defLp - 1] != tmpR {
-                if traceT2 { println("    [T2-WHY] math movNoStar") }; return None
+                if tracing { println("    [T2-WHY] math movNoStar") }; return None
             }
             starLp = defLp - 1
         } else if fl.ops[defLp] != js_bc.OP_STAR {
-            if traceT2 { println("    [T2-WHY] math badDef") }; return None
+            if tracing { println("    [T2-WHY] math badDef") }; return None
         }
-        if starLp < 1 || isIntTarget[starLp] { if traceT2 { println("    [T2-WHY] math starTarget") }; return None }
+        if starLp < 1 || isIntTarget[starLp] { if tracing { println("    [T2-WHY] math starTarget") }; return None }
         let prevLp = starLp - 1
         if fl.guardKind[prevLp] != GK_NONE || fl.ops[prevLp] != js_bc.OP_LD_GLOBAL_IC {
-            if traceT2 { println("    [T2-WHY] math prevNotGlob") }; return None
+            if tracing { println("    [T2-WHY] math prevNotGlob") }; return None
         }
         let srcIcBase = vm.functions[fl.origFn[prevLp]].icBaseOff
         let gSlot = resolveKnownGlobalSlot(vm, srcIcBase, fl.decBx[prevLp])
-        if gSlot < 0 { if traceT2 { println("    [T2-WHY] math gSlot<0") }; return None }
+        if gSlot < 0 { if tracing { println("    [T2-WHY] math gSlot<0") }; return None }
         let gv = vm.h.readObjSlot(vm.h.globalOff, gSlot)
         if !js_val.isObj(gv) || js_val.asObjOff(gv) != vm.h.mathOff {
-            if traceT2 { println("    [T2-WHY] math notMathOff") }; return None
+            if tracing { println("    [T2-WHY] math notMathOff") }; return None
         }
         if mathGlobalSlot >= 0 && mathGlobalSlot != gSlot { return None }
         mathGlobalSlot = gSlot
@@ -1135,7 +1181,7 @@ fn analyzeLoop(
             skipPc[defLp] = true
             if !fl.isInlined[lp] { pcGlobRestoreIdx[defLp] = len(fl.guardGlobalSlots) }
         } else {
-            if traceT2 { println("    [T2-WHY] math accLiveAfter") }; return None
+            if tracing { println("    [T2-WHY] math accLiveAfter") }; return None
         }
     }
 
@@ -1405,7 +1451,7 @@ fn analyzeLoop(
                     propSlot[lp] = sl
                     forceBox[objReg] = true
                 } else {
-                    if traceT2 { println("    [T2-WHY] ldProp st=" + intToStr(st) + " fl=" + intToStr(int(icFl)) + " sl=" + intToStr(sl)) }
+                    if tracing { println("    [T2-WHY] ldProp st=" + intToStr(st) + " fl=" + intToStr(int(icFl)) + " sl=" + intToStr(sl)) }
                     return None
                 }
             }
@@ -1420,7 +1466,7 @@ fn analyzeLoop(
                 propSlot[lp] = sl
                 forceBox[objReg] = true
             } else {
-                if traceT2 { println("    [T2-WHY] stProp st=" + intToStr(st) + " fl=" + intToStr(int(icFl)) + " sl=" + intToStr(sl)) }
+                if tracing { println("    [T2-WHY] stProp st=" + intToStr(st) + " fl=" + intToStr(int(icFl)) + " sl=" + intToStr(sl)) }
                 return None
             }
         }

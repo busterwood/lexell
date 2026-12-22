@@ -9,7 +9,7 @@ OUT_DIR="lexweb/out"
 TMP_DIR="$(mktemp -d /tmp/lexweb-ci.XXXXXX)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-# 1. Build all 5 LexWeb binaries with -O
+# 1. Build all LexWeb binaries with -O
 ./lexweb/tools/build.sh
 
 # 2. Compile (-O) and run EVERY unit & integration test under LXL_CHECK=1 (zero leaks!)
@@ -36,7 +36,7 @@ TESTS=(
     lexweb/tests/test_shell_headless.lxl
     lexweb/tests/test_devtools_headless.lxl
     lexweb/tests/test_multiprocess_tab.lxl
-    lexweb/tests/test_multiproc_portal.lxl
+    lexweb/tests/test_cell_browser.lxl
 )
 
 TEST_COUNT=0

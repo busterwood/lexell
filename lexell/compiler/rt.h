@@ -160,6 +160,45 @@ static void rt_ddefer(rt_dfn f, void* p, size_t n) {
     rt_dpush(f, q);
 }
 
+/* Per-Cell local slots (lib/percell.lxl): one process-wide table in the C backend. */
+#define RT_LOCAL_N 128
+static void* rt_local_p[RT_LOCAL_N];
+static rt_dfn rt_local_d[RT_LOCAL_N];
+static int64_t rt_local_i[RT_LOCAL_N];
+void* lxllib_local_get(int64_t key) {
+    if (key < 0 || key >= RT_LOCAL_N) return 0;
+    return rt_local_p[key];
+}
+void lxllib_local_set(int64_t key, void* p, rt_dfn drop) {
+    if (key < 0 || key >= RT_LOCAL_N) return;
+    rt_local_p[key] = p; rt_local_d[key] = drop;
+}
+void lxllib_local_clear(int64_t key) {
+    if (key < 0 || key >= RT_LOCAL_N) return;
+    rt_local_p[key] = 0; rt_local_d[key] = 0;
+}
+int64_t lxllib_local_iget(int64_t key) {
+    if (key < 0 || key >= RT_LOCAL_N) return 0;
+    return rt_local_i[key];
+}
+void lxllib_local_iset(int64_t key, int64_t v) {
+    if (key < 0 || key >= RT_LOCAL_N) return;
+    rt_local_i[key] = v;
+}
+void lxllib_fd_track(int64_t fd) { (void)fd; }
+int64_t lxllib_self_mem_kib(void) { return 0; }
+static void rt_local_drop_all(void) {
+    for (int pass = 0; pass < 4; pass++) {
+        int any = 0;
+        for (int i = 0; i < RT_LOCAL_N; i++) {
+            void* p = rt_local_p[i]; rt_dfn d = rt_local_d[i];
+            rt_local_p[i] = 0; rt_local_d[i] = 0;
+            if (p && d) { any = 1; rt_drun(d, p); }
+        }
+        if (!any) break;
+    }
+}
+
 /* Tasks (lib/task.lxl, design/concurrency.md stage C1a): stackful coroutines on one thread. A
    task runs on its own mmap'd stack (RT_STACK bytes) with a guard page (RT_GUARD) below it; the
    root task is main's stack. The functions are at the end of this file. */
@@ -551,6 +590,7 @@ static void rt_sig_raise(int s);
 static void rt_finish(void) {
     rt_flush();
     rt_ended = true;
+    rt_local_drop_all();
     if (rt_check && rt_live != 0) {
         fprintf(stderr, "Lexell: leak: %lld live objects at exit at runtime\n", (long long)rt_live);
         exit(5);
@@ -5052,6 +5092,7 @@ void lxllib_proc_nap(int64_t ms) {
 /* The end of a worker: its output flushed, and under LXL_CHECK=1 its own objects counted. */
 void lxllib_worker_exit(int64_t code) {
     if (rt_end_fn) rt_end_fn(0);       /* the globals' drops, as at the end of main */
+    rt_local_drop_all();
     rt_flush();
     rt_ended = true;
     if (rt_check && rt_live > rt_worker_base) {

@@ -25,6 +25,15 @@ void rt_flush(void);
 /* hardware capabilities (design/hw-accel.md 1): the rt_hw_caps mask after LXL_CPU overrides */
 uint64_t lxllib_hw_caps(void);
 
+/* per-Cell local slots (lib/percell.lxl) */
+void* lxllib_local_get(int64_t key);
+void lxllib_local_set(int64_t key, void* p, rt_dfn drop);
+void lxllib_local_clear(int64_t key);
+int64_t lxllib_local_iget(int64_t key);
+void lxllib_local_iset(int64_t key, int64_t v);
+void lxllib_fd_track(int64_t fd);
+int64_t lxllib_self_mem_kib(void);
+
 /* memory and drop actions */
 void* memcpy(void* d, const void* s, size_t n);
 void* memset(void* d, int c, size_t n);
