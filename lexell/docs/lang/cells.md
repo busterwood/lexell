@@ -248,8 +248,13 @@ releases the handles it owned or held in a queued message.
 The methods are:
 
 - `ArenaBuf`: `size()`, `get(i)`, `set(i, v)`, `fill(v)`, `crc32c()`,
-  `address()`, `bytes(): &[byte]` and `bytesMut(): mut &[byte]`. `address()` is
-  a numeric address for identity checks, not a pointer.
+  `address()`, `bytes(): &[byte]`, `bytesMut(): mut &[byte]`,
+  `intsMut(): mut &[int]`, `i128sMut(): mut &[i128]` and `copyAt(at, src)`.
+  `address()` is a numeric address for identity checks, not a pointer.
+  `share(): ArenaRef` makes a plain read-only shared reference for messages:
+  `bytes()`, `ints()`, `i128s()` and `str()` view the same key-0 bytes from any
+  Cell while the owner keeps the `ArenaBuf` alive; an `ArenaRef` carries no
+  ownership and cannot free or mutate the block.
 - `ArenaStr`: `str(): &str`, a zero-copy view of the stored bytes whose length
   excludes the trailing NUL; `copyAt(at, src)` fills content bytes allocated by
   `cell.arenaStrAlloc(n)`.
