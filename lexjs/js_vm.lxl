@@ -4,6 +4,7 @@
 
 import "io"
 import "math"
+import "os"
 import "regex"
 import "strings"
 import "time"
@@ -476,6 +477,11 @@ pub type Vm = record {
     pub inEvalDepth: int
     pub lazySources: []str
     pub activeFnId: int
+    pub dbgFrames: []int
+    pub lastExcStack: str
+    pub excFromThrow: bool
+    pub traceErrors: bool
+    pub lastTrace: str
     pub deferMicrotasks: bool
     pub valTypeofUndef: js_val.JsVal
     pub valTypeofBool: js_val.JsVal
@@ -496,6 +502,207 @@ pub fn (vm: mut &Vm) stkSet(idx: int, v: js_val.JsVal) {
 pub fn (vm: mut &Vm) setLiveTop(topSlot: int) {
     vm.h.stackLiveSlots = topSlot
     if topSlot > vm.h.stackHighWater { vm.h.stackHighWater = topSlot }
+}
+
+// ---------------------------------------------------------------- Diagnostics (stacks & source locations)
+
+type ParsedErrorName = value record {
+    known: bool
+    name: str
+    msg: str
+}
+
+fn parseErrorString(raw: &str): ParsedErrorName {
+    let colon = strings.indexOfByte(raw, byte(':'), 0)
+    if colon > 0 && colon <= 14 {
+        let pfx = raw[0..colon]
+        let known = pfx == "Error" || pfx == "TypeError" || pfx == "RangeError" || pfx == "SyntaxError" ||
+                    pfx == "ReferenceError" || pfx == "URIError" || pfx == "EvalError" ||
+                    pfx == "AggregateError" || pfx == "ModuleError" || pfx == "DOMException"
+        if known {
+            var m = if colon + 1 < len(raw) { raw[colon + 1..len(raw)].clone() } else { "" }
+            if len(&m) > 0 && strByte(&m, 0) == byte(' ') { m = m[1..len(m)].clone() }
+            return ParsedErrorName{known: true, name: pfx.clone(), msg: m}
+        }
+    }
+    return ParsedErrorName{known: false, name: "Error", msg: raw.clone()}
+}
+
+pub fn (vm: mut &Vm) tagFunctionsSource(prevFnCount: int, url: &str) {
+    let u = if len(url) > 0 { url.clone() } else { "<script>" }
+    for i in prevFnCount..len(vm.functions) {
+        vm.functions[i].srcUrl = u.clone()
+    }
+}
+
+fn (vm: &Vm) frameLineFor(fnId: int): str {
+    if fnId < 0 || fnId >= len(vm.functions) { return "    at <unknown>" }
+    let f = &vm.functions[fnId]
+    var nm = f.name.clone()
+    if len(&nm) == 0 || nm == "<arrow>" { nm = "<anonymous>" }
+    let url = if len(&f.srcUrl) > 0 { f.srcUrl.clone() } else { "<script>" }
+    var loc = url
+    if f.srcLine > 0 { loc += ":" + intToStr(f.srcLine) + ":" + intToStr(f.srcCol) }
+    return "    at " + nm + " (" + loc + ")"
+}
+
+pub fn (vm: &Vm) buildStackFrames(topFn: int): str {
+    var ids: []int = []
+    if topFn >= 0 && (len(vm.dbgFrames) == 0 || vm.dbgFrames[len(vm.dbgFrames) - 1] != topFn) {
+        append(mut &ids, topFn)
+    }
+    var i = len(vm.dbgFrames) - 1
+    while i >= 0 {
+        append(mut &ids, vm.dbgFrames[i])
+        i -= 1
+    }
+    if len(ids) == 0 { return "" }
+    var out = ""
+    var printed = 0
+    for k in 0..len(ids) {
+        if printed >= 32 { break }
+        if printed > 0 { out += "\n" }
+        out += vm.frameLineFor(ids[k])
+        printed += 1
+    }
+    if len(ids) > printed {
+        out += "\n    ... (" + intToStr(len(ids) - printed) + " more frames)"
+    }
+    return out
+}
+
+pub fn (vm: mut &Vm) dbgPushFn(fnId: int) {
+    append(mut &vm.dbgFrames, fnId)
+    vm.activeFnId = fnId
+}
+
+pub fn (vm: mut &Vm) dbgPopFn() {
+    if len(vm.dbgFrames) > 0 { let _p = pop(mut &vm.dbgFrames) }
+    vm.activeFnId = if len(vm.dbgFrames) > 0 { vm.dbgFrames[len(vm.dbgFrames) - 1] } else { -1 }
+}
+
+fn (vm: &Vm) isErrorObjectOff(off: u32): bool {
+    var p = vm.h.objProtoOff(off)
+    var guard = 0
+    while p != u32(0) && guard < 16 {
+        if p == vm.errorProtoOff { return true }
+        if p == vm.h.objectProtoOff { return false }
+        let np = vm.h.objProtoOff(p)
+        if np == p { break }
+        p = np
+        guard += 1
+    }
+    return false
+}
+
+fn (vm: mut &Vm) newErrorObjectWithStack(name: &str, msg: &str, fullStack: &str): js_val.JsVal {
+    var sid = vm.errorSchemaId
+    let ctorVal = vm.h.getProp(vm.h.globalOff, vm.h.internSym(name))
+    if js_val.isObj(ctorVal) {
+        let csV = vm.getObjExtraProp(js_val.asObjOff(ctorVal), vm.symCtorSchema)
+        if js_val.isInt(csV) { sid = u32(js_val.asInt(csV)) }
+    }
+    let rmName = vm.h.pushTempRoot(vm.h.newStr(name))
+    let rmMsg = vm.h.pushTempRoot(vm.h.newStr(msg))
+    let rmSt = vm.h.pushTempRoot(vm.h.newStr(fullStack))
+    let off = vm.h.allocCell(sid, false, nullPtr(), nullPtr())
+    let rmObj = vm.h.pushTempRoot(js_val.valObj(off))
+    let live = js_val.asObjOff(vm.h.tempRoots[rmObj])
+    vm.h.setProp(live, vm.h.internSym("name"), vm.h.tempRoots[rmName])
+    if len(msg) > 0 { vm.h.setProp(live, vm.symMessage, vm.h.tempRoots[rmMsg]) }
+    vm.h.setProp(live, vm.h.internSym("stack"), vm.h.tempRoots[rmSt])
+    let res = vm.h.tempRoots[rmObj]
+    vm.h.popTempRootsTo(rmName)
+    return res
+}
+
+fn (vm: mut &Vm) traceException(text: &str) {
+    vm.lastTrace = text.clone()
+    eprintln("[lexjs] " + text)
+}
+
+pub fn (vm: mut &Vm) finalizeException(topFn: int) {
+    if !vm.hasException { return }
+    let frames = vm.buildStackFrames(topFn)
+    let exc = vm.excVal
+    if js_val.isStr(exc) && !vm.excFromThrow {
+        let raw = vm.toStringLex(exc)
+        let parts = parseErrorString(&raw)
+        if parts.known {
+            let title = if len(&parts.msg) > 0 { parts.name.clone() + ": " + parts.msg.clone() } else { parts.name.clone() }
+            let full = if len(&frames) > 0 { title.clone() + "\n" + frames.clone() } else { title.clone() }
+            let obj = vm.newErrorObjectWithStack(&parts.name, &parts.msg, &full)
+            vm.excVal = obj
+            if len(&frames) > 0 { vm.lastExcStack = frames.clone() }
+            if vm.traceErrors {
+                if len(&frames) > 0 { vm.traceException(&(title.clone() + "\n" + frames.clone())) }
+                else { vm.traceException(&title) }
+            }
+        } else {
+            if len(&frames) > 0 { vm.lastExcStack = frames.clone() }
+            if vm.traceErrors {
+                if len(&frames) > 0 { vm.traceException(&(raw.clone() + "\n" + frames.clone())) }
+                else { vm.traceException(&raw) }
+            }
+        }
+    } else if js_val.isObj(exc) {
+        let off = js_val.asObjOff(exc)
+        if vm.isErrorObjectOff(off) {
+            let stV = vm.h.getOwnProp(off, vm.h.internSym("stack"))
+            if stV == js_val.JS_UNDEF || stV == js_val.JS_HOLE {
+                let nmV = vm.getPropSlow(exc, vm.h.internSym("name"))
+                let msV = vm.getPropSlow(exc, vm.symMessage)
+                let nm = if nmV == js_val.JS_UNDEF || js_val.isObj(nmV) { "Error" } else { vm.toStringLex(nmV) }
+                let ms = if msV == js_val.JS_UNDEF || js_val.isObj(msV) { "" } else { vm.toStringLex(msV) }
+                let title = if len(&ms) > 0 { nm.clone() + ": " + ms.clone() } else { nm.clone() }
+                let full = if len(&frames) > 0 { title.clone() + "\n" + frames.clone() } else { title.clone() }
+                let mark = vm.h.pushTempRoot(exc)
+                let stVal = vm.h.newStr(&full)
+                let m2 = vm.h.pushTempRoot(stVal)
+                let liveExc = vm.h.tempRoots[mark]
+                if js_val.isObj(liveExc) { vm.h.setProp(js_val.asObjOff(liveExc), vm.h.internSym("stack"), vm.h.tempRoots[m2]) }
+                vm.h.popTempRootsTo(mark)
+                if len(&frames) > 0 { vm.lastExcStack = frames.clone() }
+                if vm.traceErrors {
+                    if len(&frames) > 0 { vm.traceException(&(title.clone() + "\n" + frames.clone())) }
+                    else { vm.traceException(&title) }
+                }
+            } else if vm.traceErrors {
+                if len(&frames) > 0 { vm.traceException(&(vm.toStringLex(exc) + "\n" + frames.clone())) }
+                else { vm.traceException(&vm.toStringLex(exc)) }
+            }
+        } else if vm.traceErrors {
+            if len(&frames) > 0 { vm.traceException(&(vm.toStringLex(exc) + "\n" + frames.clone())) }
+            else { vm.traceException(&vm.toStringLex(exc)) }
+        }
+    } else {
+        if len(&frames) > 0 { vm.lastExcStack = frames.clone() }
+        if vm.traceErrors {
+            if len(&frames) > 0 { vm.traceException(&(vm.toStringLex(exc) + "\n" + frames.clone())) }
+            else { vm.traceException(&vm.toStringLex(exc)) }
+        }
+    }
+    vm.excFromThrow = false
+}
+
+pub fn (vm: mut &Vm) formatUncaught(topFn: int): str {
+    if !vm.hasException { return "Uncaught: undefined" }
+    vm.finalizeException(topFn)
+    let exc = vm.excVal
+    let msg = vm.toStringLex(exc)
+    var frames = ""
+    if js_val.isObj(exc) {
+        let off = js_val.asObjOff(exc)
+        let stV = vm.h.getOwnProp(off, vm.h.internSym("stack"))
+        if js_val.isStr(stV) {
+            let full = vm.toStringLex(stV)
+            let nl = strings.indexOfByte(&full, byte('\n'), 0)
+            if nl >= 0 && nl + 1 < len(&full) { frames = full[nl + 1..len(&full)].clone() }
+        }
+    }
+    if len(&frames) == 0 { frames = vm.lastExcStack.clone() }
+    if len(&frames) > 0 { return "Uncaught: " + msg + "\n" + frames }
+    return "Uncaught: " + msg
 }
 
 // ---------------------------------------------------------------- VM Construction & Built-ins
@@ -658,6 +865,11 @@ pub fn newVm(): Vm {
         inEvalDepth: 0,
         lazySources: [],
         activeFnId: -1,
+        dbgFrames: [],
+        lastExcStack: "",
+        excFromThrow: false,
+        traceErrors: os.envOr("LEXJS_TRACE_ERRORS", "") == "1",
+        lastTrace: "",
         deferMicrotasks: false,
         valTypeofUndef: valTypeofUndef,
         valTypeofBool: valTypeofBool,
@@ -4019,8 +4231,22 @@ fn (vm: mut &Vm) callNativeSlow(natId: u32, thisVal: js_val.JsVal, winBase: int,
         if argc >= 1 && liveMsg != js_val.JS_UNDEF {
             vm.h.setProp(errOff, vm.symMessage, liveMsg)
         }
+        let rmErr = vm.h.pushTempRoot(js_val.valObj(errOff))
+        let nmV = vm.getPropSlow(vm.h.tempRoots[rmErr], vm.h.internSym("name"))
+        let nm = if nmV == js_val.JS_UNDEF || nmV == js_val.JS_HOLE || js_val.isObj(nmV) { "Error" } else { vm.toStringLex(nmV) }
+        let msV = vm.getPropSlow(vm.h.tempRoots[rmErr], vm.symMessage)
+        let ms = if msV == js_val.JS_UNDEF || msV == js_val.JS_HOLE || js_val.isObj(msV) { "" } else { vm.toStringLex(msV) }
+        let title = if len(&ms) > 0 { nm.clone() + ": " + ms.clone() } else { nm.clone() }
+        let frames = vm.buildStackFrames(vm.activeFnId)
+        let full = if len(&frames) > 0 { title.clone() + "\n" + frames.clone() } else { title.clone() }
+        let stVal = vm.h.newStr(&full)
+        let rmSt = vm.h.pushTempRoot(stVal)
+        let liveOff = js_val.asObjOff(vm.h.tempRoots[rmErr])
+        vm.h.setProp(liveOff, vm.h.internSym("stack"), vm.h.tempRoots[rmSt])
+        let outErr = vm.h.tempRoots[rmErr]
+        vm.h.popTempRootsTo(rmErr)
         let _unused = isNew
-        return js_val.valObj(errOff)
+        return outErr
     }
     if natId == NAT_ERR_TO_STR {
         if !js_val.isObj(thisVal) { return vm.h.newStr("Error") }
@@ -7027,7 +7253,10 @@ fn (vm: mut &Vm) invokeVal(calleeVal: js_val.JsVal, winBase: int, argc: int, isN
         if shouldUseTier1InT0(vm, fnId) {
             vm.setLiveTop(winBase + arity + 8)
             let hook = vm.tier1Hook
+            vm.dbgPushFn(fnId)
             let r1 = hook(vm, fnId, winBase, argc, isNew)
+            if vm.hasException { vm.finalizeException(fnId) }
+            vm.dbgPopFn()
             vm.curNewTarget = prevNT
             return r1
         }
@@ -7047,6 +7276,7 @@ fn (vm: mut &Vm) invokeVal(calleeVal: js_val.JsVal, winBase: int, argc: int, isN
 // Unwind flat ExceptionRange side-table when OP_THROW fires
 fn (vm: mut &Vm) unwindException(frames: mut &[]T0Frame, fnId: mut &int, base: mut &int, ip: mut &int, acc: mut &js_val.JsVal): bool {
     if vm.quotaExceeded { return false }
+    vm.finalizeException(fnId)
     let exc = vm.excVal
     while true {
         let throwPc = u32(ip - 1)
@@ -7055,11 +7285,14 @@ fn (vm: mut &Vm) unwindException(frames: mut &[]T0Frame, fnId: mut &int, base: m
             let r = vm.functions[fnId].excTable[ei]
             if throwPc >= r.startBcPc && throwPc < r.endBcPc {
                 vm.hasException = false
+                vm.excFromThrow = false
+                vm.lastExcStack = ""
                 if r.catchReg != u16(0xFFFF) {
                     vm.stkSet(base + int(r.catchReg), exc)
                 }
                 acc = exc
                 ip = int(r.handlerBcPc)
+                vm.setLiveTop(base + int(vm.functions[fnId].frameSize) + 8)
                 return true
             }
             ei -= 1
@@ -7067,8 +7300,10 @@ fn (vm: mut &Vm) unwindException(frames: mut &[]T0Frame, fnId: mut &int, base: m
         if len(frames) == 0 { return false }
         let prev = pop(frames)
         fnId = prev.fnId
+        vm.dbgPopFn()
         base = prev.base
         ip = prev.ip
+        vm.setLiveTop(base + int(vm.functions[fnId].frameSize) + 8)
     }
     return false
 }
@@ -7922,8 +8157,23 @@ pub fn (vm: mut &Vm) runTier0(entryFnId: int, entryBase: int): js_val.JsVal {
     return vm.runTier0Hooked(entryFnId, entryBase, hook)
 }
 
-// Iterative Tier-0 Accumulator + Overlapping Register Window Interpreter (with Tier-0 -> Tier-1 mixed interop!)
+fn (vm: mut &Vm) callTier1Hook(onTier1: &fn(mut &Vm, int, int, int, bool): js_val.JsVal, targetFn: int, winBase: int, argc: int, isNew: bool): js_val.JsVal {
+    vm.dbgPushFn(targetFn)
+    let r = onTier1(vm, targetFn, winBase, argc, isNew)
+    if vm.hasException { vm.finalizeException(targetFn) }
+    vm.dbgPopFn()
+    return r
+}
+
 pub fn (vm: mut &Vm) runTier0Hooked(entryFnId: int, entryBase: int, onTier1: &fn(mut &Vm, int, int, int, bool): js_val.JsVal): js_val.JsVal {
+    vm.dbgPushFn(entryFnId)
+    let r = vm.runTier0HookedCore(entryFnId, entryBase, onTier1)
+    vm.dbgPopFn()
+    return r
+}
+
+// Iterative Tier-0 Accumulator + Overlapping Register Window Interpreter (with Tier-0 -> Tier-1 mixed interop!)
+fn (vm: mut &Vm) runTier0HookedCore(entryFnId: int, entryBase: int, onTier1: &fn(mut &Vm, int, int, int, bool): js_val.JsVal): js_val.JsVal {
     var frames: []T0Frame = withCapacity(64)
     var fnId = entryFnId
     vm.activeFnId = fnId
@@ -8062,6 +8312,7 @@ pub fn (vm: mut &Vm) runTier0Hooked(entryFnId: int, entryBase: int, onTier1: &fn
                         let prev = pop(mut &frames)
                         if prev.isCtor && !js_val.isObj(acc) { acc = vm.stkGet(prev.ctorObjSlot) }
                         fnId = prev.fnId; base = prev.base; ip = prev.ip
+                        vm.dbgPopFn()
                         vm.setLiveTop(base + int(vm.functions[fnId].frameSize) + 8)
                         continue
                     }
@@ -8092,6 +8343,7 @@ pub fn (vm: mut &Vm) runTier0Hooked(entryFnId: int, entryBase: int, onTier1: &fn
                             let prev = pop(mut &frames)
                             if prev.isCtor && !js_val.isObj(acc) { acc = vm.stkGet(prev.ctorObjSlot) }
                             fnId = prev.fnId; base = prev.base; ip = prev.ip
+                            vm.dbgPopFn()
                             vm.setLiveTop(base + int(vm.functions[fnId].frameSize) + 8)
                             continue
                         }
@@ -8125,6 +8377,7 @@ pub fn (vm: mut &Vm) runTier0Hooked(entryFnId: int, entryBase: int, onTier1: &fn
                             let prev = pop(mut &frames)
                             if prev.isCtor && !js_val.isObj(acc) { acc = vm.stkGet(prev.ctorObjSlot) }
                             fnId = prev.fnId; base = prev.base; ip = prev.ip
+                            vm.dbgPopFn()
                             vm.setLiveTop(base + int(vm.functions[fnId].frameSize) + 8)
                             continue
                         }
@@ -8253,6 +8506,7 @@ pub fn (vm: mut &Vm) runTier0Hooked(entryFnId: int, entryBase: int, onTier1: &fn
                         let prev = pop(mut &frames)
                         if prev.isCtor && !js_val.isObj(acc) { acc = vm.stkGet(prev.ctorObjSlot) }
                         fnId = prev.fnId; base = prev.base; ip = prev.ip
+                        vm.dbgPopFn()
                         vm.setLiveTop(base + int(vm.functions[fnId].frameSize) + 8)
                         continue
                     }
@@ -8269,6 +8523,7 @@ pub fn (vm: mut &Vm) runTier0Hooked(entryFnId: int, entryBase: int, onTier1: &fn
                 acc = vm.stkGet(prev.ctorObjSlot)
             }
             fnId = prev.fnId
+            vm.dbgPopFn()
             base = prev.base
             ip = prev.ip
             vm.setLiveTop(base + int(vm.functions[fnId].frameSize) + 8)
@@ -8305,7 +8560,7 @@ pub fn (vm: mut &Vm) runTier0Hooked(entryFnId: int, entryBase: int, onTier1: &fn
             vm.functions[targetFn].hotness += u32(1)
             if shouldUseTier1InT0(vm, targetFn) {
                 vm.setLiveTop(newBase + int(vm.functions[targetFn].arity) + 8)
-                acc = onTier1(vm, targetFn, newBase, int(vm.functions[targetFn].arity), false)
+                acc = vm.callTier1Hook(onTier1, targetFn, newBase, int(vm.functions[targetFn].arity), false)
                 vm.setLiveTop(base + int(vm.functions[fnId].frameSize) + 8)
                 if vm.hasException {
                     if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
@@ -8314,6 +8569,7 @@ pub fn (vm: mut &Vm) runTier0Hooked(entryFnId: int, entryBase: int, onTier1: &fn
             }
             append(mut &frames, T0Frame{fnId: fnId, base: base, ip: ip, isCtor: false, ctorObjSlot: 0})
             fnId = targetFn
+            vm.dbgPushFn(targetFn)
             base = newBase
             ip = 0
             vm.setLiveTop(base + int(vm.functions[fnId].frameSize) + 8)
@@ -8531,7 +8787,7 @@ pub fn (vm: mut &Vm) runTier0Hooked(entryFnId: int, entryBase: int, onTier1: &fn
             vm.functions[targetFn].hotness += u32(1)
             if shouldUseTier1InT0(vm, targetFn) {
                 vm.setLiveTop(newBase + arity + 8)
-                acc = onTier1(vm, targetFn, newBase, argc, false)
+                acc = vm.callTier1Hook(onTier1, targetFn, newBase, argc, false)
                 vm.setLiveTop(base + int(vm.functions[fnId].frameSize) + 8)
                 if vm.hasException {
                     if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
@@ -8540,6 +8796,7 @@ pub fn (vm: mut &Vm) runTier0Hooked(entryFnId: int, entryBase: int, onTier1: &fn
             }
             append(mut &frames, T0Frame{fnId: fnId, base: base, ip: ip, isCtor: false, ctorObjSlot: 0})
             fnId = targetFn
+            vm.dbgPushFn(targetFn)
             base = newBase
             ip = 0
             vm.setLiveTop(base + int(vm.functions[fnId].frameSize) + 8)
@@ -8593,7 +8850,7 @@ pub fn (vm: mut &Vm) runTier0Hooked(entryFnId: int, entryBase: int, onTier1: &fn
                     vm.functions[targetFn].hotness += u32(1)
                     if shouldUseTier1InT0(vm, targetFn) {
                         vm.setLiveTop(newBase + arity + 8)
-                        acc = onTier1(vm, targetFn, newBase, argc, isNew)
+                        acc = vm.callTier1Hook(onTier1, targetFn, newBase, argc, isNew)
                         vm.setLiveTop(base + int(vm.functions[fnId].frameSize) + 8)
                         if vm.hasException {
                             if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
@@ -8602,6 +8859,7 @@ pub fn (vm: mut &Vm) runTier0Hooked(entryFnId: int, entryBase: int, onTier1: &fn
                     }
                     append(mut &frames, T0Frame{fnId: fnId, base: base, ip: ip, isCtor: isNew, ctorObjSlot: newBase})
                     fnId = targetFn
+                    vm.dbgPushFn(targetFn)
                     base = newBase
                     ip = 0
                     vm.setLiveTop(base + int(vm.functions[fnId].frameSize) + 8)
@@ -8923,6 +9181,7 @@ pub fn (vm: mut &Vm) runTier0Hooked(entryFnId: int, entryBase: int, onTier1: &fn
         // ---- Exceptions ----
         if op == js_bc.OP_THROW {
             vm.hasException = true
+            vm.excFromThrow = true
             vm.excVal = acc
             if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) {
                 return js_val.JS_UNDEF
@@ -8970,6 +9229,7 @@ pub fn (vm: mut &Vm) eval(src: &str): Result[js_val.JsVal, str] {
         }
         Err(msg) { return Err(msg) }
     }
+    vm.tagFunctionsSource(prevFnCount, "<eval>")
     // Pin all new function prototypes so Major GC keeps them alive
     for i in prevFnCount..len(vm.functions) {
         if vm.functions[i].protoObjOff != u32(0) {
@@ -8987,10 +9247,12 @@ pub fn (vm: mut &Vm) eval(src: &str): Result[js_val.JsVal, str] {
     let subBase = if prevTop < 3 { 3 } else { prevTop + 6 }
     if subBase + int(vm.functions[int(entryFnId)].frameSize) + 256 >= VM_STACK_SLOTS {
         vm.raiseStackOverflow()
-        return Err("Uncaught: " + vm.toStringLex(vm.excVal))
+        return Err(vm.formatUncaught(vm.activeFnId))
     }
     vm.hasException = false
     vm.excVal = js_val.JS_UNDEF
+    vm.lastExcStack = ""
+    vm.excFromThrow = false
     // Root frame starts at subBase (>= 3) so r[-3..-1] are valid and re-entrant evals never clobber caller frames!
     vm.stkSet(subBase - 3, js_val.JS_UNDEF)
     vm.stkSet(subBase - 2, js_val.JS_UNDEF)
@@ -9001,7 +9263,7 @@ pub fn (vm: mut &Vm) eval(src: &str): Result[js_val.JsVal, str] {
     vm.setLiveTop(prevTop)
     if prevTop == 0 && !vm.hasException && !vm.deferMicrotasks { vm.drainMicrotasks() }
     if vm.hasException {
-        return Err("Uncaught: " + vm.toStringLex(vm.excVal))
+        return Err(vm.formatUncaught(vm.activeFnId))
     }
     return Ok(res)
 }
@@ -9723,7 +9985,7 @@ pub fn (vm: mut &Vm) callFn(fnVal: js_val.JsVal, thisVal: js_val.JsVal, args: &[
     let argc = len(args)
     if subBase + argc + 256 >= VM_STACK_SLOTS {
         vm.raiseStackOverflow()
-        return Err("Uncaught: " + vm.toStringLex(vm.excVal))
+        return Err(vm.formatUncaught(vm.activeFnId))
     }
     vm.hasException = false
     vm.excVal = js_val.JS_UNDEF
@@ -9737,7 +9999,7 @@ pub fn (vm: mut &Vm) callFn(fnVal: js_val.JsVal, thisVal: js_val.JsVal, args: &[
     let res = vm.invokeVal(fnVal, subBase, argc, false)
     vm.setLiveTop(prevLive)
     if vm.hasException {
-        return Err("Uncaught: " + vm.toStringLex(vm.excVal))
+        return Err(vm.formatUncaught(vm.activeFnId))
     }
     return Ok(res)
 }
@@ -9748,7 +10010,7 @@ pub fn (vm: mut &Vm) constructFn(ctorVal: js_val.JsVal, args: &[js_val.JsVal], n
     let argc = len(args)
     if subBase + argc + 256 >= VM_STACK_SLOTS {
         vm.raiseStackOverflow()
-        return Err("Uncaught: " + vm.toStringLex(vm.excVal))
+        return Err(vm.formatUncaught(vm.activeFnId))
     }
     vm.hasException = false
     vm.excVal = js_val.JS_UNDEF
@@ -9770,7 +10032,7 @@ pub fn (vm: mut &Vm) constructFn(ctorVal: js_val.JsVal, args: &[js_val.JsVal], n
     vm.curNewTarget = prevNT
     vm.setLiveTop(prevLive)
     if vm.hasException {
-        return Err("Uncaught: " + vm.toStringLex(vm.excVal))
+        return Err(vm.formatUncaught(vm.activeFnId))
     }
     return Ok(res)
 }
@@ -13136,6 +13398,7 @@ pub fn (vm: mut &Vm) evalModule(src: &str, url: &str): Result[js_val.JsVal, str]
     var errMsg = ""
     match js_compile.compileModule(src, mut &vm.h, mut &vm.ics, mut &vm.functions) {
         Ok(out) {
+            vm.tagFunctionsSource(prevFnCount, url)
             for i in prevFnCount..len(vm.functions) {
                 if vm.functions[i].protoObjOff != u32(0) {
                     append(mut &vm.h.extraRoots, js_val.valObj(vm.functions[i].protoObjOff))
@@ -13151,6 +13414,8 @@ pub fn (vm: mut &Vm) evalModule(src: &str, url: &str): Result[js_val.JsVal, str]
             let subBase = if prevTop < 3 { 3 } else { prevTop + 6 }
             vm.hasException = false
             vm.excVal = js_val.JS_UNDEF
+            vm.lastExcStack = ""
+            vm.excFromThrow = false
             vm.stkSet(subBase - 3, js_val.JS_UNDEF)
             vm.stkSet(subBase - 2, js_val.valInt(i32(0)))
             vm.stkSet(subBase - 1, js_val.JS_UNDEF)
@@ -13160,7 +13425,7 @@ pub fn (vm: mut &Vm) evalModule(src: &str, url: &str): Result[js_val.JsVal, str]
             vm.setLiveTop(prevTop)
             if !vm.hasException && !vm.deferMicrotasks { vm.drainMicrotasks() }
             if vm.hasException {
-                errMsg = "Uncaught: " + vm.toStringLex(vm.excVal)
+                errMsg = vm.formatUncaught(vm.activeFnId)
                 vm.hasException = false
                 vm.excVal = js_val.JS_UNDEF
             }

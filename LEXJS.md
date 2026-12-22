@@ -189,6 +189,17 @@ mkdir -p lexjs/out
 ./lexjs/out/lexjs-cli --t2-trace path/to/script.js    # inspect Tier-2 loop & AVX2 vectorization stats
 ```
 
+### Diagnostics
+
+- VM-generated errors (`TypeError`, `RangeError`, `SyntaxError`, …) are real `Error` objects with `name`, `message` and `stack`.
+- Function headers record their source URL and 1-based line/column, so `Error.stack` (for `new Error(...)`, VM errors and stack overflows) and uncaught error messages report frames such as:
+  ```
+  at innerDiag (https://app.example.test/static/app.js:12:3)
+  at outerDiag (https://app.example.test/static/app.js:17:3)
+  ```
+- Classic web scripts use the current `<script src>` URL (CAS-cached bytecode keeps line/column and is tagged with the evaluating script URL); ES modules use their module URL; standalone `eval` uses `<eval>`.
+- Set `LEXJS_TRACE_ERRORS=1` to print a stack trace to stderr when an exception is **caught** by page code (otherwise swallowed errors only appear as the page reports them). Embedders can also set `vm.traceErrors = true`; the last trace is kept in `vm.lastTrace`.
+
 ### Run the verification & GC stress suites
 
 ```sh
