@@ -65,3 +65,14 @@ kept the initial scalar word probe and used AVX2 for long match extension.
 Level-3 encode improved 13% on JSON and 93% on short-offset repeats; the
 other inputs were within 3%. All 25 differential output frames were identical
 between the two builds.
+
+## Encoder probe scheduling
+
+Starting the current position's hash lookups before the independent repeat-offset
+probe kept match selection and table update order unchanged. In nine pinned runs
+per build at each of two code layouts (default and `LXL_PADB=32`), mixed-input
+encoding improved about 2–4% at levels 1 and 3, and skewed-binary encoding
+improved about 2–3%. Source and JSON results were layout-sensitive; the other
+corpora were roughly flat. Speculatively hashing or loading the next position
+did not show a repeatable gain and was not retained. All 25 differential output
+frames from the retained reorder matched the baseline byte for byte.
