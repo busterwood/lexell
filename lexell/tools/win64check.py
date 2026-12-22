@@ -79,7 +79,11 @@ def run_test(path, compiler, runner):
         return rel, 'skip (exit 77: a service is missing)'
     want = ''.join(l + '\n' for l in d['expect'])
     if out != want:
-        return rel, 'stdout differs\n  want: %r\n  got:  %r\n  stderr: %s' % (want, out, err.strip()[:300])
+        # from the first line that differs: a long output's start says nothing, and is cut off
+        w, g = want.split('\n'), out.split('\n')
+        n = next((i for i, (a, b) in enumerate(zip(w, g)) if a != b), min(len(w), len(g)))
+        return rel, 'stdout differs at line %d\n  want: %s\n  got:  %s\n  stderr: %s' % (
+            n + 1, repr('\n'.join(w[n:n + 3]))[:200], repr('\n'.join(g[n:n + 3]))[:200], err.strip()[:120])
     if r.returncode != d['exit']:
         return rel, 'exit code %d, want %d (stderr: %s)' % (r.returncode, d['exit'], err.strip()[:300])
     werr = ''.join(l + '\n' for l in d['stderr'])
