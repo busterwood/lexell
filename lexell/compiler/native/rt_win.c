@@ -2716,22 +2716,6 @@ char* getenv(const char* name) {
 }
 /* open: only the failure path is faithful (any real file is opened and its handle closed at once);
    the descriptor number of a success is -7 so that it never aliases 0, 1 or 2. */
-int open(const char* path, int flags, ...) {
-    uint16_t* wp = utf8_to_w(path, (int)strlen(path));
-    if (!wp) { rt_errno = 22; return -1; }
-    void* h = CreateFileW(wp, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                          0, OPEN_EXISTING, FILE_ATTR_NORMAL, 0);
-    win_hfree(wp);
-    if (h == INVALID_HANDLE) {
-        uint32_t e = GetLastError();
-        rt_errno = (e == 2 || e == 3) ? 2 : (int)e;
-        return -1;
-    }
-    CloseHandle(h);
-    (void)flags;
-    return -7;
-}
-
 /* ---- sorting */
 
 void qsort_r(void* base, size_t n, size_t size, int (*cmp)(const void*, const void*, void*), void* ud) {
@@ -3224,8 +3208,9 @@ static void rt_timer_del(rt_task* t) {
 /* The wait: expire the timers due, and sleep until the next one when nothing is runnable. */
 /* The sockets section's wait: 1 when a parked task was woken, its timeout in ns (-1: none). */
 static int rt_sock_poll(int64_t wait_ns);
-/* Whether any task is parked on a socket. */
+/* Whether any task is parked on a socket, or watches one. */
 static int rt_sock_busy(void);
+static void rt_cancel(rt_task* t);
 
 static void rt_poll(bool block, const char* w) {
     for (;;) {
@@ -3325,9 +3310,21 @@ static void rt_blk_start(void) {
     for (; k < n; k++) if (!CreateThread(0, 0, rt_blk_worker, 0, 0, 0)) break;
     rt_blk_n = k > 0 ? k : -1;
 }
+/* task.onCancelCall: while its task waits for a blocking call, the call registered for it runs
+   once on the program's thread when the task is cancelled or its deadline passes */
+typedef struct rt_cc rt_cc;
+struct rt_cc { rt_task* t; void (*fn)(void*); void* arg; rt_cc* next; };
+static rt_cc* rt_ccs;
+static rt_cc* rt_cc_of(rt_task* t) {
+    for (rt_cc* c = rt_ccs; c; c = c->next)
+        if (c->t == t) return c;
+    return 0;
+}
+/* a call that a deadline must be able to stop has to leave the program's thread free */
+static bool rt_cc_timed(void) { return rt_ccs && rt_cur->deadline != RT_NEVER && rt_cc_of(rt_cur); }
 void rt_blocking(rt_dfn fn, void* a, const char* w) {
     rt_nopark(w);
-    if (!rt_rq_head && !rt_nheap && !rt_sock_busy()) { fn(a); return; }
+    if (!rt_rq_head && !rt_nheap && !rt_sock_busy() && !rt_cc_timed()) { fn(a); return; }
     if (!rt_blk_n) rt_blk_start();
     if (rt_blk_n < 0) { fn(a); return; }
     rt_blkjob j;
@@ -3338,7 +3335,11 @@ void rt_blocking(rt_dfn fn, void* a, const char* w) {
     rt_blkq_tail = &j;
     rt_blk_unlock();
     ReleaseSemaphore(rt_blk_sem, 1, 0);
-    while (!__atomic_load_n(&j.done, __ATOMIC_ACQUIRE)) rt_park_until(false, rt_after(1), w);
+    rt_cc* c = rt_cc_of(rt_cur);
+    while (!__atomic_load_n(&j.done, __ATOMIC_ACQUIRE)) {
+        if (c && (rt_cur->cancelled || rt_expired())) { c->fn(c->arg); c = 0; }
+        rt_park_until(c != 0, rt_after(1), w);
+    }
     rt_errno = j.err;
 }
 static void rt_cancel(rt_task* t) {
@@ -3601,8 +3602,19 @@ void lxllib_worker_exit(int64_t code) { rt_quit((int)code); }
 int64_t lxllib_worker_marks(int64_t n) { (void)n; return 0; }
 void lxllib_worker_marks_free(void) {}
 int64_t lxllib_worker_mark(int64_t i, int64_t v) { (void)v; return i; }
-void* lxllib_task_cancel_call(void* fn, void* arg) { (void)fn; (void)arg; return 0; }
-void lxllib_task_cancel_call_end(void* h) { (void)h; }
+void* lxllib_task_cancel_call(void* fn, void* arg) {
+    rt_cc* c = rt_alloc(sizeof *c);
+    c->t = rt_cur;
+    c->fn = (void (*)(void*))fn;
+    c->arg = arg;
+    c->next = rt_ccs;
+    rt_ccs = c;
+    return c;
+}
+void lxllib_task_cancel_call_end(void* h) {
+    for (rt_cc** p = &rt_ccs; *p; p = &(*p)->next)
+        if (*p == h) { *p = ((rt_cc*)h)->next; rt_free(h); return; }
+}
 
 /* two more of libc that lib/ and the tests declare */
 size_t strnlen(const char* s, size_t n) {
@@ -3659,8 +3671,13 @@ DLLIMP int WINAPI GetConsoleScreenBufferInfo(void* h, void* info);
 #define RT_MAXFD 32768
 #define RT_FD_FILE 1
 #define RT_FD_DIR 2
-typedef struct { void* h; int kind; void* extra; void* rdt; void* wrt; } rt_fdobj;
+/* halves: of a split socket. hupmode: what hangup() watches for (1: the end of the peer's stream,
+   2: a reset); gone: the same bits for what has been seen. All three fit beside kind, so the table
+   (in every program's image) is no larger for them. */
+typedef struct { void* h; int kind; uint8_t halves, hupmode, gone; void* extra; void* rdt; void* wrt; } rt_fdobj;
 static rt_fdobj rt_fds[RT_MAXFD];
+static void** rt_hups;                           /* the task hangup() armed, by descriptor: made when first used */
+#define RT_HUP(i) (rt_hups ? rt_hups[i] : 0)
 static int rt_fd_high = 3;                       /* one past the last descriptor handed out */
 static volatile int rt_fd_lk;
 static inline void rt_fd_lock(void) {
@@ -3673,6 +3690,8 @@ static int rt_fd_new(void* h, int kind) {
     for (int i = 3; i < rt_fd_high; i++) {
         if (!rt_fds[i].h) {
             rt_fds[i].h = h; rt_fds[i].kind = kind; rt_fds[i].extra = 0; rt_fds[i].rdt = rt_fds[i].wrt = 0;
+            rt_fds[i].halves = rt_fds[i].hupmode = rt_fds[i].gone = 0;
+            if (rt_hups) rt_hups[i] = 0;
             rt_fd_unlock();
             return i;
         }
@@ -3680,6 +3699,8 @@ static int rt_fd_new(void* h, int kind) {
     if (rt_fd_high >= RT_MAXFD) { rt_fd_unlock(); return -1; }
     int fd = rt_fd_high++;
     rt_fds[fd].h = h; rt_fds[fd].kind = kind; rt_fds[fd].extra = 0; rt_fds[fd].rdt = rt_fds[fd].wrt = 0;
+    rt_fds[fd].halves = rt_fds[fd].hupmode = rt_fds[fd].gone = 0;
+    if (rt_hups) rt_hups[fd] = 0;
     rt_fd_unlock();
     return fd;
 }
@@ -3727,6 +3748,31 @@ int64_t lxl_open(const char* path, int64_t how) {
     if (how == 2) SetFilePointerEx(h, 0, 0, 2);            /* append: at the end */
     return fd;
 }
+#define TRUNCATE_EXISTING      5
+#define FILE_FLAG_WRITETHROUGH 0x80000000u
+#define FILE_WRITE_ATTR        0x00000100u
+/* POSIX open for programs that declare it (Linux flag values): the access mode, O_CREAT, O_EXCL,
+   O_TRUNC, O_APPEND and O_DSYNC; a directory is not opened */
+int open(const char* path, int flags, ...) {
+    uint16_t* wp = utf8_to_w(path, (int)strlen(path));
+    if (!wp) { rt_errno = 22; return -1; }
+    int mode = flags & 3;
+    uint32_t acc = mode == 0 ? GENERIC_READ : mode == 1 ? GENERIC_WRITE : GENERIC_READ | GENERIC_WRITE;
+    if (flags & 0x400) acc = (acc & ~GENERIC_WRITE) | FILE_APPEND_DATA | (mode ? FILE_WRITE_ATTR : 0);
+    uint32_t disp = OPEN_EXISTING;
+    if ((flags & 0x40) && (flags & 0x80)) disp = CREATE_NEW;
+    else if ((flags & 0x40) && (flags & 0x200)) disp = CREATE_ALWAYS;
+    else if (flags & 0x40) disp = OPEN_ALWAYS;
+    else if (flags & 0x200) disp = TRUNCATE_EXISTING;
+    uint32_t attr = FILE_ATTR_NORMAL | ((flags & 0x1000) ? FILE_FLAG_WRITETHROUGH : 0);
+    void* h = CreateFileW(wp, acc, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0, disp, attr, 0);
+    win_hfree(wp);
+    if (h == INVALID_HANDLE) { rt_errno = rt_errno_of(GetLastError()); return -1; }
+    int fd = rt_fd_new(h, RT_FD_FILE);
+    if (fd < 0) { CloseHandle(h); rt_errno = 24; return -1; }
+    return fd;
+}
+
 static void* rt_fdh(int64_t fd) {   /* a pipe and a socket are handles as any other: ReadFile reads
                                        a pipe, and a socket is read by net's own recv */
     if (fd >= 0 && fd < RT_MAXFD && rt_fds[fd].h &&
@@ -3947,15 +3993,20 @@ int64_t pread(int fd, void* b, int64_t n, int64_t off) {
     void* h = rt_fdh(fd);
     if (!h) { rt_errno = 9; return -9; }
     uint32_t got = 0;
-    uint64_t ov[2] = {(uint64_t)off, 0};
-    if (!ReadFile(h, b, (uint32_t)n, &got, ov)) { rt_errno = rt_errno_of(GetLastError()); return -(int64_t)rt_errno; }
+    uint64_t ov[4] = {0, 0, (uint64_t)off, 0};   /* OVERLAPPED: the offset is its third word */
+    if (!ReadFile(h, b, (uint32_t)n, &got, ov)) {
+        uint32_t e = GetLastError();
+        if (e == 38) return 0;                             /* ERROR_HANDLE_EOF: past the end */
+        rt_errno = rt_errno_of(e);
+        return -(int64_t)rt_errno;
+    }
     return (int64_t)got;
 }
 int64_t pwrite(int fd, const void* b, int64_t n, int64_t off) {
     void* h = rt_fdh(fd);
     if (!h) { rt_errno = 9; return -9; }
     uint32_t w = 0;
-    uint64_t ov[2] = {(uint64_t)off, 0};
+    uint64_t ov[4] = {0, 0, (uint64_t)off, 0};   /* OVERLAPPED: the offset is its third word */
     if (!WriteFile(h, b, (uint32_t)n, &w, ov)) { rt_errno = rt_errno_of(GetLastError()); return -(int64_t)rt_errno; }
     return (int64_t)w;
 }
@@ -3972,6 +4023,7 @@ int posix_fallocate(int fd, int64_t off, int64_t n) {
     if (!SetFilePointerEx(h, off + n, 0, 0) || !SetEndOfFile(h)) { rt_errno = rt_errno_of(GetLastError()); return rt_errno; }
     return 0;
 }
+DLLIMP int WINAPI GetFileInformationByHandle(void* h, void* info);
 /* stat (follow != 0) or the entry itself: out[0..11] are size, mode, mtime, mtime_ns, nlink, uid,
    gid, ino, dev, atime, ctime, blocks (lxl_stat_field's order); 0 or -errno */
 int64_t lxllib_stat_into(const char* path, int64_t follow, int64_t* out) {
@@ -4010,8 +4062,25 @@ int64_t lxllib_stat_into(const char* path, int64_t follow, int64_t* out) {
     out[2] = ms; out[3] = mns;
     out[4] = 1;
     out[5] = 0; out[6] = 0;
-    out[7] = (int64_t)((uintptr_t)out & 0xffffff);          /* no inode numbers on Windows */
+    out[7] = 0;
     out[8] = 0;
+    /* the volume and the file's index on it, which is what dev and ino are: fs.walk tells a
+       directory it has been in by them */
+    uint16_t* wi = rt_wpath(path);
+    if (wi) {
+        void* h = CreateFileW(wi, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0, OPEN_EXISTING,
+                              FILE_FLAG_BACKUP_SEMANTICS | (follow ? 0 : FILE_FLAG_OPEN_REPARSE_POINT), 0);
+        win_hfree(wi);
+        if (h != INVALID_HANDLE) {
+            uint32_t fi[13];                                /* BY_HANDLE_FILE_INFORMATION */
+            if (GetFileInformationByHandle(h, fi)) {
+                out[4] = fi[10];
+                out[7] = (int64_t)(((uint64_t)fi[11] << 32) | fi[12]);
+                out[8] = fi[7];
+            }
+            CloseHandle(h);
+        }
+    }
     out[9] = as;
     out[10] = cs;
     out[11] = (int64_t)((size + 511) / 512);
@@ -4059,6 +4128,24 @@ int64_t lxllib_readlink_into(const char* path, void* buf, int64_t n) {
 }
 int64_t lxllib_readlink(const char* path) { (void)path; return -22; }
 char* lxllib_readlink_text(void) { static char e[1]; return e; }
+/* whether a link at `link` to `target` must be a directory's: a relative target is relative to the
+   link's directory. A target that is not there yet gets a file's link. */
+static int rt_link_to_dir(const char* target, const char* link) {
+    size_t tn = strlen(target), dn = strlen(link);
+    int absolute = target[0] == '/' || target[0] == '\\' || (target[0] && target[1] == ':');
+    while (dn > 0 && link[dn - 1] != '/' && link[dn - 1] != '\\') dn--;
+    if (absolute) dn = 0;
+    char* full = win_halloc(dn + tn + 1);
+    if (!full) return 0;
+    memcpy(full, link, dn);
+    memcpy(full + dn, target, tn + 1);
+    uint16_t* w = rt_wpath(full);
+    win_hfree(full);
+    if (!w) return 0;
+    uint32_t attr = GetFileAttributesW(w);
+    win_hfree(w);
+    return attr != 0xFFFFFFFFu && (attr & 0x10) != 0;
+}
 /* op: 0 mkdir a (mode), 1 rmdir a, 2 unlink a, 3 rename a to b, 4 symlink, 5 chmod */
 int64_t lxllib_path_op(int64_t op, const char* a, const char* b, int64_t mode) {
     (void)mode;
@@ -4067,7 +4154,11 @@ int64_t lxllib_path_op(int64_t op, const char* a, const char* b, int64_t mode) {
     int64_t r = 0;
     if (op == 0) { if (!CreateDirectoryW(wa, 0)) r = -(int64_t)rt_errno_of(GetLastError()); }
     else if (op == 1) { if (!RemoveDirectoryW(wa)) r = -(int64_t)rt_errno_of(GetLastError()); }
-    else if (op == 2) { if (!DeleteFileW(wa)) r = -(int64_t)rt_errno_of(GetLastError()); }
+    else if (op == 2) {                                     /* unlink: a directory's link goes as a directory */
+        uint32_t attr = GetFileAttributesW(wa);
+        int dirLink = attr != 0xFFFFFFFFu && (attr & 0x410) == 0x410;
+        if (!(dirLink ? RemoveDirectoryW(wa) : DeleteFileW(wa))) r = -(int64_t)rt_errno_of(GetLastError());
+    }
     else if (op == 3) {
         uint16_t* wb = rt_wpath(b);
         if (!wb) r = -22;
@@ -4078,7 +4169,7 @@ int64_t lxllib_path_op(int64_t op, const char* a, const char* b, int64_t mode) {
         else {
             /* 0x2: SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE, without which only an
                administrator may make one; a directory's link takes SYMBOLIC_LINK_FLAG_DIRECTORY */
-            if (!CreateSymbolicLinkW(wb, wa, 0x2u) && !CreateSymbolicLinkW(wb, wa, 0x3u))
+            if (!CreateSymbolicLinkW(wb, wa, rt_link_to_dir(a, b) ? 0x3u : 0x2u))
                 r = -(int64_t)rt_errno_of(GetLastError());
             win_hfree(wb);
         }
@@ -4133,7 +4224,9 @@ int64_t lxllib_dir_read(int64_t fdn, void* buf, int64_t n) {
         *(uint64_t*)(out + at) = (uint64_t)(uintptr_t)d;               /* ino: the search's data */
         *(int64_t*)(out + at + 8) = 0;
         *(uint16_t*)(out + at + 16) = (uint16_t)reclen;
-        out[at + 18] = (char)((attr & 0x10) ? 4 : (attr & 0x400) ? 10 : 8);
+        /* a symbolic link is one even when it is a directory's (the reparse tag is in dwReserved0) */
+        int lnk = (attr & 0x400) && *(uint32_t*)(d + 36) == IO_REPARSE_TAG_SYMLINK;
+        out[at + 18] = (char)(lnk ? 10 : (attr & 0x10) ? 4 : (attr & 0x400) ? 10 : 8);
         memcpy(out + at + 19, nm, (size_t)len);
         out[at + 19 + len] = 0;
         win_hfree(nm);
@@ -4157,10 +4250,8 @@ int64_t lxllib_term_cols(int64_t fd) {
     return cols > left ? cols - left + 1 : 0;
 }
 int64_t lxllib_file_op(int64_t op, int64_t fd, void* buf, int64_t n, int64_t off, void* w) {
-    (void)w;
-    if (op == 0) return pread((int)fd, buf, n, off);
-    if (op == 1) return pwrite((int)fd, buf, n, off);
-    return -22;
+    (void)op; (void)fd; (void)buf; (void)n; (void)off; (void)w;
+    return -1099511627776LL;        /* lib/fs.lxl's NORING: no ring here, make the call */
 }
 
 /* the clock of lib/std (clock.monotonic and clock.realtime, nanoseconds) */
@@ -4274,9 +4365,19 @@ typedef struct { uint32_t count; SOCKET fds[256]; } rt_fdset;
 typedef struct { int32_t sec, usec; } rt_timeval;
 #define RT_FDSET_MAX 256
 
+/* what a look at the socket says, without taking anything from it: 1 the peer's stream ended,
+   2 reset or failed, 0 neither; 4 when data waits, behind which an end cannot be seen */
+static int rt_sock_peek(SOCKET s) {
+    char c;
+    int r = recv(s, &c, 1, 0x2);                             /* MSG_PEEK */
+    if (r > 0) return 4;
+    if (r == 0) return 1;
+    int e = WSAGetLastError();
+    return e == 10035 ? 0 : 2;
+}
 static int rt_sock_busy(void) {
     for (int i = 0; i < rt_fd_high; i++)
-        if (rt_fds[i].h && rt_fds[i].kind == RT_FD_SOCK && (rt_fds[i].rdt || rt_fds[i].wrt)) return 1;
+        if (rt_fds[i].h && rt_fds[i].kind == RT_FD_SOCK && (rt_fds[i].rdt || rt_fds[i].wrt || RT_HUP(i))) return 1;
     return 0;
 }
 static int64_t rt_sock_wait(int64_t fd, int dir, int64_t at, bool cancellable, const char* w) {
@@ -4299,18 +4400,33 @@ static int rt_sock_poll(int64_t wait_ns) {
     memset(&rd, 0, sizeof rd);
     memset(&wr, 0, sizeof wr);
     memset(&ex, 0, sizeof ex);
-    int n = 0;
+    int n = 0, hung = 0, blind = 0;
     for (int i = 0; i < rt_fd_high; i++) {
         if (!rt_fds[i].h || rt_fds[i].kind != RT_FD_SOCK) continue;
-        int want = 0;
-        if (rt_fds[i].rdt && rd.count < RT_FDSET_MAX) { rd.fds[rd.count++] = (SOCKET)rt_fds[i].h; want = 1; }
+        int want = 0, watch = 0;
+        if (RT_HUP(i)) {                                     /* armed by hangup() */
+            int seen = rt_sock_peek((SOCKET)rt_fds[i].h);
+            rt_fds[i].gone |= (uint8_t)(seen & 3);
+            if (seen & rt_fds[i].hupmode) {
+                rt_task* t = rt_hups[i];
+                rt_hups[i] = 0;
+                rt_cancel(t);
+                hung = 1;
+            } else if (seen == 0) watch = 1;                /* quiet: select says when it is not */
+            else blind++;
+        }
+        if ((rt_fds[i].rdt || watch) && rd.count < RT_FDSET_MAX) { rd.fds[rd.count++] = (SOCKET)rt_fds[i].h; want = 1; }
         if (rt_fds[i].wrt && wr.count < RT_FDSET_MAX) { wr.fds[wr.count++] = (SOCKET)rt_fds[i].h; want = 1; }
         /* a socket whose connect failed is reported here by Wine, and by Windows too when the
            failure is other than a refusal */
         if (want && ex.count < RT_FDSET_MAX) ex.fds[ex.count++] = (SOCKET)rt_fds[i].h;
         if (want) n++;
     }
-    if (n == 0) return 0;
+    if (hung) return 1;
+    if (n == 0) {                                            /* only sockets nothing can be seen on */
+        if (blind) Sleep(wait_ns >= 0 && wait_ns < 10000000 ? (uint32_t)(wait_ns / 1000000) : 10);
+        return 0;
+    }
     rt_timeval tv;
     int64_t us = wait_ns < 0 ? -1 : (wait_ns + 999) / 1000;
     if (us > 1000000) us = 1000000;                      /* at most a second a call: timers stay fresh */
@@ -4438,21 +4554,16 @@ int64_t lxllib_net_read(int64_t fd, void* b, int64_t n) {
         }
         return (int64_t)got;
     }
+    /* as on Linux, neither of these waits: the callers in lib/net.lxl take EAGAIN and wait with
+       their own limit, and readNow and writeNow must not wait at all */
     SOCKET s = rt_net_h(fd);
     if (!s) return -9;
-    for (;;) {
-        int r = recv(s, b, (int)(n > 0x40000000 ? 0x40000000 : n), 0);
-        if (r != WSA_SOCKET_ERROR) return r;
-        int e = WSAGetLastError();
-        if (e == 10035) {                                  /* would block: the task waits */
-            int64_t p = rt_sock_wait(fd, 0, rt_cur->deadline, true, "runtime");
-            if (p == 3) return -110;                       /* ETIMEDOUT */
-            if (p == 1) return -4;                         /* EINTR: the task was cancelled */
-            continue;
-        }
-        rt_errno = rt_wsa(e);
-        return -(int64_t)rt_errno;
-    }
+    int r = recv(s, b, (int)(n > 0x40000000 ? 0x40000000 : n), 0);
+    if (r != WSA_SOCKET_ERROR) return r;
+    int e = WSAGetLastError();
+    if (e == 10035) return -11;                            /* would block */
+    rt_errno = rt_wsa(e);
+    return -(int64_t)rt_errno;
 }
 int64_t lxllib_net_write(int64_t fd, const void* b, int64_t n) {
     SOCKET s = rt_net_h(fd);
@@ -4462,12 +4573,7 @@ int64_t lxllib_net_write(int64_t fd, const void* b, int64_t n) {
         int r = rt_wsa_send(s, (const char*)b + off, (int)(n - off > 0x40000000 ? 0x40000000 : n - off), 0);
         if (r == WSA_SOCKET_ERROR) {
             int e = WSAGetLastError();
-            if (e == 10035) {                            /* full: park until writable */
-                int64_t p = rt_sock_wait(fd, 1, rt_cur->deadline, true, "runtime");
-                if (p == 3) return -110;
-                if (p == 1) return -4;
-                continue;
-            }
+            if (e == 10035) return off > 0 ? off : -11;  /* full */
             rt_errno = rt_wsa(e);
             return -(int64_t)rt_errno;
         }
@@ -4620,9 +4726,36 @@ int64_t lxllib_net_recv(int64_t fd, void* b, int64_t n, const char* w, int64_t* 
         return -(int64_t)rt_wsa(e);
     }
 }
-int64_t lxllib_net_split(int64_t fd) { (void)fd; return 0; }
-void lxllib_net_release(int64_t fd) { (void)fd; }
-int64_t lxllib_net_hangup(int64_t fd, int64_t mode) { (void)fd; (void)mode; return 0; }
+/* Conn.split's two halves share the socket: it closes when both have let go */
+int64_t lxllib_net_split(int64_t fd) {
+    if (fd >= 0 && fd < RT_MAXFD && rt_fds[fd].h) rt_fds[fd].halves = 2;
+    return 0;
+}
+void lxllib_net_release(int64_t fd) {
+    if (fd >= 0 && fd < RT_MAXFD && rt_fds[fd].halves > 1) { rt_fds[fd].halves--; return; }
+    lxllib_net_close(fd);
+}
+/* net.hangup: cancels the running task when the peer goes; the poller looks while tasks wait.
+   mode 0 disarms, 4 asks what has been seen. An end of stream seen before arming does not count. */
+int64_t lxllib_net_hangup(int64_t fd, int64_t mode) {
+    if (!rt_net_h(fd)) return 0;
+    rt_fdobj* o = &rt_fds[fd];
+    if (mode & 4) return o->gone;
+    if (rt_hups) rt_hups[fd] = 0;
+    o->hupmode = 0;
+    if (mode == 0) return 0;
+    if (!rt_hups) {
+        rt_hups = (void**)win_halloc(RT_MAXFD * sizeof *rt_hups);
+        if (!rt_hups) return 0;
+        memset(rt_hups, 0, RT_MAXFD * sizeof *rt_hups);
+    }
+    o->gone |= (uint8_t)rt_sock_peek((SOCKET)o->h);
+    if (o->gone & 1) mode &= ~(int64_t)1;
+    if (o->gone & (uint8_t)(mode & 2)) { rt_cancel(rt_cur); return 1; }
+    rt_hups[fd] = rt_cur;
+    o->hupmode = (uint8_t)mode;
+    return 0;
+}
 int64_t lxllib_net_connect_unix(const uint8_t* p, int64_t n, int64_t* pending) {
     (void)p; (void)n;
     *pending = 0;

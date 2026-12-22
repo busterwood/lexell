@@ -75,6 +75,8 @@ def run_test(path, compiler, runner):
     # Wine's own lines ("wine: created the configuration directory ...") are not the program's
     err = ''.join(l for l in r.stderr.replace('\r\n', '\n').splitlines(True)
                   if not l.startswith('wine: ') and not l.startswith('wineboot: '))
+    if r.returncode == 77 and d['exit'] != 77:        # as tests/run.py: the service is not there
+        return rel, 'skip (exit 77: a service is missing)'
     want = ''.join(l + '\n' for l in d['expect'])
     if out != want:
         return rel, 'stdout differs\n  want: %r\n  got:  %r\n  stderr: %s' % (want, out, err.strip()[:300])
