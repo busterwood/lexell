@@ -118,7 +118,7 @@ flowchart LR
     vm -->|"RegExp"| rejit["Native x86-64 RegExp JIT<br/>(js_regex_jit.lxl — AVX2 scan)"]
     t2 -->|"strict W^X RW→RX"| arena["Hot / Cold x86-64 Arena<br/>(scalar + 8-way AVX2 PICs)"]
     jit --> arena
-    vm --- cage["4 GB Pointer Cage & Generational GC<br/>(Adaptive Semi-Space Nursery + Bitmap Old Gen)"]
+    vm --- cage["4 GB Pointer Cage & Generational GC<br/>(Adaptive Semi-Space Nursery + Bitmap Old Gen + Cached String Hashes)"]
     arena --- cage
 
     classDef cSlate fill:#334155,stroke:#1e293b,color:#ffffff
