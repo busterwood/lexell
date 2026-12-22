@@ -193,6 +193,7 @@ type FnBuild = record {
     srcCol: int
     lastJmpTarget: int
     lastCmpPc: int
+    jmpTgts: FastMap[int, int]
 }
 
 type Compiler = record {
@@ -1026,7 +1027,7 @@ fn (c: mut &Compiler) pushFn(name: &str, nameSym: u32, arity: int, isScript: boo
         constMap: newFastMap(), ics: [], excTable: [], switchTables: [], locals: [],
         scopeDepth: 0, nextReg: firstLocalReg, localFloor: firstLocalReg, maxReg: firstLocalReg, maxCallWindow: firstLocalReg,
         envReg: -1, reservedEnvReg: resEnv, envSlots: 0, argsReg: -1, restReg: -1, restStart: 0, usesUpvals: false, needsOwnEnv: false, hasDirectEval: false, hasCalls: false, hasLoops: false, hasThrows: false,
-        hasWide: false, thisPropCount: 0, loops: [], loopEnvs: [], finFrames: [], withRegs: [], withConstMap: newFastMap(), hoistedLocals: [], hoistedUndefRegs: [], srcLine: 0, srcCol: 0, lastJmpTarget: -1, lastCmpPc: -1
+        hasWide: false, thisPropCount: 0, loops: [], loopEnvs: [], finFrames: [], withRegs: [], withConstMap: newFastMap(), hoistedLocals: [], hoistedUndefRegs: [], srcLine: 0, srcCol: 0, lastJmpTarget: -1, lastCmpPc: -1, jmpTgts: newFastMap()
     })
     c.curFn = len(c.fns) - 1
     return id
@@ -1068,6 +1069,71 @@ fn opReadsRegA(op: byte): bool {
            op == js_bc.OP_JMP_EQ_R || op == js_bc.OP_JMP_NE_R ||
            op == js_bc.OP_LD_PROP_ADD || op == js_bc.OP_DEF_GETTER || op == js_bc.OP_DEF_SETTER ||
            op == js_bc.OP_SWITCH_TABLE
+}
+
+// Only overflowing branches need an out-of-line target during emission. When
+// a function can exceed sBx, reserve prefixes for every branch so expanding one
+// cannot overflow another. Run after capture lowering and before adding the prologue.
+fn normalizeRelJumps(f: mut &FnBuild) {
+    let oldLen = len(f.code)
+    if oldLen < 32768 { return }
+    var oldToNew = array(oldLen + 1, 0)
+    var size = 0
+    for pc in 0..oldLen {
+        oldToNew[pc] = size
+        let op = js_bc.opOf(f.code[pc])
+        if op == js_bc.OP_WIDE { continue }
+        let wide = pc > 0 && js_bc.opOf(f.code[pc - 1]) == js_bc.OP_WIDE
+        if wide || isRelJmpOp(op) || op == js_bc.OP_INC_LT_LOOP { size += 1 }
+        size += 1
+    }
+    oldToNew[oldLen] = size
+    var code: []u32 = withCapacity(size)
+    for pc in 0..oldLen {
+        let w = f.code[pc]
+        let op = js_bc.opOf(w)
+        if op == js_bc.OP_WIDE { continue }
+        let wide = pc > 0 && js_bc.opOf(f.code[pc - 1]) == js_bc.OP_WIDE
+        let prefix = if wide { f.code[pc - 1] } else { u32(0) }
+        if isRelJmpOp(op) {
+            var tgt = pc + 1 + js_bc.immSBx(w)
+            match f.jmpTgts.find(&pc) { Some(t) { tgt = t } None {} }
+            let delta = oldToNew[tgt] - (len(code) + 2)
+            append(mut &code, js_bc.packABx(js_bc.OP_WIDE, byte(js_bc.regA(prefix)), js_bc.jumpHi16(delta)))
+            append(mut &code, js_bc.packAsBx(op, byte(js_bc.regA(w)), i32(delta)))
+        } else if op == js_bc.OP_INC_LT_LOOP {
+            // The peephole only fuses bodies up to 250 words; doubling fits C:16.
+            let tgt = pc - ((js_bc.regC(prefix) << 8) | js_bc.regC(w))
+            let dist = len(code) + 1 - oldToNew[tgt]
+            append(mut &code, js_bc.packABC(js_bc.OP_WIDE, byte(js_bc.regA(prefix)), byte(js_bc.regB(prefix)), byte(dist >> 8)))
+            append(mut &code, js_bc.packABC(op, byte(js_bc.regA(w)), byte(js_bc.regB(w)), byte(dist & 255)))
+        } else {
+            if wide { append(mut &code, prefix) }
+            append(mut &code, w)
+        }
+    }
+    remapTables(f, &oldToNew)
+    f.code = code
+    f.hasWide = true
+}
+
+fn remapTables(f: mut &FnBuild, oldToNew: &[]int) {
+    for ei in 0..len(f.excTable) {
+        let rs = int(f.excTable[ei].startBcPc)
+        let re = int(f.excTable[ei].endBcPc)
+        let rh = int(f.excTable[ei].handlerBcPc)
+        f.excTable[ei].startBcPc = u32(oldToNew[rs])
+        f.excTable[ei].endBcPc = u32(oldToNew[re])
+        f.excTable[ei].handlerBcPc = u32(oldToNew[rh])
+    }
+    for si in 0..len(f.switchTables) {
+        let dp = int(f.switchTables[si].defaultPc)
+        f.switchTables[si].defaultPc = i32(oldToNew[dp])
+        for tk in 0..len(f.switchTables[si].targets) {
+            let tp = int(f.switchTables[si].targets[tk])
+            f.switchTables[si].targets[tk] = i32(oldToNew[tp])
+        }
+    }
 }
 
 fn (c: mut &Compiler) popFn(h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena): u32 {
@@ -1353,7 +1419,8 @@ fn (c: mut &Compiler) popFn(h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena): 
                         if op == js_bc.OP_EVAL && b == 255 {
                             let _p = pushWideABC(mut &newCode, js_bc.OP_EVAL, a, f.envReg, 0)
                         } else if isRelJmpOp(op) {
-                            let oldTgt = pc + 1 + js_bc.immSBx(w)
+                            var oldTgt = pc + 1 + js_bc.immSBx(w)
+                            match f.jmpTgts.find(&pc) { Some(t) { oldTgt = t } None {} }
                             if hadWide { append(mut &newCode, f.code[pc - 1]) }
                             let newJmpPc = len(newCode)
                             append(mut &newCode, w)
@@ -1367,23 +1434,17 @@ fn (c: mut &Compiler) popFn(h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena): 
                     pc += 1
                 }
                 oldToNew[oldLen] = len(newCode)
+                f.jmpTgts = newFastMap()
                 for ji in 0..len(jmpNewPcs) {
                     let npc = jmpNewPcs[ji]
-                    let ntgt = oldToNew[jmpOldTgts[ji]]
+                    let ot = jmpOldTgts[ji]
+                    let ntgt = oldToNew[ot]
+                    let delta = ntgt - (npc + 1)
                     let orig = newCode[npc]
-                    newCode[npc] = js_bc.packAsBx(js_bc.opOf(orig), byte(js_bc.regA(orig)), i32(ntgt - (npc + 1)))
+                    if delta < -32768 || delta > 32767 { f.jmpTgts.put(npc, ntgt) }
+                    newCode[npc] = js_bc.packAsBx(js_bc.opOf(orig), byte(js_bc.regA(orig)), i32(delta))
                 }
-                for ei in 0..len(f.excTable) {
-                    f.excTable[ei].startBcPc = u32(oldToNew[int(f.excTable[ei].startBcPc)])
-                    f.excTable[ei].endBcPc = u32(oldToNew[int(f.excTable[ei].endBcPc)])
-                    f.excTable[ei].handlerBcPc = u32(oldToNew[int(f.excTable[ei].handlerBcPc)])
-                }
-                for si in 0..len(f.switchTables) {
-                    f.switchTables[si].defaultPc = i32(oldToNew[int(f.switchTables[si].defaultPc)])
-                    for tk in 0..len(f.switchTables[si].targets) {
-                        f.switchTables[si].targets[tk] = i32(oldToNew[int(f.switchTables[si].targets[tk])])
-                    }
-                }
+                remapTables(mut &f, &oldToNew)
                 f.code = newCode
             }
             if allocOwnEnv {
@@ -1444,6 +1505,7 @@ fn (c: mut &Compiler) popFn(h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena): 
                 let _st = pushWideABC(mut &pro, js_bc.OP_STAR, hl.reg, 0, 0)
             }
         }
+        normalizeRelJumps(mut &f)
         let shift = len(pro)
         for pc in 0..len(f.code) { append(mut &pro, f.code[pc]) }
         f.code = pro
@@ -1458,6 +1520,8 @@ fn (c: mut &Compiler) popFn(h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena): 
                 f.switchTables[si].targets[tk] += i32(shift)
             }
         }
+    } else {
+        normalizeRelJumps(mut &f)
     }
 
     let icCount = len(f.ics)
@@ -1545,7 +1609,9 @@ fn (c: mut &Compiler) emitAsBx(op: byte, a: int, sbx: int): int {
         c.fns[c.curFn].hasWide = true
         let _w = c.emit(js_bc.packABC(js_bc.OP_WIDE, byte((a >> 8) & 0xFF), byte(0), byte(0)))
     }
-    return c.emit(js_bc.packAsBx(op, byte(a & 0xFF), i32(sbx)))
+    let pc = c.emit(js_bc.packAsBx(op, byte(a & 0xFF), i32(sbx)))
+    if sbx < -32768 || sbx > 32767 { c.fns[c.curFn].jmpTgts.put(pc, pc + 1 + sbx) }
+    return pc
 }
 
 fn (c: mut &Compiler) patchJmp(jmpPc: int, tgtPc: int) {
@@ -1553,6 +1619,7 @@ fn (c: mut &Compiler) patchJmp(jmpPc: int, tgtPc: int) {
     if tgtPc > c.fns[fi].lastJmpTarget { c.fns[fi].lastJmpTarget = tgtPc }
     let orig = c.fns[fi].code[jmpPc]
     let delta = tgtPc - (jmpPc + 1)
+    if delta < -32768 || delta > 32767 { c.fns[fi].jmpTgts.put(jmpPc, tgtPc) }
     c.fns[fi].code[jmpPc] = js_bc.packAsBx(js_bc.opOf(orig), byte(js_bc.regA(orig)), i32(delta))
 }
 
@@ -2685,15 +2752,17 @@ fn (c: mut &Compiler) prescanFunctionBody(): PrescanRes {
             if canBeDecl && c.tok.kind == TK_IDENT {
                 let _r = c.declareLocalAtSpan(c.tok.start, c.tok.length, 0)
             }
-            // Skip parameter list `(...)` tracking paren depth (handles destructuring params `{a, b}`!)
-            var pDepth = 0
-            while c.tok.kind != TK_EOF {
-                if c.tok.kind == TK_LPAREN { pDepth += 1 }
-                else if c.tok.kind == TK_RPAREN {
-                    if pDepth > 0 { pDepth -= 1 }
-                    if pDepth == 0 { c.nextTok(); break }
-                } else if pDepth == 0 && c.tok.kind == TK_LBRACE { break }
+            // Template defaults need nextTemplatePart after each interpolation;
+            // otherwise the scanner can swallow later sibling declarations.
+            if c.tok.kind == TK_IDENT { c.nextTok() }
+            if c.tok.kind == TK_LPAREN {
                 c.nextTok()
+                while c.tok.kind != TK_EOF && !c.hasErr {
+                    c.skipParamExpr()
+                    if c.tok.kind != TK_COMMA { break }
+                    c.nextTok()
+                }
+                if c.tok.kind == TK_RPAREN { c.nextTok() }
             }
             if c.tok.kind == TK_LBRACE {
                 let sr = skipNestedFnBody(&c.src, c.pos, c.line, hasEval)
@@ -6449,7 +6518,7 @@ pub fn compileEval(src: &str, callerEnvNames: &[]str, h: mut &js_cage.Heap, icAr
             scopeDepth: 0, nextReg: 1, localFloor: 1, maxReg: 1, maxCallWindow: 1,
             envReg: 0, reservedEnvReg: 0, envSlots: len(callerEnvNames), argsReg: -1, restReg: -1, restStart: 0, usesUpvals: false, needsOwnEnv: false, hasDirectEval: false,
             hasCalls: false, hasLoops: false, hasThrows: false, hasWide: false,
-            thisPropCount: 0, loops: [], loopEnvs: [], finFrames: [], withRegs: [], withConstMap: newFastMap(), hoistedLocals: [], hoistedUndefRegs: [], srcLine: 0, srcCol: 0, lastJmpTarget: -1, lastCmpPc: -1
+            thisPropCount: 0, loops: [], loopEnvs: [], finFrames: [], withRegs: [], withConstMap: newFastMap(), hoistedLocals: [], hoistedUndefRegs: [], srcLine: 0, srcCol: 0, lastJmpTarget: -1, lastCmpPc: -1, jmpTgts: newFastMap()
         })
         c.curFn = 0
     }
@@ -6917,7 +6986,7 @@ pub fn compileEvalLazy(src: &str, lazySrcIdx: int, callerEnvNames: &[]str, h: mu
             scopeDepth: 0, nextReg: 1, localFloor: 1, maxReg: 1, maxCallWindow: 1,
             envReg: 0, reservedEnvReg: 0, envSlots: len(callerEnvNames), argsReg: -1, restReg: -1, restStart: 0, usesUpvals: false, needsOwnEnv: false, hasDirectEval: false,
             hasCalls: false, hasLoops: false, hasThrows: false, hasWide: false,
-            thisPropCount: 0, loops: [], loopEnvs: [], finFrames: [], withRegs: [], withConstMap: newFastMap(), hoistedLocals: [], hoistedUndefRegs: [], srcLine: 0, srcCol: 0, lastJmpTarget: -1, lastCmpPc: -1
+            thisPropCount: 0, loops: [], loopEnvs: [], finFrames: [], withRegs: [], withConstMap: newFastMap(), hoistedLocals: [], hoistedUndefRegs: [], srcLine: 0, srcCol: 0, lastJmpTarget: -1, lastCmpPc: -1, jmpTgts: newFastMap()
         })
         c.curFn = 0
     }
