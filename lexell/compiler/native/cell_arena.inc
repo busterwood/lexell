@@ -13,13 +13,23 @@
        kind:8 | gen:24 | index:32
 
    with an arena kind: RT_ARENA_KIND_BUF (ArenaBuf, 1), RT_ARENA_KIND_STR
-   (ArenaStr, 3) or RT_ARENA_KIND_ARR (ArenaArray, 4); RT_XFER_KIND (2) is
-   separate in cell_xfer.inc. The generation is bumped whenever a slot is
-   allocated, so a stale handle never names its reused slot. owner is a Cell
-   id, RT_ARENA_TRANSIT while the handle is in a message, or RT_ARENA_NONE on
-   a free slot. Every operation validates the generation, index, state, kind
-   and owner before touching a slot; data() and len() require the calling Cell
-   to be the owner (a transit handle or another Cell's handle returns 0).
+   (ArenaStr, 3), RT_ARENA_KIND_ARR (ArenaArray, 4) or RT_ARENA_KIND_FROZEN
+   (FrozenBuf, 5); RT_XFER_KIND (2) is separate in cell_xfer.inc. The
+   generation is bumped whenever a slot is allocated, so a stale handle never
+   names its reused slot. Every operation validates the generation, index,
+   state, kind and the caller's right before touching a slot.
+
+   The first three kinds are unique: owner is a Cell id, RT_ARENA_TRANSIT
+   while the handle is in a message, or RT_ARENA_NONE on a free slot, and
+   data(), len() and the views require the caller to be the owner.
+
+   A frozen buffer (design/cells-arena.md) has no owner (RT_ARENA_SHARED).
+   lxllib_arena_freeze turns a unique ArenaBuf into one: the mapping becomes
+   PROT_READ and the handle changes kind. It is freed when its holds reach
+   zero; rt_arena_holds counts them per Cell, with one more column for holds
+   inside messages. len() and the views require the caller to hold it; data()
+   returns 0, so nothing writes through it.
+
    Zero-length buffers get one anonymous page so the owner's data() and views
    still return a non-NULL pointer, and oversized or negative sizes fail before
    mapping. Mapping, slot claim, clearing and unmapping each happen inside one
@@ -28,6 +38,8 @@
        int64_t lxllib_arena_alloc(int64_t n);
        int64_t lxllib_arena_alloc_kind(int64_t n, int64_t kind);
        void    lxllib_arena_drop(int64_t h);
+       int64_t lxllib_arena_freeze(int64_t h);
+       int64_t lxllib_arena_share(int64_t h);
        void*   lxllib_arena_data(int64_t h);
        int64_t lxllib_arena_len(int64_t h);
        lxl_slice lxllib_arena_view(int64_t h, int64_t elem);
@@ -40,8 +52,9 @@
        static int64_t rt_arena_live_count(void);
 
    The *_locked helpers expect rt_ring_lock() to be held by the caller.
-   lxllib_arena_drop frees only a slot owned by the calling Cell; reclaim frees
-   every slot owned by a Cell id (and skips the slot scan when nothing is live);
+   lxllib_arena_drop frees only a slot owned by the calling Cell, or releases
+   one of its holds on a frozen one; reclaim does the same for every slot and
+   hold of a Cell id (and skips the slot scan when nothing is live);
    publish/adopt move ownership through RT_ARENA_TRANSIT; discard releases a
    transit slot with no receiver. Each release clears the slot and unmaps
    exactly its mapping, and rt_arena_live_count() is a lock-free atomic load
@@ -50,7 +63,7 @@
    bytes); its view has len slot_len - 1 and the view marker cap 1, so
    rt_str_dup copies it instead of sharing the arena slot. ArenaArray stores
    count * elem bytes (at most 1 GiB) and its view has len slot_len / elem. All
-   three kinds share the same 4096-slot table and 1 GiB per-allocation cap. */
+   kinds share the same 4096-slot table and 1 GiB per-allocation cap. */
 
 #ifndef RT_CELL_ARENA_INC
 #define RT_CELL_ARENA_INC
@@ -61,9 +74,12 @@
 #define RT_ARENA_KIND_BUF 1u            /* kind byte of an ArenaBuf handle */
 #define RT_ARENA_KIND_STR 3u            /* kind byte of an ArenaStr handle */
 #define RT_ARENA_KIND_ARR 4u            /* kind byte of an ArenaArray handle */
+#define RT_ARENA_KIND_FROZEN 5u         /* kind byte of a FrozenBuf handle */
 #define RT_ARENA_GEN_MASK 0xffffffu
 #define RT_ARENA_TRANSIT RT_RING_TRANSIT
 #define RT_ARENA_NONE RT_RING_NONE
+#define RT_ARENA_SHARED 0xfffffffdu     /* owner of a frozen slot */
+#define RT_ARENA_IN_TRANSIT RT_RING_MAX_CELLS   /* the holds column of messages */
 
 enum {
     RT_ARENA_FREE = 0,
@@ -73,13 +89,18 @@ enum {
 typedef struct rt_arena_slot {
     void* p;                /* mapping base, 0 when free */
     uint64_t len;           /* requested length in bytes */
+    size_t maplen;          /* bytes mapped: more than len needs when a cached block was reused */
     uint32_t gen;           /* 24-bit generation, never 0 for a live slot */
-    uint32_t owner;         /* Cell id, RT_ARENA_TRANSIT, or RT_ARENA_NONE */
-    uint32_t kind;          /* RT_ARENA_KIND_BUF, RT_ARENA_KIND_STR or RT_ARENA_KIND_ARR */
+    uint32_t owner;         /* Cell id, RT_ARENA_TRANSIT, RT_ARENA_SHARED or RT_ARENA_NONE */
+    uint32_t kind;          /* RT_ARENA_KIND_* */
     uint32_t state;         /* RT_ARENA_FREE or RT_ARENA_LIVE */
+    uint32_t holds;         /* holds on a frozen slot, 0 otherwise */
 } rt_arena_slot;
 
 static rt_arena_slot rt_arena_slots[RT_ARENA_MAX];
+/* A frozen slot's holds by Cell id, then those in messages: per Cell so that a
+   faulted one, which runs no drops, can be reclaimed. All zero otherwise. */
+static uint32_t rt_arena_holds[RT_ARENA_MAX][RT_RING_MAX_CELLS + 1u];
 static uint32_t rt_arena_cursor;        /* next index to probe under the lock */
 static int64_t rt_arena_live;           /* live slots, atomic load on the check path */
 
@@ -94,7 +115,7 @@ static rt_arena_cached rt_arena_cache[RT_ARENA_CACHE_ENTRIES];
 static uint32_t rt_arena_cache_count;
 static size_t rt_arena_cache_bytes;
 
-static void* rt_arena_take_cached_locked(size_t need) {
+static void* rt_arena_take_cached_locked(size_t need, size_t* n_out) {
     int best = -1;
     for (uint32_t i = 0; i < rt_arena_cache_count; i++) {
         if (rt_arena_cache[i].n < need) continue;
@@ -108,6 +129,7 @@ static void* rt_arena_take_cached_locked(size_t need) {
     rt_arena_cache[rt_arena_cache_count].p = 0;
     rt_arena_cache[rt_arena_cache_count].n = 0;
     rt_arena_cache_bytes -= n;
+    *n_out = n;
     return p;
 }
 
@@ -136,7 +158,8 @@ static inline uint32_t rt_arena_next_gen(uint32_t g) {
 }
 
 static inline int rt_arena_kind_ok(uint32_t kind) {
-    return kind == RT_ARENA_KIND_BUF || kind == RT_ARENA_KIND_STR || kind == RT_ARENA_KIND_ARR;
+    return kind == RT_ARENA_KIND_BUF || kind == RT_ARENA_KIND_STR || kind == RT_ARENA_KIND_ARR ||
+           kind == RT_ARENA_KIND_FROZEN;
 }
 
 static inline uint64_t rt_arena_handle(uint32_t kind, uint32_t idx, uint32_t gen) {
@@ -155,7 +178,7 @@ static inline rt_arena_slot* rt_arena_slot_locked(uint64_t h) {
     rt_arena_slot* s = &rt_arena_slots[idx];
     if (s->state != RT_ARENA_LIVE || s->gen != gen || s->kind != kind || !s->p) return 0;
     uint32_t ow = s->owner;
-    if (ow != RT_ARENA_TRANSIT && ow >= RT_RING_MAX_CELLS) return 0;
+    if (ow != RT_ARENA_TRANSIT && ow != RT_ARENA_SHARED && ow >= RT_RING_MAX_CELLS) return 0;
     return s;
 }
 
@@ -176,9 +199,10 @@ static inline uint32_t rt_arena_find_free_locked(void) {
 /* Clear a live slot and account for it; caller holds rt_ring_lock(). */
 static inline void rt_arena_clear_locked(rt_arena_slot* s, void** p_out, size_t* n_out) {
     *p_out = s->p;
-    *n_out = rt_arena_map_len(s->len);
+    *n_out = s->maplen;
     s->p = 0;
     s->len = 0;
+    s->maplen = 0;
     s->kind = 0;
     s->owner = RT_ARENA_NONE;
     s->state = RT_ARENA_FREE;
@@ -187,18 +211,19 @@ static inline void rt_arena_clear_locked(rt_arena_slot* s, void** p_out, size_t*
 
 /* Map a fresh slot of kind and length want bytes; caller holds rt_ring_lock(). */
 static int64_t rt_arena_alloc_locked(unsigned owner, uint64_t want, uint32_t kind, void** p_out) {
-    if (!rt_arena_kind_ok(kind)) return 0;
+    if (!rt_arena_kind_ok(kind) || kind == RT_ARENA_KIND_FROZEN) return 0;
     size_t maplen = rt_arena_map_len(want);
     if (!maplen) return 0;
     uint32_t idx = rt_arena_find_free_locked();
     if (idx >= RT_ARENA_MAX) return 0;
-    void* p = rt_arena_take_cached_locked(maplen);
+    void* p = rt_arena_take_cached_locked(maplen, &maplen);
     if (!p) p = rt_ring_mmap(maplen);
     if (!p) return 0;
     rt_arena_slot* s = &rt_arena_slots[idx];
     uint32_t gen = rt_arena_next_gen(s->gen);
     s->p = p;
     s->len = want;
+    s->maplen = maplen;
     s->gen = gen;
     s->owner = (uint32_t)owner;
     s->kind = kind;
@@ -206,6 +231,53 @@ static int64_t rt_arena_alloc_locked(unsigned owner, uint64_t want, uint32_t kin
     __atomic_add_fetch(&rt_arena_live, 1, __ATOMIC_ACQ_REL);
     if (p_out) *p_out = p;
     return (int64_t)rt_arena_handle(kind, idx, gen);
+}
+
+static inline int rt_arena_protect(void* p, size_t n, int prot) {
+    return sys6(10, (i64)p, (i64)n, prot, 0, 0, 0) == 0;   /* mprotect */
+}
+
+static inline uint32_t* rt_arena_holds_of(const rt_arena_slot* s) {
+    return rt_arena_holds[s - rt_arena_slots];
+}
+
+/* Whether Cell id may read the slot: it owns it, or holds it when frozen. */
+static inline int rt_arena_readable(const rt_arena_slot* s, unsigned id) {
+    if (s->kind == RT_ARENA_KIND_FROZEN) return rt_arena_holds_of(s)[id] != 0;
+    return s->owner == id;
+}
+
+/* Free a live slot. A frozen mapping is made writable again first, so the
+   reuse cache never hands out a protected block. */
+static void rt_arena_free_slot_locked(rt_arena_slot* s) {
+    int frozen = s->kind == RT_ARENA_KIND_FROZEN;
+    void* p = 0;
+    size_t n = 0;
+    rt_arena_clear_locked(s, &p, &n);
+    if (frozen && !rt_arena_protect(p, n, 3)) {
+        rt_ring_munmap(p, n);
+        return;
+    }
+    rt_arena_release_locked(p, n);
+}
+
+/* Release n holds of column col of a frozen slot; the last hold frees it. */
+static void rt_arena_unhold_locked(rt_arena_slot* s, unsigned col, uint32_t n) {
+    uint32_t* h = rt_arena_holds_of(s);
+    if (n > h[col]) n = h[col];
+    if (!n) return;
+    h[col] -= n;
+    s->holds -= n;
+    if (!s->holds) rt_arena_free_slot_locked(s);
+}
+
+/* Move one hold between columns (a send or a receive): 0 when from has none. */
+static inline int rt_arena_move_hold_locked(rt_arena_slot* s, unsigned from, unsigned to) {
+    uint32_t* h = rt_arena_holds_of(s);
+    if (!h[from]) return 0;
+    h[from]--;
+    h[to]++;
+    return 1;
 }
 
 /* ---- ABI ---- */
@@ -247,13 +319,51 @@ void lxllib_arena_drop(int64_t h) {
        the mapping is unreachable (leaked) or a stale slot could be reused. */
     rt_ring_lock();
     rt_arena_slot* s = rt_arena_slot_locked((uint64_t)h);
-    if (s && s->owner == owner) {
-        void* p = 0;
-        size_t maplen = 0;
-        rt_arena_clear_locked(s, &p, &maplen);
-        rt_arena_release_locked(p, maplen);
+    if (s && s->kind == RT_ARENA_KIND_FROZEN) rt_arena_unhold_locked(s, owner, 1);
+    else if (s && s->owner == owner) rt_arena_free_slot_locked(s);
+    rt_ring_unlock();
+}
+
+/* Turn the caller's ArenaBuf into a frozen buffer it holds once: the new
+   handle, or 0 when h is not the caller's ArenaBuf or cannot be protected
+   (the ArenaBuf is then unchanged). */
+int64_t lxllib_arena_freeze(int64_t h) {
+    if (h <= 0) return 0;
+    rt_cell* self = RTC()->self;
+    if (!self) return 0;
+    unsigned owner = self->id;
+    if (owner >= RT_RING_MAX_CELLS) return 0;
+    int64_t out = 0;
+    rt_ring_lock();
+    rt_arena_slot* s = rt_arena_slot_locked((uint64_t)h);
+    if (s && s->kind == RT_ARENA_KIND_BUF && s->owner == owner && rt_arena_protect(s->p, s->maplen, 1)) {
+        s->kind = RT_ARENA_KIND_FROZEN;
+        s->owner = RT_ARENA_SHARED;
+        s->holds = 1;
+        rt_arena_holds_of(s)[owner] = 1;
+        out = (int64_t)rt_arena_handle(RT_ARENA_KIND_FROZEN, (uint32_t)h, s->gen);
     }
     rt_ring_unlock();
+    return out;
+}
+
+/* One more hold on a frozen buffer the caller already holds: h, or 0. */
+int64_t lxllib_arena_share(int64_t h) {
+    if (h <= 0) return 0;
+    rt_cell* self = RTC()->self;
+    if (!self) return 0;
+    unsigned owner = self->id;
+    if (owner >= RT_RING_MAX_CELLS) return 0;
+    int64_t out = 0;
+    rt_ring_lock();
+    rt_arena_slot* s = rt_arena_slot_locked((uint64_t)h);
+    if (s && s->kind == RT_ARENA_KIND_FROZEN && rt_arena_holds_of(s)[owner] && s->holds != 0xffffffffu) {
+        rt_arena_holds_of(s)[owner]++;
+        s->holds++;
+        out = h;
+    }
+    rt_ring_unlock();
+    return out;
 }
 
 /* Data and length are only valid for the owning Cell (not another Cell and not
@@ -279,14 +389,14 @@ int64_t lxllib_arena_len(int64_t h) {
     if (owner >= RT_RING_MAX_CELLS) return 0;
     rt_ring_lock();
     rt_arena_slot* s = rt_arena_slot_locked((uint64_t)h);
-    int64_t n = (s && s->owner == owner) ? (int64_t)s->len : 0;
+    int64_t n = (s && rt_arena_readable(s, owner)) ? (int64_t)s->len : 0;
     rt_ring_unlock();
     return n;
 }
 
-/* Zero-copy view of an ArenaBuf (elem 1) or ArenaArray (elem element bytes):
-   the owner Cell sees {p, len / elem}, or {0, 0} for an invalid, stale,
-   wrong-owner or transit handle. A zero-length buffer still returns its
+/* Zero-copy view of an ArenaBuf, FrozenBuf or ArenaArray as elem-byte items:
+   the owner Cell (a holder, when frozen) sees {p, len / elem}, or {0, 0} for an
+   invalid, stale, wrong-owner or transit handle. A zero-length buffer still returns its
    non-NULL page pointer with len 0. */
 lxl_slice lxllib_arena_view(int64_t h, int64_t elem) {
     lxl_slice out = {0, 0};
@@ -297,8 +407,7 @@ lxl_slice lxllib_arena_view(int64_t h, int64_t elem) {
     if (owner >= RT_RING_MAX_CELLS) return out;
     rt_ring_lock();
     rt_arena_slot* s = rt_arena_slot_locked((uint64_t)h);
-    if (s && (s->owner == owner || (s->owner != RT_ARENA_TRANSIT && s->owner < RT_RING_MAX_CELLS)) &&
-            (s->kind == RT_ARENA_KIND_BUF || s->kind == RT_ARENA_KIND_ARR) &&
+    if (s && rt_arena_readable(s, owner) && s->kind != RT_ARENA_KIND_STR &&
             ((uint64_t)s->len % (uint64_t)elem) == 0) {
         out.data = s->p;
         out.len = (int64_t)(s->len / (uint64_t)elem);
@@ -322,8 +431,7 @@ lxl_str lxllib_arena_str_view(int64_t h) {
     if (owner >= RT_RING_MAX_CELLS) return out;
     rt_ring_lock();
     rt_arena_slot* s = rt_arena_slot_locked((uint64_t)h);
-    if (s && (s->owner == owner || (s->owner != RT_ARENA_TRANSIT && s->owner < RT_RING_MAX_CELLS)) &&
-            (s->kind == RT_ARENA_KIND_STR || s->kind == RT_ARENA_KIND_BUF) &&
+    if (s && rt_arena_readable(s, owner) && s->kind != RT_ARENA_KIND_ARR &&
             (s->kind != RT_ARENA_KIND_STR || s->len >= 1)) {
         out.p = (char*)s->p;
         out.len = (uint32_t)(s->kind == RT_ARENA_KIND_STR ? s->len - 1 : s->len);
@@ -360,6 +468,7 @@ static int rt_arena_publish_locked(uint64_t h, unsigned from) __attribute__((unu
 static int rt_arena_publish_locked(uint64_t h, unsigned from) {
     if (from >= RT_RING_MAX_CELLS) return 0;
     rt_arena_slot* s = rt_arena_slot_locked(h);
+    if (s && s->kind == RT_ARENA_KIND_FROZEN) return rt_arena_move_hold_locked(s, from, RT_ARENA_IN_TRANSIT);
     if (!s || s->owner != from) return 0;
     s->owner = RT_ARENA_TRANSIT;
     return 1;
@@ -370,6 +479,7 @@ static int rt_arena_adopt_locked(uint64_t h, unsigned to) __attribute__((unused)
 static int rt_arena_adopt_locked(uint64_t h, unsigned to) {
     if (to >= RT_RING_MAX_CELLS) return 0;
     rt_arena_slot* s = rt_arena_slot_locked(h);
+    if (s && s->kind == RT_ARENA_KIND_FROZEN) return rt_arena_move_hold_locked(s, RT_ARENA_IN_TRANSIT, to);
     if (!s || s->owner != RT_ARENA_TRANSIT) return 0;
     s->owner = (uint32_t)to;
     return 1;
@@ -379,11 +489,9 @@ static int rt_arena_adopt_locked(uint64_t h, unsigned to) {
 static void rt_arena_discard_locked(uint64_t h) __attribute__((unused));
 static void rt_arena_discard_locked(uint64_t h) {
     rt_arena_slot* s = rt_arena_slot_locked(h);
+    if (s && s->kind == RT_ARENA_KIND_FROZEN) { rt_arena_unhold_locked(s, RT_ARENA_IN_TRANSIT, 1); return; }
     if (!s || s->owner != RT_ARENA_TRANSIT) return;
-    void* p = 0;
-    size_t maplen = 0;
-    rt_arena_clear_locked(s, &p, &maplen);
-    rt_arena_release_locked(p, maplen);
+    rt_arena_free_slot_locked(s);
 }
 
 /* Free every slot owned by Cell id (normal end or fault reclaim). */
@@ -393,11 +501,9 @@ static void rt_arena_reclaim_locked(unsigned id) {
     if (__atomic_load_n(&rt_arena_live, __ATOMIC_ACQUIRE) == 0) return;
     for (uint32_t i = 0; i < RT_ARENA_MAX; i++) {
         rt_arena_slot* s = &rt_arena_slots[i];
-        if (s->state != RT_ARENA_LIVE || s->owner != (uint32_t)id) continue;
-        void* p = 0;
-        size_t maplen = 0;
-        rt_arena_clear_locked(s, &p, &maplen);
-        rt_arena_release_locked(p, maplen);
+        if (s->state != RT_ARENA_LIVE) continue;
+        if (s->kind == RT_ARENA_KIND_FROZEN) rt_arena_unhold_locked(s, id, rt_arena_holds[i][id]);
+        else if (s->owner == (uint32_t)id) rt_arena_free_slot_locked(s);
     }
 }
 

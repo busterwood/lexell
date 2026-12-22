@@ -397,14 +397,12 @@ sees the same bytes. The borrow views freeze the handle while they live, and a
 dropped or released handle is not usable. Allocation failure, a full 4096-slot
 arena table or an oversize block is `Err(CellError.NoMemory)`; negative sizes
 panic. In this prototype there is no slab cache (freed mappings are reused
-from a bounded cache): an owned handle has one owner at a time, but
-`b.share(): ArenaRef` gives a plain copyable read-only reference that other
-Cells may view while the owner keeps the buffer alive. There is no
-clone/broadcast API for ownership. If several workers need the same immutable
-bytes, share an `ArenaRef` or give each a disjoint block (as LexDB does by
-splitting a leaf slab by span). Passing an arena handle as a channel payload, as the `I`/`O` of a `Ports`
-pair, or as the `U` of a `Tx` endpoint transfers ownership; a failed send
-returns the handle.
+from a bounded cache). A writable handle has one owner at a time. For bytes
+several Cells read, `b.freeze()` turns an `ArenaBuf` into a `cell.FrozenBuf`:
+read-only, shared through counted handles (`share()`), and freed with the last
+one. Passing an arena handle as a channel payload, as the `I`/`O` of a `Ports`
+pair, or as the `U` of a `Tx` endpoint transfers it (for a `FrozenBuf`, its one
+hold); a failed send returns the handle.
 
 Because the arena is key 0, it is deliberately accessible to every Cell. Its
 isolation comes from ownership and the type system, not from protection keys;
@@ -488,8 +486,7 @@ must hold against hostile code. The worker subset is experimental: native
 Linux x86-64 only (`--c`, `--emit-c`, `--emit-c-json`, `--emit-obj`, `--kernel`,
 `--wasm` and `--target win64` refuse a Cell program); workers are currently
 epoll-only; it has 32 Cell slots, up to 15 keys, at most 1024 rings, 4096 live
-arena slots and 4096 live transit blobs; it has read-only `ArenaRef` sharing
-but no broadcast channel, `select`, `Rx` endpoints in messages, or cross-Cell
+arena slots and 4096 live transit blobs; it shares only frozen buffers, has no broadcast channel, `select`, `Rx` endpoints in messages, or cross-Cell
 durability. Some prototype limits are detailed in [cells.md](cells.md); the
 benchmark comparisons and protection-key machine facts are in
 [design/cells.md](../../design/cells.md).
