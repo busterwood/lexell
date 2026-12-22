@@ -18,3 +18,22 @@ For A/B runs, compile `diff_bench.lxl` with `--native -O` against each
 version of the library, then pass `--exe /path/to/baseline --exe /path/to/tuned`.
 The runner alternates the executables and verifies each result against the
 same fixtures. Compare medians across runs.
+
+## One-shot optimization results
+
+Median MB/s over seven interleaved, CPU-pinned runs on a Ryzen 7 8745HS.
+All builds used native `-O`. The C column is main's Lexell wrapper around
+`libzstd` 1.6.0, not a bare C API microbenchmark. Both implementations decoded
+the same `libzstd` level-3 frames. Each timed loop ran 30 one-shot calls.
+
+| Input | Level-3 encode: before → tuned / C | Decode: before → tuned / C |
+|---|---:|---:|
+| Compiler source | 129 → 183 / 396 | 263 → 558 / 1,769 |
+| JSON rows | 469 → 947 / 2,418 | 1,196 → 1,604 / 4,429 |
+| Skewed binary | 76 → 107 / 240 | 146 → 306 / 1,122 |
+| Incompressible | 645 → 1,739 / 3,887 | 9,018 → 15,867 / 6,802 |
+| Short-offset repeats | 1,047 → 5,264 / 6,264 | 7,973 → 13,737 / 2,481 |
+| Mixed 550 kB | 137 → 194 / 423 | 289 → 600 / 1,857 |
+
+Frame sizes did not change at levels 1 and 3. The compiler-source and JSON
+level-3 frames remain 33% and 123% larger than `libzstd`'s, respectively.
