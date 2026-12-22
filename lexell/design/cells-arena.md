@@ -1,6 +1,6 @@
 # Exchange Arena: ownership, sharing and freeing
 
-Status: proposal, 2026-12-22. Nothing here is built. It revises section 9.5 of
+Status: built, 2026-12-22 (sections 1 to 5). It revises section 9.5 of
 [cells.md](cells.md) for one new need: several Cells reading one buffer.
 
 ## 1. Where we are
@@ -24,7 +24,7 @@ safe code, with no `ffi`:
 
 `ArenaRef` goes, whatever else is decided.
 
-## 2. The rules proposed
+## 2. The rules
 
 A buffer is in one of two states, and they are two types.
 
@@ -98,7 +98,7 @@ Protection is per page. Each buffer has its own mapping today; if small buffers
 are later carved from shared slabs (cells.md 9.5), frozen ones must still be
 page aligned.
 
-## 5. What changes
+## 5. What changed
 
 - **Library and compiler:** `FrozenBuf` with `freeze`, `share`, `bytes`,
   `ints`, `i128s`, `str`; a new arena handle type wherever `ArenaBuf` is
@@ -128,7 +128,7 @@ These rules suit work handed to Cells. A shared page cache would strain them:
 
 It wants its own design. Nothing above rules it out.
 
-## 7. Open questions
+## 7. Decisions
 
-1. Two types as above, or one arena type that is always counted?
-2. Should the page cache shape this design now, or come after it?
+2026-12-22: two types, not one counted type. The page cache is designed after
+this.

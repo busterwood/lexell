@@ -233,7 +233,11 @@ cross Cells without copying:
   functions and closures, types with a `drop` method, boxes and interfaces, and
   zero-sized types such as `Unit` or empty value records are refused.
 
-All three are unique private handles (with a private `h: int` field and a
+- `b.freeze()` turns an `ArenaBuf` into a `cell.FrozenBuf`: read-only for good,
+  and shared. It consumes `b`, so no mutable view remains, and the memory's
+  protection is changed, so even a write through `ffi` faults.
+
+The first three are unique private handles (with a private `h: int` field and a
 `drop` method). `n < 0` is a panic; allocation failure, a full 4096-slot table
 or an oversize request is `Err(CellError.NoMemory)`. An arena handle can cross a
 `cell.channel[T]`, be the `I` or `O` of a `cell.Ports[I, O]` handed to a
@@ -242,6 +246,20 @@ be a spawn argument directly, a nested field, a plain message field or a join
 result. Sending moves the handle and switches its owner; the bytes stay at the
 same key-0 address in every Cell. A failed `Full`, `Closed`, `Cancelled` or
 `Timeout` send returns the handle intact. Dropping the owner frees the block.
+
+A `FrozenBuf` crosses in the same places, but it has no owner. Each handle is
+one hold on the buffer: `f.share()` makes another, a send moves the handle's hold
+to the receiving Cell, and a drop releases it. The last release frees the block,
+whichever Cell does it, so the Cell that made the buffer may drop its handle, or
+end, while others read on. A faulted Cell's holds are released, as are those in
+messages nobody will receive. Use it when several Cells read the same bytes:
+
+```lxl-frag
+var b = cell.arenaBuf(n).unwrap()
+b.fill(byte(1))
+let f = b.freeze()
+for i in 0..len(txs) { txs[i].send(f.share()).unwrap() }
+```
 Dropping an `Rx` discards handles queued on that channel, and a faulted worker
 releases the handles it owned or held in a queued message.
 
@@ -251,10 +269,9 @@ The methods are:
   `address()`, `bytes(): &[byte]`, `bytesMut(): mut &[byte]`,
   `intsMut(): mut &[int]`, `i128sMut(): mut &[i128]` and `copyAt(at, src)`.
   `address()` is a numeric address for identity checks, not a pointer.
-  `share(): ArenaRef` makes a plain read-only shared reference for messages:
-  `bytes()`, `ints()`, `i128s()` and `str()` view the same key-0 bytes from any
-  Cell while the owner keeps the `ArenaBuf` alive; an `ArenaRef` carries no
-  ownership and cannot free or mutate the block.
+  `freeze(): FrozenBuf` consumes the buffer.
+- `FrozenBuf`: `size()`, `bytes(): &[byte]`, `ints(): &[int]`,
+  `i128s(): &[i128]`, `str(): &str` and `share(): FrozenBuf`.
 - `ArenaStr`: `str(): &str`, a zero-copy view of the stored bytes whose length
   excludes the trailing NUL; `copyAt(at, src)` fills content bytes allocated by
   `cell.arenaStrAlloc(n)`.

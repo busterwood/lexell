@@ -805,7 +805,8 @@ nor consume the source.
 - Transit blobs are arena blocks with owner `RT_TRANSIT`, so reclamation and
   leak accounting treat them like any arena block.
 - The arena is isolated by ownership typing only: it is key 0, writable by
-  every Cell.
+  every Cell. The exception is a frozen buffer, which is read-only to all
+  ([cells-arena.md](cells-arena.md)).
 
 ## 10. What may cross, and what a Cell may reach
 
@@ -1288,7 +1289,7 @@ accepted.
   writes the adopted handle into the receiver's 8-byte stack slot without a
   `Pkg[T]` heap box; only endpoint messages retain the boxed protocol. This
   prototype has one live mmap per block and no slab cache; freed mappings are
-  kept in a bounded reuse cache, and there is no explicit FFI pinning. A plain `ArenaRef` from `ArenaBuf.share()` is a copyable read-only view valid while the owner keeps the buffer alive. Compiler
+  kept in a bounded reuse cache, and there is no explicit FFI pinning. `ArenaBuf.freeze()` gives a read-only, counted `FrozenBuf` ([cells-arena.md](cells-arena.md)). Compiler
   checks admit the canonical handles at the top-level channel element,
   Rx/Tx/Ports element positions, and the `U` of an endpoint message's
   `cell.Tx[U]` field; nested arena handles inside tier-C deep values remain
