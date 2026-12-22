@@ -584,6 +584,12 @@ fn decodeHuffStream1X(ht: &HuffDecTable, src: &str, start: int, end: int, dst: m
         }
         outIdx += 4
     }
+    return finishHuffStream(ht, src, mut &br, dst, dstOff, outIdx, regenLen)
+}
+
+fn finishHuffStream(ht: &HuffDecTable, src: &str, br: mut &BitReaderRev, dst: mut &[byte], dstOff: int, first: int, regenLen: int): Result[Unit, Error] {
+    let mb = ht.maxBits
+    var outIdx = first
     while outIdx < regenLen {
         let _u2 = br.reload(src)
         let e = ht.entries[br.peekBits(mb) & 2047]
@@ -611,10 +617,47 @@ fn decodeHuffStream4X(ht: &HuffDecTable, src: &str, start: int, end: int, dst: m
     if segLen * 3 > regenLen { return Err(errCorrupt("Huff0 4-stream invalid size")) }
     let len4 = regenLen - segLen * 3
 
-    try decodeHuffStream1X(ht, src, s1, s2, dst, 0, segLen)
-    try decodeHuffStream1X(ht, src, s2, s3, dst, segLen, segLen)
-    try decodeHuffStream1X(ht, src, s3, s4, dst, segLen * 2, segLen)
-    try decodeHuffStream1X(ht, src, s4, end, dst, segLen * 3, len4)
+    // Tiny streams are handled by the scalar path (including an empty fourth output).
+    if len4 < 4 || sz1 < 8 || sz2 < 8 || sz3 < 8 || end - s4 < 8 {
+        try decodeHuffStream1X(ht, src, s1, s2, dst, 0, segLen)
+        try decodeHuffStream1X(ht, src, s2, s3, dst, segLen, segLen)
+        try decodeHuffStream1X(ht, src, s3, s4, dst, segLen * 2, segLen)
+        return decodeHuffStream1X(ht, src, s4, end, dst, segLen * 3, len4)
+    }
+    var b1 = try initBitReaderRev(src, s1, s2)
+    var b2 = try initBitReaderRev(src, s2, s3)
+    var b3 = try initBitReaderRev(src, s3, s4)
+    var b4 = try initBitReaderRev(src, s4, end)
+    let shift = 64 - ht.maxBits
+    let o3 = segLen * 2
+    let o4 = segLen * 3
+    var i = 0
+    // Four independent table lookups hide each other's load-to-use latency.
+    // Start each batch with at most seven consumed bits in each word; four
+    // symbols use at most 44 bits. Tails keep the exact end-of-stream checks.
+    while i + 4 <= len4 {
+        if b1.reload(src) != BR_UNFINISHED || b2.reload(src) != BR_UNFINISHED ||
+            b3.reload(src) != BR_UNFINISHED || b4.reload(src) != BR_UNFINISHED { break }
+        if b1.consumed > 7 || b2.consumed > 7 || b3.consumed > 7 || b4.consumed > 7 { break }
+        var c1 = b1.consumed; var c2 = b2.consumed; var c3 = b3.consumed; var c4 = b4.consumed
+        let w1 = b1.bits; let w2 = b2.bits; let w3 = b3.bits; let w4 = b4.bits
+        for j in i..(i + 4) {
+            let e1 = ht.entries[int((w1 << c1) >> shift)]
+            let e2 = ht.entries[int((w2 << c2) >> shift)]
+            let e3 = ht.entries[int((w3 << c3) >> shift)]
+            let e4 = ht.entries[int((w4 << c4) >> shift)]
+            c1 += int(e1 & u32(255)); c2 += int(e2 & u32(255))
+            c3 += int(e3 & u32(255)); c4 += int(e4 & u32(255))
+            dst[j] = byte(e1 >> 8); dst[segLen + j] = byte(e2 >> 8)
+            dst[o3 + j] = byte(e3 >> 8); dst[o4 + j] = byte(e4 >> 8)
+        }
+        b1.consumed = c1; b2.consumed = c2; b3.consumed = c3; b4.consumed = c4
+        i += 4
+    }
+    try finishHuffStream(ht, src, mut &b1, dst, 0, i, segLen)
+    try finishHuffStream(ht, src, mut &b2, dst, segLen, i, segLen)
+    try finishHuffStream(ht, src, mut &b3, dst, o3, i, segLen)
+    try finishHuffStream(ht, src, mut &b4, dst, o4, i, len4)
     return Ok(Unit{})
 }
 
@@ -850,10 +893,18 @@ fn fillDecoded(dst: mut &[byte], at: int, n: int, b: byte) {
 // Every vector source is already decoded, even for overlapping LZ matches.
 fn copyMatchChunk(out: mut &[]byte, dst: int, src: int, n: int) {
     var i = 0
-    while i + 32 <= n {
-        let v = DecodeBytes.load(out, src + i)
-        v.store(out, dst + i)
-        i += 32
+    if n >= 32 {
+        while i + 32 < n {
+            let v = DecodeBytes.load(out, src + i)
+            v.store(out, dst + i)
+            i += 32
+        }
+        // Each chunk's source and destination are disjoint. End the final
+        // vector at the logical end, even if it rewrites some output bytes.
+        let tail = n - 32
+        let v = DecodeBytes.load(out, src + tail)
+        v.store(out, dst + tail)
+        return
     }
     while i < n {
         out[dst + i] = out[src + i]
@@ -943,15 +994,22 @@ fn decodeCompressedBlock(src: &str, blkPos: int, blkSize: int, win: &[byte], max
         let ofVal = (1 << ofExtra) + br.readBits(ofExtra)
         // Read from the current word unless the next fields would cross it.
         if br.consumed + mlExtra + llExtra > 64 { let _u2 = br.reload(src) }
-        let mlVal = int(eML >> 40) + br.readBits(mlExtra)
-        let llVal = int(eLL >> 40) + br.readBits(llExtra)
+        // Extract adjacent fields together, then split them independently.
+        let lengths = br.readBits(mlExtra + llExtra)
+        let mlVal = int(eML >> 40) + (lengths >> llExtra)
+        let llVal = int(eLL >> 40) + (lengths & ((1 << llExtra) - 1))
 
         if seq + 1 < numSeqs {
-            // The three table transitions consume at most 9 + 9 + 8 bits.
-            if br.consumed > 38 { let _u3 = br.reload(src) }
-            stLL = (int((eLL >> 16) & u64(0xffff)) + br.readBits(int(eLL & u64(0xff)))) & dt.llTab.mask
-            stML = (int((eML >> 16) & u64(0xffff)) + br.readBits(int(eML & u64(0xff)))) & dt.mlTab.mask
-            stOF = (int((eOF >> 16) & u64(0xffff)) + br.readBits(int(eOF & u64(0xff)))) & dt.ofTab.mask
+            let nl = int(eLL & u64(0xff))
+            let nm = int(eML & u64(0xff))
+            let no = int(eOF & u64(0xff))
+            let low = nm + no
+            let count = nl + low
+            if br.consumed + count > 64 { let _u3 = br.reload(src) }
+            let states = br.readBits(count)
+            stLL = (int((eLL >> 16) & u64(0xffff)) + (states >> low)) & dt.llTab.mask
+            stML = (int((eML >> 16) & u64(0xffff)) + ((states >> no) & ((1 << nm) - 1))) & dt.mlTab.mask
+            stOF = (int((eOF >> 16) & u64(0xffff)) + (states & ((1 << no) - 1))) & dt.ofTab.mask
         }
         if br.isOverflow() { return Err(errCorrupt("sequence bitstream overflow")) }
 

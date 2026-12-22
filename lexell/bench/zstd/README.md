@@ -37,3 +37,25 @@ the same `libzstd` level-3 frames. Each timed loop ran 30 one-shot calls.
 
 Frame sizes did not change at levels 1 and 3. The compiler-source and JSON
 level-3 frames remain 33% and 123% larger than `libzstd`'s, respectively.
+
+## Decoder interleaving follow-up
+
+The four Huffman streams advance together, following the organization of
+upstream zstd 1.5.7's `HUF_decompress4X1_usingDTable_internal_body`. FSE
+sequences still use one backward stream, so adjacent fields are extracted
+in groups rather than read through separate, dependent cursor updates.
+For disjoint match-copy chunks of at least 32 bytes, the final vector
+ends at the logical end instead of using a scalar tail.
+
+Seven interleaved, pinned runs used 100 one-shot decodes per sample and
+identical libzstd level-3 frames. Compare columns within this run, not
+absolute throughput against the earlier table.
+
+| Input | Previous Lexell (MB/s) | Tuned Lexell (MB/s) | C wrapper (MB/s) |
+|---|---:|---:|---:|
+| Compiler source | 418 | 493 | 1,321 |
+| JSON rows | 1,239 | 1,633 | 3,389 |
+| Skewed binary | 233 | 262 | 870 |
+| Incompressible | 12,237 | 12,323 | 1,533 |
+| Short-offset repeats | 10,976 | 10,826 | 1,873 |
+| Mixed 550 kB | 456 | 530 | 1,385 |
