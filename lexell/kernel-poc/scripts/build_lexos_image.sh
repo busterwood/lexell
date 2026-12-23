@@ -841,7 +841,7 @@ EOF
 }
 
 # Lexell command binaries.
-for app in lxa lexdb sqlsh psql httpd cmark lexctl lexrun lexdiag lexnetcfg lexcored; do
+for app in lxa lexdb sqlsh psql httpd cmark lexctl lexrun lexdiag lexnetcfg lexcored lexremote; do
     install_lxl_cmd "${app}" "lexell/cmd/${app}.lxl" "${app}"
 done
 install_lxl_musl_static jq "lexell/cmd/jq.lxl" jq
@@ -861,7 +861,7 @@ install_lxl_cmd sqlstudio "sqlstudio/sqlstudio.lxl" sqlstudio
 # Ring-3 drivers + lexfsd userspace copy (boot module already in ESP).
 if [ -x "${MUSL_GCC}" ] || command -v "${MUSL_GCC}" >/dev/null 2>&1; then
     if install_exe lexfsd "${ESP_ROOT}/boot/lexfsd.elf"; then :; else skip_item "lexfsd" "binary missing"; fi
-    for drv in xhci_drv e1000e_drv igc_drv hda_drv lexaudio_oss; do
+    for drv in xhci_drv e1000e_drv igc_drv hda_drv lexaudio_oss lexgrowfs; do
         src="${KERNEL_POC}/userspace/${drv}.c"
         if [ -f "${src}" ]; then
             if "${MUSL_GCC}" -static -O2 "${src}" -o "${WORK_DIR}/${drv}" >"${WORK_DIR}/${drv}_build.log" 2>&1; then
