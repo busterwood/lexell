@@ -1,0 +1,915 @@
+// lexremote: Hybrid Post-Quantum Remote Admin Console for LexKernel / LexOS.
+//
+// Mandatory post-quantum profiles (via lib/crypto_hybrid):
+//   - hybrid-pqc (default): Ed25519 + ML-DSA-87 (suite 0x03)
+//   - cnsa2-strict:         ML-DSA-87 + SHA-384 (suite 0x04)
+// Legacy Ed25519-only (0x01) is unconditionally rejected in all profiles.
+//
+// Usage:
+//   lexremote keygen [--crypto-profile hybrid-pqc|cnsa2-strict] --out <prefix>
+//   lexremote serve --addr <host:port> --authorized-key <pubfile> [--crypto-profile ...] [--once]
+//   lexremote run --addr <host:port> --key <keyfile> [--crypto-profile ...] <cmd...>
+//   lexremote --help
+
+import "crypto_hash" as ch
+import "crypto_hybrid" as hyb
+import "ffi"
+import "fs"
+import "io"
+import "os"
+import "strings"
+import "time"
+
+extern "c" fn cSocket(domain: i32, ty: i32, proto: i32): i32 as "socket"
+extern "c" fn cBind(fd: i32, sa: &[]byte, n: i32): i32 as "bind"
+extern "c" fn cListen(fd: i32, backlog: i32): i32 as "listen"
+extern "c" fn cAccept4(fd: i32, sa: mut &[]byte, salen: mut &[]byte, flags: i32): i32 as "accept4"
+extern "c" fn cConnect(fd: i32, sa: &[]byte, n: i32): i32 as "connect"
+extern "c" fn cSetsockopt(fd: i32, level: i32, name: i32, v: &[]byte, n: i32): i32 as "setsockopt"
+extern "c" fn cRead(fd: i32, buf: mut &[byte], n: int): int as "read"
+extern "c" fn cWrite(fd: i32, buf: &[byte], n: int): int as "write"
+extern "c" fn cClose(fd: i32): i32 as "close"
+extern "c" fn cPipe(fds: mut &[]i32): i32 as "pipe"
+extern "c" fn cDup2(oldfd: i32, newfd: i32): i32 as "dup2"
+extern "c" fn cFork(): i32 as "fork"
+extern "c" fn cExecvp(file: ptr, argv: &[]ptr): i32 as "execvp"
+extern "c" fn cWaitpid(pid: i32, status: mut &i32, options: i32): i32 as "waitpid"
+extern "c" fn cExitNow(code: i32) as "_exit"
+extern "c" fn cOpen(path: &str, flags: i32, mode: i32): i32 as "open"
+extern "c" fn cGetsockname(fd: i32, sa: mut &[]byte, salen: mut &[]byte): i32 as "getsockname"
+extern "c" fn cErrno(): int as "lxl_errno"
+
+const AF_INET: i32      = 2
+const SOCK_STREAM: i32  = 1
+const SOL_SOCKET: i32   = 1
+const SO_REUSEADDR: i32 = 2
+const IPPROTO_TCP: i32  = 6
+const TCP_NODELAY: i32  = 1
+const EINTR: int        = 4
+const O_RDONLY: i32     = 0
+const O_WRONLY: i32     = 1
+
+const MAX_CMD_BYTES: int = 65536
+const MAX_SIG_BYTES: int = 16384
+const MAX_OUT_BYTES: int = 1048576
+
+// ---- Little-endian & integer helpers
+
+fn putU16LE(b: mut &[]byte, off: int, v: int) {
+    b[off]     = byte(v & 0xff)
+    b[off + 1] = byte((v >> 8) & 0xff)
+}
+
+fn putU16BE(b: mut &[]byte, off: int, v: int) {
+    b[off]     = byte((v >> 8) & 0xff)
+    b[off + 1] = byte(v & 0xff)
+}
+
+fn putU32BE(b: mut &[]byte, off: int, v: int) {
+    b[off]     = byte((v >> 24) & 0xff)
+    b[off + 1] = byte((v >> 16) & 0xff)
+    b[off + 2] = byte((v >> 8) & 0xff)
+    b[off + 3] = byte(v & 0xff)
+}
+
+fn putI32LE(b: mut &[]byte, off: int, v: int) {
+    b[off]     = byte(v & 0xff)
+    b[off + 1] = byte((v >> 8) & 0xff)
+    b[off + 2] = byte((v >> 16) & 0xff)
+    b[off + 3] = byte((v >> 24) & 0xff)
+}
+
+fn getU32LE(b: &[byte], off: int): int {
+    return int(b[off]) |
+           (int(b[off + 1]) << 8) |
+           (int(b[off + 2]) << 16) |
+           (int(b[off + 3]) << 24)
+}
+
+fn putU64LE(b: mut &[]byte, off: int, v: int) {
+    for i in 0..8 {
+        b[off + i] = byte((v >> (i * 8)) & 0xff)
+    }
+}
+
+fn getU64LE(b: &[byte], off: int): int {
+    var v = 0
+    for i in 0..8 {
+        v = v | (int(b[off + i]) << (i * 8))
+    }
+    return v
+}
+
+fn appendU32LE(dst: mut &[]byte, v: int) {
+    append(mut &dst, byte(v & 0xff))
+    append(mut &dst, byte((v >> 8) & 0xff))
+    append(mut &dst, byte((v >> 16) & 0xff))
+    append(mut &dst, byte((v >> 24) & 0xff))
+}
+
+fn appendU64LE(dst: mut &[]byte, v: int) {
+    for i in 0..8 {
+        append(mut &dst, byte((v >> (i * 8)) & 0xff))
+    }
+}
+
+fn appendSlice(dst: mut &[]byte, src: &[byte]) {
+    for x in src { append(mut &dst, x) }
+}
+
+fn parseUint(s: &str): int {
+    if len(s) == 0 { return -1 }
+    var v = 0
+    for i in 0..len(s) {
+        let c = int(s[i])
+        if c < 48 || c > 57 { return -1 }
+        if v > 1000000000000 { return -1 }
+        v = v * 10 + (c - 48)
+    }
+    return v
+}
+
+fn parseIpv4(s: &str): int {
+    let t = strings.trim(s)
+    if t == "localhost" { return 0x7f00_0001 }
+    if len(t) == 0 { return -1 }
+    let parts = strings.split(&t, ".")
+    if len(parts) != 4 { return -1 }
+    var out = 0
+    for i in 0..4 {
+        let oct = parseUint(&parts[i])
+        if oct < 0 || oct > 255 { return -1 }
+        out = (out << 8) | oct
+    }
+    return out
+}
+
+fn formatIpv4(ip: int): str {
+    let a = (ip >> 24) & 0xff
+    let b = (ip >> 16) & 0xff
+    let c = (ip >> 8) & 0xff
+    let d = ip & 0xff
+    return a.toStr() + "." + b.toStr() + "." + c.toStr() + "." + d.toStr()
+}
+
+fn parseHostPort(s: &str, forListen: bool, ipOut: mut &int, portOut: mut &int): bool {
+    let t = strings.trim(s)
+    let colon = strings.lastIndexOf(&t, ":")
+    if colon < 0 { return false }
+    let hostPart = t[0..colon].clone()
+    let portPart = t[colon + 1..len(t)].clone()
+    let port = parseUint(&portPart)
+    let minPort = if forListen { 0 } else { 1 }
+    if port < minPort || port > 65535 { return false }
+    var ip = 0
+    if len(hostPart) == 0 {
+        ip = if forListen { 0 } else { 0x7f00_0001 }
+    } else {
+        ip = parseIpv4(&hostPart)
+        if ip < 0 { return false }
+    }
+    ipOut = ip
+    portOut = port
+    return true
+}
+
+fn makeSockaddrIn(ip: int, port: int): []byte {
+    var sa: []byte = array(16, byte(0))
+    putU16LE(mut &sa, 0, int(AF_INET))
+    putU16BE(mut &sa, 2, port)
+    putU32BE(mut &sa, 4, ip)
+    return sa
+}
+
+fn setSockOptInt(fd: i32, level: i32, opt: i32, val: int) {
+    var buf: []byte = array(4, byte(0))
+    putI32LE(mut &buf, 0, val)
+    let _rc = cSetsockopt(fd, level, opt, &buf, 4)
+}
+
+fn readExact(fd: i32, buf: mut &[byte], n: int): bool {
+    var off = 0
+    while off < n {
+        let r = cRead(fd, mut &buf[off..n], n - off)
+        if r > 0 {
+            off += r
+        } else if r == 0 {
+            return false
+        } else {
+            if cErrno() == EINTR { continue }
+            return false
+        }
+    }
+    return true
+}
+
+fn writeAll(fd: i32, buf: &[byte]): bool {
+    let n = len(buf)
+    var off = 0
+    while off < n {
+        let r = cWrite(fd, &buf[off..n], n - off)
+        if r > 0 {
+            off += r
+        } else if r == 0 {
+            return false
+        } else {
+            if cErrno() == EINTR { continue }
+            return false
+        }
+    }
+    return true
+}
+
+// ---- Key & signature helpers
+
+fn readKeyBytesFile(path: &str, label: &str): Result[[]byte, str] {
+    let rd = io.read(path)
+    if rd.isErr() { return Err("cannot read " + label + " " + path + ": " + rd.unwrapErr().toStr()) }
+    let txt = strings.trim(&rd.unwrap())
+    match hyb.decodeBase64OrHex(&txt) {
+        Ok(b) { return Ok(b) }
+        Err(e) { return Err("invalid " + label + " encoding in " + path + ": " + e) }
+    }
+}
+
+fn loadSigningKey(profile: hyb.CryptoProfile, keyPath: &str): Result[hyb.HybridSigningKey, str] {
+    let raw = try readKeyBytesFile(keyPath, "signing key")
+    if len(raw) != 1 + 64 && len(raw) != 1 + 32 {
+        return Err("signing key must be 1-byte suite + 32 or 64-byte seed")
+    }
+    let suite = raw[0]
+    if !profile.allowsSigSuite(suite) {
+        return Err("signing key suite " + hyb.suiteName(suite) + " disallowed by crypto_profile " + profile.toStr())
+    }
+    return hyb.hybridKeygenFromSeed(suite, &raw[1..len(raw)])
+}
+
+fn loadPublicKey(profile: hyb.CryptoProfile, pubPath: &str): Result[[]byte, str] {
+    let raw = try readKeyBytesFile(pubPath, "public key")
+    if len(raw) < 1 { return Err("empty public key") }
+    let suite = raw[0]
+    if !profile.allowsSigSuite(suite) {
+        return Err("public key suite " + hyb.suiteName(suite) + " disallowed by crypto_profile " + profile.toStr())
+    }
+    let expLen = hyb.expectedPkSize(suite)
+    if expLen < 0 || len(raw) != expLen {
+        return Err("public key size mismatch for suite " + hyb.suiteName(suite))
+    }
+    return Ok(raw)
+}
+
+fn buildCanonicalMsg(nonce: &[byte], srvTs: int, cmdBytes: &[byte]): []byte {
+    var msg: []byte = withCapacity(32 + 8 + 4 + len(cmdBytes))
+    appendSlice(mut &msg, nonce)
+    appendU64LE(mut &msg, srvTs)
+    appendU32LE(mut &msg, len(cmdBytes))
+    appendSlice(mut &msg, cmdBytes)
+    return msg
+}
+
+fn sendResponse(fd: i32, exitCode: int, outText: &str): bool {
+    let ob = outText.bytes()
+    var hdr: []byte = array(8, byte(0))
+    putI32LE(mut &hdr, 0, exitCode)
+    putI32LE(mut &hdr, 4, len(ob))
+    if !writeAll(fd, &hdr) { return false }
+    if len(ob) > 0 {
+        return writeAll(fd, ob)
+    }
+    return true
+}
+
+// ---- Command execution
+
+fn readProcFile(path: &str): str {
+    match io.read(path) {
+        Ok(s) {
+            if len(s) == 0 { return "(empty)\n" }
+            if strings.endsWith(&s, "\n") { return s }
+            return s + "\n"
+        }
+        Err(_) { return "(not available)\n" }
+    }
+}
+
+fn splitCmdArgs(cmdline: &str): []str {
+    var args: []str = []
+    let n = len(cmdline)
+    var i = 0
+    while i < n {
+        while i < n && (cmdline[i] == byte(32) || cmdline[i] == byte(9) || cmdline[i] == byte(10) || cmdline[i] == byte(13)) {
+            i += 1
+        }
+        if i >= n { break }
+        var cur = ""
+        if cmdline[i] == byte(34) || cmdline[i] == byte(39) {
+            let q = cmdline[i]
+            i += 1
+            while i < n && cmdline[i] != q {
+                if q == byte(34) && cmdline[i] == byte(92) && i + 1 < n {
+                    i += 1
+                }
+                cur.addByte(cmdline[i])
+                i += 1
+            }
+            if i < n && cmdline[i] == q { i += 1 }
+        } else {
+            while i < n && cmdline[i] != byte(32) && cmdline[i] != byte(9) && cmdline[i] != byte(10) && cmdline[i] != byte(13) {
+                cur.addByte(cmdline[i])
+                i += 1
+            }
+        }
+        append(mut &args, cur)
+    }
+    return args
+}
+
+type ExecResult = record {
+    exitCode: int
+    output: str
+}
+
+fn execCapture(prog: &str, args: &[]str): ExecResult {
+    if len(prog) == 0 {
+        return ExecResult{exitCode: 2, output: "lexremote: empty executable\n"}
+    }
+    var pfd: []i32 = [i32(-1), i32(-1)]
+    if cPipe(mut &pfd) < 0 {
+        return ExecResult{exitCode: 1, output: "lexremote: pipe failed errno=" + cErrno().toStr() + "\n"}
+    }
+    // Prepare NUL-terminated argv in parent before fork so child never allocates.
+    var mems: []ffi.Mem = []
+    var argv: []ptr = []
+    let progMem = ffi.cstr(prog)
+    append(mut &argv, progMem.ptr())
+    append(mut &mems, progMem)
+    for a in args {
+        let m = ffi.cstr(a)
+        append(mut &argv, m.ptr())
+        append(mut &mems, m)
+    }
+    append(mut &argv, nullPtr())
+    let exePtr = argv[0]
+
+    io.flushStdout()
+    let pid = cFork()
+    if pid < 0 {
+        let e = cErrno()
+        let _c0 = cClose(pfd[0])
+        let _c1 = cClose(pfd[1])
+        return ExecResult{exitCode: 1, output: "lexremote: fork failed errno=" + e.toStr() + "\n"}
+    }
+    if pid == i32(0) {
+        let _cr = cClose(pfd[0])
+        let dn = cOpen("/dev/null", O_RDONLY, i32(0))
+        if dn >= i32(0) {
+            let _d0 = cDup2(dn, i32(0))
+            if dn > i32(2) { let _cd = cClose(dn) }
+        }
+        let _d1 = cDup2(pfd[1], i32(1))
+        let _d2 = cDup2(pfd[1], i32(2))
+        if pfd[1] > i32(2) { let _cw = cClose(pfd[1]) }
+        let _ex = cExecvp(exePtr, &argv)
+        cExitNow(i32(127))
+    }
+
+    // Parent: read all child stdout+stderr until EOF, then waitpid.
+    let _cw = cClose(pfd[1])
+    var outBytes: []byte = []
+    var chunk: []byte = array(4096, byte(0))
+    var truncated = false
+    while true {
+        let n = cRead(pfd[0], mut &chunk, len(chunk))
+        if n > 0 {
+            if len(outBytes) < MAX_OUT_BYTES {
+                let take = if len(outBytes) + n <= MAX_OUT_BYTES { n } else { MAX_OUT_BYTES - len(outBytes) }
+                appendSlice(mut &outBytes, &chunk[0..take])
+                if take < n { truncated = true }
+            } else {
+                truncated = true
+            }
+        } else if n == 0 {
+            break
+        } else {
+            if cErrno() == EINTR { continue }
+            break
+        }
+    }
+    let _cr = cClose(pfd[0])
+
+    var status: i32 = i32(0)
+    while cWaitpid(pid, mut &status, i32(0)) < i32(0) {
+        if cErrno() != EINTR { break }
+    }
+    let st = int(status)
+    var code = 1
+    if (st & 0x7f) == 0 {
+        code = (st >> 8) & 0xff
+    } else {
+        code = 128 + (st & 0x7f)
+    }
+    var out = strFromBytes(&outBytes)
+    if truncated {
+        out += "\n[lexremote: output truncated]\n"
+    }
+    if code == 127 && len(out) == 0 {
+        out = "lexremote: failed to execute: " + prog.clone() + "\n"
+    }
+    return ExecResult{exitCode: code, output: out}
+}
+
+fn dispatchCommand(rawCmd: &str): ExecResult {
+    let cmd = strings.trim(rawCmd)
+    if len(cmd) == 0 {
+        return ExecResult{exitCode: 2, output: "lexremote: empty command\n"}
+    }
+    if cmd == "status" {
+        var out = "=== /proc/lexkernel ===\n"
+        out += readProcFile("/proc/lexkernel")
+        out += "=== /proc/uptime ===\n"
+        out += readProcFile("/proc/uptime")
+        return ExecResult{exitCode: 0, output: out}
+    }
+    if cmd == "diag" {
+        if fs.isFile("/usr/bin/lexdiag") {
+            let emptyArgs: []str = []
+            return execCapture("/usr/bin/lexdiag", &emptyArgs)
+        }
+        var out = "=== /proc/lexkernel ===\n"
+        out += readProcFile("/proc/lexkernel")
+        out += "=== /proc/ffdc ===\n"
+        out += readProcFile("/proc/ffdc")
+        out += "=== /proc/crash ===\n"
+        out += readProcFile("/proc/crash")
+        return ExecResult{exitCode: 0, output: out}
+    }
+    if cmd == "exec" || strings.startsWith(&cmd, "exec ") {
+        let rest = if len(cmd) > 5 { cmd[5..len(cmd)].clone() } else { "" }
+        let parts = splitCmdArgs(&rest)
+        if len(parts) == 0 {
+            return ExecResult{exitCode: 2, output: "lexremote: exec requires a program\n"}
+        }
+        let prog = parts[0].clone()
+        var args: []str = []
+        for i in 1..len(parts) {
+            append(mut &args, parts[i].clone())
+        }
+        return execCapture(&prog, &args)
+    }
+    return ExecResult{exitCode: 2, output: "lexremote: unknown command: " + cmd + "\n"}
+}
+
+// ---- Subcommands
+
+fn usageText(): str {
+    var s = "Usage:\n"
+    s += "  lexremote keygen [--crypto-profile hybrid-pqc|cnsa2-strict] --out <prefix>\n"
+    s += "  lexremote serve --addr <host:port> --authorized-key <pubfile> [--crypto-profile ...] [--once]\n"
+    s += "  lexremote run --addr <host:port> --key <keyfile> [--crypto-profile ...] <cmd...>\n"
+    s += "  lexremote --help\n\n"
+    s += "Built-in remote commands:\n"
+    s += "  status                   Read /proc/lexkernel and /proc/uptime\n"
+    s += "  diag                     Run lexdiag or read /proc/lexkernel, /proc/ffdc, /proc/crash\n"
+    s += "  exec <program> [args...] Execute program and return stdout+stderr and exit code\n\n"
+    s += "Security: default hybrid-pqc (Ed25519 + ML-DSA-87); optional cnsa2-strict (ML-DSA-87).\n"
+    s += "Legacy Ed25519-only (0x01) is unconditionally rejected.\n"
+    return s
+}
+
+fn cmdKeygen(args: &[]str): int {
+    var profile = hyb.CryptoProfile.HybridPqc
+    var outPrefix = ""
+    var i = 1
+    while i < len(args) {
+        let a = &args[i]
+        if a == "--crypto-profile" && i + 1 < len(args) {
+            match hyb.parseCryptoProfile(&args[i + 1]) {
+                Ok(p) { profile = p }
+                Err(e) { eprintln("lexremote: " + e); return 2 }
+            }
+            i += 2
+        } else if a == "--out" && i + 1 < len(args) {
+            outPrefix = args[i + 1].clone()
+            i += 2
+        } else {
+            eprintln("lexremote keygen: unknown or incomplete option: " + a.clone())
+            return 2
+        }
+    }
+    if len(outPrefix) == 0 {
+        eprintln("lexremote keygen: --out <prefix> is required")
+        return 2
+    }
+    let suite = profile.sigSuite()
+    let seedRes = ch.randomBytes(64)
+    if seedRes.isErr() {
+        eprintln("lexremote keygen: " + seedRes.unwrapErr())
+        return 1
+    }
+    let seed = seedRes.unwrap()
+    let keyRes = hyb.hybridKeygenFromSeed(suite, &seed)
+    if keyRes.isErr() {
+        eprintln("lexremote keygen: " + keyRes.unwrapErr())
+        return 1
+    }
+    let key = keyRes.unwrap()
+    var keyBlob: []byte = withCapacity(65)
+    append(mut &keyBlob, suite)
+    appendSlice(mut &keyBlob, &seed)
+
+    let keyPath = outPrefix + ".key"
+    let pubPath = outPrefix + ".pub"
+    let parentDir = fs.dirName(&keyPath)
+    if len(parentDir) > 0 && parentDir != "." {
+        let mk = fs.mkdirAll(&parentDir)
+        if mk.isErr() {
+            eprintln("lexremote keygen: cannot create directory " + parentDir + ": " + mk.unwrapErr().toStr())
+            return 1
+        }
+    }
+    let kw = fs.writeAtomic(&keyPath, &(hyb.encodeHex(&keyBlob) + "\n"))
+    if kw.isErr() {
+        eprintln("lexremote keygen: cannot write " + keyPath + ": " + kw.unwrapErr().toStr())
+        return 1
+    }
+    let cm = fs.chmod(&keyPath, 384) // 0600
+    if cm.isErr() {
+        eprintln("lexremote keygen: cannot chmod " + keyPath + " to 0600: " + cm.unwrapErr().toStr())
+        return 1
+    }
+    let pk = key.pkBytes()
+    let pw = fs.writeAtomic(&pubPath, &(hyb.encodeHex(&pk) + "\n"))
+    if pw.isErr() {
+        eprintln("lexremote keygen: cannot write " + pubPath + ": " + pw.unwrapErr().toStr())
+        return 1
+    }
+    println("generated " + hyb.suiteName(suite) + " keypair: " + keyPath + " (0600), " + pubPath)
+    return 0
+}
+
+fn handleConn(fd: i32, profile: hyb.CryptoProfile, authorizedPub: &[byte]): bool {
+    setSockOptInt(fd, IPPROTO_TCP, TCP_NODELAY, 1)
+    let nonceRes = ch.randomBytes(32)
+    if nonceRes.isErr() {
+        let _s = sendResponse(fd, 1, "AUTH_DENIED\n")
+        return false
+    }
+    let nonce = nonceRes.unwrap()
+    let srvTs = time.unixSeconds()
+
+    // 1. Send challenge: "LXRM1" (5B) + srv_ts (8B LE) + nonce (32B)
+    var chal: []byte = array(45, byte(0))
+    chal[0] = byte(76) // 'L'
+    chal[1] = byte(88) // 'X'
+    chal[2] = byte(82) // 'R'
+    chal[3] = byte(77) // 'M'
+    chal[4] = byte(49) // '1'
+    putU64LE(mut &chal, 5, srvTs)
+    for i in 0..32 {
+        chal[13 + i] = nonce[i]
+    }
+    if !writeAll(fd, &chal) { return false }
+
+    // 2. Receive cmd_len(4B LE) || cmd_bytes || sig_len(4B LE) || sig_bytes
+    var lenBuf: []byte = array(4, byte(0))
+    if !readExact(fd, mut &lenBuf, 4) {
+        let _s = sendResponse(fd, 1, "AUTH_DENIED\n")
+        return false
+    }
+    let cmdLen = getU32LE(&lenBuf, 0)
+    if cmdLen <= 0 || cmdLen > MAX_CMD_BYTES {
+        let _s = sendResponse(fd, 1, "AUTH_DENIED\n")
+        return false
+    }
+    var cmdBytes: []byte = array(cmdLen, byte(0))
+    if !readExact(fd, mut &cmdBytes, cmdLen) {
+        let _s = sendResponse(fd, 1, "AUTH_DENIED\n")
+        return false
+    }
+    if !readExact(fd, mut &lenBuf, 4) {
+        let _s = sendResponse(fd, 1, "AUTH_DENIED\n")
+        return false
+    }
+    let sigLen = getU32LE(&lenBuf, 0)
+    if sigLen <= 0 || sigLen > MAX_SIG_BYTES {
+        let _s = sendResponse(fd, 1, "AUTH_DENIED\n")
+        return false
+    }
+    var sigBytes: []byte = array(sigLen, byte(0))
+    if !readExact(fd, mut &sigBytes, sigLen) {
+        let _s = sendResponse(fd, 1, "AUTH_DENIED\n")
+        return false
+    }
+
+    // 3. Fail-closed hybrid post-quantum signature verification
+    let canon = buildCanonicalMsg(&nonce, srvTs, &cmdBytes)
+    if !hyb.hybridVerify(profile, authorizedPub, &canon, &sigBytes, hyb.CTX_REMOTE) {
+        println("[lexremote] auth denied")
+        io.flushStdout()
+        let _s = sendResponse(fd, 1, "AUTH_DENIED\n")
+        return false
+    }
+
+    // 4. Execute command & send response
+    let cmdStr = strFromBytes(&cmdBytes)
+    let res = dispatchCommand(&cmdStr)
+    let _s = sendResponse(fd, res.exitCode, &res.output)
+    return true
+}
+
+fn cmdServe(args: &[]str): int {
+    var profile = hyb.CryptoProfile.HybridPqc
+    var addr = ""
+    var pubPath = ""
+    var runOnce = false
+    var i = 1
+    while i < len(args) {
+        let a = &args[i]
+        if a == "--once" {
+            runOnce = true
+            i += 1
+        } else if a == "--crypto-profile" && i + 1 < len(args) {
+            match hyb.parseCryptoProfile(&args[i + 1]) {
+                Ok(p) { profile = p }
+                Err(e) { eprintln("lexremote: " + e); return 2 }
+            }
+            i += 2
+        } else if a == "--addr" && i + 1 < len(args) {
+            addr = args[i + 1].clone()
+            i += 2
+        } else if a == "--authorized-key" && i + 1 < len(args) {
+            pubPath = args[i + 1].clone()
+            i += 2
+        } else {
+            eprintln("lexremote serve: unknown or incomplete option: " + a.clone())
+            return 2
+        }
+    }
+    if len(addr) == 0 || len(pubPath) == 0 {
+        eprintln("lexremote serve: --addr and --authorized-key are required")
+        return 2
+    }
+    var ip = 0
+    var port = 0
+    if !parseHostPort(&addr, true, mut &ip, mut &port) {
+        eprintln("lexremote serve: invalid --addr: " + addr)
+        return 2
+    }
+    let pkRes = loadPublicKey(profile, &pubPath)
+    if pkRes.isErr() {
+        eprintln("lexremote serve: " + pkRes.unwrapErr())
+        return 1
+    }
+    let authorizedPub = pkRes.unwrap()
+
+    let lfd = cSocket(AF_INET, SOCK_STREAM, i32(0))
+    if lfd < i32(0) {
+        eprintln("lexremote serve: socket failed errno=" + cErrno().toStr())
+        return 1
+    }
+    setSockOptInt(lfd, SOL_SOCKET, SO_REUSEADDR, 1)
+    let sa = makeSockaddrIn(ip, port)
+    if cBind(lfd, &sa, i32(16)) < i32(0) {
+        let e = cErrno()
+        let _c = cClose(lfd)
+        eprintln("lexremote serve: bind " + addr + " failed errno=" + e.toStr())
+        return 1
+    }
+    if cListen(lfd, i32(16)) < i32(0) {
+        let e = cErrno()
+        let _c = cClose(lfd)
+        eprintln("lexremote serve: listen failed errno=" + e.toStr())
+        return 1
+    }
+    var boundPort = port
+    if port == 0 {
+        var bsa: []byte = array(16, byte(0))
+        var blen: []byte = array(4, byte(0))
+        putI32LE(mut &blen, 0, 16)
+        if cGetsockname(lfd, mut &bsa, mut &blen) == i32(0) {
+            boundPort = (int(bsa[2]) << 8) | int(bsa[3])
+        }
+    }
+    println("[lexremote] listening on " + formatIpv4(ip) + ":" + boundPort.toStr() +
+            " profile=" + profile.toStr() +
+            " suite=" + hyb.suiteName(authorizedPub[0]))
+    io.flushStdout()
+
+    var peerSa: []byte = array(16, byte(0))
+    var peerLen: []byte = array(4, byte(0))
+    var handled = 0
+    while true {
+        putI32LE(mut &peerLen, 0, 16)
+        let cfd = cAccept4(lfd, mut &peerSa, mut &peerLen, i32(0))
+        if cfd < i32(0) {
+            if cErrno() == EINTR { continue }
+            eprintln("[lexremote] accept failed errno=" + cErrno().toStr())
+            break
+        }
+        let _ok = handleConn(cfd, profile, &authorizedPub)
+        let _cc = cClose(cfd)
+        handled += 1
+        if runOnce && handled >= 1 {
+            break
+        }
+    }
+    let _cl = cClose(lfd)
+    return 0
+}
+
+fn quoteCmdArg(s: &str): str {
+    var needQuote = len(s) == 0
+    for i in 0..len(s) {
+        let c = s[i]
+        if c == byte(32) || c == byte(9) || c == byte(10) || c == byte(13) || c == byte(34) || c == byte(39) || c == byte(92) {
+            needQuote = true
+            break
+        }
+    }
+    if !needQuote { return s.clone() }
+    var out = "\""
+    for i in 0..len(s) {
+        let c = s[i]
+        if c == byte(34) || c == byte(92) {
+            out.addByte(byte(92))
+        }
+        out.addByte(c)
+    }
+    out.addByte(byte(34))
+    return out
+}
+
+fn cmdRun(args: &[]str): int {
+    var profile = hyb.CryptoProfile.HybridPqc
+    var addr = ""
+    var keyPath = ""
+    var cmdParts: []str = []
+    var i = 1
+    while i < len(args) {
+        let a = &args[i]
+        if a == "--" {
+            i += 1
+            while i < len(args) {
+                append(mut &cmdParts, args[i].clone())
+                i += 1
+            }
+            break
+        } else if a == "--crypto-profile" && i + 1 < len(args) {
+            match hyb.parseCryptoProfile(&args[i + 1]) {
+                Ok(p) { profile = p }
+                Err(e) { eprintln("lexremote: " + e); return 2 }
+            }
+            i += 2
+        } else if a == "--addr" && i + 1 < len(args) {
+            addr = args[i + 1].clone()
+            i += 2
+        } else if a == "--key" && i + 1 < len(args) {
+            keyPath = args[i + 1].clone()
+            i += 2
+        } else {
+            while i < len(args) {
+                append(mut &cmdParts, args[i].clone())
+                i += 1
+            }
+            break
+        }
+    }
+    if len(addr) == 0 || len(keyPath) == 0 || len(cmdParts) == 0 {
+        eprintln("lexremote run: --addr, --key, and <cmd...> are required")
+        return 2
+    }
+    var ip = 0
+    var port = 0
+    if !parseHostPort(&addr, false, mut &ip, mut &port) {
+        eprintln("lexremote run: invalid --addr: " + addr)
+        return 2
+    }
+    let keyRes = loadSigningKey(profile, &keyPath)
+    if keyRes.isErr() {
+        eprintln("lexremote run: " + keyRes.unwrapErr())
+        return 1
+    }
+    let key = keyRes.unwrap()
+
+    var cmdStr = ""
+    let isExec = len(cmdParts) > 0 && cmdParts[0] == "exec"
+    for j in 0..len(cmdParts) {
+        if j > 0 { cmdStr += " " }
+        if isExec && j > 0 {
+            cmdStr += quoteCmdArg(&cmdParts[j])
+        } else {
+            cmdStr += cmdParts[j].clone()
+        }
+    }
+    let cmdBytes = cmdStr.bytes()
+    if len(cmdBytes) <= 0 || len(cmdBytes) > MAX_CMD_BYTES {
+        eprintln("lexremote run: invalid command length")
+        return 2
+    }
+
+    let fd = cSocket(AF_INET, SOCK_STREAM, i32(0))
+    if fd < i32(0) {
+        eprintln("lexremote run: socket failed errno=" + cErrno().toStr())
+        return 1
+    }
+    setSockOptInt(fd, IPPROTO_TCP, TCP_NODELAY, 1)
+    let sa = makeSockaddrIn(ip, port)
+    if cConnect(fd, &sa, i32(16)) < i32(0) {
+        let e = cErrno()
+        let _c = cClose(fd)
+        eprintln("lexremote run: connect " + addr + " failed errno=" + e.toStr())
+        return 1
+    }
+
+    // 1. Read challenge: "LXRM1" (5B) + srv_ts (8B LE) + nonce (32B)
+    var chal: []byte = array(45, byte(0))
+    if !readExact(fd, mut &chal, 45) {
+        let _c = cClose(fd)
+        eprintln("lexremote run: failed to read challenge")
+        return 1
+    }
+    if chal[0] != byte(76) || chal[1] != byte(88) || chal[2] != byte(82) || chal[3] != byte(77) || chal[4] != byte(49) {
+        let _c = cClose(fd)
+        eprintln("lexremote run: invalid server challenge magic")
+        return 1
+    }
+    let srvTs = getU64LE(&chal, 5)
+    let nonce = &chal[13..45]
+
+    // 2. Sign canonical message & send request frame
+    let canon = buildCanonicalMsg(nonce, srvTs, cmdBytes)
+    let sigRes = key.sign(&canon, hyb.CTX_REMOTE)
+    if sigRes.isErr() {
+        let _c = cClose(fd)
+        eprintln("lexremote run: signing failed: " + sigRes.unwrapErr())
+        return 1
+    }
+    let sigBytes = sigRes.unwrap()
+    var hdr: []byte = array(4, byte(0))
+    putI32LE(mut &hdr, 0, len(cmdBytes))
+    var ok = writeAll(fd, &hdr)
+    if ok { ok = writeAll(fd, cmdBytes) }
+    if ok {
+        putI32LE(mut &hdr, 0, len(sigBytes))
+        ok = writeAll(fd, &hdr)
+    }
+    if ok { ok = writeAll(fd, &sigBytes) }
+    if !ok {
+        let _c = cClose(fd)
+        eprintln("lexremote run: failed to send signed command")
+        return 1
+    }
+
+    // 3. Read response: exit_code(4B LE) || out_len(4B LE) || out_bytes
+    var rhdr: []byte = array(8, byte(0))
+    if !readExact(fd, mut &rhdr, 8) {
+        let _c = cClose(fd)
+        eprintln("lexremote run: failed to read response header")
+        return 1
+    }
+    let exitCode = getU32LE(&rhdr, 0)
+    let outLen = getU32LE(&rhdr, 4)
+    if outLen < 0 || outLen > MAX_OUT_BYTES + 1024 {
+        let _c = cClose(fd)
+        eprintln("lexremote run: invalid response length")
+        return 1
+    }
+    var outBytes: []byte = array(outLen, byte(0))
+    if outLen > 0 {
+        if !readExact(fd, mut &outBytes, outLen) {
+            let _c = cClose(fd)
+            eprintln("lexremote run: truncated response body")
+            return 1
+        }
+    }
+    let _c = cClose(fd)
+    if outLen > 0 {
+        print(strFromBytes(&outBytes))
+        io.flushStdout()
+    }
+    return exitCode & 0xff
+}
+
+fn main() {
+    let args = os.arguments()
+    if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
+        print(usageText())
+        return
+    }
+    let sub = &args[0]
+    var rc = 2
+    if sub == "keygen" {
+        rc = cmdKeygen(&args)
+    } else if sub == "serve" {
+        rc = cmdServe(&args)
+    } else if sub == "run" {
+        rc = cmdRun(&args)
+    } else {
+        eprintln("lexremote: unknown subcommand: " + sub.clone())
+        eprintln("Try 'lexremote --help' for usage.")
+        rc = 2
+    }
+    if rc != 0 {
+        exit(rc)
+    }
+}
