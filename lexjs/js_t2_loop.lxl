@@ -1768,6 +1768,27 @@ fn analyzeLoop(
             }
             if !skipPc[lp] { prevNonSkip = lp }
         }
+        // LexJS v4: Redirect `DEC_R r; STAR tmp; LDA_SMI 0; JMP_GE_R tmp` -> `JMP_GE_R r` before liveness
+        // (lets dead-STAR kill `STAR tmp` and frees `tmp` from loop-header interference in Crypto `am3`!)
+        for lp in 0..(flatLen - 3) {
+            if skipPc[lp] || fl.guardKind[lp] != GK_NONE || fl.ops[lp] != js_bc.OP_DEC_R { continue }
+            if skipPc[lp + 1] || skipPc[lp + 2] || skipPc[lp + 3] { continue }
+            if isIntTarget[lp + 1] || isIntTarget[lp + 2] || isIntTarget[lp + 3] { continue }
+            if fl.guardKind[lp + 1] != GK_NONE || fl.guardKind[lp + 2] != GK_NONE || fl.guardKind[lp + 3] != GK_NONE { continue }
+            if fl.ops[lp + 1] == js_bc.OP_STAR && fl.ops[lp + 2] == js_bc.OP_LDA_SMI && fl.decSbx[lp + 2] == 0 &&
+               fl.ops[lp + 3] == js_bc.OP_JMP_GE_R && fl.decA[lp + 3] == fl.decA[lp + 1] {
+                fl.decA[lp + 3] = fl.decA[lp]
+            }
+        }
+        // LexJS v4: Kill dead `LDAR r` whose ACC value is immediately overwritten (e.g. after LD_ELEM CSE + self-store skip!)
+        for lp in 0..flatLen {
+            if skipPc[lp] || fl.guardKind[lp] != GK_NONE || fl.ops[lp] != js_bc.OP_LDAR { continue }
+            var nxt = lp + 1
+            while nxt < flatLen && skipPc[nxt] && !isIntTarget[nxt] { nxt += 1 }
+            if nxt < flatLen && !isIntTarget[nxt] && fl.guardKind[nxt] == GK_NONE && opOverwritesAccWithoutRead(fl.ops[nxt]) {
+                skipPc[lp] = true
+            }
+        }
     }
 
     // Count reads & writes on NON-skipped instructions!
@@ -1942,6 +1963,19 @@ fn analyzeLoop(
             skipPc[lp] = true
             defBits[lp * bitWords + wa] &= ~ba
             writeCnt[a] -= 1
+        }
+    }
+    // Second dead-LDAR cleanup after dead-STAR removal (e.g. `LDAR i; STAR tmp(dead); INC_R i`)
+    for lp in 0..flatLen {
+        if skipPc[lp] || fl.guardKind[lp] != GK_NONE || fl.ops[lp] != js_bc.OP_LDAR { continue }
+        var nxt = lp + 1
+        while nxt < flatLen && skipPc[nxt] && !isIntTarget[nxt] { nxt += 1 }
+        if nxt < flatLen && !isIntTarget[nxt] && fl.guardKind[nxt] == GK_NONE && opOverwritesAccWithoutRead(fl.ops[nxt]) {
+            skipPc[lp] = true
+            let a = fl.decA[lp]
+            let wa = a >> 6; let ba = u64(1) << (a & 63)
+            useBits[lp * bitWords + wa] &= ~ba
+            if readCnt[a] > 0 { readCnt[a] -= 1 }
         }
     }
     // Keep conditionally-defined loop locals (e.g. Box2D `if (c) { var t = ...; use(t); }`) in VK_BOX so JS_UNDEF at loop entry never preBails!
@@ -2670,22 +2704,35 @@ fn analyzeLoop(
                 hasTripFact = true
             }
         }
-        // Case C (LexJS v4): Countdown `while (--n >= 0)` header (`DEC_R n; STAR tmp; LDA_SMI 0; JMP_GE_R tmp -> exit`)!
+        // Case C (LexJS v4): Countdown `while (--n >= 0)` header (`DEC_R n; [STAR tmp]; LDA_SMI 0; JMP_GE_R n/tmp -> exit`)!
         if !hasTripFact {
             var lp0 = 0
             while lp0 < flatLen && (skipPc[lp0] || fl.guardKind[lp0] != GK_NONE) { lp0 += 1 }
-            if lp0 + 3 < flatLen && fl.ops[lp0] == js_bc.OP_DEC_R &&
-               !skipPc[lp0 + 1] && fl.guardKind[lp0 + 1] == GK_NONE && !isIntTarget[lp0 + 1] && fl.ops[lp0 + 1] == js_bc.OP_STAR &&
-               !skipPc[lp0 + 2] && fl.guardKind[lp0 + 2] == GK_NONE && !isIntTarget[lp0 + 2] && fl.ops[lp0 + 2] == js_bc.OP_LDA_SMI && fl.decSbx[lp0 + 2] == 0 &&
-               !skipPc[lp0 + 3] && fl.guardKind[lp0 + 3] == GK_NONE && !isIntTarget[lp0 + 3] && fl.ops[lp0 + 3] == js_bc.OP_JMP_GE_R &&
-               fl.decA[lp0 + 3] == fl.decA[lp0 + 1] && fl.flatJmpTgt[lp0 + 3] == -2 {
+            if lp0 < flatLen && fl.ops[lp0] == js_bc.OP_DEC_R {
                 let nReg = fl.decA[lp0]
-                if nReg >= 0 && vk[nReg] == VK_I32 && physReg[nReg] >= 0 {
-                    tripIvVreg = nReg
-                    tripIsCountdown = true
-                    headerLp0 = lp0
-                    headerExitLp = lp0 + 3
-                    hasTripFact = true
+                var lp1 = lp0 + 1
+                while lp1 < flatLen && skipPc[lp1] && !isIntTarget[lp1] { lp1 += 1 }
+                var starTmp = -1
+                if lp1 < flatLen && !isIntTarget[lp1] && fl.guardKind[lp1] == GK_NONE && fl.ops[lp1] == js_bc.OP_STAR {
+                    starTmp = fl.decA[lp1]
+                    lp1 += 1
+                    while lp1 < flatLen && skipPc[lp1] && !isIntTarget[lp1] { lp1 += 1 }
+                }
+                if lp1 < flatLen && !isIntTarget[lp1] && fl.guardKind[lp1] == GK_NONE &&
+                   fl.ops[lp1] == js_bc.OP_LDA_SMI && fl.decSbx[lp1] == 0 {
+                    var lp2 = lp1 + 1
+                    while lp2 < flatLen && skipPc[lp2] && !isIntTarget[lp2] { lp2 += 1 }
+                    if lp2 < flatLen && !isIntTarget[lp2] && fl.guardKind[lp2] == GK_NONE &&
+                       fl.ops[lp2] == js_bc.OP_JMP_GE_R && fl.flatJmpTgt[lp2] == -2 &&
+                       (fl.decA[lp2] == nReg || (starTmp >= 0 && fl.decA[lp2] == starTmp)) {
+                        if nReg >= 0 && vk[nReg] == VK_I32 && physReg[nReg] >= 0 {
+                            tripIvVreg = nReg
+                            tripIsCountdown = true
+                            headerLp0 = lp0
+                            headerExitLp = lp2
+                            hasTripFact = true
+                        }
+                    }
                 }
             }
         }
@@ -3266,7 +3313,7 @@ fn analyzeLoop(
         isWritten: isWritten,
         deoptLiveBits: deoptLiveBits,
         bitWords: bitWords,
-        hasRegSharing: hasRegSharing,
+        hasRegSharing: canShareRegs,
         ops: replace(mut &fl.ops, []),
         decA: replace(mut &fl.decA, []),
         decB: replace(mut &fl.decB, []),
@@ -3978,8 +4025,6 @@ pub fn emitTier2Loop(
             hb.cmp32RR(x64_v3.R11, x64_v3.RCX)
             append(mut &preBails, hb.jccRel32(x64_v3.CC_B))
             hb.movStore32(x64_v3.RSP, disp + 8, x64_v3.RCX)
-            hb.movImm32(x64_v3.RCX, KIND_DENSE_ARR)
-            hb.movStore32(x64_v3.RSP, disp + 12, x64_v3.RCX)
         } else {
             hb.cmp32Imm(x64_v3.RCX, int(js_cage.SCHEMA_ARRAY))
             let pNotArr = hb.jccRel32(x64_v3.CC_NE)
@@ -4111,12 +4156,14 @@ pub fn emitTier2Loop(
         let sp = pl.spillOff[r]
         if pr < 0 && sp < 0 { continue }
         if !pl.isLiveIn[r] {
-            if k == VK_I32 {
-                if pr >= 0 { if !gprHasLiveIn[pr] { hb.xor32RR(pr, pr) } }
-                else { hb.xor32RR(x64_v3.RAX, x64_v3.RAX); hb.movStore32(x64_v3.RSP, spillBase + sp, x64_v3.RAX) }
-            } else if k == VK_F64 {
-                if pr >= 0 { if !xmmHasLiveIn[pr] { hb.xorpdRR(pr, pr) } }
-                else { hb.xorpdRR(0, 0); hb.movsdStoreMem(x64_v3.RSP, spillBase + sp, 0) }
+            if !pl.hasRegSharing {
+                if k == VK_I32 {
+                    if pr >= 0 { if !gprHasLiveIn[pr] { hb.xor32RR(pr, pr) } }
+                    else { hb.xor32RR(x64_v3.RAX, x64_v3.RAX); hb.movStore32(x64_v3.RSP, spillBase + sp, x64_v3.RAX) }
+                } else if k == VK_F64 {
+                    if pr >= 0 { if !xmmHasLiveIn[pr] { hb.xorpdRR(pr, pr) } }
+                    else { hb.xorpdRR(0, 0); hb.movsdStoreMem(x64_v3.RSP, spillBase + sp, 0) }
+                }
             }
             continue
         }
@@ -4460,12 +4507,14 @@ pub fn emitTier2Loop(
     }
     var knownShapeDom = array(pl.numVregs, js_val.NO_SHAPE)
     var knownCap7Dom = array(pl.numVregs, false)
+    var skipEmitUntil = -1
 
     for lp in 0..flatLen {
         // A join that reads ACC expects it boxed. Jumps box on their own edge; this is the
         // fall-through edge, emitted before the label so the jumps do not run it.
         if pl.targetNeedsBoxAcc[lp] && ak != AK_NONE && ak != AK_BOX { emitBoxAcc(hb, ak) }
         t2PcOff[lp] = hb.pos()
+        if lp <= skipEmitUntil { continue }
         if lp == 0 { emitT2StatInc(hb, statSlotAddr, 8) } // iters++
         if pl.isIntTarget[lp] {
             ak = if pl.targetNeedsBoxAcc[lp] { AK_BOX } else { AK_NONE }
@@ -5143,6 +5192,25 @@ pub fn emitTier2Loop(
         if op == js_bc.OP_INC_R || op == js_bc.OP_DEC_R {
             let isInc = op == js_bc.OP_INC_R
             let k = pl.vk[a]; let pr = pl.physReg[a]; let sp = pl.spillOff[a]
+            if !isInc && pl.noOvInc[lp] && k == VK_I32 && pr >= 0 {
+                // LexJS v4: Fuse `DEC_R r; (skipped*); LDA_SMI 0; JMP_GE_R r -> exit` into `sub pr, 1; jl exit`!
+                var lp1 = lp + 1
+                while lp1 < flatLen && pl.skipPc[lp1] && !pl.isIntTarget[lp1] { lp1 += 1 }
+                if lp1 < flatLen && !pl.isIntTarget[lp1] && pl.guardKind[lp1] == GK_NONE &&
+                   pl.ops[lp1] == js_bc.OP_LDA_SMI && pl.decSbx[lp1] == 0 {
+                    var lp2 = lp1 + 1
+                    while lp2 < flatLen && pl.skipPc[lp2] && !pl.isIntTarget[lp2] { lp2 += 1 }
+                    if lp2 < flatLen && !pl.isIntTarget[lp2] && pl.guardKind[lp2] == GK_NONE &&
+                       pl.ops[lp2] == js_bc.OP_JMP_GE_R && pl.decA[lp2] == a && pl.flatJmpTgt[lp2] < 0 {
+                        hb.sub32Imm(pr, 1)
+                        let jExit = hb.jccRel32(x64_v3.CC_L)
+                        recordExit(mut &exits, pl.exitTargetPc[lp2], AK_NONE, jExit, &activeAlias)
+                        ak = AK_NONE
+                        skipEmitUntil = lp2
+                        continue
+                    }
+                }
+            }
             if k == VK_I32 && pr >= 0 {
                 if pl.noOvInc[lp] {
                     if isInc { hb.add32Imm(pr, 1) } else { hb.sub32Imm(pr, 1) }
@@ -6180,6 +6248,16 @@ pub fn emitTier2Loop(
     // ---- 3. Loop Exit Epilogues ----
     for ei in 0..len(exits) {
         let ex = &exits[ei]
+        if ex.targetPc == endPc + 1 {
+            // LexJS v4: Emit normal loop exit epilogue INLINE in `hb` (kills 8MB cold jump on 27.86M am3 exits!)
+            let epPos = hb.pos()
+            for ji in 0..len(ex.hotJumps) { hb.patchRel32(ex.hotJumps[ji], epPos) }
+            let needAcc = ex.akAtExit != AK_NONE
+            if needAcc { emitBoxAcc(hb, ex.akAtExit) }
+            emitSpillAndRestore(hb, pl, arrFrameBytes, globSaveBase, spillBase, needAcc, true, -1, &ex.aliasVregs, &ex.aliasArrs)
+            append(mut &pcPatches, T2PcPatch{at: hb.jmpRel32(), targetPc: ex.targetPc, inCold: false})
+            continue
+        }
         let epPos = cb.pos()
         for ji in 0..len(ex.hotJumps) {
             append(mut &coldLinks, T2ColdLink{hotPatchAt: ex.hotJumps[ji], coldTarget: epPos})
