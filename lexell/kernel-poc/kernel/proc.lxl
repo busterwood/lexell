@@ -28,6 +28,7 @@ import "./pty"
 import "./nvme"
 import "./mm"
 import "./seccomp"
+import "./ffdc"
 
 const SYS_CLONE: u64            = 56
 const CLONE_THREAD: u64         = 0x0001_0000
@@ -2929,6 +2930,18 @@ fn handleFdProxyMmAuxOp(
         if mm.mmResolveFault(core, pm, lSlot, cmd.arg2, cmd.arg1) ||
            tryResolveFileRoFaultFromDataCache(core, pm, cr3, cmd.arg2, cmd.arg1) {
             rv = u64(0)
+        } else if mm.isOomFault(core, pm, lSlot, cmd.arg2, cmd.arg1) {
+            let vIdx = oomSelectVictim(core, lSlot)
+            if vIdx >= 0 && core.pendingExitGroupFlag == 0 {
+                recordOomFfdc(core, vIdx, lSlot)
+                core.pendingExitGroupSlot = u16(vIdx)
+                core.pendingExitGroupCode = u64(0)
+                core.pendingExitGroupSig  = byte(9)
+                core.pendingExitGroupFlag = byte(1)
+                rv = u64(0)
+            } else {
+                rv = u64(mm.classifySegvCode(core, pm, lSlot, cmd.arg2, cmd.arg1))
+            }
         } else {
             let reqPhys = core.pathScratchPhys + u64(8) * pmm.PAGE_SIZE
             let rw = pm.sliceMut[u64](reqPhys, 80)
@@ -10522,6 +10535,121 @@ pub fn exitGroupOnly(
         return
     }
     finishTaskOnly(core, txPeer, rxPeer, pm, idx, exitCode, termSig)
+}
+
+pub fn isLexFsServer(core: &tcb.CoreLocal, idx: int): bool {
+    if idx < 0 || idx >= core.tcbLoopEnd() { return false }
+    let t = core.tcbPtrRo(idx)
+    for slot in 0..lexfs.MAX_CORE_LEXFS_SLOTS {
+        if slot > 0 && core.extraLexFsSlots[slot - 1] == 0 { continue }
+        let fs = core.lexfsPtrRo(slot)
+        if fs.mounted != 0 && int(fs.serverTcbIdx) == idx && fs.serverGen == t[0].generation {
+            return true
+        }
+        if slot == 0 && core.coreId == 0 && fs.starting != 0 && t[0].isDaemon {
+            return true
+        }
+    }
+    return false
+}
+
+pub fn oomSelectVictim(core: &tcb.CoreLocal, requesterIdx: int): int {
+    let nEnd = core.tcbLoopEnd()
+    var bestIdx: int = -1
+    var bestQos: byte = 0
+    var bestMem: u32 = 0
+    var bestIsNonReq = false
+    for i in 0..nEnd {
+        let t = core.tcbPtrRo(i)
+        match t[0].state {
+            tcb.TaskState.Free, tcb.TaskState.Zombie { continue }
+            else {}
+        }
+        if t[0].isThread { continue }
+        if t[0].id <= u16(1) { continue }
+        if isLexFsServer(core, i) { continue }
+        let qos = t[0].enclave.qosClass
+        if qos == wlm.QOS_CRITICAL_SYS { continue }
+        match t[0].cont {
+            tcb.SyscallCont.WaitRemoteExit(_, _) { continue }
+            else {}
+        }
+        let mem = t[0].mm.memUsedPages
+        if mem == u32(0) { continue }
+        let isNonReq = (i != requesterIdx)
+        var take = false
+        if bestIdx < 0 {
+            take = true
+        } else if qos > bestQos {
+            take = true
+        } else if qos == bestQos {
+            if mem > bestMem {
+                take = true
+            } else if mem == bestMem && isNonReq && !bestIsNonReq {
+                take = true
+            }
+        }
+        if take {
+            bestIdx = i
+            bestQos = qos
+            bestMem = mem
+            bestIsNonReq = isNonReq
+        }
+    }
+    return bestIdx
+}
+
+fn recordOomFfdc(core: mut &tcb.CoreLocal, victimIdx: int, requesterIdx: int) {
+    let vQos = core.tcbPtrRo(victimIdx)[0].enclave.qosClass
+    let vId = core.tcbPtrRo(victimIdx)[0].id
+    let vGen = core.tcbPtrRo(victimIdx)[0].generation
+    let vRip = core.tcbPtrRo(victimIdx)[0].regs.rip
+    let vRsp = core.tcbPtrRo(victimIdx)[0].regs.rsp
+    let vMem = u64(core.tcbPtrRo(victimIdx)[0].mm.memUsedPages)
+    let whereStr: &str = "oom_kill"
+    let msgStr: &str = "per-core OOM victim terminated"
+    let cd = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)
+    let _fseq = cd[0].ffdc.capture(
+        arch.loadAcquireU64(&core.ticks),
+        core.coreId,
+        byte(victimIdx),
+        ffdc.TRAP_OOM,
+        vQos,
+        vId,
+        vGen,
+        core.lastSyscallNo,
+        vRip,
+        vRsp,
+        vMem,
+        u64(requesterIdx),
+        whereStr.bytes(),
+        msgStr.bytes()
+    )
+}
+
+pub fn tryOomReclaim(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    rxPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper,
+    requesterIdx: int
+): bool {
+    let victimIdx = oomSelectVictim(core, requesterIdx)
+    if victimIdx < 0 { return false }
+
+    recordOomFfdc(core, victimIdx, requesterIdx)
+
+    let reqIsThread = core.tcbPtrRo(requesterIdx)[0].isThread
+    let reqLeaderCore = core.tcbPtrRo(requesterIdx)[0].leaderCore
+    let reqLeaderIdx = int(core.tcbPtrRo(requesterIdx)[0].fdLeaderIdx)
+    let victimIsReqGroup = (victimIdx == requesterIdx) ||
+        (reqIsThread && reqLeaderCore == core.coreId && reqLeaderIdx == victimIdx)
+    let prevFree = mm.poolFreePages(core)
+    exitGroupOnly(core, txPeer, rxPeer, pm, victimIdx, u64(0), u64(9))
+    if victimIsReqGroup {
+        arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
+    }
+    return mm.poolFreePages(core) > prevFree
 }
 
 pub fn servicePendingGroupExit(

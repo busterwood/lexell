@@ -80,7 +80,7 @@ enum {
     OP_FLOCK = 20, OP_FCNTL_LK = 21, OP_CLOSE_INODE = 22, OP_FS_PROC_EXIT = 23,
     OP_GETXATTR = 24, OP_SETXATTR = 25, OP_LISTXATTR = 26, OP_REMOVEXATTR = 27,
     OP_FS_CANCEL_WAIT = 28, OP_IOCTL = 29, OP_POLL = 30, OP_CHOWN = 31,
-    OP_MKNOD_SOCK = 32
+    OP_MKNOD_SOCK = 32, OP_SHRINK_CACHE = 33
 };
 
 struct lexfs_chan_ctrl {
@@ -729,6 +729,78 @@ static void cache_invalidate_all(void) {
     G.dirty_ib_csum_mask = 0;
     G.dirty_sb_csum = 0;
     dirty_ino_reset_all();
+}
+
+static uint64_t g_last_reclaim_miss = 0;
+
+static uint32_t shrink_clean_cache_pages(uint32_t max_reclaim) {
+    if (max_reclaim == 0U || G.valid_slots == 0U || !G.cache_arena || !G.cache_meta) {
+        return 0U;
+    }
+    uint32_t limit = G.num_slots * 2U;
+    uint32_t reclaimed = 0U;
+    uint32_t run_start = 0U;
+    uint32_t run_len = 0U;
+
+    for (uint32_t step = 0; step < limit && reclaimed < max_reclaim; step++) {
+        uint32_t s = G.clock_hand;
+        G.clock_hand++;
+        if (G.clock_hand >= G.num_slots) G.clock_hand = 0U;
+        struct cache_slot_meta *m = &G.cache_meta[s];
+        if (m->valid && !m->dirty && !m->is_meta && m->pin_count == 0U) {
+            if (m->ref_bit) {
+                m->ref_bit = 0U;
+                if (run_len > 0U) {
+                    (void)madvise(slot_ptr(run_start), (size_t)run_len * 4096ULL, MADV_DONTNEED);
+                    run_len = 0U;
+                }
+                continue;
+            }
+            cache_hash_remove(s, m->blk_no);
+            m->valid = 0U;
+            m->is_meta = 0U;
+            m->blk_no = 0ULL;
+            if (G.valid_slots > 0U) G.valid_slots--;
+            reclaimed++;
+            if (run_len > 0U && s == run_start + run_len) {
+                run_len++;
+            } else {
+                if (run_len > 0U) {
+                    (void)madvise(slot_ptr(run_start), (size_t)run_len * 4096ULL, MADV_DONTNEED);
+                }
+                run_start = s;
+                run_len = 1U;
+            }
+        } else if (run_len > 0U) {
+            (void)madvise(slot_ptr(run_start), (size_t)run_len * 4096ULL, MADV_DONTNEED);
+            run_len = 0U;
+        }
+    }
+    if (run_len > 0U) {
+        (void)madvise(slot_ptr(run_start), (size_t)run_len * 4096ULL, MADV_DONTNEED);
+    }
+    return reclaimed;
+}
+
+static void maybe_reclaim_cache(int force_check) {
+    if (G.in_tx_commit || G.valid_slots == 0U || G.num_slots == 0U) return;
+    if (!force_check && (G.cache_misses - g_last_reclaim_miss) < 256ULL) return;
+    g_last_reclaim_miss = G.cache_misses;
+
+    int pressure = 0;
+    if (G.valid_slots > (G.num_slots * 85U) / 100U) {
+        pressure = 1;
+    } else {
+        struct sysinfo si;
+        if (sysinfo(&si) == 0 && si.totalram > 0 && si.freeram < (si.totalram / 8ULL)) {
+            pressure = 1;
+        }
+    }
+    if (pressure) {
+        uint32_t target = G.valid_slots / 4U;
+        if (target < 64U) target = 64U;
+        (void)shrink_clean_cache_pages(target);
+    }
 }
 
 static int32_t alloc_cache_slot(void) {
@@ -4762,10 +4834,21 @@ static void handle_request_inner(
     case OP_SYNC:
         if (sync_ino(hdr->ino, (hdr->flags & 1U) != 0) != 0) {
             hdr->resp_status = -EIO;
-        } else if (fs_all_durable()) {
-            hdr->resp_nlink = 1U;
+        } else {
+            if (fs_all_durable()) hdr->resp_nlink = 1U;
+            if (G.valid_slots > (G.num_slots / 2U)) maybe_reclaim_cache(1);
         }
         break;
+    case OP_SHRINK_CACHE: {
+        uint32_t max_r = (hdr->length > 0ULL)
+            ? (uint32_t)(hdr->length / 4096ULL)
+            : (G.valid_slots / 2U);
+        uint32_t reclaimed = shrink_clean_cache_pages(max_r);
+        hdr->resp_data_len = 0U;
+        hdr->resp_size = (uint64_t)reclaimed * 4096ULL;
+        hdr->resp_status = 0;
+        break;
+    }
     case OP_SHUTDOWN:
         if (sync_tx(1) != 0) hdr->resp_status = -EIO;
         break;
@@ -4788,7 +4871,7 @@ static void handle_request_inner(
         hdr->resp_next_cursor = ((uint64_t)inode_get_gid(inop) << 32) | (uint64_t)inode_get_uid(inop);
         uint32_t npages = (uint32_t)(hdr->length / 4096ULL);
         if (npages > 4096U) npages = 4096U;
-        uint64_t pin_cap = (uint64_t)G.num_slots * 3ULL / 4ULL;
+        uint64_t pin_cap = (uint64_t)G.num_slots / 2ULL;
         if (npages >= 2U && hdr->offset < fsz && G.pinned_ro_pages < pin_cap) {
             uint64_t read_len = (uint64_t)npages * 4096ULL;
             uint64_t rem = fsz - hdr->offset;
@@ -4987,6 +5070,7 @@ static void handle_request(
     }
     handle_request_inner(hdr, path1_page, path2_page, data_buf, bulk_wr_buf, bulk_rd_buf);
     if (G.dev_stale) hdr->resp_status = -ESTALE;
+    else maybe_reclaim_cache(0);
     hdr->cache_bytes = (uint64_t)G.valid_slots * 4096ULL;
     hdr->cache_hits = G.cache_hits;
     hdr->cache_misses = G.cache_misses;
@@ -5444,6 +5528,7 @@ int main(int argc, char **argv) {
                                 ? sync_ino(slot_hdr(shm, sync_slots[0])->ino, (slot_hdr(shm, sync_slots[0])->flags & 1U) != 0)
                                 : sync_tx(0);
                             int all_clean = (grp_rc == 0 && fs_all_durable());
+                            if (grp_rc == 0 && G.valid_slots > (G.num_slots / 2U)) maybe_reclaim_cache(1);
                             for (int si = 0; si < sync_cnt; si++) {
                                 struct lexfs_shm_hdr *ssh = slot_hdr(shm, sync_slots[si]);
                                 ssh->resp_status = (grp_rc != 0) ? -EIO : 0;
@@ -5486,6 +5571,7 @@ int main(int argc, char **argv) {
                 ? sync_ino(slot_hdr(shm, sync_slots[0])->ino, (slot_hdr(shm, sync_slots[0])->flags & 1U) != 0)
                 : sync_tx(0);
             int all_clean = (grp_rc == 0 && fs_all_durable());
+            if (grp_rc == 0 && G.valid_slots > (G.num_slots / 2U)) maybe_reclaim_cache(1);
             for (int si = 0; si < sync_cnt; si++) {
                 struct lexfs_shm_hdr *ssh = slot_hdr(shm, sync_slots[si]);
                 ssh->resp_status = (grp_rc != 0) ? -EIO : 0;
