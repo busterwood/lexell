@@ -1,6 +1,6 @@
 # LexJS
 
-**A clean-room ES6–ES2023 JavaScript engine written in 100% pure Lexell — ~44,200 lines of code, a 2.1 MB standalone CLI, and a two-tier non-SSA x86-64 JIT (Tier-1 baseline + Tier-2 unboxed/AVX2 loop optimizer + native RegExp JIT) that runs 4.0× faster than QuickJS and 2.6× faster than V8 `--jitless` on Octane 2.0.**
+**A clean-room ES6–ES2023 JavaScript engine written in 100% pure Lexell — ~44,200 lines of code, a 2.1 MB standalone CLI, and a two-tier non-SSA x86-64 JIT (Tier-1 baseline + Tier-2 unboxed/AVX2 loop optimizer + native RegExp JIT) that runs 3.4× faster than QuickJS and 2.1× faster than V8 `--jitless` on Octane 2.0.**
 
 LexJS (v3) is built from first principles around modern Linux `x86-64-v3` hardware. Following the same non-SSA philosophy as Lexell's own `lxlc` compiler, it pairs an AST-less single-pass bytecode compiler (with lazy top-level function pre-parsing) with a 4 GB virtual pointer cage, generational garbage collection, hardware-aligned inline caches, a single-pass Tier-1 baseline JIT with value-record scalar replacement and LBBV-style cold-branch stubs, a non-SSA Tier-2 unboxed inner-loop optimizer with forward `Fact`-pass bounds-check elimination and 4-wide AVX2/FMA3 vectorization, and a native `x86-64` RegExp JIT under strict `W^X` memory protection.
 
@@ -14,7 +14,7 @@ LexJS (v3) is built from first principles around modern Linux `x86-64-v3` hardwa
 
 ## What makes it different
 
-- **Fast without an SSA IR.** At a fixed **3.8 GHz** clock (turbo boost off, eliminating thermal variance), LexJS scores **14,180** geomean on **Octane 2.0 (17/17)** — **4.01× faster than QuickJS** (`3,540`, winning **17/17**) and **2.56× faster than V8 `--jitless`** (`5,549`, winning **12/17**), reaching **26.5× QuickJS / 95% of V8 JIT** on `Box2D` (`123,620`) and **6.6× QuickJS / 36% of V8 JIT** on `NavierStokes` (`16,669`). On **SunSpider 1.0.2 (26/26)**, LexJS finishes in **190.3 ms** total — **2.38× faster than QuickJS** (`452.0 ms`, winning **26/26**), **1.77× faster than V8 `--jitless`** (`336.6 ms`, winning **21/26**), and faster than full **V8 JIT** on **8 of 26** tests.
+- **Fast without an SSA IR.** At a fixed **3.8 GHz** clock (turbo boost off, eliminating thermal variance), LexJS scores **12,098** geomean on **Octane 2.0 (17/17)** — **3.41× faster than QuickJS** (`3,547`, winning **17/17**) and **2.15× faster than V8 `--jitless`** (`5,627`, winning **12/17**), reaching **7.2× QuickJS / 36% of V8 JIT** on `NavierStokes` (`16,702`). On **SunSpider 1.0.2 (26/26)**, LexJS finishes in **192.6 ms** total — **2.32× faster than QuickJS** (`447.1 ms`, winning **25/26**), **1.72× faster than V8 `--jitless`** (`331.1 ms`, winning **20/26**), and faster than full **V8 JIT** on **8 of 26** tests.
 - **Compact, readable codebase.** The entire core engine — NaN-boxed value representation, 4 GB pointer-cage GC, single-pass ES6–ES2023 compiler, bytecode VM, Tier-1 x86-64 JIT, non-SSA Tier-2 unboxed/AVX2 loop optimizer, x86-64-v3/AVX2/FMA3 assembler, native RegExp JIT, backtracking RegExp engine, and JSON parser — is **44,243 lines of pure Lexell** across 11 files, compiling to a **2.1 MB** native CLI executable with no C++ or LLVM dependency.
 - **Zero-AST single-pass compilation with lazy parsing.** JavaScript source compiles directly to 32-bit register+accumulator bytecode in one pass without building an intermediate syntax tree, while cold top-level function bodies are pre-scanned lazily and compiled on first invocation (`CodeLoad` 33,532).
 - **Non-SSA Tier-2 loop optimizer & 4-wide AVX2/FMA3 vectorization.** Hot inner loops compile directly from bytecode into unboxed `int32`/`float64` x86-64 machine code with register allocation, LICM array/invariant hoisting, bytecode-level `FlatLoop` inlining, a forward `Fact` pass for preheader bounds-check & overflow elimination, and a transactional straight-line 4-wide AVX2 + FMA3 vectorizer (`NavierStokes` +63%, `Float64Array` & dense JS `Array` kernels).
@@ -25,44 +25,44 @@ LexJS (v3) is built from first principles around modern Linux `x86-64-v3` hardwa
 
 ## Benchmarks
 
-Measured on an **AMD Ryzen 7 8745HS** running Linux `x86_64` at a **fixed 3.8 GHz clock** (CPU turbo boost disabled to eliminate thermal throttling variance) via [`lexweb/benchmarks/run_js_bench.py`](lexweb/benchmarks/run_js_bench.py) (19 December 2026). All four engines ran on the same machine at the same fixed clock with the same unmodified benchmark suites:
+Measured on an **AMD Ryzen 7 8745HS** running Linux `x86_64` at a **fixed 3.8 GHz clock** (CPU turbo boost disabled to eliminate thermal throttling variance) via [`lexweb/benchmarks/run_js_bench.py`](lexweb/benchmarks/run_js_bench.py) (23 December 2026). All four engines ran on the same machine at the same fixed clock with the same unmodified benchmark suites:
 
 - **LexJS v3** — `lexjs/cli/lexjs_cli.lxl` compiled with `lxlc -O` (2.1 MB binary / 2.0 MB stripped, 3-run median)
 - **QuickJS** — Fabrice Bellard's QuickJS (`2026-06-04`, C bytecode interpreter)
 - **V8 `--jitless`** — Node.js `v26.14.0` running V8's Ignition bytecode interpreter without JIT
 - **V8 JIT** — Node.js `v26.14.0` running V8's full multi-tier optimizing JIT (Sparkplug + Maglev + TurboFan) as the reference ceiling
 
-> **Engine revision note.** The reference table was recorded on 19 December 2026. The adaptive semi-space Nursery/GC pacing and cached string-hash work merged afterward were verified at the same fixed 3.8 GHz clock; they reduce GC collections/minor-GC time (e.g. `PdfJS` minor collections ~63→~50) and improve `Splay` (~+10% in a 3-round pinned-core comparison), while suite-level Octane and SunSpider totals remain within the machine's ~1–2% run-to-run noise.
+> **Correction (23 December 2026).** Tables published before this date gave Octane `Box2D` about 123,000 and a geomean of 14,180. Those figures were invalid: a Tier-2 miscompile and a wrong `>=` on objects left the simulation computing no contacts. With correct results `Box2D` scores about 9,800, and the geomean is lower to match.
 
 ### Headline summary (fixed 3.8 GHz)
 
 | Suite | Metric | LexJS v3 | QuickJS | V8 `--jitless` | V8 JIT | LexJS vs QuickJS | LexJS vs V8 `--jitless` |
 |---|---|---:|---:|---:|---:|---:|---:|
-| **Octane 2.0** (17/17) | Geomean score (higher is better) | **14,180** | 3,540 | 5,549 | 72,523 | **4.01× faster** (17/17 wins) | **2.56× faster** (12/17 wins) |
-| **SunSpider 1.0.2** (26/26) | Total median ms (lower is better) | **190.3 ms** | 452.0 ms | 336.6 ms | 154.4 ms | **2.38× faster** (26/26 wins) | **1.77× faster** (21/26 wins) |
+| **Octane 2.0** (17/17) | Geomean score (higher is better) | **12,098** | 3,547 | 5,627 | 75,040 | **3.41× faster** (17/17 wins) | **2.15× faster** (12/17 wins) |
+| **SunSpider 1.0.2** (26/26) | Total median ms (lower is better) | **192.6 ms** | 447.1 ms | 331.1 ms | 151.8 ms | **2.32× faster** (25/26 wins) | **1.72× faster** (20/26 wins) |
 
 ### Octane 2.0 (17/17 passing — fixed 3.8 GHz, higher score is better)
 
 | Benchmark | LexJS v3 | QuickJS | V8 `--jitless` | V8 JIT | LexJS / QuickJS | LexJS / V8 `--jitless` |
 |---|---:|---:|---:|---:|---:|---:|
-| `Richards` | **13,821** | 1,399 | 2,019 | 50,793 | **9.88×** | **6.85×** |
-| `DeltaBlue` | **8,708** | 1,189 | 2,067 | 106,543 | **7.32×** | **4.21×** |
-| `Crypto` | **11,116** | 1,304 | 1,562 | 49,890 | **8.52×** | **7.12×** |
-| `RayTrace` | **13,046** | 2,471 | 5,055 | 130,460 | **5.28×** | **2.58×** |
-| `EarleyBoyer` | **17,356** | 3,247 | 7,881 | 93,734 | **5.35×** | **2.20×** |
-| `RegExp` | **1,193** | 447 | 2,875 | 11,670 | **2.67×** | 0.41× |
-| `Splay` | **5,802** | 4,849 | 9,046 | 47,900 | **1.20×** | 0.64× |
-| `SplayLatency` | **17,351** | 12,756 | 18,237 | 121,432 | **1.36×** | 0.95× |
-| `NavierStokes` | **16,669** | 2,542 | 2,169 | 46,801 | **6.56×** | **7.69×** |
-| `PdfJS` | **7,535** | 6,223 | 10,438 | 74,552 | **1.21×** | 0.72× |
-| `Mandreel` | **7,568** | 1,169 | 1,311 | 65,383 | **6.47×** | **5.77×** |
-| `MandreelLatency` | **28,816** | 9,015 | 8,595 | 89,021 | **3.20×** | **3.35×** |
-| `Gameboy` | **29,482** | 8,705 | 9,508 | 127,035 | **3.39×** | **3.10×** |
-| `CodeLoad` | **33,532** | 19,161 | 47,489 | 48,056 | **1.75×** | 0.71× |
-| `Box2D` | **123,620** | 4,661 | 5,290 | 129,584 | **26.52×** | **23.37×** |
-| `zlib` | **10,575** | 2,067 | 2,351 | 108,149 | **5.12×** | **4.50×** |
-| `Typescript` | **29,420** | 16,711 | 25,430 | 109,072 | **1.76×** | **1.16×** |
-| **Geomean** | **14,180** | **3,540** | **5,549** | **72,523** | **4.01×** | **2.56×** |
+| `Richards` | **13,055** | 1,398 | 2,014 | 50,768 | **9.34×** | **6.48×** |
+| `DeltaBlue` | **8,476** | 1,200 | 2,081 | 115,667 | **7.06×** | **4.07×** |
+| `Crypto` | **11,096** | 1,269 | 1,574 | 49,633 | **8.74×** | **7.05×** |
+| `RayTrace` | **12,654** | 2,471 | 5,164 | 130,164 | **5.12×** | **2.45×** |
+| `EarleyBoyer` | **19,580** | 3,247 | 8,375 | 106,539 | **6.03×** | **2.34×** |
+| `RegExp` | **1,244** | 452 | 3,016 | 11,934 | **2.75×** | 0.41× |
+| `Splay` | **6,104** | 5,224 | 9,429 | 49,506 | **1.17×** | 0.65× |
+| `SplayLatency` | **17,664** | 13,773 | 18,892 | 125,666 | **1.28×** | 0.93× |
+| `NavierStokes` | **16,702** | 2,335 | 2,102 | 46,152 | **7.15×** | **7.95×** |
+| `PdfJS` | **7,252** | 6,426 | 10,658 | 79,352 | **1.13×** | 0.68× |
+| `Mandreel` | **7,555** | 1,097 | 1,257 | 66,993 | **6.89×** | **6.01×** |
+| `MandreelLatency` | **28,165** | 8,199 | 8,493 | 97,749 | **3.44×** | **3.32×** |
+| `Gameboy` | **28,745** | 8,844 | 9,533 | 128,045 | **3.25×** | **3.02×** |
+| `CodeLoad` | **27,523** | 19,959 | 48,216 | 48,943 | **1.38×** | 0.57× |
+| `Box2D` | **9,831** | 4,841 | 5,697 | 138,398 | **2.03×** | **1.73×** |
+| `zlib` | **10,504** | 2,059 | 2,350 | 107,314 | **5.10×** | **4.47×** |
+| `Typescript` | **29,639** | 16,868 | 25,184 | 113,238 | **1.76×** | **1.18×** |
+| **Geomean** | **12,098** | **3,547** | **5,627** | **75,040** | **3.41×** | **2.15×** |
 
 ### SunSpider 1.0.2 (26/26 passing — fixed 3.8 GHz, median of 3 runs, lower ms is better)
 
@@ -70,39 +70,39 @@ Tests marked with `★` are faster than full **V8 JIT** as well as QuickJS and V
 
 | Benchmark | LexJS v3 (ms) | QuickJS (ms) | V8 `--jitless` (ms) | V8 JIT (ms) | Speedup vs QuickJS |
 |---|---:|---:|---:|---:|---:|
-| `3d-cube` | **9.99** | 16.61 | 20.18 | 7.54 | **1.66×** |
-| `3d-morph` | **8.27** | 13.85 | 16.89 | 7.96 | **1.67×** |
-| `3d-raytrace` | **10.88** | 13.08 | 16.16 | 8.61 | **1.20×** |
-| `access-binary-trees` ★ | **1.31** | 8.88 | 5.79 | 2.26 | **6.76×** |
-| `access-fannkuch` | **6.70** | 33.24 | 34.92 | 6.09 | **4.96×** |
-| `access-nbody` ★ | **4.20** | 15.62 | 17.70 | 5.30 | **3.72×** |
-| `access-nsieve` ★ | **4.13** | 17.00 | 10.26 | 6.89 | **4.12×** |
-| `bitops-3bit-bits-in-byte` | **1.21** | 8.13 | 6.66 | 0.94 | **6.71×** |
-| `bitops-bits-in-byte` ★ | **1.50** | 12.90 | 13.27 | 1.51 | **8.60×** |
-| `bitops-bitwise-and` | **3.66** | 7.93 | 13.66 | 1.54 | **2.17×** |
-| `bitops-nsieve-bits` ★ | **2.78** | 12.92 | 20.45 | 7.88 | **4.65×** |
-| `controlflow-recursive` ★ | **0.79** | 6.02 | 6.25 | 1.38 | **7.63×** |
-| `crypto-aes` | **9.79** | 13.53 | 14.55 | 7.40 | **1.38×** |
-| `crypto-md5` | **4.48** | 6.47 | 6.58 | 2.04 | **1.44×** |
-| `crypto-sha1` | **2.69** | 6.54 | 6.73 | 2.41 | **2.43×** |
-| `date-format-tofte` | **11.54** | 25.06 | 11.14 | 7.71 | **2.17×** |
-| `date-format-xparb` | **11.97** | 15.20 | 6.25 | 7.20 | **1.27×** |
-| `math-cordic` ★ | **2.83** | 17.99 | 16.71 | 6.02 | **6.35×** |
-| `math-partial-sums` ★ | **5.84** | 9.64 | 12.75 | 10.80 | **1.65×** |
-| `math-spectral-norm` | **1.66** | 7.62 | 8.64 | 1.22 | **4.58×** |
-| `regexp-dna` | **7.36** | 79.63 | 9.87 | 3.98 | **10.82×** |
-| `string-base64` | **7.70** | 12.40 | 7.73 | 6.91 | **1.61×** |
-| `string-fasta` | **10.95** | 19.50 | 11.72 | 8.10 | **1.78×** |
-| `string-tagcloud` | **21.91** | 23.27 | 14.65 | 9.98 | **1.06×** |
-| `string-unpack-code` | **27.01** | 39.04 | 18.92 | 14.43 | **1.45×** |
-| `string-validate-input` | **9.15** | 9.97 | 8.18 | 8.31 | **1.09×** |
-| **Total** | **190.3 ms** | **452.0 ms** | **336.6 ms** | **154.4 ms** | **2.38×** |
+| `3d-cube` | **10.18** | 16.78 | 19.51 | 7.48 | **1.65×** |
+| `3d-morph` | **7.94** | 13.84 | 17.08 | 7.88 | **1.74×** |
+| `3d-raytrace` | **11.70** | 13.53 | 16.33 | 8.53 | **1.16×** |
+| `access-binary-trees` ★ | **1.22** | 8.75 | 5.74 | 2.21 | **7.15×** |
+| `access-fannkuch` | **6.58** | 33.46 | 36.00 | 6.09 | **5.08×** |
+| `access-nbody` ★ | **4.22** | 15.42 | 17.76 | 5.29 | **3.66×** |
+| `access-nsieve` ★ | **4.03** | 17.04 | 10.17 | 6.82 | **4.23×** |
+| `bitops-3bit-bits-in-byte` | **1.21** | 7.74 | 6.48 | 0.93 | **6.40×** |
+| `bitops-bits-in-byte` ★ | **1.43** | 14.33 | 12.23 | 1.52 | **9.99×** |
+| `bitops-bitwise-and` | **3.77** | 7.99 | 14.36 | 1.49 | **2.12×** |
+| `bitops-nsieve-bits` ★ | **2.83** | 12.36 | 19.31 | 7.79 | **4.37×** |
+| `controlflow-recursive` ★ | **0.75** | 6.06 | 6.22 | 1.44 | **8.05×** |
+| `crypto-aes` | **10.56** | 12.99 | 15.00 | 7.38 | **1.23×** |
+| `crypto-md5` | **4.18** | 6.85 | 6.63 | 2.11 | **1.64×** |
+| `crypto-sha1` | **2.68** | 5.93 | 6.66 | 2.32 | **2.21×** |
+| `date-format-tofte` | **10.29** | 24.30 | 10.63 | 7.61 | **2.36×** |
+| `date-format-xparb` | **12.71** | 15.05 | 6.06 | 6.73 | **1.18×** |
+| `math-cordic` ★ | **2.68** | 18.70 | 16.73 | 5.58 | **6.98×** |
+| `math-partial-sums` ★ | **5.50** | 9.45 | 13.56 | 10.20 | **1.72×** |
+| `math-spectral-norm` | **1.66** | 7.89 | 8.64 | 1.18 | **4.75×** |
+| `regexp-dna` | **7.66** | 77.43 | 6.58 | 3.89 | **10.11×** |
+| `string-base64` | **8.55** | 12.09 | 8.06 | 6.84 | **1.41×** |
+| `string-fasta` | **11.87** | 18.57 | 11.98 | 8.17 | **1.56×** |
+| `string-tagcloud` | **21.88** | 22.61 | 15.97 | 9.92 | **1.03×** |
+| `string-unpack-code` | **26.67** | 38.27 | 15.31 | 14.24 | **1.44×** |
+| `string-validate-input` | **9.81** | 9.72 | 8.13 | 8.21 | 0.99× |
+| **Total** | **192.6 ms** | **447.1 ms** | **331.1 ms** | **151.8 ms** | **2.32×** |
 
 ### Where others are ahead
 
-- **Full V8 JIT (`72,523` Octane geomean, `154.4 ms` SunSpider)** remains ~5.1× faster than LexJS on Octane because V8 applies whole-function sea-of-nodes SSA optimization, interprocedural escape analysis, and concurrent/incremental GC across millions of lines of C++. LexJS narrows that gap substantially on numeric/physics kernels (`Box2D` **95%** of V8 JIT, `NavierStokes` **36%**, `MandreelLatency` **32%**) and beats V8 JIT on **8/26** short-lived SunSpider scripts where instant compilation wins.
-- **Heavy regular expressions (`RegExp`, `regexp-dna`)**: LexJS's native x86-64 RegExp JIT (`js_regex_jit.lxl`) beats QuickJS by **2.67×** on Octane `RegExp` and **10.82×** on `regexp-dna`, while trailing V8's multi-pass Irregexp compiler on complex backtracking/alternation patterns.
-- **Allocation-heavy & string/date microbenchmarks (`Splay`, `PdfJS`, `date-format-xparb`, `string-unpack-code`)**: Incremental Old-Gen GC tuning keeps `SplayLatency` ahead of QuickJS (`17,351` vs `12,756`, close to V8 `--jitless` `18,237`), and inline caches for properties of built-in function objects (`Date.dayNames`, `String.fromCharCode`), short-string and inherited-method `obj[key]` lookups, and pooled rope slots took `date-format-xparb` from `23.07 ms` to `11.97 ms` (now ahead of QuickJS) and `string-base64` from `12.01 ms` to `7.70 ms`. V8's generational/concurrent collector and flat-string fast paths remain ahead on `Splay` throughput, `date-format-xparb`, and `string-unpack-code`.
+- **Full V8 JIT (`75,040` Octane geomean, `151.8 ms` SunSpider)** remains ~6.2× faster than LexJS on Octane because V8 applies whole-function sea-of-nodes SSA optimization, interprocedural escape analysis, and concurrent/incremental GC across millions of lines of C++. LexJS comes closest on numeric kernels (`NavierStokes` **36%** of V8 JIT, `MandreelLatency` **29%**); the float- and allocation-heavy `Box2D` is at **7%**. It beats V8 JIT on **8/26** short-lived SunSpider scripts where instant compilation wins.
+- **Heavy regular expressions (`RegExp`, `regexp-dna`)**: LexJS's native x86-64 RegExp JIT (`js_regex_jit.lxl`) beats QuickJS by **2.75×** on Octane `RegExp` and **10.11×** on `regexp-dna`, while trailing V8's multi-pass Irregexp compiler on complex backtracking/alternation patterns.
+- **Allocation-heavy & string/date microbenchmarks (`Splay`, `PdfJS`, `date-format-xparb`, `string-unpack-code`)**: Incremental Old-Gen GC tuning keeps `SplayLatency` ahead of QuickJS (`17,664` vs `13,773`, close to V8 `--jitless` `18,892`), and inline caches for properties of built-in function objects (`Date.dayNames`, `String.fromCharCode`), short-string and inherited-method `obj[key]` lookups, and pooled rope slots brought `date-format-xparb` ahead of QuickJS and cut `string-base64` by about a third. V8's generational/concurrent collector and flat-string fast paths remain ahead on `Splay` throughput, `date-format-xparb`, and `string-unpack-code`.
 
 ## How it works
 
@@ -148,10 +148,10 @@ The standalone CLI binary is **2.1 MB** (`2.0 MB` stripped, `lxlc -O`) compared 
 
 | Engine | Core source LOC | Files | Relative size | Octane 2.0 (3.8 GHz) | Octane / 1K LOC |
 |---|---:|---:|---:|---:|---:|
-| **LexJS v3** (`lexjs/*.lxl`, 2-tier JIT + RegExp JIT) | **44,243** | **11** | **1.0×** | **14,180** | **320** |
-| **QuickJS** (`2026-06-04`, core `.c`/`.h`, no JIT) | 82,256 *(133,771 w/ `intl/`)* | 15 | 1.9× *(3.0×)* | 3,540 | 43 |
-| **V8** (`src/` + `include/`, x64 JS-only, excl. `wasm/` & other arches) | 1,334,748 | 2,912 | 30.2× | 5,549 (`--jitless`) / 72,523 (JIT) | 4.2 / 54 |
-| **V8** (`src/` + `include/`, all targets + WebAssembly) | 1,936,216 | 3,410 | 43.8× | 5,549 (`--jitless`) / 72,523 (JIT) | 2.9 / 37 |
+| **LexJS v3** (`lexjs/*.lxl`, 2-tier JIT + RegExp JIT) | **44,243** | **11** | **1.0×** | **12,098** | **273** |
+| **QuickJS** (`2026-06-04`, core `.c`/`.h`, no JIT) | 82,256 *(133,771 w/ `intl/`)* | 15 | 1.9× *(3.0×)* | 3,547 | 43 |
+| **V8** (`src/` + `include/`, x64 JS-only, excl. `wasm/` & other arches) | 1,334,748 | 2,912 | 30.2× | 5,627 (`--jitless`) / 75,040 (JIT) | 4.2 / 56 |
+| **V8** (`src/` + `include/`, all targets + WebAssembly) | 1,936,216 | 3,410 | 43.8× | 5,627 (`--jitless`) / 75,040 (JIT) | 2.9 / 39 |
 
 For scale, V8's `src/regexp/` subsystem alone (**50,225 LOC**) is larger than the entire LexJS v3 engine (**44,243 LOC**), `src/maglev/` alone is **124,732 LOC** (`2.8×`), and `src/compiler/` alone is **356,628 LOC** (`8.1×`).
 
@@ -222,6 +222,10 @@ LXL_CHECK=1 ./lexjs/out/test_v3_m3
 # Embedding & safety suite: host objects, DOM hooks, re-entrant JIT, quota, ArrayBuffer GC, OOM
 ./lexell/compiler/out/lxlc -O -o lexjs/out/test_v3_embed lexjs/tests/test_v3_embed.lxl
 LXL_CHECK=1 ./lexjs/out/test_v3_embed
+
+# Differential checks against node (interpreter and JIT)
+lexjs/tests/diff/run.sh lexweb/out/lexjs-cli
+lexjs/tests/fuzz/run.sh lexweb/out/lexjs-cli 1 500   # random hot loops
 ```
 
 ### Reproduce the public benchmarks
