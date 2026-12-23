@@ -2865,38 +2865,69 @@ pub fn (vm: mut &Vm) natRegExpExec(thisVal: js_val.JsVal, winBase: int, argc: in
     return vm.execRegexVal(js_val.asObjOff(thisVal), inputVal, true)
 }
 
-// Zero-Nursery-allocating express miss probe for RegExp.prototype.exec():
-// Returns true iff guaranteed NO MATCH (updates global lastIndex = 0 if needed), skipping Nursery sync completely!
-pub fn (vm: mut &Vm) execRegexFastMissCheck(thisVal: js_val.JsVal, winBase: int, argc: int): bool {
-    if !js_val.isObj(thisVal) { return false }
+// Single-pass express RegExp.prototype.exec() for Tier-1 JIT bridge:
+// Zero Nursery sync on miss; syncs Nursery ONLY when allocating the match result array!
+pub fn (vm: mut &Vm) natRegExpExecExpress(thisVal: js_val.JsVal, winBase: int, argc: int, liveTop: int): js_val.JsVal {
     let reOff = js_val.asObjOff(thisVal)
-    if vm.h.cellShape(reOff) != js_cage.SCHEMA_REGEXP { return false }
     let idx = int(vm.h.cellAuxRaw(reOff))
-    if idx < 0 || idx >= len(vm.regexes) { return true }
+    if idx < 0 || idx >= len(vm.regexes) { return js_val.JS_NULL }
     let isGlobal = vm.regexes[idx].global
     let inputVal = if argc >= 1 { vm.toStringVal(vm.stkGet(winBase + 1)) } else { vm.h.newStrInterned("undefined") }
+
+    // 1. Ultra-fast non-global case-sensitive ^literal (e.g. /^ba/ x 987k)
     if !isGlobal && vm.regexes[idx].fast.fastKind == js_regex_jit.RE_FAST_ANCHORED_LIT && !vm.regexes[idx].ignoreCase {
         let nl = len(vm.regexes[idx].fast.litBytes)
         if js_val.isInlineStr(inputVal) {
-            if js_val.inlineStrLen(inputVal) < nl { return true }
+            if js_val.inlineStrLen(inputVal) < nl { return js_val.JS_NULL }
             for k in 0..nl {
-                if js_val.inlineStrByte(inputVal, k) != vm.regexes[idx].fast.litBytes[k] { return true }
+                if js_val.inlineStrByte(inputVal, k) != vm.regexes[idx].fast.litBytes[k] { return js_val.JS_NULL }
             }
-            return false
+            vm.h.syncCageNurseryFromMem()
+            vm.setLiveTop(liveTop)
+            vm.h.tempPins[2] = inputVal
+            let arrOff = vm.h.newArray(1, nullPtr(), nullPtr())
+            let buf = vm.h.cellAuxOff(arrOff)
+            vm.h.writeU64(buf + u32(8), vm.h.strSliceVal(vm.h.tempPins[2], 0, nl))
+            vm.h.writeInlineProp(arrOff, 0, js_val.valInt(i32(1)))
+            vm.h.writeInlineProp(arrOff, 1, js_val.valInt(i32(1)))
+            vm.attachRegexMatchBag(arrOff, 0, vm.h.tempPins[2])
+            let rv = vm.h.tempPins[1]
+            vm.h.syncCageNurseryToMem()
+            return rv
         }
         if js_val.isHeapStr(inputVal) {
             let hid = int(js_val.hstrId(inputVal))
             let isHeap = js_val.hstrIsHeap(inputVal)
             if isHeap { vm.h.flattenStr(inputVal) }
-            let sRef: &str = if isHeap { &vm.h.heapStrs[hid].text } else { &vm.h.symNames[hid] }
-            if len(sRef) < nl { return true }
-            let sb = strBytes(sRef)
-            for k in 0..nl {
-                if sb[k] != vm.regexes[idx].fast.litBytes[k] { return true }
+            var matched = true
+            if true {
+                let sRef: &str = if isHeap { &vm.h.heapStrs[hid].text } else { &vm.h.symNames[hid] }
+                if len(sRef) < nl {
+                    matched = false
+                } else {
+                    let sb = strBytes(sRef)
+                    for k in 0..nl {
+                        if sb[k] != vm.regexes[idx].fast.litBytes[k] { matched = false; break }
+                    }
+                }
             }
-            return false
+            if !matched { return js_val.JS_NULL }
+            vm.h.syncCageNurseryFromMem()
+            vm.setLiveTop(liveTop)
+            vm.h.tempPins[2] = inputVal
+            let arrOff = vm.h.newArray(1, nullPtr(), nullPtr())
+            let buf = vm.h.cellAuxOff(arrOff)
+            vm.h.writeU64(buf + u32(8), vm.h.strSliceVal(vm.h.tempPins[2], 0, nl))
+            vm.h.writeInlineProp(arrOff, 0, js_val.valInt(i32(1)))
+            vm.h.writeInlineProp(arrOff, 1, js_val.valInt(i32(1)))
+            vm.attachRegexMatchBag(arrOff, 0, vm.h.tempPins[2])
+            let rv = vm.h.tempPins[1]
+            vm.h.syncCageNurseryToMem()
+            return rv
         }
     }
+
+    // 2. Single-pass Native x86-64 RegExp JIT / RE_FAST_LIT / reqLit
     let ascii = vm.h.ensureFlatAscii(inputVal)
     if ascii && !isNull(vm.reJit.codeBuf) {
         var bufPtr = nullPtr(); var bufOff = 0; var strPtr = 0; var sLen = 0
@@ -2906,20 +2937,50 @@ pub fn (vm: mut &Vm) execRegexFastMissCheck(thisVal: js_val.JsVal, winBase: int,
                 let li = int(vm.toInt32(vm.h.readInlineProp(reOff, 1)))
                 if li < 0 || li > sLen {
                     vm.h.writeInlineProp(reOff, 1, js_val.valInt(i32(0)))
-                    return true
+                    return js_val.JS_NULL
                 }
                 startByte = li
             }
             var adjStart = startByte
-            var ms0 = 0; var me0 = 0
-            let fRes = vm.execRegexFastAscii(idx, bufPtr, bufOff, strPtr, sLen, mut &adjStart, mut &ms0, mut &me0)
+            var m0 = 0; var m1 = 0
+            let fRes = vm.execRegexFastAscii(idx, bufPtr, bufOff, strPtr, sLen, mut &adjStart, mut &m0, mut &m1)
             if fRes == 0 {
                 if isGlobal { vm.h.writeInlineProp(reOff, 1, js_val.valInt(i32(0))) }
-                return true
+                return js_val.JS_NULL
+            }
+            if fRes == 1 {
+                if isGlobal { vm.h.writeInlineProp(reOff, 1, js_val.valInt(i32(m1))) }
+                let nGroups = 1 + vm.regexes[idx].fast.numGroups
+                vm.h.syncCageNurseryFromMem()
+                vm.setLiveTop(liveTop)
+                vm.h.tempPins[2] = inputVal
+                let arrOff = vm.h.newArray(nGroups, nullPtr(), nullPtr())
+                let arrBuf = vm.h.cellAuxOff(arrOff)
+                vm.h.writeInlineProp(arrOff, 0, js_val.valInt(i32(nGroups)))
+                vm.h.writeInlineProp(arrOff, 1, js_val.valInt(i32(1)))
+                let pinIn = vm.h.tempPins[2]
+                let elem0 = if m0 >= 0 && m1 >= m0 { vm.h.strSliceVal(pinIn, m0, m1) } else { js_val.JS_UNDEF }
+                vm.h.writeU64(arrBuf + u32(8), elem0)
+                for g in 1..nGroups {
+                    let gs = vm.reJit.capGet(g * 2)
+                    let ge = vm.reJit.capGet(g * 2 + 1)
+                    let elem = if gs >= 0 && ge >= gs { vm.h.strSliceVal(pinIn, gs, ge) } else { js_val.JS_UNDEF }
+                    vm.h.writeU64(arrBuf + u32(8 + g * 8), elem)
+                }
+                vm.attachRegexMatchBag(arrOff, m0, vm.h.tempPins[2])
+                let rv = vm.h.tempPins[1]
+                vm.h.syncCageNurseryToMem()
+                return rv
             }
         }
     }
-    return false
+
+    // 3. Fallback to general RE2/BT path
+    vm.h.syncCageNurseryFromMem()
+    vm.setLiveTop(liveTop)
+    let rv = vm.execRegexVal(reOff, inputVal, true)
+    vm.h.syncCageNurseryToMem()
+    return rv
 }
 
 pub fn (vm: mut &Vm) natRegExpTest(thisVal: js_val.JsVal, winBase: int, argc: int): js_val.JsVal {
