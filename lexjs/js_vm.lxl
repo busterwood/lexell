@@ -1195,6 +1195,9 @@ pub fn (vm: mut &Vm) toNumber(v: js_val.JsVal): float {
         return 0.0f / 0.0f
     }
     if js_val.isObj(v) {
+        let user = vm.userPrimitive(v)
+        if user != js_val.JS_HOLE { return vm.toNumber(user) }
+        if vm.hasException { return 0.0f / 0.0f }
         let off = js_val.asObjOff(v)
         let sid = vm.h.cellShape(off)
         if sid == js_cage.SCHEMA_DATE {
@@ -1243,6 +1246,8 @@ pub fn (vm: mut &Vm) toStringLex(v: js_val.JsVal): str {
         let f = js_val.asFloat(v)
         if f != f { return "NaN" }
         if f == 0.0f { return "0" }
+        if f == 1.0f / 0.0f { return "Infinity" }
+        if f == -1.0f / 0.0f { return "-Infinity" }
         if f >= -9007199254740992.0f && f <= 9007199254740992.0f {
             let iv = int(f)
             if float(iv) == f { return intToStr(iv) }
@@ -1340,6 +1345,106 @@ fn smallUintToInlineStr(n: int): js_val.JsVal {
     return (js_val.TAG_ISTR_BASE + (u64(k) << 48)) | pay
 }
 
+// ---------------------------------------------------------------- ToPrimitive
+
+// Calls the user function `v[sym]`, if there is one. JS_HOLE when there is none
+// or it returned an object. The receiver sits in a stack slot so a moving GC
+// inside the call keeps it alive.
+fn (vm: mut &Vm) callConversion(recvSlot: int, sym: u32): js_val.JsVal {
+    let method = vm.getPropSlow(vm.stkGet(recvSlot), sym)
+    if vm.hasException || !js_val.isObj(method) { return js_val.JS_HOLE }
+    if vm.h.cellShape(js_val.asObjOff(method)) != js_cage.SCHEMA_CLOSURE { return js_val.JS_HOLE }
+    let prevLive = vm.h.stackLiveSlots
+    let subBase = prevLive + 6
+    if subBase + 16 >= VM_STACK_SLOTS { vm.raiseStackOverflow(); return js_val.JS_HOLE }
+    vm.stkSet(subBase - 3, method)
+    vm.stkSet(subBase - 2, js_val.valInt(i32(0)))
+    vm.stkSet(subBase - 1, js_val.JS_UNDEF)
+    vm.stkSet(subBase, vm.stkGet(recvSlot))
+    vm.setLiveTop(subBase + 8)
+    let rv = vm.invokeVal(method, subBase, 0, false)
+    vm.setLiveTop(prevLive)
+    if vm.hasException || js_val.isObj(rv) { return js_val.JS_HOLE }
+    return rv
+}
+
+// The result of an object's own `valueOf`, else its own `toString`. JS_HOLE when
+// it defines neither (the built-in conversions then apply, with no user code).
+fn (vm: mut &Vm) userPrimitive(v: js_val.JsVal): js_val.JsVal {
+    let sid = vm.h.cellShape(js_val.asObjOff(v))
+    if sid == js_cage.SCHEMA_SYMBOL || vm.hasException { return js_val.JS_HOLE }
+    let prevLive = vm.h.stackLiveSlots
+    let slot = prevLive + 2
+    if slot + 24 >= VM_STACK_SLOTS { return js_val.JS_HOLE }
+    vm.stkSet(slot, v)
+    vm.setLiveTop(slot + 1)
+    var out = vm.callConversion(slot, vm.h.internSym("valueOf"))
+    if out == js_val.JS_HOLE && !vm.hasException { out = vm.callConversion(slot, vm.symToString) }
+    vm.setLiveTop(prevLive)
+    return out
+}
+
+// Whether converting `v` would call a function the page wrote.
+pub fn (vm: mut &Vm) mayRunUserConversion(v: js_val.JsVal): bool {
+    if !js_val.isObj(v) { return false }
+    let off = js_val.asObjOff(v)
+    if vm.h.cellShape(off) == js_cage.SCHEMA_PROXY { return true }
+    let syms = [vm.h.internSym("valueOf"), vm.symToString]
+    for k in 0..2 {
+        let m = vm.h.getProp(off, syms[k])
+        if js_val.isAccessor(m) { return true }
+        if js_val.isObj(m) && vm.h.cellShape(js_val.asObjOff(m)) == js_cage.SCHEMA_CLOSURE { return true }
+    }
+    return false
+}
+
+// ECMAScript ToPrimitive. `dateIsString` is the "default" hint of `+` and `==`,
+// under which a Date converts like a string.
+pub fn (vm: mut &Vm) toPrimitive(v: js_val.JsVal, dateIsString: bool): js_val.JsVal {
+    if !js_val.isObj(v) { return v }
+    let sid = vm.h.cellShape(js_val.asObjOff(v))
+    if sid == js_cage.SCHEMA_SYMBOL { return v }
+    if sid == js_cage.SCHEMA_DATE && dateIsString { return vm.toStringVal(v) }
+    let prevLive = vm.h.stackLiveSlots
+    let slot = prevLive + 2
+    if slot + 24 >= VM_STACK_SLOTS { vm.raiseStackOverflow(); return js_val.JS_UNDEF }
+    vm.stkSet(slot, v)
+    vm.setLiveTop(slot + 1)
+    var out = vm.userPrimitive(v)
+    if out == js_val.JS_HOLE && !vm.hasException {
+        let cur = vm.stkGet(slot)
+        out = if sid == js_cage.SCHEMA_DATE { vm.h.readInlineProp(js_val.asObjOff(cur), 0) } else { vm.toStringVal(cur) }
+    }
+    vm.setLiveTop(prevLive)
+    return if out == js_val.JS_HOLE { js_val.JS_UNDEF } else { out }
+}
+
+// Converts both operands of an operator, left first (`bFirst` swaps that for
+// `>` and `>=`, whose operands arrive exchanged), keeping each rooted while the
+// other's user code runs.
+pub fn (vm: mut &Vm) toPrimitivePair(a: mut &js_val.JsVal, b: mut &js_val.JsVal, dateIsString: bool, bFirst: bool) {
+    let prevLive = vm.h.stackLiveSlots
+    let pin = prevLive + 4
+    if pin + 32 >= VM_STACK_SLOTS { vm.raiseStackOverflow(); return }
+    vm.stkSet(pin, a)
+    vm.stkSet(pin + 1, b)
+    vm.setLiveTop(pin + 2)
+    for k in 0..2 {
+        let i = if bFirst { 1 - k } else { k }
+        let p = vm.toPrimitive(vm.stkGet(pin + i), dateIsString)
+        vm.stkSet(pin + i, p)
+        if vm.hasException { break }
+    }
+    a = vm.stkGet(pin)
+    b = vm.stkGet(pin + 1)
+    vm.setLiveTop(prevLive)
+}
+
+// Objects become primitives before a numeric operator (`- * / % ** & | ^ << >>`).
+pub fn (vm: mut &Vm) numericOperands(a: mut &js_val.JsVal, b: mut &js_val.JsVal) {
+    if js_val.isObj(a) || js_val.isObj(b) { vm.toPrimitivePair(mut &a, mut &b, false, false) }
+}
+
 pub fn (vm: mut &Vm) toStringVal(v: js_val.JsVal): js_val.JsVal {
     if js_val.isStr(v) { return v }
     if js_val.isInt(v) {
@@ -1362,12 +1467,15 @@ pub fn (vm: mut &Vm) opAdd(a: js_val.JsVal, b: js_val.JsVal): js_val.JsVal {
         if sum >= -2147483648 && sum <= 2147483647 { return js_val.valInt(i32(sum)) }
         return js_val.valFloat(float(sum))
     }
-    if js_val.isStr(a) || js_val.isStr(b) {
-        let sa = vm.toStringVal(a)
-        let sb = vm.toStringVal(b)
+    var x = a
+    var y = b
+    if js_val.isObj(x) || js_val.isObj(y) { vm.toPrimitivePair(mut &x, mut &y, true, false) }
+    if js_val.isStr(x) || js_val.isStr(y) {
+        let sa = vm.toStringVal(x)
+        let sb = vm.toStringVal(y)
         return vm.h.concatStr(sa, sb)
     }
-    return js_val.valNum(vm.toNumber(a) + vm.toNumber(b))
+    return js_val.valNum(vm.toNumber(x) + vm.toNumber(y))
 }
 
 pub fn (vm: mut &Vm) opSub(a: js_val.JsVal, b: js_val.JsVal): js_val.JsVal {
@@ -1376,7 +1484,10 @@ pub fn (vm: mut &Vm) opSub(a: js_val.JsVal, b: js_val.JsVal): js_val.JsVal {
         if d >= -2147483648 && d <= 2147483647 { return js_val.valInt(i32(d)) }
         return js_val.valFloat(float(d))
     }
-    return js_val.valNum(vm.toNumber(a) - vm.toNumber(b))
+    var x = a
+    var y = b
+    vm.numericOperands(mut &x, mut &y)
+    return js_val.valNum(vm.toNumber(x) - vm.toNumber(y))
 }
 
 pub fn (vm: mut &Vm) opMul(a: js_val.JsVal, b: js_val.JsVal): js_val.JsVal {
@@ -1385,11 +1496,17 @@ pub fn (vm: mut &Vm) opMul(a: js_val.JsVal, b: js_val.JsVal): js_val.JsVal {
         if p >= -2147483648 && p <= 2147483647 { return js_val.valInt(i32(p)) }
         return js_val.valFloat(float(p))
     }
-    return js_val.valNum(vm.toNumber(a) * vm.toNumber(b))
+    var x = a
+    var y = b
+    vm.numericOperands(mut &x, mut &y)
+    return js_val.valNum(vm.toNumber(x) * vm.toNumber(y))
 }
 
 pub fn (vm: mut &Vm) opDiv(a: js_val.JsVal, b: js_val.JsVal): js_val.JsVal {
-    return js_val.valNum(vm.toNumber(a) / vm.toNumber(b))
+    var x = a
+    var y = b
+    vm.numericOperands(mut &x, mut &y)
+    return js_val.valNum(vm.toNumber(x) / vm.toNumber(y))
 }
 
 pub fn (vm: mut &Vm) opMod(a: js_val.JsVal, b: js_val.JsVal): js_val.JsVal {
@@ -1402,8 +1519,11 @@ pub fn (vm: mut &Vm) opMod(a: js_val.JsVal, b: js_val.JsVal): js_val.JsVal {
             }
         }
     }
-    let af = vm.toNumber(a)
-    let bf = vm.toNumber(b)
+    var x = a
+    var y = b
+    vm.numericOperands(mut &x, mut &y)
+    let af = vm.toNumber(x)
+    let bf = vm.toNumber(y)
     return js_val.valNum(af - (af / bf).trunc() * bf)
 }
 
@@ -1435,6 +1555,16 @@ pub fn (vm: mut &Vm) opEqLoose(a: js_val.JsVal, b: js_val.JsVal): bool {
        (js_val.isNumber(b) && (js_val.isStr(a) || js_val.isBool(a))) ||
        (js_val.isBool(a) && js_val.isBool(b)) {
         return vm.toNumber(a) == vm.toNumber(b)
+    }
+    if js_val.isObj(a) != js_val.isObj(b) {
+        let other = if js_val.isObj(a) { b } else { a }
+        if js_val.isStr(other) || js_val.isNumber(other) || js_val.isBool(other) {
+            var x = a
+            var y = b
+            vm.toPrimitivePair(mut &x, mut &y, true, false)
+            if vm.hasException || js_val.isObj(x) || js_val.isObj(y) { return false }
+            return vm.opEqLoose(x, y)
+        }
     }
     return false
 }
@@ -1481,16 +1611,47 @@ fn (vm: mut &Vm) cmpStrVals(a: js_val.JsVal, b: js_val.JsVal): int {
     return cmpByteSlices(strBytes(&la), strBytes(&lb))
 }
 
-pub fn (vm: mut &Vm) opLt(a: js_val.JsVal, b: js_val.JsVal): bool {
-    if js_val.isInt(a) && js_val.isInt(b) { return js_val.asInt(a) < js_val.asInt(b) }
+// `a < b` / `a <= b` on operands that are already primitives (or symbols).
+fn (vm: mut &Vm) ltPrim(a: js_val.JsVal, b: js_val.JsVal): bool {
     if js_val.isStr(a) && js_val.isStr(b) { return vm.cmpStrVals(a, b) < 0 }
     return vm.toNumber(a) < vm.toNumber(b)
 }
 
-pub fn (vm: mut &Vm) opLe(a: js_val.JsVal, b: js_val.JsVal): bool {
-    if js_val.isInt(a) && js_val.isInt(b) { return js_val.asInt(a) <= js_val.asInt(b) }
+fn (vm: mut &Vm) lePrim(a: js_val.JsVal, b: js_val.JsVal): bool {
     if js_val.isStr(a) && js_val.isStr(b) { return vm.cmpStrVals(a, b) <= 0 }
     return vm.toNumber(a) <= vm.toNumber(b)
+}
+
+fn (vm: mut &Vm) relational(a: js_val.JsVal, b: js_val.JsVal, orEqual: bool, bFirst: bool): bool {
+    var x = a
+    var y = b
+    if js_val.isObj(x) || js_val.isObj(y) {
+        vm.toPrimitivePair(mut &x, mut &y, false, bFirst)
+        if vm.hasException { return false }
+    }
+    return if orEqual { vm.lePrim(x, y) } else { vm.ltPrim(x, y) }
+}
+
+pub fn (vm: mut &Vm) opLt(a: js_val.JsVal, b: js_val.JsVal): bool {
+    if js_val.isInt(a) && js_val.isInt(b) { return js_val.asInt(a) < js_val.asInt(b) }
+    return vm.relational(a, b, false, false)
+}
+
+pub fn (vm: mut &Vm) opLe(a: js_val.JsVal, b: js_val.JsVal): bool {
+    if js_val.isInt(a) && js_val.isInt(b) { return js_val.asInt(a) <= js_val.asInt(b) }
+    return vm.relational(a, b, true, false)
+}
+
+// `a > b`
+pub fn (vm: mut &Vm) opGt(a: js_val.JsVal, b: js_val.JsVal): bool {
+    if js_val.isInt(a) && js_val.isInt(b) { return js_val.asInt(a) > js_val.asInt(b) }
+    return vm.relational(b, a, false, true)
+}
+
+// `a >= b`
+pub fn (vm: mut &Vm) opGe(a: js_val.JsVal, b: js_val.JsVal): bool {
+    if js_val.isInt(a) && js_val.isInt(b) { return js_val.asInt(a) >= js_val.asInt(b) }
+    return vm.relational(b, a, true, true)
 }
 
 pub fn (vm: mut &Vm) opIn(keyVal: js_val.JsVal, objVal: js_val.JsVal): bool {
@@ -8429,6 +8590,10 @@ fn (vm: mut &Vm) runTier0HookedCore(entryFnId: int, entryBase: int, onTier1: &fn
         if op == js_bc.OP_JMP_LT_SMI {
             let imm = i32(opA)
             let cond = if js_val.isInt(acc) { js_val.asInt(acc) < imm } else { vm.toNumber(acc) < float(imm) }
+            if vm.hasException {
+                if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+                continue
+            }
             if !cond { ip += opSbx }
             if len(vm.functions[fnId].code) > 256 { js_bc.markExecPc(mut &vm.functions[fnId], ip) }
             continue
@@ -8436,40 +8601,70 @@ fn (vm: mut &Vm) runTier0HookedCore(entryFnId: int, entryBase: int, onTier1: &fn
         if op == js_bc.OP_JMP_LT_R {
             let lhs = vm.stkGet(base + opA)
             if js_val.isFloat(lhs) || js_val.isFloat(acc) { js_bc.markFloatPc(mut &vm.functions[fnId], ip - 1) }
-            if !vm.opLt(lhs, acc) { ip += opSbx }
+            let holds = vm.opLt(lhs, acc)
+            if vm.hasException {
+                if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+                continue
+            }
+            if !holds { ip += opSbx }
             if len(vm.functions[fnId].code) > 256 { js_bc.markExecPc(mut &vm.functions[fnId], ip) }
             continue
         }
         if op == js_bc.OP_JMP_LE_R {
             let lhs = vm.stkGet(base + opA)
             if js_val.isFloat(lhs) || js_val.isFloat(acc) { js_bc.markFloatPc(mut &vm.functions[fnId], ip - 1) }
-            if !vm.opLe(lhs, acc) { ip += opSbx }
+            let holds = vm.opLe(lhs, acc)
+            if vm.hasException {
+                if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+                continue
+            }
+            if !holds { ip += opSbx }
             if len(vm.functions[fnId].code) > 256 { js_bc.markExecPc(mut &vm.functions[fnId], ip) }
             continue
         }
         if op == js_bc.OP_JMP_GT_R {
             let lhs = vm.stkGet(base + opA)
             if js_val.isFloat(lhs) || js_val.isFloat(acc) { js_bc.markFloatPc(mut &vm.functions[fnId], ip - 1) }
-            if !vm.opLt(acc, lhs) { ip += opSbx }
+            let holds = vm.opGt(lhs, acc)
+            if vm.hasException {
+                if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+                continue
+            }
+            if !holds { ip += opSbx }
             if len(vm.functions[fnId].code) > 256 { js_bc.markExecPc(mut &vm.functions[fnId], ip) }
             continue
         }
         if op == js_bc.OP_JMP_GE_R {
             let lhs = vm.stkGet(base + opA)
             if js_val.isFloat(lhs) || js_val.isFloat(acc) { js_bc.markFloatPc(mut &vm.functions[fnId], ip - 1) }
-            if !vm.opLe(acc, lhs) { ip += opSbx }
+            let holds = vm.opGe(lhs, acc)
+            if vm.hasException {
+                if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+                continue
+            }
+            if !holds { ip += opSbx }
             if len(vm.functions[fnId].code) > 256 { js_bc.markExecPc(mut &vm.functions[fnId], ip) }
             continue
         }
         if op == js_bc.OP_JMP_EQ_R {
             let lhs = vm.stkGet(base + opA)
-            if !vm.opEqLoose(lhs, acc) { ip += opSbx }
+            let holds = vm.opEqLoose(lhs, acc)
+            if vm.hasException {
+                if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+                continue
+            }
+            if !holds { ip += opSbx }
             if len(vm.functions[fnId].code) > 256 { js_bc.markExecPc(mut &vm.functions[fnId], ip) }
             continue
         }
         if op == js_bc.OP_JMP_NE_R {
             let lhs = vm.stkGet(base + opA)
-            if vm.opEqLoose(lhs, acc) { ip += opSbx }
+            let holds = vm.opEqLoose(lhs, acc)
+            if vm.hasException {
+                if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+                continue
+            }
+            if holds { ip += opSbx }
             if len(vm.functions[fnId].code) > 256 { js_bc.markExecPc(mut &vm.functions[fnId], ip) }
             continue
         }
@@ -8520,10 +8715,19 @@ fn (vm: mut &Vm) runTier0HookedCore(entryFnId: int, entryBase: int, onTier1: &fn
                 acc = nv
                 if nxt < int(js_val.asInt(lv)) { ip -= opC + 1; tookBack = true }
             } else {
-                let nv = vm.opAdd(iv, js_val.valInt(i32(1)))
+                let nv = vm.opSub(iv, js_val.valInt(i32(-1)))
+                if vm.hasException {
+                    if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+                    continue
+                }
                 vm.stkSet(rIdx, nv)
                 acc = nv
-                if vm.opLt(nv, lv) { ip -= opC + 1; tookBack = true }
+                let again = vm.opLt(nv, vm.stkGet(rLim))
+                if vm.hasException {
+                    if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+                    continue
+                }
+                if again { ip -= opC + 1; tookBack = true }
             }
             if tookBack {
                 if len(vm.functions[fnId].code) > 256 { js_bc.markExecPc(mut &vm.functions[fnId], ip) }
@@ -8939,6 +9143,10 @@ fn (vm: mut &Vm) runTier0HookedCore(entryFnId: int, entryBase: int, onTier1: &fn
             } else {
                 if js_val.isFloat(acc) { js_bc.markFloatPc(mut &vm.functions[fnId], ip - 1) }
                 acc = vm.opAdd(acc, js_val.valInt(i32(imm)))
+                if vm.hasException {
+                    if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+                    continue
+                }
             }
             continue
         }
@@ -8951,6 +9159,10 @@ fn (vm: mut &Vm) runTier0HookedCore(entryFnId: int, entryBase: int, onTier1: &fn
             } else {
                 if js_val.isFloat(acc) { js_bc.markFloatPc(mut &vm.functions[fnId], ip - 1) }
                 acc = vm.opSub(acc, js_val.valInt(i32(imm)))
+                if vm.hasException {
+                    if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+                    continue
+                }
             }
             continue
         }
@@ -8958,6 +9170,10 @@ fn (vm: mut &Vm) runTier0HookedCore(entryFnId: int, entryBase: int, onTier1: &fn
             let lhs = vm.stkGet(base + opA)
             if js_val.isFloat(lhs) || js_val.isFloat(acc) { js_bc.markFloatPc(mut &vm.functions[fnId], ip - 1) }
             acc = vm.opAdd(lhs, acc)
+            if vm.hasException {
+                if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+                continue
+            }
             if js_val.isFloat(acc) { js_bc.markFloatPc(mut &vm.functions[fnId], ip - 1) }
             continue
         }
@@ -8965,6 +9181,10 @@ fn (vm: mut &Vm) runTier0HookedCore(entryFnId: int, entryBase: int, onTier1: &fn
             let lhs = vm.stkGet(base + opA)
             if js_val.isFloat(lhs) || js_val.isFloat(acc) { js_bc.markFloatPc(mut &vm.functions[fnId], ip - 1) }
             acc = vm.opSub(lhs, acc)
+            if vm.hasException {
+                if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+                continue
+            }
             if js_val.isFloat(acc) { js_bc.markFloatPc(mut &vm.functions[fnId], ip - 1) }
             continue
         }
@@ -8972,14 +9192,28 @@ fn (vm: mut &Vm) runTier0HookedCore(entryFnId: int, entryBase: int, onTier1: &fn
             let lhs = vm.stkGet(base + opA)
             if js_val.isFloat(lhs) || js_val.isFloat(acc) { js_bc.markFloatPc(mut &vm.functions[fnId], ip - 1) }
             acc = vm.opMul(lhs, acc)
+            if vm.hasException {
+                if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+                continue
+            }
             if js_val.isFloat(acc) { js_bc.markFloatPc(mut &vm.functions[fnId], ip - 1) }
             continue
         }
         if op == js_bc.OP_DIV_R {
-            acc = vm.opDiv(vm.stkGet(base + opA), acc); continue
+            acc = vm.opDiv(vm.stkGet(base + opA), acc)
+            if vm.hasException {
+                if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+                continue
+            }
+            continue
         }
         if op == js_bc.OP_MOD_R {
-            acc = vm.opMod(vm.stkGet(base + opA), acc); continue
+            acc = vm.opMod(vm.stkGet(base + opA), acc)
+            if vm.hasException {
+                if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+                continue
+            }
+            continue
         }
         if op == js_bc.OP_NEG {
             if js_val.isInt(acc) {
@@ -8987,6 +9221,10 @@ fn (vm: mut &Vm) runTier0HookedCore(entryFnId: int, entryBase: int, onTier1: &fn
                 if iv != 0 && iv != -2147483648 { acc = js_val.valInt(i32(-iv)) } else { acc = js_val.valFloat(-float(iv)); js_bc.markFloatPc(mut &vm.functions[fnId], ip - 1) }
             } else {
                 acc = js_val.valNum(-vm.toNumber(acc))
+                if vm.hasException {
+                    if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+                    continue
+                }
                 if js_val.isFloat(acc) { js_bc.markFloatPc(mut &vm.functions[fnId], ip - 1) }
             }
             continue
@@ -8994,41 +9232,99 @@ fn (vm: mut &Vm) runTier0HookedCore(entryFnId: int, entryBase: int, onTier1: &fn
         if op == js_bc.OP_INC_R {
             let slot = base + opA
             let v = vm.stkGet(slot)
-            let nv = if js_val.isInt(v) && js_val.asInt(v) < i32(2147483647) { js_val.valInt(js_val.asInt(v) + i32(1)) } else { vm.opAdd(v, js_val.valInt(i32(1))) }
+            let nv = if js_val.isInt(v) && js_val.asInt(v) < i32(2147483647) { js_val.valInt(js_val.asInt(v) + i32(1)) } else { vm.opSub(v, js_val.valInt(i32(-1))) }
+            if vm.hasException {
+                if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+                continue
+            }
             vm.stkSet(slot, nv); acc = nv; continue
         }
         if op == js_bc.OP_DEC_R {
             let slot = base + opA
             let v = vm.stkGet(slot)
             let nv = if js_val.isInt(v) && js_val.asInt(v) > i32(-2147483648) { js_val.valInt(js_val.asInt(v) - i32(1)) } else { vm.opSub(v, js_val.valInt(i32(1))) }
+            if vm.hasException {
+                if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+                continue
+            }
             vm.stkSet(slot, nv); acc = nv; continue
         }
         if op == js_bc.OP_BIT_AND {
-            acc = js_val.valInt(vm.toInt32(vm.stkGet(base + opA)) & vm.toInt32(acc)); continue
+            var x = vm.stkGet(base + opA)
+            var y = acc
+            vm.numericOperands(mut &x, mut &y)
+            acc = js_val.valInt(vm.toInt32(x) & vm.toInt32(y))
+            if vm.hasException {
+                if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+                continue
+            }
+            continue
         }
         if op == js_bc.OP_BIT_OR {
-            acc = js_val.valInt(vm.toInt32(vm.stkGet(base + opA)) | vm.toInt32(acc)); continue
+            var x = vm.stkGet(base + opA)
+            var y = acc
+            vm.numericOperands(mut &x, mut &y)
+            acc = js_val.valInt(vm.toInt32(x) | vm.toInt32(y))
+            if vm.hasException {
+                if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+                continue
+            }
+            continue
         }
         if op == js_bc.OP_BIT_XOR {
-            acc = js_val.valInt(vm.toInt32(vm.stkGet(base + opA)) ^ vm.toInt32(acc)); continue
+            var x = vm.stkGet(base + opA)
+            var y = acc
+            vm.numericOperands(mut &x, mut &y)
+            acc = js_val.valInt(vm.toInt32(x) ^ vm.toInt32(y))
+            if vm.hasException {
+                if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+                continue
+            }
+            continue
         }
         if op == js_bc.OP_BIT_NOT {
-            acc = js_val.valInt(~vm.toInt32(acc)); continue
+            acc = js_val.valInt(~vm.toInt32(acc))
+            if vm.hasException {
+                if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+                continue
+            }
+            continue
         }
         if op == js_bc.OP_SHL_R {
-            let sh = int(vm.toUint32(acc) & u32(31))
-            let lv = vm.toUint32(vm.stkGet(base + opA))
-            acc = js_val.valInt(js_val.u32BitsToI32(lv << sh)); continue
+            var x = vm.stkGet(base + opA)
+            var y = acc
+            vm.numericOperands(mut &x, mut &y)
+            let lv = vm.toUint32(x)
+            acc = js_val.valInt(js_val.u32BitsToI32(lv << int(vm.toUint32(y) & u32(31))))
+            if vm.hasException {
+                if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+                continue
+            }
+            continue
         }
         if op == js_bc.OP_SHR_R {
-            let sh = int(vm.toUint32(acc) & u32(31))
-            let lv = vm.toInt32(vm.stkGet(base + opA))
-            acc = js_val.valInt(lv >> sh); continue
+            var x = vm.stkGet(base + opA)
+            var y = acc
+            vm.numericOperands(mut &x, mut &y)
+            let lv = vm.toInt32(x)
+            acc = js_val.valInt(lv >> int(vm.toUint32(y) & u32(31)))
+            if vm.hasException {
+                if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+                continue
+            }
+            continue
         }
         if op == js_bc.OP_USHR_R {
-            let sh = int(vm.toUint32(acc) & u32(31))
-            let lv = vm.toUint32(vm.stkGet(base + opA)) >> sh
+            var x = vm.stkGet(base + opA)
+            var y = acc
+            vm.numericOperands(mut &x, mut &y)
+            let ux = vm.toUint32(x)
+            let lv = ux >> int(vm.toUint32(y) & u32(31))
             acc = if lv <= u32(2147483647) { js_val.valInt(i32(int(lv))) } else { js_val.valFloat(float(lv)) }
+            if vm.hasException {
+                if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+                continue
+            }
             continue
         }
 
@@ -9040,30 +9336,60 @@ fn (vm: mut &Vm) runTier0HookedCore(entryFnId: int, entryBase: int, onTier1: &fn
             acc = js_val.valBool(!vm.opEqStrict(vm.stkGet(base + opA), acc)); continue
         }
         if op == js_bc.OP_EQ_LOOSE {
-            acc = js_val.valBool(vm.opEqLoose(vm.stkGet(base + opA), acc)); continue
+            acc = js_val.valBool(vm.opEqLoose(vm.stkGet(base + opA), acc))
+            if vm.hasException {
+                if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+                continue
+            }
+            continue
         }
         if op == js_bc.OP_NE_LOOSE {
-            acc = js_val.valBool(!vm.opEqLoose(vm.stkGet(base + opA), acc)); continue
+            acc = js_val.valBool(!vm.opEqLoose(vm.stkGet(base + opA), acc))
+            if vm.hasException {
+                if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+                continue
+            }
+            continue
         }
         if op == js_bc.OP_LT_R {
             let lhs = vm.stkGet(base + opA)
             if js_val.isFloat(lhs) || js_val.isFloat(acc) { js_bc.markFloatPc(mut &vm.functions[fnId], ip - 1) }
-            acc = js_val.valBool(vm.opLt(lhs, acc)); continue
+            acc = js_val.valBool(vm.opLt(lhs, acc))
+            if vm.hasException {
+                if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+                continue
+            }
+            continue
         }
         if op == js_bc.OP_LE_R {
             let lhs = vm.stkGet(base + opA)
             if js_val.isFloat(lhs) || js_val.isFloat(acc) { js_bc.markFloatPc(mut &vm.functions[fnId], ip - 1) }
-            acc = js_val.valBool(vm.opLe(lhs, acc)); continue
+            acc = js_val.valBool(vm.opLe(lhs, acc))
+            if vm.hasException {
+                if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+                continue
+            }
+            continue
         }
         if op == js_bc.OP_GT_R {
             let lhs = vm.stkGet(base + opA)
             if js_val.isFloat(lhs) || js_val.isFloat(acc) { js_bc.markFloatPc(mut &vm.functions[fnId], ip - 1) }
-            acc = js_val.valBool(vm.opLt(acc, lhs)); continue
+            acc = js_val.valBool(vm.opGt(lhs, acc))
+            if vm.hasException {
+                if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+                continue
+            }
+            continue
         }
         if op == js_bc.OP_GE_R {
             let lhs = vm.stkGet(base + opA)
             if js_val.isFloat(lhs) || js_val.isFloat(acc) { js_bc.markFloatPc(mut &vm.functions[fnId], ip - 1) }
-            acc = js_val.valBool(vm.opLe(acc, lhs)); continue
+            acc = js_val.valBool(vm.opGe(lhs, acc))
+            if vm.hasException {
+                if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+                continue
+            }
+            continue
         }
         if op == js_bc.OP_NOT {
             acc = js_val.valBool(!vm.h.isTruthy(acc)); continue
@@ -9136,7 +9462,15 @@ fn (vm: mut &Vm) runTier0HookedCore(entryFnId: int, entryBase: int, onTier1: &fn
         }
         if op == js_bc.OP_LD_PROP_ADD {
             let pv = vm.icLoadProp(vm.stkGet(base + opA), vm.functions[fnId].icBaseOff, opBx)
+            if vm.hasException {
+                if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+                continue
+            }
             acc = vm.opAdd(acc, pv)
+            if vm.hasException {
+                if !vm.unwindException(mut &frames, mut &fnId, mut &base, mut &ip, mut &acc) { return js_val.JS_UNDEF }
+                continue
+            }
             continue
         }
 
