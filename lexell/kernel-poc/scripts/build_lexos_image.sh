@@ -815,11 +815,21 @@ fi
 install_lxl_musl_static() {
     local outname="$1" relsrc="$2"; shift 2
     local srcpath="${REPO_ROOT}/${relsrc}"
+    local stub="${WORK_DIR}/lxl_musl_stubs.c"
+    if [ ! -f "${stub}" ]; then
+        cat > "${stub}" <<'EOF'
+#include <stdint.h>
+__attribute__((weak)) int64_t lxllib_json_skip_space(const void* s, int64_t pos, int64_t n) { (void)s; (void)pos; (void)n; return -1; }
+__attribute__((weak)) int64_t lxllib_json_scan_plain_ascii(const void* s, int64_t pos, int64_t n) { (void)s; (void)pos; (void)n; return -2; }
+__attribute__((weak)) int64_t lxllib_json_skip_string(const void* s, int64_t pos, int64_t n) { (void)s; (void)pos; (void)n; return -2; }
+__attribute__((weak)) int64_t lxllib_json_skip_container(const void* s, int64_t pos, int64_t n) { (void)s; (void)pos; (void)n; return -2; }
+EOF
+    fi
     if [ -f "${srcpath}" ] && [ -x "${LEXELLC}" ] && command -v "${MUSL_GCC}" >/dev/null 2>&1; then
         if LXL_LIB="${LXL_LIB}" "${LEXELLC}" "${srcpath}" -L "${LXL_LIB}" --emit-c \
                 >"${WORK_DIR}/${outname}.c" 2>"${WORK_DIR}/${outname}_build.log" && \
            "${MUSL_GCC}" -static -O2 -std=gnu11 -fno-strict-aliasing -w \
-                "${WORK_DIR}/${outname}.c" -o "${WORK_DIR}/${outname}" -lm \
+                "${WORK_DIR}/${outname}.c" "${stub}" -o "${WORK_DIR}/${outname}" -lm \
                 >>"${WORK_DIR}/${outname}_build.log" 2>&1; then
             install_exe "${outname}" "${WORK_DIR}/${outname}"
             return
@@ -1288,10 +1298,14 @@ emit_limine_entry() {
         emit_limine_entry "LexOS Diagnostics (1920x1080)" "${RESOLUTION}" "lexinit desktop"
         emit_limine_entry "LexOS Diagnostics (native video)" "" "lexinit desktop"
         emit_limine_entry "LexOS Diagnostics (1024x768)" "1024x768x32" "lexinit desktop"
+        emit_limine_entry "LexOS Headless Server" "${RESOLUTION}" "lexinit server"
+    elif [ "${RESOLVED_MODE}" = "server" ]; then
+        emit_limine_entry "LexOS Headless Server" "${RESOLUTION}" "lexinit server"
+        emit_limine_entry "LexOS Desktop" "${RESOLUTION}" "lexinit desktop"
     else
         emit_limine_entry "LexOS Desktop" "${RESOLUTION}" "lexinit desktop"
+        emit_limine_entry "LexOS Headless Server" "${RESOLUTION}" "lexinit server"
     fi
-    emit_limine_entry "LexOS Headless Server" "${RESOLUTION}" "lexinit server"
     emit_limine_entry "LexOS Recovery Shell" "" "lexinit recovery"
 } > "${ESP_ROOT}/boot/limine.conf"
 
