@@ -74,6 +74,13 @@ pub const CAGE_GC_MARKING_OFF: u32       = 0x00010034
 pub const CAGE_STACK_LIM_OFF: u32        = 0x00010038
 pub const CAGE_OP_BUDGET_OFF: u32        = 0x00010040
 pub const CAGE_QUOTA_FLAG_OFF: u32       = 0x00010044
+pub const CAGE_ROPE_POOL_OFF: u32        = 0x00010048
+pub const JIT_ROPE_CAP: int              = 4096
+pub const JIT_ROPE_POOL_BYTES: int       = 131072
+pub const HSTR_INFO_SLOTS: int           = 67108864
+pub const HSTR_INFO_BYTES: int           = HSTR_INFO_SLOTS * 4
+pub const SYM_INFO_SLOTS: int            = 1048576
+pub const SYM_INFO_BYTES: int            = SYM_INFO_SLOTS * 4
 
 // Incremental Major GC phases (Wave 38a)
 pub const GC_IDLE: byte      = 0
@@ -168,7 +175,7 @@ const HSTR_ASCII: byte             = 8
 const HSTR_NON_ASCII: byte         = 16
 const HSTR_FLAT_CACHED: byte       = 32
 const HSTR_UTF8: byte              = 64
-const HSTR_POOL_CHUNK: int         = 64
+const HSTR_POOL_CHUNK: int         = 512
 
 // ---------------------------------------------------------------- Schema & Old-Gen Page Records
 
@@ -360,6 +367,14 @@ pub type Heap = record {
     pub gcGreyBuf: ptr
     pub gcGreyBufAddr: int
     pub gcX64: js_gc_x64.GcX64
+    // LexJS v4: Native x86-64 inline rope staging pool + flat string info tables (zero-bridge str+str!)
+    pub jitRopePool: ptr
+    pub jitRopePoolAddr: int
+    pub jitRopeBatch: int
+    pub hstrInfo: ptr
+    pub hstrInfoAddr: int
+    pub symInfo: ptr
+    pub symInfoAddr: int
     pub oomFlag: bool
     pub oldVarHighWater: u32
     pub arrayBufs: []ArrayBufSlot
@@ -441,6 +456,18 @@ pub fn newHeap(): Heap {
     let gcGb = cMmap(nullPtr(), GC_GREY_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)
     let gcGbAddr = cPtrAddr(gcGb)
     if gcGbAddr == 0 || gcGbAddr == -1 { panic("js_cage: gcGreyBuf mmap failed") }
+    let jrp = cMmap(nullPtr(), JIT_ROPE_POOL_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
+    let jrpAddr = cPtrAddr(jrp)
+    if jrpAddr == 0 || jrpAddr == -1 { panic("js_cage: jitRopePool mmap failed") }
+    let hInfo = cMmap(nullPtr(), HSTR_INFO_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)
+    let hInfoAddr = cPtrAddr(hInfo)
+    if hInfoAddr == 0 || hInfoAddr == -1 { panic("js_cage: hstrInfo mmap failed") }
+    let sInfo = cMmap(nullPtr(), SYM_INFO_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)
+    let sInfoAddr = cPtrAddr(sInfo)
+    if sInfoAddr == 0 || sInfoAddr == -1 { panic("js_cage: symInfo mmap failed") }
+    pokeU64(jrp, 2, js_val.intBitsToU64(hInfoAddr))
+    pokeU64(jrp, 3, js_val.intBitsToU64(sInfoAddr))
+    pokeU64(cage, int(CAGE_ROPE_POOL_OFF >> 3), js_val.intBitsToU64(jrpAddr))
     let gcX64 = js_gc_x64.buildGcX64(NURSERY_BASE, NURSERY_HARD_END, FIRST_USER_SCHEMA, SCHEMA_ARRAY, CARD_BASE, OLD_CELL_BASE, CAP7_MASK)
     var h = Heap{
         cage: cage,
@@ -569,6 +596,13 @@ pub fn newHeap(): Heap {
         gcGreyBuf: gcGb,
         gcGreyBufAddr: gcGbAddr,
         gcX64: gcX64,
+        jitRopePool: jrp,
+        jitRopePoolAddr: jrpAddr,
+        jitRopeBatch: 256,
+        hstrInfo: hInfo,
+        hstrInfoAddr: hInfoAddr,
+        symInfo: sInfo,
+        symInfoAddr: sInfoAddr,
         oomFlag: false,
         oldVarHighWater: OLD_VAR_BASE,
         arrayBufs: withCapacity(16),
@@ -839,6 +873,7 @@ pub fn (h: mut &Heap) clearMegaCaches() {
 }
 
 pub fn (h: mut &Heap) cacheFlatStr(v: js_val.JsVal) {
+    h.flushJitRopes(true)
     if !js_val.isHeapStr(v) || isNull(h.hstrFlat) || isNull(h.strDataArena) { return }
     let isHeap = js_val.hstrIsHeap(v)
     let id = int(js_val.hstrId(v))
@@ -903,6 +938,21 @@ pub fn (h: mut &Heap) destroy() {
         h.schemaInitFnAddr = 0
     }
     h.gcX64.destroy()
+    if !isNull(h.jitRopePool) {
+        let _rjr = cMunmap(h.jitRopePool, JIT_ROPE_POOL_BYTES)
+        h.jitRopePool = nullPtr()
+        h.jitRopePoolAddr = 0
+    }
+    if !isNull(h.hstrInfo) {
+        let _rhi = cMunmap(h.hstrInfo, HSTR_INFO_BYTES)
+        h.hstrInfo = nullPtr()
+        h.hstrInfoAddr = 0
+    }
+    if !isNull(h.symInfo) {
+        let _rsi = cMunmap(h.symInfo, SYM_INFO_BYTES)
+        h.symInfo = nullPtr()
+        h.symInfoAddr = 0
+    }
     if !isNull(h.gcGreyBuf) {
         let _rgb = cMunmap(h.gcGreyBuf, GC_GREY_BYTES)
         h.gcGreyBuf = nullPtr()
@@ -1320,6 +1370,96 @@ pub fn (h: mut &Heap) allocVarSlice(ownerOff: u32, capWords: int, fillVal: js_va
 
 // ---------------------------------------------------------------- Symbols, Heap Strings & Lazy Ropes
 
+fn (h: mut &Heap) setHstrInfo(id: int, byteLen: u32, flags: byte) {
+    if id < 0 || id >= HSTR_INFO_SLOTS || isNull(h.hstrInfo) { return }
+    var info = int(byteLen) & 0x3FFFFFFF
+    if int(byteLen) >= 0x20000000 || (flags & HSTR_UTF8) != byte(0) { info |= 0x40000000 }
+    if (flags & HSTR_MARKED) != byte(0) { info |= -2147483648 }
+    cPokeI32(h.hstrInfo, id, info)
+}
+
+fn (h: mut &Heap) setSymInfo(id: int, byteLen: int, isUtf8: bool) {
+    if id < 0 || id >= SYM_INFO_SLOTS || isNull(h.symInfo) { return }
+    var info = (byteLen & 0x3FFFFFFF) | -2147483648
+    if byteLen >= 0x20000000 || isUtf8 { info |= 0x40000000 }
+    cPokeI32(h.symInfo, id, info)
+}
+
+pub fn (h: mut &Heap) flushJitRopes(refill: bool) {
+    if isNull(h.jitRopePool) { return }
+    let cnt = cPeekI32(h.jitRopePool, 0)
+    let cap = cPeekI32(h.jitRopePool, 1)
+    let flIdx = cPeekI32(h.jitRopePool, 3)
+    let wantMark = if h.gcPhase == GC_MARK { 1 } else { 0 }
+    if flIdx == cnt && (if refill { cap - cnt >= 64 } else { cap == 0 }) {
+        cPokeI32(h.jitRopePool, 2, wantMark)
+        return
+    }
+    if flIdx < cnt {
+        let inSweep = h.gcPhase == GC_SWEEP_STR
+        let swCur = h.sweepStrCursor
+        let swLim = h.sweepStrLimit
+        for k in flIdx..cnt {
+            let id = cPeekI32(h.jitRopePool, 16 + k)
+            let qBase = 2056 + k * 3
+            let left = peekU64(h.jitRopePool, qBase)
+            let right = peekU64(h.jitRopePool, qBase + 1)
+            let totLen = u32(cPeekI32(h.jitRopePool, (qBase + 2) * 2) & 0xFFFFFFFF)
+            var fl = byte(cPeekI32(h.jitRopePool, (qBase + 2) * 2 + 1) & 0xFF)
+            if inSweep && id >= swCur && id < swLim {
+                fl |= HSTR_MARKED
+                if id < HSTR_INFO_SLOTS && !isNull(h.hstrInfo) {
+                    cPokeI32(h.hstrInfo, id, cPeekI32(h.hstrInfo, id) | -2147483648)
+                }
+            }
+            h.heapStrs[id].flags = fl
+            h.heapStrs[id].byteLen = totLen
+            h.heapStrs[id].hash = u32(0)
+            h.heapStrs[id].left = left
+            h.heapStrs[id].right = right
+        }
+        h.lastUtf8Val = u64(0)
+        cPokeI32(h.jitRopePool, 3, cnt)
+    }
+    if !refill {
+        var k = cap - 1
+        while k >= cnt {
+            append(mut &h.freeHeapStrs, u32(cPeekI32(h.jitRopePool, 16 + k)))
+            k -= 1
+        }
+        cPokeI32(h.jitRopePool, 0, 0)
+        cPokeI32(h.jitRopePool, 1, 0)
+        cPokeI32(h.jitRopePool, 2, wantMark)
+        cPokeI32(h.jitRopePool, 3, 0)
+        return
+    }
+    // Zero-shift cursor: only compact/refill when fewer than 64 slots remain!
+    let rem = cap - cnt
+    if rem < 64 {
+        if rem > 0 && cnt > 0 {
+            for i in 0..rem {
+                cPokeI32(h.jitRopePool, 16 + i, cPeekI32(h.jitRopePool, 16 + cnt + i))
+            }
+        }
+        var newCap = if rem > 0 { rem } else { 0 }
+        let target = if h.jitRopeBatch <= JIT_ROPE_CAP { h.jitRopeBatch } else { JIT_ROPE_CAP }
+        while newCap < target {
+            let id = h.takeHeapStrSlot()
+            if id >= HSTR_INFO_SLOTS {
+                append(mut &h.freeHeapStrs, u32(id))
+                break
+            }
+            cPokeI32(h.jitRopePool, 16 + newCap, id)
+            newCap += 1
+        }
+        if h.jitRopeBatch < JIT_ROPE_CAP { h.jitRopeBatch *= 2 }
+        cPokeI32(h.jitRopePool, 0, 0)
+        cPokeI32(h.jitRopePool, 1, newCap)
+        cPokeI32(h.jitRopePool, 3, 0)
+    }
+    cPokeI32(h.jitRopePool, 2, wantMark)
+}
+
 pub fn (h: mut &Heap) internSym(s: &str): js_val.SymId {
     match h.symIntern.find(s) {
         Some(id) { return id }
@@ -1330,6 +1470,7 @@ pub fn (h: mut &Heap) internSym(s: &str): js_val.SymId {
     append(mut &h.symAscii, byte(0))
     append(mut &h.symHashes, u32(0))
     h.symIntern.put(s.clone(), id)
+    h.setSymInfo(int(id), len(s), false)
     return id
 }
 
@@ -1351,6 +1492,7 @@ fn (h: mut &Heap) allocHeapStrRec(rec: HeapString): js_val.JsVal {
     } else if h.gcPhase == GC_SWEEP_STR && int(id) >= h.sweepStrCursor && int(id) < h.sweepStrLimit {
         h.heapStrs[int(id)].flags |= HSTR_MARKED
     }
+    h.setHstrInfo(int(id), h.heapStrs[int(id)].byteLen, h.heapStrs[int(id)].flags)
     let v = js_val.valHeapStr(id)
     if h.lastUtf8Val == v { h.lastUtf8Val = u64(0) }
     return v
@@ -1382,7 +1524,13 @@ pub fn (h: &Heap) strByteLen(v: js_val.JsVal): int {
     if js_val.isInlineStr(v) { return js_val.inlineStrLen(v) }
     if js_val.isHeapStr(v) {
         let id = int(js_val.hstrId(v))
-        if js_val.hstrIsHeap(v) { return int(h.heapStrs[id].byteLen) }
+        if js_val.hstrIsHeap(v) {
+            if id < HSTR_INFO_SLOTS && !isNull(h.hstrInfo) {
+                let inf = cPeekI32(h.hstrInfo, id) & 0x3FFFFFFF
+                if inf != 0 { return inf }
+            }
+            return int(h.heapStrs[id].byteLen)
+        }
         return len(h.symNames[id])
     }
     return 0
@@ -1432,6 +1580,7 @@ pub fn (h: mut &Heap) newUtf8Str(s: &str): js_val.JsVal {
 pub fn (h: mut &Heap) newUtf8StrInterned(s: &str): js_val.JsVal {
     let id = h.internSym(s)
     h.symAscii[int(id)] = byte(3)
+    h.setSymInfo(int(id), len(s), true)
     return js_val.valSymStr(id)
 }
 
@@ -1548,6 +1697,7 @@ pub fn (h: mut &Heap) strUtf16CodeUnitAt(v: js_val.JsVal, idx: int): int {
 // Iterative Rope Flattener (zero recursion — handles 50,000+ chained `+` concats!)
 pub fn (h: mut &Heap) flattenStr(v: js_val.JsVal) {
     if !js_val.isHeapStr(v) || !js_val.hstrIsHeap(v) { return }
+    h.flushJitRopes(true)
     let rootId = int(js_val.hstrId(v))
     if (h.heapStrs[rootId].flags & HSTR_ROPE) == byte(0) { return }
 
@@ -1620,6 +1770,7 @@ pub fn (h: mut &Heap) strToLex(v: js_val.JsVal): str {
     if js_val.isHeapStr(v) {
         let id = int(js_val.hstrId(v))
         if !js_val.hstrIsHeap(v) { return h.symNames[id].clone() }
+        h.flushJitRopes(true)
         if (h.heapStrs[id].flags & HSTR_ROPE) != byte(0) { h.flattenStr(v) }
         return h.heapStrs[id].text.clone()
     }
@@ -1670,6 +1821,7 @@ pub fn (h: mut &Heap) strSliceVal(v: js_val.JsVal, a: int, b: int): js_val.JsVal
             let sub = h.symNames[id][a..b].clone()
             return h.newStr(&sub)
         }
+        h.flushJitRopes(true)
         if (h.heapStrs[id].flags & HSTR_ROPE) != byte(0) { h.flattenStr(v) }
         let ln = b - a
         if a == 0 && b == len(h.heapStrs[id].text) { return v }
@@ -1694,6 +1846,7 @@ pub fn (h: mut &Heap) strSliceVal(v: js_val.JsVal, a: int, b: int): js_val.JsVal
 
 // Lazy Rope concatenation (> 32B uses O(1) Rope; <= 6B stays inline zero-alloc; 7..32B flat)
 pub fn (h: mut &Heap) concatStr(a: js_val.JsVal, b: js_val.JsVal): js_val.JsVal {
+    h.flushJitRopes(true)
     var la = 0
     var utfA = false
     if a >= js_val.TAG_ISTR_BASE && a <= js_val.TAG_ISTR_MAX {
@@ -1748,6 +1901,7 @@ pub fn (h: mut &Heap) concatStr(a: js_val.JsVal, b: js_val.JsVal): js_val.JsVal 
         h.markHeapStr(a)
         h.markHeapStr(b)
     }
+    h.setHstrInfo(idx, u32(tot), fl)
     let v = js_val.valHeapStr(u32(idx))
     if h.lastUtf8Val == v { h.lastUtf8Val = u64(0) }
     return v
@@ -1793,6 +1947,7 @@ pub fn (h: mut &Heap) strHash32(v: js_val.JsVal): u32 {
     if js_val.isHeapStr(v) {
         let id = int(js_val.hstrId(v))
         if js_val.hstrIsHeap(v) {
+            h.flushJitRopes(true)
             let cached = h.heapStrs[id].hash
             if cached != u32(0) { return cached }
             if (h.heapStrs[id].flags & HSTR_ROPE) != byte(0) { h.flattenStr(v) }
@@ -1815,6 +1970,7 @@ pub fn (h: mut &Heap) strEq(a: js_val.JsVal, b: js_val.JsVal): bool {
     let aIstr = js_val.isInlineStr(a)
     let bIstr = js_val.isInlineStr(b)
     if aIstr && bIstr { return false }
+    h.flushJitRopes(true)
     if aIstr || bIstr {
         let iv = if aIstr { a } else { b }
         let hv = if aIstr { b } else { a }
@@ -3370,6 +3526,7 @@ pub fn (h: mut &Heap) collectMinor(stackBase: ptr, activeRbx: ptr): GcStats {
 
 fn (h: mut &Heap) collectMinorInternal(stackBase: ptr, activeRbx: ptr, forceFull: bool): GcStats {
     let t0 = time.monotonicNs()
+    h.flushJitRopes(true)
     h.minorGcRuns += 1
     h.needMinorGc = false
     h.nurseryNormalize()
@@ -3813,11 +3970,15 @@ fn (h: mut &Heap) collectMinorInternal(stackBase: ptr, activeRbx: ptr, forceFull
 
 fn (h: mut &Heap) markHeapStr(v: js_val.JsVal) {
     if !js_val.isHeapStr(v) || !js_val.hstrIsHeap(v) { return }
+    if !isNull(h.jitRopePool) && cPeekI32(h.jitRopePool, 0) != cPeekI32(h.jitRopePool, 3) { h.flushJitRopes(true) }
     let id0 = int(js_val.hstrId(v))
     if id0 >= len(h.heapStrs) { return }
     let fl0 = h.heapStrs[id0].flags
     if (fl0 & (HSTR_ALIVE | HSTR_MARKED)) != HSTR_ALIVE { return }
     h.heapStrs[id0].flags = fl0 | HSTR_MARKED
+    if id0 < HSTR_INFO_SLOTS && !isNull(h.hstrInfo) {
+        cPokeI32(h.hstrInfo, id0, cPeekI32(h.hstrInfo, id0) | -2147483648)
+    }
     if (fl0 & HSTR_ROPE) == byte(0) { return }
     // Rope string: iteratively mark children using reusable heap queue (ZERO malloc during Major GC!)
     append(mut &h.strMarkQueue, h.heapStrs[id0].left)
@@ -3830,6 +3991,9 @@ fn (h: mut &Heap) markHeapStr(v: js_val.JsVal) {
         let fl = h.heapStrs[id].flags
         if (fl & (HSTR_ALIVE | HSTR_MARKED)) == HSTR_ALIVE {
             h.heapStrs[id].flags = fl | HSTR_MARKED
+            if id < HSTR_INFO_SLOTS && !isNull(h.hstrInfo) {
+                cPokeI32(h.hstrInfo, id, cPeekI32(h.hstrInfo, id) | -2147483648)
+            }
             if (fl & HSTR_ROPE) != byte(0) {
                 append(mut &h.strMarkQueue, h.heapStrs[id].left)
                 append(mut &h.strMarkQueue, h.heapStrs[id].right)
@@ -4051,6 +4215,7 @@ fn (h: mut &Heap) markMajorRoots(stackBase: ptr, activeRbx: ptr) {
 
 fn (h: mut &Heap) startMajorMark(stackBase: ptr, activeRbx: ptr) {
     // Nursery MUST be empty (called immediately after collectMinor).
+    h.flushJitRopes(false)
     for pi in 0..len(h.oldPages) {
         for wi in 0..WORDS_PER_PAGE { h.oldPages[pi].markBits[wi] = u64(0) }
     }
@@ -4074,10 +4239,12 @@ fn (h: mut &Heap) startMajorMark(stackBase: ptr, activeRbx: ptr) {
     h.lastMajorSweptStrs = 0
     h.gcPhase = GC_MARK
     h.writeU32(CAGE_GC_MARKING_OFF, u32(1))
+    h.flushJitRopes(true)
     h.markMajorRoots(stackBase, activeRbx)
 }
 
 fn (h: mut &Heap) stepMajorMark(budget: int) {
+    h.flushJitRopes(true)
     var done = 0
     while h.majorGreyHead < len(h.majorGreyQueue) && done < budget {
         let cellOff = h.majorGreyQueue[h.majorGreyHead]
@@ -4092,7 +4259,8 @@ fn (h: mut &Heap) stepMajorMark(budget: int) {
 }
 
 fn (h: mut &Heap) finishMajorMarkAndSweepCells(stackBase: ptr, activeRbx: ptr) {
-    // Final Remark (Nursery is empty!): re-mark roots + re-scan dirty Major-GC cards (bit 1)
+    // Final Remark (Nursery is empty!): flush JIT ropes first so remark sees every rope!
+    h.flushJitRopes(false)
     h.markMajorRoots(stackBase, activeRbx)
     if h.globalOff != u32(0) { let _gs = h.scanOldCellMajor(h.globalOff) }
     let firstCard = int(OLD_CELL_BASE >> CARD_SHIFT)
@@ -4194,11 +4362,13 @@ fn (h: mut &Heap) finishMajorMarkAndSweepCells(stackBase: ptr, activeRbx: ptr) {
     }
 
     h.gcPhase = GC_SWEEP_STR
+    h.flushJitRopes(false)
     h.sweepStrCursor = 0
     h.sweepStrLimit = len(h.heapStrs)
 }
 
 fn (h: mut &Heap) stepMajorSweepStr(budget: int) {
+    h.flushJitRopes(true)
     let clearMark = ~HSTR_MARKED
     let lim = h.sweepStrLimit
     var i = h.sweepStrCursor
@@ -4209,13 +4379,17 @@ fn (h: mut &Heap) stepMajorSweepStr(budget: int) {
         if (fl & HSTR_ALIVE) != byte(0) {
             if (fl & HSTR_MARKED) != byte(0) {
                 h.heapStrs[i].flags = fl & clearMark
+                if i < HSTR_INFO_SLOTS && !isNull(h.hstrInfo) {
+                    cPokeI32(h.hstrInfo, i, cPeekI32(h.hstrInfo, i) & 0x7FFFFFFF)
+                }
             } else {
                 h.heapStrs[i].flags = byte(0)
                 h.heapStrs[i].byteLen = u32(0)
                 h.heapStrs[i].hash = u32(0)
-                h.heapStrs[i].text = ""
+                if len(h.heapStrs[i].text) != 0 { h.heapStrs[i].text = "" }
                 h.heapStrs[i].left = js_val.JS_UNDEF
                 h.heapStrs[i].right = js_val.JS_UNDEF
+                if i < HSTR_INFO_SLOTS && !isNull(h.hstrInfo) { cPokeI32(h.hstrInfo, i, 0) }
                 if (fl & HSTR_FLAT_CACHED) != byte(0) && i < 262144 && !isNull(h.hstrFlat) { pokeU64(h.hstrFlat, (i + 262144) * 2, u64(0)) }
                 append(mut &h.freeHeapStrs, u32(i))
                 swept += 1
@@ -4237,6 +4411,7 @@ fn (h: mut &Heap) finalizeMajorGc(): int {
     h.majorGcRuns += 1
     h.needMajorGc = false
     h.gcPhase = GC_IDLE
+    h.flushJitRopes(true)
     return reclaimedVar
 }
 
