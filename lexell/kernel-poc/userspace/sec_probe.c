@@ -21,14 +21,15 @@
 #include <sys/xattr.h>
 #include <unistd.h>
 
-#define SYS_LEXELL_SETUP_RINGS      450
-#define SYS_LEXELL_TEST_SOFT_TRAP   459
-#define SYS_LEXELL_VFIO_BIND_IRQ    461
-#define SYS_LEXELL_VFIO_RELEASE     462
-#define SYS_LEXELL_VFIO_POLL_FAULTS 463
-#define SYS_LEXELL_DROP_CAPS        468
-#define SYS_LEXELL_SET_SANDBOX      480
-#define SYS_LEXELL_GET_SANDBOX      481
+#define SYS_LEXELL_SETUP_RINGS      1450
+#define SYS_LEXELL_SET_ENCLAVE      1452
+#define SYS_LEXELL_TEST_SOFT_TRAP   1459
+#define SYS_LEXELL_VFIO_BIND_IRQ    1461
+#define SYS_LEXELL_VFIO_RELEASE     1462
+#define SYS_LEXELL_VFIO_POLL_FAULTS 1463
+#define SYS_LEXELL_DROP_CAPS        1468
+#define SYS_LEXELL_SET_SANDBOX      1480
+#define SYS_LEXELL_GET_SANDBOX      1481
 
 #define CAP_PRIV_MASK               0x1fULL
 #define SANDBOX_APP_PROFILE         0x0fULL
@@ -1018,6 +1019,24 @@ static void test_adversarial_regressions(pid_t parent_pid) {
     fflush(stdout);
 }
 
+/* =========================================================================
+ * 3b. Relocated Lexell-native ABI (1450..1481) leaves Linux 450..481 unshadowed
+ * ========================================================================= */
+static void test_syscall_abi_decollision(void) {
+    /* Linux x86-64 numbers formerly shadowed by Lexell-native syscalls must return -ENOSYS */
+    const long linux_nums[] = {450, 451, 452, 462 /* mseal */, 465, 468};
+    for (size_t i = 0; i < sizeof(linux_nums) / sizeof(linux_nums[0]); i++) {
+        CHECK_ERR(syscall(linux_nums[i], 0L, 0L, 0L, 0L, 0L, 0L), ENOSYS,
+                  "former native slot returns ENOSYS");
+    }
+    /* Relocated Lexell-native syscalls (1452, 1468) succeed (use raw_syscall1 since CAP_ALL == ~0ULL == -1) */
+    uint64_t caps = raw_syscall1(SYS_LEXELL_DROP_CAPS, 0ULL);
+    CHECK(caps == ~0ULL, "SYS_LEXELL_DROP_CAPS (1468) returns CAP_ALL");
+    CHECK(syscall(SYS_LEXELL_SET_ENCLAVE, 2L, 0L, 0L) == 0, "SYS_LEXELL_SET_ENCLAVE (1452) succeeds");
+    printf("[sec_probe] PASS: Linux syscalls 450..468 return -ENOSYS; native 1452/1468 succeed\n");
+    fflush(stdout);
+}
+
 int main(void) {
     printf("[sec_probe] starting Phase 5A kernel security verification (pid=%d)...\n", (int)getpid());
     fflush(stdout);
@@ -1030,6 +1049,7 @@ int main(void) {
     }
 
     test_creds_and_crosscore(getpid());
+    test_syscall_abi_decollision();
     test_nnp_and_sandbox();
 
     /* VFS DAC (/run + sticky /tmp) */

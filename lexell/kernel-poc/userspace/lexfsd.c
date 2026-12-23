@@ -3,7 +3,7 @@
  *   - Raw block I/O via /dev/vda (pread64/pwrite64/BLKGETSIZE64) + GPT Partition 2 auto-detect
  *   - Full ext2 (32B GDs, 128B inodes, direct + single + double indirect, multi-group)
  *   - Full crash-safe ext4 (64B GDs, 256B inodes, extents depth 0/1/2, metadata_csum CRC32C, JBD2 replay & commit)
- *   - Non-blocking Ring-0 bridge via SYS_LEXELL_FS_MOUNT (465) & SYS_LEXELL_FS_POLL (466)
+ *   - Non-blocking Ring-0 bridge via SYS_LEXELL_FS_MOUNT (1465) & SYS_LEXELL_FS_POLL (1466)
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -24,9 +24,9 @@
 #define ENODATA 61
 #endif
 
-#define SYS_LEXELL_FS_MOUNT  465
-#define SYS_LEXELL_FS_POLL   466
-#define SYS_LEXELL_BLK_BATCH 467
+#define SYS_LEXELL_FS_MOUNT  1465
+#define SYS_LEXELL_FS_POLL   1466
+#define SYS_LEXELL_BLK_BATCH 1467
 #ifndef BLKGETSIZE64
 #define BLKGETSIZE64 0x80081272ULL
 #endif

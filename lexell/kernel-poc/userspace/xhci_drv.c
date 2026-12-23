@@ -53,15 +53,15 @@ static void write_boot_diag_status(void) {
     close(fd);
 }
 
-#define SYS_LEXELL_SETUP_RINGS      450L
-#define SYS_LEXELL_PARK             451L
-#define SYS_LEXELL_VFIO_CLAIM       460L
-#define SYS_LEXELL_VFIO_BIND_IRQ    461L
-#define SYS_LEXELL_VFIO_RELEASE     462L
-#define SYS_LEXELL_VFIO_POLL_FAULTS 463L
-#define SYS_LEXELL_FS_MOUNT         465L
-#define SYS_LEXELL_FS_POLL          466L
-#define SYS_LEXELL_TTY_INJECT       478L
+#define SYS_LEXELL_SETUP_RINGS      1450L
+#define SYS_LEXELL_PARK             1451L
+#define SYS_LEXELL_VFIO_CLAIM       1460L
+#define SYS_LEXELL_VFIO_BIND_IRQ    1461L
+#define SYS_LEXELL_VFIO_RELEASE     1462L
+#define SYS_LEXELL_VFIO_POLL_FAULTS 1463L
+#define SYS_LEXELL_FS_MOUNT         1465L
+#define SYS_LEXELL_FS_POLL          1466L
+#define SYS_LEXELL_TTY_INJECT       1478L
 #define LEXINPUT_SOCKET_PATH        "/run/lexinput.sock"
 
 #define LXL_CQE_F_IRQ               (1U << 0)

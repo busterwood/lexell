@@ -34,7 +34,7 @@ GATE61_INIT_C = r"""
 #include <sys/wait.h>
 #include <unistd.h>
 
-#define SYS_LEXELL_KEXEC_CORE 456L
+#define SYS_LEXELL_KEXEC_CORE 1456L
 
 static int read_live_pages(long *out_pages) {
     int fd = open("/proc/lexkernel", O_RDONLY);
@@ -157,11 +157,11 @@ GATE61_WORKER_C = r"""
 #define TOTAL_TARGET_FDS (NUM_THREADS * (SOCKS_PER_THR + NULLS_PER_THR))
 #define TOTAL_WATCHES    (NUM_THREADS * SOCKS_PER_THR)
 
-#define SYS_LEXELL_SETUP_RINGS      450L
-#define SYS_LEXELL_VFIO_CLAIM       460L
-#define SYS_LEXELL_VFIO_BIND_IRQ    461L
-#define SYS_LEXELL_VFIO_RELEASE     462L
-#define SYS_LEXELL_VFIO_POLL_FAULTS 463L
+#define SYS_LEXELL_SETUP_RINGS      1450L
+#define SYS_LEXELL_VFIO_CLAIM       1460L
+#define SYS_LEXELL_VFIO_BIND_IRQ    1461L
+#define SYS_LEXELL_VFIO_RELEASE     1462L
+#define SYS_LEXELL_VFIO_POLL_FAULTS 1463L
 
 #define LXL_CQE_F_IRQ (1U << 0)
 #define CQ_RING_SIZE  256U
@@ -1600,7 +1600,7 @@ GATE62B_EXTRA_C = r"""
 #define SYS_set_robust_list 273
 #endif
 #ifndef SYS_LEXELL_SET_SERVICE_CTX
-#define SYS_LEXELL_SET_SERVICE_CTX 474
+#define SYS_LEXELL_SET_SERVICE_CTX 1474
 #endif
 
 static int sys_futex(volatile uint32_t *uaddr, int op, uint32_t val,
@@ -2488,7 +2488,7 @@ GATE63A_WORKER_C = r"""
 #include <sys/wait.h>
 #include <unistd.h>
 
-#define SYS_LEXELL_FS_MOUNT 465
+#define SYS_LEXELL_FS_MOUNT 1465
 
 /* Compact standalone FIPS 180-4 SHA-256 */
 typedef struct {

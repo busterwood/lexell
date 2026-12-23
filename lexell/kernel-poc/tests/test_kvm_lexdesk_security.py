@@ -64,7 +64,7 @@ PROBE_C_SRC = r"""
 #include <sys/un.h>
 #include <unistd.h>
 
-#define SYS_LEXELL_GET_SANDBOX 481
+#define SYS_LEXELL_GET_SANDBOX 1481
 #define SANDBOX_APP_PROFILE    0x0fL
 #define FBIOGET_VSCREENINFO    0x4600UL
 

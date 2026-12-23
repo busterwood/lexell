@@ -6,7 +6,7 @@ Verifies all six bare-metal blockers end-to-end with ZERO virtio-blk & ZERO virt
   2. Ring-3 lexfsd auto-probing /dev/nvme0n1 -> mounting real GPT Partition 2 ext4,
      batched per-core NVMe DMA (SYS_LEXELL_BLK_BATCH), and lexring LXL_OP_BLK_READ_4K
      (LXL_KICK_F_WAIT_ONE) + user-space hardware crc32q verification over NVMe.
-  3. Ring-3 IOMMU-fenced e1000e_drv --bridge attached via SYS_LEXELL_NETDEV_ATTACH (475)
+  3. Ring-3 IOMMU-fenced e1000e_drv --bridge attached via SYS_LEXELL_NETDEV_ATTACH (1475)
      -> live GARP (interface + VIP failover), UDP SNTP, UDP echo, and HTTP/1.1 TCP server
      verified on the raw L2 Ethernet wire with zero virtio-net.
   4. CMOS RTC calendar clock seeding CLOCK_REALTIME without KVM pvclock (-cpu host,-kvmclock)
@@ -66,10 +66,10 @@ GATE60_PROBE_C = r"""
 #include <time.h>
 #include <unistd.h>
 
-#define SYS_LEXELL_SETUP_RINGS 450L
-#define SYS_LEXELL_PARK        451L
-#define SYS_LEXELL_KICK        457L
-#define SYS_LEXELL_BLK_BATCH   467L
+#define SYS_LEXELL_SETUP_RINGS 1450L
+#define SYS_LEXELL_PARK        1451L
+#define SYS_LEXELL_KICK        1457L
+#define SYS_LEXELL_BLK_BATCH   1467L
 #define SIOCLEXGARP            0x89F0UL
 
 #define LXL_OP_BLK_READ_4K     1U
@@ -255,7 +255,7 @@ int main(void) {
     close(rfd);
     printf("[gate60] lexfsd_nvme_ext4_ok=1\n");
 
-    /* 3. Verify direct SYS_LEXELL_BLK_BATCH (467) & lexring (LXL_OP_BLK_READ_4K + user-space crc32q) on /dev/nvme0n1 */
+    /* 3. Verify direct SYS_LEXELL_BLK_BATCH (1467) & lexring (LXL_OP_BLK_READ_4K + user-space crc32q) on /dev/nvme0n1 */
     int nfd = open("/dev/nvme0n1", O_RDONLY);
     if (nfd < 0) { printf("[gate60] FAIL open(/dev/nvme0n1) errno=%d\n", errno); return 1; }
     uint8_t *batch_buf = (uint8_t *)aligned_alloc(4096, 8192);

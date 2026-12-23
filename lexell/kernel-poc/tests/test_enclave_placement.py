@@ -2,7 +2,7 @@
 """Live KVM verification of Declarative EnclaveTag PlacementHint (HiperDispatch Cache-Coupling Policy).
 
 Verifies:
-  1. SYS_LEXELL_SET_ENCLAVE (452) encoding & /proc introspection:
+  1. SYS_LEXELL_SET_ENCLAVE (1452) encoding & /proc introspection:
      - Sets PLACE_PACK_CACHE (0x4), PLACE_SPREAD_BW (0x8), PLACE_ISOLATE_REACTOR (0xc), PLACE_AUTO (0x0)
      - /proc/self/enclave reports placement=packed|spread|reactor|auto
      - /proc/self/status reports Placement:\tpacked|spread|reactor|auto
@@ -52,7 +52,7 @@ PLACEMENT_TEST_C = r"""
 #include <time.h>
 #include <unistd.h>
 
-#define SYS_LEXELL_SET_ENCLAVE 452
+#define SYS_LEXELL_SET_ENCLAVE 1452
 #define QOS_LATENCY_SLA        1
 #define QOS_INTERACTIVE        2
 #define QOS_BATCH_BG           3

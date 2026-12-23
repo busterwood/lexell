@@ -1,6 +1,6 @@
 /* userspace/hotswap_test.c
  * Core 0 static musl test for Phase B Milestone B4 (Gate 19B):
- * Live Per-Core Kernel Hot-Swap (SYS_LEXELL_KEXEC_CORE = 456) while an active
+ * Live Per-Core Kernel Hot-Swap (SYS_LEXELL_KEXEC_CORE = 1456) while an active
  * forked pipe child is streaming chunks across the hot-swap boundary.
  */
 #define _GNU_SOURCE
@@ -14,7 +14,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define SYS_LEXELL_KEXEC_CORE 456
+#define SYS_LEXELL_KEXEC_CORE 1456
 #define TOTAL_CHUNKS          64
 #define PRE_SWAP_CHUNKS       10
 #define CHUNK_LEN             9

@@ -11,7 +11,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#define SYS_LEXELL_TEST_SOFT_TRAP 459
+#define SYS_LEXELL_TEST_SOFT_TRAP 1459
 
 static void die(const char *msg) {
     fprintf(stderr, "FAIL: %s (errno=%d)\n", msg, errno);
@@ -22,7 +22,7 @@ int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("[phase14 @ core 0] starting Phase A Gate 15 FRR + FFDC + /proc/ffdc test...\n");
 
-    /* 1. Child 1: opens pipe to parent, maps 16 pages, triggers bounds trap (syscall 459, 1, 7) */
+    /* 1. Child 1: opens pipe to parent, maps 16 pages, triggers bounds trap (syscall 1459, 1, 7) */
     int pfd[2];
     if (pipe(pfd) != 0) {
         die("pipe");
@@ -75,7 +75,7 @@ int main(void) {
     }
     printf("[phase14 @ core 0] PASS: child 1 Ring-0 bounds trap recovered via FRR (pipe EOF + SIGABRT)\n");
 
-    /* 2. Child 2: deliberate panic("test frr") via syscall(459, 2, 0) */
+    /* 2. Child 2: deliberate panic("test frr") via syscall(1459, 2, 0) */
     pid_t c2 = fork();
     if (c2 < 0) {
         die("fork child 2");
@@ -138,8 +138,8 @@ int main(void) {
     if (strstr(buf, "trap=3 ") == NULL || strstr(buf, "trap=12 ") == NULL) {
         die("/proc/ffdc missing trap=3 (bounds) or trap=12 (panic)");
     }
-    if (strstr(buf, "sys=459 ") == NULL) {
-        die("/proc/ffdc missing sys=459");
+    if (strstr(buf, "sys=1459 ") == NULL) {
+        die("/proc/ffdc missing sys=1459");
     }
     if (strstr(buf, "qos=2 ") == NULL) {
         die("/proc/ffdc missing qos=2");

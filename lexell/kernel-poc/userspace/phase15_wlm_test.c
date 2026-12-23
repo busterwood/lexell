@@ -18,8 +18,8 @@
 #include <time.h>
 #include <unistd.h>
 
-#define SYS_LEXELL_SET_ENCLAVE 452
-#define SYS_LEXELL_DROP_CAPS   468
+#define SYS_LEXELL_SET_ENCLAVE 1452
+#define SYS_LEXELL_DROP_CAPS   1468
 #define QOS_LATENCY_SLA        1
 #define QOS_INTERACTIVE        2
 #define QOS_BATCH_BG           3
@@ -591,17 +591,17 @@ int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("[phase15_wlm @ core 0] starting Phase B Milestone B1 WLM SLA test...\n");
 
-    /* 1. Verify SYS_LEXELL_SET_ENCLAVE (452) validation */
+    /* 1. Verify SYS_LEXELL_SET_ENCLAVE (1452) validation */
     errno = 0;
     long r0 = syscall(SYS_LEXELL_SET_ENCLAVE, 0, 0, 0);
     if (r0 != -1 || errno != EINVAL) {
-        fprintf(stderr, "FAIL: syscall(452, 0, 0, 0) expected -1/EINVAL, got %ld errno=%d\n", r0, errno);
+        fprintf(stderr, "FAIL: syscall(1452, 0, 0, 0) expected -1/EINVAL, got %ld errno=%d\n", r0, errno);
         return 1;
     }
     errno = 0;
     long r4 = syscall(SYS_LEXELL_SET_ENCLAVE, 4, 0, 0);
     if (r4 != -1 || errno != EINVAL) {
-        fprintf(stderr, "FAIL: syscall(452, 4, 0, 0) expected -1/EINVAL, got %ld errno=%d\n", r4, errno);
+        fprintf(stderr, "FAIL: syscall(1452, 4, 0, 0) expected -1/EINVAL, got %ld errno=%d\n", r4, errno);
         return 1;
     }
     printf("[phase15_wlm @ core 0] PASS: SYS_LEXELL_SET_ENCLAVE rejects invalid qosClass with -EINVAL\n");
