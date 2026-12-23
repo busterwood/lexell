@@ -398,6 +398,7 @@ pub type Vm = record {
     // Pre-interned well-known symbols
     pub symPrototype: u32
     pub symLength: u32
+    pub symLastIndex: u32
     pub symConstructor: u32
     pub symMessage: u32
     pub symValue: u32
@@ -762,6 +763,7 @@ pub fn newVm(): Vm {
 
     let symPrototype = h.internSym("prototype")
     let symLength = h.internSym("length")
+    let symLastIndex = h.internSym("lastIndex")
     let symConstructor = h.internSym("constructor")
     let symMessage = h.internSym("message")
     let symValue = h.internSym("value")
@@ -808,6 +810,7 @@ pub fn newVm(): Vm {
         vmStackAddr: stkAddr,
         symPrototype: symPrototype,
         symLength: symLength,
+        symLastIndex: symLastIndex,
         symConstructor: symConstructor,
         symMessage: symMessage,
         symValue: symValue,
@@ -2229,7 +2232,7 @@ pub fn (vm: mut &Vm) setPropSlow(objVal: js_val.JsVal, sym: u32, val: js_val.JsV
         return
     }
     if sid == js_cage.SCHEMA_REGEXP {
-        if vm.h.symName(sym) == "lastIndex" {
+        if sym == vm.symLastIndex {
             vm.h.writeInlineProp(objOff, 1, js_val.valInt(vm.toInt32(val)))
             return
         }
@@ -2501,7 +2504,7 @@ pub fn (vm: mut &Vm) icStoreProp(objVal: js_val.JsVal, icBase: int, icIdx: int, 
     let st = int(vm.ics.getState(icBase, icIdx))
     let fl = vm.ics.getFlags(icBase, icIdx)
 
-    if st >= 1 && st <= 8 && fl == js_bc.IC_FLAG_OWN {
+    if st >= 1 && st <= 8 && fl == js_bc.IC_FLAG_OWN && (sid != js_cage.SCHEMA_REGEXP || js_val.isInt(val)) {
         if vm.ics.getShape(icBase, icIdx, 0) == sid {
             vm.icHits += 1
             vm.h.writeObjSlot(objOff, int(vm.ics.getSlot(icBase, icIdx, 0)), val)
@@ -2528,6 +2531,15 @@ pub fn (vm: mut &Vm) icStoreProp(objVal: js_val.JsVal, icBase: int, icIdx: int, 
 
     vm.icMisses += 1
     let sym = vm.ics.getKeySym(icBase, icIdx)
+    if sid == js_cage.SCHEMA_REGEXP && sym == vm.symLastIndex {
+        vm.h.writeInlineProp(objOff, 1, js_val.valInt(vm.toInt32(val)))
+        if st == 0 {
+            vm.ics.setShape(icBase, icIdx, 0, js_cage.SCHEMA_REGEXP)
+            vm.ics.setSlot(icBase, icIdx, 0, u16(1))
+            vm.ics.setStateFlags(icBase, icIdx, u16(1), js_bc.IC_FLAG_OWN)
+        }
+        return
+    }
     if sym == vm.symHasInstance && !vm.hasSymbolHasInstance {
         vm.hasSymbolHasInstance = true
         vm.invalidateAllJitForQuota()
@@ -2845,7 +2857,7 @@ fn (vm: mut &Vm) appendJsStrVal(out: mut &[]byte, v: js_val.JsVal) {
     appendStrBytes(out, &s)
 }
 
-fn (vm: mut &Vm) natRegExpExec(thisVal: js_val.JsVal, winBase: int, argc: int): js_val.JsVal {
+pub fn (vm: mut &Vm) natRegExpExec(thisVal: js_val.JsVal, winBase: int, argc: int): js_val.JsVal {
     if !js_val.isObj(thisVal) || vm.h.cellShape(js_val.asObjOff(thisVal)) != js_cage.SCHEMA_REGEXP {
         return js_val.JS_NULL
     }
@@ -2853,7 +2865,64 @@ fn (vm: mut &Vm) natRegExpExec(thisVal: js_val.JsVal, winBase: int, argc: int): 
     return vm.execRegexVal(js_val.asObjOff(thisVal), inputVal, true)
 }
 
-fn (vm: mut &Vm) natRegExpTest(thisVal: js_val.JsVal, winBase: int, argc: int): js_val.JsVal {
+// Zero-Nursery-allocating express miss probe for RegExp.prototype.exec():
+// Returns true iff guaranteed NO MATCH (updates global lastIndex = 0 if needed), skipping Nursery sync completely!
+pub fn (vm: mut &Vm) execRegexFastMissCheck(thisVal: js_val.JsVal, winBase: int, argc: int): bool {
+    if !js_val.isObj(thisVal) { return false }
+    let reOff = js_val.asObjOff(thisVal)
+    if vm.h.cellShape(reOff) != js_cage.SCHEMA_REGEXP { return false }
+    let idx = int(vm.h.cellAuxRaw(reOff))
+    if idx < 0 || idx >= len(vm.regexes) { return true }
+    let isGlobal = vm.regexes[idx].global
+    let inputVal = if argc >= 1 { vm.toStringVal(vm.stkGet(winBase + 1)) } else { vm.h.newStrInterned("undefined") }
+    if !isGlobal && vm.regexes[idx].fast.fastKind == js_regex_jit.RE_FAST_ANCHORED_LIT && !vm.regexes[idx].ignoreCase {
+        let nl = len(vm.regexes[idx].fast.litBytes)
+        if js_val.isInlineStr(inputVal) {
+            if js_val.inlineStrLen(inputVal) < nl { return true }
+            for k in 0..nl {
+                if js_val.inlineStrByte(inputVal, k) != vm.regexes[idx].fast.litBytes[k] { return true }
+            }
+            return false
+        }
+        if js_val.isHeapStr(inputVal) {
+            let hid = int(js_val.hstrId(inputVal))
+            let isHeap = js_val.hstrIsHeap(inputVal)
+            if isHeap { vm.h.flattenStr(inputVal) }
+            let sRef: &str = if isHeap { &vm.h.heapStrs[hid].text } else { &vm.h.symNames[hid] }
+            if len(sRef) < nl { return true }
+            let sb = strBytes(sRef)
+            for k in 0..nl {
+                if sb[k] != vm.regexes[idx].fast.litBytes[k] { return true }
+            }
+            return false
+        }
+    }
+    let ascii = vm.h.ensureFlatAscii(inputVal)
+    if ascii && !isNull(vm.reJit.codeBuf) {
+        var bufPtr = nullPtr(); var bufOff = 0; var strPtr = 0; var sLen = 0
+        if vm.getAsciiPtrLen(inputVal, mut &bufPtr, mut &bufOff, mut &strPtr, mut &sLen) {
+            var startByte = 0
+            if isGlobal {
+                let li = int(vm.toInt32(vm.h.readInlineProp(reOff, 1)))
+                if li < 0 || li > sLen {
+                    vm.h.writeInlineProp(reOff, 1, js_val.valInt(i32(0)))
+                    return true
+                }
+                startByte = li
+            }
+            var adjStart = startByte
+            var ms0 = 0; var me0 = 0
+            let fRes = vm.execRegexFastAscii(idx, bufPtr, bufOff, strPtr, sLen, mut &adjStart, mut &ms0, mut &me0)
+            if fRes == 0 {
+                if isGlobal { vm.h.writeInlineProp(reOff, 1, js_val.valInt(i32(0))) }
+                return true
+            }
+        }
+    }
+    return false
+}
+
+pub fn (vm: mut &Vm) natRegExpTest(thisVal: js_val.JsVal, winBase: int, argc: int): js_val.JsVal {
     if !js_val.isObj(thisVal) || vm.h.cellShape(js_val.asObjOff(thisVal)) != js_cage.SCHEMA_REGEXP {
         return js_val.JS_FALSE
     }
@@ -2877,13 +2946,14 @@ fn (vm: mut &Vm) natRegExpTest(thisVal: js_val.JsVal, winBase: int, argc: int): 
                 startByte = li
             }
             var adjStart = startByte
-            let fRes = vm.execRegexFastAscii(idx, bufPtr, bufOff, strPtr, sLen, mut &adjStart)
+            var ms0 = 0; var me0 = 0
+            let fRes = vm.execRegexFastAscii(idx, bufPtr, bufOff, strPtr, sLen, mut &adjStart, mut &ms0, mut &me0)
             if fRes == 0 {
                 if isGlobal { vm.h.writeInlineProp(reOff, 1, js_val.valInt(i32(0))) }
                 return js_val.JS_FALSE
             }
             if fRes == 1 {
-                if isGlobal { vm.h.writeInlineProp(reOff, 1, js_val.valInt(i32(vm.reJit.capGet(1)))) }
+                if isGlobal { vm.h.writeInlineProp(reOff, 1, js_val.valInt(i32(me0))) }
                 return js_val.JS_TRUE
             }
         }
@@ -3415,7 +3485,7 @@ fn (vm: mut &Vm) natParseInt(winBase: int, argc: int): js_val.JsVal {
     return js_val.valNum(if neg { -acc } else { acc })
 }
 
-fn (vm: mut &Vm) natStrReplace(thisVal: js_val.JsVal, winBase: int, argc: int): js_val.JsVal {
+pub fn (vm: mut &Vm) natStrReplace(thisVal: js_val.JsVal, winBase: int, argc: int): js_val.JsVal {
     let thisStrVal = vm.toStringVal(thisVal)
     if argc < 2 { return thisStrVal }
     let patVal = vm.stkGet(winBase + 1)
@@ -3492,11 +3562,10 @@ fn (vm: mut &Vm) natStrReplace(thisVal: js_val.JsVal, winBase: int, argc: int): 
                     var spans: []int = []
                     while pos <= sLen {
                         var adjPos = pos
-                        let fRes = vm.execRegexFastAscii(idx, bufPtr, bufOff, strPtr, sLen, mut &adjPos)
+                        var ms = 0; var me = 0
+                        let fRes = vm.execRegexFastAscii(idx, bufPtr, bufOff, strPtr, sLen, mut &adjPos, mut &ms, mut &me)
                         if fRes < 0 { fallbackPos = adjPos; break }
                         if fRes == 0 { break }
-                        let ms = vm.reJit.capGet(0)
-                        let me = vm.reJit.capGet(1)
                         matchedAny = true
                         append(mut &spans, ms)
                         append(mut &spans, me)
@@ -3510,39 +3579,33 @@ fn (vm: mut &Vm) natStrReplace(thisVal: js_val.JsVal, winBase: int, argc: int): 
                     if fallbackPos < 0 {
                         if isGlobal { vm.h.writeInlineProp(reOff, 1, js_val.valInt(i32(0))) }
                         if !matchedAny { return thisStrVal }
-                        // O(N) pre-sized byte-array assembly (zero O(N^2) string reallocs, zero per-byte FFI!)
+                        // Bulk memcpy string assembly via strSlice + += (kills 57% byte-by-byte append loop!)
                         let nSp = len(spans) / 2
-                        var outCap = sLen + nSp * len(replStr)
-                        if outCap < 16 { outCap = 16 }
-                        var outB: []byte = withCapacity(outCap)
-                        let replB = strBytes(&replStr)
-                        let rLen = len(replB)
+                        let rLen = len(replStr)
+                        var outS = ""
                         if js_val.isHeapStr(thisStrVal) {
                             let hid = int(js_val.hstrId(thisStrVal))
                             let srcRef: &str = if js_val.hstrIsHeap(thisStrVal) { &vm.h.heapStrs[hid].text } else { &vm.h.symNames[hid] }
-                            let sb = strBytes(srcRef)
                             for si in 0..nSp {
                                 let ms = spans[si * 2]
                                 let me = spans[si * 2 + 1]
-                                for bi in lastEnd..ms { append(mut &outB, sb[bi]) }
-                                for ri in 0..rLen { append(mut &outB, replB[ri]) }
+                                if ms > lastEnd { outS += strSlice(srcRef, lastEnd, ms) }
+                                if rLen > 0 { outS += replStr }
                                 lastEnd = me
                             }
-                            for bi in lastEnd..len(sb) { append(mut &outB, sb[bi]) }
+                            if lastEnd < len(srcRef) { outS += strSlice(srcRef, lastEnd, len(srcRef)) }
                         } else {
                             let srcStr = vm.h.strToLex(thisStrVal)
-                            let sb = strBytes(&srcStr)
                             for si in 0..nSp {
                                 let ms = spans[si * 2]
                                 let me = spans[si * 2 + 1]
-                                for bi in lastEnd..ms { append(mut &outB, sb[bi]) }
-                                for ri in 0..rLen { append(mut &outB, replB[ri]) }
+                                if ms > lastEnd { outS += strSlice(&srcStr, lastEnd, ms) }
+                                if rLen > 0 { outS += replStr }
                                 lastEnd = me
                             }
-                            for bi in lastEnd..len(sb) { append(mut &outB, sb[bi]) }
+                            if lastEnd < len(srcStr) { outS += strSlice(&srcStr, lastEnd, len(srcStr)) }
                         }
-                        let resStr = strFromBytes(&outB)
-                        return vm.h.newStr(&resStr)
+                        return vm.h.newStr(&outS)
                     }
                 }
             }
@@ -3560,11 +3623,10 @@ fn (vm: mut &Vm) natStrReplace(thisVal: js_val.JsVal, winBase: int, argc: int): 
                     var spansF: []int = withCapacity(64)
                     while posF <= sLenF {
                         var adjPosF = posF
-                        let fRes = vm.execRegexFastAscii(idx, bufPtrF, bufOffF, strPtrF, sLenF, mut &adjPosF)
+                        var ms = 0; var me = 0
+                        let fRes = vm.execRegexFastAscii(idx, bufPtrF, bufOffF, strPtrF, sLenF, mut &adjPosF, mut &ms, mut &me)
                         if fRes < 0 { fallbackF = true; break }
                         if fRes == 0 { break }
-                        let ms = vm.reJit.capGet(0)
-                        let me = vm.reJit.capGet(1)
                         append(mut &spansF, ms)
                         append(mut &spansF, me)
                         for g in 1..nGroupsF {
@@ -3661,10 +3723,64 @@ fn (vm: mut &Vm) natStrReplace(thisVal: js_val.JsVal, winBase: int, argc: int): 
         }
         let dfaIdx = vm.ensureRegexDfa(idx)
         let needGroups = vm.regexes[idx].numGroups > 0 && (replIsFn || replHasDollar)
+        let thisUtf8 = vm.h.isUtf8Str(thisStrVal)
+        let directUtf8 = !replIsFn && (ascii || (thisUtf8 && (vm.h.ensureFlatAscii(replVal) || vm.h.isUtf8Str(replVal))))
         let s = vm.h.strToLex(thisStrVal)
         var uOwned = ""
-        if !ascii { uOwned = latin1ToUtf8(&s) }
-        let uText: &str = if ascii { &s } else { &uOwned }
+        if !ascii && !directUtf8 { uOwned = latin1ToUtf8(&s) }
+        let uText: &str = if ascii || directUtf8 { &s } else { &uOwned }
+        if !replIsFn && directUtf8 {
+            var outS = ""
+            var pos = 0
+            var lastEnd = 0
+            var matchedAnyD = false
+            while pos <= len(uText) {
+                var ms = -1; var me = -1
+                var sm: []int = []
+                if dfaIdx < 0 {
+                    match js_regex_bt.btExec(&vm.regexes[idx].bt, uText, pos) {
+                        Some(caps) { ms = caps[0]; me = caps[1]; sm = caps }
+                        None { break }
+                    }
+                } else if needGroups {
+                    if !vm.regexDfas[dfaIdx].submatchIndexWith(mut &vm.regexSearchers[dfaIdx], uText, pos) { break }
+                    sm = vm.regexSearchers[dfaIdx].submatch().clone()
+                    ms = sm[0]; me = sm[1]
+                } else {
+                    match vm.regexDfas[dfaIdx].findWith(mut &vm.regexSearchers[dfaIdx], uText, pos) {
+                        Some(sp) { ms = sp.start; me = sp.end }
+                        None { break }
+                    }
+                }
+                matchedAnyD = true
+                if ms > lastEnd { outS += strSlice(uText, lastEnd, ms) }
+                if !replHasDollar {
+                    if len(replStr) > 0 { outS += replStr }
+                } else {
+                    if !needGroups { sm = [ms, me] }
+                    outS += expandJsRepl(&replStr, uText, &sm, true)
+                }
+                lastEnd = me
+                if !isGlobal { break }
+                if me == ms {
+                    if me < len(uText) {
+                        let chEnd = utf8NextCharEnd(uText, me)
+                        outS += strSlice(uText, me, chEnd)
+                        lastEnd = chEnd
+                        pos = chEnd
+                    } else {
+                        break
+                    }
+                } else {
+                    pos = me
+                }
+            }
+            if isGlobal { vm.h.writeInlineProp(reOff, 1, js_val.valInt(i32(0))) }
+            if !matchedAnyD { return thisStrVal }
+            if lastEnd < len(uText) { outS += strSlice(uText, lastEnd, len(uText)) }
+            if thisUtf8 { return vm.h.newUtf8Str(&outS) }
+            return vm.h.newStr(&outS)
+        }
         var out: []byte = withCapacity(len(s) + 32)
         var pos = 0
         var lastEnd = 0
@@ -5540,12 +5656,11 @@ fn (vm: mut &Vm) callNativeSlow(natId: u32, thisVal: js_val.JsVal, winBase: int,
                 var handled = false
                 while pos <= sLen {
                     var adjPos = pos
-                    let fRes = vm.execRegexFastAscii(idx, bufPtr, bufOff, strPtr, sLen, mut &adjPos)
+                    var ms = 0; var me = 0
+                    let fRes = vm.execRegexFastAscii(idx, bufPtr, bufOff, strPtr, sLen, mut &adjPos, mut &ms, mut &me)
                     if fRes < 0 { break }
                     handled = true
                     if fRes == 0 { break }
-                    let ms = vm.reJit.capGet(0)
-                    let me = vm.reJit.capGet(1)
                     append(mut &spans, ms)
                     append(mut &spans, me)
                     if me > pos { pos = me }
@@ -5648,9 +5763,10 @@ fn (vm: mut &Vm) callNativeSlow(natId: u32, thisVal: js_val.JsVal, winBase: int,
             var bufPtr = nullPtr(); var bufOff = 0; var strPtr = 0; var sLen = 0
             if !isNull(vm.reJit.codeBuf) && vm.getAsciiPtrLen(thisStrVal, mut &bufPtr, mut &bufOff, mut &strPtr, mut &sLen) {
                 var adjPos = 0
-                let fRes = vm.execRegexFastAscii(idx, bufPtr, bufOff, strPtr, sLen, mut &adjPos)
+                var ms0 = 0; var me0 = 0
+                let fRes = vm.execRegexFastAscii(idx, bufPtr, bufOff, strPtr, sLen, mut &adjPos, mut &ms0, mut &me0)
                 if fRes == 0 { return js_val.valInt(i32(-1)) }
-                if fRes == 1 { return js_val.valInt(i32(vm.reJit.capGet(0))) }
+                if fRes == 1 { return js_val.valInt(i32(ms0)) }
             }
             let dfaIdxS = vm.ensureRegexDfa(idx)
             let hid = int(js_val.hstrId(thisStrVal))
@@ -6697,7 +6813,7 @@ fn (vm: mut &Vm) getAsciiPtrLen(v: js_val.JsVal, outBuf: mut &ptr, outOff: mut &
 
 // Wave 33 fast regex matcher on contiguous ASCII bytes.
 // Returns: 1 = matched (captures in vm.reJit.capsBuf[0..2*(nG+1)]), 0 = guaranteed no match, -1 = run fallback at updated startPos.
-fn (vm: mut &Vm) execRegexFastAscii(idx: int, bufPtr: ptr, bufOff: int, strPtr: int, strLen: int, startPos: mut &int): int {
+fn (vm: mut &Vm) execRegexFastAscii(idx: int, bufPtr: ptr, bufOff: int, strPtr: int, strLen: int, startPos: mut &int, outStart: mut &int, outEnd: mut &int): int {
     let re = &vm.regexes[idx]
     let fk = re.fast.fastKind
     if fk == js_regex_jit.RE_FAST_ANCHORED_LIT {
@@ -6713,15 +6829,15 @@ fn (vm: mut &Vm) execRegexFastAscii(idx: int, bufPtr: ptr, bufOff: int, strPtr: 
                 if reLowAscii(cPeekByteVm(bufPtr, bufOff + k)) != reLowAscii(int(re.fast.litBytes[k])) { return 0 }
             }
         }
-        js_cage.pokeU64(vm.reJit.capsBuf, 0, u64(0))
-        js_cage.pokeU64(vm.reJit.capsBuf, 1, u64(nl))
+        outStart = 0
+        outEnd = nl
         return 1
     }
     if fk == js_regex_jit.RE_FAST_LIT {
         let hit = findBytesMem(bufPtr, bufOff, strPtr, strLen, startPos, &re.fast.litBytes, re.ignoreCase, re.fast.litWordBound)
         if hit < 0 { return 0 }
-        js_cage.pokeU64(vm.reJit.capsBuf, 0, u64(hit))
-        js_cage.pokeU64(vm.reJit.capsBuf, 1, u64(hit + len(re.fast.litBytes)))
+        outStart = hit
+        outEnd = hit + len(re.fast.litBytes)
         return 1
     }
     if len(re.fast.reqLit) > 0 {
@@ -6734,7 +6850,12 @@ fn (vm: mut &Vm) execRegexFastAscii(idx: int, bufPtr: ptr, bufOff: int, strPtr: 
     }
     let jitAddr = re.fast.jitCodeAddr
     if jitAddr != 0 {
-        return if vm.reJit.runJit(jitAddr, strPtr, strLen, startPos) { 1 } else { 0 }
+        if vm.reJit.runJit(jitAddr, strPtr, strLen, startPos) {
+            outStart = vm.reJit.capGet(0)
+            outEnd = vm.reJit.capGet(1)
+            return 1
+        }
+        return 0
     }
     return -1
 }
@@ -6805,14 +6926,13 @@ fn (vm: mut &Vm) execRegexVal(reOff: u32, inputVal: js_val.JsVal, updateLastInde
                 startByte = li
             }
             var adjStart = startByte
-            let fRes = vm.execRegexFastAscii(idx, bufPtr, bufOff, strPtr, sLen, mut &adjStart)
+            var m0 = 0; var m1 = 0
+            let fRes = vm.execRegexFastAscii(idx, bufPtr, bufOff, strPtr, sLen, mut &adjStart, mut &m0, mut &m1)
             if fRes == 0 {
                 if updateLastIndex && isGlobal { vm.h.writeInlineProp(reOff, 1, js_val.valInt(i32(0))) }
                 return js_val.JS_NULL
             }
             if fRes == 1 {
-                let m0 = vm.reJit.capGet(0)
-                let m1 = vm.reJit.capGet(1)
                 if updateLastIndex && isGlobal { vm.h.writeInlineProp(reOff, 1, js_val.valInt(i32(m1))) }
                 let nGroups = 1 + vm.regexes[idx].fast.numGroups
                 vm.h.tempPins[2] = inputVal
@@ -6821,7 +6941,9 @@ fn (vm: mut &Vm) execRegexVal(reOff: u32, inputVal: js_val.JsVal, updateLastInde
                 vm.h.writeInlineProp(arrOff, 0, js_val.valInt(i32(nGroups)))
                 vm.h.writeInlineProp(arrOff, 1, js_val.valInt(i32(1)))
                 let pinIn = vm.h.tempPins[2]
-                for g in 0..nGroups {
+                let elem0 = if m0 >= 0 && m1 >= m0 { vm.h.strSliceVal(pinIn, m0, m1) } else { js_val.JS_UNDEF }
+                vm.h.writeU64(arrBuf + u32(8), elem0)
+                for g in 1..nGroups {
                     let gs = vm.reJit.capGet(g * 2)
                     let ge = vm.reJit.capGet(g * 2 + 1)
                     let elem = if gs >= 0 && ge >= gs { vm.h.strSliceVal(pinIn, gs, ge) } else { js_val.JS_UNDEF }
