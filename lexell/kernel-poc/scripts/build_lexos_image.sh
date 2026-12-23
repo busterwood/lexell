@@ -831,7 +831,7 @@ install_lxl_musl_static() {
 }
 
 # Lexell command binaries.
-for app in lxa lexdb sqlsh psql httpd cmark lexctl lexrun; do
+for app in lxa lexdb sqlsh psql httpd cmark lexctl lexrun lexdiag lexnetcfg; do
     install_lxl_cmd "${app}" "lexell/cmd/${app}.lxl" "${app}"
 done
 install_lxl_musl_static jq "lexell/cmd/jq.lxl" jq
