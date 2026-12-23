@@ -790,13 +790,9 @@ static void maybe_reclaim_cache(int force_check) {
     g_last_reclaim_miss = G.cache_misses;
 
     int pressure = 0;
-    if (G.valid_slots > (G.num_slots * 85U) / 100U) {
+    struct sysinfo si;
+    if (sysinfo(&si) == 0 && si.totalram > 0 && si.freeram < (si.totalram / 4ULL)) {
         pressure = 1;
-    } else {
-        struct sysinfo si;
-        if (sysinfo(&si) == 0 && si.totalram > 0 && si.freeram < (si.totalram / 8ULL)) {
-            pressure = 1;
-        }
     }
     if (pressure) {
         uint32_t target = G.valid_slots / 4U;
