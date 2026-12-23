@@ -209,6 +209,7 @@ type Compiler = record {
     outFns: []js_bc.FunctionHeader
     namedFns: FastMap[u32, u32] // top-level function symId -> fnId (for CALL_DIRECT!)
     hoistedFns: []HoistedFn
+    precompiledFnStarts: []int
     nextClassId: int
     activeClassId: int
     lazySrcIdx: int
@@ -2647,6 +2648,26 @@ fn (c: mut &Compiler) prescanFunctionBody(): PrescanRes {
         ctrlScanToken(c, mut &cs, k)
         let wasAsync = prevWasAsync
         prevWasAsync = false
+        // Object-literal method bodies are separate functions: do not hoist their vars here.
+        if k == TK_LPAREN {
+            let pk = c.prevTokKind
+            let isMethodHead = pk == TK_IDENT || pk == TK_STR || pk == TK_NUM || pk == TK_RBRACK || pk == TK_DEFAULT || pk == TK_IN || pk == TK_HASH_IDENT
+            let isCtrl = pk == TK_IF || pk == TK_WHILE || pk == TK_FOR || pk == TK_SWITCH || pk == TK_CATCH || pk == TK_RETURN || pk == TK_THROW || pk == TK_TYPEOF || pk == TK_DELETE || pk == TK_VOID || pk == TK_NEW
+            if isMethodHead && !isCtrl {
+                c.skipBalancedPattern()
+                if c.tok.kind == TK_LBRACE {
+                    hasInnerFn = true
+                    let sr = skipNestedFnBody(&c.src, c.pos, c.line, hasEval)
+                    c.pos = sr.pos
+                    c.line = sr.line
+                    hasEval = sr.hasEval
+                    if sr.hasArgs { hasArgs = true }
+                    c.tok.kind = TK_RBRACE
+                    c.nextTok()
+                }
+                continue
+            }
+        }
         if k == TK_ARROW {
             hasInnerFn = true
             c.nextTok()
@@ -5620,6 +5641,121 @@ fn (c: mut &Compiler) peekTryTail(): int {
     return (if hasCatch { 1 } else { 0 }) | (if hasFinally { 2 } else { 0 })
 }
 
+type BlockFnDecl = value record {
+    startPos: int
+    startLine: int
+    startTok: Token
+    startPrev: byte
+    isAsync: bool
+    name: str
+}
+
+fn (c: &Compiler) isPrecompiledFn(pos: int): bool {
+    for i in 0..len(c.precompiledFnStarts) {
+        if c.precompiledFnStarts[i] == pos { return true }
+    }
+    return false
+}
+
+fn (c: mut &Compiler) skipTemplateExpr() {
+    c.nextTok()
+    var depth = 0
+    while c.tok.kind != TK_EOF {
+        let k = c.tok.kind
+        if k == TK_TMPL_HEAD { c.skipTemplateExpr(); continue }
+        if k == TK_LBRACE { depth += 1 }
+        else if k == TK_RBRACE {
+            if depth > 0 { depth -= 1 }
+            else {
+                c.nextTemplatePart()
+                if c.tok.kind == TK_TMPL_TAIL { c.nextTok(); return }
+                c.nextTok()
+                continue
+            }
+        }
+        c.nextTok()
+    }
+}
+
+// Advance past an already-compiled declaration at its original statement site.
+fn (c: mut &Compiler) skipPrecompiledFn(isAsync: bool) {
+    if isAsync { c.nextTok() } // async -> function
+    c.nextTok() // function
+    if c.tok.kind == TK_STAR { c.nextTok() }
+    if c.tok.kind == TK_IDENT { c.nextTok() }
+    if c.tok.kind == TK_LPAREN { c.skipBalancedPattern() }
+    if c.tok.kind == TK_LBRACE { let _e = c.skipLazyBraceEnd() }
+}
+
+// Return direct function declarations in this block and leave the lexer at its end.
+fn (c: mut &Compiler) scanBlockFnDecls(): []BlockFnDecl {
+    var out: []BlockFnDecl = []
+    var atStart = true
+    while c.tok.kind != TK_RBRACE && c.tok.kind != TK_EOF && !c.hasErr {
+        let k = c.tok.kind
+        let startTok = c.tok
+        let startPos = c.pos
+        let startPrev = c.prevTokKind
+        var isAsync = false
+        if atStart && k == TK_IDENT && c.tok.length == 5 && c.tokText() == "async" {
+            c.nextTok()
+            if c.tok.kind == TK_FUNCTION && !c.tok.hadNewline {
+                isAsync = true
+            } else {
+                atStart = false
+                continue
+            }
+        } else if !(atStart && k == TK_FUNCTION) {
+            if k == TK_LBRACE {
+                let _e = c.skipLazyBraceEnd()
+                atStart = true
+                continue
+            }
+            if k == TK_TMPL_HEAD { c.skipTemplateExpr(); atStart = false; continue }
+            if k == TK_SEMI { atStart = true; c.nextTok(); continue }
+            if k == TK_COLON || k == TK_ELSE || k == TK_RPAREN { atStart = true; c.nextTok(); continue }
+            atStart = false
+            c.nextTok()
+            continue
+        }
+        // At the `function` token: validate the declaration header, then skip its body.
+        c.nextTok()
+        if c.tok.kind == TK_STAR { c.nextTok() }
+        var name = ""
+        if c.tok.kind == TK_IDENT { name = c.tokText(); c.nextTok() }
+        if len(name) > 0 {
+            append(mut &out, BlockFnDecl{
+                startPos: startPos, startLine: startTok.line,
+                startTok: startTok, startPrev: startPrev,
+                isAsync: isAsync, name: name
+            })
+        }
+        if c.tok.kind == TK_LPAREN { c.skipBalancedPattern() }
+        if c.tok.kind == TK_LBRACE { let _e = c.skipLazyBraceEnd() }
+        atStart = true
+    }
+    return out
+}
+
+fn (c: mut &Compiler) precompileBlockFunctions(h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena) {
+    let sp = c.pos; let sl = c.line; let st = c.tok; let sprev = c.prevTokKind
+    let decls = c.scanBlockFnDecls()
+    c.pos = sp; c.line = sl; c.tok = st; c.prevTokKind = sprev
+    if len(decls) == 0 { return }
+    let depth = c.fns[c.curFn].scopeDepth
+    for i in 0..len(decls) {
+        let _r = c.declareLocalAt(&decls[i].name, depth)
+        append(mut &c.precompiledFnStarts, decls[i].startTok.start)
+    }
+    for i in 0..len(decls) {
+        c.pos = decls[i].startPos; c.line = decls[i].startLine
+        c.tok = decls[i].startTok; c.prevTokKind = decls[i].startPrev
+        if decls[i].isAsync { c.nextTok() }
+        let _nm = c.parseFnDecl(h, icArena, decls[i].isAsync)
+    }
+    c.pos = sp; c.line = sl; c.tok = st; c.prevTokKind = sprev
+}
+
 fn (c: mut &Compiler) parseStmt(h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena) {
     c.parseStmtLabeled(h, icArena, "")
 }
@@ -5650,6 +5786,7 @@ fn (c: mut &Compiler) parseStmtLabeled(h: mut &js_cage.Heap, icArena: mut &js_bc
     if k == TK_LBRACE {
         c.nextTok()
         c.enterScope()
+        c.precompileBlockFunctions(h, icArena)
         while c.tok.kind != TK_RBRACE && c.tok.kind != TK_EOF && !c.hasErr {
             c.parseStmt(h, icArena)
         }
@@ -5700,6 +5837,7 @@ fn (c: mut &Compiler) parseStmtLabeled(h: mut &js_cage.Heap, icArena: mut &js_bc
     }
     // `async function [*] name(...) {}` declaration
     if k == TK_IDENT && c.tok.length == 5 && c.tokText() == "async" {
+        if c.isPrecompiledFn(c.tok.start) { c.skipPrecompiledFn(true); return }
         let sp = c.pos; let sl = c.line; let st = c.tok; let sprev = c.prevTokKind
         c.nextTok()
         if c.tok.kind == TK_FUNCTION && !c.tok.hadNewline {
@@ -5709,6 +5847,7 @@ fn (c: mut &Compiler) parseStmtLabeled(h: mut &js_cage.Heap, icArena: mut &js_bc
         c.pos = sp; c.line = sl; c.tok = st; c.prevTokKind = sprev
     }
     if k == TK_FUNCTION {
+        if c.isPrecompiledFn(c.tok.start) { c.skipPrecompiledFn(false); return }
         c.parseFnDecl(h, icArena, false)
         return
     }
@@ -6475,7 +6614,7 @@ pub fn compileScript(src: &str, h: mut &js_cage.Heap, icArena: mut &js_bc.IcAren
         lineStarts: buildLineStarts(&src),
         charTbl: makeCharTbl(),
         fns: [], curFn: -1, outFns: existing,
-        namedFns: newFastMap(), hoistedFns: [], nextClassId: 0, activeClassId: 0, lazySrcIdx: -1, reuseFnId: -1, err: "", hasErr: false
+        namedFns: newFastMap(), hoistedFns: [], precompiledFnStarts: [], nextClassId: 0, activeClassId: 0, lazySrcIdx: -1, reuseFnId: -1, err: "", hasErr: false
     }
     // Pre-populate namedFns with any previously compiled top-level functions
     for i in 0..len(c.outFns) {
@@ -6507,7 +6646,7 @@ pub fn compileEval(src: &str, callerEnvNames: &[]str, h: mut &js_cage.Heap, icAr
         lineStarts: buildLineStarts(&src),
         charTbl: makeCharTbl(),
         fns: [], curFn: -1, outFns: existing,
-        namedFns: newFastMap(), hoistedFns: [], nextClassId: 0, activeClassId: 0, lazySrcIdx: -1, reuseFnId: -1, err: "", hasErr: false
+        namedFns: newFastMap(), hoistedFns: [], precompiledFnStarts: [], nextClassId: 0, activeClassId: 0, lazySrcIdx: -1, reuseFnId: -1, err: "", hasErr: false
     }
     // If caller has lexical env variables, push a synthetic outer FnBuild so eval resolves them as upvals!
     let hasCallerEnv = len(callerEnvNames) > 0
@@ -6555,8 +6694,8 @@ fn (c: mut &Compiler) parseFnDecl(h: mut &js_cage.Heap, icArena: mut &js_bc.IcAr
     // Declare a local function binding BEFORE compiling its body so a self-reference
     // inside the declaration resolves to the closure (upvalue) instead of a global lookup.
     var preReg = -1
-    if !c.fns[c.curFn].isScript {
-        preReg = c.declareLocalAt(&nm, 0)
+    if c.fns[c.curFn].scopeDepth > 0 || !c.fns[c.curFn].isScript {
+        preReg = c.declareLocalAt(&nm, c.fns[c.curFn].scopeDepth)
     }
     let fnId = c.parseFunctionBodyEx(h, icArena, &nm, sym, true, isGen, isAsync)
     if int(fnId) < len(c.outFns) {
@@ -6571,14 +6710,22 @@ fn (c: mut &Compiler) parseFnDecl(h: mut &js_cage.Heap, icArena: mut &js_bc.IcAr
             append(mut &c.fns[c.curFn].hoistedLocals, LocalHoist{reg: r, fnId: fnId})
         }
     } else {
-        let er = c.fns[c.curFn].envReg
         let _mc = c.emitABx(js_bc.OP_MAKE_CLOSURE, c.currentEnvReg(), int(fnId))
+        let r = preReg
+        let _st = c.emitABC(js_bc.OP_STAR, r, 0, 0)
+        // Annex B: sloppy block functions also bind in the enclosing var scope.
         if c.fns[c.curFn].isScript {
             let ic = c.addIc(sym, js_bc.IC_FLAG_GLOBAL)
-            let _st = c.emitABx(js_bc.OP_ST_GLOBAL_IC, 0, ic)
+            let _sg = c.emitABx(js_bc.OP_ST_GLOBAL_IC, 0, ic)
         } else {
-            let r = preReg
-            let _st = c.emitABC(js_bc.OP_STAR, r, 0, 0)
+            var outerReg = -1
+            for li in 0..len(c.fns[c.curFn].locals) {
+                if c.fns[c.curFn].locals[li].depth == 0 && c.fns[c.curFn].locals[li].reg != r && c.fns[c.curFn].locals[li].name == nm {
+                    outerReg = c.fns[c.curFn].locals[li].reg
+                    break
+                }
+            }
+            if outerReg >= 0 { let _so = c.emitABC(js_bc.OP_STAR, outerReg, 0, 0) }
         }
     }
     return nm
@@ -6947,7 +7094,7 @@ pub fn compileScriptLazy(src: &str, lazySrcIdx: int, h: mut &js_cage.Heap, icAre
         lineStarts: buildLineStarts(&src),
         charTbl: makeCharTbl(),
         fns: [], curFn: -1, outFns: existing,
-        namedFns: newFastMap(), hoistedFns: [], nextClassId: 0, activeClassId: 0, lazySrcIdx: lazySrcIdx, reuseFnId: -1, err: "", hasErr: false
+        namedFns: newFastMap(), hoistedFns: [], precompiledFnStarts: [], nextClassId: 0, activeClassId: 0, lazySrcIdx: lazySrcIdx, reuseFnId: -1, err: "", hasErr: false
     }
     for i in 0..len(c.outFns) {
         if c.outFns[i].nameSym != js_val.NO_SYM && !c.outFns[i].isGenerator && !c.outFns[i].isAsync && !c.outFns[i].isLazy {
@@ -6976,7 +7123,7 @@ pub fn compileEvalLazy(src: &str, lazySrcIdx: int, callerEnvNames: &[]str, h: mu
         lineStarts: buildLineStarts(&src),
         charTbl: makeCharTbl(),
         fns: [], curFn: -1, outFns: existing,
-        namedFns: newFastMap(), hoistedFns: [], nextClassId: 0, activeClassId: 0, lazySrcIdx: lazySrcIdx, reuseFnId: -1, err: "", hasErr: false
+        namedFns: newFastMap(), hoistedFns: [], precompiledFnStarts: [], nextClassId: 0, activeClassId: 0, lazySrcIdx: lazySrcIdx, reuseFnId: -1, err: "", hasErr: false
     }
     let hasCallerEnv = len(callerEnvNames) > 0
     if hasCallerEnv {
@@ -7029,7 +7176,7 @@ pub fn compileLazyFn(sliceSrc: str, targetFnId: int, h: mut &js_cage.Heap, icAre
         lineStarts: buildLineStarts(&sliceSrc),
         charTbl: makeCharTbl(),
         fns: [], curFn: -1, outFns: existing,
-        namedFns: newFastMap(), hoistedFns: [], nextClassId: 0, activeClassId: 0, lazySrcIdx: -1, reuseFnId: targetFnId, err: "", hasErr: false
+        namedFns: newFastMap(), hoistedFns: [], precompiledFnStarts: [], nextClassId: 0, activeClassId: 0, lazySrcIdx: -1, reuseFnId: targetFnId, err: "", hasErr: false
     }
     c.nextTok()
     let _newId = c.parseFunctionBodyEx(h, icArena, &fnName, fnSym, fnSym != js_val.NO_SYM, false, false)
@@ -7058,7 +7205,7 @@ pub fn compileModule(src: &str, h: mut &js_cage.Heap, icArena: mut &js_bc.IcAren
         lineStarts: buildLineStarts(&src),
         charTbl: makeCharTbl(),
         fns: [], curFn: -1, outFns: existing,
-        namedFns: newFastMap(), hoistedFns: [], nextClassId: 0, activeClassId: 0, lazySrcIdx: -1, reuseFnId: -1, err: "", hasErr: false
+        namedFns: newFastMap(), hoistedFns: [], precompiledFnStarts: [], nextClassId: 0, activeClassId: 0, lazySrcIdx: -1, reuseFnId: -1, err: "", hasErr: false
     }
     c.nextTok()
     let modId = c.pushFn("<module>", js_val.NO_SYM, 0, false)
