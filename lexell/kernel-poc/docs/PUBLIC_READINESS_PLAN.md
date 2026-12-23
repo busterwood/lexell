@@ -132,6 +132,29 @@ Primary v0.1 target environments:
 
 ### Milestone 4 (P2/P3): Operability, Diagnostics, Lock-Free Balancing, Cloud Image & CI
 
+#### Progress & Remaining Items (2026-12-23)
+
+| Milestone | Scope | Status |
+|---|---|---|
+| **M1A** | Syscall ABI de-collision (`1450..1481`, `0` shadowed Linux numbers) | **Implemented & Verified** |
+| **M1B** | Writable `MAP_SHARED` file `mmap` writeback & real `SYS_MSYNC` | **Implemented & Verified** |
+| **M2A** | Clean page-cache eviction (`lexfsd` LRU + kernel `LexFsDataCache` shrinker) | **Implemented & Verified** |
+| **M2B** | Deterministic per-core OOM protection (`TASK_F_OOM_PROTECT` + `FFDC_REASON_OOM`) | **Implemented & Verified** |
+| **M2C** | Hard power-loss durability gate (`tests/test_power_loss_durability.py`) | **Implemented & Verified** |
+| **M3A** | Host-side WAN packet-parser fuzzer (`tests/test_net_packet_fuzz.py`) | **Implemented & Verified** |
+| **M3B** | `lexpkg` hybrid `Ed25519 + ML-DSA-87` cryptographic package signing | **Implemented & Verified** |
+| **M3C** | CPU hardening audit & `security-and-limits.md` publication | **Implemented & Verified** |
+| **M4A** | `lexdiag` pure-Lexell support-bundle CLI (`lexell/cmd/lexdiag.lxl`) | **Implemented & Verified** |
+| **M4B** | `lexkernel-run` 1-command runner + `build_server_qcow2.sh` cloud image builder | **Implemented & Verified** |
+| **M4C** | GitHub Actions `lexkernel-ci` non-KVM verification job (`.github/workflows/ci.yml`) | **Implemented & Verified** |
+
+**Remaining pre-GA / dogfood items:**
+- Production DHCPv4/SLAAC + continuous SNTP + first-boot `LexOSRoot` auto-expand
+- `lexsshd` / authenticated remote console + Ring-3 ELF64 `lexcored`
+- Lock-free idle-core thread migration (with dedicated multi-core soak & 8-runtime benchmark verification)
+- Investigating the pre-existing `RT_CELLS` `rt_cell_enter(0, 0)` exit-15 startup failure on LexKernel (Gate 40 `lexdb`)
+- Stages 1–4 Dogfooding execution (14-day KVM VPS, 72h self-hosted `lxlc` CI loop, 3-node bare-metal mini-PC rack, external beta)
+
 #### M4A — Production Networking & Diagnostics (`lexinit`, DHCP/SNTP, `lexdiag`, Core Dumps)
 - Wire production **DHCPv4** + `/etc/resolv.conf` generation + periodic **SNTP** wall-clock discipline into `lexinit`/Ring-3 net daemon (no manual static IP required on KVM/cloud VPSes).
 - Add **`lexdiag`** utility collecting `/proc/ffdc`, `/proc/lexkernel`, `/proc/cores`, `/run/lexinit/status`, and recent logs into a single support bundle for user bug reports.

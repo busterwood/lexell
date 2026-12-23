@@ -1,0 +1,662 @@
+#!/usr/bin/env python3
+"""lexkernel-run: 1-command local QEMU/KVM runner for unmodified Linux binaries on LexKernel.
+
+Usage:
+  lexkernel-run [--cpus N] [--mem 512M] [--port HOST:GUEST]... [--profile full|server]
+                [--timeout S] [--kernel-elf PATH] [--] <linux-binary> [args...]
+"""
+
+from __future__ import annotations
+
+import argparse
+import io
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+KERNEL_POC = SCRIPT_DIR.parent
+REPO_ROOT = KERNEL_POC.parent.parent
+
+DEFAULT_LXLC = REPO_ROOT / "lexell" / "compiler" / "out" / "lxlc"
+DEFAULT_LIMINE_DIR = Path(os.environ.get("LIMINE_DIR") or "/usr/share/limine")
+DEFAULT_QEMU = os.environ.get("QEMU") or "qemu-system-x86_64"
+DEFAULT_MUSL_GCC = os.environ.get("MUSL_GCC") or "musl-gcc"
+DEFAULT_XORRISO = os.environ.get("XORRISO") or "xorriso"
+DEFAULT_LIMINE = os.environ.get("LIMINE") or "limine"
+
+BEGIN_MARKER = "__LEXKERNEL_RUN_BEGIN__\n"
+END_PREFIX = "__LEXKERNEL_RUN_END__="
+
+INIT_WRAPPER_C = r"""
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define MAX_ARGS 128
+
+static char g_argbuf[16384];
+static char *g_argv[MAX_ARGS];
+
+static int wait_for_mnt(void) {
+    struct stat st;
+    for (int i = 0; i < 600; i++) {
+        if (stat("/mnt/app/target", &st) == 0) {
+            return 0;
+        }
+        usleep(10000);
+    }
+    return -1;
+}
+
+static int load_argv(void) {
+    int fd = open("/mnt/app/argv", O_RDONLY);
+    if (fd < 0) {
+        g_argv[0] = "/mnt/app/target";
+        g_argv[1] = NULL;
+        return 0;
+    }
+    ssize_t total = 0;
+    while (total < (ssize_t)sizeof(g_argbuf) - 1) {
+        ssize_t n = read(fd, g_argbuf + total, sizeof(g_argbuf) - 1 - (size_t)total);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        total += n;
+    }
+    close(fd);
+    g_argbuf[total] = '\0';
+
+    int argc = 0;
+    ssize_t pos = 0;
+    while (pos < total && argc < MAX_ARGS - 1) {
+        g_argv[argc++] = g_argbuf + pos;
+        size_t slen = strlen(g_argbuf + pos);
+        pos += (ssize_t)slen + 1;
+    }
+    if (argc == 0) {
+        g_argv[0] = "/mnt/app/target";
+        argc = 1;
+    }
+    g_argv[argc] = NULL;
+    return 0;
+}
+
+int main(void) {
+    if (wait_for_mnt() != 0) {
+        printf("\n%s\n", "__LEXKERNEL_RUN_BEGIN__");
+        fprintf(stderr, "lexkernel-run: timed out waiting for /mnt/app/target (lexfsd mount)\n");
+        fflush(stderr);
+        printf("\n%s125\n", "__LEXKERNEL_RUN_END__=");
+        fflush(stdout);
+        return 125;
+    }
+    load_argv();
+
+    /* Ensure common writable dirs exist on ramfs or ext4 */
+    (void)mkdir("/tmp", 01777);
+
+    printf("%s", "__LEXKERNEL_RUN_BEGIN__\n");
+    fflush(stdout);
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        fprintf(stderr, "lexkernel-run: fork failed errno=%d\n", errno);
+        printf("\n%s126\n", "__LEXKERNEL_RUN_END__=");
+        fflush(stdout);
+        return 126;
+    }
+    if (pid == 0) {
+        char *const envp[] = {
+            "PATH=/mnt/app:/bin:/usr/bin:/usr/local/bin",
+            "HOME=/tmp",
+            "TMPDIR=/tmp",
+            "TERM=xterm",
+            "LD_LIBRARY_PATH=/lib:/lib64:/usr/lib:/usr/lib64:/mnt/lib:/mnt/lib64:/mnt/usr/lib:/mnt/usr/lib64",
+            NULL
+        };
+        execve("/mnt/app/target", g_argv, envp);
+        fprintf(stderr, "lexkernel-run: execve(/mnt/app/target) failed errno=%d\n", errno);
+        fflush(stderr);
+        _exit(127);
+    }
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            status = 126 << 8;
+            break;
+        }
+    }
+    int code = 1;
+    if (WIFEXITED(status)) {
+        code = WEXITSTATUS(status);
+    } else if (WIFSIGNALED(status)) {
+        code = 128 + WTERMSIG(status);
+    }
+    sync();
+    printf("\n%s%d\n", "__LEXKERNEL_RUN_END__=", code);
+    fflush(stdout);
+    return code;
+}
+"""
+
+
+def cache_dir() -> Path:
+    override = os.environ.get("LEXKERNEL_CACHE_DIR")
+    if override:
+        d = Path(override)
+    else:
+        xdg = os.environ.get("XDG_CACHE_HOME")
+        d = (Path(xdg) if xdg else (Path.home() / ".cache")) / "lexkernel-run"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def latest_mtime(paths: list[Path]) -> float:
+    mt = 0.0
+    for p in paths:
+        if p.is_file():
+            mt = max(mt, p.stat().st_mtime)
+        elif p.is_dir():
+            for child in p.rglob("*"):
+                if child.is_file():
+                    mt = max(mt, child.stat().st_mtime)
+    return mt
+
+
+def run_checked(cmd: list[str], *, env: dict[str, str] | None = None, cwd: Path | None = None) -> None:
+    merged = os.environ.copy()
+    if env:
+        merged.update(env)
+    res = subprocess.run(
+        cmd,
+        cwd=cwd or KERNEL_POC,
+        env=merged,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"Command failed (rc={res.returncode}): {' '.join(cmd)}\n"
+            f"--- stdout ---\n{res.stdout}\n--- stderr ---\n{res.stderr}"
+        )
+
+
+def resolve_lxlc() -> Path:
+    env_lxlc = os.environ.get("LEXELLC") or os.environ.get("LXLC")
+    if env_lxlc:
+        return Path(env_lxlc)
+    if DEFAULT_LXLC.exists():
+        return DEFAULT_LXLC
+    found = shutil.which("lxlc")
+    if found:
+        return Path(found)
+    raise RuntimeError(f"lxlc not found (expected {DEFAULT_LXLC})")
+
+
+def ensure_kernel_elf(profile: str, explicit_path: str | None, cdir: Path) -> Path:
+    if explicit_path:
+        p = Path(explicit_path).expanduser().resolve()
+        if not p.is_file():
+            raise RuntimeError(f"--kernel-elf not found: {p}")
+        return p
+
+    cached = cdir / f"kernel-{profile}.elf"
+    lxlc = resolve_lxlc()
+    deps = [
+        KERNEL_POC / "kernel",
+        KERNEL_POC / "boot",
+        KERNEL_POC / "lib",
+        lxlc,
+    ]
+    if cached.is_file() and cached.stat().st_mtime >= latest_mtime(deps):
+        return cached
+
+    print(f"[lexkernel-run] building kernel.elf (profile={profile}, cached at {cached})...", file=sys.stderr)
+    with tempfile.TemporaryDirectory(prefix="lexkernel-build-") as ktmp:
+        kbuild = Path(ktmp) / "build"
+        args = ["bash", str(SCRIPT_DIR / "build_and_run_qemu.sh"), "--link-only"]
+        if profile == "server":
+            args.extend(["--profile", "server"])
+        run_checked(
+            args,
+            env={
+                "BUILD_DIR": str(kbuild),
+                "LEXELLC": str(lxlc),
+                "LXL_LIB": os.environ.get("LXL_LIB") or str(REPO_ROOT / "lexell" / "lib"),
+            },
+        )
+        built = kbuild / "iso_root" / "boot" / "kernel.elf"
+        shutil.copy2(built, cached)
+    return cached
+
+
+def ensure_lexfsd_elf(cdir: Path) -> Path:
+    src = KERNEL_POC / "userspace" / "lexfsd.c"
+    cached = cdir / "lexfsd.elf"
+    if cached.is_file() and cached.stat().st_mtime >= src.stat().st_mtime:
+        return cached
+    print(f"[lexkernel-run] building lexfsd.elf (cached at {cached})...", file=sys.stderr)
+    run_checked([DEFAULT_MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", str(src), "-o", str(cached)])
+    return cached
+
+
+def ensure_init_wrapper_elf(cdir: Path) -> Path:
+    script_mt = Path(__file__).stat().st_mtime
+    cached = cdir / "lexrun_init.elf"
+    if cached.is_file() and cached.stat().st_mtime >= script_mt:
+        return cached
+    with tempfile.TemporaryDirectory(prefix="lexrun-init-") as tmp:
+        src = Path(tmp) / "lexrun_init.c"
+        src.write_text(INIT_WRAPPER_C)
+        run_checked([DEFAULT_MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", str(src), "-o", str(cached)])
+    return cached
+
+
+def collect_ldd_libs(binary: Path) -> tuple[bool, dict[str, Path]]:
+    """Return (is_dynamic, {guest_rel_path: resolved_host_path})."""
+    res = subprocess.run(["ldd", str(binary)], capture_output=True, text=True, check=False)
+    combined = (res.stdout or "") + "\n" + (res.stderr or "")
+    if res.returncode != 0:
+        if "not a dynamic executable" in combined or "statically linked" in combined:
+            return False, {}
+        raise RuntimeError(f"ldd failed for {binary} (rc={res.returncode}):\n{combined}")
+
+    libs: dict[str, Path] = {}
+    for raw_line in res.stdout.splitlines():
+        line = raw_line.strip()
+        if not line or "linux-vdso" in line:
+            continue
+        if "statically linked" in line:
+            return False, {}
+        if " => " in line:
+            _, rhs = line.split(" => ", 1)
+            path_str = rhs.split(" (", 1)[0].strip()
+            if path_str == "not found":
+                raise RuntimeError(f"missing shared library dependency for {binary}: {line}")
+            if path_str.startswith("/"):
+                libs[path_str.lstrip("/")] = Path(path_str).resolve()
+        elif line.startswith("/"):
+            path_str = line.split(" (", 1)[0].strip()
+            libs[path_str.lstrip("/")] = Path(path_str).resolve()
+    return True, libs
+
+
+def detect_pt_interp(binary: Path) -> str | None:
+    res = subprocess.run(["readelf", "-l", "-W", str(binary)], capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        return None
+    marker = "Requesting program interpreter: "
+    for line in res.stdout.splitlines():
+        if marker in line:
+            idx = line.index(marker) + len(marker)
+            return line[idx:].strip().rstrip("]")
+    return None
+
+
+def add_tar_bytes(tf: tarfile.TarFile, name: str, data: bytes, mode: int = 0o755) -> None:
+    ti = tarfile.TarInfo(name=name.lstrip("/"))
+    ti.size = len(data)
+    ti.mode = mode
+    ti.uid = 0
+    ti.gid = 0
+    ti.uname = "root"
+    ti.gname = "root"
+    ti.mtime = 0
+    tf.addfile(ti, io.BytesIO(data))
+
+
+def add_tar_symlink(tf: tarfile.TarFile, name: str, target: str) -> None:
+    ti = tarfile.TarInfo(name=name.lstrip("/"))
+    ti.type = tarfile.SYMTYPE
+    ti.linkname = target
+    ti.mode = 0o777
+    ti.uid = 0
+    ti.gid = 0
+    ti.uname = "root"
+    ti.gname = "root"
+    ti.mtime = 0
+    tf.addfile(ti)
+
+
+def stage_file(root: Path, rel_path: str, src: Path, mode: int = 0o755) -> None:
+    dst = root / rel_path.lstrip("/")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dst)
+    os.chmod(dst, mode)
+
+
+def build_initrd_and_ext4(
+    tmpdir: Path,
+    target_bin: Path,
+    target_args: list[str],
+    is_dynamic: bool,
+    libs: dict[str, Path],
+    pt_interp: str | None,
+) -> tuple[Path, Path]:
+    ext4_dir = tmpdir / "ext4_root"
+    ext4_dir.mkdir(parents=True, exist_ok=True)
+    stage_file(ext4_dir, "app/target", target_bin, 0o755)
+
+    argv_bytes = b"\0".join([b"/mnt/app/target"] + [a.encode("utf-8") for a in target_args]) + b"\0"
+    argv_path = ext4_dir / "app" / "argv"
+    argv_path.write_bytes(argv_bytes)
+    os.chmod(argv_path, 0o644)
+
+    initrd_path = tmpdir / "initrd.tar"
+    with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
+        added_arcnames: set[str] = set()
+        if is_dynamic:
+            # Stage every library preserving its path in both ext4 staging tree and ramfs initrd.
+            for arcname, real_path in sorted(libs.items()):
+                stage_file(ext4_dir, arcname, real_path, 0o755)
+                if arcname.endswith("ld-linux-x86-64.so.2"):
+                    if "usr/lib/ld-linux-x86-64.so.2" not in added_arcnames:
+                        add_tar_bytes(tf, "usr/lib/ld-linux-x86-64.so.2", real_path.read_bytes(), 0o755)
+                        added_arcnames.add("usr/lib/ld-linux-x86-64.so.2")
+                    if "lib64/ld-linux-x86-64.so.2" not in added_arcnames:
+                        add_tar_symlink(tf, "lib64/ld-linux-x86-64.so.2", "../usr/lib/ld-linux-x86-64.so.2")
+                        added_arcnames.add("lib64/ld-linux-x86-64.so.2")
+                    if arcname not in added_arcnames:
+                        add_tar_symlink(tf, arcname, "/usr/lib/ld-linux-x86-64.so.2")
+                        added_arcnames.add(arcname)
+                elif arcname.endswith("ld-musl-x86_64.so.1"):
+                    if "usr/lib/musl-libc.so" not in added_arcnames:
+                        add_tar_bytes(tf, "usr/lib/musl-libc.so", real_path.read_bytes(), 0o755)
+                        added_arcnames.add("usr/lib/musl-libc.so")
+                    if "lib/ld-musl-x86_64.so.1" not in added_arcnames:
+                        add_tar_symlink(tf, "lib/ld-musl-x86_64.so.1", "../usr/lib/musl-libc.so")
+                        added_arcnames.add("lib/ld-musl-x86_64.so.1")
+                else:
+                    if arcname not in added_arcnames:
+                        add_tar_bytes(tf, arcname, real_path.read_bytes(), 0o755)
+                        added_arcnames.add(arcname)
+
+            # Ensure exact PT_INTERP path exists if readelf reported one not already covered.
+            if pt_interp and pt_interp.startswith("/"):
+                interp_arc = pt_interp.lstrip("/")
+                interp_host = Path(pt_interp)
+                if interp_arc not in added_arcnames and interp_host.exists():
+                    real_interp = interp_host.resolve()
+                    stage_file(ext4_dir, interp_arc, real_interp, 0o755)
+                    add_tar_bytes(tf, interp_arc, real_interp.read_bytes(), 0o755)
+                    added_arcnames.add(interp_arc)
+
+        # Guarantee /tmp entry exists in ramfs
+        add_tar_bytes(tf, "etc/hostname", b"lexkernel\n", 0o644)
+
+    # Size ext4 image with headroom for target + libraries + ext4 journal/metadata.
+    total_bytes = sum(p.stat().st_size for p in ext4_dir.rglob("*") if p.is_file())
+    img_mb = max(32, ((total_bytes * 2) // (1024 * 1024)) + 16)
+    ext4_img = tmpdir / "rootfs.ext4"
+    with open(ext4_img, "wb") as f:
+        f.truncate(img_mb * 1024 * 1024)
+    run_checked(["mke2fs", "-q", "-t", "ext4", "-b", "4096", "-F", "-d", str(ext4_dir), "-L", "lexrun", str(ext4_img)])
+    return initrd_path, ext4_img
+
+
+def build_limine_iso(tmpdir: Path, kernel_elf: Path, lexfsd_elf: Path, init_elf: Path, initrd_tar: Path) -> Path:
+    iso_root = tmpdir / "iso_root"
+    boot_dir = iso_root / "boot"
+    boot_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(kernel_elf, boot_dir / "kernel.elf")
+    shutil.copy2(lexfsd_elf, boot_dir / "lexfsd.elf")
+    shutil.copy2(init_elf, boot_dir / "lexrun_init.elf")
+    shutil.copy2(initrd_tar, boot_dir / "initrd.tar")
+    shutil.copy2(DEFAULT_LIMINE_DIR / "limine-bios.sys", boot_dir / "limine-bios.sys")
+    shutil.copy2(DEFAULT_LIMINE_DIR / "limine-bios-cd.bin", boot_dir / "limine-bios-cd.bin")
+
+    (boot_dir / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/lexrun_init.elf\n"
+        "    module_cmdline: lexrun_init\n"
+        "    module_path: boot():/boot/initrd.tar\n"
+        "    module_cmdline: initrd\n"
+        "    module_path: boot():/boot/lexfsd.elf\n"
+        "    module_cmdline: lexfsd\n"
+    )
+
+    iso_path = tmpdir / "lexrun.iso"
+    run_checked([
+        DEFAULT_XORRISO, "-as", "mkisofs",
+        "-b", "boot/limine-bios-cd.bin",
+        "-no-emul-boot", "-boot-load-size", "4", "-boot-info-table",
+        str(iso_root), "-o", str(iso_path),
+    ])
+    subprocess.run(
+        [DEFAULT_LIMINE, "bios-install", str(iso_path)],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        check=False,
+    )
+    return iso_path
+
+
+def parse_ports(port_specs: list[str]) -> list[tuple[int, int]]:
+    out: list[tuple[int, int]] = []
+    for spec in port_specs:
+        if ":" in spec:
+            h_str, g_str = spec.split(":", 1)
+        else:
+            h_str = g_str = spec
+        try:
+            h_port = int(h_str)
+            g_port = int(g_str)
+        except ValueError as exc:
+            raise ValueError(f"invalid --port '{spec}' (expected HOST:GUEST or PORT)") from exc
+        if not (1 <= h_port <= 65535 and 1 <= g_port <= 65535):
+            raise ValueError(f"port out of range in --port '{spec}'")
+        out.append((h_port, g_port))
+    return out
+
+
+def split_cli_argv(raw: list[str]) -> tuple[list[str], list[str]]:
+    if "--" in raw:
+        idx = raw.index("--")
+        return raw[:idx], raw[idx + 1:]
+    # Stop option parsing at the first positional argument so guest flags like `-c` pass through.
+    opts: list[str] = []
+    value_flags = {"--cpus", "--mem", "--port", "--profile", "--timeout", "--kernel-elf"}
+    i = 0
+    while i < len(raw):
+        tok = raw[i]
+        if tok in ("-h", "--help"):
+            opts.append(tok)
+            i += 1
+            continue
+        if tok in value_flags:
+            opts.append(tok)
+            if i + 1 < len(raw):
+                opts.append(raw[i + 1])
+            i += 2
+            continue
+        if any(tok.startswith(f + "=") for f in value_flags):
+            opts.append(tok)
+            i += 1
+            continue
+        if tok.startswith("-"):
+            opts.append(tok)
+            i += 1
+            continue
+        return opts, raw[i:]
+    return opts, []
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw = list(sys.argv[1:] if argv is None else argv)
+    opt_tokens, target_tokens = split_cli_argv(raw)
+
+    parser = argparse.ArgumentParser(
+        prog="lexkernel-run",
+        description="Run an unmodified Linux x86-64 binary inside LexKernel (QEMU/KVM).",
+    )
+    parser.add_argument("--cpus", type=int, default=2, help="Number of vCPUs (default: 2)")
+    parser.add_argument("--mem", default="512M", help="Guest RAM size, e.g. 512M or 1G (default: 512M)")
+    parser.add_argument("--port", action="append", default=[], metavar="HOST:GUEST",
+                        help="Forward TCP port from 127.0.0.1:HOST to guest:GUEST (repeatable)")
+    parser.add_argument("--profile", choices=("full", "server"), default="full",
+                        help="LexKernel build profile (default: full)")
+    parser.add_argument("--timeout", type=float, default=60.0,
+                        help="Guest execution timeout in seconds (default: 60)")
+    parser.add_argument("--kernel-elf", default=None, help="Path to prebuilt kernel.elf")
+
+    args = parser.parse_args(opt_tokens)
+    if args.cpus < 1 or args.cpus > 255:
+        print("lexkernel-run: --cpus must be between 1 and 255", file=sys.stderr)
+        return 2
+    if not target_tokens:
+        parser.error("missing <linux-binary>")
+
+    try:
+        ports = parse_ports(args.port)
+    except ValueError as exc:
+        print(f"lexkernel-run: {exc}", file=sys.stderr)
+        return 2
+
+    bin_arg = target_tokens[0]
+    target_args = target_tokens[1:]
+    target_path = Path(bin_arg)
+    if not target_path.exists() and "/" not in bin_arg:
+        found = shutil.which(bin_arg)
+        if found:
+            target_path = Path(found)
+    target_path = target_path.expanduser().resolve()
+    if not target_path.is_file():
+        print(f"lexkernel-run: binary not found: {bin_arg}", file=sys.stderr)
+        return 2
+    if not os.access(target_path, os.X_OK):
+        print(f"lexkernel-run: binary is not executable: {target_path}", file=sys.stderr)
+        return 2
+
+    cdir = cache_dir()
+    kernel_elf = ensure_kernel_elf(args.profile, args.kernel_elf, cdir)
+    lexfsd_elf = ensure_lexfsd_elf(cdir)
+    init_elf = ensure_init_wrapper_elf(cdir)
+
+    is_dynamic, libs = collect_ldd_libs(target_path)
+    pt_interp = detect_pt_interp(target_path) if is_dynamic else None
+
+    with tempfile.TemporaryDirectory(prefix="lexkernel-run-") as tmp:
+        tmpdir = Path(tmp)
+        initrd_tar, ext4_img = build_initrd_and_ext4(
+            tmpdir, target_path, target_args, is_dynamic, libs, pt_interp
+        )
+        iso_path = build_limine_iso(tmpdir, kernel_elf, lexfsd_elf, init_elf, initrd_tar)
+
+        qemu_cmd = [
+            DEFAULT_QEMU,
+            "-enable-kvm",
+            "-cpu", "host",
+            "-smp", str(args.cpus),
+            "-m", args.mem,
+            "-serial", "stdio",
+            "-no-reboot",
+            "-display", "none",
+            "-monitor", "none",
+            "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+            "-drive", f"file={ext4_img},if=none,id=nvm,format=raw",
+            "-device", f"virtio-blk-pci,drive=nvm,num-queues={min(args.cpus, 2)},vectors=3,disable-legacy=on",
+            "-cdrom", str(iso_path),
+        ]
+        if ports:
+            fwd = ",".join(f"hostfwd=tcp:127.0.0.1:{hp}-:{gp}" for hp, gp in ports)
+            qemu_cmd.extend([
+                "-netdev", f"user,id=n0,{fwd}",
+                "-device", "virtio-net-pci,netdev=n0,disable-legacy=on",
+            ])
+
+        t0 = time.monotonic()
+        proc = subprocess.Popen(
+            qemu_cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        assert proc.stdout is not None
+        raw_log: list[str] = []
+        in_guest = False
+        guest_exit: int | None = None
+        timed_out = False
+        try:
+            while True:
+                if time.monotonic() - t0 > args.timeout:
+                    timed_out = True
+                    proc.kill()
+                    break
+                line = proc.stdout.readline()
+                if not line:
+                    break
+                clean = line.replace("\r", "")
+                raw_log.append(clean)
+                if not in_guest:
+                    if BEGIN_MARKER in clean:
+                        in_guest = True
+                        after = clean.split(BEGIN_MARKER, 1)[1]
+                        if after:
+                            if END_PREFIX in after:
+                                before_end, end_tail = after.split(END_PREFIX, 1)
+                                if before_end:
+                                    sys.stdout.write(before_end)
+                                    sys.stdout.flush()
+                                try:
+                                    guest_exit = int(end_tail.strip().split()[0])
+                                except ValueError:
+                                    guest_exit = 1
+                                in_guest = False
+                            else:
+                                sys.stdout.write(after)
+                                sys.stdout.flush()
+                else:
+                    if END_PREFIX in clean:
+                        before_end, end_tail = clean.split(END_PREFIX, 1)
+                        if before_end:
+                            sys.stdout.write(before_end)
+                            sys.stdout.flush()
+                        try:
+                            guest_exit = int(end_tail.strip().split()[0])
+                        except ValueError:
+                            guest_exit = 1
+                        in_guest = False
+                    else:
+                        sys.stdout.write(clean)
+                        sys.stdout.flush()
+        finally:
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+
+        if timed_out:
+            print(f"lexkernel-run: timed out after {args.timeout}s", file=sys.stderr)
+            return 124
+        if guest_exit is None:
+            print("lexkernel-run: guest terminated before completion marker; serial log:", file=sys.stderr)
+            sys.stderr.write("".join(raw_log))
+            return 1
+        return guest_exit
+
+
+if __name__ == "__main__":
+    sys.exit(main())

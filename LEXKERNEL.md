@@ -164,6 +164,18 @@ When you scale from a single machine to a rack of **3 to 16 servers**, **[LexPle
 Every commit compiles directly with Lexell (`0` GCC required for the kernel) and runs a full suite of live QEMU/KVM verification gates and head-to-head runtime benchmarks against Linux 7.3.6:
 
 ```bash
+# Run any unmodified Linux binary on LexKernel in one command (auto-stages ldd closure)
+lexell/kernel-poc/scripts/lexkernel-run --cpus 2 --mem 512M /usr/bin/env
+
+# Run public readiness gates (MAP_SHARED writeback, cache reclaim, deterministic OOM, lexkernel-run)
+python3 lexell/kernel-poc/tests/test_public_readiness.py
+
+# Run hard power-loss durability gate (QEMU SIGKILL mid-write + JBD2 replay + e2fsck)
+python3 lexell/kernel-poc/tests/test_power_loss_durability.py
+
+# Run adversarial WAN packet-parser fuzzer against Ring-0 net.lxl
+python3 lexell/kernel-poc/tests/test_net_packet_fuzz.py
+
 # Run single-server live QEMU/KVM verification gates (core, NUMA, 72-vCPU, resource managers)
 python3 lexell/kernel-poc/tests/test_kvm_e2e.py
 

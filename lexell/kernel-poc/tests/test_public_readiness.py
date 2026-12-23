@@ -472,6 +472,47 @@ def run_oom_gate(tmpdir: Path, kernel_elf: Path, lexfsd_elf: Path) -> None:
     print(f"  [pub_ready] M2B OOM GATE PASS ({elapsed:.2f}s, live_pages={lp}, e2fsck=0)")
 
 
+def run_lexkernel_run_gate(tmpdir: Path, kernel_elf: Path, lexfsd_elf: Path) -> None:
+    print("[M4B] Compiling dynamic glibc hello binary and running via lexkernel-run...")
+    rdir = tmpdir / "m4b_lexkernel_run"
+    rdir.mkdir(parents=True, exist_ok=True)
+    src = rdir / "dyn_hello.c"
+    src.write_text(
+        '#include <stdio.h>\n'
+        'int main(int argc, char **argv) {\n'
+        '    printf("[lexkernel-run] dynamic hello argc=%d arg1=%s\\n", argc, argc > 1 ? argv[1] : "none");\n'
+        '    return 0;\n'
+        '}\n'
+    )
+    bin_path = rdir / "dyn_hello"
+    gcc = os.environ.get("CC") or "gcc"
+    run_checked([gcc, "-O2", str(src), "-o", str(bin_path)])
+
+    cache_dir = rdir / "cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(lexfsd_elf, cache_dir / "lexfsd.elf")
+
+    t0 = time.monotonic()
+    res = run_checked(
+        [
+            str(KERNEL_POC / "scripts" / "lexkernel-run"),
+            "--cpus", "2",
+            "--mem", "512M",
+            "--timeout", "60",
+            "--kernel-elf", str(kernel_elf),
+            "--",
+            str(bin_path),
+            "hello-lexkernel",
+        ],
+        env={"LEXKERNEL_CACHE_DIR": str(cache_dir)},
+    )
+    elapsed = time.monotonic() - t0
+    expected = "[lexkernel-run] dynamic hello argc=2 arg1=hello-lexkernel"
+    if expected not in res.stdout:
+        raise RuntimeError(f"M4B lexkernel-run missing output {expected!r}\n--- stdout ---\n{res.stdout}\n--- stderr ---\n{res.stderr}")
+    print(f"  {expected} ({elapsed:.2f}s)")
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="lexell-m1b-mmap-") as tmp:
         tmpdir = Path(tmp)
@@ -561,7 +602,8 @@ def main() -> int:
 
         run_cache_reclaim_gate(tmpdir, boot_dir / "kernel.elf", boot_dir / "lexfsd.elf")
         run_oom_gate(tmpdir, boot_dir / "kernel.elf", boot_dir / "lexfsd.elf")
-        print("PASS: All public readiness gates (M1B + M2A + M2B)")
+        run_lexkernel_run_gate(tmpdir, boot_dir / "kernel.elf", boot_dir / "lexfsd.elf")
+        print("PASS: All public readiness gates (M1B + M2A + M2B + M4B)")
     return 0
 
 
