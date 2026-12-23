@@ -338,6 +338,9 @@ pub type T2LoopPlan = record {
     pub bceMinOff: []int
     pub bceMaxOff: []int
     pub arrDenseOnly: []bool
+    pub arrWantPureF64: []bool // LexJS v4 (Doc 04 §1): preheader proves ARR_FLAG_PURE_F64 -> 0 ucomisd per load!
+    pub arrWantPureI32: []bool // LexJS v4 (Doc 04 §1): preheader proves ARR_FLAG_PURE_I32 -> 1-op mov eax per load!
+    pub arrKeepMask: []byte    // Preheader inline[1] &= arrKeepMask[k] for stored dense arrays (7=self-copy, 3=f64-only, 5=i32-only, 1=clear both)
     // Wave 46B: 4-Wide AVX2 + FMA3 Vector Loop Plan
     pub hasVec4: bool
     pub vecRawMaskYmm: int
@@ -2846,6 +2849,79 @@ fn analyzeLoop(
             if arrs[ai].knownTaKind < 0 { arrDenseOnly[ai] = true }
         }
     }
+    // LexJS v4 (Doc 04 §1): Homogeneous ARR_FLAG_PURE_F64 / ARR_FLAG_PURE_I32 promotion analysis!
+    // Soundness across aliased arrays: only enable PureF64 if NO dense array in the loop has a non-F64 store,
+    // and only enable PureI32 if NO dense array in the loop has a non-I32 store!
+    var arrWantPureF64 = array(len(arrs), false)
+    var arrWantPureI32 = array(len(arrs), false)
+    var arrKeepMask = array(len(arrs), byte(7))
+    {
+        var arrLoaded = array(len(arrs), false)
+        var arrHasBoxLoad = array(len(arrs), false)
+        var anyNonF64DenseStore = false
+        var anyNonI32DenseStore = false
+        for lp in 0..flatLen {
+            if skipPc[lp] || fl.guardKind[lp] != GK_NONE { continue }
+            let op = fl.ops[lp]
+            if op == js_bc.OP_LD_ELEM {
+                let ai = pcArrIdx[lp]
+                if ai >= 0 {
+                    arrLoaded[ai] = true
+                    if pcElemBox[lp] || (lp + 1 < flatLen && !isIntTarget[lp + 1] && !skipPc[lp + 1] && fl.guardKind[lp + 1] == GK_NONE && fl.ops[lp + 1] == js_bc.OP_ST_ELEM) {
+                        arrHasBoxLoad[ai] = true
+                    }
+                }
+            } else if op == js_bc.OP_ST_ELEM {
+                let ai = pcArrIdx[lp]
+                if ai >= 0 && arrDenseOnly[ai] {
+                    var prev = lp - 1
+                    while prev >= 0 && skipPc[prev] { prev -= 1 }
+                    var guarF64 = false
+                    var guarI32 = false
+                    var isSelfCopy = false
+                    if prev >= 0 && !isIntTarget[lp] && fl.guardKind[prev] == GK_NONE {
+                        let pop = fl.ops[prev]
+                        if pop == js_bc.OP_LD_ELEM && pcArrIdx[prev] == ai {
+                            isSelfCopy = true
+                        }
+                        if ((pop == js_bc.OP_ADD_R || pop == js_bc.OP_SUB_R || pop == js_bc.OP_MUL_R || pop == js_bc.OP_DIV_R || pop == js_bc.OP_NEG) && pcIsFloat[prev]) ||
+                           (pop == js_bc.OP_LD_ELEM && pcArrIdx[prev] >= 0 && arrs[pcArrIdx[prev]].isFloatArr) ||
+                           (pop == js_bc.OP_LDAR && vk[fl.decA[prev]] == VK_F64) ||
+                           (pop == js_bc.OP_LD_PROP_IC && pcPropFloat[prev]) {
+                            guarF64 = true
+                        }
+                        if pop == js_bc.OP_LDA_SMI ||
+                           (pop == js_bc.OP_LDAR && vk[fl.decA[prev]] == VK_I32) ||
+                           ((pop == js_bc.OP_ADD_R || pop == js_bc.OP_SUB_R || pop == js_bc.OP_MUL_R || pop == js_bc.OP_ADD_SMI || pop == js_bc.OP_SUB_SMI ||
+                             (pop >= js_bc.OP_BIT_AND && pop <= js_bc.OP_USHR_R) || pop == js_bc.OP_BIT_NOT) && !pcIsFloat[prev]) ||
+                           (pop == js_bc.OP_LD_ELEM && pcArrIdx[prev] >= 0 && !arrs[pcArrIdx[prev]].isFloatArr && !pcElemBox[prev]) {
+                            guarI32 = true
+                        }
+                    }
+                    if isSelfCopy {
+                        // Self-copy `x[i] = x[j]` preserves both PURE_F64 and PURE_I32!
+                    } else if guarF64 && !guarI32 {
+                        arrKeepMask[ai] = arrKeepMask[ai] & byte(3)
+                        anyNonI32DenseStore = true
+                    } else if guarI32 && !guarF64 {
+                        arrKeepMask[ai] = arrKeepMask[ai] & byte(5)
+                        anyNonF64DenseStore = true
+                    } else {
+                        arrKeepMask[ai] = arrKeepMask[ai] & byte(1)
+                        anyNonF64DenseStore = true
+                        anyNonI32DenseStore = true
+                    }
+                }
+            }
+        }
+        for ai in 0..len(arrs) {
+            if arrDenseOnly[ai] && arrLoaded[ai] && !arrHasBoxLoad[ai] {
+                if !arrs[ai].isFloatArr && !anyNonI32DenseStore {
+                    arrWantPureI32[ai] = true
+                }
+            }
+        }
+    }
 
     var hasTripFact = false
     var tripIsBottom = false
@@ -3550,6 +3626,9 @@ fn analyzeLoop(
         bceMinOff: bceMinOff,
         bceMaxOff: bceMaxOff,
         arrDenseOnly: arrDenseOnly,
+        arrWantPureF64: arrWantPureF64,
+        arrWantPureI32: arrWantPureI32,
+        arrKeepMask: arrKeepMask,
         hasVec4: hasVec4,
         vecRawMaskYmm: vecRawMaskYmm,
         vecRawLimitYmm: vecRawLimitYmm,
@@ -4096,6 +4175,7 @@ pub fn emitTier2Loop(
     f: &js_bc.FunctionHeader,
     pl: &T2LoopPlan,
     preLoadPropAddr: int,
+    promoteArrAddr: int,
     hb: mut &x64_v3.Buf,
     cb: mut &x64_v3.Buf
 ): T2EmitOut {
@@ -4103,6 +4183,7 @@ pub fn emitTier2Loop(
     var hotLinks: []T2HotLink = []
     var pcPatches: []T2PcPatch = []
     var t1BailPatches: []int = []
+    var coldPreBails: []int = []
 
     let startPc = pl.loopStart
     let endPc = pl.loopEnd
@@ -4210,6 +4291,30 @@ pub fn emitTier2Loop(
             hb.cmp32RR(x64_v3.R11, x64_v3.RCX)
             append(mut &preBails, hb.jccRel32(x64_v3.CC_B))
             hb.movStore32(x64_v3.RSP, disp + 8, x64_v3.RCX)
+            if pl.arrWantPureF64[k] || pl.arrWantPureI32[k] {
+                let flagBit = if pl.arrWantPureF64[k] { byte(2) } else { byte(4) }
+                let wantArg = if pl.arrWantPureF64[k] { 1 } else { 0 }
+                hb.testMem8ImmSib(x64_v3.R14, x64_v3.RAX, 1, 16, flagBit)
+                let pNeedProm = hb.jccRel32(x64_v3.CC_E)
+                let resumeProm = hb.pos()
+                let coldProm = cb.pos()
+                append(mut &coldLinks, T2ColdLink{hotPatchAt: pNeedProm, coldTarget: coldProm})
+                cb.push(x64_v3.RBP)
+                cb.movRR(x64_v3.RBP, x64_v3.RSP)
+                cb.andImm(x64_v3.RSP, -16)
+                cb.vzeroupper()
+                cb.mov32RR(x64_v3.RDI, x64_v3.RAX)
+                cb.movImm32(x64_v3.RSI, wantArg)
+                cb.movImm64(x64_v3.R10, js_val.intBitsToU64(promoteArrAddr))
+                cb.callReg(x64_v3.R10)
+                cb.movRR(x64_v3.RSP, x64_v3.RBP)
+                cb.pop(x64_v3.RBP)
+                cb.test32RR(x64_v3.RAX, x64_v3.RAX)
+                append(mut &coldPreBails, cb.jccRel32(x64_v3.CC_E))
+                append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeProm})
+            } else if ar.isStored && pl.arrKeepMask[k] != byte(7) {
+                hb.andMem8ImmSib(x64_v3.R14, x64_v3.RAX, 1, 16, pl.arrKeepMask[k])
+            }
         } else {
             hb.cmp32Imm(x64_v3.RCX, int(js_cage.SCHEMA_ARRAY))
             let pNotArr = hb.jccRel32(x64_v3.CC_NE)
@@ -4224,6 +4329,7 @@ pub fn emitTier2Loop(
             hb.cmp32RR(x64_v3.R11, x64_v3.RCX)
             append(mut &preBails, hb.jccRel32(x64_v3.CC_B))
             hb.movStore32(x64_v3.RSP, disp + 8, x64_v3.RCX)
+            if ar.isStored { hb.andMem8ImmSib(x64_v3.R14, x64_v3.RAX, 1, 16, byte(1)) }
             hb.movImm32(x64_v3.RCX, KIND_DENSE_ARR)
             hb.movStore32(x64_v3.RSP, disp + 12, x64_v3.RCX)
             let pArrDone = hb.jmpRel32()
@@ -4533,20 +4639,22 @@ pub fn emitTier2Loop(
                     hb.vmovupdYmmLoadSib(vo.dst, baseReg, x64_v3.RCX, 8, off * 8)
                     if pl.arrDenseOnly[ai] {
                         if vo.op == VOP_LOAD_F64 {
-                            hb.vcmppdEqOqYmm(1, vo.dst, vo.dst)
-                            hb.vmovmskpdYmm(x64_v3.RAX, 1)
-                            hb.cmp32Imm(x64_v3.RAX, 15)
-                            let pNotF64 = hb.jccRel32(x64_v3.CC_NE)
-                            let resumeV = hb.pos()
-                            let coldZ = cb.pos()
-                            append(mut &coldLinks, T2ColdLink{hotPatchAt: pNotF64, coldTarget: coldZ})
-                            cb.movqXmmR64(1, x64_v3.R15)
-                            cb.vbroadcastsdYmmXmm(1, 1)
-                            cb.vxorpdYmm(1, vo.dst, 1)
-                            cb.vptestYmm(1, 1)
-                            append(mut &vecBailCold, cb.jccRel32(x64_v3.CC_NE))
-                            cb.vxorpdYmm(vo.dst, vo.dst, vo.dst)
-                            append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeV})
+                            if !pl.arrWantPureF64[ai] {
+                                hb.vcmppdEqOqYmm(1, vo.dst, vo.dst)
+                                hb.vmovmskpdYmm(x64_v3.RAX, 1)
+                                hb.cmp32Imm(x64_v3.RAX, 15)
+                                let pNotF64 = hb.jccRel32(x64_v3.CC_NE)
+                                let resumeV = hb.pos()
+                                let coldZ = cb.pos()
+                                append(mut &coldLinks, T2ColdLink{hotPatchAt: pNotF64, coldTarget: coldZ})
+                                cb.movqXmmR64(1, x64_v3.R15)
+                                cb.vbroadcastsdYmmXmm(1, 1)
+                                cb.vxorpdYmm(1, vo.dst, 1)
+                                cb.vptestYmm(1, 1)
+                                append(mut &vecBailCold, cb.jccRel32(x64_v3.CC_NE))
+                                cb.vxorpdYmm(vo.dst, vo.dst, vo.dst)
+                                append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeV})
+                            }
                         } else {
                             hb.vpandYmm(1, vo.dst, pl.vecRawMaskYmm)
                             hb.vpcmpgtqYmm(1, pl.vecRawLimitYmm, 1)
@@ -4628,7 +4736,7 @@ pub fn emitTier2Loop(
     }
 
     // Emit cold preheader bailout stub (unwinds RSP/R12/RBP and jumps straight to Tier-1 loopStart!)
-    if len(preBails) > 0 {
+    if len(preBails) > 0 || len(coldPreBails) > 0 {
         if statSlotAddr != 0 {
             let commonPreBail = cb.pos()
             emitT2StatInc(cb, statSlotAddr, 16) // preBails++
@@ -4637,6 +4745,7 @@ pub fn emitTier2Loop(
             cb.pop(x64_v3.R12)
             cb.pop(x64_v3.RBP)
             append(mut &t1BailPatches, cb.jmpRel32())
+            for ci in 0..len(coldPreBails) { cb.patchRel32(coldPreBails[ci], commonPreBail) }
             for bi in 0..len(preBails) {
                 let tagPos = cb.pos()
                 append(mut &coldLinks, T2ColdLink{hotPatchAt: preBails[bi], coldTarget: tagPos})
@@ -4648,6 +4757,7 @@ pub fn emitTier2Loop(
             for bi in 0..len(preBails) {
                 append(mut &coldLinks, T2ColdLink{hotPatchAt: preBails[bi], coldTarget: preBailCold})
             }
+            for ci in 0..len(coldPreBails) { cb.patchRel32(coldPreBails[ci], preBailCold) }
             if arrFrameBytes > 0 { cb.addImm(x64_v3.RSP, arrFrameBytes) }
             if pl.usesR13Scratch { cb.pop(x64_v3.R13) }
             cb.pop(x64_v3.R12)
@@ -5738,6 +5848,10 @@ pub fn emitTier2Loop(
                     hb.movRR(x64_v3.RAX, x64_v3.RDX)
                     if pNotDense >= 0 { append(mut &pcDeopts, pNotDense) }
                     ak = AK_BOX
+                } else if ar.isFloatArr && denseOnly && pl.arrWantPureF64[ai] {
+                    // LexJS v4 (Doc 04 §1): Preheader proved ARR_FLAG_PURE_F64 -> 1-op unguarded float64 load!
+                    hb.movsdLoadSib(0, baseReg, x64_v3.RCX, 8, 0)
+                    ak = AK_F64
                 } else if ar.isFloatArr {
                     hb.movsdLoadSib(0, baseReg, x64_v3.RCX, 8, 0)
                     hb.ucomisd(0, 0)
@@ -5789,6 +5903,10 @@ pub fn emitTier2Loop(
                     hb.movRR(x64_v3.RAX, x64_v3.RDX)
                     if pNotDense >= 0 { append(mut &pcDeopts, pNotDense) }
                     ak = AK_BOX
+                } else if denseOnly && pl.arrWantPureI32[ai] {
+                    // LexJS v4 (Doc 04 §1): Preheader proved ARR_FLAG_PURE_I32 -> 1-op unguarded int32 load!
+                    hb.movLoad32Sib(x64_v3.RAX, baseReg, x64_v3.RCX, 8, 0)
+                    ak = AK_I32
                 } else {
                     hb.movLoad64Sib(x64_v3.RDX, baseReg, x64_v3.RCX, 8, 0)
                     hb.movRR(x64_v3.R11, x64_v3.RDX)
@@ -5943,9 +6061,20 @@ pub fn emitTier2Loop(
                     let resumeS = hb.pos()
                     let coldNan = cb.pos()
                     append(mut &coldLinks, T2ColdLink{hotPatchAt: pNan, coldTarget: coldNan})
-                    cb.movImm64(x64_v3.R11, js_val.JS_NAN)
-                    cb.movStore64Sib(baseReg, x64_v3.RCX, 8, 0, x64_v3.R11)
-                    append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeS})
+                    if denseOnly && pl.arrWantPureF64[ai] {
+                        // Storing NaN invalidates ARR_FLAG_PURE_F64: clear bit 1 and deopt cleanly!
+                        cb.movLoad32(x64_v3.R11, x64_v3.RSP, disp + 16)
+                        cb.andMem8ImmSib(x64_v3.R14, x64_v3.R11, 1, 16, byte(1))
+                        append(mut &pcColdDeopts, cb.jmpRel32())
+                    } else {
+                        if denseOnly && (pl.arrKeepMask[ai] & byte(2)) != byte(0) {
+                            cb.movLoad32(x64_v3.R11, x64_v3.RSP, disp + 16)
+                            cb.andMem8ImmSib(x64_v3.R14, x64_v3.R11, 1, 16, byte(1))
+                        }
+                        cb.movImm64(x64_v3.R11, js_val.JS_NAN)
+                        cb.movStore64Sib(baseReg, x64_v3.RCX, 8, 0, x64_v3.R11)
+                        append(mut &hotLinks, T2HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumeS})
+                    }
                     if pNotDense >= 0 {
                         let taCold = cb.pos()
                         append(mut &coldLinks, T2ColdLink{hotPatchAt: pNotDense, coldTarget: taCold})

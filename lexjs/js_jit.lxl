@@ -228,6 +228,7 @@ pub type JitEngine = record {
     pub mathLogAddr: int
     pub mathRoundAddr: int
     pub t2PreLoadPropAddr: int
+    pub t2PromoteArrAddr: int
     pub compiledCount: int
     pub inlinedLeaves: int
     pub avx2Pics: int
@@ -299,7 +300,7 @@ fn makeDummyJit(): JitEngine {
     return JitEngine{
         arena: nullPtr(), arenaRw: nullPtr(), arenaAddr: 0, arenaFd: i32(-1), dualWx: false, hotCursor: 0, coldCursor: 0,
         fnTable: nullPtr(), fnTableAddr: 0, excFlagAddr: 0, rngStateAddr: 0, dateCacheAddr: 0, trampolinePtr: nullPtr(), trampolineAddr: 0,
-        bridgeAddr: 0, taLoadOtherAddr: 0, taStoreOtherAddr: 0, ldElemFastAddr: 0, ldElemFastIntAddr: 0, stElemFastAddr: 0, stElemFastIntAddr: 0, fastStrAddAddr: 0, mathSinAddr: 0, mathCosAddr: 0, mathPowAddr: 0, mathLogAddr: 0, mathRoundAddr: 0, t2PreLoadPropAddr: 0, compiledCount: 0, inlinedLeaves: 0, avx2Pics: 0, t2Loops: 0, bridgeCalls: 0, bridgeOps: [], arenaFull: false
+        bridgeAddr: 0, taLoadOtherAddr: 0, taStoreOtherAddr: 0, ldElemFastAddr: 0, ldElemFastIntAddr: 0, stElemFastAddr: 0, stElemFastIntAddr: 0, fastStrAddAddr: 0, mathSinAddr: 0, mathCosAddr: 0, mathPowAddr: 0, mathLogAddr: 0, mathRoundAddr: 0, t2PreLoadPropAddr: 0, t2PromoteArrAddr: 0, compiledCount: 0, inlinedLeaves: 0, avx2Pics: 0, t2Loops: 0, bridgeCalls: 0, bridgeOps: [], arenaFull: false
     }
 }
 
@@ -322,6 +323,56 @@ fn putActiveVm(v: js_vm.Vm) {
 // Pure read-only (zero-alloc, zero-GC, zero-side-effect) preheader property lookup for Tier-2 loops.
 // Handles SCHEMA_ARRAY extra-prop bags (e.g. BigInteger.t), SCHEMA_DICT (e.g. GameBoyCore), prototype
 // data properties, and cold ICs on Call #1. Returns JS_HOLE for accessors, Proxies, or unsupported shapes.
+// LexJS v4 (Doc 04 §1): Lazy one-time array promotion to ARR_FLAG_PURE_F64 (wantF64=1) or ARR_FLAG_PURE_I32 (wantF64=0).
+// Zero heap allocations / zero Nursery sync: converts TAG_INT -> exact IEEE-754 f64 in place for float arrays!
+fn jitT2PromoteNumArr(arrOffInt: int, wantF64: int, _c: int, _d: int, _e: int, _f: int): int {
+    var out = 0
+    withActiveVm(fn(s: mut &[]js_vm.Vm) {
+        if len(s) == 0 { return }
+        let vm = mut &s[len(s) - 1]
+        let arrOff = u32(arrOffInt)
+        if vm.h.cellShape(arrOff) != js_cage.SCHEMA_ARRAY { return }
+        let fl = js_val.asInt(vm.h.readInlineProp(arrOff, 1))
+        if (fl & js_cage.ARR_FLAG_HAS_REF) != i32(0) { return }
+        let n = vm.h.arrayLen(arrOff)
+        if n <= 0 || n > 65536 { return }
+        let buf = vm.h.cellAuxOff(arrOff)
+        if buf == u32(0) { return }
+        let cap = int(vm.h.readU32(buf + u32(4)))
+        if n > cap { return }
+        if wantF64 != 0 {
+            var anyInt = false
+            for i in 0..n {
+                let v = vm.h.readU64(buf + u32(8 + i * 8))
+                if js_val.isInt(v) { anyInt = true; continue }
+                if js_val.isFloat(v) && v != js_val.JS_NAN {
+                    let fv = js_val.asFloat(v)
+                    if fv == fv { continue }
+                }
+                return
+            }
+            if anyInt {
+                for i in 0..n {
+                    let v = vm.h.readU64(buf + u32(8 + i * 8))
+                    if js_val.isInt(v) {
+                        vm.h.writeU64(buf + u32(8 + i * 8), js_val.valFloat(float(int(js_val.asInt(v)))))
+                    }
+                }
+            }
+            vm.h.writeInlineProp(arrOff, 1, js_val.valInt((fl | js_cage.ARR_FLAG_PURE_F64) & ~js_cage.ARR_FLAG_PURE_I32))
+            out = 1
+        } else {
+            for i in 0..n {
+                let v = vm.h.readU64(buf + u32(8 + i * 8))
+                if !js_val.isInt(v) { return }
+            }
+            vm.h.writeInlineProp(arrOff, 1, js_val.valInt((fl | js_cage.ARR_FLAG_PURE_I32) & ~js_cage.ARR_FLAG_PURE_F64))
+            out = 1
+        }
+    })
+    return out
+}
+
 fn jitT2PreLoadProp(objBits: int, symInt: int, _c: int, _d: int, _e: int, _f: int): int {
     var out = js_val.u64BitsToInt(js_val.JS_HOLE)
     withActiveVm(fn(s: mut &[]js_vm.Vm) {
@@ -1253,6 +1304,7 @@ pub fn newJitEngine(): JitEngine {
     let logAddr = cBridgeAddr(jitMathLog)
     let roundAddr = cBridgeAddr(jitMathRound)
     let t2PropAddr = cBridgeAddr(jitT2PreLoadProp)
+    let t2PromAddr = cBridgeAddr(jitT2PromoteNumArr)
     return JitEngine{
         arena: arena,
         arenaRw: arenaRw,
@@ -1282,6 +1334,7 @@ pub fn newJitEngine(): JitEngine {
         mathLogAddr: logAddr,
         mathRoundAddr: roundAddr,
         t2PreLoadPropAddr: t2PropAddr,
+        t2PromoteArrAddr: t2PromAddr,
         compiledCount: 0,
         inlinedLeaves: 0,
         avx2Pics: 0,
@@ -1451,18 +1504,70 @@ fn emitCardBarrier(hb: mut &x64_v3.Buf, offReg: int) {
     hb.patchRel32(pNotMarking, done)
 }
 
-// Wave 35: Mark SCHEMA_ARRAY inline[1] = valInt(1) (HAS_REF) if stored value is TAG_OBJ or TAG_HSTR.
+// LexJS v4 (Doc 04 §3): Cold-split generational + tri-color card barrier!
+// Hot path is ONLY 11 bytes (`cmp offReg, OLD_CELL_BASE; jae cold_bar`) instead of 65 bytes of L1i bloat!
+fn emitCardBarrierHot(
+    hb: mut &x64_v3.Buf,
+    cb: mut &x64_v3.Buf,
+    coldLinks: mut &[]ColdLink,
+    hotLinks: mut &[]HotLink,
+    offReg: int
+) {
+    hb.cmp32Imm(offReg, int(js_cage.OLD_CELL_BASE))
+    let pOld = hb.jccRel32(x64_v3.CC_AE)
+    let resumePos = hb.pos()
+    let coldBar = cb.pos()
+    append(coldLinks, ColdLink{hotPatchAt: pOld, coldTarget: coldBar})
+    cb.movRR(x64_v3.RCX, x64_v3.RAX)
+    cb.movImm64(x64_v3.R11, js_val.TAG_OBJ | u64(js_cage.NURSERY_BASE))
+    cb.subRR(x64_v3.RCX, x64_v3.R11)
+    cb.cmpImm(x64_v3.RCX, int(js_cage.NURSERY_HARD_END - js_cage.NURSERY_BASE))
+    let pNotNurseryVal = cb.jccRel32(x64_v3.CC_AE)
+    cb.mov32RR(x64_v3.RCX, offReg)
+    cb.shr32Imm(x64_v3.RCX, 9)
+    cb.movStoreImm8Sib(x64_v3.R14, x64_v3.RCX, 1, int(js_cage.CARD_BASE), byte(3))
+    append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumePos})
+    cb.patchRel32(pNotNurseryVal, cb.pos())
+    cb.cmpMem32Imm(x64_v3.R14, int(js_cage.CAGE_GC_MARKING_OFF), 0)
+    append(hotLinks, HotLink{coldPatchAt: cb.jccRel32(x64_v3.CC_E), hotTarget: resumePos})
+    cb.mov32RR(x64_v3.RCX, offReg)
+    cb.shr32Imm(x64_v3.RCX, 9)
+    cb.orMem8ImmSib(x64_v3.R14, x64_v3.RCX, 1, int(js_cage.CARD_BASE), byte(2))
+    append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: resumePos})
+}
+
+// Wave 35 + LexJS v4 (Doc 04 §1): Maintain SCHEMA_ARRAY inline[1] flags (HAS_REF=1, PURE_F64=2, PURE_I32=4).
 // Clobbers only R10 (preserves RAX, RDX, R8).
 fn emitArrRefMark(hb: mut &x64_v3.Buf, offReg: int, valReg: int) {
     hb.movRR(x64_v3.R10, valReg)
     hb.shrImm(x64_v3.R10, 48)
+    hb.cmp32Imm(x64_v3.R10, int(js_val.TAG16_INT))
+    let pIsInt = hb.jccRel32(x64_v3.CC_E)
     hb.cmp32Imm(x64_v3.R10, int(js_val.TAG16_OBJ))
     let pRef1 = hb.jccRel32(x64_v3.CC_E)
     hb.cmp32Imm(x64_v3.R10, int(js_val.TAG16_HSTR))
-    let pSkip = hb.jccRel32(x64_v3.CC_NE)
+    let pRef2 = hb.jccRel32(x64_v3.CC_E)
+    // Check if finite/Inf IEEE-754 f64 ((tag16 & 0x7FFF) < TAG16_NAN): preserve PURE_F64, clear PURE_I32!
+    hb.and32Imm(x64_v3.R10, 0x7FFF)
+    hb.cmp32Imm(x64_v3.R10, int(js_val.TAG16_NAN))
+    let pIsF64 = hb.jccRel32(x64_v3.CC_B)
+    // NaN / spec / istr / hole: clear PURE_F64 & PURE_I32, keep HAS_REF
+    hb.andMem8ImmSib(x64_v3.R14, offReg, 1, 16, byte(1))
+    let pDone1 = hb.jmpRel32()
+    hb.patchRel32(pIsF64, hb.pos())
+    hb.andMem8ImmSib(x64_v3.R14, offReg, 1, 16, byte(3))
+    let pDone3 = hb.jmpRel32()
+    hb.patchRel32(pIsInt, hb.pos())
+    // TAG_INT: clear PURE_F64, keep HAS_REF + PURE_I32
+    hb.andMem8ImmSib(x64_v3.R14, offReg, 1, 16, byte(5))
+    let pDone2 = hb.jmpRel32()
     hb.patchRel32(pRef1, hb.pos())
+    hb.patchRel32(pRef2, hb.pos())
     hb.movStoreImm32Sib(x64_v3.R14, offReg, 1, 16, 1)
-    hb.patchRel32(pSkip, hb.pos())
+    let done = hb.pos()
+    hb.patchRel32(pDone1, done)
+    hb.patchRel32(pDone2, done)
+    hb.patchRel32(pDone3, done)
 }
 
 // Cold stub for the first `push` on an array with no element buffer (`[]`,
@@ -3950,7 +4055,7 @@ fn emitBytecodeStream(
             t2ActiveIdx = pi
             t2LoopBcLo[pi] = len(bcPatches)
             t2LoopColdLo[pi] = len(coldBcPatches)
-            let t2Out = js_t2_loop.emitTier2Loop(vm, f, &t2Plans[pi], jit.t2PreLoadPropAddr, hb, cb)
+            let t2Out = js_t2_loop.emitTier2Loop(vm, f, &t2Plans[pi], jit.t2PreLoadPropAddr, jit.t2PromoteArrAddr, hb, cb)
             t2PreheaderAt[pc] = t2Out.preheaderPos
             jit.t2Loops += 1
             for k in 0..len(t2Out.coldLinks) {
@@ -6995,7 +7100,7 @@ fn emitBytecodeStream(
                             ctx.softObjShape = knownSid
                         }
                         hb.movStore64Sib(x64_v3.R14, x64_v3.R12, 1, 8 + knownSlot * 8, x64_v3.RAX)
-                        if ctx.accType != TY_INT && ctx.accType != TY_F64 { emitCardBarrier(hb, x64_v3.R12) }
+                        if ctx.accType != TY_INT && ctx.accType != TY_F64 { emitCardBarrierHot(hb, cb, coldLinks, hotLinks, x64_v3.R12) }
                         prevKeptShapes = true
                         continue
                     } else if knownSlot >= 3 && knownSlot < 7 {
@@ -7009,7 +7114,7 @@ fn emitBytecodeStream(
                         hb.and32Imm(x64_v3.RCX, 1)
                         let pOv = hb.jccRel32(x64_v3.CC_E)
                         hb.movStore64Sib(x64_v3.R14, x64_v3.R12, 1, 8 + knownSlot * 8, x64_v3.RAX)
-                        if ctx.accType != TY_INT && ctx.accType != TY_F64 { emitCardBarrier(hb, x64_v3.R12) }
+                        if ctx.accType != TY_INT && ctx.accType != TY_F64 { emitCardBarrierHot(hb, cb, coldLinks, hotLinks, x64_v3.R12) }
                         let resumePos = hb.pos()
                         let coldOv = cb.pos()
                         append(coldLinks, ColdLink{hotPatchAt: pOv, coldTarget: coldOv})
@@ -7060,14 +7165,14 @@ fn emitBytecodeStream(
                 let needBar = shape0 != js_cage.SCHEMA_REGEXP && ctx.accType != TY_INT && ctx.accType != TY_F64
                 if slot0 < 3 {
                     hb.movStore64Sib(x64_v3.R14, x64_v3.R12, 1, 8 + slot0 * 8, x64_v3.RAX)
-                    if needBar { emitCardBarrier(hb, x64_v3.R12) }
+                    if needBar { emitCardBarrierHot(hb, cb, coldLinks, hotLinks, x64_v3.R12) }
                 } else if slot0 < 7 {
                     hb.movLoad32Sib(x64_v3.RCX, x64_v3.R14, x64_v3.R12, 1, 4)
                     hb.mov32RR(x64_v3.R8, x64_v3.RCX)
                     hb.and32Imm(x64_v3.R8, 1)
                     pCap3 = hb.jccRel32(x64_v3.CC_E)
                     hb.movStore64Sib(x64_v3.R14, x64_v3.R12, 1, 8 + slot0 * 8, x64_v3.RAX)
-                    if needBar { emitCardBarrier(hb, x64_v3.R12) }
+                    if needBar { emitCardBarrierHot(hb, cb, coldLinks, hotLinks, x64_v3.R12) }
                 } else {
                     hb.movImm32(x64_v3.RCX, slot0)
                     emitDynObjSlotAccess(hb, x64_v3.R12, x64_v3.RCX, true, mut &ovMisses)
@@ -7134,7 +7239,7 @@ fn emitBytecodeStream(
                         pCap3A = hb.jccRel32(x64_v3.CC_E)
                     }
                     hb.movStore64Sib(x64_v3.R14, x64_v3.RDX, 1, 8 + slot0 * 8, x64_v3.RAX)
-                    if needBar2 { emitCardBarrier(hb, x64_v3.RDX) }
+                    if needBar2 { emitCardBarrierHot(hb, cb, coldLinks, hotLinks, x64_v3.RDX) }
                 } else {
                     hb.cmp32Imm(x64_v3.RCX, int(js_val.u32BitsToI32(shape0)))
                     let pTry1 = hb.jccRel32(x64_v3.CC_NE)
@@ -7145,7 +7250,7 @@ fn emitBytecodeStream(
                         pCap3A = hb.jccRel32(x64_v3.CC_E)
                     }
                     hb.movStore64Sib(x64_v3.R14, x64_v3.RDX, 1, 8 + slot0 * 8, x64_v3.RAX)
-                    if needBar2 { emitCardBarrier(hb, x64_v3.RDX) }
+                    if needBar2 { emitCardBarrierHot(hb, cb, coldLinks, hotLinks, x64_v3.RDX) }
                     let pDone0 = hb.jmpRel32()
                     hb.patchRel32(pTry1, hb.pos())
                     hb.cmp32Imm(x64_v3.RCX, int(js_val.u32BitsToI32(shape1)))
@@ -7157,7 +7262,7 @@ fn emitBytecodeStream(
                         pCap3B = hb.jccRel32(x64_v3.CC_E)
                     }
                     hb.movStore64Sib(x64_v3.R14, x64_v3.RDX, 1, 8 + slot1 * 8, x64_v3.RAX)
-                    if needBar2 { emitCardBarrier(hb, x64_v3.RDX) }
+                    if needBar2 { emitCardBarrierHot(hb, cb, coldLinks, hotLinks, x64_v3.RDX) }
                     hb.patchRel32(pDone0, hb.pos())
                 }
                 let resumePos = hb.pos()
@@ -7214,7 +7319,7 @@ fn emitBytecodeStream(
                 }
                 hb.movStoreImm32Sib(x64_v3.R14, x64_v3.R12, 1, 0, int(js_val.u32BitsToI32(newShape)))
                 hb.movStore64Sib(x64_v3.R14, x64_v3.R12, 1, 8 + slot0 * 8, x64_v3.RAX)
-                if ctx.accType != TY_INT && ctx.accType != TY_F64 { emitCardBarrier(hb, x64_v3.R12) }
+                if ctx.accType != TY_INT && ctx.accType != TY_F64 { emitCardBarrierHot(hb, cb, coldLinks, hotLinks, x64_v3.R12) }
                 let resumePos = hb.pos()
                 if objReg < ctx.cap {
                     ctx.softObjReg = objReg
@@ -7890,9 +7995,23 @@ fn emitBytecodeStream(
             hb.add32Imm(x64_v3.RCX, 1)
             hb.movStore32Sib(x64_v3.R14, x64_v3.RDX, 1, 8, x64_v3.RCX)
             hb.patchRel32(pKeepLen, hb.pos())
-            if ctx.accType != TY_INT && ctx.accType != TY_F64 {
+            if ctx.accType == TY_INT {
+                hb.andMem8ImmSib(x64_v3.R14, x64_v3.RDX, 1, 16, byte(5))
+            } else if ctx.accType == TY_F64 {
+                // Finite/Inf f64 preserves PURE_F64 (clears PURE_I32); NaN clears both!
+                hb.movRR(x64_v3.R10, x64_v3.RAX)
+                hb.shrImm(x64_v3.R10, 48)
+                hb.and32Imm(x64_v3.R10, 0x7FFF)
+                hb.cmp32Imm(x64_v3.R10, int(js_val.TAG16_NAN))
+                let pF64Nan = hb.jccRel32(x64_v3.CC_AE)
+                hb.andMem8ImmSib(x64_v3.R14, x64_v3.RDX, 1, 16, byte(3))
+                let pF64Done = hb.jmpRel32()
+                hb.patchRel32(pF64Nan, hb.pos())
+                hb.andMem8ImmSib(x64_v3.R14, x64_v3.RDX, 1, 16, byte(1))
+                hb.patchRel32(pF64Done, hb.pos())
+            } else {
                 emitArrRefMark(hb, x64_v3.RDX, x64_v3.RAX)
-                emitCardBarrier(hb, x64_v3.RDX)
+                emitCardBarrierHot(hb, cb, coldLinks, hotLinks, x64_v3.RDX)
             }
             let pDoneArr = hb.jmpRel32()
 
@@ -8472,7 +8591,7 @@ fn emitBytecodeStream(
                 hb.add32Imm(x64_v3.R8, 1)
                 hb.movStore32Sib(x64_v3.R14, x64_v3.RDX, 1, 8, x64_v3.R8)
                 emitArrRefMark(hb, x64_v3.RDX, x64_v3.RAX)
-                emitCardBarrier(hb, x64_v3.RDX)
+                emitCardBarrierHot(hb, cb, coldLinks, hotLinks, x64_v3.RDX)
                 hb.mov32RR(x64_v3.RAX, x64_v3.R8)
                 hb.orRR(x64_v3.RAX, x64_v3.R15)
                 let allDone = hb.pos()
@@ -8874,7 +8993,7 @@ fn emitBytecodeStream(
                             hb.add32Imm(x64_v3.R8, 1)
                             hb.movStore32Sib(x64_v3.R14, x64_v3.RDX, 1, 8, x64_v3.R8) // update length (low 32b of TAG_INT!)
                             emitArrRefMark(hb, x64_v3.RDX, x64_v3.RAX)
-                            emitCardBarrier(hb, x64_v3.RDX)
+                            emitCardBarrierHot(hb, cb, coldLinks, hotLinks, x64_v3.RDX)
                             hb.mov32RR(x64_v3.RAX, x64_v3.R8)
                             hb.orRR(x64_v3.RAX, x64_v3.R15)
                             let afterPush = hb.pos()
@@ -10192,7 +10311,7 @@ fn emitBytecodeStream(
             if slotIdx < 3 {
                 if isStore {
                     hb.movStore64Sib(x64_v3.R14, x64_v3.RDX, 1, 8 + slotIdx * 8, x64_v3.RAX)
-                    if ctx.accType != TY_INT && ctx.accType != TY_F64 { emitCardBarrier(hb, x64_v3.RDX) }
+                    if ctx.accType != TY_INT && ctx.accType != TY_F64 { emitCardBarrierHot(hb, cb, coldLinks, hotLinks, x64_v3.RDX) }
                 } else {
                     hb.movLoad64Sib(x64_v3.RAX, x64_v3.R14, x64_v3.RDX, 1, 8 + slotIdx * 8)
                 }
@@ -11755,7 +11874,7 @@ fn jitSlowBridge(op: int, fnId: int, arg1: int, arg2: int, accBits: int, rbxAddr
                 if js_val.isObj(tv) && (arg2 < 1 || !js_val.isObj(vm.stkGet(bs + 1))) {
                     let ao = js_val.asObjOff(tv)
                     if vm.h.cellShape(ao) == js_cage.SCHEMA_ARRAY {
-                        if vm.h.readInlineProp(ao, 1) == js_val.valInt(i32(0)) {
+                        if (js_val.asInt(vm.h.readInlineProp(ao, 1)) & i32(1)) == i32(0) {
                             canFast = true
                         } else {
                             let alen = int(js_val.asInt(vm.h.readInlineProp(ao, 0)))
