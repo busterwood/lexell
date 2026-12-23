@@ -295,6 +295,7 @@ struct blk_batch_req {
 struct lexfs_state {
     int      dev_fd;
     int      use_blk_batch;
+    int      strict_barrier;
     int      dev_stale;
     int      dev_needs_flush;
     uint64_t part_offset;
@@ -785,7 +786,7 @@ static uint32_t shrink_clean_cache_pages(uint32_t max_reclaim) {
 
 static void maybe_reclaim_cache(int force_check) {
     if (G.in_tx_commit || G.valid_slots == 0U || G.num_slots == 0U) return;
-    if (!force_check && (G.cache_misses - g_last_reclaim_miss) < 256ULL) return;
+    if (!force_check && (G.valid_slots < (G.num_slots / 4U) || (G.cache_misses - g_last_reclaim_miss) < 256ULL)) return;
     g_last_reclaim_miss = G.cache_misses;
 
     int pressure = 0;
@@ -2320,7 +2321,8 @@ static int tx_commit(int crash_before_checkpoint, int do_checkpoint, int flush_d
         jbd2_update_jsb_csum(G.jsb_buf);
     }
 
-    if (is_v3 && !flush_dev) {
+    int need_split = (flush_dev && G.strict_barrier);
+    if (is_v3 && !need_split) {
         /* JBD2 v3 checksums protect desc + every metadata block + commit: submit in 1 coalesced batch! */
         if (b1_cnt + (need_jsb ? 2 : 1) > MAX_BLK_BATCH) {
             if (flush_tx_batch1(batch1, &b1_cnt, data_slots, &d_cnt) != 0) {
@@ -2349,8 +2351,8 @@ static int tx_commit(int crash_before_checkpoint, int do_checkpoint, int flush_d
             G.in_tx_commit = 0;
             return -EIO;
         }
-        if (flush_dev) {
-            /* Ordered-data flush barrier: data + journal metadata + descriptor durable before commit. */
+        if (need_split) {
+            /* Bare-metal NVMe ordered-data barrier: data + jbuf + desc durable before commit. */
             if (dev_flush_barrier() != 0) {
                 G.in_tx_commit = 0;
                 return -EIO;
@@ -2370,12 +2372,6 @@ static int tx_commit(int crash_before_checkpoint, int do_checkpoint, int flush_d
             b2_cnt = 2;
         }
         if (blk_batch_submit(batch2, b2_cnt) != 0) { G.in_tx_commit = 0; return -EIO; }
-        if (flush_dev && !crash_before_checkpoint) {
-            if (dev_flush_barrier() != 0) {
-                G.in_tx_commit = 0;
-                return -EIO;
-            }
-        }
     }
 
     G.j_used_blks += (uint32_t)(2 + G.tx_meta_cnt);
@@ -5267,6 +5263,10 @@ static int mount_filesystem(const char *dev_path) {
     init_crc32c();
     G.now_ts = 0x67000000U;
     G.use_blk_batch = 1;
+    {
+        const char *sb = getenv("LEXFSD_STRICT_BARRIER");
+        G.strict_barrier = (strncmp(dev_path, "/dev/nvme", 9) == 0) || (sb && sb[0] == '1');
+    }
     if (init_cache_arena(g_cache_mb_cfg) != 0) return -ENOMEM;
     G.dev_fd = open(dev_path, O_RDWR);
     if (G.dev_fd < 0) return -errno;
