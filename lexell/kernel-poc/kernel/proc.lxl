@@ -10501,6 +10501,143 @@ fn sendRemoteExitGroup(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, lCo
     sendToCore(core, txPeer, lCore, ring.msgWithPayload(ring.OP_THREAD_EXIT_DYN, core.coreId, byte(32), kp))
 }
 
+fn isFatalCrashSignal(sig: u64): bool {
+    return sig == 4 || sig == 6 || sig == 7 || sig == 8 || sig == 11 || sig == 31
+}
+
+// Capture full GPRs, fault metadata, comm, top-of-stack bytes, and up to 8 safely
+// unwound RBP frames directly into CoreColdState.userCrashes without copying Tcb
+// onto the 16 KiB kernel stack.
+pub fn captureUserCrashIfFatal(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, termSig: u64) {
+    if !isFatalCrashSignal(termSig) || core.coldVa == 0 {
+        return
+    }
+    if idx < 0 || idx >= core.tcbLoopEnd() {
+        return
+    }
+    let cd = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)
+    let seq = cd[0].userCrashes.writeSeq
+    let slot = int(seq) & ffdc.CRASH_RING_MASK
+    let rec = mut &cd[0].userCrashes.entries[slot]
+    let t = core.tcbPtrRo(idx)
+    let cr3 = t[0].regs.cr3
+    let rbp = t[0].regs.rbp
+    let rsp = t[0].regs.rsp
+    let tid = u32(t[0].id)
+    let pid = if t[0].tgid != 0 { u32(t[0].tgid) } else { tid }
+    let hasFaultMeta = (t[0].faultSig == byte(termSig))
+    rec.tick = arch.loadAcquireU64(&core.ticks)
+    rec.cr2 = if hasFaultMeta { t[0].faultAddr } else { 0 }
+    rec.rax = t[0].regs.rax
+    rec.rbx = t[0].regs.rbx
+    rec.rcx = t[0].regs.rcx
+    rec.rdx = t[0].regs.rdx
+    rec.rsi = t[0].regs.rsi
+    rec.rdi = t[0].regs.rdi
+    rec.rbp = rbp
+    rec.rsp = rsp
+    rec.r8 = t[0].regs.r8
+    rec.r9 = t[0].regs.r9
+    rec.r10 = t[0].regs.r10
+    rec.r11 = t[0].regs.r11
+    rec.r12 = t[0].regs.r12
+    rec.r13 = t[0].regs.r13
+    rec.r14 = t[0].regs.r14
+    rec.r15 = t[0].regs.r15
+    rec.rip = t[0].regs.rip
+    rec.rflags = t[0].regs.rflags
+    rec.fsBase = t[0].regs.fsBase
+    rec.gsBase = t[0].gsBase
+    for fi in 0..ffdc.CRASH_MAX_FRAMES {
+        rec.frames[fi] = 0
+    }
+    rec.pid = pid
+    rec.tid = tid
+    rec.sig = byte(termSig)
+    rec.coreId = core.coreId
+    rec.frameCount = 0
+    rec.faultCode = if hasFaultMeta { t[0].faultCode } else { 0 }
+    for ci in 0..16 {
+        rec.comm[ci] = 0
+        rec.stackTop[ci] = 0
+    }
+
+    var clen = 0
+    if core.procNamesPhys != 0 && idx < 256 {
+        let tbl = pm.sliceMut[byte](core.procNamesPhys, 8192)
+        let base = idx * 32
+        if tbl[base + 16] != 0 {
+            for k in 0..15 {
+                let b = tbl[base + k]
+                if b == 0 { break }
+                rec.comm[clen] = if b <= 0x20 || b >= 0x7f { byte('_') } else { b }
+                clen += 1
+            }
+        }
+    }
+    if clen == 0 {
+        let plen = int(t[0].execPathLen)
+        if plen > 0 && plen <= 64 {
+            var start = 0
+            for k in 0..plen {
+                if t[0].execPath[k] == byte('/') { start = k + 1 }
+            }
+            for k in start..plen {
+                if clen >= 15 { break }
+                let b = t[0].execPath[k]
+                if b == 0 { break }
+                rec.comm[clen] = if b <= 0x20 || b >= 0x7f { byte('_') } else { b }
+                clen += 1
+            }
+        }
+    }
+    if clen == 0 {
+        let fallback: &str = "task"
+        let fb = fallback.bytes()
+        for k in 0..len(fb) {
+            rec.comm[k] = fb[k]
+        }
+        clen = len(fb)
+    }
+    rec.commLen = byte(clen)
+
+    if cr3 != 0 && rsp >= 0x1000 && rsp < vm.USER_CANONICAL_LIMIT - 16 {
+        var stackBuf: [16]byte = [0; 16]
+        if uaccess.copyFromUser(pm, cr3, rsp, mut &stackBuf) {
+            for k in 0..16 {
+                rec.stackTop[k] = stackBuf[k]
+            }
+        }
+    }
+
+    var fc = 0
+    if cr3 != 0 {
+        var pairBuf: [16]byte = [0; 16]
+        var curRbp = rbp
+        while fc < ffdc.CRASH_MAX_FRAMES {
+            if curRbp < 0x1000 || curRbp >= vm.USER_CANONICAL_LIMIT - 16 || (curRbp & 7) != 0 {
+                break
+            }
+            if !uaccess.copyFromUser(pm, cr3, curRbp, mut &pairBuf) {
+                break
+            }
+            let nextRbp = ring.getU64LE(&pairBuf, 0)
+            let retRip  = ring.getU64LE(&pairBuf, 8)
+            if retRip == 0 || retRip >= vm.USER_CANONICAL_LIMIT {
+                break
+            }
+            rec.frames[fc] = retRip
+            fc += 1
+            if nextRbp <= curRbp || (nextRbp - curRbp) > 65536 {
+                break
+            }
+            curRbp = nextRbp
+        }
+    }
+    rec.frameCount = byte(fc)
+    arch.storeReleaseU32(mut &cd[0].userCrashes.writeSeq, seq +% 1)
+}
+
 pub fn exitGroupOnly(
     core: mut &tcb.CoreLocal,
     txPeer: mut &ring.SpscRing,
@@ -10513,20 +10650,25 @@ pub fn exitGroupOnly(
     let sharedCr3 = core.tcbPtrRo(idx)[0].regs.cr3
     let lCore = core.tcbPtrRo(idx)[0].leaderCore
     if core.tcbPtrRo(idx)[0].isThread && lCore != core.coreId {
+        captureUserCrashIfFatal(core, pm, idx, termSig)
         exitThreadOnly(core, txPeer, pm, idx)
         sendRemoteExitGroup(core, txPeer, lCore, sharedCr3, exitCode, termSig)
         return
-    }
-    if core.tcbPtr(idx)[0].isThread {
-        let oldOwner = core.fdOwner(idx)
-        transferLeaderToThread(core, idx, sharedCr3)
-        shm.rebindOwner(core, pm, oldOwner, idx)
     }
     match core.tcbPtrRo(idx)[0].cont {
         tcb.SyscallCont.WaitRemoteExit(_, _) {
             core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
             return
         }
+        else {}
+    }
+    captureUserCrashIfFatal(core, pm, idx, termSig)
+    if core.tcbPtr(idx)[0].isThread {
+        let oldOwner = core.fdOwner(idx)
+        transferLeaderToThread(core, idx, sharedCr3)
+        shm.rebindOwner(core, pm, oldOwner, idx)
+    }
+    match core.tcbPtrRo(idx)[0].cont {
         tcb.SyscallCont.WaitFutex(_, _, ownerC, wSeq) {
             if ownerC == core.coreId {
                 core.clearFutexWaiterForTcb(core.coreId, u16(idx), wSeq)

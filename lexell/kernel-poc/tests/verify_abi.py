@@ -58,6 +58,8 @@ pub fn bspMain(
     p: &ffdc.FfdcRing,
     p2: &ffdc.FfdcLbrRecord,
     p3: &ffdc.FfdcLbrRing,
+    p4: &ffdc.UserCrashRecord,
+    p5: &ffdc.UserCrashRing,
     q: &vfio.VfioDeviceInfo,
     r: &vfio.VfioFaultInfo,
     s: &lexfs.LexFsShmHdr,
@@ -111,6 +113,7 @@ pub fn bspMain(
         u64(j.addr) + u64(k.id) + u64(l.reqType) + m.livePages() +
         u64(n.qosClass) + o.tick + u64(p.writeSeq) +
         u64(p2.pairCount) + u64(p2.pairs[0].fromRip) + u64(p3.writeSeq) +
+        p4.tick + u64(p4.sig) + u64(p5.writeSeq) +
         q.bar0Va + r.faultCount + u64(s.magic) + t.data + u.bufPhys +
         v.exitCode + w.vmcbPhys + u64(w.nptEpoch) + u64(w.lastNptEpoch) + w.tscOffset +
         u64(w.cleanBits) + u64(w.cleanValid) + u64(w.lastCore) + u64(c.cpuid8000000aEdx) +
@@ -120,6 +123,7 @@ pub fn bspMain(
         u64(f.hasLbrV2) + u64(f.lbrV2StackSize) + u64(f.lbrPmcFreeze) + u64(f.lbrV2Enabled) +
         x2.hostVmcbPhys + u64(y2.state) + u64(y3.vipIp) + u64(z2.size) + u64(sc.serviceId) +
         ee.vruntime + cm.words[0] + u64(cp.apicIds[0]) + u64(cs.ffdc.writeSeq) + u64(cs.ffdcLbr.writeSeq) +
+        u64(cs.userCrashes.writeSeq) +
         c01.physSrc + c02.coroPtr + c03.page0Phys + c04.handoffPhys +
         c07.physAddr + c08.physAddr + c09.physAddr1 + u64(c10.tcbIdx) + c11.physAddr2 +
         c12.physAddr + u64(c13.callerTcbIdx) + c14.physAddr2 + u64(c15.tcbIdx) +
@@ -178,6 +182,45 @@ ABI_SPECS = [
         "f_pairs": 40,
     }),
     ("FfdcLbrRing", "ffdc_FfdcLbrRing", 1352, None, {
+        "f_writeSeq": 0,
+        "f_pad": 4,
+        "f_entries": 8,
+    }),
+    ("UserCrashRecord", "ffdc_UserCrashRecord", 288, None, {
+        "f_tick": 0,
+        "f_cr2": 8,
+        "f_rax": 16,
+        "f_rbx": 24,
+        "f_rcx": 32,
+        "f_rdx": 40,
+        "f_rsi": 48,
+        "f_rdi": 56,
+        "f_rbp": 64,
+        "f_rsp": 72,
+        "f_r8": 80,
+        "f_r9": 88,
+        "f_r10": 96,
+        "f_r11": 104,
+        "f_r12": 112,
+        "f_r13": 120,
+        "f_r14": 128,
+        "f_r15": 136,
+        "f_rip": 144,
+        "f_rflags": 152,
+        "f_fsBase": 160,
+        "f_gsBase": 168,
+        "f_frames": 176,
+        "f_pid": 240,
+        "f_tid": 244,
+        "f_sig": 248,
+        "f_coreId": 249,
+        "f_frameCount": 250,
+        "f_commLen": 251,
+        "f_faultCode": 252,
+        "f_comm": 256,
+        "f_stackTop": 272,
+    }),
+    ("UserCrashRing", "ffdc_UserCrashRing", 1160, None, {
         "f_writeSeq": 0,
         "f_pad": 4,
         "f_entries": 8,
@@ -545,6 +588,7 @@ ABI_SPECS = [
     ("CoreColdState", "cold_CoreColdState", None, 32768, {
         "f_ffdc": 0,
         "f_ffdcLbr": 26368,
+        "f_userCrashes": 28624,
     }),
     ("CoreLexFsCache", "lexfs_CoreLexFsCache", 320, 320, {
         "f_seq": 0,

@@ -758,6 +758,7 @@ pub fn synthDevCode(normPath: &[byte]): i32 {
 fn synthSpecialProcCode(normPath: &[byte]): i32 {
     if uaccess.bytesEqStr(normPath, "/proc/ffdc")     { return i32(tcb.SYNTH_PROC_FFDC) }
     if uaccess.bytesEqStr(normPath, "/proc/ffdc_lbr") { return i32(tcb.SYNTH_PROC_FFDC_LBR) }
+    if uaccess.bytesEqStr(normPath, "/proc/crash")    { return i32(tcb.SYNTH_PROC_CRASH) }
     if uaccess.bytesEqStr(normPath, "/proc/fb")       { return i32(tcb.SYNTH_PROC_FB) }
     if uaccess.bytesEqStr(normPath, "/proc/acpi")     { return i32(tcb.SYNTH_PROC_ACPI) }
     if uaccess.bytesEqStr(normPath, "/proc/pci")      { return i32(tcb.SYNTH_PROC_PCI) }
@@ -1455,6 +1456,8 @@ pub fn synthStat(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, callerIdx: int, 
         lexfs.fillStatBuf(300, 0x8124, u64(cold.ofRo(core)[0].ffdc.formatTotalSize()), 1, st)
     } else if code == tcb.SYNTH_PROC_FFDC_LBR {
         lexfs.fillStatBuf(304, 0x8124, u64(cold.ofRo(core)[0].ffdcLbr.formatTotalSize()), 1, st)
+    } else if code == tcb.SYNTH_PROC_CRASH {
+        lexfs.fillStatBuf(305, 0x8124, u64(crashTotalSize(core, pm)), 1, st)
     } else if code == tcb.SYNTH_PROC_FB {
         desktop_mod.fillStatForProcFb(core, st)
     } else if code == tcb.SYNTH_PROC_ACPI {
@@ -2039,6 +2042,8 @@ pub fn synthLseek(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: i
         sz = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].ffdc.formatTotalSize()
     } else if code == tcb.SYNTH_PROC_FFDC_LBR {
         sz = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].ffdcLbr.formatTotalSize()
+    } else if code == tcb.SYNTH_PROC_CRASH {
+        sz = crashTotalSize(core, pm)
     } else if code == tcb.SYNTH_PROC_FB || code == tcb.SYNTH_PROC_ACPI {
         sz = lseekSmallProcSize(core, code)
     } else if code == tcb.SYNTH_PROC_PCI {
@@ -3261,6 +3266,117 @@ fn readProcFfdc(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: int
     return u64(copied)
 }
 
+fn crashColdForCore(core: &tcb.CoreLocal, c: int): u64 {
+    if c == int(core.coreId) {
+        return core.coldVa
+    }
+    if core.dynArenaBase == 0 {
+        return 0
+    }
+    return arch.loadAcquireU64(&core.remoteCoreRo(c)[0].coldVa)
+}
+
+fn crashCoreCount(core: &tcb.CoreLocal): int {
+    if core.dynArenaBase == 0 || core.cpuCount == 0 {
+        return 1
+    }
+    return if int(core.cpuCount) > tcb.MAX_CORES { tcb.MAX_CORES } else { int(core.cpuCount) }
+}
+
+fn crashTotalSize(core: mut &tcb.CoreLocal, pm: arch.PhysMapper): int {
+    let nCpus = crashCoreCount(core)
+    let bufPhys = match core.pool.allocZeroed(pm) {
+        Some(p) { p }
+        None    { return 0 }
+    }
+    let scratch = pm.sliceMut[byte](bufPhys, 1024)
+    var sum = 0
+    var any = false
+    for c in 0..nCpus {
+        let cVa = crashColdForCore(core, c)
+        if cVa == 0 { continue }
+        let ringPtr = &arch.virtSlice[cold.CoreColdState](cVa, 1)[0].userCrashes
+        let total = arch.loadAcquireU32(&ringPtr.writeSeq)
+        if total == 0 { continue }
+        any = true
+        let startSeq: u32 = if total > u32(ffdc.CRASH_RING_SIZE) { total - u32(ffdc.CRASH_RING_SIZE) } else { 0 }
+        var seq = startSeq
+        while seq != total {
+            sum += ringPtr.formatEntry(seq, mut &scratch)
+            seq = seq +% 1
+        }
+    }
+    core.pool.freeFrame(pm, bufPhys)
+    if !any {
+        let emptyMsg: &str = "(no crashes recorded)\n"
+        return len(emptyMsg.bytes())
+    }
+    return sum
+}
+
+fn readProcCrash(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: int, userVa: u64, count: u64): u64 {
+    let off = int(core.getFd(pm, idx, fd).offset)
+    let cr3 = core.tcbPtr(idx)[0].regs.cr3
+    let nCpus = crashCoreCount(core)
+    let bufPhys = match core.pool.allocZeroed(pm) {
+        Some(p) { p }
+        None    { return ~u64(11) }
+    }
+    let ebuf = pm.sliceMut[byte](bufPhys, 1024)
+    var curOff = 0
+    var copied = 0
+    var any = false
+    var faulted = false
+    for c in 0..nCpus {
+        if u64(copied) >= count || faulted { break }
+        let cVa = crashColdForCore(core, c)
+        if cVa == 0 { continue }
+        let ringPtr = &arch.virtSlice[cold.CoreColdState](cVa, 1)[0].userCrashes
+        let total = arch.loadAcquireU32(&ringPtr.writeSeq)
+        if total == 0 { continue }
+        any = true
+        let startSeq: u32 = if total > u32(ffdc.CRASH_RING_SIZE) { total - u32(ffdc.CRASH_RING_SIZE) } else { 0 }
+        var seq = startSeq
+        while seq != total && u64(copied) < count {
+            let elen = ringPtr.formatEntry(seq, mut &ebuf)
+            let entryEnd = curOff + elen
+            if entryEnd > off {
+                let sOff = if off > curOff { off - curOff } else { 0 }
+                let remU = count - u64(copied)
+                let avail = elen - sOff
+                let step = if remU < u64(avail) { int(remU) } else { avail }
+                if step > 0 {
+                    if !uaccess.copyToUser(mut &core.pool, pm, cr3, userVa + u64(copied), &ebuf[sOff..(sOff + step)]) {
+                        if copied == 0 { faulted = true }
+                        break
+                    }
+                    copied += step
+                }
+            }
+            curOff = entryEnd
+            seq = seq +% 1
+        }
+    }
+    core.pool.freeFrame(pm, bufPhys)
+    if faulted {
+        return ~u64(13) // -EFAULT
+    }
+    if !any {
+        let emptyMsg: &str = "(no crashes recorded)\n"
+        let eb = emptyMsg.bytes()
+        if off >= len(eb) || count == 0 { return 0 }
+        let avail = len(eb) - off
+        let step = if count < u64(avail) { int(count) } else { avail }
+        if !uaccess.copyToUser(mut &core.pool, pm, cr3, userVa, &eb[off..(off + step)]) {
+            return ~u64(13) // -EFAULT
+        }
+        setFdOffset(core, pm, idx, fd, u32(off + step))
+        return u64(step)
+    }
+    setFdOffset(core, pm, idx, fd, u32(off + copied))
+    return u64(copied)
+}
+
 fn readProcFfdcLbr(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: int, userVa: u64, count: u64): u64 {
     let total = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].ffdcLbr.writeSeq
     let off = int(core.getFd(pm, idx, fd).offset)
@@ -3458,6 +3574,7 @@ pub fn synthRead(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, cr3: u
     if isDirect { return ~u64(37) }           // -ENOSYS
     if code == tcb.SYNTH_PROC_FFDC { return readProcFfdc(core, pm, idx, fd, userVa, count) }
     if code == tcb.SYNTH_PROC_FFDC_LBR { return readProcFfdcLbr(core, pm, idx, fd, userVa, count) }
+    if code == tcb.SYNTH_PROC_CRASH { return readProcCrash(core, pm, idx, fd, userVa, count) }
     if code == tcb.SYNTH_PROC_FB || code == tcb.SYNTH_PROC_ACPI {
         return readSmallProc(core, pm, idx, fd, userVa, count, code == tcb.SYNTH_PROC_FB)
     }

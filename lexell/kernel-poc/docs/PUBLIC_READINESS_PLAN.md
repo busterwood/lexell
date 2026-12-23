@@ -147,12 +147,15 @@ Primary v0.1 target environments:
 | **M4A** | `lexdiag` pure-Lexell support-bundle CLI (`lexell/cmd/lexdiag.lxl`) | **Implemented & Verified** |
 | **M4B** | `lexkernel-run` 1-command runner + `build_server_qcow2.sh` cloud image builder | **Implemented & Verified** |
 | **M4C** | GitHub Actions `lexkernel-ci` non-KVM verification job (`.github/workflows/ci.yml`) | **Implemented & Verified** |
+| **M5A** | User `%gs` TLS (`ARCH_SET_GS`/`ARCH_GET_GS`, Gate 40 green) | **Implemented & Verified** |
+| **M5B** | Ordered-data NVMe flush barrier in `lexfsd` | **Implemented & Verified** |
+| **M6** | Ring-3 DHCPv4/SNTP `lexnetcfg`, `SIOCGIFADDR`/`HWADDR` & live SLIRP KVM gate | **Implemented & Verified** |
+| **M7** | Structured user crash capture (`/proc/crash` + 8-frame RBP unwinder), Ring-3 `lexcored` ELF64 `ET_CORE` generator & `lexdiag` integration | **Implemented & Verified** |
 
 **Remaining pre-GA / dogfood items:**
-- Production DHCPv4/SLAAC + continuous SNTP + first-boot `LexOSRoot` auto-expand
-- `lexsshd` / authenticated remote console + Ring-3 ELF64 `lexcored`
+- Production SLAAC/IPv6 + continuous SNTP daemon loop + first-boot `LexOSRoot` auto-expand
+- `lexsshd` / authenticated remote console
 - Lock-free idle-core thread migration (with dedicated multi-core soak & 8-runtime benchmark verification)
-- Investigating the pre-existing `RT_CELLS` `rt_cell_enter(0, 0)` exit-15 startup failure on LexKernel (Gate 40 `lexdb`)
 - Stages 1–4 Dogfooding execution (14-day KVM VPS, 72h self-hosted `lxlc` CI loop, 3-node bare-metal mini-PC rack, external beta)
 
 #### M4A — Production Networking & Diagnostics (`lexinit`, DHCP/SNTP, `lexdiag`, Core Dumps)
