@@ -5,7 +5,7 @@
  *   2. Runs static /bin/lxlc /tmp/src/kernel/boot.lxl -L /src/lib --kernel --emit-obj -o /tmp/kernel_v2.o
  *   3. Runs host /usr/bin/as --64 on trap.S and hotswap_v2.S
  *   4. Runs host /usr/bin/ld with kernel_v2.ld -> /tmp/kernel_v2.elf
- *   5. Calls SYS_LEXELL_KEXEC_CORE(456, "/tmp/kernel_v2.elf") and verifies uname().release!
+ *   5. Calls SYS_LEXELL_KEXEC_CORE(1456, "/tmp/kernel_v2.elf") and verifies uname().release!
  */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -21,7 +21,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define SYS_LEXELL_KEXEC_CORE 456
+#define SYS_LEXELL_KEXEC_CORE 1456
 
 static inline int64_t raw_syscall1(uint64_t n, uint64_t a1) {
     int64_t ret;

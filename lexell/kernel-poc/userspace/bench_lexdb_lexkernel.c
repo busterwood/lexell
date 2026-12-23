@@ -17,10 +17,10 @@
 #include <time.h>
 #include <unistd.h>
 
-#define SYS_LEXELL_SETUP_RINGS 450L
-#define SYS_LEXELL_PARK        451L
-#define SYS_LEXELL_SET_ENCLAVE 452L
-#define SYS_LEXELL_KICK        457L
+#define SYS_LEXELL_SETUP_RINGS 1450L
+#define SYS_LEXELL_PARK        1451L
+#define SYS_LEXELL_SET_ENCLAVE 1452L
+#define SYS_LEXELL_KICK        1457L
 #define LXL_KICK_F_WAIT_ONE    (1L << 0)
 
 #define QOS_LATENCY_SLA        1L

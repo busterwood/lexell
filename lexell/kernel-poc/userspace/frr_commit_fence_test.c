@@ -10,7 +10,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#define SYS_LEXELL_TEST_SOFT_TRAP 459
+#define SYS_LEXELL_TEST_SOFT_TRAP 1459
 
 static void die(const char *msg) {
     fprintf(stderr, "FAIL: %s (errno=%d)\n", msg, errno);
@@ -58,8 +58,8 @@ int main(void) {
         die("read /proc/ffdc");
     }
     buf[n] = '\0';
-    if (strstr(buf, "seq=0 ") == NULL || strstr(buf, "sys=459 ") == NULL) {
-        fprintf(stderr, "FAIL: /proc/ffdc missing expected seq=0/sys=459:\n%s\n", buf);
+    if (strstr(buf, "seq=0 ") == NULL || strstr(buf, "sys=1459 ") == NULL) {
+        fprintf(stderr, "FAIL: /proc/ffdc missing expected seq=0/sys=1459:\n%s\n", buf);
         return 1;
     }
     printf("PRE_COMMIT_RECOVERED_OK\n");

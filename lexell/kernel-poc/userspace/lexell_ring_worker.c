@@ -4,7 +4,7 @@
  *   cc -nostdlib -static -O2 -fno-pie -no-pie userspace/lexell_ring_worker.c -o build/lexell_ring_worker.elf
  *
  * Demonstrates:
- *  - ONE setup syscall (`SYS_LEXELL_SETUP_RINGS = 450`)
+ *  - ONE setup syscall (`SYS_LEXELL_SETUP_RINGS = 1450`)
  *  - 32 concurrent lightweight state-machine coroutines reading 4 KiB blocks from VirtIO-Blk vq[1]
  *    and streaming those exact DMA arena offsets directly into Core 0's POSIX pipe (`LXL_OP_PIPE_WRITE`)
  *    with ZERO `syscall` traps during the entire I/O pipeline!
@@ -13,8 +13,8 @@
 
 #define SYS_WRITE              1
 #define SYS_EXIT_GROUP         231
-#define SYS_LEXELL_SETUP_RINGS 450
-#define SYS_LEXELL_PARK        451
+#define SYS_LEXELL_SETUP_RINGS 1450
+#define SYS_LEXELL_PARK        1451
 
 #define LXL_OP_BLK_READ_4K     1
 #define LXL_OP_PIPE_WRITE      3

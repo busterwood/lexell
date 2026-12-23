@@ -333,8 +333,14 @@ flowchart LR
   (including `bc`); in-repo CI verifies deterministic initramfs generation,
   live QEMU PID-1 boot, `lexvmm --lpar` COM2 LexLink bridging, and
   `modeset_helper --simulate*`.
-- **Package signing (open).** `lexpkg` verifies `sha256`/`sha384` manifest
-  content hashes but does not yet enforce cryptographic bundle signatures.
+- **Package signing (implemented).** `lexpkg` supports mandatory post-quantum
+  bundle signing via `lexpkg keygen`, `lexpkg sign`, and
+  `lexpkg install --pubkey <pub> --require-signed` using `crypto_hybrid`
+  (`hybrid-pqc` = `Ed25519 + ML-DSA-87` default; `cnsa2-strict` =
+  `ML-DSA-87 + SHA-384` optional; context `lexpkg.bundle.v1`). Signatures bind
+  the canonical manifest and all regular-file chunk hashes; legacy `0x01`
+  Ed25519-only signatures are unconditionally rejected. Unsigned installs remain
+  supported when neither `--pubkey` nor `--require-signed` is passed.
 
 ## More documentation
 

@@ -272,7 +272,7 @@ GATE64_LAUNCHER_C = r"""
 #include <unistd.h>
 
 #ifndef SYS_LEXELL_SET_SERVICE_CTX
-#define SYS_LEXELL_SET_SERVICE_CTX 474
+#define SYS_LEXELL_SET_SERVICE_CTX 1474
 #endif
 #define SVC_CTX_EXT_MAGIC 0x53564358ffffffffULL
 #define SVC_ISO_PROC   1
@@ -608,7 +608,7 @@ GATE65A_LAUNCHER_C = r"""
 #include <unistd.h>
 
 #ifndef SYS_LEXELL_SET_SERVICE_CTX
-#define SYS_LEXELL_SET_SERVICE_CTX 474
+#define SYS_LEXELL_SET_SERVICE_CTX 1474
 #endif
 #define SVC_CTX_EXT_MAGIC 0x53564358ffffffffULL
 #define SVC_ISO_PROC   1
@@ -1087,7 +1087,7 @@ GATE65B_LAUNCHER_C = r"""
 #include <unistd.h>
 
 #ifndef SYS_LEXELL_SET_SERVICE_CTX
-#define SYS_LEXELL_SET_SERVICE_CTX 474
+#define SYS_LEXELL_SET_SERVICE_CTX 1474
 #endif
 #define SVC_CTX_EXT_MAGIC 0x53564358ffffffffULL
 #define SVC_ISO_PROC   1
@@ -1326,7 +1326,7 @@ GATE65_LAUNCHER_C = r"""
 #include <unistd.h>
 
 #ifndef SYS_LEXELL_SET_SERVICE_CTX
-#define SYS_LEXELL_SET_SERVICE_CTX 474
+#define SYS_LEXELL_SET_SERVICE_CTX 1474
 #endif
 #define SVC_CTX_EXT_MAGIC 0x53564358ffffffffULL
 #define SVC_ISO_PROC   1
@@ -1691,7 +1691,7 @@ GATE66_LAUNCHER_C = r"""
 #include <unistd.h>
 
 #ifndef SYS_LEXELL_SET_SERVICE_CTX
-#define SYS_LEXELL_SET_SERVICE_CTX 474
+#define SYS_LEXELL_SET_SERVICE_CTX 1474
 #endif
 #define SVC_CTX_EXT_MAGIC 0x53564358ffffffffULL
 #define SVC_ISO_PROC   1
@@ -2146,7 +2146,7 @@ GATE67_LAUNCHER_C = r"""
 #include <unistd.h>
 
 #ifndef SYS_LEXELL_SET_SERVICE_CTX
-#define SYS_LEXELL_SET_SERVICE_CTX 474
+#define SYS_LEXELL_SET_SERVICE_CTX 1474
 #endif
 #define SVC_CTX_EXT_MAGIC 0x53564358ffffffffULL
 #define SVC_ISO_PROC   1

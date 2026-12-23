@@ -84,29 +84,29 @@
 #define __NR_gettid 186
 #endif
 
-/* Lexell-native syscalls (450..478) */
-#define SYS_LEXELL_SETUP_RINGS      450
-#define SYS_LEXELL_PARK             451
-#define SYS_LEXELL_SET_ENCLAVE      452
-#define SYS_LEXELL_KEXEC_CORE       456
-#define SYS_LEXELL_KICK             457
-#define SYS_LEXELL_TEST_SOFT_TRAP   459
-#define SYS_LEXELL_VFIO_CLAIM       460
-#define SYS_LEXELL_VFIO_BIND_IRQ    461
-#define SYS_LEXELL_VFIO_RELEASE     462
-#define SYS_LEXELL_VFIO_POLL_FAULTS 463
-#define SYS_LEXELL_FS_MOUNT         465
-#define SYS_LEXELL_FS_POLL          466
-#define SYS_LEXELL_BLK_BATCH        467
-#define SYS_LEXELL_DROP_CAPS        468
-#define SYS_LEXELL_VM_CREATE        469
-#define SYS_LEXELL_VM_MAP_MEM       470
-#define SYS_LEXELL_VM_RUN           471
-#define SYS_LEXELL_VM_DESTROY       472
-#define SYS_LEXELL_SET_VIP_TABLE    473
-#define SYS_LEXELL_SET_SERVICE_CTX  474
-#define SYS_LEXELL_NETDEV_ATTACH    475
-#define SYS_LEXELL_TTY_INJECT       478
+/* Lexell-native syscalls (1450..1481) */
+#define SYS_LEXELL_SETUP_RINGS      1450
+#define SYS_LEXELL_PARK             1451
+#define SYS_LEXELL_SET_ENCLAVE      1452
+#define SYS_LEXELL_KEXEC_CORE       1456
+#define SYS_LEXELL_KICK             1457
+#define SYS_LEXELL_TEST_SOFT_TRAP   1459
+#define SYS_LEXELL_VFIO_CLAIM       1460
+#define SYS_LEXELL_VFIO_BIND_IRQ    1461
+#define SYS_LEXELL_VFIO_RELEASE     1462
+#define SYS_LEXELL_VFIO_POLL_FAULTS 1463
+#define SYS_LEXELL_FS_MOUNT         1465
+#define SYS_LEXELL_FS_POLL          1466
+#define SYS_LEXELL_BLK_BATCH        1467
+#define SYS_LEXELL_DROP_CAPS        1468
+#define SYS_LEXELL_VM_CREATE        1469
+#define SYS_LEXELL_VM_MAP_MEM       1470
+#define SYS_LEXELL_VM_RUN           1471
+#define SYS_LEXELL_VM_DESTROY       1472
+#define SYS_LEXELL_SET_VIP_TABLE    1473
+#define SYS_LEXELL_SET_SERVICE_CTX  1474
+#define SYS_LEXELL_NETDEV_ATTACH    1475
+#define SYS_LEXELL_TTY_INJECT       1478
 
 #define CAP_SYS_HOTSWAP (1ULL << 0)
 #define CAP_HW_VFIO     (1ULL << 1)
@@ -609,12 +609,12 @@ static void run_phase1(void) {
 }
 
 /* ============================================================================
- * Phase 2: Adversarial Lexell-Native Syscalls (450..478) & Privilege Hardening
+ * Phase 2: Adversarial Lexell-Native Syscalls (1450..1481) & Privilege Hardening
  * ============================================================================ */
 static void run_phase2(void) {
-    printf("[syscall_fuzzer] Phase 2: Adversarial Lexell-Native Syscalls (450..478) & Privilege Hardening...\n");
+    printf("[syscall_fuzzer] Phase 2: Adversarial Lexell-Native Syscalls (1450..1481) & Privilege Hardening...\n");
 
-    /* 2a. SYS_LEXELL_SET_ENCLAVE (452) with invalid qosClass */
+    /* 2a. SYS_LEXELL_SET_ENCLAVE (1452) with invalid qosClass */
     int64_t r;
     r = sc3(SYS_LEXELL_SET_ENCLAVE, 0, 10, 0);
     assert_kernel_never_ok("SET_ENCLAVE(qos=0)", 0, r);
@@ -623,7 +623,7 @@ static void run_phase2(void) {
     r = sc3(SYS_LEXELL_SET_ENCLAVE, 0xffffffffffffffffULL, 0, 0);
     assert_kernel_never_ok("SET_ENCLAVE(qos=-1)", 0xffffffffffffffffULL, r);
 
-    /* 2b. SYS_LEXELL_FS_MOUNT (465) with protected paths + real 7-page MAP_SHARED SHM */
+    /* 2b. SYS_LEXELL_FS_MOUNT (1465) with protected paths + real 7-page MAP_SHARED SHM */
     const size_t shm_len = 7 * 4096;
     uint8_t *valid_shm = (uint8_t *)mmap(NULL, shm_len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     if (valid_shm != MAP_FAILED) {
@@ -669,7 +669,7 @@ static void run_phase2(void) {
         assert_kernel_never_ok("FS_MOUNT(bad_path)", p, r);
     }
 
-    /* 2d. SYS_LEXELL_FS_POLL (466) with invalid handles */
+    /* 2d. SYS_LEXELL_FS_POLL (1466) with invalid handles */
     const uint64_t bad_handles[] = { 0ULL, (uint64_t)-1, 1ULL, 2ULL, 8ULL, 99ULL, 0x10001ULL, 0xffff0001ULL };
     for (size_t i = 0; i < sizeof(bad_handles) / sizeof(bad_handles[0]); i++) {
         for (uint64_t mode = 0; mode <= 3; mode++) {
@@ -741,7 +741,9 @@ static void run_phase2(void) {
 
     /* 2g. Unknown / unimplemented syscall numbers MUST return -ENOSYS (-38) */
     const uint64_t unimpl[] = {
-        453ULL, 454ULL, 455ULL, 458ULL, 464ULL, 476ULL, 477ULL, 479ULL,
+        450ULL, 451ULL, 452ULL, 453ULL, 454ULL, 455ULL, 458ULL, 462ULL, 464ULL, 465ULL, 468ULL,
+        476ULL, 477ULL, 479ULL,
+        1453ULL, 1454ULL, 1455ULL, 1458ULL, 1464ULL, 1476ULL, 1477ULL, 1479ULL,
         999ULL, 0xffffffffULL, 0xffffffffffffffffULL
     };
     for (size_t i = 0; i < sizeof(unimpl) / sizeof(unimpl[0]); i++) {

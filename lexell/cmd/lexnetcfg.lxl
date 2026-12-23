@@ -1,0 +1,873 @@
+// lexnetcfg: Pure-Lexell Ring-3 DHCPv4 client, static IPv4 configurator,
+// /etc/resolv.conf writer, and RFC 4330 SNTP wall-clock synchronizer.
+//
+// Usage:
+//   lexnetcfg dhcp [--timeout-ms 5000] [--resolv PATH] [--sntp HOST[:PORT]] [--no-sntp] [--once] [--iface NAME]
+//   lexnetcfg static --ip <a.b.c.d/prefix> [--gw <gw>] [--dns <dns>] [--resolv PATH] [--sntp HOST[:PORT]] [--iface NAME]
+//   lexnetcfg sntp --server <host[:port]> [--timeout-ms 3000] [--interval-sec N] [--once]
+//   lexnetcfg --help
+
+import "io"
+import "os"
+import "strings"
+import "time"
+
+extern "c" fn cSocket(domain: i32, ty: i32, proto: i32): i32 as "socket"
+extern "c" fn cBind(fd: i32, sa: &[]byte, n: i32): i32 as "bind"
+extern "c" fn cSetsockopt(fd: i32, level: i32, name: i32, v: &[]byte, n: i32): i32 as "setsockopt"
+extern "c" fn cSendto(fd: i32, b: &[]byte, n: int, flags: i32, sa: &[]byte, salen: i32): int as "sendto"
+extern "c" fn cRecvfrom(fd: i32, b: mut &[]byte, n: int, flags: i32, sa: mut &[]byte, salen: mut &[]byte): int as "recvfrom"
+extern "c" fn cIoctl(fd: i32, req: int, arg: mut &[]byte): i32 as "ioctl"
+extern "c" fn cPoll(fds: mut &[]byte, nfds: int, timeoutMs: int): int as "poll"
+extern "c" fn cClose(fd: i32): i32 as "close"
+extern "c" fn cErrno(): int as "lxl_errno"
+extern "c" fn cSyscallPtr(n: int, a1: int, a2: &[]byte, a3: int, a4: int, a5: int): int as "syscall"
+extern "c" fn pathOp(op: int, a: &str, b: &str, mode: int): int as "lxllib_path_op"
+
+const AF_INET: i32        = 2
+const SOCK_DGRAM: i32     = 2
+const SOL_SOCKET: i32     = 1
+const SO_REUSEADDR: i32   = 2
+const SO_BROADCAST: i32   = 6
+const SO_REUSEPORT: i32   = 15
+const MSG_DONTWAIT: i32   = 0x40
+const POLLIN: i32         = 1
+const EAGAIN: int         = 11
+const EINTR: int          = 4
+
+const SIOCADDRT: int      = 0x890b
+const SIOCGIFADDR: int    = 0x8915
+const SIOCSIFADDR: int    = 0x8916
+const SIOCSIFNETMASK: int = 0x891c
+const SIOCGIFHWADDR: int  = 0x8927
+
+const SYS_CLOCK_SETTIME: int = 227
+const CLOCK_REALTIME: int    = 0
+
+const DHCP_CLIENT_PORT: int = 68
+const DHCP_SERVER_PORT: int = 67
+const DHCP_DISCOVER: int    = 1
+const DHCP_OFFER: int       = 2
+const DHCP_REQUEST: int     = 3
+const DHCP_ACK: int         = 5
+const DHCP_NAK: int         = 6
+
+const NTP_UNIX_EPOCH_DELTA: int = 2208988800
+const DEFAULT_RESOLV_PATH: str  = "/etc/resolv.conf"
+const DEFAULT_IFACE: str        = "eth0"
+
+// ---- integer / byte helpers
+
+fn u16BE(b: &[]byte, off: int): int {
+    return (int(b[off]) << 8) | int(b[off + 1])
+}
+
+fn u32BE(b: &[]byte, off: int): int {
+    return (int(b[off]) << 24) |
+           (int(b[off + 1]) << 16) |
+           (int(b[off + 2]) << 8) |
+           int(b[off + 3])
+}
+
+fn putU16BE(b: mut &[]byte, off: int, v: int) {
+    b[off]     = byte((v >> 8) & 0xff)
+    b[off + 1] = byte(v & 0xff)
+}
+
+fn putU32BE(b: mut &[]byte, off: int, v: int) {
+    b[off]     = byte((v >> 24) & 0xff)
+    b[off + 1] = byte((v >> 16) & 0xff)
+    b[off + 2] = byte((v >> 8) & 0xff)
+    b[off + 3] = byte(v & 0xff)
+}
+
+fn putU16LE(b: mut &[]byte, off: int, v: int) {
+    b[off]     = byte(v & 0xff)
+    b[off + 1] = byte((v >> 8) & 0xff)
+}
+
+fn putI32LE(b: mut &[]byte, off: int, v: int) {
+    b[off]     = byte(v & 0xff)
+    b[off + 1] = byte((v >> 8) & 0xff)
+    b[off + 2] = byte((v >> 16) & 0xff)
+    b[off + 3] = byte((v >> 24) & 0xff)
+}
+
+fn putU64LE(b: mut &[]byte, off: int, v: int) {
+    for i in 0..8 {
+        b[off + i] = byte((v >> (i * 8)) & 0xff)
+    }
+}
+
+fn parseUint(s: &str): int {
+    if len(s) == 0 { return -1 }
+    var v = 0
+    for i in 0..len(s) {
+        let ch = int(s[i])
+        if ch < 48 || ch > 57 { return -1 }
+        if v > 1000000000000 { return -1 }
+        v = v * 10 + (ch - 48)
+    }
+    return v
+}
+
+fn parseIpv4(s: &str): int {
+    let t = strings.trim(s)
+    if len(t) == 0 { return -1 }
+    var parts: []str = []
+    var start = 0
+    for i in 0..len(t) {
+        if t[i] == byte(46) { // '.'
+            append(mut &parts, t[start..i].clone())
+            start = i + 1
+        }
+    }
+    append(mut &parts, t[start..len(t)].clone())
+    if len(parts) != 4 { return -1 }
+    var out = 0
+    for i in 0..4 {
+        let oct = parseUint(&parts[i])
+        if oct < 0 || oct > 255 { return -1 }
+        out = (out << 8) | oct
+    }
+    return out
+}
+
+fn formatIpv4(ip: int): str {
+    let a = (ip >> 24) & 0xff
+    let b = (ip >> 16) & 0xff
+    let c = (ip >> 8) & 0xff
+    let d = ip & 0xff
+    return a.toStr() + "." + b.toStr() + "." + c.toStr() + "." + d.toStr()
+}
+
+fn prefixToMask(prefix: int): int {
+    if prefix <= 0 { return 0 }
+    if prefix >= 32 { return 0xffff_ffff }
+    return (0xffff_ffff << (32 - prefix)) & 0xffff_ffff
+}
+
+fn parseCidr(s: &str, ipOut: mut &int, maskOut: mut &int): bool {
+    let t = strings.trim(s)
+    let slash = strings.indexOf(&t, "/", 0)
+    if slash < 0 {
+        let ip = parseIpv4(&t)
+        if ip < 0 { return false }
+        ipOut = ip
+        maskOut = 0xffff_ff00
+        return true
+    }
+    let ipPart = t[0..slash].clone()
+    let pfPart = t[slash + 1..len(t)].clone()
+    let ip = parseIpv4(&ipPart)
+    let pf = parseUint(&pfPart)
+    if ip < 0 || pf < 0 || pf > 32 { return false }
+    ipOut = ip
+    maskOut = prefixToMask(pf)
+    return true
+}
+
+fn parseHostPort(s: &str, defaultPort: int, ipOut: mut &int, portOut: mut &int): bool {
+    let t = strings.trim(s)
+    let colon = strings.indexOf(&t, ":", 0)
+    if colon < 0 {
+        let ip = parseIpv4(&t)
+        if ip < 0 { return false }
+        ipOut = ip
+        portOut = defaultPort
+        return true
+    }
+    let hostPart = t[0..colon].clone()
+    let portPart = t[colon + 1..len(t)].clone()
+    let ip = parseIpv4(&hostPart)
+    let port = parseUint(&portPart)
+    if ip < 0 || port <= 0 || port > 65535 { return false }
+    ipOut = ip
+    portOut = port
+    return true
+}
+
+fn parseDnsList(s: &str): []int {
+    var out: []int = []
+    if len(s) == 0 { return out }
+    var start = 0
+    for i in 0..len(s) {
+        if s[i] == byte(44) { // ','
+            let item = s[start..i].clone()
+            let ip = parseIpv4(&item)
+            if ip > 0 { append(mut &out, ip) }
+            start = i + 1
+        }
+    }
+    let tail = s[start..len(s)].clone()
+    let ip = parseIpv4(&tail)
+    if ip > 0 { append(mut &out, ip) }
+    return out
+}
+
+fn formatDnsList(list: &[]int): str {
+    if len(list) == 0 { return "none" }
+    var s = ""
+    for i in 0..len(list) {
+        if i > 0 { s += "," }
+        s += formatIpv4(list[i])
+    }
+    return s
+}
+
+fn makeSockaddrIn(ip: int, port: int): []byte {
+    var sa: []byte = array(16, byte(0))
+    putU16LE(mut &sa, 0, int(AF_INET))
+    putU16BE(mut &sa, 2, port)
+    putU32BE(mut &sa, 4, ip)
+    return sa
+}
+
+fn makeIfreq(iface: &str): []byte {
+    var ifr: []byte = array(40, byte(0))
+    let n = if len(iface) < 15 { len(iface) } else { 15 }
+    for i in 0..n {
+        ifr[i] = iface[i]
+    }
+    return ifr
+}
+
+fn setSockOptInt(fd: i32, opt: i32, val: int) {
+    var buf: []byte = array(4, byte(0))
+    putI32LE(mut &buf, 0, val)
+    let _rc = cSetsockopt(fd, SOL_SOCKET, opt, &buf, 4)
+}
+
+fn writeFileAtomic(path: &str, data: &str): bool {
+    let tmpPath = path.clone() + ".tmp"
+    match io.write(&tmpPath, data) {
+        Ok(_) {
+            if pathOp(3, &tmpPath, path, 0) == 0 {
+                return true
+            }
+            let _ul = pathOp(2, &tmpPath, "", 0)
+        }
+        Err(_) {}
+    }
+    match io.write(path, data) {
+        Ok(_) { return true }
+        Err(_) { return false }
+    }
+}
+
+fn writeResolvConf(path: &str, dnsList: &[]int): bool {
+    if len(dnsList) == 0 { return true }
+    var content = "# Generated by lexnetcfg\n"
+    for i in 0..len(dnsList) {
+        content += "nameserver " + formatIpv4(dnsList[i]) + "\n"
+    }
+    return writeFileAtomic(path, &content)
+}
+
+fn applyIfaceConfig(iface: &str, ip: int, mask: int, gw: int): str {
+    let fd = cSocket(AF_INET, SOCK_DGRAM, 0)
+    if fd < 0 {
+        return "socket failed errno=" + cErrno().toStr()
+    }
+    // SIOCSIFADDR
+    var ifrAddr = makeIfreq(iface)
+    putU16LE(mut &ifrAddr, 16, int(AF_INET))
+    putU32BE(mut &ifrAddr, 20, ip)
+    if cIoctl(fd, SIOCSIFADDR, mut &ifrAddr) < 0 {
+        let e = cErrno()
+        let _c = cClose(fd)
+        return "SIOCSIFADDR failed errno=" + e.toStr()
+    }
+    // SIOCSIFNETMASK
+    if mask != 0 {
+        var ifrMask = makeIfreq(iface)
+        putU16LE(mut &ifrMask, 16, int(AF_INET))
+        putU32BE(mut &ifrMask, 20, mask)
+        if cIoctl(fd, SIOCSIFNETMASK, mut &ifrMask) < 0 {
+            let e = cErrno()
+            let _c = cClose(fd)
+            return "SIOCSIFNETMASK failed errno=" + e.toStr()
+        }
+    }
+    // SIOCADDRT (LexKernel reads gateway IPv4 BE at offset 28 of struct rtentry)
+    if gw != 0 {
+        var rt: []byte = array(40, byte(0))
+        putU16LE(mut &rt, 8, int(AF_INET))
+        putU16LE(mut &rt, 24, int(AF_INET))
+        putU32BE(mut &rt, 28, gw)
+        let _rt = cIoctl(fd, SIOCADDRT, mut &rt)
+    }
+    let _c = cClose(fd)
+    return ""
+}
+
+fn readIfaceMac(fd: i32, iface: &str, macOut: mut &[]byte): bool {
+    var ifr = makeIfreq(iface)
+    if cIoctl(fd, SIOCGIFHWADDR, mut &ifr) < 0 {
+        return false
+    }
+    for i in 0..6 {
+        macOut[i] = ifr[18 + i]
+    }
+    return true
+}
+
+fn pollRead(fd: i32, waitMs: int): bool {
+    var pfd: []byte = array(8, byte(0))
+    putI32LE(mut &pfd, 0, int(fd))
+    putU16LE(mut &pfd, 4, int(POLLIN))
+    let rc = cPoll(mut &pfd, 1, waitMs)
+    if rc > 0 {
+        return (int(pfd[6]) & int(POLLIN)) != 0
+    }
+    return false
+}
+
+fn nowMs(): int {
+    return time.monotonicNs() / 1000000
+}
+
+// ---- DHCPv4 (RFC 2131)
+
+type DhcpResult = record {
+    ok: bool
+    msgType: int
+    ip: int
+    mask: int
+    gw: int
+    serverId: int
+    ntpIp: int
+    leaseSec: int
+    dns: []int
+    errMsg: str
+}
+
+fn emptyDhcpResult(): DhcpResult {
+    return DhcpResult{
+        ok: false, msgType: 0, ip: 0, mask: 0, gw: 0,
+        serverId: 0, ntpIp: 0, leaseSec: 0, dns: [], errMsg: ""
+    }
+}
+
+fn buildDhcpPacket(msgType: int, xid: int, mac: &[]byte, reqIp: int, serverId: int): []byte {
+    var pkt: []byte = array(300, byte(0))
+    pkt[0] = byte(1) // BOOTREQUEST
+    pkt[1] = byte(1) // HTYPE Ethernet
+    pkt[2] = byte(6) // HLEN MAC
+    pkt[3] = byte(0) // HOPS
+    putU32BE(mut &pkt, 4, xid)
+    putU16BE(mut &pkt, 8, 0)       // secs
+    putU16BE(mut &pkt, 10, 0x8000) // Broadcast flag
+    for i in 0..6 {
+        pkt[28 + i] = mac[i]
+    }
+    // DHCP magic cookie: 99.130.83.99
+    pkt[236] = byte(0x63)
+    pkt[237] = byte(0x82)
+    pkt[238] = byte(0x53)
+    pkt[239] = byte(0x63)
+
+    var off = 240
+    // Option 53: DHCP Message Type
+    pkt[off] = byte(53); pkt[off + 1] = byte(1); pkt[off + 2] = byte(msgType); off += 3
+    // Option 61: Client Identifier (type 1 + MAC)
+    pkt[off] = byte(61); pkt[off + 1] = byte(7); pkt[off + 2] = byte(1)
+    for i in 0..6 { pkt[off + 3 + i] = mac[i] }
+    off += 9
+    if msgType == DHCP_REQUEST {
+        // Option 50: Requested IP Address
+        pkt[off] = byte(50); pkt[off + 1] = byte(4)
+        putU32BE(mut &pkt, off + 2, reqIp)
+        off += 6
+        // Option 54: Server Identifier
+        if serverId != 0 {
+            pkt[off] = byte(54); pkt[off + 1] = byte(4)
+            putU32BE(mut &pkt, off + 2, serverId)
+            off += 6
+        }
+    }
+    // Option 55: Parameter Request List [1=mask, 3=router, 6=DNS, 42=NTP, 51=lease]
+    pkt[off] = byte(55); pkt[off + 1] = byte(5)
+    pkt[off + 2] = byte(1)
+    pkt[off + 3] = byte(3)
+    pkt[off + 4] = byte(6)
+    pkt[off + 5] = byte(42)
+    pkt[off + 6] = byte(51)
+    off += 7
+    // Option 255: End
+    pkt[off] = byte(255)
+    return pkt
+}
+
+fn parseDhcpReply(buf: &[]byte, n: int, wantXid: int, mac: &[]byte, senderIp: int): DhcpResult {
+    var r = emptyDhcpResult()
+    if n < 244 { return r }
+    if buf[0] != byte(2) { return r } // BOOTREPLY
+    if u32BE(buf, 4) != wantXid { return r }
+    for i in 0..6 {
+        if buf[28 + i] != mac[i] { return r }
+    }
+    if buf[236] != byte(0x63) || buf[237] != byte(0x82) || buf[238] != byte(0x53) || buf[239] != byte(0x63) {
+        return r
+    }
+    r.ip = u32BE(buf, 16) // yiaddr
+    r.serverId = senderIp
+    var off = 240
+    while off < n {
+        let code = int(buf[off])
+        if code == 0 {
+            off += 1
+            continue
+        }
+        if code == 255 {
+            break
+        }
+        if off + 1 >= n {
+            break
+        }
+        let olen = int(buf[off + 1])
+        if off + 2 + olen > n {
+            break
+        }
+        let valOff = off + 2
+        if code == 1 && olen >= 4 {
+            r.mask = u32BE(buf, valOff)
+        } else if code == 3 && olen >= 4 {
+            r.gw = u32BE(buf, valOff)
+        } else if code == 6 && olen >= 4 {
+            var dOff = 0
+            while dOff + 4 <= olen && len(r.dns) < 4 {
+                append(mut &r.dns, u32BE(buf, valOff + dOff))
+                dOff += 4
+            }
+        } else if code == 42 && olen >= 4 {
+            r.ntpIp = u32BE(buf, valOff)
+        } else if code == 51 && olen >= 4 {
+            r.leaseSec = u32BE(buf, valOff)
+        } else if code == 53 && olen >= 1 {
+            r.msgType = int(buf[valOff])
+        } else if code == 54 && olen >= 4 {
+            r.serverId = u32BE(buf, valOff)
+        }
+        off = valOff + olen
+    }
+    if r.msgType == DHCP_NAK || (r.msgType > 0 && r.ip != 0) {
+        r.ok = true
+    }
+    return r
+}
+
+fn recvDhcpMatch(fd: i32, wantXid: int, mac: &[]byte, wantType: int, deadlineMs: int): DhcpResult {
+    var rx: []byte = array(1500, byte(0))
+    var fromSa: []byte = array(16, byte(0))
+    var fromLen: []byte = array(4, byte(0))
+    while true {
+        putI32LE(mut &fromLen, 0, 16)
+        let n = cRecvfrom(fd, mut &rx, len(rx), MSG_DONTWAIT, mut &fromSa, mut &fromLen)
+        if n > 0 {
+            let senderIp = u32BE(&fromSa, 4)
+            let parsed = parseDhcpReply(&rx, n, wantXid, mac, senderIp)
+            if parsed.msgType == DHCP_NAK && parsed.ok {
+                return parsed
+            }
+            if parsed.ok && parsed.msgType == wantType {
+                return parsed
+            }
+            continue
+        }
+        let rem = deadlineMs - nowMs()
+        if rem <= 0 {
+            return emptyDhcpResult()
+        }
+        let waitMs = if rem > 50 { 50 } else { rem }
+        let _p = pollRead(fd, waitMs)
+    }
+    return emptyDhcpResult()
+}
+
+fn runDhcpHandshake(iface: &str, timeoutMs: int): DhcpResult {
+    var res = emptyDhcpResult()
+    let fd = cSocket(AF_INET, SOCK_DGRAM, 0)
+    if fd < 0 {
+        res.errMsg = "socket failed errno=" + cErrno().toStr()
+        return res
+    }
+    setSockOptInt(fd, SO_BROADCAST, 1)
+    setSockOptInt(fd, SO_REUSEADDR, 1)
+    setSockOptInt(fd, SO_REUSEPORT, 1)
+
+    var mac: []byte = array(6, byte(0))
+    if !readIfaceMac(fd, iface, mut &mac) {
+        let e = cErrno()
+        let _c = cClose(fd)
+        res.errMsg = "SIOCGIFHWADDR failed on " + iface.clone() + " errno=" + e.toStr()
+        return res
+    }
+
+    let bindSa = makeSockaddrIn(0, DHCP_CLIENT_PORT)
+    if cBind(fd, &bindSa, 16) < 0 {
+        let e = cErrno()
+        let _c = cClose(fd)
+        res.errMsg = "bind 0.0.0.0:68 failed errno=" + e.toStr()
+        return res
+    }
+
+    let bcastSa = makeSockaddrIn(0xffff_ffff, DHCP_SERVER_PORT)
+    var xid = (nowMs() ^ 0x5a3c_91e7 ^ (int(mac[4]) << 8) ^ int(mac[5])) & 0xffff_ffff
+    if xid == 0 { xid = 0x1234_5678 }
+
+    let totalDeadline = nowMs() + timeoutMs
+    var backoffMs = 400
+    while nowMs() < totalDeadline {
+        let disc = buildDhcpPacket(DHCP_DISCOVER, xid, &mac, 0, 0)
+        let sn = cSendto(fd, &disc, len(disc), 0, &bcastSa, 16)
+        if sn < 0 {
+            let e = cErrno()
+            let _c = cClose(fd)
+            res.errMsg = "DHCPDISCOVER sendto failed errno=" + e.toStr()
+            return res
+        }
+        var phaseDeadline = nowMs() + backoffMs
+        if phaseDeadline > totalDeadline { phaseDeadline = totalDeadline }
+        let offer = recvDhcpMatch(fd, xid, &mac, DHCP_OFFER, phaseDeadline)
+        if offer.ok && offer.msgType == DHCP_OFFER {
+            let req = buildDhcpPacket(DHCP_REQUEST, xid, &mac, offer.ip, offer.serverId)
+            let rn = cSendto(fd, &req, len(req), 0, &bcastSa, 16)
+            if rn < 0 {
+                let e = cErrno()
+                let _c = cClose(fd)
+                res.errMsg = "DHCPREQUEST sendto failed errno=" + e.toStr()
+                return res
+            }
+            var ackDeadline = nowMs() + backoffMs
+            if ackDeadline > totalDeadline { ackDeadline = totalDeadline }
+            let ack = recvDhcpMatch(fd, xid, &mac, DHCP_ACK, ackDeadline)
+            if ack.ok && ack.msgType == DHCP_ACK {
+                let _c = cClose(fd)
+                return ack
+            }
+        }
+        if backoffMs < 1600 { backoffMs = backoffMs * 2 }
+        xid = (xid + 1) & 0xffff_ffff
+    }
+    let _c = cClose(fd)
+    res.errMsg = "DHCPv4 timed out after " + timeoutMs.toStr() + "ms"
+    return res
+}
+
+// ---- SNTP (RFC 4330)
+
+fn runSntpOnce(serverIp: int, serverPort: int, timeoutMs: int, unixSecOut: mut &int): str {
+    let fd = cSocket(AF_INET, SOCK_DGRAM, 0)
+    if fd < 0 {
+        return "sntp socket failed errno=" + cErrno().toStr()
+    }
+    let dstSa = makeSockaddrIn(serverIp, serverPort)
+    var req: []byte = array(48, byte(0))
+    req[0] = byte(0x23) // LI=0, VN=4, Mode=3 (client)
+
+    let sn = cSendto(fd, &req, 48, 0, &dstSa, 16)
+    if sn < 0 {
+        let e = cErrno()
+        let _c = cClose(fd)
+        return "sntp sendto failed errno=" + e.toStr()
+    }
+
+    var rx: []byte = array(96, byte(0))
+    var fromSa: []byte = array(16, byte(0))
+    var fromLen: []byte = array(4, byte(0))
+    let deadline = nowMs() + timeoutMs
+    var got = -1
+    while true {
+        putI32LE(mut &fromLen, 0, 16)
+        let n = cRecvfrom(fd, mut &rx, len(rx), MSG_DONTWAIT, mut &fromSa, mut &fromLen)
+        if n >= 48 {
+            got = n
+            break
+        }
+        let rem = deadline - nowMs()
+        if rem <= 0 {
+            let _c = cClose(fd)
+            return "sntp timed out after " + timeoutMs.toStr() + "ms"
+        }
+        let waitMs = if rem > 50 { 50 } else { rem }
+        let _p = pollRead(fd, waitMs)
+    }
+    let _c = cClose(fd)
+    if got < 48 {
+        return "sntp short reply"
+    }
+    let mode = int(rx[0]) & 0x07
+    let stratum = int(rx[1])
+    if mode != 4 && mode != 5 {
+        return "sntp invalid reply mode=" + mode.toStr()
+    }
+    if stratum == 0 {
+        return "sntp kiss-o-death (stratum 0)"
+    }
+    let ntpSec = u32BE(&rx, 40)
+    let ntpFrac = u32BE(&rx, 44)
+    if ntpSec < NTP_UNIX_EPOCH_DELTA {
+        return "sntp pre-1970 timestamp"
+    }
+    let unixSec = ntpSec - NTP_UNIX_EPOCH_DELTA
+    let unixNsec = (ntpFrac * 1000000000) >> 32
+
+    var ts: []byte = array(16, byte(0))
+    putU64LE(mut &ts, 0, unixSec)
+    putU64LE(mut &ts, 8, unixNsec)
+    if cSyscallPtr(SYS_CLOCK_SETTIME, CLOCK_REALTIME, &ts, 0, 0, 0) < 0 {
+        return "clock_settime failed errno=" + cErrno().toStr()
+    }
+    unixSecOut = unixSec
+    return ""
+}
+
+// ---- CLI
+
+fn usageText(): str {
+    var s = "Usage:\n"
+    s += "  lexnetcfg dhcp [--timeout-ms 5000] [--resolv PATH] [--sntp HOST[:PORT]] [--no-sntp] [--once] [--iface NAME]\n"
+    s += "  lexnetcfg static --ip <a.b.c.d/prefix> [--gw <gw>] [--dns <dns>] [--resolv PATH] [--sntp HOST[:PORT]] [--iface NAME]\n"
+    s += "  lexnetcfg sntp --server <host[:port]> [--timeout-ms 3000] [--interval-sec N] [--once]\n"
+    s += "  lexnetcfg --help\n"
+    return s
+}
+
+fn cmdDhcp(args: &[]str): int {
+    var timeoutMs = 5000
+    var resolvPath = DEFAULT_RESOLV_PATH.clone()
+    var sntpArg = ""
+    var noSntp = false
+    var iface = DEFAULT_IFACE.clone()
+    var i = 1
+    while i < len(args) {
+        let a = &args[i]
+        if a == "--once" {
+            i += 1
+        } else if a == "--no-sntp" {
+            noSntp = true
+            i += 1
+        } else if a == "--timeout-ms" && i + 1 < len(args) {
+            let v = parseUint(&args[i + 1])
+            if v <= 0 { eprintln("lexnetcfg: invalid --timeout-ms"); return 2 }
+            timeoutMs = v
+            i += 2
+        } else if a == "--resolv" && i + 1 < len(args) {
+            resolvPath = args[i + 1].clone()
+            i += 2
+        } else if a == "--sntp" && i + 1 < len(args) {
+            sntpArg = args[i + 1].clone()
+            i += 2
+        } else if a == "--iface" && i + 1 < len(args) {
+            iface = args[i + 1].clone()
+            i += 2
+        } else {
+            eprintln("lexnetcfg dhcp: unknown or incomplete option: " + a.clone())
+            return 2
+        }
+    }
+
+    let lease = runDhcpHandshake(&iface, timeoutMs)
+    if !lease.ok {
+        eprintln("[lexnetcfg] dhcp failed: " + lease.errMsg)
+        return 1
+    }
+    let applyErr = applyIfaceConfig(&iface, lease.ip, lease.mask, lease.gw)
+    if len(applyErr) > 0 {
+        eprintln("[lexnetcfg] dhcp apply failed: " + applyErr)
+        return 1
+    }
+    if len(lease.dns) > 0 {
+        if !writeResolvConf(&resolvPath, &lease.dns) {
+            eprintln("[lexnetcfg] warn: failed to write " + resolvPath)
+        }
+    }
+    println("[lexnetcfg] dhcp ip=" + formatIpv4(lease.ip) +
+            " mask=" + formatIpv4(lease.mask) +
+            " gw=" + formatIpv4(lease.gw) +
+            " dns=" + formatDnsList(&lease.dns) +
+            " lease=" + lease.leaseSec.toStr() + "s")
+
+    if len(sntpArg) > 0 {
+        var sip = 0
+        var sport = 123
+        if !parseHostPort(&sntpArg, 123, mut &sip, mut &sport) {
+            eprintln("[lexnetcfg] invalid --sntp address: " + sntpArg)
+            return 2
+        }
+        var unixSec = 0
+        let serr = runSntpOnce(sip, sport, 3000, mut &unixSec)
+        if len(serr) > 0 {
+            eprintln("[lexnetcfg] sntp failed: " + serr)
+            return 1
+        }
+        println("[lexnetcfg] sntp server=" + formatIpv4(sip) + ":" + sport.toStr() +
+                " unix=" + unixSec.toStr() + " ok")
+    } else if !noSntp && lease.ntpIp != 0 {
+        var unixSec = 0
+        let serr = runSntpOnce(lease.ntpIp, 123, 1500, mut &unixSec)
+        if len(serr) > 0 {
+            eprintln("[lexnetcfg] warn: option-42 sntp failed: " + serr)
+        } else {
+            println("[lexnetcfg] sntp server=" + formatIpv4(lease.ntpIp) + ":123" +
+                    " unix=" + unixSec.toStr() + " ok")
+        }
+    }
+    return 0
+}
+
+fn cmdStatic(args: &[]str): int {
+    var ipArg = ""
+    var gwArg = ""
+    var dnsArg = ""
+    var resolvPath = DEFAULT_RESOLV_PATH.clone()
+    var sntpArg = ""
+    var iface = DEFAULT_IFACE.clone()
+    var i = 1
+    while i < len(args) {
+        let a = &args[i]
+        if a == "--ip" && i + 1 < len(args) {
+            ipArg = args[i + 1].clone(); i += 2
+        } else if a == "--gw" && i + 1 < len(args) {
+            gwArg = args[i + 1].clone(); i += 2
+        } else if a == "--dns" && i + 1 < len(args) {
+            dnsArg = args[i + 1].clone(); i += 2
+        } else if a == "--resolv" && i + 1 < len(args) {
+            resolvPath = args[i + 1].clone(); i += 2
+        } else if a == "--sntp" && i + 1 < len(args) {
+            sntpArg = args[i + 1].clone(); i += 2
+        } else if a == "--iface" && i + 1 < len(args) {
+            iface = args[i + 1].clone(); i += 2
+        } else {
+            eprintln("lexnetcfg static: unknown or incomplete option: " + a.clone())
+            return 2
+        }
+    }
+    if len(ipArg) == 0 {
+        eprintln("lexnetcfg static: --ip <a.b.c.d/prefix> is required")
+        return 2
+    }
+    var ip = 0
+    var mask = 0
+    if !parseCidr(&ipArg, mut &ip, mut &mask) {
+        eprintln("lexnetcfg static: invalid --ip: " + ipArg)
+        return 2
+    }
+    var gw = 0
+    if len(gwArg) > 0 {
+        gw = parseIpv4(&gwArg)
+        if gw < 0 {
+            eprintln("lexnetcfg static: invalid --gw: " + gwArg)
+            return 2
+        }
+    }
+    let dnsList = parseDnsList(&dnsArg)
+    let applyErr = applyIfaceConfig(&iface, ip, mask, gw)
+    if len(applyErr) > 0 {
+        eprintln("[lexnetcfg] static apply failed: " + applyErr)
+        return 1
+    }
+    if len(dnsList) > 0 {
+        if !writeResolvConf(&resolvPath, &dnsList) {
+            eprintln("[lexnetcfg] warn: failed to write " + resolvPath)
+        }
+    }
+    println("[lexnetcfg] static ip=" + formatIpv4(ip) +
+            " mask=" + formatIpv4(mask) +
+            " gw=" + formatIpv4(gw) +
+            " dns=" + formatDnsList(&dnsList))
+
+    if len(sntpArg) > 0 {
+        var sip = 0
+        var sport = 123
+        if !parseHostPort(&sntpArg, 123, mut &sip, mut &sport) {
+            eprintln("[lexnetcfg] invalid --sntp address: " + sntpArg)
+            return 2
+        }
+        var unixSec = 0
+        let serr = runSntpOnce(sip, sport, 3000, mut &unixSec)
+        if len(serr) > 0 {
+            eprintln("[lexnetcfg] sntp failed: " + serr)
+            return 1
+        }
+        println("[lexnetcfg] sntp server=" + formatIpv4(sip) + ":" + sport.toStr() +
+                " unix=" + unixSec.toStr() + " ok")
+    }
+    return 0
+}
+
+fn cmdSntp(args: &[]str): int {
+    var serverArg = ""
+    var timeoutMs = 3000
+    var intervalSec = 0
+    var runOnce = true
+    var i = 1
+    while i < len(args) {
+        let a = &args[i]
+        if a == "--once" {
+            runOnce = true; i += 1
+        } else if a == "--server" && i + 1 < len(args) {
+            serverArg = args[i + 1].clone(); i += 2
+        } else if a == "--timeout-ms" && i + 1 < len(args) {
+            let v = parseUint(&args[i + 1])
+            if v <= 0 { eprintln("lexnetcfg: invalid --timeout-ms"); return 2 }
+            timeoutMs = v; i += 2
+        } else if a == "--interval-sec" && i + 1 < len(args) {
+            let v = parseUint(&args[i + 1])
+            if v <= 0 { eprintln("lexnetcfg: invalid --interval-sec"); return 2 }
+            intervalSec = v; runOnce = false; i += 2
+        } else {
+            eprintln("lexnetcfg sntp: unknown or incomplete option: " + a.clone())
+            return 2
+        }
+    }
+    if len(serverArg) == 0 {
+        eprintln("lexnetcfg sntp: --server <host[:port]> is required")
+        return 2
+    }
+    var sip = 0
+    var sport = 123
+    if !parseHostPort(&serverArg, 123, mut &sip, mut &sport) {
+        eprintln("lexnetcfg sntp: invalid --server: " + serverArg)
+        return 2
+    }
+    while true {
+        var unixSec = 0
+        let serr = runSntpOnce(sip, sport, timeoutMs, mut &unixSec)
+        if len(serr) > 0 {
+            eprintln("[lexnetcfg] sntp failed: " + serr)
+            if runOnce { return 1 }
+        } else {
+            println("[lexnetcfg] sntp server=" + formatIpv4(sip) + ":" + sport.toStr() +
+                    " unix=" + unixSec.toStr() + " ok")
+            if runOnce { return 0 }
+        }
+        time.sleepMs(intervalSec * 1000)
+    }
+    return 0
+}
+
+fn main() {
+    let args = os.arguments()
+    if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
+        print(usageText())
+        return
+    }
+    let sub = &args[0]
+    var rc = 0
+    if sub == "dhcp" {
+        rc = cmdDhcp(&args)
+    } else if sub == "static" {
+        rc = cmdStatic(&args)
+    } else if sub == "sntp" {
+        rc = cmdSntp(&args)
+    } else {
+        eprintln("lexnetcfg: unknown command: " + sub.clone())
+        eprintln("Try 'lexnetcfg --help' for usage.")
+        rc = 2
+    }
+    if rc != 0 {
+        exit(rc)
+    }
+}

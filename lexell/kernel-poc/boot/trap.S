@@ -58,6 +58,7 @@
 .equ CL_LEXVM_VMEXITS,       624
 .equ CL_INPUT_IRQ_PENDING,   632
 .equ CL_LEXVM_PENDING_EXIT,  633
+.equ CL_ACTIVE_GS,           640
 
 /* SavedRegs / Tcb prefix offsets (must match kernel/tcb.lxl SavedRegs & Tcb) */
 .equ REG_RAX,          0
@@ -85,6 +86,7 @@
 .equ TCB_FPU_PTR,      192
 .equ TCB_PCID_VALID,   201
 .equ TCB_PCID,         202
+.equ TCB_GSBASE,       608
 
 .section .text
 
@@ -655,6 +657,16 @@ lxl_resume_tcb:
     mov qword ptr [rdi + CL_ACTIVE_FS], rax
     wrfsbase rax
 .Lsame_fs:
+
+    mov rax, qword ptr [rsi + TCB_GSBASE]
+    cmp rax, qword ptr [rdi + CL_ACTIVE_GS]
+    je .Lsame_gs
+    mov qword ptr [rdi + CL_ACTIVE_GS], rax
+    mov rdx, rax
+    shr rdx, 32
+    mov ecx, 0xc0000102                 /* MSR_KERNEL_GS_BASE */
+    wrmsr
+.Lsame_gs:
 
     /* Save live FPU/XMM/AVX XSAVE state into user rt_sigframe if a signal handler is being entered */
     mov r8, qword ptr [rdi + CL_SIG_FPU_HVA0]

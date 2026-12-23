@@ -18,11 +18,11 @@
 #ifndef SYS_getrandom
 #define SYS_getrandom 318
 #endif
-#define SYS_LEXELL_SET_ENCLAVE 452
-#define SYS_LEXELL_KEXEC_CORE  456
-#define SYS_LEXELL_VFIO_CLAIM  460
-#define SYS_LEXELL_FS_MOUNT    465
-#define SYS_LEXELL_DROP_CAPS   468
+#define SYS_LEXELL_SET_ENCLAVE 1452
+#define SYS_LEXELL_KEXEC_CORE  1456
+#define SYS_LEXELL_VFIO_CLAIM  1460
+#define SYS_LEXELL_FS_MOUNT    1465
+#define SYS_LEXELL_DROP_CAPS   1468
 
 #define CAP_SYS_HOTSWAP (1ULL << 0)
 #define CAP_HW_VFIO     (1ULL << 1)
@@ -134,7 +134,7 @@ int main(void) {
     }
     printf("[hardening_test @ core 0] TEST2_ENTROPY_PASS\n");
 
-    /* 3. Verify 64-bit Tcb.caps & SYS_LEXELL_DROP_CAPS (468) */
+    /* 3. Verify 64-bit Tcb.caps & SYS_LEXELL_DROP_CAPS (1468) */
     uint64_t initial_caps = raw_syscall1(SYS_LEXELL_DROP_CAPS, 0ULL);
     if (initial_caps != CAP_ALL) {
         fprintf(stderr, "FAIL: initial caps=0x%llx != CAP_ALL\n", (unsigned long long)initial_caps);

@@ -15,7 +15,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define SYS_LEXELL_SET_ENCLAVE 452
+#define SYS_LEXELL_SET_ENCLAVE 1452
 #define QOS_LATENCY_SLA        1
 #define QOS_BATCH_BG           3
 #define N_TX                   200

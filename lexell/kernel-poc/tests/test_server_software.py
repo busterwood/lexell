@@ -1190,7 +1190,7 @@ GATE58B_NET_VIP_C = r"""
 #include <sys/syscall.h>
 #include <unistd.h>
 
-#define SYS_LEXELL_SET_VIP_TABLE 473
+#define SYS_LEXELL_SET_VIP_TABLE 1473
 #define NUM_CONNS 165
 
 struct vip_entry {

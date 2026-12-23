@@ -1435,7 +1435,7 @@ def test_gate15_mainframe_frr_ffdc(tmpdir: Path, kbuild: Path) -> None:
     required_markers = [
         "[FFDC core 0 seq 0]",
         "[FFDC core 0 seq 1]",
-        "sys=459",
+        "sys=1459",
         "test frr",
         "lbrseq=0",
         "pairs=0",
@@ -1609,7 +1609,7 @@ def test_gate16_outbound_net_and_ext2_subdirs(tmpdir: Path, kbuild: Path) -> Non
 def test_gate17_wlm_and_channel_programs(tmpdir: Path, kbuild: Path) -> None:
     print("[Gate 17] Running Phase B Milestone B1 (WLM Tiered Scheduler + 8-Slot SSD Headroom)...")
 
-    # --- 17A: WLM Tiered Scheduler + SYS_LEXELL_SET_ENCLAVE (452) ---
+    # --- 17A: WLM Tiered Scheduler + SYS_LEXELL_SET_ENCLAVE (1452) ---
     g17a_dir = tmpdir / "gate17a_wlm"
     iso_root_a = g17a_dir / "iso_root"
     boot_dir_a = iso_root_a / "boot"
