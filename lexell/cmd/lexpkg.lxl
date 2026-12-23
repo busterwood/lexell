@@ -23,7 +23,9 @@
 // Installed packages are recorded in `<root>/installed.json`.
 //
 // Commands:
-//   lexpkg [--root DIR] [--bindir DIR] install <bundle-dir|manifest.json>
+//   lexpkg keygen [--crypto-profile hybrid-pqc|cnsa2-strict] --out PREFIX
+//   lexpkg sign [--crypto-profile hybrid-pqc|cnsa2-strict] --key KEYFILE <bundle-dir|manifest.json>
+//   lexpkg [--root DIR] [--bindir DIR] install [--pubkey PUBFILE] [--require-signed] [--crypto-profile hybrid-pqc|cnsa2-strict] <bundle-dir|manifest.json>
 //   lexpkg [--root DIR] [--bindir DIR] list
 //   lexpkg [--root DIR] [--bindir DIR] remove <name>
 //   lexpkg [--root DIR] [--bindir DIR] gc
@@ -39,6 +41,8 @@ import "os"
 import "strings"
 import "json"
 import "time"
+import "crypto_hash" as ch
+import "crypto_hybrid" as hyb
 import "../kernel-poc/user/lexcas" as cas
 
 extern "c" fn cLink(oldpath: &[byte], newpath: &[byte]): i32 as "link"
@@ -65,6 +69,8 @@ type BundleFile = record {
     path: str
     mode: Option[int]
     link: Option[str]
+    size: Option[int]
+    fhash: Option[str]
     chunks: Option[[]str]
 }
 
@@ -78,7 +84,7 @@ type BundleManifest = record {
 }
 
 fn usage() {
-    println("usage: lexpkg [--root DIR] [--bindir DIR] <install BUNDLE | list | remove NAME | gc>")
+    println("usage: lexpkg [--root DIR] [--bindir DIR] <keygen --out PREFIX | sign --key KEY BUNDLE | install [--pubkey PUB] [--require-signed] BUNDLE | list | remove NAME | gc>")
 }
 
 fn absPath(p: &str): str {
@@ -164,10 +170,19 @@ fn saveDb(root: &str, packages: &[]InstalledPkg): Result[Unit, str] {
     return Ok(Unit{})
 }
 
-// Build the canonical LexManifest from a bundle and its payloads, storing every
-// 64 KiB chunk in the CAS. Chunk lists in the input manifest are ignored and
-// recomputed so the stored manifest is always self-consistent.
-fn buildManifest(root: &str, baseDir: &str, raw: &BundleManifest, entry: &str, useSha384: bool): Result[str, str] {
+// Build the canonical LexManifest JSON from a bundle and its payloads.
+// When storeChunks is true, every 64 KiB chunk is also written into the CAS.
+fn buildCanonicalManifest(
+    root: &str,
+    baseDir: &str,
+    raw: &BundleManifest,
+    name: &str,
+    version: &str,
+    entry: &str,
+    useSha384: bool,
+    storeChunks: bool,
+    includePkgMeta: bool
+): Result[str, str] {
     var filesJs = ""
     var idx = 0
     for f in &raw.files {
@@ -191,9 +206,16 @@ fn buildManifest(root: &str, baseDir: &str, raw: &BundleManifest, entry: &str, u
             var ci = 0
             while off < sz || (sz == 0 && off == 0) {
                 let end = if off + CHUNK_SIZE < sz { off + CHUNK_SIZE } else { sz }
-                let ch = try cas.putChunkWithAlg(root, &data[off..end], useSha384)
+                var chunkHash = ""
+                if storeChunks {
+                    chunkHash = try cas.putChunkWithAlg(root, &data[off..end], useSha384)
+                } else if useSha384 {
+                    chunkHash = cas.sha384Hex(&data[off..end])
+                } else {
+                    chunkHash = cas.sha256Hex(&data[off..end])
+                }
                 if ci > 0 { chunksJs += "," }
-                chunksJs += "\"" + ch + "\""
+                chunksJs += "\"" + chunkHash + "\""
                 ci += 1
                 if sz == 0 { break }
                 off += CHUNK_SIZE
@@ -205,8 +227,182 @@ fn buildManifest(root: &str, baseDir: &str, raw: &BundleManifest, entry: &str, u
         }
         idx += 1
     }
+    let meta = if includePkgMeta {
+        ",\"name\":\"" + jsonEsc(name) + "\",\"version\":\"" + jsonEsc(version) + "\""
+    } else {
+        ""
+    }
     let alg = if useSha384 { ",\"hash_alg\":\"sha384\"" } else { "" }
-    return Ok("{\"v\":1" + alg + ",\"entry\":\"" + jsonEsc(entry) + "\",\"files\":[" + filesJs + "]}")
+    return Ok("{\"v\":1" + meta + alg + ",\"entry\":\"" + jsonEsc(entry) + "\",\"files\":[" + filesJs + "]}")
+}
+
+fn buildManifest(root: &str, baseDir: &str, raw: &BundleManifest, entry: &str, useSha384: bool): Result[str, str] {
+    return buildCanonicalManifest(root, baseDir, raw, "", "", entry, useSha384, true, false)
+}
+
+fn readKeyBytesFile(path: &str, label: &str): Result[[]byte, str] {
+    let rd = io.read(path)
+    if rd.isErr() { return Err("cannot read " + label + " " + path + ": " + rd.unwrapErr().toStr()) }
+    let txt = strings.trim(&rd.unwrap())
+    match hyb.decodeBase64OrHex(&txt) {
+        Ok(b) { return Ok(b) }
+        Err(e) { return Err("invalid " + label + " encoding in " + path + ": " + e) }
+    }
+}
+
+fn loadSigningKey(profile: hyb.CryptoProfile, keyPath: &str): Result[hyb.HybridSigningKey, str] {
+    let raw = try readKeyBytesFile(keyPath, "signing key")
+    if len(raw) != 1 + 64 && len(raw) != 1 + 32 {
+        return Err("signing key must be 1-byte suite + 32 or 64-byte seed")
+    }
+    let suite = raw[0]
+    if !profile.allowsSigSuite(suite) {
+        return Err("signing key suite " + hyb.suiteName(suite) + " disallowed by crypto_profile " + profile.toStr())
+    }
+    return hyb.hybridKeygenFromSeed(suite, &raw[1..len(raw)])
+}
+
+fn resolveBundlePaths(bundle: &str): Result[[]str, str] {
+    if !fs.isDir(bundle) && !fs.isFile(bundle) { return Err("bundle not found: " + bundle) }
+    var baseDir = bundle.clone()
+    var manPath = bundle + "/manifest.json"
+    if fs.isFile(bundle) {
+        if !strings.endsWith(bundle, ".json") {
+            return Err("bundle must be a directory with manifest.json or a manifest .json file: " + bundle)
+        }
+        manPath = bundle.clone()
+        baseDir = fs.dirName(bundle)
+    }
+    return Ok([baseDir, manPath])
+}
+
+fn verifySignedPayloads(baseDir: &str, raw: &BundleManifest, useSha384: bool): Result[Unit, str] {
+    for f in &raw.files {
+        if !safeRelPath(&f.path) { return Err("unsafe manifest path: " + f.path) }
+        let link = match &f.link { Some(s) { s.clone() } None { "" } }
+        if len(link) > 0 { continue }
+        var expChunks: []str = []
+        match &f.chunks {
+            Some(c) { expChunks = c.clone() }
+            None { return Err("signed manifest missing chunk hashes for: " + f.path) }
+        }
+        if len(expChunks) == 0 {
+            return Err("signed manifest missing chunk hashes for: " + f.path)
+        }
+        let rel = stripLeading(&f.path)
+        let src = baseDir + "/" + rel
+        let rd = io.read(&src)
+        if rd.isErr() { return Err("bundle missing payload: " + rel) }
+        let text = rd.unwrap()
+        let data = text.bytes()
+        let sz = len(data)
+        match &f.size {
+            Some(expSz) {
+                if expSz != sz {
+                    return Err("payload size mismatch for " + f.path)
+                }
+            }
+            None {}
+        }
+        match &f.fhash {
+            Some(expFh) {
+                if len(expFh) > 0 {
+                    let actualFh = if useSha384 { cas.sha384Hex(data) } else { cas.sha256Hex(data) }
+                    if actualFh != expFh {
+                        return Err("payload hash mismatch for " + f.path)
+                    }
+                }
+            }
+            None {}
+        }
+        var off = 0
+        var ci = 0
+        while off < sz || (sz == 0 && off == 0) {
+            if ci >= len(expChunks) {
+                return Err("payload chunk count mismatch for " + f.path)
+            }
+            let end = if off + CHUNK_SIZE < sz { off + CHUNK_SIZE } else { sz }
+            let actualCh = if useSha384 { cas.sha384Hex(&data[off..end]) } else { cas.sha256Hex(&data[off..end]) }
+            if actualCh != expChunks[ci] {
+                return Err("payload chunk hash mismatch for " + f.path)
+            }
+            ci += 1
+            if sz == 0 { break }
+            off += CHUNK_SIZE
+        }
+        if ci != len(expChunks) {
+            return Err("payload chunk count mismatch for " + f.path)
+        }
+    }
+    return Ok(Unit{})
+}
+
+fn cmdKeygen(profile: hyb.CryptoProfile, outPrefix: &str): Result[str, str] {
+    if len(outPrefix) == 0 { return Err("keygen requires --out PREFIX") }
+    let suite = profile.sigSuite()
+    let seed = try ch.randomBytes(64)
+    let key = try hyb.hybridKeygenFromSeed(suite, &seed)
+    var keyBlob: []byte = withCapacity(65)
+    append(mut &keyBlob, suite)
+    for b in &seed { append(mut &keyBlob, b) }
+    let keyPath = outPrefix + ".key"
+    let pubPath = outPrefix + ".pub"
+    let parentDir = fs.dirName(&keyPath)
+    if len(parentDir) > 0 && parentDir != "." {
+        let mk = fs.mkdirAll(&parentDir)
+        if mk.isErr() { return Err("cannot create directory " + parentDir + ": " + mk.unwrapErr().toStr()) }
+    }
+    let kw = fs.writeAtomic(&keyPath, &(hyb.encodeHex(&keyBlob) + "\n"))
+    if kw.isErr() { return Err("cannot write " + keyPath + ": " + kw.unwrapErr().toStr()) }
+    let cm = fs.chmod(&keyPath, 384) // 0600
+    if cm.isErr() { return Err("cannot chmod " + keyPath + " to 0600: " + cm.unwrapErr().toStr()) }
+    let pk = key.pkBytes()
+    let pw = fs.writeAtomic(&pubPath, &(hyb.encodeHex(&pk) + "\n"))
+    if pw.isErr() { return Err("cannot write " + pubPath + ": " + pw.unwrapErr().toStr()) }
+    return Ok("generated " + hyb.suiteName(suite) + " keypair: " + keyPath + " (0600), " + pubPath)
+}
+
+fn cmdSign(profile: hyb.CryptoProfile, keyPath: &str, bundle: &str): Result[str, str] {
+    if len(keyPath) == 0 { return Err("sign requires --key KEYFILE") }
+    let key = try loadSigningKey(profile, keyPath)
+    let paths = try resolveBundlePaths(bundle)
+    let baseDir = paths[0].clone()
+    let manPath = paths[1].clone()
+    let mrd = io.read(&manPath)
+    if mrd.isErr() { return Err("cannot read " + manPath + ": " + mrd.unwrapErr().toStr()) }
+    let mtxt = mrd.unwrap()
+    let raw = match json.decode[BundleManifest](&mtxt) {
+        Ok(m) { m }
+        Err(e) { return Err("manifest " + manPath + ": " + e.toStr()) }
+    }
+    if len(raw.files) == 0 { return Err("manifest has no files: " + manPath) }
+    let useSha384 = match &raw.hash_alg {
+        Some(a) {
+            if a == "sha384" { true }
+            else if a == "sha256" || len(a) == 0 { false }
+            else { return Err("unsupported hash_alg: " + a) }
+        }
+        None { false }
+    }
+    var name = match &raw.name { Some(s) { s.clone() } None { fs.baseName(&baseDir) } }
+    if strings.endsWith(&name, ".lpkg") && len(name) > 5 { name = name[0..len(name) - 5].toStr() }
+    if !safeName(&name) { return Err("invalid package name: " + name) }
+    let version = match &raw.version { Some(s) { if len(s) > 0 { s.clone() } else { "0.0.0" } } None { "0.0.0" } }
+    if !safeName(&version) { return Err("invalid package version: " + version) }
+    let entry = match &raw.entry {
+        Some(s) { if len(s) > 0 { s.clone() } else { raw.files[0].path.clone() } }
+        None { raw.files[0].path.clone() }
+    }
+    if !safeRelPath(&entry) { return Err("unsafe entry path: " + entry) }
+
+    let canonJson = try buildCanonicalManifest("", &baseDir, &raw, &name, &version, &entry, useSha384, false, true)
+    let mw = fs.writeAtomic(&manPath, &canonJson)
+    if mw.isErr() { return Err("cannot write canonical manifest " + manPath + ": " + mw.unwrapErr().toStr()) }
+    let sig = try key.sign(canonJson.bytes(), hyb.CTX_PACKAGE)
+    let sigPath = baseDir + "/manifest.sig"
+    let sw = fs.writeAtomic(&sigPath, &(hyb.encodeHex(&sig) + "\n"))
+    if sw.isErr() { return Err("cannot write signature " + sigPath + ": " + sw.unwrapErr().toStr()) }
+    return Ok("signed " + name + " " + version + " (" + hyb.suiteName(key.suiteByte()) + "): " + sigPath)
 }
 
 fn moveReplace(tmp: &str, dst: &str): Result[Unit, str] {
@@ -246,17 +442,20 @@ fn linkBin(bindir: &str, name: &str, entryFile: &str): Result[Unit, str] {
     return Ok(Unit{})
 }
 
-fn cmdInstall(root: &str, bindir: &str, bundle: &str): Result[str, str] {
-    if !fs.isDir(bundle) && !fs.isFile(bundle) { return Err("bundle not found: " + bundle) }
-    var baseDir = bundle.clone()
-    var manPath = bundle + "/manifest.json"
-    if fs.isFile(bundle) {
-        if !strings.endsWith(bundle, ".json") {
-            return Err("bundle must be a directory with manifest.json or a manifest .json file: " + bundle)
-        }
-        manPath = bundle.clone()
-        baseDir = fs.dirName(bundle)
+fn cmdInstall(
+    root: &str,
+    bindir: &str,
+    bundle: &str,
+    profile: hyb.CryptoProfile,
+    pubkeyPath: &str,
+    requireSigned: bool
+): Result[str, str] {
+    if requireSigned && len(pubkeyPath) == 0 {
+        return Err("--require-signed requires --pubkey PUBFILE")
     }
+    let paths = try resolveBundlePaths(bundle)
+    let baseDir = paths[0].clone()
+    let manPath = paths[1].clone()
     let mrd = io.read(&manPath)
     if mrd.isErr() { return Err("cannot read " + manPath + ": " + mrd.unwrapErr().toStr()) }
     let mtxt = mrd.unwrap()
@@ -272,6 +471,18 @@ fn cmdInstall(root: &str, bindir: &str, bundle: &str): Result[str, str] {
             else { return Err("unsupported hash_alg: " + a) }
         }
         None { false }
+    }
+    if len(pubkeyPath) > 0 || requireSigned {
+        let pubBytes = try readKeyBytesFile(pubkeyPath, "public key")
+        let sigPath = baseDir + "/manifest.sig"
+        if !fs.isFile(&sigPath) {
+            return Err("missing signature file: " + sigPath)
+        }
+        let sigBytes = try readKeyBytesFile(&sigPath, "signature")
+        if !hyb.hybridVerify(profile, &pubBytes, mtxt.bytes(), &sigBytes, hyb.CTX_PACKAGE) {
+            return Err("signature verification failed for " + manPath + " (profile=" + profile.toStr() + ")")
+        }
+        try verifySignedPayloads(&baseDir, &raw, useSha384)
     }
     var name = match &raw.name { Some(s) { s.clone() } None { fs.baseName(&baseDir) } }
     if strings.endsWith(&name, ".lpkg") && len(name) > 5 { name = name[0..len(name) - 5].toStr() }
@@ -420,6 +631,11 @@ fn main() {
     let argv = os.arguments()
     var root = os.envOr("LEXPKG_ROOT", DEFAULT_ROOT)
     var bindir = ""
+    var profileStr = "hybrid-pqc"
+    var outPrefix = ""
+    var keyPath = ""
+    var pubkeyPath = ""
+    var requireSigned = false
     var cmd = ""
     var arg = ""
     var i = 0
@@ -438,6 +654,37 @@ fn main() {
             i += 2
         } else if strings.startsWith(a, "--bindir=") {
             bindir = a[9..len(a)].toStr()
+            i += 1
+        } else if a == "--crypto-profile" {
+            if i + 1 >= len(argv) { eprintln("lexpkg: missing value for " + a); os.quit(2) }
+            profileStr = argv[i + 1].clone()
+            i += 2
+        } else if strings.startsWith(a, "--crypto-profile=") {
+            profileStr = a[17..len(a)].toStr()
+            i += 1
+        } else if a == "--out" {
+            if i + 1 >= len(argv) { eprintln("lexpkg: missing value for " + a); os.quit(2) }
+            outPrefix = argv[i + 1].clone()
+            i += 2
+        } else if strings.startsWith(a, "--out=") {
+            outPrefix = a[6..len(a)].toStr()
+            i += 1
+        } else if a == "--key" {
+            if i + 1 >= len(argv) { eprintln("lexpkg: missing value for " + a); os.quit(2) }
+            keyPath = argv[i + 1].clone()
+            i += 2
+        } else if strings.startsWith(a, "--key=") {
+            keyPath = a[6..len(a)].toStr()
+            i += 1
+        } else if a == "--pubkey" {
+            if i + 1 >= len(argv) { eprintln("lexpkg: missing value for " + a); os.quit(2) }
+            pubkeyPath = argv[i + 1].clone()
+            i += 2
+        } else if strings.startsWith(a, "--pubkey=") {
+            pubkeyPath = a[9..len(a)].toStr()
+            i += 1
+        } else if a == "--require-signed" {
+            requireSigned = true
             i += 1
         } else if a == "--help" || a == "-h" {
             usage()
@@ -461,13 +708,25 @@ fn main() {
         usage()
         os.quit(2)
     }
+    let profileRes = hyb.parseCryptoProfile(&profileStr)
+    if profileRes.isErr() {
+        eprintln("lexpkg: error: " + profileRes.unwrapErr())
+        os.quit(2)
+    }
+    let profile = profileRes.unwrap()
     root = absPath(&root)
     if len(bindir) == 0 { bindir = root + "/bin" } else { bindir = absPath(&bindir) }
 
     var res: Result[str, str] = Ok("")
-    if cmd == "install" {
+    if cmd == "keygen" {
+        if len(arg) > 0 { eprintln("lexpkg: keygen takes no positional arguments"); os.quit(2) }
+        res = cmdKeygen(profile, &outPrefix)
+    } else if cmd == "sign" {
+        if len(arg) == 0 { eprintln("lexpkg: sign needs a bundle path"); os.quit(2) }
+        res = cmdSign(profile, &keyPath, &arg)
+    } else if cmd == "install" {
         if len(arg) == 0 { eprintln("lexpkg: install needs a bundle path"); os.quit(2) }
-        res = cmdInstall(&root, &bindir, &arg)
+        res = cmdInstall(&root, &bindir, &arg, profile, &pubkeyPath, requireSigned)
     } else if cmd == "list" {
         if len(arg) > 0 { eprintln("lexpkg: list takes no arguments"); os.quit(2) }
         res = cmdList(&root)

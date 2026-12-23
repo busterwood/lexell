@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -237,7 +238,104 @@ def main() -> int:
         res = r.run("install", str(tmp / "hello.lpkg"), env_root=root, expect=0)
         assert "installed hello" in res.stdout
 
-        print(f"PASS lexpkg_gate ({r.count} invocations, native static/dynamic build, LXL_CHECK=1 clean)")
+        # 9. Hybrid post-quantum package signing (hybrid-pqc + cnsa2-strict).
+        sig_root = tmp / "signed-cas"
+        for profile in ("hybrid-pqc", "cnsa2-strict"):
+            kp = tmp / f"pkg-{profile}"
+            out = r.run("keygen", "--crypto-profile", profile, "--out", str(kp))
+            key_file = tmp / f"pkg-{profile}.key"
+            pub_file = tmp / f"pkg-{profile}.pub"
+            assert key_file.is_file() and pub_file.is_file(), out.stdout
+            assert stat.S_IMODE(key_file.stat().st_mode) == 0o600, (
+                f"expected 0600 on {key_file}, got {oct(stat.S_IMODE(key_file.stat().st_mode))}"
+            )
+            bundle = tmp / f"signed-{profile}.lpkg"
+            payload = (b"#!/bin/sh\necho signed-" + profile.encode() + b"\n")
+            big_payload = (f"chunk-{profile}-".encode() * 5000)
+            make_bundle(bundle, f"sigpkg-{profile}", "1.2.3",
+                        {"bin/app": payload, "share/data.bin": big_payload},
+                        entry="/bin/app",
+                        alg="sha384" if profile == "cnsa2-strict" else "sha256")
+            out = r.run("sign", "--crypto-profile", profile, "--key", str(key_file), str(bundle))
+            sig_file = bundle / "manifest.sig"
+            assert sig_file.is_file(), out.stdout
+            out = r.run("--root", str(sig_root), "install",
+                        "--crypto-profile", profile,
+                        "--pubkey", str(pub_file),
+                        "--require-signed", str(bundle))
+            assert f"installed sigpkg-{profile} 1.2.3" in out.stdout, out.stdout
+            installed_bin = sig_root / "bin" / f"sigpkg-{profile}"
+            assert installed_bin.is_symlink()
+            run_out = subprocess.run([str(installed_bin)], capture_output=True, text=True, check=True)
+            assert run_out.stdout.strip() == f"signed-{profile}"
+
+            # Tamper 1 byte of manifest.json -> must fail, nothing installed.
+            bad_man_bundle = tmp / f"bad-man-{profile}.lpkg"
+            shutil.copytree(bundle, bad_man_bundle)
+            mraw = bytearray((bad_man_bundle / "manifest.json").read_bytes())
+            idx = mraw.index(b"1.2.3")
+            mraw[idx] = ord("9")
+            (bad_man_bundle / "manifest.json").write_bytes(bytes(mraw))
+            res = r.run("--root", str(tmp / f"fail-man-{profile}"), "install",
+                        "--crypto-profile", profile,
+                        "--pubkey", str(pub_file),
+                        "--require-signed", str(bad_man_bundle), expect=1)
+            assert "signature verification failed" in res.stderr, res.stderr
+            assert not (tmp / f"fail-man-{profile}" / "pkgs").exists()
+
+            # Tamper 1 byte of payload file -> must fail, nothing installed.
+            bad_pay_bundle = tmp / f"bad-pay-{profile}.lpkg"
+            shutil.copytree(bundle, bad_pay_bundle)
+            praw = bytearray((bad_pay_bundle / "share" / "data.bin").read_bytes())
+            praw[-1] ^= 0x01
+            (bad_pay_bundle / "share" / "data.bin").write_bytes(bytes(praw))
+            res = r.run("--root", str(tmp / f"fail-pay-{profile}"), "install",
+                        "--crypto-profile", profile,
+                        "--pubkey", str(pub_file),
+                        "--require-signed", str(bad_pay_bundle), expect=1)
+            assert "payload" in res.stderr and "mismatch" in res.stderr, res.stderr
+            assert not (tmp / f"fail-pay-{profile}" / "pkgs").exists()
+
+        # Missing manifest.sig with --require-signed fails.
+        nosig_bundle = tmp / "nosig.lpkg"
+        shutil.copytree(tmp / "signed-hybrid-pqc.lpkg", nosig_bundle)
+        (nosig_bundle / "manifest.sig").unlink()
+        res = r.run("--root", str(tmp / "fail-nosig"), "install",
+                    "--pubkey", str(tmp / "pkg-hybrid-pqc.pub"),
+                    "--require-signed", str(nosig_bundle), expect=1)
+        assert "missing signature file" in res.stderr, res.stderr
+        assert not (tmp / "fail-nosig" / "pkgs").exists()
+
+        # --require-signed without --pubkey fails.
+        res = r.run("--root", str(tmp / "fail-nopub"), "install",
+                    "--require-signed", str(tmp / "signed-hybrid-pqc.lpkg"), expect=1)
+        assert "--pubkey" in res.stderr, res.stderr
+
+        # Wrong public key fails.
+        r.run("keygen", "--crypto-profile", "hybrid-pqc", "--out", str(tmp / "wrong-key"))
+        res = r.run("--root", str(tmp / "fail-wrongkey"), "install",
+                    "--pubkey", str(tmp / "wrong-key.pub"),
+                    "--require-signed", str(tmp / "signed-hybrid-pqc.lpkg"), expect=1)
+        assert "signature verification failed" in res.stderr, res.stderr
+        assert not (tmp / "fail-wrongkey" / "pkgs").exists()
+
+        # Legacy 0x01 Ed25519-only signature is unconditionally rejected.
+        legacy_bundle = tmp / "legacy-ed25519.lpkg"
+        shutil.copytree(tmp / "signed-hybrid-pqc.lpkg", legacy_bundle)
+        (legacy_bundle / "manifest.sig").write_text(("01" + "aa" * 64) + "\n")
+        res = r.run("--root", str(tmp / "fail-legacy"), "install",
+                    "--pubkey", str(tmp / "pkg-hybrid-pqc.pub"),
+                    "--require-signed", str(legacy_bundle), expect=1)
+        assert "signature verification failed" in res.stderr, res.stderr
+
+        # Cross-profile downgrade: hybrid-pqc sig rejected under cnsa2-strict.
+        res = r.run("--root", str(tmp / "fail-downgrade"), "install",
+                    "--crypto-profile", "cnsa2-strict",
+                    "--pubkey", str(tmp / "pkg-hybrid-pqc.pub"),
+                    "--require-signed", str(tmp / "signed-hybrid-pqc.lpkg"), expect=1)
+        assert "signature verification failed" in res.stderr, res.stderr
+
+        print(f"PASS lexpkg_gate ({r.count} invocations, native static/dynamic build, PQC signing + tamper rejection, LXL_CHECK=1 clean)")
     return 0
 
 
