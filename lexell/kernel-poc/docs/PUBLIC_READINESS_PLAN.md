@@ -151,11 +151,11 @@ Primary v0.1 target environments:
 | **M5B** | Ordered-data NVMe flush barrier in `lexfsd` | **Implemented & Verified** |
 | **M6** | Ring-3 DHCPv4/SNTP `lexnetcfg`, `SIOCGIFADDR`/`HWADDR` & live SLIRP KVM gate | **Implemented & Verified** |
 | **M7** | Structured user crash capture (`/proc/crash` + 8-frame RBP unwinder), Ring-3 `lexcored` ELF64 `ET_CORE` generator & `lexdiag` integration | **Implemented & Verified** |
+| **M8A** | Hybrid-PQC remote admin (`lexremote`) & first-boot GPT+ext4 auto-expander (`lexgrowfs`) | **Implemented & Verified** |
+| **M8B** | Lock-free push-on-overload idle-core thread migration (`OP_THREAD_MOVED`, `SpawnThreadHandoff` + FPU/TLS/`%gs`/`robustList`/`sigPending` state, `thread_migrations` in `/proc/lexkernel`, `test_idle_migration.py`) | **Implemented & Verified** |
 
 **Remaining pre-GA / dogfood items:**
-- Production SLAAC/IPv6 + continuous SNTP daemon loop + first-boot `LexOSRoot` auto-expand
-- `lexsshd` / authenticated remote console
-- Lock-free idle-core thread migration (with dedicated multi-core soak & 8-runtime benchmark verification)
+- Production SLAAC/IPv6 + continuous SNTP daemon loop
 - Stages 1–4 Dogfooding execution (14-day KVM VPS, 72h self-hosted `lxlc` CI loop, 3-node bare-metal mini-PC rack, external beta)
 
 #### M4A — Production Networking & Diagnostics (`lexinit`, DHCP/SNTP, `lexdiag`, Core Dumps)
