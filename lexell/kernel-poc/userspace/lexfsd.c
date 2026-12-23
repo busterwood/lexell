@@ -3137,7 +3137,7 @@ static void cache_prefetch_range(const uint8_t *inop, uint64_t off, uint64_t len
     }
 }
 
-static int op_read_ino(uint32_t ino, uint64_t off, uint64_t len, uint8_t *dst, uint64_t max_len, struct lexfs_shm_hdr *pin_hdr) {
+static int op_read_ino(uint32_t ino, uint64_t off, uint64_t len, uint8_t *dst, uint64_t max_len, struct lexfs_shm_hdr *pin_hdr, uint64_t *out_fsz) {
     uint64_t iblk = 0; size_t ioff = 0;
     int rc = locate_inode(ino, &iblk, &ioff);
     if (rc != 0) return rc;
@@ -3150,6 +3150,7 @@ static int op_read_ino(uint32_t ino, uint64_t off, uint64_t len, uint8_t *dst, u
     uint16_t imode = get16(inop, 0);
     if ((imode & EXT2_S_IFMT) == EXT2_S_IFDIR) return -EISDIR;
     uint64_t fsz = inode_get_size(inop);
+    if (out_fsz) *out_fsz = fsz;
     int do_meta = (pin_hdr != NULL && (imode & EXT2_S_IFMT) == EXT2_S_IFREG);
     if (do_meta) {
         pin_hdr->resp_ino = ino;
@@ -4207,9 +4208,13 @@ static void handle_request_inner(
         uint64_t max_len = is_bulk ? LEXFS_BULK_MAX : LEXFS_DATA_MAX;
         uint8_t *dst = is_bulk ? bulk_rd_buf : data_buf;
         struct lexfs_shm_hdr *pin_hdr = (!is_bulk && (hdr->flags & LEXFS_READ_F_WANT_PIN)) ? hdr : NULL;
-        int n = op_read_ino(hdr->ino, hdr->offset, hdr->length, dst, max_len, pin_hdr);
+        uint64_t fsz = 0;
+        int n = op_read_ino(hdr->ino, hdr->offset, hdr->length, dst, max_len, pin_hdr, &fsz);
         if (n < 0) hdr->resp_status = n;
-        else hdr->resp_data_len = (uint32_t)n;
+        else {
+            hdr->resp_data_len = (uint32_t)n;
+            hdr->resp_size = fsz;
+        }
         break;
     }
     case OP_WRITE: {

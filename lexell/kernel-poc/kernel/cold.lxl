@@ -14,6 +14,24 @@ import "./acpi"
 import "./iommu"
 import "./vfio"
 
+pub const MAX_SHARED_FILE_MAPS: int = 16
+pub const MAX_SHARED_FILE_MMAP_BYTES: u64 = 16 * 1024 * 1024
+
+pub type SharedFileMap = extern value record {
+    pub vaddr: u64
+    pub length: u64
+    pub fileOff: u64
+    pub writeCap: u64
+    pub cr3: u64
+    pub ino: u32
+    pub mmSlot: u16
+    pub active: byte
+    pub ownerCore: byte
+    pub ownerSlot: byte
+    pub lid: byte
+    pub pad: [6]byte
+}
+
 pub type CoreColdState = extern value record {
     pub ffdc: ffdc.FfdcRing
     pub acpi: acpi.AcpiInfo
@@ -39,6 +57,115 @@ pub type CoreColdState = extern value record {
     pub hostname: [64]byte
     pub pipeWriterQueues: [16][32]pipe.ParkedRemoteWriter
     pub ffdcLbr: ffdc.FfdcLbrRing
+    pub sharedFileMapCount: u32
+    pub padSharedFileMaps: u32
+    pub sharedFileMaps: [16]SharedFileMap
+}
+
+pub fn (cd: &CoreColdState) hasSharedFileMapsForCr3(cr3: u64): bool {
+    if cd.sharedFileMapCount == 0 || cr3 == 0 { return false }
+    for i in 0..MAX_SHARED_FILE_MAPS {
+        if cd.sharedFileMaps[i].active != 0 && cd.sharedFileMaps[i].cr3 == cr3 {
+            return true
+        }
+    }
+    return false
+}
+
+pub fn (cd: &CoreColdState) hasSharedFileMapsInRange(cr3: u64, rangeStart: u64, rangeEnd: u64): bool {
+    if cd.sharedFileMapCount == 0 || cr3 == 0 || rangeStart >= rangeEnd { return false }
+    for i in 0..MAX_SHARED_FILE_MAPS {
+        let m = cd.sharedFileMaps[i]
+        if m.active != 0 && m.cr3 == cr3 && m.vaddr < rangeEnd && (m.vaddr + m.length) > rangeStart {
+            return true
+        }
+    }
+    return false
+}
+
+pub fn (cd: &CoreColdState) hasFreeSharedFileMapSlot(): bool {
+    return int(cd.sharedFileMapCount) < MAX_SHARED_FILE_MAPS
+}
+
+pub fn (cd: mut &CoreColdState) removeOrTrimSharedFileMaps(cr3: u64, rangeStart: u64, rangeEnd: u64) {
+    if cd.sharedFileMapCount == 0 || cr3 == 0 || rangeStart >= rangeEnd { return }
+    for i in 0..MAX_SHARED_FILE_MAPS {
+        if cd.sharedFileMaps[i].active == 0 || cd.sharedFileMaps[i].cr3 != cr3 { continue }
+        let mVa  = cd.sharedFileMaps[i].vaddr
+        let mEnd = mVa + cd.sharedFileMaps[i].length
+        if mVa >= rangeEnd || mEnd <= rangeStart { continue }
+        if rangeStart <= mVa && rangeEnd >= mEnd {
+            cd.sharedFileMaps[i].active = 0
+            cd.sharedFileMaps[i].cr3 = 0
+            if cd.sharedFileMapCount > 0 { cd.sharedFileMapCount -= 1 }
+        } else if rangeStart <= mVa && rangeEnd < mEnd {
+            let delta = rangeEnd - mVa
+            cd.sharedFileMaps[i].vaddr = rangeEnd
+            cd.sharedFileMaps[i].length = mEnd - rangeEnd
+            cd.sharedFileMaps[i].fileOff += delta
+            cd.sharedFileMaps[i].writeCap = if cd.sharedFileMaps[i].writeCap > delta { cd.sharedFileMaps[i].writeCap - delta } else { 0 }
+        } else if rangeStart > mVa && rangeEnd >= mEnd {
+            let newLen = rangeStart - mVa
+            cd.sharedFileMaps[i].length = newLen
+            if cd.sharedFileMaps[i].writeCap > newLen { cd.sharedFileMaps[i].writeCap = newLen }
+        } else {
+            // Split middle: keep head in slot i, place tail in a free slot if available.
+            let frontLen = rangeStart - mVa
+            let tailDelta = rangeEnd - mVa
+            let tailLen = mEnd - rangeEnd
+            let tailOff = cd.sharedFileMaps[i].fileOff + tailDelta
+            let tailCap = if cd.sharedFileMaps[i].writeCap > tailDelta { cd.sharedFileMaps[i].writeCap - tailDelta } else { 0 }
+            let origIno = cd.sharedFileMaps[i].ino
+            let origMm  = cd.sharedFileMaps[i].mmSlot
+            let origOc  = cd.sharedFileMaps[i].ownerCore
+            let origOs  = cd.sharedFileMaps[i].ownerSlot
+            let origLid = cd.sharedFileMaps[i].lid
+            cd.sharedFileMaps[i].length = frontLen
+            if cd.sharedFileMaps[i].writeCap > frontLen { cd.sharedFileMaps[i].writeCap = frontLen }
+            for j in 0..MAX_SHARED_FILE_MAPS {
+                if cd.sharedFileMaps[j].active == 0 {
+                    cd.sharedFileMaps[j] = SharedFileMap{
+                        vaddr: rangeEnd, length: tailLen, fileOff: tailOff, writeCap: tailCap,
+                        cr3: cr3, ino: origIno, mmSlot: origMm, active: 1,
+                        ownerCore: origOc, ownerSlot: origOs, lid: origLid, pad: [0; 6]
+                    }
+                    cd.sharedFileMapCount += 1
+                    break
+                }
+            }
+        }
+    }
+}
+
+pub fn (cd: mut &CoreColdState) registerSharedFileMap(
+    vaddr: u64, length: u64, fileOff: u64, writeCap: u64,
+    cr3: u64, ino: u32, mmSlot: u16, ownerCore: byte, ownerSlot: byte, lid: byte
+): bool {
+    if cr3 == 0 || length == 0 { return false }
+    cd.removeOrTrimSharedFileMaps(cr3, vaddr, vaddr + length)
+    for i in 0..MAX_SHARED_FILE_MAPS {
+        if cd.sharedFileMaps[i].active == 0 {
+            cd.sharedFileMaps[i] = SharedFileMap{
+                vaddr: vaddr, length: length, fileOff: fileOff, writeCap: writeCap,
+                cr3: cr3, ino: ino, mmSlot: mmSlot, active: 1,
+                ownerCore: ownerCore, ownerSlot: ownerSlot, lid: lid, pad: [0; 6]
+            }
+            cd.sharedFileMapCount += 1
+            return true
+        }
+    }
+    return false
+}
+
+pub fn (cd: mut &CoreColdState) clearSharedFileMapsForCr3(cr3: u64) {
+    if cd.sharedFileMapCount == 0 || cr3 == 0 { return }
+    for i in 0..MAX_SHARED_FILE_MAPS {
+        if cd.sharedFileMaps[i].active != 0 && cd.sharedFileMaps[i].cr3 == cr3 {
+            cd.sharedFileMaps[i].active = 0
+            cd.sharedFileMaps[i].cr3 = 0
+            if cd.sharedFileMapCount > 0 { cd.sharedFileMapCount -= 1 }
+        }
+    }
 }
 
 pub fn of(c: mut &tcb.CoreLocal): mut &[CoreColdState] {

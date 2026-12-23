@@ -1010,6 +1010,188 @@ fn stageLexFsExecve(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cIdx: int, sl
     return true
 }
 
+fn findNextDirtySharedFilePage(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    cr3: u64,
+    scanStart: u64,
+    rangeEnd: u64,
+    wantSlot: int,
+    outMapIdx: mut &int,
+    outVa: mut &u64,
+    outLen: mut &u64
+): bool {
+    let cd = cold.of(core)
+    if cd[0].sharedFileMapCount == 0 || cr3 == 0 || scanStart >= rangeEnd { return false }
+    var curVa = scanStart & pmm.PAGE_MASK
+    while curVa < rangeEnd {
+        var bestIdx = -1
+        var bestStart: u64 = rangeEnd
+        var bestEnd: u64 = rangeEnd
+        for i in 0..cold.MAX_SHARED_FILE_MAPS {
+            let m = cd[0].sharedFileMaps[i]
+            if m.active == 0 || m.cr3 != cr3 { continue }
+            if wantSlot >= 0 && int(m.ownerSlot) != wantSlot { continue }
+            let mEnd = m.vaddr + m.length
+            if m.vaddr >= rangeEnd || mEnd <= curVa { continue }
+            let effStart = if curVa > m.vaddr { curVa } else { m.vaddr }
+            if bestIdx < 0 || effStart < bestStart {
+                bestIdx = i
+                bestStart = effStart
+                bestEnd = if rangeEnd < mEnd { rangeEnd } else { mEnd }
+                if bestStart == curVa { break }
+            }
+        }
+        if bestIdx < 0 { return false }
+        let m = cd[0].sharedFileMaps[bestIdx]
+        var phys: u64 = 0
+        let dirtyVa = vm.findNextDirtyUserPage(pm, cr3, bestStart, bestEnd, mut &phys)
+        if dirtyVa != 0 {
+            let pageOff = dirtyVa - m.vaddr
+            if pageOff >= m.writeCap {
+                vm.clearUserPageDirty(pm, cr3, dirtyVa)
+                vm.invalidateCurrentPage(pm, cr3, dirtyVa)
+                curVa = dirtyVa + pmm.PAGE_SIZE
+                continue
+            }
+            let remCap = m.writeCap - pageOff
+            let n = if remCap < pmm.PAGE_SIZE { remCap } else { pmm.PAGE_SIZE }
+            outMapIdx = bestIdx
+            outVa = dirtyVa
+            outLen = n
+            return true
+        }
+        curVa = bestEnd
+    }
+    return false
+}
+
+fn freeMsyncSlotForExit(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cIdx: int, slot: int, cSlot: int) {
+    let fss = arch.virtSliceMut[lexfs.CoreLexFs](core.lexfsSlotVa(slot), 1)
+    let csPhys = fss[0].chanPagesPhys
+    let cs = pm.sliceMut[lexfs.LexFsChanState](csPhys, 1)
+    lexfs.freeReqPaths(mut &core.pool, pm, mut &cs[0].slots[cSlot])
+    cs[0].slots[cSlot].used = false
+    cs[0].slots[cSlot].proxyCorePlus1 = 0
+    cs[0].slotProxies[cSlot] = 0
+    fss[0].freeChanSlot(cSlot)
+    core.eevdfSyncLexFsSlot(slot, pm)
+    core.tcbPtr(cIdx)[0].lexFsLockWaiting = byte(0)
+    core.setCont(cIdx, tcb.SyscallCont.None)
+}
+
+fn finishMsyncActionOnExit(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper, cIdx: int, slot: int, cSlot: int,
+    cr3: u64, rangeStart: u64, rangeEnd: u64, finishAction: u64,
+    origAddr: u64, origLen: u64, hadIoErr: bool
+) {
+    if finishAction == 0 {
+        proc.finishLexFsSlotWithAux(core, pm, cIdx, slot, cSlot, if hadIoErr { ~u64(4) } else { u64(0) }, 0)
+        return
+    }
+    if finishAction == 1 {
+        cold.of(core)[0].removeOrTrimSharedFileMaps(cr3, rangeStart, rangeEnd)
+        let rc = mm.mmMunmap(core, pm, cIdx, origAddr, origLen)
+        proc.finishLexFsSlotWithAux(core, pm, cIdx, slot, cSlot, rc, 0)
+        return
+    }
+    cold.of(core)[0].clearSharedFileMapsForCr3(cr3)
+    freeMsyncSlotForExit(core, pm, cIdx, slot, cSlot)
+    core.pendingExitGroupFlag = byte(1)
+    core.pendingExitGroupSlot = u16(cIdx)
+    core.pendingExitGroupCode = origAddr
+    core.pendingExitGroupSig  = byte(0)
+}
+
+fn completeLexFsMsyncWrite(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper, cIdx: int, slot: int, cSlot: int
+) {
+    let fss = arch.virtSliceMut[lexfs.CoreLexFs](core.lexfsSlotVa(slot), 1)
+    let fs = mut &fss[0]
+    let respStatus = int(fs.slotHdr(pm, cSlot).respStatus)
+    let rIno = fs.slotReqRo(pm, cSlot).ino
+    let rCallerCr3 = fs.slotReqRo(pm, cSlot).callerCr3
+    let cr3 = if rCallerCr3 != 0 { rCallerCr3 } else { core.tcbPtrRo(cIdx)[0].regs.cr3 }
+    let rangeStart = fs.slotReqRo(pm, cSlot).arg0
+    let rangeEnd = fs.slotReqRo(pm, cSlot).arg1
+    let finishAction = fs.slotReqRo(pm, cSlot).arg2
+    let origAddr = ring.getU64LE(&fs.slotReqRo(pm, cSlot).path, 0)
+    let origLen = ring.getU64LE(&fs.slotReqRo(pm, cSlot).path, 8)
+    let scanVa = ring.getU64LE(&fs.slotReqRo(pm, cSlot).path, 16)
+    if slot == 0 && respStatus >= 0 {
+        core.fsCache.seqBegin()
+        core.fsCache.cleanSynced = 0
+        core.fsCache.execDirInvalidateIno(rIno)
+        core.fsCache.invalidateWriteIno(pm, rIno)
+        core.fsCache.dcInvalidateIno(pm, rIno)
+        core.fsCache.seqEnd()
+        if core.execCachePhys != 0 {
+            elf.invalidateExecCache(mut &core.pool, pm, mut &core.execCachePhys)
+        }
+    }
+    if respStatus < 0 {
+        finishMsyncActionOnExit(core, pm, cIdx, slot, cSlot, cr3, rangeStart, rangeEnd, finishAction, origAddr, origLen, true)
+        return
+    }
+    var mapIdx = -1
+    var nextVa: u64 = 0
+    var nextLen: u64 = 0
+    if findNextDirtySharedFilePage(core, pm, cr3, scanVa, rangeEnd, slot, mut &mapIdx, mut &nextVa, mut &nextLen) {
+        let cd = cold.ofRo(core)
+        let reqMut = fs.slotReqMut(pm, cSlot)
+        reqMut.ino = cd[0].sharedFileMaps[mapIdx].ino
+        reqMut.offset = cd[0].sharedFileMaps[mapIdx].fileOff + (nextVa - cd[0].sharedFileMaps[mapIdx].vaddr)
+        reqMut.length = nextLen
+        reqMut.userVa = nextVa
+        ring.putU64LE(mut &reqMut.path, 16, nextVa + pmm.PAGE_SIZE)
+        let rq = requeueSlot(core, pm, slot, cSlot)
+        if rq == 0 { return }
+        finishMsyncActionOnExit(core, pm, cIdx, slot, cSlot, cr3, rangeStart, rangeEnd, finishAction, origAddr, origLen, true)
+        return
+    }
+    finishMsyncActionOnExit(core, pm, cIdx, slot, cSlot, cr3, rangeStart, rangeEnd, finishAction, origAddr, origLen, false)
+}
+
+fn tryStartSharedFileFlush(
+    core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, rxPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper, idx: int, rangeStart: u64, rangeEnd: u64,
+    finishAction: u64, origAddr: u64, origLen: u64
+): bool {
+    if cold.ofRo(core)[0].sharedFileMapCount == 0 { return false }
+    let cr3 = core.tcbPtrRo(idx)[0].regs.cr3
+    var mapIdx = -1
+    var dirtyVa: u64 = 0
+    var writeLen: u64 = 0
+    if !findNextDirtySharedFilePage(core, pm, cr3, rangeStart, rangeEnd, -1, mut &mapIdx, mut &dirtyVa, mut &writeLen) {
+        return false
+    }
+    let m = cold.ofRo(core)[0].sharedFileMaps[mapIdx]
+    let reqPhys = core.pathScratchPhys + u64(8) * 4096
+    let rw = pm.sliceMut[u64](reqPhys, 80)
+    for z in 0..80 { rw[z] = u64(0) }
+    let reqSl = pm.sliceMut[lexfs.LexFsReq](reqPhys, 1)
+    reqSl[0].reqKind = lexfs.REQ_MSYNC_WRITE
+    reqSl[0].op = lexfs.OP_WRITE
+    reqSl[0].ino = m.ino
+    reqSl[0].lexfsId = m.lid
+    reqSl[0].ownerCore = m.ownerCore
+    reqSl[0].ownerSlot = m.ownerSlot
+    reqSl[0].offset = m.fileOff + (dirtyVa - m.vaddr)
+    reqSl[0].length = writeLen
+    reqSl[0].userVa = dirtyVa
+    reqSl[0].arg0 = rangeStart
+    reqSl[0].arg1 = rangeEnd
+    reqSl[0].arg2 = finishAction
+    reqSl[0].callerCr3 = cr3
+    reqSl[0].pathLen = 24
+    ring.putU64LE(mut &reqSl[0].path, 0, origAddr)
+    ring.putU64LE(mut &reqSl[0].path, 8, origLen)
+    ring.putU64LE(mut &reqSl[0].path, 16, dirtyVa + pmm.PAGE_SIZE)
+    sched.submitLexFsReq(core, txPeer, rxPeer, pm, idx, mut &reqSl[0])
+}
+
 fn completeOrAdvanceLexFsSlot(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, rxPeer: mut &ring.SpscRing, pm: arch.PhysMapper, slot: int, cSlot: int): u32 {
     let fss = arch.virtSliceMut[lexfs.CoreLexFs](core.lexfsSlotVa(slot), 1)
     let fs = mut &fss[0]
@@ -1048,6 +1230,10 @@ fn completeOrAdvanceLexFsSlot(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRi
     if (rPhase == 1 && kind != lexfs.REQ_EXECVE) || rPhase == 2 {
         let hdr = fs.slotHdr(pm, cSlot)
         advanceLexFsDirNormPhase(core, pm, cIdx, slot, cSlot, int(hdr.respStatus), int(hdr.respDataLen))
+        return 0
+    }
+    if kind == lexfs.REQ_MSYNC_WRITE {
+        completeLexFsMsyncWrite(core, pm, cIdx, slot, cSlot)
         return 0
     }
     if kind != lexfs.REQ_EXECVE {
@@ -1894,7 +2080,36 @@ fn completeLexFsNonExecSlot(
         if rDoneAfter < rArg0 && respDataLen == lexfs.LEXFS_DATA_MAX {
             let _u13 = requeueSlot(core, pm, slot, cSlot); return
         }
-        if (rArg2 & u64(2)) != 0 {
+        let isWritableShared = (rArg1 & (vm.PTE_WRITABLE | vm.PTE_SHARED)) == (vm.PTE_WRITABLE | vm.PTE_SHARED)
+        if isWritableShared && !isRem {
+            let reqOff = fs.slotReqRo(pm, cSlot).offset
+            let reqIno = fs.slotReqRo(pm, cSlot).ino
+            let reqOwnerCore = fs.slotReqRo(pm, cSlot).ownerCore
+            let reqOwnerSlot = fs.slotReqRo(pm, cSlot).ownerSlot
+            let reqLid = fs.slotReqRo(pm, cSlot).lexfsId
+            let origLenRaw = rArg2 >> 8
+            let origLen = if origLenRaw != 0 { origLenRaw } else { rArg0 }
+            var writeCap: u64 = 0
+            if respSize > reqOff {
+                let remF = respSize - reqOff
+                writeCap = if origLen < remF { origLen } else { remF }
+            }
+            vm.clearUserRangeDirty(pm, cr3, rUserVa, rArg0)
+            proc.flushLocalCr3(core, cr3)
+            mm.performTlbShootdownForTask(core, core.fdOwner(cIdx), cr3)
+            if !cold.of(core)[0].registerSharedFileMap(rUserVa, rArg0, reqOff, writeCap, cr3, reqIno, u16(core.fdOwner(cIdx)), reqOwnerCore, reqOwnerSlot, reqLid) {
+                var uVa = rUserVa
+                let uEnd = rUserVa + rArg0
+                while uVa < uEnd {
+                    let _uu = vm.unmapUserPage(mut &core.pool, pm, cr3, uVa)
+                    uVa += pmm.PAGE_SIZE
+                }
+                proc.flushLocalCr3(core, cr3)
+                mm.performTlbShootdownForTask(core, core.fdOwner(cIdx), cr3)
+                proc.finishLexFsSlotWithAux(core, pm, cIdx, slot, cSlot, ~u64(11), 0)
+                return
+            }
+        } else if (rArg2 & u64(2)) != 0 {
             proc.flushLocalCr3(core, cr3)
             if !isRem { mm.performTlbShootdownForTask(core, core.fdOwner(cIdx), cr3) }
             else { mm.performTlbShootdown(core, cr3) }
@@ -3741,6 +3956,21 @@ fn handleMmap(
         if !sched.resolveLexFsTargetFromFe(core, pm, fe, mut &feOwnerCore, mut &feOwnerSlot, mut &feLid) {
             core.tcbPtr(idx)[0].regs.rax = ~u64(4); proc.resumeActiveSlot(core, idx)
         }
+        let isWritableShared = isShared && (a3 & PROT_WRITE) != 0
+        if isWritableShared {
+            if (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) != 2 {
+                core.tcbPtr(idx)[0].regs.rax = ~u64(12) // -EACCES
+                proc.resumeActiveSlot(core, idx)
+            }
+            if alignedLen > cold.MAX_SHARED_FILE_MMAP_BYTES || !cold.ofRo(core)[0].hasFreeSharedFileMapSlot() {
+                core.tcbPtr(idx)[0].regs.rax = ~u64(11) // -ENOMEM
+                proc.resumeActiveSlot(core, idx)
+            }
+            if feOwnerCore != core.coreId || (l0 != 0 && core.coreId != lCore) {
+                core.tcbPtr(idx)[0].regs.rax = ~u64(94) // -EOPNOTSUPP
+                proc.resumeActiveSlot(core, idx)
+            }
+        }
         let cr3OwnerCore = if l0 != 0 { lCore } else { core.coreId }
         let canShareRo = a3 != 0 && (a3 & PROT_WRITE) == 0 &&
                          ((a4 & MAP_PRIVATE) != 0 || (isShared && (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 0)) &&
@@ -3821,7 +4051,8 @@ fn handleMmap(
         }
         let rPop = mm.mmMmapPopulatedSync(core, pm, mmIdx, a3, a4, a6, fe, false, isFixed, isShared, usedHint, baseVa, alignedLen, pteFlags)
         if rPop == baseVa {
-            sched.submitLexFsMmap(core, txPeer, rxPeer, pm, idx, fe, lexfs.REQ_MMAP, lexfs.OP_READ, u32(fe.targetIdx), a6, alignedLen, baseVa, alignedLen, pteFlags, fixArg)
+            let mmapArg2 = if isWritableShared { fixArg | (a2 << 8) } else { fixArg }
+            sched.submitLexFsMmap(core, txPeer, rxPeer, pm, idx, fe, lexfs.REQ_MMAP, lexfs.OP_READ, u32(fe.targetIdx), a6, alignedLen, baseVa, alignedLen, pteFlags, mmapArg2)
         }
         core.tcbPtr(idx)[0].regs.rax = rPop
         proc.resumeActiveSlot(core, idx)
@@ -5945,6 +6176,16 @@ fn dispatchLinuxLow(
         }
         SYS_MUNMAP {
             maybeProxyLeaderSync(core, txPeer, idx)
+            if cold.ofRo(core)[0].sharedFileMapCount != 0 && a2 != 0 && (a1 & 0xfff) == 0 &&
+               a1 < uaccess.USER_STACK_TOP && a2 <= (uaccess.USER_STACK_TOP - a1) &&
+               !(a1 < elf.VDSO_END_VA && (a1 + a2) > elf.VDSO_VVAR_VA) {
+                let cr3 = core.tcbPtrRo(idx)[0].regs.cr3
+                let endVa = (a1 + a2 + (pmm.PAGE_SIZE - 1)) & pmm.PAGE_MASK
+                if cold.ofRo(core)[0].hasSharedFileMapsInRange(cr3, a1, endVa) {
+                    let _ = tryStartSharedFileFlush(core, txPeer, rxPeer, pm, idx, a1, endVa, 1, a1, a2)
+                    cold.of(core)[0].removeOrTrimSharedFileMaps(cr3, a1, endVa)
+                }
+            }
             core.tcbPtr(idx)[0].regs.rax = mm.mmMunmap(core, pm, idx, a1, a2)
             proc.resumeActiveSlot(core, idx)
         }
@@ -5985,9 +6226,15 @@ fn dispatchLinuxLow(
             proc.resumeActiveSlot(core, idx)
         }
         SYS_MSYNC {
-            if (a1 & 0xfff) != 0 || a1 >= uaccess.USER_STACK_TOP || (a3 & ~u64(7)) != 0 {
+            if (a1 & 0xfff) != 0 || a1 >= uaccess.USER_STACK_TOP || (a3 & ~u64(7)) != 0 || a2 > (uaccess.USER_STACK_TOP - a1) {
                 core.tcbPtr(idx)[0].regs.rax = ~u64(21)
-            } else { core.tcbPtr(idx)[0].regs.rax = u64(0) }
+                proc.resumeActiveSlot(core, idx)
+            }
+            if a2 != 0 && cold.ofRo(core)[0].sharedFileMapCount != 0 {
+                let endVa = (a1 + a2 + (pmm.PAGE_SIZE - 1)) & pmm.PAGE_MASK
+                let _ = tryStartSharedFileFlush(core, txPeer, rxPeer, pm, idx, a1, endVa, 0, 0, 0)
+            }
+            core.tcbPtr(idx)[0].regs.rax = u64(0)
             proc.resumeActiveSlot(core, idx)
         }
         SYS_SHMGET { core.tcbPtr(idx)[0].regs.rax = shm.sysShmget(core, pm, idx, a1, a2, a3); proc.resumeActiveSlot(core, idx) }
@@ -6085,7 +6332,16 @@ fn dispatchLinuxLow(
         }
         SYS_EXIT {
             if core.tcbPtr(idx)[0].isThread { proc.exitThreadOnly(core, txPeer, pm, idx) }
-            else { proc.exitGroupOnly(core, txPeer, rxPeer, pm, idx, a1, 0) }
+            else {
+                if cold.ofRo(core)[0].sharedFileMapCount != 0 {
+                    let cr3 = core.tcbPtrRo(idx)[0].regs.cr3
+                    if cold.ofRo(core)[0].hasSharedFileMapsForCr3(cr3) {
+                        let _ = tryStartSharedFileFlush(core, txPeer, rxPeer, pm, idx, 0, uaccess.USER_STACK_TOP, 2, a1, 0)
+                        cold.of(core)[0].clearSharedFileMapsForCr3(cr3)
+                    }
+                }
+                proc.exitGroupOnly(core, txPeer, rxPeer, pm, idx, a1, 0)
+            }
             arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
         }
         else {
@@ -6601,6 +6857,13 @@ fn dispatchLinuxHigh(
             proc.resumeActiveSlot(core, idx)
         }
         SYS_EXIT_GROUP {
+            if cold.ofRo(core)[0].sharedFileMapCount != 0 {
+                let cr3 = core.tcbPtrRo(idx)[0].regs.cr3
+                if cold.ofRo(core)[0].hasSharedFileMapsForCr3(cr3) {
+                    let _ = tryStartSharedFileFlush(core, txPeer, rxPeer, pm, idx, 0, uaccess.USER_STACK_TOP, 2, a1, 0)
+                    cold.of(core)[0].clearSharedFileMapsForCr3(cr3)
+                }
+            }
             proc.exitGroupOnly(core, txPeer, rxPeer, pm, idx, a1, 0)
             arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
         }
