@@ -9,7 +9,13 @@ Both bugs found by this study are fixed, along with others met on the way
 (`valueOf` never called, unary `+` a no-op, call arguments unseen by the
 pre-scan, inexact `%`, dictionary-mode built-in prototypes). LEXJS.md has
 re-measured numbers: Octane geomean 12,098, V8 JIT 75,040 (6.2x);
-SunSpider 192.6 ms against 151.8 ms. The measurements below are from before
+SunSpider 192.6 ms against 151.8 ms.
+
+Step 1 so far (geomean 12,938, 5.8x): bit ops on booleans and large doubles
+(zlib +14%), `.prototype` on closures (RayTrace +115%), one-pass
+assigned-name scan (Mandreel +3.5%). Closure creation was already fixed
+upstream. Still to do: env slots > 6, `new Array()`/`push`/`pop` inline,
+string truthiness, `.length` and concat, `|0` wrapping in Tier-2. The measurements below are from before
 the fixes, at 8f5c3647, so Box2D figures there are not valid.
 
 Known conformance gaps seen and left: integer `-0` prints as `0`; integers

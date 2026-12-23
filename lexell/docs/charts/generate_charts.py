@@ -1331,7 +1331,7 @@ def make_lexjs_size_chart(theme_name: str) -> str:
         22, 298, 390, 148,
         "Octane 2.0 Geomean (fixed 3.8 GHz, higher ↑)",
         [
-            ("LexJS v3", 12_098, t["lex"], True, "12,098  (3.4× QJS)"),
+            ("LexJS v3", 12_938, t["lex"], True, "12,938  (3.6× QJS)"),
             ("QuickJS", 3_547, t["peer2"], False, "3,547"),
             ("V8 --jitless", 5_627, t["peer1"], False, "5,627"),
             ("V8 full JIT", 75_040, t["peer3"], False, "75,040"),
@@ -1343,13 +1343,13 @@ def make_lexjs_size_chart(theme_name: str) -> str:
         428, 298, 390, 148,
         "SunSpider 1.0.2 Total Time (fixed 3.8 GHz, lower ↓)",
         [
-            ("LexJS v3", 192.6, t["lex"], True, "192.6 ms"),
+            ("LexJS v3", 195.3, t["lex"], True, "195.3 ms"),
             ("QuickJS", 447.1, t["peer2"], False, "447.1 ms"),
             ("V8 --jitless", 331.1, t["peer1"], False, "331.1 ms"),
             ("V8 full JIT", 151.8, t["peer3"], False, "151.8 ms"),
         ],
         500.0,
-        "Total of 26 tests · LexJS 2.32× QuickJS, 1.72× V8 --jitless"
+        "Total of 26 tests · LexJS 2.29× QuickJS, 1.70× V8 --jitless"
     )
 
     return svg_wrap(w, h, "\n".join(parts), t)
