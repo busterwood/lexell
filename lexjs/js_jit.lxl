@@ -6527,23 +6527,31 @@ fn emitBytecodeStream(
                 hb.movLoad64Sib(x64_v3.RAX, x64_v3.R14, x64_v3.RDX, 1, 8)
                 let pDoneObj = hb.jmpRel32()
 
-                // Inline string TAG_ISTR (0xFFF8..0xFFFE) & cached flat TAG_HSTR (0xFFF4) `.length`!
+                // Inline string TAG_ISTR (0xFFF8..0xFFFE) & O(1) TAG_HSTR (heapStr + rope + sym) `.length` via hstrInfo/symInfo!
                 hb.patchRel32(pNotObj, hb.pos())
                 hb.cmp32Imm(x64_v3.RCX, int(js_val.TAG16_HSTR))
                 let pNotHstrLen = hb.jccRel32(x64_v3.CC_NE)
                 hb.mov32RR(x64_v3.R9, x64_v3.RDX)
+                hb.test32RR(x64_v3.R9, x64_v3.R9)
+                let pIsSymLen = hb.jccRel32(x64_v3.CC_NS)
                 hb.and32Imm(x64_v3.R9, 0x7FFFFFFF)
-                hb.cmp32Imm(x64_v3.R9, 262144)
+                hb.cmp32Imm(x64_v3.R9, js_cage.HSTR_INFO_SLOTS)
                 let pHstrBig = hb.jccRel32(x64_v3.CC_AE)
-                hb.shr32Imm(x64_v3.RDX, 13)
-                hb.and32Imm(x64_v3.RDX, 0x40000)
-                hb.or32RR(x64_v3.R9, x64_v3.RDX)
-                hb.shl32Imm(x64_v3.R9, 4)
-                hb.movImm64(x64_v3.R10, js_val.intBitsToU64(vm.h.hstrFlatAddr))
-                hb.movLoad64Sib(x64_v3.R8, x64_v3.R10, x64_v3.R9, 1, 0)
-                hb.cmpImm(x64_v3.R8, 0)
-                let pHstrUnc = hb.jccRel32(x64_v3.CC_E)
-                hb.movLoad32Sib(x64_v3.RAX, x64_v3.R10, x64_v3.R9, 1, 8)
+                hb.movImm64(x64_v3.R10, js_val.intBitsToU64(vm.h.hstrInfoAddr))
+                hb.movLoad32Sib(x64_v3.RAX, x64_v3.R10, x64_v3.R9, 4, 0)
+                let pCheckInfo = hb.jmpRel32()
+                hb.patchRel32(pIsSymLen, hb.pos())
+                hb.cmp32Imm(x64_v3.R9, js_cage.SYM_INFO_SLOTS)
+                let pSymBig = hb.jccRel32(x64_v3.CC_AE)
+                hb.movImm64(x64_v3.R10, js_val.intBitsToU64(vm.h.symInfoAddr))
+                hb.movLoad32Sib(x64_v3.RAX, x64_v3.R10, x64_v3.R9, 4, 0)
+                hb.patchRel32(pCheckInfo, hb.pos())
+                hb.mov32RR(x64_v3.R8, x64_v3.RAX)
+                hb.and32Imm(x64_v3.R8, 0x40000000) // HSTR_UTF8 or huge -> slow path
+                let pHstrUnc = hb.jccRel32(x64_v3.CC_NE)
+                hb.and32Imm(x64_v3.RAX, 0x3FFFFFFF)
+                hb.test32RR(x64_v3.RAX, x64_v3.RAX)
+                let pHstrZero = hb.jccRel32(x64_v3.CC_E)
                 hb.orRR(x64_v3.RAX, x64_v3.R15)
                 let pDoneHstr = hb.jmpRel32()
 
@@ -6558,11 +6566,13 @@ fn emitBytecodeStream(
                 hb.patchRel32(pDoneStrObj, resumePos)
                 hb.patchRel32(pDoneObj, resumePos)
                 hb.patchRel32(pDoneHstr, resumePos)
-                ctx.accType = TY_UNK
+                ctx.accType = TY_INT
 
                 let coldStart = cb.pos()
                 append(coldLinks, ColdLink{hotPatchAt: pNotArr, coldTarget: coldStart})
                 append(coldLinks, ColdLink{hotPatchAt: pHstrBig, coldTarget: coldStart})
+                append(coldLinks, ColdLink{hotPatchAt: pSymBig, coldTarget: coldStart})
+                append(coldLinks, ColdLink{hotPatchAt: pHstrZero, coldTarget: coldStart})
                 append(coldLinks, ColdLink{hotPatchAt: pHstrUnc, coldTarget: coldStart})
                 append(coldLinks, ColdLink{hotPatchAt: pNotIstr, coldTarget: coldStart})
                 cb.movImm32(x64_v3.RDX, bx)
@@ -8276,6 +8286,75 @@ fn emitBytecodeStream(
                 continue
             }
 
+            // Fast Path 0a (LexJS v4): Zero-Bridge Inline `String.fromCharCode(ch)` (argc == 1, 0..255 -> 1-byte TAG_ISTR)!
+            // 100% mutation-safe: checks recv == String (NAT_STR_CTOR), bag.shape, and bag[slot] == NAT_STR_FROM_CHAR!
+            if argc == 1 && vm.h.symName(methSym) == "fromCharCode" {
+                var strGVal: js_val.JsVal = js_val.JS_UNDEF
+                match vm.h.symIntern.get("String") {
+                    Some(ssym) {
+                        let gSl = vm.h.lookupSchemaSlot(vm.h.cellShape(vm.h.globalOff), ssym)
+                        if gSl >= 0 { strGVal = vm.h.readObjSlot(vm.h.globalOff, gSl) }
+                    }
+                    None {}
+                }
+                if js_val.isObj(strGVal) && vm.h.cellShape(js_val.asObjOff(strGVal)) == js_cage.SCHEMA_NATIVE_FN &&
+                   vm.h.cellAuxRaw(js_val.asObjOff(strGVal)) == js_vm.NAT_STR_CTOR {
+                    let sBagVal = vm.h.readInlineProp(js_val.asObjOff(strGVal), 2)
+                    if js_val.isObj(sBagVal) {
+                        let sBagOff = js_val.asObjOff(sBagVal)
+                        let sBagSh = vm.h.cellShape(sBagOff)
+                        let fccSlot = vm.h.lookupSchemaSlot(sBagSh, methSym)
+                        if fccSlot >= 0 && fccSlot < 3 {
+                            hb.movLoad64(x64_v3.RDX, x64_v3.RBX, winBytes)
+                            let pTagR = emitObjTagCheck(hb, x64_v3.RDX, x64_v3.RDX)
+                            hb.cmpMem32ImmSib(x64_v3.R14, x64_v3.RDX, 1, 0, int(js_cage.SCHEMA_NATIVE_FN))
+                            let pNotNF = hb.jccRel32(x64_v3.CC_NE)
+                            hb.cmpMem32ImmSib(x64_v3.R14, x64_v3.RDX, 1, 4, int(js_vm.NAT_STR_CTOR))
+                            let pNotStrC = hb.jccRel32(x64_v3.CC_NE)
+                            hb.movLoad64Sib(x64_v3.RDX, x64_v3.R14, x64_v3.RDX, 1, 24)
+                            let pTagB = emitObjTagCheck(hb, x64_v3.RDX, x64_v3.RDX)
+                            hb.cmpMem32ImmSib(x64_v3.R14, x64_v3.RDX, 1, 0, int(js_val.u32BitsToI32(sBagSh)))
+                            let pBagSh = hb.jccRel32(x64_v3.CC_NE)
+                            hb.movLoad64Sib(x64_v3.RDX, x64_v3.R14, x64_v3.RDX, 1, 8 + fccSlot * 8)
+                            let pTagF = emitObjTagCheck(hb, x64_v3.RDX, x64_v3.RDX)
+                            hb.cmpMem32ImmSib(x64_v3.R14, x64_v3.RDX, 1, 0, int(js_cage.SCHEMA_NATIVE_FN))
+                            let pNotFn = hb.jccRel32(x64_v3.CC_NE)
+                            hb.cmpMem32ImmSib(x64_v3.R14, x64_v3.RDX, 1, 4, int(js_vm.NAT_STR_FROM_CHAR))
+                            let pNotFcc = hb.jccRel32(x64_v3.CC_NE)
+                            hb.movLoad64(x64_v3.RAX, x64_v3.RBX, winBytes + 8)
+                            let pNotSmi = emitIntTagCheck(hb, x64_v3.RAX)
+                            hb.and32Imm(x64_v3.RAX, 0xFFFF)
+                            hb.cmp32Imm(x64_v3.RAX, 0xFF)
+                            let pWide = hb.jccRel32(x64_v3.CC_A)
+                            hb.movImm64(x64_v3.RDX, js_val.TAG_ISTR_BASE + (u64(1) << 48))
+                            hb.orRR(x64_v3.RAX, x64_v3.RDX)
+                            let allDone = hb.pos()
+
+                            let coldStart = cb.pos()
+                            append(coldLinks, ColdLink{hotPatchAt: pTagR, coldTarget: coldStart})
+                            append(coldLinks, ColdLink{hotPatchAt: pNotNF, coldTarget: coldStart})
+                            append(coldLinks, ColdLink{hotPatchAt: pNotStrC, coldTarget: coldStart})
+                            append(coldLinks, ColdLink{hotPatchAt: pTagB, coldTarget: coldStart})
+                            append(coldLinks, ColdLink{hotPatchAt: pBagSh, coldTarget: coldStart})
+                            append(coldLinks, ColdLink{hotPatchAt: pTagF, coldTarget: coldStart})
+                            append(coldLinks, ColdLink{hotPatchAt: pNotFn, coldTarget: coldStart})
+                            append(coldLinks, ColdLink{hotPatchAt: pNotFcc, coldTarget: coldStart})
+                            append(coldLinks, ColdLink{hotPatchAt: pNotSmi, coldTarget: coldStart})
+                            append(coldLinks, ColdLink{hotPatchAt: pWide, coldTarget: coldStart})
+                            cb.addImm(x64_v3.RBX, winBytes)
+                            cb.movImm32(x64_v3.RDX, bx)
+                            cb.movImm32(x64_v3.RCX, argc)
+                            emitBridgeCall(cb, jit.bridgeAddr, SLOW_CALL_METH, fnId)
+                            cb.subImm(x64_v3.RBX, winBytes)
+                            append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: allDone})
+                            emitExcCheckAfterCall(jit, f, pc, hb, cb, coldLinks, hotLinks, mut &bcPatches, usesR13, isInline, inlineRetPatches)
+                            ctx.clear()
+                            continue
+                        }
+                    }
+                }
+            }
+
             // Fast Path 0: Zero-Bridge Native Inline `str.charCodeAt(i)` / `str.charAt(i)` (TAG_HSTR + TAG_ISTR)!
             if (strNatId == js_vm.NAT_STR_CHAR_CODE_AT || strNatId == js_vm.NAT_STR_CHAR_AT) && argc >= 1 {
                 let isCode = strNatId == js_vm.NAT_STR_CHAR_CODE_AT
@@ -8293,13 +8372,13 @@ fn emitBytecodeStream(
                 hb.cmp32Imm(x64_v3.R8, int(js_val.TAG16_HSTR))
                 let pNotHstr = hb.jccRel32(x64_v3.CC_NE)
 
-                // TAG_HSTR flat byte lookup
+                // TAG_HSTR flat byte lookup (2M heapStr + 2M symStr slots!)
                 hb.mov32RR(x64_v3.R9, x64_v3.RDX)
                 hb.and32Imm(x64_v3.R9, 0x7FFFFFFF)
-                hb.cmp32Imm(x64_v3.R9, 262144)
+                hb.cmp32Imm(x64_v3.R9, js_cage.HSTR_FLAT_HALF)
                 let pIdBig = hb.jccRel32(x64_v3.CC_AE)
-                hb.shr32Imm(x64_v3.RDX, 13)
-                hb.and32Imm(x64_v3.RDX, 0x40000)
+                hb.shr32Imm(x64_v3.RDX, 10)
+                hb.and32Imm(x64_v3.RDX, js_cage.HSTR_FLAT_HALF)
                 hb.or32RR(x64_v3.R9, x64_v3.RDX)
                 hb.shl32Imm(x64_v3.R9, 4)
                 hb.movImm64(x64_v3.R10, js_val.intBitsToU64(vm.h.hstrFlatAddr))
@@ -11423,6 +11502,22 @@ fn jitSlowBridge(op: int, fnId: int, arg1: int, arg2: int, accBits: int, rbxAddr
                     fastRet = js_val.u64BitsToInt(vm.callNativePub(nidE, bs, arg2, false))
                     fastHandled = true
                     return
+                } else if nidE >= js_vm.NAT_STR_FROM_CHAR && nidE <= js_vm.NAT_STR_SLICE {
+                    // LexJS v4: Zero-Nursery-sync express fast path for all non-allocating String natives!
+                    let bs = (rbxAddr - vm.vmStackAddr) >> 3
+                    let tv = vm.stkGet(bs)
+                    if nidE == js_vm.NAT_STR_FROM_CHAR || (!js_val.isObj(tv) && !js_val.isDomNode(tv)) {
+                        var primArgs = true
+                        for ai in 0..arg2 {
+                            let av = vm.stkGet(bs + 1 + ai)
+                            if js_val.isObj(av) || js_val.isDomNode(av) { primArgs = false; break }
+                        }
+                        if primArgs {
+                            fastRet = js_val.u64BitsToInt(vm.callNativePub(nidE, bs, arg2, false))
+                            fastHandled = true
+                            return
+                        }
+                    }
                 } else if nidE == js_vm.NAT_STR_REPLACE {
                     // LexJS v4: Express zero-Nursery-sync fast path for String.prototype.replace(re/str, non-fn)!
                     let bs = (rbxAddr - vm.vmStackAddr) >> 3
@@ -11466,6 +11561,36 @@ fn jitSlowBridge(op: int, fnId: int, arg1: int, arg2: int, accBits: int, rbxAddr
             if op == SLOW_CALL_METH {
                 let bs = (rbxAddr - vm.vmStackAddr) >> 3
                 let recvVal = vm.stkGet(bs)
+                if js_val.isStr(recvVal) && vm.h.readU32(js_cage.CAGE_STR_PROTO_DIRTY_OFF) == u32(0) {
+                    let sym = vm.ics.getKeySym(vm.functions[fnId].icBaseOff, arg1)
+                    let spSlot = vm.h.lookupSchemaSlot(vm.h.cellShape(vm.h.stringProtoOff), sym)
+                    if spSlot >= 0 {
+                        let mVal = vm.h.readObjSlot(vm.h.stringProtoOff, spSlot)
+                        if js_val.isObj(mVal) && vm.h.cellShape(js_val.asObjOff(mVal)) == js_cage.SCHEMA_NATIVE_FN {
+                            let nid = vm.h.cellAuxRaw(js_val.asObjOff(mVal))
+                            if nid >= js_vm.NAT_STR_CHAR_CODE_AT && nid <= js_vm.NAT_STR_SLICE {
+                                var primArgs = true
+                                for ai in 0..arg2 {
+                                    let av = vm.stkGet(bs + 1 + ai)
+                                    if js_val.isObj(av) || js_val.isDomNode(av) { primArgs = false; break }
+                                }
+                                if primArgs {
+                                    fastRet = js_val.u64BitsToInt(vm.callNativePub(nid, bs, arg2, false))
+                                    fastHandled = true
+                                    return
+                                }
+                            } else if nid == js_vm.NAT_STR_REPLACE && arg2 >= 2 {
+                                let a0 = vm.stkGet(bs + 1); let a1 = vm.stkGet(bs + 2)
+                                if !js_val.isObj(a1) && !js_val.isDomNode(a1) &&
+                                   ((!js_val.isObj(a0) && !js_val.isDomNode(a0)) || (js_val.isObj(a0) && vm.h.cellShape(js_val.asObjOff(a0)) == js_cage.SCHEMA_REGEXP)) {
+                                    fastRet = js_val.u64BitsToInt(vm.natStrReplace(recvVal, bs, arg2))
+                                    fastHandled = true
+                                    return
+                                }
+                            }
+                        }
+                    }
+                }
                 if js_val.isObj(recvVal) {
                     let rOff = js_val.asObjOff(recvVal)
                     let rSid = vm.h.cellShape(rOff)
