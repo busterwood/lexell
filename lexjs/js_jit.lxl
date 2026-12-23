@@ -7188,31 +7188,47 @@ fn emitBytecodeStream(
             }
 
             // Fast Path 2: Pre-warmed Monomorphic Constructor Shape Transition (`IC_FLAG_TRANS`, slot 0..6)
+            // LexJS v4: Reuses & chains R12 `softObjReg` (`oldShape -> newShape`) across consecutive `this.a = ...; this.b = ...;`!
             if st == 1 && fl == js_bc.IC_FLAG_TRANS && int(vm.ics.getSlot(icBase, bx, 0)) < 7 {
                 let oldShape = vm.ics.getShape(icBase, bx, 0)
                 let slot0 = int(vm.ics.getSlot(icBase, bx, 0))
                 let newShape = u32(vm.ics.getMonoPtr(icBase, bx) & u64(0xFFFFFFFF))
-                hb.movLoad64(x64_v3.RDX, x64_v3.RBX, objReg * 8)
-                let pTag = emitObjTagCheck(hb, x64_v3.RDX, x64_v3.RDX)
-                hb.cmpMem32ImmSib(x64_v3.R14, x64_v3.RDX, 1, 0, int(js_val.u32BitsToI32(oldShape)))
-                let pShape = hb.jccRel32(x64_v3.CC_NE)
+                var pTag = -1
+                var pShape = -1
+                if objReg < ctx.cap && ctx.softObjReg == objReg && ctx.softObjShape == oldShape {
+                    hb.test32RR(x64_v3.R12, x64_v3.R12)
+                    pTag = hb.jccRel32(x64_v3.CC_E)
+                } else {
+                    hb.movLoad64(x64_v3.RDX, x64_v3.RBX, objReg * 8)
+                    pTag = emitObjTagCheck(hb, x64_v3.RDX, x64_v3.R12)
+                    hb.cmpMem32ImmSib(x64_v3.R14, x64_v3.R12, 1, 0, int(js_val.u32BitsToI32(oldShape)))
+                    pShape = hb.jccRel32(x64_v3.CC_NE)
+                }
                 // If slot0 >= 3, verify AUX_FLAG_CAP7 is set so we never overrun a 32B cell!
                 var pCap = -1
                 if slot0 >= 3 {
-                    hb.movLoad32Sib(x64_v3.RCX, x64_v3.R14, x64_v3.RDX, 1, 4)
+                    hb.movLoad32Sib(x64_v3.RCX, x64_v3.R14, x64_v3.R12, 1, 4)
                     hb.andImm(x64_v3.RCX, 1)
                     hb.test32RR(x64_v3.RCX, x64_v3.RCX)
                     pCap = hb.jccRel32(x64_v3.CC_E)
                 }
-                hb.movStoreImm32Sib(x64_v3.R14, x64_v3.RDX, 1, 0, int(js_val.u32BitsToI32(newShape)))
-                hb.movStore64Sib(x64_v3.R14, x64_v3.RDX, 1, 8 + slot0 * 8, x64_v3.RAX)
-                if ctx.accType != TY_INT && ctx.accType != TY_F64 { emitCardBarrier(hb, x64_v3.RDX) }
+                hb.movStoreImm32Sib(x64_v3.R14, x64_v3.R12, 1, 0, int(js_val.u32BitsToI32(newShape)))
+                hb.movStore64Sib(x64_v3.R14, x64_v3.R12, 1, 8 + slot0 * 8, x64_v3.RAX)
+                if ctx.accType != TY_INT && ctx.accType != TY_F64 { emitCardBarrier(hb, x64_v3.R12) }
                 let resumePos = hb.pos()
+                if objReg < ctx.cap {
+                    ctx.softObjReg = objReg
+                    ctx.softObjShape = newShape
+                } else {
+                    ctx.softObjReg = -1
+                    ctx.softObjShape = js_val.NO_SHAPE
+                }
 
                 let coldStart = cb.pos()
                 append(coldLinks, ColdLink{hotPatchAt: pTag, coldTarget: coldStart})
-                append(coldLinks, ColdLink{hotPatchAt: pShape, coldTarget: coldStart})
+                if pShape >= 0 { append(coldLinks, ColdLink{hotPatchAt: pShape, coldTarget: coldStart}) }
                 if pCap >= 0 { append(coldLinks, ColdLink{hotPatchAt: pCap, coldTarget: coldStart}) }
+                cb.xor32RR(x64_v3.R12, x64_v3.R12)
                 emitMegaPropStoreStub(cb, hotLinks, vm.h.megaPropAddr, vm.h.megaTransAddr, vm.ics.getKeySym(icBase, bx), objReg, resumePos)
                 cb.movImm32(x64_v3.RDX, bx)
                 cb.movLoad64(x64_v3.RCX, x64_v3.RBX, objReg * 8)
@@ -8711,9 +8727,110 @@ fn emitBytecodeStream(
                     hb.movLoad32Sib(x64_v3.RCX, x64_v3.R14, x64_v3.RDX, 1, 0) // ecx = recv->shape_id
                 }
 
+                // LexJS v4: Merge 2..4 polymorphic lanes that all dispatch to the SAME inherited user JS method!
+                // Avoids 2-4x duplicate inlining/calls in ES5/ES6 hierarchies (DeltaBlue Constraints, RayTrace, Box2D)
+                // and unlocks full single-target inlining budget!
+                var mergedSameFn = false
+                if knownLane < 0 && nLanes >= 2 {
+                    let sl0 = vm.ics.getSlot(icBase, bx, 0)
+                    if (sl0 & u16(0x8000)) == u16(0) {
+                        var allSame = true
+                        for l in 0..nLanes {
+                            let shL = vm.ics.getShape(icBase, bx, l)
+                            if vm.ics.getSlot(icBase, bx, l) != sl0 || shL == js_cage.SCHEMA_ARRAY ||
+                               shL == js_cage.SCHEMA_MAP || shL == js_cage.SCHEMA_SET ||
+                               shL == js_cage.SCHEMA_WEAKMAP || shL == js_cage.SCHEMA_WEAKSET {
+                                allSame = false; break
+                            }
+                        }
+                        if allSame { mergedSameFn = true }
+                    }
+                }
                 var doneJmps: []int = withCapacity(nLanes)
                 var missPatches: []int = []
-                let laneLo = if knownLane >= 0 { knownLane } else { 0 }
+                if mergedSameFn {
+                    var hitJmps: []int = withCapacity(nLanes - 1)
+                    for l in 0..(nLanes - 1) {
+                        let shL = vm.ics.getShape(icBase, bx, l)
+                        hb.cmp32Imm(x64_v3.RCX, int(js_val.u32BitsToI32(shL)))
+                        append(mut &hitJmps, hb.jccRel32(x64_v3.CC_E))
+                    }
+                    let shLast = vm.ics.getShape(icBase, bx, nLanes - 1)
+                    hb.cmp32Imm(x64_v3.RCX, int(js_val.u32BitsToI32(shLast)))
+                    append(mut &missPatches, hb.jccRel32(x64_v3.CC_NE))
+                    let hitPos = hb.pos()
+                    for hi in 0..len(hitJmps) { hb.patchRel32(hitJmps[hi], hitPos) }
+
+                    let targetFn = int(vm.ics.getSlot(icBase, bx, 0))
+                    let tf = &vm.functions[targetFn]
+                    let subSrM = buildSubSrCtx(vm, srCtx, &dynRegSr, a, argc, pc, targetFn, inlineChain)
+                    let forceInlineM = subSrM.active && argc <= int(tf.arity) && isInlineableFn(tf, 64, inlineChain)
+                    let methMaxOps = if inlineDepth == 0 {
+                        if codeLen <= 256 { if tf.isLeaf { 48 } else { 32 } } else if tf.isLeaf { 20 } else { 0 }
+                    } else if inlineDepth == 1 && tf.isLeaf { 18 } else { 0 }
+                    if forceInlineM || (methMaxOps > 0 && argc <= int(tf.arity) && len(tf.code) <= inlineBudget && isInlineableFn(tf, methMaxOps, inlineChain)) {
+                        if !forceInlineM { inlineBudget -= len(tf.code) }
+                        jit.inlinedLeaves += 1
+                        if argc < int(tf.arity) {
+                            hb.movImm64(x64_v3.R9, js_val.JS_UNDEF)
+                            for k in argc..int(tf.arity) {
+                                hb.movStore64(x64_v3.RBX, winBytes + (1 + k) * 8, x64_v3.R9)
+                            }
+                        }
+                        hb.xor32RR(x64_v3.R12, x64_v3.R12)
+                        hb.addImm(x64_v3.RBX, winBytes)
+                        if !tf.isLeaf { emitStackHighUpdate(hb) }
+                        var leafRets: []int = withCapacity(4)
+                        let leafUsesR13 = tf.icCount > 0
+                        if leafUsesR13 {
+                            hb.push(x64_v3.R13)
+                            hb.movImm64(x64_v3.R13, js_val.intBitsToU64(vm.ics.icAddr(tf.icBaseOff)))
+                        }
+                        var subChain: []int = withCapacity(len(inlineChain) + 1)
+                        for ci in 0..len(inlineChain) { append(mut &subChain, inlineChain[ci]) }
+                        append(mut &subChain, targetFn)
+                        var leafOsrPcs: []int = []
+                        var leafOsrOffs: []int = []
+                        let emptyMask: []bool = []
+                        let emptyInts: []int = []
+                        var leafAbsH: []AbsLink = []
+                        var leafAbsC: []AbsLink = []
+                        var leafStubs: []LbbvStubRec = []
+                        var leafCPcs: []int = []
+                        var leafCOffs: []int = []
+                        var leafSitePcs: []int = []
+                        var leafSiteOffs: []int = []
+                        var leafSiteKinds: []byte = []
+                        emitBytecodeStream(jit, vm, targetFn, hb, cb, coldLinks, hotLinks, switchPatches, leafUsesR13, inlineDepth + 1, &subChain, inlineBudget, js_val.NO_SHAPE, mut &leafRets, mut &leafOsrPcs, mut &leafOsrOffs, &emptyMask, &emptyInts, &emptyInts, mut &leafAbsH, mut &leafAbsC, mut &leafStubs, mut &leafCPcs, mut &leafCOffs, 0, len(tf.code), mut &leafSitePcs, mut &leafSiteOffs, mut &leafSiteKinds, &subSrM)
+                        let leafEnd = hb.pos()
+                        for ri in 0..len(leafRets) { hb.patchRel32(leafRets[ri], leafEnd) }
+                        if leafUsesR13 { hb.pop(x64_v3.R13) }
+                        hb.subImm(x64_v3.RBX, winBytes)
+                    } else {
+                        if argc < int(tf.arity) {
+                            hb.movImm64(x64_v3.R9, js_val.JS_UNDEF)
+                            for k in argc..int(tf.arity) {
+                                hb.movStore64(x64_v3.RBX, winBytes + (1 + k) * 8, x64_v3.R9)
+                            }
+                        }
+                        hb.addImm(x64_v3.RBX, winBytes)
+                        hb.movImm64(x64_v3.R10, js_val.intBitsToU64(jit.fnTableAddr + targetFn * 16))
+                        hb.movLoad64(x64_v3.R10, x64_v3.R10, 0)
+                        hb.cmpImm(x64_v3.R10, 0)
+                        let pCompile = hb.jccRel32(x64_v3.CC_E)
+                        hb.callReg(x64_v3.R10)
+                        let afterC = hb.pos()
+                        hb.subImm(x64_v3.RBX, winBytes)
+
+                        let coldC = cb.pos()
+                        append(coldLinks, ColdLink{hotPatchAt: pCompile, coldTarget: coldC})
+                        cb.movImm32(x64_v3.RDX, targetFn)
+                        cb.movImm32(x64_v3.RCX, argc)
+                        emitBridgeCall(cb, jit.bridgeAddr, SLOW_CALL_METH_FN, fnId)
+                        append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: afterC})
+                    }
+                }
+                let laneLo = if mergedSameFn { nLanes } else if knownLane >= 0 { knownLane } else { 0 }
                 let laneHi = if knownLane >= 0 { knownLane + 1 } else { nLanes }
                 for lane in laneLo..laneHi {
                     let sh = vm.ics.getShape(icBase, bx, lane)
@@ -9031,7 +9148,8 @@ fn emitBytecodeStream(
                         let methMaxOps = if inlineDepth == 0 {
                             if nLanes == 1 || knownLane >= 0 {
                                 if codeLen <= 256 { if tf.isLeaf { 48 } else { 32 } } else if tf.isLeaf { 16 } else { 0 }
-                            } else if tf.isLeaf { 18 } else { 0 }
+                            } else if nLanes == 2 && codeLen <= 256 && tf.isLeaf { 28 }
+                            else if tf.isLeaf { 18 } else { 0 }
                         } else if inlineDepth == 1 && tf.isLeaf { 18 } else { 0 }
                         if forceInlineM || (methMaxOps > 0 && argc <= int(tf.arity) && len(tf.code) <= inlineBudget && isInlineableFn(tf, methMaxOps, inlineChain)) {
                             if !forceInlineM { inlineBudget -= len(tf.code) }
