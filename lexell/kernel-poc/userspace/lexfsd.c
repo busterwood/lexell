@@ -699,7 +699,8 @@ static inline int fs_all_durable(void) {
            !G.tx_ino_overflow && !G.flush_ino_overflow;
 }
 
-static int tx_commit(int crash_before_checkpoint, int do_checkpoint);
+static int dev_flush_barrier(void);
+static int tx_commit(int crash_before_checkpoint, int do_checkpoint, int flush_dev);
 static void dcache_invalidate_all(void);
 
 static void cache_invalidate_all(void) {
@@ -819,7 +820,7 @@ static int32_t alloc_cache_slot(void) {
         if (m->dirty) {
             if (m->is_meta) {
                 if (G.in_tx_commit) continue;
-                if (tx_commit(0, 1) != 0) return -1;
+                if (tx_commit(0, 1, 0) != 0) return -1;
                 if (!m->valid) return (int32_t)s;
                 if (m->pin_count > 0 || m->dirty) continue;
             } else {
@@ -2164,7 +2165,7 @@ static int checkpoint_journal(void) {
     return 0;
 }
 
-static int tx_commit(int crash_before_checkpoint, int do_checkpoint) {
+static int tx_commit(int crash_before_checkpoint, int do_checkpoint, int flush_dev) {
     flush_deferred_csums();
     if (G.tx_meta_cnt == 0) {
         int rc = flush_data_blocks();
@@ -2319,7 +2320,7 @@ static int tx_commit(int crash_before_checkpoint, int do_checkpoint) {
         jbd2_update_jsb_csum(G.jsb_buf);
     }
 
-    if (is_v3) {
+    if (is_v3 && !flush_dev) {
         /* JBD2 v3 checksums protect desc + every metadata block + commit: submit in 1 coalesced batch! */
         if (b1_cnt + (need_jsb ? 2 : 1) > MAX_BLK_BATCH) {
             if (flush_tx_batch1(batch1, &b1_cnt, data_slots, &d_cnt) != 0) {
@@ -2348,6 +2349,13 @@ static int tx_commit(int crash_before_checkpoint, int do_checkpoint) {
             G.in_tx_commit = 0;
             return -EIO;
         }
+        if (flush_dev) {
+            /* Ordered-data flush barrier: data + journal metadata + descriptor durable before commit. */
+            if (dev_flush_barrier() != 0) {
+                G.in_tx_commit = 0;
+                return -EIO;
+            }
+        }
         struct blk_batch_req batch2[2];
         int b2_cnt = 1;
         batch2[0].byte_off = G.part_offset + G.j_map[data_j] * 4096ULL;
@@ -2362,6 +2370,12 @@ static int tx_commit(int crash_before_checkpoint, int do_checkpoint) {
             b2_cnt = 2;
         }
         if (blk_batch_submit(batch2, b2_cnt) != 0) { G.in_tx_commit = 0; return -EIO; }
+        if (flush_dev && !crash_before_checkpoint) {
+            if (dev_flush_barrier() != 0) {
+                G.in_tx_commit = 0;
+                return -EIO;
+            }
+        }
     }
 
     G.j_used_blks += (uint32_t)(2 + G.tx_meta_cnt);
@@ -2399,7 +2413,7 @@ static int mark_tx_dirty(void) {
         if ((uint32_t)meta_lim > j_safe) meta_lim = (int)j_safe;
     }
     if (G.dirty_count >= dirty_thresh || G.tx_meta_cnt >= meta_lim) {
-        return tx_commit(0, 0);
+        return tx_commit(0, 0, 0);
     }
     return 0;
 }
@@ -2417,7 +2431,7 @@ static int dev_flush_barrier(void) {
 
 static int sync_tx(int do_checkpoint) {
     if (G.tx_dirty || G.tx_meta_cnt > 0 || (do_checkpoint && (G.dirty_count > 0 || G.j_has_uncheckpointed))) {
-        int rc = tx_commit(0, do_checkpoint);
+        int rc = tx_commit(0, do_checkpoint, 1);
         if (rc != 0) return rc;
     } else if (G.dirty_count > 0) {
         int rc = flush_data_blocks();
@@ -2440,7 +2454,7 @@ static int sync_ino(uint32_t ino, int is_datasync) {
         return 0; /* Inode data & metadata are already durable on disk! */
     }
     if (need_meta && (G.tx_dirty || G.tx_meta_cnt > 0)) {
-        int rc = tx_commit(0, 0);
+        int rc = tx_commit(0, 0, 1);
         if (rc != 0) return rc;
     } else if (has_data) {
         int rc = (G.dirty_data_count <= 2048U) ? flush_data_blocks() : flush_data_blocks_for_ino(ino);
@@ -3356,7 +3370,7 @@ static int op_write_ino(
                 allocated_or_extended = 1;
             }
             inode_update_csum_ex(ino, inop, allocated_or_extended);
-            if (tx_commit(0, 0) != 0) return -EIO;
+            if (tx_commit(0, 0, 0) != 0) return -EIO;
             ip = blk_get_meta_rw(iblk);
             if (!ip) return -EIO;
             ip_slot = (uint32_t)((ip - G.cache_arena) >> 12);
@@ -4300,7 +4314,7 @@ static void handle_request_inner(
             uint64_t end_off = 0;
             int w = op_write_ino(rino, 0, hdr->length, 0, data_buf, &end_off, LEXFS_DATA_MAX, NULL);
             if (w < 0) { hdr->resp_status = w; return; }
-            tx_commit(1, 0); /* Commits JBD2 and exits(99) WITHOUT checkpointing home metadata! */
+            tx_commit(1, 0, 1); /* Commits JBD2 and exits(99) WITHOUT checkpointing home metadata! */
             return;
         }
         int is_bulk = (hdr->flags & LEXFS_SLOT_F_BULK_WR) && bulk_wr_buf != NULL;

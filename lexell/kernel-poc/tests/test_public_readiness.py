@@ -565,6 +565,7 @@ def main() -> int:
             "[pub_ready] PASS: munmap writeback without msync + EOF writeCap preserved (256B)",
             "[pub_ready] PASS: child _exit(0) MAP_SHARED writeback visible to parent",
             "[pub_ready] PASS: writable MAP_SHARED on O_RDONLY rejected with EACCES",
+            "[pub_ready] PASS: ARCH_SET_GS/GET_GS/GET_FS + %gs:0 isolation across fork & switches",
             "[pub_ready] BOOT1 PASS",
             "[core 0] process exited cleanly with status 0",
         ]

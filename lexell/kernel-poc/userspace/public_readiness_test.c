@@ -7,8 +7,24 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+#define ARCH_SET_GS 0x1001
+#define ARCH_SET_FS 0x1002
+#define ARCH_GET_FS 0x1003
+#define ARCH_GET_GS 0x1004
+
+static uint64_t read_gs_qword0(void) {
+    uint64_t v = 0;
+    __asm__ volatile("movq %%gs:0, %0" : "=r"(v));
+    return v;
+}
+
+static void write_gs_qword0(uint64_t v) {
+    __asm__ volatile("movq %0, %%gs:0" : : "r"(v) : "memory");
+}
 
 static int g_fails = 0;
 
@@ -175,6 +191,73 @@ static void run_boot1(void) {
         if (rp != MAP_FAILED) munmap(rp, 4096);
         close(rfd);
         printf("[pub_ready] PASS: writable MAP_SHARED on O_RDONLY rejected with EACCES\n");
+        fflush(stdout);
+    }
+
+    /* 5. ARCH_SET_GS / ARCH_GET_GS / ARCH_GET_FS + %gs:0 isolation across fork & context switches */
+    {
+        uint64_t parent_tls[2] = {0x1122334455667788ULL, 0xCAFEBABE00000001ULL};
+        uint64_t child_tls[2]  = {0xAABBCCDDEEFF0011ULL, 0xDEAD0000BEEF0002ULL};
+        unsigned long got_fs = 0, got_gs = 0, orig_fs = 0;
+
+        CHECK(syscall(SYS_arch_prctl, ARCH_GET_FS, &orig_fs) == 0 && orig_fs != 0,
+              "ARCH_GET_FS returns valid nonzero musl FS base");
+        CHECK(syscall(SYS_arch_prctl, ARCH_SET_GS, (unsigned long)0xFFFF800000001000ULL) == -1 && errno == EINVAL,
+              "ARCH_SET_GS rejects kernel/non-canonical address with EINVAL");
+        CHECK(syscall(SYS_arch_prctl, ARCH_SET_FS, (unsigned long)0x0000800000000000ULL) == -1 && errno == EINVAL,
+              "ARCH_SET_FS rejects non-canonical address with EINVAL");
+        CHECK(syscall(SYS_arch_prctl, ARCH_SET_GS, (unsigned long)&parent_tls[0]) == 0,
+              "ARCH_SET_GS sets parent GS base");
+        CHECK(syscall(SYS_arch_prctl, ARCH_GET_GS, &got_gs) == 0 && got_gs == (unsigned long)&parent_tls[0],
+              "ARCH_GET_GS matches parent GS base");
+        CHECK(read_gs_qword0() == 0x1122334455667788ULL, "parent reads %gs:0");
+
+        int g_p2c[2], g_c2p[2];
+        CHECK(pipe(g_p2c) == 0 && pipe(g_c2p) == 0, "create gs isolation pipes");
+        pid_t gpid = fork();
+        CHECK(gpid >= 0, "fork gs child");
+        if (gpid == 0) {
+            close(g_p2c[1]);
+            close(g_c2p[0]);
+            unsigned long c_got = 0;
+            /* Child inherits parent gsBase on fork */
+            if (syscall(SYS_arch_prctl, ARCH_GET_GS, &c_got) != 0 || c_got != (unsigned long)&parent_tls[0]) _exit(20);
+            if (syscall(SYS_arch_prctl, ARCH_SET_GS, (unsigned long)&child_tls[0]) != 0) _exit(21);
+            if (syscall(SYS_arch_prctl, ARCH_GET_GS, &c_got) != 0 || c_got != (unsigned long)&child_tls[0]) _exit(22);
+            char tok = 'C';
+            if (write(g_c2p[1], &tok, 1) != 1) _exit(23);
+            for (int round = 0; round < 20; round++) {
+                if (read(g_p2c[0], &tok, 1) != 1) _exit(24);
+                uint64_t expected = 0xAABBCCDDEEFF0011ULL + (uint64_t)round;
+                if (read_gs_qword0() != expected) _exit(25);
+                write_gs_qword0(expected + 1ULL);
+                if (write(g_c2p[1], &tok, 1) != 1) _exit(26);
+            }
+            if (syscall(SYS_arch_prctl, ARCH_GET_FS, &got_fs) != 0 || got_fs != orig_fs) _exit(27);
+            _exit(0);
+        }
+        close(g_p2c[0]);
+        close(g_c2p[1]);
+        char tok = 0;
+        CHECK(read(g_c2p[0], &tok, 1) == 1 && tok == 'C', "gs child ready");
+        for (int round = 0; round < 20; round++) {
+            uint64_t expected = 0x1122334455667788ULL + (uint64_t)round;
+            CHECK(read_gs_qword0() == expected, "parent %gs:0 preserved across switch");
+            write_gs_qword0(expected + 1ULL);
+            CHECK(write(g_p2c[1], &tok, 1) == 1, "ping gs child");
+            CHECK(read(g_c2p[0], &tok, 1) == 1, "pong from gs child");
+        }
+        close(g_p2c[1]);
+        close(g_c2p[0]);
+        int gstatus = 0;
+        CHECK(waitpid(gpid, &gstatus, 0) == gpid && WIFEXITED(gstatus) && WEXITSTATUS(gstatus) == 0,
+              "gs child exited cleanly");
+        CHECK(syscall(SYS_arch_prctl, ARCH_GET_GS, &got_gs) == 0 && got_gs == (unsigned long)&parent_tls[0],
+              "parent GS base intact after child exit");
+        CHECK(syscall(SYS_arch_prctl, ARCH_GET_FS, &got_fs) == 0 && got_fs == orig_fs,
+              "parent FS base intact after GS switches");
+        CHECK(syscall(SYS_arch_prctl, ARCH_SET_GS, 0UL) == 0, "clear parent GS base");
+        printf("[pub_ready] PASS: ARCH_SET_GS/GET_GS/GET_FS + %%gs:0 isolation across fork & switches\n");
         fflush(stdout);
     }
 
