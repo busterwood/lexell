@@ -11,12 +11,29 @@ pre-scan, inexact `%`, dictionary-mode built-in prototypes). LEXJS.md has
 re-measured numbers: Octane geomean 12,098, V8 JIT 75,040 (6.2x);
 SunSpider 192.6 ms against 151.8 ms.
 
-Step 1 so far (geomean 12,938, 5.8x): bit ops on booleans and large doubles
-(zlib +14%), `.prototype` on closures (RayTrace +115%), one-pass
-assigned-name scan (Mandreel +3.5%). Closure creation was already fixed
-upstream. Still to do: env slots > 6, `new Array()`/`push`/`pop` inline,
-string truthiness, `.length` and concat, `|0` wrapping in Tier-2. The measurements below are from before
-the fixes, at 8f5c3647, so Box2D figures there are not valid.
+Step 1 done (geomean 13,713, 5.5x; SunSpider 190.7 ms): bit ops on booleans
+and large doubles, `.prototype` on closures, one-pass assigned-name scan,
+environments up to 64 slots, `new Array()` and the first `push` inline,
+global natives such as `parseInt` off the slow path, number and
+null/undefined/boolean `==`, string and double truthiness. Also the nursery
+may grow to 8 MiB while under 5% survives. Closure creation was already fixed
+upstream. The measurements below are from before the fixes, at 8f5c3647, so
+Box2D figures there are not valid.
+
+Measured and left (small or one benchmark only):
+- A runtime crossing costs about 280 cycles. Per-operation entry points would
+  gain a few percent, mostly on PdfJS.
+- Box2D calls its accessor properties through the runtime; an accessor inline
+  cache would gain perhaps 8% on it.
+- Typed arrays held in closure variables (zlib) are not specialised.
+- Tier-2 demotes int variables beyond 7 to boxed values, compares ints with
+  int constants in floating point, and boxes dead temporaries (`am3`: 9 ns an
+  iteration against node's 2.3).
+- `+` on strings crosses into the runtime (Splay 9M calls a run).
+
+What is left is mostly compiled-code quality (Richards is 98% compiled code and
+3.9x behind) and GC (Splay). That is step 3, and past it an optimising
+compiler.
 
 Known conformance gaps seen and left: integer `-0` prints as `0`; integers
 above 2^53 print in exponent form (and small ones as `e-08`); built-in methods
