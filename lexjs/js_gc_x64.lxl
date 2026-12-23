@@ -1,0 +1,850 @@
+// js_gc_x64: Native x86-64 Cheney Minor-GC Drain & Evacuator for LexJS v4 (Strict W^X)
+//
+// Eliminates per-object FFI/peek/poke/memcpy overhead during Minor GC greyQueue draining:
+//   - Direct inline x86-64 tzcnt bitmap Old-Gen allocation (both 32B cap3 and 64B cap7 cells!)
+//   - Direct inline 3-qword / 7-qword copy (zero C memcpy calls!)
+//   - Direct inline SCHEMA_ARRAY no-ref numeric array evacuation + Old-Gen var-slab bump!
+//   - Clean idempotent bailout to Lexell for exotic schemas, overflow aux, accessors, or page full!
+
+import "./js_val"
+import "./x64_v3"
+
+extern "c" fn cMmapGc(addr: ptr, length: int, prot: int, flags: int, fd: int, off: int): ptr as "mmap"
+extern "c" fn cMprotectGcAddr(addr: int, length: int, prot: int): int as "mprotect"
+extern "c" fn cMunmapGc(addr: ptr, length: int): int as "munmap"
+extern "c" fn cMemfdCreateGc(name: &str, flags: i32): i32 as "memfd_create"
+extern "c" fn cFtruncateGc(fd: i32, length: int): i32 as "ftruncate"
+extern "c" fn cCloseFdGc(fd: i32): i32 as "close"
+extern "c" fn cPtrAddrGc(p: ptr): int as "lxllib_ptr_addr"
+extern "c" fn cPokeByteGc(p: ptr, i: int, v: int) as "lxllib_poke"
+extern "c" fn cCallGc4(code: ptr, a0: int, a1: int, a2: int, a3: int): int as "lxllib_call_jit4"
+
+const PROT_READ: int      = 1
+const PROT_WRITE: int     = 2
+const PROT_EXEC: int      = 4
+const MAP_SHARED: int     = 1
+const MAP_PRIV_ANON: int  = 34
+const MFD_CLOEXEC: int    = 1
+const GC_CODE_BYTES: int  = 8192
+
+// Bailout reason codes returned in ctx[88] (and RAX):
+pub const GC_BAIL_DONE: int     = 0 // greyQueue fully drained (qHead == qTail)
+pub const GC_BAIL_CELL: int     = 1 // exotic cell/slot/overflow/varLimit: Lexell handles greyBuf[qHead]
+pub const GC_BAIL_PAGE32: int   = 2 // current Old-Gen page full for 32B alloc: Lexell switches page
+pub const GC_BAIL_PAGE64: int   = 3 // current Old-Gen page full for 64B pair alloc: Lexell switches page
+pub const GC_BAIL_QFULL: int    = 4 // greyBuf full (qTail >= qCap): Lexell grows greyBuf
+
+pub type GcX64 = record {
+    pub code: ptr
+}
+
+// Emit native x86-64 Cheney Minor-GC drain+evacuate loop for `nurseryFullMode && gcPhase == GC_IDLE`.
+// Calling convention: `cCallGc4(code, ctxAddr, cageAddr, greyBufAddr, 0)`
+//   ctx[0]  = qHead (int64, rw)
+//   ctx[8]  = qTail (int64, rw)
+//   ctx[16] = qCap (int64, ro)
+//   ctx[24] = schemaPropCntAddr (ptr -> u16[65536], ro)
+//   ctx[32] = pageBaseOff (u64, ro)
+//   ctx[40] = wordHint (u64, 0..31, rw)
+//   ctx[48] = freeCount (int64, rw)
+//   ctx[56] = oldLiveDelta (int64, rw)
+//   ctx[64] = oldVarTop (u64, rw)
+//   ctx[72] = oldVarLimit (u64, ro)
+//   ctx[80] = allocBitsAddr (ptr -> u64[32], rw)
+//   ctx[88] = bailCode (int64, wo)
+pub fn buildGcX64(nurseryBase: u32, nurseryHardEnd: u32, firstUserSchema: u32, schemaArray: u32, cardBase: u32, oldCellBase: u32, cap7Mask: u32): GcX64 {
+    let nBase = int(nurseryBase)
+    let nSize = int(nurseryHardEnd - nurseryBase)
+    let uSid = int(firstUserSchema)
+    let arrSid = int(schemaArray)
+    let cBase = int(cardBase)
+    let oBase = int(oldCellBase)
+    let c7Mask = int(js_val.u32BitsToI32(cap7Mask))
+
+    var b = x64_v3.newBuf(3500)
+
+    // Mode dispatch: a3 (RCX) == 0 -> Cheney Drain; a3 (RCX) != 0 -> Card Table Scanner (a3 = oldAllocArenaAddr)!
+    b.cmpImm(x64_v3.RCX, 0)
+    let pToScanCards = b.jccRel32(x64_v3.CC_NE)
+
+    // Prologue: save callee-saved regs (6 pushes = 48B, keeps RSP 16B-aligned)
+    b.push(x64_v3.RBX)
+    b.push(x64_v3.RBP)
+    b.push(x64_v3.R12)
+    b.push(x64_v3.R13)
+    b.push(x64_v3.R14)
+    b.push(x64_v3.R15)
+
+    // R12 = ctx, R14 = cage, R13 = greyBuf, R15 = qHead, RBP = qTail, RBX = allocBits
+    b.movRR(x64_v3.R12, x64_v3.RDI)
+    b.movRR(x64_v3.R14, x64_v3.RSI)
+    b.movRR(x64_v3.R13, x64_v3.RDX)
+    b.movLoad64(x64_v3.R15, x64_v3.R12, 0)
+    b.movLoad64(x64_v3.RBP, x64_v3.R12, 8)
+    b.movLoad64(x64_v3.RBX, x64_v3.R12, 80)
+
+    var bailCellJumps: []int = []
+    var bailPage32Jumps: []int = []
+    var bailPage64Jumps: []int = []
+    var bailQFullJumps: []int = []
+
+    // ---- Outer Cheney Loop: while R15 (qHead) < RBP (qTail) ----
+    let outerLoop = b.pos()
+    b.cmpRR(x64_v3.R15, x64_v3.RBP)
+    let pDone = b.jccRel32(x64_v3.CC_GE)
+    // Reset needsMajor flag at ctx[152] (set if cell has any Old-Gen TAG_OBJ or TAG_HSTR slot)
+    b.xor32RR(x64_v3.R10, x64_v3.R10)
+    b.movStore32(x64_v3.R12, 152, x64_v3.R10)
+
+    // RDI = cellOff = greyBuf[qHead]
+    b.movLoad32Sib(x64_v3.RDI, x64_v3.R13, x64_v3.R15, 4, 0)
+    // Load cell header: RAX = [R14 + RDI] (low32 = sid, high32 = rawAux)
+    b.movLoad64Sib(x64_v3.RAX, x64_v3.R14, x64_v3.RDI, 1, 0)
+    b.mov32RR(x64_v3.RDX, x64_v3.RAX) // edx = sid
+    b.cmp32Imm(x64_v3.RDX, uSid)
+    append(mut &bailCellJumps, b.jccRel32(x64_v3.CC_B)) // exotic schema -> Lexell
+    b.cmp32Imm(x64_v3.RDX, 65536)
+    append(mut &bailCellJumps, b.jccRel32(x64_v3.CC_AE)) // out of schemaPropCnt bounds -> Lexell
+
+    // RSI = propCount = schemaPropCnt[sid]
+    b.movLoad64(x64_v3.R11, x64_v3.R12, 24)
+    b.movzx16Sib(x64_v3.RSI, x64_v3.R11, x64_v3.RDX, 2, 0)
+
+    // Determine inline cap from rawAux bit 0 (cap7 ? 7 : 3)
+    b.shrImm(x64_v3.RAX, 32) // eax = rawAux
+    b.movImm32(x64_v3.RCX, 3)
+    b.mov32RR(x64_v3.R10, x64_v3.RAX)
+    b.and32Imm(x64_v3.R10, 1)
+    let pNotCap7Parent = b.jccRel32(x64_v3.CC_E)
+    b.movImm32(x64_v3.RCX, 7)
+    b.patchRel32(pNotCap7Parent, b.pos())
+
+    // If propCount > inlineCap, check if overflow aux exists -> bail to Lexell
+    b.cmp32RR(x64_v3.RSI, x64_v3.RCX)
+    let pParentNoOv = b.jccRel32(x64_v3.CC_BE)
+    b.and32Imm(x64_v3.RAX, -8)
+    b.test32RR(x64_v3.RAX, x64_v3.RAX)
+    append(mut &bailCellJumps, b.jccRel32(x64_v3.CC_NE)) // has overflow -> Lexell
+    b.mov32RR(x64_v3.RSI, x64_v3.RCX) // clamp to inlineCap
+    b.patchRel32(pParentNoOv, b.pos())
+
+    // ---- Inner Slot Loop: R8 = 0 .. RSI - 1 ----
+    b.xor32RR(x64_v3.R8, x64_v3.R8)
+    let slotLoop = b.pos()
+    b.cmp32RR(x64_v3.R8, x64_v3.RSI)
+    let pSlotsDone = b.jccRel32(x64_v3.CC_AE)
+
+    // Load slot val: R10 = cellOff + 8 + R8*8; R9 = [R14 + R10]
+    b.leaSib(x64_v3.R10, x64_v3.RDI, x64_v3.R8, 8, 8)
+    b.movLoad64Sib(x64_v3.R9, x64_v3.R14, x64_v3.R10, 1, 0)
+    b.movRR(x64_v3.R11, x64_v3.R9)
+    b.shrImm(x64_v3.R11, 48)
+    b.cmp32Imm(x64_v3.R11, int(js_val.TAG16_OBJ))
+    let pIsObj = b.jccRel32(x64_v3.CC_E)
+    b.cmp32Imm(x64_v3.R11, int(js_val.TAG16_HSTR))
+    let pIsHstr = b.jccRel32(x64_v3.CC_E)
+    b.cmp32Imm(x64_v3.R11, int(js_val.TAG16_ACCESSOR))
+    append(mut &bailCellJumps, b.jccRel32(x64_v3.CC_E))
+    let pSkipNotObj = b.jmpRel32()
+
+    b.patchRel32(pIsHstr, b.pos())
+    b.movImm32(x64_v3.R10, 1)
+    b.movStore32(x64_v3.R12, 152, x64_v3.R10)
+    let pSkipHstr = b.jmpRel32()
+
+    b.patchRel32(pIsObj, b.pos())
+    b.mov32RR(x64_v3.R9, x64_v3.R9) // R9 = zero-extended 32-bit oldOff
+    // Check isInNursery(R9): (R9 - nBase) < nSize (unsigned)
+    b.mov32RR(x64_v3.R11, x64_v3.R9)
+    b.sub32Imm(x64_v3.R11, nBase)
+    b.cmp32Imm(x64_v3.R11, nSize)
+    let pIsOldObj = b.jccRel32(x64_v3.CC_AE)
+    let pIsNurseryObj = b.jmpRel32()
+
+    b.patchRel32(pIsOldObj, b.pos())
+    b.movImm32(x64_v3.R10, 1)
+    b.movStore32(x64_v3.R12, 152, x64_v3.R10)
+    let pSkipNotNursery = b.jmpRel32()
+
+    b.patchRel32(pIsNurseryObj, b.pos())
+
+    // Load nursery child header: RDX = [R14 + R9]
+    b.movLoad64Sib(x64_v3.RDX, x64_v3.R14, x64_v3.R9, 1, 0)
+    b.mov32RR(x64_v3.RCX, x64_v3.RDX) // ecx = child sid
+    b.cmp32Imm(x64_v3.RCX, -1) // SHAPE_FORWARDED (0xFFFFFFFF)?
+    let pNotFwd = b.jccRel32(x64_v3.CC_NE)
+    // Fast Forwarded Hit: patch low 32 bits of parent slot & continue!
+    b.shrImm(x64_v3.RDX, 32)
+    b.movStore32Sib(x64_v3.R14, x64_v3.R10, 1, 0, x64_v3.RDX)
+    let pDoneFwd = b.jmpRel32()
+
+    b.patchRel32(pNotFwd, b.pos())
+    // Check child sid: >= FIRST_USER_SCHEMA (20) OR == SCHEMA_ARRAY (1)
+    b.cmp32Imm(x64_v3.RCX, uSid)
+    let pChildUser = b.jccRel32(x64_v3.CC_AE)
+    b.cmp32Imm(x64_v3.RCX, arrSid)
+    append(mut &bailCellJumps, b.jccRel32(x64_v3.CC_NE))
+
+    // ---- Subcase 2B: SCHEMA_ARRAY (no-ref numeric array, e.g. Splay leaf `[0..9]`) ----
+    // Check inline[1] == TAG_INT | 0 (HAS_REF == 0) AND inline[2] is not TAG_OBJ (no companion prop bag)
+    b.movLoad64Sib(x64_v3.R10, x64_v3.R14, x64_v3.R9, 1, 16)
+    b.movImm64(x64_v3.R11, js_val.TAG_INT)
+    b.cmpRR(x64_v3.R10, x64_v3.R11)
+    append(mut &bailCellJumps, b.jccRel32(x64_v3.CC_NE))
+    b.movLoad64Sib(x64_v3.R10, x64_v3.R14, x64_v3.R9, 1, 24)
+    b.shrImm(x64_v3.R10, 48)
+    b.cmp32Imm(x64_v3.R10, int(js_val.TAG16_OBJ))
+    append(mut &bailCellJumps, b.jccRel32(x64_v3.CC_E))
+    // Check rawAux & ~7 (if in nursery, check oldVarLimit BEFORE allocating Old-Gen cell!)
+    b.shrImm(x64_v3.RDX, 32) // edx = rawAux
+    b.and32Imm(x64_v3.RDX, -8) // edx = auxOff
+    b.test32RR(x64_v3.RDX, x64_v3.RDX)
+    let pArrNoAuxChk = b.jccRel32(x64_v3.CC_E)
+    b.mov32RR(x64_v3.R11, x64_v3.RDX)
+    b.sub32Imm(x64_v3.R11, nBase)
+    b.cmp32Imm(x64_v3.R11, nSize)
+    let pArrOldAuxChk = b.jccRel32(x64_v3.CC_AE)
+    b.movLoad32Sib(x64_v3.R10, x64_v3.R14, x64_v3.RDX, 1, 4) // capWords
+    b.shlImm(x64_v3.R10, 3)
+    b.addImm(x64_v3.R10, 8) // bytes = 8 + capWords * 8
+    b.movLoad64(x64_v3.R11, x64_v3.R12, 64) // oldVarTop
+    b.addRR(x64_v3.R10, x64_v3.R11) // newVarTop
+    b.movLoad64(x64_v3.R11, x64_v3.R12, 72) // oldVarLimit
+    b.cmpRR(x64_v3.R10, x64_v3.R11)
+    append(mut &bailCellJumps, b.jccRel32(x64_v3.CC_A))
+    b.patchRel32(pArrNoAuxChk, b.pos())
+    b.patchRel32(pArrOldAuxChk, b.pos())
+
+    // Inline allocOld32 -> RAX = newOff
+    b.movLoad64(x64_v3.R10, x64_v3.R12, 48) // freeCount
+    b.cmpImm(x64_v3.R10, 1)
+    append(mut &bailPage32Jumps, b.jccRel32(x64_v3.CC_L))
+    b.movLoad64(x64_v3.R11, x64_v3.R12, 40) // wi = wordHint
+    let arrWLoop = b.pos()
+    b.cmpImm(x64_v3.R11, 32)
+    append(mut &bailPage32Jumps, b.jccRel32(x64_v3.CC_AE))
+    b.movLoad64Sib(x64_v3.RAX, x64_v3.RBX, x64_v3.R11, 8, 0) // used
+    b.movRR(x64_v3.RDX, x64_v3.RAX)
+    b.not64R(x64_v3.RDX) // ~used
+    b.cmpImm(x64_v3.RDX, 0)
+    let pArrFound32 = b.jccRel32(x64_v3.CC_NE)
+    b.addImm(x64_v3.R11, 1)
+    b.patchRel32(b.jmpRel32(), arrWLoop)
+    b.patchRel32(pArrFound32, b.pos())
+    b.tzcnt64(x64_v3.RCX, x64_v3.RDX) // cl = bit
+    b.movImm32(x64_v3.RDX, 1)
+    b.shlCl(x64_v3.RDX)
+    b.orRR(x64_v3.RAX, x64_v3.RDX)
+    b.movStore64Sib(x64_v3.RBX, x64_v3.R11, 8, 0, x64_v3.RAX)
+    b.movStore64(x64_v3.R12, 40, x64_v3.R11) // wordHint = wi
+    b.subImm(x64_v3.R10, 1)
+    b.movStore64(x64_v3.R12, 48, x64_v3.R10) // freeCount -= 1
+    b.movLoad64(x64_v3.R10, x64_v3.R12, 96)  // markBitsAddr (non-zero during GC_MARK)
+    b.cmpImm(x64_v3.R10, 0)
+    let pArrSkipMark = b.jccRel32(x64_v3.CC_E)
+    b.movLoad64Sib(x64_v3.RAX, x64_v3.R10, x64_v3.R11, 8, 0)
+    b.orRR(x64_v3.RAX, x64_v3.RDX)
+    b.movStore64Sib(x64_v3.R10, x64_v3.R11, 8, 0, x64_v3.RAX)
+    b.patchRel32(pArrSkipMark, b.pos())
+    b.movLoad64(x64_v3.R10, x64_v3.R12, 56)
+    b.addImm(x64_v3.R10, 1)
+    b.movStore64(x64_v3.R12, 56, x64_v3.R10) // oldLiveDelta += 1
+    b.movRR(x64_v3.RAX, x64_v3.R11)
+    b.shlImm(x64_v3.RAX, 6)
+    b.addRR(x64_v3.RAX, x64_v3.RCX)
+    b.shlImm(x64_v3.RAX, 5)
+    b.movLoad32(x64_v3.RDX, x64_v3.R12, 32) // pageBaseOff
+    b.add32RR(x64_v3.RAX, x64_v3.RDX)       // RAX = newOff
+
+    // Write header SCHEMA_ARRAY (1) + copy 3 inline qwords
+    b.movImm64(x64_v3.RDX, u64(arrSid))
+    b.movStore64Sib(x64_v3.R14, x64_v3.RAX, 1, 0, x64_v3.RDX)
+    b.movLoad64Sib(x64_v3.R10, x64_v3.R14, x64_v3.R9, 1, 8)
+    b.movStore64Sib(x64_v3.R14, x64_v3.RAX, 1, 8, x64_v3.R10)
+    b.movLoad64Sib(x64_v3.R10, x64_v3.R14, x64_v3.R9, 1, 16)
+    b.movStore64Sib(x64_v3.R14, x64_v3.RAX, 1, 16, x64_v3.R10)
+    b.movLoad64Sib(x64_v3.R10, x64_v3.R14, x64_v3.R9, 1, 24)
+    b.movStore64Sib(x64_v3.R14, x64_v3.RAX, 1, 24, x64_v3.R10)
+
+    // Evacuate array aux var-slab if present
+    b.movLoad32Sib(x64_v3.RDX, x64_v3.R14, x64_v3.R9, 1, 4)
+    b.and32Imm(x64_v3.RDX, -8) // auxOff
+    b.test32RR(x64_v3.RDX, x64_v3.RDX)
+    let pArrAuxDone0 = b.jccRel32(x64_v3.CC_E)
+    b.mov32RR(x64_v3.R11, x64_v3.RDX)
+    b.sub32Imm(x64_v3.R11, nBase)
+    b.cmp32Imm(x64_v3.R11, nSize)
+    let pArrOldAux = b.jccRel32(x64_v3.CC_AE)
+
+    // Nursery aux -> bump oldVarTop, write [owner=newOff, capWords], copy capWords qwords!
+    b.movLoad32Sib(x64_v3.RCX, x64_v3.R14, x64_v3.RDX, 1, 4) // ecx = capWords
+    b.movLoad64(x64_v3.R11, x64_v3.R12, 64) // R11 = newAux = oldVarTop
+    b.mov32RR(x64_v3.R10, x64_v3.RCX)
+    b.shlImm(x64_v3.R10, 3)
+    b.addImm(x64_v3.R10, 8)
+    b.addRR(x64_v3.R10, x64_v3.R11)
+    b.movStore64(x64_v3.R12, 64, x64_v3.R10) // oldVarTop += 8 + capWords*8
+    b.movStore32Sib(x64_v3.R14, x64_v3.R11, 1, 0, x64_v3.RAX) // newAux.owner = newOff
+    b.movStore32Sib(x64_v3.R14, x64_v3.R11, 1, 4, x64_v3.RCX) // newAux.capWords = capWords
+    b.movStore32Sib(x64_v3.R14, x64_v3.RAX, 1, 4, x64_v3.R11) // newOff.aux = newAux
+    // Copy capWords qwords from [R14 + RDX + 8] to [R14 + R11 + 8]
+    b.test32RR(x64_v3.RCX, x64_v3.RCX)
+    let pArrCopyZero = b.jccRel32(x64_v3.CC_E)
+    b.leaSib(x64_v3.RDX, x64_v3.R14, x64_v3.RDX, 1, 8) // srcPtr
+    b.leaSib(x64_v3.R11, x64_v3.R14, x64_v3.R11, 1, 8) // dstPtr
+    let arrCopyLoop = b.pos()
+    b.sub32Imm(x64_v3.RCX, 1)
+    b.movLoad64Sib(x64_v3.R10, x64_v3.RDX, x64_v3.RCX, 8, 0)
+    b.movStore64Sib(x64_v3.R11, x64_v3.RCX, 8, 0, x64_v3.R10)
+    b.test32RR(x64_v3.RCX, x64_v3.RCX)
+    b.patchRel32(b.jccRel32(x64_v3.CC_NE), arrCopyLoop)
+    let pArrAuxDone1 = b.jmpRel32()
+
+    // Old-Gen aux -> update owner back-pointer
+    b.patchRel32(pArrOldAux, b.pos())
+    b.movStore32Sib(x64_v3.R14, x64_v3.RDX, 1, 0, x64_v3.RAX)
+    b.movStore32Sib(x64_v3.R14, x64_v3.RAX, 1, 4, x64_v3.RDX)
+
+    let arrAuxDone = b.pos()
+    b.patchRel32(pArrAuxDone0, arrAuxDone)
+    b.patchRel32(pArrCopyZero, arrAuxDone)
+    b.patchRel32(pArrAuxDone1, arrAuxDone)
+
+    // Write forwarding header to oldOff & patch parent slot (NO greyQueue push for no-ref array!)
+    b.movStoreImm32Sib(x64_v3.R14, x64_v3.R9, 1, 0, -1)
+    b.movStore32Sib(x64_v3.R14, x64_v3.R9, 1, 4, x64_v3.RAX)
+    b.leaSib(x64_v3.R10, x64_v3.RDI, x64_v3.R8, 8, 8)
+    b.movStore32Sib(x64_v3.R14, x64_v3.R10, 1, 0, x64_v3.RAX)
+    let pDoneArr = b.jmpRel32()
+
+    // ---- Subcase 2A: User-Schema Object (`sid >= FIRST_USER_SCHEMA`) ----
+    b.patchRel32(pChildUser, b.pos())
+    // Check qTail < qCap BEFORE allocating!
+    b.movLoad64(x64_v3.R10, x64_v3.R12, 16)
+    b.cmpRR(x64_v3.RBP, x64_v3.R10)
+    append(mut &bailQFullJumps, b.jccRel32(x64_v3.CC_AE))
+
+    // Check child has NO overflow aux (`(rawAux & ~7) == 0`)
+    b.shrImm(x64_v3.RDX, 32) // edx = rawAux
+    b.mov32RR(x64_v3.R10, x64_v3.RDX)
+    b.and32Imm(x64_v3.R10, -8)
+    b.test32RR(x64_v3.R10, x64_v3.R10)
+    append(mut &bailCellJumps, b.jccRel32(x64_v3.CC_NE)) // child has overflow -> Lexell
+
+    // Branch on cap7 (rawAux & 1)
+    b.and32Imm(x64_v3.RDX, 1)
+    let pChildCap7 = b.jccRel32(x64_v3.CC_NE)
+
+    // -- 32B User Cell Evacuation (cap7 == 0) --
+    b.movLoad64(x64_v3.R10, x64_v3.R12, 48) // freeCount
+    b.cmpImm(x64_v3.R10, 1)
+    append(mut &bailPage32Jumps, b.jccRel32(x64_v3.CC_L))
+    b.movLoad64(x64_v3.R11, x64_v3.R12, 40) // wi = wordHint
+    let u32Loop = b.pos()
+    b.cmpImm(x64_v3.R11, 32)
+    append(mut &bailPage32Jumps, b.jccRel32(x64_v3.CC_AE))
+    b.movLoad64Sib(x64_v3.RAX, x64_v3.RBX, x64_v3.R11, 8, 0)
+    b.movRR(x64_v3.RDX, x64_v3.RAX)
+    b.not64R(x64_v3.RDX)
+    b.cmpImm(x64_v3.RDX, 0)
+    let pU32Found = b.jccRel32(x64_v3.CC_NE)
+    b.addImm(x64_v3.R11, 1)
+    b.patchRel32(b.jmpRel32(), u32Loop)
+    b.patchRel32(pU32Found, b.pos())
+    b.tzcnt64(x64_v3.RCX, x64_v3.RDX)
+    b.movImm32(x64_v3.RDX, 1)
+    b.shlCl(x64_v3.RDX)
+    b.orRR(x64_v3.RAX, x64_v3.RDX)
+    b.movStore64Sib(x64_v3.RBX, x64_v3.R11, 8, 0, x64_v3.RAX)
+    b.movStore64(x64_v3.R12, 40, x64_v3.R11)
+    b.subImm(x64_v3.R10, 1)
+    b.movStore64(x64_v3.R12, 48, x64_v3.R10)
+    b.movLoad64(x64_v3.R10, x64_v3.R12, 96)
+    b.cmpImm(x64_v3.R10, 0)
+    let pU32SkipMark = b.jccRel32(x64_v3.CC_E)
+    b.movLoad64Sib(x64_v3.RAX, x64_v3.R10, x64_v3.R11, 8, 0)
+    b.orRR(x64_v3.RAX, x64_v3.RDX)
+    b.movStore64Sib(x64_v3.R10, x64_v3.R11, 8, 0, x64_v3.RAX)
+    b.patchRel32(pU32SkipMark, b.pos())
+    b.movLoad64(x64_v3.R10, x64_v3.R12, 56)
+    b.addImm(x64_v3.R10, 1)
+    b.movStore64(x64_v3.R12, 56, x64_v3.R10)
+    b.movRR(x64_v3.RAX, x64_v3.R11)
+    b.shlImm(x64_v3.RAX, 6)
+    b.addRR(x64_v3.RAX, x64_v3.RCX)
+    b.shlImm(x64_v3.RAX, 5)
+    b.movLoad32(x64_v3.RDX, x64_v3.R12, 32)
+    b.add32RR(x64_v3.RAX, x64_v3.RDX) // RAX = newOff
+
+    // Copy header + 3 inline qwords (32 bytes total!)
+    b.movLoad64Sib(x64_v3.R10, x64_v3.R14, x64_v3.R9, 1, 0)
+    b.movStore64Sib(x64_v3.R14, x64_v3.RAX, 1, 0, x64_v3.R10)
+    b.movLoad64Sib(x64_v3.R10, x64_v3.R14, x64_v3.R9, 1, 8)
+    b.movStore64Sib(x64_v3.R14, x64_v3.RAX, 1, 8, x64_v3.R10)
+    b.movLoad64Sib(x64_v3.R10, x64_v3.R14, x64_v3.R9, 1, 16)
+    b.movStore64Sib(x64_v3.R14, x64_v3.RAX, 1, 16, x64_v3.R10)
+    b.movLoad64Sib(x64_v3.R10, x64_v3.R14, x64_v3.R9, 1, 24)
+    b.movStore64Sib(x64_v3.R14, x64_v3.RAX, 1, 24, x64_v3.R10)
+
+    // Forward oldOff -> newOff, push newOff to greyBuf, patch parent slot!
+    b.movStoreImm32Sib(x64_v3.R14, x64_v3.R9, 1, 0, -1)
+    b.movStore32Sib(x64_v3.R14, x64_v3.R9, 1, 4, x64_v3.RAX)
+    b.movStore32Sib(x64_v3.R13, x64_v3.RBP, 4, 0, x64_v3.RAX)
+    b.addImm(x64_v3.RBP, 1)
+    b.leaSib(x64_v3.R10, x64_v3.RDI, x64_v3.R8, 8, 8)
+    b.movStore32Sib(x64_v3.R14, x64_v3.R10, 1, 0, x64_v3.RAX)
+    let pDoneU32 = b.jmpRel32()
+
+    // -- 64B Paired User Cell Evacuation (cap7 == 1, dedicated page64 at ctx[104..144]!) --
+    b.patchRel32(pChildCap7, b.pos())
+    b.movLoad64(x64_v3.R10, x64_v3.R12, 120) // page64Free
+    b.cmpImm(x64_v3.R10, 2)
+    append(mut &bailPage64Jumps, b.jccRel32(x64_v3.CC_L))
+    b.movLoad64(x64_v3.R11, x64_v3.R12, 112) // wi = page64WordHint
+    let u64Loop = b.pos()
+    b.cmpImm(x64_v3.R11, 32)
+    append(mut &bailPage64Jumps, b.jccRel32(x64_v3.CC_AE))
+    b.movLoad64(x64_v3.RCX, x64_v3.R12, 128) // page64AllocBits
+    b.movLoad64Sib(x64_v3.RAX, x64_v3.RCX, x64_v3.R11, 8, 0) // used
+    b.movRR(x64_v3.RDX, x64_v3.RAX)
+    b.shrImm(x64_v3.RDX, 1)
+    b.orRR(x64_v3.RDX, x64_v3.RAX)
+    b.not64R(x64_v3.RDX)
+    b.movImm64(x64_v3.RCX, u64(0x5555555555555555))
+    b.andRR(x64_v3.RDX, x64_v3.RCX) // pairFree
+    b.cmpImm(x64_v3.RDX, 0)
+    let pU64Found = b.jccRel32(x64_v3.CC_NE)
+    b.addImm(x64_v3.R11, 1)
+    b.patchRel32(b.jmpRel32(), u64Loop)
+    b.patchRel32(pU64Found, b.pos())
+    b.tzcnt64(x64_v3.RCX, x64_v3.RDX) // cl = even bit 0..62
+    b.movImm32(x64_v3.RDX, 3)
+    b.shlCl(x64_v3.RDX)
+    b.orRR(x64_v3.RAX, x64_v3.RDX)
+    b.movStore64(x64_v3.R12, 112, x64_v3.R11) // page64WordHint = wi
+    b.subImm(x64_v3.R10, 2)
+    b.movStore64(x64_v3.R12, 120, x64_v3.R10) // page64Free -= 2
+    b.movLoad64(x64_v3.R10, x64_v3.R12, 128)  // page64AllocBits
+    b.movStore64Sib(x64_v3.R10, x64_v3.R11, 8, 0, x64_v3.RAX)
+    b.movLoad64(x64_v3.R10, x64_v3.R12, 136)  // page64MarkBits
+    b.cmpImm(x64_v3.R10, 0)
+    let pU64SkipMark = b.jccRel32(x64_v3.CC_E)
+    b.movLoad64Sib(x64_v3.RAX, x64_v3.R10, x64_v3.R11, 8, 0)
+    b.orRR(x64_v3.RAX, x64_v3.RDX)
+    b.movStore64Sib(x64_v3.R10, x64_v3.R11, 8, 0, x64_v3.RAX)
+    b.patchRel32(pU64SkipMark, b.pos())
+    b.movLoad64(x64_v3.R10, x64_v3.R12, 144)  // page64LiveDelta
+    b.addImm(x64_v3.R10, 2)
+    b.movStore64(x64_v3.R12, 144, x64_v3.R10)
+    b.movRR(x64_v3.RAX, x64_v3.R11)
+    b.shlImm(x64_v3.RAX, 6)
+    b.addRR(x64_v3.RAX, x64_v3.RCX)
+    b.shlImm(x64_v3.RAX, 5)
+    b.movLoad32(x64_v3.RDX, x64_v3.R12, 104)  // page64Base
+    b.add32RR(x64_v3.RAX, x64_v3.RDX)         // RAX = newOff
+
+    // Copy header + 7 inline qwords (64 bytes total!)
+    for q in 0..8 {
+        b.movLoad64Sib(x64_v3.R10, x64_v3.R14, x64_v3.R9, 1, q * 8)
+        b.movStore64Sib(x64_v3.R14, x64_v3.RAX, 1, q * 8, x64_v3.R10)
+    }
+
+    // Forward oldOff -> newOff, push newOff to greyBuf, patch parent slot!
+    b.movStoreImm32Sib(x64_v3.R14, x64_v3.R9, 1, 0, -1)
+    b.movStore32Sib(x64_v3.R14, x64_v3.R9, 1, 4, x64_v3.RAX)
+    b.movStore32Sib(x64_v3.R13, x64_v3.RBP, 4, 0, x64_v3.RAX)
+    b.addImm(x64_v3.RBP, 1)
+    b.leaSib(x64_v3.R10, x64_v3.RDI, x64_v3.R8, 8, 8)
+    b.movStore32Sib(x64_v3.R14, x64_v3.R10, 1, 0, x64_v3.RAX)
+
+    // Next slot in cellOff
+    let nextSlot = b.pos()
+    b.patchRel32(pSkipNotObj, nextSlot)
+    b.patchRel32(pSkipHstr, nextSlot)
+    b.patchRel32(pSkipNotNursery, nextSlot)
+    b.patchRel32(pDoneFwd, nextSlot)
+    b.patchRel32(pDoneArr, nextSlot)
+    b.patchRel32(pDoneU32, nextSlot)
+    b.add32Imm(x64_v3.R8, 1)
+    b.patchRel32(b.jmpRel32(), slotLoop)
+
+    // Cell done: if needsMajor == 0, clear greyBuf[qHead] so GC_MARK skips redundant majorGreyQueue scan!
+    b.patchRel32(pSlotsDone, b.pos())
+    b.movLoad32(x64_v3.R10, x64_v3.R12, 152)
+    b.test32RR(x64_v3.R10, x64_v3.R10)
+    let pKeepForMajor = b.jccRel32(x64_v3.CC_NE)
+    b.movStoreImm32Sib(x64_v3.R13, x64_v3.R15, 4, 0, 0)
+    b.patchRel32(pKeepForMajor, b.pos())
+    b.addImm(x64_v3.R15, 1)
+    b.patchRel32(b.jmpRel32(), outerLoop)
+
+    // ---- Exit / Bail Epilogues ----
+    b.patchRel32(pDone, b.pos())
+    b.xor32RR(x64_v3.RAX, x64_v3.RAX)
+    let pCommonExit0 = b.jmpRel32()
+
+    let bCellPos = b.pos()
+    for ji in 0..len(bailCellJumps) { b.patchRel32(bailCellJumps[ji], bCellPos) }
+    b.movImm32(x64_v3.RAX, GC_BAIL_CELL)
+    let pCommonExit1 = b.jmpRel32()
+
+    let bP32Pos = b.pos()
+    for ji in 0..len(bailPage32Jumps) { b.patchRel32(bailPage32Jumps[ji], bP32Pos) }
+    b.movImm32(x64_v3.RAX, GC_BAIL_PAGE32)
+    let pCommonExit2 = b.jmpRel32()
+
+    let bP64Pos = b.pos()
+    for ji in 0..len(bailPage64Jumps) { b.patchRel32(bailPage64Jumps[ji], bP64Pos) }
+    b.movImm32(x64_v3.RAX, GC_BAIL_PAGE64)
+    let pCommonExit3 = b.jmpRel32()
+
+    let bQFullPos = b.pos()
+    for ji in 0..len(bailQFullJumps) { b.patchRel32(bailQFullJumps[ji], bQFullPos) }
+    b.movImm32(x64_v3.RAX, GC_BAIL_QFULL)
+
+    let commonExit = b.pos()
+    b.patchRel32(pCommonExit0, commonExit)
+    b.patchRel32(pCommonExit1, commonExit)
+    b.patchRel32(pCommonExit2, commonExit)
+    b.patchRel32(pCommonExit3, commonExit)
+    b.movStore64(x64_v3.R12, 0, x64_v3.R15) // qHead
+    b.movStore64(x64_v3.R12, 8, x64_v3.RBP) // qTail
+    b.movStore64(x64_v3.R12, 88, x64_v3.RAX) // bailCode
+    b.pop(x64_v3.R15)
+    b.pop(x64_v3.R14)
+    b.pop(x64_v3.R13)
+    b.pop(x64_v3.R12)
+    b.pop(x64_v3.RBP)
+    b.pop(x64_v3.RBX)
+    b.ret()
+
+    // =========================================================================
+    // Native x86-64 Dirty Card Table Scanner (`runScanCards`, called with a3 = oldAllocArenaAddr)
+    //   cardCtx[0]  = ci (firstCard -> updated on exit)
+    //   cardCtx[8]  = lastCard
+    //   cardCtx[16] = qTail (rw)
+    //   cardCtx[24] = qCap
+    //   cardCtx[32] = keepMajorBit (0 or 1)
+    //   cardCtx[40] = numPages
+    // =========================================================================
+    b.patchRel32(pToScanCards, b.pos())
+    b.push(x64_v3.RBX)
+    b.push(x64_v3.RBP)
+    b.push(x64_v3.R12)
+    b.push(x64_v3.R13)
+    b.push(x64_v3.R14)
+    b.push(x64_v3.R15)
+
+    b.movRR(x64_v3.R12, x64_v3.RDI) // cardCtx
+    b.movRR(x64_v3.R14, x64_v3.RSI) // cage
+    b.movRR(x64_v3.R13, x64_v3.RDX) // greyBuf
+    b.movRR(x64_v3.R15, x64_v3.RCX) // oldAllocArena
+    b.movLoad64(x64_v3.RBX, x64_v3.R12, 0)  // ci
+    b.movLoad64(x64_v3.RBP, x64_v3.R12, 16) // qTail
+
+    var cardQFullJumps: []int = []
+
+    let cardLoop = b.pos()
+    b.movLoad64(x64_v3.R10, x64_v3.R12, 8) // lastCard
+    b.cmpRR(x64_v3.RBX, x64_v3.R10)
+    let pCardsDone = b.jccRel32(x64_v3.CC_GE)
+
+    // Fast 8-card qword path if (ci & 7) == 0 && ci + 8 <= lastCard
+    b.mov32RR(x64_v3.R11, x64_v3.RBX)
+    b.and32Imm(x64_v3.R11, 7)
+    let pTryScalar1 = b.jccRel32(x64_v3.CC_NE)
+    b.movRR(x64_v3.RAX, x64_v3.RBX)
+    b.addImm(x64_v3.RAX, 8)
+    b.cmpRR(x64_v3.RAX, x64_v3.R10)
+    let pTryScalar2 = b.jccRel32(x64_v3.CC_G)
+
+    b.movLoad64Sib(x64_v3.RAX, x64_v3.R14, x64_v3.RBX, 1, cBase)
+    b.cmpImm(x64_v3.RAX, 0)
+    let pSkip8Zero = b.jccRel32(x64_v3.CC_E)
+
+    b.movImm64(x64_v3.RSI, u64(0x0101010101010101))
+    b.andRR(x64_v3.RSI, x64_v3.RAX) // RSI = minorMask
+    b.cmpImm(x64_v3.RSI, 0)
+    let pHasMinor8 = b.jccRel32(x64_v3.CC_NE)
+    // Only major bits set: clear if !keepMajorBit
+    b.movLoad64(x64_v3.R8, x64_v3.R12, 32)
+    b.cmpImm(x64_v3.R8, 0)
+    let pSkip8Keep = b.jccRel32(x64_v3.CC_NE)
+    b.xor32RR(x64_v3.RAX, x64_v3.RAX)
+    b.movStore64Sib(x64_v3.R14, x64_v3.RBX, 1, cBase, x64_v3.RAX)
+    let pSkip8Cleared = b.jmpRel32()
+
+    b.patchRel32(pHasMinor8, b.pos())
+    // Guard qTail + 128 <= qCap BEFORE clearing any card byte in this 8-card word!
+    b.movRR(x64_v3.R8, x64_v3.RBP)
+    b.addImm(x64_v3.R8, 128)
+    b.movLoad64(x64_v3.R9, x64_v3.R12, 24) // qCap
+    b.cmpRR(x64_v3.R8, x64_v3.R9)
+    append(mut &cardQFullJumps, b.jccRel32(x64_v3.CC_G))
+
+    // Clear minor card bits in the 8-card word
+    b.movLoad64(x64_v3.R8, x64_v3.R12, 32)
+    b.cmpImm(x64_v3.R8, 0)
+    let pClr8Zero = b.jccRel32(x64_v3.CC_E)
+    b.movImm64(x64_v3.R8, u64(0x0202020202020202))
+    b.andRR(x64_v3.RAX, x64_v3.R8)
+    b.movStore64Sib(x64_v3.R14, x64_v3.RBX, 1, cBase, x64_v3.RAX)
+    let pClr8Done = b.jmpRel32()
+    b.patchRel32(pClr8Zero, b.pos())
+    b.xor32RR(x64_v3.RAX, x64_v3.RAX)
+    b.movStore64Sib(x64_v3.R14, x64_v3.RBX, 1, cBase, x64_v3.RAX)
+    b.patchRel32(pClr8Done, b.pos())
+
+    // Loop over each set minor card byte in RSI
+    let dirty8Loop = b.pos()
+    b.tzcnt64(x64_v3.RCX, x64_v3.RSI) // cl = k * 8
+    b.movImm32(x64_v3.R8, 0xFF)
+    b.shlCl(x64_v3.R8)
+    b.not64R(x64_v3.R8)
+    b.andRR(x64_v3.RSI, x64_v3.R8)
+    b.shr32Imm(x64_v3.RCX, 3) // k = 0..7
+    b.mov32RR(x64_v3.RDI, x64_v3.RBX)
+    b.add32RR(x64_v3.RDI, x64_v3.RCX) // cardIdx = ci + k
+    b.shl32Imm(x64_v3.RDI, 9)         // RDI = cardOff
+
+    // Scan all allocated cells on cardOff (RDI) -> append cellOff to greyBuf[RBP++]
+    b.mov32RR(x64_v3.RAX, x64_v3.RDI)
+    b.sub32Imm(x64_v3.RAX, oBase)
+    b.shr32Imm(x64_v3.RAX, 16) // pageIdx
+    b.movLoad64(x64_v3.R8, x64_v3.R12, 40) // numPages
+    b.cmpRR(x64_v3.RAX, x64_v3.R8)
+    let pD8NextK1 = b.jccRel32(x64_v3.CC_AE)
+    b.mov32RR(x64_v3.R8, x64_v3.RDI)
+    b.and32Imm(x64_v3.R8, 0xFFFF)
+    b.shr32Imm(x64_v3.R8, 5) // unitStart (0..2047)
+    b.mov32RR(x64_v3.R9, x64_v3.R8)
+    b.shr32Imm(x64_v3.R9, 6) // w (0..31)
+    b.mov32RR(x64_v3.RCX, x64_v3.R8)
+    b.and32Imm(x64_v3.RCX, 63) // shift (0, 16, 32, 48)
+    b.shlImm(x64_v3.RAX, 5)
+    b.addRR(x64_v3.RAX, x64_v3.R9) // pageIdx*32 + w
+    b.movLoad64Sib(x64_v3.R9, x64_v3.R15, x64_v3.RAX, 8, 0)
+    b.shrCl(x64_v3.R9)
+    b.and32Imm(x64_v3.R9, 0xFFFF) // 16-bit allocated mask for this 512B card
+    b.test32RR(x64_v3.R9, x64_v3.R9)
+    let pD8NextK2 = b.jccRel32(x64_v3.CC_E)
+
+    let d8CellLoop = b.pos()
+    b.tzcnt32(x64_v3.RCX, x64_v3.R9) // cl = b (0..15)
+    b.mov32RR(x64_v3.R10, x64_v3.RCX)
+    b.shl32Imm(x64_v3.R10, 5)
+    b.add32RR(x64_v3.R10, x64_v3.RDI) // R10 = cellOff
+    b.movStore32Sib(x64_v3.R13, x64_v3.RBP, 4, 0, x64_v3.R10)
+    b.addImm(x64_v3.RBP, 1)
+    // Determine stepMask (3 if cap7, else 1)
+    b.movLoad64Sib(x64_v3.RAX, x64_v3.R14, x64_v3.R10, 1, 0)
+    b.mov32RR(x64_v3.RDX, x64_v3.RAX) // edx = sid
+    b.shrImm(x64_v3.RAX, 32)          // eax = rawAux
+    b.movImm32(x64_v3.R11, 1)
+    b.and32Imm(x64_v3.RAX, 1)
+    let pD8NotC7a = b.jccRel32(x64_v3.CC_E)
+    b.cmp32Imm(x64_v3.RDX, uSid)
+    let pD8IsC7 = b.jccRel32(x64_v3.CC_AE)
+    b.cmp32Imm(x64_v3.RDX, 32)
+    let pD8NotC7b = b.jccRel32(x64_v3.CC_AE)
+    b.mov32RR(x64_v3.R8, x64_v3.RCX) // save b
+    b.mov32RR(x64_v3.RCX, x64_v3.RDX)
+    b.movImm32(x64_v3.RAX, c7Mask)
+    b.shr32Cl(x64_v3.RAX)
+    b.mov32RR(x64_v3.RCX, x64_v3.R8) // restore b
+    b.and32Imm(x64_v3.RAX, 1)
+    let pD8NotC7c = b.jccRel32(x64_v3.CC_E)
+    b.patchRel32(pD8IsC7, b.pos())
+    b.movImm32(x64_v3.R11, 3)
+    let d8ClearBits = b.pos()
+    b.patchRel32(pD8NotC7a, d8ClearBits)
+    b.patchRel32(pD8NotC7b, d8ClearBits)
+    b.patchRel32(pD8NotC7c, d8ClearBits)
+    b.shl32Cl(x64_v3.R11)
+    b.not32R(x64_v3.R11)
+    b.and32RR(x64_v3.R9, x64_v3.R11)
+    b.test32RR(x64_v3.R9, x64_v3.R9)
+    b.patchRel32(b.jccRel32(x64_v3.CC_NE), d8CellLoop)
+
+    let d8NextK = b.pos()
+    b.patchRel32(pD8NextK1, d8NextK)
+    b.patchRel32(pD8NextK2, d8NextK)
+    b.cmpImm(x64_v3.RSI, 0)
+    b.patchRel32(b.jccRel32(x64_v3.CC_NE), dirty8Loop)
+
+    let adv8 = b.pos()
+    b.patchRel32(pSkip8Zero, adv8)
+    b.patchRel32(pSkip8Keep, adv8)
+    b.patchRel32(pSkip8Cleared, adv8)
+    b.addImm(x64_v3.RBX, 8)
+    b.patchRel32(b.jmpRel32(), cardLoop)
+
+    // Scalar 1-card tail path
+    let scalarCard = b.pos()
+    b.patchRel32(pTryScalar1, scalarCard)
+    b.patchRel32(pTryScalar2, scalarCard)
+    b.movzx8Sib(x64_v3.RAX, x64_v3.R14, x64_v3.RBX, 1, cBase)
+    b.mov32RR(x64_v3.R8, x64_v3.RAX)
+    b.and32Imm(x64_v3.R8, 1)
+    let pScNotMinor = b.jccRel32(x64_v3.CC_E)
+
+    b.movRR(x64_v3.R8, x64_v3.RBP)
+    b.addImm(x64_v3.R8, 16)
+    b.movLoad64(x64_v3.R9, x64_v3.R12, 24)
+    b.cmpRR(x64_v3.R8, x64_v3.R9)
+    append(mut &cardQFullJumps, b.jccRel32(x64_v3.CC_G))
+
+    b.movLoad64(x64_v3.R8, x64_v3.R12, 32)
+    b.cmpImm(x64_v3.R8, 0)
+    let pScClrZero = b.jccRel32(x64_v3.CC_E)
+    b.and32Imm(x64_v3.RAX, 2)
+    b.movStore8Sib(x64_v3.R14, x64_v3.RBX, 1, cBase, x64_v3.RAX)
+    let pScClrDone = b.jmpRel32()
+    b.patchRel32(pScClrZero, b.pos())
+    b.movStoreImm8Sib(x64_v3.R14, x64_v3.RBX, 1, cBase, byte(0))
+    b.patchRel32(pScClrDone, b.pos())
+
+    b.mov32RR(x64_v3.RDI, x64_v3.RBX)
+    b.shl32Imm(x64_v3.RDI, 9) // RDI = cardOff
+    b.mov32RR(x64_v3.RAX, x64_v3.RDI)
+    b.sub32Imm(x64_v3.RAX, oBase)
+    b.shr32Imm(x64_v3.RAX, 16)
+    b.movLoad64(x64_v3.R8, x64_v3.R12, 40)
+    b.cmpRR(x64_v3.RAX, x64_v3.R8)
+    let pScNext1 = b.jccRel32(x64_v3.CC_AE)
+    b.mov32RR(x64_v3.R8, x64_v3.RDI)
+    b.and32Imm(x64_v3.R8, 0xFFFF)
+    b.shr32Imm(x64_v3.R8, 5)
+    b.mov32RR(x64_v3.R9, x64_v3.R8)
+    b.shr32Imm(x64_v3.R9, 6)
+    b.mov32RR(x64_v3.RCX, x64_v3.R8)
+    b.and32Imm(x64_v3.RCX, 63)
+    b.shlImm(x64_v3.RAX, 5)
+    b.addRR(x64_v3.RAX, x64_v3.R9)
+    b.movLoad64Sib(x64_v3.R9, x64_v3.R15, x64_v3.RAX, 8, 0)
+    b.shrCl(x64_v3.R9)
+    b.and32Imm(x64_v3.R9, 0xFFFF)
+    b.test32RR(x64_v3.R9, x64_v3.R9)
+    let pScNext2 = b.jccRel32(x64_v3.CC_E)
+
+    let scCellLoop = b.pos()
+    b.tzcnt32(x64_v3.RCX, x64_v3.R9)
+    b.mov32RR(x64_v3.R10, x64_v3.RCX)
+    b.shl32Imm(x64_v3.R10, 5)
+    b.add32RR(x64_v3.R10, x64_v3.RDI)
+    b.movStore32Sib(x64_v3.R13, x64_v3.RBP, 4, 0, x64_v3.R10)
+    b.addImm(x64_v3.RBP, 1)
+    b.movLoad64Sib(x64_v3.RAX, x64_v3.R14, x64_v3.R10, 1, 0)
+    b.mov32RR(x64_v3.RDX, x64_v3.RAX)
+    b.shrImm(x64_v3.RAX, 32)
+    b.movImm32(x64_v3.R11, 1)
+    b.and32Imm(x64_v3.RAX, 1)
+    let pScNotC7a = b.jccRel32(x64_v3.CC_E)
+    b.cmp32Imm(x64_v3.RDX, uSid)
+    let pScIsC7 = b.jccRel32(x64_v3.CC_AE)
+    b.cmp32Imm(x64_v3.RDX, 32)
+    let pScNotC7b = b.jccRel32(x64_v3.CC_AE)
+    b.mov32RR(x64_v3.R8, x64_v3.RCX)
+    b.mov32RR(x64_v3.RCX, x64_v3.RDX)
+    b.movImm32(x64_v3.RAX, c7Mask)
+    b.shr32Cl(x64_v3.RAX)
+    b.mov32RR(x64_v3.RCX, x64_v3.R8)
+    b.and32Imm(x64_v3.RAX, 1)
+    let pScNotC7c = b.jccRel32(x64_v3.CC_E)
+    b.patchRel32(pScIsC7, b.pos())
+    b.movImm32(x64_v3.R11, 3)
+    let scClearBits = b.pos()
+    b.patchRel32(pScNotC7a, scClearBits)
+    b.patchRel32(pScNotC7b, scClearBits)
+    b.patchRel32(pScNotC7c, scClearBits)
+    b.shl32Cl(x64_v3.R11)
+    b.not32R(x64_v3.R11)
+    b.and32RR(x64_v3.R9, x64_v3.R11)
+    b.test32RR(x64_v3.R9, x64_v3.R9)
+    b.patchRel32(b.jccRel32(x64_v3.CC_NE), scCellLoop)
+    let pScDoneMinor = b.jmpRel32()
+
+    b.patchRel32(pScNotMinor, b.pos())
+    b.test32RR(x64_v3.RAX, x64_v3.RAX)
+    let pScNext3 = b.jccRel32(x64_v3.CC_E)
+    b.movLoad64(x64_v3.R8, x64_v3.R12, 32)
+    b.cmpImm(x64_v3.R8, 0)
+    let pScNext4 = b.jccRel32(x64_v3.CC_NE)
+    b.movStoreImm8Sib(x64_v3.R14, x64_v3.RBX, 1, cBase, byte(0))
+
+    let adv1 = b.pos()
+    b.patchRel32(pScNext1, adv1)
+    b.patchRel32(pScNext2, adv1)
+    b.patchRel32(pScDoneMinor, adv1)
+    b.patchRel32(pScNext3, adv1)
+    b.patchRel32(pScNext4, adv1)
+    b.addImm(x64_v3.RBX, 1)
+    b.patchRel32(b.jmpRel32(), cardLoop)
+
+    b.patchRel32(pCardsDone, b.pos())
+    b.xor32RR(x64_v3.RAX, x64_v3.RAX)
+    let pCardsExit0 = b.jmpRel32()
+
+    let cardQFullPos = b.pos()
+    for ji in 0..len(cardQFullJumps) { b.patchRel32(cardQFullJumps[ji], cardQFullPos) }
+    b.movImm32(x64_v3.RAX, 1)
+
+    let cardsExit = b.pos()
+    b.patchRel32(pCardsExit0, cardsExit)
+    b.movStore64(x64_v3.R12, 0, x64_v3.RBX)
+    b.movStore64(x64_v3.R12, 16, x64_v3.RBP)
+    b.pop(x64_v3.R15)
+    b.pop(x64_v3.R14)
+    b.pop(x64_v3.R13)
+    b.pop(x64_v3.R12)
+    b.pop(x64_v3.RBP)
+    b.pop(x64_v3.RBX)
+    b.ret()
+
+    // Strict W^X emission via memfd_create (unmap RW immediately after copy!), fallback mprotect
+    var rxPtr = nullPtr()
+    let fd = cMemfdCreateGc(&"lexjs_gc_x64", i32(MFD_CLOEXEC))
+    if fd >= i32(0) && cFtruncateGc(fd, GC_CODE_BYTES) == i32(0) {
+        let rw = cMmapGc(nullPtr(), GC_CODE_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, int(fd), 0)
+        let rx = cMmapGc(nullPtr(), GC_CODE_BYTES, PROT_READ | PROT_EXEC, MAP_SHARED, int(fd), 0)
+        let rwA = cPtrAddrGc(rw); let rxA = cPtrAddrGc(rx)
+        let _cl = cCloseFdGc(fd)
+        if rwA != 0 && rwA != -1 && rxA != 0 && rxA != -1 {
+            for i in 0..len(b.bytes) { cPokeByteGc(rw, i, int(b.bytes[i])) }
+            let _urw = cMunmapGc(rw, GC_CODE_BYTES)
+            rxPtr = rx
+        } else {
+            if rwA != 0 && rwA != -1 { let _u1 = cMunmapGc(rw, GC_CODE_BYTES) }
+            if rxA != 0 && rxA != -1 { let _u2 = cMunmapGc(rx, GC_CODE_BYTES) }
+        }
+    } else if fd >= i32(0) {
+        let _cl = cCloseFdGc(fd)
+    }
+    if isNull(rxPtr) {
+        let rw = cMmapGc(nullPtr(), GC_CODE_BYTES, PROT_READ | PROT_WRITE, MAP_PRIV_ANON, -1, 0)
+        let rwA = cPtrAddrGc(rw)
+        if rwA != 0 && rwA != -1 {
+            for i in 0..len(b.bytes) { cPokeByteGc(rw, i, int(b.bytes[i])) }
+            let _rx = cMprotectGcAddr(rwA, GC_CODE_BYTES, PROT_READ | PROT_EXEC)
+            rxPtr = rw
+        }
+    }
+    return GcX64{code: rxPtr}
+}
+
+pub fn (g: &GcX64) runDrain(ctxAddr: int, cageAddr: int, greyBufAddr: int): int {
+    if isNull(g.code) { return GC_BAIL_CELL }
+    return cCallGc4(g.code, ctxAddr, cageAddr, greyBufAddr, 0)
+}
+
+pub fn (g: &GcX64) runScanCards(cardCtxAddr: int, cageAddr: int, greyBufAddr: int, oldAllocArenaAddr: int): int {
+    if isNull(g.code) { return 1 }
+    return cCallGc4(g.code, cardCtxAddr, cageAddr, greyBufAddr, oldAllocArenaAddr)
+}
+
+pub fn (g: mut &GcX64) destroy() {
+    if !isNull(g.code) {
+        let _u = cMunmapGc(g.code, GC_CODE_BYTES)
+        g.code = nullPtr()
+    }
+}

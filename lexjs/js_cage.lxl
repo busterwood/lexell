@@ -14,6 +14,7 @@ import "math"
 import "strings"
 import "time"
 import "./js_val"
+import "./js_gc_x64"
 
 extern "c" fn cMmap(addr: ptr, length: int, prot: int, flags: int, fd: int, off: int): ptr as "mmap"
 extern "c" fn cMprotectAddr(addr: int, length: int, prot: int): int as "mprotect"
@@ -86,6 +87,12 @@ pub const CAGE_ISTR_SYM_OFF: u32         = 0x00010800
 pub const ISTR_SYM_MASK: int             = 2047
 pub const SCHEMA_PROTO_SLOTS: int       = 65536
 pub const SCHEMA_PROTO_BYTES: int       = SCHEMA_PROTO_SLOTS * 4
+pub const SCHEMA_PROPCNT_BYTES: int     = SCHEMA_PROTO_SLOTS * 2
+pub const GC_SCRATCH_BYTES: int         = 4096
+pub const GC_GREY_CAP: int              = 524288 // 512K u32 entries (2 MiB MAP_NORESERVE)
+pub const GC_GREY_BYTES: int            = GC_GREY_CAP * 4
+pub const OLD_ALLOC_MAX_PAGES: int      = 40960 // covers entire 2.5 GiB Old-Gen cell space
+pub const OLD_ALLOC_ARENA_BYTES: int    = OLD_ALLOC_MAX_PAGES * 256
 pub const MEGA_CACHE_SLOTS: int         = 16384
 pub const MEGA_CACHE_BYTES: int         = MEGA_CACHE_SLOTS * 16
 pub const HSTR_FLAT_SLOTS: int          = 524288
@@ -343,6 +350,16 @@ pub type Heap = record {
     pub hostGcVisitHook: Option[fn(mut &Heap, bool)]
     pub hostGcBusyHook: Option[fn(): bool]
     pub maxHeapBytes: int
+    // LexJS v4: Native x86-64 Cheney Minor-GC drain accelerator + flat schema propCount table
+    pub schemaPropCnt: ptr
+    pub schemaPropCntAddr: int
+    pub oldAllocArena: ptr
+    pub oldAllocArenaAddr: int
+    pub gcScratch: ptr
+    pub gcScratchAddr: int
+    pub gcGreyBuf: ptr
+    pub gcGreyBufAddr: int
+    pub gcX64: js_gc_x64.GcX64
     pub oomFlag: bool
     pub oldVarHighWater: u32
     pub arrayBufs: []ArrayBufSlot
@@ -369,6 +386,8 @@ fn (h: &Heap) majorThresholdFloor(): int {
     if f > 4194304 { return 4194304 }
     return f
 }
+
+pub fn emptyGcX64(): js_gc_x64.GcX64 { return js_gc_x64.GcX64{code: nullPtr()} }
 
 pub fn newHeap(): Heap {
     let cage = cMmap(nullPtr(), CAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)
@@ -410,6 +429,19 @@ pub fn newHeap(): Heap {
     let sdArena = cMmap(nullPtr(), STR_DATA_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)
     let sdAddr = cPtrAddr(sdArena)
     if sdAddr == 0 || sdAddr == -1 { panic("js_cage: strDataArena mmap failed") }
+    let spcTable = cMmap(nullPtr(), SCHEMA_PROPCNT_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)
+    let spcAddr = cPtrAddr(spcTable)
+    if spcAddr == 0 || spcAddr == -1 { panic("js_cage: schemaPropCnt mmap failed") }
+    let oaArena = cMmap(nullPtr(), OLD_ALLOC_ARENA_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)
+    let oaAddr = cPtrAddr(oaArena)
+    if oaAddr == 0 || oaAddr == -1 { panic("js_cage: oldAllocArena mmap failed") }
+    let gcScr = cMmap(nullPtr(), GC_SCRATCH_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
+    let gcScrAddr = cPtrAddr(gcScr)
+    if gcScrAddr == 0 || gcScrAddr == -1 { panic("js_cage: gcScratch mmap failed") }
+    let gcGb = cMmap(nullPtr(), GC_GREY_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)
+    let gcGbAddr = cPtrAddr(gcGb)
+    if gcGbAddr == 0 || gcGbAddr == -1 { panic("js_cage: gcGreyBuf mmap failed") }
+    let gcX64 = js_gc_x64.buildGcX64(NURSERY_BASE, NURSERY_HARD_END, FIRST_USER_SCHEMA, SCHEMA_ARRAY, CARD_BASE, OLD_CELL_BASE, CAP7_MASK)
     var h = Heap{
         cage: cage,
         cageAddr: addr,
@@ -528,6 +560,15 @@ pub fn newHeap(): Heap {
         hostGcVisitHook: None,
         hostGcBusyHook: None,
         maxHeapBytes: 256 * 1024 * 1024,
+        schemaPropCnt: spcTable,
+        schemaPropCntAddr: spcAddr,
+        oldAllocArena: oaArena,
+        oldAllocArenaAddr: oaAddr,
+        gcScratch: gcScr,
+        gcScratchAddr: gcScrAddr,
+        gcGreyBuf: gcGb,
+        gcGreyBufAddr: gcGbAddr,
+        gcX64: gcX64,
         oomFlag: false,
         oldVarHighWater: OLD_VAR_BASE,
         arrayBufs: withCapacity(16),
@@ -598,6 +639,15 @@ pub fn (h: mut &Heap) setSchemaProto(sid: u32, protoOff: u32) {
     }
     if idx >= 0 && idx < SCHEMA_PROTO_SLOTS && !isNull(h.schemaProto) {
         cPokeI32(h.schemaProto, idx, int(js_val.u32BitsToI32(protoOff)))
+    }
+}
+
+fn (h: mut &Heap) setSchemaPropCnt(sid: u32, cnt: int) {
+    let idx = int(sid)
+    if idx >= 0 && idx < SCHEMA_PROTO_SLOTS && !isNull(h.schemaPropCnt) {
+        let byteOff = idx * 2
+        cPokeByte(h.schemaPropCnt, byteOff, cnt & 0xFF)
+        cPokeByte(h.schemaPropCnt, byteOff + 1, (cnt >> 8) & 0xFF)
     }
 }
 
@@ -852,6 +902,27 @@ pub fn (h: mut &Heap) destroy() {
         h.schemaInitFn = nullPtr()
         h.schemaInitFnAddr = 0
     }
+    h.gcX64.destroy()
+    if !isNull(h.gcGreyBuf) {
+        let _rgb = cMunmap(h.gcGreyBuf, GC_GREY_BYTES)
+        h.gcGreyBuf = nullPtr()
+        h.gcGreyBufAddr = 0
+    }
+    if !isNull(h.gcScratch) {
+        let _rgs = cMunmap(h.gcScratch, GC_SCRATCH_BYTES)
+        h.gcScratch = nullPtr()
+        h.gcScratchAddr = 0
+    }
+    if !isNull(h.schemaPropCnt) {
+        let _rspc = cMunmap(h.schemaPropCnt, SCHEMA_PROPCNT_BYTES)
+        h.schemaPropCnt = nullPtr()
+        h.schemaPropCntAddr = 0
+    }
+    if !isNull(h.oldAllocArena) {
+        let _roa = cMunmap(h.oldAllocArena, OLD_ALLOC_ARENA_BYTES)
+        h.oldAllocArena = nullPtr()
+        h.oldAllocArenaAddr = 0
+    }
     if !isNull(h.schemaProto) {
         let _r2 = cMunmap(h.schemaProto, SCHEMA_PROTO_BYTES)
         h.schemaProto = nullPtr()
@@ -1001,6 +1072,7 @@ fn (h: mut &Heap) allocOldCellRaw(shapeId: u32, cap7: bool): u32 {
                     let mask = u64(1) << bit
                     let nu = used | mask
                     h.oldPages[pi].allocBits[wi] = nu
+                    pokeU64(h.oldAllocArena, pi * WORDS_PER_PAGE + wi, nu)
                     if nu == allOnes && wi + 1 < WORDS_PER_PAGE { h.oldPages[pi].wordHint = wi + 1 }
                     h.oldPages[pi].freeCount -= 1
                     h.oldLiveCells += 1
@@ -1021,7 +1093,9 @@ fn (h: mut &Heap) allocOldCellRaw(shapeId: u32, cap7: bool): u32 {
                     if pairFree != u64(0) {
                         let bit = int(pairFree.trailingZeros())
                         let mask = u64(3) << bit
-                        h.oldPages[pi].allocBits[wi] = used | mask
+                        let nu2 = used | mask
+                        h.oldPages[pi].allocBits[wi] = nu2
+                        pokeU64(h.oldAllocArena, pi * WORDS_PER_PAGE + wi, nu2)
                         h.oldPages[pi].freeCount -= 2
                         h.oldLiveCells += 2
                         let off = h.oldPages[pi].baseOff + u32((wi * 64 + bit) * 32)
@@ -1036,11 +1110,12 @@ fn (h: mut &Heap) allocOldCellRaw(shapeId: u32, cap7: bool): u32 {
 
     let needUnits = if cap7 { 2 } else { 1 }
     var startPi = if cap7 { h.oldAllocHint64 } else { h.oldAllocHint }
-    if startPi < 0 || startPi >= nPages { startPi = 0 }
-    for step in 0..nPages {
-        var pi = startPi + step
-        if pi >= nPages { pi -= nPages }
-        if h.oldPages[pi].freeCount < needUnits || (cap7 && h.oldPages[pi].noPair) { continue }
+    if startPi < 0 { startPi = 0 }
+    for pi in startPi..nPages {
+        if h.oldPages[pi].freeCount < needUnits || (cap7 && h.oldPages[pi].noPair) {
+            if !cap7 { h.oldAllocHint = pi + 1 } else { h.oldAllocHint64 = pi + 1 }
+            continue
+        }
         let startWi = h.oldPages[pi].wordHint
         for wstep in 0..WORDS_PER_PAGE {
             var wi = startWi + wstep
@@ -1051,7 +1126,9 @@ fn (h: mut &Heap) allocOldCellRaw(shapeId: u32, cap7: bool): u32 {
                 let freeBits = ~used
                 let bit = int(freeBits.trailingZeros())
                 let mask = u64(1) << bit
-                h.oldPages[pi].allocBits[wi] = used | mask
+                let nu3 = used | mask
+                h.oldPages[pi].allocBits[wi] = nu3
+                pokeU64(h.oldAllocArena, pi * WORDS_PER_PAGE + wi, nu3)
                 h.oldPages[pi].freeCount -= 1
                 h.oldPages[pi].wordHint = wi
                 h.oldLiveCells += 1
@@ -1066,7 +1143,9 @@ fn (h: mut &Heap) allocOldCellRaw(shapeId: u32, cap7: bool): u32 {
                 if pairFree != u64(0) {
                     let bit = int(pairFree.trailingZeros())
                     let mask = u64(3) << bit
-                    h.oldPages[pi].allocBits[wi] = used | mask
+                    let nu4 = used | mask
+                    h.oldPages[pi].allocBits[wi] = nu4
+                    pokeU64(h.oldAllocArena, pi * WORDS_PER_PAGE + wi, nu4)
                     h.oldPages[pi].freeCount -= 2
                     h.oldPages[pi].wordHint = wi
                     h.oldLiveCells += 2
@@ -1078,12 +1157,18 @@ fn (h: mut &Heap) allocOldCellRaw(shapeId: u32, cap7: bool): u32 {
                 }
             }
         }
-        if cap7 { h.oldPages[pi].noPair = true }
+        if cap7 {
+            h.oldPages[pi].noPair = true
+            h.oldAllocHint64 = pi + 1
+        } else {
+            h.oldAllocHint = pi + 1
+        }
     }
     let pi = h.addOldPage()
     if !cap7 {
         h.oldAllocHint = pi
         h.oldPages[pi].allocBits[0] = u64(1)
+        pokeU64(h.oldAllocArena, pi * WORDS_PER_PAGE, u64(1))
         h.oldPages[pi].freeCount -= 1
         h.oldLiveCells += 1
         let off = h.oldPages[pi].baseOff
@@ -1093,6 +1178,7 @@ fn (h: mut &Heap) allocOldCellRaw(shapeId: u32, cap7: bool): u32 {
     }
     h.oldAllocHint64 = pi
     h.oldPages[pi].allocBits[0] = u64(3)
+    pokeU64(h.oldAllocArena, pi * WORDS_PER_PAGE, u64(3))
     h.oldPages[pi].freeCount -= 2
     h.oldLiveCells += 2
     let off = h.oldPages[pi].baseOff
@@ -1609,23 +1695,37 @@ pub fn (h: mut &Heap) strSliceVal(v: js_val.JsVal, a: int, b: int): js_val.JsVal
 // Lazy Rope concatenation (> 32B uses O(1) Rope; <= 6B stays inline zero-alloc; 7..32B flat)
 pub fn (h: mut &Heap) concatStr(a: js_val.JsVal, b: js_val.JsVal): js_val.JsVal {
     var la = 0
+    var utfA = false
     if a >= js_val.TAG_ISTR_BASE && a <= js_val.TAG_ISTR_MAX {
         la = int(((a >> 48) & u64(0xFFFF)) - u64(js_val.TAG16_ISTR_BASE))
     } else if (a & js_val.TAG_MASK) == js_val.TAG_HSTR {
         let id = int(js_val.hstrId(a))
-        la = if js_val.hstrIsHeap(a) { int(h.heapStrs[id].byteLen) } else { len(h.symNames[id]) }
+        if js_val.hstrIsHeap(a) {
+            la = int(h.heapStrs[id].byteLen)
+            utfA = (h.heapStrs[id].flags & HSTR_UTF8) != byte(0)
+        } else {
+            la = len(h.symNames[id])
+            utfA = h.symAscii[id] == byte(3)
+        }
     }
     if la == 0 { return b }
     var lb = 0
+    var utfB = false
     if b >= js_val.TAG_ISTR_BASE && b <= js_val.TAG_ISTR_MAX {
         lb = int(((b >> 48) & u64(0xFFFF)) - u64(js_val.TAG16_ISTR_BASE))
     } else if (b & js_val.TAG_MASK) == js_val.TAG_HSTR {
         let id = int(js_val.hstrId(b))
-        lb = if js_val.hstrIsHeap(b) { int(h.heapStrs[id].byteLen) } else { len(h.symNames[id]) }
+        if js_val.hstrIsHeap(b) {
+            lb = int(h.heapStrs[id].byteLen)
+            utfB = (h.heapStrs[id].flags & HSTR_UTF8) != byte(0)
+        } else {
+            lb = len(h.symNames[id])
+            utfB = h.symAscii[id] == byte(3)
+        }
     }
     if lb == 0 { return a }
     let tot = la + lb
-    let hasUtf8 = h.isUtf8Str(a) || h.isUtf8Str(b)
+    let hasUtf8 = utfA || utfB
     if tot <= 6 && !hasUtf8 {
         let pay = (a & js_val.PAYLOAD_MASK) | ((b & js_val.PAYLOAD_MASK) << (la * 8))
         return (js_val.TAG_ISTR_BASE + (u64(tot) << 48)) | pay
@@ -1641,7 +1741,7 @@ pub fn (h: mut &Heap) concatStr(a: js_val.JsVal, b: js_val.JsVal): js_val.JsVal 
     h.heapStrs[idx].flags = fl
     h.heapStrs[idx].byteLen = u32(tot)
     h.heapStrs[idx].hash = u32(0)
-    h.heapStrs[idx].text = ""
+    if len(h.heapStrs[idx].text) != 0 { h.heapStrs[idx].text = "" }
     h.heapStrs[idx].left = a
     h.heapStrs[idx].right = b
     if h.gcPhase == GC_MARK {
@@ -1796,6 +1896,7 @@ pub fn (h: mut &Heap) transitionSchema(parentId: u32, symId: js_val.SymId): u32 
         flags: pFlags, propMap: pMap, propOrder: pOrd
     })
     h.setSchemaProto(nextId, protoOff)
+    h.setSchemaPropCnt(nextId, newLen)
     h.transitions.put(key, nextId)
     return nextId
 }
@@ -2101,6 +2202,7 @@ pub fn (h: mut &Heap) setPropRetSlot(objOff: u32, symId: js_val.SymId, val: js_v
         h.schemas[int(sid)].propMap.put(symId, u16(newSlot))
         append(mut &h.schemas[int(sid)].propOrder, symId)
         h.schemas[int(sid)].propCount = u16(newSlot + 1)
+        h.setSchemaPropCnt(sid, newSlot + 1)
         h.writeObjSlot(objOff, newSlot, val)
         if h.megaDirty {
             let idx = megaCacheIdx(sid, symId)
@@ -3028,6 +3130,237 @@ fn (h: mut &Heap) scanCardAllCells(cardOff: u32) {
     }
 }
 
+// LexJS v4: O(1)-amortized monotonic Old-Gen page selector (never wraps around exhausted pages!).
+// Invariant: every page < oldAllocHint has freeCount == 0; every page < oldAllocHint64 has no free 64B pairs.
+// Both watermarks are reset to 0 ONLY by sweepOld() (the sole operation that frees Old-Gen cells).
+fn (h: mut &Heap) selectGcDrainPage(needCap7: bool, avoidPi: int): int {
+    let allOnes: u64 = ~u64(0)
+    let evenMask: u64 = 0x5555555555555555
+    let nPages = len(h.oldPages)
+    let needUnits = if needCap7 { 2 } else { 1 }
+    var startPi = if needCap7 { h.oldAllocHint64 } else { h.oldAllocHint }
+    if startPi < 0 { startPi = 0 }
+    var skippedAvoid = false
+    for pi in startPi..nPages {
+        if pi == avoidPi {
+            skippedAvoid = true
+            continue
+        }
+        if h.oldPages[pi].freeCount < needUnits || (needCap7 && h.oldPages[pi].noPair) {
+            if !skippedAvoid {
+                if !needCap7 { h.oldAllocHint = pi + 1 } else { h.oldAllocHint64 = pi + 1 }
+            }
+            continue
+        }
+        let startW = h.oldPages[pi].wordHint
+        for wstep in 0..WORDS_PER_PAGE {
+            var wi = startW + wstep
+            if wi >= WORDS_PER_PAGE { wi -= WORDS_PER_PAGE }
+            let used = h.oldPages[pi].allocBits[wi]
+            if used == allOnes { continue }
+            if !needCap7 {
+                h.oldPages[pi].wordHint = wi
+                if !skippedAvoid { h.oldAllocHint = pi }
+                return pi
+            }
+            let pairFree = (~((used | (used >> 1)) & evenMask)) & evenMask
+            if pairFree != u64(0) {
+                h.oldPages[pi].wordHint = wi
+                if !skippedAvoid { h.oldAllocHint64 = pi }
+                return pi
+            }
+        }
+        if needCap7 { h.oldPages[pi].noPair = true }
+        if !skippedAvoid {
+            if !needCap7 { h.oldAllocHint = pi + 1 } else { h.oldAllocHint64 = pi + 1 }
+        }
+    }
+    let np = h.addOldPage()
+    if !skippedAvoid {
+        if !needCap7 { h.oldAllocHint = np } else { h.oldAllocHint64 = np }
+    }
+    return np
+}
+
+// LexJS v4: Native x86-64 Cheney Minor-GC Drain+Evacuate Loop with dedicated page32 + page64 slots!
+// Eliminates 32B/64B page-switch ping-pong and fragmentation!
+fn (h: mut &Heap) drainGreyBufX64(rootEnd: int, initTail: int): bool {
+    var qHead = 0
+    var qTail = initTail
+    let isMarking = h.gcPhase == GC_MARK
+    let varCompThresh = if h.maxHeapBytes > 0 && h.maxHeapBytes / 2 < 768 * 1024 * 1024 {
+        u32(h.maxHeapBytes / 2)
+    } else {
+        u32(768 * 1024 * 1024)
+    }
+
+    var pi32 = h.selectGcDrainPage(false, -1)
+    var pi64 = h.selectGcDrainPage(true, pi32)
+    var dirty32 = true
+    var dirty64 = true
+
+    while qHead < qTail {
+        if dirty32 && isMarking {
+            for wi in 0..WORDS_PER_PAGE { pokeU64(h.gcScratch, 20 + wi, h.oldPages[pi32].markBits[wi]) }
+            dirty32 = false
+        }
+        if dirty64 && isMarking {
+            for wi in 0..WORDS_PER_PAGE { pokeU64(h.gcScratch, 52 + wi, h.oldPages[pi64].markBits[wi]) }
+            dirty64 = false
+        }
+        let mark32Addr = if isMarking { h.gcScratchAddr + 160 } else { 0 }
+        let mark64Addr = if isMarking { h.gcScratchAddr + 416 } else { 0 }
+
+        var varLim = OLD_VAR_HARD_END
+        if h.maxHeapBytes > 0 {
+            let rem = h.maxHeapBytes - h.estimatedHeapBytes()
+            if rem <= 0 {
+                varLim = h.oldVarTop
+            } else if u64(h.oldVarTop) + u64(rem) < u64(OLD_VAR_HARD_END) {
+                varLim = h.oldVarTop + u32(rem)
+            }
+        }
+        pokeU64(h.gcScratch, 0, u64(qHead))
+        pokeU64(h.gcScratch, 1, u64(qTail))
+        pokeU64(h.gcScratch, 2, u64(GC_GREY_CAP))
+        pokeU64(h.gcScratch, 3, js_val.intBitsToU64(h.schemaPropCntAddr))
+        pokeU64(h.gcScratch, 4, u64(h.oldPages[pi32].baseOff))
+        pokeU64(h.gcScratch, 5, u64(h.oldPages[pi32].wordHint))
+        pokeU64(h.gcScratch, 6, u64(h.oldPages[pi32].freeCount))
+        pokeU64(h.gcScratch, 7, u64(0))
+        pokeU64(h.gcScratch, 8, u64(h.oldVarTop))
+        pokeU64(h.gcScratch, 9, u64(varLim))
+        pokeU64(h.gcScratch, 10, js_val.intBitsToU64(h.oldAllocArenaAddr + pi32 * 256))
+        pokeU64(h.gcScratch, 11, u64(0))
+        pokeU64(h.gcScratch, 12, js_val.intBitsToU64(mark32Addr))
+        pokeU64(h.gcScratch, 13, u64(h.oldPages[pi64].baseOff))
+        pokeU64(h.gcScratch, 14, u64(h.oldPages[pi64].wordHint))
+        pokeU64(h.gcScratch, 15, u64(h.oldPages[pi64].freeCount))
+        pokeU64(h.gcScratch, 16, js_val.intBitsToU64(h.oldAllocArenaAddr + pi64 * 256))
+        pokeU64(h.gcScratch, 17, js_val.intBitsToU64(mark64Addr))
+        pokeU64(h.gcScratch, 18, u64(0))
+
+        let bail = h.gcX64.runDrain(h.gcScratchAddr, h.cageAddr, h.gcGreyBufAddr)
+
+        qHead = int(peekU64(h.gcScratch, 0))
+        qTail = int(peekU64(h.gcScratch, 1))
+        let d32 = int(peekU64(h.gcScratch, 7))
+        let d64 = int(peekU64(h.gcScratch, 18))
+        h.oldPages[pi32].wordHint = int(peekU64(h.gcScratch, 5))
+        h.oldPages[pi32].freeCount = int(peekU64(h.gcScratch, 6))
+        h.oldPages[pi64].wordHint = int(peekU64(h.gcScratch, 14))
+        h.oldPages[pi64].freeCount = int(peekU64(h.gcScratch, 15))
+        h.oldLiveCells += d32 + d64
+
+        let newVarTop = u32(peekU64(h.gcScratch, 8))
+        if newVarTop > h.oldVarTop {
+            h.oldVarLiveBytes += int(newVarTop - h.oldVarTop)
+            h.oldVarTop = newVarTop
+            if h.oldVarTop > h.oldVarHighWater { h.oldVarHighWater = h.oldVarTop }
+            if (h.oldVarTop - OLD_VAR_BASE) > varCompThresh { h.needMajorGc = true }
+        }
+        // Only mirror pages that actually received allocations!
+        if d32 > 0 {
+            let pBase32 = pi32 * WORDS_PER_PAGE
+            for wi in 0..WORDS_PER_PAGE { h.oldPages[pi32].allocBits[wi] = peekU64(h.oldAllocArena, pBase32 + wi) }
+            if isMarking {
+                for wi in 0..WORDS_PER_PAGE { h.oldPages[pi32].markBits[wi] = peekU64(h.gcScratch, 20 + wi) }
+            }
+        }
+        if d64 > 0 {
+            let pBase64 = pi64 * WORDS_PER_PAGE
+            for wi in 0..WORDS_PER_PAGE { h.oldPages[pi64].allocBits[wi] = peekU64(h.oldAllocArena, pBase64 + wi) }
+            if isMarking {
+                for wi in 0..WORDS_PER_PAGE { h.oldPages[pi64].markBits[wi] = peekU64(h.gcScratch, 52 + wi) }
+            }
+        }
+        if bail == js_gc_x64.GC_BAIL_DONE {
+            if isMarking {
+                for ri in 0..rootEnd {
+                    let off = u32(cPeekI32(h.gcGreyBuf, ri) & 0xFFFFFFFF)
+                    if off != u32(0) { append(mut &h.majorGreyQueue, off) }
+                }
+                for ni in initTail..qTail {
+                    let off = u32(cPeekI32(h.gcGreyBuf, ni) & 0xFFFFFFFF)
+                    if off != u32(0) { append(mut &h.majorGreyQueue, off) }
+                }
+            }
+            return true
+        }
+        if bail == js_gc_x64.GC_BAIL_PAGE32 {
+            pi32 = h.selectGcDrainPage(false, pi64)
+            dirty32 = true
+            continue
+        }
+        if bail == js_gc_x64.GC_BAIL_PAGE64 {
+            pi64 = h.selectGcDrainPage(true, pi32)
+            dirty64 = true
+            continue
+        }
+        if bail == js_gc_x64.GC_BAIL_CELL {
+            let cellOff = u32(cPeekI32(h.gcGreyBuf, qHead) & 0xFFFFFFFF)
+            cPokeI32(h.gcGreyBuf, qHead, 0) // scanOldCellMinor marks all refs during GC_MARK
+            qHead += 1
+            let _st = h.scanOldCellMinor(cellOff)
+            dirty32 = true; dirty64 = true // scanOldCellMinor may have touched markBits/allocBits
+            let extra = len(h.greyQueue)
+            if extra > 0 {
+                if qTail + extra < GC_GREY_CAP {
+                    for ei in 0..extra {
+                        cPokeI32(h.gcGreyBuf, qTail + ei, int(js_val.u32BitsToI32(h.greyQueue[ei])))
+                    }
+                    qTail += extra
+                    while len(h.greyQueue) > 0 { let _d = pop(mut &h.greyQueue) }
+                } else {
+                    if isMarking {
+                        for ri in 0..rootEnd {
+                            let off = u32(cPeekI32(h.gcGreyBuf, ri) & 0xFFFFFFFF)
+                            if off != u32(0) { append(mut &h.majorGreyQueue, off) }
+                        }
+                        for ni in initTail..qTail {
+                            let off = u32(cPeekI32(h.gcGreyBuf, ni) & 0xFFFFFFFF)
+                            if off != u32(0) { append(mut &h.majorGreyQueue, off) }
+                        }
+                    }
+                    for qi in qHead..qTail {
+                        let off = u32(cPeekI32(h.gcGreyBuf, qi) & 0xFFFFFFFF)
+                        if off != u32(0) { append(mut &h.greyQueue, off) }
+                    }
+                    return false
+                }
+            }
+            continue
+        }
+        // GC_BAIL_QFULL: hand remaining items back to Lexell drain loop
+        if isMarking {
+            for ri in 0..rootEnd {
+                let off = u32(cPeekI32(h.gcGreyBuf, ri) & 0xFFFFFFFF)
+                if off != u32(0) { append(mut &h.majorGreyQueue, off) }
+            }
+            for ni in initTail..qTail {
+                let off = u32(cPeekI32(h.gcGreyBuf, ni) & 0xFFFFFFFF)
+                if off != u32(0) { append(mut &h.majorGreyQueue, off) }
+            }
+        }
+        for qi in qHead..qTail {
+            let off = u32(cPeekI32(h.gcGreyBuf, qi) & 0xFFFFFFFF)
+            if off != u32(0) { append(mut &h.greyQueue, off) }
+        }
+        return false
+    }
+    if isMarking {
+        for ri in 0..rootEnd {
+            let off = u32(cPeekI32(h.gcGreyBuf, ri) & 0xFFFFFFFF)
+            if off != u32(0) { append(mut &h.majorGreyQueue, off) }
+        }
+        for ni in initTail..qTail {
+            let off = u32(cPeekI32(h.gcGreyBuf, ni) & 0xFFFFFFFF)
+            if off != u32(0) { append(mut &h.majorGreyQueue, off) }
+        }
+    }
+    return true
+}
+
 // Minor GC: Semi-space evacuating collector. Infant survivors (above nurserySurvivorEnd) are
 // copied into the other semi-space and aged; aged survivors (below survivorEnd) and full-promotion
 // collections are promoted to Old-Gen. All roots/cards/stack slots are rewritten.
@@ -3142,11 +3475,41 @@ fn (h: mut &Heap) collectMinorInternal(stackBase: ptr, activeRbx: ptr, forceFull
         pokeU64(h.cage, int(CAGE_STACK_HIGH_OFF >> 3), js_val.intBitsToU64(activeStkAddr + scannedSlots * 8))
     }
 
-    // 3. Scan dirty 512B cards in Old-Gen Card Table (8-card qword scan + tzcnt occupied-unit skip!)
+    // 3. Scan dirty 512B cards in Old-Gen Card Table (LexJS v4: native x86-64 scanner + Cheney drain!)
     let firstCard = int(OLD_CELL_BASE >> CARD_SHIFT)
     let lastCard = int(h.oldHighWater >> CARD_SHIFT)
     let keepMajorBit = h.gcPhase == GC_MARK
     var ci = firstCard
+    var x64Drained = false
+    if h.nurseryFullMode && !isNull(h.gcX64.code) && len(h.greyQueue) < GC_GREY_CAP {
+        let initLen = len(h.greyQueue)
+        for i in 0..initLen {
+            cPokeI32(h.gcGreyBuf, i, int(js_val.u32BitsToI32(h.greyQueue[i])))
+        }
+        while len(h.greyQueue) > 0 { let _d = pop(mut &h.greyQueue) }
+        var qTail = initLen
+        if ci < lastCard {
+            pokeU64(h.gcScratch, 0, u64(ci))
+            pokeU64(h.gcScratch, 1, u64(lastCard))
+            pokeU64(h.gcScratch, 2, u64(qTail))
+            pokeU64(h.gcScratch, 3, u64(GC_GREY_CAP))
+            pokeU64(h.gcScratch, 4, if keepMajorBit { u64(1) } else { u64(0) })
+            pokeU64(h.gcScratch, 5, u64(len(h.oldPages)))
+            let _rc = h.gcX64.runScanCards(h.gcScratchAddr, h.cageAddr, h.gcGreyBufAddr, h.oldAllocArenaAddr)
+            ci = int(peekU64(h.gcScratch, 0))
+            qTail = int(peekU64(h.gcScratch, 2))
+        }
+        if ci >= lastCard {
+            if qTail == 0 || h.drainGreyBufX64(initLen, qTail) {
+                x64Drained = true
+            }
+        } else {
+            // Card scan hit qCap early: finish remaining cards in Lexell, then drain!
+            for qi in 0..qTail {
+                append(mut &h.greyQueue, u32(cPeekI32(h.gcGreyBuf, qi) & 0xFFFFFFFF))
+            }
+        }
+    }
     while ci < lastCard {
         if (ci & 7) == 0 && ci + 8 <= lastCard {
             let qIdx = int((CARD_BASE + u32(ci)) >> 3)
@@ -3180,9 +3543,15 @@ fn (h: mut &Heap) collectMinorInternal(stackBase: ptr, activeRbx: ptr, forceFull
     }
 
     // 4. Drain evacuation queue transitively (both to-space nursery cells and promoted old cells).
-    // Fast inline scan for common user-schema cells when Major marking is not active; avoids one
-    // function call per evacuated object in this hottest GC loop.
-    var qHead = 0
+    var qHead = if x64Drained { len(h.greyQueue) } else { 0 }
+    if !x64Drained && h.nurseryFullMode && !isNull(h.gcX64.code) && len(h.greyQueue) > 0 && len(h.greyQueue) < GC_GREY_CAP {
+        let remLen = len(h.greyQueue)
+        for i in 0..remLen { cPokeI32(h.gcGreyBuf, i, int(js_val.u32BitsToI32(h.greyQueue[i]))) }
+        while len(h.greyQueue) > 0 { let _d = pop(mut &h.greyQueue) }
+        if h.drainGreyBufX64(remLen, remLen) {
+            qHead = len(h.greyQueue)
+        }
+    }
     while qHead < len(h.greyQueue) {
         let cellOff = h.greyQueue[qHead]
         qHead += 1
@@ -3794,6 +4163,7 @@ fn (h: mut &Heap) finishMajorMarkAndSweepCells(stackBase: ptr, activeRbx: ptr) {
             sweptUnits += int(dead.countOnes())
             pageLive += int(newAlloc.countOnes())
             h.oldPages[pi].allocBits[wi] = newAlloc
+            pokeU64(h.oldAllocArena, pi * WORDS_PER_PAGE + wi, newAlloc)
         }
         h.oldPages[pi].freeCount = UNITS_PER_PAGE - pageLive
         h.oldPages[pi].wordHint = 0
