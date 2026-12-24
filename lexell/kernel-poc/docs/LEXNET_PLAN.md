@@ -174,9 +174,8 @@ round-trip benchmark before and after S1, S2 and S4.
   queue and measure. Add departure times for `BatchBg` only if that is not enough;
   the network tick is 1 ms, so finer pacing needs the deadline timer.
 
-## 7. Decision needed
+## 7. Decided
 
-Private loopback (4.4) changes behaviour: a tenant that today reaches a host
-service through `127.0.0.1` would have to use a VIP. The plan makes it the
-default for tenants with `SVC_ISO_NET`. The alternative is a new opt-in
-isolation flag, which leaves D11 open for everyone who does not set it.
+Private loopback (4.4) is the default for tenants with `SVC_ISO_NET` (user,
+2026-12-24). A tenant that reached a host service through `127.0.0.1` must use a
+VIP instead. There is no opt-out flag.
