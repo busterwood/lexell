@@ -2707,18 +2707,35 @@ pub fn bFirstVals(b: &Batch, r: int, kinds: &[]int, cols: &[]int, out: mut &[]Va
     return lexdb_query.bFirstVals(b, r, kinds, cols, out)
 }
 
-// Row r of a batch as the row path gives it: its columns used, NULL for
-// the others.
-pub fn bRow(b: &Batch, r: int, kinds: &[]int, needCol: &[]bool): []Val {
-    var out: []Val = array(len(kinds), Val.Null)
-    for i in 0..len(kinds) {
-        if !needCol[i] || len(b.cols[i].nul) == 0 || b.cols[i].nul[r] { continue }
-        let k = kinds[i]
-        out[i] = if k == BK_INT { Val.Int(b.cols[i].v[r]) } else if k == BK_BOOL { Val.Bool(b.cols[i].v[r] == 1) }
-                 else if lexdb_rows.isDecKind(k) { lexdb_rows.decVal(b.cols[i].v[r], lexdb_rows.decScale(k)) }
-                 else if k == BK_TEXT { Val.Text(lexdb_rows.textAt(b, i, r).clone()) } else { b.vals[i][r].clone() }
+// noEval: default eval callback when a plan has no evalMarkAt expressions.
+pub fn noEval(tx: mut &lexdb_store.Txn, id: int, row: &[]Val, aggs: &[]Val): Result[Val, DbErr] {
+    return Err(e("XX000", "eval callback not provided"))
+}
+
+fn evalBx(x: &BX, row: &[]Val, aggs: &[]Val, cx: &Ctx, txn: mut &lexdb_store.Txn, ev: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val): Result[Val, DbErr]): Result[Val, DbErr] {
+    if lexdb_bind.isEvalMark(x) { return ev(txn, lexdb_bind.evalMarkId(x), row, aggs) }
+    return bxEval(x, row, aggs, cx)
+}
+
+fn hasEvalXs(xs: &[]BX): bool {
+    for x in xs { if lexdb_bind.isEvalMark(&x) { return true } }
+    return false
+}
+
+fn hasEvalAgg(a: &lexdb_plan.PAgg): bool {
+    if hasEvalXs(&a.keys) { return true }
+    for c in a.calls {
+        match c.arg {
+            Some(x) { if lexdb_bind.isEvalMark(&x) { return true } }
+            None {}
+        }
+        match c.filter {
+            Some(x) { if lexdb_bind.isEvalMark(&x) { return true } }
+            None {}
+        }
+        if hasEvalXs(&c.more) { return true }
     }
-    return out
+    return false
 }
 
 // A group key's value at row r: an expression's (BVec at position j) or a
@@ -3514,7 +3531,7 @@ pub fn compileP(p0: lexdb_plan.PPlan, cols: &[]lexdb_sql.ColDef, point: bool): R
     // (the columns a plan reads of rows the run holds only, as a join's tables')
     if j || heldScan(&p) { p = needsOf(p, len(cols), point, mut &how) }
     let so = !g && sortArm(&p)
-    return Ok(Prog{plan: p, ops: n, groups: g, joins: j, sorts: so, run: how})
+    return Ok(Prog{plan: p, ops: n, groups: g, joins: j, sorts: so, run: how, evals: []})
 }
 
 // Whether p's scan reads rows the run holds (PScan.held).
@@ -3579,7 +3596,7 @@ pub fn compileAgg(p0: lexdb_plan.PPlan, cols: &[]lexdb_sql.ColDef): Result[Prog,
     var how = lexdb_plan.PR_PLAIN
     if j || heldScan(&p) { p = needsOf(p, len(cols), false, mut &how) }
     if how == lexdb_plan.PR_PLAIN { how = if lexdb_plan.grpMarks(&p) { lexdb_plan.PR_EVAL } else if aggOne(&p) { lexdb_plan.PR_AGG1 } else { how } }
-    return Ok(Prog{plan: p, ops: n, groups: true, joins: j, sorts: false, run: how})
+    return Ok(Prog{plan: p, ops: n, groups: true, joins: j, sorts: false, run: how, evals: []})
 }
 
 // Whether p is Project (Agg) of no key or grouping set (PR_AGG1).
@@ -3609,17 +3626,39 @@ pub fn groupsOne(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, pg: &Prog, c
                  src: &Src, tabs: &[]&lexdb_catalog.Table, srcs: &[]Src, vrows: &[][][]Val, cx: &Ctx, room: int, specs: &[]lexdb_agg.AggSpec,
                  bud: mut &Budget, cnt: mut &[]Counts, held: mut &int,
                  ask: &fn(mut &lexdb_store.Txn, &[]Val, mut &[][]Val): Result[bool, DbErr]): Result[[]Val, DbErr] {
+    let noAggs: []Val = []
+    return groupsOneEv(st, txn, pg, cols, t, src, tabs, srcs, vrows, cx, room, specs, bud, cnt, held,
+                       fn(tx: mut &lexdb_store.Txn, id: int, row: &[]Val, aggs: &[]Val, rows: mut &[][]Val): Result[bool, DbErr] {
+        if id < 0 { return ask(tx, row, rows) }
+        return Err(e("XX000", "eval callback not provided"))
+    })
+}
+
+pub fn groupsOneEv(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, pg: &Prog, cols: &[]lexdb_sql.ColDef, t: &lexdb_catalog.Table,
+                   src: &Src, tabs: &[]&lexdb_catalog.Table, srcs: &[]Src, vrows: &[][][]Val, cx: &Ctx, room: int, specs: &[]lexdb_agg.AggSpec,
+                   bud: mut &Budget, cnt: mut &[]Counts, held: mut &int,
+                   askEv: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val, mut &[][]Val): Result[bool, DbErr]): Result[[]Val, DbErr] {
     grpRuns0 += 1
     var first: []Val = []
     var accs: []Acc = []
     var got = false
-    let n = try runAggAny(st, txn, pg, cols, t, src, tabs, srcs, vrows, cx, room, bud, cnt,
-                          fn(f: mut &[]Val, set: int, ps: mut &[]Acc): Result[Unit, DbErr] {
+    let noTop = noTopAgg()
+    let noAggs: []Val = []
+    let n = try runAggAnyTop(st, txn, pg, cols, t, src, tabs, srcs, vrows, cx, room, bud, cnt, &noTop,
+                             fn(f: mut &[]Val, set: int, ps: mut &[]Acc): Result[Unit, DbErr] {
         first = replace(f, [])
         accs = replace(ps, [])
         got = true
         return Ok(Unit{})
-    }, ask)
+    },
+                             fn(tx: mut &lexdb_store.Txn, row: &[]Val, rows: mut &[][]Val): Result[bool, DbErr] {
+        return askEv(tx, -1, row, &noAggs, rows)
+    },
+                             fn(tx: mut &lexdb_store.Txn, id: int, row: &[]Val, aggs: &[]Val): Result[Val, DbErr] {
+        var tmp: [][]Val = []
+        let _ = try askEv(tx, id, row, aggs, mut &tmp)
+        return Ok(if len(tmp) > 0 && len(tmp[0]) > 0 { replace(mut &tmp[0][0], Val.Null) } else { Val.Null })
+    })
     if !got {
         first = array(len(cols), Val.Null)
         accs = lexdb_agg.newAccs(len(specs))
@@ -3947,7 +3986,7 @@ fn scanRuns(sc: &lexdb_plan.PScan, subs: &[]lexdb_plan.PSub, cols: &[]lexdb_sql.
     for i in 0..len(subs) {
         let s = &subs[i]
         // (RUN_APPLY over one table: called above an aggregate's groups only, the caller's, Q8 R7)
-        if s.run != lexdb_plan.RUN_ONCE && s.run != lexdb_plan.RUN_APPLY { return false }
+        if s.run != lexdb_plan.RUN_ONCE && s.run != lexdb_plan.RUN_APPLY && s.run != lexdb_plan.RUN_HASHED { return false }
         if s.use == lexdb_sql.SUB_FROM && i != sc.held { return false }
     }
     return len(sc.kinds) == len(cols) && sc.first >= 0 && sc.first + len(sc.need) <= len(cols)
@@ -3963,7 +4002,7 @@ fn censusScan(sc: &lexdb_plan.PScan, subs: &[]lexdb_plan.PSub, cols: &[]lexdb_sq
 fn scanWhy(sc: &lexdb_plan.PScan, subs: &[]lexdb_plan.PSub, cols: &[]lexdb_sql.ColDef, join: bool, other: &str): str {
     for i in 0..len(subs) {
         let s = &subs[i]
-        let ok = s.run == lexdb_plan.RUN_ONCE || (join && (s.run == lexdb_plan.RUN_SEMI || s.run == lexdb_plan.RUN_MARK || s.run == lexdb_plan.RUN_LOOKED || s.run == lexdb_plan.RUN_GROUPED ||
+        let ok = s.run == lexdb_plan.RUN_ONCE || s.run == lexdb_plan.RUN_HASHED || (join && (s.run == lexdb_plan.RUN_SEMI || s.run == lexdb_plan.RUN_MARK || s.run == lexdb_plan.RUN_LOOKED || s.run == lexdb_plan.RUN_GROUPED ||
                                                           s.run == lexdb_plan.RUN_APPLY))
         if !ok { return "a subquery run " + (if s.run == lexdb_plan.RUN_PER_ROW { "per row" } else { "as kind " + s.run.toStr() }) }
         if !join && s.use == lexdb_sql.SUB_FROM && i != sc.held { return "a FROM subquery not the scan's" }
@@ -4159,14 +4198,14 @@ fn pointScan(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sc: &lexdb_plan.
 // owner evaluates it: lexdb_bind.evalMark; pg.run PR_EVAL).
 
 pub fn runResult(txn: mut &lexdb_store.Txn, pg: &Prog, cx: &Ctx, cap: int, cnt: mut &[]Counts,
-                 give: &fn(mut &lexdb_store.Txn, &lexdb_rows.OutBatch, &[]Val): Result[bool, DbErr], ev: &fn(bool, int): Result[Val, DbErr]): Result[int, DbErr] {
+                 give: &fn(mut &lexdb_store.Txn, &lexdb_rows.OutBatch, &[]Val): Result[bool, DbErr], ev: &fn(mut &lexdb_store.Txn, bool, int): Result[Val, DbErr]): Result[int, DbErr] {
     runs += 1
     while len(cnt) < pg.ops { append(cnt, noCounts()) }
     return resultOp(txn, &pg.plan, cx, cap, 0, pg.run == lexdb_plan.PR_EVAL, cnt, give, ev)
 }
 
 fn resultOp(txn: mut &lexdb_store.Txn, p: &lexdb_plan.PPlan, cx: &Ctx, lim: int, off: int, ss: bool, cnt: mut &[]Counts,
-            give: &fn(mut &lexdb_store.Txn, &lexdb_rows.OutBatch, &[]Val): Result[bool, DbErr], ev: &fn(bool, int): Result[Val, DbErr]): Result[int, DbErr] {
+            give: &fn(mut &lexdb_store.Txn, &lexdb_rows.OutBatch, &[]Val): Result[bool, DbErr], ev: &fn(mut &lexdb_store.Txn, bool, int): Result[Val, DbErr]): Result[int, DbErr] {
     let none: []BX = []
     match p {
         lexdb_plan.PPlan.Limit(i, _, n, o) { return resultOp(txn, &i, cx, if lim >= 0 && (n < 0 || lim < n) { lim } else { n }, o, ss, cnt, give, ev) }
@@ -4182,17 +4221,17 @@ fn resultOp(txn: mut &lexdb_store.Txn, p: &lexdb_plan.PPlan, cx: &Ctx, lim: int,
 }
 
 fn resultRow(txn: mut &lexdb_store.Txn, conds: &[]BX, xs: &[]BX, cx: &Ctx, lim: int, off: int, ss: bool, cnt: mut &[]Counts,
-             give: &fn(mut &lexdb_store.Txn, &lexdb_rows.OutBatch, &[]Val): Result[bool, DbErr], ev: &fn(bool, int): Result[Val, DbErr]): Result[int, DbErr] {
+             give: &fn(mut &lexdb_store.Txn, &lexdb_rows.OutBatch, &[]Val): Result[bool, DbErr], ev: &fn(mut &lexdb_store.Txn, bool, int): Result[Val, DbErr]): Result[int, DbErr] {
     let noRow: []Val = []
     let noAggs: []Val = []
     cnt[0].starts += 1
     for k in 0..len(conds) {
-        let v = if ss && lexdb_bind.isEvalMark(&conds[k]) { try ev(true, k) } else { try bxEval(&conds[k], &noRow, &noAggs, cx) }
+        let v = if ss && lexdb_bind.isEvalMark(&conds[k]) { try ev(txn, true, k) } else { try bxEval(&conds[k], &noRow, &noAggs, cx) }
         if lexdb_ops.truth(&v) != Some(true) { return Ok(0) }
     }
     cnt[0].joined += 1
     var vals: []Val = withCapacity(len(xs))
-    for k in 0..len(xs) { append(mut &vals, if ss && lexdb_bind.isEvalMark(&xs[k]) { try ev(false, k) } else { try bxEval(&xs[k], &noRow, &noAggs, cx) }) }
+    for k in 0..len(xs) { append(mut &vals, if ss && lexdb_bind.isEvalMark(&xs[k]) { try ev(txn, false, k) } else { try bxEval(&xs[k], &noRow, &noAggs, cx) }) }
     if lim == 0 || off > 0 { return Ok(0) }
     cnt[len(cnt) - 1].joined += 1
     let ob = lexdb_rows.noOutBatch()
@@ -4296,6 +4335,13 @@ fn srcFor(ps: &lexdb_plan.PScan, groups: bool, t: &lexdb_catalog.Table, scans: [
 pub fn run(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, pg: &Prog, cols: &[]lexdb_sql.ColDef, t: &lexdb_catalog.Table,
            src: &Src, hrows: &[][]Val, cx: &Ctx, cap: int, bud: mut &Budget, cnt: mut &[]Counts,
            give: &fn(mut &lexdb_store.Txn, &lexdb_rows.OutBatch, &[]Val): Result[bool, DbErr]): Result[int, DbErr] {
+    return runEv(st, txn, pg, cols, t, src, hrows, cx, cap, bud, cnt, give, noEval)
+}
+
+pub fn runEv(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, pg: &Prog, cols: &[]lexdb_sql.ColDef, t: &lexdb_catalog.Table,
+             src: &Src, hrows: &[][]Val, cx: &Ctx, cap: int, bud: mut &Budget, cnt: mut &[]Counts,
+             give: &fn(mut &lexdb_store.Txn, &lexdb_rows.OutBatch, &[]Val): Result[bool, DbErr],
+             ev: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val): Result[Val, DbErr]): Result[int, DbErr] {
     runs += 1
     if src.batch { batchRuns += 1 }
     heldRun(src)
@@ -4306,27 +4352,28 @@ pub fn run(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, pg: &Prog, cols: &
             let noTabs: []&lexdb_catalog.Table = []
             let noSrcs: []Src = []
             let noV: [][][]Val = []
-            return runWin(st, txn, pg, cols, t, src, hrows, &noTabs, &noSrcs, &noV, cx, cap, bud, cnt, give, winNoAsk)
+            return runWin(st, txn, pg, cols, t, src, hrows, &noTabs, &noSrcs, &noV, cx, cap, bud, cnt, give, winNoAsk, ev)
         }
         // its rows held by the Sort or Distinct, then given (slice P3)
         var sr = SortRun{st: [sortRun(&pg.plan, cap, bud)]}
-        let got = try runOp(st, txn, projUnder(&pg.plan), cols, t, src, hrows, cx, -1, bud, cnt, mut &sr, give)
+        let got = try runOp(st, txn, projUnder(&pg.plan), cols, t, src, hrows, cx, -1, bud, cnt, mut &sr, give, ev)
         sortRuns += 1
         return sr.st[0].finish(txn, bud, give)
     }
     var none = noSortRun()
-    return runOp(st, txn, &pg.plan, cols, t, src, hrows, cx, cap, bud, cnt, mut &none, give)
+    return runOp(st, txn, &pg.plan, cols, t, src, hrows, cx, cap, bud, cnt, mut &none, give, ev)
 }
 
 // Runs p (Limit, the scan's Sort, Project): at most lim rows (-1 no limit).
 fn runOp(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, p: &lexdb_plan.PPlan, cols: &[]lexdb_sql.ColDef, t: &lexdb_catalog.Table,
          src: &Src, hrows: &[][]Val, cx: &Ctx, lim: int, bud: mut &Budget, cnt: mut &[]Counts, srt: mut &SortRun,
-         give: &fn(mut &lexdb_store.Txn, &lexdb_rows.OutBatch, &[]Val): Result[bool, DbErr]): Result[int, DbErr] {
+         give: &fn(mut &lexdb_store.Txn, &lexdb_rows.OutBatch, &[]Val): Result[bool, DbErr],
+         ev: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val): Result[Val, DbErr]): Result[int, DbErr] {
     let none: []BX = []
     match p {
         lexdb_plan.PPlan.Limit(i, _, n, off) {
             let l2 = if n < 0 || (lim >= 0 && lim < n) { lim } else { n }
-            if off <= 0 { return runOp(st, txn, &i, cols, t, src, hrows, cx, l2, bud, cnt, srt, give) }
+            if off <= 0 { return runOp(st, txn, &i, cols, t, src, hrows, cx, l2, bud, cnt, srt, give, ev) }
             // an OFFSET (Q8 R2): its first rows read, counted, not given
             var skip = off
             var row: []Val = []
@@ -4350,18 +4397,18 @@ fn runOp(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, p: &lexdb_plan.PPlan
                     if !(try give(tx, &noOb, &row)) { return Ok(false) }
                 }
                 return Ok(true)
-            })
+            }, ev)
         }
-        lexdb_plan.PPlan.Sort(i, _, _) { return runOp(st, txn, &i, cols, t, src, hrows, cx, lim, bud, cnt, srt, give) }
+        lexdb_plan.PPlan.Sort(i, _, _) { return runOp(st, txn, &i, cols, t, src, hrows, cx, lim, bud, cnt, srt, give, ev) }
         lexdb_plan.PPlan.Project(j, xs) {
             match j {
                 lexdb_plan.PPlan.Filter(k, cs) {
                     match k {
-                        lexdb_plan.PPlan.Scan(sc, _) { return runScan(st, txn, &sc, &cs, &xs, cols, t, src, hrows, cx, lim, bud, cnt, srt, give) }
+                        lexdb_plan.PPlan.Scan(sc, _) { return runScan(st, txn, &sc, &cs, &xs, cols, t, src, hrows, cx, lim, bud, cnt, srt, give, ev) }
                         else {}
                     }
                 }
-                lexdb_plan.PPlan.Scan(sc, _) { return runScan(st, txn, &sc, &none, &xs, cols, t, src, hrows, cx, lim, bud, cnt, srt, give) }
+                lexdb_plan.PPlan.Scan(sc, _) { return runScan(st, txn, &sc, &none, &xs, cols, t, src, hrows, cx, lim, bud, cnt, srt, give, ev) }
                 else {}
             }
         }
@@ -4403,10 +4450,10 @@ fn runScanScalar(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, rel: &lexdb_
                  src: &Src, hrows: &[][]Val, need: &[]bool, sc: &lexdb_plan.PScan, conds: &[]BX, xs: &[]BX,
                  cx: &Ctx, lim: int, bud: mut &Budget, cnt: mut &[]Counts, srt: mut &SortRun,
                  give: &fn(mut &lexdb_store.Txn, &lexdb_rows.OutBatch, &[]Val): Result[bool, DbErr],
-                 sr: mut &Scalar): Result[int, DbErr] {
+                 sr: mut &Scalar, hasEv: bool, ev: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val): Result[Val, DbErr]): Result[int, DbErr] {
     if src.held {
         var pos = lexdb_held.newPos()
-        try rowsHeld(txn, hrows, &src.ser, mut &pos, sc, conds, xs, cx, lim, bud, cnt, srt, give, sr)
+        try rowsHeld(txn, hrows, &src.ser, mut &pos, sc, conds, xs, cx, lim, bud, cnt, srt, give, sr, hasEv, ev)
         return Ok(sr.n)
     }
     if len(src.keys) > 0 {
@@ -4415,7 +4462,8 @@ fn runScanScalar(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, rel: &lexdb_
             match try lexdb_access.getRow(st, txn, rel, &rr, &src.keys[i]) {
                 Some(r0) {
                     var r = r0
-                    try oneRow(txn, mut &r, sc, conds, xs, cx, lim, bud, cnt, srt, give, sr)
+                    if hasEv { try oneRowEv(txn, mut &r, sc, conds, xs, cx, lim, bud, cnt, srt, give, sr, ev) }
+                    else { try oneRow(txn, mut &r, sc, conds, xs, cx, lim, bud, cnt, srt, give, sr) }
                     if sr.stop { return Ok(sr.n) }
                 }
                 None { return Err(lexdb_base.corrupt(&("an index entry of \"" + t.name + "\" without its row"))) }
@@ -4426,7 +4474,7 @@ fn runScanScalar(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, rel: &lexdb_
     try lexdb_access.warmPoints(st, txn, rel, &src.scans)
     for s in src.scans {
         var cur = lexdb_access.newCursor()
-        try rowsFrom(st, txn, rel, src, &s, need, mut &cur, sc, conds, xs, cx, lim, bud, cnt, srt, give, sr)
+        try rowsFrom(st, txn, rel, src, &s, need, mut &cur, sc, conds, xs, cx, lim, bud, cnt, srt, give, sr, hasEv, ev)
         if sr.stop { return Ok(sr.n) }
     }
     return Ok(sr.n)
@@ -4485,19 +4533,19 @@ fn runScanFallback(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, rel: &lexd
                    hmode: bool, pmode: bool, mmode: bool, sc: &lexdb_plan.PScan, conds: &[]BX, xs: &[]BX,
                    cx: &Ctx, lim: int, bud: mut &Budget, cnt: mut &[]Counts, srt: mut &SortRun,
                    give: &fn(mut &lexdb_store.Txn, &lexdb_rows.OutBatch, &[]Val): Result[bool, DbErr],
-                   sr: mut &Scalar): Result[Unit, DbErr] {
-    if hmode { return rowsHeld(txn, hrows, &src.ser, pos, sc, conds, xs, cx, lim, bud, cnt, srt, give, sr) }
+                   sr: mut &Scalar, hasEv: bool, ev: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val): Result[Val, DbErr]): Result[Unit, DbErr] {
+    if hmode { return rowsHeld(txn, hrows, &src.ser, pos, sc, conds, xs, cx, lim, bud, cnt, srt, give, sr, hasEv, ev) }
     if pmode || mmode {
         let start = if pmode { cur.resumeAt(&src.pts) } else { cur.pos }
         for k in start..len(src.scans) {
             let one = src.scans[k].copy()
             var c2 = lexdb_access.newCursor()
-            try rowsFrom(st, txn, rel, src, &one, need, mut &c2, sc, conds, xs, cx, lim, bud, cnt, srt, give, sr)
+            try rowsFrom(st, txn, rel, src, &one, need, mut &c2, sc, conds, xs, cx, lim, bud, cnt, srt, give, sr, hasEv, ev)
             if sr.stop { return Ok(Unit{}) }
         }
         return Ok(Unit{})
     }
-    return rowsFrom(st, txn, rel, src, s, need, cur, sc, conds, xs, cx, lim, bud, cnt, srt, give, sr)
+    return rowsFrom(st, txn, rel, src, s, need, cur, sc, conds, xs, cx, lim, bud, cnt, srt, give, sr, hasEv, ev)
 }
 
 fn runScanEmitBatch(txn: mut &lexdb_store.Txn, sp: &ScanPlan, b: mut &Batch, idx: []int,
@@ -4535,9 +4583,97 @@ fn runScanEmitBatch(txn: mut &lexdb_store.Txn, sp: &ScanPlan, b: mut &Batch, idx
     return Ok(0)
 }
 
+fn runScanEvOut(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, rel: &lexdb_access.Rel, t: &lexdb_catalog.Table,
+                sc: &lexdb_plan.PScan, conds: &[]BX, xs: &[]BX, cols: &[]lexdb_sql.ColDef, need: &[]bool,
+                src: &Src, hrows: &[][]Val, cx: &Ctx, lim: int, bud: mut &Budget, cnt: mut &[]Counts,
+                srt: mut &SortRun, give: &fn(mut &lexdb_store.Txn, &lexdb_rows.OutBatch, &[]Val): Result[bool, DbErr],
+                sr: mut &Scalar, ev: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val): Result[Val, DbErr]): Result[int, DbErr] {
+    let base = sc.first
+    let last = len(cnt) - 1
+    var kinds: []int = []
+    for c in t.cols { append(mut &kinds, lexdb_rows.pipeKind(&c, false)) }
+    var cn: []BNode = []
+    for c in conds {
+        match condNode(&c, cols, &sc.kinds, cx, base, &sc.need) {
+            Some(n) { append(mut &cn, n) }
+            None { return runScanScalar(st, txn, rel, t, src, hrows, need, sc, conds, xs, cx, lim, bud, cnt, srt, give, sr, true, ev) }
+        }
+    }
+    let needP = lexdb_access.placesNeeded(rel, need)
+    var bp = lexdb_rows.projectionOf(kinds, collections.copyOf(&sc.need), &t.slots, lexdb_catalog.rowWidth(t), lexdb_access.placesMissing(rel), needP)
+    if !src.held { bp.ranges = cRanges(&cn, &bp.kinds, t) }
+    var lazy = lazyOf(&bp, t, &cn, -1)
+    if !src.held { xSkipAdd(conds, cols, base, t, mut &lazy.skipQ) }
+    var wl: []int = []
+    for i in 0..len(sc.need) { if sc.need[i] { append(mut &wl, i) } }
+    let noAggs: []Val = []
+    let hmode = src.held
+    try lexdb_access.warmPoints(st, txn, rel, &src.scans)
+    let pmode = len(src.pts) > 0
+    let mmode = src.multi
+    let room = if bud.maxHeld > 0 { bud.maxHeld - bud.held - bud.aside } else { -1 }
+    for pi in 0..(if pmode || mmode || hmode { 1 } else { len(src.scans) }) {
+        let s = if pmode || mmode || hmode { lexdb_access.noScan() } else { src.scans[pi].copy() }
+        var cur = lexdb_access.newCursor()
+        var pos = lexdb_held.newPos()
+        var rowPath = false
+        var spare = lexdb_rows.noRows()
+        while !(if hmode { pos.done } else { cur.done }) {
+            let saved = cur.copy()
+            let psaved = pos.copy()
+            let bar = lexdb_access.noBar()
+            let got = if hmode {
+                heldPick(hrows, &src.ser, mut &pos, &bp, &cn, mut &spare)
+            } else if pmode {
+                try pointsPick(st, txn, rel, &src.pts, sc.part, mut &cur, &bp, &cn)
+            } else if mmode {
+                try rangesPick(st, txn, rel, src.index, &src.scans, src.desc, sc.part, mut &cur, &bp, &cn, room, sc.stops)
+            } else {
+                try lexdb_access.fillPickIn(st, txn, rel, &s, sc.part, mut &cur, &bp, &src.rd, &lazy,
+                                            fn(skip: &[]bool, b: &Batch, idx: []int): Option[[]int] { return bNarrow(&cn, skip, b, idx) },
+                                            &bar, mut &spare)
+            }
+            if got.isNone() { cur = saved; pos = psaved; rowPath = true; break }
+            var pk = got.unwrap()
+            var b = replace(mut &pk.b, lexdb_rows.noRows())
+            let idx = replace(mut &pk.idx, [])
+            cnt[0].joined += pk.kept - len(idx)
+            if b.n == 0 { spare = b; continue }
+            cnt[0].batches += 1
+            var take = len(idx)
+            if lim >= 0 && sr.n + take > lim { take = lim - sr.n }
+            cnt[0].read += b.n - len(idx) + take
+            cnt[0].joined += take
+            try bud.tickN(b.n - len(idx) + take)
+            for j in 0..take {
+                let r = idx[j]
+                for i in wl { sr.row[base + i] = if b.cols[i].nul[r] { Val.Null } else { bValAt(&b, i, bp.kinds[i], r) } }
+                while len(sr.vals) > 0 { let _ = pop(mut &sr.vals) }
+                for x in xs {
+                    match x {
+                        BX.Col(ci) { append(mut &sr.vals, sr.row[ci].clone()) }
+                        else { append(mut &sr.vals, try evalBx(&x, &sr.row, &noAggs, cx, txn, ev)) }
+                    }
+                }
+                sr.n += 1
+                cnt[last].joined += 1
+                if !(try emitTo(txn, srt, give, &sr.none, &sr.vals)) { return Ok(sr.n) }
+            }
+            if lim >= 0 && sr.n >= lim { return Ok(sr.n) }
+            spare = b
+        }
+        if rowPath {
+            try runScanFallback(st, txn, rel, src, hrows, &s, need, mut &cur, mut &pos, hmode, pmode, mmode, sc, conds, xs, cx, lim, bud, cnt, srt, give, sr, true, ev)
+            if sr.stop { return Ok(sr.n) }
+        }
+    }
+    return Ok(sr.n)
+}
+
 fn runScan(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sc: &lexdb_plan.PScan, conds: &[]BX, xs: &[]BX,
            cols: &[]lexdb_sql.ColDef, t: &lexdb_catalog.Table, src: &Src, hrows: &[][]Val, cx: &Ctx, lim: int, bud: mut &Budget, cnt: mut &[]Counts,
-           srt: mut &SortRun, give: &fn(mut &lexdb_store.Txn, &lexdb_rows.OutBatch, &[]Val): Result[bool, DbErr]): Result[int, DbErr] {
+           srt: mut &SortRun, give: &fn(mut &lexdb_store.Txn, &lexdb_rows.OutBatch, &[]Val): Result[bool, DbErr],
+           ev: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val): Result[Val, DbErr]): Result[int, DbErr] {
     let rel = lexdb_catalog.relOf(t)
     let last = len(cnt) - 1
     cnt[0].starts += 1
@@ -4545,10 +4681,15 @@ fn runScan(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sc: &lexdb_plan.PS
     var need: []bool = []
     if sc.part { for x in sc.need { append(mut &need, x) } }
     var sr = Scalar{row: array(len(cols), Val.Null), vals: [], none: lexdb_rows.noOutBatch(), n: 0, stop: false}
+    let evCond = hasEvalXs(conds)
+    let evOut = hasEvalXs(xs)
     var ranges = false
     for s in src.scans { if !s.point && !s.empty { ranges = true } }
-    if (src.held && !src.batch) || (!src.held && (!src.batch || (!ranges && len(src.pts) == 0))) {
-        return runScanScalar(st, txn, &rel, t, src, hrows, &need, sc, conds, xs, cx, lim, bud, cnt, srt, give, mut &sr)
+    if evCond || (src.held && !src.batch) || (!src.held && (!src.batch || (!ranges && len(src.pts) == 0))) {
+        return runScanScalar(st, txn, &rel, t, src, hrows, &need, sc, conds, xs, cx, lim, bud, cnt, srt, give, mut &sr, evCond || evOut, ev)
+    }
+    if evOut {
+        return runScanEvOut(st, txn, &rel, t, sc, conds, xs, cols, &need, src, hrows, cx, lim, bud, cnt, srt, give, mut &sr, ev)
     }
     let sp = try runScanCompile(&rel, t, sc, conds, xs, cols, &need, src, cx, srt)
     let hmode = src.held
@@ -4589,7 +4730,7 @@ fn runScan(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sc: &lexdb_plan.PS
             spare = b
         }
         if rowPath {
-            try runScanFallback(st, txn, &rel, src, hrows, &s, &need, mut &cur, mut &pos, hmode, pmode, mmode, sc, conds, xs, cx, lim, bud, cnt, srt, give, mut &sr)
+            try runScanFallback(st, txn, &rel, src, hrows, &s, &need, mut &cur, mut &pos, hmode, pmode, mmode, sc, conds, xs, cx, lim, bud, cnt, srt, give, mut &sr, false, ev)
             if sr.stop { return Ok(sr.n) }
         }
     }
@@ -4619,10 +4760,12 @@ fn heldPick(hrows: &[][]Val, ser: &lexdb_held.Series, pos: mut &lexdb_held.HPos,
 // few rows, or a batch that gave way).
 fn rowsHeld(txn: mut &lexdb_store.Txn, hrows: &[][]Val, ser: &lexdb_held.Series, pos: mut &lexdb_held.HPos, sc: &lexdb_plan.PScan, conds: &[]BX,
             xs: &[]BX, cx: &Ctx, lim: int, bud: mut &Budget, cnt: mut &[]Counts, srt: mut &SortRun,
-            give: &fn(mut &lexdb_store.Txn, &lexdb_rows.OutBatch, &[]Val): Result[bool, DbErr], sr: mut &Scalar): Result[Unit, DbErr] {
+            give: &fn(mut &lexdb_store.Txn, &lexdb_rows.OutBatch, &[]Val): Result[bool, DbErr], sr: mut &Scalar,
+            hasEv: bool, ev: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val): Result[Val, DbErr]): Result[Unit, DbErr] {
     while lexdb_held.next(hrows, ser, pos, mut &sr.row, sc.first) {
         try bud.tick()
-        try scanRow(txn, sc, conds, xs, cx, lim, cnt, srt, give, sr)
+        if hasEv { try scanRowEv(txn, sc, conds, xs, cx, lim, cnt, srt, give, sr, ev) }
+        else { try scanRow(txn, sc, conds, xs, cx, lim, cnt, srt, give, sr) }
         if sr.stop { return Ok(Unit{}) }
     }
     return Ok(Unit{})
@@ -4683,12 +4826,14 @@ type Scalar = record {
 // The rest of scan s from cur, row by row.
 fn rowsFrom(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, rel: &lexdb_access.Rel, src: &Src, s: &lexdb_access.Scan, need: &[]bool,
             cur: mut &lexdb_access.Cursor, sc: &lexdb_plan.PScan, conds: &[]BX, xs: &[]BX, cx: &Ctx, lim: int, bud: mut &Budget,
-            cnt: mut &[]Counts, srt: mut &SortRun, give: &fn(mut &lexdb_store.Txn, &lexdb_rows.OutBatch, &[]Val): Result[bool, DbErr], sr: mut &Scalar): Result[Unit, DbErr] {
+            cnt: mut &[]Counts, srt: mut &SortRun, give: &fn(mut &lexdb_store.Txn, &lexdb_rows.OutBatch, &[]Val): Result[bool, DbErr],
+            sr: mut &Scalar, hasEv: bool, ev: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val): Result[Val, DbErr]): Result[Unit, DbErr] {
     while !cur.done {
         var rows: [][]Val = []
         try lexdb_access.fetch(st, txn, rel, src.index, src.desc, s, need, cur, mut &rows)
         for k in 0..len(rows) {
-            try oneRow(txn, mut &rows[k], sc, conds, xs, cx, lim, bud, cnt, srt, give, sr)
+            if hasEv { try oneRowEv(txn, mut &rows[k], sc, conds, xs, cx, lim, bud, cnt, srt, give, sr, ev) }
+            else { try oneRow(txn, mut &rows[k], sc, conds, xs, cx, lim, bud, cnt, srt, give, sr) }
             if sr.stop { return Ok(Unit{}) }
         }
     }
@@ -4699,15 +4844,25 @@ fn rowsFrom(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, rel: &lexdb_acces
 // the outputs, by the scalar evaluator, as the row engine runs it: counted
 // read, its conditions in order, counted joined, its outputs, given.
 fn oneRow(txn: mut &lexdb_store.Txn, r: mut &[]Val, sc: &lexdb_plan.PScan, conds: &[]BX, xs: &[]BX, cx: &Ctx, lim: int, bud: mut &Budget,
-          cnt: mut &[]Counts, srt: mut &SortRun, give: &fn(mut &lexdb_store.Txn, &lexdb_rows.OutBatch, &[]Val): Result[bool, DbErr], sr: mut &Scalar): Result[Unit, DbErr] {
+          cnt: mut &[]Counts, srt: mut &SortRun, give: &fn(mut &lexdb_store.Txn, &lexdb_rows.OutBatch, &[]Val): Result[bool, DbErr],
+          sr: mut &Scalar): Result[Unit, DbErr] {
     try bud.tick()
     for i in 0..len(r) { sr.row[sc.first + i] = replace(mut &r[i], Val.Null) }
     return scanRow(txn, sc, conds, xs, cx, lim, cnt, srt, give, sr)
 }
 
+fn oneRowEv(txn: mut &lexdb_store.Txn, r: mut &[]Val, sc: &lexdb_plan.PScan, conds: &[]BX, xs: &[]BX, cx: &Ctx, lim: int, bud: mut &Budget,
+            cnt: mut &[]Counts, srt: mut &SortRun, give: &fn(mut &lexdb_store.Txn, &lexdb_rows.OutBatch, &[]Val): Result[bool, DbErr],
+            sr: mut &Scalar, ev: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val): Result[Val, DbErr]): Result[Unit, DbErr] {
+    try bud.tick()
+    for i in 0..len(r) { sr.row[sc.first + i] = replace(mut &r[i], Val.Null) }
+    return scanRowEv(txn, sc, conds, xs, cx, lim, cnt, srt, give, sr, ev)
+}
+
 // oneRow's row in place (sr.row, the table's columns set), past its tick.
 fn scanRow(txn: mut &lexdb_store.Txn, sc: &lexdb_plan.PScan, conds: &[]BX, xs: &[]BX, cx: &Ctx, lim: int,
-           cnt: mut &[]Counts, srt: mut &SortRun, give: &fn(mut &lexdb_store.Txn, &lexdb_rows.OutBatch, &[]Val): Result[bool, DbErr], sr: mut &Scalar): Result[Unit, DbErr] {
+           cnt: mut &[]Counts, srt: mut &SortRun, give: &fn(mut &lexdb_store.Txn, &lexdb_rows.OutBatch, &[]Val): Result[bool, DbErr],
+           sr: mut &Scalar): Result[Unit, DbErr] {
     cnt[0].read += 1
     let noAggs: []Val = []
     for c in conds { if lexdb_ops.truth(&(try bxEval(&c, &sr.row, &noAggs, cx))) != Some(true) { return Ok(Unit{}) } }
@@ -4717,6 +4872,30 @@ fn scanRow(txn: mut &lexdb_store.Txn, sc: &lexdb_plan.PScan, conds: &[]BX, xs: &
         match x {
             BX.Col(i) { append(mut &sr.vals, sr.row[i].clone()) }
             else { append(mut &sr.vals, try bxEval(&x, &sr.row, &noAggs, cx)) }
+        }
+    }
+    cnt[len(cnt) - 1].joined += 1
+    if !(try emitTo(txn, srt, give, &sr.none, &sr.vals)) {
+        sr.stop = true
+        return Ok(Unit{})
+    }
+    sr.n += 1
+    if lim >= 0 && sr.n >= lim { sr.stop = true }
+    return Ok(Unit{})
+}
+
+fn scanRowEv(txn: mut &lexdb_store.Txn, sc: &lexdb_plan.PScan, conds: &[]BX, xs: &[]BX, cx: &Ctx, lim: int,
+             cnt: mut &[]Counts, srt: mut &SortRun, give: &fn(mut &lexdb_store.Txn, &lexdb_rows.OutBatch, &[]Val): Result[bool, DbErr],
+             sr: mut &Scalar, ev: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val): Result[Val, DbErr]): Result[Unit, DbErr] {
+    cnt[0].read += 1
+    let noAggs: []Val = []
+    for c in conds { if lexdb_ops.truth(&(try evalBx(&c, &sr.row, &noAggs, cx, txn, ev))) != Some(true) { return Ok(Unit{}) } }
+    cnt[0].joined += 1
+    while len(sr.vals) > 0 { let x = pop(mut &sr.vals) }
+    for x in xs {
+        match x {
+            BX.Col(i) { append(mut &sr.vals, sr.row[i].clone()) }
+            else { append(mut &sr.vals, try evalBx(&x, &sr.row, &noAggs, cx, txn, ev)) }
         }
     }
     cnt[len(cnt) - 1].joined += 1
@@ -4774,12 +4953,13 @@ pub fn runAgg(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, pg: &Prog, cols
               src: &Src, hrows: &[][]Val, cx: &Ctx, room: int, bud: mut &Budget, cnt: mut &[]Counts,
               give: &fn(mut &[]Val, int, mut &[]Acc): Result[Unit, DbErr]): Result[int, DbErr] {
     let noTop = noTopAgg()
-    return runAggTop(st, txn, pg, cols, t, src, hrows, cx, room, bud, cnt, &noTop, give)
+    return runAggTop(st, txn, pg, cols, t, src, hrows, cx, room, bud, cnt, &noTop, give, noEval)
 }
 
 fn runAggTop(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, pg: &Prog, cols: &[]lexdb_sql.ColDef, t: &lexdb_catalog.Table,
              src: &Src, hrows: &[][]Val, cx: &Ctx, room: int, bud: mut &Budget, cnt: mut &[]Counts, top: &TopAgg,
-             give: &fn(mut &[]Val, int, mut &[]Acc): Result[Unit, DbErr]): Result[int, DbErr] {
+             give: &fn(mut &[]Val, int, mut &[]Acc): Result[Unit, DbErr],
+             ev: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val): Result[Val, DbErr]): Result[int, DbErr] {
     runs += 1
     heldRun(src)
     while len(cnt) < pg.ops { append(cnt, noCounts()) }
@@ -4791,7 +4971,7 @@ fn runAggTop(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, pg: &Prog, cols:
                     match i {
                         lexdb_plan.PPlan.Filter(j, cs) {
                             match j {
-                                lexdb_plan.PPlan.Scan(sc, _) { return aggRun(st, txn, &sc, &cs, &a, cols, t, src, hrows, cx, room, bud, cnt, top, &topKeyOf(pg, &a, top), give) }
+                                lexdb_plan.PPlan.Scan(sc, _) { return aggRun(st, txn, &sc, &cs, &a, cols, t, src, hrows, cx, room, bud, cnt, top, &topKeyOf(pg, &a, top), give, ev) }
                                 else {}
                             }
                         }
@@ -4807,7 +4987,7 @@ fn runAggTop(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, pg: &Prog, cols:
                                 else {}
                             }
                         }
-                        lexdb_plan.PPlan.Scan(sc, _) { return aggRun(st, txn, &sc, &none, &a, cols, t, src, hrows, cx, room, bud, cnt, top, &topKeyOf(pg, &a, top), give) }
+                        lexdb_plan.PPlan.Scan(sc, _) { return aggRun(st, txn, &sc, &none, &a, cols, t, src, hrows, cx, room, bud, cnt, top, &topKeyOf(pg, &a, top), give, ev) }
                         else {}
                     }
                 }
@@ -4869,9 +5049,9 @@ fn aggFirst(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sc: &lexdb_plan.P
             obRow(ob, 0, mut &vals)
             for k in 0..len(slots) { rg.row[slots[k]] = replace(mut &vals[k], Val.Null) }
         }
-        try groupRow(mut &rg, a, cx, room, maxHeld)
+        try groupRow(tx, mut &rg, a, cx, room, maxHeld, false, noEval)
         return Ok(false)
-    })
+    }, noEval)
     try giveGroups(mut &rg, len(a.calls), give)
     return Ok(rg.added)
 }
@@ -4879,11 +5059,14 @@ fn aggFirst(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sc: &lexdb_plan.P
 // The aggregate a over scan sc filtered by conds: units, values, rows.
 fn aggRun(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sc: &lexdb_plan.PScan, conds: &[]BX, a: &lexdb_plan.PAgg,
           cols: &[]lexdb_sql.ColDef, t: &lexdb_catalog.Table, src: &Src, hrows: &[][]Val, cx: &Ctx, room: int, bud: mut &Budget, cnt: mut &[]Counts,
-          top: &TopAgg, tk: &TopKey, give: &fn(mut &[]Val, int, mut &[]Acc): Result[Unit, DbErr]): Result[int, DbErr] {
+          top: &TopAgg, tk: &TopKey, give: &fn(mut &[]Val, int, mut &[]Acc): Result[Unit, DbErr],
+          evFn: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val): Result[Val, DbErr]): Result[int, DbErr] {
     // the counts so far: each try counts from the start again
     let c0 = cnt[0]
-    // (a collation's key or call: row by row, Q8 R2)
-    if src.batch && exactAgg(a) {
+    let evAgg = hasEvalAgg(a)
+    let evCond = hasEvalXs(conds)
+    // (a collation's key or call: row by row, Q8 R2; evalMarkAt: row by row, R9.2)
+    if src.batch && exactAgg(a) && !evAgg && !evCond {
         batchRuns += 1
         var usedDec = false
         var values = false
@@ -4929,7 +5112,7 @@ fn aggRun(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sc: &lexdb_plan.PSc
             }
         }
     }
-    return aggRows(st, txn, sc, conds, a, cols, t, src, hrows, cx, room, bud, cnt, top, give)
+    return aggRows(st, txn, sc, conds, a, cols, t, src, hrows, cx, room, bud, cnt, top, give, evAgg, evCond, evFn)
 }
 
 // ---- JSON paths as a batch's own columns (design/lexdb-json.md 5a)
@@ -7872,7 +8055,8 @@ type RowGroups = record {
 // evaluator.
 fn aggRows(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sc: &lexdb_plan.PScan, conds: &[]BX, a: &lexdb_plan.PAgg,
            cols: &[]lexdb_sql.ColDef, t: &lexdb_catalog.Table, src: &Src, hrows: &[][]Val, cx: &Ctx, room: int, bud: mut &Budget, cnt: mut &[]Counts,
-           top: &TopAgg, give: &fn(mut &[]Val, int, mut &[]Acc): Result[Unit, DbErr]): Result[int, DbErr] {
+           top: &TopAgg, give: &fn(mut &[]Val, int, mut &[]Acc): Result[Unit, DbErr],
+           evAgg: bool, evCond: bool, ev: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val): Result[Val, DbErr]): Result[int, DbErr] {
     // the scan's outputs: its columns decoded, at their slots
     var xs: []BX = []
     var slots: []int = []
@@ -7900,14 +8084,15 @@ fn aggRows(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sc: &lexdb_plan.PS
             cnt[0].read += 1
             var pass = true
             for c in conds {
-                if lexdb_ops.truth(&(try bxEval(&c, &rg.row, &noAggs, cx))) != Some(true) {
+                let v = if evCond { try evalBx(&c, &rg.row, &noAggs, cx, txn, ev) } else { try bxEval(&c, &rg.row, &noAggs, cx) }
+                if lexdb_ops.truth(&v) != Some(true) {
                     pass = false
                     break
                 }
             }
             if !pass { continue }
             cnt[0].joined += 1
-            try groupRow(mut &rg, a, cx, room, maxHeld)
+            try groupRow(txn, mut &rg, a, cx, room, maxHeld, evAgg, ev)
         }
         try giveGroupsTop(mut &rg, len(a.calls), top, give)
         return Ok(rg.added)
@@ -7915,15 +8100,15 @@ fn aggRows(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sc: &lexdb_plan.PS
     let n = try runScan(st, txn, sc, conds, &xs, cols, t, src, hrows, cx, -1, bud, cnt, mut &noSort, fn(tx: mut &lexdb_store.Txn, ob: &lexdb_rows.OutBatch, r: &[]Val): Result[bool, DbErr] {
         if ob.n == 0 {
             for k in 0..len(slots) { rg.row[slots[k]] = r[k].clone() }
-            try groupRow(mut &rg, a, cx, room, maxHeld)
+            try groupRow(tx, mut &rg, a, cx, room, maxHeld, evAgg, ev)
             return Ok(true)
         }
         for j in 0..ob.n {
             obRowInto(ob, j, &slots, mut &rg.row)
-            try groupRow(mut &rg, a, cx, room, maxHeld)
+            try groupRow(tx, mut &rg, a, cx, room, maxHeld, evAgg, ev)
         }
         return Ok(true)
-    })
+    }, ev)
     try giveGroupsTop(mut &rg, len(a.calls), top, give)
     return Ok(rg.added)
 }
@@ -7989,7 +8174,11 @@ fn encHashVal(b: mut &str, v: &Val) {
 // Whether a's keys and calls compare by their values (no collation's):
 // the batches' kernels run it.
 fn exactAgg(a: &lexdb_plan.PAgg): bool {
-    for k in a.kinds { if k != lexdb_sql.COLL_EXACT && k != lexdb_sql.COLL_PAD { return false } }
+    if len(a.sets) > 0 {
+        for k in a.kinds { if k != lexdb_sql.COLL_EXACT { return false } }
+    } else {
+        for k in a.kinds { if k != lexdb_sql.COLL_EXACT && k != lexdb_sql.COLL_PAD { return false } }
+    }
     for c in a.calls { if c.kind != lexdb_sql.COLL_EXACT { return false } }
     return true
 }
@@ -7997,10 +8186,11 @@ fn exactAgg(a: &lexdb_plan.PAgg): bool {
 // The row (rg.row) into its group, by its keys' values (a new group's
 // bytes counted as the row engine counts them; past room
 // max_statement_mem's error), then each call's state.
-fn groupRow(rg: mut &RowGroups, a: &lexdb_plan.PAgg, cx: &Ctx, room: int, maxHeld: int): Result[Unit, DbErr] {
+fn groupRow(txn: mut &lexdb_store.Txn, rg: mut &RowGroups, a: &lexdb_plan.PAgg, cx: &Ctx, room: int, maxHeld: int,
+            evAgg: bool, ev: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val): Result[Val, DbErr]): Result[Unit, DbErr] {
     let noAggs: []Val = []
     let ns = len(a.calls)
-    if len(a.sets) > 0 { return groupRowSets(rg, a, cx, room, maxHeld) }
+    if len(a.sets) > 0 { return groupRowSets(txn, rg, a, cx, room, maxHeld, evAgg, ev) }
     var g = 0
     var moved = false
     if len(a.keys) > 0 {
@@ -8016,7 +8206,7 @@ fn groupRow(rg: mut &RowGroups, a: &lexdb_plan.PAgg, cx: &Ctx, room: int, maxHel
                     else {}
                 }
             }
-            let v = try bxEval(&a.keys[i], &rg.row, &noAggs, cx)
+            let v = if evAgg { try evalBx(&a.keys[i], &rg.row, &noAggs, cx, txn, ev) } else { try bxEval(&a.keys[i], &rg.row, &noAggs, cx) }
             if !exact { encHashVal(mut &rg.kb, &lexdb_sort.collVal(a.kinds[i], &v)) }
             else { encHashVal(mut &rg.kb, &v) }
         }
@@ -8054,9 +8244,9 @@ fn groupRow(rg: mut &RowGroups, a: &lexdb_plan.PAgg, cx: &Ctx, room: int, maxHel
         return Ok(Unit{})
     }
     if moved {
-        for i in 0..ns { try accOne(&a.calls[i], &rg.specs[i], mut &rg.accs[g * ns + i], &rg.firsts[g], cx) }
+        for i in 0..ns { try accOne(txn, &a.calls[i], &rg.specs[i], mut &rg.accs[g * ns + i], &rg.firsts[g], cx, evAgg, ev) }
     } else {
-        for i in 0..ns { try accOne(&a.calls[i], &rg.specs[i], mut &rg.accs[g * ns + i], &rg.row, cx) }
+        for i in 0..ns { try accOne(txn, &a.calls[i], &rg.specs[i], mut &rg.accs[g * ns + i], &rg.row, cx, evAgg, ev) }
     }
     return Ok(Unit{})
 }
@@ -8064,16 +8254,23 @@ fn groupRow(rg: mut &RowGroups, a: &lexdb_plan.PAgg, cx: &Ctx, room: int, maxHel
 // The row (rg.row) into its group of each grouping set, as the row engine's
 // addToGroup: every key evaluated, then per set its group (by the set's
 // keys) and each call's state.
-fn groupRowSets(rg: mut &RowGroups, a: &lexdb_plan.PAgg, cx: &Ctx, room: int, maxHeld: int): Result[Unit, DbErr] {
+fn groupRowSets(txn: mut &lexdb_store.Txn, rg: mut &RowGroups, a: &lexdb_plan.PAgg, cx: &Ctx, room: int, maxHeld: int,
+                evAgg: bool, ev: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val): Result[Val, DbErr]): Result[Unit, DbErr] {
     let noAggs: []Val = []
     let ns = len(a.calls)
     var vals: []Val = []
-    for k in a.keys { append(mut &vals, try bxEval(&k, &rg.row, &noAggs, cx)) }
+    for k in a.keys { append(mut &vals, if evAgg { try evalBx(&k, &rg.row, &noAggs, cx, txn, ev) } else { try bxEval(&k, &rg.row, &noAggs, cx) }) }
     for si in 0..len(a.sets) {
         rg.kb.clear()
         rg.kb += &si.toStr()
         rg.kb.addByte(0)
-        for j in a.sets[si] { lexdb_access.encIdxPart(mut &rg.kb, &vals[j]) }
+        for j in a.sets[si] {
+            if j < len(a.kinds) && a.kinds[j] != lexdb_sql.COLL_EXACT {
+                lexdb_access.encIdxPart(mut &rg.kb, &lexdb_sort.collVal(a.kinds[j], &vals[j]))
+            } else {
+                lexdb_access.encIdxPart(mut &rg.kb, &vals[j])
+            }
+        }
         let kh = lexdb_ht.hashStr(&rg.kb)
         let gotG = rg.ht.getHash(&rg.kb, kh)
         var g = 0
@@ -8088,7 +8285,7 @@ fn groupRowSets(rg: mut &RowGroups, a: &lexdb_plan.PAgg, cx: &Ctx, room: int, ma
             append(mut &rg.sets, si)
             for i in 0..ns { append(mut &rg.accs, lexdb_agg.newAcc()) }
         }
-        for i in 0..ns { try accOne(&a.calls[i], &rg.specs[i], mut &rg.accs[g * ns + i], &rg.row, cx) }
+        for i in 0..ns { try accOne(txn, &a.calls[i], &rg.specs[i], mut &rg.accs[g * ns + i], &rg.row, cx, evAgg, ev) }
     }
     return Ok(Unit{})
 }
@@ -8096,10 +8293,14 @@ fn groupRowSets(rg: mut &RowGroups, a: &lexdb_plan.PAgg, cx: &Ctx, room: int, ma
 // Adds a row to a call's accumulator, as the row engine's accumulate: its
 // FILTER, then its argument's value (a NULL not counted; lexdb_agg's admit),
 // then the values it reads besides (c.more) of an admitted one.
-fn accOne(c: &lexdb_plan.PCall, sp: &lexdb_agg.AggSpec, acc: mut &Acc, row: &[]Val, cx: &Ctx): Result[Unit, DbErr] {
+fn accOne(txn: mut &lexdb_store.Txn, c: &lexdb_plan.PCall, sp: &lexdb_agg.AggSpec, acc: mut &Acc, row: &[]Val, cx: &Ctx,
+          evAgg: bool, ev: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val): Result[Val, DbErr]): Result[Unit, DbErr] {
     let noAggs: []Val = []
     match c.filter {
-        Some(f) { if lexdb_ops.truth(&(try bxEval(&f, row, &noAggs, cx))) != Some(true) { return Ok(Unit{}) } }
+        Some(f) {
+            let fv = if evAgg { try evalBx(&f, row, &noAggs, cx, txn, ev) } else { try bxEval(&f, row, &noAggs, cx) }
+            if lexdb_ops.truth(&fv) != Some(true) { return Ok(Unit{}) }
+        }
         None {}
     }
     if c.star {
@@ -8107,12 +8308,12 @@ fn accOne(c: &lexdb_plan.PCall, sp: &lexdb_agg.AggSpec, acc: mut &Acc, row: &[]V
         return Ok(Unit{})
     }
     let v = match c.arg {
-        Some(x) { try bxEval(&x, row, &noAggs, cx) }
+        Some(x) { if evAgg { try evalBx(&x, row, &noAggs, cx, txn, ev) } else { try bxEval(&x, row, &noAggs, cx) } }
         None { Val.Null }
     }
     if !lexdb_agg.admit(sp, acc, &v) { return Ok(Unit{}) }
     var more: []Val = []
-    for x in c.more { append(mut &more, try bxEval(&x, row, &noAggs, cx)) }
+    for x in c.more { append(mut &more, if evAgg { try evalBx(&x, row, &noAggs, cx, txn, ev) } else { try bxEval(&x, row, &noAggs, cx) }) }
     return lexdb_agg.add(sp, acc, v, more)
 }
 
@@ -8806,7 +9007,7 @@ fn allIn1(x: &BX, avail: &[]bool): bool { return lexdb_bind.colsIn(x, avail) }
 fn joinRuns1(sc: &lexdb_plan.PScan, subs: &[]lexdb_plan.PSub, cols: &[]lexdb_sql.ColDef): bool {
     for s in subs {
         let ok = s.run == lexdb_plan.RUN_SEMI || s.run == lexdb_plan.RUN_MARK || s.run == lexdb_plan.RUN_LOOKED || s.run == lexdb_plan.RUN_ONCE ||
-                 s.run == lexdb_plan.RUN_GROUPED || s.run == lexdb_plan.RUN_APPLY
+                 s.run == lexdb_plan.RUN_GROUPED || s.run == lexdb_plan.RUN_APPLY || s.run == lexdb_plan.RUN_HASHED
         if !ok { return false }
     }
     return len(sc.kinds) == len(cols) && sc.first >= 0 && sc.first + len(sc.need) <= len(cols)
@@ -11966,6 +12167,18 @@ pub fn runJ(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, pg: &Prog, cols: 
             srcs: &[]Src, vrows: &[][][]Val, cx: &Ctx, cap: int, bud: mut &Budget, cnt: mut &[]Counts,
             give: &fn(mut &lexdb_store.Txn, &lexdb_rows.OutBatch, &[]Val): Result[bool, DbErr],
             ask: &fn(mut &lexdb_store.Txn, &[]Val, mut &[][]Val): Result[bool, DbErr]): Result[int, DbErr] {
+    return runJEv(st, txn, pg, cols, tabs, srcs, vrows, cx, cap, bud, cnt, give,
+                  fn(tx: mut &lexdb_store.Txn, id: int, row: &[]Val, aggs: &[]Val, rows: mut &[][]Val): Result[bool, DbErr] {
+        if id < 0 { return ask(tx, row, rows) }
+        return Err(e("XX000", "eval callback not provided"))
+    })
+}
+
+pub fn runJEv(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, pg: &Prog, cols: &[]lexdb_sql.ColDef, tabs: &[]&lexdb_catalog.Table,
+              srcs: &[]Src, vrows: &[][][]Val, cx: &Ctx, cap: int, bud: mut &Budget, cnt: mut &[]Counts,
+              give: &fn(mut &lexdb_store.Txn, &lexdb_rows.OutBatch, &[]Val): Result[bool, DbErr],
+              askEv: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val, mut &[][]Val): Result[bool, DbErr]): Result[int, DbErr] {
+    let noAggs: []Val = []
     runs += 1
     joinRuns += 1
     batchRuns += 1
@@ -11974,25 +12187,72 @@ pub fn runJ(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, pg: &Prog, cols: 
         // (a Window's: Q8 R7)
         if winArm(&pg.plan) {
             let none: [][]Val = []
-            return runWin(st, txn, pg, cols, tabs[0], &srcs[0], &none, tabs, srcs, vrows, cx, cap, bud, cnt, give, ask)
+            return runWin(st, txn, pg, cols, tabs[0], &srcs[0], &none, tabs, srcs, vrows, cx, cap, bud, cnt, give,
+                          fn(tx: mut &lexdb_store.Txn, row: &[]Val, rows: mut &[][]Val): Result[bool, DbErr] {
+                return askEv(tx, -1, row, &noAggs, rows)
+            },
+                          fn(tx: mut &lexdb_store.Txn, id: int, row: &[]Val, aggs: &[]Val): Result[Val, DbErr] {
+                var tmp: [][]Val = []
+                let _ = try askEv(tx, id, row, aggs, mut &tmp)
+                return Ok(if len(tmp) > 0 && len(tmp[0]) > 0 { replace(mut &tmp[0][0], Val.Null) } else { Val.Null })
+            })
         }
         // its rows held by the Sort or Distinct, then given (slice P3)
         var sr = sortRun(&pg.plan, cap, bud)
         let got = try runJProj(st, txn, pg, projUnder(&pg.plan), cols, tabs, srcs, vrows, cx, -1, bud, cnt,
-                               fn(tx: mut &lexdb_store.Txn, ob: &lexdb_rows.OutBatch, r: &[]Val): Result[bool, DbErr] { return sr.eat(ob, r) }, ask)
+                               fn(tx: mut &lexdb_store.Txn, ob: &lexdb_rows.OutBatch, r: &[]Val): Result[bool, DbErr] { return sr.eat(ob, r) },
+                               fn(tx: mut &lexdb_store.Txn, row: &[]Val, rows: mut &[][]Val): Result[bool, DbErr] {
+            return askEv(tx, -1, row, &noAggs, rows)
+        },
+                               fn(tx: mut &lexdb_store.Txn, id: int, row: &[]Val, aggs: &[]Val): Result[Val, DbErr] {
+            var tmp: [][]Val = []
+            let _ = try askEv(tx, id, row, aggs, mut &tmp)
+            return Ok(if len(tmp) > 0 && len(tmp[0]) > 0 { replace(mut &tmp[0][0], Val.Null) } else { Val.Null })
+        })
         sortRuns += 1
         return sr.finish(txn, bud, give)
     }
     var lim = cap
     limitOf(&pg.plan, mut &lim)
-    return runJProj(st, txn, pg, projOf2(&pg.plan), cols, tabs, srcs, vrows, cx, lim, bud, cnt, give, ask)
+    return runJProj(st, txn, pg, projOf2(&pg.plan), cols, tabs, srcs, vrows, cx, lim, bud, cnt, give,
+                    fn(tx: mut &lexdb_store.Txn, row: &[]Val, rows: mut &[][]Val): Result[bool, DbErr] {
+        return askEv(tx, -1, row, &noAggs, rows)
+    },
+                    fn(tx: mut &lexdb_store.Txn, id: int, row: &[]Val, aggs: &[]Val): Result[Val, DbErr] {
+        var tmp: [][]Val = []
+        let _ = try askEv(tx, id, row, aggs, mut &tmp)
+        return Ok(if len(tmp) > 0 && len(tmp[0]) > 0 { replace(mut &tmp[0][0], Val.Null) } else { Val.Null })
+    })
+}
+
+// Mark every column decoded by any scan/join leaf in p (exact match for needsExtra).
+fn markPlanNeed(p: &lexdb_plan.PPlan, want: mut &[]bool) {
+    match p {
+        lexdb_plan.PPlan.Scan(sc, _) {
+            for i in 0..len(sc.need) {
+                if sc.need[i] && sc.first + i < len(want) { want[sc.first + i] = true }
+            }
+        }
+        lexdb_plan.PPlan.Filter(i, _) { markPlanNeed(&i, want) }
+        lexdb_plan.PPlan.Join(i, j) {
+            markPlanNeed(&i, want)
+            if j.how == lexdb_plan.JH_JOIN || j.resCol >= 0 || j.mark != lexdb_plan.MK_JOIN { return }
+            let sc = &j.scan
+            for k in 0..len(sc.need) {
+                if sc.need[k] && sc.first + k < len(want) { want[sc.first + k] = true }
+            }
+        }
+        lexdb_plan.PPlan.Apply(i, _) { markPlanNeed(&i, want) }
+        else {}
+    }
 }
 
 // runJ's Project pr over the joins: at most lim rows (-1 no limit).
 fn runJProj(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, pg: &Prog, pr: &lexdb_plan.PPlan, cols: &[]lexdb_sql.ColDef,
             tabs: &[]&lexdb_catalog.Table, srcs: &[]Src, vrows: &[][][]Val, cx: &Ctx, lim: int, bud: mut &Budget, cnt: mut &[]Counts,
             give: &fn(mut &lexdb_store.Txn, &lexdb_rows.OutBatch, &[]Val): Result[bool, DbErr],
-            ask: &fn(mut &lexdb_store.Txn, &[]Val, mut &[][]Val): Result[bool, DbErr]): Result[int, DbErr] {
+            ask: &fn(mut &lexdb_store.Txn, &[]Val, mut &[][]Val): Result[bool, DbErr],
+            ev: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val): Result[Val, DbErr]): Result[int, DbErr] {
     match pr {
         lexdb_plan.PPlan.Project(top0, xs) {
             let nq = len(cols)
@@ -12004,34 +12264,67 @@ fn runJProj(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, pg: &Prog, pr: &l
             var kinds: []int = []
             var owner: []int = []
             kindsFor(top, tabs, vrows, nq, false, mut &kinds, mut &owner)
+            let evOut = hasEvalXs(&xs)
             var want: []bool = array(nq, false)
             var rd: []int = []
             readsOf(&xs, mut &rd)
             for c in rd { want[c] = true }
             for c in ap.reads { want[c] = true }
+            if evOut { markPlanNeed(top, mut &want) }
             let ks = collections.copyOf(&kinds)
+            var wl: []int = []
+            if evOut { for c in 0..nq { if want[c] { append(mut &wl, c) } } }
             var nodes: []BNode = []
             var okinds: []int = []
             var osrc: []int = []
-            for x in xs {
-                match outNode(&x, cols, &kinds, cx, 0, &want) {
-                    Some(on) {
-                        append(mut &okinds, on.kind)
-                        append(mut &osrc, on.src)
-                        append(mut &nodes, takeON(on))
+            if !evOut {
+                for x in xs {
+                    match outNode(&x, cols, &kinds, cx, 0, &want) {
+                        Some(on) {
+                            append(mut &okinds, on.kind)
+                            append(mut &osrc, on.src)
+                            append(mut &nodes, takeON(on))
+                        }
+                        None { return Err(batErr()) }
                     }
-                    None { return Err(batErr()) }
                 }
             }
             if lim == 0 { return Ok(0) }
             var given = 0
             var bad: []DbErr = []
             let no = len(nodes)
+            let noOb = lexdb_rows.noOutBatch()
+            let noAggs: []Val = []
+            var evRow: []Val = if evOut { array(nq, Val.Null) } else { [] }
             try joinRows(st, txn, top, cols, tabs, srcs, vrows, cx, false, kinds, owner, want, true, bud, cnt, &ap,
                          fn(tx: mut &lexdb_store.Txn, f: mut &Batch): Result[bool, DbErr] {
                 if askOf(f, nq) {
                     try askRows(tx, f, nq, &ks, &ap.reads, ask)
                     return Ok(true)
+                }
+                if evOut {
+                    var take = f.n
+                    if lim >= 0 && given + take > lim { take = lim - given }
+                    if take <= 0 { return Ok(false) }
+                    for r in 0..take {
+                        for c in wl { evRow[c] = if f.cols[c].nul[r] { Val.Null } else { bValAt(f, c, ks[c], r) } }
+                        var vals: []Val = withCapacity(len(xs))
+                        for x in xs {
+                            match x {
+                                BX.Col(ci) { append(mut &vals, evRow[ci].clone()) }
+                                else { append(mut &vals, try evalBx(&x, &evRow, &noAggs, cx, tx, ev)) }
+                            }
+                        }
+                        given += 1
+                        match give(tx, &noOb, &vals) {
+                            Ok(go) { if !go { return Ok(false) } }
+                            Err(x) {
+                                append(mut &bad, x)
+                                return Ok(false)
+                            }
+                        }
+                    }
+                    return Ok(lim < 0 || given < lim)
                 }
                 var all: []int = withCapacity(f.n)
                 for r in 0..f.n { append(mut &all, r) }
@@ -12093,16 +12386,17 @@ pub fn runAggAny(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, pg: &Prog, c
                  give: &fn(mut &[]Val, int, mut &[]Acc): Result[Unit, DbErr],
                  ask: &fn(mut &lexdb_store.Txn, &[]Val, mut &[][]Val): Result[bool, DbErr]): Result[int, DbErr] {
     let noTop = noTopAgg()
-    return runAggAnyTop(st, txn, pg, cols, t, src, tabs, srcs, vrows, cx, room, bud, cnt, &noTop, give, ask)
+    return runAggAnyTop(st, txn, pg, cols, t, src, tabs, srcs, vrows, cx, room, bud, cnt, &noTop, give, ask, noEval)
 }
 
 fn runAggAnyTop(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, pg: &Prog, cols: &[]lexdb_sql.ColDef, t: &lexdb_catalog.Table,
                 src: &Src, tabs: &[]&lexdb_catalog.Table, srcs: &[]Src, vrows: &[][][]Val, cx: &Ctx, room: int, bud: mut &Budget, cnt: mut &[]Counts,
                 top: &TopAgg, give: &fn(mut &[]Val, int, mut &[]Acc): Result[Unit, DbErr],
-                ask: &fn(mut &lexdb_store.Txn, &[]Val, mut &[][]Val): Result[bool, DbErr]): Result[int, DbErr] {
-    if pg.joins { return runAggJTop(st, txn, pg, cols, tabs, srcs, vrows, cx, room, bud, cnt, top, give, ask) }
+                ask: &fn(mut &lexdb_store.Txn, &[]Val, mut &[][]Val): Result[bool, DbErr],
+                ev: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val): Result[Val, DbErr]): Result[int, DbErr] {
+    if pg.joins { return runAggJTop(st, txn, pg, cols, tabs, srcs, vrows, cx, room, bud, cnt, top, give, ask, ev) }
     let none: [][]Val = []
-    return runAggTop(st, txn, pg, cols, t, src, if len(vrows) > 0 { &vrows[0] } else { &none }, cx, room, bud, cnt, top, give)
+    return runAggTop(st, txn, pg, cols, t, src, if len(vrows) > 0 { &vrows[0] } else { &none }, cx, room, bud, cnt, top, give, ev)
 }
 
 pub fn runAggJ(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, pg: &Prog, cols: &[]lexdb_sql.ColDef, tabs: &[]&lexdb_catalog.Table,
@@ -12110,13 +12404,14 @@ pub fn runAggJ(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, pg: &Prog, col
                give: &fn(mut &[]Val, int, mut &[]Acc): Result[Unit, DbErr],
                ask: &fn(mut &lexdb_store.Txn, &[]Val, mut &[][]Val): Result[bool, DbErr]): Result[int, DbErr] {
     let noTop = noTopAgg()
-    return runAggJTop(st, txn, pg, cols, tabs, srcs, vrows, cx, room, bud, cnt, &noTop, give, ask)
+    return runAggJTop(st, txn, pg, cols, tabs, srcs, vrows, cx, room, bud, cnt, &noTop, give, ask, noEval)
 }
 
 fn runAggJTop(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, pg: &Prog, cols: &[]lexdb_sql.ColDef, tabs: &[]&lexdb_catalog.Table,
               srcs: &[]Src, vrows: &[][][]Val, cx: &Ctx, room: int, bud: mut &Budget, cnt: mut &[]Counts, top: &TopAgg,
               give: &fn(mut &[]Val, int, mut &[]Acc): Result[Unit, DbErr],
-              ask: &fn(mut &lexdb_store.Txn, &[]Val, mut &[][]Val): Result[bool, DbErr]): Result[int, DbErr] {
+              ask: &fn(mut &lexdb_store.Txn, &[]Val, mut &[][]Val): Result[bool, DbErr],
+              ev: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val): Result[Val, DbErr]): Result[int, DbErr] {
     runs += 1
     joinRuns += 1
     batchRuns += 1
@@ -12124,7 +12419,7 @@ fn runAggJTop(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, pg: &Prog, cols
     match aggUnder(&pg.plan) {
         lexdb_plan.PPlan.Agg(i, _, pa) {
             match pa {
-                Some(a) { return aggJoin(st, txn, &i, &a, cols, tabs, srcs, vrows, cx, room, bud, cnt, top, give, ask) }
+                Some(a) { return aggJoin(st, txn, &i, &a, cols, tabs, srcs, vrows, cx, room, bud, cnt, top, give, ask, ev) }
                 None {}
             }
         }
@@ -13006,12 +13301,14 @@ fn aggJoinScalar(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, top: &lexdb_
                  cols: &[]lexdb_sql.ColDef, tabs: &[]&lexdb_catalog.Table, srcs: &[]Src, vrows: &[][][]Val,
                  cx: &Ctx, room: int, maxHeld: int, bud: mut &Budget, cnt: mut &[]Counts, ap: &Apply,
                  give: &fn(mut &[]Val, int, mut &[]Acc): Result[Unit, DbErr],
-                 ask: &fn(mut &lexdb_store.Txn, &[]Val, mut &[][]Val): Result[bool, DbErr]): Result[int, DbErr] {
+                 ask: &fn(mut &lexdb_store.Txn, &[]Val, mut &[][]Val): Result[bool, DbErr],
+                 evAgg: bool, ev: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val): Result[Val, DbErr]): Result[int, DbErr] {
     let nq = len(cols)
     var kinds: []int = []
     var owner: []int = []
     kindsFor(top, tabs, vrows, nq, false, mut &kinds, mut &owner)
-    let want = aggWant(a, nq, ap)
+    var want = aggWant(a, nq, ap)
+    if evAgg { markPlanNeed(top, mut &want) }
     var wl: []int = []
     for c in 0..nq { if want[c] { append(mut &wl, c) } }
     let allStar = len(a.calls) == 1 && a.calls[0].star && a.calls[0].filter.isNone() && len(a.sets) == 0
@@ -13022,7 +13319,7 @@ fn aggJoinScalar(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, top: &lexdb_
         if askOf(f, nq) { try askRows(tx, f, nq, &ks, &ap.reads, ask); return Ok(true) }
         for r in 0..f.n {
             for c in wl { rg.row[c] = if f.cols[c].nul[r] { Val.Null } else { bValAt(f, c, ks[c], r) } }
-            try groupRow(mut &rg, a, cx, room, maxHeld)
+            try groupRow(tx, mut &rg, a, cx, room, maxHeld, evAgg, ev)
         }
         return Ok(true)
     })
@@ -13034,7 +13331,8 @@ fn aggJoinScalar(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, top: &lexdb_
 fn aggJoin(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, top0: &lexdb_plan.PPlan, a: &lexdb_plan.PAgg, cols: &[]lexdb_sql.ColDef,
            tabs: &[]&lexdb_catalog.Table, srcs: &[]Src, vrows: &[][][]Val, cx: &Ctx, room: int, bud: mut &Budget, cnt: mut &[]Counts,
            topAgg: &TopAgg, give: &fn(mut &[]Val, int, mut &[]Acc): Result[Unit, DbErr],
-           ask: &fn(mut &lexdb_store.Txn, &[]Val, mut &[][]Val): Result[bool, DbErr]): Result[int, DbErr] {
+           ask: &fn(mut &lexdb_store.Txn, &[]Val, mut &[][]Val): Result[bool, DbErr],
+           ev: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val): Result[Val, DbErr]): Result[int, DbErr] {
     let nq = len(cols)
     let ap = applyIn(top0)
     let top = joinsIn(top0)
@@ -13042,6 +13340,8 @@ fn aggJoin(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, top0: &lexdb_plan.
     let h0 = bud.held
     let maxHeld = bud.maxHeld
     let last = len(cnt) - 1
+    let evAgg = hasEvalAgg(a)
+    if evAgg { return aggJoinScalar(st, txn, top, a, cols, tabs, srcs, vrows, cx, room, maxHeld, bud, cnt, &ap, give, ask, true, ev) }
     var sumQCol = -1
     var sumCallIdx = -1
     var cntCallIdx = -1
@@ -13106,7 +13406,7 @@ fn aggJoin(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, top0: &lexdb_plan.
         for k in 0..len(c0) { cnt[k] = c0[k] }
         bud.held = h0
     }
-    return aggJoinScalar(st, txn, top, a, cols, tabs, srcs, vrows, cx, room, maxHeld, bud, cnt, &ap, give, ask)
+    return aggJoinScalar(st, txn, top, a, cols, tabs, srcs, vrows, cx, room, maxHeld, bud, cnt, &ap, give, ask, false, ev)
 }
 
 // ---- ORDER BY, top-N and DISTINCT over chunks (slice P3; design/lexdb.md 9.105)
@@ -14040,7 +14340,7 @@ pub fn compileLevels(p: lexdb_plan.PPlan, cols: &[]lexdb_sql.ColDef): Result[Pro
     var avail: []bool = array(len(cols), false)
     let n = joinOps(&p, cols, mut &avail)
     if n < 0 { return Err(p) }
-    return Ok(Prog{plan: p, ops: n + 1, groups: false, joins: true, sorts: false, run: lexdb_plan.PR_PLAIN})
+    return Ok(Prog{plan: p, ops: n + 1, groups: false, joins: true, sorts: false, run: lexdb_plan.PR_PLAIN, evals: []})
 }
 
 // compileLevels for a write's rows (Q8 R5, design/lexdb-layers.md
@@ -14057,7 +14357,7 @@ pub fn compileRows(p: lexdb_plan.PPlan, cols: &[]lexdb_sql.ColDef): Result[Prog,
         // census: lexdb_census.no("write: its table's rows not read by the pipeline (joinOps)")
         return Err(p)
     }
-    return Ok(Prog{plan: p, ops: 2, groups: false, joins: true, sorts: false, run: lexdb_plan.PR_PLAIN})
+    return Ok(Prog{plan: p, ops: 2, groups: false, joins: true, sorts: false, run: lexdb_plan.PR_PLAIN, evals: []})
 }
 
 // A write's point of its whole primary key (lexdb_exec.levelsProgIn:
@@ -14072,7 +14372,7 @@ pub fn pointProg(first: int, need: []bool): Prog {
     let part = len(need) > 0
     let sc = lexdb_plan.PScan{level: 0, first: first, kinds: [], need: need, part: part, batch: false, stops: false, sorted: false, held: -1}
     let none: []lexdb_plan.PSub = []
-    return Prog{plan: lexdb_plan.PPlan.Scan(sc, none), ops: 1, groups: false, joins: false, sorts: false, run: lexdb_plan.PR_POINT}
+    return Prog{plan: lexdb_plan.PPlan.Scan(sc, none), ops: 1, groups: false, joins: false, sorts: false, run: lexdb_plan.PR_POINT, evals: []}
 }
 
 // Runs a write's point program (pointProg) over the key's scan s (one
@@ -14123,6 +14423,49 @@ fn pointGet(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, rel: &lexdb_acces
             Some(b) { if lexdb_ops.truth(&(try bxEval(&b, &row, &noAggs, cx))) != Some(true) { return Ok(Unit{}) } }
             None { return Err(e("XX000", "a write's point condition not bound")) }
         }
+    }
+    cnt[0].joined += 1
+    let more = try each(txn, &row)
+    return Ok(Unit{})
+}
+
+// pointRows with an eval callback for unbound (None) conditions (R9.2).
+pub fn pointRowsEv(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, pg: &Prog, conds: &[]Option[BX], cols: &[]lexdb_sql.ColDef, t: &lexdb_catalog.Table,
+                   s: &lexdb_access.Scan, cx: &Ctx, bud: mut &Budget, cnt: mut &[]Counts,
+                   each: &fn(mut &lexdb_store.Txn, &[]Val): Result[bool, DbErr],
+                   ev: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val): Result[Val, DbErr]): Result[Unit, DbErr] {
+    runs += 1
+    writePoints += 1
+    while len(cnt) < pg.ops { append(cnt, noCounts()) }
+    let sc0 = match pg.plan {
+        lexdb_plan.PPlan.Scan(s1, _) { &s1 }
+        else { return Err(e("XX000", "a write's point program without its scan")) }
+    }
+    cnt[0].starts += 1
+    if s.empty { return Ok(Unit{}) }
+    let rel = lexdb_catalog.relOf(t)
+    let all: []bool = []
+    var r = match try lexdb_access.getRow(st, txn, &rel, &lexdb_access.rowRead(&rel, if sc0.part { &sc0.need } else { &all }), &s.lowKey()) {
+        Some(x) { x }
+        None { return Ok(Unit{}) }
+    }
+    try bud.tick()
+    let nc = len(cols)
+    var row: []Val = []
+    if sc0.first == 0 && len(r) == nc {
+        row = r
+    } else {
+        row = array(nc, Val.Null)
+        for i in 0..len(r) { row[sc0.first + i] = replace(mut &r[i], Val.Null) }
+    }
+    cnt[0].read += 1
+    let noAggs: []Val = []
+    for i in 0..len(conds) {
+        let v = match &conds[i] {
+            Some(b) { try bxEval(b, &row, &noAggs, cx) }
+            None { try ev(txn, i, &row, &noAggs) }
+        }
+        if lexdb_ops.truth(&v) != Some(true) { return Ok(Unit{}) }
     }
     cnt[0].joined += 1
     let more = try each(txn, &row)
@@ -14464,7 +14807,7 @@ fn joinsIn(p: &lexdb_plan.PPlan): &lexdb_plan.PPlan {
 // shorter padded with NULL, of the outputs' types oids; none if every one
 // is empty), at most lim of them given (a run's cap). The rows given.
 fn resultSet(txn: mut &lexdb_store.Txn, p: &lexdb_plan.PPlan, oids: &[]int, cx: &Ctx, lim: int, ss: bool, cnt: mut &[]Counts,
-             give: &fn(mut &lexdb_store.Txn, &lexdb_rows.OutBatch, &[]Val): Result[bool, DbErr], ev: &fn(bool, int): Result[Val, DbErr]): Result[int, DbErr] {
+             give: &fn(mut &lexdb_store.Txn, &lexdb_rows.OutBatch, &[]Val): Result[bool, DbErr], ev: &fn(mut &lexdb_store.Txn, bool, int): Result[Val, DbErr]): Result[int, DbErr] {
     var n = 0
     let noOb = lexdb_rows.noOutBatch()
     let got = try resultOp(txn, p, cx, -1, 0, ss, cnt, fn(tx: mut &lexdb_store.Txn, ob: &lexdb_rows.OutBatch, r: &[]Val): Result[bool, DbErr] {
@@ -14980,7 +15323,7 @@ pub fn compileWin(p0: lexdb_plan.PPlan, cols: &[]lexdb_sql.ColDef): Result[Prog,
     if n < 0 { return Err(p) }
     let j = hasJoin(&p)
     if j || heldScan(&p) { p = lexdb_plan.needs(p, len(cols)) }
-    return Ok(Prog{plan: p, ops: n, groups: false, joins: j, sorts: true, run: lexdb_plan.PR_PLAIN})
+    return Ok(Prog{plan: p, ops: n, groups: false, joins: j, sorts: true, run: lexdb_plan.PR_PLAIN, evals: []})
 }
 
 // The operators of a Window's plan p if the pipeline runs it, else -1.
@@ -15034,13 +15377,14 @@ fn runWin(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, pg: &Prog, cols: &[
           src: &Src, hrows: &[][]Val, tabs: &[]&lexdb_catalog.Table, srcs: &[]Src, vrows: &[][][]Val, cx: &Ctx, cap: int,
           bud: mut &Budget, cnt: mut &[]Counts,
           give: &fn(mut &lexdb_store.Txn, &lexdb_rows.OutBatch, &[]Val): Result[bool, DbErr],
-          ask: &fn(mut &lexdb_store.Txn, &[]Val, mut &[][]Val): Result[bool, DbErr]): Result[int, DbErr] {
+          ask: &fn(mut &lexdb_store.Txn, &[]Val, mut &[][]Val): Result[bool, DbErr],
+          ev: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val): Result[Val, DbErr]): Result[int, DbErr] {
     match projUnder(&pg.plan) {
         lexdb_plan.PPlan.Project(wa, xs) {
             match wa {
                 lexdb_plan.PPlan.Window(input, pwo) {
                     match pwo {
-                        Some(pw) { return winBody(st, txn, pg, &input, &pw, &xs, cols, t, src, hrows, tabs, srcs, vrows, cx, cap, bud, cnt, give, ask) }
+                        Some(pw) { return winBody(st, txn, pg, &input, &pw, &xs, cols, t, src, hrows, tabs, srcs, vrows, cx, cap, bud, cnt, give, ask, ev) }
                         None {}
                     }
                 }
@@ -15104,24 +15448,24 @@ fn winBytes(vs: &[]Val, shown: int, sorting: bool, keyCol: &[]int, coll: &[]int)
 
 // The outputs xs over row and its calls' values vals into vs (at: winBody's
 // places).
-fn winOuts(xs: &[]BX, at: &[]int, row: &[]Val, vals: &[]Val, cx: &Ctx, vs: mut &[]Val): Result[Unit, DbErr] {
+fn winOuts(txn: mut &lexdb_store.Txn, xs: &[]BX, at: &[]int, row: &[]Val, vals: &[]Val, cx: &Ctx, ev: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val): Result[Val, DbErr], vs: mut &[]Val): Result[Unit, DbErr] {
     for xi in 0..len(xs) {
         let a = at[xi]
-        if a >= 0 { append(vs, row[a].clone()) } else if a <= -2 { append(vs, vals[-2 - a].clone()) } else { append(vs, try bxEval(&xs[xi], row, vals, cx)) }
+        if a >= 0 { append(vs, row[a].clone()) } else if a <= -2 { append(vs, vals[-2 - a].clone()) } else { append(vs, try evalBx(&xs[xi], row, vals, cx, txn, ev)) }
     }
     return Ok(Unit{})
 }
 
 // Whether a row (and its calls' values vals) passes QUALIFY's condition: true where the query has none.
-fn winQual(pw: &lexdb_plan.PWin, row: &[]Val, vals: &[]Val, cx: &Ctx): Result[bool, DbErr] {
+fn winQual(txn: mut &lexdb_store.Txn, pw: &lexdb_plan.PWin, row: &[]Val, vals: &[]Val, cx: &Ctx, ev: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val): Result[Val, DbErr]): Result[bool, DbErr] {
     match pw.qual {
-        Some(b) { return Ok(lexdb_ops.truth(&(try bxEval(&b, row, vals, cx))) == Some(true)) }
+        Some(b) { return Ok(lexdb_ops.truth(&(try evalBx(&b, row, vals, cx, txn, ev))) == Some(true)) }
         None { return Ok(true) }
     }
 }
 
 fn winEmit(txn: mut &lexdb_store.Txn, pw: &lexdb_plan.PWin, xs: &[]BX, at: &[]int,
-           rows: &[]WinRow, wv: &[][]Val, cx: &Ctx, sr: mut &SortSt, bud: mut &Budget, inHeld: int,
+           rows: &[]WinRow, wv: &[][]Val, cx: &Ctx, ev: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val): Result[Val, DbErr], sr: mut &SortSt, bud: mut &Budget, inHeld: int,
            give: &fn(mut &lexdb_store.Txn, &lexdb_rows.OutBatch, &[]Val): Result[bool, DbErr]): Result[int, DbErr] {
     let n = len(rows)
     let noOb = lexdb_rows.noOutBatch()
@@ -15131,9 +15475,9 @@ fn winEmit(txn: mut &lexdb_store.Txn, pw: &lexdb_plan.PWin, xs: &[]BX, at: &[]in
         let noInts: []int = []
         var k = 0
         for r in 0..n {
-            if !(try winQual(pw, &rows[r].row, &wv[r], cx)) { continue }
+            if !(try winQual(txn, pw, &rows[r].row, &wv[r], cx, ev)) { continue }
             var vs: []Val = withCapacity(len(xs))
-            try winOuts(xs, at, &rows[r].row, &wv[r], cx, mut &vs)
+            try winOuts(txn, xs, at, &rows[r].row, &wv[r], cx, ev, mut &vs)
             outHeld += winBytes(&vs, len(xs), false, &noInts, &noInts)
             if k >= sr.offset && (sr.limit < 0 || len(kept) < sr.limit) { append(mut &kept, vs) }
             k += 1
@@ -15145,9 +15489,9 @@ fn winEmit(txn: mut &lexdb_store.Txn, pw: &lexdb_plan.PWin, xs: &[]BX, at: &[]in
     }
     let shown = sr.shown
     for r in 0..n {
-        if !(try winQual(pw, &rows[r].row, &wv[r], cx)) { continue }
+        if !(try winQual(txn, pw, &rows[r].row, &wv[r], cx, ev)) { continue }
         var vs: []Val = withCapacity(len(xs))
-        try winOuts(xs, at, &rows[r].row, &wv[r], cx, mut &vs)
+        try winOuts(txn, xs, at, &rows[r].row, &wv[r], cx, ev, mut &vs)
         let before = sr.set.n
         let go = try sr.eat(&noOb, &vs)
         if !sr.distinct || sr.set.n > before { outHeld += winBytes(&vs, shown, sr.sorting, &sr.keyCol, &sr.coll) }
@@ -15164,7 +15508,8 @@ fn winBody(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, pg: &Prog, input: 
            cols: &[]lexdb_sql.ColDef, t: &lexdb_catalog.Table, src: &Src, hrows: &[][]Val, tabs: &[]&lexdb_catalog.Table, srcs: &[]Src,
            vrows: &[][][]Val, cx: &Ctx, cap: int, bud: mut &Budget, cnt: mut &[]Counts,
            give: &fn(mut &lexdb_store.Txn, &lexdb_rows.OutBatch, &[]Val): Result[bool, DbErr],
-           ask: &fn(mut &lexdb_store.Txn, &[]Val, mut &[][]Val): Result[bool, DbErr]): Result[int, DbErr] {
+           ask: &fn(mut &lexdb_store.Txn, &[]Val, mut &[][]Val): Result[bool, DbErr],
+           ev: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val): Result[Val, DbErr]): Result[int, DbErr] {
     winOps0 += 1
     let nq = len(cols)
     let room = bud.room()
@@ -15175,25 +15520,25 @@ fn winBody(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, pg: &Prog, input: 
         let got = try runJProj(st, txn, pg, input, cols, tabs, srcs, vrows, cx, -1, bud, cnt,
                                fn(tx: mut &lexdb_store.Txn, ob: &lexdb_rows.OutBatch, r: &[]Val): Result[bool, DbErr] {
             return winTake(ob, r, &pw.slots, nq, mut &rows, mut &inHeld, room, maxHeld)
-        }, ask)
+        }, ask, ev)
     } else {
         var none = noSortRun()
         let got = try runOp(st, txn, input, cols, t, src, hrows, cx, -1, bud, cnt, mut &none,
                             fn(tx: mut &lexdb_store.Txn, ob: &lexdb_rows.OutBatch, r: &[]Val): Result[bool, DbErr] {
             return winTake(ob, r, &pw.slots, nq, mut &rows, mut &inHeld, room, maxHeld)
-        })
+        }, ev)
     }
     let noRow: []Val = []
     let wv = try lexdb_window.allValues(true, &rows, &pw.wins, &cx.params, fn(name: &str, sl: int): int { return lexdb_bind.colSlot(cols, name, sl) },
                                         fn(what: int, wi: int, i: int, r: int): Result[Val, DbErr] {
         if what == lexdb_window.H_OFF {
             match pw.offs[wi][i] {
-                Some(b) { return bxEval(&b, &noRow, &noRow, cx) }
+                Some(b) { return evalBx(&b, &noRow, &noRow, cx, txn, ev) }
                 None { return Ok(Val.Int(0)) }
             }
         }
-        if what == lexdb_window.H_KEY { return bxEval(&pw.keys[wi][i], &rows[r].row, &rows[r].aggs, cx) }
-        return bxEval(&pw.args[wi][i], &rows[r].row, &rows[r].aggs, cx)
+        if what == lexdb_window.H_KEY { return evalBx(&pw.keys[wi][i], &rows[r].row, &rows[r].aggs, cx, txn, ev) }
+        return evalBx(&pw.args[wi][i], &rows[r].row, &rows[r].aggs, cx, txn, ev)
     })
     var sr = sortRun(&pg.plan, cap, bud)
     sr.room = -1
@@ -15206,7 +15551,7 @@ fn winBody(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, pg: &Prog, input: 
             else { append(mut &at, -1) }
         }
     }
-    return winEmit(txn, pw, xs, &at, &rows, &wv, cx, mut &sr, bud, inHeld, give)
+    return winEmit(txn, pw, xs, &at, &rows, &wv, cx, ev, mut &sr, bud, inHeld, give)
 }
 
 // ---- the operators over an aggregate's groups (Q8 R7: lexdb_plan.grpViews'
@@ -15403,18 +15748,39 @@ pub fn groupsMake(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, pg: &Prog, 
                   src: &Src, tabs: &[]&lexdb_catalog.Table, srcs: &[]Src, vrows: &[][][]Val, cx: &Ctx, room: int, specs: &[]lexdb_agg.AggSpec,
                   bud: mut &Budget, cnt: mut &[]Counts, gm: mut &GMade, canTop: bool,
                   ask: &fn(mut &lexdb_store.Txn, &[]Val, mut &[][]Val): Result[bool, DbErr]): Result[Unit, DbErr] {
+    return groupsMakeEv(st, txn, pg, cols, t, src, tabs, srcs, vrows, cx, room, specs, bud, cnt, gm, canTop,
+                        fn(tx: mut &lexdb_store.Txn, id: int, row: &[]Val, aggs: &[]Val, rows: mut &[][]Val): Result[bool, DbErr] {
+        if id < 0 { return ask(tx, row, rows) }
+        return Err(e("XX000", "eval callback not provided"))
+    })
+}
+
+pub fn groupsMakeEv(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, pg: &Prog, cols: &[]lexdb_sql.ColDef, t: &lexdb_catalog.Table,
+                    src: &Src, tabs: &[]&lexdb_catalog.Table, srcs: &[]Src, vrows: &[][][]Val, cx: &Ctx, room: int, specs: &[]lexdb_agg.AggSpec,
+                    bud: mut &Budget, cnt: mut &[]Counts, gm: mut &GMade, canTop: bool,
+                    askEv: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val, mut &[][]Val): Result[bool, DbErr]): Result[Unit, DbErr] {
     grpRuns0 += 1
     let noHs: []BX = []
+    let noAggs: []Val = []
+    let ask = fn(tx: mut &lexdb_store.Txn, row: &[]Val, rows: mut &[][]Val): Result[bool, DbErr] {
+        return askEv(tx, -1, row, &noAggs, rows)
+    }
+    let ev = fn(tx: mut &lexdb_store.Txn, id: int, row: &[]Val, aggs: &[]Val): Result[Val, DbErr] {
+        var tmp: [][]Val = []
+        let _ = try askEv(tx, id, row, aggs, mut &tmp)
+        return Ok(if len(tmp) > 0 && len(tmp[0]) > 0 { replace(mut &tmp[0][0], Val.Null) } else { Val.Null })
+    }
     match havingUnder(&pg.plan) {
-        lexdb_plan.PPlan.Filter(_, hs) { return groupsCollect(st, txn, pg, cols, t, src, tabs, srcs, vrows, cx, room, specs, bud, cnt, gm, &hs, false, ask) }
-        else { return groupsCollect(st, txn, pg, cols, t, src, tabs, srcs, vrows, cx, room, specs, bud, cnt, gm, &noHs, canTop, ask) }
+        lexdb_plan.PPlan.Filter(_, hs) { return groupsCollect(st, txn, pg, cols, t, src, tabs, srcs, vrows, cx, room, specs, bud, cnt, gm, &hs, false, ask, ev) }
+        else { return groupsCollect(st, txn, pg, cols, t, src, tabs, srcs, vrows, cx, room, specs, bud, cnt, gm, &noHs, canTop, ask, ev) }
     }
 }
 
 fn groupsCollect(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, pg: &Prog, cols: &[]lexdb_sql.ColDef, t: &lexdb_catalog.Table,
                  src: &Src, tabs: &[]&lexdb_catalog.Table, srcs: &[]Src, vrows: &[][][]Val, cx: &Ctx, room: int, specs: &[]lexdb_agg.AggSpec,
                  bud: mut &Budget, cnt: mut &[]Counts, gm: mut &GMade, hs: &[]BX, canTop: bool,
-                 ask: &fn(mut &lexdb_store.Txn, &[]Val, mut &[][]Val): Result[bool, DbErr]): Result[Unit, DbErr] {
+                 ask: &fn(mut &lexdb_store.Txn, &[]Val, mut &[][]Val): Result[bool, DbErr],
+                 ev: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val): Result[Val, DbErr]): Result[Unit, DbErr] {
     // the aggregate's: a fused HAVING, no GROUP BY (one group for no rows),
     // its grouping sets
     var fuse = false
@@ -15532,7 +15898,7 @@ fn groupsCollect(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, pg: &Prog, c
         append(mut &accss, replace(mut &ps, []))
         if set >= 0 { append(mut &gsets, set) }
         return Ok(Unit{})
-    }, ask)
+    }, ask, ev)
     gm.held = try got
     if len(firsts) == 0 {
         // no rows: one group, empty (no GROUP BY), or one for each empty grouping set (9.94)

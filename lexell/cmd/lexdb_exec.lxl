@@ -2603,13 +2603,8 @@ fn writePoint(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, q: &Query, m: &
               emit: &fn(mut &lexdb_store.Txn, &[]Val): Result[bool, DbErr], rs: mut &Run): Result[Unit, DbErr] {
     let lv = &q.levels[0]
     let cs = &m.cc[0]
-    for c in cs {
-        if c.isNone() {
-            // census: lexdb_census.note("dml", "a write's point: a condition that does not bind")
-            var row: []Val = array(len(q.cols), Val.Null)
-            return runRows(st, txn, q, m, params, mut &row, emit, rs)
-        }
-    }
+    var hasUnbound = false
+    for c in cs { if c.isNone() { hasUnbound = true; break } }
     // (its key's values read no column of the query: the point's level is
     // its only one, not correlated)
     let noVals: []Val = []
@@ -2621,7 +2616,20 @@ fn writePoint(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, q: &Query, m: &
         sc = if len(ss) > 0 { pop(mut &ss) } else { lexdb_access.noScan() }
     }
     var cnt: []lexdb_pipe.Counts = []
-    try lexdb_pipe.pointRows(st, txn, pg, cs, &q.cols, &lv.t, &sc, &m.ce, mut &rs.bud, mut &cnt, emit)
+    if hasUnbound {
+        var bud = rs.bud
+        let h0 = rs.bud.held
+        let t0 = rs.bud.ticks
+        let got = lexdb_pipe.pointRowsEv(st, txn, pg, cs, &q.cols, &lv.t, &sc, &m.ce, mut &bud, mut &cnt, emit,
+                                         fn(tx: mut &lexdb_store.Txn, id: int, row: &[]Val, aggs: &[]Val): Result[Val, DbErr] {
+            let envR = Env{cols: &q.cols, row: row, aggs: aggs, params: params, subs: &m.subs, cur: &noVals, seq: &sqe}
+            return evalX(st, tx, q, &lv.cond[id], &envR, rs)
+        })
+        budBack(rs, &bud, h0, t0)
+        try got
+    } else {
+        try lexdb_pipe.pointRows(st, txn, pg, cs, &q.cols, &lv.t, &sc, &m.ce, mut &rs.bud, mut &cnt, emit)
+    }
     scanCounts(rs, &cnt)
     return Ok(Unit{})
 }
@@ -10994,10 +11002,20 @@ fn pipeSelMain(sel: mut &Sel) {
     // census: lexdb_census.reset()
     if sel.aggQ {
         if lexdb_plan.aggShape(sel) {
-            match lexdb_plan.pipeAgg(sel) {
+            var evals: []Expr = []
+            match lexdb_plan.pipeAgg(sel, mut &evals) {
                 Some(p) {
                     match lexdb_pipe.compileAgg(p, &sel.q.cols) {
-                        Ok(pg) { sel.pipe = Some(pg) }
+                        Ok(pg0) {
+                            var pg = pg0
+                            if len(evals) > 0 {
+                                var used: []bool = array(len(sel.q.cols), false)
+                                lexdb_plan.markEvalCols(&evals, &sel.q.cols, mut &used)
+                                pg.plan = lexdb_plan.needsExtra(replace(mut &pg.plan, lexdb_plan.PPlan.Result([])), len(sel.q.cols), &used)
+                                pg.evals = evals
+                            }
+                            sel.pipe = Some(pg)
+                        }
                         Err(back) { lexdb_plan.unplan(sel, back) }
                     }
                 }
@@ -11038,6 +11056,7 @@ fn pipeSelMain(sel: mut &Sel) {
     // the outputs: as bindSel bound them (moved), a column by its slot,
     // else bound for the plan; none if one does not bind (those moved
     // given back)
+    var evals: []Expr = []
     var xs: []BX = withCapacity(len(sel.exprs))
     for i in 0..len(sel.exprs) {
         match replace(mut &sel.ox[i], None) {
@@ -11051,15 +11070,9 @@ fn pipeSelMain(sel: mut &Sel) {
             Expr.Col(name, sl) { lexdb_bind.colSlot(&sel.q.cols, &name, sl) }
             else { -1 }
         }
-        let b = if c >= 0 { Some(BX.Col(c)) } else { lexdb_plan.planX(&sel.exprs[i], &sel.q) }
-        if b.isNone() {
-            // census: lexdb_census.no("an output does not bind (planX)")
-            lexdb_plan.oxBack(sel, xs)
-            return
-        }
-        append(mut &xs, b.unwrap())
+        append(mut &xs, if c >= 0 { BX.Col(c) } else { lexdb_plan.planXOrEval(&sel.exprs[i], &sel.q, mut &evals) })
     }
-    let got = lexdb_plan.planConds(sel)
+    let got = lexdb_plan.planCondsOrEval(sel, mut &evals)
     if got.isNone() {
         // census: lexdb_census.no("a condition does not bind (planX)")
         lexdb_plan.oxBack(sel, xs)
@@ -11096,15 +11109,7 @@ fn pipeSelMain(sel: mut &Sel) {
                 return
             }
             if o < 0 {
-                match lexdb_plan.planX(&sel.order[oi], &sel.q) {
-                    Some(b) { append(mut &xs, b) }
-                    None {
-                        // census: lexdb_census.no("an ORDER BY key does not bind (planX)")
-                        lexdb_plan.oxBack(sel, xs)
-                        lexdb_plan.unplan(sel, jp)
-                        return
-                    }
-                }
+                append(mut &xs, lexdb_plan.planXOrEval(&sel.order[oi], &sel.q, mut &evals))
                 o = len(xs) - 1
             }
             append(mut &srt.out, o)
@@ -11122,8 +11127,17 @@ fn pipeSelMain(sel: mut &Sel) {
     // lock operator's, Q8 R7)
     let plan = if (sel.limit >= 0 || sel.offset > 0) && len(sel.locks) == 0 { lexdb_plan.PPlan.Limit(ordered, sel.limit >= 0 && !sel.sort, sel.limit, max(sel.offset, 0)) }
                else { ordered }
-    match lexdb_pipe.compileP(plan, &sel.q.cols, len(sel.q.subs) == 0 && lexdb_plan.pointRead(&sel.q.levels[0])) {
-        Ok(pg) { sel.pipe = Some(pg) }
+    match lexdb_pipe.compileP(plan, &sel.q.cols, len(evals) == 0 && len(sel.q.subs) == 0 && lexdb_plan.pointRead(&sel.q.levels[0])) {
+        Ok(pg0) {
+            var pg = pg0
+            if len(evals) > 0 {
+                var used: []bool = array(len(sel.q.cols), false)
+                lexdb_plan.markEvalCols(&evals, &sel.q.cols, mut &used)
+                pg.plan = lexdb_plan.needsExtra(replace(mut &pg.plan, lexdb_plan.PPlan.Result([])), len(sel.q.cols), &used)
+                pg.evals = evals
+            }
+            sel.pipe = Some(pg)
+        }
         Err(back) { lexdb_plan.unplan(sel, back) }
     }
 }
@@ -11146,10 +11160,20 @@ fn pipeWinSel(sel: mut &Sel) {
         // census: lexdb_census.no(&lexdb_plan.winWhy(sel))
         return
     }
-    match lexdb_plan.pipeWin(sel) {
+    var evals: []Expr = []
+    match lexdb_plan.pipeWin(sel, mut &evals) {
         Some(p) {
             match lexdb_pipe.compileWin(p, &sel.q.cols) {
-                Ok(pg) { sel.pipe = Some(pg) }
+                Ok(pg0) {
+                    var pg = pg0
+                    if len(evals) > 0 {
+                        var used: []bool = array(len(sel.q.cols), false)
+                        lexdb_plan.markEvalCols(&evals, &sel.q.cols, mut &used)
+                        pg.plan = lexdb_plan.needsExtra(replace(mut &pg.plan, lexdb_plan.PPlan.Result([])), len(sel.q.cols), &used)
+                        pg.evals = evals
+                    }
+                    sel.pipe = Some(pg)
+                }
                 Err(back) { lexdb_plan.unplanWin(sel, back) }
             }
         }
@@ -11215,7 +11239,8 @@ fn pipeGroups(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sel: &Sel, m: m
             let ak = lexdb_plan.applyAt(&pg.plan)
             // (a LATERAL level's asks, Q8 R4b, read them too: copied for a correlated query)
             let hasRollup = anyRollup(q)
-            let lend = ak < 0 && pg.run != lexdb_plan.PR_EVAL && !q.corr && !hasRollup
+            let hasEv = len(pg.evals) > 0
+            let lend = ak < 0 && pg.run != lexdb_plan.PR_EVAL && !q.corr && !hasRollup && !hasEv
             var cx = if lend { pipeCtx(st, txn, params, mut &m.subs) } else { applyCtx(st, txn, params, &m.subs) }
             var bud = rs.bud
             let h0 = rs.bud.held
@@ -11224,12 +11249,26 @@ fn pipeGroups(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sel: &Sel, m: m
             if pg.run == lexdb_plan.PR_AGG1 {
                 // (a plain aggregate's one row)
                 var held = 0
-                let one = lexdb_pipe.groupsOne(st, txn, &pg, &q.cols, &q.levels[0].t, &src, &tabs, &srcs, &m.vrows, &cx, room, &sel.specs, mut &bud, mut &cnt, mut &held,
-                                               fn(tx: mut &lexdb_store.Txn, row: &[]Val, rows: mut &[][]Val): Result[bool, DbErr] {
-                    let noAggs: []Val = []
-                    let env = Env{cols: &q.cols, row: row, aggs: &noAggs, params: params, subs: &m.subs, cur: &noAggs, seq: &sqe}
-                    return applyAsk(st, tx, q, ak, &env, rows, rs)
-                })
+                let one = if hasEv {
+                    lexdb_pipe.groupsOneEv(st, txn, &pg, &q.cols, &q.levels[0].t, &src, &tabs, &srcs, &m.vrows, &cx, room, &sel.specs, mut &bud, mut &cnt, mut &held,
+                                           fn(tx: mut &lexdb_store.Txn, id: int, row: &[]Val, aggs: &[]Val, rows: mut &[][]Val): Result[bool, DbErr] {
+                        let noAggs: []Val = []
+                        if id < 0 {
+                            let env = Env{cols: &q.cols, row: row, aggs: &noAggs, params: params, subs: &m.subs, cur: &noAggs, seq: &sqe}
+                            return applyAsk(st, tx, q, ak, &env, rows, rs)
+                        }
+                        let env = Env{cols: &q.cols, row: row, aggs: aggs, params: params, subs: &m.subs, cur: &noAggs, seq: &sqe}
+                        append(rows, [try evalX(st, tx, q, &pg.evals[id], &env, rs)])
+                        return Ok(true)
+                    })
+                } else {
+                    lexdb_pipe.groupsOne(st, txn, &pg, &q.cols, &q.levels[0].t, &src, &tabs, &srcs, &m.vrows, &cx, room, &sel.specs, mut &bud, mut &cnt, mut &held,
+                                         fn(tx: mut &lexdb_store.Txn, row: &[]Val, rows: mut &[][]Val): Result[bool, DbErr] {
+                        let noAggs: []Val = []
+                        let env = Env{cols: &q.cols, row: row, aggs: &noAggs, params: params, subs: &m.subs, cur: &noAggs, seq: &sqe}
+                        return applyAsk(st, tx, q, ak, &env, rows, rs)
+                    })
+                }
                 budBack(rs, &bud, h0, t0)
                 if lend { subsBack(mut &m.subs, replace(mut &cx.subs, [])) }
                 let row = try one
@@ -11240,12 +11279,26 @@ fn pipeGroups(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sel: &Sel, m: m
             let mv = &m.vrows
             // (the groups, then the operators over them: two calls, each closure the run's)
             var gm = lexdb_pipe.noGroups()
-            let made = lexdb_pipe.groupsMake(st, txn, &pg, &q.cols, &q.levels[0].t, &src, &tabs, &srcs, mv, &cx, room, &sel.specs, mut &bud, mut &cnt, mut &gm, !hasRollup && cap != 1,
-                                             fn(tx: mut &lexdb_store.Txn, row: &[]Val, rows: mut &[][]Val): Result[bool, DbErr] {
-                let noAggs: []Val = []
-                let env = Env{cols: &q.cols, row: row, aggs: &noAggs, params: params, subs: &m.subs, cur: &noAggs, seq: &sqe}
-                return applyAsk(st, tx, q, ak, &env, rows, rs)
-            })
+            let made = if hasEv {
+                lexdb_pipe.groupsMakeEv(st, txn, &pg, &q.cols, &q.levels[0].t, &src, &tabs, &srcs, mv, &cx, room, &sel.specs, mut &bud, mut &cnt, mut &gm, !hasRollup && cap != 1,
+                                        fn(tx: mut &lexdb_store.Txn, id: int, row: &[]Val, aggs: &[]Val, rows: mut &[][]Val): Result[bool, DbErr] {
+                    let noAggs: []Val = []
+                    if id < 0 {
+                        let env = Env{cols: &q.cols, row: row, aggs: &noAggs, params: params, subs: &m.subs, cur: &noAggs, seq: &sqe}
+                        return applyAsk(st, tx, q, ak, &env, rows, rs)
+                    }
+                    let env = Env{cols: &q.cols, row: row, aggs: aggs, params: params, subs: &m.subs, cur: &noAggs, seq: &sqe}
+                    append(rows, [try evalX(st, tx, q, &pg.evals[id], &env, rs)])
+                    return Ok(true)
+                })
+            } else {
+                lexdb_pipe.groupsMake(st, txn, &pg, &q.cols, &q.levels[0].t, &src, &tabs, &srcs, mv, &cx, room, &sel.specs, mut &bud, mut &cnt, mut &gm, !hasRollup && cap != 1,
+                                      fn(tx: mut &lexdb_store.Txn, row: &[]Val, rows: mut &[][]Val): Result[bool, DbErr] {
+                    let noAggs: []Val = []
+                    let env = Env{cols: &q.cols, row: row, aggs: &noAggs, params: params, subs: &m.subs, cur: &noAggs, seq: &sqe}
+                    return applyAsk(st, tx, q, ak, &env, rows, rs)
+                })
+            }
             var rollErr: Option[DbErr] = None
             if hasRollup && made.isOk() {
                 match evalRollups(st, txn, sel, &gm.accss, params, mut &m.subs, rs) {
@@ -11347,14 +11400,14 @@ fn runPipeJ(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sel: &Sel, pg: &l
     }
     // (slice P2) every table's arm: its table and where it is read
     let l0 = &sel.q.levels[0]
-    if (l0.src >= 0 && heldFew(&subs[l0.src])) || (l0.work >= 0 && lexdb_pipe.heldSmall(try workLen(rs, l0), false, params, 0, false)) {
+    if len(pg.evals) == 0 && ((l0.src >= 0 && heldFew(&subs[l0.src])) || (l0.work >= 0 && lexdb_pipe.heldSmall(try workLen(rs, l0), false, params, 0, false))) {
         match try pipeHeldJ(st, txn, sel, pg, params, cap, rs, give, mut &subs) {
             Some(n) { return Ok(n) }
             None {}
         }
     }
-    // (an Apply over the joins: Q8 R6; LATERAL levels after the first, Q8 R4b)
-    if lexdb_plan.asksJoin(&pg.plan, &sel.q) { return runApplyJ(st, txn, sel, pg, params, cap, rs, give, mut &subs) }
+    // (an Apply over the joins: Q8 R6; LATERAL levels after the first, Q8 R4b; evalMarkAt: R9.2)
+    if lexdb_plan.asksJoin(&pg.plan, &sel.q) || len(pg.evals) > 0 { return runApplyJ(st, txn, sel, pg, params, cap, rs, give, mut &subs) }
     let srcs = try joinSrcs(st, txn, sel, pg, params, &subs, if l0.src >= 0 { len(subs[l0.src].data) } else if l0.work >= 0 { try workLen(rs, l0) } else { 0 }, rs)
     let cx = pipeCtx(st, txn, params, mut &subs)
     var tabs: []&Table = []
@@ -11425,9 +11478,28 @@ fn runPipe(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sel: &Sel, params:
             // (a recursive CTE's working table: the round before's rows, Q8 R2)
             let work = if l0.work >= 0 { try workRows(rs, l0) } else { [] }
             let src = try pipeSrc(st, txn, sel, &pg, params, &subs, if l0.src >= 0 { len(subs[l0.src].data) } else { len(work) }, rs)
+            var cnt: []lexdb_pipe.Counts = []
+            if len(pg.evals) > 0 {
+                let cx = applyCtx(st, txn, params, &subs)
+                var bud = rs.bud
+                let h0 = rs.bud.held
+                let t0 = rs.bud.ticks
+                let sqe = seqEnv(st, txn)
+                let noAggs: []Val = []
+                let sv = &subs
+                let held = if l0.src >= 0 { &subs[l0.src].data } else { &work }
+                let got = lexdb_pipe.runEv(st, txn, &pg, &sel.q.cols, &sel.q.levels[0].t, &src, held, &cx, cap, mut &bud, mut &cnt, give,
+                                           fn(tx: mut &lexdb_store.Txn, id: int, row: &[]Val, aggs: &[]Val): Result[Val, DbErr] {
+                    let env = Env{cols: &sel.q.cols, row: row, aggs: aggs, params: params, subs: sv, cur: &noAggs, seq: &sqe}
+                    return evalX(st, tx, &sel.q, &pg.evals[id], &env, rs)
+                })
+                budBack(rs, &bud, h0, t0)
+                let n = try got
+                scanCounts(rs, &cnt)
+                return Ok(n)
+            }
             let cx = pipeCtx(st, txn, params, mut &subs)
             let held = if l0.src >= 0 { &subs[l0.src].data } else { &work }
-            var cnt: []lexdb_pipe.Counts = []
             let n = try lexdb_pipe.run(st, txn, &pg, &sel.q.cols, &sel.q.levels[0].t, &src, held, &cx, cap, mut &rs.bud, mut &cnt, give)
             scanCounts(rs, &cnt)
             return Ok(n)
@@ -11444,14 +11516,22 @@ fn runPipe(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sel: &Sel, params:
 fn pipeResult(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sel: &Sel, pg: &lexdb_plan.Prog, params: &[]Val, cap: int, rs: mut &Run,
               give: &fn(mut &lexdb_store.Txn, &OutBatch, &[]Val): Result[bool, DbErr]): Result[int, DbErr] {
     var subs = if len(sel.q.subs) > 0 { try runSubs(st, txn, &sel.q, params, rs) } else { [] }
-    let cx = pipeCtx(st, txn, params, mut &subs)
     let seq = if pg.run == lexdb_plan.PR_EVAL { seqEnv(st, txn) } else { None }
     let noCols: []lexdb_sql.ColDef = []
     let none: []Val = []
+    var cnt: []lexdb_pipe.Counts = []
+    if pg.run == lexdb_plan.PR_EVAL && len(sel.q.subs) > 0 {
+        let cx = applyCtx(st, txn, params, &subs)
+        let sv = &subs
+        let env = Env{cols: &noCols, row: &none, aggs: &none, params: params, subs: sv, cur: &none, seq: &seq}
+        return lexdb_pipe.runResult(txn, pg, &cx, cap, mut &cnt, give, fn(tx: mut &lexdb_store.Txn, cond: bool, i: int): Result[Val, DbErr] {
+            return evalX(st, tx, &sel.q, if cond { &sel.q.top[i] } else { &sel.exprs[i] }, &env, rs)
+        })
+    }
+    let cx = pipeCtx(st, txn, params, mut &subs)
     let noSubs: []SubRes = []
     let env = Env{cols: &noCols, row: &none, aggs: &none, params: params, subs: &noSubs, cur: &none, seq: &seq}
-    var cnt: []lexdb_pipe.Counts = []
-    return lexdb_pipe.runResult(txn, pg, &cx, cap, mut &cnt, give, fn(cond: bool, i: int): Result[Val, DbErr] {
+    return lexdb_pipe.runResult(txn, pg, &cx, cap, mut &cnt, give, fn(tx: mut &lexdb_store.Txn, cond: bool, i: int): Result[Val, DbErr] {
         return eval(if cond { &sel.q.top[i] } else { &sel.exprs[i] }, &env)
     })
 }
@@ -14639,7 +14719,7 @@ fn execSelGroups(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sel: &Sel, m
     let q = &sel.q
     let noAggs: []Val = []
     let later = q.corr && groupCorr(sel)
-    if !later && rs.batch && pipeAggs(sel) {
+    if rs.batch && pipeAggs(sel) {
         match try execSelGroupsPipe(st, txn, sel, m, params, cap, rs, room, held) {
             Some(r) { return Ok(Some(r)) }
             None {}
@@ -22177,7 +22257,6 @@ pub fn joinPlans(): int { return lexdb_pipe.joinCounts()[0] }
 pub fn rangeJoins(): int { return lexdb_pipe.rangeJoins() }
 
 // Retired with batchLevel/bSubNode (slice R9.1); kept as 0 for exec_subbatch.lxl until updated.
-pub fn subConds(): int { return 0 }
 
 // How many of table name's stored rows are in the fixed layout (a test's
 // look at the bytes).
@@ -26638,11 +26717,24 @@ fn runApplyJ(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sel: &Sel, pg: &
     let sqe = seqEnv(st, txn)
     let noAggs: []Val = []
     let sv = &subs
-    let got = lexdb_pipe.runJ(st, txn, pg, &q.cols, &tabs, &srcs, &vrows, &cx, cap, mut &bud, mut &cnt, give,
-                              fn(tx: mut &lexdb_store.Txn, row: &[]Val, rows: mut &[][]Val): Result[bool, DbErr] {
-        let env = Env{cols: &q.cols, row: row, aggs: &noAggs, params: params, subs: sv, cur: &noAggs, seq: &sqe}
-        return applyAsk(st, tx, q, ak, &env, rows, rs)
-    })
+    let got = if len(pg.evals) > 0 {
+        lexdb_pipe.runJEv(st, txn, pg, &q.cols, &tabs, &srcs, &vrows, &cx, cap, mut &bud, mut &cnt, give,
+                          fn(tx: mut &lexdb_store.Txn, id: int, row: &[]Val, aggs: &[]Val, rows: mut &[][]Val): Result[bool, DbErr] {
+            if id < 0 {
+                let env = Env{cols: &q.cols, row: row, aggs: &noAggs, params: params, subs: sv, cur: &noAggs, seq: &sqe}
+                return applyAsk(st, tx, q, ak, &env, rows, rs)
+            }
+            let env = Env{cols: &q.cols, row: row, aggs: aggs, params: params, subs: sv, cur: &noAggs, seq: &sqe}
+            append(rows, [try evalX(st, tx, q, &pg.evals[id], &env, rs)])
+            return Ok(true)
+        })
+    } else {
+        lexdb_pipe.runJ(st, txn, pg, &q.cols, &tabs, &srcs, &vrows, &cx, cap, mut &bud, mut &cnt, give,
+                        fn(tx: mut &lexdb_store.Txn, row: &[]Val, rows: mut &[][]Val): Result[bool, DbErr] {
+            let env = Env{cols: &q.cols, row: row, aggs: &noAggs, params: params, subs: sv, cur: &noAggs, seq: &sqe}
+            return applyAsk(st, tx, q, ak, &env, rows, rs)
+        })
+    }
     if rs.sipCol >= 0 { rs.sipKeys = replace(mut &cx.sipKeys, newSecureMap()) }
     budBack(rs, &bud, h0, t0)
     let n = try got
@@ -26702,6 +26794,22 @@ fn pipeFunc(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sel: &Sel, params
             match pg.plan {
                 lexdb_plan.PPlan.Project(_, xs) {
                     var subs = if len(sel.q.subs) > 0 { try runSubs(st, txn, &sel.q, params, rs) } else { [] }
+                    if len(pg.evals) > 0 {
+                        let cx = applyCtx(st, txn, params, &subs)
+                        let sqe = seqEnv(st, txn)
+                        let none: []Val = []
+                        let env = Env{cols: &sel.q.cols, row: &none, aggs: &none, params: params, subs: &subs, cur: &none, seq: &sqe}
+                        var args: []Val = withCapacity(len(xs))
+                        for x in xs {
+                            if lexdb_bind.isEvalMark(&x) {
+                                append(mut &args, try evalX(st, txn, &sel.q, &pg.evals[lexdb_bind.evalMarkId(&x)], &env, rs))
+                            } else {
+                                append(mut &args, try lexdb_pipe.bxEval(&x, &none, &none, &cx))
+                            }
+                        }
+                        lexdb_srf.pipedRun()
+                        return srfRows(st, txn, sel, args, params, cap, rs)
+                    }
                     let cx = pipeCtx(st, txn, params, mut &subs)
                     let none: []Val = []
                     var args: []Val = withCapacity(len(xs))
