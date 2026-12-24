@@ -874,7 +874,7 @@ def verify_import_graph() -> None:
     lower_tier = {
         "pmm", "vm", "vm_ept", "uart", "wlm", "ffdc", "ring", "acpi",
         "iommu", "vfio", "nvme", "virtio_blk", "virtio_net", "net",
-        "pipe", "vfs", "lexfs", "lexring", "elf", "uaccess", "shmpin",
+        "pipe", "vfs", "lexfs", "lexring", "elf", "uaccess", "shmpin", "netpol",
     }
     upper_tier = {
         "tcb", "cold", "proc", "sched", "syscall", "syscall_net",

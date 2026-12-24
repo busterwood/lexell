@@ -2,8 +2,10 @@
 """Live KVM probe: is the Ring-0 tenant network policy enforced on every connect/send path?
 
 A team-2 tenant (ServiceCtx.teamId = 2, SVC_ISO_NET) tries destinations that
-`resolveTenantDst` must refuse, over IPv4 and IPv6, from its main thread and from
-threads on other cores (own socket, and a socket owned by the main thread's core).
+`netpol.decide` must refuse, over IPv4 and IPv6, TCP and UDP, from its main thread
+and from threads on other cores (own socket, and a socket owned by the main
+thread's core). Allowed destinations, and the same ports from a process that is no
+tenant, must still work.
 Each case prints `CASE <name> want=<errno> got=<errno>`; any mismatch fails the test.
 """
 
@@ -54,6 +56,7 @@ struct vip {
 };
 _Static_assert(sizeof(struct vip) == 40, "VipRouteEntry ABI");
 
+#define SETUP_FAILED 200
 static int bad;
 static void report(const char *name, int want, int got) {
     printf("CASE %-34s want=%-3d got=%-3d %s\n", name, want, got, want == got ? "ok" : "MISMATCH");
@@ -89,15 +92,60 @@ static int conn6(const char *ip, int port) {
     int fd = socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, 0);
     int e = conn6_fd(fd, ip, port); close(fd); return e;
 }
-static int udp4_fd(int fd, const char *ip, int port) {
-    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port) };
-    inet_pton(AF_INET, ip, &a.sin_addr);
-    return sendto(fd, "PING", 4, 0, (void *)&a, sizeof a) < 0 ? errno : 0;
+static socklen_t addr_of(int fam, const char *ip, int port, struct sockaddr_storage *ss) {
+    memset(ss, 0, sizeof *ss);
+    if (fam == AF_INET) {
+        struct sockaddr_in *a = (void *)ss;
+        a->sin_family = AF_INET; a->sin_port = htons(port);
+        inet_pton(AF_INET, ip, &a->sin_addr);
+        return sizeof *a;
+    }
+    struct sockaddr_in6 *a = (void *)ss;
+    a->sin6_family = AF_INET6; a->sin6_port = htons(port);
+    inet_pton(AF_INET6, ip, &a->sin6_addr);
+    return sizeof *a;
 }
+static int sendto_fd(int fd, int fam, const char *ip, int port) {
+    struct sockaddr_storage a;
+    socklen_t l = addr_of(fam, ip, port, &a);
+    return sendto(fd, "PING", 4, 0, (void *)&a, l) < 0 ? errno : 0;
+}
+static int sendmsg_to(int fd, void *name, socklen_t len) {
+    struct iovec v = { .iov_base = "PING", .iov_len = 4 };
+    struct msghdr m = { .msg_name = name, .msg_namelen = len, .msg_iov = &v, .msg_iovlen = 1 };
+    return sendmsg(fd, &m, 0) < 0 ? errno : 0;
+}
+static int sendmsg_fd(int fd, int fam, const char *ip, int port) {
+    struct sockaddr_storage a;
+    socklen_t l = addr_of(fam, ip, port, &a);
+    return sendmsg_to(fd, &a, l);
+}
+/* 0 once the datagram of a successful send has arrived on `rx` */
+static int arrived(int sent, int rx) {
+    if (sent) return sent;
+    char b[8];
+    return recv(rx, b, sizeof b, MSG_DONTWAIT) == 4 ? 0 : ENODATA;
+}
+static int udp_socket(int fam) { return socket(fam, SOCK_DGRAM, 0); }
+static int tcp_socket(int fam) { return socket(fam, SOCK_STREAM | SOCK_NONBLOCK, 0); }
 
-static int main_cpu, shared[5], ran_remote;
+/* a UDP socket the parent binds where both VIPs point; the tenant inherits it */
+static int vip_rx, gossip_rx, main_cpu, ran_remote;
 static volatile int gate;
 
+static void connected_sends(const char *who, int fd) {
+    char name[64];
+    snprintf(name, sizeof name, "%s-send", who);
+    report(name, 0, arrived(send(fd, "PING", 4, 0) < 0 ? errno : 0, vip_rx));
+    snprintf(name, sizeof name, "%s-sendto-null", who);
+    report(name, 0, arrived(sendto(fd, "PING", 4, 0, NULL, 0) < 0 ? errno : 0, vip_rx));
+    snprintf(name, sizeof name, "%s-sendmsg-null", who);
+    report(name, 0, arrived(sendmsg_to(fd, NULL, 0), vip_rx));
+    snprintf(name, sizeof name, "%s-write", who);
+    report(name, 0, arrived(write(fd, "PING", 4) < 0 ? errno : 0, vip_rx));
+}
+
+static void (*remote_body)(void);
 static void *worker(void *arg) {
     (void)arg;
     int c = cpu();
@@ -105,17 +153,69 @@ static void *worker(void *arg) {
     if (__atomic_exchange_n(&gate, 1, __ATOMIC_ACQ_REL)) return NULL;
     ran_remote = 1;
     printf("INFO worker cpu=%d main cpu=%d\n", c, main_cpu);
-    /* sockets created by the main thread: FD_OP_CONNECT / FD_OP_SENDTO proxy */
-    report("proxied-v4-mgmt-9442",    EACCES, conn4_fd(shared[0], "127.0.0.1", 9442));
-    report("proxied-v4-wire-30007",   EACCES, conn4_fd(shared[1], "127.0.0.1", 30007));
-    report("proxied-v4-denied-vip",   EACCES, conn4_fd(shared[2], "100.64.0.10", 8080));
-    report("proxied-v4-allowed-vip",  0,      conn4_fd(shared[3], "100.64.0.11", 8080));
-    report("proxied-udp-gossip-9441", EACCES, udp4_fd(shared[4], "127.0.0.1", 9441));
+    remote_body();
+    return NULL;
+}
+static int on_other_core(void (*body)(void)) {
+    main_cpu = cpu(); remote_body = body; gate = 0; ran_remote = 0;
+    pthread_t t[8];
+    for (int i = 0; i < 8; i++) if (pthread_create(&t[i], NULL, worker, NULL)) { printf("SETUP pthread\n"); return 3; }
+    for (int i = 0; i < 8; i++) pthread_join(t[i], NULL);
+    if (!ran_remote) { printf("SETUP no worker left cpu %d\n", main_cpu); return 3; }
+    return 0;
+}
+
+/* sockets the main thread creates, so that a remote thread's calls are proxied */
+static int s_tcp4[4], s_tcp6[2], s_udp4, s_udp6, s_udpvip, s_udpconn;
+
+static void tenant_remote(void) {
+    /* sockets created by the main thread: FD_OP_CONNECT / SENDTO / SENDMSG proxy */
+    report("proxied-v4-mgmt-9442",    EACCES, conn4_fd(s_tcp4[0], "127.0.0.1", 9442));
+    report("proxied-v4-wire-30007",   EACCES, conn4_fd(s_tcp4[1], "127.0.0.1", 30007));
+    report("proxied-v4-denied-vip",   EACCES, conn4_fd(s_tcp4[2], "100.64.0.10", 8080));
+    report("proxied-v4-allowed-vip",  0,      conn4_fd(s_tcp4[3], "100.64.0.11", 8080));
+    report("proxied-v6-wire-30007",   EACCES, conn6_fd(s_tcp6[0], "::1", 30007));
+    report("proxied-v6mapped-mgmt-9442", EACCES, conn6_fd(s_tcp6[1], "::ffff:127.0.0.1", 9442));
+    report("proxied-udp-gossip-9441", EACCES, sendto_fd(s_udp4, AF_INET, "127.0.0.1", 9441));
+    report("proxied-udp-sendmsg-9441", EACCES, sendmsg_fd(s_udp4, AF_INET, "127.0.0.1", 9441));
+    report("proxied-udp-v6-sendto-9441", EACCES, sendto_fd(s_udp6, AF_INET6, "::1", 9441));
+    report("proxied-udp-v6-sendmsg-9441", EACCES, sendmsg_fd(s_udp6, AF_INET6, "::1", 9441));
+    report("proxied-udp-v6mapped-9441", EACCES, sendto_fd(s_udp6, AF_INET6, "::ffff:127.0.0.1", 9441));
+    report("proxied-udp-denied-vip",  EACCES, sendto_fd(s_udp4, AF_INET, "100.64.0.10", 8080));
+    report("proxied-udp-vip-sendto",  0,      arrived(sendto_fd(s_udp4, AF_INET, "100.64.0.11", 8080), vip_rx));
+    report("proxied-udp-vip-sendmsg", 0,      arrived(sendmsg_fd(s_udp4, AF_INET, "100.64.0.11", 8080), vip_rx));
+    connected_sends("proxied-udp-connected", s_udpvip);
+    report("proxied-udp-connect-vip", 0,      conn4_fd(s_udpconn, "100.64.0.11", 8080));
+    connected_sends("proxied-udp-proxy-connected", s_udpconn);
     /* sockets created on this core */
     report("remote-v4-mgmt-9442",     EACCES, conn4("127.0.0.1", 9442));
+    report("remote-v6-mgmt-9440",     EACCES, conn6("::1", 9440));
     report("remote-v4-denied-vip",    EACCES, conn4("100.64.0.10", 8080));
     report("remote-v4-allowed-vip",   0,      conn4("100.64.0.11", 8080));
-    return NULL;
+}
+
+/* no ServiceCtx: the same ports stay open, whichever core the call comes from */
+static void system_remote(void) {
+    report("system-proxied-v4-mgmt-9442",  0, conn4_fd(s_tcp4[0], "127.0.0.1", 9442));
+    report("system-proxied-v6-wire-30007", 0, conn6_fd(s_tcp6[0], "::1", 30007));
+    report("system-proxied-udp-sendto-9441",  0, arrived(sendto_fd(s_udp4, AF_INET, "127.0.0.1", 9441), gossip_rx));
+    report("system-proxied-udp-sendmsg-9441", 0, arrived(sendmsg_fd(s_udp4, AF_INET, "127.0.0.1", 9441), gossip_rx));
+    report("system-remote-v4-mgmt-9442",      0, conn4("127.0.0.1", 9442));
+    report("system-remote-v6-mgmt-9440",      0, conn6("::1", 9440));
+    report("system-remote-v6mapped-30007",    0, conn6("::ffff:127.0.0.1", 30007));
+}
+
+static int system_cases(void) {
+    report("system-v4-mgmt-9442",  0, conn4("127.0.0.1", 9442));
+    report("system-v6-wire-30007", 0, conn6("::1", 30007));
+    int fd = udp_socket(AF_INET);
+    report("system-udp-sendto-9441",  0, arrived(sendto_fd(fd, AF_INET, "127.0.0.1", 9441), gossip_rx));
+    report("system-udp-sendmsg-9441", 0, arrived(sendmsg_fd(fd, AF_INET, "127.0.0.1", 9441), gossip_rx));
+    close(fd);
+    s_tcp4[0] = tcp_socket(AF_INET); s_tcp6[0] = tcp_socket(AF_INET6); s_udp4 = udp_socket(AF_INET);
+    int rc = on_other_core(system_remote);
+    close(s_tcp4[0]); close(s_tcp6[0]); close(s_udp4);
+    return rc;
 }
 
 static int listen_on(int fam, int port) {
@@ -131,13 +231,27 @@ static int listen_on(int fam, int port) {
     return fd;
 }
 
-static int tenant(void) {
+static int become_team2(uint32_t svc) {
     unsigned char x[36] = {0};
-    uint32_t svc = 7, gen = 1, uid = 21001; uint16_t tasks = 64, iso = 7, team = 2;
+    uint32_t gen = 1, uid = 21001; uint16_t tasks = 64, iso = 7, team = 2;
     memcpy(x, &svc, 4); memcpy(x + 4, &gen, 4); memcpy(x + 20, &uid, 4); memcpy(x + 24, &uid, 4);
     memcpy(x + 28, &tasks, 2); memcpy(x + 30, &iso, 2); memcpy(x + 34, &team, 2);
-    if (syscall(NR_SET_SVC, SVC_EXT_MAGIC, x, 36, 0, 0)) { printf("SETUP svc errno=%d\n", errno); return 3; }
+    if (syscall(NR_SET_SVC, SVC_EXT_MAGIC, x, 36, 0, 0)) { printf("SETUP svc errno=%d\n", errno); return SETUP_FAILED; }
     syscall(NR_DROP_CAPS, ~0UL);
+    return 0;
+}
+
+/* a team with no service id is a tenant too, also in a thread spawned on another core */
+static void team_only_remote(void) {
+    report("team-only-remote-v4-mgmt-9442", EACCES, conn4("127.0.0.1", 9442));
+}
+static int team_only(void) {
+    if (become_team2(0) || on_other_core(team_only_remote)) return SETUP_FAILED;
+    return bad > 100 ? 100 : bad;
+}
+
+static int tenant(void) {
+    if (become_team2(7)) return SETUP_FAILED;
 
     report("main-v4-mgmt-9442",       EACCES, conn4("127.0.0.1", 9442));
     report("main-v4-wire-30007",      EACCES, conn4("127.0.0.1", 30007));
@@ -147,16 +261,29 @@ static int tenant(void) {
     report("main-v6-wire-30007",      EACCES, conn6("::1", 30007));
     report("main-v6-mgmt-9440",       EACCES, conn6("::1", 9440));
 
-    main_cpu = cpu();
-    for (int i = 0; i < 4; i++) shared[i] = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
-    shared[4] = socket(AF_INET, SOCK_DGRAM, 0);
-    pthread_t t[8];
-    for (int i = 0; i < 8; i++) if (pthread_create(&t[i], NULL, worker, NULL)) { printf("SETUP pthread\n"); return 3; }
-    for (int i = 0; i < 8; i++) pthread_join(t[i], NULL);
-    if (!ran_remote) { printf("SETUP no worker left cpu %d\n", main_cpu); return 3; }
-    printf("PROBE_DONE mismatches=%d\n", bad);
-    fflush(stdout);
-    return bad ? 1 : 0;
+    s_udp4 = udp_socket(AF_INET);
+    s_udp6 = udp_socket(AF_INET6);
+    report("main-udp-sendto-9441",     EACCES, sendto_fd(s_udp4, AF_INET, "127.0.0.1", 9441));
+    report("main-udp-sendmsg-9441",    EACCES, sendmsg_fd(s_udp4, AF_INET, "127.0.0.1", 9441));
+    report("main-udp-v6-sendto-9441",  EACCES, sendto_fd(s_udp6, AF_INET6, "::1", 9441));
+    report("main-udp-v6-sendmsg-9441", EACCES, sendmsg_fd(s_udp6, AF_INET6, "::1", 9441));
+    report("main-udp-v6mapped-9441",   EACCES, sendto_fd(s_udp6, AF_INET6, "::ffff:127.0.0.1", 9441));
+    report("main-udp-denied-vip",      EACCES, sendto_fd(s_udp4, AF_INET, "100.64.0.10", 8080));
+    report("main-udp-vip-sendto",      0,      arrived(sendto_fd(s_udp4, AF_INET, "100.64.0.11", 8080), vip_rx));
+    report("main-udp-vip-sendmsg",     0,      arrived(sendmsg_fd(s_udp4, AF_INET, "100.64.0.11", 8080), vip_rx));
+    /* the stored destination is the resolved wire port: it must not be judged again */
+    int c4 = udp_socket(AF_INET), c6 = udp_socket(AF_INET6);
+    report("main-udp-connect-vip",     0,      conn4_fd(c4, "100.64.0.11", 8080));
+    report("main-udp6-connect-vip",    0,      conn6_fd(c6, "::ffff:100.64.0.11", 8080));
+    connected_sends("main-udp-connected", c4);
+    connected_sends("main-udp6-connected", c6);
+
+    for (int i = 0; i < 4; i++) s_tcp4[i] = tcp_socket(AF_INET);
+    for (int i = 0; i < 2; i++) s_tcp6[i] = tcp_socket(AF_INET6);
+    s_udpvip = c4;
+    s_udpconn = udp_socket(AF_INET);
+    if (on_other_core(tenant_remote)) return SETUP_FAILED;
+    return bad > 100 ? 100 : bad;
 }
 
 int main(void) {
@@ -164,9 +291,12 @@ int main(void) {
     listen_on(AF_INET, 9442);
     listen_on(AF_INET6, 9440);
     listen_on(AF_INET6, 30007);
-    int u = socket(AF_INET, SOCK_DGRAM, 0);
+    gossip_rx = udp_socket(AF_INET);
     struct sockaddr_in ua = { .sin_family = AF_INET, .sin_port = htons(9441) };
-    bind(u, (void *)&ua, sizeof ua);
+    if (bind(gossip_rx, (void *)&ua, sizeof ua)) { printf("SETUP bind 9441 errno=%d\n", errno); return 3; }
+    vip_rx = udp_socket(AF_INET);
+    ua.sin_port = htons(30007);
+    if (bind(vip_rx, (void *)&ua, sizeof ua)) { printf("SETUP bind 30007 errno=%d\n", errno); return 3; }
 
     struct vip v[2] = {
         { 0x6440000a, 8080, 0, 0x0a00020f, 30007, 1, 0, 11, 1, 1000, 1, 0, 0x3 },  /* teams 0,1 */
@@ -174,11 +304,21 @@ int main(void) {
     };
     long rc = syscall(NR_SET_VIP, v, 2);
     printf("INFO parent cpu=%d set_vip=%ld\n", cpu(), rc);
-    pid_t p = fork();
-    if (p == 0) _exit(tenant());
-    int st = 0; waitpid(p, &st, 0);
-    char b[8]; int n = recv(u, b, sizeof b, MSG_DONTWAIT);
-    printf("INFO gossip socket got %d bytes from the tenant\n", n);
+    if (system_cases()) return 3;
+    /* team_only goes first: a dead thread leaves its ServiceCtx in the slot, so a later
+     * one there would pass without having been given its own */
+    int (*children[2])(void) = { team_only, tenant };
+    for (int i = 0; i < 2; i++) {
+        int before = bad;
+        pid_t p = fork();
+        if (p == 0) { bad = 0; _exit(children[i]()); }
+        int st = 0; waitpid(p, &st, 0);
+        if (!WIFEXITED(st) || WEXITSTATUS(st) == SETUP_FAILED) { printf("SETUP child %d status=%d\n", i, st); return 3; }
+        bad = before + WEXITSTATUS(st);
+    }
+    char b[8]; int n = recv(gossip_rx, b, sizeof b, MSG_DONTWAIT);
+    report("gossip-got-nothing-from-tenant", 0, n > 0 ? n : 0);
+    printf("PROBE_DONE mismatches=%d\n", bad);
     return 0;
 }
 """
