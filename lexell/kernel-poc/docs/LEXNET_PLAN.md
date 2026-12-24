@@ -260,11 +260,13 @@ Each slice is a commit that passes the listed gates.
 | Slice | Files | Proof |
 |---|---|---|
 | S0 (done) | `tests/test_lexnet_policy.py` | Fails today with 9 mismatches |
-| S1 One decision point: D1, D2, D3 | `netpol.lxl` (new), `syscall_net.lxl`, `proc.lxl`, `net.lxl`, `verify_abi.py` | Probe IPv6 and proxied denials pass, plus new `sendmsg` cases |
-| S1b Simulator (4.6), directly after S1 | `tests/lexnet_sim/` (new), `lexell/tools/gate.sh` | 3 nodes, seeded loss, delay, reordering, partition and crash; same seed gives the same trace; under 1 s; the S1 decision table run through it |
+| S1 (done) One decision point: D1, D2, D3 | `netpol.lxl` (new), `syscall_net.lxl`, `proc.lxl`, `net.lxl`, `verify_abi.py` | Probe IPv6 and proxied denials pass, plus new `sendmsg` cases |
+| S1b (done) Simulator (4.6) | `tests/lexnet_sim/` (new), `lexell/tools/gate.sh` | 3 nodes, seeded loss, delay, reordering, partition and crash; same seed gives the same trace; under 1 s; the S1 decision table run through it |
+| S1c (done) TCP: no data lost at close, window probes, SYN_RCVD resend and reap, resets | `net.lxl`, `tests/lexnet_sim/` | The six gap cases of the simulator became ordinary cases; 1,000-seed soak |
 | S2 Shared snapshot: D4, D5, D6 | `syscall_net.lxl`, `ring.lxl`, `proc.lxl`, `net.lxl` | Whole probe passes; table swapped in a loop under load, no leaked frames |
 | S3 Failover ACL and ingress exposure: D8, D12 | `user/lexplex_runtime.lxl`, `user/lexplex_ingress.lxl` | Gate 49 repeated with a team-owned service; a private service and an unknown name are refused at `:9443` |
 | (S3, also) | `user/lexplex_{api,runtime}.lxl` | `/vip/sync` and `/lease/init` are sent once and never repeated: a node that is down or starting misses them. Reconcile from the Raft state, and test it with a node that starts during a deploy |
+| (S3, also) | `user/lexplex_probe.lxl`, `user/lexplex_runtime.lxl` | Gate 62b passes 20 times in a row. On `main` it failed 2 runs of 4, before the TCP fixes: 553 pages still live 100 ms after five containers were stopped (one probably still ending: wait for it, and fail only if they stay), and `ENOTFOUND` instead of `EACCES` for `ledger-db.payments.lex` on the node of the web service (possibly the missed `/vip/sync`). Neither cause is proven |
 | S4 Socket side table and private loopback: D7, D11 | `net.lxl`, `syscall_net.lxl`, `tcb.lxl` | Two tenants on one port; tenant cannot reach a host listener; 600 sockets |
 | S5 Service slots and `allow_from` | `tcb.lxl`, `syscall.lxl`, `netpol.lxl`, `net.lxl`, `user/lexplex_{conf,api,runtime}.lxl`, `cmd/lexctl.lxl` | Service A allowed, B in the same team refused, on one node and across nodes |
 | S6 Same-node generation check, replica choice: D9 | `netpol.lxl`, `syscall_net.lxl`, `user/lexplex_runtime.lxl` | Three replicas each get a share; stale generation refused locally |
