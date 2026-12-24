@@ -16,6 +16,8 @@ The VIP table is one for all cores: published from any core, it answers connects
 sends from every core, on a socket of any core; a revoked route is refused everywhere
 once the set call returns; publishers on two cores, also killed ones, leave no core
 with another table and no frames behind. The run prints what one publication costs.
+A table of external addresses, once in place, limits what a service with rules sends out of
+the cluster from any core; a malformed one is refused, and replacing it opens no gap.
 Each case prints `CASE <name> want=<errno> got=<errno>`; any mismatch fails the test.
 """
 
@@ -1578,6 +1580,193 @@ static int allow_from_policy_row_test(void) {
     return 0;
 }
 
+/* ---- the table of external addresses (kernel/extzone.lxl), written by hand */
+
+#define EXT_HEAD 397312
+static unsigned char ext_head[EXT_HEAD];
+struct range4 { uint32_t start; uint16_t cls, pad; };
+static int ext_call(int op, const void *p, long n) {
+    for (int i = 0; i < 1000000; i++) {
+        if (!syscall(NR_SET_VIP, p, n, 0L, (long)op << 8)) return 0;
+        if (errno != EAGAIN) return errno;
+        sched_yield();
+    }
+    return EAGAIN;
+}
+static void ext_rule(int slot, int i, int proto, int lo, int hi, int set) {
+    unsigned char *r = ext_head + 4096 + slot * 128 + i * 8;
+    uint16_t v[3] = { (uint16_t)lo, (uint16_t)hi, (uint16_t)set };
+    r[0] = (unsigned char)proto;
+    memcpy(r + 2, v, 6);
+}
+/* 10.0.2.2, the machine outside, has class 1030; slot 10 may reach it on port 7000 by TCP
+ * and UDP and by ping, slot 11 may reach nothing, slot 12 has no rules. */
+static void ext_fill(void) {
+    memset(ext_head, 0, sizeof ext_head);
+    uint32_t one = 1, me = 0x0a00020f;
+    memcpy(ext_head, &one, 4); memcpy(ext_head + 64, &me, 4);
+    ext_rule(10, 0, 6, 7000, 7000, 0);
+    ext_rule(10, 1, 17, 7000, 7000, 0);
+    ext_rule(10, 2, 1, 0, 65535, 0);
+    ext_rule(11, 0, 255, 0, 0, 0);
+    ext_head[266240] = 1 << 6;
+}
+static const struct range4 ext_good[2] = { { 0x0a000202, 1030, 0 }, { 0x0a000203, 1024, 0 } };
+static int ext_publish(void) {
+    int e = ext_call(1, ext_head, 0);
+    if (!e) e = ext_call(2, ext_good, 2);
+    return e ? e : ext_call(4, 0, 0);
+}
+static int ext_tcp(const char *ip, int port) { /* does the policy let it begin? */
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    int e = conn4_fd(fd, ip, port);
+    close(fd);
+    return e == EACCES ? e : 0; /* it may well not answer */
+}
+static int ext_udp(const char *ip, int port) {
+    int fd = udp_socket(AF_INET);
+    int e = sendto_fd(fd, AF_INET, ip, port);
+    close(fd);
+    return e == EACCES ? e : 0;
+}
+static int ext_mapped(const char *ip, int port) {
+    int fd = udp_socket(AF_INET6);
+    int e = sendto_fd(fd, AF_INET6, ip, port);
+    close(fd);
+    return e;
+}
+static int ext_slot;
+static void ext_cases(int c) {
+    int deny = ext_slot == 12 ? 0 : EACCES, only = ext_slot == 11 ? EACCES : 0;
+    char w[40];
+#define EXT(name, want, got) do { snprintf(w, sizeof w, "ext%d-%s", ext_slot, name); report_at(w, c, want, got); } while (0)
+    EXT("tcp-listed", only, ext_tcp("10.0.2.2", 7000));
+    EXT("tcp-port", deny, ext_tcp("10.0.2.2", 7001));
+    EXT("tcp-class", deny, ext_tcp("10.0.2.9", 7000));
+    EXT("udp-listed", only, ext_udp("10.0.2.2", 7000));
+    EXT("udp-port", deny, ext_udp("10.0.2.2", 7001));
+    EXT("udp-class", deny, ext_udp("10.0.2.9", 7000));
+    EXT("udp-mapped-port", deny, ext_mapped("::ffff:10.0.2.2", 7001));
+    EXT("udp-mapped-listed", only, ext_mapped("::ffff:10.0.2.2", 7000));
+}
+static void ext_pub_here(int c) { /* one at a time: the steps of two must not mix */
+    static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&one);
+    report_at("ext-publish", c, 0, ext_publish());
+    pthread_mutex_unlock(&one);
+}
+
+static double ext_ns(const char *ip, int port) {
+    int fd = udp_socket(AF_INET);
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons((uint16_t)port) };
+    inet_pton(AF_INET, ip, &a.sin_addr);
+    double best = 1e9;
+    for (int r = 0; r < 20; r++) {
+        struct timespec s, e;
+        clock_gettime(CLOCK_MONOTONIC, &s);
+        for (int i = 0; i < 2000; i++) sendto(fd, "x", 1, MSG_DONTWAIT, (void *)&a, sizeof a);
+        clock_gettime(CLOCK_MONOTONIC, &e);
+        double ns = ((e.tv_sec - s.tv_sec) * 1e9 + (e.tv_nsec - s.tv_nsec)) / 2000;
+        if (ns < best) best = ns;
+    }
+    close(fd);
+    return best;
+}
+static int ext_child(int slot, int cost, const char *what) {
+    pid_t p = fork();
+    if (p == 0) {
+        bad = 0;
+        if (become_service_slot(600 + (uint32_t)slot, 2, (uint16_t)slot)) _exit(SETUP_FAILED);
+        ext_slot = slot;
+        if (cost) printf("INFO sendto of a service, %s: %.0f ns\n", what, ext_ns("127.0.0.1", 7000));
+        else on_every_core(ext_cases);
+        _exit(bad > 100 ? 100 : bad);
+    }
+    int st = 0; waitpid(p, &st, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st) == SETUP_FAILED) { printf("SETUP ext slot %d status=%d\n", slot, st); return 3; }
+    bad += WEXITSTATUS(st);
+    return 0;
+}
+
+static int external_addresses(void) {
+    if (ext_child(12, 1, "no table")) return 3;
+    report("ext-add-before-begin", EINVAL, ext_call(2, ext_good, 2));
+    report("ext-commit-before-begin", EINVAL, ext_call(4, 0, 0));
+    report("ext-unknown-step", EINVAL, ext_call(9, 0, 0));
+    ext_fill();
+    on_every_core(ext_pub_here);
+    if (ext_child(12, 1, "a table")) return 3;
+    if (ext_child(10, 0, 0) || ext_child(11, 0, 0) || ext_child(12, 0, 0)) return 3;
+
+    /* What is malformed is refused, and the table in place stays. */
+    uint32_t many = 33;
+    memcpy(ext_head, &many, 4);
+    report("ext-too-many-nodes", EFAULT, ext_call(1, ext_head, 0));
+    ext_fill();
+    report("ext-bad-pointer", EFAULT, ext_call(1, (void *)0x10, 0));
+    static const struct range4 down[2] = { { 9, 1030, 0 }, { 9, 1024, 0 } }, inside[1] = { { 9, 10, 0 } };
+    report("ext-begin", 0, ext_call(1, ext_head, 0));
+    report("ext-not-ascending", EINVAL, ext_call(2, down, 2));
+    report("ext-begin", 0, ext_call(1, ext_head, 0));
+    report("ext-class-of-a-service", EINVAL, ext_call(2, inside, 1));
+    report("ext-begin", 0, ext_call(1, ext_head, 0));
+    report("ext-no-ranges", EINVAL, ext_call(2, ext_good, 0));
+    if (ext_child(11, 0, 0)) return 3;
+
+    /* The table replaced over and over while services send: never open for a moment. */
+    pid_t p = fork();
+    if (p == 0) {
+        bad = 0;
+        if (become_service_slot(611, 2, 11)) _exit(SETUP_FAILED);
+        int through = 0;
+        for (int i = 0; i < 20000; i++) through += ext_udp("10.0.2.2", 7000) != EACCES;
+        report("ext-never-open-while-replaced", 0, through);
+        _exit(bad);
+    }
+    struct timespec s, e;
+    int st = 0, n = 0, failed = 0;
+    clock_gettime(CLOCK_MONOTONIC, &s);
+    while (!waitpid(p, &st, WNOHANG)) { failed += ext_publish() != 0; n++; }
+    clock_gettime(CLOCK_MONOTONIC, &e);
+    printf("INFO %d tables published meanwhile, %.0f us each\n", n, ((e.tv_sec - s.tv_sec) * 1e6 + (e.tv_nsec - s.tv_nsec) / 1e3) / (n ? n : 1));
+    report("ext-publish-under-load", 0, failed);
+    if (!WIFEXITED(st) || WEXITSTATUS(st) == SETUP_FAILED) { printf("SETUP ext load status=%d\n", st); return 3; }
+    bad += WEXITSTATUS(st);
+
+    /* 400,000 ranges: how long each step holds up core 0, which has the network card. */
+    static struct range4 many4[8192];
+    double worst[5] = {0};
+    int rc = 0;
+    long before = core0_pages();
+    for (int round = 0; round < 5; round++) {
+        for (int step = 0; step < 51; step++) {
+            int op = step == 0 ? 1 : step == 50 ? 4 : 2;
+            if (op == 2)
+                for (uint32_t i = 0; i < 8192; i++)
+                    many4[i] = (struct range4){ ((uint32_t)(step - 1) * 8192 + i) * 10000 + 1, (uint16_t)(1024 + i % 1000), 0 };
+            clock_gettime(CLOCK_MONOTONIC, &s);
+            rc |= ext_call(op, op == 1 ? (void *)ext_head : (void *)many4, op == 2 ? 8192 : 0);
+            clock_gettime(CLOCK_MONOTONIC, &e);
+            double us = (e.tv_sec - s.tv_sec) * 1e6 + (e.tv_nsec - s.tv_nsec) / 1e3;
+            if (us > worst[op]) worst[op] = us;
+        }
+    }
+    printf("INFO 401,408 ranges: begin %.0f us, add %.0f us, commit %.0f us at worst\n", worst[1], worst[2], worst[4]);
+    report("ext-large-table", 0, rc);
+    report("ext-small-again", 0, ext_publish());
+    long left = core0_pages() - before;
+    report("ext-frames-left", 0, left < 64 ? 0 : (int)left);
+
+    p = fork();
+    if (p == 0) {
+        if (become_service_slot(612, 2, 12)) _exit(SETUP_FAILED);
+        _exit(ext_call(1, ext_head, 0));
+    }
+    waitpid(p, &st, 0);
+    report("ext-publish-by-a-service", EPERM, WEXITSTATUS(st));
+    return 0;
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     lfd[0] = listen_on(AF_INET, 9442);
@@ -1619,6 +1808,7 @@ int main(void) {
     if (sock_lw_growable_test()) return 3;
     if (same_node_generation()) return 3;
     if (allow_from_policy_row_test()) return 3;
+    if (external_addresses()) return 3;
     printf("PROBE_DONE mismatches=%d\n", bad);
     return 0;
 }

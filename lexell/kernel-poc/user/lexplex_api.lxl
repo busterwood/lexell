@@ -19,6 +19,8 @@ import "./lexplex_conf" as conf
 import "./lexplex_gossip" as gossip
 import "./lexplex_dns" as dns
 import "./lexplex_runtime" as rt
+import "./lexnet_zones" as zones
+import "./lexplex_zones" as nz
 import "./lexdb_repl_net" as raft
 import "./lexcas" as cas
 
@@ -1199,6 +1201,55 @@ fn ensureSvcSlot(mbox: &task.Shared[rt.Mailbox], name: &str): Result[int, str] {
     return Err("no unique service slot")
 }
 
+type ZonesReq = record {
+    manifestHash: str
+    sourceIp: Option[str]
+}
+
+// The operator's list of external addresses: which one is in use, or a new one, which is
+// in LexCAS already. It is read here first, so that no node is given one it cannot read.
+fn handleZones(
+    c: &net.Conn, cfg: &conf.LexPlexConf, cp: &task.Shared[rt.ClusterPeers], mbox: &task.Shared[rt.Mailbox],
+    rtSt: &task.Shared[rt.RuntimeState], set: bool, bodyStr: &str
+) {
+    if !set {
+        var out = ""
+        rtSt.with(fn(r: mut &rt.RuntimeState) {
+            out = "{\"hash\":\"" + r.zones.hash + "\",\"ipv4\":" + len(r.zones.start4).toStr() + ",\"ipv6\":" +
+                len(r.zones.start6).toStr() + ",\"classes\":" + len(r.zones.masks).toStr() + ",\"tags\":" + json.encode(&r.zones.tags) + "}\n"
+        })
+        conf.httpReply(c, "200 OK", &out)
+        return
+    }
+    let reqOpt = decodeBody[ZonesReq](c, bodyStr)
+    if reqOpt.isNone() { return }
+    let req = reqOpt.unwrap()
+    var ips = [cfg.ip.clone()]
+    let src = conf.optStr(&req.sourceIp)
+    if len(src) > 0 && src != cfg.ip { append(mut &ips, src) }
+    if !cas.isValidHash(&req.manifestHash) {
+        conf.httpReply(c, "400 Bad Request", "{\"ok\":false,\"error\":\"invalid manifestHash\"}\n")
+        return
+    }
+    let dbR = nz.fetch(&req.manifestHash, &ips, cfg.httpPort)
+    if dbR.isErr() {
+        conf.httpReply(c, "400 Bad Request", &("{\"ok\":false,\"error\":\"" + conf.jsonEscape(&dbR.unwrapErr()) + "\"}\n"))
+        return
+    }
+    let db = dbR.unwrap()
+    let task.Handoff{promise: p, future: f} = task.promise[Result[u64, str]]()
+    rt.postCmd(mbox, rt.RaftCmd.Propose{
+        ops: [raft.CatalogOp{treeKind: raft.CAT_META, isDel: false, key: nz.META_KEY, val: req.manifestHash.clone()}], done: p
+    })
+    let done = match f.waitFor(3000) { Ok(r) { r.isOk() } Err(_) { false } }
+    if !done {
+        conf.httpReply(c, "503 Service Unavailable", "{\"ok\":false,\"error\":\"not leader\"}\n")
+        return
+    }
+    conf.httpReply(c, "200 OK", &("{\"ok\":true,\"ipv4\":" + len(db.start4).toStr() + ",\"ipv6\":" + len(db.start6).toStr() +
+        ",\"classes\":" + len(db.masks).toStr() + "}\n"))
+}
+
 fn handleDeploy(
     c: &net.Conn,
     cfg: &conf.LexPlexConf,
@@ -1383,7 +1434,7 @@ fn handleDeploy(
             Ok(rows) {
                 let tPfx = effTeamName + "/"
                 for kv in &rows {
-                    if strings.startsWith(&kv.key, "deploy/") || strings.startsWith(&kv.key, "vip/") || strings.startsWith(&kv.key, "lease/") || strings.startsWith(&kv.key, "slot/") { continue }
+                    if strings.startsWith(&kv.key, "deploy/") || strings.startsWith(&kv.key, "vip/") || strings.startsWith(&kv.key, "lease/") || strings.startsWith(&kv.key, "slot/") || strings.startsWith(&kv.key, "net/") { continue }
                     if strings.startsWith(&kv.key, &tPfx) {
                         let kSvc = extractSpecInt(&kv.val, "svc", 0)
                         if kSvc >= effTeamId * 1000 && kSvc < (effTeamId + 1) * 1000 {
@@ -1444,6 +1495,14 @@ fn handleDeploy(
             conf.httpReply(c, "400 Bad Request", "{\"ok\":false,\"error\":\"INGRESS_PORT_INVALID\"}\n")
             return
         }
+        var clash = false
+        rtSt.with(fn(r: mut &rt.RuntimeState) {
+            for ve in &r.vipRoutes { if ve.serviceId != svcId && ingPort >= int(ve.targetPort) && ingPort < int(ve.targetPort) + ve.replicas { clash = true } }
+        })
+        if clash || (ingPort >= tgtPort && ingPort < tgtPort + spawnCount) {
+            conf.httpReply(c, "409 Conflict", "{\"ok\":false,\"error\":\"INGRESS_PORT_IS_A_TARGET_PORT\"}\n")
+            return
+        }
         if takenBy != 0 {
             conf.httpReply(c, "409 Conflict", "{\"ok\":false,\"error\":\"INGRESS_PORT_TAKEN\"}\n")
             return
@@ -1477,6 +1536,25 @@ fn handleDeploy(
         Ok(s) { svcSlot = s }
         Err(e) { conf.httpReply(c, "503 Service Unavailable", &("{\"error\":\"" + conf.jsonEscape(&e) + "\"}\n")); return }
     }
+    var netJson = ""
+    var hadNet = false
+    if ingPort > 0 || req.egress.isSome() || req.ingressFrom.isSome() {
+        let nr = conf.NetRules{
+            slot: svcSlot, serviceId: svcId, ingressPort: ingPort,
+            ingressFrom: req.ingressFrom.clone(), egress: req.egress.clone()
+        }
+        var why = ""
+        rtSt.with(fn(r: mut &rt.RuntimeState) { why = zones.rulesError(&r.zones, &nr) })
+        if req.ingressFrom.isSome() && ingPort <= 0 && !conf.optBool(&req.exposeIngress, false) {
+            why = "ingress_from needs ingress_port or expose_ingress"
+        }
+        if len(why) > 0 {
+            conf.httpReply(c, "400 Bad Request", &("{\"ok\":false,\"error\":\"" + conf.jsonEscape(&why) + "\"}\n"))
+            return
+        }
+        netJson = json.encode(&nr)
+    }
+    rtSt.with(fn(r: mut &rt.RuntimeState) { hadNet = len(r.netRules.getOr(&name, "")) > 0 })
     let tgtIp = tgtIpOpt.unwrap()
 
     let dnsKey = dns.svcKeyToDnsKey(&name)
@@ -1602,6 +1680,9 @@ fn handleDeploy(
     if hasVipRoute {
         append(mut &ops, raft.CatalogOp{treeKind: raft.CAT_SERVICES, isDel: false, key: "vip/route/" + name, val: vBody.clone()})
     }
+    if len(name) > 0 && (len(netJson) > 0 || hadNet) {
+        append(mut &ops, raft.CatalogOp{treeKind: raft.CAT_SERVICES, isDel: len(netJson) == 0, key: "net/" + name, val: netJson.clone()})
+    }
     if hasLease {
         append(mut &ops, raft.CatalogOp{treeKind: raft.CAT_SERVICES, isDel: false, key: "lease/" + name, val: lBody.clone()})
     }
@@ -1622,6 +1703,7 @@ fn handleDeploy(
     var srcIp = conf.optStr(&req.sourceIp)
     if len(srcIp) == 0 { srcIp = cfg.ip.clone() }
     let spReqObj = conf.SpawnReq{
+        netRules: Some(netJson.clone()),
         name: Some(name.clone()),
         manifestHash: mhash.clone(),
         vipIp: Some(vipStr.clone()),
@@ -2042,6 +2124,7 @@ fn handlePostCasGc(
 
     rtSt.with(fn(r: mut &rt.RuntimeState) {
         if cas.isValidHash(&r.curManifestHash) { append(mut &retainManifests, r.curManifestHash.clone()) }
+        if cas.isValidHash(&r.zonesHash) { append(mut &retainManifests, r.zonesHash.clone()) }
         if cas.isValidHash(&r.prevManifestHash) { append(mut &retainManifests, r.prevManifestHash.clone()) }
         for mt in &r.manifestHistory {
             if cas.isValidHash(&mt.activeHash) { append(mut &retainManifests, mt.activeHash.clone()) }
@@ -2545,6 +2628,19 @@ fn handlePostRollback(
     var visJson = "[]"
     var expose = false
     var ingPort: Option[int] = None
+    var egress: Option[[]conf.EgressRule] = None
+    var ingFrom: Option[[]str] = None
+    var netVal = ""
+    rtSt.with(fn(r: mut &rt.RuntimeState) { netVal = r.netRules.getOr(&svcKey, "") })
+    if len(netVal) > 0 {
+        match json.decode[conf.NetRules](&netVal) {
+            Ok(nr) { egress = nr.egress.clone(); ingFrom = nr.ingressFrom.clone() }
+            Err(_) {
+                conf.httpReply(c, "500 Internal Server Error", "{\"ok\":false,\"error\":\"unreadable network rules\"}\n")
+                return
+            }
+        }
+    }
     if len(routeVal) > 0 {
         match json.decode[conf.VipSyncReq](&routeVal) {
             Ok(route) {
@@ -2571,7 +2667,7 @@ fn handlePostRollback(
         isolationFlags: None, partitionPolicy: None, deterministicPair: None, role: None,
         standbyNode: None, standbyReplPort: None, witnessNode: None, rootfs: Some(true),
         trackManifest: Some(true), count: Some(repVal), ingressPort: ingPort, ingressPorts: None,
-        exposeIngress: Some(expose), allowFrom: allowFrom, arg1: None, arg2: None, arg3: None, arg4: None, arg5: None, arg6: None
+        exposeIngress: Some(expose), allowFrom: allowFrom, egress: egress, ingressFrom: ingFrom, arg1: None, arg2: None, arg3: None, arg4: None, arg5: None, arg6: None
     }
     let depJson = json.encode(&depObj)
     let depBody = "{\"visibility\":" + visJson + "," + depJson[1..len(depJson)]
@@ -2678,7 +2774,7 @@ fn handleHttpClient(arg: HttpConnArg): int {
                         path == "/compact" || path == "/cas/gc" || path == "/containers/stop" ||
                         path == "/shutdown" || path == "/local/spawn" || path == "/vip/sync" || path == "/vips" ||
                         path == "/lease/init" || path == "/lease/renew" || path == "/witness" ||
-                        path == "/syslog" || path == "/proc-mem" || path == "/service")
+                        path == "/syslog" || path == "/proc-mem" || path == "/zones" || path == "/service")
     if isTeam && isAdminRoute {
         recordAuthRejection(&cfg, &rtSt, "TEAM_FORBIDDEN", &method, &path)
         conf.httpReply(&c, "403 Forbidden", "{\"ok\":false,\"error\":\"TEAM_FORBIDDEN\"}\n")
@@ -2690,6 +2786,10 @@ fn handleHttpClient(arg: HttpConnArg): int {
         return 0
     }
 
+    if path == "/zones" && (method == "GET" || (method == "POST" && isOp)) {
+        handleZones(&c, &cfg, &cp, &mbox, &rtSt, method == "POST", &bodyStr)
+        return 0
+    }
     if method == "POST" && path == "/teams/grant" {
         handlePostTeamsGrant(&c, &cfg, &mbox, &gossipSt, &rtSt, &bodyStr)
         return 0
@@ -3094,6 +3194,11 @@ fn handleHttpClient(arg: HttpConnArg): int {
         }
         if cfg.cryptoProfile == hyb.CryptoProfile.Cnsa2Strict && !cas.isValidSha384Hash(&spReq.manifestHash) {
             conf.httpReply(&c, "403 Forbidden", "{\"ok\":false,\"error\":\"CNSA2_STRICT_SHA384_REQUIRED\"}\n")
+            return 0
+        }
+        let wantNet = conf.optStr(&spReq.netRules)
+        if len(wantNet) > 0 && !nz.waitFor(&rtSt, conf.optStr(&spReq.name), &wantNet) {
+            conf.httpReply(&c, "503 Service Unavailable", "{\"error\":\"the service's network rules are not in place\"}\n")
             return 0
         }
         match rt.spawnLocalService(cfg.nodeId, cfg.httpPort, &rtSt, &dnsSt, &spReq) {

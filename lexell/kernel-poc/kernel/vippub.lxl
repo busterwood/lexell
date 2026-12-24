@@ -1,4 +1,4 @@
-// kernel/vippub.lxl -- one VIP table for all cores.
+// kernel/vippub.lxl -- one VIP table for all cores, and one of external addresses.
 // Core 0 orders the publications: it builds each table in its own frames, which are
 // never written again. Every core keeps its own pointer in its CoreNet and only reads
 // through it. A core switches when the message reaches it and then acknowledges; the
@@ -10,7 +10,50 @@ import "./tcb"
 import "./cold"
 import "./ring"
 import "./net"
+import "./extzone"
 import "./uaccess"
+
+// The upper byte of the publication flags. A table of external addresses (extzone.lxl)
+// takes several calls, each short: begin with its first part, add ranges, commit.
+const EXT_BEGIN: u16   = 1
+const EXT_ADD4: u16    = 2
+const EXT_ADD6: u16    = 3
+const EXT_COMMIT: u16  = 4
+
+// Does this call end with a table for `install`, if it succeeds?
+pub fn installs(pubFlags: u16): bool { return (pubFlags >> 8) == 0 || (pubFlags >> 8) == EXT_COMMIT }
+
+fn buildExt(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cr3: u64, userVa: u64, count: int, op: u16, table: mut &u64
+): u64 {
+    if op == EXT_BEGIN {
+        extzone.free(mut &core.pool, pm, cold.ofRo(core)[0].vipPublish.pendingExt)
+        cold.of(core)[0].vipPublish.pendingExt = u64(0)
+        let root = match core.pool.allocOrderZeroed(pm, extzone.ROOT_ORDER) { Some(p) { p } None { return ~u64(11) } }
+        if !uaccess.copyFromUser(pm, cr3, userVa, pm.sliceMut[byte](root, extzone.HEAD_BYTES)) || !extzone.checkHead(pm, root) {
+            core.pool.freeOrder(pm, root, extzone.ROOT_ORDER)
+            return ~u64(13)
+        }
+        cold.of(core)[0].vipPublish.pendingExt = root
+        return 0
+    }
+    let root = cold.ofRo(core)[0].vipPublish.pendingExt
+    if root == 0 { return ~u64(21) }
+    if op == EXT_ADD4 || op == EXT_ADD6 {
+        let v6 = op == EXT_ADD6
+        if count < 1 || count > (if v6 { extzone.CHUNK6 } else { extzone.CHUNK4 }) { return ~u64(21) }
+        let chunk = extzone.addChunk(mut &core.pool, pm, root, v6, count)
+        if chunk == 0 { return ~u64(11) }
+        if !uaccess.copyFromUser(pm, cr3, userVa, pm.sliceMut[byte](chunk, count * (if v6 { 16 } else { 8 }))) { return ~u64(13) }
+        return if extzone.acceptChunk(pm, root, v6, count) { 0 } else { ~u64(21) }
+    }
+    if op != EXT_COMMIT { return ~u64(21) }
+    if cold.ofRo(core)[0].vipPublish.active != 0 { return ~u64(10) } // -EAGAIN
+    extzone.finish(pm, root)
+    cold.of(core)[0].vipPublish.pendingExt = u64(0)
+    table = root
+    return 0
+}
 
 // Reads the caller's routes into a new table, 0 for an empty one. Returns 0 or the
 // errno. One publication runs at a time: -EAGAIN while cores still have to answer.
@@ -19,6 +62,7 @@ pub fn build(
     userBufVa: u64, count: int, policyRowsVa: u64, pubFlags: u16, table: mut &u64
 ): u64 {
     table = u64(0)
+    if (pubFlags >> 8) != 0 { return buildExt(core, pm, cr3, userBufVa, count, pubFlags >> 8, table) }
     if cold.ofRo(core)[0].vipPublish.active != 0 { return ~u64(10) } // -EAGAIN
     if count == 0 { return 0 }
     if userBufVa == 0 { return ~u64(13) }
@@ -89,31 +133,33 @@ pub fn build(
     return 0
 }
 
-fn freeTable(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, table: u64) {
-    if table != 0 { core.pool.freeOrder(pm, table, net.VIP_TABLE_ORDER) }
+fn freeTable(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, table: u64, ext: bool) {
+    if ext { extzone.free(mut &core.pool, pm, table) }
+    else if table != 0 { core.pool.freeOrder(pm, table, net.VIP_TABLE_ORDER) }
 }
 
 // Frees a table that was built and will not be installed.
-pub fn discard(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, table: u64) {
-    freeTable(core, pm, table)
+pub fn discard(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, table: u64, pubFlags: u16) {
+    freeTable(core, pm, table, (pubFlags >> 8) != 0)
 }
 
 // Puts a table from build in place on all cores. True if that is already done; else
 // `ack` hands the publisher back when the last core has answered. The pending state is
 // the core's, not the publisher's, which may be killed meanwhile.
 pub fn install(
-    core: mut &tcb.CoreLocal, pm: arch.PhysMapper, table: u64, count: int,
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper, table: u64, count: int, pubFlags: u16,
     callerCore: byte, callerSlot: u16, seq: u32
 ): bool {
-    let oldTable = core.net.vipTablePhys
-    core.net.vipTablePhys = table
-    core.net.vipCount = u16(count)
+    let ext = (pubFlags >> 8) != 0
+    let oldTable = if ext { core.net.extPhys } else { core.net.vipTablePhys }
+    if ext { core.net.extPhys = table } else { setVip(core, table, count) }
     let epoch = cold.ofRo(core)[0].vipPublish.epoch +% 1
     var p: [48]byte = [0; 48]
     ring.putU64LE(mut &p, 0, table)
     ring.putU32LE(mut &p, 8, u32(count))
     ring.putU32LE(mut &p, 12, epoch)
-    let msg = ring.msgWithPayloadUrgent(ring.OP_NETPOL_SET, core.coreId, byte(16), p)
+    p[16] = if ext { byte(1) } else { byte(0) }
+    let msg = ring.msgWithPayloadUrgent(ring.OP_NETPOL_SET, core.coreId, byte(17), p)
     var awaiting = tcb.CoreMask.empty()
     for c in 0..int(core.cpuCount) {
         if core.pushPeerMsg(byte(c), msg) { awaiting.set(c) } // refuses this core
@@ -121,17 +167,23 @@ pub fn install(
     let waits = awaiting.any()
     cold.of(core)[0].vipPublish = cold.VipPublish{
         oldTable: if waits { oldTable } else { u64(0) }, awaiting: awaiting, epoch: epoch, seq: seq,
-        callerSlot: callerSlot, callerCore: callerCore, active: if waits { byte(1) } else { byte(0) }
+        callerSlot: callerSlot, callerCore: callerCore, active: if waits { byte(1) } else { byte(0) },
+        ext: p[16], pad: [0; 7], pendingExt: cold.ofRo(core)[0].vipPublish.pendingExt
     }
     if waits { return false }
-    freeTable(core, pm, oldTable)
+    freeTable(core, pm, oldTable, ext)
     return true
+}
+
+fn setVip(core: mut &tcb.CoreLocal, table: u64, count: int) {
+    core.net.vipTablePhys = table
+    core.net.vipCount = u16(count)
 }
 
 // OP_NETPOL_SET, on every other core: switch, then answer.
 pub fn apply(core: mut &tcb.CoreLocal, msg: &ring.KernelMsg) {
-    core.net.vipTablePhys = ring.getU64LE(&msg.payload, 0)
-    core.net.vipCount = u16(ring.getU32LE(&msg.payload, 8))
+    let table = ring.getU64LE(&msg.payload, 0)
+    if msg.payload[16] != 0 { core.net.extPhys = table } else { setVip(core, table, int(ring.getU32LE(&msg.payload, 8))) }
     var p: [48]byte = [0; 48]
     ring.putU32LE(mut &p, 0, ring.getU32LE(&msg.payload, 12))
     let _ = core.pushPeerMsg(msg.senderCore, ring.msgWithPayloadUrgent(ring.OP_NETPOL_ACK, core.coreId, byte(4), p))
@@ -145,7 +197,7 @@ pub fn ack(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, msg: &ring.KernelMsg, 
     st.awaiting.clear(int(msg.senderCore))
     let last = !st.awaiting.any()
     if last {
-        freeTable(core, pm, st.oldTable)
+        freeTable(core, pm, st.oldTable, st.ext != 0)
         st.oldTable = u64(0)
         st.active = byte(0)
         done = st
@@ -156,6 +208,9 @@ pub fn ack(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, msg: &ring.KernelMsg, 
 
 // Shutdown: a publication still under way must not leave its old table behind.
 pub fn shutdown(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
-    freeTable(core, pm, cold.ofRo(core)[0].vipPublish.oldTable)
+    let st = cold.ofRo(core)[0].vipPublish
+    freeTable(core, pm, st.oldTable, st.ext != 0)
+    extzone.free(mut &core.pool, pm, st.pendingExt)
     cold.of(core)[0].vipPublish.oldTable = u64(0)
+    cold.of(core)[0].vipPublish.pendingExt = u64(0)
 }

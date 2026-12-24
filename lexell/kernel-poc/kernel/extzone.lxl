@@ -1,0 +1,214 @@
+// kernel/extzone.lxl -- what may be reached outside the cluster, and from there.
+//
+// One table for all cores, never written after it is published (vippub.lxl). It maps
+// an external address to a class number: a class stands for a set of tags, such as
+// "uk" and "residential", which only lexplex knows. Rules hold sets of classes, so a
+// check is a search for the address and one bit.
+//
+// Address ranges are an ascending list of starts, each with its class; a range ends
+// where the next begins. The list is in chunks, because the pool has no block that
+// would hold it, and an index over 16 bits of the address leads to a short part of it.
+// IPv6 is told apart to 64 bits, within 2000::/3.
+import "arch"
+import "./pmm"
+
+pub const ROOT_ORDER: int      = 8
+pub const CHUNK_ORDER: int     = 4
+pub const CHUNK4: int          = 8192     // ranges in a chunk
+pub const CHUNK6: int          = 4096
+const MAX_CHUNKS: int          = 128
+pub const MAX_NODES: int       = 32
+pub const EGRESS_RULES: int    = 16       // per service slot
+const SLOTS: int               = 1024
+pub const MAX_SETS: int        = 1024
+pub const SET_BYTES: int       = 128
+
+pub const CLASS_INSIDE: u16    = 0        // a node of the cluster
+pub const CLASS_UNKNOWN: u16   = 1024     // outside, in no listed range
+pub const CLASS_LAST: u16      = 2046
+
+pub const IN_CLOSED: u16       = 0        // not an ingress port
+pub const IN_ANYONE: u16       = 0xffff   // else the number of a set, plus 1
+
+pub const RULE_NONE_MATCH: byte = 255     // first rule of a service that allows nothing
+
+// The root block. A publisher writes the part before OFF_IX4 in one piece.
+//   0: [4]u32  counts of nodes, IPv4 and IPv6 ranges (the kernel's), flags
+//  64: [32]u32 addresses of the cluster's nodes
+pub const OFF_RULES: u64       = 4096     // [SLOTS][EGRESS_RULES] of: proto u8, 0 u8, ports lo, hi u16, set u16
+pub const OFF_PORTS: u64       = 135168   // [65536]u16, IN_*
+pub const OFF_SETS: u64        = 266240   // [MAX_SETS][SET_BYTES], bit n: class 1024 + n
+pub const HEAD_BYTES: int      = 397312
+const OFF_IX4: u64             = 397312   // [65537]u32: the first range at or after each bucket
+const OFF_IX6: u64             = 659464
+const OFF_DIR4: u64            = 921616   // [MAX_CHUNKS]u64
+const OFF_DIR6: u64            = 922640
+
+type Range4 = extern value record {
+    start: u32
+    class: u16
+    pad: u16
+}
+
+type Range6 = extern value record {
+    start: u64
+    class: u16
+    pad: [6]byte
+}
+
+
+fn at4(pm: arch.PhysMapper, root: u64, i: int): Range4 {
+    return pm.sliceMut[Range4](pm.sliceMut[u64](root + OFF_DIR4, MAX_CHUNKS)[i / CHUNK4], CHUNK4)[i % CHUNK4]
+}
+
+fn at6(pm: arch.PhysMapper, root: u64, i: int): Range6 {
+    return pm.sliceMut[Range6](pm.sliceMut[u64](root + OFF_DIR6, MAX_CHUNKS)[i / CHUNK6], CHUNK6)[i % CHUNK6]
+}
+
+// ---- lookups
+
+pub fn classOf4(pm: arch.PhysMapper, root: u64, ip: u32): u16 {
+    let h = pm.sliceMut[u32](root, 48)
+    let nodes = int(h[0])
+    for i in 0..nodes { if h[16 + i] == ip { return CLASS_INSIDE } }
+    let ix = pm.sliceMut[u32](root + OFF_IX4, 65537)
+    let b = int(ip >> 16)
+    var lo = int(ix[b])
+    var hi = int(ix[b + 1])
+    // The last range that starts at or before ip: in this bucket, or the one before it.
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if at4(pm, root, mid).start <= ip { lo = mid + 1 } else { hi = mid }
+    }
+    return if lo == 0 { CLASS_UNKNOWN } else { at4(pm, root, lo - 1).class }
+}
+
+// `top` is the upper half of the address.
+pub fn classOf6(pm: arch.PhysMapper, root: u64, top: u64): u16 {
+    if (top >> 61) != 1 { return CLASS_UNKNOWN }
+    let ix = pm.sliceMut[u32](root + OFF_IX6, 65537)
+    let b = int((top >> 45) & 0xffff)
+    var lo = int(ix[b])
+    var hi = int(ix[b + 1])
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if at6(pm, root, mid).start <= top { lo = mid + 1 } else { hi = mid }
+    }
+    return if lo == 0 { CLASS_UNKNOWN } else { at6(pm, root, lo - 1).class }
+}
+
+fn setHas(pm: arch.PhysMapper, root: u64, set: int, class: u16): bool {
+    if set >= MAX_SETS || class < CLASS_UNKNOWN || class > CLASS_LAST { return false }
+    let bits = pm.sliceMut[byte](root + OFF_SETS + u64(set) * u64(SET_BYTES), SET_BYTES)
+    let n = int(class - CLASS_UNKNOWN)
+    return (bits[n >> 3] & (byte(1) << (n & 7))) != 0
+}
+
+// Has this service said where it may connect? One that has not may go anywhere.
+pub fn hasRules(pm: arch.PhysMapper, root: u64, slot: u16): bool {
+    if slot == 0 || int(slot) >= SLOTS { return false }
+    return pm.sliceMut[byte](root + OFF_RULES + u64(slot) * u64(EGRESS_RULES * 8), 1)[0] != 0
+}
+
+pub fn ruleAllows(pm: arch.PhysMapper, root: u64, slot: u16, proto: byte, port: u16, class: u16): bool {
+    let r = pm.sliceMut[u16](root + OFF_RULES + u64(slot) * u64(EGRESS_RULES * 8), EGRESS_RULES * 4)
+    for i in 0..EGRESS_RULES {
+        let p = byte(r[i * 4] & 0xff)
+        if p == 0 { return false }
+        if p == proto && port >= r[i * 4 + 1] && port <= r[i * 4 + 2] && setHas(pm, root, int(r[i * 4 + 3]), class) { return true }
+    }
+    return false
+}
+
+pub fn ingressOf(pm: arch.PhysMapper, root: u64, port: u16): u16 {
+    return pm.sliceMut[u16](root + OFF_PORTS, 65536)[int(port)]
+}
+
+pub fn ingressAllows(pm: arch.PhysMapper, root: u64, port: u16, class: u16): bool {
+    let v = ingressOf(pm, root, port)
+    return v == IN_ANYONE || (v != IN_CLOSED && setHas(pm, root, int(v) - 1, class))
+}
+
+// ---- building, on core 0
+
+// The publisher's part is in place: put right what lookups rely on.
+pub fn checkHead(pm: arch.PhysMapper, root: u64): bool {
+    let h = pm.sliceMut[u32](root, 48)
+    h[1] = 0
+    h[2] = 0
+    return int(h[0]) <= MAX_NODES
+}
+
+// The block for the next `n` ranges, 0 if that is not possible. All but the last block
+// of a kind are full.
+pub fn addChunk(pool: mut &pmm.FramePool, pm: arch.PhysMapper, root: u64, v6: bool, n: int): u64 {
+    let have = int(pm.sliceMut[u32](root, 48)[if v6 { 2 } else { 1 }])
+    let per = if v6 { CHUNK6 } else { CHUNK4 }
+    if n < 1 || n > per || have % per != 0 || have / per >= MAX_CHUNKS { return 0 }
+    let d = pm.sliceMut[u64](root + (if v6 { OFF_DIR6 } else { OFF_DIR4 }), MAX_CHUNKS)
+    if d[have / per] != 0 { return 0 }
+    match pool.allocOrder(pm, CHUNK_ORDER) {
+        Some(p) { d[have / per] = p; return p }
+        None { return 0 }
+    }
+}
+
+// Accepts the `n` ranges just written to the newest block: they must ascend, and have
+// a class for the outside.
+pub fn acceptChunk(pm: arch.PhysMapper, root: u64, v6: bool, n: int): bool {
+    let h = pm.sliceMut[u32](root, 48)
+    let cnt = if v6 { 2 } else { 1 }
+    let have = int(h[cnt])
+    let ix = pm.sliceMut[u32](root + (if v6 { OFF_IX6 } else { OFF_IX4 }), 65537)
+    var last: u64 = 0
+    var next = 0 // buckets before this one are in the index
+    if have > 0 {
+        last = if v6 { at6(pm, root, have - 1).start } else { u64(at4(pm, root, have - 1).start) }
+        next = bucket(v6, last) + 1
+    }
+    for i in have..(have + n) {
+        var start: u64 = 0
+        var class: u16 = 0
+        if v6 {
+            let r = at6(pm, root, i)
+            start = r.start
+            class = r.class
+            if (start >> 61) != 1 { return false }
+        } else {
+            let r = at4(pm, root, i)
+            start = u64(r.start)
+            class = r.class
+        }
+        if (i > 0 && start <= last) || class < CLASS_UNKNOWN || class > CLASS_LAST { return false }
+        last = start
+        let b = bucket(v6, start)
+        while next <= b { ix[next] = u32(i); next += 1 }
+    }
+    h[cnt] = u32(have + n)
+    return true
+}
+
+fn bucket(v6: bool, start: u64): int {
+    return if v6 { int((start >> 45) & 0xffff) } else { int(start >> 16) }
+}
+
+// No more ranges: the rest of the index points past the end.
+pub fn finish(pm: arch.PhysMapper, root: u64) {
+    for k in 0..2 {
+        let v6 = k == 1
+        let n = int(pm.sliceMut[u32](root, 48)[1 + k])
+        let ix = pm.sliceMut[u32](root + (if v6 { OFF_IX6 } else { OFF_IX4 }), 65537)
+        var next = 0
+        if n > 0 { next = bucket(v6, if v6 { at6(pm, root, n - 1).start } else { u64(at4(pm, root, n - 1).start) }) + 1 }
+        while next <= 65536 { ix[next] = u32(n); next += 1 }
+    }
+}
+
+pub fn free(pool: mut &pmm.FramePool, pm: arch.PhysMapper, root: u64) {
+    if root == 0 { return }
+    for i in 0..MAX_CHUNKS {
+        if pm.sliceMut[u64](root + OFF_DIR4, MAX_CHUNKS)[i] != 0 { pool.freeOrder(pm, pm.sliceMut[u64](root + OFF_DIR4, MAX_CHUNKS)[i], CHUNK_ORDER) }
+        if pm.sliceMut[u64](root + OFF_DIR6, MAX_CHUNKS)[i] != 0 { pool.freeOrder(pm, pm.sliceMut[u64](root + OFF_DIR6, MAX_CHUNKS)[i], CHUNK_ORDER) }
+    }
+    pool.freeOrder(pm, root, ROOT_ORDER)
+}

@@ -1,0 +1,431 @@
+// lexnet_zones.lxl -- addresses outside the cluster: from a list of tagged ranges and the
+// services' rules to the table that the kernel checks (kernel/extzone.lxl).
+//
+// The operator's list has one range on a line, and its tags:
+//     203.0.113.0/24   uk residential
+//     2001:db8::/32    de cloud
+// Ranges may overlap; an address has the tags of all that hold it. Each combination of
+// tags in use becomes a class. Which number it gets is this node's own business.
+//
+// A rule names addresses with terms. A term holds for an address that has all its tags and
+// none of those after a "!": "uk !cloud". "any" is every address outside, "unclassified"
+// one without tags. Of several terms one must hold.
+
+import "binary"
+import "collections"
+import "ffi"
+import "json"
+import "strings"
+import "task"
+import "./lexplex_conf" as conf
+
+const FIRST_CLASS: int  = 1024
+const MAX_CLASSES: int  = 1023
+const MAX_TAGS: int     = 62
+const MAX_SETS: int     = 1024
+const SET_BYTES: int    = 128
+const MAX_RULES: int    = 16
+const MAX_NODES: int    = 32
+const CHUNK4: int       = 8192
+const CHUNK6: int       = 4096
+
+const HEAD_BYTES: int   = 397312
+const OFF_RULES: int    = 4096
+const OFF_PORTS: int    = 135168
+const OFF_SETS: int     = 266240
+
+const PORT_ANYONE: int  = 65535
+const NONE_MATCH: int   = 255
+
+pub type ZoneDb = record {
+    pub hash: str
+    pub tags: []str             // tag k is bit k of a mask
+    pub masks: []int            // of class FIRST_CLASS + i; masks[0] = 0, unclassified
+    pub start4: []int           // ascending; a range ends where the next begins
+    pub class4: []int
+    pub start6: []int           // bits 3 to 63 of the address: 2000::/3 to a /64
+    pub class6: []int
+}
+
+pub fn emptyDb(): ZoneDb {
+    return ZoneDb{hash: "", tags: [], masks: [0], start4: [], class4: [], start6: [], class6: []}
+}
+
+type Edge = value record {
+    at: int
+    op: int                     // tag * 2, + 1 where the range ends
+}
+
+fn hexDigit(b: byte): int {
+    if b >= byte('0') && b <= byte('9') { return int(b) - 48 }
+    if b >= byte('a') && b <= byte('f') { return int(b) - 87 }
+    if b >= byte('A') && b <= byte('F') { return int(b) - 55 }
+    return -1
+}
+
+// The eight groups of an IPv6 address without an IPv4 part.
+fn parseIpv6(s: &str): Option[[]int] {
+    var before: []int = []
+    var after: []int = []
+    var gap = false
+    var i = 0
+    if strings.startsWith(s, "::") { gap = true; i = 2 }
+    while i < len(s) {
+        var v = 0
+        var n = 0
+        while i < len(s) && hexDigit(s[i]) >= 0 {
+            v = v * 16 + hexDigit(s[i])
+            n += 1; i += 1
+            if n > 4 { return None }
+        }
+        if n == 0 { return None }
+        if gap { append(mut &after, v) } else { append(mut &before, v) }
+        if i == len(s) { break }
+        if s[i] != byte(':') { return None }
+        i += 1
+        if i == len(s) { return None }
+        if s[i] == byte(':') {
+            if gap { return None }
+            gap = true
+            i += 1
+        }
+    }
+    let n = len(before) + len(after)
+    if (gap && n > 7) || (!gap && n != 8) { return None }
+    for _ in n..8 { append(mut &before, 0) }
+    for g in after { append(mut &before, g) }
+    return Some(before)
+}
+
+// Bits 3 to 63 of an address in 2000::/3, None outside it.
+fn top61(g: &[]int): Option[int] {
+    if (g[0] >> 13) != 1 { return None }
+    return Some(((g[0] & 0x1fff) << 48) | (g[1] << 32) | (g[2] << 16) | g[3])
+}
+
+// Reading a long list takes a while: others get their turn, Raft among them.
+fn breathe() { let _ = task.yield() }
+
+pub fn parse(text: &str, hash: &str): Result[ZoneDb, str] {
+    var db = emptyDb()
+    db.hash = hash.clone()
+    var tagNo: FastMap[str, int] = newFastMap()
+    var e4: []Edge = []
+    var e6: []Edge = []
+    var pos = 0
+    var lineNo = 0
+    while pos < len(text) {
+        var end = pos
+        while end < len(text) && text[end] != byte('\n') { end += 1 }
+        lineNo += 1
+        if lineNo % 1000 == 0 { breathe() }
+        var line = text[pos..end].toStr()
+        pos = end + 1
+        let hashAt = strings.indexOf(&line, "#", 0)
+        if hashAt >= 0 { line = line[0..hashAt].toStr() }
+        let words = fields(&line)
+        if len(words) == 0 { continue }
+        let bad = "line " + lineNo.toStr() + ": "
+        if len(words) < 2 { return Err(bad + "a range needs at least one tag") }
+        let parts = strings.splitByte(&words[0], byte('/'))
+        let v6 = strings.indexOf(&words[0], ":", 0) >= 0
+        let bits = if len(parts) == 2 { strings.parseIntOpt(&parts[1]).unwrapOr(-1) } else { if v6 { 128 } else { 32 } }
+        var lo = 0
+        var size = 0
+        if v6 {
+            let g = match parseIpv6(&parts[0]) { Some(x) { x } None { return Err(bad + "not an address: " + words[0]) } }
+            if bits < 3 || bits > 64 { return Err(bad + "an IPv6 range must be /3 to /64") }
+            lo = match top61(&g) { Some(x) { x } None { return Err(bad + "not in 2000::/3: " + words[0]) } }
+            size = 1 << (64 - bits)
+        } else {
+            if conf.parseIpv4(&parts[0]).isNone() || bits < 0 || bits > 32 { return Err(bad + "not a range: " + words[0]) }
+            lo = int(conf.parseIpv4U32(&parts[0]))
+            size = 1 << (32 - bits)
+        }
+        if lo % size != 0 { return Err(bad + "address bits after the prefix: " + words[0]) }
+        for w in 1..len(words) {
+            let t = &words[w]
+            if !isTag(t) { return Err(bad + "not a tag: " + t) }
+            var k = tagNo.getOr(t, -1)
+            if k < 0 {
+                k = len(db.tags)
+                if k >= MAX_TAGS { return Err(bad + "more than " + MAX_TAGS.toStr() + " different tags") }
+                tagNo.put(t.clone(), k)
+                append(mut &db.tags, t.clone())
+            }
+            let a = Edge{at: lo, op: k * 2}
+            let b = Edge{at: lo + size, op: k * 2 + 1}
+            if v6 { append(mut &e6, a); append(mut &e6, b) } else { append(mut &e4, a); append(mut &e4, b) }
+        }
+    }
+    var classOf: FastMap[int, int] = newFastMap()
+    classOf.put(0, FIRST_CLASS)
+    let s4 = sorted(&e4, 32)
+    try sweep(&s4, 1 << 32, mut &db.masks, mut &classOf, mut &db.start4, mut &db.class4)
+    let s6 = sorted(&e6, 61)
+    try sweep(&s6, 1 << 61, mut &db.masks, mut &classOf, mut &db.start6, mut &db.class6)
+    if len(db.start4) > 128 * CHUNK4 || len(db.start6) > 128 * CHUNK6 { return Err("too many ranges") }
+    return Ok(db)
+}
+
+fn fields(line: &str): []str {
+    var out: []str = []
+    var i = 0
+    while i < len(line) {
+        while i < len(line) && line[i] <= byte(32) { i += 1 }
+        let from = i
+        while i < len(line) && line[i] > byte(32) { i += 1 }
+        if i > from { append(mut &out, line[from..i].toStr()) }
+    }
+    return out
+}
+
+fn isTag(t: &str): bool {
+    if t == "any" || t == "unclassified" || len(t) > 32 { return false }
+    for i in 0..len(t) {
+        let c = t[i]
+        let ok = (c >= byte('a') && c <= byte('z')) || (c >= byte('0') && c <= byte('9')) || c == byte('-') || c == byte('_')
+        if !ok { return false }
+    }
+    return len(t) > 0
+}
+
+// By address. In parts, each short, by the upper bits: see breathe.
+fn sorted(es: &[]Edge, bits: int): []Edge {
+    var parts: [][]Edge = []
+    for _ in 0..257 { append(mut &parts, []) }
+    for i in 0..len(es) {
+        append(mut &parts[es[i].at >> (bits - 8)], es[i])
+        if i % 20000 == 19999 { breathe() }
+    }
+    var out: []Edge = withCapacity(len(es))
+    for k in 0..257 {
+        collections.sortBy(mut &parts[k], fn(a: &Edge, b: &Edge): int { return if a.at < b.at { -1 } else if a.at > b.at { 1 } else { 0 } })
+        for e in &parts[k] { append(mut &out, e) }
+        if len(parts[k]) > 500 { breathe() }
+    }
+    return out
+}
+
+fn sweep(es: &[]Edge, limit: int, masks: mut &[]int, classOf: mut &FastMap[int, int], starts: mut &[]int, classes: mut &[]int): Result[Unit, str] {
+    var open = array(MAX_TAGS, 0)
+    var mask = 0
+    var last = 0
+    var i = 0
+    while i < len(es) {
+        let at = es[i].at
+        while i < len(es) && es[i].at == at {
+            let k = es[i].op / 2
+            open[k] += if es[i].op % 2 == 1 { -1 } else { 1 }
+            mask = if open[k] > 0 { mask | (1 << k) } else { mask & ~(1 << k) }
+            i += 1
+        }
+        if mask == last || at >= limit { continue }
+        last = mask
+        var c = classOf.getOr(&mask, -1)
+        if c < 0 {
+            if len(masks) >= MAX_CLASSES { return Err("more than " + (MAX_CLASSES - 1).toStr() + " combinations of tags") }
+            c = FIRST_CLASS + len(masks)
+            append(masks, mask)
+            classOf.put(mask, c)
+        }
+        append(starts, at)
+        append(classes, c)
+        if len(starts) % 20000 == 0 { breathe() }
+    }
+    return Ok(Unit{})
+}
+
+// ---- terms
+
+// What is wrong with a rule's terms, "" if nothing is.
+pub fn termsError(db: &ZoneDb, terms: &[]str): str {
+    if len(terms) == 0 { return "no addresses named" }
+    for t in terms {
+        let ws = fields(t)
+        if len(ws) == 0 { return "an empty term" }
+        for w in &ws {
+            let tag = if w[0] == byte('!') { w[1..len(w)].toStr() } else { w.clone() }
+            if tag == "any" || tag == "unclassified" {
+                if len(ws) > 1 { return "\"" + tag + "\" must stand alone" }
+                if w[0] == byte('!') { return "\"!" + tag + "\" is not a term" }
+            } else if !collections.contains(&db.tags, &tag) { return "unknown tag: " + tag }
+        }
+    }
+    return ""
+}
+
+// A tag that the list does not have, or no longer, makes its term hold for no address,
+// after a "!" too: nothing must open because a list was replaced.
+fn termHolds(db: &ZoneDb, term: &str, mask: int): bool {
+    let ws = fields(term)
+    for w in &ws {
+        if w == "any" { return len(ws) == 1 }
+        if w == "unclassified" { return len(ws) == 1 && mask == 0 }
+        let no = w[0] == byte('!')
+        let tag = if no { w[1..len(w)].toStr() } else { w.clone() }
+        var k = -1
+        for i in 0..len(db.tags) { if db.tags[i] == tag { k = i; break } }
+        if k < 0 || ((mask >> k) & 1 == 1) == no { return false }
+    }
+    return len(ws) > 0
+}
+
+fn anyHolds(db: &ZoneDb, terms: &[]str, mask: int): bool {
+    for t in terms { if termHolds(db, t, mask) { return true } }
+    return false
+}
+
+// Do the terms hold for this IPv4 address?
+pub fn holdFor4(db: &ZoneDb, terms: &[]str, ip: int): bool {
+    var lo = 0
+    var hi = len(db.start4)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if db.start4[mid] <= ip { lo = mid + 1 } else { hi = mid }
+    }
+    return anyHolds(db, terms, if lo == 0 { 0 } else { db.masks[db.class4[lo - 1] - FIRST_CLASS] })
+}
+
+// ---- rules
+
+// "" or what is wrong. Fills in the port range.
+pub fn parsePorts(r: &conf.EgressRule, lo: mut &int, hi: mut &int): str {
+    let p = conf.optStr(&r.ports)
+    if len(p) == 0 { lo = 0; hi = 65535; return "" }
+    let dash = strings.indexOf(&p, "-", 0)
+    lo = strings.parseIntOpt(&strings.trim(&(if dash > 0 { p[0..dash].toStr() } else { p.clone() }))).unwrapOr(-1)
+    hi = if dash > 0 { strings.parseIntOpt(&strings.trim(&p[(dash + 1)..len(p)])).unwrapOr(-1) } else { lo }
+    return if lo < 1 || hi > 65535 || hi < lo { "not a port or a range of ports: " + p } else { "" }
+}
+
+fn protoNo(r: &conf.EgressRule): int {
+    let p = conf.optStr(&r.proto)
+    return if p == "" || p == "tcp" { 6 } else if p == "udp" { 17 } else if p == "icmp" { 1 } else { -1 }
+}
+
+pub fn rulesError(db: &ZoneDb, nr: &conf.NetRules): str {
+    match &nr.egress {
+        Some(rs) {
+            if len(rs) > MAX_RULES { return "more than " + MAX_RULES.toStr() + " egress rules" }
+            for r in rs {
+                var lo = 0
+                var hi = 0
+                if protoNo(r) < 0 { return "egress proto must be tcp, udp or icmp" }
+                if protoNo(r) == 1 && len(conf.optStr(&r.ports)) > 0 { return "icmp has no ports" }
+                let pe = parsePorts(r, mut &lo, mut &hi)
+                if len(pe) > 0 { return pe }
+                let te = termsError(db, &r.to)
+                if len(te) > 0 { return "egress: " + te }
+            }
+        }
+        None {}
+    }
+    match &nr.ingressFrom {
+        Some(ts) { let te = termsError(db, ts); return if len(te) > 0 { "ingress_from: " + te } else { "" } }
+        None { return "" }
+    }
+}
+
+// ---- the table
+
+type Head = record {
+    buf: []byte
+    sets: int
+    known: FastMap[str, int]    // terms -> set
+}
+
+fn setFor(h: mut &Head, db: &ZoneDb, terms: &[]str): Result[int, str] {
+    var key = ""
+    for t in terms { key += t + "\n" }
+    let have = h.known.getOr(&key, -1)
+    if have >= 0 { return Ok(have) }
+    if h.sets >= MAX_SETS - 1 { return Err("too many different sets of addresses in the rules") }
+    let n = h.sets
+    h.sets += 1
+    for c in 0..len(db.masks) {
+        if anyHolds(db, terms, db.masks[c]) {
+            let at = OFF_SETS + n * SET_BYTES + c / 8
+            h.buf[at] = h.buf[at] | byte(1 << (c % 8))
+        }
+    }
+    h.known.put(key, n)
+    return Ok(n)
+}
+
+fn makeHead(db: &ZoneDb, rules: &[]conf.NetRules, nodeIps: &[]str, httpIngress: int): Result[[]byte, str] {
+    var h = Head{buf: array(HEAD_BYTES, byte(0)), sets: 0, known: newFastMap()}
+    if len(nodeIps) > MAX_NODES { return Err("too many nodes") }
+    binary.setU32LE(mut &h.buf, 0, len(nodeIps))
+    for i in 0..len(nodeIps) { binary.setU32LE(mut &h.buf, 64 + i * 4, int(conf.parseIpv4U32(&nodeIps[i]))) }
+    binary.setU16LE(mut &h.buf, OFF_PORTS + httpIngress * 2, PORT_ANYONE) // it checks by itself
+    for nr in rules {
+        if nr.ingressPort > 0 && nr.ingressPort < 65536 {
+            let v = match &nr.ingressFrom { Some(ts) { try setFor(mut &h, db, ts) + 1 } None { PORT_ANYONE } }
+            binary.setU16LE(mut &h.buf, OFF_PORTS + nr.ingressPort * 2, v)
+        }
+        match &nr.egress {
+            Some(rs) {
+                if nr.slot < 1 || nr.slot >= FIRST_CLASS { return Err("a service with egress rules has no number") }
+                let base = OFF_RULES + nr.slot * MAX_RULES * 8
+                if len(rs) == 0 { h.buf[base] = byte(NONE_MATCH) }
+                for i in 0..len(rs) {
+                    var lo = 0
+                    var hi = 0
+                    if i >= MAX_RULES || protoNo(&rs[i]) < 0 || len(parsePorts(&rs[i], mut &lo, mut &hi)) > 0 { return Err("unreadable egress rule") }
+                    h.buf[base + i * 8] = byte(protoNo(&rs[i]))
+                    binary.setU16LE(mut &h.buf, base + i * 8 + 2, lo)
+                    binary.setU16LE(mut &h.buf, base + i * 8 + 4, hi)
+                    binary.setU16LE(mut &h.buf, base + i * 8 + 6, try setFor(mut &h, db, &rs[i].to))
+                }
+            }
+            None {}
+        }
+    }
+    return Ok(h.buf)
+}
+
+fn call(op: int, buf: &[]byte, count: int): Result[Unit, str] {
+    var m = ffi.alloc(if len(buf) > 0 { len(buf) } else { 1 })
+    for i in 0..len(buf) { m.set(i, buf[i]) }
+    for _try in 0..2000 {
+        let rc = conf.sysCall(conf.SYS_LEXELL_SET_VIP_TABLE, conf.memAddr(&m), count, 0, op << 8, 0)
+        if rc == 0 { return Ok(Unit{}) }
+        if rc != -11 { return Err("the kernel refused the table: step " + op.toStr() + ", error " + (-rc).toStr()) }
+        let _ = task.sleep(1)
+    }
+    return Err("the kernel is busy")
+}
+
+// Puts the table in place on this node. When it returns, all cores use it.
+pub fn publish(db: &ZoneDb, rules: &[]conf.NetRules, nodeIps: &[]str, httpIngress: int): Result[Unit, str] {
+    let head = try makeHead(db, rules, nodeIps, httpIngress)
+    breathe()
+    try call(1, &head, 0)
+    var at = 0
+    while at < len(db.start4) {
+        let n = if len(db.start4) - at > CHUNK4 { CHUNK4 } else { len(db.start4) - at }
+        var b = array(n * 8, byte(0))
+        for i in 0..n {
+            binary.setU32LE(mut &b, i * 8, db.start4[at + i])
+            binary.setU16LE(mut &b, i * 8 + 4, db.class4[at + i])
+        }
+        try call(2, &b, n)
+        at += n
+        breathe()
+    }
+    at = 0
+    while at < len(db.start6) {
+        let n = if len(db.start6) - at > CHUNK6 { CHUNK6 } else { len(db.start6) - at }
+        var b = array(n * 16, byte(0))
+        for i in 0..n {
+            binary.setU64LE(mut &b, i * 16, db.start6[at + i] | (1 << 61))
+            binary.setU16LE(mut &b, i * 16 + 8, db.class6[at + i])
+        }
+        try call(3, &b, n)
+        at += n
+        breathe()
+    }
+    let none: []byte = []
+    return call(4, &none, 0)
+}

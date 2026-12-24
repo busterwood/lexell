@@ -1,6 +1,7 @@
 // kernel/net.lxl -- Lock-free per-core Ethernet / ARP / IPv4 / ICMP / TCP stack
 import "arch"
 import "./pmm"
+import "./extzone"
 import "./ring"
 import "./virtio_net"
 import "./acpi"
@@ -788,6 +789,7 @@ pub type CoreNet = value record {
     pub sockCap: u16
     pub sockMaxCap: u16
     pub vipTablePhys: u64
+    pub extPhys: u64          // extzone.lxl; 0 until lexplex has published one
     pub sockLwPhys: u64
     pub slaBoostMask: [4]u64
     pub extraSockDirPhys: u64
@@ -1210,6 +1212,7 @@ pub fn (net: mut &CoreNet) initOnBsp(
     net.gatewayMac        = [0; 6]
     net.vipCount          = 0
     net.vipTablePhys      = 0
+    net.extPhys           = 0
     net.sockLwPhys        = 0
     net.hhdmBase          = hhdmBase
     net.slaBoostMask      = [0; 4]
@@ -1861,8 +1864,53 @@ pub fn (net: &CoreNet) isSockStale(pm: arch.PhysMapper, sIdx: int): bool {
 
 pub fn (net: mut &CoreNet) freeVipAndLwTables(pool: mut &pmm.FramePool, pm: arch.PhysMapper) {
     if net.vipTablePhys != 0 { pool.freeOrder(pm, net.vipTablePhys, VIP_TABLE_ORDER); net.vipTablePhys = 0 }
+    extzone.free(pool, pm, net.extPhys)
+    net.extPhys = 0
     net.reclaimSockLw(pool, pm)
     net.vipCount = 0
+}
+
+// Is this a destination outside the cluster, or on one of its nodes, that a service may
+// send to? `team` is 0 for a service of the operator.
+fn (net: &CoreNet) egressClassAllows(pm: arch.PhysMapper, slot: u16, team: u16, proto: byte, port: u16, class: u16, thisNode: bool): bool {
+    let ruled = extzone.hasRules(pm, net.extPhys, slot)
+    if thisNode || class == extzone.CLASS_INSIDE {
+        // A node's ingress ports lead to services past their own policy.
+        if team != 0 && extzone.ingressOf(pm, net.extPhys, port) != extzone.IN_CLOSED { return false }
+        return !ruled || (thisNode && port == 53)
+    }
+    return !ruled || extzone.ruleAllows(pm, net.extPhys, slot, proto, port, class)
+}
+
+pub fn (net: &CoreNet) egressAllows4(pm: arch.PhysMapper, slot: u16, team: u16, proto: byte, ip: u32, port: u16): bool {
+    if net.extPhys == 0 || (ip >> 24) == 127 { return true }
+    return net.egressClassAllows(pm, slot, team, proto, port, extzone.classOf4(pm, net.extPhys, ip), ip == net.guestIp)
+}
+
+pub fn (net: &CoreNet) egressAllows6(pm: arch.PhysMapper, slot: u16, team: u16, proto: byte, ip6: Ipv6Addr, port: u16): bool {
+    if net.extPhys == 0 || ip6.isLoopback() { return true }
+    return net.egressClassAllows(pm, slot, team, proto, port, extzone.classOf6(pm, net.extPhys, ipv6Top(ip6)), net.isLocalIpv6(ip6))
+}
+
+fn ipv6Top(a: Ipv6Addr): u64 {
+    var v: u64 = 0
+    for i in 0..8 { v = (v << 8) | u64(a.b[i]) }
+    return v
+}
+
+// May this sender open a plain TCP connection to a listener here? From outside the
+// cluster only an ingress port is open, or a socket of the node itself.
+fn (net: &CoreNet) ingressAllows(pm: arch.PhysMapper, class: u16, dstPort: u16, l: &SockLw): bool {
+    if class == extzone.CLASS_INSIDE { return true }
+    if extzone.ingressOf(pm, net.extPhys, dstPort) == extzone.IN_CLOSED { return l.netNs == 0 && l.ownerSvcSlot == 0 }
+    return extzone.ingressAllows(pm, net.extPhys, dstPort, class)
+}
+
+// A service with rules hears only from where it may send to.
+fn (net: &CoreNet) udpFromAllowed(pm: arch.PhysMapper, sIdx: int, class: u16, srcPort: u16): bool {
+    let slot = net.getSockLw(pm, sIdx).ownerSvcSlot
+    if class == extzone.CLASS_INSIDE || !extzone.hasRules(pm, net.extPhys, slot) { return true }
+    return extzone.ruleAllows(pm, net.extPhys, slot, byte(IP_PROTO_UDP), srcPort, class)
 }
 
 // May a caller with this service slot reach the route that owns the row?
@@ -5856,6 +5904,8 @@ fn (net: mut &CoreNet) handleTcpSyn(
             }
             if lwQos == 1 { net.markSlaBoost(lLw.ownerTcb) }
         } else if lLw.lwEnabled != 0 { return }
+        else if net.extPhys != 0 && srcIp != net.guestIp &&
+                !net.ingressAllows(pm, extzone.classOf4(pm, net.extPhys, srcIp), dstPort, &lLw) { return }
 
         let opts = if !fromLw { parseTcpOptions(frame, tcpOff, dataOff) } else { emptyParsedTcpOpts() }
         if !fromLw {
@@ -6465,6 +6515,7 @@ fn (net: mut &CoreNet) handleUdp(pool: mut &pmm.FramePool, pm: arch.PhysMapper, 
     if dstIdx < 0 {
         return
     }
+    if net.extPhys != 0 && !net.udpFromAllowed(pm, dstIdx, extzone.classOf4(pm, net.extPhys, srcIp), srcPort) { return }
     let copyLen = if payloadLen > SOCK_BUF_SIZE { SOCK_BUF_SIZE } else { payloadLen }
     let rxP     = net.ensureRxBuf(pool, pm, dstIdx)
     if rxP == 0 { return }
@@ -6730,6 +6781,10 @@ fn (net: mut &CoreNet) handleTcpSyn6(
         net.sendReset(pm, frame, tcpOff)
         return
     }
+    if net.extPhys != 0 {
+        let lLw = net.getSockLw(pm, listenIdx)
+        if !net.ingressAllows(pm, extzone.classOf6(pm, net.extPhys, ipv6Top(srcIp6)), dstPort, &lLw) { return }
+    }
     let opts = parseTcpOptions(frame, tcpOff, dataOff)
     let thresh = if net.synCookieThreshold != 0 { int(net.synCookieThreshold) } else { int(SYN_COOKIE_THRESHOLD) }
     if net.synCookiesForce || net.countHalfOpenForListener(listenIdx) >= thresh {
@@ -6930,6 +6985,7 @@ fn (net: mut &CoreNet) handleUdp6(
 
     let dstIdx = net.matchUdpV6(dstIp6, dstPort, -1)
     if dstIdx < 0 { return }
+    if net.extPhys != 0 && !net.udpFromAllowed(pm, dstIdx, extzone.classOf6(pm, net.extPhys, ipv6Top(srcIp6)), srcPort) { return }
     let copyLen = if payloadLen > SOCK_BUF_SIZE { SOCK_BUF_SIZE } else { payloadLen }
     let rxP     = net.ensureRxBuf(pool, pm, dstIdx)
     if rxP == 0 { return }
@@ -8131,6 +8187,7 @@ pub fn (net: mut &CoreNet) rawSendTo4(
         let roP = net.sockPtrRo(sockIdx)
         if roP[0].state == SOCK_FREE || roP[0].sockKind != SOCK_KIND_RAW { return -95 }
         if (roP[0].sockFlags & SOCK_F_IPV6) != 0 || roP[0].remotePort != u16(IP_PROTO_ICMP) { return -97 }
+        if !net.egressAllows4(pm, net.getSockLw(pm, sockIdx).ownerSvcSlot, u16(0), byte(IP_PROTO_ICMP), dstIp, u16(0)) { return -13 }
         isDgram = (roP[0].reusePort == 2)
         echoId  = roP[0].localPort
     }
@@ -8230,6 +8287,7 @@ pub fn (net: mut &CoreNet) rawSendTo6(
         let roP = net.sockPtrRo(sockIdx)
         if roP[0].state == SOCK_FREE || roP[0].sockKind != SOCK_KIND_RAW { return -95 }
         if (roP[0].sockFlags & SOCK_F_IPV6) == 0 || roP[0].remotePort != u16(IP_PROTO_ICMPV6) { return -97 }
+        if !net.egressAllows6(pm, net.getSockLw(pm, sockIdx).ownerSvcSlot, u16(0), byte(IP_PROTO_ICMP), dstIp6, u16(0)) { return -13 }
         isDgram = (roP[0].reusePort == 2)
         echoId  = roP[0].localPort
     }

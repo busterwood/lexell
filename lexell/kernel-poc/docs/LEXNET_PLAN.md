@@ -285,6 +285,35 @@ a flag to close established connections that it no longer allows.
 normal compiler. The simulator checks both directions, overlaps, a table swap
 under traffic, and random tables against a plain linear search.
 
+**As built.** Differences from the design above are noted here.
+
+- The operator's list is a text file, one range and its tags on a line
+  (`203.0.113.0/24 uk residential`). `lexctl admin zones apply <list>` puts it in
+  LexCAS and its hash in Raft; `lexctl admin zones` shows the one in use. At most 62
+  tags. IPv6 ranges are `/3` to `/64` within `2000::/3`; other IPv6 addresses are
+  unclassified. The addresses of the cluster's nodes are always "inside".
+- `lex.yaml`: `egress:` is a list of `{to, proto, ports}`, `ingress_from:` a list of
+  terms. A term is tags that must all apply, `!tag` for one that must not, `any`, or
+  `unclassified`. An empty `egress:` list keeps the service inside the cluster. A
+  term with a tag that a later list lacks matches nothing.
+- Rules live in Raft under `net/<service>`. Each node builds its own table and
+  numbers its own classes. A node does not start a service before its rules are in
+  its kernel, and the deploy fails if that takes over 5 s.
+- `kernel/extzone.lxl` holds the table: 1 MiB, plus 64 KiB per 8,192 IPv4 ranges.
+  `lexplex` writes it in steps. With 401,408 ranges the longest step holds core 0
+  for 0.14 ms. A service's `sendto` costs the same with and without a table.
+- From outside, only ingress ports and the node's own sockets answer. A service's
+  own port does not, which was open before.
+- The HTTP ingress serves all services on one port, so it checks `ingress_from`
+  itself and answers 403.
+
+Not built:
+
+- Closing established connections when a rule changes. They go on.
+- Ingress for UDP. A service without egress rules still gets datagrams sent to its
+  port from outside; one with rules gets them only from where it may send to.
+- Ports 9440-9442 and 30000-39999 stay closed to services at external addresses too.
+
 ## 5. Slices
 
 Each slice is a commit that passes the listed gates.
@@ -306,7 +335,7 @@ Each slice is a commit that passes the listed gates.
 | S6 (done) Same-node generation check, replica choice: D9 | `net.lxl`, `netpol.lxl`, `syscall_net.lxl`, `syscall.lxl`, `proc.lxl`, `user/lexplex{,_api,_conf,_runtime}.lxl` | Three replicas each get a share; stale generation refused locally |
 | S7 (done) Developer cluster and ingress (4.6) | `scripts/lexplex-dev` (new), switch moved out of `test_lexplex_3node.py` | One command starts 3 nodes without root; host `curl` reaches a VIP (`psql` after S8); killing a node leaves new connections working |
 | S8 (done) L4 ingress | `user/lexplex_ingress.lxl`, `user/lexplex_api.lxl`, `cmd/lexctl.lxl` | An external TCP client reaches an exposed VIP; an unexposed port is closed |
-| S9 External classes: compiler, lookup, both directions (4.7) | `user/lexnet_zones.lxl` (new), `netpol.lxl`, `syscall_net.lxl`, `net.lxl`, `cmd/lexctl.lxl` | Simulator cases of 4.7; 200,000 ranges loaded; connect cost before and after |
+| S9 (done) External classes: compiler, lookup, both directions (4.7) | `kernel/extzone.lxl`, `user/lexnet_zones.lxl`, `user/lexplex_zones.lxl` (new), `netpol.lxl`, `vippub.lxl`, `syscall_net.lxl`, `net.lxl`, `cmd/lexctl.lxl` | Simulator cases of 4.7; 200,000 ranges loaded; connect cost before and after |
 
 S1 is on `main`. Everything later stays on the branch (section 7).
 Regression set: `verify_abi.py`, `test_socket_migration.py`,

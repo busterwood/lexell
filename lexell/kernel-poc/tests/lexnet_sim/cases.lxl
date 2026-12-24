@@ -4,9 +4,10 @@ import "arch"
 import "../../kernel/pmm"
 import "../../kernel/net"
 import "../../kernel/netpol"
+import "../../kernel/extzone"
 import "./world"
 
-pub const CASES: int = 45
+pub const CASES: int = 47
 
 const ECONNRESET: int   = 104
 const ETIMEDOUT: int    = 110
@@ -1728,6 +1729,167 @@ fn replicaChoice(w: mut &world.World) {
     teardown(w)
 }
 
+// ---- external addresses
+
+// The address table against a plain search: a random table, and one of 200,000 ranges.
+fn zoneLookup(w: mut &world.World) {
+    w.start()
+    let pm = world.pmOf(w, 0)
+    let starts = arch.virtSliceMut[u32](world.scratch(w) + 0x2_0000, 512)
+    let classes = arch.virtSliceMut[u16](world.scratch(w) + 0x3_0000, 512)
+    let root = w.newZones(0, 1)
+    var at: u32 = 0
+    for i in 0..512 {
+        // Small gaps, large ones, and several ranges in one 16-bit bucket.
+        let step = if w.below(3) == 0 { w.below(0x100_0000) + 1 } else { w.below(700) + 1 }
+        at = if at > 0xffff_ffff - step { 0xffff_ffff } else { at + step }
+        starts[i] = at
+        classes[i] = u16(1024 + w.below(1023))
+        if at == 0xffff_ffff { w.fail("the random table ran out of addresses"); return }
+    }
+    if !w.addZones4(0, root, starts, classes, 512) { w.fail("a good table was refused"); return }
+    extzone.finish(pm, root)
+    for i in 0..3000 {
+        let pickAt = starts[int(w.below(512))]
+        let ip = match i % 4 { 0 { pickAt } 1 { pickAt - 1 } 2 { pickAt + 1 } else { w.below(0xffff_ffff) } }
+        var want = extzone.CLASS_UNKNOWN
+        for j in 0..512 { if starts[j] <= ip { want = classes[j] } }
+        if ip == world.nodeIp(0) { want = extzone.CLASS_INSIDE }
+        if extzone.classOf4(pm, root, ip) != want { w.fail("lookup differs from a plain search"); return }
+    }
+    // A table that does not ascend, or names a class of the inside, is refused.
+    let bad = w.newZones(0, 1)
+    starts[7] = starts[6]
+    if w.addZones4(0, bad, starts, classes, 512) { w.fail("equal starts were accepted") }
+    let bad2 = w.newZones(0, 1)
+    classes[0] = u16(1023)
+    if w.addZones4(0, bad2, starts, classes, 1) { w.fail("a service's number was accepted as a class") }
+
+    let big = w.newZones(0, 1)
+    var n = 0
+    while n < 200_000 {
+        let bs = arch.virtSliceMut[u32](world.scratch(w), extzone.CHUNK4)
+        let bc = arch.virtSliceMut[u16](world.scratch(w) + 0x1_0000, extzone.CHUNK4)
+        let m = if 200_000 - n > extzone.CHUNK4 { extzone.CHUNK4 } else { 200_000 - n }
+        for i in 0..m {
+            bs[i] = u32(n + i) * 21_000 + 5
+            bc[i] = u16(1024 + (n + i) % 1023)
+        }
+        if !w.addZones4(0, big, bs, bc, m) { w.fail("a chunk of the large table was refused"); return }
+        n += m
+    }
+    extzone.finish(pm, big)
+    for _i in 0..5000 {
+        let r = int(w.below(200_000))
+        let c = u16(1024 + r % 1023)
+        let first = u32(r) * 21_000 + 5
+        if first == world.nodeIp(0) { continue }
+        if extzone.classOf4(pm, big, first) != c || extzone.classOf4(pm, big, first + w.below(21_000)) != c {
+            w.fail("lookup in 200,000 ranges"); return
+        }
+    }
+    if extzone.classOf4(pm, big, 4) != extzone.CLASS_UNKNOWN { w.fail("an address before the first range") }
+    w.useZones(0, root); w.useZones(0, bad); w.useZones(0, bad2); w.useZones(0, big)
+    w.useZones(0, 0)
+    teardown(w)
+}
+
+fn zoneTable(w: mut &world.World, clientClass: u16): u64 {
+    // Nodes 0 and 1 are the cluster; node 2 is a machine outside, of the given class.
+    let pm = world.pmOf(w, 0)
+    let root = w.newZones(0, 2)
+    var starts: [2]u32 = [0; 2]
+    var classes: [2]u16 = [0; 2]
+    starts[0] = world.nodeIp(2); starts[1] = world.nodeIp(2) + 1
+    classes[0] = clientClass; classes[1] = extzone.CLASS_UNKNOWN
+    if !w.addZones4(0, root, &starts, &classes, 2) { w.fail("zone table") }
+    // Port 8080 is an ingress port for class 1030, port 8081 one for anyone.
+    let ports = pm.sliceMut[u16](root + extzone.OFF_PORTS, 65536)
+    ports[8080] = u16(1)
+    ports[8081] = extzone.IN_ANYONE
+    pm.sliceMut[byte](root + extzone.OFF_SETS, extzone.SET_BYTES)[0] = byte(1) << 6
+    // Service slot 5 may reach class 1030 on TCP port 7000; slot 6 nothing.
+    let rules = pm.sliceMut[u16](root + extzone.OFF_RULES, 8 * 64)
+    rules[5 * 64] = u16(6); rules[5 * 64 + 1] = u16(7000); rules[5 * 64 + 2] = u16(7000); rules[5 * 64 + 3] = u16(0)
+    rules[6 * 64] = u16(extzone.RULE_NONE_MATCH)
+    return root
+}
+
+fn opens(w: mut &world.World, from: int, port: u16, listener: int): bool {
+    let s = w.connect(from, system(), world.nodeIp(0), port)
+    if s < 0 { w.fail("connect to node 0"); return false }
+    var up = false
+    for _t in 0..60 {
+        w.step()
+        if world.sockState(w, from, s) == net.SOCK_ESTABLISHED { up = true; break }
+        if world.sockState(w, from, s) == net.SOCK_FREE { w.fail("a refused client must hear nothing"); return false }
+    }
+    for _t in 0..10 { w.step() }
+    let got = w.accept(0, listener)
+    if (got >= 0) != up { w.fail("accepted, but not connected, or the reverse") }
+    if got >= 0 { w.close(0, got) }
+    w.close(from, s)
+    for _t in 0..60 { w.step() }
+    return up
+}
+
+fn zoneRules(w: mut &world.World) {
+    w.start()
+    everyLink(w, faults(0, 0, 0, 1, 0, 0))
+    let l0 = w.listen(0, u16(8080))
+    let l1 = w.listen(0, u16(8081))
+    let lNode = w.listen(0, u16(8082))
+    let lTenant = w.listen(0, u16(18080))
+    let n0 = arch.virtSliceMut[net.CoreNet](world.nodeBase(w, 0), 1)
+    let pool0 = arch.virtSliceMut[pmm.FramePool](world.poolVa(w, 0), 1)
+    if !n0[0].setSockNsAndSlot(mut &pool0[0], world.pmOf(w, 0), lTenant, u32(2001), u16(5)) { w.fail("tenant listener") }
+
+    // Outside, allowed: the ingress ports, and not a service's own port.
+    let good = zoneTable(w, u16(1030))
+    w.useZones(0, good)
+    if !opens(w, 2, u16(8080), l0) { w.fail("an allowed class was refused") }
+    if !opens(w, 2, u16(8081), l1) { w.fail("a port for anyone was refused") }
+    if !opens(w, 2, u16(8082), lNode) { w.fail("a port of the node itself was refused") }
+    if opens(w, 2, u16(18080), lTenant) { w.fail("a service's own port is open to the outside") }
+    if !opens(w, 1, u16(18080), lTenant) || !opens(w, 1, u16(8080), l0) { w.fail("another node was refused") }
+
+    let svc5 = netpol.NetIdent{ teamId: 2, tenant: true, svcSlot: 5 }
+    let svc6 = netpol.NetIdent{ teamId: 2, tenant: true, svcSlot: 6 }
+    let svc7 = netpol.NetIdent{ teamId: 2, tenant: true, svcSlot: 7 }
+    let lOut = w.listen(2, u16(7000))
+    let ok5 = w.connect(0, svc5, world.nodeIp(2), u16(7000))
+    if ok5 < 0 { w.fail("an allowed destination was refused") }
+    if w.connect(0, svc5, world.nodeIp(2), u16(7001)) != -EACCES { w.fail("another port") }
+    if w.connect(0, svc5, 0x0808_0808, u16(7000)) != -EACCES { w.fail("another class") }
+    if w.connect(0, svc5, world.nodeIp(1), u16(7000)) != -EACCES { w.fail("a node of the cluster is not outside") }
+    if w.connect(0, svc6, world.nodeIp(2), u16(7000)) != -EACCES { w.fail("a service that may reach nothing") }
+    let ok7 = w.connect(0, svc7, world.nodeIp(2), u16(7000))
+    if ok7 < 0 { w.fail("a service without rules keeps open access") }
+    if w.connect(0, svc7, world.nodeIp(1), u16(8081)) != -EACCES { w.fail("an ingress port is not a way round a service's policy") }
+    for _t in 0..60 { w.step() }
+
+    // A new table while a connection is open: that one goes on, new ones are refused.
+    let kept = w.connect(2, system(), world.nodeIp(0), u16(8080))
+    for _t in 0..60 { w.step() }
+    let acc = w.accept(0, l0)
+    if acc < 0 { w.fail("no connection to keep") }
+    let worse = zoneTable(w, u16(1031))
+    w.useZones(0, worse)
+    if opens(w, 2, u16(8080), l0) { w.fail("a class that is no longer allowed") }
+    let msg: [5]byte = [byte(1); 5]
+    var back: [5]byte = [0; 5]
+    let _ = w.write(2, kept, &msg)
+    for _t in 0..60 { w.step() }
+    if w.read(0, acc, mut &back) != 5 { w.fail("the open connection was cut") }
+
+    w.useZones(0, 0)
+    w.close(2, kept); w.close(0, acc)
+    w.close(0, ok5); w.close(0, ok7)
+    w.close(0, l0); w.close(0, l1); w.close(0, lNode); w.close(0, lTenant)
+    w.close(2, lOut)
+    teardown(w)
+}
+
 // Rolling upgrade: an older node sends no slot. It is let in until the cluster requires
 // one; the system (slot 0) of an upgraded node is let in either way, and a tenant that
 // has no slot is not.
@@ -1849,7 +2011,9 @@ pub fn name(i: int): &str {
         41 { "private-localhost" }
         42 { "allow-from-same-team" }
         43 { "rolling-upgrade-src-slot" }
-        else { "replica-choice" }
+        44 { "replica-choice" }
+        45 { "zone-lookup" }
+        else { "zone-rules" }
     }
 }
 
@@ -1904,7 +2068,9 @@ pub fn run(w: mut &world.World, i: int): u64 {
         41 { privateLocalhost(w) }
         42 { allowFromSameTeam(w) }
         43 { rollingUpgradeSrcSlot(w) }
-        else { replicaChoice(w) }
+        44 { replicaChoice(w) }
+        45 { zoneLookup(w) }
+        else { zoneRules(w) }
     }
     return world.ST_OK
 }

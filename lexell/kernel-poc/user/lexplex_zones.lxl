@@ -1,0 +1,122 @@
+// lexplex_zones.lxl -- keeps this node's table of external addresses (lexnet_zones.lxl) in
+// step with Raft: the operator's list, by its hash in LexCAS, and each service's rules.
+
+import "io"
+import "json"
+import "task"
+import "./lexcas" as cas
+import "./lexnet_zones" as zones
+import "./lexplex_conf" as conf
+import "./lexplex_runtime" as rt
+
+pub const META_KEY: str = "lexnet_zones"
+
+pub type ZonesArg = record {
+    pub cfg: conf.LexPlexConf
+    pub clusterPeers: task.Shared[rt.ClusterPeers]
+    pub stopFlag: task.Shared[conf.StopBox]
+    pub rt: task.Shared[rt.RuntimeState]
+}
+
+pub fn nodeIpsOf(cp: &task.Shared[rt.ClusterPeers]): []str {
+    var ips: []str = []
+    for p in &rt.snapshotClusterPeers(cp) { append(mut &ips, p.ip.clone()) }
+    return ips
+}
+
+// Reads a list from LexCAS, here or on another node.
+pub fn fetch(hash: &str, peerIps: &[]str, httpPort: int): Result[zones.ZoneDb, str] {
+    var addrs: []str = []
+    for ip in peerIps { append(mut &addrs, ip + ":" + httpPort.toStr()) }
+    let m = try cas.materializeExec("/mnt/var/lexcas", hash, &addrs)
+    let text = try io.read(&m.binPath).mapErr(fn(e: io.IoError): str { return e.toStr() })
+    return zones.parse(&text, hash)
+}
+
+// Publishes the table when something in it changes. A failure leaves the last one in
+// place, and is tried again.
+pub fn zonesTask(arg: ZonesArg): int {
+    let ZonesArg{cfg: cfg, clusterPeers: cp, stopFlag: stopFlag, rt: rtSt} = move(arg)
+    var db = zones.emptyDb()
+    var doneVersion = -1
+    var doneIps = ""
+    var said = ""
+    while !conf.isStopping(&stopFlag) {
+        let _sl = task.sleep(50)
+        var version = 0
+        var want = ""
+        var rows: []conf.NetRules = []
+        var names: FastMap[str, str] = newFastMap()
+        var ips: []str = []
+        var ipKey = ""
+        for p in &rt.snapshotClusterPeers(&cp) { append(mut &ips, p.ip.clone()); ipKey += p.ip + "," }
+        var err = ""
+        rtSt.with(fn(r: mut &rt.RuntimeState) {
+            version = r.netVersion
+            if version == doneVersion && ipKey == doneIps { return }
+            want = r.zonesHash.clone()
+            for k in &r.netRules.keys() {
+                let js = r.netRules.getOr(k, "")
+                names.put(k.clone(), js.clone())
+                match json.decode[conf.NetRules](&js) {
+                    Ok(nr) { append(mut &rows, nr) }
+                    Err(e) { err = "rules of " + k + ": " + e.toStr() }
+                }
+            }
+        })
+        if version == doneVersion && ipKey == doneIps { continue }
+        if len(err) == 0 && want != db.hash {
+            if len(want) == 0 { db = zones.emptyDb() }
+            else { match fetch(&want, &ips, cfg.httpPort) { Ok(d) { db = d } Err(e) { err = "address list: " + e } } }
+        }
+        if len(err) == 0 {
+            match zones.publish(&db, &rows, &ips, cfg.httpPort + 1) { Ok(_) {} Err(e) { err = e } }
+        }
+        if len(err) > 0 {
+            if err != said { eprintln("[lexplex node " + cfg.nodeId.toStr() + "] external addresses: " + err) }
+            said = err
+            let _s2 = task.sleep(500)
+            continue
+        }
+        said = ""
+        doneVersion = version
+        doneIps = ipKey
+        rtSt.with(fn(r: mut &rt.RuntimeState) {
+            r.zones = db.clone()
+            r.netApplied = names.clone()
+            r.openPorts = []
+            r.ingressTerms = newFastMap()
+            for nr in &rows {
+                if nr.ingressPort > 0 { append(mut &r.openPorts, nr.ingressPort) }
+                match &nr.ingressFrom { Some(ts) { r.ingressTerms.put(nr.serviceId, ts.clone()) } None {} }
+            }
+        })
+    }
+    return 0
+}
+
+// A service must not run before its own rules do. False if they do not come.
+pub fn waitFor(rtSt: &task.Shared[rt.RuntimeState], name: &str, rules: &str): bool {
+    for _try in 0..500 {
+        var there = false
+        rtSt.with(fn(r: mut &rt.RuntimeState) { there = r.netApplied.getOr(name, "") == rules })
+        if there { return true }
+        let _ = task.sleep(10)
+    }
+    return false
+}
+
+// May this client use the service through the HTTP ingress? The kernel cannot tell: all
+// services share that port.
+pub fn mayEnter(r: &rt.RuntimeState, serviceId: int, peerAddr: &str, nodeIps: &[]str): bool {
+    match r.ingressTerms.get(&serviceId) {
+        Some(terms) {
+            var end = len(peerAddr)
+            for i in 0..len(peerAddr) { if peerAddr[i] == byte(':') { end = i } }
+            let ip = peerAddr[0..end].toStr()
+            for n in nodeIps { if n == ip { return true } }
+            return conf.parseIpv4(&ip).isSome() && zones.holdFor4(&r.zones, terms, int(conf.parseIpv4U32(&ip)))
+        }
+        None { return true }
+    }
+}
