@@ -461,6 +461,7 @@ pub type Vm = record {
     pub symHasInstance: u32
     pub hasSymbolHasInstance: bool
     pub symToJSON: u32
+    pub jsonOut: js_json.JsonOut
     pub inConstruct: bool
     pub curNewTarget: js_val.JsVal
     pub pendingNewTarget: js_val.JsVal
@@ -874,6 +875,7 @@ pub fn newVm(): Vm {
         symHasInstance: symHasInstance,
         hasSymbolHasInstance: false,
         symToJSON: symToJSON,
+        jsonOut: js_json.JsonOut{buf: [], pos: 0},
         inConstruct: false,
         curNewTarget: js_val.JS_UNDEF,
         pendingNewTarget: js_val.JS_UNDEF,
@@ -11309,6 +11311,237 @@ fn (vm: mut &Vm) jsonStringifyRec(
     return Some(out + "}")
 }
 
+// Fast O(N) single-buffer JSON.stringify using zero-call pre-grown `vm.jsonOut` and fixed-stack `seen`.
+// Returns: 1 = emitted ASCII/Latin-1, 2 = emitted UTF-8, 0 = omitted (undef/symbol/fn), -1 = bail to `jsonStringifyRec`!
+fn (vm: mut &Vm) jsonStringifyFastBuf(v: js_val.JsVal, seen: mut &[512]u32, schemaClean: mut &[]byte, depth: int): int {
+    if v == js_val.JS_UNDEF || js_val.isSymbol(v) { return 0 }
+    if js_val.isInt(v) {
+        vm.jsonOut.putInt(int(js_val.asInt(v)))
+        return 1
+    }
+    if js_val.isInlineStr(v) {
+        let ln = js_val.inlineStrLen(v)
+        if vm.jsonOut.pos + ln * 6 + 2 > len(vm.jsonOut.buf) { vm.jsonOut.ensure(ln * 6 + 2) }
+        var p = vm.jsonOut.pos
+        vm.jsonOut.buf[p] = byte('"')
+        p += 1
+        for i in 0..ln {
+            let b = js_val.inlineStrByte(v, i)
+            if b >= byte(0x20) && b != byte('"') && b != byte('\\') {
+                vm.jsonOut.buf[p] = b
+                p += 1
+            } else if b == byte('"') { vm.jsonOut.buf[p] = byte('\\'); vm.jsonOut.buf[p + 1] = byte('"'); p += 2 }
+            else if b == byte('\\') { vm.jsonOut.buf[p] = byte('\\'); vm.jsonOut.buf[p + 1] = byte('\\'); p += 2 }
+            else if b == byte(8) { vm.jsonOut.buf[p] = byte('\\'); vm.jsonOut.buf[p + 1] = byte('b'); p += 2 }
+            else if b == byte(12) { vm.jsonOut.buf[p] = byte('\\'); vm.jsonOut.buf[p + 1] = byte('f'); p += 2 }
+            else if b == byte(10) { vm.jsonOut.buf[p] = byte('\\'); vm.jsonOut.buf[p + 1] = byte('n'); p += 2 }
+            else if b == byte(13) { vm.jsonOut.buf[p] = byte('\\'); vm.jsonOut.buf[p + 1] = byte('r'); p += 2 }
+            else if b == byte(9) { vm.jsonOut.buf[p] = byte('\\'); vm.jsonOut.buf[p + 1] = byte('t'); p += 2 }
+            else {
+                let hex = strBytes("0123456789abcdef")
+                let c = int(b)
+                vm.jsonOut.buf[p] = byte('\\'); vm.jsonOut.buf[p + 1] = byte('u'); vm.jsonOut.buf[p + 2] = byte('0'); vm.jsonOut.buf[p + 3] = byte('0')
+                vm.jsonOut.buf[p + 4] = hex[(c >> 4) & 15]; vm.jsonOut.buf[p + 5] = hex[c & 15]
+                p += 6
+            }
+        }
+        vm.jsonOut.buf[p] = byte('"')
+        vm.jsonOut.pos = p + 1
+        return 1
+    }
+    if js_val.isHeapStr(v) {
+        let id = int(js_val.hstrId(v))
+        if js_val.hstrIsHeap(v) {
+            if (vm.h.heapStrs[id].flags & js_cage.HSTR_ROPE) != byte(0) { vm.h.flattenStr(v) }
+            let isU = (vm.h.heapStrs[id].flags & js_cage.HSTR_UTF8) != byte(0)
+            vm.jsonOut.putEscapedStr(&vm.h.heapStrs[id].text)
+            return if isU { 2 } else { 1 }
+        } else {
+            let isU = vm.h.symAscii[id] == byte(3)
+            vm.jsonOut.putEscapedStr(&vm.h.symNames[id])
+            return if isU { 2 } else { 1 }
+        }
+    }
+    if v == js_val.JS_NULL { vm.jsonOut.putLit4(byte('n'), byte('u'), byte('l'), byte('l')); return 1 }
+    if v == js_val.JS_TRUE { vm.jsonOut.putLit4(byte('t'), byte('r'), byte('u'), byte('e')); return 1 }
+    if v == js_val.JS_FALSE { vm.jsonOut.putLit5(byte('f'), byte('a'), byte('l'), byte('s'), byte('e')); return 1 }
+    if js_val.isFloat(v) {
+        let f = js_val.asFloat(v)
+        if f != f || f == (1.0f / 0.0f) || f == (-1.0f / 0.0f) {
+            vm.jsonOut.putLit4(byte('n'), byte('u'), byte('l'), byte('l'))
+            return 1
+        }
+        if f == 0.0f { vm.jsonOut.putByte(byte('0')); return 1 }
+        if f >= -9007199254740992.0f && f <= 9007199254740992.0f {
+            let iv = int(f)
+            if float(iv) == f {
+                vm.jsonOut.putInt(iv)
+                return 1
+            }
+        }
+        let fs = floatToStr(f)
+        vm.jsonOut.putRawStr(&fs)
+        return 1
+    }
+    if !js_val.isObj(v) { return 0 }
+    let off = js_val.asObjOff(v)
+    let sid = vm.h.cellShape(off)
+    if sid == js_cage.SCHEMA_CLOSURE || sid == js_cage.SCHEMA_NATIVE_FN { return 0 }
+    if depth >= 512 { return -1 }
+    for si in 0..depth {
+        if seen[si] == off {
+            vm.hasException = true
+            vm.excVal = vm.h.newStr("TypeError: Converting circular structure to JSON")
+            return -1
+        }
+    }
+    var resCode = 1
+    if sid == js_cage.SCHEMA_ARRAY {
+        let n = vm.h.arrayLen(off)
+        if n == 0 { vm.jsonOut.putLit2(byte('['), byte(']')); return 1 }
+        seen[depth] = off
+        vm.jsonOut.putByte(byte('['))
+        let buf = vm.h.cellAuxOff(off)
+        let cap = if buf != u32(0) { int(vm.h.readU32(buf + u32(4))) } else { 0 }
+        let nextDepth = depth + 1
+        for i in 0..n {
+            if i > 0 { vm.jsonOut.putByte(byte(',')) }
+            var elem = js_val.JS_UNDEF
+            if buf != u32(0) && i < cap {
+                let raw = vm.h.readU64(buf + u32(8 + i * 8))
+                if raw != js_val.JS_HOLE { elem = raw }
+            }
+            if js_val.isInt(elem) {
+                vm.jsonOut.putInt(int(js_val.asInt(elem)))
+            } else if js_val.isHeapStr(elem) && js_val.hstrIsHeap(elem) {
+                let id = int(js_val.hstrId(elem))
+                if (vm.h.heapStrs[id].flags & js_cage.HSTR_ROPE) != byte(0) { vm.h.flattenStr(elem) }
+                if (vm.h.heapStrs[id].flags & js_cage.HSTR_UTF8) != byte(0) { resCode = 2 }
+                vm.jsonOut.putEscapedStr(&vm.h.heapStrs[id].text)
+            } else {
+                let r = vm.jsonStringifyFastBuf(elem, seen, schemaClean, nextDepth)
+                if r < 0 { return -1 }
+                if r == 2 { resCode = 2 }
+                if r == 0 { vm.jsonOut.putLit4(byte('n'), byte('u'), byte('l'), byte('l')) }
+            }
+        }
+        vm.jsonOut.putByte(byte(']'))
+        return resCode
+    }
+    if sid == js_cage.SCHEMA_EMPTY {
+        vm.jsonOut.putLit2(byte('{'), byte('}'))
+        return 1
+    }
+    if sid >= js_cage.FIRST_USER_SCHEMA && int(sid) < len(schemaClean) {
+        let sc = schemaClean[int(sid)]
+        if sc == byte(2) { return -1 }
+        if sc == byte(0) {
+            let po = vm.h.schemas[int(sid)].protoOff
+            var bad = false
+            if po != vm.h.objectProtoOff && po != u32(0) {
+                if vm.h.getProp(po, vm.symToJSON) != js_val.JS_UNDEF { bad = true }
+            }
+            if !bad && vm.h.lookupSchemaSlot(sid, vm.symToJSON) >= 0 { bad = true }
+            schemaClean[int(sid)] = if bad { byte(2) } else { byte(1) }
+            if bad { return -1 }
+        }
+        let nProps = int(vm.h.schemas[int(sid)].propCount)
+        if nProps == 0 { vm.jsonOut.putLit2(byte('{'), byte('}')); return 1 }
+        let rawAux = vm.h.cellAuxRaw(off)
+        let icap = if (rawAux & js_cage.AUX_FLAG_CAP7) != u32(0) { 7 } else { 3 }
+        let auxOff = rawAux & js_cage.AUX_OFF_MASK
+        let auxCap = if auxOff != u32(0) { int(vm.h.readU32(auxOff + u32(4))) } else { 0 }
+        let symCtor = vm.symConstructor
+        let nextDepth = depth + 1
+        seen[depth] = off
+        vm.jsonOut.putByte(byte('{'))
+        var first = true
+        for sl in 0..nProps {
+            let pv = if sl < icap {
+                vm.h.readInlineProp(off, sl)
+            } else if auxOff != u32(0) && (sl - icap) < auxCap {
+                vm.h.readU64(auxOff + u32(8 + (sl - icap) * 8))
+            } else {
+                js_val.JS_UNDEF
+            }
+            if pv == js_val.JS_UNDEF || js_val.isSymbol(pv) { continue }
+            if js_val.isAccessor(pv) { return -1 }
+            if js_val.isObj(pv) {
+                let psid = vm.h.cellShape(js_val.asObjOff(pv))
+                if psid == js_cage.SCHEMA_CLOSURE || psid == js_cage.SCHEMA_NATIVE_FN { continue }
+            }
+            let sym = vm.h.schemas[int(sid)].propOrder[sl]
+            if sym == symCtor && vm.isHiddenKey(off, sym) { continue }
+            if vm.h.symAscii[int(sym)] == byte(3) { resCode = 2 }
+            if js_val.isInt(pv) {
+                vm.jsonOut.putKeyColon(&vm.h.symNames[int(sym)], !first)
+                vm.jsonOut.putInt(int(js_val.asInt(pv)))
+                first = false
+            } else if js_val.isHeapStr(pv) && js_val.hstrIsHeap(pv) {
+                let id = int(js_val.hstrId(pv))
+                if (vm.h.heapStrs[id].flags & js_cage.HSTR_ROPE) != byte(0) { vm.h.flattenStr(pv) }
+                if (vm.h.heapStrs[id].flags & js_cage.HSTR_UTF8) != byte(0) { resCode = 2 }
+                vm.jsonOut.putKeyColon(&vm.h.symNames[int(sym)], !first)
+                vm.jsonOut.putEscapedStr(&vm.h.heapStrs[id].text)
+                first = false
+            } else {
+                let savedPos = vm.jsonOut.pos
+                vm.jsonOut.putKeyColon(&vm.h.symNames[int(sym)], !first)
+                let r = vm.jsonStringifyFastBuf(pv, seen, schemaClean, nextDepth)
+                if r < 0 { return -1 }
+                if r == 2 { resCode = 2 }
+                if r == 0 {
+                    vm.jsonOut.pos = savedPos
+                } else {
+                    first = false
+                }
+            }
+        }
+        vm.jsonOut.putByte(byte('}'))
+        return resCode
+    }
+    if sid == js_cage.SCHEMA_DICT {
+        let po = vm.h.objProtoOff(off)
+        if po != vm.h.objectProtoOff && po != u32(0) {
+            if vm.h.getProp(po, vm.symToJSON) != js_val.JS_UNDEF { return -1 }
+        }
+        if vm.h.dictGet(off, vm.symToJSON) != js_val.JS_HOLE { return -1 }
+        let auxOff = vm.h.cellAuxOff(off)
+        if auxOff == u32(0) { vm.jsonOut.putLit2(byte('{'), byte('}')); return 1 }
+        let buckets = int(vm.h.readU32(auxOff + u32(4))) / 2
+        let nextDepth = depth + 1
+        seen[depth] = off
+        vm.jsonOut.putByte(byte('{'))
+        var first = true
+        for b in 0..buckets {
+            let ek = vm.h.readU64(auxOff + u32(8 + b * 16))
+            if !js_cage.enumerableDictKey(ek) { continue }
+            let pv = vm.h.readU64(auxOff + u32(8 + b * 16 + 8))
+            if pv == js_val.JS_UNDEF || js_val.isSymbol(pv) { continue }
+            if js_val.isAccessor(pv) { return -1 }
+            if js_val.isObj(pv) {
+                let psid = vm.h.cellShape(js_val.asObjOff(pv))
+                if psid == js_cage.SCHEMA_CLOSURE || psid == js_cage.SCHEMA_NATIVE_FN { continue }
+            }
+            let sym = js_val.hstrId(ek)
+            let savedPos = vm.jsonOut.pos
+            if vm.h.symAscii[int(sym)] == byte(3) { resCode = 2 }
+            vm.jsonOut.putKeyColon(&vm.h.symNames[int(sym)], !first)
+            let r = vm.jsonStringifyFastBuf(pv, seen, schemaClean, nextDepth)
+            if r < 0 { return -1 }
+            if r == 2 { resCode = 2 }
+            if r == 0 {
+                vm.jsonOut.pos = savedPos
+            } else {
+                first = false
+            }
+        }
+        vm.jsonOut.putByte(byte('}'))
+        return resCode
+    }
+    return -1
+}
+
 fn (vm: mut &Vm) natJsonStringify(winBase: int, argc: int): js_val.JsVal {
     if argc < 1 { return js_val.JS_UNDEF }
     let val = vm.stkGet(winBase + 1)
@@ -11340,6 +11573,25 @@ fn (vm: mut &Vm) natJsonStringify(winBase: int, argc: int): js_val.JsVal {
             let s = vm.h.strToLex(sp)
             indent = if len(s) > 10 { s[0..10].clone() } else { s }
         }
+    }
+    // Fast O(N) single-buffer path when no replacer/indent and Object.prototype/Array.prototype lack toJSON!
+    if replacerFn == js_val.JS_UNDEF && !hasReplList && len(indent) == 0 &&
+       vm.h.readU32(js_cage.CAGE_OBJ_PROTO_DIRTY_OFF) == u32(0) &&
+       vm.h.readU32(js_cage.CAGE_ARR_PROTO_DIRTY_OFF) == u32(0) {
+        if len(vm.jsonOut.buf) < 4096 {
+            let _g = bytesGrow(mut &vm.jsonOut.buf, 4096 - len(vm.jsonOut.buf))
+        }
+        vm.jsonOut.pos = 0
+        var seenFast: [512]u32 = [u32(0); 512]
+        let nSchemas = len(vm.h.schemas)
+        var schemaClean: []byte = withCapacity(nSchemas)
+        let _z = bytesGrow(mut &schemaClean, nSchemas)
+        let rc = vm.jsonStringifyFastBuf(val, mut &seenFast, mut &schemaClean, 0)
+        if rc >= 1 {
+            let s = strFromBytes(&vm.jsonOut.buf[0..vm.jsonOut.pos])
+            return if rc == 2 { vm.h.newUtf8StrOwned(s) } else { vm.h.newStrOwned(s) }
+        }
+        if rc == 0 || vm.hasException { return js_val.JS_UNDEF }
     }
     var seen: []u32 = withCapacity(16)
     let rootMark = vm.h.pushTempRoot(val)
