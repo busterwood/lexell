@@ -1,0 +1,1576 @@
+// cases.lxl -- what the simulated cluster is put through. Each case starts from three
+// freshly booted nodes and ends with every socket closed and nothing left allocated.
+import "arch"
+import "../../kernel/net"
+import "../../kernel/netpol"
+import "./world"
+
+pub const CASES: int = 40
+
+const ECONNRESET: int   = 104
+const ETIMEDOUT: int    = 110
+const ECONNABORTED: int = 103
+const ECONNREFUSED: int = 111
+const EACCES: int       = 13
+const EAGAIN: int       = -11
+
+const SYSTEM_TEAMS: u64 = 0x3                 // route mask: teams 0 and 1
+
+fn system(): netpol.NetIdent {
+    return netpol.NetIdent{ teamId: 0, tenant: false }
+}
+
+// ---- a request and a response over one connection -----------------------------
+
+type Stream = value record {
+    cNode: int
+    sNode: int
+    dstIp: u32                                // the address the client asks for
+    dstPort: u16
+    lsock: int
+    csock: int
+    ssock: int
+    key: u64
+    upLen: int
+    downLen: int
+    upSent: int
+    upRecv: int
+    downSent: int
+    downRecv: int
+    upSum: u64                                // checksum of what arrived
+    downSum: u64
+    served: bool                              // the server has accepted
+    serverEof: bool
+    clientClosed: bool
+    serverClosed: bool
+    closedAt: u64
+    error: int                                // errno the client saw, 0 if none
+}
+
+fn patternByte(key: u64, pos: int): byte {
+    return byte((world.mix(key ^ u64(pos >> 3)) >> ((pos & 7) * 8)) & 0xff)
+}
+
+fn addSum(sum: u64, b: byte): u64 {
+    return (sum ^ u64(b)) *% 0x0000_0100_0000_01b3
+}
+
+fn newStream(w: &world.World, cNode: int, sNode: int, lsock: int, dstIp: u32, dstPort: u16, upLen: int, downLen: int): Stream {
+    return Stream{
+        cNode: cNode, sNode: sNode, dstIp: dstIp, dstPort: dstPort, lsock: lsock, csock: -1, ssock: -1,
+        key: world.mix(w.rng ^ u64(dstPort) ^ (u64(cNode) << 32)), upLen: upLen, downLen: downLen,
+        upSent: 0, upRecv: 0, downSent: 0, downRecv: 0, upSum: 0, downSum: 0,
+        served: false, serverEof: false, clientClosed: false, serverClosed: false, closedAt: 0, error: 0
+    }
+}
+
+// Queues up to three random chunks of the stream; returns the new position.
+fn send(w: mut &world.World, k: int, s: int, key: u64, sent: int, total: int): int {
+    var at = sent
+    for chunk in 0..3 {
+        if at >= total { break }
+        var n = 1 + int(w.below(4096))
+        if n > total - at { n = total - at }
+        let buf = arch.virtSliceMut[byte](w.base + world.APP_BUF_OFF, 8192)
+        for i in 0..n { buf[i] = patternByte(key, at + i) }
+        let rc = w.write(k, s, &buf[0..n])
+        if rc <= 0 {
+            if rc != EAGAIN && rc != 0 { w.fail("write failed") }
+            break
+        }
+        w.event(world.T_WRITE, k, k, 0, u32(s), 0, rc, u64(at))
+        at += rc
+    }
+    return at
+}
+
+// Reads all there is, checking every byte against the stream; returns the last result
+// of read: 0 at end of stream, else -errno.
+fn drain(w: mut &world.World, k: int, s: int, key: u64, total: int, got: mut &int, sum: mut &u64): int {
+    while true {
+        let want = 1 + int(w.below(8192))
+        let buf = arch.virtSliceMut[byte](w.base + world.APP_BUF_OFF, 8192)
+        let n = w.read(k, s, mut &buf[0..want])
+        if n <= 0 { return n }
+        w.event(world.T_READ, k, k, 0, u32(s), 0, n, u64(got))
+        if got + n > total { w.fail("received more than was sent"); return n }
+        for i in 0..n {
+            if buf[i] != patternByte(key, got + i) { w.fail("stream corrupted or out of order"); return n }
+            sum = addSum(sum, buf[i])
+        }
+        got += n
+    }
+    return 0
+}
+
+fn streamSum(key: u64, n: int): u64 {
+    var s: u64 = 0
+    for i in 0..n { s = addSum(s, patternByte(key, i)) }
+    return s
+}
+
+fn open(w: mut &world.World, c: mut &Stream) {
+    let s = w.connect(c.cNode, system(), c.dstIp, c.dstPort)
+    if s < 0 { w.fail("connect refused at once") }
+    c.csock = s
+}
+
+fn clientFailed(w: mut &world.World, c: mut &Stream) {
+    let n = arch.virtSliceMut[net.CoreNet](world.nodeBase(w, c.cNode), 1)
+    c.error = int(n[0].sockPtrRo(c.csock)[0].pendingErr)
+    if n[0].isSockStale(world.pmOf(w, c.cNode), c.csock) { c.error = ECONNABORTED }
+    if c.error == 0 { c.error = ECONNREFUSED }
+    w.event(world.T_ERROR, c.cNode, c.cNode, 0, u32(c.csock), 0, 0, u64(c.error))
+    w.close(c.cNode, c.csock)
+    c.clientClosed = true
+    c.closedAt = w.now
+}
+
+// One application step on each end.
+fn drive(w: mut &world.World, c: mut &Stream) {
+    if !c.clientClosed && c.csock >= 0 {
+        let st = world.sockState(w, c.cNode, c.csock)
+        if st == net.SOCK_CLOSED {
+            clientFailed(w, mut &c)
+        } else if st == net.SOCK_ESTABLISHED || st == net.SOCK_CLOSE_WAIT {
+            c.upSent = send(w, c.cNode, c.csock, c.key, c.upSent, c.upLen)
+            let rc = drain(w, c.cNode, c.csock, c.key +% 1, c.downLen, mut &c.downRecv, mut &c.downSum)
+            if rc == 0 && c.downRecv < c.downLen { w.fail("client saw end of stream early") }
+            if c.upSent == c.upLen && c.downRecv == c.downLen {
+                w.close(c.cNode, c.csock)
+                c.clientClosed = true
+                c.closedAt = w.now
+            }
+        }
+    }
+    if c.serverClosed || !arch.virtSliceMut[net.CoreNet](world.nodeBase(w, c.sNode), 1)[0].bridge.active || !w.mach[c.sNode].up { return }
+    if !c.served {
+        let child = w.accept(c.sNode, c.lsock)
+        if child >= 0 { c.ssock = child; c.served = true }
+    }
+    if c.ssock < 0 { return }
+    if !c.serverEof {
+        let rc = drain(w, c.sNode, c.ssock, c.key, c.upLen, mut &c.upRecv, mut &c.upSum)
+        if rc == 0 {
+            if c.upRecv < c.upLen && c.error == 0 { w.fail("server saw end of stream early") }
+            c.serverEof = true
+            w.event(world.T_EOF, c.sNode, c.sNode, 0, u32(c.ssock), 0, 0, 0)
+        }
+    }
+    if c.upRecv == c.upLen && world.sockState(w, c.sNode, c.ssock) != net.SOCK_CLOSED {
+        c.downSent = send(w, c.sNode, c.ssock, c.key +% 1, c.downSent, c.downLen)
+    }
+    // A client that failed may have sent no FIN: do not wait for one.
+    if c.clientClosed && (c.serverEof || (c.error != 0 && w.now - c.closedAt > 200)) {
+        w.close(c.sNode, c.ssock)
+        c.ssock = -1
+        c.serverClosed = true
+    }
+}
+
+fn finished(c: &Stream): bool {
+    return c.clientClosed && c.serverClosed
+}
+
+fn verify(w: mut &world.World, c: &Stream) {
+    if c.error != 0 { w.fail("connection failed") }
+    if c.upRecv != c.upLen || c.downRecv != c.downLen { w.fail("stream incomplete") }
+    if c.upSum != streamSum(c.key, c.upLen) || c.downSum != streamSum(c.key +% 1, c.downLen) {
+        w.fail("stream checksum differs")
+    }
+}
+
+fn complete(w: mut &world.World, c: mut &Stream, limit: int) {
+    for t in 0..limit {
+        if w.failed || finished(c) { break }
+        w.step()
+        drive(w, mut &c)
+    }
+    if !finished(c) { w.fail("transfer stalled") }
+    verify(w, c)
+}
+
+fn core(w: &world.World, k: int): &[net.CoreNet] {
+    return arch.virtSliceMut[net.CoreNet](world.nodeBase(w, k), 1)
+}
+
+fn orphans(w: &world.World, k: int): int {
+    let n = core(w, k)
+    return int(n[0].orphanCount)
+}
+
+fn live(w: &world.World, k: int): int {
+    let n = core(w, k)
+    return int(n[0].activeCount)
+}
+
+fn localPort(w: &world.World, k: int, s: int): u16 {
+    let n = core(w, k)
+    return n[0].sockPtrRo(s)[0].localPort
+}
+
+fn pendingErr(w: &world.World, k: int, s: int): int {
+    let n = core(w, k)
+    return int(n[0].sockPtrRo(s)[0].pendingErr)
+}
+
+// Closed connections that have nothing left to send.
+fn finWaits(w: &world.World, k: int): int {
+    let n = core(w, k)
+    var count = 0
+    for i in 0..n[0].sockLoopEnd() {
+        let s = n[0].sockPtrRo(i)[0]
+        if s.isOrphan() && s.finAcked() { count += 1 }
+    }
+    return count
+}
+
+// Waits until no closed connection is owed anything more, however long that takes.
+fn settle(w: mut &world.World) {
+    for i in 0..80 {
+        var left = 0
+        for k in 0..world.NODES {
+            if w.mach[k].up { left += orphans(w, k) }
+        }
+        if left == 0 || w.failed { break }
+        w.idle(1000)
+        w.run(2)
+    }
+}
+
+// Lets the wire empty, releases the listeners and checks that nothing else is left.
+fn teardown(w: mut &world.World) {
+    if w.failed { return }
+    w.run(100)
+    for k in 0..world.NODES {
+        if !w.mach[k].up { continue }
+        let n = arch.virtSliceMut[net.CoreNet](world.nodeBase(w, k), 1)
+        for s in 0..n[0].sockLoopEnd() {
+            if n[0].sockPtrRo(s)[0].state == net.SOCK_LISTEN { w.close(k, s) }
+        }
+    }
+    settle(w)
+    w.run(10)
+    for k in 0..world.NODES {
+        if w.mach[k].up { w.checkNoLeak(k) }
+    }
+}
+
+fn setLink(w: mut &world.World, a: int, b: int, l: world.Link) {
+    w.links[a * world.NODES + b] = l
+}
+
+fn faults(loss: u32, dup: u32, reorder: u32, delay: u32, jitter: u32, bytesPerTick: u32): world.Link {
+    var l = world.Link{
+        loss: loss, dup: dup, reorder: reorder, delay: delay, jitter: jitter, bytesPerTick: bytesPerTick,
+        blocked: false, dropSkip: 0, dropFlags: 0, dropArmed: false, dropped: false, lastDue: 0, busyUntil: 0
+    }
+    return l
+}
+
+fn everyLink(w: mut &world.World, l: world.Link) {
+    for a in 0..world.NODES {
+        for b in 0..world.NODES { setLink(w, a, b, l) }
+    }
+}
+
+// Node 0 to node 1 over links with one kind of trouble.
+fn transfer(w: mut &world.World, l: world.Link) {
+    w.start()
+    setLink(w, 0, 1, l)
+    setLink(w, 1, 0, l)
+    let lsock = w.listen(1, 8000)
+    var c = newStream(w, 0, 1, lsock, world.nodeIp(1), 8000, 120_000, 40_000)
+    open(w, mut &c)
+    complete(w, mut &c, 30_000)
+    teardown(w)
+}
+
+// Three connections round the cluster, one of them through a VIP, everything at once.
+fn mixed(w: mut &world.World) {
+    w.start()
+    everyLink(w, faults(30, 30, 50, 2, 4, 6000))
+    let vip = u32(0x6440_000a)
+    var ls: [3]int = [0; 3]
+    ls[0] = w.listen(1, 8000)
+    ls[1] = w.listenVip(2, vip, u16(80), u16(30007), 11, 1)
+    ls[2] = w.listen(0, 8002)
+    w.addRoute(1, world.route(vip, u16(80), 2, u16(30007), 11, 1, SYSTEM_TEAMS))
+    var a = newStream(w, 0, 1, ls[0], world.nodeIp(1), 8000, 60_000, 20_000)
+    var b = newStream(w, 1, 2, ls[1], vip, 80, 40_000, 30_000)
+    var c = newStream(w, 2, 0, ls[2], world.nodeIp(0), 8002, 20_000, 50_000)
+    open(w, mut &a)
+    open(w, mut &b)
+    open(w, mut &c)
+    for t in 0..30_000 {
+        if w.failed || (finished(&a) && finished(&b) && finished(&c)) { break }
+        w.step()
+        drive(w, mut &a)
+        drive(w, mut &b)
+        drive(w, mut &c)
+    }
+    verify(w, &a)
+    verify(w, &b)
+    verify(w, &c)
+    teardown(w)
+}
+
+// A listener reached through a VIP: first with a route one generation behind, which
+// must be refused, then with the current one.
+fn vipLexwire(w: mut &world.World) {
+    w.start()
+    everyLink(w, faults(20, 30, 40, 1, 2, 0))
+    let vip = u32(0x6440_000a)
+    let lsock = w.listenVip(1, vip, u16(80), u16(30007), 11, 2)
+    w.addRoute(0, world.route(vip, u16(80), 1, u16(30007), 11, 1, SYSTEM_TEAMS))
+    var old = newStream(w, 0, 1, lsock, vip, 80, 1000, 1000)
+    open(w, mut &old)
+    for t in 0..2000 {
+        if w.failed || old.clientClosed { break }
+        w.step()
+        drive(w, mut &old)
+    }
+    if old.error != ECONNABORTED { w.fail("a stale generation was not refused as stale") }
+    if old.served { w.fail("a stale generation reached the listener") }
+    if world.unaccepted(w, 1, lsock) != 0 { w.fail("a stale SYN left a socket behind") }
+    w.addRoute(0, world.route(vip, u16(80), 1, u16(30007), 11, 2, SYSTEM_TEAMS))
+    var c = newStream(w, 0, 1, lsock, vip, 80, 60_000, 20_000)
+    open(w, mut &c)
+    complete(w, mut &c, 30_000)
+    // Clean links from here: these steps are about generations.
+    everyLink(w, faults(0, 0, 0, 1, 0, 0))
+    staleData(w, lsock, vip)
+    w.crash(1)
+    w.run(5)
+    staleAfterRestart(w, vip)
+    teardown(w)
+}
+
+fn connectVip(w: mut &world.World, lsock: int, vip: u32): Pair {
+    let csock = w.connect(0, system(), vip, u16(80))
+    var ssock = -1
+    for t in 0..2000 {
+        if ssock >= 0 { break }
+        w.step()
+        ssock = w.accept(1, lsock)
+    }
+    if ssock < 0 || csock < 0 { w.fail("could not connect through the VIP") }
+    return Pair{ lsock: lsock, csock: csock, ssock: ssock }
+}
+
+// The error the client of p gets after writing, or 0 if its socket stays open.
+fn writeAndWait(w: mut &world.World, csock: int): int {
+    let buf = arch.virtSliceMut[byte](w.base + world.APP_BUF_OFF, 100)
+    for i in 0..100 { buf[i] = byte(i) }
+    let _ = w.write(0, csock, &buf[0..100])
+    for t in 0..1000 {
+        if world.sockState(w, 0, csock) == net.SOCK_CLOSED { break }
+        w.step()
+    }
+    let n = arch.virtSliceMut[net.CoreNet](world.nodeBase(w, 0), 1)
+    return if n[0].isSockStale(world.pmOf(w, 0), csock) { ECONNABORTED } else { 0 }
+}
+
+// Data of another generation must not enter an established connection's stream.
+fn staleData(w: mut &world.World, lsock: int, vip: u32) {
+    let p = connectVip(w, lsock, vip)
+    if w.failed { return }
+    w.setGeneration(0, p.csock, 1)
+    if writeAndWait(w, p.csock) != ECONNABORTED { w.fail("data of a stale generation was not refused") }
+    let buf = arch.virtSliceMut[byte](w.base + world.APP_BUF_OFF, 100)
+    if w.read(1, p.ssock, mut &buf[0..100]) > 0 { w.fail("data of a stale generation was delivered") }
+    w.close(0, p.csock)
+    w.close(1, p.ssock)
+    w.run(20)
+}
+
+// The service's node restarts with the next generation: a client of the old one is
+// told, rather than left to time out.
+fn staleAfterRestart(w: mut &world.World, vip: u32) {
+    w.boot(1)
+    w.run(5)
+    var lsock = w.listenVip(1, vip, u16(80), u16(30007), 11, 2)
+    let p = connectVip(w, lsock, vip)
+    if w.failed { return }
+    w.crash(1)
+    w.run(5)
+    w.boot(1)
+    w.run(5)
+    lsock = w.listenVip(1, vip, u16(80), u16(30007), 11, 3)
+    if writeAndWait(w, p.csock) != ECONNABORTED { w.fail("a client of a replaced service was not told") }
+    w.close(0, p.csock)
+}
+
+// One direction goes silent, then heals. A third of the seeds cut it during the
+// handshake, the rest during the transfer; data or acknowledgements by turns.
+fn partition(w: mut &world.World) {
+    w.start()
+    setLink(w, 0, 1, faults(0, 0, 0, 2, 0, 0))
+    setLink(w, 1, 0, faults(0, 0, 0, 2, 0, 0))
+    let seed = arch.virtSliceMut[world.Ctl](w.base, 1)[0].seed
+    let l = if (seed & 1) == 0 { 0 * world.NODES + 1 } else { 1 * world.NODES + 0 }
+    let early = seed % 3 == 0
+    let lsock = w.listen(1, 8000)
+    var c = newStream(w, 0, 1, lsock, world.nodeIp(1), 8000, 200_000, 40_000)
+    if early { w.links[l].blocked = true }
+    open(w, mut &c)
+    var healAt: u64 = if early { w.now + u64(60 + w.below(120)) } else { 0 }
+    var cut = early
+    for t in 0..30_000 {
+        if w.failed || finished(&c) { break }
+        if !cut && c.upRecv >= 50_000 {
+            cut = true
+            w.links[l].blocked = true
+            healAt = w.now + u64(100 + w.below(500))
+        }
+        if healAt != 0 && w.now >= healAt {
+            w.links[l].blocked = false
+            healAt = 0
+        }
+        w.step()
+        drive(w, mut &c)
+    }
+    if !cut { w.fail("the partition never happened") }
+    if !finished(&c) { w.fail("transfer did not recover from the partition") }
+    verify(w, &c)
+    teardown(w)
+}
+
+// The server's machine dies mid-transfer and comes back empty.
+fn crashRestart(w: mut &world.World) {
+    w.start()
+    everyLink(w, faults(10, 10, 20, 2, 2, 0))
+    let lsock = w.listen(1, 8000)
+    var c = newStream(w, 0, 1, lsock, world.nodeIp(1), 8000, 200_000, 40_000)
+    open(w, mut &c)
+    for t in 0..10_000 {
+        if w.failed || c.upRecv >= 60_000 { break }
+        w.step()
+        drive(w, mut &c)
+    }
+    if c.upRecv < 60_000 { w.fail("no progress before the crash") }
+    w.crash(1)
+    let died = w.now
+    for t in 0..10_000 {
+        if w.failed || c.clientClosed { break }
+        w.step()
+        drive(w, mut &c)
+    }
+    if c.error != ETIMEDOUT { w.fail("the client of a dead node did not time out") }
+    w.event(world.T_ERROR, 0, 1, 0, 0, 0, 0, w.now - died)
+    w.boot(1)
+    w.run(5)
+    let again = w.listen(1, 8000)
+    var d = newStream(w, 0, 1, again, world.nodeIp(1), 8000, 30_000, 10_000)
+    open(w, mut &d)
+    complete(w, mut &d, 30_000)
+    teardown(w)
+}
+
+// The first SYN and the first SYN-ACK are lost.
+fn handshakeLoss(w: mut &world.World) {
+    w.start()
+    w.links[1].dropFlags = byte(0x02)
+    w.links[1].dropArmed = true
+    w.links[1 * world.NODES + 0].dropFlags = byte(0x12)
+    w.links[1 * world.NODES + 0].dropArmed = true
+    let lsock = w.listen(1, 8000)
+    var c = newStream(w, 0, 1, lsock, world.nodeIp(1), 8000, 20_000, 10_000)
+    open(w, mut &c)
+    complete(w, mut &c, 10_000)
+    if !w.links[1].dropped || !w.links[1 * world.NODES + 0].dropped { w.fail("a handshake frame was not dropped") }
+    teardown(w)
+}
+
+// ---- half-close ----------------------------------------------------------------
+// The client sends a request, shuts down writing, and reads the reply.
+
+const REQUEST_KEY: u64 = 5
+
+fn writeThenShutdown(w: mut &world.World, csock: int, total: int) {
+    let buf = arch.virtSliceMut[byte](w.base + world.APP_BUF_OFF, 65536)
+    for i in 0..total { buf[i] = patternByte(REQUEST_KEY, i) }
+    if w.write(0, csock, &buf[0..total]) != total { w.fail("the request was not queued whole") }
+    w.shutdownWrite(0, csock)
+}
+
+// The first data segment is lost, so the FIN arrives ahead of it: the server must
+// not see the end of the stream until it has the whole request.
+fn halfClose(w: mut &world.World) {
+    w.start()
+    let p = establish(w)
+    let total = 8000                          // within the first congestion window
+    w.links[1].dropFlags = byte(0x08)
+    w.links[1].dropArmed = true
+    writeThenShutdown(w, p.csock, total)
+    var got = 0
+    var sum: u64 = 0
+    var reply = 0
+    var replied = 0
+    var replySum: u64 = 0
+    var eof = false
+    for t in 0..10_000 {
+        if w.failed || (eof && replied == total) { break }
+        w.step()
+        if !eof && drain(w, 1, p.ssock, REQUEST_KEY, total, mut &got, mut &sum) == 0 {
+            eof = true
+            if got != total { w.fail("server saw end of stream early") }
+        }
+        if got == total { reply = send(w, 1, p.ssock, REQUEST_KEY +% 1, reply, total) }
+        let _ = drain(w, 0, p.csock, REQUEST_KEY +% 1, total, mut &replied, mut &replySum)
+    }
+    if !w.links[1].dropped { w.fail("the data segment was not dropped") }
+    if !eof || replied != total { w.fail("half-closed connection did not finish") }
+    closePair(w, p, true)
+}
+
+// ---- shutdown and close --------------------------------------------------------
+// The closing end owes the peer all it queued and then a FIN. These run over one of
+// the kinds of link trouble, taken from the seed, once the connection is up.
+
+fn fault(kind: int): world.Link {
+    return match kind {
+        0 { faults(0, 0, 0, 1, 0, 0) }
+        1 { faults(50, 0, 0, 1, 0, 0) }
+        2 { faults(0, 0, 0, 5, 10, 0) }
+        3 { faults(0, 0, 100, 2, 0, 0) }
+        4 { faults(0, 100, 0, 1, 0, 0) }
+        5 { faults(0, 0, 0, 2, 0, 3000) }
+        else { faults(30, 30, 50, 2, 4, 6000) }
+    }
+}
+
+fn faultKind(w: &world.World, salt: int): int {
+    let seed = arch.virtSliceMut[world.Ctl](w.base, 1)[0].seed
+    return int((seed + u64(salt)) % 7)
+}
+
+fn trouble(w: mut &world.World, salt: int) {
+    let kind = faultKind(w, salt)
+    setLink(w, 0, 1, fault(kind))
+    setLink(w, 1, 0, fault(kind))
+}
+
+fn cut(w: mut &world.World, blocked: bool) {
+    w.links[1].blocked = blocked
+    w.links[1 * world.NODES + 0].blocked = blocked
+}
+
+// Writes the stream of key until it is all queued or the send buffer is full.
+fn queue(w: mut &world.World, k: int, s: int, key: u64, total: int): int {
+    var at = 0
+    while at < total {
+        var n = 4096
+        if n > total - at { n = total - at }
+        let buf = arch.virtSliceMut[byte](w.base + world.APP_BUF_OFF, 8192)
+        for i in 0..n { buf[i] = patternByte(key, at + i) }
+        let rc = w.write(k, s, &buf[0..n])
+        if rc <= 0 { break }
+        at += rc
+    }
+    return at
+}
+
+// Reads to the end of the stream, which must hold total bytes of key and no more.
+fn readToEnd(w: mut &world.World, k: int, s: int, key: u64, total: int) {
+    var got = 0
+    var sum: u64 = 0
+    for t in 0..20_000 {
+        if w.failed { return }
+        w.step()
+        if drain(w, k, s, key, total, mut &got, mut &sum) == 0 {
+            if got != total { w.fail("end of stream before all of it") }
+            return
+        }
+    }
+    w.fail("the end of the stream never came")
+}
+
+// The first FIN is lost.
+fn closeFinLost(w: mut &world.World) {
+    w.start()
+    let p = establish(w)
+    if w.failed { return }
+    trouble(w, 0)
+    w.links[1].dropFlags = byte(0x01)
+    w.links[1].dropArmed = true
+    w.close(0, p.csock)
+    readToEnd(w, 1, p.ssock, 1, 0)
+    if !w.links[1].dropped { w.fail("the FIN was not dropped") }
+    closePair(w, p, false)
+}
+
+// close() with data still queued.
+fn closeQueued(w: mut &world.World) {
+    w.start()
+    let p = establish(w)
+    if w.failed { return }
+    trouble(w, 1)
+    let n = queue(w, 0, p.csock, 99, 60_000)
+    if n != 60_000 { w.fail("the data was not queued whole") }
+    w.close(0, p.csock)
+    if orphans(w, 0) != 1 { w.fail("close did not keep the connection") }
+    readToEnd(w, 1, p.ssock, 99, n)
+    closePair(w, p, false)
+}
+
+// shutdown() with more data than the congestion window: the FIN goes after all of it.
+fn shutdownQueued(w: mut &world.World) {
+    w.start()
+    let p = establish(w)
+    if w.failed { return }
+    trouble(w, 2)
+    if queue(w, 0, p.csock, 3, 60_000) != 60_000 { w.fail("the data was not queued whole") }
+    w.shutdownWrite(0, p.csock)
+    readToEnd(w, 1, p.ssock, 3, 60_000)
+    closePair(w, p, true)
+}
+
+// Everything sent before the link healed is lost. The resend must hold the data and
+// no more: the FIN's sequence number is not a byte of the stream.
+fn shutdownResend(w: mut &world.World) {
+    w.start()
+    let p = establish(w)
+    if w.failed { return }
+    trouble(w, 3)
+    w.links[1].blocked = true
+    if queue(w, 0, p.csock, 4, 8000) != 8000 { w.fail("the data was not queued whole") }
+    w.shutdownWrite(0, p.csock)
+    w.links[1].blocked = false
+    readToEnd(w, 1, p.ssock, 4, 8000)
+    closePair(w, p, true)
+}
+
+// The ACK of a FIN is lost. It comes again with the FIN, and the connection goes on:
+// the reply can still be written and read.
+fn shutdownAckLost(w: mut &world.World) {
+    w.start()
+    let p = establish(w)
+    if w.failed { return }
+    w.links[1 * world.NODES + 0].dropFlags = byte(0x10)
+    w.links[1 * world.NODES + 0].dropArmed = true
+    w.shutdownWrite(0, p.csock)
+    readToEnd(w, 1, p.ssock, 1, 0)
+    for i in 0..10 {
+        w.idle(1000)
+        w.run(10)
+    }
+    if !w.links[1 * world.NODES + 0].dropped { w.fail("the ACK of the FIN was not dropped") }
+    if world.sockState(w, 0, p.csock) != net.SOCK_ESTABLISHED { w.fail("a FIN sent again was not answered") }
+    trouble(w, 7)
+    if queue(w, 1, p.ssock, 17, 30_000) != 30_000 { w.fail("the reply was not queued whole") }
+    w.close(1, p.ssock)
+    readToEnd(w, 0, p.csock, 17, 30_000)
+    w.close(0, p.csock)
+    teardown(w)
+}
+
+// The peer has part of what was sent but none of its ACKs arrive. The resend cuts the
+// data differently, and only what is new may be taken from it.
+fn retransmitOverlap(w: mut &world.World) {
+    w.start()
+    let p = establish(w)
+    if w.failed { return }
+    w.links[1 * world.NODES + 0].blocked = true
+    let buf = arch.virtSliceMut[byte](w.base + world.APP_BUF_OFF, 8192)
+    for chunk in 0..20 {
+        if chunk == 3 { w.run(3); w.links[1].blocked = true }
+        for i in 0..100 { buf[i] = patternByte(19, chunk * 100 + i) }
+        if w.write(0, p.csock, &buf[0..100]) != 100 { w.fail("cannot write") }
+    }
+    w.run(5)
+    w.links[1].blocked = false
+    w.links[1 * world.NODES + 0].blocked = false
+    w.close(0, p.csock)
+    readToEnd(w, 1, p.ssock, 19, 2000)
+    closePair(w, p, false)
+}
+
+// shutdown() before the handshake has completed: the FIN follows it.
+fn shutdownEarly(w: mut &world.World) {
+    w.start()
+    let lsock = w.listen(1, 8000)
+    let csock = w.connect(0, system(), world.nodeIp(1), 8000)
+    w.shutdownWrite(0, csock)
+    var ssock = -1
+    for t in 0..500 {
+        if ssock >= 0 { break }
+        w.step()
+        ssock = w.accept(1, lsock)
+    }
+    if ssock < 0 { w.fail("no connection"); return }
+    trouble(w, 8)
+    readToEnd(w, 1, ssock, 1, 0)
+    if queue(w, 1, ssock, 18, 10_000) != 10_000 { w.fail("the reply was not queued whole") }
+    w.close(1, ssock)
+    readToEnd(w, 0, csock, 18, 10_000)
+    w.close(0, csock)
+    teardown(w)
+}
+
+// A full send buffer, a peer whose window is shut, and a reader that takes its time.
+fn closeSlowReader(w: mut &world.World) {
+    w.start()
+    let p = establish(w)
+    if w.failed { return }
+    trouble(w, 4)
+    var queued = 0
+    for t in 0..200 {
+        let buf = arch.virtSliceMut[byte](w.base + world.APP_BUF_OFF, 8192)
+        for i in 0..4096 { buf[i] = patternByte(8, queued + i) }
+        let rc = w.write(0, p.csock, &buf[0..4096])
+        if rc > 0 { queued += rc }
+        w.step()
+    }
+    if queued <= 100_000 { w.fail("the buffers did not fill") }
+    w.close(0, p.csock)
+    var got = 0
+    var eof = false
+    for t in 0..4000 {
+        if w.failed || eof { break }
+        w.run(10)
+        let buf = arch.virtSliceMut[byte](w.base + world.APP_BUF_OFF, 8192)
+        let n = w.read(1, p.ssock, mut &buf[0..1500])
+        if n == 0 { eof = true }
+        for i in 0..n {
+            if buf[i] != patternByte(8, got + i) { w.fail("stream corrupted or out of order"); break }
+        }
+        if n > 0 { got += n }
+    }
+    if !eof || got != queued { w.fail("a closed connection lost data to a slow reader") }
+    closePair(w, p, false)
+}
+
+// The peer is cut off for good: with data in flight, with its window shut, and with
+// nothing owed but a FIN of its own. The closed connection must not stay.
+fn closePartitioned(w: mut &world.World) {
+    w.start()
+    let lsock = w.listen(1, 8000)
+    for how in 0..3 {
+        let p = connectTo(w, lsock)
+        if w.failed { return }
+        if how == 0 {
+            cut(w, true)
+            let _ = queue(w, 0, p.csock, 5, 30_000)
+        } else if how == 1 {
+            for t in 0..100 {
+                let _ = queue(w, 0, p.csock, 5, 8000)
+                w.step()
+            }
+            cut(w, true)
+        }
+        w.close(0, p.csock)
+        if orphans(w, 0) != 1 { w.fail("close did not keep the connection") }
+        if how == 2 { w.run(20); cut(w, true) }
+        for i in 0..70 {
+            w.idle(1000)
+            w.run(2)
+        }
+        if orphans(w, 0) != 0 || live(w, 0) != 0 { w.fail("a dead peer holds a closed connection") }
+        w.close(1, p.ssock)
+        settle(w)
+        cut(w, false)
+    }
+    teardown(w)
+}
+
+// Both ends finish at once: after a shutdown() each, and by closing.
+fn closeSimultaneous(w: mut &world.World) {
+    w.start()
+    let lsock = w.listen(1, 8000)
+    var p = connectTo(w, lsock)
+    if w.failed { return }
+    trouble(w, 5)
+    if queue(w, 0, p.csock, 11, 20_000) != 20_000 || queue(w, 1, p.ssock, 12, 20_000) != 20_000 {
+        w.fail("the data was not queued whole")
+    }
+    w.shutdownWrite(0, p.csock)
+    w.shutdownWrite(1, p.ssock)
+    readToEnd(w, 1, p.ssock, 11, 20_000)
+    readToEnd(w, 0, p.csock, 12, 20_000)
+    w.close(0, p.csock)
+    w.close(1, p.ssock)
+    settle(w)
+    everyLink(w, faults(0, 0, 0, 1, 0, 0))
+    p = connectTo(w, lsock)
+    if w.failed { return }
+    trouble(w, 5)
+    w.close(0, p.csock)
+    w.close(1, p.ssock)
+    teardown(w)
+}
+
+// The port of a closed connection is taken again while it still has data to send.
+fn closeRebind(w: mut &world.World) {
+    w.start()
+    var lsock = w.listen(1, 8000)
+    let p = connectTo(w, lsock)
+    if w.failed { return }
+    trouble(w, 6)
+    if queue(w, 1, p.ssock, 13, 60_000) != 60_000 { w.fail("the data was not queued whole") }
+    w.close(1, p.ssock)
+    w.close(1, lsock)
+    lsock = w.listen(1, 8000)
+    readToEnd(w, 0, p.csock, 13, 60_000)
+    w.close(0, p.csock)
+    everyLink(w, faults(0, 0, 0, 1, 0, 0))
+    var c = newStream(w, 0, 1, lsock, world.nodeIp(1), 8000, 20_000, 10_000)
+    open(w, mut &c)
+    complete(w, mut &c, 10_000)
+    settle(w)
+    samePorts(w, lsock)
+    teardown(w)
+}
+
+// Both ends keep a closed connection, and the same four numbers are used again.
+fn samePorts(w: mut &world.World, lsock: int) {
+    let p = connectTo(w, lsock)
+    if w.failed { return }
+    let port = localPort(w, 0, p.csock)
+    w.close(1, p.ssock)
+    w.run(20)
+    cut(w, true)
+    w.close(0, p.csock)
+    if orphans(w, 0) != 1 || orphans(w, 1) != 1 { w.fail("expected a closed connection at each end") }
+    let csock = w.connectFrom(0, system(), port, world.nodeIp(1), 8000)
+    if orphans(w, 0) != 0 { w.fail("connect left the old connection on its ports") }
+    w.run(5)
+    cut(w, false)
+    var ssock = -1
+    for t in 0..500 {
+        if ssock >= 0 { break }
+        w.step()
+        ssock = w.accept(1, lsock)
+    }
+    if ssock < 0 { w.fail("a closed connection kept its ports from a new one"); return }
+    if orphans(w, 1) != 0 { w.fail("the listener's side kept the old connection") }
+    if queue(w, 0, csock, 14, 5000) != 5000 { w.fail("cannot write on the new connection") }
+    w.close(0, csock)
+    readToEnd(w, 1, ssock, 14, 5000)
+    w.close(1, ssock)
+}
+
+// Node 0 closes more connections than it may keep. Those to node 2, which is cut off,
+// still owe data; ten to node 1 await only a FIN and are given up first, though newer.
+fn closeOrphanLimit(w: mut &world.World) {
+    w.start()
+    let near = w.listen(1, 8000)
+    let far = w.listen(2, 8000)
+    let cs = arch.virtSliceMut[int](w.base + world.APP_BUF_OFF + 0x1_0000, 140)
+    let ss = arch.virtSliceMut[int](w.base + world.APP_BUF_OFF + 0x2_0000, 140)
+    for i in 0..140 {
+        let node = if i < 10 { 1 } else { 2 }
+        let p = connectNode(w, node, if i < 10 { near } else { far })
+        if w.failed { return }
+        cs[i] = p.csock
+        ss[i] = p.ssock
+    }
+    w.links[2].blocked = true
+    w.links[2 * world.NODES + 0].blocked = true
+    for i in 10..128 { owe(w, cs[i]) }
+    for i in 0..10 { w.close(0, cs[i]) }
+    w.run(20)
+    for i in 128..140 {
+        owe(w, cs[i])
+        if orphans(w, 0) > int(net.ORPHAN_MAX) { w.fail("too many closed connections kept") }
+    }
+    if orphans(w, 0) != int(net.ORPHAN_MAX) || live(w, 0) != int(net.ORPHAN_MAX) {
+        w.fail("the limit was not filled and held")
+    }
+    if finWaits(w, 0) != 0 { w.fail("data was given up while a mere FIN wait was kept") }
+    if world.sockState(w, 0, cs[10]) != net.SOCK_FREE || world.sockState(w, 0, cs[11]) != net.SOCK_FREE ||
+       world.sockState(w, 0, cs[12]) == net.SOCK_FREE {
+        w.fail("the longest without progress were not given up first")
+    }
+    settle(w)
+    if live(w, 0) != 0 { w.fail("closed connections were not freed") }
+    w.links[2].blocked = false
+    w.links[2 * world.NODES + 0].blocked = false
+    for i in 0..10 { w.close(1, ss[i]) }
+    for i in 10..140 { w.close(2, ss[i]) }
+    teardown(w)
+}
+
+// Closes a connection of node 0 with data it cannot deliver, a tick after the last.
+fn owe(w: mut &world.World, csock: int) {
+    if queue(w, 0, csock, 15, 2000) != 2000 { w.fail("cannot write") }
+    w.close(0, csock)
+    w.step()
+}
+
+// The peer sends to a connection that has been closed: it is told with a reset.
+fn closeLateData(w: mut &world.World) {
+    w.start()
+    let p = establish(w)
+    if w.failed { return }
+    trouble(w, 0)
+    w.close(0, p.csock)
+    let kind = faultKind(w, 0)
+    if kind == 1 || kind == 6 { w.run(100) }
+    else { w.run(30) }
+    let _ = queue(w, 1, p.ssock, 16, 5000)
+    for t in 0..10_000 {
+        if w.failed || world.sockState(w, 1, p.ssock) == net.SOCK_CLOSED { break }
+        w.step()
+    }
+    if world.sockState(w, 1, p.ssock) != net.SOCK_CLOSED { w.fail("the writer to a closed connection was not stopped") }
+    let err = pendingErr(w, 1, p.ssock)
+    if kind != 1 && kind != 6 && err != ECONNRESET { w.fail("expected a reset") }
+    if orphans(w, 0) != 0 { w.fail("data after close did not free the connection") }
+    closePair(w, p, false)
+}
+
+// ---- a shut window -------------------------------------------------------------
+
+// Writes until the peer's window and the send buffer are both full.
+fn fill(w: mut &world.World, csock: int, key: u64): int {
+    var queued = 0
+    for t in 0..200 {
+        let buf = arch.virtSliceMut[byte](w.base + world.APP_BUF_OFF, 8192)
+        for i in 0..4096 { buf[i] = patternByte(key, queued + i) }
+        let rc = w.write(0, csock, &buf[0..4096])
+        if rc > 0 { queued += rc }
+        w.step()
+    }
+    if queued <= 100_000 { w.fail("the buffers did not fill") }
+    return queued
+}
+
+// Reads the total bytes of key that the other end of a connection still open sends.
+fn readAll(w: mut &world.World, k: int, s: int, key: u64, total: int) {
+    readRest(w, k, s, key, total, 0, 0)
+}
+
+fn readRest(w: mut &world.World, k: int, s: int, key: u64, total: int, from: int, fromSum: u64) {
+    var got = from
+    var sum = fromSum
+    for t in 0..20_000 {
+        if w.failed || got == total { return }
+        w.step()
+        let _ = drain(w, k, s, key, total, mut &got, mut &sum)
+    }
+    w.fail("the stream stopped short")
+}
+
+// The receiver's window closes and the updates that reopen it are lost.
+fn windowUpdateLost(w: mut &world.World) {
+    w.start()
+    let p = establish(w)
+    if w.failed { return }
+    trouble(w, 9)
+    let n = fill(w, p.csock, 21)
+    w.links[1 * world.NODES + 0].blocked = true
+    var got = 0
+    var sum: u64 = 0
+    for t in 0..200 {
+        w.step()
+        let _ = drain(w, 1, p.ssock, 21, n, mut &got, mut &sum)
+    }
+    if true {
+        // As if a loss recovery was still open when the window shut: it must not hold
+        // the probe back.
+        let n0 = arch.virtSliceMut[net.CoreNet](world.nodeBase(w, 0), 1)
+        let past = n0[0].sockPtrRo(p.csock)[0].sndNxt +% 100_000
+        let e = n0[0].sockExtPtr(p.csock)
+        e[0].caState    = net.TCP_CA_RECOVERY
+        e[0].recoverSeq = past
+    }
+    w.links[1 * world.NODES + 0].blocked = false
+    for t in 0..20_000 {
+        if w.failed || got == n { break }
+        w.step()
+        let _ = drain(w, 1, p.ssock, 21, n, mut &got, mut &sum)
+    }
+    if got != n { w.fail("a lost window update stalled the sender") }
+    closePair(w, p, true)
+}
+
+fn cwnd(w: &world.World, k: int, s: int): u32 {
+    let n = arch.virtSliceMut[net.CoreNet](world.nodeBase(w, k), 1)
+    return n[0].sockExtPtrRo(s)[0].cwnd
+}
+
+// The receiver reads nothing for five minutes. It answers the probes, so the connection
+// stays; a shut window is not congestion, so the sender keeps its rate.
+fn zeroWindowLong(w: mut &world.World) {
+    w.start()
+    let p = establish(w)
+    if w.failed { return }
+    trouble(w, 10)
+    let n = fill(w, p.csock, 22)
+    w.run(3000)
+    let before = cwnd(w, 0, p.csock)
+    for i in 0..300 {
+        w.idle(1000)
+        w.run(2)
+    }
+    if world.sockState(w, 0, p.csock) != net.SOCK_ESTABLISHED { w.fail("a patient sender gave up a live peer") }
+    if cwnd(w, 0, p.csock) < before { w.fail("a shut window was taken for congestion") }
+    // The first data sent into the reopened window is lost: the probes' backoff must not
+    // count against it.
+    w.links[0 * world.NODES + 1].blocked = true
+    var got = 0
+    var sum: u64 = 0
+    for t in 0..100 {
+        w.step()
+        let _ = drain(w, 1, p.ssock, 22, n, mut &got, mut &sum)
+    }
+    w.links[0 * world.NODES + 1].blocked = false
+    readRest(w, 1, p.ssock, 22, n, got, sum)
+    closePair(w, p, true)
+}
+
+// The receiver's window is shut and then it is gone: the sender gives up after a minute
+// of silence, not before.
+fn zeroWindowDead(w: mut &world.World) {
+    w.start()
+    let p = establish(w)
+    if w.failed { return }
+    trouble(w, 11)
+    let _ = fill(w, p.csock, 23)
+    everyLink(w, faults(0, 0, 0, 1, 0, 0))   // nothing but probes in flight when cut off
+    w.run(3000)
+    cut(w, true)
+    for i in 0..40 {
+        w.idle(1000)
+        w.run(2)
+    }
+    if world.sockState(w, 0, p.csock) != net.SOCK_ESTABLISHED { w.fail("gave up too soon") }
+    for i in 0..30 {
+        w.idle(1000)
+        w.run(2)
+    }
+    if world.sockState(w, 0, p.csock) != net.SOCK_CLOSED || pendingErr(w, 0, p.csock) != ETIMEDOUT {
+        w.fail("a dead peer with a shut window was never given up")
+    }
+    closePair(w, p, true)
+}
+
+// The transmit ring is full when a third connection writes, and nothing of it is in
+// flight that an ACK could answer: the data must leave all the same.
+fn txRingFull(w: mut &world.World) {
+    w.start()
+    let lsock = w.listen(1, 8000)
+    let a = connectTo(w, lsock)
+    let b = connectTo(w, lsock)
+    let c = connectTo(w, lsock)
+    if w.failed { return }
+    w.held[0] = true
+    if queue(w, 0, a.csock, 24, 60_000) != 60_000 || queue(w, 0, b.csock, 25, 60_000) != 60_000 ||
+       queue(w, 0, c.csock, 26, 3000) != 3000 {
+        w.fail("the data was not queued whole")
+    }
+    if true {
+        let n = arch.virtSliceMut[net.CoreNet](world.nodeBase(w, 0), 1)
+        if n[0].sockPtrRo(c.csock)[0].sndNxt != n[0].sockPtrRo(c.csock)[0].sndUna {
+            w.fail("the ring had room left")
+        }
+    }
+    w.run(3)
+    w.held[0] = false
+    readAll(w, 1, a.ssock, 24, 60_000)
+    readAll(w, 1, b.ssock, 25, 60_000)
+    readAll(w, 1, c.ssock, 26, 3000)
+    w.close(0, a.csock)
+    w.close(0, b.csock)
+    w.close(0, c.csock)
+    w.close(1, a.ssock)
+    w.close(1, b.ssock)
+    w.close(1, c.ssock)
+    teardown(w)
+}
+
+// ---- the handshake -------------------------------------------------------------
+
+// The last ACK of the handshake is lost and the server speaks first. The SYN-ACK comes
+// again and gets the ACK sent again.
+fn finalAckLost(w: mut &world.World) {
+    w.start()
+    let lsock = w.listen(1, 8000)
+    trouble(w, 0)
+    w.links[1].dropFlags = byte(0x10)
+    w.links[1].dropArmed = true
+    let csock = w.connect(0, system(), world.nodeIp(1), 8000)
+    var ssock = -1
+    for t in 0..10_000 {
+        if ssock >= 0 { break }
+        w.step()
+        ssock = w.accept(1, lsock)
+    }
+    if !w.links[1].dropped { w.fail("the handshake ACK was not dropped") }
+    if ssock < 0 { w.fail("the listener never got the connection"); return }
+    if queue(w, 1, ssock, 20, 20_000) != 20_000 { w.fail("the data was not queued whole") }
+    w.close(1, ssock)
+    readToEnd(w, 0, csock, 20, 20_000)
+    w.close(0, csock)
+    teardown(w)
+}
+
+// Clients whose SYN-ACKs never arrive give up, and so does the listener's side.
+fn halfOpenReaped(w: mut &world.World) {
+    w.start()
+    let lsock = w.listen(1, 8000)
+    trouble(w, 1)
+    w.links[1 * world.NODES + 0].blocked = true
+    let cs = arch.virtSliceMut[int](w.base + world.APP_BUF_OFF + 0x1_0000, 10)
+    for i in 0..10 { cs[i] = w.connect(0, system(), world.nodeIp(1), 8000) }
+    w.run(300)        // long enough for every SYN to get through, loss or not
+    if world.unaccepted(w, 1, lsock) != 10 { w.fail("expected half-open connections") }
+    for i in 0..10 {
+        w.idle(1000)
+        w.run(2)
+    }
+    if world.unaccepted(w, 1, lsock) != 0 || live(w, 1) != 1 { w.fail("half-open connections were kept") }
+    for i in 0..10 {
+        if world.sockState(w, 0, cs[i]) != net.SOCK_CLOSED { w.fail("a client did not give up") }
+        w.close(0, cs[i])
+    }
+    w.links[1 * world.NODES + 0].blocked = false
+    teardown(w)
+}
+
+// ---- resets --------------------------------------------------------------------
+
+const F_FIN: byte = 0x01
+const F_SYN: byte = 0x02
+const F_RST: byte = 0x04
+const F_ACK: byte = 0x10
+
+// A restarted node gets a segment for a connection it does not know: the sender learns
+// at once.
+fn resetAfterRestart(w: mut &world.World) {
+    w.start()
+    let p = establish(w)
+    if w.failed { return }
+    w.crash(1)
+    w.run(5)
+    w.boot(1)
+    w.run(5)
+    trouble(w, 12)
+    if queue(w, 0, p.csock, 30, 100) != 100 { w.fail("the data was not queued") }
+    w.run(2000)
+    if world.sockState(w, 0, p.csock) != net.SOCK_CLOSED || pendingErr(w, 0, p.csock) != ECONNRESET {
+        w.fail("the restarted node did not reset the connection")
+    }
+    w.close(0, p.csock)
+    teardown(w)
+}
+
+// Nothing listens on the port.
+fn connectRefused(w: mut &world.World) {
+    w.start()
+    trouble(w, 13)
+    let csock = w.connect(0, system(), world.nodeIp(1), 9999)
+    w.run(2000)
+    if world.sockState(w, 0, csock) != net.SOCK_CLOSED || pendingErr(w, 0, csock) != ECONNREFUSED {
+        w.fail("a closed port did not refuse the connection")
+    }
+    w.close(0, csock)
+    teardown(w)
+}
+
+// What a segment with no connection gets back, over IPv4 and IPv6 (RFC 9293 3.10.7.1),
+// and how many such answers are given.
+fn resetRules(w: mut &world.World) {
+    w.start()
+    w.run(20)
+    for fam in 0..2 {
+        let v6 = fam == 1
+        let had = w.rsts[1]
+        w.forge(0, 1, 5000, 9999, F_SYN, 1000, 0, v6, false)
+        w.run(3)
+        if w.rsts[1] != had + 1 || w.rstFlags != (F_RST | F_ACK) || w.rstSeq != 0 || w.rstAck != 1001 {
+            w.fail("wrong answer to a SYN for a closed port")
+        }
+        w.forge(0, 1, 5000, 9999, F_ACK, 1000, 5555, v6, false)
+        w.run(3)
+        if w.rsts[1] != had + 2 || w.rstFlags != F_RST || w.rstSeq != 5555 { w.fail("wrong answer to a stray ACK") }
+        w.forge(0, 1, 5000, 9999, F_FIN, 10, 0, v6, false)
+        w.run(3)
+        if w.rsts[1] != had + 3 || w.rstFlags != (F_RST | F_ACK) || w.rstAck != 11 {
+            w.fail("wrong answer to a segment without ACK")
+        }
+        w.forge(0, 1, 5000, 9999, F_RST, 10, 0, v6, false)
+        w.forge(0, 1, 5000, 9999, F_RST | F_ACK, 10, 10, v6, false)
+        w.forge(0, 1, 5000, 9999, F_SYN, 10, 0, v6, true)
+        w.run(3)
+        if w.rsts[1] != had + 3 { w.fail("answered a reset or a broadcast") }
+    }
+    w.run(200)
+    let had = w.rsts[1]
+    for i in 0..30 {                     // 300 within two windows
+        for j in 0..10 { w.forge(0, 1, u16(6000 + i * 10 + j), 9999, F_SYN, 1, 0, false, false) }
+        w.run(2)
+    }
+    w.run(5)
+    let given = w.rsts[1] - had
+    if given < int(net.RST_BURST) || given > 2 * int(net.RST_BURST) { w.fail("resets are not rate limited") }
+    w.run(200)
+    w.forge(0, 1, 5000, 9999, F_SYN, 1, 0, false, false)
+    w.run(3)
+    if w.rsts[1] != had + given + 1 { w.fail("the rate limit did not let up") }
+    teardown(w)
+}
+
+// RFC 5961 3: only the exact next byte resets; elsewhere in the window is challenged.
+fn resetForged(w: mut &world.World) {
+    w.start()
+    let p = establish(w)
+    if w.failed { return }
+    let cport = localPort(w, 0, p.csock)
+    let next = core(w, 1)[0].sockPtrRo(p.ssock)[0].rcvNxt
+    let had = world.frameCount(w)
+    if w.failed { return }
+    w.forge(0, 1, cport, 8000, F_RST, next -% 1000, 0, false, false)
+    w.run(5)
+    if world.frameCount(w) != had { w.fail("answered a reset outside the window") }
+    w.forge(0, 1, cport, 8000, F_RST, next +% 1000, 0, false, false)
+    w.run(5)
+    if world.frameCount(w) != had + 1 { w.fail("a reset inside the window was not challenged") }
+    if world.sockState(w, 1, p.ssock) != net.SOCK_ESTABLISHED { w.fail("a reset off the mark was believed") }
+    w.forge(0, 1, cport, 8000, F_RST, next, 0, false, false)
+    w.run(5)
+    if world.sockState(w, 1, p.ssock) != net.SOCK_CLOSED || pendingErr(w, 1, p.ssock) != ECONNRESET {
+        w.fail("an exact reset was not believed")
+    }
+    // In SYN_SENT it has to acknowledge the SYN.
+    if w.failed { return }
+    let c = w.connect(0, system(), world.nodeIp(1), 8000)
+    w.forge(1, 0, 8000, localPort(w, 0, c), F_RST | F_ACK, 0, 12345, false, false)
+    w.run(20)
+    if world.sockState(w, 0, c) != net.SOCK_ESTABLISHED {
+        w.fail("a reset of another SYN was believed")
+        return
+    }
+    let q = w.accept(1, p.lsock)
+    w.close(0, c)
+    w.close(1, q)
+    w.close(0, p.csock)
+    w.close(1, p.ssock)
+    teardown(w)
+}
+
+// A client restarts and connects again from the same port, while the server still holds
+// the old connection: the challenge and the reset clear it away.
+fn portReuse(w: mut &world.World) {
+    w.start()
+    let lsock = w.listen(1, 8000)
+    let old = w.connectFrom(0, system(), 40_123, world.nodeIp(1), 8000)
+    w.run(10)
+    let oldServer = w.accept(1, lsock)
+    if oldServer < 0 { w.fail("not established"); return }
+    w.crash(0)
+    w.run(5)
+    w.boot(0)
+    w.run(5)
+    trouble(w, 14)
+    let c = w.connectFrom(0, system(), 40_123, world.nodeIp(1), 8000)
+    var s = -1
+    for t in 0..2000 {
+        if s >= 0 && world.sockState(w, 0, c) == net.SOCK_ESTABLISHED { break }
+        w.step()
+        if s < 0 { s = w.accept(1, lsock) }
+    }
+    if s < 0 || world.sockState(w, 0, c) != net.SOCK_ESTABLISHED {
+        w.fail("the port could not be used again")
+        return
+    }
+    if world.sockState(w, 1, oldServer) != net.SOCK_CLOSED { w.fail("the old connection was kept") }
+    w.close(1, oldServer)
+    w.close(0, c)
+    w.close(1, s)
+    teardown(w)
+}
+
+// A client gives up while the SYN-ACK is on its way: its reset frees the half-open
+// child at once, long before the retries run out.
+fn halfOpenReset(w: mut &world.World) {
+    w.start()
+    let lsock = w.listen(1, 8000)
+    w.links[1 * world.NODES + 0].blocked = true
+    let c = w.connect(0, system(), world.nodeIp(1), 8000)
+    w.run(10)
+    if world.unaccepted(w, 1, lsock) != 1 { w.fail("expected a half-open connection") }
+    w.close(0, c)
+    w.links[1 * world.NODES + 0].blocked = false
+    w.run(200)
+    if world.unaccepted(w, 1, lsock) != 0 || live(w, 1) != 1 { w.fail("the reset child was kept") }
+    teardown(w)
+}
+
+// The server has closed and forgotten the connection, but the client's FIN was not yet
+// acknowledged: the reset it draws ends a finished connection, without an error.
+fn finAfterForgotten(w: mut &world.World) {
+    w.start()
+    let p = establish(w)
+    if w.failed { return }
+    w.close(1, p.ssock)
+    w.run(50)
+    w.links[1 * world.NODES + 0].blocked = true
+    w.shutdownWrite(0, p.csock)
+    w.run(100)
+    if live(w, 1) != 1 { w.fail("the server still holds the connection") }
+    w.links[1 * world.NODES + 0].blocked = false
+    w.run(3000)
+    if world.sockState(w, 0, p.csock) != net.SOCK_CLOSED || pendingErr(w, 0, p.csock) != 0 {
+        w.fail("a finished connection ended in an error")
+    }
+    readToEnd(w, 0, p.csock, 0, 0)
+    w.close(0, p.csock)
+    teardown(w)
+}
+
+// ---- netpol.decide ------------------------------------------------------------
+
+// The system, a member of team 1, a tenant of team 2, and a tenant with no team.
+fn caller(i: int): netpol.NetIdent {
+    let team = if i == 1 { u16(1) } else if i == 2 { u16(2) } else { u16(0) }
+    return netpol.NetIdent{ teamId: team, tenant: i != 0 }
+}
+
+// The verdict for one destination, for each kind of caller: an errno, or 0 to allow.
+fn row(w: mut &world.World, want: netpol.NetDst, sys: int, member: int, foreign: int, teamless: int, toIp: u32, toPort: u16) {
+    let pm = world.pmOf(w, 0)
+    let n = arch.virtSliceMut[net.CoreNet](world.nodeBase(w, 0), 1)
+    for i in 0..4 {
+        var got = 0
+        match netpol.decide(&n[0], pm, caller(i), want) {
+            netpol.NetVerdict.Deny(e) { got = int(~e + 1) }
+            netpol.NetVerdict.Allow(d) {
+                // ip 0 stands for a native IPv6 destination, which is passed through.
+                if d.ip != toIp || d.port != toPort { w.fail("netpol resolved to the wrong address") }
+                if d.isV6 && toIp != 0 && !d.ip6.eq(net.ipv6FromV4(toIp)) { w.fail("netpol left a stale IPv6 address") }
+                if d.isVip != ((want.ip & 0xffc0_0000) == 0x6440_0000 || (want.isV6 && want.ip6.isV4Mapped() && (want.ip6.toV4() & 0xffc0_0000) == 0x6440_0000)) {
+                    w.fail("netpol VIP flag")
+                }
+                if d.isVip && (d.serviceId != 11 || d.generation != 7 || d.vipPort != want.port) { w.fail("netpol lost the route's identity") }
+            }
+        }
+        w.event(world.T_CONNECT, i, i, 0, want.ip, u32(want.port), 0, u64(got))
+        let expected = if i == 0 { sys } else if i == 1 { member } else if i == 2 { foreign } else { teamless }
+        if got != expected { w.fail("netpol verdict differs from the table") }
+    }
+}
+
+fn v4(ip: u32, port: u16): netpol.NetDst { return netpol.dst4(ip, port) }
+
+fn v6(hi: u64, lo: u64, port: u16): netpol.NetDst { return netpol.dst6(net.ipv6FromU64BE(hi, lo), port) }
+
+fn mapped(ip: u32, port: u16): netpol.NetDst { return netpol.dst6(net.ipv6FromV4(ip), port) }
+
+fn policyTable(w: mut &world.World) {
+    w.start()
+    let lo: u32 = 0x7f00_0001
+    let peer: u32 = 0x0a2a_000c               // node 1, on the underlay
+    let ext: u32 = 0x5db8_d822
+    let target = world.nodeIp(1)
+    // Routes: teams 0 and 1; team 1 only; a management VIP port; a management target.
+    w.addRoute(0, world.route(0x6440_000a, u16(80), 1, u16(30007), 11, 7, SYSTEM_TEAMS))
+    w.addRoute(0, world.route(0x6440_000b, u16(80), 1, u16(30008), 11, 7, 0x2))
+    w.addRoute(0, world.route(0x6440_000c, u16(9441), 1, u16(30009), 11, 7, ~u64(0)))
+    w.addRoute(0, world.route(0x6440_000d, u16(81), 1, u16(9442), 11, 7, ~u64(0)))
+
+    row(w, v4(ext, 443), 0, 0, 0, 0, ext, u16(443))
+    row(w, v4(0, 8080), 0, 0, 0, 0, lo, u16(8080))
+    row(w, v4(0, 9441), 0, EACCES, EACCES, EACCES, lo, u16(9441))
+    row(w, v4(lo, 9439), 0, 0, 0, 0, lo, u16(9439))
+    row(w, v4(lo, 9440), 0, EACCES, EACCES, EACCES, lo, u16(9440))
+    row(w, v4(lo, 9442), 0, EACCES, EACCES, EACCES, lo, u16(9442))
+    row(w, v4(lo, 9443), 0, 0, 0, 0, lo, u16(9443))
+    row(w, v4(lo, 29999), 0, 0, 0, 0, lo, u16(29999))
+    row(w, v4(lo, 30000), 0, EACCES, EACCES, EACCES, lo, u16(30000))
+    row(w, v4(lo, 39999), 0, EACCES, EACCES, EACCES, lo, u16(39999))
+    row(w, v4(lo, 40000), 0, 0, 0, 0, lo, u16(40000))
+    row(w, v4(peer, 30007), 0, EACCES, EACCES, EACCES, peer, u16(30007))
+    row(w, v4(peer, 443), 0, 0, 0, 0, peer, u16(443))
+
+    row(w, v4(0x6440_000a, 80), 0, 0, EACCES, 0, target, u16(30007))
+    row(w, v4(0x6440_000b, 80), EACCES, 0, EACCES, EACCES, target, u16(30008))
+    row(w, v4(0x6440_000c, 9441), 0, EACCES, EACCES, EACCES, target, u16(30009))
+    row(w, v4(0x6440_000d, 81), 0, EACCES, EACCES, EACCES, target, u16(9442))
+    row(w, v4(0x6440_000a, 81), ECONNREFUSED, ECONNREFUSED, ECONNREFUSED, ECONNREFUSED, 0, u16(0))
+    row(w, v4(0x647f_ffff, 80), ECONNREFUSED, ECONNREFUSED, ECONNREFUSED, ECONNREFUSED, 0, u16(0))
+    row(w, v4(0x6480_0000, 80), 0, 0, 0, 0, 0x6480_0000, u16(80))
+    row(w, v4(0x643f_ffff, 80), 0, 0, 0, 0, 0x643f_ffff, u16(80))
+
+    // Native IPv6, and the unspecified address standing for loopback.
+    row(w, v6(0, 1, 9441), 0, EACCES, EACCES, EACCES, 0, u16(9441))
+    row(w, v6(0, 1, 443), 0, 0, 0, 0, 0, u16(443))
+    row(w, v6(0, 0, 9442), 0, EACCES, EACCES, EACCES, 0, u16(9442))
+    row(w, v6(0x2001_0db8_0000_0000, 1, 30000), 0, EACCES, EACCES, EACCES, 0, u16(30000))
+    row(w, v6(0x2001_0db8_0000_0000, 1, 443), 0, 0, 0, 0, 0, u16(443))
+
+    // IPv4-mapped addresses follow the IPv4 rules.
+    row(w, mapped(lo, 9440), 0, EACCES, EACCES, EACCES, lo, u16(9440))
+    row(w, mapped(peer, 30007), 0, EACCES, EACCES, EACCES, peer, u16(30007))
+    row(w, mapped(ext, 443), 0, 0, 0, 0, ext, u16(443))
+    row(w, mapped(0x6440_000a, 80), 0, 0, EACCES, 0, target, u16(30007))
+    row(w, mapped(0x6440_000b, 80), EACCES, 0, EACCES, EACCES, target, u16(30008))
+    row(w, mapped(0x6440_0909, 80), ECONNREFUSED, ECONNREFUSED, ECONNREFUSED, ECONNREFUSED, 0, u16(0))
+    row(w, mapped(0, 9441), 0, EACCES, EACCES, EACCES, lo, u16(9441))
+    teardown(w)
+}
+
+// ---- known gaps of the kernel stack --------------------------------------------
+// Each case asks for what TCP should do and reports whether the stack still does not.
+// Clean links: the one loss each needs is placed by hand.
+
+type Pair = value record {
+    lsock: int
+    csock: int
+    ssock: int
+}
+
+// A connection from node 0 to a listener on node 1. The cluster is already up.
+fn establish(w: mut &world.World): Pair {
+    let lsock = w.listen(1, 8000)
+    return connectTo(w, lsock)
+}
+
+fn connectTo(w: mut &world.World, lsock: int): Pair {
+    return connectNode(w, 1, lsock)
+}
+
+fn connectNode(w: mut &world.World, node: int, lsock: int): Pair {
+    let csock = w.connect(0, system(), world.nodeIp(node), 8000)
+    var ssock = -1
+    for t in 0..500 {
+        if ssock >= 0 { break }
+        w.step()
+        ssock = w.accept(node, lsock)
+    }
+    if ssock < 0 || csock < 0 { w.fail("could not establish a connection") }
+    w.run(10)
+    return Pair{ lsock: lsock, csock: csock, ssock: ssock }
+}
+
+fn closePair(w: mut &world.World, p: Pair, client: bool) {
+    if client { w.close(0, p.csock) }
+    if p.ssock >= 0 { w.close(1, p.ssock) }
+    teardown(w)
+}
+
+// Two connections to one service, and one of them is closed. Its last segments find
+// no socket and are answered with a stale notice, which must not touch the other.
+fn vipSiblings(w: mut &world.World) {
+    w.start()
+    let vip = u32(0x6440_000a)
+    let lsock = w.listenVip(1, vip, u16(80), u16(30007), 11, 1)
+    w.addRoute(0, world.route(vip, u16(80), 1, u16(30007), 11, 1, SYSTEM_TEAMS))
+    let one = connectVip(w, lsock, vip)
+    let two = connectVip(w, lsock, vip)
+    if w.failed { return }
+    w.close(0, one.csock)
+    w.run(5)
+    w.close(1, one.ssock)
+    w.run(20)
+    let buf = arch.virtSliceMut[byte](w.base + world.APP_BUF_OFF, 100)
+    for i in 0..100 { buf[i] = byte(i) }
+    let _ = w.write(0, two.csock, &buf[0..100])
+    w.run(100)
+    if w.read(1, two.ssock, mut &buf[0..100]) != 100 || world.sockState(w, 0, two.csock) != net.SOCK_ESTABLISHED {
+        w.fail("closing one connection broke another to the same service")
+    }
+    w.close(0, two.csock)
+    w.run(5)
+    w.close(1, two.ssock)
+    teardown(w)
+}
+
+// ---- the list -------------------------------------------------------------------
+
+pub fn name(i: int): &str {
+    return match i {
+        0 { "clean" }
+        1 { "loss" }
+        2 { "delay-jitter" }
+        3 { "reorder" }
+        4 { "duplicate" }
+        5 { "bandwidth" }
+        6 { "handshake-loss" }
+        7 { "half-close" }
+        8 { "mixed" }
+        9 { "vip-lexwire" }
+        10 { "vip-siblings" }
+        11 { "partition" }
+        12 { "crash-restart" }
+        13 { "policy-table" }
+        14 { "final-ack-lost" }
+        15 { "half-open-reaped" }
+        16 { "reset-after-restart" }
+        17 { "connect-refused" }
+        18 { "reset-rules" }
+        19 { "reset-forged" }
+        20 { "port-reuse" }
+        21 { "half-open-reset" }
+        22 { "fin-after-forgotten" }
+        23 { "close-fin-lost" }
+        24 { "close-queued" }
+        25 { "shutdown-queued" }
+        26 { "shutdown-resend" }
+        27 { "shutdown-ack-lost" }
+        28 { "retransmit-overlap" }
+        29 { "shutdown-early" }
+        30 { "window-update-lost" }
+        31 { "zero-window-long" }
+        32 { "zero-window-dead" }
+        33 { "tx-ring-full" }
+        34 { "close-slow-reader" }
+        35 { "close-partitioned" }
+        36 { "close-simultaneous" }
+        37 { "close-rebind" }
+        38 { "close-orphan-limit" }
+        else { "close-late-data" }
+    }
+}
+
+fn status(present: bool): u64 {
+    return if present { world.ST_XFAIL } else { world.ST_XPASS }
+}
+
+// Runs case i on the world; returns its status if nothing failed.
+pub fn run(w: mut &world.World, i: int): u64 {
+    match i {
+        0 { transfer(w, faults(0, 0, 0, 1, 0, 0)) }
+        1 { transfer(w, faults(50, 0, 0, 1, 0, 0)) }
+        2 { transfer(w, faults(0, 0, 0, 5, 10, 0)) }
+        3 { transfer(w, faults(0, 0, 100, 2, 0, 0)) }
+        4 { transfer(w, faults(0, 100, 0, 1, 0, 0)) }
+        5 { transfer(w, faults(0, 0, 0, 2, 0, 3000)) }
+        6 { handshakeLoss(w) }
+        7 { halfClose(w) }
+        8 { mixed(w) }
+        9 { vipLexwire(w) }
+        10 { vipSiblings(w) }
+        11 { partition(w) }
+        12 { crashRestart(w) }
+        13 { policyTable(w) }
+        14 { finalAckLost(w) }
+        15 { halfOpenReaped(w) }
+        16 { resetAfterRestart(w) }
+        17 { connectRefused(w) }
+        18 { resetRules(w) }
+        19 { resetForged(w) }
+        20 { portReuse(w) }
+        21 { halfOpenReset(w) }
+        22 { finAfterForgotten(w) }
+        23 { closeFinLost(w) }
+        24 { closeQueued(w) }
+        25 { shutdownQueued(w) }
+        26 { shutdownResend(w) }
+        27 { shutdownAckLost(w) }
+        28 { retransmitOverlap(w) }
+        29 { shutdownEarly(w) }
+        30 { windowUpdateLost(w) }
+        31 { zeroWindowLong(w) }
+        32 { zeroWindowDead(w) }
+        33 { txRingFull(w) }
+        34 { closeSlowReader(w) }
+        35 { closePartitioned(w) }
+        36 { closeSimultaneous(w) }
+        37 { closeRebind(w) }
+        38 { closeOrphanLimit(w) }
+        else { closeLateData(w) }
+    }
+    return world.ST_OK
+}

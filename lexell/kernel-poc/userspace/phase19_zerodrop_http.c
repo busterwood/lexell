@@ -13,7 +13,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define SYS_LEXELL_KEXEC_CORE 456
+#define SYS_LEXELL_KEXEC_CORE 1456
 
 static inline int64_t raw_syscall1(uint64_t n, uint64_t a1) {
     int64_t ret;

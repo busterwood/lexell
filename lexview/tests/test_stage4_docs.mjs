@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { resolveImageUri } from "../web/lexw-runner.js";
+import { resolveImageUri, resolveLexWUrl } from "../web/lexw-runner.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const wasmPath = path.join(__dirname, "..", "web", "lexview.wasm");
@@ -110,7 +110,6 @@ assert.ok(joined.includes("Benchmark Summary"), "H4 heading must render");
 assert.ok(joined.includes("Area") && joined.includes("Compile") && joined.includes("24.8 ms"), "Table header and body cells must render");
 assert.ok(joined.includes("lxlc"), "Inline code inside table cell must render");
 assert.ok(joined.includes("details"), "Inline link inside table cell must render");
-assert.ok(joined.includes("mermaid") && joined.includes("flowchart LR"), "Mermaid block must render with badge");
 
 // Verify table column ordering: Area.x < Lexell.x < Baseline.x < Notes.x
 const hdrArea = texts.find((t) => t.text === "Area");
@@ -121,15 +120,27 @@ assert.ok(hdrArea && hdrLexell && hdrBaseline && hdrNotes, "All 4 table header c
 assert.ok(hdrArea.x < hdrLexell.x && hdrLexell.x < hdrBaseline.x && hdrBaseline.x < hdrNotes.x,
   `Table columns must be strictly ordered left-to-right: ${hdrArea.x}, ${hdrLexell.x}, ${hdrBaseline.x}, ${hdrNotes.x}`);
 assert.ok(hdrNotes.x - hdrBaseline.x < 300 && (hdrArea.x < hdrLexell.x), "Proportional column widths applied");
-console.log(`PASS [1/4] BLK_TABLE + BLK_H4 + mermaid parsed & laid out (cols at x=${hdrArea.x.toFixed(0)}, ${hdrLexell.x.toFixed(0)}, ${hdrBaseline.x.toFixed(0)}, ${hdrNotes.x.toFixed(0)})`);
+console.log(`PASS [1/7] BLK_TABLE + BLK_H4 parsed & laid out (cols at x=${hdrArea.x.toFixed(0)}, ${hdrLexell.x.toFixed(0)}, ${hdrBaseline.x.toFixed(0)}, ${hdrNotes.x.toFixed(0)})`);
 
-// 2. Verify all 3 BLK_IMAGE slots + 1 BLK_VIDEO slot with poster/title metadata
+// 2. Verify all 3 BLK_IMAGE slots + 1 BLK_VIDEO slot + 1 Mermaid .lexw SLOT_EMBED
 const slots = readSlots();
-assert.equal(slots.length, 4, `expected 4 slots (3 image + 1 video), got ${slots.length}`);
+assert.equal(slots.length, 5, `expected 5 slots (3 image + 1 video + 1 mermaid .lexw), got ${slots.length}`);
 const imgSlots = slots.filter((s) => s.kind === 3);
 const vidSlots = slots.filter((s) => s.kind === 2);
+const embSlots = slots.filter((s) => s.kind === 1);
 assert.equal(imgSlots.length, 3, "Expected 3 SLOT_IMAGE slots");
 assert.equal(vidSlots.length, 1, "Expected 1 SLOT_VIDEO slot");
+assert.equal(embSlots.length, 1, "Expected 1 SLOT_EMBED slot for mermaid .lexw");
+
+const mmdSlot = embSlots[0];
+assert.equal(mmdSlot.uri, "./widgets/mermaid.lexw.wasm");
+assert.equal(resolveLexWUrl(mmdSlot.uri), "./widgets/mermaid.lexw.wasm");
+assert.equal(resolveLexWUrl("https://cdn.example.org/sim/cap-partition.lexw"), "./widgets/cap-partition.lexw.wasm");
+assert.equal(ex.lv_stat(2, mmdSlot.slotId), 1, "mermaid slot deferMode must be DEFER_VISIBLE (1)");
+const mmdMetaLen = ex.lv_stat(10, mmdSlot.slotId);
+assert.ok(mmdMetaLen > 0, "mermaid slot must carry raw Mermaid source in cold slot metadata");
+const mmdMeta = readStr(ex.lv_stat(11, 0) >>> 0, mmdMetaLen);
+assert.ok(mmdMeta.includes("flowchart LR") && mmdMeta.includes("A[LexDoc] --> B[WebGL2]"), `unexpected mermaid meta: ${mmdMeta}`);
 
 const chartSlot = imgSlots[0];
 assert.equal(chartSlot.uri, "./media/compile-dark.svg|./media/compile-light.svg");
@@ -271,6 +282,68 @@ const docBody = brandedTexts.find((t) => t.text.includes("Calm"));
 assert.ok(brandTitle && (brandTitle.style & 32) !== 0, "Text font=display must emit STYLE_DISPLAY (32)");
 assert.ok(docH1 && (docH1.style & 32) !== 0, "LexDoc H1 must emit STYLE_DISPLAY (32)");
 assert.ok(docBody && (docBody.style & 64) !== 0, "LexDoc body must emit STYLE_SERIF (64) when serif font declared");
-console.log(`PASS [6/6] Custom <Theme scheme=light|dark> + <Font role=display|body|serif> + 0x27/0x28 TLV round-trip verified (${tlvLen1} B)`);
+console.log(`PASS [6/7] Custom <Theme scheme=light|dark> + <Font role=display|body|serif> + 0x27/0x28 TLV round-trip verified (${tlvLen1} B)`);
+
+// 7. Verify standalone zero-network mermaid.lexw.wasm (2 imports only, all repo diagrams, source toggle & 0 B heap drift)
+const mmdWasmPath = path.join(__dirname, "..", "web", "widgets", "mermaid.lexw.wasm");
+const mmdBytes = fs.readFileSync(mmdWasmPath);
+const mmdMod = await WebAssembly.compile(mmdBytes);
+const mmdImports = WebAssembly.Module.imports(mmdMod);
+assert.equal(mmdImports.length, 2, `mermaid.lexw.wasm must have strictly 2 imports (Red Line #5), got ${mmdImports.map((i) => i.name).join(",")}`);
+let mmdMem = null;
+const mmdInst = await WebAssembly.instantiate(mmdMod, {
+  env: {
+    wasm_trap(ptr, len) { throw new Error(`mermaid.lexw trap: ${mmdMem ? decoder.decode(new Uint8Array(mmdMem.buffer, ptr >>> 0, len >>> 0)) : ptr}`); },
+    host_measure_text(ptr, len, sz, st) {
+      if (!mmdMem || len <= 0) return 0;
+      const s = decoder.decode(new Uint8Array(mmdMem.buffer, ptr >>> 0, len >>> 0));
+      return Math.max(1, Math.round(Array.from(s).length * sz * ((st & 4) ? 0.6 : 0.56) * 16));
+    },
+  },
+});
+const mx = mmdInst.exports;
+mmdMem = mx.memory;
+mx.lexw_init(760, 340);
+mx.lexw_set_theme(0xffffffff | 0, 0xfff9f5f1 | 0, 0xffe1d5cb | 0, 0xff2a170f | 0, 0xff695547 | 0, 0xffeb6325 | 0, 0xff4aa316 | 0, 0xff0977d9 | 0, 0xff2626dc | 0);
+
+function setMmdInput(src) {
+  const enc = encoder.encode(src);
+  const p = mx.wasm_alloc(Math.max(1, enc.length));
+  if (enc.length > 0) new Uint8Array(mmdMem.buffer, p >>> 0, enc.length).set(enc);
+  try { return mx.lexw_set_input(p, enc.length); } finally { mx.wasm_free(p); }
+}
+
+// Test every real Mermaid diagram across all top-level docs (including all 4 in LEXDB.md)
+const repoRoot = path.join(__dirname, "..", "..");
+let totalDiagrams = 0;
+for (const fname of fs.readdirSync(repoRoot).filter((f) => f.endsWith(".md")).sort()) {
+  const md = fs.readFileSync(path.join(repoRoot, fname), "utf-8");
+  for (const m of md.matchAll(/```mermaid\r?\n([\s\S]*?)```/g)) {
+    const kind = setMmdInput(m[1].trim());
+    assert.ok(kind === 1 || kind === 2, `${fname} diagram must parse as flowchart(1) or sequence(2), got ${kind}`);
+    mx.lexw_render();
+    assert.ok(mx.lexw_quads_count() >= 4, `${fname} diagram must emit quads`);
+    assert.ok(mx.lexw_vecs_count() >= 1, `${fname} diagram must emit vector primitives`);
+    assert.ok(mx.lexw_texts_count() >= 3, `${fname} diagram must emit labels`);
+    totalDiagrams++;
+  }
+}
+assert.ok(totalDiagrams >= 12, `expected >= 12 repo mermaid diagrams tested, got ${totalDiagrams}`);
+
+// Interactive Source <-> Diagram toggle
+assert.equal(mx.lexw_state(5), 0, "must start in Diagram view");
+assert.equal(mx.lexw_pointer_down(725, 14), 1, "clicking Source button must toggle view");
+assert.equal(mx.lexw_state(5), 1, "must now be in Source view");
+mx.lexw_render();
+assert.equal(mx.lexw_pointer_down(725, 14), 1, "clicking Diagram button must toggle back");
+assert.equal(mx.lexw_state(5), 0, "must return to Diagram view");
+
+// Zero heap drift over 250 consecutive renders
+mx.lexw_render();
+const mmdHeap0 = mx.wasm_heap_used();
+for (let i = 0; i < 250; i++) mx.lexw_render();
+const mmdHeap1 = mx.wasm_heap_used();
+assert.equal(mmdHeap1, mmdHeap0, `mermaid.lexw heap grew over 250 renders: ${mmdHeap0} -> ${mmdHeap1}`);
+console.log(`PASS [7/7] Zero-network mermaid.lexw.wasm verified (2 imports, ${totalDiagrams} repo diagrams rendered, Source toggle, 0 B heap drift, ${(mmdBytes.length / 1024).toFixed(1)} KiB raw)`);
 
 console.log("\nALL STAGE 4 LEXDOC TABLE & IMAGE TESTS PASSED!");

@@ -271,6 +271,7 @@ pub const SYNTH_PROC_FB: u32         = 4
 pub const SYNTH_PROC_ACPI: u32       = 5
 pub const SYNTH_PROC_PCI: u32        = 6
 pub const SYNTH_PROC_FFDC_LBR: u32   = 7
+pub const SYNTH_PROC_CRASH: u32      = 8
 pub const SYNTH_SYS_DIR_BASE: u32    = 16
 pub const SYNTH_SYS_FILE_BASE: u32   = 32
 pub const SYNTH_PROC_GFILE_BASE: u32 = 64
@@ -753,10 +754,11 @@ pub type Tcb = extern value record {
     pub niceVal: i32
     pub ioprioVal: u16
     pub sid: u16
-    pub clearChildTid: u64
     pub isThread: bool
     pub isDaemon: bool
     pub tgid: u16
+    pub clearChildTid: u64
+    pub gsBase: u64            // +608 : TCB_GSBASE (user MSR_KERNEL_GS_BASE)
     pub state: TaskState
     pub cont: SyscallCont
     pub sigHandlers: [64]u64
@@ -956,8 +958,10 @@ pub type CoreLocal = extern value record {
     pub inputIrqPending: byte      // +632 : CL_INPUT_IRQ_PENDING
     pub lexVmPendingExit: byte     // +633 : CL_LEXVM_PENDING_EXIT
     pub inboundPendingReady: byte  // +634 : CorePeerTable.inboundPending ready
-    pub padHot: [5]byte            // +635..639 (aligns fsCache to 64B boundary +640)
-    pub fsCache: lexfs.CoreLexFsCache // +640..959 (320 B = 5 x 64B cache lines)
+    pub padHot: [5]byte            // +635..639
+    pub activeGsBase: u64          // +640..647 : CL_ACTIVE_GS (cached user MSR_KERNEL_GS_BASE)
+    pub padHotGs: [56]byte         // +648..703 (aligns fsCache to 64B boundary +704)
+    pub fsCache: lexfs.CoreLexFsCache // +704..1023 (320 B = 5 x 64B cache lines)
     pub eevdfVclock: u64           // +960
     pub eevdfTotalWeight: u64      // +968
     pub eevdfPicks: u64            // +976
@@ -1428,7 +1432,20 @@ pub fn (c: mut &CoreLocal) ensureTcbSlot(pm: arch.PhysMapper, slot: int): bool {
     return true
 }
 
-pub fn (c: mut &CoreLocal) allocTcbSlot(pm: arch.PhysMapper): int {
+// Claims a Free slot for a new task that runs under ctx; -1 if none can be had.
+// A slot keeps its last task's ServiceCtx and request seq until it is claimed
+// again, so both are renewed here: the seq first, so that a core that reads the
+// new context on behalf of the old task also sees that task gone (isProxySender).
+pub fn (c: mut &CoreLocal) allocTcbSlot(pm: arch.PhysMapper, ctx: ServiceCtx): int {
+    let slot = c.findFreeTcbSlot(pm)
+    if slot < 0 { return -1 }
+    c.tcbPtr(slot)[0].proxyReqSeq = c.allocRpcSeq()
+    arch.mfence()
+    if !c.setServiceCtx(pm, slot, ctx) { return -1 }
+    return slot
+}
+
+fn (c: mut &CoreLocal) findFreeTcbSlot(pm: arch.PhysMapper): int {
     let curCap = if c.tcbCap != 0 { int(c.tcbCap) } else { BOOT_TCBS }
     for i in 0..curCap {
         if i == 255 { continue }
@@ -1452,6 +1469,18 @@ pub fn (c: mut &CoreLocal) allocTcbSlot(pm: arch.PhysMapper): int {
         }
     }
     return -1
+}
+
+// For another core running a socket call for this one: true while slot still
+// holds the task that sent request seq from address space cr3. Teardown clears
+// cr3, and allocTcbSlot changes the seq. Read what belongs to the task first.
+pub fn (c: &CoreLocal) isProxySender(slot: int, seq: u32, cr3: u64): bool {
+    // The chunk of a high slot is freed once all its tasks are dead.
+    if slot >= BOOT_TCBS && (c.tcbDirPhys == 0 || arch.virtSlice[u64](c.hhdmBase + c.tcbDirPhys, 256)[slot >> 5] == 0) {
+        return false
+    }
+    let t = c.tcbPtrRo(slot)
+    return arch.loadAcquireU32(&t[0].proxyReqSeq) == seq && arch.loadAcquireU64(&t[0].regs.cr3) == cr3
 }
 
 pub fn (c: mut &CoreLocal) reclaimDynamicTcbSlabs(pm: arch.PhysMapper) {
@@ -2862,9 +2891,17 @@ pub fn (c: &CoreLocal) getServiceCtx(pm: arch.PhysMapper, idx: int): ServiceCtx 
     return pm.sliceMut[ServiceCtx](cp, 32)[idx & 31]
 }
 
+fn isZeroServiceCtx(s: &ServiceCtx): bool {
+    return s.serviceId == 0 && s.serviceGen == 0 && s.virtualIp == 0 && s.wirePort == 0 &&
+        s.rootLen == 0 && s.uid == 0 && s.gid == 0 && s.maxTasks == 0 && s.isolationFlags == 0 &&
+        s.logicalPort == 0 && s.auxPort == 0 && s.teamId == 0
+}
+
+// Storage is allocated on the first non-zero context: unallocated reads as zero.
 pub fn (c: mut &CoreLocal) setServiceCtx(pm: arch.PhysMapper, idx: int, ctx: ServiceCtx): bool {
     if idx < BOOT_TCBS {
         if c.serviceCtxPhys == 0 {
+            if isZeroServiceCtx(&ctx) { return true }
             match c.pool.allocOrderZeroed(pm, 3) {
                 Some(p) { c.serviceCtxPhys = p }
                 None    { return false }
@@ -2874,6 +2911,7 @@ pub fn (c: mut &CoreLocal) setServiceCtx(pm: arch.PhysMapper, idx: int, ctx: Ser
         return true
     }
     if c.extraSvcDirPhys == 0 {
+        if isZeroServiceCtx(&ctx) { return true }
         match c.pool.allocZeroed(pm) {
             Some(p) { c.extraSvcDirPhys = p }
             None    { return false }
@@ -2882,6 +2920,7 @@ pub fn (c: mut &CoreLocal) setServiceCtx(pm: arch.PhysMapper, idx: int, ctx: Ser
     let d = pm.sliceMut[u64](c.extraSvcDirPhys, 128)
     let ch = idx >> 5
     if d[ch] == 0 {
+        if isZeroServiceCtx(&ctx) { return true }
         match c.pool.allocZeroed(pm) {
             Some(p) { d[ch] = p }
             None    { return false }

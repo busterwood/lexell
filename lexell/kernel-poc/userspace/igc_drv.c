@@ -3,7 +3,7 @@
  *   - Supports PCI vendor 0x8086, device IDs 0x15f2 (I225-LM), 0x15f3 (I225-V),
  *     0x125b (I226-LM), 0x125c (I226-V)
  *   - 4 TX / 4 RX descriptor rings + MSI-X vector routing
- *   - Attaches lock-free L2 Ethernet SPSC ring pair to CoreNet via SYS_LEXELL_NETDEV_ATTACH (475)
+ *   - Attaches lock-free L2 Ethernet SPSC ring pair to CoreNet via SYS_LEXELL_NETDEV_ATTACH (1475)
  *
  * CLI: igc_drv [bdf_hex_or_auto] [target_core] [--bridge] [--ready-fd <fd>]
  */
@@ -18,13 +18,13 @@
 #include <time.h>
 #include <unistd.h>
 
-#define SYS_LEXELL_SETUP_RINGS      450L
-#define SYS_LEXELL_PARK             451L
-#define SYS_LEXELL_VFIO_CLAIM       460L
-#define SYS_LEXELL_VFIO_BIND_IRQ    461L
-#define SYS_LEXELL_VFIO_RELEASE     462L
-#define SYS_LEXELL_VFIO_POLL_FAULTS 463L
-#define SYS_LEXELL_NETDEV_ATTACH    475L
+#define SYS_LEXELL_SETUP_RINGS      1450L
+#define SYS_LEXELL_PARK             1451L
+#define SYS_LEXELL_VFIO_CLAIM       1460L
+#define SYS_LEXELL_VFIO_BIND_IRQ    1461L
+#define SYS_LEXELL_VFIO_RELEASE     1462L
+#define SYS_LEXELL_VFIO_POLL_FAULTS 1463L
+#define SYS_LEXELL_NETDEV_ATTACH    1475L
 
 #define LXL_CQE_F_IRQ               (1U << 0)
 #define CQ_RING_MASK                255U

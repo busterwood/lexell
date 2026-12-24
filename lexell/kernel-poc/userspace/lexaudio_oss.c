@@ -1,7 +1,7 @@
 /* userspace/lexaudio_oss.c -- Ring-3 /dev/dsp OSS Compatibility Daemon via LEXFS_MOUNT_F_RESMGR.
  *
  * Mounts /dev/dsp in the POSIX namespace using LexKernel's 32-slot pipelined
- * Ring-3 Resource Manager (SYS_LEXELL_FS_MOUNT=465, LEXFS_MOUNT_F_RESMGR|V4)
+ * Ring-3 Resource Manager (SYS_LEXELL_FS_MOUNT=1465, LEXFS_MOUNT_F_RESMGR|V4)
  * with ZERO Ring-0 audio code, bridging open/ioctl/write/poll/close straight
  * into lexaudiod.
  *
@@ -29,8 +29,8 @@
 
 #include "lexaudio_proto.h"
 
-#define SYS_LEXELL_FS_MOUNT     465L
-#define SYS_LEXELL_FS_POLL      466L
+#define SYS_LEXELL_FS_MOUNT     1465L
+#define SYS_LEXELL_FS_POLL      1466L
 
 #define LEXFS_SHM_MAGIC         0x4C584653U
 #define LEXFS_SHM_VERSION_V4    4U

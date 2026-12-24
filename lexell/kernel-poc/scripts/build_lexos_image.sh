@@ -815,11 +815,21 @@ fi
 install_lxl_musl_static() {
     local outname="$1" relsrc="$2"; shift 2
     local srcpath="${REPO_ROOT}/${relsrc}"
+    local stub="${WORK_DIR}/lxl_musl_stubs.c"
+    if [ ! -f "${stub}" ]; then
+        cat > "${stub}" <<'EOF'
+#include <stdint.h>
+__attribute__((weak)) int64_t lxllib_json_skip_space(const void* s, int64_t pos, int64_t n) { (void)s; (void)pos; (void)n; return -1; }
+__attribute__((weak)) int64_t lxllib_json_scan_plain_ascii(const void* s, int64_t pos, int64_t n) { (void)s; (void)pos; (void)n; return -2; }
+__attribute__((weak)) int64_t lxllib_json_skip_string(const void* s, int64_t pos, int64_t n) { (void)s; (void)pos; (void)n; return -2; }
+__attribute__((weak)) int64_t lxllib_json_skip_container(const void* s, int64_t pos, int64_t n) { (void)s; (void)pos; (void)n; return -2; }
+EOF
+    fi
     if [ -f "${srcpath}" ] && [ -x "${LEXELLC}" ] && command -v "${MUSL_GCC}" >/dev/null 2>&1; then
         if LXL_LIB="${LXL_LIB}" "${LEXELLC}" "${srcpath}" -L "${LXL_LIB}" --emit-c \
                 >"${WORK_DIR}/${outname}.c" 2>"${WORK_DIR}/${outname}_build.log" && \
            "${MUSL_GCC}" -static -O2 -std=gnu11 -fno-strict-aliasing -w \
-                "${WORK_DIR}/${outname}.c" -o "${WORK_DIR}/${outname}" -lm \
+                "${WORK_DIR}/${outname}.c" "${stub}" -o "${WORK_DIR}/${outname}" -lm \
                 >>"${WORK_DIR}/${outname}_build.log" 2>&1; then
             install_exe "${outname}" "${WORK_DIR}/${outname}"
             return
@@ -831,7 +841,7 @@ install_lxl_musl_static() {
 }
 
 # Lexell command binaries.
-for app in lxa lexdb sqlsh psql httpd cmark lexctl lexrun; do
+for app in lxa lexdb sqlsh psql httpd cmark lexctl lexrun lexdiag lexnetcfg lexcored lexremote; do
     install_lxl_cmd "${app}" "lexell/cmd/${app}.lxl" "${app}"
 done
 install_lxl_musl_static jq "lexell/cmd/jq.lxl" jq
@@ -851,7 +861,7 @@ install_lxl_cmd sqlstudio "sqlstudio/sqlstudio.lxl" sqlstudio
 # Ring-3 drivers + lexfsd userspace copy (boot module already in ESP).
 if [ -x "${MUSL_GCC}" ] || command -v "${MUSL_GCC}" >/dev/null 2>&1; then
     if install_exe lexfsd "${ESP_ROOT}/boot/lexfsd.elf"; then :; else skip_item "lexfsd" "binary missing"; fi
-    for drv in xhci_drv e1000e_drv igc_drv hda_drv lexaudio_oss; do
+    for drv in xhci_drv e1000e_drv igc_drv hda_drv lexaudio_oss lexgrowfs; do
         src="${KERNEL_POC}/userspace/${drv}.c"
         if [ -f "${src}" ]; then
             if "${MUSL_GCC}" -static -O2 "${src}" -o "${WORK_DIR}/${drv}" >"${WORK_DIR}/${drv}_build.log" 2>&1; then
@@ -1288,10 +1298,14 @@ emit_limine_entry() {
         emit_limine_entry "LexOS Diagnostics (1920x1080)" "${RESOLUTION}" "lexinit desktop"
         emit_limine_entry "LexOS Diagnostics (native video)" "" "lexinit desktop"
         emit_limine_entry "LexOS Diagnostics (1024x768)" "1024x768x32" "lexinit desktop"
+        emit_limine_entry "LexOS Headless Server" "${RESOLUTION}" "lexinit server"
+    elif [ "${RESOLVED_MODE}" = "server" ]; then
+        emit_limine_entry "LexOS Headless Server" "${RESOLUTION}" "lexinit server"
+        emit_limine_entry "LexOS Desktop" "${RESOLUTION}" "lexinit desktop"
     else
         emit_limine_entry "LexOS Desktop" "${RESOLUTION}" "lexinit desktop"
+        emit_limine_entry "LexOS Headless Server" "${RESOLUTION}" "lexinit server"
     fi
-    emit_limine_entry "LexOS Headless Server" "${RESOLUTION}" "lexinit server"
     emit_limine_entry "LexOS Recovery Shell" "" "lexinit recovery"
 } > "${ESP_ROOT}/boot/limine.conf"
 

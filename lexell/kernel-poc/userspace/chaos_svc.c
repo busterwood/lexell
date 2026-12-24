@@ -24,8 +24,8 @@
 #include <time.h>
 #include <unistd.h>
 
-#define SYS_LEXELL_FS_MOUNT     465
-#define SYS_LEXELL_FS_POLL      466
+#define SYS_LEXELL_FS_MOUNT     1465
+#define SYS_LEXELL_FS_POLL      1466
 
 #define LEXFS_SHM_V4_PAGES      7U
 #define LEXFS_SHM_V4_SIZE       (LEXFS_SHM_V4_PAGES * 4096U)

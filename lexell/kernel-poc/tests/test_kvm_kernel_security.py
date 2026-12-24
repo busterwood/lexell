@@ -145,6 +145,7 @@ def main() -> int:
 
         required = [
             "[sec_probe] PASS: creds, cap drop, signals, sethostname, cross-core threads",
+            "[sec_probe] PASS: Linux syscalls 450..468 return -ENOSYS; native 1452/1468 succeed",
             "[sec_probe] PASS: PR_SET_NO_NEW_PRIVS & SYS_LEXELL_SET_SANDBOX",
             "[sec_probe] PASS: VFS DAC, chown, stat uid/gid, traversal, sticky bit",
             "[sec_probe] PASS: LexFS DAC, chown, stat uid/gid, traversal, sticky bit",

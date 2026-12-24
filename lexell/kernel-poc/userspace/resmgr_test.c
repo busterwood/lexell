@@ -3,7 +3,7 @@
  *
  * Exercises:
  *   1. Mounting /dev/lexres_test with LEXFS_MOUNT_F_RESMGR | LEXFS_MOUNT_F_V4 (5)
- *      via SYS_LEXELL_FS_MOUNT (465) with lightweight arenas (bulk_wr/bulk_rd = 0).
+ *      via SYS_LEXELL_FS_MOUNT (1465) with lightweight arenas (bulk_wr/bulk_rd = 0).
  *   2. Standard Linux POSIX open("/dev/lexres_test", O_RDWR) + stat() + fstat() -> S_IFCHR.
  *   3. write() + read() round-trip + O_NONBLOCK read returning -EAGAIN when empty.
  *   4. ioctl():
@@ -39,8 +39,8 @@
 #include <time.h>
 #include <unistd.h>
 
-#define SYS_LEXELL_FS_MOUNT     465
-#define SYS_LEXELL_FS_POLL      466
+#define SYS_LEXELL_FS_MOUNT     1465
+#define SYS_LEXELL_FS_POLL      1466
 
 #define LEXFS_SHM_MAGIC         0x4C584653U
 #define LEXFS_SHM_VERSION_V4    4U

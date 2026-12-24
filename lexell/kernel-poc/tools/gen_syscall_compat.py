@@ -64,34 +64,34 @@ LINUX_ALTERNATIVES = {
     "mbind": "No NUMA policy ABI is implemented.",
     "migrate_pages": "No NUMA policy ABI is implemented.",
     "move_pages": "No NUMA policy ABI is implemented.",
-    "mount": "LexKernel storage is mounted through Ring-3 `lexfsd` (`SYS_LEXELL_FS_MOUNT` 465 / `SYS_LEXELL_FS_POLL` 466), not Linux `mount(2)`.",
+    "mount": "LexKernel storage is mounted through Ring-3 `lexfsd` (`SYS_LEXELL_FS_MOUNT` 1465 / `SYS_LEXELL_FS_POLL` 1466), not Linux `mount(2)`.",
     "umount2": "LexKernel storage is managed by Ring-3 `lexfsd`; there is no `umount2` ABI.",
     "swapon": "No swap subsystem is implemented.",
     "swapoff": "No swap subsystem is implemented.",
     "pivot_root": "No mount-namespace ABI; `chroot` (161) is supported.",
-    "open_tree": "No new mount API; mount storage through Ring-3 `lexfsd` (`SYS_LEXELL_FS_MOUNT` 465).",
-    "move_mount": "No new mount API; mount storage through Ring-3 `lexfsd` (`SYS_LEXELL_FS_MOUNT` 465).",
-    "fsopen": "No new mount API; mount storage through Ring-3 `lexfsd` (`SYS_LEXELL_FS_MOUNT` 465).",
-    "fsconfig": "No new mount API; mount storage through Ring-3 `lexfsd` (`SYS_LEXELL_FS_MOUNT` 465).",
-    "fsmount": "No new mount API; mount storage through Ring-3 `lexfsd` (`SYS_LEXELL_FS_MOUNT` 465).",
-    "fspick": "No new mount API; mount storage through Ring-3 `lexfsd` (`SYS_LEXELL_FS_MOUNT` 465).",
-    "mount_setattr": "No new mount API; mount storage through Ring-3 `lexfsd` (`SYS_LEXELL_FS_MOUNT` 465).",
-    "listmount": "No new mount API; mount storage through Ring-3 `lexfsd` (`SYS_LEXELL_FS_MOUNT` 465).",
-    "statmount": "No mount-information API; storage is managed by Ring-3 `lexfsd` (`SYS_LEXELL_FS_MOUNT` 465).",
-    "open_tree_attr": "No new mount API; storage is managed by Ring-3 `lexfsd` (`SYS_LEXELL_FS_MOUNT` 465).",
-    "io_uring_setup": "Use zero-syscall `LexRing` instead (`SYS_LEXELL_SETUP_RINGS` 450, `SYS_LEXELL_PARK` 451, `SYS_LEXELL_KICK` 457).",
-    "io_uring_enter": "Use zero-syscall `LexRing` instead (`SYS_LEXELL_SETUP_RINGS` 450, `SYS_LEXELL_PARK` 451, `SYS_LEXELL_KICK` 457).",
-    "io_uring_register": "Use zero-syscall `LexRing` instead (`SYS_LEXELL_SETUP_RINGS` 450, `SYS_LEXELL_PARK` 451, `SYS_LEXELL_KICK` 457).",
-    "io_setup": "Legacy AIO is not supported; use blocking I/O or `LexRing` (`SYS_LEXELL_SETUP_RINGS` 450).",
-    "io_destroy": "Legacy AIO is not supported; use blocking I/O or `LexRing` (`SYS_LEXELL_SETUP_RINGS` 450).",
-    "io_getevents": "Legacy AIO is not supported; use blocking I/O or `LexRing` (`SYS_LEXELL_SETUP_RINGS` 450).",
-    "io_submit": "Legacy AIO is not supported; use blocking I/O or `LexRing` (`SYS_LEXELL_SETUP_RINGS` 450).",
-    "io_cancel": "Legacy AIO is not supported; use blocking I/O or `LexRing` (`SYS_LEXELL_SETUP_RINGS` 450).",
-    "kexec_load": "Live kernel replacement uses signed `SYS_LEXELL_KEXEC_CORE` (456) via LexPlex operators.",
-    "kexec_file_load": "Live kernel replacement uses signed `SYS_LEXELL_KEXEC_CORE` (456) via LexPlex operators.",
-    "init_module": "No Linux kernel modules; drivers run in Ring 3 and live kernel updates use `SYS_LEXELL_KEXEC_CORE` (456).",
-    "finit_module": "No Linux kernel modules; drivers run in Ring 3 and live kernel updates use `SYS_LEXELL_KEXEC_CORE` (456).",
-    "delete_module": "No Linux kernel modules; drivers run in Ring 3 and live kernel updates use `SYS_LEXELL_KEXEC_CORE` (456).",
+    "open_tree": "No new mount API; mount storage through Ring-3 `lexfsd` (`SYS_LEXELL_FS_MOUNT` 1465).",
+    "move_mount": "No new mount API; mount storage through Ring-3 `lexfsd` (`SYS_LEXELL_FS_MOUNT` 1465).",
+    "fsopen": "No new mount API; mount storage through Ring-3 `lexfsd` (`SYS_LEXELL_FS_MOUNT` 1465).",
+    "fsconfig": "No new mount API; mount storage through Ring-3 `lexfsd` (`SYS_LEXELL_FS_MOUNT` 1465).",
+    "fsmount": "No new mount API; mount storage through Ring-3 `lexfsd` (`SYS_LEXELL_FS_MOUNT` 1465).",
+    "fspick": "No new mount API; mount storage through Ring-3 `lexfsd` (`SYS_LEXELL_FS_MOUNT` 1465).",
+    "mount_setattr": "No new mount API; mount storage through Ring-3 `lexfsd` (`SYS_LEXELL_FS_MOUNT` 1465).",
+    "listmount": "No new mount API; mount storage through Ring-3 `lexfsd` (`SYS_LEXELL_FS_MOUNT` 1465).",
+    "statmount": "No mount-information API; storage is managed by Ring-3 `lexfsd` (`SYS_LEXELL_FS_MOUNT` 1465).",
+    "open_tree_attr": "No new mount API; storage is managed by Ring-3 `lexfsd` (`SYS_LEXELL_FS_MOUNT` 1465).",
+    "io_uring_setup": "Use zero-syscall `LexRing` instead (`SYS_LEXELL_SETUP_RINGS` 1450, `SYS_LEXELL_PARK` 1451, `SYS_LEXELL_KICK` 1457).",
+    "io_uring_enter": "Use zero-syscall `LexRing` instead (`SYS_LEXELL_SETUP_RINGS` 1450, `SYS_LEXELL_PARK` 1451, `SYS_LEXELL_KICK` 1457).",
+    "io_uring_register": "Use zero-syscall `LexRing` instead (`SYS_LEXELL_SETUP_RINGS` 1450, `SYS_LEXELL_PARK` 1451, `SYS_LEXELL_KICK` 1457).",
+    "io_setup": "Legacy AIO is not supported; use blocking I/O or `LexRing` (`SYS_LEXELL_SETUP_RINGS` 1450).",
+    "io_destroy": "Legacy AIO is not supported; use blocking I/O or `LexRing` (`SYS_LEXELL_SETUP_RINGS` 1450).",
+    "io_getevents": "Legacy AIO is not supported; use blocking I/O or `LexRing` (`SYS_LEXELL_SETUP_RINGS` 1450).",
+    "io_submit": "Legacy AIO is not supported; use blocking I/O or `LexRing` (`SYS_LEXELL_SETUP_RINGS` 1450).",
+    "io_cancel": "Legacy AIO is not supported; use blocking I/O or `LexRing` (`SYS_LEXELL_SETUP_RINGS` 1450).",
+    "kexec_load": "Live kernel replacement uses signed `SYS_LEXELL_KEXEC_CORE` (1456) via LexPlex operators.",
+    "kexec_file_load": "Live kernel replacement uses signed `SYS_LEXELL_KEXEC_CORE` (1456) via LexPlex operators.",
+    "init_module": "No Linux kernel modules; drivers run in Ring 3 and live kernel updates use `SYS_LEXELL_KEXEC_CORE` (1456).",
+    "finit_module": "No Linux kernel modules; drivers run in Ring 3 and live kernel updates use `SYS_LEXELL_KEXEC_CORE` (1456).",
+    "delete_module": "No Linux kernel modules; drivers run in Ring 3 and live kernel updates use `SYS_LEXELL_KEXEC_CORE` (1456).",
     "process_vm_readv": "Share memory through `mmap`/`PTE_SHARED` or `memfd_create` (319).",
     "process_vm_writev": "Share memory through `mmap`/`PTE_SHARED` or `memfd_create` (319).",
     "futex_waitv": "Use `futex` (202), which is supported.",
@@ -248,8 +248,12 @@ def render() -> str:
         f"({len(unsupported) * 100 / len(linux):.1f}%) — no Linux ABI handler.",
         f"- **Lexell-native syscalls:** `{len(native_consts)}` "
         "(listed [below](#lexell-native-syscalls-not-linux-abi); these are not Linux ABI calls).",
-        f"- **Linux numbers shadowed by Lexell-native syscalls:** `{len(collisions)}` "
-        f"({', '.join(str(n) for n in collisions)}).",
+        (
+            f"- **Linux numbers shadowed by Lexell-native syscalls:** `{len(collisions)}`."
+            if not collisions
+            else f"- **Linux numbers shadowed by Lexell-native syscalls:** `{len(collisions)}` "
+            f"({', '.join(str(n) for n in collisions)})."
+        ),
         "",
         "## How to read the map",
         "",
@@ -263,11 +267,15 @@ def render() -> str:
         "resumes the task.",
         "- **Serial logging is suppressed** for `get_mempolicy` (239) and "
         "`io_uring_setup` (425); both still return `-ENOSYS`.",
-        "- **Number collisions:** Lexell-native syscalls occupy numbers `450–478`, "
-        "overlapping Linux x86-64 numbers `450–472`. Those Linux rows are marked "
-        "*Not supported (number collision)*: calling one invokes the Lexell-native "
-        "handler, not `-ENOSYS`. (Linux `453`, `454`, `455`, `458`, and `464` have no Lexell handler and do "
-        "return `-ENOSYS`.)",
+        (
+            f"- **Number collisions:** None. Lexell-native syscalls occupy numbers "
+            f"`{min(native_consts)}–{max(native_consts)}`, completely disjoint from the "
+            f"Linux x86-64 ABI (`0–{max(linux)}`). All unsupported Linux numbers return `-ENOSYS`."
+            if not collisions
+            else f"- **Number collisions:** Lexell-native syscalls occupy numbers "
+            f"`{min(native_consts)}–{max(native_consts)}`, overlapping Linux x86-64 numbers "
+            f"`{min(collisions)}–{max(collisions)}`."
+        ),
         "- Linux 32-bit `ia32` emulation is not implemented; this map covers the "
         "x86-64 ABI (`asm/unistd_64.h`) only. There is no Linux `ebpf`/netlink/netfilter "
         "stack; `setsockopt` implements only the socket options used by supported "
@@ -337,8 +345,8 @@ def render() -> str:
         "## Lexell-native syscalls (not Linux ABI)",
         "",
         "These numbers are LexellKernel's own ABI, not Linux syscalls. They are "
-        "dispatched by `kernel/syscall.lxl` and are included here because some overlap "
-        "Linux x86-64 numbers (see the collision column).",
+        f"dispatched by `kernel/syscall.lxl` at `sysno >= {min(native_consts)}` and do "
+        "not overlap Linux x86-64 syscall numbers.",
         "",
         "| # | Lexell-native syscall | Purpose | Linux number collision |",
         "|---:|---|---|---|",

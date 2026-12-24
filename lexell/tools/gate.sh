@@ -5,16 +5,18 @@
 #
 # quick: the steps the change can break (see below): the C seed's fixed point (it also builds
 #        compiler/out/lxlc from the seed, the compiler every later step uses), the conformance
-#        suite, the compiler tests, the Stage 1 kernel smoke (Linux x86_64 only), the library
-#        tests, the documentation examples (tools/doc_check.py), the borrow check (no library
-#        str parameter that the programs only read: tools/borrow_check.py), the run and lib tests
+#        suite, the compiler tests, the Stage 1 kernel smoke and the LexNet network simulator
+#        (both Linux x86_64 only), the library tests, the documentation examples
+#        (tools/doc_check.py), the borrow check (no library str parameter that the programs only
+#        read: tools/borrow_check.py), the run and lib tests
 #        as native, native -O and epoll (LXL_URING=0) builds (the conformance and library steps
 #        then run their error tests only), the native self-build, and the lexdb suite when lexdb
 #        changed. The library tests of an area are linked into one binary (tools/bundle.py).
 # full:  every step of quick and the lexdb suite, the red-team programs among the native
 #        variants, the http server's request parsing against Go's net/http and Node's llhttp on
 #        generated request streams and the regex library against Go's regexp on random patterns
-#        (each oracle skipped when not installed). Before a merge.
+#        (each oracle skipped when not installed), and the kernel's subsystems as an ordinary
+#        process. Before a merge.
 # full-c: full, with the C backend under test as well: the native builds compared against the C
 #        ones, the red-team harnesses (rounds 1-5) and the task, net, url, http, http server
 #        and regex library tests under ASan+UBSan, the helper-pool and net tests under TSan,
@@ -69,6 +71,7 @@ else
   )
   if [ "$(uname -sm)" = "Linux x86_64" ]; then
     steps+=("kernel stage 1|python3 lexell/tests/kernel_stage1/run.py --compiler lexell/compiler/out/lxlc")
+    steps+=("kernel lexnet sim|python3 lexell/kernel-poc/tests/test_lexnet_sim.py")
   else
     echo "SKIP: Stage 1 kernel smoke requires Linux x86_64"
   fi
@@ -80,6 +83,9 @@ else
 fi
 if [ "$tier" = full ] || [ "$tier" = full-c ]; then
   steps+=("lexdb|$lexdb_cmd")
+  if [ "$(uname -sm)" = "Linux x86_64" ]; then
+    steps+=("kernel subsystems|python3 lexell/kernel-poc/tests/test_kernel_subsystems.py")
+  fi
   if [ "$tier" = full-c ]; then
     steps+=(
       "redteam round 1|python3 lexell/redteam/rt.py"
@@ -127,7 +133,7 @@ if [ "$tier" = quick ] && [ -z "${GATE_ALL:-}" ]; then
   done
   [ -z "$changed" ] && compiler=1
   want="seed fixed point,conformance,doc examples"
-  [ -n "$compiler" ] && want+=",compiler tests,lib,borrow check,native variants,native selfbuild,kernel stage 1,win64 conformance"
+  [ -n "$compiler" ] && want+=",compiler tests,lib,borrow check,native variants,native selfbuild,kernel stage 1,kernel lexnet sim,win64 conformance"
   [ -n "$lib" ] && want+=",lib,borrow check"
   [ -n "$app$lexdb" ] && want+=",borrow check"
   [ -n "$lexdb" ] && { want+=",lexdb"; steps+=("lexdb|$lexdb_cmd"); }

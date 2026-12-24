@@ -35,6 +35,7 @@ import "./vfs"
 import "./ps2"
 import "./fb"
 import "./uaccess"
+import "./netpol"
 import "./iommu"
 import "./vfio"
 import "./acpi"
@@ -2488,6 +2489,17 @@ fn runStep26(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, rTest: mut &ring.Sp
     return 0
 }
 
+// netpol.decide for task idx, its identity taken from its ServiceCtx as syscall_net's
+// identOf takes it.
+fn s27Verdict(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, ip: u32, port: u16): u64 {
+    let sc = core.getServiceCtx(pm, idx)
+    let who = netpol.NetIdent{ teamId: sc.teamId, tenant: sc.serviceId != 0 || sc.teamId != 0 }
+    return match netpol.decide(&core.net, pm, who, netpol.dst4(ip, port)) {
+        netpol.NetVerdict.Allow(_) { u64(0) }
+        netpol.NetVerdict.Deny(e) { e }
+    }
+}
+
 fn runStep27(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
     let baseLive = core0.pool.livePages()
     let kCr3 = match vm.newUserPml4(mut &core0.pool, pm, core0.kernelCr3) {
@@ -2541,27 +2553,30 @@ fn runStep27(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
 
     var ve = net.zeroVipRoute()
     if !core0.net.lookupVip(pm, 0x6440_000a, 5432, mut &ve) { return 2711 }
-    if !syscall_net.isVipAllowedForCaller(core0, pm, 0, &ve) { return 2712 }
-    if !syscall_net.isVipAllowedForCaller(core0, pm, 1, &ve) { return 2713 }
-    if syscall_net.isVipAllowedForCaller(core0, pm, 2, &ve) { return 2714 }
-    if syscall_net.isVipAllowedForCaller(core0, pm, 3, &ve) { return 2715 }
+    // 0 if netpol.decide lets task idx reach the address, else its errno. The deny cases
+    // expect -EACCES, so that a route that failed to resolve does not pass for one.
+    let eacces = ~u64(12)
+    if s27Verdict(core0, pm, 0, 0x6440_000a, 5432) != 0 { return 2712 }
+    if s27Verdict(core0, pm, 1, 0x6440_000a, 5432) != 0 { return 2713 }
+    if s27Verdict(core0, pm, 2, 0x6440_000a, 5432) != eacces { return 2714 }
+    if s27Verdict(core0, pm, 3, 0x6440_000a, 5432) != eacces { return 2715 }
 
     if !core0.net.lookupVip(pm, 0x6440_000b, 8080, mut &ve) { return 2716 }
-    if !syscall_net.isVipAllowedForCaller(core0, pm, 2, &ve) { return 2717 }
+    if s27Verdict(core0, pm, 2, 0x6440_000b, 8080) != 0 { return 2717 }
 
     if !core0.net.lookupVip(pm, 0x6440_000c, 9090, mut &ve) { return 2718 }
-    if syscall_net.isVipAllowedForCaller(core0, pm, 0, &ve) { return 2719 }
-    if syscall_net.isVipAllowedForCaller(core0, pm, 1, &ve) { return 2720 }
-    if syscall_net.isVipAllowedForCaller(core0, pm, 2, &ve) { return 2721 }
+    if s27Verdict(core0, pm, 0, 0x6440_000c, 9090) != eacces { return 2719 }
+    if s27Verdict(core0, pm, 1, 0x6440_000c, 9090) != eacces { return 2720 }
+    if s27Verdict(core0, pm, 2, 0x6440_000c, 9090) != eacces { return 2721 }
 
-    // Underlay port fencing checks (9440..9442 and 30000..39999)
-    if syscall_net.isTenantUnderlayPortBlocked(core0, pm, 0, 9440) { return 2722 }
-    if syscall_net.isTenantUnderlayPortBlocked(core0, pm, 0, 30001) { return 2723 }
-    if !syscall_net.isTenantUnderlayPortBlocked(core0, pm, 2, 9440) { return 2724 }
-    if !syscall_net.isTenantUnderlayPortBlocked(core0, pm, 2, 9442) { return 2725 }
-    if !syscall_net.isTenantUnderlayPortBlocked(core0, pm, 2, 30000) { return 2726 }
-    if !syscall_net.isTenantUnderlayPortBlocked(core0, pm, 2, 39999) { return 2727 }
-    if syscall_net.isTenantUnderlayPortBlocked(core0, pm, 2, 8080) { return 2728 }
+    // Underlay port fencing checks (9440..9442 and 30000..39999), on a plain node address
+    if s27Verdict(core0, pm, 0, 0x0a2a_000c, 9440) != 0 { return 2722 }
+    if s27Verdict(core0, pm, 0, 0x0a2a_000c, 30001) != 0 { return 2723 }
+    if s27Verdict(core0, pm, 2, 0x0a2a_000c, 9440) != eacces { return 2724 }
+    if s27Verdict(core0, pm, 2, 0x0a2a_000c, 9442) != eacces { return 2725 }
+    if s27Verdict(core0, pm, 2, 0x0a2a_000c, 30000) != eacces { return 2726 }
+    if s27Verdict(core0, pm, 2, 0x0a2a_000c, 39999) != eacces { return 2727 }
+    if s27Verdict(core0, pm, 2, 0x0a2a_000c, 8080) != 0 { return 2728 }
 
     if syscall_net.sysSetVipTable(core0, pm, 0, 0, 0) != 0 { return 2729 }
     core0.freeServiceCtx(pm)
@@ -4841,8 +4856,8 @@ fn s36TestRttAndBackoff(
         let _wd1 = s36WireDeliverDue(pm, wirePhys, curTick, ctrlA, rxA, ctrlB, rxB)
         let _pa = core0.net.poll(mut &core0.pool, pm)
         let _pb = core1.net.poll(mut &core1.pool, pm)
-        core0.net.tickRetransmit(pm)
-        core1.net.tickRetransmit(pm)
+        core0.net.tickRetransmit(mut &core0.pool, pm)
+        core1.net.tickRetransmit(mut &core1.pool, pm)
         if child < 0 {
             child = core1.net.findReadyChild(srv)
             if child >= 0 {
@@ -4884,7 +4899,7 @@ fn s36TestRttAndBackoff(
     for _b in 0..400 {
         curTick += 1
         core0.net.tick = curTick
-        core0.net.tickRetransmit(pm)
+        core0.net.tickRetransmit(mut &core0.pool, pm)
         s35DrainTxRing(pm, ctrlA, txA)
         let r = core0.net.sockPtrRo(cli)[0].txRetries
         if r != prevRetries {
@@ -4907,6 +4922,9 @@ fn s36TestRttAndBackoff(
     core0.net.releaseSocket(mut &core0.pool, pm, cli)
     core1.net.releaseSocket(mut &core1.pool, pm, child)
     core1.net.releaseSocket(mut &core1.pool, pm, srv)
+    // The wire is torn down: what the closed connections still owe must not reach the next test.
+    core0.net.purgeOrphans(mut &core0.pool, pm)
+    core1.net.purgeOrphans(mut &core1.pool, pm)
     s36WireClear(pm, wirePhys)
     s35DrainTxRing(pm, ctrlA, txA)
     s35DrainTxRing(pm, ctrlB, txB)
@@ -4996,8 +5014,8 @@ fn s36TestWanCubicTransfer(
             let _pb = core1.net.poll(mut &core1.pool, pm)
             s36PumpTxToWire(pm, wirePhys, curTick, oneWay, ctrlA, txA, ctrlB, txB, isV6, true, false, mut &dPkt, mut &dDrop, mut &dReord)
         }
-        core0.net.tickRetransmit(pm)
-        core1.net.tickRetransmit(pm)
+        core0.net.tickRetransmit(mut &core0.pool, pm)
+        core1.net.tickRetransmit(mut &core1.pool, pm)
 
         if child < 0 {
             child = core1.net.findReadyChild(srv)
@@ -5092,6 +5110,9 @@ fn s36TestWanCubicTransfer(
     core0.net.releaseSocket(mut &core0.pool, pm, cli)
     core1.net.releaseSocket(mut &core1.pool, pm, child)
     core1.net.releaseSocket(mut &core1.pool, pm, srv)
+    // The wire is torn down: what the closed connections still owe must not reach the next test.
+    core0.net.purgeOrphans(mut &core0.pool, pm)
+    core1.net.purgeOrphans(mut &core1.pool, pm)
     s36WireClear(pm, wirePhys)
     s35DrainTxRing(pm, ctrlA, txA)
     s35DrainTxRing(pm, ctrlB, txB)
@@ -6475,7 +6496,7 @@ int main(int argc, char **argv) {
         assert(strcmp(p_up, "5.23 9.03\\n") == 0);
         assert(strcmp(p_load, "0.10 0.05 0.02 1/2 3\\n") == 0);
         assert(strstr(p_lk, "version=0.1.0-shared-nothing cpus=2 ticks=5230 syscalls=300 preempts=120") != NULL);
-        assert(strstr(p_lk, "busy_ticks=1200 idle_ticks=9030 idle_wakeups=450 tickless=0 tsc_mhz=0 hwp=0 c0_wakeups=450 c1_wakeups=0 fs_cache_hits=0 fs_cache_misses=0 fs_pinned_ro_pages=0 smep=0 umip=0 pcid=0 rdrand=0 svm=0 vmx=0 cat=0 lexvm_active=0 lexvm_vmexits=0 kernel_ver=1 hotswaps=0 schema=3 wlm_crit=1 wlm_inter=2 wlm_batch=3 wlm_dma_reserved=8 numa_nodes=1 ring_slots=256 eevdf_picks=0 eevdf_preempts=0 eevdf_vclock=0 eevdf_donations=0 service_core_borrows=0 service_core_reclaims=0 service_core_poll_hits=0 service_core_poll_spins=0 service_core_poll_misses=0 sock_migrations=0 sock_mig_forwards=0\\n") != NULL);
+        assert(strstr(p_lk, "busy_ticks=1200 idle_ticks=9030 idle_wakeups=450 tickless=0 tsc_mhz=0 hwp=0 c0_wakeups=450 c1_wakeups=0 fs_cache_hits=0 fs_cache_misses=0 fs_pinned_ro_pages=0 smep=0 umip=0 pcid=0 rdrand=0 svm=0 vmx=0 cat=0 lexvm_active=0 lexvm_vmexits=0 kernel_ver=1 hotswaps=0 schema=3 wlm_crit=1 wlm_inter=2 wlm_batch=3 wlm_dma_reserved=8 numa_nodes=1 ring_slots=256 eevdf_picks=0 eevdf_preempts=0 eevdf_vclock=0 eevdf_donations=0 service_core_borrows=0 service_core_reclaims=0 service_core_poll_hits=0 service_core_poll_spins=0 service_core_poll_misses=0 sock_migrations=0 sock_mig_forwards=0 thread_migrations=0\\n") != NULL);
         assert(strncmp(p_pstat, "2 (htop) S 1 2 2 0 -1 0 0 0 0 0 14 0 0 0 20 0 1 0 2 655360 160 ", 61) == 0);
         /* Count space-separated fields in /proc/2/stat -> must be exactly 52 */
         int fields = 0, in_tok = 0;

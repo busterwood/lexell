@@ -42,7 +42,7 @@ The fastest way to accidentally build a slow, insecure scripting language is to 
 * **The Principle:** `LexShell` and `LexDoc` are pure, non-Turing-complete data streams. Markup attributes may only reference flat `<Param>` keys, toggle boolean flags, interpolate scoped form/input values into URI templates, or emit typed signals.
 * **Red Lines We Do Not Cross:**
   * **No expression evaluator, arithmetic, branching `<Switch>` logic, or inline scripting DSL inside `LexShell` or `LexDoc`.**
-  * When an interface genuinely needs client-side loops, formula evaluation, or custom state machines, it drops cleanly into a compiled, sandboxed **`.lexw` widget**—not half-baked script strings hidden in markup attributes.
+  * When an interface genuinely needs client-side loops, formula evaluation, or custom state machines, it drops cleanly into a **precompiled, sandboxed `.lexw` WebAssembly (`wasm32`) widget**—not half-baked script strings hidden in markup attributes and not raw client-side JavaScript. Keeping `.lexw` as a language-neutral `wasm32` binary ABI (authorable in Lexell, Rust, Zig, C, AssemblyScript, etc.) ensures native `LexView` clients never have to embed a JavaScript engine, JIT, or GC, while guaranteeing hardware-level memory isolation and zero-copy 120 Hz rendering.
 
 ---
 

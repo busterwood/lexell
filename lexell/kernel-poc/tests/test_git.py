@@ -37,7 +37,7 @@ INIT_GIT_LAUNCHER_C = r"""
 #include <unistd.h>
 
 #ifndef SYS_LEXELL_SET_SERVICE_CTX
-#define SYS_LEXELL_SET_SERVICE_CTX 474
+#define SYS_LEXELL_SET_SERVICE_CTX 1474
 #endif
 #define SVC_CTX_EXT_MAGIC 0x53564358ffffffffULL
 #define SVC_ISO_PROC   1

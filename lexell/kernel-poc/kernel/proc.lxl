@@ -28,6 +28,7 @@ import "./pty"
 import "./nvme"
 import "./mm"
 import "./seccomp"
+import "./ffdc"
 
 const SYS_CLONE: u64            = 56
 const CLONE_THREAD: u64         = 0x0001_0000
@@ -227,6 +228,7 @@ pub fn spawnLoadedElf(core: mut &tcb.CoreLocal, slotIdx: byte, loaded: elf.Loade
     core.tcbPtr(idx)[0].lexFsLockWaiting = byte(0)
     core.tcbPtr(idx)[0].fdOwnerIdx    = byte(0xff)
     core.tcbPtr(idx)[0].clearChildTid  = u64(0)
+    core.tcbPtr(idx)[0].gsBase         = u64(0)
     core.tcbPtr(idx)[0].robustListHead = u64(0)
     core.tcbPtr(idx)[0].robustListLen  = u64(0)
     core.tcbPtr(idx)[0].membarrierReg  = byte(0)
@@ -1243,6 +1245,7 @@ const SPAWN_HANDOFF_PAGES: int = 2
 
 pub type SpawnThreadMeta = value record {
     pub regs: tcb.SavedRegs
+    pub gsBase: u64
     pub clearChildTid: u64
     pub fdTableL0Phys: u64
     pub caps: u64
@@ -1265,6 +1268,14 @@ pub type SpawnThreadMeta = value record {
     pub umask: u32
     pub enclave: wlm.EnclaveTag
     pub svcCtx: tcb.ServiceCtx
+    pub robustListHead: u64
+    pub robustListLen: u64
+    pub sigPending: u64
+    pub niceVal: i32
+    pub fpuUsed: byte
+    pub membarrierReg: byte
+    pub isMigration: byte
+    pub padMig: byte
 }
 
 pub type SpawnThreadHandoff = value record {
@@ -1273,6 +1284,7 @@ pub type SpawnThreadHandoff = value record {
     pub sigRestorers: [64]u64
     pub sigFlags: [64]byte
     pub cwd: [4096]byte
+    pub fpuState: [1024]byte
 }
 
 fn buildSpawnMetaFromTcb(
@@ -1288,6 +1300,7 @@ fn buildSpawnMetaFromTcb(
     let tp = core.tcbPtrRo(idx)
     return SpawnThreadMeta{
         regs: tp[0].regs,
+        gsBase: tp[0].gsBase,
         clearChildTid: 0,
         fdTableL0Phys: fdL0,
         caps: tp[0].caps,
@@ -1309,7 +1322,15 @@ fn buildSpawnMetaFromTcb(
         sgid: tp[0].sgid,
         umask: tp[0].umask & 0x1ff,
         enclave: tp[0].enclave,
-        svcCtx: sctx
+        svcCtx: sctx,
+        robustListHead: 0,
+        robustListLen: 0,
+        sigPending: 0,
+        niceVal: 0,
+        fpuUsed: 0,
+        membarrierReg: 0,
+        isMigration: 0,
+        padMig: 0
     }
 }
 
@@ -1325,9 +1346,11 @@ fn fillSpawnHandoff(
     let rf32 = meta.regs.rflags & 0xffff_ffff
     let cLen = if len(cwdSlice) > 4095 { 4095 } else { len(cwdSlice) }
     h[0].meta             = meta
-    h[0].meta.regs.rax    = 0
-    h[0].meta.regs.rcx    = meta.regs.rip
-    h[0].meta.regs.r11    = rf32
+    if meta.isMigration == 0 {
+        h[0].meta.regs.rax = 0
+        h[0].meta.regs.rcx = meta.regs.rip
+        h[0].meta.regs.r11 = rf32
+    }
     h[0].meta.regs.rflags = rf32 | 0x0202
     h[0].meta.cwdLen      = u16(cLen)
     h[0].meta.umask       = meta.umask & 0x1ff
@@ -1349,7 +1372,7 @@ fn handleSpawnThreadMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm
     if cmd.handoffPhys == 0 { return }
     let h = pm.sliceMut[SpawnThreadHandoff](cmd.handoffPhys, 1)
     let m = h[0].meta
-    let slot = core.allocTcbSlot(pm)
+    let slot = core.allocTcbSlot(pm, m.svcCtx)
     if slot >= 0 {
         let coreId    = core.coreId
         let dynFpuPtr = allocFpuSlotPtr(core, pm, slot)
@@ -1359,7 +1382,7 @@ fn handleSpawnThreadMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm
             let tp = core.tcbPtr(slot)
             tp[0].regs          = m.regs
             tp[0].entryMode     = tcb.MODE_IRET
-            tp[0].fpuUsed       = byte(0)
+            tp[0].fpuUsed       = if m.isMigration != 0 { m.fpuUsed } else { byte(0) }
             tp[0].pcidValid     = spPcidValid
             tp[0].pcid          = spPcid
             tp[0].caps          = m.caps
@@ -1379,9 +1402,10 @@ fn handleSpawnThreadMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm
             tp[0].noNewPrivs    = m.noNewPrivs
             tp[0].sandboxMask   = m.sandboxMask
             tp[0].clearChildTid  = m.clearChildTid
-            tp[0].robustListHead = u64(0)
-            tp[0].robustListLen  = u64(0)
-            tp[0].membarrierReg  = byte(0)
+            tp[0].gsBase         = m.gsBase
+            tp[0].robustListHead = if m.isMigration != 0 { m.robustListHead } else { u64(0) }
+            tp[0].robustListLen  = if m.isMigration != 0 { m.robustListLen } else { u64(0) }
+            tp[0].membarrierReg  = if m.isMigration != 0 { m.membarrierReg } else { byte(0) }
             tp[0].mm             = tcb.zeroAddressSpace()
             tp[0].mm.mmapNext    = if m.mmapNext != 0 { m.mmapNext } else {
                 uaccess.USER_MMAP_BASE + u64(coreId) * 0x0400_0000_0000 + u64(slot) * 0x0010_0000_0000
@@ -1390,7 +1414,7 @@ fn handleSpawnThreadMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm
             tp[0].parentIdx     = byte(0xff)
             tp[0].waitStatus    = u32(0)
             tp[0].enclave       = m.enclave
-            tp[0].niceVal       = i32(0)
+            tp[0].niceVal       = if m.isMigration != 0 { m.niceVal } else { i32(0) }
             tp[0].ioprioVal     = u16(0)
             tp[0].umask         = m.umask
             tp[0].cwd           = [byte(0); 46]
@@ -1407,9 +1431,6 @@ fn handleSpawnThreadMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm
         if cLen > 0 {
             let _okCwd = core.setTcbCwd(pm, slot, &h[0].cwd[0..cLen])
         }
-        if m.svcCtx.serviceId != 0 || m.svcCtx.rootLen != 0 {
-            let _u7 = core.setServiceCtx(pm, slot, m.svcCtx)
-        }
         if m.noNewPrivs != 0 && slot < 256 && seccomp.ensureProcNames(core, pm) {
             pm.sliceMut[byte](core.procNamesPhys, 8192)[slot * 32 + 17] = byte(1)
         }
@@ -1417,6 +1438,9 @@ fn handleSpawnThreadMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm
         if true {
             let tpSig = core.tcbPtr(slot)
             tpSig[0].sigMask = m.sigMask
+            if m.isMigration != 0 {
+                tpSig[0].sigPending = m.sigPending
+            }
             if m.hasSigTable != 0 {
                 for s in 0..64 {
                     tpSig[0].sigHandlers[s]  = h[0].sigHandlers[s]
@@ -1424,6 +1448,12 @@ fn handleSpawnThreadMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm
                     tpSig[0].sigFlags[s]     = h[0].sigFlags[s]
                 }
             }
+        }
+        if m.isMigration != 0 && m.fpuUsed != 0 && dynFpuPtr != 0 {
+            let dstFpu = arch.virtSliceMut[byte](dynFpuPtr, 1024)
+            for b in 0..1024 { dstFpu[b] = h[0].fpuState[b] }
+            let slotTcbPtr = arch.addrOf[tcb.Tcb](&core.tcbPtr(slot)[0])
+            if core.lastFpuTcbPtr == slotTcbPtr { core.lastFpuTcbPtr = 0 }
         }
         // Strictly FIFO-reclaim handoff pages BEFORE starting the spawned thread.
         sendFreeFramesMsg(core, txPeer, msg.senderCore, cmd.handoffPhys, int(cmd.pages))
@@ -2165,12 +2195,12 @@ fn handleRemoteSyncSyscall(
             return
         }
         let cr3 = cmd.cr3
-        let bindLSlot = if callerTcb[0].leaderCore == core.coreId { int(cmd.arg3 & 0xffff) } else { -1 }
+        let callerPid = u32(if callerTcb[0].tgid != 0 { callerTcb[0].tgid } else { callerTcb[0].id })
         let bindNetPriv = callerTcb[0].euid == 0 && (callerTcb[0].caps & tcb.CAP_NET_PRIV) != 0
         let rv: u64 = match sysno {
             5   { fdops.statResourceByKind(core, pm, cr3, byte(cmd.lenOrFlags & 0xff), u16(rid), a2) } // SYS_FSTAT
             48  { syscall_net.sockShutdownCore(core, pm, rid, a2) }                                    // SYS_SHUTDOWN
-            49  { syscall_net.proxySockBind(core, pm, cr3, rid, a2, a3, bindLSlot, bindNetPriv) }      // SYS_BIND
+            49  { syscall_net.proxySockBind(core, pm, cr3, rid, a2, a3, senderCore, cmd.callerSlot, cmd.seq, callerPid, bindNetPriv) } // SYS_BIND
             50  { syscall_net.proxySockListen(core, pm, rid) }                                         // SYS_LISTEN
             51  { syscall_net.proxySockGetName(core, pm, cr3, rid, a2, a3, false) }                    // SYS_GETSOCKNAME
             52  { syscall_net.proxySockGetName(core, pm, cr3, rid, a2, a3, true) }                     // SYS_GETPEERNAME
@@ -2477,7 +2507,7 @@ fn handleFdProxySockAsyncOp(
                 }
             }
         }
-        let rc = syscall_net.proxySockConnect(core, pm, cr3, sIdx, arg1, addrLenArg)
+        let rc = syscall_net.proxySockConnect(core, pm, cr3, sIdx, arg1, addrLenArg, senderCore, callerSlot, seq)
         if rc == 0 {
             sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, 0, 0)
         } else if rc < 0 {
@@ -2929,6 +2959,18 @@ fn handleFdProxyMmAuxOp(
         if mm.mmResolveFault(core, pm, lSlot, cmd.arg2, cmd.arg1) ||
            tryResolveFileRoFaultFromDataCache(core, pm, cr3, cmd.arg2, cmd.arg1) {
             rv = u64(0)
+        } else if mm.isOomFault(core, pm, lSlot, cmd.arg2, cmd.arg1) {
+            let vIdx = oomSelectVictim(core, lSlot)
+            if vIdx >= 0 && core.pendingExitGroupFlag == 0 {
+                recordOomFfdc(core, vIdx, lSlot)
+                core.pendingExitGroupSlot = u16(vIdx)
+                core.pendingExitGroupCode = u64(0)
+                core.pendingExitGroupSig  = byte(9)
+                core.pendingExitGroupFlag = byte(1)
+                rv = u64(0)
+            } else {
+                rv = u64(mm.classifySegvCode(core, pm, lSlot, cmd.arg2, cmd.arg1))
+            }
         } else {
             let reqPhys = core.pathScratchPhys + u64(8) * pmm.PAGE_SIZE
             let rw = pm.sliceMut[u64](reqPhys, 80)
@@ -3892,7 +3934,7 @@ fn handleFdProxyDatagramOp(
     }
     if fdOp == ring.FD_OP_SENDTO {
         let addrLenArg = if (arg3 >> 63) != 0 { u64(0) } else { arg3 }
-        let res = syscall_net.proxySockSendTo(core, pm, cr3, sIdxD, arg1, u64(lenOrFlags), arg2, addrLenArg)
+        let res = syscall_net.proxySockSendTo(core, pm, cr3, sIdxD, arg1, u64(lenOrFlags), arg2, addrLenArg, senderCore, callerSlot, seq)
         if res == ~u64(10) && sIdxD >= 0 && sIdxD < core.net.sockLoopEnd() && (core.net.sockPtrRo(sIdxD)[0].sockFlags & net.SOCK_F_MIGRATING) != 0 {
             sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, 0, ring.FD_PROXY_AUX_RETRY_MIGRATED)
             return
@@ -3906,7 +3948,7 @@ fn handleFdProxyDatagramOp(
     if fdOp == ring.FD_OP_SENDMSG {
         let sIdx = sIdxD
         let res = if sIdx >= 0 && sIdx < core.net.sockLoopEnd() && core.net.sockPtrRo(sIdx)[0].sockKind == net.SOCK_KIND_UDP {
-            syscall_net.proxySockSendMsgUdp(core, pm, cr3, sIdx, arg1)
+            syscall_net.proxySockSendMsgUdp(core, pm, cr3, sIdx, arg1, senderCore, callerSlot, seq)
         } else {
             syscall_net.proxySockSendMsg(core, pm, int(arg3), cr3, sIdx, arg1)
         }
@@ -4399,9 +4441,6 @@ fn abortMigratedExecSlot(
     sendMigrateExecAck(core, txPeer, originCore, stubSlot, errRax)
     core.freeTcbCwd(pm, slot)
     freeDynFpuIfNeeded(core, pm, slot)
-    if core.serviceCtxPhys != 0 {
-        let _uS = core.setServiceCtx(pm, slot, tcb.zeroServiceCtx())
-    }
     for f in 0..tcb.INLINE_FDS { core.tcbPtr(slot)[0].fds[f] = fdops.emptyFd() }
     core.tcbPtr(slot)[0].padFault[0]   = byte(0)
     core.tcbPtr(slot)[0].padFault[1]   = byte(0)
@@ -6613,9 +6652,6 @@ fn initMigratedExecSlot(
     if hCwdL > 0 {
         let _oc = core.setTcbCwd(pm, slot, &h[0].cwd[0..hCwdL])
     }
-    if h[0].svcCtx.serviceId != 0 || h[0].svcCtx.rootLen != 0 {
-        let _os = core.setServiceCtx(pm, slot, h[0].svcCtx)
-    }
     if hNnp != 0 && slot < 256 && seccomp.ensureProcNames(core, pm) {
         pm.sliceMut[byte](core.procNamesPhys, 8192)[slot * 32 + 17] = byte(1)
     }
@@ -6675,7 +6711,7 @@ fn handleMigrateExecMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm
         sendMigrateExecAck(core, txPeer, originCore, stubSlot, ~u64(21))
         return
     }
-    let slot = core.allocTcbSlot(pm)
+    let slot = core.allocTcbSlot(pm, pm.sliceMut[MigrateExecHandoff](handoffPhys, 1)[0].svcCtx)
     if slot < 0 {
         sendMigrateExecAck(core, txPeer, originCore, stubSlot, ~u64(10))
         return
@@ -6785,11 +6821,9 @@ fn handleMigrateExecAck(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm
     let selfTcbPtr = arch.addrOf[tcb.Tcb](&core.tcbPtr(stubSlot)[0])
     if core.lastFpuTcbPtr == selfTcbPtr { core.lastFpuTcbPtr = 0 }
     freeDynFpuIfNeeded(core, pm, stubSlot)
-    if core.serviceCtxPhys != 0 {
-        let _us = core.setServiceCtx(pm, stubSlot, tcb.zeroServiceCtx())
-    }
     let oldCr3 = core.tcbPtrRo(stubSlot)[0].regs.cr3
     if oldCr3 != 0 && oldCr3 != core.kernelCr3 {
+        cold.of(core)[0].clearSharedFileMapsForCr3(oldCr3)
         flushLocalCr3(core, oldCr3)
         if arch.cr3Phys(core.activeCr3) == oldCr3 && core.kernelCr3 != 0 {
             mm.switchToKernelCr3(core)
@@ -7182,6 +7216,9 @@ fn handleInboundMsg(
                 }
                 recomputeSharedCr3Mask(core)
             }
+        }
+        ring.OP_THREAD_MOVED {
+            handleThreadMovedMsg(core, msg)
         }
         ring.OP_THREAD_EXIT_DYN {
             let subOp = msg.payload[0]
@@ -7908,6 +7945,198 @@ fn recomputeSharedCr3Mask(core: mut &tcb.CoreLocal) {
     core.sharedCr3Mask = mask
 }
 
+fn handleThreadMovedMsg(core: mut &tcb.CoreLocal, msg: ring.KernelMsg) {
+    let cmd = msg.decodeThreadMoved()
+    if cmd.cr3 == 0 || int(cmd.newCore) >= tcb.MAX_CORES { return }
+    var leaderIdx: int = -1
+    let ls = int(cmd.leaderSlot)
+    let tEnd = core.tcbLoopEnd()
+    if ls >= 0 && ls < tEnd {
+        var live = false
+        match core.tcbPtrRo(ls)[0].state {
+            tcb.TaskState.Free, tcb.TaskState.Zombie {}
+            else { live = true }
+        }
+        if live && core.tcbPtrRo(ls)[0].regs.cr3 == cmd.cr3 {
+            leaderIdx = ls
+        }
+    }
+    if leaderIdx < 0 {
+        for t in 0..tEnd {
+            var live = false
+            match core.tcbPtrRo(t)[0].state {
+                tcb.TaskState.Free, tcb.TaskState.Zombie {}
+                else { live = true }
+            }
+            if live && core.tcbPtrRo(t)[0].regs.cr3 == cmd.cr3 {
+                if !core.tcbPtrRo(t)[0].isThread { leaderIdx = t; break }
+                if leaderIdx < 0 { leaderIdx = t }
+            }
+        }
+    }
+    if leaderIdx >= 0 && core.tcbPtrRo(leaderIdx)[0].remoteLiveCount > 0 {
+        core.tcbPtr(leaderIdx)[0].remoteCoreMask.set(int(cmd.newCore))
+        core.sharedCr3Mask.set(int(cmd.newCore))
+        decCoreLoad(core, int(msg.senderCore))
+        if core.hasPeers() {
+            core.peers()[0].coreLoads[int(cmd.newCore)] += 1
+        }
+    }
+}
+
+pub fn tryPushMigrateToIdlePeer(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper,
+    curTick: u64
+): bool {
+    let nCpus = if int(core.cpuCount) > tcb.MAX_CORES { tcb.MAX_CORES } else { int(core.cpuCount) }
+    if nCpus <= 2 || core.dynArenaBase == 0 || core.coldVa == 0 { return false }
+
+    // 1. Find an idle AP peer core (c in 1..nCpus, c != self).
+    var targetCore: int = -1
+    for c in 1..nCpus {
+        if c == int(core.coreId) { continue }
+        let peer = core.remoteCoreRo(c)
+        if arch.loadAcquireU32(&peer[0].eevdfReadyCount) == 0 &&
+           arch.loadAcquireU32(&peer[0].activeTaskCount) == 0 {
+            targetCore = c
+            break
+        }
+    }
+    if targetCore < 0 {
+        cold.of(core)[0].overloadStreak = u32(0)
+        return false
+    }
+
+    // 2. Scan local TCBs for one eligible Ready worker thread.
+    let activeIdx = core.activeSlot()
+    let tEnd = core.tcbLoopEnd()
+    var candIdx: int = -1
+    for i in 0..tEnd {
+        if i == activeIdx { continue }
+        var isReady = false
+        match core.tcbPtrRo(i)[0].state {
+            tcb.TaskState.Ready { isReady = true }
+            else {}
+        }
+        if !isReady { continue }
+        var isContNone = false
+        match core.tcbPtrRo(i)[0].cont {
+            tcb.SyscallCont.None { isContNone = true }
+            else {}
+        }
+        if !isContNone { continue }
+        let tp = core.tcbPtrRo(i)
+        if !tp[0].isThread || tp[0].isDaemon { continue }
+        if tp[0].parentIdx != 0xff || tp[0].remoteLiveCount != 0 { continue }
+        if tp[0].fdOwnerIdx != 0xff || tp[0].fdTableL0Phys == 0 { continue }
+        let lCore = int(tp[0].leaderCore)
+        if lCore == int(core.coreId) || lCore == targetCore { continue }
+        if tp[0].regs.cr3 == 0 || tp[0].regs.cr3 == core.kernelCr3 { continue }
+        if tp[0].enclave.qosClass == wlm.QOS_CRITICAL_SYS { continue }
+        let pl = wlm.placementOf(tp[0].enclave)
+        if pl == wlm.PLACE_ISOLATE_REACTOR || pl == wlm.PLACE_PACK_CACHE { continue }
+        if tp[0].hasLexFsLocks != 0 || tp[0].lexFsLockWaiting != 0 { continue }
+        if tp[0].replayOnWake != 0 || tp[0].proxyAckReady != 0 || tp[0].proxyBouncePhys != 0 { continue }
+        if tp[0].sigAltSp != 0 || tp[0].alarmTick != 0 || tp[0].padFault[0] != 0 { continue }
+        if core.nativeRing.active && int(core.nativeRing.ownerTcbIdx) == i { continue }
+        if seccomp.hasFilter(core, pm, i) { continue }
+        let fpuUCheck   = tp[0].fpuUsed
+        let fpuPtrCheck = tp[0].fpuStatePtr
+        let candPtr = arch.addrOf[tcb.Tcb](&core.tcbPtr(i)[0])
+        if core.lastFpuTcbPtr == candPtr { continue }
+        if fpuUCheck != 0 {
+            if fpuPtrCheck == 0 { continue }
+            let fpuHdr = arch.virtSlice[u64](fpuPtrCheck, 65)
+            if (fpuHdr[64] & u64(0xe0)) != 0 { continue }
+        }
+        candIdx = i
+        break
+    }
+    if candIdx < 0 {
+        cold.of(core)[0].overloadStreak = u32(0)
+        return false
+    }
+
+    // 3. Allocate Order-1 (8 KiB) zeroed handoff buffer.
+    var handoffPhys: u64 = 0
+    match core.pool.allocOrderZeroed(pm, 1) {
+        Some(p) { handoffPhys = p }
+        None    {
+            cold.of(core)[0].overloadStreak = u32(0)
+            return false
+        }
+    }
+
+    let cr3    = core.tcbPtrRo(candIdx)[0].regs.cr3
+    let lCore  = core.tcbPtrRo(candIdx)[0].leaderCore
+    let lSlot  = core.tcbPtrRo(candIdx)[0].fdLeaderIdx
+    let fdL0   = core.tcbPtrRo(candIdx)[0].fdTableL0Phys
+    let tid    = core.tcbPtrRo(candIdx)[0].id
+    let tgid   = core.tcbPtrRo(candIdx)[0].tgid
+    let enc    = core.tcbPtrRo(candIdx)[0].enclave
+    let fpuU   = core.tcbPtrRo(candIdx)[0].fpuUsed
+    let fpuPtr = core.tcbPtrRo(candIdx)[0].fpuStatePtr
+
+    var meta = buildSpawnMetaFromTcb(core, pm, candIdx, tgid, fdL0, lCore, lSlot)
+    meta.tid            = tid
+    meta.clearChildTid  = core.tcbPtrRo(candIdx)[0].clearChildTid
+    meta.robustListHead = core.tcbPtrRo(candIdx)[0].robustListHead
+    meta.robustListLen  = core.tcbPtrRo(candIdx)[0].robustListLen
+    meta.sigPending     = core.tcbPtrRo(candIdx)[0].sigPending
+    meta.niceVal        = core.tcbPtrRo(candIdx)[0].niceVal
+    meta.fpuUsed        = fpuU
+    meta.membarrierReg  = core.tcbPtrRo(candIdx)[0].membarrierReg
+    meta.isMigration    = byte(1)
+
+    let cwdBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhysOf(tcb.SCRATCH_PATH_A), 4096)
+    let cwdLen = core.getTcbCwd(pm, candIdx, cwdBuf)
+    fillSpawnHandoff(core, pm, handoffPhys, candIdx, &meta, &cwdBuf[0..cwdLen])
+    if fpuU != 0 && fpuPtr != 0 {
+        let h = pm.sliceMut[SpawnThreadHandoff](handoffPhys, 1)
+        let fpuSrc = arch.virtSlice[byte](fpuPtr, 1024)
+        for b in 0..1024 { h[0].fpuState[b] = fpuSrc[b] }
+        arch.mfence()
+    }
+
+    // 4. Tear down local slot cleanly (zero leaked frames).
+    core.inCommitSection = 1
+    core.eevdfRemoveSlot(u16(candIdx))
+    core.clearCont(candIdx)
+    core.freeTcbCwd(pm, candIdx)
+    core.freeExtraFds(pm, candIdx)
+    freeDynFpuIfNeeded(core, pm, candIdx)
+    signals.resetTcbSignals(core, candIdx, false, false)
+    core.tcbPtr(candIdx)[0].regs.cr3       = u64(0)
+    core.tcbPtr(candIdx)[0].pcidValid      = byte(0)
+    core.tcbPtr(candIdx)[0].isThread       = false
+    core.tcbPtr(candIdx)[0].fdOwnerIdx     = byte(0xff)
+    core.tcbPtr(candIdx)[0].fdTableL0Phys  = u64(0)
+    core.tcbPtr(candIdx)[0].fdMetaL0Phys   = u64(0)
+    core.tcbPtr(candIdx)[0].tgid           = u16(0)
+    core.tcbPtr(candIdx)[0].clearChildTid  = u64(0)
+    core.tcbPtr(candIdx)[0].robustListHead = u64(0)
+    core.tcbPtr(candIdx)[0].robustListLen  = u64(0)
+    core.tcbPtr(candIdx)[0].membarrierReg  = byte(0)
+    core.tcbPtr(candIdx)[0].parentIdx      = byte(0xff)
+    core.tcbPtr(candIdx)[0].generation     = core.tcbPtr(candIdx)[0].generation +% 1
+    core.tcbPtr(candIdx)[0].state          = tcb.TaskState.Free
+    if core.activeTaskCount > 0 { core.activeTaskCount -= 1 }
+
+    // 5. Notify leaderCore first so TLB shootdowns / TGKILL / exit_group reach targetCore.
+    sendToCore(core, txPeer, lCore, ring.KernelMsg.threadMoved(core.coreId, cr3, lSlot, byte(targetCore), enc))
+    // 6. Push thread handoff to idle targetCore (targetCore frees handoffPhys back to us).
+    sendToCore(core, txPeer, byte(targetCore), ring.KernelMsg.spawnThread(core.coreId, handoffPhys, u32(SPAWN_HANDOFF_PAGES), enc))
+    core.inCommitSection = 0
+
+    let cd = cold.of(core)
+    cd[0].threadMigrations += u32(1)
+    cd[0].lastMigrateTick   = u32(curTick)
+    cd[0].overloadStreak    = u32(0)
+    return true
+}
+
 fn dispatchRemoteSpawn(
     core: mut &tcb.CoreLocal,
     txPeer: mut &ring.SpscRing,
@@ -8017,6 +8246,7 @@ fn fillLocalThreadSlot(
         tcbs[0].leaderCore    = meta.leaderCore
         tcbs[0].fdLeaderIdx   = meta.fdLeaderIdx
         tcbs[0].clearChildTid  = meta.clearChildTid
+        tcbs[0].gsBase         = meta.gsBase
         tcbs[0].robustListHead = u64(0)
         tcbs[0].robustListLen  = u64(0)
         tcbs[0].membarrierReg  = byte(0)
@@ -8049,7 +8279,6 @@ fn fillLocalThreadSlot(
         let ti = core.tcbPtrRo(templateIdx)[0].ioprioVal
         core.tcbPtr(childIdx)[0].niceVal = tn
         core.tcbPtr(childIdx)[0].ioprioVal = ti
-        if core.serviceCtxPhys != 0 { let _u23 = core.setServiceCtx(pm, childIdx, core.getServiceCtx(pm, templateIdx)) }
         signals.copyTcbSignals(core, childIdx, templateIdx, false)
         seccomp.inheritTask(core, pm, templateIdx, childIdx)
     } else {
@@ -8459,7 +8688,7 @@ fn spawnThreadDistributed(
 
     let targetCore = pickLeastLoadedCore(core, leaderIdx, meta.svcCtx, meta.enclave, true)
     if targetCore == core.coreId {
-        let childIdx = core.allocTcbSlot(pm)
+        let childIdx = core.allocTcbSlot(pm, meta.svcCtx)
         if childIdx < 0 {
             decCoreLoad(core, int(core.coreId))
             return ~u64(10) // -EAGAIN
@@ -8613,7 +8842,7 @@ fn cloneThreadLocalOnly(
     if a2 != 0 { meta.regs.rsp = a2 }
     if (a1 & CLONE_SETTLS) != 0 && a5 != 0 { meta.regs.fsBase = a5 }
     writeCloneTids(core, pm, meta.regs.cr3, a1, a3, a4, tid)
-    let childIdx = core.allocTcbSlot(pm)
+    let childIdx = core.allocTcbSlot(pm, meta.svcCtx)
     if childIdx < 0 { return ~u64(10) }
     fillLocalThreadSlot(core, pm, childIdx, idx, leaderIdx, &meta, &cwdBuf[0..cwdLen])
     return u64(tid)
@@ -8661,7 +8890,7 @@ fn forkChildProcess(
     a4: u64,
     a5: u64
 ): u64 {
-    let childIdx = core.allocTcbSlot(pm)
+    let childIdx = core.allocTcbSlot(pm, core.getServiceCtx(pm, idx))
     if childIdx < 0 { return ~u64(10) }
 
     let parentCr3 = core.tcbPtr(idx)[0].regs.cr3
@@ -8694,6 +8923,7 @@ fn forkChildProcess(
         core.tcbPtr(childIdx)[0].regs          = core.tcbPtrRo(idx)[0].regs
         core.tcbPtr(childIdx)[0].regs.cr3      = childCr3
         core.tcbPtr(childIdx)[0].regs.rax      = u64(0)
+        core.tcbPtr(childIdx)[0].gsBase        = core.tcbPtrRo(idx)[0].gsBase
         if sysno == SYS_CLONE && a2 != 0 { core.tcbPtr(childIdx)[0].regs.rsp = a2 }
         if sysno == SYS_CLONE && (a1 & CLONE_SETTLS) != 0 && a5 != 0 { core.tcbPtr(childIdx)[0].regs.fsBase = a5 }
         core.tcbPtr(childIdx)[0].entryMode     = tcb.MODE_IRET
@@ -8733,7 +8963,6 @@ fn forkChildProcess(
         core.tcbPtr(childIdx)[0].utimeTicks    = u32(0)
         core.clearCont(childIdx)
     }
-    if core.serviceCtxPhys != 0 { let _u25 = core.setServiceCtx(pm, childIdx, core.getServiceCtx(pm, idx)) }
     if !core.cloneExtraFds(pm, childIdx, idx) {
         let _freed = vm.freeUserAddressSpace(mut &core.pool, pm, childCr3)
         if childIdx >= tcb.BOOT_TCBS && dynFpuPtr != 0 { core.pool.freeFrame(pm, dynFpuPtr - core.hhdmBase) }
@@ -9058,6 +9287,7 @@ fn finishExecveSwapCommit(
     normSlice: &[byte]
 ) {
     if oldCr3 != 0 && oldCr3 != core.kernelCr3 {
+        cold.of(core)[0].clearSharedFileMapsForCr3(oldCr3)
         flushLocalCr3(core, oldCr3)
         if arch.cr3Phys(core.activeCr3) == oldCr3 && core.kernelCr3 != 0 {
             mm.switchToKernelCr3(core)
@@ -9075,6 +9305,7 @@ fn finishExecveSwapCommit(
         ts[0].regs.r12 = 0; ts[0].regs.r13 = 0; ts[0].regs.r14 = 0; ts[0].regs.r15 = 0
         ts[0].regs.rip = loaded.entryRip; ts[0].regs.rsp = loaded.initialRsp
         ts[0].regs.rflags = 0x0202; ts[0].regs.fsBase = 0; ts[0].regs.cr3 = loaded.cr3
+        ts[0].gsBase        = u64(0)
         ts[0].entryMode     = tcb.MODE_IRET
         ts[0].fpuUsed       = byte(0)
         ts[0].pcidValid     = exPcidValid
@@ -9680,6 +9911,7 @@ fn cleanupSiblingThreads(
                 tcbs[0].fdMetaL0Phys  = u64(0)
                 tcbs[0].tgid          = u16(0)
                 tcbs[0].clearChildTid  = u64(0)
+                tcbs[0].gsBase         = u64(0)
                 tcbs[0].robustListHead = u64(0)
                 tcbs[0].robustListLen  = u64(0)
                 tcbs[0].membarrierReg  = byte(0)
@@ -9759,6 +9991,7 @@ pub fn terminateTask(
     let taskCr3 = core.tcbPtr(idx)[0].regs.cr3
     exitRobustList(core, txPeer, pm, idx)
     if taskCr3 != 0 && taskCr3 != core.kernelCr3 {
+        cold.of(core)[0].clearSharedFileMapsForCr3(taskCr3)
         flushLocalCr3(core, taskCr3)
         if arch.cr3Phys(core.activeCr3) == taskCr3 && core.kernelCr3 != 0 {
             mm.switchToKernelCr3(core)
@@ -9771,9 +10004,6 @@ pub fn terminateTask(
     core.tcbPtr(idx)[0].robustListHead = u64(0)
     core.tcbPtr(idx)[0].robustListLen  = u64(0)
     core.tcbPtr(idx)[0].membarrierReg  = byte(0)
-    if core.serviceCtxPhys != 0 {
-        let _u28 = core.setServiceCtx(pm, idx, tcb.zeroServiceCtx())
-    }
 
     if core.activeSlot() == idx {
         core.clearActiveSlot()
@@ -9826,6 +10056,7 @@ pub fn terminateTask(
 }
 
 fn shutdownTelemetryAndExit(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
+    core.net.purgeOrphans(mut &core.pool, pm)
     reclaimCoreSlabsIfIdle(core, pm)
     if core.proxyWaitersPhys != 0 {
         core.proxyWaiterCount = 0
@@ -9864,7 +10095,7 @@ fn shutdownTelemetryAndExit(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
 }
 
 fn allApsIdleForShutdown(core: &tcb.CoreLocal): bool {
-    if core.dynArenaBase == 0 || hasPendingInboundFast(core) || core.net.activeCount != 0 {
+    if core.dynArenaBase == 0 || hasPendingInboundFast(core) || core.net.activeCount != core.net.orphanCount {
         return false
     }
     let nc = if int(core.cpuCount) > tcb.MAX_CORES { tcb.MAX_CORES } else { int(core.cpuCount) }
@@ -10477,6 +10708,143 @@ fn sendRemoteExitGroup(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, lCo
     sendToCore(core, txPeer, lCore, ring.msgWithPayload(ring.OP_THREAD_EXIT_DYN, core.coreId, byte(32), kp))
 }
 
+fn isFatalCrashSignal(sig: u64): bool {
+    return sig == 4 || sig == 6 || sig == 7 || sig == 8 || sig == 11 || sig == 31
+}
+
+// Capture full GPRs, fault metadata, comm, top-of-stack bytes, and up to 8 safely
+// unwound RBP frames directly into CoreColdState.userCrashes without copying Tcb
+// onto the 16 KiB kernel stack.
+pub fn captureUserCrashIfFatal(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, termSig: u64) {
+    if !isFatalCrashSignal(termSig) || core.coldVa == 0 {
+        return
+    }
+    if idx < 0 || idx >= core.tcbLoopEnd() {
+        return
+    }
+    let cd = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)
+    let seq = cd[0].userCrashes.writeSeq
+    let slot = int(seq) & ffdc.CRASH_RING_MASK
+    let rec = mut &cd[0].userCrashes.entries[slot]
+    let t = core.tcbPtrRo(idx)
+    let cr3 = t[0].regs.cr3
+    let rbp = t[0].regs.rbp
+    let rsp = t[0].regs.rsp
+    let tid = u32(t[0].id)
+    let pid = if t[0].tgid != 0 { u32(t[0].tgid) } else { tid }
+    let hasFaultMeta = (t[0].faultSig == byte(termSig))
+    rec.tick = arch.loadAcquireU64(&core.ticks)
+    rec.cr2 = if hasFaultMeta { t[0].faultAddr } else { 0 }
+    rec.rax = t[0].regs.rax
+    rec.rbx = t[0].regs.rbx
+    rec.rcx = t[0].regs.rcx
+    rec.rdx = t[0].regs.rdx
+    rec.rsi = t[0].regs.rsi
+    rec.rdi = t[0].regs.rdi
+    rec.rbp = rbp
+    rec.rsp = rsp
+    rec.r8 = t[0].regs.r8
+    rec.r9 = t[0].regs.r9
+    rec.r10 = t[0].regs.r10
+    rec.r11 = t[0].regs.r11
+    rec.r12 = t[0].regs.r12
+    rec.r13 = t[0].regs.r13
+    rec.r14 = t[0].regs.r14
+    rec.r15 = t[0].regs.r15
+    rec.rip = t[0].regs.rip
+    rec.rflags = t[0].regs.rflags
+    rec.fsBase = t[0].regs.fsBase
+    rec.gsBase = t[0].gsBase
+    for fi in 0..ffdc.CRASH_MAX_FRAMES {
+        rec.frames[fi] = 0
+    }
+    rec.pid = pid
+    rec.tid = tid
+    rec.sig = byte(termSig)
+    rec.coreId = core.coreId
+    rec.frameCount = 0
+    rec.faultCode = if hasFaultMeta { t[0].faultCode } else { 0 }
+    for ci in 0..16 {
+        rec.comm[ci] = 0
+        rec.stackTop[ci] = 0
+    }
+
+    var clen = 0
+    if core.procNamesPhys != 0 && idx < 256 {
+        let tbl = pm.sliceMut[byte](core.procNamesPhys, 8192)
+        let base = idx * 32
+        if tbl[base + 16] != 0 {
+            for k in 0..15 {
+                let b = tbl[base + k]
+                if b == 0 { break }
+                rec.comm[clen] = if b <= 0x20 || b >= 0x7f { byte('_') } else { b }
+                clen += 1
+            }
+        }
+    }
+    if clen == 0 {
+        let plen = int(t[0].execPathLen)
+        if plen > 0 && plen <= 64 {
+            var start = 0
+            for k in 0..plen {
+                if t[0].execPath[k] == byte('/') { start = k + 1 }
+            }
+            for k in start..plen {
+                if clen >= 15 { break }
+                let b = t[0].execPath[k]
+                if b == 0 { break }
+                rec.comm[clen] = if b <= 0x20 || b >= 0x7f { byte('_') } else { b }
+                clen += 1
+            }
+        }
+    }
+    if clen == 0 {
+        let fallback: &str = "task"
+        let fb = fallback.bytes()
+        for k in 0..len(fb) {
+            rec.comm[k] = fb[k]
+        }
+        clen = len(fb)
+    }
+    rec.commLen = byte(clen)
+
+    if cr3 != 0 && rsp >= 0x1000 && rsp < vm.USER_CANONICAL_LIMIT - 16 {
+        var stackBuf: [16]byte = [0; 16]
+        if uaccess.copyFromUser(pm, cr3, rsp, mut &stackBuf) {
+            for k in 0..16 {
+                rec.stackTop[k] = stackBuf[k]
+            }
+        }
+    }
+
+    var fc = 0
+    if cr3 != 0 {
+        var pairBuf: [16]byte = [0; 16]
+        var curRbp = rbp
+        while fc < ffdc.CRASH_MAX_FRAMES {
+            if curRbp < 0x1000 || curRbp >= vm.USER_CANONICAL_LIMIT - 16 || (curRbp & 7) != 0 {
+                break
+            }
+            if !uaccess.copyFromUser(pm, cr3, curRbp, mut &pairBuf) {
+                break
+            }
+            let nextRbp = ring.getU64LE(&pairBuf, 0)
+            let retRip  = ring.getU64LE(&pairBuf, 8)
+            if retRip == 0 || retRip >= vm.USER_CANONICAL_LIMIT {
+                break
+            }
+            rec.frames[fc] = retRip
+            fc += 1
+            if nextRbp <= curRbp || (nextRbp - curRbp) > 65536 {
+                break
+            }
+            curRbp = nextRbp
+        }
+    }
+    rec.frameCount = byte(fc)
+    arch.storeReleaseU32(mut &cd[0].userCrashes.writeSeq, seq +% 1)
+}
+
 pub fn exitGroupOnly(
     core: mut &tcb.CoreLocal,
     txPeer: mut &ring.SpscRing,
@@ -10489,20 +10857,25 @@ pub fn exitGroupOnly(
     let sharedCr3 = core.tcbPtrRo(idx)[0].regs.cr3
     let lCore = core.tcbPtrRo(idx)[0].leaderCore
     if core.tcbPtrRo(idx)[0].isThread && lCore != core.coreId {
+        captureUserCrashIfFatal(core, pm, idx, termSig)
         exitThreadOnly(core, txPeer, pm, idx)
         sendRemoteExitGroup(core, txPeer, lCore, sharedCr3, exitCode, termSig)
         return
-    }
-    if core.tcbPtr(idx)[0].isThread {
-        let oldOwner = core.fdOwner(idx)
-        transferLeaderToThread(core, idx, sharedCr3)
-        shm.rebindOwner(core, pm, oldOwner, idx)
     }
     match core.tcbPtrRo(idx)[0].cont {
         tcb.SyscallCont.WaitRemoteExit(_, _) {
             core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
             return
         }
+        else {}
+    }
+    captureUserCrashIfFatal(core, pm, idx, termSig)
+    if core.tcbPtr(idx)[0].isThread {
+        let oldOwner = core.fdOwner(idx)
+        transferLeaderToThread(core, idx, sharedCr3)
+        shm.rebindOwner(core, pm, oldOwner, idx)
+    }
+    match core.tcbPtrRo(idx)[0].cont {
         tcb.SyscallCont.WaitFutex(_, _, ownerC, wSeq) {
             if ownerC == core.coreId {
                 core.clearFutexWaiterForTcb(core.coreId, u16(idx), wSeq)
@@ -10519,6 +10892,121 @@ pub fn exitGroupOnly(
         return
     }
     finishTaskOnly(core, txPeer, rxPeer, pm, idx, exitCode, termSig)
+}
+
+pub fn isLexFsServer(core: &tcb.CoreLocal, idx: int): bool {
+    if idx < 0 || idx >= core.tcbLoopEnd() { return false }
+    let t = core.tcbPtrRo(idx)
+    for slot in 0..lexfs.MAX_CORE_LEXFS_SLOTS {
+        if slot > 0 && core.extraLexFsSlots[slot - 1] == 0 { continue }
+        let fs = core.lexfsPtrRo(slot)
+        if fs.mounted != 0 && int(fs.serverTcbIdx) == idx && fs.serverGen == t[0].generation {
+            return true
+        }
+        if slot == 0 && core.coreId == 0 && fs.starting != 0 && t[0].isDaemon {
+            return true
+        }
+    }
+    return false
+}
+
+pub fn oomSelectVictim(core: &tcb.CoreLocal, requesterIdx: int): int {
+    let nEnd = core.tcbLoopEnd()
+    var bestIdx: int = -1
+    var bestQos: byte = 0
+    var bestMem: u32 = 0
+    var bestIsNonReq = false
+    for i in 0..nEnd {
+        let t = core.tcbPtrRo(i)
+        match t[0].state {
+            tcb.TaskState.Free, tcb.TaskState.Zombie { continue }
+            else {}
+        }
+        if t[0].isThread { continue }
+        if t[0].id <= u16(1) { continue }
+        if isLexFsServer(core, i) { continue }
+        let qos = t[0].enclave.qosClass
+        if qos == wlm.QOS_CRITICAL_SYS { continue }
+        match t[0].cont {
+            tcb.SyscallCont.WaitRemoteExit(_, _) { continue }
+            else {}
+        }
+        let mem = t[0].mm.memUsedPages
+        if mem == u32(0) { continue }
+        let isNonReq = (i != requesterIdx)
+        var take = false
+        if bestIdx < 0 {
+            take = true
+        } else if qos > bestQos {
+            take = true
+        } else if qos == bestQos {
+            if mem > bestMem {
+                take = true
+            } else if mem == bestMem && isNonReq && !bestIsNonReq {
+                take = true
+            }
+        }
+        if take {
+            bestIdx = i
+            bestQos = qos
+            bestMem = mem
+            bestIsNonReq = isNonReq
+        }
+    }
+    return bestIdx
+}
+
+fn recordOomFfdc(core: mut &tcb.CoreLocal, victimIdx: int, requesterIdx: int) {
+    let vQos = core.tcbPtrRo(victimIdx)[0].enclave.qosClass
+    let vId = core.tcbPtrRo(victimIdx)[0].id
+    let vGen = core.tcbPtrRo(victimIdx)[0].generation
+    let vRip = core.tcbPtrRo(victimIdx)[0].regs.rip
+    let vRsp = core.tcbPtrRo(victimIdx)[0].regs.rsp
+    let vMem = u64(core.tcbPtrRo(victimIdx)[0].mm.memUsedPages)
+    let whereStr: &str = "oom_kill"
+    let msgStr: &str = "per-core OOM victim terminated"
+    let cd = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)
+    let _fseq = cd[0].ffdc.capture(
+        arch.loadAcquireU64(&core.ticks),
+        core.coreId,
+        byte(victimIdx),
+        ffdc.TRAP_OOM,
+        vQos,
+        vId,
+        vGen,
+        core.lastSyscallNo,
+        vRip,
+        vRsp,
+        vMem,
+        u64(requesterIdx),
+        whereStr.bytes(),
+        msgStr.bytes()
+    )
+}
+
+pub fn tryOomReclaim(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    rxPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper,
+    requesterIdx: int
+): bool {
+    let victimIdx = oomSelectVictim(core, requesterIdx)
+    if victimIdx < 0 { return false }
+
+    recordOomFfdc(core, victimIdx, requesterIdx)
+
+    let reqIsThread = core.tcbPtrRo(requesterIdx)[0].isThread
+    let reqLeaderCore = core.tcbPtrRo(requesterIdx)[0].leaderCore
+    let reqLeaderIdx = int(core.tcbPtrRo(requesterIdx)[0].fdLeaderIdx)
+    let victimIsReqGroup = (victimIdx == requesterIdx) ||
+        (reqIsThread && reqLeaderCore == core.coreId && reqLeaderIdx == victimIdx)
+    let prevFree = mm.poolFreePages(core)
+    exitGroupOnly(core, txPeer, rxPeer, pm, victimIdx, u64(0), u64(9))
+    if victimIsReqGroup {
+        arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
+    }
+    return mm.poolFreePages(core) > prevFree
 }
 
 pub fn servicePendingGroupExit(
@@ -10618,6 +11106,7 @@ pub fn killAndCleanupFaultedTcb(
             mm.switchToKernelCr3(core)
         }
         if !core.tcbPtr(idx)[0].isThread {
+            cold.of(core)[0].clearSharedFileMapsForCr3(taskCr3)
             let _freed = vm.freeUserAddressSpace(mut &core.pool, pm, taskCr3)
         }
     }

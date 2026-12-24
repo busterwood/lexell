@@ -1,0 +1,790 @@
+// world.lxl -- the simulated cluster: machines running the kernel's CoreNet, a switch
+// with seeded faults, one clock and a trace. Everything lives in the memory the host
+// hands in, zeroed, so a run depends on nothing but its case and seed.
+import "arch"
+import "../../kernel/net"
+import "../../kernel/netpol"
+import "../../kernel/pmm"
+
+pub const NODES: int = 3
+
+// One tick is one millisecond: the kernel's net.tick counts ms (NET_TICK_US).
+pub const BOOT_TICK: u64 = 1000
+
+const TRACE_OFF: u64   = 0x1000
+pub const TRACE_CAP: int = 4096
+pub const WORLD_OFF: u64 = 0x10_0000
+const FRAMES_OFF: u64  = 0x20_0000
+pub const APP_BUF_OFF: u64 = 0x60_0000
+const QCAP: int        = 2048
+const FRAME_MAX: int   = 1520
+const NODE0_OFF: u64   = 0x100_0000
+const NODE_SPAN: u64   = 0x200_0000
+const POOL_OFF: u64    = 0x1_0000             // FramePool struct, within a node
+const POOL_START: u64  = 0x10_0000
+const POOL_END: u64    = 0x1f0_0000
+const RING_PAGES: int  = 8
+const RING_SLOTS: u32  = 16
+
+// Trace kinds; host.c names them.
+pub const T_SEND: byte      = 1
+pub const T_LOST: byte      = 2
+pub const T_PARTITION: byte = 3
+pub const T_DOWN: byte      = 4
+pub const T_DUP: byte       = 5
+pub const T_DELIVER: byte   = 6
+pub const T_RING_FULL: byte = 7
+pub const T_CRASH: byte     = 8
+pub const T_BOOT: byte      = 9
+pub const T_CONNECT: byte   = 10              // seq = socket, aux = result
+pub const T_ACCEPT: byte    = 11
+pub const T_WRITE: byte     = 12              // len bytes, aux = stream position
+pub const T_READ: byte      = 13
+pub const T_EOF: byte       = 14
+pub const T_CLOSE: byte     = 15
+pub const T_ERROR: byte     = 16
+
+pub const ST_OK: u64    = 0
+pub const ST_FAIL: u64  = 1
+pub const ST_XFAIL: u64 = 2                   // a known kernel gap, still there
+pub const ST_XPASS: u64 = 3                   // a known kernel gap that no longer shows
+
+// Shared with host.c, at the start of the arena.
+pub type Ctl = extern value record {
+    pub caseIdx: u64
+    pub seed: u64
+    pub op: u64                               // 0 = run caseIdx, 1 = name it
+    pub status: u64
+    pub hash: u64
+    pub ticks: u64
+    pub frames: u64
+    pub drops: u64
+    pub traceNext: u64
+    pub msgLen: u64
+    pub nameLen: u64
+    pub caseCount: u64
+    pub msg: [160]byte
+    pub name: [48]byte
+}
+
+pub type TraceEnt = extern value record {
+    pub tick: u32
+    pub kind: byte
+    pub src: byte
+    pub dst: byte
+    pub flags: byte                           // TCP flags, or FL_*
+    pub seq: u32
+    pub ack: u32
+    pub len: u32
+    pub pad: u32
+    pub aux: u64
+}
+
+pub const FL_ARP: byte      = 0x80
+pub const FL_LW_STALE: byte = 0x40
+
+// One direction between two nodes. Probabilities are per thousand frames.
+pub type Link = value record {
+    pub loss: u32
+    pub dup: u32
+    pub reorder: u32
+    pub delay: u32                            // ticks, at least 1
+    pub jitter: u32                           // extra ticks, order preserved
+    pub bytesPerTick: u32                     // 0 = no cap
+    pub blocked: bool
+    // One frame to discard, for a directed case: the first after dropSkip others
+    // whose TCP flags include all of dropFlags.
+    pub dropSkip: u32
+    pub dropFlags: byte
+    pub dropArmed: bool
+    pub dropped: bool
+    pub lastDue: u64
+    pub busyUntil: u64                        // in bytes of link time
+}
+
+type QEnt = value record {
+    used: bool
+    src: byte
+    dst: byte
+    len: u32
+    due: u64
+    seq: u64
+}
+
+pub type Machine = value record {
+    pub up: bool
+    baseline: u64                             // live frames before the stack took any
+    ctrlPhys: u64
+    txPages: [8]u64
+    rxPages: [8]u64
+}
+
+pub type World = value record {
+    pub base: u64
+    pub now: u64
+    pub rng: u64
+    pub hash: u64
+    pub failed: bool
+    pub seq: u64
+    qHigh: int
+    pub links: [9]Link                        // src * NODES + dst
+    pub mach: [3]Machine
+    pub held: [3]bool                         // the device takes nothing from the tx ring
+    pub rsts: [3]int                          // resets each node has put on the wire
+    pub rstSeq: u32                           // the last of them
+    pub rstAck: u32
+    pub rstFlags: byte
+    queue: [2048]QEnt
+}
+
+// ---- randomness, trace, failure ----------------------------------------------
+
+pub fn mix(x: u64): u64 {
+    var z = x +% 0x9e37_79b9_7f4a_7c15
+    z = (z ^ (z >> 30)) *% 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) *% 0x94d0_49bb_1331_11eb
+    return z ^ (z >> 31)
+}
+
+pub fn (w: mut &World) below(n: u32): u32 {
+    w.rng = w.rng +% 0x9e37_79b9_7f4a_7c15
+    return u32(mix(w.rng) % u64(n))
+}
+
+fn (w: mut &World) chance(perMille: u32): bool {
+    return perMille != 0 && w.below(1000) < perMille
+}
+
+fn (w: mut &World) fold(v: u64) {
+    w.hash = (w.hash ^ v) *% 0x0000_0100_0000_01b3
+}
+
+fn (w: mut &World) foldBytes(f: &[byte]) {
+    var v: u64 = 0
+    for i in 0..len(f) {
+        v = (v << 8) | u64(f[i])
+        if (i & 7) == 7 { w.fold(v); v = 0 }
+    }
+    w.fold(v)
+}
+
+// The trace ends where a run fails, so its tail shows what led there.
+pub fn (w: mut &World) event(kind: byte, src: int, dst: int, flags: byte, seq: u32, ack: u32, n: int, aux: u64) {
+    if w.failed { return }
+    let e = TraceEnt{
+        tick: u32(w.now), kind: kind, src: byte(src), dst: byte(dst), flags: flags,
+        seq: seq, ack: ack, len: u32(n), pad: 0, aux: aux
+    }
+    let c = arch.virtSliceMut[Ctl](w.base, 1)
+    let ring = arch.virtSliceMut[TraceEnt](w.base + TRACE_OFF, TRACE_CAP)
+    ring[int(c[0].traceNext % u64(TRACE_CAP))] = e
+    c[0].traceNext += 1
+    w.fold(w.now)
+    w.fold(u64(kind) | (u64(e.src) << 8) | (u64(e.dst) << 16) | (u64(flags) << 24) | (u64(u32(n)) << 32))
+    w.fold(u64(seq) | (u64(ack) << 32))
+    w.fold(aux)
+}
+
+pub fn (w: mut &World) fail(why: &str) {
+    if w.failed { return }
+    w.failed = true
+    let c = arch.virtSliceMut[Ctl](w.base, 1)
+    let b = why.bytes()
+    let n = if len(b) > 160 { 160 } else { len(b) }
+    for i in 0..n { c[0].msg[i] = b[i] }
+    c[0].msgLen = u64(n)
+}
+
+// ---- nodes -------------------------------------------------------------------
+
+// Node k's CoreNet is at the start of its memory, its FramePool a little further on.
+pub fn nodeBase(w: &World, k: int): u64 {
+    return w.base + NODE0_OFF + u64(k) * NODE_SPAN
+}
+
+pub fn poolVa(w: &World, k: int): u64 {
+    return nodeBase(w, k) + POOL_OFF
+}
+
+fn frameVa(w: &World, q: int): u64 {
+    return w.base + FRAMES_OFF + u64(q) * u64(FRAME_MAX)
+}
+
+pub fn pmOf(w: &World, k: int): arch.PhysMapper {
+    return arch.PhysMapper.new(nodeBase(w, k))
+}
+
+pub fn nodeIp(k: int): u32 {
+    return u32(0x0a2a_000b) + u32(k)
+}
+
+fn page(pool: mut &pmm.FramePool, pm: arch.PhysMapper): u64 {
+    return match pool.allocZeroed(pm) { Some(p) { p } None { 0 } }
+}
+
+// A machine that starts with empty state: what initOnBsp sets up, with a bridge ring
+// in place of the NIC.
+pub fn (w: mut &World) boot(k: int) {
+    let pm = pmOf(w, k)
+    let zero = arch.virtSliceMut[u64](nodeBase(w, k), int(POOL_START >> 3))
+    for i in 0..int(POOL_START >> 3) { zero[i] = 0 }
+    let pool = arch.virtSliceMut[pmm.FramePool](poolVa(w, k), 1)
+    pool[0] = pmm.FramePool.init(POOL_START, POOL_END)
+    pool[0].enableCow(pm)
+    w.mach[k].baseline = pool[0].livePages()
+    let n = arch.virtSliceMut[net.CoreNet](nodeBase(w, k), 1)
+    n[0].hhdmBase = nodeBase(w, k)
+    n[0].socketsPhys = match pool[0].allocOrderZeroed(pm, 4) { Some(p) { p } None { 0 } }
+    n[0].tick = 1
+    n[0].isnSeed = mix(arch.virtSliceMut[Ctl](w.base, 1)[0].seed ^ (u64(k + 1) << 56) ^ w.now)
+    n[0].nextIpId = 1
+    n[0].nextEphemeralPort = u16(40000)
+    n[0].guestIp = nodeIp(k)
+    n[0].netmask = 0xffff_ff00
+    n[0].gatewayIp = 0x0a2a_0001
+    n[0].synCookieThreshold = net.SYN_COOKIE_THRESHOLD
+    n[0].synCookieSecret = (n[0].isnSeed ^ 0x6a09_e667_f3bc_c908) | 1
+    n[0].initIpv6Defaults()
+    n[0].initSockets()
+    w.mach[k].ctrlPhys = page(mut &pool[0], pm)
+    var tx: [8]u64 = [0; 8]
+    var rx: [8]u64 = [0; 8]
+    for i in 0..RING_PAGES {
+        tx[i] = page(mut &pool[0], pm)
+        rx[i] = page(mut &pool[0], pm)
+        w.mach[k].txPages[i] = tx[i]
+        w.mach[k].rxPages[i] = rx[i]
+    }
+    var mac: [6]byte = [0; 6]
+    mac[0] = byte(2)
+    mac[5] = byte(k + 1)
+    w.mach[k].up = true
+    w.event(T_BOOT, k, k, 0, 0, 0, 0, 0)
+    n[0].attachBridge(mut &pool[0], pm, byte(0), u16(0), w.mach[k].ctrlPhys, &tx, &rx, RING_PAGES, RING_SLOTS, u16(1500), &mac)
+    w.collect(k)
+}
+
+// The machine stops: its frames in flight stay on the wire, nothing more reaches it.
+pub fn (w: mut &World) crash(k: int) {
+    w.mach[k].up = false
+    w.event(T_CRASH, k, k, 0, 0, 0, 0, 0)
+}
+
+fn freeSlots(w: &World, k: int): int {
+    let n = arch.virtSliceMut[net.CoreNet](nodeBase(w, k), 1)
+    var count = 0
+    var at = int(n[0].freeHead)
+    while at != int(net.SOCK_NONE) && count <= n[0].sockLoopEnd() {
+        count += 1
+        at = int(n[0].sockPtrRo(at)[0].nextFree)
+    }
+    return count
+}
+
+// After every socket is released: no slot and no page frame may be left behind.
+pub fn (w: mut &World) checkNoLeak(k: int) {
+    let pm = pmOf(w, k)
+    let n = arch.virtSliceMut[net.CoreNet](nodeBase(w, k), 1)
+    let pool = arch.virtSliceMut[pmm.FramePool](poolVa(w, k), 1)
+    if n[0].activeCount != 0 { w.fail("socket leak: activeCount is not zero") }
+    if n[0].orphanCount != 0 { w.fail("socket leak: orphanCount is not zero") }
+    for i in 0..n[0].sockLoopEnd() {
+        if n[0].sockPtrRo(i)[0].state != net.SOCK_FREE { w.fail("socket leak: a slot is not free") }
+    }
+    if freeSlots(w, k) != n[0].sockLoopEnd() { w.fail("socket leak: a slot fell off the free list") }
+    n[0].freeVipAndLwTables(mut &pool[0], pm)
+    n[0].detachBridge(mut &pool[0], pm)
+    pool[0].freeFrame(pm, w.mach[k].ctrlPhys)
+    for i in 0..RING_PAGES {
+        pool[0].freeFrame(pm, w.mach[k].txPages[i])
+        pool[0].freeFrame(pm, w.mach[k].rxPages[i])
+    }
+    pool[0].freeOrder(pm, n[0].socketsPhys, 4)
+    if pool[0].livePages() != w.mach[k].baseline { w.fail("page frame leak after closing every socket") }
+}
+
+// The stack's share of a scheduler pass, as syscall_net.pollNetwork does it with the
+// wall clock at w.now: receive, then retransmit timers at most once per tick.
+pub fn (w: mut &World) service(k: int) {
+    if !w.mach[k].up { return }
+    let pm = pmOf(w, k)
+    let n = arch.virtSliceMut[net.CoreNet](nodeBase(w, k), 1)
+    let pool = arch.virtSliceMut[pmm.FramePool](poolVa(w, k), 1)
+    n[0].epollNotifyCount = 0
+    n[0].epollNotifyOverflow = 0
+    let rxReady = n[0].hasRxPending(pm)
+    if rxReady || n[0].activeCount != 0 {
+        let wall = u32((w.now +% 1) & 0xffff_ffff)
+        if (wall -% n[0].tick) < 0x8000_0000 { n[0].tick = wall }
+        if rxReady { let _ = n[0].poll(mut &pool[0], pm) }
+        for i in 0..4 { n[0].slaBoostMask[i] = 0 }
+        if n[0].activeCount > 0 && n[0].tick != n[0].lastRetransTick {
+            n[0].lastRetransTick = n[0].tick
+            n[0].tickRetransmit(mut &pool[0], pm)
+        }
+    }
+    w.collect(k)
+}
+
+// ---- switch ------------------------------------------------------------------
+
+fn be16(f: &[byte], off: int): u32 {
+    return (u32(f[off]) << 8) | u32(f[off + 1])
+}
+
+fn be32(f: &[byte], off: int): u32 {
+    return (be16(f, off) << 16) | be16(f, off + 2)
+}
+
+fn sum16(acc: u32, f: &[byte], from: int, to: int): u32 {
+    var s = acc
+    var i = from
+    while i + 1 < to {
+        s = s +% be16(f, i)
+        i += 2
+    }
+    if i < to { s = s +% (u32(f[i]) << 8) }
+    return s
+}
+
+fn fold16(x: u32): u32 {
+    var s = x
+    while (s >> 16) != 0 { s = (s & 0xffff) + (s >> 16) }
+    return s
+}
+
+type FrameInfo = value record {
+    flags: byte
+    seq: u32
+    ack: u32
+    len: u32                                  // TCP payload
+}
+
+// Describes a frame for the trace and checks the checksums a real NIC would check:
+// the stack verifies none on receive, so a wrong one would go unnoticed here.
+fn (w: mut &World) inspect(f: &[byte]): FrameInfo {
+    var info = FrameInfo{ flags: 0, seq: 0, ack: 0, len: 0 }
+    let n = len(f)
+    if be16(f, 12) == 0x0806 {
+        info.flags = FL_ARP
+        return info
+    }
+    if be16(f, 12) == 0x86dd && n >= 74 && f[20] == 6 {
+        let end = 54 + int(be16(f, 18))
+        if end > n { w.fail("truncated TCP frame on the wire"); return info }
+        let s6 = sum16(0, f, 22, 54) +% u32(6) + u32(end - 54)
+        if fold16(sum16(s6, f, 54, end)) != 0xffff { w.fail("bad TCP checksum on the wire") }
+        info.flags = f[67]
+        info.seq = be32(f, 58)
+        info.ack = be32(f, 62)
+        info.len = u32(end - 54 - int(f[66] >> 4) * 4)
+        return info
+    }
+    if be16(f, 12) != 0x0800 || n < 34 { return info }
+    let ipLen = int(be16(f, 16))
+    if fold16(sum16(0, f, 14, 34)) != 0xffff { w.fail("bad IPv4 header checksum on the wire") }
+    var tcp = 34
+    if f[23] == 17 && n >= 58 && be16(f, 34) == u32(net.LEXWIRE_PORT) && be16(f, 42) == u32(net.LEXWIRE_MAGIC) {
+        if f[44] == net.LEXWIRE_STALE {
+            info.flags = FL_LW_STALE
+            return info
+        }
+        tcp = 58
+    } else if f[23] != 6 {
+        return info
+    }
+    let end = 14 + ipLen
+    if end > n || tcp + 20 > end { w.fail("truncated TCP frame on the wire"); return info }
+    // Pseudo header: addresses, protocol, TCP length.
+    var s = sum16(0, f, 26, 34)
+    s = s +% u32(6) + u32(end - tcp)
+    if fold16(sum16(s, f, tcp, end)) != 0xffff { w.fail("bad TCP checksum on the wire") }
+    info.flags = f[tcp + 13]
+    info.seq = be32(f, tcp + 4)
+    info.ack = be32(f, tcp + 8)
+    info.len = u32(end - tcp - int(f[tcp + 12] >> 4) * 4)
+    return info
+}
+
+fn (w: mut &World) enqueue(src: int, dst: int, f: &[byte], due: u64, info: FrameInfo) {
+    var q = 0
+    while q < w.qHigh && w.queue[q].used { q += 1 }
+    if q >= QCAP { w.fail("simulator frame queue overflow"); return }
+    if q >= w.qHigh { w.qHigh = q + 1 }
+    let slot = arch.virtSliceMut[byte](frameVa(w, q), FRAME_MAX)
+    for i in 0..len(f) { slot[i] = f[i] }
+    w.seq += 1
+    w.queue[q] = QEnt{ used: true, src: byte(src), dst: byte(dst), len: u32(len(f)), due: due, seq: w.seq }
+}
+
+// Puts one frame on the link src -> dst, subject to that link's faults.
+fn (w: mut &World) transmit(src: int, dst: int, f: &[byte], info: FrameInfo) {
+    let l = src * NODES + dst
+    let n = len(f)
+    let flags = info.flags
+    let plen = int(info.len)
+    if w.links[l].blocked {
+        arch.virtSliceMut[Ctl](w.base, 1)[0].drops += 1
+        w.event(T_PARTITION, src, dst, flags, info.seq, info.ack, plen, 0)
+        return
+    }
+    let isTcp = (flags & (FL_ARP | FL_LW_STALE)) == 0
+    var directed = w.links[l].dropArmed && isTcp && (flags & w.links[l].dropFlags) == w.links[l].dropFlags
+    if directed && w.links[l].dropSkip != 0 {
+        w.links[l].dropSkip -= 1
+        directed = false
+    }
+    if directed || w.chance(w.links[l].loss) {
+        if directed { w.links[l].dropArmed = false; w.links[l].dropped = true }
+        arch.virtSliceMut[Ctl](w.base, 1)[0].drops += 1
+        w.event(T_LOST, src, dst, flags, info.seq, info.ack, plen, 0)
+        return
+    }
+    let delay = u64(if w.links[l].delay == 0 { u32(1) } else { w.links[l].delay })
+    var due = w.now + delay
+    let bw = u64(w.links[l].bytesPerTick)
+    if bw != 0 {
+        let free = if w.links[l].busyUntil > w.now * bw { w.links[l].busyUntil } else { w.now * bw }
+        w.links[l].busyUntil = free + u64(n)
+        let sent = (w.links[l].busyUntil + bw - 1) / bw
+        if sent + delay - 1 > due { due = sent + delay - 1 }
+    }
+    if w.links[l].jitter != 0 { due += u64(w.below(w.links[l].jitter + 1)) }
+    if w.chance(w.links[l].reorder) {
+        due += u64(1 + w.below(8))            // later frames overtake this one
+    } else {
+        if due < w.links[l].lastDue { due = w.links[l].lastDue }
+        w.links[l].lastDue = due
+    }
+    w.event(T_SEND, src, dst, flags, info.seq, info.ack, plen, due)
+    w.enqueue(src, dst, f, due, info)
+    if w.chance(w.links[l].dup) {
+        w.event(T_DUP, src, dst, flags, info.seq, info.ack, plen, 0)
+        w.enqueue(src, dst, f, due + u64(w.below(8)), info)
+    }
+}
+
+// Takes what node k has put in its tx ring onto the wire, by destination MAC.
+pub fn (w: mut &World) collect(k: int) {
+    let pm = pmOf(w, k)
+    let n = arch.virtSliceMut[net.CoreNet](nodeBase(w, k), 1)
+    if !n[0].bridge.active || w.held[k] { return }
+    let ctrl = pm.sliceMut[net.NetBridgeCtrl](n[0].bridge.ctrlPhys, 1)
+    while ctrl[0].txHead != ctrl[0].txTail {
+        let s = ctrl[0].txHead & n[0].bridge.ringMask
+        let slot = n[0].bridge.txPages[int(s >> 1)] + u64((s & 1) * 2048)
+        let flen = int(pm.sliceMut[u32](slot, 1)[0])
+        ctrl[0].txHead = ctrl[0].txHead +% 1
+        if flen < 14 || flen > 1514 { w.fail("frame length out of range in a tx ring"); continue }
+        let f = pm.sliceMut[byte](slot + 16, flen)
+        let info = w.inspect(f)
+        if (info.flags & (FL_ARP | FL_LW_STALE)) == 0 && (info.flags & 0x04) != 0 {
+            w.rsts[k] += 1
+            w.rstSeq = info.seq
+            w.rstAck = info.ack
+            w.rstFlags = info.flags
+        }
+        w.foldBytes(f)
+        arch.virtSliceMut[Ctl](w.base, 1)[0].frames += 1
+        let group = (f[0] & 1) != 0           // broadcast or multicast
+        var sent = false
+        for d in 0..NODES {
+            if d != k && (group || (f[0] == 2 && int(f[5]) == d + 1)) {
+                w.transmit(k, d, f, info)
+                sent = true
+            }
+        }
+        if !sent && !group { w.fail("frame to a MAC that no node has") }
+    }
+}
+
+fn put16(f: mut &[byte], off: int, v: u32) {
+    f[off]     = byte((v >> 8) & 0xff)
+    f[off + 1] = byte(v & 0xff)
+}
+
+fn put32(f: mut &[byte], off: int, v: u32) {
+    put16(f, off, v >> 16)
+    put16(f, off + 2, v & 0xffff)
+}
+
+// A bare TCP segment that no stack here would send, put on the link src -> dst. Over IPv6
+// it goes between the nodes' link-local addresses; bcast sends it to the broadcast MAC.
+pub fn (w: mut &World) forge(
+    src: int, dst: int, sport: u16, dport: u16, flags: byte, seq: u32, ack: u32, v6: bool, bcast: bool
+) {
+    var f: [74]byte = [0; 74]
+    for i in 0..6 { if bcast { f[i] = byte(0xff) } }
+    if !bcast { f[0] = byte(2); f[5] = byte(dst + 1) }
+    f[6] = byte(2); f[11] = byte(src + 1)
+    let tcp = if v6 { 54 } else { 34 }
+    if v6 {
+        put16(mut &f, 12, 0x86dd)
+        f[14] = byte(0x60); f[19] = byte(20); f[20] = byte(6); f[21] = byte(64)
+        let a = arch.virtSliceMut[net.CoreNet](nodeBase(w, src), 1)[0].linkLocalIp6
+        let b = arch.virtSliceMut[net.CoreNet](nodeBase(w, dst), 1)[0].linkLocalIp6
+        for i in 0..16 { f[22 + i] = a.b[i]; f[38 + i] = b.b[i] }
+    } else {
+        put16(mut &f, 12, 0x0800)
+        f[14] = byte(0x45); f[17] = byte(40); f[22] = byte(64); f[23] = byte(6)
+        put32(mut &f, 26, nodeIp(src))
+        put32(mut &f, 30, nodeIp(dst))
+        put16(mut &f, 24, 0xffff - fold16(sum16(0, &f, 14, 34)))
+    }
+    put16(mut &f, tcp, u32(sport))
+    put16(mut &f, tcp + 2, u32(dport))
+    put32(mut &f, tcp + 4, seq)
+    put32(mut &f, tcp + 8, ack)
+    f[tcp + 12] = byte(0x50)
+    f[tcp + 13] = flags
+    put16(mut &f, tcp + 14, 0xffff)
+    let addrs = if v6 { 22 } else { 26 }
+    let sum = sum16(0, &f, addrs, tcp) +% u32(6) + u32(20)
+    put16(mut &f, tcp + 16, 0xffff - fold16(sum16(sum, &f, tcp, tcp + 20)))
+    let n = tcp + 20
+    let info = w.inspect(&f[0..n])
+    w.transmit(src, dst, &f[0..n], info)
+}
+
+fn (w: mut &World) receive(q: int) {
+    let src = int(w.queue[q].src)
+    let dst = int(w.queue[q].dst)
+    let flen = int(w.queue[q].len)
+    w.queue[q].used = false
+    if !w.mach[dst].up {
+        w.event(T_DOWN, src, dst, 0, 0, 0, flen, 0)
+        return
+    }
+    let pm = pmOf(w, dst)
+    let n = arch.virtSliceMut[net.CoreNet](nodeBase(w, dst), 1)
+    let ctrl = pm.sliceMut[net.NetBridgeCtrl](n[0].bridge.ctrlPhys, 1)
+    if (ctrl[0].rxTail -% ctrl[0].rxHead) > n[0].bridge.ringMask { w.service(dst) }
+    if (ctrl[0].rxTail -% ctrl[0].rxHead) > n[0].bridge.ringMask {
+        w.event(T_RING_FULL, src, dst, 0, 0, 0, flen, 0)
+        return
+    }
+    let s = ctrl[0].rxTail & n[0].bridge.ringMask
+    let slot = n[0].bridge.rxPages[int(s >> 1)] + u64((s & 1) * 2048)
+    pm.sliceMut[u32](slot, 1)[0] = u32(flen)
+    let f = pm.sliceMut[byte](slot + 16, flen)
+    let from = arch.virtSliceMut[byte](frameVa(w, q), FRAME_MAX)
+    for i in 0..flen { f[i] = from[i] }
+    ctrl[0].rxTail = ctrl[0].rxTail +% 1
+    w.event(T_DELIVER, src, dst, 0, 0, 0, flen, 0)
+}
+
+// One millisecond: deliver what is due, in (time, send order), then run every node.
+pub fn (w: mut &World) step() {
+    w.now += 1
+    while true {
+        var best = -1
+        for q in 0..w.qHigh {
+            if !w.queue[q].used || w.queue[q].due > w.now { continue }
+            if best < 0 || w.queue[q].due < w.queue[best].due ||
+               (w.queue[q].due == w.queue[best].due && w.queue[q].seq < w.queue[best].seq) {
+                best = q
+            }
+        }
+        if best < 0 { break }
+        w.receive(best)
+    }
+    while w.qHigh > 0 && !w.queue[w.qHigh - 1].used { w.qHigh -= 1 }
+    for k in 0..NODES { w.service(k) }
+}
+
+pub fn (w: mut &World) run(ticks: int) {
+    for i in 0..ticks {
+        if w.failed { return }
+        w.step()
+    }
+}
+
+// Time passes without a scheduler pass, then one: how a case reaches a long deadline.
+pub fn (w: mut &World) idle(ticks: int) {
+    w.now += u64(ticks)
+    w.step()
+}
+
+// Boots all nodes over clean links and lets their gratuitous ARPs arrive.
+pub fn (w: mut &World) start() {
+    w.now = BOOT_TICK
+    w.rng = mix(arch.virtSliceMut[Ctl](w.base, 1)[0].seed)
+    w.hash = 0xcbf2_9ce4_8422_2325
+    for k in 0..NODES { w.boot(k) }
+    w.run(3)
+}
+
+// ---- the socket calls ----------------------------------------------------------
+// What syscall_net does around net.lxl for the calls the cases make.
+
+pub fn (w: mut &World) listen(k: int, port: u16): int {
+    let pm = pmOf(w, k)
+    let n = arch.virtSliceMut[net.CoreNet](nodeBase(w, k), 1)
+    let pool = arch.virtSliceMut[pmm.FramePool](poolVa(w, k), 1)
+    let s = n[0].allocSocket(mut &pool[0], pm)
+    if s < 0 { w.fail("cannot allocate a listener"); return 0 }
+    n[0].sockPtr(s)[0].localPort = port
+    n[0].sockPtr(s)[0].state = net.SOCK_LISTEN
+    return s
+}
+
+// A service's listener behind a VIP: sysBind gives it the service identity, and the
+// port on the wire.
+pub fn (w: mut &World) listenVip(k: int, vip: u32, vipPort: u16, wirePort: u16, serviceId: u32, gen: u32): int {
+    let s = w.listen(k, wirePort)
+    let pm = pmOf(w, k)
+    let n = arch.virtSliceMut[net.CoreNet](nodeBase(w, k), 1)
+    let pool = arch.virtSliceMut[pmm.FramePool](poolVa(w, k), 1)
+    let _ = n[0].setSockLw(mut &pool[0], pm, s, net.SockLw{
+        lwEnabled: 1, lwStale: 0, lwQos: 0, ownerTcb: net.LW_NO_OWNER,
+        lwEnclaveId: 0, logicalPort: vipPort, lwServiceId: serviceId, lwGen: gen, logicalIp: vip
+    })
+    return s
+}
+
+// Adds a route to node k's VIP table, laid out as sysSetVipTable lays it out.
+pub fn (w: mut &World) addRoute(k: int, ve: net.VipRouteEntry) {
+    let pm = pmOf(w, k)
+    let n = arch.virtSliceMut[net.CoreNet](nodeBase(w, k), 1)
+    let pool = arch.virtSliceMut[pmm.FramePool](poolVa(w, k), 1)
+    if n[0].vipTablePhys == 0 {
+        n[0].vipTablePhys = match pool[0].allocOrderZeroed(pm, 5) { Some(p) { p } None { 0 } }
+    }
+    let tbl = pm.sliceMut[net.VipRouteEntry](n[0].vipTablePhys, net.VIP_HASH_SLOTS)
+    var slot = net.vipHash(ve.vipIp, ve.vipPort)
+    while tbl[slot].vipIp != 0 && !(tbl[slot].vipIp == ve.vipIp && tbl[slot].vipPort == ve.vipPort) {
+        slot = (slot + 1) & int(net.VIP_HASH_MASK)
+    }
+    if tbl[slot].vipIp == 0 { n[0].vipCount += 1 }
+    tbl[slot] = ve
+}
+
+pub fn route(vip: u32, vipPort: u16, k: int, wirePort: u16, serviceId: u32, gen: u32, teams: u64): net.VipRouteEntry {
+    var ve = net.zeroVipRoute()
+    ve.vipIp = vip
+    ve.vipPort = vipPort
+    ve.targetIp = nodeIp(k)
+    ve.targetPort = wirePort
+    ve.serviceId = serviceId
+    ve.generation = gen
+    ve.weight = u16(1)
+    ve.allowedTeamsMask = teams
+    return ve
+}
+
+// socket + nonblocking connect: the policy decision, the LexWire identity of a VIP
+// destination, then the stack. Returns the socket, or -errno.
+pub fn (w: mut &World) connect(k: int, who: netpol.NetIdent, ip: u32, port: u16): int {
+    return w.connectFrom(k, who, u16(0), ip, port)
+}
+
+// connect from a given local port; 0 takes an ephemeral one.
+pub fn (w: mut &World) connectFrom(k: int, who: netpol.NetIdent, localPort: u16, ip: u32, port: u16): int {
+    let pm = pmOf(w, k)
+    let n = arch.virtSliceMut[net.CoreNet](nodeBase(w, k), 1)
+    let pool = arch.virtSliceMut[pmm.FramePool](poolVa(w, k), 1)
+    let s = n[0].allocSocket(mut &pool[0], pm)
+    if s < 0 { w.fail("cannot allocate a socket"); return -12 }
+    var dst = netpol.dst4(ip, port)
+    match netpol.decide(&n[0], pm, who, dst) {
+        netpol.NetVerdict.Deny(e) {
+            n[0].releaseSocket(mut &pool[0], pm, s)
+            return -int(~e + 1)
+        }
+        netpol.NetVerdict.Allow(d) { dst = d }
+    }
+    if dst.isVip {
+        let _ = n[0].setSockLw(mut &pool[0], pm, s, net.SockLw{
+            lwEnabled: 1, lwStale: 0, lwQos: dst.qosClass, ownerTcb: net.LW_NO_OWNER,
+            lwEnclaveId: u16(dst.enclaveId), logicalPort: dst.vipPort, lwServiceId: dst.serviceId, lwGen: dst.generation, logicalIp: dst.vipIp
+        })
+    } else {
+        n[0].clearSockLw(pm, s)
+    }
+    n[0].sockPtr(s)[0].localPort = localPort
+    let rc = n[0].tcpConnect(mut &pool[0], pm, s, dst.ip, dst.port)
+    w.event(T_CONNECT, k, k, 0, u32(s), 0, 0, u64(u32(int(rc) + 1000)))
+    w.collect(k)
+    if rc != 1 {
+        n[0].releaseSocket(mut &pool[0], pm, s)
+        return int(rc)
+    }
+    return s
+}
+
+pub fn (w: mut &World) accept(k: int, listener: int): int {
+    let n = arch.virtSliceMut[net.CoreNet](nodeBase(w, k), 1)
+    let c = n[0].findReadyChild(listener)
+    if c >= 0 {
+        n[0].sockPtr(c)[0].accepted = true
+        n[0].sockPtr(c)[0].refCount = byte(1)
+        w.event(T_ACCEPT, k, k, 0, u32(c), 0, 0, 0)
+    }
+    return c
+}
+
+pub fn (w: mut &World) close(k: int, s: int) {
+    let pm = pmOf(w, k)
+    let n = arch.virtSliceMut[net.CoreNet](nodeBase(w, k), 1)
+    let pool = arch.virtSliceMut[pmm.FramePool](poolVa(w, k), 1)
+    w.event(T_CLOSE, k, k, 0, u32(s), 0, 0, 0)
+    n[0].releaseSocket(mut &pool[0], pm, s)
+    w.collect(k)
+}
+
+// shutdown(SHUT_WR): a FIN, with the socket still open for reading.
+pub fn (w: mut &World) shutdownWrite(k: int, s: int) {
+    let pm = pmOf(w, k)
+    let n = arch.virtSliceMut[net.CoreNet](nodeBase(w, k), 1)
+    n[0].sockPtr(s)[0].sockFlags |= net.SOCK_F_SHUT_WR
+    n[0].tcpShutdownWr(pm, s)
+    w.collect(k)
+}
+
+pub fn (w: mut &World) write(k: int, s: int, data: &[byte]): int {
+    let pm = pmOf(w, k)
+    let n = arch.virtSliceMut[net.CoreNet](nodeBase(w, k), 1)
+    let pool = arch.virtSliceMut[pmm.FramePool](poolVa(w, k), 1)
+    let rc = int(n[0].tcpSendData(mut &pool[0], pm, s, data))
+    w.collect(k)
+    return rc
+}
+
+pub fn (w: mut &World) read(k: int, s: int, dst: mut &[byte]): int {
+    let pm = pmOf(w, k)
+    let n = arch.virtSliceMut[net.CoreNet](nodeBase(w, k), 1)
+    let rc = int(n[0].tcpRead(pm, s, mut &dst))
+    w.collect(k)                              // a read may send a window update
+    return rc
+}
+
+// Makes a connection's frames claim another generation of its service, as if they
+// came from before a redeploy.
+pub fn (w: mut &World) setGeneration(k: int, s: int, gen: u32) {
+    let pm = pmOf(w, k)
+    let n = arch.virtSliceMut[net.CoreNet](nodeBase(w, k), 1)
+    let pool = arch.virtSliceMut[pmm.FramePool](poolVa(w, k), 1)
+    var lw = n[0].getSockLw(pm, s)
+    lw.lwGen = gen
+    let _ = n[0].setSockLw(mut &pool[0], pm, s, lw)
+}
+
+pub fn sockState(w: &World, k: int, s: int): byte {
+    return arch.virtSliceMut[net.CoreNet](nodeBase(w, k), 1)[0].sockPtrRo(s)[0].state
+}
+
+// Frames the nodes have put on the wire.
+pub fn frameCount(w: &World): u64 {
+    return arch.virtSliceMut[Ctl](w.base, 1)[0].frames
+}
+
+// Connections of a listener that have not been accepted, in any state.
+pub fn unaccepted(w: &World, k: int, listener: int): int {
+    let n = arch.virtSliceMut[net.CoreNet](nodeBase(w, k), 1)
+    var count = 0
+    for i in 0..n[0].sockLoopEnd() {
+        let ro = n[0].sockPtrRo(i)[0]
+        if ro.state != net.SOCK_FREE && ro.listenParent == u16(listener) && !ro.accepted { count += 1 }
+    }
+    return count
+}

@@ -358,11 +358,15 @@ load_cpu_features_and_gs:
     mov edx, 0x00070106
     wrmsr
 
-    /* Point MSR_GS_BASE to &CoreNLocal */
+    /* Point MSR_GS_BASE to &CoreNLocal and zero MSR_KERNEL_GS_BASE to match activeGsBase == 0 */
     mov rax, rsi
     mov rdx, rax
     shr rdx, 32
     mov ecx, 0xc0000101                 /* MSR_GS_BASE */
+    wrmsr
+    xor eax, eax
+    xor edx, edx
+    mov ecx, 0xc0000102                 /* MSR_KERNEL_GS_BASE */
     wrmsr
     ret
 

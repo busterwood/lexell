@@ -3,7 +3,7 @@
  *   - Raw block I/O via /dev/vda (pread64/pwrite64/BLKGETSIZE64) + GPT Partition 2 auto-detect
  *   - Full ext2 (32B GDs, 128B inodes, direct + single + double indirect, multi-group)
  *   - Full crash-safe ext4 (64B GDs, 256B inodes, extents depth 0/1/2, metadata_csum CRC32C, JBD2 replay & commit)
- *   - Non-blocking Ring-0 bridge via SYS_LEXELL_FS_MOUNT (465) & SYS_LEXELL_FS_POLL (466)
+ *   - Non-blocking Ring-0 bridge via SYS_LEXELL_FS_MOUNT (1465) & SYS_LEXELL_FS_POLL (1466)
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -24,9 +24,9 @@
 #define ENODATA 61
 #endif
 
-#define SYS_LEXELL_FS_MOUNT  465
-#define SYS_LEXELL_FS_POLL   466
-#define SYS_LEXELL_BLK_BATCH 467
+#define SYS_LEXELL_FS_MOUNT  1465
+#define SYS_LEXELL_FS_POLL   1466
+#define SYS_LEXELL_BLK_BATCH 1467
 #ifndef BLKGETSIZE64
 #define BLKGETSIZE64 0x80081272ULL
 #endif
@@ -80,7 +80,7 @@ enum {
     OP_FLOCK = 20, OP_FCNTL_LK = 21, OP_CLOSE_INODE = 22, OP_FS_PROC_EXIT = 23,
     OP_GETXATTR = 24, OP_SETXATTR = 25, OP_LISTXATTR = 26, OP_REMOVEXATTR = 27,
     OP_FS_CANCEL_WAIT = 28, OP_IOCTL = 29, OP_POLL = 30, OP_CHOWN = 31,
-    OP_MKNOD_SOCK = 32
+    OP_MKNOD_SOCK = 32, OP_SHRINK_CACHE = 33
 };
 
 struct lexfs_chan_ctrl {
@@ -295,6 +295,7 @@ struct blk_batch_req {
 struct lexfs_state {
     int      dev_fd;
     int      use_blk_batch;
+    int      strict_barrier;
     int      dev_stale;
     int      dev_needs_flush;
     uint64_t part_offset;
@@ -699,7 +700,8 @@ static inline int fs_all_durable(void) {
            !G.tx_ino_overflow && !G.flush_ino_overflow;
 }
 
-static int tx_commit(int crash_before_checkpoint, int do_checkpoint);
+static int dev_flush_barrier(void);
+static int tx_commit(int crash_before_checkpoint, int do_checkpoint, int flush_dev);
 static void dcache_invalidate_all(void);
 
 static void cache_invalidate_all(void) {
@@ -731,6 +733,74 @@ static void cache_invalidate_all(void) {
     dirty_ino_reset_all();
 }
 
+static uint64_t g_last_reclaim_miss = 0;
+
+static uint32_t shrink_clean_cache_pages(uint32_t max_reclaim) {
+    if (max_reclaim == 0U || G.valid_slots == 0U || !G.cache_arena || !G.cache_meta) {
+        return 0U;
+    }
+    uint32_t limit = G.num_slots * 2U;
+    uint32_t reclaimed = 0U;
+    uint32_t run_start = 0U;
+    uint32_t run_len = 0U;
+
+    for (uint32_t step = 0; step < limit && reclaimed < max_reclaim; step++) {
+        uint32_t s = G.clock_hand;
+        G.clock_hand++;
+        if (G.clock_hand >= G.num_slots) G.clock_hand = 0U;
+        struct cache_slot_meta *m = &G.cache_meta[s];
+        if (m->valid && !m->dirty && !m->is_meta && m->pin_count == 0U) {
+            if (m->ref_bit) {
+                m->ref_bit = 0U;
+                if (run_len > 0U) {
+                    (void)madvise(slot_ptr(run_start), (size_t)run_len * 4096ULL, MADV_DONTNEED);
+                    run_len = 0U;
+                }
+                continue;
+            }
+            cache_hash_remove(s, m->blk_no);
+            m->valid = 0U;
+            m->is_meta = 0U;
+            m->blk_no = 0ULL;
+            if (G.valid_slots > 0U) G.valid_slots--;
+            reclaimed++;
+            if (run_len > 0U && s == run_start + run_len) {
+                run_len++;
+            } else {
+                if (run_len > 0U) {
+                    (void)madvise(slot_ptr(run_start), (size_t)run_len * 4096ULL, MADV_DONTNEED);
+                }
+                run_start = s;
+                run_len = 1U;
+            }
+        } else if (run_len > 0U) {
+            (void)madvise(slot_ptr(run_start), (size_t)run_len * 4096ULL, MADV_DONTNEED);
+            run_len = 0U;
+        }
+    }
+    if (run_len > 0U) {
+        (void)madvise(slot_ptr(run_start), (size_t)run_len * 4096ULL, MADV_DONTNEED);
+    }
+    return reclaimed;
+}
+
+static void maybe_reclaim_cache(int force_check) {
+    if (G.in_tx_commit || G.valid_slots == 0U || G.num_slots == 0U) return;
+    if (!force_check && (G.valid_slots < (G.num_slots / 4U) || (G.cache_misses - g_last_reclaim_miss) < 256ULL)) return;
+    g_last_reclaim_miss = G.cache_misses;
+
+    int pressure = 0;
+    struct sysinfo si;
+    if (sysinfo(&si) == 0 && si.totalram > 0 && si.freeram < (si.totalram / 4ULL)) {
+        pressure = 1;
+    }
+    if (pressure) {
+        uint32_t target = G.valid_slots / 4U;
+        if (target < 64U) target = 64U;
+        (void)shrink_clean_cache_pages(target);
+    }
+}
+
 static int32_t alloc_cache_slot(void) {
     uint32_t limit = G.num_slots * 2U + 4U;
     for (uint32_t step = 0; step < limit; step++) {
@@ -747,7 +817,7 @@ static int32_t alloc_cache_slot(void) {
         if (m->dirty) {
             if (m->is_meta) {
                 if (G.in_tx_commit) continue;
-                if (tx_commit(0, 1) != 0) return -1;
+                if (tx_commit(0, 1, 0) != 0) return -1;
                 if (!m->valid) return (int32_t)s;
                 if (m->pin_count > 0 || m->dirty) continue;
             } else {
@@ -2092,7 +2162,7 @@ static int checkpoint_journal(void) {
     return 0;
 }
 
-static int tx_commit(int crash_before_checkpoint, int do_checkpoint) {
+static int tx_commit(int crash_before_checkpoint, int do_checkpoint, int flush_dev) {
     flush_deferred_csums();
     if (G.tx_meta_cnt == 0) {
         int rc = flush_data_blocks();
@@ -2247,7 +2317,8 @@ static int tx_commit(int crash_before_checkpoint, int do_checkpoint) {
         jbd2_update_jsb_csum(G.jsb_buf);
     }
 
-    if (is_v3) {
+    int need_split = (flush_dev && G.strict_barrier);
+    if (is_v3 && !need_split) {
         /* JBD2 v3 checksums protect desc + every metadata block + commit: submit in 1 coalesced batch! */
         if (b1_cnt + (need_jsb ? 2 : 1) > MAX_BLK_BATCH) {
             if (flush_tx_batch1(batch1, &b1_cnt, data_slots, &d_cnt) != 0) {
@@ -2275,6 +2346,13 @@ static int tx_commit(int crash_before_checkpoint, int do_checkpoint) {
         if (flush_tx_batch1(batch1, &b1_cnt, data_slots, &d_cnt) != 0) {
             G.in_tx_commit = 0;
             return -EIO;
+        }
+        if (need_split) {
+            /* Bare-metal NVMe ordered-data barrier: data + jbuf + desc durable before commit. */
+            if (dev_flush_barrier() != 0) {
+                G.in_tx_commit = 0;
+                return -EIO;
+            }
         }
         struct blk_batch_req batch2[2];
         int b2_cnt = 1;
@@ -2327,7 +2405,7 @@ static int mark_tx_dirty(void) {
         if ((uint32_t)meta_lim > j_safe) meta_lim = (int)j_safe;
     }
     if (G.dirty_count >= dirty_thresh || G.tx_meta_cnt >= meta_lim) {
-        return tx_commit(0, 0);
+        return tx_commit(0, 0, 0);
     }
     return 0;
 }
@@ -2345,7 +2423,7 @@ static int dev_flush_barrier(void) {
 
 static int sync_tx(int do_checkpoint) {
     if (G.tx_dirty || G.tx_meta_cnt > 0 || (do_checkpoint && (G.dirty_count > 0 || G.j_has_uncheckpointed))) {
-        int rc = tx_commit(0, do_checkpoint);
+        int rc = tx_commit(0, do_checkpoint, 1);
         if (rc != 0) return rc;
     } else if (G.dirty_count > 0) {
         int rc = flush_data_blocks();
@@ -2368,7 +2446,7 @@ static int sync_ino(uint32_t ino, int is_datasync) {
         return 0; /* Inode data & metadata are already durable on disk! */
     }
     if (need_meta && (G.tx_dirty || G.tx_meta_cnt > 0)) {
-        int rc = tx_commit(0, 0);
+        int rc = tx_commit(0, 0, 1);
         if (rc != 0) return rc;
     } else if (has_data) {
         int rc = (G.dirty_data_count <= 2048U) ? flush_data_blocks() : flush_data_blocks_for_ino(ino);
@@ -3137,7 +3215,7 @@ static void cache_prefetch_range(const uint8_t *inop, uint64_t off, uint64_t len
     }
 }
 
-static int op_read_ino(uint32_t ino, uint64_t off, uint64_t len, uint8_t *dst, uint64_t max_len, struct lexfs_shm_hdr *pin_hdr) {
+static int op_read_ino(uint32_t ino, uint64_t off, uint64_t len, uint8_t *dst, uint64_t max_len, struct lexfs_shm_hdr *pin_hdr, uint64_t *out_fsz) {
     uint64_t iblk = 0; size_t ioff = 0;
     int rc = locate_inode(ino, &iblk, &ioff);
     if (rc != 0) return rc;
@@ -3150,6 +3228,7 @@ static int op_read_ino(uint32_t ino, uint64_t off, uint64_t len, uint8_t *dst, u
     uint16_t imode = get16(inop, 0);
     if ((imode & EXT2_S_IFMT) == EXT2_S_IFDIR) return -EISDIR;
     uint64_t fsz = inode_get_size(inop);
+    if (out_fsz) *out_fsz = fsz;
     int do_meta = (pin_hdr != NULL && (imode & EXT2_S_IFMT) == EXT2_S_IFREG);
     if (do_meta) {
         pin_hdr->resp_ino = ino;
@@ -3283,7 +3362,7 @@ static int op_write_ino(
                 allocated_or_extended = 1;
             }
             inode_update_csum_ex(ino, inop, allocated_or_extended);
-            if (tx_commit(0, 0) != 0) return -EIO;
+            if (tx_commit(0, 0, 0) != 0) return -EIO;
             ip = blk_get_meta_rw(iblk);
             if (!ip) return -EIO;
             ip_slot = (uint32_t)((ip - G.cache_arena) >> 12);
@@ -4207,9 +4286,13 @@ static void handle_request_inner(
         uint64_t max_len = is_bulk ? LEXFS_BULK_MAX : LEXFS_DATA_MAX;
         uint8_t *dst = is_bulk ? bulk_rd_buf : data_buf;
         struct lexfs_shm_hdr *pin_hdr = (!is_bulk && (hdr->flags & LEXFS_READ_F_WANT_PIN)) ? hdr : NULL;
-        int n = op_read_ino(hdr->ino, hdr->offset, hdr->length, dst, max_len, pin_hdr);
+        uint64_t fsz = 0;
+        int n = op_read_ino(hdr->ino, hdr->offset, hdr->length, dst, max_len, pin_hdr, &fsz);
         if (n < 0) hdr->resp_status = n;
-        else hdr->resp_data_len = (uint32_t)n;
+        else {
+            hdr->resp_data_len = (uint32_t)n;
+            hdr->resp_size = fsz;
+        }
         break;
     }
     case OP_WRITE: {
@@ -4223,7 +4306,7 @@ static void handle_request_inner(
             uint64_t end_off = 0;
             int w = op_write_ino(rino, 0, hdr->length, 0, data_buf, &end_off, LEXFS_DATA_MAX, NULL);
             if (w < 0) { hdr->resp_status = w; return; }
-            tx_commit(1, 0); /* Commits JBD2 and exits(99) WITHOUT checkpointing home metadata! */
+            tx_commit(1, 0, 1); /* Commits JBD2 and exits(99) WITHOUT checkpointing home metadata! */
             return;
         }
         int is_bulk = (hdr->flags & LEXFS_SLOT_F_BULK_WR) && bulk_wr_buf != NULL;
@@ -4757,10 +4840,21 @@ static void handle_request_inner(
     case OP_SYNC:
         if (sync_ino(hdr->ino, (hdr->flags & 1U) != 0) != 0) {
             hdr->resp_status = -EIO;
-        } else if (fs_all_durable()) {
-            hdr->resp_nlink = 1U;
+        } else {
+            if (fs_all_durable()) hdr->resp_nlink = 1U;
+            if (G.valid_slots > (G.num_slots / 2U)) maybe_reclaim_cache(1);
         }
         break;
+    case OP_SHRINK_CACHE: {
+        uint32_t max_r = (hdr->length > 0ULL)
+            ? (uint32_t)(hdr->length / 4096ULL)
+            : (G.valid_slots / 2U);
+        uint32_t reclaimed = shrink_clean_cache_pages(max_r);
+        hdr->resp_data_len = 0U;
+        hdr->resp_size = (uint64_t)reclaimed * 4096ULL;
+        hdr->resp_status = 0;
+        break;
+    }
     case OP_SHUTDOWN:
         if (sync_tx(1) != 0) hdr->resp_status = -EIO;
         break;
@@ -4783,7 +4877,7 @@ static void handle_request_inner(
         hdr->resp_next_cursor = ((uint64_t)inode_get_gid(inop) << 32) | (uint64_t)inode_get_uid(inop);
         uint32_t npages = (uint32_t)(hdr->length / 4096ULL);
         if (npages > 4096U) npages = 4096U;
-        uint64_t pin_cap = (uint64_t)G.num_slots * 3ULL / 4ULL;
+        uint64_t pin_cap = (uint64_t)G.num_slots / 2ULL;
         if (npages >= 2U && hdr->offset < fsz && G.pinned_ro_pages < pin_cap) {
             uint64_t read_len = (uint64_t)npages * 4096ULL;
             uint64_t rem = fsz - hdr->offset;
@@ -4982,6 +5076,7 @@ static void handle_request(
     }
     handle_request_inner(hdr, path1_page, path2_page, data_buf, bulk_wr_buf, bulk_rd_buf);
     if (G.dev_stale) hdr->resp_status = -ESTALE;
+    else maybe_reclaim_cache(0);
     hdr->cache_bytes = (uint64_t)G.valid_slots * 4096ULL;
     hdr->cache_hits = G.cache_hits;
     hdr->cache_misses = G.cache_misses;
@@ -5164,6 +5259,10 @@ static int mount_filesystem(const char *dev_path) {
     init_crc32c();
     G.now_ts = 0x67000000U;
     G.use_blk_batch = 1;
+    {
+        const char *sb = getenv("LEXFSD_STRICT_BARRIER");
+        G.strict_barrier = (strncmp(dev_path, "/dev/nvme", 9) == 0) || (sb && sb[0] == '1');
+    }
     if (init_cache_arena(g_cache_mb_cfg) != 0) return -ENOMEM;
     G.dev_fd = open(dev_path, O_RDWR);
     if (G.dev_fd < 0) return -errno;
@@ -5439,6 +5538,7 @@ int main(int argc, char **argv) {
                                 ? sync_ino(slot_hdr(shm, sync_slots[0])->ino, (slot_hdr(shm, sync_slots[0])->flags & 1U) != 0)
                                 : sync_tx(0);
                             int all_clean = (grp_rc == 0 && fs_all_durable());
+                            if (grp_rc == 0 && G.valid_slots > (G.num_slots / 2U)) maybe_reclaim_cache(1);
                             for (int si = 0; si < sync_cnt; si++) {
                                 struct lexfs_shm_hdr *ssh = slot_hdr(shm, sync_slots[si]);
                                 ssh->resp_status = (grp_rc != 0) ? -EIO : 0;
@@ -5481,6 +5581,7 @@ int main(int argc, char **argv) {
                 ? sync_ino(slot_hdr(shm, sync_slots[0])->ino, (slot_hdr(shm, sync_slots[0])->flags & 1U) != 0)
                 : sync_tx(0);
             int all_clean = (grp_rc == 0 && fs_all_durable());
+            if (grp_rc == 0 && G.valid_slots > (G.num_slots / 2U)) maybe_reclaim_cache(1);
             for (int si = 0; si < sync_cnt; si++) {
                 struct lexfs_shm_hdr *ssh = slot_hdr(shm, sync_slots[si]);
                 ssh->resp_status = (grp_rc != 0) ? -EIO : 0;

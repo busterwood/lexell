@@ -1,0 +1,99 @@
+// kernel/netpol.lxl -- tenant network policy: the one place that decides whether a
+// caller may connect or send to a destination. No CoreLocal or tcb here: the
+// caller may be a task parked on another core, so it arrives as a NetIdent.
+import "arch"
+import "./net"
+
+pub type NetIdent = value record {
+    pub teamId: u16
+    pub tenant: bool
+}
+
+pub type NetDst = value record {
+    pub ip: u32               // IPv4, or the mapped part of ip6; 0 for native IPv6
+    pub port: u16
+    pub isV6: bool            // came from a sockaddr_in6
+    pub ip6: net.Ipv6Addr
+    // Set by decide: what a VIP destination stood for before it was resolved.
+    pub isVip: bool
+    pub vipIp: u32
+    pub vipPort: u16
+    pub serviceId: u32
+    pub generation: u32
+    pub qosClass: byte
+    pub enclaveId: byte
+}
+
+pub type NetVerdict = value closed {
+    Allow(NetDst)
+    Deny(u64)                 // errno in the kernel's ~u64(errno - 1) form
+}
+
+pub fn dst4(ip: u32, port: u16): NetDst {
+    return NetDst{
+        ip: ip, port: port, isV6: false, ip6: net.ipv6Zero(), isVip: false, vipIp: 0, vipPort: 0,
+        serviceId: 0, generation: 0, qosClass: 0, enclaveId: 0
+    }
+}
+
+pub fn dst6(ip6: net.Ipv6Addr, port: u16): NetDst {
+    var d = dst4(0, port)
+    d.isV6 = true
+    d.ip6 = ip6
+    return d
+}
+
+pub fn isMgmtPort(port: u16): bool {
+    return port >= 9440 && port <= 9442
+}
+
+// Management plus LexWire wire ports: tenants reach these only through a VIP.
+pub fn isUnderlayPort(port: u16): bool {
+    return isMgmtPort(port) || (port >= 30000 && port <= 39999)
+}
+
+fn teamAllowed(who: NetIdent, ve: &net.VipRouteEntry): bool {
+    if who.teamId > 63 { return false }
+    return (ve.allowedTeamsMask & (u64(1) << int(who.teamId))) != 0
+}
+
+// True for an IPv4 destination that decide allows unchanged for every caller. A
+// datagram send asks this first, because reading the caller's identity and building a
+// NetDst is measurable per datagram. Must agree with decide.
+pub fn isOpenToAll4(ip: u32, port: u16): bool {
+    return ip != 0 && (ip & 0xffc0_0000) != 0x6440_0000 && !isUnderlayPort(port)
+}
+
+// `want` is a single read of the user's address. The caller must use only the
+// returned destination: reading the address again would let another thread swap it.
+pub fn decide(cnet: &net.CoreNet, pm: arch.PhysMapper, who: NetIdent, want: NetDst): NetVerdict {
+    var d = want
+    if d.isV6 {
+        if d.ip6.isUnspecified() { d.ip6 = net.ipv6Loopback() }
+        if !d.ip6.isV4Mapped() {
+            if who.tenant && isUnderlayPort(d.port) { return NetVerdict.Deny(~u64(12)) } // -EACCES
+            return NetVerdict.Allow(d)
+        }
+        d.ip = d.ip6.toV4()
+    }
+    if d.ip == 0 { d.ip = net.LOOPBACK_IP }
+    if (d.ip & 0xffc0_0000) == 0x6440_0000 { // VIP range 100.64.0.0/10
+        var ve = net.zeroVipRoute()
+        if !cnet.lookupVip(pm, d.ip, d.port, mut &ve) { return NetVerdict.Deny(~u64(110)) } // -ECONNREFUSED
+        if !teamAllowed(who, &ve) { return NetVerdict.Deny(~u64(12)) }
+        if who.tenant && (isMgmtPort(d.port) || isMgmtPort(ve.targetPort)) { return NetVerdict.Deny(~u64(12)) }
+        d.isVip      = true
+        d.vipIp      = d.ip
+        d.vipPort    = d.port
+        d.ip         = ve.targetIp
+        d.port       = ve.targetPort
+        d.serviceId  = ve.serviceId
+        d.generation = ve.generation
+        d.qosClass   = ve.qosClass
+        d.enclaveId  = ve.enclaveId
+    } else if who.tenant && isUnderlayPort(d.port) {
+        return NetVerdict.Deny(~u64(12))
+    }
+    if d.isV6 { d.ip6 = net.ipv6FromV4(d.ip) }
+    return NetVerdict.Allow(d)
+}

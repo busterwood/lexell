@@ -23,22 +23,146 @@ function widgetFont(sz, st) {
   return `${wt}${sz}px ${fam}`;
 }
 
-let cachedModulePromise = null;
+const cachedModulePromises = new Map();
+
+export function resolveLexWUrl(uri) {
+  if (!uri) return '';
+  if (uri.includes('cap-partition')) return './widgets/cap-partition.lexw.wasm';
+  if (uri.endsWith('.lexw.wasm')) return uri;
+  if (uri.endsWith('.lexw')) return `${uri}.wasm`;
+  return uri;
+}
+
+function drawArrowHead(ctx, x0, y0, x1, y1, size, color) {
+  const ang = Math.atan2(y1 - y0, x1 - x0);
+  ctx.save();
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.moveTo(x1, y1);
+  ctx.lineTo(x1 - size * Math.cos(ang - 0.42), y1 - size * Math.sin(ang - 0.42));
+  ctx.lineTo(x1 - size * Math.cos(ang + 0.42), y1 - size * Math.sin(ang + 0.42));
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawVecCmd(ctx, kind, x0, y0, x1, y1, x2, y2, strokeCol, fillCol, param, f32Param) {
+  ctx.save();
+  if (kind === 1) { // LINE: (x0,y0)->(x1,y1), x2=sw, y2=dash, param=arrowFlags
+    const col = abgrToCss(strokeCol);
+    ctx.strokeStyle = col;
+    ctx.lineWidth = Math.max(1, x2 || 1.5);
+    ctx.lineCap = 'round';
+    if (y2 > 0.5) ctx.setLineDash([y2, Math.max(2, y2 * 0.7)]);
+    ctx.beginPath();
+    ctx.moveTo(x0, y0);
+    ctx.lineTo(x1, y1);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    const aSz = Math.max(6.5, (x2 || 1.5) * 4.6);
+    if (param & 1) drawArrowHead(ctx, x0, y0, x1, y1, aSz, col);
+    if (param & 2) drawArrowHead(ctx, x1, y1, x0, y0, aSz, col);
+  } else if (kind === 2) { // QUAD_CURVE: (x0,y0)->ctrl(x1,y1)->(x2,y2), fillCol=flags|(dash<<8), f32Param=sw
+    const col = abgrToCss(strokeCol);
+    const dash = (fillCol >>> 8) & 255;
+    const sw = Math.max(1, f32Param || 1.5);
+    ctx.strokeStyle = col;
+    ctx.lineWidth = sw;
+    ctx.lineCap = 'round';
+    if (dash > 0) ctx.setLineDash([dash, Math.max(2, dash * 0.7)]);
+    ctx.beginPath();
+    ctx.moveTo(x0, y0);
+    ctx.quadraticCurveTo(x1, y1, x2, y2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    const aSz = Math.max(6.5, sw * 4.6);
+    if (fillCol & 1) drawArrowHead(ctx, x1, y1, x2, y2, aSz, col);
+    if (fillCol & 2) drawArrowHead(ctx, x1, y1, x0, y0, aSz, col);
+  } else if (kind === 3) { // CIRCLE / ELLIPSE: center(x0,y0), radii(x1,y1), x2=sw, param&1=doubleRing
+    ctx.beginPath();
+    ctx.ellipse(x0, y0, Math.max(1, x1), Math.max(1, y1), 0, 0, Math.PI * 2);
+    if (fillCol !== 0) { ctx.fillStyle = abgrToCss(fillCol); ctx.fill(); }
+    if (x2 > 0 && strokeCol !== 0) {
+      ctx.strokeStyle = abgrToCss(strokeCol);
+      ctx.lineWidth = x2;
+      ctx.stroke();
+      if (param & 1) {
+        ctx.beginPath();
+        ctx.ellipse(x0, y0, Math.max(1, x1 - Math.max(3, x2 * 2.2)), Math.max(1, y1 - Math.max(3, x2 * 2.2)), 0, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+    }
+  } else if (kind === 4) { // DIAMOND: center(x0,y0), half(x1,y1), x2=sw
+    ctx.beginPath();
+    ctx.moveTo(x0, y0 - y1);
+    ctx.lineTo(x0 + x1, y0);
+    ctx.lineTo(x0, y0 + y1);
+    ctx.lineTo(x0 - x1, y0);
+    ctx.closePath();
+    if (fillCol !== 0) { ctx.fillStyle = abgrToCss(fillCol); ctx.fill(); }
+    if (x2 > 0 && strokeCol !== 0) { ctx.strokeStyle = abgrToCss(strokeCol); ctx.lineWidth = x2; ctx.stroke(); }
+  } else if (kind === 5) { // CYLINDER: rect(x0,y0,w=x1,h=y1), x2=sw
+    const rx = Math.max(2, x1 * 0.5);
+    const ry = Math.min(8, Math.max(4, y1 * 0.16));
+    const cx = x0 + rx;
+    ctx.beginPath();
+    ctx.moveTo(x0, y0 + ry);
+    ctx.ellipse(cx, y0 + ry, rx, ry, 0, Math.PI, 0, false);
+    ctx.lineTo(x0 + x1, y0 + y1 - ry);
+    ctx.ellipse(cx, y0 + y1 - ry, rx, ry, 0, 0, Math.PI, false);
+    ctx.closePath();
+    if (fillCol !== 0) { ctx.fillStyle = abgrToCss(fillCol); ctx.fill(); }
+    if (x2 > 0 && strokeCol !== 0) {
+      ctx.strokeStyle = abgrToCss(strokeCol);
+      ctx.lineWidth = x2;
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.ellipse(cx, y0 + ry, rx, ry, 0, 0, Math.PI, false);
+      ctx.stroke();
+    }
+  } else if (kind === 6) { // DASHED_RECT: (x0,y0,w=x1,h=y1), x2=rad, y2=sw, param=dash
+    const rad = Math.min(x2, x1 * 0.5, y1 * 0.5);
+    ctx.beginPath();
+    ctx.roundRect(x0, y0, x1, y1, rad);
+    if (fillCol !== 0) { ctx.fillStyle = abgrToCss(fillCol); ctx.fill(); }
+    if (y2 > 0 && strokeCol !== 0) {
+      const d = Math.max(3, param || 5);
+      ctx.setLineDash([d, Math.max(2, d * 0.6)]);
+      ctx.strokeStyle = abgrToCss(strokeCol);
+      ctx.lineWidth = y2;
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+  }
+  ctx.restore();
+}
 
 export class LexWWidgetSurface {
-  constructor(wasmUrl, themeName = 'slate') {
-    this.wasmUrl = wasmUrl;
+  constructor(wasmUrl, themeName = 'slate', opts = {}) {
+    this.wasmUrl = resolveLexWUrl(wasmUrl);
     this.themeName = themeName;
+    this.palette = opts.palette || null;
+    this.inputText = opts.inputText || '';
+    this.onWheel = opts.onWheel || null;
     this.canvas = document.createElement('canvas');
     this.canvas.className = 'lv-lexw-canvas';
     this.canvas.style.cssText = 'display:block;width:100%;height:100%;cursor:pointer;border-radius:10px;';
     this.ctx = this.canvas.getContext('2d');
+    this.encoder = new TextEncoder();
     this.decoder = new TextDecoder('utf-8');
     this.ex = null;
     this.memory = null;
-    this.w = 660;
-    this.h = 206;
+    this.dead = false;
+    this.w = opts.w || 660;
+    this.h = opts.h || 206;
     this.ready = this.boot();
+
+    if (this.onWheel) {
+      this.canvas.addEventListener('wheel', (e) => {
+        e.preventDefault();
+        this.onWheel(e);
+      }, { passive: false });
+    }
 
     let wTouch = null;
     this.canvas.addEventListener('pointerdown', (e) => {
@@ -51,7 +175,7 @@ export class LexWWidgetSurface {
       const rect = this.canvas.getBoundingClientRect();
       const x = Math.round(e.clientX - rect.left);
       const y = Math.round(e.clientY - rect.top);
-      if (this.ex.lexw_pointer_down(x, y)) this.render();
+      if (this.ex.lexw_pointer_down && this.ex.lexw_pointer_down(x, y)) this.render();
     });
     this.canvas.addEventListener('pointermove', (e) => {
       if (!wTouch || wTouch.id !== e.pointerId) return;
@@ -67,20 +191,24 @@ export class LexWWidgetSurface {
       const rect = this.canvas.getBoundingClientRect();
       const x = Math.round(e.clientX - rect.left);
       const y = Math.round(e.clientY - rect.top);
-      if (this.ex.lexw_pointer_down(x, y)) this.render();
+      if (this.ex.lexw_pointer_down && this.ex.lexw_pointer_down(x, y)) this.render();
     });
   }
 
   async boot() {
-    if (!cachedModulePromise) {
-      cachedModulePromise = fetch(this.wasmUrl)
-        .then((r) => r.arrayBuffer())
-        .then((buf) => {
-          this.wasmBytesLen = buf.byteLength;
-          return WebAssembly.compile(buf);
-        });
+    let modPromise = cachedModulePromises.get(this.wasmUrl);
+    if (!modPromise) {
+      modPromise = fetch(this.wasmUrl)
+        .then((r) => {
+          if (!r.ok) throw new Error(`.lexw fetch ${r.status}: ${this.wasmUrl}`);
+          return r.arrayBuffer();
+        })
+        .then(async (buf) => ({ mod: await WebAssembly.compile(buf), bytesLen: buf.byteLength }));
+      cachedModulePromises.set(this.wasmUrl, modPromise);
     }
-    const mod = await cachedModulePromise;
+    const { mod, bytesLen } = await modPromise;
+    if (this.dead) return;
+    this.wasmBytesLen = bytesLen;
     // Strict Red Line #5 Sandbox: ZERO network/DOM/cookie/sibling imports!
     const imports = {
       env: {
@@ -96,11 +224,35 @@ export class LexWWidgetSurface {
       },
     };
     const inst = await WebAssembly.instantiate(mod, imports);
+    if (this.dead) return;
     this.ex = inst.exports;
     this.memory = this.ex.memory;
-    this.ex.lexw_init(Math.round(this.w), Math.round(this.h));
-    this.setTheme(this.themeName);
-    this.render();
+    this.ex.lexw_init(Math.max(1, Math.round(this.w)), Math.max(1, Math.round(this.h)));
+    if (this.inputText) this._applyInput(this.inputText);
+    if (this.palette) this.setPalette(this.palette);
+    else this.setTheme(this.themeName);
+  }
+
+  _applyInput(text) {
+    if (!this.ex || !this.ex.lexw_set_input || !this.ex.wasm_alloc) return;
+    const enc = this.encoder.encode(text || '');
+    const p = this.ex.wasm_alloc(Math.max(1, enc.length));
+    if (enc.length > 0) new Uint8Array(this.memory.buffer, p >>> 0, enc.length).set(enc);
+    try {
+      this.ex.lexw_set_input(p, enc.length);
+    } finally {
+      this.ex.wasm_free(p);
+    }
+  }
+
+  setInput(text) {
+    const next = text || '';
+    if (next === this.inputText) return;
+    this.inputText = next;
+    if (this.ex && this.ex.lexw_set_input) {
+      this._applyInput(next);
+      this.render();
+    }
   }
 
   readStr(ptr, len) {
@@ -109,6 +261,7 @@ export class LexWWidgetSurface {
 
   setTheme(name) {
     this.themeName = name;
+    this.palette = null;
     if (!this.ex) return;
     const t = THEMES_ABGR[name] || THEMES_ABGR.slate;
     this.ex.lexw_set_theme(t[0] | 0, t[1] | 0, t[2] | 0, t[3] | 0, t[4] | 0, t[5] | 0, t[6] | 0, t[7] | 0, t[8] | 0);
@@ -116,6 +269,7 @@ export class LexWWidgetSurface {
   }
 
   setPalette(p) {
+    this.palette = p;
     if (!p || !this.ex) return;
     const hx = (s, fb) => {
       if (!s || s[0] !== '#' || s.length < 7) return fb;
@@ -141,13 +295,14 @@ export class LexWWidgetSurface {
   }
 
   clickAt(x, y) {
-    if (!this.ex) return 0;
+    if (!this.ex || !this.ex.lexw_pointer_down) return 0;
     const changed = this.ex.lexw_pointer_down(Math.round(x), Math.round(y));
     if (changed) this.render();
     return changed;
   }
 
   destroy() {
+    this.dead = true;
     this.ex = null;
     this.memory = null;
     this.canvas.width = 0;
@@ -166,27 +321,54 @@ export class LexWWidgetSurface {
 
     this.ex.lexw_render();
     const ctx = this.ctx;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.setTransform(pw / Math.max(1, this.w), 0, 0, ph / Math.max(1, this.h), 0, 0);
     ctx.clearRect(0, 0, this.w, this.h);
 
     const qCount = this.ex.lexw_quads_count();
     const qPtr = this.ex.lexw_quads_ptr() >>> 0;
     const qStride = this.ex.lexw_quad_stride();
-    if (qCount > 0 && qPtr > 0) {
-      const f32 = new Float32Array(this.memory.buffer, qPtr, qCount * qStride);
-      const u32 = new Uint32Array(this.memory.buffer, qPtr, qCount * qStride);
+    const qF32 = (qCount > 0 && qPtr > 0) ? new Float32Array(this.memory.buffer, qPtr, qCount * qStride) : null;
+    const qU32 = (qCount > 0 && qPtr > 0) ? new Uint32Array(this.memory.buffer, qPtr, qCount * qStride) : null;
+
+    const vCount = this.ex.lexw_vecs_count ? this.ex.lexw_vecs_count() : 0;
+    const vPtr = (vCount > 0 && this.ex.lexw_vecs_ptr) ? (this.ex.lexw_vecs_ptr() >>> 0) : 0;
+    const vStride = (vCount > 0 && this.ex.lexw_vec_stride) ? this.ex.lexw_vec_stride() : 10;
+    const vF32 = (vCount > 0 && vPtr > 0) ? new Float32Array(this.memory.buffer, vPtr, vCount * vStride) : null;
+    const vU32 = (vCount > 0 && vPtr > 0) ? new Uint32Array(this.memory.buffer, vPtr, vCount * vStride) : null;
+
+    const drawQuads = (fgOnly) => {
+      if (!qF32) return;
       for (let i = 0; i < qCount; i++) {
         const b = i * qStride;
-        const x = f32[b + 0], y = f32[b + 1], w = f32[b + 2], h = f32[b + 3];
-        const bg = u32[b + 4], brd = u32[b + 5];
-        const rad = Math.min(f32[b + 6], w * 0.5, h * 0.5);
-        const bw = f32[b + 7];
+        const isFg = (qU32[b + 8] & 1) !== 0;
+        if (isFg !== fgOnly) continue;
+        const x = qF32[b + 0], y = qF32[b + 1], w = qF32[b + 2], h = qF32[b + 3];
+        const bg = qU32[b + 4], brd = qU32[b + 5];
+        const rad = Math.min(qF32[b + 6], w * 0.5, h * 0.5);
+        const bw = qF32[b + 7];
         ctx.beginPath();
         ctx.roundRect(x, y, w, h, rad);
         if (bg !== 0) { ctx.fillStyle = abgrToCss(bg); ctx.fill(); }
         if (bw > 0 && brd !== 0) { ctx.strokeStyle = abgrToCss(brd); ctx.lineWidth = bw; ctx.stroke(); }
       }
-    }
+    };
+
+    const drawVecs = (fgOnly) => {
+      if (!vF32) return;
+      for (let i = 0; i < vCount; i++) {
+        const b = i * vStride;
+        const rawKind = vU32[b + 0];
+        const isFg = (rawKind & 128) !== 0;
+        if (isFg !== fgOnly) continue;
+        drawVecCmd(ctx, rawKind & 127, vF32[b + 1], vF32[b + 2], vF32[b + 3], vF32[b + 4], vF32[b + 5], vF32[b + 6], vU32[b + 7], vU32[b + 8], vU32[b + 9], vF32[b + 9]);
+      }
+    };
+
+    // 5-layer order: bg quads -> edges/lines -> fg node quads/pills -> fg vector node shapes -> crisp text
+    drawQuads(false);
+    drawVecs(false);
+    drawQuads(true);
+    drawVecs(true);
 
     const tCount = this.ex.lexw_texts_count();
     const tPtr = this.ex.lexw_texts_ptr() >>> 0;
@@ -359,11 +541,39 @@ void main() {
   out_col = vec4(tex.rgb * m, tex.a * m);
 }`;
 
+function prepareCrispSvg(svgText, maxW, maxH) {
+  const mTag = svgText.match(/<svg\b[^>]*>/i);
+  if (!mTag) return { svgText, cw: maxW, ch: maxH };
+  const tag = mTag[0];
+  let nw = 0, nh = 0;
+  const mVb = tag.match(/\bviewBox\s*=\s*["']\s*[-0-9.]+\s+[-0-9.]+\s+([0-9.]+)\s+([0-9.]+)\s*["']/i);
+  if (mVb) { nw = parseFloat(mVb[1]) || 0; nh = parseFloat(mVb[2]) || 0; }
+  const mW = tag.match(/\bwidth\s*=\s*["']\s*([0-9.]+)(?:px)?\s*["']/i);
+  const mH = tag.match(/\bheight\s*=\s*["']\s*([0-9.]+)(?:px)?\s*["']/i);
+  if ((!nw || !nh) && mW && mH) { nw = parseFloat(mW[1]) || 0; nh = parseFloat(mH[1]) || 0; }
+  if (!nw || !nh) { nw = maxW; nh = maxH; }
+
+  const sc = Math.min(maxW / Math.max(1, nw), maxH / Math.max(1, nh));
+  const cw = Math.max(2, Math.round(nw * sc));
+  const ch = Math.max(2, Math.round(nh * sc));
+
+  // Rewrite root <svg width/height> to exact physical device pixels (cw, ch) so Blink/Skia
+  // rasterizes vector paths & TrueType text glyphs natively at 1:1 physical resolution!
+  let newTag = tag
+    .replace(/\s+\bwidth\s*=\s*["'][^"']*["']/gi, '')
+    .replace(/\s+\bheight\s*=\s*["'][^"']*["']/gi, '');
+  const extraVb = mVb ? '' : ` viewBox="0 0 ${nw} ${nh}"`;
+  newTag = newTag.replace(/^<svg\b/i, `<svg width="${cw}" height="${ch}"${extraVb}`);
+  const out = svgText.slice(0, mTag.index) + newTag + svgText.slice(mTag.index + tag.length);
+  return { svgText: out, cw, ch };
+}
+
 export class ImageTexPool {
   constructor(gl, onReady) {
     this.gl = gl;
     this.onReady = onReady;
     this.entries = new Map();
+    this.maxTexDim = Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE) || 4096, 4096);
     this.svgCanvas = document.createElement('canvas');
     this.svgCtx = this.svgCanvas.getContext('2d');
     const mk = (t, s) => {
@@ -388,75 +598,100 @@ export class ImageTexPool {
   }
 
   ensure(slotId, url, reqW, reqH) {
+    const targetW = Math.min(this.maxTexDim, Math.max(2, Math.round(reqW)));
+    const targetH = Math.min(this.maxTexDim, Math.max(2, Math.round(reqH)));
+    const clean = url.split('?')[0].toLowerCase();
+    const isSvg = clean.endsWith('.svg');
     const cur = this.entries.get(slotId);
     if (cur) {
-      if (cur.url === url) return cur;
+      if (cur.url === url) {
+        // Re-rasterize SVGs seamlessly when display pixel size changes (resize / browser zoom / DPR change)
+        if (cur.isSvg && (Math.abs(cur.reqW - targetW) > 2 || Math.abs(cur.reqH - targetH) > 2)) {
+          cur.reqW = targetW;
+          cur.reqH = targetH;
+          if (cur.ctrl) { try { cur.ctrl.abort(); } catch {} }
+          cur.ctrl = new AbortController();
+          this._load(slotId, cur, targetW, targetH);
+        }
+        return cur;
+      }
       this.release(slotId);
     }
-    const entry = { url, tex: null, natW: 0, natH: 0, dead: false, ctrl: new AbortController() };
+    const entry = { url, isSvg, svgText: null, reqW: targetW, reqH: targetH, tex: null, natW: 0, natH: 0, dead: false, ctrl: new AbortController() };
     this.entries.set(slotId, entry);
-    this._load(slotId, entry, reqW, reqH);
+    this._load(slotId, entry, targetW, targetH);
     return entry;
   }
 
   async _load(slotId, entry, reqW, reqH) {
     const clean = entry.url.split('?')[0].toLowerCase();
-    const maxW = Math.min(2048, Math.max(2, Math.round(reqW)));
-    const maxH = Math.min(2048, Math.max(2, Math.round(reqH)));
+    const maxW = Math.min(this.maxTexDim, Math.max(2, Math.round(reqW)));
+    const maxH = Math.min(this.maxTexDim, Math.max(2, Math.round(reqH)));
+    const myCtrl = entry.ctrl;
     try {
-      const resp = await fetch(entry.url, { signal: entry.ctrl.signal });
-      if (!resp.ok || entry.dead) return;
-      const blob = await resp.blob();
-      if (entry.dead) return;
+      let blob = null;
+      let isSvg = entry.isSvg;
+      if (entry.svgText === null) {
+        const resp = await fetch(entry.url, { signal: myCtrl.signal });
+        if (!resp.ok || entry.dead || entry.ctrl !== myCtrl) return;
+        blob = await resp.blob();
+        if (entry.dead || entry.ctrl !== myCtrl) return;
+        isSvg = clean.endsWith('.svg') || Boolean(blob.type && blob.type.toLowerCase().includes('svg'));
+        entry.isSvg = isSvg;
+        if (isSvg) entry.svgText = await blob.text();
+        if (entry.dead || entry.ctrl !== myCtrl) return;
+      }
+
       const gl = this.gl;
       let tex = null, natW = maxW, natH = maxH;
-      if (clean.endsWith('.svg') || (blob.type && blob.type.toLowerCase().includes('svg'))) {
-        const bu = URL.createObjectURL(blob);
+      if (isSvg && entry.svgText) {
+        const { svgText, cw, ch } = prepareCrispSvg(entry.svgText, maxW, maxH);
+        const sizedBlob = new Blob([svgText], { type: 'image/svg+xml;charset=utf-8' });
+        const bu = URL.createObjectURL(sizedBlob);
         try {
-          const im = await new Promise((resolve, reject) => {
-            const img = new Image();
-            img.onload = () => resolve(img);
-            img.onerror = reject;
-            img.src = bu;
-          });
-          if (entry.dead) { im.src = ''; return; }
-          const nw = im.naturalWidth || maxW, nh = im.naturalHeight || maxH;
-          const sc = Math.min(maxW / Math.max(1, nw), maxH / Math.max(1, nh), 2);
-          const cw = Math.max(2, Math.min(2048, Math.round(nw * sc)));
-          const ch = Math.max(2, Math.min(2048, Math.round(nh * sc)));
+          const im = new Image();
+          im.width = cw;
+          im.height = ch;
+          im.src = bu;
+          await (im.decode ? im.decode() : new Promise((resolve, reject) => { im.onload = resolve; im.onerror = reject; }));
+          if (entry.dead || entry.ctrl !== myCtrl) { im.src = ''; return; }
           this.svgCanvas.width = cw; this.svgCanvas.height = ch;
+          this.svgCtx.setTransform(1, 0, 0, 1, 0, 0);
           this.svgCtx.clearRect(0, 0, cw, ch);
+          this.svgCtx.imageSmoothingEnabled = false;
           this.svgCtx.drawImage(im, 0, 0, cw, ch);
           im.src = '';
-          tex = this._uploadTex(this.svgCanvas);
+          tex = this._uploadTex(this.svgCanvas, true);
           natW = cw; natH = ch;
           this.svgCanvas.width = 1; this.svgCanvas.height = 1;
         } finally {
           URL.revokeObjectURL(bu);
         }
-      } else {
+      } else if (blob) {
         const bm = await createImageBitmap(blob, { resizeWidth: maxW, resizeQuality: 'high' });
-        if (entry.dead) { bm.close(); return; }
-        tex = this._uploadTex(bm);
+        if (entry.dead || entry.ctrl !== myCtrl) { bm.close(); return; }
+        tex = this._uploadTex(bm, false);
         natW = bm.width; natH = bm.height;
         bm.close();
       }
-      if (entry.dead) { if (tex) gl.deleteTexture(tex); return; }
+      if (entry.dead || entry.ctrl !== myCtrl) { if (tex) gl.deleteTexture(tex); return; }
+      if (entry.tex) gl.deleteTexture(entry.tex);
       entry.tex = tex; entry.natW = natW; entry.natH = natH;
       if (this.onReady) this.onReady(slotId);
     } catch {
-      // Aborted by frustum cancel / doc switch or offline asset
+      // Aborted by frustum cancel / resize re-raster / doc switch or offline asset
     }
   }
 
-  _uploadTex(src) {
+  _uploadTex(src, nearest = false) {
     const gl = this.gl;
     const tex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    const filt = nearest ? gl.NEAREST : gl.LINEAR;
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filt);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filt);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
@@ -498,13 +733,28 @@ export class ImageTexPool {
       if (!e || !e.tex) continue;
       // Preserve exact object-fit: contain aspect inside (x, y, w, h)
       let dx = it.x, dy = it.y, dw = it.w, dh = it.h;
+      let isExactPx = false;
       if (e.natW > 0 && e.natH > 0) {
         const sc = Math.min(it.w / e.natW, it.h / e.natH);
         dw = e.natW * sc; dh = e.natH * sc;
         dx = it.x + (it.w - dw) * 0.5;
         dy = it.y + (it.h - dh) * 0.5;
+        // Snap 1:1 physical pixel match for zero bilinear blur (exact same trick as TextAtlas!)
+        if (Math.abs(dw * dpr - e.natW) <= 1.5 && Math.abs(dh * dpr - e.natH) <= 1.5) {
+          dw = e.natW / dpr;
+          dh = e.natH / dpr;
+          dx = Math.round((it.x + (it.w - dw) * 0.5) * dpr) / dpr;
+          dy = Math.round((it.y + (it.h - dh) * 0.5) * dpr) / dpr;
+          isExactPx = true;
+        } else {
+          dx = Math.round(dx * dpr) / dpr;
+          dy = Math.round(dy * dpr) / dpr;
+        }
       }
       gl.bindTexture(gl.TEXTURE_2D, e.tex);
+      const filt = isExactPx ? gl.NEAREST : gl.LINEAR;
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filt);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filt);
       gl.uniform4f(this.locRect, dx, dy, dw, dh);
       gl.uniform2f(this.locSize, dw, dh);
       gl.uniform1f(this.locRad, 8.0);

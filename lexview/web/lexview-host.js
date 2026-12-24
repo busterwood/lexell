@@ -901,7 +901,7 @@ export class LexViewHost {
           if (isRealImageUrl(resolved)) {
             if (state >= 1) {
               activeTex.add(id);
-              this.imgPool.ensure(id, resolved, Math.ceil(w * dpr), Math.ceil(h * dpr));
+              this.imgPool.ensure(id, resolved, Math.round(w * dpr), Math.round(h * dpr));
               if (!offscreen) {
                 imgDraws.push({ id, x, y, w, h, cx, cy, cw, ch });
                 const x1 = Math.max(x, cx), y1 = Math.max(y, cy);
@@ -912,6 +912,9 @@ export class LexViewHost {
             continue;
           }
         }
+
+        // Frustum-gated .lexw widgets stay unmounted while state === 0 (defer="visible"/"click" far off-screen)
+        if (kind === 1 && state === 0) continue;
 
         seenDom.add(id);
         let el = this.slotEls.get(id);
@@ -926,13 +929,20 @@ export class LexViewHost {
             this.slotEls.set(id, el);
           }
         }
-        if (kind === 1 && this.lexwSurfaces.has(id)) this.lexwSurfaces.get(id).resize(w, h);
+        if (kind === 1 && this.lexwSurfaces.has(id)) {
+          const surf = this.lexwSurfaces.get(id);
+          surf.resize(w, h);
+          const mLen = this.ex.lv_stat(10, id);
+          if (mLen > 0) surf.setInput(this.readStr(this.ex.lv_stat(11, 0) >>> 0, mLen));
+        }
         el.style.visibility = offscreen ? 'hidden' : 'visible';
         if (!offscreen) {
-          const topC = Math.max(0, cy - y), leftC = Math.max(0, cx - x);
-          const rightC = Math.max(0, (x + w) - (cx + cw)), botC = Math.max(0, (y + h) - (cy + ch));
-          el.style.transform = `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px)`;
-          el.style.width = `${w.toFixed(1)}px`; el.style.height = `${h.toFixed(1)}px`;
+          const sx = Math.round(x * dpr) / dpr, sy = Math.round(y * dpr) / dpr;
+          const sw = Math.round(w * dpr) / dpr, sh = Math.round(h * dpr) / dpr;
+          const topC = Math.max(0, cy - sy), leftC = Math.max(0, cx - sx);
+          const rightC = Math.max(0, (sx + sw) - (cx + cw)), botC = Math.max(0, (sy + sh) - (cy + ch));
+          el.style.transform = `translate(${sx}px, ${sy}px)`;
+          el.style.width = `${sw}px`; el.style.height = `${sh}px`;
           el.style.clipPath = `inset(${topC.toFixed(1)}px ${rightC.toFixed(1)}px ${botC.toFixed(1)}px ${leftC.toFixed(1)}px round 10px)`;
         }
       }
@@ -946,10 +956,16 @@ export class LexViewHost {
   }
 
   buildSlotCard(id, kind, uri, state, w, h) {
-    if (kind === 1 && (uri.endsWith('.lexw') || uri.includes('cap-partition'))) {
+    if (kind === 1 && (uri.endsWith('.lexw') || uri.endsWith('.lexw.wasm') || uri.includes('cap-partition'))) {
       const el = document.createElement('div');
       el.className = 'lv-slot lv-slot-lexw';
-      const wSurf = new LexWWidgetSurface('./widgets/cap-partition.lexw.wasm', this.themeName);
+      const mLen = this.ex.lv_stat(10, id);
+      const meta = mLen > 0 ? this.readStr(this.ex.lv_stat(11, 0) >>> 0, mLen) : '';
+      const activeTheme = this.getActiveTheme();
+      const customPalette = (activeTheme && !['slate', 'obsidian', 'nordic', 'sepia'].includes(activeTheme.name)) ? activeTheme : null;
+      const wSurf = new LexWWidgetSurface(uri, this.themeName, {
+        w, h, inputText: meta, palette: customPalette, onWheel: (e) => this._onWheel(e),
+      });
       this.lexwSurfaces.set(id, wSurf);
       this.ex.lv_set_slot_state(id, 2);
       el.appendChild(wSurf.canvas);
