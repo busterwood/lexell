@@ -6017,12 +6017,543 @@ fn dupMade(t: &Table, name: &str, cols: &[]int, exprs: &[]Expr, row: &[]Val): Db
 // values, read as NULL (decRowNeed); a dropped column's place is skipped
 // (Table.slots). The table is rewritten once, after them, when its key
 // changes, a column added over rows takes a value per row (9.117), or a
+fn colRelMsg(col: &str, rel: &str, tail: &str): str {
+    return "column \"" + col + "\" of relation \"" + rel + "\" " + tail
+}
+
+fn alterCheckDeps(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, ft: &Table, s: &lexdb_sql.Stmt): Result[[]Follow, DbErr] {
+    var follow: []Follow = []
+    // a view keeps its query's text. PostgreSQL's follow a renamed table or column (what the view records is applied
+    // after); SQL Server's and Oracle's keep their text and stop working, a retyped column changes under them; a
+    // PostgreSQL view using a retyped column, a dropped column or a moved table stops it
+    for a in s.alters {
+        if a.kind == lexdb_sql.A_SET_SCHEMA && (lexdb_catalog.tempRel(&ft.name) || a.name == "pg_temp" || lexdb_base.isTempSchema(&a.name)) {
+            return Err(e("0A000", "cannot move objects into or out of temporary schemas"))
+        }
+        // (a dropped column: the views it breaks, after, lexdb_viewdep.afterAlter)
+        if a.kind == lexdb_sql.A_RENAME || a.kind == lexdb_sql.A_RENAME_COL || a.kind == lexdb_sql.A_TYPE || a.kind == lexdb_sql.A_SET_SCHEMA {
+            let deps = try lexdb_catalog.dependentViews(st, txn, &ft.name)
+            if len(deps) == 0 { continue }
+            if a.kind == lexdb_sql.A_RENAME || a.kind == lexdb_sql.A_RENAME_COL {
+                if s.mdialect == lexdb_sql.MD_PG && a.kind == lexdb_sql.A_RENAME && len(follow) == 0 { follow = try followPlan(st, txn, &ft.name) }
+                continue
+            }
+            // (a retyped column: checked with the type's other conditions, below)
+            if a.kind == lexdb_sql.A_TYPE { continue }
+            return Err(e("2BP01", &("cannot alter table " + lexdb_sql.shown(&ft.name) + " because view " +
+                         lexdb_sql.shown(&deps[0]) + " depends on it (lexdb keeps a view's text: drop the view, then make it again)")))
+        }
+    }
+    return Ok(follow)
+}
+
+// SQL Server's ALTER COLUMN of a type: refused where an index, key or constraint is on the column (its length may grow)
+fn alterCheckTsql(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Table, s: &lexdb_sql.Stmt): Result[Unit, DbErr] {
+    let rel = lexdb_sql.baseName(&t.name)
+    for a in s.alters {
+        // a computed column is not altered, and a column one reads may not be (its type nor its nullability)
+        if a.kind == lexdb_sql.A_TYPE || a.kind == lexdb_sql.A_SET_NOT_NULL || a.kind == lexdb_sql.A_DROP_NOT_NULL {
+            let gi = lexdb_bind.colIndex(&t.cols, &a.name)
+            if gi >= 0 && t.cols[gi].genKind != lexdb_sql.GEN_NONE { return Err(lexdb_gen.computedErr(s.mdialect, &a.name)) }
+            for g in lexdb_gen.readers(&t.cols, &a.name) { return Err(lexdb_gen.usedErr(s.mdialect, "alter", &t.cols[g].name, &a.name, &rel)) }
+        }
+        if a.kind == lexdb_sql.A_DROP_NOT_NULL {
+            let pi = lexdb_bind.colIndex(&t.cols, &a.name)
+            if pi >= 0 && t.cols[pi].notNull { for k in t.pk { if k == pi && lexdb_catalog.hasPk(t) {
+                return Err(e("TS5074", &("The object '" + lexdb_catalog.pkConName(t) + "' is dependent on column '" + a.name + "'.")))
+            } } }
+        }
+        if a.kind != lexdb_sql.A_TYPE { continue }
+        let ci = lexdb_bind.colIndex(&t.cols, &a.name)
+        if ci < 0 { return Err(e("TS4924", &("ALTER TABLE ALTER COLUMN failed because column '" + a.name + "' does not exist in table '" + rel + "'."))) }
+        let blocker = try tsqlBlocker(st, txn, t, ci, &a.col.typ)
+        if len(blocker) > 0 { return Err(e("TS5074", &("The object '" + blocker + "' is dependent on column '" + a.name + "'."))) }
+    }
+    return Ok(Unit{})
+}
+
+// Constraint, annotation, compression and schema ALTER TABLE actions. Returns true if compression rewrites rows.
+fn alterConOp(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: mut &Table, a: &lexdb_sql.Alter, pk: mut &PkChange, skipped: &[]str, md: int): Result[bool, DbErr] {
+    let rel = lexdb_sql.baseName(&t.name)
+    if a.kind == lexdb_sql.A_ADD_CON {
+        for n in skipped { if len(a.name) > 0 && n == a.name { return Ok(false) } }
+        let c = &a.cons[0]
+        if len(c.name) > 0 && lexdb_nnalter.colOfName(t, &c.name) >= 0 { return Err(e("42710", &("constraint \"" + c.name + "\" for relation \"" + rel + "\" already exists"))) }
+        if lexdb_gen.keyOnVirtual(&t.cols, c) {
+            return Err(e("0A000", "lexdb: a primary key or foreign key over a virtual column is made in CREATE TABLE (the row keeps its value)"))
+        }
+        if c.cluster == 1 { try clusterClash(t) }
+        let nIdx = len(t.indexes)
+        if c.kind == lexdb_sql.C_PRIMARY {
+            match addPrimary(st, txn, t, c, pk, md) {
+                Ok(_) {}
+                Err(x) { return Err(if md == lexdb_sql.MD_ORA { lexdb_conerr.validateErr(&x, t, c.kind) } else { x }) }
+            }
+            if c.cluster == 2 && len(lexdb_catalog.clusterLabel(t)) == 0 { lexdb_catalog.setCluster(t, lexdb_catalog.CL_NONE) }
+        } else if c.kind == lexdb_sql.C_UNIQUE && len(c.index) > 0 {
+            try uniqueUsing(st, txn, t, c)
+        } else {
+            try lexdb_gen.checkConstraint(&t.cols, c, md, &rel)
+            match addConstraint(st, txn, t, c, true, md) {
+                Ok(_) {}
+                // (Oracle's answer to rows that break what is added: ORA-02293, ORA-02298; a row written is ORA-02290, ORA-02291)
+                Err(x) { return Err(if md == lexdb_sql.MD_ORA { lexdb_conerr.validateErr(&x, t, c.kind) } else { x }) }
+            }
+        }
+        if c.kind == lexdb_sql.C_UNIQUE && c.cluster == 1 && len(t.indexes) > nIdx { lexdb_catalog.setCluster(t, &lexdb_sql.baseName(&t.indexes[len(t.indexes) - 1].name)) }
+    } else if a.kind == lexdb_sql.A_DROP_CON {
+        if lexdb_catalog.hasPk(t) && a.name == lexdb_catalog.pkConName(t) {
+            try dropPrimary(st, txn, t, a.cascade, &"")
+            pk.changed = true
+            if lexdb_catalog.clusterLabel(t) == lexdb_catalog.CL_NONE { lexdb_catalog.setCluster(t, "") }
+        } else if lexdb_catalog.clusterLabel(t) == a.name && (try dropConstraint(st, txn, t, &a.name, a.cascade)) {
+            lexdb_catalog.setCluster(t, if lexdb_catalog.hasPk(t) { lexdb_catalog.CL_NONE } else { "" })
+        } else if !(try dropConstraint(st, txn, t, &a.name, a.cascade)) {
+            if !a.ifFlag { return Err(e("42704", &("constraint \"" + a.name + "\" of relation \"" + rel + "\" does not exist"))) }
+            notice(st, txn, &"00000", &("constraint \"" + a.name + "\" of relation \"" + rel + "\" does not exist, skipping"), &"")
+        }
+    } else if a.kind == lexdb_sql.A_RENAME_CON {
+        try renameConstraint(st, txn, t, &a.name, &a.to)
+    } else if a.kind == lexdb_sql.A_VALIDATE {
+        try validateConstraint(st, txn, t, &a.name)
+    } else if a.kind == lexdb_sql.A_CON_STATE {
+        try conState(st, txn, t, a, md)
+    } else if a.kind == lexdb_sql.A_ANNOT {
+        try lexdb_annot.alter(t, a)
+    } else if a.kind == lexdb_sql.A_ZIP {
+        // the table's compression (9.152): "\x00keep", as it is (REBUILD, MOVE without one)
+        if len(a.to) > 0 {
+            // T-SQL's REBUILD PARTITION = n of a table that is not partitioned (lexdb's never are)
+            let ix = if lexdb_catalog.hasPk(t) { lexdb_catalog.pkConName(t) } else { rel }
+            return Err(e("TS7729", &("Cannot specify partition number in the alter index statement as the index '" + ix + "' is not partitioned.")))
+        }
+        if a.name != "\x00keep" { lexdb_catalog.setZip(t, &a.name) }
+        return Ok(a.mode == lexdb_sql.ZIP_NOW)
+    } else if a.kind == lexdb_sql.A_SET_SCHEMA {
+        try setSchema(st, txn, t, &a.name)
+    }
+    return Ok(false)
+}
+
+fn alterAddCol(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: mut &Table, a: &lexdb_sql.Alter, idOpts: &[]lexdb_sql.IdOpts, md: int, fills: mut &[]str, skipped: mut &[]str): Result[Unit, DbErr] {
+    let rel = lexdb_sql.baseName(&t.name)
+    if lexdb_bind.colIndex(&t.cols, &a.col.name) >= 0 {
+        if a.ifFlag {
+            append(mut &skipped, a.col.name.clone())
+            notice(st, txn, &"42701", &colRelMsg(&a.col.name, &rel, "already exists, skipping"), &"")
+            return Ok(Unit{})
+        }
+        return Err(e("42701", &colRelMsg(&a.col.name, &rel, "already exists")))
+    }
+    // the rows there read the default as it is now (no row is
+    // written), unless it is a sequence's or volatile: then each row
+    // is given one when the table is rewritten (9.117)
+    if a.col.typ.oid == 0 && a.col.genKind == lexdb_sql.GEN_NONE { return Err(e("42601", "syntax error at or near \"generated\"")) }
+    var col = lexdb_sql.colDef(&a.col.name, a.col.typ, a.col.notNull)
+    col.identity = a.col.identity
+    col.spell = a.col.spell.clone()
+    col.coll = a.col.coll.clone()
+    // (a virtual column is not in the rows: nothing to write, however many there are)
+    let virt = a.col.genKind == lexdb_sql.GEN_VIRTUAL
+    var perRow = a.col.identity != lexdb_sql.ID_NONE || (a.col.genKind != lexdb_sql.GEN_NONE && !virt)
+    match a.col.gen {
+        Some(x) {
+            col.gen = Some(lexdb_sql.cloneExpr(&x))
+            col.genKind = a.col.genKind
+        }
+        None {}
+    }
+    match a.col.def {
+        Some(x) {
+            if a.col.genKind == lexdb_sql.GEN_NONE {
+                col.missing = try defaultValue(&x, &col, seqEnv(st, txn))
+                if isVolatile(&x) { perRow = true }
+            }
+            col.def = Some(lexdb_sql.cloneExpr(&x))
+        }
+        None {}
+    }
+    try defaultSeqs(st, txn, &col)
+    let rows = (perRow || (a.col.notNull && lexdb_ops.isNull(&col.missing) && !virt)) && try anyRow(st, txn, t, -1)
+    if perRow && rows { append(mut &fills, a.col.name.clone()) }
+    if a.col.notNull && lexdb_ops.isNull(&col.missing) && rows && !perRow && !virt {
+        return Err(e("23502", &colRelMsg(&a.col.name, &rel, "contains null values")))
+    }
+    append(mut &t.cols, col)
+    if a.col.notNull && len(a.to) > 0 { try lexdb_nnalter.addColumnName(t, &a.col.name, &a.to) }
+    if a.col.genKind != lexdb_sql.GEN_NONE { try genSetup(t, len(t.cols) - 1, md) }
+    if len(t.slots) > 0 {
+        append(mut &t.slots, t.width)
+        t.width += 1
+    }
+    try makeColSeqs(st, txn, t, len(t.cols) - 1, idOpts)
+    try ownColSeq(st, txn, t, len(t.cols) - 1)
+    return Ok(Unit{})
+}
+
+fn alterDropCol(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t0: Table, a: &lexdb_sql.Alter, pk: mut &PkChange, md: int): Result[Table, DbErr] {
+    var t = t0
+    let rel = lexdb_sql.baseName(&t.name)
+    let i = lexdb_bind.colIndex(&t.cols, &a.name)
+    if i < 0 {
+        if a.ifFlag {
+            notice(st, txn, &"00000", &colRelMsg(&a.name, &rel, "does not exist, skipping"), &"")
+            return Ok(t)
+        }
+        return Err(e("42703", &colRelMsg(&a.name, &rel, "does not exist")))
+    }
+    try lexdb_assert.colChange(st, txn, mut &t, &a.name, md, true, a.cascade)
+    let dropDepMvs = try lexdb_mview.checkAlterCol(st, txn, &t, &a.name, true, a.cascade, md)
+    for mk in dropDepMvs { try dropMviewKey(st, txn, &mk, true) }
+    if len(dropDepMvs) > 0 { t = try byKey(st, txn, &t.name) }
+    // SQL Server refuses the drop of a column a CHECK reads, Oracle one a multi-column CHECK reads (PostgreSQL drops them)
+    match lexdb_conerr.checkDropErr(&t.checks, &a.name, md) {
+        Some(x) { return Err(x) }
+        None {}
+    }
+    // a key column's drop drops the key, as PostgreSQL's (its index goes with the column)
+    var inKey = false
+    for k in t.pk { if k == i { inKey = true } }
+    if inKey && lexdb_catalog.hasPk(&t) {
+        try dropPrimary(st, txn, mut &t, a.cascade, &a.name)
+        pk.changed = true
+    }
+    // the generated columns that read it: PostgreSQL's CASCADE drops them, the others refuse
+    var gone: []str = []
+    for g in lexdb_gen.readers(&t.cols, &a.name) {
+        if !a.cascade || md != lexdb_sql.MD_PG {
+            return Err(lexdb_gen.usedErr(md, "drop", &t.cols[g].name, &a.name, &rel))
+        }
+        append(mut &gone, t.cols[g].name.clone())
+    }
+    for gn in gone {
+        let gi = lexdb_bind.colIndex(&t.cols, &gn)
+        if gi >= 0 { try dropColumn(txn, mut &t, gi) }
+    }
+    let at = lexdb_bind.colIndex(&t.cols, &a.name)
+    try fkDropColumn(st, txn, mut &t, &a.name, a.cascade)
+    try dropOwnedSeqs(st, txn, &t, &a.name)
+    lexdb_nncon.drop(mut &t.invalid, &a.name)
+    lexdb_annot.dropColumn(mut &t.invalid, &a.name)
+    try dropColumn(txn, mut &t, at)
+    return Ok(t)
+}
+
+fn alterRenameTable(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: mut &Table, a: &lexdb_sql.Alter, follow: &[]Follow, md: int): Result[Unit, DbErr] {
+    let key = lexdb_sql.qual(&lexdb_sql.schemaOf(&t.name), &a.name)
+    t.spell = a.col.spell.clone()
+    // (PostgreSQL's and Oracle's say so for the table's own name; SQL Server's sp_rename does not)
+    if key == t.name {
+        if md == lexdb_sql.MD_TSQL { return Ok(Unit{}) }
+        return Err(e("42P07", &("relation \"" + a.name + "\" already exists")))
+    }
+    if try relExists(st, txn, &key) {
+        return Err(e("42P07", &("relation \"" + a.name + "\" already exists")))
+    }
+    // its key's index keeps its name, as PostgreSQL's
+    if lexdb_catalog.hasPk(t) && len(t.pkName) == 0 { t.pkName = lexdb_catalog.pkConName(t) }
+    try lexdb_assert.renamed(st, txn, t, md)
+    lexdb_nnalter.beforeRenameTable(t)
+    lexdb_catalog.catDel(txn, &t.name)
+    let old = t.name.clone()
+    t.name = key.clone()
+    try lexdb_priv.moveAcl(st, txn, &lexdb_catalog.relObj(&old), &lexdb_catalog.relObj(&key))
+    try relink(st, txn, t, &old)
+    try lexdb_trigger.renameTargetRef(st, txn, &old, &t.name, mut &t.refBy)
+    try lexdb_stats.moveStats(st, txn, &old, &t.name)
+    try ownerMoved(st, txn, t, &old, &"", &"", &"")
+    for ix in t.indexes { try lexdb_catalog.catPut(txn, &(idxName(&ix.name)), &key) }
+    try followApply(st, txn, follow, &old, &key)
+    return Ok(Unit{})
+}
+
+fn alterRenameCol(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: mut &Table, i: int, a: &lexdb_sql.Alter, pk: mut &PkChange, fills: mut &[]str, md: int): Result[Unit, DbErr] {
+    let rel = lexdb_sql.baseName(&t.name)
+    // SQL Server refuses to rename a column a computed column reads (and a computed one); the generated columns'
+    // expressions follow the rename in PostgreSQL and in Oracle (checked against Oracle Free)
+    if md == lexdb_sql.MD_TSQL {
+        for g in lexdb_gen.readers(&t.cols, &a.name) { return Err(lexdb_gen.usedErr(md, "rename", &t.cols[g].name, &a.name, &rel)) }
+        if t.cols[i].genKind != lexdb_sql.GEN_NONE { return Err(lexdb_gen.computedErr(md, &a.name)) }
+    }
+    t.cols[i].spell = a.col.spell.clone()
+    if a.to == a.name && md == lexdb_sql.MD_TSQL { return Ok(Unit{}) }
+    if lexdb_bind.colIndex(&t.cols, &a.to) >= 0 {
+        return Err(e(if md == lexdb_sql.MD_ORA { "ORA00957" } else { "42701" }, &colRelMsg(&a.to, &rel, "already exists")))
+    }
+    try lexdb_assert.colChange(st, txn, t, &a.name, md, false, false)
+    let _ = try lexdb_mview.checkAlterCol(st, txn, t, &a.name, false, false, md)
+    lexdb_nnalter.renameColumn(t, &a.name, &a.to)
+    lexdb_annot.renameColumn(mut &t.invalid, &a.name, &a.to)
+    t.cols[i].name = a.to.clone()
+    // a filtered index's predicate names its columns
+    for k in 0..len(t.indexes) {
+        var renamed: Option[Expr] = None
+        match t.indexes[k].pred {
+            Some(x) { renamed = Some(lexdb_bind.renameCol(&x, &a.name, &a.to, -1)) }
+            None {}
+        }
+        if renamed.isSome() { t.indexes[k].pred = renamed }
+        var rx: []Expr = []
+        for x in t.indexes[k].exprs { append(mut &rx, lexdb_bind.renameCol(&x, &a.name, &a.to, -1)) }
+        t.indexes[k].exprs = rx
+    }
+    for k in 0..len(t.checks) { t.checks[k].expr = lexdb_bind.renameCol(&t.checks[k].expr, &a.name, &a.to, -1) }
+    for k in 0..len(t.cols) {
+        match t.cols[k].gen {
+            Some(gx) { t.cols[k].gen = Some(lexdb_bind.renameCol(&gx, &a.name, &a.to, -1)) }
+            None {}
+        }
+    }
+    try renameFkCol(st, txn, t, &a.name, &a.to)
+    if md == lexdb_sql.MD_PG { try followColumn(st, txn, &t.name, &a.name, &a.to) }
+    let tn = t.name.clone()
+    try ownerMoved(st, txn, t, &tn, &a.name, &a.to, &"")
+    for k in 0..len(pk.nn) { if pk.nn[k] == a.name { pk.nn[k] = a.to.clone() } }
+    for k in 0..len(fills) { if fills[k] == a.name { fills[k] = a.to.clone() } }
+    return Ok(Unit{})
+}
+
+fn alterColOp(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: mut &Table, i: int, a: &lexdb_sql.Alter, fills: mut &[]str, md: int): Result[Unit, DbErr] {
+    let rel = lexdb_sql.baseName(&t.name)
+    let isId = t.cols[i].identity == lexdb_sql.ID_ALWAYS || t.cols[i].identity == lexdb_sql.ID_BY_DEFAULT
+    if a.kind == lexdb_sql.A_COL_ATTR {
+        match lexdb_sql.colAttrErr(&t.cols[i].typ, &a.to) {
+            Some(er) { return Err(er) }
+            None {}
+        }
+    } else if a.kind == lexdb_sql.A_SET_NOT_NULL {
+        if !t.cols[i].notNull && try anyRow(st, txn, t, i) {
+            if md == lexdb_sql.MD_ORA { return Err(e("ORA02296", "cannot enable - null values found")) }
+            return Err(e("23502", &colRelMsg(&a.name, &rel, "contains null values")))
+        }
+        try lexdb_nnalter.setNotNull(t, i, &a.to)
+    } else if a.kind == lexdb_sql.A_SET_DEFAULT {
+        if t.cols[i].genKind != lexdb_sql.GEN_NONE {
+            return Err(lexdb_base.errDetail("42601", &colRelMsg(&a.name, &rel, "is a generated column"), "", "Use ALTER TABLE ... ALTER COLUMN ... DROP EXPRESSION instead."))
+        }
+        // for rows inserted from now on; those there keep their values
+        if isId { return Err(e("42601", &colRelMsg(&a.name, &rel, "is an identity column"))) }
+        match a.col.def {
+            Some(x) {
+                let v = try defaultValue(&x, &t.cols[i], &seqEnv(st, txn))
+                t.cols[i].def = Some(lexdb_sql.cloneExpr(&x))
+                try defaultSeqs(st, txn, &t.cols[i])
+            }
+            None {}
+        }
+        // a serial column's default is replaced (its sequence stays, owned by it)
+        t.cols[i].seq = ""
+        t.cols[i].identity = lexdb_sql.ID_NONE
+    } else if a.kind == lexdb_sql.A_DROP_DEFAULT {
+        if isId {
+            return Err(lexdb_base.errDetail("42601", &colRelMsg(&a.name, &rel, "is an identity column"), "", "Use ALTER TABLE ... ALTER COLUMN ... DROP IDENTITY instead."))
+        }
+        t.cols[i].def = None
+        t.cols[i].seq = ""
+        t.cols[i].identity = lexdb_sql.ID_NONE
+    } else if a.kind == lexdb_sql.A_DROP_NOT_NULL {
+        for k in t.pk { if k == i { return Err(e("42P16", &("column \"" + a.name + "\" is in a primary key"))) } }
+        if isId { return Err(e("42601", &colRelMsg(&a.name, &rel, "is an identity column"))) }
+        lexdb_nnalter.dropNotNull(t, i)
+    } else if a.kind == lexdb_sql.A_DROP_EXPR || a.kind == lexdb_sql.A_SET_EXPR {
+        // PostgreSQL's: a stored generated column made ordinary (its values stay), or given a new expression (its rows recomputed)
+        if t.cols[i].genKind == lexdb_sql.GEN_NONE {
+            if a.kind == lexdb_sql.A_DROP_EXPR && a.ifFlag {
+                notice(st, txn, &"00000", &colRelMsg(&a.name, &rel, "is not a generated column, skipping"), &"")
+                return Ok(Unit{})
+            }
+            return Err(e("55000", &colRelMsg(&a.name, &rel, "is not a generated column")))
+        }
+        if a.kind == lexdb_sql.A_DROP_EXPR {
+            if lexdb_sql.isVirtual(&t.cols[i]) {
+                return Err(lexdb_base.errDetail("0A000", "ALTER TABLE / DROP EXPRESSION is not supported for virtual generated columns",
+                                                &("Column \"" + a.name + "\" of relation \"" + rel + "\" is a virtual generated column."), ""))
+            }
+            t.cols[i].genKind = lexdb_sql.GEN_NONE
+            t.cols[i].gen = None
+        } else {
+            match a.col.gen {
+                Some(gx) { t.cols[i].gen = Some(lexdb_sql.cloneExpr(&gx)) }
+                None {}
+            }
+            try genSetup(t, i, md)
+            // (a virtual column's new expression is read from now on: no row is recomputed)
+            if t.cols[i].genKind != lexdb_sql.GEN_VIRTUAL { append(mut &fills, a.name.clone()) }
+        }
+    } else if a.kind == lexdb_sql.A_ADD_IDENTITY {
+        try addIdentity(st, txn, t, i, a)
+    } else if a.kind == lexdb_sql.A_SET_IDENTITY {
+        try setIdentity(st, txn, t, i, a)
+    } else if a.kind == lexdb_sql.A_DROP_IDENTITY {
+        if !isIdentity(&t.cols[i]) {
+            if !a.ifFlag { return Err(notIdentity(t, &a.name)) }
+            notice(st, txn, &"00000", &colRelMsg(&a.name, &rel, "is not an identity column, skipping"), &"")
+            return Ok(Unit{})
+        }
+        match try lexdb_catalog.catGet(st, txn, &(lexdb_catalog.seqRow(&t.cols[i].seq))) {
+            Some(v) { try dropSeqRows(st, txn, &lexdb_catalog.decSeq(&v)) }
+            None {}
+        }
+        t.cols[i].seq = ""
+        t.cols[i].identity = lexdb_sql.ID_NONE
+    }
+    return Ok(Unit{})
+}
+
+fn alterPlanRetypes(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: mut &Table, s: &lexdb_sql.Stmt, types: &[]int, changes: mut &[]Retype, fromInt4: mut &[]int): Result[bool, DbErr] {
+    var retyped = false
+    let rel = lexdb_sql.baseName(&t.name)
+    for j in types {
+        let a = &s.alters[j]
+        let i = lexdb_bind.colIndex(&t.cols, &a.name)
+        if i < 0 { return Err(e("42703", &colRelMsg(&a.name, &rel, "does not exist"))) }
+        for ch in changes {
+            if ch.col == i { return Err(e("42601", &("multiple changes of the type of column \"" + a.name + "\""))) }
+        }
+        if len(t.cols[i].seq) > 0 && a.col.typ.kind != lexdb_sql.K_INT {
+            return Err(e("0A000", &("lexdb: column \"" + a.name + "\" takes its default from a sequence, so its type stays an integer")))
+        }
+        // a generated column's type may change (PostgreSQL, Oracle; its USING is refused), SQL Server's may not; a column a
+        // generated column reads may not (the generated column's expression would read another type)
+        if t.cols[i].genKind != lexdb_sql.GEN_NONE {
+            if s.mdialect == lexdb_sql.MD_TSQL { return Err(lexdb_gen.computedErr(s.mdialect, &a.name)) }
+            if a.using.isSome() { return Err(lexdb_base.errDetail("42611", "cannot specify USING when altering type of generated column", &("Column \"" + a.name + "\" is a generated column."), "")) }
+        }
+        for g in lexdb_gen.readers(&t.cols, &a.name) {
+            let how = if s.mdialect == lexdb_sql.MD_ORA && lexdb_gen.sameFamily(&t.cols[i].typ, &a.col.typ) { "resize" } else { "alter" }
+            return Err(lexdb_gen.usedErr(s.mdialect, how, &t.cols[g].name, &a.name, &rel))
+        }
+        if s.mdialect != lexdb_sql.MD_TSQL && (try fkUses(st, txn, t, &a.name)) {
+            return Err(e("0A000", &("lexdb: column \"" + a.name + "\" is in a foreign key, so its type cannot be changed (drop the constraint first)")))
+        }
+        if s.mdialect == lexdb_sql.MD_ORA {
+            try lexdb_assert.colChange(st, txn, t, &a.name, s.mdialect, false, false)     // (Oracle's ORA-08702, O23)
+            try oracleModify(st, txn, t, i, &a.col.typ)
+        }
+        if s.mdialect == lexdb_sql.MD_PG && a.using.isNone() && !autoCast(&t.cols[i].typ, &a.col.typ) {
+            return Err(e("42804", &("column \"" + a.name + "\" cannot be cast automatically to type " + lexdb_sql.typeText(&a.col.typ) +
+                         " (USING " + a.name + "::" + lexdb_sql.typeText(&a.col.typ) + " would)")))
+        }
+        // PostgreSQL's view over a retyped column stops it (SQL Server's and Oracle's views are not stopped)
+        if s.mdialect == lexdb_sql.MD_PG {
+            let used = try viewUsing(st, txn, &t.name, &a.name)
+            if len(used) > 0 {
+                return Err(lexdb_base.errDetail("0A000", "cannot alter type of a column used by a view or rule",
+                                                &("view " + lexdb_sql.baseName(&used) + " depends on column \"" + a.name + "\" of table " + rel), ""))
+            }
+        }
+        if a.using.isSome() || !widens(&t.cols[i].typ, &a.col.typ) { retyped = true }
+        var u = match a.using { Some(x) { Some(lexdb_sql.cloneExpr(&x)) } None { None } }
+        // SQL Server's bit converts to a number; a decimal or float to an integer drops the fraction (SQL Server does not round)
+        if s.mdialect == lexdb_sql.MD_TSQL && u.isNone() && a.col.typ.kind == lexdb_sql.K_INT {
+            if t.cols[i].typ.kind == lexdb_sql.K_BOOL {
+                u = Some(Expr.Cast(Expr.Col(a.name.clone(), -1), a.col.typ))
+                retyped = true
+            } else if t.cols[i].typ.kind == lexdb_sql.K_NUM || t.cols[i].typ.kind == lexdb_sql.K_FLOAT {
+                u = Some(Expr.Cast(Expr.Call("trunc", [Expr.Col(a.name.clone(), -1)], false), a.col.typ))
+                retyped = true
+            }
+        }
+        if t.cols[i].typ.oid == lexdb_sql.OID_INT4 { append(mut &fromInt4, i) }
+        append(mut &changes, Retype{col: i, typ: a.col.typ, using: u})
+    }
+    return Ok(retyped)
+}
+
+fn alterApplyRetype(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: mut &Table, md: int, changes: &[]Retype, fromInt4: &[]int, retyped: bool, keyWas: &[]str, pk: &PkChange, fills: &[]str, zipNow: bool, lim: Limits): Result[Unit, DbErr] {
+    // the key: none left, the hidden one (9.88); one like the old, nothing to rewrite
+    var rw = noRewrite()
+    if pk.changed {
+        if len(t.pk) == 0 {
+            var rc = lexdb_sql.colDef(lexdb_catalog.ROWID, lexdb_sql.TypeName{kind: lexdb_sql.K_INT, oid: lexdb_sql.OID_INT8, prec: 0, scale: 0, len: 0}, true)
+            rc.identity = lexdb_sql.ID_ALWAYS
+            append(mut &t.cols, rc)
+            if len(t.slots) > 0 {
+                append(mut &t.slots, t.width)
+                t.width += 1
+            }
+            t.pk = [len(t.cols) - 1]
+            t.pkName = ""
+            try makeColSeqs(st, txn, t, len(t.cols) - 1, &[])
+            try ownColSeq(st, txn, t, len(t.cols) - 1)
+            rw.rowid = len(t.cols) - 1
+        }
+        var keyNow: []str = []
+        if lexdb_catalog.hasPk(t) { for i in t.pk { append(mut &keyNow, t.cols[i].name.clone()) } }
+        var same = len(keyNow) == len(keyWas) && len(keyNow) > 0
+        if same { for k in 0..len(keyNow) { if keyNow[k] != keyWas[k] { same = false } } }
+        if !same {
+            rw.rekey = true
+            rw.sorted = rw.rowid >= 0
+            for n in pk.nn {
+                let c = lexdb_bind.colIndex(&t.cols, &n)
+                if c >= 0 { append(mut &rw.nn, c) }
+            }
+        }
+    }
+    for n in fills {
+        let c = lexdb_bind.colIndex(&t.cols, &n)
+        if c >= 0 { append(mut &rw.fills, c) }
+    }
+    if retyped || rw.rekey || len(rw.fills) > 0 || zipNow {
+        if retyped { lexdb_assert.retyped(txn, t) }        // (O23)
+        // the new tree's leaves made as its compression says when this commits (its rows are in t's current layout; a rollback drops the tree)
+        let n = match rewrite(st, txn, t, changes, &rw, lim, zipNow) {
+            Ok(x) { x }
+            // (Oracle's ADD PRIMARY KEY over rows that repeat the key: ORA-02437)
+            Err(bad) { return Err(if md == lexdb_sql.MD_ORA && rw.rekey && bad.state == "23505" { lexdb_conerr.validateErr(&bad, t, lexdb_sql.C_PRIMARY) } else { retypeErr(bad, md, changes, fromInt4) }) }
+        }
+        // the hidden key's sequence goes on after the rows numbered
+        if rw.rowid >= 0 && n > 0 {
+            match try lexdb_catalog.catGet(st, txn, &(lexdb_catalog.seqRow(&t.cols[rw.rowid].seq))) {
+                Some(v) { try setVal(st, &lexdb_catalog.decSeq(&v), n, true) }
+                None {}
+            }
+        }
+    } else {
+        for ch in changes { t.cols[ch.col].typ = ch.typ }
+    }
+    // a default must be one of the new type
+    for ch in changes {
+        match t.cols[ch.col].def {
+            Some(x) {
+                match defaultValue(&x, &t.cols[ch.col], &Option[SeqEnv].None) {
+                    Ok(v) {}
+                    Err(bad) {
+                        if md != lexdb_sql.MD_PG || (bad.state != "22P02" && bad.state != "22003" && bad.state != "22007") { return Err(bad) }
+                        return Err(lexdb_base.errDetail("42804", &("default for column \"" + t.cols[ch.col].name + "\" cannot be cast automatically to type " + lexdb_sql.typeText(&ch.typ)), "", &("You will need to rewrite or remove the default expression.")))
+                    }
+                }
+            }
+            None {}
+        }
+        // an identity column's sequence takes its new type, its bounds the type's where they were the old's (PostgreSQL's AS; a serial's keeps its own), 9.117
+        if isIdentity(&t.cols[ch.col]) && ch.typ.kind == lexdb_sql.K_INT {
+            match try lexdb_catalog.catGet(st, txn, &(lexdb_catalog.seqRow(&t.cols[ch.col].seq))) {
+                Some(v) {
+                    var d = lexdb_catalog.decSeq(&v)
+                    if d.typ != ch.typ.oid {
+                        if d.max == typMax(d.typ) { d.max = typMax(ch.typ.oid) }
+                        if d.min == typMin(d.typ) { d.min = typMin(ch.typ.oid) }
+                        if d.max > typMax(ch.typ.oid) || d.min < typMin(ch.typ.oid) {
+                            return Err(e("22023", &("MAXVALUE (" + d.max.toStr() + ") is out of range for sequence data type " + lexdb_sql.typeText(&ch.typ))))
+                        }
+                        d.typ = ch.typ.oid
+                        try lexdb_catalog.catPut(txn, &(lexdb_catalog.seqRow(&d.key)), &(lexdb_catalog.encSeq(&d)))
+                    }
+                }
+                None {}
+            }
+        }
+    }
+    return Ok(Unit{})
+}
+
 // type changes its values (9.36).
 fn alterTable(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt, lim: Limits): Result[Res, DbErr] {
     let found = try findTable(st, txn, &s.table)
     if found.isNone() {
-        // a sequence's RENAME TO and SET SCHEMA (Rails' rename_table renames
-        // its key's sequence so)
+        // a sequence's RENAME TO and SET SCHEMA (Rails' rename_table renames its key's sequence so)
         if len(s.alters) == 1 && (s.alters[0].kind == lexdb_sql.A_RENAME || s.alters[0].kind == lexdb_sql.A_SET_SCHEMA) {
             match try findSeq(st, txn, &s.table) {
                 Some(d) {
@@ -6042,545 +6573,55 @@ fn alterTable(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.S
         }
         return Err(e("42P01", &("relation \"" + lexdb_sql.shown(&s.table) + "\" does not exist")))
     }
-    var follow: []Follow = []
-    match found {
-        Some(ft) {
-            if len(ft.view) > 0 {
-                // Oracle's RENAME renames a view too; its ALTER TABLE of a view finds no table (ORA-00942)
-                if s.mdialect == lexdb_sql.MD_ORA && s.alter && len(s.alters) == 1 && s.alters[0].kind == lexdb_sql.A_RENAME {
-                    return renameView(st, txn, &ft, &s.alters[0].name, &s.alters[0].col.spell, false, "ALTER TABLE")
-                }
-                return Err(if s.mdialect == lexdb_sql.MD_ORA { e("42P01", &("relation \"" + lexdb_sql.shown(&s.table) + "\" does not exist")) } else { e("42809", &("\"" + lexdb_sql.shown(&s.table) + "\" is a view (use ALTER VIEW)")) })
-            }
-            try lexdb_priv.needRelOwner(st, txn, &ft.name, &"table")
-            // a view keeps its query's text. PostgreSQL's follow a renamed table or column (what the view records is applied
-            // after); SQL Server's and Oracle's keep their text and stop working, a retyped column changes under them; a
-            // PostgreSQL view using a retyped column, a dropped column or a moved table stops it
-            for a in s.alters {
-                if a.kind == lexdb_sql.A_SET_SCHEMA && (lexdb_catalog.tempRel(&ft.name) || a.name == "pg_temp" || lexdb_base.isTempSchema(&a.name)) {
-                    return Err(e("0A000", "cannot move objects into or out of temporary schemas"))
-                }
-                // (a dropped column: the views it breaks, after, lexdb_viewdep.afterAlter)
-                if a.kind == lexdb_sql.A_RENAME || a.kind == lexdb_sql.A_RENAME_COL || a.kind == lexdb_sql.A_TYPE || a.kind == lexdb_sql.A_SET_SCHEMA {
-                    let deps = try lexdb_catalog.dependentViews(st, txn, &ft.name)
-                    if len(deps) == 0 { continue }
-                    let pg = s.mdialect == lexdb_sql.MD_PG
-                    if a.kind == lexdb_sql.A_RENAME || a.kind == lexdb_sql.A_RENAME_COL {
-                        if pg && a.kind == lexdb_sql.A_RENAME && len(follow) == 0 { follow = try followPlan(st, txn, &ft.name) }
-                        continue
-                    }
-                    // (a retyped column: checked with the type's other conditions, below)
-                    if a.kind == lexdb_sql.A_TYPE { continue }
-                    return Err(e("2BP01", &("cannot alter table " + lexdb_sql.shown(&ft.name) + " because view " +
-                                 lexdb_sql.shown(&deps[0]) + " depends on it (lexdb keeps a view's text: drop the view, then make it again)")))
-                }
-            }
+    var ft = found.unwrap()
+    if len(ft.view) > 0 {
+        // Oracle's RENAME renames a view too; its ALTER TABLE of a view finds no table (ORA-00942)
+        if s.mdialect == lexdb_sql.MD_ORA && s.alter && len(s.alters) == 1 && s.alters[0].kind == lexdb_sql.A_RENAME {
+            return renameView(st, txn, &ft, &s.alters[0].name, &s.alters[0].col.spell, false, "ALTER TABLE")
         }
-        None {}
+        return Err(if s.mdialect == lexdb_sql.MD_ORA { e("42P01", &("relation \"" + lexdb_sql.shown(&s.table) + "\" does not exist")) } else { e("42809", &("\"" + lexdb_sql.shown(&s.table) + "\" is a view (use ALTER VIEW)")) })
     }
-    var t = found.unwrap()
+    try lexdb_priv.needRelOwner(st, txn, &ft.name, &"table")
+    let follow = try alterCheckDeps(st, txn, &ft, s)
+    var t = ft
     lexdb_catalog.joinFks(mut &t)
-    // SQL Server's ALTER COLUMN of a type: refused where an index, key or constraint is on the column (its length may grow)
-    if s.mdialect == lexdb_sql.MD_TSQL {
-        for a in s.alters {
-            // a computed column is not altered, and a column one reads may not be (its type nor its nullability)
-            if a.kind == lexdb_sql.A_TYPE || a.kind == lexdb_sql.A_SET_NOT_NULL || a.kind == lexdb_sql.A_DROP_NOT_NULL {
-                let gi = lexdb_bind.colIndex(&t.cols, &a.name)
-                if gi >= 0 && t.cols[gi].genKind != lexdb_sql.GEN_NONE { return Err(lexdb_gen.computedErr(s.mdialect, &a.name)) }
-                for g in lexdb_gen.readers(&t.cols, &a.name) { return Err(lexdb_gen.usedErr(s.mdialect, "alter", &t.cols[g].name, &a.name, &lexdb_sql.baseName(&t.name))) }
-            }
-            if a.kind == lexdb_sql.A_DROP_NOT_NULL {
-                let pi = lexdb_bind.colIndex(&t.cols, &a.name)
-                if pi >= 0 && t.cols[pi].notNull { for k in t.pk { if k == pi && lexdb_catalog.hasPk(&t) {
-                    return Err(e("TS5074", &("The object '" + lexdb_catalog.pkConName(&t) + "' is dependent on column '" + a.name + "'.")))
-                } } }
-            }
-            if a.kind != lexdb_sql.A_TYPE { continue }
-            let ci = lexdb_bind.colIndex(&t.cols, &a.name)
-            if ci < 0 { return Err(e("TS4924", &("ALTER TABLE ALTER COLUMN failed because column '" + a.name + "' does not exist in table '" + lexdb_sql.baseName(&t.name) + "'."))) }
-            let blocker = try tsqlBlocker(st, txn, &t, ci, &a.col.typ)
-            if len(blocker) > 0 { return Err(e("TS5074", &("The object '" + blocker + "' is dependent on column '" + a.name + "'."))) }
-        }
-    }
+    if s.mdialect == lexdb_sql.MD_TSQL { try alterCheckTsql(st, txn, &t, s) }
     // the key as it was, by its columns' names ([] the hidden one)
     var keyWas: []str = []
     if lexdb_catalog.hasPk(&t) { for i in t.pk { append(mut &keyWas, t.cols[i].name.clone()) } }
     var pk = PkChange{changed: false, nn: []}
     var fills: []str = []               // columns added over rows that take a value per row
-    // TYPE actions are done together, after the others, by the names then
-    var types: []int = []
+    var types: []int = []               // TYPE actions are done together, after the others, by the names then
     var skipped: []str = []             // columns ADD COLUMN IF NOT EXISTS found there: their constraints not added
     var zipNow = false                  // the rows written again for their compression (9.152)
     for j in 0..len(s.alters) {
         let a = &s.alters[j]
-        let rel = lexdb_sql.baseName(&t.name)
         if a.kind == lexdb_sql.A_TYPE {
             append(mut &types, j)
-        } else if a.kind == lexdb_sql.A_ADD_CON {
-            var skip = false
-            for n in skipped { if len(a.name) > 0 && n == a.name { skip = true } }
-            if skip { continue }
-            let c = &a.cons[0]
-            if len(c.name) > 0 && lexdb_nnalter.colOfName(&t, &c.name) >= 0 { return Err(e("42710", &("constraint \"" + c.name + "\" for relation \"" + rel + "\" already exists"))) }
-            if lexdb_gen.keyOnVirtual(&t.cols, c) {
-                return Err(e("0A000", "lexdb: a primary key or foreign key over a virtual column is made in CREATE TABLE (the row keeps its value)"))
-            }
-            if c.cluster == 1 { try clusterClash(&t) }
-            let nIdx = len(t.indexes)
-            if c.kind == lexdb_sql.C_PRIMARY {
-                match addPrimary(st, txn, mut &t, c, mut &pk, s.mdialect) {
-                    Ok(_) {}
-                    Err(x) { return Err(if s.mdialect == lexdb_sql.MD_ORA { lexdb_conerr.validateErr(&x, &t, c.kind) } else { x }) }
-                }
-                if c.cluster == 2 && len(lexdb_catalog.clusterLabel(&t)) == 0 { lexdb_catalog.setCluster(mut &t, lexdb_catalog.CL_NONE) }
-            } else if c.kind == lexdb_sql.C_UNIQUE && len(c.index) > 0 {
-                try uniqueUsing(st, txn, mut &t, c)
-            } else {
-                try lexdb_gen.checkConstraint(&t.cols, c, s.mdialect, &lexdb_sql.baseName(&t.name))
-                match addConstraint(st, txn, mut &t, c, true, s.mdialect) {
-                    Ok(_) {}
-                    // (Oracle's answer to rows that break what is added: ORA-02293, ORA-02298; a row written is ORA-02290, ORA-02291)
-                    Err(x) { return Err(if s.mdialect == lexdb_sql.MD_ORA { lexdb_conerr.validateErr(&x, &t, c.kind) } else { x }) }
-                }
-            }
-            if c.kind == lexdb_sql.C_UNIQUE && c.cluster == 1 && len(t.indexes) > nIdx { lexdb_catalog.setCluster(mut &t, &lexdb_sql.baseName(&t.indexes[len(t.indexes) - 1].name)) }
-        } else if a.kind == lexdb_sql.A_DROP_CON {
-            if lexdb_catalog.hasPk(&t) && a.name == lexdb_catalog.pkConName(&t) {
-                try dropPrimary(st, txn, mut &t, a.cascade, &"")
-                pk.changed = true
-                if lexdb_catalog.clusterLabel(&t) == lexdb_catalog.CL_NONE { lexdb_catalog.setCluster(mut &t, "") }
-            } else if lexdb_catalog.clusterLabel(&t) == a.name && (try dropConstraint(st, txn, mut &t, &a.name, a.cascade)) {
-                lexdb_catalog.setCluster(mut &t, if lexdb_catalog.hasPk(&t) { lexdb_catalog.CL_NONE } else { "" })
-            } else if !(try dropConstraint(st, txn, mut &t, &a.name, a.cascade)) {
-                if !a.ifFlag {
-                    return Err(e("42704", &("constraint \"" + a.name + "\" of relation \"" + rel + "\" does not exist")))
-                }
-                notice(st, txn, &"00000", &("constraint \"" + a.name + "\" of relation \"" + rel + "\" does not exist, skipping"), &"")
-            }
-        } else if a.kind == lexdb_sql.A_RENAME_CON {
-            try renameConstraint(st, txn, mut &t, &a.name, &a.to)
-        } else if a.kind == lexdb_sql.A_VALIDATE {
-            try validateConstraint(st, txn, mut &t, &a.name)
-        } else if a.kind == lexdb_sql.A_CON_STATE {
-            try conState(st, txn, mut &t, &a, s.mdialect)
-        } else if a.kind == lexdb_sql.A_ANNOT {
-            try lexdb_annot.alter(mut &t, a)
-        } else if a.kind == lexdb_sql.A_ZIP {
-            // the table's compression (9.152): "\x00keep", as it is (REBUILD, MOVE without one)
-            if len(a.to) > 0 {
-                // T-SQL's REBUILD PARTITION = n of a table that is not partitioned (lexdb's never are)
-                let ix = if lexdb_catalog.hasPk(&t) { lexdb_catalog.pkConName(&t) } else { rel.clone() }
-                return Err(e("TS7729", &("Cannot specify partition number in the alter index statement as the index '" + ix + "' is not partitioned.")))
-            }
-            if a.name != "\x00keep" { lexdb_catalog.setZip(mut &t, &a.name) }
-            if a.mode == lexdb_sql.ZIP_NOW { zipNow = true }
-        } else if a.kind == lexdb_sql.A_SET_SCHEMA {
-            try setSchema(st, txn, mut &t, &a.name)
+        } else if a.kind == lexdb_sql.A_ADD_CON || a.kind == lexdb_sql.A_DROP_CON || a.kind == lexdb_sql.A_RENAME_CON ||
+                  a.kind == lexdb_sql.A_VALIDATE || a.kind == lexdb_sql.A_CON_STATE || a.kind == lexdb_sql.A_ANNOT ||
+                  a.kind == lexdb_sql.A_ZIP || a.kind == lexdb_sql.A_SET_SCHEMA {
+            if try alterConOp(st, txn, mut &t, a, mut &pk, &skipped, s.mdialect) { zipNow = true }
         } else if a.kind == lexdb_sql.A_ADD {
-            if lexdb_bind.colIndex(&t.cols, &a.col.name) >= 0 {
-                if a.ifFlag {
-                    append(mut &skipped, a.col.name.clone())
-                    notice(st, txn, &"42701", &("column \"" + a.col.name + "\" of relation \"" + rel + "\" already exists, skipping"), &"")
-                    continue
-                }
-                return Err(e("42701", &("column \"" + a.col.name + "\" of relation \"" + rel + "\" already exists")))
-            }
-            // the rows there read the default as it is now (no row is
-            // written), unless it is a sequence's or volatile: then each row
-            // is given one when the table is rewritten (9.117)
-            if a.col.typ.oid == 0 && a.col.genKind == lexdb_sql.GEN_NONE { return Err(e("42601", "syntax error at or near \"generated\"")) }
-            var col = lexdb_sql.colDef(&a.col.name, a.col.typ, a.col.notNull)
-            col.identity = a.col.identity
-            col.spell = a.col.spell.clone()
-            col.coll = a.col.coll.clone()
-            // (a virtual column is not in the rows: nothing to write, however many there are)
-            let virt = a.col.genKind == lexdb_sql.GEN_VIRTUAL
-            var perRow = a.col.identity != lexdb_sql.ID_NONE || (a.col.genKind != lexdb_sql.GEN_NONE && !virt)
-            match a.col.gen {
-                Some(x) {
-                    col.gen = Some(lexdb_sql.cloneExpr(&x))
-                    col.genKind = a.col.genKind
-                }
-                None {}
-            }
-            match a.col.def {
-                Some(x) {
-                    if a.col.genKind == lexdb_sql.GEN_NONE {
-                        col.missing = try defaultValue(&x, &col, seqEnv(st, txn))
-                        if isVolatile(&x) { perRow = true }
-                    }
-                    col.def = Some(lexdb_sql.cloneExpr(&x))
-                }
-                None {}
-            }
-            try defaultSeqs(st, txn, &col)
-            let rows = (perRow || (a.col.notNull && lexdb_ops.isNull(&col.missing) && !virt)) && try anyRow(st, txn, &t, -1)
-            if perRow && rows { append(mut &fills, a.col.name.clone()) }
-            if a.col.notNull && lexdb_ops.isNull(&col.missing) && rows && !perRow && !virt {
-                return Err(e("23502", &("column \"" + a.col.name + "\" of relation \"" + rel + "\" contains null values")))
-            }
-            append(mut &t.cols, col)
-            if a.col.notNull && len(a.to) > 0 { try lexdb_nnalter.addColumnName(mut &t, &a.col.name, &a.to) }
-            if a.col.genKind != lexdb_sql.GEN_NONE { try genSetup(mut &t, len(t.cols) - 1, s.mdialect) }
-            if len(t.slots) > 0 {
-                append(mut &t.slots, t.width)
-                t.width += 1
-            }
-            try makeColSeqs(st, txn, mut &t, len(t.cols) - 1, &s.idOpts)
-            try ownColSeq(st, txn, &t, len(t.cols) - 1)
+            try alterAddCol(st, txn, mut &t, a, &s.idOpts, s.mdialect, mut &fills, mut &skipped)
         } else if a.kind == lexdb_sql.A_DROP_COL {
-            let i = lexdb_bind.colIndex(&t.cols, &a.name)
-            if i < 0 {
-                if a.ifFlag {
-                    notice(st, txn, &"00000", &("column \"" + a.name + "\" of relation \"" + rel + "\" does not exist, skipping"), &"")
-                    continue
-                }
-                return Err(e("42703", &("column \"" + a.name + "\" of relation \"" + rel + "\" does not exist")))
-            }
-            try lexdb_assert.colChange(st, txn, mut &t, &a.name, s.mdialect, true, a.cascade)
-            let dropDepMvs = try lexdb_mview.checkAlterCol(st, txn, &t, &a.name, true, a.cascade, s.mdialect)
-            for mk in dropDepMvs { try dropMviewKey(st, txn, &mk, true) }
-            if len(dropDepMvs) > 0 { t = try byKey(st, txn, &t.name) }
-            // SQL Server refuses the drop of a column a CHECK reads, Oracle one a multi-column CHECK reads (PostgreSQL drops them)
-            match lexdb_conerr.checkDropErr(&t.checks, &a.name, s.mdialect) {
-                Some(x) { return Err(x) }
-                None {}
-            }
-            // a key column's drop drops the key, as PostgreSQL's (its
-            // index goes with the column)
-            var inKey = false
-            for k in t.pk { if k == i { inKey = true } }
-            if inKey && lexdb_catalog.hasPk(&t) {
-                try dropPrimary(st, txn, mut &t, a.cascade, &a.name)
-                pk.changed = true
-            }
-            // the generated columns that read it: PostgreSQL's CASCADE drops them, the others refuse
-            var gone: []str = []
-            for g in lexdb_gen.readers(&t.cols, &a.name) {
-                if !a.cascade || s.mdialect != lexdb_sql.MD_PG {
-                    return Err(lexdb_gen.usedErr(s.mdialect, "drop", &t.cols[g].name, &a.name, &rel))
-                }
-                append(mut &gone, t.cols[g].name.clone())
-            }
-            for gn in gone {
-                let gi = lexdb_bind.colIndex(&t.cols, &gn)
-                if gi >= 0 { try dropColumn(txn, mut &t, gi) }
-            }
-            let at = lexdb_bind.colIndex(&t.cols, &a.name)
-            try fkDropColumn(st, txn, mut &t, &a.name, a.cascade)
-            try dropOwnedSeqs(st, txn, &t, &a.name)
-            lexdb_nncon.drop(mut &t.invalid, &a.name)
-            lexdb_annot.dropColumn(mut &t.invalid, &a.name)
-            try dropColumn(txn, mut &t, at)
+            t = try alterDropCol(st, txn, t, a, mut &pk, s.mdialect)
         } else if a.kind == lexdb_sql.A_RENAME {
-            let key = lexdb_sql.qual(&lexdb_sql.schemaOf(&t.name), &a.name)
-            t.spell = a.col.spell.clone()
-            // (PostgreSQL's and Oracle's say so for the table's own name; SQL Server's sp_rename does not)
-            if key == t.name {
-                if s.mdialect == lexdb_sql.MD_TSQL { continue }
-                return Err(e("42P07", &("relation \"" + a.name + "\" already exists")))
-            }
-            if try relExists(st, txn, &key) {
-                return Err(e("42P07", &("relation \"" + a.name + "\" already exists")))
-            }
-            // its key's index keeps its name, as PostgreSQL's
-            if lexdb_catalog.hasPk(&t) && len(t.pkName) == 0 { t.pkName = lexdb_catalog.pkConName(&t) }
-            try lexdb_assert.renamed(st, txn, &t, s.mdialect)
-            lexdb_nnalter.beforeRenameTable(mut &t)
-            lexdb_catalog.catDel(txn, &t.name)
-            let old = t.name.clone()
-            t.name = key.clone()
-            try lexdb_priv.moveAcl(st, txn, &lexdb_catalog.relObj(&old), &lexdb_catalog.relObj(&key))
-            try relink(st, txn, mut &t, &old)
-            try lexdb_trigger.renameTargetRef(st, txn, &old, &t.name, mut &t.refBy)
-            try lexdb_stats.moveStats(st, txn, &old, &t.name)
-            try ownerMoved(st, txn, mut &t, &old, &"", &"", &"")
-            for ix in t.indexes { try lexdb_catalog.catPut(txn, &(idxName(&ix.name)), &key) }
-            try followApply(st, txn, &follow, &old, &key)
+            try alterRenameTable(st, txn, mut &t, a, &follow, s.mdialect)
         } else {
             let i = lexdb_bind.colIndex(&t.cols, &a.name)
-            if i < 0 { return Err(e("42703", &("column \"" + a.name + "\" of relation \"" + rel + "\" does not exist"))) }
+            if i < 0 { return Err(e("42703", &colRelMsg(&a.name, &lexdb_sql.baseName(&t.name), "does not exist"))) }
             if a.kind == lexdb_sql.A_RENAME_COL {
-                // SQL Server refuses to rename a column a computed column reads (and a computed one); the generated columns'
-                // expressions follow the rename in PostgreSQL and in Oracle (checked against Oracle Free)
-                if s.mdialect == lexdb_sql.MD_TSQL {
-                    for g in lexdb_gen.readers(&t.cols, &a.name) { return Err(lexdb_gen.usedErr(s.mdialect, "rename", &t.cols[g].name, &a.name, &rel)) }
-                    if t.cols[i].genKind != lexdb_sql.GEN_NONE { return Err(lexdb_gen.computedErr(s.mdialect, &a.name)) }
-                }
-                t.cols[i].spell = a.col.spell.clone()
-                if a.to == a.name && s.mdialect == lexdb_sql.MD_TSQL { continue }
-                if lexdb_bind.colIndex(&t.cols, &a.to) >= 0 {
-                    return Err(e(if s.mdialect == lexdb_sql.MD_ORA { "ORA00957" } else { "42701" },
-                                 &("column \"" + a.to + "\" of relation \"" + rel + "\" already exists")))
-                }
-                try lexdb_assert.colChange(st, txn, mut &t, &a.name, s.mdialect, false, false)
-                let _ = try lexdb_mview.checkAlterCol(st, txn, &t, &a.name, false, false, s.mdialect)
-                lexdb_nnalter.renameColumn(mut &t, &a.name, &a.to)
-                lexdb_annot.renameColumn(mut &t.invalid, &a.name, &a.to)
-                t.cols[i].name = a.to.clone()
-                // a filtered index's predicate names its columns
-                for k in 0..len(t.indexes) {
-                    var renamed: Option[Expr] = None
-                    match t.indexes[k].pred {
-                        Some(x) { renamed = Some(lexdb_bind.renameCol(&x, &a.name, &a.to, -1)) }
-                        None {}
-                    }
-                    if renamed.isSome() { t.indexes[k].pred = renamed }
-                    var rx: []Expr = []
-                    for x in t.indexes[k].exprs { append(mut &rx, lexdb_bind.renameCol(&x, &a.name, &a.to, -1)) }
-                    t.indexes[k].exprs = rx
-                }
-                for k in 0..len(t.checks) { t.checks[k].expr = lexdb_bind.renameCol(&t.checks[k].expr, &a.name, &a.to, -1) }
-                for k in 0..len(t.cols) {
-                    match t.cols[k].gen {
-                        Some(gx) { t.cols[k].gen = Some(lexdb_bind.renameCol(&gx, &a.name, &a.to, -1)) }
-                        None {}
-                    }
-                }
-                try renameFkCol(st, txn, mut &t, &a.name, &a.to)
-                if s.mdialect == lexdb_sql.MD_PG { try followColumn(st, txn, &t.name, &a.name, &a.to) }
-                let tn = t.name.clone()
-                try ownerMoved(st, txn, mut &t, &tn, &a.name, &a.to, &"")
-                for k in 0..len(pk.nn) { if pk.nn[k] == a.name { pk.nn[k] = a.to.clone() } }
-                for k in 0..len(fills) { if fills[k] == a.name { fills[k] = a.to.clone() } }
-            } else if a.kind == lexdb_sql.A_COL_ATTR {
-                match lexdb_sql.colAttrErr(&t.cols[i].typ, &a.to) {
-                    Some(er) { return Err(er) }
-                    None {}
-                }
-            } else if a.kind == lexdb_sql.A_SET_NOT_NULL {
-                let nulls = !t.cols[i].notNull && try anyRow(st, txn, &t, i)
-                if nulls {
-                    if s.mdialect == lexdb_sql.MD_ORA { return Err(e("ORA02296", "cannot enable - null values found")) }
-                    return Err(e("23502", &("column \"" + a.name + "\" of relation \"" + rel + "\" contains null values")))
-                }
-                try lexdb_nnalter.setNotNull(mut &t, i, &a.to)
-            } else if a.kind == lexdb_sql.A_SET_DEFAULT {
-                if t.cols[i].genKind != lexdb_sql.GEN_NONE {
-                    return Err(lexdb_base.errDetail("42601", &("column \"" + a.name + "\" of relation \"" + rel + "\" is a generated column"), "", "Use ALTER TABLE ... ALTER COLUMN ... DROP EXPRESSION instead."))
-                }
-                // for rows inserted from now on; those there keep their values
-                if t.cols[i].identity == lexdb_sql.ID_ALWAYS || t.cols[i].identity == lexdb_sql.ID_BY_DEFAULT {
-                    return Err(e("42601", &("column \"" + a.name + "\" of relation \"" + rel + "\" is an identity column")))
-                }
-                match a.col.def {
-                    Some(x) {
-                        let v = try defaultValue(&x, &t.cols[i], &seqEnv(st, txn))
-                        t.cols[i].def = Some(lexdb_sql.cloneExpr(&x))
-                        try defaultSeqs(st, txn, &t.cols[i])
-                    }
-                    None {}
-                }
-                // a serial column's default is replaced (its sequence stays, owned by it)
-                t.cols[i].seq = ""
-                t.cols[i].identity = lexdb_sql.ID_NONE
-            } else if a.kind == lexdb_sql.A_DROP_DEFAULT {
-                if t.cols[i].identity == lexdb_sql.ID_ALWAYS || t.cols[i].identity == lexdb_sql.ID_BY_DEFAULT {
-                    return Err(lexdb_base.errDetail("42601", &("column \"" + a.name + "\" of relation \"" + rel + "\" is an identity column"), "",
-                                                    "Use ALTER TABLE ... ALTER COLUMN ... DROP IDENTITY instead."))
-                }
-                t.cols[i].def = None
-                t.cols[i].seq = ""
-                t.cols[i].identity = lexdb_sql.ID_NONE
-            } else if a.kind == lexdb_sql.A_DROP_NOT_NULL {
-                for k in t.pk {
-                    if k == i { return Err(e("42P16", &("column \"" + a.name + "\" is in a primary key"))) }
-                }
-                if t.cols[i].identity == lexdb_sql.ID_ALWAYS || t.cols[i].identity == lexdb_sql.ID_BY_DEFAULT {
-                    return Err(e("42601", &("column \"" + a.name + "\" of relation \"" + rel + "\" is an identity column")))
-                }
-                lexdb_nnalter.dropNotNull(mut &t, i)
-            } else if a.kind == lexdb_sql.A_DROP_EXPR || a.kind == lexdb_sql.A_SET_EXPR {
-                // PostgreSQL's: a stored generated column made ordinary (its values stay), or given a new expression (its rows recomputed)
-                if t.cols[i].genKind == lexdb_sql.GEN_NONE {
-                    if a.kind == lexdb_sql.A_DROP_EXPR && a.ifFlag {
-                        notice(st, txn, &"00000", &("column \"" + a.name + "\" of relation \"" + rel + "\" is not a generated column, skipping"), &"")
-                        continue
-                    }
-                    return Err(e("55000", &("column \"" + a.name + "\" of relation \"" + rel + "\" is not a generated column")))
-                }
-                if a.kind == lexdb_sql.A_DROP_EXPR {
-                    if lexdb_sql.isVirtual(&t.cols[i]) {
-                        return Err(lexdb_base.errDetail("0A000", "ALTER TABLE / DROP EXPRESSION is not supported for virtual generated columns",
-                                                        &("Column \"" + a.name + "\" of relation \"" + rel + "\" is a virtual generated column."), ""))
-                    }
-                    t.cols[i].genKind = lexdb_sql.GEN_NONE
-                    t.cols[i].gen = None
-                } else {
-                    match a.col.gen {
-                        Some(gx) { t.cols[i].gen = Some(lexdb_sql.cloneExpr(&gx)) }
-                        None {}
-                    }
-                    try genSetup(mut &t, i, s.mdialect)
-                    // (a virtual column's new expression is read from now on: no row is recomputed)
-                    if t.cols[i].genKind != lexdb_sql.GEN_VIRTUAL { append(mut &fills, a.name.clone()) }
-                }
-            } else if a.kind == lexdb_sql.A_ADD_IDENTITY {
-                try addIdentity(st, txn, mut &t, i, a)
-            } else if a.kind == lexdb_sql.A_SET_IDENTITY {
-                try setIdentity(st, txn, mut &t, i, a)
-            } else if a.kind == lexdb_sql.A_DROP_IDENTITY {
-                if !isIdentity(&t.cols[i]) {
-                    if !a.ifFlag { return Err(notIdentity(&t, &a.name)) }
-                    notice(st, txn, &"00000", &("column \"" + a.name + "\" of relation \"" + rel + "\" is not an identity column, skipping"), &"")
-                    continue
-                }
-                match try lexdb_catalog.catGet(st, txn, &(lexdb_catalog.seqRow(&t.cols[i].seq))) {
-                    Some(v) { try dropSeqRows(st, txn, &lexdb_catalog.decSeq(&v)) }
-                    None {}
-                }
-                t.cols[i].seq = ""
-                t.cols[i].identity = lexdb_sql.ID_NONE
+                try alterRenameCol(st, txn, mut &t, i, a, mut &pk, mut &fills, s.mdialect)
+            } else {
+                try alterColOp(st, txn, mut &t, i, a, mut &fills, s.mdialect)
             }
         }
     }
     var changes: []Retype = []
     var fromInt4: []int = []
-    var retyped = false
-    for j in types {
-        let a = &s.alters[j]
-        let i = lexdb_bind.colIndex(&t.cols, &a.name)
-        if i < 0 { return Err(e("42703", &("column \"" + a.name + "\" of relation \"" + lexdb_sql.baseName(&t.name) + "\" does not exist"))) }
-        for ch in changes {
-            if ch.col == i { return Err(e("42601", &("multiple changes of the type of column \"" + a.name + "\""))) }
-        }
-        if len(t.cols[i].seq) > 0 && a.col.typ.kind != lexdb_sql.K_INT {
-            return Err(e("0A000", &("lexdb: column \"" + a.name + "\" takes its default from a sequence, so its type stays an integer")))
-        }
-        // a generated column's type may change (PostgreSQL, Oracle; its USING is refused), SQL Server's may not; a column a
-        // generated column reads may not (the generated column's expression would read another type)
-        if t.cols[i].genKind != lexdb_sql.GEN_NONE {
-            if s.mdialect == lexdb_sql.MD_TSQL { return Err(lexdb_gen.computedErr(s.mdialect, &a.name)) }
-            if a.using.isSome() { return Err(lexdb_base.errDetail("42611", "cannot specify USING when altering type of generated column", &("Column \"" + a.name + "\" is a generated column."), "")) }
-        }
-        for g in lexdb_gen.readers(&t.cols, &a.name) {
-            let how = if s.mdialect == lexdb_sql.MD_ORA && lexdb_gen.sameFamily(&t.cols[i].typ, &a.col.typ) { "resize" } else { "alter" }
-            return Err(lexdb_gen.usedErr(s.mdialect, how, &t.cols[g].name, &a.name, &lexdb_sql.baseName(&t.name)))
-        }
-        if s.mdialect != lexdb_sql.MD_TSQL && (try fkUses(st, txn, &t, &a.name)) {
-            return Err(e("0A000", &("lexdb: column \"" + a.name + "\" is in a foreign key, so its type cannot be changed (drop the constraint first)")))
-        }
-        if s.mdialect == lexdb_sql.MD_ORA { try lexdb_assert.colChange(st, txn, mut &t, &a.name, s.mdialect, false, false) }     // (Oracle's ORA-08702, O23)
-        if s.mdialect == lexdb_sql.MD_ORA { try oracleModify(st, txn, &t, i, &a.col.typ) }
-        if s.mdialect == lexdb_sql.MD_PG && a.using.isNone() && !autoCast(&t.cols[i].typ, &a.col.typ) {
-            return Err(e("42804", &("column \"" + a.name + "\" cannot be cast automatically to type " + lexdb_sql.typeText(&a.col.typ) +
-                         " (USING " + a.name + "::" + lexdb_sql.typeText(&a.col.typ) + " would)")))
-        }
-        // PostgreSQL's view over a retyped column stops it (SQL Server's and Oracle's views are not stopped)
-        if s.mdialect == lexdb_sql.MD_PG {
-            let used = try viewUsing(st, txn, &t.name, &a.name)
-            if len(used) > 0 {
-                return Err(lexdb_base.errDetail("0A000", "cannot alter type of a column used by a view or rule",
-                                                &("view " + lexdb_sql.baseName(&used) + " depends on column \"" + a.name + "\" of table " + lexdb_sql.baseName(&t.name)), ""))
-            }
-        }
-        if a.using.isSome() || !widens(&t.cols[i].typ, &a.col.typ) { retyped = true }
-        var u = match a.using { Some(x) { Some(lexdb_sql.cloneExpr(&x)) } None { None } }
-        // SQL Server's bit converts to a number
-        if s.mdialect == lexdb_sql.MD_TSQL && u.isNone() && t.cols[i].typ.kind == lexdb_sql.K_BOOL && a.col.typ.kind == lexdb_sql.K_INT {
-            u = Some(Expr.Cast(Expr.Col(a.name.clone(), -1), a.col.typ))
-            retyped = true
-        }
-        // (and a decimal or float to an integer drops the fraction: SQL Server does not round)
-        if s.mdialect == lexdb_sql.MD_TSQL && u.isNone() && (t.cols[i].typ.kind == lexdb_sql.K_NUM || t.cols[i].typ.kind == lexdb_sql.K_FLOAT) && a.col.typ.kind == lexdb_sql.K_INT {
-            u = Some(Expr.Cast(Expr.Call("trunc", [Expr.Col(a.name.clone(), -1)], false), a.col.typ))
-            retyped = true
-        }
-        if t.cols[i].typ.oid == lexdb_sql.OID_INT4 { append(mut &fromInt4, i) }
-        append(mut &changes, Retype{col: i, typ: a.col.typ, using: u})
-    }
-    // the key: none left, the hidden one (9.88); one like the old, nothing
-    // to rewrite
-    var rw = noRewrite()
-    if pk.changed {
-        if len(t.pk) == 0 {
-            var rc = lexdb_sql.colDef(lexdb_catalog.ROWID, lexdb_sql.TypeName{kind: lexdb_sql.K_INT, oid: lexdb_sql.OID_INT8, prec: 0, scale: 0, len: 0}, true)
-            rc.identity = lexdb_sql.ID_ALWAYS
-            append(mut &t.cols, rc)
-            if len(t.slots) > 0 {
-                append(mut &t.slots, t.width)
-                t.width += 1
-            }
-            t.pk = [len(t.cols) - 1]
-            t.pkName = ""
-            try makeColSeqs(st, txn, mut &t, len(t.cols) - 1, &[])
-            try ownColSeq(st, txn, &t, len(t.cols) - 1)
-            rw.rowid = len(t.cols) - 1
-        }
-        var keyNow: []str = []
-        if lexdb_catalog.hasPk(&t) { for i in t.pk { append(mut &keyNow, t.cols[i].name.clone()) } }
-        var same = len(keyNow) == len(keyWas) && len(keyNow) > 0
-        if same { for k in 0..len(keyNow) { if keyNow[k] != keyWas[k] { same = false } } }
-        if !same {
-            rw.rekey = true
-            rw.sorted = rw.rowid >= 0
-            for n in pk.nn {
-                let c = lexdb_bind.colIndex(&t.cols, &n)
-                if c >= 0 { append(mut &rw.nn, c) }
-            }
-        }
-    }
-    for n in fills {
-        let c = lexdb_bind.colIndex(&t.cols, &n)
-        if c >= 0 { append(mut &rw.fills, c) }
-    }
-    if retyped || rw.rekey || len(rw.fills) > 0 || zipNow {
-        if retyped { lexdb_assert.retyped(txn, &t) }        // (O23)
-        // the new tree's leaves made as its compression says when this commits (its rows are in t's
-        // current layout; a rollback drops the tree)
-        let rr = rewrite(st, txn, mut &t, &changes, &rw, lim, zipNow)
-        let n = match rr {
-            Ok(x) { x }
-            // (Oracle's ADD PRIMARY KEY over rows that repeat the key: ORA-02437)
-            Err(bad) { return Err(if s.mdialect == lexdb_sql.MD_ORA && rw.rekey && bad.state == "23505" { lexdb_conerr.validateErr(&bad, &t, lexdb_sql.C_PRIMARY) } else { retypeErr(bad, s.mdialect, &changes, &fromInt4) }) }
-        }
-        // the hidden key's sequence goes on after the rows numbered
-        if rw.rowid >= 0 {
-            if n > 0 {
-                match try lexdb_catalog.catGet(st, txn, &(lexdb_catalog.seqRow(&t.cols[rw.rowid].seq))) {
-                    Some(v) { try setVal(st, &lexdb_catalog.decSeq(&v), n, true) }
-                    None {}
-                }
-            }
-        }
-    } else {
-        for ch in changes { t.cols[ch.col].typ = ch.typ }
-    }
-    // a default must be one of the new type
-    for ch in changes {
-        match t.cols[ch.col].def {
-            Some(x) {
-                match defaultValue(&x, &t.cols[ch.col], &Option[SeqEnv].None) {
-                    Ok(v) {}
-                    Err(bad) {
-                        if s.mdialect != lexdb_sql.MD_PG || (bad.state != "22P02" && bad.state != "22003" && bad.state != "22007") { return Err(bad) }
-                        return Err(lexdb_base.errDetail("42804", &("default for column \"" + t.cols[ch.col].name + "\" cannot be cast automatically to type " + lexdb_sql.typeText(&ch.typ)), "", &("You will need to rewrite or remove the default expression.")))
-                    }
-                }
-            }
-            None {}
-        }
-        // an identity column's sequence takes its new type, its bounds the
-        // type's where they were the old's (PostgreSQL's AS; a serial's
-        // sequence keeps its own), 9.117
-        if isIdentity(&t.cols[ch.col]) && ch.typ.kind == lexdb_sql.K_INT {
-            match try lexdb_catalog.catGet(st, txn, &(lexdb_catalog.seqRow(&t.cols[ch.col].seq))) {
-                Some(v) {
-                    var d = lexdb_catalog.decSeq(&v)
-                    if d.typ != ch.typ.oid {
-                        if d.max == typMax(d.typ) { d.max = typMax(ch.typ.oid) }
-                        if d.min == typMin(d.typ) { d.min = typMin(ch.typ.oid) }
-                        if d.max > typMax(ch.typ.oid) || d.min < typMin(ch.typ.oid) {
-                            return Err(e("22023", &("MAXVALUE (" + d.max.toStr() + ") is out of range for sequence data type " + lexdb_sql.typeText(&ch.typ))))
-                        }
-                        d.typ = ch.typ.oid
-                        try lexdb_catalog.catPut(txn, &(lexdb_catalog.seqRow(&d.key)), &(lexdb_catalog.encSeq(&d)))
-                    }
-                }
-                None {}
-            }
-        }
-    }
+    let retyped = try alterPlanRetypes(st, txn, mut &t, s, &types, mut &changes, mut &fromInt4)
+    try alterApplyRetype(st, txn, mut &t, s.mdialect, &changes, &fromInt4, retyped, &keyWas, &pk, &fills, zipNow, lim)
     pruneInvalid(mut &t)
     try lexdb_catalog.catPut(txn, &t.name, &(lexdb_catalog.encTable(&t)))
     try bumpFor(st, txn, &t.name)
@@ -23373,118 +23414,10 @@ fn outCollDefault(sel: &Sel, i: int, ns: &lexdb_bind.Names): bool {
     return lexdb_bind.exprColl(&sel.exprs[i], &sel.q.cols, ns).level == lexdb_bind.CL_DEFAULT
 }
 
-// The functions that read the bound catalog: None if name is none of them.
-fn callCat(name: &str, vs: &[]Val, se: &SeqEnv): Result[Option[Val], DbErr] {
-    let n = len(vs)
-    if name == "#object_id" {
-        // T-SQL's OBJECT_ID(name): a relation's id, NULL if there is none
-        // ([brackets], dbo., a database's name and #temporary names read)
-        if n < 1 || lexdb_ops.isNull(&vs[0]) { return Ok(Some(Val.Null)) }
-        let full = strings.replaceAll(&(strings.replaceAll(&(lexdb_sql.text(&vs[0])), "[", "")), "]", "")
-        let parts = strings.split(&full, ".")
-        let nm = parts[len(parts) - 1].toStr()
-        let sc = if len(parts) >= 2 { strings.toLowerAscii(&parts[len(parts) - 2]) } else { "" }
-        var look = "\"" + strings.replaceAll(&(strings.toLowerAscii(&nm)), "\"", "\"\"") + "\""
-        if isTempName(&strings.toLowerAscii(&nm)) { look = "\"" + lexdb_catalog.tmpName(se.sess) + "\"." + look }
-        else if sc != "" && sc != "dbo" { look = "\"" + sc + "\"." + look }
-        let o = relOidOf(se, &look)
-        var found = if o == 0 { Val.Null } else { Val.Int(o) }
-        if o == 0 && !isTempName(&strings.toLowerAscii(&nm)) {
-            // a sys view's, a constraint's, a default's (design/lexdb-tds.md, section 13)
-            match try sysCall(name, vs, se) {
-                Some(v) { found = v }
-                None {}
-            }
-        }
-        // OBJECT_ID(name, type): only an object of that type (U, V, P, PK, ...)
-        if n >= 2 && !lexdb_ops.isNull(&vs[1]) {
-            match found {
-                Val.Int(id) {
-                    let l = sysObjLine(se, id)
-                    let have = if len(l) > 0 { strings.trim(&l[3]) } else { "V" }
-                    if have != strings.trim(&strings.toUpperAscii(&lexdb_sql.text(&vs[1]))) { found = Val.Null }
-                }
-                else {}
-            }
-        }
-        return Ok(Some(found))
-    }
-    if strings.startsWith(&name, "#") {
-        match try sysCall(name, vs, se) {
-            Some(v) { return Ok(Some(v)) }
-            None {}
-        }
-    }
-    if name == "current_user" { return Ok(Some(Val.Text(catUser(se)))) }
-    if name == "current_database" || name == "current_catalog" {
-        return Ok(Some(Val.Text(se.st.memo.get(&dbNameKey(se.sess)).unwrapOr(lexdb_catalog.DEFAULT_DB.toStr()))))
-    }
-    // Oracle's SYS_CONTEXT('USERENV', 'CON_NAME' | 'CON_ID'): the default database is FREEPDB1, 3; another its name, its id - 2
-    if name == "#con_name" || name == "#con_id" {
-        match se.st.memo.get(&dbNameKey(se.sess)) {
-            Some(dn) {
-                if name == "#con_name" { return Ok(Some(Val.Text(strings.toUpperAscii(&dn)))) }
-                var t = lexdb_store.begin()
-                let d = lexdb_catalog.findDbIn(&se.st, mut &t, &(strings.toLowerAscii(&dn)))
-                se.st.abort(t)
-                return match try d {
-                    Some(x) { Ok(Some(Val.Text((x.id - 2).toStr()))) }
-                    None { Ok(Some(Val.Text("3"))) }
-                }
-            }
-            None { return Ok(Some(Val.Text(if name == "#con_name" { "FREEPDB1" } else { "3" }))) }
-        }
-    }
-    // the Oracle door's SYS_CONTEXT('USERENV', 'NETWORK_PROTOCOL'): tcps on a TLS connection
-    if name == "#netproto" { return Ok(Some(Val.Text(if se.st.memo.get(&netKey(se.sess)).isSome() { "tcps" } else { "tcp" }))) }
-    // PostgreSQL's SYSTEM_USER: "method:identity" of an authenticated login, NULL of a trusted one
-    if name == "system_user" {
-        match se.st.memo.get(&sysUserKey(se.sess)) {
-            Some(u) { return Ok(Some(Val.Text(u))) }
-            None { return Ok(Some(Val.Null)) }
-        }
-    }
-    if name == "session_user" {
-        for l in catLines(se, &"U") { return Ok(Some(Val.Text(l[0].clone()))) }
-        return Ok(Some(Val.Text(catUser(se))))
-    }
-    if name == "current_schema" && n == 0 {
-        for l in catLines(se, &"p") { return Ok(Some(Val.Text(l[0].clone()))) }
-        return Ok(Some(Val.Text("public")))
-    }
-    // current_schemas(include_implicit): the search path, pg_catalog first if asked (pgjdbc's TypeInfoCache reads it)
-    if name == "current_schemas" && n == 1 {
-        if lexdb_ops.isNull(&vs[0]) { return Ok(Some(Val.Null)) }
-        var names: []Val = []
-        if lexdb_sql.text(&vs[0]) == "t" { append(mut &names, Val.Text("pg_catalog")) }
-        for l in catLines(se, &"p") { if l[0] != "pg_catalog" { append(mut &names, Val.Text(l[0].clone())) } }
-        if len(names) == 0 || (len(names) == 1 && lexdb_sql.text(&vs[0]) == "t") { append(mut &names, Val.Text("public")) }
-        return Ok(Some(Val.Text(lexdb_ops.arrayText(&names))))
-    }
-    if name == "pg_get_userbyid" && n == 1 {
-        if lexdb_ops.isNull(&vs[0]) { return Ok(Some(Val.Null)) }
-        let o = lexdb_ops.oidArg(&vs[0]).unwrapOr(0).toStr()
-        for l in catLines(se, &"R") { if l[0] == o { return Ok(Some(Val.Text(l[1].clone()))) } }
-        for l in catLines(se, &"U") { return Ok(Some(Val.Text(l[0].clone()))) }
-        return Ok(Some(Val.Text(catUser(se))))
-    }
-    if name == "has_database_privilege" { return Ok(Some(Val.Bool(true))) }
-    if name == "has_table_privilege" || name == "has_schema_privilege" || name == "has_sequence_privilege" || name == "has_any_column_privilege" || name == "has_function_privilege" {
-        for v in vs { if lexdb_ops.isNull(&v) { return Ok(Some(Val.Null)) } }
-        return Ok(Some(try hasPrivFn(se, name, vs)))
-    }
-    if name == "pg_relation_is_publishable" { return Ok(Some(Val.Bool(false))) }
-    if name == "format_type" && n == 2 {
-        // an enum type's name (9.90); the built-in types' as before
-        if lexdb_ops.isNull(&vs[0]) { return Ok(Some(Val.Null)) }
-        let fo = lexdb_ops.oidArg(&vs[0]).unwrapOr(0)
-        for l in catLines(se, &"e") { if l[0] == fo.toStr() { return Ok(Some(Val.Text(l[1].clone()))) } }
-        let m = if lexdb_ops.isNull(&vs[1]) { -1 } else { lexdb_ops.oidArg(&vs[1]).unwrapOr(-1) }
-        return Ok(Some(Val.Text(lexdb_pgcat.formatType(fo, m))))
-    }
-    if (name == "pg_relation_size" || name == "pg_total_relation_size" || name == "pg_table_size" || name == "pg_indexes_size") && n >= 1 {
-        if lexdb_ops.isNull(&vs[0]) { return Ok(Some(Val.Null)) }
-        if name == "pg_relation_size" && n == 2 && lexdb_sql.text(&vs[1]) != "main" { return Ok(Some(Val.Int(0))) }
+fn catRelOrDbSize(name: &str, vs: &[]Val, se: &SeqEnv): Result[Option[Val], DbErr] {
+    if lexdb_ops.isNull(&vs[0]) { return Ok(Some(Val.Null)) }
+    if name != "pg_database_size" {
+        if name == "pg_relation_size" && len(vs) == 2 && lexdb_sql.text(&vs[1]) != "main" { return Ok(Some(Val.Int(0))) }
         // a name as text is read as a regclass, as PostgreSQL types the argument
         var oid = lexdb_ops.oidArg(&vs[0]).unwrapOr(0)
         match vs[0] {
@@ -23496,48 +23429,48 @@ fn callCat(name: &str, vs: &[]Val, se: &SeqEnv): Result[Option[Val], DbErr] {
         }
         return Ok(Some(try relSize(se, name, oid)))
     }
-    if name == "pg_database_size" && n == 1 {
-        if lexdb_ops.isNull(&vs[0]) { return Ok(Some(Val.Null)) }
-        // the database by name or oid (16384 + its id - 5, design/lexdb-multidb.md 2.4)
-        var t = lexdb_store.begin()
-        let all = try lexdb_catalog.databasesIn(&se.st, mut &t, false)
-        var found: Option[lexdb_catalog.DbInfo] = None
-        for d in all {
-            let hit = match vs[0] {
-                Val.Text(x) { x == d.name || x == d.spell || (x == "postgres" && d.cat == lexdb_catalog.CATALOG) }
-                else { lexdb_ops.oidArg(&vs[0]) == Some(16384 + d.id - lexdb_catalog.DEFAULT_DB_ID) }
-            }
-            if hit { found = Some(d.clone()) }
+    // the database by name or oid (16384 + its id - 5, design/lexdb-multidb.md 2.4)
+    var t = lexdb_store.begin()
+    let all = try lexdb_catalog.databasesIn(&se.st, mut &t, false)
+    var found: Option[lexdb_catalog.DbInfo] = None
+    for d in all {
+        let hit = match vs[0] {
+            Val.Text(x) { x == d.name || x == d.spell || (x == "postgres" && d.cat == lexdb_catalog.CATALOG) }
+            else { lexdb_ops.oidArg(&vs[0]) == Some(16384 + d.id - lexdb_catalog.DEFAULT_DB_ID) }
         }
-        if found.isNone() {
-            se.st.abort(t)
-            return Err(e("3D000", &("database \"" + lexdb_sql.text(&vs[0]) + "\" does not exist")))
-        }
-        let d = found.unwrap()
-        // its trees' pages, as the size functions count them (the data file may hold freed pages, and rows still only in the
-        // log): another database's are those its catalog names; the default one's every tree no other database's names
-        var mine: []int = []
-        if d.cat != lexdb_catalog.CATALOG {
-            mine = try dbTrees(&se.st, mut &t, &d, false)
-            append(mut &mine, d.cat)
-        } else {
-            var others: []int = []
-            for o in all {
-                if o.cat == lexdb_catalog.CATALOG { continue }
-                for x in try dbTrees(&se.st, mut &t, &o, false) { append(mut &others, x) }
-                append(mut &others, o.cat)
-            }
-            for tr in se.st.trees() {
-                var theirs = false
-                for x in others { if x == tr { theirs = true } }
-                if !theirs { append(mut &mine, tr) }
-            }
-        }
-        se.st.abort(t)
-        var pages = 0
-        for tr in mine { if tr < lexdb_store.OVF { pages += try se.st.treePages(tr) } }
-        return Ok(Some(Val.Int(pages * lexdb_rows.PAGE)))
+        if hit { found = Some(d.clone()) }
     }
+    if found.isNone() {
+        se.st.abort(t)
+        return Err(e("3D000", &("database \"" + lexdb_sql.text(&vs[0]) + "\" does not exist")))
+    }
+    let d = found.unwrap()
+    // its trees' pages: another database's are those its catalog names; the default one's every tree no other database's names
+    var mine: []int = []
+    if d.cat != lexdb_catalog.CATALOG {
+        mine = try dbTrees(&se.st, mut &t, &d, false)
+        append(mut &mine, d.cat)
+    } else {
+        var others: []int = []
+        for o in all {
+            if o.cat == lexdb_catalog.CATALOG { continue }
+            for x in try dbTrees(&se.st, mut &t, &o, false) { append(mut &others, x) }
+            append(mut &others, o.cat)
+        }
+        for tr in se.st.trees() {
+            var theirs = false
+            for x in others { if x == tr { theirs = true } }
+            if !theirs { append(mut &mine, tr) }
+        }
+    }
+    se.st.abort(t)
+    var pages = 0
+    for tr in mine { if tr < lexdb_store.OVF { pages += try se.st.treePages(tr) } }
+    return Ok(Some(Val.Int(pages * lexdb_rows.PAGE)))
+}
+
+fn catPgGet(name: &str, vs: &[]Val, se: &SeqEnv): Result[Option[Val], DbErr] {
+    let n = len(vs)
     if n >= 1 && lexdb_ops.isNull(&vs[0]) { return Ok(Some(Val.Null)) }
     if name == "pg_table_is_visible" && n == 1 {
         match relShown(se, lexdb_ops.oidArg(&vs[0]).unwrapOr(0)) {
@@ -23595,32 +23528,137 @@ fn callCat(name: &str, vs: &[]Val, se: &SeqEnv): Result[Option[Val], DbErr] {
         return Ok(Some(Val.Null))
     }
     if (name == "pg_get_functiondef" || name == "pg_get_function_arguments" || name == "pg_get_function_identity_arguments" || name == "pg_get_function_result") && n == 1 {
-        if lexdb_ops.isNull(&vs[0]) { return Ok(Some(Val.Null)) }
         let o = lexdb_ops.oidArg(&vs[0]).unwrapOr(0).toStr()
         for l in catLines(se, &"g") {
             if l[0] != o { continue }
             let k = if name == "pg_get_functiondef" { 1 } else if name == "pg_get_function_arguments" { 2 } else if name == "pg_get_function_identity_arguments" { 3 } else { 4 }
-            // (a procedure has no result: NULL; a function's definition, as PostgreSQL's, ends the line)
             if name == "pg_get_function_result" && l[5] == "p" { return Ok(Some(Val.Null)) }
             return Ok(Some(Val.Text(strings.replaceAll(&(strings.replaceAll(&l[k], "\x1e", "\n")), "\x1d", "\t"))))
         }
         return Ok(Some(Val.Null))
     }
     if name == "pg_get_triggerdef" && (n == 1 || n == 2) {
-        if lexdb_ops.isNull(&vs[0]) { return Ok(Some(Val.Null)) }
         let o = lexdb_ops.oidArg(&vs[0]).unwrapOr(0).toStr()
         for l in catLines(se, &"t") {
-            if l[0] == o {
-                return Ok(Some(Val.Text(strings.replaceAll(&(strings.replaceAll(&l[1], "\x1e", "\n")), "\x1d", "\t"))))
-            }
+            if l[0] == o { return Ok(Some(Val.Text(strings.replaceAll(&(strings.replaceAll(&l[1], "\x1e", "\n")), "\x1d", "\t")))) }
         }
         return Ok(Some(Val.Null))
     }
     if name == "pg_partition_ancestors" && n == 1 {
-        let o = lexdb_ops.oidArg(&vs[0]).unwrapOr(0)
-        return Ok(Some(lexdb_lib.srfMark(&[Val.Int(o)])))
+        return Ok(Some(lexdb_lib.srfMark(&[Val.Int(lexdb_ops.oidArg(&vs[0]).unwrapOr(0))])))
     }
     return Ok(None)
+}
+
+// The functions that read the bound catalog: None if name is none of them.
+fn callCat(name: &str, vs: &[]Val, se: &SeqEnv): Result[Option[Val], DbErr] {
+    let n = len(vs)
+    if name == "#object_id" {
+        // T-SQL's OBJECT_ID(name): a relation's id, NULL if there is none ([brackets], dbo., db name, #temp)
+        if sysAnyNull(vs, 1) { return Ok(Some(Val.Null)) }
+        let full = strings.replaceAll(&(strings.replaceAll(&(lexdb_sql.text(&vs[0])), "[", "")), "]", "")
+        let parts = strings.split(&full, ".")
+        let nm = parts[len(parts) - 1].toStr()
+        let sc = if len(parts) >= 2 { strings.toLowerAscii(&parts[len(parts) - 2]) } else { "" }
+        var look = "\"" + strings.replaceAll(&(strings.toLowerAscii(&nm)), "\"", "\"\"") + "\""
+        if isTempName(&strings.toLowerAscii(&nm)) { look = "\"" + lexdb_catalog.tmpName(se.sess) + "\"." + look }
+        else if sc != "" && sc != "dbo" { look = "\"" + sc + "\"." + look }
+        let o = relOidOf(se, &look)
+        var found = if o == 0 { Val.Null } else { Val.Int(o) }
+        if o == 0 && !isTempName(&strings.toLowerAscii(&nm)) {
+            match try sysCall(name, vs, se) {
+                Some(v) { found = v }
+                None {}
+            }
+        }
+        // OBJECT_ID(name, type): only an object of that type (U, V, P, PK, ...)
+        if n >= 2 && !lexdb_ops.isNull(&vs[1]) {
+            match found {
+                Val.Int(id) {
+                    let l = sysObjLine(se, id)
+                    let have = if len(l) > 0 { strings.trim(&l[3]) } else { "V" }
+                    if have != strings.trim(&strings.toUpperAscii(&lexdb_sql.text(&vs[1]))) { found = Val.Null }
+                }
+                else {}
+            }
+        }
+        return Ok(Some(found))
+    }
+    if strings.startsWith(&name, "#") {
+        match try sysCall(name, vs, se) {
+            Some(v) { return Ok(Some(v)) }
+            None {}
+        }
+    }
+    if name == "current_user" { return Ok(Some(Val.Text(catUser(se)))) }
+    if name == "current_database" || name == "current_catalog" {
+        return Ok(Some(Val.Text(se.st.memo.get(&dbNameKey(se.sess)).unwrapOr(lexdb_catalog.DEFAULT_DB.toStr()))))
+    }
+    // Oracle's SYS_CONTEXT('USERENV', 'CON_NAME' | 'CON_ID'): the default database is FREEPDB1, 3; another its name, its id - 2
+    if name == "#con_name" || name == "#con_id" {
+        match se.st.memo.get(&dbNameKey(se.sess)) {
+            Some(dn) {
+                if name == "#con_name" { return Ok(Some(Val.Text(strings.toUpperAscii(&dn)))) }
+                var t = lexdb_store.begin()
+                let d = lexdb_catalog.findDbIn(&se.st, mut &t, &(strings.toLowerAscii(&dn)))
+                se.st.abort(t)
+                return match try d {
+                    Some(x) { Ok(Some(Val.Text((x.id - 2).toStr()))) }
+                    None { Ok(Some(Val.Text("3"))) }
+                }
+            }
+            None { return Ok(Some(Val.Text(if name == "#con_name" { "FREEPDB1" } else { "3" }))) }
+        }
+    }
+    if name == "#netproto" { return Ok(Some(Val.Text(if se.st.memo.get(&netKey(se.sess)).isSome() { "tcps" } else { "tcp" }))) }
+    if name == "system_user" {
+        match se.st.memo.get(&sysUserKey(se.sess)) {
+            Some(u) { return Ok(Some(Val.Text(u))) }
+            None { return Ok(Some(Val.Null)) }
+        }
+    }
+    if name == "session_user" {
+        for l in catLines(se, &"U") { return Ok(Some(Val.Text(l[0].clone()))) }
+        return Ok(Some(Val.Text(catUser(se))))
+    }
+    if name == "current_schema" && n == 0 {
+        for l in catLines(se, &"p") { return Ok(Some(Val.Text(l[0].clone()))) }
+        return Ok(Some(Val.Text("public")))
+    }
+    // current_schemas(include_implicit): the search path, pg_catalog first if asked (pgjdbc's TypeInfoCache reads it)
+    if name == "current_schemas" && n == 1 {
+        if lexdb_ops.isNull(&vs[0]) { return Ok(Some(Val.Null)) }
+        var names: []Val = []
+        if lexdb_sql.text(&vs[0]) == "t" { append(mut &names, Val.Text("pg_catalog")) }
+        for l in catLines(se, &"p") { if l[0] != "pg_catalog" { append(mut &names, Val.Text(l[0].clone())) } }
+        if len(names) == 0 || (len(names) == 1 && lexdb_sql.text(&vs[0]) == "t") { append(mut &names, Val.Text("public")) }
+        return Ok(Some(Val.Text(lexdb_ops.arrayText(&names))))
+    }
+    if name == "pg_get_userbyid" && n == 1 {
+        if lexdb_ops.isNull(&vs[0]) { return Ok(Some(Val.Null)) }
+        let o = lexdb_ops.oidArg(&vs[0]).unwrapOr(0).toStr()
+        for l in catLines(se, &"R") { if l[0] == o { return Ok(Some(Val.Text(l[1].clone()))) } }
+        for l in catLines(se, &"U") { return Ok(Some(Val.Text(l[0].clone()))) }
+        return Ok(Some(Val.Text(catUser(se))))
+    }
+    if name == "has_database_privilege" { return Ok(Some(Val.Bool(true))) }
+    if name == "has_table_privilege" || name == "has_schema_privilege" || name == "has_sequence_privilege" || name == "has_any_column_privilege" || name == "has_function_privilege" {
+        for v in vs { if lexdb_ops.isNull(&v) { return Ok(Some(Val.Null)) } }
+        return Ok(Some(try hasPrivFn(se, name, vs)))
+    }
+    if name == "pg_relation_is_publishable" { return Ok(Some(Val.Bool(false))) }
+    if name == "format_type" && n == 2 {
+        if lexdb_ops.isNull(&vs[0]) { return Ok(Some(Val.Null)) }
+        let fo = lexdb_ops.oidArg(&vs[0]).unwrapOr(0)
+        for l in catLines(se, &"e") { if l[0] == fo.toStr() { return Ok(Some(Val.Text(l[1].clone()))) } }
+        let m = if lexdb_ops.isNull(&vs[1]) { -1 } else { lexdb_ops.oidArg(&vs[1]).unwrapOr(-1) }
+        return Ok(Some(Val.Text(lexdb_pgcat.formatType(fo, m))))
+    }
+    if ((name == "pg_relation_size" || name == "pg_total_relation_size" || name == "pg_table_size" || name == "pg_indexes_size") && n >= 1) ||
+       (name == "pg_database_size" && n == 1) {
+        return catRelOrDbSize(name, vs, se)
+    }
+    return catPgGet(name, vs, se)
 }
 
 // ---- the catalog relations' rows
@@ -23949,50 +23987,216 @@ fn dbIdOf(se: &SeqEnv, n: &str): int {
     return 0
 }
 
+fn sysAnyNull(vs: &[]Val, need: int): bool {
+    if len(vs) < need { return true }
+    for i in 0..need { if lexdb_ops.isNull(&vs[i]) { return true } }
+    return false
+}
+
+fn sysObjectProp(vs: &[]Val, se: &SeqEnv): Result[Option[Val], DbErr] {
+    if sysAnyNull(vs, 2) { return Ok(Some(Val.Null)) }
+    let id = sysInt(&vs[0]).unwrapOr(0)
+    let p = strings.toLowerAscii(&lexdb_sql.text(&vs[1]))
+    var typ = ""
+    var shipped = false
+    if len(lexdb_syscat.viewOf(id)) > 0 {
+        typ = "V"
+        shipped = true
+    } else {
+        let l = sysObjLine(se, id)
+        if len(l) == 0 { return Ok(Some(Val.Null)) }
+        typ = l[3].clone()
+    }
+    let isMod = typ == "V" || typ == "TR" || typ == "P" || typ == "FN"
+    let flag = fn(b: bool): Option[Val] { return Some(Val.Int(if b { 1 } else { 0 })) }
+    match p.toStr() {
+        "basetype" { return Ok(Some(Val.Text(typ))) }
+        "ismsshipped", "issystemtable" { return Ok(flag(shipped && p == "ismsshipped")) }
+        "istable", "isusertable" { return Ok(flag(typ == "U")) }
+        "isview" { return Ok(flag(typ == "V")) }
+        "isprimarykey" { return Ok(flag(typ == "PK")) }
+        "isforeignkey" { return Ok(flag(typ == "F")) }
+        "ischeckcnst" { return Ok(flag(typ == "C")) }
+        "isdefaultcnst" { return Ok(flag(typ == "D")) }
+        "isuniquecnst" { return Ok(flag(typ == "UQ")) }
+        "isconstraint" { return Ok(flag(typ == "PK" || typ == "UQ" || typ == "F" || typ == "C" || typ == "D")) }
+        "isprocedure" { return Ok(flag(typ == "P")) }
+        "isscalarfunction" { return Ok(flag(typ == "FN")) }
+        "istablefunction" { return Ok(flag(typ == "IF" || typ == "TF")) }
+        "isinlinefunction" { return Ok(flag(typ == "IF")) }
+        "istrigger" { return Ok(flag(typ == "TR")) }
+        "isextendedproc",
+        "isencrypted", "isschemabound", "isreplproc", "isqueue", "isrule", "isdefault" { return Ok(flag(false)) }
+        "ownerid", "schemaid" {
+            if p == "ownerid" { return Ok(Some(Val.Int(1))) }
+            let l = sysObjLine(se, id)
+            return Ok(Some(if len(l) > 0 { Val.Int(strings.parseIntOpt(&l[1]).unwrapOr(1)) } else { Val.Int(4) }))
+        }
+        "execisansinullson", "execisquotedidenton", "isansinullson", "isquotedidenton" { return Ok(if isMod || typ == "U" { flag(true) } else { Some(Val.Null) }) }
+        "tablehasprimarykey", "tablehasindex", "tablehasclustindex", "tablehasnonclustindex", "tablehasuniquecnst" {
+            if typ != "U" { return Ok(Some(Val.Null)) }
+            var has = false
+            // (an index line: object, name, id, clustered, unique, primary key, unique constraint)
+            for l in catLines(se, &"I") {
+                if l[0] == id.toStr() && len(l) >= 7 && (p == "tablehasindex" || (p == "tablehasclustindex" && l[3] == "1") || (p == "tablehasnonclustindex" && l[3] != "1") || (p == "tablehasprimarykey" && l[5] == "1") ||
+                                                          (p == "tablehasuniquecnst" && l[6] == "1")) { has = true }
+            }
+            return Ok(flag(has))
+        }
+        else { return Ok(Some(Val.Null)) }
+    }
+}
+
+fn sysColIndexProp(name: &str, vs: &[]Val, se: &SeqEnv): Result[Option[Val], DbErr] {
+    if name == "#col_name" {
+        if sysAnyNull(vs, 2) { return Ok(Some(Val.Null)) }
+        let id = sysInt(&vs[0]).unwrapOr(0).toStr()
+        let cid = sysInt(&vs[1]).unwrapOr(0).toStr()
+        for l in catLines(se, &"K") {
+            if l[0] == id && l[2] == cid { return Ok(Some(Val.Text(l[1].clone()))) }
+        }
+        return Ok(Some(Val.Null))
+    }
+    if sysAnyNull(vs, 3) { return Ok(Some(Val.Null)) }
+    let id = sysInt(&vs[0]).unwrapOr(0).toStr()
+    let obj = strings.toLowerAscii(&lexdb_sql.text(&vs[1]))
+    let p = strings.toLowerAscii(&lexdb_sql.text(&vs[2]))
+    var row: []str = []
+    let kind = if name == "#columnproperty" { "K" } else { "I" }
+    for l in catLines(se, kind) { if l[0] == id && strings.toLowerAscii(&l[1]) == obj { row = collections.copyOf(&l) } }
+    if len(row) == 0 { return Ok(Some(Val.Null)) }
+    if name == "#columnproperty" {
+        match p.toStr() {
+            "columnid" { return Ok(Some(Val.Int(strings.parseIntOpt(&row[2]).unwrapOr(0)))) }
+            "allowsnull" { return Ok(Some(Val.Int(if row[3] == "1" { 1 } else { 0 }))) }
+            "isidentity" { return Ok(Some(Val.Int(if row[4] == "1" { 1 } else { 0 }))) }
+            "iscomputed" { return Ok(Some(Val.Int(if len(row) > 5 && row[5] == "1" { 1 } else { 0 }))) }
+            "\x00collength" { return Ok(Some(if len(row) > 6 { Val.Int(strings.parseIntOpt(&row[6]).unwrapOr(0)) } else { Val.Null })) }
+            "isfulltextindexed", "statisticalsemantics", "isrowguidcol", "issparse", "iscolumnset", "ishidden",
+            "isidnotforrepl", "isxmlindexable", "isdeterministic_" { return Ok(Some(Val.Int(0))) }
+            else { return Ok(Some(Val.Null)) }
+        }
+    }
+    match p.toStr() {
+        "indexid" { return Ok(Some(Val.Int(strings.parseIntOpt(&row[2]).unwrapOr(0)))) }
+        "isclustered" { return Ok(Some(Val.Int(if row[3] == "1" { 1 } else { 0 }))) }
+        "isunique" { return Ok(Some(Val.Int(if row[4] == "1" { 1 } else { 0 }))) }
+        "indexfillfactor", "ispadindex", "isfulltextkey", "isoptimizedforsequentialkey", "isdisabled", "ishypothetical",
+        "isstatistics", "isautostatistics", "isrowlockdisallowed", "ispagelockdisallowed", "isfulltextindexed",
+        "iscolumnstore" { return Ok(Some(Val.Int(0))) }
+        else { return Ok(Some(Val.Null)) }
+    }
+}
+
+fn sysPermCall(name: &str, vs: &[]Val, se: &SeqEnv): Result[Option[Val], DbErr] {
+    let n = len(vs)
+    match name.toStr() {
+        "#suser_sname" {
+            if n < 1 { return Ok(Some(Val.Text(catUser(se)))) }
+            if lexdb_ops.isNull(&vs[0]) { return Ok(Some(Val.Null)) }
+            let sid: &str = match vs[0] { Val.Bytes(b) { b } else { "" } }
+            var owner = ""
+            for l in catLines(se, &"R") {
+                if lexdb_catalog.sysSid(&l[1]) == sid { return Ok(Some(Val.Text(l[1].clone()))) }
+                if l[2] == "1" && (len(owner) == 0 || l[1] < owner) { owner = l[1].clone() }
+            }
+            if sid == "\x01" { return Ok(Some(Val.Text(if len(owner) > 0 { owner } else { catUser(se) }))) }
+            return Ok(Some(Val.Null))
+        }
+        "#suser_sid" {
+            let who = if sysAnyNull(vs, 1) { catUser(se) } else { lexdb_sql.text(&vs[0]) }
+            for l in catLines(se, &"R") { if l[1] == who { return Ok(Some(Val.Bytes(lexdb_catalog.sysSid(&who)))) } }
+            return Ok(Some(Val.Null))
+        }
+        "#sid_binary" { return Ok(Some(Val.Null)) }
+        "#is_srvrolemember", "#is_member" {
+            if sysAnyNull(vs, 1) { return Ok(Some(Val.Null)) }
+            let r = strings.toLowerAscii(&lexdb_sql.text(&vs[0]))
+            if r == "public" { return Ok(Some(Val.Int(1))) }
+            if name == "#is_srvrolemember" {
+                var fixed = false
+                for x in lexdb_syscat.rows(&"server_principals", &"full") { if strings.toLowerAscii(&x[0]) == r { fixed = true } }
+                if !fixed { return Ok(Some(Val.Null)) }
+            } else if !strings.startsWith(&r, "db_") {
+                return Ok(Some(Val.Int(0)))
+            }
+            return Ok(Some(Val.Int(if sysSuper(se) && r != "db_denydatareader" && r != "db_denydatawriter" { 1 } else { 0 })))
+        }
+        "#has_perms_by_name" {
+            if n >= 3 && !lexdb_ops.isNull(&vs[0]) && strings.toLowerAscii(&lexdb_sql.text(&vs[1])) == "object" {
+                let perm = strings.toLowerAscii(&lexdb_sql.text(&vs[2]))
+                let isExec = perm == "execute" || perm == "exec"
+                if isExec || perm == "select" || perm == "insert" || perm == "update" || perm == "delete" || perm == "references" {
+                    var nm = strings.replaceAll(&(strings.replaceAll(&lexdb_sql.text(&vs[0]), "[", "")), "]", "")
+                    if strings.startsWith(&strings.toLowerAscii(&nm), "dbo.") {
+                        nm = if isExec { nm[4..len(nm)].toStr() } else { "public." + nm[4..len(nm)] }
+                    }
+                    let fnName = if isExec { "#has_routine_privilege" } else { "has_table_privilege" }
+                    let pArg = if isExec { "execute".toStr() } else { perm }
+                    match hasPrivFn(se, fnName, &[Val.Text(nm), Val.Text(pArg)]) {
+                        Ok(v) {
+                            match v {
+                                Val.Bool(b) { return Ok(Some(Val.Int(if b { 1 } else { 0 }))) }
+                                else { return Ok(Some(Val.Null)) }
+                            }
+                        }
+                        Err(_) { return Ok(Some(Val.Null)) }
+                    }
+                }
+            }
+            return Ok(Some(Val.Int(1)))
+        }
+        else { return Ok(None) }
+    }
+}
+
 // SQL Server's catalog functions: OBJECT_NAME, OBJECTPROPERTY,
 // COLUMNPROPERTY, SCHEMA_NAME, ... (lexdb_parse.tsqlCatCall).
 fn sysCall(name: &str, vs: &[]Val, se: &SeqEnv): Result[Option[Val], DbErr] {
     let n = len(vs)
-    let none: Option[Val] = None
     match name.toStr() {
-        "#db_id" {
-            if n < 1 || lexdb_ops.isNull(&vs[0]) { return Ok(Some(Val.Null)) }
-            let id = dbIdOf(se, &lexdb_sql.text(&vs[0]))
-            return Ok(Some(if id == 0 { Val.Null } else { Val.Int(id) }))
-        }
-        "#db_name" {
-            if n < 1 || lexdb_ops.isNull(&vs[0]) { return Ok(Some(Val.Null)) }
-            let id = sysInt(&vs[0]).unwrapOr(0)
-            var nm = lexdb_syscat.dbName(id, &lexdb_syscat.SYS_DB_NAME)
-            if len(nm) == 0 { for l in catLines(se, &"D") { if l[1] == id.toStr() { nm = l[2].clone() } } }
-            return Ok(Some(if len(nm) == 0 { Val.Null } else { Val.Text(nm) }))
-        }
-        "#has_dbaccess" {
-            // lexdb's databases (no CONNECT privilege yet: any role may use them); SQL Server's system ones are listed, not opened
-            if n < 1 || lexdb_ops.isNull(&vs[0]) { return Ok(Some(Val.Null)) }
-            let id = dbIdOf(se, &lexdb_sql.text(&vs[0]))
-            return Ok(Some(if id == 0 { Val.Null } else { Val.Int(if id >= lexdb_syscat.SYS_DB_ID { 1 } else { 0 }) }))
-        }
-        "#serverproperty", "#fulltextserviceproperty" {
-            if n < 1 || lexdb_ops.isNull(&vs[0]) { return Ok(Some(Val.Null)) }
-            let pr = lexdb_syscat.prop(if name == "#serverproperty" { "server" } else { "fulltext" }, &lexdb_sql.text(&vs[0]))
-            if !pr.found || pr.val == "\x00" { return Ok(Some(Val.Null)) }
-            if pr.typ == "int" || pr.typ == "tinyint" || pr.typ == "smallint" || pr.typ == "bigint" { return Ok(Some(Val.Int(strings.parseIntOpt(&pr.val).unwrapOr(0)))) }
-            return Ok(Some(Val.Text(pr.val.clone())))
-        }
-        "#schema_name" {
-            if n < 1 || lexdb_ops.isNull(&vs[0]) { return Ok(Some(Val.Null)) }
-            let nm = sysSchemaNameOf(se, sysInt(&vs[0]).unwrapOr(0))
-            return Ok(Some(if len(nm) == 0 { Val.Null } else { Val.Text(nm) }))
-        }
+        "#objectproperty", "#objectpropertyex" { return sysObjectProp(vs, se) }
+        "#columnproperty", "#col_name", "#indexproperty" { return sysColIndexProp(name, vs, se) }
+        "#suser_sname", "#suser_sid", "#sid_binary", "#is_srvrolemember", "#is_member", "#has_perms_by_name" { return sysPermCall(name, vs, se) }
         "#schema_id" {
             if n < 1 { return Ok(Some(Val.Int(1))) }
             if lexdb_ops.isNull(&vs[0]) { return Ok(Some(Val.Null)) }
             let id = sysSchemaIdOf(se, &lexdb_sql.text(&vs[0]))
             return Ok(Some(if id == 0 { Val.Null } else { Val.Int(id) }))
         }
+        "#db_id", "#db_name", "#has_dbaccess", "#serverproperty", "#fulltextserviceproperty",
+        "#schema_name", "#type_name", "#type_id", "#object_name", "#object_schema_name",
+        "#object_definition", "#object_id" {
+            if sysAnyNull(vs, 1) { return Ok(Some(Val.Null)) }
+        }
+        else { return Ok(None) }
+    }
+    match name.toStr() {
+        "#db_id" {
+            let id = dbIdOf(se, &lexdb_sql.text(&vs[0]))
+            return Ok(Some(if id == 0 { Val.Null } else { Val.Int(id) }))
+        }
+        "#db_name" {
+            let id = sysInt(&vs[0]).unwrapOr(0)
+            var nm = lexdb_syscat.dbName(id, &lexdb_syscat.SYS_DB_NAME)
+            if len(nm) == 0 { for l in catLines(se, &"D") { if l[1] == id.toStr() { nm = l[2].clone() } } }
+            return Ok(Some(if len(nm) == 0 { Val.Null } else { Val.Text(nm) }))
+        }
+        "#has_dbaccess" {
+            let id = dbIdOf(se, &lexdb_sql.text(&vs[0]))
+            return Ok(Some(if id == 0 { Val.Null } else { Val.Int(if id >= lexdb_syscat.SYS_DB_ID { 1 } else { 0 }) }))
+        }
+        "#serverproperty", "#fulltextserviceproperty" {
+            let pr = lexdb_syscat.prop(if name == "#serverproperty" { "server" } else { "fulltext" }, &lexdb_sql.text(&vs[0]))
+            if !pr.found || pr.val == "\x00" { return Ok(Some(Val.Null)) }
+            if pr.typ == "int" || pr.typ == "tinyint" || pr.typ == "smallint" || pr.typ == "bigint" { return Ok(Some(Val.Int(strings.parseIntOpt(&pr.val).unwrapOr(0)))) }
+            return Ok(Some(Val.Text(pr.val.clone())))
+        }
+        "#schema_name" {
+            let nm = sysSchemaNameOf(se, sysInt(&vs[0]).unwrapOr(0))
+            return Ok(Some(if len(nm) == 0 { Val.Null } else { Val.Text(nm) }))
+        }
         "#type_name" {
-            if n < 1 || lexdb_ops.isNull(&vs[0]) { return Ok(Some(Val.Null)) }
             let tid = sysInt(&vs[0]).unwrapOr(0)
             let t = lexdb_syscat.typeName(tid)
             if len(t) == 0 {
@@ -24001,11 +24205,9 @@ fn sysCall(name: &str, vs: &[]Val, se: &SeqEnv): Result[Option[Val], DbErr] {
             return Ok(Some(if len(t) == 0 { Val.Null } else { Val.Text(t) }))
         }
         "#type_id" {
-            if n < 1 || lexdb_ops.isNull(&vs[0]) { return Ok(Some(Val.Null)) }
             let ps = sysNameParts(&lexdb_sql.text(&vs[0]))
             let id = lexdb_syscat.typeIdOf(&ps[len(ps) - 1])
             if id == 0 {
-                // a table type: by its name, in its schema (dbo when none is given)
                 let want = strings.toLowerAscii(&ps[len(ps) - 1])
                 let sid = if len(ps) >= 2 { sysSchemaIdOf(se, &ps[len(ps) - 2]) } else { 1 }
                 for l in catLines(se, &"Y") {
@@ -24015,7 +24217,6 @@ fn sysCall(name: &str, vs: &[]Val, se: &SeqEnv): Result[Option[Val], DbErr] {
             return Ok(Some(if id == 0 { Val.Null } else { Val.Int(id) }))
         }
         "#object_name", "#object_schema_name" {
-            if n < 1 || lexdb_ops.isNull(&vs[0]) { return Ok(Some(Val.Null)) }
             if n >= 2 && !lexdb_ops.isNull(&vs[1]) && sysInt(&vs[1]).unwrapOr(0) != lexdb_syscat.SYS_DB_ID { return Ok(Some(Val.Null)) }
             let id = sysInt(&vs[0]).unwrapOr(0)
             let v = lexdb_syscat.viewOf(id)
@@ -24026,8 +24227,6 @@ fn sysCall(name: &str, vs: &[]Val, se: &SeqEnv): Result[Option[Val], DbErr] {
             return Ok(Some(Val.Text(sysSchemaNameOf(se, strings.parseIntOpt(&l[1]).unwrapOr(0)))))
         }
         "#object_definition" {
-            // a view's text as created (the bound catalog's D lines: lexdb_syscat.bind); NULL for the rest
-            if n < 1 || lexdb_ops.isNull(&vs[0]) { return Ok(Some(Val.Null)) }
             let id = sysInt(&vs[0]).unwrapOr(0)
             for l in catLines(se, &"D") {
                 if l[0] == id.toStr() && len(l) > 1 { return Ok(Some(Val.Text(lexdb_syscat.unescDef(&l[1])))) }
@@ -24035,8 +24234,6 @@ fn sysCall(name: &str, vs: &[]Val, se: &SeqEnv): Result[Option[Val], DbErr] {
             return Ok(Some(Val.Null))
         }
         "#object_id" {
-            // a sys view's, a constraint's or a default's (a relation's is callCat's)
-            if n < 1 || lexdb_ops.isNull(&vs[0]) { return Ok(Some(Val.Null)) }
             let ps = sysNameParts(&lexdb_sql.text(&vs[0]))
             let nm = strings.toLowerAscii(&ps[len(ps) - 1])
             let sc = if len(ps) >= 2 { strings.toLowerAscii(&ps[len(ps) - 2]) } else { "" }
@@ -24050,179 +24247,9 @@ fn sysCall(name: &str, vs: &[]Val, se: &SeqEnv): Result[Option[Val], DbErr] {
                     return Ok(Some(Val.Int(strings.parseIntOpt(&l[0]).unwrapOr(0))))
                 }
             }
-            return Ok(none)
+            return Ok(None)
         }
-        "#objectproperty", "#objectpropertyex" {
-            if n < 2 || lexdb_ops.isNull(&vs[0]) || lexdb_ops.isNull(&vs[1]) { return Ok(Some(Val.Null)) }
-            let id = sysInt(&vs[0]).unwrapOr(0)
-            let p = strings.toLowerAscii(&lexdb_sql.text(&vs[1]))
-            var typ = ""
-            var shipped = false
-            if len(lexdb_syscat.viewOf(id)) > 0 {
-                typ = "V"
-                shipped = true
-            } else {
-                let l = sysObjLine(se, id)
-                if len(l) == 0 { return Ok(Some(Val.Null)) }
-                typ = l[3].clone()
-            }
-            let isMod = typ == "V" || typ == "TR" || typ == "P" || typ == "FN"
-            let flag = fn(b: bool): Option[Val] { return Some(Val.Int(if b { 1 } else { 0 })) }
-            match p.toStr() {
-                "basetype" { return Ok(Some(Val.Text(typ))) }
-                "ismsshipped", "issystemtable" { return Ok(flag(shipped && p == "ismsshipped")) }
-                "istable", "isusertable" { return Ok(flag(typ == "U")) }
-                "isview" { return Ok(flag(typ == "V")) }
-                "isprimarykey" { return Ok(flag(typ == "PK")) }
-                "isforeignkey" { return Ok(flag(typ == "F")) }
-                "ischeckcnst" { return Ok(flag(typ == "C")) }
-                "isdefaultcnst" { return Ok(flag(typ == "D")) }
-                "isuniquecnst" { return Ok(flag(typ == "UQ")) }
-                "isconstraint" { return Ok(flag(typ == "PK" || typ == "UQ" || typ == "F" || typ == "C" || typ == "D")) }
-                "isprocedure" { return Ok(flag(typ == "P")) }
-                "isscalarfunction" { return Ok(flag(typ == "FN")) }
-                "istablefunction" { return Ok(flag(typ == "IF" || typ == "TF")) }
-                "isinlinefunction" { return Ok(flag(typ == "IF")) }
-                "istrigger" { return Ok(flag(typ == "TR")) }
-                "isextendedproc",
-                "isencrypted", "isschemabound", "isreplproc", "isqueue", "isrule", "isdefault" { return Ok(flag(false)) }
-                "ownerid", "schemaid" {
-                    if p == "ownerid" { return Ok(Some(Val.Int(1))) }
-                    let l = sysObjLine(se, id)
-                    return Ok(Some(if len(l) > 0 { Val.Int(strings.parseIntOpt(&l[1]).unwrapOr(1)) } else { Val.Int(4) }))
-                }
-                "execisansinullson", "execisquotedidenton", "isansinullson", "isquotedidenton" { return Ok(if isMod || typ == "U" { flag(true) } else { Some(Val.Null) }) }
-                "tablehasprimarykey", "tablehasindex", "tablehasclustindex", "tablehasnonclustindex", "tablehasuniquecnst" {
-                    if typ != "U" { return Ok(Some(Val.Null)) }
-                    var has = false
-                    // (an index line: object, name, id, clustered, unique, primary key, unique constraint)
-                    for l in catLines(se, &"I") {
-                        if l[0] == id.toStr() && len(l) >= 7 && (p == "tablehasindex" || (p == "tablehasclustindex" && l[3] == "1") || (p == "tablehasnonclustindex" && l[3] != "1") || (p == "tablehasprimarykey" && l[5] == "1") ||
-                                                                  (p == "tablehasuniquecnst" && l[6] == "1")) { has = true }
-                    }
-                    return Ok(flag(has))
-                }
-                else { return Ok(Some(Val.Null)) }
-            }
-        }
-        "#columnproperty" {
-            if n < 3 || lexdb_ops.isNull(&vs[0]) || lexdb_ops.isNull(&vs[1]) || lexdb_ops.isNull(&vs[2]) { return Ok(Some(Val.Null)) }
-            let id = sysInt(&vs[0]).unwrapOr(0).toStr()
-            let cn = strings.toLowerAscii(&lexdb_sql.text(&vs[1]))
-            let p = strings.toLowerAscii(&lexdb_sql.text(&vs[2]))
-            var col: []str = []
-            for l in catLines(se, &"K") { if l[0] == id && strings.toLowerAscii(&l[1]) == cn { col = collections.copyOf(&l) } }
-            if len(col) == 0 { return Ok(Some(Val.Null)) }
-            match p.toStr() {
-                "columnid" { return Ok(Some(Val.Int(strings.parseIntOpt(&col[2]).unwrapOr(0)))) }
-                "allowsnull" { return Ok(Some(Val.Int(if col[3] == "1" { 1 } else { 0 }))) }
-                "isidentity" { return Ok(Some(Val.Int(if col[4] == "1" { 1 } else { 0 }))) }
-                "iscomputed" { return Ok(Some(Val.Int(if len(col) > 5 && col[5] == "1" { 1 } else { 0 }))) }
-                // COL_LENGTH's (lexdb_parse.tsqlCatCall): sys.columns' max_length
-                "\x00collength" { return Ok(Some(if len(col) > 6 { Val.Int(strings.parseIntOpt(&col[6]).unwrapOr(0)) } else { Val.Null })) }
-                "isfulltextindexed", "statisticalsemantics", "isrowguidcol", "issparse", "iscolumnset", "ishidden",
-                "isidnotforrepl", "isxmlindexable", "isdeterministic_" { return Ok(Some(Val.Int(0))) }
-                else { return Ok(Some(Val.Null)) }      // IsDeterministic, IsPrecise: a computed column's
-            }
-        }
-        "#col_name" {
-            if n < 2 || lexdb_ops.isNull(&vs[0]) || lexdb_ops.isNull(&vs[1]) { return Ok(Some(Val.Null)) }
-            let id = sysInt(&vs[0]).unwrapOr(0).toStr()
-            let cid = sysInt(&vs[1]).unwrapOr(0).toStr()
-            for l in catLines(se, &"K") {
-                if l[0] == id && l[2] == cid { return Ok(Some(Val.Text(l[1].clone()))) }
-            }
-            return Ok(Some(Val.Null))
-        }
-        "#indexproperty" {
-            if n < 3 || lexdb_ops.isNull(&vs[0]) || lexdb_ops.isNull(&vs[1]) || lexdb_ops.isNull(&vs[2]) { return Ok(Some(Val.Null)) }
-            let id = sysInt(&vs[0]).unwrapOr(0).toStr()
-            let xn = strings.toLowerAscii(&lexdb_sql.text(&vs[1]))
-            let p = strings.toLowerAscii(&lexdb_sql.text(&vs[2]))
-            var ix: []str = []
-            for l in catLines(se, &"I") { if l[0] == id && strings.toLowerAscii(&l[1]) == xn { ix = collections.copyOf(&l) } }
-            if len(ix) == 0 { return Ok(Some(Val.Null)) }
-            match p.toStr() {
-                "indexid" { return Ok(Some(Val.Int(strings.parseIntOpt(&ix[2]).unwrapOr(0)))) }
-                "isclustered" { return Ok(Some(Val.Int(if ix[3] == "1" { 1 } else { 0 }))) }
-                "isunique" { return Ok(Some(Val.Int(if ix[4] == "1" { 1 } else { 0 }))) }
-                "indexfillfactor", "ispadindex", "isfulltextkey", "isoptimizedforsequentialkey", "isdisabled", "ishypothetical",
-                "isstatistics", "isautostatistics", "isrowlockdisallowed", "ispagelockdisallowed", "isfulltextindexed",
-                "iscolumnstore" { return Ok(Some(Val.Int(0))) }
-                else { return Ok(Some(Val.Null)) }
-            }
-        }
-        "#suser_sname" {
-            if n < 1 { return Ok(Some(Val.Text(catUser(se)))) }
-            if lexdb_ops.isNull(&vs[0]) { return Ok(Some(Val.Null)) }
-            let sid: &str = match vs[0] {
-                Val.Bytes(b) { b }
-                else { "" }
-            }
-            var owner = ""
-            for l in catLines(se, &"R") {
-                if lexdb_catalog.sysSid(&l[1]) == sid { return Ok(Some(Val.Text(l[1].clone()))) }
-                if l[2] == "1" && (len(owner) == 0 || l[1] < owner) { owner = l[1].clone() }
-            }
-            // 0x01: the database's owner (dbo's login): lexdb's first superuser
-            // (none made: the session's user)
-            if sid == "\x01" { return Ok(Some(Val.Text(if len(owner) > 0 { owner } else { catUser(se) }))) }
-            return Ok(Some(Val.Null))
-        }
-        "#suser_sid" {
-            let who = if n < 1 || lexdb_ops.isNull(&vs[0]) { catUser(se) } else { lexdb_sql.text(&vs[0]) }
-            for l in catLines(se, &"R") { if l[1] == who { return Ok(Some(Val.Bytes(lexdb_catalog.sysSid(&who)))) } }
-            return Ok(Some(Val.Null))
-        }
-        "#sid_binary" { return Ok(Some(Val.Null)) }
-        "#is_srvrolemember", "#is_member" {
-            if n < 1 || lexdb_ops.isNull(&vs[0]) { return Ok(Some(Val.Null)) }
-            let r = strings.toLowerAscii(&lexdb_sql.text(&vs[0]))
-            if r == "public" { return Ok(Some(Val.Int(1))) }
-            if name == "#is_srvrolemember" {
-                var fixed = false
-                for x in lexdb_syscat.rows(&"server_principals", &"full") { if strings.toLowerAscii(&x[0]) == r { fixed = true } }
-                if !fixed { return Ok(Some(Val.Null)) }
-            } else if !strings.startsWith(&r, "db_") {
-                return Ok(Some(Val.Int(0)))
-            }
-            return Ok(Some(Val.Int(if sysSuper(se) && r != "db_denydatareader" && r != "db_denydatawriter" { 1 } else { 0 })))
-        }
-        "#has_perms_by_name" {
-            // HAS_PERMS_BY_NAME('schema.table', 'OBJECT', 'SELECT'): the session's privilege on a table or view (NULL where
-            // it is none, as SQL Server's for a name it cannot find); the other classes and permissions are not modelled
-            if n >= 3 && !lexdb_ops.isNull(&vs[0]) && strings.toLowerAscii(&lexdb_sql.text(&vs[1])) == "object" {
-                let perm = strings.toLowerAscii(&lexdb_sql.text(&vs[2]))
-                if perm == "execute" || perm == "exec" {
-                    var nm = strings.replaceAll(&(strings.replaceAll(&lexdb_sql.text(&vs[0]), "[", "")), "]", "")
-                    if strings.startsWith(&strings.toLowerAscii(&nm), "dbo.") { nm = nm[4..len(nm)].toStr() }
-                    match hasPrivFn(se, "#has_routine_privilege", &[Val.Text(nm), Val.Text("execute")]) {
-                        Ok(v) {
-                            match v {
-                                Val.Bool(b) { return Ok(Some(Val.Int(if b { 1 } else { 0 }))) }
-                                else { return Ok(Some(Val.Null)) }
-                            }
-                        }
-                        Err(_) { return Ok(Some(Val.Null)) }
-                    }
-                }
-                if perm == "select" || perm == "insert" || perm == "update" || perm == "delete" || perm == "references" {
-                    var nm = strings.replaceAll(&(strings.replaceAll(&lexdb_sql.text(&vs[0]), "[", "")), "]", "")
-                    if strings.startsWith(&strings.toLowerAscii(&nm), "dbo.") { nm = "public." + nm[4..len(nm)] }
-                    match hasPrivFn(se, "has_table_privilege", &[Val.Text(nm), Val.Text(perm)]) {
-                        Ok(v) {
-                            match v {
-                                Val.Bool(b) { return Ok(Some(Val.Int(if b { 1 } else { 0 }))) }
-                                else { return Ok(Some(Val.Null)) }
-                            }
-                        }
-                        Err(_) { return Ok(Some(Val.Null)) }
-                    }
-                }
-            }
-            return Ok(Some(Val.Int(1)))
-        }
-        else { return Ok(none) }
+        else { return Ok(None) }
     }
 }
 
