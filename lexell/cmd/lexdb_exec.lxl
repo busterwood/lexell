@@ -17035,6 +17035,239 @@ fn (s: mut &Session) blockEnd(stmt: &lexdb_sql.Stmt, r0: Result[Res, DbErr]): Re
     return r
 }
 
+fn evalSetOpt(stmt: &lexdb_sql.Stmt, params: &[]Val): Result[Option[Val], DbErr] {
+    match stmt.limit {
+        Some(x) {
+            let noCols: []lexdb_sql.ColDef = []
+            let none: []Val = []
+            let noSubs: []SubRes = []
+            let noSeq: Option[SeqEnv] = None
+            let env = Env{cols: &noCols, row: &none, aggs: &none, params: params, subs: &noSubs, cur: &none, seq: &noSeq}
+            return Ok(Some(try eval(&x, &env)))
+        }
+        None { return Ok(None) }
+    }
+}
+
+fn evalSetBool(stmt: &lexdb_sql.Stmt, params: &[]Val, name: &str, dflt: bool): Result[bool, DbErr] {
+    match try evalSetOpt(stmt, params) {
+        Some(v) {
+            let b = match v { Val.Text(t) { lexdb_ops.parseBool(&t) } Val.Bool(y) { Some(y) } else { None } }
+            match b {
+                Some(y) { return Ok(y) }
+                None { return Err(e("22023", &("parameter \"" + name + "\" requires a Boolean value"))) }
+            }
+        }
+        None { return Ok(dflt) }
+    }
+}
+
+fn (s: mut &Session) runSetStmt(stmt: &lexdb_sql.Stmt, params: &[]Val): Result[Res, DbErr] {
+    let tbl = &stmt.table
+    if strings.startsWith(tbl, "discard:") { return s.discard(&tbl[8..len(tbl)]) }
+    if tbl == "role" || tbl == "session_authorization" { return s.setRole(stmt) }
+    if strings.startsWith(tbl, "constraints:") {
+        if len(s.txn) == 0 { return Ok(tagOnly("SET CONSTRAINTS")) }
+        if s.failed { return Err(e("25P02", "current transaction is aborted, commands ignored until end of transaction block")) }
+        let st = s.st.share()
+        match setConstraints(&st, mut &s.txn[0], stmt, s.limits()) {
+            Ok(_) { return Ok(tagOnly("SET CONSTRAINTS")) }
+            Err(x) { s.failed = true; return Err(x) }
+        }
+    }
+    if strings.contains(tbl, ".") || tbl == "timezone" {
+        let v: &str = if stmt.ifFlag || len(stmt.names) == 0 { "\x01" } else { &stmt.names[0] }
+        try s.applySetting(tbl, v, len(stmt.names) > 1)
+        return Ok(tagOnly(if stmt.ifFlag { "RESET" } else { "SET" }))
+    }
+    if tbl == "search_path" {
+        if stmt.ifFlag || len(stmt.names) == 0 { s.setPath(&["public"]) } else { s.setPath(&stmt.names) }
+        return Ok(tagOnly(if stmt.ifFlag { "RESET" } else { "SET" }))
+    }
+    match tbl.toStr() {
+        "all" { s.resetAll() }
+        "lexdb_planner" {
+            var rules = false
+            match try evalSetOpt(stmt, params) {
+                Some(val) {
+                    let v = match val { Val.Text(t) { strings.toLowerAscii(&t) } else { "" } }
+                    if v == "rules" { rules = true }
+                    else if v != "cost" { return Err(e("22023", "invalid value for parameter \"lexdb_planner\": use cost or rules")) }
+                }
+                None {}
+            }
+            s.rules = rules
+            if len(s.txn) > 0 { s.txn[0].sql.rules = rules }
+        }
+        "lexdb_batch" { s.batch = try evalSetBool(stmt, params, "lexdb_batch", true) }
+        "lexdb_autoanalyze" { s.auto = try evalSetBool(stmt, params, "lexdb_autoanalyze", true) }
+        "query_rewrite_enabled" { lexdb_mview.setQueryRewrite(s.id, try evalSetBool(stmt, params, "query_rewrite_enabled", true)) }
+        "lexdb_range_delete" { s.rdel = try evalSetBool(stmt, params, "lexdb_range_delete", true) }
+        "default_transaction_isolation", "transaction_isolation" {
+            var val = if tbl == "transaction_isolation" && !s.rcDefault { "serializable" } else { "read committed" }
+            if !stmt.ifFlag {
+                match try evalSetOpt(stmt, params) { Some(v) { val = lexdb_sql.text(&v) } None {} }
+            }
+            if stmt.limit.isSome() || len(stmt.names) == 0 { try s.applySetting(tbl, &val, false) }
+            if len(stmt.names) > 0 && tbl == "default_transaction_isolation" {
+                s.roDefault = stmt.names[0] == "read only"
+                s.st.ro = s.roDefault || s.st.follower().isSome()
+            } else if len(stmt.names) > 0 && len(s.txn) > 0 {
+                try lexdb_txmode.setReadOnly(&s.st, mut &s.txn[0], mut &s.readOnly, s.fresh, stmt.names[0] == "read only")
+            }
+        }
+        "" {}
+        else {
+            var v = -1
+            match try evalSetOpt(stmt, params) { Some(val) { v = try settingValue(tbl, &val) } None {} }
+            match tbl.toStr() {
+                "max_recursion" { s.maxRecursion = if v < 0 { MAX_RECURSION } else { v } }
+                "max_match_steps" { s.maxSteps = if v < 0 { MAX_MATCH_STEPS } else { v } }
+                "statement_timeout" { s.setTimeout(if v < 0 { 0 } else { v }) }
+                "lock_timeout" { s.setLockTimeout(if v <= 0 { -1 } else { v }) }
+                "max_statement_mem" {
+                    s.maxMem = if v < 0 { MAX_STATEMENT_MEM } else { v }
+                    if len(s.txn) > 0 { s.txn[0].sql.memMax = s.maxMem }
+                }
+                "maintenance_work_mem" { try s.setIxMem(v) }
+                else {}
+            }
+        }
+    }
+    return Ok(tagOnly(if stmt.ifFlag { "RESET" } else { "SET" }))
+}
+
+fn (s: mut &Session) runSavepointStmt(stmt: &lexdb_sql.Stmt): Result[Res, DbErr] {
+    let what = if stmt.kind == lexdb_sql.S_SAVEPOINT { "SAVEPOINT" } else if stmt.kind == lexdb_sql.S_RELEASE { "RELEASE SAVEPOINT" } else { "ROLLBACK TO SAVEPOINT" }
+    if len(s.txn) == 0 { return Err(e("25P01", &(what + " can only be used in transaction blocks"))) }
+    if s.failed && stmt.kind != lexdb_sql.S_ROLLBACK_TO {
+        return Err(e("25P02", "current transaction is aborted, commands ignored until end of transaction block"))
+    }
+    if stmt.kind == lexdb_sql.S_SAVEPOINT {
+        append(mut &s.saves, SavePt{name: stmt.table.clone(), mark: s.txn[0].mark(), fresh: s.fresh})
+        return Ok(tagOnly("SAVEPOINT"))
+    }
+    var i = len(s.saves) - 1
+    while i >= 0 && s.saves[i].name != stmt.table { i -= 1 }
+    if i < 0 {
+        s.failed = true
+        return Err(e("3B001", &("savepoint \"" + stmt.table + "\" does not exist")))
+    }
+    if stmt.kind == lexdb_sql.S_RELEASE {
+        while len(s.saves) > i { let _ = pop(mut &s.saves) }
+        return Ok(tagOnly("RELEASE"))
+    }
+    s.txn[0].undoTo(s.saves[i].mark)
+    if s.pubDirty { s.st.syncDirty(mut &s.txn[0]) }
+    lexdb_mview.undoTo(s.id, s.saves[i].mark)
+    lexdb_trigger.undoTo(s.id, s.saves[i].mark)
+    if s.txn[0].tmpDdl { tmpChanged(&s.st, s.id) }
+    while len(s.saves) > i + 1 { let _ = pop(mut &s.saves) }
+    s.failed = false
+    s.fresh = s.saves[i].fresh
+    return Ok(tagOnly("ROLLBACK"))
+}
+
+fn (s: mut &Session) abortPoppedTxn(t: lexdb_store.Txn) {
+    lexdb_mview.clearTxn(s.id)
+    s.tmpUndo(&t)
+    s.st.abort(t)
+    s.restore()
+}
+
+fn (s: mut &Session) commitBlockSlow(stmt: &lexdb_sql.Stmt): Result[[]str, DbErr] {
+    if len(s.txn[0].sql.pending) > 0 {
+        let st = &s.st
+        let all: Option[[]str] = None
+        match checkPending(&st, mut &s.txn[0], &all, s.limits()) {
+            Ok(_) {}
+            Err(x) {
+                s.abortPoppedTxn(pop(mut &s.txn))
+                return Err(lexdb_assert.atCommit(x))
+            }
+        }
+    }
+    if (len(s.onCommit) > 0 && s.txn[0].hasWrites()) || len(s.txn[0].onCommit) > 0 || lexdb_mview.hasWork(s.id) {
+        let st = &s.st
+        let have = collections.copyOf(&s.onCommit)
+        match onCommitDo(&st, mut &s.txn[0], &have, s.limits(), stmt) {
+            Ok(k) { return Ok(k) }
+            Err(x) {
+                s.abortPoppedTxn(pop(mut &s.txn))
+                return Err(x)
+            }
+        }
+    }
+    return Ok(collections.copyOf(&s.onCommit))
+}
+
+fn (s: mut &Session) pushTxnSaved() {
+    s.saves = []
+    s.saved = [Limits{rounds: s.maxRecursion, steps: s.maxSteps, mem: s.maxMem, deadline: s.timeoutMs, batch: s.batch, rules: s.rules, auto: s.auto, rdel: s.rdel}]
+    var p: []str = []
+    for n in s.path { append(mut &p, n.clone()) }
+    s.savedPath = [p]
+    s.savedRoles = [s.st.memo.get(&lexdb_priv.roleKeyOf(s.id)).unwrapOr("") + "\n" + s.st.memo.get(&lexdb_priv.sessAuthKey(s.id)).unwrapOr("")]
+    var cs: []str = []
+    for c in s.custom { append(mut &cs, c.clone()) }
+    s.savedCustom = [cs]
+    s.localUndo = []
+    s.savedZone = [s.zone.clone()]
+    s.savedRc = [s.rcDefault]
+    s.txn[0].sql.path = s.txnPath()
+    s.txn[0].tmp = s.tmp.clone()
+    s.txn[0].sql.sess = s.id
+    s.txn[0].sql.zone = s.zone.clone()
+    s.txn[0].sql.rules = s.rules
+    s.txn[0].sql.memMax = s.maxMem
+    s.txn[0].sql.ixMem = s.ixMem()
+    s.txn[0].cat = s.cat
+}
+
+fn (s: mut &Session) clearTxnSaved() {
+    s.saved = []
+    s.savedPath = []
+    s.savedRoles = []
+    s.undoLocal()
+    s.savedCustom = []
+    s.savedZone = []
+    s.savedRc = []
+}
+
+fn (s: mut &Session) finishAutoSlowCommit(stmt: &lexdb_sql.Stmt, t: mut &lexdb_store.Txn, lim: Limits): Result[[]str, DbErr] {
+    var kept = collections.copyOf(&s.onCommit)
+    match onCommitDo(&s.st, t, &kept, lim, stmt) {
+        Ok(k) { return Ok(k) }
+        Err(x) {
+            lexdb_mview.clearTxn(s.id)
+            s.tmpUndo(t)
+            return Err(x)
+        }
+    }
+}
+
+fn (s: mut &Session) blockRoErr(stmt: &lexdb_sql.Stmt, wcteW: bool): DbErr {
+    s.failed = true
+    if stmt.kind == lexdb_sql.S_SELECT && stmt.lockMode > 0 && !wcteW {
+        return e("25006", &("cannot execute SELECT " + lexdb_sql.lockName(stmt.lockMode) + " in a read-only transaction"))
+    }
+    return e("25006", &("cannot execute " + stmtName(if wcteW { lexdb_wcte.firstWriteKind(stmt) } else { stmt.kind }) + " in a read-only transaction"))
+}
+fn (s: mut &Session) finishBlockTriggers(trgMark: int): Result[Unit, DbErr] {
+    match s.firePendingTriggers() {
+        Ok(_) { return Ok(Unit{}) }
+        Err(x) {
+            if len(s.txn) == 0 { return Err(x) }
+            s.txn[0].undoTo(trgMark)
+            lexdb_mview.undoTo(s.id, trgMark)
+            if s.pubDirty { s.st.syncDirty(mut &s.txn[0]) }
+            s.txn[0].live = false
+            s.failed = true
+            return Err(x)
+        }
+    }
+}
+
 fn (s: mut &Session) runStmt(stmt: &lexdb_sql.Stmt, params: &[]Val, ptypes: &[]int, pc: mut &PlanCache,
                              input: &CopyInput, out: &fn(int, &[]byte): bool, pull: &fn(): CopyPart,
                              sink: &fn(&[]OutCol, &[]Val, &OutBatch, bool): bool): Result[Res, DbErr] {
@@ -17066,12 +17299,9 @@ fn (s: mut &Session) runStmt(stmt: &lexdb_sql.Stmt, params: &[]Val, ptypes: &[]i
             }
         }
     }
-    // a block's first statement may be a WAITFOR: any other but a
-    // savepoint's (and BEGIN's, which does nothing in a block) ends that
     if !lexdb_wcte.isWaitStmt(stmt) && stmt.kind != lexdb_sql.S_SAVEPOINT && stmt.kind != lexdb_sql.S_RELEASE &&
        stmt.kind != lexdb_sql.S_ROLLBACK_TO && stmt.kind != lexdb_sql.S_BEGIN &&
        !(stmt.kind == lexdb_sql.S_SET && stmt.table == "transaction_isolation") { s.fresh = false }
-    // PostgreSQL's SQL functions it calls, written as their bodies (package F)
     if stmt.kind == lexdb_sql.S_EXPLAIN && len(stmt.inner) > 0 && stmt.inner[0].kind == lexdb_sql.S_SELECT && stmt.inner[0].udf && lexdb_graph.hasGraph(&stmt.inner[0]) {
         match try s.graphFlat(&stmt.inner[0]) {
             Some(t) {
@@ -17089,7 +17319,7 @@ fn (s: mut &Session) runStmt(stmt: &lexdb_sql.Stmt, params: &[]Val, ptypes: &[]i
             None {}
         }
     }
-    if s.dbId != lexdb_catalog.DEFAULT_DB_ID { try s.dbCheck() }        // (its database dropped or renamed since: 5.8)
+    if s.dbId != lexdb_catalog.DEFAULT_DB_ID { try s.dbCheck() }
     match stmt.kind {
         lexdb_sql.S_EMPTY { return Ok(tagOnly("")) }
         lexdb_sql.S_CREATE_DATABASE, lexdb_sql.S_DROP_DATABASE, lexdb_sql.S_ALTER_DATABASE { return s.databaseStmt(stmt, params) }
@@ -17098,188 +17328,14 @@ fn (s: mut &Session) runStmt(stmt: &lexdb_sql.Stmt, params: &[]Val, ptypes: &[]i
             if stmt.table == lexdb_sql.WAIT_LSN { return s.waitLsn(stmt) }
             return s.show(&stmt.table)
         }
-        lexdb_sql.S_SET {
-            if strings.startsWith(&stmt.table, "discard:") { return s.discard(&stmt.table[8..len(stmt.table)]) }
-            if stmt.table == "role" || stmt.table == "session_authorization" { return s.setRole(stmt) }
-            if strings.startsWith(&stmt.table, "constraints:") {
-                // outside a block it does nothing (PostgreSQL warns)
-                if len(s.txn) == 0 { return Ok(tagOnly("SET CONSTRAINTS")) }
-                if s.failed { return Err(e("25P02", "current transaction is aborted, commands ignored until end of transaction block")) }
-                let st = s.st.share()
-                match setConstraints(&st, mut &s.txn[0], stmt, s.limits()) {
-                    Ok(_) { return Ok(tagOnly("SET CONSTRAINTS")) }
-                    Err(x) {
-                        s.failed = true
-                        return Err(x)
-                    }
-                }
-            }
-            if strings.contains(&stmt.table, ".") {
-                // a custom setting (9.92)
-                let v: &str = if stmt.ifFlag || len(stmt.names) == 0 { "\x01" } else { &stmt.names[0] }
-                try s.applySetting(&stmt.table, v, len(stmt.names) > 1)
-                return Ok(tagOnly(if stmt.ifFlag { "RESET" } else { "SET" }))
-            }
-            if stmt.table == "search_path" {
-                if stmt.ifFlag || len(stmt.names) == 0 { s.setPath(&["public"]) } else { s.setPath(&stmt.names) }
-                return Ok(tagOnly(if stmt.ifFlag { "RESET" } else { "SET" }))
-            }
-            if stmt.table == "timezone" {
-                // SET [LOCAL] TIME ZONE, SET timezone, RESET (9.95): the value in names (then "local")
-                let v: &str = if stmt.ifFlag || len(stmt.names) == 0 { "\x01" } else { &stmt.names[0] }
-                try s.applySetting(&stmt.table, v, len(stmt.names) > 1)
-                return Ok(tagOnly(if stmt.ifFlag { "RESET" } else { "SET" }))
-            }
-            if stmt.table == "all" {
-                s.resetAll()
-            } else if stmt.table == "lexdb_planner" {
-                // cost (the default): statistics from ANALYZE break the rules'
-                // ties; rules: they are not read (optimizer 20)
-                var rules = false                   // DEFAULT, RESET
-                match stmt.limit {
-                    Some(x) {
-                        let noCols: []lexdb_sql.ColDef = []
-                        let none: []Val = []
-                        let noSubs: []SubRes = []
-                        let noSeq: Option[SeqEnv] = None
-                        let env = Env{cols: &noCols, row: &none, aggs: &none, params: params, subs: &noSubs, cur: &none, seq: &noSeq}
-                        let v = match try eval(&x, &env) { Val.Text(t) { strings.toLowerAscii(&t) } else { "" } }
-                        if v == "rules" { rules = true } else if v != "cost" {
-                            return Err(e("22023", "invalid value for parameter \"lexdb_planner\": use cost or rules"))
-                        }
-                    }
-                    None {}
-                }
-                s.rules = rules
-                if len(s.txn) > 0 { s.txn[0].sql.rules = rules }
-            } else if stmt.table == "lexdb_batch" {
-                var on = true                       // DEFAULT, RESET
-                match stmt.limit {
-                    Some(x) {
-                        let noCols: []lexdb_sql.ColDef = []
-                        let none: []Val = []
-                        let noSubs: []SubRes = []
-                        let noSeq: Option[SeqEnv] = None
-                        let env = Env{cols: &noCols, row: &none, aggs: &none, params: params, subs: &noSubs, cur: &none, seq: &noSeq}
-                        let v = try eval(&x, &env)
-                        let b = match v { Val.Text(t) { lexdb_ops.parseBool(&t) } Val.Bool(y) { Some(y) } else { None } }
-                        match b {
-                            Some(y) { on = y }
-                            None { return Err(e("22023", "parameter \"lexdb_batch\" requires a Boolean value")) }
-                        }
-                    }
-                    None {}
-                }
-                s.batch = on
-            } else if stmt.table == "lexdb_autoanalyze" {
-                var on = true                       // DEFAULT, RESET
-                match stmt.limit {
-                    Some(x) {
-                        let noCols: []lexdb_sql.ColDef = []
-                        let none: []Val = []
-                        let noSubs: []SubRes = []
-                        let noSeq: Option[SeqEnv] = None
-                        let env = Env{cols: &noCols, row: &none, aggs: &none, params: params, subs: &noSubs, cur: &none, seq: &noSeq}
-                        let v = try eval(&x, &env)
-                        let b = match v { Val.Text(t) { lexdb_ops.parseBool(&t) } Val.Bool(y) { Some(y) } else { None } }
-                        match b {
-                            Some(y) { on = y }
-                            None { return Err(e("22023", "parameter \"lexdb_autoanalyze\" requires a Boolean value")) }
-                        }
-                    }
-                    None {}
-                }
-                s.auto = on
-            } else if stmt.table == "query_rewrite_enabled" {
-                var on = true
-                match stmt.limit {
-                    Some(x) {
-                        let noCols: []lexdb_sql.ColDef = []
-                        let none: []Val = []
-                        let noSubs: []SubRes = []
-                        let noSeq: Option[SeqEnv] = None
-                        let env = Env{cols: &noCols, row: &none, aggs: &none, params: params, subs: &noSubs, cur: &none, seq: &noSeq}
-                        let v = try eval(&x, &env)
-                        let b = match v { Val.Text(t) { lexdb_ops.parseBool(&t) } Val.Bool(y) { Some(y) } else { None } }
-                        match b {
-                            Some(y) { on = y }
-                            None { return Err(e("22023", "parameter \"query_rewrite_enabled\" requires a Boolean value")) }
-                        }
-                    }
-                    None {}
-                }
-                lexdb_mview.setQueryRewrite(s.id, on)
-            } else if stmt.table == "lexdb_range_delete" {
-                var on = true                       // DEFAULT, RESET
-                match stmt.limit {
-                    Some(x) {
-                        let noCols: []lexdb_sql.ColDef = []
-                        let none: []Val = []
-                        let noSubs: []SubRes = []
-                        let noSeq: Option[SeqEnv] = None
-                        let env = Env{cols: &noCols, row: &none, aggs: &none, params: params, subs: &noSubs, cur: &none, seq: &noSeq}
-                        let v = try eval(&x, &env)
-                        let b = match v { Val.Text(t) { lexdb_ops.parseBool(&t) } Val.Bool(y) { Some(y) } else { None } }
-                        match b {
-                            Some(y) { on = y }
-                            None { return Err(e("22023", "parameter \"lexdb_range_delete\" requires a Boolean value")) }
-                        }
-                    }
-                    None {}
-                }
-                s.rdel = on
-            } else if stmt.table == "default_transaction_isolation" || stmt.table == "transaction_isolation" {
-                var val = if stmt.table == "transaction_isolation" && !s.rcDefault { "serializable" } else { "read committed" }
-                if !stmt.ifFlag {
-                    match stmt.limit {
-                        Some(x) {
-                            let noCols: []lexdb_sql.ColDef = []
-                            let none: []Val = []
-                            let noSubs: []SubRes = []
-                            let noSeq: Option[SeqEnv] = None
-                            let env = Env{cols: &noCols, row: &none, aggs: &none, params: params, subs: &noSubs, cur: &none, seq: &noSeq}
-                            val = lexdb_sql.text(&(try eval(&x, &env)))
-                        }
-                        None {}
-                    }
-                }
-                if stmt.limit.isSome() || len(stmt.names) == 0 { try s.applySetting(&stmt.table, &val, false) }
-                if len(stmt.names) > 0 && stmt.table == "default_transaction_isolation" {
-                    s.roDefault = stmt.names[0] == "read only"          // (its later transactions; a statement alone: the store's ro flag, execStmt)
-                    s.st.ro = s.roDefault || s.st.follower().isSome()
-                } else if len(stmt.names) > 0 && len(s.txn) > 0 { try lexdb_txmode.setReadOnly(&s.st, mut &s.txn[0], mut &s.readOnly, s.fresh, stmt.names[0] == "read only") }
-            } else if stmt.table != "" {
-                var v = -1                          // DEFAULT, RESET
-                match stmt.limit {
-                    Some(x) {
-                        let noCols: []lexdb_sql.ColDef = []
-                        let none: []Val = []
-                        let noSubs: []SubRes = []
-                        let noSeq: Option[SeqEnv] = None
-                        let env = Env{cols: &noCols, row: &none, aggs: &none, params: params, subs: &noSubs, cur: &none, seq: &noSeq}
-                        v = try settingValue(&stmt.table, &(try eval(&x, &env)))
-                    }
-                    None {}
-                }
-                if stmt.table == "max_recursion" { s.maxRecursion = if v < 0 { MAX_RECURSION } else { v } }
-                if stmt.table == "max_match_steps" { s.maxSteps = if v < 0 { MAX_MATCH_STEPS } else { v } }
-                if stmt.table == "statement_timeout" { s.setTimeout(if v < 0 { 0 } else { v }) }
-                if stmt.table == "lock_timeout" { s.setLockTimeout(if v <= 0 { -1 } else { v }) }
-                if stmt.table == "max_statement_mem" {
-                    s.maxMem = if v < 0 { MAX_STATEMENT_MEM } else { v }
-                    if len(s.txn) > 0 { s.txn[0].sql.memMax = s.maxMem }
-                }
-                if stmt.table == "maintenance_work_mem" { try s.setIxMem(v) }
-            }
-            return Ok(tagOnly(if stmt.ifFlag { "RESET" } else { "SET" }))
-        }
+        lexdb_sql.S_SET { return s.runSetStmt(stmt, params) }
         lexdb_sql.S_BEGIN {
             if len(s.txn) == 0 {
-                lexdb_stats.chgEnd(&s.st, s.id, false)          // (counts an earlier failed statement left: optimizer 44)
+                lexdb_stats.chgEnd(&s.st, s.id, false)
                 let rc = if stmt.table == "read committed" { true } else if stmt.table == "serializable" { false } else { s.rcDefault }
-                let ro = stmt.ifFlag || (s.roDefault && len(stmt.names) == 0)       // (BEGIN READ WRITE: names)
+                let ro = stmt.ifFlag || (s.roDefault && len(stmt.names) == 0)
                 if ro {
-                    append(mut &s.txn, try s.st.beginSnapshot())     // READ ONLY: a snapshot (4.5)
+                    append(mut &s.txn, try s.st.beginSnapshot())
                     s.txn[0].rc = rc
                 } else {
                     append(mut &s.txn, lexdb_store.beginBlockLazy(rc))
@@ -17287,84 +17343,23 @@ fn (s: mut &Session) runStmt(stmt: &lexdb_sql.Stmt, params: &[]Val, ptypes: &[]i
                 s.readOnly = ro
                 s.failed = false
                 s.fresh = true
-                s.saves = []
-                s.saved = [Limits{rounds: s.maxRecursion, steps: s.maxSteps, mem: s.maxMem, deadline: s.timeoutMs, batch: s.batch, rules: s.rules, auto: s.auto, rdel: s.rdel}]
-                var p: []str = []
-                for n in s.path { append(mut &p, n.clone()) }
-                s.savedPath = [p]
-                s.savedRoles = [s.st.memo.get(&lexdb_priv.roleKeyOf(s.id)).unwrapOr("") + "\n" + s.st.memo.get(&lexdb_priv.sessAuthKey(s.id)).unwrapOr("")]
-                var cs: []str = []
-                for c in s.custom { append(mut &cs, c.clone()) }
-                s.savedCustom = [cs]
-                s.localUndo = []
-                s.savedZone = [s.zone.clone()]
-                s.savedRc = [s.rcDefault]
-                let q = s.txnPath()
-                s.txn[0].sql.path = q
-                s.txn[0].tmp = s.tmp.clone()
-                s.txn[0].sql.sess = s.id
-                s.txn[0].sql.zone = s.zone.clone()
-                s.txn[0].sql.rules = s.rules
-                s.txn[0].sql.memMax = s.maxMem
-                s.txn[0].sql.ixMem = s.ixMem()
-                s.txn[0].cat = s.cat
+                s.pushTxnSaved()
             }
             return Ok(tagOnly("BEGIN"))
         }
         lexdb_sql.S_COMMIT {
             if len(s.txn) == 0 { return Ok(tagOnly("COMMIT")) }
             s.saves = []
-            // the deferred foreign key checks (9.85): one failing rolls back
-            if !s.failed && len(s.txn[0].sql.pending) > 0 {
-                let st = &s.st
-                let all: Option[[]str] = None
-                match checkPending(&st, mut &s.txn[0], &all, s.limits()) {
-                    Ok(_) {}
-                    Err(x) {
-                        let t = pop(mut &s.txn)
-                        s.tmpUndo(&t)
-                        s.st.abort(t)
-                        s.restore()
-                        return Err(lexdb_assert.atCommit(x))
-                    }
-                }
-            }
-            // its temporary tables' ON COMMIT (9.96) and materialized view ON COMMIT deltas
-            var kept: []str = []
-            if !s.failed && ((len(s.onCommit) > 0 && s.txn[0].hasWrites()) || len(s.txn[0].onCommit) > 0 || lexdb_mview.hasWork(s.id)) {
-                let st = &s.st
-                let have = collections.copyOf(&s.onCommit)
-                match onCommitDo(&st, mut &s.txn[0], &have, s.limits(), stmt) {
-                    Ok(k) { kept = k }
-                    Err(x) {
-                        lexdb_mview.clearTxn(s.id)
-                        let t = pop(mut &s.txn)
-                        s.tmpUndo(&t)
-                        s.st.abort(t)
-                        s.restore()
-                        return Err(x)
-                    }
-                }
-            } else {
-                kept = collections.copyOf(&s.onCommit)
-            }
+            let needSlow = !s.failed && (len(s.txn[0].sql.pending) > 0 || (len(s.onCommit) > 0 && s.txn[0].hasWrites()) || len(s.txn[0].onCommit) > 0 || lexdb_mview.hasWork(s.id))
+            let kept = if needSlow { try s.commitBlockSlow(stmt) } else { collections.copyOf(&s.onCommit) }
             let t = pop(mut &s.txn)
             if s.failed {
-                lexdb_mview.clearTxn(s.id)
                 s.failed = false
-                s.tmpUndo(&t)
-                s.st.abort(t)
-                s.restore()
+                s.abortPoppedTxn(t)
                 lexdb_stats.chgEnd(&s.st, s.id, false)
                 return Ok(tagOnly("ROLLBACK"))
             }
-            s.saved = []
-            s.savedPath = []
-            s.savedRoles = []
-            s.undoLocal()
-            s.savedCustom = []
-            s.savedZone = []
-            s.savedRc = []
+            s.clearTxnSaved()
             let ddl = t.tmpDdl
             match s.st.commit(t) {
                 Ok(_) {
@@ -17380,50 +17375,19 @@ fn (s: mut &Session) runStmt(stmt: &lexdb_sql.Stmt, params: &[]Val, ptypes: &[]i
             return Ok(tagOnly("COMMIT"))
         }
         lexdb_sql.S_ROLLBACK {
-            lexdb_mview.clearTxn(s.id)
             lexdb_trigger.clearScopes(s.id)
             if len(s.txn) > 0 {
-                let t = pop(mut &s.txn)
-                s.tmpUndo(&t)
-                s.st.abort(t)
+                s.abortPoppedTxn(pop(mut &s.txn))
+            } else {
+                lexdb_mview.clearTxn(s.id)
+                s.restore()
             }
             lexdb_stats.chgEnd(&s.st, s.id, false)
             s.failed = false
             s.saves = []
-            s.restore()
             return Ok(tagOnly("ROLLBACK"))
         }
-        lexdb_sql.S_SAVEPOINT, lexdb_sql.S_RELEASE, lexdb_sql.S_ROLLBACK_TO {
-            let what = if stmt.kind == lexdb_sql.S_SAVEPOINT { "SAVEPOINT" } else if stmt.kind == lexdb_sql.S_RELEASE { "RELEASE SAVEPOINT" } else { "ROLLBACK TO SAVEPOINT" }
-            if len(s.txn) == 0 { return Err(e("25P01", &(what + " can only be used in transaction blocks"))) }
-            if s.failed && stmt.kind != lexdb_sql.S_ROLLBACK_TO {
-                return Err(e("25P02", "current transaction is aborted, commands ignored until end of transaction block"))
-            }
-            if stmt.kind == lexdb_sql.S_SAVEPOINT {
-                append(mut &s.saves, SavePt{name: stmt.table.clone(), mark: s.txn[0].mark(), fresh: s.fresh})
-                return Ok(tagOnly("SAVEPOINT"))
-            }
-            var i = len(s.saves) - 1
-            while i >= 0 && s.saves[i].name != stmt.table { i -= 1 }
-            if i < 0 {
-                s.failed = true
-                return Err(e("3B001", &("savepoint \"" + stmt.table + "\" does not exist")))
-            }
-            if stmt.kind == lexdb_sql.S_RELEASE {
-                while len(s.saves) > i { let x = pop(mut &s.saves) }
-                return Ok(tagOnly("RELEASE"))
-            }
-            // ROLLBACK TO: its writes since, and the error if any, gone; it stays
-            s.txn[0].undoTo(s.saves[i].mark)
-            if s.pubDirty { s.st.syncDirty(mut &s.txn[0]) }
-            lexdb_mview.undoTo(s.id, s.saves[i].mark)
-            lexdb_trigger.undoTo(s.id, s.saves[i].mark)
-            if s.txn[0].tmpDdl { tmpChanged(&s.st, s.id) }          // (temporary objects' DDL may be gone, 9.96)
-            while len(s.saves) > i + 1 { let x = pop(mut &s.saves) }
-            s.failed = false
-            s.fresh = s.saves[i].fresh
-            return Ok(tagOnly("ROLLBACK"))
-        }
+        lexdb_sql.S_SAVEPOINT, lexdb_sql.S_RELEASE, lexdb_sql.S_ROLLBACK_TO { return s.runSavepointStmt(stmt) }
         else {}
     }
     if len(s.txn) > 0 {
@@ -17437,28 +17401,19 @@ fn (s: mut &Session) runStmt(stmt: &lexdb_sql.Stmt, params: &[]Val, ptypes: &[]i
             return r
         }
         let wcteW = lexdb_wcte.hasDmlWctes(stmt)
-        if s.readOnly && (isWrite(stmt.kind) || wcteW || (stmt.kind == lexdb_sql.S_COPY && stmt.copy.from)) && !s.tempWrite(stmt) {
-            s.failed = true
-            return Err(e("25006", &("cannot execute " + stmtName(if wcteW { lexdb_wcte.firstWriteKind(stmt) } else { stmt.kind }) + " in a read-only transaction")))
-        }
-        if s.readOnly && stmt.kind == lexdb_sql.S_SELECT && stmt.lockMode > 0 {
-            s.failed = true
-            return Err(e("25006", &("cannot execute SELECT " + lexdb_sql.lockName(stmt.lockMode) + " in a read-only transaction")))
+        if s.readOnly && ((isWrite(stmt.kind) || wcteW || (stmt.kind == lexdb_sql.S_COPY && stmt.copy.from)) && !s.tempWrite(stmt) || (stmt.kind == lexdb_sql.S_SELECT && stmt.lockMode > 0)) {
+            return Err(s.blockRoErr(stmt, wcteW))
         }
         let st = &s.st
-        // UPDATE and DELETE read the live tree: the rows they change are
-        // checked at COMMIT either way, and the latest is less often stale
         let isDirty = stmt.kind == lexdb_sql.S_SELECT && stmt.lockMode == 0 && (hasNoLock(stmt) || s.readUncommitted)
         var isLive = stmt.kind == lexdb_sql.S_UPDATE || stmt.kind == lexdb_sql.S_DELETE || stmt.kind == lexdb_sql.S_INSERT || stmt.kind == lexdb_sql.S_MERGE ||
                      wcteW || (stmt.kind == lexdb_sql.S_COPY && stmt.copy.from) || (stmt.kind == lexdb_sql.S_SELECT && (stmt.lockMode > 0 || isDirty))
-        if s.readOnly { isLive = false }       // (a temporary table's writes: its snapshot is the session's own, 9.96)
+        if s.readOnly { isLive = false }
         s.txn[0].live = isLive
         s.txn[0].dirty = isDirty
         let wasQuiet = s.txn[0].quiet
         if isDirty { s.txn[0].quiet = true }
         let rcSnap = s.txn[0].rc && !isLive && !s.readOnly
-        // (READ COMMITTED: a statement's own snapshot; DDL's reads noted on it, as a serializable block's, for the COMMIT's
-        // check: a row committed meanwhile that the change did not see, a NULL under SET NOT NULL, fails it)
         let rcNote = rcSnap && !rcPlain(stmt.kind)
         if rcSnap {
             if rcNote { s.txn[0].noteSnapReads(true) }
@@ -17475,7 +17430,6 @@ fn (s: mut &Session) runStmt(stmt: &lexdb_sql.Stmt, params: &[]Val, ptypes: &[]i
         let trgOn = isDmlTriggerStmt(stmt) && lexdb_trigger.storeHasAny(&s.st)
         let trgMark = if trgOn { s.txn[0].mark() } else { 0 }
         if trgOn { lexdb_trigger.pushScope(s.id, trgMark) }
-        // (READ COMMITTED: a statement that locks the rows it changes forgets its reads at its end, but for its checks')
         let rcForget = s.txn[0].rc && (stmt.kind == lexdb_sql.S_UPDATE || stmt.kind == lexdb_sql.S_DELETE || stmt.kind == lexdb_sql.S_MERGE ||
                                        wcteW || (stmt.kind == lexdb_sql.S_SELECT && stmt.lockMode > 0))
         if rcForget { s.txn[0].markKept(true) }
@@ -17495,28 +17449,11 @@ fn (s: mut &Session) runStmt(stmt: &lexdb_sql.Stmt, params: &[]Val, ptypes: &[]i
         }
         if r.isOk() && rcForget { s.txn[0].forgetScanReads(reads0) }
         if trgOn {
-            if r.isOk() {
-                match s.firePendingTriggers() {
-                    Ok(_) {}
-                    Err(x) {
-                        if len(s.txn) == 0 {
-                            return Err(x)
-                        }
-                        s.txn[0].undoTo(trgMark)
-                        lexdb_mview.undoTo(s.id, trgMark)
-                        if s.pubDirty { s.st.syncDirty(mut &s.txn[0]) }
-                        s.txn[0].live = false
-                        s.failed = true
-                        return Err(x)
-                    }
-                }
-            } else {
-                let _ = lexdb_trigger.popScope(s.id)
-            }
+            if r.isOk() { try s.finishBlockTriggers(trgMark) } else { let _ = lexdb_trigger.popScope(s.id) }
         }
         if len(s.txn) == 0 { return r }
         if s.pubDirty && r.isOk() && (isWrite(stmt.kind) || wcteW || (stmt.kind == lexdb_sql.S_COPY && stmt.copy.from)) { s.st.syncDirty(mut &s.txn[0]) }
-        if len(s.txn[0].onCommit) > 0 || lexdb_mview.hasStmtDeltas(s.id) { return s.blockEnd(stmt, r) }        // (its assertions, O23; materialized views; a temporary schema it made: TMP_MADE)
+        if len(s.txn[0].onCommit) > 0 || lexdb_mview.hasStmtDeltas(s.id) { return s.blockEnd(stmt, r) }
         s.txn[0].live = false
         if r.isErr() { s.failed = true }
         return r
@@ -17527,30 +17464,16 @@ fn (s: mut &Session) runStmt(stmt: &lexdb_sql.Stmt, params: &[]Val, ptypes: &[]i
     }
     var tries = 0
     let noticesWere = if NOTICE_ACTIVE > 0 { s.st.memo.get(&noticeKey(s.id)).unwrapOr("") } else { "" }
-    let lim = s.limits()                    // retries share the statement's time
+    let lim = s.limits()
     while true {
-        // A SELECT runs on a snapshot: it sees one state and never conflicts.
-        // It may be long, letting other sessions run (Run.tick) and commit
-        // meanwhile; run optimistically, it would conflict with them and
-        // run again (design/lexdb.md 9.15). A snapshot whose old versions
-        // went over their budget (72000) is tried again on a new one.
-        // (a SELECT that locks reads the latest, as UPDATE does). EXPLAIN
-        // too (optimizer 19): EXPLAIN ANALYZE runs only a SELECT, and on the same
-        // kind of transaction as the SELECT it shows, so that it shows what
-        // the SELECT does (the index-to-scan switch is off where reads are
-        // noted); EXPLAIN alone writes nothing
         let isDirty = stmt.kind == lexdb_sql.S_SELECT && stmt.lockMode == 0 && (hasNoLock(stmt) || s.readUncommitted)
         let explained = stmt.kind == lexdb_sql.S_EXPLAIN && len(stmt.inner) > 0 && stmt.inner[0].lockMode == 0 && !(stmt.ifFlag && lexdb_wcte.hasDmlWctes(&stmt.inner[0]))
         let snap = (stmt.kind == lexdb_sql.S_SELECT && stmt.lockMode == 0 && !isDirty && !lexdb_wcte.hasDmlWctes(stmt)) || explained || (stmt.kind == lexdb_sql.S_COPY && !stmt.copy.from)
         var t = if snap { try s.st.beginSnapshot() } else { lexdb_store.begin() }
         s.setUp(mut &t)
-        if isDirty {
-            t.dirty = true
-            t.quiet = true
-        }
+        if isDirty { t.dirty = true; t.quiet = true }
         lexdb_mview.clearTxn(s.id)
-        lexdb_stats.chgEnd(&s.st, s.id, false)          // (a try before that failed: its counts go, optimizer 44)
-        // (and its notices: those of the statements before kept)
+        lexdb_stats.chgEnd(&s.st, s.id, false)
         if NOTICE_ACTIVE > 0 {
             if len(noticesWere) > 0 { s.st.memo.put(&noticeKey(s.id), &noticesWere) } else { s.st.memo.del(&noticeKey(s.id)) }
         }
@@ -17563,21 +17486,14 @@ fn (s: mut &Session) runStmt(stmt: &lexdb_sql.Stmt, params: &[]Val, ptypes: &[]i
         match move(ran) {
             Ok(r) {
                 s.adopt(&t)
-                // its temporary tables' ON COMMIT (9.96) and materialized view deltas
                 var kept = collections.copyOf(&s.onCommit)
                 if (len(s.onCommit) > 0 && t.hasWrites()) || len(t.onCommit) > 0 || lexdb_mview.hasWork(s.id) {
-                    match onCommitDo(&s.st, mut &t, &kept, lim, stmt) {
+                    match s.finishAutoSlowCommit(stmt, mut &t, lim) {
                         Ok(k) { kept = k }
-                        Err(x) {
-                            lexdb_mview.clearTxn(s.id)
-                            s.tmpUndo(&t)
-                            s.st.abort(t)
-                            return Err(x)
-                        }
+                        Err(x) { s.st.abort(t); return Err(x) }
                     }
                 }
                 let ddl = t.tmpDdl
-                // (a temporary database's commit does not wait for the log to reach the disk: it goes at a crash anyway)
                 match s.st.commit(t) {
                     Ok(_) {
                         s.onCommit = kept
@@ -17587,8 +17503,6 @@ fn (s: mut &Session) runStmt(stmt: &lexdb_sql.Stmt, params: &[]Val, ptypes: &[]i
                     Err(x) {
                         if ddl { tmpChanged(&s.st, s.id) }
                         tries += 1
-                        // (a COPY whose data was read as it came, or that committed
-                        // batches, cannot run again)
                         if x.state != lexdb_base.S_CONFLICT || tries >= 10 || input.pull || stmt.copy.batchRows > 0 { return Err(x) }
                     }
                 }
@@ -17599,9 +17513,6 @@ fn (s: mut &Session) runStmt(stmt: &lexdb_sql.Stmt, params: &[]Val, ptypes: &[]i
                 s.tmpUndo(&t)
                 s.st.abort(t)
                 tries += 1
-                // (a COPY TO sent as it ran is not run again, nor a SELECT whose rows went out).
-                // A conflict found as it ran (it read the live tree: execIn's
-                // stale reads, 9.120) is run again, as one its commit finds is
                 let again = (snap && x.state == "72000") ||
                             (!snap && x.state == lexdb_base.S_CONFLICT && !input.pull && stmt.copy.batchRows == 0)
                 if !again || tries >= 10 || input.stream || sent { return Err(x) }
@@ -17891,6 +17802,167 @@ fn runsAgain(x: &DbErr, clashes: mut &int): bool {
 // in the open block (its first statement), or on its own.
 // The block's transaction keeps a snapshot on every way out: it is let go
 // only for the wait itself, and taken again before anything else.
+fn (s: mut &Session) waitAbortAuto(t: lexdb_store.Txn) {
+    lexdb_mview.clearTxn(s.id)
+    s.adopt(&t)
+    s.tmpUndo(&t)
+    s.st.abort(t)
+}
+
+fn (s: mut &Session) waitFinishBlockCte(
+    stmt: &lexdb_sql.Stmt, res: Res, params: &[]Val, ptypes: &[]int, lim: Limits, outerWrites: bool
+): Result[Res, DbErr] {
+    s.txn[0].live = outerWrites && !s.readOnly
+    let trgOn = isDmlTriggerStmt(stmt) && lexdb_trigger.storeHasAny(&s.st)
+    let trgMark = if trgOn { s.txn[0].mark() } else { 0 }
+    if trgOn { lexdb_trigger.pushScope(s.id, trgMark) }
+    let fr = execWithWctesPre(&s.st, mut &s.txn[0], stmt, res, params, ptypes, lim)
+    if trgOn {
+        if fr.isOk() {
+            match s.firePendingTriggers() {
+                Ok(_) {}
+                Err(x) {
+                    if len(s.txn) == 0 { return Err(x) }
+                    s.txn[0].undoTo(trgMark)
+                    lexdb_mview.undoTo(s.id, trgMark)
+                    s.txn[0].live = false
+                    return Err(x)
+                }
+            }
+        } else {
+            let _ = lexdb_trigger.popScope(s.id)
+        }
+    }
+    if len(s.txn) == 0 { return fr }
+    if len(s.txn[0].onCommit) > 0 || lexdb_mview.hasStmtDeltas(s.id) { return s.blockEnd(stmt, fr) }
+    s.txn[0].live = false
+    return fr
+}
+
+fn (s: mut &Session) waitCommitAutoCte(
+    stmt: &lexdb_sql.Stmt, t0: lexdb_store.Txn, fr: Res, lim: Limits, clashes: mut &int
+): Result[Option[Res], DbErr] {
+    var t = t0
+    s.adopt(&t)
+    var kept = collections.copyOf(&s.onCommit)
+    if (len(s.onCommit) > 0 && t.hasWrites()) || len(t.onCommit) > 0 || lexdb_mview.hasWork(s.id) {
+        match onCommitDo(&s.st, mut &t, &kept, lim, stmt) {
+            Ok(k) { kept = k }
+            Err(x) {
+                lexdb_mview.clearTxn(s.id)
+                s.tmpUndo(&t)
+                s.st.abort(t)
+                if runsAgain(&x, clashes) { return Ok(None) }
+                return Err(x)
+            }
+        }
+    }
+    let ddl = t.tmpDdl
+    match s.st.commit(t) {
+        Ok(_) {
+            s.onCommit = kept
+            lexdb_stats.chgEnd(&s.st, s.id, s.auto)
+            return Ok(Some(fr))
+        }
+        Err(x) {
+            if ddl { tmpChanged(&s.st, s.id) }
+            if runsAgain(&x, clashes) { return Ok(None) }
+            return Err(x)
+        }
+    }
+}
+
+fn (s: mut &Session) waitFinishAutoCte(
+    stmt: &lexdb_sql.Stmt, t0: lexdb_store.Txn, out: Res, params: &[]Val, ptypes: &[]int,
+    lim: Limits, outerWrites: bool, clashes: mut &int
+): Result[Option[Res], DbErr] {
+    var t = t0
+    if outerWrites { t.live = true }
+    if outerWrites && isDmlTriggerStmt(stmt) && lexdb_trigger.storeHasAny(&s.st) {
+        append(mut &s.txn, t)
+        lexdb_trigger.pushScope(s.id, 0)
+        let st2 = &s.st
+        let ran = execWithWctesPre(&st2, mut &s.txn[0], stmt, out, params, ptypes, lim)
+        if ran.isErr() {
+            let x = ran.unwrapErr()
+            let _ = lexdb_trigger.popScope(s.id)
+            if len(s.txn) > 0 { s.waitAbortAuto(pop(mut &s.txn)) } else { lexdb_mview.clearTxn(s.id) }
+            if runsAgain(&x, clashes) { return Ok(None) }
+            return Err(x)
+        }
+        match s.firePendingTriggers() {
+            Ok(_) {}
+            Err(x) {
+                if len(s.txn) > 0 { s.waitAbortAuto(pop(mut &s.txn)) } else { lexdb_mview.clearTxn(s.id) }
+                s.failed = false
+                if runsAgain(&x, clashes) { return Ok(None) }
+                return Err(x)
+            }
+        }
+        if len(s.txn) == 0 {
+            return Err(e("TS3609", "The transaction ended in the trigger. The batch has been aborted."))
+        }
+        return s.waitCommitAutoCte(stmt, pop(mut &s.txn), ran.unwrap(), lim, clashes)
+    }
+    let ran = execWithWctesPre(&s.st, mut &t, stmt, out, params, ptypes, lim)
+    if ran.isErr() {
+        let x = ran.unwrapErr()
+        s.waitAbortAuto(t)
+        if runsAgain(&x, clashes) { return Ok(None) }
+        return Err(x)
+    }
+    if outerWrites { t.live = false }
+    return s.waitCommitAutoCte(stmt, t, ran.unwrap(), lim, clashes)
+}
+
+type WaitStep = record {
+    done: bool; retry: bool; onlyDurable: bool; last: bool; res: Res
+}
+
+fn waitProbeTxn(
+    st: &lexdb_store.Store, stmt: &lexdb_sql.Stmt, waitStmt: &lexdb_sql.Stmt, t: mut &lexdb_store.Txn,
+    params: &[]Val, ptypes: &[]int, lim: Limits, pc: mut &PlanCache,
+    waitLocks: bool, writes: bool, inBlock: bool, ldl: int, lockEnd: int,
+    tries: mut &int, last: bool, seq: mut &int, relSeq: mut &int
+): Result[WaitStep, DbErr] {
+    var curLast = last
+    while true {
+        seq = t.snapshotSeq()
+        if waitLocks { relSeq = st.lockRelSeq() }
+        try waitShape(st, t, waitStmt)
+        if !inBlock && st.ro && (waitLocks || writes) { try roDefaultRefuses(st, t, stmt) }
+        if !waitLocks {
+            if inBlock || writes { t.openEnd = true }
+            let r = execIn(st, t, waitStmt, params, ptypes, lim, pc, &noInput(), noOut, noPull, noSink)
+            if inBlock || writes { t.openEnd = false }
+            let res = try r
+            return Ok(WaitStep{done: len(res.rows) > 0 || curLast, retry: false, onlyDurable: false, last: curLast, res: res})
+        }
+        var lr = try execWaitLock(st, t, waitStmt, params, ptypes, lim, pc, seq, lockEnd)
+        if lr.status == lexdb_waitlock.PROBE_WAITED {
+            if ldl != 0 && time.monotonicNs() > ldl { return Err(e("57014", "canceling statement due to statement timeout")) }
+            try st.renewSnapshot(t)
+            continue
+        }
+        if lr.status == lexdb_waitlock.PROBE_STALE {
+            tries += 1
+            if st.durableSeq() > seq && tries < 20 {
+                return Ok(WaitStep{done: false, retry: true, onlyDurable: false, last: curLast, res: tagOnly("")})
+            }
+            if curLast { return Ok(WaitStep{done: true, retry: false, onlyDurable: false, last: curLast, res: replace(mut &lr.res, tagOnly(""))}) }
+            return Ok(WaitStep{done: false, retry: false, onlyDurable: true, last: curLast, res: tagOnly("")})
+        }
+        if lr.status == lexdb_waitlock.PROBE_TIMED_OUT {
+            if ldl != 0 && time.monotonicNs() >= ldl { return Err(e("57014", "canceling statement due to statement timeout")) }
+            curLast = true
+            return Ok(WaitStep{done: true, retry: false, onlyDurable: false, last: true, res: replace(mut &lr.res, tagOnly(""))})
+        }
+        let rres = replace(mut &lr.res, tagOnly(""))
+        return Ok(WaitStep{done: len(rres.rows) > 0 || curLast, retry: false, onlyDurable: false, last: curLast, res: rres})
+    }
+    return Err(e("XX000", "unreachable"))
+}
+
 fn (s: mut &Session) waitForRun(stmt: &lexdb_sql.Stmt, params: &[]Val, ptypes: &[]int, pc: mut &PlanCache): Result[Res, DbErr] {
     let inBlock = len(s.txn) > 0
     let hasCte = lexdb_wcte.hasWaitCte(stmt)
@@ -17914,10 +17986,10 @@ fn (s: mut &Session) waitForRun(stmt: &lexdb_sql.Stmt, params: &[]Val, ptypes: &
     if ms < 0 || ms > WAITFOR_CAP_MS / waitStmt.waitMul { ms = WAITFOR_CAP_MS } else { ms = ms * waitStmt.waitMul }
     let lim = s.limits()
     let until = time.monotonicNs() + ms * 1000000
-    if inBlock { try s.st.renewSnapshot(mut &s.txn[0]) }      // BEGIN's snapshot: the block begins with the wait's end
+    if inBlock { try s.st.renewSnapshot(mut &s.txn[0]) }
     var last = false
     var tries = 0
-    var clashes = 0         // conflicts an autocommit statement has been run again for
+    var clashes = 0
     while true {
         let now = time.monotonicNs()
         let ldl = lexdb_pipe.deadlineNs(lim.deadline)
@@ -17931,292 +18003,47 @@ fn (s: mut &Session) waitForRun(stmt: &lexdb_sql.Stmt, params: &[]Val, ptypes: &
         var relSeq = if waitLocks { s.st.lockRelSeq() } else { 0 }
         var waitOnlyDurable = false
         if inBlock {
-            // its shape on the snapshot it runs on (the table may have changed while it waited)
-            try waitShape(&s.st, mut &s.txn[0], waitStmt)
-            seq = s.txn[0].snapshotSeq()
-            var res = tagOnly("")
-            var haveFinal = false
-            if waitLocks {
-                let lr = try execWaitLock(&s.st, mut &s.txn[0], waitStmt, params, ptypes, lim, pc, seq, lockEnd)
-                if lr.status == lexdb_waitlock.PROBE_WAITED {
-                    try s.st.renewSnapshot(mut &s.txn[0])
-                    continue
-                }
-                if lr.status == lexdb_waitlock.PROBE_STALE {
-                    tries += 1
-                    if s.st.durableSeq() > seq && tries < 20 {
-                        try s.st.renewSnapshot(mut &s.txn[0])
-                        continue
-                    }
-                    if last {
-                        res = lr.res
-                        haveFinal = true
-                    } else {
-                        waitOnlyDurable = true
-                    }
-                } else if lr.status == lexdb_waitlock.PROBE_TIMED_OUT {
-                    if ldl != 0 && time.monotonicNs() >= ldl { return Err(e("57014", "canceling statement due to statement timeout")) }
-                    last = true
-                    res = lr.res
-                    haveFinal = true
-                } else {
-                    res = lr.res
-                    haveFinal = len(res.rows) > 0 || last
-                }
-            } else {
-                // its reads noted, but not past the last key each read reached
-                // (Txn.openEnd): rows producers add after them do not fail the commit
-                s.txn[0].openEnd = true
-                let r = execIn(&s.st, mut &s.txn[0], waitStmt, params, ptypes, lim, pc, &noInput(), noOut, noPull, noSink)
-                s.txn[0].openEnd = false
-                res = try r
-                haveFinal = len(res.rows) > 0 || last
-            }
-            if haveFinal {
-                if !hasCte { return Ok(res) }
-                let isLive = outerWrites && !s.readOnly
-                s.txn[0].live = isLive
-                let trgOn = isDmlTriggerStmt(stmt) && lexdb_trigger.storeHasAny(&s.st)
-                let trgMark = if trgOn { s.txn[0].mark() } else { 0 }
-                if trgOn { lexdb_trigger.pushScope(s.id, trgMark) }
-                let fr = execWithWctesPre(&s.st, mut &s.txn[0], stmt, res, params, ptypes, lim)
-                if trgOn {
-                    if fr.isOk() {
-                        match s.firePendingTriggers() {
-                            Ok(_) {}
-                            Err(x) {
-                                if len(s.txn) == 0 { return Err(x) }
-                                s.txn[0].undoTo(trgMark)
-                                lexdb_mview.undoTo(s.id, trgMark)
-                                s.txn[0].live = false
-                                return Err(x)
-                            }
-                        }
-                    } else {
-                        let _ = lexdb_trigger.popScope(s.id)
-                    }
-                }
-                if len(s.txn) == 0 { return fr }
-                if len(s.txn[0].onCommit) > 0 || lexdb_mview.hasStmtDeltas(s.id) { return s.blockEnd(stmt, fr) }
-                s.txn[0].live = false
-                return fr
+            var stp = try waitProbeTxn(&s.st, stmt, waitStmt, mut &s.txn[0], params, ptypes, lim, pc, waitLocks, writes, true, ldl, lockEnd, mut &tries, last, mut &seq, mut &relSeq)
+            last = stp.last
+            waitOnlyDurable = stp.onlyDurable
+            if stp.retry { try s.st.renewSnapshot(mut &s.txn[0]); continue }
+            if stp.done {
+                let rres = replace(mut &stp.res, tagOnly(""))
+                if !hasCte { return Ok(rres) }
+                return s.waitFinishBlockCte(stmt, rres, params, ptypes, lim, outerWrites)
             }
         } else {
             var t = if writes { try s.st.beginBlock() } else { try s.st.beginSnapshot() }
             s.setUp(mut &t)
-            var out = tagOnly("")
-            var r: Result[Unit, DbErr] = Ok(Unit{})
-            var needRetryNow = false
-            var haveFinal = false
-            if waitLocks {
-                var doneLock = false
-                while !doneLock {
-                    seq = t.snapshotSeq()
-                    relSeq = s.st.lockRelSeq()
-                    r = waitShape(&s.st, mut &t, waitStmt)
-                    if r.isOk() && s.st.ro { r = roDefaultRefuses(&s.st, mut &t, stmt) }
-                    if r.isOk() {
-                        match execWaitLock(&s.st, mut &t, waitStmt, params, ptypes, lim, pc, seq, lockEnd) {
-                            Ok(lr) {
-                                if lr.status == lexdb_waitlock.PROBE_WAITED {
-                                    let nowW = time.monotonicNs()
-                                    if ldl != 0 && nowW > ldl {
-                                        r = Err(e("57014", "canceling statement due to statement timeout"))
-                                        doneLock = true
-                                    } else {
-                                        match s.st.renewSnapshot(mut &t) {
-                                            Ok(_) {}
-                                            Err(x) { r = Err(x); doneLock = true }
-                                        }
-                                    }
-                                } else if lr.status == lexdb_waitlock.PROBE_STALE {
-                                    tries += 1
-                                    if s.st.durableSeq() > seq && tries < 20 {
-                                        needRetryNow = true
-                                    } else if last {
-                                        out = lr.res
-                                        haveFinal = true
-                                    } else {
-                                        waitOnlyDurable = true
-                                    }
-                                    doneLock = true
-                                } else if lr.status == lexdb_waitlock.PROBE_TIMED_OUT {
-                                    if ldl != 0 && time.monotonicNs() >= ldl {
-                                        r = Err(e("57014", "canceling statement due to statement timeout"))
-                                    } else {
-                                        last = true
-                                        out = lr.res
-                                        haveFinal = true
-                                    }
-                                    doneLock = true
-                                } else {
-                                    out = lr.res
-                                    haveFinal = len(out.rows) > 0 || last
-                                    doneLock = true
-                                }
-                            }
-                            Err(x) { r = Err(x); doneLock = true }
-                        }
-                    } else {
-                        doneLock = true
-                    }
-                }
-            } else {
-                seq = t.snapshotSeq()
-                r = waitShape(&s.st, mut &t, waitStmt)
-                if r.isOk() && s.st.ro && writes { r = roDefaultRefuses(&s.st, mut &t, stmt) }
-                if r.isOk() {
-                    if writes { t.openEnd = true }
-                    match execIn(&s.st, mut &t, waitStmt, params, ptypes, lim, pc, &noInput(), noOut, noPull, noSink) {
-                        Ok(x) { out = x }
-                        Err(x) { r = Err(x) }
-                    }
-                    if writes { t.openEnd = false }
-                }
-                haveFinal = len(out.rows) > 0 || last
-            }
+            let pr = waitProbeTxn(&s.st, stmt, waitStmt, mut &t, params, ptypes, lim, pc, waitLocks, writes, false, ldl, lockEnd, mut &tries, last, mut &seq, mut &relSeq)
             s.adopt(&t)
-            if r.isErr() {
+            if pr.isErr() {
                 s.st.abort(t)
-                let x = r.unwrapErr()
+                let x = pr.unwrapErr()
                 tries += 1
-                // a snapshot too old (72000) is tried again on a new one, as a SELECT's
                 if x.state == "72000" && tries < 10 { continue }
                 if runsAgain(&x, mut &clashes) { continue }
                 return Err(x)
             }
-            if needRetryNow {
-                s.st.abort(t)
-                continue
-            }
-            if haveFinal {
+            var stp = pr.unwrap()
+            last = stp.last
+            waitOnlyDurable = stp.onlyDurable
+            if stp.retry { s.st.abort(t); continue }
+            if stp.done {
+                let rres = replace(mut &stp.res, tagOnly(""))
                 if !hasCte {
                     match s.st.commit(t) {
-                        Ok(_) { return Ok(out) }
-                        Err(x) {
-                            if runsAgain(&x, mut &clashes) { continue }
-                            return Err(x)
-                        }
+                        Ok(_) { return Ok(rres) }
+                        Err(x) { if runsAgain(&x, mut &clashes) { continue }; return Err(x) }
                     }
                 }
-                let trgOn = outerWrites && isDmlTriggerStmt(stmt) && lexdb_trigger.storeHasAny(&s.st)
-                if trgOn {
-                    t.live = true
-                    append(mut &s.txn, t)
-                    lexdb_trigger.pushScope(s.id, 0)
-                    let st2 = &s.st
-                    let ran = execWithWctesPre(&st2, mut &s.txn[0], stmt, out, params, ptypes, lim)
-                    match move(ran) {
-                        Ok(fr) {
-                            match s.firePendingTriggers() {
-                                Ok(_) {}
-                                Err(x) {
-                                    lexdb_mview.clearTxn(s.id)
-                                    if len(s.txn) > 0 {
-                                        let tx = pop(mut &s.txn)
-                                        s.adopt(&tx)
-                                        s.tmpUndo(&tx)
-                                        s.st.abort(tx)
-                                    }
-                                    s.failed = false
-                                    if runsAgain(&x, mut &clashes) { continue }
-                                    return Err(x)
-                                }
-                            }
-                            if len(s.txn) == 0 {
-                                return Err(e("TS3609", "The transaction ended in the trigger. The batch has been aborted."))
-                            }
-                            var kept = collections.copyOf(&s.onCommit)
-                            if (len(s.onCommit) > 0 && s.txn[0].hasWrites()) || len(s.txn[0].onCommit) > 0 || lexdb_mview.hasWork(s.id) {
-                                let st3 = &s.st
-                                match onCommitDo(&st3, mut &s.txn[0], &kept, lim, stmt) {
-                                    Ok(k) { kept = k }
-                                    Err(x) {
-                                        lexdb_mview.clearTxn(s.id)
-                                        let tx = pop(mut &s.txn)
-                                        s.adopt(&tx)
-                                        s.tmpUndo(&tx)
-                                        s.st.abort(tx)
-                                        if runsAgain(&x, mut &clashes) { continue }
-                                        return Err(x)
-                                    }
-                                }
-                            }
-                            let tx = pop(mut &s.txn)
-                            s.adopt(&tx)
-                            let ddl = tx.tmpDdl
-                            match s.st.commit(tx) {
-                                Ok(_) {
-                                    s.onCommit = kept
-                                    lexdb_stats.chgEnd(&s.st, s.id, s.auto)
-                                    return Ok(fr)
-                                }
-                                Err(x) {
-                                    if ddl { tmpChanged(&s.st, s.id) }
-                                    if runsAgain(&x, mut &clashes) { continue }
-                                    return Err(x)
-                                }
-                            }
-                        }
-                        Err(x) {
-                            let _ = lexdb_trigger.popScope(s.id)
-                            lexdb_mview.clearTxn(s.id)
-                            if len(s.txn) > 0 {
-                                let tx = pop(mut &s.txn)
-                                s.adopt(&tx)
-                                s.tmpUndo(&tx)
-                                s.st.abort(tx)
-                            }
-                            if runsAgain(&x, mut &clashes) { continue }
-                            return Err(x)
-                        }
-                    }
-                }
-                if outerWrites { t.live = true }
-                let ran = execWithWctesPre(&s.st, mut &t, stmt, out, params, ptypes, lim)
-                if outerWrites { t.live = false }
-                match move(ran) {
-                    Ok(fr) {
-                        s.adopt(&t)
-                        var kept = collections.copyOf(&s.onCommit)
-                        if (len(s.onCommit) > 0 && t.hasWrites()) || len(t.onCommit) > 0 || lexdb_mview.hasWork(s.id) {
-                            match onCommitDo(&s.st, mut &t, &kept, lim, stmt) {
-                                Ok(k) { kept = k }
-                                Err(x) {
-                                    lexdb_mview.clearTxn(s.id)
-                                    s.tmpUndo(&t)
-                                    s.st.abort(t)
-                                    if runsAgain(&x, mut &clashes) { continue }
-                                    return Err(x)
-                                }
-                            }
-                        }
-                        let ddl = t.tmpDdl
-                        match s.st.commit(t) {
-                            Ok(_) {
-                                s.onCommit = kept
-                                lexdb_stats.chgEnd(&s.st, s.id, s.auto)
-                                return Ok(fr)
-                            }
-                            Err(x) {
-                                if ddl { tmpChanged(&s.st, s.id) }
-                                if runsAgain(&x, mut &clashes) { continue }
-                                return Err(x)
-                            }
-                        }
-                    }
-                    Err(x) {
-                        lexdb_mview.clearTxn(s.id)
-                        s.tmpUndo(&t)
-                        s.st.abort(t)
-                        if runsAgain(&x, mut &clashes) { continue }
-                        return Err(x)
-                    }
+                match try s.waitFinishAutoCte(stmt, t, rres, params, ptypes, lim, outerWrites, mut &clashes) {
+                    Some(fr) { return Ok(fr) }
+                    None { continue }
                 }
             }
             s.st.abort(t)
         }
-        // no rows: wait for a flush (or a lock release for locking WAIT) to its time's end
         let ldl2 = lexdb_pipe.deadlineNs(lim.deadline)
         let end = if ldl2 != 0 && ldl2 < until { ldl2 } else { until }
         let left = (end - time.monotonicNs() + 999999) / 1000000
@@ -18227,7 +18054,7 @@ fn (s: mut &Session) waitForRun(stmt: &lexdb_sql.Stmt, params: &[]Val, ptypes: &
             if !woken {
                 if task.cancelled() { return Err(e("57014", "canceling statement: its session has ended")) }
                 if end != until && time.monotonicNs() >= end { return Err(e("57014", "canceling statement due to statement timeout")) }
-                last = true                 // its time is up, or the store is closing: one last run
+                last = true
             }
         } else if inBlock {
             try s.st.renewSnapshot(mut &s.txn[0])
@@ -26019,27 +25846,13 @@ fn mrLocal(navs: &[]MrNav, ids: &[]int, v: int): bool {
     return true
 }
 
-fn planMatch(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, m: &lexdb_sql.MatchRec, sel: mut &Sel, params: &[]Val,
-             sc: mut &Scope): Result[Unit, DbErr] {
+type MrKeys = record {
+    lpOrder: []Expr; keyX: []Expr; keyAt: []int; desc: []bool; nullsFirst: []bool
+    partCols: []int; ordCols: []int
+}
+
+fn planMatchKeys(m: &lexdb_sql.MatchRec, rw: &MrRw, nIn: int, sc: mut &Scope): Result[MrKeys, DbErr] {
     let d = m.dialect
-    var inCols: []lexdb_sql.ColDef = []
-    for o in sel.outs {
-        var c = lexdb_sql.colDef(&o.name, outType(&o), false)
-        c.spell = o.spell.clone()
-        c.coll = o.coll.clone()
-        append(mut &inCols, c)
-    }
-    let nIn = len(inCols)
-    var rvars: []str = []
-    for v in m.vars { append(mut &rvars, v.clone()) }
-    var rsubs: []lexdb_sql.MrSubset = []
-    for sb in m.subsets { append(mut &rsubs, lexdb_sql.MrSubset{name: sb.name.clone(), spell: sb.spell.clone(), vars: collections.copyOf(&sb.vars)}) }
-    var rw = MrRw{vars: rvars, subsets: rsubs, inCols: inCols, navs: [], d: d, inDefine: false, curVar: -1}
-    let unknown = fn(c: &str): DbErr {
-        return mrErr(d, 904, &("\"" + strings.toUpperAscii(&(c.toStr())) + "\": invalid identifier"), "42703", 207, &("column \"" + c + "\" does not exist"))
-    }
-    // keys: PARTITION BY, then ORDER BY (the plan's, lpOrder: as resolved;
-    // the planner's, keyX: collation keys)
     var lpOrder: []Expr = []
     var keyX: []Expr = []
     var keyAt: []int = []
@@ -26049,7 +25862,9 @@ fn planMatch(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, m: &lexdb_sql.Ma
     var ordCols: []int = []
     for pn in m.part {
         let at = lexdb_bind.colIndex(&rw.inCols, &pn)
-        if at < 0 { return Err(unknown(&pn)) }
+        if at < 0 {
+            return Err(mrErr(d, 904, &("\"" + strings.toUpperAscii(&(pn.toStr())) + "\": invalid identifier"), "42703", 207, &("column \"" + pn + "\" does not exist")))
+        }
         append(mut &partCols, at)
         let r = try lexdb_bind.resolve(&Expr.Col(pn.toStr(), -1), &rw.inCols, nIn, mut &sc.names)
         let k = lexdb_bind.exprKind(&r, &rw.inCols, &sc.names)
@@ -26072,18 +25887,12 @@ fn planMatch(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, m: &lexdb_sql.Ma
             else {}
         }
     }
-    // the pattern
-    let cr = lexdb_match.compile(&m.pattern, len(m.vars))
-    if cr.isErr() {
-        if cr.unwrapErr() == lexdb_match.CE_EMPTY_LOOP {
-            return Err(mrErr(d, 62513, "Quantified subpatterns that can have empty matches are not yet supported.", "0A000", 0,
-                             "quantified subpatterns that can have empty matches are not supported"))
-        }
-        return Err(mrErr(d, 62518, "MATCH_RECOGNIZE pattern is too large.", "54001", 0, "MATCH_RECOGNIZE pattern is too large"))
-    }
-    let prog = cr.unwrap()
-    // DEFINE (the plan's, lpDefs: as resolved, navigations marked; the
-    // planner's, defs: the marks as slots)
+    return Ok(MrKeys{lpOrder: lpOrder, keyX: keyX, keyAt: keyAt, desc: desc, nullsFirst: nullsFirst, partCols: partCols, ordCols: ordCols})
+}
+
+type MrDefs = record { lpDefs: []Option[Expr]; defs: []Option[Expr]; defNavs: [][]int; local: bool }
+
+fn planMatchDefines(m: &lexdb_sql.MatchRec, rw: mut &MrRw, nIn: int, sc: mut &Scope): Result[MrDefs, DbErr] {
     var lpDefs: []Option[Expr] = []
     var defs: []Option[Expr] = []
     var defNavs: [][]int = []
@@ -26092,17 +25901,15 @@ fn planMatch(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, m: &lexdb_sql.Ma
         var found = -1
         for i in 0..len(m.defines) { if m.defines[i].v == v { found = i } }
         if found < 0 {
-            append(mut &defs, None)
-            append(mut &lpDefs, None)
-            append(mut &defNavs, [])
+            append(mut &defs, None); append(mut &lpDefs, None); append(mut &defNavs, [])
             continue
         }
         rw.inDefine = true
         rw.curVar = v
         let n0 = len(rw.navs)
-        let e1 = try mrRewrite(&m.defines[found].cond, mut &rw, 0)
+        let e1 = try mrRewrite(&m.defines[found].cond, rw, 0)
         let e2 = try lexdb_bind.resolve(&e1, &rw.inCols, nIn, mut &sc.names)
-        let e3 = try mrSlots(&e2, mut &rw)
+        let e3 = try mrSlots(&e2, rw)
         var ids: []int = []
         for k in n0..len(rw.navs) { append(mut &ids, k) }
         if !mrLocal(&rw.navs, &ids, v) { local = false }
@@ -26111,7 +25918,12 @@ fn planMatch(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, m: &lexdb_sql.Ma
         append(mut &defNavs, ids)
     }
     rw.inDefine = false
-    // MEASURES (lpMeas and meas as DEFINE's)
+    return Ok(MrDefs{lpDefs: lpDefs, defs: defs, defNavs: defNavs, local: local})
+}
+
+type MrMeas = record { lpMeas: []Expr; meas: []Expr; measNavs: [][]int; measOuts: []OutCol }
+
+fn planMatchMeasures(m: &lexdb_sql.MatchRec, rw: mut &MrRw, nIn: int, sc: mut &Scope): Result[MrMeas, DbErr] {
     var lpMeas: []Expr = []
     var meas: []Expr = []
     var measNavs: [][]int = []
@@ -26119,17 +25931,16 @@ fn planMatch(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, m: &lexdb_sql.Ma
     for it in m.measures {
         let n0 = len(rw.navs)
         let x = match it.expr { Some(y) { lexdb_sql.cloneExpr(&y) } None { Expr.Lit(Val.Null) } }
-        let e1 = try mrRewrite(&x, mut &rw, 0)
+        let e1 = try mrRewrite(&x, rw, 0)
         let e2 = try lexdb_bind.resolve(&e1, &rw.inCols, nIn, mut &sc.names)
         let plain = mrUnmark(&e2)
-        let e3 = try mrSlots(&e2, mut &rw)
+        let e3 = try mrSlots(&e2, rw)
         var ids: []int = []
         for k in n0..len(rw.navs) { append(mut &ids, k) }
         let pt = lexdb_bind.ptypesOf(&sc.names)
         var oid = lexdb_plan.exprOid(&plain, &rw.inCols, &pt)
-        var sc2 = exprScale(&plain, &rw.inCols)
-        var cname = lexdb_bind.exprColl(&plain, &rw.inCols, &sc.names).name
-        // CLASSIFIER is text in every door, MATCH_NUMBER and COUNT are int8
+        let sc2 = exprScale(&plain, &rw.inCols)
+        let cname = lexdb_bind.exprColl(&plain, &rw.inCols, &sc.names).name
         var isCls = false
         var isMno = false
         match e1 {
@@ -26149,28 +25960,26 @@ fn planMatch(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, m: &lexdb_sql.Ma
         append(mut &measNavs, ids)
         append(mut &measOuts, OutCol{name: it.alias.clone(), oid: oid, spell: it.spell.clone(), coll: if isCls || isMno { "" } else { cname }, scale: sc2})
     }
-    // the output columns
+    return Ok(MrMeas{lpMeas: lpMeas, meas: meas, measNavs: measNavs, measOuts: measOuts})
+}
+
+type MrOuts = record { outs: []OutCol; outFrom: []int }
+
+fn planMatchOutputs(
+    m: &lexdb_sql.MatchRec, sel: &Sel, nIn: int, partCols: &[]int, ordCols: &[]int, measOuts: &[]OutCol
+): Result[MrOuts, DbErr] {
+    let d = m.dialect
     var outs: []OutCol = []
     var outFrom: []int = []
-    for j in partCols {
-        append(mut &outs, sel.outs[j].clone())
-        append(mut &outFrom, j)
-    }
+    for j in partCols { append(mut &outs, sel.outs[j].clone()); append(mut &outFrom, j) }
     if m.rows != lexdb_sql.MR_ONE {
-        for j in ordCols {
-            append(mut &outs, sel.outs[j].clone())
-            append(mut &outFrom, j)
-        }
+        for j in ordCols { append(mut &outs, sel.outs[j].clone()); append(mut &outFrom, j) }
     }
-    for i in 0..len(measOuts) {
-        append(mut &outs, measOuts[i].clone())
-        append(mut &outFrom, -1 - i)
-    }
+    for i in 0..len(measOuts) { append(mut &outs, measOuts[i].clone()); append(mut &outFrom, -1 - i) }
     if m.rows != lexdb_sql.MR_ONE {
         for j in 0..nIn {
-            if lexdb_plan.hasIdx(&partCols, j) || lexdb_plan.hasIdx(&ordCols, j) { continue }
-            append(mut &outs, sel.outs[j].clone())
-            append(mut &outFrom, j)
+            if lexdb_plan.hasIdx(partCols, j) || lexdb_plan.hasIdx(ordCols, j) { continue }
+            append(mut &outs, sel.outs[j].clone()); append(mut &outFrom, j)
         }
     }
     if len(outs) == 0 {
@@ -26186,7 +25995,38 @@ fn planMatch(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, m: &lexdb_sql.Ma
             }
         }
     }
-    // AFTER MATCH SKIP TO: the variables named
+    return Ok(MrOuts{outs: outs, outFrom: outFrom})
+}
+
+fn planMatch(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, m: &lexdb_sql.MatchRec, sel: mut &Sel, params: &[]Val,
+             sc: mut &Scope): Result[Unit, DbErr] {
+    let d = m.dialect
+    var inCols: []lexdb_sql.ColDef = []
+    for o in sel.outs {
+        var c = lexdb_sql.colDef(&o.name, outType(&o), false)
+        c.spell = o.spell.clone()
+        c.coll = o.coll.clone()
+        append(mut &inCols, c)
+    }
+    let nIn = len(inCols)
+    var rvars: []str = []
+    for v in m.vars { append(mut &rvars, v.clone()) }
+    var rsubs: []lexdb_sql.MrSubset = []
+    for sb in m.subsets { append(mut &rsubs, lexdb_sql.MrSubset{name: sb.name.clone(), spell: sb.spell.clone(), vars: collections.copyOf(&sb.vars)}) }
+    var rw = MrRw{vars: rvars, subsets: rsubs, inCols: inCols, navs: [], d: d, inDefine: false, curVar: -1}
+    var ks = try planMatchKeys(m, &rw, nIn, sc)
+    let cr = lexdb_match.compile(&m.pattern, len(m.vars))
+    if cr.isErr() {
+        if cr.unwrapErr() == lexdb_match.CE_EMPTY_LOOP {
+            return Err(mrErr(d, 62513, "Quantified subpatterns that can have empty matches are not yet supported.", "0A000", 0,
+                             "quantified subpatterns that can have empty matches are not supported"))
+        }
+        return Err(mrErr(d, 62518, "MATCH_RECOGNIZE pattern is too large.", "54001", 0, "MATCH_RECOGNIZE pattern is too large"))
+    }
+    let prog = cr.unwrap()
+    var df = try planMatchDefines(m, mut &rw, nIn, sc)
+    var ms = try planMatchMeasures(m, mut &rw, nIn, sc)
+    var mo = try planMatchOutputs(m, sel, nIn, &ks.partCols, &ks.ordCols, &ms.measOuts)
     var skipSet: []bool = array(len(m.vars), false)
     if len(m.skipTo) > 0 {
         let k = mrVarIndexE(&m.vars, &m.skipTo)
@@ -26194,14 +26034,16 @@ fn planMatch(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, m: &lexdb_sql.Ma
             for s in m.subsets { if s.name == m.skipTo { for v in s.vars { skipSet[v] = true } } }
         }
     }
-    // the logical plan: Match over the Sel's, with the clauses as resolved
-    let mdef = lexdb_bind.MatchDef{part: collections.copyOf(&partCols), order: lpOrder, desc: collections.copyOf(&desc), nullsFirst: collections.copyOf(&nullsFirst),
-                                   defs: lpDefs, meas: lpMeas}
-    sel.lp = lexdb_bind.LPlan.Match(replace(mut &sel.lp, lexdb_bind.noPlan()), mdef, outBCols(&outs))
-    let pl = MrPlan{inCols: replace(mut &rw.inCols, []), keyX: keyX, keyAt: keyAt, np: len(m.part), desc: desc, nullsFirst: nullsFirst,
-                    prog: prog, shown: collections.copyOf(&m.shown), navs: replace(mut &rw.navs, []), defs: defs, defNavs: defNavs, meas: meas,
-                    measNavs: measNavs, local: local, rows: m.rows, skip: m.skip, skipSet: skipSet, outs: outs, outFrom: outFrom,
-                    dialect: d, text: lexdb_sql.mrText(m)}
+    let mdef = lexdb_bind.MatchDef{part: replace(mut &ks.partCols, []), order: replace(mut &ks.lpOrder, []),
+                                   desc: collections.copyOf(&ks.desc), nullsFirst: collections.copyOf(&ks.nullsFirst),
+                                   defs: replace(mut &df.lpDefs, []), meas: replace(mut &ms.lpMeas, [])}
+    sel.lp = lexdb_bind.LPlan.Match(replace(mut &sel.lp, lexdb_bind.noPlan()), mdef, outBCols(&mo.outs))
+    let pl = MrPlan{inCols: replace(mut &rw.inCols, []), keyX: replace(mut &ks.keyX, []), keyAt: replace(mut &ks.keyAt, []), np: len(m.part),
+                    desc: replace(mut &ks.desc, []), nullsFirst: replace(mut &ks.nullsFirst, []), prog: prog,
+                    shown: collections.copyOf(&m.shown), navs: replace(mut &rw.navs, []), defs: replace(mut &df.defs, []),
+                    defNavs: replace(mut &df.defNavs, []), meas: replace(mut &ms.meas, []), measNavs: replace(mut &ms.measNavs, []),
+                    local: df.local, rows: m.rows, skip: m.skip, skipSet: skipSet, outs: replace(mut &mo.outs, []),
+                    outFrom: replace(mut &mo.outFrom, []), dialect: d, text: lexdb_sql.mrText(m)}
     append(mut &sel.mr, pl)
     return Ok(Unit{})
 }
@@ -28253,6 +28095,68 @@ fn findOraTrigger(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, rawName: &s
     return Ok(None)
 }
 
+fn validatePgTriggerRules(
+    t: &Table, isView: bool, timing: int, events: int, level: int,
+    refOld: &str, refNew: &str, whenExpr: &str, updCols: &[]str
+): Result[Unit, DbErr] {
+    if !isView && timing == lexdb_trigger.TT_INSTEAD_OF {
+        return Err(e("42809", &("\"" + lexdb_sql.baseName(&t.name) + "\" is a table: tables cannot have INSTEAD OF triggers")))
+    }
+    if isView {
+        if (events & lexdb_trigger.TE_TRUNCATE) != 0 {
+            return Err(e("42809", &("\"" + lexdb_sql.baseName(&t.name) + "\" is a view: views cannot have TRUNCATE triggers")))
+        }
+        if timing == lexdb_trigger.TT_INSTEAD_OF {
+            if level != lexdb_trigger.TL_ROW { return Err(e("42809", "view INSTEAD OF triggers must be FOR EACH ROW")) }
+            if len(whenExpr) > 0 { return Err(e("0A000", "INSTEAD OF triggers cannot have WHEN conditions")) }
+            if len(updCols) > 0 { return Err(e("0A000", "INSTEAD OF UPDATE triggers cannot have column lists")) }
+        } else if level == lexdb_trigger.TL_ROW {
+            return Err(e("42809", &("\"" + lexdb_sql.baseName(&t.name) + "\" is a view: views cannot have row-level BEFORE or AFTER triggers")))
+        }
+    }
+    if (events & lexdb_trigger.TE_TRUNCATE) != 0 && level == lexdb_trigger.TL_ROW {
+        return Err(e("42809", "TRUNCATE FOR EACH ROW triggers are not supported"))
+    }
+    if len(refOld) > 0 || len(refNew) > 0 {
+        if timing != lexdb_trigger.TT_AFTER { return Err(e("0A000", "transition tables cannot be specified for triggers with timing other than AFTER")) }
+        if len(updCols) > 0 { return Err(e("0A000", "transition tables cannot be specified for triggers with column lists")) }
+        if len(refOld) > 0 && (events & (lexdb_trigger.TE_UPDATE | lexdb_trigger.TE_DELETE)) == 0 {
+            return Err(e("0A000", "OLD TABLE transition relation is only allowed for UPDATE or DELETE triggers"))
+        }
+        if len(refNew) > 0 && (events & (lexdb_trigger.TE_INSERT | lexdb_trigger.TE_UPDATE)) == 0 {
+            return Err(e("0A000", "NEW TABLE transition relation is only allowed for INSERT or UPDATE triggers"))
+        }
+    }
+    for cn in updCols {
+        if lexdb_bind.colIndex(&t.cols, &cn) < 0 {
+            return Err(e("42703", &("column \"" + cn + "\" of relation \"" + lexdb_sql.baseName(&t.name) + "\" does not exist")))
+        }
+    }
+    return Ok(Unit{})
+}
+
+fn resolvePgTriggerFn(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, alias: &str): Result[str, DbErr] {
+    var fnKey = alias.toStr()
+    var fnOpt: Option[lexdb_sql.Routine] = None
+    let list = if lexdb_sql.isQual(&fnKey) { try lexdb_routine.find(st, txn, lexdb_sql.RD_PG, &fnKey) }
+               else { try lexdb_routine.routinesIn(st, txn, lexdb_sql.RD_PG, &fnKey) }
+    for r in list {
+        if r.kind == lexdb_sql.RK_FUNC && lexdb_routine.sigOf(&r) == "" {
+            if !lexdb_sql.isQual(&fnKey) { fnKey = r.key.clone() }
+            fnOpt = Some(r)
+            break
+        }
+    }
+    let fnDef = match fnOpt {
+        Some(r) { r }
+        None { return Err(e("42883", &("function " + lexdb_sql.shown(alias) + "() does not exist"))) }
+    }
+    if fnDef.ret.oid != 2279 {
+        return Err(e("42809", &("function " + lexdb_sql.shown(&fnKey) + " must return type trigger")))
+    }
+    return Ok(fnKey)
+}
+
 fn createPgTrigger(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt): Result[Res, DbErr] {
     var t = match try findTable(st, txn, &s.table) {
         Some(tb) { tb }
@@ -28270,71 +28174,8 @@ fn createPgTrigger(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_
     let refNew = parts[6].toStr()
     let whenExpr = parts[7].toStr()
     let isView = len(t.view) > 0
-
-    // Validate PG trigger rules
-    if !isView && timing == lexdb_trigger.TT_INSTEAD_OF {
-        return Err(e("42809", &("\"" + lexdb_sql.baseName(&t.name) + "\" is a table: tables cannot have INSTEAD OF triggers")))
-    }
-    if isView {
-        if (events & lexdb_trigger.TE_TRUNCATE) != 0 {
-            return Err(e("42809", &("\"" + lexdb_sql.baseName(&t.name) + "\" is a view: views cannot have TRUNCATE triggers")))
-        }
-        if timing == lexdb_trigger.TT_INSTEAD_OF {
-            if level != lexdb_trigger.TL_ROW {
-                return Err(e("42809", "view INSTEAD OF triggers must be FOR EACH ROW"))
-            }
-            if len(whenExpr) > 0 {
-                return Err(e("0A000", "INSTEAD OF triggers cannot have WHEN conditions"))
-            }
-            if len(s.names) > 0 {
-                return Err(e("0A000", "INSTEAD OF UPDATE triggers cannot have column lists"))
-            }
-        } else if level == lexdb_trigger.TL_ROW {
-            return Err(e("42809", &("\"" + lexdb_sql.baseName(&t.name) + "\" is a view: views cannot have row-level BEFORE or AFTER triggers")))
-        }
-    }
-    if (events & lexdb_trigger.TE_TRUNCATE) != 0 && level == lexdb_trigger.TL_ROW {
-        return Err(e("42809", "TRUNCATE FOR EACH ROW triggers are not supported"))
-    }
-    if len(refOld) > 0 || len(refNew) > 0 {
-        if timing != lexdb_trigger.TT_AFTER {
-            return Err(e("0A000", "transition tables cannot be specified for triggers with timing other than AFTER"))
-        }
-        if len(s.names) > 0 {
-            return Err(e("0A000", "transition tables cannot be specified for triggers with column lists"))
-        }
-        if len(refOld) > 0 && (events & (lexdb_trigger.TE_UPDATE | lexdb_trigger.TE_DELETE)) == 0 {
-            return Err(e("0A000", "OLD TABLE transition relation is only allowed for UPDATE or DELETE triggers"))
-        }
-        if len(refNew) > 0 && (events & (lexdb_trigger.TE_INSERT | lexdb_trigger.TE_UPDATE)) == 0 {
-            return Err(e("0A000", "NEW TABLE transition relation is only allowed for INSERT or UPDATE triggers"))
-        }
-    }
-    // Validate UPDATE OF column list
-    for cn in s.names {
-        if lexdb_bind.colIndex(&t.cols, &cn) < 0 {
-            return Err(e("42703", &("column \"" + cn + "\" of relation \"" + lexdb_sql.baseName(&t.name) + "\" does not exist")))
-        }
-    }
-    // Resolve trigger function (must exist with 0 args and return trigger OID 2279)
-    var fnKey = s.alias.clone()
-    var fnOpt: Option[lexdb_sql.Routine] = None
-    if lexdb_sql.isQual(&fnKey) {
-        for r in try lexdb_routine.find(st, txn, lexdb_sql.RD_PG, &fnKey) {
-            if r.kind == lexdb_sql.RK_FUNC && lexdb_routine.sigOf(&r) == "" { fnOpt = Some(r); break }
-        }
-    } else {
-        for r in try lexdb_routine.routinesIn(st, txn, lexdb_sql.RD_PG, &fnKey) {
-            if r.kind == lexdb_sql.RK_FUNC && lexdb_routine.sigOf(&r) == "" { fnKey = r.key.clone(); fnOpt = Some(r); break }
-        }
-    }
-    let fnDef = match fnOpt {
-        Some(r) { r }
-        None { return Err(e("42883", &("function " + lexdb_sql.shown(&s.alias) + "() does not exist"))) }
-    }
-    if fnDef.ret.oid != 2279 {
-        return Err(e("42809", &("function " + lexdb_sql.shown(&fnKey) + " must return type trigger")))
-    }
+    try validatePgTriggerRules(&t, isView, timing, events, level, &refOld, &refNew, &whenExpr, &s.names)
+    let fnKey = try resolvePgTriggerFn(st, txn, &s.alias)
 
     var tr = lexdb_trigger.emptyTrigger()
     tr.dialect = lexdb_trigger.TD_PG
@@ -28401,13 +28242,7 @@ fn dropTrigger(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.
                 Some(tr) {
                     lexdb_trigger.del(txn, &tr.key)
                     match try byKeyOpt(st, txn, &tr.target) {
-                        Some(t0) {
-                            if len(t0.view) == 0 {
-                                var t = t0
-                                dropKey(mut &t.refBy, &lexdb_trigger.trgKey(&tr.key))
-                                try putTable(txn, &t)
-                            }
-                        }
+                        Some(t0) { var t = t0; try rekeyTriggerTable(txn, mut &t, &tr.key, "") }
                         None {}
                     }
                 }
@@ -28439,10 +28274,7 @@ fn dropTrigger(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.
         match try lexdb_trigger.get(st, txn, &key) {
             Some(tr) {
                 lexdb_trigger.del(txn, &tr.key)
-                if len(t.view) == 0 {
-                    dropKey(mut &t.refBy, &lexdb_trigger.trgKey(&tr.key))
-                    try putTable(txn, &t)
-                }
+                try rekeyTriggerTable(txn, mut &t, &tr.key, "")
             }
             None {
                 if s.ifFlag {
@@ -28461,13 +28293,7 @@ fn dropTrigger(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.
             Some(tr) {
                 lexdb_trigger.del(txn, &tr.key)
                 match try byKeyOpt(st, txn, &tr.target) {
-                    Some(t0) {
-                        if len(t0.view) == 0 {
-                            var tb = t0
-                            dropKey(mut &tb.refBy, &lexdb_trigger.trgKey(&tr.key))
-                            try putTable(txn, &tb)
-                        }
-                    }
+                    Some(t0) { var tb = t0; try rekeyTriggerTable(txn, mut &tb, &tr.key, "") }
                     None {}
                 }
             }
@@ -28483,138 +28309,134 @@ fn dropTrigger(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.
     return Err(e("0A000", "lexdb: DROP TRIGGER is not supported in this dialect yet"))
 }
 
-fn alterTrigger(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt): Result[Res, DbErr] {
-    if s.mdialect == lexdb_sql.MD_ORA {
-        if s.alias == "enable_all" || s.alias == "disable_all" {
-            let enable = s.alias == "enable_all"
-            let t = match try findTable(st, txn, &s.table) {
-                Some(tb) { tb }
-                None { return Err(e("ORA00942", "table or view does not exist")) }
-            }
-            for tr0 in try lexdb_trigger.onTarget(st, txn, &t) {
-                if tr0.dialect != lexdb_trigger.TD_ORA { continue }
-                var tr = tr0.clone()
-                tr.enabled = enable
-                try lexdb_trigger.put(st, txn, &tr)
-            }
-            try bumpCatalog(st, txn)
-            return Ok(tagOnly("ALTER TABLE"))
-        }
-        var tr = match try findOraTrigger(st, txn, &s.table) {
-            Some(x) { x }
-            None { return Err(e("ORA04080", &("trigger '" + strings.toUpperAscii(&lexdb_sql.baseName(&s.table)) + "' does not exist"))) }
-        }
-        if s.alias == "enable" || s.alias == "disable" {
-            tr.enabled = s.alias == "enable"
-            try lexdb_trigger.put(st, txn, &tr)
-            try bumpCatalog(st, txn)
-            return Ok(tagOnly("ALTER TRIGGER"))
-        }
-        if s.alias == "compile" {
-            try validateOraTrigBody(&tr.body)
-            return Ok(tagOnly("ALTER TRIGGER"))
-        }
-        if s.alias == "rename" && len(s.names) > 0 {
-            let newNm = &s.names[0]
-            let newScope = lexdb_sql.qual(&tr.schema, newNm)
-            let newKey = lexdb_trigger.makeKey(lexdb_trigger.TD_ORA, &newScope)
-            if newKey != tr.key && (try lexdb_trigger.get(st, txn, &newKey)).isSome() {
-                return Err(e("ORA04081", &("trigger '" + strings.toUpperAscii(newNm) + "' already exists")))
-            }
-            let oldKey = tr.key.clone()
-            lexdb_trigger.del(txn, &oldKey)
-            tr.name = newNm.clone()
-            tr.spell = strings.toUpperAscii(newNm)
-            tr.key = newKey.clone()
-            tr.oid = lexdb_trigger.makeOid(&newKey)
-            try lexdb_trigger.put(st, txn, &tr)
-            match try byKeyOpt(st, txn, &tr.target) {
-                Some(t0) {
-                    if len(t0.view) == 0 {
-                        var tb = t0
-                        dropKey(mut &tb.refBy, &lexdb_trigger.trgKey(&oldKey))
-                        addKey(mut &tb.refBy, &lexdb_trigger.trgKey(&newKey))
-                        try putTable(txn, &tb)
-                    }
-                }
-                None {}
-            }
-            try bumpCatalog(st, txn)
-            return Ok(tagOnly("ALTER TRIGGER"))
-        }
-        return Err(e("ORA00922", "missing or invalid option"))
+fn rekeyTriggerTable(txn: mut &lexdb_store.Txn, t: mut &Table, oldKey: &str, newKey: &str): Result[Unit, DbErr] {
+    if len(t.view) == 0 {
+        dropKey(mut &t.refBy, &lexdb_trigger.trgKey(oldKey))
+        if len(newKey) > 0 { addKey(mut &t.refBy, &lexdb_trigger.trgKey(newKey)) }
+        try putTable(txn, t)
     }
-    if s.mdialect == lexdb_sql.MD_PG && s.alias == "rename" {
-        var t = match try findTable(st, txn, &s.table) {
+    return Ok(Unit{})
+}
+
+fn alterOraTrigger(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt): Result[Res, DbErr] {
+    if s.alias == "enable_all" || s.alias == "disable_all" {
+        let enable = s.alias == "enable_all"
+        let t = match try findTable(st, txn, &s.table) {
             Some(tb) { tb }
-            None { return Err(e("42P01", &("relation \"" + lexdb_sql.shown(&s.table) + "\" does not exist"))) }
+            None { return Err(e("ORA00942", "table or view does not exist")) }
         }
-        let oldNm = &s.names[0]
-        let newNm = &s.names[1]
-        let newSp = if len(s.spells) > 1 && len(s.spells[1]) > 0 { s.spells[1].clone() } else { newNm.clone() }
-        let oldKey = lexdb_trigger.makeKey(lexdb_trigger.TD_PG, &(t.name + "\x00" + oldNm))
-        var tr = match try lexdb_trigger.get(st, txn, &oldKey) {
-            Some(x) { x }
-            None { return Err(e("42704", &("trigger \"" + oldNm + "\" for table \"" + lexdb_sql.baseName(&t.name) + "\" does not exist"))) }
+        for tr0 in try lexdb_trigger.onTarget(st, txn, &t) {
+            if tr0.dialect != lexdb_trigger.TD_ORA { continue }
+            var tr = tr0.clone()
+            tr.enabled = enable
+            try lexdb_trigger.put(st, txn, &tr)
         }
-        let newKey = lexdb_trigger.makeKey(lexdb_trigger.TD_PG, &(t.name + "\x00" + newNm))
-        if newKey != oldKey && (try lexdb_trigger.get(st, txn, &newKey)).isSome() {
-            return Err(e("42710", &("trigger \"" + newNm + "\" for relation \"" + lexdb_sql.baseName(&t.name) + "\" already exists")))
+        try bumpCatalog(st, txn)
+        return Ok(tagOnly("ALTER TABLE"))
+    }
+    var tr = match try findOraTrigger(st, txn, &s.table) {
+        Some(x) { x }
+        None { return Err(e("ORA04080", &("trigger '" + strings.toUpperAscii(&lexdb_sql.baseName(&s.table)) + "' does not exist"))) }
+    }
+    if s.alias == "enable" || s.alias == "disable" {
+        tr.enabled = s.alias == "enable"
+        try lexdb_trigger.put(st, txn, &tr)
+        try bumpCatalog(st, txn)
+        return Ok(tagOnly("ALTER TRIGGER"))
+    }
+    if s.alias == "compile" {
+        try validateOraTrigBody(&tr.body)
+        return Ok(tagOnly("ALTER TRIGGER"))
+    }
+    if s.alias == "rename" && len(s.names) > 0 {
+        let newNm = &s.names[0]
+        let newKey = lexdb_trigger.makeKey(lexdb_trigger.TD_ORA, &lexdb_sql.qual(&tr.schema, newNm))
+        if newKey != tr.key && (try lexdb_trigger.get(st, txn, &newKey)).isSome() {
+            return Err(e("ORA04081", &("trigger '" + strings.toUpperAscii(newNm) + "' already exists")))
         }
+        let oldKey = tr.key.clone()
         lexdb_trigger.del(txn, &oldKey)
         tr.name = newNm.clone()
-        tr.spell = newSp
+        tr.spell = strings.toUpperAscii(newNm)
         tr.key = newKey.clone()
         tr.oid = lexdb_trigger.makeOid(&newKey)
         try lexdb_trigger.put(st, txn, &tr)
-        if len(t.view) == 0 {
-            dropKey(mut &t.refBy, &lexdb_trigger.trgKey(&oldKey))
-            addKey(mut &t.refBy, &lexdb_trigger.trgKey(&newKey))
-            try putTable(txn, &t)
+        match try byKeyOpt(st, txn, &tr.target) {
+            Some(t0) { var tb = t0; try rekeyTriggerTable(txn, mut &tb, &oldKey, &newKey) }
+            None {}
         }
         try bumpCatalog(st, txn)
         return Ok(tagOnly("ALTER TRIGGER"))
     }
-    if s.alias == "order" {
-        // sp_settriggerorder @triggername, @order, @stmttype
-        let tname = &s.table
-        let ordStr = strings.toLowerAscii(&s.index)
-        let stmtType = if len(s.names) > 0 { strings.toLowerAscii(&s.names[0]) } else { "" }
-        let ord = if ordStr == "first" { lexdb_trigger.TO_FIRST } else if ordStr == "last" { lexdb_trigger.TO_LAST } else if ordStr == "none" { lexdb_trigger.TO_NONE } else { -1 }
-        if ord < 0 { return Err(e("TS15229", &("Invalid value '" + s.index + "' for @order. Valid values are 'First', 'Last', or 'None'."))) }
-        let ev = if stmtType == "insert" { lexdb_trigger.TE_INSERT } else if stmtType == "update" { lexdb_trigger.TE_UPDATE } else if stmtType == "delete" { lexdb_trigger.TE_DELETE } else { 0 }
-        if ev == 0 { return Err(e("TS15228", &("Invalid value '" + stmtType + "' for @stmttype. Valid values are 'INSERT', 'UPDATE', or 'DELETE'."))) }
-        var tr = match try findTsqlTrigger(st, txn, tname) {
-            Some(x) { x }
-            None { return Err(e("TS15001", &("Object '" + tname + "' does not exist or is not a valid object for this operation."))) }
-        }
-        if tr.timing != lexdb_trigger.TT_AFTER {
-            return Err(e("TS15226", "Trigger order cannot be specified for INSTEAD OF triggers."))
-        }
-        if (tr.events & ev) == 0 {
-            return Err(e("TS15226", &("Trigger '" + tr.spell + "' is not defined for " + strings.toUpperAscii(&stmtType) + ".")))
-        }
-        // Enforce at most one FIRST and one LAST per table + statement type
-        if ord != lexdb_trigger.TO_NONE {
-            match try byKeyOpt(st, txn, &tr.target) {
-                Some(tb) {
-                    for ot in try lexdb_trigger.onTarget(st, txn, &tb) {
-                        if ot.key != tr.key && lexdb_trigger.orderForEvent(&ot, ev) == ord {
-                            return Err(e("TS15227", &("Object '" + lexdb_sql.shown(&tb.name) + "' already has a " + strings.toUpperAscii(&ordStr) + " trigger for " + strings.toUpperAscii(&stmtType) + ".")))
-                        }
+    return Err(e("ORA00922", "missing or invalid option"))
+}
+
+fn alterPgRenameTrigger(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt): Result[Res, DbErr] {
+    var t = match try findTable(st, txn, &s.table) {
+        Some(tb) { tb }
+        None { return Err(e("42P01", &("relation \"" + lexdb_sql.shown(&s.table) + "\" does not exist"))) }
+    }
+    let oldNm = &s.names[0]
+    let newNm = &s.names[1]
+    let newSp = if len(s.spells) > 1 && len(s.spells[1]) > 0 { s.spells[1].clone() } else { newNm.clone() }
+    let oldKey = lexdb_trigger.makeKey(lexdb_trigger.TD_PG, &(t.name + "\x00" + oldNm))
+    var tr = match try lexdb_trigger.get(st, txn, &oldKey) {
+        Some(x) { x }
+        None { return Err(e("42704", &("trigger \"" + oldNm + "\" for table \"" + lexdb_sql.baseName(&t.name) + "\" does not exist"))) }
+    }
+    let newKey = lexdb_trigger.makeKey(lexdb_trigger.TD_PG, &(t.name + "\x00" + newNm))
+    if newKey != oldKey && (try lexdb_trigger.get(st, txn, &newKey)).isSome() {
+        return Err(e("42710", &("trigger \"" + newNm + "\" for relation \"" + lexdb_sql.baseName(&t.name) + "\" already exists")))
+    }
+    lexdb_trigger.del(txn, &oldKey)
+    tr.name = newNm.clone()
+    tr.spell = newSp
+    tr.key = newKey.clone()
+    tr.oid = lexdb_trigger.makeOid(&newKey)
+    try lexdb_trigger.put(st, txn, &tr)
+    try rekeyTriggerTable(txn, mut &t, &oldKey, &newKey)
+    try bumpCatalog(st, txn)
+    return Ok(tagOnly("ALTER TRIGGER"))
+}
+
+fn alterTsqlTriggerOrder(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt): Result[Res, DbErr] {
+    let tname = &s.table
+    let ordStr = strings.toLowerAscii(&s.index)
+    let stmtType = if len(s.names) > 0 { strings.toLowerAscii(&s.names[0]) } else { "" }
+    let ord = if ordStr == "first" { lexdb_trigger.TO_FIRST } else if ordStr == "last" { lexdb_trigger.TO_LAST } else if ordStr == "none" { lexdb_trigger.TO_NONE } else { -1 }
+    if ord < 0 { return Err(e("TS15229", &("Invalid value '" + s.index + "' for @order. Valid values are 'First', 'Last', or 'None'."))) }
+    let ev = if stmtType == "insert" { lexdb_trigger.TE_INSERT } else if stmtType == "update" { lexdb_trigger.TE_UPDATE } else if stmtType == "delete" { lexdb_trigger.TE_DELETE } else { 0 }
+    if ev == 0 { return Err(e("TS15228", &("Invalid value '" + stmtType + "' for @stmttype. Valid values are 'INSERT', 'UPDATE', or 'DELETE'."))) }
+    var tr = match try findTsqlTrigger(st, txn, tname) {
+        Some(x) { x }
+        None { return Err(e("TS15001", &("Object '" + tname + "' does not exist or is not a valid object for this operation."))) }
+    }
+    if tr.timing != lexdb_trigger.TT_AFTER { return Err(e("TS15226", "Trigger order cannot be specified for INSTEAD OF triggers.")) }
+    if (tr.events & ev) == 0 { return Err(e("TS15226", &("Trigger '" + tr.spell + "' is not defined for " + strings.toUpperAscii(&stmtType) + "."))) }
+    if ord != lexdb_trigger.TO_NONE {
+        match try byKeyOpt(st, txn, &tr.target) {
+            Some(tb) {
+                for ot in try lexdb_trigger.onTarget(st, txn, &tb) {
+                    if ot.key != tr.key && lexdb_trigger.orderForEvent(&ot, ev) == ord {
+                        return Err(e("TS15227", &("Object '" + lexdb_sql.shown(&tb.name) + "' already has a " + strings.toUpperAscii(&ordStr) + " trigger for " + strings.toUpperAscii(&stmtType) + ".")))
                     }
                 }
-                None {}
             }
+            None {}
         }
-        if ev == lexdb_trigger.TE_INSERT { tr.orderIns = ord }
-        else if ev == lexdb_trigger.TE_UPDATE { tr.orderUpd = ord }
-        else if ev == lexdb_trigger.TE_DELETE { tr.orderDel = ord }
-        try lexdb_trigger.put(st, txn, &tr)
-        try bumpCatalog(st, txn)
-        return Ok(tagOnly("ALTER TRIGGER"))
     }
-    // ENABLE / DISABLE TRIGGER
+    if ev == lexdb_trigger.TE_INSERT { tr.orderIns = ord }
+    else if ev == lexdb_trigger.TE_UPDATE { tr.orderUpd = ord }
+    else if ev == lexdb_trigger.TE_DELETE { tr.orderDel = ord }
+    try lexdb_trigger.put(st, txn, &tr)
+    try bumpCatalog(st, txn)
+    return Ok(tagOnly("ALTER TRIGGER"))
+}
+
+fn alterTrigger(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt): Result[Res, DbErr] {
+    if s.mdialect == lexdb_sql.MD_ORA { return alterOraTrigger(st, txn, s) }
+    if s.mdialect == lexdb_sql.MD_PG && s.alias == "rename" { return alterPgRenameTrigger(st, txn, s) }
+    if s.alias == "order" { return alterTsqlTriggerOrder(st, txn, s) }
     let enable = s.alias == "enable"
     let tOpt = try findTable(st, txn, &s.table)
     if tOpt.isNone() {

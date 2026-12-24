@@ -4112,6 +4112,493 @@ fn (st: &Store) retryOrErr(snap: bool, snapId: int, tops: &[]CTop, err: lexdb_ba
 // leaves), and delivers strided (keys, vals) batches to onBatch(keys, vals, estRows, sampling).
 // Returns Ok(true) when leaf sampling handled the table; Ok(false) when the caller
 // should fall back to the regular scan path.
+fn (db: &Db) sampleDiskSlot(s: int, tops: mut &[]CTop, bad: mut &[]lexdb_base.DbErr): int {
+    let p = db.meta[s].disk
+    if p < 0 {
+        append(mut &bad, lexdb_base.err(lexdb_base.S_INTERNAL, "sample: a slot without a page"))
+        return -1
+    }
+    append(mut &tops, CTop{slot: s, gen: db.meta[s].gen, disk: p})
+    return p
+}
+
+type SampleHeight = record {
+    retry: bool; root: int; h: int; shape0: int; f: lexdb_disk.File; tops: []CTop
+}
+
+fn appendLeafSamples(lv: &lexdb_rows.LeafView, idxs: &[]int, ks: mut &[]str, vs: mut &[]str) {
+    for idx in idxs {
+        if idx < lv.n {
+            append(ks, lexdb_rows.leafKey(lv, idx))
+            append(vs, lexdb_rows.leafVal(lv, idx))
+        }
+    }
+}
+
+fn (st: &Store) expandDiskLevel(
+    f: &lexdb_disk.File, snap: bool, snapId: int, tops: &[]CTop,
+    diskPages: &[]int, diskPos: &[]int, levKids: mut &[][]SampleRef
+): Result[bool, lexdb_base.DbErr] {
+    let rr = readDiskPages(f, diskPages)
+    if rr.isErr() { return st.retryOrErr(snap, snapId, tops, rr.unwrapErr()) }
+    let bufs = rr.unwrap()
+    for di in 0..len(bufs) {
+        match parseInternalKids(&bufs[di], diskPages[di]) {
+            Ok(kids) {
+                var ks: []SampleRef = withCapacity(len(kids))
+                for kp in kids { append(mut &ks, SampleRef{slot: -1, page: kp}) }
+                levKids[diskPos[di]] = ks
+            }
+            Err(e) { return st.retryOrErr(snap, snapId, tops, e) }
+        }
+    }
+    if task.yield().isErr() { return Err(lexdb_base.err("57014", "canceling statement: its session has ended")) }
+    return Ok(false)
+}
+
+fn (st: &Store) sampleHeight(t: &Txn, snap: bool, q: int, tree: int): Result[SampleHeight, lexdb_base.DbErr] {
+    var tops: []CTop = []
+    var f = lexdb_disk.File.Real(-1, false)
+    var bad: []lexdb_base.DbErr = []
+    var root = -1
+    var shape0 = 0
+    var h = 0
+    var diskPage = -1
+    var doneH = false
+    var retry = false
+
+    st.sh.with(fn(db: mut &Db) {
+        f = db.data.share()
+        shape0 = db.shape
+        if db.sampleGuard(snap, t.snap, shape0, mut &bad) != 0 { return }
+        root = if snap { db.snapRoot(t, tree) } else { match db.trees.get(&tree) { Some(r) { r } None { -1 } } }
+        if root < 0 { return }
+        var s = root
+        while true {
+            let v = db.sampleVer(s, snap, q)
+            if v == -3 { retry = true; return }
+            if v == -2 {
+                diskPage = db.sampleDiskSlot(s, mut &tops, mut &bad)
+                return
+            }
+            let n = db.snapNode(s, v)
+            if n.leaf { doneH = true; return }
+            if len(n.kids) == 0 {
+                append(mut &bad, lexdb_base.err(lexdb_base.S_INTERNAL, "sample: empty internal node"))
+                return
+            }
+            s = n.kids[0]
+            h += 1
+        }
+    })
+    if len(bad) > 0 { return Err(bad[0].clone()) }
+    if retry || root < 0 {
+        return Ok(SampleHeight{retry: retry, root: -1, h: 0, shape0: 0, f: lexdb_disk.File.Real(-1, false), tops: []})
+    }
+
+    while !doneH {
+        var errOpt: Option[lexdb_base.DbErr] = None
+        if h >= COUNT_DEPTH {
+            errOpt = Some(lexdb_base.corrupt(&("page " + diskPage.toStr() + ": its subtree is over " + COUNT_DEPTH.toStr() + " deep")))
+        } else {
+            var b = array(PAGE, byte(0))
+            let rr = f.read(diskPage * PAGE, mut &b[0..PAGE], PAGE)
+            if rr.isErr() {
+                errOpt = Some(rr.unwrapErr())
+            } else {
+                match lexdb_page.checkHeader(&b, diskPage, lexdb_page.T_ANY) {
+                    Ok(pt) {
+                        if lexdb_page.isLeafType(pt) {
+                            doneH = true
+                        } else if pt == lexdb_page.T_INTERNAL {
+                            diskPage = int(binary.readU64LE(&b, 18))
+                            h += 1
+                        } else {
+                            errOpt = Some(lexdb_base.corrupt(&("page " + diskPage.toStr() + ": unexpected page type " + pt.toStr())))
+                        }
+                    }
+                    Err(e) { errOpt = Some(e) }
+                }
+            }
+        }
+        match errOpt {
+            Some(e) {
+                retry = try st.retryOrErr(snap, t.snap, &tops, e)
+                break
+            }
+            None {}
+        }
+    }
+    return Ok(SampleHeight{retry: retry, root: root, h: h, shape0: shape0, f: f, tops: tops})
+}
+
+type SampleLevel = record {
+    retry: bool; picked: []SampleRef; leafScale: float; allLeaves: bool
+}
+
+fn (st: &Store) sampleExpandLevels(
+    t: &Txn, snap: bool, q: int, sh: mut &SampleHeight, maxLeaves: int, deadline: int
+): Result[SampleLevel, lexdb_base.DbErr] {
+    var level: []SampleRef = [SampleRef{slot: sh.root, page: -1}]
+    var tops = replace(mut &sh.tops, [])
+    let shape0 = sh.shape0
+    let f = sh.f.share()
+    var treeScale = 1.0f
+    var retry = false
+    var depth = 0
+    while depth < sh.h {
+        try checkDeadline(deadline)
+        if len(level) > maxLeaves {
+            let n0 = len(level)
+            level = pickEvenRefs(&level, maxLeaves)
+            treeScale = treeScale * (float(n0) / float(len(level)))
+        }
+        let nLev = len(level)
+        var levKids: [][]SampleRef = withCapacity(nLev)
+        for i0 in 0..nLev { append(mut &levKids, []) }
+        var diskPages: []int = []
+        var diskPos: []int = []
+        var bad: []lexdb_base.DbErr = []
+        st.sh.with(fn(db: mut &Db) {
+            let g = db.sampleGuard(snap, t.snap, shape0, mut &bad)
+            if g == 2 { retry = true; return }
+            if g != 0 { return }
+            for li in 0..nLev {
+                let rf = level[li]
+                if rf.slot < 0 {
+                    append(mut &diskPages, rf.page)
+                    append(mut &diskPos, li)
+                    continue
+                }
+                let v = db.sampleVer(rf.slot, snap, q)
+                if v == -3 { retry = true; return }
+                if v == -2 {
+                    let dp = db.sampleDiskSlot(rf.slot, mut &tops, mut &bad)
+                    if dp < 0 { return }
+                    append(mut &diskPages, dp)
+                    append(mut &diskPos, li)
+                    continue
+                }
+                let n = db.snapNode(rf.slot, v)
+                if n.leaf { retry = true; return }
+                var ks: []SampleRef = withCapacity(len(n.kids))
+                for k in n.kids { append(mut &ks, SampleRef{slot: k, page: -1}) }
+                levKids[li] = ks
+            }
+        })
+        if len(bad) > 0 { return Err(bad[0].clone()) }
+        if retry { break }
+
+        if len(diskPages) > 0 {
+            if try st.expandDiskLevel(&f, snap, t.snap, &tops, &diskPages, &diskPos, mut &levKids) {
+                retry = true
+                break
+            }
+        }
+
+        var totalNext = 0
+        for li in 0..nLev { totalNext += len(levKids[li]) }
+        var nextLevel: []SampleRef = withCapacity(totalNext)
+        for li in 0..nLev {
+            for x in levKids[li] { append(mut &nextLevel, x) }
+        }
+        level = nextLevel
+        depth += 1
+    }
+    sh.tops = tops
+    if retry || len(level) == 0 {
+        return Ok(SampleLevel{retry: retry, picked: [], leafScale: 1.0f, allLeaves: false})
+    }
+    let totalGot = len(level)
+    let picked = pickEvenRefs(&level, maxLeaves)
+    let m = len(picked)
+    return Ok(SampleLevel{
+        retry: false, picked: picked,
+        leafScale: treeScale * (float(totalGot) / float(m)),
+        allLeaves: treeScale == 1.0f && m == totalGot
+    })
+}
+
+type SampleLeaves = record {
+    retry: bool; ok: bool; isMem: []bool; memGen: []int; memVer: []int; memSince: []int
+    leafDiskPage: []int; leafCnts: []int; rawBufs: [][]byte; estRows: int; sampling: bool; allIdxs: [][]int
+}
+
+fn emptySampleLeaves(retry: bool): SampleLeaves {
+    return SampleLeaves{retry: retry, ok: false, isMem: [], memGen: [], memVer: [], memSince: [],
+                        leafDiskPage: [], leafCnts: [], rawBufs: [], estRows: 0, sampling: false, allIdxs: []}
+}
+
+fn computeSampleIdxs(leafCnts: &[]int, sampling: bool, rowStride: int): [][]int {
+    let m = len(leafCnts)
+    var allIdxs: [][]int = withCapacity(m)
+    var skip = 0
+    for mi in 0..m {
+        let cnt = leafCnts[mi]
+        var idxs: []int = []
+        if cnt > 0 {
+            if cnt <= skip {
+                skip -= cnt
+            } else {
+                var idx = skip
+                while idx < cnt {
+                    append(mut &idxs, idx)
+                    idx += rowStride
+                }
+                skip = idx - cnt
+            }
+            if mi == m - 1 && sampling && (len(idxs) == 0 || idxs[len(idxs) - 1] != cnt - 1) {
+                append(mut &idxs, cnt - 1)
+            }
+        }
+        append(mut &allIdxs, idxs)
+    }
+    return allIdxs
+}
+
+fn (st: &Store) sampleReadLeaves(
+    t: &Txn, snap: bool, q: int, sh: mut &SampleHeight, lv: &SampleLevel, targetRows: int
+): Result[SampleLeaves, lexdb_base.DbErr] {
+    let m = len(lv.picked)
+    var leafCnts: []int = array(m, 0)
+    var isMem: []bool = array(m, false)
+    var memGen: []int = array(m, 0)
+    var memVer: []int = array(m, 0)
+    var memSince: []int = array(m, 0)
+    var leafDiskPage: []int = array(m, -1)
+    var diskPages: []int = []
+    var diskPos: []int = []
+    var bad: []lexdb_base.DbErr = []
+    var tops = replace(mut &sh.tops, [])
+    let shape0 = sh.shape0
+    let f = sh.f.share()
+    var retry = false
+
+    st.sh.with(fn(db: mut &Db) {
+        let g = db.sampleGuard(snap, t.snap, shape0, mut &bad)
+        if g == 2 { retry = true; return }
+        if g != 0 { return }
+        for mi in 0..m {
+            let rf = lv.picked[mi]
+            if rf.slot < 0 {
+                leafDiskPage[mi] = rf.page
+                append(mut &diskPages, rf.page)
+                append(mut &diskPos, mi)
+                continue
+            }
+            let v = db.sampleVer(rf.slot, snap, q)
+            if v == -3 { retry = true; return }
+            if v == -2 {
+                let dp = db.sampleDiskSlot(rf.slot, mut &tops, mut &bad)
+                if dp < 0 { return }
+                leafDiskPage[mi] = dp
+                append(mut &diskPages, dp)
+                append(mut &diskPos, mi)
+                continue
+            }
+            let n = db.snapNode(rf.slot, v)
+            if !n.leaf { retry = true; return }
+            isMem[mi] = true
+            memGen[mi] = db.meta[rf.slot].gen
+            memVer[mi] = if v == -1 { db.meta[rf.slot].version } else { -1 }
+            memSince[mi] = if v == -1 { db.meta[rf.slot].since } else { -1 }
+            leafCnts[mi] = n.count()
+        }
+    })
+    sh.tops = tops
+    if len(bad) > 0 { return Err(bad[0].clone()) }
+    if retry { return Ok(emptySampleLeaves(true)) }
+
+    var rawBufs: [][]byte = withCapacity(m)
+    for i1 in 0..m { append(mut &rawBufs, []) }
+    var readErr: []lexdb_base.DbErr = []
+    if len(diskPages) > 0 {
+        match readDiskPages(&f, &diskPages) {
+            Ok(bufs) {
+                var b2 = bufs
+                for di in 0..len(b2) {
+                    let mi = diskPos[di]
+                    match lexdb_page.checkHeader(&b2[di], diskPages[di], lexdb_page.T_ANY) {
+                        Ok(pt) {
+                            if !lexdb_page.isLeafType(pt) {
+                                append(mut &readErr, lexdb_base.corrupt(&("page " + diskPages[di].toStr() + ": expected leaf page")))
+                                break
+                            }
+                            leafCnts[mi] = binary.readU16LE(&b2[di], 16)
+                            rawBufs[mi] = replace(mut &b2[di], [])
+                        }
+                        Err(e) {
+                            append(mut &readErr, e)
+                            break
+                        }
+                    }
+                }
+            }
+            Err(e) { append(mut &readErr, e) }
+        }
+    }
+    if !(try st.topsStillSame(snap, t.snap, &sh.tops)) { return Ok(emptySampleLeaves(true)) }
+    if len(readErr) > 0 { return Err(readErr[0].clone()) }
+
+    var sampledLeafRows = 0
+    for c in leafCnts { sampledLeafRows += c }
+    if sampledLeafRows <= 0 { return Ok(emptySampleLeaves(false)) }
+
+    let estRows = if lv.allLeaves { sampledLeafRows } else { max(sampledLeafRows, int(float(sampledLeafRows) * lv.leafScale + 0.5f)) }
+    if !lv.allLeaves && estRows <= targetRows { return Ok(emptySampleLeaves(false)) }
+
+    let sampling = !lv.allLeaves || sampledLeafRows > targetRows
+    let rowStride = if sampledLeafRows > targetRows { max(1, sampledLeafRows / targetRows) } else { 1 }
+    let allIdxs = computeSampleIdxs(&leafCnts, sampling, rowStride)
+    return Ok(SampleLeaves{
+        retry: false, ok: true, isMem: isMem, memGen: memGen, memVer: memVer, memSince: memSince,
+        leafDiskPage: leafDiskPage, leafCnts: leafCnts, rawBufs: rawBufs,
+        estRows: estRows, sampling: sampling, allIdxs: allIdxs
+    })
+}
+
+fn (st: &Store) sampleSnapshotMem(
+    t: &Txn, snap: bool, q: int, sh: mut &SampleHeight, lv: &SampleLevel, sl: mut &SampleLeaves,
+    deadline: int, turnEnd: mut &int, memKeys: mut &[][]str, memVals: mut &[][]str
+): Result[bool, lexdb_base.DbErr] {
+    let m = len(lv.picked)
+    for im in 0..m {
+        append(mut &memKeys, [])
+        append(mut &memVals, [])
+    }
+    var tops = replace(mut &sh.tops, [])
+    let shape0 = sh.shape0
+    let f = sh.f.share()
+    var mpos = 0
+    var evPages: []int = []
+    var evPos: []int = []
+    var bad: []lexdb_base.DbErr = []
+    var retry = false
+    while mpos < m {
+        try checkTurn(deadline, mut &turnEnd)
+        var took = 0
+        st.sh.with(fn(db: mut &Db) {
+            let g = db.sampleGuard(snap, t.snap, shape0, mut &bad)
+            if g == 2 { retry = true; return }
+            if g != 0 { return }
+            while mpos < m {
+                let mi = mpos
+                mpos += 1
+                if !sl.isMem[mi] || len(sl.allIdxs[mi]) == 0 { continue }
+                let s = lv.picked[mi].slot
+                var v = -3
+                if db.meta[s].used && db.meta[s].gen == sl.memGen[mi] { v = db.sampleVer(s, snap, q) }
+                if v == -3 { retry = true; return }
+                if v == -2 {
+                    let dp = db.sampleDiskSlot(s, mut &tops, mut &bad)
+                    if dp < 0 { return }
+                    sl.leafDiskPage[mi] = dp
+                    sl.isMem[mi] = false
+                    append(mut &evPages, dp)
+                    append(mut &evPos, mi)
+                    continue
+                }
+                if v == -1 && (db.meta[s].version != sl.memVer[mi] || db.meta[s].since != sl.memSince[mi]) {
+                    retry = true
+                    return
+                }
+                db.ensureLeafDir(s, v)
+                let n = db.snapNode(s, v)
+                if !n.leaf || n.count() != sl.leafCnts[mi] {
+                    retry = true
+                    return
+                }
+                let lv0 = lexdb_page.leafView(n)
+                var ks: []str = withCapacity(len(sl.allIdxs[mi]))
+                var vs: []str = withCapacity(len(sl.allIdxs[mi]))
+                appendLeafSamples(&lv0, &sl.allIdxs[mi], mut &ks, mut &vs)
+                took += len(ks)
+                memKeys[mi] = ks
+                memVals[mi] = vs
+                if took >= SAMPLE_ROW_BATCH { break }
+            }
+        })
+        if len(bad) > 0 { sh.tops = tops; return Err(bad[0].clone()) }
+        if retry { break }
+    }
+    sh.tops = tops
+    if retry { return Ok(true) }
+    if len(evPages) > 0 {
+        let rr = readDiskPages(&f, &evPages)
+        if rr.isErr() {
+            if !(try st.topsStillSame(snap, t.snap, &sh.tops)) { return Ok(true) }
+            return Err(rr.unwrapErr())
+        }
+        var bufs = rr.unwrap()
+        if !(try st.topsStillSame(snap, t.snap, &sh.tops)) { return Ok(true) }
+        for di in 0..len(bufs) {
+            let mi = evPos[di]
+            let _pt = try lexdb_page.checkHeader(&bufs[di], evPages[di], lexdb_page.T_ANY)
+            sl.rawBufs[mi] = replace(mut &bufs[di], [])
+        }
+    }
+    return Ok(false)
+}
+
+fn sampleEmitBatches(
+    t: mut &Txn, f: &lexdb_disk.File, sl: mut &SampleLeaves, memKeys: mut &[][]str, memVals: mut &[][]str,
+    deadline: int, turnEnd: mut &int, onBatch: &fn(mut &Txn, &[]str, &[]str, int, bool): bool
+): Result[Unit, lexdb_base.DbErr] {
+    let m = len(sl.leafCnts)
+    var b0 = 0
+    while b0 < m {
+        try checkTurn(deadline, mut &turnEnd)
+        let b1 = min(b0 + SAMPLE_DECODE_BATCH, m)
+        let bn = b1 - b0
+        var chunks: []DecodeChunk = []
+        var chunkSlot: []int = array(bn, -1)
+        for bi in 0..bn {
+            let mi = b0 + bi
+            if len(sl.allIdxs[mi]) > 0 && !sl.isMem[mi] {
+                chunkSlot[bi] = len(chunks)
+                append(mut &chunks, DecodeChunk{raw: replace(mut &sl.rawBufs[mi], []), page0: sl.leafDiskPage[mi], n: 1, pts: []})
+            } else if !sl.isMem[mi] {
+                let _drop = replace(mut &sl.rawBufs[mi], [])
+            }
+        }
+        var decs: []lexdb_page.DecodedPage = []
+        if len(chunks) > 0 { decs = try decodeChunks(mut &chunks, len(chunks), f) }
+
+        var bKeys: []str = []
+        var bVals: []str = []
+        for bi in 0..bn {
+            let mi = b0 + bi
+            let idxs = &sl.allIdxs[mi]
+            if len(idxs) == 0 { continue }
+            if !sl.isMem[mi] {
+                let ci = chunkSlot[bi]
+                var nd = lexdb_page.intoNode(replace(mut &decs[ci], lexdb_page.emptyDecoded()))
+                if nd.isCols() { nd.ensureCdir() }
+                let lv = lexdb_page.leafView(&nd)
+                appendLeafSamples(&lv, idxs, mut &bKeys, mut &bVals)
+            } else {
+                var ks = replace(mut &memKeys[mi], [])
+                var vs = replace(mut &memVals[mi], [])
+                for ki in 0..len(ks) {
+                    append(mut &bKeys, replace(mut &ks[ki], ""))
+                    append(mut &bVals, replace(mut &vs[ki], ""))
+                }
+            }
+            if len(bKeys) >= SAMPLE_ROW_BATCH {
+                if !onBatch(t, &bKeys, &bVals, sl.estRows, sl.sampling) { return Ok(Unit{}) }
+                bKeys = []
+                bVals = []
+                try checkTurn(deadline, mut &turnEnd)
+            }
+        }
+        if len(bKeys) > 0 {
+            if !onBatch(t, &bKeys, &bVals, sl.estRows, sl.sampling) { return Ok(Unit{}) }
+        }
+        b0 = b1
+    }
+    return Ok(Unit{})
+}
+
 pub fn (st: &Store) sampleTree(
     t: mut &Txn, tree: int, maxLeaves: int, targetRows: int, deadline: int,
     onBatch: &fn(mut &Txn, &[]str, &[]str, int, bool): bool
@@ -4125,447 +4612,25 @@ pub fn (st: &Store) sampleTree(
 
     for attempt in 0..COUNT_TRIES {
         try checkDeadline(deadline)
-        var tops: []CTop = []
-        var f = lexdb_disk.File.Real(-1, false)
-        var bad: []lexdb_base.DbErr = []
-        var root = -1
-        var shape0 = 0
-        var h = 0
-        var diskPage = -1
-        var doneH = false
-        var retry = false
+        var sh = try st.sampleHeight(t, snap, q, tree)
+        if sh.retry { continue }
+        if sh.root < 0 || sh.h == 0 { return Ok(false) }
 
-        // Phase 1A: determine exact tree height along the leftmost path.
-        st.sh.with(fn(db: mut &Db) {
-            f = db.data.share()
-            shape0 = db.shape
-            if db.sampleGuard(snap, t.snap, shape0, mut &bad) != 0 { return }
-            root = if snap { db.snapRoot(t, tree) } else { match db.trees.get(&tree) { Some(r) { r } None { -1 } } }
-            if root < 0 { return }
-            var s = root
-            while true {
-                let v = db.sampleVer(s, snap, q)
-                if v == -3 { retry = true; return }
-                if v == -2 {
-                    if db.meta[s].disk < 0 {
-                        append(mut &bad, lexdb_base.err(lexdb_base.S_INTERNAL, "sample: a slot without a page"))
-                        return
-                    }
-                    append(mut &tops, CTop{slot: s, gen: db.meta[s].gen, disk: db.meta[s].disk})
-                    diskPage = db.meta[s].disk
-                    return
-                }
-                let n = db.snapNode(s, v)
-                if n.leaf { doneH = true; return }
-                if len(n.kids) == 0 {
-                    append(mut &bad, lexdb_base.err(lexdb_base.S_INTERNAL, "sample: empty internal node"))
-                    return
-                }
-                s = n.kids[0]
-                h += 1
-            }
-        })
-        if len(bad) > 0 { return Err(bad[0].clone()) }
-        if retry { continue }
-        if root < 0 { return Ok(false) }
+        let lv = try st.sampleExpandLevels(t, snap, q, mut &sh, maxLeaves, deadline)
+        if lv.retry { continue }
+        if len(lv.picked) == 0 { return Ok(false) }
 
-        while !doneH {
-            if h >= COUNT_DEPTH {
-                retry = try st.retryOrErr(snap, t.snap, &tops, lexdb_base.corrupt(&("page " + diskPage.toStr() + ": its subtree is over " + COUNT_DEPTH.toStr() + " deep")))
-                break
-            }
-            var b = array(PAGE, byte(0))
-            let rr = f.read(diskPage * PAGE, mut &b[0..PAGE], PAGE)
-            if rr.isErr() {
-                retry = try st.retryOrErr(snap, t.snap, &tops, rr.unwrapErr())
-                break
-            }
-            match lexdb_page.checkHeader(&b, diskPage, lexdb_page.T_ANY) {
-                Ok(pt) {
-                    if lexdb_page.isLeafType(pt) {
-                        doneH = true
-                    } else if pt == lexdb_page.T_INTERNAL {
-                        diskPage = int(binary.readU64LE(&b, 18))
-                        h += 1
-                    } else {
-                        retry = try st.retryOrErr(snap, t.snap, &tops, lexdb_base.corrupt(&("page " + diskPage.toStr() + ": unexpected page type " + pt.toStr())))
-                        break
-                    }
-                }
-                Err(e) {
-                    retry = try st.retryOrErr(snap, t.snap, &tops, e)
-                    break
-                }
-            }
-        }
-        if retry { continue }
-        // Single-leaf table: let the normal exact path scan it directly.
-        if h == 0 { return Ok(false) }
+        var sl = try st.sampleReadLeaves(t, snap, q, mut &sh, &lv, targetRows)
+        if sl.retry { continue }
+        if !sl.ok { return Ok(false) }
 
-        // Phase 1B: walk internal levels 0..h-1 in key order, subsampling any
-        // giant internal level above maxLeaves so I/O stays bounded even on
-        // billion-row tables.
-        var level: []SampleRef = [SampleRef{slot: root, page: -1}]
-        var treeScale = 1.0f
-        var depth = 0
-        while depth < h {
-            try checkDeadline(deadline)
-            if len(level) > maxLeaves {
-                let n0 = len(level)
-                level = pickEvenRefs(&level, maxLeaves)
-                treeScale = treeScale * (float(n0) / float(len(level)))
-            }
-            let nLev = len(level)
-            var levKids: [][]SampleRef = withCapacity(nLev)
-            for i0 in 0..nLev { append(mut &levKids, []) }
-            var diskPages: []int = []
-            var diskPos: []int = []
-            st.sh.with(fn(db: mut &Db) {
-                let g = db.sampleGuard(snap, t.snap, shape0, mut &bad)
-                if g == 2 { retry = true; return }
-                if g != 0 { return }
-                for li in 0..nLev {
-                    let rf = level[li]
-                    if rf.slot < 0 {
-                        append(mut &diskPages, rf.page)
-                        append(mut &diskPos, li)
-                        continue
-                    }
-                    let v = db.sampleVer(rf.slot, snap, q)
-                    if v == -3 { retry = true; return }
-                    if v == -2 {
-                        if db.meta[rf.slot].disk < 0 {
-                            append(mut &bad, lexdb_base.err(lexdb_base.S_INTERNAL, "sample: a slot without a page"))
-                            return
-                        }
-                        append(mut &tops, CTop{slot: rf.slot, gen: db.meta[rf.slot].gen, disk: db.meta[rf.slot].disk})
-                        append(mut &diskPages, db.meta[rf.slot].disk)
-                        append(mut &diskPos, li)
-                        continue
-                    }
-                    let n = db.snapNode(rf.slot, v)
-                    if n.leaf { retry = true; return }
-                    var ks: []SampleRef = withCapacity(len(n.kids))
-                    for k in n.kids { append(mut &ks, SampleRef{slot: k, page: -1}) }
-                    levKids[li] = ks
-                }
-            })
-            if len(bad) > 0 { return Err(bad[0].clone()) }
-            if retry { break }
-
-            if len(diskPages) > 0 {
-                let rr = readDiskPages(&f, &diskPages)
-                if rr.isErr() {
-                    retry = try st.retryOrErr(snap, t.snap, &tops, rr.unwrapErr())
-                    break
-                }
-                let bufs = rr.unwrap()
-                var parseErr: []lexdb_base.DbErr = []
-                for di in 0..len(bufs) {
-                    match parseInternalKids(&bufs[di], diskPages[di]) {
-                        Ok(kids) {
-                            var ks: []SampleRef = withCapacity(len(kids))
-                            for kp in kids { append(mut &ks, SampleRef{slot: -1, page: kp}) }
-                            levKids[diskPos[di]] = ks
-                        }
-                        Err(e) {
-                            append(mut &parseErr, e)
-                            break
-                        }
-                    }
-                }
-                if len(parseErr) > 0 {
-                    retry = try st.retryOrErr(snap, t.snap, &tops, parseErr[0].clone())
-                    break
-                }
-                if task.yield().isErr() {
-                    return Err(lexdb_base.err("57014", "canceling statement: its session has ended"))
-                }
-            }
-
-            var totalNext = 0
-            for li in 0..nLev { totalNext += len(levKids[li]) }
-            var nextLevel: []SampleRef = withCapacity(totalNext)
-            for li in 0..nLev {
-                for x in levKids[li] { append(mut &nextLevel, x) }
-            }
-            level = nextLevel
-            depth += 1
-        }
-        if retry { continue }
-        if len(level) == 0 { return Ok(false) }
-
-        // Phase 2A: pick up to maxLeaves evenly spaced leaves (always including
-        // leaf 0 and the last leaf) and read their raw 4 KiB pages off-cache.
-        let totalGot = len(level)
-        let picked = pickEvenRefs(&level, maxLeaves)
-        let m = len(picked)
-        let leafScale = treeScale * (float(totalGot) / float(m))
-        let allLeaves = treeScale == 1.0f && m == totalGot
-
-        var leafCnts: []int = array(m, 0)
-        var isMem: []bool = array(m, false)
-        var memGen: []int = array(m, 0)
-        var memVer: []int = array(m, 0)
-        var memSince: []int = array(m, 0)
-        var leafDiskPage: []int = array(m, -1)
-        var diskPages: []int = []
-        var diskPos: []int = []
-        st.sh.with(fn(db: mut &Db) {
-            let g = db.sampleGuard(snap, t.snap, shape0, mut &bad)
-            if g == 2 { retry = true; return }
-            if g != 0 { return }
-            for mi in 0..m {
-                let rf = picked[mi]
-                if rf.slot < 0 {
-                    leafDiskPage[mi] = rf.page
-                    append(mut &diskPages, rf.page)
-                    append(mut &diskPos, mi)
-                    continue
-                }
-                let v = db.sampleVer(rf.slot, snap, q)
-                if v == -3 { retry = true; return }
-                if v == -2 {
-                    if db.meta[rf.slot].disk < 0 {
-                        append(mut &bad, lexdb_base.err(lexdb_base.S_INTERNAL, "sample: a slot without a page"))
-                        return
-                    }
-                    append(mut &tops, CTop{slot: rf.slot, gen: db.meta[rf.slot].gen, disk: db.meta[rf.slot].disk})
-                    leafDiskPage[mi] = db.meta[rf.slot].disk
-                    append(mut &diskPages, db.meta[rf.slot].disk)
-                    append(mut &diskPos, mi)
-                    continue
-                }
-                let n = db.snapNode(rf.slot, v)
-                if !n.leaf { retry = true; return }
-                isMem[mi] = true
-                memGen[mi] = db.meta[rf.slot].gen
-                memVer[mi] = if v == -1 { db.meta[rf.slot].version } else { -1 }
-                memSince[mi] = if v == -1 { db.meta[rf.slot].since } else { -1 }
-                leafCnts[mi] = n.count()
-            }
-        })
-        if len(bad) > 0 { return Err(bad[0].clone()) }
-        if retry { continue }
-
-        var rawBufs: [][]byte = withCapacity(m)
-        for i1 in 0..m { append(mut &rawBufs, []) }
-        var readErr: []lexdb_base.DbErr = []
-        if len(diskPages) > 0 {
-            match readDiskPages(&f, &diskPages) {
-                Ok(bufs) {
-                    var b2 = bufs
-                    for di in 0..len(b2) {
-                        let mi = diskPos[di]
-                        match lexdb_page.checkHeader(&b2[di], diskPages[di], lexdb_page.T_ANY) {
-                            Ok(pt) {
-                                if !lexdb_page.isLeafType(pt) {
-                                    append(mut &readErr, lexdb_base.corrupt(&("page " + diskPages[di].toStr() + ": expected leaf page")))
-                                    break
-                                }
-                                leafCnts[mi] = binary.readU16LE(&b2[di], 16)
-                                rawBufs[mi] = replace(mut &b2[di], [])
-                            }
-                            Err(e) {
-                                append(mut &readErr, e)
-                                break
-                            }
-                        }
-                    }
-                }
-                Err(e) { append(mut &readErr, e) }
-            }
-        }
-        // Verify all unloaded ancestor/leaf slots are unchanged before trusting any raw page.
-        if !(try st.topsStillSame(snap, t.snap, &tops)) { continue }
-        if len(readErr) > 0 { return Err(readErr[0].clone()) }
-
-        var sampledLeafRows = 0
-        for c in leafCnts { sampledLeafRows += c }
-        if sampledLeafRows <= 0 { return Ok(false) }
-
-        let estRows = if allLeaves {
-            sampledLeafRows
-        } else {
-            max(sampledLeafRows, int(float(sampledLeafRows) * leafScale + 0.5f))
-        }
-        // Safeguard: wide-row small tables (> maxLeaves leaves yet <= targetRows rows)
-        // fall back to exact scan so small tables always produce exact statistics.
-        if !allLeaves && estRows <= targetRows { return Ok(false) }
-
-        let sampling = !allLeaves || sampledLeafRows > targetRows
-        let rowStride = if sampledLeafRows > targetRows { max(1, sampledLeafRows / targetRows) } else { 1 }
-
-        // Precompute sampled row indices across all m leaves and extract rows from
-        // any in-memory leaves BEFORE emitting batches, so concurrent checkpoints/refits
-        // that cut dirty in-memory leaves in place cannot cause torn reads mid-scan.
-        var allIdxs: [][]int = withCapacity(m)
-        var skip = 0
-        for mi in 0..m {
-            let cnt = leafCnts[mi]
-            var idxs: []int = []
-            if cnt > 0 {
-                if cnt <= skip {
-                    skip -= cnt
-                } else {
-                    var idx = skip
-                    while idx < cnt {
-                        append(mut &idxs, idx)
-                        idx += rowStride
-                    }
-                    skip = idx - cnt
-                }
-                // Include the final row of the final leaf so PK max is exact.
-                if mi == m - 1 && sampling && (len(idxs) == 0 || idxs[len(idxs) - 1] != cnt - 1) {
-                    append(mut &idxs, cnt - 1)
-                }
-            }
-            append(mut &allIdxs, idxs)
-        }
-
-        var memKeys: [][]str = withCapacity(m)
-        var memVals: [][]str = withCapacity(m)
-        for im in 0..m {
-            append(mut &memKeys, [])
-            append(mut &memVals, [])
-        }
+        var memKeys: [][]str = withCapacity(len(lv.picked))
+        var memVals: [][]str = withCapacity(len(lv.picked))
         var turnEnd = time.monotonicNs() + lexdb_base.TURN_NS
-        var mpos = 0
-        var evPages: []int = []
-        var evPos: []int = []
-        while mpos < m {
-            try checkTurn(deadline, mut &turnEnd)
-            var took = 0
-            st.sh.with(fn(db: mut &Db) {
-                let g = db.sampleGuard(snap, t.snap, shape0, mut &bad)
-                if g == 2 { retry = true; return }
-                if g != 0 { return }
-                while mpos < m {
-                    let mi = mpos
-                    mpos += 1
-                    if !isMem[mi] || len(allIdxs[mi]) == 0 { continue }
-                    let s = picked[mi].slot
-                    var v = -3
-                    if db.meta[s].used && db.meta[s].gen == memGen[mi] {
-                        v = db.sampleVer(s, snap, q)
-                    }
-                    if v == -3 { retry = true; return }
-                    if v == -2 {
-                        if db.meta[s].disk < 0 {
-                            append(mut &bad, lexdb_base.err(lexdb_base.S_INTERNAL, "sample: a slot without a page"))
-                            return
-                        }
-                        append(mut &tops, CTop{slot: s, gen: db.meta[s].gen, disk: db.meta[s].disk})
-                        leafDiskPage[mi] = db.meta[s].disk
-                        isMem[mi] = false
-                        append(mut &evPages, db.meta[s].disk)
-                        append(mut &evPos, mi)
-                        continue
-                    }
-                    if v == -1 && (db.meta[s].version != memVer[mi] || db.meta[s].since != memSince[mi]) {
-                        retry = true
-                        return
-                    }
-                    db.ensureLeafDir(s, v)
-                    let n = db.snapNode(s, v)
-                    if !n.leaf || n.count() != leafCnts[mi] {
-                        retry = true
-                        return
-                    }
-                    let lv = lexdb_page.leafView(n)
-                    var ks: []str = withCapacity(len(allIdxs[mi]))
-                    var vs: []str = withCapacity(len(allIdxs[mi]))
-                    for idx in allIdxs[mi] {
-                        append(mut &ks, lexdb_rows.leafKey(&lv, idx))
-                        append(mut &vs, lexdb_rows.leafVal(&lv, idx))
-                    }
-                    took += len(ks)
-                    memKeys[mi] = ks
-                    memVals[mi] = vs
-                    if took >= SAMPLE_ROW_BATCH { break }
-                }
-            })
-            if len(bad) > 0 { return Err(bad[0].clone()) }
-            if retry { break }
+        if try st.sampleSnapshotMem(t, snap, q, mut &sh, &lv, mut &sl, deadline, mut &turnEnd, mut &memKeys, mut &memVals) {
+            continue
         }
-        if retry { continue }
-        if len(evPages) > 0 {
-            let rr = readDiskPages(&f, &evPages)
-            if rr.isErr() {
-                if !(try st.topsStillSame(snap, t.snap, &tops)) { continue }
-                return Err(rr.unwrapErr())
-            }
-            var bufs = rr.unwrap()
-            if !(try st.topsStillSame(snap, t.snap, &tops)) { continue }
-            for di in 0..len(bufs) {
-                let mi = evPos[di]
-                let _pt = try lexdb_page.checkHeader(&bufs[di], evPages[di], lexdb_page.T_ANY)
-                rawBufs[mi] = replace(mut &bufs[di], [])
-            }
-        }
-
-        // Phase 2B: decode only sampled disk leaves in batches off-cache and stream
-        // rows in primary-key order.
-        var b0 = 0
-        while b0 < m {
-            try checkTurn(deadline, mut &turnEnd)
-            let b1 = min(b0 + SAMPLE_DECODE_BATCH, m)
-            let bn = b1 - b0
-            var chunks: []DecodeChunk = []
-            var chunkSlot: []int = array(bn, -1)
-            for bi in 0..bn {
-                let mi = b0 + bi
-                let hasRows = len(allIdxs[mi]) > 0
-                if hasRows && !isMem[mi] {
-                    chunkSlot[bi] = len(chunks)
-                    append(mut &chunks, DecodeChunk{raw: replace(mut &rawBufs[mi], []), page0: leafDiskPage[mi], n: 1, pts: []})
-                } else if !isMem[mi] {
-                    let _drop = replace(mut &rawBufs[mi], [])
-                }
-            }
-
-            var decs: []lexdb_page.DecodedPage = []
-            if len(chunks) > 0 {
-                decs = try decodeChunks(mut &chunks, len(chunks), &f)
-            }
-
-            var bKeys: []str = []
-            var bVals: []str = []
-            for bi in 0..bn {
-                let mi = b0 + bi
-                let idxs = &allIdxs[mi]
-                if len(idxs) == 0 { continue }
-                if !isMem[mi] {
-                    let ci = chunkSlot[bi]
-                    var nd = lexdb_page.intoNode(replace(mut &decs[ci], lexdb_page.emptyDecoded()))
-                    if nd.isCols() { nd.ensureCdir() }
-                    let lv = lexdb_page.leafView(&nd)
-                    for idx in idxs {
-                        if idx < lv.n {
-                            append(mut &bKeys, lexdb_rows.leafKey(&lv, idx))
-                            append(mut &bVals, lexdb_rows.leafVal(&lv, idx))
-                        }
-                    }
-                } else {
-                    var ks = replace(mut &memKeys[mi], [])
-                    var vs = replace(mut &memVals[mi], [])
-                    for ki in 0..len(ks) {
-                        append(mut &bKeys, replace(mut &ks[ki], ""))
-                        append(mut &bVals, replace(mut &vs[ki], ""))
-                    }
-                }
-                if len(bKeys) >= SAMPLE_ROW_BATCH {
-                    if !onBatch(t, &bKeys, &bVals, estRows, sampling) { return Ok(true) }
-                    bKeys = []
-                    bVals = []
-                    try checkTurn(deadline, mut &turnEnd)
-                }
-            }
-            if len(bKeys) > 0 {
-                if !onBatch(t, &bKeys, &bVals, estRows, sampling) { return Ok(true) }
-            }
-            b0 = b1
-        }
+        try sampleEmitBatches(t, &sh.f, mut &sl, mut &memKeys, mut &memVals, deadline, mut &turnEnd, onBatch)
         return Ok(true)
     }
     return Ok(false)
@@ -9437,8 +9502,20 @@ pub fn (st: &Store) checkpointAll(): Result[Unit, lexdb_base.DbErr] {
 // A node changed after the cut stays changed, for the next checkpoint. A
 // leaf whose rows would not fit a page ends the try: refit cuts it, and the
 // cut is taken again; after CUT_TRIES, or when the snapshot is cancelled
-// (over snapNodes), the checkpoint is taken whole under one with, as
-// before 9.136.
+fn (db: &Db) ckptOk(bad: mut &[]lexdb_base.DbErr): bool {
+    if len(db.failed) > 0 {
+        append(bad, db.failed[0].clone())
+        return false
+    }
+    return true
+}
+
+fn (db: mut &Db) ckptCollectSegs(c: &CkCut, target: mut &int, reserve: mut &[]int, ckPages: mut &int, oldSegs: mut &[]int) {
+    target = c.target
+    reserve = db.reserveAhead()
+    ckPages = db.npages
+    for s in 1..c.seg { if db.holdSeg < 0 || s < db.holdSeg { append(oldSegs, s) } }
+}
 pub fn (st: &Store) checkpoint(): Result[Unit, lexdb_base.DbErr] {
     var out: []PageOut = []
     var metaPage: []byte = []
@@ -9455,14 +9532,8 @@ pub fn (st: &Store) checkpoint(): Result[Unit, lexdb_base.DbErr] {
     var reserve: []int = []
     var ckPages = 0
     st.sh.with(fn(db: mut &Db) {
-        if len(db.failed) > 0 {
-            append(mut &bad, db.failed[0].clone())
-            return
-        }
-        if db.ckptRunning {
-            busy = true
-            return
-        }
+        if !db.ckptOk(mut &bad) { return }
+        if db.ckptRunning { busy = true; return }
         db.ckptRunning = true
         todo = replace(mut &db.dropped, [])
         most = db.dropReads
@@ -9501,10 +9572,7 @@ pub fn (st: &Store) checkpoint(): Result[Unit, lexdb_base.DbErr] {
     }
     var realFs = false
     st.sh.with(fn(db: mut &Db) {
-        if len(db.failed) > 0 {
-            append(mut &bad, db.failed[0].clone())
-            return
-        }
+        if !db.ckptOk(mut &bad) { return }
         for x in db.dropped { append(mut &todo, x) }
         db.dropped = replace(mut &todo, [])
         for p in gone { db.freePage(p) }
@@ -9521,10 +9589,7 @@ pub fn (st: &Store) checkpoint(): Result[Unit, lexdb_base.DbErr] {
         // the cut
         var c = emptyCut()
         st.sh.with(fn(db: mut &Db) {
-            if len(db.failed) > 0 {
-                append(mut &bad, db.failed[0].clone())
-                return
-            }
+            if !db.ckptOk(mut &bad) { return }
             c = db.takeCut()
             db.lateRelease = false
         })
@@ -9651,14 +9716,8 @@ pub fn (st: &Store) checkpoint(): Result[Unit, lexdb_base.DbErr] {
         if !lost && len(offTree) == 0 {
             // the end: pages, inner nodes, which nodes are clean, the lists
             st.sh.with(fn(db: mut &Db) {
-                if len(db.failed) > 0 {
-                    append(mut &bad, db.failed[0].clone())
-                    return
-                }
-                if !db.snapLive(c.snap) || !db.innersAt(&c) {
-                    lost = true
-                    return
-                }
+                if !db.ckptOk(mut &bad) { return }
+                if !db.snapLive(c.snap) || !db.innersAt(&c) { lost = true; return }
                 db.ckpt += 1
                 n = db.ckpt
                 var rootCkpts: []int = []
@@ -9666,10 +9725,7 @@ pub fn (st: &Store) checkpoint(): Result[Unit, lexdb_base.DbErr] {
                 metaPage = db.ckptLists(n, &c, &roots, &rootCkpts, mut &out, mut &newLists)
                 db.endSnapIn(c.snap)
                 db.cutEnds += 1
-                target = c.target
-                reserve = db.reserveAhead()
-                ckPages = db.npages
-                for s in 1..c.seg { if db.holdSeg < 0 || s < db.holdSeg { append(mut &oldSegs, s) } }
+                db.ckptCollectSegs(&c, mut &target, mut &reserve, mut &ckPages, mut &oldSegs)
                 done = true
             })
             if len(bad) > 0 {
@@ -9687,10 +9743,7 @@ pub fn (st: &Store) checkpoint(): Result[Unit, lexdb_base.DbErr] {
     if !done {
         // whole, under one with
         st.sh.with(fn(db: mut &Db) {
-            if len(db.failed) > 0 {
-                append(mut &bad, db.failed[0].clone())
-                return
-            }
+            if !db.ckptOk(mut &bad) { return }
             db.ckptLocked += 1
             db.ckpt += 1
             n = db.ckpt
@@ -9706,10 +9759,7 @@ pub fn (st: &Store) checkpoint(): Result[Unit, lexdb_base.DbErr] {
                 append(mut &rootCkpts, db.meta[c.roots[i]].ckpt)
             }
             metaPage = db.ckptLists(n, &c, &roots, &rootCkpts, mut &out, mut &newLists)
-            target = c.target
-            reserve = db.reserveAhead()
-            ckPages = db.npages
-            for s in 1..c.seg { if db.holdSeg < 0 || s < db.holdSeg { append(mut &oldSegs, s) } }
+            db.ckptCollectSegs(&c, mut &target, mut &reserve, mut &ckPages, mut &oldSegs)
         })
         if len(bad) > 0 { return Err(bad[0].clone()) }
     }
