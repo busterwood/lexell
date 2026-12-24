@@ -7,6 +7,8 @@ and from threads on other cores (own socket, and a socket owned by the main
 thread's core). Allowed destinations, and the same ports from a process that is no
 tenant, must still work, also from a thread that takes a dead tenant thread's slot.
 A tenant that exits while its threads wait on refused calls must get nothing through.
+A service fenced with SVC_ISO_NET may bind only its own port, also on a socket owned
+by a core other than the leader's and while another thread rewrites the address.
 Each case prints `CASE <name> want=<errno> got=<errno>`; any mismatch fails the test.
 """
 
@@ -341,14 +343,102 @@ static int listen_on(int fam, int port) {
     return fd;
 }
 
-static int become_team2(uint32_t svc) {
+static int become_service(uint32_t svc, uint16_t own_port) {
     unsigned char x[36] = {0};
     uint32_t gen = 1, uid = 21001; uint16_t tasks = 64, iso = 7, team = 2;
     memcpy(x, &svc, 4); memcpy(x + 4, &gen, 4); memcpy(x + 20, &uid, 4); memcpy(x + 24, &uid, 4);
+    memcpy(x + 14, &own_port, 2);
     memcpy(x + 28, &tasks, 2); memcpy(x + 30, &iso, 2); memcpy(x + 34, &team, 2);
     if (syscall(NR_SET_SVC, SVC_EXT_MAGIC, x, 36, 0, 0)) { printf("SETUP svc errno=%d\n", errno); return SETUP_FAILED; }
     syscall(NR_DROP_CAPS, ~0UL);
     return 0;
+}
+static int become_team2(uint32_t svc) { return become_service(svc, 0); }
+
+/* SVC_ISO_NET limits a service to its own port. A bind on a socket of another core is
+ * run by that core, which must judge the caller, not only the leader's sockets. */
+#define OWN_PORT     7000
+#define FOREIGN_PORT 5555
+#define RACE_SOCKS   64
+static int far4[RACE_SOCKS], far6[RACE_SOCKS], far_nl, far_own[2], far_foreign[2], near4, near6;
+
+static int bind_port(int fd, int fam, int port) {
+    struct sockaddr_storage a;
+    socklen_t l = addr_of(fam, fam == AF_INET ? "0.0.0.0" : "::", port, &a);
+    return bind(fd, (void *)&a, l) ? errno : 0;
+}
+static int port_of(int fd) {
+    struct sockaddr_in6 a = {0}; /* sin_port and sin6_port are at the same offset */
+    socklen_t l = sizeof a;
+    return getsockname(fd, (void *)&a, &l) ? -1 : ntohs(a.sin6_port);
+}
+static void make_far_sockets(void) {
+    for (int i = 0; i < RACE_SOCKS; i++) { far4[i] = tcp_socket(AF_INET); far6[i] = tcp_socket(AF_INET6); }
+    far_nl = socket(16 /* AF_NETLINK */, SOCK_RAW, 0);
+    far_own[0] = tcp_socket(AF_INET); far_own[1] = tcp_socket(AF_INET6);
+    far_foreign[0] = tcp_socket(AF_INET); far_foreign[1] = tcp_socket(AF_INET6);
+}
+/* sockets of the leader's core, bound from another */
+static void bind_near_from_far(void) {
+    report("bind-proxied-v4-foreign", EACCES, bind_port(near4, AF_INET, FOREIGN_PORT));
+    report("bind-proxied-v6-foreign", EACCES, bind_port(near6, AF_INET6, FOREIGN_PORT));
+}
+
+static struct sockaddr_storage flip_addr;
+static volatile int flip_stop;
+static void *flipper(void *arg) {
+    (void)arg;
+    volatile uint16_t *port = &((struct sockaddr_in6 *)&flip_addr)->sin6_port;
+    while (!__atomic_load_n(&flip_stop, __ATOMIC_ACQUIRE)) {
+        for (int i = 0; i < 64; i++) { *port = 0; *port = htons(FOREIGN_PORT); }
+    }
+    return NULL;
+}
+/* 0 and FOREIGN_PORT alternate in the address: no socket may end up on FOREIGN_PORT */
+static void bind_race(const char *name, int fam, int *socks) {
+    socklen_t len = addr_of(fam, fam == AF_INET ? "0.0.0.0" : "::", 0, &flip_addr);
+    int hits = 0, allowed = 0, denied = 0;
+    flip_stop = 0;
+    pthread_t t[3];
+    for (int i = 0; i < 3; i++) if (pthread_create(&t[i], NULL, flipper, NULL)) { printf("SETUP flipper\n"); exit(3); }
+    for (int i = 0; i < RACE_SOCKS; i++) {
+        if (bind(socks[i], (void *)&flip_addr, len)) { if (errno == EACCES) denied++; }
+        else if (port_of(socks[i]) == FOREIGN_PORT) hits++;
+        else allowed++;
+        close(socks[i]);
+    }
+    __atomic_store_n(&flip_stop, 1, __ATOMIC_RELEASE);
+    for (int i = 0; i < 3; i++) pthread_join(t[i], NULL);
+    printf("INFO %s ephemeral=%d denied=%d foreign=%d\n", name, allowed, denied, hits);
+    report(name, 0, hits);
+}
+
+static int bind_iso(void) {
+    if (become_service(8, OWN_PORT)) return SETUP_FAILED;
+    int f4 = tcp_socket(AF_INET), f6 = tcp_socket(AF_INET6);
+    report("bind-main-v4-foreign", EACCES, bind_port(f4, AF_INET, FOREIGN_PORT));
+    report("bind-main-v6-foreign", EACCES, bind_port(f6, AF_INET6, FOREIGN_PORT));
+    close(f4); close(f6);
+    near4 = tcp_socket(AF_INET); near6 = tcp_socket(AF_INET6);
+    if (on_other_core(bind_near_from_far)) return SETUP_FAILED;
+    if (on_other_core(make_far_sockets)) return SETUP_FAILED;
+    printf("INFO bind: leader cpu=%d\n", cpu());
+    /* sockets of another core than the leader's, bound from the leader's */
+    report("bind-far-v4-foreign", EACCES, bind_port(far_foreign[0], AF_INET, FOREIGN_PORT));
+    report("bind-far-v6-foreign", EACCES, bind_port(far_foreign[1], AF_INET6, FOREIGN_PORT));
+    report("bind-far-v4-own", 0, bind_port(far_own[0], AF_INET, OWN_PORT));
+    report("bind-far-v4-own-port", OWN_PORT, port_of(far_own[0]));
+    close(far_own[0]);
+    report("bind-far-v6-own", 0, bind_port(far_own[1], AF_INET6, OWN_PORT));
+    close(far_own[1]);
+    struct { uint16_t family, pad; uint32_t pid, groups; } nl = { .family = 16 };
+    report("bind-far-netlink", 0, bind(far_nl, (void *)&nl, sizeof nl) ? errno : 0);
+    socklen_t l = sizeof nl;
+    getsockname(far_nl, (void *)&nl, &l);
+    report("bind-far-netlink-pid", getpid(), (int)nl.pid);
+    bind_race("bind-race-far-v4-foreign-hits", AF_INET, far4);
+    bind_race("bind-race-far-v6-foreign-hits", AF_INET6, far6);
+    return bad > 100 ? 100 : bad;
 }
 
 /* a team with no service id is a tenant too, also in a thread spawned on another core */
@@ -417,8 +507,8 @@ int main(void) {
     if (system_cases()) return 3;
     /* team_only goes first: a dead thread leaves its ServiceCtx in the slot, so a later
      * one there would pass without having been given its own */
-    int (*children[2])(void) = { team_only, tenant };
-    for (int i = 0; i < 2; i++) {
+    int (*children[3])(void) = { team_only, tenant, bind_iso };
+    for (int i = 0; i < 3; i++) {
         int before = bad;
         pid_t p = fork();
         if (p == 0) { bad = 0; _exit(children[i]()); }
