@@ -264,6 +264,7 @@ Each slice is a commit that passes the listed gates.
 | S1b Simulator (4.6), directly after S1 | `tests/lexnet_sim/` (new), `lexell/tools/gate.sh` | 3 nodes, seeded loss, delay, reordering, partition and crash; same seed gives the same trace; under 1 s; the S1 decision table run through it |
 | S2 Shared snapshot: D4, D5, D6 | `syscall_net.lxl`, `ring.lxl`, `proc.lxl`, `net.lxl` | Whole probe passes; table swapped in a loop under load, no leaked frames |
 | S3 Failover ACL and ingress exposure: D8, D12 | `user/lexplex_runtime.lxl`, `user/lexplex_ingress.lxl` | Gate 49 repeated with a team-owned service; a private service and an unknown name are refused at `:9443` |
+| (S3, also) | `user/lexplex_{api,runtime}.lxl` | `/vip/sync` and `/lease/init` are sent once and never repeated: a node that is down or starting misses them. Reconcile from the Raft state, and test it with a node that starts during a deploy |
 | S4 Socket side table and private loopback: D7, D11 | `net.lxl`, `syscall_net.lxl`, `tcb.lxl` | Two tenants on one port; tenant cannot reach a host listener; 600 sockets |
 | S5 Service slots and `allow_from` | `tcb.lxl`, `syscall.lxl`, `netpol.lxl`, `net.lxl`, `user/lexplex_{conf,api,runtime}.lxl`, `cmd/lexctl.lxl` | Service A allowed, B in the same team refused, on one node and across nodes |
 | S6 Same-node generation check, replica choice: D9 | `netpol.lxl`, `syscall_net.lxl`, `user/lexplex_runtime.lxl` | Three replicas each get a share; stale generation refused locally |
