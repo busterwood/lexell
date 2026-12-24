@@ -406,6 +406,7 @@ pub type Vm = record {
     pub symMessage: u32
     pub symValue: u32
     pub symToString: u32
+    pub symValueOf: u32
     pub symCall: u32
     pub symApply: u32
     pub symPush: u32
@@ -428,6 +429,8 @@ pub type Vm = record {
     pub hasException: bool
     pub hasAccessors: bool
     pub accessorSyms: []u64
+    pub oldAccFnIds: []int
+    pub oldAccStubOffs: []u32
     pub excVal: js_val.JsVal
     pub logs: []str
     pub quietPrint: bool
@@ -780,6 +783,7 @@ pub fn newVm(): Vm {
     let symMessage = h.internSym("message")
     let symValue = h.internSym("value")
     let symToString = h.internSym("toString")
+    let symValueOf = h.internSym("valueOf")
     let symCall = h.internSym("call")
     let symApply = h.internSym("apply")
     let symPush = h.internSym("push")
@@ -827,6 +831,7 @@ pub fn newVm(): Vm {
         symMessage: symMessage,
         symValue: symValue,
         symToString: symToString,
+        symValueOf: symValueOf,
         symCall: symCall,
         symApply: symApply,
         symPush: symPush,
@@ -847,6 +852,8 @@ pub fn newVm(): Vm {
         hasException: false,
         hasAccessors: false,
         accessorSyms: [],
+        oldAccFnIds: [],
+        oldAccStubOffs: [],
         excVal: js_val.JS_UNDEF,
         logs: [],
         quietPrint: false,
@@ -1422,10 +1429,26 @@ fn (vm: mut &Vm) userPrimitive(v: js_val.JsVal): js_val.JsVal {
     if slot + 24 >= VM_STACK_SLOTS { return js_val.JS_HOLE }
     vm.stkSet(slot, v)
     vm.setLiveTop(slot + 1)
-    var out = vm.callConversion(slot, vm.h.internSym("valueOf"))
+    var out = vm.callConversion(slot, vm.symValueOf)
     if out == js_val.JS_HOLE && !vm.hasException { out = vm.callConversion(slot, vm.symToString) }
     vm.setLiveTop(prevLive)
     return out
+}
+
+// Whether an object of `sid` is a plain user object with no custom `valueOf` / `toString`
+// anywhere on its prototype chain up to untouched `Object.prototype` -> ToPrimitive is always "[object Object]".
+fn (vm: &Vm) isPlainUserObjToPrim(sid: u32): bool {
+    if vm.h.readU32(js_cage.CAGE_OBJ_PROTO_DIRTY_OFF) != u32(0) { return false }
+    var curSid = sid
+    for _h in 0..4 {
+        if curSid < js_cage.FIRST_USER_SCHEMA || int(curSid) >= len(vm.h.schemas) { return false }
+        if vm.h.lookupSchemaSlot(curSid, vm.symValueOf) >= 0 { return false }
+        if vm.h.lookupSchemaSlot(curSid, vm.symToString) >= 0 { return false }
+        let pOff = vm.h.schemas[int(curSid)].protoOff
+        if pOff == vm.h.objectProtoOff || pOff == u32(0) { return true }
+        curSid = vm.h.cellShape(pOff)
+    }
+    return false
 }
 
 // Whether converting `v` would call a function the page wrote.
@@ -1670,6 +1693,14 @@ fn (vm: mut &Vm) lePrim(a: js_val.JsVal, b: js_val.JsVal): bool {
 fn (vm: mut &Vm) relational(a: js_val.JsVal, b: js_val.JsVal, orEqual: bool, bFirst: bool): bool {
     var x = a
     var y = b
+    if js_val.isObj(x) && js_val.isObj(y) {
+        let sidX = vm.h.cellShape(js_val.asObjOff(x))
+        let sidY = vm.h.cellShape(js_val.asObjOff(y))
+        if sidX >= js_cage.FIRST_USER_SCHEMA && sidY >= js_cage.FIRST_USER_SCHEMA &&
+           vm.isPlainUserObjToPrim(sidX) && (sidY == sidX || vm.isPlainUserObjToPrim(sidY)) {
+            return orEqual
+        }
+    }
     if js_val.isObj(x) || js_val.isObj(y) {
         vm.toPrimitivePair(mut &x, mut &y, false, bFirst)
         if vm.hasException { return false }
@@ -2328,6 +2359,24 @@ fn (vm: &Vm) schemaSlot(sid: u32, sym: u32): int {
 }
 
 // Fast IC-accelerated property load (populates ICDescriptor64 up to 8 polymorphic shapes!)
+fn (vm: mut &Vm) stableAccessorClosureOff(cOff: u32, fnId: int): u32 {
+    if !js_cage.isInNursery(cOff) { return cOff }
+    let f = &vm.functions[fnId]
+    if f.usesUpvals || f.needsCallMeta { return u32(0) }
+    for i in 0..len(vm.oldAccFnIds) {
+        if vm.oldAccFnIds[i] == fnId { return vm.oldAccStubOffs[i] }
+    }
+    let stub = vm.h.allocOldCell(js_cage.SCHEMA_CLOSURE, false)
+    vm.h.setCellAuxRaw(stub, u32(fnId))
+    vm.h.writeInlineProp(stub, 0, js_val.JS_NULL)
+    vm.h.writeInlineProp(stub, 1, js_val.JS_UNDEF)
+    vm.h.writeInlineProp(stub, 2, js_val.JS_UNDEF)
+    append(mut &vm.h.extraRoots, js_val.valObj(stub))
+    append(mut &vm.oldAccFnIds, fnId)
+    append(mut &vm.oldAccStubOffs, stub)
+    return stub
+}
+
 pub fn (vm: mut &Vm) icLoadProp(objVal: js_val.JsVal, icBase: int, icIdx: int): js_val.JsVal {
     if !js_val.isObj(objVal) {
         vm.icMisses += 1
@@ -2467,12 +2516,14 @@ pub fn (vm: mut &Vm) icLoadProp(objVal: js_val.JsVal, icBase: int, icIdx: int): 
                 if psid == js_cage.SCHEMA_DICT {
                     let pv = vm.h.getOwnProp(proto, sym)
                     if pv != js_val.JS_HOLE {
-                        if js_val.isAccessor(pv) && !js_cage.isInNursery(proto) && sid >= js_cage.FIRST_USER_SCHEMA {
+                        if js_val.isAccessor(pv) && sid >= js_cage.FIRST_USER_SCHEMA {
                             let gOff = js_val.accessorGetterOff(pv)
-                            if gOff != u32(0) && !js_cage.isInNursery(gOff) && vm.h.cellShape(gOff) == js_cage.SCHEMA_CLOSURE {
+                            if gOff != u32(0) && vm.h.cellShape(gOff) == js_cage.SCHEMA_CLOSURE {
                                 let gFnId = int(vm.h.cellAuxRaw(gOff))
                                 if gFnId >= 0 && gFnId < 65536 && vm.functions[gFnId].arity == u16(0) {
-                                    let mpG = u64(gOff)
+                                    let stabG = vm.stableAccessorClosureOff(gOff, gFnId)
+                                    if stabG != u32(0) {
+                                    let mpG = u64(stabG)
                                     if st == 0 {
                                         vm.ics.setShape(icBase, icIdx, 0, sid)
                                         vm.ics.setSlot(icBase, icIdx, 0, u16(gFnId))
@@ -2487,6 +2538,7 @@ pub fn (vm: mut &Vm) icLoadProp(objVal: js_val.JsVal, icBase: int, icIdx: int): 
                                             vm.ics.setShape(icBase, icIdx, lane, sid)
                                             vm.ics.setStateFlags(icBase, icIdx, u16(nextSt), js_bc.IC_FLAG_GETTER)
                                         }
+                                    }
                                     }
                                 }
                             }
@@ -2503,12 +2555,14 @@ pub fn (vm: mut &Vm) icLoadProp(objVal: js_val.JsVal, icBase: int, icIdx: int): 
                     if pslot >= 0 {
                         let pv = vm.h.readObjSlot(proto, pslot)
                         if js_val.isAccessor(pv) {
-                            if !js_cage.isInNursery(proto) && sid >= js_cage.FIRST_USER_SCHEMA {
+                            if sid >= js_cage.FIRST_USER_SCHEMA {
                                 let gOff = js_val.accessorGetterOff(pv)
-                                if gOff != u32(0) && !js_cage.isInNursery(gOff) && vm.h.cellShape(gOff) == js_cage.SCHEMA_CLOSURE {
+                                if gOff != u32(0) && vm.h.cellShape(gOff) == js_cage.SCHEMA_CLOSURE {
                                     let gFnId = int(vm.h.cellAuxRaw(gOff))
                                     if gFnId >= 0 && gFnId < 65536 && vm.functions[gFnId].arity == u16(0) {
-                                        let mpG = u64(gOff)
+                                        let stabG = vm.stableAccessorClosureOff(gOff, gFnId)
+                                        if stabG != u32(0) {
+                                        let mpG = u64(stabG)
                                         if st == 0 {
                                             vm.ics.setShape(icBase, icIdx, 0, sid)
                                             vm.ics.setSlot(icBase, icIdx, 0, u16(gFnId))
@@ -2523,6 +2577,7 @@ pub fn (vm: mut &Vm) icLoadProp(objVal: js_val.JsVal, icBase: int, icIdx: int): 
                                                 vm.ics.setShape(icBase, icIdx, lane, sid)
                                                 vm.ics.setStateFlags(icBase, icIdx, u16(nextSt), js_bc.IC_FLAG_GETTER)
                                             }
+                                        }
                                         }
                                     }
                                 }
@@ -2667,12 +2722,14 @@ pub fn (vm: mut &Vm) icStoreProp(objVal: js_val.JsVal, icBase: int, icIdx: int, 
                 while proto != u32(0) && depth < 16 {
                     let pv = vm.h.getOwnProp(proto, sym)
                     if pv != js_val.JS_HOLE {
-                        if js_val.isAccessor(pv) && !js_cage.isInNursery(proto) {
+                        if js_val.isAccessor(pv) {
                             let sOff = js_val.accessorSetterOff(pv)
-                            if sOff != u32(0) && !js_cage.isInNursery(sOff) && vm.h.cellShape(sOff) == js_cage.SCHEMA_CLOSURE {
+                            if sOff != u32(0) && vm.h.cellShape(sOff) == js_cage.SCHEMA_CLOSURE {
                                 let sFnId = int(vm.h.cellAuxRaw(sOff))
                                 if sFnId >= 0 && sFnId < 65536 && vm.functions[sFnId].arity <= u16(1) {
-                                    let mpS = u64(sOff)
+                                    let stabS = vm.stableAccessorClosureOff(sOff, sFnId)
+                                    if stabS != u32(0) {
+                                    let mpS = u64(stabS)
                                     if st == 0 {
                                         vm.ics.setShape(icBase, icIdx, 0, sid)
                                         vm.ics.setSlot(icBase, icIdx, 0, u16(sFnId))
@@ -2687,6 +2744,7 @@ pub fn (vm: mut &Vm) icStoreProp(objVal: js_val.JsVal, icBase: int, icIdx: int, 
                                             vm.ics.setShape(icBase, icIdx, lane, sid)
                                             vm.ics.setStateFlags(icBase, icIdx, u16(nextSt), js_bc.IC_FLAG_SETTER)
                                         }
+                                    }
                                     }
                                 }
                             }
