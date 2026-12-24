@@ -796,6 +796,68 @@ static void run_A14(int runs) {
 }
 
 /* ============================================================
+ * A14b: RayTrace/Box2D conditional-branch SR with live array guards
+ * ============================================================ */
+typedef struct { double x, y, z; } HitVec;
+typedef struct { int isHit; double dist, nx, ny; } HitInfo;
+
+__attribute__((noinline))
+static double a14b_ray_hit(const double *px, const double *py, const double *pz,
+                           const double *best, double *out, int n, int iters) {
+    double acc = 0.0;
+    const double cx = 1.5, cy = -0.5, cz = 2.0;
+    for (int it = 0; it < iters; it++) {
+        double shift = (double)(it & 7) * 0.25;
+        for (int i = 0; i < n; i++) {
+            HitVec d = { px[i] - cx + shift, py[i] - cy, pz[i] - cz };
+            HitInfo info = { 0, 0.0, 0.0, 0.0 };
+            double len2 = d.x * d.x + d.y * d.y + d.z * d.z;
+            double t = len2 * 0.05;
+            if (t > 0.0 && t < best[i]) {
+                double inv = 1.0 / (t + 1.0);
+                info.isHit = 1;
+                info.dist = t;
+                info.nx = d.x * inv;
+                info.ny = d.y * inv;
+            }
+            if (info.isHit) {
+                acc += info.dist + info.nx * d.x + info.ny * d.y;
+                out[i] = info.dist;
+            }
+        }
+    }
+    return acc;
+}
+
+static void run_A14b(int runs) {
+    const int N = 1024, ITERS = 3000;
+    double *px = (double *)malloc((size_t)N * sizeof(double));
+    double *py = (double *)malloc((size_t)N * sizeof(double));
+    double *pz = (double *)malloc((size_t)N * sizeof(double));
+    double *best = (double *)malloc((size_t)N * sizeof(double));
+    double *out = (double *)malloc((size_t)N * sizeof(double));
+    double times[64];
+    uint32_t chk = 0;
+    for (int r = -1; r < runs; r++) {
+        for (int i = 0; i < N; i++) {
+            px[i] = (double)(i & 31) * 0.25;
+            py[i] = (double)((i >> 5) & 31) * 0.25;
+            pz[i] = (double)(i & 7) * 0.5;
+            best[i] = 1.0 + (double)(i & 15) * 0.2;
+            out[i] = 0.0;
+        }
+        int iters = (r < 0) ? 10 : ITERS;
+        double t0 = now_ms();
+        double acc = a14b_ray_hit(px, py, pz, best, out, N, iters);
+        for (int i = 0; i < N; i++) acc += out[i];
+        double dt = now_ms() - t0;
+        if (r >= 0) { times[r] = dt; chk = (uint32_t)(int64_t)llround(acc * 100.0); }
+    }
+    free(px); free(py); free(pz); free(best); free(out);
+    printf("ORACLE A14b %.4f %u\n", median_ms(times, runs), chk);
+}
+
+/* ============================================================
  * A15: 4-way polymorphic OOP execute() dispatch
  * ============================================================ */
 typedef struct { int32_t tag, a, b, c; } Constraint;
@@ -1238,6 +1300,7 @@ int main(int argc, char **argv) {
     if (should_run("A12", filter))     run_A12(runs);
     if (should_run("A13", filter))     run_A13(runs);
     if (should_run("A14", filter))     run_A14(runs);
+    if (should_run("A14b", filter))    run_A14b(runs);
     if (should_run("A15", filter))     run_A15(runs);
     if (should_run("A16", filter))     run_A16(runs);
     if (should_run("A17", filter))     run_A17(runs);

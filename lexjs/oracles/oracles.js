@@ -800,6 +800,71 @@ function run_A14() {
 }
 
 // ============================================================
+// A14b: RayTrace/Box2D conditional-branch SR with live array guards
+// ============================================================
+class HitVec {
+    constructor(x, y, z) { this.x = x; this.y = y; this.z = z; }
+}
+class HitInfo {
+    constructor(isHit, dist, nx, ny) {
+        this.isHit = isHit;
+        this.dist = dist;
+        this.nx = nx;
+        this.ny = ny;
+    }
+}
+
+function a14b_ray_hit(px, py, pz, best, out, n, iters) {
+    let acc = 0.0;
+    const cx = 1.5, cy = -0.5, cz = 2.0;
+    for (let it = 0; it < iters; it++) {
+        const shift = (it & 7) * 0.25;
+        for (let i = 0; i < n; i++) {
+            const d = new HitVec(px[i] - cx + shift, py[i] - cy, pz[i] - cz);
+            const info = new HitInfo(false, 0.0, 0.0, 0.0);
+            const len2 = d.x * d.x + d.y * d.y + d.z * d.z;
+            const t = len2 * 0.05;
+            if (t > 0.0 && t < best[i]) {
+                const inv = 1.0 / (t + 1.0);
+                info.isHit = true;
+                info.dist = t;
+                info.nx = d.x * inv;
+                info.ny = d.y * inv;
+            }
+            if (info.isHit) {
+                acc += info.dist + info.nx * d.x + info.ny * d.y;
+                out[i] = info.dist;
+            }
+        }
+    }
+    return acc;
+}
+
+function run_A14b() {
+    const N = 1024, ITERS = 3000;
+    const px = new Float64Array(N), py = new Float64Array(N), pz = new Float64Array(N);
+    const best = new Array(N), out = new Array(N);
+    const times = [];
+    let chk = 0;
+    for (let r = -1; r < _cfg.runs; r++) {
+        for (let i = 0; i < N; i++) {
+            px[i] = (i & 31) * 0.25;
+            py[i] = ((i >> 5) & 31) * 0.25;
+            pz[i] = (i & 7) * 0.5;
+            best[i] = 1.0 + (i & 15) * 0.2;
+            out[i] = 0.0;
+        }
+        const iters = (r < 0) ? 10 : ITERS;
+        const t0 = _now();
+        let acc = a14b_ray_hit(px, py, pz, best, out, N, iters);
+        for (let i = 0; i < N; i++) acc += out[i];
+        const dt = _now() - t0;
+        if (r >= 0) { times.push(dt); chk = _u32Round(acc * 100.0); }
+    }
+    _emit('A14b', times, chk);
+}
+
+// ============================================================
 // A15: 4-way polymorphic OOP execute() dispatch
 // ============================================================
 class AddC {
@@ -1222,6 +1287,7 @@ if (_shouldRun('A11'))     run_A11();
 if (_shouldRun('A12'))     run_A12();
 if (_shouldRun('A13'))     run_A13();
 if (_shouldRun('A14'))     run_A14();
+if (_shouldRun('A14b'))    run_A14b();
 if (_shouldRun('A15'))     run_A15();
 if (_shouldRun('A16'))     run_A16();
 if (_shouldRun('A17'))     run_A17();

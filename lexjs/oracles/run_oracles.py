@@ -31,6 +31,7 @@ CATEGORIES = {
     "A7": "OOP/Calls/SR",
     "A12": "OOP/Calls/SR",
     "A14": "OOP/Calls/SR",
+    "A14b": "OOP/Calls/SR",
     "A15": "OOP/Calls/SR",
     "A19": "OOP/Calls/SR",
     "ORACLE1": "OOP/Calls/SR",
@@ -44,7 +45,7 @@ CATEGORIES = {
 
 ORDER = [
     "A1a", "A1b", "A2", "A3", "A4", "A5", "A6", "A7", "A8", "A9",
-    "A10", "A11", "A12", "A13", "A14", "A15", "A16", "A17", "A18", "A19",
+    "A10", "A11", "A12", "A13", "A14", "A14b", "A15", "A16", "A17", "A18", "A19",
     "ORACLE1", "ORACLE2",
 ]
 
