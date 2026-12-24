@@ -121,6 +121,7 @@ pub type L2CompileResult = record {
     pub nodeCount: int
     pub regsUsed: int
     pub spillsUsed: int
+    pub foldedGlobalSyms: []u32
 }
 
 fn emptyResult(reason: str): L2CompileResult {
@@ -128,7 +129,8 @@ fn emptyResult(reason: str): L2CompileResult {
         ok: false, reason: reason,
         hb: x64_v3.newBuf(0), cb: x64_v3.newBuf(0),
         coldLinks: [], hotLinks: [], directCalls: [], switchPatches: [],
-        extraGcSlots: 0, nodeCount: 0, regsUsed: 0, spillsUsed: 0
+        extraGcSlots: 0, nodeCount: 0, regsUsed: 0, spillsUsed: 0,
+        foldedGlobalSyms: []
     }
 }
 
@@ -983,6 +985,7 @@ type LowerCtx = record {
     constUndef: i32
     needsRpoReorder: bool
     multiInlineCount: int
+    foldedGlobalSyms: []u32
 }
 
 fn captureSnap(lc: mut &LowerCtx, bcPc: int, env: &[]i32, acc: i32): i32 {
@@ -1173,7 +1176,7 @@ fn ensureLoopPreheaders(g: mut &L2Graph) {
     }
 }
 
-fn reconcilePhis(g: mut &L2Graph, blkEnvOut: &[][]i32, blkAccOut: &[]i32) {
+fn reconcilePhis(g: mut &L2Graph, blkEnvOut: &[][]i32, blkAccOut: &[]i32, prevDeoptPc: int) {
     let nb0 = len(g.blocks)
     // 1. Populate all PHI incoming SSA IDs from every predecessor
     for b in 0..nb0 {
@@ -1502,7 +1505,8 @@ fn reconcilePhis(g: mut &L2Graph, blkEnvOut: &[][]i32, blkAccOut: &[]i32) {
                     } else if hasF64 && !hasBool {
                         candRep = REP_F64
                     }
-                } else if preHdr >= 0 && preK >= 0 && preSnap >= i32(0) && nPreds >= 2 {
+                } else if preHdr >= 0 && preK >= 0 && preSnap >= i32(0) && nPreds >= 2 &&
+                          !(prevDeoptPc >= 0 && g.snaps[int(preSnap)].bcPc == prevDeoptPc) {
                     // Preheader-Hoisted Loop-PHI Unboxing: entry edge is REP_VAL (e.g. L2_PARAM / f[0] / x[curRow]),
                     // while ALL backedges are unboxed REP_I32 (am3, sha256) or REP_F64 (NavierStokes lastX)!
                     var bI32 = false; var bF64 = false; var bOk = true
@@ -1521,7 +1525,25 @@ fn reconcilePhis(g: mut &L2Graph, blkEnvOut: &[][]i32, blkAccOut: &[]i32) {
                     let preArg = int(g.phiArgs[argStart + preK])
                     if bOk && preArg >= 0 && g.nodes[preArg].rep == REP_VAL {
                         let pop = g.nodes[preArg].op
-                        let pNonNum = pop == L2_BOX_PTR || pop == L2_BOX_BOOL || pop == L2_NEW_OBJ || pop == L2_NEW_ARR ||
+                        var pPhiUnsafe = false
+                        if pop == L2_PHI {
+                            // Uninitialized hoisted JS `var` (e.g. Mandreel `do{...}while(true)` loop vars) often feed a loop
+                            // via an outer PHI whose incoming edge is `JS_UNDEF` — never speculatively CHECK_I32/F64 that!
+                            let pBlk = int(g.nodes[preArg].c)
+                            if pBlk >= 0 && pBlk < nb && g.blocks[pBlk].isLoopHeader {
+                                pPhiUnsafe = true
+                            } else {
+                                let pSt = int(g.nodes[preArg].a); let pCnt = int(g.nodes[preArg].b)
+                                for pk in 0..pCnt {
+                                    let pa = int(g.phiArgs[pSt + pk])
+                                    if pa < 0 || g.nodes[pa].op == L2_PHI ||
+                                       (g.nodes[pa].op == L2_CONST_VAL && !js_val.isInt(g.nodes[pa].imm64) && !js_val.isFloat(g.nodes[pa].imm64)) {
+                                        pPhiUnsafe = true; break
+                                    }
+                                }
+                            }
+                        }
+                        let pNonNum = pPhiUnsafe || pop == L2_BOX_PTR || pop == L2_BOX_BOOL || pop == L2_NEW_OBJ || pop == L2_NEW_ARR ||
                                       pop == L2_NEW_ARR_LEN || pop == L2_MAKE_CLOSURE || pop == L2_GET_ITER ||
                                       pop == L2_STR_SUBSTRING || pop == L2_STR_SUB_1CHAR || pop == L2_NEW_CALL ||
                                       pop == L2_NEW_CALL_GENERIC || pop == L2_NEW_ENV || pop == L2_CALLEE_ENV ||
@@ -1984,15 +2006,19 @@ fn emitLdGlobalOrConst(lc: mut &LowerCtx, vm: &js_vm.Vm, bIdx: int, gKeySym: u32
         let gv = vm.h.readObjSlot(vm.h.globalOff, knownSlot)
         let curEp = vm.h.readU32(js_cage.CAGE_GLOBAL_CONST_EPOCH_OFF)
         if js_val.isInt(gv) {
+            append(mut &lc.foldedGlobalSyms, gKeySym)
             let _ckEp = lc.g.addNode(bIdx, L2_CHECK_SLOT_CONTRACT, REP_NONE, NF_DEOPT, i32(-1), i32(js_val.u32BitsToI32(curEp)), i32(0), snap, u64(0))
             return lc.g.addNode(bIdx, L2_CONST_I32, REP_I32, NF_CONST, js_val.asInt(gv), 0, 0, 0, u64(0))
         } else if js_val.isFloat(gv) {
+            append(mut &lc.foldedGlobalSyms, gKeySym)
             let _ckEp = lc.g.addNode(bIdx, L2_CHECK_SLOT_CONTRACT, REP_NONE, NF_DEOPT, i32(-1), i32(js_val.u32BitsToI32(curEp)), i32(0), snap, u64(0))
             return lc.g.addNode(bIdx, L2_CONST_F64, REP_F64, NF_CONST, 0, 0, 0, 0, gv)
         } else if js_val.isBool(gv) {
+            append(mut &lc.foldedGlobalSyms, gKeySym)
             let _ckEp = lc.g.addNode(bIdx, L2_CHECK_SLOT_CONTRACT, REP_NONE, NF_DEOPT, i32(-1), i32(js_val.u32BitsToI32(curEp)), i32(0), snap, u64(0))
             return lc.g.addNode(bIdx, L2_CONST_BOOL, REP_BOOL, NF_CONST, i32(if gv == js_val.JS_TRUE { 1 } else { 0 }), 0, 0, 0, u64(0))
         } else if gv == js_val.JS_NULL {
+            append(mut &lc.foldedGlobalSyms, gKeySym)
             let _ckEp = lc.g.addNode(bIdx, L2_CHECK_SLOT_CONTRACT, REP_NONE, NF_DEOPT, i32(-1), i32(js_val.u32BitsToI32(curEp)), i32(0), snap, u64(0))
             return lc.g.addNode(bIdx, L2_CONST_VAL, REP_VAL, NF_CONST, 0, 0, 0, 0, js_val.JS_NULL)
         }
@@ -4821,7 +4847,7 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
     let pcToBlk = buildCfg(f, mut &g)
     let nb = len(g.blocks)
     if nb == 0 || nb > 1536 {
-        return LowerCtx{ok: false, bailReason: "cfg-bounds", g: g, blkEnvOut: [], blkAccOut: [], blkVisited: [], pcToBlk: [], bcLiveIn: [], floatSite: [], constZeroI32: -1, constOneI32: -1, constUndef: -1, needsRpoReorder: false, multiInlineCount: 0}
+        return LowerCtx{ok: false, bailReason: "cfg-bounds", g: g, blkEnvOut: [], blkAccOut: [], blkVisited: [], pcToBlk: [], bcLiveIn: [], floatSite: [], constZeroI32: -1, constOneI32: -1, constUndef: -1, needsRpoReorder: false, multiInlineCount: 0, foldedGlobalSyms: []}
     }
     let bcLiveIn = computeBcLiveness(vm, f, &g, &pcToBlk)
     let floatSite = computeFloatSites(vm, f, liveFrameBase)
@@ -4835,7 +4861,7 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
         blkVisited: array(nb, false),
         pcToBlk: pcToBlk, bcLiveIn: bcLiveIn, floatSite: floatSite,
         constZeroI32: -1, constOneI32: -1, constUndef: -1,
-        needsRpoReorder: false, multiInlineCount: 0
+        needsRpoReorder: false, multiInlineCount: 0, foldedGlobalSyms: []
     }
 
     let icBase = f.icBaseOff
@@ -5478,11 +5504,15 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
                         lc.ok = false; lc.bailReason = "ld-prop-ic-state"; return lc
                     }
                 } else if st == 0 {
-                    // SCHEMA_DICT namespace objects (e.g. `TypeScript.NodeType`) stay st==0 permanently;
-                    // bail cleanly (non-retryable) so Tier-1's zero-spill 8-probe dict stub handles them without 6x deopt storms!
+                    // SCHEMA_DICT namespace objects (e.g. `TypeScript.NodeType`) and SCHEMA_ARRAY expando properties
+                    // (e.g. `Q.Normal` in 3d-cube) stay st==0 permanently; bail cleanly (non-retryable) so Tier-1
+                    // handles them without 6x deopt storms!
                     let lvDict = resolveLiveValAt(vm, &lc.g, liveFrameBase, env[objReg], 4)
-                    if js_val.isObj(lvDict) && vm.h.cellShape(js_val.asObjOff(lvDict)) == js_cage.SCHEMA_DICT {
-                        lc.ok = false; lc.bailReason = "ld-prop-dict"; return lc
+                    if js_val.isObj(lvDict) {
+                        let lvSh = vm.h.cellShape(js_val.asObjOff(lvDict))
+                        if lvSh == js_cage.SCHEMA_DICT || (lvSh == js_cage.SCHEMA_ARRAY && keySym != vm.symLength) {
+                            lc.ok = false; lc.bailReason = "ld-prop-dict"; return lc
+                        }
                     }
                     if origBlk > 0 {
                         // Maglev soft-deopt on unexecuted cold branch!
@@ -6876,7 +6906,7 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
     if lc.needsRpoReorder {
         reorderGraphRpo(mut &lc)
     }
-    reconcilePhis(mut &lc.g, &lc.blkEnvOut, &lc.blkAccOut)
+    reconcilePhis(mut &lc.g, &lc.blkEnvOut, &lc.blkAccOut, if f.l2Deopts >= byte(1) { int(f.l2DeoptPc) } else { -1 })
     return lc
 }
 
@@ -9256,6 +9286,18 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                         let ti = inferLiveTaInfo(vm, g, ctx, pId)
                         let taK = ti.kind; let taLen = ti.len
                         if taK < 0 && !canDenseArr { continue }
+                        // Never hoist dense-store bounds checks for an initially-empty JS Array (`[]` or `new Array()`):
+                        // storing into a 0-length array inside a loop grows it and would ALWAYS deopt `idx < 0`!
+                        if taK < 0 && nd.op == L2_ST_ELEM {
+                            let arrValId = if needsPreCheckObj { keyId } else if g.nodes[int(pId)].op == L2_CHECK_OBJ { g.nodes[int(pId)].a } else { pId }
+                            if arrValId >= i32(0) {
+                                let aop = g.nodes[int(arrValId)].op
+                                if (aop == L2_NEW_ARR && g.nodes[int(arrValId)].b == i32(0)) ||
+                                   (aop == L2_NEW_CALL_GENERIC && g.nodes[int(arrValId)].b == i32(0)) {
+                                    continue
+                                }
+                            }
+                        }
                         let safeSnap = preHdrSnap
                         if safeSnap < i32(0) { continue }
                         if taK == 2 {
@@ -14947,18 +14989,58 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
                 return
             }
             // Fast 5-instruction loose equality `val == BOX_I32(k)` when `val` is TAG_INT (e.g. `this.state == STATE_SUSPENDED`)!
+            // Cold buffer handles exact ES262 f64/NaN/bool/null/undefined with ZERO deopts (only strings/objects deopt)!
             var lBoxSide = -1; var lOtherSide = -1
             if rNd.op == L2_BOX_I32 && rNd.a >= i32(0) && g.nodes[int(rNd.a)].op == L2_CONST_I32 { lBoxSide = int(nd.b); lOtherSide = int(nd.a) }
             else if lNd.op == L2_BOX_I32 && lNd.a >= i32(0) && g.nodes[int(lNd.a)].op == L2_CONST_I32 { lBoxSide = int(nd.a); lOtherSide = int(nd.b) }
             if lBoxSide >= 0 {
+                let kImm = int(g.nodes[int(g.nodes[lBoxSide].a)].a)
                 let oReg = loadGprOrReg(g, ec, lOtherSide, x64_v3.R10)
                 ec.hb.movRR(x64_v3.R11, oReg)
                 ec.hb.xorRR(x64_v3.R11, x64_v3.R15)
                 ec.hb.shrImm(x64_v3.R11, 48)
-                addHotDeopt(ec, ec.hb.jccRel32(x64_v3.CC_NE), snap)
-                ec.hb.cmp32Imm(oReg, int(g.nodes[int(g.nodes[lBoxSide].a)].a))
+                let pNotIntLoose = ec.hb.jccRel32(x64_v3.CC_NE)
+                ec.hb.cmp32Imm(oReg, kImm)
                 ec.hb.setcc(if isNe { x64_v3.CC_NE } else { x64_v3.CC_E }, dst)
                 ec.hb.movzx8(dst, dst)
+                let resLoosePos = ec.hb.pos()
+                let coldLoosePos = ec.cb.pos()
+                append(mut &ec.coldLinks, L2ColdLink{hotPatchAt: pNotIntLoose, coldTarget: coldLoosePos})
+                emitColdLoadGpr(g, mut &ec.cb, ec.gcSpillBase, ec.rspDelta, lOtherSide, x64_v3.R10)
+                ec.cb.movRR(x64_v3.R11, x64_v3.R10)
+                ec.cb.shrImm(x64_v3.R11, 48)
+                ec.cb.cmp32Imm(x64_v3.R11, int(js_val.TAG16_SPECIAL))
+                let pSpecL = ec.cb.jccRel32(x64_v3.CC_E)
+                ec.cb.cmp32Imm(x64_v3.R11, int(js_val.TAG16_NAN))
+                let pNanL = ec.cb.jccRel32(x64_v3.CC_E)
+                ec.cb.and32Imm(x64_v3.R11, 0x7FFF)
+                ec.cb.cmp32Imm(x64_v3.R11, 0x7FF7)
+                addColdDeopt(ec, ec.cb.jccRel32(x64_v3.CC_A), snap)
+                ec.cb.movImm32(x64_v3.R11, kImm)
+                ec.cb.cvtsi2sdXmmR32(0, x64_v3.R11)
+                ec.cb.movqXmmR64(1, x64_v3.R10)
+                ec.cb.ucomisd(0, 1)
+                let pFltNe1L = ec.cb.jccRel32(x64_v3.CC_P)
+                let pFltNe2L = ec.cb.jccRel32(x64_v3.CC_NE)
+                let cEqPosL = ec.cb.pos()
+                ec.cb.movImm32(dst, if isNe { 0 } else { 1 })
+                append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: resLoosePos})
+                ec.cb.patchRel32(pSpecL, ec.cb.pos())
+                if kImm == 0 {
+                    ec.cb.cmp32Imm(x64_v3.R10, int(js_val.SPEC_FALSE))
+                    let pFalseEq = ec.cb.jccRel32(x64_v3.CC_E)
+                    ec.cb.patchRel32(pFalseEq, cEqPosL)
+                } else if kImm == 1 {
+                    ec.cb.cmp32Imm(x64_v3.R10, int(js_val.SPEC_TRUE))
+                    let pTrueEq = ec.cb.jccRel32(x64_v3.CC_E)
+                    ec.cb.patchRel32(pTrueEq, cEqPosL)
+                }
+                let cNePosL = ec.cb.pos()
+                ec.cb.patchRel32(pNanL, cNePosL)
+                ec.cb.patchRel32(pFltNe1L, cNePosL)
+                ec.cb.patchRel32(pFltNe2L, cNePosL)
+                ec.cb.movImm32(dst, if isNe { 1 } else { 0 })
+                append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: resLoosePos})
                 if nd.physReg < i32(0) { storeGprToNode(g, ec, nid, dst) }
                 return
             }
@@ -20292,6 +20374,7 @@ pub fn compileL2(vm: &js_vm.Vm, ctx: &L2JitCtx, fnId: int): L2CompileResult {
         extraGcSlots: g.numGcSpills,
         nodeCount: len(g.nodes),
         regsUsed: regsUsed,
-        spillsUsed: g.numNativeSpills + g.numGcSpills
+        spillsUsed: g.numNativeSpills + g.numGcSpills,
+        foldedGlobalSyms: replace(mut &lc.foldedGlobalSyms, [])
     }
 }
