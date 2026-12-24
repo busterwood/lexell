@@ -301,5 +301,6 @@ Egress (user, 2026-12-24): a service that declares no egress rules keeps open
 access to external addresses. Once it declares any rule, everything unlisted is
 denied (S9).
 
-S8 and S9 stay on `feat/lexnet` for now (user, 2026-12-24); they are not merged
-to `main` until the user says so.
+S1, S1b and S1c are on `main`. Everything after them, all later phases included,
+is built on `feat/lexnet` and merged to `main` together when the user says so
+(user, 2026-12-24). `main` is merged into the branch regularly until then.
