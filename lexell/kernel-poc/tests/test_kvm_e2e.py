@@ -4414,7 +4414,9 @@ def _compile_cached_lxl_bin(src: Path, name: str, out_bin: Path, watch_paths: li
     cache_dir = Path("/tmp/lexell-kbuild-cache")
     cache_dir.mkdir(parents=True, exist_ok=True)
     max_mtime = max(int(p.stat().st_mtime_ns) for p in watch_paths if p.exists())
-    cached = cache_dir / f"{name}-{max_mtime}.bin"
+    # The source's path too: checkouts share the cache, and the newest mtime is often the compiler's.
+    where = hashlib.sha1(str(src.resolve()).encode()).hexdigest()[:8]
+    cached = cache_dir / f"{name}-{where}-{max_mtime}.bin"
     if not cached.exists():
         tmp_out = cache_dir / f"{name}-{os.getpid()}.tmp"
         t0 = time.monotonic()
