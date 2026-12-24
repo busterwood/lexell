@@ -12,6 +12,10 @@ by a core other than the leader's and while another thread rewrites the address.
 A service with a virtual address names its sockets by it, whichever core the caller and
 the socket are on, and a core that ran out of tasks still reaches the listeners of the
 others over loopback.
+The VIP table is one for all cores: published from any core, it answers connects and
+sends from every core, on a socket of any core; a revoked route is refused everywhere
+once the set call returns; publishers on two cores, also killed ones, leave no core
+with another table and no frames behind. The run prints what one publication costs.
 Each case prints `CASE <name> want=<errno> got=<errno>`; any mismatch fails the test.
 """
 
@@ -523,9 +527,33 @@ static int tenant(void) {
     return bad > 100 ? 100 : bad;
 }
 
-/* ---- every core ---------------------------------------------------------- */
+/* ---- one VIP table for all cores ---------------------------------------- */
 #define NCPU 4
 #define EVERY_THREADS 16
+#define VIP10 "100.64.0.10"
+#define VIP11 "100.64.0.11"
+
+/* The target is 127.0.0.1: the node's own address is known to core 0 only, so a process
+ * of another core cannot reach it, through a VIP or not. */
+static struct vip route(uint32_t ip, uint64_t teams) {
+    struct vip v = { ip, 8080, 0, 0x7f000001, 30007, 1, 0, 11, 1, 1000, 1, 0, teams };
+    return v;
+}
+/* The set call, repeated while another publication is still under way. */
+static int publish(const struct vip *v, long n) {
+    for (int i = 0; i < 1000000; i++) {
+        if (!syscall(NR_SET_VIP, v, n)) return 0;
+        if (errno != EAGAIN) return errno;
+        sched_yield();
+    }
+    return EAGAIN;
+}
+/* .10 and .11 with these team masks */
+static int publish_masks(uint64_t m10, uint64_t m11) {
+    struct vip v[2] = { route(0x6440000a, m10), route(0x6440000b, m11) };
+    return publish(v, 2);
+}
+
 /* One thread on every core runs `every_body`. */
 static void (*every_body)(int);
 static int every_started, every_claimed[NCPU];
@@ -548,10 +576,371 @@ static void on_every_core(void (*body)(int)) {
         if (!every_claimed[c]) { printf("SETUP no thread on cpu %d\n", c); exit(3); }
 }
 
+/* A process on core c. A thread's own connect goes to its leader's core, so only a
+ * process whose main thread is there is judged by that core's table. A thread that has
+ * landed on c forks it, while no other thread runs, and waits for it: only the parent
+ * thread can. It is detached first: this kernel finds a futex by its frame, so after
+ * a fork the wake-up of a join can be lost. */
+static int fork_target, fork_started, fork_landed, fork_winner, fork_go;
+static pid_t fork_child;
+static void (*fork_body)(int);
+struct launched { pid_t pid; int status, exited; };
+static struct launched launched[64];
+static int nlaunched;
+static void *forker(void *arg) {
+    int i = (int)(intptr_t)arg, none = -1;
+    __atomic_add_fetch(&fork_started, 1, __ATOMIC_ACQ_REL);
+    while (__atomic_load_n(&fork_started, __ATOMIC_ACQUIRE) < EVERY_THREADS) sched_yield();
+    int mine = cpu() == fork_target && __atomic_compare_exchange_n(
+        &fork_winner, &none, i, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    __atomic_add_fetch(&fork_landed, 1, __ATOMIC_ACQ_REL);
+    if (!mine) return NULL;
+    while (!__atomic_load_n(&fork_go, __ATOMIC_ACQUIRE)) sched_yield();
+    pid_t p = fork();
+    if (p == 0) {
+        bad = 0;
+        if (cpu() != fork_target) { printf("SETUP process of cpu %d runs on %d\n", fork_target, cpu()); _exit(SETUP_FAILED); }
+        fork_body(fork_target);
+        _exit(bad > 100 ? 100 : bad);
+    }
+    __atomic_store_n(&fork_child, p, __ATOMIC_RELEASE);
+    if (p > 0) {
+        struct launched *l = &launched[nlaunched - 1];
+        if (waitpid(p, &l->status, 0) != p) l->status = SETUP_FAILED << 8;
+        __atomic_store_n(&l->exited, 1, __ATOMIC_RELEASE);
+    }
+    return NULL;
+}
+static struct launched *process_on(int c, void (*body)(int)) {
+    pthread_t t[EVERY_THREADS];
+    for (int attempt = 0; attempt < 20; attempt++) {
+        fork_target = c; fork_body = body; fork_started = 0; fork_landed = 0; fork_winner = -1; fork_go = 0; fork_child = 0;
+        for (int i = 0; i < EVERY_THREADS; i++)
+            if (pthread_create(&t[i], NULL, forker, (void *)(intptr_t)i)) { printf("SETUP pthread\n"); exit(3); }
+        while (__atomic_load_n(&fork_landed, __ATOMIC_ACQUIRE) < EVERY_THREADS) sched_yield();
+        int w = fork_winner;
+        for (int i = 0; i < EVERY_THREADS; i++) if (i != w) pthread_join(t[i], NULL);
+        if (w < 0) continue;
+        struct launched *l = &launched[nlaunched++];
+        l->exited = 0;
+        pthread_detach(t[w]);
+        __atomic_store_n(&fork_go, 1, __ATOMIC_RELEASE);
+        pid_t p;
+        while (!(p = __atomic_load_n(&fork_child, __ATOMIC_ACQUIRE))) sched_yield();
+        if (p < 0) break;
+        return l;
+    }
+    printf("SETUP no process on cpu %d\n", c); exit(3);
+}
+static struct launched *procs[NCPU];
+static void start_processes(void (*body)(int)) {
+    for (int c = 0; c < NCPU; c++) procs[c] = process_on(c, body);
+}
+static void join_process(struct launched *l, int c) {
+    while (!__atomic_load_n(&l->exited, __ATOMIC_ACQUIRE)) sched_yield();
+    if (!WIFEXITED(l->status) || WEXITSTATUS(l->status) == SETUP_FAILED) {
+        printf("SETUP process cpu %d status=%d\n", c, l->status); exit(3);
+    }
+    bad += WEXITSTATUS(l->status);
+}
+static void join_processes(void) {
+    for (int c = 0; c < NCPU; c++) join_process(procs[c], c);
+}
+
 static void report_at(const char *what, int c, int want, int got) {
     char name[64];
     snprintf(name, sizeof name, "cpu%d-%s", c, what);
     report(name, want, got);
+}
+
+/* What the current table lets this process reach, and what it refuses it. */
+static const char *vip_ok, *vip_no;
+static int near_ok[NCPU], near_no[NCPU], near_udp[NCPU];   /* sockets of the parent's core */
+static int far_ok[NCPU], far_no[NCPU], far_udp[NCPU];      /* sockets made by threads of every core */
+
+static void vip_calls_from(int c) {
+    report_at("own-allowed", c, 0, conn4(vip_ok, 8080));
+    report_at("own-denied", c, EACCES, conn4(vip_no, 8080));
+    int u = udp_socket(AF_INET);
+    report_at("own-udp-sendto", c, 0, sendto_fd(u, AF_INET, vip_ok, 8080));
+    report_at("own-udp-sendmsg", c, 0, sendmsg_fd(u, AF_INET, vip_ok, 8080));
+    report_at("own-udp-denied", c, EACCES, sendto_fd(u, AF_INET, vip_no, 8080));
+    close(u);
+    report_at("shared-allowed", c, 0, conn4_fd(near_ok[c], vip_ok, 8080));
+    report_at("shared-denied", c, EACCES, conn4_fd(near_no[c], vip_no, 8080));
+    report_at("shared-udp-sendto", c, 0, sendto_fd(near_udp[c], AF_INET, vip_ok, 8080));
+    report_at("shared-udp-sendmsg", c, 0, sendmsg_fd(near_udp[c], AF_INET, vip_ok, 8080));
+    report_at("shared-udp-denied", c, EACCES, sendto_fd(near_udp[c], AF_INET, vip_no, 8080));
+}
+static void make_sockets_here(int c) {
+    far_ok[c] = tcp_socket(AF_INET); far_no[c] = tcp_socket(AF_INET); far_udp[c] = udp_socket(AF_INET);
+}
+/* a tenant of team 2: every core, with its own sockets and with sockets of other cores */
+static int vip_tenant(void) {
+    if (become_team2(7)) return SETUP_FAILED;
+    for (int c = 0; c < NCPU; c++) {
+        near_ok[c] = tcp_socket(AF_INET); near_no[c] = tcp_socket(AF_INET); near_udp[c] = udp_socket(AF_INET);
+    }
+    start_processes(vip_calls_from);
+    join_processes();
+    on_every_core(make_sockets_here);
+    for (int c = 0; c < NCPU; c++) {
+        report_at("socket-used-elsewhere-allowed", c, 0, conn4_fd(far_ok[c], vip_ok, 8080));
+        report_at("socket-used-elsewhere-denied", c, EACCES, conn4_fd(far_no[c], vip_no, 8080));
+        report_at("socket-used-elsewhere-udp", c, 0, sendto_fd(far_udp[c], AF_INET, vip_ok, 8080));
+    }
+    return bad > 100 ? 100 : bad;
+}
+static void run_child(const char *what, int (*body)(void)) {
+    int before = bad;
+    pid_t p = fork();
+    if (p == 0) { bad = 0; _exit(body()); }
+    int st = 0; waitpid(p, &st, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st) == SETUP_FAILED) { printf("SETUP %s status=%d\n", what, st); exit(3); }
+    bad = before + WEXITSTATUS(st);
+}
+
+static uint64_t set_mask10, set_mask11;
+static int set_rc;
+static void publish_there(void) {
+    set_rc = publish_masks(set_mask10, set_mask11);
+    printf("INFO published from cpu=%d rc=%d\n", cpu(), set_rc);
+}
+
+/* Takes the connections and datagrams that the VIPs led to, so no queue fills. */
+static void drain_vip_listeners(void) {
+    int fd;
+    char b[8];
+    fcntl(lfd[2], F_SETFL, O_NONBLOCK);
+    while ((fd = accept(lfd[2], NULL, NULL)) >= 0) close(fd);
+    while (recv(vip_rx, b, sizeof b, MSG_DONTWAIT) > 0) {}
+}
+
+/* Revocation: every core calls as soon as the set call has returned. */
+#define REV_ROUNDS 30
+static int go_pipe[NCPU][2], answer_pipe[NCPU][2];
+static const int rev_want[3] = { 0, ECONNREFUSED, EACCES };  /* allowed, route gone, team struck */
+static void rev_caller(int c) {
+    int u = udp_socket(AF_INET);
+    unsigned char r, wrong;
+    while (read(go_pipe[c][0], &r, 1) == 1 && r) {
+        int want = rev_want[r % 3];
+        int sent = sendto_fd(u, AF_INET, VIP11, 8080);
+        int conn = conn4(VIP11, 8080);
+        wrong = sent != want || conn != want;
+        if (wrong) printf("INFO revocation round=%d cpu=%d want=%d sendto=%d connect=%d\n", r, c, want, sent, conn);
+        if (write(answer_pipe[c][1], &wrong, 1) != 1) break;
+    }
+}
+/* A publisher that stays on another core and publishes what it is told to. */
+struct order { unsigned char teams11, count, stop; };
+static int order_pipe[2], done_pipe[2];
+static int publish_revocation(struct order o) {
+    struct vip v[2] = { route(0x6440000a, 0x3), route(0x6440000b, o.teams11) };
+    return publish(v, o.count);
+}
+static void publisher(int c) {
+    printf("INFO revocation published from cpu=%d\n", c);
+    struct order o;
+    while (read(order_pipe[0], &o, sizeof o) == sizeof o && !o.stop) {
+        int rc = publish_revocation(o);
+        if (write(done_pipe[1], &rc, sizeof rc) != sizeof rc) break;
+    }
+}
+/* from core 0, or through the publisher on core `from` */
+static void revocation(int from) {
+    struct launched *pub = NULL;
+    for (int c = 0; c < NCPU; c++)
+        if (pipe(go_pipe[c]) || pipe(answer_pipe[c])) { printf("SETUP pipe\n"); exit(3); }
+    start_processes(rev_caller);
+    if (from) {
+        if (pipe(order_pipe) || pipe(done_pipe)) { printf("SETUP pipe\n"); exit(3); }
+        pub = process_on(from, publisher);
+    }
+    int wrong = 0;
+    for (unsigned char r = 1; r <= REV_ROUNDS; r++) {
+        struct order o = { r % 3 == 2 ? 0x2 : 0x7, r % 3 == 1 ? 1 : 2, 0 };
+        int rc = -1;
+        if (!from) rc = publish_revocation(o);
+        else if (write(order_pipe[1], &o, sizeof o) != sizeof o || read(done_pipe[0], &rc, sizeof rc) != sizeof rc) exit(3);
+        if (rc) { printf("INFO revocation publish rc=%d\n", rc); wrong++; }
+        for (int c = 0; c < NCPU; c++) if (write(go_pipe[c][1], &r, 1) != 1) exit(3);
+        for (int c = 0; c < NCPU; c++) {
+            unsigned char w = 1;
+            if (read(answer_pipe[c][0], &w, 1) != 1) w = 1;
+            wrong += w;
+        }
+        drain_vip_listeners();
+    }
+    unsigned char stop = 0;
+    for (int c = 0; c < NCPU; c++) if (write(go_pipe[c][1], &stop, 1) != 1) exit(3);
+    join_processes();
+    if (from) {
+        struct order o = { 0, 0, 1 };
+        if (write(order_pipe[1], &o, sizeof o) != sizeof o) exit(3);
+        join_process(pub, from);
+        close(order_pipe[0]); close(order_pipe[1]); close(done_pipe[0]); close(done_pipe[1]);
+    }
+    for (int c = 0; c < NCPU; c++)
+        for (int i = 0; i < 2; i++) { close(go_pipe[c][i]); close(answer_pipe[c][i]); }
+    report(from ? "revocation-remote-wrong-answers" : "revocation-wrong-answers", 0, wrong);
+}
+
+/* Two publishers swap tables that agree about .10 and .11 while every core calls. */
+#define SWAPS 200
+static int swappers_left, swap_failed, swap_wrong;
+static void *swapper(void *arg) {
+    int which = (int)(intptr_t)arg;
+    struct vip v[3] = { route(0x6440000a, 0x2), route(0x6440000b, 0x7), route(0x6440000d, 0x1) };
+    printf("INFO swapper %d cpu=%d\n", which, cpu());
+    for (int i = 0; i < SWAPS; i++) {
+        int rc = publish(v, (i + which) % 2 ? 3 : 2);
+        if (rc) { printf("INFO swap publish rc=%d\n", rc); __atomic_add_fetch(&swap_failed, 1, __ATOMIC_RELAXED); }
+    }
+    __atomic_sub_fetch(&swappers_left, 1, __ATOMIC_ACQ_REL);
+    return NULL;
+}
+/* calls in bursts, when told to */
+static void swap_caller(int c) {
+    int u = udp_socket(AF_INET);
+    unsigned char go, wrong;
+    while (read(go_pipe[c][0], &go, 1) == 1 && go) {
+        wrong = 0;
+        for (int i = 0; i < 16; i++) {
+            int ok = sendto_fd(u, AF_INET, VIP11, 8080), no = sendto_fd(u, AF_INET, VIP10, 8080);
+            int conn = i ? 0 : conn4(VIP11, 8080);
+            if (ok || no != EACCES || conn) {
+                printf("INFO swap cpu=%d allowed=%d denied=%d connect=%d\n", c, ok, no, conn);
+                wrong = 1;
+            }
+        }
+        if (write(answer_pipe[c][1], &wrong, 1) != 1) break;
+    }
+}
+static void burst(void) {
+    unsigned char go = 1;
+    for (int c = 0; c < NCPU; c++) if (write(go_pipe[c][1], &go, 1) != 1) exit(3);
+    for (int c = 0; c < NCPU; c++) {
+        unsigned char w = 1;
+        if (read(answer_pipe[c][0], &w, 1) != 1) w = 1;
+        swap_wrong += w;
+    }
+    drain_vip_listeners();
+}
+/* A process publishing from two threads dies at a random moment, by exit_group or by
+ * SIGKILL. The next publication must get its turn. Their tables answer the callers as
+ * those of the swappers do. */
+#define KILL_ROUNDS 100
+static void *publish_forever(void *arg) {
+    (void)arg;
+    struct vip v[2] = { route(0x6440000a, 0x2), route(0x6440000b, 0x7) };
+    for (;;) syscall(NR_SET_VIP, v, 2);
+    return NULL;
+}
+static void spin_us(unsigned us) { uint64_t end = now_us() + us; while (now_us() < end) {} }
+static int killed_publishers(void) {
+    int failed = 0;
+    for (int i = 0; i < KILL_ROUNDS; i++) {
+        pid_t p = fork();
+        if (p == 0) {
+            pthread_t t[2];
+            for (int k = 0; k < 2; k++) if (pthread_create(&t[k], NULL, publish_forever, NULL)) _exit(SETUP_FAILED);
+            if (i % 2) { spin_us(i * 37 % 1500); _exit(0); }
+            for (;;) sleep(3600);
+        }
+        if (!(i % 2)) { spin_us(i * 53 % 1500); kill(p, SIGKILL); }
+        int st = 0; waitpid(p, &st, 0);
+        if (WIFEXITED(st) && WEXITSTATUS(st)) { printf("SETUP publisher status=%d\n", st); exit(3); }
+        if (publish_masks(0x2, 0x7)) failed++;
+    }
+    return failed;
+}
+
+/* the swaps, with publishers dying among them, then a clear; the callers wait after it */
+static void swap_round(void) {
+    swappers_left = 2;
+    publish_masks(0x2, 0x7);
+    pid_t killer = fork();
+    if (killer == 0) { int f = killed_publishers(); _exit(f > 100 ? 100 : f); }
+    pthread_t t[2];
+    for (int i = 0; i < 2; i++) if (pthread_create(&t[i], NULL, swapper, (void *)(intptr_t)i)) exit(3);
+    while (__atomic_load_n(&swappers_left, __ATOMIC_ACQUIRE)) burst();
+    for (int i = 0; i < 2; i++) pthread_join(t[i], NULL);
+    int st = 0;
+    while (waitpid(killer, &st, WNOHANG) == 0) burst();
+    if (!WIFEXITED(st)) { printf("SETUP killer status=%d\n", st); exit(3); }
+    swap_failed += WEXITSTATUS(st);
+    swap_failed += publish(NULL, 0) != 0;
+    drain_vip_listeners();
+}
+
+/* core 0's frames in use: the table's frames are its */
+static long core0_pages(void) {
+    char buf[4096];
+    int fd = open("/proc/cores", O_RDONLY);
+    if (fd < 0) return -1;
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0) return -1;
+    buf[n] = 0;
+    char *line = strstr(buf, "core=0 ");
+    char *p = line ? strstr(line, "live_pages=") : NULL;
+    return p ? atol(p + 11) : -1;
+}
+
+static void publish_cost(void) {
+    uint64_t t0 = now_us();
+    int rc = 0;
+    for (int i = 0; i < 1000; i++) rc |= publish_masks(0x3, 0x7);
+    printf("INFO publication from cpu=%d: %.1f us each rc=%d\n", cpu(), (now_us() - t0) / 1000.0, rc);
+}
+
+static void one_table(void) {
+    /* targets that every core can reach */
+    report("publish-loopback-targets", 0, publish_masks(0x3, 0x7));
+    /* published by the parent, then by a thread on another core: other masks each time */
+    vip_ok = VIP11; vip_no = VIP10;
+    run_child("vip tenant", vip_tenant);
+    set_mask10 = 0x7; set_mask11 = 0x3;
+    if (on_other_core(publish_there)) exit(3);
+    report("publish-from-another-core", 0, set_rc);
+    vip_ok = VIP10; vip_no = VIP11;
+    run_child("vip tenant after remote publish", vip_tenant);
+    report("publish-back", 0, publish_masks(0x3, 0x7));
+    drain_vip_listeners();
+
+    revocation(0);
+    revocation(2);
+
+    publish_cost();
+    if (on_other_core(publish_cost)) exit(3);
+    drain_vip_listeners();
+
+    /* The frames of every table must come back. The callers stay all along: what a
+     * process on each core costs is in both counts. The first round grows what stays
+     * in use, socket and task slabs and buffers; those go on creeping by a few frames
+     * a round for some rounds, a table that is left is 32. */
+    for (int c = 0; c < NCPU; c++)
+        if (pipe(go_pipe[c]) || pipe(answer_pipe[c])) { printf("SETUP pipe\n"); exit(3); }
+    publish_masks(0x3, 0x7);
+    start_processes(swap_caller);
+    swap_wrong = 0; swap_failed = 0;
+    swap_round();
+    long before = core0_pages();
+    swap_round();
+    long after = core0_pages();
+    printf("INFO core 0 live_pages before=%ld after=%ld\n", before, after);
+    unsigned char stop = 0;
+    for (int c = 0; c < NCPU; c++) if (write(go_pipe[c][1], &stop, 1) != 1) exit(3);
+    join_processes();
+    for (int c = 0; c < NCPU; c++)
+        for (int i = 0; i < 2; i++) { close(go_pipe[c][i]); close(answer_pipe[c][i]); }
+    report("swap-wrong-answers", 0, swap_wrong);
+    report("swap-publications-failed", 0, swap_failed);
+    long grown = before > 0 && after >= 0 ? after - before : -1;
+    report("table-frames-left", 0, grown >= 0 && grown < 32 ? 0 : (int)grown);
+    report("publish-restore", 0, publish_masks(0x3, 0x7));
+    drain_vip_listeners();
 }
 
 /* A core that runs out of tasks must still know the listeners of the other cores. */
@@ -595,6 +984,7 @@ int main(void) {
     }
     char b[8]; int n = recv(gossip_rx, b, sizeof b, MSG_DONTWAIT);
     report("gossip-got-nothing-from-tenant", 0, n > 0 ? n : 0);
+    one_table();
     if (slot_reuse() || exit_race()) return 3;
     loopback_after_idle();
     printf("PROBE_DONE mismatches=%d\n", bad);

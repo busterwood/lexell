@@ -2536,7 +2536,8 @@ fn runStep27(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
     core0.tcbs()[0].caps = tcb.CAP_ALL
     core0.tcbs()[0].regs.cr3 = uCr3
     let oldPool = core0.net.vipTablePhys
-    if syscall_net.sysSetVipTable(core0, pm, 0, 0x0040_0000, 3) != 0 { return 2705 }
+    var setRv: u64 = 0
+    if !syscall_net.sysSetVipTable(core0, pm, 0, 0x0040_0000, 3, 1, mut &setRv) || setRv != 0 { return 2705 }
     let _ = oldPool
     if core0.net.vipTablePhys == 0 || core0.net.vipCount != 3 { return 2706 }
 
@@ -2576,7 +2577,7 @@ fn runStep27(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
     if s27Verdict(core0, pm, 2, 0x0a2a_000c, 39999) != eacces { return 2727 }
     if s27Verdict(core0, pm, 2, 0x0a2a_000c, 8080) != 0 { return 2728 }
 
-    if syscall_net.sysSetVipTable(core0, pm, 0, 0, 0) != 0 { return 2729 }
+    if !syscall_net.sysSetVipTable(core0, pm, 0, 0, 0, 2, mut &setRv) || setRv != 0 { return 2729 }
     core0.freeServiceCtx(pm)
     let _f1 = vm.freeUserAddressSpace(mut &core0.pool, pm, uCr3)
     let _f2 = vm.freeUserAddressSpace(mut &core0.pool, pm, kCr3)

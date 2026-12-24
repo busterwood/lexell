@@ -1,0 +1,140 @@
+// kernel/vippub.lxl -- one VIP table for all cores.
+// Core 0 orders the publications: it builds each table in its own frames, which are
+// never written again. Every core keeps its own pointer in its CoreNet and only reads
+// through it. A core switches when the message reaches it and then acknowledges; the
+// table it left is freed after the last acknowledgement, and only then does the
+// publisher run again, so a revoked route is refused everywhere from that moment.
+import "arch"
+import "./pmm"
+import "./tcb"
+import "./cold"
+import "./ring"
+import "./net"
+import "./uaccess"
+
+const TABLE_ORDER: int = 5
+
+// Reads the caller's routes into a new table, 0 for an empty one. Returns 0 or the
+// errno. One publication runs at a time: -EAGAIN while cores still have to answer.
+pub fn build(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cr3: u64, userBufVa: u64, count: int, table: mut &u64): u64 {
+    table = u64(0)
+    if cold.ofRo(core)[0].vipPublish.active != 0 { return ~u64(10) } // -EAGAIN
+    if count == 0 { return 0 }
+    if userBufVa == 0 { return ~u64(13) }
+    let newPhys = match core.pool.allocOrderZeroed(pm, TABLE_ORDER) {
+        Some(p) { p }
+        None    { return ~u64(11) }
+    }
+    let tbl = pm.sliceMut[net.VipRouteEntry](newPhys, net.VIP_HASH_SLOTS)
+    var batch: [640]byte = [0; 640]
+    var done: int = 0
+    while done < count {
+        let step = if (count - done) > 16 { 16 } else { count - done }
+        if !uaccess.copyFromUser(pm, cr3, userBufVa + u64(done) * 40, mut &batch[0..(step * 40)]) {
+            core.pool.freeOrder(pm, newPhys, TABLE_ORDER)
+            return ~u64(13)
+        }
+        for i in 0..step {
+            let off = i * 40
+            let vipIp = ring.getU32LE(&batch, off + 0)
+            if vipIp == 0 { continue }
+            let ve = net.VipRouteEntry{
+                vipIp: vipIp,
+                vipPort: ring.getU16LE(&batch, off + 4),
+                flags: ring.getU16LE(&batch, off + 6),
+                targetIp: ring.getU32LE(&batch, off + 8),
+                targetPort: ring.getU16LE(&batch, off + 12),
+                qosClass: batch[off + 14],
+                enclaveId: batch[off + 15],
+                serviceId: ring.getU32LE(&batch, off + 16),
+                generation: ring.getU32LE(&batch, off + 20),
+                weight: ring.getU16LE(&batch, off + 24),
+                ownerTeamId: ring.getU16LE(&batch, off + 26),
+                rsv: ring.getU32LE(&batch, off + 28),
+                allowedTeamsMask: ring.getU64LE(&batch, off + 32)
+            }
+            var slot = net.vipHash(ve.vipIp, ve.vipPort)
+            for _p in 0..net.VIP_HASH_SLOTS {
+                if tbl[slot].vipIp == 0 {
+                    tbl[slot] = ve
+                    break
+                }
+                slot = (slot + 1) & int(net.VIP_HASH_MASK)
+            }
+        }
+        done += step
+    }
+    table = newPhys
+    return 0
+}
+
+fn freeTable(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, table: u64) {
+    if table != 0 { core.pool.freeOrder(pm, table, TABLE_ORDER) }
+}
+
+// Frees a table that was built and will not be installed.
+pub fn discard(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, table: u64) {
+    freeTable(core, pm, table)
+}
+
+// Puts a table from build in place on all cores. True if that is already done; else
+// `ack` hands the publisher back when the last core has answered. The pending state is
+// the core's, not the publisher's, which may be killed meanwhile.
+pub fn install(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper, table: u64, count: int,
+    callerCore: byte, callerSlot: u16, seq: u32
+): bool {
+    let oldTable = core.net.vipTablePhys
+    core.net.vipTablePhys = table
+    core.net.vipCount = u16(count)
+    let epoch = cold.ofRo(core)[0].vipPublish.epoch +% 1
+    var p: [48]byte = [0; 48]
+    ring.putU64LE(mut &p, 0, table)
+    ring.putU32LE(mut &p, 8, u32(count))
+    ring.putU32LE(mut &p, 12, epoch)
+    let msg = ring.msgWithPayloadUrgent(ring.OP_NETPOL_SET, core.coreId, byte(16), p)
+    var awaiting = tcb.CoreMask.empty()
+    for c in 0..int(core.cpuCount) {
+        if core.pushPeerMsg(byte(c), msg) { awaiting.set(c) } // refuses this core
+    }
+    let waits = awaiting.any()
+    cold.of(core)[0].vipPublish = cold.VipPublish{
+        oldTable: if waits { oldTable } else { u64(0) }, awaiting: awaiting, epoch: epoch, seq: seq,
+        callerSlot: callerSlot, callerCore: callerCore, active: if waits { byte(1) } else { byte(0) }
+    }
+    if waits { return false }
+    freeTable(core, pm, oldTable)
+    return true
+}
+
+// OP_NETPOL_SET, on every other core: switch, then answer.
+pub fn apply(core: mut &tcb.CoreLocal, msg: &ring.KernelMsg) {
+    core.net.vipTablePhys = ring.getU64LE(&msg.payload, 0)
+    core.net.vipCount = u16(ring.getU32LE(&msg.payload, 8))
+    var p: [48]byte = [0; 48]
+    ring.putU32LE(mut &p, 0, ring.getU32LE(&msg.payload, 12))
+    let _ = core.pushPeerMsg(msg.senderCore, ring.msgWithPayloadUrgent(ring.OP_NETPOL_ACK, core.coreId, byte(4), p))
+}
+
+// OP_NETPOL_ACK, on core 0. True with the last one: the old table is gone and the
+// publisher named in the returned state may run.
+pub fn ack(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, msg: &ring.KernelMsg, done: mut &cold.VipPublish): bool {
+    var st = cold.ofRo(core)[0].vipPublish
+    if st.active == 0 || ring.getU32LE(&msg.payload, 0) != st.epoch { return false }
+    st.awaiting.clear(int(msg.senderCore))
+    let last = !st.awaiting.any()
+    if last {
+        freeTable(core, pm, st.oldTable)
+        st.oldTable = u64(0)
+        st.active = byte(0)
+        done = st
+    }
+    cold.of(core)[0].vipPublish = st
+    return last
+}
+
+// Shutdown: a publication still under way must not leave its old table behind.
+pub fn shutdown(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
+    freeTable(core, pm, cold.ofRo(core)[0].vipPublish.oldTable)
+    cold.of(core)[0].vipPublish.oldTable = u64(0)
+}

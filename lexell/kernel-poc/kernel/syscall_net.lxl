@@ -5,6 +5,7 @@ import "./tcb"
 import "./ring"
 import "./net"
 import "./netpol"
+import "./vippub"
 import "./uaccess"
 import "./fdops"
 import "./vfs"
@@ -1905,6 +1906,79 @@ fn pickReusePortTarget(
     return false
 }
 
+// Reads the address an inet socket is to connect to. Returns 0 or -errno.
+fn parseConnectDst(core: &tcb.CoreLocal, pm: arch.PhysMapper, cr3: u64, sIdx: int, addrVa: u64, addrLen: u64, want: mut &netpol.NetDst): int {
+    if core.net.isIpv6Sock(sIdx) {
+        var ip6 = net.ipv6Zero()
+        var port: u16 = 0
+        var flow: u32 = 0
+        var scope: u32 = 0
+        let pr6 = parseSockAddrIn6(pm, cr3, addrVa, addrLen, mut &ip6, mut &port, mut &flow, mut &scope)
+        if pr6 < 0 { return int(pr6) }
+        if ip6.isV4Mapped() && core.net.isV6Only(sIdx) { return -101 } // -ENETUNREACH
+        want = netpol.dst6(ip6, port)
+        return 0
+    }
+    var ip: u32 = 0
+    var port: u16 = 0
+    let pr = parseSockAddrIn(pm, cr3, addrVa, addrLen, mut &ip, mut &port)
+    if pr < 0 { return int(pr) }
+    want = netpol.dst4(ip, port)
+    return 0
+}
+
+// Wakes an epoll that watches the listener a loopback connect has just reached.
+fn notifyLoopbackListener(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int) {
+    if !core.net.sockPtrRo(sIdx)[0].isLoopback { return }
+    let cs = core.net.sockPtrRo(sIdx)[0].peerSock
+    if cs != net.SOCK_NONE && int(cs) < core.net.sockLoopEnd() {
+        let lp = core.net.sockPtrRo(int(cs))[0].listenParent
+        if lp != net.SOCK_NONE { fdops.notifySocketEpoll(core, pm, int(lp)) }
+    }
+}
+
+// The one connect of an inet socket, for a caller on this core or on another: policy
+// and VIP, the route's LexWire identity, then the connection. 0: connected; 1: under
+// way, the caller parks or reports EINPROGRESS; else -errno.
+fn connectInet(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int, who: netpol.NetIdent, want: &netpol.NetDst, lwOwner: byte): int {
+    var dst = netpol.dst4(u32(0), u16(0))
+    match netpol.decide(&core.net, pm, who, want) {
+        netpol.NetVerdict.Deny(e) { return -int(0 -% e) }
+        netpol.NetVerdict.Allow(d) { dst = d }
+    }
+    setDstLw(core, pm, sIdx, &dst, lwOwner)
+    // An IPv6 socket speaks IPv4 to a v4-mapped address.
+    let wire6 = dst.isV6 && !dst.ip6.isV4Mapped()
+    if dst.isV6 && !wire6 {
+        core.net.sockPtr(sIdx)[0].sockFlags = core.net.sockPtrRo(sIdx)[0].sockFlags & ~net.SOCK_F_IPV6_WIRE
+    }
+    let local = if wire6 {
+        dst.ip6.isLoopback() || core.net.isLocalIpv6(dst.ip6)
+    } else {
+        dst.ip == net.LOOPBACK_IP || dst.ip == core.net.guestIp
+    }
+    if local && core.net.sockPtrRo(sIdx)[0].sockKind == net.SOCK_KIND_TCP && core.cpuCount > 1 {
+        var tCore: byte = 0
+        var tSock: u16  = 0
+        if pickReusePortTarget(core, pm, dst.port, u64(sIdx), mut &tCore, mut &tSock) && tCore != core.coreId {
+            sendPeerLoopbackConnect(core, pm, sIdx, tCore, tSock, &dst)
+            return 1
+        }
+    }
+    let rc = if wire6 {
+        core.net.tcpConnect6(mut &core.pool, pm, sIdx, dst.ip6, dst.port)
+    } else {
+        core.net.tcpConnect(mut &core.pool, pm, sIdx, dst.ip, dst.port)
+    }
+    if rc >= 0 && dst.isV6 && !wire6 && core.net.hasSockExt(sIdx) {
+        let localIp = core.net.sockPtrRo(sIdx)[0].localIp
+        core.net.sockExtPtr(sIdx)[0].localIp6  = net.ipv6FromV4(localIp)
+        core.net.sockExtPtr(sIdx)[0].remoteIp6 = net.ipv6FromV4(dst.ip)
+    }
+    if rc == 0 { notifyLoopbackListener(core, pm, sIdx) }
+    return int(rc)
+}
+
 pub fn sysConnect(
     core: mut &tcb.CoreLocal,
     pm: arch.PhysMapper,
@@ -1970,135 +2044,15 @@ pub fn sysConnect(
         fdops.notifySocketEpoll(core, pm, listenIdx)
         return Some(0)
     }
-    let fe = core.getFd(pm, idx, int(fd))
+    var want = netpol.dst4(u32(0), u16(0))
+    let pr = parseConnectDst(core, pm, core.tcbPtr(idx)[0].regs.cr3, sIdx, addrVa, addrLen, mut &want)
+    if pr < 0 { return Some(0 -% u64(-pr)) }
     // A slot that does not fit the owner byte gets no SLA boost.
     let lwOwner = if idx < int(net.LW_NO_OWNER) { byte(idx) } else { net.LW_NO_OWNER }
-    if core.net.isIpv6Sock(sIdx) {
-        var userIp6 = net.ipv6Zero()
-        var userPort: u16 = 0
-        var flow: u32 = 0
-        var scope: u32 = 0
-        let pr6 = parseSockAddrIn6(pm, core.tcbPtr(idx)[0].regs.cr3, addrVa, addrLen, mut &userIp6, mut &userPort, mut &flow, mut &scope)
-        if pr6 < 0 { return Some(0 -% u64(-pr6)) }
-        if userIp6.isV4Mapped() && core.net.isV6Only(sIdx) { return Some(~u64(100)) } // -ENETUNREACH (-101)
-        var dst = netpol.dst6(userIp6, userPort)
-        match netpol.decide(&core.net, pm, netIdent(core, pm, idx), dst) {
-            netpol.NetVerdict.Deny(e) { return Some(e) }
-            netpol.NetVerdict.Allow(d) { dst = d }
-        }
-        setDstLw(core, pm, sIdx, &dst, lwOwner)
-        let dstIp6 = dst.ip6
-        let dstPort = dst.port
-        if dstIp6.isV4Mapped() {
-            let dstIp4 = dst.ip
-            core.net.sockPtr(sIdx)[0].sockFlags = core.net.sockPtrRo(sIdx)[0].sockFlags & ~net.SOCK_F_IPV6_WIRE
-            if core.net.sockPtrRo(sIdx)[0].sockKind == net.SOCK_KIND_TCP &&
-               (dstIp4 == net.LOOPBACK_IP || dstIp4 == core.net.guestIp) && core.cpuCount > 1 {
-                var tCore: byte = 0
-                var tSock: u16  = 0
-                if pickReusePortTarget(core, pm, dstPort, u64(sIdx), mut &tCore, mut &tSock) && tCore != core.coreId {
-                    sendPeerLoopbackConnect(core, pm, sIdx, tCore, tSock, &dst)
-                    if (fe.flags & tcb.FD_FLAG_NONBLOCK) != 0 { return Some(~u64(114)) }
-                    core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
-                    core.setCont(idx, tcb.SyscallCont.WaitNetConnect{ sockIdx: u16(sIdx) })
-                    return None
-                }
-            }
-            let rc4 = core.net.tcpConnect(mut &core.pool, pm, sIdx, dstIp4, dstPort)
-            if rc4 >= 0 && core.net.hasSockExt(sIdx) {
-                let curLip4 = core.net.sockPtrRo(sIdx)[0].localIp
-                core.net.sockExtPtr(sIdx)[0].localIp6  = net.ipv6FromV4(curLip4)
-                core.net.sockExtPtr(sIdx)[0].remoteIp6 = net.ipv6FromV4(dstIp4)
-            }
-            if rc4 == 0 {
-                if core.net.sockPtrRo(sIdx)[0].isLoopback {
-                    let cs = core.net.sockPtrRo(sIdx)[0].peerSock
-                    if cs != net.SOCK_NONE && int(cs) < core.net.sockLoopEnd() {
-                        let lp = core.net.sockPtrRo(int(cs))[0].listenParent
-                        if lp != net.SOCK_NONE { fdops.notifySocketEpoll(core, pm, int(lp)) }
-                    }
-                }
-                return Some(0)
-            }
-            if rc4 < 0 { return Some(0 -% u64(-rc4)) }
-            if (fe.flags & tcb.FD_FLAG_NONBLOCK) != 0 { return Some(~u64(114)) }
-            core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
-            core.setCont(idx, tcb.SyscallCont.WaitNetConnect{ sockIdx: u16(sIdx) })
-            return None
-        }
-        if core.net.sockPtrRo(sIdx)[0].sockKind == net.SOCK_KIND_TCP &&
-           (dstIp6.isLoopback() || core.net.isLocalIpv6(dstIp6)) && core.cpuCount > 1 {
-            var tCore: byte = 0
-            var tSock: u16  = 0
-            if pickReusePortTarget(core, pm, dstPort, u64(sIdx), mut &tCore, mut &tSock) && tCore != core.coreId {
-                sendPeerLoopbackConnect(core, pm, sIdx, tCore, tSock, &dst)
-                if (fe.flags & tcb.FD_FLAG_NONBLOCK) != 0 { return Some(~u64(114)) }
-                core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
-                core.setCont(idx, tcb.SyscallCont.WaitNetConnect{ sockIdx: u16(sIdx) })
-                return None
-            }
-        }
-        let rc6 = core.net.tcpConnect6(mut &core.pool, pm, sIdx, dstIp6, dstPort)
-        if rc6 == 0 {
-            if core.net.sockPtrRo(sIdx)[0].isLoopback {
-                let cs = core.net.sockPtrRo(sIdx)[0].peerSock
-                if cs != net.SOCK_NONE && int(cs) < core.net.sockLoopEnd() {
-                    let lp = core.net.sockPtrRo(int(cs))[0].listenParent
-                    if lp != net.SOCK_NONE { fdops.notifySocketEpoll(core, pm, int(lp)) }
-                }
-            }
-            return Some(0)
-        }
-        if rc6 < 0 { return Some(0 -% u64(-rc6)) }
-        if (fe.flags & tcb.FD_FLAG_NONBLOCK) != 0 { return Some(~u64(114)) }
-        core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
-        core.setCont(idx, tcb.SyscallCont.WaitNetConnect{ sockIdx: u16(sIdx) })
-        return None
-    }
-    var userIp: u32   = 0
-    var userPort: u16 = 0
-    let pr = parseSockAddrIn(pm, core.tcbPtr(idx)[0].regs.cr3, addrVa, addrLen, mut &userIp, mut &userPort)
-    if pr < 0 {
-        return Some(0 -% u64(-pr))
-    }
-    var dst = netpol.dst4(userIp, userPort)
-    match netpol.decide(&core.net, pm, netIdent(core, pm, idx), dst) {
-        netpol.NetVerdict.Deny(e) { return Some(e) }
-        netpol.NetVerdict.Allow(d) { dst = d }
-    }
-    setDstLw(core, pm, sIdx, &dst, lwOwner)
-    let dstIp = dst.ip
-    let dstPort = dst.port
-    if (dstIp == net.LOOPBACK_IP || dstIp == core.net.guestIp) && core.cpuCount > 1 {
-        var tCore: byte = 0
-        var tSock: u16  = 0
-        if pickReusePortTarget(core, pm, dstPort, u64(sIdx), mut &tCore, mut &tSock) {
-            if tCore != core.coreId {
-                sendPeerLoopbackConnect(core, pm, sIdx, tCore, tSock, &dst)
-                if (fe.flags & tcb.FD_FLAG_NONBLOCK) != 0 {
-                    return Some(~u64(114))
-                }
-                core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
-                core.setCont(idx, tcb.SyscallCont.WaitNetConnect{ sockIdx: u16(sIdx) })
-                return None
-            }
-        }
-    }
-    let rc   = core.net.tcpConnect(mut &core.pool, pm, sIdx, dstIp, dstPort)
-    if rc == 0 {
-        if core.net.sockPtrRo(sIdx)[0].isLoopback {
-            let cs = core.net.sockPtrRo(sIdx)[0].peerSock
-            if cs != net.SOCK_NONE && int(cs) < core.net.sockLoopEnd() {
-                let lp = core.net.sockPtrRo(int(cs))[0].listenParent
-                if lp != net.SOCK_NONE { fdops.notifySocketEpoll(core, pm, int(lp)) }
-            }
-        }
-        return Some(0)
-    }
-    if rc < 0 {
-        return Some(0 -% u64(-rc))
-    }
-    if (fe.flags & tcb.FD_FLAG_NONBLOCK) != 0 {
+    let rc = connectInet(core, pm, sIdx, netIdent(core, pm, idx), &want, lwOwner)
+    if rc < 0 { return Some(0 -% u64(-rc)) }
+    if rc == 0 { return Some(0) }
+    if (core.getFd(pm, idx, int(fd)).flags & tcb.FD_FLAG_NONBLOCK) != 0 {
         return Some(~u64(114)) // -EINPROGRESS (-115)
     }
     core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
@@ -5729,65 +5683,12 @@ pub fn serviceMuxWaiters(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, now: u64
     }
 }
 
-pub fn sysSetVipTable(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, userBufVa: u64, count: u64): u64 {
-    if (core.tcbPtr(idx)[0].caps & tcb.CAP_NET_PRIV) == 0 { return ~u64(0) }
-    if count > u64(net.VIP_MAX_ENTRIES) { return ~u64(21) }
-    if count == 0 {
-        if core.net.vipTablePhys != 0 { core.pool.freeOrder(pm, core.net.vipTablePhys, 5); core.net.vipTablePhys = 0 }
-        core.net.vipCount = 0
-        return 0
-    }
-    if userBufVa == 0 { return ~u64(13) }
-    let newPhys = match core.pool.allocOrderZeroed(pm, 5) {
-        Some(p) { p }
-        None    { return ~u64(11) }
-    }
-    let tbl = pm.sliceMut[net.VipRouteEntry](newPhys, net.VIP_HASH_SLOTS)
-    let cr3 = core.tcbPtr(idx)[0].regs.cr3
-    var batch: [640]byte = [0; 640]
-    var done: int = 0
-    let total = int(count)
-    while done < total {
-        let step = if (total - done) > 16 { 16 } else { total - done }
-        if !uaccess.copyFromUser(pm, cr3, userBufVa + u64(done) * 40, mut &batch[0..(step * 40)]) {
-            core.pool.freeOrder(pm, newPhys, 5)
-            return ~u64(13)
-        }
-        for i in 0..step {
-            let off = i * 40
-            let vipIp = ring.getU32LE(&batch, off + 0)
-            if vipIp == 0 { continue }
-            let ve = net.VipRouteEntry{
-                vipIp: vipIp,
-                vipPort: ring.getU16LE(&batch, off + 4),
-                flags: ring.getU16LE(&batch, off + 6),
-                targetIp: ring.getU32LE(&batch, off + 8),
-                targetPort: ring.getU16LE(&batch, off + 12),
-                qosClass: batch[off + 14],
-                enclaveId: batch[off + 15],
-                serviceId: ring.getU32LE(&batch, off + 16),
-                generation: ring.getU32LE(&batch, off + 20),
-                weight: ring.getU16LE(&batch, off + 24),
-                ownerTeamId: ring.getU16LE(&batch, off + 26),
-                rsv: ring.getU32LE(&batch, off + 28),
-                allowedTeamsMask: ring.getU64LE(&batch, off + 32)
-            }
-            var slot = net.vipHash(ve.vipIp, ve.vipPort)
-            for _p in 0..net.VIP_HASH_SLOTS {
-                if tbl[slot].vipIp == 0 {
-                    tbl[slot] = ve
-                    break
-                }
-                slot = (slot + 1) & int(net.VIP_HASH_MASK)
-            }
-        }
-        done += step
-    }
-    let oldPhys = core.net.vipTablePhys
-    core.net.vipTablePhys = newPhys
-    core.net.vipCount = u16(count)
-    if oldPhys != 0 { core.pool.freeOrder(pm, oldPhys, 5) }
-    return 0
+// A publisher on core 0, with the right to publish and a count in range. True: done,
+// with the result in `rv`. False: the last core's acknowledgement wakes the task.
+pub fn sysSetVipTable(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, userBufVa: u64, count: int, seq: u32, rv: mut &u64): bool {
+    var table: u64 = 0
+    rv = vippub.build(core, pm, core.tcbPtrRo(idx)[0].regs.cr3, userBufVa, count, mut &table)
+    return rv != 0 || vippub.install(core, pm, table, count, core.coreId, u16(idx), seq)
 }
 
 fn pinWritableUserPage(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cr3: u64, va: u64): u64 {
@@ -6421,108 +6322,14 @@ pub fn proxySockConnect(
     if core.net.sockPtrRo(sIdx)[0].sockKind == net.SOCK_KIND_RAW {
         return int(rawConnectCore(core, pm, cr3, sIdx, addrVa, addrLen))
     }
-    if core.net.isIpv6Sock(sIdx) {
-        var userIp6 = net.ipv6Zero()
-        var userPort: u16 = 0
-        var flow: u32 = 0
-        var scope: u32 = 0
-        let pr6 = parseSockAddrIn6(pm, cr3, addrVa, addrLen, mut &userIp6, mut &userPort, mut &flow, mut &scope)
-        if pr6 < 0 { return int(pr6) }
-        if userIp6.isV4Mapped() && core.net.isV6Only(sIdx) { return -101 }
-        let who = match remoteNetIdent(core, pm, senderCore, callerSlot, seq, cr3) {
-            Some(w) { w }
-            None    { return -13 } // -EACCES
-        }
-        var dst = netpol.dst6(userIp6, userPort)
-        match netpol.decide(&core.net, pm, who, dst) {
-            netpol.NetVerdict.Deny(e) { return -int(0 -% e) }
-            netpol.NetVerdict.Allow(d) { dst = d }
-        }
-        setDstLw(core, pm, sIdx, &dst, net.LW_NO_OWNER)
-        let dstIp6 = dst.ip6
-        let dstPort = dst.port
-        if dstIp6.isV4Mapped() {
-            let dstIp4 = dst.ip
-            core.net.sockPtr(sIdx)[0].sockFlags = core.net.sockPtrRo(sIdx)[0].sockFlags & ~net.SOCK_F_IPV6_WIRE
-            if core.net.sockPtrRo(sIdx)[0].sockKind == net.SOCK_KIND_TCP &&
-               (dstIp4 == net.LOOPBACK_IP || dstIp4 == core.net.guestIp) && core.cpuCount > 1 {
-                var tCore: byte = 0
-                var tSock: u16 = 0
-                if pickReusePortTarget(core, pm, dstPort, u64(sIdx), mut &tCore, mut &tSock) && tCore != core.coreId {
-                    sendPeerLoopbackConnect(core, pm, sIdx, tCore, tSock, &dst)
-                    return 1
-                }
-            }
-            let rc4 = core.net.tcpConnect(mut &core.pool, pm, sIdx, dstIp4, dstPort)
-            if rc4 >= 0 && core.net.hasSockExt(sIdx) {
-                let curLip4 = core.net.sockPtrRo(sIdx)[0].localIp
-                core.net.sockExtPtr(sIdx)[0].localIp6  = net.ipv6FromV4(curLip4)
-                core.net.sockExtPtr(sIdx)[0].remoteIp6 = net.ipv6FromV4(dstIp4)
-            }
-            if rc4 == 0 && core.net.sockPtrRo(sIdx)[0].isLoopback {
-                let cs = core.net.sockPtrRo(sIdx)[0].peerSock
-                if cs != net.SOCK_NONE && int(cs) < core.net.sockLoopEnd() {
-                    let lp = core.net.sockPtrRo(int(cs))[0].listenParent
-                    if lp != net.SOCK_NONE { fdops.notifySocketEpoll(core, pm, int(lp)) }
-                }
-            }
-            return int(rc4)
-        }
-        if core.net.sockPtrRo(sIdx)[0].sockKind == net.SOCK_KIND_TCP &&
-           (dstIp6.isLoopback() || core.net.isLocalIpv6(dstIp6)) && core.cpuCount > 1 {
-            var tCore: byte = 0
-            var tSock: u16 = 0
-            if pickReusePortTarget(core, pm, dstPort, u64(sIdx), mut &tCore, mut &tSock) && tCore != core.coreId {
-                sendPeerLoopbackConnect(core, pm, sIdx, tCore, tSock, &dst)
-                return 1
-            }
-        }
-        let rc6 = core.net.tcpConnect6(mut &core.pool, pm, sIdx, dstIp6, dstPort)
-        if rc6 == 0 && core.net.sockPtrRo(sIdx)[0].isLoopback {
-            let cs = core.net.sockPtrRo(sIdx)[0].peerSock
-            if cs != net.SOCK_NONE && int(cs) < core.net.sockLoopEnd() {
-                let lp = core.net.sockPtrRo(int(cs))[0].listenParent
-                if lp != net.SOCK_NONE { fdops.notifySocketEpoll(core, pm, int(lp)) }
-            }
-        }
-        return int(rc6)
-    }
-    var userIp: u32 = 0
-    var userPort: u16 = 0
-    let pr = parseSockAddrIn(pm, cr3, addrVa, addrLen, mut &userIp, mut &userPort)
-    if pr < 0 { return int(pr) }
+    var want = netpol.dst4(u32(0), u16(0))
+    let pr = parseConnectDst(core, pm, cr3, sIdx, addrVa, addrLen, mut &want)
+    if pr < 0 { return pr }
     let who = match remoteNetIdent(core, pm, senderCore, callerSlot, seq, cr3) {
         Some(w) { w }
         None    { return -13 } // -EACCES
     }
-    var dst = netpol.dst4(userIp, userPort)
-    match netpol.decide(&core.net, pm, who, dst) {
-        netpol.NetVerdict.Deny(e) { return -int(0 -% e) }
-        netpol.NetVerdict.Allow(d) { dst = d }
-    }
-    setDstLw(core, pm, sIdx, &dst, net.LW_NO_OWNER)
-    let dstIp = dst.ip
-    let dstPort = dst.port
-    if (dstIp == net.LOOPBACK_IP || dstIp == core.net.guestIp) && core.cpuCount > 1 {
-        var tCore: byte = 0
-        var tSock: u16 = 0
-        if pickReusePortTarget(core, pm, dstPort, u64(sIdx), mut &tCore, mut &tSock) && tCore != core.coreId {
-            sendPeerLoopbackConnect(core, pm, sIdx, tCore, tSock, &dst)
-            return 1 // in progress
-        }
-    }
-    let rc = core.net.tcpConnect(mut &core.pool, pm, sIdx, dstIp, dstPort)
-    if rc == 0 {
-        if core.net.sockPtrRo(sIdx)[0].isLoopback {
-            let cs = core.net.sockPtrRo(sIdx)[0].peerSock
-            if cs != net.SOCK_NONE && int(cs) < core.net.sockLoopEnd() {
-                let lp = core.net.sockPtrRo(int(cs))[0].listenParent
-                if lp != net.SOCK_NONE { fdops.notifySocketEpoll(core, pm, int(lp)) }
-            }
-        }
-        return 0
-    }
-    return int(rc)
+    return connectInet(core, pm, sIdx, who, &want, net.LW_NO_OWNER)
 }
 
 pub fn proxyAcceptReady(

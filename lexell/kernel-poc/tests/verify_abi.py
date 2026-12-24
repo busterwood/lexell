@@ -878,7 +878,7 @@ def verify_import_graph() -> None:
     }
     upper_tier = {
         "tcb", "cold", "proc", "sched", "syscall", "syscall_net",
-        "fdops", "boot", "desktop_mod", "virt_mod", "hotswap", "procfs",
+        "fdops", "boot", "desktop_mod", "virt_mod", "hotswap", "procfs", "vippub",
     }
     for m in sorted(lower_tier):
         if m in graph:
