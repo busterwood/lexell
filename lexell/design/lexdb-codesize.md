@@ -249,3 +249,15 @@ Empirical `objdump` and codebase profiling at `-10,534 LOC / -1.82 MB .text` sho
    - `lexdb_query` duplicates `BNode`/`BComp`/`BSpec`/`bEvalPure`/`parAggEat`/`parAggAccum`/`parJoinFrom` solely because `lexdb_worker_ops` (`cell` isolate threads) requires pure sendable types without `Ctx`/`BGen` closures. Splitting `BNode` cleanly into sendable core ops + an optional session-eval hook (or compiler-checked sendable subset) eliminates the remaining dual-engine mirror.
 5. **Declarative Catalog & Wire-Metadata Table Compression (`lexdb_pg`/`lexdb_syscat`/`lexdb_oracat`/`lexdb_tns`/`lexdb_tds`, est. `-1,500 to -2,500 LOC`):**
    - Replacing imperative row-construction code across the 3 catalog views (`4,758 LOC / 343 KB`) with a shared declarative schema-to-row projection spec.
+
+---
+
+## 7. Phase-2 Execution Log (Lever #2: R9 Row-Engine Retirement → Lever #3: `ProcIR`)
+
+User directive: execute **Lever #2 (R9 Legacy Row-Engine Retirement)** first, then **Lever #3 (Cross-Dialect `ProcIR`)**, preserving 100% functionality and zero performance regression.
+
+| Slice | Source LOC (`lexdb*.lxl`) | Native `-O` `.text` | Tests & Layer Gate | Performance Check |
+| :--- | :--- | :--- | :--- | :--- |
+| **Phase-1 End (`36247f80`, E7)** | 194,024 LOC (`-10,534 / -5.15%`) | 12,279,592 B (`-1,817,600 B / -12.89%`) | 484/484 pass; `imports.py` ok | Milestone vs `main`: OLTP `0.997×`, TPC-H `0.997×` (`cpu 0.964×`), ClickBench `0.999×` |
+| **R9.1** (Retire legacy pre-pipeline row-batch path in `lexdb_exec.lxl`: deleted `batchLevel` `-13.2 KB`, `winBatch` `-7.5 KB`, `bLevelPlan` `-5.1 KB`, `bSubNode`, `bCondNode`, `LPlan`, `fillPick`/`fillPickIn`, `bxOf`, and 10 dead local types/helpers; DCE dropped `lexdb_pipe.bRow` `-2.0 KB`) | 193,628 LOC (**-396 LOC**, cum **-10,930 / -5.34%**) | 12,248,640 B (**-30,952 B**, cum **-1,848,552 B / -13.11%**) | `imports.py` ok; 70/71 batch/win/sub/pipe/dml/join tests pass (only `exec_subbatch.lxl` differs on 3 legacy `bSubNode` counter lines; all 40 queries return `same`; restored natively by R9.2) | Paired `e7→r91`: OLTP 5k `insns 0.998×`, **`cycles 0.981×`**, `wall 0.993×`; TPC-H 22q `wall 0.995×` (`3613.9→3595.4 ms`), `cpu 0.995×`, **0/22 bad** |
+
