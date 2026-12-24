@@ -52,6 +52,10 @@ Found by reading, not yet reproduced:
   forging one.
 - **D11.** Tenants share `127.0.0.1` with the host and each other. A listener on
   a port outside 9440-9442 and 30000-39999 is reachable by every tenant.
+- **D12.** LexIngress (`:9443`) forwards `/ingress/<service>` without checking
+  `exposeIngress` or visibility. It runs as the system, which every route mask
+  admits, so a private service is reachable from outside over HTTP. An unknown
+  service name is sent to an arbitrary VIP instead of being refused.
 
 ## 3. Where the proposal conflicts with the code
 
@@ -115,7 +119,7 @@ one waits until the first is acknowledged.
 
 - `ServiceCtx.padTeam` becomes `svcSlot`, a dense number 1-1023 assigned through
   Raft. Slot 0 is the system. The struct does not grow.
-- Each route owns a 1,024-bit row of allowed source slots: 128 KiB for 1,024
+- Each route owns a 2,048-bit row of allowed source slots: 256 KiB for 1,024
   routes. `lexplex` compiles rows from `visibility` plus a new optional
   `allow_from: [service]`. Without it, today's team rules apply unchanged.
 - The reserved 16 bits at LexWire offset 6 carry the source slot, so the
@@ -168,7 +172,7 @@ route, so it tests the code generation that ships.
 |---|---|---|
 | Deterministic simulator | Raft only (`sim_raft_fuzz.lxl`) | S1b, then VIP and lease flips in S2-S6, mesh in Phase 2, pacing in Phase 3 |
 | 3-node cluster | Rootless QEMU cluster and L2 switch, inside a test file | S7: a command that keeps it running |
-| Host to VIP | Only per-VM `hostfwd` | S7: a host-side forwarder that skips dead nodes |
+| Host to VIP | Only per-VM `hostfwd` | S7: a host-side forwarder that skips dead nodes; plain TCP needs S8 |
 
 Limits:
 
@@ -178,6 +182,76 @@ Limits:
   reconnect to the same VIP; they do not keep the old connection.
 - Pacing must work without NIC launch-time support or multiple queues. It runs on
   the core that owns the NIC (section 3, point 5), not on a wheel per core.
+
+### 4.7 External zones (requested by the user, 2026-12-24)
+
+External addresses get an identity too, and use the same policy engine.
+
+**What exists.** Tenants may connect to any external address. LexIngress is
+an HTTP/1.1 proxy that ends the client's connection, holds a reply in 4 KiB, and
+has no TLS or plain TCP mode. So no path yet carries an external TCP client, such
+as `psql`, to a VIP. That path must be built before inbound zone rules mean
+anything for non-HTTP services.
+
+**Identity numbers.** S5 reserves the space, so nothing is renumbered later:
+
+| Slot | Meaning |
+|---|---|
+| 0 | System. Also what an old node sends in LexWire |
+| 1-1023 | Services |
+| 1024 | External, unclassified |
+| 1025-2047 | External classes |
+
+This replaces the proposed `0 = unclassified` and `65,536+` ranges. Zero already
+means system in the kernel, and small dense numbers keep a rule a bit test. A
+policy row becomes 2,048 bits.
+
+**Overlaps.** Each address range maps to one *class*: the exact set of tags that
+apply, such as {UK, AWS, hosting}. `lexplex` creates a class for each combination
+in use and compiles rules on tags into class bits. "UK and not cloud" is then an
+ordinary rule and needs no priority numbers. More than 1,023 combinations is a
+compile error, not a silent merge.
+
+**Lookup table.** Sorted, non-overlapping ranges, with a 65,536-entry index on 16
+address bits (the top 16 for IPv4, the 16 after the `2000::/3` prefix for IPv6),
+then a binary search in the bucket. Reasons not to use the proposed structures:
+
+- DIR-24-8 needs at least 32 MiB for IPv4 and does not fit IPv6; the kernel's
+  largest block is 2 MiB.
+- A radix or ART trie is much more kernel code to verify. The lookup runs once
+  per connection, so a few extra memory reads do not matter.
+
+The kernel copies the table in bounded chunks and checks every index and the sort
+order before publishing it with `OP_NETPOL_SET`. A malformed table is refused and
+the old one stays.
+
+**Outbound.** Each service has up to 16 egress entries: protocol, port range,
+allowed classes. `decide` checks them for destinations outside the cluster, on
+TCP `connect`, UDP `connect`/`sendto`/`sendmsg`, and ping sockets.
+
+**Inbound.** The check runs at SYN, before SYN cookies and before a socket is
+allocated. A denied SYN is dropped without a reply. Established TCP packets match
+their socket and are not checked again. UDP, including QUIC, is checked per
+datagram: the kernel does not parse QUIC, and the lookup is cheap. The exposed
+port identifies the service, which needs an L4 ingress (S8).
+
+**Policy changes.** New rules apply to new connections. An update may also carry
+a flag to close established connections that it no longer allows.
+
+**Limits to state in the user docs.**
+
+- A zone is a filter, not proof of identity. Anyone can rent a machine in an
+  allowed cloud or use a residential proxy.
+- Behind a load balancer, CDN or NAT the source address is the middlebox.
+- Tying egress to a DNS name comes later: our responder answers only `.lex`
+  names, so it would first have to resolve external ones. TLS SNI is not read in
+  the kernel.
+- We ship the feed compiler and offline fixtures, not GeoIP or residential-ISP
+  data, which is licensed.
+
+**Tests.** Fixtures such as `203.0.113.0/24 -> {UK, residential}` load through the
+normal compiler. The simulator checks both directions, overlaps, a table swap
+under traffic, and random tables against a plain linear search.
 
 ## 5. Slices
 
@@ -189,11 +263,13 @@ Each slice is a commit that passes the listed gates.
 | S1 One decision point: D1, D2, D3 | `netpol.lxl` (new), `syscall_net.lxl`, `proc.lxl`, `net.lxl`, `verify_abi.py` | Probe IPv6 and proxied denials pass, plus new `sendmsg` cases |
 | S1b Simulator (4.6), directly after S1 | `tests/lexnet_sim/` (new), `lexell/tools/gate.sh` | 3 nodes, seeded loss, delay, reordering, partition and crash; same seed gives the same trace; under 1 s; the S1 decision table run through it |
 | S2 Shared snapshot: D4, D5, D6 | `syscall_net.lxl`, `ring.lxl`, `proc.lxl`, `net.lxl` | Whole probe passes; table swapped in a loop under load, no leaked frames |
-| S3 Failover ACL: D8 | `user/lexplex_runtime.lxl` | Gate 49 repeated with a team-owned service |
+| S3 Failover ACL and ingress exposure: D8, D12 | `user/lexplex_runtime.lxl`, `user/lexplex_ingress.lxl` | Gate 49 repeated with a team-owned service; a private service and an unknown name are refused at `:9443` |
 | S4 Socket side table and private loopback: D7, D11 | `net.lxl`, `syscall_net.lxl`, `tcb.lxl` | Two tenants on one port; tenant cannot reach a host listener; 600 sockets |
 | S5 Service slots and `allow_from` | `tcb.lxl`, `syscall.lxl`, `netpol.lxl`, `net.lxl`, `user/lexplex_{conf,api,runtime}.lxl`, `cmd/lexctl.lxl` | Service A allowed, B in the same team refused, on one node and across nodes |
 | S6 Same-node generation check, replica choice: D9 | `netpol.lxl`, `syscall_net.lxl`, `user/lexplex_runtime.lxl` | Three replicas each get a share; stale generation refused locally |
-| S7 Developer cluster and ingress (4.6) | `scripts/lexplex-dev` (new), switch moved out of `test_lexplex_3node.py` | One command starts 3 nodes without root; host `curl` and `psql` reach a VIP; killing a node leaves new connections working |
+| S7 Developer cluster and ingress (4.6) | `scripts/lexplex-dev` (new), switch moved out of `test_lexplex_3node.py` | One command starts 3 nodes without root; host `curl` reaches a VIP (`psql` after S8); killing a node leaves new connections working |
+| S8 L4 ingress | `user/lexplex_ingress.lxl`, `net.lxl`, `netpol.lxl` | An external TCP client reaches an exposed VIP; an unexposed port is closed |
+| S9 External classes: compiler, lookup, both directions (4.7) | `user/lexnet_zones.lxl` (new), `netpol.lxl`, `syscall_net.lxl`, `net.lxl`, `cmd/lexctl.lxl` | Simulator cases of 4.7; 200,000 ranges loaded; connect cost before and after |
 
 S1 to S3 are fixes to a shipped guarantee and can merge to `main` on their own.
 Regression set: `verify_abi.py`, `test_socket_migration.py`,
@@ -217,3 +293,10 @@ round-trip benchmark before and after S1, S2 and S4.
 Private loopback (4.4) is the default for tenants with `SVC_ISO_NET` (user,
 2026-12-24). A tenant that reached a host service through `127.0.0.1` must use a
 VIP instead. There is no opt-out flag.
+
+## 8. Open
+
+Egress for a service that declares no egress rules (S9). Recommended: keep it
+open, and deny everything unlisted once a service declares any rule. The request
+says unclassified means deny; applied to every tenant, that would cut off
+existing services that call external APIs until each has a rule.
