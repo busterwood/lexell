@@ -41,6 +41,12 @@ pub type L2DirectCall = value record {
     pub coldStubOff: int
 }
 
+pub type L2SwitchPatch = record {
+    pub imm64PatchAt: int
+    pub coldTableOff: int
+    pub hotTargets: []int
+}
+
 pub type L2JitCtx = record {
     pub bridgeAddr: int
     pub fnTableAddr: int
@@ -48,6 +54,8 @@ pub type L2JitCtx = record {
     pub schemaSlotRepsAddr: int
     pub schemaProtoAddr: int
     pub hstrFlatAddr: int
+    pub hstrInfoAddr: int
+    pub symInfoAddr: int
     pub slotRepUpdateAddr: int
     pub slotRepJoinAddr: int
     pub arenaAddr: int
@@ -93,6 +101,7 @@ pub type L2CompileResult = record {
     pub coldLinks: []L2ColdLink
     pub hotLinks: []L2HotLink
     pub directCalls: []L2DirectCall
+    pub switchPatches: []L2SwitchPatch
     pub extraGcSlots: int
     pub nodeCount: int
     pub regsUsed: int
@@ -103,7 +112,7 @@ fn emptyResult(reason: str): L2CompileResult {
     return L2CompileResult{
         ok: false, reason: reason,
         hb: x64_v3.newBuf(0), cb: x64_v3.newBuf(0),
-        coldLinks: [], hotLinks: [], directCalls: [],
+        coldLinks: [], hotLinks: [], directCalls: [], switchPatches: [],
         extraGcSlots: 0, nodeCount: 0, regsUsed: 0, spillsUsed: 0
     }
 }
@@ -238,6 +247,8 @@ const L2_COPY_I32: byte            = 118 // a = srcI32 -> REP_I32 (call-free inn
 const L2_ROR_I32: byte             = 119 // a = srcI32, b = rotRightImm (1..31) -> REP_I32 (pure x86 ror!)
 const L2_NEW_ARR_LEN: byte         = 120 // a = calNode (REP_VAL), b = lenI32 (REP_I32), c = constLenOrNeg1, aux = snapId -> REP_VAL (inline Nursery `new Array(n)`!)
 const L2_CHECK_NE_PTR: byte        = 121 // a = ptr1 (REP_PTR), b = ptr2 (REP_PTR), aux = snapId -> REP_NONE (non-alias guard!)
+const L2_CHECK_NAT_FN: byte        = 124 // a = valNode (REP_VAL), b = natId, aux = snapId -> REP_NONE (guard SCHEMA_NATIVE_FN + natId!)
+const L2_SWITCH: byte              = 125 // a = idxOrVal (REP_I32 or REP_VAL), b = swIdx -> REP_NONE (dense jump-table terminator!)
 
 const L2_JMP: byte            = 70 // a = targetBlk
 const L2_BRANCH: byte         = 71 // a = condBool, b = trueBlk, c = falseBlk
@@ -295,12 +306,19 @@ type L2Block = record {
     preds: []int
     succ0: int
     succ1: int
+    extraSuccs: []int
     loopDepth: int
     isLoopHeader: bool
     loopEndBlk: int
     hdrEntrySnap: i32
     phis: []int
     nodes: []int
+}
+
+type L2SwitchEntry = record {
+    minVal: int
+    defaultBlk: int
+    targets: []int
 }
 
 type L2DeoptEntry = value record {
@@ -332,6 +350,7 @@ type L2Graph = record {
     callArgs: []i32
     snaps: []L2DeoptSnap
     polys: []L2PolyEntry
+    switches: []L2SwitchEntry
     hasCalls: bool
     hasSafepoints: bool
     // Register allocation summary:
@@ -366,7 +385,7 @@ fn isCallOp(op: byte): bool {
 
 fn isTermOp(op: byte): bool {
     return op == L2_JMP || op == L2_BRANCH || op == L2_BRANCH_CMP_I32 ||
-           op == L2_BRANCH_CMP_F64 || op == L2_RET || op == L2_DEOPT_UNCOND
+           op == L2_BRANCH_CMP_F64 || op == L2_SWITCH || op == L2_RET || op == L2_DEOPT_UNCOND
 }
 
 fn isPureOp(op: byte): bool {
@@ -412,6 +431,7 @@ pub fn isL2Eligible(f: &js_bc.FunctionHeader): bool {
     let n = len(f.code)
     let maxN = if f.hasLoops { 4500 } else { 1600 }
     if n < 4 || n > maxN { return false }
+    if len(f.switchTables) > 0 && !f.hasLoops && n > 256 { return false }
     if int(f.frameSize) > 120 { return false }
     // Quick scan: reject opcodes not lowered by L2
     for pc in 0..n {
@@ -425,7 +445,7 @@ pub fn isL2Eligible(f: &js_bc.FunctionHeader): bool {
         if op == js_bc.OP_WIDE || op == js_bc.OP_EVAL || op == js_bc.OP_YIELD ||
            op == js_bc.OP_LD_ARGUMENTS || op == js_bc.OP_NEW_REGEXP ||
            op == js_bc.OP_FOR_IN_KEYS || op == js_bc.OP_DEL_PROP || op == js_bc.OP_DEF_GETTER ||
-           op == js_bc.OP_DEF_SETTER || op == js_bc.OP_SWITCH_TABLE ||
+           op == js_bc.OP_DEF_SETTER ||
            op == js_bc.OP_IN || op == js_bc.OP_INSTANCEOF || op == js_bc.OP_TYPEOF {
             return false
         }
@@ -461,6 +481,17 @@ fn buildCfg(f: &js_bc.FunctionHeader, g: mut &L2Graph): []int {
             if tgt == 0 { pc0IsTarget = true }
             if tgt >= 0 && tgt < n { isLeader[tgt] = true }
             if pc + 1 < n { isLeader[pc + 1] = true }
+        } else if op == js_bc.OP_SWITCH_TABLE {
+            let tbl = &f.switchTables[js_bc.immBx(w)]
+            let defPc = int(tbl.defaultPc)
+            if defPc == 0 { pc0IsTarget = true }
+            if defPc >= 0 && defPc < n { isLeader[defPc] = true }
+            for k in 0..len(tbl.targets) {
+                let tp = int(tbl.targets[k])
+                if tp == 0 { pc0IsTarget = true }
+                if tp >= 0 && tp < n { isLeader[tp] = true }
+            }
+            if pc + 1 < n { isLeader[pc + 1] = true }
         } else if op == js_bc.OP_RET || op == js_bc.OP_THROW {
             if pc + 1 < n { isLeader[pc + 1] = true }
         }
@@ -472,7 +503,7 @@ fn buildCfg(f: &js_bc.FunctionHeader, g: mut &L2Graph): []int {
         // Synthetic empty entry preheader B0 so B0 is never a loop header (fixes `while` at pc=0)!
         append(mut &rawBlks, L2Block{
             id: 0, bcStart: 0, bcEnd: 0,
-            preds: [], succ0: 1, succ1: -1,
+            preds: [], succ0: 1, succ1: -1, extraSuccs: [],
             loopDepth: 0, isLoopHeader: false, loopEndBlk: -1, hdrEntrySnap: i32(-1),
             phis: [], nodes: []
         })
@@ -487,7 +518,7 @@ fn buildCfg(f: &js_bc.FunctionHeader, g: mut &L2Graph): []int {
         for p in startPc..endPc { rawPcToBlk[p] = bId }
         append(mut &rawBlks, L2Block{
             id: bId, bcStart: startPc, bcEnd: endPc,
-            preds: [], succ0: -1, succ1: -1,
+            preds: [], succ0: -1, succ1: -1, extraSuccs: [],
             loopDepth: 0, isLoopHeader: false, loopEndBlk: -1, hdrEntrySnap: i32(-1),
             phis: [], nodes: []
         })
@@ -505,6 +536,23 @@ fn buildCfg(f: &js_bc.FunctionHeader, g: mut &L2Graph): []int {
         } else if op == js_bc.OP_JMP {
             let tgt = jumpTargetPc(w, lastPc)
             if tgt >= 0 && tgt < n { rawBlks[i].succ0 = rawPcToBlk[tgt] }
+        } else if op == js_bc.OP_SWITCH_TABLE {
+            let tbl = &f.switchTables[js_bc.immBx(w)]
+            let defPc = int(tbl.defaultPc)
+            let defB = if defPc >= 0 && defPc < n { rawPcToBlk[defPc] } else { -1 }
+            rawBlks[i].succ0 = defB
+            rawBlks[i].succ1 = -1
+            for k in 0..len(tbl.targets) {
+                let tp = int(tbl.targets[k])
+                let tb = if tp >= 0 && tp < n { rawPcToBlk[tp] } else { -1 }
+                if tb >= 0 && tb != defB {
+                    var seen = false
+                    for ei in 0..len(rawBlks[i].extraSuccs) {
+                        if rawBlks[i].extraSuccs[ei] == tb { seen = true; break }
+                    }
+                    if !seen { append(mut &rawBlks[i].extraSuccs, tb) }
+                }
+            }
         } else if isJumpOp(op) {
             let tgt = jumpTargetPc(w, lastPc)
             let fall = if lastPc + 1 < n { rawPcToBlk[lastPc + 1] } else { -1 }
@@ -527,16 +575,24 @@ fn buildCfg(f: &js_bc.FunctionHeader, g: mut &L2Graph): []int {
         let top = len(stkBlk) - 1
         let b = stkBlk[top]
         let st = stkStep[top]
+        let nEx = len(rawBlks[b].extraSuccs)
         let s0 = rawBlks[b].succ0
         let s1 = rawBlks[b].succ1
-        if st == 0 {
-            stkStep[top] = 1
+        if st < nEx {
+            stkStep[top] = st + 1
+            let sx = rawBlks[b].extraSuccs[nEx - 1 - st]
+            if sx >= 0 && sx < rawNb && !visited[sx] {
+                visited[sx] = true
+                append(mut &stkBlk, sx); append(mut &stkStep, 0)
+            }
+        } else if st == nEx {
+            stkStep[top] = nEx + 1
             if s1 >= 0 && s1 < rawNb && !visited[s1] {
                 visited[s1] = true
                 append(mut &stkBlk, s1); append(mut &stkStep, 0)
             }
-        } else if st == 1 {
-            stkStep[top] = 2
+        } else if st == nEx + 1 {
+            stkStep[top] = nEx + 2
             if s0 >= 0 && s0 < rawNb && !visited[s0] {
                 visited[s0] = true
                 append(mut &stkBlk, s0); append(mut &stkStep, 0)
@@ -554,7 +610,7 @@ fn buildCfg(f: &js_bc.FunctionHeader, g: mut &L2Graph): []int {
         oldToNew[ob] = ni
         append(mut &g.blocks, L2Block{
             id: ni, bcStart: rawBlks[ob].bcStart, bcEnd: rawBlks[ob].bcEnd,
-            preds: [], succ0: -1, succ1: -1,
+            preds: [], succ0: -1, succ1: -1, extraSuccs: [],
             loopDepth: 0, isLoopHeader: false, loopEndBlk: -1, hdrEntrySnap: i32(-1),
             phis: [], nodes: []
         })
@@ -569,6 +625,14 @@ fn buildCfg(f: &js_bc.FunctionHeader, g: mut &L2Graph): []int {
         g.blocks[ni].succ1 = ns1
         if ns0 >= 0 { append(mut &g.blocks[ns0].preds, ni) }
         if ns1 >= 0 && ns1 != ns0 { append(mut &g.blocks[ns1].preds, ni) }
+        for ei in 0..len(rawBlks[ob].extraSuccs) {
+            let rx = rawBlks[ob].extraSuccs[ei]
+            let nx = if rx >= 0 { oldToNew[rx] } else { -1 }
+            if nx >= 0 && nx != ns0 && nx != ns1 {
+                append(mut &g.blocks[ni].extraSuccs, nx)
+                append(mut &g.blocks[nx].preds, ni)
+            }
+        }
     }
     var pcToBlk = array(n + 1, -1)
     for p in 0..n {
@@ -680,6 +744,14 @@ fn computeBcLiveness(vm: &js_vm.Vm, f: &js_bc.FunctionHeader, g: &L2Graph, pcToB
             } else if op == js_bc.OP_JMP {
                 let tgt = jumpTargetPc(w, pc)
                 if tgt >= 0 && tgt < n { m = liveIn[tgt] }
+            } else if op == js_bc.OP_SWITCH_TABLE {
+                let tbl = &f.switchTables[bx]
+                let defPc = int(tbl.defaultPc)
+                if defPc >= 0 && defPc < n { m = maskOr(m, liveIn[defPc]) }
+                for k in 0..len(tbl.targets) {
+                    let tp = int(tbl.targets[k])
+                    if tp >= 0 && tp < n { m = maskOr(m, liveIn[tp]) }
+                }
             } else if isJumpOp(op) {
                 if pc + 1 < n { m = maskOr(m, liveIn[pc + 1]) }
                 let tgt = jumpTargetPc(w, pc)
@@ -732,7 +804,7 @@ fn computeBcLiveness(vm: &js_vm.Vm, f: &js_bc.FunctionHeader, g: &L2Graph, pcToB
                 for k in 1..(b + 1) { m = maskSet(m, a + k) }
             } else if op == js_bc.OP_NEW_ARR {
                 for k in 0..b { m = maskSet(m, a + k) }
-            } else if op == js_bc.OP_INTRINSIC {
+            } else if op == js_bc.OP_INTRINSIC || op == js_bc.OP_SWITCH_TABLE {
                 m = maskSet(m, a)
             }
             if !maskEq(m, liveIn[pc]) {
@@ -965,15 +1037,18 @@ fn ensureLoopPreheaders(g: mut &L2Graph) {
             let pr = g.blocks[hdr].preds[pi]
             if pr < hdr || pr > endB { preHdr = pr; outPreds += 1 }
         }
-        if outPreds != 1 || preHdr < 0 || preHdr >= hdr || g.blocks[preHdr].succ1 < 0 {
+        if outPreds != 1 || preHdr < 0 || preHdr >= hdr || (g.blocks[preHdr].succ1 < 0 && len(g.blocks[preHdr].extraSuccs) == 0) {
             hdr -= 1; continue
         }
         let nb = len(g.blocks)
-        // Shift all block references >= hdr by +1 across existing blocks, PHIs, and terminators!
+        // Shift all block references >= hdr by +1 across existing blocks, PHIs, switches, and terminators!
         for b in 0..nb {
             if b >= hdr { g.blocks[b].id = b + 1 }
             if g.blocks[b].succ0 >= hdr { g.blocks[b].succ0 += 1 }
             if g.blocks[b].succ1 >= hdr { g.blocks[b].succ1 += 1 }
+            for ei in 0..len(g.blocks[b].extraSuccs) {
+                if g.blocks[b].extraSuccs[ei] >= hdr { g.blocks[b].extraSuccs[ei] += 1 }
+            }
             if g.blocks[b].loopEndBlk >= hdr { g.blocks[b].loopEndBlk += 1 }
             for pi in 0..len(g.blocks[b].preds) {
                 if g.blocks[b].preds[pi] >= hdr { g.blocks[b].preds[pi] += 1 }
@@ -1002,10 +1077,19 @@ fn ensureLoopPreheaders(g: mut &L2Graph) {
                 }
             }
         }
+        for si in 0..len(g.switches) {
+            if g.switches[si].defaultBlk >= hdr { g.switches[si].defaultBlk += 1 }
+            for k in 0..len(g.switches[si].targets) {
+                if g.switches[si].targets[k] >= hdr { g.switches[si].targets[k] += 1 }
+            }
+        }
         // Redirect `preHdr`'s edge targeting `hdr + 1` to the new preheader `hdr`!
         let newHdr = hdr + 1
         if g.blocks[preHdr].succ0 == newHdr { g.blocks[preHdr].succ0 = hdr }
         if g.blocks[preHdr].succ1 == newHdr { g.blocks[preHdr].succ1 = hdr }
+        for ei in 0..len(g.blocks[preHdr].extraSuccs) {
+            if g.blocks[preHdr].extraSuccs[ei] == newHdr { g.blocks[preHdr].extraSuccs[ei] = hdr }
+        }
         let pLen = len(g.blocks[preHdr].nodes)
         if pLen > 0 {
             let tid = g.blocks[preHdr].nodes[pLen - 1]
@@ -1021,6 +1105,12 @@ fn ensureLoopPreheaders(g: mut &L2Graph) {
                 if tb == newHdr { tb = hdr }
                 if fb == newHdr { fb = hdr }
                 g.nodes[tid].c = i32((ck << 24) | (tb << 12) | fb)
+            } else if top == L2_SWITCH {
+                let swi = int(g.nodes[tid].b)
+                if g.switches[swi].defaultBlk == newHdr { g.switches[swi].defaultBlk = hdr }
+                for k in 0..len(g.switches[swi].targets) {
+                    if g.switches[swi].targets[k] == newHdr { g.switches[swi].targets[k] = hdr }
+                }
             }
         }
         for pi in 0..len(g.blocks[hdr].preds) {
@@ -1029,7 +1119,7 @@ fn ensureLoopPreheaders(g: mut &L2Graph) {
         let jmpId = g.addNode(-1, L2_JMP, REP_NONE, NF_SIDE_EFF, i32(newHdr), 0, 0, 0, u64(0))
         let synBlk = L2Block{
             id: hdr, bcStart: g.blocks[hdr].bcStart, bcEnd: g.blocks[hdr].bcStart,
-            preds: [preHdr], succ0: newHdr, succ1: -1,
+            preds: [preHdr], succ0: newHdr, succ1: -1, extraSuccs: [],
             loopDepth: g.blocks[preHdr].loopDepth, isLoopHeader: false, loopEndBlk: -1, hdrEntrySnap: i32(-1),
             phis: [], nodes: [int(jmpId)]
         }
@@ -1140,7 +1230,7 @@ fn reconcilePhis(g: mut &L2Graph, blkEnvOut: &[][]i32, blkAccOut: &[]i32) {
             let pr = g.blocks[b].preds[k]
             if pr < b || pr > endB { preHdr = pr; preK = k; outCnt += 1 }
         }
-        if outCnt != 1 || preHdr < 0 || g.blocks[preHdr].succ0 != b || g.blocks[preHdr].succ1 >= 0 { continue }
+        if outCnt != 1 || preHdr < 0 || g.blocks[preHdr].succ0 != b || g.blocks[preHdr].succ1 >= 0 || len(g.blocks[preHdr].extraSuccs) > 0 { continue }
         loopPreHdr[b] = preHdr; loopPrePredK[b] = preK
         let hIdx = int(g.blocks[b].hdrEntrySnap)
         if hIdx < 0 || hIdx >= len(g.snaps) { continue }
@@ -2248,7 +2338,7 @@ fn tryInlineMultiBlock(
     // 1. Build mini-CFG of callee to check block count & validate all ICs BEFORE mutating caller graph!
     var tmpG = L2Graph{
         fnId: targetFn, frameSize: fSz, arity: int(tf.arity),
-        nodes: [], blocks: [], phiArgs: [], phiVregs: [], callArgs: [], snaps: [], polys: [],
+        nodes: [], blocks: [], phiArgs: [], phiVregs: [], callArgs: [], snaps: [], polys: [], switches: [],
         hasCalls: false, hasSafepoints: false, usedCalleeMask: u32(0),
         numNativeSpills: 0, numGcSpills: 0, gcSpillBase: fSz, callWinBase: fSz + 3
     }
@@ -2541,13 +2631,13 @@ fn tryInlineMultiBlock(
         let nbId = len(lc.g.blocks)
         mapBlk[cb] = nbId
         append(mut &lc.g.blocks, L2Block{
-            id: nbId, bcStart: 0, bcEnd: 0, preds: [], succ0: -1, succ1: -1,
+            id: nbId, bcStart: 0, bcEnd: 0, preds: [], succ0: -1, succ1: -1, extraSuccs: [],
             loopDepth: curDepth, isLoopHeader: false, loopEndBlk: -1, hdrEntrySnap: i32(-1), phis: [], nodes: []
         })
     }
     let contBlk = len(lc.g.blocks)
     append(mut &lc.g.blocks, L2Block{
-        id: contBlk, bcStart: 0, bcEnd: 0, preds: [], succ0: -1, succ1: -1,
+        id: contBlk, bcStart: 0, bcEnd: 0, preds: [], succ0: -1, succ1: -1, extraSuccs: [],
         loopDepth: curDepth, isLoopHeader: false, loopEndBlk: -1, hdrEntrySnap: i32(-1), phis: [], nodes: []
     })
     while len(lc.blkEnvOut) < len(lc.g.blocks) {
@@ -2993,19 +3083,27 @@ fn reorderGraphRpo(lc: mut &LowerCtx) {
         // Determine real outgoing edges from actual terminator (L2_RET / L2_DEOPT_UNCOND have no outgoing edges!)
         var s0 = lc.g.blocks[b].succ0
         var s1 = lc.g.blocks[b].succ1
+        var nEx = len(lc.g.blocks[b].extraSuccs)
         let nNodes = len(lc.g.blocks[b].nodes)
         if nNodes > 0 {
             let topOp = lc.g.nodes[lc.g.blocks[b].nodes[nNodes - 1]].op
-            if topOp == L2_RET || topOp == L2_DEOPT_UNCOND { s0 = -1; s1 = -1 }
+            if topOp == L2_RET || topOp == L2_DEOPT_UNCOND { s0 = -1; s1 = -1; nEx = 0 }
         }
-        if st == 0 {
-            stkStep[top] = 1
+        if st < nEx {
+            stkStep[top] = st + 1
+            let sx = lc.g.blocks[b].extraSuccs[nEx - 1 - st]
+            if sx >= 0 && sx < oldNb && !visited[sx] {
+                visited[sx] = true
+                append(mut &stkBlk, sx); append(mut &stkStep, 0)
+            }
+        } else if st == nEx {
+            stkStep[top] = nEx + 1
             if s1 >= 0 && s1 < oldNb && !visited[s1] {
                 visited[s1] = true
                 append(mut &stkBlk, s1); append(mut &stkStep, 0)
             }
-        } else if st == 1 {
-            stkStep[top] = 2
+        } else if st == nEx + 1 {
+            stkStep[top] = nEx + 2
             if s0 >= 0 && s0 < oldNb && !visited[s0] {
                 visited[s0] = true
                 append(mut &stkBlk, s0); append(mut &stkStep, 0)
@@ -3035,7 +3133,7 @@ fn reorderGraphRpo(lc: mut &LowerCtx) {
         let ob = newToOld[ni]
         var blk = L2Block{
             id: ni, bcStart: lc.g.blocks[ob].bcStart, bcEnd: lc.g.blocks[ob].bcEnd,
-            preds: [], succ0: lc.g.blocks[ob].succ0, succ1: lc.g.blocks[ob].succ1,
+            preds: [], succ0: lc.g.blocks[ob].succ0, succ1: lc.g.blocks[ob].succ1, extraSuccs: [],
             loopDepth: 0, isLoopHeader: false, loopEndBlk: -1, hdrEntrySnap: lc.g.blocks[ob].hdrEntrySnap,
             phis: lc.g.blocks[ob].phis.clone(), nodes: lc.g.blocks[ob].nodes.clone()
         }
@@ -3065,10 +3163,26 @@ fn reorderGraphRpo(lc: mut &LowerCtx) {
                 lc.g.nodes[tid].c = i32((ck << 24) | (nt << 12) | nf)
                 blk.succ0 = if blk.succ0 >= 0 { oldToNew[blk.succ0] } else { nt }
                 blk.succ1 = if blk.succ1 >= 0 { oldToNew[blk.succ1] } else { nf }
+            } else if top == L2_SWITCH {
+                let swi = int(lc.g.nodes[tid].b)
+                lc.g.switches[swi].defaultBlk = oldToNew[lc.g.switches[swi].defaultBlk]
+                for k in 0..len(lc.g.switches[swi].targets) {
+                    lc.g.switches[swi].targets[k] = oldToNew[lc.g.switches[swi].targets[k]]
+                }
+                blk.succ0 = lc.g.switches[swi].defaultBlk
+                blk.succ1 = -1
+                for ei in 0..len(lc.g.blocks[ob].extraSuccs) {
+                    let nx = oldToNew[lc.g.blocks[ob].extraSuccs[ei]]
+                    if nx >= 0 { append(mut &blk.extraSuccs, nx) }
+                }
             }
         } else {
             blk.succ0 = if blk.succ0 >= 0 { oldToNew[blk.succ0] } else { -1 }
             blk.succ1 = if blk.succ1 >= 0 { oldToNew[blk.succ1] } else { -1 }
+            for ei in 0..len(lc.g.blocks[ob].extraSuccs) {
+                let nx = oldToNew[lc.g.blocks[ob].extraSuccs[ei]]
+                if nx >= 0 { append(mut &blk.extraSuccs, nx) }
+            }
         }
 
         // Filter & remap preds in lockstep with every PHI in this block!
@@ -3257,8 +3371,8 @@ fn tryInlineTailForEach(
         lc.g.blocks[bIdx].succ0 = chkHdr
         let _j0 = lc.g.addNode(bIdx, L2_JMP, REP_NONE, NF_SIDE_EFF, i32(chkHdr), 0, 0, 0, u64(0))
 
-        append(mut &lc.g.blocks, L2Block{id: chkHdr, bcStart: 0, bcEnd: 0, preds: [bIdx, chkBody], succ0: chkBody, succ1: mutHdr, isLoopHeader: true, loopDepth: curDepth + 1, loopEndBlk: chkBody, hdrEntrySnap: i32(-1), phis: [], nodes: []})
-        append(mut &lc.g.blocks, L2Block{id: chkBody, bcStart: 0, bcEnd: 0, preds: [chkHdr], succ0: chkHdr, succ1: -1, isLoopHeader: false, loopDepth: curDepth + 1, loopEndBlk: -1, hdrEntrySnap: i32(-1), phis: [], nodes: []})
+        append(mut &lc.g.blocks, L2Block{id: chkHdr, bcStart: 0, bcEnd: 0, preds: [bIdx, chkBody], succ0: chkBody, succ1: mutHdr, extraSuccs: [], isLoopHeader: true, loopDepth: curDepth + 1, loopEndBlk: chkBody, hdrEntrySnap: i32(-1), phis: [], nodes: []})
+        append(mut &lc.g.blocks, L2Block{id: chkBody, bcStart: 0, bcEnd: 0, preds: [chkHdr], succ0: chkHdr, succ1: -1, extraSuccs: [], isLoopHeader: false, loopDepth: curDepth + 1, loopEndBlk: -1, hdrEntrySnap: i32(-1), phis: [], nodes: []})
         let cArgSt = i32(len(lc.g.phiArgs))
         append(mut &lc.g.phiArgs, lc.constZeroI32); append(mut &lc.g.phiArgs, i32(-1))
         append(mut &lc.g.phiVregs, i32(-2)); append(mut &lc.g.phiVregs, i32(-2))
@@ -3287,9 +3401,9 @@ fn tryInlineTailForEach(
 
     // Emit tight mutation loop (mutHdr, mutBody) + exitBlk
     let preMutPred = if hasWrites { mutHdr - 2 } else { bIdx }
-    append(mut &lc.g.blocks, L2Block{id: mutHdr, bcStart: 0, bcEnd: 0, preds: [preMutPred, mutBody], succ0: mutBody, succ1: exitBlk, isLoopHeader: true, loopDepth: curDepth + 1, loopEndBlk: mutBody, hdrEntrySnap: i32(-1), phis: [], nodes: []})
-    append(mut &lc.g.blocks, L2Block{id: mutBody, bcStart: 0, bcEnd: 0, preds: [mutHdr], succ0: mutHdr, succ1: -1, isLoopHeader: false, loopDepth: curDepth + 1, loopEndBlk: -1, hdrEntrySnap: i32(-1), phis: [], nodes: []})
-    append(mut &lc.g.blocks, L2Block{id: exitBlk, bcStart: 0, bcEnd: 0, preds: [mutHdr], succ0: -1, succ1: -1, isLoopHeader: false, loopDepth: curDepth, loopEndBlk: -1, hdrEntrySnap: i32(-1), phis: [], nodes: []})
+    append(mut &lc.g.blocks, L2Block{id: mutHdr, bcStart: 0, bcEnd: 0, preds: [preMutPred, mutBody], succ0: mutBody, succ1: exitBlk, extraSuccs: [], isLoopHeader: true, loopDepth: curDepth + 1, loopEndBlk: mutBody, hdrEntrySnap: i32(-1), phis: [], nodes: []})
+    append(mut &lc.g.blocks, L2Block{id: mutBody, bcStart: 0, bcEnd: 0, preds: [mutHdr], succ0: mutHdr, succ1: -1, extraSuccs: [], isLoopHeader: false, loopDepth: curDepth + 1, loopEndBlk: -1, hdrEntrySnap: i32(-1), phis: [], nodes: []})
+    append(mut &lc.g.blocks, L2Block{id: exitBlk, bcStart: 0, bcEnd: 0, preds: [mutHdr], succ0: -1, succ1: -1, extraSuccs: [], isLoopHeader: false, loopDepth: curDepth, loopEndBlk: -1, hdrEntrySnap: i32(-1), phis: [], nodes: []})
 
     let mArgSt = i32(len(lc.g.phiArgs))
     append(mut &lc.g.phiArgs, lc.constZeroI32); append(mut &lc.g.phiArgs, i32(-1))
@@ -3360,7 +3474,7 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
     var g = L2Graph{
         fnId: fnId, frameSize: fSz, arity: int(f.arity),
         nodes: withCapacity(len(f.code) * 2 + 32),
-        blocks: [], phiArgs: [], phiVregs: [], callArgs: [], snaps: [], polys: [],
+        blocks: [], phiArgs: [], phiVregs: [], callArgs: [], snaps: [], polys: [], switches: [],
         hasCalls: false, hasSafepoints: false,
         usedCalleeMask: u32(0), numNativeSpills: 0, numGcSpills: 0,
         gcSpillBase: fSz, callWinBase: fSz + 3
@@ -3416,6 +3530,7 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
         let bEnd = lc.g.blocks[origBlk].bcEnd
         let origSucc0 = lc.g.blocks[origBlk].succ0
         let origSucc1 = lc.g.blocks[origBlk].succ1
+        let origExtraSuccs = lc.g.blocks[origBlk].extraSuccs.clone()
         var env = array(fSz, i32(-1))
         var acc = i32(-1)
 
@@ -3965,12 +4080,119 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
             } else if op == js_bc.OP_CALL {
                 if b > 8 || a < 3 { lc.ok = false; lc.bailReason = "call-arity"; return lc }
                 let snap = captureSnap(mut &lc, pc, &env, acc)
-                let argStart = i32(len(lc.g.callArgs))
-                append(mut &lc.g.callArgs, ensureBoxed(mut &lc.g, bIdx, env[a - 3]))
-                for k in 0..(b + 1) {
-                    append(mut &lc.g.callArgs, ensureBoxed(mut &lc.g, bIdx, env[a + k]))
+                // Detect cached `var sin = Math.sin` / global `Math.*` native function call!
+                var resolvedNat = u32(0)
+                let calNode = env[a - 3]
+                if calNode >= i32(0) {
+                    var origCal = calNode
+                    var hops = 0
+                    while hops < 6 && origCal >= i32(0) && lc.g.nodes[int(origCal)].op == L2_PHI {
+                        let pBlk = int(lc.g.nodes[int(origCal)].c)
+                        let pVr = int(lc.g.phiVregs[int(lc.g.nodes[int(origCal)].a)])
+                        if pVr < 0 || pBlk < 0 || len(lc.g.blocks[pBlk].preds) == 0 { break }
+                        let pre = lc.g.blocks[pBlk].preds[0]
+                        if pre >= pBlk || !lc.blkVisited[pre] { break }
+                        origCal = lc.blkEnvOut[pre][pVr]
+                        hops += 1
+                    }
+                    if origCal >= i32(0) {
+                        let cnd = lc.g.nodes[int(origCal)]
+                        if cnd.op == L2_LD_GLOBAL {
+                            let gv = vm.h.readObjSlot(vm.h.globalOff, int(cnd.a))
+                            if js_val.isObj(gv) && vm.h.cellShape(js_val.asObjOff(gv)) == js_cage.SCHEMA_NATIVE_FN {
+                                resolvedNat = vm.h.cellAuxRaw(js_val.asObjOff(gv))
+                            }
+                        } else if cnd.op == L2_LD_SLOT && cnd.a >= i32(0) {
+                            let pnd = lc.g.nodes[int(cnd.a)]
+                            if pnd.op == L2_CHECK_OBJ && pnd.a >= i32(0) {
+                                var gObj = pnd.a
+                                var gh = 0
+                                while gh < 6 && gObj >= i32(0) && lc.g.nodes[int(gObj)].op == L2_PHI {
+                                    let pb = int(lc.g.nodes[int(gObj)].c)
+                                    let pv = int(lc.g.phiVregs[int(lc.g.nodes[int(gObj)].a)])
+                                    if pv < 0 || pb < 0 || len(lc.g.blocks[pb].preds) == 0 { break }
+                                    let pre = lc.g.blocks[pb].preds[0]
+                                    if pre >= pb || !lc.blkVisited[pre] { break }
+                                    gObj = lc.blkEnvOut[pre][pv]
+                                    gh += 1
+                                }
+                                if gObj >= i32(0) && lc.g.nodes[int(gObj)].op == L2_LD_GLOBAL {
+                                    let mgv = vm.h.readObjSlot(vm.h.globalOff, int(lc.g.nodes[int(gObj)].a))
+                                    if js_val.isObj(mgv) && js_val.asObjOff(mgv) == vm.h.mathOff {
+                                        let mfv = vm.h.readObjSlot(vm.h.mathOff, int(cnd.b))
+                                        if js_val.isObj(mfv) && vm.h.cellShape(js_val.asObjOff(mfv)) == js_cage.SCHEMA_NATIVE_FN {
+                                            resolvedNat = vm.h.cellAuxRaw(js_val.asObjOff(mfv))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
-                acc = lc.g.addNode(bIdx, L2_CALL_CLOSURE, REP_VAL, NF_DEOPT | NF_SAFEPOINT | NF_SIDE_EFF, argStart, i32(b), 0, snap, u64(0))
+                var handledNatMath = false
+                if resolvedNat != u32(0) {
+                    let calBox = ensureBoxed(mut &lc.g, bIdx, calNode)
+                    if resolvedNat == js_vm.NAT_MATH_SQRT && b >= 1 {
+                        let _ck = lc.g.addNode(bIdx, L2_CHECK_NAT_FN, REP_NONE, NF_DEOPT, calBox, i32(resolvedNat), 0, snap, u64(0))
+                        let x = ensureF64(mut &lc.g, bIdx, env[a + 1], snap)
+                        acc = lc.g.addNode(bIdx, L2_SQRT_F64, REP_F64, NF_PURE, x, 0, 0, 0, u64(0))
+                        handledNatMath = true
+                    } else if resolvedNat == js_vm.NAT_MATH_ABS && b >= 1 {
+                        let _ck = lc.g.addNode(bIdx, L2_CHECK_NAT_FN, REP_NONE, NF_DEOPT, calBox, i32(resolvedNat), 0, snap, u64(0))
+                        let argN = env[a + 1]
+                        if !lc.floatSite[pc] && lc.g.nodes[int(argN)].rep != REP_F64 {
+                            let xi = ensureI32(mut &lc.g, bIdx, argN, snap)
+                            acc = lc.g.addNode(bIdx, L2_ABS_I32, REP_I32, NF_DEOPT, xi, 0, 0, snap, u64(0))
+                        } else {
+                            let x = ensureF64(mut &lc.g, bIdx, argN, snap)
+                            acc = lc.g.addNode(bIdx, L2_ABS_F64, REP_F64, NF_PURE, x, 0, 0, 0, u64(0))
+                        }
+                        handledNatMath = true
+                    } else if (resolvedNat == js_vm.NAT_MATH_FLOOR || resolvedNat == js_vm.NAT_MATH_CEIL || resolvedNat == js_vm.NAT_MATH_TRUNC) && b >= 1 {
+                        let _ck = lc.g.addNode(bIdx, L2_CHECK_NAT_FN, REP_NONE, NF_DEOPT, calBox, i32(resolvedNat), 0, snap, u64(0))
+                        let x = ensureF64(mut &lc.g, bIdx, env[a + 1], snap)
+                        let mop = if resolvedNat == js_vm.NAT_MATH_FLOOR { L2_FLOOR_F64 } else if resolvedNat == js_vm.NAT_MATH_CEIL { L2_CEIL_F64 } else { L2_TRUNC_F64 }
+                        let fv = lc.g.addNode(bIdx, mop, REP_F64, NF_PURE, x, 0, 0, 0, u64(0))
+                        if !lc.floatSite[pc] { acc = lc.g.addNode(bIdx, L2_F64_TO_I32, REP_I32, NF_DEOPT, fv, i32(1), 0, snap, u64(0)) }
+                        else { acc = fv }
+                        handledNatMath = true
+                    } else if (resolvedNat == js_vm.NAT_MATH_SIN || resolvedNat == js_vm.NAT_MATH_COS || resolvedNat == js_vm.NAT_MATH_LOG || resolvedNat == js_vm.NAT_MATH_ROUND) && b >= 1 {
+                        let _ck = lc.g.addNode(bIdx, L2_CHECK_NAT_FN, REP_NONE, NF_DEOPT, calBox, i32(resolvedNat), 0, snap, u64(0))
+                        let x = ensureF64(mut &lc.g, bIdx, env[a + 1], snap)
+                        let mk = if resolvedNat == js_vm.NAT_MATH_SIN { 0 } else if resolvedNat == js_vm.NAT_MATH_COS { 1 } else if resolvedNat == js_vm.NAT_MATH_LOG { 3 } else { 4 }
+                        let fv = lc.g.addNode(bIdx, L2_MATH_CALL_F64, REP_F64, NF_PURE, x, i32(-1), i32(mk), 0, u64(0))
+                        if resolvedNat == js_vm.NAT_MATH_ROUND && !lc.floatSite[pc] { acc = lc.g.addNode(bIdx, L2_F64_TO_I32, REP_I32, NF_DEOPT, fv, i32(1), 0, snap, u64(0)) }
+                        else { acc = fv }
+                        handledNatMath = true
+                    } else if resolvedNat == js_vm.NAT_MATH_POW && b >= 2 {
+                        let _ck = lc.g.addNode(bIdx, L2_CHECK_NAT_FN, REP_NONE, NF_DEOPT, calBox, i32(resolvedNat), 0, snap, u64(0))
+                        let x = ensureF64(mut &lc.g, bIdx, env[a + 1], snap)
+                        let y = ensureF64(mut &lc.g, bIdx, env[a + 2], snap)
+                        acc = lc.g.addNode(bIdx, L2_MATH_CALL_F64, REP_F64, NF_PURE, x, y, i32(2), 0, u64(0))
+                        handledNatMath = true
+                    } else if (resolvedNat == js_vm.NAT_MATH_MIN || resolvedNat == js_vm.NAT_MATH_MAX) && b == 2 {
+                        let _ck = lc.g.addNode(bIdx, L2_CHECK_NAT_FN, REP_NONE, NF_DEOPT, calBox, i32(resolvedNat), 0, snap, u64(0))
+                        let isMax = if resolvedNat == js_vm.NAT_MATH_MAX { i32(1) } else { i32(0) }
+                        let lhs = env[a + 1]; let rhs = env[a + 2]
+                        let useFlt = lc.floatSite[pc] || lc.g.nodes[int(lhs)].rep == REP_F64 || lc.g.nodes[int(rhs)].rep == REP_F64
+                        if useFlt {
+                            let lf = ensureF64(mut &lc.g, bIdx, lhs, snap); let rf = ensureF64(mut &lc.g, bIdx, rhs, snap)
+                            acc = lc.g.addNode(bIdx, L2_MINMAX_F64, REP_F64, NF_PURE, lf, rf, isMax, 0, u64(0))
+                        } else {
+                            let li = ensureI32(mut &lc.g, bIdx, lhs, snap); let ri = ensureI32(mut &lc.g, bIdx, rhs, snap)
+                            acc = lc.g.addNode(bIdx, L2_MINMAX_I32, REP_I32, NF_PURE, li, ri, isMax, 0, u64(0))
+                        }
+                        handledNatMath = true
+                    }
+                }
+                if !handledNatMath {
+                    let argStart = i32(len(lc.g.callArgs))
+                    append(mut &lc.g.callArgs, ensureBoxed(mut &lc.g, bIdx, calNode))
+                    for k in 0..(b + 1) {
+                        append(mut &lc.g.callArgs, ensureBoxed(mut &lc.g, bIdx, env[a + k]))
+                    }
+                    acc = lc.g.addNode(bIdx, L2_CALL_CLOSURE, REP_VAL, NF_DEOPT | NF_SAFEPOINT | NF_SIDE_EFF, argStart, i32(b), 0, snap, u64(0))
+                }
             } else if op == js_bc.OP_CALL_DIRECT {
                 let targetFn = bx
                 if targetFn < 0 || targetFn >= len(vm.functions) { lc.ok = false; lc.bailReason = "bad-direct-fn"; return lc }
@@ -4314,10 +4536,10 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
                         // Eliminates call + GC safepoint overhead across polymorphic OOP hierarchies!
                         let curDepth = lc.g.blocks[bIdx].loopDepth
                         let contBlk = len(lc.g.blocks)
-                        append(mut &lc.g.blocks, L2Block{id: contBlk, bcStart: 0, bcEnd: 0, preds: [], succ0: -1, succ1: -1, loopDepth: curDepth, isLoopHeader: false, loopEndBlk: -1, hdrEntrySnap: i32(-1), phis: [], nodes: []})
+                        append(mut &lc.g.blocks, L2Block{id: contBlk, bcStart: 0, bcEnd: 0, preds: [], succ0: -1, succ1: -1, extraSuccs: [], loopDepth: curDepth, isLoopHeader: false, loopEndBlk: -1, hdrEntrySnap: i32(-1), phis: [], nodes: []})
                         append(mut &lc.blkEnvOut, array(fSz, lc.constUndef)); append(mut &lc.blkAccOut, lc.constUndef); append(mut &lc.blkVisited, false)
                         let deoptBlk = len(lc.g.blocks)
-                        append(mut &lc.g.blocks, L2Block{id: deoptBlk, bcStart: 0, bcEnd: 0, preds: [], succ0: -1, succ1: -1, loopDepth: curDepth, isLoopHeader: false, loopEndBlk: -1, hdrEntrySnap: i32(-1), phis: [], nodes: []})
+                        append(mut &lc.g.blocks, L2Block{id: deoptBlk, bcStart: 0, bcEnd: 0, preds: [], succ0: -1, succ1: -1, extraSuccs: [], loopDepth: curDepth, isLoopHeader: false, loopEndBlk: -1, hdrEntrySnap: i32(-1), phis: [], nodes: []})
                         append(mut &lc.blkEnvOut, array(fSz, lc.constUndef)); append(mut &lc.blkAccOut, lc.constUndef); append(mut &lc.blkVisited, true)
                         let _dm = lc.g.addNode(deoptBlk, L2_DEOPT_UNCOND, REP_NONE, NF_DEOPT | NF_SIDE_EFF, 0, 0, 0, snap, u64(0))
                         var curChk = bIdx
@@ -4327,12 +4549,12 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
                             let tfn = uFns[ui]
                             let tf = &vm.functions[tfn]
                             let armBlk = len(lc.g.blocks)
-                            append(mut &lc.g.blocks, L2Block{id: armBlk, bcStart: 0, bcEnd: 0, preds: [curChk], succ0: contBlk, succ1: -1, loopDepth: curDepth, isLoopHeader: false, loopEndBlk: -1, hdrEntrySnap: i32(-1), phis: [], nodes: []})
+                            append(mut &lc.g.blocks, L2Block{id: armBlk, bcStart: 0, bcEnd: 0, preds: [curChk], succ0: contBlk, succ1: -1, extraSuccs: [], loopDepth: curDepth, isLoopHeader: false, loopEndBlk: -1, hdrEntrySnap: i32(-1), phis: [], nodes: []})
                             append(mut &lc.blkEnvOut, array(fSz, lc.constUndef)); append(mut &lc.blkAccOut, lc.constUndef); append(mut &lc.blkVisited, true)
                             var nextChk = deoptBlk
                             if ui + 1 < len(uFns) {
                                 nextChk = len(lc.g.blocks)
-                                append(mut &lc.g.blocks, L2Block{id: nextChk, bcStart: 0, bcEnd: 0, preds: [curChk], succ0: -1, succ1: -1, loopDepth: curDepth, isLoopHeader: false, loopEndBlk: -1, hdrEntrySnap: i32(-1), phis: [], nodes: []})
+                                append(mut &lc.g.blocks, L2Block{id: nextChk, bcStart: 0, bcEnd: 0, preds: [curChk], succ0: -1, succ1: -1, extraSuccs: [], loopDepth: curDepth, isLoopHeader: false, loopEndBlk: -1, hdrEntrySnap: i32(-1), phis: [], nodes: []})
                                 append(mut &lc.blkEnvOut, array(fSz, lc.constUndef)); append(mut &lc.blkAccOut, lc.constUndef); append(mut &lc.blkVisited, true)
                             } else {
                                 append(mut &lc.g.blocks[deoptBlk].preds, curChk)
@@ -4591,6 +4813,18 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
                 let pack = i32((CMP_LT << 24) | (takenBlk << 12) | fallBlk)
                 let _t = lc.g.addNode(bIdx, L2_BRANCH_CMP_I32, REP_NONE, NF_SIDE_EFF, nv, yi, pack, 0, u64(0))
                 terminated = true
+            } else if op == js_bc.OP_SWITCH_TABLE {
+                let tbl = &f.switchTables[bx]
+                let defBlk = lc.pcToBlk[int(tbl.defaultPc)]
+                var tgtBlks: []int = withCapacity(len(tbl.targets))
+                for k in 0..len(tbl.targets) {
+                    append(mut &tgtBlks, lc.pcToBlk[int(tbl.targets[k])])
+                }
+                let swIdx = i32(len(lc.g.switches))
+                append(mut &lc.g.switches, L2SwitchEntry{minVal: int(tbl.minVal), defaultBlk: defBlk, targets: tgtBlks})
+                let swVal = if lc.g.nodes[int(env[a])].rep == REP_I32 { env[a] } else { ensureBoxed(mut &lc.g, bIdx, env[a]) }
+                let _t = lc.g.addNode(bIdx, L2_SWITCH, REP_NONE, NF_SIDE_EFF, swVal, swIdx, 0, 0, u64(0))
+                terminated = true
             } else if op == js_bc.OP_INTRINSIC {
                 let snap = captureSnap(mut &lc, pc, &env, acc)
                 if b == js_bc.INTR_GET_ITER {
@@ -4628,6 +4862,7 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
         if bIdx != origBlk {
             lc.g.blocks[bIdx].succ0 = origSucc0
             lc.g.blocks[bIdx].succ1 = origSucc1
+            lc.g.blocks[bIdx].extraSuccs = origExtraSuccs.clone()
             if origSucc0 >= 0 {
                 for pi in 0..len(lc.g.blocks[origSucc0].preds) {
                     if lc.g.blocks[origSucc0].preds[pi] == origBlk { lc.g.blocks[origSucc0].preds[pi] = bIdx }
@@ -4636,6 +4871,14 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
             if origSucc1 >= 0 && origSucc1 != origSucc0 {
                 for pi in 0..len(lc.g.blocks[origSucc1].preds) {
                     if lc.g.blocks[origSucc1].preds[pi] == origBlk { lc.g.blocks[origSucc1].preds[pi] = bIdx }
+                }
+            }
+            for ei in 0..len(origExtraSuccs) {
+                let sx = origExtraSuccs[ei]
+                if sx >= 0 {
+                    for pi in 0..len(lc.g.blocks[sx].preds) {
+                        if lc.g.blocks[sx].preds[pi] == origBlk { lc.g.blocks[sx].preds[pi] = bIdx }
+                    }
                 }
             }
         }
@@ -5828,7 +6071,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                         let arg = int(g.phiArgs[st + k])
                         if arg < 0 { okPush = false; break }
                         if g.nodes[arg].rep == REP_I32 || g.nodes[arg].op == L2_BOX_I32 { continue }
-                        if g.blocks[pr].succ1 >= 0 || g.nodes[arg].rep != REP_VAL || g.nodes[arg].op != L2_LD_ELEM || g.nodes[arg].aux < i32(0) {
+                        if g.blocks[pr].succ1 >= 0 || len(g.blocks[pr].extraSuccs) > 0 || g.nodes[arg].rep != REP_VAL || g.nodes[arg].op != L2_LD_ELEM || g.nodes[arg].aux < i32(0) {
                             okPush = false; break
                         }
                     }
@@ -6064,7 +6307,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
         }
         if outPreds != 1 || preHdr < 0 { hdr -= 1; continue }
         // Only hoist if preheader flows unconditionally (or single-succ) into hdr!
-        if g.blocks[preHdr].succ0 != hdr || g.blocks[preHdr].succ1 >= 0 { hdr -= 1; continue }
+        if g.blocks[preHdr].succ0 != hdr || g.blocks[preHdr].succ1 >= 0 || len(g.blocks[preHdr].extraSuccs) > 0 { hdr -= 1; continue }
 
         // Summarize loop side effects
         var loopSafepoint = false
@@ -6197,7 +6440,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                     canHoist = !defInLoop[int(nd.a)]
                 } else if op == L2_CHECK_OBJ {
                     canHoist = !loopSafepoint && !defInLoop[int(nd.a)]
-                } else if op == L2_CHECK_SHAPE || op == L2_CHECK_SHAPE_POLY || op == L2_CHECK_CLOSURE_FN || op == L2_CHECK_CTOR || op == L2_CHECK_CAP7 {
+                } else if op == L2_CHECK_SHAPE || op == L2_CHECK_SHAPE_POLY || op == L2_CHECK_CLOSURE_FN || op == L2_CHECK_NAT_FN || op == L2_CHECK_CTOR || op == L2_CHECK_CAP7 {
                     canHoist = !loopMutShape && !loopSafepoint && !defInLoop[int(nd.a)]
                 } else if op == L2_CHECK_SLOT_CONTRACT {
                     if !loopSafepoint {
@@ -7601,7 +7844,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                 let pr = g.blocks[sHdr].preds[pi]
                 if pr < sHdr || pr > endB { preHdr = pr; outPreds += 1 }
             }
-            if outPreds != 1 || preHdr < 0 || g.blocks[preHdr].succ0 != sHdr || g.blocks[preHdr].succ1 >= 0 { continue }
+            if outPreds != 1 || preHdr < 0 || g.blocks[preHdr].succ0 != sHdr || g.blocks[preHdr].succ1 >= 0 || len(g.blocks[preHdr].extraSuccs) > 0 { continue }
             var loopSp = false
             for b in sHdr..(endB + 1) {
                 for ni in 0..len(g.blocks[b].nodes) {
@@ -7913,7 +8156,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                 let pr = g.blocks[chHdr].preds[pi]
                 if pr < chHdr || pr > endB { preHdr = pr; outCnt += 1 }
             }
-            if outCnt != 1 || preHdr < 0 || g.blocks[preHdr].succ0 != chHdr || g.blocks[preHdr].succ1 >= 0 { chHdr -= 1; continue }
+            if outCnt != 1 || preHdr < 0 || g.blocks[preHdr].succ0 != chHdr || g.blocks[preHdr].succ1 >= 0 || len(g.blocks[preHdr].extraSuccs) > 0 { chHdr -= 1; continue }
             var badLoop = false
             var widenF64 = u32(0); var widenI32 = u32(0)
             for b in chHdr..(endB + 1) {
@@ -8789,8 +9032,9 @@ fn runBackwardScanRegalloc(g: mut &L2Graph): bool {
             // First: PHI uses coming from this block to its successors!
             let s0 = g.blocks[b].succ0
             let s1 = g.blocks[b].succ1
-            for si in 0..2 {
-                let succ = if si == 0 { s0 } else { s1 }
+            let nSuccs = 2 + len(g.blocks[b].extraSuccs)
+            for si in 0..nSuccs {
+                let succ = if si == 0 { s0 } else if si == 1 { s1 } else { g.blocks[b].extraSuccs[si - 2] }
                 if succ < 0 || (si == 1 && succ == s0) { continue }
                 // Find predicate index of `b` in `succ.preds`
                 var predIdx = -1
@@ -9248,6 +9492,7 @@ type L2EmitCtx = record {
     coldLinks: []L2ColdLink
     hotLinks: []L2HotLink
     directCalls: []L2DirectCall
+    switchPatches: []L2SwitchPatch
     deoptPatches: []int     // hot patch offset
     deoptSnapIds: []int     // corresponding snapId
     softDeoptPatches: []int // hot patch offsets for Nursery-full / array-grow soft deopts (keep L2 intact!)
@@ -10373,6 +10618,19 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
         ec.hb.cmpMem32ImmSib(x64_v3.R14, x64_v3.R11, 1, 0, int(js_cage.SCHEMA_CLOSURE))
         addHotDeopt(ec, ec.hb.jccRel32(x64_v3.CC_NE), snap)
         ec.hb.cmpMem32ImmSib(x64_v3.R14, x64_v3.R11, 1, 4, targetFn)
+        addHotDeopt(ec, ec.hb.jccRel32(x64_v3.CC_NE), snap)
+        return
+    }
+    if op == L2_CHECK_NAT_FN {
+        let src = loadGprOrReg(g, ec, int(nd.a), x64_v3.R10)
+        let natId = int(nd.b)
+        ec.hb.movRR(x64_v3.R11, src); ec.hb.shrImm(x64_v3.R11, 48)
+        ec.hb.cmp32Imm(x64_v3.R11, int(js_val.TAG16_OBJ))
+        addHotDeopt(ec, ec.hb.jccRel32(x64_v3.CC_NE), snap)
+        ec.hb.mov32RR(x64_v3.R11, src)
+        ec.hb.cmpMem32ImmSib(x64_v3.R14, x64_v3.R11, 1, 0, int(js_cage.SCHEMA_NATIVE_FN))
+        addHotDeopt(ec, ec.hb.jccRel32(x64_v3.CC_NE), snap)
+        ec.hb.cmpMem32ImmSib(x64_v3.R14, x64_v3.R11, 1, 4, natId)
         addHotDeopt(ec, ec.hb.jccRel32(x64_v3.CC_NE), snap)
         return
     }
@@ -11764,22 +12022,29 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
         ec.hb.shrImm(x64_v3.R11, 48)
         ec.hb.cmp32Imm(x64_v3.R11, int(js_val.TAG16_HSTR))
         let pNotH = ec.hb.jccRel32(x64_v3.CC_NE)
-        // TAG_HSTR flat ASCII length lookup in hstrFlat
+        // TAG_HSTR O(1) length lookup via hstrInfo (heap/rope) & symInfo (interned)!
         ec.hb.mov32RR(x64_v3.R11, src)
+        ec.hb.test32RR(x64_v3.R11, x64_v3.R11)
+        let pIsSymL = ec.hb.jccRel32(x64_v3.CC_NS)
         ec.hb.and32Imm(x64_v3.R11, 0x7FFFFFFF)
-        ec.hb.cmp32Imm(x64_v3.R11, js_cage.HSTR_FLAT_HALF)
+        ec.hb.cmp32Imm(x64_v3.R11, js_cage.HSTR_INFO_SLOTS)
         addHotDeopt(ec, ec.hb.jccRel32(x64_v3.CC_AE), snap)
-        ec.hb.mov32RR(x64_v3.R10, src)
-        ec.hb.shr32Imm(x64_v3.R10, 10)
-        ec.hb.and32Imm(x64_v3.R10, js_cage.HSTR_FLAT_HALF)
-        ec.hb.or32RR(x64_v3.R11, x64_v3.R10)
-        ec.hb.shl32Imm(x64_v3.R11, 4)
-        ec.hb.movImm64(x64_v3.R10, js_val.intBitsToU64(ctx.hstrFlatAddr))
-        ec.hb.movLoad64Sib(x64_v3.R10, x64_v3.R10, x64_v3.R11, 1, 0)
-        ec.hb.cmpImm(x64_v3.R10, 0)
+        ec.hb.movImm64(x64_v3.R10, js_val.intBitsToU64(ctx.hstrInfoAddr))
+        ec.hb.movLoad32Sib(x64_v3.R11, x64_v3.R10, x64_v3.R11, 4, 0)
+        let pGotInfoL = ec.hb.jmpRel32()
+        ec.hb.patchRel32(pIsSymL, ec.hb.pos())
+        ec.hb.cmp32Imm(x64_v3.R11, js_cage.SYM_INFO_SLOTS)
+        addHotDeopt(ec, ec.hb.jccRel32(x64_v3.CC_AE), snap)
+        ec.hb.movImm64(x64_v3.R10, js_val.intBitsToU64(ctx.symInfoAddr))
+        ec.hb.movLoad32Sib(x64_v3.R11, x64_v3.R10, x64_v3.R11, 4, 0)
+        ec.hb.patchRel32(pGotInfoL, ec.hb.pos())
+        ec.hb.mov32RR(x64_v3.R10, x64_v3.R11)
+        ec.hb.and32Imm(x64_v3.R10, 0x40000000) // HSTR_UTF8 or huge -> deopt
+        addHotDeopt(ec, ec.hb.jccRel32(x64_v3.CC_NE), snap)
+        ec.hb.and32Imm(x64_v3.R11, 0x3FFFFFFF)
+        ec.hb.test32RR(x64_v3.R11, x64_v3.R11)
         addHotDeopt(ec, ec.hb.jccRel32(x64_v3.CC_E), snap)
-        ec.hb.movImm64(x64_v3.R10, js_val.intBitsToU64(ctx.hstrFlatAddr))
-        ec.hb.movLoad32Sib(dst, x64_v3.R10, x64_v3.R11, 1, 8)
+        ec.hb.mov32RR(dst, x64_v3.R11)
         let pDoneH = ec.hb.jmpRel32()
 
         ec.hb.patchRel32(pNotH, ec.hb.pos())
@@ -14420,6 +14685,15 @@ type EdgeTramp = value record {
     toBlk: int
 }
 
+type SwEmitInfo = record {
+    imm64PatchAt: int
+    coldTableOff: int
+    fromBlk: int
+    defBlk: int
+    defHotPos: int
+    targets: []int
+}
+
 fn emitJccForF64(b: mut &x64_v3.Buf, xl: int, xr: int, ck: int): int {
     // Returns patch offset for jump when `(xl ck xr)` is TRUE!
     if ck == CMP_LT {
@@ -14510,7 +14784,7 @@ pub fn compileL2(vm: &js_vm.Vm, ctx: &L2JitCtx, fnId: int): L2CompileResult {
         gcSpillBase: g.gcSpillBase, callWinBase: g.callWinBase,
         hb: x64_v3.newBuf(len(g.nodes) * 16 + 128),
         cb: x64_v3.newBuf(len(g.snaps) * 48 + 128),
-        coldLinks: withCapacity(32), hotLinks: withCapacity(16), directCalls: [],
+        coldLinks: withCapacity(32), hotLinks: withCapacity(16), directCalls: [], switchPatches: [],
         deoptPatches: withCapacity(32), deoptSnapIds: withCapacity(32),
         softDeoptPatches: [], softDeoptSnapIds: [],
         coldDeoptPatches: [], coldDeoptSnapIds: [],
@@ -14557,6 +14831,7 @@ pub fn compileL2(vm: &js_vm.Vm, ctx: &L2JitCtx, fnId: int): L2CompileResult {
     var blkPos = array(nb, 0)
     var blkPatches: []BlkPatch = withCapacity(nb * 2)
     var edgeTramps: []EdgeTramp = []
+    var swEmits: []SwEmitInfo = []
 
     for b in 0..nb {
         if g.blocks[b].isLoopHeader { ec.hb.align(16, 0x90) }
@@ -14779,6 +15054,69 @@ pub fn compileL2(vm: &js_vm.Vm, ctx: &L2JitCtx, fnId: int): L2CompileResult {
                 else { append(mut &blkPatches, BlkPatch{at: pT, targetBlk: tBlk}) }
                 emitEdgePhiMoves(g, mut &ec, b, fBlk)
                 if fBlk != b + 1 { append(mut &blkPatches, BlkPatch{at: ec.hb.jmpRel32(), targetBlk: fBlk}) }
+            } else if op == L2_SWITCH {
+                let sw = &g.switches[int(nd.b)]
+                let span = len(sw.targets)
+                let minVal = sw.minVal
+                let defBlk = sw.defaultBlk
+                let valId = int(nd.a)
+                let vr = loadGprOrReg(g, mut &ec, valId, x64_v3.R10)
+                var pNotInt = -1
+                if g.nodes[valId].rep == REP_I32 {
+                    ec.hb.mov32RR(x64_v3.R10, vr)
+                } else {
+                    if vr != x64_v3.R10 { ec.hb.movRR(x64_v3.R10, vr) }
+                    ec.hb.movRR(x64_v3.R11, x64_v3.R10)
+                    ec.hb.xorRR(x64_v3.R11, x64_v3.R15)
+                    ec.hb.shrImm(x64_v3.R11, 48)
+                    pNotInt = ec.hb.jccRel32(x64_v3.CC_NE)
+                }
+                let haveIntPos = ec.hb.pos()
+                if minVal != 0 {
+                    ec.hb.sub32Imm(x64_v3.R10, minVal)
+                } else if pNotInt >= 0 {
+                    ec.hb.mov32RR(x64_v3.R10, x64_v3.R10)
+                }
+                ec.hb.cmp32Imm(x64_v3.R10, span)
+                let pDef = ec.hb.jccRel32(x64_v3.CC_AE)
+                let imm64At = ec.hb.pos() + 2
+                ec.hb.movImm64(x64_v3.R11, u64(0))
+                ec.hb.movLoad64Sib(x64_v3.R11, x64_v3.R11, x64_v3.R10, 8, 0)
+                ec.hb.jmpReg(x64_v3.R11)
+                let defHotPos = ec.hb.pos()
+                ec.hb.patchRel32(pDef, defHotPos)
+                emitEdgePhiMoves(g, mut &ec, b, defBlk)
+                if defBlk != b + 1 {
+                    append(mut &blkPatches, BlkPatch{at: ec.hb.jmpRel32(), targetBlk: defBlk})
+                }
+                if pNotInt >= 0 {
+                    let coldSw = ec.cb.pos()
+                    append(mut &ec.coldLinks, L2ColdLink{hotPatchAt: pNotInt, coldTarget: coldSw})
+                    ec.cb.movRR(x64_v3.R11, x64_v3.R10)
+                    ec.cb.shrImm(x64_v3.R11, 48)
+                    ec.cb.and32Imm(x64_v3.R11, 0x7FFF)
+                    ec.cb.cmp32Imm(x64_v3.R11, int(js_val.TAG16_NAN))
+                    let pDef1 = ec.cb.jccRel32(x64_v3.CC_AE)
+                    ec.cb.movqXmmR64(0, x64_v3.R10)
+                    ec.cb.cvttsd2siR32Xmm(x64_v3.R10, 0)
+                    ec.cb.cvtsi2sdXmmR32(1, x64_v3.R10)
+                    ec.cb.ucomisd(0, 1)
+                    let pDef2 = ec.cb.jccRel32(x64_v3.CC_P)
+                    let pDef3 = ec.cb.jccRel32(x64_v3.CC_NE)
+                    append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: haveIntPos})
+                    let defAt = ec.cb.pos()
+                    ec.cb.patchRel32(pDef1, defAt)
+                    ec.cb.patchRel32(pDef2, defAt)
+                    ec.cb.patchRel32(pDef3, defAt)
+                    append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: defHotPos})
+                }
+                ec.cb.align(8, byte(0xCC))
+                let coldTableOff = ec.cb.pos()
+                for _k in 0..span { ec.cb.u64(u64(0)) }
+                append(mut &swEmits, SwEmitInfo{
+                    imm64PatchAt: imm64At, coldTableOff: coldTableOff,
+                    fromBlk: b, defBlk: defBlk, defHotPos: defHotPos, targets: sw.targets.clone()
+                })
             }
         }
     }
@@ -14789,6 +15127,40 @@ pub fn compileL2(vm: &js_vm.Vm, ctx: &L2JitCtx, fnId: int): L2CompileResult {
         ec.hb.patchRel32(tr.jccPatchAt, ec.hb.pos())
         emitEdgePhiMoves(g, mut &ec, tr.fromBlk, tr.toBlk)
         append(mut &blkPatches, BlkPatch{at: ec.hb.jmpRel32(), targetBlk: tr.toBlk})
+    }
+
+    // 3b. Resolve L2_SWITCH jump-table targets (emitting deduplicated PHI trampolines where needed!)
+    for si in 0..len(swEmits) {
+        let se = &swEmits[si]
+        var trampBlks: []int = []
+        var trampOffs: []int = []
+        var hotTgts: []int = withCapacity(len(se.targets))
+        for k in 0..len(se.targets) {
+            let tgt = se.targets[k]
+            if tgt == se.defBlk {
+                append(mut &hotTgts, se.defHotPos)
+            } else if !edgeHasPhiMoves(g, se.fromBlk, tgt) {
+                append(mut &hotTgts, blkPos[tgt])
+            } else {
+                var foundOff = -1
+                for ti in 0..len(trampBlks) {
+                    if trampBlks[ti] == tgt { foundOff = trampOffs[ti]; break }
+                }
+                if foundOff < 0 {
+                    foundOff = ec.hb.pos()
+                    emitEdgePhiMoves(g, mut &ec, se.fromBlk, tgt)
+                    append(mut &blkPatches, BlkPatch{at: ec.hb.jmpRel32(), targetBlk: tgt})
+                    append(mut &trampBlks, tgt)
+                    append(mut &trampOffs, foundOff)
+                }
+                append(mut &hotTgts, foundOff)
+            }
+        }
+        append(mut &ec.switchPatches, L2SwitchPatch{
+            imm64PatchAt: se.imm64PatchAt,
+            coldTableOff: se.coldTableOff,
+            hotTargets: hotTgts
+        })
     }
 
     // Patch all internal hot block jumps
@@ -14808,6 +15180,7 @@ pub fn compileL2(vm: &js_vm.Vm, ctx: &L2JitCtx, fnId: int): L2CompileResult {
         ok: true, reason: "",
         hb: replace(mut &ec.hb, x64_v3.newBuf(0)), cb: replace(mut &ec.cb, x64_v3.newBuf(0)),
         coldLinks: replace(mut &ec.coldLinks, []), hotLinks: replace(mut &ec.hotLinks, []), directCalls: replace(mut &ec.directCalls, []),
+        switchPatches: replace(mut &ec.switchPatches, []),
         extraGcSlots: g.numGcSpills,
         nodeCount: len(g.nodes),
         regsUsed: regsUsed,
