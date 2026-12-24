@@ -79,6 +79,7 @@ pub type L2JitCtx = record {
     pub fnTableSlots: int
     pub liveFrameBase: int
     pub trace: bool
+    pub dumpIr: bool
 }
 
 pub type L2CompileResult = record {
@@ -230,6 +231,7 @@ const L2_CHECK_CLOSURE_FN: byte    = 115 // a = valNode (REP_VAL), b = targetFnI
 const L2_CMP_SHAPE_POLY: byte      = 116 // a = ptrNode (REP_PTR), b = polyIdx (1..8 shapes) -> REP_BOOL (pure!)
 const L2_COPY_F64: byte            = 117 // a = srcF64 -> REP_F64 (call-free inner-loop live-range split!)
 const L2_COPY_I32: byte            = 118 // a = srcI32 -> REP_I32 (call-free inner-loop live-range split!)
+const L2_ROR_I32: byte             = 119 // a = srcI32, b = rotRightImm (1..31) -> REP_I32 (pure x86 ror!)
 
 const L2_JMP: byte            = 70 // a = targetBlk
 const L2_BRANCH: byte         = 71 // a = condBool, b = trueBlk, c = falseBlk
@@ -366,7 +368,7 @@ fn isPureOp(op: byte): bool {
            op == L2_NEG_F64 || op == L2_SQRT_F64 || op == L2_ABS_F64 ||
            op == L2_FLOOR_F64 || op == L2_CEIL_F64 || op == L2_TRUNC_F64 ||
            op == L2_CMP_I32 || op == L2_CMP_F64 || op == L2_NOT_BOOL ||
-           op == L2_COPY_F64 || op == L2_COPY_I32
+           op == L2_COPY_F64 || op == L2_COPY_I32 || op == L2_ROR_I32
 }
 
 fn (g: mut &L2Graph) addNode(blkId: int, op: byte, rep: byte, flags: u16, a: i32, b: i32, c: i32, aux: i32, imm64: u64): i32 {
@@ -937,10 +939,101 @@ fn ensureBool(g: mut &L2Graph, blkId: int, v: i32): i32 {
 // Upgrade REP_VAL loop-header PHIs to unboxed REP_I32 / REP_F64 ONLY when 100% of incoming edges
 // agree on that unboxed type AND all uses of the PHI accept that unboxed rep (folding CHECK_I32/CHECK_F64)!
 // Never downgrades an already-unboxed PHI to REP_VAL, guaranteeing 100% rep soundness across GPR/XMM!
+// Insert empty synthetic preheader blocks on `preHdr -> hdr` edges whenever a loop header's unique
+// outside predecessor ends in a conditional branch (`succ1 >= 0`, i.e. every guarded `for`-loop!).
+// Preserves exact RPO order by inserting right at `hdr` and shifting block indices >= `hdr` by +1.
+fn ensureLoopPreheaders(g: mut &L2Graph) {
+    var hdr = len(g.blocks) - 1
+    while hdr >= 1 {
+        if !g.blocks[hdr].isLoopHeader || g.blocks[hdr].loopEndBlk < hdr { hdr -= 1; continue }
+        let endB = g.blocks[hdr].loopEndBlk
+        var preHdr = -1; var outPreds = 0
+        for pi in 0..len(g.blocks[hdr].preds) {
+            let pr = g.blocks[hdr].preds[pi]
+            if pr < hdr || pr > endB { preHdr = pr; outPreds += 1 }
+        }
+        if outPreds != 1 || preHdr < 0 || preHdr >= hdr || g.blocks[preHdr].succ1 < 0 {
+            hdr -= 1; continue
+        }
+        let nb = len(g.blocks)
+        // Shift all block references >= hdr by +1 across existing blocks, PHIs, and terminators!
+        for b in 0..nb {
+            if b >= hdr { g.blocks[b].id = b + 1 }
+            if g.blocks[b].succ0 >= hdr { g.blocks[b].succ0 += 1 }
+            if g.blocks[b].succ1 >= hdr { g.blocks[b].succ1 += 1 }
+            if g.blocks[b].loopEndBlk >= hdr { g.blocks[b].loopEndBlk += 1 }
+            for pi in 0..len(g.blocks[b].preds) {
+                if g.blocks[b].preds[pi] >= hdr { g.blocks[b].preds[pi] += 1 }
+            }
+            for pi in 0..len(g.blocks[b].phis) {
+                let pid = g.blocks[b].phis[pi]
+                if int(g.nodes[pid].c) >= hdr { g.nodes[pid].c += i32(1) }
+            }
+            let nNodes = len(g.blocks[b].nodes)
+            if nNodes > 0 {
+                let tid = g.blocks[b].nodes[nNodes - 1]
+                let top = g.nodes[tid].op
+                if top == L2_JMP {
+                    if int(g.nodes[tid].a) >= hdr { g.nodes[tid].a += i32(1) }
+                } else if top == L2_BRANCH {
+                    if int(g.nodes[tid].b) >= hdr { g.nodes[tid].b += i32(1) }
+                    if int(g.nodes[tid].c) >= hdr { g.nodes[tid].c += i32(1) }
+                } else if top == L2_BRANCH_CMP_I32 || top == L2_BRANCH_CMP_F64 {
+                    let pk = int(g.nodes[tid].c)
+                    let ck = (pk >> 24) & 0xFF
+                    var tb = (pk >> 12) & 0xFFF
+                    var fb = pk & 0xFFF
+                    if tb >= hdr { tb += 1 }
+                    if fb >= hdr { fb += 1 }
+                    g.nodes[tid].c = i32((ck << 24) | (tb << 12) | fb)
+                }
+            }
+        }
+        // Redirect `preHdr`'s edge targeting `hdr + 1` to the new preheader `hdr`!
+        let newHdr = hdr + 1
+        if g.blocks[preHdr].succ0 == newHdr { g.blocks[preHdr].succ0 = hdr }
+        if g.blocks[preHdr].succ1 == newHdr { g.blocks[preHdr].succ1 = hdr }
+        let pLen = len(g.blocks[preHdr].nodes)
+        if pLen > 0 {
+            let tid = g.blocks[preHdr].nodes[pLen - 1]
+            let top = g.nodes[tid].op
+            if top == L2_BRANCH {
+                if int(g.nodes[tid].b) == newHdr { g.nodes[tid].b = i32(hdr) }
+                if int(g.nodes[tid].c) == newHdr { g.nodes[tid].c = i32(hdr) }
+            } else if top == L2_BRANCH_CMP_I32 || top == L2_BRANCH_CMP_F64 {
+                let pk = int(g.nodes[tid].c)
+                let ck = (pk >> 24) & 0xFF
+                var tb = (pk >> 12) & 0xFFF
+                var fb = pk & 0xFFF
+                if tb == newHdr { tb = hdr }
+                if fb == newHdr { fb = hdr }
+                g.nodes[tid].c = i32((ck << 24) | (tb << 12) | fb)
+            }
+        }
+        for pi in 0..len(g.blocks[hdr].preds) {
+            if g.blocks[hdr].preds[pi] == preHdr { g.blocks[hdr].preds[pi] = hdr }
+        }
+        let jmpId = g.addNode(-1, L2_JMP, REP_NONE, NF_SIDE_EFF, i32(newHdr), 0, 0, 0, u64(0))
+        let synBlk = L2Block{
+            id: hdr, bcStart: g.blocks[hdr].bcStart, bcEnd: g.blocks[hdr].bcStart,
+            preds: [preHdr], succ0: newHdr, succ1: -1,
+            loopDepth: g.blocks[preHdr].loopDepth, isLoopHeader: false, loopEndBlk: -1, hdrEntrySnap: i32(-1),
+            phis: [], nodes: [int(jmpId)]
+        }
+        append(mut &g.blocks, synBlk)
+        var j = nb
+        while j > hdr {
+            swap(mut &g.blocks, j, j - 1)
+            j -= 1
+        }
+        hdr -= 1
+    }
+}
+
 fn reconcilePhis(g: mut &L2Graph, blkEnvOut: &[][]i32, blkAccOut: &[]i32) {
-    let nb = len(g.blocks)
+    let nb0 = len(g.blocks)
     // 1. Populate all PHI incoming SSA IDs from every predecessor
-    for b in 0..nb {
+    for b in 0..nb0 {
         let nPreds = len(g.blocks[b].preds)
         for pi in 0..len(g.blocks[b].phis) {
             let pid = g.blocks[b].phis[pi]
@@ -954,6 +1047,10 @@ fn reconcilePhis(g: mut &L2Graph, blkEnvOut: &[][]i32, blkAccOut: &[]i32) {
             }
         }
     }
+    // Insert empty synthetic preheaders for guarded `for`-loops (`preHdr.succ1 >= 0`) so BOTH
+    // preheader-hoisted PHI unboxing AND LICM/BCE/pure-array specialization work on every loop!
+    ensureLoopPreheaders(g)
+    let nb = len(g.blocks)
     // 2. Determine which REP_VAL PHIs can be safely promoted to REP_I32 or REP_F64!
     //    First: check whether any node has a raw-REP_VAL-only use of a PHI (e.g. CALL arg, CHECK_OBJ, CMP_VAL_EQ, LD_UPVAL).
     //    Wait: `CHECK_I32(phi)`, `CHECK_F64(phi)`, `ST_SLOT`, `ST_GLOBAL`, `ST_UPVAL`, `ST_ELEM`, `ARR_PUSH`, `RET`,
@@ -1006,18 +1103,68 @@ fn reconcilePhis(g: mut &L2Graph, blkEnvOut: &[][]i32, blkAccOut: &[]i32) {
         }
     }
     var usedAsCheckI32 = array(nn, false)
+    var usedAsCheckI32Exact = array(nn, false)
     var usedAsCheckF64 = array(nn, false)
     for i in 0..nn {
         let nd = g.nodes[i]
-        if nd.op == L2_CHECK_I32 && nd.a >= i32(0) { usedAsCheckI32[int(nd.a)] = true }
+        if nd.op == L2_CHECK_I32 && nd.a >= i32(0) {
+            usedAsCheckI32[int(nd.a)] = true
+            if nd.b == i32(0) { usedAsCheckI32Exact[int(nd.a)] = true }
+        }
         if nd.op == L2_CHECK_F64 && nd.a >= i32(0) { usedAsCheckF64[int(nd.a)] = true }
     }
 
-    // Fixed-point upward promotion: REP_VAL -> REP_I32, REP_F64 (including mixed I32+F64!), or REP_BOOL!
-    for _iter in 0..4 {
+    // Precompute preheader-safe snapshots for loop headers (for hoisting entry CHECK_I32 / CHECK_F64 on param/elem-fed PHIs!)
+    var loopPreHdr = array(nb, -1)
+    var loopPrePredK = array(nb, -1)
+    var loopPreSnap = array(nb, i32(-1))
+    for b in 1..nb {
+        if !g.blocks[b].isLoopHeader || g.blocks[b].loopEndBlk < b { continue }
+        let endB = g.blocks[b].loopEndBlk
+        var preHdr = -1; var preK = -1; var outCnt = 0
+        for k in 0..len(g.blocks[b].preds) {
+            let pr = g.blocks[b].preds[k]
+            if pr < b || pr > endB { preHdr = pr; preK = k; outCnt += 1 }
+        }
+        if outCnt != 1 || preHdr < 0 || g.blocks[preHdr].succ0 != b || g.blocks[preHdr].succ1 >= 0 { continue }
+        loopPreHdr[b] = preHdr; loopPrePredK[b] = preK
+        let hIdx = int(g.blocks[b].hdrEntrySnap)
+        if hIdx < 0 || hIdx >= len(g.snaps) { continue }
+        var defInLoop = array(len(g.nodes), false)
+        for lb in b..(endB + 1) {
+            for pi in 0..len(g.blocks[lb].phis) { defInLoop[g.blocks[lb].phis[pi]] = true }
+            for ni in 0..len(g.blocks[lb].nodes) { defInLoop[g.blocks[lb].nodes[ni]] = true }
+        }
+        var pAcc = g.snaps[hIdx].accNode
+        if pAcc >= i32(0) && int(pAcc) < len(g.nodes) && g.nodes[int(pAcc)].op == L2_PHI && int(g.nodes[int(pAcc)].c) == b {
+            pAcc = g.phiArgs[int(g.nodes[int(pAcc)].a) + preK]
+        }
+        var okPre = !(pAcc >= i32(0) && (int(pAcc) >= len(defInLoop) || defInLoop[int(pAcc)]))
+        let nHE = len(g.snaps[hIdx].entries)
+        var pEnts: []L2DeoptEntry = withCapacity(nHE)
+        if okPre {
+            for ei in 0..nHE {
+                var en = g.snaps[hIdx].entries[ei].nodeId
+                if en >= i32(0) && int(en) < len(g.nodes) && g.nodes[int(en)].op == L2_PHI && int(g.nodes[int(en)].c) == b {
+                    en = g.phiArgs[int(g.nodes[int(en)].a) + preK]
+                }
+                if en >= i32(0) && (int(en) >= len(defInLoop) || defInLoop[int(en)]) { okPre = false; break }
+                append(mut &pEnts, L2DeoptEntry{vreg: g.snaps[hIdx].entries[ei].vreg, nodeId: en})
+            }
+        }
+        if okPre {
+            let sid = i32(len(g.snaps))
+            append(mut &g.snaps, L2DeoptSnap{bcPc: g.snaps[hIdx].bcPc, accNode: pAcc, entries: pEnts})
+            loopPreSnap[b] = sid
+        }
+    }
+
+    // Fixed-point upward promotion: REP_VAL -> REP_I32, REP_F64 (including mixed I32+F64 & preheader-checked loop PHIs!), or REP_BOOL!
+    for _iter in 0..10 {
         var changed = false
         for b in 0..nb {
             let nPreds = len(g.blocks[b].preds)
+            let preHdr = loopPreHdr[b]; let preK = loopPrePredK[b]; let preSnap = loopPreSnap[b]
             for pi in 0..len(g.blocks[b].phis) {
                 let pid = g.blocks[b].phis[pi]
                 if g.nodes[pid].rep != REP_VAL || blocksPromo[pid] { continue }
@@ -1039,21 +1186,60 @@ fn reconcilePhis(g: mut &L2Graph, blkEnvOut: &[][]i32, blkAccOut: &[]i32) {
                     else if r == REP_BOOL { hasBool = true }
                     else { ok = false; break }
                 }
-                if !ok { continue }
                 var candRep: byte = REP_NONE
-                if hasBool && !hasI32 && !hasF64 && !usedAsCheckI32[pid] && !usedAsCheckF64[pid] {
-                    candRep = REP_BOOL
-                } else if hasI32 && !hasF64 && !hasBool && !usedAsCheckF64[pid] {
-                    candRep = REP_I32
-                } else if hasF64 && !hasBool {
-                    // Pure F64 OR mixed I32+F64 -> promote to REP_F64 (any CHECK_I32 consumer rewrites to F64_TO_I32!)
-                    candRep = REP_F64
+                var hoistPreCheck = false
+                if ok {
+                    if hasBool && !hasI32 && !hasF64 && !usedAsCheckI32[pid] && !usedAsCheckF64[pid] {
+                        candRep = REP_BOOL
+                    } else if hasI32 && !hasF64 && !hasBool && !usedAsCheckF64[pid] {
+                        candRep = REP_I32
+                    } else if hasF64 && !hasBool {
+                        candRep = REP_F64
+                    }
+                } else if preHdr >= 0 && preK >= 0 && preSnap >= i32(0) && nPreds >= 2 {
+                    // Preheader-Hoisted Loop-PHI Unboxing: entry edge is REP_VAL (e.g. L2_PARAM / f[0] / x[curRow]),
+                    // while ALL backedges are unboxed REP_I32 (am3, sha256) or REP_F64 (NavierStokes lastX)!
+                    var bI32 = false; var bF64 = false; var bOk = true
+                    for k in 0..nPreds {
+                        if k == preK { continue }
+                        let arg = int(g.phiArgs[argStart + k])
+                        if arg < 0 { bOk = false; break }
+                        if arg == pid { continue }
+                        var r = g.nodes[arg].rep
+                        if g.nodes[arg].op == L2_BOX_I32 { r = REP_I32 }
+                        else if g.nodes[arg].op == L2_BOX_F64 { r = REP_F64 }
+                        if r == REP_I32 { bI32 = true }
+                        else if r == REP_F64 { bF64 = true }
+                        else { bOk = false; break }
+                    }
+                    let preArg = int(g.phiArgs[argStart + preK])
+                    if bOk && preArg >= 0 && g.nodes[preArg].rep == REP_VAL {
+                        if bI32 && !bF64 && !usedAsCheckF64[pid] {
+                            candRep = REP_I32; hoistPreCheck = true
+                        } else if bF64 && !usedAsCheckI32[pid] {
+                            candRep = REP_F64; hoistPreCheck = true
+                        }
+                    }
                 }
                 if candRep == REP_NONE { continue }
                 g.nodes[pid].rep = candRep
                 changed = true
+                if hoistPreCheck {
+                    let preArg = g.phiArgs[argStart + preK]
+                    if candRep == REP_I32 {
+                        let truncMode = if usedAsCheckI32Exact[pid] || !usedAsCheckI32[pid] { i32(0) } else { i32(1) }
+                        let ck = g.addNode(-1, L2_CHECK_I32, REP_I32, NF_DEOPT, preArg, truncMode, 0, preSnap, u64(0))
+                        insertBeforeTerm(g, preHdr, int(ck))
+                        g.phiArgs[argStart + preK] = ck
+                    } else {
+                        let ck = g.addNode(-1, L2_CHECK_F64, REP_F64, NF_DEOPT, preArg, 0, 0, preSnap, u64(0))
+                        insertBeforeTerm(g, preHdr, int(ck))
+                        g.phiArgs[argStart + preK] = ck
+                    }
+                }
                 // Unwrap BOX_* or insert I32_TO_F64 on predecessor edges feeding this promoted PHI!
                 for k in 0..nPreds {
+                    if hoistPreCheck && k == preK { continue }
                     let pr = g.blocks[b].preds[k]
                     var arg = int(g.phiArgs[argStart + k])
                     if arg < 0 || arg == pid { continue }
@@ -4759,7 +4945,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                     let sid = u32(nd.imm64 & u64(0xFFFFFFFF))
                     if sid >= js_cage.FIRST_USER_SCHEMA && int(sid) < js_cage.SCHEMA_PROTO_SLOTS {
                         let rep = vm.h.getSchemaSlotRep(sid, int(nd.b))
-                        if (nd.op == L2_LD_SLOT_F64 && rep == js_cage.SREP_F64) || (nd.op == L2_LD_SLOT_I32 && rep == js_cage.SREP_I32) {
+                        if (nd.op == L2_LD_SLOT_F64 && (rep == js_cage.SREP_F64 || rep == js_cage.SREP_I32)) || (nd.op == L2_LD_SLOT_I32 && rep == js_cage.SREP_I32) {
                             anyC = true; break
                         }
                     }
@@ -4775,12 +4961,15 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                     if sid >= js_cage.FIRST_USER_SCHEMA && int(sid) < js_cage.SCHEMA_PROTO_SLOTS {
                         let sl = int(nd.b)
                         let rep = vm.h.getSchemaSlotRep(sid, sl)
-                        if (nd.op == L2_LD_SLOT_F64 && rep == js_cage.SREP_F64) || (nd.op == L2_LD_SLOT_I32 && rep == js_cage.SREP_I32) {
+                        if (nd.op == L2_LD_SLOT_F64 && (rep == js_cage.SREP_F64 || rep == js_cage.SREP_I32)) || (nd.op == L2_LD_SLOT_I32 && rep == js_cage.SREP_I32) {
                             let mask = i32(3 << (sl * 2))
                             let exp = i32(int(rep) << (sl * 2))
                             let ck = g.addNode(-1, L2_CHECK_SLOT_CONTRACT, REP_NONE, NF_DEOPT, i32(js_val.u32BitsToI32(sid)), mask, exp, nd.aux, u64(0))
                             append(mut &newNodes, int(ck))
                             g.nodes[id].flags = g.nodes[id].flags | NF_CONTRACT_PURE
+                            if nd.op == L2_LD_SLOT_F64 && rep == js_cage.SREP_I32 {
+                                g.nodes[id].imm64 = (u64(1) << 32) | u64(sid)
+                            }
                         }
                     }
                 }
@@ -4834,6 +5023,25 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                     append(mut &seenB, blkSeenB[pr][si])
                     append(mut &seenId, blkSeenId[pr][si])
                 }
+                // Branch-proven shape check: if `pr` ended with `BRANCH(CMP_SHAPE_POLY(ptr, [sh]), b, other)` (1-lane),
+                // seed `(L2_CHECK_SHAPE, ptr, sh)` so ALL redundant `L2_CHECK_SHAPE` in the poly-inline arm vanish!
+                let pNodes = &g.blocks[pr].nodes
+                if !spBetween && len(pNodes) > 0 {
+                    let pTerm = g.nodes[pNodes[len(pNodes) - 1]]
+                    if pTerm.op == L2_BRANCH && int(pTerm.b) == b && pTerm.a >= i32(0) {
+                        let cNd = g.nodes[int(pTerm.a)]
+                        if cNd.op == L2_CMP_SHAPE_POLY && int(cNd.b) < len(g.polys) {
+                            let poly = &g.polys[int(cNd.b)]
+                            if poly.nLanes == 1 {
+                                let ptrA = resolveRepl(&repl, cNd.a)
+                                append(mut &seenOp, L2_CHECK_SHAPE)
+                                append(mut &seenA, ptrA)
+                                append(mut &seenB, i32(js_val.u32BitsToI32(poly.shapes[0])))
+                                append(mut &seenId, pTerm.a)
+                            }
+                        }
+                    }
+                }
             }
         }
         for ni in 0..len(g.blocks[b].nodes) {
@@ -4848,30 +5056,49 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                 continue
             }
 
-            // Redundant CHECK_I32 / CHECK_F64 / CHECK_OBJ / CHECK_SHAPE / CHECK_CLOSURE_FN / CHECK_CTOR / CHECK_CAP7 / CHECK_SLOT_CONTRACT / LD_ARR_LEN / LD_SLOT / LD_SLOT_F64 / LD_SLOT_I32 / LD_GLOBAL
+            // Redundant CHECK_* / LD_* / pure i32 ALU CSE (resolving operands on the fly so CHECK_OBJ -> CHECK_SHAPE -> LD_SLOT cascades!)
             if op == L2_CHECK_I32 || op == L2_CHECK_F64 || op == L2_CHECK_OBJ ||
                op == L2_CHECK_SHAPE || op == L2_CHECK_SHAPE_POLY || op == L2_CHECK_CLOSURE_FN || op == L2_CHECK_CTOR || op == L2_CHECK_CAP7 || op == L2_CHECK_SLOT_CONTRACT || op == L2_LD_ARR_LEN || op == L2_LD_LEN_ANY ||
                op == L2_LD_SLOT || op == L2_LD_SLOT_F64 || op == L2_LD_SLOT_I32 || op == L2_LD_GLOBAL ||
-               op == L2_I32_TO_F64 {
+               op == L2_I32_TO_F64 ||
+               op == L2_ADD_I32 || op == L2_SUB_I32 || op == L2_ADD_I32_IMM || op == L2_MUL_I32 ||
+               op == L2_BIT_AND || op == L2_BIT_OR || op == L2_BIT_XOR || op == L2_SHL_I32 || op == L2_SHR_I32 || op == L2_USHR_I32 {
+                let isAluBin = op == L2_ADD_I32 || op == L2_SUB_I32 || op == L2_MUL_I32 ||
+                               op == L2_BIT_AND || op == L2_BIT_OR || op == L2_BIT_XOR ||
+                               op == L2_SHL_I32 || op == L2_SHR_I32 || op == L2_USHR_I32
+                let isSlotLd = op == L2_LD_SLOT || op == L2_LD_SLOT_F64 || op == L2_LD_SLOT_I32
+                let ra = if op == L2_LD_GLOBAL || op == L2_CHECK_SLOT_CONTRACT { nd.a } else { resolveRepl(&repl, nd.a) }
+                let rb = if isAluBin { resolveRepl(&repl, nd.b) } else { nd.b }
                 // Propagate known cap7 to slots 3..6 (skip per-slot `aux & 1` branch!)
-                if (op == L2_LD_SLOT || op == L2_LD_SLOT_F64 || op == L2_LD_SLOT_I32) && int(nd.b) >= 3 && int(nd.b) < 7 {
+                if isSlotLd && int(rb) >= 3 && int(rb) < 7 {
                     for si in 0..len(seenOp) {
-                        if seenOp[si] == L2_CHECK_CAP7 && seenA[si] == nd.a {
+                        if seenOp[si] == L2_CHECK_CAP7 && seenA[si] == ra {
                             g.nodes[nid].flags = g.nodes[nid].flags | NF_KNOWN_CAP7
                             break
                         }
                     }
                 }
                 var hit = i32(-1)
+                var hitOp: byte = L2_NOP
                 for si in 0..len(seenOp) {
-                    if seenOp[si] == op && seenA[si] == nd.a && seenB[si] == nd.b {
+                    if seenOp[si] == op && seenA[si] == ra && seenB[si] == rb {
                         if op == L2_CHECK_CTOR && (g.nodes[int(seenId[si])].c != nd.c || g.nodes[int(seenId[si])].imm64 != nd.imm64) { continue }
                         if op == L2_CHECK_SLOT_CONTRACT && g.nodes[int(seenId[si])].c != nd.c { continue }
-                        hit = seenId[si]; break
+                        hit = seenId[si]; hitOp = seenOp[si]; break
+                    }
+                    // Store-to-load forwarding across rep: `ST_SLOT(ptr, sl, f64/i32)` -> `LD_SLOT(ptr, sl)` becomes `BOX_F64`/`BOX_I32`!
+                    if op == L2_LD_SLOT && (seenOp[si] == L2_LD_SLOT_F64 || seenOp[si] == L2_LD_SLOT_I32) && seenA[si] == ra && seenB[si] == rb {
+                        hit = seenId[si]; hitOp = seenOp[si]; break
                     }
                 }
                 if hit >= i32(0) {
-                    if op == L2_CHECK_SHAPE || op == L2_CHECK_SHAPE_POLY || op == L2_CHECK_CLOSURE_FN || op == L2_CHECK_CTOR || op == L2_CHECK_CAP7 || op == L2_CHECK_SLOT_CONTRACT {
+                    if op == L2_LD_SLOT && hitOp == L2_LD_SLOT_F64 {
+                        g.nodes[nid].op = L2_BOX_F64; g.nodes[nid].rep = REP_VAL; g.nodes[nid].flags = NF_PURE
+                        g.nodes[nid].a = hit; g.nodes[nid].b = i32(0); g.nodes[nid].c = i32(0); g.nodes[nid].aux = i32(0)
+                    } else if op == L2_LD_SLOT && hitOp == L2_LD_SLOT_I32 {
+                        g.nodes[nid].op = L2_BOX_I32; g.nodes[nid].rep = REP_VAL; g.nodes[nid].flags = NF_PURE
+                        g.nodes[nid].a = hit; g.nodes[nid].b = i32(0); g.nodes[nid].c = i32(0); g.nodes[nid].aux = i32(0)
+                    } else if op == L2_CHECK_SHAPE || op == L2_CHECK_SHAPE_POLY || op == L2_CHECK_CLOSURE_FN || op == L2_CHECK_CTOR || op == L2_CHECK_CAP7 || op == L2_CHECK_SLOT_CONTRACT {
                         g.nodes[nid].op = L2_NOP
                         g.nodes[nid].flags = NF_DEAD
                     } else {
@@ -4882,26 +5109,28 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                     }
                     continue
                 }
-                append(mut &seenOp, op); append(mut &seenA, nd.a); append(mut &seenB, nd.b); append(mut &seenId, i32(nid))
+                append(mut &seenOp, op); append(mut &seenA, ra); append(mut &seenB, rb); append(mut &seenId, i32(nid))
             } else if op == L2_ST_PROP_POLY {
                 // Conservative: invalidate all cached LD_SLOTs and CHECK_SLOT_CONTRACTs
                 for si in 0..len(seenOp) {
                     if seenOp[si] == L2_LD_SLOT || seenOp[si] == L2_LD_SLOT_F64 || seenOp[si] == L2_LD_SLOT_I32 || seenOp[si] == L2_CHECK_SLOT_CONTRACT { seenOp[si] = L2_NOP }
                 }
             } else if op == L2_ST_SLOT {
+                let stPtr = resolveRepl(&repl, nd.a)
+                let stVal = resolveRepl(&repl, nd.c)
                 // If storing to slot 3..6, check if cap7 is already known; otherwise record that cap7 IS proven after this store!
                 if int(nd.b) >= 3 && int(nd.b) < 7 {
                     var hasC7 = false
                     for si in 0..len(seenOp) {
-                        if seenOp[si] == L2_CHECK_CAP7 && seenA[si] == nd.a { hasC7 = true; break }
+                        if seenOp[si] == L2_CHECK_CAP7 && seenA[si] == stPtr { hasC7 = true; break }
                     }
                     if hasC7 {
                         g.nodes[nid].flags = g.nodes[nid].flags | NF_KNOWN_CAP7
                     } else {
-                        append(mut &seenOp, L2_CHECK_CAP7); append(mut &seenA, nd.a); append(mut &seenB, i32(0)); append(mut &seenId, i32(nid))
+                        append(mut &seenOp, L2_CHECK_CAP7); append(mut &seenA, stPtr); append(mut &seenB, i32(0)); append(mut &seenId, i32(nid))
                     }
                 }
-                let stValRep = g.nodes[int(nd.c)].rep
+                let stValRep = g.nodes[int(stVal)].rep
                 for si in 0..len(seenOp) {
                     if (seenOp[si] == L2_LD_SLOT || seenOp[si] == L2_LD_SLOT_F64 || seenOp[si] == L2_LD_SLOT_I32) && seenB[si] == nd.b { seenOp[si] = L2_NOP }
                     else if seenOp[si] == L2_CHECK_SLOT_CONTRACT && int(nd.b) >= 0 && int(nd.b) < 16 {
@@ -4914,15 +5143,16 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                     }
                 }
                 if stValRep == REP_VAL {
-                    append(mut &seenOp, L2_LD_SLOT); append(mut &seenA, nd.a); append(mut &seenB, nd.b); append(mut &seenId, nd.c)
+                    append(mut &seenOp, L2_LD_SLOT); append(mut &seenA, stPtr); append(mut &seenB, nd.b); append(mut &seenId, stVal)
                 } else if stValRep == REP_F64 {
-                    append(mut &seenOp, L2_LD_SLOT_F64); append(mut &seenA, nd.a); append(mut &seenB, nd.b); append(mut &seenId, nd.c)
+                    append(mut &seenOp, L2_LD_SLOT_F64); append(mut &seenA, stPtr); append(mut &seenB, nd.b); append(mut &seenId, stVal)
                 } else if stValRep == REP_I32 {
-                    append(mut &seenOp, L2_LD_SLOT_I32); append(mut &seenA, nd.a); append(mut &seenB, nd.b); append(mut &seenId, nd.c)
+                    append(mut &seenOp, L2_LD_SLOT_I32); append(mut &seenA, stPtr); append(mut &seenB, nd.b); append(mut &seenId, stVal)
                 }
             } else if op == L2_ST_SLOT_TRANS {
+                let stPtr = resolveRepl(&repl, nd.a)
                 for si in 0..len(seenOp) {
-                    if seenOp[si] == L2_CHECK_SLOT_CONTRACT || ((seenOp[si] == L2_CHECK_SHAPE || seenOp[si] == L2_LD_SLOT || seenOp[si] == L2_LD_SLOT_F64 || seenOp[si] == L2_LD_SLOT_I32) && seenA[si] == nd.a) {
+                    if seenOp[si] == L2_CHECK_SLOT_CONTRACT || ((seenOp[si] == L2_CHECK_SHAPE || seenOp[si] == L2_LD_SLOT || seenOp[si] == L2_LD_SLOT_F64 || seenOp[si] == L2_LD_SLOT_I32) && seenA[si] == stPtr) {
                         seenOp[si] = L2_NOP
                     }
                 }
@@ -4939,6 +5169,325 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
         blkSeenOp[b] = seenOp; blkSeenA[b] = seenA; blkSeenB[b] = seenB; blkSeenId[b] = seenId
     }
     if anyRepl { replaceNodeRefs(g, &repl) }
+
+    // 2b. Post-GVN Join-PHI Unboxing & Single-Use CHECK_I32 Pushdown (poly_dispatch_js `n78`, SHA-256 `d`!):
+    //     (1) Unwrap any REP_VAL PHI whose incoming args are now all BOX_F64/REP_F64 or BOX_I32/REP_I32 after GVN forwarding.
+    //     (2) For non-loop join PHIs feeding ONLY a single L2_CHECK_I32 (like SHA-256 `d = c<16 ? b[c] : ...`),
+    //         push L2_CHECK_I32 into non-I32 predecessors so `b[c]` gets a same-block CHECK_I32 -> pure I32 array!
+    {
+        let pNn = len(g.nodes)
+        var pBlocks = array(pNn, false)
+        var pOther = array(pNn, false)
+        var pChkI32Id = array(pNn, -1)
+        var pChkI32Cnt = array(pNn, 0)
+        for pi in 0..len(g.phiArgs) {
+            let a = int(g.phiArgs[pi]); if a >= 0 && a < pNn { pBlocks[a] = true; pOther[a] = true }
+        }
+        for ci in 0..len(g.callArgs) {
+            let a = int(g.callArgs[ci]); if a >= 0 && a < pNn { pBlocks[a] = true; pOther[a] = true }
+        }
+        for i in 0..pNn {
+            let nd = g.nodes[i]; let op = nd.op
+            if op == L2_NOP || (nd.flags & NF_DEAD) != u16(0) { continue }
+            if op == L2_CHECK_I32 && nd.a >= i32(0) && int(nd.a) < pNn {
+                pChkI32Id[int(nd.a)] = i; pChkI32Cnt[int(nd.a)] += 1; continue
+            }
+            if op == L2_CHECK_F64 && nd.a >= i32(0) && int(nd.a) < pNn {
+                pOther[int(nd.a)] = true; continue
+            }
+            if op == L2_CHECK_OBJ || op == L2_LD_UPVAL || op == L2_ST_UPVAL ||
+               op == L2_LD_LEN_ANY || op == L2_STR_CHAR_AT || op == L2_STR_SUBSTRING ||
+               op == L2_STR_SUB_1CHAR || op == L2_GET_ITER || op == L2_ITER_NEXT {
+                if nd.a >= i32(0) && int(nd.a) < pNn { pBlocks[int(nd.a)] = true; pOther[int(nd.a)] = true }
+                continue
+            }
+            if op == L2_CMP_VAL_EQ || op == L2_ARR_FOR_EACH {
+                if nd.a >= i32(0) && int(nd.a) < pNn { pBlocks[int(nd.a)] = true; pOther[int(nd.a)] = true }
+                if nd.b >= i32(0) && int(nd.b) < pNn { pBlocks[int(nd.b)] = true; pOther[int(nd.b)] = true }
+                continue
+            }
+            if op == L2_ST_GLOBAL || op == L2_NEW_ENV {
+                if nd.b >= i32(0) && int(nd.b) < pNn { pBlocks[int(nd.b)] = true; pOther[int(nd.b)] = true }
+                continue
+            }
+            if op == L2_MAKE_CLOSURE {
+                if nd.c >= i32(0) && int(nd.c) < pNn { pBlocks[int(nd.c)] = true; pOther[int(nd.c)] = true }
+                continue
+            }
+            if op == L2_CONST_I32 || op == L2_CONST_F64 || op == L2_CONST_VAL || op == L2_CONST_BOOL ||
+               op == L2_PARAM || op == L2_CALLEE_ENV || op == L2_PHI || op == L2_LD_GLOBAL ||
+               op == L2_NEW_OBJ || op == L2_JMP || op == L2_DEOPT_UNCOND || op == L2_CHECK_SLOT_CONTRACT ||
+               op == L2_CALL_DIRECT || op == L2_NEW_CALL || op == L2_CALL_METH_POLY ||
+               op == L2_NEW_CALL_GENERIC || op == L2_NEW_ARR || op == L2_CALL_CLOSURE || op == L2_CALL_METH_NAT { continue }
+            if nd.a >= i32(0) && int(nd.a) < pNn { pOther[int(nd.a)] = true }
+            let hasB = op == L2_ADD_I32 || op == L2_SUB_I32 || op == L2_MUL_I32 || op == L2_MOD_I32 ||
+                       op == L2_BIT_AND || op == L2_BIT_OR || op == L2_BIT_XOR ||
+                       op == L2_SHL_I32 || op == L2_SHR_I32 || op == L2_USHR_I32 ||
+                       op == L2_ADD_F64 || op == L2_SUB_F64 || op == L2_MUL_F64 || op == L2_DIV_F64 ||
+                       op == L2_MATH_CALL_F64 || op == L2_MINMAX_I32 || op == L2_MINMAX_F64 || op == L2_CMP_I32 || op == L2_CMP_F64 ||
+                       op == L2_LD_ELEM || op == L2_ST_ELEM || op == L2_ARR_PUSH || op == L2_LD_ELEM_DENSE ||
+                       op == L2_ST_ELEM_DENSE || op == L2_BRANCH_CMP_I32 || op == L2_BRANCH_CMP_F64 || op == L2_CHECK_LE_I32
+            if hasB && nd.b >= i32(0) && int(nd.b) < pNn { pOther[int(nd.b)] = true }
+            let hasC = op == L2_ST_SLOT || op == L2_ST_SLOT_TRANS || op == L2_ST_ELEM || op == L2_LD_ELEM_DENSE || op == L2_ST_ELEM_DENSE || op == L2_ST_PROP_POLY
+            if hasC && nd.c >= i32(0) && int(nd.c) < pNn { pOther[int(nd.c)] = true }
+        }
+        var pRepl = array(len(g.nodes), i32(-1))
+        var anyPRepl = false
+        for b in 0..nb {
+            let nPreds = len(g.blocks[b].preds)
+            for pi in 0..len(g.blocks[b].phis) {
+                let pid = g.blocks[b].phis[pi]
+                if pid >= pNn || g.nodes[pid].rep != REP_VAL || pBlocks[pid] { continue }
+                let st = int(g.nodes[pid].a)
+                var allF64 = true; var allI32 = true; var hasBoxI32 = false
+                for k in 0..nPreds {
+                    let arg = int(g.phiArgs[st + k])
+                    if arg < 0 || arg == pid { allF64 = false; allI32 = false; break }
+                    let opA = g.nodes[arg].op; let rA = g.nodes[arg].rep
+                    if !(rA == REP_F64 || opA == L2_BOX_F64) { allF64 = false }
+                    if !(rA == REP_I32 || opA == L2_BOX_I32) { allI32 = false }
+                    if rA == REP_I32 || opA == L2_BOX_I32 { hasBoxI32 = true }
+                }
+                if allF64 && pChkI32Cnt[pid] == 0 {
+                    g.nodes[pid].rep = REP_F64
+                    for k in 0..nPreds {
+                        let arg = int(g.phiArgs[st + k])
+                        if g.nodes[arg].op == L2_BOX_F64 { g.phiArgs[st + k] = g.nodes[arg].a }
+                    }
+                    anyPRepl = true
+                } else if allI32 {
+                    g.nodes[pid].rep = REP_I32
+                    for k in 0..nPreds {
+                        let arg = int(g.phiArgs[st + k])
+                        if g.nodes[arg].op == L2_BOX_I32 { g.phiArgs[st + k] = g.nodes[arg].a }
+                    }
+                    anyPRepl = true
+                } else if !g.blocks[b].isLoopHeader && hasBoxI32 && pChkI32Cnt[pid] == 1 && !pOther[pid] {
+                    // Push single CHECK_I32 into non-I32 predecessor(s) with valid L2_LD_ELEM snapshot!
+                    let ckId = pChkI32Id[pid]
+                    let ckMode = g.nodes[ckId].b
+                    var okPush = true
+                    for k in 0..nPreds {
+                        let pr = g.blocks[b].preds[k]
+                        let arg = int(g.phiArgs[st + k])
+                        if arg < 0 { okPush = false; break }
+                        if g.nodes[arg].rep == REP_I32 || g.nodes[arg].op == L2_BOX_I32 { continue }
+                        if g.blocks[pr].succ1 >= 0 || g.nodes[arg].rep != REP_VAL || g.nodes[arg].op != L2_LD_ELEM || g.nodes[arg].aux < i32(0) {
+                            okPush = false; break
+                        }
+                    }
+                    if okPush {
+                        g.nodes[pid].rep = REP_I32
+                        for k in 0..nPreds {
+                            let pr = g.blocks[b].preds[k]
+                            let arg = int(g.phiArgs[st + k])
+                            if g.nodes[arg].op == L2_BOX_I32 {
+                                g.phiArgs[st + k] = g.nodes[arg].a
+                            } else if g.nodes[arg].rep == REP_VAL {
+                                let newCk = g.addNode(-1, L2_CHECK_I32, REP_I32, NF_DEOPT, i32(arg), ckMode, 0, g.nodes[arg].aux, u64(0))
+                                insertBeforeTerm(g, pr, int(newCk))
+                                g.phiArgs[st + k] = newCk
+                            }
+                        }
+                        anyPRepl = true
+                    }
+                }
+            }
+        }
+        if anyPRepl {
+            while len(pRepl) < len(g.nodes) { append(mut &pRepl, i32(-1)) }
+            var doPR = false
+            for i in 0..len(g.nodes) {
+                let nd = g.nodes[i]
+                if nd.op == L2_CHECK_F64 && nd.a >= i32(0) && g.nodes[int(nd.a)].rep == REP_F64 {
+                    pRepl[i] = nd.a; g.nodes[i].op = L2_NOP; g.nodes[i].flags = NF_DEAD; doPR = true
+                } else if nd.op == L2_CHECK_F64 && nd.a >= i32(0) && g.nodes[int(nd.a)].rep == REP_I32 {
+                    g.nodes[i].op = L2_I32_TO_F64; g.nodes[i].rep = REP_F64; g.nodes[i].flags = NF_PURE
+                    g.nodes[i].b = i32(0); g.nodes[i].c = i32(0); g.nodes[i].aux = i32(0)
+                } else if nd.op == L2_CHECK_I32 && nd.a >= i32(0) && g.nodes[int(nd.a)].rep == REP_I32 {
+                    pRepl[i] = nd.a; g.nodes[i].op = L2_NOP; g.nodes[i].flags = NF_DEAD; doPR = true
+                } else if nd.op == L2_CHECK_I32 && nd.a >= i32(0) && g.nodes[int(nd.a)].rep == REP_F64 {
+                    g.nodes[i].op = L2_F64_TO_I32
+                    g.nodes[i].b = if nd.b != i32(0) { i32(0) } else { i32(1) }
+                }
+            }
+            if doPR { replaceNodeRefs(g, &pRepl) }
+        }
+    }
+
+    // 2c. Demote Truncated F64 Add/Sub Chains Back to Wrapping I32 (`NF_TRUNC_I32`):
+    //     When warmup overflowed signed i32 (e.g. SHA-256 `d = d + q + s1 + ch + g[c]; m = n + d | 0`),
+    //     computeFloatSites emitted `I32_TO_F64 + ADD_F64 + F64_TO_I32(b=0)`. If all leaves are exact i32s
+    //     (sumWeight <= 256 -> exact in [-2^39, 2^39] ⊂ [-2^53, 2^53]), not observed by any deopt snapshot,
+    //     and every consumer truncates via `F64_TO_I32(b=0)`, demote back to wrapping `L2_ADD_I32(NF_TRUNC_I32)`!
+    //     Also converts `CHECK_F64(LD_ELEM(g[c]))` -> `CHECK_I32(LD_ELEM(g[c]))`, unlocking pure I32 array for `g`!
+    {
+        let dNn = len(g.nodes)
+        var fWeight = array(dNn, 0)
+        for b in 0..nb {
+            for ni in 0..len(g.blocks[b].nodes) {
+                let id = g.blocks[b].nodes[ni]
+                if id >= dNn { continue }
+                let nd = g.nodes[id]; let op = nd.op
+                if op == L2_NOP || (nd.flags & NF_DEAD) != u16(0) { continue }
+                if op == L2_I32_TO_F64 {
+                    fWeight[id] = 1
+                } else if op == L2_CHECK_F64 && nd.a >= i32(0) && int(nd.a) < dNn {
+                    let sOp = g.nodes[int(nd.a)].op
+                    if sOp == L2_LD_ELEM || sOp == L2_LD_ELEM_DENSE || g.nodes[int(nd.a)].rep == REP_I32 {
+                        fWeight[id] = 1
+                    }
+                } else if op == L2_ADD_F64 || op == L2_SUB_F64 {
+                    let wa = if nd.a >= i32(0) && int(nd.a) < dNn { fWeight[int(nd.a)] } else { 0 }
+                    let wb = if nd.b >= i32(0) && int(nd.b) < dNn { fWeight[int(nd.b)] } else { 0 }
+                    if wa > 0 && wb > 0 && wa + wb <= 256 { fWeight[id] = wa + wb }
+                }
+            }
+        }
+        var fDemote = array(dNn, false)
+        var anyDemote = false
+        for _dp in 0..8 {
+            var fPin = array(dNn, false)
+            var fTruncUse = array(dNn, false)
+            for pi in 0..len(g.phiArgs) { let a = int(g.phiArgs[pi]); if a >= 0 && a < dNn { fPin[a] = true } }
+            for ci in 0..len(g.callArgs) { let a = int(g.callArgs[ci]); if a >= 0 && a < dNn { fPin[a] = true } }
+            for i in 0..dNn {
+                let nd = g.nodes[i]; let op = nd.op
+                if op == L2_NOP || (nd.flags & NF_DEAD) != u16(0) { continue }
+                if (nd.flags & NF_DEOPT) != u16(0) && nd.aux >= i32(0) && int(nd.aux) < len(g.snaps) {
+                    let sn = &g.snaps[int(nd.aux)]
+                    if sn.accNode >= i32(0) && int(sn.accNode) < dNn { fPin[int(sn.accNode)] = true }
+                    for ei in 0..len(sn.entries) {
+                        let en = int(sn.entries[ei].nodeId)
+                        if en >= 0 && en < dNn { fPin[en] = true }
+                    }
+                }
+                if op == L2_F64_TO_I32 && nd.b == i32(0) {
+                    if nd.a >= i32(0) && int(nd.a) < dNn { fTruncUse[int(nd.a)] = true }
+                    continue
+                }
+                if (op == L2_ADD_F64 || op == L2_SUB_F64) && fDemote[i] {
+                    if nd.a >= i32(0) && int(nd.a) < dNn { fTruncUse[int(nd.a)] = true }
+                    if nd.b >= i32(0) && int(nd.b) < dNn { fTruncUse[int(nd.b)] = true }
+                    continue
+                }
+                if op == L2_CONST_I32 || op == L2_CONST_F64 || op == L2_CONST_VAL || op == L2_CONST_BOOL ||
+                   op == L2_PARAM || op == L2_CALLEE_ENV || op == L2_PHI || op == L2_LD_GLOBAL ||
+                   op == L2_NEW_OBJ || op == L2_JMP || op == L2_DEOPT_UNCOND || op == L2_CHECK_SLOT_CONTRACT ||
+                   op == L2_CALL_DIRECT || op == L2_NEW_CALL || op == L2_CALL_METH_POLY ||
+                   op == L2_NEW_CALL_GENERIC || op == L2_NEW_ARR || op == L2_CALL_CLOSURE || op == L2_CALL_METH_NAT { continue }
+                if op == L2_ST_GLOBAL || op == L2_NEW_ENV {
+                    if nd.b >= i32(0) && int(nd.b) < dNn { fPin[int(nd.b)] = true }
+                    continue
+                }
+                if op == L2_MAKE_CLOSURE {
+                    if nd.c >= i32(0) && int(nd.c) < dNn { fPin[int(nd.c)] = true }
+                    continue
+                }
+                if nd.a >= i32(0) && int(nd.a) < dNn { fPin[int(nd.a)] = true }
+                let hasB = op == L2_ADD_I32 || op == L2_SUB_I32 || op == L2_MUL_I32 || op == L2_MOD_I32 ||
+                           op == L2_BIT_AND || op == L2_BIT_OR || op == L2_BIT_XOR ||
+                           op == L2_SHL_I32 || op == L2_SHR_I32 || op == L2_USHR_I32 ||
+                           op == L2_ADD_F64 || op == L2_SUB_F64 || op == L2_MUL_F64 || op == L2_DIV_F64 ||
+                           op == L2_MATH_CALL_F64 || op == L2_MINMAX_I32 || op == L2_MINMAX_F64 || op == L2_CMP_I32 || op == L2_CMP_F64 || op == L2_CMP_VAL_EQ ||
+                           op == L2_LD_ELEM || op == L2_ST_ELEM || op == L2_ARR_PUSH || op == L2_LD_ELEM_DENSE ||
+                           op == L2_ST_ELEM_DENSE || op == L2_ARR_FOR_EACH ||
+                           op == L2_STR_CHAR_AT || op == L2_STR_SUBSTRING || op == L2_STR_SUB_1CHAR ||
+                           op == L2_BRANCH_CMP_I32 || op == L2_BRANCH_CMP_F64 || op == L2_CHECK_LE_I32
+                if hasB && nd.b >= i32(0) && int(nd.b) < dNn { fPin[int(nd.b)] = true }
+                let hasC = op == L2_ST_UPVAL || op == L2_ST_SLOT || op == L2_ST_SLOT_TRANS ||
+                           op == L2_ST_ELEM || op == L2_LD_ELEM_DENSE || op == L2_ST_ELEM_DENSE || op == L2_STR_SUBSTRING || op == L2_ST_PROP_POLY
+                if hasC && nd.c >= i32(0) && int(nd.c) < dNn { fPin[int(nd.c)] = true }
+            }
+            var ch = false
+            for i in 0..dNn {
+                if !fDemote[i] && fWeight[i] > 0 && (g.nodes[i].op == L2_ADD_F64 || g.nodes[i].op == L2_SUB_F64) && fTruncUse[i] && !fPin[i] {
+                    fDemote[i] = true; anyDemote = true; ch = true
+                }
+            }
+            if !ch { break }
+        }
+        if anyDemote {
+            // Check which CHECK_F64 leaves are ONLY used by fDemote nodes so we can rewrite them to CHECK_I32(b=0)!
+            var chkF64Other = array(dNn, false)
+            for pi in 0..len(g.phiArgs) { let a = int(g.phiArgs[pi]); if a >= 0 && a < dNn { chkF64Other[a] = true } }
+            for ci in 0..len(g.callArgs) { let a = int(g.callArgs[ci]); if a >= 0 && a < dNn { chkF64Other[a] = true } }
+            for i in 0..dNn {
+                if fDemote[i] { continue }
+                let nd = g.nodes[i]; let op = nd.op
+                if op == L2_NOP || (nd.flags & NF_DEAD) != u16(0) { continue }
+                if (nd.flags & NF_DEOPT) != u16(0) && nd.aux >= i32(0) && int(nd.aux) < len(g.snaps) {
+                    let sn = &g.snaps[int(nd.aux)]
+                    if sn.accNode >= i32(0) && int(sn.accNode) < dNn { chkF64Other[int(sn.accNode)] = true }
+                    for ei in 0..len(sn.entries) {
+                        let en = int(sn.entries[ei].nodeId)
+                        if en >= 0 && en < dNn { chkF64Other[en] = true }
+                    }
+                }
+                if op == L2_CONST_I32 || op == L2_CONST_F64 || op == L2_CONST_VAL || op == L2_CONST_BOOL ||
+                   op == L2_PARAM || op == L2_CALLEE_ENV || op == L2_PHI || op == L2_LD_GLOBAL ||
+                   op == L2_NEW_OBJ || op == L2_JMP || op == L2_DEOPT_UNCOND || op == L2_CHECK_SLOT_CONTRACT ||
+                   op == L2_CALL_DIRECT || op == L2_NEW_CALL || op == L2_CALL_METH_POLY ||
+                   op == L2_NEW_CALL_GENERIC || op == L2_NEW_ARR || op == L2_CALL_CLOSURE || op == L2_CALL_METH_NAT { continue }
+                if op == L2_ST_GLOBAL || op == L2_NEW_ENV {
+                    if nd.b >= i32(0) && int(nd.b) < dNn { chkF64Other[int(nd.b)] = true }
+                    continue
+                }
+                if op == L2_MAKE_CLOSURE {
+                    if nd.c >= i32(0) && int(nd.c) < dNn { chkF64Other[int(nd.c)] = true }
+                    continue
+                }
+                if nd.a >= i32(0) && int(nd.a) < dNn { chkF64Other[int(nd.a)] = true }
+                let hasB = op == L2_ADD_I32 || op == L2_SUB_I32 || op == L2_MUL_I32 || op == L2_MOD_I32 ||
+                           op == L2_BIT_AND || op == L2_BIT_OR || op == L2_BIT_XOR ||
+                           op == L2_SHL_I32 || op == L2_SHR_I32 || op == L2_USHR_I32 ||
+                           op == L2_ADD_F64 || op == L2_SUB_F64 || op == L2_MUL_F64 || op == L2_DIV_F64 ||
+                           op == L2_MATH_CALL_F64 || op == L2_MINMAX_I32 || op == L2_MINMAX_F64 || op == L2_CMP_I32 || op == L2_CMP_F64 || op == L2_CMP_VAL_EQ ||
+                           op == L2_LD_ELEM || op == L2_ST_ELEM || op == L2_ARR_PUSH || op == L2_LD_ELEM_DENSE ||
+                           op == L2_ST_ELEM_DENSE || op == L2_ARR_FOR_EACH ||
+                           op == L2_STR_CHAR_AT || op == L2_STR_SUBSTRING || op == L2_STR_SUB_1CHAR ||
+                           op == L2_BRANCH_CMP_I32 || op == L2_BRANCH_CMP_F64 || op == L2_CHECK_LE_I32
+                if hasB && nd.b >= i32(0) && int(nd.b) < dNn { chkF64Other[int(nd.b)] = true }
+                let hasC = op == L2_ST_UPVAL || op == L2_ST_SLOT || op == L2_ST_SLOT_TRANS ||
+                           op == L2_ST_ELEM || op == L2_LD_ELEM_DENSE || op == L2_ST_ELEM_DENSE || op == L2_STR_SUBSTRING || op == L2_ST_PROP_POLY
+                if hasC && nd.c >= i32(0) && int(nd.c) < dNn { chkF64Other[int(nd.c)] = true }
+            }
+            // Verify every fDemote node's CHECK_F64 inputs can be converted cleanly
+            var okAll = true
+            for i in 0..dNn {
+                if !fDemote[i] { continue }
+                let la = int(g.nodes[i].a); let lb = int(g.nodes[i].b)
+                if g.nodes[la].op == L2_CHECK_F64 && chkF64Other[la] { okAll = false; break }
+                if g.nodes[lb].op == L2_CHECK_F64 && chkF64Other[lb] { okAll = false; break }
+            }
+            if okAll {
+                var dRepl = array(dNn, i32(-1))
+                for i in 0..dNn {
+                    if !fDemote[i] { continue }
+                    let la = int(g.nodes[i].a); let lb = int(g.nodes[i].b)
+                    if g.nodes[la].op == L2_I32_TO_F64 { g.nodes[i].a = g.nodes[la].a }
+                    else if g.nodes[la].op == L2_CHECK_F64 {
+                        g.nodes[la].op = L2_CHECK_I32; g.nodes[la].rep = REP_I32; g.nodes[la].b = i32(0)
+                    }
+                    if g.nodes[lb].op == L2_I32_TO_F64 { g.nodes[i].b = g.nodes[lb].a }
+                    else if g.nodes[lb].op == L2_CHECK_F64 {
+                        g.nodes[lb].op = L2_CHECK_I32; g.nodes[lb].rep = REP_I32; g.nodes[lb].b = i32(0)
+                    }
+                    g.nodes[i].op = if g.nodes[i].op == L2_ADD_F64 { L2_ADD_I32 } else { L2_SUB_I32 }
+                    g.nodes[i].rep = REP_I32
+                    g.nodes[i].flags = NF_PURE | NF_TRUNC_I32
+                }
+                var anyDR = false
+                for i in 0..dNn {
+                    if g.nodes[i].op == L2_F64_TO_I32 && g.nodes[i].b == i32(0) &&
+                       g.nodes[i].a >= i32(0) && int(g.nodes[i].a) < dNn && fDemote[int(g.nodes[i].a)] {
+                        dRepl[i] = g.nodes[i].a; g.nodes[i].op = L2_NOP; g.nodes[i].flags = NF_DEAD; anyDR = true
+                    }
+                }
+                if anyDR { replaceNodeRefs(g, &dRepl) }
+            }
+        }
+    }
 
     // 3. LICM (Loop-Invariant Code Motion) — INNER LOOPS FIRST -> OUTER LOOPS SECOND
     //    so nested loops hoist all the way to the outermost preheader!
@@ -4970,6 +5519,8 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
         var loopWidenI32Slots = u32(0)
         var loopMutArrLen = false
         var loopHasArrGrow = false
+        var loopHasNonF64ArrSt = false
+        var loopHasNonI32ArrSt = false
         // Mark all nodes defined inside the loop [hdr..endB]
         var defInLoop = array(len(g.nodes), false)
         for b in hdr..(endB + 1) {
@@ -4978,7 +5529,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                 let id = g.blocks[b].nodes[ni]
                 defInLoop[id] = true
                 let nd = g.nodes[id]
-                if (nd.flags & NF_SAFEPOINT) != u16(0) { loopSafepoint = true; loopMutShape = true; loopMutGlobal = true; loopMutSlotMask = ~u64(0); loopWidenF64Slots = ~u32(0); loopWidenI32Slots = ~u32(0); loopMutArrLen = true; loopHasArrGrow = true }
+                if (nd.flags & NF_SAFEPOINT) != u16(0) { loopSafepoint = true; loopMutShape = true; loopMutGlobal = true; loopMutSlotMask = ~u64(0); loopWidenF64Slots = ~u32(0); loopWidenI32Slots = ~u32(0); loopMutArrLen = true; loopHasArrGrow = true; loopHasNonF64ArrSt = true; loopHasNonI32ArrSt = true }
                 if nd.op == L2_ST_SLOT {
                     if nd.b >= i32(0) && nd.b < i32(64) { loopMutSlotMask = loopMutSlotMask | (u64(1) << int(nd.b)) }
                     else { loopMutSlotMask = ~u64(0) }
@@ -4995,9 +5546,16 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                 } else if nd.op == L2_ST_GLOBAL {
                     loopMutGlobal = true
                 } else if nd.op == L2_ARR_PUSH || nd.op == L2_ARR_POP {
-                    loopMutArrLen = true; loopHasArrGrow = true
-                } else if nd.op == L2_ST_ELEM {
-                    loopMutArrLen = true
+                    loopMutArrLen = true; loopHasArrGrow = true; loopHasNonF64ArrSt = true; loopHasNonI32ArrSt = true
+                } else if nd.op == L2_ST_ELEM || nd.op == L2_ST_ELEM_DENSE {
+                    if nd.op == L2_ST_ELEM { loopMutArrLen = true }
+                    let vr = g.nodes[int(nd.c)].rep
+                    if vr != REP_F64 { loopHasNonF64ArrSt = true }
+                    if vr != REP_I32 { loopHasNonI32ArrSt = true }
+                } else if nd.op == L2_ST_ELEM_F64_PURE {
+                    loopHasNonI32ArrSt = true
+                } else if nd.op == L2_ST_ELEM_I32_PURE {
+                    loopHasNonF64ArrSt = true
                 }
             }
         }
@@ -5046,9 +5604,18 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
             }
         }
 
-        // Hoist loop-invariant checks/loads from `hdr` AND the main loop body block `hdr + 1` (when single-pred from hdr)!
-        let maxHoistBlk = if hdr + 1 <= endB && len(g.blocks[hdr + 1].preds) == 1 && g.blocks[hdr + 1].preds[0] == hdr { hdr + 1 } else { hdr }
-        for hbIdx in hdr..(maxHoistBlk + 1) {
+        // Hoist loop-invariant checks/loads from `hdr`, `hdr + 1` (single-pred), and `endB` (latch)!
+        var hoistBlks: []int = [hdr]
+        if hdr + 1 <= endB && len(g.blocks[hdr + 1].preds) == 1 && g.blocks[hdr + 1].preds[0] == hdr {
+            append(mut &hoistBlks, hdr + 1)
+        }
+        if endB > hdr + 1 && len(g.blocks[endB].nodes) > 0 {
+            // Only hoist unconditionally-safe CHECK_I32/CHECK_F64 from latch block `endB` (e.g. poly_dispatch_js `n`)!
+            append(mut &hoistBlks, endB)
+        }
+        for hbi in 0..len(hoistBlks) {
+            let hbIdx = hoistBlks[hbi]
+            let isLatchOnly = hbIdx == endB && hbIdx > hdr + 1
             var hoistedIds: []int = []
             var keptIds: []int = withCapacity(len(g.blocks[hbIdx].nodes))
             for ni in 0..len(g.blocks[hbIdx].nodes) {
@@ -5056,7 +5623,9 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                 let nd = g.nodes[id]
                 let op = nd.op
                 var canHoist = false
-                if op == L2_CHECK_I32 || op == L2_CHECK_F64 || op == L2_I32_TO_F64 || op == L2_F64_TO_I32 {
+                if isLatchOnly {
+                    canHoist = (op == L2_CHECK_I32 || op == L2_CHECK_F64 || op == L2_I32_TO_F64 || op == L2_F64_TO_I32) && !defInLoop[int(nd.a)]
+                } else if op == L2_CHECK_I32 || op == L2_CHECK_F64 || op == L2_I32_TO_F64 || op == L2_F64_TO_I32 {
                     canHoist = !defInLoop[int(nd.a)]
                 } else if op == L2_CHECK_OBJ {
                     canHoist = !loopSafepoint && !defInLoop[int(nd.a)]
@@ -5080,6 +5649,9 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                     canHoist = !loopMutGlobal
                 } else if op == L2_LD_ARR_LEN || op == L2_LD_LEN_ANY || op == L2_LD_ARR_DATA {
                     canHoist = !loopMutArrLen && !loopSafepoint && !defInLoop[int(nd.a)]
+                } else if op == L2_CHECK_ARR_PURE {
+                    let okPure = if nd.b != i32(0) { !loopHasNonF64ArrSt } else { !loopHasNonI32ArrSt }
+                    canHoist = okPure && !loopHasArrGrow && !loopSafepoint && !defInLoop[int(nd.a)]
                 } else if op == L2_LD_TA_DATA {
                     canHoist = !loopSafepoint && !defInLoop[int(nd.a)]
                 } else if op == L2_LD_SLOT || op == L2_LD_SLOT_F64 || op == L2_LD_SLOT_I32 {
@@ -5126,6 +5698,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
         if allowArrHoist {
             let canDenseArr = !loopSafepoint && !loopHasArrGrow
             var arrPtrs: []i32 = []
+            var arrUsePtrs: []i32 = []
             var arrDataIds: []i32 = []
             var arrLenIds: []i32 = []
             var arrTaKinds: []int = []
@@ -5219,7 +5792,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                     var keyId = pId
                     var needsPreCheckObj = false
                     if defInLoop[int(pId)] {
-                        if loopSafepoint && g.nodes[int(pId)].op == L2_CHECK_OBJ {
+                        if g.nodes[int(pId)].op == L2_CHECK_OBJ {
                             let srcVal = g.nodes[int(pId)].a
                             if srcVal >= i32(0) && int(srcVal) < len(defInLoop) && !defInLoop[int(srcVal)] {
                                 keyId = srcVal
@@ -5233,7 +5806,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                     }
                     if aIdx < 0 {
                         let taK = inferLiveTaKind(vm, g, ctx, pId)
-                        if taK < 0 && (!canDenseArr || needsPreCheckObj) { continue }
+                        if taK < 0 && !canDenseArr { continue }
                         var safeSnap = i32(-1)
                         if !needsPreCheckObj {
                             let pNd = g.nodes[int(pId)]
@@ -5279,10 +5852,12 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                         insertBeforeTerm(g, preHdr, int(lId))
                         aIdx = len(arrPtrs)
                         append(mut &arrPtrs, keyId)
+                        append(mut &arrUsePtrs, usePtr)
                         append(mut &arrDataIds, dId)
                         append(mut &arrLenIds, lId)
                         append(mut &arrTaKinds, taK)
                     }
+                    let uPtrId = arrUsePtrs[aIdx]
                     let dId = arrDataIds[aIdx]
                     let lId = arrLenIds[aIdx]
                     let taK = arrTaKinds[aIdx]
@@ -5299,7 +5874,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                             g.nodes[id].a = dId
                             g.nodes[id].b = idxId
                             g.nodes[id].c = valId
-                            g.nodes[id].imm64 = (u64(int(pId)) << 32) | u64(int(lId))
+                            g.nodes[id].imm64 = (u64(int(uPtrId)) << 32) | u64(int(lId))
                         }
                     } else if nd.op == L2_LD_ELEM {
                         let idxId = nd.b
@@ -5506,6 +6081,11 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                                     for ai in 0..len(arrLenIds) {
                                         if i32(limId) == arrLenIds[ai] { guardedLen[ai] = true }
                                     }
+                                    var affBaseArr: []int = []
+                                    var affArrIdx: []int = []
+                                    var affMaxOff: []int = []
+                                    var zeroConstBce = i32(-1)
+                                    let limIsInv = limId >= 0 && limId < len(defInLoop) && !defInLoop[limId] && g.nodes[limId].rep == REP_I32
                                     for b in hdr..(endB + 1) {
                                         for ni in 0..len(g.blocks[b].nodes) {
                                             let id = g.blocks[b].nodes[ni]
@@ -5516,15 +6096,68 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                                             let lId = if isLd { nd.a } else { i32(nd.imm64 & u64(0xFFFFFFFF)) }
                                             let idxId = if isLd { int(nd.c) } else { int(nd.b) }
                                             var idxOk = false
+                                            var affBase = -1
+                                            var affOff = 0
                                             if ck == CMP_LT && idxId == ivId { idxOk = true }
                                             else if ck == CMP_LE && minInit >= 1 && idxId >= 0 &&
                                                     g.nodes[idxId].op == L2_ADD_I32_IMM && int(g.nodes[idxId].a) == ivId && int(g.nodes[idxId].b) == -1 {
                                                 idxOk = true
+                                            } else if limIsInv && idxId >= 0 && idxId < len(g.nodes) {
+                                                // Affine index: `base + iv` or `(base + iv) + K` (0 <= K <= 8) with invariant `base`!
+                                                var curIdx = idxId
+                                                if g.nodes[curIdx].op == L2_ADD_I32_IMM && int(g.nodes[curIdx].b) >= 0 && int(g.nodes[curIdx].b) <= 8 {
+                                                    affOff = int(g.nodes[curIdx].b)
+                                                    curIdx = int(g.nodes[curIdx].a)
+                                                }
+                                                if curIdx >= 0 && g.nodes[curIdx].op == L2_ADD_I32 {
+                                                    let aa = int(g.nodes[curIdx].a); let bb = int(g.nodes[curIdx].b)
+                                                    if aa == ivId && bb >= 0 && bb < len(defInLoop) && !defInLoop[bb] && g.nodes[bb].rep == REP_I32 {
+                                                        affBase = bb
+                                                    } else if bb == ivId && aa >= 0 && aa < len(defInLoop) && !defInLoop[aa] && g.nodes[aa].rep == REP_I32 {
+                                                        affBase = aa
+                                                    }
+                                                }
                                             }
-                                            if !idxOk { continue }
+                                            if !idxOk && affBase < 0 { continue }
                                             var ai = -1
                                             for k in 0..len(arrLenIds) { if arrLenIds[k] == lId { ai = k; break } }
                                             if ai < 0 { continue }
+                                            if affBase >= 0 {
+                                                // Prove `0 <= affBase` AND `affBase + lim + extra <= arrLen` once in preheader!
+                                                let extra = if ck == CMP_LE { affOff + 1 } else { affOff }
+                                                var slotK = -1
+                                                for k in 0..len(affBaseArr) {
+                                                    if affBaseArr[k] == affBase && affArrIdx[k] == ai { slotK = k; break }
+                                                }
+                                                if slotK >= 0 && affMaxOff[slotK] >= extra {
+                                                    g.nodes[id].flags = g.nodes[id].flags | NF_NO_BOUNDS
+                                                    continue
+                                                }
+                                                let lSnap = g.nodes[int(lId)].aux
+                                                if lSnap < i32(0) { continue }
+                                                if zeroConstBce < i32(0) {
+                                                    zeroConstBce = g.addNode(-1, L2_CONST_I32, REP_I32, NF_CONST, i32(0), 0, 0, 0, u64(0))
+                                                    insertBeforeTerm(g, preHdr, int(zeroConstBce))
+                                                }
+                                                if slotK < 0 {
+                                                    let ckLo = g.addNode(-1, L2_CHECK_LE_I32, REP_NONE, NF_DEOPT, zeroConstBce, i32(affBase), 0, lSnap, u64(0))
+                                                    insertBeforeTerm(g, preHdr, int(ckLo))
+                                                    slotK = len(affBaseArr)
+                                                    append(mut &affBaseArr, affBase); append(mut &affArrIdx, ai); append(mut &affMaxOff, -1)
+                                                }
+                                                let sumBL = g.addNode(-1, L2_ADD_I32, REP_I32, NF_DEOPT, i32(affBase), i32(limId), 0, lSnap, u64(0))
+                                                insertBeforeTerm(g, preHdr, int(sumBL))
+                                                var hiNode = sumBL
+                                                if extra > 0 {
+                                                    hiNode = g.addNode(-1, L2_ADD_I32_IMM, REP_I32, NF_DEOPT, sumBL, i32(extra), 0, lSnap, u64(0))
+                                                    insertBeforeTerm(g, preHdr, int(hiNode))
+                                                }
+                                                let ckHi = g.addNode(-1, L2_CHECK_LE_I32, REP_NONE, NF_DEOPT, hiNode, lId, 0, lSnap, u64(0))
+                                                insertBeforeTerm(g, preHdr, int(ckHi))
+                                                affMaxOff[slotK] = extra
+                                                g.nodes[id].flags = g.nodes[id].flags | NF_NO_BOUNDS
+                                                continue
+                                            }
                                             if !guardedLen[ai] {
                                                 if limId >= 0 && limId < len(defInLoop) && !defInLoop[limId] && g.nodes[limId].rep == REP_I32 {
                                                     let lSnap = g.nodes[int(lId)].aux
@@ -5639,6 +6272,52 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                         }
                     }
                 }
+                // Masked-Index & High-Shift BCE: `idx = expr & K` (0 <= K <= 65535) or `idx = expr >>> sh` (sh >= 16)
+                // proves `0 <= idx <= maxIdx` unconditionally -> 1 preheader `CHECK_LE_I32(maxIdx + 1, arrLen)` eliminates ALL
+                // bounds checks on SHA-256 `b[c&15]` and AES `a[e>>>24]`, `q[f>>16&255]`, `v[g>>8&255]`, `w[b&255]`!
+                var maskMaxGuarded = array(len(arrLenIds), 0)
+                for b in hdr..(endB + 1) {
+                    for ni in 0..len(g.blocks[b].nodes) {
+                        let id = g.blocks[b].nodes[ni]
+                        let nd = g.nodes[id]
+                        if (nd.flags & NF_NO_BOUNDS) != u16(0) { continue }
+                        let isLd = nd.op == L2_LD_ELEM_DENSE || nd.op == L2_LD_TA_ELEM_I32 || nd.op == L2_LD_TA_ELEM_F64
+                        let isSt = nd.op == L2_ST_ELEM_DENSE || nd.op == L2_ST_TA_ELEM_I32 || nd.op == L2_ST_TA_ELEM_F64
+                        if !isLd && !isSt { continue }
+                        let lId = if isLd { nd.a } else { i32(nd.imm64 & u64(0xFFFFFFFF)) }
+                        let idxId = if isLd { int(nd.c) } else { int(nd.b) }
+                        if idxId < 0 || idxId >= len(g.nodes) { continue }
+                        let iNd = g.nodes[idxId]
+                        var maxIdx = -1
+                        if iNd.op == L2_BIT_AND {
+                            if iNd.b >= i32(0) && g.nodes[int(iNd.b)].op == L2_CONST_I32 {
+                                let m = int(g.nodes[int(iNd.b)].a)
+                                if m >= 0 && m <= 65535 { maxIdx = m }
+                            } else if iNd.a >= i32(0) && g.nodes[int(iNd.a)].op == L2_CONST_I32 {
+                                let m = int(g.nodes[int(iNd.a)].a)
+                                if m >= 0 && m <= 65535 { maxIdx = m }
+                            }
+                        } else if iNd.op == L2_USHR_I32 && iNd.b >= i32(0) && g.nodes[int(iNd.b)].op == L2_CONST_I32 {
+                            let sh = int(g.nodes[int(iNd.b)].a) & 31
+                            if sh >= 16 { maxIdx = (1 << (32 - sh)) - 1 }
+                        }
+                        if maxIdx < 0 { continue }
+                        var ai = -1
+                        for k in 0..len(arrLenIds) { if arrLenIds[k] == lId { ai = k; break } }
+                        if ai < 0 { continue }
+                        let needLen = maxIdx + 1
+                        if maskMaxGuarded[ai] < needLen {
+                            let lSnap = g.nodes[int(lId)].aux
+                            if lSnap < i32(0) { continue }
+                            let cNeed = g.addNode(-1, L2_CONST_I32, REP_I32, NF_CONST, i32(needLen), 0, 0, 0, u64(0))
+                            let ckId = g.addNode(-1, L2_CHECK_LE_I32, REP_NONE, NF_DEOPT, cNeed, lId, 0, lSnap, u64(0))
+                            insertBeforeTerm(g, preHdr, int(cNeed))
+                            insertBeforeTerm(g, preHdr, int(ckId))
+                            maskMaxGuarded[ai] = needLen
+                        }
+                        g.nodes[id].flags = g.nodes[id].flags | NF_NO_BOUNDS
+                    }
+                }
             }
 
             // Pure Numeric Array Specialization (`ARR_FLAG_PURE_F64` / `ARR_FLAG_PURE_I32`) + Hoisted Flag Clear!
@@ -5734,7 +6413,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                 var anyPureRepl = false
                 for ai in 0..len(arrPtrs) {
                     if arrTaKinds[ai] >= 0 { continue }
-                    let pId = arrPtrs[ai]; let dId = arrDataIds[ai]; let lId = arrLenIds[ai]
+                    let pId = arrUsePtrs[ai]; let dId = arrDataIds[ai]; let lId = arrLenIds[ai]
                     let safeSnap = g.nodes[int(dId)].aux
                     var nF64Ld = 0; var nI32Ld = 0; var nOtherLd = 0
                     var nF64St = 0; var nI32St = 0; var nBoolSt = 0; var nOtherSt = 0
@@ -5841,27 +6520,49 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                     }
                 }
             }
+        }
+        hdr -= 1
+    }
 
-            // Call-Free Inner-Loop Invariant Live-Range Splitting (`L2_COPY_F64` / `L2_COPY_I32`):
-            // When the function has calls elsewhere (e.g. NavierStokes outer `set_bnd`), outer invariants cross a call
-            // and get spilled to [RSP + slot*8]. Splitting into a `preHdr` local copy keeps them in XMM2..15 / caller GPRs!
-            if g.hasCalls && !loopSafepoint {
-                // Only split at the OUTERMOST call-free loop containing `hdr` so nested call-free loops share one copy!
-                var hasEnclosingCallFree = false
-                for oh in 1..hdr {
-                    if g.blocks[oh].isLoopHeader && g.blocks[oh].loopEndBlk >= endB {
-                        var encSp = false
-                        for eb in oh..(g.blocks[oh].loopEndBlk + 1) {
-                            for ni in 0..len(g.blocks[eb].nodes) {
-                                let eid = g.blocks[eb].nodes[ni]
-                                if g.nodes[eid].op != L2_NOP && (g.nodes[eid].flags & NF_SAFEPOINT) != u16(0) { encSp = true; break }
-                            }
-                            if encSp { break }
-                        }
-                        if !encSp { hasEnclosingCallFree = true; break }
-                    }
+    // 3a. Call-Free Inner-Loop Invariant Live-Range Splitting (`L2_COPY_F64` / `L2_COPY_I32`):
+    //     Runs AFTER all LICM passes finish so invariants hoisted all the way to `B0` (across outer calls
+    //     like NavierStokes `set_bnd`) are cleanly split into the outermost call-free inner loop's `preHdr`!
+    if g.hasCalls {
+        for sHdr in 1..nb {
+            if !g.blocks[sHdr].isLoopHeader || g.blocks[sHdr].loopEndBlk < sHdr { continue }
+            let endB = g.blocks[sHdr].loopEndBlk
+            var preHdr = -1; var outPreds = 0
+            for pi in 0..len(g.blocks[sHdr].preds) {
+                let pr = g.blocks[sHdr].preds[pi]
+                if pr < sHdr || pr > endB { preHdr = pr; outPreds += 1 }
+            }
+            if outPreds != 1 || preHdr < 0 || g.blocks[preHdr].succ0 != sHdr || g.blocks[preHdr].succ1 >= 0 { continue }
+            var loopSp = false
+            for b in sHdr..(endB + 1) {
+                for ni in 0..len(g.blocks[b].nodes) {
+                    let id = g.blocks[b].nodes[ni]
+                    if g.nodes[id].op != L2_NOP && (g.nodes[id].flags & NF_SAFEPOINT) != u16(0) { loopSp = true; break }
                 }
-                if !hasEnclosingCallFree {
+                if loopSp { break }
+            }
+            if loopSp { continue }
+            var hasEnclosingCallFree = false
+            for oh in 1..sHdr {
+                if g.blocks[oh].isLoopHeader && g.blocks[oh].loopEndBlk >= endB {
+                    var encSp = false
+                    for eb in oh..(g.blocks[oh].loopEndBlk + 1) {
+                        for ni in 0..len(g.blocks[eb].nodes) {
+                            let eid = g.blocks[eb].nodes[ni]
+                            if g.nodes[eid].op != L2_NOP && (g.nodes[eid].flags & NF_SAFEPOINT) != u16(0) { encSp = true; break }
+                        }
+                        if encSp { break }
+                    }
+                    if !encSp { hasEnclosingCallFree = true; break }
+                }
+            }
+            if hasEnclosingCallFree { continue }
+            hdr = sHdr
+            {
                     let sNn = len(g.nodes)
                     var inDef = array(sNn, false)
                     for b in hdr..(endB + 1) {
@@ -6051,10 +6752,8 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                             }
                         }
                     }
-                }
             }
         }
-        hdr -= 1
     }
 
     // 3b. Same-Block Redundant Array Element Load CSE (e.g. `this_array[i]&0x3fff; this_array[i++]>>14` in Crypto/am3!)
@@ -6275,7 +6974,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
             if (nd.flags & NF_SIDE_EFF) != u16(0) {
                 arrEp += 1; continue
             }
-            if op == L2_LD_SLOT_F64 && totalUses[id] == 1 && (nd.flags & NF_CONTRACT_PURE) != u16(0) {
+            if op == L2_LD_SLOT_F64 && totalUses[id] == 1 && (nd.flags & NF_CONTRACT_PURE) != u16(0) && (nd.imm64 >> 32) == u64(0) {
                 let sl = int(nd.b)
                 if sl >= 0 && (sl < 3 || (sl < 7 && (nd.flags & NF_KNOWN_CAP7) != u16(0))) {
                     slotLdEpoch[id] = slotEp; ldBlkCheck[id] = b
@@ -6342,6 +7041,136 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
         }
     }
 
+    // 4d2. 32-Bit Rotate-Right Fusion (`L2_ROR_I32`):
+    //      Fuses `(x >>> k) | (x << (32-k))` and `(x >>> k) ^ (x << (32-k))` (including multi-term SHA-256 XOR chains
+    //      like `m>>>6 ^ m>>>11 ^ m>>>25 ^ m<<26 ^ m<<21 ^ m<<7` -> `ror(m,6) ^ ror(m,11) ^ ror(m,25)`) into 1-op `ror r32, imm8`!
+    let rorNn = len(g.nodes)
+    var xorParent = array(rorNn, -1)
+    var xorUseCnt = array(rorNn, 0)
+    for b in 0..nb {
+        for ni in 0..len(g.blocks[b].nodes) {
+            let id = g.blocks[b].nodes[ni]
+            if id >= rorNn { continue }
+            let nd = g.nodes[id]
+            if (nd.flags & NF_DEAD) != u16(0) { continue }
+            if nd.op == L2_BIT_XOR {
+                if nd.a >= i32(0) && int(nd.a) < rorNn { xorUseCnt[int(nd.a)] += 1; xorParent[int(nd.a)] = id }
+                if nd.b >= i32(0) && int(nd.b) < rorNn { xorUseCnt[int(nd.b)] += 1; xorParent[int(nd.b)] = id }
+            }
+        }
+    }
+    var rorNodeBlk = array(rorNn, -1)
+    for b in 0..nb {
+        for ni in 0..len(g.blocks[b].nodes) {
+            let id = g.blocks[b].nodes[ni]
+            if id < rorNn { rorNodeBlk[id] = b }
+        }
+    }
+    for b in 0..nb {
+        let origLen = len(g.blocks[b].nodes)
+        var bCopy: []int = withCapacity(origLen)
+        for ni in 0..origLen { append(mut &bCopy, g.blocks[b].nodes[ni]) }
+        for ni in 0..origLen {
+            let id = bCopy[ni]
+            if id >= rorNn { continue }
+            let nd = g.nodes[id]
+            if (nd.flags & NF_DEAD) != u16(0) { continue }
+            // Direct 2-term `(x >>> k) | (x << (32-k))` or `(x >>> k) ^ (x << (32-k))`
+            if nd.op == L2_BIT_OR || nd.op == L2_BIT_XOR {
+                let la = int(nd.a); let lb = int(nd.b)
+                if la >= 0 && la < rorNn && lb >= 0 && lb < rorNn {
+                    let nA = g.nodes[la]; let nB = g.nodes[lb]
+                    var rotX = i32(-1); var rotK = 0
+                    if nA.op == L2_USHR_I32 && nB.op == L2_SHL_I32 && nA.a == nB.a &&
+                       nA.b >= i32(0) && nB.b >= i32(0) && g.nodes[int(nA.b)].op == L2_CONST_I32 && g.nodes[int(nB.b)].op == L2_CONST_I32 {
+                        let ka = int(g.nodes[int(nA.b)].a) & 31; let kb = int(g.nodes[int(nB.b)].a) & 31
+                        if ka > 0 && ka + kb == 32 { rotX = nA.a; rotK = ka }
+                    } else if nB.op == L2_USHR_I32 && nA.op == L2_SHL_I32 && nA.a == nB.a &&
+                              nA.b >= i32(0) && nB.b >= i32(0) && g.nodes[int(nA.b)].op == L2_CONST_I32 && g.nodes[int(nB.b)].op == L2_CONST_I32 {
+                        let ka = int(g.nodes[int(nB.b)].a) & 31; let kb = int(g.nodes[int(nA.b)].a) & 31
+                        if ka > 0 && ka + kb == 32 { rotX = nB.a; rotK = ka }
+                    }
+                    if rotX >= i32(0) {
+                        g.nodes[id].op = L2_ROR_I32
+                        g.nodes[id].flags = NF_PURE
+                        g.nodes[id].a = rotX
+                        g.nodes[id].b = i32(rotK)
+                        g.nodes[id].c = i32(0)
+                        g.nodes[id].aux = i32(0)
+                        continue
+                    }
+                }
+            }
+            // Multi-term same-block XOR chain root (not consumed by another XOR in same block)
+            if nd.op == L2_BIT_XOR && !(xorParent[id] >= 0 && rorNodeBlk[xorParent[id]] == b) {
+                var leaves: []i32 = []
+                var stk: []int = [id]
+                var innerXors: []int = []
+                while len(stk) > 0 && len(leaves) < 12 {
+                    let cur = pop(mut &stk)
+                    let cn = g.nodes[cur]
+                    if cur != id && (cn.op != L2_BIT_XOR || rorNodeBlk[cur] != b || xorUseCnt[cur] != 1) {
+                        append(mut &leaves, i32(cur))
+                    } else if cn.op == L2_BIT_XOR {
+                        if cur != id { append(mut &innerXors, cur) }
+                        append(mut &stk, int(cn.b))
+                        append(mut &stk, int(cn.a))
+                    } else {
+                        append(mut &leaves, i32(cur))
+                    }
+                }
+                let nl = len(leaves)
+                if nl >= 3 {
+                    var usedL = array(nl, false)
+                    var outTerms: []i32 = []
+                    var anyRot = false
+                    for i in 0..nl {
+                        if usedL[i] { continue }
+                        let li = int(leaves[i])
+                        if li >= 0 && li < rorNn && g.nodes[li].op == L2_USHR_I32 &&
+                           g.nodes[li].b >= i32(0) && g.nodes[int(g.nodes[li].b)].op == L2_CONST_I32 {
+                            let xId = g.nodes[li].a
+                            let k = int(g.nodes[int(g.nodes[li].b)].a) & 31
+                            if k > 0 {
+                                var matchJ = -1
+                                for j in 0..nl {
+                                    if j == i || usedL[j] { continue }
+                                    let lj = int(leaves[j])
+                                    if lj >= 0 && lj < rorNn && g.nodes[lj].op == L2_SHL_I32 && g.nodes[lj].a == xId &&
+                                       g.nodes[lj].b >= i32(0) && g.nodes[int(g.nodes[lj].b)].op == L2_CONST_I32 {
+                                        let kj = int(g.nodes[int(g.nodes[lj].b)].a) & 31
+                                        if k + kj == 32 { matchJ = j; break }
+                                    }
+                                }
+                                if matchJ >= 0 {
+                                    usedL[i] = true; usedL[matchJ] = true
+                                    let rId = g.addNode(-1, L2_ROR_I32, REP_I32, NF_PURE, xId, i32(k), 0, 0, u64(0))
+                                    insertNodeBefore(g, b, id, int(rId))
+                                    append(mut &outTerms, rId)
+                                    anyRot = true
+                                    continue
+                                }
+                            }
+                        }
+                    }
+                    if anyRot {
+                        for i in 0..nl { if !usedL[i] { append(mut &outTerms, leaves[i]) } }
+                        if len(outTerms) >= 2 {
+                            var accT = outTerms[0]
+                            for ti in 1..(len(outTerms) - 1) {
+                                let xn = g.addNode(-1, L2_BIT_XOR, REP_I32, NF_PURE, accT, outTerms[ti], 0, 0, u64(0))
+                                insertNodeBefore(g, b, id, int(xn))
+                                accT = xn
+                            }
+                            g.nodes[id].a = accT
+                            g.nodes[id].b = outTerms[len(outTerms) - 1]
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // 4e. Positive-Shift `L2_USHR_I32` Deopt Clearing + Wrapping 32-Bit Truncated Add/Sub (`NF_TRUNC_I32`):
     //     1) `x >>> k` with constant `k & 31 > 0` ALWAYS yields [0, 0x7FFFFFFF] -> never overflows i32!
     //     2) Any `ADD_I32`/`SUB_I32`/`ADD_I32_IMM` DAG summing <= 256 exact i32s (exact sum in [-2^39, 2^39] ⊂ [-2^53, 2^53])
@@ -6400,7 +7229,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                 if nd.b >= i32(0) && int(nd.b) < tNn { hasTruncUse[int(nd.b)] = true }
                 continue
             }
-            if op == L2_BIT_NOT || (op == L2_CHECK_I32 && nd.b != i32(0)) {
+            if op == L2_BIT_NOT || op == L2_ROR_I32 || (op == L2_CHECK_I32 && nd.b != i32(0)) {
                 if nd.a >= i32(0) && int(nd.a) < tNn { hasTruncUse[int(nd.a)] = true }
                 continue
             }
@@ -6601,7 +7430,7 @@ fn runBackwardScanRegalloc(g: mut &L2Graph): bool {
     for _pass in 0..4 {
         var b = nb - 1
         while b >= 0 {
-            let loopMult = if g.blocks[b].loopDepth >= 2 { 100 } else if g.blocks[b].loopDepth == 1 { 10 } else { 1 }
+            let loopMult = if g.blocks[b].loopDepth >= 3 { 1000 } else if g.blocks[b].loopDepth == 2 { 100 } else if g.blocks[b].loopDepth == 1 { 10 } else { 1 }
             // First: PHI uses coming from this block to its successors!
             let s0 = g.blocks[b].succ0
             let s1 = g.blocks[b].succ1
@@ -6849,13 +7678,14 @@ fn runBackwardScanRegalloc(g: mut &L2Graph): bool {
 
             // Case 1: REP_VAL crossing a GC safepoint -> MUST live in a GC-visible JS frame slot `[RBX + slot*8]`!
             // Zero-copy win: L2_PARAM(k) is ALREADY safely GC-rooted at `[RBX + k*8]` (encoded as spillSlot = -(10000 + k))!
+            // Also keep low-weight L2_PARAMs (never used inside loops: weight < 10) in their home slot so they NEVER steal loop GPRs!
+            if nd.op == L2_PARAM && (xSafe || weight[vid] < 10) {
+                g.nodes[vid].spillSlot = i32(-(10000 + int(nd.a)))
+                g.nodes[vid].physReg = i32(-1)
+                vid = nextVid
+                continue
+            }
             if rep == REP_VAL && xSafe {
-                if nd.op == L2_PARAM {
-                    g.nodes[vid].spillSlot = i32(-(10000 + int(nd.a)))
-                    g.nodes[vid].physReg = i32(-1)
-                    vid = nextVid
-                    continue
-                }
                 var slot = -1
                 for si in 0..len(gcSpillMinDef) {
                     if gcSpillMinDef[si] > ePos { slot = si; break }
@@ -8335,6 +9165,14 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
         if nd.physReg < i32(0) { storeGprToNode(g, ec, nid, dst) }
         return
     }
+    if op == L2_ROR_I32 {
+        let sr = loadGprOrReg(g, ec, int(nd.a), x64_v3.R10)
+        let dst = if nd.physReg >= i32(0) { int(nd.physReg) } else { x64_v3.R10 }
+        if dst != sr { ec.hb.mov32RR(dst, sr) }
+        ec.hb.ror32Imm(dst, int(nd.b) & 31)
+        if nd.physReg < i32(0) { storeGprToNode(g, ec, nid, dst) }
+        return
+    }
     if op == L2_ADD_I32_IMM {
         let sr = loadGprOrReg(g, ec, int(nd.a), x64_v3.R10)
         let dst = if nd.physReg >= i32(0) { int(nd.physReg) } else { x64_v3.R10 }
@@ -8803,7 +9641,7 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
             ec.hb.xorRR(x64_v3.R10, rr)
             ec.hb.cmpImm(x64_v3.R10, 1)
             let pNotNU = ec.hb.jccRel32(x64_v3.CC_NE)
-            ec.hb.movRR(x64_v3.R10, lr)
+            loadGprInto(g, ec, int(nd.a), x64_v3.R10)
             ec.hb.andImm(x64_v3.R10, -2)
             ec.hb.movImm64(x64_v3.R11, js_val.JS_UNDEF)
             ec.hb.cmpRR(x64_v3.R10, x64_v3.R11)
@@ -9139,13 +9977,24 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
         let slot = int(nd.b)
         let xd = if nd.physReg >= i32(0) { int(nd.physReg) } else { 0 }
         if (nd.flags & NF_CONTRACT_PURE) != u16(0) {
-            // 1-INSTRUCTION UNBOXED IEEE-754 F64 FIELD LOAD (Schema Typed-Field Contract verified!)
+            let isI32Slot = (nd.imm64 >> 32) == u64(1)
+            // 1-op unboxed F64 load (or 2-op hot I32->F64 load) — Schema Typed-Field Contract verified!
             if slot < 3 || (nd.flags & NF_KNOWN_CAP7) != u16(0) {
-                ec.hb.movsdLoadSib(xd, x64_v3.R14, ptrR, 1, 8 + slot * 8)
+                if isI32Slot {
+                    ec.hb.movLoad32Sib(x64_v3.R11, x64_v3.R14, ptrR, 1, 8 + slot * 8)
+                    ec.hb.cvtsi2sdXmmR32(xd, x64_v3.R11)
+                } else {
+                    ec.hb.movsdLoadSib(xd, x64_v3.R14, ptrR, 1, 8 + slot * 8)
+                }
             } else {
                 ec.hb.testMem8ImmSib(x64_v3.R14, ptrR, 1, 4, byte(1))
                 let pOv = ec.hb.jccRel32(x64_v3.CC_E)
-                ec.hb.movsdLoadSib(xd, x64_v3.R14, ptrR, 1, 8 + slot * 8)
+                if isI32Slot {
+                    ec.hb.movLoad32Sib(x64_v3.R11, x64_v3.R14, ptrR, 1, 8 + slot * 8)
+                    ec.hb.cvtsi2sdXmmR32(xd, x64_v3.R11)
+                } else {
+                    ec.hb.movsdLoadSib(xd, x64_v3.R14, ptrR, 1, 8 + slot * 8)
+                }
                 let resumePos = ec.hb.pos()
                 let coldOv = ec.cb.pos()
                 append(mut &ec.coldLinks, L2ColdLink{hotPatchAt: pOv, coldTarget: coldOv})
@@ -9153,7 +10002,12 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
                 ec.cb.and32Imm(x64_v3.R11, -8)
                 ec.cb.test32RR(x64_v3.R11, x64_v3.R11)
                 addColdDeopt(ec, ec.cb.jccRel32(x64_v3.CC_E), snap)
-                ec.cb.movsdLoadSib(xd, x64_v3.R14, x64_v3.R11, 1, 8 + (slot - 3) * 8)
+                if isI32Slot {
+                    ec.cb.movLoad32Sib(x64_v3.R11, x64_v3.R14, x64_v3.R11, 1, 8 + (slot - 3) * 8)
+                    ec.cb.cvtsi2sdXmmR32(xd, x64_v3.R11)
+                } else {
+                    ec.cb.movsdLoadSib(xd, x64_v3.R14, x64_v3.R11, 1, 8 + (slot - 3) * 8)
+                }
                 append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: resumePos})
             }
             if nd.physReg < i32(0) { storeXmmToNode(g, ec, nid, xd) }
@@ -9979,13 +10833,28 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
         } else if vRep == REP_BOOL {
             ec.hb.andMem8ImmSib(x64_v3.R14, ptrR, 1, 16, byte(1))
         } else {
+            // Preserve ARR_FLAG_PURE_F64 on non-NaN f64 and ARR_FLAG_PURE_I32 on TAG_INT (e.g. NavierStokes set_bnd!)
+            let vR = loadGprOrReg(g, ec, valId, x64_v3.R10)
+            ec.hb.movRR(x64_v3.R10, vR); ec.hb.shrImm(x64_v3.R10, 48)
+            ec.hb.cmp32Imm(x64_v3.R10, int(js_val.TAG16_INT))
+            let pVInt = ec.hb.jccRel32(x64_v3.CC_E)
+            ec.hb.and32Imm(x64_v3.R10, 0x7FFF)
+            ec.hb.cmp32Imm(x64_v3.R10, 0x7FF7)
+            let pVF64 = ec.hb.jccRel32(x64_v3.CC_BE)
             ec.hb.movStoreImm8Sib(x64_v3.R14, ptrR, 1, 16, byte(1))
             ec.hb.cmp32Imm(ptrR, int(js_cage.OLD_CELL_BASE))
             let pY = ec.hb.jccRel32(x64_v3.CC_B)
             ec.hb.mov32RR(x64_v3.R10, ptrR)
             ec.hb.shr32Imm(x64_v3.R10, 9)
             ec.hb.movStoreImm8Sib(x64_v3.R14, x64_v3.R10, 1, int(js_cage.CARD_BASE), byte(3))
-            ec.hb.patchRel32(pY, ec.hb.pos())
+            let pDone1 = ec.hb.jmpRel32()
+            ec.hb.patchRel32(pVInt, ec.hb.pos())
+            ec.hb.andMem8ImmSib(x64_v3.R14, ptrR, 1, 16, byte(5))
+            let pDone2 = ec.hb.jmpRel32()
+            ec.hb.patchRel32(pVF64, ec.hb.pos())
+            ec.hb.andMem8ImmSib(x64_v3.R14, ptrR, 1, 16, byte(3))
+            let flEnd = ec.hb.pos()
+            ec.hb.patchRel32(pY, flEnd); ec.hb.patchRel32(pDone1, flEnd); ec.hb.patchRel32(pDone2, flEnd)
         }
         return
     }
@@ -10358,14 +11227,31 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
         ec.rspDelta += 8
         let ptrR4 = loadGprOrReg(g, ec, ptrId, x64_v3.R11)
         ec.hb.movLoad32Sib(x64_v3.R10, x64_v3.R14, ptrR4, 1, 4) // auxOff
-        // Update array element-kind flags at +16 (clear PURE_F64/PURE_I32 if storing different type, set HAS_REF if ref!)
+        // Update array element-kind flags at +16 (preserve PURE_F64 when REP_VAL holds a non-NaN f64,
+        // preserve PURE_I32 when REP_VAL holds TAG_INT — prevents `set_bnd` `x[0] = x[1]` from wiping PURE_F64!)
         let vRep = g.nodes[valId].rep
         if vRep == REP_I32 {
             ec.hb.andMem8ImmSib(x64_v3.R14, ptrR4, 1, 16, byte(5)) // keep HAS_REF|PURE_I32, clear PURE_F64
         } else if vRep == REP_F64 {
             ec.hb.andMem8ImmSib(x64_v3.R14, ptrR4, 1, 16, byte(3)) // keep HAS_REF|PURE_F64, clear PURE_I32
         } else {
-            ec.hb.movStoreImm8Sib(x64_v3.R14, ptrR4, 1, 16, byte(1)) // HAS_REF
+            // Check boxed value on [RSP] (saved right above!)
+            ec.hb.movLoad64(x64_v3.R11, x64_v3.RSP, 0)
+            ec.hb.shrImm(x64_v3.R11, 48)
+            ec.hb.cmp32Imm(x64_v3.R11, int(js_val.TAG16_INT))
+            let pValInt = ec.hb.jccRel32(x64_v3.CC_E)
+            ec.hb.and32Imm(x64_v3.R11, 0x7FFF)
+            ec.hb.cmp32Imm(x64_v3.R11, 0x7FF7)
+            let pValF64 = ec.hb.jccRel32(x64_v3.CC_BE)
+            ec.hb.movStoreImm8Sib(x64_v3.R14, ptrR4, 1, 16, byte(1)) // HAS_REF, clear both pure flags
+            let pFlDone1 = ec.hb.jmpRel32()
+            ec.hb.patchRel32(pValInt, ec.hb.pos())
+            ec.hb.andMem8ImmSib(x64_v3.R14, ptrR4, 1, 16, byte(5)) // keep PURE_I32, clear PURE_F64
+            let pFlDone2 = ec.hb.jmpRel32()
+            ec.hb.patchRel32(pValF64, ec.hb.pos())
+            ec.hb.andMem8ImmSib(x64_v3.R14, ptrR4, 1, 16, byte(3)) // keep PURE_F64, clear PURE_I32
+            let flEnd = ec.hb.pos()
+            ec.hb.patchRel32(pFlDone1, flEnd); ec.hb.patchRel32(pFlDone2, flEnd)
         }
         ec.hb.addRR(x64_v3.R10, x64_v3.R14)
         let idxR4 = loadGprOrReg(g, ec, idxId, x64_v3.R11)
@@ -11822,6 +12708,24 @@ pub fn compileL2(vm: &js_vm.Vm, ctx: &L2JitCtx, fnId: int): L2CompileResult {
 
     runOptimizePass(vm, ctx, mut &lc.g, f.l2Deopts <= byte(3), f.l2Deopts <= byte(1))
     if !runBackwardScanRegalloc(mut &lc.g) { return emptyResult("regalloc-safepoint-ptr") }
+
+    if ctx.dumpIr {
+        println("  === L2-IR fn#" + intToStr(fnId) + " " + f.name + " (spills=" + intToStr(lc.g.numNativeSpills) + " gc=" + intToStr(lc.g.numGcSpills) + ") ===")
+        for bi in 0..len(lc.g.blocks) {
+            let blk = &lc.g.blocks[bi]
+            println("  B" + intToStr(bi) + " depth=" + intToStr(blk.loopDepth) + " hdr=" + (if blk.isLoopHeader { "1" } else { "0" }) + " end=" + intToStr(blk.loopEndBlk))
+            for pi in 0..len(blk.phis) {
+                let pid = blk.phis[pi]; let nd = lc.g.nodes[pid]
+                if (nd.flags & NF_DEAD) != u16(0) { continue }
+                println("    n" + intToStr(pid) + " PHI rep=" + intToStr(int(nd.rep)) + " reg=" + intToStr(int(nd.physReg)) + " sp=" + intToStr(int(nd.spillSlot)) + " [" + intToStr(int(nd.defPos)) + ".." + intToStr(int(nd.lastUsePos)) + "]")
+            }
+            for ni in 0..len(blk.nodes) {
+                let nid = blk.nodes[ni]; let nd = lc.g.nodes[nid]
+                if nd.op == L2_NOP || (nd.flags & NF_DEAD) != u16(0) { continue }
+                println("    n" + intToStr(nid) + " op=" + intToStr(int(nd.op)) + " rep=" + intToStr(int(nd.rep)) + " fl=" + intToStr(int(nd.flags)) + " a=" + intToStr(int(nd.a)) + " b=" + intToStr(int(nd.b)) + " c=" + intToStr(int(nd.c)) + " reg=" + intToStr(int(nd.physReg)) + " sp=" + intToStr(int(nd.spillSlot)) + " [" + intToStr(int(nd.defPos)) + ".." + intToStr(int(nd.lastUsePos)) + "]")
+            }
+        }
+    }
 
     let g = &lc.g
     let nb = len(g.blocks)
