@@ -1,0 +1,126 @@
+// lexraft_caughtup_test.lxl -- when a Raft node counts as caught up (RaftNode.caughtUp):
+// lexplex starts and publishes nothing for a service until then, because until then its
+// list of nodes to seal with may be short (docs/LEXNET_MESH.md).
+import "task"
+import "../../cmd/lexdb_disk"
+import "../../cmd/lexdb_store"
+import "./lexdb_repl_net" as raft
+
+fn check(ok: bool, what: &str) { if !ok { panic("FAIL " + what) } }
+
+// Delivers what the nodes have to say until none has more. Nothing reaches the node
+// `away` or comes from it (-1: nobody is). After each message node 2 is looked at: it may
+// count as caught up only with `all` applied. `partWay` is set if it was seen with a part.
+fn pump(nodes: mut &[]raft.RaftNode, away: int, nowMs: int, all: u64, partWay: mut &bool) {
+    var said = true
+    var left = 1000
+    while said && left > 0 {
+        said = false
+        for i in 0..len(nodes) {
+            var out = nodes[i].drainOutbox()
+            for k in 0..len(out) {
+                let to = out[k].toPeer
+                if i == away || to == away { continue }
+                nodes[to].handleMsg(i, &out[k].msg, nowMs)
+                left -= 1
+                said = true
+                if nodes[2].lastApplied > 0 && nodes[2].lastApplied < all { partWay = true }
+                check(!nodes[2].caughtUp || nodes[2].lastApplied >= all, "caught up before it had applied all")
+            }
+        }
+    }
+}
+
+fn put(leader: mut &raft.RaftNode, key: &str, nowMs: int) {
+    let ops = [raft.CatalogOp{treeKind: raft.CAT_META, isDel: false, key: key.clone(), val: "1"}]
+    check(leader.propose(&ops, nowMs).isOk(), "propose")
+}
+
+// `compact`: the log entries after which it is cut, so that a late node gets a snapshot.
+fn scenario(compact: int) {
+    let opts = lexdb_store.Options{cacheBytes: 256 * 1024, segBytes: 32 * 1024, ckptBytes: 8 * 1024, snapNodes: 1000}
+    var fss: []lexdb_disk.Fs = [lexdb_disk.sim(1), lexdb_disk.sim(2), lexdb_disk.sim(3), lexdb_disk.sim(4)]
+    task.scope(fn(s: mut &task.Scope) {
+        var hosts: []raft.StoreHost = []
+        var nodes: []raft.RaftNode = []
+        for i in 0..4 {                          // the fourth store is node 2 with its disk lost
+            let h = raft.newStoreHost(fss[i].share(), opts)
+            s.spawn(raft.runStoreHost, h.share())
+            append(mut &hosts, h)
+        }
+        for i in 0..3 {
+            match raft.openRaftNode(i, 3, fss[i].share(), hosts[i].share(), 0, compact) {
+                Ok(n) { append(mut &nodes, n) }
+                Err(e) { check(false, &e) }
+            }
+        }
+        for i in 0..3 { check(!nodes[i].caughtUp, "caught up before anybody has spoken") }
+
+        var seen = false
+        nodes[1].tick(10_000)                    // only node 1 gets impatient
+        pump(mut &nodes, -1, 10_000, u64(0), mut &seen)
+        check(nodes[1].role == raft.ROLE_LEADER, "no leader")
+        nodes[1].tick(10_100)
+        pump(mut &nodes, -1, 10_100, u64(0), mut &seen)
+        for i in 0..3 { check(nodes[i].caughtUp, "a node of a settled cluster is not caught up") }
+
+        // Much is written while node 2 is away, more than one message carries.
+        for k in 0..100 {
+            put(mut &nodes[1], &("k" + k.toStr()), 10_200)
+            pump(mut &nodes, 2, 10_200, u64(0), mut &seen)
+        }
+        let all = nodes[1].lastApplied
+        check(all >= 100 && nodes[1].commitIndex == all, "the two that are there did not commit")
+
+        // Restarted with what it had: not caught up, however long it waits for a leader.
+        match raft.openRaftNode(2, 3, fss[2].share(), hosts[2].share(), 10_300, compact) {
+            Ok(n) { nodes[2] = n }
+            Err(e) { check(false, &e) }
+        }
+        check(!nodes[2].caughtUp && nodes[2].lastApplied < all, "stale state counted as caught up")
+
+        // A new node in its place gets the log in parts, or a snapshot: caught up only at the end.
+        for round in 0..2 {
+            if round == 1 {
+                match raft.openRaftNode(2, 3, fss[3].share(), hosts[3].share(), 10_300, compact) {
+                    Ok(n) { nodes[2] = n }
+                    Err(e) { check(false, &e) }
+                }
+                check(!nodes[2].caughtUp && nodes[2].lastApplied == 0, "an empty node counted as caught up")
+            }
+            var steps = 0
+            var partWay = false
+            var nowMs = 10_400 + round * 5000
+            while !nodes[2].caughtUp && steps < 200 {
+                nowMs += 30
+                nodes[1].tick(nowMs)
+                pump(mut &nodes, -1, nowMs, all, mut &partWay)
+                steps += 1
+            }
+            check(nodes[2].caughtUp, "never caught up")
+            if compact > 1000 && round == 1 { check(partWay, "the log did not come in parts: nothing was tested") }
+        }
+
+        // A leader just elected may not know yet what is committed. Its commit index then
+        // ends in an entry of an earlier term, and must not count.
+        match raft.openRaftNode(2, 3, fss[2].share(), hosts[2].share(), 30_000, compact) {
+            Ok(n) { nodes[2] = n }
+            Err(e) { check(false, &e) }
+        }
+        let had = nodes[2].lastApplied
+        let early = raft.RaftMsg.AppendReq{
+            term: nodes[2].currentTerm + u64(1), leaderId: 0, prevLogIndex: nodes[2].lastLogIndex(),
+            prevLogTerm: nodes[2].logTermAt(nodes[2].lastLogIndex()), entries: [], leaderCommit: had
+        }
+        nodes[2].handleMsg(0, &early, 30_001)
+        check(!nodes[2].caughtUp, "a commit index from before the leader's term counted")
+        for i in 0..3 { nodes[i].host.stop() }
+        hosts[3].stop()
+    })
+}
+
+fn main() {
+    scenario(100_000)
+    scenario(8)
+    println("PASS lexraft_caughtup")
+}

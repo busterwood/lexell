@@ -1,11 +1,13 @@
 /* host.c -- runs the simulator object: fresh zeroed memory for every case and seed,
  * then prints what the run left in it. No time, randomness or address reaches it. */
+#define _GNU_SOURCE
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 #define ARENA      (0x1000000ULL + 3 * 0x2000000ULL)   /* world.lxl: NODE0_OFF + NODES * NODE_SPAN */
@@ -55,7 +57,17 @@ static void report_death(const char *what, int what_len, const char *where) {
 }
 
 /* a wild pointer in the stack: still say which run it was */
-static void on_signal(int sig) {
+static void on_signal(int sig, siginfo_t *info, void *context) {
+    (void)info;
+    /* The stack reads the time-stamp counter with RDMSR, which only ring 0 may: it gets 0. */
+    greg_t *regs = ((ucontext_t *)context)->uc_mcontext.gregs;
+    const uint8_t *at = (const uint8_t *)regs[REG_RIP];
+    if (sig == SIGSEGV && at[0] == 0x0f && at[1] == 0x32) {
+        regs[REG_RAX] = 0;
+        regs[REG_RDX] = 0;
+        regs[REG_RIP] += 2;
+        return;
+    }
     const char *what = sig == SIGSEGV ? "segmentation fault" : "bus error or illegal instruction";
     report_death(what, (int)strlen(what), "");
     _exit(9);
@@ -88,9 +100,10 @@ int main(int argc, char **argv) {
     arena = mmap(0, ARENA, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (arena == MAP_FAILED) { perror("mmap"); return 2; }
     setvbuf(stdout, NULL, _IOLBF, 0);
-    signal(SIGSEGV, on_signal);
-    signal(SIGBUS, on_signal);
-    signal(SIGILL, on_signal);
+    struct sigaction sa = { .sa_sigaction = on_signal, .sa_flags = SA_SIGINFO };
+    sigaction(SIGSEGV, &sa, NULL);
+    sigaction(SIGBUS, &sa, NULL);
+    sigaction(SIGILL, &sa, NULL);
     uint64_t count = fresh(0, 0, 1)->case_count;
     int failed = 0, ran = 0;
     for (uint64_t seed = first; seed < first + seeds; seed++) {
