@@ -5462,10 +5462,10 @@ fn replaceNodeRefs(g: mut &L2Graph, repl: &[]i32) {
                    op == L2_ST_ELEM || op == L2_LD_ELEM_DENSE || op == L2_ST_ELEM_DENSE ||
                    op == L2_LD_ELEM_F64_PURE || op == L2_LD_ELEM_I32_PURE ||
                    op == L2_ST_ELEM_F64_PURE || op == L2_ST_ELEM_I32_PURE ||
-                   op == L2_LD_TA_ELEM_I32 || op == L2_LD_TA_ELEM_F64 ||
+                   op == L2_LD_TA_DATA || op == L2_LD_TA_ELEM_I32 || op == L2_LD_TA_ELEM_F64 ||
                    op == L2_ST_TA_ELEM_I32 || op == L2_ST_TA_ELEM_F64 ||
                    op == L2_ALU_F64_ELEM || op == L2_STR_SUBSTRING || op == L2_ST_PROP_POLY || op == L2_ST_PROP_SLOW
-        if hasC {
+        if hasC && g.nodes[i].c >= i32(0) {
             g.nodes[i].c = resolveRepl(repl, g.nodes[i].c)
         }
         if op == L2_ST_ELEM_DENSE {
@@ -6074,6 +6074,135 @@ fn inferLiveTaKind(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, pId: i32): int {
             let k = int(vm.h.cellAuxRaw(off) >> 24)
             if k >= 0 && k <= 8 { return k }
         }
+    }
+    return -1
+}
+
+type LiveTaInfo = value record {
+    kind: int
+    len: int
+    addr: u64
+}
+
+// Returns `{ kind, len, addr }` for a live TypedArray, or `{ kind: -1, len: 0, addr: 0 }`.
+fn inferLiveTaInfo(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, pId: i32): LiveTaInfo {
+    let v = resolveLiveVal(vm, g, ctx, pId, 8)
+    if js_val.isObj(v) {
+        let off = js_val.asObjOff(v)
+        if vm.h.cellShape(off) == js_cage.SCHEMA_TYPED_ARRAY {
+            let k = int(vm.h.cellAuxRaw(off) >> 24)
+            if k >= 0 && k <= 8 {
+                let lv = vm.h.readInlineProp(off, 0)
+                let taLen = if js_val.isInt(lv) { int(js_val.asInt(lv)) } else { 0 }
+                let taAddr = vm.h.readU64(off + u32(32))
+                return LiveTaInfo { kind: k, len: taLen, addr: taAddr }
+            }
+        }
+    }
+    return LiveTaInfo { kind: -1, len: 0, addr: u64(0) }
+}
+
+fn isParamRooted(g: &L2Graph, nid: i32, depth: int): bool {
+    if depth <= 0 || nid < i32(0) || int(nid) >= len(g.nodes) { return true }
+    let nd = g.nodes[int(nid)]
+    if nd.op == L2_PARAM { return true }
+    if nd.op == L2_LD_GLOBAL || nd.op == L2_LD_UPVAL || nd.op == L2_CALLEE_ENV || nd.op == L2_CONST_VAL { return false }
+    if nd.op == L2_CHECK_OBJ || nd.op == L2_LD_SLOT { return isParamRooted(g, nd.a, depth - 1) }
+    if nd.op == L2_PHI {
+        let aStart = int(nd.a); let cnt = int(nd.b)
+        for k in 0..cnt {
+            let av = g.phiArgs[aStart + k]
+            if av == nid || av < i32(0) { continue }
+            return isParamRooted(g, av, depth - 1)
+        }
+    }
+    return true
+}
+
+fn shouldSpecializeTaLen(vm: &js_vm.Vm, g: &L2Graph, pId: i32, taLen: int): bool {
+    if taLen <= 0 || taLen > 0x3FFFFFFF { return false }
+    let deopts = vm.functions[g.fnId].l2Deopts
+    if !isParamRooted(g, pId, 8) { return deopts < byte(2) }
+    return taLen >= 256 && deopts == byte(0)
+}
+
+// Exact provable non-negative i32 upper bound (`0 <= val <= ret`), or `-1` if unknown.
+fn provenU32UpperBound(g: &L2Graph, nid: i32, depth: int): int {
+    if depth <= 0 || nid < i32(0) || int(nid) >= len(g.nodes) { return -1 }
+    let nd = g.nodes[int(nid)]
+    let op = nd.op
+    if op == L2_CONST_I32 {
+        let c = int(nd.a)
+        return if c >= 0 { c } else { -1 }
+    }
+    if op == L2_BIT_AND {
+        var best = -1
+        if nd.a >= i32(0) && g.nodes[int(nd.a)].op == L2_CONST_I32 {
+            let m = int(g.nodes[int(nd.a)].a)
+            if m >= 0 { best = m }
+        }
+        if nd.b >= i32(0) && g.nodes[int(nd.b)].op == L2_CONST_I32 {
+            let m = int(g.nodes[int(nd.b)].a)
+            if m >= 0 && (best < 0 || m < best) { best = m }
+        }
+        return best
+    }
+    if op == L2_LD_TA_ELEM_I32 {
+        let tk = int(nd.imm64 & u64(0xFF))
+        if tk == 1 || tk == 2 { return 255 }
+        if tk == 4 { return 65535 }
+        return -1
+    }
+    if op == L2_USHR_I32 && nd.b >= i32(0) && g.nodes[int(nd.b)].op == L2_CONST_I32 {
+        let sh = int(g.nodes[int(nd.b)].a) & 31
+        if sh >= 1 {
+            let ua = provenU32UpperBound(g, nd.a, depth - 1)
+            if ua >= 0 { return ua >> sh }
+            if sh >= 2 { return int(u32(0xFFFFFFFF) >> sh) }
+        }
+        return -1
+    }
+    if op == L2_SHR_I32 && nd.b >= i32(0) && g.nodes[int(nd.b)].op == L2_CONST_I32 {
+        let sh = int(g.nodes[int(nd.b)].a) & 31
+        let ua = provenU32UpperBound(g, nd.a, depth - 1)
+        if ua >= 0 { return ua >> sh }
+        return -1
+    }
+    if op == L2_ADD_I32_IMM {
+        let k = int(nd.b)
+        if k >= 0 && k <= 0x3FFFFFFF {
+            let ua = provenU32UpperBound(g, nd.a, depth - 1)
+            if ua >= 0 && ua <= 0x3FFFFFFF - k { return ua + k }
+        }
+        return -1
+    }
+    if op == L2_ADD_I32 {
+        let ua = provenU32UpperBound(g, nd.a, depth - 1)
+        if ua >= 0 {
+            let ub = provenU32UpperBound(g, nd.b, depth - 1)
+            if ub >= 0 && ua <= 0x3FFFFFFF - ub { return ua + ub }
+        }
+        return -1
+    }
+    if op == L2_SHL_I32 && nd.b >= i32(0) && g.nodes[int(nd.b)].op == L2_CONST_I32 {
+        let sh = int(g.nodes[int(nd.b)].a) & 31
+        if sh <= 16 {
+            let ua = provenU32UpperBound(g, nd.a, depth - 1)
+            if ua >= 0 && ua <= (0x3FFFFFFF >> sh) { return ua << sh }
+        }
+        return -1
+    }
+    if op == L2_BIT_OR || op == L2_BIT_XOR {
+        let ua = provenU32UpperBound(g, nd.a, depth - 1)
+        if ua >= 0 && ua <= 0x1FFFFFFF {
+            let ub = provenU32UpperBound(g, nd.b, depth - 1)
+            if ub >= 0 && ub <= 0x1FFFFFFF {
+                var r = ua | ub
+                r = r | (r >> 1); r = r | (r >> 2); r = r | (r >> 4); r = r | (r >> 8); r = r | (r >> 16)
+                return r
+            }
+        }
+        return -1
     }
     return -1
 }
@@ -7239,7 +7368,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                     let okPure = if nd.b != i32(0) { !loopHasNonF64ArrSt } else { !loopHasNonI32ArrSt }
                     canHoist = okPure && !loopHasArrGrow && !loopSafepoint && !defInLoop[int(nd.a)]
                 } else if op == L2_LD_TA_DATA {
-                    canHoist = !loopSafepoint && !defInLoop[int(nd.a)]
+                    canHoist = !loopSafepoint && !defInLoop[int(nd.a)] && (nd.c < i32(0) || !defInLoop[int(nd.c)])
                 } else if op == L2_LD_SLOT || op == L2_LD_SLOT_F64 || op == L2_LD_SLOT_I32 {
                     let sMut = nd.b < i32(0) || nd.b >= i32(64) || (loopMutSlotMask & (u64(1) << int(nd.b))) != u64(0)
                     canHoist = !sMut && !loopSafepoint && !defInLoop[int(nd.a)]
@@ -7393,7 +7522,8 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                         if arrPtrs[ai] == keyId { aIdx = ai; break }
                     }
                     if aIdx < 0 {
-                        let taK = inferLiveTaKind(vm, g, ctx, pId)
+                        let ti = inferLiveTaInfo(vm, g, ctx, pId)
+                        let taK = ti.kind; let taLen = ti.len
                         if taK < 0 && !canDenseArr { continue }
                         let safeSnap = preHdrSnap
                         if safeSnap < i32(0) { continue }
@@ -7415,12 +7545,17 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                             usePtr = g.addNode(-1, L2_CHECK_OBJ, REP_PTR, NF_DEOPT, keyId, 0, 0, safeSnap, u64(0))
                             insertBeforeTerm(g, preHdr, int(usePtr))
                         }
+                        let useExpLen = taK >= 0 && shouldSpecializeTaLen(vm, g, pId, taLen)
                         let dId = if taK >= 0 {
-                            g.addNode(-1, L2_LD_TA_DATA, REP_RAW64, NF_DEOPT, usePtr, i32(taK), 0, safeSnap, u64(0))
+                            g.addNode(-1, L2_LD_TA_DATA, REP_RAW64, NF_DEOPT, usePtr, i32(taK), i32(-1), safeSnap, if useExpLen { u64(taLen) } else { u64(0) })
                         } else {
                             g.addNode(-1, L2_LD_ARR_DATA, REP_RAW64, NF_DEOPT, usePtr, 0, 0, safeSnap, u64(0))
                         }
-                        let lId = g.addNode(-1, L2_LD_ARR_LEN, REP_I32, NF_DEOPT, usePtr, 0, 0, safeSnap, u64(0))
+                        let lId = if useExpLen {
+                            g.addNode(-1, L2_CONST_I32, REP_I32, NF_CONST, i32(taLen), 0, 0, safeSnap, u64(0))
+                        } else {
+                            g.addNode(-1, L2_LD_ARR_LEN, REP_I32, NF_DEOPT, usePtr, 0, 0, safeSnap, u64(0))
+                        }
                         insertBeforeTerm(g, preHdr, int(dId))
                         insertBeforeTerm(g, preHdr, int(lId))
                         aIdx = len(arrPtrs)
@@ -8592,11 +8727,17 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                     if nd.op != L2_LD_ELEM && nd.op != L2_ST_ELEM { continue }
                     let pId = nd.a
                     if pId < i32(0) || int(pId) >= len(g.nodes) { continue }
-                    let taK = inferLiveTaKind(vm, g, ctx, pId)
+                    let ti = inferLiveTaInfo(vm, g, ctx, pId)
+                        let taK = ti.kind; let taLen = ti.len
                     if taK < 0 || (nd.op == L2_ST_ELEM && taK == 2) { continue }
                     let origSnap = nd.aux
-                    let dId = g.addNode(-1, L2_LD_TA_DATA, REP_RAW64, NF_DEOPT, pId, i32(taK), 0, origSnap, u64(0))
-                    let lId = g.addNode(-1, L2_LD_ARR_LEN, REP_I32, NF_DEOPT, pId, 0, 0, origSnap, u64(0))
+                    let useExpLen = shouldSpecializeTaLen(vm, g, pId, taLen)
+                    let dId = g.addNode(-1, L2_LD_TA_DATA, REP_RAW64, NF_DEOPT, pId, i32(taK), i32(-1), origSnap, if useExpLen { u64(taLen) } else { u64(0) })
+                    let lId = if useExpLen {
+                        g.addNode(-1, L2_CONST_I32, REP_I32, NF_CONST, i32(taLen), 0, 0, origSnap, u64(0))
+                    } else {
+                        g.addNode(-1, L2_LD_ARR_LEN, REP_I32, NF_DEOPT, pId, 0, 0, origSnap, u64(0))
+                    }
                     insertNodeBefore(g, b, id, int(dId))
                     insertNodeBefore(g, b, id, int(lId))
                     if nd.op == L2_LD_ELEM {
@@ -8868,14 +9009,21 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
         }
         var repl2 = array(nn2, i32(-1))
         var anyRepl2 = false
-        var pSeenOp: [][]byte = []; var pSeenA: [][]i32 = []; var pSeenB: [][]i32 = []; var pSeenId: [][]i32 = []
+        var pSeenOp: [][]byte = []; var pSeenA: [][]i32 = []; var pSeenB: [][]i32 = []; var pSeenId: [][]i32 = []; var pSeenExp: [][]u32 = []
+        var pTaAddr: [][]u64 = []; var pTaBase: [][]i32 = []
         for _b in 0..nb {
-            append(mut &pSeenOp, []); append(mut &pSeenA, []); append(mut &pSeenB, []); append(mut &pSeenId, [])
+            append(mut &pSeenOp, []); append(mut &pSeenA, []); append(mut &pSeenB, []); append(mut &pSeenId, []); append(mut &pSeenExp, [])
+            append(mut &pTaAddr, []); append(mut &pTaBase, [])
         }
         for b in 0..nb {
-            var sOp: []byte = withCapacity(24); var sA: []i32 = withCapacity(24); var sB: []i32 = withCapacity(24); var sId: []i32 = withCapacity(24)
+            var sOp: []byte = withCapacity(24); var sA: []i32 = withCapacity(24); var sB: []i32 = withCapacity(24); var sId: []i32 = withCapacity(24); var sExp: []u32 = withCapacity(24)
+            var tAddr: []u64 = withCapacity(8); var tBase: []i32 = withCapacity(8)
             if b > 0 && idom[b] >= 0 && idom[b] < b {
                 let dom = idom[b]
+                // Shared TypedArray C-heap base pointers NEVER move on GC -> inherit unconditionally down idom!
+                for ti in 0..len(pTaAddr[dom]) {
+                    append(mut &tAddr, pTaAddr[dom][ti]); append(mut &tBase, pTaBase[dom][ti])
+                }
                 let isDir = len(g.blocks[b].preds) == 1 && g.blocks[b].preds[0] == dom && !g.blocks[b].isLoopHeader
                 let scanEnd = if g.blocks[b].isLoopHeader && g.blocks[b].loopEndBlk >= b { g.blocks[b].loopEndBlk + 1 } else { b }
                 var spB = false; var shB = false; var upvB = false; var lenB = false
@@ -8896,7 +9044,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                     if shB && (sop == L2_CHECK_SHAPE || sop == L2_CHECK_SLOT_CONTRACT || sop == L2_CHECK_CAP7) { continue }
                     if upvB && sop == L2_LD_UPVAL { continue }
                     if lenB && (sop == L2_LD_ARR_DATA || sop == L2_LD_ARR_LEN || sop == L2_CHECK_ARR_PURE) { continue }
-                    append(mut &sOp, sop); append(mut &sA, pSeenA[dom][si]); append(mut &sB, pSeenB[dom][si]); append(mut &sId, pSeenId[dom][si])
+                    append(mut &sOp, sop); append(mut &sA, pSeenA[dom][si]); append(mut &sB, pSeenB[dom][si]); append(mut &sId, pSeenId[dom][si]); append(mut &sExp, pSeenExp[dom][si])
                 }
             }
             for ni in 0..len(g.blocks[b].nodes) {
@@ -8904,13 +9052,13 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                 let nd = g.nodes[nid]; let op = nd.op
                 if op == L2_NOP || (nd.flags & NF_DEAD) != u16(0) { continue }
                 if (nd.flags & NF_SAFEPOINT) != u16(0) {
-                    var nOp: []byte = []; var nA: []i32 = []; var nB: []i32 = []; var nId: []i32 = []
+                    var nOp: []byte = []; var nA: []i32 = []; var nB: []i32 = []; var nId: []i32 = []; var nExp: []u32 = []
                     for si in 0..len(sOp) {
                         if sOp[si] == L2_CHECK_I32 || sOp[si] == L2_CHECK_F64 || sOp[si] == L2_CHECK_LE_I32 {
-                            append(mut &nOp, sOp[si]); append(mut &nA, sA[si]); append(mut &nB, sB[si]); append(mut &nId, sId[si])
+                            append(mut &nOp, sOp[si]); append(mut &nA, sA[si]); append(mut &nB, sB[si]); append(mut &nId, sId[si]); append(mut &nExp, sExp[si])
                         }
                     }
-                    sOp = nOp; sA = nA; sB = nB; sId = nId
+                    sOp = nOp; sA = nA; sB = nB; sId = nId; sExp = nExp
                     continue
                 }
                 if op == L2_ST_UPVAL {
@@ -8929,9 +9077,14 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                     let rb = if op == L2_CHECK_LE_I32 || op == L2_CHECK_NE_PTR { resolveRepl(&repl2, nd.b) }
                              else if op == L2_LD_UPVAL { i32((int(nd.b) << 16) | (int(nd.c) & 0xFFFF)) }
                              else { nd.b }
+                    let curExp = if op == L2_LD_TA_DATA { u32(nd.imm64 & u64(0xFFFFFFFF)) } else { u32(0) }
                     var hit = i32(-1)
                     for si in 0..len(sOp) {
-                        if sOp[si] == op && sA[si] == ra && sB[si] == rb { hit = sId[si]; break }
+                        if sOp[si] == op && sA[si] == ra && sB[si] == rb {
+                            if op != L2_LD_TA_DATA || curExp == u32(0) || sExp[si] == curExp {
+                                hit = sId[si]; break
+                            }
+                        }
                     }
                     if hit >= i32(0) {
                         if op == L2_CHECK_SHAPE || op == L2_CHECK_CAP7 || op == L2_CHECK_LE_I32 || op == L2_CHECK_ARR_PURE || op == L2_CHECK_NE_PTR {
@@ -8941,10 +9094,31 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                         }
                         continue
                     }
-                    append(mut &sOp, op); append(mut &sA, ra); append(mut &sB, rb); append(mut &sId, i32(nid))
+                    if op == L2_LD_TA_DATA && nd.rep == REP_RAW64 {
+                        let taAddr = inferLiveTaInfo(vm, g, ctx, ra).addr
+                        if taAddr != u64(0) {
+                            var baseHit = i32(-1)
+                            for ti in 0..len(tAddr) {
+                                if tAddr[ti] == taAddr { baseHit = tBase[ti]; break }
+                            }
+                            if baseHit >= i32(0) {
+                                // Collapse secondary TypedArray view (`HEAP8/16/32/...`) onto dominating shared base GPR!
+                                g.nodes[nid].rep = REP_NONE
+                                g.nodes[nid].c = baseHit
+                                g.nodes[nid].imm64 = g.nodes[nid].imm64 | (u64(1) << 32)
+                                repl2[nid] = baseHit
+                                anyRepl2 = true
+                                append(mut &sOp, op); append(mut &sA, ra); append(mut &sB, rb); append(mut &sId, baseHit); append(mut &sExp, curExp)
+                                continue
+                            }
+                            append(mut &tAddr, taAddr); append(mut &tBase, i32(nid))
+                        }
+                    }
+                    append(mut &sOp, op); append(mut &sA, ra); append(mut &sB, rb); append(mut &sId, i32(nid)); append(mut &sExp, curExp)
                 }
             }
-            pSeenOp[b] = sOp; pSeenA[b] = sA; pSeenB[b] = sB; pSeenId[b] = sId
+            pSeenOp[b] = sOp; pSeenA[b] = sA; pSeenB[b] = sB; pSeenId[b] = sId; pSeenExp[b] = sExp
+            pTaAddr[b] = tAddr; pTaBase[b] = tBase
         }
         if anyRepl2 { replaceNodeRefs(g, &repl2) }
     }
@@ -9053,7 +9227,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                                        op == L2_ST_ELEM || op == L2_LD_ELEM_DENSE || op == L2_ST_ELEM_DENSE ||
                                        op == L2_LD_ELEM_F64_PURE || op == L2_LD_ELEM_I32_PURE ||
                                        op == L2_ST_ELEM_F64_PURE || op == L2_ST_ELEM_I32_PURE ||
-                                       op == L2_LD_TA_ELEM_I32 || op == L2_LD_TA_ELEM_F64 ||
+                                       op == L2_LD_TA_DATA || op == L2_LD_TA_ELEM_I32 || op == L2_LD_TA_ELEM_F64 ||
                                        op == L2_ST_TA_ELEM_I32 || op == L2_ST_TA_ELEM_F64 ||
                                        op == L2_ALU_F64_ELEM || op == L2_STR_SUBSTRING || op == L2_ST_PROP_POLY || op == L2_ST_PROP_SLOW
                             if hasC && nd.c >= i32(0) && int(nd.c) < sNn && !inDef[int(nd.c)] { inUses[int(nd.c)] += 1 }
@@ -9159,7 +9333,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                                            op == L2_ST_ELEM || op == L2_LD_ELEM_DENSE || op == L2_ST_ELEM_DENSE ||
                                            op == L2_LD_ELEM_F64_PURE || op == L2_LD_ELEM_I32_PURE ||
                                            op == L2_ST_ELEM_F64_PURE || op == L2_ST_ELEM_I32_PURE ||
-                                           op == L2_LD_TA_ELEM_I32 || op == L2_LD_TA_ELEM_F64 ||
+                                           op == L2_LD_TA_DATA || op == L2_LD_TA_ELEM_I32 || op == L2_LD_TA_ELEM_F64 ||
                                            op == L2_ST_TA_ELEM_I32 || op == L2_ST_TA_ELEM_F64 ||
                                            op == L2_ALU_F64_ELEM || op == L2_STR_SUBSTRING || op == L2_ST_PROP_POLY || op == L2_ST_PROP_SLOW
                                 if hasC && nd.c >= i32(0) && int(nd.c) < sNn && splitMap[int(nd.c)] >= i32(0) { g.nodes[id].c = splitMap[int(nd.c)] }
@@ -9531,7 +9705,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                    op == L2_ST_ELEM || op == L2_LD_ELEM_DENSE || op == L2_ST_ELEM_DENSE ||
                    op == L2_LD_ELEM_F64_PURE || op == L2_LD_ELEM_I32_PURE ||
                    op == L2_ST_ELEM_F64_PURE || op == L2_ST_ELEM_I32_PURE ||
-                   op == L2_LD_TA_ELEM_I32 || op == L2_LD_TA_ELEM_F64 ||
+                   op == L2_LD_TA_DATA || op == L2_LD_TA_ELEM_I32 || op == L2_LD_TA_ELEM_F64 ||
                    op == L2_ST_TA_ELEM_I32 || op == L2_ST_TA_ELEM_F64 ||
                    op == L2_ALU_F64_ELEM || op == L2_STR_SUBSTRING || op == L2_ST_PROP_POLY || op == L2_ST_PROP_SLOW
         if hasC && nd.c >= i32(0) && int(nd.c) < foldNn { totalUses[int(nd.c)] += 1 }
@@ -9855,7 +10029,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                        op == L2_ST_ELEM || op == L2_LD_ELEM_DENSE || op == L2_ST_ELEM_DENSE ||
                        op == L2_LD_ELEM_F64_PURE || op == L2_LD_ELEM_I32_PURE ||
                        op == L2_ST_ELEM_F64_PURE || op == L2_ST_ELEM_I32_PURE ||
-                       op == L2_LD_TA_ELEM_I32 || op == L2_LD_TA_ELEM_F64 ||
+                       op == L2_LD_TA_DATA || op == L2_LD_TA_ELEM_I32 || op == L2_LD_TA_ELEM_F64 ||
                        op == L2_ST_TA_ELEM_I32 || op == L2_ST_TA_ELEM_F64 ||
                        op == L2_ALU_F64_ELEM || op == L2_STR_SUBSTRING || op == L2_ST_PROP_POLY || op == L2_ST_PROP_SLOW
             if hasC && nd.c >= i32(0) && int(nd.c) < uNn { ushrUsed[int(nd.c)] = true }
@@ -9976,7 +10150,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                        op == L2_ST_ELEM || op == L2_LD_ELEM_DENSE || op == L2_ST_ELEM_DENSE ||
                        op == L2_LD_ELEM_F64_PURE || op == L2_LD_ELEM_I32_PURE ||
                        op == L2_ST_ELEM_F64_PURE || op == L2_ST_ELEM_I32_PURE ||
-                       op == L2_LD_TA_ELEM_I32 || op == L2_LD_TA_ELEM_F64 ||
+                       op == L2_LD_TA_DATA || op == L2_LD_TA_ELEM_I32 || op == L2_LD_TA_ELEM_F64 ||
                        op == L2_ST_TA_ELEM_I32 || op == L2_ST_TA_ELEM_F64 ||
                        op == L2_ALU_F64_ELEM || op == L2_STR_SUBSTRING || op == L2_ST_PROP_POLY || op == L2_ST_PROP_SLOW
             if hasC && nd.c >= i32(0) && int(nd.c) < tNn { pinned[int(nd.c)] = true }
@@ -10038,6 +10212,31 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
             replaceNodeRefs(g, &bitRepl)
         }
     }
+
+    // 4f. Function-Wide Mask/Shift/Byte-Range/Const TypedArray BCE (Oracle 2):
+    //     When `lenId` is `L2_CONST_I32(taLen)` (guarded by `L2_LD_TA_DATA` expLen), prove `0 <= idx + dispElem < taLen`
+    //     and eliminate both the bounds check (`NF_NO_BOUNDS`) and cold deopt stub (`~NF_DEOPT`)!
+    for i in 0..tNn {
+        let nd = g.nodes[i]; let op = nd.op
+        if (nd.flags & (NF_DEAD | NF_NO_BOUNDS)) != u16(0) { continue }
+        let isLd = op == L2_LD_TA_ELEM_I32 || op == L2_LD_TA_ELEM_F64
+        let isSt = op == L2_ST_TA_ELEM_I32 || op == L2_ST_TA_ELEM_F64
+        if !isLd && !isSt { continue }
+        let lenId = if isLd { int(nd.a) } else { int(nd.imm64 & u64(0xFFFFFFFF)) }
+        if lenId < 0 || lenId >= len(g.nodes) || g.nodes[lenId].op != L2_CONST_I32 { continue }
+        let taLen = int(g.nodes[lenId].a)
+        if taLen <= 0 { continue }
+        let immOff = if isLd { int(i32(nd.imm64 >> 16)) } else { 0 }
+        let dispElem = (if (nd.flags & NF_IDX_MINUS1) != u16(0) { -1 } else { 0 }) + immOff
+        if dispElem < 0 { continue }
+        let idxId = if isLd { nd.c } else { nd.b }
+        let ub = provenU32UpperBound(g, idxId, 6)
+        if ub >= 0 && ub <= taLen - 1 - dispElem {
+            g.nodes[i].flags = g.nodes[i].flags | NF_NO_BOUNDS
+            let noDeopt = op != L2_LD_TA_ELEM_I32 || ((nd.imm64 & u64(0xFF)) != u64(6) || ((nd.imm64 >> 8) & u64(1)) != u64(0))
+            if noDeopt { g.nodes[i].flags = g.nodes[i].flags & (~NF_DEOPT) }
+        }
+    }
 }
 
 // ---------------------------------------------------------------- Backward-Scan Liveness, DCE & Register Allocator
@@ -10095,7 +10294,7 @@ fn markNodeUses(g: &L2Graph, nid: int, mark: &fn(int)) {
                    op == L2_ST_ELEM || op == L2_LD_ELEM_DENSE || op == L2_ST_ELEM_DENSE ||
                    op == L2_LD_ELEM_F64_PURE || op == L2_LD_ELEM_I32_PURE ||
                    op == L2_ST_ELEM_F64_PURE || op == L2_ST_ELEM_I32_PURE ||
-                   op == L2_LD_TA_ELEM_I32 || op == L2_LD_TA_ELEM_F64 ||
+                   op == L2_LD_TA_DATA || op == L2_LD_TA_ELEM_I32 || op == L2_LD_TA_ELEM_F64 ||
                    op == L2_ST_TA_ELEM_I32 || op == L2_ST_TA_ELEM_F64 ||
                    op == L2_ALU_F64_ELEM || op == L2_STR_SUBSTRING || op == L2_ST_PROP_POLY || op == L2_ST_PROP_SLOW
         if hasC && nd.c >= i32(0) { mark(int(nd.c)) }
@@ -10282,7 +10481,7 @@ fn runBackwardScanRegalloc(g: mut &L2Graph): bool {
                                    op == L2_ST_ELEM || op == L2_LD_ELEM_DENSE || op == L2_ST_ELEM_DENSE ||
                                    op == L2_LD_ELEM_F64_PURE || op == L2_LD_ELEM_I32_PURE ||
                                    op == L2_ST_ELEM_F64_PURE || op == L2_ST_ELEM_I32_PURE ||
-                                   op == L2_LD_TA_ELEM_I32 || op == L2_LD_TA_ELEM_F64 ||
+                                   op == L2_LD_TA_DATA || op == L2_LD_TA_ELEM_I32 || op == L2_LD_TA_ELEM_F64 ||
                                    op == L2_ST_TA_ELEM_I32 || op == L2_ST_TA_ELEM_F64 ||
                                    op == L2_ALU_F64_ELEM || op == L2_STR_SUBSTRING || op == L2_ST_PROP_POLY || op == L2_ST_PROP_SLOW
                         if hasC && nd.c >= i32(0) {
@@ -10378,6 +10577,8 @@ fn runBackwardScanRegalloc(g: mut &L2Graph): bool {
     for i in 0..nn {
         let nd = g.nodes[i]
         if (nd.flags & NF_DEAD) != u16(0) || nd.rep == REP_NONE { continue }
+        // Prioritize shared TypedArray data base pointer so it stays pinned in a GPR (never spills!)
+        if nd.op == L2_LD_TA_DATA && nd.rep == REP_RAW64 { weight[i] = weight[i] * 2 + 50 }
         // Never waste GPRs on 32-bit immediate constants (`CONST_I32`, `CONST_BOOL`) — folded into ALU/CMP immediates or 1-op remat!
         if nd.op == L2_CONST_I32 || nd.op == L2_CONST_BOOL { continue }
         if (nd.flags & NF_CONST) != u16(0) && nd.rep != REP_F64 && weight[i] < 10 { continue }
@@ -10591,7 +10792,7 @@ fn runBackwardScanRegalloc(g: mut &L2Graph): bool {
                     for ci in 0..len(evPool) {
                         let r = evPool[ci]
                         let ow = gprOwner[r]
-                        if ow >= 0 && gprPrevMinDef[r] > ePos && g.nodes[ow].op != L2_PHI {
+                        if ow >= 0 && gprPrevMinDef[r] > ePos && g.nodes[ow].op != L2_PHI && g.nodes[ow].op != L2_LD_TA_DATA {
                             let owSpan = int(g.nodes[ow].lastUsePos) - int(g.nodes[ow].defPos)
                             if owSpan >= minOwSpan && (weight[ow] < bestShortW || (weight[ow] == bestShortW && owSpan > bestShortSpan)) {
                                 bestShortW = weight[ow]; bestShortSpan = owSpan; bestVictim = r
@@ -13721,15 +13922,28 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
     if op == L2_LD_TA_DATA {
         let ptrR = loadGprOrReg(g, ec, int(nd.a), x64_v3.R10)
         let taK = int(nd.b)
-        let dst = if nd.physReg >= i32(0) { int(nd.physReg) } else { x64_v3.R10 }
+        let expLen = int(nd.imm64 & u64(0xFFFFFFFF))
+        let hasSameBase = (nd.imm64 & (u64(1) << 32)) != u64(0)
         ec.hb.cmpMem32ImmSib(x64_v3.R14, ptrR, 1, 0, int(js_cage.SCHEMA_TYPED_ARRAY))
         addHotDeopt(ec, ec.hb.jccRel32(x64_v3.CC_NE), snap)
         ec.hb.movLoad32Sib(x64_v3.R11, x64_v3.R14, ptrR, 1, 4)
         ec.hb.shr32Imm(x64_v3.R11, 24)
         ec.hb.cmp32Imm(x64_v3.R11, taK)
         addHotDeopt(ec, ec.hb.jccRel32(x64_v3.CC_NE), snap)
-        ec.hb.movLoad64Sib(dst, x64_v3.R14, ptrR, 1, 32)
-        if nd.physReg < i32(0) { storeGprToNode(g, ec, nid, dst) }
+        if expLen > 0 {
+            ec.hb.cmpMem32ImmSib(x64_v3.R14, ptrR, 1, 8, expLen)
+            addHotDeopt(ec, ec.hb.jccRel32(x64_v3.CC_NE), snap)
+        }
+        if hasSameBase {
+            ec.hb.movLoad64Sib(x64_v3.R11, x64_v3.R14, ptrR, 1, 32)
+            let baseR = loadGprOrReg(g, ec, int(nd.c), x64_v3.R10)
+            ec.hb.cmpRR(x64_v3.R11, baseR)
+            addHotDeopt(ec, ec.hb.jccRel32(x64_v3.CC_NE), snap)
+        } else {
+            let dst = if nd.physReg >= i32(0) { int(nd.physReg) } else { x64_v3.R10 }
+            ec.hb.movLoad64Sib(dst, x64_v3.R14, ptrR, 1, 32)
+            if nd.physReg < i32(0) { storeGprToNode(g, ec, nid, dst) }
+        }
         return
     }
     if op == L2_LD_TA_ELEM_I32 {
@@ -13740,9 +13954,14 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
         let disp = (if (nd.flags & NF_IDX_MINUS1) != u16(0) { -bpe } else { 0 }) + immOff * bpe
         let dst = if nd.physReg >= i32(0) { int(nd.physReg) } else { x64_v3.R10 }
         if (nd.flags & NF_NO_BOUNDS) == u16(0) {
-            let lenR = loadGprOrReg(g, ec, int(nd.a), x64_v3.R10)
+            let lenId = int(nd.a)
             let idxR = loadGprOrReg(g, ec, int(nd.c), x64_v3.R11)
-            ec.hb.cmp32RR(idxR, lenR)
+            if g.nodes[lenId].op == L2_CONST_I32 {
+                ec.hb.cmp32Imm(idxR, int(g.nodes[lenId].a))
+            } else {
+                let lenR = loadGprOrReg(g, ec, lenId, x64_v3.R10)
+                ec.hb.cmp32RR(idxR, lenR)
+            }
             addHotDeopt(ec, ec.hb.jccRel32(x64_v3.CC_AE), snap)
         }
         let dataR = loadGprOrReg(g, ec, int(nd.b), x64_v3.R10)
@@ -13768,9 +13987,14 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
         let disp = (if (nd.flags & NF_IDX_MINUS1) != u16(0) { -bpe } else { 0 }) + immOff * bpe
         let xd = if nd.physReg >= i32(0) { int(nd.physReg) } else { 0 }
         if (nd.flags & NF_NO_BOUNDS) == u16(0) {
-            let lenR = loadGprOrReg(g, ec, int(nd.a), x64_v3.R10)
+            let lenId = int(nd.a)
             let idxR = loadGprOrReg(g, ec, int(nd.c), x64_v3.R11)
-            ec.hb.cmp32RR(idxR, lenR)
+            if g.nodes[lenId].op == L2_CONST_I32 {
+                ec.hb.cmp32Imm(idxR, int(g.nodes[lenId].a))
+            } else {
+                let lenR = loadGprOrReg(g, ec, lenId, x64_v3.R10)
+                ec.hb.cmp32RR(idxR, lenR)
+            }
             addHotDeopt(ec, ec.hb.jccRel32(x64_v3.CC_AE), snap)
         }
         let dataR = loadGprOrReg(g, ec, int(nd.b), x64_v3.R10)
@@ -13801,14 +14025,33 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
         let bpe = if taK <= 2 { 1 } else if taK <= 4 { 2 } else { 4 }
         let disp = if (nd.flags & NF_IDX_MINUS1) != u16(0) { -bpe } else { 0 }
         if (nd.flags & NF_NO_BOUNDS) == u16(0) {
-            let lenR = loadGprOrReg(g, ec, lenId, x64_v3.R10)
             let idxR = loadGprOrReg(g, ec, idxId, x64_v3.R11)
-            ec.hb.cmp32RR(idxR, lenR)
+            if g.nodes[lenId].op == L2_CONST_I32 {
+                ec.hb.cmp32Imm(idxR, int(g.nodes[lenId].a))
+            } else {
+                let lenR = loadGprOrReg(g, ec, lenId, x64_v3.R10)
+                ec.hb.cmp32RR(idxR, lenR)
+            }
             addHotDeopt(ec, ec.hb.jccRel32(x64_v3.CC_AE), snap)
         }
-        if g.nodes[dataId].physReg >= i32(0) && g.nodes[idxId].physReg >= i32(0) {
-            let dR = int(g.nodes[dataId].physReg); let iR = int(g.nodes[idxId].physReg)
+        if g.nodes[dataId].physReg >= i32(0) {
+            let dR = int(g.nodes[dataId].physReg)
+            let iR = loadGprOrReg(g, ec, idxId, x64_v3.R11)
             let vR = loadGprOrReg(g, ec, valId, x64_v3.R10)
+            if bpe == 1 { ec.hb.movStore8Sib(dR, iR, 1, disp, vR) }
+            else if bpe == 2 { ec.hb.movStore16Sib(dR, iR, 2, disp, vR) }
+            else { ec.hb.movStore32Sib(dR, iR, 4, disp, vR) }
+        } else if g.nodes[idxId].physReg >= i32(0) {
+            let iR = int(g.nodes[idxId].physReg)
+            let dR = loadGprOrReg(g, ec, dataId, x64_v3.R11)
+            let vR = loadGprOrReg(g, ec, valId, x64_v3.R10)
+            if bpe == 1 { ec.hb.movStore8Sib(dR, iR, 1, disp, vR) }
+            else if bpe == 2 { ec.hb.movStore16Sib(dR, iR, 2, disp, vR) }
+            else { ec.hb.movStore32Sib(dR, iR, 4, disp, vR) }
+        } else if g.nodes[valId].physReg >= i32(0) {
+            let vR = int(g.nodes[valId].physReg)
+            let dR = loadGprOrReg(g, ec, dataId, x64_v3.R10)
+            let iR = loadGprOrReg(g, ec, idxId, x64_v3.R11)
             if bpe == 1 { ec.hb.movStore8Sib(dR, iR, 1, disp, vR) }
             else if bpe == 2 { ec.hb.movStore16Sib(dR, iR, 2, disp, vR) }
             else { ec.hb.movStore32Sib(dR, iR, 4, disp, vR) }
@@ -13832,9 +14075,13 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
         let bpe = if taK == 7 { 4 } else { 8 }
         let disp = if (nd.flags & NF_IDX_MINUS1) != u16(0) { -bpe } else { 0 }
         if (nd.flags & NF_NO_BOUNDS) == u16(0) {
-            let lenR = loadGprOrReg(g, ec, lenId, x64_v3.R10)
             let idxR = loadGprOrReg(g, ec, idxId, x64_v3.R11)
-            ec.hb.cmp32RR(idxR, lenR)
+            if g.nodes[lenId].op == L2_CONST_I32 {
+                ec.hb.cmp32Imm(idxR, int(g.nodes[lenId].a))
+            } else {
+                let lenR = loadGprOrReg(g, ec, lenId, x64_v3.R10)
+                ec.hb.cmp32RR(idxR, lenR)
+            }
             addHotDeopt(ec, ec.hb.jccRel32(x64_v3.CC_AE), snap)
         }
         let xv = loadXmmOrReg(g, ec, valId, 0)
