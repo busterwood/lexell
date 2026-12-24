@@ -14,11 +14,52 @@
 //      - Belady eviction + PHI register coalescing + GC-safe JS frame spill slots for call-crossing refs
 //   5. Clean x86-64-v3 Hot/Cold Codegen + Exact Cold Deopt Materialization Stubs -> SLOW_DEOPT
 
+import "percell"
+import "percell_keys"
 import "./x64_v3"
 import "./js_val"
 import "./js_cage"
 import "./js_bc"
 import "./js_vm"
+
+// ---------------------------------------------------------------- Tracing & IR Dump Config
+
+type T2Stats = record {
+    trace: bool
+    dumpTarget: str
+}
+
+fn withT2Stats(f: &fn(mut &T2Stats)) {
+    percell.with[T2Stats](percell_keys.JS_T2_STATS,
+        fn(): T2Stats { return T2Stats{trace: false, dumpTarget: ""} },
+        f)
+}
+
+pub fn setTraceT2(on: bool) {
+    withT2Stats(fn(s: mut &T2Stats) { s.trace = on })
+}
+
+pub fn traceT2Enabled(): bool {
+    var on = false
+    withT2Stats(fn(s: mut &T2Stats) { on = s.trace })
+    return on
+}
+
+pub fn setL2DumpTarget(name: str) {
+    withT2Stats(fn(s: mut &T2Stats) { s.dumpTarget = name.clone() })
+}
+
+pub fn l2DumpMatches(name: &str): bool {
+    var hit = false
+    withT2Stats(fn(s: mut &T2Stats) {
+        if len(s.dumpTarget) > 0 && (s.dumpTarget == "*" || s.dumpTarget == name) { hit = true }
+    })
+    return hit
+}
+
+pub fn dumpTraceStats() {
+    // Legacy js_t2_loop stats removed; L2 emits [L2-OK]/[L2-BAIL]/[L2-OSR] inline when --t2-trace is set.
+}
 
 // ---------------------------------------------------------------- Public Bridge / Result Types
 
@@ -122,6 +163,9 @@ pub type L2CompileResult = record {
     pub regsUsed: int
     pub spillsUsed: int
     pub foldedGlobalSyms: []u32
+    pub osrPcs: []int
+    pub osrOffs: []int
+    pub loopCount: int
 }
 
 fn emptyResult(reason: str): L2CompileResult {
@@ -130,7 +174,7 @@ fn emptyResult(reason: str): L2CompileResult {
         hb: x64_v3.newBuf(0), cb: x64_v3.newBuf(0),
         coldLinks: [], hotLinks: [], directCalls: [], switchPatches: [],
         extraGcSlots: 0, nodeCount: 0, regsUsed: 0, spillsUsed: 0,
-        foldedGlobalSyms: []
+        foldedGlobalSyms: [], osrPcs: [], osrOffs: [], loopCount: 0
     }
 }
 
@@ -8013,6 +8057,36 @@ fn inferLiveTaInfo(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, pId: i32): LiveTa
             }
         }
     }
+    // Also recognize freshly constructed `new Int8Array(n)` .. `new Float64Array(n)` (`L2_NEW_CALL_GENERIC`)
+    // even when compiling before the allocation has executed (e.g. single-call OSR entry like A19)!
+    var cur = pId
+    if cur >= i32(0) && int(cur) < len(g.nodes) && g.nodes[int(cur)].op == L2_CHECK_OBJ {
+        cur = g.nodes[int(cur)].a
+    }
+    if cur >= i32(0) && int(cur) < len(g.nodes) && g.nodes[int(cur)].op == L2_NEW_CALL_GENERIC {
+        let nd = g.nodes[int(cur)]
+        let calId = g.callArgs[int(nd.a)]
+        let calVal = resolveLiveVal(vm, g, ctx, calId, 8)
+        if js_val.isObj(calVal) {
+            let cOff = js_val.asObjOff(calVal)
+            if vm.h.cellShape(cOff) == js_cage.SCHEMA_NATIVE_FN {
+                let natId = vm.h.cellAuxRaw(cOff)
+                if natId >= js_vm.NAT_TA_I8 && natId <= js_vm.NAT_TA_F64 {
+                    var taLen = 0
+                    if nd.b >= i32(1) {
+                        var lenId = g.callArgs[int(nd.a) + 1]
+                        if lenId >= i32(0) && g.nodes[int(lenId)].op == L2_BOX_I32 {
+                            lenId = g.nodes[int(lenId)].a
+                        }
+                        if lenId >= i32(0) && g.nodes[int(lenId)].op == L2_CONST_I32 && g.nodes[int(lenId)].a >= i32(0) {
+                            taLen = int(g.nodes[int(lenId)].a)
+                        }
+                    }
+                    return LiveTaInfo { kind: int(natId - js_vm.NAT_TA_I8), len: taLen, addr: u64(0) }
+                }
+            }
+        }
+    }
     return LiveTaInfo { kind: -1, len: 0, addr: u64(0) }
 }
 
@@ -13161,6 +13235,8 @@ type L2EmitCtx = record {
     coldSoftDeoptPatches: []int
     coldSoftDeoptSnapIds: []int
     excRetPatches: []int    // hot patch offsets to shared cold exception return
+    osrPcs: []int           // bytecode loop-header PCs with valid L2 OSR stubs
+    osrOffs: []int          // cold-buffer offsets of the L2 OSR entry stubs
 }
 
 fn emitL2Epilogue(b: mut &x64_v3.Buf, frameBytes: int, usedMask: u32) {
@@ -20195,6 +20271,801 @@ fn emitJccForF64(b: mut &x64_v3.Buf, xl: int, xr: int, ck: int): int {
     }
 }
 
+// ---------------------------------------------------------------- Tier-1 -> L2 OSR Entry Stubs
+
+const OSR_KIND_LOAD_SLOT: byte = 1 // load boxed JsVal from [RBX + vr*8] (or saved entry RAX if vr == -1) & unbox/guard
+const OSR_KIND_CONST: byte     = 2 // constant imm32/imm64/f64 bits
+const OSR_KIND_OP: byte        = 3 // rematerialized pure/guard/load op from temp slots
+
+type OsrStep = value record {
+    nid: i32
+    kind: byte
+    slot: i32 // bytecode slot for OSR_KIND_LOAD_SLOT (-1 = savedAccOff)
+}
+
+fn isOsrRematOp(op: byte): bool {
+    return op == L2_CONST_I32 || op == L2_CONST_F64 || op == L2_CONST_VAL || op == L2_CONST_BOOL ||
+           op == L2_CHECK_I32 || op == L2_CHECK_F64 || op == L2_CHECK_OBJ ||
+           op == L2_CHECK_SHAPE || op == L2_CHECK_SHAPE_POLY || op == L2_CHECK_CAP7 ||
+           op == L2_CHECK_ARR_PURE || op == L2_CHECK_SLOT_CONTRACT ||
+           op == L2_CHECK_LE_I32 || op == L2_CHECK_NE_PTR || op == L2_CLEAR_ARR_FLAGS ||
+           op == L2_I32_TO_F64 || op == L2_BOX_I32 || op == L2_BOX_F64 || op == L2_BOX_PTR || op == L2_BOX_BOOL ||
+           op == L2_LD_ARR_LEN || op == L2_LD_ARR_DATA || op == L2_LD_TA_DATA ||
+           op == L2_LD_SLOT || op == L2_LD_SLOT_I32 || op == L2_LD_SLOT_F64 || op == L2_LD_GLOBAL ||
+           op == L2_ADD_I32 || op == L2_SUB_I32 || op == L2_MUL_I32 || op == L2_ADD_I32_IMM ||
+           op == L2_NEG_I32 || op == L2_BIT_AND || op == L2_BIT_OR || op == L2_BIT_XOR || op == L2_BIT_NOT ||
+           op == L2_SHL_I32 || op == L2_SHR_I32 || op == L2_USHR_I32 || op == L2_ROR_I32 ||
+           op == L2_COPY_I32 || op == L2_COPY_F64 ||
+           op == L2_ADD_F64 || op == L2_SUB_F64 || op == L2_MUL_F64 || op == L2_DIV_F64 || op == L2_NEG_F64
+}
+
+fn osrPlanNode(
+    g: &L2Graph,
+    nid: int,
+    nodeBlk: &[]int,
+    hdrSlotOf: &[]int,
+    tempIdx: mut &[]int,
+    visiting: mut &[]bool,
+    plan: mut &[]OsrStep,
+    depth: int
+): bool {
+    if nid < 0 || nid >= len(g.nodes) { return false }
+    if tempIdx[nid] >= 0 { return true }
+    if visiting[nid] || depth > 24 { return false }
+    let nd = g.nodes[nid]
+    let op = nd.op
+    if op == L2_NOP || (nd.flags & NF_DEAD) != u16(0) { return true }
+
+    // Constants are always trivially rematerializable.
+    if op == L2_CONST_I32 || op == L2_CONST_F64 || op == L2_CONST_VAL || op == L2_CONST_BOOL {
+        tempIdx[nid] = len(plan)
+        append(mut &plan, OsrStep{nid: i32(nid), kind: OSR_KIND_CONST, slot: i32(0)})
+        return true
+    }
+
+    // Values mapped directly to a live bytecode slot at loop header H (incl. H's own PHIs!)
+    let vr = hdrSlotOf[nid]
+    if vr >= -1 && nd.rep != REP_RAW64 && nd.rep != REP_NONE {
+        tempIdx[nid] = len(plan)
+        append(mut &plan, OsrStep{nid: i32(nid), kind: OSR_KIND_LOAD_SLOT, slot: i32(vr)})
+        return true
+    }
+
+    if op == L2_PHI || !isOsrRematOp(op) { return false }
+    visiting[nid] = true
+
+    // Recursively ensure every value operand is planned before `nid`.
+    var ok = true
+    if op == L2_CHECK_SLOT_CONTRACT || op == L2_LD_GLOBAL {
+        // no node operands
+    } else {
+        if nd.a >= i32(0) {
+            if !osrPlanNode(g, int(nd.a), nodeBlk, hdrSlotOf, mut &tempIdx, mut &visiting, mut &plan, depth + 1) { ok = false }
+        }
+        let hasB = op == L2_ADD_I32 || op == L2_SUB_I32 || op == L2_MUL_I32 ||
+                   op == L2_BIT_AND || op == L2_BIT_OR || op == L2_BIT_XOR ||
+                   op == L2_SHL_I32 || op == L2_SHR_I32 || op == L2_USHR_I32 ||
+                   op == L2_ADD_F64 || op == L2_SUB_F64 || op == L2_MUL_F64 || op == L2_DIV_F64 ||
+                   op == L2_CHECK_LE_I32 || op == L2_CHECK_NE_PTR
+        if ok && hasB && nd.b >= i32(0) {
+            if !osrPlanNode(g, int(nd.b), nodeBlk, hdrSlotOf, mut &tempIdx, mut &visiting, mut &plan, depth + 1) { ok = false }
+        }
+        if ok && op == L2_LD_TA_DATA && (nd.imm64 & (u64(1) << 32)) != u64(0) && nd.c >= i32(0) {
+            if !osrPlanNode(g, int(nd.c), nodeBlk, hdrSlotOf, mut &tempIdx, mut &visiting, mut &plan, depth + 1) { ok = false }
+        }
+    }
+    visiting[nid] = false
+    if !ok { return false }
+    tempIdx[nid] = len(plan)
+    append(mut &plan, OsrStep{nid: i32(nid), kind: OSR_KIND_OP, slot: i32(0)})
+    return true
+}
+
+fn emitOsrUnguardSlot(cb: mut &x64_v3.Buf, rep: byte, pBails: mut &[]int) {
+    // Expects boxed JsVal in R10; writes unboxed result to R10 (for REP_F64, IEEE-754 bits in R10!).
+    if rep == REP_VAL { return }
+    if rep == REP_I32 {
+        cb.movRR(x64_v3.R11, x64_v3.R10)
+        cb.shrImm(x64_v3.R11, 48)
+        cb.cmp32Imm(x64_v3.R11, int(js_val.TAG16_INT))
+        append(mut &pBails, cb.jccRel32(x64_v3.CC_NE))
+        cb.mov32RR(x64_v3.R10, x64_v3.R10)
+        return
+    }
+    if rep == REP_PTR {
+        cb.movRR(x64_v3.R11, x64_v3.R10)
+        cb.shrImm(x64_v3.R11, 48)
+        cb.cmp32Imm(x64_v3.R11, int(js_val.TAG16_OBJ))
+        append(mut &pBails, cb.jccRel32(x64_v3.CC_NE))
+        cb.mov32RR(x64_v3.R10, x64_v3.R10)
+        return
+    }
+    if rep == REP_BOOL {
+        cb.movImm64(x64_v3.R11, js_val.JS_TRUE)
+        cb.cmpRR(x64_v3.R10, x64_v3.R11)
+        let pT = cb.jccRel32(x64_v3.CC_E)
+        cb.movImm64(x64_v3.R11, js_val.JS_FALSE)
+        cb.cmpRR(x64_v3.R10, x64_v3.R11)
+        append(mut &pBails, cb.jccRel32(x64_v3.CC_NE))
+        cb.xor32RR(x64_v3.R10, x64_v3.R10)
+        let pDone = cb.jmpRel32()
+        cb.patchRel32(pT, cb.pos())
+        cb.movImm32(x64_v3.R10, 1)
+        cb.patchRel32(pDone, cb.pos())
+        return
+    }
+    if rep == REP_F64 {
+        cb.movRR(x64_v3.R11, x64_v3.R10)
+        cb.shrImm(x64_v3.R11, 48)
+        cb.and32Imm(x64_v3.R11, 0x7FFF)
+        cb.cmp32Imm(x64_v3.R11, 0x7FF7)
+        let pOkF = cb.jccRel32(x64_v3.CC_BE)
+        cb.movRR(x64_v3.R11, x64_v3.R10)
+        cb.shrImm(x64_v3.R11, 48)
+        cb.cmp32Imm(x64_v3.R11, int(js_val.TAG16_INT))
+        let pInt = cb.jccRel32(x64_v3.CC_E)
+        cb.cmp32Imm(x64_v3.R11, int(js_val.TAG16_NAN))
+        append(mut &pBails, cb.jccRel32(x64_v3.CC_NE))
+        let pDone = cb.jmpRel32()
+        cb.patchRel32(pInt, cb.pos())
+        cb.cvtsi2sdXmmR32(0, x64_v3.R10)
+        cb.movqR64Xmm(x64_v3.R10, 0)
+        cb.patchRel32(pOkF, cb.pos())
+        cb.patchRel32(pDone, cb.pos())
+        return
+    }
+}
+
+fn osrBlockDominates(g: &L2Graph, cand: int, target: int): bool {
+    if cand == target { return true }
+    if cand == 0 { return true }
+    let nb = len(g.blocks)
+    var seen = array(nb, false)
+    var stk: []int = [0]
+    seen[0] = true
+    while len(stk) > 0 {
+        let cur = pop(mut &stk)
+        if cur == target { return false }
+        let s0 = g.blocks[cur].succ0
+        if s0 >= 0 && s0 != cand && !seen[s0] { seen[s0] = true; append(mut &stk, s0) }
+        let s1 = g.blocks[cur].succ1
+        if s1 >= 0 && s1 != cand && !seen[s1] { seen[s1] = true; append(mut &stk, s1) }
+        for ei in 0..len(g.blocks[cur].extraSuccs) {
+            let sx = g.blocks[cur].extraSuccs[ei]
+            if sx >= 0 && sx != cand && !seen[sx] { seen[sx] = true; append(mut &stk, sx) }
+        }
+    }
+    return true
+}
+
+fn emitOsrEntryStubs(
+    vm: &js_vm.Vm,
+    g: &L2Graph,
+    ctx: &L2JitCtx,
+    ec: mut &L2EmitCtx,
+    blkPos: &[]int
+) {
+    let f = &vm.functions[ec.fnId]
+    let nb = len(g.blocks)
+    let nn = len(g.nodes)
+    if nn == 0 || nb == 0 { return }
+
+    var nodeBlk = array(nn, -1)
+    for b in 0..nb {
+        for pi in 0..len(g.blocks[b].phis) { nodeBlk[g.blocks[b].phis[pi]] = b }
+        for ni in 0..len(g.blocks[b].nodes) { nodeBlk[g.blocks[b].nodes[ni]] = b }
+    }
+
+    let mask = ec.usedCalleeMask
+    let gcInitSlots = if g.hasCalls { g.numGcSpills + 3 } else { g.numGcSpills }
+
+    for hdr in 0..nb {
+        if !g.blocks[hdr].isLoopHeader || g.blocks[hdr].loopEndBlk < hdr { continue }
+        let hIdx = int(g.blocks[hdr].hdrEntrySnap)
+        if hIdx < 0 || hIdx >= len(g.snaps) { continue }
+        let hdrBcPc = g.snaps[hIdx].bcPc
+        if hdrBcPc < 0 { continue }
+
+        var dupPc = false
+        for di in 0..len(ec.osrPcs) { if ec.osrPcs[di] == hdrBcPc { dupPc = true; break } }
+        if dupPc { continue }
+
+        // Reject synthetic PHIs at loop header H.
+        var badPhi = false
+        for pi in 0..len(g.blocks[hdr].phis) {
+            let pid = g.blocks[hdr].phis[pi]
+            if (g.nodes[pid].flags & NF_DEAD) != u16(0) { continue }
+            if int(g.phiVregs[int(g.nodes[pid].a)]) == -2 { badPhi = true; break }
+        }
+        if badPhi {
+            if ctx.trace { println("  [L2-OSR-SKIP] fn#" + intToStr(ec.fnId) + " " + f.name + " hdrB" + intToStr(hdr) + "@pc" + intToStr(hdrBcPc) + " (synth-phi)") }
+            continue
+        }
+
+        let endB = g.blocks[hdr].loopEndBlk
+        var inLoop = array(nb, false)
+        for b in hdr..(endB + 1) { inLoop[b] = true }
+
+        // Build nodeId -> bytecode slot mapping from hdrEntrySnap + H's PHIs.
+        var hdrSlotOf = array(nn, -999)
+        let sn = &g.snaps[hIdx]
+        for ei in 0..len(sn.entries) {
+            let en = int(sn.entries[ei].nodeId)
+            let vr = int(sn.entries[ei].vreg)
+            if en >= 0 && en < nn && hdrSlotOf[en] == -999 && vr >= 0 {
+                hdrSlotOf[en] = vr
+            }
+        }
+        if sn.accNode >= i32(0) && int(sn.accNode) < nn && hdrSlotOf[int(sn.accNode)] == -999 {
+            hdrSlotOf[int(sn.accNode)] = -1
+        }
+        for pi in 0..len(g.blocks[hdr].phis) {
+            let pid = g.blocks[hdr].phis[pi]
+            if (g.nodes[pid].flags & NF_DEAD) != u16(0) { continue }
+            hdrSlotOf[pid] = int(g.phiVregs[int(g.nodes[pid].a)])
+        }
+
+        // Collect all live-in values required by the loop body, all PHIs at H, AND every dominating
+        // value defined before H whose allocated live range [defPos, lastUsePos] crosses H!
+        var hdrPos = 0x7FFFFFFF
+        for pi in 0..len(g.blocks[hdr].phis) {
+            let pid = g.blocks[hdr].phis[pi]
+            if (g.nodes[pid].flags & NF_DEAD) == u16(0) && int(g.nodes[pid].defPos) >= 0 && int(g.nodes[pid].defPos) < hdrPos {
+                hdrPos = int(g.nodes[pid].defPos)
+            }
+        }
+        for ni in 0..len(g.blocks[hdr].nodes) {
+            let nid = g.blocks[hdr].nodes[ni]
+            if (g.nodes[nid].flags & NF_DEAD) == u16(0) && int(g.nodes[nid].defPos) >= 0 && int(g.nodes[nid].defPos) < hdrPos {
+                hdrPos = int(g.nodes[nid].defPos)
+            }
+        }
+        var needVal = array(nn, false)
+        for pi in 0..len(g.blocks[hdr].phis) {
+            let pid = g.blocks[hdr].phis[pi]
+            let pnd = g.nodes[pid]
+            if (pnd.flags & NF_DEAD) != u16(0) { continue }
+            if pnd.physReg >= i32(0) || pnd.spillSlot >= i32(0) || pnd.spillSlot <= i32(-2) {
+                needVal[pid] = true
+            }
+        }
+        if hdrPos < 0x7FFFFFFF {
+            for b in 0..hdr {
+                var blkDomChecked = false
+                var blkDom = false
+                for pi in 0..len(g.blocks[b].phis) {
+                    let nid = g.blocks[b].phis[pi]
+                    let nd = g.nodes[nid]
+                    if nd.op == L2_NOP || (nd.flags & NF_DEAD) != u16(0) { continue }
+                    if nd.physReg < i32(0) && nd.spillSlot == i32(-1) { continue }
+                    if nd.spillSlot <= i32(-10000) { continue }
+                    if int(nd.lastUsePos) >= hdrPos {
+                        if !blkDomChecked { blkDom = osrBlockDominates(g, b, hdr); blkDomChecked = true }
+                        if blkDom { needVal[nid] = true }
+                    }
+                }
+                for ni in 0..len(g.blocks[b].nodes) {
+                    let nid = g.blocks[b].nodes[ni]
+                    let nd = g.nodes[nid]
+                    if nd.op == L2_NOP || (nd.flags & NF_DEAD) != u16(0) { continue }
+                    if nd.physReg < i32(0) && nd.spillSlot == i32(-1) { continue }
+                    if nd.spillSlot <= i32(-10000) { continue }
+                    if int(nd.lastUsePos) >= hdrPos {
+                        if !blkDomChecked { blkDom = osrBlockDominates(g, b, hdr); blkDomChecked = true }
+                        if blkDom { needVal[nid] = true }
+                    }
+                }
+            }
+        }
+
+        var loopNeedsContract = false
+        var loopNeedsPureArr = false
+        var loopNeedsCap7 = false
+        for b in hdr..(endB + 1) {
+            if b != hdr {
+                for pi in 0..len(g.blocks[b].phis) {
+                    let pid = g.blocks[b].phis[pi]
+                    if (g.nodes[pid].flags & NF_DEAD) != u16(0) { continue }
+                    markNodeUses(g, pid, fn(opId: int) {
+                        if opId >= 0 && opId < nn && nodeBlk[opId] >= 0 && !inLoop[nodeBlk[opId]] &&
+                           (g.nodes[opId].flags & NF_DEAD) == u16(0) && g.nodes[opId].op != L2_NOP &&
+                           int(g.nodes[opId].lastUsePos) >= hdrPos {
+                            needVal[opId] = true
+                        }
+                    })
+                }
+            }
+            for ni in 0..len(g.blocks[b].nodes) {
+                let nid = g.blocks[b].nodes[ni]
+                let nd = g.nodes[nid]
+                if nd.op == L2_NOP || (nd.flags & NF_DEAD) != u16(0) { continue }
+                if (nd.flags & NF_CONTRACT_PURE) != u16(0) { loopNeedsContract = true }
+                if (nd.flags & NF_KNOWN_CAP7) != u16(0) { loopNeedsCap7 = true }
+                if nd.op == L2_LD_ELEM_F64_PURE || nd.op == L2_LD_ELEM_I32_PURE ||
+                   nd.op == L2_ST_ELEM_F64_PURE || nd.op == L2_ST_ELEM_I32_PURE {
+                    loopNeedsPureArr = true
+                }
+                markNodeUses(g, nid, fn(opId: int) {
+                    if opId >= 0 && opId < nn && nodeBlk[opId] >= 0 && !inLoop[nodeBlk[opId]] &&
+                       (g.nodes[opId].flags & NF_DEAD) == u16(0) && g.nodes[opId].op != L2_NOP &&
+                       int(g.nodes[opId].lastUsePos) >= hdrPos {
+                        needVal[opId] = true
+                    }
+                })
+            }
+        }
+
+        // Collect hoisted preheader guards & dominating global/contract/pure-array checks.
+        var needGuard: []int = []
+        var preHdr = -1; var outPreds = 0
+        for pi in 0..len(g.blocks[hdr].preds) {
+            let pr = g.blocks[hdr].preds[pi]
+            if !inLoop[pr] { preHdr = pr; outPreds += 1 }
+        }
+        var badPre = false
+        if outPreds == 1 && preHdr >= 0 && preHdr < hdr && g.blocks[preHdr].bcStart == g.blocks[preHdr].bcEnd {
+            for ni in 0..len(g.blocks[preHdr].nodes) {
+                let gid = g.blocks[preHdr].nodes[ni]
+                let gnd = g.nodes[gid]
+                if gnd.op == L2_NOP || gnd.op == L2_JMP || (gnd.flags & NF_DEAD) != u16(0) { continue }
+                if gnd.op == L2_CHECK_OBJ || gnd.op == L2_CHECK_I32 || gnd.op == L2_CHECK_F64 ||
+                   gnd.op == L2_CHECK_SHAPE || gnd.op == L2_CHECK_SHAPE_POLY || gnd.op == L2_CHECK_CAP7 ||
+                   gnd.op == L2_CHECK_ARR_PURE || gnd.op == L2_CHECK_SLOT_CONTRACT ||
+                   gnd.op == L2_CHECK_LE_I32 || gnd.op == L2_CHECK_NE_PTR || gnd.op == L2_CLEAR_ARR_FLAGS ||
+                   gnd.op == L2_LD_TA_DATA || gnd.op == L2_LD_ARR_DATA {
+                    append(mut &needGuard, gid)
+                } else if !isOsrRematOp(gnd.op) {
+                    badPre = true; break
+                }
+            }
+        }
+        if badPre {
+            if ctx.trace {
+                var badOps = ""
+                for ni in 0..len(g.blocks[preHdr].nodes) {
+                    let gnd = g.nodes[g.blocks[preHdr].nodes[ni]]
+                    if gnd.op != L2_NOP && gnd.op != L2_JMP && (gnd.flags & NF_DEAD) == u16(0) && !isOsrRematOp(gnd.op) {
+                        badOps = badOps + " " + intToStr(int(gnd.op))
+                    }
+                }
+                println("  [L2-OSR-SKIP] fn#" + intToStr(ec.fnId) + " " + f.name + " hdrB" + intToStr(hdr) + "@pc" + intToStr(hdrBcPc) + " (preheader-op" + badOps + ")")
+            }
+            continue
+        }
+        if loopNeedsContract || loopNeedsPureArr || loopNeedsCap7 {
+            for b in 0..hdr {
+                var blkDomChecked = false
+                var blkDom = false
+                for ni in 0..len(g.blocks[b].nodes) {
+                    let gid = g.blocks[b].nodes[ni]
+                    let gnd = g.nodes[gid]
+                    if (gnd.flags & NF_DEAD) != u16(0) { continue }
+                    var want = false
+                    if loopNeedsContract && gnd.op == L2_CHECK_SLOT_CONTRACT {
+                        want = true
+                    } else if loopNeedsPureArr && gnd.op == L2_CHECK_ARR_PURE && gnd.a >= i32(0) {
+                        want = true
+                    } else if loopNeedsCap7 && gnd.op == L2_CHECK_CAP7 && gnd.a >= i32(0) {
+                        let pa = int(gnd.a)
+                        want = hdrSlotOf[pa] >= -1 || (g.nodes[pa].op == L2_CHECK_OBJ && g.nodes[pa].a >= i32(0) && hdrSlotOf[int(g.nodes[pa].a)] >= -1)
+                    }
+                    if want {
+                        if !blkDomChecked { blkDom = osrBlockDominates(g, b, hdr); blkDomChecked = true }
+                        if !blkDom { continue }
+                        var already = false
+                        for gi in 0..len(needGuard) { if needGuard[gi] == gid { already = true; break } }
+                        if !already { append(mut &needGuard, gid) }
+                    }
+                }
+            }
+        }
+
+        // Build topological plan for all live-in values and guards.
+        var tempIdx = array(nn, -1)
+        var visiting = array(nn, false)
+        var plan: []OsrStep = []
+        var planOk = true
+        var failOp = -1
+        for gi in 0..len(needGuard) {
+            if !osrPlanNode(g, needGuard[gi], &nodeBlk, &hdrSlotOf, mut &tempIdx, mut &visiting, mut &plan, 0) {
+                planOk = false; failOp = int(g.nodes[needGuard[gi]].op); break
+            }
+        }
+        if planOk {
+            for nid in 0..nn {
+                if !needVal[nid] { continue }
+                let nd = g.nodes[nid]
+                if nd.physReg < i32(0) && nd.spillSlot == i32(-1) { continue }
+                if nd.spillSlot <= i32(-10000) { continue }
+                if !osrPlanNode(g, nid, &nodeBlk, &hdrSlotOf, mut &tempIdx, mut &visiting, mut &plan, 0) {
+                    planOk = false; failOp = int(nd.op); break
+                }
+            }
+        }
+        if !planOk {
+            if ctx.trace { println("  [L2-OSR-SKIP] fn#" + intToStr(ec.fnId) + " " + f.name + " hdrB" + intToStr(hdr) + "@pc" + intToStr(hdrBcPc) + " (unremat op=" + intToStr(failOp) + ")") }
+            continue
+        }
+
+        // Emit cold OSR entry stub: exact L2 prologue -> zero GC spills -> eval plan in temp stack -> copy to regs/spills -> jmp blkPos[hdr]!
+        ec.cb.align(16, byte(0x90))
+        let stubOff = ec.cb.pos()
+        if (mask & (u32(1) << x64_v3.R13)) != u32(0) { ec.cb.push(x64_v3.R13) }
+        if (mask & (u32(1) << x64_v3.RSI)) != u32(0) { ec.cb.push(x64_v3.RSI) }
+        if (mask & (u32(1) << x64_v3.RDI)) != u32(0) { ec.cb.push(x64_v3.RDI) }
+        if (mask & (u32(1) << x64_v3.RBP)) != u32(0) { ec.cb.push(x64_v3.RBP) }
+        if (mask & (u32(1) << x64_v3.R12)) != u32(0) { ec.cb.push(x64_v3.R12) }
+        if ec.frameBytes > 0 { ec.cb.subImm(x64_v3.RSP, ec.frameBytes) }
+        if gcInitSlots > 0 {
+            ec.cb.movImm64(x64_v3.R10, js_val.JS_UNDEF)
+            for sk in 0..gcInitSlots {
+                ec.cb.movStore64(x64_v3.RBX, (g.gcSpillBase + sk) * 8, x64_v3.R10)
+            }
+        }
+
+        let nSteps = len(plan)
+        let savedAccOff = nSteps * 8
+        let tempBytes = ((nSteps + 1) * 8 + 15) & (~15)
+        ec.cb.subImm(x64_v3.RSP, tempBytes)
+        ec.cb.movStore64(x64_v3.RSP, savedAccOff, x64_v3.RAX)
+
+        var pBails: []int = []
+        for k in 0..nSteps {
+            let st = plan[k]
+            let nid = int(st.nid)
+            let nd = g.nodes[nid]
+            let op = nd.op
+            if st.kind == OSR_KIND_LOAD_SLOT {
+                let vr = int(st.slot)
+                if vr < 0 { ec.cb.movLoad64(x64_v3.R10, x64_v3.RSP, savedAccOff) }
+                else { ec.cb.movLoad64(x64_v3.R10, x64_v3.RBX, vr * 8) }
+                emitOsrUnguardSlot(mut &ec.cb, nd.rep, mut &pBails)
+                ec.cb.movStore64(x64_v3.RSP, k * 8, x64_v3.R10)
+                continue
+            }
+            if st.kind == OSR_KIND_CONST {
+                if op == L2_CONST_I32 || op == L2_CONST_BOOL {
+                    if nd.a == i32(0) { ec.cb.xor32RR(x64_v3.R10, x64_v3.R10) }
+                    else { ec.cb.movImm32(x64_v3.R10, int(nd.a)) }
+                } else {
+                    ec.cb.movImm64(x64_v3.R10, nd.imm64)
+                }
+                ec.cb.movStore64(x64_v3.RSP, k * 8, x64_v3.R10)
+                continue
+            }
+            // OSR_KIND_OP: read operands from [RSP + tempIdx[op]*8] using R10/R11/XMM0/XMM1 only!
+            let ta = if op != L2_CHECK_SLOT_CONTRACT && op != L2_LD_GLOBAL && nd.a >= i32(0) && int(nd.a) < nn && tempIdx[int(nd.a)] >= 0 { tempIdx[int(nd.a)] * 8 } else { 0 }
+            let hasOpB = op == L2_ADD_I32 || op == L2_SUB_I32 || op == L2_MUL_I32 ||
+                         op == L2_BIT_AND || op == L2_BIT_OR || op == L2_BIT_XOR ||
+                         op == L2_SHL_I32 || op == L2_SHR_I32 || op == L2_USHR_I32 ||
+                         op == L2_ADD_F64 || op == L2_SUB_F64 || op == L2_MUL_F64 || op == L2_DIV_F64 ||
+                         op == L2_CHECK_LE_I32 || op == L2_CHECK_NE_PTR
+            let tb = if hasOpB && nd.b >= i32(0) && int(nd.b) < nn && tempIdx[int(nd.b)] >= 0 { tempIdx[int(nd.b)] * 8 } else { 0 }
+            if op == L2_CHECK_I32 {
+                ec.cb.movLoad64(x64_v3.R10, x64_v3.RSP, ta)
+                emitOsrUnguardSlot(mut &ec.cb, REP_I32, mut &pBails)
+                ec.cb.movStore64(x64_v3.RSP, k * 8, x64_v3.R10)
+            } else if op == L2_CHECK_F64 {
+                ec.cb.movLoad64(x64_v3.R10, x64_v3.RSP, ta)
+                emitOsrUnguardSlot(mut &ec.cb, REP_F64, mut &pBails)
+                ec.cb.movStore64(x64_v3.RSP, k * 8, x64_v3.R10)
+            } else if op == L2_CHECK_OBJ {
+                ec.cb.movLoad64(x64_v3.R10, x64_v3.RSP, ta)
+                emitOsrUnguardSlot(mut &ec.cb, REP_PTR, mut &pBails)
+                ec.cb.movStore64(x64_v3.RSP, k * 8, x64_v3.R10)
+            } else if op == L2_CHECK_SHAPE {
+                ec.cb.movLoad64(x64_v3.R10, x64_v3.RSP, ta)
+                ec.cb.cmpMem32ImmSib(x64_v3.R14, x64_v3.R10, 1, 0, int(nd.b))
+                append(mut &pBails, ec.cb.jccRel32(x64_v3.CC_NE))
+            } else if op == L2_CHECK_SHAPE_POLY {
+                ec.cb.movLoad64(x64_v3.R10, x64_v3.RSP, ta)
+                let poly = &g.polys[int(nd.b)]
+                ec.cb.movLoad32Sib(x64_v3.R11, x64_v3.R14, x64_v3.R10, 1, 0)
+                var okJmps: []int = []
+                for li in 0..poly.nLanes {
+                    ec.cb.cmp32Imm(x64_v3.R11, int(js_val.u32BitsToI32(poly.shapes[li])))
+                    append(mut &okJmps, ec.cb.jccRel32(x64_v3.CC_E))
+                }
+                append(mut &pBails, ec.cb.jmpRel32())
+                let okPos = ec.cb.pos()
+                for oi in 0..len(okJmps) { ec.cb.patchRel32(okJmps[oi], okPos) }
+            } else if op == L2_CHECK_CAP7 {
+                ec.cb.movLoad64(x64_v3.R10, x64_v3.RSP, ta)
+                ec.cb.testMem8ImmSib(x64_v3.R14, x64_v3.R10, 1, 4, byte(1))
+                append(mut &pBails, ec.cb.jccRel32(x64_v3.CC_E))
+            } else if op == L2_CHECK_LE_I32 {
+                ec.cb.movLoad64(x64_v3.R10, x64_v3.RSP, ta)
+                ec.cb.movLoad64(x64_v3.R11, x64_v3.RSP, tb)
+                ec.cb.cmp32RR(x64_v3.R10, x64_v3.R11)
+                append(mut &pBails, ec.cb.jccRel32(x64_v3.CC_G))
+            } else if op == L2_CHECK_NE_PTR {
+                ec.cb.movLoad64(x64_v3.R10, x64_v3.RSP, ta)
+                ec.cb.movLoad64(x64_v3.R11, x64_v3.RSP, tb)
+                ec.cb.cmp32RR(x64_v3.R10, x64_v3.R11)
+                append(mut &pBails, ec.cb.jccRel32(x64_v3.CC_E))
+            } else if op == L2_CHECK_SLOT_CONTRACT {
+                if nd.a == i32(-1) {
+                    ec.cb.cmpMem32Imm(x64_v3.R14, int(js_cage.CAGE_GLOBAL_CONST_EPOCH_OFF), int(nd.b))
+                    append(mut &pBails, ec.cb.jccRel32(x64_v3.CC_NE))
+                } else {
+                    ec.cb.movImm64(x64_v3.R10, js_val.intBitsToU64(ctx.schemaSlotRepsAddr + int(nd.a) * 4))
+                    ec.cb.movLoad32(x64_v3.R11, x64_v3.R10, 0)
+                    ec.cb.and32Imm(x64_v3.R11, int(nd.b))
+                    ec.cb.cmp32Imm(x64_v3.R11, int(nd.c))
+                    append(mut &pBails, ec.cb.jccRel32(x64_v3.CC_NE))
+                }
+            } else if op == L2_CHECK_ARR_PURE {
+                let wantF64 = int(nd.b)
+                let maskByte = if wantF64 != 0 { byte(js_cage.ARR_FLAG_PURE_F64) } else { byte(js_cage.ARR_FLAG_PURE_I32) }
+                ec.cb.movLoad64(x64_v3.R10, x64_v3.RSP, ta)
+                ec.cb.testMem8ImmSib(x64_v3.R14, x64_v3.R10, 1, 16, maskByte)
+                let pOk = ec.cb.jccRel32(x64_v3.CC_NE)
+                // One-time zero-alloc array purity promotion via `ctx.t2PromoteArrAddr`!
+                ec.cb.push(x64_v3.RBP)
+                ec.cb.movRR(x64_v3.RBP, x64_v3.RSP)
+                ec.cb.andImm(x64_v3.RSP, -16)
+                ec.cb.mov32RR(x64_v3.RDI, x64_v3.R10)
+                ec.cb.movImm32(x64_v3.RSI, wantF64)
+                ec.cb.movImm64(x64_v3.R11, js_val.intBitsToU64(ctx.t2PromoteArrAddr))
+                ec.cb.callReg(x64_v3.R11)
+                ec.cb.movRR(x64_v3.RSP, x64_v3.RBP)
+                ec.cb.pop(x64_v3.RBP)
+                ec.cb.test32RR(x64_v3.RAX, x64_v3.RAX)
+                append(mut &pBails, ec.cb.jccRel32(x64_v3.CC_E))
+                ec.cb.patchRel32(pOk, ec.cb.pos())
+            } else if op == L2_CLEAR_ARR_FLAGS {
+                ec.cb.movLoad64(x64_v3.R10, x64_v3.RSP, ta)
+                ec.cb.andMem8ImmSib(x64_v3.R14, x64_v3.R10, 1, 16, byte(int(nd.b)))
+            } else if op == L2_LD_ARR_LEN {
+                ec.cb.movLoad64(x64_v3.R10, x64_v3.RSP, ta)
+                ec.cb.movLoad32Sib(x64_v3.R11, x64_v3.R14, x64_v3.R10, 1, 0)
+                ec.cb.cmp32Imm(x64_v3.R11, int(js_cage.SCHEMA_ARRAY))
+                let pOk = ec.cb.jccRel32(x64_v3.CC_E)
+                ec.cb.cmp32Imm(x64_v3.R11, int(js_cage.SCHEMA_TYPED_ARRAY))
+                append(mut &pBails, ec.cb.jccRel32(x64_v3.CC_NE))
+                ec.cb.patchRel32(pOk, ec.cb.pos())
+                ec.cb.movLoad32Sib(x64_v3.R10, x64_v3.R14, x64_v3.R10, 1, 8)
+                ec.cb.movStore64(x64_v3.RSP, k * 8, x64_v3.R10)
+            } else if op == L2_LD_ARR_DATA {
+                ec.cb.movLoad64(x64_v3.R10, x64_v3.RSP, ta)
+                ec.cb.cmpMem32ImmSib(x64_v3.R14, x64_v3.R10, 1, 0, int(js_cage.SCHEMA_ARRAY))
+                append(mut &pBails, ec.cb.jccRel32(x64_v3.CC_NE))
+                ec.cb.movLoad32Sib(x64_v3.R11, x64_v3.R14, x64_v3.R10, 1, 8)
+                ec.cb.movLoad32Sib(x64_v3.R10, x64_v3.R14, x64_v3.R10, 1, 4)
+                ec.cb.test32RR(x64_v3.R10, x64_v3.R10)
+                append(mut &pBails, ec.cb.jccRel32(x64_v3.CC_E))
+                ec.cb.movLoad32Sib(x64_v3.R10, x64_v3.R14, x64_v3.R10, 1, 4)
+                ec.cb.cmp32RR(x64_v3.R11, x64_v3.R10)
+                append(mut &pBails, ec.cb.jccRel32(x64_v3.CC_A))
+                ec.cb.movLoad64(x64_v3.R10, x64_v3.RSP, ta)
+                ec.cb.movLoad32Sib(x64_v3.R10, x64_v3.R14, x64_v3.R10, 1, 4)
+                ec.cb.leaSib(x64_v3.R10, x64_v3.R14, x64_v3.R10, 1, 8)
+                ec.cb.movStore64(x64_v3.RSP, k * 8, x64_v3.R10)
+            } else if op == L2_LD_TA_DATA {
+                let taK = int(nd.b)
+                let expLen = int(nd.imm64 & u64(0xFFFFFFFF))
+                let hasSameBase = (nd.imm64 & (u64(1) << 32)) != u64(0)
+                ec.cb.movLoad64(x64_v3.R10, x64_v3.RSP, ta)
+                ec.cb.cmpMem32ImmSib(x64_v3.R14, x64_v3.R10, 1, 0, int(js_cage.SCHEMA_TYPED_ARRAY))
+                append(mut &pBails, ec.cb.jccRel32(x64_v3.CC_NE))
+                ec.cb.movLoad32Sib(x64_v3.R11, x64_v3.R14, x64_v3.R10, 1, 4)
+                ec.cb.shr32Imm(x64_v3.R11, 24)
+                ec.cb.cmp32Imm(x64_v3.R11, taK)
+                append(mut &pBails, ec.cb.jccRel32(x64_v3.CC_NE))
+                if expLen > 0 {
+                    ec.cb.cmpMem32ImmSib(x64_v3.R14, x64_v3.R10, 1, 8, expLen)
+                    append(mut &pBails, ec.cb.jccRel32(x64_v3.CC_NE))
+                }
+                if hasSameBase {
+                    let tc = tempIdx[int(nd.c)] * 8
+                    ec.cb.movLoad64Sib(x64_v3.R11, x64_v3.R14, x64_v3.R10, 1, 32)
+                    ec.cb.movLoad64(x64_v3.R10, x64_v3.RSP, tc)
+                    ec.cb.cmpRR(x64_v3.R11, x64_v3.R10)
+                    append(mut &pBails, ec.cb.jccRel32(x64_v3.CC_NE))
+                } else {
+                    ec.cb.movLoad64Sib(x64_v3.R10, x64_v3.R14, x64_v3.R10, 1, 32)
+                    ec.cb.movStore64(x64_v3.RSP, k * 8, x64_v3.R10)
+                }
+            } else if op == L2_LD_GLOBAL {
+                let gOff = int(vm.h.globalOff)
+                let slot = int(nd.a)
+                ec.cb.cmpMem32Imm(x64_v3.R14, gOff, int(js_cage.SCHEMA_DICT))
+                append(mut &pBails, ec.cb.jccRel32(x64_v3.CC_E))
+                if slot < 7 {
+                    ec.cb.movLoad64(x64_v3.R10, x64_v3.R14, gOff + 8 + slot * 8)
+                } else {
+                    ec.cb.movLoad32(x64_v3.R10, x64_v3.R14, gOff + 4)
+                    ec.cb.andImm(x64_v3.R10, -8)
+                    ec.cb.movLoad64Sib(x64_v3.R10, x64_v3.R14, x64_v3.R10, 1, 8 + (slot - 7) * 8)
+                }
+                ec.cb.movStore64(x64_v3.RSP, k * 8, x64_v3.R10)
+            } else if op == L2_LD_SLOT || op == L2_LD_SLOT_I32 || op == L2_LD_SLOT_F64 {
+                let slot = int(nd.b)
+                ec.cb.movLoad64(x64_v3.R10, x64_v3.RSP, ta)
+                if slot < 3 {
+                    ec.cb.movLoad64Sib(x64_v3.R10, x64_v3.R14, x64_v3.R10, 1, 8 + slot * 8)
+                } else if slot < 7 {
+                    ec.cb.testMem8ImmSib(x64_v3.R14, x64_v3.R10, 1, 4, byte(1))
+                    let pOv = ec.cb.jccRel32(x64_v3.CC_E)
+                    ec.cb.movLoad64Sib(x64_v3.R10, x64_v3.R14, x64_v3.R10, 1, 8 + slot * 8)
+                    let pDn = ec.cb.jmpRel32()
+                    ec.cb.patchRel32(pOv, ec.cb.pos())
+                    ec.cb.movLoad32Sib(x64_v3.R11, x64_v3.R14, x64_v3.R10, 1, 4)
+                    ec.cb.and32Imm(x64_v3.R11, -8)
+                    ec.cb.test32RR(x64_v3.R11, x64_v3.R11)
+                    append(mut &pBails, ec.cb.jccRel32(x64_v3.CC_E))
+                    ec.cb.movLoad64Sib(x64_v3.R10, x64_v3.R14, x64_v3.R11, 1, 8 + (slot - 3) * 8)
+                    ec.cb.patchRel32(pDn, ec.cb.pos())
+                } else {
+                    ec.cb.movLoad32Sib(x64_v3.R11, x64_v3.R14, x64_v3.R10, 1, 4)
+                    ec.cb.movRR(x64_v3.R10, x64_v3.R11)
+                    ec.cb.and32Imm(x64_v3.R11, -8)
+                    ec.cb.test32RR(x64_v3.R11, x64_v3.R11)
+                    append(mut &pBails, ec.cb.jccRel32(x64_v3.CC_E))
+                    ec.cb.and32Imm(x64_v3.R10, 1)
+                    let pC7 = ec.cb.jccRel32(x64_v3.CC_NE)
+                    ec.cb.movLoad64Sib(x64_v3.R10, x64_v3.R14, x64_v3.R11, 1, 8 + (slot - 3) * 8)
+                    let pDn = ec.cb.jmpRel32()
+                    ec.cb.patchRel32(pC7, ec.cb.pos())
+                    ec.cb.movLoad64Sib(x64_v3.R10, x64_v3.R14, x64_v3.R11, 1, 8 + (slot - 7) * 8)
+                    ec.cb.patchRel32(pDn, ec.cb.pos())
+                }
+                if op == L2_LD_SLOT_I32 { emitOsrUnguardSlot(mut &ec.cb, REP_I32, mut &pBails) }
+                else if op == L2_LD_SLOT_F64 { emitOsrUnguardSlot(mut &ec.cb, REP_F64, mut &pBails) }
+                ec.cb.movStore64(x64_v3.RSP, k * 8, x64_v3.R10)
+            } else if op == L2_I32_TO_F64 {
+                ec.cb.movLoad64(x64_v3.R10, x64_v3.RSP, ta)
+                ec.cb.cvtsi2sdXmmR32(0, x64_v3.R10)
+                ec.cb.movqR64Xmm(x64_v3.R10, 0)
+                ec.cb.movStore64(x64_v3.RSP, k * 8, x64_v3.R10)
+            } else if op == L2_BOX_I32 {
+                ec.cb.movLoad64(x64_v3.R10, x64_v3.RSP, ta)
+                ec.cb.mov32RR(x64_v3.R10, x64_v3.R10)
+                ec.cb.orRR(x64_v3.R10, x64_v3.R15)
+                ec.cb.movStore64(x64_v3.RSP, k * 8, x64_v3.R10)
+            } else if op == L2_BOX_PTR {
+                ec.cb.movLoad64(x64_v3.R10, x64_v3.RSP, ta)
+                ec.cb.mov32RR(x64_v3.R10, x64_v3.R10)
+                ec.cb.movImm64(x64_v3.R11, js_val.TAG_OBJ)
+                ec.cb.orRR(x64_v3.R10, x64_v3.R11)
+                ec.cb.movStore64(x64_v3.RSP, k * 8, x64_v3.R10)
+            } else if op == L2_BOX_F64 {
+                ec.cb.movLoad64(x64_v3.R10, x64_v3.RSP, ta)
+                ec.cb.movStore64(x64_v3.RSP, k * 8, x64_v3.R10)
+            } else if op == L2_BOX_BOOL {
+                ec.cb.movLoad64(x64_v3.R10, x64_v3.RSP, ta)
+                ec.cb.and32Imm(x64_v3.R10, 1)
+                ec.cb.movImm64(x64_v3.R11, js_val.JS_FALSE)
+                ec.cb.orRR(x64_v3.R10, x64_v3.R11)
+                ec.cb.movStore64(x64_v3.RSP, k * 8, x64_v3.R10)
+            } else if op == L2_COPY_I32 || op == L2_COPY_F64 {
+                ec.cb.movLoad64(x64_v3.R10, x64_v3.RSP, ta)
+                ec.cb.movStore64(x64_v3.RSP, k * 8, x64_v3.R10)
+            } else if op == L2_ADD_I32 || op == L2_SUB_I32 || op == L2_MUL_I32 {
+                ec.cb.movLoad64(x64_v3.R10, x64_v3.RSP, ta)
+                ec.cb.movLoad64(x64_v3.R11, x64_v3.RSP, tb)
+                if op == L2_ADD_I32 { ec.cb.add32RR(x64_v3.R10, x64_v3.R11) }
+                else if op == L2_SUB_I32 { ec.cb.sub32RR(x64_v3.R10, x64_v3.R11) }
+                else { ec.cb.imul32RR(x64_v3.R10, x64_v3.R11) }
+                if (nd.flags & NF_DEOPT) != u16(0) && (nd.flags & NF_TRUNC_I32) == u16(0) {
+                    append(mut &pBails, ec.cb.jccRel32(x64_v3.CC_O))
+                }
+                ec.cb.movStore64(x64_v3.RSP, k * 8, x64_v3.R10)
+            } else if op == L2_ADD_I32_IMM {
+                ec.cb.movLoad64(x64_v3.R10, x64_v3.RSP, ta)
+                ec.cb.add32Imm(x64_v3.R10, int(nd.b))
+                if (nd.flags & NF_DEOPT) != u16(0) && (nd.flags & NF_TRUNC_I32) == u16(0) {
+                    append(mut &pBails, ec.cb.jccRel32(x64_v3.CC_O))
+                }
+                ec.cb.movStore64(x64_v3.RSP, k * 8, x64_v3.R10)
+            } else if op == L2_NEG_I32 {
+                ec.cb.movLoad64(x64_v3.R10, x64_v3.RSP, ta)
+                ec.cb.neg32R(x64_v3.R10)
+                if (nd.flags & NF_DEOPT) != u16(0) { append(mut &pBails, ec.cb.jccRel32(x64_v3.CC_O)) }
+                ec.cb.movStore64(x64_v3.RSP, k * 8, x64_v3.R10)
+            } else if op == L2_BIT_AND || op == L2_BIT_OR || op == L2_BIT_XOR {
+                ec.cb.movLoad64(x64_v3.R10, x64_v3.RSP, ta)
+                ec.cb.movLoad64(x64_v3.R11, x64_v3.RSP, tb)
+                if op == L2_BIT_AND { ec.cb.and32RR(x64_v3.R10, x64_v3.R11) }
+                else if op == L2_BIT_OR { ec.cb.or32RR(x64_v3.R10, x64_v3.R11) }
+                else { ec.cb.xor32RR(x64_v3.R10, x64_v3.R11) }
+                ec.cb.movStore64(x64_v3.RSP, k * 8, x64_v3.R10)
+            } else if op == L2_BIT_NOT {
+                ec.cb.movLoad64(x64_v3.R10, x64_v3.RSP, ta)
+                ec.cb.not32R(x64_v3.R10)
+                ec.cb.movStore64(x64_v3.RSP, k * 8, x64_v3.R10)
+            } else if op == L2_ROR_I32 {
+                ec.cb.movLoad64(x64_v3.R10, x64_v3.RSP, ta)
+                ec.cb.ror32Imm(x64_v3.R10, int(nd.b) & 31)
+                ec.cb.movStore64(x64_v3.RSP, k * 8, x64_v3.R10)
+            } else if op == L2_SHL_I32 || op == L2_SHR_I32 || op == L2_USHR_I32 {
+                ec.cb.movLoad64(x64_v3.R10, x64_v3.RSP, ta)
+                ec.cb.movLoad64(x64_v3.RCX, x64_v3.RSP, tb)
+                if op == L2_SHL_I32 { ec.cb.shl32Cl(x64_v3.R10) }
+                else if op == L2_SHR_I32 { ec.cb.sar32Cl(x64_v3.R10) }
+                else {
+                    ec.cb.shr32Cl(x64_v3.R10)
+                    if (nd.flags & NF_DEOPT) != u16(0) {
+                        ec.cb.test32RR(x64_v3.R10, x64_v3.R10)
+                        append(mut &pBails, ec.cb.jccRel32(x64_v3.CC_S))
+                    }
+                }
+                ec.cb.movStore64(x64_v3.RSP, k * 8, x64_v3.R10)
+            } else if op == L2_ADD_F64 || op == L2_SUB_F64 || op == L2_MUL_F64 || op == L2_DIV_F64 {
+                ec.cb.movsdLoadMem(0, x64_v3.RSP, ta)
+                ec.cb.movsdLoadMem(1, x64_v3.RSP, tb)
+                if op == L2_ADD_F64 { ec.cb.addsd(0, 1) }
+                else if op == L2_SUB_F64 { ec.cb.subsd(0, 1) }
+                else if op == L2_MUL_F64 { ec.cb.mulsd(0, 1) }
+                else { ec.cb.divsd(0, 1) }
+                ec.cb.movsdStoreMem(x64_v3.RSP, k * 8, 0)
+            } else if op == L2_NEG_F64 {
+                ec.cb.movLoad64(x64_v3.R10, x64_v3.RSP, ta)
+                ec.cb.movImm64(x64_v3.R11, u64(1) << 63)
+                ec.cb.xorRR(x64_v3.R10, x64_v3.R11)
+                ec.cb.movStore64(x64_v3.RSP, k * 8, x64_v3.R10)
+            }
+        }
+
+        // All guards passed! Copy every live-in value into its exact L2 physical reg / spill slot.
+        var nLive = 0
+        for k in 0..nSteps {
+            let nid = int(plan[k].nid)
+            if !needVal[nid] { continue }
+            let nd = g.nodes[nid]
+            if nd.physReg < i32(0) && nd.spillSlot == i32(-1) { continue }
+            if nd.spillSlot <= i32(-10000) { continue }
+            nLive += 1
+            if isXmmRep(nd.rep) {
+                if nd.physReg >= i32(0) {
+                    ec.cb.movsdLoadMem(int(nd.physReg), x64_v3.RSP, k * 8)
+                } else if nd.spillSlot >= i32(0) {
+                    ec.cb.movLoad64(x64_v3.R10, x64_v3.RSP, k * 8)
+                    ec.cb.movStore64(x64_v3.RSP, tempBytes + int(nd.spillSlot) * 8, x64_v3.R10)
+                }
+            } else {
+                if nd.physReg >= i32(0) {
+                    ec.cb.movLoad64(int(nd.physReg), x64_v3.RSP, k * 8)
+                } else if nd.spillSlot >= i32(0) {
+                    ec.cb.movLoad64(x64_v3.R10, x64_v3.RSP, k * 8)
+                    ec.cb.movStore64(x64_v3.RSP, tempBytes + int(nd.spillSlot) * 8, x64_v3.R10)
+                } else if nd.spillSlot <= i32(-2) {
+                    let gcSlot = -(int(nd.spillSlot) + 2)
+                    ec.cb.movLoad64(x64_v3.R10, x64_v3.RSP, k * 8)
+                    ec.cb.movStore64(x64_v3.RBX, (ec.gcSpillBase + gcSlot) * 8, x64_v3.R10)
+                }
+            }
+        }
+
+        ec.cb.addImm(x64_v3.RSP, tempBytes)
+        append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: blkPos[hdr]})
+
+        // OSR guard bail: no boxed frame slots were touched, so soft-deopt cleanly to Tier-0 at hdrBcPc!
+        let bailPos = ec.cb.pos()
+        for bi in 0..len(pBails) { ec.cb.patchRel32(pBails[bi], bailPos) }
+        ec.cb.movLoad64(x64_v3.RAX, x64_v3.RSP, savedAccOff)
+        ec.cb.addImm(x64_v3.RSP, tempBytes)
+        ec.cb.movImm32(x64_v3.RDX, hdrBcPc)
+        ec.cb.movImm32(x64_v3.RCX, DEOPT_REASON_L2_SOFT)
+        emitL2BridgeCall(mut &ec.cb, ctx.bridgeAddr, ctx.slowDeoptOp, ec.fnId)
+        emitL2Epilogue(mut &ec.cb, ec.frameBytes, mask)
+        ec.cb.ret()
+
+        append(mut &ec.osrPcs, hdrBcPc)
+        append(mut &ec.osrOffs, stubOff)
+        if ctx.trace {
+            println("  [L2-OSR] fn#" + intToStr(ec.fnId) + " " + f.name + " hdrB" + intToStr(hdr) + "@pc" + intToStr(hdrBcPc) + " steps=" + intToStr(nSteps) + " live=" + intToStr(nLive))
+            if ctx.dumpIr {
+                for k in 0..nSteps {
+                    let st = plan[k]
+                    let sNd = g.nodes[int(st.nid)]
+                    println("    osr[" + intToStr(k) + "] n" + intToStr(int(st.nid)) + " kind=" + intToStr(int(st.kind)) + " slot=" + intToStr(int(st.slot)) + " op=" + intToStr(int(sNd.op)) + " rep=" + intToStr(int(sNd.rep)) + " reg=" + intToStr(int(sNd.physReg)) + " sp=" + intToStr(int(sNd.spillSlot)))
+                }
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------- Public L2 Entry Point
 
 pub fn compileL2(vm: &js_vm.Vm, ctx: &L2JitCtx, fnId: int): L2CompileResult {
@@ -20253,7 +21124,8 @@ pub fn compileL2(vm: &js_vm.Vm, ctx: &L2JitCtx, fnId: int): L2CompileResult {
         deoptPatches: withCapacity(32), deoptSnapIds: withCapacity(32),
         softDeoptPatches: [], softDeoptSnapIds: [],
         coldDeoptPatches: [], coldDeoptSnapIds: [],
-        coldSoftDeoptPatches: [], coldSoftDeoptSnapIds: [], excRetPatches: []
+        coldSoftDeoptPatches: [], coldSoftDeoptSnapIds: [], excRetPatches: [],
+        osrPcs: [], osrOffs: []
     }
 
     // 1. Minimal L2 Prologue
@@ -20725,9 +21597,14 @@ pub fn compileL2(vm: &js_vm.Vm, ctx: &L2JitCtx, fnId: int): L2CompileResult {
         ec.hb.patchRel32(bp.at, blkPos[bp.targetBlk])
     }
 
-    // 4. Emit cold deopt stubs & exception return stub
+    // 4. Emit cold deopt stubs, exception return stub, & Tier-1 -> L2 OSR entry stubs
     emitAllDeoptStubs(g, ctx, mut &ec)
+    emitOsrEntryStubs(vm, g, ctx, mut &ec, &blkPos)
 
+    var loopCount = 0
+    for b in 0..nb {
+        if g.blocks[b].isLoopHeader { loopCount += 1 }
+    }
     var regsUsed = 0
     for r in 0..16 {
         if (mask & (u32(1) << r)) != u32(0) { regsUsed += 1 }
@@ -20741,6 +21618,9 @@ pub fn compileL2(vm: &js_vm.Vm, ctx: &L2JitCtx, fnId: int): L2CompileResult {
         nodeCount: len(g.nodes),
         regsUsed: regsUsed,
         spillsUsed: g.numNativeSpills + g.numGcSpills,
-        foldedGlobalSyms: replace(mut &lc.foldedGlobalSyms, [])
+        foldedGlobalSyms: replace(mut &lc.foldedGlobalSyms, []),
+        osrPcs: replace(mut &ec.osrPcs, []),
+        osrOffs: replace(mut &ec.osrOffs, []),
+        loopCount: loopCount
     }
 }
