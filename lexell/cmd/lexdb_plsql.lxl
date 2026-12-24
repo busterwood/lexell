@@ -11,6 +11,7 @@
 // a SQL statement of the block. Errors are lexdb's DbErr: an Oracle number is the state ORAnnnnn, a user
 // exception PLXn; `context` has the ORA-06512 lines that say where it went through.
 import "strings"
+import "collections"
 import "tns"
 import "task"
 import "./lexdb_base"
@@ -24,174 +25,27 @@ import "./lexdb_oratext"
 import "./lexdb_time"
 import "./lexdb_parse"
 import "./lexdb_routine"
+import "./lexdb_plproc"
 
 type DbErr = lexdb_base.DbErr
 type Val = lexdb_sql.Val
 type TypeName = lexdb_sql.TypeName
 type Stmt = lexdb_sql.Stmt
 
-// ---- tokens
+// ---- tokens (shared lexer in lexdb_plproc with PL_PLSQL mode; Tok.low holds uppercase/exact-QID)
 
-const TK_EOF = 0
-const TK_ID = 1         // an identifier or keyword; up is its upper case
-const TK_QID = 2        // "quoted": text is the name as written, up too
-const TK_STR = 3        // 'text', q'[text]', N'text'
-const TK_NUM = 4
-const TK_OP = 5
-const TK_BIND = 6       // :name or :1 (up the upper-case name)
+const TK_EOF = lexdb_plproc.TK_EOF
+const TK_ID = lexdb_plproc.TK_ID
+const TK_QID = lexdb_plproc.TK_QID
+const TK_STR = lexdb_plproc.TK_STR
+const TK_NUM = lexdb_plproc.TK_NUM
+const TK_OP = lexdb_plproc.TK_OP
+const TK_BIND = lexdb_plproc.TK_BIND
 
-type Tok = value record { kind: int; text: str; up: str; s: int; e: int; line: int; col: int }
-
-fn isIdStart(c: byte): bool { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c >= 0x80 }
-fn isIdChar(c: byte): bool { return isIdStart(c) || (c >= '0' && c <= '9') || c == '_' || c == '$' || c == '#' }
-fn isDig(c: byte): bool { return c >= '0' && c <= '9' }
+type Tok = lexdb_plproc.Tok
 
 fn plErr(state: &str, msg: &str): DbErr { return lexdb_base.err(state, msg) }
-
-fn closer(c: byte): byte {
-    if c == '[' { return ']' }
-    if c == '(' { return ')' }
-    if c == '{' { return '}' }
-    if c == '<' { return '>' }
-    return c
-}
-
-fn lexQuoted(src: &str, start: int, q: byte, line: mut &int, ls: mut &int): Result[int, DbErr] {
-    let n = len(src)
-    var j = start
-    while j < n {
-        if src[j] == '\n' {
-            line += 1
-            ls = j + 1
-        }
-        if src[j] == q {
-            if j + 1 < n && src[j + 1] == q {
-                j += 2
-                continue
-            }
-            return Ok(j + 1)
-        }
-        j += 1
-    }
-    return Err(plErr("ORA01756", "quoted string not properly terminated"))
-}
-
-fn lexQString(src: &str, i0: int, c: byte, line: mut &int, ls: mut &int): Result[int, DbErr] {
-    let n = len(src)
-    var j = i0 + 1
-    if c == 'n' || c == 'N' { j += 1 }
-    if j + 1 >= n || src[j] != '\'' { return Ok(-1) }
-    let cl = closer(src[j + 1])
-    var k = j + 2
-    while k + 1 < n && !(src[k] == cl && src[k + 1] == '\'') {
-        if src[k] == '\n' { line += 1; ls = k + 1 }
-        k += 1
-    }
-    if k + 1 >= n { return Err(plErr("ORA01756", "quoted string not properly terminated")) }
-    return Ok(k + 2)
-}
-
-fn lexNumber(src: &str, start: int): int {
-    let n = len(src)
-    var j = start
-    while j < n && isDig(src[j]) { j += 1 }
-    if j < n && src[j] == '.' && !(j + 1 < n && src[j + 1] == '.') {
-        j += 1
-        while j < n && isDig(src[j]) { j += 1 }
-    }
-    if j < n && (src[j] == 'e' || src[j] == 'E') {
-        var k = j + 1
-        if k < n && (src[k] == '+' || src[k] == '-') { k += 1 }
-        if k < n && isDig(src[k]) {
-            while k < n && isDig(src[k]) { k += 1 }
-            j = k
-        }
-    }
-    if j < n && (src[j] == 'f' || src[j] == 'F' || src[j] == 'd' || src[j] == 'D') && !(j + 1 < n && isIdChar(src[j + 1])) { j += 1 }
-    return j
-}
-
-fn lex(src: &str): Result[[]Tok, DbErr] {
-    var out: []Tok = []
-    let n = len(src)
-    var i = 0
-    var line = 1
-    var ls = 0
-    while i < n {
-        let c = src[i]
-        if c == '\n' { line += 1; ls = i + 1; i += 1; continue }
-        if c == ' ' || c == '\t' || c == '\r' || c == '\x0c' { i += 1; continue }
-        if c == '-' && i + 1 < n && src[i + 1] == '-' { while i < n && src[i] != '\n' { i += 1 }; continue }
-        if c == '/' && i + 1 < n && src[i + 1] == '*' {
-            var j = i + 2
-            while j + 1 < n && !(src[j] == '*' && src[j + 1] == '/') {
-                if src[j] == '\n' { line += 1; ls = j + 1 }
-                j += 1
-            }
-            if j + 1 >= n { return Err(plErr("ORA06550", "unterminated comment")) }
-            i = j + 2; continue
-        }
-        let col = i - ls + 1
-        let start = i
-        var kind = TK_EOF
-        var text = ""
-        var up = ""
-        var tstart = start
-        if c == 'q' || c == 'Q' || ((c == 'n' || c == 'N') && i + 1 < n && (src[i + 1] == 'q' || src[i + 1] == 'Q')) {
-            let end = try lexQString(src, i, c, mut &line, mut &ls)
-            if end >= 0 { kind = TK_STR; i = end }
-        }
-        if kind == TK_EOF && isIdStart(c) {
-            if (c == 'n' || c == 'N') && i + 1 < n && src[i + 1] == '\'' {
-                i = try lexQuoted(src, i + 2, '\'', mut &line, mut &ls)
-                kind = TK_STR
-            } else {
-                var j = i
-                while j < n && isIdChar(src[j]) { j += 1 }
-                text = src[i..j].clone()
-                up = strings.toUpperAscii(&text)
-                kind = TK_ID
-                i = j
-            }
-        } else if kind == TK_EOF && (isDig(c) || (c == '.' && i + 1 < n && isDig(src[i + 1]))) {
-            i = lexNumber(src, start)
-            kind = TK_NUM
-        } else if kind == TK_EOF && c == '\'' {
-            i = try lexQuoted(src, i + 1, '\'', mut &line, mut &ls)
-            kind = TK_STR
-        } else if kind == TK_EOF && c == '"' {
-            var j = i + 1
-            while j < n && src[j] != '"' { j += 1 }
-            if j >= n { return Err(plErr("ORA00972", "identifier is too long")) }
-            tstart = i + 1
-            text = src[tstart..j].clone()
-            up = text.clone()
-            kind = TK_QID
-            i = j + 1
-        } else if kind == TK_EOF && c == ':' && i + 1 < n && src[i + 1] != '=' && (isIdStart(src[i + 1]) || isDig(src[i + 1])) {
-            var j = i + 1
-            while j < n && isIdChar(src[j]) { j += 1 }
-            up = strings.toUpperAscii(src[i + 1..j])
-            kind = TK_BIND
-            i = j
-        } else if kind == TK_EOF {
-            var op = src[i..i + 1]
-            if i + 1 < n {
-                let two = src[i..i + 2]
-                if two == ":=" || two == "=>" || two == ".." || two == "**" || two == "||" || two == "<<" || two == ">>" || two == "<>" ||
-                   two == "!=" || two == "~=" || two == "^=" || two == "<=" || two == ">=" { op = two }
-            }
-            text = op.clone()
-            up = op.clone()
-            kind = TK_OP
-            i += len(text)
-        }
-        if len(text) == 0 && (kind == TK_STR || kind == TK_NUM || kind == TK_BIND) { text = src[start..i].clone() }
-        append(mut &out, Tok{kind: kind, text: text, up: up, s: start, e: i, line: line, col: col})
-    }
-    append(mut &out, Tok{kind: TK_EOF, text: "", up: "", s: n, e: n, line: line, col: n - ls + 1})
-    return Ok(out)
-}
+fn lex(src: &str): Result[[]Tok, DbErr] { return lexdb_plproc.lex(src, lexdb_plproc.PL_PLSQL) }
 
 // ---- types of variables
 
@@ -442,12 +296,17 @@ type Cx = record {
 type NestSig = record { name: str; kind: int; prms: []Prm; ret: PT; nest: str; defined: bool; scope: int }
 
 fn (cx: &Cx) tk(i: int): Tok { return cx.toks[min(i, len(cx.toks) - 1)].clone() }
+fn (cx: &Cx) tkKind(i: int): int { return cx.toks[min(i, len(cx.toks) - 1)].kind }
+fn (cx: &Cx) tkLine(i: int): int { return cx.toks[min(i, len(cx.toks) - 1)].line }
+fn (cx: &Cx) tkCol(i: int): int { return cx.toks[min(i, len(cx.toks) - 1)].col }
+fn (cx: &Cx) tkLow(i: int): str { return cx.toks[min(i, len(cx.toks) - 1)].low.clone() }
+fn (cx: &Cx) tkText(i: int): str { return cx.toks[min(i, len(cx.toks) - 1)].text.clone() }
 fn (cx: &Cx) isK(i: int, w: &str): bool {
-    let t = cx.tk(i)
-    return t.kind == TK_ID && t.up == w
+    let t = &cx.toks[min(i, len(cx.toks) - 1)]
+    return t.kind == TK_ID && t.low == w
 }
 fn (cx: &Cx) isO(i: int, o: &str): bool {
-    let t = cx.tk(i)
+    let t = &cx.toks[min(i, len(cx.toks) - 1)]
     return t.kind == TK_OP && t.text == o
 }
 
@@ -466,10 +325,10 @@ fn (cx: &Cx) badIgn(i: int, msg: &str): DbErr {
 }
 
 fn (cx: &Cx) readDotted(i: int, maxParts: int): []str {
-    var names: []str = [cx.tk(i).up]
+    var names: []str = [cx.tkLow(i)]
     var j = i
     while cx.isO(j + 1, ".") && cx.ident(j + 2) && (maxParts <= 0 || len(names) < maxParts) {
-        append(mut &names, cx.tk(j + 2).up)
+        append(mut &names, cx.tkLow(j + 2))
         j += 2
     }
     return names
@@ -493,8 +352,8 @@ fn (cx: &Cx) bad(i: int, expecting: &str): DbErr {
 }
 
 fn (cx: &Cx) ident(i: int): bool {
-    let t = cx.tk(i)
-    return t.kind == TK_ID || t.kind == TK_QID
+    let k = cx.toks[min(i, len(cx.toks) - 1)].kind
+    return k == TK_ID || k == TK_QID
 }
 
 // A new slot of type t: its number.
@@ -695,17 +554,8 @@ fn noSig(): Sig { return Sig{found: false, kind: 0, prms: [], ret: pt(PK_ANY), c
 // ovl: a package member's number among the package's subprograms of its name (PUnit.ovl), 0 a standalone unit's.
 type SigEntry = record { owner: str; pkg: str; name: str; kind: int; prms: []Prm; ret: PT; isPub: bool; slot: int; konst: bool; ovl: int }
 
-fn cloneRow(a: &[]Val): []Val {
-    var out: []Val = []
-    for x in a { append(mut &out, x.clone()) }
-    return out
-}
-
-fn cloneStrs(a: &[]str): []str {
-    var out: []str = []
-    for x in a { append(mut &out, x.clone()) }
-    return out
-}
+fn cloneRow(a: &[]Val): []Val { return collections.copyOf(a) }
+fn cloneStrs(a: &[]str): []str { return collections.copyOf(a) }
 
 fn copyPrms(a: &[]Prm): []Prm {
     var out: []Prm = []
@@ -838,7 +688,7 @@ fn (cx: mut &Cx) argFam(ip: mut &Ip, sess: mut &lexdb_exec.Session, s: int, e: i
         if cx.isK(s, "NULL") { return Ok(0) }
         if cx.isK(s, "TRUE") || cx.isK(s, "FALSE") { return Ok(PK_BOOL) }
         if cx.ident(s) {
-            let vi = cx.find(&t.up)
+            let vi = cx.find(&t.low)
             if vi >= 0 { return Ok(famOf(&cx.vars[vi].pt)) }
         }
     }
@@ -902,7 +752,7 @@ fn (cx: mut &Cx) overload(ip: mut &Ip, sess: mut &lexdb_exec.Session, sg: Sig, k
     var q = 0
     while q < len(rs) {
         var s = rs[q]
-        if cx.ident(s) && cx.isO(s + 1, "=>") { append(mut &names2, cx.tk(s).up); s += 2 } else { append(mut &names2, "") }
+        if cx.ident(s) && cx.isO(s + 1, "=>") { append(mut &names2, cx.tkLow(s)); s += 2 } else { append(mut &names2, "") }
         append(mut &fams, try cx.argFam(ip, sess, s, rs[q + 1]))
         q += 2
     }
@@ -911,7 +761,7 @@ fn (cx: mut &Cx) overload(ip: mut &Ip, sess: mut &lexdb_exec.Session, sg: Sig, k
         let nt = cx.tk(nameTok)
         var at = nameTok
         while at >= 2 && cx.isO(at - 1, ".") && cx.ident(at - 2) { at -= 2 }
-        let msg = if len(pick) == 0 { "PLS-00306: wrong number or types of arguments in call to '" + nt.up + "'" } else { "PLS-00307: too many declarations of '" + nt.up + "' match this call" }
+        let msg = if len(pick) == 0 { "PLS-00306: wrong number or types of arguments in call to '" + nt.low + "'" } else { "PLS-00307: too many declarations of '" + nt.low + "' match this call" }
         return Err(cx.badIgn(at, &msg))
     }
     if len(sg.canon) == 5 { return Ok(sigOfEntry(&cx.sigs[cands[pick[0]]])) }
@@ -1108,13 +958,13 @@ fn (cx: &Cx) findEnd(from: int, stops: &[]str): int {
             var hit = false
             if cs == 0 {
                 for s in stops {
-                    if (t.kind == TK_ID && t.up == s) || (t.kind == TK_OP && t.text == s) { hit = true }
+                    if (t.kind == TK_ID && t.low == s) || (t.kind == TK_OP && t.text == s) { hit = true }
                 }
             }
             if hit { return j }
         }
-        if t.kind == TK_ID && t.up == "CASE" { cs += 1 }
-        else if t.kind == TK_ID && t.up == "END" && cs > 0 {
+        if t.kind == TK_ID && t.low == "CASE" { cs += 1 }
+        else if t.kind == TK_ID && t.low == "END" && cs > 0 {
             cs -= 1
             if cx.isK(j + 1, "CASE") { j += 1 }
         }
@@ -1190,7 +1040,7 @@ fn sqlAttr(w: &str): int {
 fn (cx: mut &Cx) renderPkgVar(i: int, endTok: mut &int, pre: mut &[]P): str {
     let names = cx.readDotted(i, 3)
     let pv = cx.pvarOf(&names)
-    var n = node(K_PVGET, cx.tk(i).line)
+    var n = node(K_PVGET, cx.tkLine(i))
     append(mut &n.names, cx.sigs[pv].owner.clone())
     append(mut &n.names, cx.sigs[pv].pkg.clone())
     n.ival = cx.sigs[pv].slot
@@ -1225,53 +1075,54 @@ fn (cx: mut &Cx) renderCall(ip: mut &Ip, sess: mut &lexdb_exec.Session, i: int, 
     return Ok("")
 }
 
+fn (cx: mut &Cx) renderVar(a: int, i: int, vi: int, endTok: mut &int): Result[str, DbErr] {
+    let v = &cx.vars[vi]
+    if cx.isO(i + 1, "%") && cx.ident(i + 2) {
+        let off = attrOff(&cx.tkLow(i + 2))
+        if off < 0 || (v.pt.k != PK_CUR && v.pt.k != PK_REFCUR) { return Err(cx.bad(i + 2, "")) }
+        endTok = i + 3
+        return Ok(dollar(v.slot + off))
+    }
+    if v.pt.k == PK_REC {
+        if !cx.isO(i + 1, ".") || !cx.ident(i + 2) { return Err(cx.bad(i, "")) }
+        let f = cx.fieldOf(v.pt.rec, &cx.tkLow(i + 2))
+        if f < 0 { return Err(cx.badAt(i + 2, &("PLS-00302: component '" + cx.tkLow(i + 2) + "' must be declared"))) }
+        endTok = i + 3
+        return Ok(dollar(v.slot + f))
+    }
+    if (cx.isO(i + 1, ".") && cx.ident(i + 2)) || v.pt.k == PK_EXC || v.pt.k == PK_CUR { return Ok("") }
+    if cx.inGraph(a, i) { return Err(cx.graphVar(i)) }
+    return Ok(dollar(v.slot))
+}
+
 fn (cx: mut &Cx) renderIdent(ip: mut &Ip, sess: mut &lexdb_exec.Session, a: int, i: int, t: &Tok, hoist: bool,
                              endTok: mut &int, pre: mut &[]P): Result[str, DbErr] {
     let prevDot = i > a && cx.isO(i - 1, ".")
-    if t.kind == TK_ID && t.up == "MOD" && !prevDot && !cx.isO(i + 1, "(") && i > a { return Ok("%") }
+    if t.kind == TK_ID && t.low == "MOD" && !prevDot && !cx.isO(i + 1, "(") && i > a { return Ok("%") }
     if prevDot { return Ok("") }
-    if t.kind == TK_ID && t.up == "SQL" && cx.isO(i + 1, "%") && cx.ident(i + 2) {
-        let k = sqlAttr(&cx.tk(i + 2).up)
+    if t.kind == TK_ID && t.low == "SQL" && cx.isO(i + 1, "%") && cx.ident(i + 2) {
+        let k = sqlAttr(&cx.tkLow(i + 2))
         if k < 0 { return Err(cx.bad(i + 2, "")) }
-        endTok = i + 3
-        cx.uses = true
+        endTok = i + 3; cx.uses = true
         return Ok(dollar(k))
     }
-    if t.kind == TK_ID && (t.up == "SQLCODE" || t.up == "SQLERRM") && !cx.isO(i + 1, "(") && cx.find(&t.up) < 0 {
+    if t.kind == TK_ID && (t.low == "SQLCODE" || t.low == "SQLERRM") && !cx.isO(i + 1, "(") && cx.find(&t.low) < 0 {
         cx.uses = true
-        return Ok(dollar(if t.up == "SQLCODE" { SYS_CODE } else { SYS_ERRM }))
+        return Ok(dollar(if t.low == "SQLCODE" { SYS_CODE } else { SYS_ERRM }))
     }
-    var vi = cx.find(&t.up)
-    if vi >= 0 && cx.shadowed(i, &t.up) { vi = -1 }
-    if vi >= 0 {
-        let v = &cx.vars[vi]
-        if cx.isO(i + 1, "%") && cx.ident(i + 2) {
-            let off = attrOff(&cx.tk(i + 2).up)
-            if off < 0 || (v.pt.k != PK_CUR && v.pt.k != PK_REFCUR) { return Err(cx.bad(i + 2, "")) }
-            endTok = i + 3
-            return Ok(dollar(v.slot + off))
+    var vi = cx.find(&t.low)
+    if vi >= 0 && cx.shadowed(i, &t.low) { vi = -1 }
+    if vi >= 0 { return cx.renderVar(a, i, vi, endTok) }
+    if t.kind == TK_ID && cx.isO(i + 1, ".") && cx.ident(i + 2) {
+        if cx.pvarAt(i) >= 0 { return Ok(cx.renderPkgVar(i, endTok, pre)) }
+        if !cx.isO(i + 3, ".") && !cx.isO(i + 3, "(") && cx.pkg != t.low && cx.pkgKnown(&t.low) &&
+           !cx.sigOf(&[t.low.clone(), cx.tkLow(i + 2).clone()]).found {
+            return Err(cx.badIgn(i + 2, &("PLS-00302: component '" + cx.tkLow(i + 2) + "' must be declared")))
         }
-        if v.pt.k == PK_REC {
-            if !cx.isO(i + 1, ".") || !cx.ident(i + 2) { return Err(cx.bad(i, "")) }
-            let f = cx.fieldOf(v.pt.rec, &cx.tk(i + 2).up)
-            if f < 0 { return Err(cx.badAt(i + 2, &("PLS-00302: component '" + cx.tk(i + 2).up + "' must be declared"))) }
-            endTok = i + 3
-            return Ok(dollar(v.slot + f))
-        }
-        if (cx.isO(i + 1, ".") && cx.ident(i + 2)) || v.pt.k == PK_EXC || v.pt.k == PK_CUR { return Ok("") }
-        if cx.inGraph(a, i) { return Err(cx.graphVar(i)) }
-        return Ok(dollar(v.slot))
     }
-    if t.kind == TK_ID && cx.isO(i + 1, ".") && cx.ident(i + 2) && cx.pvarAt(i) >= 0 {
-        return Ok(cx.renderPkgVar(i, endTok, pre))
-    }
-    if t.kind == TK_ID && cx.isO(i + 1, ".") && cx.ident(i + 2) && !cx.isO(i + 3, ".") && !cx.isO(i + 3, "(") &&
-       cx.pkg != t.up && cx.pkgKnown(&t.up) && !cx.sigOf(&[t.up.clone(), cx.tk(i + 2).up.clone()]).found {
-        return Err(cx.badIgn(i + 2, &("PLS-00302: component '" + cx.tk(i + 2).up + "' must be declared")))
-    }
-    if !(hoist && cx.hoistOk) && t.kind == TK_ID && cx.isO(i + 1, "(") && cx.nestedFunc(&t.up) {
+    if !(hoist && cx.hoistOk) && t.kind == TK_ID && cx.isO(i + 1, "(") && cx.nestedFunc(&t.low) {
         let at = "line " + t.line.toStr() + ", column " + t.col.toStr() + ":\n"
-        return Err(cx.badAt(i, &("PLS-00231: function '" + t.up + "' may not be used in SQL\nORA-06550: " + at +
+        return Err(cx.badAt(i, &("PLS-00231: function '" + t.low + "' may not be used in SQL\nORA-06550: " + at +
                    "PL/SQL: ORA-03066: invalid PL/SQL expression\nORA-06550: line " + cx.stmtLine.toStr() + ", column " +
                    cx.stmtCol.toStr() + ":\nPL/SQL: SQL Statement ignored")))
     }
@@ -1297,7 +1148,7 @@ fn (cx: mut &Cx) render(ip: mut &Ip, sess: mut &lexdb_exec.Session, a: int, b: i
         var rep = ""
         var endTok = i + 1
         if t.kind == TK_BIND {
-            let s = cx.bindSlotOf(&t.up)
+            let s = cx.bindSlotOf(&t.low)
             cx.useBind(s, 1)
             rep = dollar(s)
         } else if t.kind == TK_ID || t.kind == TK_QID {
@@ -1369,7 +1220,7 @@ fn (cx: &Cx) callStart(a: int): int {
 
 // A call of a stored function with arguments in tokens a..b: a K_HOIST node in pre; its result's slot.
 fn (cx: mut &Cx) hoistCall(ip: mut &Ip, sess: mut &lexdb_exec.Session, names: &[]str, a: int, b: int, sg: &Sig, pre: mut &[]P): Result[int, DbErr] {
-    var n = node(K_HOIST, cx.tk(a).line)
+    var n = node(K_HOIST, cx.tkLine(a))
     for nm in names { append(mut &n.names, nm.clone()) }
     let rs = cx.splitArgs(a, b)
     var k = 0
@@ -1378,7 +1229,7 @@ fn (cx: mut &Cx) hoistCall(ip: mut &Ip, sess: mut &lexdb_exec.Session, names: &[
         let e = rs[k + 1]
         var an = ""
         if cx.ident(s) && cx.isO(s + 1, "=>") {
-            an = cx.tk(s).up
+            an = cx.tkLow(s)
             s += 2
         }
         let x = try cx.expr(ip, sess, s, e, false)
@@ -1387,7 +1238,7 @@ fn (cx: mut &Cx) hoistCall(ip: mut &Ip, sess: mut &lexdb_exec.Session, names: &[
         k += 2
     }
     let at = cx.callStart(a)
-    try cx.argCheck(&sg.prms, &n.names2, &names[if len(names) >= 3 { 2 } else { len(names) - 1 }], cx.tk(at).line, cx.tk(at).col)
+    try cx.argCheck(&sg.prms, &n.names2, &names[if len(names) >= 3 { 2 } else { len(names) - 1 }], cx.tkLine(at), cx.tkCol(at))
     n.slot = cx.newSlot(sg.ret)
     let r = n.slot
     append(pre, n)
@@ -1396,11 +1247,11 @@ fn (cx: mut &Cx) hoistCall(ip: mut &Ip, sess: mut &lexdb_exec.Session, names: &[
 
 // An expression of tokens a..b: a K_EXPR node; cond: its truth as 1 or 0.
 fn (cx: mut &Cx) expr(ip: mut &Ip, sess: mut &lexdb_exec.Session, a: int, b: int, cond: bool): Result[P, DbErr] {
-    var n = node(K_EXPR, cx.tk(a).line)
+    var n = node(K_EXPR, cx.tkLine(a))
     if b <= a { return Err(cx.bad(a, "")) }
     n.ival = if cond { 1 } else { 0 }
     if !cond {
-        if b - a == 1 && (cx.tk(a).kind == TK_NUM || cx.tk(a).kind == TK_STR) {
+        if b - a == 1 && (cx.tkKind(a) == TK_NUM || cx.tkKind(a) == TK_STR) {
             n.lit = litOf(&cx.tk(a))
             n.isLit = true
             return Ok(n)
@@ -1414,7 +1265,7 @@ fn (cx: mut &Cx) expr(ip: mut &Ip, sess: mut &lexdb_exec.Session, a: int, b: int
             n.isLit = true
             return Ok(n)
         }
-        if b - a == 2 && cx.isO(a, "-") && cx.tk(a + 1).kind == TK_NUM {
+        if b - a == 2 && cx.isO(a, "-") && cx.tkKind(a + 1) == TK_NUM {
             let v = litOf(&cx.tk(a + 1))
             match v {
                 Val.Int(k) {
@@ -1438,7 +1289,7 @@ fn (cx: mut &Cx) expr(ip: mut &Ip, sess: mut &lexdb_exec.Session, a: int, b: int
         if cx.isO(j, ".") && cx.ident(j + 1) { j += 2 } else { chain = false }
     }
     if chain {
-        let vi = cx.find(&cx.tk(a).up)
+        let vi = cx.find(&cx.tkLow(a))
         if vi >= 0 && b - a == 1 && cx.vars[vi].pt.k != PK_REC && cx.vars[vi].pt.k != PK_EXC && cx.vars[vi].pt.k != PK_CUR {
             n.slot = cx.vars[vi].slot
             return Ok(n)
@@ -1447,7 +1298,7 @@ fn (cx: mut &Cx) expr(ip: mut &Ip, sess: mut &lexdb_exec.Session, a: int, b: int
             var names: []str = []
             var q = a
             while q < b {
-                append(mut &names, cx.tk(q).up)
+                append(mut &names, cx.tkLow(q))
                 q += 2
             }
             let sg = try cx.overload(ip, sess, cx.sigOf(&names), U_FUNC, a, a, a)
@@ -1488,7 +1339,7 @@ fn (cx: &Cx) checkExpr(sess: mut &lexdb_exec.Session, sql: &str, a: int, b: int)
                 while end < len(e.msg) && e.msg[end] != '(' && e.msg[end] != ' ' { end += 1 }
                 name = strings.toUpperAscii(&(e.msg[9..end].toStr()))
             }
-            if len(name) > 0 { for i in a..b { if cx.ident(i) && cx.tk(i).up == name { return Err(cx.undeclared(i)) } } }
+            if len(name) > 0 { for i in a..b { if cx.ident(i) && cx.tkLow(i) == name { return Err(cx.undeclared(i)) } } }
         }
     }
     return Ok(Unit{})
@@ -1508,8 +1359,8 @@ fn (cx: &Cx) checkTarget(sess: mut &lexdb_exec.Session, sql: &str, a: int): Resu
                     let nm = strings.toUpperAscii(&lexdb_sql.baseName(&stmts[0].table))
                     var at = a
                     var i = a
-                    while i < len(cx.toks) && cx.tk(i).kind != TK_EOF && !cx.isO(i, ";") {
-                        if cx.ident(i) && cx.tk(i).up == nm { at = i }
+                    while i < len(cx.toks) && cx.tkKind(i) != TK_EOF && !cx.isO(i, ";") {
+                        if cx.ident(i) && cx.tkLow(i) == nm { at = i }
                         i += 1
                     }
                     let t = cx.tk(at)
@@ -1525,32 +1376,21 @@ fn (cx: &Cx) checkTarget(sess: mut &lexdb_exec.Session, sql: &str, a: int): Resu
 
 // ---- types and declarations
 
+const PREDEF_EXCS: []str = [
+    "NO_DATA_FOUND:1403", "TOO_MANY_ROWS:1422", "ZERO_DIVIDE:1476", "DUP_VAL_ON_INDEX:1",
+    "INVALID_NUMBER:1722", "VALUE_ERROR:6502", "CURSOR_ALREADY_OPEN:6511", "INVALID_CURSOR:1001",
+    "LOGIN_DENIED:1017", "NOT_LOGGED_ON:1012", "PROGRAM_ERROR:6501", "STORAGE_ERROR:6500",
+    "TIMEOUT_ON_RESOURCE:51", "ACCESS_INTO_NULL:6530", "COLLECTION_IS_NULL:6531",
+    "SUBSCRIPT_BEYOND_COUNT:6533", "SUBSCRIPT_OUTSIDE_LIMIT:6532", "CASE_NOT_FOUND:6592",
+    "SELF_IS_NULL:30625", "SYS_INVALID_ROWID:1410", "ROWTYPE_MISMATCH:6504", "NO_DATA_NEEDED:6548",
+]
+
 fn predefined(w: &str): int {
-    match w {
-        "NO_DATA_FOUND" { return 1403 }
-        "TOO_MANY_ROWS" { return 1422 }
-        "ZERO_DIVIDE" { return 1476 }
-        "DUP_VAL_ON_INDEX" { return 1 }
-        "INVALID_NUMBER" { return 1722 }
-        "VALUE_ERROR" { return 6502 }
-        "CURSOR_ALREADY_OPEN" { return 6511 }
-        "INVALID_CURSOR" { return 1001 }
-        "LOGIN_DENIED" { return 1017 }
-        "NOT_LOGGED_ON" { return 1012 }
-        "PROGRAM_ERROR" { return 6501 }
-        "STORAGE_ERROR" { return 6500 }
-        "TIMEOUT_ON_RESOURCE" { return 51 }
-        "ACCESS_INTO_NULL" { return 6530 }
-        "COLLECTION_IS_NULL" { return 6531 }
-        "SUBSCRIPT_BEYOND_COUNT" { return 6533 }
-        "SUBSCRIPT_OUTSIDE_LIMIT" { return 6532 }
-        "CASE_NOT_FOUND" { return 6592 }
-        "SELF_IS_NULL" { return 30625 }
-        "SYS_INVALID_ROWID" { return 1410 }
-        "ROWTYPE_MISMATCH" { return 6504 }
-        "NO_DATA_NEEDED" { return 6548 }
-        else { return 0 }
+    for row in PREDEF_EXCS {
+        let sep = strings.indexOf(row, ":", 0)
+        if sep > 0 && row[0..sep] == w { return strings.parseIntOpt(&row[sep + 1..len(row)]).unwrapOr(0) }
     }
+    return 0
 }
 
 fn parseOneOra(sql: &str, nls: &[]str): Result[Stmt, DbErr] {
@@ -1624,14 +1464,14 @@ fn (cx: mut &Cx) declareVar(name: &str, t: PT, konst: bool): int {
     return s
 }
 
-fn intArg(cx: &Cx, i: int): int { return strings.parseIntOpt(&(cx.tk(i).text)).unwrapOr(0) }
+fn intArg(cx: &Cx, i: int): int { return strings.parseIntOpt(&(cx.tkText(i))).unwrapOr(0) }
 
 fn (cx: mut &Cx) parsePctType(sess: mut &lexdb_exec.Session, t0: &Tok, j: int): Result[PT, DbErr] {
     let isType = cx.isK(j + 2, "TYPE")
     var names: []str = []
     var q = cx.pos
     while q <= j {
-        append(mut &names, cx.tk(q).up)
+        append(mut &names, cx.tkLow(q))
         q += 2
     }
     cx.pos = j + 3
@@ -1656,7 +1496,7 @@ fn (cx: mut &Cx) parsePctType(sess: mut &lexdb_exec.Session, t0: &Tok, j: int): 
                 Err(e) { return Err(cx.sqlErr(t0.line, &e)) }
             }
         }
-        return Err(plsErr(t0.line, t0.col, &("PLS-00201: identifier '" + t0.up + "' must be declared\nORA-06550: line 0, column 0:\nPL/SQL: Compilation unit analysis terminated")))
+        return Err(undeclErr(t0))
     }
     if len(names) == 1 {
         for c in cx.curs {
@@ -1683,74 +1523,81 @@ fn (cx: mut &Cx) parsePctType(sess: mut &lexdb_exec.Session, t0: &Tok, j: int): 
     }
 }
 
+fn undeclErr(t0: &Tok): DbErr {
+    return plsErr(t0.line, t0.col, &("PLS-00201: identifier '" + t0.low + "' must be declared\nORA-06550: line 0, column 0:\nPL/SQL: Compilation unit analysis terminated"))
+}
+
+fn (cx: mut &Cx) parseLenSpec(allowUnit: bool): Result[int, DbErr] {
+    if !cx.isO(cx.pos, "(") { return Ok(0) }
+    let n = intArg(cx, cx.pos + 1)
+    cx.pos += 2
+    if allowUnit && (cx.isK(cx.pos, "BYTE") || cx.isK(cx.pos, "CHAR")) { cx.pos += 1 }
+    if !cx.isO(cx.pos, ")") { return Err(cx.bad(cx.pos, "")) }
+    cx.pos += 1
+    return Ok(n)
+}
+
 fn (cx: mut &Cx) parseBuiltinType(t0: &Tok): Result[PT, DbErr] {
-    let w = &t0.up
+    let w = &t0.low
     var t = pt(PK_TEXT)
-    if w == "NUMBER" || w == "DEC" || w == "DECIMAL" || w == "NUMERIC" || w == "FLOAT" {
-        t = pt(PK_NUM)
-        if cx.isO(cx.pos, "(") {
-            t.prec = intArg(cx, cx.pos + 1)
-            cx.pos += 2
-            if cx.isO(cx.pos, ",") {
-                let neg = cx.isO(cx.pos + 1, "-")
-                t.scale = intArg(cx, cx.pos + (if neg { 2 } else { 1 }))
-                if neg { t.scale = -t.scale }
-                cx.pos += (if neg { 3 } else { 2 })
+    match w {
+        "NUMBER", "DEC", "DECIMAL", "NUMERIC", "FLOAT" {
+            t = pt(PK_NUM)
+            if cx.isO(cx.pos, "(") {
+                t.prec = intArg(cx, cx.pos + 1)
+                cx.pos += 2
+                if cx.isO(cx.pos, ",") {
+                    let neg = cx.isO(cx.pos + 1, "-")
+                    t.scale = intArg(cx, cx.pos + (if neg { 2 } else { 1 }))
+                    if neg { t.scale = -t.scale }
+                    cx.pos += (if neg { 3 } else { 2 })
+                }
+                if !cx.isO(cx.pos, ")") { return Err(cx.bad(cx.pos, "")) }
+                cx.pos += 1
+                if w == "FLOAT" { t.prec = 0 }
             }
-            if !cx.isO(cx.pos, ")") { return Err(cx.bad(cx.pos, "")) }
-            cx.pos += 1
-            if w == "FLOAT" { t.prec = 0 }
+            return Ok(t)
         }
-        return Ok(t)
-    }
-    if w == "INTEGER" || w == "INT" || w == "SMALLINT" || w == "PLS_INTEGER" || w == "BINARY_INTEGER" || w == "NATURAL" ||
-       w == "NATURALN" || w == "POSITIVE" || w == "POSITIVEN" || w == "SIGNTYPE" || w == "SIMPLE_INTEGER" {
-        t = pt(PK_INT)
-        if w == "POSITIVE" || w == "POSITIVEN" { t.prec = 1 }
-        if w == "NATURAL" || w == "NATURALN" { t.prec = 0 }
-        return Ok(t)
-    }
-    if w == "REAL" { return Ok(pt(PK_NUM)) }
-    if w == "DOUBLE" && cx.isK(cx.pos, "PRECISION") { cx.pos += 1; return Ok(pt(PK_NUM)) }
-    if w == "BINARY_FLOAT" || w == "BINARY_DOUBLE" {
-        t = pt(PK_FLOAT)
-        t.oid = if w == "BINARY_FLOAT" { lexdb_sql.OID_FLOAT4 } else { lexdb_sql.OID_FLOAT8 }
-        return Ok(t)
-    }
-    if w == "VARCHAR2" || w == "VARCHAR" || w == "CHAR" || w == "NCHAR" || w == "NVARCHAR2" || w == "CHARACTER" || w == "STRING" ||
-       w == "ROWID" || w == "UROWID" || w == "LONG" {
-        if w == "LONG" && cx.isK(cx.pos, "RAW") { cx.pos += 1; return Ok(pt(PK_RAW)) }
-        if w == "CHARACTER" && cx.isK(cx.pos, "VARYING") { cx.pos += 1 }
-        if cx.isO(cx.pos, "(") {
-            t.len = intArg(cx, cx.pos + 1)
-            cx.pos += 2
-            if cx.isK(cx.pos, "BYTE") || cx.isK(cx.pos, "CHAR") { cx.pos += 1 }
-            if !cx.isO(cx.pos, ")") { return Err(cx.bad(cx.pos, "")) }
-            cx.pos += 1
+        "INTEGER", "INT", "SMALLINT", "PLS_INTEGER", "BINARY_INTEGER", "NATURAL",
+        "NATURALN", "POSITIVE", "POSITIVEN", "SIGNTYPE", "SIMPLE_INTEGER" {
+            t = pt(PK_INT)
+            if w == "POSITIVE" || w == "POSITIVEN" { t.prec = 1 }
+            if w == "NATURAL" || w == "NATURALN" { t.prec = 0 }
+            return Ok(t)
         }
-        return Ok(t)
-    }
-    if w == "CLOB" || w == "NCLOB" { return Ok(t) }
-    if w == "BLOB" { return Ok(pt(PK_RAW)) }
-    if w == "RAW" {
-        if cx.isO(cx.pos, "(") { cx.pos += 3 }
-        return Ok(pt(PK_RAW))
-    }
-    if w == "DATE" { return Ok(pt(PK_DATE)) }
-    if w == "TIMESTAMP" {
-        t = pt(PK_TS)
-        if cx.isO(cx.pos, "(") { cx.pos += 3 }
-        if cx.isK(cx.pos, "WITH") {
-            cx.pos += 1
-            if cx.isK(cx.pos, "LOCAL") { cx.pos += 1 }
-            cx.pos += 2
-            t = pt(PK_TSTZ)
+        "REAL" { return Ok(pt(PK_NUM)) }
+        "DOUBLE" { if cx.isK(cx.pos, "PRECISION") { cx.pos += 1; return Ok(pt(PK_NUM)) } }
+        "BINARY_FLOAT", "BINARY_DOUBLE" {
+            t = pt(PK_FLOAT)
+            t.oid = if w == "BINARY_FLOAT" { lexdb_sql.OID_FLOAT4 } else { lexdb_sql.OID_FLOAT8 }
+            return Ok(t)
         }
-        return Ok(t)
+        "VARCHAR2", "VARCHAR", "CHAR", "NCHAR", "NVARCHAR2", "CHARACTER", "STRING", "ROWID", "UROWID", "LONG" {
+            if w == "LONG" && cx.isK(cx.pos, "RAW") { cx.pos += 1; return Ok(pt(PK_RAW)) }
+            if w == "CHARACTER" && cx.isK(cx.pos, "VARYING") { cx.pos += 1 }
+            t.len = try cx.parseLenSpec(true)
+            return Ok(t)
+        }
+        "CLOB", "NCLOB" { return Ok(t) }
+        "BLOB" { return Ok(pt(PK_RAW)) }
+        "RAW" { if cx.isO(cx.pos, "(") { cx.pos += 3 }; return Ok(pt(PK_RAW)) }
+        "DATE" { return Ok(pt(PK_DATE)) }
+        "TIMESTAMP" {
+            t = pt(PK_TS)
+            if cx.isO(cx.pos, "(") { cx.pos += 3 }
+            if cx.isK(cx.pos, "WITH") {
+                cx.pos += 1
+                if cx.isK(cx.pos, "LOCAL") { cx.pos += 1 }
+                cx.pos += 2
+                t = pt(PK_TSTZ)
+            }
+            return Ok(t)
+        }
+        "BOOLEAN" { return Ok(pt(PK_BOOL)) }
+        "SYS_REFCURSOR" { return Ok(pt(PK_REFCUR)) }
+        else {}
     }
-    if w == "BOOLEAN" { return Ok(pt(PK_BOOL)) }
-    if w == "SYS_REFCURSOR" { return Ok(pt(PK_REFCUR)) }
-    return Err(plsErr(t0.line, t0.col, &("PLS-00201: identifier '" + t0.up + "' must be declared\nORA-06550: line 0, column 0:\nPL/SQL: Compilation unit analysis terminated")))
+    return Err(undeclErr(t0))
 }
 
 // A type name at cx.pos.
@@ -1764,7 +1611,7 @@ fn (cx: mut &Cx) parseType(sess: mut &lexdb_exec.Session): Result[PT, DbErr] {
     }
     for k in 0..len(cx.types) {
         let nt = &cx.types[k]
-        if nt.name == t0.up {
+        if nt.name == t0.low {
             cx.pos += 1
             if nt.kind == 0 {
                 var r = pt(PK_REC)
@@ -1791,7 +1638,7 @@ fn (cx: &Cx) needO(i: int, o: &str): Result[Unit, DbErr] {
 }
 
 fn (cx: &Cx) undeclared(i: int): DbErr {
-    return cx.badIgn(i, &("PLS-00201: identifier '" + cx.tk(i).up + "' must be declared"))
+    return cx.badIgn(i, &("PLS-00201: identifier '" + cx.tkLow(i) + "' must be declared"))
 }
 
 // Whether token i is inside a GRAPH_TABLE ( ... ) of tokens a.. (Oracle refuses a PL/SQL variable there: graphVar).
@@ -1820,7 +1667,7 @@ fn (cx: &Cx) inGraph(a: int, i: int): bool {
 // ORA-49028 at variable token i, as Oracle's compile gives it (design/lexdb-robust.md, the fourth bug slice).
 fn (cx: &Cx) graphVar(i: int): DbErr {
     let t = cx.tk(i)
-    return plErr("ORA06550", &("line " + t.line.toStr() + ", column " + t.col.toStr() + ":\nPL/SQL: ORA-49028: The PL/SQL variable \"" + t.up +
+    return plErr("ORA06550", &("line " + t.line.toStr() + ", column " + t.col.toStr() + ":\nPL/SQL: ORA-49028: The PL/SQL variable \"" + t.low +
                  "\" is referenced inside a GRAPH_TABLE operator.\nORA-06550: line " + cx.stmtLine.toStr() + ", column " + cx.stmtCol.toStr() + ":\nPL/SQL: SQL Statement ignored"))
 }
 
@@ -1834,13 +1681,13 @@ type Tgt = value record { slot: int; n: int; pt: PT; next: int }
 
 fn (cx: mut &Cx) makePvSet(i: int, names: &[]str, valSlot: int): P {
     let pv = cx.pvarOf(names)
-    var set = node(K_PVSET, cx.tk(i).line)
+    var set = node(K_PVSET, cx.tkLine(i))
     append(mut &set.names, cx.sigs[pv].owner.clone())
     append(mut &set.names, cx.sigs[pv].pkg.clone())
     set.ival = cx.sigs[pv].slot
     set.sid = -1
     if valSlot >= 0 {
-        var from = node(K_EXPR, cx.tk(i).line)
+        var from = node(K_EXPR, cx.tkLine(i))
         from.slot = valSlot
         append(mut &set.x, from)
     }
@@ -1850,12 +1697,12 @@ fn (cx: mut &Cx) makePvSet(i: int, names: &[]str, valSlot: int): P {
 fn (cx: mut &Cx) target(i: int): Result[Tgt, DbErr] {
     let t = cx.tk(i)
     if t.kind == TK_BIND {
-        let s = cx.bindSlotOf(&t.up)
+        let s = cx.bindSlotOf(&t.low)
         cx.useBind(s, 2)
         return Ok(Tgt{slot: s, n: 1, pt: pt(PK_ANY), next: i + 1})
     }
     if !cx.ident(i) { return Err(cx.bad(i, "")) }
-    let vi = cx.find(&t.up)
+    let vi = cx.find(&t.low)
     if vi < 0 && t.kind == TK_ID && cx.isO(i + 1, ".") && cx.ident(i + 2) && cx.pvarAt(i) >= 0 {
         let names = cx.readDotted(i, 3)
         let pv = cx.pvarOf(&names)
@@ -1869,13 +1716,13 @@ fn (cx: mut &Cx) target(i: int): Result[Tgt, DbErr] {
     if vi < 0 { return Err(cx.undeclared(i)) }
     let v = &cx.vars[vi]
     if v.konst {
-        return Err(cx.badAt(i, &("PLS-00363: expression '" + t.up + "' cannot be used as an assignment target")))
+        return Err(cx.badAt(i, &("PLS-00363: expression '" + t.low + "' cannot be used as an assignment target")))
     }
     if v.pt.k == PK_REC {
         if cx.isO(i + 1, ".") && cx.ident(i + 2) {
-            let f = cx.fieldOf(v.pt.rec, &cx.tk(i + 2).up)
+            let f = cx.fieldOf(v.pt.rec, &cx.tkLow(i + 2))
             if f < 0 {
-                return Err(cx.badAt(i + 2, &("PL/SQL: PLS-00302: component '" + cx.tk(i + 2).up + "' must be declared")))
+                return Err(cx.badAt(i + 2, &("PL/SQL: PLS-00302: component '" + cx.tkLow(i + 2) + "' must be declared")))
             }
             return Ok(Tgt{slot: v.slot + f, n: 1, pt: cx.recs[v.pt.rec].fields[f].pt, next: i + 3})
         }
@@ -1900,7 +1747,7 @@ fn (cx: &Cx) stmtEnd(i: int): int { return cx.findEnd(i, &[";"]) }
 
 // An SQL statement of tokens a..b as a K_SQL node.
 fn (cx: mut &Cx) sqlNode(ip: mut &Ip, sess: mut &lexdb_exec.Session, a: int, b: int, skipA: int, skipB: int, sub: int): Result[P, DbErr] {
-    var n = node(K_SQL, cx.tk(a).line)
+    var n = node(K_SQL, cx.tkLine(a))
     var pre: []P = []
     cx.uses = false
     let was = cx.hoistOk
@@ -1920,7 +1767,7 @@ fn (cx: mut &Cx) sqlNode(ip: mut &Ip, sess: mut &lexdb_exec.Session, a: int, b: 
         // a table that is not there is a compile error, as Oracle's
         match cx.describeText(sess, &n.sql) {
             Ok(_) {}
-            Err(e) { if e.state == "42P01" { return Err(cx.sqlErr(cx.tk(a).line, &e)) } }
+            Err(e) { if e.state == "42P01" { return Err(cx.sqlErr(cx.tkLine(a), &e)) } }
         }
         if cx.strict && sub == SQ_DML { try cx.checkTarget(sess, &n.sql, a) }
     }
@@ -1954,7 +1801,7 @@ fn (cx: &Cx) checkSyntax(sql: &str, a: int, b: int): Result[Unit, DbErr] {
         var seen = 0
         var found = -1
         for i in a..b {
-            if found < 0 && strings.toLowerAscii(&cx.tk(i).text) == x {
+            if found < 0 && strings.toLowerAscii(&cx.tkText(i)) == x {
                 if seen == nth { found = i }
                 seen += 1
             }
@@ -2044,7 +1891,7 @@ fn (cx: mut &Cx) stmtAssignOrCall(ip: mut &Ip, sess: mut &lexdb_exec.Session, i:
     if t.kind != TK_BIND {
         while cx.isO(j, ".") && cx.ident(j + 1) { j += 2 }
     }
-    if cx.isO(j, ":=") && t.kind == TK_ID && j > i + 1 && cx.find(&t.up) < 0 && cx.pvarAt(i) >= 0 {
+    if cx.isO(j, ":=") && t.kind == TK_ID && j > i + 1 && cx.find(&t.low) < 0 && cx.pvarAt(i) >= 0 {
         return cx.pvarAssign(ip, sess, i, j)
     }
     if cx.isO(j, ":=") {
@@ -2055,7 +1902,7 @@ fn (cx: mut &Cx) stmtAssignOrCall(ip: mut &Ip, sess: mut &lexdb_exec.Session, i:
         n.sid = -1
         let e = cx.stmtEnd(j + 1)
         if g.pt.k == PK_REC {
-            let src = cx.find(&cx.tk(j + 1).up)
+            let src = cx.find(&cx.tkLow(j + 1))
             if e != j + 2 || src < 0 || cx.vars[src].pt.k != PK_REC { return Err(cx.bad(j + 1, "")) }
             append(mut &n.slots, cx.vars[src].slot)
         } else {
@@ -2077,7 +1924,7 @@ fn (cx: mut &Cx) stmtTcl(i: int, line: int, w: &str): Result[P, DbErr] {
         var j = i + 1 + (if w == "ROLLBACK" { 1 } else { 0 })
         if cx.isK(j, "SAVEPOINT") { j += 1 }
         if !cx.ident(j) { return Err(cx.bad(j, "")) }
-        text = (if w == "SAVEPOINT" { "SAVEPOINT " } else { "ROLLBACK TO SAVEPOINT " }) + "\"" + cx.tk(j).up + "\""
+        text = (if w == "SAVEPOINT" { "SAVEPOINT " } else { "ROLLBACK TO SAVEPOINT " }) + "\"" + cx.tkLow(j) + "\""
     }
     n.sql = text
     cx.pos = e + 1
@@ -2088,7 +1935,7 @@ fn (cx: mut &Cx) stmtRaise(i: int, line: int): Result[P, DbErr] {
     var n = node(K_RAISE, line)
     var j = i + 1
     if cx.ident(j) {
-        let nm = cx.tk(j).up
+        let nm = cx.tkLow(j)
         append(mut &n.names, nm.clone())
         var found = false
         var k = len(cx.excs) - 1
@@ -2126,7 +1973,7 @@ fn (cx: mut &Cx) stmtLoopOrExit(ip: mut &Ip, sess: mut &lexdb_exec.Session, i: i
     var n = node(if w == "EXIT" { K_EXIT } else if w == "CONTINUE" { K_CONT } else { K_RETURN }, line)
     var j = i + 1
     if w == "EXIT" || w == "CONTINUE" {
-        if cx.ident(j) && !cx.isK(j, "WHEN") { append(mut &n.names, cx.tk(j).up); j += 1 }
+        if cx.ident(j) && !cx.isK(j, "WHEN") { append(mut &n.names, cx.tkLow(j)); j += 1 }
         if cx.isK(j, "WHEN") {
             let e = cx.stmtEnd(j + 1)
             append(mut &n.x, try cx.expr(ip, sess, j + 1, e, true))
@@ -2141,6 +1988,14 @@ fn (cx: mut &Cx) stmtLoopOrExit(ip: mut &Ip, sess: mut &lexdb_exec.Session, i: i
     return Ok(n)
 }
 
+fn (cx: mut &Cx) stmtClose(i: int, line: int): Result[P, DbErr] {
+    var n = node(K_CLOSE, line)
+    if !cx.ident(i + 1) && cx.tkKind(i + 1) != TK_BIND { return Err(cx.bad(i + 1, "")) }
+    n.slot = try cx.cursorSlot(i + 1)
+    try cx.needO(i + 2, ";"); cx.pos = i + 3
+    return Ok(n)
+}
+
 fn (cx: mut &Cx) stmt1(ip: mut &Ip, sess: mut &lexdb_exec.Session, label: &str): Result[P, DbErr] {
     let i = cx.pos
     let t = cx.tk(i)
@@ -2149,41 +2004,36 @@ fn (cx: mut &Cx) stmt1(ip: mut &Ip, sess: mut &lexdb_exec.Session, label: &str):
     if t.kind == TK_OP && t.text == "<<" {
         if !cx.ident(i + 1) || !cx.isO(i + 2, ">>") { return Err(cx.bad(i, "")) }
         cx.pos = i + 3
-        return cx.stmt(ip, sess, &(cx.tk(i + 1).up))
+        return cx.stmt(ip, sess, &(cx.tkLow(i + 1)))
     }
     if t.kind == TK_ID {
-        let w = &t.up
-        if w == "NULL" { try cx.needO(i + 1, ";"); cx.pos = i + 2; return Ok(node(K_NULL, line)) }
-        if w == "IF" { return cx.ifStmt(ip, sess) }
-        if w == "CASE" { return cx.caseStmt(ip, sess) }
-        if w == "LOOP" || w == "WHILE" || w == "EXIT" || w == "CONTINUE" || w == "RETURN" {
-            return cx.stmtLoopOrExit(ip, sess, i, line, w, label)
-        }
-        if w == "FOR" { return cx.forStmt(ip, sess, label) }
-        if w == "RAISE" { return cx.stmtRaise(i, line) }
-        if w == "GOTO" { return Err(plsErr(line, t.col, "PLS-00103: GOTO is not supported")) }
-        if w == "DECLARE" || w == "BEGIN" { return cx.blockStmt(ip, sess) }
-        if w == "OPEN" { return cx.openStmt(ip, sess) }
-        if w == "FETCH" { return cx.fetchStmt(ip, sess) }
-        if w == "CLOSE" {
-            var n = node(K_CLOSE, line)
-            if !cx.ident(i + 1) && cx.tk(i + 1).kind != TK_BIND { return Err(cx.bad(i + 1, "")) }
-            n.slot = try cx.cursorSlot(i + 1)
-            try cx.needO(i + 2, ";"); cx.pos = i + 3
-            return Ok(n)
-        }
-        if w == "EXECUTE" && cx.isK(i + 1, "IMMEDIATE") { return cx.execImm(ip, sess) }
-        if w == "COMMIT" || w == "ROLLBACK" || w == "SAVEPOINT" { return cx.stmtTcl(i, line, w) }
-        if w == "SELECT" || w == "WITH" { return cx.selectIntoStmt(ip, sess, i, &t) }
-        if w == "INSERT" || w == "UPDATE" || w == "DELETE" || w == "MERGE" { return cx.dmlStmt(ip, sess, i) }
-        if w == "LOCK" || w == "SET" {
-            let e = cx.stmtEnd(i)
-            let n = try cx.sqlNode(ip, sess, i, e, -1, -1, SQ_OTHER)
-            cx.pos = e + 1
-            return Ok(n)
-        }
-        if w == "CREATE" || w == "DROP" || w == "ALTER" || w == "TRUNCATE" || w == "GRANT" || w == "REVOKE" {
-            return Err(plsErr(line, t.col, &("PLS-00103: Encountered the symbol \"" + t.text + "\"\nUse EXECUTE IMMEDIATE for this statement")))
+        let w = &t.low
+        match w {
+            "NULL" { try cx.needO(i + 1, ";"); cx.pos = i + 2; return Ok(node(K_NULL, line)) }
+            "IF" { return cx.ifStmt(ip, sess) }
+            "CASE" { return cx.caseStmt(ip, sess) }
+            "LOOP", "WHILE", "EXIT", "CONTINUE", "RETURN" { return cx.stmtLoopOrExit(ip, sess, i, line, w, label) }
+            "FOR" { return cx.forStmt(ip, sess, label) }
+            "RAISE" { return cx.stmtRaise(i, line) }
+            "GOTO" { return Err(plsErr(line, t.col, "PLS-00103: GOTO is not supported")) }
+            "DECLARE", "BEGIN" { return cx.blockStmt(ip, sess) }
+            "OPEN" { return cx.openStmt(ip, sess) }
+            "FETCH" { return cx.fetchStmt(ip, sess) }
+            "CLOSE" { return cx.stmtClose(i, line) }
+            "EXECUTE" { if cx.isK(i + 1, "IMMEDIATE") { return cx.execImm(ip, sess) } }
+            "COMMIT", "ROLLBACK", "SAVEPOINT" { return cx.stmtTcl(i, line, w) }
+            "SELECT", "WITH" { return cx.selectIntoStmt(ip, sess, i, &t) }
+            "INSERT", "UPDATE", "DELETE", "MERGE" { return cx.dmlStmt(ip, sess, i) }
+            "LOCK", "SET" {
+                let e = cx.stmtEnd(i)
+                let n = try cx.sqlNode(ip, sess, i, e, -1, -1, SQ_OTHER)
+                cx.pos = e + 1
+                return Ok(n)
+            }
+            "CREATE", "DROP", "ALTER", "TRUNCATE", "GRANT", "REVOKE" {
+                return Err(plsErr(line, t.col, &("PLS-00103: Encountered the symbol \"" + t.text + "\"\nUse EXECUTE IMMEDIATE for this statement")))
+            }
+            else {}
         }
     }
     if t.kind == TK_BIND || cx.ident(i) { return cx.stmtAssignOrCall(ip, sess, i, &t) }
@@ -2209,11 +2059,11 @@ fn (cx: mut &Cx) pvarAssign(ip: mut &Ip, sess: mut &lexdb_exec.Session, i: int, 
 fn (cx: mut &Cx) cursorSlot(i: int): Result[int, DbErr] {
     let t = cx.tk(i)
     if t.kind == TK_BIND {
-        let s = cx.bindSlotOf(&t.up)
+        let s = cx.bindSlotOf(&t.low)
         cx.useBind(s, 2)
         return Ok(s)
     }
-    let vi = cx.find(&t.up)
+    let vi = cx.find(&t.low)
     if vi < 0 { return Err(cx.undeclared(i)) }
     return Ok(cx.vars[vi].slot)
 }
@@ -2226,7 +2076,7 @@ fn (cx: mut &Cx) stmts(ip: mut &Ip, sess: mut &lexdb_exec.Session, stops: &[]str
         if t.kind == TK_EOF { return Err(cx.bad(cx.pos, "")) }
         if t.kind == TK_ID {
             var stop = false
-            for s in stops { if s == t.up { stop = true } }
+            for s in stops { if s == t.low { stop = true } }
             if stop { break }
         }
         append(mut &out, try cx.stmt(ip, sess, ""))
@@ -2235,10 +2085,10 @@ fn (cx: mut &Cx) stmts(ip: mut &Ip, sess: mut &lexdb_exec.Session, stops: &[]str
 }
 
 fn (cx: mut &Cx) ifStmt(ip: mut &Ip, sess: mut &lexdb_exec.Session): Result[P, DbErr] {
-    var n = node(K_IF, cx.tk(cx.pos).line)
+    var n = node(K_IF, cx.tkLine(cx.pos))
     var i = cx.pos + 1
     while true {
-        var br = node(K_BRANCH, cx.tk(i).line)
+        var br = node(K_BRANCH, cx.tkLine(i))
         let e = cx.findEnd(i, &["THEN"])
         append(mut &br.x, try cx.expr(ip, sess, i, e, true))
         try cx.needK(e, "THEN")
@@ -2263,7 +2113,7 @@ fn (cx: mut &Cx) ifStmt(ip: mut &Ip, sess: mut &lexdb_exec.Session): Result[P, D
 }
 
 fn (cx: mut &Cx) caseStmt(ip: mut &Ip, sess: mut &lexdb_exec.Session): Result[P, DbErr] {
-    var n = node(K_CASE, cx.tk(cx.pos).line)
+    var n = node(K_CASE, cx.tkLine(cx.pos))
     var i = cx.pos + 1
     var sel = -1
     if !cx.isK(i, "WHEN") {
@@ -2274,13 +2124,13 @@ fn (cx: mut &Cx) caseStmt(ip: mut &Ip, sess: mut &lexdb_exec.Session): Result[P,
         i = e
     }
     while cx.isK(i, "WHEN") {
-        var br = node(K_BRANCH, cx.tk(i).line)
+        var br = node(K_BRANCH, cx.tkLine(i))
         let e = cx.findEnd(i + 1, &["THEN"])
         if sel >= 0 {
             var pre: []P = []
             cx.uses = false
             let text = try cx.render(ip, sess, i + 1, e, -1, -1, true, mut &pre)
-            var c = node(K_EXPR, cx.tk(i).line)
+            var c = node(K_EXPR, cx.tkLine(i))
             c.sql = "SELECT CASE WHEN $" + (sel + 1).toStr() + " = (" + text + ") THEN 1 ELSE 0 END"
             c.sid = cx.newSid()
             c.pre = pre
@@ -2355,15 +2205,15 @@ fn (cx: mut &Cx) forCurStmt(ip: mut &Ip, sess: mut &lexdb_exec.Session, line: in
 
 fn (cx: mut &Cx) forStmt(ip: mut &Ip, sess: mut &lexdb_exec.Session, label: &str): Result[P, DbErr] {
     let i = cx.pos
-    let line = cx.tk(i).line
+    let line = cx.tkLine(i)
     if !cx.ident(i + 1) || !cx.isK(i + 2, "IN") { return Err(cx.bad(i + 1, "")) }
-    let vname = cx.tk(i + 1).up
+    let vname = cx.tkLow(i + 1)
     var j = i + 3
     let loopAt = cx.findEnd(j, &["LOOP"])
     let isQuery = cx.isO(j, "(") && (cx.isK(j + 1, "SELECT") || cx.isK(j + 1, "WITH"))
     var curIdx = -1
     if !isQuery && cx.ident(j) {
-        for k in 0..len(cx.curs) { if cx.curs[k].name == cx.tk(j).up { curIdx = k } }
+        for k in 0..len(cx.curs) { if cx.curs[k].name == cx.tkLow(j) { curIdx = k } }
     }
     if isQuery || curIdx >= 0 { return cx.forCurStmt(ip, sess, line, label, &vname, j, loopAt, isQuery, curIdx) }
     var n = node(K_FORNUM, line)
@@ -2384,7 +2234,7 @@ fn (cx: mut &Cx) forStmt(ip: mut &Ip, sess: mut &lexdb_exec.Session, label: &str
 
 fn (cx: mut &Cx) openStmt(ip: mut &Ip, sess: mut &lexdb_exec.Session): Result[P, DbErr] {
     let i = cx.pos
-    var n = node(K_OPEN, cx.tk(i).line)
+    var n = node(K_OPEN, cx.tkLine(i))
     n.slot = try cx.cursorSlot(i + 1)
     var j = i + 2
     if cx.isK(j, "FOR") {
@@ -2417,7 +2267,7 @@ fn (cx: mut &Cx) openStmt(ip: mut &Ip, sess: mut &lexdb_exec.Session): Result[P,
         return Ok(n)
     }
     // OPEN cursor [(args)]
-    let name = cx.tk(i + 1).up
+    let name = cx.tkLow(i + 1)
     var di = -1
     for k in 0..len(cx.curs) { if cx.curs[k].name == name { di = k } }
     if di < 0 { return Err(cx.undeclared(i + 1)) }
@@ -2430,10 +2280,10 @@ fn (cx: mut &Cx) openStmt(ip: mut &Ip, sess: mut &lexdb_exec.Session): Result[P,
 
 fn (cx: mut &Cx) fetchStmt(ip: mut &Ip, sess: mut &lexdb_exec.Session): Result[P, DbErr] {
     let i = cx.pos
-    var n = node(K_FETCH, cx.tk(i).line)
+    var n = node(K_FETCH, cx.tkLine(i))
     n.slot = try cx.cursorSlot(i + 1)
     if cx.isK(i + 2, "BULK") {
-        return Err(plErr("ORA06550", &("line " + cx.tk(i).line.toStr() + ", column " + cx.tk(i).col.toStr() + ":\nPLS-00103: BULK COLLECT is not supported")))
+        return Err(plErr("ORA06550", &("line " + cx.tkLine(i).toStr() + ", column " + cx.tkCol(i).toStr() + ":\nPLS-00103: BULK COLLECT is not supported")))
     }
     try cx.needK(i + 2, "INTO")
     let j = try cx.targets(i + 3, mut &n.slots)
@@ -2442,47 +2292,34 @@ fn (cx: mut &Cx) fetchStmt(ip: mut &Ip, sess: mut &lexdb_exec.Session): Result[P
     return Ok(n)
 }
 
+fn (cx: mut &Cx) parseUsingArgs(ip: mut &Ip, sess: mut &lexdb_exec.Session, j: int, e: int, n: mut &P): Result[Unit, DbErr] {
+    let rs = cx.splitArgs(j + 1, e)
+    var q = 0
+    while q < len(rs) {
+        var s = rs[q]
+        var mode = "IN"
+        if cx.isK(s, "IN") && cx.isK(s + 1, "OUT") { mode = "IN OUT"; s += 2 }
+        else if cx.isK(s, "IN") { s += 1 }
+        else if cx.isK(s, "OUT") { mode = "OUT"; s += 1 }
+        append(mut &n.names, mode.clone())
+        append(mut &n.x, if mode == "OUT" { node(K_NULL, n.line) } else { try cx.expr(ip, sess, s, rs[q + 1], false) })
+        append(mut &n.names2, if mode != "IN" { (try cx.target(s)).slot.toStr() } else { "" })
+        q += 2
+    }
+    return Ok(Unit{})
+}
+
 // EXECUTE IMMEDIATE text [INTO targets] [USING [IN | OUT | IN OUT] value, ...]
 fn (cx: mut &Cx) execImm(ip: mut &Ip, sess: mut &lexdb_exec.Session): Result[P, DbErr] {
     let i = cx.pos
-    var n = node(K_EXECIMM, cx.tk(i).line)
+    var n = node(K_EXECIMM, cx.tkLine(i))
     let e = cx.stmtEnd(i + 2)
-    let tx = cx.findEnd(i + 2, &["INTO", "USING", "RETURNING", "RETURN"])
-    let te = min(tx, e)
+    let te = min(cx.findEnd(i + 2, &["INTO", "USING", "RETURNING", "RETURN"]), e)
     append(mut &n.x, try cx.expr(ip, sess, i + 2, te, false))
     var j = te
-    if cx.isK(j, "INTO") {
-        j = try cx.targets(j + 1, mut &n.slots)
-    }
+    if cx.isK(j, "INTO") { j = try cx.targets(j + 1, mut &n.slots) }
     if cx.isK(j, "USING") {
-        let rs = cx.splitArgs(j + 1, e)
-        var q = 0
-        while q < len(rs) {
-            var s = rs[q]
-            var mode = "IN"
-            if cx.isK(s, "IN") && cx.isK(s + 1, "OUT") {
-                mode = "IN OUT"
-                s += 2
-            } else if cx.isK(s, "IN") {
-                s += 1
-            } else if cx.isK(s, "OUT") {
-                mode = "OUT"
-                s += 1
-            }
-            append(mut &n.names, mode.clone())
-            if mode == "OUT" {
-                append(mut &n.x, node(K_NULL, n.line))
-            } else {
-                append(mut &n.x, try cx.expr(ip, sess, s, rs[q + 1], false))
-            }
-            if mode != "IN" {
-                let g = try cx.target(s)
-                append(mut &n.names2, g.slot.toStr())
-            } else {
-                append(mut &n.names2, "")
-            }
-            q += 2
-        }
+        try cx.parseUsingArgs(ip, sess, j, e, mut &n)
         j = e
     }
     if j != e { return Err(cx.bad(j, "")) }
@@ -2539,7 +2376,7 @@ fn (cx: mut &Cx) callNameResolve(ip: mut &Ip, sess: mut &lexdb_exec.Session, ful
         var which = pos
         if cx.ident(st) && cx.isO(st + 1, "=>") {
             which = -1
-            for w in 0..len(want) { if want[w] == cx.tk(st).up { which = w } }
+            for w in 0..len(want) { if want[w] == cx.tkLow(st) { which = w } }
             st += 2
         }
         if which < 0 || which >= len(want) { return Err(cx.bad(i, "")) }
@@ -2598,10 +2435,43 @@ fn (cx: mut &Cx) callBuiltinStmt(ip: mut &Ip, sess: mut &lexdb_exec.Session, ful
     return Ok(None)
 }
 
+fn (cx: mut &Cx) callArgsInto(ip: mut &Ip, sess: mut &lexdb_exec.Session, sg: &Sig, rs: &[]int,
+                             full: &str, i: int, n: mut &P): Result[Unit, DbErr] {
+    var q = 0
+    var pos = 0
+    while q < len(rs) {
+        var s = rs[q]
+        let e = rs[q + 1]
+        var an = ""
+        if cx.ident(s) && cx.isO(s + 1, "=>") { an = cx.tkLow(s); s += 2 }
+        var pi = pos
+        if len(an) > 0 {
+            pi = -1
+            for k in 0..len(sg.prms) { if sg.prms[k].name == an { pi = k } }
+        }
+        if pi < 0 || pi >= len(sg.prms) {
+            return Err(cx.badIgn(i, &("PLS-00306: wrong number or types of arguments in call to '" + full + "'")))
+        }
+        let mode = sg.prms[pi].mode
+        append(mut &n.names2, an)
+        if mode == M_IN {
+            append(mut &n.x, try cx.expr(ip, sess, s, e, false))
+            append(mut &n.slots, -1)
+        } else {
+            let g = try cx.target(s)
+            append(mut &n.x, if mode == M_INOUT { try cx.expr(ip, sess, s, e, false) } else { node(K_NULL, n.line) })
+            append(mut &n.slots, g.slot)
+        }
+        pos += 1
+        q += 2
+    }
+    return Ok(Unit{})
+}
+
 // A call of a procedure as a statement: `name(args);`, `name;`, the packages of Oracle's that are built in.
 fn (cx: mut &Cx) callStmt(ip: mut &Ip, sess: mut &lexdb_exec.Session): Result[P, DbErr] {
     let i = cx.pos
-    let line = cx.tk(i).line
+    let line = cx.tkLine(i)
     let names = cx.readDotted(i, 0)
     var j = i + 2 * len(names) - 1
     var a = j
@@ -2609,9 +2479,7 @@ fn (cx: mut &Cx) callStmt(ip: mut &Ip, sess: mut &lexdb_exec.Session): Result[P,
     if cx.isO(j, "(") {
         let close = cx.matchParen(j)
         if close < 0 { return Err(cx.bad(j, "")) }
-        a = j + 1
-        b = close
-        j = close + 1
+        a = j + 1; b = close; j = close + 1
     }
     try cx.needO(j, ";")
     cx.pos = j + 1
@@ -2631,38 +2499,8 @@ fn (cx: mut &Cx) callStmt(ip: mut &Ip, sess: mut &lexdb_exec.Session): Result[P,
     }
     var n = node(K_CALL, line)
     for nm in sg.canon { append(mut &n.names, nm.clone()) }
-    var q = 0
-    var pos = 0
-    while q < len(rs) {
-        var s = rs[q]
-        let e = rs[q + 1]
-        var an = ""
-        if cx.ident(s) && cx.isO(s + 1, "=>") {
-            an = cx.tk(s).up
-            s += 2
-        }
-        var pi = pos
-        if len(an) > 0 {
-            pi = -1
-            for k in 0..len(sg.prms) { if sg.prms[k].name == an { pi = k } }
-        }
-        if pi < 0 || pi >= len(sg.prms) {
-            return Err(cx.badIgn(i, &("PLS-00306: wrong number or types of arguments in call to '" + full + "'")))
-        }
-        let mode = sg.prms[pi].mode
-        append(mut &n.names2, an)
-        if mode == M_IN {
-            append(mut &n.x, try cx.expr(ip, sess, s, e, false))
-            append(mut &n.slots, -1)
-        } else {
-            let g = try cx.target(s)
-            append(mut &n.x, if mode == M_INOUT { try cx.expr(ip, sess, s, e, false) } else { node(K_NULL, line) })
-            append(mut &n.slots, g.slot)
-        }
-        pos += 1
-        q += 2
-    }
-    try cx.argCheck(&sg.prms, &n.names2, &names[len(names) - 1], line, cx.tk(i).col)
+    try cx.callArgsInto(ip, sess, &sg, &rs, &full, i, mut &n)
+    try cx.argCheck(&sg.prms, &n.names2, &names[len(names) - 1], line, cx.tkCol(i))
     return Ok(n)
 }
 
@@ -2675,7 +2513,7 @@ fn (cx: mut &Cx) blockStmt(ip: mut &Ip, sess: mut &lexdb_exec.Session): Result[P
 
 // DECLARE ... BEGIN ... [EXCEPTION ...] END [label] (not the ";"), from DECLARE or BEGIN.
 fn (cx: mut &Cx) block(ip: mut &Ip, sess: mut &lexdb_exec.Session): Result[P, DbErr] {
-    var n = node(K_BLOCK, cx.tk(cx.pos).line)
+    var n = node(K_BLOCK, cx.tkLine(cx.pos))
     cx.push()
     let n0 = len(cx.nested)
     if cx.isK(cx.pos, "DECLARE") {
@@ -2696,11 +2534,11 @@ fn (cx: mut &Cx) bodyOf(ip: mut &Ip, sess: mut &lexdb_exec.Session, n: mut &P): 
     if cx.isK(cx.pos, "EXCEPTION") {
         cx.pos += 1
         while cx.isK(cx.pos, "WHEN") {
-            var h = node(K_HANDLER, cx.tk(cx.pos).line)
+            var h = node(K_HANDLER, cx.tkLine(cx.pos))
             cx.pos += 1
             while true {
                 if !cx.ident(cx.pos) { return Err(cx.bad(cx.pos, "")) }
-                let nm = cx.tk(cx.pos).up
+                let nm = cx.tkLow(cx.pos)
                 append(mut &h.names, nm.clone())
                 if nm == "OTHERS" {
                     append(mut &h.slots, 0)
@@ -2748,18 +2586,18 @@ fn (cx: mut &Cx) decls(ip: mut &Ip, sess: mut &lexdb_exec.Session): Result[[]P, 
 }
 
 fn (cx: mut &Cx) declType(sess: mut &lexdb_exec.Session, i: int, t: &Tok): Result[Unit, DbErr] {
-    let nm = cx.tk(i + 1).up
+    let nm = cx.tkLow(i + 1)
     try cx.needK(i + 2, "IS")
     if cx.isK(i + 3, "RECORD") {
         var rd = RecDef{name: nm.clone(), fields: []}
         var k = i + 5
         while true {
-            let fname = cx.tk(k).up
+            let fname = cx.tkLow(k)
             cx.pos = k + 1
             let ft = try cx.parseType(sess)
             append(mut &rd.fields, RecField{name: fname, pt: ft})
             k = cx.pos
-            while !cx.isO(k, ",") && !cx.isO(k, ")") && cx.tk(k).kind != TK_EOF { k += 1 }
+            while !cx.isO(k, ",") && !cx.isO(k, ")") && cx.tkKind(k) != TK_EOF { k += 1 }
             if cx.isO(k, ",") { k += 1 } else { break }
         }
         try cx.needO(k, ")")
@@ -2778,7 +2616,7 @@ fn (cx: mut &Cx) declType(sess: mut &lexdb_exec.Session, i: int, t: &Tok): Resul
 }
 
 fn (cx: mut &Cx) declCursor(ip: mut &Ip, sess: mut &lexdb_exec.Session, i: int, t: &Tok): Result[P, DbErr] {
-    let nm = cx.tk(i + 1).up
+    let nm = cx.tkLow(i + 1)
     var k = i + 2
     cx.push()
     var params: []int = []
@@ -2787,7 +2625,7 @@ fn (cx: mut &Cx) declCursor(ip: mut &Ip, sess: mut &lexdb_exec.Session, i: int, 
         let rs = cx.splitArgs(k + 1, close)
         var q = 0
         while q < len(rs) {
-            let pname = cx.tk(rs[q]).up
+            let pname = cx.tkLow(rs[q])
             cx.pos = rs[q] + 1
             if cx.isK(cx.pos, "IN") { cx.pos += 1 }
             let ptp = try cx.parseType(sess)
@@ -2831,7 +2669,7 @@ fn (cx: mut &Cx) declVar(ip: mut &Ip, sess: mut &lexdb_exec.Session, i: int, t: 
         j = e
     }
     try cx.needO(j, ";")
-    d.slot = cx.declareVar(&t.up, ty, konst)
+    d.slot = cx.declareVar(&t.low, ty, konst)
     d.ival = if ty.k == PK_REC { len(cx.recs[ty.rec].fields) } else if ty.k == PK_REFCUR { 5 } else { 1 }
     cx.pos = j + 1
     return Ok(d)
@@ -2843,9 +2681,9 @@ fn (cx: mut &Cx) decls1(ip: mut &Ip, sess: mut &lexdb_exec.Session): Result[[]P,
         let i = cx.pos
         let t = cx.tk(i)
         if t.kind == TK_EOF { return Err(cx.bad(i, "")) }
-        if t.kind == TK_ID && t.up == "PRAGMA" {
+        if t.kind == TK_ID && t.low == "PRAGMA" {
             if cx.isK(i + 1, "EXCEPTION_INIT") {
-                let nm = cx.tk(i + 3).up
+                let nm = cx.tkLow(i + 3)
                 var k = i + 5
                 if cx.isO(k, "-") { k += 1 }
                 let code = intArg(cx, k)
@@ -2854,23 +2692,23 @@ fn (cx: mut &Cx) decls1(ip: mut &Ip, sess: mut &lexdb_exec.Session): Result[[]P,
             cx.pos = cx.stmtEnd(i) + 1
             continue
         }
-        if t.kind == TK_ID && t.up == "TYPE" {
+        if t.kind == TK_ID && t.low == "TYPE" {
             try cx.declType(sess, i, &t)
             continue
         }
-        if t.kind == TK_ID && t.up == "CURSOR" {
+        if t.kind == TK_ID && t.low == "CURSOR" {
             append(mut &out, try cx.declCursor(ip, sess, i, &t))
             continue
         }
-        if t.kind == TK_ID && (t.up == "PROCEDURE" || t.up == "FUNCTION") {
+        if t.kind == TK_ID && (t.low == "PROCEDURE" || t.low == "FUNCTION") {
             if len(cx.pkg) > 0 && !cx.inMember { try cx.pkgMember(ip, sess) } else { try cx.nestedUnit(ip, sess) }
             continue
         }
         if !cx.ident(i) { return Err(cx.bad(i, "")) }
         if cx.isK(i + 1, "EXCEPTION") {
             cx.uid += 1
-            append(mut &cx.excs, ExcDef{name: t.up.clone(), uid: cx.uid, code: 0})
-            let _ = cx.declare(&t.up, pt(PK_EXC), false)
+            append(mut &cx.excs, ExcDef{name: t.low.clone(), uid: cx.uid, code: 0})
+            let _ = cx.declare(&t.low, pt(PK_EXC), false)
             cx.pos = i + 3
             continue
         }
@@ -2929,7 +2767,7 @@ fn compileBlock(ip: mut &Ip, sess: mut &lexdb_exec.Session, src: &str, binds: &[
         return Err(cx.bad(0, ""))
     }
     if cx.isO(cx.pos, ";") { cx.pos += 1 }
-    if cx.tk(cx.pos).kind != TK_EOF { return Err(cx.bad(cx.pos, "")) }
+    if cx.tkKind(cx.pos) != TK_EOF { return Err(cx.bad(cx.pos, "")) }
     ip.uid = cx.uid
     while len(ip.scache) < cx.nsid { append(mut &ip.scache, None) }
     let subs = cx.nestedDone(&[])
@@ -2942,12 +2780,12 @@ fn compileBlock(ip: mut &Ip, sess: mut &lexdb_exec.Session, src: &str, binds: &[
 // parameters are variables of the unit (declared in cx).
 fn (cx: mut &Cx) header(ip: mut &Ip, sess: mut &lexdb_exec.Session, kind: int, u: mut &PUnit): Result[Unit, DbErr] {
     if !cx.ident(cx.pos) { return Err(cx.bad(cx.pos, "")) }
-    var nm = cx.tk(cx.pos).up
+    var nm = cx.tkLow(cx.pos)
     var owner = cx.owner.clone()
     cx.pos += 1
     if cx.isO(cx.pos, ".") {
         owner = nm
-        nm = cx.tk(cx.pos + 1).up
+        nm = cx.tkLow(cx.pos + 1)
         cx.pos += 2
     }
     u.owner = owner
@@ -2963,7 +2801,7 @@ fn (cx: mut &Cx) header(ip: mut &Ip, sess: mut &lexdb_exec.Session, kind: int, u
             let s = rs[q]
             let e = rs[q + 1]
             if !cx.ident(s) { return Err(cx.bad(s, "")) }
-            let pname = cx.tk(s).up
+            let pname = cx.tkLow(s)
             var j = s + 1
             var mode = M_IN
             if cx.isK(j, "IN") && cx.isK(j + 1, "OUT") {
@@ -2980,7 +2818,7 @@ fn (cx: mut &Cx) header(ip: mut &Ip, sess: mut &lexdb_exec.Session, kind: int, u
             let ty = try cx.parseType(sess)
             j = cx.pos
             var hasDef = false
-            var dn = node(K_NULL, cx.tk(s).line)
+            var dn = node(K_NULL, cx.tkLine(s))
             if j < e && (cx.isO(j, ":=") || cx.isK(j, "DEFAULT")) {
                 dn = try cx.expr(ip, sess, j + 1, e, false)
                 hasDef = true
@@ -3008,16 +2846,16 @@ type Head = value record { kind: int; next: int; body: bool }
 fn unitHead(toks: &[]Tok): Head {
     var i = 0
     let n = len(toks)
-    if i >= n || toks[i].kind != TK_ID || toks[i].up != "CREATE" { return Head{kind: 0, next: 0, body: false} }
+    if i >= n || toks[i].kind != TK_ID || toks[i].low != "CREATE" { return Head{kind: 0, next: 0, body: false} }
     i += 1
-    if i + 1 < n && toks[i].up == "OR" && toks[i + 1].up == "REPLACE" { i += 2 }
-    if i < n && (toks[i].up == "EDITIONABLE" || toks[i].up == "NONEDITIONABLE") { i += 1 }
-    if i < n && toks[i].up == "PACKAGE" {
-        if i + 1 < n && toks[i + 1].up == "BODY" { return Head{kind: U_PKG, next: i + 2, body: true} }
+    if i + 1 < n && toks[i].low == "OR" && toks[i + 1].low == "REPLACE" { i += 2 }
+    if i < n && (toks[i].low == "EDITIONABLE" || toks[i].low == "NONEDITIONABLE") { i += 1 }
+    if i < n && toks[i].low == "PACKAGE" {
+        if i + 1 < n && toks[i + 1].low == "BODY" { return Head{kind: U_PKG, next: i + 2, body: true} }
         return Head{kind: U_PKG, next: i + 1, body: false}
     }
-    if i < n && toks[i].up == "PROCEDURE" { return Head{kind: U_PROC, next: i + 1, body: false} }
-    if i < n && toks[i].up == "FUNCTION" { return Head{kind: U_FUNC, next: i + 1, body: false} }
+    if i < n && toks[i].low == "PROCEDURE" { return Head{kind: U_PROC, next: i + 1, body: false} }
+    if i < n && toks[i].low == "FUNCTION" { return Head{kind: U_FUNC, next: i + 1, body: false} }
     return Head{kind: 0, next: 0, body: false}
 }
 
@@ -3046,11 +2884,11 @@ fn compileStored(ip: mut &Ip, sess: mut &lexdb_exec.Session, src: &str, owner: &
     cx.strict = true
     if !(cx.isK(cx.pos, "IS") || cx.isK(cx.pos, "AS")) { return Err(cx.bad(cx.pos, "IS")) }
     cx.pos += 1
-    var n = node(K_BLOCK, cx.tk(cx.pos).line)
+    var n = node(K_BLOCK, cx.tkLine(cx.pos))
     n.decl = try cx.decls(ip, sess)
     try cx.bodyOf(ip, sess, mut &n)
     if cx.isO(cx.pos, ";") { cx.pos += 1 }
-    if cx.tk(cx.pos).kind != TK_EOF { return Err(cx.bad(cx.pos, "")) }
+    if cx.tkKind(cx.pos) != TK_EOF { return Err(cx.bad(cx.pos, "")) }
     ip.uid = cx.uid
     while len(ip.scache) < cx.nsid { append(mut &ip.scache, None) }
     let prms = replace(mut &u.prms, [])
@@ -3151,39 +2989,30 @@ fn tnOf(t: &PT): TypeName {
 
 // A value converted as an assignment to a variable of type t does (PL/SQL's rules: the empty string is NULL, a
 // VARCHAR2 holds only its length, a NUMBER its precision).
-fn conv(t: &PT, v: Val): Result[Val, DbErr] {
+fn convText(t: &PT, v: Val): Result[Val, DbErr] {
+    var s = ""
     match v {
-        Val.Null { return Ok(Val.Null) }
-        else {}
-    }
-    if t.k == PK_ANY || t.k == PK_REC || t.k == PK_CUR || t.k == PK_REFCUR || t.k == PK_EXC {
-        match v {
-            Val.Text(s) { if len(s) == 0 { return Ok(Val.Null) } }
-            else {}
-        }
-        return Ok(v)
-    }
-    if t.k == PK_TEXT {
-        var s = ""
-        match v {
-            Val.Text(x) { s = x.clone() }
-            Val.Bytes(b) { s = lexdb_sql.text(&v) }
-            else {
-                match lexdb_ops.coerce(v, &tnOf(t)) {
-                    Ok(c) {
-                        match c {
-                            Val.Text(x) { s = x }
-                            else {}
-                        }
-                    }
-                    Err(_) { return Err(ora(6502, "PL/SQL: value or conversion error")) }
-                }
+        Val.Text(x) { s = x.clone() }
+        Val.Bytes(_) { s = lexdb_sql.text(&v) }
+        else {
+            match lexdb_ops.coerce(v, &tnOf(t)) {
+                Ok(c) { match c { Val.Text(x) { s = x } else {} } }
+                Err(_) { return Err(ora(6502, "PL/SQL: value or conversion error")) }
             }
         }
-        if len(s) == 0 { return Ok(Val.Null) }
-        if t.len > 0 && strings.runeCount(&s) > t.len { return Err(ora(6502, "PL/SQL: value or conversion error: character string buffer too small")) }
-        return Ok(Val.Text(s))
     }
+    if len(s) == 0 { return Ok(Val.Null) }
+    if t.len > 0 && strings.runeCount(&s) > t.len { return Err(ora(6502, "PL/SQL: value or conversion error: character string buffer too small")) }
+    return Ok(Val.Text(s))
+}
+
+fn conv(t: &PT, v: Val): Result[Val, DbErr] {
+    match v { Val.Null { return Ok(Val.Null) } else {} }
+    if t.k == PK_ANY || t.k == PK_REC || t.k == PK_CUR || t.k == PK_REFCUR || t.k == PK_EXC {
+        match v { Val.Text(s) { if len(s) == 0 { return Ok(Val.Null) } } else {} }
+        return Ok(v)
+    }
+    if t.k == PK_TEXT { return convText(t, v) }
     match v {
         Val.Text(s) {
             if len(s) == 0 { return Ok(Val.Null) }
@@ -3198,20 +3027,11 @@ fn conv(t: &PT, v: Val): Result[Val, DbErr] {
     }
     var tn = tnOf(t)
     if t.k == PK_INT && t.prec == 1 {
-        // POSITIVE
-        match v {
-            Val.Int(n) { if n < 1 { return Err(ora(6502, "PL/SQL: value or conversion error")) } }
-            else {}
-        }
+        match v { Val.Int(n) { if n < 1 { return Err(ora(6502, "PL/SQL: value or conversion error")) } } else {} }
     }
     match lexdb_ops.coerce(v, &tn) {
         Ok(c) {
-            if t.k == PK_DATE {
-                match c {
-                    Val.Ts(us) { return Ok(Val.Ts(us - us % 1000000)) }
-                    else {}
-                }
-            }
+            if t.k == PK_DATE { match c { Val.Ts(us) { return Ok(Val.Ts(us - us % 1000000)) } else {} } }
             return Ok(c)
         }
         Err(e) {
@@ -4041,8 +3861,7 @@ fn runDynStmt(pg: &Prog, ip: mut &Ip, sess: mut &lexdb_exec.Session, u: &PUnit, 
     return r
 }
 
-fn openCur(pg: &Prog, ip: mut &Ip, sess: mut &lexdb_exec.Session, u: &PUnit, p: &P, fr: mut &Fr): Result[int, DbErr] {
-    var res: lexdb_exec.Res = lexdb_exec.Res{cols: [], rows: [], tag: "", hasRows: false, copy: 0}
+fn openCurQuery(pg: &Prog, ip: mut &Ip, sess: mut &lexdb_exec.Session, u: &PUnit, p: &P, fr: mut &Fr): Result[lexdb_exec.Res, DbErr] {
     if p.ival >= 0 {
         if isOpenCur(ip, fr, p.slot) { return Err(ora(6511, &(stdText(6511)))) }
         let cd = &u.curs[p.ival]
@@ -4050,17 +3869,19 @@ fn openCur(pg: &Prog, ip: mut &Ip, sess: mut &lexdb_exec.Session, u: &PUnit, p: 
             let v = try eval(pg, ip, sess, u, &p.x[i], fr)
             if i < len(cd.params) { try assign(u, fr, cd.params[i], v) }
         }
-        res = try runSql(pg, ip, sess, u, cd.q.sid, &cd.q.sql, fr, false)
-    } else if !p.flag {
-        res = try runSql(pg, ip, sess, u, p.x[0].sid, &p.x[0].sql, fr, false)
-    } else {
-        let tv = try eval(pg, ip, sess, u, &p.x[0], fr)
-        let text = try dynSql(&tv)
-        var vals: []Val = []
-        for i in 1..len(p.x) { append(mut &vals, try eval(pg, ip, sess, u, &p.x[i], fr)) }
-        let st = try statementOf(&text, &ip.nls)
-        res = try runDynStmt(pg, ip, sess, u, fr, &st, &vals, false)
+        return runSql(pg, ip, sess, u, cd.q.sid, &cd.q.sql, fr, false)
     }
+    if !p.flag { return runSql(pg, ip, sess, u, p.x[0].sid, &p.x[0].sql, fr, false) }
+    let tv = try eval(pg, ip, sess, u, &p.x[0], fr)
+    let text = try dynSql(&tv)
+    var vals: []Val = []
+    for i in 1..len(p.x) { append(mut &vals, try eval(pg, ip, sess, u, &p.x[i], fr)) }
+    let st = try statementOf(&text, &ip.nls)
+    return runDynStmt(pg, ip, sess, u, fr, &st, &vals, false)
+}
+
+fn openCur(pg: &Prog, ip: mut &Ip, sess: mut &lexdb_exec.Session, u: &PUnit, p: &P, fr: mut &Fr): Result[int, DbErr] {
+    var res = try openCurQuery(pg, ip, sess, u, p, fr)
     append(mut &ip.curs, Cur{cols: replace(mut &res.cols, []), rows: replace(mut &res.rows, []), pos: 0, open: true})
     let h = len(ip.curs) - 1
     putv(u, fr, p.slot, Val.Int(h))
@@ -4098,41 +3919,44 @@ fn plainText(v: &Val): str {
     }
 }
 
+fn outReset(ip: mut &Ip) {
+    if ip.outPos >= len(ip.out) {
+        ip.out = []
+        ip.outPos = 0
+        ip.outBytes = len(ip.outPart)
+    }
+}
+
+fn checkOutBuf(ip: &Ip, add: int, lineExtra: int): Result[Unit, DbErr] {
+    if len(ip.outPart) + add > 32767 { return Err(ora(20000, "ORU-10028: line length overflow, limit of 32767 bytes per line")) }
+    if ip.outBytes + add + lineExtra > ip.outLimit { return Err(ora(20000, &("ORU-10027: buffer overflow, limit of " + ip.outLimit.toStr() + " bytes"))) }
+    return Ok(Unit{})
+}
+
 fn putLine(ip: mut &Ip, s: &str): Result[Unit, DbErr] {
     if !ip.outOn { return Ok(Unit{}) }
-    if len(ip.outPart) + len(s) > 32767 { return Err(ora(20000, "ORU-10028: line length overflow, limit of 32767 bytes per line")) }
-    // (the partial line is counted already: the line adds only the text it gets now)
-    if ip.outBytes + len(s) + 1 > ip.outLimit { return Err(ora(20000, &("ORU-10027: buffer overflow, limit of " + ip.outLimit.toStr() + " bytes"))) }
+    try checkOutBuf(ip, len(s), 1)
     append(mut &ip.out, ip.outPart + s)
     ip.outBytes += len(s) + 1
     ip.outPart = ""
     return Ok(Unit{})
 }
 
-// The lines read are no longer held.
-fn outRead(ip: mut &Ip, n: int) {
-    ip.outBytes = max(ip.outBytes - n - 1, 0)
-}
+fn outRead(ip: mut &Ip, n: int) { ip.outBytes = max(ip.outBytes - n - 1, 0) }
 
 fn builtinOutput(pg: &Prog, ip: mut &Ip, sess: mut &lexdb_exec.Session, u: &PUnit, p: &P, fr: mut &Fr, nm: &str): Result[int, DbErr] {
     if nm == "DBMS_OUTPUT.PUT_LINE" || nm == "DBMS_OUTPUT.PUT" {
         let s = plainText(&(try eval(pg, ip, sess, u, &p.x[0], fr)))
         if nm == "DBMS_OUTPUT.PUT" {
             if ip.outOn {
-                if len(ip.outPart) + len(s) > 32767 { return Err(ora(20000, "ORU-10028: line length overflow, limit of 32767 bytes per line")) }
-                if ip.outBytes + len(s) > ip.outLimit { return Err(ora(20000, &("ORU-10027: buffer overflow, limit of " + ip.outLimit.toStr() + " bytes"))) }
+                try checkOutBuf(ip, len(s), 0)
                 ip.outPart = ip.outPart + s
                 ip.outBytes += len(s)
             }
-        } else {
-            try putLine(ip, &s)
-        }
+        } else { try putLine(ip, &s) }
         return Ok(F_NEXT)
     }
-    if nm == "DBMS_OUTPUT.NEW_LINE" {
-        try putLine(ip, &"")
-        return Ok(F_NEXT)
-    }
+    if nm == "DBMS_OUTPUT.NEW_LINE" { try putLine(ip, &""); return Ok(F_NEXT) }
     if nm == "DBMS_OUTPUT.ENABLE" {
         ip.outOn = true
         ip.outLimit = 20000
@@ -4146,11 +3970,7 @@ fn builtinOutput(pg: &Prog, ip: mut &Ip, sess: mut &lexdb_exec.Session, u: &PUni
         return Ok(F_NEXT)
     }
     if nm == "DBMS_OUTPUT.DISABLE" {
-        ip.outOn = false
-        ip.out = []
-        ip.outPos = 0
-        ip.outBytes = 0
-        ip.outPart = ""
+        ip.outOn = false; ip.out = []; ip.outPos = 0; ip.outBytes = 0; ip.outPart = ""
         return Ok(F_NEXT)
     }
     if nm == "DBMS_OUTPUT.GET_LINE" {
@@ -4161,7 +3981,7 @@ fn builtinOutput(pg: &Prog, ip: mut &Ip, sess: mut &lexdb_exec.Session, u: &PUni
             stat = 0
             outRead(ip, len(ip.out[ip.outPos]))
             ip.outPos += 1
-            if ip.outPos >= len(ip.out) { ip.out = []; ip.outPos = 0; ip.outBytes = len(ip.outPart) }
+            outReset(ip)
         }
         try assign(u, fr, p.slots[0], lineVal)
         try assign(u, fr, p.slots[1], Val.Int(stat))
@@ -4174,7 +3994,7 @@ fn builtinOutput(pg: &Prog, ip: mut &Ip, sess: mut &lexdb_exec.Session, u: &PUni
         outRead(ip, len(ip.out[ip.outPos]))
         ip.outPos += 1
     }
-    if ip.outPos >= len(ip.out) { ip.out = []; ip.outPos = 0; ip.outBytes = len(ip.outPart) }
+    outReset(ip)
     try assign(u, fr, p.slots[1], Val.Int(len(elems)))
     append(mut &ip.arrOut, ArrOut{slot: p.slots[0], elems: elems})
     return Ok(F_NEXT)
@@ -4190,35 +4010,34 @@ fn runPlainSql(ip: mut &Ip, sess: mut &lexdb_exec.Session, q: &str): Result[lexd
     return r
 }
 
+fn stripDQuotes(s: str): str {
+    if len(s) >= 2 && s[0] == '"' && s[len(s) - 1] == '"' { return s[1..len(s) - 1].toStr() }
+    return s
+}
+
 fn builtinNameResolve(pg: &Prog, ip: mut &Ip, sess: mut &lexdb_exec.Session, u: &PUnit, p: &P, fr: mut &Fr): Result[int, DbErr] {
     let raw = plainText(&(try eval(pg, ip, sess, u, &p.x[0], fr)))
     var schema = ""
     var obj = strings.toUpperAscii(&(strings.trim(&raw)))
     let dot = strings.indexOf(&obj, ".", 0)
-    if dot > 0 {
-        schema = obj[0..dot].toStr()
-        obj = obj[dot + 1..len(obj)].toStr()
-    }
-    if len(obj) >= 2 && obj[0] == '"' && obj[len(obj) - 1] == '"' { obj = obj[1..len(obj) - 1].toStr() }
-    if len(schema) >= 2 && schema[0] == '"' && schema[len(schema) - 1] == '"' { schema = schema[1..len(schema) - 1].toStr() }
-    var q = "SELECT owner, object_type, object_id FROM all_objects WHERE object_name = '" + strings.replaceAll(&obj, "'", "''") + "'"
-    q += if len(schema) > 0 { " AND owner = '" + strings.replaceAll(&schema, "'", "''") + "'" } else { " AND owner = (SELECT user FROM dual)" }
-    q += " AND object_type IN ('TABLE', 'VIEW', 'SEQUENCE', 'PROCEDURE', 'FUNCTION', 'PACKAGE', 'SYNONYM') ORDER BY object_type"
+    if dot > 0 { schema = obj[0..dot].toStr(); obj = obj[dot + 1..len(obj)].toStr() }
+    obj = stripDQuotes(obj)
+    schema = stripDQuotes(schema)
+    let ownerFilter = if len(schema) > 0 { " AND owner = '" + strings.replaceAll(&schema, "'", "''") + "'" } else { " AND owner = (SELECT user FROM dual)" }
+    let q = "SELECT owner, object_type, object_id FROM all_objects WHERE object_name = '" + strings.replaceAll(&obj, "'", "''") + "'" + ownerFilter +
+            " AND object_type IN ('TABLE', 'VIEW', 'SEQUENCE', 'PROCEDURE', 'FUNCTION', 'PACKAGE', 'SYNONYM') ORDER BY object_type"
     let res = try runPlainSql(ip, sess, &q)
     if len(res.rows) == 0 { return Err(ora(6564, &("object " + (if len(schema) > 0 { schema + "." } else { "" }) + obj + " does not exist"))) }
-    let tn = plainText(&res.rows[0][1])
-    let ty = match tn {
-        "TABLE" { 2 }
-        "VIEW" { 4 }
-        "SYNONYM" { 5 }
-        "SEQUENCE" { 6 }
-        "PROCEDURE" { 7 }
-        "FUNCTION" { 8 }
-        "PACKAGE" { 9 }
-        else { 0 }
+    let ty = match plainText(&res.rows[0][1]) {
+        "TABLE" { 2 } "VIEW" { 4 } "SYNONYM" { 5 } "SEQUENCE" { 6 }
+        "PROCEDURE" { 7 } "FUNCTION" { 8 } "PACKAGE" { 9 } else { 0 }
     }
-    var out: []Val = [res.rows[0][0].clone(), Val.Text(obj), Val.Null, Val.Null, Val.Int(ty), res.rows[0][2].clone()]
-    for k in 0..6 { try assign(u, fr, p.slots[k], replace(mut &out[k], Val.Null)) }
+    try assign(u, fr, p.slots[0], res.rows[0][0].clone())
+    try assign(u, fr, p.slots[1], Val.Text(obj))
+    try assign(u, fr, p.slots[2], Val.Null)
+    try assign(u, fr, p.slots[3], Val.Null)
+    try assign(u, fr, p.slots[4], Val.Int(ty))
+    try assign(u, fr, p.slots[5], res.rows[0][2].clone())
     return Ok(F_NEXT)
 }
 
@@ -4280,21 +4099,21 @@ fn (cx: mut &Cx) scopeOf(sess: mut &lexdb_exec.Session, a: int, b: int) {
     var i = a
     while i < b {
         let t = cx.tk(i)
-        if t.kind == TK_ID && (t.up == "FROM" || t.up == "JOIN" || t.up == "UPDATE") && cx.ident(i + 1) && !cx.isK(i + 1, "SELECT") && !cx.isO(i + 1, "(") {
-            var name = cx.tk(i + 1).text
+        if t.kind == TK_ID && (t.low == "FROM" || t.low == "JOIN" || t.low == "UPDATE") && cx.ident(i + 1) && !cx.isK(i + 1, "SELECT") && !cx.isO(i + 1, "(") {
+            var name = cx.tkText(i + 1)
             var j = i + 1
             while cx.isO(j + 1, ".") && cx.ident(j + 2) {
-                name = name + "." + cx.tk(j + 2).text
+                name = name + "." + cx.tkText(j + 2)
                 j += 2
             }
-            if cx.find(&cx.tk(i + 1).up) < 0 || cx.isO(i + 2, ".") {
+            if cx.find(&cx.tkLow(i + 1)) < 0 || cx.isO(i + 2, ".") {
                 match cx.describeText(sess, &("SELECT * FROM " + name)) {
                     Ok(cols) { for c in cols { append(mut &cx.colScope, strings.toUpperAscii(&c.name)) } }
                     Err(_) {}
                 }
             }
         }
-        if t.kind == TK_ID && t.up == "INTO" && i > a && cx.isK(a, "INSERT") && cx.ident(i + 1) {
+        if t.kind == TK_ID && t.low == "INTO" && i > a && cx.isK(a, "INSERT") && cx.ident(i + 1) {
             var j = i + 1
             while cx.isO(j + 1, ".") && cx.ident(j + 2) { j += 2 }
             if cx.isO(j + 1, "(") && !cx.isK(j + 2, "SELECT") {
@@ -4313,7 +4132,7 @@ fn firstWord(s: &str): str {
     var i = 0
     while i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r' || s[i] == '(') { i += 1 }
     var j = i
-    while j < len(s) && isIdChar(s[j]) { j += 1 }
+    while j < len(s) && lexdb_plproc.isOraIdChar(s[j]) { j += 1 }
     return strings.toUpperAscii(&(s[i..j].toStr()))
 }
 
@@ -4339,6 +4158,20 @@ fn execImmBlock(pg: &Prog, ip: mut &Ip, sess: mut &lexdb_exec.Session, u: &PUnit
     return Ok(F_NEXT)
 }
 
+fn execImmOther(ip: mut &Ip, sess: mut &lexdb_exec.Session, st: &Stmt, vals: &[]Val): Result[int, DbErr] {
+    let kind = st.kind
+    let ptypes = usingOids(vals)
+    if kind != lexdb_sql.S_SAVEPOINT && kind != lexdb_sql.S_ROLLBACK_TO && kind != lexdb_sql.S_SET && kind != lexdb_sql.S_SHOW &&
+       sess.status() != 'I' {
+        try ctl(ip, sess, C_COMMIT)
+        ip.sps = false
+        ip.sp0 = false
+    }
+    if kind != lexdb_sql.S_SET && kind != lexdb_sql.S_SAVEPOINT && kind != lexdb_sql.S_ROLLBACK_TO { ip.ddl += 1 }
+    let _ = try sess.run(st, vals, &ptypes)
+    return Ok(F_NEXT)
+}
+
 fn execImm(pg: &Prog, ip: mut &Ip, sess: mut &lexdb_exec.Session, u: &PUnit, p: &P, fr: mut &Fr): Result[int, DbErr] {
     let tv = try eval(pg, ip, sess, u, &p.x[0], fr)
     var text = try dynSql(&tv)
@@ -4357,18 +4190,7 @@ fn execImm(pg: &Prog, ip: mut &Ip, sess: mut &lexdb_exec.Session, u: &PUnit, p: 
         try tcl(ip, sess, if kind == lexdb_sql.S_COMMIT { "COMMIT" } else { "ROLLBACK" })
         return Ok(F_NEXT)
     }
-    if !write && !query {
-        let ptypes = usingOids(&vals)
-        if kind != lexdb_sql.S_SAVEPOINT && kind != lexdb_sql.S_ROLLBACK_TO && kind != lexdb_sql.S_SET && kind != lexdb_sql.S_SHOW &&
-           sess.status() != 'I' {
-            try ctl(ip, sess, C_COMMIT)
-            ip.sps = false
-            ip.sp0 = false
-        }
-        if kind != lexdb_sql.S_SET && kind != lexdb_sql.S_SAVEPOINT && kind != lexdb_sql.S_ROLLBACK_TO { ip.ddl += 1 }
-        let _ = try sess.run(&st, &vals, &ptypes)
-        return Ok(F_NEXT)
-    }
+    if !write && !query { return execImmOther(ip, sess, &st, &vals) }
     var res = try runDynStmt(pg, ip, sess, u, fr, &st, &vals, write)
     if write {
         let n = tagCount(&res.tag)
@@ -4390,7 +4212,7 @@ pub fn pkgVarIn(pg: &Prog, text: &str): Option[str] {
             var i = 0
             while i + 2 < len(toks) {
                 if toks[i].kind == TK_ID && toks[i + 1].kind == TK_OP && toks[i + 1].text == "." && toks[i + 2].kind == TK_ID && (i == 0 || !(toks[i - 1].kind == TK_OP && toks[i - 1].text == ".")) {
-                    for u in pg.units { if u.kind == U_PKG && u.name == toks[i].up { for v in u.pubVars { if v.name == toks[i + 2].up { return Some(v.name.clone()) } } } }
+                    for u in pg.units { if u.kind == U_PKG && u.name == toks[i].low { for v in u.pubVars { if v.name == toks[i + 2].low { return Some(v.name.clone()) } } } }
                 }
                 i += 1
             }
@@ -4438,6 +4260,38 @@ fn compileAllSpecs(ip: mut &Ip, sess: mut &lexdb_exec.Session, specs: &[]Stored,
     }
 }
 
+fn copyStored(s: &Stored, err: str): Stored {
+    return Stored{owner: s.owner.clone(), name: s.name.clone(), kind: s.kind.clone(), src: s.src.clone(), err: err}
+}
+
+fn compileSrcBodies(ip: mut &Ip, sess: mut &lexdb_exec.Session, srcs: &[]Stored, sigs: &[]SigEntry,
+                    units: mut &[]PUnit, flips: mut &[]Stored, revals: mut &[]Stored) {
+    for s in srcs {
+        match compileStoredAs(ip, sess, &s, cloneSigs(sigs), false) {
+            Ok(u0) {
+                var u = u0
+                var subs = replace(mut &u.subs, [])
+                append(units, u)
+                for k in 0..len(subs) { append(units, replace(mut &subs[k], emptyUnit())) }
+                if len(s.err) > 0 { append(revals, copyStored(&s, "")) }
+            }
+            Err(e) {
+                var u = emptyUnit()
+                u.owner = s.owner.clone()
+                u.name = s.name.clone()
+                u.kind = if s.kind == "FUNCTION" { U_FUNC } else { U_PROC }
+                u.bad = e.msg.clone()
+                match compileStoredAs(ip, sess, &s, [], true) {
+                    Ok(h) { u.prms = copyPrms(&h.prms); u.ret = h.ret }
+                    Err(_) {}
+                }
+                append(units, u)
+                if len(s.err) == 0 { append(flips, copyStored(&s, e.msg.clone())) }
+            }
+        }
+    }
+}
+
 pub fn ensureProg(pg: mut &Prog, ip: mut &Ip, sess: mut &lexdb_exec.Session): Result[Unit, DbErr] {
     try loadStored(ip)
     if pg.ver == ip.storedVer && pg.ddl == ip.ddl { return Ok(Unit{}) }
@@ -4445,7 +4299,7 @@ pub fn ensureProg(pg: mut &Prog, ip: mut &Ip, sess: mut &lexdb_exec.Session): Re
     var specs: []Stored = []
     var bodies: []Stored = []
     for s in ip.stored {
-        let c = Stored{owner: s.owner.clone(), name: s.name.clone(), kind: s.kind.clone(), src: s.src.clone(), err: s.err.clone()}
+        let c = copyStored(&s, s.err.clone())
         if s.kind == "PROCEDURE" || s.kind == "FUNCTION" { append(mut &srcs, c) }
         else if s.kind == "PACKAGE" { append(mut &specs, c) }
         else if s.kind == "PACKAGE BODY" { append(mut &bodies, c) }
@@ -4462,30 +4316,7 @@ pub fn ensureProg(pg: mut &Prog, ip: mut &Ip, sess: mut &lexdb_exec.Session): Re
         }
     }
     compileAllSpecs(ip, sess, &specs, &bodies, mut &sigs, mut &units, true)
-    for s in srcs {
-        match compileStoredAs(ip, sess, &s, cloneSigs(&sigs), false) {
-            Ok(u0) {
-                var u = u0
-                var subs = replace(mut &u.subs, [])
-                append(mut &units, u)
-                for k in 0..len(subs) { append(mut &units, replace(mut &subs[k], emptyUnit())) }
-                if len(s.err) > 0 { append(mut &revals, Stored{owner: s.owner.clone(), name: s.name.clone(), kind: s.kind.clone(), src: s.src.clone(), err: ""}) }
-            }
-            Err(e) {
-                var u = emptyUnit()
-                u.owner = s.owner.clone()
-                u.name = s.name.clone()
-                u.kind = if s.kind == "FUNCTION" { U_FUNC } else { U_PROC }
-                u.bad = e.msg.clone()
-                match compileStoredAs(ip, sess, &s, [], true) {
-                    Ok(h) { u.prms = copyPrms(&h.prms); u.ret = h.ret }
-                    Err(_) {}
-                }
-                append(mut &units, u)
-                if len(s.err) == 0 { append(mut &flips, Stored{owner: s.owner.clone(), name: s.name.clone(), kind: s.kind.clone(), src: s.src.clone(), err: e.msg.clone()}) }
-            }
-        }
-    }
+    compileSrcBodies(ip, sess, &srcs, &sigs, mut &units, mut &flips, mut &revals)
     compileAllSpecs(ip, sess, &specs, &bodies, mut &sigs, mut &units, false)
     var names: []str = []
     for u in units { if len(u.pkg) == 0 && len(u.nest) == 0 && (u.kind == U_PROC || u.kind == U_FUNC) { append(mut &names, u.owner + "." + u.name) } }
@@ -4694,9 +4525,9 @@ pub fn unitDdl(sql: &str): int {
     match toks {
         Ok(t) {
             if len(t) < 3 { return 0 }
-            if t[0].kind == TK_ID && t[0].up == "CREATE" && unitHead(&t).kind != 0 { return 1 }
-            if t[0].kind == TK_ID && t[0].up == "DROP" && (t[1].up == "PROCEDURE" || t[1].up == "FUNCTION" || t[1].up == "PACKAGE") { return 2 }
-            if t[0].kind == TK_ID && t[0].up == "ALTER" && (t[1].up == "PROCEDURE" || t[1].up == "FUNCTION" || t[1].up == "PACKAGE") { return 3 }
+            if t[0].kind == TK_ID && t[0].low == "CREATE" && unitHead(&t).kind != 0 { return 1 }
+            if t[0].kind == TK_ID && t[0].low == "DROP" && (t[1].low == "PROCEDURE" || t[1].low == "FUNCTION" || t[1].low == "PACKAGE") { return 2 }
+            if t[0].kind == TK_ID && t[0].low == "ALTER" && (t[1].low == "PROCEDURE" || t[1].low == "FUNCTION" || t[1].low == "PACKAGE") { return 3 }
             return 0
         }
         Err(_) { return 0 }
@@ -4710,7 +4541,7 @@ pub fn createUnit(pg: &Prog, ip: mut &Ip, sess: mut &lexdb_exec.Session, text: &
     while len(src) > 0 && src[len(src) - 1] == '/' { src = strings.trim(&(src[0..len(src) - 1].toStr())) }
     let toks = try lex(&src)
     let h = unitHead(&toks)
-    let replace = toks[1].up == "OR"
+    let replace = toks[1].low == "OR"
     let own = ip.user.clone()
     if h.kind == U_PKG { return createPackage(pg, ip, sess, &src, &toks, &h, replace, super) }
     var u = emptyUnit()
@@ -4747,11 +4578,11 @@ pub fn createUnit(pg: &Prog, ip: mut &Ip, sess: mut &lexdb_exec.Session, text: &
 type OwnerUnit = value record { owner: str; name: str }
 
 fn parseOwnerUnit(toks: &[]Tok, start: int, defaultOwner: &str): OwnerUnit {
-    var nm = toks[start].up.clone()
+    var nm = toks[start].low.clone()
     var owner = defaultOwner.toStr()
     if start + 2 < len(toks) && toks[start + 1].kind == TK_OP && toks[start + 1].text == "." {
         owner = nm
-        nm = toks[start + 2].up.clone()
+        nm = toks[start + 2].low.clone()
     }
     return OwnerUnit{owner: owner, name: nm}
 }
@@ -4797,9 +4628,9 @@ fn createPackage(pg: &Prog, ip: mut &Ip, sess: mut &lexdb_exec.Session, src: &st
 pub fn dropUnit(ip: mut &Ip, text: &str, super: bool): Result[Unit, DbErr] {
     let toks = try lex(text)
     if len(toks) < 3 { return Err(plErr("42601", "invalid SQL statement")) }
-    var kw = toks[1].up.clone()
+    var kw = toks[1].low.clone()
     var at0 = 2
-    if kw == "PACKAGE" && toks[2].up == "BODY" {
+    if kw == "PACKAGE" && toks[2].low == "BODY" {
         kw = "PACKAGE BODY"
         at0 = 3
     }
@@ -4824,7 +4655,7 @@ pub fn dropUnit(ip: mut &Ip, text: &str, super: bool): Result[Unit, DbErr] {
 pub fn compileUnit(pg: &Prog, ip: mut &Ip, sess: mut &lexdb_exec.Session, text: &str, super: bool): Result[bool, DbErr] {
     let toks = try lex(text)
     if len(toks) < 4 { return Err(plErr("42601", "invalid SQL statement")) }
-    let kw = toks[1].up.clone()
+    let kw = toks[1].low.clone()
     if kw != "PROCEDURE" && kw != "FUNCTION" { return Ok(false) }
     let OwnerUnit{owner: owner, name: nm} = parseOwnerUnit(&toks, 2, &ip.user)
     try checkUnitOwner(ip, &owner, super)
@@ -5086,19 +4917,32 @@ pub fn callFunction(pg: &Prog, ip: mut &Ip, sess: mut &lexdb_exec.Session, id: &
     return Ok(Val.Null)
 }
 
+fn simpleCallClose(toks: &[]Tok, start: int): int {
+    var d = 0
+    for j in start..len(toks) {
+        let x = &toks[j]
+        if x.kind == TK_OP && x.text == "(" { d += 1 }
+        else if x.kind == TK_OP && x.text == ")" { d -= 1; if d == 0 { return j } }
+        else if j > start {
+            let ok = x.kind == TK_NUM || x.kind == TK_STR || (x.kind == TK_OP && (x.text == "," || x.text == "-" || x.text == "+")) ||
+                     (x.kind == TK_ID && (x.low == "NULL" || x.low == "TRUE" || x.low == "FALSE"))
+            if !ok { return -1 }
+        }
+    }
+    return -1
+}
+
 fn tryExpandAt(pg: &Prog, ip: mut &Ip, sess: mut &lexdb_exec.Session, text: &str, toks: &[]Tok, i: int,
                sb: mut &str, from: mut &int): Result[int, DbErr] {
     let t = &toks[i]
+    if (t.kind != TK_ID && t.kind != TK_QID) || (i > 0 && toks[i - 1].kind == TK_OP && toks[i - 1].text == ".") { return Ok(i + 1) }
     var ni = i
-    var names: []str = []
-    if (t.kind == TK_ID || t.kind == TK_QID) && !(i > 0 && toks[i - 1].kind == TK_OP && toks[i - 1].text == ".") {
-        append(mut &names, t.up.clone())
-        while ni + 2 < len(toks) && toks[ni + 1].kind == TK_OP && toks[ni + 1].text == "." && (toks[ni + 2].kind == TK_ID || toks[ni + 2].kind == TK_QID) {
-            append(mut &names, toks[ni + 2].up.clone())
-            ni += 2
-        }
+    var names: []str = [t.low.clone()]
+    while ni + 2 < len(toks) && toks[ni + 1].kind == TK_OP && toks[ni + 1].text == "." && (toks[ni + 2].kind == TK_ID || toks[ni + 2].kind == TK_QID) {
+        append(mut &names, toks[ni + 2].low.clone())
+        ni += 2
     }
-    if len(names) == 0 || toks[ni + 1].kind != TK_OP || toks[ni + 1].text != "(" { return Ok(i + 1) }
+    if toks[ni + 1].kind != TK_OP || toks[ni + 1].text != "(" { return Ok(i + 1) }
     let pi = pg.find(&names, &ip.user)
     if pi < 0 && len(names) == 2 {
         for u in pg.units {
@@ -5108,22 +4952,8 @@ fn tryExpandAt(pg: &Prog, ip: mut &Ip, sess: mut &lexdb_exec.Session, text: &str
         }
     }
     if pi < 0 || pg.units[pi].kind != U_FUNC { return Ok(i + 1) }
-    var d = 0
-    var close = -1
-    var j = ni + 1
-    var simple = true
-    while j < len(toks) && close < 0 {
-        let x = &toks[j]
-        if x.kind == TK_OP && x.text == "(" { d += 1 }
-        else if x.kind == TK_OP && x.text == ")" { d -= 1; if d == 0 { close = j } }
-        else if j > ni + 1 {
-            let ok = x.kind == TK_NUM || x.kind == TK_STR || (x.kind == TK_OP && (x.text == "," || x.text == "-" || x.text == "+")) ||
-                     (x.kind == TK_ID && (x.up == "NULL" || x.up == "TRUE" || x.up == "FALSE"))
-            if !ok { simple = false }
-        }
-        j += 1
-    }
-    if close <= 0 || !simple { return Ok(i + 1) }
+    let close = simpleCallClose(toks, ni + 1)
+    if close <= 0 { return Ok(i + 1) }
     let blk = "BEGIN :r__ := " + text[t.s..toks[ni].e] + text[toks[ni + 1].s..toks[close].e] + "; END;"
     let binds: []BindIn = [BindIn{name: "R__", v: Val.Null, array: false, cursor: false}]
     let res = runBlock(pg, ip, sess, &blk, &binds, false)
@@ -5177,11 +5007,7 @@ fn cloneP(p: &P): P {
     return n
 }
 
-fn cloneInts(a: &[]int): []int {
-    var out: []int = []
-    for x in a { append(mut &out, x) }
-    return out
-}
+fn cloneInts(a: &[]int): []int { return collections.copyOf(a) }
 
 fn cloneCurs(a: &[]CurDef): []CurDef {
     var out: []CurDef = []
@@ -5215,7 +5041,7 @@ fn (cx: &Cx) nextOvl(name: &str): int {
 
 fn (cx: mut &Cx) parseSubprogBody(ip: mut &Ip, sess: mut &lexdb_exec.Session): Result[P, DbErr] {
     let n0 = len(cx.nested)
-    var n = node(K_BLOCK, cx.tk(cx.pos).line)
+    var n = node(K_BLOCK, cx.tkLine(cx.pos))
     let wasStop = cx.stopAtEnd
     let wasMember = cx.inMember
     cx.stopAtEnd = false
@@ -5456,7 +5282,7 @@ fn compilePackage(ip: mut &Ip, sess: mut &lexdb_exec.Session, owner: &str, name:
     if at < 0 { return Err(plsErr(1, 1, "PLS-00103: Encountered the symbol \"CREATE\"")) }
     cx.pos = at
     let bodyDecls = try cx.decls(ip, sess)
-    var init = node(K_BLOCK, cx.tk(cx.pos).line)
+    var init = node(K_BLOCK, cx.tkLine(cx.pos))
     if cx.isK(cx.pos, "BEGIN") {
         try cx.bodyOf(ip, sess, mut &init)
     } else {
@@ -5470,11 +5296,7 @@ fn compilePackage(ip: mut &Ip, sess: mut &lexdb_exec.Session, owner: &str, name:
     return Ok(finishPkgUnits(mut &cx, owner, name, specDecls, bodyDecls, mut &init, pubVars))
 }
 
-fn cloneSlotPt(a: &[]PT): []PT {
-    var out: []PT = []
-    for x in a { append(mut &out, x) }
-    return out
-}
+fn cloneSlotPt(a: &[]PT): []PT { return collections.copyOf(a) }
 
 // EXEC[UTE] name(args): SQL*Plus's own way to call a procedure, as the block it stands for ("" if sql is not one).
 pub fn execToBlock(sql: &str): str {
